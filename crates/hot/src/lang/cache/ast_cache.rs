@@ -1740,7 +1740,6 @@ mod tests {
             closure_env: ahash::AHashMap::new(),
             defining_namespace: "::test".to_string(),
             is_lazy_param: true,
-            used_registers: Vec::new(),
             structural_hash_cache: Default::default(),
             defining_frame: None,
             result_params: Vec::new(),

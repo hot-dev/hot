@@ -696,10 +696,6 @@ pub struct LambdaInfo {
     /// Whether this lambda represents a lazy parameter (should not be auto-evaluated)
     #[serde(default)]
     pub is_lazy_param: bool,
-    /// Pre-computed set of registers used by this lambda (for efficient save/restore)
-    /// Computed at compile time to avoid O(N) scan on every lambda call
-    #[serde(default)]
-    pub used_registers: Vec<u32>,
     /// Lazily-computed structural hash (see `LambdaHashCache`). Not part of
     /// equality/ordering/hashing; skipped in serialization.
     #[serde(skip)]
@@ -740,6 +736,16 @@ pub struct FrameLink {
     pub boundary: Option<(usize, u64)>,
 }
 
+impl FrameLink {
+    /// Deterministic link to the root global namespace scope (`scope_stack[0]`),
+    /// which always carries `frame_id = 0`. Linking top-level lambdas here ensures
+    /// name lookups skip all caller frames identically to full execution.
+    pub const TOP_LEVEL: Self = Self {
+        scope: (0, 0),
+        boundary: None,
+    };
+}
+
 impl PartialEq for LambdaInfo {
     fn eq(&self, other: &Self) -> bool {
         self.parameters == other.parameters
@@ -747,7 +753,6 @@ impl PartialEq for LambdaInfo {
             && self.register_count == other.register_count
             && self.capture_vars == other.capture_vars
             && self.defining_namespace == other.defining_namespace
-            && self.used_registers == other.used_registers
             && self.result_params == other.result_params
         // Skip closure_env comparison for now
     }
@@ -793,89 +798,6 @@ impl std::fmt::Display for LambdaInfo {
             self.instructions.len(),
             self.capture_vars.len()
         )
-    }
-}
-
-impl LambdaInfo {
-    /// Compute the set of registers used by a list of instructions.
-    /// This extracts destination registers from all instruction types.
-    pub fn compute_used_registers(instructions: &[Instruction]) -> Vec<u32> {
-        let mut used: AHashSet<u32> = AHashSet::new();
-        for instr in instructions {
-            match instr {
-                // Value operations
-                Instruction::LoadConst { dest, .. }
-                | Instruction::CheckConstraint { dest, .. }
-                | Instruction::Move { dest, .. }
-                | Instruction::LoadFunctionRef { dest, .. }
-                | Instruction::LoadTypeRef { dest, .. }
-                // Flow control
-                | Instruction::EndFlow { dest }
-                | Instruction::Pipe { dest, .. }
-                | Instruction::DefineFunction { dest, .. }
-                // Arithmetic
-                | Instruction::Add { dest, .. }
-                | Instruction::Sub { dest, .. }
-                | Instruction::Mul { dest, .. }
-                // Comparison
-                | Instruction::Eq { dest, .. }
-                | Instruction::StrEndsWith { dest, .. }
-                | Instruction::StrStartsWith { dest, .. }
-                | Instruction::Gt { dest, .. }
-                | Instruction::Lt { dest, .. }
-                // Function calls
-                | Instruction::Call { dest, .. }
-                | Instruction::CallNative { dest, .. }
-                | Instruction::CallLambda { dest, .. }
-                | Instruction::CallWithSpread { dest, .. }
-                | Instruction::CallUserFunction { dest, .. }
-                | Instruction::TemplateInterpolate { dest, .. }
-                | Instruction::CallLibBuiltin { dest, .. }
-                // Property access
-                | Instruction::DotAccess { dest, .. }
-                | Instruction::DotAccessOrDefault { dest, .. }
-                | Instruction::DynamicDotAccess { dest, .. }
-                // Type operations
-                | Instruction::ExtractInnerVal { dest, .. }
-                | Instruction::ConstructTyped { dest, .. }
-                // Collection operations
-                | Instruction::MakeVec { dest, .. }
-                | Instruction::MakeMap { dest, .. }
-                | Instruction::MakeVecWithSpread { dest, .. }
-                | Instruction::MergeMaps { dest, .. }
-                // Variable operations
-                | Instruction::LoadVar { dest, .. }
-                | Instruction::LoadVarOrDefault { dest, .. }
-                | Instruction::LoadGlobal { dest, .. }
-                | Instruction::LoadScoped { dest, .. }
-                | Instruction::CaptureVar { dest, .. }
-                // Error handling
-                | Instruction::WrapOk { dest, .. }
-                // Type operations
-                | Instruction::GetTypePath { dest, .. }
-                | Instruction::IsType { dest, .. }
-                | Instruction::EnsureResult { dest, .. } => {
-                    used.insert(*dest);
-                }
-                // In-place mutations: the register's value is written through,
-                // so it must be part of the save/restore set as well.
-                Instruction::VecPush { vec, .. } | Instruction::VecAppend { vec, .. } => {
-                    used.insert(*vec);
-                }
-                Instruction::SetElement { collection, .. } => {
-                    used.insert(*collection);
-                }
-                Instruction::DotSet { object, .. }
-                | Instruction::DynamicDotSet { object, .. } => {
-                    used.insert(*object);
-                }
-                // Instructions without dest registers
-                _ => {}
-            }
-        }
-        let mut result: Vec<u32> = used.into_iter().collect();
-        result.sort_unstable();
-        result
     }
 }
 
