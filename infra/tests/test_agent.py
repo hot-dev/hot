@@ -279,10 +279,15 @@ class Deploy(AgentHarness):
         self.assertEqual(status["state"], "deployed", status)
         calls = self.run.compose_calls()
         order = [next(i for i, c in enumerate(calls) if c.startswith(prefix)) for prefix in (
-            "stop scheduler", "up -d --wait postgres valkey", "--profile admin run --rm migrate",
-            "--profile admin run --rm provision", "--profile admin run --rm bootstrap-admin",
+            "stop scheduler", "up -d --wait postgres valkey", "--profile admin run --rm upgrade-postgres",
+            "--profile admin run --rm migrate", "--profile admin run --rm provision",
+            "--profile admin run --rm bootstrap-admin",
             "up -d --remove-orphans app api worker task-worker", "up -d scheduler")]
         self.assertEqual(order, sorted(order), calls)
+        root = Path(self.tmp.name) / "secrets"
+        self.assertTrue((root / "upgrade-postgres/PGPASSFILE").read_text().startswith("postgres:5432:*:hot_owner:"))
+        self.assertTrue((root / "provision/PGPASSFILE").read_text().startswith("postgres:5432:hot:hot_owner:"))
+        self.assertTrue((Path(self.tmp.name) / "releases/3.0.1/bundle/upgrade_postgres.sh").exists())
         self.assertIsNone(self.agent.reconcile(), "an unchanged pointer does nothing")
 
     def test_a_redeploy_of_the_same_release_recreates_the_ingress(self):

@@ -1154,6 +1154,7 @@ def role_secrets(config, generated, operator, managed=None):
     files["migrate"] = {"HOT_DB_MIGRATION_URI": owner_uri, **ca}
     if pg_local:
         files["provision"] = {"PGPASSFILE": f"postgres:5432:hot:hot_owner:{g['POSTGRES_PASSWORD']}\n"}
+        files["upgrade-postgres"] = {"PGPASSFILE": f"postgres:5432:*:hot_owner:{g['POSTGRES_PASSWORD']}\n"}
     else:
         owner_service = service_file(owner_uri, "HOT_DB_MIGRATION_URI")
         files["provision"] = {"HOT_DB_MIGRATION_SERVICE": owner_service, **ca}
@@ -1832,6 +1833,7 @@ class Agent:
             (staging / "check_postgres.sql").write_text(render.CHECK_POSTGRES_SQL)
             (staging / "prepare_postgres.sql").write_text(render.PREPARE_POSTGRES_SQL)
             (staging / "restore_postgres.sh").write_text(render.RESTORE_POSTGRES_SH)
+            (staging / "upgrade_postgres.sh").write_text(render.UPGRADE_POSTGRES_SH)
             shutil.copy(provision_sql(), staging / "provision_runtime.sql")
         except BaseException:
             shutil.rmtree(staging, ignore_errors=True)
@@ -2137,7 +2139,8 @@ class Agent:
         # A host receives only what the services and jobs it runs read.
         present = {*self.roles(), "postgres", "valkey"} | ({"ingress"} if render.web_roles(self.config) else set())
         if render.runs_migrations(self.config):
-            present |= {"migrate", "provision", "bootstrap-admin", "check-postgres", "prepare-postgres"}
+            present |= {"migrate", "provision", "bootstrap-admin", "check-postgres", "prepare-postgres",
+                        "upgrade-postgres"}
         delivering = {role: f for role, f in files.items() if role in present and (only is None or role in only)}
         write_secret_files(self.secrets_root, delivering, chown=self.chown, keep_others=only is not None)
 
@@ -2327,6 +2330,8 @@ class Agent:
             local_data = [s for s in ("postgres", "valkey") if render.data_mode(self.config, s) == "local"]
             if local_data:
                 self.compose(bundle, "up", "-d", "--wait", *local_data)
+            if render.data_mode(self.config, "postgres") == "local":
+                self.compose(bundle, "--profile", "admin", "run", "--rm", "upgrade-postgres")
             if render.data_mode(self.config, "postgres") == "managed":
                 self.compose(bundle, "--profile", "admin", "run", "--rm", "prepare-postgres")
             if render.data_mode(self.config, "postgres") != "local":

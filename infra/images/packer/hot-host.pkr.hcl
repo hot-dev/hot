@@ -13,11 +13,11 @@
 packer {
   required_plugins {
     amazon = {
-      version = "= 1.8.3"
+      version = "= 1.8.4"
       source  = "github.com/hashicorp/amazon"
     }
     googlecompute = {
-      version = "= 1.2.8"
+      version = "= 1.2.9"
       source  = "github.com/hashicorp/googlecompute"
     }
   }

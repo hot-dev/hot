@@ -40,6 +40,12 @@ Pinned installs are useful when you need to finish database migrations with an o
 
 **No database migrations.** 3.0.17 runs on a 3.0.16 database as is.
 
+**What to check in a self-hosted installation:**
+
+- **Deploy a new host image first.** 3.0.17 raises `minimum_renderer` to `2` because its local PostgreSQL image moves from Debian 12 (bookworm, glibc 2.36) to Debian 13 (trixie, glibc 2.41) and upgrades `pgvector` from 0.8.1 to 0.8.7. Existing self-hosted installations (including managed RDS, Cloud SQL, and existing PostgreSQL deployments) must build a host image from the `v3.0.17` tag and deploy it first; older host images (renderer `1`) refuse to deploy 3.0.17.
+- **One-time reindex on a local PostgreSQL volume.** On the first deploy of 3.0.17 with `data.postgres.mode = "local"`, the new `upgrade-postgres` job runs `REINDEX DATABASE` and `ALTER DATABASE ... REFRESH COLLATION VERSION` on `hot`, `postgres`, and `template1`, and updates `pgvector` to `0.8.7` (`ALTER EXTENSION vector UPDATE`). Writes and reads using an index being rebuilt stall briefly while the reindex runs; for a clean maintenance window on a large local database, run `drain-and-stop` first. Subsequent deploys are a no-op. Managed and existing PostgreSQL databases do not run `upgrade-postgres`.
+- **Updated self-host images and host tooling.** Upstream images move to PostgreSQL 18.7 / `pgvector` 0.8.7 (Debian 13), Valkey 8.1.12 (Debian 13), and `nginx/nginx-unprivileged` 1.30.8 (Alpine). A new host image also updates `cosign` to v3.1.6.
+
 **What to check in your configuration:**
 
 - `hot.worker.db-max-connections` (`HOT_WORKER_DB_MAX_CONNECTIONS`) and `hot.worker.db-reserved-connections` (`HOT_WORKER_DB_RESERVED_CONNECTIONS`) have been renamed to `hot.db.max-connections` (`HOT_DB_MAX_CONNECTIONS`) and `hot.db.reserved-connections` (`HOT_DB_RESERVED_CONNECTIONS`). There is no alias for the old names. An explicit `hot.db.max-connections` now sets the PostgreSQL pool size directly for any process (including API and App), rather than acting only as a ceiling on derived worker concurrency; `"auto"` derives from worker/task concurrency plus `hot.db.reserved-connections` (floor `10`, cap `50`).
