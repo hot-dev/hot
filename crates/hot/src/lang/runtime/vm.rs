@@ -700,6 +700,22 @@ struct ParallelFlowContext {
 }
 
 impl LexicalScope {
+    /// Root global namespace scope placed at `scope_stack[0]`. Always carries
+    /// `frame_id = 0` (reserved below `NEXT_FRAME_ID`'s starting value of `1`)
+    /// so `FrameLink::TOP_LEVEL` links top-level lambdas to this root scope
+    /// deterministically across VMs without per-VM mutation.
+    pub fn root_namespace() -> Self {
+        Self {
+            variables: NameMap::default(),
+            local_types: NameMap::default(),
+            local_implementations: NameMap::default(),
+            is_boundary: false,
+            frame_id: 0,
+            link: None,
+            call: false,
+        }
+    }
+
     pub fn new(scope_type: ScopeType, _parent_depth: Option<usize>) -> Self {
         Self {
             variables: NameMap::default(),
@@ -1367,7 +1383,7 @@ impl VirtualMachine {
         let register_count = program.entry_register_count as usize;
 
         // Initialize with a global namespace scope
-        let scope_stack = vec![LexicalScope::new(ScopeType::Namespace, None)];
+        let scope_stack = vec![LexicalScope::root_namespace()];
 
         // Get conf with defaults
         let conf = conf.unwrap_or_else(Val::map_empty);
@@ -2660,7 +2676,16 @@ impl VirtualMachine {
                         namespace_variables,
                         current_namespace,
                         replace_all,
+                        instruction_count: static_count,
                     } => {
+                        instruction_count += *static_count;
+                        if instruction_count > 10_000_000 {
+                            return Err(VmError::runtime_with_ip(
+                                "Instruction limit reached - too many instructions executed"
+                                    .to_string(),
+                                self.instruction_pointer,
+                            ));
+                        }
                         if *replace_all {
                             self.namespace_variables = Arc::clone(namespace_variables);
                         } else {
@@ -11344,10 +11369,7 @@ impl VirtualMachine {
 
             // Ensure at least a global namespace scope exists (defensive)
             if self.scope_stack.is_empty() {
-                self.scope_stack.push(LexicalScope::new(
-                    crate::lang::bytecode::ScopeType::Namespace,
-                    None,
-                ));
+                self.scope_stack.push(LexicalScope::root_namespace());
                 // Ensure ns exists for current namespace (avoid simultaneous borrow of self)
                 let cur_ns = self.current_namespace.clone();
                 let _ = self.ensure_namespace_has_ns_variable(&cur_ns);
@@ -12873,10 +12895,7 @@ impl VirtualMachine {
         self.namespace_registry.clear();
 
         // Reset scope stack to just the global namespace scope
-        self.scope_stack = vec![LexicalScope::new(
-            crate::lang::bytecode::ScopeType::Namespace,
-            None,
-        )];
+        self.scope_stack = vec![LexicalScope::root_namespace()];
 
         // Clear all registers to prevent accumulation, and shrink back to initial capacity
         self.register_base = 0;

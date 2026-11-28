@@ -539,7 +539,6 @@ fn a_compiled_lambda_owns_its_dec_constants() {
         closure_env: AHashMap::new(),
         defining_namespace: "::test".to_string(),
         is_lazy_param: false,
-        used_registers: vec![0],
         structural_hash_cache: Default::default(),
         defining_frame: None,
         result_params: Vec::new(),

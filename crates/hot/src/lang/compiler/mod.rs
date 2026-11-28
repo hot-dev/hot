@@ -1423,6 +1423,17 @@ impl Compiler {
             }
         }
 
+        // Seed namespace -> source file mappings from AST metadata so cached
+        // units (which skip `add_source_file` on UnitCache hits) retain accurate
+        // file paths without reading files back from disk.
+        for (ns_path, namespace) in &program.namespaces {
+            if let Some(ref source_file) = namespace.source_file {
+                self.namespace_to_file
+                    .entry(ns_path.to_string())
+                    .or_insert_with(|| source_file.clone());
+            }
+        }
+
         // Pass 1: Compile only type definitions.
         // Track the high-water mark of scratch registers across top-level
         // entry_point declarations so each independent declaration reuses low
@@ -3476,9 +3487,6 @@ impl Compiler {
                         closure_env.insert(var_name.clone(), crate::val::Val::Null);
                     }
 
-                    let used_registers = crate::lang::bytecode::LambdaInfo::compute_used_registers(
-                        &func_info.instructions,
-                    );
                     let lambda_info = crate::lang::bytecode::LambdaInfo {
                         parameters: func_info.param_names.clone(),
                         instructions: func_info.instructions.clone(),
@@ -3488,7 +3496,6 @@ impl Compiler {
                         closure_env,
                         defining_namespace: func_info.namespace.clone(),
                         is_lazy_param: false,
-                        used_registers,
                         structural_hash_cache: Default::default(),
                         defining_frame: None,
                         result_params: result_param_flags(&first_fn_def.args).unwrap_or_default(),
@@ -5016,9 +5023,6 @@ impl Compiler {
                 Instruction::Return { value: 0 },
             ];
 
-            // Pre-compute used registers
-            let used_registers =
-                crate::lang::bytecode::LambdaInfo::compute_used_registers(&lambda_instructions);
             let moves = self.plan_moves(&lambda_instructions, &[]);
 
             // Create the lambda info
@@ -5031,7 +5035,6 @@ impl Compiler {
                 closure_env: AHashMap::new(),
                 defining_namespace: self.current_namespace.clone(),
                 is_lazy_param: true,
-                used_registers,
                 structural_hash_cache: Default::default(),
                 defining_frame: None,
                 result_params: Vec::new(),
@@ -5411,9 +5414,6 @@ impl Compiler {
         // Use the higher of body_next_register or max_reg + 1 to ensure we have enough capacity
         let register_count = std::cmp::max(body_next_register, max_reg_in_instructions + 1);
 
-        // Pre-compute used registers for efficient save/restore during lambda execution
-        let used_registers =
-            crate::lang::bytecode::LambdaInfo::compute_used_registers(&lambda_instructions);
         let moves = self.plan_moves(&lambda_instructions, &parameters);
 
         let lambda_info = crate::lang::bytecode::LambdaInfo {
@@ -5425,7 +5425,6 @@ impl Compiler {
             closure_env,
             defining_namespace: self.current_namespace.clone(),
             is_lazy_param,
-            used_registers,
             structural_hash_cache: Default::default(),
             defining_frame: None,
             result_params: result_param_flags(&lambda.args).unwrap_or_default(),
@@ -5540,9 +5539,6 @@ impl Compiler {
             closure_env.insert(var_name.clone(), crate::val::Val::Null);
         }
 
-        // Pre-compute used registers for efficient save/restore
-        let used_registers =
-            crate::lang::bytecode::LambdaInfo::compute_used_registers(&thunk_instructions);
         let moves = self.plan_moves(&thunk_instructions, &[]);
 
         // Create LambdaInfo structure (zero parameters = thunk)
@@ -5555,7 +5551,6 @@ impl Compiler {
             closure_env,
             defining_namespace: self.current_namespace.clone(),
             is_lazy_param: false,
-            used_registers,
             structural_hash_cache: Default::default(),
             defining_frame: None,
             result_params: Vec::new(),
@@ -5837,10 +5832,6 @@ impl Compiler {
                 closure_env.insert(var_name.clone(), crate::val::Val::Null);
             }
 
-            // Pre-compute used registers for efficient save/restore
-            let used_registers =
-                crate::lang::bytecode::LambdaInfo::compute_used_registers(&func_info.instructions);
-
             let lambda_info = crate::lang::bytecode::LambdaInfo {
                 parameters: func_info.param_names.clone(),
                 instructions: func_info.instructions.clone(),
@@ -5850,7 +5841,6 @@ impl Compiler {
                 closure_env,
                 defining_namespace: func_info.namespace.clone(),
                 is_lazy_param: false,
-                used_registers,
                 structural_hash_cache: Default::default(),
                 defining_frame: None,
                 result_params: result_param_flags(&first_fn_def.args).unwrap_or_default(),

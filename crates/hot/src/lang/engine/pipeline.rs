@@ -2046,7 +2046,13 @@ impl Engine {
             }
         }
 
-        let cache_source_units = conf.is_some();
+        // Only persist SourcePath units in the on-disk UnitCache for named live
+        // projects (`conf.is_some() && project_name.is_some()`). Bundle builds
+        // (including `hot_worker`'s compile-on-miss path, which passes
+        // `Some(&worker_conf)` with `project_name = None`) extract into
+        // ephemeral `build-<uuid>` directories; caching those under UnitCache
+        // would leave unpruned `.ast.zst` and `.lock` files per deploy.
+        let cache_source_units = conf.is_some() && project_name.is_some();
 
         // Load source files
         for (idx, src_path) in src_paths.iter().enumerate() {

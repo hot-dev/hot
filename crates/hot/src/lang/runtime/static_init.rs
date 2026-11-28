@@ -43,6 +43,7 @@ pub enum StaticInitStep {
         namespace_variables: Arc<NamespaceVars>,
         current_namespace: String,
         replace_all: bool,
+        instruction_count: usize,
     },
     /// Execute `program.entry_point[range]` on the live VM.
     ExecuteDynamic(Range<usize>),
@@ -195,14 +196,16 @@ impl StaticInitPlan {
                     .map(|(ns, vars)| (ns, Arc::new(vars)))
                     .collect();
                 let replace_all = *pending_static_is_first;
+                let count = *pending_static_count;
                 *pending_static_is_first = false;
                 *pending_static_has_work = false;
-                *static_instruction_count += *pending_static_count;
+                *static_instruction_count += count;
                 *pending_static_count = 0;
                 steps.push(StaticInitStep::ApplyStatic {
                     namespace_variables: Arc::new(ns_vars),
                     current_namespace: current_namespace.to_string(),
                     replace_all,
+                    instruction_count: count,
                 });
             } else if *pending_static_is_first {
                 // First step will be dynamic; drop the pre-seeded ::hot::main
@@ -740,36 +743,48 @@ impl StaticInitPlan {
     }
 }
 
-/// Verify that no `ExecuteDynamic` step reads a register before defining it
-/// within the same dynamic range (ignoring self-moves `Move { dest, src }`
-/// where `dest == src` emitted solely for `last_result_register`).
+/// Verify that no `ExecuteDynamic` step reads a register whose most recent
+/// writer was a skipped static instruction (or never written dynamically).
+///
+/// Tracks the last writer (`Static` vs `Dynamic`) per register across the full
+/// instruction stream so reused scratch registers (`r0..rN`) overwritten by a
+/// static step between two dynamic ranges are still caught.
 fn verify_dynamic_ranges_self_contained(instrs: &[Instruction], steps: &[StaticInitStep]) -> bool {
-    // Registers left alive by an earlier dynamic range remain in `vm.registers`
-    // because `ApplyStatic` never overwrites registers. Only reads of registers
-    // written exclusively by a skipped `ApplyStatic` would observe stale state.
-    let mut defined_by_dynamic: AHashSet<RegisterId> = AHashSet::new();
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum RegWriter {
+        Static,
+        Dynamic,
+    }
+
+    let mut is_dynamic = vec![false; instrs.len()];
     for step in steps {
-        let StaticInitStep::ExecuteDynamic(range) = step else {
-            continue;
-        };
-        for instr in &instrs[range.clone()] {
-            if let Instruction::Move { dest, src } = instr
-                && dest == src
-            {
-                continue;
+        if let StaticInitStep::ExecuteDynamic(range) = step {
+            for flag in &mut is_dynamic[range.clone()] {
+                *flag = true;
             }
+        }
+    }
+
+    let mut last_writer: AHashMap<RegisterId, RegWriter> = AHashMap::new();
+    for (idx, instr) in instrs.iter().enumerate() {
+        if let Instruction::Move { dest, src } = instr
+            && dest == src
+        {
+            continue;
+        }
+        if is_dynamic[idx] {
             if let Some(ops) = crate::lang::moves::operands(instr) {
                 if ops
                     .all_reads()
-                    .any(|reg| !defined_by_dynamic.contains(&reg))
+                    .any(|reg| last_writer.get(&reg) != Some(&RegWriter::Dynamic))
                 {
                     return false;
                 }
                 if let Some(dest) = ops.write {
-                    defined_by_dynamic.insert(dest);
+                    last_writer.insert(dest, RegWriter::Dynamic);
                 }
                 if let Some(upd) = ops.update {
-                    defined_by_dynamic.insert(upd);
+                    last_writer.insert(upd, RegWriter::Dynamic);
                 }
             } else {
                 // Jump/branch: check any condition register operand.
@@ -781,10 +796,17 @@ fn verify_dynamic_ranges_self_contained(instrs: &[Instruction], steps: &[StaticI
                     _ => None,
                 };
                 if let Some(reg) = cond
-                    && !defined_by_dynamic.contains(&reg)
+                    && last_writer.get(&reg) != Some(&RegWriter::Dynamic)
                 {
                     return false;
                 }
+            }
+        } else if let Some(ops) = crate::lang::moves::operands(instr) {
+            if let Some(dest) = ops.write {
+                last_writer.insert(dest, RegWriter::Static);
+            }
+            if let Some(upd) = ops.update {
+                last_writer.insert(upd, RegWriter::Static);
             }
         }
     }
@@ -816,7 +838,10 @@ fn load_pure_static_constant(program: &BytecodeProgram, id: u32) -> Option<Val> 
             {
                 let mut clean = lambda.clone();
                 clean.closure_env.clear();
-                clean.defining_frame = None;
+                // Link to the root global namespace scope (`scope_stack[0]`,
+                // `frame_id = 0`) just like `self.current_frame_link()` at top
+                // level, so `lookup_from` stops before any caller frame.
+                clean.defining_frame = Some(crate::lang::bytecode::FrameLink::TOP_LEVEL);
                 return Some(Val::Box(Box::new(clean)));
             }
             Some(v.clone())
@@ -848,10 +873,10 @@ fn is_pure_static_val(val: &Val) -> bool {
         Val::Box(boxed) => {
             if let Some(lambda) = boxed.as_any().downcast_ref::<LambdaInfo>() {
                 // At top-level `entry_point` (outside any `EnterScope` or
-                // `BeginFlow`), `scope_stack` contains only the empty global
-                // `Namespace` scope, so a zero-capture lambda (e.g., `where`
-                // type predicates and pure top-level lambdas) captures nothing
-                // and has identical lookup semantics with `defining_frame = None`.
+                // `BeginFlow`), `scope_stack` contains only the root global
+                // `Namespace` scope (`frame_id = 0`), so a zero-capture lambda
+                // captures nothing and links deterministically to
+                // `FrameLink::TOP_LEVEL`.
                 return lambda.capture_vars.is_empty() && lambda.closure_env.is_empty();
             }
             boxed.as_any().is::<crate::lang::refs::NamespaceRef>()
@@ -1191,6 +1216,154 @@ get-tail fn (): Str { TAIL }
     }
 
     #[test]
+    fn pre_evaluated_top_level_lambda_does_not_leak_caller_locals() {
+        let (_dir, cached) = compile_with_std(&[(
+            "app.hot",
+            r#"
+::app ns
+
+lens (xs) { map(xs, length) }
+nested-lens (xs) { map(xs, (x) { length(x) }) }
+parallel-lens (xs) { pmap(xs, (x) { length(x) }) }
+
+run fn (): Map {
+    length "shadow"
+    {
+        direct: lens(["ab", "c"]),
+        nested: nested-lens(["ab", "c"]),
+        parallel: parallel-lens(["ab", "c"]),
+    }
+}
+"#,
+        )]);
+
+        let plan = cached.static_init_plan();
+        assert_eq!(
+            plan.dynamic_instruction_count, 31,
+            "zero-capture top-level lambdas should still fold statically"
+        );
+
+        let expected = crate::val!({
+            "direct": [2, 1],
+            "nested": [2, 1],
+            "parallel": [2, 1],
+        });
+        let cached_arc = Arc::new(cached);
+
+        // Verify on both interpreter default and JIT threshold = 1.
+        for conf in [None, Some(crate::val!({"jit": {"threshold": 1}}))] {
+            let res = Engine::call_function_with_cached_bytecode(
+                "::app/run",
+                &[],
+                Arc::clone(&cached_arc),
+                conf.as_ref(),
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+            )
+            .expect("cached call must not leak caller local 'length' into top-level lambda");
+            assert_eq!(res, expected);
+        }
+    }
+
+    #[test]
+    fn verify_dynamic_ranges_catches_register_overwritten_by_static_step() {
+        let mut program = BytecodeProgram::new();
+        let c1 = program.add_constant(Constant::Val(Val::Int(1)));
+        let c2 = program.add_constant(Constant::Val(Val::Int(2)));
+        let v_name = program.add_constant(Constant::Val(Val::from("x")));
+
+        // Simulated stream:
+        //   [0] Dynamic writes r0 = 1
+        //   [1] Static overwrites r0 = 2
+        //   [2] Dynamic reads r0 via StoreVar
+        let instrs = vec![
+            Instruction::LoadConst {
+                dest: 0,
+                constant: c1,
+            },
+            Instruction::LoadConst {
+                dest: 0,
+                constant: c2,
+            },
+            Instruction::StoreVar {
+                var_name: v_name,
+                value: 0,
+            },
+        ];
+        let steps = vec![
+            StaticInitStep::ExecuteDynamic(0..1),
+            StaticInitStep::ApplyStatic {
+                namespace_variables: Arc::new(IndexMap::new()),
+                current_namespace: "::hot::main".to_string(),
+                replace_all: false,
+                instruction_count: 1,
+            },
+            StaticInitStep::ExecuteDynamic(2..3),
+        ];
+        assert!(
+            !verify_dynamic_ranges_self_contained(&instrs, &steps),
+            "must reject dynamic read of r0 after a static step overwrote r0"
+        );
+    }
+
+    #[test]
+    fn bundle_compile_with_worker_conf_does_not_write_source_unit_cache_files() {
+        let dir = tempfile::TempDir::new().expect("tempdir");
+        let bundle_src = dir
+            .path()
+            .join("build-ephemeral-test")
+            .join("hot")
+            .join("src");
+        std::fs::create_dir_all(&bundle_src).expect("create bundle src");
+        std::fs::write(
+            bundle_src.join("app.hot"),
+            "::app ns\nhello fn (): Str { \"ok\" }\n",
+        )
+        .expect("write bundle source");
+
+        let cache_dir = crate::lang::cache::unit_cache::UnitCache::default_cache_dir();
+        let unit = crate::lang::cache::unit_cache::CompilationUnit::SourcePath {
+            name: "src".to_string(),
+            path: bundle_src.clone(),
+        };
+        let scoped_prefix = format!("{}_", unit.scoped_fs_id());
+
+        let worker_conf = crate::val!({"engine": {"threads": 2}});
+        let (_, _artifacts) = Engine::compile_project_for_cache(
+            &[bundle_src.to_string_lossy().to_string()],
+            Some(&worker_conf),
+            None, // Bundle compiles pass worker_conf with project_name = None
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+        )
+        .expect("bundle compile with worker_conf should succeed");
+
+        if let Ok(entries) = std::fs::read_dir(cache_dir) {
+            for entry in entries.flatten() {
+                let name = entry.file_name().to_string_lossy().to_string();
+                assert!(
+                    !name.starts_with(&scoped_prefix),
+                    "bundle compile must not write UnitCache artifact '{}' for ephemeral bundle dir",
+                    name
+                );
+            }
+        }
+    }
+
+    #[test]
     #[ignore = "manual microbenchmark for PR 3e before/after measurement"]
     fn bench_static_init_vs_full_execute() {
         let (_dir, cached) = compile_with_std(&[(
@@ -1275,21 +1448,70 @@ add-one fn (x: Int): Int { add(x, 1) }
         }
         let fast_us = fast_start.elapsed().as_micros() as f64 / iters as f64;
 
+        let cached_arc = Arc::new(cached);
+        // Warmup end-to-end cached call path
+        for _ in 0..5 {
+            let v = Engine::call_function_with_cached_bytecode(
+                "::app/add-one",
+                &[Val::Int(41)],
+                Arc::clone(&cached_arc),
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+            )
+            .unwrap();
+            assert_eq!(v, Val::Int(42));
+        }
+        let e2e_start = std::time::Instant::now();
+        for _ in 0..iters {
+            let v = Engine::call_function_with_cached_bytecode(
+                "::app/add-one",
+                &[Val::Int(41)],
+                Arc::clone(&cached_arc),
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+            )
+            .unwrap();
+            assert_eq!(v, Val::Int(42));
+        }
+        let e2e_us = e2e_start.elapsed().as_micros() as f64 / iters as f64;
+
+        let plan = cached_arc.static_init_plan();
         eprintln!(
-            "BENCH: entry_instrs={} static={} dynamic={} steps={} entry_regs={} max_fn_regs={} add_one_regs={} functions={} | full_execute={:.1}us/call static_init={:.1}us/call (vm_new={:.1}us init={:.1}us call={:.1}us) speedup={:.2}x",
-            cached.program.entry_point.len(),
+            "BENCH: entry_instrs={} static={} dynamic={} steps={} entry_regs={} max_fn_regs={} add_one_regs={} functions={} | full_execute={:.1}us/call static_init={:.1}us/call (vm_new={:.1}us init={:.1}us call={:.1}us) e2e_cached_call={:.1}us/call speedup={:.2}x",
+            cached_arc.program.entry_point.len(),
             plan.static_instruction_count,
             plan.dynamic_instruction_count,
             plan.steps.len(),
             entry_regs,
             max_fn_regs,
             add_one_regs,
-            cached.program.functions.len(),
+            cached_arc.program.functions.len(),
             full_us,
             fast_us,
             vm_new_ns as f64 / 1000.0 / iters as f64,
             init_ns as f64 / 1000.0 / iters as f64,
             call_ns as f64 / 1000.0 / iters as f64,
+            e2e_us,
             full_us / fast_us,
         );
     }

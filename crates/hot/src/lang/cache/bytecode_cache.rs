@@ -1561,7 +1561,6 @@ mod tests {
                 .collect(),
             defining_namespace: "::test".to_string(),
             is_lazy_param: true,
-            used_registers: vec![0],
             structural_hash_cache: Default::default(),
             defining_frame: None,
             result_params: Vec::new(),

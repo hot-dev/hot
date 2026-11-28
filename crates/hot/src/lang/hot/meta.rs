@@ -453,12 +453,25 @@ pub fn source(vm: &mut crate::lang::runtime::vm::VirtualMachine, args: &[Val]) -
                     // Add the type metadata to indicate this is a Source type
                     source_map.insert(Val::from("$type"), Val::from("::hot::meta/Source"));
 
-                    // Try to get file information from the source map
-                    // For now, we'll derive it from the namespace or use a default
+                    // Try to get file information from the source map, then AST
+                    // namespace metadata (present even on UnitCache hits).
                     let file_path = if let Some(file_content) =
                         vm.program.source_map.file_contents.keys().next()
                     {
                         file_content.clone()
+                    } else if let Some(source_file) = vm.get_hot_ast_arc().and_then(|ast| {
+                        ast.program
+                            .namespaces
+                            .get(&crate::lang::ast::NsPath::from_string(
+                                &function_info.namespace,
+                            ))
+                            .and_then(|ns| {
+                                ns.source_file
+                                    .as_ref()
+                                    .map(|p| p.to_string_lossy().into_owned())
+                            })
+                    }) {
+                        source_file
                     } else {
                         // Derive filename from namespace if possible
                         let namespace_parts: Vec<&str> =
