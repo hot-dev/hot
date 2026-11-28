@@ -20,7 +20,7 @@ concurrency:
   cancel-in-progress: false
 
 env:
-  RUST_TOOLCHAIN: 1.100.0
+  RUST_TOOLCHAIN: 1.100.1
   TAILWIND_VERSION: v4.3.5
   CARGO_INCREMENTAL: '0'
   CARGO_NET_RETRY: 2
