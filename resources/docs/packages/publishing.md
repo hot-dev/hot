@@ -122,7 +122,7 @@ Brief description of what this package does.
 Add to your `hot.hot`:
 
 \`\`\`hot
-deps: {
+hot.project.my-app.deps {
   "your-org/your-package": {
     "git": "git@github.com:your-org/hot-packages.git",
     "path": "packages/your-package",

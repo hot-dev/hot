@@ -132,28 +132,28 @@ check-inventory fn (items: Vec): Map { {available: true} }
 calculate-shipping fn (order: Map): Map { {cost: 10} }
 
 // @doc: combining-flows
-process-order fn (order: Map): Result {
+process-order fn (order: Map): Map {
   // Validate first (conditional)
-  validation cond {
+  cond {
     is-null(order.items) => { err("No items") }
     eq(length(order.items), 0) => { err("Empty order") }
-    => { ok(order) }
-  }
+    => {
+      // Then enrich in parallel (returns a map)
+      enriched parallel {
+        customer fetch-customer(order.customer-id)
+        inventory check-inventory(order.items)
+        shipping calculate-shipping(order)
+      }
 
-  // Then enrich in parallel (returns a map)
-  enriched parallel {
-    customer fetch-customer(order.customer-id)
-    inventory check-inventory(order.items)
-    shipping calculate-shipping(order)
+      // Return combined result
+      {
+        order: order,
+        customer: enriched.customer,
+        inventory: enriched.inventory,
+        shipping: enriched.shipping
+      }
+    }
   }
-
-  // Return combined result (access via enriched.*)
-  ok({
-    order: order,
-    customer: enriched.customer,
-    inventory: enriched.inventory,
-    shipping: enriched.shipping
-  })
 }
 // @end: combining-flows
 
@@ -360,6 +360,18 @@ meta ["test"] fn () {
   assert-eq("/users/user-123", result.data.user.path, "inline parallel user")
   // Stub returns non-empty data, so this is "returning-customer"
   assert-eq("returning-customer", result.status, "inline cond status")
+}
+
+test-combining-flows
+meta ["test"] fn () {
+  order {customer-id: "cust-1", items: ["item-a"]}
+  result process-order(order)
+  assert-eq("cust-1", result.customer.id, "customer enriched")
+  assert-eq(true, result.inventory.available, "inventory checked")
+  assert-eq(10, result.shipping.cost, "shipping calculated")
+
+  assert(is-err(process-order({customer-id: "cust-1", items: null})), "null items rejected")
+  assert(is-err(process-order({customer-id: "cust-1", items: []})), "empty items rejected")
 }
 
 test-match-inline-returns-value

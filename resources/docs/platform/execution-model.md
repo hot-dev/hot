@@ -5,10 +5,8 @@ description: "Understand how Hot connects events, handlers, runs, retries, tasks
 # Platform Execution Model
 
 The platform execution model describes how Hot creates and connects durable
-execution units. It is distinct from the
-[Language Evaluation Model](/docs/language/execution-model), which describes
-how expressions, arguments, flows, and Results behave inside one run or task
-attempt.
+execution units. For how expressions, arguments, flows, and Results behave
+inside a single run or task attempt, see [Hot Language](/docs/language#how-hot-evaluates).
 
 ## The Lifecycle
 

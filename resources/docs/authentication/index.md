@@ -4,11 +4,11 @@ description: "Use API keys, service keys, and sessions with the Hot API, includi
 
 # Authentication
 
-The [Hot runtime API](/docs/api) supports three credential types for authenticating requests. All are passed in the `Authorization` header as Bearer tokens and scoped to an environment.
+The [Hot runtime API](/docs/api) supports three environment-scoped credential types (API Key, Service Key, and Session), while [org-level management routes](/docs/api/management) use an Org API Key. All four are passed in the `Authorization` header as Bearer tokens.
 
 | Credential | Token Format | Lifetime | Purpose |
 |-----------|-------------|----------|---------|
-| **API Key** | `hot_<uuid>_<secret>` | Long-lived | Full environment access for you and your team |
+| **API Key** | `hot_<uuid>_<secret>` | Long-lived | Full or restricted environment access for you and your team |
 | **Service Key** | `<uuid>_<secret>` | Long-lived (optional expiry) | Permission-scoped access for your customers and integrations |
 | **Session** | `s_<uuid>_<secret>` | Short-lived (1h default, 24h max) | Ephemeral, permission-scoped access, such as a backend acting for a browser visitor |
 | **Org API Key** | `hot_<uuid>_<secret>` | Long-lived (optional expiry) | Creating and managing sub-organizations, their environments and API keys |
@@ -81,7 +81,7 @@ Revoked and expired keys remain visible for audit purposes. Service keys can als
 
 ## Sessions
 
-**Sessions** are short-lived tokens with granular permissions. Use them when you need to grant temporary, narrowly scoped access — for example, giving a browser client read-only access to a specific stream.
+**Sessions** are short-lived tokens with granular permissions. Use them when you need to grant temporary, narrowly scoped access — for example, a backend proxy reading a specific stream on a user's behalf.
 
 Sessions can only be created by API keys (not by other sessions or service keys). The session's permissions must be a subset of the parent API key's permissions.
 

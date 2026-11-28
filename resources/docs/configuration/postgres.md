@@ -337,7 +337,7 @@ connections per transaction can keep working. Two cautions:
 Hot turns PostgreSQL's JIT compilation off on its connections. Its queries
 are short lookups, and under row-level security their cost estimates can
 cross the JIT thresholds, so compiling them takes longer than running them.
-Set `db.jit = true` to leave it on.
+Set `hot.db.jit true` to leave it on.
 
 ## Reference
 

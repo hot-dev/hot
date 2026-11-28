@@ -34,7 +34,7 @@ fn (data: Any): Any {
 test-greet-demo
 meta ["test"]
 fn () {
-  assert-eq(greet-meta("World"), "Hello, World!")
+  assert-eq("Hello, World!", greet-meta("World"))
 }
 // @end: meta-vector-form
 
@@ -70,7 +70,7 @@ type {
 test-add-demo
 meta ["test"]
 fn () {
-  assert-eq(add-demo(1, 2), 3)
+  assert-eq(3, add-demo(1, 2))
 }
 
 test-greet-check

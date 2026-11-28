@@ -27,19 +27,24 @@ a Slack or Telegram adapter would use. Each slash command is one
 `on-event` handler in the agent, so the Agent Graph stays readable as
 the agent grows.
 
-Run it with two terminals:
+Run it with two terminals. First, start Hot Dev in Terminal 1:
 
 ```bash
 git clone https://github.com/hot-dev/hot-demos
 cd hot-demos/hot-chat
-hot dev --open                  # terminal 1 — both agents
-cp .env.example .env && npm install && npm run dev   # terminal 2 — UI
+hot dev --open
 ```
 
-The UI needs a Hot API key in `.env` before it can reach the agents. Live LLM
-replies also need `ANTHROPIC_API_KEY` or `OPENAI_API_KEY`. Without one, the
-agents still store and recall notes, and LLM-backed commands return an offline
-notice. The [Hot Chat](/docs/demos/hot-chat) page has the full steps.
+Create an API key in the Hot App at `http://localhost:4680` (**API Keys → Create API Key**), then start the Next.js UI in Terminal 2:
+
+```bash
+cd hot-demos/hot-chat
+cp .env.example .env
+# set HOT_API_KEY in .env to the key you created above
+npm install && npm run dev
+```
+
+Live LLM replies also need `ANTHROPIC_API_KEY` or `OPENAI_API_KEY` in the Hot App's environment context. Without one, the agents still store and recall notes, and LLM-backed commands return an offline notice. The [Hot Chat](/docs/demos/hot-chat) page has the full steps.
 
 ## Identity Vocabulary
 

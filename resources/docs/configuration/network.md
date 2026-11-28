@@ -163,7 +163,7 @@ No setting makes these reachable from deployed code:
 IPv4 addresses written in IPv6 form, such as `::ffff:169.254.169.254`, are
 checked as the IPv4 address they carry.
 
-`network.allow-private = true`, the earlier all-or-nothing setting, now allows
+`hot.network.allow-private true`, the earlier all-or-nothing setting, now allows
 every private address but no longer reaches anything in this list. Prefer the
 explicit allowlists.
 
@@ -241,14 +241,18 @@ variables.
   logs a warning at startup. To audit DNS, set `box.guest-dns` to resolvers you
   log.
 
-A task worker on the Docker backend doesn't apply `network.egress-proxy`, so its
-guests would connect directly, past the proxy. With Hot Box on, it refuses to start
-with a proxy set. Set `HOT_BOX_BACKEND=kata`, which needs Linux with KVM and a Hot
-built with Kata support, or unset the proxy. With `HOT_ENV` unset or `development`,
-you can also turn Hot Box off with `HOT_BOX_ENABLED=false`: the task worker then
-starts, runs no box tasks, and its code tasks use the proxy. The same refusal applies
-to `hot dev` and `hot test`, which default to Docker: their task worker logs the error
-and doesn't run, while the other services keep running, so tasks stay queued.
+A task worker on the Docker backend doesn't apply `network.egress-proxy`,
+`network.deny-cidrs`, `network.allow-cidrs`, or `engine.isolation`, so its
+guests would connect directly, past those controls. With Hot Box on, it refuses
+to start with `network.egress-proxy` set (and outside local development, also
+refuses `network.deny-cidrs`, `network.allow-cidrs`, or `engine.isolation`; in
+local dev it logs a warning for those). Set `HOT_BOX_BACKEND=kata`, which needs
+Linux with KVM and a Hot built with Kata support, or unset the proxy. With
+`HOT_ENV` unset or `development`, you can also turn Hot Box off with
+`HOT_BOX_ENABLED=false`: the task worker then starts, runs no box tasks, and its
+code tasks use the proxy. The same refusal applies to `hot dev` and `hot test`,
+which default to Docker: their task worker logs the error and doesn't run, while
+the other services keep running, so tasks stay queued.
 
 With `HOT_ENV` set to `production` or `staging`, a task worker refuses the Docker
 backend whether Hot Box is on or off and whether or not a proxy is set, so it needs
@@ -274,8 +278,7 @@ registry's redirects, which nothing checks against the deny list. A registry you
 code names can therefore steer the pull's requests to other addresses, including
 private ones. A Docker Hub image can do the same without a redirect: its manifest
 can give a layer other addresses, in the `urls` of that layer's descriptor, and
-containerd tries those before the registry. Whether Docker Hub accepts such an
-image has not been checked. Either way the pull's timing can tell the image's
+containerd tries those before the registry. Either way the pull's timing can tell the image's
 author something about what answered, and so can the failure message, which for
 a Docker Hub image still tells a refusal apart from a dropped connection.
 
@@ -307,7 +310,7 @@ sockets may still work when the image and kernel permit them.
 Kata hosts must install `nftables`; both the bundled host setup and production
 AMI setup install it. Bridge traffic permits only IPv4 and ARP from each guest,
 with its assigned MAC and source IP. VLAN-tagged frames are rejected. The pinned
-[CNI bridge v1.9.1](https://github.com/containernetworking/plugins/blob/v1.9.1/plugins/main/bridge/bridge.go)
+[CNI bridge v1.10.0](https://github.com/containernetworking/plugins/blob/v1.10.0/plugins/main/bridge/bridge.go)
 supports the MAC spoof check and bridge port isolation used by the worker.
 
 ## Box command compatibility

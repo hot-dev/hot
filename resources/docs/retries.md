@@ -8,8 +8,9 @@ Hot supports automatic retries for:
 
 - **Event handlers** (`meta {on-event: "...", retry: ...}`)
 - **Scheduled functions** (`meta {schedule: "...", retry: ...}`)
+- **Code tasks** (`::hot::task/start` with `::hot::task/TaskOptions({retry: ...})`)
 
-Retries are configured with the `retry` metadata field.
+Retries for event handlers and scheduled functions are configured with the `retry` metadata field; code tasks pass the same `retry` shape inside `TaskOptions`.
 
 > `retry` does **not** apply to synchronous request/response surfaces like MCP tool calls and webhook invocations.
 
@@ -42,10 +43,10 @@ retry: {
 | `attempts` (or simple number) | Maximum retry attempts | `0` (disabled) |
 | `delay` | Base delay between retries (ms) | `1000` |
 | `backoff` | Delay strategy: `"fixed"`, `"exponential"`, `"linear"` | `"fixed"` |
-| `max_delay` | Delay cap for backoff strategies (ms) | `300000` |
+| `max_delay` | Delay cap for backoff strategies (ms); note snake_case (`max_delay`) | `300000` |
 | `jitter` | Add random jitter (about +/-10%) | `false` |
 
-Backoff formulas:
+Backoff formulas (`attempt` is 0-indexed, so `0` is the first retry):
 
 - `"fixed"`: `delay`
 - `"exponential"`: `delay * 2^attempt`
@@ -71,10 +72,10 @@ In Hot App, retries are shown with retry badges (for example `↻1`, `↻2`) and
 
 Retry values are clamped to configured platform limits:
 
-| Setting | Environment Variable | Default |
-|---------|----------------------|---------|
-| Max attempts | `HOT_RETRY_MAX_ATTEMPTS` | `10` |
-| Max delay | `HOT_RETRY_MAX_DELAY_MS` | `3600000` (1 hour) |
-| Default delay | `HOT_RETRY_DEFAULT_DELAY_MS` | `1000` |
+| Setting | Config Key | Environment Variable | Default |
+|---------|------------|----------------------|---------|
+| Max attempts | `hot.retry.max-attempts` | `HOT_RETRY_MAX_ATTEMPTS` | `10` |
+| Max delay | `hot.retry.max-delay-ms` | `HOT_RETRY_MAX_DELAY_MS` | `3600000` (1 hour) |
+| Default delay | `hot.retry.default-delay-ms` | `HOT_RETRY_DEFAULT_DELAY_MS` | `1000` |
 
-Values below minimum delay are raised, and values above configured limits are capped.
+Delays below the `100ms` minimum floor are raised to `100ms`, and values above configured limits are capped.

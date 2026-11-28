@@ -17,6 +17,9 @@ Add `webhook` metadata to any function to expose it as a webhook endpoint. The r
 ```hot
 ::myapp::slack ns
 
+HttpRequest ::hot::http/HttpRequest
+HttpResponse ::hot::http/HttpResponse
+
 on-slack-event
 meta {webhook: {service: "slack", path: "/events"}}
 fn (request: HttpRequest): HttpResponse {
@@ -33,6 +36,8 @@ This registers a `POST /events` endpoint under the `slack` service. External ser
 ::myapp::payments ns
 
 ::stripe-wh ::stripe::webhooks
+HttpRequest ::hot::http/HttpRequest
+HttpResponse ::hot::http/HttpResponse
 
 stripe-payment
 meta {
@@ -42,7 +47,7 @@ meta {
     method: "POST",
     name: "stripe_payment_handler",
     description: "Handle Stripe payment webhook events",
-    auth: "required"
+    auth: "none"
   }
 }
 fn (request: HttpRequest): HttpResponse {

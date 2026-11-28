@@ -104,7 +104,7 @@ Press `Ctrl+Space` to trigger autocomplete manually.
 Jump to where a function, type or local variable is defined:
 
 - `F12` or `Cmd+Click` — Go to definition
-- `Cmd+Shift+F12` — Peek definition (inline)
+- `Option+F12` (`Alt+F12` on Windows/Linux) — Peek definition (inline)
 - `Shift+F12` — Find all references, across every file in the project
 
 A precondition's `%.amount` is the parameter `amount`: it is found as a
@@ -199,6 +199,9 @@ The server supports these methods:
 | `workspace/symbol` | The project's definitions by name |
 | `textDocument/semanticTokens/full`, `textDocument/semanticTokens/range` | Semantic tokens |
 | `textDocument/formatting` | The document as `hot fmt` formats it |
+| `workspace/didChangeWatchedFiles` | Re-checks the project when files change on disk |
+
+`textDocument/rangeFormatting` and `textDocument/codeAction` are not yet supported.
 
 Semantic tokens use the standard token types `namespace`, `type`, `struct`,
 `enum`, `enumMember`, `function`, `parameter`, `variable`, `property` and
@@ -250,24 +253,6 @@ Then configure `lsp-mode`:
       :major-modes '(hot-mode)
       :server-id 'hot-lsp)))
 ```
-
-### Supported Capabilities
-
-| Capability | Supported |
-|------------|-----------|
-| `textDocument/completion` | ✅ |
-| `textDocument/hover` | ✅ |
-| `textDocument/definition` | ✅ |
-| `textDocument/references` | ✅ |
-| `textDocument/formatting` | ✅ |
-| `textDocument/publishDiagnostics` | ✅ |
-| `textDocument/signatureHelp` | ✅ |
-| `workspace/symbol` | ✅ |
-| `workspace/didChangeWatchedFiles` | ✅ |
-| `textDocument/rename` | ❌ Not yet supported |
-| `textDocument/rangeFormatting` | ❌ Not yet supported |
-| `textDocument/documentSymbol` | ❌ Not yet supported |
-| `textDocument/codeAction` | ❌ Not yet supported |
 
 ## Commands
 

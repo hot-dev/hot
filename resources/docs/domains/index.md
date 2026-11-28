@@ -6,7 +6,7 @@ description: "Configure custom domains for Hot Cloud apps, including DNS, certif
 
 **Custom Domains** let you map your own domain names (e.g., `mcp.example.com`, `webhook.example.com`) to your Hot Dev environment. Instead of your customers connecting to `api.hot.dev`, they connect to your branded domain.
 
-> **Pro plan required.** Custom domains are available on Pro and Scale plans. If you're on the Starter plan, the Domains page shows an upgrade prompt.
+> **Pro plan required.** On Hot Cloud, custom domains are available on Pro and Scale plans. On Free and Starter plans, the Domains page shows an upgrade prompt. Self-hosted open source builds do not include a built-in domain provider — see [Self-Hosted Installations](#self-hosted-installations).
 
 Plan limits: Pro allows up to 5 custom domains per organization, Scale up to 25, and Self-Host is unlimited.
 

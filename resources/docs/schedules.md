@@ -137,7 +137,7 @@ Use the `hot:schedule:new` event to create a schedule:
 send("hot:schedule:new", {
   fn: "::myapp::orders/process-order",
   args: [{order_id: "12345"}],
-  schedule: "2024-01-15T10:30:00Z"
+  schedule: "2026-11-15T10:30:00Z"
 })
 
 // Schedule for 10 minutes from now
@@ -168,7 +168,7 @@ The `hot:schedule:new` event payload uses:
 |-------|------|----------|-------------|
 | `fn` | `Str` or function reference | Yes | Target function (for example `::myapp::jobs/process`) |
 | `args` | `Vec` | No | Arguments the function is called with. Defaults to `[]` when omitted/null. |
-| `schedule` | `Str` or `DateTime` | Yes | When to run (one-time or recurring expression) |
+| `schedule` | `Str` | Yes | When to run (one-time or recurring expression) |
 
 A schedule is one call: a function, a time and its arguments. Two schedules of
 one function at one time both fire, as long as their `args` differ. Sending the
@@ -189,7 +189,7 @@ The `schedule` field supports multiple formats:
 
 | Format | Example | Description |
 |--------|---------|-------------|
-| ISO 8601 datetime | `"2024-01-15T10:30:00Z"` | Execute at exact time |
+| ISO 8601 datetime | `"2026-11-15T10:30:00Z"` | Execute at exact time |
 | Duration | `"10 minutes"`, `"2h"`, `"1 day 3 hours"` | Execute after duration |
 | Natural language | `"in 10 minutes"`, `"2 hours from now"` | Human-friendly durations |
 | Cron expression | `"0 30 9 * * MON"` | Recurring schedule |
@@ -251,7 +251,8 @@ time, and fires in the new build:
 
 - If the new build still defines the function, the schedule calls it with the
   arguments it was created with. When the arguments no longer fit the function,
-  the run fails and says why, and follows the function's `retry` meta.
+  the run fails and says why. Dynamic schedules do not automatically inherit
+  function-level `retry` metadata.
 - If the new build doesn't define the function, the run fails as the schedule
   fires, and the schedule is cancelled with `function not defined in the
   deployed build` as its `deactivation-reason`, so a recurring schedule stops.

@@ -83,7 +83,7 @@ trace.
 |-------|-------------|
 | `running` | Worker is executing the function |
 | `succeeded` | Function completed successfully |
-| `failed` | Function threw an error or timed out |
+| `failed` | Function returned an unhandled `Err`, called `fail()`, or timed out |
 | `cancelled` | Run was cancelled before completion |
 | `pending_retry` | Function failed but will be retried automatically |
 
@@ -394,32 +394,30 @@ Stream data to clients in real-time using `::hot::stream/data`.
 **Hot code** — emit chunks as they arrive:
 
 ```hot
+::messages ::anthropic::messages
+
 handle-chat
 meta { on-event: "chat:message" }
 fn (event) {
-  // Call a streaming AI API
-  response ::anthropic::messages/post-stream({
+  // Call a streaming AI API (requires the hot.dev/anthropic package)
+  request ::messages/MessagesPostRequest({
     model: "claude-sonnet-4-20250514",
     max_tokens: 4096,
     messages: [{role: "user", content: event.data.message}]
   })
+  response ::messages/post-stream(request)
 
-  // Process stream and emit chunks to the client
-  process-stream(response.body, "")
-}
-
-// Recursive stream processor
-process-stream fn (iter, accumulated: Str): Str {
-  result next(iter)
-  cond {
-    result.done => { accumulated }
-    => {
-      delta or(result.value.data.delta.text, "")
-      // Emit chunk to client in real-time
-      ::hot::stream/data("ai:delta", { text: delta })
-      process-stream(iter, concat(accumulated, delta))
+  // Emit each non-empty text delta to the client in real time
+  reduce(response.body, (acc, chunk) {
+    delta chunk.data.delta.text
+    cond {
+      delta => {
+        ::hot::stream/data("ai:delta", {text: delta})
+        concat(acc, delta)
+      }
+      => { acc }
     }
-  }
+  }, "")
 }
 ```
 

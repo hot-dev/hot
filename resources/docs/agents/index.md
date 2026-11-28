@@ -366,13 +366,14 @@ hot.project.support.deps {
 `hot.dev/hot-ai` provides the low-level building blocks under `::ai::*`:
 sessions, memory, RAG, chat loops, tools, and skills.
 [`hot.dev/hot-ai-agent`](/pkg/hot.dev/hot-ai-agent) adds `::ai::agent::*`, the
-harness code that many agents otherwise write again. It needs Hot 3.0.2 or
-later. Add both to your project's deps, at the versions on their package pages:
+harness code that many agents otherwise write again. `hot.dev/hot-ai` 1.11.0
+needs Hot 3.0.16 (`hot.dev/hot-ai-agent` 1.5.6 needs Hot 3.0.2 or later). Add
+both to your project's deps, at the versions on their package pages:
 
 ```hot
 hot.project.support.deps {
-  "hot.dev/hot-ai": "1.9.3",
-  "hot.dev/hot-ai-agent": "1.5.4",
+  "hot.dev/hot-ai": "1.11.0",
+  "hot.dev/hot-ai-agent": "1.5.6",
 }
 ```
 

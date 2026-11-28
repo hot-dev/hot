@@ -184,8 +184,8 @@ meta ["test"] fn () {
   assert-eq("NYC", city, "city")
 }
 // @result: property-access
-// user.name         → "Alice"
-// user.address.city → "NYC"
+// user-demo.name         → "Alice"
+// user-demo.address.city → "NYC"
 // @end: property-access
 
 test-vec-indexing

@@ -119,6 +119,7 @@
   font-size: 0.875rem;
   font-family: var(--font-mono);
   font-variant-ligatures: none;
+  overflow-wrap: anywhere;
 }
 
 .dark .docs-content code:not(pre code) {
@@ -221,17 +222,23 @@
   color: rgb(156 163 175);
   cursor: pointer;
   font-size: 0.875rem;
+  text-decoration: none;
   transition: opacity 0.15s;
 }
 
 .docs-content h2[id]:hover .anchor-link,
-.docs-content h3[id]:hover .anchor-link {
+.docs-content h3[id]:hover .anchor-link,
+.docs-content h2[id] .anchor-link:focus-visible,
+.docs-content h3[id] .anchor-link:focus-visible {
   opacity: 1;
 }
 
 .docs-content h2[id] .anchor-link:hover,
-.docs-content h3[id] .anchor-link:hover {
+.docs-content h3[id] .anchor-link:hover,
+.docs-content h2[id] .anchor-link:focus-visible,
+.docs-content h3[id] .anchor-link:focus-visible {
   color: rgb(59 130 246);
+  text-decoration: none;
 }
 
 .dark .docs-content h2[id] .anchor-link,
@@ -240,13 +247,26 @@
 }
 
 .dark .docs-content h2[id] .anchor-link:hover,
-.dark .docs-content h3[id] .anchor-link:hover {
+.dark .docs-content h3[id] .anchor-link:hover,
+.dark .docs-content h2[id] .anchor-link:focus-visible,
+.dark .docs-content h3[id] .anchor-link:focus-visible {
   color: rgb(96 165 250);
 }
 
 .anchor-link.copied {
   color: rgb(34 197 94) !important;
   opacity: 1 !important;
+}
+
+/* Keyboard-selected search result */
+#search-results a[data-selected="true"] {
+  background-color: rgb(243 244 246);
+  box-shadow: inset 3px 0 0 #ef4444;
+}
+
+.dark #search-results a[data-selected="true"] {
+  background-color: rgb(55 65 81 / 0.65);
+  box-shadow: inset 3px 0 0 #f87171;
 }
 
 .docs-content ul, .docs-content ol {

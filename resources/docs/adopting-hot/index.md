@@ -91,7 +91,15 @@ than fetching them implicitly from unrelated process state.
 
 ## 3. Connect the Existing Application
 
-Applications can publish events through the Hot HTTP API:
+With `hot dev` running, create a local API key in the Hot App at
+`http://localhost:4680` (**API Keys → Create API Key**) and export it in your
+shell:
+
+```bash
+export HOT_API_KEY="hot_..."
+```
+
+Applications can then publish events through the Hot HTTP API:
 
 ```bash
 curl -X POST http://localhost:4681/v1/events \

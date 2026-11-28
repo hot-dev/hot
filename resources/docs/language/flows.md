@@ -22,7 +22,7 @@ matching, and parallel flows make alternative execution strategies explicit.
 
 ## Two Ways to Use Flows
 
-Every flow can be used in two ways:
+Every block flow (`serial`, `parallel`, `cond`, `cond-all`, `match`, `match-all`) can be used in two ways (pipes `|>` are inline expressions only):
 
 **1. With `fn`** — defines a function whose body uses that flow's scheduling
 and result rules:
@@ -128,11 +128,11 @@ Give branches names for debugging or result identification:
 Any expression that returns a boolean works:
 
 ```hot
-validate fn cond (user: Map): Result {
+validate fn cond (user: Map): Map {
   is-null(user.email) => { err("Email required") }
   not(valid-email(user.email)) => { err("Invalid email") }
   lt(length(user.password), 8) => { err("Password too short") }
-  => { ok(user) }
+  => { user }
 }
 ```
 
@@ -508,10 +508,10 @@ classify fn cond (x: Int): Str {
 }
 
 // Inline flow expression inside a function body
-process fn (data: Map?): Result {
+process fn (data: Map?): Map {
   result cond {
     is-null(data) => { err("No data") }
-    => { ok(data) }
+    => { data }
   }
   result
 }

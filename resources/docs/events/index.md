@@ -98,7 +98,7 @@ Response payload fields include:
 | `hot:schedule:new` | Create a dynamic one-time or recurring schedule | `{fn: "::ns/var", args: [...], schedule: "..."}` |
 | `hot:schedule:cancel` | Cancel a dynamic schedule | `{schedule-id: "uuid"}` or `{fn: "::ns/var"}` |
 
-These handlers are defined in `hot/pkg/hot-std/src/hot/lang.hot`.
+These handlers are defined in [`::hot::lang`](/pkg/hot.dev/hot-std/hot/lang).
 
 > The `hot:` namespace is reserved for system behavior. Prefer your own event namespace (for example `user:created`, `billing:invoice-paid`) for application events.
 

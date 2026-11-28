@@ -167,14 +167,14 @@ events and tasks, execute Hot code or containers, and report results back.
 - Process event handlers and scheduled jobs
 - Execute in isolated contexts for security
 
-[Learn more about Workers →](/docs/events)
+[Learn more about Workers →](/docs/platform/execution-model)
 
 ## Platform Components
 
 | Component | Purpose |
 |-----------|---------|
 | [Hot API](/docs/api) | API for executing functions, sending events, and managing files |
-| [Workers](/docs/events) | Execution engine for running Hot code |
+| [Workers](/docs/platform/execution-model) | Execution engine for running Hot code (see [Worker configuration](/docs/configuration#worker)) |
 | [Alerts](/docs/alerts) | Monitor your applications with notifications for run failures, deployments, and custom events |
 | [MCP Services](/docs/mcp) | Expose Hot functions as MCP tools for AI agents |
 | [Webhooks](/docs/webhooks) | Turn Hot functions into webhook endpoints for external services |
@@ -182,6 +182,22 @@ events and tasks, execute Hot code or containers, and report results back.
 | [Hot App](/docs/app) | Real-time monitoring and debugging interface |
 
 ## Deployment Options
+
+### Local Development (`hot dev`)
+
+Run the full platform locally in a single command with embedded SQLite storage and queues:
+
+```bash
+hot dev
+```
+
+[Follow the Getting Started guide →](/docs/getting-started)
+
+### Self-Hosted
+
+Run the Hot API, App, Worker, Task Worker, and Scheduler on your own infrastructure manually or with the preview AWS and Google Cloud OpenTofu stacks.
+
+[Read the Self-Hosting guide →](/docs/self-hosting)
 
 ### Hot Cloud (Managed)
 

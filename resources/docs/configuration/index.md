@@ -25,15 +25,16 @@ hot conf generate all
 You can also generate component-specific templates for self-hosting:
 
 ```bash
-hot conf generate api        # API server config
-hot conf generate app        # App server config
-hot conf generate worker     # Worker config
-hot conf generate scheduler  # Scheduler config
+hot conf generate api          # API server config
+hot conf generate app          # App server config
+hot conf generate worker       # Worker config
+hot conf generate task-worker  # Task worker config
+hot conf generate scheduler    # Scheduler config
 ```
 
 A deployment sets `HOT_ENV=production`, and the app also needs
 `HOT_APP_SESSION_SECRET` and the
-[`self-host` experience](/docs/configuration/accounts#product-experience). With
+[`self-host` experience](/docs/configuration/accounts#product-experience). See [Self-Hosting](/docs/self-hosting) for the full self-hosting overview, including the preview AWS and Google Cloud OpenTofu stacks. With
 `HOT_ENV` unset, Hot runs in local development mode: the app signs every visitor
 in on a loopback address, and on a network address it signs nobody in by itself
 and refuses to start without a session secret.
@@ -234,9 +235,10 @@ Redis is needed only when `hot.queue.type` is `redis`.
 
 `hot.redis.ca-cert` holds the certificates themselves, not a path. To read them
 from a file, set `HOT_REDIS_CA_CERT_FILE` (see
-[Secrets from Files](#secrets-from-files)). The templates that
-`hot conf generate` prints set `hot.redis.uri` to `redis://localhost:6379`
-unless `HOT_REDIS_URI` is set.
+[Secrets from Files](#secrets-from-files)). `hot conf generate all` sets
+`hot.redis.uri` to `redis://localhost:6379` unless `HOT_REDIS_URI` is set,
+while the component templates (`api`, `app`, `worker`, `task-worker`,
+`scheduler`) default `hot.redis.uri` to `""` unless `HOT_REDIS_URI` is set.
 
 ## Service Tuning
 
