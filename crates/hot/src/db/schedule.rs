@@ -299,8 +299,16 @@ pub fn normalize_recurring_schedule_expression(expr: &str) -> Result<String, Str
         );
     }
 
-    if parse_cron(expr).is_ok() {
-        return Ok(expr.to_string());
+    let cron_err = match parse_cron(expr) {
+        Ok(_) => return Ok(expr.to_string()),
+        Err(e) => e,
+    };
+
+    // Do not fall back to `english_to_cron` for malformed cron syntax: its
+    // tokenizer ignores `*`, so expressions like `mon * * * *` or `0 0 * * jan`
+    // would be partially tokenized as English instead of reporting the cron error.
+    if expr.contains('*') {
+        return Err(format!("Invalid cron expression '{}': {}", expr, cron_err));
     }
 
     if is_one_time_schedule(expr) {
@@ -323,8 +331,8 @@ pub fn normalize_recurring_schedule_expression(expr: &str) -> Result<String, Str
             Ok(converted_cron)
         }
         Err(_) => Err(format!(
-            "Could not parse '{}' as a cron expression or a supported English schedule",
-            expr
+            "Could not parse '{}' as a cron expression ({}) or a supported English schedule",
+            expr, cron_err
         )),
     }
 }
@@ -2606,6 +2614,62 @@ mod tests {
             assert_eq!(
                 normalize_recurring_schedule_expression(expr).as_deref(),
                 Ok(expr)
+            );
+        }
+    }
+
+    #[test]
+    fn test_parse_cron_croner_5_stricter_syntax_and_sun_sun() {
+        use chrono::{Datelike, TimeZone, Weekday};
+
+        // croner 5 rejects month/weekday names outside their own field and a
+        // bare `L` in day-of-week (previously accepted with unintended schedules).
+        for rejected in [
+            "0 0 * * jan",
+            "0 0 0 * * jan",
+            "mon * * * *",
+            "0 mon * * * *",
+            "0 0 * * L",
+            "0 0 0 * * L",
+        ] {
+            let err = parse_cron(rejected).expect_err(&format!(
+                "croner 5 should reject misplaced name / bare L: '{rejected}'"
+            ));
+            let normalized_err = normalize_recurring_schedule_expression(rejected).unwrap_err();
+            assert!(
+                normalized_err.contains(&err.to_string()),
+                "error for '{rejected}' should include cron parse reason '{err}': {normalized_err}"
+            );
+        }
+
+        // Valid `L` usages in day-of-month and qualified day-of-week remain valid.
+        for valid in ["0 0 9 L * *", "0 0 9 * * FRI#L", "0 0 9 * * 5L"] {
+            assert!(parse_cron(valid).is_ok(), "expected valid cron: '{valid}'");
+        }
+
+        // croner 5 fixes `SUN-SUN` to match only Sundays (previously every day).
+        let start = Utc.with_ymd_and_hms(2026, 11, 23, 0, 0, 0).unwrap(); // Monday
+        for expr in ["0 0 * * SUN-SUN", "0 0 0 * * SUN-SUN"] {
+            let cron = parse_cron(expr).unwrap();
+            let first = cron.find_next_occurrence(&start, false).unwrap();
+            let second = cron.find_next_occurrence(&first, false).unwrap();
+            let third = cron.find_next_occurrence(&second, false).unwrap();
+            for dt in [first, second, third] {
+                assert_eq!(
+                    dt.weekday(),
+                    Weekday::Sun,
+                    "expected Sunday for '{expr}', got {dt}"
+                );
+            }
+            assert_eq!(
+                (second - first).num_days(),
+                7,
+                "'{expr}' should fire weekly"
+            );
+            assert_eq!(
+                (third - second).num_days(),
+                7,
+                "'{expr}' should fire weekly"
             );
         }
     }

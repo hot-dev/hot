@@ -18,14 +18,17 @@ RUN apt-get update && apt-get install -y \
     nasm \
     && rm -rf /var/lib/apt/lists/*
 
-# Add Windows target (64-bit only for simplicity)
-RUN rustup target add x86_64-pc-windows-gnu
-
 # Configure cargo for cross-compilation
 RUN mkdir -p /root/.cargo && echo '[target.x86_64-pc-windows-gnu]\nlinker = "x86_64-w64-mingw32-gcc"' > /root/.cargo/config.toml
 
 # Set up the workspace
 WORKDIR /workspace
+
+# Install the pinned toolchain and Windows target before copying the full source
+# tree so the target matches rust-toolchain.toml even when the base image tag
+# lags a patch release (and stays cached across source edits).
+COPY rust-toolchain.toml ./
+RUN rustup target add x86_64-pc-windows-gnu
 
 # Copy source code
 COPY . .

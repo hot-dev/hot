@@ -20,9 +20,6 @@ RUN apt-get update && apt-get install -y \
     libc6-dev-amd64-cross \
     && rm -rf /var/lib/apt/lists/*
 
-# Add the target architectures
-RUN rustup target add aarch64-unknown-linux-gnu x86_64-unknown-linux-gnu
-
 # Configure cross-compilation environment variables and linkers
 ENV CC_x86_64_unknown_linux_gnu=x86_64-linux-gnu-gcc \
     AR_x86_64_unknown_linux_gnu=x86_64-linux-gnu-ar \
@@ -33,6 +30,12 @@ ENV CC_x86_64_unknown_linux_gnu=x86_64-linux-gnu-gcc \
 
 # Set up the workspace
 WORKDIR /workspace
+
+# Install the pinned toolchain and cross-compilation targets before copying the
+# full source tree so targets match rust-toolchain.toml even when the base image
+# tag lags a patch release (and stay cached across source edits).
+COPY rust-toolchain.toml ./
+RUN rustup target add aarch64-unknown-linux-gnu x86_64-unknown-linux-gnu
 
 # Copy source code
 COPY . .

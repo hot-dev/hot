@@ -190,7 +190,7 @@ jobs:
     - name: Setup toolchain, cache, sccache, tailwind
       uses: ./.github/actions/rust-setup
       with:
-        rust-toolchain: 1.100.0
+        rust-toolchain: 1.100.1
         tailwind-version: ${{ env.TAILWIND_VERSION }}
         save-cache: "false"
         cache-rust-targets: "false"
@@ -392,7 +392,7 @@ jobs:
     - name: Setup Rust
       uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
       with:
-        toolchain: 1.100.0
+        toolchain: 1.100.1
         targets: ${{ matrix.target }}
 
     # Downloads the standalone binary from GitHub releases (no npm or winget)

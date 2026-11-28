@@ -4,8 +4,10 @@ use hot::lang::runtime::vm::VirtualMachine;
 use hot::val::Val;
 use russh::keys::HashAlg;
 use russh::server::{self, Auth, Session, VerifiedPublicKey};
-use russh_sftp::protocol::{Attrs, Data, Handle as FileHandle, Name, Status, StatusCode};
-use russh_sftp::protocol::{FileAttributes, OpenFlags};
+use russh_sftp::protocol::{
+    Attrs, Data, FileAttributes, Handle as FileHandle, Name, OpenFlags, SftpHandle, Status,
+    StatusCode,
+};
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -123,7 +125,7 @@ impl server::Handler for TestSsh {
 
 struct TestSftp {
     fs: Arc<parking_lot::Mutex<Fs>>,
-    handles: HashMap<String, String>,
+    handles: HashMap<SftpHandle, String>,
     listed: bool,
     next: usize,
 }
@@ -181,12 +183,12 @@ impl russh_sftp::server::Handler for TestSftp {
             data.clear();
         }
         self.next += 1;
-        let handle = format!("file-{}", self.next);
+        let handle = SftpHandle::from(format!("file-{}", self.next));
         self.handles.insert(handle.clone(), filename);
         fs.open += 1;
         Ok(FileHandle { id, handle })
     }
-    async fn close(&mut self, id: u32, handle: String) -> Result<Status, StatusCode> {
+    async fn close(&mut self, id: u32, handle: SftpHandle) -> Result<Status, StatusCode> {
         if self.handles.remove(&handle).is_some() {
             self.fs.lock().open -= 1;
         }
@@ -195,7 +197,7 @@ impl russh_sftp::server::Handler for TestSftp {
     async fn read(
         &mut self,
         id: u32,
-        handle: String,
+        handle: SftpHandle,
         offset: u64,
         len: u32,
     ) -> Result<Data, StatusCode> {
@@ -216,7 +218,7 @@ impl russh_sftp::server::Handler for TestSftp {
     async fn write(
         &mut self,
         id: u32,
-        handle: String,
+        handle: SftpHandle,
         offset: u64,
         data: Vec<u8>,
     ) -> Result<Status, StatusCode> {
@@ -241,7 +243,7 @@ impl russh_sftp::server::Handler for TestSftp {
     async fn lstat(&mut self, id: u32, path: String) -> Result<Attrs, StatusCode> {
         self.stat(id, path).await
     }
-    async fn fstat(&mut self, id: u32, handle: String) -> Result<Attrs, StatusCode> {
+    async fn fstat(&mut self, id: u32, handle: SftpHandle) -> Result<Attrs, StatusCode> {
         Ok(Attrs {
             id,
             attrs: self.attrs(self.handles.get(&handle).ok_or(StatusCode::Failure)?)?,
@@ -282,9 +284,12 @@ impl russh_sftp::server::Handler for TestSftp {
     }
     async fn opendir(&mut self, id: u32, path: String) -> Result<FileHandle, StatusCode> {
         self.listed = false;
-        Ok(FileHandle { id, handle: path })
+        Ok(FileHandle {
+            id,
+            handle: path.into(),
+        })
     }
-    async fn readdir(&mut self, id: u32, _handle: String) -> Result<Name, StatusCode> {
+    async fn readdir(&mut self, id: u32, _handle: SftpHandle) -> Result<Name, StatusCode> {
         if self.listed {
             return Err(StatusCode::Eof);
         }

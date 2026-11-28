@@ -322,8 +322,8 @@ pub mod local {
         #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
         #[ignore = "downloads and initializes a FastEmbed ONNX model"]
         async fn local_embedding_matches_reference_values() {
-            // Produced with fastembed 5.17 and unchanged in 7.1. Stored vectors
-            // only stay comparable while these hold.
+            // Produced with fastembed 5.17 and unchanged in 7.1 and 7.8 (fancy-regex).
+            // Stored vectors only stay comparable while these hold.
             const REFERENCE_PREFIX: [f32; 8] = [
                 -0.020829, -0.005926, 0.007389, -0.015848, 0.025874, 0.009380, -0.000085, -0.010167,
             ];
