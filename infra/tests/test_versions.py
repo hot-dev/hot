@@ -34,7 +34,7 @@ class Compatibility(unittest.TestCase):
             "Runtime image base": "Debian 13 (trixie)" if "debian:trixie" in find(
                 "infra/images/containers/runtime.Dockerfile", r"^ARG DEBIAN_IMAGE=(\S+)") else "?",
             "Local PostgreSQL": "{1} with pgvector {0}".format(*re.search(
-                r"pgvector:([0-9.]+)-pg([0-9]+)@", upstream["postgres"]).groups()),
+                r"pgvector:([0-9.]+)-pg([0-9]+)(?:-[a-z]+)?@", upstream["postgres"]).groups()),
             "Local Valkey": re.search(r"valkey:([0-9.]+)-", upstream["valkey"]).group(1),
             "Ingress": "nginx " + re.search(r"nginx-unprivileged:([0-9.]+)-", upstream["ingress"]).group(1),
             "Managed PostgreSQL": find("infra/opentofu/modules/single-machine-contract/main.tf",

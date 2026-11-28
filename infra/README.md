@@ -838,7 +838,7 @@ test keeps this table in step with those pins.
 | --- | --- | --- |
 | Hot runtime image | One digest per release | Release manifest |
 | Runtime image base | Debian 13 (trixie) | `images/containers/runtime.Dockerfile` |
-| Local PostgreSQL | 18 with pgvector 0.8.1 | `release/upstream-images.json` |
+| Local PostgreSQL | 18 with pgvector 0.8.7 | `release/upstream-images.json` |
 | Local Valkey | 8.1 | `release/upstream-images.json` |
 | Ingress | nginx 1.30 | `release/upstream-images.json` |
 | Managed PostgreSQL | 18 (RDS, Cloud SQL) | `opentofu/modules/single-machine-contract` |

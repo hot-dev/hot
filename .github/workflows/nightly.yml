@@ -88,7 +88,7 @@ jobs:
       # The official images, which keep nginx temp files under /var/cache by
       # default; nginx-unprivileged already uses /tmp.
       HOT_INFRA_TEST_VALKEY_IMAGE: valkey/valkey:8.1
-      HOT_INFRA_TEST_NGINX_IMAGE: nginx:1.29-alpine
+      HOT_INFRA_TEST_NGINX_IMAGE: nginx:1.30-alpine
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
       - name: Pull the test images

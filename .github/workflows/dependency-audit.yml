@@ -26,10 +26,10 @@ concurrency:
   cancel-in-progress: true
 
 env:
-  CARGO_DENY_VERSION: 0.20.2
+  CARGO_DENY_VERSION: 0.22.2
   # SHA-256 of cargo-deny-<version>-x86_64-unknown-linux-musl.tar.gz (the
   # GitHub release's asset digest). Update both together.
-  CARGO_DENY_SHA256: 9f12ed4c49936e09b48bf862b595cde2fe64fcbd9d74dfacac6131ca824c8d5f
+  CARGO_DENY_SHA256: 9f831cfb5d03a5093c0810091a7bd3b5e4724a1288cbe5718d8ce8cef2590adf
   # cargo-deny only runs `cargo metadata`, so the runner's preinstalled stable
   # toolchain does; this skips installing rust-toolchain.toml's pinned one.
   RUSTUP_TOOLCHAIN: stable

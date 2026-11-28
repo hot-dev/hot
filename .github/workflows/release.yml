@@ -1177,7 +1177,7 @@ jobs:
 
     - uses: sigstore/cosign-installer@756fe2d284c7292c4e9b62c8a28f1e5629c59532 # v4.1.3
       with:
-        cosign-release: v3.1.4
+        cosign-release: v3.1.6
 
     - name: Sign the image and the release manifest
       env:
@@ -1200,7 +1200,7 @@ jobs:
       continue-on-error: true
       env:
         DIGEST: ${{ steps.push.outputs.digest }}
-        TRIVY: docker.io/aquasec/trivy:0.75.0@sha256:af6acf9a6b85dfe389a1941505c0ce9efef52a4719635e1a962f022a3d855daa
+        TRIVY: docker.io/aquasec/trivy:0.76.2@sha256:8f6bb947dbc528902e11f2f5be52f7b519f6a39d5d148f41166f2040499768fb
       run: |
         set -euo pipefail
         docker run --rm -v "$PWD:/out" -v "$HOME/.docker/config.json:/root/.docker/config.json:ro" "$TRIVY" \
@@ -1599,7 +1599,7 @@ jobs:
 
     - uses: sigstore/cosign-installer@756fe2d284c7292c4e9b62c8a28f1e5629c59532 # v4.1.3
       with:
-        cosign-release: v3.1.4
+        cosign-release: v3.1.6
 
     - name: Download the release manifest
       uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7.0.0

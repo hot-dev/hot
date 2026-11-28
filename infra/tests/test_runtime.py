@@ -932,7 +932,7 @@ class RuntimeContract(unittest.TestCase):
         postgres = renderer.render(example(), manifest(), "/data", "/run/hot/secrets")["services"]["postgres"]
         self.assertEqual(postgres["volumes"][0]["target"], "/var/lib/postgresql")
         upstream = json.loads((ROOT / "release/upstream-images.json").read_text())
-        self.assertIn("-pg18@", upstream["postgres"])
+        self.assertRegex(upstream["postgres"], r"-pg18(?:-[a-z]+)?@")
 
     def test_services_run_in_the_foreground(self):
         # daemon = true makes the CLI start a background copy and exit, which
