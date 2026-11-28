@@ -283,7 +283,7 @@ mod cross_process_wakeup {
     use std::os::unix::net::UnixDatagram as StdUnixDatagram;
     use std::path::{Path, PathBuf};
     use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering as AtomicOrdering};
-    use std::sync::{Arc, Mutex, OnceLock};
+    use std::sync::{Arc, Mutex, Once, OnceLock};
     use std::time::{Duration, Instant, SystemTime};
     use tokio::net::UnixDatagram as TokioUnixDatagram;
 
@@ -302,12 +302,20 @@ mod cross_process_wakeup {
     /// How often `ensure_running` checks that the bound socket file still exists
     /// (e.g. against external `/tmp` cleaners on long-lived workers).
     const LISTENER_HEALTH_CHECK_INTERVAL: Duration = Duration::from_secs(5);
+    /// Minimum age before an already-empty sibling wakeup directory is removed
+    /// during startup sweeps, avoiding racing with another process between
+    /// `ensure_wakeup_dir` and `bind`.
+    const EMPTY_SIBLING_DIR_GRACE: Duration = Duration::from_secs(5);
     /// Backoff before retrying `bind` after a failure (e.g. restricted sandbox).
     const BIND_RETRY_INTERVAL: Duration = Duration::from_secs(30);
     /// Maximum UTF-8 message ID hint size carried in a wakeup datagram.
     const MAX_WAKEUP_PAYLOAD_BYTES: usize = 128;
 
     static NEXT_LISTENER_ID: AtomicU64 = AtomicU64::new(1);
+    static ACTIVE_LISTENER_SOCKETS: OnceLock<Mutex<Vec<(u32, PathBuf)>>> = OnceLock::new();
+    static ATEXIT_REGISTERED: Once = Once::new();
+    #[cfg(test)]
+    static PINNED_TEST_DIRS: OnceLock<Mutex<Vec<PathBuf>>> = OnceLock::new();
 
     fn current_euid() -> u32 {
         // SAFETY: `geteuid` has no preconditions and cannot fail.
@@ -332,6 +340,14 @@ mod cross_process_wakeup {
         Some(canonical_parent.join(file_name))
     }
 
+    fn wakeup_base_dir() -> PathBuf {
+        if Path::new("/tmp").is_dir() {
+            PathBuf::from("/tmp")
+        } else {
+            std::env::temp_dir()
+        }
+    }
+
     /// Compute a short, deterministic, per-UID wakeup directory path for
     /// `queue_path`. Uses `/tmp` when available so sibling processes with
     /// different `TMPDIR` values (e.g. `hot dev` vs `hot eval` or daemons)
@@ -340,12 +356,7 @@ mod cross_process_wakeup {
         let canonical = canonicalize_queue_path(queue_path)?;
         let hash = blake3::hash(canonical.as_os_str().as_encoded_bytes()).to_hex();
         let dir_name = format!("hot-q-{}-{}", current_euid(), &hash[..16]);
-        let base = if Path::new("/tmp").is_dir() {
-            PathBuf::from("/tmp")
-        } else {
-            std::env::temp_dir()
-        };
-        let dir = base.join(dir_name);
+        let dir = wakeup_base_dir().join(dir_name);
         // Reserve room for `/<10-digit pid>-<8-hex seq>.s` (22 bytes).
         if dir.as_os_str().as_encoded_bytes().len() + 24 >= MAX_UNIX_SOCKET_PATH_BYTES {
             return None;
@@ -393,17 +404,149 @@ mod cross_process_wakeup {
         Ok(sock)
     }
 
+    fn active_listener_sockets() -> &'static Mutex<Vec<(u32, PathBuf)>> {
+        ACTIVE_LISTENER_SOCKETS.get_or_init(|| Mutex::new(Vec::new()))
+    }
+
+    fn cleanup_socket_paths(paths: impl IntoIterator<Item = PathBuf>) {
+        for socket_path in paths {
+            let _ = std::fs::remove_file(&socket_path);
+            if let Some(dir) = socket_path.parent() {
+                let _ = std::fs::remove_dir(dir);
+            }
+        }
+    }
+
+    extern "C" fn cleanup_active_sockets_at_exit() {
+        let _ = std::panic::catch_unwind(|| {
+            let Some(sockets) = ACTIVE_LISTENER_SOCKETS.get() else {
+                return;
+            };
+            // Use `try_lock` so an interrupted thread holding the mutex at exit
+            // cannot deadlock process teardown.
+            let mut guard = match sockets.try_lock() {
+                Ok(guard) => guard,
+                Err(std::sync::TryLockError::Poisoned(poisoned)) => poisoned.into_inner(),
+                Err(std::sync::TryLockError::WouldBlock) => return,
+            };
+            let current_pid = std::process::id();
+            let owned: Vec<PathBuf> = guard
+                .drain(..)
+                .filter_map(|(pid, path)| (pid == current_pid).then_some(path))
+                .collect();
+            drop(guard);
+            cleanup_socket_paths(owned);
+        });
+    }
+
+    fn register_active_socket(socket_path: &Path) {
+        ATEXIT_REGISTERED.call_once(|| {
+            // SAFETY: `cleanup_active_sockets_at_exit` has `extern "C" fn()`
+            // signature, wraps its body in `catch_unwind`, and performs only
+            // best-effort socket/dir cleanup on normal process exit.
+            unsafe {
+                libc::atexit(cleanup_active_sockets_at_exit);
+            }
+        });
+        let mut guard = active_listener_sockets()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.push((std::process::id(), socket_path.to_path_buf()));
+    }
+
+    fn unregister_active_socket(socket_path: &Path) {
+        let Some(sockets) = ACTIVE_LISTENER_SOCKETS.get() else {
+            return;
+        };
+        let mut guard = sockets
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(pos) = guard.iter().position(|(_, path)| path == socket_path) {
+            guard.swap_remove(pos);
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) struct PinnedWakeupDirGuard {
+        dir: PathBuf,
+    }
+
+    #[cfg(test)]
+    impl Drop for PinnedWakeupDirGuard {
+        fn drop(&mut self) {
+            if let Some(pinned) = PINNED_TEST_DIRS.get() {
+                let mut guard = pinned
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                if let Some(pos) = guard.iter().position(|path| path == &self.dir) {
+                    guard.swap_remove(pos);
+                }
+            }
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn pin_wakeup_dir_for_test(dir: PathBuf) -> PinnedWakeupDirGuard {
+        let mut guard = PINNED_TEST_DIRS
+            .get_or_init(|| Mutex::new(Vec::new()))
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.push(dir.clone());
+        PinnedWakeupDirGuard { dir }
+    }
+
+    #[cfg(test)]
+    fn is_wakeup_dir_pinned_for_test(dir: &Path) -> bool {
+        PINNED_TEST_DIRS.get().is_some_and(|pinned| {
+            pinned
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .iter()
+                .any(|path| path == dir)
+        })
+    }
+
+    #[cfg(test)]
+    pub(super) fn is_active_socket_registered_for_test(socket_path: &Path) -> bool {
+        ACTIVE_LISTENER_SOCKETS.get().is_some_and(|sockets| {
+            sockets
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .iter()
+                .any(|(_, path)| path == socket_path)
+        })
+    }
+
+    #[cfg(test)]
+    pub(super) fn take_registered_socket_for_test(socket_path: &Path) -> Option<PathBuf> {
+        let sockets = ACTIVE_LISTENER_SOCKETS.get()?;
+        let mut guard = sockets
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let pos = guard.iter().position(|(_, path)| path == socket_path)?;
+        Some(guard.swap_remove(pos).1)
+    }
+
+    #[cfg(test)]
+    pub(super) fn cleanup_socket_paths_for_test(paths: impl IntoIterator<Item = PathBuf>) {
+        cleanup_socket_paths(paths);
+    }
+
     /// Remove stale `.s` files in `dir`, including sockets whose original PID
     /// was later reused by an unrelated live process. A bound `SOCK_DGRAM`
     /// socket accepts a 0-byte probe (`Ok(0)`, ignored by the receiver loop),
     /// whereas an unbound/abandoned socket returns `ECONNREFUSED` (and a
     /// non-socket file returns `ENOTSOCK`/`EPROTOTYPE`).
-    fn sweep_dead_sockets(dir: &Path, skip_socket: Option<&Path>) {
+    fn sweep_dead_sockets_with_probe(
+        dir: &Path,
+        skip_socket: Option<&Path>,
+        probe: Option<&StdUnixDatagram>,
+    ) -> usize {
         let current_pid = i64::from(std::process::id());
         let Ok(entries) = std::fs::read_dir(dir) else {
-            return;
+            return 0;
         };
-        let probe = new_unbound_nonblocking_datagram().ok();
+        let mut removed = 0;
         for entry in entries.flatten() {
             let file_name = entry.file_name();
             let Some(name) = file_name.to_str() else {
@@ -417,14 +560,64 @@ mod cross_process_wakeup {
                 continue;
             }
             if pid != current_pid && process_gone(pid) {
-                let _ = std::fs::remove_file(&path);
+                if std::fs::remove_file(&path).is_ok() {
+                    removed += 1;
+                }
                 continue;
             }
-            if let Some(ref sock) = probe
+            if let Some(sock) = probe
                 && let Err(error) = sock.send_to(b"", &path)
                 && is_dead_socket_error(&error)
+                && std::fs::remove_file(&path).is_ok()
             {
-                let _ = std::fs::remove_file(&path);
+                removed += 1;
+            }
+        }
+        removed
+    }
+
+    fn sweep_dead_sockets(dir: &Path, skip_socket: Option<&Path>) {
+        let probe = new_unbound_nonblocking_datagram().ok();
+        let _ = sweep_dead_sockets_with_probe(dir, skip_socket, probe.as_ref());
+    }
+
+    /// Sweep sibling `hot-q-<uid>-*` wakeup directories left behind by throwaway
+    /// queue paths or processes that exited without running `Drop` / `atexit`
+    /// (e.g. SIGKILL or crashes). Directories with live bound sockets stay intact
+    /// because `remove_dir` only succeeds on empty directories.
+    fn sweep_sibling_wakeup_dirs(base_dir: &Path, uid: u32, skip_dir: &Path) {
+        let prefix = format!("hot-q-{uid}-");
+        let Ok(entries) = std::fs::read_dir(base_dir) else {
+            return;
+        };
+        let probe = new_unbound_nonblocking_datagram().ok();
+        for entry in entries.flatten() {
+            let file_name = entry.file_name();
+            let Some(name) = file_name.to_str() else {
+                continue;
+            };
+            if !name.starts_with(&prefix) {
+                continue;
+            }
+            let dir = entry.path();
+            if dir == skip_dir {
+                continue;
+            }
+            #[cfg(test)]
+            if is_wakeup_dir_pinned_for_test(&dir) {
+                continue;
+            }
+            let Ok(meta) = verify_wakeup_dir(&dir, uid) else {
+                continue;
+            };
+            let removed = sweep_dead_sockets_with_probe(&dir, None, probe.as_ref());
+            let stale_empty = meta
+                .modified()
+                .ok()
+                .and_then(|modified| modified.elapsed().ok())
+                .is_some_and(|age| age >= EMPTY_SIBLING_DIR_GRACE);
+            if removed > 0 || stale_empty {
+                let _ = std::fs::remove_dir(&dir);
             }
         }
     }
@@ -460,6 +653,8 @@ mod cross_process_wakeup {
             if socket_path.as_os_str().as_encoded_bytes().len() >= MAX_UNIX_SOCKET_PATH_BYTES {
                 return None;
             }
+
+            sweep_sibling_wakeup_dirs(&wakeup_base_dir(), uid, &wakeup_dir);
 
             // Retry briefly if a sibling listener's Drop removed an empty
             // wakeup_dir between `ensure_wakeup_dir` and `bind`.
@@ -532,6 +727,7 @@ mod cross_process_wakeup {
                 }
             });
 
+            register_active_socket(&socket_path);
             Some(Self {
                 wakeup_dir,
                 socket_path,
@@ -551,6 +747,7 @@ mod cross_process_wakeup {
     impl Drop for CrossProcessListener {
         fn drop(&mut self) {
             self.task.abort();
+            unregister_active_socket(&self.socket_path);
             let _ = std::fs::remove_file(&self.socket_path);
             // Succeeds only when this was the last listener in the directory.
             let _ = std::fs::remove_dir(&self.wakeup_dir);
@@ -649,6 +846,17 @@ mod cross_process_wakeup {
         pub(super) fn abort_task_for_test(&self) {
             if let Some(ref listener) = self.listener {
                 listener.task.abort();
+            }
+        }
+
+        #[cfg(test)]
+        pub(super) fn leak_for_test(&mut self, unregister_atexit: bool) {
+            if let Some(listener) = self.listener.take() {
+                listener.task.abort();
+                if unregister_atexit {
+                    unregister_active_socket(&listener.socket_path);
+                }
+                std::mem::forget(listener);
             }
         }
     }
@@ -3711,6 +3919,7 @@ mod tests {
         producer.shared.ensure_initialized().await.unwrap();
         let wakeup_dir = cross_process_wakeup::wakeup_dir_for_queue(producer.path())
             .expect("wakeup dir should resolve");
+        let _pin = cross_process_wakeup::pin_wakeup_dir_for_test(wakeup_dir.clone());
         std::fs::create_dir_all(&wakeup_dir).unwrap();
         #[allow(clippy::permissions_set_readonly_false)]
         {
@@ -3793,6 +4002,7 @@ mod tests {
         producer.shared.ensure_initialized().await.unwrap();
         let wakeup_dir = cross_process_wakeup::wakeup_dir_for_queue(producer.path())
             .expect("wakeup dir should resolve");
+        let _pin = cross_process_wakeup::pin_wakeup_dir_for_test(wakeup_dir.clone());
         std::fs::create_dir_all(&wakeup_dir).unwrap();
         #[allow(clippy::permissions_set_readonly_false)]
         {
@@ -4041,6 +4251,139 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(value, Some("after-idle-rebind".to_string()));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn sibling_listener_startup_sweeps_abandoned_wakeup_dir_from_forgotten_listener() {
+        let temp = tempfile::tempdir().unwrap();
+        let abandoned = isolated_queue::<String>(temp.path(), "cross-proc-abandoned-a");
+        let sweeper = isolated_queue::<String>(temp.path(), "cross-proc-sweeper-b");
+
+        abandoned.shared.ensure_initialized().await.unwrap();
+        abandoned.shared.ensure_cross_process_listener();
+        let abandoned_dir = cross_process_wakeup::wakeup_dir_for_queue(abandoned.path())
+            .expect("abandoned wakeup dir should resolve");
+        let abandoned_sock = abandoned
+            .shared
+            .own_cross_process_socket()
+            .expect("abandoned listener should bind");
+        assert!(abandoned_dir.exists() && abandoned_sock.exists());
+
+        // Pin while simulating a SIGKILL/crash (task stops & closes FD, Drop
+        // and atexit do not run) so parallel tests cannot sweep before we
+        // explicitly invoke the sibling queue's startup sweep.
+        let pin = cross_process_wakeup::pin_wakeup_dir_for_test(abandoned_dir.clone());
+        abandoned
+            .shared
+            .cross_process_listener
+            .lock()
+            .unwrap()
+            .leak_for_test(true);
+
+        // Wait until the aborted task drops its TokioUnixDatagram so the socket
+        // path is unbound on disk (ECONNREFUSED), matching an exited process.
+        let probe = std::os::unix::net::UnixDatagram::unbound().unwrap();
+        probe.set_nonblocking(true).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        loop {
+            match probe.send_to(b"", &abandoned_sock) {
+                Err(error) if error.kind() == std::io::ErrorKind::ConnectionRefused => break,
+                _ => {
+                    assert!(
+                        Instant::now() < deadline,
+                        "aborted listener socket should become unbound"
+                    );
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            }
+        }
+        assert!(abandoned_sock.exists() && abandoned_dir.exists());
+
+        // Release the pin and start a listener for a DIFFERENT queue path.
+        drop(pin);
+        sweeper.shared.ensure_initialized().await.unwrap();
+        sweeper.shared.ensure_cross_process_listener();
+        let sweeper_sock = sweeper
+            .shared
+            .own_cross_process_socket()
+            .expect("sweeper listener should bind");
+
+        assert!(
+            !abandoned_sock.exists(),
+            "sibling listener startup should unlink abandoned socket"
+        );
+        assert!(
+            !abandoned_dir.exists(),
+            "sibling listener startup should remove now-empty abandoned wakeup dir"
+        );
+        assert!(
+            sweeper_sock.exists(),
+            "sweeper listener's own socket should stay bound"
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn atexit_registry_tracks_listeners_and_cleans_unreleased_sockets_and_dirs() {
+        let temp = tempfile::tempdir().unwrap();
+
+        // 1. Normal Drop unregisters the socket so rebinds/drops do not leak entries.
+        let dropped_sock = {
+            let consumer = isolated_queue::<String>(temp.path(), "cross-proc-atexit-drop");
+            consumer.shared.ensure_initialized().await.unwrap();
+            consumer.shared.ensure_cross_process_listener();
+            let sock = consumer
+                .shared
+                .own_cross_process_socket()
+                .expect("listener should bind");
+            assert!(
+                cross_process_wakeup::is_active_socket_registered_for_test(&sock),
+                "bound listener socket should be registered for atexit cleanup"
+            );
+            sock
+        };
+        assert!(
+            !cross_process_wakeup::is_active_socket_registered_for_test(&dropped_sock),
+            "dropping listener should unregister its socket from atexit list"
+        );
+
+        // 2. A listener whose Drop never runs (static `shared_registry()`) stays
+        // registered, and the atexit cleanup helper removes both socket and dir.
+        let static_like = isolated_queue::<String>(temp.path(), "cross-proc-atexit-static");
+        static_like.shared.ensure_initialized().await.unwrap();
+        static_like.shared.ensure_cross_process_listener();
+        let static_dir = cross_process_wakeup::wakeup_dir_for_queue(static_like.path())
+            .expect("wakeup dir should resolve");
+        let static_sock = static_like
+            .shared
+            .own_cross_process_socket()
+            .expect("listener should bind");
+        let _pin = cross_process_wakeup::pin_wakeup_dir_for_test(static_dir.clone());
+
+        static_like
+            .shared
+            .cross_process_listener
+            .lock()
+            .unwrap()
+            .leak_for_test(false);
+        assert!(
+            cross_process_wakeup::is_active_socket_registered_for_test(&static_sock),
+            "non-dropped listener should remain registered for atexit cleanup"
+        );
+        assert!(static_sock.exists() && static_dir.exists());
+
+        let registered = cross_process_wakeup::take_registered_socket_for_test(&static_sock)
+            .expect("socket should be present in atexit registry");
+        cross_process_wakeup::cleanup_socket_paths_for_test([registered]);
+        assert!(
+            !static_sock.exists(),
+            "atexit cleanup should unlink registered socket"
+        );
+        assert!(
+            !static_dir.exists(),
+            "atexit cleanup should remove now-empty wakeup dir"
+        );
     }
 
     #[cfg(unix)]
