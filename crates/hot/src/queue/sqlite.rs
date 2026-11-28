@@ -1,11 +1,11 @@
-//! Project-local SQLite queue with in-process fast notifications.
+//! Project-local SQLite queue with in-process and cross-process fast notifications.
 //!
-//! SQLite is the authoritative store.  The process-wide notification channel
-//! carries only durable message IDs, so a full/lost notification is harmless:
-//! consumers periodically inspect SQLite and recover work written by sibling
-//! processes.  Each named queue owns a separate, self-managed database below
-//! `.hot/db/queue/`; these files deliberately do not use Hot's application
-//! database migrations.
+//! SQLite is the authoritative store.  Both the process-wide channel and the
+//! Unix cross-process datagram wakeup carry only durable message ID hints, so a
+//! full/lost notification is harmless: consumers periodically inspect SQLite and
+//! recover work written by sibling processes.  Each named queue owns a separate,
+//! self-managed database below `.hot/db/queue/`; these files deliberately do
+//! not use Hot's application database migrations.
 
 use super::{
     OrphanRecovery, Queue, QueueInfrastructureError, QueueProcessingError, QueueProcessor,
@@ -276,6 +276,423 @@ pub fn queue_path(queue_name: &str) -> PathBuf {
     default_queue_dir().join(queue_file_name(queue_name))
 }
 
+#[cfg(unix)]
+mod cross_process_wakeup {
+    use super::process_gone;
+    use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
+    use std::os::unix::net::UnixDatagram as StdUnixDatagram;
+    use std::path::{Path, PathBuf};
+    use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
+    use std::time::{Duration, Instant, SystemTime};
+    use tokio::net::UnixDatagram as TokioUnixDatagram;
+
+    /// Stay strictly under macOS's 104-byte `sun_path` limit (108 on Linux).
+    const MAX_UNIX_SOCKET_PATH_BYTES: usize = 100;
+    /// Maximum peer consumer sockets notified per enqueue.
+    const MAX_WAKEUP_PEERS: usize = 16;
+    /// Periodic fallback rescan interval when directory mtime has coarse resolution.
+    const PEER_SCAN_INTERVAL: Duration = Duration::from_millis(250);
+    /// Maximum UTF-8 message ID hint size carried in a wakeup datagram.
+    const MAX_WAKEUP_PAYLOAD_BYTES: usize = 128;
+
+    static NEXT_LISTENER_ID: AtomicU64 = AtomicU64::new(1);
+
+    fn current_euid() -> u32 {
+        // SAFETY: `geteuid` has no preconditions and cannot fail.
+        unsafe { libc::geteuid() }
+    }
+
+    fn canonicalize_queue_path(queue_path: &Path) -> Option<PathBuf> {
+        let file_name = queue_path.file_name()?;
+        let parent = queue_path
+            .parent()
+            .filter(|parent| !parent.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        let canonical_parent = std::fs::canonicalize(parent).ok()?;
+        Some(canonical_parent.join(file_name))
+    }
+
+    /// Compute a short, deterministic, per-UID wakeup directory path for
+    /// `queue_path`. Uses `/tmp` when available so sibling processes with
+    /// different `TMPDIR` values (e.g. `hot dev` vs `hot eval` or daemons)
+    /// converge on the same directory while keeping `sun_path` well under 104B.
+    pub(super) fn wakeup_dir_for_queue(queue_path: &Path) -> Option<PathBuf> {
+        let canonical = canonicalize_queue_path(queue_path)?;
+        let hash = blake3::hash(canonical.as_os_str().as_encoded_bytes()).to_hex();
+        let dir_name = format!("hot-q-{}-{}", current_euid(), &hash[..16]);
+        let base = if Path::new("/tmp").is_dir() {
+            PathBuf::from("/tmp")
+        } else {
+            std::env::temp_dir()
+        };
+        let dir = base.join(dir_name);
+        // Reserve room for `/<10-digit pid>-<8-hex seq>.s` (22 bytes).
+        if dir.as_os_str().as_encoded_bytes().len() + 24 >= MAX_UNIX_SOCKET_PATH_BYTES {
+            return None;
+        }
+        Some(dir)
+    }
+
+    fn verify_wakeup_dir(dir: &Path, uid: u32) -> std::io::Result<std::fs::Metadata> {
+        let meta = std::fs::symlink_metadata(dir)?;
+        if !meta.file_type().is_dir()
+            || meta.file_type().is_symlink()
+            || meta.uid() != uid
+            || (meta.mode() & 0o077) != 0
+        {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "SQLite queue wakeup directory failed ownership/permission verification",
+            ));
+        }
+        Ok(meta)
+    }
+
+    fn ensure_wakeup_dir(dir: &Path, uid: u32) -> std::io::Result<()> {
+        let mut builder = std::fs::DirBuilder::new();
+        builder.recursive(false);
+        builder.mode(0o700);
+        match builder.create(dir) {
+            Ok(()) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(error) => return Err(error),
+        }
+        verify_wakeup_dir(dir, uid)?;
+        Ok(())
+    }
+
+    fn parse_socket_pid(file_name: &str) -> Option<i64> {
+        let stem = file_name.strip_suffix(".s")?;
+        let (pid_str, _seq) = stem.split_once('-')?;
+        pid_str.parse::<i64>().ok()
+    }
+
+    fn sweep_dead_sockets(dir: &Path) {
+        let current_pid = i64::from(std::process::id());
+        let Ok(entries) = std::fs::read_dir(dir) else {
+            return;
+        };
+        for entry in entries.flatten() {
+            let file_name = entry.file_name();
+            let Some(name) = file_name.to_str() else {
+                continue;
+            };
+            if let Some(pid) = parse_socket_pid(name)
+                && pid != current_pid
+                && process_gone(pid)
+            {
+                let _ = std::fs::remove_file(entry.path());
+            }
+        }
+    }
+
+    pub(super) fn cleanup_stale_wakeup_dir(queue_path: &Path) {
+        let Some(dir) = wakeup_dir_for_queue(queue_path) else {
+            return;
+        };
+        if verify_wakeup_dir(&dir, current_euid()).is_err() {
+            return;
+        }
+        sweep_dead_sockets(&dir);
+        // Only removes the directory if no live consumer sockets remain.
+        let _ = std::fs::remove_dir(&dir);
+    }
+
+    pub(super) struct CrossProcessListener {
+        wakeup_dir: PathBuf,
+        socket_path: PathBuf,
+        task: tokio::task::JoinHandle<()>,
+    }
+
+    impl CrossProcessListener {
+        pub(super) fn start(
+            queue_name: &str,
+            queue_path: &Path,
+            notifications_tx: async_channel::Sender<String>,
+        ) -> Option<Self> {
+            let uid = current_euid();
+            let wakeup_dir = wakeup_dir_for_queue(queue_path)?;
+            let seq = NEXT_LISTENER_ID.fetch_add(1, AtomicOrdering::Relaxed);
+            let socket_path = wakeup_dir.join(format!("{}-{:08x}.s", std::process::id(), seq));
+            if socket_path.as_os_str().as_encoded_bytes().len() >= MAX_UNIX_SOCKET_PATH_BYTES {
+                return None;
+            }
+
+            // Retry briefly if a sibling listener's Drop removed an empty
+            // wakeup_dir between `ensure_wakeup_dir` and `bind`.
+            let mut bound_socket = None;
+            for attempt in 0..3 {
+                if let Err(error) = ensure_wakeup_dir(&wakeup_dir, uid) {
+                    tracing::debug!(
+                        queue = queue_name,
+                        dir = %wakeup_dir.display(),
+                        "SQLite cross-process wakeup directory unavailable; using poll fallback: {}",
+                        error
+                    );
+                    return None;
+                }
+                if attempt == 0 {
+                    sweep_dead_sockets(&wakeup_dir);
+                }
+                let _ = std::fs::remove_file(&socket_path);
+                match TokioUnixDatagram::bind(&socket_path) {
+                    Ok(socket) => {
+                        bound_socket = Some(socket);
+                        break;
+                    }
+                    Err(error)
+                        if error.kind() == std::io::ErrorKind::NotFound && attempt + 1 < 3 =>
+                    {
+                        continue;
+                    }
+                    Err(error) => {
+                        tracing::debug!(
+                            queue = queue_name,
+                            socket = %socket_path.display(),
+                            "SQLite cross-process wakeup bind failed; using poll fallback: {}",
+                            error
+                        );
+                        return None;
+                    }
+                }
+            }
+            let socket = bound_socket?;
+            let _ = std::fs::set_permissions(&socket_path, std::fs::Permissions::from_mode(0o600));
+
+            let queue_name_owned = queue_name.to_string();
+            let task = tokio::spawn(async move {
+                let mut buf = [0u8; MAX_WAKEUP_PAYLOAD_BYTES];
+                loop {
+                    match socket.recv(&mut buf).await {
+                        Ok(len) if len > 0 => {
+                            if let Ok(raw) = std::str::from_utf8(&buf[..len]) {
+                                let message_id = raw.trim();
+                                if !message_id.is_empty() {
+                                    match notifications_tx.try_send(message_id.to_string()) {
+                                        Ok(()) | Err(async_channel::TrySendError::Full(_)) => {}
+                                        Err(async_channel::TrySendError::Closed(_)) => break,
+                                    }
+                                }
+                            }
+                        }
+                        Ok(_) => {}
+                        Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+                        Err(error) => {
+                            tracing::debug!(
+                                queue = %queue_name_owned,
+                                "SQLite cross-process wakeup listener stopped: {}",
+                                error
+                            );
+                            break;
+                        }
+                    }
+                }
+            });
+
+            Some(Self {
+                wakeup_dir,
+                socket_path,
+                task,
+            })
+        }
+
+        pub(super) fn socket_path(&self) -> &Path {
+            &self.socket_path
+        }
+    }
+
+    impl Drop for CrossProcessListener {
+        fn drop(&mut self) {
+            self.task.abort();
+            let _ = std::fs::remove_file(&self.socket_path);
+            // Succeeds only when this was the last listener in the directory.
+            let _ = std::fs::remove_dir(&self.wakeup_dir);
+        }
+    }
+
+    pub(super) struct CrossProcessNotifier {
+        wakeup_dir: Option<PathBuf>,
+        socket: Option<StdUnixDatagram>,
+        socket_failed: bool,
+        peers: Vec<PathBuf>,
+        last_dir_mtime: Option<SystemTime>,
+        last_scan: Option<Instant>,
+    }
+
+    impl CrossProcessNotifier {
+        pub(super) fn new() -> Self {
+            Self {
+                wakeup_dir: None,
+                socket: None,
+                socket_failed: false,
+                peers: Vec::new(),
+                last_dir_mtime: None,
+                last_scan: None,
+            }
+        }
+
+        pub(super) fn notify(
+            &mut self,
+            queue_path: &Path,
+            own_socket: Option<&Path>,
+            message_id: &str,
+        ) {
+            if self.socket_failed || message_id.len() > MAX_WAKEUP_PAYLOAD_BYTES {
+                return;
+            }
+            if self.wakeup_dir.is_none() {
+                self.wakeup_dir = wakeup_dir_for_queue(queue_path);
+            }
+            let Some(wakeup_dir) = self.wakeup_dir.as_ref() else {
+                return;
+            };
+
+            let uid = current_euid();
+            let meta = match verify_wakeup_dir(wakeup_dir, uid) {
+                Ok(meta) => meta,
+                Err(_) => {
+                    self.peers.clear();
+                    self.last_dir_mtime = None;
+                    self.last_scan = None;
+                    return;
+                }
+            };
+
+            let dir_mtime = meta.modified().ok();
+            let should_scan = self
+                .last_scan
+                .is_none_or(|t| t.elapsed() >= PEER_SCAN_INTERVAL)
+                || dir_mtime != self.last_dir_mtime;
+            if should_scan {
+                self.peers.clear();
+                let current_pid = i64::from(std::process::id());
+                if let Ok(entries) = std::fs::read_dir(wakeup_dir) {
+                    for entry in entries.flatten() {
+                        if self.peers.len() >= MAX_WAKEUP_PEERS {
+                            break;
+                        }
+                        let file_name = entry.file_name();
+                        let Some(name) = file_name.to_str() else {
+                            continue;
+                        };
+                        let Some(pid) = parse_socket_pid(name) else {
+                            continue;
+                        };
+                        let path = entry.path();
+                        if own_socket.is_some_and(|own| own == path) {
+                            continue;
+                        }
+                        if pid != current_pid && process_gone(pid) {
+                            let _ = std::fs::remove_file(&path);
+                            continue;
+                        }
+                        self.peers.push(path);
+                    }
+                }
+                self.last_dir_mtime = dir_mtime;
+                self.last_scan = Some(Instant::now());
+            }
+
+            if self.peers.is_empty() {
+                return;
+            }
+
+            if self.socket.is_none() {
+                match StdUnixDatagram::unbound().and_then(|sock| {
+                    sock.set_nonblocking(true)?;
+                    Ok(sock)
+                }) {
+                    Ok(sock) => self.socket = Some(sock),
+                    Err(_) => {
+                        self.socket_failed = true;
+                        return;
+                    }
+                }
+            }
+            let Some(socket) = self.socket.as_ref() else {
+                return;
+            };
+
+            let payload = message_id.as_bytes();
+            let current_pid = i64::from(std::process::id());
+            let mut needs_rescan = false;
+            for peer in &self.peers {
+                match socket.send_to(payload, peer) {
+                    Ok(_) => {}
+                    Err(error)
+                        if error.kind() == std::io::ErrorKind::ConnectionRefused
+                            || error.raw_os_error() == Some(libc::ECONNREFUSED) =>
+                    {
+                        // A SOCK_DGRAM path returning ECONNREFUSED has no bound
+                        // receiver left (e.g. consumer crashed with SIGKILL).
+                        // Only unlink sockets owned by a confirmed-gone PID.
+                        if own_socket.is_none_or(|own| own != peer)
+                            && peer
+                                .file_name()
+                                .and_then(|name| name.to_str())
+                                .and_then(parse_socket_pid)
+                                .is_some_and(|pid| pid != current_pid && process_gone(pid))
+                        {
+                            let _ = std::fs::remove_file(peer);
+                        }
+                        needs_rescan = true;
+                    }
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                        needs_rescan = true;
+                    }
+                    Err(_) => {
+                        // WouldBlock / ENOBUFS / transient error: receiver already
+                        // has pending wakeups or fallback polling will recover.
+                    }
+                }
+            }
+            if needs_rescan {
+                self.last_dir_mtime = None;
+                self.last_scan = None;
+            }
+        }
+    }
+}
+
+#[cfg(not(unix))]
+mod cross_process_wakeup {
+    use std::path::Path;
+
+    pub(super) struct CrossProcessListener;
+
+    impl CrossProcessListener {
+        pub(super) fn start(
+            _queue_name: &str,
+            _queue_path: &Path,
+            _notifications_tx: async_channel::Sender<String>,
+        ) -> Option<Self> {
+            None
+        }
+
+        pub(super) fn socket_path(&self) -> &Path {
+            Path::new("")
+        }
+    }
+
+    pub(super) struct CrossProcessNotifier;
+
+    impl CrossProcessNotifier {
+        pub(super) fn new() -> Self {
+            Self
+        }
+
+        pub(super) fn notify(
+            &mut self,
+            _queue_path: &Path,
+            _own_socket: Option<&Path>,
+            _message_id: &str,
+        ) {
+        }
+    }
+
+    pub(super) fn cleanup_stale_wakeup_dir(_queue_path: &Path) {}
+}
+
 struct SharedQueue {
     queue_name: String,
     path: PathBuf,
@@ -292,6 +709,12 @@ struct SharedQueue {
     schema_created_at_ms: AtomicI64,
     /// Consumers of this process already recorded in `queue_consumer`.
     registered_consumers: Mutex<std::collections::HashSet<String>>,
+    /// Lazy Unix datagram listener started on first blocking consumer claim so
+    /// sibling processes (`hot eval`, `hot api`, etc.) wake this consumer
+    /// without waiting for `CROSS_PROCESS_POLL_INTERVAL`.
+    cross_process_listener: OnceCell<Option<cross_process_wakeup::CrossProcessListener>>,
+    /// Best-effort non-blocking cross-process datagram sender.
+    cross_process_notifier: Mutex<cross_process_wakeup::CrossProcessNotifier>,
 }
 
 type SharedRegistry = Mutex<HashMap<PathBuf, Arc<SharedQueue>>>;
@@ -321,6 +744,8 @@ fn create_shared(queue_name: &str, path: &Path) -> Result<Arc<SharedQueue>, Sqli
         schema_checked_at_ms: AtomicI64::new(0),
         schema_created_at_ms: AtomicI64::new(0),
         registered_consumers: Mutex::new(std::collections::HashSet::new()),
+        cross_process_listener: OnceCell::new(),
+        cross_process_notifier: Mutex::new(cross_process_wakeup::CrossProcessNotifier::new()),
     }))
 }
 
@@ -583,7 +1008,29 @@ impl SharedQueue {
         Ok(())
     }
 
+    async fn ensure_cross_process_listener(&self) {
+        self.cross_process_listener
+            .get_or_init(|| async {
+                cross_process_wakeup::CrossProcessListener::start(
+                    &self.queue_name,
+                    &self.path,
+                    self.notifications_tx.clone(),
+                )
+            })
+            .await;
+    }
+
     fn notify(&self, message_id: String) {
+        let own_socket = self
+            .cross_process_listener
+            .get()
+            .and_then(|listener| listener.as_ref())
+            .map(cross_process_wakeup::CrossProcessListener::socket_path);
+        self.cross_process_notifier
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .notify(&self.path, own_socket, &message_id);
+
         match self.notifications_tx.try_send(message_id) {
             Ok(()) | Err(async_channel::TrySendError::Full(_)) => {}
             Err(async_channel::TrySendError::Closed(_)) => {
@@ -1074,6 +1521,11 @@ where
     }
 
     pub async fn claim_blocking(&self) -> Result<Option<SqliteQueueLease<T>>, SqliteQueueError> {
+        // Initialize the queue directory and bind the cross-process listener
+        // BEFORE the first claim check so a sibling producer committing right
+        // after `claim_now()` sees Empty is guaranteed to find our socket.
+        self.shared.ensure_initialized().await?;
+        self.shared.ensure_cross_process_listener().await;
         loop {
             if let Some(lease) = self.claim_now().await? {
                 return Ok(Some(lease));
@@ -1770,6 +2222,7 @@ impl SqliteQueueAdmin {
                 }
             }
         }
+        cross_process_wakeup::cleanup_stale_wakeup_dir(path);
         Ok(())
     }
 
@@ -2982,5 +3435,217 @@ mod tests {
         lease.completed = true;
         drop(lease);
         assert!(registered().await);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn cross_process_wakeup_wakes_independent_consumer_without_poll_delay() {
+        let temp = tempfile::tempdir().unwrap();
+        let producer = isolated_queue::<String>(temp.path(), "cross-proc-fast-wake");
+        let mut consumer = isolated_queue::<String>(temp.path(), "cross-proc-fast-wake");
+        // Set poll interval far longer than the timeout so only the Unix
+        // datagram wakeup can satisfy the assertion.
+        consumer.poll_interval = Duration::from_secs(5);
+
+        let waiter = tokio::spawn(async move { consumer.claim_blocking().await.unwrap().unwrap() });
+        tokio::time::sleep(Duration::from_millis(25)).await;
+
+        let enqueued = Instant::now();
+        producer
+            .enqueue("from sibling fast".to_string())
+            .await
+            .unwrap();
+
+        let lease = tokio::time::timeout(Duration::from_millis(250), waiter)
+            .await
+            .expect("cross-process wakeup should avoid 5s poll latency")
+            .unwrap();
+        let wake_elapsed = enqueued.elapsed();
+        assert!(
+            wake_elapsed < Duration::from_millis(200),
+            "expected sub-200ms cross-process wake, got {:?}",
+            wake_elapsed
+        );
+        let value = lease
+            .process(|item| async move { Ok::<_, Box<dyn Error + Send + Sync>>(item) })
+            .await
+            .unwrap();
+        assert_eq!(value, Some("from sibling fast".to_string()));
+    }
+
+    #[tokio::test]
+    async fn fallback_polling_still_discovers_work_when_cross_process_listener_disabled() {
+        let temp = tempfile::tempdir().unwrap();
+        let producer = isolated_queue::<String>(temp.path(), "cross-proc-fallback");
+        let mut consumer = isolated_queue::<String>(temp.path(), "cross-proc-fallback");
+        consumer.poll_interval = Duration::from_millis(15);
+        // Simulate a platform/sandbox where cross-process listener binding failed.
+        let _ = consumer.shared.cross_process_listener.set(None);
+
+        let waiter = tokio::spawn(async move { consumer.claim_blocking().await.unwrap().unwrap() });
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        producer
+            .enqueue("fallback message".to_string())
+            .await
+            .unwrap();
+
+        let lease = tokio::time::timeout(Duration::from_millis(300), waiter)
+            .await
+            .expect("fallback polling should still discover sibling work")
+            .unwrap();
+        let value = lease
+            .process(|item| async move { Ok::<_, Box<dyn Error + Send + Sync>>(item) })
+            .await
+            .unwrap();
+        assert_eq!(value, Some("fallback message".to_string()));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn cross_process_wakeup_handles_multiple_consumers_and_cleans_stale_sockets() {
+        let temp = tempfile::tempdir().unwrap();
+        let producer = isolated_queue::<String>(temp.path(), "cross-proc-multi");
+        let mut consumer_a = isolated_queue::<String>(temp.path(), "cross-proc-multi");
+        let mut consumer_b = isolated_queue::<String>(temp.path(), "cross-proc-multi");
+        consumer_a.poll_interval = Duration::from_secs(5);
+        consumer_b.poll_interval = Duration::from_secs(5);
+
+        // Initialize queue so canonical wakeup dir can be resolved and plant a
+        // stale socket owned by a nonexistent PID.
+        producer.shared.ensure_initialized().await.unwrap();
+        let wakeup_dir = cross_process_wakeup::wakeup_dir_for_queue(producer.path())
+            .expect("wakeup dir should resolve");
+        std::fs::create_dir_all(&wakeup_dir).unwrap();
+        #[allow(clippy::permissions_set_readonly_false)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&wakeup_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        let stale_sock = wakeup_dir.join("99999999-deadbeef.s");
+        std::fs::write(&stale_sock, b"").unwrap();
+        assert!(stale_sock.exists());
+
+        let waiter_a =
+            tokio::spawn(async move { consumer_a.claim_blocking().await.unwrap().unwrap() });
+        let waiter_b =
+            tokio::spawn(async move { consumer_b.claim_blocking().await.unwrap().unwrap() });
+        tokio::time::sleep(Duration::from_millis(30)).await;
+
+        // Starting the consumers should sweep the dead-PID socket file.
+        assert!(
+            !stale_sock.exists(),
+            "dead-PID stale socket should be swept on listener startup"
+        );
+
+        producer.enqueue("first".to_string()).await.unwrap();
+        producer.enqueue("second".to_string()).await.unwrap();
+
+        let (lease_a, lease_b) = tokio::time::timeout(Duration::from_millis(300), async {
+            tokio::join!(waiter_a, waiter_b)
+        })
+        .await
+        .expect("both independent consumers should wake immediately without 5s poll");
+
+        let mut received = vec![
+            lease_a
+                .unwrap()
+                .process(|item| async move { Ok::<_, Box<dyn Error + Send + Sync>>(item) })
+                .await
+                .unwrap()
+                .unwrap(),
+            lease_b
+                .unwrap()
+                .process(|item| async move { Ok::<_, Box<dyn Error + Send + Sync>>(item) })
+                .await
+                .unwrap()
+                .unwrap(),
+        ];
+        received.sort();
+        assert_eq!(received, vec!["first".to_string(), "second".to_string()]);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn cross_process_listener_drop_cleans_socket_and_empty_wakeup_dir() {
+        let temp = tempfile::tempdir().unwrap();
+        let wakeup_dir = {
+            let consumer = isolated_queue::<String>(temp.path(), "cross-proc-cleanup");
+            consumer.shared.ensure_initialized().await.unwrap();
+            consumer.shared.ensure_cross_process_listener().await;
+            let dir = cross_process_wakeup::wakeup_dir_for_queue(consumer.path())
+                .expect("wakeup dir should resolve");
+            let sock = consumer
+                .shared
+                .cross_process_listener
+                .get()
+                .and_then(|opt| opt.as_ref())
+                .expect("listener should bind")
+                .socket_path()
+                .to_path_buf();
+            assert!(sock.exists());
+            dir
+        };
+        assert!(
+            !wakeup_dir.exists(),
+            "dropping the last listener should remove its socket and empty wakeup dir"
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    #[ignore = "manual microbenchmark for PR 3f cross-process wakeup latency"]
+    async fn bench_cross_process_sqlite_wakeup() {
+        async fn measure(use_wakeup: bool, iters: usize) -> Vec<Duration> {
+            let temp = tempfile::tempdir().unwrap();
+            let producer = isolated_queue::<String>(temp.path(), "bench-wakeup");
+            let mut consumer = isolated_queue::<String>(temp.path(), "bench-wakeup");
+            consumer.poll_interval = CROSS_PROCESS_POLL_INTERVAL;
+            if !use_wakeup {
+                let _ = consumer.shared.cross_process_listener.set(None);
+            }
+            producer.shared.ensure_initialized().await.unwrap();
+            consumer.shared.ensure_initialized().await.unwrap();
+            if use_wakeup {
+                consumer.shared.ensure_cross_process_listener().await;
+            }
+
+            let mut samples = Vec::with_capacity(iters);
+            for i in 0..iters {
+                let c = consumer.clone();
+                let waiter = tokio::spawn(async move {
+                    let lease = c.claim_blocking().await.unwrap().unwrap();
+                    let woke_at = Instant::now();
+                    let _ = lease
+                        .process(|item| async move { Ok::<_, Box<dyn Error + Send + Sync>>(item) })
+                        .await
+                        .unwrap();
+                    woke_at
+                });
+                // Small jitter so poll-only runs sample across the 50ms window.
+                tokio::time::sleep(Duration::from_millis(2 + (i as u64 % 5))).await;
+                let enqueued_at = Instant::now();
+                producer.enqueue(format!("msg-{i}")).await.unwrap();
+                let woke_at = waiter.await.unwrap();
+                samples.push(woke_at.saturating_duration_since(enqueued_at));
+            }
+            samples.sort();
+            samples
+        }
+
+        let poll_samples = measure(false, 40).await;
+        let wake_samples = measure(true, 40).await;
+        let pct = |v: &[Duration], p: usize| -> f64 {
+            let idx = ((v.len() - 1) * p) / 100;
+            v[idx].as_secs_f64() * 1000.0
+        };
+        eprintln!(
+            "BENCH SQLITE CROSS-PROCESS (n=40): poll_50ms p50={:.2}ms p95={:.2}ms max={:.2}ms | unix_dgram p50={:.2}ms p95={:.2}ms max={:.2}ms",
+            pct(&poll_samples, 50),
+            pct(&poll_samples, 95),
+            pct(&poll_samples, 100),
+            pct(&wake_samples, 50),
+            pct(&wake_samples, 95),
+            pct(&wake_samples, 100),
+        );
     }
 }
