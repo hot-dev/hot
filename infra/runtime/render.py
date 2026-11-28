@@ -723,6 +723,24 @@ def pg_service(uri, name="hot"):
     return "\n".join(lines) + "\n"
 
 
+def pg_pass(uri, database="*"):
+    """A libpq .pgpass line for a postgres:// URI (host:port:database:user:pass)."""
+    parts = urllib.parse.urlsplit(uri)
+    if parts.scheme not in ("postgres", "postgresql") or not parts.hostname:
+        raise ValueError("A database connection must be a postgres:// URI")
+    fields = [
+        parts.hostname,
+        str(parts.port or 5432),
+        database,
+        urllib.parse.unquote(parts.username or "", errors="strict"),
+        urllib.parse.unquote(parts.password or "", errors="strict"),
+    ]
+    if any(re.search(r"[\r\n\0]", field) for field in fields):
+        raise ValueError("A database connection field cannot contain line breaks or NUL")
+    escaped = [field.replace("\\", "\\\\").replace(":", "\\:") for field in fields]
+    return ":".join(escaped) + "\n"
+
+
 def extraction_entrypoint(role):
     """Start a service with nothing extracted, as a tmpfs would. Hot does not
     sync an extraction, so a host crash or a restored snapshot can leave one

@@ -772,13 +772,12 @@ class RuntimeContract(unittest.TestCase):
         host = parsed.hostname or "postgres"
         port = parsed.port or 5432
         user = urllib.parse.unquote(parsed.username or "hot_owner")
-        password = urllib.parse.unquote(parsed.password or "").replace("\\", "\\\\").replace(":", "\\:")
         with tempfile.TemporaryDirectory() as tmp:
             script = Path(tmp) / "upgrade_postgres.sh"
             script.write_text(renderer.UPGRADE_POSTGRES_SH)
             script.chmod(0o644)
             pgpass = Path(tmp) / "PGPASSFILE"
-            pgpass.write_text(f"{host}:{port}:*:{user}:{password}\n")
+            pgpass.write_text(renderer.pg_pass(POSTGRES_URI))
             pgpass.chmod(0o600)
             result = docker(
                 "run", "--rm", "--pull", "never", "--add-host", "host.docker.internal:host-gateway",
