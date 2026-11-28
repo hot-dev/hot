@@ -788,6 +788,31 @@ class RuntimeContract(unittest.TestCase):
             self.assertEqual(migrate["command"], ["db", "migrate"], name)
             self.assertEqual(job["labels"]["hot.role"], "migration-status", name)
 
+    def test_local_postgres_upgrade_job_refreshes_collations_and_extensions(self):
+        bundle = renderer.render(example(), manifest(), "/data", "/run/hot/secrets")
+        services = bundle["services"]
+        job = services["upgrade-postgres"]
+        self.assertEqual(job["profiles"], ["admin"])
+        self.assertEqual(job["user"], "10001:10001")
+        self.assertTrue(job["read_only"])
+        self.assertEqual(job["cap_drop"], ["ALL"])
+        self.assertEqual(job["security_opt"], ["no-new-privileges:true"])
+        self.assertEqual(job["entrypoint"], ["sh", "/etc/hot/upgrade_postgres.sh"])
+        self.assertEqual(job["environment"], {"PGPASSFILE": "/run/secrets/PGPASSFILE"})
+        self.assertEqual([s["source"] for s in job["secrets"]], ["upgrade-postgres-PGPASSFILE"])
+        self.assertEqual(bundle["secrets"]["upgrade-postgres-PGPASSFILE"]["file"],
+                         "/run/hot/secrets/upgrade-postgres/PGPASSFILE")
+        self.assertEqual(job["depends_on"], {"postgres": {"condition": "service_healthy"}})
+        self.assertIn("REINDEX DATABASE", renderer.UPGRADE_POSTGRES_SH)
+        self.assertIn("REFRESH COLLATION VERSION", renderer.UPGRADE_POSTGRES_SH)
+        self.assertIn("ALTER EXTENSION", renderer.UPGRADE_POSTGRES_SH)
+        self.assertIn("pg_extension_update_paths", renderer.UPGRADE_POSTGRES_SH)
+        # Existing and managed databases are managed outside the local container.
+        existing = renderer.render(
+            dict(renderer.validate(example()), data={"postgres": {"mode": "existing"}}),
+            manifest(), "/data", "/run/hot/secrets")["services"]
+        self.assertNotIn("upgrade-postgres", existing)
+
     def test_managed_postgres_is_prepared_by_its_administrator(self):
         endpoint = {"host": "hot-example.c0123.us-east-1.rds.amazonaws.com", "port": 5432, "admin_user": "hot_admin",
                     "admin_secret": "arn:aws:secretsmanager:us-east-1:123456789012:secret:rds!db-0123"}
@@ -808,6 +833,7 @@ class RuntimeContract(unittest.TestCase):
             if name != "prepare-postgres":
                 self.assertFalse({"POSTGRES_ADMIN_SERVICE", "POSTGRES_ADMIN_HOT_URI"}
                                  & {s["target"] for s in service.get("secrets", [])}, name)
+        self.assertNotIn("upgrade-postgres", services)
         self.assertIn("check-postgres", services)
         self.assertIn("app-POSTGRES_CA_CERT", [s["source"] for s in services["app"]["secrets"]])
         # A Cloud SQL endpoint also carries its instance CA.
@@ -1439,7 +1465,8 @@ http {
             result = subprocess.run(["docker", "compose", "-f", str(path), "--profile", "admin", "config", "--format", "json"], capture_output=True, text=True)
             self.assertEqual(result.returncode, 0, result.stderr)
             parsed = json.loads(result.stdout)
-            self.assertEqual(len(parsed["services"]), 11)
+            self.assertEqual(len(parsed["services"]), 12)
+            self.assertIn("upgrade-postgres", parsed["services"])
             self.assertEqual(parsed["services"]["task-worker"]["pid"], "host")
             self.assertEqual(parsed["services"]["scheduler"]["environment"]["HOT_LOG_FORMAT"], "json")
             # Nothing was substituted: `config` prints each $ escaped again.

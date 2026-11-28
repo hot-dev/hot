@@ -21,9 +21,9 @@ MANIFEST_KEYS = {"schema_version", "release", "module_tag", "configuration_schem
                  "minimum_renderer"}
 # Hosts render and provision with the renderer and grant script baked into
 # their image, not the release's. Bump this when a release depends on a
-# change to either (a new setting, secret mount, or grant): its manifest then
-# names this version, and older host images refuse to deploy it.
-RENDERER_VERSION = 1
+# change to either (a new setting, secret mount, admin job, or grant): its
+# manifest then names this version, and older host images refuse to deploy it.
+RENDERER_VERSION = 2
 # The release workflow signs manifests keylessly with its GitHub OIDC identity.
 RELEASE_SIGNER = r"^https://github\.com/hot-dev/hot/\.github/workflows/release\.yml@refs/tags/v[0-9]+\.[0-9]+\.[0-9]+$"
 RELEASE_ISSUER = "https://token.actions.githubusercontent.com"
@@ -984,6 +984,19 @@ def render(document, manifest, data_root, secrets_root, s3_auth="identity", s3_s
         provision.update(entrypoint=["psql"], command=["--host=postgres", "--username=hot_owner", "--dbname=hot", *grant],
                          environment={"PGPASSFILE": "/run/secrets/PGPASSFILE"},
                          secrets=[secret("provision", "PGPASSFILE")])
+        # Rebuilds indexes and refreshes stored collation versions whenever a
+        # local PostgreSQL image upgrade changes the OS collation (for example
+        # Debian 12 -> 13), and updates Hot's extensions to the image's default
+        # versions. No-op once the database matches the image.
+        services["upgrade-postgres"] = {
+            "image": images["postgres"], "profiles": ["admin"], "user": "10001:10001", "read_only": True,
+            "entrypoint": ["sh", "/etc/hot/upgrade_postgres.sh"],
+            "environment": {"PGPASSFILE": "/run/secrets/PGPASSFILE"},
+            "secrets": [secret("upgrade-postgres", "PGPASSFILE")],
+            "volumes": [{"type": "bind", "source": "./upgrade_postgres.sh", "target": "/etc/hot/upgrade_postgres.sh", "read_only": True}],
+            "depends_on": {"postgres": {"condition": "service_healthy"}},
+            "cap_drop": ["ALL"], "security_opt": ["no-new-privileges:true"],
+        }
     else:
         # The connection, password included, is read from a libpq service
         # file (see pg_service), never passed as an argument, which any
@@ -1035,7 +1048,7 @@ def render(document, manifest, data_root, secrets_root, s3_auth="identity", s3_s
     services["provision"] = provision
     if not runs_migrations(config):
         for job in ("migrate", "migration-status", "provision", "bootstrap-admin", "check-postgres", "prepare-postgres",
-                    "restore-postgres"):
+                    "restore-postgres", "upgrade-postgres"):
             services.pop(job, None)
     used = {s["source"] for service in services.values() for s in service.get("secrets", [])}
     secrets = {name: spec for name, spec in secrets.items() if name in used}
@@ -1185,6 +1198,59 @@ exec pg_restore --no-owner --no-privileges --exit-on-error --single-transaction 
   --use-list=/tmp/restore.list --dbname=service=hot /move/postgres.dump
 '''
 
+# Runs against a local PostgreSQL container after it starts on every deploy:
+# rebuilds indexes and refreshes collation versions whenever the container OS
+# collation changes (for example glibc 2.36 -> 2.41 across Debian releases),
+# and updates Hot's extensions when the image ships a newer version with a
+# valid upgrade path. Every step is a no-op once the database matches the image.
+UPGRADE_POSTGRES_SH = r'''set -eu
+run_psql() {
+  db="$1"
+  shift
+  psql --host=postgres --username=hot_owner --dbname="$db" \
+    --no-psqlrc --quiet --set=ON_ERROR_STOP=1 "$@"
+}
+
+mismatched="$(run_psql postgres --tuples-only --no-align --command="
+  SELECT datname
+  FROM pg_database
+  WHERE datallowconn
+    AND datcollversion IS NOT NULL
+    AND datcollversion IS DISTINCT FROM pg_database_collation_actual_version(oid)
+  ORDER BY datname
+")"
+printf '%s\n' "$mismatched" | while IFS= read -r db; do
+  [ -n "$db" ] || continue
+  run_psql "$db" --set=db="$db" <<'SQL'
+SET client_min_messages = warning;
+SELECT format('REINDEX DATABASE %I', :'db') \gexec
+SELECT format('ALTER DATABASE %I REFRESH COLLATION VERSION', :'db') \gexec
+SELECT format('ALTER COLLATION %I.%I REFRESH VERSION', n.nspname, c.collname)
+FROM pg_collation c
+JOIN pg_namespace n ON n.oid = c.collnamespace
+WHERE c.collversion IS NOT NULL
+  AND c.collversion IS DISTINCT FROM pg_collation_actual_version(c.oid)
+ORDER BY n.nspname, c.collname \gexec
+SQL
+done
+
+run_psql hot <<'SQL'
+SELECT format('ALTER EXTENSION %I UPDATE TO %L', e.extname, a.default_version)
+FROM pg_extension e
+JOIN pg_available_extensions a ON a.name = e.extname
+WHERE e.extname IN ('vector', 'pg_trgm')
+  AND a.default_version IS NOT NULL
+  AND e.extversion <> a.default_version
+  AND EXISTS (
+    SELECT 1 FROM pg_extension_update_paths(e.extname) p
+    WHERE p.source = e.extversion
+      AND p.target = a.default_version
+      AND p.path IS NOT NULL
+  )
+ORDER BY e.extname \gexec
+SQL
+'''
+
 CHECK_POSTGRES_SQL = r'''SELECT set_config('hot.runtime_role', :'runtime_role', false);
 DO $$
 DECLARE
@@ -1248,7 +1314,7 @@ def main():
         compose = render(document, manifest, args.data_root, args.secrets_root, args.s3_auth, args.s3_session_tokens)
         args.output.mkdir(mode=0o700, parents=True, exist_ok=False)
         grant_script = Path(__file__).resolve().parents[2] / "resources/db/postgres/provision_runtime.sql"
-        files = {"compose.json": json.dumps(compose, indent=2) + "\n", "nginx.conf": nginx_config(config), "init.sql": INIT_SQL, "valkey.conf": valkey_conf(config.get("size", "small")), "check_postgres.sql": CHECK_POSTGRES_SQL, "prepare_postgres.sql": PREPARE_POSTGRES_SQL, "restore_postgres.sh": RESTORE_POSTGRES_SH,
+        files = {"compose.json": json.dumps(compose, indent=2) + "\n", "nginx.conf": nginx_config(config), "init.sql": INIT_SQL, "valkey.conf": valkey_conf(config.get("size", "small")), "check_postgres.sql": CHECK_POSTGRES_SQL, "prepare_postgres.sql": PREPARE_POSTGRES_SQL, "restore_postgres.sh": RESTORE_POSTGRES_SH, "upgrade_postgres.sh": UPGRADE_POSTGRES_SH,
                  "provision_runtime.sql": grant_script.read_text()}
         for name, content in files.items():
             path = args.output / name

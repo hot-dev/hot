@@ -863,7 +863,10 @@ Upgrades follow these rules, and the deploy agent enforces them:
   host image whose renderer is older refuses the release: build a host image from
   the release's tag and deploy it first ([Security updates](#security-updates)).
 - **Order and downtime.** The agent stops the scheduler, readies the data
-  services, takes a restore point if the schema changes, migrates and grants,
+  services (and, for a local PostgreSQL, runs `upgrade-postgres` to reindex and
+  refresh collation versions when the container OS collation changes and update
+  Hot's `vector`/`pg_trgm` extensions to the image's default versions), takes a
+  restore point if the schema changes, migrates and grants,
   then replaces the app, API, workers, and ingress, checks readiness, and
   starts the new scheduler. A deploy, resume, or roll-back then fails if a
   service does not stay running, naming it with the end of its log, which adds
@@ -2937,7 +2940,8 @@ and the host agent satisfy on an installation:
   a `valkey` bundle with matching `VALKEY_ACL` and `VALKEY_PASSWORD`; and an
   `ingress` bundle with a trusted certificate/chain and private key covering both
   endpoint hostnames. File owners must match the selected image's service UID.
-- A separate `migrate/HOT_DB_MIGRATION_URI` and `provision/PGPASSFILE`, containing
+- A separate `migrate/HOT_DB_MIGRATION_URI`, `provision/PGPASSFILE`, and
+  `upgrade-postgres/PGPASSFILE`, containing
   deployment-only credentials; for a database off the host, libpq service files
   instead, `provision/HOT_DB_MIGRATION_SERVICE`,
   `check-postgres/HOT_DB_MIGRATION_SERVICE`, and
