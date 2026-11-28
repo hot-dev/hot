@@ -282,8 +282,8 @@ mod cross_process_wakeup {
     use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
     use std::os::unix::net::UnixDatagram as StdUnixDatagram;
     use std::path::{Path, PathBuf};
-    use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering as AtomicOrdering};
-    use std::sync::{Arc, Mutex};
+    use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering as AtomicOrdering};
+    use std::sync::{Arc, Mutex, OnceLock};
     use std::time::{Duration, Instant, SystemTime};
     use tokio::net::UnixDatagram as TokioUnixDatagram;
 
@@ -295,11 +295,10 @@ mod cross_process_wakeup {
     const MAX_WAKEUP_PEERS: usize = 16;
     /// Upper bound on peer sockets tracked during a single directory scan.
     const MAX_TRACKED_PEERS: usize = 256;
-    /// How often a steady-state producer checks the wakeup directory for new
-    /// or exited consumers.
+    /// Fallback rescan interval for filesystems with coarse directory `mtime`
+    /// granularity. Normal consumer additions and removals are detected
+    /// immediately via `wakeup_dir` `mtime` checks on `notify`.
     const PEER_SCAN_INTERVAL: Duration = Duration::from_millis(250);
-    /// Faster re-check when no peer consumers were seen on the last scan.
-    const EMPTY_PEER_SCAN_INTERVAL: Duration = Duration::from_millis(25);
     /// How often `ensure_running` checks that the bound socket file still exists
     /// (e.g. against external `/tmp` cleaners on long-lived workers).
     const LISTENER_HEALTH_CHECK_INTERVAL: Duration = Duration::from_secs(5);
@@ -655,9 +654,7 @@ mod cross_process_wakeup {
     }
 
     struct NotifierState {
-        wakeup_dir: Option<PathBuf>,
         socket: Option<Arc<StdUnixDatagram>>,
-        socket_failed: bool,
         peers: Arc<Vec<PathBuf>>,
         last_dir_mtime: Option<SystemTime>,
         last_scan: Option<Instant>,
@@ -665,12 +662,17 @@ mod cross_process_wakeup {
 
     /// Lock-minimized cross-process datagram notifier.
     ///
-    /// Steady-state `notify` calls only lock `state` briefly (~ns) to clone
-    /// `Arc<Vec<PathBuf>>` and `Arc<StdUnixDatagram>`, then perform all
+    /// Steady-state `notify` calls verify `wakeup_dir` (`lstat` + `mtime`)
+    /// outside the mutex, lock `state` briefly (~ns) to check `mtime` and
+    /// clone `Arc<Vec<PathBuf>>` + `Arc<StdUnixDatagram>`, then perform all
     /// non-blocking `send_to` syscalls without holding any mutex. Directory
-    /// rescans are throttled to `PEER_SCAN_INTERVAL` (`250 ms`, or `25 ms`
-    /// while empty) and invalidated immediately on `ECONNREFUSED`/`NotFound`.
+    /// `read_dir` rescans run immediately when `wakeup_dir`'s `mtime` changes
+    /// (so newly bound consumers are discovered on the next enqueue), on
+    /// `ECONNREFUSED`/`NotFound`, or at `PEER_SCAN_INTERVAL` (`250 ms`) as a
+    /// fallback for coarse-mtime filesystems.
     pub(super) struct CrossProcessNotifier {
+        wakeup_dir: OnceLock<PathBuf>,
+        socket_failed: AtomicBool,
         state: Mutex<NotifierState>,
         cursor: AtomicUsize,
     }
@@ -678,10 +680,10 @@ mod cross_process_wakeup {
     impl CrossProcessNotifier {
         pub(super) fn new() -> Self {
             Self {
+                wakeup_dir: OnceLock::new(),
+                socket_failed: AtomicBool::new(false),
                 state: Mutex::new(NotifierState {
-                    wakeup_dir: None,
                     socket: None,
-                    socket_failed: false,
                     peers: Arc::new(Vec::new()),
                     last_dir_mtime: None,
                     last_scan: None,
@@ -696,85 +698,83 @@ mod cross_process_wakeup {
             own_socket: impl Fn() -> Option<PathBuf>,
             message_id: &str,
         ) {
-            if message_id.len() > MAX_WAKEUP_PAYLOAD_BYTES {
+            if message_id.len() > MAX_WAKEUP_PAYLOAD_BYTES
+                || self.socket_failed.load(AtomicOrdering::Relaxed)
+            {
                 return;
             }
+
+            let wakeup_dir = if let Some(dir) = self.wakeup_dir.get() {
+                dir
+            } else {
+                let Some(dir) = wakeup_dir_for_queue(queue_path) else {
+                    return;
+                };
+                let _ = self.wakeup_dir.set(dir);
+                let Some(dir) = self.wakeup_dir.get() else {
+                    return;
+                };
+                dir
+            };
+
+            let dir_mtime = match verify_wakeup_dir(wakeup_dir, current_euid()) {
+                Ok(meta) => meta.modified().ok(),
+                Err(_) => {
+                    let mut state = self
+                        .state
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    if !state.peers.is_empty() {
+                        state.peers = Arc::new(Vec::new());
+                    }
+                    state.last_dir_mtime = None;
+                    state.last_scan = None;
+                    return;
+                }
+            };
 
             let (socket, peers) = {
                 let mut state = self
                     .state
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
-                if state.socket_failed {
-                    return;
-                }
-                if state.wakeup_dir.is_none() {
-                    state.wakeup_dir = wakeup_dir_for_queue(queue_path);
-                }
-                let Some(wakeup_dir) = state.wakeup_dir.clone() else {
-                    return;
-                };
 
-                let scan_interval = if state.peers.is_empty() {
-                    EMPTY_PEER_SCAN_INTERVAL
-                } else {
-                    PEER_SCAN_INTERVAL
-                };
-                let scan_due = state
-                    .last_scan
-                    .is_none_or(|last| last.elapsed() >= scan_interval);
+                let rescan = state.last_scan.is_none()
+                    || dir_mtime != state.last_dir_mtime
+                    || state
+                        .last_scan
+                        .is_some_and(|t| t.elapsed() >= PEER_SCAN_INTERVAL);
 
-                if scan_due {
-                    let uid = current_euid();
-                    match verify_wakeup_dir(&wakeup_dir, uid) {
-                        Ok(meta) => {
-                            let dir_mtime = meta.modified().ok();
-                            if state.last_scan.is_none()
-                                || dir_mtime != state.last_dir_mtime
-                                || state
-                                    .last_scan
-                                    .is_some_and(|t| t.elapsed() >= PEER_SCAN_INTERVAL)
-                            {
-                                let own = own_socket();
-                                let current_pid = i64::from(std::process::id());
-                                let mut next_peers = Vec::new();
-                                if let Ok(entries) = std::fs::read_dir(&wakeup_dir) {
-                                    for entry in entries.flatten() {
-                                        if next_peers.len() >= MAX_TRACKED_PEERS {
-                                            break;
-                                        }
-                                        let file_name = entry.file_name();
-                                        let Some(name) = file_name.to_str() else {
-                                            continue;
-                                        };
-                                        let Some(pid) = parse_socket_pid(name) else {
-                                            continue;
-                                        };
-                                        let path = entry.path();
-                                        if own.as_deref() == Some(path.as_path()) {
-                                            continue;
-                                        }
-                                        if pid != current_pid && process_gone(pid) {
-                                            let _ = std::fs::remove_file(&path);
-                                            continue;
-                                        }
-                                        next_peers.push(path);
-                                    }
-                                }
-                                state.peers = Arc::new(next_peers);
-                                state.last_dir_mtime = dir_mtime;
+                if rescan {
+                    let own = own_socket();
+                    let current_pid = i64::from(std::process::id());
+                    let mut next_peers = Vec::new();
+                    if let Ok(entries) = std::fs::read_dir(wakeup_dir) {
+                        for entry in entries.flatten() {
+                            if next_peers.len() >= MAX_TRACKED_PEERS {
+                                break;
                             }
-                            state.last_scan = Some(Instant::now());
-                        }
-                        Err(_) => {
-                            if !state.peers.is_empty() {
-                                state.peers = Arc::new(Vec::new());
+                            let file_name = entry.file_name();
+                            let Some(name) = file_name.to_str() else {
+                                continue;
+                            };
+                            let Some(pid) = parse_socket_pid(name) else {
+                                continue;
+                            };
+                            let path = entry.path();
+                            if own.as_deref() == Some(path.as_path()) {
+                                continue;
                             }
-                            state.last_dir_mtime = None;
-                            state.last_scan = Some(Instant::now());
-                            return;
+                            if pid != current_pid && process_gone(pid) {
+                                let _ = std::fs::remove_file(&path);
+                                continue;
+                            }
+                            next_peers.push(path);
                         }
                     }
+                    state.peers = Arc::new(next_peers);
+                    state.last_dir_mtime = dir_mtime;
+                    state.last_scan = Some(Instant::now());
                 }
 
                 if state.peers.is_empty() {
@@ -785,7 +785,7 @@ mod cross_process_wakeup {
                     match new_unbound_nonblocking_datagram() {
                         Ok(sock) => state.socket = Some(Arc::new(sock)),
                         Err(_) => {
-                            state.socket_failed = true;
+                            self.socket_failed.store(true, AtomicOrdering::Relaxed);
                             return;
                         }
                     }
@@ -1731,7 +1731,11 @@ where
                         return Ok(Some(lease));
                     }
                 }
-                _ = tokio::time::sleep(self.poll_interval) => {}
+                _ = tokio::time::sleep(self.poll_interval) => {
+                    // Re-arm the fast path if the listener died or its socket
+                    // was removed while this consumer sat idle.
+                    self.shared.ensure_cross_process_listener();
+                }
             }
         }
     }
@@ -3906,6 +3910,137 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(value, Some("after-rebind".to_string()));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn notify_discovers_new_consumer_immediately_via_dir_mtime_within_scan_interval() {
+        let temp = tempfile::tempdir().unwrap();
+        let producer = isolated_queue::<String>(temp.path(), "cross-proc-new-peer");
+        let consumer_a = isolated_queue::<String>(temp.path(), "cross-proc-new-peer");
+        let mut consumer_b = isolated_queue::<String>(temp.path(), "cross-proc-new-peer");
+        consumer_b.poll_interval = Duration::from_secs(5);
+
+        // Bind listener A (without claiming) and enqueue once so the producer
+        // populates a non-empty peer cache `[A]` and starts the 250ms scan window.
+        consumer_a.shared.ensure_initialized().await.unwrap();
+        consumer_a.shared.ensure_cross_process_listener();
+        assert!(consumer_a.shared.own_cross_process_socket().is_some());
+
+        producer.enqueue("warm-cache".to_string()).await.unwrap();
+        assert_eq!(
+            producer.dequeue().await.unwrap().as_deref(),
+            Some("warm-cache")
+        );
+
+        // Advance past coarse filesystem mtime ticks (e.g. Linux tmpfs jiffies)
+        // while staying well inside the 250ms PEER_SCAN_INTERVAL window.
+        tokio::time::sleep(Duration::from_millis(20)).await;
+
+        let consumer_b_shared = Arc::clone(&consumer_b.shared);
+        let waiter_b =
+            tokio::spawn(async move { consumer_b.claim_blocking().await.unwrap().unwrap() });
+        let bound_deadline = Instant::now() + Duration::from_secs(2);
+        while consumer_b_shared.own_cross_process_socket().is_none() {
+            assert!(
+                Instant::now() < bound_deadline,
+                "consumer B listener should bind"
+            );
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
+        // Let consumer B finish its initial `claim_now()` and park in `select!`.
+        tokio::time::sleep(Duration::from_millis(10)).await;
+
+        // Enqueue a single message well within 250ms of the first scan. Because
+        // consumer A is still alive (no ECONNREFUSED) and never claims, consumer B
+        // can only wake before its 5s poll if `notify` detects the directory mtime
+        // change immediately.
+        producer.enqueue("for-new-peer".to_string()).await.unwrap();
+
+        let lease = tokio::time::timeout(Duration::from_secs(2), waiter_b)
+            .await
+            .expect("newly bound consumer should wake immediately via wakeup_dir mtime")
+            .unwrap();
+        let value = lease
+            .process(|item| async move { Ok::<_, Box<dyn Error + Send + Sync>>(item) })
+            .await
+            .unwrap();
+        assert_eq!(value, Some("for-new-peer".to_string()));
+        drop(consumer_a);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn idle_claim_blocking_rebinds_listener_on_poll_tick_after_socket_removed_or_task_aborted()
+     {
+        let temp = tempfile::tempdir().unwrap();
+        let producer = isolated_queue::<String>(temp.path(), "cross-proc-idle-rebind");
+        let mut consumer = isolated_queue::<String>(temp.path(), "cross-proc-idle-rebind");
+        consumer.poll_interval = Duration::from_millis(600);
+        producer.shared.ensure_initialized().await.unwrap();
+
+        let consumer_shared = Arc::clone(&consumer.shared);
+        let waiter = tokio::spawn(async move { consumer.claim_blocking().await.unwrap().unwrap() });
+
+        let wait_for_socket = |prev: Option<&Path>| {
+            let shared = Arc::clone(&consumer_shared);
+            let prev = prev.map(Path::to_path_buf);
+            async move {
+                let deadline = Instant::now() + Duration::from_secs(3);
+                loop {
+                    if let Some(sock) = shared.own_cross_process_socket()
+                        && prev.as_deref() != Some(sock.as_path())
+                        && sock.exists()
+                    {
+                        return sock;
+                    }
+                    assert!(
+                        Instant::now() < deadline,
+                        "idle claim_blocking should bind/rebind listener socket"
+                    );
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            }
+        };
+
+        let first_sock = wait_for_socket(None).await;
+
+        // 1. Delete the socket file while consumer sits idle in `claim_blocking`.
+        std::fs::remove_file(&first_sock).unwrap();
+        consumer_shared
+            .cross_process_listener
+            .lock()
+            .unwrap()
+            .force_health_check_now();
+        let second_sock = wait_for_socket(Some(&first_sock)).await;
+
+        // 2. Abort the listener task while consumer sits idle in `claim_blocking`.
+        consumer_shared
+            .cross_process_listener
+            .lock()
+            .unwrap()
+            .abort_task_for_test();
+        let third_sock = wait_for_socket(Some(&second_sock)).await;
+        assert_ne!(third_sock, first_sock);
+
+        // Consumer just rebound on its poll tick and entered a fresh 600ms sleep.
+        // Wait 25ms (past `claim_now()` and coarse mtime ticks), enqueue, and
+        // assert it wakes well before the next 600ms poll tick.
+        tokio::time::sleep(Duration::from_millis(25)).await;
+        producer
+            .enqueue("after-idle-rebind".to_string())
+            .await
+            .unwrap();
+
+        let lease = tokio::time::timeout(Duration::from_millis(400), waiter)
+            .await
+            .expect("idle-rebound listener should wake via datagram before next 600ms poll")
+            .unwrap();
+        let value = lease
+            .process(|item| async move { Ok::<_, Box<dyn Error + Send + Sync>>(item) })
+            .await
+            .unwrap();
+        assert_eq!(value, Some("after-idle-rebind".to_string()));
     }
 
     #[cfg(unix)]
