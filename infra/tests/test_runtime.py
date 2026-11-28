@@ -11,6 +11,7 @@ import tempfile
 import time
 import unittest
 from unittest import mock
+import urllib.parse
 
 ROOT = Path(__file__).resolve().parents[1]
 spec = importlib.util.spec_from_file_location("render", ROOT / "runtime/render.py")
@@ -763,6 +764,34 @@ class RuntimeContract(unittest.TestCase):
                             "--entrypoint", "psql", POSTGRES_IMAGE, "--dbname=service=hot", "--no-psqlrc",
                             "--tuples-only", "--no-align", "--command=SELECT 1")
             self.assertEqual((result.returncode, result.stdout.strip()), (0, "1"), result.stderr)
+
+    @unittest.skipUnless(shutil.which("docker") and POSTGRES_IMAGE and POSTGRES_URI,
+                         "set HOT_INFRA_TEST_POSTGRES_IMAGE and HOT_INFRA_TEST_POSTGRES_URI to run upgrade-postgres")
+    def test_upgrade_postgres_script_runs_against_local_postgres(self):
+        parsed = urllib.parse.urlsplit(POSTGRES_URI)
+        host = parsed.hostname or "postgres"
+        port = parsed.port or 5432
+        user = urllib.parse.unquote(parsed.username or "hot_owner")
+        password = urllib.parse.unquote(parsed.password or "").replace("\\", "\\\\").replace(":", "\\:")
+        with tempfile.TemporaryDirectory() as tmp:
+            script = Path(tmp) / "upgrade_postgres.sh"
+            script.write_text(renderer.UPGRADE_POSTGRES_SH)
+            script.chmod(0o644)
+            pgpass = Path(tmp) / "PGPASSFILE"
+            pgpass.write_text(f"{host}:{port}:*:{user}:{password}\n")
+            pgpass.chmod(0o600)
+            result = docker(
+                "run", "--rm", "--pull", "never", "--add-host", "host.docker.internal:host-gateway",
+                "--user", f"{os.getuid()}:{os.getgid()}", "--read-only",
+                "--cap-drop", "ALL", "--security-opt", "no-new-privileges:true",
+                "-e", "PGPASSFILE=/run/secrets/PGPASSFILE",
+                "-e", f"PGHOST={host}", "-e", f"PGPORT={port}", "-e", f"PGUSER={user}",
+                "-v", f"{pgpass}:/run/secrets/PGPASSFILE:ro",
+                "-v", f"{script}:/etc/hot/upgrade_postgres.sh:ro",
+                "--entrypoint", "sh", POSTGRES_IMAGE, "/etc/hot/upgrade_postgres.sh",
+            )
+            self.assertEqual((result.returncode, result.stdout, result.stderr), (0, "", ""),
+                             f"stdout={result.stdout!r} stderr={result.stderr!r}")
 
     def test_the_migration_status_job_reads_with_migrates_login(self):
         managed = self.data_networks([], [])

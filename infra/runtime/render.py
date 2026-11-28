@@ -1207,7 +1207,8 @@ UPGRADE_POSTGRES_SH = r'''set -eu
 run_psql() {
   db="$1"
   shift
-  psql --host=postgres --username=hot_owner --dbname="$db" \
+  psql --host="${PGHOST:-postgres}" --port="${PGPORT:-5432}" \
+    --username="${PGUSER:-hot_owner}" --dbname="$db" \
     --no-psqlrc --quiet --set=ON_ERROR_STOP=1 "$@"
 }
 
