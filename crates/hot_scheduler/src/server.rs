@@ -30,8 +30,15 @@ fn convert_to_scheduler_cron(
     cron_expr: &str,
 ) -> Result<String, Box<dyn std::error::Error + Send + Sync>> {
     // First, try parsing as traditional cron - if it works, use as-is
-    if hot::db::schedule::parse_cron(cron_expr).is_ok() {
-        return Ok(cron_expr.to_string());
+    let cron_err = match hot::db::schedule::parse_cron(cron_expr) {
+        Ok(_) => return Ok(cron_expr.to_string()),
+        Err(e) => e,
+    };
+
+    // Do not fall back to `english_to_cron` for malformed cron syntax: its
+    // tokenizer ignores `*` and would misinterpret expressions like `mon * * * *`.
+    if cron_expr.contains('*') {
+        return Err(format!("Invalid cron expression '{}': {}", cron_expr, cron_err).into());
     }
 
     // If traditional cron fails, try English-to-cron conversion
@@ -52,8 +59,8 @@ fn convert_to_scheduler_cron(
             Ok(converted_cron)
         }
         Err(e) => Err(format!(
-            "Failed to convert English expression '{}' to cron: {:?}",
-            cron_expr, e
+            "Failed to parse '{}' as cron ({}) or convert as English expression ({:?})",
+            cron_expr, cron_err, e
         )
         .into()),
     }
@@ -1158,6 +1165,7 @@ async fn sync_with_database(
     let mut added_count = 0;
     let mut updated_count = 0;
     let mut failed_count = 0;
+    let mut failed_schedules = Vec::new();
     let mut backfilled_count = 0;
 
     // Add or update jobs for each schedule
@@ -1185,8 +1193,8 @@ async fn sync_with_database(
                 }
                 Err(e) => {
                     error!(
-                        "hot.dev: SCHEDULER failed to check for missed executions for schedule {} ({}:{}): {}",
-                        schedule.schedule_id, schedule.ns, schedule.var, e
+                        "hot.dev: SCHEDULER failed to check for missed executions for schedule {} ({}:{}) with cron '{}': {}",
+                        schedule.schedule_id, schedule.ns, schedule.var, schedule.cron, e
                     );
                 }
             }
@@ -1241,6 +1249,10 @@ async fn sync_with_database(
                     }
                     Err(e) => {
                         failed_count += 1;
+                        failed_schedules.push(format!(
+                            "{} ({}:{}) cron='{}'",
+                            schedule.schedule_id, schedule.ns, schedule.var, schedule.cron
+                        ));
                         error!(
                             "hot.dev: SCHEDULER failed to update job for schedule {} ({}:{}) with cron '{}': {}",
                             schedule.schedule_id, schedule.ns, schedule.var, schedule.cron, e
@@ -1271,6 +1283,10 @@ async fn sync_with_database(
                 }
                 Err(e) => {
                     failed_count += 1;
+                    failed_schedules.push(format!(
+                        "{} ({}:{}) cron='{}'",
+                        schedule.schedule_id, schedule.ns, schedule.var, schedule.cron
+                    ));
                     error!(
                         "hot.dev: SCHEDULER failed to add job for schedule {} ({}/{}) with cron '{}': {}",
                         schedule.schedule_id, schedule.ns, schedule.var, schedule.cron, e
@@ -1317,7 +1333,18 @@ async fn sync_with_database(
 
     // Log sync summary
     if failed_count > 0 || backfilled_count > 0 {
-        if backfilled_count > 0 {
+        if failed_count > 0 {
+            error!(
+                "hot.dev: SCHEDULER sync complete with errors. Active: {}, Added: {}, Updated: {}, Removed: {}, Failed: {}, Backfilled: {}. Failed schedules: [{}]",
+                jobs_map.len(),
+                added_count,
+                updated_count,
+                removed_count,
+                failed_count,
+                backfilled_count,
+                failed_schedules.join(", ")
+            );
+        } else {
             warn!(
                 "hot.dev: SCHEDULER sync complete. Active: {}, Added: {}, Updated: {}, Removed: {}, Failed: {}, Backfilled: {}",
                 jobs_map.len(),
@@ -1326,15 +1353,6 @@ async fn sync_with_database(
                 removed_count,
                 failed_count,
                 backfilled_count
-            );
-        } else {
-            error!(
-                "hot.dev: SCHEDULER sync complete with errors. Active: {}, Added: {}, Updated: {}, Removed: {}, Failed: {}",
-                jobs_map.len(),
-                added_count,
-                updated_count,
-                removed_count,
-                failed_count
             );
         }
     } else if added_count > 0 || updated_count > 0 || removed_count > 0 {
@@ -2710,8 +2728,17 @@ mod tests {
         assert!(result.contains("*")); // Should be converted to a cron expression
         println!("'every minute' -> '{}'", result);
 
-        // Test invalid expressions (should fail)
+        // Test invalid expressions (should fail and include the cron parse reason)
         assert!(convert_to_scheduler_cron("invalid cron").is_err());
+        for rejected in ["0 0 * * jan", "mon * * * *", "0 0 * * L"] {
+            let err = convert_to_scheduler_cron(rejected)
+                .expect_err(&format!("expected croner 5 rejection for '{rejected}'"))
+                .to_string();
+            assert!(
+                err.contains("Invalid cron expression") && err.contains(rejected),
+                "unexpected error for '{rejected}': {err}"
+            );
+        }
     }
 
     #[tokio::test]
