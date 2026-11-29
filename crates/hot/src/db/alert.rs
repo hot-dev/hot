@@ -2752,6 +2752,22 @@ async fn process_pagerduty_delivery(
 }
 
 /// Process generic webhook delivery
+/// A webhook destination's custom headers, or an error naming the first one
+/// HTTP can't send. The error never echoes a value, which is often a credential.
+fn webhook_header_map(
+    headers: &std::collections::HashMap<String, String>,
+) -> Result<reqwest::header::HeaderMap, String> {
+    let mut map = reqwest::header::HeaderMap::with_capacity(headers.len());
+    for (key, value) in headers {
+        let name = reqwest::header::HeaderName::from_bytes(key.as_bytes())
+            .map_err(|_| format!("Invalid webhook header name: {key:?}"))?;
+        let value = reqwest::header::HeaderValue::from_str(value)
+            .map_err(|_| format!("Invalid value for webhook header {key:?}"))?;
+        map.append(name, value);
+    }
+    Ok(map)
+}
+
 async fn process_webhook_delivery(
     info: &DeliveryInfo,
     _http_client: &reqwest::Client,
@@ -2795,10 +2811,12 @@ async fn process_webhook_delivery(
 
     let mut request = client.post(&config.url).json(&payload);
 
-    // Add custom headers if specified
+    // Add custom headers if specified. A header HTTP can't send fails every
+    // attempt the same way, so it is a permanent failure, not a retry.
     if let Some(headers) = &config.headers {
-        for (key, value) in headers {
-            request = request.header(key, value);
+        match webhook_header_map(headers) {
+            Ok(headers) => request = request.headers(headers),
+            Err(e) => return DeliveryResult::PermanentFailure(e),
         }
     }
 
@@ -3037,6 +3055,21 @@ mod tests {
 
     fn test_user_id() -> Uuid {
         Uuid::parse_str("00000000-0000-0000-0000-000000000002").unwrap()
+    }
+
+    #[test]
+    fn webhook_header_map_refuses_unsendable_headers() {
+        let headers =
+            |k: &str, v: &str| std::collections::HashMap::from([(k.to_string(), v.to_string())]);
+        let ok = webhook_header_map(&headers("Authorization", "Bearer tok")).unwrap();
+        assert_eq!(ok["authorization"], "Bearer tok");
+
+        let bad_name = webhook_header_map(&headers("X Env", "prod")).unwrap_err();
+        assert_eq!(bad_name, r#"Invalid webhook header name: "X Env""#);
+
+        let bad_value = webhook_header_map(&headers("X-Env", "secret\nvalue")).unwrap_err();
+        assert_eq!(bad_value, r#"Invalid value for webhook header "X-Env""#);
+        assert!(!bad_value.contains("secret"));
     }
 
     #[test]

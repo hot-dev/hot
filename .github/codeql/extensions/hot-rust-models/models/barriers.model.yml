@@ -8,5 +8,11 @@ extensions:
       pack: codeql/rust-all
       extensible: barrierModel
     data:
-      # Key forms: permissions JSON, at most MAX_PERMISSIONS_JSON_BYTES.
+      # Key forms (API keys and service keys): permissions JSON, at most MAX_PERMISSIONS_JSON_BYTES.
       - ["hot_app::handlers::keys::bounded_permissions", "ReturnValue", "unsafe-deserialization", "manual"]
+      # Service key form: metadata JSON, at most MAX_METADATA_JSON_BYTES.
+      - ["hot_app::handlers::service_keys::bounded_metadata", "ReturnValue", "unsafe-deserialization", "manual"]
+      # Alert destination form: webhook headers JSON, at most MAX_WEBHOOK_HEADERS_JSON_BYTES.
+      - ["hot_app::handlers::alerts::bounded_webhook_headers", "ReturnValue", "unsafe-deserialization", "manual"]
+      # Org API key rotation: optional JSON body, at most CONTROL_BODY_LIMIT.
+      - ["hot_api::handlers::orgs::bounded_rotate_body", "ReturnValue", "unsafe-deserialization", "manual"]

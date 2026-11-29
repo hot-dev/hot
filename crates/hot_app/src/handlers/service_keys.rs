@@ -167,7 +167,13 @@ pub async fn service_keys_create_handler(
     let permissions = if form.permissions.is_empty() {
         hot::permission::Permissions::new()
     } else {
-        let parsed: serde_json::Value = serde_json::from_str(&form.permissions).map_err(|e| {
+        let bounded = super::keys::bounded_permissions(&form.permissions).ok_or_else(|| {
+            (
+                StatusCode::BAD_REQUEST,
+                super::keys::PERMISSIONS_TOO_LARGE.to_string(),
+            )
+        })?;
+        let parsed: serde_json::Value = serde_json::from_str(bounded).map_err(|e| {
             (
                 StatusCode::BAD_REQUEST,
                 format!("Invalid permissions JSON: {}", e),
@@ -219,7 +225,9 @@ pub async fn service_keys_create_handler(
     let encrypted_metadata = if let Some(ref meta_str) = form.metadata
         && !meta_str.trim().is_empty()
     {
-        let meta_json: serde_json::Value = serde_json::from_str(meta_str).map_err(|e| {
+        let bounded = bounded_metadata(meta_str.trim())
+            .ok_or_else(|| (StatusCode::BAD_REQUEST, METADATA_TOO_LARGE.to_string()))?;
+        let meta_json: serde_json::Value = serde_json::from_str(bounded).map_err(|e| {
             (
                 StatusCode::BAD_REQUEST,
                 format!("Invalid metadata JSON: {}", e),
@@ -237,7 +245,7 @@ pub async fn service_keys_create_handler(
             )
         } else {
             // No encryption configured — store raw JSON string (local dev)
-            Some(meta_str.trim().to_string())
+            Some(bounded.to_string())
         }
     } else {
         None
@@ -406,6 +414,21 @@ pub async fn service_keys_revoke_handler(
     )))
 }
 
+/// Maximum metadata JSON size accepted by the service key creation form.
+const MAX_METADATA_JSON_BYTES: usize = 64 * 1024;
+
+const METADATA_TOO_LARGE: &str = "Metadata JSON is too large (maximum 64 KiB).";
+
+/// The metadata JSON a service key form submitted, when it is small enough to
+/// parse.
+///
+/// CodeQL's `rust/unsafe-deserialization` rule is told that what this returns
+/// has been validated: see `.github/codeql/extensions/hot-rust-models`. Keep
+/// the two in step when renaming or moving this function.
+fn bounded_metadata(raw: &str) -> Option<&str> {
+    (raw.len() <= MAX_METADATA_JSON_BYTES).then_some(raw)
+}
+
 #[derive(serde::Deserialize)]
 pub struct CreateServiceKeyForm {
     #[serde(default)]
@@ -418,4 +441,18 @@ pub struct CreateServiceKeyForm {
     pub expires_in_days: i64,
     #[serde(default)]
     pub metadata: Option<String>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bounded_metadata_enforces_size_limit() {
+        assert_eq!(bounded_metadata("{}"), Some("{}"));
+        let at_limit = "a".repeat(MAX_METADATA_JSON_BYTES);
+        assert_eq!(bounded_metadata(&at_limit), Some(at_limit.as_str()));
+        let over_limit = "a".repeat(MAX_METADATA_JSON_BYTES + 1);
+        assert_eq!(bounded_metadata(&over_limit), None);
+    }
 }

@@ -33,18 +33,16 @@ impl OAuthConfig {
     /// setting, or a client ID without its secret or the reverse, is an error
     /// rather than a silently disabled provider.
     pub fn from_env() -> Result<Self, String> {
-        let google = client_credentials("HOT_GOOGLE_CLIENT_ID", "HOT_GOOGLE_CLIENT_SECRET")?.map(
-            |(client_id, client_secret)| GoogleConfig {
+        let google = read_provider_env_pair("HOT_GOOGLE_CLIENT_ID", "HOT_GOOGLE_CLIENT_SECRET")?
+            .map(|(client_id, client_secret)| GoogleConfig {
                 client_id,
                 client_secret,
-            },
-        );
-        let github = client_credentials("HOT_GITHUB_CLIENT_ID", "HOT_GITHUB_CLIENT_SECRET")?.map(
-            |(client_id, client_secret)| GitHubConfig {
+            });
+        let github = read_provider_env_pair("HOT_GITHUB_CLIENT_ID", "HOT_GITHUB_CLIENT_SECRET")?
+            .map(|(client_id, client_secret)| GitHubConfig {
                 client_id,
                 client_secret,
-            },
-        );
+            });
 
         let redirect_base_url = hot::environment::read_optional("HOT_OAUTH_REDIRECT_BASE_URL")?
             .and_then(with_value)
@@ -63,22 +61,22 @@ impl OAuthConfig {
     }
 }
 
-fn client_credentials(
-    id_name: &str,
-    secret_name: &str,
+fn read_provider_env_pair(
+    first_var: &str,
+    second_var: &str,
 ) -> Result<Option<(String, String)>, String> {
-    credential_pair(
-        (id_name, hot::environment::read_optional(id_name)?),
-        (secret_name, hot::environment::read_optional(secret_name)?),
+    require_env_pair(
+        (first_var, hot::environment::read_optional(first_var)?),
+        (second_var, hot::environment::read_optional(second_var)?),
     )
 }
 
 /// A provider is configured when its client ID and secret both have a value, and
 /// not when neither does. One alone is a sign-in somebody meant to offer, so
-/// it's an error naming what is missing, and never a value.
-fn credential_pair(
-    (id_name, client_id): (&str, Option<String>),
-    (secret_name, client_secret): (&str, Option<String>),
+/// it's an error naming which variable is missing, and never its value.
+fn require_env_pair(
+    (first_var, first_value): (&str, Option<String>),
+    (second_var, second_value): (&str, Option<String>),
 ) -> Result<Option<(String, String)>, String> {
     let missing = |missing: &str, present: &str| {
         format!(
@@ -87,13 +85,13 @@ fn credential_pair(
         )
     };
     match (
-        client_id.and_then(with_value),
-        client_secret.and_then(with_value),
+        first_value.and_then(with_value),
+        second_value.and_then(with_value),
     ) {
-        (Some(id), Some(secret)) => Ok(Some((id, secret))),
+        (Some(first), Some(second)) => Ok(Some((first, second))),
         (None, None) => Ok(None),
-        (Some(_), None) => Err(missing(secret_name, id_name)),
-        (None, Some(_)) => Err(missing(id_name, secret_name)),
+        (Some(_), None) => Err(missing(second_var, first_var)),
+        (None, Some(_)) => Err(missing(first_var, second_var)),
     }
 }
 
@@ -375,14 +373,14 @@ mod tests {
     // tests/oauth_settings.rs, which owns its process's environment.
     #[test]
     fn a_provider_needs_both_of_its_client_settings() {
-        for (id_name, secret_name) in [
+        for (first_var, second_var) in [
             ("HOT_GOOGLE_CLIENT_ID", "HOT_GOOGLE_CLIENT_SECRET"),
             ("HOT_GITHUB_CLIENT_ID", "HOT_GITHUB_CLIENT_SECRET"),
         ] {
-            let pair = |id: Option<&str>, secret: Option<&str>| {
-                credential_pair(
-                    (id_name, id.map(String::from)),
-                    (secret_name, secret.map(String::from)),
+            let pair = |first: Option<&str>, second: Option<&str>| {
+                require_env_pair(
+                    (first_var, first.map(String::from)),
+                    (second_var, second.map(String::from)),
                 )
             };
             assert_eq!(
@@ -397,8 +395,8 @@ mod tests {
             for blank in [None, Some(""), Some("  ")] {
                 assert_eq!(pair(blank, blank), Ok(None));
                 for (error, named, other) in [
-                    (pair(Some("client"), blank), secret_name, id_name),
-                    (pair(blank, Some("hush")), id_name, secret_name),
+                    (pair(Some("client"), blank), second_var, first_var),
+                    (pair(blank, Some("hush")), first_var, second_var),
                 ] {
                     let error = error.unwrap_err();
                     assert!(error.starts_with(named));

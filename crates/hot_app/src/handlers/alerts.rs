@@ -61,6 +61,21 @@ fn settings_write_scope(
 // Form Data Structures
 // =============================================================================
 
+/// Maximum webhook headers JSON size accepted by the destination form.
+const MAX_WEBHOOK_HEADERS_JSON_BYTES: usize = 16 * 1024;
+
+const WEBHOOK_HEADERS_TOO_LARGE: &str = "Webhook headers JSON is too large (maximum 16 KiB).";
+
+/// The webhook headers JSON a destination form submitted, when it is small
+/// enough to parse.
+///
+/// CodeQL's `rust/unsafe-deserialization` rule is told that what this returns
+/// has been validated: see `.github/codeql/extensions/hot-rust-models`. Keep
+/// the two in step when renaming or moving this function.
+fn bounded_webhook_headers(raw: &str) -> Option<&str> {
+    (raw.len() <= MAX_WEBHOOK_HEADERS_JSON_BYTES).then_some(raw)
+}
+
 #[derive(Deserialize, Debug)]
 pub struct DestinationForm {
     pub name: String,
@@ -136,6 +151,21 @@ impl DestinationForm {
             );
         }
 
+        Ok(())
+    }
+
+    /// Check that every custom header is one HTTP can send, so a bad one is
+    /// refused here and not on every delivery. The error names the header but
+    /// never echoes its value, which is often a credential.
+    fn validate_webhook_headers(
+        headers: &std::collections::BTreeMap<String, String>,
+    ) -> Result<(), String> {
+        for (name, value) in headers {
+            axum::http::HeaderName::from_bytes(name.as_bytes())
+                .map_err(|_| format!("Invalid header name: {:?}", name))?;
+            axum::http::HeaderValue::from_str(value)
+                .map_err(|_| format!("Invalid value for header {:?}", name))?;
+        }
         Ok(())
     }
 
@@ -292,15 +322,18 @@ impl DestinationForm {
                     .map(|s| s.trim())
                     .filter(|s| !s.is_empty())
                 {
-                    match serde_json::from_str::<serde_json::Value>(headers_str) {
-                        Ok(headers) => {
-                            if !headers.is_object() {
-                                return Err("Headers must be a JSON object".to_string());
-                            }
-                            config["headers"] = headers;
-                        }
-                        Err(e) => return Err(format!("Invalid JSON in headers: {}", e)),
-                    }
+                    let bounded = bounded_webhook_headers(headers_str)
+                        .ok_or_else(|| WEBHOOK_HEADERS_TOO_LARGE.to_string())?;
+                    let headers: std::collections::BTreeMap<String, String> =
+                        serde_json::from_str(bounded).map_err(|e| {
+                            format!(
+                                "Headers must be a JSON object mapping header names to strings: {}",
+                                e
+                            )
+                        })?;
+                    Self::validate_webhook_headers(&headers)?;
+                    config["headers"] = serde_json::to_value(headers)
+                        .map_err(|e| format!("Invalid JSON in headers: {}", e))?;
                 }
                 Ok(config)
             }
@@ -2164,5 +2197,59 @@ mod tests {
             )
             .await
         );
+    }
+
+    fn webhook_form(headers: Option<&str>) -> DestinationForm {
+        DestinationForm {
+            name: "Hook".to_string(),
+            destination_type: "webhook".to_string(),
+            enabled: Some("on".to_string()),
+            email_target: None,
+            email_address: None,
+            email_team_id: None,
+            email_user_id: None,
+            slack_webhook_url: None,
+            slack_channel: None,
+            pagerduty_routing_key: None,
+            pagerduty_severity: None,
+            webhook_url: Some("https://example.com/hook".to_string()),
+            webhook_headers: headers.map(str::to_string),
+        }
+    }
+
+    #[test]
+    fn webhook_headers_require_bounded_string_map() {
+        let valid = webhook_form(Some(r#"{"Authorization":"Bearer tok","X-Env":"prod"}"#))
+            .build_config()
+            .unwrap();
+        assert_eq!(valid["headers"]["Authorization"], "Bearer tok");
+        assert_eq!(valid["headers"]["X-Env"], "prod");
+
+        assert!(
+            webhook_form(Some(r#"["not","an","object"]"#))
+                .build_config()
+                .is_err()
+        );
+        assert!(
+            webhook_form(Some(r#"{"X-Count": 42}"#))
+                .build_config()
+                .is_err()
+        );
+
+        let bad_name = webhook_form(Some(r#"{"X Env":"prod"}"#))
+            .build_config()
+            .unwrap_err();
+        assert_eq!(bad_name, r#"Invalid header name: "X Env""#);
+        let bad_value = webhook_form(Some(r#"{"X-Env":"secret\nvalue"}"#))
+            .build_config()
+            .unwrap_err();
+        assert_eq!(bad_value, r#"Invalid value for header "X-Env""#);
+
+        let oversized = format!(
+            r#"{{"X-Pad":"{}"}}"#,
+            "a".repeat(MAX_WEBHOOK_HEADERS_JSON_BYTES)
+        );
+        let err = webhook_form(Some(&oversized)).build_config().unwrap_err();
+        assert_eq!(err, WEBHOOK_HEADERS_TOO_LARGE);
     }
 }
