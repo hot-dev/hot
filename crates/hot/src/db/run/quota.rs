@@ -334,10 +334,10 @@ async fn admit_executions_postgres(
 /// Unlimited-account PostgreSQL admission query: resolve infra-retry lineage
 /// and upsert the admission ledger row in a single statement.
 ///
-/// `resolved AS MATERIALIZED` is load-bearing: without it, PostgreSQL can
-/// inline `resolved` and substitute the `InitPlan` inside `COALESCE(...)`
-/// into `ON ra.run_id = ...`, preventing an index scan on `run_admission_pkey`
-/// under `FORCE ROW LEVEL SECURITY`.
+/// `resolved AS MATERIALIZED` is defensive here: `resolved` is referenced
+/// twice (by `inserted` and the final SELECT), so PostgreSQL already
+/// materializes it. The keyword keeps the plan safe if a later edit drops
+/// one reference; see [`PG_ADMIT_RUN_LIMITED_LOOKUP_SQL`] for the failure.
 pub const PG_ADMIT_RUN_UNLIMITED_UPSERT_SQL: &str = "\
     WITH RECURSIVE lineage(task_id,parent_task_id,infra_retry_count,depth) AS (\
         SELECT task_id,parent_task_id,infra_retry_count,0 FROM task \
