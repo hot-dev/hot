@@ -154,6 +154,21 @@ impl DestinationForm {
         Ok(())
     }
 
+    /// Check that every custom header is one HTTP can send, so a bad one is
+    /// refused here and not on every delivery. The error names the header but
+    /// never echoes its value, which is often a credential.
+    fn validate_webhook_headers(
+        headers: &std::collections::BTreeMap<String, String>,
+    ) -> Result<(), String> {
+        for (name, value) in headers {
+            axum::http::HeaderName::from_bytes(name.as_bytes())
+                .map_err(|_| format!("Invalid header name: {:?}", name))?;
+            axum::http::HeaderValue::from_str(value)
+                .map_err(|_| format!("Invalid value for header {:?}", name))?;
+        }
+        Ok(())
+    }
+
     /// Validate a webhook URL
     fn validate_webhook_url(url_str: &str) -> Result<(), String> {
         let url = url::Url::parse(url_str).map_err(|_| "Invalid URL format")?;
@@ -316,6 +331,7 @@ impl DestinationForm {
                                 e
                             )
                         })?;
+                    Self::validate_webhook_headers(&headers)?;
                     config["headers"] = serde_json::to_value(headers)
                         .map_err(|e| format!("Invalid JSON in headers: {}", e))?;
                 }
@@ -2219,6 +2235,15 @@ mod tests {
                 .build_config()
                 .is_err()
         );
+
+        let bad_name = webhook_form(Some(r#"{"X Env":"prod"}"#))
+            .build_config()
+            .unwrap_err();
+        assert_eq!(bad_name, r#"Invalid header name: "X Env""#);
+        let bad_value = webhook_form(Some(r#"{"X-Env":"secret\nvalue"}"#))
+            .build_config()
+            .unwrap_err();
+        assert_eq!(bad_value, r#"Invalid value for header "X-Env""#);
 
         let oversized = format!(
             r#"{{"X-Pad":"{}"}}"#,
