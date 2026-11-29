@@ -44,7 +44,7 @@ cp .env.example .env
 npm install && npm run dev
 ```
 
-Live LLM replies also need `ANTHROPIC_API_KEY` or `OPENAI_API_KEY` in the Hot App's environment context. Without one, the agents still store and recall notes, and LLM-backed commands return an offline notice. The [Hot Chat](/docs/demos/hot-chat) page has the full steps.
+Live LLM replies also need `ANTHROPIC_API_KEY` or `OPENAI_API_KEY` in `.env` (bridged locally by `hot/ctx.hot`, or set as `anthropic.api.key` / `openai.api.key` in Hot App Context Variables when deployed). Without one, the agents still store and recall notes, and LLM-backed commands return an offline notice. The [Hot Chat](/docs/demos/hot-chat) page has the full steps.
 
 ## Identity Vocabulary
 
