@@ -1305,6 +1305,12 @@ async fn scoped_pool_enforces_isolation_under_a_restricted_login()
         .await
     };
     use hot::db::file::{insert_file_record, mark_file_inactive, update_file_record};
+    // Storage paths are unique per run: the retired-object ledger is keyed by
+    // path alone, so a prior run's leftover rows (outside this run's scopes)
+    // would otherwise reject the retire trigger's upsert under RLS.
+    let quota_prefix = format!("quota-{}", Uuid::new_v4().simple());
+    let [sp_a, sp_b, sp_new, sp_other, sp_bigger, sp_after] =
+        ["a", "b", "new", "other", "bigger", "after"].map(|name| format!("{quota_prefix}/{name}"));
     let (file_a, file_b) = tokio::join!(
         insert_file_record(
             &quota_a,
@@ -1313,7 +1319,7 @@ async fn scoped_pool_enforces_isolation_under_a_restricted_login()
             None,
             None,
             "local",
-            "quota/a",
+            &sp_a,
             child_a,
             Some(env_a),
             user,
@@ -1326,7 +1332,7 @@ async fn scoped_pool_enforces_isolation_under_a_restricted_login()
             None,
             None,
             "local",
-            "quota/b",
+            &sp_b,
             child_b,
             Some(env_b),
             user,
@@ -1346,17 +1352,7 @@ async fn scoped_pool_enforces_isolation_under_a_restricted_login()
     };
     let file = file_a.or(file_b)?;
     // A replacement counts its growth; the budget then fills exactly.
-    update_file_record(
-        file_db,
-        file.file_id,
-        7,
-        None,
-        None,
-        "quota/new",
-        user,
-        None,
-    )
-    .await?;
+    update_file_record(file_db, file.file_id, 7, None, None, &sp_new, user, None).await?;
     insert_file_record(
         other_db,
         "quota/other",
@@ -1364,7 +1360,7 @@ async fn scoped_pool_enforces_isolation_under_a_restricted_login()
         None,
         None,
         "local",
-        "quota/other",
+        &sp_other,
         other_org,
         Some(other_env),
         user,
@@ -1373,22 +1369,13 @@ async fn scoped_pool_enforces_isolation_under_a_restricted_login()
     .await?;
     assert_eq!(file_bytes().await?, 10);
     assert!(
-        update_file_record(
-            file_db,
-            file.file_id,
-            8,
-            None,
-            None,
-            "quota/bigger",
-            user,
-            None
-        )
-        .await
-        .is_err(),
+        update_file_record(file_db, file.file_id, 8, None, None, &sp_bigger, user, None)
+            .await
+            .is_err(),
         "a replacement past the budget is refused"
     );
     // Deactivating a file frees its bytes for the account.
-    assert!(mark_file_inactive(file_db, file.file_id, "quota/new", user, None).await?);
+    assert!(mark_file_inactive(file_db, file.file_id, &sp_new, user, None).await?);
     assert_eq!(file_bytes().await?, 3);
     insert_file_record(
         file_db,
@@ -1397,7 +1384,7 @@ async fn scoped_pool_enforces_isolation_under_a_restricted_login()
         None,
         None,
         "local",
-        "quota/after",
+        &sp_after,
         file.org_id,
         file.env_id,
         user,
@@ -1420,10 +1407,19 @@ async fn scoped_pool_enforces_isolation_under_a_restricted_login()
         org_id: None,
     }));
     let after_grace = chrono::Utc::now() + chrono::Duration::days(1);
-    let mut retired =
-        db::file::collectable_retired_objects(&file_retention, "local", after_grace, 100).await?;
-    retired.sort();
-    let mut expected = vec![file.storage_path.clone(), "quota/new".to_string()];
+    let this_run = |paths: Vec<String>| -> Vec<String> {
+        let mut paths: Vec<String> = paths
+            .into_iter()
+            .filter(|path| path.starts_with(&format!("{quota_prefix}/")))
+            .collect();
+        paths.sort();
+        paths
+    };
+    let retired = this_run(
+        db::file::collectable_retired_objects(&file_retention, "local", after_grace, 10_000)
+            .await?,
+    );
+    let mut expected = vec![file.storage_path.clone(), sp_new.clone()];
     expected.sort();
     assert_eq!(retired, expected);
     let db::DatabasePool::Postgres(other_pg) = other_db else {
@@ -1438,9 +1434,12 @@ async fn scoped_pool_enforces_isolation_under_a_restricted_login()
             .await
             .is_err()
     );
-    db::file::forget_retired_object(&file_retention, "local", "quota/new", after_grace).await?;
+    db::file::forget_retired_object(&file_retention, "local", &sp_new, after_grace).await?;
     assert_eq!(
-        db::file::collectable_retired_objects(&file_retention, "local", after_grace, 100).await?,
+        this_run(
+            db::file::collectable_retired_objects(&file_retention, "local", after_grace, 10_000)
+                .await?
+        ),
         vec![file.storage_path.clone()]
     );
 
@@ -2701,6 +2700,95 @@ async fn scoped_pool_enforces_isolation_under_a_restricted_login()
             .bind(origin_run)
             .execute(&admin)
             .await?;
+
+        // 5. Admission lineage CTEs must keep an index scan on run_admission_pkey
+        //    under FORCE RLS and generic prepared plans (never seq-scanning
+        //    run_admission while holding org FOR NO KEY UPDATE).
+        //    `EXPLAIN (GENERIC_PLAN)` plans with `$n` left unbound. Bound
+        //    parameters would be folded into a custom plan, whatever
+        //    plan_cache_mode says, so the probe sends no parameters and goes
+        //    through the simple query protocol.
+        fn collect_run_admission_scans(
+            node: &serde_json::Value,
+            scans: &mut Vec<(String, Option<String>)>,
+        ) {
+            if node.get("Relation Name").and_then(|v| v.as_str()) == Some("run_admission") {
+                let node_type = node
+                    .get("Node Type")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_string();
+                let index_name = node
+                    .get("Index Name")
+                    .and_then(|v| v.as_str())
+                    .map(str::to_string);
+                scans.push((node_type, index_name));
+            }
+            if let Some(plans) = node.get("Plans").and_then(|v| v.as_array()) {
+                for child in plans {
+                    collect_run_admission_scans(child, scans);
+                }
+            }
+        }
+        async fn explain_generic_plan(
+            conn: &mut sqlx::PgConnection,
+            sql: &str,
+        ) -> Result<serde_json::Value, Box<dyn std::error::Error>> {
+            use sqlx::Row;
+            let row = sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
+                "EXPLAIN (GENERIC_PLAN, FORMAT JSON) {sql}"
+            )))
+            .fetch_one(&mut *conn)
+            .await?;
+            Ok(row.try_get(0)?)
+        }
+        sqlx::query(
+            "INSERT INTO hot.run_admission (run_id, root_org_id, org_id, env_id, admitted_at) \
+             SELECT gen_random_uuid(), $1, $2, $3, now() - (g || ' seconds')::interval \
+             FROM generate_series(1, 2000) g",
+        )
+        .bind(root)
+        .bind(child_a)
+        .bind(env_a)
+        .execute(&admin)
+        .await?;
+        admin.execute("ANALYZE hot.run_admission").await?;
+        let billing_plan_pool = pool.with_scope(DatabaseScope::Maintenance {
+            operation: db::MaintenanceOperation::Billing,
+            org_id: Some(root),
+        });
+        let mut plan_tx = billing_plan_pool.begin().await?;
+        let limited_plan =
+            explain_generic_plan(&mut plan_tx, db::run::PG_ADMIT_RUN_LIMITED_LOOKUP_SQL).await?;
+        let mut limited_scans = Vec::new();
+        collect_run_admission_scans(&limited_plan[0]["Plan"], &mut limited_scans);
+        assert!(
+            limited_scans
+                .iter()
+                .any(|(kind, idx)| kind.contains("Index")
+                    && idx.as_deref() == Some("run_admission_pkey")),
+            "expected run_admission_pkey index scan in limited admission plan, got {limited_scans:?}: {limited_plan}"
+        );
+        assert!(
+            !limited_scans.iter().any(|(kind, _)| kind == "Seq Scan"),
+            "unexpected Seq Scan on run_admission in limited admission plan: {limited_plan}"
+        );
+        let unlimited_plan =
+            explain_generic_plan(&mut plan_tx, db::run::PG_ADMIT_RUN_UNLIMITED_UPSERT_SQL).await?;
+        let mut unlimited_scans = Vec::new();
+        collect_run_admission_scans(&unlimited_plan[0]["Plan"], &mut unlimited_scans);
+        assert!(
+            unlimited_scans
+                .iter()
+                .any(|(kind, idx)| kind.contains("Index")
+                    && idx.as_deref() == Some("run_admission_pkey")),
+            "expected run_admission_pkey index scan in unlimited admission plan, got {unlimited_scans:?}: {unlimited_plan}"
+        );
+        assert!(
+            !unlimited_scans.iter().any(|(kind, _)| kind == "Seq Scan"),
+            "unexpected Seq Scan on run_admission in unlimited admission plan: {unlimited_plan}"
+        );
+        plan_tx.rollback().await?;
     }
 
     sqlx::query("DELETE FROM hot.task WHERE task_id=$1")
@@ -2739,6 +2827,10 @@ async fn scoped_pool_enforces_isolation_under_a_restricted_login()
         .execute(&admin)
         .await?;
     sqlx::query("DELETE FROM hot.file WHERE org_id=ANY($1)")
+        .bind(vec![child_a, child_b])
+        .execute(&admin)
+        .await?;
+    sqlx::query("DELETE FROM hot.retired_file_object WHERE org_id=ANY($1)")
         .bind(vec![child_a, child_b])
         .execute(&admin)
         .await?;
