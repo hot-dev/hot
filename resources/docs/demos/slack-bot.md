@@ -167,9 +167,7 @@ meta {
     agent: SlackBot,
     on-event: "slack-bot:reply",
 }
-fn (event) {
-  ...
-}
+fn (event) { ... }
 ```
 
 Handlers read config from the `slack-bot` instance, as in
@@ -213,9 +211,11 @@ you instead.
    ```hot
    check-channel-poll
    meta {
+     agent: SlackBot,
      // schedule: "every 15 seconds",
-     on-event: "slack-bot:check"
+     on-event: "slack-bot:check",
    }
+   fn (event) { ... }
    ```
 
 4. Deploy:

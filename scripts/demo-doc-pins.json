@@ -2,7 +2,7 @@
   "about": "What resources/docs/demos states about hot-demos, as checked against the commit below. Written by scripts/check-demo-doc-pins.py --demos DIR --write.",
   "repository": "https://github.com/hot-dev/hot-demos",
   "branch": "main",
-  "commit": "34db076c4cbf86730274ee860b96ee6420637856",
+  "commit": "b8c0b68ef689689498cfd05f83a9b347676045ec",
   "facts": {
     "demos/hot-chat.md": {
       "paths": [
