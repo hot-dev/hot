@@ -36,7 +36,7 @@ product.
 
 ## Prerequisites
 
-- **Hot CLI** 3.0 or newer — [hot.dev/download](https://hot.dev/download)
+- **Hot CLI** 3.0.16 or newer — [hot.dev/download](https://hot.dev/download)
 - **Node 20+** for the Next.js app
 - A **Hot API key** for your local dev environment (one-time, see below)
 

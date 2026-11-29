@@ -19,6 +19,7 @@ migrations, editor reference).
   - [Uninstalling Hot](uninstalling)
 - [Demos](demos)
   - [Hot Chat](demos/hot-chat)
+  - [Slack Bot](demos/slack-bot)
 - [Hot Language](language)
   - [Vars and Values](language/vars-and-values)
   - [Data Literals](language/data-literals)
