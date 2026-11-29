@@ -36,6 +36,12 @@ $env:HOT_VERSION = "2.3.0"; irm https://get.hot.dev/install.ps1 | iex
 
 Pinned installs are useful when you need to finish database migrations with an older release line before moving to a newer major version.
 
+## Upgrading from Hot 3.0.17 to 3.0.18 {#upgrading-from-3-0-17-to-3-0-18}
+
+**No database migrations.** 3.0.18 runs on a 3.0.17 database as is. Replace the binaries and restart.
+
+If you are upgrading from 3.0.16 or earlier, check the 3.0.17 notes below first: a self-hosted installation still requires a renderer-2 host image (`v3.0.17` or later) and the renamed `hot.db.*` pool configuration keys.
+
 ## Upgrading from Hot 3.0.16 to 3.0.17 {#upgrading-from-3-0-16-to-3-0-17}
 
 **No database migrations.** 3.0.17 runs on a 3.0.16 database as is.
