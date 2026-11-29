@@ -61,19 +61,23 @@ Slack and Telegram adapters fill these in from native IDs. Hot Chat uses
 synthetic IDs from `localStorage` so you can run everything without an
 account.
 
+## Slack Bot
+
+**[Slack Bot](/docs/demos/slack-bot)** is a `SlackBot` agent and the demo for
+triggers. Messages reach it from a 15-second schedule in local dev and from a
+verified Slack webhook in production. The webhook acks Slack at once and queues
+the message as an event, each command has its own handler, and atomic store
+writes make sure each message gets one reply. Anyone in the channel can switch
+between Claude, GPT, Grok, and Gemini with `!ai`.
+
 ## More Recipes In The Repo
 
 These projects live in
 [`hot-dev/hot-demos`](https://github.com/hot-dev/hot-demos) as standalone
-Hot projects with their own README. They're complete and runnable —
-they're recipes rather than full walkthroughs, so they live in the
-repo rather than in this docs site.
+Hot projects with their own README. They're complete and runnable, but
+they're recipes rather than full walkthroughs, so they live in the repo
+rather than in this docs site.
 
-- **Slack Bot** — multi-provider AI bot (Claude / GPT / Grok / Gemini)
-  with live `!ai` switching and dual-mode polling-in-dev /
-  webhooks-in-prod.
-  [README](https://github.com/hot-dev/hot-demos/tree/main/slack-bot) ·
-  [Tutorial](https://hot.dev/blog/build-ai-slack-bot)
 - **My News** — scheduled job that fetches AI news sites in parallel,
   summarizes with Claude, and emails via Resend. A good first taste of
   schedules and `send(...)` triggers.

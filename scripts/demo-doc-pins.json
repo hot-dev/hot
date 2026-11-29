@@ -2,7 +2,7 @@
   "about": "What resources/docs/demos states about hot-demos, as checked against the commit below. Written by scripts/check-demo-doc-pins.py --demos DIR --write.",
   "repository": "https://github.com/hot-dev/hot-demos",
   "branch": "main",
-  "commit": "41d60138be33ec04e1fe349a980573915a20888d",
+  "commit": "34db076c4cbf86730274ee860b96ee6420637856",
   "facts": {
     "demos/hot-chat.md": {
       "paths": [
@@ -51,8 +51,34 @@
     "demos/index.md": {
       "paths": [
         "graph-rag-memory",
-        "my-news",
-        "slack-bot"
+        "my-news"
+      ]
+    },
+    "demos/slack-bot.md": {
+      "paths": [
+        "slack-bot",
+        "slack-bot/.env.example",
+        "slack-bot/README.md",
+        "slack-bot/hot",
+        "slack-bot/hot.hot",
+        "slack-bot/hot/src",
+        "slack-bot/hot/src/slack-bot",
+        "slack-bot/hot/src/slack-bot/bot.hot",
+        "slack-bot/hot/test",
+        "slack-bot/hot/test/slack-bot",
+        "slack-bot/hot/test/slack-bot/bot.hot"
+      ],
+      "packages": {
+        "hot.dev/anthropic": null,
+        "hot.dev/gemini": null,
+        "hot.dev/hot-ai": null,
+        "hot.dev/openai": null,
+        "hot.dev/slack": null,
+        "hot.dev/xai": null
+      },
+      "env": [
+        "HOT_API_KEY",
+        "MODEL_ALIASES"
       ]
     }
   }
