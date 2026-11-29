@@ -156,7 +156,7 @@ meta ["test"] fn () {
   assert-eq("2 + 2 = 4", calculation, "template calculation")
 }
 // @result: template-strings
-// `Hello, ${name}!`        → "Hello, Alice!"
+// `Hello, ${name-tpl}!`    → "Hello, Alice!"
 // `2 + 2 = ${add(2, 2)}`   → "2 + 2 = 4"
 // @end: template-strings
 
@@ -265,8 +265,8 @@ meta ["test"] fn () {
   assert-eq("alice@example.com", email-access, "email access")
 }
 // @result: map-access
-// user.name  → "Alice"
-// user.email → "alice@example.com"
+// user-access.name  → "Alice"
+// user-access.email → "alice@example.com"
 // @end: map-access
 
 test-typed-literals

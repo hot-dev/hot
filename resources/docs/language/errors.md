@@ -31,8 +31,10 @@ When you use a `Result` value as a function argument or interpolate it in a temp
 - **Err Result**: Immediately halts execution
 
 ```hot
+::http ::hot::http
+
 // HTTP functions return Results automatically
-response http-get("https://api.example.com/user/1")
+response ::http/get("https://api.example.com/user/1")
 name response.body.name  // Auto-unwraps the Result
 greeting `Hello, ${name}!`
 ```
@@ -66,7 +68,9 @@ described in
 Auto-unwrapping extends to field access. Dot access on an `Ok` Result reads fields from the **payload**, so you never need to unwrap before drilling in:
 
 ```hot
-response http-get("https://api.example.com/user/1")  // returns a Result
+::http ::hot::http
+
+response ::http/get("https://api.example.com/user/1")  // returns a Result
 name response.body.name   // reads .body.name from the Ok payload
 ```
 
@@ -244,7 +248,7 @@ When you need to handle errors explicitly:
 result fetch-user(id)
 if(is-ok(result),
   render-profile(result),
-  render-error-page(result))
+  render-error-page(err-value(result)))
 ```
 
 Or use `match` for cleaner syntax:

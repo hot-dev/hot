@@ -122,13 +122,6 @@ hot check
 hot test
 ```
 
-When working inside this repository, use the project-specific commands in its
-`AGENTS.md`. Some Hot repositories run tests through Cargo:
-
-```bash
-cargo run test
-```
-
 Review generated code for the Hot-specific mistakes that general-purpose
 models make most often:
 

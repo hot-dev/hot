@@ -111,7 +111,7 @@ You can publish custom alerts from your Hot code using the `alert` function (aut
 
 ```hot
 // Send an alert with a payload
-alert("payment:failed", {"order_id": order-id, "error": err-msg})
+alert("payment:failed", {order_id: order-id, error: err-msg})
 
 // Send an alert without a payload
 alert("health:degraded")

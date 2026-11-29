@@ -148,7 +148,7 @@ hot eval '[1, 2, 3] |> map(mul(%, 2))'
 Output format:
 
 ```bash
-hot eval '::my-app::get-user(1)' --value.format json
+hot eval '::my-app::users/get-user(1)' --value.format json
 ```
 
 With no command, `hot` evaluates the Hot code piped to it on stdin, in the
@@ -869,7 +869,7 @@ These options work with most commands:
 | `--log.format <FORMAT>` | Log format: full, simple, json (an unknown value warns and falls back) |
 | `--deploy.auto <BOOL>` | Auto-deploy on CLI commands (default: true) |
 | `--emitter.type <TYPE>` | Emitter: none, console, db (default: db in project, none otherwise) |
-| `--with-tests <BOOL>` | Include test files in compile/check/watch (default: true for check, false for watch) |
+| `--with-tests <BOOL>` | Include test files in compile/check/watch (default: true for check and compile, false for watch) |
 
 `--show-conf` is an option of each command, not a global one. It prints the
 configuration that command uses, then exits:

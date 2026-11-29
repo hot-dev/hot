@@ -382,7 +382,7 @@ By default, all context values are considered secrets (`secret: true`). Hot keep
 
 Mark a value as `secret: false` if it's safe to log (like configuration values, rate limits, etc.). A key's declared `default` is in your source code, so it isn't treated as a secret inside longer strings, whatever `secret` says. It is still masked where it is a whole value, unless the key is `secret: false`.
 
-Two independent filters do this.
+Three independent filters do this.
 
 **Registered secrets** are values the run marked as secret:
 
@@ -399,7 +399,7 @@ Values shorter than 8 bytes are masked only where they are the whole value, beca
 
 **Keys and what they sign** are registered by the functions that use them, without anything marking them. That's the key or password given to `::hot::hmac/hmac-sha256`, `hmac-sha256-bytes`, `hmac-sha512`, `hmac-sha1` and `hmac-verify`, `::hot::crypto/rsa-sha256-sign` and `::hot::crypto/pbkdf2-hmac-sha256`, and what they return, as itself or in hex or base64. So a token signed in a run can't be rebuilt from its parts, and an HMAC you return from a run reads `<secret>` in its stored result. A run matches the first 64 of these inside longer strings, and the rest only as whole values, since a run may sign thousands of requests.
 
-**Credential fields** are masked whether or not anything registered their values, by the field's name, in any case and in `snake_case`, `kebab-case`, `dot.case` or `camelCase`. A prefix doesn't matter: `stripe_api_key` matches `api_key`. The names, in full, are in `CREDENTIAL_FIELDS` in `crates/hot/src/lang/masking.rs`:
+**Credential fields** are masked whether or not anything registered their values, by the field's name, in any case and in `snake_case`, `kebab-case`, `dot.case` or `camelCase`. A prefix doesn't matter: `stripe_api_key` matches `api_key`. The recognized field names are:
 
 | Kind | Names |
 |------|-------|
@@ -486,3 +486,4 @@ fn (event) {
 | `retry: N` or `retry: {...}` | Automatic retry on failure |
 | `timeout: N` | Seconds a run of this function may take |
 | `ctx: {...}` | Declare required context variables (secrets) |
+| `secret-headers: [...]` | Mask additional request headers in webhook and MCP run logs |

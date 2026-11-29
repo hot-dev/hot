@@ -239,8 +239,8 @@ meta {
     core: true,
     doc: "Send a notification to a user."
 }
-fn (user-id: Str, message: Str): Result {
-    // implementation
+fn (user-id: Str, message: Str): Map {
+    {sent: true, user-id: user-id, message: message}
 }
 
 // Mark a type constructor as core

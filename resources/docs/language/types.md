@@ -30,6 +30,8 @@ The model is deliberately hybrid:
 | `Fn` | Functions | `(x) { x }` |
 | `Any` | Any type | anything |
 | `Bytes` | Binary data | — |
+| `Byte` | Single byte (0–255) | — |
+| `Result` | Success (`Ok`) or error (`Err`) wrapper | `ok(42)`, `err("bad")` |
 
 ## Numbers
 
@@ -251,7 +253,7 @@ body from-json("{\"host\": \"a.example\", \"port\": \"443\"}")
 Server(body)  // Err: constructor of `Server` at `port` expected Int, got Str
 ```
 
-- Built-in types follow a parameter's rules. Numbers convert only when nothing is lost, null fails unless the type allows it, and a value of a declared type over a built-in one, such as `Port(80)` from `Port type Int`, keeps its tag.
+- Built-in types follow a parameter's rules. Numbers convert only when nothing is lost, null fails unless the type allows it, and a value of a declared type over a built-in one, such as `Meters(80)` from `Meters type Int`, keeps its tag.
 - Unlike a parameter, `Vec<T>` and `Map<K, V>` check their contents: `Numbers type { values: Vec<Int> }` refuses `{values: [1, "x"]}`, and the error names `values[1]`.
 - A `Map<K, V>` field checks its keys too. JSON keys are strings, so a key that spells a number takes that number where `K` is numeric: `{"1": 2}` at `Map<Int, Int>` has the key `1`. Two keys that become one fail rather than losing an entry.
 - In a union, `Map<K, V>` comes after any record member, so data that builds the record is that record, whatever the order of the union.
@@ -260,7 +262,7 @@ Server(body)  // Err: constructor of `Server` at `port` expected Int, got Str
 - A `Vec<T>` or `Map<K, V>` of a record or enum treats each item or value as such a field: `Album type { photos: Map<Str, Photo> }` builds every value into a `Photo`, and a value that can't be one fails.
 - A failure inside a nested record, or a `Vec` or `Map` of records, is reported from the outermost record, with the whole path: `constructor of `Order` at `items[2].price` expected Dec, got Str`.
 - An `Err` given for a field, or among the items or values of a `Vec` or `Map` of records or enums, stops the construction and comes back as itself, unless the field is `Any`.
-- A field of a type declared over a built-in one, such as `Port type Int`, checks its value as that type and holds a `Port`.
+- A field of a type declared over a built-in one, such as `Meters type Int`, checks its value as that type and holds a `Meters`.
 - A type declared over a `Vec` or `Map` of records or enums builds what it holds the same way: `Circles type Vec<Circle>` builds every item into a `Circle`, and `Circles([{radius: "x"}])` fails at `[0].radius`. A `where` refinement of one builds them too, and its value stays a plain `Vec` or `Map`. A parameter of such a type checks what it's given and doesn't build it.
 - Fields of type `Any` or `Fn` aren't checked.
 
@@ -425,9 +427,7 @@ annotated binding or a record field. It also warns when a template shows a
 variant holding a scalar, and when `eq` or `ne` compares one with a literal
 its payload could equal. Bind the payload in the arm to fix it.
 
-Use `is-type` for dynamic type checking:
-
-{{snippet:types#type-checking}}
+Use `is-type` for dynamic type checking (see [Type Checking](#type-checking)).
 
 ### Exhaustive Matching
 
@@ -489,7 +489,7 @@ Circle type { radius: Dec }
 Shape enum { Circle(Circle), Dot }
 
 area fn
-(s: Shape.Circle): Dec { mul(s.radius, s.radius) },
+(s: Shape.Circle): Dec { mul(3.14159, mul(s.radius, s.radius)) },
 (s: Shape): Dec { 0.0 }
 
 radius fn (s: ::geo/Shape.Circle): Dec { s.radius }
@@ -631,8 +631,8 @@ port-label(body.port)  // Err: parameter `port` of `::app/port-label` expected I
 - Null fails unless the annotation allows it, as `x: Str?` does.
 - `Vec<T>` and `Map<K, V>` check the container, not its contents, so a call costs
   the same at any size. Use a `where` constraint to check the contents.
-- A value of a declared type over a built-in one, such as `Port(80)` from
-  `Port type Int`, passes `x: Int` and keeps its tag.
+- A value of a declared type over a built-in one, such as `Meters(80)` from
+  `Meters type Int`, passes `x: Int` and keeps its tag.
 - User types, `Any`, `Fn` and `lazy` parameters aren't checked, and neither is the
   first parameter of a `fn match` with `Result` arms, which holds the `Result`.
 
@@ -731,8 +731,11 @@ Use `is-*` functions to check built-in types at runtime:
 ```hot
 is-str(value)    // true if Str
 is-int(value)    // true if Int
+is-dec(value)    // true if Dec
+is-bool(value)   // true if Bool
 is-vec(value)    // true if Vec
 is-map(value)    // true if Map
+is-bytes(value)  // true if Bytes
 is-fn(value)     // true if function
 is-null(value)   // true if null
 is-some(value)   // true if not null

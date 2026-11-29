@@ -55,9 +55,15 @@ A task's `timeout` covers the whole task on the worker, image pull included, so 
 ### Without a Size
 
 A box that names no `size` doesn't get the `small` preset. It gets the task
-worker's box defaults, for each field the box doesn't set itself, and it counts
-for billing as the largest preset with no more memory than it has: `medium`, with
-these defaults.
+worker's box defaults for each field the box doesn't set itself. For billing, a
+box without `size` rounds up to the smallest preset whose profile covers its
+resolved `memory` plus any CPU, tmp, or disk fields you explicitly set.
+Defaulted CPU, tmp, and disk values do not bump the billing tier, so a box
+using all defaults below (512 MB memory) bills as `medium` (2.0x), while
+setting `memory: 600` or explicitly setting `tmp: 500` rounds up to `large`
+(4.0x). When you do specify a `size` and override a resource field above that
+preset, billing rounds up to the smallest preset that covers all four resolved
+dimensions.
 
 | Setting | Environment variable | Default |
 |---------|----------------------|---------|
@@ -232,6 +238,8 @@ set.
 Then start the box with the secret's name:
 
 ```hot
+::box ::hot::box
+
 task ::box/start(::box/BoxConf({
   image: "ghcr.io/my-org/my-tool:1",
   network: "none",
@@ -297,6 +305,8 @@ task ::box/start(::box/BoxConf({
 Using `script` for multi-line shell commands:
 
 ```hot
+::box ::hot::box
+
 task ::box/start(::box/BoxConf({
   image: "alpine:latest",
   script: """
@@ -310,6 +320,8 @@ task ::box/start(::box/BoxConf({
 With environment variables and custom limits:
 
 ```hot
+::box ::hot::box
+
 task ::box/start(::box/BoxConf({
   image: "node:22-alpine",
   cmd: ["node", "-e", "console.log(process.env.NAME)"],
@@ -324,6 +336,8 @@ A function that starts containers can declare what they need with `box`
 metadata:
 
 ```hot
+::box ::hot::box
+
 transcribe meta {box: {min-size: "medium", network: true}}
 fn (audio-url: Str) {
   ::box/start(::box/BoxConf({

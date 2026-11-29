@@ -1,5 +1,5 @@
 ---
-description: "REST API reference for Hot projects, builds, runs, tasks, events, streams, files, secrets, agents, MCP services, and API keys."
+description: "REST API reference for Hot projects, builds, runs, tasks, events, streams, files, context variables, MCP services, webhooks, custom domains, and API keys."
 ---
 
 # HOT API
@@ -1224,6 +1224,10 @@ Tasks are asynchronous code or container executions. Use the task endpoints
 when a run returns a task id and the client needs to follow that work without
 keeping the originating run open.
 
+Both task endpoints require `read` permission on the task's stream
+(`stream:{task.stream_id}`). API keys, service keys, and sessions with that
+grant can call them.
+
 #### Get Task
 
 ```http
@@ -1231,7 +1235,9 @@ GET /v1/tasks/{task_id}
 ```
 
 Returns the latest persisted task snapshot. Task status is one of `queued`,
-`running`, `completed`, `failed`, `cancelled`, or `timed_out`.
+`running`, `completed`, `failed`, `cancelled`, or `timed_out`. `result` is
+omitted until the task produces a result, and `next_retry_at` is included only
+when a retry is scheduled.
 
 ```json
 {
@@ -1251,7 +1257,6 @@ Returns the latest persisted task snapshot. Task status is one of `queued`,
     "result": {"asset_id": "asset_123"},
     "timeout_ms": 3600000,
     "retry_attempt": 0,
-    "next_retry_at": null,
     "created_at": "2024-01-15T10:29:59Z"
   },
   "meta": {...}
@@ -2147,6 +2152,8 @@ Removes a custom domain. The domain must belong to the authenticated environment
 
 | Code | HTTP Status | Description |
 |------|-------------|-------------|
+| `bad_request` | 400 | Invalid request body or parameters |
+| `part_too_small` | 400 | Non-final multipart upload part is smaller than the minimum part size |
 | `unauthorized` | 401 | Invalid, missing, expired, or revoked credential |
 | `management_credential_retired` | 401 | An `hm_` credential from Hot 3.0.0; use an [org API key](/docs/api/management) |
 | `forbidden` | 403 | Credential lacks required permissions, or its environment or organization is not active |
@@ -2154,27 +2161,36 @@ Removes a custom domain. The domain must belong to the authenticated environment
 | `account_suspended` | 403 | The org key's account is suspended or archived; the key works again when it is reactivated |
 | `org_suspended` | 403 | The sub-organization is suspended or archived |
 | `org_limit_reached` | 403 | The account's sub-organization or environment limit is reached |
+| `domain_limit_reached` | 403 | Domain count limit reached for current plan |
 | `permission_escalation` | 403 | Requested permissions exceed parent credential permissions |
 | `plan_required` | 403 | Feature requires a higher subscription plan: [service keys](#service-keys) and [custom domains](#custom-domains) need Pro or Scale |
 | `not_found` | 404 | Resource not found |
-| `bad_request` | 400 | Invalid request body or parameters |
 | `method_not_allowed` | 405 | The route does not accept this HTTP method |
+| `project_has_builds` | 409 | Project has builds and cannot be deleted; deactivate it instead |
+| `event_id_conflict` | 409 | The caller-supplied `event_id` is already in use by a different event |
+| `rotation_overlap_running` | 409 | Key already has an active rotation overlap; wait for it to end or pass `"overlap_seconds": 0` |
 | `domain_exists` | 409 | Custom domain is already registered |
 | `domain_pending_deletion` | 409 | The custom domain was removed and is still being cleaned up |
 | `revoked` | 409 | The service key is revoked and cannot be updated |
 | `slug_taken` | 409 | Organization slug is already taken; slugs are unique across all accounts |
 | `external_id_taken` | 409 | Another sub-organization of the account has this `external_id` |
+| `upload_not_pending` | 409 | Multipart upload is no longer in `pending` state |
+| `upload_incomplete` | 409 | Multipart upload is missing parts or does not match its expected size |
+| `upload_conflict` | 409 | Concurrent completion or state conflict on a multipart upload |
+| `part_already_uploaded` | 409 | Multipart part number was already uploaded; abort the upload to replace it |
+| `part_in_progress` | 409 | Multipart part is currently being uploaded; retry after it finishes |
 | `gone` | 410 | The route was removed, such as Hot 3.0.0's `/v1/management` |
 | `payload_too_large` | 413 | Request body or file exceeds a size limit |
-| `unsupported_media_type` | 415 | The request body needs a different `Content-Type`, usually `application/json` |
-| `unprocessable_entity` | 422 | The JSON body is well formed but has missing or mistyped fields |
-| `domain_limit_reached` | 403 | Domain count limit reached for current plan |
-| `session_limit_exceeded` | 429 | Maximum active sessions reached for this API key |
-| `rate_limit_exceeded` | 429 | Too many requests (see `Retry-After` header) |
+| `part_too_large` | 413 | Multipart part exceeds the negotiated part size or expected upload size |
 | `upload_reservation_exceeded` | 413 | Too many pending multipart uploads, or too many bytes reserved by them |
 | `storage_quota_exceeded` | 413 | The account's file storage limit is reached |
+| `unsupported_media_type` | 415 | The request body needs a different `Content-Type`, usually `application/json` |
+| `unprocessable_entity` | 422 | The JSON body is well formed but has missing or mistyped fields |
+| `session_limit_exceeded` | 429 | Maximum active sessions reached for this API key |
+| `rate_limit_exceeded` | 429 | Too many requests (see `Retry-After` header) |
 | `internal_server_error` | 500 | Server error |
 | `service_unavailable` | 503 | A dependency, such as the database, cannot be reached; retry the request |
+| `event_publish_in_progress` | 503 | An earlier publish of this `event_id` has not finished; retry after `retry_after` seconds |
 | `custom_domains_disabled` | 503 | Custom domain provisioning is not enabled on this installation |
 | `encryption_not_configured` | 503 | The API server has no usable encryption key for context variables or service key metadata |
 | `pubsub_not_configured` | 503 | The environment subscription needs pub/sub, which the server does not have configured |

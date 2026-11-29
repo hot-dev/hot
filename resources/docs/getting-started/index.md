@@ -86,30 +86,7 @@ Or install from the command line:
 code --install-extension hot-dev.hot
 ```
 
-## 3. Add AI Coding Support (Optional)
-
-If you use an AI coding assistant, add Hot language support to help it understand your code:
-
-```bash
-hot ai add              # Add AGENTS.md + skills to project
-hot ai add --global     # Install skills in your home folder (available in all projects)
-```
-
-This creates an `AGENTS.md` file and installs the skills bundled with your Hot
-release under `.agents/skills/` and `.claude/skills/`. Current bundles include Hot language guidance and may
-include specialized guidance such as Hot AI agents and SDK integrations. Works
-with Cursor, Claude Code, GitHub Copilot, Windsurf, and many other AI coding
-tools.
-
-`hot ai add` uses the skill snapshots bundled with your installed Hot release;
-use `hot ai list` to see that version's catalog. If you prefer the latest public
-skills through the skills.sh ecosystem, run
-`npx skills add hot-dev/hot-skills`.
-
-See [AI Coding Assistants](/docs/ai-coding) for project and global setup,
-validation, troubleshooting, and LLM-readable documentation.
-
-## 4. Initialize
+## 3. Initialize
 
 Hot is designed to live alongside your existing code. Add it to an existing project or start fresh:
 
@@ -145,10 +122,34 @@ my-app/
 │   │   └── my-app/
 │   │       └── hi.hot   # Your first Hot file (it's a tutorial!)
 │   └── test/
+│       └── my-app/
 └── .hot/                # Local data — cache, db, logs (gitignored)
 ```
 
 The project name (`my-app`) becomes your root namespace. All functions live under `::my-app::*`.
+
+## 4. Add AI Coding Support (Optional)
+
+From inside your project directory, add Hot language support if you use an AI coding assistant:
+
+```bash
+hot ai add              # Add AGENTS.md + skills to project
+hot ai add --global     # Install skills in your home folder (available in all projects)
+```
+
+This creates an `AGENTS.md` file and installs the skills bundled with your Hot
+release under `.agents/skills/` and `.claude/skills/`. Current bundles include Hot language guidance and may
+include specialized guidance such as Hot AI agents and SDK integrations. Works
+with Cursor, Claude Code, GitHub Copilot, Windsurf, and many other AI coding
+tools.
+
+`hot ai add` uses the skill snapshots bundled with your installed Hot release;
+use `hot ai list` to see that version's catalog. If you prefer the latest public
+skills through the skills.sh ecosystem, run
+`npx skills add hot-dev/hot-skills`.
+
+See [AI Coding Assistants](/docs/ai-coding) for project and global setup,
+validation, troubleshooting, and LLM-readable documentation.
 
 ## 5. Start Hot Dev
 
@@ -158,8 +159,10 @@ hot dev
 
 This starts the development server with:
 - **App** at [http://localhost:4680](http://localhost:4680) — monitor runs, events, and streams
+- **API** at [http://localhost:4681](http://localhost:4681) — HTTP API, webhooks, and MCP endpoints
 - **Scheduler** — executes your scheduled functions
 - **Worker** — processes events
+- **Task Worker** — executes background tasks and Hot Box containers
 
 Open the app and watch things happen! The `hi.hot` file includes a scheduled function that runs every minute.
 

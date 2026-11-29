@@ -146,6 +146,7 @@ hot/
   pkg/                    # Public Hot packages
   test/                   # Hot language/package tests
 resources/                # Docs, app assets, migrations, init templates
+infra/                    # Preview AWS & GCP OpenTofu self-hosting stacks (see infra/README.md)
 scripts/                  # Build, package, docs, and integration helpers
 docker/                   # Public release build/package Dockerfiles
 ```

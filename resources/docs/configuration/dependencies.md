@@ -45,10 +45,10 @@ This fetches the exact version from the Hot package registry. A version is alway
 
 For more control, use a specification object. The resolver follows this priority:
 
-1. **Local path exists** → Use local
-2. **Local path doesn't exist, Git specified** → Clone from Git
-3. **Only Git specified** → Clone from Git
-4. **Empty spec `{}`** → Resolve from default locations
+1. **Local path exists** (`local`) → Use local
+2. **Registry coordinate** (`pkg`) → Fetch from the package registry (a failed download errors rather than falling back to Git)
+3. **Git specified** (`git`) → Clone from Git
+4. **Empty spec `{}`** → Resolve from default local/installed locations (`hot.dev/*` packages only)
 
 ### Local Dependencies
 

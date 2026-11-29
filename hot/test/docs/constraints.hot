@@ -89,13 +89,14 @@ Small type Vec<Int> where all(%, %(lt(%, 10)))
 
 // @doc: handling-errors
 describe-port fn (value: Any): Str {
-  result Port(value)
-  if-err(result, (e) {
-    match e {
-      ConstraintError.Violation => { `invalid: ${e.message}` }
-      _ => { "could not check" }
-    }
-  })
+  Port(value)
+    |> if-ok((port) { `port ${port}` })
+    |> if-err((e) {
+      match e {
+        ConstraintError.Violation => { `invalid: ${e.message}` }
+        _ => { "could not check" }
+      }
+    })
 }
 // @end: handling-errors
 
@@ -223,11 +224,11 @@ meta ["test"] fn () {
 
 test-handling-errors
 meta ["test"] fn () {
-  assert-eq(80, describe-port(80), "valid")
+  assert-eq("port 80", describe-port(80), "valid")
   assert-eq("invalid: constructor of `Port` failed `between(%, 1, 65535)`", describe-port(0), "invalid")
 }
 // @result: handling-errors
-// describe-port(80) → 80
+// describe-port(80) → "port 80"
 // describe-port(0)  → "invalid: constructor of `Port` failed `between(%, 1, 65535)`"
 // @end: handling-errors
 

@@ -64,12 +64,21 @@ function initScrollSpy() {
     var containerTop = usesMainScroll ? scrollContainer.getBoundingClientRect().top : 0;
     var activeHeading = null;
 
-    // Find the last heading that has scrolled above the header threshold
-    for (var i = headings.length - 1; i >= 0; i--) {
-      var rect = headings[i].element.getBoundingClientRect();
-      if (rect.top - containerTop <= headerOffset) {
-        activeHeading = headings[i];
-        break;
+    var scrollPos = usesMainScroll ? scrollContainer.scrollTop : window.scrollY;
+    var atBottom = scrollPos > 0 && (usesMainScroll
+      ? scrollContainer.scrollTop + scrollContainer.clientHeight >= scrollContainer.scrollHeight - 4
+      : window.scrollY + window.innerHeight >= document.documentElement.scrollHeight - 4);
+
+    if (atBottom && headings.length > 0) {
+      activeHeading = headings[headings.length - 1];
+    } else {
+      // Find the last heading that has scrolled above the header threshold
+      for (var i = headings.length - 1; i >= 0; i--) {
+        var rect = headings[i].element.getBoundingClientRect();
+        if (rect.top - containerTop <= headerOffset) {
+          activeHeading = headings[i];
+          break;
+        }
       }
     }
 
@@ -121,8 +130,10 @@ function addAnchorLinks() {
   document.querySelectorAll('.docs-content h2[id], .docs-content h3[id]').forEach(function(heading) {
     if (heading.querySelector('.anchor-link')) return;
 
-    var link = document.createElement('span');
+    var link = document.createElement('a');
     link.className = 'anchor-link';
+    link.href = '#' + heading.id;
+    link.setAttribute('aria-label', 'Copy link to section');
     link.innerHTML = '#';
     link.title = 'Copy link';
 
@@ -208,17 +219,26 @@ function onSearchKeydown(e) {
     if (selectedIndex < searchResults.length - 1) {
       selectedIndex++;
       renderSearchResults();
+      var selectedDown = document.querySelector('#search-results [data-selected="true"]');
+      if (selectedDown && selectedDown.scrollIntoView) {
+        selectedDown.scrollIntoView({ block: 'nearest' });
+      }
     }
   } else if (e.key === 'ArrowUp') {
     e.preventDefault();
     if (selectedIndex > 0) {
       selectedIndex--;
       renderSearchResults();
+      var selectedUp = document.querySelector('#search-results [data-selected="true"]');
+      if (selectedUp && selectedUp.scrollIntoView) {
+        selectedUp.scrollIntoView({ block: 'nearest' });
+      }
     }
   } else if (e.key === 'Enter' && searchResults.length > 0) {
     e.preventDefault();
     var result = searchResults[selectedIndex];
-    window.location.href = window.hotScopeUrl(searchResultUrl(result));
+    var url = searchResultUrl(result);
+    window.location.href = typeof window.hotScopeUrl === 'function' ? window.hotScopeUrl(url) : url;
   }
 }
 

@@ -55,7 +55,7 @@ The `duration-ms` field on task results and completion events reflects billable 
 | `2xlarge` | 16.0x |
 | `4xlarge` | 32.0x |
 
-A task that names no `size` counts as the largest preset with no more memory than it has. See [Without a Size](/docs/box#without-a-size).
+A task without `size` rounds up to the smallest preset covering its resolved memory plus any explicitly set CPU, tmp, or disk overrides (defaulted fields don't bump the tier, so all defaults bill as `medium`). A task with a named `size` whose overrides exceed that preset rounds up to the smallest preset covering all four resolved dimensions. See [Without a Size](/docs/box#without-a-size).
 
 Get multipliers programmatically with `::hot::box/sizes()`:
 
@@ -64,7 +64,9 @@ all-sizes ::hot::box/sizes()
 // [{name: "nano", memory-mb: 64, cus-multiplier: 0.25, ...}, ...]
 ```
 
-## Included CUS per Plan
+## Included CUS per Plan (Hot Cloud)
+
+On Hot Cloud, each plan includes a monthly CUS allowance. Self-hosted and local development environments have no CUS limit (`-1`) unless an organization plan or budget is configured.
 
 | Plan | Included CUS per Month |
 |------|------------------------|

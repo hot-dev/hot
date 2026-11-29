@@ -14,23 +14,22 @@ event and stream lineage.
 
 | | Runs | Tasks |
 |---|------|-------|
-| **Duration** | Short-lived, synchronous | Long-running, asynchronous |
+| **Duration** | `worker.run-timeout` (default 5 minutes), or a function's `timeout` meta up to `worker.max-run-timeout` (default 1 hour) | Long-running (code tasks up to 7 days; containers up to 2 hours) |
 | **Trigger** | HTTP requests, events, schedules | Started from runs or other tasks |
-| **Return** | Waits for completion, returns result | Returns immediately with `TaskInfo` |
+| **Return** | Request/response surfaces wait for result; events & schedules run asynchronously | `start` returns immediately with `TaskInfo` |
 | **Execution record** | The run is the execution attempt | The task resource links to a task-type run |
-| **Use case** | Request-response, event handlers | Background jobs, containers, long-lived processes |
+| **Use case** | Request-response, event handlers, scheduled jobs | Background jobs, containers, stateful processes with messaging or checkpoints |
 
 ### Runs
 
-**Runs** are short-lived, synchronous top-level function execution attempts.
-Nested Hot function calls remain inside the current run's trace. Runs are
-triggered by:
+**Runs** are top-level function execution attempts. Nested Hot function calls
+remain inside the current run's trace. Runs are triggered by:
 
-- HTTP requests (API calls, webhooks)
-- Events (`send`, `hot:call`)
-- Schedules (cron, dynamic schedules)
+- HTTP requests (MCP tools, webhooks — synchronous to the caller)
+- Events (`send`, `hot:call` — asynchronous to the caller)
+- Schedules (cron, dynamic schedules — asynchronous)
 
-Runs block until the function completes. See [Runs, Events & Streams](/docs/platform/runs-events-streams) for details.
+Each run executes to completion (or its timeout) on a run worker. See [Runs, Events & Streams](/docs/platform/runs-events-streams) for details.
 
 ### Tasks
 
@@ -268,12 +267,15 @@ info ::task/start(::myapp/worker, null)
 ::task/send(info.id, {command: "process", payload: data})
 ::task/send(info.id, "shutdown")
 
-// Inside the task function: receive messages
+// Inside the task function: loop until shutdown or inbox closes
 my-task fn (initial-args: Any): Any {
   msg ::task/receive()
   cond {
-    eq(msg, "shutdown") => { "done" }
-    => { process(msg) }
+    or(is-null(msg), eq(msg, "shutdown")) => { "done" }
+    => {
+      process(msg)
+      my-task(initial-args)
+    }
   }
 }
 ```

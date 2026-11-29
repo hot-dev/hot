@@ -17,6 +17,8 @@ Add `mcp` metadata to any function to expose it as an MCP tool. The only require
 ```hot
 ::myapp::weather ns
 
+::http ::hot::http
+
 get-forecast
 meta {mcp: {service: "weather"}}
 fn (city: Str, days: Int): Map {
@@ -346,6 +348,8 @@ fn (text: Str): Str {
 `auth: "none"` also enables pass-through auth patterns, where the MCP endpoint is open but your function extracts client-provided credentials from HTTP headers and relays them to downstream APIs. The caller's headers are available via `hot.request.headers`:
 
 ```hot
+::http ::hot::http
+
 chat
 meta {
   mcp: {
@@ -359,10 +363,12 @@ fn (model: Str, message: Str): Map {
   api-key get(req.headers, "x-api-key")
   if(is-null(api-key), fail("x-api-key header required"))
 
-  ::http/post("https://api.openai.com/v1/chat/completions", {
+  ::http/request(::http/HttpRequest({
+    method: "POST",
+    url: "https://api.openai.com/v1/chat/completions",
     headers: {"Authorization": `Bearer ${api-key}`},
     body: {model: model, messages: [{role: "user", content: message}]}
-  }).body
+  })).body
 }
 ```
 
@@ -388,7 +394,7 @@ meta {
   secret-headers: ["x-api-key", "x-customer-secret"]
 }
 fn (status: Str?): Vec {
-  req ::ctx/get("hot.request")
+  req ::hot::ctx/get("hot.request")
   api-key req.headers.x-api-key
   // api-key value is masked in run logs
   fetch-invoices(api-key, status)

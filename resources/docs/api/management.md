@@ -175,7 +175,7 @@ turn it back on), `expired`, `issuer_inactive` (an org key in its issuer chain
 is revoked or expired), or `suspended` (its organization or environment is
 suspended). `active` is `false` for `revoked`, `disabled`, `expired`, and
 `issuer_inactive`; a suspended key stays `active` because it works again on
-reactivation. Revoking is permanent for both kinds of key.
+reactivation.
 
 **Projects, context, and builds.** Every `/v1/projects…` route and
 `/v1/builds` is also served under `/v1/orgs/{org}/envs/{env}`. The handler is
@@ -207,6 +207,7 @@ builds, administer files, or mint credentials. Missing policies deny access.
 | Update/delete context variable | `context:{project_id_or_slug}/{key}` with `update` / `delete` |
 | List runs or run statistics | `run:*` with `read` |
 | Read/subscribe to one run | `run:{run_id}` with `read` |
+| Read/subscribe to one task | `stream:{task.stream_id}` with `read` |
 | Purge one run's call traces | `call:{run_id}/*` with `delete` |
 | Purge a stream's or the environment's call traces | `call:*` with `delete` |
 | List/create/revoke all sessions | `session:*` with `read` / `create` / `delete` |

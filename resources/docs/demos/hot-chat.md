@@ -96,8 +96,7 @@ npm install
 npm run dev
 ```
 
-Open <http://localhost:3000>. The toolbar switches between Personal and Team
-modes live.
+Open <http://localhost:3000>. The toolbar switches between **PersonalAgent** (Personal Mode) and **TeamAgent** (Team Mode) live.
 
 ## Step 5: Walk Through The Modes
 
@@ -110,8 +109,8 @@ across sessions and devices.
    press Enter. The note is stored. With an LLM key, a short model reply
    streams into the assistant bubble. Without one, the bubble shows the
    offline notice.
-2. Click **Recall preferences** (a quick-prompt chip) — the matching note
-   comes back.
+2. Click **Recall preferences** (a quick-prompt chip) to fill the composer,
+   then press Enter or click **Send** — the matching note comes back.
 3. Refresh the browser and ask `/recall` again. Same answer — memory is
    keyed on you, not on the chat session.
 
@@ -132,7 +131,7 @@ Memory is keyed by **session** (`web:chat:<id>`, `slack:T0:C0`,
 `telegram:-100…`), so two channels stay independent while two members of the
 same channel share one memory.
 
-1. Switch to Team Mode in the toolbar.
+1. Switch to **TeamAgent** (Team Mode) in the toolbar.
 2. Type *"we decided to ship docs before launch"*, then *"CI is the only
    blocker"*.
 3. Ask `/ask what is blocking launch?`. With an LLM key, the reply is
@@ -169,9 +168,9 @@ Session       person:<your-uuid>      ← Personal Mode
 User identity web:user:<your-uuid>
 ```
 
-That one difference — Personal Mode derives `session_id` from the
-identity, Team Mode trusts the caller's `session_id` — is the entire
-identity-first / session-first split made literal. Edit your display name
+That session-keying rule — Personal Mode keys `session_id` to `person:<user-id>`
+(normalized in `personal-agent.hot`), while Team Mode uses the caller's channel
+`session_id` — is the core of the identity-first / session-first split. Edit your display name
 and the agent picks it up on the next message. Identity is stored only in
 your browser's `localStorage` — clear site data to reset.
 
@@ -234,9 +233,10 @@ hot-chat/
       team-agent.hot
 ```
 
-Both agents are short, single-file projects. Diff them to see the *one*
-structural difference: Personal Mode derives `session_id` from the
-identity; Team Mode trusts the caller's `session_id`.
+Both agents are short, single-file projects. Compare them to see the core
+structural difference alongside each mode's command handlers: Personal Mode
+keys memory to `person:<user-id>`, while Team Mode keys memory to the caller's
+channel `session_id`.
 
 ## Why This Architecture
 
@@ -265,7 +265,7 @@ deployed Hot environment.
 
 The standalone demo keeps a smaller command surface so the source stays
 readable in one file each. The **full** TeamAgent and PersonalAgent in the
-main Hot repo (`hot/hot/src/team-agent/`, `hot/hot/src/personal-agent/`)
+main Hot repo (`hot/src/team-agent/`, `hot/src/personal-agent/`)
 add `/forget`, `/why`, `/export`, `/compact`, `/search`, `/stats`,
 `/diag`, `/ai`, scheduled digests, a `Researcher` peer, and more —
 production-shaped reference implementations for when you outgrow the demo.
