@@ -9497,6 +9497,10 @@ async fn adopt_orphaned_containers(
     if matches!(executor, executor::BoxExecutor::Kata(_)) {
         adoption.listing_succeeded =
             cleanup_kata_orphans(executor, db, stream_publisher, task_queue).await;
+        // Box snapshots whose container record is already gone (a teardown
+        // that failed to remove the snapshot still deletes the record), now
+        // that the orphan VMs no longer hold their devices.
+        executor.remove_orphan_snapshots().await;
         // Clean up any leftover CNI netns / iptables chains / nftables tables
         // only AFTER orphan Kata VMs have been killed so surviving VMs never
         // lose firewall protection while still alive.

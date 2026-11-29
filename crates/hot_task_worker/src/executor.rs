@@ -946,6 +946,19 @@ impl BoxExecutor {
         }
     }
 
+    /// Remove box snapshots left without a container record by a previous
+    /// worker (see `KataExecutor::remove_orphan_snapshots`). Call at startup
+    /// after the orphan containers are cleaned and before admitting tasks.
+    /// No-op for Docker.
+    #[cfg_attr(not(all(target_os = "linux", feature = "kata")), allow(dead_code))]
+    pub async fn remove_orphan_snapshots(&self) {
+        match self {
+            Self::Docker(_) => {}
+            #[cfg(all(target_os = "linux", feature = "kata"))]
+            Self::Kata(e) => e.remove_orphan_snapshots().await,
+        }
+    }
+
     /// Force-cleanup an orphan container previously returned by
     /// `list_orphan_containers`. Best-effort; never returns an error.
     #[cfg_attr(not(all(target_os = "linux", feature = "kata")), allow(dead_code))]
@@ -2029,6 +2042,36 @@ pub(crate) fn retry_container_id(base: &str, attempt: u32) -> String {
     format!("{}r{:x}", &base[..base.len() - 2], attempt)
 }
 
+/// Whether `key` has the shape of a box container id: a
+/// [`container_id_for_trace`] base (24 lowercase hex chars) or one of its
+/// [`retry_container_id`] variants (22 hex chars, `r`, one hex digit).
+#[cfg(feature = "kata")]
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn is_box_container_id(key: &str) -> bool {
+    let is_hex = |s: &str| s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'));
+    key.len() == 24
+        && key.is_char_boundary(22)
+        && is_hex(&key[..22])
+        && (is_hex(&key[22..]) || (key.as_bytes()[22] == b'r' && is_hex(&key[23..])))
+}
+
+/// Whether a devmapper snapshot is a box rootfs that no Container record
+/// references any more, so the startup sweep may remove it.
+///
+/// Box snapshots are active snapshots keyed by their container id and
+/// carry a gc root label ([`box_snapshot_labels`]), so containerd never
+/// collects one. Teardown deletes the record even when removing the
+/// snapshot failed or timed out, and startup recovery finds containers by
+/// their records, so without this sweep such a snapshot would hold
+/// thin-pool space until the host is replaced. Image layers are committed
+/// snapshots, and containerd keys an unpack's working snapshots
+/// `extract-… <chain id>`, so neither matches.
+#[cfg(feature = "kata")]
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn is_orphan_box_snapshot(key: &str, active: bool, gc_root: bool, has_record: bool) -> bool {
+    active && gc_root && !has_record && is_box_container_id(key)
+}
+
 /// Labels for a box's active snapshot.
 ///
 /// Nothing else references the snapshot until its Container record exists,
@@ -2070,12 +2113,13 @@ const KATA_CLEANUP_STEP_TIMEOUT: std::time::Duration = std::time::Duration::from
 
 /// Bounded steps in one `cleanup_orphan` sweep, in execution order. The
 /// devmapper snapshot and CNI network are reclaimed *before* the container
-/// record is deleted: startup recovery enumerates containerd Container
-/// records only (`list_orphan_containers`), so the record is the sole
-/// discovery key for retrying a partially failed sweep — it must outlive
-/// every reclamation attempt for the undiscoverable resources. The task
-/// kill/delete steps come first because the snapshot device stays busy
-/// while the task holds it.
+/// record is deleted, so a sweep cut short (the worker dies mid-sweep)
+/// leaves the record for startup recovery (`list_orphan_containers`) to
+/// retry the whole teardown. A step that fails or times out does not stop
+/// the record's deletion; startup sweeps find those leftovers on their own:
+/// `remove_orphan_snapshots` for box snapshots, `cni::cleanup_stale` for
+/// network state. The task kill/delete steps come first because the
+/// snapshot device stays busy while the task holds it.
 #[cfg_attr(not(all(target_os = "linux", feature = "kata")), allow(dead_code))]
 const KATA_CLEANUP_STEP_ORDER: [&str; 6] = [
     "task-kill",
@@ -2639,6 +2683,92 @@ finally:
             Ok(out)
         }
 
+        /// Remove box snapshots that no Container record references
+        /// (`is_orphan_box_snapshot`). Runs at worker startup after
+        /// `cleanup_orphan` has reaped every container left by a previous
+        /// worker and before any task is admitted, so no box can be between
+        /// preparing its snapshot and creating its record. Best-effort: a
+        /// listing failure skips the sweep, and each removal is bounded by
+        /// `KATA_CLEANUP_STEP_TIMEOUT`.
+        pub async fn remove_orphan_snapshots(&self) {
+            const LIST_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+            let records: std::collections::HashSet<String> =
+                match tokio::time::timeout(LIST_TIMEOUT, self.list_orphan_containers()).await {
+                    Ok(Ok(containers)) => containers.into_iter().map(|(id, _)| id).collect(),
+                    Ok(Err(error)) => {
+                        tracing::warn!(%error, "kata.orphans.snapshots.list_containers_failed");
+                        return;
+                    }
+                    Err(_) => {
+                        tracing::warn!("kata.orphans.snapshots.list_containers_timeout");
+                        return;
+                    }
+                };
+
+            let mut snapshots = SnapshotsClient::new(self.channel.clone());
+            let listed = tokio::time::timeout(LIST_TIMEOUT, async {
+                let req = with_namespace!(
+                    snapshots::ListSnapshotsRequest {
+                        snapshotter: SNAPSHOTTER.to_string(),
+                        filters: vec![],
+                    },
+                    NAMESPACE
+                );
+                let mut stream = snapshots.list(req).await?.into_inner();
+                let mut orphans = Vec::new();
+                while let Some(page) = stream.message().await? {
+                    orphans.extend(
+                        page.info
+                            .into_iter()
+                            .filter(|info| {
+                                is_orphan_box_snapshot(
+                                    &info.name,
+                                    info.kind == snapshots::Kind::Active as i32,
+                                    info.labels.contains_key("containerd.io/gc.root"),
+                                    records.contains(&info.name),
+                                )
+                            })
+                            .map(|info| info.name),
+                    );
+                }
+                Ok::<_, Status>(orphans)
+            })
+            .await;
+            let orphans = match listed {
+                Ok(Ok(orphans)) => orphans,
+                Ok(Err(error)) => {
+                    tracing::warn!(%error, "kata.orphans.snapshots.list_failed");
+                    return;
+                }
+                Err(_) => {
+                    tracing::warn!("kata.orphans.snapshots.list_timeout");
+                    return;
+                }
+            };
+            if orphans.is_empty() {
+                return;
+            }
+
+            tracing::warn!(
+                count = orphans.len(),
+                "kata.orphans.snapshots: removing box snapshots with no container record"
+            );
+            let [_, _, snapshot, _, _, _] = KATA_CLEANUP_STEP_ORDER;
+            for key in &orphans {
+                bounded_cleanup_step(key, snapshot, async {
+                    let req = with_namespace!(
+                        RemoveSnapshotRequest {
+                            snapshotter: SNAPSHOTTER.to_string(),
+                            key: key.clone(),
+                        },
+                        NAMESPACE
+                    );
+                    log_cleanup_outcome(key, snapshot, snapshots.remove(req).await);
+                })
+                .await;
+            }
+        }
+
         /// Force-clean a single container in the `hot-box` namespace:
         /// best-effort kill its task, then delete the task record, remove
         /// the devmapper snapshot, tear down CNI, delete the container
@@ -2654,11 +2784,10 @@ finally:
         /// cannot consume the caller's outer envelope
         /// (`KATA_TIMEOUT_CLEANUP_ENVELOPE` in lib.rs) and abandon the
         /// remaining steps. Steps run in `KATA_CLEANUP_STEP_ORDER`: the
-        /// snapshot and CNI network — undiscoverable once the container
-        /// record is gone, since startup recovery enumerates Container
-        /// records only (`list_orphan_containers`) — are reclaimed before
-        /// the record (the discovery key) is deleted, so a partially failed
-        /// sweep can still be retried at the next worker startup.
+        /// snapshot and CNI network are reclaimed before the container
+        /// record, so a sweep cut short is retried from the record at the
+        /// next worker startup, and the startup snapshot and CNI sweeps
+        /// catch what a failed step left behind.
         pub async fn cleanup_orphan(&self, container_id: &str) {
             let mut tasks = TasksClient::new(self.channel.clone());
             let mut containers = ContainersClient::new(self.channel.clone());
@@ -4094,9 +4223,8 @@ finally:
         ) {
             // Follow the same bounded `KATA_CLEANUP_STEP_ORDER` as
             // `cleanup_orphan`: stop the VM and reclaim snapshot + CNI BEFORE
-            // deleting the containerd `Container` record (the sole discovery
-            // key for startup orphan recovery), so a partial failure remains
-            // discoverable on the next worker restart.
+            // deleting the containerd `Container` record, so a sweep cut
+            // short is retried from the record on the next worker restart.
             let [
                 kill,
                 task_record,
@@ -4434,6 +4562,51 @@ finally:
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(feature = "kata")]
+    #[test]
+    fn test_box_container_ids_cover_bases_and_retries_only() {
+        let base = super::container_id_for_trace(Some("0198c9a2-5b7e-7c21-b0f3-9d4e8a1c6f02"));
+        assert!(super::is_box_container_id(&base));
+        for attempt in 2..=3u32 {
+            assert!(super::is_box_container_id(&super::retry_container_id(
+                &base, attempt
+            )));
+        }
+        for key in [
+            "",
+            "0198c9a25b7e7c21b0f39d4",   // too short
+            "0198c9a25b7e7c21b0f39d4e0", // too long
+            "0198C9A25B7E7C21B0F39D4E",  // upper case is never generated
+            "0198c9a25b7e7c21b0f39dr",   // retry marker, but too short
+            "0198c9a25b7e7c21b0f39drg",  // retry digit not hex
+            "0198c9a25b7e7c21b0f3r9d4",  // marker in the wrong place
+            "sha256:0198c9a25b7e7c21b0",
+            "extract-123456789 sha256:",
+            "0198c9a25b7e7c21b0f39é4", // 24 bytes, no char boundary at 22
+        ] {
+            assert!(!super::is_box_container_id(key), "{key:?}");
+        }
+    }
+
+    #[cfg(feature = "kata")]
+    #[test]
+    fn test_only_unreferenced_box_snapshots_are_orphans() {
+        let id = "0198c9a25b7e7c21b0f39d4e";
+        assert!(super::is_orphan_box_snapshot(id, true, true, false));
+        // A record means container cleanup owns it (and retries it).
+        assert!(!super::is_orphan_box_snapshot(id, true, true, true));
+        // Committed layers, and active snapshots without the box gc root.
+        assert!(!super::is_orphan_box_snapshot(id, false, true, false));
+        assert!(!super::is_orphan_box_snapshot(id, true, false, false));
+        // Anything not keyed like a box is left alone.
+        assert!(!super::is_orphan_box_snapshot(
+            "extract-1 sha256:ab",
+            true,
+            true,
+            false
+        ));
+    }
 
     #[test]
     fn image_defaults_follow_entrypoint_command_workdir_and_user() {
@@ -4907,10 +5080,9 @@ mod tests {
                 .position(|r| *r == name)
                 .unwrap_or_else(|| panic!("step {name} missing from cleanup order"))
         };
-        // The snapshot and CNI network are undiscoverable once the container
-        // record is gone (startup recovery enumerates containerd Container
-        // records only), so both must be attempted before the record — the
-        // sole discovery key for retrying a partial sweep — is deleted.
+        // The snapshot and CNI network must be attempted before the
+        // container record is deleted, so a sweep cut short leaves the record
+        // for startup recovery to retry the whole teardown.
         assert!(pos("devmapper-snapshot") < pos("container-record"));
         assert!(pos("cni-network") < pos("container-record"));
         // The task must be killed and its record deleted first: the snapshot
