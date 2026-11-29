@@ -331,6 +331,59 @@ async fn admit_executions_postgres(
     Ok(())
 }
 
+/// Unlimited-account PostgreSQL admission query: resolve infra-retry lineage
+/// and upsert the admission ledger row in a single statement.
+///
+/// `resolved AS MATERIALIZED` is load-bearing: without it, PostgreSQL can
+/// inline `resolved` and substitute the `InitPlan` inside `COALESCE(...)`
+/// into `ON ra.run_id = ...`, preventing an index scan on `run_admission_pkey`
+/// under `FORCE ROW LEVEL SECURITY`.
+pub const PG_ADMIT_RUN_UNLIMITED_UPSERT_SQL: &str = "\
+    WITH RECURSIVE lineage(task_id,parent_task_id,infra_retry_count,depth) AS (\
+        SELECT task_id,parent_task_id,infra_retry_count,0 FROM task \
+        WHERE task_id=$1 AND env_id=$2 \
+        UNION ALL \
+        SELECT p.task_id,p.parent_task_id,p.infra_retry_count,l.depth+1 \
+        FROM task p JOIN lineage l ON p.task_id=l.parent_task_id \
+        WHERE l.infra_retry_count>0 AND l.depth<100 AND p.env_id=$2\
+    ), \
+    resolved AS MATERIALIZED (\
+        SELECT COALESCE((SELECT task_id FROM lineage ORDER BY depth DESC LIMIT 1),$1) AS logical_id\
+    ), \
+    inserted AS (\
+        INSERT INTO run_admission (run_id,root_org_id,org_id,env_id,admitted_at) \
+        SELECT logical_id,$3,$4,$2,$5 FROM resolved \
+        ON CONFLICT (run_id) DO NOTHING \
+        RETURNING org_id,env_id\
+    ) \
+    SELECT r.logical_id, COALESCE(i.org_id,ra.org_id), COALESCE(i.env_id,ra.env_id) \
+    FROM resolved r \
+    LEFT JOIN inserted i ON true \
+    LEFT JOIN run_admission ra ON ra.run_id=r.logical_id";
+
+/// Limited-account PostgreSQL lineage + existing admission lookup.
+///
+/// `resolved AS MATERIALIZED` is load-bearing: `resolved` is referenced once,
+/// so PostgreSQL inlines it by default and substitutes the `lineage` `InitPlan`
+/// into `ON ra.run_id = ...`, which defeats `run_admission_pkey` under
+/// `FORCE ROW LEVEL SECURITY` and forces a sequential scan of `run_admission`
+/// while holding `org FOR NO KEY UPDATE`.
+pub const PG_ADMIT_RUN_LIMITED_LOOKUP_SQL: &str = "\
+    WITH RECURSIVE lineage(task_id,parent_task_id,infra_retry_count,depth) AS (\
+        SELECT task_id,parent_task_id,infra_retry_count,0 FROM task \
+        WHERE task_id=$1 AND env_id=$2 \
+        UNION ALL \
+        SELECT p.task_id,p.parent_task_id,p.infra_retry_count,l.depth+1 \
+        FROM task p JOIN lineage l ON p.task_id=l.parent_task_id \
+        WHERE l.infra_retry_count>0 AND l.depth<100 AND p.env_id=$2\
+    ), \
+    resolved AS MATERIALIZED (\
+        SELECT COALESCE((SELECT task_id FROM lineage ORDER BY depth DESC LIMIT 1),$1) AS logical_id\
+    ) \
+    SELECT r.logical_id, ra.org_id, ra.env_id \
+    FROM resolved r \
+    LEFT JOIN run_admission ra ON ra.run_id=r.logical_id";
+
 /// Reserve a single run on PostgreSQL inside an active Billing-scoped
 /// transaction whose caller has already verified fresh account lifecycle,
 /// resolved `limit`/`period`, and taken `org FOR NO KEY UPDATE` when
@@ -350,36 +403,14 @@ pub(crate) async fn admit_run_with_account_postgres(
         // Unlimited account: resolve infra-retry lineage and upsert the
         // admission ledger row in a single statement.
         let (logical_id, owner_org, owner_env): (Uuid, Option<Uuid>, Option<Uuid>) =
-            sqlx::query_as(
-                "WITH RECURSIVE lineage(task_id,parent_task_id,infra_retry_count,depth) AS (\
-                     SELECT task_id,parent_task_id,infra_retry_count,0 FROM task \
-                     WHERE task_id=$1 AND env_id=$2 \
-                     UNION ALL \
-                     SELECT p.task_id,p.parent_task_id,p.infra_retry_count,l.depth+1 \
-                     FROM task p JOIN lineage l ON p.task_id=l.parent_task_id \
-                     WHERE l.infra_retry_count>0 AND l.depth<100 AND p.env_id=$2\
-                 ), \
-                 resolved AS (\
-                     SELECT COALESCE((SELECT task_id FROM lineage ORDER BY depth DESC LIMIT 1),$1) AS logical_id\
-                 ), \
-                 inserted AS (\
-                     INSERT INTO run_admission (run_id,root_org_id,org_id,env_id,admitted_at) \
-                     SELECT logical_id,$3,$4,$2,$5 FROM resolved \
-                     ON CONFLICT (run_id) DO NOTHING \
-                     RETURNING org_id,env_id\
-                 ) \
-                 SELECT r.logical_id, COALESCE(i.org_id,ra.org_id), COALESCE(i.env_id,ra.env_id) \
-                 FROM resolved r \
-                 LEFT JOIN inserted i ON true \
-                 LEFT JOIN run_admission ra ON ra.run_id=r.logical_id",
-            )
-            .bind(run_id)
-            .bind(env_id)
-            .bind(root_id)
-            .bind(org_id)
-            .bind(now)
-            .fetch_one(&mut *conn)
-            .await?;
+            sqlx::query_as(PG_ADMIT_RUN_UNLIMITED_UPSERT_SQL)
+                .bind(run_id)
+                .bind(env_id)
+                .bind(root_id)
+                .bind(org_id)
+                .bind(now)
+                .fetch_one(&mut *conn)
+                .await?;
         if let (Some(owner_org), Some(owner_env)) = (owner_org, owner_env) {
             return if owner_org == org_id && owner_env == env_id {
                 Ok(())
@@ -402,26 +433,12 @@ pub(crate) async fn admit_run_with_account_postgres(
     }
 
     // Limited account: resolve lineage and check existing ledger row together.
-    let (logical_id, prior_org, prior_env): (Uuid, Option<Uuid>, Option<Uuid>) = sqlx::query_as(
-        "WITH RECURSIVE lineage(task_id,parent_task_id,infra_retry_count,depth) AS (\
-             SELECT task_id,parent_task_id,infra_retry_count,0 FROM task \
-             WHERE task_id=$1 AND env_id=$2 \
-             UNION ALL \
-             SELECT p.task_id,p.parent_task_id,p.infra_retry_count,l.depth+1 \
-             FROM task p JOIN lineage l ON p.task_id=l.parent_task_id \
-             WHERE l.infra_retry_count>0 AND l.depth<100 AND p.env_id=$2\
-         ), \
-         resolved AS (\
-             SELECT COALESCE((SELECT task_id FROM lineage ORDER BY depth DESC LIMIT 1),$1) AS logical_id\
-         ) \
-         SELECT r.logical_id, ra.org_id, ra.env_id \
-         FROM resolved r \
-         LEFT JOIN run_admission ra ON ra.run_id=r.logical_id",
-    )
-    .bind(run_id)
-    .bind(env_id)
-    .fetch_one(&mut *conn)
-    .await?;
+    let (logical_id, prior_org, prior_env): (Uuid, Option<Uuid>, Option<Uuid>) =
+        sqlx::query_as(PG_ADMIT_RUN_LIMITED_LOOKUP_SQL)
+            .bind(run_id)
+            .bind(env_id)
+            .fetch_one(&mut *conn)
+            .await?;
     if let (Some(prior_org), Some(prior_env)) = (prior_org, prior_env) {
         return if prior_org == org_id && prior_env == env_id {
             Ok(())

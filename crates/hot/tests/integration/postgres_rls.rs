@@ -2701,6 +2701,101 @@ async fn scoped_pool_enforces_isolation_under_a_restricted_login()
             .bind(origin_run)
             .execute(&admin)
             .await?;
+
+        // 5. Admission lineage CTEs must keep an index scan on run_admission_pkey
+        //    under FORCE RLS and generic prepared plans (never seq-scanning
+        //    run_admission while holding org FOR NO KEY UPDATE).
+        fn collect_run_admission_scans(
+            node: &serde_json::Value,
+            scans: &mut Vec<(String, Option<String>)>,
+        ) {
+            if node.get("Relation Name").and_then(|v| v.as_str()) == Some("run_admission") {
+                let node_type = node
+                    .get("Node Type")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_string();
+                let index_name = node
+                    .get("Index Name")
+                    .and_then(|v| v.as_str())
+                    .map(str::to_string);
+                scans.push((node_type, index_name));
+            }
+            if let Some(plans) = node.get("Plans").and_then(|v| v.as_array()) {
+                for child in plans {
+                    collect_run_admission_scans(child, scans);
+                }
+            }
+        }
+        sqlx::query(
+            "INSERT INTO hot.run_admission (run_id, root_org_id, org_id, env_id, admitted_at) \
+             SELECT gen_random_uuid(), $1, $2, $3, now() - (g || ' seconds')::interval \
+             FROM generate_series(1, 2000) g",
+        )
+        .bind(root)
+        .bind(child_a)
+        .bind(env_a)
+        .execute(&admin)
+        .await?;
+        admin.execute("ANALYZE hot.run_admission").await?;
+        let billing_plan_pool = pool.with_scope(DatabaseScope::Maintenance {
+            operation: db::MaintenanceOperation::Billing,
+            org_id: Some(root),
+        });
+        let probe_run = Uuid::new_v4();
+        let mut plan_tx = billing_plan_pool.begin().await?;
+        sqlx::query("SET LOCAL plan_cache_mode = 'force_generic_plan'")
+            .execute(&mut *plan_tx)
+            .await?;
+        sqlx::query("SET LOCAL jit = off")
+            .execute(&mut *plan_tx)
+            .await?;
+        let limited_plan: serde_json::Value = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+            "EXPLAIN (FORMAT JSON) {}",
+            db::run::PG_ADMIT_RUN_LIMITED_LOOKUP_SQL
+        )))
+        .bind(probe_run)
+        .bind(env_a)
+        .fetch_one(&mut *plan_tx)
+        .await?;
+        let mut limited_scans = Vec::new();
+        collect_run_admission_scans(&limited_plan[0]["Plan"], &mut limited_scans);
+        assert!(
+            limited_scans
+                .iter()
+                .any(|(kind, idx)| kind.contains("Index")
+                    && idx.as_deref() == Some("run_admission_pkey")),
+            "expected run_admission_pkey index scan in limited admission plan, got {limited_scans:?}: {limited_plan}"
+        );
+        assert!(
+            !limited_scans.iter().any(|(kind, _)| kind == "Seq Scan"),
+            "unexpected Seq Scan on run_admission in limited admission plan: {limited_plan}"
+        );
+        let unlimited_plan: serde_json::Value = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+            "EXPLAIN (FORMAT JSON) {}",
+            db::run::PG_ADMIT_RUN_UNLIMITED_UPSERT_SQL
+        )))
+        .bind(probe_run)
+        .bind(env_a)
+        .bind(root)
+        .bind(child_a)
+        .bind(chrono::Utc::now())
+        .fetch_one(&mut *plan_tx)
+        .await?;
+        let mut unlimited_scans = Vec::new();
+        collect_run_admission_scans(&unlimited_plan[0]["Plan"], &mut unlimited_scans);
+        assert!(
+            unlimited_scans
+                .iter()
+                .any(|(kind, idx)| kind.contains("Index")
+                    && idx.as_deref() == Some("run_admission_pkey")),
+            "expected run_admission_pkey index scan in unlimited admission plan, got {unlimited_scans:?}: {unlimited_plan}"
+        );
+        assert!(
+            !unlimited_scans.iter().any(|(kind, _)| kind == "Seq Scan"),
+            "unexpected Seq Scan on run_admission in unlimited admission plan: {unlimited_plan}"
+        );
+        plan_tx.rollback().await?;
     }
 
     sqlx::query("DELETE FROM hot.task WHERE task_id=$1")

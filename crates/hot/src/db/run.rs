@@ -9,6 +9,8 @@ use super::search::{IdSearch, pg_placeholders, sqlite_placeholders};
 
 pub(crate) mod quota;
 pub use quota::ADMISSION_RETENTION_DAYS;
+#[doc(hidden)]
+pub use quota::{PG_ADMIT_RUN_LIMITED_LOOKUP_SQL, PG_ADMIT_RUN_UNLIMITED_UPSERT_SQL};
 
 #[derive(Error, Debug)]
 pub enum RunError {
