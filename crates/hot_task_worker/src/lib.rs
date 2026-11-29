@@ -420,11 +420,11 @@ const DATA_VOLUME_CREATE_TIMEOUT: std::time::Duration = std::time::Duration::fro
 /// devmapper snapshot and IO FIFOs, and tears down CNI. Bounding that whole
 /// sequence with the single-step `CONTAINER_KILL_TIMEOUT` can cancel it
 /// mid-way — e.g. after DeleteContainer but before RemoveSnapshot/CNI
-/// teardown — and a snapshot or netns that outlives its container record has
-/// no discovery key left: startup recovery enumerates containerd Container
-/// records (`list_orphan_containers`), so it can never rediscover the leak
-/// even though snapshot/FIFO/netns names are deterministically derived from
-/// the container id. Size the envelope for the sum of the per-id sweeps
+/// teardown — and a snapshot or netns that outlives its container record then
+/// holds its resources until the next worker startup, where only the
+/// snapshot and CNI sweeps (`remove_orphan_snapshots`, `cni::cleanup_stale`)
+/// can find it, since container recovery enumerates Container records
+/// (`list_orphan_containers`). Size the envelope for the sum of the per-id sweeps
 /// (`MAX_SETUP_ATTEMPTS` container ids plus the final CNI teardown) rather
 /// than a single step. Per-step bounding *inside* `cleanup_orphan` (so one
 /// wedged containerd call cannot starve the remaining steps) belongs to the

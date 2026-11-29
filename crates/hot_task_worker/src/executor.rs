@@ -2103,9 +2103,9 @@ const MAX_SETUP_ATTEMPTS: u32 = 3;
 /// teardown. A healthy containerd answers these in milliseconds, so 5s is
 /// generous; a call still pending after that is wedged, and every extra
 /// second spent waiting on it starves the remaining steps of the sweep —
-/// the all-or-nothing failure that leaks devmapper snapshots and CNI IPs
-/// with no discovery key left (see `KATA_TIMEOUT_CLEANUP_ENVELOPE` in
-/// lib.rs). Sized so that even the worst case — every step of every sweep
+/// the all-or-nothing failure that leaves devmapper snapshots and CNI IPs
+/// behind until the next worker startup's sweeps find them (see
+/// `KATA_TIMEOUT_CLEANUP_ENVELOPE` in lib.rs). Sized so that even the worst case — every step of every sweep
 /// timing out — fits inside that 120s envelope with margin: 19 steps × 5s
 /// = 95s (see `kata_cleanup_worst_case` and the compile-time assertion
 /// below).
