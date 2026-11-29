@@ -14,7 +14,7 @@ event and stream lineage.
 
 | | Runs | Tasks |
 |---|------|-------|
-| **Duration** | Up to `worker.max-run-timeout` (default 1 hour) | Long-running (code tasks up to 7 days; containers up to 2 hours) |
+| **Duration** | `worker.run-timeout` (default 5 minutes), or a function's `timeout` meta up to `worker.max-run-timeout` (default 1 hour) | Long-running (code tasks up to 7 days; containers up to 2 hours) |
 | **Trigger** | HTTP requests, events, schedules | Started from runs or other tasks |
 | **Return** | Request/response surfaces wait for result; events & schedules run asynchronously | `start` returns immediately with `TaskInfo` |
 | **Execution record** | The run is the execution attempt | The task resource links to a task-type run |

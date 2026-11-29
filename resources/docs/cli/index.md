@@ -48,7 +48,7 @@ Set `hot.dev.open true` in your `hot.hot` to always open the browser on start.
 
 `hot dev`, `hot api`, `hot app`, `hot worker`, `hot task-worker` and
 `hot scheduler` also take `-d, --daemon`, `--queue.type` (`memory`, `sqlite`,
-`redis`, `none`), `--redis.uri` and `--serialization.type`. The last sets how queue
+`redis`), `--redis.uri` and `--serialization.type`. The last sets how queue
 messages are serialized: `json`, or `zstdjson` (compressed, the default when
 `hot.serialization.type` is unset).
 

@@ -137,7 +137,7 @@ Use the `hot:schedule:new` event to create a schedule:
 send("hot:schedule:new", {
   fn: "::myapp::orders/process-order",
   args: [{order_id: "12345"}],
-  schedule: "2026-11-15T10:30:00Z"
+  schedule: "2030-01-15T10:30:00Z"
 })
 
 // Schedule for 10 minutes from now
@@ -189,7 +189,7 @@ The `schedule` field supports multiple formats:
 
 | Format | Example | Description |
 |--------|---------|-------------|
-| ISO 8601 datetime | `"2026-11-15T10:30:00Z"` | Execute at exact time |
+| ISO 8601 datetime | `"2030-01-15T10:30:00Z"` | Execute at exact time |
 | Duration | `"10 minutes"`, `"2h"`, `"1 day 3 hours"` | Execute after duration |
 | Natural language | `"in 10 minutes"`, `"2 hours from now"` | Human-friendly durations |
 | Cron expression | `"0 30 9 * * MON"` | Recurring schedule |
