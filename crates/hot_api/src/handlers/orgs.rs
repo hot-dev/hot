@@ -69,6 +69,18 @@ impl OrgPrincipal {
     }
 }
 
+/// Maximum request body size for org-API control routes (key management, org/env config).
+const CONTROL_BODY_LIMIT: usize = 64 * 1024;
+
+/// The optional JSON body for `rotate_api_key`, when it is within `CONTROL_BODY_LIMIT`.
+///
+/// CodeQL's `rust/unsafe-deserialization` rule is told that what this returns
+/// has been validated: see `.github/codeql/extensions/hot-rust-models`. Keep
+/// the two in step when renaming or moving this function.
+fn bounded_rotate_body(raw: &[u8]) -> Option<&[u8]> {
+    (raw.len() <= CONTROL_BODY_LIMIT).then_some(raw)
+}
+
 /// `forward` serves project, context and build routes for an environment
 /// key; see the module comment.
 pub(crate) fn router(
@@ -103,7 +115,7 @@ pub(crate) fn router(
                 .delete(revoke_api_key),
         )
         .route("/v1/api-keys/{key_id}/rotate", post(rotate_api_key))
-        .layer(DefaultBodyLimit::max(64 * 1024));
+        .layer(DefaultBodyLimit::max(CONTROL_BODY_LIMIT));
     let env_routes = Router::new()
         .route(
             "/v1/orgs/{org_id}/envs/{env_id}/projects",
@@ -1183,7 +1195,16 @@ pub async fn rotate_api_key(
     let body: RotateApiKeyRequest = if body.iter().all(u8::is_ascii_whitespace) {
         RotateApiKeyRequest::default()
     } else {
-        serde_json::from_slice(&body).map_err(|e| bad_request(&e.to_string()))?
+        let bounded = bounded_rotate_body(&body).ok_or_else(|| {
+            (
+                StatusCode::PAYLOAD_TOO_LARGE,
+                Json(ApiErrorResponse::new(
+                    "payload_too_large",
+                    "Request body is too large",
+                )),
+            )
+        })?;
+        serde_json::from_slice(bounded).map_err(|e| bad_request(&e.to_string()))?
     };
     let overlap = body
         .overlap_seconds

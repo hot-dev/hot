@@ -270,8 +270,29 @@ impl Permissions {
     /// This parses the structure but does NOT validate the contents.
     /// Use `from_json_validated` for untrusted input.
     pub fn from_json(value: &serde_json::Value) -> Result<Self, PermissionError> {
-        let map: HashMap<String, Vec<String>> = serde_json::from_value(value.clone())
-            .map_err(|e| PermissionError::JsonError(e.to_string()))?;
+        let obj = value.as_object().ok_or_else(|| {
+            PermissionError::JsonError("permissions must be a JSON object".to_string())
+        })?;
+        let mut map = HashMap::with_capacity(obj.len());
+        for (resource, actions_val) in obj {
+            let arr = actions_val.as_array().ok_or_else(|| {
+                PermissionError::JsonError(format!(
+                    "actions for resource '{}' must be a JSON array",
+                    resource
+                ))
+            })?;
+            let mut actions = Vec::with_capacity(arr.len());
+            for item in arr {
+                let action = item.as_str().ok_or_else(|| {
+                    PermissionError::JsonError(format!(
+                        "action for resource '{}' must be a JSON string",
+                        resource
+                    ))
+                })?;
+                actions.push(action.to_string());
+            }
+            map.insert(resource.clone(), actions);
+        }
         Ok(Permissions(map))
     }
 

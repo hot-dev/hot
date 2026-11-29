@@ -449,7 +449,8 @@ fn selected_access_level(raw: &str) -> Option<&'static str> {
 /// bytes, so this is room for thousands of them.
 const MAX_PERMISSIONS_JSON_BYTES: usize = 256 * 1024;
 
-const PERMISSIONS_TOO_LARGE: &str = "Permissions are too large. Use fewer rules, or wildcards.";
+pub(super) const PERMISSIONS_TOO_LARGE: &str =
+    "Permissions are too large. Use fewer rules, or wildcards.";
 
 /// The permissions JSON a key form submitted, when it is small enough to
 /// parse. Every parse of a form's permissions goes through here.
@@ -457,7 +458,7 @@ const PERMISSIONS_TOO_LARGE: &str = "Permissions are too large. Use fewer rules,
 /// CodeQL's `rust/unsafe-deserialization` rule is told that what this returns
 /// has been validated: see `.github/codeql/extensions/hot-rust-models`. Keep
 /// the two in step when renaming or moving this function.
-fn bounded_permissions(raw: &str) -> Option<&str> {
+pub(super) fn bounded_permissions(raw: &str) -> Option<&str> {
     (raw.len() <= MAX_PERMISSIONS_JSON_BYTES).then_some(raw)
 }
 

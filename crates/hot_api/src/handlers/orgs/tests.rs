@@ -1643,3 +1643,12 @@ async fn org_keys_purge_calls_of_every_org_they_may_delete_calls_in() {
         .await;
     assert_eq!(mismatch["error"]["code"], "key_scope_mismatch");
 }
+
+#[test]
+fn bounded_rotate_body_enforces_control_limit() {
+    assert_eq!(bounded_rotate_body(b"{}"), Some(&b"{}"[..]));
+    let at_limit = vec![b' '; CONTROL_BODY_LIMIT];
+    assert_eq!(bounded_rotate_body(&at_limit), Some(at_limit.as_slice()));
+    let over_limit = vec![b' '; CONTROL_BODY_LIMIT + 1];
+    assert_eq!(bounded_rotate_body(&over_limit), None);
+}
