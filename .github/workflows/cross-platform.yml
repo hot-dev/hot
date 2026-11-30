@@ -63,9 +63,10 @@ jobs:
         include:
           # macos-latest is arm64: exercises the AppleMapJit backend.
           # 3 vCPU / 7 GB; the repo's .cargo/config.toml says jobs = 16,
-          # so pass -j explicitly (CLI beats config) to avoid OOM with
-          # memory-hungry crates. 2 rather than 3: 7 GB is tight for
-          # three concurrent heavy crates.
+          # so pass --build-jobs explicitly (CLI beats config; nextest's -j
+          # sets test threads, not build jobs) to avoid OOM with memory-hungry
+          # crates. 2 rather than 3: 7 GB is tight for three concurrent heavy
+          # crates.
           - os: macos-latest
             cargo_jobs: 2
           # windows-latest is x86_64: exercises Windows cache paths and the
@@ -118,6 +119,7 @@ jobs:
           sccache-size: 2G
           cache-rust-targets: ${{ runner.os == 'Windows' }}
           ci-tuning: "true"
+          cargo-build-jobs: ${{ matrix.cargo_jobs }}
 
       - name: Install cargo-nextest
         uses: ./.github/actions/install-nextest
@@ -155,7 +157,7 @@ jobs:
 
       - name: Build Rust tests
         if: runner.os != 'Windows'
-        run: cargo nextest run --workspace --all-targets --locked --no-run -j ${{ matrix.cargo_jobs }}
+        run: cargo nextest run --workspace --all-targets --locked --no-run --build-jobs ${{ matrix.cargo_jobs }}
 
       # Windows: the Chocolatey Postgres install takes about 9 minutes, so run
       # it as a background job while the tests compile. Both share this step
@@ -172,7 +174,7 @@ jobs:
           $script = "$env:GITHUB_WORKSPACE\.github\scripts\setup-postgres-windows.ps1"
           $statusFile = Join-Path $env:RUNNER_TEMP 'postgres-setup.status'
           $setup = Start-Job -FilePath $script
-          cargo nextest run --workspace --all-targets --locked --no-run -j ${{ matrix.cargo_jobs }}
+          cargo nextest run --workspace --all-targets --locked --no-run --build-jobs ${{ matrix.cargo_jobs }}
           $buildExit = $LASTEXITCODE
           Write-Host '--- Postgres setup output ---'
           Receive-Job $setup -Wait -AutoRemoveJob 2>&1 | Out-Host
@@ -234,7 +236,7 @@ jobs:
           fi
           # --no-fail-fast: on a discovery matrix we want every test binary's
           # results per run, not just the first failing one.
-          cargo nextest run --workspace --all-targets --locked --profile ci --no-fail-fast -j ${{ matrix.cargo_jobs }}
+          cargo nextest run --workspace --all-targets --locked --profile ci --no-fail-fast --build-jobs ${{ matrix.cargo_jobs }} -j ${{ matrix.cargo_jobs }}
 
       # Reuse the `hot` binary already built during `--workspace --all-targets`
       # (via hot_cli's CARGO_BIN_EXE_hot integration tests) instead of rebuilding
