@@ -4,7 +4,29 @@ meta {doc: """Event publishing for triggering handlers."""}
 Stream ::hot::stream/Stream
 Env ::hot::info/Env
 
-Event type {
+Event
+meta {
+    core: true,
+    doc: """
+    An event: its `type` and `data`. Event handlers receive one, and
+    `Event(type, data)` builds one, as `send` publishes and
+    `::hot::test/deliver` delivers.
+
+    **Example**
+
+    ```hot
+    on-user-created
+    meta {on-event: "user:created"}
+    fn (event: Event): Str {
+        event.data.email
+    }
+
+    event Event("user:created", {email: "alice@example.com"})
+    event.type  // "user:created"
+    ```
+    """
+}
+type {
     type: Str,
     data: Any
 }
