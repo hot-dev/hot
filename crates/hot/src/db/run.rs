@@ -1673,10 +1673,12 @@ impl Run {
                 .bind(env_id)
                 .execute(&mut *tx)
                 .await?;
-                sqlx::query(
+                let inserted = sqlx::query(
+                    // Omit conflict target so PostgreSQL suppresses conflicts
+                    // across both run_pkey(run_id) and run_env_ownership_idx(run_id, env_id).
                     "INSERT INTO run (run_id, env_id, stream_id, build_id, run_type_id, origin_run_id, start_time, status_id, by_user_id, access_id) \
                      VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10) \
-                     ON CONFLICT (run_id) DO NOTHING",
+                     ON CONFLICT DO NOTHING",
                 )
                 .bind(run_id)
                 .bind(env_id)
@@ -1689,7 +1691,16 @@ impl Run {
                 .bind(by_user_id)
                 .bind(access_id)
                 .execute(&mut *tx)
-                .await?;
+                .await?
+                .rows_affected();
+                if inserted > 0 {
+                    sqlx::query(
+                        "UPDATE stream SET total_runs = total_runs + 1, last_activity_at = now() WHERE stream_id = $1",
+                    )
+                    .bind(stream_id)
+                    .execute(&mut *tx)
+                    .await?;
+                }
                 tx.commit().await?;
             }
             crate::db::DatabasePool::Sqlite(sqlite_pool) => {
@@ -1701,7 +1712,7 @@ impl Run {
                 .bind(env_id)
                 .execute(&mut *tx)
                 .await?;
-                sqlx::query(
+                let inserted = sqlx::query(
                     "INSERT OR IGNORE INTO run (run_id, env_id, stream_id, build_id, run_type_id, origin_run_id, start_time, status_id, by_user_id, access_id) \
                      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                 )
@@ -1716,7 +1727,16 @@ impl Run {
                 .bind(by_user_id)
                 .bind(access_id)
                 .execute(&mut *tx)
-                .await?;
+                .await?
+                .rows_affected();
+                if inserted > 0 {
+                    sqlx::query(
+                        "UPDATE stream SET total_runs = total_runs + 1, last_activity_at = datetime('now') WHERE stream_id = ?",
+                    )
+                    .bind(stream_id)
+                    .execute(&mut *tx)
+                    .await?;
+                }
                 tx.commit().await?;
             }
         }
@@ -2237,10 +2257,6 @@ impl Run {
             (RunStatus::Failed, Some(now))
         };
 
-        let sql = "INSERT INTO run (run_id, env_id, stream_id, build_id, run_type_id, origin_run_id, event_id, start_time, stop_time, status_id, by_user_id, retry_attempt, result, event_handler_fn) \
-                   VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14) \
-                   ON CONFLICT (run_id) DO UPDATE SET status_id = excluded.status_id, stop_time = excluded.stop_time, result = excluded.result, next_retry_at = NULL \
-                   WHERE run.status_id = 1 OR (run.status_id = 5 AND run.next_retry_at IS NULL)";
         match db {
             crate::db::DatabasePool::Postgres(pool) => {
                 let mut tx = pool.begin().await?;
@@ -2251,23 +2267,43 @@ impl Run {
                 .bind(run.env_id)
                 .execute(&mut *tx)
                 .await?;
-                sqlx::query(sql)
+                // Use targetless ON CONFLICT DO NOTHING + conditional UPDATE so
+                // PostgreSQL suppresses conflicts across both run_pkey(run_id)
+                // and run_env_ownership_idx(run_id, env_id) under concurrency.
+                let inserted = sqlx::query(
+                    "INSERT INTO run (run_id, env_id, stream_id, build_id, run_type_id, origin_run_id, event_id, start_time, stop_time, status_id, by_user_id, retry_attempt, result, event_handler_fn) \
+                     VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14) \
+                     ON CONFLICT DO NOTHING",
+                )
+                .bind(run.run_id)
+                .bind(run.env_id)
+                .bind(run.stream_id)
+                .bind(run.build_id)
+                .bind(run.run_type_id)
+                .bind(run.origin_run_id)
+                .bind(run.event_id)
+                .bind(now)
+                .bind(stop_time)
+                .bind(status.as_id())
+                .bind(run.by_user_id)
+                .bind(run.retry_attempt)
+                .bind(&result_val)
+                .bind(&run.event_handler_fn)
+                .execute(&mut *tx)
+                .await?
+                .rows_affected();
+                if inserted == 0 {
+                    sqlx::query(
+                        "UPDATE run SET status_id = $2, stop_time = $3, result = $4, next_retry_at = NULL \
+                         WHERE run_id = $1 AND (status_id = 1 OR (status_id = 5 AND next_retry_at IS NULL))",
+                    )
                     .bind(run.run_id)
-                    .bind(run.env_id)
-                    .bind(run.stream_id)
-                    .bind(run.build_id)
-                    .bind(run.run_type_id)
-                    .bind(run.origin_run_id)
-                    .bind(run.event_id)
-                    .bind(now)
-                    .bind(stop_time)
                     .bind(status.as_id())
-                    .bind(run.by_user_id)
-                    .bind(run.retry_attempt)
+                    .bind(stop_time)
                     .bind(&result_val)
-                    .bind(&run.event_handler_fn)
                     .execute(&mut *tx)
                     .await?;
+                }
                 sqlx::query(
                     "UPDATE stream SET \
                         total_runs = (SELECT COUNT(*) FROM run WHERE stream_id = $1), \
@@ -2282,6 +2318,10 @@ impl Run {
                 tx.commit().await?;
             }
             crate::db::DatabasePool::Sqlite(pool) => {
+                let sql = "INSERT INTO run (run_id, env_id, stream_id, build_id, run_type_id, origin_run_id, event_id, start_time, stop_time, status_id, by_user_id, retry_attempt, result, event_handler_fn) \
+                           VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14) \
+                           ON CONFLICT (run_id) DO UPDATE SET status_id = excluded.status_id, stop_time = excluded.stop_time, result = excluded.result, next_retry_at = NULL \
+                           WHERE run.status_id = 1 OR (run.status_id = 5 AND run.next_retry_at IS NULL)";
                 let mut tx = pool.begin().await?;
                 sqlx::query(
                     "INSERT OR IGNORE INTO stream (stream_id, env_id, started_at) VALUES (?, ?, datetime('now'))",
@@ -2335,9 +2375,11 @@ impl Run {
         db: &crate::db::DatabasePool,
         run: &UnstartedRun,
     ) -> Result<(), RunError> {
+        // Omit conflict target so PostgreSQL suppresses conflicts across both
+        // run_pkey(run_id) and run_env_ownership_idx(run_id, env_id).
         let sql = "INSERT INTO run (run_id, env_id, stream_id, build_id, run_type_id, origin_run_id, event_id, start_time, status_id, by_user_id, retry_attempt, event_handler_fn) \
                    VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12) \
-                   ON CONFLICT (run_id) DO NOTHING";
+                   ON CONFLICT DO NOTHING";
         match db {
             crate::db::DatabasePool::Postgres(pool) => {
                 let mut tx = pool.begin().await?;
@@ -2348,7 +2390,7 @@ impl Run {
                 .bind(run.env_id)
                 .execute(&mut *tx)
                 .await?;
-                sqlx::query(sql)
+                let inserted = sqlx::query(sql)
                     .bind(run.run_id)
                     .bind(run.env_id)
                     .bind(run.stream_id)
@@ -2362,7 +2404,16 @@ impl Run {
                     .bind(run.retry_attempt)
                     .bind(&run.event_handler_fn)
                     .execute(&mut *tx)
+                    .await?
+                    .rows_affected();
+                if inserted > 0 {
+                    sqlx::query(
+                        "UPDATE stream SET total_runs = total_runs + 1, last_activity_at = now() WHERE stream_id = $1",
+                    )
+                    .bind(run.stream_id)
+                    .execute(&mut *tx)
                     .await?;
+                }
                 tx.commit().await?;
             }
             crate::db::DatabasePool::Sqlite(pool) => {
@@ -2374,7 +2425,7 @@ impl Run {
                 .bind(run.env_id)
                 .execute(&mut *tx)
                 .await?;
-                sqlx::query(sql)
+                let inserted = sqlx::query(sql)
                     .bind(run.run_id)
                     .bind(run.env_id)
                     .bind(run.stream_id)
@@ -2388,7 +2439,16 @@ impl Run {
                     .bind(run.retry_attempt)
                     .bind(&run.event_handler_fn)
                     .execute(&mut *tx)
+                    .await?
+                    .rows_affected();
+                if inserted > 0 {
+                    sqlx::query(
+                        "UPDATE stream SET total_runs = total_runs + 1, last_activity_at = datetime('now') WHERE stream_id = ?",
+                    )
+                    .bind(run.stream_id)
+                    .execute(&mut *tx)
                     .await?;
+                }
                 tx.commit().await?;
             }
         }

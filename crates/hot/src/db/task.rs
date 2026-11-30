@@ -472,10 +472,12 @@ impl Task {
                 .bind(env_id)
                 .execute(&mut *tx)
                 .await?;
-                sqlx::query(
+                let run_inserted = sqlx::query(
+                    // Omit conflict target so PostgreSQL suppresses conflicts
+                    // across both run_pkey(run_id) and run_env_ownership_idx(run_id, env_id).
                     "INSERT INTO run (run_id, env_id, stream_id, build_id, run_type_id, origin_run_id, start_time, status_id, by_user_id, access_id) \
                      VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10) \
-                     ON CONFLICT (run_id) DO NOTHING",
+                     ON CONFLICT DO NOTHING",
                 )
                 .bind(origin_run_id)
                 .bind(env_id)
@@ -488,7 +490,16 @@ impl Task {
                 .bind(origin_user_id)
                 .bind(origin_access_id)
                 .execute(&mut *tx)
-                .await?;
+                .await?
+                .rows_affected();
+                if run_inserted > 0 {
+                    sqlx::query(
+                        "UPDATE stream SET total_runs = total_runs + 1, last_activity_at = now() WHERE stream_id = $1",
+                    )
+                    .bind(stream_id)
+                    .execute(&mut *tx)
+                    .await?;
+                }
                 sqlx::query(
                     "INSERT INTO task (task_id, env_id, stream_id, build_id, origin_run_id, task_status_id, function_name, args, options, task_type, timeout_ms, by_user_id) \
                      VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)",
@@ -520,7 +531,7 @@ impl Task {
                 .bind(env_id)
                 .execute(&mut *tx)
                 .await?;
-                sqlx::query(
+                let run_inserted = sqlx::query(
                     "INSERT OR IGNORE INTO run (run_id, env_id, stream_id, build_id, run_type_id, origin_run_id, start_time, status_id, by_user_id, access_id) \
                      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                 )
@@ -535,7 +546,16 @@ impl Task {
                 .bind(origin_user_id)
                 .bind(origin_access_id)
                 .execute(&mut *tx)
-                .await?;
+                .await?
+                .rows_affected();
+                if run_inserted > 0 {
+                    sqlx::query(
+                        "UPDATE stream SET total_runs = total_runs + 1, last_activity_at = datetime('now') WHERE stream_id = ?",
+                    )
+                    .bind(stream_id)
+                    .execute(&mut *tx)
+                    .await?;
+                }
                 sqlx::query(
                     "INSERT INTO task (task_id, env_id, stream_id, build_id, origin_run_id, task_status_id, function_name, args, options, task_type, timeout_ms, by_user_id, created_at) \
                      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",

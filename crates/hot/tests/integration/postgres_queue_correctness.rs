@@ -1457,3 +1457,388 @@ async fn postgres_run_listing_narrows_by_project_stream_and_function() {
 
     drop_schema(&db, &schema).await;
 }
+
+#[tokio::test]
+async fn postgres_concurrent_run_inserts_do_not_violate_run_env_ownership_idx() {
+    use hot::db::run::{Run, RunStatus, RunType, UnstartedRun};
+    use std::sync::Arc;
+    use tokio::sync::Barrier;
+
+    let _schema_guard = POSTGRES_SCHEMA_TEST_LOCK.lock().await;
+    let Some((db, schema)) = postgres_db().await else {
+        return;
+    };
+    let data = db::insert_test_data(&db)
+        .await
+        .expect("test data should insert");
+    let DatabasePool::Postgres(pool) = &db else {
+        panic!("this test runs on Postgres");
+    };
+
+    let emitter = Arc::new(DatabaseEngineEventEmitter::new_with_pool(db.clone()));
+    const ROUNDS: usize = 25;
+
+    // Scenario A: ensure_run_exists (x2, e.g. parallel ::hot::box/start),
+    // Task::insert_with_origin_run (::hot::task/start), open_event_run, and
+    // DatabaseWriter::write_run_start racing on the same (run_id, env_id).
+    for _ in 0..ROUNDS {
+        let stream_id = Uuid::now_v7();
+        let event_id = Uuid::now_v7();
+        let run_id = Uuid::now_v7();
+        hot::db::stream::Stream::create_or_get_stream(&db, stream_id, data.env_id)
+            .await
+            .unwrap();
+        hot::db::Event::insert_event(
+            &db,
+            &event_id,
+            &data.env_id,
+            &stream_id,
+            "hot:schedule",
+            &serde_json::json!({}),
+            chrono::Utc::now(),
+            &data.user_id,
+            None,
+        )
+        .await
+        .unwrap();
+
+        let barrier = Arc::new(Barrier::new(5));
+        let mut ctx = ExecutionContext::new(
+            run_id,
+            stream_id,
+            RunType::Schedule.as_id(),
+            Some(data.env_id),
+            Some(data.user_id),
+            Some(data.org_id),
+            Some(data.build_id),
+        )
+        .with_event_handler_fn("::probe/run".to_string());
+        ctx.event_id = Some(event_id);
+        ctx.retry_attempt = 2;
+
+        let unstarted = UnstartedRun {
+            run_id,
+            env_id: data.env_id,
+            stream_id,
+            build_id: data.build_id,
+            run_type_id: RunType::Schedule.as_id(),
+            origin_run_id: None,
+            event_id,
+            by_user_id: data.user_id,
+            retry_attempt: 0,
+            event_handler_fn: "::probe/run".to_string(),
+        };
+
+        let f_ensure_1 = {
+            let db = db.clone();
+            let barrier = Arc::clone(&barrier);
+            async move {
+                barrier.wait().await;
+                Run::ensure_run_exists(
+                    &db,
+                    &run_id,
+                    &data.env_id,
+                    &stream_id,
+                    Some(&data.build_id),
+                    RunType::Schedule.as_id(),
+                    None,
+                    &data.user_id,
+                    None,
+                )
+                .await
+            }
+        };
+        let f_ensure_2 = {
+            let db = db.clone();
+            let barrier = Arc::clone(&barrier);
+            async move {
+                barrier.wait().await;
+                Run::ensure_run_exists(
+                    &db,
+                    &run_id,
+                    &data.env_id,
+                    &stream_id,
+                    Some(&data.build_id),
+                    RunType::Schedule.as_id(),
+                    None,
+                    &data.user_id,
+                    None,
+                )
+                .await
+            }
+        };
+        let f_task = {
+            let db = db.clone();
+            let barrier = Arc::clone(&barrier);
+            async move {
+                barrier.wait().await;
+                Task::insert_with_origin_run(
+                    &db,
+                    &Uuid::now_v7(),
+                    &data.env_id,
+                    &stream_id,
+                    &data.build_id,
+                    &run_id,
+                    RunType::Schedule.as_id(),
+                    None,
+                    &data.user_id,
+                    None,
+                    "::probe/task",
+                    None,
+                    None,
+                    "container",
+                    30_000,
+                    Some(&data.user_id),
+                )
+                .await
+            }
+        };
+        let f_open = {
+            let db = db.clone();
+            let barrier = Arc::clone(&barrier);
+            async move {
+                barrier.wait().await;
+                Run::open_event_run(&db, &unstarted).await
+            }
+        };
+        let f_writer = {
+            let emitter = Arc::clone(&emitter);
+            let barrier = Arc::clone(&barrier);
+            async move {
+                barrier.wait().await;
+                emitter.emit(EngineEvent::run_start(&ctx));
+                emitter.flush_run(run_id).await
+            }
+        };
+
+        let (r1, r2, r3, r4, r5) = tokio::join!(f_ensure_1, f_ensure_2, f_task, f_open, f_writer);
+        r1.expect("first ensure_run_exists should not conflict on run_env_ownership_idx");
+        r2.expect("second ensure_run_exists should not conflict on run_env_ownership_idx");
+        r3.expect("insert_with_origin_run should not conflict on run_env_ownership_idx");
+        r4.expect("open_event_run should not conflict on run_env_ownership_idx");
+        r5.expect("write_run_start should not conflict on run_env_ownership_idx");
+
+        let total_runs: i32 =
+            sqlx::query_scalar("SELECT total_runs FROM stream WHERE stream_id = $1")
+                .bind(stream_id)
+                .fetch_one(pool)
+                .await
+                .unwrap();
+        assert_eq!(total_runs, 1, "stream.total_runs should count the run once");
+
+        let run = Run::get_run(&db, &run_id).await.unwrap();
+        assert_eq!(run.event_id, Some(event_id));
+        assert_eq!(run.event_handler_fn.as_deref(), Some("::probe/run"));
+        assert_eq!(run.retry_attempt, 2);
+
+        let handled: bool = sqlx::query_scalar("SELECT handled FROM event WHERE event_id = $1")
+            .bind(event_id)
+            .fetch_one(pool)
+            .await
+            .unwrap();
+        assert!(handled);
+    }
+
+    // Scenario B: coalesced write_run_start_stop racing ensure_run_exists (x2).
+    for _ in 0..ROUNDS {
+        let stream_id = Uuid::now_v7();
+        let event_id = Uuid::now_v7();
+        let run_id = Uuid::now_v7();
+        hot::db::stream::Stream::create_or_get_stream(&db, stream_id, data.env_id)
+            .await
+            .unwrap();
+        hot::db::Event::insert_event(
+            &db,
+            &event_id,
+            &data.env_id,
+            &stream_id,
+            "hot:schedule",
+            &serde_json::json!({}),
+            chrono::Utc::now(),
+            &data.user_id,
+            None,
+        )
+        .await
+        .unwrap();
+
+        let barrier = Arc::new(Barrier::new(3));
+        let mut ctx = ExecutionContext::new(
+            run_id,
+            stream_id,
+            RunType::Schedule.as_id(),
+            Some(data.env_id),
+            Some(data.user_id),
+            Some(data.org_id),
+            Some(data.build_id),
+        )
+        .with_event_handler_fn("::probe/fast".to_string());
+        ctx.event_id = Some(event_id);
+        ctx.retry_attempt = 1;
+
+        let f_ensure_1 = {
+            let db = db.clone();
+            let barrier = Arc::clone(&barrier);
+            async move {
+                barrier.wait().await;
+                Run::ensure_run_exists(
+                    &db,
+                    &run_id,
+                    &data.env_id,
+                    &stream_id,
+                    Some(&data.build_id),
+                    RunType::Schedule.as_id(),
+                    None,
+                    &data.user_id,
+                    None,
+                )
+                .await
+            }
+        };
+        let f_ensure_2 = {
+            let db = db.clone();
+            let barrier = Arc::clone(&barrier);
+            async move {
+                barrier.wait().await;
+                Run::ensure_run_exists(
+                    &db,
+                    &run_id,
+                    &data.env_id,
+                    &stream_id,
+                    Some(&data.build_id),
+                    RunType::Schedule.as_id(),
+                    None,
+                    &data.user_id,
+                    None,
+                )
+                .await
+            }
+        };
+        let f_start_stop = {
+            let emitter = Arc::clone(&emitter);
+            let barrier = Arc::clone(&barrier);
+            async move {
+                barrier.wait().await;
+                emitter.emit(EngineEvent::run_start(&ctx));
+                emitter.emit(EngineEvent::run_stop(&ctx, hot::val::Val::from("done")));
+                emitter.flush_run(run_id).await
+            }
+        };
+
+        let (r1, r2, r3) = tokio::join!(f_ensure_1, f_ensure_2, f_start_stop);
+        r1.expect("ensure_run_exists 1 should succeed");
+        r2.expect("ensure_run_exists 2 should succeed");
+        r3.expect("coalesced write_run_start_stop should succeed");
+
+        let total_runs: i32 =
+            sqlx::query_scalar("SELECT total_runs FROM stream WHERE stream_id = $1")
+                .bind(stream_id)
+                .fetch_one(pool)
+                .await
+                .unwrap();
+        assert_eq!(total_runs, 1);
+
+        let run = Run::get_run(&db, &run_id).await.unwrap();
+        assert_eq!(run.status_id, RunStatus::Succeeded.as_id());
+        assert_eq!(run.event_id, Some(event_id));
+        assert_eq!(run.event_handler_fn.as_deref(), Some("::probe/fast"));
+        assert_eq!(run.retry_attempt, 1);
+        assert!(run.stop_time.is_some());
+    }
+
+    // Scenario C: record_unstarted_run (x2) racing open_event_run (x2).
+    for _ in 0..ROUNDS {
+        let stream_id = Uuid::now_v7();
+        let event_id = Uuid::now_v7();
+        let run_id = Uuid::now_v7();
+        hot::db::stream::Stream::create_or_get_stream(&db, stream_id, data.env_id)
+            .await
+            .unwrap();
+        hot::db::Event::insert_event(
+            &db,
+            &event_id,
+            &data.env_id,
+            &stream_id,
+            "demo:event",
+            &serde_json::json!({}),
+            chrono::Utc::now(),
+            &data.user_id,
+            None,
+        )
+        .await
+        .unwrap();
+
+        let row = UnstartedRun {
+            run_id,
+            env_id: data.env_id,
+            stream_id,
+            build_id: data.build_id,
+            run_type_id: RunType::Event.as_id(),
+            origin_run_id: None,
+            event_id,
+            by_user_id: data.user_id,
+            retry_attempt: 0,
+            event_handler_fn: "::demo/on-event".to_string(),
+        };
+
+        let barrier = Arc::new(Barrier::new(4));
+        let f_open_1 = {
+            let db = db.clone();
+            let row = row.clone();
+            let barrier = Arc::clone(&barrier);
+            async move {
+                barrier.wait().await;
+                Run::open_event_run(&db, &row).await
+            }
+        };
+        let f_open_2 = {
+            let db = db.clone();
+            let row = row.clone();
+            let barrier = Arc::clone(&barrier);
+            async move {
+                barrier.wait().await;
+                Run::open_event_run(&db, &row).await
+            }
+        };
+        let f_fail_1 = {
+            let db = db.clone();
+            let row = row.clone();
+            let barrier = Arc::clone(&barrier);
+            async move {
+                barrier.wait().await;
+                Run::record_unstarted_run(&db, &row, "boom", false).await
+            }
+        };
+        let f_fail_2 = {
+            let db = db.clone();
+            let row = row.clone();
+            let barrier = Arc::clone(&barrier);
+            async move {
+                barrier.wait().await;
+                Run::record_unstarted_run(&db, &row, "boom", false).await
+            }
+        };
+
+        let (r1, r2, r3, r4) = tokio::join!(f_open_1, f_open_2, f_fail_1, f_fail_2);
+        r1.expect("open_event_run 1 should succeed");
+        r2.expect("open_event_run 2 should succeed");
+        r3.expect("record_unstarted_run 1 should succeed");
+        r4.expect("record_unstarted_run 2 should succeed");
+
+        let total_runs: i32 =
+            sqlx::query_scalar("SELECT total_runs FROM stream WHERE stream_id = $1")
+                .bind(stream_id)
+                .fetch_one(pool)
+                .await
+                .unwrap();
+        assert_eq!(total_runs, 1);
+
+        let run = Run::get_run(&db, &run_id).await.unwrap();
+        assert_eq!(run.status_id, RunStatus::Failed.as_id());
+    }
+
+    emitter
+        .shutdown()
+        .await
+        .expect("emitter shutdown should succeed");
+    drop_schema(&db, &schema).await;
+}
