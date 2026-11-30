@@ -27,6 +27,7 @@ targets = [
 # Vulnerability, unsound and notice advisories fail the check, as do
 # unmaintained crates and yanked versions in Cargo.lock. Every ignore below
 # names the advisory, the crates that pull it in, and why it can stay.
+unmaintained = "all"
 yanked = "deny"
 ignore = [
     { id = "RUSTSEC-2026-0374", reason = "basic-toml is unmaintained. Only askama_derive uses it, at compile time, to read askama.toml; no askama release has replaced it yet." },
