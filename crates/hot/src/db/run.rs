@@ -2451,8 +2451,19 @@ impl Run {
                 .execute(&mut *tx)
                 .await?
                 .rows_affected();
-                if inserted == 0 {
+                if inserted > 0 {
+                    // Count the run only when this call created its row, matching
+                    // open_event_run and DatabaseWriter: recomputing COUNT(*)
+                    // here races a concurrent open_event_run whose post-commit
+                    // count_placeholder_run has not run yet.
                     sqlx::query(
+                        "UPDATE stream SET total_runs = total_runs + 1, last_activity_at = now() WHERE stream_id = $1",
+                    )
+                    .bind(run.stream_id)
+                    .execute(&mut *tx)
+                    .await?;
+                } else {
+                    let updated = sqlx::query(
                         "UPDATE run SET status_id = $2, stop_time = $3, result = $4, next_retry_at = NULL \
                          WHERE run_id = $1 AND (status_id = 1 OR (status_id = 5 AND next_retry_at IS NULL))",
                     )
@@ -2461,26 +2472,23 @@ impl Run {
                     .bind(stop_time)
                     .bind(&result_val)
                     .execute(&mut *tx)
-                    .await?;
+                    .await?
+                    .rows_affected();
+                    if updated > 0 {
+                        sqlx::query(
+                            "UPDATE stream SET \
+                                total_duration_ms = (SELECT COALESCE(SUM(EXTRACT(EPOCH FROM (stop_time - start_time)) * 1000), 0) FROM run WHERE stream_id = $1 AND stop_time IS NOT NULL), \
+                                last_activity_at = now() \
+                             WHERE stream_id = $1",
+                        )
+                        .bind(run.stream_id)
+                        .execute(&mut *tx)
+                        .await?;
+                    }
                 }
-                sqlx::query(
-                    "UPDATE stream SET \
-                        total_runs = (SELECT COUNT(*) FROM run WHERE stream_id = $1), \
-                        total_events = (SELECT COUNT(*) FROM event WHERE stream_id = $1), \
-                        total_duration_ms = (SELECT COALESCE(SUM(EXTRACT(EPOCH FROM (stop_time - start_time)) * 1000), 0) FROM run WHERE stream_id = $1 AND stop_time IS NOT NULL), \
-                        last_activity_at = now() \
-                     WHERE stream_id = $1",
-                )
-                .bind(run.stream_id)
-                .execute(&mut *tx)
-                .await?;
                 tx.commit().await?;
             }
             crate::db::DatabasePool::Sqlite(pool) => {
-                let sql = "INSERT INTO run (run_id, env_id, stream_id, build_id, run_type_id, origin_run_id, event_id, start_time, stop_time, status_id, by_user_id, retry_attempt, result, event_handler_fn) \
-                           VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14) \
-                           ON CONFLICT (run_id) DO UPDATE SET status_id = excluded.status_id, stop_time = excluded.stop_time, result = excluded.result, next_retry_at = NULL \
-                           WHERE run.status_id = 1 OR (run.status_id = 5 AND run.next_retry_at IS NULL)";
                 let mut tx = pool.begin().await?;
                 sqlx::query(
                     "INSERT OR IGNORE INTO stream (stream_id, env_id, started_at) VALUES (?, ?, datetime('now'))",
@@ -2489,37 +2497,60 @@ impl Run {
                 .bind(run.env_id)
                 .execute(&mut *tx)
                 .await?;
-                sqlx::query(sql)
-                    .bind(run.run_id)
-                    .bind(run.env_id)
+                let inserted = sqlx::query(
+                    "INSERT INTO run (run_id, env_id, stream_id, build_id, run_type_id, origin_run_id, event_id, start_time, stop_time, status_id, by_user_id, retry_attempt, result, event_handler_fn) \
+                     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) \
+                     ON CONFLICT DO NOTHING",
+                )
+                .bind(run.run_id)
+                .bind(run.env_id)
+                .bind(run.stream_id)
+                .bind(run.build_id)
+                .bind(run.run_type_id)
+                .bind(run.origin_run_id)
+                .bind(run.event_id)
+                .bind(now)
+                .bind(stop_time)
+                .bind(status.as_id())
+                .bind(run.by_user_id)
+                .bind(run.retry_attempt)
+                .bind(result_val.to_string())
+                .bind(&run.event_handler_fn)
+                .execute(&mut *tx)
+                .await?
+                .rows_affected();
+                if inserted > 0 {
+                    sqlx::query(
+                        "UPDATE stream SET total_runs = total_runs + 1, last_activity_at = datetime('now') WHERE stream_id = ?",
+                    )
                     .bind(run.stream_id)
-                    .bind(run.build_id)
-                    .bind(run.run_type_id)
-                    .bind(run.origin_run_id)
-                    .bind(run.event_id)
-                    .bind(now)
-                    .bind(stop_time)
-                    .bind(status.as_id())
-                    .bind(run.by_user_id)
-                    .bind(run.retry_attempt)
-                    .bind(result_val.to_string())
-                    .bind(&run.event_handler_fn)
                     .execute(&mut *tx)
                     .await?;
-                sqlx::query(
-                    "UPDATE stream SET \
-                        total_runs = (SELECT COUNT(*) FROM run WHERE stream_id = ?), \
-                        total_events = (SELECT COUNT(*) FROM event WHERE stream_id = ?), \
-                        total_duration_ms = (SELECT CAST(ROUND(COALESCE(SUM((julianday(stop_time) - julianday(start_time)) * 86400000), 0)) AS INTEGER) FROM run WHERE stream_id = ? AND stop_time IS NOT NULL), \
-                        last_activity_at = datetime('now') \
-                     WHERE stream_id = ?",
-                )
-                .bind(run.stream_id)
-                .bind(run.stream_id)
-                .bind(run.stream_id)
-                .bind(run.stream_id)
-                .execute(&mut *tx)
-                .await?;
+                } else {
+                    let updated = sqlx::query(
+                        "UPDATE run SET status_id = ?, stop_time = ?, result = ?, next_retry_at = NULL \
+                         WHERE run_id = ? AND (status_id = 1 OR (status_id = 5 AND next_retry_at IS NULL))",
+                    )
+                    .bind(status.as_id())
+                    .bind(stop_time)
+                    .bind(result_val.to_string())
+                    .bind(run.run_id)
+                    .execute(&mut *tx)
+                    .await?
+                    .rows_affected();
+                    if updated > 0 {
+                        sqlx::query(
+                            "UPDATE stream SET \
+                                total_duration_ms = (SELECT CAST(ROUND(COALESCE(SUM((julianday(stop_time) - julianday(start_time)) * 86400000), 0)) AS INTEGER) FROM run WHERE stream_id = ? AND stop_time IS NOT NULL), \
+                                last_activity_at = datetime('now') \
+                             WHERE stream_id = ?",
+                        )
+                        .bind(run.stream_id)
+                        .bind(run.stream_id)
+                        .execute(&mut *tx)
+                        .await?;
+                    }
+                }
                 tx.commit().await?;
             }
         }
@@ -4446,6 +4477,100 @@ mod tests {
         assert_eq!(ran, Ok(true));
         let ran: Result<bool, &str> = memo.ensure_with(third, || async { Ok(()) }).await;
         assert_eq!(ran, Ok(false));
+    }
+
+    #[tokio::test]
+    async fn record_unstarted_run_does_not_double_count_uncounted_placeholder() {
+        let db = crate::db::test_db().await;
+        let data = crate::db::insert_test_data(&db).await.unwrap();
+        let crate::db::DatabasePool::Sqlite(pool) = &db else {
+            unreachable!()
+        };
+        let stream_id = Uuid::now_v7();
+        let event_id = Uuid::now_v7();
+        crate::db::stream::Stream::create_or_get_stream(&db, stream_id, data.env_id)
+            .await
+            .unwrap();
+        crate::db::Event::insert_event(
+            &db,
+            &event_id,
+            &data.env_id,
+            &stream_id,
+            "demo:event",
+            &serde_json::json!({}),
+            Utc::now(),
+            &data.user_id,
+            None,
+        )
+        .await
+        .unwrap();
+
+        // Simulate open_event_run committing the run row before its post-commit
+        // count_placeholder_run runs, with record_unstarted_run landing in between.
+        let run_id = Uuid::now_v7();
+        let inserted = Run::insert_placeholder_run(
+            &db,
+            &run_id,
+            &data.env_id,
+            &stream_id,
+            Some(&data.build_id),
+            RunType::Event.as_id(),
+            None,
+            &data.user_id,
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(inserted, 1);
+
+        let unstarted = UnstartedRun {
+            run_id,
+            env_id: data.env_id,
+            stream_id,
+            build_id: data.build_id,
+            run_type_id: RunType::Event.as_id(),
+            origin_run_id: None,
+            event_id,
+            by_user_id: data.user_id,
+            retry_attempt: 0,
+            event_handler_fn: "::demo/on-event".to_string(),
+        };
+        Run::record_unstarted_run(&db, &unstarted, "boom", false)
+            .await
+            .unwrap();
+        Run::count_placeholder_run(&db, &run_id, &stream_id, inserted).await;
+
+        let total_runs: i32 =
+            sqlx::query_scalar("SELECT total_runs FROM stream WHERE stream_id = ?")
+                .bind(stream_id)
+                .fetch_one(pool)
+                .await
+                .unwrap();
+        assert_eq!(total_runs, 1);
+        assert_eq!(
+            Run::get_run(&db, &run_id).await.unwrap().status_id,
+            RunStatus::Failed.as_id()
+        );
+
+        // When record_unstarted_run creates a new row itself, it counts it once
+        // and a repeated call does not count it again.
+        let second = UnstartedRun {
+            run_id: Uuid::now_v7(),
+            ..unstarted
+        };
+        Run::record_unstarted_run(&db, &second, "boom", true)
+            .await
+            .unwrap();
+        Run::record_unstarted_run(&db, &second, "still broken", false)
+            .await
+            .unwrap();
+        let total_runs: i32 =
+            sqlx::query_scalar("SELECT total_runs FROM stream WHERE stream_id = ?")
+                .bind(stream_id)
+                .fetch_one(pool)
+                .await
+                .unwrap();
+        assert_eq!(total_runs, 2);
     }
 
     #[tokio::test]
