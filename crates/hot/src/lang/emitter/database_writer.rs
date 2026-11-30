@@ -1853,15 +1853,12 @@ WHERE hot.call.run_id = EXCLUDED.run_id
             ctx.user_id
         );
 
-        // Retry logic for foreign key violations on origin_run_id
-        // This handles race conditions where the parent run's run:start hasn't been written yet
-        const MAX_RETRIES: u32 = 5;
-        const RETRY_DELAY_MS: u64 = 50;
-
+        // Retries while the parent run's own run:start has not been written
+        // yet (see ORIGIN_WAIT_ATTEMPTS).
         let mut last_error: Option<sqlx::Error> = None;
         let stream_env_id = ctx.env_id.unwrap_or_default();
 
-        for attempt in 0..MAX_RETRIES {
+        for attempt in 0..ORIGIN_WAIT_ATTEMPTS {
             // Batch stream creation, run insert, stream metrics update, and
             // event handled marking into a single scoped transaction.
             let result: Result<u64, sqlx::Error> = match pool {
@@ -2018,15 +2015,15 @@ WHERE hot.call.run_id = EXCLUDED.run_id
                     let is_origin_fk_error =
                         ctx.origin_run_id.is_some() && is_unwritten_origin_error(&e);
 
-                    if is_origin_fk_error && attempt < MAX_RETRIES - 1 {
+                    if is_origin_fk_error && attempt < ORIGIN_WAIT_ATTEMPTS - 1 {
                         tracing::debug!(
-                            "DatabaseWriter: FK violation for origin_run_id={:?}, retrying in {}ms (attempt {}/{})",
+                            "DatabaseWriter: origin run {:?} not written yet, retrying in {}ms (attempt {}/{})",
                             ctx.origin_run_id,
-                            RETRY_DELAY_MS,
+                            ORIGIN_WAIT_DELAY.as_millis(),
                             attempt + 1,
-                            MAX_RETRIES
+                            ORIGIN_WAIT_ATTEMPTS
                         );
-                        tokio::time::sleep(std::time::Duration::from_millis(RETRY_DELAY_MS)).await;
+                        tokio::time::sleep(ORIGIN_WAIT_DELAY).await;
                         last_error = Some(e);
                     } else {
                         // Not a retryable error or max retries reached
@@ -2188,7 +2185,40 @@ WHERE hot.call.run_id = EXCLUDED.run_id
         Ok(())
     }
 
+    /// Write a run's start and stop together, waiting for its origin run's
+    /// own run:start as write_run_start does: a short child run can finish
+    /// before its parent's start is written by another writer.
     async fn write_run_start_stop(
+        pool: &DatabasePool,
+        ctx: &ExecutionContext,
+        start_time: chrono::DateTime<chrono::Utc>,
+        stop_time: chrono::DateTime<chrono::Utc>,
+        result: &Val,
+    ) -> Result<(), sqlx::Error> {
+        let mut attempt = 1;
+        loop {
+            match Self::write_run_start_stop_once(pool, ctx, start_time, stop_time, result).await {
+                Err(e)
+                    if attempt < ORIGIN_WAIT_ATTEMPTS
+                        && ctx.origin_run_id.is_some()
+                        && is_unwritten_origin_error(&e) =>
+                {
+                    tracing::debug!(
+                        "DatabaseWriter: origin run {:?} not written yet for run:start+stop, retrying in {}ms (attempt {}/{})",
+                        ctx.origin_run_id,
+                        ORIGIN_WAIT_DELAY.as_millis(),
+                        attempt,
+                        ORIGIN_WAIT_ATTEMPTS
+                    );
+                    attempt += 1;
+                    tokio::time::sleep(ORIGIN_WAIT_DELAY).await;
+                }
+                outcome => return outcome,
+            }
+        }
+    }
+
+    async fn write_run_start_stop_once(
         pool: &DatabasePool,
         ctx: &ExecutionContext,
         start_time: chrono::DateTime<chrono::Utc>,
@@ -3786,6 +3816,70 @@ mod tests {
         assert!(!is_unwritten_origin_error(&error(
             "error returned from database: Build ownership mismatch"
         )));
+    }
+
+    #[tokio::test]
+    async fn coalesced_start_stop_waits_for_its_origin_run() {
+        let db = crate::db::test_db().await;
+        let data = crate::db::insert_test_data(&db).await.unwrap();
+        let DatabasePool::Sqlite(pool) = &db else {
+            unreachable!()
+        };
+        let stream_id = Uuid::now_v7();
+        crate::db::stream::Stream::create_or_get_stream(&db, stream_id, data.env_id)
+            .await
+            .unwrap();
+        // test_db disables FK enforcement; the origin FK is the point here.
+        // The pool has a single connection, so the pragma sticks.
+        sqlx::query("PRAGMA foreign_keys = ON")
+            .execute(pool)
+            .await
+            .unwrap();
+
+        let parent = Uuid::now_v7();
+        let child = Uuid::now_v7();
+        let mut ctx =
+            ExecutionContext::minimal(child, stream_id, crate::db::run::RunType::Call.as_id());
+        ctx.env_id = Some(data.env_id);
+        ctx.build_id = Some(data.build_id);
+        ctx.user_id = Some(data.user_id);
+        ctx.origin_run_id = Some(parent);
+
+        // The parent's row lands while the child's write is waiting for it.
+        let parent_write = {
+            let db = db.clone();
+            async move {
+                tokio::time::sleep(ORIGIN_WAIT_DELAY + ORIGIN_WAIT_DELAY / 2).await;
+                crate::db::run::Run::ensure_run_exists(
+                    &db,
+                    &parent,
+                    &data.env_id,
+                    &stream_id,
+                    Some(&data.build_id),
+                    crate::db::run::RunType::Call.as_id(),
+                    None,
+                    &data.user_id,
+                    None,
+                )
+                .await
+            }
+        };
+        let start_time = chrono::Utc::now();
+        let result = Val::from("done");
+        let child_write = DatabaseWriter::write_run_start_stop(
+            &db,
+            &ctx,
+            start_time,
+            start_time + chrono::Duration::milliseconds(5),
+            &result,
+        );
+        let (parent_result, child_result) = tokio::join!(parent_write, child_write);
+        parent_result.unwrap();
+        child_result.unwrap();
+
+        let run = crate::db::run::Run::get_run(&db, &child).await.unwrap();
+        assert_eq!(run.status_id, crate::db::run::RunStatus::Succeeded.as_id());
+        assert_eq!(run.origin_run_id, Some(parent));
     }
 
     #[tokio::test]
