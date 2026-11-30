@@ -3746,6 +3746,48 @@ mod integration_tests {
             .collect()
     }
 
+    /// A capitalized constructor call resolves like any other name, as the
+    /// VM resolves it: a type in the current namespace, an alias or a
+    /// `core: true` type. `::hot::event/Event` is none of those outside its
+    /// namespace, so `Event(...)` there is an error, as it fails at run
+    /// time; the qualified call is fine. A `Source -> Target` arrow doesn't
+    /// make `Target` resolvable elsewhere: the VM keys arrows by qualified
+    /// names only.
+    #[test]
+    fn test_unqualified_ctor_of_other_namespace_type_is_unresolved() {
+        let source = r#"
+            ::acme::support ns
+            Ticket type { id: Str }
+            Ev ::hot::event/Event
+            Code type { code: Int }
+            Int -> Code fn (n: Int): Code { {code: n} }
+
+            bare fn (): Any { Event("ticket:created", {id: "t1"}) }
+            unknown fn (): Any { NoSuchType({a: 1}) }
+            qualified fn (): Any { ::hot::event/Event("ticket:created", {id: "t1"}) }
+            aliased fn (): Any { Ev("ticket:created", {id: "t1"}) }
+            local fn (): Ticket { Ticket({id: "t1"}) }
+            core fn (): Str { Str(1) }
+            variant fn (): Any { Result.Ok(1) }
+
+            ::acme::other ns
+            via-impl fn (): Any { Code(1) }
+        "#;
+        let errors = compile_and_get_type_errors(source);
+        let mut names = unresolved_names(&errors);
+        names.sort();
+        assert_eq!(
+            names,
+            vec![
+                "Code".to_string(),
+                "Event".to_string(),
+                "NoSuchType".to_string()
+            ],
+            "Got: {:?}",
+            errors
+        );
+    }
+
     /// An unresolved name is reported wherever it's written, not only as
     /// a bare argument: inside Vec and Map literals, templates, cond and
     /// match arms, spreads and `do(...)`. 3.0.0 didn't check these, and a
