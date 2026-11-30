@@ -319,6 +319,50 @@ pub struct Run {
     pub agent_type: Option<String>,
 }
 
+/// Remembers that a run's row is in the database, so callers within one run
+/// insert it once. Shared by a run's VM and its parallel worker VMs.
+///
+/// It holds one run at a time: a VM reused for another run gets a fresh cell
+/// because the run id no longer matches. Concurrent callers wait on the first
+/// insert instead of racing it, and a failed or cancelled insert leaves the
+/// cell empty for the next caller to retry.
+#[derive(Debug, Default)]
+pub struct RunRowMemo {
+    slot: parking_lot::Mutex<Option<(Uuid, std::sync::Arc<tokio::sync::OnceCell<()>>)>>,
+}
+
+impl RunRowMemo {
+    /// Run `insert`, which writes this run's row, unless the row is already
+    /// known to exist. Callers that arrive while another caller's insert is
+    /// in flight wait for it. Returns whether this caller's `insert` ran.
+    pub async fn ensure_with<E, F, Fut>(&self, run_id: Uuid, insert: F) -> Result<bool, E>
+    where
+        F: FnOnce() -> Fut,
+        Fut: std::future::Future<Output = Result<(), E>>,
+    {
+        let cell = self.cell(run_id);
+        let ran = std::sync::atomic::AtomicBool::new(false);
+        cell.get_or_try_init(|| {
+            ran.store(true, std::sync::atomic::Ordering::Relaxed);
+            insert()
+        })
+        .await?;
+        Ok(ran.load(std::sync::atomic::Ordering::Relaxed))
+    }
+
+    fn cell(&self, run_id: Uuid) -> std::sync::Arc<tokio::sync::OnceCell<()>> {
+        let mut slot = self.slot.lock();
+        match &*slot {
+            Some((id, cell)) if *id == run_id => std::sync::Arc::clone(cell),
+            _ => {
+                let cell = std::sync::Arc::new(tokio::sync::OnceCell::new());
+                *slot = Some((run_id, std::sync::Arc::clone(&cell)));
+                cell
+            }
+        }
+    }
+}
+
 impl Run {
     /// The run a retry of this run's handler will be, on the retry's event and
     /// as its attempt. A run from before runs named their handler retries on
@@ -1644,6 +1688,106 @@ impl Run {
         Ok(())
     }
 
+    /// Ensure a run row exists, at most once per [`RunRowMemo`] and run.
+    ///
+    /// `::hot::box/start`, `::hot::task/start` and file writes all need the
+    /// run row before they insert rows that reference it. Without the memo
+    /// every such call, and every sibling of a wide `parallel` block, opens
+    /// its own transaction and races the others on the same row.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn ensure_run_exists_once(
+        memo: &RunRowMemo,
+        db: &crate::db::DatabasePool,
+        run_id: &Uuid,
+        env_id: &Uuid,
+        stream_id: &Uuid,
+        build_id: Option<&Uuid>,
+        run_type_id: i16,
+        origin_run_id: Option<&Uuid>,
+        by_user_id: &Uuid,
+        access_id: Option<&Uuid>,
+    ) -> Result<(), RunError> {
+        let inserted = std::sync::atomic::AtomicU64::new(0);
+        memo.ensure_with(*run_id, || async {
+            let rows = Self::insert_placeholder_run(
+                db,
+                run_id,
+                env_id,
+                stream_id,
+                build_id,
+                run_type_id,
+                origin_run_id,
+                by_user_id,
+                access_id,
+            )
+            .await?;
+            inserted.store(rows, std::sync::atomic::Ordering::Relaxed);
+            Ok::<(), RunError>(())
+        })
+        .await?;
+        // Counted once the memo is settled, so waiting siblings never wait on
+        // the stream row.
+        Self::count_placeholder_run(
+            db,
+            run_id,
+            stream_id,
+            inserted.load(std::sync::atomic::Ordering::Relaxed),
+        )
+        .await;
+        Ok(())
+    }
+
+    /// Count a run on its stream after a placeholder insert created its row.
+    ///
+    /// The writer counts the runs it inserts itself; whichever insert wins
+    /// counts the run, so it is counted once. This runs after the run row has
+    /// committed, in its own short transaction, so callers such as
+    /// `::hot::box/start` never hold the run row while they wait for the
+    /// stream row, and wait for the stream row at most `lock_timeout`. A
+    /// failure only leaves the counter one short, so it is logged, not
+    /// returned.
+    pub(crate) async fn count_placeholder_run(
+        db: &crate::db::DatabasePool,
+        run_id: &Uuid,
+        stream_id: &Uuid,
+        inserted: u64,
+    ) {
+        if inserted == 0 {
+            return;
+        }
+        let result: Result<(), sqlx::Error> = match db {
+            crate::db::DatabasePool::Postgres(pg_pool) => async {
+                let mut tx = pg_pool.begin().await?;
+                sqlx::query("SET LOCAL lock_timeout = '1s'")
+                    .execute(&mut *tx)
+                    .await?;
+                sqlx::query(
+                    "UPDATE stream SET total_runs = total_runs + 1, last_activity_at = now() WHERE stream_id = $1",
+                )
+                .bind(stream_id)
+                .execute(&mut *tx)
+                .await?;
+                tx.commit().await
+            }
+            .await,
+            crate::db::DatabasePool::Sqlite(sqlite_pool) => sqlx::query(
+                "UPDATE stream SET total_runs = total_runs + 1, last_activity_at = datetime('now') WHERE stream_id = ?",
+            )
+            .bind(stream_id)
+            .execute(sqlite_pool)
+            .await
+            .map(|_| ()),
+        };
+        if let Err(e) = result {
+            tracing::warn!(
+                run_id = %run_id,
+                stream_id = %stream_id,
+                "Placeholder run not counted on its stream: {}",
+                e
+            );
+        }
+    }
+
     /// Ensure a run row exists in the DB, inserting it if absent.
     /// Uses INSERT ... ON CONFLICT DO NOTHING so it's safe to call even if the
     /// emitter's async writer already committed the row.
@@ -1661,9 +1805,39 @@ impl Run {
         by_user_id: &Uuid,
         access_id: Option<&Uuid>,
     ) -> Result<(), RunError> {
+        let inserted = Self::insert_placeholder_run(
+            db,
+            run_id,
+            env_id,
+            stream_id,
+            build_id,
+            run_type_id,
+            origin_run_id,
+            by_user_id,
+            access_id,
+        )
+        .await?;
+        Self::count_placeholder_run(db, run_id, stream_id, inserted).await;
+        Ok(())
+    }
+
+    /// Insert a run's placeholder row if it has none, without counting it on
+    /// its stream. Returns the rows inserted: 0 when the row already existed.
+    #[allow(clippy::too_many_arguments)]
+    async fn insert_placeholder_run(
+        db: &crate::db::DatabasePool,
+        run_id: &Uuid,
+        env_id: &Uuid,
+        stream_id: &Uuid,
+        build_id: Option<&Uuid>,
+        run_type_id: i16,
+        origin_run_id: Option<&Uuid>,
+        by_user_id: &Uuid,
+        access_id: Option<&Uuid>,
+    ) -> Result<u64, RunError> {
         let now = Utc::now();
 
-        match db {
+        let inserted = match db {
             crate::db::DatabasePool::Postgres(pg_pool) => {
                 let mut tx = pg_pool.begin().await?;
                 sqlx::query(
@@ -1673,10 +1847,12 @@ impl Run {
                 .bind(env_id)
                 .execute(&mut *tx)
                 .await?;
-                sqlx::query(
+                let inserted = sqlx::query(
+                    // Omit conflict target so PostgreSQL suppresses conflicts
+                    // across both run_pkey(run_id) and run_env_ownership_idx(run_id, env_id).
                     "INSERT INTO run (run_id, env_id, stream_id, build_id, run_type_id, origin_run_id, start_time, status_id, by_user_id, access_id) \
                      VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10) \
-                     ON CONFLICT (run_id) DO NOTHING",
+                     ON CONFLICT DO NOTHING",
                 )
                 .bind(run_id)
                 .bind(env_id)
@@ -1689,8 +1865,10 @@ impl Run {
                 .bind(by_user_id)
                 .bind(access_id)
                 .execute(&mut *tx)
-                .await?;
+                .await?
+                .rows_affected();
                 tx.commit().await?;
+                inserted
             }
             crate::db::DatabasePool::Sqlite(sqlite_pool) => {
                 let mut tx = sqlite_pool.begin().await?;
@@ -1701,7 +1879,7 @@ impl Run {
                 .bind(env_id)
                 .execute(&mut *tx)
                 .await?;
-                sqlx::query(
+                let inserted = sqlx::query(
                     "INSERT OR IGNORE INTO run (run_id, env_id, stream_id, build_id, run_type_id, origin_run_id, start_time, status_id, by_user_id, access_id) \
                      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                 )
@@ -1716,12 +1894,13 @@ impl Run {
                 .bind(by_user_id)
                 .bind(access_id)
                 .execute(&mut *tx)
-                .await?;
+                .await?
+                .rows_affected();
                 tx.commit().await?;
+                inserted
             }
-        }
-
-        Ok(())
+        };
+        Ok(inserted)
     }
 
     /// Update run stop time and status
@@ -2237,10 +2416,6 @@ impl Run {
             (RunStatus::Failed, Some(now))
         };
 
-        let sql = "INSERT INTO run (run_id, env_id, stream_id, build_id, run_type_id, origin_run_id, event_id, start_time, stop_time, status_id, by_user_id, retry_attempt, result, event_handler_fn) \
-                   VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14) \
-                   ON CONFLICT (run_id) DO UPDATE SET status_id = excluded.status_id, stop_time = excluded.stop_time, result = excluded.result, next_retry_at = NULL \
-                   WHERE run.status_id = 1 OR (run.status_id = 5 AND run.next_retry_at IS NULL)";
         match db {
             crate::db::DatabasePool::Postgres(pool) => {
                 let mut tx = pool.begin().await?;
@@ -2251,23 +2426,43 @@ impl Run {
                 .bind(run.env_id)
                 .execute(&mut *tx)
                 .await?;
-                sqlx::query(sql)
+                // Use targetless ON CONFLICT DO NOTHING + conditional UPDATE so
+                // PostgreSQL suppresses conflicts across both run_pkey(run_id)
+                // and run_env_ownership_idx(run_id, env_id) under concurrency.
+                let inserted = sqlx::query(
+                    "INSERT INTO run (run_id, env_id, stream_id, build_id, run_type_id, origin_run_id, event_id, start_time, stop_time, status_id, by_user_id, retry_attempt, result, event_handler_fn) \
+                     VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14) \
+                     ON CONFLICT DO NOTHING",
+                )
+                .bind(run.run_id)
+                .bind(run.env_id)
+                .bind(run.stream_id)
+                .bind(run.build_id)
+                .bind(run.run_type_id)
+                .bind(run.origin_run_id)
+                .bind(run.event_id)
+                .bind(now)
+                .bind(stop_time)
+                .bind(status.as_id())
+                .bind(run.by_user_id)
+                .bind(run.retry_attempt)
+                .bind(&result_val)
+                .bind(&run.event_handler_fn)
+                .execute(&mut *tx)
+                .await?
+                .rows_affected();
+                if inserted == 0 {
+                    sqlx::query(
+                        "UPDATE run SET status_id = $2, stop_time = $3, result = $4, next_retry_at = NULL \
+                         WHERE run_id = $1 AND (status_id = 1 OR (status_id = 5 AND next_retry_at IS NULL))",
+                    )
                     .bind(run.run_id)
-                    .bind(run.env_id)
-                    .bind(run.stream_id)
-                    .bind(run.build_id)
-                    .bind(run.run_type_id)
-                    .bind(run.origin_run_id)
-                    .bind(run.event_id)
-                    .bind(now)
-                    .bind(stop_time)
                     .bind(status.as_id())
-                    .bind(run.by_user_id)
-                    .bind(run.retry_attempt)
+                    .bind(stop_time)
                     .bind(&result_val)
-                    .bind(&run.event_handler_fn)
                     .execute(&mut *tx)
                     .await?;
+                }
                 sqlx::query(
                     "UPDATE stream SET \
                         total_runs = (SELECT COUNT(*) FROM run WHERE stream_id = $1), \
@@ -2282,6 +2477,10 @@ impl Run {
                 tx.commit().await?;
             }
             crate::db::DatabasePool::Sqlite(pool) => {
+                let sql = "INSERT INTO run (run_id, env_id, stream_id, build_id, run_type_id, origin_run_id, event_id, start_time, stop_time, status_id, by_user_id, retry_attempt, result, event_handler_fn) \
+                           VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14) \
+                           ON CONFLICT (run_id) DO UPDATE SET status_id = excluded.status_id, stop_time = excluded.stop_time, result = excluded.result, next_retry_at = NULL \
+                           WHERE run.status_id = 1 OR (run.status_id = 5 AND run.next_retry_at IS NULL)";
                 let mut tx = pool.begin().await?;
                 sqlx::query(
                     "INSERT OR IGNORE INTO stream (stream_id, env_id, started_at) VALUES (?, ?, datetime('now'))",
@@ -2335,10 +2534,12 @@ impl Run {
         db: &crate::db::DatabasePool,
         run: &UnstartedRun,
     ) -> Result<(), RunError> {
+        // Omit conflict target so PostgreSQL suppresses conflicts across both
+        // run_pkey(run_id) and run_env_ownership_idx(run_id, env_id).
         let sql = "INSERT INTO run (run_id, env_id, stream_id, build_id, run_type_id, origin_run_id, event_id, start_time, status_id, by_user_id, retry_attempt, event_handler_fn) \
                    VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12) \
-                   ON CONFLICT (run_id) DO NOTHING";
-        match db {
+                   ON CONFLICT DO NOTHING";
+        let inserted = match db {
             crate::db::DatabasePool::Postgres(pool) => {
                 let mut tx = pool.begin().await?;
                 sqlx::query(
@@ -2348,7 +2549,7 @@ impl Run {
                 .bind(run.env_id)
                 .execute(&mut *tx)
                 .await?;
-                sqlx::query(sql)
+                let inserted = sqlx::query(sql)
                     .bind(run.run_id)
                     .bind(run.env_id)
                     .bind(run.stream_id)
@@ -2362,8 +2563,10 @@ impl Run {
                     .bind(run.retry_attempt)
                     .bind(&run.event_handler_fn)
                     .execute(&mut *tx)
-                    .await?;
+                    .await?
+                    .rows_affected();
                 tx.commit().await?;
+                inserted
             }
             crate::db::DatabasePool::Sqlite(pool) => {
                 let mut tx = pool.begin().await?;
@@ -2374,7 +2577,7 @@ impl Run {
                 .bind(run.env_id)
                 .execute(&mut *tx)
                 .await?;
-                sqlx::query(sql)
+                let inserted = sqlx::query(sql)
                     .bind(run.run_id)
                     .bind(run.env_id)
                     .bind(run.stream_id)
@@ -2388,10 +2591,13 @@ impl Run {
                     .bind(run.retry_attempt)
                     .bind(&run.event_handler_fn)
                     .execute(&mut *tx)
-                    .await?;
+                    .await?
+                    .rows_affected();
                 tx.commit().await?;
+                inserted
             }
-        }
+        };
+        Self::count_placeholder_run(db, &run.run_id, &run.stream_id, inserted).await;
         Ok(())
     }
 
@@ -4164,6 +4370,83 @@ fn retry_deferral(failed_at: DateTime<Utc>, now: DateTime<Utc>) -> DateTime<Utc>
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn run_row_memo_inserts_a_run_once_and_resets_for_another_run() {
+        let db = crate::db::test_db().await;
+        let data = crate::db::insert_test_data(&db).await.unwrap();
+        let crate::db::DatabasePool::Sqlite(pool) = &db else {
+            unreachable!()
+        };
+        let memo = RunRowMemo::default();
+        let stream_id = Uuid::now_v7();
+        let ensure = |run_id: Uuid| {
+            let (db, memo) = (&db, &memo);
+            async move {
+                Run::ensure_run_exists_once(
+                    memo,
+                    db,
+                    &run_id,
+                    &data.env_id,
+                    &stream_id,
+                    Some(&data.build_id),
+                    RunType::Call.as_id(),
+                    None,
+                    &data.user_id,
+                    None,
+                )
+                .await
+            }
+        };
+
+        let first = Uuid::now_v7();
+        let (a, b, c) = tokio::join!(ensure(first), ensure(first), ensure(first));
+        a.unwrap();
+        b.unwrap();
+        c.unwrap();
+
+        // Deleting the row shows the memo, not the database, answers later
+        // calls: the run is not inserted again.
+        sqlx::query("DELETE FROM run WHERE run_id = ?")
+            .bind(first)
+            .execute(pool)
+            .await
+            .unwrap();
+        ensure(first).await.unwrap();
+        let rows: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM run WHERE run_id = ?")
+            .bind(first)
+            .fetch_one(pool)
+            .await
+            .unwrap();
+        assert_eq!(rows, 0);
+
+        // Another run gets a fresh cell and its own insert.
+        let second = Uuid::now_v7();
+        ensure(second).await.unwrap();
+        let rows: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM run WHERE run_id = ?")
+            .bind(second)
+            .fetch_one(pool)
+            .await
+            .unwrap();
+        assert_eq!(rows, 1);
+        let total_runs: i32 =
+            sqlx::query_scalar("SELECT total_runs FROM stream WHERE stream_id = ?")
+                .bind(stream_id)
+                .fetch_one(pool)
+                .await
+                .unwrap();
+        assert_eq!(total_runs, 2, "each run counted once on its stream");
+
+        // ensure_with reports whether the caller's own insert ran, and a
+        // failed insert leaves the run for the next caller to retry.
+        let third = Uuid::now_v7();
+        let failed: Result<bool, &str> = memo.ensure_with(third, || async { Err("down") }).await;
+        assert_eq!(failed, Err("down"));
+        let ran: Result<bool, &str> = memo.ensure_with(third, || async { Ok(()) }).await;
+        assert_eq!(ran, Ok(true));
+        let ran: Result<bool, &str> = memo.ensure_with(third, || async { Ok(()) }).await;
+        assert_eq!(ran, Ok(false));
+    }
 
     #[tokio::test]
     async fn deferred_retries_leave_the_due_batch() {

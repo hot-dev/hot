@@ -77,6 +77,7 @@ pub(crate) fn get_file_context(vm: &VirtualMachine) -> Result<FileStorageContext
         build_id: exec_ctx.build_id,
         run_type_id: exec_ctx.run_type_id,
         access_id: exec_ctx.access_id,
+        run_row_memo: Some(std::sync::Arc::clone(vm.run_row_memo())),
     });
 
     Ok(FileStorageContext {

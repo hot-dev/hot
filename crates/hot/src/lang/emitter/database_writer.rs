@@ -101,6 +101,22 @@ pub(crate) fn is_transient_db_error(error: &sqlx::Error) -> bool {
     }
 }
 
+/// How many times a write that names an origin run waits for that run's own
+/// run:start to land, and how long between tries.
+const ORIGIN_WAIT_ATTEMPTS: u32 = 5;
+const ORIGIN_WAIT_DELAY: std::time::Duration = std::time::Duration::from_millis(50);
+
+/// Whether a run write failed because its origin run has no row yet, as when
+/// a child's run:start is written before its parent's. PostgreSQL's
+/// `resource_scope_integrity` trigger reports this before the foreign key
+/// can, so both are recognized. Only call it for a write that sets an origin.
+fn is_unwritten_origin_error(error: &sqlx::Error) -> bool {
+    let message = error.to_string();
+    message.contains("Origin run ownership mismatch")
+        || message.contains("origin_run_id_fkey")
+        || message.contains("FOREIGN KEY constraint failed")
+}
+
 /// Run a run lifecycle write, retrying transient database errors within
 /// `RUN_WRITE_RETRY_BUDGET`. Each write is idempotent: inserts ignore an
 /// existing run, and terminal updates only move a run that is still running.
@@ -1837,15 +1853,12 @@ WHERE hot.call.run_id = EXCLUDED.run_id
             ctx.user_id
         );
 
-        // Retry logic for foreign key violations on origin_run_id
-        // This handles race conditions where the parent run's run:start hasn't been written yet
-        const MAX_RETRIES: u32 = 5;
-        const RETRY_DELAY_MS: u64 = 50;
-
+        // Retries while the parent run's own run:start has not been written
+        // yet (see ORIGIN_WAIT_ATTEMPTS).
         let mut last_error: Option<sqlx::Error> = None;
         let stream_env_id = ctx.env_id.unwrap_or_default();
 
-        for attempt in 0..MAX_RETRIES {
+        for attempt in 0..ORIGIN_WAIT_ATTEMPTS {
             // Batch stream creation, run insert, stream metrics update, and
             // event handled marking into a single scoped transaction.
             let result: Result<u64, sqlx::Error> = match pool {
@@ -1859,9 +1872,11 @@ WHERE hot.call.run_id = EXCLUDED.run_id
                     .execute(&mut *tx)
                     .await?;
                     let inserted = sqlx::query(
+                        // Omit conflict target so PostgreSQL suppresses conflicts
+                        // across both run_pkey(run_id) and run_env_ownership_idx(run_id, env_id).
                         "INSERT INTO run (run_id, env_id, stream_id, build_id, run_type_id, origin_run_id, event_id, start_time, status_id, by_user_id, retry_attempt, access_id, agent_type, info, event_handler_fn)
                          VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15)
-                         ON CONFLICT (run_id) DO NOTHING",
+                         ON CONFLICT DO NOTHING",
                     )
                     .bind(ctx.run_id)
                     .bind(ctx.env_id)
@@ -1996,21 +2011,19 @@ WHERE hot.call.run_id = EXCLUDED.run_id
                     break;
                 }
                 Err(e) => {
-                    let error_str = e.to_string();
-                    // Check if this is a foreign key violation on origin_run_id
-                    let is_origin_fk_error = error_str.contains("origin_run_id_fkey")
-                        || (error_str.contains("FOREIGN KEY constraint failed")
-                            && ctx.origin_run_id.is_some());
+                    // The parent's own run:start may not have landed yet.
+                    let is_origin_fk_error =
+                        ctx.origin_run_id.is_some() && is_unwritten_origin_error(&e);
 
-                    if is_origin_fk_error && attempt < MAX_RETRIES - 1 {
+                    if is_origin_fk_error && attempt < ORIGIN_WAIT_ATTEMPTS - 1 {
                         tracing::debug!(
-                            "DatabaseWriter: FK violation for origin_run_id={:?}, retrying in {}ms (attempt {}/{})",
+                            "DatabaseWriter: origin run {:?} not written yet, retrying in {}ms (attempt {}/{})",
                             ctx.origin_run_id,
-                            RETRY_DELAY_MS,
+                            ORIGIN_WAIT_DELAY.as_millis(),
                             attempt + 1,
-                            MAX_RETRIES
+                            ORIGIN_WAIT_ATTEMPTS
                         );
-                        tokio::time::sleep(std::time::Duration::from_millis(RETRY_DELAY_MS)).await;
+                        tokio::time::sleep(ORIGIN_WAIT_DELAY).await;
                         last_error = Some(e);
                     } else {
                         // Not a retryable error or max retries reached
@@ -2033,10 +2046,17 @@ WHERE hot.call.run_id = EXCLUDED.run_id
     /// `Run::ensure_run_exists` (used by `::hot::task/start`, `::hot::box/start`,
     /// and file-metadata writes) inserts placeholder rows before the emitter's
     /// authoritative `run:start` lands. Those placeholders lack `event_id`,
-    /// `origin_run_id`, `agent_type`, and `event_handler_fn`, and carry an
-    /// approximate `start_time`. When the real run:start hits the insert-or-ignore
-    /// conflict, this fills in what the placeholder is missing. COALESCE keeps
-    /// it idempotent for genuine duplicate run:start events.
+    /// `origin_run_id`, `agent_type`, `event_handler_fn`, and `retry_attempt`,
+    /// and carry an approximate `start_time`. When the real run:start hits the
+    /// insert-or-ignore conflict, this fills in what the placeholder is missing.
+    /// COALESCE/LEAST/GREATEST keeps it idempotent for genuine duplicate
+    /// run:start events.
+    ///
+    /// `origin_run_id` is backfilled in a separate, best-effort statement.
+    /// File-metadata placeholders leave it NULL on purpose, and the parent's
+    /// own run:start may still be unflushed, so setting it can fail the
+    /// `origin_run_id` FK. Keeping it apart means that failure cannot discard
+    /// the other columns (`info` timing above all).
     async fn backfill_run_provenance(
         pool: &DatabasePool,
         ctx: &ExecutionContext,
@@ -2047,21 +2067,21 @@ WHERE hot.call.run_id = EXCLUDED.run_id
             DatabasePool::Postgres(pg_pool) => {
                 sqlx::query(
                     "UPDATE hot.run SET
-                         origin_run_id = COALESCE(origin_run_id, $2),
-                         event_id = COALESCE(event_id, $3),
-                         agent_type = COALESCE(agent_type, $4),
-                         start_time = LEAST(start_time, $5),
-                         info = COALESCE(info, '{}'::jsonb) || COALESCE($6, '{}'::jsonb),
-                         event_handler_fn = COALESCE(event_handler_fn, $7)
+                         event_id = COALESCE(event_id, $2),
+                         agent_type = COALESCE(agent_type, $3),
+                         start_time = LEAST(start_time, $4),
+                         info = COALESCE(info, '{}'::jsonb) || COALESCE($5, '{}'::jsonb),
+                         event_handler_fn = COALESCE(event_handler_fn, $6),
+                         retry_attempt = GREATEST(retry_attempt, $7)
                      WHERE run_id = $1",
                 )
                 .bind(ctx.run_id)
-                .bind(ctx.origin_run_id)
                 .bind(ctx.event_id)
                 .bind(&ctx.agent_type)
                 .bind(start_time)
                 .bind(&timing_info)
                 .bind(&ctx.event_handler_fn)
+                .bind(ctx.retry_attempt)
                 .execute(pg_pool)
                 .await?;
             }
@@ -2069,7 +2089,7 @@ WHERE hot.call.run_id = EXCLUDED.run_id
                 let timing_info = timing_info.as_ref().map(serde_json::Value::to_string);
                 sqlx::query(
                     "WITH patch AS (
-                         SELECT key, value, type FROM json_each(COALESCE(?6, '{}'))
+                         SELECT key, value, type FROM json_each(COALESCE(?5, '{}'))
                      ),
                      existing AS (
                          SELECT key, value, type
@@ -2099,32 +2119,106 @@ WHERE hot.call.run_id = EXCLUDED.run_id
                          FROM merged
                      )
                      UPDATE run SET
-                         origin_run_id = COALESCE(origin_run_id, ?2),
-                         event_id = COALESCE(event_id, ?3),
-                         agent_type = COALESCE(agent_type, ?4),
-                         start_time = MIN(start_time, ?5),
+                         event_id = COALESCE(event_id, ?2),
+                         agent_type = COALESCE(agent_type, ?3),
+                         start_time = MIN(start_time, ?4),
                          info = CASE
-                             WHEN ?6 IS NULL THEN info
+                             WHEN ?5 IS NULL THEN info
                              ELSE (SELECT info FROM replacement)
                          END,
-                         event_handler_fn = COALESCE(event_handler_fn, ?7)
+                         event_handler_fn = COALESCE(event_handler_fn, ?6),
+                         retry_attempt = MAX(retry_attempt, ?7)
                      WHERE run_id = ?1",
                 )
                 .bind(ctx.run_id)
-                .bind(ctx.origin_run_id)
                 .bind(ctx.event_id)
                 .bind(&ctx.agent_type)
                 .bind(start_time)
                 .bind(&timing_info)
                 .bind(&ctx.event_handler_fn)
+                .bind(ctx.retry_attempt)
                 .execute(sqlite_pool)
                 .await?;
+            }
+        }
+
+        if let Some(origin_run_id) = ctx.origin_run_id {
+            // Nothing else revisits this row, so wait briefly for the parent's
+            // own run:start, as write_run_start does, before giving up.
+            let mut origin = Ok(());
+            for attempt in 0..ORIGIN_WAIT_ATTEMPTS {
+                if attempt > 0 {
+                    tokio::time::sleep(ORIGIN_WAIT_DELAY).await;
+                }
+                origin = match pool {
+                    DatabasePool::Postgres(pg_pool) => sqlx::query(
+                        "UPDATE hot.run SET origin_run_id = $2 WHERE run_id = $1 AND origin_run_id IS NULL",
+                    )
+                    .bind(ctx.run_id)
+                    .bind(origin_run_id)
+                    .execute(pg_pool)
+                    .await
+                    .map(|_| ()),
+                    DatabasePool::Sqlite(sqlite_pool) => sqlx::query(
+                        "UPDATE run SET origin_run_id = ? WHERE run_id = ? AND origin_run_id IS NULL",
+                    )
+                    .bind(origin_run_id)
+                    .bind(ctx.run_id)
+                    .execute(sqlite_pool)
+                    .await
+                    .map(|_| ()),
+                };
+                match &origin {
+                    Err(e) if is_unwritten_origin_error(e) => continue,
+                    _ => break,
+                }
+            }
+            if let Err(e) = origin {
+                tracing::warn!(
+                    "DatabaseWriter: origin_run_id backfill failed for {} (origin {}): {}",
+                    ctx.run_id,
+                    origin_run_id,
+                    e
+                );
             }
         }
         Ok(())
     }
 
+    /// Write a run's start and stop together, waiting for its origin run's
+    /// own run:start as write_run_start does: a short child run can finish
+    /// before its parent's start is written by another writer.
     async fn write_run_start_stop(
+        pool: &DatabasePool,
+        ctx: &ExecutionContext,
+        start_time: chrono::DateTime<chrono::Utc>,
+        stop_time: chrono::DateTime<chrono::Utc>,
+        result: &Val,
+    ) -> Result<(), sqlx::Error> {
+        let mut attempt = 1;
+        loop {
+            match Self::write_run_start_stop_once(pool, ctx, start_time, stop_time, result).await {
+                Err(e)
+                    if attempt < ORIGIN_WAIT_ATTEMPTS
+                        && ctx.origin_run_id.is_some()
+                        && is_unwritten_origin_error(&e) =>
+                {
+                    tracing::debug!(
+                        "DatabaseWriter: origin run {:?} not written yet for run:start+stop, retrying in {}ms (attempt {}/{})",
+                        ctx.origin_run_id,
+                        ORIGIN_WAIT_DELAY.as_millis(),
+                        attempt,
+                        ORIGIN_WAIT_ATTEMPTS
+                    );
+                    attempt += 1;
+                    tokio::time::sleep(ORIGIN_WAIT_DELAY).await;
+                }
+                outcome => return outcome,
+            }
+        }
+    }
+
+    async fn write_run_start_stop_once(
         pool: &DatabasePool,
         ctx: &ExecutionContext,
         start_time: chrono::DateTime<chrono::Utc>,
@@ -2146,15 +2240,15 @@ WHERE hot.call.run_id = EXCLUDED.run_id
                 .bind(stream_env_id)
                 .execute(&mut *tx)
                 .await?;
+                // Use targetless ON CONFLICT DO NOTHING so PostgreSQL suppresses
+                // conflicts across both run_pkey(run_id) and
+                // run_env_ownership_idx(run_id, env_id). When a placeholder row
+                // already exists, rows_affected == 0 falls through to
+                // backfill_run_provenance + write_run_stop below.
                 let rows_affected = sqlx::query(
                     "INSERT INTO hot.run (run_id, env_id, stream_id, build_id, run_type_id, origin_run_id, event_id, start_time, stop_time, status_id, result, by_user_id, retry_attempt, access_id, agent_type, info, event_handler_fn)
                      VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11::jsonb, $12, $13, $14, $15, $16, $17)
-                     ON CONFLICT (run_id) DO UPDATE
-                     SET stop_time = EXCLUDED.stop_time,
-                         status_id = EXCLUDED.status_id,
-                         result = EXCLUDED.result,
-                         info = COALESCE(hot.run.info, '{}'::jsonb) || COALESCE(EXCLUDED.info, '{}'::jsonb)
-                     WHERE hot.run.status_id = 1",
+                     ON CONFLICT DO NOTHING",
                 )
                 .bind(ctx.run_id)
                 .bind(ctx.env_id)
@@ -3490,6 +3584,7 @@ mod tests {
         let mut context = ExecutionContext::minimal(run_id, stream_id, 4)
             .with_event_handler_fn("::orders/on-created".to_string());
         context.env_id = Some(env_id);
+        context.retry_attempt = 2;
         context.queue_timing = Some(crate::lang::event::QueueExecutionTiming {
             backend: "memory".to_string(),
             enqueued_at: None,
@@ -3534,6 +3629,370 @@ mod tests {
                 .unwrap(),
             "::orders/on-created"
         );
+        assert_eq!(
+            sqlx::query_scalar::<_, i16>("SELECT retry_attempt FROM run WHERE run_id = ?")
+                .bind(run_id)
+                .fetch_one(pool)
+                .await
+                .unwrap(),
+            2
+        );
+    }
+
+    #[tokio::test]
+    async fn placeholder_run_counts_once_and_backfills_through_coalesced_start_stop() {
+        let db = crate::db::test_db().await;
+        let data = crate::db::insert_test_data(&db).await.unwrap();
+        let DatabasePool::Sqlite(pool) = &db else {
+            unreachable!()
+        };
+
+        let stream_id = Uuid::now_v7();
+        let event_id = Uuid::now_v7();
+        let run_id = Uuid::now_v7();
+        crate::db::stream::Stream::create_or_get_stream(&db, stream_id, data.env_id)
+            .await
+            .unwrap();
+        crate::db::Event::insert_event(
+            &db,
+            &event_id,
+            &data.env_id,
+            &stream_id,
+            "probe:tick",
+            &serde_json::json!({}),
+            chrono::Utc::now(),
+            &data.user_id,
+            None,
+        )
+        .await
+        .unwrap();
+
+        // Placeholder inserted first (e.g. ::hot::box/start), then repeated.
+        crate::db::run::Run::ensure_run_exists(
+            &db,
+            &run_id,
+            &data.env_id,
+            &stream_id,
+            Some(&data.build_id),
+            crate::db::run::RunType::Schedule.as_id(),
+            None,
+            &data.user_id,
+            None,
+        )
+        .await
+        .unwrap();
+        crate::db::run::Run::ensure_run_exists(
+            &db,
+            &run_id,
+            &data.env_id,
+            &stream_id,
+            Some(&data.build_id),
+            crate::db::run::RunType::Schedule.as_id(),
+            None,
+            &data.user_id,
+            None,
+        )
+        .await
+        .unwrap();
+
+        let total_runs = |sid: Uuid| async move {
+            sqlx::query_scalar::<_, i32>("SELECT total_runs FROM stream WHERE stream_id = ?")
+                .bind(sid)
+                .fetch_one(pool)
+                .await
+                .unwrap()
+        };
+        assert_eq!(total_runs(stream_id).await, 1);
+
+        let start_time = chrono::Utc::now() - chrono::Duration::milliseconds(25);
+        let stop_time = chrono::Utc::now();
+        let mut ctx =
+            ExecutionContext::minimal(run_id, stream_id, crate::db::run::RunType::Schedule.as_id())
+                .with_event_handler_fn("::probe/check".to_string());
+        ctx.env_id = Some(data.env_id);
+        ctx.build_id = Some(data.build_id);
+        ctx.user_id = Some(data.user_id);
+        ctx.event_id = Some(event_id);
+        ctx.retry_attempt = 1;
+
+        let writer = DatabaseWriter::new(Arc::new(RwLock::new(Some(db.clone()))));
+        writer.write(DatabaseWrite::RunStart {
+            execution_context: ctx.clone(),
+            event_time: start_time,
+        });
+        writer.write(DatabaseWrite::RunStop {
+            run_id,
+            event_time: stop_time,
+            result: Val::from("ok"),
+        });
+        writer.flush_run(run_id).await.unwrap();
+
+        assert_eq!(total_runs(stream_id).await, 1);
+        let run = crate::db::run::Run::get_run(&db, &run_id).await.unwrap();
+        assert_eq!(run.status_id, crate::db::run::RunStatus::Succeeded.as_id());
+        assert_eq!(run.event_id, Some(event_id));
+        assert_eq!(run.event_handler_fn.as_deref(), Some("::probe/check"));
+        assert_eq!(run.retry_attempt, 1);
+        assert!(run.stop_time.is_some());
+
+        // Task::insert_with_origin_run and Run::open_event_run also count once.
+        let task_stream = Uuid::now_v7();
+        let task_run = Uuid::now_v7();
+        crate::db::Task::insert_with_origin_run(
+            &db,
+            &Uuid::now_v7(),
+            &data.env_id,
+            &task_stream,
+            &data.build_id,
+            &task_run,
+            crate::db::run::RunType::Call.as_id(),
+            None,
+            &data.user_id,
+            None,
+            "::demo/work",
+            None,
+            None,
+            "function",
+            5_000,
+            Some(&data.user_id),
+        )
+        .await
+        .unwrap();
+        assert_eq!(total_runs(task_stream).await, 1);
+
+        let opened_stream = Uuid::now_v7();
+        let opened_event = Uuid::now_v7();
+        let opened_run = Uuid::now_v7();
+        crate::db::stream::Stream::create_or_get_stream(&db, opened_stream, data.env_id)
+            .await
+            .unwrap();
+        crate::db::Event::insert_event(
+            &db,
+            &opened_event,
+            &data.env_id,
+            &opened_stream,
+            "demo:event",
+            &serde_json::json!({}),
+            chrono::Utc::now(),
+            &data.user_id,
+            None,
+        )
+        .await
+        .unwrap();
+        let unstarted = crate::db::run::UnstartedRun {
+            run_id: opened_run,
+            env_id: data.env_id,
+            stream_id: opened_stream,
+            build_id: data.build_id,
+            run_type_id: crate::db::run::RunType::Event.as_id(),
+            origin_run_id: None,
+            event_id: opened_event,
+            by_user_id: data.user_id,
+            retry_attempt: 0,
+            event_handler_fn: "::demo/on-event".to_string(),
+        };
+        crate::db::run::Run::open_event_run(&db, &unstarted)
+            .await
+            .unwrap();
+        crate::db::run::Run::open_event_run(&db, &unstarted)
+            .await
+            .unwrap();
+        assert_eq!(total_runs(opened_stream).await, 1);
+    }
+
+    #[test]
+    fn unwritten_origin_errors_include_the_postgres_scope_trigger() {
+        let error = |message: &str| sqlx::Error::Protocol(message.to_string());
+        // PostgreSQL's resource_scope_integrity trigger fires before the FK.
+        assert!(is_unwritten_origin_error(&error(
+            "error returned from database: Origin run ownership mismatch"
+        )));
+        assert!(is_unwritten_origin_error(&error(
+            "insert or update on table \"run\" violates foreign key constraint \"run_origin_run_id_fkey\""
+        )));
+        assert!(is_unwritten_origin_error(&error(
+            "FOREIGN KEY constraint failed"
+        )));
+        assert!(!is_unwritten_origin_error(&error(
+            "error returned from database: Build ownership mismatch"
+        )));
+    }
+
+    #[tokio::test]
+    async fn coalesced_start_stop_waits_for_its_origin_run() {
+        let db = crate::db::test_db().await;
+        let data = crate::db::insert_test_data(&db).await.unwrap();
+        let DatabasePool::Sqlite(pool) = &db else {
+            unreachable!()
+        };
+        let stream_id = Uuid::now_v7();
+        crate::db::stream::Stream::create_or_get_stream(&db, stream_id, data.env_id)
+            .await
+            .unwrap();
+        // test_db disables FK enforcement; the origin FK is the point here.
+        // The pool has a single connection, so the pragma sticks.
+        sqlx::query("PRAGMA foreign_keys = ON")
+            .execute(pool)
+            .await
+            .unwrap();
+
+        let parent = Uuid::now_v7();
+        let child = Uuid::now_v7();
+        let mut ctx =
+            ExecutionContext::minimal(child, stream_id, crate::db::run::RunType::Call.as_id());
+        ctx.env_id = Some(data.env_id);
+        ctx.build_id = Some(data.build_id);
+        ctx.user_id = Some(data.user_id);
+        ctx.origin_run_id = Some(parent);
+
+        // The parent's row lands while the child's write is waiting for it.
+        let parent_write = {
+            let db = db.clone();
+            async move {
+                tokio::time::sleep(ORIGIN_WAIT_DELAY + ORIGIN_WAIT_DELAY / 2).await;
+                crate::db::run::Run::ensure_run_exists(
+                    &db,
+                    &parent,
+                    &data.env_id,
+                    &stream_id,
+                    Some(&data.build_id),
+                    crate::db::run::RunType::Call.as_id(),
+                    None,
+                    &data.user_id,
+                    None,
+                )
+                .await
+            }
+        };
+        let start_time = chrono::Utc::now();
+        let result = Val::from("done");
+        let child_write = DatabaseWriter::write_run_start_stop(
+            &db,
+            &ctx,
+            start_time,
+            start_time + chrono::Duration::milliseconds(5),
+            &result,
+        );
+        let (parent_result, child_result) = tokio::join!(parent_write, child_write);
+        parent_result.unwrap();
+        child_result.unwrap();
+
+        let run = crate::db::run::Run::get_run(&db, &child).await.unwrap();
+        assert_eq!(run.status_id, crate::db::run::RunStatus::Succeeded.as_id());
+        assert_eq!(run.origin_run_id, Some(parent));
+    }
+
+    #[tokio::test]
+    async fn placeholder_backfill_keeps_info_when_origin_parent_is_unflushed() {
+        let db = crate::db::test_db().await;
+        let data = crate::db::insert_test_data(&db).await.unwrap();
+        let DatabasePool::Sqlite(pool) = &db else {
+            unreachable!()
+        };
+
+        let stream_id = Uuid::now_v7();
+        let event_id = Uuid::now_v7();
+        let run_id = Uuid::now_v7();
+        // The parent's run:start has not been written, so no row exists.
+        let unflushed_parent = Uuid::now_v7();
+        crate::db::stream::Stream::create_or_get_stream(&db, stream_id, data.env_id)
+            .await
+            .unwrap();
+        crate::db::Event::insert_event(
+            &db,
+            &event_id,
+            &data.env_id,
+            &stream_id,
+            "probe:tick",
+            &serde_json::json!({}),
+            chrono::Utc::now(),
+            &data.user_id,
+            None,
+        )
+        .await
+        .unwrap();
+
+        // A file-metadata placeholder: no origin_run_id, by design.
+        crate::db::run::Run::ensure_run_exists(
+            &db,
+            &run_id,
+            &data.env_id,
+            &stream_id,
+            Some(&data.build_id),
+            crate::db::run::RunType::Call.as_id(),
+            None,
+            &data.user_id,
+            None,
+        )
+        .await
+        .unwrap();
+
+        // test_db disables FK enforcement; the origin FK is the point here.
+        // The pool has a single connection, so the pragma sticks.
+        sqlx::query("PRAGMA foreign_keys = ON")
+            .execute(pool)
+            .await
+            .unwrap();
+
+        let start_time = chrono::Utc::now() - chrono::Duration::milliseconds(25);
+        let stop_time = chrono::Utc::now();
+        let mut ctx =
+            ExecutionContext::minimal(run_id, stream_id, crate::db::run::RunType::Call.as_id())
+                .with_event_handler_fn("::probe/child".to_string());
+        ctx.env_id = Some(data.env_id);
+        ctx.build_id = Some(data.build_id);
+        ctx.user_id = Some(data.user_id);
+        ctx.event_id = Some(event_id);
+        ctx.origin_run_id = Some(unflushed_parent);
+        ctx.retry_attempt = 1;
+        ctx.trace_calls = false;
+
+        let writer = DatabaseWriter::new(Arc::new(RwLock::new(Some(db.clone()))));
+        writer.write(DatabaseWrite::RunStart {
+            execution_context: ctx.clone(),
+            event_time: start_time,
+        });
+        writer.write(DatabaseWrite::RunStop {
+            run_id,
+            event_time: stop_time,
+            result: Val::from("ok"),
+        });
+        writer.flush_run(run_id).await.unwrap();
+
+        let run = crate::db::run::Run::get_run(&db, &run_id).await.unwrap();
+        assert_eq!(run.status_id, crate::db::run::RunStatus::Succeeded.as_id());
+        assert_eq!(run.event_id, Some(event_id));
+        assert_eq!(run.event_handler_fn.as_deref(), Some("::probe/child"));
+        assert_eq!(run.retry_attempt, 1);
+        // The parent row is missing, so its FK keeps origin unset.
+        assert_eq!(run.origin_run_id, None);
+        let info: Option<String> = sqlx::query_scalar("SELECT info FROM run WHERE run_id = ?")
+            .bind(run_id)
+            .fetch_one(pool)
+            .await
+            .unwrap();
+        let info: serde_json::Value = serde_json::from_str(&info.unwrap()).unwrap();
+        assert_eq!(info["call_tracing"], serde_json::json!(false));
+
+        // Once the parent row lands, a later backfill fills the origin in.
+        crate::db::run::Run::ensure_run_exists(
+            &db,
+            &unflushed_parent,
+            &data.env_id,
+            &stream_id,
+            Some(&data.build_id),
+            crate::db::run::RunType::Call.as_id(),
+            None,
+            &data.user_id,
+            None,
+        )
+        .await
+        .unwrap();
+        DatabaseWriter::backfill_run_provenance(&db, &ctx, start_time)
+            .await
+            .unwrap();
+        let run = crate::db::run::Run::get_run(&db, &run_id).await.unwrap();
+        assert_eq!(run.origin_run_id, Some(unflushed_parent));
     }
 
     #[tokio::test]

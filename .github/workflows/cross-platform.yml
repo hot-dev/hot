@@ -64,9 +64,10 @@ jobs:
           # macos-latest is arm64: exercises the AppleMapJit backend.
           # 3 vCPU / 7 GB; the repo's .cargo/config.toml says jobs = 16,
           # so pass -j explicitly (CLI beats config) to avoid OOM with
-          # memory-hungry crates.
+          # memory-hungry crates. 2 rather than 3: 7 GB is tight for
+          # three concurrent heavy crates.
           - os: macos-latest
-            cargo_jobs: 3
+            cargo_jobs: 2
           # windows-latest is x86_64: exercises Windows cache paths and the
           # System JIT backend. 4 vCPU / 16 GB.
           - os: windows-latest

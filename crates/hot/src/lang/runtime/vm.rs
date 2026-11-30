@@ -290,6 +290,7 @@ pub(crate) struct VmHostContext {
     native_core_shadows: Arc<NativeCoreShadows>,
     sorted_key_indices: Option<Arc<Vec<usize>>>,
     meta_calls_read: Arc<AtomicBool>,
+    run_row_memo: Arc<crate::db::run::RunRowMemo>,
 }
 
 /// Thread-safe cancellation state holder
@@ -1169,6 +1170,9 @@ pub struct VirtualMachine {
     /// Whether this run has read a meta value that still holds a call (see
     /// `note_meta_read`). Shared with worker VMs, which can hand one back.
     meta_calls_read: Arc<AtomicBool>,
+    /// Whether this run's row is known to be in the database. Shared with
+    /// worker VMs so parallel branches insert it once between them.
+    run_row_memo: Arc<crate::db::run::RunRowMemo>,
     /// The name of a binding that was read after its value was taken (see
     /// `note_moved_read`), until the instruction that read it fails.
     moved_read: std::cell::RefCell<Option<String>>,
@@ -1468,6 +1472,7 @@ impl VirtualMachine {
             hof_plan_cache: AHashMap::new(),
             native_core_shadows: std::cell::OnceCell::new(),
             meta_calls_read: Arc::new(AtomicBool::new(false)),
+            run_row_memo: Arc::default(),
             moved_read: std::cell::RefCell::new(None),
             failure_state: Arc::new(VmFailureState {
                 failed: AtomicBool::new(false),
@@ -1646,6 +1651,7 @@ impl VirtualMachine {
             native_core_shadows: self.native_core_shadows(),
             sorted_key_indices: self.sorted_key_indices.as_ref().map(Arc::clone),
             meta_calls_read: Arc::clone(&self.meta_calls_read),
+            run_row_memo: Arc::clone(&self.run_row_memo),
         }
     }
 
@@ -1669,6 +1675,7 @@ impl VirtualMachine {
         self.run_start_time = context.run_start_time;
         self.run_start_instant = context.run_start_instant;
         self.meta_calls_read = Arc::clone(&context.meta_calls_read);
+        self.run_row_memo = Arc::clone(&context.run_row_memo);
         // A worker runs the same program, so it shares what was computed.
         let _ = self
             .native_core_shadows
@@ -2234,6 +2241,11 @@ impl VirtualMachine {
     /// Get the execution context for the VM
     pub fn get_execution_context(&self) -> &Option<crate::lang::event::ExecutionContext> {
         &self.execution_context
+    }
+
+    /// The memo that keeps this run's row from being inserted more than once.
+    pub fn run_row_memo(&self) -> &Arc<crate::db::run::RunRowMemo> {
+        &self.run_row_memo
     }
 
     /// Execute a list of additional instructions on the already-initialized VM (for cached bytecode + eval code)

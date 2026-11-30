@@ -458,11 +458,57 @@ impl Task {
         timeout_ms: i64,
         by_user_id: Option<&Uuid>,
     ) -> Result<(), TaskError> {
+        let run_inserted = Self::insert_task_and_origin_run(
+            db,
+            task_id,
+            env_id,
+            stream_id,
+            build_id,
+            origin_run_id,
+            origin_run_type_id,
+            origin_parent_run_id,
+            origin_user_id,
+            origin_access_id,
+            function_name,
+            args,
+            options,
+            task_type,
+            timeout_ms,
+            by_user_id,
+        )
+        .await?;
+        crate::db::run::Run::count_placeholder_run(db, origin_run_id, stream_id, run_inserted)
+            .await;
+        Ok(())
+    }
+
+    /// [`Task::insert_with_origin_run`] without counting the origin run on its
+    /// stream, for callers that count it themselves outside a deadline.
+    /// Returns the origin run rows inserted: 0 when its row already existed.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn insert_task_and_origin_run(
+        db: &crate::db::DatabasePool,
+        task_id: &Uuid,
+        env_id: &Uuid,
+        stream_id: &Uuid,
+        build_id: &Uuid,
+        origin_run_id: &Uuid,
+        origin_run_type_id: i16,
+        origin_parent_run_id: Option<&Uuid>,
+        origin_user_id: &Uuid,
+        origin_access_id: Option<&Uuid>,
+        function_name: &str,
+        args: Option<&serde_json::Value>,
+        options: Option<&serde_json::Value>,
+        task_type: &str,
+        timeout_ms: i64,
+        by_user_id: Option<&Uuid>,
+    ) -> Result<u64, TaskError> {
         for value in args.into_iter().chain(options) {
             crate::val::check_json_shape(value, "task write").map_err(TaskError::InvalidValue)?;
         }
         let now = Utc::now();
-        match db {
+        let run_inserted = match db {
             crate::db::DatabasePool::Postgres(pg_pool) => {
                 let mut tx = pg_pool.begin().await?;
                 sqlx::query(
@@ -472,10 +518,12 @@ impl Task {
                 .bind(env_id)
                 .execute(&mut *tx)
                 .await?;
-                sqlx::query(
+                let run_inserted = sqlx::query(
+                    // Omit conflict target so PostgreSQL suppresses conflicts
+                    // across both run_pkey(run_id) and run_env_ownership_idx(run_id, env_id).
                     "INSERT INTO run (run_id, env_id, stream_id, build_id, run_type_id, origin_run_id, start_time, status_id, by_user_id, access_id) \
                      VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10) \
-                     ON CONFLICT (run_id) DO NOTHING",
+                     ON CONFLICT DO NOTHING",
                 )
                 .bind(origin_run_id)
                 .bind(env_id)
@@ -488,7 +536,8 @@ impl Task {
                 .bind(origin_user_id)
                 .bind(origin_access_id)
                 .execute(&mut *tx)
-                .await?;
+                .await?
+                .rows_affected();
                 sqlx::query(
                     "INSERT INTO task (task_id, env_id, stream_id, build_id, origin_run_id, task_status_id, function_name, args, options, task_type, timeout_ms, by_user_id) \
                      VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)",
@@ -508,6 +557,7 @@ impl Task {
                 .execute(&mut *tx)
                 .await?;
                 tx.commit().await?;
+                run_inserted
             }
             crate::db::DatabasePool::Sqlite(sqlite_pool) => {
                 let args_str = args.map(|a| serde_json::to_string(a).unwrap_or_default());
@@ -520,7 +570,7 @@ impl Task {
                 .bind(env_id)
                 .execute(&mut *tx)
                 .await?;
-                sqlx::query(
+                let run_inserted = sqlx::query(
                     "INSERT OR IGNORE INTO run (run_id, env_id, stream_id, build_id, run_type_id, origin_run_id, start_time, status_id, by_user_id, access_id) \
                      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                 )
@@ -535,7 +585,8 @@ impl Task {
                 .bind(origin_user_id)
                 .bind(origin_access_id)
                 .execute(&mut *tx)
-                .await?;
+                .await?
+                .rows_affected();
                 sqlx::query(
                     "INSERT INTO task (task_id, env_id, stream_id, build_id, origin_run_id, task_status_id, function_name, args, options, task_type, timeout_ms, by_user_id, created_at) \
                      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
@@ -556,9 +607,10 @@ impl Task {
                 .execute(&mut *tx)
                 .await?;
                 tx.commit().await?;
+                run_inserted
             }
-        }
-        Ok(())
+        };
+        Ok(run_inserted)
     }
 
     /// Lightweight check for whether a task row is in a terminal state, without

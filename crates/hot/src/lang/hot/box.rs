@@ -258,6 +258,7 @@ pub fn start(vm: &mut crate::lang::runtime::vm::VirtualMachine, args: &[Val]) ->
         origin_run_id: Some(ctx.run_id.to_string()),
     };
 
+    let run_row_memo = std::sync::Arc::clone(vm.run_row_memo());
     let start_result = tokio::runtime::Handle::current().block_on(async {
         if !crate::db::Org::is_environment_admitted(&db, &env_id)
             .await
@@ -268,7 +269,8 @@ pub fn start(vm: &mut crate::lang::runtime::vm::VirtualMachine, args: &[Val]) ->
 
         match tokio::time::timeout(
             BOX_START_IO_TIMEOUT,
-            crate::db::run::Run::ensure_run_exists(
+            crate::db::run::Run::ensure_run_exists_once(
+                &run_row_memo,
                 &db,
                 &ctx.run_id,
                 &env_id,

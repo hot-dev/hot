@@ -126,6 +126,9 @@ pub struct FileRunProvenance {
     pub build_id: Option<Uuid>,
     pub run_type_id: i16,
     pub access_id: Option<Uuid>,
+    /// The run's memo, when a VM is writing: the run row is then inserted
+    /// once for the run rather than once per file write.
+    pub run_row_memo: Option<std::sync::Arc<crate::db::run::RunRowMemo>>,
 }
 
 impl FileStorageContext {
@@ -157,6 +160,7 @@ impl FileStorageContext {
                 build_id: exec_ctx.build_id,
                 run_type_id: exec_ctx.run_type_id,
                 access_id: exec_ctx.access_id,
+                run_row_memo: None,
             }),
             file_max_bytes_conf: None,
         })
@@ -194,22 +198,41 @@ impl FileStorageContext {
             return Ok(());
         };
 
-        crate::db::run::Run::ensure_run_exists(
-            &self.db,
-            &run_id,
-            &env_id,
-            &provenance.stream_id,
-            provenance.build_id.as_ref(),
-            provenance.run_type_id,
-            // No origin_run_id: the parent run row may be equally unflushed,
-            // and a cascading FK failure here would defeat the placeholder.
-            // The real run:start backfills origin on placeholder rows.
-            None,
-            &self.user_id,
-            provenance.access_id.as_ref(),
-        )
-        .await
-        .map_err(|e| e.to_string())
+        // No origin_run_id: the parent run row may be equally unflushed, and
+        // a cascading FK failure here would defeat the placeholder. The real
+        // run:start backfills origin on placeholder rows.
+        let result = match &provenance.run_row_memo {
+            Some(memo) => {
+                crate::db::run::Run::ensure_run_exists_once(
+                    memo,
+                    &self.db,
+                    &run_id,
+                    &env_id,
+                    &provenance.stream_id,
+                    provenance.build_id.as_ref(),
+                    provenance.run_type_id,
+                    None,
+                    &self.user_id,
+                    provenance.access_id.as_ref(),
+                )
+                .await
+            }
+            None => {
+                crate::db::run::Run::ensure_run_exists(
+                    &self.db,
+                    &run_id,
+                    &env_id,
+                    &provenance.stream_id,
+                    provenance.build_id.as_ref(),
+                    provenance.run_type_id,
+                    None,
+                    &self.user_id,
+                    provenance.access_id.as_ref(),
+                )
+                .await
+            }
+        };
+        result.map_err(|e| e.to_string())
     }
 
     /// Set the config-level file size ceiling.
