@@ -318,54 +318,76 @@ pub fn start(vm: &mut VirtualMachine, args: &[Val]) -> HotResult<Val> {
         } else {
             Some(&args_json)
         };
-        // Once this run's row is known to exist (an earlier task/start,
-        // box/start or file write in this run, or the spill path above), the
-        // task row alone is inserted.
-        let insert_res = if might_spill || run_row_memo.is_known(ctx.run_id) {
-            tokio::time::timeout(
-                write_timeout,
-                crate::db::Task::insert(
-                    &db,
-                    &task_id,
-                    &env_id,
-                    &stream_id,
-                    &build_id,
-                    Some(&ctx.run_id),
-                    &function_name,
-                    args_json_opt,
-                    options_json_opt.as_ref(),
-                    &task_type,
-                    timeout_ms as i64,
-                    ctx.user_id.as_ref(),
-                ),
+        let insert_task = || {
+            crate::db::Task::insert(
+                &db,
+                &task_id,
+                &env_id,
+                &stream_id,
+                &build_id,
+                Some(&ctx.run_id),
+                &function_name,
+                args_json_opt,
+                options_json_opt.as_ref(),
+                &task_type,
+                timeout_ms as i64,
+                ctx.user_id.as_ref(),
             )
-            .await
+        };
+        let origin_run_inserted = std::sync::atomic::AtomicU64::new(0);
+        let insert_res = if might_spill {
+            // The spill path above already ensured the run row.
+            tokio::time::timeout(write_timeout, insert_task()).await
         } else {
-            tokio::time::timeout(
-                write_timeout,
-                crate::db::Task::insert_with_origin_run(
-                    &db,
-                    &task_id,
-                    &env_id,
-                    &stream_id,
-                    &build_id,
-                    &ctx.run_id,
-                    ctx.run_type_id,
-                    ctx.origin_run_id.as_ref(),
-                    ctx.user_id.as_ref().unwrap_or(&Uuid::nil()),
-                    ctx.access_id.as_ref(),
-                    &function_name,
-                    args_json_opt,
-                    options_json_opt.as_ref(),
-                    &task_type,
-                    timeout_ms as i64,
-                    ctx.user_id.as_ref(),
-                ),
-            )
+            tokio::time::timeout(write_timeout, async {
+                // The first task/start of a run inserts the run row and its
+                // task together; parallel siblings wait for it, then insert
+                // only their task, as does every later call in the run.
+                let combined = run_row_memo
+                    .ensure_with(ctx.run_id, || async {
+                        let rows = crate::db::Task::insert_task_and_origin_run(
+                            &db,
+                            &task_id,
+                            &env_id,
+                            &stream_id,
+                            &build_id,
+                            &ctx.run_id,
+                            ctx.run_type_id,
+                            ctx.origin_run_id.as_ref(),
+                            ctx.user_id.as_ref().unwrap_or(&Uuid::nil()),
+                            ctx.access_id.as_ref(),
+                            &function_name,
+                            args_json_opt,
+                            options_json_opt.as_ref(),
+                            &task_type,
+                            timeout_ms as i64,
+                            ctx.user_id.as_ref(),
+                        )
+                        .await?;
+                        origin_run_inserted.store(rows, std::sync::atomic::Ordering::Relaxed);
+                        Ok::<(), crate::db::TaskError>(())
+                    })
+                    .await?;
+                if combined {
+                    Ok(())
+                } else {
+                    insert_task().await
+                }
+            })
             .await
         };
         match insert_res {
-            Ok(Ok(())) => run_row_memo.mark_known(ctx.run_id),
+            // Counted outside the write deadline: the task row is committed,
+            // so a slow stream row must not turn this into a failed start.
+            Ok(Ok(())) => {
+                crate::db::run::Run::count_placeholder_run(
+                    &db,
+                    &ctx.run_id,
+                    &stream_id,
+                    origin_run_inserted.load(std::sync::atomic::Ordering::Relaxed),
+                )
+                .await
+            }
             Ok(Err(e)) => {
                 // Unless the row made it anyway, as when a connection fails
                 // after a commit, nothing will read the arguments.

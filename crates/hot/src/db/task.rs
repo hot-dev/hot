@@ -458,6 +458,52 @@ impl Task {
         timeout_ms: i64,
         by_user_id: Option<&Uuid>,
     ) -> Result<(), TaskError> {
+        let run_inserted = Self::insert_task_and_origin_run(
+            db,
+            task_id,
+            env_id,
+            stream_id,
+            build_id,
+            origin_run_id,
+            origin_run_type_id,
+            origin_parent_run_id,
+            origin_user_id,
+            origin_access_id,
+            function_name,
+            args,
+            options,
+            task_type,
+            timeout_ms,
+            by_user_id,
+        )
+        .await?;
+        crate::db::run::Run::count_placeholder_run(db, origin_run_id, stream_id, run_inserted)
+            .await;
+        Ok(())
+    }
+
+    /// [`Task::insert_with_origin_run`] without counting the origin run on its
+    /// stream, for callers that count it themselves outside a deadline.
+    /// Returns the origin run rows inserted: 0 when its row already existed.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn insert_task_and_origin_run(
+        db: &crate::db::DatabasePool,
+        task_id: &Uuid,
+        env_id: &Uuid,
+        stream_id: &Uuid,
+        build_id: &Uuid,
+        origin_run_id: &Uuid,
+        origin_run_type_id: i16,
+        origin_parent_run_id: Option<&Uuid>,
+        origin_user_id: &Uuid,
+        origin_access_id: Option<&Uuid>,
+        function_name: &str,
+        args: Option<&serde_json::Value>,
+        options: Option<&serde_json::Value>,
+        task_type: &str,
+        timeout_ms: i64,
+        by_user_id: Option<&Uuid>,
+    ) -> Result<u64, TaskError> {
         for value in args.into_iter().chain(options) {
             crate::val::check_json_shape(value, "task write").map_err(TaskError::InvalidValue)?;
         }
@@ -564,9 +610,7 @@ impl Task {
                 run_inserted
             }
         };
-        crate::db::run::Run::count_placeholder_run(db, origin_run_id, stream_id, run_inserted)
-            .await;
-        Ok(())
+        Ok(run_inserted)
     }
 
     /// Lightweight check for whether a task row is in a terminal state, without

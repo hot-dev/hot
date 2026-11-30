@@ -332,15 +332,22 @@ pub struct RunRowMemo {
 }
 
 impl RunRowMemo {
-    /// Whether this run's row is already known to be in the database.
-    pub fn is_known(&self, run_id: Uuid) -> bool {
-        self.cell(run_id).initialized()
-    }
-
-    /// Record that this run's row is in the database, as after a combined
-    /// run-and-task insert committed.
-    pub fn mark_known(&self, run_id: Uuid) {
-        let _ = self.cell(run_id).set(());
+    /// Run `insert`, which writes this run's row, unless the row is already
+    /// known to exist. Callers that arrive while another caller's insert is
+    /// in flight wait for it. Returns whether this caller's `insert` ran.
+    pub async fn ensure_with<E, F, Fut>(&self, run_id: Uuid, insert: F) -> Result<bool, E>
+    where
+        F: FnOnce() -> Fut,
+        Fut: std::future::Future<Output = Result<(), E>>,
+    {
+        let cell = self.cell(run_id);
+        let ran = std::sync::atomic::AtomicBool::new(false);
+        cell.get_or_try_init(|| {
+            ran.store(true, std::sync::atomic::Ordering::Relaxed);
+            insert()
+        })
+        .await?;
+        Ok(ran.load(std::sync::atomic::Ordering::Relaxed))
     }
 
     fn cell(&self, run_id: Uuid) -> std::sync::Arc<tokio::sync::OnceCell<()>> {
@@ -1700,22 +1707,34 @@ impl Run {
         by_user_id: &Uuid,
         access_id: Option<&Uuid>,
     ) -> Result<(), RunError> {
-        memo.cell(*run_id)
-            .get_or_try_init(|| {
-                Self::ensure_run_exists(
-                    db,
-                    run_id,
-                    env_id,
-                    stream_id,
-                    build_id,
-                    run_type_id,
-                    origin_run_id,
-                    by_user_id,
-                    access_id,
-                )
-            })
-            .await
-            .map(|_| ())
+        let inserted = std::sync::atomic::AtomicU64::new(0);
+        memo.ensure_with(*run_id, || async {
+            let rows = Self::insert_placeholder_run(
+                db,
+                run_id,
+                env_id,
+                stream_id,
+                build_id,
+                run_type_id,
+                origin_run_id,
+                by_user_id,
+                access_id,
+            )
+            .await?;
+            inserted.store(rows, std::sync::atomic::Ordering::Relaxed);
+            Ok::<(), RunError>(())
+        })
+        .await?;
+        // Counted once the memo is settled, so waiting siblings never wait on
+        // the stream row.
+        Self::count_placeholder_run(
+            db,
+            run_id,
+            stream_id,
+            inserted.load(std::sync::atomic::Ordering::Relaxed),
+        )
+        .await;
+        Ok(())
     }
 
     /// Count a run on its stream after a placeholder insert created its row.
@@ -1786,6 +1805,36 @@ impl Run {
         by_user_id: &Uuid,
         access_id: Option<&Uuid>,
     ) -> Result<(), RunError> {
+        let inserted = Self::insert_placeholder_run(
+            db,
+            run_id,
+            env_id,
+            stream_id,
+            build_id,
+            run_type_id,
+            origin_run_id,
+            by_user_id,
+            access_id,
+        )
+        .await?;
+        Self::count_placeholder_run(db, run_id, stream_id, inserted).await;
+        Ok(())
+    }
+
+    /// Insert a run's placeholder row if it has none, without counting it on
+    /// its stream. Returns the rows inserted: 0 when the row already existed.
+    #[allow(clippy::too_many_arguments)]
+    async fn insert_placeholder_run(
+        db: &crate::db::DatabasePool,
+        run_id: &Uuid,
+        env_id: &Uuid,
+        stream_id: &Uuid,
+        build_id: Option<&Uuid>,
+        run_type_id: i16,
+        origin_run_id: Option<&Uuid>,
+        by_user_id: &Uuid,
+        access_id: Option<&Uuid>,
+    ) -> Result<u64, RunError> {
         let now = Utc::now();
 
         let inserted = match db {
@@ -1851,9 +1900,7 @@ impl Run {
                 inserted
             }
         };
-        Self::count_placeholder_run(db, run_id, stream_id, inserted).await;
-
-        Ok(())
+        Ok(inserted)
     }
 
     /// Update run stop time and status
@@ -4353,12 +4400,10 @@ mod tests {
         };
 
         let first = Uuid::now_v7();
-        assert!(!memo.is_known(first));
         let (a, b, c) = tokio::join!(ensure(first), ensure(first), ensure(first));
         a.unwrap();
         b.unwrap();
         c.unwrap();
-        assert!(memo.is_known(first));
 
         // Deleting the row shows the memo, not the database, answers later
         // calls: the run is not inserted again.
@@ -4377,7 +4422,6 @@ mod tests {
 
         // Another run gets a fresh cell and its own insert.
         let second = Uuid::now_v7();
-        assert!(!memo.is_known(second));
         ensure(second).await.unwrap();
         let rows: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM run WHERE run_id = ?")
             .bind(second)
@@ -4393,10 +4437,15 @@ mod tests {
                 .unwrap();
         assert_eq!(total_runs, 2, "each run counted once on its stream");
 
-        // A combined run-and-task insert can record the run as known.
+        // ensure_with reports whether the caller's own insert ran, and a
+        // failed insert leaves the run for the next caller to retry.
         let third = Uuid::now_v7();
-        memo.mark_known(third);
-        assert!(memo.is_known(third));
+        let failed: Result<bool, &str> = memo.ensure_with(third, || async { Err("down") }).await;
+        assert_eq!(failed, Err("down"));
+        let ran: Result<bool, &str> = memo.ensure_with(third, || async { Ok(()) }).await;
+        assert_eq!(ran, Ok(true));
+        let ran: Result<bool, &str> = memo.ensure_with(third, || async { Ok(()) }).await;
+        assert_eq!(ran, Ok(false));
     }
 
     #[tokio::test]

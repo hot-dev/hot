@@ -101,6 +101,22 @@ pub(crate) fn is_transient_db_error(error: &sqlx::Error) -> bool {
     }
 }
 
+/// How many times a write that names an origin run waits for that run's own
+/// run:start to land, and how long between tries.
+const ORIGIN_WAIT_ATTEMPTS: u32 = 5;
+const ORIGIN_WAIT_DELAY: std::time::Duration = std::time::Duration::from_millis(50);
+
+/// Whether a run write failed because its origin run has no row yet, as when
+/// a child's run:start is written before its parent's. PostgreSQL's
+/// `resource_scope_integrity` trigger reports this before the foreign key
+/// can, so both are recognized. Only call it for a write that sets an origin.
+fn is_unwritten_origin_error(error: &sqlx::Error) -> bool {
+    let message = error.to_string();
+    message.contains("Origin run ownership mismatch")
+        || message.contains("origin_run_id_fkey")
+        || message.contains("FOREIGN KEY constraint failed")
+}
+
 /// Run a run lifecycle write, retrying transient database errors within
 /// `RUN_WRITE_RETRY_BUDGET`. Each write is idempotent: inserts ignore an
 /// existing run, and terminal updates only move a run that is still running.
@@ -1998,11 +2014,9 @@ WHERE hot.call.run_id = EXCLUDED.run_id
                     break;
                 }
                 Err(e) => {
-                    let error_str = e.to_string();
-                    // Check if this is a foreign key violation on origin_run_id
-                    let is_origin_fk_error = error_str.contains("origin_run_id_fkey")
-                        || (error_str.contains("FOREIGN KEY constraint failed")
-                            && ctx.origin_run_id.is_some());
+                    // The parent's own run:start may not have landed yet.
+                    let is_origin_fk_error =
+                        ctx.origin_run_id.is_some() && is_unwritten_origin_error(&e);
 
                     if is_origin_fk_error && attempt < MAX_RETRIES - 1 {
                         tracing::debug!(
@@ -2132,24 +2146,36 @@ WHERE hot.call.run_id = EXCLUDED.run_id
         }
 
         if let Some(origin_run_id) = ctx.origin_run_id {
-            let origin = match pool {
-                DatabasePool::Postgres(pg_pool) => sqlx::query(
-                    "UPDATE hot.run SET origin_run_id = $2 WHERE run_id = $1 AND origin_run_id IS NULL",
-                )
-                .bind(ctx.run_id)
-                .bind(origin_run_id)
-                .execute(pg_pool)
-                .await
-                .map(|_| ()),
-                DatabasePool::Sqlite(sqlite_pool) => sqlx::query(
-                    "UPDATE run SET origin_run_id = ? WHERE run_id = ? AND origin_run_id IS NULL",
-                )
-                .bind(origin_run_id)
-                .bind(ctx.run_id)
-                .execute(sqlite_pool)
-                .await
-                .map(|_| ()),
-            };
+            // Nothing else revisits this row, so wait briefly for the parent's
+            // own run:start, as write_run_start does, before giving up.
+            let mut origin = Ok(());
+            for attempt in 0..ORIGIN_WAIT_ATTEMPTS {
+                if attempt > 0 {
+                    tokio::time::sleep(ORIGIN_WAIT_DELAY).await;
+                }
+                origin = match pool {
+                    DatabasePool::Postgres(pg_pool) => sqlx::query(
+                        "UPDATE hot.run SET origin_run_id = $2 WHERE run_id = $1 AND origin_run_id IS NULL",
+                    )
+                    .bind(ctx.run_id)
+                    .bind(origin_run_id)
+                    .execute(pg_pool)
+                    .await
+                    .map(|_| ()),
+                    DatabasePool::Sqlite(sqlite_pool) => sqlx::query(
+                        "UPDATE run SET origin_run_id = ? WHERE run_id = ? AND origin_run_id IS NULL",
+                    )
+                    .bind(origin_run_id)
+                    .bind(ctx.run_id)
+                    .execute(sqlite_pool)
+                    .await
+                    .map(|_| ()),
+                };
+                match &origin {
+                    Err(e) if is_unwritten_origin_error(e) => continue,
+                    _ => break,
+                }
+            }
             if let Err(e) = origin {
                 tracing::warn!(
                     "DatabaseWriter: origin_run_id backfill failed for {} (origin {}): {}",
@@ -3742,6 +3768,24 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(total_runs(opened_stream).await, 1);
+    }
+
+    #[test]
+    fn unwritten_origin_errors_include_the_postgres_scope_trigger() {
+        let error = |message: &str| sqlx::Error::Protocol(message.to_string());
+        // PostgreSQL's resource_scope_integrity trigger fires before the FK.
+        assert!(is_unwritten_origin_error(&error(
+            "error returned from database: Origin run ownership mismatch"
+        )));
+        assert!(is_unwritten_origin_error(&error(
+            "insert or update on table \"run\" violates foreign key constraint \"run_origin_run_id_fkey\""
+        )));
+        assert!(is_unwritten_origin_error(&error(
+            "FOREIGN KEY constraint failed"
+        )));
+        assert!(!is_unwritten_origin_error(&error(
+            "error returned from database: Build ownership mismatch"
+        )));
     }
 
     #[tokio::test]
