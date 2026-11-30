@@ -2040,6 +2040,12 @@ WHERE hot.call.run_id = EXCLUDED.run_id
     /// insert-or-ignore conflict, this fills in what the placeholder is missing.
     /// COALESCE/LEAST/GREATEST keeps it idempotent for genuine duplicate
     /// run:start events.
+    ///
+    /// `origin_run_id` is backfilled in a separate, best-effort statement.
+    /// File-metadata placeholders leave it NULL on purpose, and the parent's
+    /// own run:start may still be unflushed, so setting it can fail the
+    /// `origin_run_id` FK. Keeping it apart means that failure cannot discard
+    /// the other columns (`info` timing above all).
     async fn backfill_run_provenance(
         pool: &DatabasePool,
         ctx: &ExecutionContext,
@@ -2050,17 +2056,15 @@ WHERE hot.call.run_id = EXCLUDED.run_id
             DatabasePool::Postgres(pg_pool) => {
                 sqlx::query(
                     "UPDATE hot.run SET
-                         origin_run_id = COALESCE(origin_run_id, $2),
-                         event_id = COALESCE(event_id, $3),
-                         agent_type = COALESCE(agent_type, $4),
-                         start_time = LEAST(start_time, $5),
-                         info = COALESCE(info, '{}'::jsonb) || COALESCE($6, '{}'::jsonb),
-                         event_handler_fn = COALESCE(event_handler_fn, $7),
-                         retry_attempt = GREATEST(retry_attempt, $8)
+                         event_id = COALESCE(event_id, $2),
+                         agent_type = COALESCE(agent_type, $3),
+                         start_time = LEAST(start_time, $4),
+                         info = COALESCE(info, '{}'::jsonb) || COALESCE($5, '{}'::jsonb),
+                         event_handler_fn = COALESCE(event_handler_fn, $6),
+                         retry_attempt = GREATEST(retry_attempt, $7)
                      WHERE run_id = $1",
                 )
                 .bind(ctx.run_id)
-                .bind(ctx.origin_run_id)
                 .bind(ctx.event_id)
                 .bind(&ctx.agent_type)
                 .bind(start_time)
@@ -2074,7 +2078,7 @@ WHERE hot.call.run_id = EXCLUDED.run_id
                 let timing_info = timing_info.as_ref().map(serde_json::Value::to_string);
                 sqlx::query(
                     "WITH patch AS (
-                         SELECT key, value, type FROM json_each(COALESCE(?6, '{}'))
+                         SELECT key, value, type FROM json_each(COALESCE(?5, '{}'))
                      ),
                      existing AS (
                          SELECT key, value, type
@@ -2104,20 +2108,18 @@ WHERE hot.call.run_id = EXCLUDED.run_id
                          FROM merged
                      )
                      UPDATE run SET
-                         origin_run_id = COALESCE(origin_run_id, ?2),
-                         event_id = COALESCE(event_id, ?3),
-                         agent_type = COALESCE(agent_type, ?4),
-                         start_time = MIN(start_time, ?5),
+                         event_id = COALESCE(event_id, ?2),
+                         agent_type = COALESCE(agent_type, ?3),
+                         start_time = MIN(start_time, ?4),
                          info = CASE
-                             WHEN ?6 IS NULL THEN info
+                             WHEN ?5 IS NULL THEN info
                              ELSE (SELECT info FROM replacement)
                          END,
-                         event_handler_fn = COALESCE(event_handler_fn, ?7),
-                         retry_attempt = MAX(retry_attempt, ?8)
+                         event_handler_fn = COALESCE(event_handler_fn, ?6),
+                         retry_attempt = MAX(retry_attempt, ?7)
                      WHERE run_id = ?1",
                 )
                 .bind(ctx.run_id)
-                .bind(ctx.origin_run_id)
                 .bind(ctx.event_id)
                 .bind(&ctx.agent_type)
                 .bind(start_time)
@@ -2126,6 +2128,35 @@ WHERE hot.call.run_id = EXCLUDED.run_id
                 .bind(ctx.retry_attempt)
                 .execute(sqlite_pool)
                 .await?;
+            }
+        }
+
+        if let Some(origin_run_id) = ctx.origin_run_id {
+            let origin = match pool {
+                DatabasePool::Postgres(pg_pool) => sqlx::query(
+                    "UPDATE hot.run SET origin_run_id = $2 WHERE run_id = $1 AND origin_run_id IS NULL",
+                )
+                .bind(ctx.run_id)
+                .bind(origin_run_id)
+                .execute(pg_pool)
+                .await
+                .map(|_| ()),
+                DatabasePool::Sqlite(sqlite_pool) => sqlx::query(
+                    "UPDATE run SET origin_run_id = ? WHERE run_id = ? AND origin_run_id IS NULL",
+                )
+                .bind(origin_run_id)
+                .bind(ctx.run_id)
+                .execute(sqlite_pool)
+                .await
+                .map(|_| ()),
+            };
+            if let Err(e) = origin {
+                tracing::warn!(
+                    "DatabaseWriter: origin_run_id backfill failed for {} (origin {}): {}",
+                    ctx.run_id,
+                    origin_run_id,
+                    e
+                );
             }
         }
         Ok(())
@@ -3711,6 +3742,119 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(total_runs(opened_stream).await, 1);
+    }
+
+    #[tokio::test]
+    async fn placeholder_backfill_keeps_info_when_origin_parent_is_unflushed() {
+        let db = crate::db::test_db().await;
+        let data = crate::db::insert_test_data(&db).await.unwrap();
+        let DatabasePool::Sqlite(pool) = &db else {
+            unreachable!()
+        };
+
+        let stream_id = Uuid::now_v7();
+        let event_id = Uuid::now_v7();
+        let run_id = Uuid::now_v7();
+        // The parent's run:start has not been written, so no row exists.
+        let unflushed_parent = Uuid::now_v7();
+        crate::db::stream::Stream::create_or_get_stream(&db, stream_id, data.env_id)
+            .await
+            .unwrap();
+        crate::db::Event::insert_event(
+            &db,
+            &event_id,
+            &data.env_id,
+            &stream_id,
+            "probe:tick",
+            &serde_json::json!({}),
+            chrono::Utc::now(),
+            &data.user_id,
+            None,
+        )
+        .await
+        .unwrap();
+
+        // A file-metadata placeholder: no origin_run_id, by design.
+        crate::db::run::Run::ensure_run_exists(
+            &db,
+            &run_id,
+            &data.env_id,
+            &stream_id,
+            Some(&data.build_id),
+            crate::db::run::RunType::Call.as_id(),
+            None,
+            &data.user_id,
+            None,
+        )
+        .await
+        .unwrap();
+
+        // test_db disables FK enforcement; the origin FK is the point here.
+        // The pool has a single connection, so the pragma sticks.
+        sqlx::query("PRAGMA foreign_keys = ON")
+            .execute(pool)
+            .await
+            .unwrap();
+
+        let start_time = chrono::Utc::now() - chrono::Duration::milliseconds(25);
+        let stop_time = chrono::Utc::now();
+        let mut ctx =
+            ExecutionContext::minimal(run_id, stream_id, crate::db::run::RunType::Call.as_id())
+                .with_event_handler_fn("::probe/child".to_string());
+        ctx.env_id = Some(data.env_id);
+        ctx.build_id = Some(data.build_id);
+        ctx.user_id = Some(data.user_id);
+        ctx.event_id = Some(event_id);
+        ctx.origin_run_id = Some(unflushed_parent);
+        ctx.retry_attempt = 1;
+        ctx.trace_calls = false;
+
+        let writer = DatabaseWriter::new(Arc::new(RwLock::new(Some(db.clone()))));
+        writer.write(DatabaseWrite::RunStart {
+            execution_context: ctx.clone(),
+            event_time: start_time,
+        });
+        writer.write(DatabaseWrite::RunStop {
+            run_id,
+            event_time: stop_time,
+            result: Val::from("ok"),
+        });
+        writer.flush_run(run_id).await.unwrap();
+
+        let run = crate::db::run::Run::get_run(&db, &run_id).await.unwrap();
+        assert_eq!(run.status_id, crate::db::run::RunStatus::Succeeded.as_id());
+        assert_eq!(run.event_id, Some(event_id));
+        assert_eq!(run.event_handler_fn.as_deref(), Some("::probe/child"));
+        assert_eq!(run.retry_attempt, 1);
+        // The parent row is missing, so its FK keeps origin unset.
+        assert_eq!(run.origin_run_id, None);
+        let info: Option<String> = sqlx::query_scalar("SELECT info FROM run WHERE run_id = ?")
+            .bind(run_id)
+            .fetch_one(pool)
+            .await
+            .unwrap();
+        let info: serde_json::Value = serde_json::from_str(&info.unwrap()).unwrap();
+        assert_eq!(info["call_tracing"], serde_json::json!(false));
+
+        // Once the parent row lands, a later backfill fills the origin in.
+        crate::db::run::Run::ensure_run_exists(
+            &db,
+            &unflushed_parent,
+            &data.env_id,
+            &stream_id,
+            Some(&data.build_id),
+            crate::db::run::RunType::Call.as_id(),
+            None,
+            &data.user_id,
+            None,
+        )
+        .await
+        .unwrap();
+        DatabaseWriter::backfill_run_provenance(&db, &ctx, start_time)
+            .await
+            .unwrap();
+        let run = crate::db::run::Run::get_run(&db, &run_id).await.unwrap();
+        assert_eq!(run.origin_run_id, Some(unflushed_parent));
     }
 
     #[tokio::test]

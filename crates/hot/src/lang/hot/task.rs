@@ -224,6 +224,7 @@ pub fn start(vm: &mut VirtualMachine, args: &[Val]) -> HotResult<Val> {
     let task_queue = vm.get_task_queue();
     let vm_conf = vm.get_conf();
 
+    let run_row_memo = std::sync::Arc::clone(vm.run_row_memo());
     let start_result = tokio::runtime::Handle::current().block_on(async {
         let db =
             db.ok_or_else(|| err_val("::hot::task/start: no database configured".to_string()))?;
@@ -243,7 +244,8 @@ pub fn start(vm: &mut VirtualMachine, args: &[Val]) -> HotResult<Val> {
         let blob_store = if might_spill {
             match tokio::time::timeout(
                 TASK_NATIVE_IO_TIMEOUT,
-                crate::db::run::Run::ensure_run_exists(
+                crate::db::run::Run::ensure_run_exists_once(
+                    &run_row_memo,
                     &db,
                     &ctx.run_id,
                     &env_id,
@@ -316,7 +318,10 @@ pub fn start(vm: &mut VirtualMachine, args: &[Val]) -> HotResult<Val> {
         } else {
             Some(&args_json)
         };
-        let insert_res = if might_spill {
+        // Once this run's row is known to exist (an earlier task/start,
+        // box/start or file write in this run, or the spill path above), the
+        // task row alone is inserted.
+        let insert_res = if might_spill || run_row_memo.is_known(ctx.run_id) {
             tokio::time::timeout(
                 write_timeout,
                 crate::db::Task::insert(
@@ -360,7 +365,7 @@ pub fn start(vm: &mut VirtualMachine, args: &[Val]) -> HotResult<Val> {
             .await
         };
         match insert_res {
-            Ok(Ok(())) => {}
+            Ok(Ok(())) => run_row_memo.mark_known(ctx.run_id),
             Ok(Err(e)) => {
                 // Unless the row made it anyway, as when a connection fails
                 // after a commit, nothing will read the arguments.

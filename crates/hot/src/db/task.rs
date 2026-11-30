@@ -462,7 +462,7 @@ impl Task {
             crate::val::check_json_shape(value, "task write").map_err(TaskError::InvalidValue)?;
         }
         let now = Utc::now();
-        match db {
+        let run_inserted = match db {
             crate::db::DatabasePool::Postgres(pg_pool) => {
                 let mut tx = pg_pool.begin().await?;
                 sqlx::query(
@@ -492,14 +492,6 @@ impl Task {
                 .execute(&mut *tx)
                 .await?
                 .rows_affected();
-                if run_inserted > 0 {
-                    sqlx::query(
-                        "UPDATE stream SET total_runs = total_runs + 1, last_activity_at = now() WHERE stream_id = $1",
-                    )
-                    .bind(stream_id)
-                    .execute(&mut *tx)
-                    .await?;
-                }
                 sqlx::query(
                     "INSERT INTO task (task_id, env_id, stream_id, build_id, origin_run_id, task_status_id, function_name, args, options, task_type, timeout_ms, by_user_id) \
                      VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)",
@@ -519,6 +511,7 @@ impl Task {
                 .execute(&mut *tx)
                 .await?;
                 tx.commit().await?;
+                run_inserted
             }
             crate::db::DatabasePool::Sqlite(sqlite_pool) => {
                 let args_str = args.map(|a| serde_json::to_string(a).unwrap_or_default());
@@ -548,14 +541,6 @@ impl Task {
                 .execute(&mut *tx)
                 .await?
                 .rows_affected();
-                if run_inserted > 0 {
-                    sqlx::query(
-                        "UPDATE stream SET total_runs = total_runs + 1, last_activity_at = datetime('now') WHERE stream_id = ?",
-                    )
-                    .bind(stream_id)
-                    .execute(&mut *tx)
-                    .await?;
-                }
                 sqlx::query(
                     "INSERT INTO task (task_id, env_id, stream_id, build_id, origin_run_id, task_status_id, function_name, args, options, task_type, timeout_ms, by_user_id, created_at) \
                      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
@@ -576,8 +561,11 @@ impl Task {
                 .execute(&mut *tx)
                 .await?;
                 tx.commit().await?;
+                run_inserted
             }
-        }
+        };
+        crate::db::run::Run::count_placeholder_run(db, origin_run_id, stream_id, run_inserted)
+            .await;
         Ok(())
     }
 
