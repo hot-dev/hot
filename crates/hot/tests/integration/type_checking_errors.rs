@@ -3746,6 +3746,86 @@ mod integration_tests {
             .collect()
     }
 
+    /// A capitalized constructor call resolves like any other name, as the
+    /// VM resolves it: a type in the current namespace, an alias or a
+    /// `core: true` type (`Event`, `Str`). `::hot::event/EventDetail` is
+    /// none of those outside its namespace, so `EventDetail(...)` there is
+    /// an error, as it fails at run time; the qualified call is fine. A
+    /// `Source -> Target` arrow doesn't make `Target` resolvable elsewhere:
+    /// the VM keys arrows by qualified names only.
+    #[test]
+    fn test_unqualified_ctor_of_other_namespace_type_is_unresolved() {
+        let source = r#"
+            ::acme::support ns
+            Ticket type { id: Str }
+            Detail ::hot::event/EventDetail
+            Code type { code: Int }
+            Int -> Code fn (n: Int): Code { {code: n} }
+
+            bare fn (): Any { EventDetail({id: Uuid(), type: "x", time: ::hot::time/now()}) }
+            unknown fn (): Any { NoSuchType({a: 1}) }
+            qualified fn (): Any { ::hot::event/EventDetail({id: Uuid(), type: "x", time: ::hot::time/now()}) }
+            aliased fn (): Any { Detail({id: Uuid(), type: "x", time: ::hot::time/now()}) }
+            local fn (): Ticket { Ticket({id: "t1"}) }
+            core-event fn (): Event { Event("ticket:created", {id: "t1"}) }
+            core fn (): Str { Str(1) }
+            variant fn (): Any { Result.Ok(1) }
+
+            ::acme::other ns
+            via-impl fn (): Any { Code(1) }
+        "#;
+        let errors = compile_and_get_type_errors(source);
+        let mut names = unresolved_names(&errors);
+        names.sort();
+        assert_eq!(
+            names,
+            vec![
+                "Code".to_string(),
+                "EventDetail".to_string(),
+                "NoSuchType".to_string()
+            ],
+            "Got: {:?}",
+            errors
+        );
+    }
+
+    /// A bare type annotation names the current namespace's type, else the
+    /// core one, as the VM resolves the name: never a same-named type
+    /// another namespace declares. `::billing/Event` doesn't leak into
+    /// `::app`, where `Event` is the core `::hot::event/Event`.
+    #[test]
+    fn test_bare_annotation_ignores_other_namespace_type_of_same_name() {
+        let source = r#"
+            ::billing ns
+            Event type { name: Str }
+            own fn (e: Event): Str { e.name }
+
+            ::app ns
+            handle fn (event: Event): Str { event.type }
+            wrong fn (event: Event): Str { event.name }
+        "#;
+        let errors = compile_and_get_type_errors(source);
+        assert!(errors.is_empty(), "Got: {:?}", errors);
+        let warnings = compile_and_get_warnings(source);
+        let unknown_fields: Vec<(String, usize)> = warnings
+            .iter()
+            .filter_map(|e| match e {
+                CompilerError::UnknownField {
+                    field_name,
+                    location,
+                    ..
+                } => Some((field_name.clone(), location.as_ref()?.line)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            unknown_fields,
+            vec![("name".to_string(), 8)],
+            "Only `::app/wrong` reads a field core `Event` lacks. Got: {:?}",
+            warnings
+        );
+    }
+
     /// An unresolved name is reported wherever it's written, not only as
     /// a bare argument: inside Vec and Map literals, templates, cond and
     /// match arms, spreads and `do(...)`. 3.0.0 didn't check these, and a

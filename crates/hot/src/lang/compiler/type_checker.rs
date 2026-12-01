@@ -6474,12 +6474,31 @@ impl TypeChecker {
         self.qualified_types.get(&qualified).cloned().or_else(|| {
             // Fall back to the in-pass types registered by `process_type_definition`
             // (e.g. types defined later in the same file that haven't been
-            // pre-collected yet).
-            if self.context.types.contains_key(type_name) {
+            // pre-collected yet). `context.types` is keyed by short name
+            // across namespaces, so a name that is another namespace's
+            // top-level type doesn't count: `Event` in `::app` isn't
+            // `::billing/Event`, and is the core `::hot::event/Event` when
+            // `::app` declares none, as the VM resolves it.
+            if self.context.types.contains_key(type_name)
+                && !self.is_foreign_top_level_type(type_name)
+            {
                 Some(TypeExpr::Named(type_name.to_string()))
             } else {
                 None
             }
+        })
+    }
+
+    /// Whether `short` names a top-level type declared in a namespace other
+    /// than the current one. The `::hot::type` primitives (`Fn`, `Map`, ...)
+    /// don't count: their bare names unify structurally, which the qualified
+    /// names don't. Only reached on the fallback path of
+    /// `try_resolve_local_type`, after the current-namespace lookup missed.
+    fn is_foreign_top_level_type(&self, short: &str) -> bool {
+        self.qualified_types.keys().any(|qualified| {
+            qualified.rsplit_once('/').is_some_and(|(ns, name)| {
+                name == short && ns != "::hot::type" && ns != self.context.current_namespace
+            })
         })
     }
 

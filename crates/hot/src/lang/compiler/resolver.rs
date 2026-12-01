@@ -130,40 +130,11 @@ impl ResolutionContext {
             return true;
         }
 
-        // Check Hot language built-in variables (type constructors, etc.)
-        if self.can_resolve_hot_variable(var_name) {
-            return true;
-        }
-
-        // Use unified resolver for consistent resolution logic
+        // Use unified resolver for consistent resolution logic. A type
+        // name (`Event(...)`) resolves like any other name, as the VM
+        // resolves it: a type declared in another namespace, such as
+        // `::hot::event/Event`, needs qualifying, an alias or `core: true`.
         self.unified_resolver.can_resolve_variable(var_name)
-    }
-
-    /// Check if a variable can be resolved using Hot language rules
-    fn can_resolve_hot_variable(&self, var_name: &str) -> bool {
-        // The hardcoded approach has been removed.
-        // Core variables should be resolved through the proper Hot mechanisms:
-        // 1. Core variable extraction (compiler extracts variables with core metadata)
-        // 2. Unified resolution (UnifiedResolver finds core variables in NamespaceRegistry)
-        // 3. Auto-import logic (core variables are automatically available)
-        //
-        // This method now only handles edge cases and local variable patterns.
-
-        // 3. Check if it's a type constructor from user-defined types
-        self.is_type_constructor(var_name)
-    }
-
-    // Removed permissive auto-import list for core functions.
-
-    /// Check if a name refers to a type constructor
-    fn is_type_constructor(&self, name: &str) -> bool {
-        // Check if it's a user-defined type that might be defined in the program
-        // For now, we'll be permissive with capitalized names that look like types
-        if name.chars().next().is_some_and(|c| c.is_uppercase()) {
-            // Common patterns for user-defined types
-            return true;
-        }
-        false
     }
 
     /// Check if a function can be resolved using unified resolution logic
@@ -1669,6 +1640,23 @@ mod tests {
 
         assert!(resolver.context.can_resolve_variable("my_var"));
         assert!(!resolver.context.can_resolve_variable("unknown_var"));
+    }
+
+    /// A capitalized name isn't assumed to be a type constructor: it
+    /// resolves only when declared, as the VM requires.
+    #[test]
+    fn test_type_name_resolution_needs_a_declaration() {
+        let mut resolver = Resolver::new();
+        resolver.context.add_variable("::test", "Ticket");
+        resolver.context.add_variable("::other", "Event");
+        resolver
+            .context
+            .unified_resolver
+            .set_current_namespace("::test".to_string());
+
+        assert!(resolver.context.can_resolve_variable("Ticket"));
+        assert!(!resolver.context.can_resolve_variable("Event"));
+        assert!(!resolver.context.can_resolve_variable("NoSuchType"));
     }
 
     #[test]
