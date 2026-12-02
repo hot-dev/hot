@@ -312,6 +312,20 @@ impl Resolver {
                 if matches!(value, Value::Fn(_)) {
                     self.context.add_function(&ns_str, var_name);
                 }
+
+                // A type declared in a function body is hoisted: the
+                // compiler registers its constructor as `::ns/Name`, so the
+                // VM resolves the name anywhere in the namespace, as it
+                // does a top-level type.
+                let mut is_root = true;
+                crate::lang::compiler::type_checker::walk_values(value, &mut |nested| {
+                    if std::mem::take(&mut is_root) {
+                        return;
+                    }
+                    if let Value::TypeDef(type_def) = nested {
+                        self.context.add_variable(&ns_str, type_def.name.name());
+                    }
+                });
             }
         }
     }
