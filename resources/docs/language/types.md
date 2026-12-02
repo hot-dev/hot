@@ -154,6 +154,8 @@ kiwi: Fruit "kiwi"   // Valid: added by an extension
 Extensions go at namespace top level. Repeating a member is allowed and
 changes nothing. A literal outside the known values, such as `"grape"` here,
 is an `unknown-literal` warning from `hot check` and is accepted at run time.
+A value of another type isn't: `5` fails where a `Fruit` is declared, at a
+parameter, a field or inside a union such as `Fruit | Bool`.
 
 A union is open or closed from its first declaration. Extending a closed
 union with `open`, or declaring an open union again without it, is an
@@ -164,6 +166,15 @@ union with `open`, or declaring an open union again without it, is an
 Size type "small" | "large"
 Size type open | "medium"   // open-literal-union-mismatch: Size is closed
 ```
+
+### Named Unions of Declared Types
+
+A union can name records and enums: `Order type Draft | Paid`. It is the union
+of its members. A `Draft` is an `Order`: `is-type(draft, Order)` is true, an
+`Order =>` arm matches it, and an `(o: Order)` overload takes it. `Order(draft)`
+checks that `draft` is a member and returns it as it is, still a `Draft`, so a
+`Draft =>` arm still matches it. Given a Map, `Order` builds the one member the
+Map fits, and fails when it fits none or more than one.
 
 ## Constraints
 
@@ -253,11 +264,11 @@ body from-json("{\"host\": \"a.example\", \"port\": \"443\"}")
 Server(body)  // Err: constructor of `Server` at `port` expected Int, got Str
 ```
 
-- Built-in types follow a parameter's rules. Numbers convert only when nothing is lost, null fails unless the type allows it, and a value of a declared type over a built-in one, such as `Meters(80)` from `Meters type Int`, keeps its tag.
+- Built-in types follow a parameter's rules. Numbers convert only when nothing is lost, null fails unless the type allows it, and a value of a declared type over a built-in one, such as `Meters(80)` from `Meters type Int`, is stored as the value it holds: `80`.
 - Unlike a parameter, `Vec<T>` and `Map<K, V>` check their contents: `Numbers type { values: Vec<Int> }` refuses `{values: [1, "x"]}`, and the error names `values[1]`.
 - A `Map<K, V>` field checks its keys too. JSON keys are strings, so a key that spells a number takes that number where `K` is numeric: `{"1": 2}` at `Map<Int, Int>` has the key `1`. Two keys that become one fail rather than losing an entry.
 - In a union, `Map<K, V>` comes after any record member, so data that builds the record is that record, whatever the order of the union.
-- A field typed as a record or enum takes a value of that type, a Map to build it from, or whatever a constructor it declares takes. Any other value fails, null included unless the field allows it.
+- A field typed as a record or enum takes a value of that type, a Map to build it from, or whatever a constructor it declares takes. A record or variant of another type fails unless an arrow such as `Paid -> Draft` converts it; its fields aren't copied across. Any other value fails, null included unless the field allows it.
 - A Map at an enum field builds the one variant it fits. At a closed enum, a Map that fits no variant, or more than one, fails. An open enum can have variants this program doesn't know, so there the Map stays as it is, for a `_` arm.
 - A `Vec<T>` or `Map<K, V>` of a record or enum treats each item or value as such a field: `Album type { photos: Map<Str, Photo> }` builds every value into a `Photo`, and a value that can't be one fails.
 - A failure inside a nested record, or a `Vec` or `Map` of records, is reported from the outermost record, with the whole path: `constructor of `Order` at `items[2].price` expected Dec, got Str`.
@@ -272,7 +283,7 @@ A failed check returns `Err(ConstraintError.Violation)`, with the field in its `
 
 ### Types over Built-in Types
 
-A type declared over a built-in one holds a value of that type. Its constructor checks what it's given the way a field is checked, and keeps the tag:
+A type declared over a built-in one holds a value of that type. Its constructor checks what it's given the way a field is checked, and tags the value with its own name:
 
 ```hot
 Meters type Int
@@ -284,7 +295,7 @@ Meters(5.0)            // Meters(5): the whole Dec converts
 Meters(body.distance)  // Err: constructor of `Meters` expected Int, got Str
 ```
 
-Null fails unless the type allows it, as `Note type Str?` does, and `Tags type Vec<Str>` reads into its contents. A type over `Any` or `Fn` takes any value. `hot check` reports a literal of the wrong kind, so `Meters("x")` fails before it runs.
+Null fails unless the type allows it, as `Note type Str?` does, and `Tags type Vec<Str>` reads into its contents. A value of another type over a built-in one gives the value it holds, so `Meters(Feet(3))` is `Meters(3)`. A record or an enum variant isn't such a value and fails, even a variant carrying an `Int`. A type over `Any` takes any value and holds it as it's given, tags included; one over `Fn` takes any function. `hot check` reports a literal of the wrong kind, so `Meters("x")` fails before it runs.
 
 ### Types with Custom Constructors
 
@@ -626,6 +637,33 @@ Overloads take arrows into account. A `Temperature` passed to overloads
 overload that takes the value as it is comes first, and if arrows reach two
 overloads that are equally good, neither is chosen for it.
 
+### Choosing an Overload
+
+A call to overloads of the same arity runs the one whose parameters take its
+arguments best, by their values at run time. From best to worst, a parameter
+takes an argument:
+
+1. as a refinement or literal union the argument satisfies, as `(x: Pos)` takes
+   `5` before `(x: Int)` does, while `-5` goes to `(x: Int)`;
+2. as its own type, a variant at its enum included;
+3. as a member of a union or `?` type, a record at `Map`, a value of a type over
+   a built-in one at that built-in type, an `Int` at `Dec` or a whole `Dec` at
+   `Int`, or a plain value at a type over a built-in one that takes it;
+4. as `Any`;
+5. through an arrow.
+
+A declared record, enum, variant or type over a built-in one takes no other
+type's value, and a type of the same name from another namespace is another
+type. A named union takes each of its members. Function values, a core
+function such as `length` or a var-imported one included, are `Fn`. A `Result`
+parameter takes any value.
+
+When no overload takes the arguments, an overload with a built-in parameter
+type receives the call and refuses it with `Err(ConstraintError.Violation)`,
+as its [parameter check](#parameter-checks) does. When every overload names
+declared types the arguments aren't, nothing checks them on entry, so the call
+halts: ``No overload of `pair` with 2 parameter(s) accepts (Paid, Ship)``.
+
 ### Parameter Checks
 
 A parameter annotated with a built-in type is checked when the function is
@@ -648,12 +686,16 @@ port-label(body.port)  // Err: parameter `port` of `::app/port-label` expected I
 - `Vec<T>` and `Map<K, V>` check the container, not its contents, so a call costs
   the same at any size. Use a `where` constraint to check the contents.
 - A value of a declared type over a built-in one, such as `Meters(80)` from
-  `Meters type Int`, passes `x: Int` and keeps its tag. An enum variant doesn't
-  pass a built-in type, even one carrying an `Int`.
+  `Meters type Int`, passes `x: Int` as the value it holds: the parameter
+  receives `80`. The same goes wherever a built-in type is declared: a
+  refinement or literal union over it, a variadic parameter, a return value, a
+  binding, a field and a variant's payload. An enum variant doesn't pass a
+  built-in type, even one carrying an `Int`.
 - A record passes `x: Map`. An enum variant, or a value of a type declared over
   a built-in one other than `Map`, doesn't.
 - User types, `Any`, `Fn` and `lazy` parameters aren't checked, and neither is the
-  first parameter of a `fn match` with `Result` arms, which holds the `Result`.
+  first parameter of a `fn match` with `Result` arms, which holds the `Result`,
+  whatever its annotation: the arms test it.
 
 A failed check returns `Err(ConstraintError.Violation)` from the call, before the
 body runs. Using that value halts as any `Err` does, but `if`, `and`, `or` and `not`
@@ -744,6 +786,10 @@ Structural compatibility and runtime identity answer different questions. A
 known record may satisfy a struct parameter by supplying every required field,
 while a value constructed with a type or enum constructor carries a nominal
 tag used by `match`, `is-type`, serialization, and overload dispatch.
+
+`is-type` and a `match` arm test a value as it is, without the conversions a
+parameter makes: `is-type(5.0, Pos)` is false for `Pos type Int where gt(%, 0)`,
+and `is-type(Meters(5), Int)` is false, since a `Meters` is its own type.
 
 Use `is-*` functions to check built-in types at runtime:
 

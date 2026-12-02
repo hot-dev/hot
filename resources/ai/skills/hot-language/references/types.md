@@ -86,12 +86,15 @@ Server(body)   // Err: constructor of `Server` at `port` expected Int, got Str
 - Built-in types follow a parameter's rules: `Int` becomes `Dec` at a `Dec`
   field, a whole `Dec` becomes `Int` at an `Int` field, null fails unless the
   type has `?`, and a value of a type over a built-in one (`Port(80)` from
-  `Port type Int`) keeps its tag.
+  `Port type Int`) is stored as the value it holds, `80`. This newtype rule
+  holds wherever a built-in type is declared: params, refinements, literal
+  unions, variadics, returns, bindings, fields and payloads.
 - Unlike a parameter, `Vec<T>` and `Map<K, V>` check their contents. The
   error names the item: `values[1]`.
 - A record or enum field takes a value of that type, a Map to build it from,
-  or what a declared constructor takes. Any other value fails, null included
-  unless the field allows it.
+  or what a declared constructor or arrow takes. A record or variant of
+  another type fails (its fields aren't copied across), and so does any other
+  value, null included unless the field allows it.
 - A Map at an enum field builds the one variant it fits. At a closed enum, a
   Map that fits no variant, or more than one, fails. At an open enum it stays
   a Map, for a `_` arm.
@@ -111,6 +114,8 @@ Server(body)   // Err: constructor of `Server` at `port` expected Int, got Str
 - A type over a built-in one checks its value the same way, at its constructor
   and at a field: with `Meters type Int`, `Meters("x")` and a `distance: Meters`
   field given a Str are both an `Err`, and `hot check` reports the literal.
+  `Meters(Feet(3))` is `Meters(3)`; a record or variant (even `E.A(5)`) fails.
+  A type over `Any` holds what it's given as it is.
 - A type over a `Vec` or `Map` of records or enums builds what it holds:
   `Circles type Vec<Circle>` builds every item into a `Circle`. A `where`
   refinement of one builds them too, and its value stays a plain `Vec` or
@@ -246,8 +251,8 @@ plain `Str`/`Int` parameters without ceremony.
 A closed literal union is also a runtime constraint: a value from outside
 the set (from JSON, say) fails where it enters the type, as a
 `ConstraintError` (see Constraints below). An `open` union accepts unknown
-values of its base type at runtime, so use `open` for values an external
-service sends, which it may add to.
+values of its base type at runtime (a value of another type still fails), so
+use `open` for values an external service sends, which it may add to.
 
 A `match` on a closed literal union (named or inline) must be
 **exhaustive**, like a closed enum: every member needs an arm, unless a
@@ -385,7 +390,10 @@ limit: Int fetch-limit() where gt(%, 0)   // binding; `where` may start the next
   inside a function body can't have constraints (a compile error).
 - Refinement values have no type tag: `add(port, 1)` is an `Int`,
   `is-type(443, Port)` runs the predicate, and a `Port =>` match arm is a
-  guard. A struct keeps its tag.
+  guard. A struct keeps its tag. `is-type` and arms convert nothing:
+  `is-type(443.0, Port)` and `is-type(Meters(5), Int)` are false.
+- A refinement of a declared type keeps its check: `Short type Name where …`
+  takes only a `Name`'s strings, `Adult type Person where …` only a `Person`.
 - Predicates return a `Bool` (truthy doesn't pass), are pure (no clock,
   random, env, ctx, files, stores, HTTP, events, tasks), and run within a
   budget. They run at namespace scope: top-level values and functions are
@@ -822,6 +830,24 @@ A record or variant field of an enum type reads that form back, so
 `::hot::store` keeps typed values as they are, nested variants included. Call
 `untype` first only when something else reads the store as plain JSON, and
 rebuild with the constructor after `get`.
+
+## Named Unions
+
+A union of declared types is structural: with `Order type Draft | Paid`, a
+`Draft` is an `Order` (`is-type`, an `Order =>` arm, an `(o: Order)`
+overload). `Order(draft)` returns `draft` unchanged, still a `Draft`; a Map
+builds the one member it fits.
+
+## Overload Dispatch
+
+Same-arity overloads are chosen by argument values at run time. Best first:
+a satisfied refinement/literal union; the exact type (a variant at its enum
+too); a union member, record at `Map`, newtype at its base, `Int`↔`Dec`, or a
+plain value at a newtype over its kind; `Any`; an arrow. A declared type the
+argument isn't takes nothing; a same-named type from another namespace is a
+different type; any function value (`length`, a var-imported fn) is `Fn`. If
+nothing fits, an overload with a built-in param refuses with a
+`ConstraintError`, else the call halts ("No overload of `f` ... accepts").
 
 ## Type Aliases
 
