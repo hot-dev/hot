@@ -274,8 +274,14 @@ self-call-any fn (x: Any): Any { x }
 
 wrap-seven fn (): Any { ok([7]) }
 
-SelfTemp type { c: Int }
-SelfLabel type { s: Str }
+SelfTemp type {
+    c: Int
+}
+
+SelfLabel type {
+    s: Str
+}
+
 SelfTemp -> SelfLabel fn (t: SelfTemp): SelfLabel { SelfLabel({s: "from-temp"}) }
 
 tail-ok-arg fn (n: Int, s: Vec): Any {
