@@ -7930,6 +7930,7 @@ impl Compiler {
                     object: base_reg,
                     property: key_constant,
                     value: value_reg,
+                    back: false,
                 });
 
                 Ok(())
@@ -7945,6 +7946,7 @@ impl Compiler {
                     object: base_reg,
                     property: index_constant,
                     value: value_reg,
+                    back: false,
                 });
 
                 Ok(())
@@ -7967,6 +7969,7 @@ impl Compiler {
                     object: base_reg,
                     property: index_reg,
                     value: value_reg,
+                    back: false,
                 });
 
                 Ok(())
@@ -8009,7 +8012,7 @@ impl Compiler {
                 // We need to set it back at the left path
                 // A typed part whose update failed is now its
                 // `ConstraintError`; writing it back makes the whole value
-                // that error (see `VirtualMachine::set_property`).
+                // that error (see `Instruction::DotSet`'s `back`).
                 self.compile_deep_path_set_back(base_reg, left, intermediate_reg)?;
 
                 Ok(())
@@ -8181,6 +8184,7 @@ impl Compiler {
                     object: base_reg,
                     property: key_constant,
                     value: value_reg,
+                    back: true,
                 });
 
                 Ok(())
@@ -8215,6 +8219,7 @@ impl Compiler {
                     object: base_reg,
                     property: index_constant,
                     value: value_reg,
+                    back: true,
                 });
 
                 Ok(())
@@ -8235,6 +8240,7 @@ impl Compiler {
                     object: base_reg,
                     property: index_reg,
                     value: value_reg,
+                    back: true,
                 });
 
                 Ok(())

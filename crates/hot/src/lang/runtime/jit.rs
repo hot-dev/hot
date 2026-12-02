@@ -3284,13 +3284,13 @@ contained_helpers! {
         function_id: i64, index: i64, raw: i64, kind: i64, out: *mut u8
     ) -> HALT_SENTINEL;
     hot_jit_dot_set = hot_jit_dot_set_body(
-        obj_ptr: i64, key_ptr: i64, val_ptr: i64
+        obj_ptr: i64, key_ptr: i64, val_ptr: i64, back: i64
     ) -> HALT_SENTINEL;
     hot_jit_dynamic_dot_access = hot_jit_dynamic_dot_access_body(
         obj_ptr: i64, key_ptr: i64
     ) -> HALT_SENTINEL;
     hot_jit_dynamic_dot_set = hot_jit_dynamic_dot_set_body(
-        obj_ptr: i64, key_ptr: i64, val_ptr: i64
+        obj_ptr: i64, key_ptr: i64, val_ptr: i64, back: i64
     ) -> HALT_SENTINEL;
     hot_jit_construct_typed = hot_jit_construct_typed_body(
         src_ptr: i64, type_info_ptr: i64
@@ -4917,8 +4917,9 @@ unsafe fn hot_jit_dynamic_dot_access_body(obj_ptr: i64, key_ptr: i64) -> i64 {
 /// `obj_ptr` - OwnedVal pointer to the object (Map or Vec)
 /// `key_ptr` - OwnedVal pointer to the key
 /// `val_ptr` - OwnedVal pointer to the value
+/// `back` - nonzero for a deep path's write-back (see `Instruction::DotSet`)
 /// Returns OwnedVal handle to the modified object.
-unsafe fn hot_jit_dynamic_dot_set_body(obj_ptr: i64, key_ptr: i64, val_ptr: i64) -> i64 {
+unsafe fn hot_jit_dynamic_dot_set_body(obj_ptr: i64, key_ptr: i64, val_ptr: i64, back: i64) -> i64 {
     let vm_ptr = get_jit_vm_ptr();
     if vm_ptr.is_null() {
         return new_owned_val(Val::err(Val::Str(
@@ -4929,6 +4930,9 @@ unsafe fn hot_jit_dynamic_dot_set_body(obj_ptr: i64, key_ptr: i64, val_ptr: i64)
     let obj_val = unsafe { &*(obj_ptr as *const Val) };
     let key_val = unsafe { &*(key_ptr as *const Val) };
     let new_value = unsafe { &*(val_ptr as *const Val) };
+    if back != 0 && crate::lang::runtime::vm::is_failed_update(new_value) {
+        return new_owned_val(new_value.clone());
+    }
     let mut result = obj_val.clone();
     if let Err(err) = vm.set_dynamic_property(&mut result, key_val, new_value.clone()) {
         return vm_runtime_error_to_halt(vm, err);
@@ -4940,13 +4944,20 @@ unsafe fn hot_jit_dynamic_dot_set_body(obj_ptr: i64, key_ptr: i64, val_ptr: i64)
 /// `obj_ptr` - OwnedVal pointer to the object
 /// `key_ptr` - OwnedVal pointer to the key (Val::Str)
 /// `val_ptr` - OwnedVal pointer to the value
+/// `back` - nonzero for a deep path's write-back (see `Instruction::DotSet`)
 /// Returns OwnedVal handle to the modified object.
-unsafe fn hot_jit_dot_set_body(obj_ptr: i64, key_ptr: i64, val_ptr: i64) -> i64 {
+unsafe fn hot_jit_dot_set_body(obj_ptr: i64, key_ptr: i64, val_ptr: i64, back: i64) -> i64 {
     let vm_ptr = get_jit_vm_ptr();
     if vm_ptr.is_null() {
         return unsafe { hot_jit_clone_owned_val(obj_ptr) };
     }
     let vm = unsafe { &mut *vm_ptr };
+    if back != 0 {
+        let new_value = unsafe { &*(val_ptr as *const Val) };
+        if crate::lang::runtime::vm::is_failed_update(new_value) {
+            return new_owned_val(new_value.clone());
+        }
+    }
     let mut obj_val = unsafe { &*(obj_ptr as *const Val) }.clone();
     let key_val = unsafe { &*(key_ptr as *const Val) };
     let new_value = unsafe { &*(val_ptr as *const Val) }.clone();
@@ -5761,7 +5772,7 @@ fn declare_jit_helpers(
             func,
             ptr_ty,
             "hot_jit_dynamic_dot_set",
-            &[types::I64, types::I64, types::I64],
+            &[types::I64, types::I64, types::I64, types::I64],
             &[types::I64],
         )?,
         dot_set: declare_helper_func(
@@ -5769,7 +5780,7 @@ fn declare_jit_helpers(
             func,
             ptr_ty,
             "hot_jit_dot_set",
-            &[types::I64, types::I64, types::I64],
+            &[types::I64, types::I64, types::I64, types::I64],
             &[types::I64],
         )?,
         make_vec_with_spread: declare_helper_func(
@@ -6631,6 +6642,7 @@ fn collect_used_registers(instructions: &[Instruction]) -> std::collections::BTr
                 object,
                 property,
                 value,
+                ..
             } => {
                 regs.insert(*object);
                 regs.insert(*property);
@@ -9819,14 +9831,16 @@ impl<'a> EmitCtx<'a> {
                 object,
                 property,
                 value,
+                back,
             } => {
                 let object_idx = self.remap_reg(*object)?;
                 let (obj_ptr, obj_temp) = self.owned_operand(builder, *object)?;
                 let (prop_ptr, prop_temp) = self.owned_operand(builder, *property)?;
                 let (val_ptr, val_temp) = self.owned_operand(builder, *value)?;
+                let back = builder.ins().iconst(types::I64, i64::from(*back));
                 let call = builder.ins().call(
                     self.helper_refs.dynamic_dot_set,
-                    &[obj_ptr, prop_ptr, val_ptr],
+                    &[obj_ptr, prop_ptr, val_ptr, back],
                 );
                 let result = builder.inst_results(call)[0];
                 // The helper returns a replacement object. Release the old
@@ -9848,6 +9862,7 @@ impl<'a> EmitCtx<'a> {
                 object,
                 property,
                 value,
+                back,
             } => {
                 let object_idx = self.remap_reg(*object)?;
                 let (obj_ptr, obj_temp) = self.owned_operand(builder, *object)?;
@@ -9855,9 +9870,11 @@ impl<'a> EmitCtx<'a> {
                 let prop_val = baked_owned_val(Val::Str(prop_name.to_string().into()));
                 let prop_ptr = builder.ins().iconst(types::I64, prop_val);
                 let (val_ptr, val_temp) = self.owned_operand(builder, *value)?;
-                let call = builder
-                    .ins()
-                    .call(self.helper_refs.dot_set, &[obj_ptr, prop_ptr, val_ptr]);
+                let back = builder.ins().iconst(types::I64, i64::from(*back));
+                let call = builder.ins().call(
+                    self.helper_refs.dot_set,
+                    &[obj_ptr, prop_ptr, val_ptr, back],
+                );
                 let result = builder.inst_results(call)[0];
                 if obj_temp.is_none() && !self.compile_time_owned.contains(&object_idx) {
                     drop_owned_raw(builder, &self.helper_refs, obj_ptr);
@@ -15673,6 +15690,7 @@ mod tests {
                     object: 0,
                     property: 1,
                     value: 2,
+                    back: false,
                 },
                 Instruction::Return { value: 0 },
             ],
@@ -15716,6 +15734,7 @@ mod tests {
                     object: 0,
                     property,
                     value: 1,
+                    back: false,
                 },
                 Instruction::Return { value: 0 },
             ],
@@ -15753,12 +15772,14 @@ mod tests {
                 object: 0,
                 property: 2,
                 value: 1,
+                back: false,
             });
         } else {
             instructions.push(Instruction::DotSet {
                 object: 0,
                 property,
                 value: 1,
+                back: false,
             });
         }
         instructions.push(Instruction::Return { value: 0 });
@@ -19755,6 +19776,7 @@ mod tests {
                     object: 0,
                     property: prop_name,
                     value: 1,
+                    back: false,
                 },
                 Instruction::Return { value: 0 },
             ],

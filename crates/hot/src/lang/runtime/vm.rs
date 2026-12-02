@@ -214,11 +214,12 @@ pub fn max_parallel_depth() -> usize {
 
 /// Whether `value` is a typed value's failed update: an Err holding a
 /// `ConstraintError` of an update. A deep-path set (`m.i.n -1`) writes each
-/// part it updated back into the value holding it, so a part whose update
-/// failed reaches its holder as this error, and the holder becomes it, as a
-/// typed value whose own update fails does: no container holds a failed
-/// update as a field, and the enclosing code goes on.
-fn is_failed_update(value: &Val) -> bool {
+/// part it updated back into the value holding it (`Instruction::DotSet`'s
+/// `back`), so a part whose update failed reaches its holder as this error,
+/// and the holder becomes it, as a typed value whose own update fails does,
+/// and the enclosing code goes on. An ordinary write stores the error as it
+/// stores any value (`state.last-err e`).
+pub(crate) fn is_failed_update(value: &Val) -> bool {
     if !value.is_err() {
         return false;
     }
@@ -4222,13 +4223,20 @@ impl VirtualMachine {
                 object,
                 property,
                 value,
+                back,
             } => {
                 let object = *object;
                 let property = *property;
                 let value = *value;
+                let back = *back;
                 // Execute dot assignment (property setting)
                 let property_name = self.get_constant_string(property)?;
                 let new_value = self.get_register(value)?.clone();
+                if back && is_failed_update(&new_value) {
+                    self.set_register(object, new_value)?;
+                    self.instruction_pointer += 1;
+                    return Ok(());
+                }
                 // The register gives its value up for the write, which is
                 // then in place unless something else holds the object.
                 let mut object_val = self.take_register(object)?;
@@ -4245,13 +4253,20 @@ impl VirtualMachine {
                 object,
                 property,
                 value,
+                back,
             } => {
                 let object = *object;
                 let property = *property;
                 let value = *value;
+                let back = *back;
                 // Execute dynamic dot assignment (property setting with runtime key/index)
                 let property_val = self.get_register(property)?.clone();
                 let new_value = self.get_register(value)?.clone();
+                if back && is_failed_update(&new_value) {
+                    self.set_register(object, new_value)?;
+                    self.instruction_pointer += 1;
+                    return Ok(());
+                }
                 let mut object_val = self.take_register(object)?;
 
                 let written = self.set_dynamic_property(&mut object_val, &property_val, new_value);
@@ -13868,10 +13883,6 @@ impl VirtualMachine {
         if value.is_err() {
             return self.propagate_assignment_result_err(value);
         }
-        if is_failed_update(&new_value) {
-            *value = new_value;
-            return Ok(());
-        }
 
         match value {
             Val::Map(map) => {
@@ -13976,10 +13987,6 @@ impl VirtualMachine {
         }
         if value.is_err() {
             return self.propagate_assignment_result_err(value);
-        }
-        if is_failed_update(&new_value) {
-            *value = new_value;
-            return Ok(());
         }
 
         match value {

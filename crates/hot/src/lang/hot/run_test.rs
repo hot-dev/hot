@@ -1610,6 +1610,46 @@ f()"#;
         assert_same_with_and_without_jit(source, &val!([true, true, true, true, 5, "went on"]));
     }
 
+    /// A failed update stored by an ordinary write is a value like any
+    /// other: the map, record or vector written keeps its other fields.
+    /// Only a deep path's write-back of the part it updated makes the
+    /// holder the error.
+    #[test]
+    fn a_stored_failed_update_is_an_ordinary_value() {
+        let source = r#"::t ns
+Pos type Int where gt(%, 0)
+Rec type { n: Pos }
+In type { n: Pos, last: Any? }
+M type { i: In }
+id fn (x: Any): Any { x }
+f fn (): Vec {
+    e assoc(Rec({n: 1}), "n", id(-1))
+    state {count: 1}
+    state.last-err e
+    s2 {count: 2, inner: {x: 1}}
+    s2.inner.last-err e
+    s3 {count: 3}
+    k "last-err"
+    s3[k] e
+    v [{a: 1}]
+    v[0].err e
+    m M({i: In({n: 1})})
+    m.i.n id(-1)
+    d {a: {i: In({n: 1})}}
+    k2 "a"
+    d[k2].i.n id(-1)
+    [is-err(e), state.count, is-err(state.last-err), s2.count, s2.inner.x,
+     is-err(s2.inner.last-err), s3.count, is-err(s3.last-err), v[0].a, is-err(v[0].err),
+     is-err(m), is-err(d)]
+}
+f()
+f()"#;
+        assert_same_in_every_mode(
+            source,
+            &val!([true, 1, true, 2, 1, true, 3, true, 1, true, true, true]),
+        );
+    }
+
     /// Types named across namespaces resolve in the namespace that wrote
     /// them: a chain of types over a built-in one (`D` over `::aa/Dist`
     /// over `Meters`), and a type another namespace re-exports.
