@@ -2115,7 +2115,7 @@ impl Compiler {
                             .iter()
                             .map(|a| a.var.sym.name().to_string())
                             .collect(),
-                        param_types: vec![0; fn_def.args.args.len()],
+                        param_types: constraint_specs::declared_param_types(&fn_def.args),
                         return_type: 0,
                         lazy_params: vec![false; fn_def.args.args.len()],
                         flow_type: None,
@@ -2801,8 +2801,8 @@ impl Compiler {
             arity: fn_def.args.args.len() as u8,
             is_variadic: fn_def.args.variadic,
             param_names: param_names.clone(),
-            param_types: vec![0; fn_def.args.args.len()], // Default type IDs
-            return_type: 0,                               // Default return type
+            param_types: constraint_specs::declared_param_types(&fn_def.args),
+            return_type: 0, // Default return type
             lazy_params,
             flow_type,
             instructions: Vec::new(),
@@ -2963,7 +2963,7 @@ impl Compiler {
             func_info.arity = fn_def.args.args.len() as u8;
             func_info.is_variadic = fn_def.args.variadic;
             func_info.param_names = param_names.clone();
-            func_info.param_types = vec![0; fn_def.args.args.len()];
+            func_info.param_types = constraint_specs::declared_param_types(&fn_def.args);
             func_info.return_type = 0;
             func_info.lazy_params = lazy_params;
             func_info.flow_type = flow_type;

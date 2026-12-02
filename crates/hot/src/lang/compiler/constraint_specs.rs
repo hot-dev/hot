@@ -168,6 +168,37 @@ fn plain_param_spec(type_expr: &TypeExpr) -> Option<Val> {
     }
 }
 
+/// `FunctionInfo::param_types` for `args`: a parameter declared with a type a
+/// call checks or converts its argument to, rather than `Any` or a built-in
+/// type the body's `CheckParam` checks, is [`DECLARED_PARAM_TYPE`].
+///
+/// [`DECLARED_PARAM_TYPE`]: crate::lang::bytecode::DECLARED_PARAM_TYPE
+pub(super) fn declared_param_types(
+    args: &crate::lang::ast::FnArgs,
+) -> Vec<crate::lang::bytecode::TypeId> {
+    args.args
+        .iter()
+        .map(|arg| {
+            let declared =
+                arg.type_annotation.as_deref().is_some_and(
+                    |annotation| match parse_type_annotation(annotation) {
+                        Some(TypeExpr::Any) => false,
+                        Some(TypeExpr::Simple(name) | TypeExpr::Named(name)) if name == "Any" => {
+                            false
+                        }
+                        Some(expr) => plain_param_spec(&expr).is_none(),
+                        None => true,
+                    },
+                );
+            if declared {
+                crate::lang::bytecode::DECLARED_PARAM_TYPE
+            } else {
+                0
+            }
+        })
+        .collect()
+}
+
 /// The check of a record field or enum payload's built-in annotation, for its
 /// constructor; `None` when it names anything else, such as a user type,
 /// `Any` or `Fn`, which construction handles or leaves alone. Unlike a
