@@ -934,7 +934,7 @@ impl<'a> Index<'a> {
             }
             for def in defs {
                 self.check_captured_parameters(ns, name, def, out);
-                Self::check_local_constrained_types(name, &def.body, out);
+                self.check_local_constrained_types(ns, name, &def.body, out);
                 for arg in def.args.args.iter().filter(|a| a.lazy) {
                     if arg
                         .type_annotation
@@ -972,57 +972,82 @@ impl<'a> Index<'a> {
         }
     }
 
+    /// The constraint a type declaration carries: a `where` of its own, on
+    /// a field or on a variant's payload, or a closed literal union.
+    fn declared_constraint(type_def: &TypeDef) -> Option<&'static str> {
+        let inline_where = |annotation: &str| annotation.contains(WHERE_TYPE_PREFIX);
+        let literal = |expr: &TypeExpr| matches!(expr, TypeExpr::Literal(_));
+        if type_def.refinement.is_some() {
+            Some("`where` constraint")
+        } else if type_def
+            .fields
+            .iter()
+            .flatten()
+            .any(|field| inline_where(&field.type_annotation))
+            || type_def
+                .variants
+                .iter()
+                .flatten()
+                .any(|variant| variant.type_ref.as_deref().is_some_and(inline_where))
+            || type_def
+                .type_alias
+                .as_ref()
+                .is_some_and(|alias| inline_where(&alias.to_string()))
+        {
+            Some("inline `where` constraint")
+        } else if !type_def.is_open
+            && match &type_def.type_alias {
+                Some(TypeExpr::Union(members)) => members.iter().all(literal),
+                Some(alias) => literal(alias),
+                None => false,
+            }
+        {
+            Some("literal union")
+        } else {
+            None
+        }
+    }
+
     /// `unsupported-constraint` for a type declared inside a function body
-    /// with a constraint: a `where` of its own, on a field or on a variant's
-    /// payload, or a closed literal union. Constraint specs are built from
-    /// the namespace's own declarations, so such a constraint was never
-    /// checked: a value that fails it passed, with no diagnostic.
+    /// with a constraint. Constraint specs are built from the namespace's
+    /// own declarations, so such a constraint was never checked: a value
+    /// that fails it passed, with no diagnostic. A local type named as a
+    /// constrained type of the namespace is checked against that type's
+    /// constraint instead of its own declaration, so it is reported too.
     fn check_local_constrained_types(
+        &self,
+        ns: &str,
         function: &str,
         body: &Value,
         out: &mut ConstraintDiagnostics,
     ) {
         let mut report = |target: &VarRef, type_def: &TypeDef| {
-            let inline_where = |annotation: &str| annotation.contains(WHERE_TYPE_PREFIX);
-            let literal = |expr: &TypeExpr| matches!(expr, TypeExpr::Literal(_));
-            let constraint = if type_def.refinement.is_some() {
-                "`where` constraint"
-            } else if type_def
-                .fields
-                .iter()
-                .flatten()
-                .any(|field| inline_where(&field.type_annotation))
-                || type_def
-                    .variants
-                    .iter()
-                    .flatten()
-                    .any(|variant| variant.type_ref.as_deref().is_some_and(inline_where))
-                || type_def
-                    .type_alias
-                    .as_ref()
-                    .is_some_and(|alias| inline_where(&alias.to_string()))
+            let name = target.var.sym.name();
+            let (message, help) = if let Some(constraint) = Self::declared_constraint(type_def) {
+                (
+                    format!(
+                        "Type `{name}` is declared inside `{function}`, so its {constraint} isn't checked"
+                    ),
+                    "declare the type at the top level of its namespace",
+                )
+            } else if let Some(constraint) = self
+                .types
+                .get(&format!("{ns}/{name}"))
+                .and_then(|top| Self::declared_constraint(top))
             {
-                "inline `where` constraint"
-            } else if !type_def.is_open
-                && match &type_def.type_alias {
-                    Some(TypeExpr::Union(members)) => members.iter().all(literal),
-                    Some(alias) => literal(alias),
-                    None => false,
-                }
-            {
-                "literal union"
+                (
+                    format!(
+                        "Type `{name}` is declared inside `{function}`, so the values it builds are checked against the {constraint} of `{ns}/{name}`"
+                    ),
+                    "rename the local type, or declare it at the top level of its namespace",
+                )
             } else {
                 return;
             };
             out.errors.push(diagnostic(
                 "unsupported-constraint",
-                format!(
-                    "Type `{}` is declared inside `{}`, so its {} isn't checked",
-                    target.var.sym.name(),
-                    function,
-                    constraint
-                ),
-                Some("declare the type at the top level of its namespace"),
+                message,
+                Some(help),
                 false,
                 target
                     .var
