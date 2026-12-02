@@ -7921,6 +7921,233 @@ pmap([1, 2, 3, 4, 5, 6, 7, 8], process)"#;
         let ok = compile_and_run_with_std(&format!("{types}call(Rec, [1, 2]).x")).expect("two arguments");
         assert_eq!(ok, Val::Int(3));
     }
+
+    /// A source run interpreted, compiled at the first call, and with the
+    /// JIT off, which must all give `expected`.
+    fn assert_same_in_every_engine(src: &str, expected: &Val) {
+        for conf in [
+            None,
+            Some(crate::val!({"jit": {"threshold": 1}})),
+            Some(crate::val!({"jit": {"mode": "off"}})),
+        ] {
+            let out = compile_and_run_with_std_conf(src, conf.clone())
+                .unwrap_or_else(|e| panic!("{conf:?} run failed: {e}\n{src}"));
+            assert_eq!(&out, expected, "{conf:?} result for:\n{src}");
+        }
+    }
+
+    /// Data that holds a `$type` key, as parsed JSON may, is a plain Map:
+    /// it passes `Map`, is checked as one in a field without looping on
+    /// itself, and passes no scalar or Vec parameter by its `$val`.
+    #[test]
+    fn json_with_a_type_key_is_a_plain_map() {
+        let source = r#"::t ns
+R type { m: Map<Str, Any> }
+takes-map fn (m: Map): Str { "map" }
+takes-int fn (x: Int): Str { "int" }
+takes-vec fn (x: Vec): Str { "vec" }
+as-any fn (x: Any): Any { x }
+all fn (): Vec {
+    a ::hot::json/from-json(`{"$type": "user", "$val": {"a": 1}}`)
+    b ::hot::json/from-json(`{"$type": "::unseen/Foo", "$val": {"a": 1}, "extra": 2}`)
+    c ::hot::json/from-json(`{"$type": "customer", "name": "Alice"}`)
+    d ::hot::json/from-json(`{"$type": "foo", "$val": 5, "extra": 1}`)
+    e ::hot::json/from-json(`{"$type": "foo", "$val": [1], "extra": 1}`)
+    [eq(R({m: a}).m, a), eq(R({m: b}).m, b),
+     takes-map(as-any(c)), is-map(c), is-type(c, Map),
+     match c { Map => { "m" } _ => { "other" } },
+     is-err(takes-int(as-any(d))), is-err(takes-vec(as-any(e))),
+     length(c), get(c, "name")]
+}
+all()
+all()"#;
+        assert_same_in_every_engine(
+            source,
+            &val!([true, true, "map", true, true, "m", true, true, 2, "Alice"]),
+        );
+    }
+
+    /// `length`, `is-empty` and `get` read a value as their parameter
+    /// check does, on every path: a type over a collection is what it
+    /// holds, through any number of such types, and an enum variant or a
+    /// type over a scalar is no collection.
+    #[test]
+    fn collection_reads_of_tagged_values_follow_the_parameter_check() {
+        let source = r#"::t ns
+Meters type Int
+Tags type Vec
+Name type Str
+Box type Any
+Rec type { a: Int, b: Int }
+E enum { Unit, Text(Str), R(Rec) }
+as-any fn (x: Any): Any { x }
+all fn (): Vec {
+    [length(as-any(Tags([1, 2, 3]))), length(as-any(Name("abcd"))),
+     length(as-any(Rec({a: 1, b: 2}))), length(as-any(Box(Tags([1])))),
+     length(as-any(Box({a: 1, b: 2, c: 3}))),
+     get(as-any(Tags([1, 2, 3])), 1), get(as-any(Tags([1, 2, 3])), 1, "miss"),
+     get(as-any(Rec({a: 1, b: 2})), "b"), get(as-any(Rec({a: 1, b: 2})), "c", 9),
+     is-empty(as-any(Tags([]))), is-empty(as-any(Name("x"))),
+     is-err(length(as-any(Meters(5)))), is-err(length(as-any(E.Unit))),
+     is-err(length(as-any(E.Text("hello")))), is-err(length(as-any(Box(Meters(5))))),
+     is-err(get(as-any(E.Unit), "$type")), is-err(get(as-any(Meters(5)), "$val")),
+     is-err(get(as-any(Meters(5)), "$val", 0)), is-err(is-empty(as-any(Meters(0)))),
+     is-err(is-empty(as-any(E.Unit)))]
+}
+all()
+all()"#;
+        assert_same_in_every_engine(
+            source,
+            &val!([
+                3, 4, 2, 1, 3, 2, 2, 2, 9, true, false, true, true, true, true, true, true,
+                true, true, true
+            ]),
+        );
+    }
+
+    /// A refinement's length bounds count what a refined newtype holds,
+    /// not the keys of its tagged form.
+    #[test]
+    fn length_bounds_of_refined_newtypes_count_what_they_hold() {
+        let source = r#"::t ns
+Name type Str
+ShortName type Name where lte(length(%), 5)
+LongName type Name where gte(length(%), 3)
+Tags type Vec
+NonEmptyTags type Tags where gt(length(%), 0)
+as-any fn (x: Any): Any { x }
+all fn (): Vec {
+    [is-err(ShortName(as-any(Name("abcdefghij")))), is-err(ShortName(as-any(Name("abc")))),
+     is-err(LongName(as-any(Name("abcdef")))), is-err(LongName(as-any(Name("ab")))),
+     is-err(NonEmptyTags(as-any(Tags([])))), is-err(NonEmptyTags(as-any(Tags([1]))))]
+}
+all()
+all()"#;
+        assert_same_in_every_engine(source, &val!([true, false, false, true, true, false]));
+    }
+
+    /// A constrained record or enum takes its own values, and record data
+    /// at a parameter, not a value of another type; an alias of one is
+    /// tested by its tag as the type it names is.
+    #[test]
+    fn constrained_records_and_enums_check_the_type_they_are_given() {
+        let source = r#"::t ns
+Meters type Int
+Pos type Int where gt(%, 0)
+Rec type { x: Pos }
+Other type { x: Int }
+RecAlias type Rec
+CE enum { A(Int), B } where not(eq(%, CE.A(0)))
+CEAlias type CE
+E enum { U }
+take-ce fn (e: CE): Str { "ce" }
+take-rec fn (r: Rec): Str { "rec" }
+as-any fn (x: Any): Any { x }
+all fn (): Vec {
+    [is-err(take-ce(as-any(42))), take-ce(as-any(CE.A(1))), take-ce(as-any(CE.B)),
+     is-err(take-ce(as-any(E.U))),
+     is-err(take-rec(as-any(E.U))), is-err(take-rec(as-any(Meters(5)))),
+     is-err(take-rec(as-any(Other({x: 5})))), take-rec(as-any({x: 5})),
+     is-err(take-rec(as-any({x: -5}))), take-rec(as-any(Rec({x: 5}))),
+     is-type(as-any({x: 5}), Rec), is-type(as-any({x: 5}), RecAlias),
+     is-type(as-any(Rec({x: 5})), RecAlias), is-type(as-any(Other({x: 5})), RecAlias),
+     is-type(as-any(42), CEAlias), is-type(as-any(CE.B), CEAlias),
+     match as-any({x: 5}) { RecAlias => { "yes" } _ => { "no" } }]
+}
+all()
+all()"#;
+        assert_same_in_every_engine(
+            source,
+            &val!([
+                true, "ce", "ce", true, true, true, true, "rec", true, "rec", false, false, true,
+                false, false, true, "no"
+            ]),
+        );
+    }
+
+    /// A type over `Any` is a Map only when what it holds is one, and is
+    /// read through to what it holds, however deep, at a built-in type.
+    #[test]
+    fn types_over_any_are_read_through_every_layer() {
+        let source = r#"::t ns
+Meters type Int
+Box type Any
+Box2 type Box
+Pos type Int where gt(%, 0)
+E enum { U, V(Int) }
+take-map fn (m: Map): Str { "map" }
+take-int fn (x: Int): Int { x }
+take-pos fn (x: Pos): Int { x }
+as-any fn (x: Any): Any { x }
+all fn (): Vec {
+    [is-map(as-any(Box(E.U))), is-map(as-any(Box(Meters(5)))), is-map(as-any(Box({a: 1}))),
+     is-type(as-any(Box(E.V(1))), Map), is-err(take-map(as-any(Box(E.U)))),
+     take-map(as-any(Box({a: 1}))),
+     take-int(as-any(Box(Meters(5)))), take-pos(as-any(Box(Meters(5)))),
+     take-int(as-any(Box2(Box(5))))]
+}
+all()
+all()"#;
+        assert_same_in_every_engine(
+            source,
+            &val!([false, false, true, false, true, "map", 5, 5, 5]),
+        );
+    }
+
+    /// A variant holding a record a var import names checks the fields an
+    /// update writes, as one naming the record directly does.
+    #[test]
+    fn updates_of_variants_holding_var_imported_records_check_fields() {
+        let source = r#"::lib ns
+PRec type { y: Int }
+
+::t ns
+PRec ::lib/PRec
+E enum { X(PRec), Y(::lib/PRec) }
+H type { e: E }
+all fn (): Vec {
+    [is-err(assoc-in(H({e: E.X(PRec({y: 1}))}), ["e", "y"], "s")),
+     is-err(assoc-in(H({e: E.Y(PRec({y: 1}))}), ["e", "y"], "s"))]
+}
+all()
+all()"#;
+        assert_same_in_every_engine(source, &val!([true, true]));
+    }
+
+    /// Deep updates, deep merges and walks check the plain fields of the
+    /// typed values they wrote into, and keep what the checks converted.
+    #[test]
+    fn deep_updates_check_and_convert_the_fields_they_write() {
+        let types = "::t ns
+Meters type Int
+Rec type { count: Int, dist: Int }
+Inner type { n: Int }
+Outer type { inner: Inner, tag: Str }
+";
+        let source = format!(
+            "{types}{}",
+            r#"all fn (): Vec {
+    r Rec({count: 1, dist: 2})
+    o Outer({inner: Inner({n: 1}), tag: "a"})
+    [assoc-in(r, ["count"], 5.0), assoc-in(r, ["dist"], Meters(5)),
+     assoc-in(o, ["inner", "n"], 2.0), is-err(assoc-in(o, ["inner", "n"], "bad")),
+     is-err(merge(o, {inner: {n: "bad"}})), merge(o, {inner: {n: 3.0}}),
+     is-err(postwalk-replace({"a": 1}, o)),
+     update-in(o, ["inner", "n"], (n) { add(n, 0.0) })]
+}
+all()
+all()"#
+        );
+        let expected = compile_and_run_with_std(&format!(
+            "{types}{}",
+            r#"[Rec({count: 5, dist: 2}), Rec({count: 1, dist: 5}),
+ Outer({inner: Inner({n: 2}), tag: "a"}), true, true,
+ Outer({inner: Inner({n: 3}), tag: "a"}), true,
+ Outer({inner: Inner({n: 1}), tag: "a"})]"#
+        ))
+        .unwrap();
+        assert_same_in_every_engine(&source, &expected);
+    }
 }
 
 /// Regression tests for a VM bug where a 0-arg lambda defined inside a

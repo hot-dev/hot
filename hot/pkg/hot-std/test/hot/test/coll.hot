@@ -1494,7 +1494,9 @@ meta ["test"] fn () {
     assert-eq("a.example", get-in(order, ["server", "host"]), "get-in walks nested types")
 
     circle CollShape.Circle({radius: 2.0})
-    assert-eq(2.0, get(circle, "radius"), "get reads a variant's fields")
+    assert-eq(2.0, circle.radius, "a dot reads a variant's fields")
+    // A variant is no Map, so `get` refuses it, as its parameter check does.
+    assert(is-err(get(circle, "radius")), "get refuses a variant")
 }
 
 // Updating functions keep the type, like deep-path assignment.

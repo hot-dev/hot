@@ -8189,17 +8189,17 @@ impl VirtualMachine {
                     _ => fast_return_once!(math::is_zero(args)),
                 },
                 "is-empty" => match crate::val::as_collection(&args[0]) {
-                    Val::Vec(v) => fast_return!(coll::fast_is_empty_vec(v)),
-                    Val::Str(s) => fast_return!(coll::fast_is_empty_str(s)),
-                    Val::Map(m) => fast_return!(coll::fast_is_empty_map(m)),
-                    Val::Null => fast_return!(Val::Bool(true)),
+                    Some(Val::Vec(v)) => fast_return!(coll::fast_is_empty_vec(v)),
+                    Some(Val::Str(s)) => fast_return!(coll::fast_is_empty_str(s)),
+                    Some(Val::Map(m)) => fast_return!(coll::fast_is_empty_map(m)),
+                    Some(Val::Null) => fast_return!(Val::Bool(true)),
                     _ if has_std => return None,
                     _ => fast_return_once!(coll::is_empty(args)),
                 },
                 "length" => match crate::val::as_collection(&args[0]) {
-                    Val::Vec(v) => fast_return!(coll::fast_length_vec(v)),
-                    Val::Str(s) => fast_return!(coll::fast_length_str(s)),
-                    Val::Map(m) => fast_return!(coll::fast_length_map(m)),
+                    Some(Val::Vec(v)) => fast_return!(coll::fast_length_vec(v)),
+                    Some(Val::Str(s)) => fast_return!(coll::fast_length_str(s)),
+                    Some(Val::Map(m)) => fast_return!(coll::fast_length_map(m)),
                     _ if has_std => return None,
                     _ => fast_return_once!(coll::length(args)),
                 },
@@ -8264,10 +8264,10 @@ impl VirtualMachine {
                 // Tier 1: collection operations with common type combos
                 match function_name {
                     "get" => match (crate::val::as_collection(&args[0]), &args[1]) {
-                        (Val::Vec(v), Val::Int(i)) => {
+                        (Some(Val::Vec(v)), Val::Int(i)) => {
                             fast_return!(coll::fast_get_vec_int(v, *i))
                         }
-                        (Val::Map(m), key) => fast_return!(coll::fast_get_map(m, key)),
+                        (Some(Val::Map(m)), key) => fast_return!(coll::fast_get_map(m, key)),
                         _ if has_std => return None,
                         _ => fast_return_once!(coll::get(args)),
                     },
