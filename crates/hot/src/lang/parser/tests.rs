@@ -3129,3 +3129,41 @@ fn template_expression_spans_point_into_the_file() {
         (2, position - source.find("msg").unwrap() + 1, position)
     );
 }
+
+/// `Lbl type Str` with its constructors on the next line takes them, as a
+/// record does; an alias followed by another declaration takes none.
+#[test]
+fn test_alias_takes_constructors_on_the_next_line() {
+    let source = r#"
+Lbl type Str
+fn
+(n: Int): Lbl { Lbl(Str(n)) },
+(a: Int, b: Int): Lbl { Lbl(Str(add(a, b))) }
+
+Plain type Int
+
+after fn (): Int { 1 }
+"#;
+    let program = parse_hot(source).expect("parses");
+    let ns = &program.namespaces[&NsPath::new()];
+    let type_def = |name: &str| {
+        ns.scope
+            .vars
+            .iter()
+            .find_map(|(var, value)| match value {
+                Value::TypeDef(def) if var.sym.name() == name => Some(def),
+                _ => None,
+            })
+            .unwrap_or_else(|| panic!("{name} is a type"))
+    };
+    let lbl = type_def("Lbl");
+    assert!(lbl.type_alias.is_some());
+    assert_eq!(lbl.constructor_functions.as_ref().map(Vec::len), Some(2));
+    assert!(type_def("Plain").constructor_functions.is_none());
+    assert!(
+        ns.scope
+            .vars
+            .iter()
+            .any(|(var, value)| var.sym.name() == "after" && matches!(value, Value::Fn(_)))
+    );
+}

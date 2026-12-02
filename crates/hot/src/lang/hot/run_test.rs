@@ -4892,7 +4892,7 @@ local fn (h: Any): Any { Reduced(h).text }
 run fn (): Vec {
     [
         ::a/build(::a/Secret({value: "v"})).kind,
-        ::a/build(::b/make()).kind,
+        is-err(::a/build(::b/make())),
         Str(::a/Secret({value: "v"})),
         ::c/local(::c/Holder({n: 1}))
     ]
@@ -4902,7 +4902,9 @@ run()
 run()"#;
         let expected = Val::vec(vec![
             Val::from("from a"),
-            Val::from("copied"),
+            // `::a`'s arrow isn't `::b/Secret`'s, and no record is copied
+            // into another type.
+            Val::Bool(true),
             Val::from("core str"),
             Val::from("local type"),
         ]);
@@ -7901,6 +7903,23 @@ pmap([1, 2, 3, 4, 5, 6, 7, 8], process)"#;
             core_variables,
             None,
         )
+    }
+
+    /// A type's constructor called with more arguments than any of its
+    /// definitions takes is an error, rather than dropping the extra ones.
+    #[test]
+    fn constructors_reject_extra_arguments() {
+        let types = "::t ns\nRec type { x: Int }\nfn (a: Int, b: Int): Rec { Rec({x: add(a, b)}) }\nMeters type Int\nE enum { V(Int), U }\n";
+        for call in ["call(Rec, [1, 2, 3])", "call(Meters, [1, 2])", "call(E.V, [1, 2])"] {
+            let message = match compile_and_run_with_std(&format!("{types}{call}")) {
+                Err(err) => err,
+                Ok(value) if value.is_err() => format!("{value:?}"),
+                Ok(value) => panic!("{call} gave {value:?}"),
+            };
+            assert!(message.contains("arguments, got"), "{call}: {message}");
+        }
+        let ok = compile_and_run_with_std(&format!("{types}call(Rec, [1, 2]).x")).expect("two arguments");
+        assert_eq!(ok, Val::Int(3));
     }
 }
 

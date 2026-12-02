@@ -66,3 +66,196 @@ meta ["test"] fn () {
     assert-eq("map", record(Point({x: 1, y: 2})), "typed record matches Map")
     assert-eq("any", record("s"), "Str falls back to Any")
 }
+
+// --- Ranking ----------------------------------------------------------------
+// A parameter takes an argument of its own type (exact), a looser one it
+// converts or reads structurally (a union member, a newtype's base, an
+// Int at Dec), or anything (`Any`). A declared type the argument isn't
+// takes nothing, so a call no overload takes enters none of them.
+
+SupportUser ::hot::test::runtime-type-checks-support/User
+twice ::hot::test::runtime-type-checks-support/twice
+
+// The message a call halts with, or "ran".
+halt-message fn (f: Fn, args: Vec): Str {
+    attempt ::hot::internal::exec/contain(f, args)
+    cond {
+        is-err(attempt) => { if-err(attempt, (failure) { failure.msg }) }
+        => { "ran" }
+    }
+}
+
+Draft type {
+    id: Int
+}
+
+Paid type {
+    id: Int,
+    total: Int
+}
+
+Ship type {
+    to: Str
+}
+
+Note type {
+    text: Str
+}
+
+pair fn
+(o: Draft, x: Ship): Str { "draft-ship" },
+(o: Paid, x: Note): Str { "paid-note" }
+
+call-pair fn (o: Any, x: Any): Any { pair(identity(o), identity(x)) }
+
+test-a-record-of-another-type-enters-no-overload
+meta ["test"] fn () {
+    assert-eq("draft-ship", pair(identity(Draft({id: 1})), identity(Ship({to: "a"}))), "both types match")
+    assert(contains(halt-message(call-pair, [Paid({id: 1, total: 2}), Ship({to: "a"})]), "No overload of `pair`"), "a Ship isn't a Note")
+    assert-eq("draft-ship", pair(identity({id: 1}), identity(Ship({to: "a"}))), "a plain Map is record data")
+}
+
+Dial enum { Knob(Int), Off }
+
+knob-or-str fn
+(x: Dial.Knob): Str { "knob" },
+(x: Str): Str { "str" }
+
+numeric fn
+(x: Int | Dec): Str { "num" },
+(x: Str): Str { "str" }
+
+test-a-variant-and-a-bool-reach-only-their-overloads
+meta ["test"] fn () {
+    assert-eq("knob", knob-or-str(identity(Dial.Knob(1))), "the variant itself")
+    assert(is-err(knob-or-str(identity(Dial.Off))), "a sibling variant fails the entry check of the Str overload")
+    assert(is-err(numeric(identity(true))), "a Bool fails the entry check of a built-in overload")
+}
+
+User type {
+    name: Str
+}
+
+greet fn
+(u: User): Str { "local" },
+(u: Any): Str { "any" }
+
+test-a-type-of-the-same-name-elsewhere-is-another-type
+meta ["test"] fn () {
+    assert-eq("local", greet(identity(User({name: "a"}))), "this namespace's User")
+    assert-eq("any", greet(identity(SupportUser({name: "a"}))), "another namespace's User")
+}
+
+Meters type Int
+
+dec-first fn
+(x: Dec): Str { "dec" },
+(x: Str): Str { "str" }
+
+str-first fn
+(x: Str): Str { "str" },
+(x: Dec): Str { "dec" }
+
+int-first fn
+(x: Int): Str { "int" },
+(x: Str): Str { "str" }
+
+int-or-dec fn
+(x: Dec): Str { "dec" },
+(x: Int): Str { "int" }
+
+test-conversions-rank-below-exact-types-in-either-order
+meta ["test"] fn () {
+    assert-eq("dec", dec-first(identity(1)), "an Int at Dec")
+    assert-eq("dec", str-first(identity(1)), "declared second")
+    assert-eq("int", int-first(identity(2.0)), "a whole Dec at Int")
+    assert-eq("int", int-first(identity(Meters(5))), "a newtype at its base")
+    assert-eq("int", int-or-dec(identity(1)), "an exact type over a conversion")
+    assert-eq("dec", int-or-dec(identity(1.5)), "and the other way")
+}
+
+Aa type {
+    a: Int
+}
+
+Bb type {
+    b: Int
+}
+
+Cc type {
+    c: Int
+}
+
+AorB type Aa | Bb
+
+Person type {
+    age: Int
+}
+
+Adult type Person where gte(%.age, 18)
+Pos type Int where gt(%, 0)
+
+union-or-c fn
+(x: AorB): Str { "union" },
+(x: Cc): Str { "c" }
+
+adult-or-c fn
+(x: Adult): Str { "adult" },
+(x: Cc): Str { "c" }
+
+call-adult-or-c fn (x: Any): Any { adult-or-c(identity(x)) }
+
+pos-or-int fn
+(x: Pos): Str { "pos" },
+(x: Int): Str { "int" }
+
+union-arm fn match (x: Any): Str {
+    AorB => { "union" }
+    _ => { "other" }
+}
+
+member-arm fn match (x: Any): Str {
+    Aa => { "a" }
+    _ => { "other" }
+}
+
+test-a-named-union-is-its-members
+meta ["test"] fn () {
+    assert-eq("union", union-or-c(identity(Aa({a: 1}))), "a member enters the union's overload")
+    assert-eq("c", union-or-c(identity(Cc({c: 1}))), "and another type its own")
+    assert(is-type(Aa({a: 1}), AorB), "is-type")
+    assert-eq("union", union-arm(identity(Bb({b: 1}))), "a union arm")
+    assert-eq("other", union-arm(identity(Cc({c: 1}))), "and what isn't a member")
+    built AorB(Aa({a: 1}))
+    assert(is-type(built, Aa), "the constructor keeps the member's tag")
+    assert-eq("a", member-arm(built), "so the member's arm matches")
+    assert(is-type(AorB(identity({b: 2})), Bb), "a plain map builds the member it fits")
+    assert(is-err(AorB(identity({c: 1}))), "and fails when it fits none")
+}
+
+test-a-refinement-overload-takes-what-satisfies-it
+meta ["test"] fn () {
+    assert-eq("adult", adult-or-c(identity(Person({age: 30}))), "a Person who is an Adult")
+    assert(contains(halt-message(call-adult-or-c, [Person({age: 5})]), "No overload"), "one who isn't")
+    assert-eq("pos", pos-or-int(identity(5)), "a Pos over an Int")
+    assert-eq("int", pos-or-int(identity(-5)), "an Int that isn't one")
+}
+
+fn-or-str fn
+(x: Fn): Str { "fn" },
+(x: Str): Str { "str" }
+
+fn-arm fn match (x: Any): Str {
+    Fn => { "fn" }
+    _ => { "other" }
+}
+
+test-every-function-value-is-a-fn
+meta ["test"] fn () {
+    assert(is-fn(add), "a core function")
+    assert(is-fn(twice), "a var-imported function")
+    assert-eq("fn", fn-or-str(identity(length)), "a core function at dispatch")
+    assert-eq("fn", fn-or-str(identity(twice)), "a var-imported one")
+    assert-eq("str", fn-or-str(identity("length")), "a Str stays a Str")
+    assert-eq("fn", fn-arm(identity(twice)), "a Fn arm")
+}

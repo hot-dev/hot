@@ -251,6 +251,14 @@ pub struct Compiler {
     /// Each namespace's aliases, so `::alias/Type` in a constraint resolves
     /// against the namespace that wrote it.
     constraint_ns_aliases: AHashMap<String, crate::lang::ast::NamespaceAliases>,
+    /// Var imports of types (`P ::lib/Pos`): `namespace/name` to the target's
+    /// qualified name, with its namespace alias resolved.
+    constraint_var_imports: AHashMap<String, String>,
+    /// Types declared in the function bodies being compiled, which shadow
+    /// any type of their name.
+    local_type_names: Vec<String>,
+    /// Set when `type_is_constrained` met a type it was still checking.
+    constraint_cycle_seen: bool,
     /// Parameters of the function body being compiled that stay proven, with
     /// their specs (see `constraint_proofs`).
     proven_params: AHashMap<String, Val>,
@@ -287,6 +295,7 @@ pub struct CompilerSeed {
     next_cond_id: u64,
     constraint_type_defs: AHashMap<String, crate::lang::ast::TypeDef>,
     constraint_ns_aliases: AHashMap<String, crate::lang::ast::NamespaceAliases>,
+    constraint_var_imports: AHashMap<String, String>,
 }
 
 impl CompilerSeed {
@@ -416,6 +425,9 @@ impl Compiler {
             shadowing_namespaces: AHashSet::new(),
             non_canonical_predicates: AHashSet::new(),
             constraint_ns_aliases: AHashMap::new(),
+            constraint_var_imports: AHashMap::new(),
+            local_type_names: Vec::new(),
+            constraint_cycle_seen: false,
             proven_params: AHashMap::new(),
             param_annotations: AHashMap::new(),
             callee_param_specs: AHashMap::new(),
@@ -445,6 +457,7 @@ impl Compiler {
             next_cond_id: self.next_cond_id,
             constraint_type_defs: self.constraint_type_defs.clone(),
             constraint_ns_aliases: self.constraint_ns_aliases.clone(),
+            constraint_var_imports: self.constraint_var_imports.clone(),
         }
     }
 
@@ -470,6 +483,7 @@ impl Compiler {
         compiler.next_cond_id = seed.next_cond_id;
         compiler.constraint_type_defs = seed.constraint_type_defs;
         compiler.constraint_ns_aliases = seed.constraint_ns_aliases;
+        compiler.constraint_var_imports = seed.constraint_var_imports;
         compiler
     }
 
@@ -2803,6 +2817,7 @@ impl Compiler {
         self.current_function_params = param_names;
         // Local functions defined in this body stay local to it.
         let saved_local_functions = self.local_function_names.len();
+        let saved_local_types = self.local_type_names.len();
         let saved_local_names = self.local_names.len();
         let local_params = self.non_lazy_param_names(actual_function_id);
         self.local_names.extend(local_params);
@@ -2831,6 +2846,7 @@ impl Compiler {
         // Restore previous function parameters
         self.current_function_params = saved_params;
         self.local_function_names.truncate(saved_local_functions);
+        self.local_type_names.truncate(saved_local_types);
         self.enclosing_bindings.truncate(saved_bindings);
         self.local_names.truncate(saved_local_names);
 
@@ -2957,6 +2973,7 @@ impl Compiler {
         self.current_function_params = param_names;
         // Local functions defined in this body stay local to it.
         let saved_local_functions = self.local_function_names.len();
+        let saved_local_types = self.local_type_names.len();
         let saved_local_names = self.local_names.len();
         let local_params = self.non_lazy_param_names(reserved_id);
         self.local_names.extend(local_params);
@@ -2985,6 +3002,7 @@ impl Compiler {
         // Restore previous function parameters
         self.current_function_params = saved_params;
         self.local_function_names.truncate(saved_local_functions);
+        self.local_type_names.truncate(saved_local_types);
         self.enclosing_bindings.truncate(saved_bindings);
         self.local_names.truncate(saved_local_names);
 
@@ -5483,9 +5501,14 @@ impl Compiler {
         self.compile_lambda_internal(lambda, false)
     }
 
-    /// Compile an expression as a zero-arg thunk for deferred/parallel execution.
-    /// Returns a register containing the LambdaInfo thunk.
-    fn compile_expression_as_thunk(&mut self, expr: &Value) -> Result<RegisterId, String> {
+    /// Compile the value of a binding as a zero-arg thunk for parallel
+    /// execution. Returns a register containing the LambdaInfo thunk. A
+    /// typed binding (`a: Pos …`) checks its value as it would outside it.
+    fn compile_binding_as_thunk(
+        &mut self,
+        expr: &Value,
+        binding: Option<&crate::lang::ast::Var>,
+    ) -> Result<RegisterId, String> {
         // Analyze expression for free variables that need to be captured
         let capture_vars = self.analyze_free_variables_in_value(expr);
 
@@ -5514,6 +5537,10 @@ impl Compiler {
 
         let thunk_instructions: Result<Vec<Instruction>, String> = (|| {
             let body_reg = self.compile_value(expr)?;
+            let body_reg = match binding {
+                Some(var) => self.constrain_binding(var, expr, body_reg),
+                None => body_reg,
+            };
             self.emit_instruction(Instruction::Return { value: body_reg });
             Ok(std::mem::take(&mut self.program.entry_point))
         })();
@@ -5931,6 +5958,11 @@ impl Compiler {
         tracing::trace!("Compiler: Creating type constructor for '{}'", type_name);
         tracing::trace!("Compiler: Type def: {:?}", type_def);
 
+        let qualified = format!("{}/{}", self.current_namespace, type_name);
+        if let Some(meta) = self.type_meta_of(&qualified, type_def) {
+            self.record_type_meta(qualified.clone(), meta);
+        }
+
         // Handle variant union types specially
         if let Some(variants) = &type_def.variants {
             return self.compile_variant_union_type(type_name, variants);
@@ -5967,10 +5999,41 @@ impl Compiler {
         // compiles each declaration. The custom constructors keep the default
         // constructor of the declaration with the fields.
         let custom_with_default = type_def.constructor_functions.is_some() && !is_core_type;
+        // A newtype with custom constructors (`Lbl type Str` with `Lbl type
+        // fn (n: Int)`) keeps its default constructor for its base, under
+        // the key of a constructor taking the base: `Lbl("a")` reaches it
+        // unless a custom constructor takes a `Str` itself. Its declarations
+        // may come in either order, so the default is built from both.
+        let newtype_def = if is_core_type || has_struct_fields || type_def.variants.is_some() {
+            None
+        } else {
+            self.constraint_type_defs
+                .get(&qualified)
+                .filter(|def| {
+                    def.constructor_functions.is_some()
+                        && def.type_alias.is_some()
+                        && def.fields.is_none()
+                        && def.variants.is_none()
+                })
+                .cloned()
+        };
+        let newtype_base_key = newtype_def.as_ref().and_then(|def| {
+            def.type_alias.as_ref().map(|base| {
+                format!(
+                    "{}/1:{}",
+                    constructor_name,
+                    self.signature_param_type(&base.to_string())
+                )
+            })
+        });
         let declared_default = if has_struct_fields || !custom_with_default {
             None
         } else {
-            self.function_mapping.get(&map_typed_key).copied()
+            newtype_base_key
+                .as_ref()
+                .and_then(|key| self.function_mapping.get(key))
+                .or_else(|| self.function_mapping.get(&map_typed_key))
+                .copied()
         };
         let mut default_map_constructor = declared_default;
 
@@ -5979,13 +6042,23 @@ impl Compiler {
                 "Compiler: Creating default Map constructor for type '{}'",
                 constructor_name
             );
-            let default_fn_id =
-                self.create_default_type_constructor(&constructor_name, type_def)?;
+            let default_fn_id = self.create_default_type_constructor(
+                &constructor_name,
+                newtype_def.as_ref().unwrap_or(type_def),
+            )?;
+            if let Some(key) = &newtype_base_key {
+                self.function_mapping
+                    .entry(key.clone())
+                    .or_insert(default_fn_id);
+            }
             default_map_constructor = Some(default_fn_id);
 
-            // Register with type-specific key so it can be found when arg is a Map
-            self.function_mapping
-                .insert(map_typed_key.clone(), default_fn_id);
+            // Register with type-specific key so it can be found when arg is
+            // a Map. A newtype's default takes its base instead.
+            if newtype_base_key.is_none() {
+                self.function_mapping
+                    .insert(map_typed_key.clone(), default_fn_id);
+            }
 
             // Only register at arity key if no explicit constructors will claim it
             if type_def.constructor_functions.is_none() {
@@ -6139,6 +6212,23 @@ impl Compiler {
                 self.function_mapping
                     .insert(map_typed_key.clone(), owner_id);
             }
+        } else if let Some(base_key) = &newtype_base_key {
+            // The base declaration of a newtype whose custom constructors
+            // are declared apart: they keep the name and arity keys.
+            let function_id = match self.function_mapping.get(base_key) {
+                Some(id) => *id,
+                None => {
+                    let id = self.create_default_type_constructor(&constructor_name, type_def)?;
+                    self.function_mapping.insert(base_key.clone(), id);
+                    id
+                }
+            };
+            self.function_mapping
+                .entry(constructor_name.clone())
+                .or_insert(function_id);
+            self.function_mapping
+                .entry(format!("{}/1", constructor_name))
+                .or_insert(function_id);
         } else if !has_struct_fields {
             // No struct fields and no explicit constructors (e.g., empty marker types)
             // Create a simple default constructor
@@ -6178,6 +6268,10 @@ impl Compiler {
                 constructor_name
             );
 
+            // Constraint lookups of its name no longer reach a type declared
+            // at the top of the namespace.
+            self.local_type_names.push(type_name.to_string());
+
             // Emit instruction to register the type constructor in the VM's current scope
             let type_name_id = self.program.add_string_ref(type_name.to_string());
             let constructor_name_id = self.program.add_string_ref(constructor_name.clone());
@@ -6196,6 +6290,17 @@ impl Compiler {
         });
 
         Ok(reg)
+    }
+
+    /// Record a type's kind. A type declared in a function body has the
+    /// qualified name of one declared at the top of its namespace, which
+    /// keeps its own.
+    fn record_type_meta(&mut self, qualified: String, meta: crate::lang::bytecode::TypeMeta) {
+        if self.current_function_name.is_some() {
+            self.program.type_meta.entry(qualified).or_insert(meta);
+        } else {
+            self.program.type_meta.insert(qualified, meta);
+        }
     }
 
     /// Compile a variant union type (tagged union)
@@ -6259,6 +6364,22 @@ impl Compiler {
     ) -> Result<FunctionId, String> {
         let variant_name = variant.name.name();
         let constructor_name = format!("{}.{}", type_name, variant_name);
+        self.record_type_meta(
+            constructor_name.clone(),
+            crate::lang::bytecode::TypeMeta {
+                kind: crate::lang::bytecode::TypeKind::Variant {
+                    enum_name: type_name.to_string(),
+                    payload: variant.type_ref.clone(),
+                },
+                refined: false,
+                open: false,
+            },
+        );
+
+        // An update of the variant checks its payload and enum; building it
+        // checks the enum's `where`.
+        let enum_check =
+            self.register_variant_spec(type_name, &constructor_name, variant.type_ref.as_deref());
 
         tracing::trace!(
             "Compiler: Creating variant constructor '{}' (type_ref: {:?})",
@@ -6285,17 +6406,24 @@ impl Compiler {
             // A payload written as a type expression (`Vec<Ask>`, `Ask?`,
             // `Ask | Bid`) checks its data as a record field of that type
             // would, and takes the data as given, tags included.
-            let payload_expr =
-                crate::lang::parser::parse_type_annotation(type_ref).filter(|expr| {
-                    !matches!(
-                        expr,
-                        TypeExpr::Named(_)
-                            | TypeExpr::Simple(_)
-                            | TypeExpr::Builtin(_)
-                            | TypeExpr::Any
-                    )
-                });
-            let data_reg = if payload_expr.is_some() { 1 } else { 6 };
+            let parsed_payload = crate::lang::parser::parse_type_annotation(type_ref);
+            let payload_expr = parsed_payload.clone().filter(|expr| {
+                !matches!(
+                    expr,
+                    TypeExpr::Named(_) | TypeExpr::Simple(_) | TypeExpr::Builtin(_) | TypeExpr::Any
+                )
+            });
+            // An `Any` payload holds what it's given, an Err included, as an
+            // `Any` field does.
+            let any_payload = matches!(parsed_payload, Some(TypeExpr::Any));
+            // A built-in payload holds what its check gives: the value a
+            // newtype holds, exactly converted numbers.
+            let builtin_payload = matches!(parsed_payload, Some(TypeExpr::Builtin(_)))
+                || matches!(&parsed_payload, Some(TypeExpr::Simple(name) | TypeExpr::Named(name))
+                    if constraint_specs::is_base_type_name(name));
+            // The data goes to the payload's check and constructor with its
+            // tag: a variant of another enum is no value of a newtype.
+            let data_reg = 1;
 
             let associated_type_info = match &payload_expr {
                 Some(expr) => self.build_checked_type_info(expr),
@@ -6344,7 +6472,6 @@ impl Compiler {
                     var_name: data_var_constant,
                 },
                 // R6 = extracted inner value (if input is typed, extract $val; otherwise use as-is)
-                Instruction::ExtractInnerVal { dest: 6, src: 1 },
             ];
             // R9 = the payload, checked against its constraints
             let construct_src = match payload_check {
@@ -6360,20 +6487,35 @@ impl Compiler {
                 }
                 None => data_reg,
             };
-            instructions.extend([
-                // R7 = validate through associated type's constructor using ConstructTyped
-                // This calls e.g. EnumTestCircle({radius: 5.0}) to validate the data
-                // Returns {$type: "Circle", $val: {radius: 5.0}} on success, or error on failure
-                Instruction::ConstructTyped {
-                    dest: 7,
+            if any_payload || builtin_payload {
+                // R8 = the payload as given, or as its check converted it
+                instructions.push(Instruction::Move {
+                    dest: 8,
                     src: construct_src,
-                    type_info: associated_type_info_constant,
-                },
-                // If validation failed (error), return the error immediately
-                Instruction::ReturnIfErr { src: 7 },
-                // R8 = extract just the raw data from the typed result
-                // We want $val to contain raw data like {radius: 5.0}, not {$type: "Circle", $val: {radius: 5.0}}
-                Instruction::ExtractInnerVal { dest: 8, src: 7 },
+                });
+            } else {
+                instructions.extend([
+                    // R7 = validate through associated type's constructor using ConstructTyped
+                    // This calls e.g. EnumTestCircle({radius: 5.0}) to validate the data
+                    // Returns {$type: "Circle", $val: {radius: 5.0}} on success, or error on failure
+                    Instruction::ConstructTyped {
+                        dest: 7,
+                        src: construct_src,
+                        type_info: associated_type_info_constant,
+                    },
+                    // If validation failed (error), return the error immediately
+                    Instruction::ReturnIfErr { src: 7 },
+                ]);
+                instructions.push(if payload_expr.is_some() {
+                    // A type expression's value is kept as it's built.
+                    Instruction::Move { dest: 8, src: 7 }
+                } else {
+                    // R8 = extract just the raw data from the typed result
+                    // We want $val to contain raw data like {radius: 5.0}, not {$type: "Circle", $val: {radius: 5.0}}
+                    Instruction::ExtractInnerVal { dest: 8, src: 7 }
+                });
+            }
+            instructions.extend([
                 // R2 = empty map for result
                 Instruction::LoadConst {
                     dest: 2,
@@ -6406,9 +6548,20 @@ impl Compiler {
                     index: 5, // $val key
                     value: 8, // raw data extracted from typed result
                 },
-                // Return the result map
-                Instruction::Return { value: 2 },
             ]);
+            match enum_check {
+                Some(spec) => instructions.extend([
+                    Instruction::CheckConstraint {
+                        dest: 10,
+                        src: 2,
+                        spec,
+                        test: false,
+                    },
+                    Instruction::Return { value: 10 },
+                ]),
+                // Return the result map
+                None => instructions.push(Instruction::Return { value: 2 }),
+            }
 
             FunctionInfo {
                 name: constructor_name.clone(),
@@ -6421,13 +6574,49 @@ impl Compiler {
                 lazy_params: vec![false],
                 flow_type: None,
                 instructions,
-                register_count: 10,
+                register_count: 11,
                 moves: Vec::new(),
                 source: None,
             }
         } else {
             // Unit variant: takes no arguments, returns {$type: "::namespace/Type.Variant"}
             let empty_map_constant = self.program.add_constant(Constant::Val(Val::map_empty()));
+            let mut instructions = vec![
+                // R0 = empty map for result
+                Instruction::LoadConst {
+                    dest: 0,
+                    constant: empty_map_constant,
+                },
+                // R1 = $type key
+                Instruction::LoadConst {
+                    dest: 1,
+                    constant: type_key_constant,
+                },
+                // R2 = full type name
+                Instruction::LoadConst {
+                    dest: 2,
+                    constant: type_name_constant,
+                },
+                // Set $type field on result map
+                Instruction::SetElement {
+                    collection: 0,
+                    index: 1, // $type key
+                    value: 2, // full type name
+                },
+            ];
+            match enum_check {
+                Some(spec) => instructions.extend([
+                    Instruction::CheckConstraint {
+                        dest: 3,
+                        src: 0,
+                        spec,
+                        test: false,
+                    },
+                    Instruction::Return { value: 3 },
+                ]),
+                // Return the result map
+                None => instructions.push(Instruction::Return { value: 0 }),
+            }
 
             FunctionInfo {
                 name: constructor_name.clone(),
@@ -6439,38 +6628,18 @@ impl Compiler {
                 return_type: 0,
                 lazy_params: vec![],
                 flow_type: None,
-                instructions: vec![
-                    // R0 = empty map for result
-                    Instruction::LoadConst {
-                        dest: 0,
-                        constant: empty_map_constant,
-                    },
-                    // R1 = $type key
-                    Instruction::LoadConst {
-                        dest: 1,
-                        constant: type_key_constant,
-                    },
-                    // R2 = full type name
-                    Instruction::LoadConst {
-                        dest: 2,
-                        constant: type_name_constant,
-                    },
-                    // Set $type field on result map
-                    Instruction::SetElement {
-                        collection: 0,
-                        index: 1, // $type key
-                        value: 2, // full type name
-                    },
-                    // Return the result map
-                    Instruction::Return { value: 0 },
-                ],
-                register_count: 3,
+                instructions,
+                register_count: 4,
                 moves: Vec::new(),
                 source: None,
             }
         };
 
         self.program.functions.push(function_info);
+        // An `Any` payload receives an Err as it is (see `any_payload`).
+        if variant.type_ref.as_deref().map(str::trim) == Some("Any") {
+            self.program.result_params.insert(function_id, vec![true]);
+        }
 
         // Register function in mapping
         self.function_mapping
@@ -6513,8 +6682,8 @@ impl Compiler {
         );
 
         // `where` constraints: a constrained alias checks the value and keeps
-        // it a plain base value; a constrained struct checks its input before
-        // constructing it, as an alias does whose contents need building.
+        // it a plain base value; a constrained struct checks the value it
+        // built, as an alias does whose contents need building.
         let check = self.constructor_check_constant(&type_tag_name);
         if let Some(check) = check
             && self.is_plain_alias(&type_tag_name)
@@ -6556,6 +6725,14 @@ impl Compiler {
         // Format: {$type: "TypeName", $fields: {field_name: {$type: "FieldType", ...}, ...}}
         let type_info = self.build_type_info(&type_tag_name, type_def);
         let type_info_constant = self.program.add_constant(Constant::Val(type_info));
+        if type_def.fields.is_some()
+            && let Some(crate::lang::bytecode::TypeMeta {
+                kind: crate::lang::bytecode::TypeKind::Struct { info },
+                ..
+            }) = self.program.type_meta.get_mut(&type_tag_name)
+        {
+            *info = Some(type_info_constant);
+        }
 
         let function_info = FunctionInfo {
             name: constructor_name.to_string(),
@@ -6568,23 +6745,25 @@ impl Compiler {
             lazy_params: vec![false],
             flow_type: None, // Type constructors are not flow functions
             instructions: match check {
-                // Check the input, then construct from the checked value.
+                // Construct first, so an arrow from another type fires and
+                // a missing field reports as missing, then check the built
+                // value.
                 Some(check) => vec![
                     Instruction::LoadVar {
                         dest: 1,
                         var_name: self.program.add_constant(Constant::Val(Val::from("data"))),
                     },
-                    Instruction::CheckConstraint {
+                    Instruction::ConstructTyped {
                         dest: 2,
                         src: 1,
-                        spec: check,
-                        test: false,
+                        type_info: type_info_constant,
                     },
                     Instruction::ReturnIfErr { src: 2 },
-                    Instruction::ConstructTyped {
+                    Instruction::CheckConstraint {
                         dest: 0,
                         src: 2,
-                        type_info: type_info_constant,
+                        spec: check,
+                        test: false,
                     },
                     Instruction::Return { value: 0 },
                 ],
@@ -6764,6 +6943,12 @@ impl Compiler {
                         Val::map_empty()
                     }
                 } else if self.names_constrained_alias(name) {
+                    // A refinement of a record, an enum or a type over a
+                    // built-in one (`d: Draft where …`) builds a value of
+                    // that type; its constraint is checked once it's built.
+                    if let Some(target) = self.refinement_target(name) {
+                        return self.build_field_type_info_from_expr(&target, include_builtin);
+                    }
                     // A constrained alias's values stay plain base values; the
                     // constructor's constraint check already validated them.
                     // Its constructor is still what builds their contents.
@@ -7777,6 +7962,12 @@ impl Compiler {
 
                 // Now set the property in the intermediate object
                 self.compile_deep_set_recursive(intermediate_reg, right, value_reg)?;
+                // A typed value the set failed to update is now its
+                // `ConstraintError`, which no container stores as a field:
+                // the error is the result.
+                self.emit_instruction(Instruction::ReturnIfErr {
+                    src: intermediate_reg,
+                });
 
                 // Finally, store the modified intermediate object back
                 // We need to set it back at the left path
@@ -7968,6 +8159,7 @@ impl Compiler {
                     right_requires_existing,
                 )?;
                 self.compile_deep_path_set_back(parent_reg, right, value_reg)?;
+                self.emit_instruction(Instruction::ReturnIfErr { src: parent_reg });
 
                 // Now set the modified parent back
                 self.compile_deep_path_set_back(base_reg, left, parent_reg)?;
@@ -9067,7 +9259,8 @@ impl Compiler {
                     );
 
                     // Compile the value expression as a thunk (zero-arg lambda)
-                    let thunk_reg = self.compile_expression_as_thunk(value_expr)?;
+                    let thunk_reg =
+                        self.compile_binding_as_thunk(value_expr, Some(&var_ref.var))?;
 
                     if self.emitting_function_body || self.compiling_top_level_value {
                         self.local_names.push(var_name.to_string());

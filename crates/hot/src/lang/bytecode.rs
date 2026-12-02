@@ -561,7 +561,9 @@ pub mod param_mask {
     pub const BYTE: u32 = 1 << 8;
 
     /// Whether `value`'s kind is in `mask`, reading it in place. A tagged
-    /// value is a `Map`.
+    /// value is in no mask: whether a record, a newtype or a variant fits
+    /// depends on its type (see `VirtualMachine::check_param_value`), so it
+    /// always takes the checked path.
     #[inline]
     pub fn accepts(value: &Val, mask: u32) -> bool {
         let bit = match value {
@@ -571,6 +573,7 @@ pub mod param_mask {
             Val::Dec(_) => DEC,
             Val::Str(_) => STR,
             Val::Vec(_) => VEC,
+            Val::Map(map) if crate::val::tagged_type_name(map).is_some() => return false,
             Val::Map(_) => MAP,
             Val::Bytes(_) => BYTES,
             Val::Byte(_) => BYTE,
@@ -587,6 +590,68 @@ pub mod param_mask {
         }
         matches!(value, Val::Vec(items) if items.iter().all(|item| accepts(item, mask)))
     }
+}
+
+/// What a declared type is, for runtime checks that must tell a record from
+/// a newtype or an enum variant. All three are tagged Maps: a record is
+/// `{$type, $val: Map}`, a newtype `{$type, $val: <base value>}`, a variant
+/// `{$type: "E.V", $val}` or, without a payload, `{$type: "E.V"}`.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub enum TypeKind {
+    /// A record, `T type { ... }`, a marker with no fields included.
+    Struct {
+        /// The type info its default constructor builds from (`$fields`,
+        /// `$checks`, `$required`, `$all_fields`; see
+        /// `Compiler::build_type_info`), when it has one.
+        info: Option<ConstantId>,
+    },
+    /// An enum, by its variants' names. Its values are its variants.
+    Enum { variants: Vec<String> },
+    /// A variant of the enum `enum_name`, with its payload's annotation, or
+    /// `None` for a unit variant.
+    Variant {
+        enum_name: String,
+        payload: Option<String>,
+    },
+    /// A type over a built-in one, directly or through other such types
+    /// (`Meters type Int`, `Tags type Vec<Str>`, `Dist type Meters`, `Box
+    /// type Any`). Its values are tagged; `base` is the built-in annotation
+    /// they hold (`Int`, `Vec<Str>`, `Int | Str`, `Any`).
+    Newtype { base: String },
+    /// A type that names another one: a refinement or alias whose values
+    /// stay plain (`Pos type Int where …` has the target `Int`), or an alias
+    /// of a declared type, by its qualified name.
+    Alias { target: String },
+    /// A union, whose members are annotations with declared types qualified
+    /// (`Order type Draft | Paid`, `Fruit type "apple" | "pear"`).
+    Union { members: Vec<String> },
+}
+
+/// A declared type's kind, and how it was declared.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct TypeMeta {
+    pub kind: TypeKind,
+    /// Declared with a `where` clause.
+    pub refined: bool,
+    /// Declared `open`: an open enum or literal union.
+    pub open: bool,
+}
+
+/// How a runtime check reads a value by its tag (see
+/// `BytecodeProgram::tag_class`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TagClass {
+    /// A record, or a type naming one: a structural `Map`.
+    Record,
+    /// A type over a built-in one: its `$val` is a value of that type.
+    Newtype,
+    /// An enum variant, or an `Err`/`Ok`.
+    Variant,
+    /// A tag no check reads through: a function alias, a union's or an
+    /// enum's own name.
+    Other,
+    /// A tag no declaration in this program names.
+    Unknown,
 }
 
 /// Constant pool entry for storing literal values
@@ -1107,6 +1172,9 @@ pub struct BytecodeProgram {
     /// For each function with a parameter declared `Result`, which ones are.
     /// Such a parameter receives its argument as it is, an Err included.
     pub result_params: AHashMap<FunctionId, Vec<bool>>,
+    /// Each declared type's kind, by qualified name: records, enums and
+    /// their variants, newtypes, aliases and unions.
+    pub type_meta: AHashMap<String, TypeMeta>,
     /// Content-hash index over `constants` so `add_constant` dedup is O(1)
     /// instead of a linear scan (which made pool construction quadratic on
     /// large programs). Values are candidate ids sharing a hash; equality is
@@ -1563,6 +1631,7 @@ impl BytecodeProgram {
             constraint_types: Vec::new(),
             local_functions: AHashSet::new(),
             result_params: AHashMap::new(),
+            type_meta: AHashMap::new(),
             constant_index: AHashMap::new(),
             jit_shared: JitShareSlot::default(),
         }
@@ -1735,6 +1804,53 @@ impl BytecodeProgram {
                 .and_then(|flags| flags.get(index))
                 .copied()
                 .unwrap_or(false)
+    }
+
+    /// The kind of the type `name` comes to through aliases of declared
+    /// types: an alias of a record is a record.
+    pub fn resolved_type_kind(&self, name: &str) -> Option<&TypeKind> {
+        let mut kind = &self.type_meta.get(name)?.kind;
+        for _ in 0..32 {
+            match kind {
+                TypeKind::Alias { target } => match self.type_meta.get(target.as_str()) {
+                    Some(meta) => kind = &meta.kind,
+                    None => return Some(kind),
+                },
+                _ => return Some(kind),
+            }
+        }
+        None
+    }
+
+    /// How a runtime check reads a value tagged `name`. A tag of no type
+    /// declared here is a variant by its `Enum.Variant` form, and otherwise
+    /// `Unknown`, for the caller to read by shape.
+    pub fn tag_class(&self, name: &str) -> TagClass {
+        if name == "::hot::type/FunctionAlias" {
+            return TagClass::Other;
+        }
+        match self.resolved_type_kind(name) {
+            Some(TypeKind::Struct { .. }) => TagClass::Record,
+            Some(TypeKind::Newtype { .. }) => TagClass::Newtype,
+            Some(TypeKind::Variant { .. }) => TagClass::Variant,
+            // A union's constructor tags record data with the union's name.
+            Some(TypeKind::Union { members }) if !members.is_empty() => {
+                let records = members.iter().all(|member| {
+                    matches!(
+                        self.resolved_type_kind(member),
+                        Some(TypeKind::Struct { .. })
+                    )
+                });
+                if records {
+                    TagClass::Record
+                } else {
+                    TagClass::Other
+                }
+            }
+            Some(_) => TagClass::Other,
+            None if crate::val::names_variant(name) => TagClass::Variant,
+            None => TagClass::Unknown,
+        }
     }
 
     /// Get the size in bytes of the bytecode program

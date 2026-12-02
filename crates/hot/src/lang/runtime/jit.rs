@@ -688,7 +688,7 @@ struct JitHelperRefs {
     failure_err: FuncRef,
     consume_err: FuncRef,
     owned_raw_arg: FuncRef,
-    self_tail_owned_arg: FuncRef,
+    self_call_owned_arg: FuncRef,
     call_vm_by_name: FuncRef,
     promote_to_owned: FuncRef,
     make_vec: FuncRef,
@@ -776,7 +776,7 @@ impl JitHelperRefs {
             self.failure_err,
             self.consume_err,
             self.owned_raw_arg,
-            self.self_tail_owned_arg,
+            self.self_call_owned_arg,
             self.promote_to_owned,
             self.make_vec,
             self.make_map,
@@ -2695,8 +2695,8 @@ fn compile_with_return_kind(
     builder.symbol("hot_jit_consume_err", hot_jit_consume_err as *const u8);
     builder.symbol("hot_jit_owned_raw_arg", hot_jit_owned_raw_arg as *const u8);
     builder.symbol(
-        "hot_jit_self_tail_owned_arg",
-        hot_jit_self_tail_owned_arg as *const u8,
+        "hot_jit_self_call_owned_arg",
+        hot_jit_self_call_owned_arg as *const u8,
     );
     builder.symbol(
         "hot_jit_call_vm_by_name",
@@ -3280,11 +3280,8 @@ contained_helpers! {
     hot_jit_ensure_result = hot_jit_ensure_result_body(
         val_ptr: i64
     ) -> HALT_SENTINEL;
-    hot_jit_self_tail_owned_arg = hot_jit_self_tail_owned_arg_body(
-        function_id: i64, index: i64, tagged_only: i64, raw: i64
-    ) -> HALT_SENTINEL;
     hot_jit_owned_raw_arg = hot_jit_owned_raw_arg_body(
-        raw: i64, kind: i64, out: *mut u8
+        function_id: i64, index: i64, raw: i64, kind: i64, out: *mut u8
     ) -> HALT_SENTINEL;
     hot_jit_dot_set = hot_jit_dot_set_body(
         obj_ptr: i64, key_ptr: i64, val_ptr: i64
@@ -3297,10 +3294,10 @@ contained_helpers! {
     ) -> HALT_SENTINEL;
     hot_jit_construct_typed = hot_jit_construct_typed_body(
         src_ptr: i64, type_info_ptr: i64
-    ) -> helper_panic_err();
+    ) -> HALT_SENTINEL;
     hot_jit_is_type_check = hot_jit_is_type_check_body(
         val_ptr: i64, type_path_ptr: i64
-    ) -> 0;
+    ) -> HALT_SENTINEL;
     hot_jit_check_constraint = hot_jit_check_constraint_body(
         src_ptr: i64, spec_ptr: i64, test: i64
     ) -> HALT_SENTINEL;
@@ -3754,13 +3751,20 @@ unsafe extern "C" fn hot_jit_consume_err(raw: i64, consumer: i64, payload: i64, 
     unsafe { hot_jit_failure_err() }
 }
 
-/// A self tail call passes an owned value to a parameter the compiled loop
-/// holds raw (an Int, Bool, Dec or Null, as `kind` names it with a
-/// `HELPER_VAL_KIND_*`): prepare it as the interpreter's call would. Writes
-/// the raw value to `out` (an i64, or a D256 for a Dec) and returns 0, halts
-/// on an Err (`HALT_SENTINEL`), or returns 1 for a value of another type,
-/// which the call passes through the VM. Borrows `raw`.
-unsafe fn hot_jit_owned_raw_arg_body(raw: i64, kind: i64, out: *mut u8) -> i64 {
+/// A self tail call passes an owned value to parameter `index` of
+/// `function_id` that the compiled loop holds raw (an Int, Bool, Dec or Null,
+/// as `kind` names it with a `HELPER_VAL_KIND_*`): prepare it as the
+/// interpreter's call would. Writes the raw value to `out` (an i64, or a D256
+/// for a Dec) and returns 0, halts on an Err (`HALT_SENTINEL`) naming the
+/// parameter, or returns 1 for a value of another type, which the call passes
+/// through the VM. Borrows `raw`.
+unsafe fn hot_jit_owned_raw_arg_body(
+    function_id: i64,
+    index: i64,
+    raw: i64,
+    kind: i64,
+    out: *mut u8,
+) -> i64 {
     let vm_ptr = get_jit_vm_ptr();
     if vm_ptr.is_null() || out.is_null() {
         return 1;
@@ -3770,6 +3774,11 @@ unsafe fn hot_jit_owned_raw_arg_body(raw: i64, kind: i64, out: *mut u8) -> i64 {
     }
     let vm = unsafe { &mut *vm_ptr };
     let value = unsafe { &*(raw as *const Val) };
+    if value.is_err() {
+        // The run now holds the failure.
+        vm.consume_err_for_function(function_id as FunctionId, index as usize, value);
+        return HALT_SENTINEL;
+    }
     match (kind, vm.unwrap_result_if_ok(value)) {
         // The run now holds the failure.
         (_, Err(_)) => HALT_SENTINEL,
@@ -3790,32 +3799,66 @@ unsafe fn hot_jit_owned_raw_arg_body(raw: i64, kind: i64, out: *mut u8) -> i64 {
     }
 }
 
-/// A self tail call passes an owned value to a parameter the compiled loop
-/// holds owned, and an arrow can reach that parameter: apply it, as the
-/// interpreter's call would, without nesting a call per iteration. `tagged_only`
-/// says only a tagged value can need one (`ParamArrows::FromTagged`). Returns an
-/// owned handle to the value the loop goes on with, or `HALT_SENTINEL` if the
-/// arrow fails. Borrows `raw`.
-unsafe fn hot_jit_self_tail_owned_arg_body(
+/// A self call passes an owned value to a parameter compiled code holds
+/// owned: prepare it as the interpreter's call would (Ok unwraps, Err halts
+/// with the parameter named, unless the parameter keeps its argument), and
+/// apply the arrow that can reach it, without nesting a call. `arrows` is a
+/// `param_arrows_code`. Returns an owned handle to the value the call passes,
+/// or `HALT_SENTINEL` if preparing it halts. Borrows `raw`.
+unsafe fn hot_jit_self_call_owned_arg_body(
     function_id: i64,
     index: i64,
-    tagged_only: i64,
+    arrows: i64,
     raw: i64,
 ) -> i64 {
     let vm_ptr = get_jit_vm_ptr();
     if raw != 0 && !vm_ptr.is_null() {
         let value = unsafe { &*(raw as *const Val) };
-        if tagged_only != 0 && !matches!(value, Val::Map(_)) {
-            return unsafe { hot_jit_clone_owned_val(raw) };
-        }
+        let arrows = match arrows {
+            1 => ParamArrows::FromTagged,
+            2 => ParamArrows::FromAny,
+            _ => ParamArrows::None,
+        };
         let vm = unsafe { &mut *vm_ptr };
-        match vm.coerce_self_tail_arg(function_id as u32, index as usize, value) {
-            Ok(Some(coerced)) => return new_owned_val(coerced),
+        match vm.prepare_self_call_arg(function_id as u32, index as usize, value, arrows) {
+            Ok(Some(prepared)) => return new_owned_val(prepared),
             Ok(None) => {}
             Err(err) => return vm_runtime_error_to_halt(vm, err),
         }
     }
     unsafe { hot_jit_clone_owned_val(raw) }
+}
+
+/// `hot_jit_self_call_owned_arg_body`, contained (see `contained_helpers!`)
+/// past its usual case: an argument with nothing to prepare is cloned
+/// without the panic guard's cost, which a loop pays on every iteration.
+unsafe extern "C" fn hot_jit_self_call_owned_arg(
+    function_id: i64,
+    index: i64,
+    arrows: i64,
+    raw: i64,
+) -> i64 {
+    let vm_ptr = get_jit_vm_ptr();
+    if raw != 0
+        && arrows == param_arrows_code(ParamArrows::None)
+        && !vm_ptr.is_null()
+        && !unsafe { &*vm_ptr }.self_call_arg_needs_preparing(unsafe { &*(raw as *const Val) })
+    {
+        return unsafe { hot_jit_clone_owned_val(raw) };
+    }
+    contain_helper_panic(
+        || HALT_SENTINEL,
+        || unsafe { hot_jit_self_call_owned_arg_body(function_id, index, arrows, raw) },
+    )
+}
+
+/// The `arrows` argument of `hot_jit_self_call_owned_arg`.
+fn param_arrows_code(arrows: ParamArrows) -> i64 {
+    match arrows {
+        ParamArrows::None => 0,
+        ParamArrows::FromTagged => 1,
+        ParamArrows::FromAny => 2,
+    }
 }
 
 unsafe extern "C" fn hot_jit_drop_owned_val(raw: i64) {
@@ -4051,9 +4094,10 @@ unsafe fn hot_jit_call_vm_body(function_id: i64, args_ptr: *const i64, args_coun
     // Same runtime overload dispatch and implicit coercion as the
     // interpreter's CallUserFunction, with the arguments prepared for the
     // overload called.
-    let function_id = vm
-        .overload_for_args(function_id as u32, &args)
-        .unwrap_or(function_id as u32);
+    let function_id = match vm.overload_for_args(function_id as u32, &args) {
+        Ok(chosen) => chosen.unwrap_or(function_id as u32),
+        Err(err) => return vm_error_to_owned_val(err, error_capture),
+    };
     let target = crate::lang::runtime::vm::CallTarget::Function(function_id);
     let prepared = vm
         .prepare_call_args(target, args)
@@ -4509,7 +4553,10 @@ unsafe fn hot_jit_construct_typed_body(src_ptr: i64, type_info_ptr: i64) -> i64 
     let type_info_val = unsafe { &*(type_info_ptr as *const Val) };
     match vm.construct_typed_recursive(src_val, type_info_val) {
         Ok(result) => new_owned_val(result),
-        Err(err) => new_owned_val(Val::err(Val::Str(err.to_string().into()))),
+        // A constructor that halted (a missing function, say) halts here
+        // too, as the interpreter's does, under an error capture as well:
+        // an Err value is a constructor's result, never its failure.
+        Err(err) => vm_runtime_error_to_halt(vm, err),
     }
 }
 
@@ -4526,10 +4573,11 @@ unsafe fn hot_jit_check_constraint_body(src_ptr: i64, spec_ptr: i64, test: i64) 
     let vm = unsafe { &mut *vm_ptr };
     let value = unsafe { &*(src_ptr as *const Val) }.clone();
     let spec = unsafe { &*(spec_ptr as *const Val) };
-    let error_capture = vm.error_capture_active;
+    // A halt halts under an error capture too: the interpreter captures
+    // only a call's failure.
     match vm.execute_check_constraint(value, spec, test != 0) {
         Ok(result) => new_owned_val(result),
-        Err(err) => vm_error_to_owned_val(err, error_capture),
+        Err(err) => vm_runtime_error_to_halt(vm, err),
     }
 }
 
@@ -4550,12 +4598,12 @@ unsafe fn hot_jit_check_param_body(src_ptr: i64, spec_ptr: i64, mask: i64, each:
     }
     let vm = unsafe { &mut *vm_ptr };
     let spec = unsafe { &*(spec_ptr as *const Val) };
-    let error_capture = vm.error_capture_active;
     use crate::lang::runtime::vm::ParamCheck;
+    // A halt halts under an error capture too, as in `check_constraint`.
     match vm.check_param_value(value.clone(), spec, mask as u32) {
         Ok(ParamCheck::Passed) => 0,
         Ok(ParamCheck::Converted(value) | ParamCheck::Failed(value)) => new_owned_val(value),
-        Err(err) => vm_error_to_owned_val(err, error_capture),
+        Err(err) => vm_runtime_error_to_halt(vm, err),
     }
 }
 
@@ -4624,18 +4672,17 @@ unsafe fn hot_jit_is_type_check_body(val_ptr: i64, type_path_ptr: i64) -> i64 {
     if vm_ptr.is_null() {
         return 0;
     }
-    let vm = unsafe { &*vm_ptr };
+    let vm = unsafe { &mut *vm_ptr };
     let val = unsafe { &*(val_ptr as *const Val) };
     let type_path_val = unsafe { &*(type_path_ptr as *const Val) };
     let expected_type = match type_path_val {
         Val::Str(s) => s.as_ref().to_string(),
         _ => return 0,
     };
-    let actual_type = vm.get_value_type_path(val);
-    if actual_type == expected_type || actual_type.starts_with(&format!("{}.", expected_type)) {
-        1
-    } else {
-        0
+    // A type defined in terms of itself halts, as in the interpreter.
+    match vm.value_is_of_type(val, &expected_type) {
+        Ok(matches) => i64::from(matches),
+        Err(err) => vm_runtime_error_to_halt(vm, err),
     }
 }
 
@@ -5423,14 +5470,14 @@ fn declare_jit_helpers(
             func,
             ptr_ty,
             "hot_jit_owned_raw_arg",
-            &[types::I64, types::I64, ptr_ty],
+            &[types::I64, types::I64, types::I64, types::I64, ptr_ty],
             &[types::I64],
         )?,
-        self_tail_owned_arg: declare_helper_func(
+        self_call_owned_arg: declare_helper_func(
             module,
             func,
             ptr_ty,
-            "hot_jit_self_tail_owned_arg",
+            "hot_jit_self_call_owned_arg",
             &[types::I64, types::I64, types::I64, types::I64],
             &[types::I64],
         )?,
@@ -7830,6 +7877,7 @@ impl<'a> EmitCtx<'a> {
         {
             self.relies_on_expected_return = true;
             self.emit_self_call_cancel_poll(builder);
+            let prepared = self.prepare_self_call_owned_args(builder, args_start, args_count)?;
             let (result_kind, raw, error_info) = emit_self_recursive_call(
                 builder,
                 self.ptr_ty,
@@ -7843,6 +7891,7 @@ impl<'a> EmitCtx<'a> {
                 &self.register_kinds,
                 args_start,
                 args_count,
+                &prepared,
                 self.call_frame,
             )?;
             let err_use = self.numeric_err_use(instructions, ip, dest);
@@ -8015,6 +8064,66 @@ impl<'a> EmitCtx<'a> {
         builder.seal_block(resume);
     }
 
+    /// The owned arguments of a native self call, each prepared as the
+    /// interpreter's call prepares it (see `hot_jit_self_call_owned_arg`):
+    /// an owned handle per owned parameter, which the call takes, and `None`
+    /// for a raw one. A halt releases the handles made before it and returns
+    /// the failure from the frame.
+    fn prepare_self_call_owned_args(
+        &self,
+        builder: &mut FunctionBuilder<'_>,
+        args_start: u32,
+        args_count: u8,
+    ) -> Result<Vec<Option<cranelift_codegen::ir::Value>>, String> {
+        let mut prepared = Vec::with_capacity(usize::from(args_count));
+        let mut made = Vec::new();
+        for idx in 0..usize::from(args_count) {
+            let reg = args_start + idx as u32;
+            let owned = self.signature.args.get(idx).and_then(|arg| arg.raw_kind())
+                == Some(RawKind::OwnedVal);
+            if !owned || self.register_kind(reg)? != RawKind::OwnedVal {
+                prepared.push(None);
+                continue;
+            }
+            let raw = self.reg_value(builder, reg)?;
+            let arrows = self.call_scope.names.param_arrows.get(idx);
+            let arrows = arrows.copied().unwrap_or(ParamArrows::None);
+            let callee = builder
+                .ins()
+                .iconst(types::I64, i64::from(self.function_id));
+            let index = builder.ins().iconst(types::I64, idx as i64);
+            let arrows = builder.ins().iconst(types::I64, param_arrows_code(arrows));
+            let call = builder.ins().call(
+                self.helper_refs.self_call_owned_arg,
+                &[callee, index, arrows, raw],
+            );
+            let value = builder.inst_results(call)[0];
+            let halt_block = builder.create_block();
+            let cont_block = builder.create_block();
+            let is_halt = builder.ins().icmp_imm_s(
+                cranelift_codegen::ir::condcodes::IntCC::Equal,
+                value,
+                HALT_SENTINEL,
+            );
+            builder
+                .ins()
+                .brif(is_halt, halt_block, &[], cont_block, &[]);
+            builder.switch_to_block(halt_block);
+            builder.seal_block(halt_block);
+            for &earlier in &made {
+                drop_owned_raw(builder, &self.helper_refs, earlier);
+            }
+            let return_block = builder.create_block();
+            builder.ins().jump(return_block, &[]);
+            self.emit_halt_return(builder, return_block);
+            builder.switch_to_block(cont_block);
+            builder.seal_block(cont_block);
+            made.push(value);
+            prepared.push(Some(value));
+        }
+        Ok(prepared)
+    }
+
     /// Handle a self-recursive CallUserFunction (used by both body and thunk).
     fn emit_self_call(
         &mut self,
@@ -8030,6 +8139,7 @@ impl<'a> EmitCtx<'a> {
         })?;
         self.relies_on_expected_return = true;
         self.emit_self_call_cancel_poll(builder);
+        let prepared = self.prepare_self_call_owned_args(builder, args_start, args_count)?;
         let (result_kind, raw, error_info) = emit_self_recursive_call(
             builder,
             self.ptr_ty,
@@ -8043,6 +8153,7 @@ impl<'a> EmitCtx<'a> {
             &self.register_kinds,
             args_start,
             args_count,
+            &prepared,
             self.call_frame,
         )?;
         let err_use = self.numeric_err_use(instructions, ip, dest);
@@ -8863,7 +8974,11 @@ impl<'a> EmitCtx<'a> {
                         .call(self.helper_refs.is_type_check, &[val_owned, type_owned]);
                     let result = builder.inst_results(call)[0];
                     self.drop_owned_temps(builder, &[val_temp, type_temp]);
+                    let halt_block = emit_halt_check(builder, result);
                     self.define_register(builder, *dest, RawKind::Bool, result)?;
+                    self.jump_to_next(builder, ip)?;
+                    self.emit_halt_return(builder, halt_block);
+                    return Ok(EmitResult::Handled);
                 }
                 self.jump_to_next(builder, ip)?;
                 Ok(EmitResult::Handled)
@@ -9277,6 +9392,7 @@ impl<'a> EmitCtx<'a> {
                     .call(self.helper_refs.construct_typed, &[src_val, type_info_raw]);
                 let result = builder.inst_results(call)[0];
                 self.drop_owned_temps(builder, &[src_temp]);
+                self.emit_halt_exit_before_redefining(builder, result);
                 self.define_register(builder, *dest, RawKind::OwnedVal, result)?;
                 self.jump_to_next(builder, ip)?;
                 Ok(EmitResult::Handled)
@@ -10700,9 +10816,12 @@ fn build_supported_body(
                     let kind = builder
                         .ins()
                         .iconst(types::I64, helper_value_kind(param_kind));
-                    let call = builder
-                        .ins()
-                        .call(ctx.helper_refs.owned_raw_arg, &[raw, kind, out]);
+                    let callee = builder.ins().iconst(types::I64, i64::from(function_id));
+                    let index = builder.ins().iconst(types::I64, idx as i64);
+                    let call = builder.ins().call(
+                        ctx.helper_refs.owned_raw_arg,
+                        &[callee, index, raw, kind, out],
+                    );
                     let status = builder.inst_results(call)[0];
                     halts.push(emit_halt_check(builder, status));
                     let other_block = *through_vm.get_or_insert_with(|| builder.create_block());
@@ -10717,9 +10836,11 @@ fn build_supported_body(
                     };
                     unboxed.insert(idx, value);
                 }
-                // An owned argument that an arrow can reach gets it here,
-                // before the loop lets go of anything. A later arrow's failure
-                // releases what the earlier ones made.
+                // An owned argument is prepared here as the interpreter's call
+                // prepares it (Ok unwraps, Err halts, an arrow that can reach
+                // the parameter applies), before the loop lets go of
+                // anything. A later argument's failure releases what the
+                // earlier ones made.
                 let mut arrow_halts = Vec::new();
                 let mut coerced = Vec::new();
                 for (idx, &(_, param_kind)) in param_locals
@@ -10727,21 +10848,19 @@ fn build_supported_body(
                     .enumerate()
                     .take(usize::from(*args_count))
                 {
-                    let arrows = ctx.call_scope.names.param_arrows.get(idx);
-                    let arrows = arrows.copied().unwrap_or(ParamArrows::None);
-                    if param_kind != RawKind::OwnedVal || arrows == ParamArrows::None {
+                    if param_kind != RawKind::OwnedVal {
                         continue;
                     }
+                    let arrows = ctx.call_scope.names.param_arrows.get(idx);
+                    let arrows = arrows.copied().unwrap_or(ParamArrows::None);
                     let reg = *args_start + idx as u32;
                     let raw = ctx.reg_value(builder, reg)?;
                     let callee = builder.ins().iconst(types::I64, i64::from(function_id));
                     let index = builder.ins().iconst(types::I64, idx as i64);
-                    let tagged_only = builder
-                        .ins()
-                        .iconst(types::I64, i64::from(arrows == ParamArrows::FromTagged));
+                    let arrows = builder.ins().iconst(types::I64, param_arrows_code(arrows));
                     let call = builder.ins().call(
-                        ctx.helper_refs.self_tail_owned_arg,
-                        &[callee, index, tagged_only, raw],
+                        ctx.helper_refs.self_call_owned_arg,
+                        &[callee, index, arrows, raw],
                     );
                     let value = builder.inst_results(call)[0];
                     arrow_halts.push((emit_halt_check(builder, value), coerced.clone()));
@@ -11008,10 +11127,11 @@ fn spec_keeps_raw_kind(program: &BytecodeProgram, node: &Val, kind: RawKind, dep
             let Some(Val::Str(name)) = get_val(node, "type") else {
                 return false;
             };
+            // The last entry for a name, as the VM's spec cache keeps it.
             program
                 .constraint_types
                 .iter()
-                .find(|(type_name, _)| type_name.as_str() == name.as_ref())
+                .rfind(|(type_name, _)| type_name.as_str() == name.as_ref())
                 .and_then(|(_, id)| match program.constants.get(*id as usize) {
                     Some(Constant::Val(spec)) => Some(spec),
                     _ => None,
@@ -13235,6 +13355,7 @@ fn emit_self_recursive_call(
     register_kinds: &[Option<RawKind>],
     args_start: u32,
     args_count: u8,
+    prepared: &[Option<cranelift_codegen::ir::Value>],
     call_frame: CallFrame,
 ) -> SelfRecursiveCallResult {
     if usize::from(args_count) != signature.args.len() {
@@ -13280,10 +13401,13 @@ fn emit_self_recursive_call(
                     .stack_store(ptr_ty, zero, slot, arg_layout.offset(idx)? as i32);
             }
             RawKind::OwnedVal => {
-                let cloned = clone_owned_raw(builder, helper_refs, raw);
+                let passed = match prepared.get(idx).copied().flatten() {
+                    Some(value) => value,
+                    None => clone_owned_raw(builder, helper_refs, raw),
+                };
                 builder
                     .ins()
-                    .stack_store(ptr_ty, cloned, slot, arg_layout.offset(idx)? as i32);
+                    .stack_store(ptr_ty, passed, slot, arg_layout.offset(idx)? as i32);
             }
             RawKind::TypeTag | RawKind::StringConst => {
                 return Err("JIT self-recursive internal tokens not supported".to_string());

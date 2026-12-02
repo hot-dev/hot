@@ -1,0 +1,5 @@
+// A real namespace whose name runtime-type-checks.hot also uses as an alias
+// of another one: constraint lookups through the alias must not reach it.
+::rtcdecoy ns
+
+Pos type Int where gt(%, 0)

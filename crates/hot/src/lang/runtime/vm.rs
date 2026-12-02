@@ -784,8 +784,12 @@ pub const DEFAULT_ENGINE_THREADS: usize = 4;
 struct OverloadCandidate {
     function_id: FunctionId,
     /// Declared parameter types (`Str`, `Int | Dec`, `Str?`, ...), each member
-    /// resolved in the overload's namespace (`::a/Type`).
+    /// resolved in the overload's namespace (`::a/Type`), with unions and
+    /// aliases of declared types replaced by their members.
     param_types: Vec<String>,
+    /// For each parameter, the members of its type that are tested against
+    /// the argument: refinements, literal unions and aliases of them.
+    tested: Vec<Vec<String>>,
     lazy_params: Vec<bool>,
 }
 
@@ -799,16 +803,24 @@ struct OverloadSet {
     /// fewer than `arity`, or any number more.
     variadic: bool,
     candidates: Vec<OverloadCandidate>,
+    /// Some parameter's type is tested against its argument, so a choice
+    /// depends on the values and not only their types.
+    tested: bool,
 }
 
 /// How specifically a declared parameter type accepts an argument; lower is
-/// more specific.
-const OVERLOAD_RANK_EXACT: u32 = 0;
-const OVERLOAD_RANK_LOOSE: u32 = 1;
-const OVERLOAD_RANK_ANY: u32 = 2;
-/// A custom type that isn't the argument's. It may be an alias or a literal
-/// union, so it accepts, and counts as `OVERLOAD_RANK_ANY`; see `OverloadFit`.
-const OVERLOAD_RANK_UNKNOWN: u32 = 3;
+/// more specific. A refinement (`Pos type Int where …`) or literal union the
+/// argument satisfies is more specific than its base type.
+const OVERLOAD_RANK_REFINED: u32 = 0;
+const OVERLOAD_RANK_EXACT: u32 = 1;
+/// A union or nullable type naming the argument's type, a record at `Map`,
+/// or a type the parameter converts the argument to: an `Int` at `Dec`, a
+/// whole `Dec` at `Int`, a type over a built-in one at that built-in one.
+const OVERLOAD_RANK_LOOSE: u32 = 2;
+const OVERLOAD_RANK_ANY: u32 = 3;
+/// A type name no declaration here resolves. It accepts, as gradual typing
+/// does, behind `Any`; see `OverloadFit`.
+const OVERLOAD_RANK_UNKNOWN: u32 = 4;
 /// A built-in type the argument reaches only through an arrow. It outweighs any
 /// number of parameters that accept their arguments as they are.
 const OVERLOAD_RANK_ARROW: u32 = 1 << 16;
@@ -840,6 +852,7 @@ impl OverloadCandidate {
         maps: &[bool],
         variadic: bool,
         arrow_to: impl Fn(&str, &str) -> bool,
+        rank: impl Fn(usize, &str, &str, bool) -> Option<u32>,
     ) -> Option<OverloadFit> {
         if !variadic && self.param_types.len() != names.len() {
             return None;
@@ -865,7 +878,7 @@ impl OverloadCandidate {
                 continue;
             }
             fit.own_types &= declared.as_str() == name.as_ref();
-            let rank = overload_param_rank(declared, name, maps.get(i).copied().unwrap_or(false));
+            let rank = rank(i, declared, name, maps.get(i).copied().unwrap_or(false));
             let arrow = coerces
                 && matches!(rank, None | Some(OVERLOAD_RANK_UNKNOWN))
                 && arrow_to(name, declared);
@@ -926,11 +939,46 @@ fn short_type_name(path: &str) -> &str {
     path.rsplit('/').next().unwrap_or(path)
 }
 
+/// What `overload_param_rank` knows of the program's types.
+struct RankTypes<'a> {
+    program: &'a BytecodeProgram,
+    /// Whether the argument satisfies a tested member of the declared type
+    /// (see `OverloadCandidate::tested`); `None` for any other member.
+    tested: &'a dyn Fn(&str) -> Option<bool>,
+}
+
+/// Whether a built-in type name is one a dispatch name can be.
+fn is_builtin_dispatch_type(name: &str) -> bool {
+    matches!(
+        name,
+        "Str"
+            | "Int"
+            | "Dec"
+            | "Bool"
+            | "Null"
+            | "Vec"
+            | "Map"
+            | "Bytes"
+            | "Byte"
+            | "Fn"
+            | "Namespace"
+            | "Var"
+            | "Iter"
+    )
+}
+
 /// Rank how the declared parameter type `declared` accepts an argument with
-/// dispatch type name `actual`. Only builtin type names reject: a custom name
-/// may be a type alias, a literal union of builtin values, or the target of a
-/// coercion arrow, so it accepts as `OVERLOAD_RANK_UNKNOWN`.
-fn overload_param_rank(declared: &str, actual: &str, is_map: bool) -> Option<u32> {
+/// dispatch type name `actual`, as the parameter's check would take it: a
+/// refinement or literal union by testing the argument, a declared record,
+/// enum, variant or type over a built-in one by its tag, a built-in type with
+/// the conversions a parameter makes. A name no declaration resolves accepts,
+/// behind `Any`.
+fn overload_param_rank(
+    declared: &str,
+    actual: &str,
+    is_map: bool,
+    types: &RankTypes<'_>,
+) -> Option<u32> {
     let declared = declared.trim();
     if declared.is_empty() || declared == "Any" || actual == "Any" {
         return Some(OVERLOAD_RANK_ANY);
@@ -951,6 +999,12 @@ fn overload_param_rank(declared: &str, actual: &str, is_map: bool) -> Option<u32
         let name = short_type_name(path);
         let rank = if name == "Any" {
             Some(OVERLOAD_RANK_ANY)
+        } else if let Some(satisfied) = (types.tested)(path) {
+            satisfied.then_some(if single {
+                OVERLOAD_RANK_REFINED
+            } else {
+                OVERLOAD_RANK_LOOSE
+            })
         } else if declared_type_matches(path, actual) {
             // The same type, or a variant of the declared enum (`Shape.Circle`).
             Some(if single {
@@ -961,22 +1015,60 @@ fn overload_param_rank(declared: &str, actual: &str, is_map: bool) -> Option<u32
         } else if name == "Map" && is_map {
             // A typed record is structurally a Map.
             Some(OVERLOAD_RANK_LOOSE)
+        } else if actual == "Map"
+            && matches!(
+                types.program.resolved_type_kind(path),
+                Some(crate::lang::bytecode::TypeKind::Struct { .. })
+            )
+        {
+            // A plain Map is a record's data, as a record parameter takes it.
+            Some(OVERLOAD_RANK_LOOSE)
+        } else if is_builtin_dispatch_type(name) && !path.contains('.') {
+            // What the parameter's check converts: a type over a built-in
+            // one to the value it holds, and exact numbers.
+            let held = match types.program.type_meta.get(actual).map(|meta| &meta.kind) {
+                Some(crate::lang::bytecode::TypeKind::Newtype { base }) => Some(base.as_str()),
+                _ => None,
+            };
+            let converts = |kind: &str| {
+                kind == name || matches!((kind, name), ("Int", "Dec") | ("Dec", "Int"))
+            };
+            let accepted = converts(actual)
+                || held.is_some_and(|held| {
+                    split_top_level(held, '|').into_iter().any(|kind| {
+                        let kind = kind.trim().trim_end_matches('?');
+                        let kind = kind.split('<').next().unwrap_or(kind).trim();
+                        kind == "Any" || converts(kind)
+                    })
+                });
+            accepted.then_some(OVERLOAD_RANK_LOOSE)
+        } else if path == "::hot::type/Result" {
+            // A Result parameter receives any argument as it is.
+            Some(OVERLOAD_RANK_ANY)
+        } else if path == "::hot::type/Result.Ok" && !actual.starts_with("::hot::type/Result.Err") {
+            // Any value but an `Err` is an `Ok` (`is-ok(5)`).
+            Some(OVERLOAD_RANK_LOOSE)
+        } else if let Some(crate::lang::bytecode::TypeKind::Newtype { base }) =
+            types.program.resolved_type_kind(path)
+            && is_builtin_dispatch_type(actual)
+        {
+            // A type over a built-in one takes a plain value its base takes,
+            // as its parameter check does (`Num type Int | Dec` takes 1).
+            let accepted = split_top_level(base, '|').into_iter().any(|kind| {
+                let optional = kind.trim().ends_with('?');
+                let kind = kind.trim().trim_end_matches('?');
+                let kind = kind.split('<').next().unwrap_or(kind).trim();
+                kind == "Any"
+                    || kind == actual
+                    || (optional && actual == "Null")
+                    || matches!((kind, actual), ("Int", "Dec") | ("Dec", "Int"))
+            });
+            accepted.then_some(OVERLOAD_RANK_LOOSE)
+        } else if types.program.resolved_type_kind(path).is_some() {
+            // A declared type the argument isn't.
+            None
         } else {
-            unknown |= !matches!(
-                name,
-                "Str"
-                    | "Int"
-                    | "Dec"
-                    | "Bool"
-                    | "Null"
-                    | "Vec"
-                    | "Map"
-                    | "Bytes"
-                    | "Byte"
-                    | "Fn"
-                    | "Namespace"
-                    | "Var"
-            );
+            unknown = true;
             None
         };
         best = match (best, rank) {
@@ -988,7 +1080,7 @@ fn overload_param_rank(declared: &str, actual: &str, is_map: bool) -> Option<u32
 }
 
 /// Split `s` on `sep` outside `<...>`, where type parameters can contain it.
-fn split_top_level(s: &str, sep: char) -> Vec<&str> {
+pub(crate) fn split_top_level(s: &str, sep: char) -> Vec<&str> {
     let mut parts = Vec::new();
     let mut depth = 0usize;
     let mut start = 0;
@@ -1108,6 +1200,10 @@ pub struct VirtualMachine {
     /// Suppress automatic Result checking during lazy thunk evaluation
     /// Set while a `where` predicate runs (see `constraints`).
     constraint: Option<constraints::ConstraintGuard>,
+    /// Set while a check runs as a test (`is-type`, a `match` arm): a value
+    /// must be of its type as it is, with no conversion and no newtype read
+    /// through to its base.
+    pub(crate) exact_check: bool,
     /// Constraint specs of named types, from the program's table.
     constraint_spec_cache: constraints::ConstraintSpecCache,
     /// Set by `ProvenArgs` for the call that follows it.
@@ -1147,7 +1243,8 @@ pub struct VirtualMachine {
     overload_set_cache: AHashMap<FunctionId, Option<std::rc::Rc<OverloadSet>>>,
     /// Overload chosen per (resolved function, runtime argument type names)
     /// hash, so repeated calls skip ranking.
-    overload_choice_cache: AHashMap<u64, FunctionId>,
+    /// `None` where no overload accepts the arguments' types.
+    overload_choice_cache: AHashMap<u64, Option<FunctionId>>,
     /// Indices into `function_mapping` sorted by key, so the keys sharing a
     /// `name/N` prefix are found by binary search. Built on first use or
     /// shared directly from `CachedBytecode`.
@@ -1453,6 +1550,7 @@ impl VirtualMachine {
             call_function_depth: 0,
             error_capture_active: false,
             constraint: None,
+            exact_check: false,
             constraint_spec_cache: Default::default(),
             pending_proven: None,
             entry_proven: None,
@@ -3680,7 +3778,7 @@ impl VirtualMachine {
                 // parameters: one that declares a `Result` receives an Err.
                 // `coerce_call_args` then applies any implicit arrows to the
                 // parameters of the function called.
-                if let Some(chosen) = self.overload_for_args(function_id, &args) {
+                if let Some(chosen) = self.overload_for_args(function_id, &args)? {
                     function_id = chosen;
                 }
                 let args = self.prepare_call_args(CallTarget::Function(function_id), args)?;
@@ -4128,15 +4226,10 @@ impl VirtualMachine {
                     }
                 };
 
-                // Get the actual type path of the value
-                let actual_type_path = self.get_value_type_path(&val);
-
-                // Check for match:
-                // 1. Exact match: actual == expected (e.g., "Int" == "Int")
-                // 2. Type-level match: actual starts with expected + "."
-                //    (e.g., "Result.Ok" starts with "Result.")
-                let is_match = actual_type_path == expected_type_path
-                    || actual_type_path.starts_with(&format!("{}.", expected_type_path));
+                // The same type, a variant of the enum named ("Result.Ok"
+                // for "Result"), a member of a union named, or a record for
+                // `Map` (see `value_is_of_type`).
+                let is_match = self.value_is_of_type(&val, &expected_type_path)?;
 
                 self.set_register(dest, Val::Bool(is_match))?;
                 self.instruction_pointer += 1;
@@ -5196,6 +5289,12 @@ impl VirtualMachine {
                 if let Some(coerced) = self.coerce_tagged_via_arrow(data, existing, &type_name)? {
                     return Ok(coerced);
                 }
+
+                // A record or variant of another type is no value of this
+                // one: its fields aren't copied across under a new tag.
+                if self.refuses_foreign_tag(&type_name, existing) {
+                    return Ok(self.constructor_mismatch(&type_name, data));
+                }
             }
 
             // Check if this type has a direct constructor (struct types do)
@@ -5379,16 +5478,41 @@ impl VirtualMachine {
         {
             return Ok(coerced);
         }
+        if let Val::Map(m) = data
+            && let Some(existing) = crate::val::tagged_type_name(m)
+            && self.refuses_foreign_tag(&type_name, existing)
+        {
+            return Ok(self.constructor_mismatch(&type_name, data));
+        }
 
-        // A type over a built-in one holds a value of it, whatever tag that
-        // value came with.
+        // A union of declared types is structural: its constructor checks a
+        // value against the members and returns a member's value, never one
+        // tagged with the union's name.
+        if let Some(constructed) = self.construct_declared_union(data, &type_name)? {
+            return Ok(constructed);
+        }
+        // A type over `Any` holds the value as it's given, tags included.
+        if matches!(
+            self.program.resolved_type_kind(&type_name),
+            Some(crate::lang::bytecode::TypeKind::Newtype { base }) if base.trim() == "Any"
+        ) && !type_info_map.contains_key(&Val::from("$base"))
+        {
+            if let Val::Map(m) = data
+                && crate::val::tagged_type_name(m) == Some(type_name.as_str())
+            {
+                return Ok(data.clone());
+            }
+            return Ok(Val::map_from_iter([
+                (Val::from("$type"), Val::from(type_name)),
+                (Val::from("$val"), data.clone()),
+            ]));
+        }
+
+        // A type over a built-in one holds a value of it: another such
+        // type's value gives the value it holds. A record or a variant is
+        // checked as it is, and fails a built-in base.
         if let Some(check) = type_info_map.get(&Val::from("$base")) {
-            let held = match data {
-                Val::Map(m) if crate::val::tagged_type_name(m).is_some() => {
-                    m.get(&Val::from("$val")).unwrap_or(data)
-                }
-                _ => data,
-            };
+            let held = self.newtype_inner(data).unwrap_or(data);
             let value = match self.check_declared_base(held, check, &type_name)? {
                 Ok(value) => value,
                 Err(error) => return Ok(error),
@@ -5613,6 +5737,109 @@ impl VirtualMachine {
         Ok(Val::map(result_map))
     }
 
+    /// `U(value)` for a union `U` with a declared member: the value itself
+    /// when it's already one of the members (`U(A(a: 1))` stays an `A`),
+    /// else the one declared member whose constructor builds it. `None` for
+    /// any other type, which its own constructor builds.
+    fn construct_declared_union(&mut self, data: &Val, type_name: &str) -> VmResult<Option<Val>> {
+        let members = match self.program.resolved_type_kind(type_name) {
+            Some(crate::lang::bytecode::TypeKind::Union { members })
+                if members
+                    .iter()
+                    .any(|member| self.program.type_meta.contains_key(member.as_str())) =>
+            {
+                members.clone()
+            }
+            _ => return Ok(None),
+        };
+        if self.value_is_of_type(data, type_name)? {
+            return Ok(Some(data.clone()));
+        }
+        let mut built = Vec::new();
+        let mut failure = None;
+        for member in &members {
+            if !self.program.type_meta.contains_key(member.as_str()) {
+                continue;
+            }
+            let reference = Val::map_from_iter([(Val::from("$type"), Val::from(member.as_str()))]);
+            let constructed = self.construct_typed_recursive(data, &reference)?;
+            if constructed.is_err() {
+                failure.get_or_insert(constructed);
+            } else {
+                built.push(constructed);
+            }
+        }
+        Ok(Some(match built.len() {
+            1 => built.remove(0),
+            0 => match failure {
+                // One declared member: its own refusal says why.
+                Some(error) if members.len() == 1 => error,
+                _ => self.constructor_mismatch(type_name, data),
+            },
+            _ => self.union_ambiguity(type_name, data),
+        }))
+    }
+
+    /// Whether a record or enum type must refuse a value tagged `existing`:
+    /// a record or variant of another type (a variant of another enum, for an
+    /// enum), which no constructor of `type_name` is declared to take. The
+    /// caller has tried a `existing -> type_name` arrow. A type over a
+    /// built-in one is read as the value it holds, and an `Ok` as its value.
+    fn refuses_foreign_tag(&self, type_name: &str, existing: &str) -> bool {
+        use crate::lang::bytecode::{TagClass, TypeKind};
+        if existing.starts_with("::hot::type/Result.") {
+            return false;
+        }
+        let canonical = |name: &str| -> String {
+            let mut name = name.to_string();
+            for _ in 0..32 {
+                match self.program.type_meta.get(&name).map(|meta| &meta.kind) {
+                    Some(TypeKind::Alias { target })
+                        if self.program.type_meta.contains_key(target.as_str()) =>
+                    {
+                        name = target.clone();
+                    }
+                    _ => break,
+                }
+            }
+            name
+        };
+        let (target, tag) = (canonical(type_name), canonical(existing));
+        if tag == target
+            || tag
+                .strip_prefix(target.as_str())
+                .is_some_and(|rest| rest.starts_with('.'))
+        {
+            return false;
+        }
+        let foreign = matches!(
+            (
+                self.program.tag_class(existing),
+                self.program.resolved_type_kind(type_name),
+            ),
+            (TagClass::Record, Some(TypeKind::Struct { .. }))
+                | (
+                    TagClass::Variant,
+                    Some(TypeKind::Struct { .. } | TypeKind::Enum { .. })
+                )
+        );
+        foreign && !self.has_constructor_taking(type_name, existing)
+    }
+
+    /// Whether `type_name` has a one-argument constructor declared to take a
+    /// value of the type `existing` (or of its enum).
+    fn has_constructor_taking(&self, type_name: &str, existing: &str) -> bool {
+        let prefix = format!("{type_name}/1:");
+        self.function_mapping.keys().any(|key| {
+            key.strip_prefix(prefix.as_str()).is_some_and(|declared| {
+                split_top_level(declared, '|').into_iter().any(|member| {
+                    let member = member.trim().trim_end_matches('?');
+                    !matches!(member, "Map" | "Any") && declared_type_matches(member, existing)
+                })
+            })
+        })
+    }
+
     /// The first Err among the items of a `Vec<T>` or values of a `Map<K, V>`
     /// that `type_info` builds, at any depth. An Err is no `T`: it stops the
     /// construction as itself, and isn't read as the data it carries.
@@ -5744,6 +5971,18 @@ impl VirtualMachine {
         match constructed_matches.len() {
             1 => Ok(constructed_matches.remove(0)),
             0 => {
+                // A whole Dec is an Int member's value, as at an `Int` field.
+                if let Val::Dec(d) = data
+                    && d.floor() == *d
+                    && let Ok(n) = d.to_i64()
+                    && members.iter().any(|member| {
+                        Self::type_info_type_name(member)
+                            .and_then(Self::normalized_builtin_type_name)
+                            == Some("Int")
+                    })
+                {
+                    return Ok(Val::Int(n));
+                }
                 for member in after_records {
                     let constructed = self.construct_typed_recursive(data, member)?;
                     if !constructed.is_err() {
@@ -6872,6 +7111,8 @@ impl VirtualMachine {
                     Some(function_id) => {
                         let function_id = self
                             .overload_for_args(function_id, args)
+                            .ok()
+                            .flatten()
                             .unwrap_or(function_id);
                         self.kept_args(CallTarget::Function(function_id), args)
                     }
@@ -7048,7 +7289,7 @@ impl VirtualMachine {
         args: &[Val],
     ) -> VmResult<Val> {
         let function_id = self
-            .overload_for_args(function_id, args)
+            .overload_for_args(function_id, args)?
             .unwrap_or(function_id);
         self.dispatch_cache.insert(cache_key, function_id);
         self.execute_compiled_user_function(function_id, args)
@@ -7116,7 +7357,7 @@ impl VirtualMachine {
                         .unwrap_or(function_id)
                 };
                 let function_id = self
-                    .overload_for_args(function_id, args)
+                    .overload_for_args(function_id, args)?
                     .unwrap_or(function_id);
                 return self.execute_user_function_cached(cache_key, function_id, args);
             } else {
@@ -7797,7 +8038,7 @@ impl VirtualMachine {
                     .unwrap_or(function_id)
             };
             let function_id = self
-                .overload_for_args(function_id, &args)
+                .overload_for_args(function_id, &args)?
                 .unwrap_or(function_id);
             let cache_key = Self::dispatch_cache_key(function_name, &args);
             self.dispatch_cache.insert(cache_key, function_id);
@@ -7811,7 +8052,7 @@ impl VirtualMachine {
                     .get(&format!("{}/{}", function_name, args.len()))
         {
             let function_id = self
-                .overload_for_args(function_id, &args)
+                .overload_for_args(function_id, &args)?
                 .unwrap_or(function_id);
             let cache_key = Self::dispatch_cache_key(function_name, &args);
             self.dispatch_cache.insert(cache_key, function_id);
@@ -7832,7 +8073,7 @@ impl VirtualMachine {
             && let Some(function_id) = self.find_best_function_overload(name, &args)
         {
             let function_id = self
-                .overload_for_args(function_id, &args)
+                .overload_for_args(function_id, &args)?
                 .unwrap_or(function_id);
             return self.execute_user_function(function_id, args.into());
         }
@@ -7853,7 +8094,7 @@ impl VirtualMachine {
                 // An arity match ignores the argument types; prefer the
                 // overload that fits them, as a direct call does.
                 let function_id = self
-                    .overload_for_args(function_id, &args)
+                    .overload_for_args(function_id, &args)?
                     .unwrap_or(function_id);
                 return self.execute_compiled_user_function_given(function_id, args);
             }
@@ -8303,6 +8544,8 @@ impl VirtualMachine {
         let function_id = self.find_best_function_overload(function_name, args)?;
         Some(
             self.overload_for_args(function_id, args)
+                .ok()
+                .flatten()
                 .unwrap_or(function_id),
         )
     }
@@ -8351,7 +8594,7 @@ impl VirtualMachine {
                 function_id
             );
             let function_id = self
-                .overload_for_args(function_id, args)
+                .overload_for_args(function_id, args)?
                 .unwrap_or(function_id);
             return self.execute_user_function(function_id, args.into());
         }
@@ -8431,7 +8674,7 @@ impl VirtualMachine {
                         // An arity match ignores the argument types; prefer the
                         // overload that fits them, as a direct call does.
                         let function_id = self
-                            .overload_for_args(function_id, args)
+                            .overload_for_args(function_id, args)?
                             .unwrap_or(function_id);
                         return self.execute_compiled_user_function(function_id, args);
                     }
@@ -8818,7 +9061,12 @@ impl VirtualMachine {
         set
     }
 
-    fn build_overload_set(&self, function_id: FunctionId) -> Option<OverloadSet> {
+    fn build_overload_set(&mut self, function_id: FunctionId) -> Option<OverloadSet> {
+        // A local function shadows any top-level one of its name: it never
+        // shares a set with them, and they never dispatch to it.
+        if self.program.local_functions.contains(&function_id) {
+            return None;
+        }
         let info = self.program.functions.get(function_id as usize)?;
         let variadic = info.is_variadic;
         let arity = info.arity as usize;
@@ -8854,7 +9102,7 @@ impl VirtualMachine {
         }
         // An untyped overload has no typed key; it owns the arity-only key.
         let untyped = arity_key_owner.filter(|id| !typed.contains_key(id));
-        let mut candidates: Vec<OverloadCandidate> = typed
+        let declared: Vec<(FunctionId, Vec<String>)> = typed
             .iter()
             .map(|(&id, types)| {
                 let params = split_top_level(types, ',')
@@ -8864,58 +9112,135 @@ impl VirtualMachine {
                 (id, params)
             })
             .chain(untyped.map(|id| (id, vec!["Any".to_string(); arity])))
-            .filter_map(|(id, param_types): (FunctionId, Vec<String>)| {
-                let overload = self.program.functions.get(id as usize)?;
-                (overload.is_variadic == variadic && param_types.len() == arity).then(|| {
-                    OverloadCandidate {
-                        function_id: id,
-                        param_types: param_types
-                            .iter()
-                            .map(|declared| self.dispatch_param_type(&overload.namespace, declared))
-                            .collect(),
-                        lazy_params: overload.lazy_params.clone(),
-                    }
-                })
-            })
             .collect();
+        let mut candidates = Vec::new();
+        for (id, param_types) in declared {
+            if self.program.local_functions.contains(&id) {
+                continue;
+            }
+            let Some(overload) = self.program.functions.get(id as usize) else {
+                continue;
+            };
+            if overload.is_variadic != variadic || param_types.len() != arity {
+                continue;
+            }
+            let namespace = overload.namespace.clone();
+            let lazy_params = overload.lazy_params.clone();
+            let mut resolved = Vec::with_capacity(param_types.len());
+            let mut tested = Vec::with_capacity(param_types.len());
+            for declared in &param_types {
+                let (param, members) = self.dispatch_param_type(&namespace, declared);
+                resolved.push(param);
+                tested.push(members);
+            }
+            candidates.push(OverloadCandidate {
+                function_id: id,
+                param_types: resolved,
+                tested,
+                lazy_params,
+            });
+        }
         candidates.sort_by_key(|c| c.function_id);
         candidates.dedup_by_key(|c| c.function_id);
         let belongs = candidates.iter().any(|c| c.function_id == function_id);
+        let tested = candidates
+            .iter()
+            .any(|c| c.tested.iter().any(|members| !members.is_empty()));
         (candidates.len() > 1 && belongs).then_some(OverloadSet {
             prefix,
             arity,
             variadic,
             candidates,
+            tested,
         })
     }
 
     /// A declared parameter type with each member of a union or nullable type
     /// resolved in the overload's `namespace`, for `overload_param_rank`, through
     /// any namespaces that re-export it: a value is tagged with the type's own
-    /// path. Generic arguments play no part in dispatch and are dropped.
-    fn dispatch_param_type(&self, namespace: &str, declared: &str) -> String {
+    /// path. Generic arguments play no part in dispatch and are dropped. A
+    /// union of declared types is replaced by its members (unions are
+    /// structural), and an alias by its target. Also returns the members
+    /// tested against the argument: refinements, literal unions and aliases
+    /// composed of them.
+    fn dispatch_param_type(&mut self, namespace: &str, declared: &str) -> (String, Vec<String>) {
         // The cap only bounds imports that form a cycle.
         const MAX_REEXPORTS: usize = 16;
         let (body, nullable) = match declared.strip_suffix('?') {
             Some(body) => (body, "?"),
             None => (declared, ""),
         };
-        let members: Vec<String> = split_top_level(body, '|')
-            .into_iter()
-            .map(|member| {
-                let written = member.split('<').next().unwrap_or(member).trim();
-                let mut path = self.param_type_path(namespace, written);
-                for _ in 0..MAX_REEXPORTS {
-                    let next = self.param_type_path(namespace, &path);
-                    if next == path {
-                        break;
-                    }
-                    path = next;
+        let mut members = Vec::new();
+        let mut tested = Vec::new();
+        let mut nullable = nullable.to_string();
+        for member in split_top_level(body, '|') {
+            let written = member.split('<').next().unwrap_or(member).trim();
+            let mut path = self.param_type_path(namespace, written);
+            for _ in 0..MAX_REEXPORTS {
+                let next = self.param_type_path(namespace, &path);
+                if next == path {
+                    break;
                 }
-                path
-            })
-            .collect();
-        format!("{}{nullable}", members.join(" | "))
+                path = next;
+            }
+            self.expand_dispatch_member(path, &mut members, &mut tested, &mut nullable, 0);
+        }
+        (format!("{}{nullable}", members.join(" | ")), tested)
+    }
+
+    /// Add a qualified member of a declared parameter type to `members`,
+    /// replacing a union of declared types by its members and an alias by
+    /// its target; a member with a constraint of its own stays, in `tested`.
+    fn expand_dispatch_member(
+        &mut self,
+        path: String,
+        members: &mut Vec<String>,
+        tested: &mut Vec<String>,
+        nullable: &mut String,
+        depth: usize,
+    ) {
+        use crate::lang::bytecode::TypeKind;
+        // Only a type defined in terms of itself nests this deep.
+        const MAX_DEPTH: usize = 16;
+        if depth < MAX_DEPTH && self.is_tested_type(&path) {
+            tested.push(path.clone());
+            members.push(path);
+            return;
+        }
+        let kind = self
+            .program
+            .type_meta
+            .get(&path)
+            .map(|meta| meta.kind.clone());
+        match kind {
+            Some(TypeKind::Union { members: parts }) if depth < MAX_DEPTH => {
+                for part in parts {
+                    for part in split_top_level(&part, '|') {
+                        let part = part.trim();
+                        let part = match part.strip_suffix('?') {
+                            Some(inner) => {
+                                *nullable = "?".to_string();
+                                inner
+                            }
+                            None => part,
+                        };
+                        let part = part.split('<').next().unwrap_or(part).trim();
+                        let part = if is_builtin_dispatch_type(part) || part == "Any" {
+                            format!("::hot::type/{part}")
+                        } else {
+                            part.to_string()
+                        };
+                        self.expand_dispatch_member(part, members, tested, nullable, depth + 1);
+                    }
+                }
+            }
+            Some(TypeKind::Alias { target })
+                if depth < MAX_DEPTH && self.program.type_meta.contains_key(target.as_str()) =>
+            {
+                self.expand_dispatch_member(target, members, tested, nullable, depth + 1);
+            }
+            _ => members.push(path),
+        }
     }
 
     /// The type name overload dispatch matches declared parameter types
@@ -8925,7 +9250,7 @@ impl VirtualMachine {
     /// so that `Fn` parameters can be selected. An Ok is matched
     /// by its value, which any parameter but a `Result` one receives; an Err
     /// matches `Result`, and isn't a Map.
-    fn dispatch_type_name(val: &Val) -> (std::borrow::Cow<'_, str>, bool) {
+    fn dispatch_type_name(val: &Val) -> std::borrow::Cow<'_, str> {
         let name = match val {
             Val::Str(_) => "Str",
             Val::Int(_) => "Int",
@@ -8939,18 +9264,13 @@ impl VirtualMachine {
                 Some("::hot::type/Result.Ok") => {
                     return match map.get(&Val::from("$val")) {
                         Some(value) => Self::dispatch_type_name(value),
-                        None => (std::borrow::Cow::Borrowed("Null"), false),
+                        None => std::borrow::Cow::Borrowed("Null"),
                     };
                 }
-                Some(type_name) => {
-                    // A typed record or variant is structurally a Map; an Err
-                    // is not.
-                    return (
-                        std::borrow::Cow::Borrowed(type_name),
-                        type_name != "::hot::type/Result.Err",
-                    );
-                }
-                None => return (std::borrow::Cow::Borrowed("Map"), true),
+                // A var-imported function or type is a function value.
+                Some("::hot::type/FunctionAlias") => "Fn",
+                Some(type_name) => return std::borrow::Cow::Borrowed(type_name),
+                None => "Map",
             },
             Val::Box(boxed) => {
                 let any = boxed.as_any();
@@ -8967,7 +9287,19 @@ impl VirtualMachine {
                 }
             }
         };
-        (std::borrow::Cow::Borrowed(name), false)
+        std::borrow::Cow::Borrowed(name)
+    }
+
+    /// Whether a `Map` parameter takes `val` in overload dispatch, by the one
+    /// `Map` rule (see `is_structural_map`). An Ok is read by its value.
+    fn dispatch_is_map(&self, val: &Val) -> bool {
+        match val {
+            Val::Map(map) if crate::val::tagged_type_name(map) == Some("::hot::type/Result.Ok") => {
+                map.get(&Val::from("$val"))
+                    .is_some_and(|value| self.dispatch_is_map(value))
+            }
+            _ => self.is_structural_map(val),
+        }
     }
 
     /// Runtime overload dispatch for a call resolved without the argument
@@ -8982,23 +9314,51 @@ impl VirtualMachine {
     /// nothing to do with. The resolved overload is kept on ties and when
     /// nothing else accepts the arguments. Implicit coercion then applies to
     /// whichever overload is called. Returns the overload to call instead, if
-    /// any.
+    /// any. When no overload accepts the arguments and the resolved one
+    /// declares a type an argument isn't (a record, an enum, a variant), the
+    /// call fails: that overload's parameter is not checked on entry.
     pub(crate) fn overload_for_args(
         &mut self,
         function_id: FunctionId,
         args: &[Val],
-    ) -> Option<FunctionId> {
-        let set = self.overload_set(function_id)?;
+    ) -> VmResult<Option<FunctionId>> {
+        let Some(set) = self.overload_set(function_id) else {
+            return Ok(None);
+        };
         let fits = if set.variadic {
             args.len() + 1 >= set.arity
         } else {
             args.len() == set.arity
         };
         if !fits {
-            return None;
+            return Ok(None);
         }
-        let (names, maps): (Vec<std::borrow::Cow<'_, str>>, Vec<bool>) =
-            args.iter().map(Self::dispatch_type_name).unzip();
+        let names: Vec<std::borrow::Cow<'_, str>> =
+            args.iter().map(Self::dispatch_type_name).collect();
+        let maps: Vec<bool> = args.iter().map(|arg| self.dispatch_is_map(arg)).collect();
+        if set.tested {
+            // Which arguments satisfy the tested members: the choice depends
+            // on the values, so it isn't cached.
+            let mut tests: AHashMap<(usize, String), bool> = AHashMap::new();
+            let rest = set.arity.saturating_sub(1);
+            for candidate in &set.candidates {
+                for (i, arg) in args.iter().enumerate() {
+                    let param = if set.variadic { i.min(rest) } else { i };
+                    if candidate.lazy_params.get(param).copied().unwrap_or(false) {
+                        continue;
+                    }
+                    for member in candidate.tested.get(param).into_iter().flatten() {
+                        if tests.contains_key(&(i, member.clone())) {
+                            continue;
+                        }
+                        let satisfied = self.passes_constrained_type(arg, member).unwrap_or(false);
+                        tests.insert((i, member.clone()), satisfied);
+                    }
+                }
+            }
+            let chosen = self.choose_overload(&set, function_id, &names, &maps, &tests);
+            return self.chosen_overload(&set, function_id, &names, chosen);
+        }
         let cache_key = {
             use std::hash::{Hash, Hasher};
             let mut hasher = ahash::AHasher::default();
@@ -9012,12 +9372,41 @@ impl VirtualMachine {
         let chosen = match self.overload_choice_cache.get(&cache_key) {
             Some(&chosen) => chosen,
             None => {
-                let chosen = self.choose_overload(&set, function_id, &names, &maps);
+                let chosen =
+                    self.choose_overload(&set, function_id, &names, &maps, &AHashMap::new());
                 self.overload_choice_cache.insert(cache_key, chosen);
                 chosen
             }
         };
-        (chosen != function_id).then_some(chosen)
+        self.chosen_overload(&set, function_id, &names, chosen)
+    }
+
+    /// The overload to call instead of `function_id`, or the error of a call
+    /// no overload accepts (`chosen` is `None`).
+    fn chosen_overload(
+        &self,
+        set: &OverloadSet,
+        function_id: FunctionId,
+        names: &[std::borrow::Cow<'_, str>],
+        chosen: Option<FunctionId>,
+    ) -> VmResult<Option<FunctionId>> {
+        match chosen {
+            Some(chosen) => Ok((chosen != function_id).then_some(chosen)),
+            None => {
+                let name = self
+                    .program
+                    .functions
+                    .get(function_id as usize)
+                    .map_or("?", |info| info.name.as_str());
+                let given: Vec<&str> = names.iter().map(|name| short_type_name(name)).collect();
+                Err(VmError::runtime(format!(
+                    "No overload of `{}` with {} parameter(s) accepts ({})",
+                    short_type_name(name),
+                    set.arity,
+                    given.join(", ")
+                )))
+            }
+        }
     }
 
     fn choose_overload(
@@ -9026,12 +9415,13 @@ impl VirtualMachine {
         function_id: FunctionId,
         names: &[std::borrow::Cow<'_, str>],
         maps: &[bool],
-    ) -> FunctionId {
+        tests: &AHashMap<(usize, String), bool>,
+    ) -> Option<FunctionId> {
         // The call site evaluated its arguments for the resolved overload's
         // lazy parameters, so only a sibling that defers the same ones can
         // take them.
         let Some(resolved) = set.candidates.iter().find(|c| c.function_id == function_id) else {
-            return function_id;
+            return Some(function_id);
         };
         let arrow_to = |name: &str, declared: &str| {
             is_tagged_dispatch_name(name)
@@ -9039,11 +9429,23 @@ impl VirtualMachine {
                     .find_coercion_target(name, short_type_name(name), declared)
                     .is_some()
         };
+        let rank = |i: usize, declared: &str, actual: &str, is_map: bool| {
+            let tested = |member: &str| tests.get(&(i, member.to_string())).copied();
+            overload_param_rank(
+                declared,
+                actual,
+                is_map,
+                &RankTypes {
+                    program: &self.program,
+                    tested: &tested,
+                },
+            )
+        };
         let fits: Vec<OverloadFit> = set
             .candidates
             .iter()
             .filter(|c| c.lazy_params == resolved.lazy_params)
-            .filter_map(|c| c.fit(names, maps, set.variadic, arrow_to))
+            .filter_map(|c| c.fit(names, maps, set.variadic, arrow_to, rank))
             .collect();
         let fit_of = |id: FunctionId| fits.iter().find(|fit| fit.function_id == id);
         let mut best = fit_of(function_id);
@@ -9054,8 +9456,9 @@ impl VirtualMachine {
                 best = Some(fit);
             }
         }
-        // The overload whose key spells the argument types settles a tie, but a
-        // short name in that key may be a different type from the argument's.
+        // The overload whose key spells the argument types settles a tie,
+        // when each of its parameters declares its argument's own type: a
+        // short name in that key may be a different type of the same name.
         let short_names: Vec<&str> = names.iter().map(|name| short_type_name(name)).collect();
         let exact_key = format!("{}:{}", set.prefix, short_names.join(","));
         if let Some(fit) = self
@@ -9063,11 +9466,74 @@ impl VirtualMachine {
             .get(&exact_key)
             .and_then(|&id| fit_of(id))
             && best.is_none_or(|best| fit.rank <= best.rank)
+            && set
+                .candidates
+                .iter()
+                .find(|c| c.function_id == fit.function_id)
+                .is_some_and(|c| {
+                    names.iter().enumerate().all(|(i, name)| {
+                        let param = if set.variadic {
+                            i.min(c.param_types.len().saturating_sub(1))
+                        } else {
+                            i
+                        };
+                        c.param_types
+                            .get(param)
+                            .is_some_and(|declared| declared_type_matches(declared, name))
+                    })
+                })
         {
             best = Some(fit);
         }
         let Some(best) = best else {
-            return function_id;
+            // No overload takes the arguments. An overload checks a built-in
+            // parameter type on entry, but not a declared one: the call goes
+            // to the resolved overload, or else the first, whose entry check
+            // refuses the arguments, and halts when none would.
+            let checks_entry = |candidate: &OverloadCandidate| {
+                !candidate
+                    .param_types
+                    .iter()
+                    .enumerate()
+                    .any(|(param, declared)| {
+                        let args: Vec<usize> =
+                            if set.variadic && param + 1 == candidate.param_types.len() {
+                                (param..names.len()).collect()
+                            } else {
+                                vec![param]
+                            };
+                        args.into_iter().any(|i| {
+                            names.get(i).is_some_and(|name| {
+                                !candidate.lazy_params.get(param).copied().unwrap_or(false)
+                                    && rank(
+                                        i,
+                                        declared,
+                                        name,
+                                        maps.get(i).copied().unwrap_or(false),
+                                    )
+                                    .is_none()
+                                    && !arrow_to(name, declared)
+                                    && split_top_level(declared.trim_end_matches('?'), '|')
+                                        .into_iter()
+                                        .all(|member| {
+                                            let path =
+                                                member.split('<').next().unwrap_or(member).trim();
+                                            !is_builtin_dispatch_type(short_type_name(path))
+                                                && self.program.resolved_type_kind(path).is_some()
+                                        })
+                            })
+                        })
+                    })
+            };
+            if checks_entry(resolved) {
+                return Some(function_id);
+            }
+            return set
+                .candidates
+                .iter()
+                .filter(|c| c.lazy_params == resolved.lazy_params)
+                .find(|c| checks_entry(c))
+                .map(|c| c.function_id);
         };
         // Reached by arrows alone, the arguments have no reason to prefer one
         // overload over another that is as good, so neither is picked.
@@ -9075,7 +9541,7 @@ impl VirtualMachine {
             && best.function_id != function_id
             && fits.iter().filter(|fit| fit.rank == best.rank).count() > 1
         {
-            return function_id;
+            return Some(function_id);
         }
         if best.unknown {
             // A declared arrow says more than a type that may be an alias.
@@ -9089,11 +9555,11 @@ impl VirtualMachine {
                     }
                 });
                 if count == 1 {
-                    return lowest.function_id;
+                    return Some(lowest.function_id);
                 }
             }
         }
-        best.function_id
+        Some(best.function_id)
     }
 
     /// Compiled code makes self calls natively, skipping the runtime overload
@@ -9321,6 +9787,44 @@ impl VirtualMachine {
         self.run_implicit_arrow(arg, param_type)
     }
 
+    /// Whether a self call's argument needs `prepare_self_call_arg` beyond an
+    /// arrow: usually not, as only a Result or a value read from meta does.
+    pub(crate) fn self_call_arg_needs_preparing(&self, arg: &Val) -> bool {
+        self.meta_calls_read.load(Ordering::Relaxed) || Self::is_result_shaped(arg)
+    }
+
+    /// One argument of a self call in compiled code, prepared as an
+    /// interpreted call prepares it: `prepare_call_args` (Ok unwraps, Err
+    /// halts with the parameter named, unless the parameter keeps its
+    /// argument), then the implicit arrow `arrows` says can reach the
+    /// parameter. `None` when the argument passes unchanged.
+    pub(crate) fn prepare_self_call_arg(
+        &mut self,
+        function_id: FunctionId,
+        index: usize,
+        arg: &Val,
+        arrows: ParamArrows,
+    ) -> VmResult<Option<Val>> {
+        let meta = self.meta_calls_read.load(Ordering::Relaxed);
+        let prepared = if !self.self_call_arg_needs_preparing(arg) {
+            None
+        } else if self.program.keeps_param(function_id, index) {
+            meta.then(|| self.resolve_call_arg(arg.clone()))
+                .transpose()?
+        } else if arg.is_err() {
+            return Err(self.consume_err_for_function(function_id, index, arg));
+        } else {
+            Some(self.prepare_call_arg(arg.clone())?)
+        };
+        let arrow_input = prepared.as_ref().unwrap_or(arg);
+        let coerced = match arrows {
+            ParamArrows::None => None,
+            ParamArrows::FromTagged if !matches!(arrow_input, Val::Map(_)) => None,
+            _ => self.coerce_self_tail_arg(function_id, index, arrow_input)?,
+        };
+        Ok(coerced.or(prepared))
+    }
+
     /// `arg` converted by the implicit arrow to `param_type`, if there is one.
     fn run_implicit_arrow(&mut self, arg: &Val, param_type: &str) -> VmResult<Option<Val>> {
         let Some((source, target)) = self.implicit_arrow(arg, param_type) else {
@@ -9421,7 +9925,7 @@ impl VirtualMachine {
             // An arity-only match ignores the argument types; prefer the
             // same-arity overload that fits them (no coercion here).
             let function_id = self
-                .overload_for_args(function_id, args)
+                .overload_for_args(function_id, args)?
                 .unwrap_or(function_id);
             return self.execute_user_function(function_id, args.into());
         } else {
@@ -9531,6 +10035,29 @@ impl VirtualMachine {
                     "Qualified function '{qualified_name}' not found in compiled functions or hotlib functions"
                 )
             })
+    }
+
+    /// The error of a call that passes a type's constructor more arguments
+    /// than it takes. Other functions are lenient about their argument
+    /// counts here; a constructor would silently drop the extra ones.
+    fn constructor_arity_error(&self, function_id: u32, arg_count: usize) -> Option<String> {
+        let function = self.program.functions.get(function_id as usize)?;
+        if function.is_variadic || arg_count <= function.arity as usize {
+            return None;
+        }
+        let type_name = function.name.trim_end_matches("__compiled");
+        if !self.program.type_meta.contains_key(type_name) {
+            return None;
+        }
+        Some(
+            self.arity_mismatch_message(&function.name, arg_count)
+                .unwrap_or_else(|| {
+                    format!(
+                        "Function '{}' expects {} arguments, got {arg_count}",
+                        function.name, function.arity
+                    )
+                }),
+        )
     }
 
     /// What to say of a call that passes `arity` arguments to
@@ -9842,11 +10369,21 @@ impl VirtualMachine {
         let _native_scope = self.guard_native(function_name, &args)?;
         // A `where` predicate may only call pure natives.
         self.check_constraint_native(function_name)?;
+        let keys = self.updated_keys(function_name, &args);
+        // A merge's check follows what it merged in; the target itself is
+        // given up for the write.
+        let merged_in: Vec<Val> = if keys.is_empty() || function_name != "::hot::coll/merge" {
+            Vec::new()
+        } else {
+            std::iter::once(Val::Null)
+                .chain(args.iter().skip(1).cloned())
+                .collect()
+        };
         match writer(args) {
             // An update keeps a typed value's type, so it must keep the
-            // type's constraints too. None of these reads its arguments.
+            // type's constraints too.
             crate::lang::hot::r#type::HotResult::Ok(val) => {
-                self.check_updated_value(function_name, &[], val)
+                self.check_update(function_name, &merged_in, &keys, val)
             }
             crate::lang::hot::r#type::HotResult::Err(err) => self.dispatch_hotlib_err(err),
         }
@@ -11276,6 +11813,9 @@ impl VirtualMachine {
         function_id: u32,
         mut args: CallArgs<'_>,
     ) -> VmResult<Val> {
+        if let Some(message) = self.constructor_arity_error(function_id, args.as_slice().len()) {
+            return Err(VmError::runtime(message));
+        }
         if self.jit.config.is_enabled() && !self.in_constraint_predicate() {
             self.jit.record_call(function_id, args.as_slice());
 
@@ -11752,9 +12292,9 @@ impl VirtualMachine {
             match &core_var_info.value {
                 crate::lang::ast::Value::Val(val, _) => Some(val.clone()),
                 crate::lang::ast::Value::Fn(_) => {
-                    // For function values, return a function reference
-                    // The actual function call will be handled by unified_function_lookup
-                    Some(Val::from(format!(
+                    // A function value, as `::ns/name` loads it (see
+                    // `LoadFunctionRef`): `add` is a `Fn`, not a `Str`.
+                    Some(crate::lang::runtime::function_ref::function_ref(format!(
                         "{}/{}",
                         core_var_info.namespace_path, var_name
                     )))
@@ -13001,7 +13541,8 @@ impl VirtualMachine {
                     // The update keeps the value's type, so it must keep the
                     // type's `where` constraints too.
                     let updated = std::mem::replace(value, Val::Null);
-                    *value = self.check_typed_value(updated, "update")?;
+                    *value =
+                        self.check_updated_record(updated, &[Val::from(property.to_string())])?;
                     return Ok(());
                 }
 
@@ -13102,7 +13643,7 @@ impl VirtualMachine {
                 // The update keeps the value's type, so it must keep the
                 // type's `where` constraints too.
                 let updated = std::mem::replace(value, Val::Null);
-                *value = self.check_typed_value(updated, "update")?;
+                *value = self.check_updated_record(updated, std::slice::from_ref(property))?;
                 Ok(())
             }
             Val::Map(map) => {
@@ -13252,7 +13793,8 @@ impl VirtualMachine {
                             let full_type = format!("{}.{}", type_ref.name, property);
                             let mut result_map = ValIndexMap::default();
                             result_map.insert(Val::from("$type"), Val::from(full_type));
-                            return Ok(Val::map(result_map));
+                            let enum_name = type_ref.name.clone();
+                            return self.check_built_variant(&enum_name, Val::map(result_map));
                         } else {
                             // Type-reference variant: return a function reference to the constructor
                             let constructor_name = format!("{}.{}", type_ref.name, property);
@@ -13706,7 +14248,7 @@ impl VirtualMachine {
                 // as a regular call. The args are prepared for the function
                 // called and get its implicit arrows, as on any call.
                 let function_id = self
-                    .overload_for_args(*function_id, &new_args)
+                    .overload_for_args(*function_id, &new_args)?
                     .unwrap_or(*function_id);
                 let new_args =
                     self.prepare_call_args(CallTarget::Function(function_id), new_args)?;
@@ -14016,6 +14558,120 @@ mod tests {
     use std::future::Future;
     use std::pin::Pin;
 
+    // The dispatch ranking the static checker mirrors: a refinement the
+    // argument satisfies, its own type, a conversion or union member, `Any`,
+    // then a name nothing declares. A declared type the argument isn't takes
+    // nothing.
+    #[test]
+    fn overload_param_rank_orders_the_ways_a_type_takes_an_argument() {
+        use crate::lang::bytecode::{TypeKind, TypeMeta};
+        let mut program = BytecodeProgram::new();
+        let meta = |kind| TypeMeta {
+            kind,
+            refined: false,
+            open: false,
+        };
+        program
+            .type_meta
+            .insert("::a/Draft".into(), meta(TypeKind::Struct { info: None }));
+        program
+            .type_meta
+            .insert("::a/Paid".into(), meta(TypeKind::Struct { info: None }));
+        program.type_meta.insert(
+            "::a/Meters".into(),
+            meta(TypeKind::Newtype { base: "Int".into() }),
+        );
+        program.type_meta.insert(
+            "::a/Num".into(),
+            meta(TypeKind::Newtype {
+                base: "Int | Dec".into(),
+            }),
+        );
+        for variant in ["Ok", "Err"] {
+            program.type_meta.insert(
+                format!("::hot::type/Result.{variant}"),
+                meta(TypeKind::Variant {
+                    enum_name: "::hot::type/Result".into(),
+                    payload: Some("Any".into()),
+                }),
+            );
+        }
+        let untested = |_: &str| None;
+        let types = RankTypes {
+            program: &program,
+            tested: &untested,
+        };
+        let rank =
+            |declared: &str, actual: &str| overload_param_rank(declared, actual, false, &types);
+
+        assert_eq!(rank("::a/Draft", "::a/Draft"), Some(OVERLOAD_RANK_EXACT));
+        assert_eq!(rank("::a/Draft", "::a/Paid"), None, "another record");
+        assert_eq!(
+            rank("::a/Draft", "Map"),
+            Some(OVERLOAD_RANK_LOOSE),
+            "a plain Map is record data"
+        );
+        assert_eq!(rank("::a/Meters", "Map"), None);
+        assert_eq!(
+            rank("::a/Draft | ::a/Paid", "::a/Paid"),
+            Some(OVERLOAD_RANK_LOOSE)
+        );
+        assert_eq!(
+            rank("Int", "::a/Meters"),
+            Some(OVERLOAD_RANK_LOOSE),
+            "a newtype at its base"
+        );
+        assert_eq!(
+            rank("Dec", "Int"),
+            Some(OVERLOAD_RANK_LOOSE),
+            "an Int at Dec"
+        );
+        assert_eq!(
+            rank("Int", "Dec"),
+            Some(OVERLOAD_RANK_LOOSE),
+            "a Dec at Int"
+        );
+        assert_eq!(rank("Int", "Int"), Some(OVERLOAD_RANK_EXACT));
+        assert_eq!(
+            rank("::a/Num", "Int"),
+            Some(OVERLOAD_RANK_LOOSE),
+            "a plain value at a newtype"
+        );
+        assert_eq!(rank("::a/Num", "Bool"), None);
+        assert_eq!(rank("Any", "::a/Paid"), Some(OVERLOAD_RANK_ANY));
+        assert_eq!(
+            rank("::hot::type/Result.Ok", "Int"),
+            Some(OVERLOAD_RANK_LOOSE),
+            "a value is an Ok"
+        );
+        assert_eq!(
+            rank("::hot::type/Result.Ok", "::hot::type/Result.Err"),
+            None
+        );
+        let unknown = rank("::nowhere/Thing", "Int");
+        assert!(
+            unknown.is_none_or(|rank| rank > OVERLOAD_RANK_ANY),
+            "a name nothing declares ranks below Any: {unknown:?}"
+        );
+
+        let satisfied = |member: &str| (member == "::a/Pos").then_some(true);
+        let tested = RankTypes {
+            program: &program,
+            tested: &satisfied,
+        };
+        assert_eq!(
+            overload_param_rank("::a/Pos", "Int", false, &tested),
+            Some(OVERLOAD_RANK_REFINED),
+            "a satisfied refinement outranks its base"
+        );
+        let failed = |member: &str| (member == "::a/Pos").then_some(false);
+        let tested = RankTypes {
+            program: &program,
+            tested: &failed,
+        };
+        assert_eq!(overload_param_rank("::a/Pos", "Int", false, &tested), None);
+    }
+
     // Regression (nested-Err bug): the escalation halt for an unhandled
     // Result.Err must carry the payload's actual message, never the
     // opaque "Error Result encountered" placeholder.
@@ -14086,9 +14742,12 @@ mod tests {
             vm.lookup_core_function_name("shout").as_deref(),
             Some("::second/shout")
         );
+        // A function value, as `LoadFunctionRef` loads it.
         assert_eq!(
             vm.lookup_core_variable("shout"),
-            Some(Val::from("::second/shout"))
+            Some(crate::lang::runtime::function_ref::function_ref(
+                "::second/shout".to_string()
+            ))
         );
     }
 
