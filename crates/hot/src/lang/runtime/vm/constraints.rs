@@ -670,11 +670,14 @@ impl VirtualMachine {
         }
     }
 
-    /// The name a value is tagged with, when it is Hot's tagged wrapper
-    /// rather than data that holds a `$type` key.
+    /// The name a value is tagged with, when it is a Hot typed value (see
+    /// `val::hot_tag`: a wrapper, or a native record's fields beside its
+    /// qualified tag) rather than data that holds a `$type` key. Updates read
+    /// tags by the same rule as dispatch, so a native `Uri` keeps its field
+    /// checks while parsed JSON such as `{"$type": "customer"}` has none.
     fn wrapper_type_name(value: &Val) -> Option<&str> {
         match value {
-            Val::Map(map) => crate::val::tagged_wrapper_parts(map).map(|(name, _)| name),
+            Val::Map(map) => crate::val::hot_tag(map),
             _ => None,
         }
     }

@@ -1650,21 +1650,31 @@ f()"#;
         );
     }
 
-    /// A plain JSON map carrying a `"$type"` key is no typed value: an
-    /// update of it checks nothing of the type it names.
+    /// A plain JSON map carrying a `"$type"` key that is no Hot tag (an
+    /// unqualified name, or a variant's name without the wrapper shape) is
+    /// no typed value: an update of it checks nothing. Updates read tags by
+    /// the rule dispatch uses (`val::hot_tag`), so a native record such as
+    /// a parsed `Uri` keeps its field checks.
     #[test]
     fn an_update_of_a_plain_map_with_a_type_key_checks_no_type() {
         let source = r#"::t ns
 User type { age: Int where gt(%, 18) }
 f fn (): Vec {
-    j from-json(`{"$type": "::t/User", "age": 10}`)
+    j from-json(`{"$type": "User", "age": 10}`)
     a assoc(j, "age", 5)
     m merge(j, {age: 3})
-    [is-err(a), a.age, is-err(m), m.age, is-err(assoc(User({age: 20}), "age", 5))]
+    v from-json(`{"$type": "::t/User.Admin", "age": 10}`)
+    b assoc(v, "age", 5)
+    u ::hot::uri/parse("https://a.b/c")
+    [is-err(a), a.age, is-err(m), m.age, is-err(b), b.age,
+     is-err(assoc(User({age: 20}), "age", 5)), is-err(assoc(u, "port", "x"))]
 }
 f()
 f()"#;
-        assert_same_in_every_mode(source, &val!([false, 5, false, 3, true]));
+        assert_same_in_every_mode(
+            source,
+            &val!([false, 5, false, 3, false, 5, true, true]),
+        );
     }
 
     /// A refined newtype's constructor gives a plain value, so a map tagged

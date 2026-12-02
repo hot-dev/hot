@@ -10742,11 +10742,11 @@ impl VirtualMachine {
         // A `where` predicate may only call pure natives.
         self.check_constraint_native(function_name)?;
         let merge = function_name == "::hot::coll/merge";
-        // A plain JSON map with a `$type` key is no typed value: only the
-        // wrapper's shape is (see `val::is_tagged_wrapper`).
+        // A plain JSON map with a `$type` key is no typed value: only a
+        // wrapper or a native record's qualified tag is (see `val::hot_tag`).
         let typed_target = matches!(
             args.first(),
-            Some(Val::Map(entries)) if crate::val::is_tagged_wrapper(entries)
+            Some(Val::Map(entries)) if crate::val::hot_tag(entries).is_some()
         );
         if merge && !typed_target {
             // A plain Map's own fields declare no types, so a merge into one
