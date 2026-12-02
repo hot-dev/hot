@@ -4381,7 +4381,7 @@ run()"#;
 Inner type { text: Str }
 Kind enum open { Plain, Other, Wrapped(Inner) }
 Source type { text: Str }
-Source -> Kind.Sourced fn (s: Source): Kind { Kind.Wrapped({text: `from ${s.text}`}) }
+Source -> Kind.Sourced fn (s: Source): Kind { Kind.Sourced(Source({text: `from ${s.text}`})) }
 short fn
 (x: Kind.Plain): Any { "plain" },
 (x: Kind.Wrapped): Any { `wrapped ${x.text}` },
