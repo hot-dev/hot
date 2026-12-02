@@ -8,7 +8,7 @@ terraform {
 provider "aws" {
   region = var.installation.region
   default_tags {
-    tags = { HotInstallation = var.installation.name, ManagedBy = "OpenTofu" }
+    tags = merge(try(var.installation.labels, null) != null ? var.installation.labels : {}, { HotInstallation = var.installation.name, ManagedBy = "OpenTofu" })
   }
 }
 module "contract" {
@@ -38,7 +38,7 @@ locals {
   private_subnet_cidrs = local.new_network ? aws_subnet.private[*].cidr_block : [for s in data.aws_subnet.private : s.cidr_block]
   private_zones        = local.new_network ? local.zones : distinct([for s in data.aws_subnet.private : s.availability_zone])
   public_zones         = local.new_network ? local.zones : distinct([for s in data.aws_subnet.public : s.availability_zone])
-  host_config = { for role in keys(local.roles) : role => merge(local.config, {
+  host_config = { for role in keys(local.roles) : role => merge(module.contract.host_configuration, {
     roles             = [role]
     migrations        = role == "scheduler"
     data_disk         = "scratch"
@@ -49,9 +49,6 @@ locals {
     status_reference  = aws_ssm_parameter.status.arn
     secret_references = { generated = aws_secretsmanager_secret.generated.arn, operator = aws_secretsmanager_secret.operator.arn }
     data              = local.host_data
-    storage           = module.contract.host_storage
-    monitoring        = module.contract.host_monitoring
-    scaling           = module.contract.host_scaling
   }) }
   # An idle task host leaves its group (see the agent's retire_if_idle):
   # it reads the group's size and terminates itself, shrinking the group.
@@ -421,7 +418,7 @@ resource "aws_launch_template" "role" {
     for_each = ["instance", "volume"]
     content {
       resource_type = tag_specifications.value
-      tags          = { Name = "hot-${local.config.name}-${each.key}", HotRole = each.key, HotInstallation = local.config.name }
+      tags          = merge(local.config.labels, { Name = "hot-${local.config.name}-${each.key}", HotRole = each.key, HotInstallation = local.config.name })
     }
   }
   # New hosts boot with this configuration: what it names exists first.

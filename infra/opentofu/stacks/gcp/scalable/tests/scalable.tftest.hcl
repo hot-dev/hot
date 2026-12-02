@@ -447,12 +447,36 @@ run "fixed_task_worker_count" {
       "api_hostname" : "api.hot.internal",
       "data" : { "postgres" : { "mode" : "managed" }, "valkey" : { "mode" : "managed" } },
       "monitoring" : { "database_io_alert" : true },
+      "labels" : {
+        "environment" : "production",
+        "owner" : "platform",
+        "project" : "leela",
+        "dataclassification" : "confidential",
+        "application" : "hot"
+      },
       "storage" : {
         "build" : { "backend" : "gcs", "bucket" : "acme-hot", "prefix" : "builds", "provision" : true },
         "file" : { "backend" : "gcs", "bucket" : "acme-hot", "prefix" : "files", "provision" : true }
       },
       "scaling" : { "task_worker" : { "min" : 2, "max" : 2 }, "scheduler_autoscaler" : true }
     }
+  }
+  assert {
+    condition = (alltrue([for role, tmpl in google_compute_instance_template.role :
+      tmpl.labels["environment"] == "production"
+      && tmpl.labels["owner"] == "platform"
+      && tmpl.labels["project"] == "leela"
+      && tmpl.labels["dataclassification"] == "confidential"
+      && tmpl.labels["application"] == "hot"
+      && tmpl.labels["hot-installation"] == "hot-example"
+      && tmpl.labels["hot-role"] == role
+      && tmpl.labels["managed-by"] == "opentofu"
+      ])
+      && google_sql_database_instance.postgres[0].settings[0].user_labels["environment"] == "production"
+      && google_storage_bucket.storage["acme-hot"].labels["environment"] == "production"
+      && google_memorystore_instance.valkey[0].labels["environment"] == "production"
+    && alltrue([for config in values(local.host_config) : !contains(keys(config), "labels")]))
+    error_message = "Optional installation.labels merge onto compute templates and managed data resources while preserving Hot's system labels and staying out of host metadata."
   }
   assert {
     condition     = google_compute_region_autoscaler.role["task-worker"].autoscaling_policy[0].mode == "ON" && google_compute_region_autoscaler.role["task-worker"].autoscaling_policy[0].max_replicas == 2

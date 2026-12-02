@@ -1133,6 +1133,7 @@ run "provisioned_bucket_honors_explicit_gcs_location" {
       "project" : "example-project",
       "app_hostname" : "app.hot.internal",
       "api_hostname" : "api.hot.internal",
+      "labels" : { "environment" : "production", "owner" : "platform" },
       "storage" : {
         "build" : { "backend" : "gcs", "bucket" : "acme-hot-builds-us", "prefix" : "builds", "provision" : true, "location" : "US" },
         "file" : { "backend" : "local" }
@@ -1142,5 +1143,13 @@ run "provisioned_bucket_honors_explicit_gcs_location" {
   assert {
     condition     = google_storage_bucket.storage["acme-hot-builds-us"].location == "US" && !contains(keys(local.host_config.storage.build), "location")
     error_message = "Explicit storage.<role>.location sets the GCS bucket location while keeping host metadata unchanged."
+  }
+  assert {
+    condition = (google_compute_instance.host.labels["environment"] == "production"
+      && google_compute_instance.host.labels["hot-installation"] == "hot-example"
+      && google_compute_disk.data.labels["owner"] == "platform"
+      && google_storage_bucket.storage["acme-hot-builds-us"].labels["environment"] == "production"
+    && !contains(keys(local.host_config), "labels"))
+    error_message = "Optional installation.labels apply to the VM, data disk, and provisioned buckets without changing host metadata."
   }
 }

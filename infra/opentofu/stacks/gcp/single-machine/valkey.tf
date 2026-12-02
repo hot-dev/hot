@@ -80,7 +80,7 @@ resource "google_memorystore_instance" "valkey" {
     network    = local.network_id
     project_id = local.config.project
   }
-  labels = { hot-installation = local.config.name, managed-by = "opentofu" }
+  labels = merge(local.config.labels, { hot-installation = local.config.name, managed-by = "opentofu" })
   # An instance created in a single zone keeps it rather than being replaced.
   lifecycle { ignore_changes = [zone_distribution_config] }
   depends_on = [google_project_service.valkey, google_network_connectivity_service_connection_policy.valkey]

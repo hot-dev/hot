@@ -76,7 +76,7 @@ resource "google_sql_database_instance" "postgres" {
     disk_size                   = module.contract.managed_postgres.storage_gb
     disk_autoresize             = true
     deletion_protection_enabled = local.postgres.deletion_protection
-    user_labels                 = { hot-installation = local.config.name, managed-by = "opentofu" }
+    user_labels                 = merge(local.config.labels, { hot-installation = local.config.name, managed-by = "opentofu" })
     # The connections the contract plans for this size, which the scaling
     # maximums must fit, and those of the extra hosts a rolling update adds
     # to every group at once (main.tf): a new host image would otherwise

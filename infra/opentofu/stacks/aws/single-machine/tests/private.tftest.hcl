@@ -978,7 +978,7 @@ run "mirrors_queues_and_budgets" {
 run "no_mirror_or_budget_by_default" {
   command = plan
   assert {
-    condition     = length(aws_budgets_budget.monthly) == 0 && !strcontains(aws_iam_role_policy.runtime.policy, "ecr:")
-    error_message = "Without a mirror or budget, the host has no ECR access and there is no budget."
+    condition     = length(aws_budgets_budget.monthly) == 0 && !strcontains(aws_iam_role_policy.runtime.policy, "ecr:") && !contains(keys(local.host_config), "labels")
+    error_message = "Without a mirror or budget, the host has no ECR access, no budget, and no stack-only labels key in host metadata."
   }
 }

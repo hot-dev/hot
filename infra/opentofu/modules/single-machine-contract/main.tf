@@ -50,6 +50,9 @@ variable "installation" {
     manifest_base_url = optional(string, "")
     # Non-secret HOT_* settings for every Hot service, such as HOT_EMAIL_PROVIDER.
     settings = optional(map(string), {})
+    # Optional user resource labels (GCP) or tags (AWS) merged onto managed
+    # compute and data resources without overriding Hot's own system labels.
+    labels = optional(map(string), {})
     # local runs PostgreSQL or Valkey on the VM; managed provisions the cloud
     # service; existing uses the operator's, with connection settings in the
     # operator secret. endpoint.deny_cidrs (managed and existing) lists networks
@@ -429,6 +432,26 @@ variable "installation" {
     error_message = "settings values must be strings; to clear a setting, remove its entry."
   }
   validation {
+    condition     = alltrue([for value in values(var.installation.labels) : value != null]) && length(var.installation.labels) <= 45
+    error_message = "labels values must be strings (up to 45 entries); to clear a label, remove its entry."
+  }
+  validation {
+    condition = var.installation.cloud != "gcp" || alltrue([for k, v in var.installation.labels :
+      can(regex("^[a-z][a-z0-9_-]{0,62}$", k))
+      && can(regex("^[a-z0-9_-]{0,63}$", v))
+      && !contains(["hot-installation", "hot-role", "managed-by"], k)
+    ])
+    error_message = "GCP labels require lowercase keys (1-63 chars starting with a-z) and values (0-63 chars of a-z, 0-9, _, -), and cannot override hot-installation, hot-role, or managed-by."
+  }
+  validation {
+    condition = var.installation.cloud != "aws" || alltrue([for k, v in var.installation.labels :
+      length(k) >= 1 && length(k) <= 128 && length(v) <= 256
+      && !startswith(lower(k), "aws:")
+      && !contains(["Name", "HotInstallation", "HotRole", "HotDataVolume", "ManagedBy"], k)
+    ])
+    error_message = "AWS labels (tags) require keys of 1-128 chars (not starting with aws:), values up to 256 chars, and cannot override Name, HotInstallation, HotRole, HotDataVolume, or ManagedBy."
+  }
+  validation {
     # The runtime bundle sets these itself or hard-codes what they would change,
     # and the renderer refuses them (infra/runtime/render.py). A section's own name
     # (HOT_APP, HOT_API, HOT_DB) takes JSON that replaces the whole section. A
@@ -639,6 +662,19 @@ locals {
 
 output "configuration" {
   value = var.installation
+}
+output "host_configuration" {
+  description = "Installation configuration passed to hosts, without OpenTofu-only fields so older host images and existing instance templates stay unchanged."
+  value = merge(
+    { for k, v in var.installation : k => v if k != "labels" },
+    {
+      storage = { for role, s in var.installation.storage : role => {
+        for k, v in s : k => v if k != "location"
+      } }
+      monitoring = { for k, v in var.installation.monitoring : k => v if k != "database_io_alert" }
+      scaling    = { for k, v in var.installation.scaling : k => v if k != "scheduler_autoscaler" }
+    },
+  )
 }
 output "host_storage" {
   description = "Storage configuration passed to hosts, without bucket-provisioning location so older host images and existing instance templates stay unchanged."

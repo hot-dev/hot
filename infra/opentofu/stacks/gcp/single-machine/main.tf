@@ -218,16 +218,13 @@ moved {
   to   = google_project_iam_member.release
 }
 locals {
-  host_config = merge(local.config, {
+  host_config = merge(module.contract.host_configuration, {
     data_volume_id       = google_compute_disk.data.id
     release_pointer      = google_secret_manager_secret.release.id
     status_reference     = "${local.tag}-status"
     command_subscription = google_pubsub_subscription.commands.id
     secret_references    = { generated = google_secret_manager_secret.generated.id, operator = google_secret_manager_secret.operator.id }
     data                 = local.host_data
-    storage              = module.contract.host_storage
-    monitoring           = module.contract.host_monitoring
-    scaling              = module.contract.host_scaling
     # The global load balancer appends its own address to X-Forwarded-For,
     # after the client's: the ingress trusts it, to reach the client's.
     load_balancer_addresses = local.public ? [google_compute_global_address.public[0].address] : []
@@ -251,7 +248,7 @@ resource "google_compute_disk" "data" {
   zone   = local.config.zone
   type   = "pd-balanced"
   size   = module.contract.capacity.data_gb
-  labels = { hot-installation = local.config.name }
+  labels = merge(local.config.labels, { hot-installation = local.config.name })
   # Restores create the disk from a snapshot; see "Recovery" in
   # infra/README.md. It is read only when the disk is created.
   snapshot = local.config.backup.restore_snapshot == "" ? null : local.config.backup.restore_snapshot
@@ -284,7 +281,7 @@ resource "google_compute_instance" "host" {
   # A new size stops and starts the VM; the data disk stays attached.
   allow_stopping_for_update = true
   can_ip_forward            = false
-  labels                    = { hot-installation = local.config.name, managed-by = "opentofu" }
+  labels                    = merge(local.config.labels, { hot-installation = local.config.name, managed-by = "opentofu" })
   boot_disk {
     auto_delete = true
     initialize_params {

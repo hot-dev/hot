@@ -2737,7 +2737,10 @@ scalable GCP installation, setting `scaling.scheduler_autoscaler = true`
 (default `false`) attaches a fixed 1-to-1 zonal autoscaler (`mode = "ON"`) to
 the scheduler's managed instance group without changing host templates, keeping
 the scheduler at one instance while satisfying policies that require an active
-autoscaler on every MIG. On AWS,
+autoscaler on every MIG. Optional top-level `labels` (default `{}`) merges
+user-defined GCP resource labels (or AWS resource tags) onto compute VMs/templates
+and managed data resources without overriding Hot's own labels (`hot-installation`,
+`hot-role`, `managed-by`) or changing host boot metadata. On AWS,
 hosts protected by an autoscaled group leave through the rolling refresh or idle
 retirement, not through scale-in. A smaller size works for the hosts if the
 maximums fit its budget, but RDS storage that follows the size cannot shrink.

@@ -40,7 +40,7 @@ locals {
   # those beside the connections the contract budgets for the maximums.
   rollout_surge       = 3
   rollout_connections = (length(local.roles) - 1) * local.rollout_surge * module.contract.roles.db_pool
-  host_config = { for role in keys(local.roles) : role => merge(local.config, {
+  host_config = { for role in keys(local.roles) : role => merge(module.contract.host_configuration, {
     roles                = [role]
     migrations           = role == "scheduler"
     data_disk            = "scratch"
@@ -51,9 +51,6 @@ locals {
     command_subscription = google_pubsub_subscription.commands.id
     secret_references    = { generated = google_secret_manager_secret.generated.id, operator = google_secret_manager_secret.operator.id }
     data                 = local.host_data
-    storage              = module.contract.host_storage
-    monitoring           = module.contract.host_monitoring
-    scaling              = module.contract.host_scaling
   }) }
 }
 resource "google_project_service" "required" {
@@ -257,7 +254,7 @@ resource "google_compute_instance_template" "role" {
   for_each     = local.roles
   name_prefix  = "${local.tag}-${local.role_codes[each.key]}-"
   machine_type = each.value.gcp
-  labels       = { hot-installation = local.config.name, hot-role = each.key, managed-by = "opentofu" }
+  labels       = merge(local.config.labels, { hot-installation = local.config.name, hot-role = each.key, managed-by = "opentofu" })
   disk {
     boot         = true
     source_image = local.config.host_image

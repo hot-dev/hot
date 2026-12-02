@@ -17,7 +17,7 @@ resource "google_storage_bucket" "storage" {
   uniform_bucket_level_access = true
   public_access_prevention    = "enforced"
   force_destroy               = false
-  labels                      = { hot-installation = local.config.name }
+  labels                      = merge(local.config.labels, { hot-installation = local.config.name })
   versioning {
     enabled = true
   }

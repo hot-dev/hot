@@ -8,7 +8,7 @@ terraform {
 provider "aws" {
   region = var.installation.region
   default_tags {
-    tags = { HotInstallation = var.installation.name, ManagedBy = "OpenTofu" }
+    tags = merge(try(var.installation.labels, null) != null ? var.installation.labels : {}, { HotInstallation = var.installation.name, ManagedBy = "OpenTofu" })
   }
 }
 module "contract" {
@@ -247,7 +247,7 @@ locals {
   # installation parameter does not wait for it: the parameter waits for
   # the policy.
   installation_parameter_arn = "${trimsuffix(aws_ssm_parameter.release.arn, "/release")}/installation"
-  host_config = merge(local.config, {
+  host_config = merge(module.contract.host_configuration, {
     data_volume_id  = aws_ebs_volume.data.id
     release_pointer = aws_ssm_parameter.release.arn
     # Not the resource's ARN: the parameter holds this configuration.
@@ -255,9 +255,6 @@ locals {
     status_reference       = aws_ssm_parameter.status.arn
     secret_references      = { generated = aws_secretsmanager_secret.generated.arn, operator = aws_secretsmanager_secret.operator.arn }
     data                   = local.host_data
-    storage                = module.contract.host_storage
-    monitoring             = module.contract.host_monitoring
-    scaling                = module.contract.host_scaling
   }, local.load_balancer_sources)
   # Where a public load balancer's requests come from, which the ingress
   # trusts for client addresses: its own subnets, on either kind of network.

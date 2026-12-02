@@ -328,7 +328,7 @@ CONFIG_KEYS = {"schema_version", "name", "cloud", "region", "zone", "project", "
                # Read by the host agent, not by the bundle.
                "data_volume_id", "admin_email", "manifest_base_url", "status_reference", "command_subscription",
                "installation_parameter",
-               "settings", "data", "backup", "monitoring", "logging",
+               "settings", "labels", "data", "backup", "monitoring", "logging",
                # Scalable installations: which roles this host runs, whether it
                # migrates, and the pointer that releases migrations.
                "preset", "roles", "migrations", "migration_pointer", "instance_group", "scaling", "data_disk", "db_pool",

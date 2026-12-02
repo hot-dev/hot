@@ -480,12 +480,24 @@ run "a_fixed_task_worker_count_can_shrink" {
       "app_hostname" : "app.hot.internal",
       "api_hostname" : "api.hot.internal",
       "data" : { "postgres" : { "mode" : "managed" }, "valkey" : { "mode" : "managed" } },
+      "labels" : { "environment" : "production", "owner" : "platform" },
       "storage" : {
         "build" : { "backend" : "s3", "bucket" : "acme-hot", "region" : "us-east-1", "prefix" : "builds", "provision" : true },
         "file" : { "backend" : "s3", "bucket" : "acme-hot", "region" : "us-east-1", "prefix" : "files", "provision" : true }
       },
       "scaling" : { "task_worker" : { "min" : 2, "max" : 2 } }
     }
+  }
+  assert {
+    condition = (alltrue([for role, tmpl in aws_launch_template.role :
+      alltrue([for spec in tmpl.tag_specifications :
+        spec.tags["environment"] == "production"
+        && spec.tags["owner"] == "platform"
+        && spec.tags["HotInstallation"] == "hot-example"
+        && spec.tags["HotRole"] == role
+      ])
+    ]) && alltrue([for config in values(local.host_config) : !contains(keys(config), "labels")]))
+    error_message = "Optional installation.labels merge onto launch template instance and volume tags without changing host metadata."
   }
   assert {
     condition     = !aws_autoscaling_group.role["task-worker"].protect_from_scale_in
