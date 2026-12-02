@@ -8188,7 +8188,7 @@ impl VirtualMachine {
                     _ if has_std => return None,
                     _ => fast_return_once!(math::is_zero(args)),
                 },
-                "is-empty" => match crate::val::as_fields(&args[0]) {
+                "is-empty" => match crate::val::as_collection(&args[0]) {
                     Val::Vec(v) => fast_return!(coll::fast_is_empty_vec(v)),
                     Val::Str(s) => fast_return!(coll::fast_is_empty_str(s)),
                     Val::Map(m) => fast_return!(coll::fast_is_empty_map(m)),
@@ -8196,7 +8196,7 @@ impl VirtualMachine {
                     _ if has_std => return None,
                     _ => fast_return_once!(coll::is_empty(args)),
                 },
-                "length" => match crate::val::as_fields(&args[0]) {
+                "length" => match crate::val::as_collection(&args[0]) {
                     Val::Vec(v) => fast_return!(coll::fast_length_vec(v)),
                     Val::Str(s) => fast_return!(coll::fast_length_str(s)),
                     Val::Map(m) => fast_return!(coll::fast_length_map(m)),
@@ -8263,7 +8263,7 @@ impl VirtualMachine {
 
                 // Tier 1: collection operations with common type combos
                 match function_name {
-                    "get" => match (crate::val::as_fields(&args[0]), &args[1]) {
+                    "get" => match (crate::val::as_collection(&args[0]), &args[1]) {
                         (Val::Vec(v), Val::Int(i)) => {
                             fast_return!(coll::fast_get_vec_int(v, *i))
                         }

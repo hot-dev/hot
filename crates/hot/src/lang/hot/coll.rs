@@ -1029,7 +1029,7 @@ pub fn length(args: &[Val]) -> HotResult<Val> {
 /// What `length` gives `val`: its element count, or `None` when it isn't a
 /// collection. Compiled code counts with it too.
 pub fn collection_length(val: &Val) -> Option<usize> {
-    match crate::val::as_fields(val) {
+    match crate::val::as_collection(val) {
         Val::Vec(v) => Some(v.len()),
         Val::Map(m) => Some(m.len()),
         Val::Str(s) => Some(s.chars().count()),
@@ -2559,7 +2559,7 @@ pub fn is_empty(args: &[Val]) -> HotResult<Val> {
         )));
     }
 
-    match crate::val::as_fields(&args[0]) {
+    match crate::val::as_collection(&args[0]) {
         Val::Vec(vec) => HotResult::Ok(Val::Bool(vec.is_empty())),
         Val::Map(map) => HotResult::Ok(Val::Bool(map.is_empty())),
         Val::Str(s) => HotResult::Ok(Val::Bool(s.is_empty())),

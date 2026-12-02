@@ -158,6 +158,24 @@ pub(crate) fn as_fields(val: &Val) -> &Val {
     typed_fields(val).unwrap_or(val)
 }
 
+/// How the collection fast paths see a value: [`as_fields`], and for a
+/// tagged value holding a `Vec`, `Str` or `Bytes` (a newtype such as
+/// `Tags type Vec`), the collection it holds, as the parameter check of the
+/// full call reads it. `length(Tags([1, 2]))` counts the two items, not the
+/// wrapper's keys.
+pub(crate) fn as_collection(val: &Val) -> &Val {
+    let fields = as_fields(val);
+    if let Val::Map(map) = fields
+        && !val.is_err()
+        && is_tagged_wrapper(map)
+        && let Some(held @ (Val::Vec(_) | Val::Str(_) | Val::Bytes(_))) =
+            map.get(tagged_payload_key())
+    {
+        return held;
+    }
+    fields
+}
+
 /// Where the collection writes of this thread landed, for the tests that
 /// hold the VM to writing a collection in place when nothing else holds it.
 #[cfg(test)]

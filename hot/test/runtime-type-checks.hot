@@ -421,6 +421,25 @@ meta ["test"] fn () {
     assert-eq(3, p, "a binding")
 }
 
+NtTags type Vec
+
+// `length`, `is-empty` and `get` have fast paths in the VM and the JIT that
+// skip the parameter check; they read a newtype's collection as it does.
+test-collection-functions-read-a-newtype-collection
+meta ["test"] fn () {
+    tags NtTags([1, 2, 3])
+    empty NtTags([])
+    code Code("abcde")
+    assert-eq(3, length(tags), "a Vec newtype")
+    assert-eq(5, length(code), "a Str newtype")
+    assert-eq(5, length(dynamic(code)), "through Any")
+    assert-eq(true, is-empty(empty), "an empty Vec newtype")
+    assert-eq(false, is-empty(dynamic(tags)), "a full one")
+    assert-eq(2, get(tags, 1), "get by index")
+    len length
+    assert-eq(5, len(code), "and through a function value")
+}
+
 test-a-newtype-converts-as-its-value-would
 meta ["test"] fn () {
     assert(is-dec(DecField({d: dynamic(Meters(5))}).d), "an Int newtype at a Dec field")
