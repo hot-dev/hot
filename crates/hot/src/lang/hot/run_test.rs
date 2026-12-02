@@ -1772,6 +1772,28 @@ f()"#;
         );
     }
 
+    /// A type over another namespace's type builds what that one holds as
+    /// it's declared there: `Circle` below names a record in `::a`, not the
+    /// literal union of `::b`.
+    #[test]
+    fn a_type_over_another_namespaces_type_builds_its_contents_there() {
+        let source = r#"::a ns
+Circle type { r: Int }
+Circles type Vec<Circle>
+
+::b ns
+Circle type "x" | "y"
+Wrap type ::a/Circles
+Wrap([{r: 1}])"#;
+        assert_eq!(
+            same_in_every_jit_mode(source),
+            Ok(val!({
+                "$type": "::b/Wrap",
+                "$val": [{"$type": "::a/Circle", "$val": {"r": 1}}]
+            }))
+        );
+    }
+
     /// A local function's call to itself checks the local's own parameter
     /// types, not those of a top-level function of its name.
     #[test]

@@ -522,6 +522,7 @@ impl Compiler {
         }
         self.constrained_types.clear();
         self.collect_composed_aliases();
+        self.collect_contents_builders();
         self.constraint_spec_ids = self.program.constraint_types.iter().cloned().collect();
         // A type declared again (a REPL input redefining it) gets a fresh spec;
         // the VM reads the table's last entry for a name.
@@ -607,6 +608,43 @@ impl Compiler {
                 });
                 if plain && members.iter().any(|m| !matches!(m, Member::Base)) {
                     self.composed_aliases.insert(qualified.clone());
+                    changed = true;
+                }
+            }
+            if !changed {
+                break;
+            }
+        }
+    }
+
+    /// Find the types over a built-in one whose constructor builds what they
+    /// hold (see `contents_builders`), each in the namespace that declares
+    /// it, to a fixed point, as one can be over another declared elsewhere.
+    fn collect_contents_builders(&mut self) {
+        self.contents_builders.clear();
+        let candidates: Vec<String> = self
+            .constraint_type_defs
+            .iter()
+            .filter(|(_, def)| {
+                def.type_alias.is_some() && def.fields.is_none() && def.variants.is_none()
+            })
+            .map(|(qualified, _)| qualified.clone())
+            .collect();
+        loop {
+            let mut changed = false;
+            for qualified in &candidates {
+                if self.contents_builders.contains(qualified) {
+                    continue;
+                }
+                let Some(def) = self.constraint_type_defs.get(qualified).cloned() else {
+                    continue;
+                };
+                let builds = self.in_declaring_namespace(qualified, |this| {
+                    this.declared_contents_info(namespace_of(qualified), &def)
+                        .is_some()
+                });
+                if builds {
+                    self.contents_builders.insert(qualified.clone());
                     changed = true;
                 }
             }
@@ -1730,14 +1768,11 @@ impl Compiler {
     }
 
     /// Whether the type `name` is one over a built-in one whose constructor
-    /// builds what it holds.
+    /// builds what it holds, as worked out where it's declared (what it
+    /// holds is named there).
     pub(super) fn builds_declared_contents(&self, name: &str) -> bool {
         self.resolve_constraint_type(name)
-            .and_then(|qualified| {
-                let def = self.constraint_type_defs.get(&qualified)?;
-                self.declared_contents_info(namespace_of(&qualified), def)
-            })
-            .is_some()
+            .is_some_and(|qualified| self.contents_builders.contains(&qualified))
     }
 
     /// Whether this type info builds the items of a `Vec` or values of a

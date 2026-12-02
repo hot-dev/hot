@@ -240,6 +240,10 @@ pub struct Compiler {
     /// with a constraint among them (`Ext type Weekday | "holiday"`). Their
     /// values stay plain, as a literal union's do.
     composed_aliases: AHashSet<String>,
+    /// Types over a built-in one whose constructor builds what they hold
+    /// (see `declared_contents_info`), each worked out in the namespace
+    /// that declares it.
+    contents_builders: AHashSet<String>,
     /// Constant ids of registered constraint specs, by qualified type name.
     constraint_spec_ids: AHashMap<String, ConstantId>,
     /// `where` predicate functions by qualified name: parameter and body.
@@ -426,6 +430,7 @@ impl Compiler {
             constraint_type_defs: AHashMap::new(),
             constrained_types: AHashMap::new(),
             composed_aliases: AHashSet::new(),
+            contents_builders: AHashSet::new(),
             constraint_spec_ids: AHashMap::new(),
             constraint_predicates: AHashMap::new(),
             shadowing_namespaces: AHashSet::new(),
