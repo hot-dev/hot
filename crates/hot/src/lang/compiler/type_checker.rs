@@ -351,6 +351,28 @@ impl TypeContext {
         }
     }
 
+    /// Pop the topmost lexical scope, keeping in the scope below it the
+    /// values it bound that aren't functions. A top-level binding's value
+    /// (`r serial { n 5 ... }`, `r { n 5 ... }`) binds into the namespace at
+    /// run time, as a block in a function body binds into the body; only a
+    /// function it binds shadows just within it (see `local_names` in the
+    /// compiler).
+    pub fn pop_scope_keeping_values(&mut self) {
+        if self.scopes.len() > 1
+            && let Some(scope) = self.scopes.pop()
+        {
+            self.lazy_names.pop();
+            self.param_names.pop();
+            if let Some(parent) = self.scopes.last_mut() {
+                for (name, ty) in scope {
+                    if !matches!(ty, TypeExpr::Function(_, _)) {
+                        parent.insert(name, ty);
+                    }
+                }
+            }
+        }
+    }
+
     /// Reset the global (bottom) scope and drop any pushed scopes — called
     /// when entering a new namespace so top-level bindings from the previous
     /// namespace don't leak in via short-name lookup.
@@ -4339,7 +4361,7 @@ impl TypeChecker {
             // are locals of it, and shadow functions as the compiler does.
             self.context.push_scope();
             let inferred_type = self.infer_value_type(value);
-            self.context.pop_scope();
+            self.context.pop_scope_keeping_values();
             let inferred_type = if let Some(annotation) = &var.type_annotation {
                 let constraint = self.parse_type_annotation(annotation, var.src.as_ref());
                 // A user function call infers as `Any`: check the type its
@@ -4641,10 +4663,19 @@ impl TypeChecker {
             Value::Cond(_label, predicate, body) => {
                 // A cond branch: walk both predicate and body for side-effect checks.
                 let _ = self.infer_value_type(predicate);
-                self.infer_flow_type(body)
+                // A branch's body is a scope of its own at run time.
+                self.context.push_scope();
+                let body_type = self.infer_flow_type(body);
+                self.context.pop_scope();
+                body_type
             }
 
-            Value::CondDefault(body) => self.infer_flow_type(body),
+            Value::CondDefault(body) => {
+                self.context.push_scope();
+                let body_type = self.infer_flow_type(body);
+                self.context.pop_scope();
+                body_type
+            }
 
             Value::Match(match_expr) => {
                 let mut subject_type = self.infer_value_type(&match_expr.value);
@@ -5345,9 +5376,12 @@ impl TypeChecker {
     }
 
     /// Element type for an indexed access. `Vec<T>` → `T`, anything else →
-    /// `Any` (we don't model tuples or struct field access yet).
+    /// `Any` (we don't model tuples or struct field access yet). An element
+    /// of a Vec of several types (`[1, "a"]`) is `Any`: which one an index
+    /// reads isn't known, and a union would refuse every one of them.
     fn element_type(&self, base: &TypeExpr) -> TypeExpr {
         match base {
+            TypeExpr::Vec(inner) if matches!(**inner, TypeExpr::Union(_)) => TypeExpr::Any,
             TypeExpr::Vec(inner) => (**inner).clone(),
             TypeExpr::Optional(inner) => self.element_type(inner),
             TypeExpr::Union(variants) => {
@@ -5519,9 +5553,8 @@ impl TypeChecker {
         if let Some(name) = arm.binding.as_deref() {
             bindings.push((name, payload.unwrap_or(TypeExpr::Any)));
         }
-        if bindings.is_empty() {
-            return self.infer_value_type(&arm.body);
-        }
+        // An arm's body is a scope of its own at run time: what it binds
+        // doesn't outlive the arm.
         self.context.push_scope();
         for (name, ty) in bindings {
             self.context.add_variable(name.to_string(), ty);
@@ -7070,7 +7103,9 @@ impl TypeChecker {
                     &signatures,
                     project_function,
                 );
-                if let Some(declared) = Self::chosen_return_type(&choice) {
+                let unknown_args = arg_types.iter().any(|t| matches!(t, TypeExpr::Any))
+                    || (self.in_pipe_flow && trusted.is_none());
+                if let Some(declared) = Self::chosen_return_type(&choice, unknown_args) {
                     if choice.ambiguous && project_function {
                         self.warn_ambiguous_overload(fn_call, reported_name);
                     }
@@ -9144,13 +9179,28 @@ impl TypeChecker {
 
     /// What a call returns: the chosen overload's declared return type, or,
     /// when the arguments don't tell which one runs, any accepting one's.
-    fn chosen_return_type(choice: &SignatureChoice<'_>) -> Option<TypeExpr> {
+    /// When that is left to an argument of unknown type (`Any`) and the
+    /// overloads return different types, the result is unknown too: `add(d,
+    /// 1)` with an untyped `d` may be an Int or a Dec, and checking the
+    /// result as `Int | Dec` would reject both.
+    fn chosen_return_type(choice: &SignatureChoice<'_>, unknown_args: bool) -> Option<TypeExpr> {
         match choice.chosen {
             Some(sig) => Some(sig.return_type.clone()),
             None if choice.accepting.is_empty() => None,
-            None => Some(Self::union_of(
-                choice.accepting.iter().map(|sig| sig.return_type.clone()),
-            )),
+            None => {
+                let returned = Self::union_of(
+                    choice.accepting.iter().map(|sig| sig.return_type.clone()),
+                );
+                let differ = choice
+                    .accepting
+                    .iter()
+                    .any(|sig| sig.return_type != choice.accepting[0].return_type);
+                Some(if unknown_args && differ {
+                    TypeExpr::Any
+                } else {
+                    returned
+                })
+            }
         }
     }
 

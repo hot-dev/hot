@@ -5346,6 +5346,54 @@ mod type_checker_review_static_a {
         );
     }
 
+    /// A top-level value's block or `serial`/`parallel` flow binds into the
+    /// namespace at run time, as a block in a function body binds into the
+    /// body, while a `match` or `cond` arm is a scope of its own.
+    #[test]
+    fn top_level_bindings_scope_as_the_runtime_does() {
+        let source = r#"
+            ::demo::x ns
+            need fn (s: Str): Str { s }
+            n "hello"
+            r serial { n 5 add(n, 1) }
+            a need(n)
+        "#;
+        let errors = compile_and_get_type_errors(source);
+        assert_eq!(type_mismatches(&errors).len(), 1, "Got: {errors:?}");
+
+        let source = r#"
+            ::demo::x ns
+            need fn (s: Str): Str { s }
+            n "hello"
+            k 3
+            r match k { Int => { n 5  n } _ => { 0 } }
+            r2 cond { true => { n 10 n } }
+            a need(n)
+        "#;
+        let errors = compile_and_get_type_errors(source);
+        assert!(errors.is_empty(), "Got: {errors:?}");
+    }
+
+    /// An argument of unknown type leaves an overloaded built-in's result
+    /// unknown when its overloads return different types, and an element of
+    /// a Vec of several types is unknown: neither is checked as a union.
+    #[test]
+    fn unknown_results_are_not_checked_as_unions() {
+        let source = r#"
+            ::demo::x ns
+            need-int fn (a: Int): Int { a }
+            takes-str fn (s: Str): Str { s }
+            id fn (x) { x }
+            d id(1)
+            y add(d, 1)
+            a need-int(y)
+            v [1, "a"]
+            b takes-str(v[1])
+        "#;
+        let errors = compile_and_get_type_errors(source);
+        assert!(errors.is_empty(), "Got: {errors:?}");
+    }
+
     /// A literal is reported against a refinement or literal union only
     /// when no overload of the call takes it: the VM runs `(x: Int)` for
     /// `-5` and `(x: Str)` for `"kiwi"`.
@@ -5942,7 +5990,9 @@ mod static_review_regressions {
         assert!(errors.is_empty(), "{errors:?}");
     }
 
-    // S-F1: a Vec literal's element type is the union of its elements.
+    // S-F1: a Vec literal's element type is the union of its elements, so
+    // a Vec of another type's elements is caught. An index reads an element
+    // of unknown type: `v[1]` is the Str here, and a union would refuse it.
     #[test]
     fn test_vec_literal_element_type_is_a_union() {
         let (errors, warnings) = codes(
@@ -5954,7 +6004,7 @@ mod static_review_regressions {
             f: Vec<Int> ["a", "b"]
             "#,
         );
-        assert_eq!(errors, vec!["type-mismatch"]);
+        assert!(errors.is_empty(), "{errors:?}");
         assert!(warnings.contains(&"annotation-mismatch"), "{warnings:?}");
     }
 
