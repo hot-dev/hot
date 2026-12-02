@@ -978,8 +978,14 @@ impl TypeChecker {
 
     /// Create an error location by searching for the type name in source files
     fn create_error_location_for_type(&self, type_name: &str) -> Option<ErrorLocation> {
-        // Search through all source files for the type name
-        for (file_path_str, content) in &self.errors.source_cache {
+        // Search the current file first, then the others in a fixed order:
+        // the cache is a hash map, and its order changes from run to run.
+        let current = self.current_file.as_ref().map(|f| f.display().to_string());
+        let mut files: Vec<(&String, &String)> = self.errors.source_cache.iter().collect();
+        files.sort_by(|a, b| {
+            (Some(a.0) != current.as_ref(), a.0).cmp(&(Some(b.0) != current.as_ref(), b.0))
+        });
+        for (file_path_str, content) in files {
             if let Some(position) = content.find(type_name) {
                 let (line, column) = self.calculate_line_column(content, position);
                 return Some(ErrorLocation {
@@ -4184,7 +4190,10 @@ impl TypeChecker {
                 let mut parameter_types = Vec::new();
                 for arg in &fn_def.args.args {
                     if let Some(type_annotation) = &arg.type_annotation {
-                        parameter_types.push(self.parse_type_annotation(type_annotation, None));
+                        parameter_types.push(self.parse_type_annotation(
+                            type_annotation,
+                            arg.var.src.as_ref().or(var.src.as_ref()),
+                        ));
                     } else {
                         parameter_types.push(TypeExpr::Any);
                     }
@@ -7908,7 +7917,7 @@ impl TypeChecker {
 
             for arg in &fn_def.args.args {
                 let param_type = if let Some(type_annotation) = &arg.type_annotation {
-                    self.parse_type_annotation(type_annotation, None)
+                    self.parse_type_annotation(type_annotation, arg.var.src.as_ref())
                 } else {
                     TypeExpr::Any
                 };
@@ -8111,7 +8120,8 @@ impl TypeChecker {
         let mut parameter_types = Vec::new();
         for (i, arg) in fn_def.args.args.iter().enumerate() {
             let param_type = if let Some(type_annotation) = &arg.type_annotation {
-                let declared_type = self.parse_type_annotation(type_annotation, None);
+                let declared_type =
+                    self.parse_type_annotation(type_annotation, arg.var.src.as_ref());
 
                 // For the first argument, validate it's compatible with source_type
                 if i == 0 && !self.types_are_compatible(&declared_type, expected_source_type) {
@@ -8311,7 +8321,9 @@ impl TypeChecker {
             let mut parameter_types = Vec::new();
             for arg in &constructor.args.args {
                 let param_type = match &arg.type_annotation {
-                    Some(annotation) => self.parse_type_annotation(annotation, None),
+                    Some(annotation) => {
+                        self.parse_type_annotation(annotation, arg.var.src.as_ref())
+                    }
                     None => TypeExpr::Any,
                 };
                 let name = arg.var.sym.name().to_string();
