@@ -761,9 +761,10 @@ strings that way, `gt`, `gte`, `lt` and `lte` order them at run time, and `betwe
 returns an `Err`. Don't build on the ordering: `sort` is the supported way to order
 strings.
 
-Other operations keep the type. `add(Money(80.0), 1)` gives an `Err`, so convert
-with `Dec(x)` first, and `eq(Money(80.0), 80.0)` is false, because the type is part
-of the value.
+Arithmetic reads the number too, as any built-in parameter does, and returns a plain
+number: `add(Money(80.0), 1)` is `81.0`, a `Dec`, not a `Money`. Wrap the result
+again, as in `Money(add(m, 1))`, to keep the type. Equality does not unwrap:
+`eq(Money(80.0), 80.0)` is false, because the type is part of the value.
 
 Values with no order give an `Err`, such as `gt(1, null)` or two vectors. As with
 any `Err`, `if` reads that as false, so use `is-err` where a missing value needs its
