@@ -2096,6 +2096,118 @@ fn proven_parameters_skip_repeated_checks() {
     );
 }
 
+/// A parameter rebound by a binding on a line of its own (`p do -1`, which
+/// the parser keeps as two adjacent expressions) or on the same line is no
+/// longer proven: passing or returning it is checked again.
+#[test]
+fn rebinding_a_parameter_ends_its_proof() {
+    let mut program = parse_hot(
+        r#"
+            ::test ns
+            Pos type Int where ::hot::cmp/gt(%, 0)
+            sink fn (p: Pos): Int { 0 }
+            via-do fn (p: Pos): Int {
+                p do -1
+                sink(p)
+            }
+            same-line fn (p: Pos): Pos {
+                p ::hot::math/sub(p, 10)
+                p
+            }
+            returns-do fn (p: Pos): Pos {
+                p do -1
+                p
+            }
+            kept fn (p: Pos): Int { sink(p) }
+        "#,
+    )
+    .expect("parses");
+    let mut compiler = Compiler::new();
+    compiler.compile_program(&mut program).expect("compiles");
+    let program = compiler.get_program();
+    let body = |name: &str| {
+        &program
+            .functions
+            .iter()
+            .find(|f| f.name == format!("::test/{name}"))
+            .unwrap_or_else(|| panic!("{name} is compiled"))
+            .instructions
+    };
+    let masks = |name: &str| -> Vec<u64> {
+        body(name)
+            .iter()
+            .filter_map(|i| match i {
+                Instruction::ProvenArgs { mask, .. } => Some(*mask),
+                _ => None,
+            })
+            .collect()
+    };
+    let checks = |name: &str| {
+        body(name)
+            .iter()
+            .filter(|i| matches!(i, Instruction::CheckConstraint { .. }))
+            .count()
+    };
+    assert_eq!(
+        masks("kept"),
+        vec![1],
+        "an unchanged parameter stays proven"
+    );
+    assert!(masks("via-do").is_empty(), "`p do -1` ends the proof");
+    assert_eq!(
+        checks("same-line"),
+        2,
+        "the rebound `p` is checked on return"
+    );
+    assert_eq!(
+        checks("returns-do"),
+        2,
+        "the rebound `p` is checked on return"
+    );
+}
+
+/// A local function's call to itself is to the local function, which may
+/// shadow a top-level one of its name with other annotations: it takes no
+/// proofs from the top-level one (`b` below must still be `Small`).
+#[test]
+fn a_local_function_shadowing_a_top_level_one_takes_no_proofs() {
+    let mut program = parse_hot(
+        r#"
+            ::test ns
+            Pos type Int where ::hot::cmp/gt(%, 0)
+            Small type Int where ::hot::cmp/lt(%, 10)
+            foo fn (a: Pos, b: Pos): Int { 0 }
+            outer fn (n: Pos): Int {
+                foo fn (a: Pos, b: Small): Int {
+                    ::hot::math/add(0, foo(a, a))
+                }
+                0
+            }
+        "#,
+    )
+    .expect("parses");
+    let mut compiler = Compiler::new();
+    compiler.compile_program(&mut program).expect("compiles");
+    let program = compiler.get_program();
+    let local = program
+        .functions
+        .iter()
+        .enumerate()
+        .find(|(id, f)| {
+            f.name == "::test/foo" && program.local_functions.contains(&(*id as FunctionId))
+        })
+        .map(|(_, f)| f)
+        .expect("the local foo is compiled");
+    assert!(
+        !local
+            .instructions
+            .iter()
+            .any(|i| matches!(i, Instruction::ProvenArgs { .. })),
+        "the local foo's self-call takes no proofs: {:?}",
+        local.instructions
+    );
+}
+
 const META_REFS_LIB: &str = r#"
     ::mt::lib ns
     Clause type { section: Str }

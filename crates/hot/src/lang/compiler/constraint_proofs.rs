@@ -125,7 +125,9 @@ impl Compiler {
     /// top-level definitions, so a function defined in a body, which may
     /// shadow one of them with other annotations, takes no proofs.
     fn callee_param_specs(&mut self, function_id: FunctionId) -> Option<Vec<Option<Val>>> {
-        if self.program.local_functions.contains(&function_id) {
+        if self.program.local_functions.contains(&function_id)
+            || self.compiling_local_functions.contains(&function_id)
+        {
             return None;
         }
         if let Some(specs) = self.callee_param_specs.get(&function_id) {
@@ -192,6 +194,16 @@ fn collect_bound_names(value: &Value, names: &mut AHashSet<String>) {
             }
         }
         Value::Flow(flow) | Value::CondDefault(flow) => {
+            // A binding is also written as a name followed by its value
+            // (`p do -1` on a line of its own): the name is rebound. A
+            // pipe's elements are all expressions.
+            if flow.flow_type != FlowType::Pipe {
+                for pair in flow.expressions.windows(2) {
+                    if let Value::Ref(Ref::Var(var_ref)) = &pair[0] {
+                        names.insert(var_ref.var.sym.name().to_string());
+                    }
+                }
+            }
             for expr in &flow.expressions {
                 collect_bound_names(expr, names);
             }

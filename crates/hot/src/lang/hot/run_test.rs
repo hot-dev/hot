@@ -1578,6 +1578,160 @@ make-error(3)"#;
         }
     }
 
+    /// A deep-path set that fails a typed value's update leaves the
+    /// assigned name that error, as a failed update at depth one does,
+    /// whatever holds the typed value; the function goes on.
+    #[test]
+    fn a_failed_deep_path_update_is_the_assignments_result() {
+        let source = r#"::t ns
+Pos type Int where gt(%, 0)
+In type { n: Pos }
+M type { i: In }
+id fn (x: Any): Any { x }
+f fn (): Vec {
+    m M({i: In({n: 1})})
+    m.i.n id(-1)
+    p {i: In({n: 1})}
+    p.i.n id(-1)
+    q {a: {i: In({n: 1})}}
+    q.a.i.n id(-1)
+    v [In({n: 1})]
+    v[0].n id(-1)
+    ok {a: {i: In({n: 1})}}
+    ok.a.i.n 5
+    [is-err(m), is-err(p), is-err(q), is-err(v), ok.a.i.n, "went on"]
+}
+f()
+f()"#;
+        assert_same_with_and_without_jit(source, &val!([true, true, true, true, 5, "went on"]));
+    }
+
+    /// Types named across namespaces resolve in the namespace that wrote
+    /// them: a chain of types over a built-in one (`D` over `::aa/Dist`
+    /// over `Meters`), and a type another namespace re-exports.
+    #[test]
+    fn types_named_across_namespaces_keep_their_checks() {
+        let source = r#"::aa ns
+Meters type Int
+Dist type Meters
+Pos type Int where gt(%, 0)
+
+::re ns
+Pos ::aa/Pos
+
+::bb ns
+D type ::aa/Dist
+id fn (x: Any): Any { x }
+takes fn (p: ::re/Pos): Int { 1 }
+all fn (): Vec {
+    [is-err(D(id("x"))), is-type(D(id(5)), D), is-err(takes(id(-1))), takes(id(2))]
+}
+all()
+all()"#;
+        assert_same_with_and_without_jit(source, &val!([true, true, true, 1]));
+    }
+
+    /// Aliases composed of a refinement keep their values plain, as the
+    /// refinement does: `OptPos type Pos?` takes what `Pos` and `Null`
+    /// take, and `PosVec type Vec<Pos>` checks its items. Its constructor
+    /// tagged the value its check then gave back plain.
+    #[test]
+    fn aliases_of_constrained_types_build_their_values() {
+        let source = r#"::t ns
+Pos type Int where gt(%, 0)
+OptPos type Pos?
+PosVec type Vec<Pos>
+id fn (x: Any): Any { x }
+all fn (): Vec {
+    [OptPos(id(5)), OptPos(id(null)), is-err(OptPos(id(-1))), is-err(OptPos(id("x"))),
+     PosVec(id([1, 2])), is-err(PosVec(id([1, -2]))), is-type(PosVec(id([3])), PosVec)]
+}
+all()
+all()"#;
+        assert_same_with_and_without_jit(
+            source,
+            &val!([5, null, true, true, [1, 2], true, true]),
+        );
+    }
+
+    /// An open literal union checks its `where` clause, as any alias does.
+    #[test]
+    fn an_open_literal_union_checks_its_where_clause() {
+        let source = r#"::t ns
+Code type open "a" | "b" where lt(length(%), 3)
+id fn (x: Any): Any { x }
+f fn (c: Code): Str { c }
+all fn (): Vec { [f(id("a")), f(id("zz")), is-err(f(id("toolong"))), is-err(f(id(1)))] }
+all()
+all()"#;
+        assert_same_with_and_without_jit(source, &val!(["a", "zz", true, true]));
+    }
+
+    /// A type declared in a function or lambda body is its own: it leaves
+    /// the record info of the top-level type of its name alone, so updates
+    /// of that type's values still check its fields; and a local type over
+    /// a built-in one keeps its default constructor for its base beside its
+    /// custom ones.
+    #[test]
+    fn local_types_keep_to_their_bodies() {
+        let source = r#"::t ns
+Rec type { a: Int }
+mk fn (): Rec { Rec({a: 1}) }
+upd fn (r: Rec, v: Any): Any {
+    r.a v
+    r
+}
+local fn (): Any {
+    Rec type { b: Str }
+    Rec({b: "x"}).b
+}
+lam fn (): Any {
+    f (x) {
+        Rec type { c: Str }
+        Rec({c: x}).c
+    }
+    f("y")
+}
+labels fn (): Vec {
+    Lbl type Str
+    fn (n: Int): Lbl { Lbl(`n${n}`) }
+    [Lbl("a"), Lbl(5)]
+}
+all fn (): Vec {
+    [local(), lam(), is-err(upd(mk(), "str")), upd(mk(), 2).a, labels()]
+}
+all()
+all()"#;
+        assert_same_with_and_without_jit(
+            source,
+            &val!([
+                "x",
+                "y",
+                true,
+                2,
+                [{"$type": "::t/Lbl", "$val": "a"}, {"$type": "::t/Lbl", "$val": "n5"}]
+            ]),
+        );
+    }
+
+    /// A local function's call to itself checks the local's own parameter
+    /// types, not those of a top-level function of its name.
+    #[test]
+    fn a_local_function_calling_itself_checks_its_own_parameters() {
+        let source = r#"::t ns
+Pos type Int where gt(%, 0)
+Small type Int where lt(%, 10)
+foo fn (a: Pos, b: Pos): Int { 0 }
+main fn (): Any {
+    foo fn (a: Pos, b: Small): Int {
+        if(eq(b, 50), b, if(is-err(foo(a, a)), -1, 7))
+    }
+    call(foo, [50, 1])
+}
+main()"#;
+        assert_same_with_and_without_jit(source, &val!(-1));
+    }
+
     /// A lambda reads names in the frames it was created in, and so does a
     /// local function it calls. Compiled code used a lambda that captures
     /// nothing as a constant, with no link to those frames, so the local
