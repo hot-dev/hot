@@ -3084,8 +3084,7 @@ impl Parser {
                 | TokenType::Int(_)
                 | TokenType::Dec(_)
                 | TokenType::Bool(_)
-                | TokenType::Null
-                | TokenType::DoubleColon => {
+                | TokenType::Null => {
                     let type_expr = self.parse_union_type()?;
                     let refinement = self.parse_declaration_where()?;
                     return Ok(TypeDef {
@@ -3099,8 +3098,10 @@ impl Parser {
                         refinement,
                     });
                 }
-                // Identifier on same line (but not 'meta') = type alias
-                TokenType::Identifier(ident) if ident != "meta" => {
+                // Identifier on same line (but not 'meta') = type alias, as
+                // is a qualified name (`Lbl type ::other/Base`)
+                TokenType::Identifier(_) | TokenType::DoubleColon if !matches!(&token.token_type, TokenType::Identifier(ident) if ident == "meta") =>
+                {
                     let type_expr = self.parse_union_type()?;
                     let refinement = self.parse_declaration_where()?;
                     // `Lbl type Str` with `fn (n: Int): Lbl { ... }` on the

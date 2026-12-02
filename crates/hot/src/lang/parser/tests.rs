@@ -3140,6 +3140,9 @@ fn
 (n: Int): Lbl { Lbl(Str(n)) },
 (a: Int, b: Int): Lbl { Lbl(Str(add(a, b))) }
 
+Qualified type ::other/Base
+fn (n: Int): Qualified { Qualified(::other/Base(Str(n))) }
+
 Plain type Int
 
 after fn (): Int { 1 }
@@ -3159,6 +3162,13 @@ after fn (): Int { 1 }
     let lbl = type_def("Lbl");
     assert!(lbl.type_alias.is_some());
     assert_eq!(lbl.constructor_functions.as_ref().map(Vec::len), Some(2));
+    let qualified = type_def("Qualified");
+    assert!(qualified.type_alias.is_some());
+    assert_eq!(
+        qualified.constructor_functions.as_ref().map(Vec::len),
+        Some(1),
+        "a qualified alias takes its constructors too"
+    );
     assert!(type_def("Plain").constructor_functions.is_none());
     assert!(
         ns.scope

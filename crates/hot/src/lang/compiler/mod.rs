@@ -192,6 +192,8 @@ pub struct Compiler {
     /// scratch buffer. Their relative indexes must not overwrite absolute
     /// entry-point source-map locations.
     emitting_function_body: bool,
+    /// Set while a lambda's body is compiled (see `in_function_body`).
+    lambda_body: bool,
     /// Pre-extracted lazy parameter info for all functions (populated before bytecode compilation)
     /// Maps qualified function name -> (lazy_params, is_variadic)
     lazy_params_registry: IndexMap<String, (Vec<bool>, bool)>,
@@ -266,6 +268,9 @@ pub struct Compiler {
     param_annotations: AHashMap<String, constraint_proofs::ParamAnnotations>,
     /// Parameter specs by callee (memo); `None` when its calls can't be proven.
     callee_param_specs: AHashMap<FunctionId, Option<Vec<Option<Val>>>>,
+    /// Local functions whose bodies are being compiled, before they join
+    /// `program.local_functions`: a call to one takes no proofs.
+    compiling_local_functions: AHashSet<FunctionId>,
 }
 
 /// Complete append-only compiler state for compiling code against an already
@@ -408,6 +413,7 @@ impl Compiler {
             current_function_id: None,
             in_tail_position: false,
             emitting_function_body: false,
+            lambda_body: false,
             lazy_params_registry: IndexMap::new(),
             core_lazy_function_names: IndexMap::new(),
             namespace_values: AHashSet::new(),
@@ -431,6 +437,7 @@ impl Compiler {
             proven_params: AHashMap::new(),
             param_annotations: AHashMap::new(),
             callee_param_specs: AHashMap::new(),
+            compiling_local_functions: AHashSet::new(),
         }
     }
 
@@ -5373,6 +5380,8 @@ impl Compiler {
         // The enclosing body's proofs don't reach into a lambda.
         let saved_proven = std::mem::take(&mut self.proven_params);
         let saved_bindings = self.enclosing_bindings.len();
+        let saved_local_types = self.local_type_names.len();
+        let saved_lambda_body = std::mem::replace(&mut self.lambda_body, true);
         self.next_register = 0;
         self.enclosing_bindings.extend(parameters.iter().cloned());
         self.in_tail_position = false;
@@ -5419,6 +5428,8 @@ impl Compiler {
         self.proven_params = saved_proven;
         self.enclosing_bindings.truncate(saved_bindings);
         self.local_names.truncate(saved_local_names_len);
+        self.local_type_names.truncate(saved_local_types);
+        self.lambda_body = saved_lambda_body;
         let lambda_instructions = lambda_instructions?;
 
         // Create closure environment by capturing current variable values
@@ -5860,9 +5871,14 @@ impl Compiler {
             // Analyze free variables in the function body for closure capture
             let capture_vars = self.analyze_free_variables(&first_fn_def.body, &parameters);
 
-            // Compile body to instructions with proper function context
+            // Compile body to instructions with proper function context. Its
+            // calls to itself take no proofs from a top-level function of
+            // its name.
+            self.compiling_local_functions.insert(placeholder_id);
             let function_id =
-                self.compile_function_definition_and_get_id(&function_name, first_fn_def, None)?;
+                self.compile_function_definition_and_get_id(&function_name, first_fn_def, None);
+            self.compiling_local_functions.remove(&placeholder_id);
+            let function_id = function_id?;
 
             // Update function mapping if the ID changed
             if function_id != placeholder_id {
@@ -6007,15 +6023,20 @@ impl Compiler {
         let newtype_def = if is_core_type || has_struct_fields || type_def.variants.is_some() {
             None
         } else {
-            self.constraint_type_defs
-                .get(&qualified)
-                .filter(|def| {
-                    def.constructor_functions.is_some()
-                        && def.type_alias.is_some()
-                        && def.fields.is_none()
-                        && def.variants.is_none()
-                })
-                .cloned()
+            // A type declared in a function body is its own declaration: one
+            // at the top of the namespace may share its name.
+            if self.in_function_body() {
+                Some(type_def)
+            } else {
+                self.constraint_type_defs.get(&qualified)
+            }
+            .filter(|def| {
+                def.constructor_functions.is_some()
+                    && def.type_alias.is_some()
+                    && def.fields.is_none()
+                    && def.variants.is_none()
+            })
+            .cloned()
         };
         let newtype_base_key = newtype_def.as_ref().and_then(|def| {
             def.type_alias.as_ref().map(|base| {
@@ -6260,7 +6281,7 @@ impl Compiler {
 
         // Check if we're in function scope and emit RegisterLocalType instruction
         // Use current_function_name instead of params - a zero-arg function is still a function scope!
-        let is_function_scope = self.current_function_name.is_some();
+        let is_function_scope = self.in_function_body();
         if is_function_scope {
             tracing::trace!(
                 "Compiler: Registering function-scoped type constructor: {} (function: {})",
@@ -6292,11 +6313,19 @@ impl Compiler {
         Ok(reg)
     }
 
+    /// Whether the code being compiled is in a function or lambda body,
+    /// where a declared type is local to it. A lambda's body clears
+    /// `current_function_name`, which names the function for tail calls
+    /// only.
+    fn in_function_body(&self) -> bool {
+        self.current_function_name.is_some() || self.lambda_body
+    }
+
     /// Record a type's kind. A type declared in a function body has the
     /// qualified name of one declared at the top of its namespace, which
     /// keeps its own.
     fn record_type_meta(&mut self, qualified: String, meta: crate::lang::bytecode::TypeMeta) {
-        if self.current_function_name.is_some() {
+        if self.in_function_body() {
             self.program.type_meta.entry(qualified).or_insert(meta);
         } else {
             self.program.type_meta.insert(qualified, meta);
@@ -6687,7 +6716,9 @@ impl Compiler {
         let check = self.constructor_check_constant(&type_tag_name);
         if let Some(check) = check
             && self.is_plain_alias(&type_tag_name)
-            && self.declared_contents_info(type_def).is_none()
+            && self
+                .declared_contents_info(constraint_specs::namespace_of(&type_tag_name), type_def)
+                .is_none()
         {
             let data = self.program.add_constant(Constant::Val(Val::from("data")));
             let function_info = FunctionInfo {
@@ -6725,11 +6756,16 @@ impl Compiler {
         // Format: {$type: "TypeName", $fields: {field_name: {$type: "FieldType", ...}, ...}}
         let type_info = self.build_type_info(&type_tag_name, type_def);
         let type_info_constant = self.program.add_constant(Constant::Val(type_info));
+        // A type declared in a function body keeps the info of the one of
+        // its name declared at the top of the namespace (see
+        // `record_type_meta`).
+        let local = self.in_function_body();
         if type_def.fields.is_some()
             && let Some(crate::lang::bytecode::TypeMeta {
                 kind: crate::lang::bytecode::TypeKind::Struct { info },
                 ..
             }) = self.program.type_meta.get_mut(&type_tag_name)
+            && (!local || info.is_none())
         {
             *info = Some(type_info_constant);
         }
@@ -6857,9 +6893,10 @@ impl Compiler {
             type_info.insert(Val::from("$all_fields"), Val::vec(vec![]));
         }
 
-        if let Some(spec) = self.declared_base_spec(type_def) {
+        let namespace = constraint_specs::namespace_of(type_name);
+        if let Some(spec) = self.declared_base_spec(namespace, type_def) {
             type_info.insert(Val::from("$base"), constraint_specs::field_check(spec));
-            if let Some(contents) = self.declared_contents_info(type_def) {
+            if let Some(contents) = self.declared_contents_info(namespace, type_def) {
                 type_info.insert(Val::from("$contents"), contents);
                 if self.is_plain_alias(type_name) {
                     type_info.insert(Val::from("$plain"), Val::Bool(true));
@@ -7423,7 +7460,7 @@ impl Compiler {
 
         // Handle type implementations based on scope
         // Use current_function_name instead of params - a zero-arg function is still a function scope!
-        let is_function_scope = self.current_function_name.is_some();
+        let is_function_scope = self.in_function_body();
 
         if is_function_scope {
             tracing::trace!(
@@ -7962,15 +7999,12 @@ impl Compiler {
 
                 // Now set the property in the intermediate object
                 self.compile_deep_set_recursive(intermediate_reg, right, value_reg)?;
-                // A typed value the set failed to update is now its
-                // `ConstraintError`, which no container stores as a field:
-                // the error is the result.
-                self.emit_instruction(Instruction::ReturnIfErr {
-                    src: intermediate_reg,
-                });
 
                 // Finally, store the modified intermediate object back
                 // We need to set it back at the left path
+                // A typed part whose update failed is now its
+                // `ConstraintError`; writing it back makes the whole value
+                // that error (see `VirtualMachine::set_property`).
                 self.compile_deep_path_set_back(base_reg, left, intermediate_reg)?;
 
                 Ok(())
@@ -8159,7 +8193,6 @@ impl Compiler {
                     right_requires_existing,
                 )?;
                 self.compile_deep_path_set_back(parent_reg, right, value_reg)?;
-                self.emit_instruction(Instruction::ReturnIfErr { src: parent_reg });
 
                 // Now set the modified parent back
                 self.compile_deep_path_set_back(base_reg, left, parent_reg)?;

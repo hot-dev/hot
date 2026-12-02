@@ -1834,14 +1834,8 @@ impl BytecodeProgram {
             Some(TypeKind::Newtype { .. }) => TagClass::Newtype,
             Some(TypeKind::Variant { .. }) => TagClass::Variant,
             // A union's constructor tags record data with the union's name.
-            Some(TypeKind::Union { members }) if !members.is_empty() => {
-                let records = members.iter().all(|member| {
-                    matches!(
-                        self.resolved_type_kind(member),
-                        Some(TypeKind::Struct { .. })
-                    )
-                });
-                if records {
+            Some(kind @ TypeKind::Union { .. }) => {
+                if self.is_record_kind(kind, 0) {
                     TagClass::Record
                 } else {
                     TagClass::Other
@@ -1850,6 +1844,21 @@ impl BytecodeProgram {
             Some(_) => TagClass::Other,
             None if crate::val::names_variant(name) => TagClass::Variant,
             None => TagClass::Unknown,
+        }
+    }
+
+    /// Whether values of `kind` are records: a record type, or a union of
+    /// them, a union member included (`ABC type AB | C`).
+    fn is_record_kind(&self, kind: &TypeKind, depth: usize) -> bool {
+        match kind {
+            TypeKind::Struct { .. } => true,
+            TypeKind::Union { members } if !members.is_empty() && depth < 16 => {
+                members.iter().all(|member| {
+                    self.resolved_type_kind(member)
+                        .is_some_and(|kind| self.is_record_kind(kind, depth + 1))
+                })
+            }
+            _ => false,
         }
     }
 
@@ -1936,6 +1945,48 @@ pub struct CompilationStats {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A union whose members are unions of records is a union of records:
+    /// a value tagged with its name is a structural Map.
+    #[test]
+    fn a_union_of_record_unions_tags_records() {
+        let mut program = BytecodeProgram::new();
+        let meta = |kind| TypeMeta {
+            kind,
+            refined: false,
+            open: false,
+        };
+        for name in ["::t/A", "::t/B", "::t/C"] {
+            program
+                .type_meta
+                .insert(name.to_string(), meta(TypeKind::Struct { info: None }));
+        }
+        program.type_meta.insert(
+            "::t/N".to_string(),
+            meta(TypeKind::Newtype {
+                base: "Int".to_string(),
+            }),
+        );
+        let union = |members: &[&str]| TypeKind::Union {
+            members: members.iter().map(|m| m.to_string()).collect(),
+        };
+        program
+            .type_meta
+            .insert("::t/AB".to_string(), meta(union(&["::t/A", "::t/B"])));
+        program
+            .type_meta
+            .insert("::t/ABC".to_string(), meta(union(&["::t/AB", "::t/C"])));
+        program
+            .type_meta
+            .insert("::t/ABN".to_string(), meta(union(&["::t/AB", "::t/N"])));
+        program
+            .type_meta
+            .insert("::t/Loop".to_string(), meta(union(&["::t/Loop"])));
+        assert_eq!(program.tag_class("::t/AB"), TagClass::Record);
+        assert_eq!(program.tag_class("::t/ABC"), TagClass::Record);
+        assert_eq!(program.tag_class("::t/ABN"), TagClass::Other);
+        assert_eq!(program.tag_class("::t/Loop"), TagClass::Other);
+    }
 
     #[test]
     fn test_bytecode_program_creation() {
