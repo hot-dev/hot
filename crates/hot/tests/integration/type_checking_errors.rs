@@ -4783,3 +4783,572 @@ mod integration_tests {
         }
     }
 }
+
+/// Regression tests for the 2026-12-01 type checker review, stream static-a:
+/// the type registry keyed by qualified name, nominal constructor results,
+/// variant types, union exhaustiveness, and VM-aligned overload choice.
+#[cfg(test)]
+mod type_checker_review_static_a {
+    use super::*;
+
+    fn type_mismatches(errors: &[CompilerError]) -> Vec<String> {
+        errors
+            .iter()
+            .filter_map(|e| match e {
+                CompilerError::TypeMismatch { message, .. } => Some(message.clone()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn warning_codes(warnings: &[CompilerError]) -> Vec<&'static str> {
+        warnings
+            .iter()
+            .filter_map(|w| match w {
+                CompilerError::Constraint {
+                    code,
+                    warning: true,
+                    ..
+                } => Some(*code),
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn unresolved_types(errors: &[CompilerError]) -> Vec<String> {
+        errors
+            .iter()
+            .filter_map(|e| match e {
+                CompilerError::UnresolvedType { type_name, .. } => Some(type_name.clone()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn non_exhaustive(errors: &[CompilerError]) -> Vec<(String, Vec<String>)> {
+        errors
+            .iter()
+            .filter_map(|e| match e {
+                CompilerError::NonExhaustiveMatch {
+                    enum_name,
+                    missing_variants,
+                    ..
+                } => Some((enum_name.clone(), missing_variants.clone())),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// S-B3: a bare type name declared only in another namespace, not
+    /// imported, doesn't resolve (the VM fails on it too). It isn't `Any`.
+    #[test]
+    fn s_b3_foreign_bare_type_name_is_unresolved() {
+        let (errors, _) = compile_files(&[
+            ("a.hot", "::demo::a ns\nItem type { name: Str }\n"),
+            (
+                "b.hot",
+                "::demo::b ns\nf fn (i: Item): Str { \"x\" }\nr f({name: 5})\n",
+            ),
+        ]);
+        assert!(
+            unresolved_types(&errors).iter().any(|t| t == "Item"),
+            "Got: {errors:?}"
+        );
+        // Imported, the same name resolves.
+        let (errors, _) = compile_files(&[
+            ("a.hot", "::demo::a ns\nItem type { name: Str }\n"),
+            (
+                "b.hot",
+                "::demo::b ns\n::a ::demo::a\nItem ::a/Item\nf fn (i: Item): Str { i.name }\nr f(Item({name: \"x\"}))\n",
+            ),
+        ]);
+        assert!(unresolved_types(&errors).is_empty(), "Got: {errors:?}");
+    }
+
+    /// S-B4: a type declared in a function body is hoisted to its
+    /// namespace, as the VM hoists it, so a sibling function can build it.
+    #[test]
+    fn s_b4_fn_local_type_is_hoisted() {
+        let source = r#"
+            ::demo::n ns
+            f fn (): Int {
+              Local type { x: Int }
+              p Local({x: 1})
+              p.x
+            }
+            mk fn (): Local { Local({x: 2}) }
+            r mk()
+        "#;
+        let errors = compile_and_get_type_errors(source);
+        assert!(errors.is_empty(), "Got: {errors:?}");
+    }
+
+    /// S-B1/S-B2: two namespaces declaring `User` are two types. A
+    /// parameter of one doesn't take the other.
+    #[test]
+    fn s_b1_homonym_types_in_other_namespaces_differ() {
+        let (errors, _) = compile_files(&[
+            ("b.hot", "::demo::b ns\nUser type { id: Int }\n"),
+            (
+                "a.hot",
+                "::demo::a ns\nUser type { name: Str }\nshow fn (u: User): Str { u.name }\n",
+            ),
+            (
+                "m.hot",
+                "::demo::m ns\n::a ::demo::a\n::b ::demo::b\nmk fn (): ::b/User { ::b/User({id: 1}) }\nx: ::b/User mk()\nr ::a/show(x)\n",
+            ),
+        ]);
+        assert!(
+            !type_mismatches(&errors).is_empty(),
+            "Expected ::b/User to be rejected for ::a/User. Got: {errors:?}"
+        );
+    }
+
+    /// S-B2: an enum's variants belong to that enum, not a homonym in
+    /// another namespace.
+    #[test]
+    fn s_b2_homonym_enum_variants_differ() {
+        let (errors, _) = compile_files(&[
+            ("b.hot", "::demo::b ns\nShape enum { Label(Str) }\n"),
+            (
+                "a.hot",
+                "::demo::a ns\nShape enum { Circle(Int) }\narea fn (s: Shape): Int { match s { Shape.Circle(r) => r } }\n",
+            ),
+            (
+                "m.hot",
+                "::demo::m ns\n::a ::demo::a\n::b ::demo::b\nr ::a/area(::b/Shape.Label(\"x\"))\n",
+            ),
+        ]);
+        assert!(!type_mismatches(&errors).is_empty(), "Got: {errors:?}");
+    }
+
+    /// S-A1: a constructor's result is that type. `Paid(...)` isn't a
+    /// `Draft`, even with every field `Draft` declares.
+    #[test]
+    fn s_a1_constructed_struct_is_nominal() {
+        let source = r#"
+            ::demo::x ns
+            Draft type { id: Int, total: Int }
+            Paid type { id: Int, total: Int, receipt: Str }
+            echo fn (order: Draft): Draft { order }
+            e echo(Paid({id: 2, total: 0, receipt: "r"}))
+        "#;
+        let errors = compile_and_get_type_errors(source);
+        let found = type_mismatches(&errors);
+        assert_eq!(found.len(), 1, "Got: {errors:?}");
+        // The diagnostic names the type, not its fields.
+        assert!(found[0].contains("Paid"), "Got: {found:?}");
+    }
+
+    /// S-A1: a plain map still fits a struct parameter structurally.
+    #[test]
+    fn s_a1_plain_map_still_fits_struct_param() {
+        let source = r#"
+            ::demo::x ns
+            Draft type { id: Int, total: Int }
+            echo fn (order: Draft): Draft { order }
+            e echo({id: 2, total: 0})
+            d echo(Draft({id: 2, total: 0}))
+        "#;
+        let errors = compile_and_get_type_errors(source);
+        assert!(errors.is_empty(), "Got: {errors:?}");
+    }
+
+    /// S-A2: an annotation contradicting a user type's inferred value
+    /// warns, as it does for built-ins.
+    #[test]
+    fn s_a2_annotation_mismatch_for_user_types() {
+        let source = r#"
+            ::demo::x ns
+            Draft type { id: Int }
+            Paid type { id: Int, amount: Int }
+            mk fn (): Paid { Paid({id: 1, amount: 2}) }
+            d: Draft mk()
+        "#;
+        let warnings = compile_and_get_warnings(source);
+        let errors = compile_and_get_type_errors(source);
+        assert!(
+            !warnings.is_empty() || !errors.is_empty(),
+            "Expected the `Draft` annotation on a `Paid` value to be reported"
+        );
+    }
+
+    /// S-A3: `Shape.Circle` is its own type: it fits `Shape`, but not a
+    /// sibling variant.
+    #[test]
+    fn s_a3_variant_types() {
+        let source = r#"
+            ::demo::x ns
+            Shape enum { Circle(Int), Square(Int) }
+            area fn (s: Shape): Int { 1 }
+            circle-only fn (c: Shape.Circle): Int { 1 }
+            a area(Shape.Circle(1))
+            b circle-only(Shape.Circle(1))
+            c circle-only(Shape.Square(1))
+        "#;
+        let errors = compile_and_get_type_errors(source);
+        let found = type_mismatches(&errors);
+        assert_eq!(found.len(), 1, "Only `c` is wrong. Got: {errors:?}");
+    }
+
+    /// S-A3: a match over a variant subject needs only that variant's arm.
+    #[test]
+    fn s_a3_variant_subject_needs_only_its_arm() {
+        let source = r#"
+            ::demo::x ns
+            Shape enum { Circle(Int), Square(Int) }
+            f fn match (c: Shape.Circle): Int {
+              Shape.Circle(r) => { r }
+            }
+        "#;
+        let errors = compile_and_get_type_errors(source);
+        assert!(non_exhaustive(&errors).is_empty(), "Got: {errors:?}");
+    }
+
+    /// S-D2: arms naming another enum's variants don't cover the subject,
+    /// and warn that they never match.
+    #[test]
+    fn s_d2_other_enum_arms_dont_cover() {
+        let source = r#"
+            ::demo::x ns
+            Dir enum { Up, Down }
+            Way enum { Up, Down }
+            f fn match (d: Dir): Str {
+              Way.Up => { "up" }
+              Way.Down => { "down" }
+            }
+        "#;
+        let errors = compile_and_get_type_errors(source);
+        assert!(!non_exhaustive(&errors).is_empty(), "Got: {errors:?}");
+        let warnings = compile_and_get_warnings(source);
+        assert!(
+            warning_codes(&warnings).contains(&"arm-never-matches"),
+            "Got: {warnings:?}"
+        );
+    }
+
+    /// S-D3: a union of structs needs every member or a `_`.
+    #[test]
+    fn s_d3_union_of_structs_is_checked_for_exhaustiveness() {
+        let missing = r#"
+            ::demo::x ns
+            Draft type { id: Int }
+            Paid type { id: Int, amount: Int }
+            Shipped type { id: Int, carrier: Str }
+            Order type Draft | Paid | Shipped
+            f fn match (o: Order): Str {
+              Draft => { "draft" }
+              Paid => { "paid" }
+            }
+        "#;
+        let errors = compile_and_get_type_errors(missing);
+        let found = non_exhaustive(&errors);
+        assert_eq!(found.len(), 1, "Got: {errors:?}");
+        assert_eq!(found[0].1, vec!["Shipped".to_string()]);
+
+        let covered = r#"
+            ::demo::x ns
+            Draft type { id: Int }
+            Paid type { id: Int, amount: Int }
+            Order type Draft | Paid
+            f fn match (o: Order): Str {
+              Draft => { "draft" }
+              Paid => { "paid" }
+            }
+            g fn match (o: Order): Str {
+              Draft => { "draft" }
+              _ => { "other" }
+            }
+        "#;
+        let errors = compile_and_get_type_errors(covered);
+        assert!(non_exhaustive(&errors).is_empty(), "Got: {errors:?}");
+    }
+
+    /// S-D6: a payload-type arm on an enum subject never matches: the
+    /// subject is the variant, not its payload.
+    #[test]
+    fn s_d6_payload_type_arm_never_matches() {
+        let source = r#"
+            ::demo::x ns
+            Circle type { radius: Int }
+            Shape enum { Circle(Circle), Point }
+            f fn match (s: Shape): Str {
+              Circle => { "circle" }
+              _ => { "other" }
+            }
+        "#;
+        let warnings = compile_and_get_warnings(source);
+        assert!(
+            warning_codes(&warnings).contains(&"arm-never-matches"),
+            "Got: {warnings:?}"
+        );
+    }
+
+    /// S-C1: a pipe's value is checked as the callee's first argument.
+    #[test]
+    fn s_c1_piped_value_is_checked() {
+        let source = r#"
+            ::demo::x ns
+            double fn (n: Int): Int { mul(n, 2) }
+            r "abc" |> double()
+        "#;
+        let errors = compile_and_get_type_errors(source);
+        assert!(!type_mismatches(&errors).is_empty(), "Got: {errors:?}");
+
+        let ok = r#"
+            ::demo::x ns
+            double fn (n: Int): Int { mul(n, 2) }
+            r 2 |> double()
+        "#;
+        let errors = compile_and_get_type_errors(ok);
+        assert!(errors.is_empty(), "Got: {errors:?}");
+    }
+
+    /// S-C2: overloads none of which takes the call get one error naming
+    /// the argument types, not one per overload.
+    #[test]
+    fn s_c2_one_error_when_no_overload_fits() {
+        let source = r#"
+            ::demo::x ns
+            f fn
+              (a: Int, b: Int): Int { 1 },
+              (a: Str, b: Str): Int { 2 }
+            r f(1, "x")
+        "#;
+        let errors = compile_and_get_type_errors(source);
+        let found = type_mismatches(&errors);
+        assert_eq!(found.len(), 1, "Got: {errors:?}");
+        assert!(found[0].contains("No overload"), "Got: {found:?}");
+    }
+
+    /// S-C2: the result is the overload the VM picks: the exact match
+    /// beats an `Any` parameter.
+    #[test]
+    fn s_c2_result_follows_the_vm_choice() {
+        let source = r#"
+            ::demo::x ns
+            f fn
+              (a: Any): Str { "any" },
+              (a: Int): Int { 1 }
+            takes-int fn (n: Int): Int { n }
+            r takes-int(f(1))
+        "#;
+        let errors = compile_and_get_type_errors(source);
+        assert!(errors.is_empty(), "Got: {errors:?}");
+    }
+
+    /// S-C8: overloads of one arity that defer different parameters warn.
+    #[test]
+    fn s_c8_mixed_lazy_overloads_warn() {
+        let source = r#"
+            ::demo::x ns
+            f fn
+              (a: Str): Str { a },
+              (lazy a: Int): Str { "int" }
+        "#;
+        let warnings = compile_and_get_warnings(source);
+        assert!(
+            warning_codes(&warnings).contains(&"mixed-lazy-overloads"),
+            "Got: {warnings:?}"
+        );
+    }
+
+    /// S-C10: a variadic overload the count fits may run, so its return
+    /// type counts too: disagreeing returns don't type the binding.
+    #[test]
+    fn s_c10_variadic_overload_return_counts() {
+        let source = r#"
+            ::demo::x ns
+            f fn
+              (a: Int): Str { "int" },
+              (...xs: Str): Int { 1 }
+            takes-int fn (n: Int): Int { n }
+            s "a"
+            r f(s)
+            t takes-int(r)
+        "#;
+        let errors = compile_and_get_type_errors(source);
+        assert!(errors.is_empty(), "Got: {errors:?}");
+    }
+
+    /// S-C11: an `Any` argument doesn't pick the narrow `(...Int) -> Int`
+    /// form of math built-ins.
+    #[test]
+    fn s_c11_any_argument_keeps_broad_math_result() {
+        let source = r#"
+            ::demo::x ns
+            id fn (x) { x }
+            takes-dec fn (d: Dec): Dec { d }
+            x id(1.5)
+            y add(x, 1)
+            z takes-dec(y)
+        "#;
+        let errors = compile_and_get_type_errors(source);
+        assert!(errors.is_empty(), "Got: {errors:?}");
+    }
+
+    /// S-B3: an unresolved type in a signature is reported once, not once
+    /// per pass over the signature.
+    #[test]
+    fn s_b3_unresolved_type_reported_once() {
+        let source = "::demo::b ns\nf fn (i: Nope): Int { 1 }\nr f(42)\n";
+        let errors = compile_and_get_type_errors(source);
+        assert_eq!(unresolved_types(&errors), vec!["Nope".to_string()]);
+    }
+
+    /// S-A2: a field read off an enum value isn't the enum: annotating
+    /// the result with the field's type doesn't warn.
+    #[test]
+    fn s_a2_field_read_off_enum_value_is_not_the_enum() {
+        let source = r#"
+            ::demo::x ns
+            Media enum open { Clip(Map) }
+            seconds fn (m: Media): Dec? { m.duration }
+        "#;
+        let warnings = compile_and_get_warnings(source);
+        assert!(
+            !warnings
+                .iter()
+                .any(|w| matches!(w, CompilerError::AnnotationMismatch { .. })),
+            "Got: {warnings:?}"
+        );
+    }
+
+    /// S-C1: a piped literal is checked by a constructor, and a piped
+    /// record builds the constructor's type.
+    #[test]
+    fn s_c1_piped_constructor_argument_is_checked() {
+        let source = r#"
+            ::demo::x ns
+            Meters type Int
+            b "abc" |> Meters()
+        "#;
+        let errors = compile_and_get_type_errors(source);
+        assert_eq!(type_mismatches(&errors).len(), 1, "Got: {errors:?}");
+
+        let source = r#"
+            ::demo::x ns
+            Draft type { id: Int }
+            Paid type { id: Int, total: Int }
+            ship fn (o: Paid): Int { o.total }
+            r {id: 1} |> Draft() |> ship()
+        "#;
+        let errors = compile_and_get_type_errors(source);
+        assert_eq!(type_mismatches(&errors).len(), 1, "Got: {errors:?}");
+    }
+
+    /// S-C1: a piped `null` is checked against the first parameter, as a
+    /// written one is: a warning in a function body.
+    #[test]
+    fn s_c1_piped_null_warns_for_non_nullable_param() {
+        let source = r#"
+            ::demo::x ns
+            need fn (s: Str): Str { s }
+            g fn (): Str { null |> need() }
+        "#;
+        let warnings = compile_and_get_warnings(source);
+        assert!(
+            warning_codes(&warnings).contains(&"null-for-non-nullable"),
+            "Got: {warnings:?}"
+        );
+    }
+
+    /// S-C1: `x |> eq("lit")` compares the piped value with the literal.
+    #[test]
+    fn s_c1_piped_literal_comparison_is_checked() {
+        let source = r#"
+            ::demo::x ns
+            Level type "low" | "high"
+            is-mid fn (l: Level): Bool { l |> eq("mid") }
+        "#;
+        let warnings = compile_and_get_warnings(source);
+        assert!(
+            warning_codes(&warnings).contains(&"impossible-comparison"),
+            "Got: {warnings:?}"
+        );
+    }
+
+    /// S-C2: overloads tied on the arguments warn, as the VM's choice then
+    /// rests on declaration order.
+    #[test]
+    fn s_c2_ambiguous_overloads_warn() {
+        let source = r#"
+            ::demo::x ns
+            A type { a: Int }
+            f fn
+              (x: A, y: Any): Str { "a-any" },
+              (x: Any, y: A): Int { 1 }
+            r f(A({a: 1}), A({a: 2}))
+        "#;
+        let warnings = compile_and_get_warnings(source);
+        assert!(
+            warning_codes(&warnings).contains(&"ambiguous-overload"),
+            "Got: {warnings:?}"
+        );
+    }
+
+    /// S-A3: a record-payload variant keeps the fields its constructor is
+    /// given, as a struct does, so reading them doesn't warn.
+    #[test]
+    fn s_a3_variant_keeps_constructor_fields() {
+        let source = r#"
+            ::demo::x ns
+            Image type { file: Str, width: Int? }
+            Media enum open { Image(Image) }
+            m Media.Image({file: "f", prompt: "p"})
+            p m.prompt
+            w m.width
+            t Media.Image(Image({file: "f", width: 1, prompt: "q"}))
+            q t.prompt
+        "#;
+        let warnings = compile_and_get_warnings(source);
+        assert!(
+            !warning_codes(&warnings).contains(&"unknown-field")
+                && !warnings
+                    .iter()
+                    .any(|w| matches!(w, CompilerError::UnknownField { .. })),
+            "Got: {warnings:?}"
+        );
+    }
+
+    /// S-A3: arms for a variant subject's sibling variants don't warn: the
+    /// subject is often a binding the code goes on to vary.
+    #[test]
+    fn s_a3_sibling_variant_arms_dont_warn() {
+        let source = r#"
+            ::demo::x ns
+            Dir enum { Up, Down }
+            d Dir.Up
+            r match d {
+                Dir.Up => { "up" }
+                Dir.Down => { "down" }
+            }
+        "#;
+        let warnings = compile_and_get_warnings(source);
+        assert!(
+            !warning_codes(&warnings).contains(&"arm-never-matches"),
+            "Got: {warnings:?}"
+        );
+    }
+
+    /// S-B2: an arrow through a namespace alias enrolls its variant in that
+    /// namespace's open enum, whichever namespace is registered first.
+    #[test]
+    fn s_b2_arrow_through_alias_enrolls_variant() {
+        let (errors, warnings) = compile_files(&[
+            (
+                "a.hot",
+                "::demo::app ns\n::reg ::demo::app::registry\nCompat type { name: Str }\nCompat -> ::reg/Provider.Compat\np ::reg/Provider.Compat({name: \"x\"})\n",
+            ),
+            (
+                "b.hot",
+                "::demo::app::registry ns\nBuiltin type { name: Str }\nProvider enum open { Builtin(Builtin) }\n",
+            ),
+        ]);
+        assert!(errors.is_empty(), "Got: {errors:?}");
+        assert!(
+            !warning_codes(&warnings).contains(&"unknown-variant"),
+            "Got: {warnings:?}"
+        );
+    }
+}
