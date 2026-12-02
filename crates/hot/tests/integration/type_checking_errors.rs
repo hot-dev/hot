@@ -6862,3 +6862,164 @@ r: Int E.V.callback(1)
         assert_eq!(codes(&errors), vec!["type-mismatch"], "{errors:?}");
     }
 }
+
+/// Round-3 review of PR #409: the checker's overload choice and match
+/// typing agree with what the VM runs.
+mod pr409_review3_checker {
+    use super::*;
+
+    fn check(source: &str) -> (Vec<CompilerError>, Vec<CompilerError>) {
+        compile_files(&[("test.hot", source)])
+    }
+
+    fn codes(errors: &[CompilerError]) -> Vec<&'static str> {
+        errors.iter().map(CompilerError::code).collect()
+    }
+
+    fn ambiguous(warnings: &[CompilerError]) -> usize {
+        warnings
+            .iter()
+            .filter(|w| w.code() == "ambiguous-overload")
+            .count()
+    }
+
+    /// R6: a call of N arguments reaches the overloads declaring N
+    /// parameters, so a fixed-arity overload doesn't compete with a
+    /// variadic one of more parameters, in either order.
+    #[test]
+    fn fixed_arity_overload_beats_a_longer_variadic_one() {
+        for order in [
+            "f fn\n  (x: Int): Str { \"fixed\" },\n  (x: Int, ...rest: Int): Str { \"variadic\" }\n",
+            "f fn\n  (x: Int, ...rest: Int): Str { \"variadic\" },\n  (x: Int): Str { \"fixed\" }\n",
+        ] {
+            let source = format!("::test ns\n{order}r f(1)\ns f(1, 2)\n");
+            let (errors, warnings) = check(&source);
+            assert!(errors.is_empty(), "{order}: {errors:?}");
+            assert_eq!(ambiguous(&warnings), 0, "{order}: {warnings:?}");
+        }
+    }
+
+    /// R6: variadic overloads of different lengths don't compete either:
+    /// the longest one the call fills runs.
+    #[test]
+    fn longest_filled_variadic_overload_runs() {
+        let source = "::test ns
+m fn
+  (x: Int, ...rest: Int): Str { \"one\" },
+  (x: Int, y: Int, ...rest: Int): Str { \"two\" }
+a m(1)
+b m(1, 2)
+c m(1, 2, 3)
+";
+        let (errors, warnings) = check(source);
+        assert!(errors.is_empty(), "{errors:?}");
+        assert_eq!(ambiguous(&warnings), 0, "{warnings:?}");
+    }
+
+    /// R6: overloads declaring the call's parameter count, fixed or
+    /// variadic, do compete: the VM runs the last declared one.
+    #[test]
+    fn same_count_fixed_and_variadic_overloads_still_tie() {
+        let source = "::test ns
+h fn
+  (x: Int): Str { \"fixed\" },
+  (...xs: Int): Str { \"variadic\" }
+r h(1)
+";
+        let (errors, warnings) = check(source);
+        assert!(errors.is_empty(), "{errors:?}");
+        assert_eq!(ambiguous(&warnings), 1, "{warnings:?}");
+    }
+
+    /// R6: a call a fixed-arity overload's count reaches but its types
+    /// refuse fails at run time, though a longer variadic overload would
+    /// take it: the checker reports it.
+    #[test]
+    fn fixed_arity_overload_refusing_the_call_is_reported() {
+        let source = "::test ns
+a fn
+  (x: Str): Str { \"fixed\" },
+  (x: Int, ...rest: Int): Str { \"variadic\" }
+r a(1)
+";
+        let (errors, _) = check(source);
+        assert_eq!(codes(&errors), vec!["type-mismatch"], "{errors:?}");
+    }
+
+    /// M10: a match covering every member of a nullable union or variant,
+    /// and null, never falls through, so it isn't nullable.
+    #[test]
+    fn exhaustive_nullable_union_and_variant_matches_are_not_nullable() {
+        let source = "::test ns
+Draft type { id: Int }
+Paid type { id: Int, receipt: Str }
+Order type Draft | Paid
+Action enum { AddItem(Int), Clear }
+x: Order? null
+t1: Int match x { Draft => { \"d\" } Paid => { \"p\" } null => { \"n\" } }
+y: Action.AddItem? null
+t2: Int match y { Action.AddItem => { \"a\" } null => { \"n\" } }
+";
+        let (errors, warnings) = check(source);
+        assert!(errors.is_empty(), "{errors:?}");
+        let shown: Vec<String> = warnings
+            .iter()
+            .filter(|w| w.code() == "annotation-mismatch")
+            .map(ToString::to_string)
+            .collect();
+        assert_eq!(shown.len(), 2, "{warnings:?}");
+        assert!(shown.iter().all(|w| !w.contains("Str?")), "{shown:?}");
+    }
+
+    /// M12: a literal argument fits a mixed union's closed literal-union
+    /// member only when that member lists it.
+    #[test]
+    fn literal_fits_only_the_mixed_union_listing_it() {
+        let source = "::test ns
+Status type \"a\" | \"b\"
+Other type \"c\" | \"d\"
+h fn
+  (x: Status | Int): Str { \"si\" },
+  (x: Other | Int): Str { \"oi\" }
+a h(\"c\")
+b h(\"a\")
+";
+        let (errors, warnings) = check(source);
+        assert!(errors.is_empty(), "{errors:?}");
+        assert_eq!(ambiguous(&warnings), 0, "{warnings:?}");
+
+        // An Int fits both: the last declared runs.
+        let source = "::test ns
+Status type \"a\" | \"b\"
+Other type \"c\" | \"d\"
+h fn
+  (x: Status | Int): Str { \"si\" },
+  (x: Other | Int): Str { \"oi\" }
+c h(1)
+";
+        let (_, warnings) = check(source);
+        assert_eq!(ambiguous(&warnings), 1, "{warnings:?}");
+    }
+
+    /// M9: a function a top-level binding's block defines is reachable by
+    /// its name after the block, as at run time, whatever its signatures.
+    #[test]
+    fn block_local_functions_stay_bound_after_the_block() {
+        let source = "::test ns
+takes-int fn (n: Int): Int { n }
+r {
+  one fn (s: Str): Str { s }
+  two fn (s: Str): Str { s }, (s: Str, t: Str): Str { s }
+  one(\"a\")
+}
+y1 takes-int(one)
+y2 takes-int(two)
+";
+        let (errors, _) = check(source);
+        assert_eq!(
+            codes(&errors),
+            vec!["type-mismatch", "type-mismatch"],
+            "{errors:?}"
+        );
+    }
+}

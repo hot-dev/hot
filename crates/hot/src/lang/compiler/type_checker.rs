@@ -356,11 +356,13 @@ impl TypeContext {
     }
 
     /// Pop the topmost lexical scope, keeping in the scope below it the
-    /// values it bound that aren't functions. A top-level binding's value
-    /// (`r serial { n 5 ... }`, `r { n 5 ... }`) binds into the namespace at
-    /// run time, as a block in a function body binds into the body; only a
-    /// function it binds shadows just within it (see `local_names` in the
-    /// compiler).
+    /// names it bound. A top-level binding's value (`r serial { n 5 ... }`,
+    /// `r { n 5 ... }`) binds into the namespace at run time, as a block in
+    /// a function body binds into the body. So does a function it binds,
+    /// of one signature or several: the compiler registers it under the
+    /// namespace's path, where a call by its name finds it after the block,
+    /// in another binding or a function body, ahead of a core function of
+    /// that name.
     pub fn pop_scope_keeping_values(&mut self) {
         if self.scopes.len() > 1
             && let Some(scope) = self.scopes.pop()
@@ -368,11 +370,7 @@ impl TypeContext {
             self.lazy_names.pop();
             self.param_names.pop();
             if let Some(parent) = self.scopes.last_mut() {
-                for (name, ty) in scope {
-                    if !matches!(ty, TypeExpr::Function(_, _)) {
-                        parent.insert(name, ty);
-                    }
-                }
+                parent.extend(scope);
             }
         }
     }
@@ -2797,6 +2795,24 @@ impl TypeChecker {
         declared.then_some(members)
     }
 
+    /// Whether `subject_type` is a nullable union (`Order?`) whose members
+    /// and `null` `check_match_exhaustiveness_for` checks arms for.
+    fn checked_nullable_union(&self, subject_type: &TypeExpr) -> bool {
+        let TypeExpr::Optional(inner) = subject_type else {
+            return false;
+        };
+        if !matches!(inner.as_ref(), TypeExpr::Union(_)) {
+            return false;
+        }
+        let mut members = Vec::new();
+        Self::flatten_union(inner, &mut members);
+        if !members.contains(&TypeExpr::Null) {
+            members.push(TypeExpr::Null);
+        }
+        self.checked_union_members(&TypeExpr::Union(members))
+            .is_some()
+    }
+
     /// Whether a type arm whose type is (or has the member) `arm_member`
     /// takes every value of the union member `member`. The runtime matches
     /// a type arm on the value's own type, so `Int` takes no `Dec`, and
@@ -2868,12 +2884,17 @@ impl TypeChecker {
         }
         let literal_union = self.literal_union_subject(subject_type);
         // A variant subject, or a union of records, enums or variants, whose
-        // check passed: every value has an arm, `null` included.
+        // check passed: every value has an arm, `null` included. The check
+        // of a nullable one (`Action.AddItem?`, `Order?`) requires an arm
+        // for `null` too.
         if literal_union.is_none()
             && !takes_ok
             && (subject_name.is_some_and(|name| {
-                !Self::type_admits_null(subject_type) && self.variant_type_parts(name).is_some()
-            }) || self.checked_union_members(subject_type).is_some())
+                (!Self::type_admits_null(subject_type)
+                    || matches!(subject_type, TypeExpr::Optional(_)))
+                    && self.variant_type_parts(name).is_some()
+            }) || self.checked_union_members(subject_type).is_some()
+                || self.checked_nullable_union(subject_type))
         {
             return true;
         }
@@ -9361,6 +9382,38 @@ impl TypeChecker {
         }
     }
 
+    /// The parameter count of the overloads the VM dispatches a call of
+    /// `written` arguments among, when the call has no open spread: those
+    /// declaring exactly that many (fixed or variadic), as the call's
+    /// `name/N` key finds them; else the variadic ones with the most
+    /// parameters below it; else those whose rest is left empty. A
+    /// variadic overload with fewer parameters never takes a call a
+    /// fixed-arity one of its count takes.
+    fn dispatched_arity(
+        signatures: &[FunctionSignature],
+        written: usize,
+        has_spread: bool,
+    ) -> Option<usize> {
+        if has_spread {
+            return None;
+        }
+        let count = |sig: &FunctionSignature| sig.parameter_types.len();
+        if signatures.iter().any(|sig| count(sig) == written) {
+            return Some(written);
+        }
+        signatures
+            .iter()
+            .filter(|sig| sig.variadic && count(sig) < written)
+            .map(count)
+            .max()
+            .or_else(|| {
+                signatures
+                    .iter()
+                    .any(|sig| sig.variadic && count(sig) == written + 1)
+                    .then_some(written + 1)
+            })
+    }
+
     /// The arguments a call writes out, the piped value, and the items of
     /// a spread Vec literal (`...[1, 2]`), whose count is known.
     fn written_args(&self, fn_call: &FnCall) -> usize {
@@ -9442,21 +9495,42 @@ impl TypeChecker {
         // its value, and only such a one when the union is closed: the VM
         // tests the value against its members.
         let literal = value.and_then(Self::literal_type_of_value);
-        let literal_fits = literal
-            .as_ref()
-            .is_some_and(|lit| self.types_are_compatible(param, lit));
-        // (`literal_union_subject` is asked last: it may scan the types.)
-        let compatible = literal_fits
-            || (self.types_are_compatible(param, actual)
-                && !(literal.is_some()
-                    && self
-                        .literal_union_subject(param)
-                        .is_some_and(|union| !union.is_open)));
+        let compatible = match &literal {
+            Some(lit) => self.literal_param_takes(param, actual, lit),
+            None => self.types_are_compatible(param, actual),
+        };
         if !compatible {
             // Last resort: a directly registered `actual -> param` arrow.
             return self.coercion_available(actual, param).then_some(RANK_ARROW);
         }
         Some(self.compatible_rank(param, literal.as_ref().unwrap_or(actual)))
+    }
+
+    /// Whether `param` takes a literal argument `literal` (of type
+    /// `actual`): some member of it takes the literal's value, or the
+    /// argument's type when that member isn't a closed literal union, as
+    /// the VM tests the value against a closed one's members (`"c"` fits
+    /// no `Status | Int` for a `Status type "a" | "b"`).
+    fn literal_param_takes(&self, param: &TypeExpr, actual: &TypeExpr, literal: &TypeExpr) -> bool {
+        if self.types_are_compatible(param, literal) {
+            return true;
+        }
+        // (`literal_union_subject` is asked last: it may scan the types.)
+        let literal_union = || self.literal_union_subject(param);
+        match param {
+            // A union of literals is open or closed as a whole; a mixed one
+            // takes the literal when one of its members does.
+            TypeExpr::Union(members) if literal_union().is_none() => members
+                .iter()
+                .any(|member| self.literal_param_takes(member, actual, literal)),
+            TypeExpr::Optional(inner) if matches!(inner.as_ref(), TypeExpr::Union(_)) => {
+                self.literal_param_takes(inner, actual, literal)
+            }
+            _ => {
+                self.types_are_compatible(param, actual)
+                    && !literal_union().is_some_and(|union| !union.is_open)
+            }
+        }
     }
 
     /// The rank of a parameter that takes an argument of type `actual`.
@@ -9645,8 +9719,16 @@ impl TypeChecker {
         signatures: &'a [FunctionSignature],
         project_function: bool,
     ) -> SignatureChoice<'a> {
+        let written = self.written_args(fn_call);
+        let has_spread = Self::has_open_spread(fn_call);
+        // A project function's call reaches only the overloads of one
+        // parameter count (see `dispatched_arity`).
+        let group = project_function
+            .then(|| Self::dispatched_arity(signatures, written, has_spread))
+            .flatten();
         let fits: Vec<(&'a FunctionSignature, SignatureFit)> = signatures
             .iter()
+            .filter(|sig| group.is_none_or(|count| sig.parameter_types.len() == count))
             .filter_map(|sig| {
                 let fit = self.signature_fit(sig, fn_call, arg_types, piped, piped_head)?;
                 Some((sig, fit))
@@ -9786,6 +9868,19 @@ impl TypeChecker {
             .iter()
             .filter(|sig| Self::arity_fits(sig, call_arity, has_spread))
             .collect();
+
+        // A project function's call reaches only the overloads of one
+        // parameter count (see `dispatched_arity`).
+        let matching_arity_sigs = match project_function
+            .then(|| Self::dispatched_arity(signatures, call_arity, has_spread))
+            .flatten()
+        {
+            Some(count) => matching_arity_sigs
+                .into_iter()
+                .filter(|sig| sig.parameter_types.len() == count)
+                .collect(),
+            None => matching_arity_sigs,
+        };
 
         if matching_arity_sigs.is_empty() {
             // No signature with matching arity found
