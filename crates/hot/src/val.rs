@@ -164,12 +164,63 @@ pub(crate) fn is_tagged_wrapper(map: &ValIndexMap) -> bool {
     tagged_wrapper_parts(map).is_some()
 }
 
+/// The tag of a value in one of Hot's tagged representations: a wrapper
+/// (see [`is_tagged_wrapper`]), or a qualified type's fields beside its tag,
+/// as a native record (`::hot::time/Instant`) or a function alias
+/// (`{$type, $target}`) is held. A variant, an `Ok` or an `Err` is only
+/// ever a wrapper. `None` for an untagged map, including data that merely
+/// holds a `$type` key, such as parsed JSON (`{"$type": "customer"}`,
+/// `{"$type": "::hot::type/Result.Ok", "extra": 1}`).
+#[inline]
+pub(crate) fn hot_tag(map: &ValIndexMap) -> Option<&str> {
+    if map.len() > 3 {
+        // Too many keys for a wrapper: only a record's fields beside its tag.
+        return tagged_type_name(map).filter(|name| name.starts_with("::") && !names_variant(name));
+    }
+    // A tagged value is small: read its tag and whether it has the wrapper
+    // shape in one pass over its keys.
+    let mut name = None;
+    let mut payload = false;
+    let mut wrapper = true;
+    for (key, value) in map.iter() {
+        match key {
+            Val::Str(key) if &**key == "$type" => match value {
+                Val::Str(tag) => name = Some(&**tag),
+                _ => return None,
+            },
+            Val::Str(key) if &**key == "$val" => payload = true,
+            Val::Str(key) if &**key == "$origin" => {}
+            _ => wrapper = false,
+        }
+    }
+    let name = name.filter(|name| name.starts_with("::"))?;
+    if !names_variant(name) {
+        return Some(name);
+    }
+    // A variant, an `Ok` or an `Err` is a wrapper: with its payload, or
+    // its tag alone (a unit variant).
+    (wrapper && (payload || map.len() == 1)).then_some(name)
+}
+
+/// Whether `map` is the `Ok` or `Err` wrapper `tag` names. The tag is read
+/// first, so another map costs no more than reading its tag; a map that
+/// holds the tag among other data (parsed JSON) is data, not a Result.
+#[inline]
+pub(crate) fn is_result_wrapper(map: &ValIndexMap, tag: &str) -> bool {
+    tagged_type_name(map) == Some(tag) && is_tagged_wrapper(map)
+}
+
 /// Whether a type name has the `Enum.Variant` form.
 pub(crate) fn names_variant(type_name: &str) -> bool {
-    type_name
-        .rsplit('/')
-        .next()
-        .is_some_and(|local_name| local_name.contains('.'))
+    // A `.` after the last `/`, read back from the end in one pass.
+    for &byte in type_name.as_bytes().iter().rev() {
+        match byte {
+            b'.' => return true,
+            b'/' => return false,
+            _ => {}
+        }
+    }
+    false
 }
 
 /// The entries a map spread (`{...source}`) contributes, or `None` when
@@ -4333,45 +4384,35 @@ impl Val {
     /// Check if this is a Result.Ok variant
     /// Format: {$type: "::hot::type/Result.Ok", $val: ...}
     pub fn is_ok(&self) -> bool {
-        if let Val::Map(map) = self
-            && tagged_type_name(map) == Some("::hot::type/Result.Ok")
-        {
-            return true;
-        }
-        false
+        matches!(self, Val::Map(map) if is_result_wrapper(map, "::hot::type/Result.Ok"))
     }
 
     /// Check if this is a Result.Err variant
     /// Format: {$type: "::hot::type/Result.Err", $val: ...}
     pub fn is_err(&self) -> bool {
-        if let Val::Map(map) = self
-            && tagged_type_name(map) == Some("::hot::type/Result.Err")
-        {
-            return true;
-        }
-        false
+        matches!(self, Val::Map(map) if is_result_wrapper(map, "::hot::type/Result.Err"))
     }
 
     /// Extract ok value if this is a Result.Ok variant
     /// Returns the $val field from {$type: "::hot::type/Result.Ok", $val: ...}
     pub fn unwrap_ok(&self) -> Option<&Val> {
-        if let Val::Map(map) = self
-            && tagged_type_name(map) == Some("::hot::type/Result.Ok")
-        {
-            return str_entry(map, "$val");
+        match self {
+            Val::Map(map) if is_result_wrapper(map, "::hot::type/Result.Ok") => {
+                str_entry(map, "$val")
+            }
+            _ => None,
         }
-        None
     }
 
     /// Extract err value if this is a Result.Err variant
     /// Returns the $val field from {$type: "::hot::type/Result.Err", $val: ...}
     pub fn unwrap_err(&self) -> Option<&Val> {
-        if let Val::Map(map) = self
-            && tagged_type_name(map) == Some("::hot::type/Result.Err")
-        {
-            return str_entry(map, "$val");
+        match self {
+            Val::Map(map) if is_result_wrapper(map, "::hot::type/Result.Err") => {
+                str_entry(map, "$val")
+            }
+            _ => None,
         }
-        None
     }
 
     /// Check if this is a Cancellation type (run or task)

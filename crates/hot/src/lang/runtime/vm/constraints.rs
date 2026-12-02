@@ -865,7 +865,7 @@ impl VirtualMachine {
         let Val::Map(map) = value else {
             return false;
         };
-        let Some(tag) = crate::val::tagged_type_name(map) else {
+        let Some(tag) = crate::val::hot_tag(map) else {
             return false;
         };
         let canonical = |name: &str| -> String {
@@ -1292,7 +1292,7 @@ impl VirtualMachine {
         qualified: &str,
     ) -> VmResult<bool> {
         let value = match value {
-            Val::Map(map) if crate::val::tagged_type_name(map) == Some("::hot::type/Result.Ok") => {
+            Val::Map(map) if crate::val::is_result_wrapper(map, "::hot::type/Result.Ok") => {
                 crate::val::str_entry(map, "$val")
                     .cloned()
                     .unwrap_or(Val::Null)
@@ -1881,7 +1881,7 @@ impl VirtualMachine {
                 }
                 // A variant with a constrained payload checks it first.
                 let variant_spec = match &value {
-                    Val::Map(entries) => crate::val::tagged_type_name(entries)
+                    Val::Map(entries) => crate::val::hot_tag(entries)
                         .and_then(|name| self.named_constraint_spec(name))
                         .filter(|spec| get_str(spec, "kind") == Some("variant")),
                     _ => None,
@@ -1940,7 +1940,7 @@ impl VirtualMachine {
             return Ok(Ok(value));
         }
         let untagged = match &value {
-            Val::Map(map) => crate::val::tagged_type_name(map).is_none(),
+            Val::Map(map) => crate::val::hot_tag(map).is_none(),
             _ => true,
         };
         if untagged && !self.exact_check && matches!(value, Val::Map(_)) {
