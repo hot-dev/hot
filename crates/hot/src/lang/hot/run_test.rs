@@ -1718,6 +1718,60 @@ all()"#;
         );
     }
 
+    /// A type declared in a block of a `parallel` branch is local to the
+    /// function body too: it leaves the record info of the top-level type
+    /// of its name alone, so updates of that type's values still check and
+    /// keep it.
+    #[test]
+    fn local_types_in_parallel_branches_keep_to_their_bodies() {
+        let source = r#"::t ns
+Pt type { x: Int }
+id fn (x: Any): Any { x }
+branch fn (): Any {
+    r parallel {
+        a serial {
+            Pt type Str
+            Pt("s")
+        }
+        b 1
+    }
+    r.b
+}
+all fn (): Vec {
+    p Pt(id({x: 1}))
+    [branch(), merge(p, {x: 2}), is-err(assoc(p, "x", "bad"))]
+}
+all()
+all()"#;
+        assert_same_with_and_without_jit(
+            source,
+            &val!([1, {"$type": "::t/Pt", "$val": {"x": 2}}, true]),
+        );
+    }
+
+    /// A type declared in a function body under the name of a constrained
+    /// top-level type is built by its own declaration, not by that type's
+    /// check: the local record below was rejected as no `Int`.
+    #[test]
+    fn a_local_type_is_built_by_its_own_declaration() {
+        let source = r#"::t ns
+Pos type Int where gt(%, 0)
+Dir enum { Up, Down(Int) } where not(eq(%, Dir.Down(0)))
+f fn (): Any {
+    Pos type { x: Int }
+    Dir enum { Left(Int), Right }
+    [Pos({x: 1}), Dir.Left(2)]
+}
+f()"#;
+        assert_eq!(
+            compile_and_run(source),
+            Ok(val!([
+                {"$type": "::t/Pos", "$val": {"x": 1}},
+                {"$type": "::t/Dir.Left", "$val": 2}
+            ]))
+        );
+    }
+
     /// A local function's call to itself checks the local's own parameter
     /// types, not those of a top-level function of its name.
     #[test]

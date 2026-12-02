@@ -5531,6 +5531,11 @@ impl Compiler {
         // Save current entry point instructions
         let saved_instructions = std::mem::take(&mut self.program.entry_point);
         let saved_next_register = self.next_register;
+        // A branch of a function body's flow is still in that body: a type
+        // it declares is local, as in a lambda.
+        let in_body = self.in_function_body();
+        let saved_lambda_body = std::mem::replace(&mut self.lambda_body, in_body);
+        let saved_local_types = self.local_type_names.len();
         let saved_function_name = self.current_function_name.take();
         let saved_function_id = self.current_function_id.take();
         let saved_tail_position = self.in_tail_position;
@@ -5566,6 +5571,8 @@ impl Compiler {
         self.emitting_function_body = saved_emitting_function_body;
         self.proven_params = saved_proven;
         self.enclosing_bindings.truncate(saved_bindings);
+        self.local_type_names.truncate(saved_local_types);
+        self.lambda_body = saved_lambda_body;
         let thunk_instructions = thunk_instructions?;
 
         // Calculate register count for the thunk
@@ -6411,9 +6418,14 @@ impl Compiler {
         );
 
         // An update of the variant checks its payload and enum; building it
-        // checks the enum's `where`.
-        let enum_check =
-            self.register_variant_spec(type_name, &constructor_name, variant.type_ref.as_deref());
+        // checks the enum's `where`. An enum declared in a function body has
+        // the qualified name of one declared at the top of its namespace,
+        // whose specs aren't its own.
+        let enum_check = if self.in_function_body() {
+            None
+        } else {
+            self.register_variant_spec(type_name, &constructor_name, variant.type_ref.as_deref())
+        };
 
         tracing::trace!(
             "Compiler: Creating variant constructor '{}' (type_ref: {:?})",
@@ -6717,8 +6729,16 @@ impl Compiler {
 
         // `where` constraints: a constrained alias checks the value and keeps
         // it a plain base value; a constrained struct checks the value it
-        // built, as an alias does whose contents need building.
-        let check = self.constructor_check_constant(&type_tag_name);
+        // built, as an alias does whose contents need building. A type
+        // declared in a function body has the qualified name of one declared
+        // at the top of its namespace, whose constraints aren't its own (its
+        // own go unchecked, see `local-type-constraint`).
+        let local = self.in_function_body();
+        let check = if local {
+            None
+        } else {
+            self.constructor_check_constant(&type_tag_name)
+        };
         if let Some(check) = check
             && self.is_plain_alias(&type_tag_name)
             && self
@@ -6764,7 +6784,6 @@ impl Compiler {
         // A type declared in a function body keeps the info of the one of
         // its name declared at the top of the namespace (see
         // `record_type_meta`).
-        let local = self.in_function_body();
         if type_def.fields.is_some()
             && let Some(crate::lang::bytecode::TypeMeta {
                 kind: crate::lang::bytecode::TypeKind::Struct { info },
