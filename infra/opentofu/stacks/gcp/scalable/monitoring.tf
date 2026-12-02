@@ -281,3 +281,43 @@ resource "google_monitoring_alert_policy" "database_connections" {
     }
   }
 }
+
+# Disk read and write IOPS on a managed database near the disk's baseline limit
+# (30 IOPS per GB on PD-SSD).
+resource "google_monitoring_alert_policy" "database_io" {
+  count                 = local.managed_postgres ? 1 : 0
+  display_name          = "hot-${local.config.name}-database-io"
+  combiner              = "OR"
+  severity              = "WARNING"
+  notification_channels = [for channel in google_monitoring_notification_channel.email : channel.id]
+  documentation {
+    content   = "PostgreSQL disk read or write IOPS stayed over 80% of the disk's baseline PD-SSD limit (30 IOPS/GB) for 15 minutes. Check slow queries and table scans, or raise data.postgres.storage_gb for more IOPS."
+    mime_type = "text/markdown"
+  }
+  conditions {
+    display_name = "Disk read IOPS over 80% of baseline"
+    condition_threshold {
+      filter          = "resource.type = \"cloudsql_database\" AND resource.labels.database_id = \"${local.config.project}:${google_sql_database_instance.postgres[0].name}\" AND metric.type = \"cloudsql.googleapis.com/database/disk/read_ops_count\""
+      comparison      = "COMPARISON_GT"
+      threshold_value = floor(0.8 * 30 * module.contract.managed_postgres.storage_gb)
+      duration        = "900s"
+      aggregations {
+        alignment_period   = "300s"
+        per_series_aligner = "ALIGN_RATE"
+      }
+    }
+  }
+  conditions {
+    display_name = "Disk write IOPS over 80% of baseline"
+    condition_threshold {
+      filter          = "resource.type = \"cloudsql_database\" AND resource.labels.database_id = \"${local.config.project}:${google_sql_database_instance.postgres[0].name}\" AND metric.type = \"cloudsql.googleapis.com/database/disk/write_ops_count\""
+      comparison      = "COMPARISON_GT"
+      threshold_value = floor(0.8 * 30 * module.contract.managed_postgres.storage_gb)
+      duration        = "900s"
+      aggregations {
+        alignment_period   = "300s"
+        per_series_aligner = "ALIGN_RATE"
+      }
+    }
+  }
+}

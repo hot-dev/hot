@@ -527,6 +527,7 @@ Hot's own email, and both firing and resolving are sent.
 | `new-dead-letters` | Jobs were dead-lettered since the last measurement | Read the worker's `logs` for the failing jobs' errors. |
 | `memory-pressure` | A host over 90% memory for 15 minutes | Read `diagnostics` and the host journal for OOM kills; move to a larger size. |
 | `database-connections` | Managed PostgreSQL over 80% of the size's planned connections (400, 800, or 1,600) for 15 minutes | Look for connection leaks in the services' `logs`; lower the scaling maximums or choose a larger size. |
+| `database-io` (`database-read-iops` and `database-write-iops` on AWS) | Managed PostgreSQL disk read or write IOPS over 80% of the disk's baseline (30 IOPS/GB on GCP PD-SSD; 3,000 IOPS below 400 GB or 12,000 IOPS from 400 GB on AWS gp3) for 15 minutes | Check slow queries and table scans; raise `data.postgres.storage_gb` for more IOPS. |
 | `synthetic-failed` | The synthetic event's run has not succeeded for 10 minutes (only with `monitoring.synthetic_event`) | Something fails end to end. Check `services-unhealthy`, `dependencies-unreachable`, and the queue alerts, then the API's and worker's `logs` for the synthetic event. |
 | `alert-test` | The `test-alert` command was sent | Nothing is wrong: it checks the path to your inbox, and resolves by itself within about 15 minutes. |
 

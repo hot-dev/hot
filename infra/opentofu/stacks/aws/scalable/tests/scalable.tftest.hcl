@@ -210,6 +210,10 @@ run "endpoints" {
     error_message = "Every signal alarms, and a missing scheduler status breaches."
   }
   assert {
+    condition     = aws_cloudwatch_metric_alarm.database_io["read"].metric_name == "ReadIOPS" && aws_cloudwatch_metric_alarm.database_io["write"].metric_name == "WriteIOPS" && aws_cloudwatch_metric_alarm.database_io["read"].threshold == 2400 && aws_cloudwatch_metric_alarm.database_io["write"].threshold == 2400
+    error_message = "A managed RDS database alarms on both read and write IOPS at 80% of its gp3 baseline."
+  }
+  assert {
     condition     = aws_cloudwatch_metric_alarm.hot["synthetic-failed"].treat_missing_data == "notBreaching" && aws_cloudwatch_metric_alarm.hot["synthetic-failed"].evaluation_periods == 2
     error_message = "The synthetic check reports once per run: one failure, even after a quiet spell, never fires the alarm."
   }
@@ -403,7 +407,7 @@ run "refuses_a_misspelled_data_service" {
 run "an_apply_keeps_the_maintenance_silence" {
   command = plan
   assert {
-    condition = length(regexall("resource \"aws_cloudwatch_metric_alarm\"", join("\n", [for f in fileset(path.module, "*.tf") : file("${path.module}/${f}")]))) == 2 && alltrue([
+    condition = length(regexall("resource \"aws_cloudwatch_metric_alarm\"", join("\n", [for f in fileset(path.module, "*.tf") : file("${path.module}/${f}")]))) == 3 && alltrue([
       for alarm in regexall("(?s)resource \"aws_cloudwatch_metric_alarm\" \"\\w+\" \\{.*?\\n\\}", join("\n", [for f in fileset(path.module, "*.tf") : file("${path.module}/${f}")])) :
       strcontains(alarm, "lifecycle { ignore_changes = [actions_enabled] }")
     ])

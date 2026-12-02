@@ -330,6 +330,14 @@ run "endpoints_and_scaling" {
     error_message = "The singleton scheduler and every per-host signal alert."
   }
   assert {
+    condition = (google_monitoring_alert_policy.database_io[0].display_name == "hot-hot-example-database-io"
+      && length(google_monitoring_alert_policy.database_io[0].conditions) == 2
+      && alltrue([for c in google_monitoring_alert_policy.database_io[0].conditions : c.condition_threshold[0].threshold_value == 1200 && c.condition_threshold[0].aggregations[0].per_series_aligner == "ALIGN_RATE"])
+      && strcontains(google_monitoring_alert_policy.database_io[0].conditions[0].condition_threshold[0].filter, "cloudsql.googleapis.com/database/disk/read_ops_count")
+    && strcontains(google_monitoring_alert_policy.database_io[0].conditions[1].condition_threshold[0].filter, "cloudsql.googleapis.com/database/disk/write_ops_count"))
+    error_message = "A managed Cloud SQL database alerts on both disk read and write IOPS at 80% of its PD-SSD baseline."
+  }
+  assert {
     condition     = alltrue([for tile in jsondecode(google_monitoring_dashboard.hot.dashboard_json).mosaicLayout.tiles : try(tile.xPos, 1) != 0 && try(tile.yPos, 1) != 0])
     error_message = "The API omits zero values from a dashboard it returns, so a tile that sends a zero position shows as a change in every plan."
   }
@@ -425,6 +433,10 @@ run "fixed_task_worker_count" {
   assert {
     condition     = one(google_sql_database_instance.postgres[0].settings[0].database_flags).value == "1040" && one(google_monitoring_alert_policy.database_connections[0].conditions).condition_threshold[0].threshold_value == 640
     error_message = "A 16 GB tier defaults to 500 connections; the database takes the medium budget of 800 and a rolling update's 240, and the alert is 80% of the budget."
+  }
+  assert {
+    condition     = alltrue([for c in google_monitoring_alert_policy.database_io[0].conditions : c.condition_threshold[0].threshold_value == 2400])
+    error_message = "A medium 100 GB PD-SSD disk alerts at 80% of its 3,000 baseline IOPS."
   }
 }
 

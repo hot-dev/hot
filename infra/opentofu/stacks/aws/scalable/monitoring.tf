@@ -169,3 +169,26 @@ resource "aws_cloudwatch_metric_alarm" "database_connections" {
   ok_actions          = [aws_sns_topic.alerts.arn]
   lifecycle { ignore_changes = [actions_enabled] }
 }
+
+# Disk read and write IOPS on a managed database near gp3's baseline (3,000
+# IOPS below 400 GB, 12,000 IOPS from 400 GB).
+resource "aws_cloudwatch_metric_alarm" "database_io" {
+  for_each = local.managed_postgres ? {
+    read  = { metric = "ReadIOPS", verb = "read" }
+    write = { metric = "WriteIOPS", verb = "write" }
+  } : {}
+  alarm_name          = "hot-${local.config.name}-database-${each.key}-iops"
+  alarm_description   = "PostgreSQL disk ${each.value.verb} IOPS stayed over 80% of gp3's baseline for 15 minutes. Check slow queries and table scans, or raise data.postgres.storage_gb."
+  namespace           = "AWS/RDS"
+  metric_name         = each.value.metric
+  dimensions          = { DBInstanceIdentifier = aws_db_instance.postgres[0].identifier }
+  statistic           = "Average"
+  comparison_operator = "GreaterThanThreshold"
+  threshold           = floor(0.8 * (module.contract.managed_postgres.storage_gb >= 400 ? 12000 : 3000))
+  period              = 300
+  evaluation_periods  = 3
+  treat_missing_data  = "notBreaching"
+  alarm_actions       = [aws_sns_topic.alerts.arn]
+  ok_actions          = [aws_sns_topic.alerts.arn]
+  lifecycle { ignore_changes = [actions_enabled] }
+}

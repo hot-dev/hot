@@ -634,6 +634,14 @@ run "managed_postgres_medium" {
     condition     = one(google_monitoring_alert_policy.database_connections[0].conditions).condition_threshold[0].threshold_value == 640
     error_message = "The connections alert is 80% of a limit the database actually has."
   }
+  assert {
+    condition = (google_monitoring_alert_policy.database_io[0].display_name == "hot-hot-example-database-io"
+      && length(google_monitoring_alert_policy.database_io[0].conditions) == 2
+      && alltrue([for c in google_monitoring_alert_policy.database_io[0].conditions : c.condition_threshold[0].threshold_value == 2400 && c.condition_threshold[0].aggregations[0].per_series_aligner == "ALIGN_RATE"])
+      && strcontains(google_monitoring_alert_policy.database_io[0].conditions[0].condition_threshold[0].filter, "cloudsql.googleapis.com/database/disk/read_ops_count")
+    && strcontains(google_monitoring_alert_policy.database_io[0].conditions[1].condition_threshold[0].filter, "cloudsql.googleapis.com/database/disk/write_ops_count"))
+    error_message = "A managed Cloud SQL database alerts on both disk read and write IOPS at 80% of its PD-SSD baseline."
+  }
 }
 
 run "backups_and_alerts" {

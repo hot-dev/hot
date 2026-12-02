@@ -496,6 +496,10 @@ run "managed_postgres" {
     condition     = output.configuration.data.postgres.endpoint.deny_cidrs == tolist(["10.68.4.0/24", "10.68.5.0/24"])
     error_message = "The host learns the data subnets, where a standby's address is, so user code is denied them."
   }
+  assert {
+    condition     = aws_cloudwatch_metric_alarm.database_io["read"].metric_name == "ReadIOPS" && aws_cloudwatch_metric_alarm.database_io["write"].metric_name == "WriteIOPS" && aws_cloudwatch_metric_alarm.database_io["read"].threshold == 2400 && aws_cloudwatch_metric_alarm.database_io["write"].threshold == 2400
+    error_message = "A managed RDS database alarms on both read and write IOPS at 80% of its gp3 baseline."
+  }
 }
 
 run "managed_valkey" {
@@ -835,7 +839,7 @@ run "backups_and_alerts" {
 run "an_apply_keeps_the_maintenance_silence" {
   command = plan
   assert {
-    condition = length(regexall("resource \"aws_cloudwatch_metric_alarm\"", join("\n", [for f in fileset(path.module, "*.tf") : file("${path.module}/${f}")]))) == 3 && alltrue([
+    condition = length(regexall("resource \"aws_cloudwatch_metric_alarm\"", join("\n", [for f in fileset(path.module, "*.tf") : file("${path.module}/${f}")]))) == 4 && alltrue([
       for alarm in regexall("(?s)resource \"aws_cloudwatch_metric_alarm\" \"\\w+\" \\{.*?\\n\\}", join("\n", [for f in fileset(path.module, "*.tf") : file("${path.module}/${f}")])) :
       strcontains(alarm, "lifecycle { ignore_changes = [actions_enabled] }")
     ])
