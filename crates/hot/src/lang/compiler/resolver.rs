@@ -476,9 +476,17 @@ impl Resolver {
                 self.context.current_function_params = saved_params;
                 self.context.current_local_variables = saved_locals;
             }
-            Value::TypeDef(_) => {
-                // Type definitions don't contain variable references that need validation
-                // Type field names are not variables
+            Value::TypeDef(type_def) => {
+                // Type field names are not variables, but a custom
+                // constructor's body is code like a function's. It was
+                // unchecked before, so what it can't resolve is a warning
+                // (see `report_unresolved`).
+                if let Some(constructors) = &type_def.constructor_functions {
+                    self.unchecked_before += 1;
+                    let result = self.validate_value_references(&Value::Fn(constructors.clone()));
+                    self.unchecked_before -= 1;
+                    result?;
+                }
             }
             Value::Spread(inner) => self.validate_value_references(inner)?,
             Value::Cond(..)

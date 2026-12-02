@@ -446,7 +446,8 @@ fn format_missing_arms(enum_name: &str, missing: &[String], literal_values: bool
     missing
         .iter()
         .map(|v| {
-            if literal_values {
+            // A nullable subject's missing `null` arm.
+            if literal_values || v == "null" {
                 format!("`{}`", v)
             } else {
                 format!("`{}.{}`", enum_name, v)
