@@ -6078,4 +6078,13 @@ mod static_review_regressions {
         assert_eq!(unknown.len(), 1, "{warnings:?}");
         assert!(unknown[0].contains("nope"), "{warnings:?}");
     }
+
+    // A payload variant named bare is its constructor, so it passes for
+    // `Fn` like a type's constructor does.
+    #[test]
+    fn test_payload_variant_reference_is_a_function() {
+        let errors =
+            compile_and_get_type_errors("::test ns\nE enum { V(Int), U }\nr call(E.V, [1])\n");
+        assert!(errors.is_empty(), "{errors:?}");
+    }
 }

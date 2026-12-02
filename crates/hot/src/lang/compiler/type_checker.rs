@@ -6268,7 +6268,14 @@ impl TypeChecker {
                         // constructor, and infers as the enum.
                         || self
                             .named_type_definition(actual)
-                            .is_some_and(|td| td.is_enum)) =>
+                            .is_some_and(|td| td.is_enum)
+                        // A payload variant's type (`E.V`) named bare is its
+                        // constructor too; a unit variant is a value.
+                        || self.variant_type_parts(actual).is_some_and(|(enum_name, variant)| {
+                            self.named_type_definition(&enum_name).is_some_and(|td| {
+                                td.is_enum && td.variant_payloads.contains_key(&variant)
+                            })
+                        })) =>
             {
                 true
             }
@@ -7917,7 +7924,8 @@ impl TypeChecker {
 
             for arg in &fn_def.args.args {
                 let param_type = if let Some(type_annotation) = &arg.type_annotation {
-                    self.parse_type_annotation(type_annotation, arg.var.src.as_ref())
+                    let src = arg.var.src.clone().or_else(|| self.current_def_src.clone());
+                    self.parse_type_annotation(type_annotation, src.as_ref())
                 } else {
                     TypeExpr::Any
                 };
@@ -8120,8 +8128,8 @@ impl TypeChecker {
         let mut parameter_types = Vec::new();
         for (i, arg) in fn_def.args.args.iter().enumerate() {
             let param_type = if let Some(type_annotation) = &arg.type_annotation {
-                let declared_type =
-                    self.parse_type_annotation(type_annotation, arg.var.src.as_ref());
+                let src = arg.var.src.clone().or_else(|| self.current_def_src.clone());
+                let declared_type = self.parse_type_annotation(type_annotation, src.as_ref());
 
                 // For the first argument, validate it's compatible with source_type
                 if i == 0 && !self.types_are_compatible(&declared_type, expected_source_type) {
