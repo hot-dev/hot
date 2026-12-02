@@ -2847,6 +2847,41 @@ mod integration_tests {
         }
     }
 
+    /// A type declared in a function body gets no constraint specs, so every
+    /// constrained form of one is rejected: a closed literal union and an
+    /// inline `where` on a field, as well as a `where` of its own. An open
+    /// union and a plain record are fine.
+    #[test]
+    fn test_where_rejects_constrained_local_types() {
+        for (body, constraint) in [
+            ("F type \"a\" | \"b\"", "literal union"),
+            (
+                "R type { n: Int where gt(%, 0) }",
+                "inline `where` constraint",
+            ),
+            (
+                "E enum { V(Int where gt(%, 0)) }",
+                "inline `where` constraint",
+            ),
+            ("P type Int where gt(%, 0)", "`where` constraint"),
+        ] {
+            let source = format!("::test ns\nf fn (): Any {{\n  {body}\n  1\n}}\n");
+            let errors = compile_and_get_type_errors(&source);
+            assert!(
+                errors.iter().any(|e| format!("{e:?}").contains(constraint)),
+                "Expected a local {constraint} error for {body}. Got: {errors:?}"
+            );
+        }
+        for body in ["F type open \"a\" | \"b\"", "R type { n: Int }"] {
+            let source = format!("::test ns\nf fn (): Any {{\n  {body}\n  1\n}}\n");
+            let errors = compile_and_get_type_errors(&source);
+            assert!(
+                !has_constraint_code(&errors, "unsupported-constraint"),
+                "Expected no error for {body}. Got: {errors:?}"
+            );
+        }
+    }
+
     /// Bounded constant evaluation rejects literals that fail a constraint:
     /// constructor arguments, typed bindings and call arguments.
     #[test]

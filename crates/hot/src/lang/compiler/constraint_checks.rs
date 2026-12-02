@@ -921,25 +921,55 @@ impl<'a> Index<'a> {
         }
     }
 
-    /// `unsupported-constraint` for a type declared with `where` inside a
-    /// function body. Constraint specs are built from the namespace's own
-    /// declarations, so such a type's predicate was never checked: a value
-    /// that fails it passed, with no diagnostic.
+    /// `unsupported-constraint` for a type declared inside a function body
+    /// with a constraint: a `where` of its own, on a field or on a variant's
+    /// payload, or a closed literal union. Constraint specs are built from
+    /// the namespace's own declarations, so such a constraint was never
+    /// checked: a value that fails it passed, with no diagnostic.
     fn check_local_constrained_types(
         function: &str,
         body: &Value,
         out: &mut ConstraintDiagnostics,
     ) {
         let mut report = |target: &VarRef, type_def: &TypeDef| {
-            if type_def.refinement.is_none() {
+            let inline_where = |annotation: &str| annotation.contains(WHERE_TYPE_PREFIX);
+            let literal = |expr: &TypeExpr| matches!(expr, TypeExpr::Literal(_));
+            let constraint = if type_def.refinement.is_some() {
+                "`where` constraint"
+            } else if type_def
+                .fields
+                .iter()
+                .flatten()
+                .any(|field| inline_where(&field.type_annotation))
+                || type_def
+                    .variants
+                    .iter()
+                    .flatten()
+                    .any(|variant| variant.type_ref.as_deref().is_some_and(inline_where))
+                || type_def
+                    .type_alias
+                    .as_ref()
+                    .is_some_and(|alias| inline_where(&alias.to_string()))
+            {
+                "inline `where` constraint"
+            } else if !type_def.is_open
+                && match &type_def.type_alias {
+                    Some(TypeExpr::Union(members)) => members.iter().all(literal),
+                    Some(alias) => literal(alias),
+                    None => false,
+                }
+            {
+                "literal union"
+            } else {
                 return;
-            }
+            };
             out.errors.push(diagnostic(
                 "unsupported-constraint",
                 format!(
-                    "Type `{}` is declared inside `{}`, so its `where` constraint isn't checked",
+                    "Type `{}` is declared inside `{}`, so its {} isn't checked",
                     target.var.sym.name(),
-                    function
+                    function,
+                    constraint
                 ),
                 Some("declare the type at the top level of its namespace"),
                 false,

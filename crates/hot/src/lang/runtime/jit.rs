@@ -4631,12 +4631,7 @@ unsafe fn hot_jit_is_type_check_body(val_ptr: i64, type_path_ptr: i64) -> i64 {
         Val::Str(s) => s.as_ref().to_string(),
         _ => return 0,
     };
-    let actual_type = vm.get_value_type_path(val);
-    if actual_type == expected_type || actual_type.starts_with(&format!("{}.", expected_type)) {
-        1
-    } else {
-        0
-    }
+    i64::from(vm.value_matches_type_path(val, &expected_type))
 }
 
 /// JIT helper: get the type path string for an OwnedVal.

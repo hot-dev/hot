@@ -4128,15 +4128,9 @@ impl VirtualMachine {
                     }
                 };
 
-                // Get the actual type path of the value
-                let actual_type_path = self.get_value_type_path(&val);
-
-                // Check for match:
-                // 1. Exact match: actual == expected (e.g., "Int" == "Int")
-                // 2. Type-level match: actual starts with expected + "."
-                //    (e.g., "Result.Ok" starts with "Result.")
-                let is_match = actual_type_path == expected_type_path
-                    || actual_type_path.starts_with(&format!("{}.", expected_type_path));
+                // The same type, a variant of the enum named
+                // ("Result.Ok" for "Result"), or a record for `Map`.
+                let is_match = self.value_matches_type_path(&val, &expected_type_path);
 
                 self.set_register(dest, Val::Bool(is_match))?;
                 self.instruction_pointer += 1;
@@ -8925,7 +8919,7 @@ impl VirtualMachine {
     /// so that `Fn` parameters can be selected. An Ok is matched
     /// by its value, which any parameter but a `Result` one receives; an Err
     /// matches `Result`, and isn't a Map.
-    fn dispatch_type_name(val: &Val) -> (std::borrow::Cow<'_, str>, bool) {
+    fn dispatch_type_name(val: &Val) -> std::borrow::Cow<'_, str> {
         let name = match val {
             Val::Str(_) => "Str",
             Val::Int(_) => "Int",
@@ -8939,18 +8933,11 @@ impl VirtualMachine {
                 Some("::hot::type/Result.Ok") => {
                     return match map.get(&Val::from("$val")) {
                         Some(value) => Self::dispatch_type_name(value),
-                        None => (std::borrow::Cow::Borrowed("Null"), false),
+                        None => std::borrow::Cow::Borrowed("Null"),
                     };
                 }
-                Some(type_name) => {
-                    // A typed record or variant is structurally a Map; an Err
-                    // is not.
-                    return (
-                        std::borrow::Cow::Borrowed(type_name),
-                        type_name != "::hot::type/Result.Err",
-                    );
-                }
-                None => return (std::borrow::Cow::Borrowed("Map"), true),
+                Some(type_name) => return std::borrow::Cow::Borrowed(type_name),
+                None => "Map",
             },
             Val::Box(boxed) => {
                 let any = boxed.as_any();
@@ -8967,7 +8954,19 @@ impl VirtualMachine {
                 }
             }
         };
-        (std::borrow::Cow::Borrowed(name), false)
+        std::borrow::Cow::Borrowed(name)
+    }
+
+    /// Whether a `Map` parameter takes `val` in overload dispatch, by the one
+    /// `Map` rule (see `is_structural_map`). An Ok is read by its value.
+    fn dispatch_is_map(&self, val: &Val) -> bool {
+        match val {
+            Val::Map(map) if crate::val::tagged_type_name(map) == Some("::hot::type/Result.Ok") => {
+                map.get(&Val::from("$val"))
+                    .is_some_and(|value| self.dispatch_is_map(value))
+            }
+            _ => self.is_structural_map(val),
+        }
     }
 
     /// Runtime overload dispatch for a call resolved without the argument
@@ -8997,8 +8996,9 @@ impl VirtualMachine {
         if !fits {
             return None;
         }
-        let (names, maps): (Vec<std::borrow::Cow<'_, str>>, Vec<bool>) =
-            args.iter().map(Self::dispatch_type_name).unzip();
+        let names: Vec<std::borrow::Cow<'_, str>> =
+            args.iter().map(Self::dispatch_type_name).collect();
+        let maps: Vec<bool> = args.iter().map(|arg| self.dispatch_is_map(arg)).collect();
         let cache_key = {
             use std::hash::{Hash, Hasher};
             let mut hasher = ahash::AHasher::default();
@@ -9533,6 +9533,29 @@ impl VirtualMachine {
             })
     }
 
+    /// The error of a call that passes a type's constructor more arguments
+    /// than it takes. Other functions are lenient about their argument
+    /// counts here; a constructor would silently drop the extra ones.
+    fn constructor_arity_error(&self, function_id: u32, arg_count: usize) -> Option<String> {
+        let function = self.program.functions.get(function_id as usize)?;
+        if function.is_variadic || arg_count <= function.arity as usize {
+            return None;
+        }
+        let type_name = function.name.trim_end_matches("__compiled");
+        if !self.program.type_meta.contains_key(type_name) {
+            return None;
+        }
+        Some(
+            self.arity_mismatch_message(&function.name, arg_count)
+                .unwrap_or_else(|| {
+                    format!(
+                        "Function '{}' expects {} arguments, got {arg_count}",
+                        function.name, function.arity
+                    )
+                }),
+        )
+    }
+
     /// What to say of a call that passes `arity` arguments to
     /// `qualified_name` when functions of that name exist and none takes
     /// that many. `None` when no function has the name.
@@ -9842,11 +9865,21 @@ impl VirtualMachine {
         let _native_scope = self.guard_native(function_name, &args)?;
         // A `where` predicate may only call pure natives.
         self.check_constraint_native(function_name)?;
+        let keys = self.updated_keys(function_name, &args);
+        // A merge's check follows what it merged in; the target itself is
+        // given up for the write.
+        let merged_in: Vec<Val> = if keys.is_empty() || function_name != "::hot::coll/merge" {
+            Vec::new()
+        } else {
+            std::iter::once(Val::Null)
+                .chain(args.iter().skip(1).cloned())
+                .collect()
+        };
         match writer(args) {
             // An update keeps a typed value's type, so it must keep the
-            // type's constraints too. None of these reads its arguments.
+            // type's constraints too.
             crate::lang::hot::r#type::HotResult::Ok(val) => {
-                self.check_updated_value(function_name, &[], val)
+                self.check_update(function_name, &merged_in, &keys, val)
             }
             crate::lang::hot::r#type::HotResult::Err(err) => self.dispatch_hotlib_err(err),
         }
@@ -11276,6 +11309,9 @@ impl VirtualMachine {
         function_id: u32,
         mut args: CallArgs<'_>,
     ) -> VmResult<Val> {
+        if let Some(message) = self.constructor_arity_error(function_id, args.as_slice().len()) {
+            return Err(VmError::runtime(message));
+        }
         if self.jit.config.is_enabled() && !self.in_constraint_predicate() {
             self.jit.record_call(function_id, args.as_slice());
 
@@ -13001,7 +13037,8 @@ impl VirtualMachine {
                     // The update keeps the value's type, so it must keep the
                     // type's `where` constraints too.
                     let updated = std::mem::replace(value, Val::Null);
-                    *value = self.check_typed_value(updated, "update")?;
+                    *value =
+                        self.check_updated_record(updated, &[Val::from(property.to_string())])?;
                     return Ok(());
                 }
 
@@ -13102,7 +13139,7 @@ impl VirtualMachine {
                 // The update keeps the value's type, so it must keep the
                 // type's `where` constraints too.
                 let updated = std::mem::replace(value, Val::Null);
-                *value = self.check_typed_value(updated, "update")?;
+                *value = self.check_updated_record(updated, std::slice::from_ref(property))?;
                 Ok(())
             }
             Val::Map(map) => {
@@ -13252,7 +13289,8 @@ impl VirtualMachine {
                             let full_type = format!("{}.{}", type_ref.name, property);
                             let mut result_map = ValIndexMap::default();
                             result_map.insert(Val::from("$type"), Val::from(full_type));
-                            return Ok(Val::map(result_map));
+                            let enum_name = type_ref.name.clone();
+                            return self.check_built_variant(&enum_name, Val::map(result_map));
                         } else {
                             // Type-reference variant: return a function reference to the constructor
                             let constructor_name = format!("{}.{}", type_ref.name, property);

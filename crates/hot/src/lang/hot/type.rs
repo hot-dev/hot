@@ -1086,6 +1086,12 @@ pub fn is_type(vm: &mut crate::lang::runtime::vm::VirtualMachine, args: &[Val]) 
         Err(e) => return HotResult::Err(Val::from(e.to_string())),
     }
 
+    // A record is a Map, and a variant or newtype isn't, though each is
+    // represented as one.
+    if type_path == "::hot::type/Map" {
+        return HotResult::Ok(Val::Bool(vm.is_structural_map(&value)));
+    }
+
     // Compare paths - support both exact and type-level matching
     let matches = match value_type_path {
         Some(vtp) => {

@@ -1741,7 +1741,7 @@ mod tests {
         let bytes = program.serialize().expect("program must serialize");
         let hash = crate::hasher::HotHasher::hash_content(&bytes);
 
-        let expected = "f84a9a2e1f41ed4b7ff01fe90363fb9c0a5a0d4dd3a7edc820b424b0992cbe59";
+        let expected = "8790b3ff70d99bf21a146321ed67f72bd5fb5f8e6a55c519d0442b76d3ccad8a";
         assert_eq!(
             hash, expected,
             "postcard bytecode wire layout changed (got hash {hash}). If \

@@ -258,8 +258,7 @@ meta ["test"] fn () {
     assert(is-dec(untype(Due.Rate(dynamic(5))).Rate), "an Int becomes a Dec")
 }
 
-test-rebuilding-a-record-checks-it-again
+test-an-update-checks-the-field-it-writes
 meta ["test"] fn () {
-    changed assoc(Count({n: 1}), "n", dynamic("x"))
-    assert-eq("constructor of `Count` at `n` expected Int, got Str", refusal(Count(changed)))
+    assert-eq("update of `Count` at `n` expected Int, got Str", refusal(assoc(Count({n: 1}), "n", dynamic("x"))))
 }

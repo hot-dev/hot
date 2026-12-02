@@ -104,7 +104,7 @@ pub(crate) fn is_tagged_wrapper(map: &ValIndexMap) -> bool {
 }
 
 /// Whether a type name has the `Enum.Variant` form.
-fn names_variant(type_name: &str) -> bool {
+pub(crate) fn names_variant(type_name: &str) -> bool {
     type_name
         .rsplit('/')
         .next()
