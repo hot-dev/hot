@@ -1012,8 +1012,8 @@ impl<'a> Index<'a> {
     /// with a constraint. Constraint specs are built from the namespace's
     /// own declarations, so such a constraint was never checked: a value
     /// that fails it passed, with no diagnostic. A local type named as a
-    /// constrained type of the namespace is checked against that type's
-    /// constraint instead of its own declaration, so it is reported too.
+    /// constrained type of the namespace shares that type's qualified name,
+    /// so it is reported too.
     fn check_local_constrained_types(
         &self,
         ns: &str,
@@ -1037,7 +1037,7 @@ impl<'a> Index<'a> {
             {
                 (
                     format!(
-                        "Type `{name}` is declared inside `{function}`, so the values it builds are checked against the {constraint} of `{ns}/{name}`"
+                        "Type `{name}` is declared inside `{function}` under the name of `{ns}/{name}`, which has a {constraint}"
                     ),
                     "rename the local type, or declare it at the top level of its namespace",
                 )

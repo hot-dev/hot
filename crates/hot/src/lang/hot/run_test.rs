@@ -1718,6 +1718,82 @@ all()"#;
         );
     }
 
+    /// A type declared in a block of a `parallel` branch is local to the
+    /// function body too: it leaves the record info of the top-level type
+    /// of its name alone, so updates of that type's values still check and
+    /// keep it.
+    #[test]
+    fn local_types_in_parallel_branches_keep_to_their_bodies() {
+        let source = r#"::t ns
+Pt type { x: Int }
+id fn (x: Any): Any { x }
+branch fn (): Any {
+    r parallel {
+        a serial {
+            Pt type Str
+            Pt("s")
+        }
+        b 1
+    }
+    r.b
+}
+all fn (): Vec {
+    p Pt(id({x: 1}))
+    [branch(), merge(p, {x: 2}), is-err(assoc(p, "x", "bad"))]
+}
+all()
+all()"#;
+        assert_same_with_and_without_jit(
+            source,
+            &val!([1, {"$type": "::t/Pt", "$val": {"x": 2}}, true]),
+        );
+    }
+
+    /// A type declared in a function body under the name of a constrained
+    /// top-level type is built by its own declaration, not by that type's
+    /// check: the local record below was rejected as no `Int`.
+    #[test]
+    fn a_local_type_is_built_by_its_own_declaration() {
+        let source = r#"::t ns
+Pos type Int where gt(%, 0)
+Dir enum { Up, Down(Int) } where not(eq(%, Dir.Down(0)))
+f fn (): Any {
+    Pos type { x: Int }
+    Dir enum { Left(Int), Right }
+    [Pos({x: 1}), Dir.Left(2)]
+}
+f()"#;
+        assert_eq!(
+            compile_and_run(source),
+            Ok(val!([
+                {"$type": "::t/Pos", "$val": {"x": 1}},
+                {"$type": "::t/Dir.Left", "$val": 2}
+            ]))
+        );
+    }
+
+    /// A type over another namespace's type builds what that one holds as
+    /// it's declared there: `Circle` below names a record in `::a`, not the
+    /// literal union of `::b`.
+    #[test]
+    fn a_type_over_another_namespaces_type_builds_its_contents_there() {
+        let source = r#"::a ns
+Circle type { r: Int }
+Circles type Vec<Circle>
+
+::b ns
+Circle type "x" | "y"
+Wrap type ::a/Circles
+Wrap([{r: 1}])"#;
+        assert_eq!(
+            same_in_every_jit_mode(source),
+            Ok(val!({
+                "$type": "::b/Wrap",
+                "$val": [{"$type": "::a/Circle", "$val": {"r": 1}}]
+            }))
+        );
+    }
+
     /// A local function's call to itself checks the local's own parameter
     /// types, not those of a top-level function of its name.
     #[test]
@@ -7525,6 +7601,50 @@ f fn (x: Any): Any { add(x, 1) }
 first(map(range(0, 3), (i) { f(Box(Meters(5))) }))
 "#;
         let _ = same_in_every_jit_mode(source);
+    }
+
+    // A fused pipeline stage that is a function ran its body on each element
+    // as it was, where a call converts it by an implicit arrow at a parameter
+    // of a declared type, or takes another overload that accepts it.
+    #[test]
+    fn a_fused_stage_function_takes_its_arguments_as_a_call_does() {
+        let source = r#"::t ns
+Meters type { v: Int }
+Int -> Meters fn (n: Int): Meters { Meters({v: mul(n, 10)}) }
+k fn (m: Meters): Bool { eq(m, 3) }
+sq fn (x: Meters): Int { 1 }
+sq fn (...xs: Int): Int { 7 }
+arrows fn (n: Int): Int {
+    range(1, n) |> filter(k) |> map((x) { 1 }) |> reduce((a, y) { add(a, y) }, 0)
+}
+overload fn (xs: Vec<Int>): Int { xs |> map(sq) |> reduce((a, y) { add(a, y) }, 0) }
+first(map(range(0, 3), (i) { [arrows(5), overload([1, 2, 3])] }))
+"#;
+        assert_eq!(same_in_every_jit_mode(source), Ok(val!([0, 21])));
+    }
+
+    // A fused pipeline stage read by a bare name is what the interpreter's
+    // lookup finds: not a function another body defines under the name,
+    // and, in a function defined in a body, what its definer binds.
+    #[test]
+    fn a_fused_stage_reads_a_bare_name_as_the_interpreter_does() {
+        let source = r#"::t ns
+sq (x) { add(x, 100) }
+defines fn (xs: Vec<Int>): Int {
+    sq fn (x: Int): Int { mul(x, x) }
+    xs |> map(sq) |> reduce((a, y) { add(a, y) }, 0)
+}
+reads fn (xs: Vec<Int>): Int { xs |> map(sq) |> reduce((a, y) { add(a, y) }, 0) }
+tw fn (x: Int): Int { mul(x, x) }
+outer fn (xs: Vec<Int>, tw: Any): Int {
+    inner fn (ys: Vec<Int>): Int { ys |> map(tw) |> reduce((a, y) { add(a, y) }, 0) }
+    inner(xs)
+}
+first(map(range(0, 3), (i) {
+    [defines([1, 2, 3]), reads([1, 2, 3]), outer([1, 2, 3], (x) { add(x, 100) })]
+}))
+"#;
+        assert_eq!(same_in_every_jit_mode(source), Ok(val!([14, 306, 306])));
     }
 
     // A self call prepares its arguments left to right, every one before any

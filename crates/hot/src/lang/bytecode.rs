@@ -671,6 +671,11 @@ pub enum Constant {
     StringRef(Arc<str>),
 }
 
+/// A `FunctionInfo::param_types` entry for a parameter whose argument a call
+/// checks or converts by its declared type (dispatch, implicit arrows), which
+/// code that runs the body without the call must not skip.
+pub const DECLARED_PARAM_TYPE: TypeId = 1;
+
 /// Function metadata for efficient dispatch
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct FunctionInfo {
@@ -684,7 +689,10 @@ pub struct FunctionInfo {
     pub is_variadic: bool,
     /// Parameter names for proper variable binding
     pub param_names: Vec<String>,
-    /// Parameter types for compile-time checking
+    /// Per parameter, [`DECLARED_PARAM_TYPE`] when a call checks or converts
+    /// its argument by its declared type before the body runs (a type other
+    /// than `Any` or a built-in one, which the body's `CheckParam` checks),
+    /// else 0.
     pub param_types: Vec<TypeId>,
     /// Return type
     pub return_type: TypeId,

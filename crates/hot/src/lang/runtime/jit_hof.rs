@@ -23,8 +23,8 @@
 //! lookup key.
 
 use crate::lang::bytecode::{
-    BytecodeProgram, Constant, ConstantId, FunctionInfo, Instruction, LambdaInfo, RegisterId,
-    param_mask,
+    BytecodeProgram, Constant, ConstantId, DECLARED_PARAM_TYPE, FunctionId, FunctionInfo,
+    Instruction, LambdaInfo, RegisterId, param_mask,
 };
 use crate::lang::hot::libmap::{self, HofExecution, HofStage, PureOp};
 use crate::lang::hot::r#type::{HotResult, str_internal};
@@ -1985,7 +1985,9 @@ fn resolve_bare_function(
                 .is_some_and(|f| f.name == name || f.name.ends_with(&format!("/{name}"))),
             _ => false,
         });
-    if local {
+    // A function defined in another's body reads the names of its
+    // definer's body too, which aren't in `instrs`.
+    if local || is_local_function(program, &function.name) {
         return None;
     }
     let own = format!("{}/{}", function.namespace, name);
@@ -2001,7 +2003,41 @@ fn resolve_bare_function(
         return None;
     }
     find_unambiguous_function(program, name, arity)
-        .filter(|&id| program.functions[id].name.starts_with("::hot::"))
+        .filter(|&id| is_core_function(program, &program.functions[id]))
+}
+
+/// Whether a function of `name` is defined in a function body. Such a
+/// function has the qualified name of one declared at the top of its
+/// namespace, and reads its definer's locals.
+fn is_local_function(program: &BytecodeProgram, name: &str) -> bool {
+    !program.local_functions.is_empty()
+        && program
+            .functions
+            .iter()
+            .enumerate()
+            .any(|(id, f)| f.name == name && program.local_functions.contains(&(id as FunctionId)))
+}
+
+/// Whether `function` is a core function, which a bare name reaches from
+/// any namespace: its declaration's metadata marks it `core`.
+fn is_core_function(program: &BytecodeProgram, function: &FunctionInfo) -> bool {
+    let Some((namespace, name)) = function.name.rsplit_once('/') else {
+        return false;
+    };
+    let meta = program
+        .namespaces
+        .namespaces
+        .get(namespace)
+        .and_then(|ns| ns.variables.get(name))
+        .and_then(|variable| variable.metadata.as_ref());
+    match meta {
+        Some(Val::Map(entries)) => matches!(entries.get(&Val::from("core")), Some(Val::Bool(true))),
+        Some(Val::Vec(tags)) => tags
+            .iter()
+            .any(|tag| matches!(tag, Val::Str(tag) if &**tag == "core")),
+        Some(Val::Str(tag)) => &**tag == "core",
+        _ => false,
+    }
 }
 
 fn stage_callable_arity(stage: HofStage) -> Option<u8> {
@@ -2012,18 +2048,25 @@ fn stage_callable_arity(stage: HofStage) -> Option<u8> {
     }
 }
 
+/// The one fixed-arity function of `name` taking `arity` arguments. A
+/// function of the name defined in a function body leaves it unknown: it has
+/// the qualified name of one at the top of its namespace, and a call by name
+/// may reach either.
 fn find_unambiguous_function(program: &BytecodeProgram, name: &str, arity: u8) -> Option<usize> {
     let suffix = format!("/{}", name);
-    let mut matches = program.functions.iter().enumerate().filter(|(_, f)| {
-        f.arity == arity
-            && !f.is_variadic
-            && (f.name == name || (!name.starts_with("::") && f.name.ends_with(&suffix)))
-    });
-    let (id, _) = matches.next()?;
-    if matches.next().is_some() {
-        return None;
+    let mut found = None;
+    for (id, f) in program.functions.iter().enumerate() {
+        if f.name != name && (name.starts_with("::") || !f.name.ends_with(&suffix)) {
+            continue;
+        }
+        if program.local_functions.contains(&(id as FunctionId)) {
+            return None;
+        }
+        if f.arity == arity && !f.is_variadic && found.replace(id).is_some() {
+            return None;
+        }
     }
-    Some(id)
+    found
 }
 
 fn lower_stage_callable(
@@ -2041,10 +2084,14 @@ fn lower_stage_callable(
                 .get(id as usize)
                 .ok_or(Bailout::PipelineShape)?;
             let expected_arity = stage_callable_arity(stage).ok_or(Bailout::PipelineShape)?;
+            // A call checks and converts (by an implicit arrow) an argument
+            // at a parameter of a declared type before the body runs; the
+            // fused body would take it as it is.
             if func.arity != expected_arity
                 || func.is_variadic
                 || func.flow_type.is_some()
                 || func.lazy_params.iter().any(|lazy| *lazy)
+                || func.param_types.contains(&DECLARED_PARAM_TYPE)
             {
                 return Err(Bailout::PipelineShape);
             }
@@ -2506,6 +2553,88 @@ by-own fn (n: Int): Int {
                 );
             }
         }
+    }
+
+    /// Whether `function`'s pipelines fuse a `stage` stage.
+    fn fuses_stage(prog: &BytecodeProgram, function: &str, stage: HofStage) -> bool {
+        let func = prog
+            .functions
+            .iter()
+            .find(|f| f.name == function)
+            .expect("the function exists");
+        detect_pipelines(&func.instructions, prog, Some(func))
+            .iter()
+            .any(|plan| plan.stages.iter().any(|s| s.stage == stage))
+    }
+
+    // A call converts an argument at a parameter of a declared type by an
+    // implicit arrow, or rejects it, before the body runs: a fused stage
+    // would run the body on the element as it is.
+    #[test]
+    fn a_stage_callable_with_a_declared_parameter_type_does_not_fuse() {
+        let prog = compile(
+            r#"::t ns
+Meters type { v: Int }
+Int -> Meters fn (n: Int): Meters { Meters({v: mul(n, 10)}) }
+by-type fn (m: Meters): Bool { eq(m, 3) }
+by-int fn (m: Int): Bool { eq(m, 3) }
+typed fn (n: Int): Int {
+    range(1, n) |> filter(by-type) |> map((x) { 1 }) |> reduce((a, y) { add(a, y) }, 0)
+}
+plain fn (n: Int): Int {
+    range(1, n) |> filter(by-int) |> map((x) { 1 }) |> reduce((a, y) { add(a, y) }, 0)
+}
+"#,
+        );
+        assert!(!fuses_stage(&prog, "::t/typed", HofStage::Filter));
+        assert!(fuses_stage(&prog, "::t/plain", HofStage::Filter));
+    }
+
+    // A function defined in a body has the qualified name of one declared at
+    // the top of its namespace and reads its definer's locals, so neither a
+    // bare name another function reads nor one a local function reads is
+    // known to be a function here.
+    #[test]
+    fn a_stage_callable_is_no_function_defined_in_a_body() {
+        let prog = compile(
+            r#"::t ns
+sq (x) { add(x, 100) }
+defines fn (xs: Vec<Int>): Int {
+    sq fn (x: Int): Int { mul(x, x) }
+    xs |> map(sq) |> reduce((a, y) { add(a, y) }, 0)
+}
+reads fn (xs: Vec<Int>): Int { xs |> map(sq) |> reduce((a, y) { add(a, y) }, 0) }
+
+::u ns
+tw fn (x: Int): Int { mul(x, x) }
+outer fn (xs: Vec<Int>, tw: Any): Int {
+    inner fn (ys: Vec<Int>): Int { ys |> map(tw) |> reduce((a, y) { add(a, y) }, 0) }
+    inner(xs)
+}
+"#,
+        );
+        assert!(!fuses_stage(&prog, "::t/reads", HofStage::Map));
+        assert!(!fuses_stage(&prog, "::u/inner", HofStage::Map));
+    }
+
+    // A bare name reaches a function of another namespace only when that
+    // function is a core one.
+    #[test]
+    fn a_bare_stage_callable_reaches_only_core_functions() {
+        let prog = compile(
+            r#"::hot::nc ns
+nc-sq fn (x: Int): Int { mul(x, x) }
+c-sq
+meta { core: true }
+fn (x: Int): Int { mul(x, x) }
+
+::t ns
+non-core fn (xs: Vec<Int>): Int { xs |> map(nc-sq) |> reduce((a, y) { add(a, y) }, 0) }
+core fn (xs: Vec<Int>): Int { xs |> map(c-sq) |> reduce((a, y) { add(a, y) }, 0) }
+"#,
+        );
+        assert!(!fuses_stage(&prog, "::t/non-core", HofStage::Map));
+        assert!(fuses_stage(&prog, "::t/core", HofStage::Map));
     }
 
     #[test]
