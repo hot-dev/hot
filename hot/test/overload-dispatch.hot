@@ -115,6 +115,37 @@ meta ["test"] fn () {
     assert-eq("draft-ship", pair(identity({id: 1}), identity(Ship({to: "a"}))), "a plain Map is record data")
 }
 
+// Types declared only by constructors are types too: a record built of a
+// Map, and a type over `Any` built of anything else.
+Hop type fn (n: Int): Hop { Hop({n: n}) }
+Skip type fn (n: Int): Skip { Skip({n: n}) }
+Lab type fn (n: Int): Lab { Lab(Str(n)) }
+
+step fn
+(o: Draft, a: Hop): Str { "hop" },
+(o: Paid, a: Skip): Str { "skip" }
+
+call-step fn (o: Any, a: Any): Any { step(identity(o), identity(a)) }
+
+hop-or-lab fn
+(x: Hop): Str { "hop" },
+(x: Lab): Str { "lab" }
+
+str-length fn (s: Str): Int { length(s) }
+
+test-a-constructor-only-type-enters-only-its-overloads
+meta ["test"] fn () {
+    assert-eq("hop", step(identity(Draft({id: 1})), identity(Hop(1))), "both types match")
+    assert-eq("skip", step(identity(Paid({id: 1, total: 2})), identity(Skip(1))), "the other overload")
+    assert(contains(halt-message(call-step, [Draft({id: 1}), Skip(1)]), "No overload of `step`"), "a Skip isn't a Hop")
+    assert(contains(halt-message(call-step, [Draft({id: 1}), Lab(1)]), "No overload of `step`"), "a Lab isn't a Hop")
+    assert-eq("hop", hop-or-lab(identity(Hop(1))), "the record")
+    assert-eq("lab", hop-or-lab(identity(Lab(1))), "the type over Any")
+    assert-eq(2, length(identity(Lab(12))), "a built-in reads what a Lab holds")
+    assert-eq(2, str-length(identity(Lab(12))), "a Str parameter reads what a Lab holds")
+    assert-eq(3, Hop(3).n, "a Hop's field")
+}
+
 Dial enum { Knob(Int), Off }
 
 knob-or-str fn

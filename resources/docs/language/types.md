@@ -663,7 +663,10 @@ Map literal before `(x: Point)` does, while a `Point` goes to `(x: Point)`.
 
 A declared record, enum, variant or type over a built-in one takes no other
 type's value, and a type of the same name from another namespace is another
-type. A named union takes each of its members. Function values, a core
+type. A type declared only by constructors (`Ship type fn (t: Str): Ship {
+Ship({tracking: t}) }`) is a record with no declared fields, or a type over
+`Any` when its constructors build it only from values that aren't Maps. A
+named union takes each of its members. Function values, a core
 function such as `length` or a var-imported one included, are `Fn`. A `Result`
 parameter takes any value.
 

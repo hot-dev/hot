@@ -255,6 +255,128 @@ pub(super) fn is_constructor_only(type_def: &TypeDef) -> bool {
     type_def.fields.is_none() && type_def.type_alias.is_none() && type_def.variants.is_none()
 }
 
+/// What a value is built from, as its own constructor passes it to its
+/// default one.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum BuiltFrom {
+    Map,
+    Other,
+}
+
+/// The kind of a type declared only by constructors (`AddItem type fn
+/// (price: Int): AddItem { AddItem({price}) }`), as its constructors build
+/// it through its default one, which makes a record of a Map and holds any
+/// other value. It's a record with no declared fields, unless they build it
+/// only from values that aren't Maps (`Lbl type fn (n: Int): Lbl {
+/// Lbl(Str(n)) }`), which makes it a type over `Any`. `None` when no
+/// constructor shows what it builds from, as for a core type (`Str type fn
+/// (value: Any): Str`) or one whose values a native function builds: such a
+/// value is read by its shape.
+fn constructor_only_kind(qualified: &str, type_def: &TypeDef) -> Option<TypeKind> {
+    let short = qualified.rsplit('/').next().unwrap_or(qualified);
+    let mut built = Vec::new();
+    for def in type_def.constructor_functions.iter().flatten() {
+        let mut bindings: Vec<(&str, &crate::lang::ast::Value)> = Vec::new();
+        let mut self_calls = Vec::new();
+        super::type_checker::walk_values(&def.body, &mut |value| match value {
+            crate::lang::ast::Value::Flow(flow) => {
+                for pair in flow.expressions.windows(2) {
+                    if let crate::lang::ast::Value::Ref(crate::lang::ast::Ref::Var(var_ref)) =
+                        &pair[0]
+                        && var_ref.var.deep_path.is_none()
+                        && var_ref.var.deep_set.is_none()
+                    {
+                        bindings.push((var_ref.var.sym.name(), &pair[1]));
+                    }
+                }
+            }
+            crate::lang::ast::Value::FnCall(call)
+                if call.args.len() == 1
+                    && !call.args[0].spread
+                    && call_names(call).is_some_and(|name| {
+                        name == qualified || name.rsplit('/').next() == Some(short)
+                    }) =>
+            {
+                self_calls.push(&call.args[0].value);
+            }
+            _ => {}
+        });
+        built.extend(
+            self_calls
+                .into_iter()
+                .filter_map(|arg| built_from(arg, def, &bindings, 0)),
+        );
+    }
+    if built.is_empty() {
+        None
+    } else if built.iter().all(|from| *from == BuiltFrom::Other) {
+        Some(TypeKind::Newtype {
+            base: "Any".to_string(),
+        })
+    } else {
+        Some(TypeKind::Struct { info: None })
+    }
+}
+
+/// The name a call's function is referenced by, when it's a plain name.
+fn call_names(call: &crate::lang::ast::FnCall) -> Option<&str> {
+    match call.function.as_ref() {
+        crate::lang::ast::Value::Ref(crate::lang::ast::Ref::Var(var_ref))
+            if var_ref.var.deep_path.is_none() =>
+        {
+            Some(var_ref.var.sym.name())
+        }
+        _ => None,
+    }
+}
+
+/// What a constructor's argument to its type's default constructor is
+/// built from, as far as its form shows: a Map or another literal, a
+/// parameter by its annotation, a local binding by its value, or a built-in
+/// type's conversion. `None` when the form doesn't show it.
+fn built_from(
+    value: &crate::lang::ast::Value,
+    def: &crate::lang::ast::FnDef,
+    bindings: &[(&str, &crate::lang::ast::Value)],
+    depth: usize,
+) -> Option<BuiltFrom> {
+    use crate::lang::ast::{Ref, Value};
+    let of_annotation = |annotation: &str| {
+        let name = annotation.split('<').next().unwrap_or(annotation).trim();
+        let name = name.rsplit('/').next().unwrap_or(name);
+        if name == "Map" {
+            Some(BuiltFrom::Map)
+        } else if is_base_type_name(name) && !annotation.contains(['|', '?']) {
+            Some(BuiltFrom::Other)
+        } else {
+            None
+        }
+    };
+    match value {
+        Value::Val(Val::Map(_), _) | Value::MapWithSpread { .. } => Some(BuiltFrom::Map),
+        Value::Val(Val::Null, _) => None,
+        Value::Val(_, _) | Value::TemplateLiteral(_) => Some(BuiltFrom::Other),
+        Value::Ref(Ref::Var(var_ref))
+            if var_ref.var.deep_path.is_none() && var_ref.var.deep_set.is_none() =>
+        {
+            let name = var_ref.var.sym.name();
+            if let Some((_, bound)) = bindings.iter().rev().find(|(bound, _)| *bound == name) {
+                return (depth < 8)
+                    .then(|| built_from(bound, def, bindings, depth + 1))
+                    .flatten();
+            }
+            def.args
+                .args
+                .iter()
+                .find(|arg| arg.var.sym.name() == name)
+                .and_then(|arg| arg.type_annotation.as_deref())
+                .and_then(of_annotation)
+        }
+        Value::FnCall(call) => call_names(call).and_then(of_annotation),
+        _ => None,
+    }
+}
+
 /// Merge a later declaration of a type into an earlier one of the same
 /// namespace. A constructor-only declaration adds its constructors to the
 /// one that declares the fields and `where` clause, whichever comes first;
@@ -1491,7 +1613,18 @@ impl Compiler {
     /// adds constructors to a type declared elsewhere.
     pub(super) fn type_meta_of(&self, qualified: &str, type_def: &TypeDef) -> Option<TypeMeta> {
         if is_constructor_only(type_def) {
-            return None;
+            // Declared only by constructors, here and in every other
+            // declaration of the namespace: its values are what its
+            // constructors build through its default one.
+            let declared = self.constraint_type_defs.get(qualified).unwrap_or(type_def);
+            if !is_constructor_only(declared) {
+                return None;
+            }
+            return Some(TypeMeta {
+                kind: constructor_only_kind(qualified, declared)?,
+                refined: false,
+                open: false,
+            });
         }
         let kind = if let Some(variants) = &type_def.variants {
             TypeKind::Enum {
