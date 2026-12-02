@@ -227,6 +227,7 @@ locals {
     data                 = local.host_data
     storage              = module.contract.host_storage
     monitoring           = module.contract.host_monitoring
+    scaling              = module.contract.host_scaling
     # The global load balancer appends its own address to X-Forwarded-For,
     # after the client's: the ingress trusts it, to reach the client's.
     load_balancer_addresses = local.public ? [google_compute_global_address.public[0].address] : []

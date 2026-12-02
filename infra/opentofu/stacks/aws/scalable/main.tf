@@ -51,6 +51,7 @@ locals {
     data              = local.host_data
     storage           = module.contract.host_storage
     monitoring        = module.contract.host_monitoring
+    scaling           = module.contract.host_scaling
   }) }
   # An idle task host leaves its group (see the agent's retire_if_idle):
   # it reads the group's size and terminates itself, shrinking the group.

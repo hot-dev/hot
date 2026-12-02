@@ -9,7 +9,9 @@ variable "installation" {
     # single-machine runs every role on one VM; scalable runs each role on
     # its own group of VMs, on managed data and shared object storage.
     preset = optional(string, "single-machine")
-    # Scalable only: instances per role. The scheduler always runs exactly one.
+    # Scalable only: instances per role. The scheduler always runs exactly one;
+    # scheduler_autoscaler (GCP scalable only) attaches a fixed 1-to-1 zonal
+    # autoscaler in mode ON to its managed instance group.
     # With a maximum above the minimum, workers also scale on the jobs
     # waiting per host, and task workers scale out on the share of their
     # slots in use. On AWS an idle task host leaves its group after
@@ -29,6 +31,7 @@ variable "installation" {
         slots_target        = optional(number, 70)
         retire_idle_minutes = optional(number, 30)
       }), {})
+      scheduler_autoscaler = optional(bool, false)
     }), {})
     name       = string
     cloud      = string
@@ -214,9 +217,18 @@ variable "installation" {
     error_message = "A scalable installation needs managed or existing PostgreSQL and Valkey, and S3 or GCS for builds and files."
   }
   validation {
-    condition = alltrue([for role in values(var.installation.scaling) :
+    condition = alltrue([for role in [
+      var.installation.scaling.app,
+      var.installation.scaling.api,
+      var.installation.scaling.worker,
+      var.installation.scaling.task_worker,
+      ] :
     role.min >= 1 && role.max >= role.min && role.max <= 20])
     error_message = "Each scaling role needs 1 <= min <= max <= 20."
+  }
+  validation {
+    condition     = !var.installation.scaling.scheduler_autoscaler || (var.installation.preset == "scalable" && var.installation.cloud == "gcp")
+    error_message = "scaling.scheduler_autoscaler applies only to scalable GCP installations."
   }
   validation {
     # Every instance's pool (20 connections) at the maximums, plus the
@@ -637,6 +649,10 @@ output "host_storage" {
 output "host_monitoring" {
   description = "Monitoring configuration passed to hosts, without opt-in alert toggles so existing instance templates stay unchanged."
   value       = { for k, v in var.installation.monitoring : k => v if k != "database_io_alert" }
+}
+output "host_scaling" {
+  description = "Scaling configuration passed to hosts, without opt-in scheduler autoscaler toggle so existing instance templates stay unchanged."
+  value       = { for k, v in var.installation.scaling : k => v if k != "scheduler_autoscaler" }
 }
 output "capacity" {
   description = "Conservative starting allocations; not benchmarked throughput guarantees."

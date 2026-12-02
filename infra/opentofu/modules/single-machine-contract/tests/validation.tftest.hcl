@@ -3973,3 +3973,72 @@ run "database_io_alert_is_optional_and_omitted_from_host_monitoring" {
     error_message = "monitoring.database_io_alert is opt-in and omitted from host_monitoring so existing templates stay unchanged."
   }
 }
+
+run "scheduler_autoscaler_is_opt_in_for_scalable_gcp_and_omitted_from_host_scaling" {
+  command = plan
+  variables {
+    installation = {
+      "preset" : "scalable",
+      "name" : "hot-example",
+      "cloud" : "gcp",
+      "project" : "example-project",
+      "region" : "us-central1",
+      "zone" : "us-central1-a",
+      "host_image" : "projects/example-project/global/images/hot",
+      "app_hostname" : "app.hot.internal",
+      "api_hostname" : "api.hot.internal",
+      "scaling" : { "scheduler_autoscaler" : true },
+      "data" : { "postgres" : { "mode" : "managed" }, "valkey" : { "mode" : "managed" } },
+      "storage" : {
+        "build" : { "backend" : "gcs", "bucket" : "acme-hot", "prefix" : "builds", "provision" : true },
+        "file" : { "backend" : "gcs", "bucket" : "acme-hot", "prefix" : "files", "provision" : true }
+      }
+    }
+  }
+  assert {
+    condition     = output.configuration.scaling.scheduler_autoscaler && !contains(keys(output.host_scaling), "scheduler_autoscaler")
+    error_message = "scaling.scheduler_autoscaler is opt-in for scalable GCP and omitted from host_scaling so existing templates stay unchanged."
+  }
+}
+
+run "scheduler_autoscaler_refuses_single_machine" {
+  command = plan
+  variables {
+    installation = {
+      "name" : "hot-example",
+      "cloud" : "gcp",
+      "project" : "example-project",
+      "region" : "us-central1",
+      "zone" : "us-central1-a",
+      "host_image" : "projects/example-project/global/images/hot",
+      "app_hostname" : "app.hot.internal",
+      "api_hostname" : "api.hot.internal",
+      "scaling" : { "scheduler_autoscaler" : true },
+      "storage" : { "build" : { "backend" : "local" }, "file" : { "backend" : "local" } }
+    }
+  }
+  expect_failures = [var.installation]
+}
+
+run "scheduler_autoscaler_refuses_aws" {
+  command = plan
+  variables {
+    installation = {
+      "preset" : "scalable",
+      "name" : "hot-example",
+      "cloud" : "aws",
+      "region" : "us-east-1",
+      "zone" : "us-east-1a",
+      "host_image" : "ami-0123456789abcdef0",
+      "app_hostname" : "app.hot.internal",
+      "api_hostname" : "api.hot.internal",
+      "scaling" : { "scheduler_autoscaler" : true },
+      "data" : { "postgres" : { "mode" : "managed" }, "valkey" : { "mode" : "managed" } },
+      "storage" : {
+        "build" : { "backend" : "s3", "bucket" : "acme-hot", "region" : "us-east-1", "prefix" : "builds" },
+        "file" : { "backend" : "s3", "bucket" : "acme-hot", "region" : "us-east-1", "prefix" : "files" }
+      }
+    }
+  }
+  expect_failures = [var.installation]
+}

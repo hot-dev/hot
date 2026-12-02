@@ -707,7 +707,9 @@ and `hot-NAME-app`. Nothing drains first, so work cut off on a host runs again l
 # AWS, for each group
 aws autoscaling update-auto-scaling-group --auto-scaling-group-name GROUP --min-size 0 --desired-capacity 0
 
-# GCP. The scheduler's group is zonal and has no autoscaler.
+# GCP. The scheduler's group is zonal; if scaling.scheduler_autoscaler is true,
+# turn its autoscaling off first too.
+# gcloud compute instance-groups managed update-autoscaling hot-NAME-scheduler --zone ZONE --mode off
 gcloud compute instance-groups managed resize hot-NAME-scheduler --size 0 --zone ZONE
 # Each other group is regional: its autoscaling goes off first.
 gcloud compute instance-groups managed update-autoscaling GROUP --region REGION --mode off
@@ -1117,7 +1119,10 @@ fails to start Hot again. On a single machine, follow **Failures** above and
 
      ```sh
      aws autoscaling update-auto-scaling-group --auto-scaling-group-name hot-NAME-scheduler --min-size 1 --desired-capacity 1
+     # Without scaling.scheduler_autoscaler:
      gcloud compute instance-groups managed resize hot-NAME-scheduler --size 1 --zone ZONE
+     # With scaling.scheduler_autoscaler = true:
+     gcloud compute instance-groups managed update-autoscaling hot-NAME-scheduler --zone ZONE --mode on
      ```
 
   5. Run `release` with that version. It writes nothing, since the pointers already name
@@ -2727,7 +2732,12 @@ refresh runs each group at up to twice its size across the two subnets, so each
 subnet holds every role's maximum. An existing network's subnets are yours to
 size the same way.
 AWS moves each group's desired capacity into the new bounds, and GCP's
-autoscalers take them, for a fixed count (`min` equal to `max`) too. On AWS,
+autoscalers take them, for a fixed count (`min` equal to `max`) too. On a
+scalable GCP installation, setting `scaling.scheduler_autoscaler = true`
+(default `false`) attaches a fixed 1-to-1 zonal autoscaler (`mode = "ON"`) to
+the scheduler's managed instance group without changing host templates, keeping
+the scheduler at one instance while satisfying policies that require an active
+autoscaler on every MIG. On AWS,
 hosts protected by an autoscaled group leave through the rolling refresh or idle
 retirement, not through scale-in. A smaller size works for the hosts if the
 maximums fit its budget, but RDS storage that follows the size cannot shrink.

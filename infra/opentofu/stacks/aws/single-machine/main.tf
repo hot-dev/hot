@@ -257,6 +257,7 @@ locals {
     data                   = local.host_data
     storage                = module.contract.host_storage
     monitoring             = module.contract.host_monitoring
+    scaling                = module.contract.host_scaling
   }, local.load_balancer_sources)
   # Where a public load balancer's requests come from, which the ingress
   # trusts for client addresses: its own subnets, on either kind of network.

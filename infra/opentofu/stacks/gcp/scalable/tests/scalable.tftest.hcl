@@ -357,8 +357,8 @@ run "endpoints_and_scaling" {
     error_message = "Autoscaled workers only scale out, since nothing drains a host before the group removes it; app and API scale both ways."
   }
   assert {
-    condition     = length(google_compute_region_autoscaler.role) == 4 && !contains(keys(google_compute_region_autoscaler.role), "scheduler")
-    error_message = "Every role group but the scheduler's has an autoscaler, so a new count takes effect even when fixed."
+    condition     = length(google_compute_region_autoscaler.role) == 4 && !contains(keys(google_compute_region_autoscaler.role), "scheduler") && length(google_compute_autoscaler.scheduler) == 0 && alltrue([for config in values(local.host_config) : !contains(keys(config.scaling), "scheduler_autoscaler")])
+    error_message = "Every role group but the scheduler's has an autoscaler by default, and the scheduler autoscaler toggle stays out of host metadata."
   }
   assert {
     condition     = google_monitoring_alert_policy.scheduler.display_name == "hot-hot-example-scheduler-stopped" && length(google_monitoring_alert_policy.hot) == 12 && length(jsondecode(google_monitoring_dashboard.hot.dashboard_json).mosaicLayout.tiles) == 10 && one(google_monitoring_alert_policy.database_connections[0].conditions).condition_threshold[0].threshold_value == 320
@@ -451,7 +451,7 @@ run "fixed_task_worker_count" {
         "build" : { "backend" : "gcs", "bucket" : "acme-hot", "prefix" : "builds", "provision" : true },
         "file" : { "backend" : "gcs", "bucket" : "acme-hot", "prefix" : "files", "provision" : true }
       },
-      "scaling" : { "task_worker" : { "min" : 2, "max" : 2 } }
+      "scaling" : { "task_worker" : { "min" : 2, "max" : 2 }, "scheduler_autoscaler" : true }
     }
   }
   assert {
@@ -461,6 +461,19 @@ run "fixed_task_worker_count" {
   assert {
     condition     = google_compute_region_autoscaler.role["worker"].autoscaling_policy[0].mode == "ON" && google_compute_region_autoscaler.role["worker"].autoscaling_policy[0].max_replicas == google_compute_region_autoscaler.role["worker"].autoscaling_policy[0].min_replicas
     error_message = "A fixed worker count lets the autoscaler scale in, so a lower count takes effect."
+  }
+  assert {
+    condition = (length(google_compute_autoscaler.scheduler) == 1
+      && google_compute_autoscaler.scheduler[0].name == "hot-hot-example-scheduler"
+      && google_compute_autoscaler.scheduler[0].zone == "us-central1-a"
+      && google_compute_autoscaler.scheduler[0].autoscaling_policy[0].min_replicas == 1
+      && google_compute_autoscaler.scheduler[0].autoscaling_policy[0].max_replicas == 1
+      && google_compute_autoscaler.scheduler[0].autoscaling_policy[0].mode == "ON"
+      && google_compute_autoscaler.scheduler[0].autoscaling_policy[0].cpu_utilization[0].target == 0.6
+      && google_compute_instance_group_manager.scheduler.update_policy[0].max_surge_fixed == 0
+      && google_compute_instance_group_manager.scheduler.update_policy[0].replacement_method == "RECREATE"
+    && alltrue([for config in values(local.host_config) : !contains(keys(config.scaling), "scheduler_autoscaler")]))
+    error_message = "Enabling scaling.scheduler_autoscaler attaches a 1-to-1 zonal autoscaler in mode ON to the scheduler MIG without changing host metadata."
   }
   assert {
     condition     = one(google_sql_database_instance.postgres[0].settings[0].database_flags).value == "1040" && one(google_monitoring_alert_policy.database_connections[0].conditions).condition_threshold[0].threshold_value == 640
