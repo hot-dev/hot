@@ -171,6 +171,8 @@ Custom type { m: Map<Any, Foo> }
 Whatever type { m: Map<Any, Any> }
 all fn (): Vec {
     numbered assoc({}, 7, "x")
+    // Not a literal, so `hot check` leaves the bad field to the runtime.
+    text "x"
     [eq(Any-values({m: {a: 1, b: "x"}}).m, {a: 1, b: "x"}),
      is-err(Any-values({m: numbered})),
      eq(Str-values({m: {a: "x"}}).m, {a: "x"}),
@@ -181,7 +183,7 @@ all fn (): Vec {
      eq(keys(Dec-keys({m: numbered}).m), [7.0]),
      eq(Custom({m: {x: {a: 1}}}).m, {x: Foo({a: 1})}),
      eq(Whatever({m: numbered}).m, numbered),
-     is-err(Whatever({m: "x"}))]
+     is-err(Whatever({m: text}))]
 }
 all()
 all()"#;
