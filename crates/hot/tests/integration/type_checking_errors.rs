@@ -6215,3 +6215,221 @@ mod static_review_regressions {
         assert!(errors.is_empty(), "{errors:?}");
     }
 }
+
+#[cfg(test)]
+mod body_mismatch_residuals {
+    use super::*;
+
+    /// The messages of the type mismatches `source` gives.
+    fn mismatches(source: &str) -> Vec<String> {
+        compile_and_get_type_errors(source)
+            .iter()
+            .filter_map(|e| match e {
+                CompilerError::TypeMismatch { message, .. } => Some(message.clone()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn warning_codes(source: &str) -> Vec<&'static str> {
+        compile_and_get_warnings(source)
+            .iter()
+            .map(CompilerError::code)
+            .collect()
+    }
+
+    const ORDERS: &str = "::test ns
+Draft type { id: Int, total: Int }
+Paid type { id: Int, total: Int, receipt: Str }
+ship fn (order: Paid, t: Str): Str { t }
+";
+
+    // S-A1 in a body: a constructed record is its type there as well, by
+    // a local binding, inline, piped, and as a parameter.
+    #[test]
+    fn test_constructed_record_mismatch_in_body() {
+        for body in [
+            "go fn (): Str {\n    d Draft({id: 1, total: 0})\n    ship(d, \"x\")\n}\n",
+            "go fn (): Str { ship(Draft({id: 2, total: 0}), \"y\") }\n",
+            "go fn (): Str { d Draft({id: 1, total: 0})  d |> ship(\"x\") }\n",
+            "go fn (p: Draft): Str { ship(p, \"x\") }\n",
+            "go fn (): Any { f (x: Int): Str { ship(Draft({id: 2, total: 0}), \"y\") }  f }\n",
+        ] {
+            let found = mismatches(&format!("{ORDERS}{body}"));
+            assert_eq!(found.len(), 1, "{body}: {found:?}");
+            assert!(
+                found[0].contains("Paid") && found[0].contains("Draft"),
+                "{found:?}"
+            );
+        }
+    }
+
+    // The state-machine example: no `apply` overload takes a Draft with a
+    // Ship action, in a body as at the top level.
+    #[test]
+    fn test_overloaded_transition_mismatch_in_body() {
+        let source = "::test ns
+Draft type { id: Int, total: Int }
+Paid type { id: Int, total: Int, receipt: Str }
+Shipped type { id: Int, receipt: Str, tracking: Str }
+AddItem type fn (price: Int): AddItem { AddItem({price: price}) }
+Pay type fn (receipt: Str): Pay { Pay({receipt: receipt}) }
+Ship type fn (tracking: Str): Ship { Ship({tracking: tracking}) }
+apply fn
+(order: Draft, action: AddItem): Draft { order },
+(order: Draft, action: Pay): Paid { Paid({id: order.id, total: order.total, receipt: action.receipt}) },
+(order: Paid, action: Ship): Shipped { Shipped({id: order.id, receipt: order.receipt, tracking: action.tracking}) }
+ok fn (): Shipped {
+    Draft({id: 1, total: 0}) |> apply(AddItem(25)) |> apply(Pay(\"r\")) |> apply(Ship(\"1Z\"))
+}
+bad fn (): Shipped { Draft({id: 1, total: 0}) |> apply(Ship(\"1Z\")) }
+bad2 fn (): Shipped { d Draft({id: 1, total: 0})  apply(d, Ship(\"1Z\")) }
+";
+        let found = mismatches(source);
+        assert_eq!(found.len(), 2, "{found:?}");
+        assert!(
+            found
+                .iter()
+                .all(|m| m.starts_with("No overload of 'apply'")),
+            "{found:?}"
+        );
+    }
+
+    // Values the body can't be sure of stay quiet: an enum value where one
+    // of its variants is taken, a matched value read through its payload,
+    // a type passed as its constructor, and a rest parameter's Vec.
+    #[test]
+    fn test_imprecise_body_values_stay_quiet() {
+        let source = "::test ns
+Item type { sku: Str }
+Order enum { Draft(Item), Paid(Item) }
+Action enum { AddItem(Item), Pay }
+add-item fn (order: Order.Draft, action: Action.AddItem): Order { order }
+step fn match (order: Order, action: Action): Order {
+  Order.Draft => { add-item(order, action) }
+  _ => { order }
+}
+Mount ::hot::box/BoxMount
+build fn (): Map { map-vals({data: {resource: \"r\", dest: \"/data\"}}, Mount) }
+sum fn (...nums: Int): Int { reduce(nums, (a, b) { add(a, b) }, 0) }
+";
+        assert_eq!(mismatches(source), Vec::<String>::new());
+    }
+
+    // fndefs/t-arrow-nonlit: an arrow's body has its own scope, and a
+    // parameter declared `Str` passed where an `Int` is taken is reported.
+    #[test]
+    fn test_scalar_parameter_mismatch_in_arrow_and_body() {
+        let source = "::test ns
+Code type { code: Int }
+need-int fn (i: Int): Int { i }
+Str -> Code fn (s: Str): Code { Code({code: need-int(s)}) }
+plain fn (s: Str): Code { Code({code: need-int(s)}) }
+";
+        let found = mismatches(source);
+        assert_eq!(found.len(), 2, "{found:?}");
+    }
+
+    // A variant built inside a Map literal is that variant (infer/rt1).
+    #[test]
+    fn test_variant_in_map_literal_field() {
+        let found = mismatches(
+            "::test ns\nRec type { n: Int }\nE enum { A(Int), B }\nr Rec({n: E.A(5)})\n",
+        );
+        assert_eq!(found.len(), 1, "{found:?}");
+        assert!(found[0].contains("E.A"), "{found:?}");
+    }
+
+    // A spread Vec literal has a known length (calls/spread1).
+    #[test]
+    fn test_spread_literal_counts_its_items() {
+        let errors = compile_and_get_type_errors(
+            "::test ns\nf fn (a: Int, b: Int): Int { add(a, b) }\na f(...[1, 2, 3])\nb f(...[1, 2])\n",
+        );
+        let arity: Vec<_> = errors
+            .iter()
+            .filter(|e| matches!(e, CompilerError::ArityMismatch { .. }))
+            .collect();
+        assert_eq!(arity.len(), 1, "{errors:?}");
+    }
+
+    // A Dec literal never equals an Int member of a literal union
+    // (calls/litcmp).
+    #[test]
+    fn test_dec_literal_compared_with_int_union() {
+        let warnings =
+            warning_codes("::test ns\nLevel type 1 | 2\nlv fn (x: Level): Bool { eq(x, 1.0) }\n");
+        assert!(warnings.contains(&"impossible-comparison"), "{warnings:?}");
+        let warnings =
+            warning_codes("::test ns\nDL type 1.0 | 2.5\nlv fn (x: DL): Bool { eq(x, 1.0) }\n");
+        assert!(!warnings.contains(&"impossible-comparison"), "{warnings:?}");
+    }
+
+    // A type a program declares takes no type parameters (t-gen-result).
+    #[test]
+    fn test_generic_parameters_on_a_user_type() {
+        let errors = compile_and_get_type_errors(
+            "::test ns\nE enum { A, B }\ng fn (e: E<Int>): Str { \"g\" }\nr g(E.A)\n",
+        );
+        assert!(
+            errors
+                .iter()
+                .any(|e| matches!(e, CompilerError::InvalidGenericArity { .. })),
+            "{errors:?}"
+        );
+        assert!(
+            !errors
+                .iter()
+                .any(|e| matches!(e, CompilerError::TypeMismatch { .. })),
+            "{errors:?}"
+        );
+    }
+
+    // An annotated plain Map carries no tag, so a record type's arm never
+    // matches it (infer/t1).
+    #[test]
+    fn test_record_arm_on_plain_map() {
+        let warnings = warning_codes(
+            "::test ns\nDraft type { id: Str }\nx: Draft {id: \"x\"}\nr match x {\n    Draft => { 1 }\n    _ => { 2 }\n}\n",
+        );
+        assert!(warnings.contains(&"arm-never-matches"), "{warnings:?}");
+        let warnings = warning_codes(
+            "::test ns\nDraft type { id: Str }\nx Draft({id: \"x\"})\nr match x {\n    Draft => { 1 }\n}\n",
+        );
+        assert!(!warnings.contains(&"arm-never-matches"), "{warnings:?}");
+    }
+
+    // An unknown field of a constructed record names its type.
+    #[test]
+    fn test_unknown_field_names_the_record_type() {
+        let warnings =
+            compile_and_get_warnings("::test ns\nP type { a: Int }\np P({a: 1})\nq p.zz\n");
+        let shown: Vec<String> = warnings
+            .iter()
+            .filter(|w| w.code() == "unknown-field")
+            .map(|w| format!("{w:?}"))
+            .collect();
+        assert_eq!(shown.len(), 1, "{warnings:?}");
+        assert!(!shown[0].contains("<record>"), "{shown:?}");
+    }
+
+    // R-B7: a local type named as a constrained namespace type is checked
+    // against that type's constraint, so it is reported.
+    #[test]
+    fn test_local_type_shadowing_constrained_type() {
+        let errors = compile_and_get_type_errors(
+            "::test ns\nPos type Int where gt(%, 0)\nmain fn () {\n  Pos type { name: Str }\n  Pos({name: \"a\"})\n}\n",
+        );
+        assert!(
+            errors.iter().any(|e| e.code() == "unsupported-constraint"),
+            "{errors:?}"
+        );
+        let errors = compile_and_get_type_errors(
+            "::test ns\nPos type Int\nmain fn () {\n  Pos type { name: Str }\n  Pos({name: \"a\"})\n}\n",
+        );
+        assert!(
+            !errors.iter().any(|e| e.code() == "unsupported-constraint"),
+            "{errors:?}"
+        );
+    }
+}

@@ -209,7 +209,9 @@ meta ["test"] fn () {
     assert-eq(-4, sub(...[4]), "one item negates")
     assert(is-err(max(...empty)), "an empty Vec has no maximum")
     assert(is-err(sub(...empty)), "sub takes at least one number")
-    assert(is-err(div(...[5])), "div takes at least two numbers")
+    // A spread of a variable, so `hot check` leaves its length to the runtime.
+    one-number [5]
+    assert(is-err(div(...one-number)), "div takes at least two numbers")
     assert(is-err(add(...[1, 2, 3, "a"])), "a rest argument must be a number")
 }
 

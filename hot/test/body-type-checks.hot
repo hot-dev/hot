@@ -1,0 +1,98 @@
+// Function bodies get the checks top-level code does for values whose type
+// is certain (constructed records, variants, scalar parameters), and stay
+// quiet where the type is not. Each test here is code `hot check` must
+// accept and the runtime must run.
+::hot::test::body-type-checks ns
+meta ["test"]
+
+Draft type {
+    id: Int,
+    total: Int
+}
+
+Paid type {
+    id: Int,
+    total: Int,
+    receipt: Str
+}
+
+Shipped type {
+    id: Int,
+    receipt: Str,
+    tracking: Str
+}
+
+AddItem type fn (price: Int): AddItem { AddItem({price: price}) }
+Pay type fn (receipt: Str): Pay { Pay({receipt: receipt}) }
+Ship type fn (tracking: Str): Ship { Ship({tracking: tracking}) }
+
+apply fn
+(order: Draft, action: AddItem): Draft { Draft({id: order.id, total: add(order.total, action.price)}) },
+(order: Draft, action: Pay): Paid { Paid({id: order.id, total: order.total, receipt: action.receipt}) },
+(order: Paid, action: Ship): Shipped { Shipped({id: order.id, receipt: order.receipt, tracking: action.tracking}) }
+
+Item type {
+    sku: Str
+}
+
+Order enum { Open(Item), Closed(Item) }
+Action enum { Add(Item), Close }
+
+add-item fn (order: Order.Open, action: Action.Add): Order {
+    Order.Open(Item({sku: action.sku}))
+}
+
+step fn match (order: Order, action: Action): Order {
+    Order.Open => {
+        match action {
+            Action.Add => { add-item(order, action) }
+            _ => { order }
+        }
+    }
+
+    _ => { order }
+}
+
+Measurement type {
+    value: Dec,
+    unit: Str
+}
+
+Measurement -> Dec fn (m: Measurement): Dec { m.value }
+
+test-transitions-type-check-in-a-body
+meta ["test"] fn () {
+    shipped Draft({id: 1, total: 0}) |> apply(AddItem(25)) |> apply(Pay("r")) |> apply(Ship("1Z"))
+    assert-eq("1Z", shipped.tracking)
+    assert(is-type(shipped, Shipped))
+}
+
+test-enum-values-reach-variant-parameters
+meta ["test"] fn () {
+    stepped step(Order.Open(Item({sku: "a"})), Action.Add(Item({sku: "b"})))
+    assert(is-type(stepped, Order.Open))
+    kept step(Order.Open(Item({sku: "a"})), Action.Close)
+    assert(is-type(kept, Order.Open))
+}
+
+sum-rest fn (...nums: Int): Int {
+    reduce(nums, (a, b) { add(a, b) }, 0)
+}
+
+test-rest-parameter-holds-a-vec
+meta ["test"] fn () {
+    assert-eq(6, sum-rest(1, 2, 3))
+    assert-eq(0, sum-rest())
+}
+
+test-arrow-converts-at-a-constructor
+meta ["test"] fn () {
+    m Measurement({value: 2.5, unit: "m"})
+    assert-eq(2.5, Dec(m))
+}
+
+test-spread-literal-fills-fixed-parameters
+meta ["test"] fn () {
+    pair fn (a: Int, b: Int): Int { add(a, b) }
+    assert-eq(3, pair(...[1, 2]))
+}
