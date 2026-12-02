@@ -496,6 +496,10 @@ Naming a variant an enum doesn't have, as in a misspelled `Direction.Upp`,
 makes `hot check` warn with `unknown-variant`: evaluating it fails at run
 time. An arm such as `Direction.Dwn =>` warns too, since it never matches.
 
+A `match` on a nullable enum (`Direction?`) needs a `null` arm too, and one on
+a union of declared types (`Order type Draft | Paid`) needs an arm for each
+member, or a default.
+
 <!-- hot-check: skip -->
 ```hot
 Severity type "low" | "medium" | "high"
@@ -646,11 +650,16 @@ takes an argument:
 1. as a refinement or literal union the argument satisfies, as `(x: Pos)` takes
    `5` before `(x: Int)` does, while `-5` goes to `(x: Int)`;
 2. as its own type, a variant at its enum included;
-3. as a member of a union or `?` type, a record at `Map`, a value of a type over
-   a built-in one at that built-in type, an `Int` at `Dec` or a whole `Dec` at
-   `Int`, or a plain value at a type over a built-in one that takes it;
-4. as `Any`;
-5. through an arrow.
+3. as a member of a union or `?` type, a record at `Map`, or a plain `Map` at a
+   record type;
+4. through a conversion: a value of a type over a built-in one at that built-in
+   type, an `Int` at `Dec` or a whole `Dec` at `Int`, or a plain value at a type
+   over a built-in one that takes it;
+5. as `Any`;
+6. through an arrow.
+
+So `(x: Int | Str)` takes `1` before `(x: Dec)` does, and `(x: Map)` takes a
+Map literal before `(x: Point)` does, while a `Point` goes to `(x: Point)`.
 
 A declared record, enum, variant or type over a built-in one takes no other
 type's value, and a type of the same name from another namespace is another
@@ -663,6 +672,23 @@ type receives the call and refuses it with `Err(ConstraintError.Violation)`,
 as its [parameter check](#parameter-checks) does. When every overload names
 declared types the arguments aren't, nothing checks them on entry, so the call
 halts: ``No overload of `pair` with 2 parameter(s) accepts (Paid, Ship)``.
+
+`hot check` makes the same choice when it knows the argument types, and reports
+a call that no overload takes. It reads a refinement or literal union as the
+type it refines, so where only a refinement separates two overloads, it
+accepts the call and leaves the choice to run time: `pos-or-int(-5)` passes
+the check and runs `(x: Int)`. A literal is reported only when no overload of
+the arity takes it. When an argument's type is unknown, such as a field of
+parsed JSON, the call's result is `Any` unless every overload that could take
+it returns the same type.
+
+`hot check` warns with `ambiguous-overload` at a call that overloads declaring
+different types take equally well, such as `(x: Int | Str)` and `(x: Int | Dec)`
+given an `Int`: the last one declared runs, so the choice rests on declaration
+order. Declare the argument's own type in the overload that should run. It
+warns with `mixed-lazy-overloads` when overloads of the same arity mark
+different parameters `lazy`: a call evaluates its arguments for one of them,
+so the other never runs, whatever the argument types.
 
 ### Parameter Checks
 
@@ -781,6 +807,29 @@ from unresolved boundaries may defer failures until runtime.
 A type name that nothing declares or imports is an `unresolved-type` error in
 a parameter annotation, and an `unresolved-type` warning in a record field, a
 variant's payload or a return annotation.
+
+Among what it reports:
+
+- A value constructed with a record's constructor is that type, not its
+  fields: a `Paid` doesn't pass where a `Draft` is declared, even with the same
+  fields, unless an arrow converts it. A plain Map literal still passes for a
+  record it fits. A type from another namespace with the same name is another
+  type.
+- A constructor call is checked like a function call: the number of
+  arguments, each field's type in a Map or named arguments, a variant's
+  payload, and a custom constructor's own parameters. `Ship({to: 1})` is a
+  `type-mismatch` and `Ship("x", "y")` an `arity-mismatch`.
+- A pipe stage checks the piped value against the first parameter, so
+  `"abc" |> Meters()` is an error, as `Meters("abc")` is.
+- A top-level binding read before the line that binds it is a
+  `use-before-definition` error, since top-level bindings run in order. Read
+  it in a function, or bind it first.
+- A call is checked against the overload the VM would run; see
+  [Choosing an Overload](#choosing-an-overload).
+- A `match` must cover its subject, a union of declared types and a nullable
+  enum included (see [Exhaustive Matching](#exhaustive-matching)), and
+  `arm-never-matches` and `unhandled-err` warn about arms that never run or an
+  `Err` no arm takes.
 
 Structural compatibility and runtime identity answer different questions. A
 known record may satisfy a struct parameter by supplying every required field,

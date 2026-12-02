@@ -842,8 +842,10 @@ builds the one member it fits.
 
 Same-arity overloads are chosen by argument values at run time. Best first:
 a satisfied refinement/literal union; the exact type (a variant at its enum
-too); a union member, record at `Map`, newtype at its base, `Int`↔`Dec`, or a
-plain value at a newtype over its kind; `Any`; an arrow. A declared type the
+too); a union member, record at `Map`, or plain Map at a record type; a
+conversion (newtype at its base, `Int`↔`Dec`, or a plain value at a newtype
+over its kind); `Any`; an arrow. So `(x: Int | Str)` takes `1` before
+`(x: Dec)`. A declared type the
 argument isn't takes nothing; a same-named type from another namespace is a
 different type; any function value (`length`, a var-imported fn) is `Fn`. If
 nothing fits, an overload with a built-in param refuses with a

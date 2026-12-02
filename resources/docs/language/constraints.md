@@ -212,8 +212,12 @@ The checks reach typed values nested inside the one you change. `assoc-in`,
 not only the outermost one, and `merge` checks every typed value under the keys
 it writes. `postwalk` and `prewalk` check each typed value they rebuild. A field
 an update writes is also checked against its declared type, as the constructor
-checks it. An update of an enum variant's payload checks the payload's type and
-the enum's `where`.
+checks it. A deep-path assignment into an enum variant's record payload
+(`ev.n 5`), or an `assoc-in` or `update-in` through a record holding the
+variant, checks the fields it writes, the payload's type and the enum's
+`where`. `assoc`, `update` and `merge` take a Map, which a variant isn't, so
+they refuse one with a `ConstraintError`: assign the field, or build a new
+variant.
 
 When a deep-path assignment through a plain map fails, the function returns the
 `ConstraintError`, as it would from a failed check of its own parameter.
