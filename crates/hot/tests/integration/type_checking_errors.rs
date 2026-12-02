@@ -5394,6 +5394,26 @@ mod type_checker_review_static_a {
         assert!(errors.is_empty(), "Got: {errors:?}");
     }
 
+    /// S-E3: a named alias of a union with literal members (`Lvl type Level
+    /// | Null`) checks a literal as the union written inline does.
+    #[test]
+    fn s_e3_named_alias_of_a_literal_union_checks_literals() {
+        let source = r#"
+            ::demo::x ns
+            Level type "low" | "high"
+            Lvl type Level | Null
+            Lvl3 type Level | Int
+            g fn (x: Lvl): Int { 1 }
+            a g("medium")
+            b g("low")
+            c g(null)
+            v: Lvl3 "medium"
+            w: Lvl3 5
+        "#;
+        let errors = compile_and_get_type_errors(source);
+        assert_eq!(errors.len(), 2, "Got: {errors:?}");
+    }
+
     /// A literal is reported against a refinement or literal union only
     /// when no overload of the call takes it: the VM runs `(x: Int)` for
     /// `-5` and `(x: Str)` for `"kiwi"`.

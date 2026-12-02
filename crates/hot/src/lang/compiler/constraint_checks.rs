@@ -1341,6 +1341,18 @@ impl<'a> Index<'a> {
             });
         }
         let type_ns = key.rsplit_once('/').map_or(ns, |(n, _)| n);
+        // An alias of a union (`Lvl type Level | Null`) is checked as the
+        // union is.
+        if type_def.refinement.is_none()
+            && let Some(alias @ (TypeExpr::Union(_) | TypeExpr::Optional(_))) = &type_def.type_alias
+        {
+            return self.union_literal_problem(
+                type_ns,
+                annotation,
+                std::slice::from_ref(alias),
+                literal,
+            );
+        }
         let failed = self.literal_fails(type_ns, type_def, literal, 0)?;
         let shown = if name.contains(WHERE_TYPE_PREFIX) {
             format!("`{failed}`")
@@ -1370,7 +1382,7 @@ impl<'a> Index<'a> {
         flatten_union(members, &mut flat);
         let mut judged_by_value = false;
         for member in &flat {
-            match self.member_takes_literal(ns, member, literal, &mut judged_by_value) {
+            match self.member_takes_literal(ns, member, literal, &mut judged_by_value, 0) {
                 Some(false) => {}
                 // Takes it, or can't tell.
                 _ => return None,
@@ -1402,7 +1414,12 @@ impl<'a> Index<'a> {
         member: &TypeExpr,
         literal: &Val,
         judged_by_value: &mut bool,
+        depth: usize,
     ) -> Option<bool> {
+        // Only an alias defined in terms of itself nests this deep.
+        if depth > 16 {
+            return None;
+        }
         let built_in = |name: &str| -> Option<bool> {
             Some(match (name, literal) {
                 ("Any", _) => true,
@@ -1429,7 +1446,7 @@ impl<'a> Index<'a> {
                 if *literal == Val::Null {
                     return Some(true);
                 }
-                self.member_takes_literal(ns, inner, literal, judged_by_value)
+                self.member_takes_literal(ns, inner, literal, judged_by_value, depth)
             }
             TypeExpr::Named(name) | TypeExpr::Simple(name) => {
                 if let Some(taken) = built_in(name) {
@@ -1441,9 +1458,24 @@ impl<'a> Index<'a> {
                     *judged_by_value = true;
                     return Some(type_def.is_open || values.contains(literal));
                 }
+                let type_ns = key.rsplit_once('/').map_or(ns, |(n, _)| n);
+                // An alias (`Lvl type Level | Null`) takes what its target
+                // takes.
+                if type_def.refinement.is_none()
+                    && type_def.fields.is_none()
+                    && type_def.variants.is_none()
+                    && let Some(alias) = &type_def.type_alias
+                {
+                    return self.member_takes_literal(
+                        type_ns,
+                        alias,
+                        literal,
+                        judged_by_value,
+                        depth + 1,
+                    );
+                }
                 type_def.refinement.as_ref()?;
                 *judged_by_value = true;
-                let type_ns = key.rsplit_once('/').map_or(ns, |(n, _)| n);
                 Some(self.literal_fails(type_ns, type_def, literal, 0).is_none())
             }
             TypeExpr::Union(members) => {
@@ -1451,7 +1483,7 @@ impl<'a> Index<'a> {
                 flatten_union(members, &mut flat);
                 let mut all_reject = true;
                 for inner in flat {
-                    match self.member_takes_literal(ns, inner, literal, judged_by_value) {
+                    match self.member_takes_literal(ns, inner, literal, judged_by_value, depth) {
                         Some(true) => return Some(true),
                         Some(false) => {}
                         None => all_reject = false,
