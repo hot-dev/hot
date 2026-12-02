@@ -168,35 +168,32 @@ fn plain_param_spec(type_expr: &TypeExpr) -> Option<Val> {
     }
 }
 
-/// `FunctionInfo::param_types` for `args`: a parameter declared with a type a
-/// call checks or converts its argument to, rather than `Any` or a built-in
-/// type the body's `CheckParam` checks, is [`DECLARED_PARAM_TYPE`].
-///
-/// [`DECLARED_PARAM_TYPE`]: crate::lang::bytecode::DECLARED_PARAM_TYPE
-pub(super) fn declared_param_types(
-    args: &crate::lang::ast::FnArgs,
-) -> Vec<crate::lang::bytecode::TypeId> {
-    args.args
-        .iter()
-        .map(|arg| {
-            let declared =
-                arg.type_annotation.as_deref().is_some_and(
-                    |annotation| match parse_type_annotation(annotation) {
-                        Some(TypeExpr::Any) => false,
-                        Some(TypeExpr::Simple(name) | TypeExpr::Named(name)) if name == "Any" => {
-                            false
-                        }
-                        Some(expr) => plain_param_spec(&expr).is_none(),
-                        None => true,
-                    },
-                );
-            if declared {
-                crate::lang::bytecode::DECLARED_PARAM_TYPE
-            } else {
-                0
-            }
-        })
-        .collect()
+/// What a parameter annotation asks of a call (see
+/// `Compiler::param_annotation`).
+#[derive(Clone)]
+pub(super) struct ParamAnnotation {
+    /// A type a call checks or converts its argument to, rather than `Any`
+    /// or a built-in type the body's `CheckParam` checks.
+    declared: bool,
+    /// The `CheckParam` spec of a built-in annotation (`plain_param_spec`).
+    plain_spec: Option<Val>,
+}
+
+impl ParamAnnotation {
+    fn of(annotation: &str) -> Self {
+        let parsed = parse_type_annotation(annotation);
+        let plain_spec = parsed.as_ref().and_then(plain_param_spec);
+        let declared = match &parsed {
+            Some(TypeExpr::Any) => false,
+            Some(TypeExpr::Simple(name) | TypeExpr::Named(name)) if name == "Any" => false,
+            Some(_) => plain_spec.is_none(),
+            None => true,
+        };
+        Self {
+            declared,
+            plain_spec,
+        }
+    }
 }
 
 /// The check of a record field or enum payload's built-in annotation, for its
@@ -1278,6 +1275,42 @@ pub(super) struct SignatureChecks {
 }
 
 impl Compiler {
+    /// What the parameter annotation `annotation` asks of a call. It reads
+    /// the same in any namespace, so it's worked out once per text.
+    fn param_annotation(&mut self, annotation: &str) -> &ParamAnnotation {
+        if !self.param_annotation_reads.contains_key(annotation) {
+            self.param_annotation_reads
+                .insert(annotation.to_string(), ParamAnnotation::of(annotation));
+        }
+        &self.param_annotation_reads[annotation]
+    }
+
+    /// `FunctionInfo::param_types` for `args`: a parameter declared with a
+    /// type a call checks or converts its argument to, rather than `Any` or
+    /// a built-in type the body's `CheckParam` checks, is
+    /// [`DECLARED_PARAM_TYPE`].
+    ///
+    /// [`DECLARED_PARAM_TYPE`]: crate::lang::bytecode::DECLARED_PARAM_TYPE
+    pub(super) fn declared_param_types(
+        &mut self,
+        args: &crate::lang::ast::FnArgs,
+    ) -> Vec<crate::lang::bytecode::TypeId> {
+        args.args
+            .iter()
+            .map(|arg| {
+                let declared = arg
+                    .type_annotation
+                    .as_deref()
+                    .is_some_and(|annotation| self.param_annotation(annotation).declared);
+                if declared {
+                    crate::lang::bytecode::DECLARED_PARAM_TYPE
+                } else {
+                    0
+                }
+            })
+            .collect()
+    }
+
     /// The checks a signature needs, or `None` when it has none. `keeps_result`
     /// says the first parameter holds its argument unconsumed, as a `fn match`
     /// with `Result` arms does, so its annotation can't be checked on entry.
@@ -1302,10 +1335,7 @@ impl Compiler {
             };
             let variadic = args.variadic && index + 1 == args.args.len();
             let Some(spec) = self.constraint_spec_for_annotation(annotation) else {
-                if let Some(spec) = parse_type_annotation(annotation)
-                    .as_ref()
-                    .and_then(plain_param_spec)
-                {
+                if let Some(spec) = self.param_annotation(annotation).plain_spec.clone() {
                     primitive_params.push((
                         arg.var.sym.name().to_string(),
                         spec,

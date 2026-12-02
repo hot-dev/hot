@@ -244,6 +244,9 @@ pub struct Compiler {
     /// (see `declared_contents_info`), each worked out in the namespace
     /// that declares it.
     contents_builders: AHashSet<String>,
+    /// What each parameter annotation asks of a call, by its text: worked
+    /// out once, as hot-std alone writes `Str` on thousands of parameters.
+    param_annotation_reads: AHashMap<String, constraint_specs::ParamAnnotation>,
     /// Constant ids of registered constraint specs, by qualified type name.
     constraint_spec_ids: AHashMap<String, ConstantId>,
     /// `where` predicate functions by qualified name: parameter and body.
@@ -431,6 +434,7 @@ impl Compiler {
             constrained_types: AHashMap::new(),
             composed_aliases: AHashSet::new(),
             contents_builders: AHashSet::new(),
+            param_annotation_reads: AHashMap::new(),
             constraint_spec_ids: AHashMap::new(),
             constraint_predicates: AHashMap::new(),
             shadowing_namespaces: AHashSet::new(),
@@ -2120,7 +2124,7 @@ impl Compiler {
                             .iter()
                             .map(|a| a.var.sym.name().to_string())
                             .collect(),
-                        param_types: constraint_specs::declared_param_types(&fn_def.args),
+                        param_types: self.declared_param_types(&fn_def.args),
                         return_type: 0,
                         lazy_params: vec![false; fn_def.args.args.len()],
                         flow_type: None,
@@ -2806,7 +2810,7 @@ impl Compiler {
             arity: fn_def.args.args.len() as u8,
             is_variadic: fn_def.args.variadic,
             param_names: param_names.clone(),
-            param_types: constraint_specs::declared_param_types(&fn_def.args),
+            param_types: self.declared_param_types(&fn_def.args),
             return_type: 0, // Default return type
             lazy_params,
             flow_type,
@@ -2962,13 +2966,14 @@ impl Compiler {
         let keeps_result = lazy_params.first().copied().unwrap_or(false);
 
         // Update the pre-reserved FunctionInfo slot with full metadata
+        let param_types = self.declared_param_types(&fn_def.args);
         if let Some(func_info) = self.program.functions.get_mut(reserved_id as usize) {
             func_info.name = function_name.to_string();
             func_info.namespace = self.current_namespace.clone();
             func_info.arity = fn_def.args.args.len() as u8;
             func_info.is_variadic = fn_def.args.variadic;
             func_info.param_names = param_names.clone();
-            func_info.param_types = constraint_specs::declared_param_types(&fn_def.args);
+            func_info.param_types = param_types;
             func_info.return_type = 0;
             func_info.lazy_params = lazy_params;
             func_info.flow_type = flow_type;
