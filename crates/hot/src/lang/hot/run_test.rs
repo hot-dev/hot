@@ -1667,6 +1667,37 @@ f()"#;
         assert_same_in_every_mode(source, &val!([false, 5, false, 3, true]));
     }
 
+    /// A refined newtype's constructor gives a plain value, so a map tagged
+    /// with its name was made some other way, and `is-type` checks it.
+    #[test]
+    fn is_type_checks_a_tagged_value_of_a_refined_newtype() {
+        let source = r#"::t ns
+Pos type Int where gt(%, 0)
+f fn (): Vec {
+    bad from-json(`{"$type": "::t/Pos", "$val": -5}`)
+    [is-type(bad, Pos), is-type(Pos(5), Pos), is-type(5, Pos), is-type(-5, Pos)]
+}
+f()
+f()"#;
+        assert_same_in_every_mode(source, &val!([false, true, true, false]));
+    }
+
+    /// An open enum takes a plain Map as one of its values; its `where`
+    /// holds for that Map too.
+    #[test]
+    fn an_open_enum_checks_its_where_on_a_plain_map() {
+        let source = r#"::t ns
+Shape enum open { Sq(Int), Pt } where (s) { not(eq(s, {bad: true})) }
+takes fn (c: Shape): Str { "ok" }
+id fn (x: Any): Any { x }
+f fn (): Vec {
+    [takes(id({bad: false})), is-err(takes(id({bad: true}))), takes(id(Shape.Pt))]
+}
+f()
+f()"#;
+        assert_same_in_every_mode(source, &val!(["ok", true, "ok"]));
+    }
+
     /// A merge into a plain Map checks a typed value it deep-merges into in
     /// a program with no `where` or literal types at all, as `check_merge`
     /// does.

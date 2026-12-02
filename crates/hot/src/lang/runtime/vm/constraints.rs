@@ -828,7 +828,12 @@ impl VirtualMachine {
         // The common answers, read without building a check: a value
         // tagged with the type itself, which its constructor checked, and
         // an untagged value, which is no record, variant or plain newtype.
-        if Self::wrapper_type_name(value) == Some(path) {
+        // A refined newtype's constructor gives no tag, so a value tagged
+        // with one was made some other way (`{"$type": ..., "$val": -5}`
+        // from JSON) and takes the check.
+        if Self::wrapper_type_name(value) == Some(path)
+            && self.read_tag(path, |info| info.nominal || !info.has_spec)
+        {
             return Ok(true);
         }
         if !matches!(value, Val::Map(_) | Val::Box(_))
@@ -1863,11 +1868,21 @@ impl VirtualMachine {
             "struct" => self.check_struct(value, node, path),
             "variant" => self.check_variant(value, node, path, true),
             "enum" => {
-                // A value of another type is none of this enum's.
+                // A value of another type is none of this enum's. One an
+                // open enum takes as it is (a plain Map) keeps its `where`.
                 if let Some(enum_name) = get_str(node, "type").map(str::to_string)
                     && !self.value_is_of_type(&value, &enum_name)?
                 {
-                    return self.check_nominal(value, node, path);
+                    return match (
+                        self.check_nominal(value, node, path)?,
+                        get(node, "invariant"),
+                    ) {
+                        (Ok(value), Some(invariant)) if !matches!(invariant, Val::Null) => {
+                            let invariant = invariant.clone();
+                            self.check_value(value, &invariant, path)
+                        }
+                        (checked, _) => Ok(checked),
+                    };
                 }
                 // A variant with a constrained payload checks it first.
                 let variant_spec = match &value {
