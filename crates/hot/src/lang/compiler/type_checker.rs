@@ -195,6 +195,10 @@ pub struct FunctionSignature {
     return_type: TypeExpr,
     parameter_types: Vec<TypeExpr>,
     variadic: bool,
+    /// A project function's declared return type, when it is a declared
+    /// type whose values carry its tag (see [`TypeChecker::is_nominal_type`]).
+    /// `return_type` stays `Any` for project functions.
+    nominal_return: Option<TypeExpr>,
 }
 
 /// One arity of a top-level function: how many parameters it takes and
@@ -406,6 +410,7 @@ impl TypeContext {
                 return_type: return_type.clone(),
                 parameter_types: vec![param.clone(); required + 1],
                 variadic: true,
+                nominal_return: None,
             };
             vec![form(&TypeExpr::Int, &TypeExpr::Int), form(&number, &number)]
         };
@@ -426,6 +431,7 @@ impl TypeContext {
                 return_type: TypeExpr::Any,
                 parameter_types: vec![TypeExpr::Any, TypeExpr::Any, TypeExpr::Any],
                 variadic: true,
+                nominal_return: None,
             }],
         );
 
@@ -436,6 +442,7 @@ impl TypeContext {
                 return_type: TypeExpr::Bool,
                 parameter_types: vec![TypeExpr::Any], // Can check any type
                 variadic: false,
+                nominal_return: None,
             }],
         );
 
@@ -448,11 +455,13 @@ impl TypeContext {
                     return_type: TypeExpr::Bool,
                     parameter_types: vec![TypeExpr::Any, TypeExpr::Any],
                     variadic: false,
+                    nominal_return: None,
                 },
                 FunctionSignature {
                     return_type: TypeExpr::Bool,
                     parameter_types: vec![TypeExpr::Any, TypeExpr::Any, TypeExpr::Str],
                     variadic: false,
+                    nominal_return: None,
                 },
             ],
         );
@@ -465,11 +474,13 @@ impl TypeContext {
                     return_type: TypeExpr::Any, // Can return any type based on branches
                     parameter_types: vec![TypeExpr::Any, TypeExpr::Any], // (pred, then)
                     variadic: false,
+                    nominal_return: None,
                 },
                 FunctionSignature {
                     return_type: TypeExpr::Any, // Can return any type based on branches
                     parameter_types: vec![TypeExpr::Any, TypeExpr::Any, TypeExpr::Any], // (pred, then, else)
                     variadic: false,
+                    nominal_return: None,
                 },
             ],
         );
@@ -3716,6 +3727,13 @@ impl TypeChecker {
         {
             return true;
         }
+        self.is_nominal_type(actual)
+    }
+
+    /// Whether `actual` is a declared record, enum or variant type, or one
+    /// of constructors only, whose values carry its tag: the runtime checks
+    /// them by name.
+    fn is_nominal_type(&self, actual: &TypeExpr) -> bool {
         let name = match actual {
             TypeExpr::Named(name) => name,
             TypeExpr::Record {
@@ -4439,10 +4457,19 @@ impl TypeChecker {
                     }
                 }
 
+                // hot-std's declarations name what a call gives when it
+                // returns, and some never do: `fail` declares `Failure`.
+                let nominal_return = fn_def
+                    .return_type
+                    .as_deref()
+                    .filter(|_| !crate::lang::runtime::native_core::is_hot_std_namespace(ns_path))
+                    .map(|annotation| self.parse_type_annotation_in(annotation, ns_path))
+                    .filter(|declared| self.is_nominal_type(declared));
                 entry.push(FunctionSignature {
                     return_type: TypeExpr::Any,
                     parameter_types,
                     variadic: fn_def.args.variadic,
+                    nominal_return,
                 });
             }
         }
@@ -7325,6 +7352,7 @@ impl TypeChecker {
                     if choice.ambiguous && project_function {
                         self.warn_ambiguous_overload(fn_call, reported_name);
                     }
+                    let nominal = Self::chosen_nominal_return(&choice);
                     // As an argument's type is, the piped one is trusted
                     // here even when imprecise: only literal unions and
                     // variants warn.
@@ -7334,7 +7362,7 @@ impl TypeChecker {
                     {
                         return precise;
                     }
-                    return declared;
+                    return nominal.unwrap_or(declared);
                 }
 
                 // No overload takes the call: report it.
@@ -7572,6 +7600,7 @@ impl TypeChecker {
                     })
                     .collect(),
                 variadic: def.args.variadic,
+                nominal_return: None,
             })
             .collect();
         // A function named after the type (`Label fn (text: Str)`) is a
@@ -9508,6 +9537,24 @@ impl TypeChecker {
                 })
             }
         }
+    }
+
+    /// The declared type a project function's call returns, when it is a
+    /// declared type whose values carry its tag (see
+    /// [`Self::is_nominal_type`]): the chosen overload's, or the one every
+    /// overload that takes the call declares. A tie between overloads that
+    /// declare different types tells none.
+    fn chosen_nominal_return(choice: &SignatureChoice<'_>) -> Option<TypeExpr> {
+        if let Some(sig) = choice.chosen
+            && !choice.ambiguous
+        {
+            return sig.nominal_return.clone();
+        }
+        let (first, rest) = choice.accepting.split_first()?;
+        let declared = first.nominal_return.as_ref()?;
+        rest.iter()
+            .all(|sig| sig.nominal_return.as_ref() == Some(declared))
+            .then(|| declared.clone())
     }
 
     /// `ambiguous-overload` warning: overloads of a project function that

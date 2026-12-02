@@ -683,7 +683,10 @@ accepts the call and leaves the choice to run time: `pos-or-int(-5)` passes
 the check and runs `(x: Int)`. A literal is reported only when no overload of
 the arity takes it. When an argument's type is unknown, such as a field of
 parsed JSON, the call's result is `Any` unless every overload that could take
-it returns the same type.
+it returns the same type. When the overload it chooses declares a record,
+enum or variant type, the call's result is that type, so a later call or pipe
+stage is checked against it: `Draft(...) |> apply(AddItem(25)) |>
+apply(Ship("1Z"))` is reported, as the first stage returns a `Draft`.
 
 `hot check` warns with `ambiguous-overload` at a call that overloads declaring
 different types take equally well, such as `(x: Int | Str)` and `(x: Int | Dec)`

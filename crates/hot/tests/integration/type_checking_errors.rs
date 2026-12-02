@@ -6295,6 +6295,89 @@ bad2 fn (): Shipped { d Draft({id: 1, total: 0})  apply(d, Ship(\"1Z\")) }
         );
     }
 
+    const ORDER_MACHINE: &str = "::test ns
+Draft type { id: Int, total: Int }
+Paid type { id: Int, total: Int, receipt: Str }
+Shipped type { id: Int, receipt: Str, tracking: Str }
+Order type Draft | Paid | Shipped
+add-item fn (order: Draft, price: Int): Draft { Draft({id: order.id, total: add(order.total, price)}) }
+pay fn (order: Draft, receipt: Str): Paid { Paid({id: order.id, total: order.total, receipt}) }
+AddItem type fn (price: Int): AddItem { AddItem({price: price}) }
+Pay type fn (receipt: Str): Pay { Pay({receipt: receipt}) }
+Ship type fn (tracking: Str): Ship { Ship({tracking: tracking}) }
+apply fn
+(order: Draft, action: AddItem): Draft { add-item(order, action.price) },
+(order: Draft, action: Pay): Paid { pay(order, action.receipt) },
+(order: Paid, action: Ship): Shipped { Shipped({id: order.id, receipt: order.receipt, tracking: action.tracking}) }
+untyped fn (x: Any): Any { x }
+";
+
+    // A call whose arguments choose one overload has that overload's
+    // declared type, so a later call, pipe stage or annotation is checked
+    // against it: the Draft `apply(d, AddItem)` returns takes no Ship.
+    #[test]
+    fn test_chosen_overload_result_is_its_declared_type() {
+        for tail in [
+            "d apply(Draft({id: 1, total: 0}), AddItem(25))\nx apply(d, Ship(\"1\"))\n",
+            "x Draft({id: 1, total: 0}) |> apply(AddItem(25)) |> apply(Ship(\"1\"))\n",
+            "x apply(apply(Draft({id: 1, total: 0}), AddItem(25)), Ship(\"1\"))\n",
+            "shipped: Shipped Draft({id: 1, total: 0}) |> apply(AddItem(25)) |> apply(Ship(\"1\"))\n",
+            "f fn (d: Draft): Shipped {\n  p apply(d, AddItem(1))\n  apply(p, Ship(\"x\"))\n}\n",
+            "f fn (d: Draft): Shipped { d |> apply(AddItem(1)) |> apply(Ship(\"x\")) }\n",
+        ] {
+            let found = mismatches(&format!("{ORDER_MACHINE}{tail}"));
+            assert_eq!(found.len(), 1, "{tail}: {found:?}");
+            assert!(
+                found[0].starts_with("No overload of 'apply' accepts (::test/Draft, ::test/Ship)"),
+                "{tail}: {found:?}"
+            );
+        }
+        let source = format!(
+            "{ORDER_MACHINE}shipped: Shipped\n    Draft({{id: 1, total: 0}})\n    |> apply(AddItem(25))\n    |> apply(Pay(\"r\"))\n    |> apply(Ship(\"1Z\"))\n"
+        );
+        assert!(mismatches(&source).is_empty(), "{:?}", mismatches(&source));
+        let warnings = warning_codes(&source);
+        assert!(!warnings.contains(&"annotation-mismatch"), "{warnings:?}");
+        let warnings = warning_codes(&format!(
+            "{ORDER_MACHINE}x: Shipped Draft({{id: 1, total: 0}}) |> apply(AddItem(25)) |> apply(Pay(\"r\"))\n"
+        ));
+        assert!(warnings.contains(&"annotation-mismatch"), "{warnings:?}");
+    }
+
+    // A plain function's declared record type is its call's type, nested and
+    // piped as when bound, in a body as at the top level.
+    #[test]
+    fn test_declared_record_return_is_definite() {
+        for tail in [
+            "d Draft({id: 1, total: 0})\np pay(d, \"r\")\nx add-item(p, 1)\n",
+            "x add-item(pay(Draft({id: 1, total: 0}), \"r\"), 1)\n",
+            "x Draft({id: 1, total: 0}) |> pay(\"r\") |> add-item(1)\n",
+            "f fn (d: Draft): Draft { add-item(pay(d, \"r\"), 1) }\n",
+            "f fn (d: Draft): Draft {\n  p pay(d, \"r\")\n  add-item(p, 1)\n}\n",
+        ] {
+            let found = mismatches(&format!("{ORDER_MACHINE}{tail}"));
+            assert_eq!(found.len(), 1, "{tail}: {found:?}");
+            assert!(
+                found[0].contains("expected ::test/Draft, got ::test/Paid"),
+                "{tail}: {found:?}"
+            );
+        }
+    }
+
+    // Arguments that don't tell which overload runs leave the result
+    // unknown: an `Any` argument, a union, and a union-typed result.
+    #[test]
+    fn test_imprecise_overload_result_stays_quiet() {
+        for tail in [
+            "d apply(untyped(1), AddItem(1))\nx add-item(d, 1)\n",
+            "f fn (o: Draft | Paid): Int {\n  r apply(o, Pay(\"x\"))\n  add-item(r, 1)\n  1\n}\n",
+            "k fn (o: Order): Order { o }\nx apply(k(Draft({id: 1, total: 0})), AddItem(1))\ny add-item(x, 1)\n",
+        ] {
+            let found = mismatches(&format!("{ORDER_MACHINE}{tail}"));
+            assert!(found.is_empty(), "{tail}: {found:?}");
+        }
+    }
+
     // Values the body can't be sure of stay quiet: an enum value where one
     // of its variants is taken, a matched value read through its payload,
     // a type passed as its constructor, and a rest parameter's Vec.
