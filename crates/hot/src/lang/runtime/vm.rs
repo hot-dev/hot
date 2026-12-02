@@ -9321,6 +9321,44 @@ impl VirtualMachine {
         self.run_implicit_arrow(arg, param_type)
     }
 
+    /// Whether a self call's argument needs `prepare_self_call_arg` beyond an
+    /// arrow: usually not, as only a Result or a value read from meta does.
+    pub(crate) fn self_call_arg_needs_preparing(&self, arg: &Val) -> bool {
+        self.meta_calls_read.load(Ordering::Relaxed) || Self::is_result_shaped(arg)
+    }
+
+    /// One argument of a self call in compiled code, prepared as an
+    /// interpreted call prepares it: `prepare_call_args` (Ok unwraps, Err
+    /// halts with the parameter named, unless the parameter keeps its
+    /// argument), then the implicit arrow `arrows` says can reach the
+    /// parameter. `None` when the argument passes unchanged.
+    pub(crate) fn prepare_self_call_arg(
+        &mut self,
+        function_id: FunctionId,
+        index: usize,
+        arg: &Val,
+        arrows: ParamArrows,
+    ) -> VmResult<Option<Val>> {
+        let meta = self.meta_calls_read.load(Ordering::Relaxed);
+        let prepared = if !self.self_call_arg_needs_preparing(arg) {
+            None
+        } else if self.program.keeps_param(function_id, index) {
+            meta.then(|| self.resolve_call_arg(arg.clone()))
+                .transpose()?
+        } else if arg.is_err() {
+            return Err(self.consume_err_for_function(function_id, index, arg));
+        } else {
+            Some(self.prepare_call_arg(arg.clone())?)
+        };
+        let arrow_input = prepared.as_ref().unwrap_or(arg);
+        let coerced = match arrows {
+            ParamArrows::None => None,
+            ParamArrows::FromTagged if !matches!(arrow_input, Val::Map(_)) => None,
+            _ => self.coerce_self_tail_arg(function_id, index, arrow_input)?,
+        };
+        Ok(coerced.or(prepared))
+    }
+
     /// `arg` converted by the implicit arrow to `param_type`, if there is one.
     fn run_implicit_arrow(&mut self, arg: &Val, param_type: &str) -> VmResult<Option<Val>> {
         let Some((source, target)) = self.implicit_arrow(arg, param_type) else {

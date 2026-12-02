@@ -1020,3 +1020,145 @@ bad-map fn (x: Int): Map {
     assert_eq!(interpreted, (true, true));
     assert_eq!(compiled, interpreted);
 }
+
+/// A core `if`, as the standard library declares it, for sources that use
+/// one unqualified.
+const IF_PRELUDE: &str = r#"
+::my::bool ns
+
+if
+meta { core: true }
+fn
+cond (pred: Any, lazy then: Any): Any {
+    pred => { do then }
+},
+cond (pred: Any, lazy then: Any, lazy else: Any): Any {
+    pred => { do then }
+    => { do else }
+}
+"#;
+
+// A constructor that halted (a nested field constructor calling a missing
+// function) gave compiled code an Err value, which it went on with.
+#[test]
+fn a_halt_in_a_compiled_constructor_halts() {
+    let source = format!(
+        r#"{IF_PRELUDE}
+::t ns
+
+Inner type {{ v: Int }}
+Inner type fn (data: Map): Inner {{
+    if(::hot::cmp/gt(data.v, 0), Inner({{v: data.v}}), no-such-fn(1))
+}}
+Outer type {{ inner: Inner }}
+
+build fn (v: Int): Any {{
+    r Outer({{inner: {{v: v}}}})
+    if(::hot::type/is-err(r), "got Err value", "ok")
+}}
+"#
+    );
+    let run = |jit: Val| {
+        let mut vm = source_vm(&source, jit);
+        // The constructor's ok call compiles `build`; the halt ends the run.
+        let built = call(&mut vm, "::t/build", &[Val::Int(1)]);
+        let halted = call(&mut vm, "::t/build", &[Val::Int(0)]);
+        let compiled = vm.jit_has_compiled_function(function_id(&vm, "::t/build"));
+        (built, halted, compiled)
+    };
+    let (built, halted, _) = run(val!({"mode": "disabled"}));
+    assert_eq!(built, Ok(val!("ok")));
+    assert!(
+        halted.as_ref().is_err_and(|err| err.contains("no-such-fn")),
+        "{halted:?}"
+    );
+    assert_eq!(
+        run(val!({"mode": "enabled", "threshold": 1})),
+        (built, halted, true)
+    );
+}
+
+// A self call in compiled code passed an Ok as it was, where the interpreter
+// unwraps it, and an Err halted without naming the parameter it was passed
+// to, or not at all: the loop went on with it.
+#[test]
+fn compiled_self_calls_prepare_their_arguments() {
+    let source = format!(
+        r#"{IF_PRELUDE}
+::t ns
+
+wrap fn (k: Int): Any {{
+    if(::hot::cmp/eq(k, 0), ::hot::type/ok([7]), ::hot::type/err("boom"))
+}}
+
+tail-vec fn (n: Int, s: Vec, k: Int): Any {{
+    e wrap(k)
+    if(::hot::cmp/lt(n, 2), [s], tail-vec(::hot::math/sub(n, 1), e, k))
+}}
+
+nested-vec fn (n: Int, s: Vec, k: Int): Any {{
+    e wrap(k)
+    if(::hot::cmp/lt(n, 2), s, [nested-vec(::hot::math/sub(n, 1), e, k)])
+}}
+
+tail-int fn (n: Int, s: Int): Any {{
+    e wrap(1)
+    if(::hot::cmp/lt(n, 2), s, tail-int(::hot::math/sub(n, 1), e))
+}}
+"#
+    );
+    let calls: Vec<(&str, Vec<Val>)> = vec![
+        ("::t/tail-vec", vec![val!(3), val!([1]), val!(0)]),
+        ("::t/nested-vec", vec![val!(3), val!([1]), val!(0)]),
+        ("::t/tail-vec", vec![val!(3), val!([1]), val!(1)]),
+        ("::t/nested-vec", vec![val!(3), val!([1]), val!(1)]),
+        ("::t/tail-int", vec![val!(3), val!(1)]),
+    ];
+    // A VM per call: a halt ends its run, which keeps the failure.
+    let run = |jit: Val| {
+        calls
+            .iter()
+            .map(|(name, args)| {
+                let mut vm = source_vm(&source, jit.clone());
+                let result = call(&mut vm, name, args);
+                (result, vm.jit_has_compiled_function(function_id(&vm, name)))
+            })
+            .collect::<Vec<_>>()
+    };
+    let interpreted = run(val!({"mode": "disabled"}));
+    assert_eq!(interpreted[0].0, Ok(val!([[7]])));
+    assert_eq!(interpreted[1].0, Ok(val!([[[7]]])));
+    for (result, _) in &interpreted[2..] {
+        assert!(
+            result
+                .as_ref()
+                .is_err_and(|err| err.contains("boom (an Err passed to parameter `s`")),
+            "{result:?}"
+        );
+    }
+    let compiled = run(val!({"mode": "enabled", "threshold": 1}));
+    for (((name, _), (expected, _)), (actual, was_compiled)) in
+        calls.iter().zip(&interpreted).zip(&compiled)
+    {
+        assert_eq!(actual, expected, "{name}");
+        assert!(was_compiled, "{name} compiles");
+    }
+}
+
+// A type declared again (a REPL input redefining it) adds a second entry to
+// the constraint table, and the VM reads the last one: the JIT read the
+// first, so it could keep a raw kind the new declaration converts.
+#[test]
+fn a_redeclared_constraint_type_reads_its_last_spec() {
+    let mut program = BytecodeProgram::new();
+    program
+        .constants
+        .push(Constant::Val(val!({"kind": "base", "type": "Dec"})));
+    program
+        .constants
+        .push(Constant::Val(val!({"kind": "base", "type": "Int"})));
+    program.constraint_types = vec![("::t/Count".to_string(), 0), ("::t/Count".to_string(), 1)];
+    let named = val!({"kind": "named", "type": "::t/Count"});
+    assert!(spec_keeps_raw_kind(&program, &named, RawKind::Int, 0));
+    assert!(!spec_keeps_raw_kind(&program, &named, RawKind::Dec, 0));
+}
