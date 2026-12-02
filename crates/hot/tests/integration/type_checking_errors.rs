@@ -6000,4 +6000,47 @@ mod static_review_regressions {
         assert_eq!(mismatches.len(), 1, "{errors:?}");
         assert!(mismatches[0].location().is_some(), "{errors:?}");
     }
+
+    /// The `actual` type of each argument mismatch.
+    fn mismatch_actuals(errors: &[CompilerError]) -> Vec<String> {
+        errors
+            .iter()
+            .filter_map(|e| match e {
+                CompilerError::TypeMismatch { actual, .. } => Some(actual.clone()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    // S-D1 with static-a's variant and union subjects: a match whose arms
+    // take every value of a variant-typed or union-typed subject never
+    // yields null.
+    #[test]
+    fn test_exhaustive_match_on_variant_or_union_subject_is_not_nullable() {
+        let errors = errors_of(
+            "::test ns\nDir enum { Up, Down }\nd Dir.Up\nr match d {\n  Dir.Up => { 1 }\n  Dir.Down => { \"s\" }\n}\nn uppercase(r)\n",
+        );
+        assert_eq!(mismatch_actuals(&errors), vec!["Int | Str"], "{errors:?}");
+
+        let errors = errors_of(
+            "::test ns\nDraft type { id: Int }\nPaid type { id: Int }\nOrder type Draft | Paid\npick fn (): Order { Draft({id: 1}) }\no pick()\nr match o { Draft => { 1 } Paid => { \"p\" } }\nn uppercase(r)\n",
+        );
+        assert_eq!(mismatch_actuals(&errors), vec!["Int | Str"], "{errors:?}");
+    }
+
+    // S-E5 with static-a's nominal constructor results: a declared field
+    // the constructor's Map leaves out is still a known field.
+    #[test]
+    fn test_constructed_value_knows_fields_its_map_leaves_out() {
+        let warnings = compile_and_get_warnings(
+            "::test ns\nDraft type { id: Str, note: Str? }\ne Draft({id: \"x\"})\nf e.note\ng e.nope\n",
+        );
+        let unknown: Vec<String> = warnings
+            .iter()
+            .filter(|w| w.code() == "unknown-field")
+            .map(|w| format!("{w:?}"))
+            .collect();
+        assert_eq!(unknown.len(), 1, "{warnings:?}");
+        assert!(unknown[0].contains("nope"), "{warnings:?}");
+    }
 }

@@ -2477,37 +2477,9 @@ impl TypeChecker {
         arms: &[&MatchArm],
         location: Option<ErrorLocation>,
     ) {
-        let mut members = Vec::new();
-        Self::flatten_union(subject_type, &mut members);
-        let mut declared = false;
-        for member in &members {
-            match member {
-                TypeExpr::Int
-                | TypeExpr::Dec
-                | TypeExpr::Str
-                | TypeExpr::Bool
-                | TypeExpr::Bytes
-                | TypeExpr::Null
-                | TypeExpr::Literal(_)
-                | TypeExpr::Vec(_)
-                | TypeExpr::Map(_, _) => {}
-                _ => match Self::type_expr_name(member) {
-                    Some(name)
-                        if !matches!(member, TypeExpr::Optional(_))
-                            && (self.variant_type_parts(name).is_some()
-                                || self
-                                    .named_type_definition(name)
-                                    .is_some_and(|td| td.is_struct || td.is_enum)) =>
-                    {
-                        declared = true;
-                    }
-                    _ => return,
-                },
-            }
-        }
-        if !declared {
+        let Some(members) = self.checked_union_members(subject_type) else {
             return;
-        }
+        };
         let namespace = self.context.current_namespace.clone();
         let mut covered = vec![false; members.len()];
         // Variants each enum member's variant arms cover.
@@ -2604,6 +2576,44 @@ impl TypeChecker {
         }
     }
 
+    /// The members of a union subject that `check_union_exhaustiveness`
+    /// checks: one with a record, enum or variant member and no member it
+    /// can't tell arms for (`Any`, a generic, an unresolved name).
+    fn checked_union_members(&self, subject_type: &TypeExpr) -> Option<Vec<TypeExpr>> {
+        if !matches!(subject_type, TypeExpr::Union(_)) {
+            return None;
+        }
+        let mut members = Vec::new();
+        Self::flatten_union(subject_type, &mut members);
+        let mut declared = false;
+        for member in &members {
+            match member {
+                TypeExpr::Int
+                | TypeExpr::Dec
+                | TypeExpr::Str
+                | TypeExpr::Bool
+                | TypeExpr::Bytes
+                | TypeExpr::Null
+                | TypeExpr::Literal(_)
+                | TypeExpr::Vec(_)
+                | TypeExpr::Map(_, _) => {}
+                _ => match Self::type_expr_name(member) {
+                    Some(name)
+                        if !matches!(member, TypeExpr::Optional(_))
+                            && (self.variant_type_parts(name).is_some()
+                                || self
+                                    .named_type_definition(name)
+                                    .is_some_and(|td| td.is_struct || td.is_enum)) =>
+                    {
+                        declared = true;
+                    }
+                    _ => return None,
+                },
+            }
+        }
+        declared.then_some(members)
+    }
+
     /// Whether a type arm whose type is (or has the member) `arm_member`
     /// takes every value of the union member `member`. The runtime matches
     /// a type arm on the value's own type, so `Int` takes no `Dec`, and
@@ -2669,11 +2679,22 @@ impl TypeChecker {
         if takes_ok && takes_err {
             return true;
         }
+        let literal_union = self.literal_union_subject(subject_type);
+        // A variant subject, or a union of records, enums or variants, whose
+        // check passed: every value has an arm, `null` included.
+        if literal_union.is_none()
+            && !takes_ok
+            && (subject_name.is_some_and(|name| {
+                !Self::type_admits_null(subject_type) && self.variant_type_parts(name).is_some()
+            }) || self.checked_union_members(subject_type).is_some())
+        {
+            return true;
+        }
         if Self::type_admits_null(subject_type) && !matches!(subject_type, TypeExpr::Optional(_)) {
             return false;
         }
         // A closed enum or literal union whose check passed.
-        if let Some(subject) = self.literal_union_subject(subject_type) {
+        if let Some(subject) = literal_union {
             return !subject.is_open;
         }
         let declared = subject_name.and_then(|name| self.named_type_definition(name));
@@ -5104,8 +5125,18 @@ impl TypeChecker {
         else {
             return constructed.clone();
         };
+        // A declared field the Map leaves out holds null: it is still a
+        // known field.
+        let mut fields = fields.clone();
+        if let Some(td) = self.named_type_definition(name)
+            && td.is_struct
+        {
+            for (field, ty) in &td.fields {
+                fields.entry(field.clone()).or_insert_with(|| ty.clone());
+            }
+        }
         TypeExpr::Record {
-            fields: fields.clone(),
+            fields,
             open: *open,
             type_name: Some(name.clone()),
             nominal: true,
