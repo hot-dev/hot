@@ -45,7 +45,12 @@ invariant. The error's `path` leads to the part that failed.
 An enum variant's payload is checked the same way. It can name a refinement or
 a literal union, or refine its type inline, as in
 `Due enum { Hours(Int where gt(%, 0)) }`. The error names the variant:
-``constructor of `Due.Hours` failed `gt(%, 0)` ``.
+``constructor of `Due.Hours` failed `gt(%, 0)` ``. A `where` after an enum's
+closing brace is checked each time one of its variants is built.
+
+A type declared inside a function body can't have constraints: a `where`, or a
+closed literal union, there is a compile error. Declare the type at the top of
+the namespace.
 
 ## Bindings
 
@@ -194,8 +199,15 @@ keep a typed value's type, so they check its constraints too:
 {{result:constraints#updates}}
 
 The checks reach typed values nested inside the one you change. `assoc-in`,
-`update-in`, and `merge` check every typed value along the way, not only the
-outermost one. `postwalk` and `prewalk` check each typed value they rebuild.
+`update-in`, and deep-path assignment check every typed value along the way,
+not only the outermost one, and `merge` checks every typed value under the keys
+it writes. `postwalk` and `prewalk` check each typed value they rebuild. A field
+an update writes is also checked against its declared type, as the constructor
+checks it. An update of an enum variant's payload checks the payload's type and
+the enum's `where`.
+
+When a deep-path assignment through a plain map fails, the function returns the
+`ConstraintError`, as it would from a failed check of its own parameter.
 
 Map spread (`{...server}`) and transforms like `map-vals` and `delete` return
 plain maps, which claim no type and are not checked.

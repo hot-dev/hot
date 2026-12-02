@@ -116,8 +116,14 @@ Server(body)   // Err: constructor of `Server` at `port` expected Int, got Str
   refinement of one builds them too, and its value stays a plain `Vec` or
   `Map`. A parameter of such a type checks and doesn't build.
 - `Any` and `Fn` aren't checked.
-- `assoc` and the other updates only check `where` constraints. Call the
-  constructor again if the fields may have changed.
+- `assoc`, `update`, `merge` and deep-path assignment check the fields they
+  write against their declared types, then `where` constraints. A custom
+  constructor doesn't run again.
+- A constructor given more arguments than any of its definitions takes is an
+  error. `Lbl type Str` with `fn (n: Int): Lbl` keeps `Lbl("a")`.
+- A record passes `Map` (params, fields, `is-map`, `Map =>`); an enum variant
+  or a type over a built-in other than `Map` doesn't, and a variant never
+  passes a built-in type such as `Int`.
 - An enum variant's payload is checked as a field of that type is:
   `Due.Days("x")` is an Err for `Due enum { Days(Int) }`.
 
@@ -373,7 +379,10 @@ limit: Int fetch-limit() where gt(%, 0)   // binding; `where` may start the next
   constructors, and updates (`assoc`, `assoc-in`, `update`, `update-in`,
   `merge`, deep-path assignment, `postwalk`, `prewalk`), including typed
   values nested inside the one changed. Map spread and transforms return
-  plain maps and aren't checked.
+  plain maps and aren't checked. A failed deep-path assignment through a
+  plain map returns the error from the function.
+- An enum's own `where` runs whenever a variant is built. A type declared
+  inside a function body can't have constraints (a compile error).
 - Refinement values have no type tag: `add(port, 1)` is an `Int`,
   `is-type(443, Port)` runs the predicate, and a `Port =>` match arm is a
   guard. A struct keeps its tag.

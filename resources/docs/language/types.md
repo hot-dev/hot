@@ -266,7 +266,9 @@ Server(body)  // Err: constructor of `Server` at `port` expected Int, got Str
 - A type declared over a `Vec` or `Map` of records or enums builds what it holds the same way: `Circles type Vec<Circle>` builds every item into a `Circle`, and `Circles([{radius: "x"}])` fails at `[0].radius`. A `where` refinement of one builds them too, and its value stays a plain `Vec` or `Map`. A parameter of such a type checks what it's given and doesn't build it.
 - Fields of type `Any` or `Fn` aren't checked.
 
-A failed check returns `Err(ConstraintError.Violation)`, with the field in its `path`. A missing required field, or a value that no member of a union takes or more than one does, fails the same way: `err-value(r).message` reads the same for every refusal, and for a missing field names each one. A hand-written constructor's own `Err` stays as it wrote it, until a record holding it refuses: that's a `Violation` too, with the `Err` whole in its `cause`. `assoc` and the other updates only check `where` constraints, so call the constructor again if the fields may have changed: `Server(assoc(server, "port", value))`.
+A failed check returns `Err(ConstraintError.Violation)`, with the field in its `path`. A missing required field, or a value that no member of a union takes or more than one does, fails the same way: `err-value(r).message` reads the same for every refusal, and for a missing field names each one. A hand-written constructor's own `Err` stays as it wrote it, until a record holding it refuses: that's a `Violation` too, with the `Err` whole in its `cause`.
+
+`assoc`, `update`, `merge` and deep-path assignment check the fields they write against their declared types, as the constructor does, and then the record's `where` constraints. The other fields aren't checked again, and a custom constructor doesn't run, so call it again if it should: `Server(assoc(server, "port", value))`.
 
 ### Types over Built-in Types
 
@@ -315,6 +317,18 @@ Temp({c: 30.0}).celsius  // 30.0
 
 Inside the custom constructors, `Temp({...})` still calls the default constructor, and so does `Temp(data)` in the constructor that takes Maps. If several constructors take a Map, one typed `Map` gets them before a union or nullable type.
 
+A type declared over a built-in one keeps its default constructor for that type. With `Label type Str` and a constructor `fn (n: Int): Label`, `Label("a")` builds a `Label`, and `Label(5)` runs the custom constructor. A constructor of its own that takes a `Str` gets Strings instead. The constructors can follow on the next line, as after a record:
+
+```hot
+Label type Str
+fn (n: Int): Label { Label(Str(n)) }
+
+Label("a")  // Label("a")
+Label(5)    // Label("5")
+```
+
+A constructor called with more arguments than any of its definitions takes fails rather than dropping the extra ones.
+
 A record field or enum payload of such a type builds through the constructor that takes the value's type, as `Temp(value)` would. With `temp: Temp`, `Reading({temp: "21.5"})` runs `Temp("21.5")`. That is how a `::hot::time/PlainDate` field takes `"2026-01-02"`, and a string that doesn't parse makes the record an `Err`. A value that no constructor takes by its type is an `Err`.
 
 ### Empty Types (Markers)
@@ -355,6 +369,8 @@ Due enum { Hours(Positive), Days(Int where gt(%, 0)), Done }
 Due.Hours(4)   // Due.Hours(4)
 Due.Days(n)    // Err(ConstraintError.Violation) when n is 0
 ```
+
+An enum's own `where` (`Shape enum { ... } where ...`) is checked when a variant is built, and updates of a variant's payload check the payload's type and the enum's `where` again.
 
 ### Built-in Variant Types
 
@@ -632,7 +648,10 @@ port-label(body.port)  // Err: parameter `port` of `::app/port-label` expected I
 - `Vec<T>` and `Map<K, V>` check the container, not its contents, so a call costs
   the same at any size. Use a `where` constraint to check the contents.
 - A value of a declared type over a built-in one, such as `Meters(80)` from
-  `Meters type Int`, passes `x: Int` and keeps its tag.
+  `Meters type Int`, passes `x: Int` and keeps its tag. An enum variant doesn't
+  pass a built-in type, even one carrying an `Int`.
+- A record passes `x: Map`. An enum variant, or a value of a type declared over
+  a built-in one other than `Map`, doesn't.
 - User types, `Any`, `Fn` and `lazy` parameters aren't checked, and neither is the
   first parameter of a `fn match` with `Result` arms, which holds the `Result`.
 
@@ -734,7 +753,7 @@ is-int(value)    // true if Int
 is-dec(value)    // true if Dec
 is-bool(value)   // true if Bool
 is-vec(value)    // true if Vec
-is-map(value)    // true if Map
+is-map(value)    // true if Map, records included
 is-bytes(value)  // true if Bytes
 is-fn(value)     // true if function
 is-null(value)   // true if null
