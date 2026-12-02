@@ -90,7 +90,7 @@ steps ::store/Map({name: "steps"})
 
 on-step-opened
 meta {on-event: "step:opened"}
-fn (event: Map) {
+fn (event: Event) {
     ::store/put(steps, event.data.id, {status: "open"})
     send("hot:schedule:new", {fn: "::myapp::steps/check-due", args: [event.data.id], schedule: "in 2 days"})
 }

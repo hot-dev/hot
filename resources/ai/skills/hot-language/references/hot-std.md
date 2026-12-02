@@ -340,7 +340,9 @@ list-files fn (prefix: Str): Vec<FileMeta>               // List files under a p
 
 <!-- hot-check: skip -->
 ```hot
-send fn (event-name: Str, data: Any): Map                // Send event for async processing
+Event type { type: Str, data: Any }                      // An event, as handlers receive it
+Event fn (event-type: Str, event-data: Any): Event       // Build an event
+send fn (event-type: Str, event-data: Any): EventInfo    // Send event for async processing
 ```
 
 ### Predicates (core)
@@ -960,7 +962,11 @@ send("user:created", {id: "123", email: "a@b.com"})
 
 // Handle event (in another function)
 on-user-created meta {on-event: "user:created"}
-fn (event) {
+fn (event: Event) {
     send-welcome-email(event.data.email)
 }
 ```
+
+A handler receives an `Event`, `{type, data}`. `Event` is core since Hot
+3.0.20, so `fn (event: Event)` and `Event("user:created", {...})` need no
+prefix. A namespace that declares its own `Event` type uses its own.
