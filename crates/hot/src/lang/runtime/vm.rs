@@ -988,7 +988,7 @@ fn overload_param_rank(declared: &str, actual: &str, is_map: bool) -> Option<u32
 }
 
 /// Split `s` on `sep` outside `<...>`, where type parameters can contain it.
-fn split_top_level(s: &str, sep: char) -> Vec<&str> {
+pub(crate) fn split_top_level(s: &str, sep: char) -> Vec<&str> {
     let mut parts = Vec::new();
     let mut depth = 0usize;
     let mut start = 0;
@@ -1108,6 +1108,10 @@ pub struct VirtualMachine {
     /// Suppress automatic Result checking during lazy thunk evaluation
     /// Set while a `where` predicate runs (see `constraints`).
     constraint: Option<constraints::ConstraintGuard>,
+    /// Set while a check runs as a test (`is-type`, a `match` arm): a value
+    /// must be of its type as it is, with no conversion and no newtype read
+    /// through to its base.
+    pub(crate) exact_check: bool,
     /// Constraint specs of named types, from the program's table.
     constraint_spec_cache: constraints::ConstraintSpecCache,
     /// Set by `ProvenArgs` for the call that follows it.
@@ -1453,6 +1457,7 @@ impl VirtualMachine {
             call_function_depth: 0,
             error_capture_active: false,
             constraint: None,
+            exact_check: false,
             constraint_spec_cache: Default::default(),
             pending_proven: None,
             entry_proven: None,
@@ -4128,9 +4133,10 @@ impl VirtualMachine {
                     }
                 };
 
-                // The same type, a variant of the enum named
-                // ("Result.Ok" for "Result"), or a record for `Map`.
-                let is_match = self.value_matches_type_path(&val, &expected_type_path);
+                // The same type, a variant of the enum named ("Result.Ok"
+                // for "Result"), a member of a union named, or a record for
+                // `Map` (see `value_is_of_type`).
+                let is_match = self.value_is_of_type(&val, &expected_type_path)?;
 
                 self.set_register(dest, Val::Bool(is_match))?;
                 self.instruction_pointer += 1;
@@ -5190,6 +5196,12 @@ impl VirtualMachine {
                 if let Some(coerced) = self.coerce_tagged_via_arrow(data, existing, &type_name)? {
                     return Ok(coerced);
                 }
+
+                // A record or variant of another type is no value of this
+                // one: its fields aren't copied across under a new tag.
+                if self.refuses_foreign_tag(&type_name, existing) {
+                    return Ok(self.constructor_mismatch(&type_name, data));
+                }
             }
 
             // Check if this type has a direct constructor (struct types do)
@@ -5373,16 +5385,41 @@ impl VirtualMachine {
         {
             return Ok(coerced);
         }
+        if let Val::Map(m) = data
+            && let Some(existing) = crate::val::tagged_type_name(m)
+            && self.refuses_foreign_tag(&type_name, existing)
+        {
+            return Ok(self.constructor_mismatch(&type_name, data));
+        }
 
-        // A type over a built-in one holds a value of it, whatever tag that
-        // value came with.
+        // A union of declared types is structural: its constructor checks a
+        // value against the members and returns a member's value, never one
+        // tagged with the union's name.
+        if let Some(constructed) = self.construct_declared_union(data, &type_name)? {
+            return Ok(constructed);
+        }
+        // A type over `Any` holds the value as it's given, tags included.
+        if matches!(
+            self.program.resolved_type_kind(&type_name),
+            Some(crate::lang::bytecode::TypeKind::Newtype { base }) if base.trim() == "Any"
+        ) && !type_info_map.contains_key(&Val::from("$base"))
+        {
+            if let Val::Map(m) = data
+                && crate::val::tagged_type_name(m) == Some(type_name.as_str())
+            {
+                return Ok(data.clone());
+            }
+            return Ok(Val::map_from_iter([
+                (Val::from("$type"), Val::from(type_name)),
+                (Val::from("$val"), data.clone()),
+            ]));
+        }
+
+        // A type over a built-in one holds a value of it: another such
+        // type's value gives the value it holds. A record or a variant is
+        // checked as it is, and fails a built-in base.
         if let Some(check) = type_info_map.get(&Val::from("$base")) {
-            let held = match data {
-                Val::Map(m) if crate::val::tagged_type_name(m).is_some() => {
-                    m.get(&Val::from("$val")).unwrap_or(data)
-                }
-                _ => data,
-            };
+            let held = self.newtype_inner(data).unwrap_or(data);
             let value = match self.check_declared_base(held, check, &type_name)? {
                 Ok(value) => value,
                 Err(error) => return Ok(error),
@@ -5607,6 +5644,109 @@ impl VirtualMachine {
         Ok(Val::map(result_map))
     }
 
+    /// `U(value)` for a union `U` with a declared member: the value itself
+    /// when it's already one of the members (`U(A(a: 1))` stays an `A`),
+    /// else the one declared member whose constructor builds it. `None` for
+    /// any other type, which its own constructor builds.
+    fn construct_declared_union(&mut self, data: &Val, type_name: &str) -> VmResult<Option<Val>> {
+        let members = match self.program.resolved_type_kind(type_name) {
+            Some(crate::lang::bytecode::TypeKind::Union { members })
+                if members
+                    .iter()
+                    .any(|member| self.program.type_meta.contains_key(member.as_str())) =>
+            {
+                members.clone()
+            }
+            _ => return Ok(None),
+        };
+        if self.value_is_of_type(data, type_name)? {
+            return Ok(Some(data.clone()));
+        }
+        let mut built = Vec::new();
+        let mut failure = None;
+        for member in &members {
+            if !self.program.type_meta.contains_key(member.as_str()) {
+                continue;
+            }
+            let reference = Val::map_from_iter([(Val::from("$type"), Val::from(member.as_str()))]);
+            let constructed = self.construct_typed_recursive(data, &reference)?;
+            if constructed.is_err() {
+                failure.get_or_insert(constructed);
+            } else {
+                built.push(constructed);
+            }
+        }
+        Ok(Some(match built.len() {
+            1 => built.remove(0),
+            0 => match failure {
+                // One declared member: its own refusal says why.
+                Some(error) if members.len() == 1 => error,
+                _ => self.constructor_mismatch(type_name, data),
+            },
+            _ => self.union_ambiguity(type_name, data),
+        }))
+    }
+
+    /// Whether a record or enum type must refuse a value tagged `existing`:
+    /// a record or variant of another type (a variant of another enum, for an
+    /// enum), which no constructor of `type_name` is declared to take. The
+    /// caller has tried a `existing -> type_name` arrow. A type over a
+    /// built-in one is read as the value it holds, and an `Ok` as its value.
+    fn refuses_foreign_tag(&self, type_name: &str, existing: &str) -> bool {
+        use crate::lang::bytecode::{TagClass, TypeKind};
+        if existing.starts_with("::hot::type/Result.") {
+            return false;
+        }
+        let canonical = |name: &str| -> String {
+            let mut name = name.to_string();
+            for _ in 0..32 {
+                match self.program.type_meta.get(&name).map(|meta| &meta.kind) {
+                    Some(TypeKind::Alias { target })
+                        if self.program.type_meta.contains_key(target.as_str()) =>
+                    {
+                        name = target.clone();
+                    }
+                    _ => break,
+                }
+            }
+            name
+        };
+        let (target, tag) = (canonical(type_name), canonical(existing));
+        if tag == target
+            || tag
+                .strip_prefix(target.as_str())
+                .is_some_and(|rest| rest.starts_with('.'))
+        {
+            return false;
+        }
+        let foreign = matches!(
+            (
+                self.program.tag_class(existing),
+                self.program.resolved_type_kind(type_name),
+            ),
+            (TagClass::Record, Some(TypeKind::Struct { .. }))
+                | (
+                    TagClass::Variant,
+                    Some(TypeKind::Struct { .. } | TypeKind::Enum { .. })
+                )
+        );
+        foreign && !self.has_constructor_taking(type_name, existing)
+    }
+
+    /// Whether `type_name` has a one-argument constructor declared to take a
+    /// value of the type `existing` (or of its enum).
+    fn has_constructor_taking(&self, type_name: &str, existing: &str) -> bool {
+        let prefix = format!("{type_name}/1:");
+        self.function_mapping.keys().any(|key| {
+            key.strip_prefix(prefix.as_str()).is_some_and(|declared| {
+                split_top_level(declared, '|').into_iter().any(|member| {
+                    let member = member.trim().trim_end_matches('?');
+                    !matches!(member, "Map" | "Any") && declared_type_matches(member, existing)
+                })
+            })
+        })
+    }
+
     /// The first Err among the items of a `Vec<T>` or values of a `Map<K, V>`
     /// that `type_info` builds, at any depth. An Err is no `T`: it stops the
     /// construction as itself, and isn't read as the data it carries.
@@ -5738,6 +5878,18 @@ impl VirtualMachine {
         match constructed_matches.len() {
             1 => Ok(constructed_matches.remove(0)),
             0 => {
+                // A whole Dec is an Int member's value, as at an `Int` field.
+                if let Val::Dec(d) = data
+                    && d.floor() == *d
+                    && let Ok(n) = d.to_i64()
+                    && members.iter().any(|member| {
+                        Self::type_info_type_name(member)
+                            .and_then(Self::normalized_builtin_type_name)
+                            == Some("Int")
+                    })
+                {
+                    return Ok(Val::Int(n));
+                }
                 for member in after_records {
                     let constructed = self.construct_typed_recursive(data, member)?;
                     if !constructed.is_err() {

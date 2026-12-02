@@ -6380,17 +6380,24 @@ impl Compiler {
             // A payload written as a type expression (`Vec<Ask>`, `Ask?`,
             // `Ask | Bid`) checks its data as a record field of that type
             // would, and takes the data as given, tags included.
-            let payload_expr =
-                crate::lang::parser::parse_type_annotation(type_ref).filter(|expr| {
-                    !matches!(
-                        expr,
-                        TypeExpr::Named(_)
-                            | TypeExpr::Simple(_)
-                            | TypeExpr::Builtin(_)
-                            | TypeExpr::Any
-                    )
-                });
-            let data_reg = if payload_expr.is_some() { 1 } else { 6 };
+            let parsed_payload = crate::lang::parser::parse_type_annotation(type_ref);
+            let payload_expr = parsed_payload.clone().filter(|expr| {
+                !matches!(
+                    expr,
+                    TypeExpr::Named(_) | TypeExpr::Simple(_) | TypeExpr::Builtin(_) | TypeExpr::Any
+                )
+            });
+            // An `Any` payload holds what it's given, an Err included, as an
+            // `Any` field does.
+            let any_payload = matches!(parsed_payload, Some(TypeExpr::Any));
+            // A built-in payload holds what its check gives: the value a
+            // newtype holds, exactly converted numbers.
+            let builtin_payload = matches!(parsed_payload, Some(TypeExpr::Builtin(_)))
+                || matches!(&parsed_payload, Some(TypeExpr::Simple(name) | TypeExpr::Named(name))
+                    if constraint_specs::is_base_type_name(name));
+            // The data goes to the payload's check and constructor with its
+            // tag: a variant of another enum is no value of a newtype.
+            let data_reg = 1;
 
             let associated_type_info = match &payload_expr {
                 Some(expr) => self.build_checked_type_info(expr),
@@ -6439,7 +6446,6 @@ impl Compiler {
                     var_name: data_var_constant,
                 },
                 // R6 = extracted inner value (if input is typed, extract $val; otherwise use as-is)
-                Instruction::ExtractInnerVal { dest: 6, src: 1 },
             ];
             // R9 = the payload, checked against its constraints
             let construct_src = match payload_check {
@@ -6455,20 +6461,35 @@ impl Compiler {
                 }
                 None => data_reg,
             };
-            instructions.extend([
-                // R7 = validate through associated type's constructor using ConstructTyped
-                // This calls e.g. EnumTestCircle({radius: 5.0}) to validate the data
-                // Returns {$type: "Circle", $val: {radius: 5.0}} on success, or error on failure
-                Instruction::ConstructTyped {
-                    dest: 7,
+            if any_payload || builtin_payload {
+                // R8 = the payload as given, or as its check converted it
+                instructions.push(Instruction::Move {
+                    dest: 8,
                     src: construct_src,
-                    type_info: associated_type_info_constant,
-                },
-                // If validation failed (error), return the error immediately
-                Instruction::ReturnIfErr { src: 7 },
-                // R8 = extract just the raw data from the typed result
-                // We want $val to contain raw data like {radius: 5.0}, not {$type: "Circle", $val: {radius: 5.0}}
-                Instruction::ExtractInnerVal { dest: 8, src: 7 },
+                });
+            } else {
+                instructions.extend([
+                    // R7 = validate through associated type's constructor using ConstructTyped
+                    // This calls e.g. EnumTestCircle({radius: 5.0}) to validate the data
+                    // Returns {$type: "Circle", $val: {radius: 5.0}} on success, or error on failure
+                    Instruction::ConstructTyped {
+                        dest: 7,
+                        src: construct_src,
+                        type_info: associated_type_info_constant,
+                    },
+                    // If validation failed (error), return the error immediately
+                    Instruction::ReturnIfErr { src: 7 },
+                ]);
+                instructions.push(if payload_expr.is_some() {
+                    // A type expression's value is kept as it's built.
+                    Instruction::Move { dest: 8, src: 7 }
+                } else {
+                    // R8 = extract just the raw data from the typed result
+                    // We want $val to contain raw data like {radius: 5.0}, not {$type: "Circle", $val: {radius: 5.0}}
+                    Instruction::ExtractInnerVal { dest: 8, src: 7 }
+                });
+            }
+            instructions.extend([
                 // R2 = empty map for result
                 Instruction::LoadConst {
                     dest: 2,
@@ -6589,6 +6610,10 @@ impl Compiler {
         };
 
         self.program.functions.push(function_info);
+        // An `Any` payload receives an Err as it is (see `any_payload`).
+        if variant.type_ref.as_deref().map(str::trim) == Some("Any") {
+            self.program.result_params.insert(function_id, vec![true]);
+        }
 
         // Register function in mapping
         self.function_mapping
@@ -6892,6 +6917,12 @@ impl Compiler {
                         Val::map_empty()
                     }
                 } else if self.names_constrained_alias(name) {
+                    // A refinement of a record, an enum or a type over a
+                    // built-in one (`d: Draft where …`) builds a value of
+                    // that type; its constraint is checked once it's built.
+                    if let Some(target) = self.refinement_target(name) {
+                        return self.build_field_type_info_from_expr(&target, include_builtin);
+                    }
                     // A constrained alias's values stay plain base values; the
                     // constructor's constraint check already validated them.
                     // Its constructor is still what builds their contents.

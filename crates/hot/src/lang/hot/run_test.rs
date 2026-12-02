@@ -4890,7 +4890,7 @@ local fn (h: Any): Any { Reduced(h).text }
 run fn (): Vec {
     [
         ::a/build(::a/Secret({value: "v"})).kind,
-        ::a/build(::b/make()).kind,
+        is-err(::a/build(::b/make())),
         Str(::a/Secret({value: "v"})),
         ::c/local(::c/Holder({n: 1}))
     ]
@@ -4900,7 +4900,9 @@ run()
 run()"#;
         let expected = Val::vec(vec![
             Val::from("from a"),
-            Val::from("copied"),
+            // `::a`'s arrow isn't `::b/Secret`'s, and no record is copied
+            // into another type.
+            Val::Bool(true),
             Val::from("core str"),
             Val::from("local type"),
         ]);

@@ -3297,7 +3297,7 @@ contained_helpers! {
     ) -> HALT_SENTINEL;
     hot_jit_is_type_check = hot_jit_is_type_check_body(
         val_ptr: i64, type_path_ptr: i64
-    ) -> 0;
+    ) -> HALT_SENTINEL;
     hot_jit_check_constraint = hot_jit_check_constraint_body(
         src_ptr: i64, spec_ptr: i64, test: i64
     ) -> HALT_SENTINEL;
@@ -4671,14 +4671,18 @@ unsafe fn hot_jit_is_type_check_body(val_ptr: i64, type_path_ptr: i64) -> i64 {
     if vm_ptr.is_null() {
         return 0;
     }
-    let vm = unsafe { &*vm_ptr };
+    let vm = unsafe { &mut *vm_ptr };
     let val = unsafe { &*(val_ptr as *const Val) };
     let type_path_val = unsafe { &*(type_path_ptr as *const Val) };
     let expected_type = match type_path_val {
         Val::Str(s) => s.as_ref().to_string(),
         _ => return 0,
     };
-    i64::from(vm.value_matches_type_path(val, &expected_type))
+    // A type defined in terms of itself halts, as in the interpreter.
+    match vm.value_is_of_type(val, &expected_type) {
+        Ok(matches) => i64::from(matches),
+        Err(err) => vm_runtime_error_to_halt(vm, err),
+    }
 }
 
 /// JIT helper: get the type path string for an OwnedVal.
@@ -8969,7 +8973,11 @@ impl<'a> EmitCtx<'a> {
                         .call(self.helper_refs.is_type_check, &[val_owned, type_owned]);
                     let result = builder.inst_results(call)[0];
                     self.drop_owned_temps(builder, &[val_temp, type_temp]);
+                    let halt_block = emit_halt_check(builder, result);
                     self.define_register(builder, *dest, RawKind::Bool, result)?;
+                    self.jump_to_next(builder, ip)?;
+                    self.emit_halt_return(builder, halt_block);
+                    return Ok(EmitResult::Handled);
                 }
                 self.jump_to_next(builder, ip)?;
                 Ok(EmitResult::Handled)

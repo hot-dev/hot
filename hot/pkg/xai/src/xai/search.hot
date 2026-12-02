@@ -12,6 +12,7 @@ HttpError ::xai::api/HttpError
 is-ok-response ::hot::http/is-ok-response
 CreateResponseRequest ::xai::responses/CreateResponseRequest
 CreateResponseResponse ::xai::responses/CreateResponseResponse
+Tool ::xai::responses/Tool
 create ::xai::responses/create
 extract-response-text ::xai::responses/extract-response-text
 
@@ -22,6 +23,11 @@ extract-response-text ::xai::responses/extract-response-text
 // Search tool configuration
 SearchTool type {
     type: Str
+}
+
+// A search tool goes in a request's `tools` as the built-in tool it names.
+SearchTool -> Tool fn (tool: SearchTool): Tool {
+    Tool({type: tool.type})
 }
 
 // Search result from X (Twitter)

@@ -81,7 +81,8 @@ test-tagged-vec-checks-its-items
 meta ["test"] fn () {
     assert-eq("violation", constraint-kind(IntList({nums: dynamic(Tags(["a"]))})), "a Tags of Str at Vec<Int>")
     assert-eq("violation", constraint-kind(Holds.Many(dynamic(Tags(["a"])))), "and as a payload")
-    assert-eq(true, is-type(Labels({tags: Tags(["a"])}).tags, Tags), "a valid Tags passes and keeps its tag")
+    assert-eq(["a"], Labels({tags: Tags(["a"])}).tags, "a valid Tags passes as its base")
+    assert-eq(false, is-type(Labels({tags: Tags(["a"])}).tags, Tags), "without its tag")
 }
 
 Tree type "leaf" | Vec<Tree>
@@ -307,4 +308,213 @@ meta ["test"] fn () {
     assert-eq("violation", constraint-kind(merge(p, dynamic({name: 1}))), "merge of a wrong type")
     assert-eq(2, assoc(p, "age", 2.0).age, "an exact conversion")
     assert-eq(true, is-int(assoc(p, "age", dynamic(2.0)).age), "stores the converted value")
+}
+
+// --- Nominal specs ---------------------------------------------------------
+
+Draft type {
+    id: Int,
+    total: Int
+}
+
+Paid type {
+    id: Int,
+    total: Int,
+    receipt: Str
+}
+
+AnyOrder type Draft | Paid where not(is-null(%))
+WrapWhere type {
+    d: Draft where gt(%.id, 0)
+}
+
+Name type Str
+Short type Name where lt(length(%), 5)
+
+test-a-refinement-over-declared-types-checks-their-tags
+meta ["test"] fn () {
+    assert-eq(false, is-type(999, AnyOrder), "an Int is no order")
+    assert-eq(true, is-type(Draft({id: 1, total: 0}), AnyOrder), "a Draft is one")
+    assert-eq("violation", constraint-kind(WrapWhere({d: dynamic(Paid({id: 1, total: 0, receipt: "r"}))})), "a Paid at a refined Draft field")
+    assert(contains(err-value(WrapWhere({d: dynamic({id: 1})})).message, "missing"), "a map missing a Draft field")
+    assert-eq(true, is-type(WrapWhere({d: dynamic({id: 1, total: 0})}).d, Draft), "a map builds the Draft")
+    assert-eq("violation", constraint-kind(WrapWhere({d: dynamic({id: 0, total: 0})})), "and the refinement runs")
+    assert-eq(false, is-type(["a"], Short), "a refinement over a newtype keeps its base")
+    assert-eq("violation", constraint-kind(Short(dynamic([1]))), "at its constructor too")
+}
+
+Mood type open "calm" | "busy"
+MoodOrFlag type Mood | Bool
+takes-mood fn (m: Mood): Str { "ran" }
+
+test-an-open-literal-union-takes-values-of-its-type
+meta ["test"] fn () {
+    assert-eq("ok", constraint-kind(takes-mood(dynamic("sleepy"))), "an unlisted Str")
+    assert-eq("violation", constraint-kind(takes-mood(dynamic(5))), "an Int")
+    assert-eq(false, is-type(5, MoodOrFlag), "inside a union alias")
+    assert-eq(true, is-type("sleepy", MoodOrFlag), "where a Str still passes")
+}
+
+DraftHolder type {
+    d: Draft
+}
+
+Sent type {
+    id: Int,
+    total: Int
+}
+
+Sent -> Draft fn (s: Sent): Draft { Draft({id: s.id, total: s.total}) }
+
+Quote type {
+    id: Int
+}
+
+Draft type fn (q: Quote): Draft { Draft({id: q.id, total: 0}) }
+
+test-a-field-takes-another-record-only-through-an-arrow-or-constructor
+meta ["test"] fn () {
+    paid Paid({id: 1, total: 2, receipt: "r"})
+    r DraftHolder({d: dynamic(paid)})
+    assert-eq("constructor of `DraftHolder` at `d` expected Draft, got Paid", err-value(r).message, "another record")
+    assert-eq(true, is-type(DraftHolder({d: dynamic({id: 1, total: 2})}).d, Draft), "a plain map still builds")
+    assert-eq(true, is-type(DraftHolder({d: dynamic(Sent({id: 1, total: 2}))}).d, Draft), "an arrow converts")
+    assert-eq(0, DraftHolder({d: dynamic(Quote({id: 3}))}).d.total, "a constructor taking the type converts")
+}
+
+// --- Newtypes at built-in checks -------------------------------------------
+// A newtype passes where its base is declared as the value it holds: the
+// boundary unwraps it, at parameters, fields, payloads, returns and
+// bindings alike.
+
+MetersDec type Dec
+Code type Str
+Fruit type "apple" | "pear"
+DecField type {
+    d: Dec
+}
+
+IntField type {
+    n: Int
+}
+
+PosField type {
+    n: Pos
+}
+
+takes-pos fn (x: Pos): Any { x }
+takes-fruit fn (x: Fruit): Any { x }
+takes-int-or-auto fn (x: Int | "auto"): Any { x }
+takes-ints fn (...xs: Int): Any { xs }
+returns-pos fn (): Pos { dynamic(Meters(5)) }
+
+test-a-newtype-passes-as-its-base-everywhere
+meta ["test"] fn () {
+    assert-eq(5, takes-pos(dynamic(Meters(5))), "a refinement parameter")
+    assert-eq("apple", takes-fruit(dynamic(Code("apple"))), "a literal union")
+    assert-eq(5, takes-int-or-auto(dynamic(Meters(5))), "a union with a literal")
+    assert-eq([5], takes-ints(dynamic(Meters(5))), "a variadic parameter")
+    assert-eq(5, returns-pos(), "a return value")
+    assert-eq(5, PosField({n: dynamic(Meters(5))}).n, "a refined field")
+    assert-eq("violation", constraint-kind(takes-pos(dynamic(Meters(0)))), "the refinement runs on what it holds")
+    p: Pos dynamic(Meters(3))
+    assert-eq(3, p, "a binding")
+}
+
+test-a-newtype-converts-as-its-value-would
+meta ["test"] fn () {
+    assert(is-dec(DecField({d: dynamic(Meters(5))}).d), "an Int newtype at a Dec field")
+    assert(is-int(IntField({n: dynamic(MetersDec(5.0))}).n), "a whole Dec newtype at an Int field")
+    assert-eq("violation", constraint-kind(IntField({n: dynamic(MetersDec(5.5))})), "but not a fraction")
+}
+
+test-is-type-and-match-test-the-exact-kind
+meta ["test"] fn () {
+    assert-eq(false, is-type(dynamic(5.0), Pos), "a whole Dec is no Int refinement")
+    assert-eq("other", match dynamic(5.0) { Pos => { "pos" } _ => { "other" } }, "nor does it match one")
+    assert-eq(true, is-type(dynamic(5), Pos), "an Int is")
+    assert-eq(false, is-type(dynamic(Meters(5)), Int), "a newtype is its own type")
+}
+
+Payloads enum { Num(Int), Held(Any), Dist(Meters), Either(Meters | Str) }
+Anyish type Any
+
+test-a-variant-is-never-a-newtype-value
+meta ["test"] fn () {
+    assert-eq("violation", constraint-kind(Meters(dynamic(Choice.Num(5)))), "at a newtype constructor")
+    assert-eq("violation", constraint-kind(Payloads.Num(dynamic(Choice.Num(5)))), "at an Int payload")
+    assert-eq("violation", constraint-kind(Payloads.Dist(dynamic(Choice.Num(5)))), "at a newtype payload")
+    num match Payloads.Num(dynamic(Meters(3))) {
+        Payloads.Num (p) => { p }
+        _ => { null }
+    }
+
+    assert(is-int(num), "a newtype at an Int payload is its value")
+    held match Payloads.Held(dynamic(Choice.Num(5))) {
+        Payloads.Held (p) => { p }
+        _ => { null }
+    }
+
+    assert(is-type(held, Choice.Num), "an Any payload keeps the variant")
+    assert(is-type(Anyish(dynamic(Choice.Num(5))), Anyish), "a type over Any holds a variant")
+}
+
+test-an-any-payload-holds-an-err
+meta ["test"] fn () {
+    held match Payloads.Held(err("boom")) {
+        Payloads.Held (p) => { is-err(p) }
+        _ => { false }
+    }
+
+    assert(held, "the Err is the payload")
+}
+
+IntOrBox type {
+    v: Int | Box
+}
+
+test-a-union-field-converts-a-whole-dec-to-its-int-member
+meta ["test"] fn () {
+    made IntOrBox({v: dynamic(5.0)})
+    assert-eq(5, made.v)
+    assert(is-int(made.v), "an Int")
+    assert-eq("violation", constraint-kind(IntOrBox({v: dynamic(5.5)})), "not a fraction")
+}
+
+// --- Cleanup ---------------------------------------------------------------
+
+Score type {
+    a: Int
+}
+
+pos-map fn (m: Map<Str, Pos>): Any { m }
+
+test-a-map-check-reports-the-record-fields
+meta ["test"] fn () {
+    message err-value(pos-map(dynamic(Score({a: -1})))).message
+    assert(contains(message, "`a`"), message)
+    assert(not(contains(message, "$type")), message)
+}
+
+result-arms fn match (r: Pos): Str {
+    Result.Ok => { "ok arm" }
+    Result.Err => { "err arm" }
+}
+
+test-a-result-match-takes-an-err-at-a-refined-first-parameter
+meta ["test"] fn () {
+    assert-eq("err arm", result-arms(err("boom")), "the Err arm runs")
+    assert-eq("ok arm", result-arms(dynamic(3)), "and the Ok arm")
+}
+
+Id type Int | Str
+IntOrRecord type Int | Box
+
+// The JIT tests a type against built-in kinds inline; a declared type goes
+// to the full check, in every JIT mode.
+test-is-type-on-a-union-agrees-everywhere
+meta ["test"] fn () {
+    values [1, "a", 1.5, null, Meters(2), Box({n: 1}), Id(1)]
+    assert-eq([false, false, false, false, false, false, true], map(values, (v) { is-type(v, Id) }), "a type over Int | Str")
+    assert-eq([true, false, false, false, false, true, false], map(values, (v) { is-type(v, IntOrRecord) }), "a union with a record")
 }

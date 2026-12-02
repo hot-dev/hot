@@ -185,12 +185,16 @@ meta ["test"] fn () {
     assert-eq("ok", refusal(Callback({call: (x) { x }})))
 }
 
-test-a-tagged-value-over-the-kind-keeps-its-tag
+// A newtype at a field of its base type passes as its base: the field
+// holds the base value, as a parameter does.
+test-a-newtype-over-the-kind-is-unwrapped
 meta ["test"] fn () {
     made Count(dynamic({n: Meters(5)}))
-    assert(is-type(made.n, Meters), "as at a parameter")
+    assert-eq(5, made.n, "as at a parameter")
+    assert(is-int(made.n), "holding the base value")
     assert-eq("constructor of `Count` at `n` expected Int, got Inner", refusal(Count(dynamic({n: Inner({value: 1})}))))
     assert-eq("ok", refusal(Numbers({values: [Meters(1)]})), "inside a Vec too")
+    assert-eq([1], Numbers({values: [Meters(1)]}).values, "unwrapped there too")
     assert-eq("ok", refusal(Scores({scores: Inner({value: 1})})), "a record is a Map of its fields")
 }
 

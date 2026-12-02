@@ -953,59 +953,6 @@ pub fn extract_type_name(args: &[Val]) -> HotResult<Val> {
     }
 }
 
-/// Get the canonical type path for a value
-/// Maps primitive Val types to their ::hot::type paths
-fn get_value_type_path(value: &Val) -> Option<String> {
-    match value {
-        Val::Str(_) => Some("::hot::type/Str".to_string()),
-        Val::Int(_) => Some("::hot::type/Int".to_string()),
-        Val::Dec(_) => Some("::hot::type/Dec".to_string()),
-        Val::Bool(_) => Some("::hot::type/Bool".to_string()),
-        Val::Null => Some("::hot::type/Null".to_string()),
-        Val::Vec(_) => Some("::hot::type/Vec".to_string()),
-        Val::Byte(_) => Some("::hot::type/Byte".to_string()),
-        Val::Bytes(_) => Some("::hot::type/Bytes".to_string()),
-        Val::Map(map) => {
-            if let Some(type_str) = crate::val::tagged_type_name(map) {
-                Some(type_str.to_owned())
-            } else {
-                // Plain map
-                Some("::hot::type/Map".to_string())
-            }
-        }
-        Val::Box(boxed) => {
-            // Check for function ref, namespace ref, lambda, etc.
-            if boxed
-                .as_any()
-                .downcast_ref::<crate::lang::runtime::function_ref::FunctionRef>()
-                .is_some()
-            {
-                Some("::hot::type/Fn".to_string())
-            } else if boxed
-                .as_any()
-                .downcast_ref::<crate::lang::refs::NamespaceRef>()
-                .is_some()
-            {
-                Some("::hot::type/Namespace".to_string())
-            } else if boxed
-                .as_any()
-                .downcast_ref::<crate::lang::bytecode::LambdaInfo>()
-                .is_some()
-            {
-                Some("::hot::type/Fn".to_string())
-            } else if boxed
-                .as_any()
-                .downcast_ref::<crate::lang::hot::iter::IteratorBox>()
-                .is_some()
-            {
-                Some("::hot::iter/Iter".to_string())
-            } else {
-                None
-            }
-        }
-    }
-}
-
 /// Check if a value is of a given type.
 /// Handles primitives, custom types, enum variants, and type-level matching.
 ///
@@ -1070,43 +1017,12 @@ pub fn is_type(vm: &mut crate::lang::runtime::vm::VirtualMachine, args: &[Val]) 
         }
     };
 
-    // Get the canonical type path for the value
-    let value_type_path = get_value_type_path(&value);
-
-    // Special case: Any type always matches
-    if type_path == "::hot::type/Any" {
-        return HotResult::Ok(Val::Bool(true));
-    }
-
-    // A type with `where` constraints: check the value against them. A
-    // refinement's values are plain base values, so the tag can't decide.
-    match vm.satisfies_constrained_type(&value, &type_path) {
-        Ok(Some(satisfied)) => return HotResult::Ok(Val::Bool(satisfied)),
-        Ok(None) => {}
+    // The type itself, a variant of the enum named, a member of a union
+    // named, a value satisfying a refinement, or a record for `Map` (see
+    // `value_is_of_type`).
+    let matches = match vm.value_is_of_type(&value, &type_path) {
+        Ok(matches) => matches,
         Err(e) => return HotResult::Err(Val::from(e.to_string())),
-    }
-
-    // A record is a Map, and a variant or newtype isn't, though each is
-    // represented as one.
-    if type_path == "::hot::type/Map" {
-        return HotResult::Ok(Val::Bool(vm.is_structural_map(&value)));
-    }
-
-    // Compare paths - support both exact and type-level matching
-    let matches = match value_type_path {
-        Some(vtp) => {
-            if type_path == vtp {
-                // Exact match (e.g., Result.Ok matches Result.Ok)
-                true
-            } else if vtp.starts_with(&format!("{}.", type_path)) {
-                // Type-level match: type_path is "Result", vtp is "Result.Ok"
-                // This allows is-type(result_ok_value, Result) to return true
-                true
-            } else {
-                false
-            }
-        }
-        None => false,
     };
 
     HotResult::Ok(Val::Bool(matches))
