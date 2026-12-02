@@ -683,7 +683,7 @@ failures filter(results, is-err)
 Piped value becomes **first** argument:
 ```hot
 result 5 |> add(2) |> mul(3)  // add(5,2)=7, mul(7,3)=21
-data |> map((x) { mul(x, 2) }) |> filter((x) { gt(x, 5) })
+items |> map((x) { mul(x, 2) }) |> filter((x) { gt(x, 5) })
 ```
 
 ### Placeholder Lambdas (`%`)

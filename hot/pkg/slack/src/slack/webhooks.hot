@@ -5,6 +5,8 @@
 ::hmac ::hot::hmac
 ::time ::hot::time
 
+HttpRequest ::hot::http/HttpRequest
+
 // ============================================================================
 // Slack Webhook Signature Verification
 // ============================================================================
