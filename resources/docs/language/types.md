@@ -719,10 +719,12 @@ port-label(body.port)  // Err: parameter `port` of `::app/port-label` expected I
   the same at any size. Use a `where` constraint to check the contents.
 - A value of a declared type over a built-in one, such as `Meters(80)` from
   `Meters type Int`, passes `x: Int` as the value it holds: the parameter
-  receives `80`. The same goes wherever a built-in type is declared: a
-  refinement or literal union over it, a variadic parameter, a return value, a
-  binding, a field and a variant's payload. An enum variant doesn't pass a
-  built-in type, even one carrying an `Int`.
+  receives `80`. The same goes for a refinement or literal union over a
+  built-in type, a variadic parameter, a field and a variant's payload. A
+  return value or binding is checked, and so unwrapped, only when its type is
+  a refinement or literal union (`: Pos`); one declared `: Int` isn't checked
+  when the program runs, so `Meters(80)` stays a `Meters` there. An enum
+  variant doesn't pass a built-in type, even one carrying an `Int`.
 - A record passes `x: Map`. An enum variant, or a value of a type declared over
   a built-in one other than `Map`, doesn't.
 - User types, `Any`, `Fn` and `lazy` parameters aren't checked, and neither is the

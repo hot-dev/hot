@@ -87,8 +87,10 @@ Server(body)   // Err: constructor of `Server` at `port` expected Int, got Str
   field, a whole `Dec` becomes `Int` at an `Int` field, null fails unless the
   type has `?`, and a value of a type over a built-in one (`Port(80)` from
   `Port type Int`) is stored as the value it holds, `80`. This newtype rule
-  holds wherever a built-in type is declared: params, refinements, literal
-  unions, variadics, returns, bindings, fields and payloads.
+  holds for params, refinements, literal unions, variadics, fields and
+  payloads. Returns and bindings unwrap only when their type is checked at
+  run time (a refinement or literal union such as `: Pos`); a plain `: Int`
+  return or binding keeps `Port(80)` as it is.
 - Unlike a parameter, `Vec<T>` and `Map<K, V>` check their contents. The
   error names the item: `values[1]`.
 - A record or enum field takes a value of that type, a Map to build it from,

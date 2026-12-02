@@ -158,22 +158,32 @@ pub(crate) fn as_fields(val: &Val) -> &Val {
     typed_fields(val).unwrap_or(val)
 }
 
-/// How the collection fast paths see a value: [`as_fields`], and for a
-/// tagged value holding a `Vec`, `Str` or `Bytes` (a newtype such as
-/// `Tags type Vec`), the collection it holds, as the parameter check of the
-/// full call reads it. `length(Tags([1, 2]))` counts the two items, not the
-/// wrapper's keys.
-pub(crate) fn as_collection(val: &Val) -> &Val {
-    let fields = as_fields(val);
-    if let Val::Map(map) = fields
-        && !val.is_err()
-        && is_tagged_wrapper(map)
-        && let Some(held @ (Val::Vec(_) | Val::Str(_) | Val::Bytes(_))) =
-            map.get(tagged_payload_key())
-    {
-        return held;
+/// How the collection fast paths (`length`, `get`, `is-empty`) see a value,
+/// as the parameter check of the full call reads it: an untagged value is
+/// itself, a record is its fields, and a value of a type over a built-in
+/// one (`Tags type Vec`, `Box type Any`, through any number of such types)
+/// is what it holds, so `length(Tags([1, 2]))` counts the two items, not
+/// the wrapper's keys. `None` for what no collection function takes as a
+/// collection: an enum variant, an `Err`, a function alias, or a type over
+/// a scalar (`Meters(5)`); the full call answers for those.
+pub(crate) fn as_collection(val: &Val) -> Option<&Val> {
+    let Val::Map(map) = val else {
+        return Some(val);
+    };
+    let Some(type_name) = tagged_type_name(map) else {
+        return Some(val);
+    };
+    if !is_tagged_wrapper(map) {
+        return (type_name != "::hot::type/FunctionAlias").then_some(val);
     }
-    fields
+    if names_variant(type_name) {
+        return None;
+    }
+    match map.get(tagged_payload_key())? {
+        held @ Val::Map(_) => as_collection(held),
+        held @ (Val::Vec(_) | Val::Str(_) | Val::Bytes(_)) => Some(held),
+        _ => None,
+    }
 }
 
 /// Where the collection writes of this thread landed, for the tests that

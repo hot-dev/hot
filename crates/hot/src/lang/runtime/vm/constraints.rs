@@ -185,8 +185,28 @@ fn reaches_type(
 
 fn get<'a>(map: &'a Val, key: &str) -> Option<&'a Val> {
     match map {
-        Val::Map(entries) => entries.get(&Val::from(key)),
+        Val::Map(entries) => entries.get(&StrKey(key)),
         _ => None,
+    }
+}
+
+/// A `Str` key looked up without building a `Val` for it: it hashes and
+/// compares as `Val::Str` of the same text does. Spec nodes and tagged
+/// values are read by key on every check, so the lookup allocates nothing.
+struct StrKey<'a>(&'a str);
+
+impl std::hash::Hash for StrKey<'_> {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        static STR: std::sync::OnceLock<std::mem::Discriminant<Val>> = std::sync::OnceLock::new();
+        STR.get_or_init(|| std::mem::discriminant(&Val::from("")))
+            .hash(state);
+        self.0.hash(state);
+    }
+}
+
+impl indexmap::Equivalent<Val> for StrKey<'_> {
+    fn equivalent(&self, key: &Val) -> bool {
+        matches!(key, Val::Str(text) if &**text == self.0)
     }
 }
 
@@ -528,6 +548,10 @@ impl VirtualMachine {
     /// one whose tag no type here declares, unless that tag names a variant.
     /// An enum variant, an `Err`, a newtype over anything else and a function
     /// alias are no Maps, though each is represented as one.
+    ///
+    /// Only Hot's tagged wrapper (see `val::is_tagged_wrapper`) is read as
+    /// a tag: a map of data that happens to hold a `$type` key, such as
+    /// parsed JSON, is a plain Map.
     pub(crate) fn is_structural_map(&self, value: &Val) -> bool {
         let Val::Map(map) = value else {
             return false;
@@ -535,12 +559,34 @@ impl VirtualMachine {
         let Some(name) = crate::val::tagged_type_name(map) else {
             return true;
         };
-        match self.program.tag_class(name) {
-            TagClass::Record => true,
-            TagClass::Newtype | TagClass::Unknown => {
-                matches!(map.get(&Val::from("$val")), Some(Val::Map(_)))
+        // A record is a Map however it is written; the class is read first
+        // so a record needs no look at the wrapper's keys.
+        let class = self.program.tag_class(name);
+        if class == TagClass::Record {
+            return true;
+        }
+        if !crate::val::is_tagged_wrapper(map) {
+            return name != "::hot::type/FunctionAlias";
+        }
+        match class {
+            // A type over `Map` or `Any` is a Map when what it holds is
+            // one: `Box(E.U)` and `Box(Meters(5))` aren't.
+            TagClass::Newtype | TagClass::Unknown => match map.get(&StrKey("$val")) {
+                Some(held @ Val::Map(_)) => self.is_structural_map(held),
+                _ => false,
+            },
+            TagClass::Record | TagClass::Variant | TagClass::Other => false,
+        }
+    }
+
+    /// The name a value is tagged with, when it is Hot's tagged wrapper
+    /// rather than data that holds a `$type` key.
+    fn wrapper_type_name(value: &Val) -> Option<&str> {
+        match value {
+            Val::Map(map) if crate::val::is_tagged_wrapper(map) => {
+                crate::val::tagged_type_name(map)
             }
-            TagClass::Variant | TagClass::Other => false,
+            _ => None,
         }
     }
 
@@ -554,8 +600,10 @@ impl VirtualMachine {
         };
         let name = crate::val::tagged_type_name(map)?;
         match self.program.tag_class(name) {
-            TagClass::Newtype | TagClass::Unknown => map.get(&Val::from("$val")),
-            TagClass::Record | TagClass::Variant | TagClass::Other => None,
+            TagClass::Newtype | TagClass::Unknown if crate::val::is_tagged_wrapper(map) => {
+                map.get(&StrKey("$val"))
+            }
+            _ => None,
         }
     }
 
@@ -567,26 +615,32 @@ impl VirtualMachine {
         };
         let name = crate::val::tagged_type_name(map)?;
         match self.program.tag_class(name) {
-            TagClass::Newtype => map.get(&Val::from("$val")),
+            TagClass::Newtype if crate::val::is_tagged_wrapper(map) => map.get(&StrKey("$val")),
             _ => None,
         }
     }
 
     /// The value a check of a built-in type reads: what a newtype holds, so
     /// `Meters(5)` is the `Int` 5 at `x: Int`, in a refinement of `Int` and
-    /// in a `Vec<Int>`. A test (`is-type`, a `match` arm) reads the value as
-    /// it is.
+    /// in a `Vec<Int>`, through any number of such types (`Box(Meters(5))`
+    /// from `Box type Any`). A test (`is-type`, a `match` arm) reads the
+    /// value as it is.
     fn read_through(&self, value: &Val) -> Option<Val> {
         if self.exact_check {
             return None;
         }
-        self.newtype_value(value).cloned()
+        let mut held = self.newtype_value(value)?;
+        while let Some(inner) = self.newtype_value(held) {
+            held = inner;
+        }
+        Some(held.clone())
     }
 
     /// Whether `value` is tagged with a type no declaration here names.
     fn has_unknown_tag(&self, value: &Val) -> bool {
-        matches!(value, Val::Map(map) if crate::val::tagged_type_name(map)
-            .is_some_and(|name| self.program.tag_class(name) == TagClass::Unknown))
+        matches!(value, Val::Map(map) if crate::val::tagged_type_name(map).is_some_and(|name| {
+            self.program.tag_class(name) == TagClass::Unknown && crate::val::is_tagged_wrapper(map)
+        }))
     }
 
     /// Whether `value` is a function: a function or lambda value, a function
@@ -598,7 +652,7 @@ impl VirtualMachine {
             Val::Str(name) => self.resolve_function_name(name).is_some(),
             Val::Map(map) => {
                 crate::val::tagged_type_name(map) == Some("::hot::type/FunctionAlias")
-                    && match map.get(&Val::from("$target")) {
+                    && match map.get(&StrKey("$target")) {
                         Some(Val::Str(target)) => self.resolve_function_name(target).is_some(),
                         _ => false,
                     }
@@ -658,26 +712,44 @@ impl VirtualMachine {
             return Ok(value == &literal);
         }
         let written = expected.split('<').next().unwrap_or(expected).trim();
-        let path = match written {
+        let path: std::borrow::Cow<str> = match written {
             "Str" | "Int" | "Dec" | "Bool" | "Null" | "Vec" | "Map" | "Bytes" | "Byte" | "Fn"
-            | "Any" | "Namespace" | "Var" => format!("::hot::type/{written}"),
-            _ => written.to_string(),
+            | "Any" | "Namespace" | "Var" => format!("::hot::type/{written}").into(),
+            _ => written.into(),
         };
-        match path.as_str() {
+        let path = path.as_ref();
+        match path {
             "::hot::type/Any" => return Ok(true),
             "::hot::type/Fn" => {
-                return Ok(self.value_matches_type_path(value, &path) || is_function_alias(value));
+                return Ok(self.value_matches_type_path(value, path) || is_function_alias(value));
             }
             _ => {}
         }
-        if let Some(satisfied) = self.satisfies_constrained_type(value, &path)? {
+        // The common answers, read without building a check: a value
+        // tagged with the type itself, which its constructor checked, and
+        // an untagged value, which is no record, variant or plain newtype.
+        if Self::wrapper_type_name(value) == Some(path) {
+            return Ok(true);
+        }
+        if !matches!(value, Val::Map(_) | Val::Box(_))
+            && let Some(meta) = self.program.type_meta.get(path)
+        {
+            let nominal = match &meta.kind {
+                TypeKind::Struct { .. } | TypeKind::Enum { .. } | TypeKind::Variant { .. } => true,
+                TypeKind::Newtype { .. } => !meta.refined,
+                _ => false,
+            };
+            if nominal && !self.constraint_specs().specs.contains_key(path) {
+                return Ok(false);
+            }
+        }
+        if let Some(satisfied) = self.satisfies_constrained_type(value, path)? {
             return Ok(satisfied);
         }
-        let kind = self
-            .program
-            .type_meta
-            .get(&path)
-            .map(|meta| meta.kind.clone());
+        let kind = match self.program.type_meta.get(path).map(|meta| &meta.kind) {
+            Some(kind @ (TypeKind::Union { .. } | TypeKind::Alias { .. })) => Some(kind.clone()),
+            _ => None,
+        };
         match kind {
             Some(TypeKind::Union { members }) => {
                 for member in &members {
@@ -686,11 +758,11 @@ impl VirtualMachine {
                     }
                 }
                 // What a union's constructor tagged with its own name.
-                Ok(self.value_matches_type_path(value, &path))
+                Ok(self.value_matches_type_path(value, path))
             }
-            Some(TypeKind::Alias { target }) => Ok(self.value_matches_type_path(value, &path)
+            Some(TypeKind::Alias { target }) => Ok(self.value_matches_type_path(value, path)
                 || self.value_is_of_type_at(value, &target, depth + 1)?),
-            _ => Ok(self.value_matches_type_path(value, &path) || self.tag_aliases(value, &path)),
+            _ => Ok(self.value_matches_type_path(value, path) || self.tag_aliases(value, path)),
         }
     }
 
@@ -834,6 +906,29 @@ impl VirtualMachine {
         }
     }
 
+    /// Whether a field's value fits its `$checks` entry as it is: a plain
+    /// value of the kinds it takes, or a value tagged with the very type
+    /// the field declares, which its constructor checked.
+    fn field_fits_as_is(value: &Val, check: &Val) -> bool {
+        let Val::Vec(check) = check else {
+            return true;
+        };
+        let [
+            Val::Int(kinds),
+            Val::Int(item_kinds),
+            Val::Int(key_kinds),
+            spec,
+        ] = check.as_slice()
+        else {
+            return true;
+        };
+        if passes_as_is(value, *kinds as u32, *item_kinds as u32, *key_kinds as u32) {
+            return true;
+        }
+        get_str(spec, "kind") == Some("nominal")
+            && Self::wrapper_type_name(value).is_some_and(|tag| get_str(spec, "type") == Some(tag))
+    }
+
     /// Check the fields an update wrote (`keys`) of a record against their
     /// declared types, as its constructor does. The result is the record
     /// with the values exactly converted where they had to be, or the
@@ -842,27 +937,47 @@ impl VirtualMachine {
         if keys.is_empty() {
             return Ok(value);
         }
-        let Val::Map(entries) = &value else {
+        self.check_written_fields(value, keys.iter())
+    }
+
+    /// [`Self::check_updated_fields`] for the keys an iterator gives.
+    fn check_written_fields<'k>(
+        &mut self,
+        value: Val,
+        keys: impl Iterator<Item = &'k Val>,
+    ) -> VmResult<Val> {
+        let checks = match &value {
+            Val::Map(entries) => match crate::val::tagged_type_name(entries) {
+                Some(type_name) => self.record_field_checks(type_name),
+                None => None,
+            },
+            _ => None,
+        };
+        let Some(Val::Map(checks)) = checks else {
             return Ok(value);
         };
-        let Some(type_name) = crate::val::tagged_type_name(entries).map(str::to_string) else {
-            return Ok(value);
-        };
-        let Some(Val::Map(checks)) = self.record_field_checks(&type_name) else {
-            return Ok(value);
-        };
-        let boundary = Boundary::of_type("update", &type_name);
         let mut current = value;
         for key in keys {
             let Some(check) = checks.get(key) else {
                 continue;
             };
             let Some(field_value) = (match crate::val::as_fields(&current) {
-                Val::Map(fields) => fields.get(key).cloned(),
+                Val::Map(fields) => fields.get(key),
                 _ => None,
             }) else {
                 continue;
             };
+            // Most writes fit as they are: the check, its path and its
+            // boundary are built only for one that doesn't.
+            if Self::field_fits_as_is(field_value, check) {
+                continue;
+            }
+            let field_value = field_value.clone();
+            let type_name = match &current {
+                Val::Map(entries) => crate::val::tagged_type_name(entries).unwrap_or_default(),
+                _ => "",
+            };
+            let boundary = Boundary::of_type("update", type_name);
             match self.check_constructed(&field_value, check, vec![key.clone()], &boundary)? {
                 Ok(checked) => {
                     if checked != field_value {
@@ -975,7 +1090,7 @@ impl VirtualMachine {
         if !type_name.starts_with("::hot::type/ConstraintError.") {
             return None;
         }
-        let payload = tagged.get(&Val::from("$val"))?;
+        let payload = tagged.get(&StrKey("$val"))?;
         if get_str(payload, "boundary") != Some("constructor") {
             return None;
         }
@@ -1050,9 +1165,29 @@ impl VirtualMachine {
     /// from its tag: a refinement, a literal union, or an alias composed of
     /// them.
     pub(crate) fn is_tested_type(&mut self, qualified: &str) -> bool {
-        self.named_constraint_spec(qualified).is_some_and(|spec| {
+        self.spec_through_aliases(qualified).is_some_and(|spec| {
             !matches!(get_str(&spec, "kind"), Some("struct" | "enum" | "variant"))
         })
+    }
+
+    /// The spec of a constrained named type, through the aliases that only
+    /// name another one (`RecAlias type Rec`), so an alias of a record or
+    /// enum is read by its tag as the type it names is.
+    fn spec_through_aliases(&mut self, qualified: &str) -> Option<Val> {
+        let mut spec = self.named_constraint_spec(qualified)?;
+        for _ in 0..32 {
+            if get_str(&spec, "kind") != Some("named") {
+                break;
+            }
+            let Some(next) = get_str(&spec, "type")
+                .map(str::to_string)
+                .and_then(|name| self.named_constraint_spec(&name))
+            else {
+                break;
+            };
+            spec = next;
+        }
+        Some(spec)
     }
 
     /// Whether `value`, as a call passes it to a parameter, satisfies the
@@ -1065,7 +1200,7 @@ impl VirtualMachine {
     ) -> VmResult<bool> {
         let value = match value {
             Val::Map(map) if crate::val::tagged_type_name(map) == Some("::hot::type/Result.Ok") => {
-                map.get(&Val::from("$val")).cloned().unwrap_or(Val::Null)
+                map.get(&StrKey("$val")).cloned().unwrap_or(Val::Null)
             }
             other => other.clone(),
         };
@@ -1133,19 +1268,17 @@ impl VirtualMachine {
                 self.check_updated_record(value, keys)
             }
             // A merge can change typed values anywhere under the keys it
-            // writes, not only the outermost one.
+            // writes, not only the outermost one. Those inside are checked
+            // first, so the outer `where` sees what they became.
             "::hot::coll/merge" => {
-                let checked = self.check_updated_record(value, keys)?;
-                if checked.is_err() || self.program.constraint_types.is_empty() {
-                    return Ok(checked);
-                }
+                let mut merged = value;
                 for patch in args.iter().skip(1) {
-                    let result = self.check_merged_values(&checked, patch)?;
-                    if result.is_err() {
-                        return Ok(result);
+                    merged = self.check_merged_within(merged, patch)?;
+                    if merged.is_err() {
+                        return Ok(merged);
                     }
                 }
-                Ok(checked)
+                self.check_updated_record(merged, keys)
             }
             // A deep update can change a typed value at any level of its
             // path, not only the outermost one.
@@ -1162,39 +1295,53 @@ impl VirtualMachine {
         }
     }
 
-    /// Check the typed values of `merged` that a merge of `patch` wrote
-    /// into, following `patch`'s own keys down, so the cost is that of the
-    /// patch rather than of the whole value. The result is the first
-    /// `ConstraintError`, or `Null` when all of them pass.
-    fn check_merged_values(&mut self, merged: &Val, patch: &Val) -> VmResult<Val> {
+    /// Check the typed values under `merged` that a deep merge of `patch`
+    /// merged into, following `patch`'s Map entries down (the cost is that
+    /// of the patch, not of the whole value): each one's written fields
+    /// against their declared types, then its `where`. An entry the patch
+    /// replaced is its parent's field, which the parent checks. The result
+    /// is `merged` with the values converted where they had to be, or the
+    /// first `ConstraintError`.
+    fn check_merged_within(&mut self, merged: Val, patch: &Val) -> VmResult<Val> {
         let Val::Map(entries) = crate::val::as_fields(patch) else {
-            return Ok(Val::Null);
+            return Ok(merged);
         };
+        let mut current = merged;
         for (key, patch_value) in entries.iter() {
-            let Some(written) = path_step(merged, key) else {
+            if !matches!(patch_value, Val::Map(_)) {
+                continue;
+            }
+            let Some(written) = path_step(&current, key) else {
                 continue;
             };
-            if let Val::Map(written_entries) = &written
-                && crate::val::tagged_type_name(written_entries).is_some()
-            {
-                let checked = self.check_typed_value(written.clone(), "update")?;
+            let mut checked = self.check_merged_within(written.clone(), patch_value)?;
+            if checked.is_err() {
+                return Ok(checked);
+            }
+            if Self::wrapper_type_name(&checked).is_some() {
+                if let Val::Map(fields) = crate::val::as_fields(patch_value) {
+                    checked = self.check_written_fields(checked, fields.keys())?;
+                    if checked.is_err() {
+                        return Ok(checked);
+                    }
+                }
+                checked = self.check_typed_value(checked, "update")?;
                 if checked.is_err() {
                     return Ok(checked);
                 }
             }
-            if matches!(patch_value, Val::Map(_)) {
-                let result = self.check_merged_values(&written, patch_value)?;
-                if result.is_err() {
-                    return Ok(result);
-                }
+            if !unchanged(&checked, &written) {
+                current = with_step(&current, key, checked);
             }
         }
-        Ok(Val::Null)
+        Ok(current)
     }
 
-    /// Check the typed values a deep update passed through, from the result
-    /// down along `path`; the result is the first `ConstraintError`, or
-    /// `value` when all of them pass.
+    /// Check the typed values a deep update passed through, innermost
+    /// first: each one's field the path wrote next against its declared
+    /// type, then its `where`. The result is `value` with the values
+    /// converted where they had to be (`5.0` at an `Int` field is `5`), or
+    /// the first `ConstraintError`.
     fn check_typed_values_on_path(
         &mut self,
         value: Val,
@@ -1204,80 +1351,109 @@ impl VirtualMachine {
         if self.program.constraint_types.is_empty() && self.program.type_meta.is_empty() {
             return Ok(value);
         }
-        let mut current = value.clone();
-        for (depth, key) in std::iter::once(None)
-            .chain(path.iter().map(Some))
-            .enumerate()
-        {
-            if let Some(key) = key {
-                let Some(next) = path_step(&current, key) else {
-                    break;
-                };
-                current = next;
-            }
-            if let Val::Map(entries) = &current
-                && crate::val::tagged_type_name(entries).is_some()
-            {
-                // The field the path writes next is checked against its
-                // declared type.
-                let written: Vec<Val> = path.get(depth).cloned().into_iter().collect();
-                let checked = self.check_updated_fields(current.clone(), &written)?;
-                if checked.is_err() {
-                    return Ok(checked);
-                }
-                let checked = self.check_typed_value(current.clone(), boundary)?;
-                if checked.is_err() {
-                    return Ok(checked);
-                }
-            }
-        }
-        Ok(value)
+        self.check_on_path(value, path, boundary)
     }
 
-    /// Check every typed value inside `value`, outermost first; the result is
-    /// the first `ConstraintError`, or `value` when all of them pass.
+    fn check_on_path(&mut self, value: Val, path: &[Val], boundary: &str) -> VmResult<Val> {
+        let mut current = value;
+        if let Some((key, rest)) = path.split_first()
+            && let Some(next) = path_step(&current, key)
+        {
+            let checked = self.check_on_path(next.clone(), rest, boundary)?;
+            if checked.is_err() {
+                return Ok(checked);
+            }
+            if !unchanged(&checked, &next) {
+                current = with_step(&current, key, checked);
+            }
+        }
+        if Self::wrapper_type_name(&current).is_some() {
+            // The field the path writes next is checked against its
+            // declared type.
+            let written: Vec<Val> = path.first().cloned().into_iter().collect();
+            current = self.check_updated_fields(current, &written)?;
+            if current.is_err() {
+                return Ok(current);
+            }
+            current = self.check_typed_value(current, boundary)?;
+        }
+        Ok(current)
+    }
+
+    /// Check every typed value inside `value`, innermost first: its fields
+    /// against their declared types, then its `where`, as an update that
+    /// may have written any of them. The result is `value` with the values
+    /// converted where they had to be, or the first `ConstraintError`.
     fn check_typed_values_within(&mut self, value: Val, boundary: &str) -> VmResult<Val> {
-        if self.program.constraint_types.is_empty() {
+        if self.program.constraint_types.is_empty() && self.program.type_meta.is_empty()
+            || !holds_tagged_value(&value, 0)
+        {
             return Ok(value);
         }
-        let mut failure = None;
-        self.find_typed_value_failure(&value, boundary, &mut failure)?;
-        Ok(failure.unwrap_or(value))
+        self.check_within(value, boundary)
     }
 
-    fn find_typed_value_failure(
-        &mut self,
-        value: &Val,
-        boundary: &str,
-        failure: &mut Option<Val>,
-    ) -> VmResult<()> {
-        match value {
+    fn check_within(&mut self, value: Val, boundary: &str) -> VmResult<Val> {
+        // A value nested deeper than the stack allows is left as it is.
+        if crate::lang::runtime::limits::vm_stack_exhausted() || value.is_err() {
+            return Ok(value);
+        }
+        let mut current = value;
+        // What the walk reads, held apart from `current`, which takes what
+        // the checks converted.
+        let snapshot = current.clone();
+        let held = match &snapshot {
+            Val::Map(map) if crate::val::is_tagged_wrapper(map) => {
+                map.get(&StrKey("$val")).unwrap_or(&Val::Null)
+            }
+            other => other,
+        };
+        match held {
             Val::Map(entries) => {
-                if crate::val::tagged_type_name(entries).is_some() {
-                    let checked = self.check_typed_value(value.clone(), boundary)?;
-                    if checked.is_err() {
-                        *failure = Some(checked);
-                        return Ok(());
+                for (key, child) in entries.iter() {
+                    if !matches!(child, Val::Map(_) | Val::Vec(_)) {
+                        continue;
                     }
-                }
-                for nested in entries.values() {
-                    self.find_typed_value_failure(nested, boundary, failure)?;
-                    if failure.is_some() {
-                        break;
+                    let checked = self.check_within(child.clone(), boundary)?;
+                    if checked.is_err() {
+                        return Ok(checked);
+                    }
+                    if !unchanged(&checked, child) {
+                        current = with_step(&current, key, checked);
                     }
                 }
             }
             Val::Vec(items) => {
-                for nested in items.iter() {
-                    self.find_typed_value_failure(nested, boundary, failure)?;
-                    if failure.is_some() {
-                        break;
+                for (index, child) in items.iter().enumerate() {
+                    if !matches!(child, Val::Map(_) | Val::Vec(_)) {
+                        continue;
+                    }
+                    let checked = self.check_within(child.clone(), boundary)?;
+                    if checked.is_err() {
+                        return Ok(checked);
+                    }
+                    if !unchanged(&checked, child) {
+                        current = with_step(&current, &Val::Int(index as i64), checked);
                     }
                 }
             }
             _ => {}
         }
-        Ok(())
+        if Self::wrapper_type_name(&current).is_some() {
+            let keys: Vec<Val> = match &current {
+                Val::Map(map) => match map.get(&StrKey("$val")) {
+                    Some(Val::Map(fields)) => fields.keys().cloned().collect(),
+                    _ => Vec::new(),
+                },
+                _ => Vec::new(),
+            };
+            current = self.check_updated_fields(current, &keys)?;
+            if current.is_err() {
+                return Ok(current);
+            }
+            current = self.check_typed_value(current, boundary)?;
+        }
+        Ok(current)
     }
 
     /// Check a variant built without its constructor (a unit variant read
@@ -1310,12 +1486,13 @@ impl VirtualMachine {
         let Val::Map(entries) = &value else {
             return Ok(value);
         };
-        let Some(type_name) = crate::val::tagged_type_name(entries).map(str::to_string) else {
+        let Some(type_name) = crate::val::tagged_type_name(entries) else {
             return Ok(value);
         };
-        if self.named_constraint_spec(&type_name).is_none() {
+        if !self.constraint_specs().specs.contains_key(type_name) {
             return Ok(value);
         }
+        let type_name = type_name.to_string();
         let spec = Val::map_from_iter([
             (
                 Val::from("type"),
@@ -1340,7 +1517,7 @@ impl VirtualMachine {
     ) -> VmResult<Option<bool>> {
         // Structs and enums keep their nominal tags, which construction and
         // updates already checked; only refinements need the predicate.
-        match self.named_constraint_spec(qualified) {
+        match self.spec_through_aliases(qualified) {
             None => return Ok(None),
             Some(spec) if matches!(get_str(&spec, "kind"), Some("struct" | "enum" | "variant")) => {
                 return Ok(None);
@@ -1396,7 +1573,7 @@ impl VirtualMachine {
             "base" => {
                 let expected = get_str(node, "type").unwrap_or("Any");
                 // An Err is no field's value, though it is a `Map`.
-                if is_tagged_node(node) && value.is_err() {
+                if value.is_err() && is_tagged_node(node) {
                     return Ok(Err(self.base_mismatch(expected, &value, path)));
                 }
                 let held = self.read_through(&value);
@@ -1417,7 +1594,7 @@ impl VirtualMachine {
                         .check_base(held, expected, path)
                         .map_err(|_| self.base_mismatch(expected, &value, path)));
                 }
-                if is_tagged_node(node) && self.has_unknown_tag(&value) {
+                if self.has_unknown_tag(&value) && is_tagged_node(node) {
                     return Ok(self.check_tagged_base(value, expected, path));
                 }
                 Ok(self.check_base(value, expected, path))
@@ -1499,8 +1676,8 @@ impl VirtualMachine {
                     return self.check_value(held, node, path);
                 }
                 // A tag no type here declares is read by its shape, and kept.
-                if is_tagged_node(node)
-                    && self.has_unknown_tag(&value)
+                if self.has_unknown_tag(&value)
+                    && is_tagged_node(node)
                     && let Some(inner @ Val::Vec(_)) = self.newtype_inner(&value)
                 {
                     let inner = inner.clone();
@@ -1533,16 +1710,22 @@ impl VirtualMachine {
                 if let Some(held @ Val::Map(_)) = self.read_through(&value) {
                     return self.check_value(held, node, path);
                 }
-                if let Val::Map(map) = &value
-                    && crate::val::tagged_type_name(map).is_some()
-                {
+                if Self::wrapper_type_name(&value).is_some() {
                     if !self.is_structural_map(&value) || self.newtype_value(&value).is_some() {
                         return Ok(Err(self.base_mismatch("Map", &value, path)));
                     }
-                    let inner = crate::val::as_fields(&value).clone();
-                    return Ok(self
-                        .check_value(inner, node, path)?
-                        .map(|checked| with_payload(&value, checked)));
+                    // A record, or a Map under a tag no type here declares:
+                    // its entries are checked, and it keeps its tag.
+                    let inner = match &value {
+                        Val::Map(map) => map.get(&StrKey("$val")).cloned(),
+                        _ => None,
+                    };
+                    if let Some(inner @ Val::Map(_)) = inner {
+                        return Ok(self
+                            .check_value(inner, node, path)?
+                            .map(|checked| with_payload(&value, checked)));
+                    }
+                    return Ok(Err(self.base_mismatch("Map", &value, path)));
                 }
                 let Val::Map(entries) = value else {
                     return Ok(Err(self.base_mismatch("Map", &value, path)));
@@ -1578,6 +1761,12 @@ impl VirtualMachine {
             "struct" => self.check_struct(value, node, path),
             "variant" => self.check_variant(value, node, path, true),
             "enum" => {
+                // A value of another type is none of this enum's.
+                if let Some(enum_name) = get_str(node, "type").map(str::to_string)
+                    && !self.value_is_of_type(&value, &enum_name)?
+                {
+                    return self.check_nominal(value, node, path);
+                }
                 // A variant with a constrained payload checks it first.
                 let variant_spec = match &value {
                     Val::Map(entries) => crate::val::tagged_type_name(entries)
@@ -1781,6 +1970,20 @@ impl VirtualMachine {
                 path,
             )));
         }
+        // A record of another type, a variant or a newtype is no record
+        // of this one; record data a parameter builds one from is, though a
+        // test (`is-type`) wants the record itself.
+        let fits = match Self::wrapper_type_name(&value) {
+            Some(_) => self.value_is_of_type(&value, &type_name)?,
+            None => !self.exact_check,
+        };
+        if !fits {
+            return Ok(Err(self.base_mismatch(
+                short_name(&type_name),
+                &value,
+                path,
+            )));
+        }
         let mut current = value;
         if let Some(Val::Map(field_specs)) = get(node, "fields").cloned() {
             for (field, field_spec) in field_specs.iter() {
@@ -1824,7 +2027,7 @@ impl VirtualMachine {
             .filter(|spec| !matches!(spec, Val::Null))
             .cloned();
         let payload = match &current {
-            Val::Map(entries) => entries.get(&Val::from("$val")).cloned(),
+            Val::Map(entries) => entries.get(&StrKey("$val")).cloned(),
             _ => None,
         };
         if let (Some(spec), Some(payload)) = (payload_spec, payload) {
@@ -2127,7 +2330,9 @@ fn fast_check(value: &Val, fast: &Val) -> Option<bool> {
         _ => None,
     };
     // Hot's `length`: characters of a Str, entries of a Vec or Map.
-    let length = |v: &Val| match crate::val::as_fields(v) {
+    // A refined newtype's value is still tagged here: `length` counts what
+    // it holds (`ShortName(Name("abc"))` is 3 long), not the wrapper's keys.
+    let length = |v: &Val| match crate::val::as_collection(v)? {
         Val::Str(s) => Some(s.chars().count() as i64),
         Val::Vec(items) => Some(items.len() as i64),
         Val::Map(entries) => Some(entries.len() as i64),
@@ -2212,12 +2417,74 @@ fn with_field(value: &Val, field: Val, field_value: Val) -> Val {
     crate::val::with_type_of(value, Val::map(fields))
 }
 
+/// Whether a typed value is anywhere inside `value`, read without copying
+/// anything, so a walk of plain data costs no more than the read. A value
+/// deeper than this looks is taken to hold one, for the full check to
+/// answer.
+fn holds_tagged_value(value: &Val, depth: usize) -> bool {
+    if depth > 256 {
+        return true;
+    }
+    match value {
+        // A tagged wrapper has at most `$type`, `$val` and `$origin`.
+        Val::Map(map) => {
+            (map.len() <= 3 && crate::val::is_tagged_wrapper(map))
+                || map.values().any(|nested| {
+                    matches!(nested, Val::Map(_) | Val::Vec(_))
+                        && holds_tagged_value(nested, depth + 1)
+                })
+        }
+        Val::Vec(items) => items.iter().any(|nested| {
+            matches!(nested, Val::Map(_) | Val::Vec(_)) && holds_tagged_value(nested, depth + 1)
+        }),
+        _ => false,
+    }
+}
+
+/// Whether a check gave back the value it was given: the same collection,
+/// which a check that converted nothing returns, is that without a walk.
+fn unchanged(checked: &Val, given: &Val) -> bool {
+    match (checked, given) {
+        (Val::Map(a), Val::Map(b)) if std::sync::Arc::ptr_eq(a, b) => true,
+        (Val::Vec(a), Val::Vec(b)) if std::sync::Arc::ptr_eq(a, b) => true,
+        _ => checked == given,
+    }
+}
+
+/// `value` with `item` at `key`, where `path_step` reads it: a field of a
+/// Map or a record, or an item of a Vec, a Vec newtype's included.
+fn with_step(value: &Val, key: &Val, item: Val) -> Val {
+    match value {
+        Val::Vec(items) => with_vec_item(items, key, item).unwrap_or_else(|| value.clone()),
+        Val::Map(entries) => match entries.get(&StrKey("$val")) {
+            Some(Val::Vec(items)) if crate::val::is_tagged_wrapper(entries) => {
+                match with_vec_item(items, key, item) {
+                    Some(items) => with_payload(value, items),
+                    None => value.clone(),
+                }
+            }
+            _ => with_field(value, key.clone(), item),
+        },
+        _ => value.clone(),
+    }
+}
+
+fn with_vec_item(items: &[Val], key: &Val, item: Val) -> Option<Val> {
+    let index = match key {
+        Val::Int(index) => usize::try_from(*index).ok()?,
+        _ => return None,
+    };
+    let mut items = items.to_vec();
+    *items.get_mut(index)? = item;
+    Some(Val::vec(items))
+}
+
 /// The value at `key` inside `value`, looking through a typed value's tag.
 fn path_step(value: &Val, key: &Val) -> Option<Val> {
     match value {
         Val::Map(entries) => {
-            let fields = match entries.get(&Val::from("$val")) {
-                Some(payload) if crate::val::tagged_type_name(entries).is_some() => payload,
+            let fields = match entries.get(&StrKey("$val")) {
+                Some(payload) if crate::val::is_tagged_wrapper(entries) => payload,
                 _ => value,
             };
             match fields {
@@ -2550,6 +2817,21 @@ mod tests {
 
     fn value_is_tagged(value: &Val) -> bool {
         matches!(value, Val::Map(entries) if crate::val::tagged_type_name(entries).is_some())
+    }
+
+    /// `StrKey` finds what a `Val::Str` key of the same text does, and
+    /// nothing else.
+    #[test]
+    fn str_keys_find_what_str_vals_do() {
+        let map = Val::map_from_iter([
+            (Val::from("kind"), Val::from("base")),
+            (Val::Int(1), Val::from("one")),
+            (Val::from(""), Val::from("empty")),
+        ]);
+        assert_eq!(get(&map, "kind"), Some(&Val::from("base")));
+        assert_eq!(get(&map, ""), Some(&Val::from("empty")));
+        assert_eq!(get(&map, "1"), None);
+        assert_eq!(get(&map, "kin"), None);
     }
 
     // R-A3: a type over a `Vec` holding the wrong items fails a `Vec<T>`

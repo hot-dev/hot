@@ -6398,7 +6398,12 @@ impl Compiler {
             crate::lang::bytecode::TypeMeta {
                 kind: crate::lang::bytecode::TypeKind::Variant {
                     enum_name: type_name.to_string(),
-                    payload: variant.type_ref.clone(),
+                    // A declared type by its qualified name, so an update of
+                    // the variant finds the record a var import names.
+                    payload: variant.type_ref.as_ref().map(|payload| {
+                        self.resolve_constraint_type(payload.trim())
+                            .unwrap_or_else(|| payload.clone())
+                    }),
                 },
                 refined: false,
                 open: false,
