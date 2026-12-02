@@ -80,7 +80,7 @@ impl Sym {
 
 impl Display for Sym {
     fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
-        write!(f, "{}", self.name())
+        f.write_str(self.name())
     }
 }
 
@@ -174,13 +174,13 @@ impl NsPath {
 
 impl Display for NsPath {
     fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
-        write!(f, "::")?;
+        f.write_str("::")?;
         for (i, part) in self.0.iter().enumerate() {
             if i > 0 {
-                write!(f, "::")?;
+                f.write_str("::")?;
             }
             match part {
-                NsPathPart::Sym(sym) => write!(f, "{}", sym)?,
+                NsPathPart::Sym(sym) => f.write_str(sym.name())?,
             }
         }
         Ok(())

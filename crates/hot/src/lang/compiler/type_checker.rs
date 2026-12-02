@@ -302,7 +302,9 @@ pub struct TypeContext {
     /// Parameter names per scope (parallel to `scopes`). Rebinding a name
     /// drops it: the binding's value isn't what the caller passed.
     param_names: Vec<AHashSet<String>>,
-    functions: AHashMap<String, Vec<FunctionSignature>>,
+    /// Shared, so a call's check takes a name's signatures without
+    /// copying them.
+    functions: AHashMap<String, std::sync::Arc<Vec<FunctionSignature>>>,
     types: AHashMap<String, TypeDefinition>,
     implementations: AHashMap<String, Vec<Implementation>>, // Type -> [Implementation]
     current_namespace: String,
@@ -412,18 +414,16 @@ impl TypeContext {
             };
             vec![form(&TypeExpr::Int, &TypeExpr::Int), form(&number, &number)]
         };
-        self.functions.insert("add".to_string(), math_sigs(0));
-        self.functions
-            .insert("::hot::math/add".to_string(), math_sigs(0));
-        self.functions.insert("sub".to_string(), math_sigs(1));
-        self.functions
-            .insert("::hot::math/sub".to_string(), math_sigs(1));
+        self.replace_function_signatures("add".to_string(), math_sigs(0));
+        self.replace_function_signatures("::hot::math/add".to_string(), math_sigs(0));
+        self.replace_function_signatures("sub".to_string(), math_sigs(1));
+        self.replace_function_signatures("::hot::math/sub".to_string(), math_sigs(1));
 
         // String/Vec/Bytes concat is variadic (min 2 args: two parameters and
         // a rest one). The actual stdlib signature accepts Vec | Str | Bytes
         // uniformly across all positions; we use Any here so we don't reject
         // legitimate calls just because we lost the precise overload.
-        self.functions.insert(
+        self.replace_function_signatures(
             "concat".to_string(),
             vec![FunctionSignature {
                 return_type: TypeExpr::Any,
@@ -434,7 +434,7 @@ impl TypeContext {
         );
 
         // Type checking functions
-        self.functions.insert(
+        self.replace_function_signatures(
             "is-int".to_string(),
             vec![FunctionSignature {
                 return_type: TypeExpr::Bool,
@@ -446,7 +446,7 @@ impl TypeContext {
 
         // Test functions
         // assert-eq has 2-arg (expected, actual) and 3-arg (expected, actual, msg) arities
-        self.functions.insert(
+        self.replace_function_signatures(
             "assert-eq".to_string(),
             vec![
                 FunctionSignature {
@@ -465,7 +465,7 @@ impl TypeContext {
         );
 
         // Boolean functions - support both 2-arg and 3-arg arities
-        self.functions.insert(
+        self.replace_function_signatures(
             "if".to_string(),
             vec![
                 FunctionSignature {
@@ -553,7 +553,7 @@ impl TypeContext {
     }
 
     pub fn add_function(&mut self, name: String, signature: FunctionSignature) {
-        self.functions.entry(name).or_default().push(signature);
+        std::sync::Arc::make_mut(self.functions.entry(name).or_default()).push(signature);
     }
 
     pub fn replace_function_signatures(
@@ -561,7 +561,7 @@ impl TypeContext {
         name: String,
         signatures: Vec<FunctionSignature>,
     ) {
-        self.functions.insert(name, signatures);
+        self.functions.insert(name, std::sync::Arc::new(signatures));
     }
 
     pub fn add_type(&mut self, name: String, type_def: TypeDefinition) {
@@ -624,7 +624,15 @@ impl TypeContext {
     }
 
     pub fn get_function_signature(&self, name: &str) -> Option<&Vec<FunctionSignature>> {
-        self.functions.get(name)
+        self.functions.get(name).map(|signatures| &**signatures)
+    }
+
+    /// `name`'s signatures, shared.
+    pub fn function_signatures(
+        &self,
+        name: &str,
+    ) -> Option<std::sync::Arc<Vec<FunctionSignature>>> {
+        self.functions.get(name).cloned()
     }
 
     pub fn get_type_definition(&self, name: &str) -> Option<&TypeDefinition> {
@@ -661,7 +669,7 @@ struct PlainVariant {
 type ShortTypeNamespaces = AHashMap<String, Vec<String>>;
 
 /// Lazy-parameter masks seen per (function, parameter count, variadic).
-type LazyMasks = AHashMap<(String, usize, bool), Vec<Vec<bool>>>;
+type LazyMasks<'a> = AHashMap<(&'a str, usize, bool), Vec<Vec<bool>>>;
 
 /// How specifically a parameter takes its argument, as the VM's
 /// `overload_param_rank` ranks it; lower is more specific. The VM ranks a
@@ -1307,11 +1315,18 @@ impl TypeChecker {
         self.refinement_displays =
             crate::lang::ast::inline_refinement_displays(program.namespaces.values());
         // First, as registering a type can already parse an annotation.
+        // This runs twice per check: the second time finds every name held.
+        let mut name = String::new();
         for (ns_path, namespace) in &program.namespaces {
             let ns_str = ns_path.to_string();
             for var in namespace.scope.vars.keys() {
-                self.declared_names
-                    .insert(format!("{}/{}", ns_str, var.sym.name()));
+                name.clear();
+                name.push_str(&ns_str);
+                name.push('/');
+                name.push_str(var.sym.name());
+                if !self.declared_names.contains(&name) {
+                    self.declared_names.insert(name.clone());
+                }
             }
             self.held_namespaces.insert(ns_str);
         }
@@ -1345,23 +1360,23 @@ impl TypeChecker {
                 let mut is_root = true;
                 // A body binds `Name type ...` as a reference to the name
                 // just before the declaration, which carries its source.
-                let mut last_ref: Option<(String, Option<Source>)> = None;
+                let mut last_ref: Option<&crate::lang::ast::VarRef> = None;
                 walk_values(value, &mut |v| {
                     if is_root {
                         is_root = false;
                         return;
                     }
                     if let Value::Ref(Ref::Var(var_ref)) = v {
-                        last_ref = Some((
-                            var_ref.var.sym.name().to_string(),
-                            var_ref.var.src.clone().or_else(|| var_ref.src.clone()),
-                        ));
+                        last_ref = Some(var_ref);
                     }
-                    let src = match (v, &last_ref) {
-                        (Value::TypeDef(type_def), Some((name, src)))
-                            if name == type_def.name.name() =>
-                        {
-                            src.clone()
+                    // Only a type declaration reads its source.
+                    let Value::TypeDef(type_def) = v else {
+                        self.register_nested_value(&ns_str, v, None);
+                        return;
+                    };
+                    let src = match last_ref {
+                        Some(var_ref) if var_ref.var.sym.name() == type_def.name.name() => {
+                            var_ref.var.src.clone().or_else(|| var_ref.src.clone())
                         }
                         _ => None,
                     }
@@ -1845,9 +1860,13 @@ impl TypeChecker {
         alias_map: &AHashMap<String, String>,
     ) -> Option<String> {
         let func_name = ns_ref.function_name.as_ref()?;
-        let raw_ns = ns_ref.ns.to_string();
-        let resolved_ns = alias_map.get(&raw_ns).cloned().unwrap_or(raw_ns);
-        Some(format!("{}/{}", resolved_ns, func_name))
+        let mut qualified = ns_ref.ns.to_string();
+        if let Some(resolved) = alias_map.get(&qualified) {
+            qualified.clone_from(resolved);
+        }
+        qualified.push('/');
+        qualified.push_str(func_name);
+        Some(qualified)
     }
 
     /// Record a top-level function's arities and declared return types,
@@ -2178,6 +2197,10 @@ impl TypeChecker {
                 Some((var_ref.var.sym.name().to_string(), variant.clone(), src))
             }
             Value::Ref(Ref::Ns(ns_ref)) => {
+                // The member a variant reference names is `Type.Variant`.
+                if !ns_ref.function_name.as_ref()?.contains('.') {
+                    return None;
+                }
                 let qualified =
                     Self::qualified_ns_ref_name(ns_ref, self.context.current_aliases_ref())?;
                 let (namespace, member) = qualified.rsplit_once('/')?;
@@ -4600,16 +4623,16 @@ impl TypeChecker {
     /// its arguments for the overload it binds, and the VM only switches to
     /// a sibling deferring the same parameters, so the other overload never
     /// runs for that call, whatever the argument types.
-    fn check_mixed_lazy_overloads(
+    fn check_mixed_lazy_overloads<'a>(
         &mut self,
-        var: &Var,
+        var: &'a Var,
         fn_defs: &[&crate::lang::ast::FnDef],
-        lazy_masks: &mut LazyMasks,
+        lazy_masks: &mut LazyMasks<'a>,
     ) {
         let name = var.sym.name();
         for fn_def in fn_defs {
             let mask: Vec<bool> = fn_def.args.args.iter().map(|a| a.lazy).collect();
-            let key = (name.to_string(), mask.len(), fn_def.args.variadic);
+            let key = (name, mask.len(), fn_def.args.variadic);
             let seen = lazy_masks.entry(key).or_default();
             let differs = seen.first().is_some_and(|first| *first != mask);
             if !seen.contains(&mask) {
@@ -6967,7 +6990,9 @@ impl TypeChecker {
             return self.context.current_namespace == home
                 || self.context.get_function_signature(&local).is_none();
         }
-        name == format!("{home}/{short}")
+        name.strip_prefix(home)
+            .and_then(|rest| rest.strip_prefix('/'))
+            == Some(short)
     }
 
     /// Whether a warning with `code` was already reported at `location`:
@@ -7437,7 +7462,7 @@ impl TypeChecker {
             // 4. The core variable registry (auto-imported
             //    `meta {core: true}` functions defined in another namespace)
             let signatures = if bound_in_namespace || lookup_name.starts_with("::") {
-                self.context.get_function_signature(lookup_name).cloned()
+                self.context.function_signatures(lookup_name)
             } else {
                 self.core_signatures(lookup_name)
             };
@@ -8259,17 +8284,16 @@ impl TypeChecker {
                 if var_ref.var.deep_path.is_none()
                     && !self.context.is_shadowing_local(var_ref.var.sym.name()) =>
             {
-                Some(var_ref.var.sym.name().to_string())
+                Some(var_ref.var.sym.name())
             }
             Value::Ref(Ref::Ns(ns_ref)) => ns_ref
                 .function_name
-                .as_ref()
-                .filter(|name| !name.contains('.'))
-                .cloned(),
+                .as_deref()
+                .filter(|name| !name.contains('.')),
             _ => None,
         };
         written
-            .and_then(|name| self.constructor_reference_type(&name, &arg_type))
+            .and_then(|name| self.constructor_reference_type(name, &arg_type))
             .unwrap_or(arg_type)
     }
 
@@ -8287,11 +8311,12 @@ impl TypeChecker {
         if var_ref.var.deep_path.is_some() {
             return None;
         }
-        let mut qualified = format!(
-            "{}/{}",
-            self.context.current_namespace,
-            var_ref.var.sym.name()
-        );
+        let namespace = &self.context.current_namespace;
+        let name = var_ref.var.sym.name();
+        let mut qualified = String::with_capacity(namespace.len() + 1 + name.len());
+        qualified.push_str(namespace);
+        qualified.push('/');
+        qualified.push_str(name);
         if !self.qualified_variables.contains_key(&qualified)
             && self.context.get_function_signature(&qualified).is_none()
         {
@@ -8313,11 +8338,11 @@ impl TypeChecker {
     /// aliases (e.g. `length` lives in both `::hot::coll` and
     /// `::hot::str`), so the type checker accepts the call when ANY
     /// available signature matches.
-    fn core_signatures(&self, name: &str) -> Option<Vec<FunctionSignature>> {
+    fn core_signatures(&self, name: &str) -> Option<std::sync::Arc<Vec<FunctionSignature>>> {
         if !self.project_declares_core(name)
-            && let Some(built_in) = self.context.get_function_signature(name)
+            && let Some(built_in) = self.context.function_signatures(name)
         {
-            return Some(built_in.clone());
+            return Some(built_in);
         }
         let qualifieds = self.core_variables.get(name)?;
         let combined: Vec<FunctionSignature> = qualifieds
@@ -8326,7 +8351,7 @@ impl TypeChecker {
             .flatten()
             .cloned()
             .collect();
-        (!combined.is_empty()).then_some(combined)
+        (!combined.is_empty()).then(|| std::sync::Arc::new(combined))
     }
 
     /// Whether a project declares a core function `name` of its own. Every
@@ -8926,7 +8951,11 @@ impl TypeChecker {
 
         // Handle union types with pipe syntax (e.g., "Int | Dec" -> Union([Int, Dec])).
         // A `|` inside `<...>` or a string literal doesn't split.
-        let parts = crate::lang::ast::split_top_level(annotation, '|');
+        let parts = if annotation.contains('|') {
+            crate::lang::ast::split_top_level(annotation, '|')
+        } else {
+            Vec::new()
+        };
         if parts.len() > 1 {
             let type_exprs: Vec<TypeExpr> = parts
                 .iter()
