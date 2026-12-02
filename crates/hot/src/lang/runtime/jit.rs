@@ -4743,12 +4743,11 @@ unsafe fn hot_jit_is_type_check_body(val_ptr: i64, type_path_ptr: i64) -> i64 {
     let vm = unsafe { &mut *vm_ptr };
     let val = unsafe { &*(val_ptr as *const Val) };
     let type_path_val = unsafe { &*(type_path_ptr as *const Val) };
-    let expected_type = match type_path_val {
-        Val::Str(s) => s.as_ref().to_string(),
-        _ => return 0,
+    let Val::Str(expected_type) = type_path_val else {
+        return 0;
     };
     // A type defined in terms of itself halts, as in the interpreter.
-    match vm.value_is_of_type(val, &expected_type) {
+    match vm.value_is_of_type(val, expected_type) {
         Ok(matches) => i64::from(matches),
         Err(err) => vm_runtime_error_to_halt(vm, err),
     }

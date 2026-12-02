@@ -1280,6 +1280,8 @@ pub struct VirtualMachine {
     pub(crate) exact_check: bool,
     /// Constraint specs of named types, from the program's table.
     constraint_spec_cache: constraints::ConstraintSpecCache,
+    /// What the checks read of the type names values are tagged with.
+    tag_cache: std::cell::RefCell<constraints::TagCache>,
     /// Set by `ProvenArgs` for the call that follows it.
     pub(crate) pending_proven: Option<(FunctionId, u64)>,
     /// The running call's proven arguments: its function, and the
@@ -1626,6 +1628,7 @@ impl VirtualMachine {
             constraint: None,
             exact_check: false,
             constraint_spec_cache: Default::default(),
+            tag_cache: Default::default(),
             pending_proven: None,
             entry_proven: None,
             context_storage: AHashMap::new(),
@@ -8936,13 +8939,27 @@ impl VirtualMachine {
             }
         }
 
-        // 1. Try exact signature match with type information (most specific)
-        let arg_types: Vec<String> = args.iter().map(|arg| self.get_val_type_name(arg)).collect();
-        let type_signature = format!("{}/{}:{}", function_name, arity, arg_types.join(","));
+        // 1. Try exact signature match with type information (most specific):
+        // `name/arity:T1,T2`, built in one buffer whose `name/arity` prefix
+        // is the arity key below.
+        let mut digits = [0u8; 20];
+        let arity_digits = int_digits(arity as i64, &mut digits);
+        let mut type_signature =
+            String::with_capacity(function_name.len() + arity_digits.len() + 2 + args.len() * 8);
+        type_signature.push_str(function_name);
+        type_signature.push('/');
+        type_signature.push_str(arity_digits);
+        let arity_key_len = type_signature.len();
+        type_signature.push(':');
+        for (i, arg) in args.iter().enumerate() {
+            if i > 0 {
+                type_signature.push(',');
+            }
+            type_signature.push_str(Self::val_type_name(arg));
+        }
         tracing::trace!(
-            "VM: Looking for exact type match with signature '{}', arg_types: {:?}",
-            type_signature,
-            arg_types
+            "VM: Looking for exact type match with signature '{}'",
+            type_signature
         );
         if let Some(&function_id) = self.function_mapping.get(&type_signature) {
             tracing::trace!(
@@ -8966,8 +8983,8 @@ impl VirtualMachine {
         }
 
         // 2. Try arity-only match (fallback for functions without specific type constraints)
-        let arity_key = format!("{}/{}", function_name, arity);
-        if let Some(&function_id) = self.function_mapping.get(&arity_key) {
+        let arity_key = &type_signature[..arity_key_len];
+        if let Some(&function_id) = self.function_mapping.get(arity_key) {
             tracing::trace!(
                 "VM: Found arity match for '{}' with key '{}'",
                 function_name,
@@ -9034,28 +9051,32 @@ impl VirtualMachine {
 
     /// Get the type name of a Val for function overload resolution
     fn get_val_type_name(&self, val: &Val) -> String {
+        Self::val_type_name(val).to_string()
+    }
+
+    /// [`Self::get_val_type_name`], read where it is.
+    fn val_type_name(val: &Val) -> &str {
         match val {
-            Val::Str(_) => "Str".to_string(),
-            Val::Int(_) => "Int".to_string(),
-            Val::Dec(_) => "Dec".to_string(),
-            Val::Bool(_) => "Bool".to_string(),
-            Val::Vec(_) => "Vec".to_string(),
+            Val::Str(_) => "Str",
+            Val::Int(_) => "Int",
+            Val::Dec(_) => "Dec",
+            Val::Bool(_) => "Bool",
+            Val::Vec(_) => "Vec",
             Val::Map(map) => {
                 if let Some(type_name) = crate::val::tagged_type_name(map) {
                     // Extract just the type name from "::namespace/TypeName"
-                    if let Some(slash_pos) = type_name.rfind('/') {
-                        type_name[slash_pos + 1..].to_string()
-                    } else {
-                        type_name.to_owned()
+                    match type_name.rfind('/') {
+                        Some(slash_pos) => &type_name[slash_pos + 1..],
+                        None => type_name,
                     }
                 } else {
-                    "Map".to_string()
+                    "Map"
                 }
             }
-            Val::Bytes(_) => "Bytes".to_string(),
-            Val::Byte(_) => "Byte".to_string(),
-            Val::Null => "Null".to_string(),
-            Val::Box(_) => "Any".to_string(), // Boxed values are treated as Any for now
+            Val::Bytes(_) => "Bytes",
+            Val::Byte(_) => "Byte",
+            Val::Null => "Null",
+            Val::Box(_) => "Any", // Boxed values are treated as Any for now
         }
     }
 
@@ -10666,40 +10687,47 @@ impl VirtualMachine {
                         Val::Map(fields) if fields.values().any(|value| matches!(value, Val::Map(_)))
                     )
                 });
-            // The check follows what was merged in; the target itself is
-            // given up for the write.
-            let merged_in: Vec<Val> = if deep {
-                std::iter::once(Val::Null)
-                    .chain(args.iter().skip(1).cloned())
-                    .collect()
-            } else {
-                Vec::new()
-            };
-            return match writer(args) {
-                crate::lang::hot::r#type::HotResult::Ok(val) if deep => {
-                    self.check_update(function_name, &merged_in, &[], val)
-                }
-                crate::lang::hot::r#type::HotResult::Ok(val) => Ok(val),
-                crate::lang::hot::r#type::HotResult::Err(err) => self.dispatch_hotlib_err(err),
-            };
-        }
-        let keys = self.updated_keys(function_name, &args);
-        // A merge's check follows what it merged in; the target itself is
-        // given up for the write.
-        let merged_in: Vec<Val> = if keys.is_empty() || !merge {
-            Vec::new()
-        } else {
-            std::iter::once(Val::Null)
-                .chain(args.iter().skip(1).cloned())
-                .collect()
-        };
-        match writer(args) {
-            // An update keeps a typed value's type, so it must keep the
-            // type's constraints too.
-            crate::lang::hot::r#type::HotResult::Ok(val) => {
-                self.check_update(function_name, &merged_in, &keys, val)
+            if !deep {
+                return match writer(args) {
+                    crate::lang::hot::r#type::HotResult::Ok(val) => Ok(val),
+                    crate::lang::hot::r#type::HotResult::Err(err) => self.dispatch_hotlib_err(err),
+                };
             }
-            crate::lang::hot::r#type::HotResult::Err(err) => self.dispatch_hotlib_err(err),
+        }
+        match function_name {
+            // A merge's check follows what it merged in; the target itself
+            // is given up for the write.
+            "::hot::coll/merge" => {
+                // The usual merge has one patch, held without a Vec.
+                let (patch, patches) = match args.as_slice() {
+                    [_, patch] => (Some(patch.clone()), Vec::new()),
+                    _ => (None, args.iter().skip(1).cloned().collect()),
+                };
+                match writer(args) {
+                    crate::lang::hot::r#type::HotResult::Ok(val) => match &patch {
+                        Some(patch) => self.check_merge(val, std::slice::from_ref(patch)),
+                        None => self.check_merge(val, &patches),
+                    },
+                    crate::lang::hot::r#type::HotResult::Err(err) => self.dispatch_hotlib_err(err),
+                }
+            }
+            // An update keeps a typed value's type, so it must keep the
+            // type's constraints too: the field it wrote, and its `where`.
+            "::hot::coll/assoc" if typed_target => {
+                let key = args.get(1).cloned().unwrap_or(Val::Null);
+                match writer(args) {
+                    crate::lang::hot::r#type::HotResult::Ok(val) => {
+                        self.check_updated_record(val, std::slice::from_ref(&key))
+                    }
+                    crate::lang::hot::r#type::HotResult::Err(err) => self.dispatch_hotlib_err(err),
+                }
+            }
+            _ => match writer(args) {
+                crate::lang::hot::r#type::HotResult::Ok(val) => {
+                    self.check_update(function_name, &[], &[], val)
+                }
+                crate::lang::hot::r#type::HotResult::Err(err) => self.dispatch_hotlib_err(err),
+            },
         }
     }
 

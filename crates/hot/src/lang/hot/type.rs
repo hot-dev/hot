@@ -971,40 +971,42 @@ pub fn is_type(vm: &mut crate::lang::runtime::vm::VirtualMachine, args: &[Val]) 
 
     let type_ref = &args[1]; // Second arg: type reference
 
-    // Extract type path from type_ref - keep full qualified path for proper comparison
-    let type_path = match type_ref {
-        // Direct string - normalize to full path if it's a short name
-        Val::Str(s) => {
-            if s.contains('/') || s.starts_with("::") {
-                (**s).to_owned()
-            } else {
-                // Short name like "Str" -> assume it's in ::hot::type
-                format!("::hot::type/{}", s)
-            }
+    // Extract type path from type_ref - keep full qualified path for proper
+    // comparison. A name is read where it is, not copied.
+    fn qualified(name: std::borrow::Cow<'_, str>) -> std::borrow::Cow<'_, str> {
+        if name.contains('/') || name.starts_with("::") {
+            name
+        } else {
+            // Short name like "Str" -> assume it's in ::hot::type
+            std::borrow::Cow::Owned(format!("::hot::type/{}", name))
         }
+    }
+    let type_path: std::borrow::Cow<'_, str> = match type_ref {
+        // Direct string - normalize to full path if it's a short name
+        Val::Str(s) => qualified(std::borrow::Cow::Borrowed(&**s)),
 
         // Function reference box - get the full qualified name
-        Val::Box(boxed) => {
-            let box_str = boxed.to_string();
-            if box_str.contains('/') || box_str.starts_with("::") {
-                box_str
-            } else {
-                format!("::hot::type/{}", box_str)
-            }
-        }
+        Val::Box(boxed) => match crate::lang::runtime::function_ref::extract_function_ref(type_ref)
+        {
+            Some(function) => qualified(std::borrow::Cow::Borrowed(function.name())),
+            None => qualified(std::borrow::Cow::Owned(boxed.to_string())),
+        },
 
         // Map-based type references or type descriptors
         Val::Map(map) => {
-            if let Some(Val::Str(type_str)) = map.get(&Val::from("$type"))
-                && &**type_str == "::hot::type/FunctionAlias"
-                && let Some(Val::Str(target)) = map.get(&Val::from("$target"))
+            let type_str = match crate::val::str_entry(map, "$type") {
+                Some(Val::Str(type_str)) => Some(&**type_str),
+                _ => None,
+            };
+            if type_str == Some("::hot::type/FunctionAlias")
+                && let Some(Val::Str(target)) = crate::val::str_entry(map, "$target")
             {
                 // A var import of a type, as `PlainDate ::hot::time/PlainDate`
-                (**target).to_owned()
-            } else if let Some(Val::Str(type_str)) = map.get(&Val::from("$type")) {
-                (**type_str).to_owned()
-            } else if let Some(Val::Str(fnref)) = map.get(&Val::from("$fnref")) {
-                (**fnref).to_owned()
+                std::borrow::Cow::Borrowed(&**target)
+            } else if let Some(type_str) = type_str {
+                std::borrow::Cow::Borrowed(type_str)
+            } else if let Some(Val::Str(fnref)) = crate::val::str_entry(map, "$fnref") {
+                std::borrow::Cow::Borrowed(&**fnref)
             } else {
                 return HotResult::Err(Val::from("Invalid type reference map"));
             }
