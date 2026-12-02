@@ -338,7 +338,10 @@ fn call_prepared_with_vm_multi_args(
             {
                 return Ok(value);
             }
-            if let Some(function_id) = vm.find_best_user_function_overload(name, args) {
+            if let Some(function_id) = vm
+                .find_best_user_function_overload(name, args)
+                .map_err(|vm_error| halted(vm, "Compiled function call failed", vm_error))?
+            {
                 let args = prepare_callback_args(vm, CallTarget::Function(function_id), args)
                     .map_err(|vm_error| halted(vm, "Compiled function call failed", vm_error))?;
                 return vm
@@ -403,7 +406,10 @@ fn call_prepared_given(
             {
                 return Ok(value);
             }
-            if let Some(function_id) = vm.find_best_user_function_overload(name, &args) {
+            if let Some(function_id) = vm
+                .find_best_user_function_overload(name, &args)
+                .map_err(|vm_error| halted(vm, "Compiled function call failed", vm_error))?
+            {
                 let args = prepare(vm, CallTarget::Function(function_id), args)
                     .map_err(|vm_error| halted(vm, "Compiled function call failed", vm_error))?;
                 return vm
