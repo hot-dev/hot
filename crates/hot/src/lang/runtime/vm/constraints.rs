@@ -778,14 +778,34 @@ impl VirtualMachine {
         result
     }
 
-    /// The plain field checks (`$checks`) of a record type.
+    /// The plain field checks (`$checks`) of a record type, or of the
+    /// record a variant holds (`Ev.B(Box)`), so an update of the variant's
+    /// fields checks them as an update of the record does.
     fn record_field_checks(&self, type_name: &str) -> Option<Val> {
-        let crate::lang::bytecode::TypeKind::Struct { info: Some(info) } =
-            self.program.resolved_type_kind(type_name)?
-        else {
-            return None;
+        let info = match self.program.resolved_type_kind(type_name)? {
+            crate::lang::bytecode::TypeKind::Struct { info: Some(info) } => *info,
+            crate::lang::bytecode::TypeKind::Variant {
+                enum_name,
+                payload: Some(payload),
+            } => {
+                let payload = payload.trim();
+                let qualified = match enum_name.rsplit_once('/') {
+                    Some((ns, _)) if !payload.starts_with("::") => format!("{ns}/{payload}"),
+                    _ => payload.to_string(),
+                };
+                let record = [qualified.as_str(), payload].into_iter().find_map(|name| {
+                    match self.program.resolved_type_kind(name) {
+                        Some(crate::lang::bytecode::TypeKind::Struct { info: Some(info) }) => {
+                            Some(*info)
+                        }
+                        _ => None,
+                    }
+                })?;
+                record
+            }
+            _ => return None,
         };
-        match self.program.constants.get(*info as usize) {
+        match self.program.constants.get(info as usize) {
             Some(crate::lang::bytecode::Constant::Val(info)) => get(info, "$checks").cloned(),
             _ => None,
         }

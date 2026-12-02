@@ -216,6 +216,24 @@ meta ["test"] fn () {
     assert-eq(false, is-map(ev), "is-map on a record-payload variant")
 }
 
+PlainInner type {
+    n: Int
+}
+
+PlainEv enum { B(PlainInner) }
+
+set-plain-payload fn (n: Any): Any {
+    ev PlainEv.B({n: 1})
+    ev.n n
+    ev
+}
+
+test-variant-updates-check-the-payload-field-types
+meta ["test"] fn () {
+    assert-eq("violation", constraint-kind(set-plain-payload(dynamic("x"))), "a Str at an Int field")
+    assert-eq(2, set-plain-payload(dynamic(2.0)).n, "a whole Dec converts")
+}
+
 Aa type {
     x: Int
 } where gt(%.x, 0)
