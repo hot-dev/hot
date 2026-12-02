@@ -888,7 +888,7 @@ struct ArgShape {
     /// `Int` parameter refuses it.
     fractional: bool,
     /// A type over a built-in one holding null (`OptInt(null)`): a `Null`
-    /// parameter takes it, and no other built-in one.
+    /// or nullable (`Int?`) parameter takes it, and no other built-in one.
     holds_null: bool,
 }
 
@@ -977,13 +977,14 @@ fn is_tagged_dispatch_name(name: &str) -> bool {
 
 /// Whether a declared type names the argument's type or, for an enum, a variant
 /// of it (`Shape.Circle`). Two qualified names must match in full: same-named
-/// types in two namespaces are different types. A builtin or a value carrying a
-/// short `$type` has only its short name to go by.
+/// types in two namespaces are different types. A built-in type matches by
+/// its short name, and never a declared type that shares it
+/// (`::hot::store/Map` is no `Map`).
 fn declared_type_matches(declared: &str, actual: &str) -> bool {
-    let (declared, actual) = if declared.starts_with("::") && actual.starts_with("::") {
-        (declared, actual)
-    } else {
-        (short_type_name(declared), short_type_name(actual))
+    let (declared, actual) = match (builtin_type_name(declared), builtin_type_name(actual)) {
+        (Some(declared), Some(actual)) => (declared, actual),
+        (None, None) => (declared, actual),
+        _ => return false,
     };
     declared == actual
         || actual
@@ -993,6 +994,17 @@ fn declared_type_matches(declared: &str, actual: &str) -> bool {
 
 fn short_type_name(path: &str) -> &str {
     path.rsplit('/').next().unwrap_or(path)
+}
+
+/// The short name of a built-in type, written bare (`Int`, as dispatch
+/// names an untagged argument) or qualified with its core namespace
+/// (`::hot::type/Int`, `::hot::iter/Iter`). `None` for a declared type.
+fn builtin_type_name(path: &str) -> Option<&str> {
+    if path == "::hot::iter/Iter" {
+        return Some("Iter");
+    }
+    let name = path.strip_prefix("::hot::type/").unwrap_or(path);
+    (!name.starts_with("::")).then_some(name)
 }
 
 /// What `overload_param_rank` knows of the program's types.
@@ -1032,6 +1044,17 @@ fn is_builtin_dispatch_type(name: &str) -> bool {
     )
 }
 
+/// Whether a parameter type member (resolved, generics dropped) is a
+/// built-in type a parameter checks on entry (see `plain_param_spec`):
+/// `Fn` and a declared type that shares a built-in's name are not.
+fn is_entry_checked_builtin(path: &str) -> bool {
+    let name = path.strip_prefix("::hot::type/").unwrap_or(path);
+    matches!(
+        name,
+        "Str" | "Int" | "Dec" | "Bool" | "Null" | "Vec" | "Map" | "Bytes" | "Byte"
+    )
+}
+
 /// Rank how the declared parameter type `declared` accepts an argument with
 /// dispatch type name `actual`, as the parameter's check would take it: a
 /// refinement or literal union by testing the argument, a declared record,
@@ -1052,7 +1075,9 @@ fn overload_param_rank(
         Some(body) => (body, true),
         None => (declared, false),
     };
-    if nullable && actual == "Null" {
+    // What a type over a built-in one holds is what the parameter receives:
+    // `OptInt(null)` and `Box(null)` are null at `x: Int?`.
+    if nullable && (actual == "Null" || shape.holds_null) {
         return Some(OVERLOAD_RANK_LOOSE);
     }
     let members = split_top_level(body, '|');
@@ -1061,7 +1086,9 @@ fn overload_param_rank(
     let mut unknown = false;
     for member in members {
         let path = member.split('<').next().unwrap_or(member).trim();
-        let name = short_type_name(path);
+        // A declared type sharing a built-in's name (`::hot::store/Map`)
+        // is ranked as the declared type it is.
+        let name = builtin_type_name(path).unwrap_or(path);
         let rank = if name == "Any" {
             Some(OVERLOAD_RANK_ANY)
         } else if let Some(satisfied) = (types.tested)(path) {
@@ -5363,7 +5390,7 @@ impl VirtualMachine {
             // This is a reference to another custom type - call its constructor
             // If data is already typed with matching type (or enum variant), return as-is
             if let Val::Map(m) = data
-                && let Some(existing_type) = crate::val::tagged_type_name(m)
+                && let Some(existing_type) = crate::val::hot_tag(m)
             {
                 let existing = existing_type;
                 // Exact match (e.g., "::ns/Type" == "::ns/Type")
@@ -5563,7 +5590,7 @@ impl VirtualMachine {
         // declared `Source -> T` arrow instead of copying fields across:
         // the arrow is the author's statement of how to build a T from it.
         if let Val::Map(m) = data
-            && let Some(existing) = crate::val::tagged_type_name(m)
+            && let Some(existing) = crate::val::hot_tag(m)
             && existing != type_name
             && !existing.starts_with(&format!("{}.", type_name))
             && let Some(coerced) = self.coerce_tagged_via_arrow(data, existing, &type_name)?
@@ -5571,7 +5598,7 @@ impl VirtualMachine {
             return Ok(coerced);
         }
         if let Val::Map(m) = data
-            && let Some(existing) = crate::val::tagged_type_name(m)
+            && let Some(existing) = crate::val::hot_tag(m)
             && self.refuses_foreign_tag(&type_name, existing)
         {
             return Ok(self.constructor_mismatch(&type_name, data));
@@ -5626,7 +5653,7 @@ impl VirtualMachine {
             }
             Some(crate::lang::bytecode::TypeKind::Newtype { base }) if base.trim() == "Any" => {
                 if let Val::Map(m) = data
-                    && crate::val::tagged_type_name(m) == Some(type_name.as_str())
+                    && crate::val::hot_tag(m) == Some(type_name.as_str())
                 {
                     return Ok(data.clone());
                 }
@@ -5699,7 +5726,7 @@ impl VirtualMachine {
 
         // If data is already typed (has $type), extract its $val for reconstruction
         let raw_data = match data {
-            Val::Map(m) if crate::val::tagged_type_name(m).is_some() => {
+            Val::Map(m) if crate::val::hot_tag(m).is_some() => {
                 m.get(static_key!("$val")).cloned().unwrap_or(data.clone())
             }
             _ => data.clone(),
@@ -5886,19 +5913,36 @@ impl VirtualMachine {
     /// their tag, and a closed enum has no values but its variants (`$closed`).
     fn member_type_reference(&self, member: &str) -> Val {
         use crate::lang::bytecode::TypeKind;
-        let meta = self.program.type_meta.get(member);
-        let constructed = match self.program.resolved_type_kind(member) {
-            Some(TypeKind::Struct { .. } | TypeKind::Enum { .. }) => true,
-            Some(TypeKind::Newtype { base }) => {
-                let base = base.trim();
-                base != "Any" && base != "Fn" && !base.starts_with("Fn<")
+        // An alias with no `where` of its own (`EA type E`) builds what the
+        // type it names does, and is open or closed as that type is.
+        let mut member = member;
+        for _ in 0..32 {
+            match self.program.type_meta.get(member) {
+                Some(meta) if !meta.refined => match &meta.kind {
+                    TypeKind::Alias { target }
+                        if self.program.type_meta.contains_key(target.as_str()) =>
+                    {
+                        member = target;
+                    }
+                    _ => break,
+                },
+                _ => break,
             }
-            _ => false,
-        };
-        let closed = matches!(
-            self.program.resolved_type_kind(member),
-            Some(TypeKind::Enum { .. })
-        ) && meta.is_some_and(|meta| !meta.open);
+        }
+        let meta = self.program.type_meta.get(member);
+        // Only a type over `Any` or `Fn` with no `where` wraps whatever it
+        // is given; every other declared member's constructor decides what
+        // it takes: a nested union (`AB` in `AB | Str`) doesn't wrap 42.
+        let constructed = meta.is_some_and(|meta| match &meta.kind {
+            TypeKind::Newtype { base } => {
+                let base = base.trim();
+                meta.refined || (base != "Any" && base != "Fn" && !base.starts_with("Fn<"))
+            }
+            TypeKind::Alias { .. } => meta.refined,
+            _ => true,
+        });
+        let closed = matches!(meta.map(|meta| &meta.kind), Some(TypeKind::Enum { .. }))
+            && meta.is_some_and(|meta| !meta.open);
         let mut reference = ValIndexMap::default();
         if constructed {
             reference.insert(static_key!("$constructed").clone(), Val::Bool(true));
@@ -6986,6 +7030,8 @@ impl VirtualMachine {
         // Format: {$type: "::hot::type/Result.Ok", $val: ...} or {$type: "::hot::type/Result.Err", $val: ...}
         if let Val::Map(m) = val
             && let Some(type_str) = crate::val::tagged_type_name(m)
+            && matches!(type_str, "::hot::type/Result.Ok" | "::hot::type/Result.Err")
+            && crate::val::is_tagged_wrapper(m)
         {
             // Result.Ok - return the inner value
             if type_str == "::hot::type/Result.Ok" {
@@ -9078,7 +9124,7 @@ impl VirtualMachine {
             Val::Bool(_) => "Bool",
             Val::Vec(_) => "Vec",
             Val::Map(map) => {
-                if let Some(type_name) = crate::val::tagged_type_name(map) {
+                if let Some(type_name) = crate::val::hot_tag(map) {
                     // Extract just the type name from "::namespace/TypeName"
                     match type_name.rfind('/') {
                         Some(slash_pos) => &type_name[slash_pos + 1..],
@@ -9108,7 +9154,7 @@ impl VirtualMachine {
             Val::Byte(_) => "::hot::type/Byte".to_string(),
             Val::Bytes(_) => "::hot::type/Bytes".to_string(),
             Val::Map(map) => {
-                if let Some(type_str) = crate::val::tagged_type_name(map) {
+                if let Some(type_str) = crate::val::hot_tag(map) {
                     type_str.to_owned()
                 } else {
                     // Plain map
@@ -9421,10 +9467,11 @@ impl VirtualMachine {
         let meta = self.program.type_meta.get(&path);
         let refined = meta.is_some_and(|meta| meta.refined);
         let kind = meta.map(|meta| meta.kind.clone());
-        // A union of types (`Pos | Str`) or an optional alias (`Pos?`,
-        // `Draft?`) with no `where` of its own tests only its tested members:
-        // each member ranks as it would on its own, and `"hi"` takes `Str`
-        // over `Pos | Str`. A literal union is tested as a whole.
+        // A union of types (`Pos | Str`), an optional alias (`Pos?`,
+        // `Draft?`) or an alias of a declared type (`AliasU type U`) with no
+        // `where` of its own tests only its tested members: each member
+        // ranks as it would on its own, and `"hi"` takes `Str` over
+        // `Pos | Str`. A literal union is tested as a whole.
         let expands = !refined
             && match &kind {
                 Some(TypeKind::Union { members: parts }) => !parts.iter().any(|part| {
@@ -9432,7 +9479,9 @@ impl VirtualMachine {
                         .into_iter()
                         .any(|part| is_literal_type_member(part.trim().trim_end_matches('?')))
                 }),
-                Some(TypeKind::Alias { target }) => target.ends_with('?'),
+                Some(TypeKind::Alias { target }) => {
+                    target.ends_with('?') || self.program.type_meta.contains_key(target.as_str())
+                }
                 _ => false,
             };
         if depth < MAX_DEPTH && !expands && self.is_tested_type(&path) {
@@ -9469,8 +9518,14 @@ impl VirtualMachine {
                     Some(inner) => (inner.to_string(), true),
                     None => (target, false),
                 };
-                let inner = if is_builtin_dispatch_type(short_type_name(&inner)) && optional {
-                    format!("::hot::type/{}", short_type_name(&inner))
+                // A built-in target is written bare (`Int?`, `Vec<Int>?`,
+                // `Any?`); a declared one is qualified (`::hot::store/Map?`).
+                let base = inner.split('<').next().unwrap_or(&inner).trim();
+                let inner = if optional
+                    && !base.starts_with("::")
+                    && (is_builtin_dispatch_type(base) || base == "Any")
+                {
+                    format!("::hot::type/{base}")
                 } else {
                     inner
                 };
@@ -9506,7 +9561,7 @@ impl VirtualMachine {
             Val::Bytes(_) => "Bytes",
             Val::Byte(_) => "Byte",
             Val::Null => "Null",
-            Val::Map(map) => match crate::val::tagged_type_name(map) {
+            Val::Map(map) => match crate::val::hot_tag(map) {
                 Some("::hot::type/Result.Ok") => {
                     return match map.get(static_key!("$val")) {
                         Some(value) => Self::dispatch_type_name(value),
@@ -9540,10 +9595,9 @@ impl VirtualMachine {
     /// `Map` rule (see `is_structural_map`). An Ok is read by its value.
     fn dispatch_is_map(&self, val: &Val) -> bool {
         match val {
-            Val::Map(map) if crate::val::tagged_type_name(map) == Some("::hot::type/Result.Ok") => {
-                map.get(static_key!("$val"))
-                    .is_some_and(|value| self.dispatch_is_map(value))
-            }
+            Val::Map(map) if crate::val::is_result_wrapper(map, "::hot::type/Result.Ok") => map
+                .get(static_key!("$val"))
+                .is_some_and(|value| self.dispatch_is_map(value)),
             _ => self.is_structural_map(val),
         }
     }
@@ -9554,7 +9608,7 @@ impl VirtualMachine {
         // The common arguments need no lookups: a plain Map is a Map, and
         // no other untagged value but a Dec has a shape.
         match val {
-            Val::Map(map) if crate::val::tagged_type_name(map).is_none() => {
+            Val::Map(map) if crate::val::hot_tag(map).is_none() => {
                 return ArgShape {
                     map: true,
                     ..ArgShape::default()
@@ -9569,9 +9623,7 @@ impl VirtualMachine {
         let mut tagged = false;
         for _ in 0..32 {
             let next = match held {
-                Val::Map(map)
-                    if crate::val::tagged_type_name(map) == Some("::hot::type/Result.Ok") =>
-                {
+                Val::Map(map) if crate::val::is_result_wrapper(map, "::hot::type/Result.Ok") => {
                     match map.get(static_key!("$val")) {
                         Some(value) => value,
                         None => break,
@@ -9787,10 +9839,13 @@ impl VirtualMachine {
             best = Some(fit);
         }
         let Some(best) = best else {
-            // No overload takes the arguments. An overload checks a built-in
-            // parameter type on entry, but not a declared one: the call goes
-            // to the resolved overload, or else the first, whose entry check
-            // refuses the arguments, and halts when none would.
+            // No overload takes the arguments. An overload checks on entry a
+            // parameter of built-in types (`Int`, `Str | Vec`, `Int?`), but
+            // not one that names a declared type (`Adult`, `A | Int`), `Fn`
+            // or a declared type that shares a built-in name
+            // (`::hot::store/Map`): the call goes to the resolved overload,
+            // or else the first, whose entry check refuses the arguments, and
+            // halts when none would.
             let checks_entry = |candidate: &OverloadCandidate| {
                 !candidate
                     .param_types
@@ -9816,11 +9871,10 @@ impl VirtualMachine {
                                     && !arrow_to(name, declared)
                                     && split_top_level(declared.trim_end_matches('?'), '|')
                                         .into_iter()
-                                        .all(|member| {
+                                        .any(|member| {
                                             let path =
                                                 member.split('<').next().unwrap_or(member).trim();
-                                            !is_builtin_dispatch_type(short_type_name(path))
-                                                && self.program.resolved_type_kind(path).is_some()
+                                            !is_entry_checked_builtin(path)
                                         })
                             })
                         })
@@ -10080,7 +10134,9 @@ impl VirtualMachine {
         let arg = match arg {
             Val::Map(map) => match crate::val::tagged_type_name(map) {
                 Some(tag) if tag == param_type.as_str() => return Ok(None),
-                Some("::hot::type/Result.Ok") => map.get(&Val::from("$val")).unwrap_or(&Val::Null),
+                Some("::hot::type/Result.Ok") if crate::val::is_tagged_wrapper(map) => {
+                    map.get(&Val::from("$val")).unwrap_or(&Val::Null)
+                }
                 _ => arg,
             },
             _ => arg,
@@ -10803,12 +10859,12 @@ impl VirtualMachine {
     }
 
     pub(crate) fn is_result_shaped(val: &Val) -> bool {
-        if let Val::Map(map) = val
-            && let Some(type_str) = crate::val::tagged_type_name(map)
-        {
-            return type_str == "::hot::type/Result.Err" || type_str == "::hot::type/Result.Ok";
-        }
-        false
+        // The tag is read once; only an Ok or Err tag has its shape checked.
+        matches!(val, Val::Map(map)
+            if matches!(
+                crate::val::tagged_type_name(map),
+                Some("::hot::type/Result.Err" | "::hot::type/Result.Ok")
+            ) && crate::val::is_tagged_wrapper(map))
     }
 
     /// Look up core function name by unqualified name

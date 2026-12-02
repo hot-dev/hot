@@ -3145,6 +3145,131 @@ f fn
             &crate::val!(["B", ["A"]]),
         );
     }
+
+    /// A map that holds a `$type` key among other data (parsed JSON) is a
+    /// plain Map, not a Hot value of that type: dispatch takes it to a `Map`
+    /// parameter, a Result check doesn't take it for an Ok or an Err, and a
+    /// record built from it keeps its fields.
+    #[test]
+    fn maps_holding_a_type_key_are_data() {
+        let src = r#"::t ns
+R type { name: Str }
+d fn
+(x: Null): Str { "Null" },
+(x: Map): Str { "Map" },
+(x: Int): Str { "Int" }
+m fn
+(x: Map): Str { "Map" },
+(x: Map | Int): Str { "Map|Int" }
+ok-like from-json("{\"$type\": \"::hot::type/Result.Ok\", \"extra\": 1}")
+err-like from-json("{\"$type\": \"::hot::type/Result.Err\", \"extra\": 1}")
+cust from-json("{\"$type\": \"customer\", \"name\": \"A\"}")
+forged from-json("{\"$type\": \"foo\", \"$val\": 123, \"name\": \"Alice\"}")
+[call(::t/d, [ok-like]), call(::t/m, [cust]), get(ok-like, "extra"), is-err(err-like),
+ is-type(forged, ::t/R), get(::t/R(forged), "name"), is-type(::t/R(forged), ::t/R)]"#;
+        assert_same_in_every_mode(
+            src,
+            &crate::val!(["Map", "Map", 1, false, false, "Alice", true]),
+        );
+    }
+
+    /// A type over a built-in one that holds null (`OptInt(null)`,
+    /// `Box(null)`) is null at a nullable parameter, as its check takes it.
+    #[test]
+    fn a_type_holding_null_dispatches_to_a_nullable_parameter() {
+        let src = r#"::t ns
+OptInt type Int?
+Box type Any
+f fn
+(x: Int?): Str { "Int?" },
+(x: Str): Str { "Str" }
+[call(::t/f, [OptInt(null)]), call(::t/f, [Box(null)]), call(::t/f, [OptInt(5)])]"#;
+        assert_same_in_every_mode(src, &crate::val!(["Int?", "Int?", "Int?"]));
+    }
+
+    /// A parameter no entry check guards (a union naming a declared type,
+    /// `Fn`, a declared type sharing a built-in's name) isn't handed an
+    /// argument it doesn't take when no overload accepts it.
+    #[test]
+    fn an_unchecked_parameter_is_not_handed_what_it_does_not_take() {
+        for param in ["A | Int", "AI", "Fn", "::hot::store/Map"] {
+            let src = format!(
+                r#"::t ns
+A type {{ a: Int }}
+B type {{ b: Int }}
+AI type A | Int
+f fn
+(x: {param}): Str {{ "first" }},
+(x: B): Str {{ "B" }}
+call(::t/f, ["s"])"#
+            );
+            assert_fails_in_every_mode(&src, "No overload of `f`");
+        }
+    }
+
+    /// A union's constructor builds a nested union's value through that
+    /// union's own constructor, and an alias's through the type it names:
+    /// `U(42)` on `U type AB | Str` is no `AB`, and an open enum's alias
+    /// leaves a Map it can't place as it is.
+    #[test]
+    fn union_members_are_built_by_their_own_constructors() {
+        let types = r#"::t ns
+A type { a: Int }
+B type { b: Int }
+AB type A | B
+U type AB | Str
+E
+enum open {
+  X(Int),
+  Y(Str)
+}
+EA type E
+U2 type EA | Str
+as-any fn (x: Any): Any { x }
+"#;
+        assert_fails_in_every_mode(&format!("{types}::t/U(::t/as-any(42))"), "U");
+        assert_same_in_every_mode(
+            &format!(
+                "{types}[::t/U2(::t/as-any({{k: 1}})), ::t/U(::t/as-any(\"s\")), is-type(::t/U(::t/as-any({{a: 1}})), ::t/A)]"
+            ),
+            &crate::val!([{"k": 1}, "s", true]),
+        );
+    }
+
+    /// Dispatch reads an alias of a union as the union, an optional alias
+    /// of `Any` as taking anything, and an optional alias of a declared type
+    /// that shares a built-in's name (`::hot::store/Map?`) as that type.
+    #[test]
+    fn dispatch_expands_aliases_as_it_does_their_targets() {
+        let src = r#"::t ns
+P type Int where gt(%, 0)
+U type P | Str
+AliasU type U
+OA type Any?
+OptStore type ::hot::store/Map?
+Q type { q: Int }
+f fn
+(x: AliasU): Str { "AliasU" },
+(x: Str): Str { "Str" }
+k fn
+(x: OA): Str { "OA" },
+(x: Str): Str { "Str" }
+g fn
+(x: OptStore): Str { "OptStore" },
+(x: Int): Str { "Int" }
+[call(::t/f, ["s"]), call(::t/f, [5]), call(::t/k, [5]), call(::t/k, [null]),
+ call(::t/g, [::hot::store/Map({name: "x"})]), call(::t/g, [null])]"#;
+        assert_same_in_every_mode(
+            src,
+            &crate::val!(["Str", "AliasU", "OA", "OA", "OptStore", "OptStore"]),
+        );
+        // Another record is no `::hot::store/Map`.
+        let types = &src[..src.find("\n[call").map_or(src.len(), |at| at + 1)];
+        assert_fails_in_every_mode(
+            &format!("{types}call(::t/g, [::t/Q({{q: 1}})])"),
+            "expected Int",
+        );
+    }
     /// A union of types ranks each member as it would rank on its own: a
     /// `Str` overload is more specific for `"hi"` than `Pos | Str`, and `Null`
     /// for null than `Pos?`. An optional alias of a record (`Draft?`) takes

@@ -4543,6 +4543,7 @@ unsafe fn hot_jit_ensure_result_body(val_ptr: i64) -> i64 {
     if let Val::Map(ref map) = val
         && let Some(s) = crate::val::tagged_type_name(map)
         && (s == "::hot::type/Result.Ok" || s == "::hot::type/Result.Err")
+        && crate::val::is_tagged_wrapper(map)
     {
         return new_owned_val(val);
     }
@@ -5148,7 +5149,7 @@ unsafe extern "C" fn hot_jit_is_null(val_ptr: i64) -> i64 {
 /// (An Err never gets here: `hot_jit_check_consumable` halts on it first.)
 fn ok_payload(val: &Val) -> &Val {
     if let Val::Map(map) = val
-        && crate::val::tagged_type_name(map) == Some("::hot::type/Result.Ok")
+        && crate::val::is_result_wrapper(map, "::hot::type/Result.Ok")
     {
         return map.get(&Val::from("$val")).unwrap_or(&Val::Null);
     }
