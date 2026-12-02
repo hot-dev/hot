@@ -1887,11 +1887,25 @@ impl TypeChecker {
                 // resolved expression to reflect the union).
                 self.register_enum_metadata(&short, ns_str, type_def, var.src.as_ref());
 
-                self.alias_bases.remove(&qualified);
-                let resolved = if ns_str == "::hot::type"
+                // A declaration of constructors only (`Lbl type fn (n: Int)`)
+                // adds to the type another declaration gives (`Lbl type Str`),
+                // which keeps its shape.
+                let constructors_only = type_def.fields.is_none()
+                    && type_def.type_alias.is_none()
+                    && type_def.variants.is_none()
+                    && type_def.refinement.is_none();
+                let declared_elsewhere = constructors_only
+                    && (self.alias_bases.contains_key(&qualified)
+                        || self.qualified_types.contains_key(&qualified));
+                if !declared_elsewhere {
+                    self.alias_bases.remove(&qualified);
+                }
+                let resolved = if declared_elsewhere {
+                    None
+                } else if ns_str == "::hot::type"
                     && let Some(primitive) = self.try_resolve_builtin_type(&short)
                 {
-                    primitive
+                    Some(primitive)
                 } else if let Some(td) = self.context.types.get(&qualified)
                     && td.is_literal_union
                 {
@@ -1902,7 +1916,7 @@ impl TypeChecker {
                     // alias (one declaration, no accumulation). The
                     // qualified entry, not the short-name one, which also
                     // holds same-named types from other namespaces.
-                    Self::literal_members_to_type_expr(&td.literal_members)
+                    Some(Self::literal_members_to_type_expr(&td.literal_members))
                 } else if let Some(alias) = &type_def.type_alias {
                     // Mixed/non-literal aliases (e.g. `Foo type Int | Str`)
                     // fall through here.
@@ -1914,13 +1928,15 @@ impl TypeChecker {
                             nested: false,
                         },
                     );
-                    Self::ast_type_to_type_expr(alias)
+                    Some(Self::ast_type_to_type_expr(alias))
                 } else {
-                    TypeExpr::Named(qualified.clone())
+                    Some(TypeExpr::Named(qualified.clone()))
                 };
 
-                self.registry_generation += 1;
-                self.qualified_types.insert(qualified.clone(), resolved);
+                if let Some(resolved) = resolved {
+                    self.registry_generation += 1;
+                    self.qualified_types.insert(qualified.clone(), resolved);
+                }
                 if let Some(constructors) = &type_def.constructor_functions {
                     self.registry_generation += 1;
                     self.custom_constructors.insert(qualified.clone());
