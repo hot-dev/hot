@@ -13606,8 +13606,7 @@ impl CallScope<'_> {
             // name, which reports it as the interpreter does, rather than to
             // a function given the wrong number of arguments.
             return find_function_exact(program, name, Some(arity)).filter(|&index| {
-                let function = &program.functions[index];
-                function.arity == arity || function.is_variadic
+                takes_arg_count(&program.functions[index], arity)
             });
         }
         if self.local_function || self.namespace_binds(program, name) {
@@ -13618,7 +13617,7 @@ impl CallScope<'_> {
         program
             .functions
             .iter()
-            .position(|f| f.name == core_name && (f.arity == arity || f.is_variadic))
+            .position(|f| f.name == core_name && takes_arg_count(f, arity))
     }
 
     /// Whether a bare call to the core function `name`, which the emitter
@@ -13663,6 +13662,14 @@ impl CallScope<'_> {
     }
 }
 
+/// Whether `function` takes `count` arguments: its own number, or for one
+/// with a rest parameter, at least the parameters before it, as the VM's
+/// lookup by name requires. A call passing fewer goes through the VM, which
+/// reports it as the interpreter does.
+fn takes_arg_count(function: &crate::lang::bytecode::FunctionInfo, count: u8) -> bool {
+    function.arity == count || (function.is_variadic && count as usize + 1 >= function.arity as usize)
+}
+
 /// When `arity` is provided, prefer the overload that matches the arg count.
 /// Find a function by exact qualified name match, optionally filtering by arity.
 /// Only matches functions whose name is exactly `name`. No fuzzy suffix matching.
@@ -13671,7 +13678,7 @@ fn find_function_exact(program: &BytecodeProgram, name: &str, arity: Option<u8>)
     for (i, f) in program.functions.iter().enumerate() {
         if f.name == name {
             if let Some(a) = arity {
-                if f.arity == a || f.is_variadic {
+                if takes_arg_count(f, a) {
                     return Some(i);
                 }
             } else {
