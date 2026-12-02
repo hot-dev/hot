@@ -8995,8 +8995,10 @@ impl TypeChecker {
             TypeExpr::Optional(inner) => {
                 if matches!(**inner, TypeExpr::Any) {
                     RANK_ANY
-                } else if matches!(actual, TypeExpr::Null | TypeExpr::Literal(LiteralType::Null))
-                {
+                } else if matches!(
+                    actual,
+                    TypeExpr::Null | TypeExpr::Literal(LiteralType::Null)
+                ) {
                     RANK_LOOSE
                 } else {
                     self.compatible_rank(inner, actual).max(RANK_LOOSE)
@@ -9189,9 +9191,8 @@ impl TypeChecker {
             Some(sig) => Some(sig.return_type.clone()),
             None if choice.accepting.is_empty() => None,
             None => {
-                let returned = Self::union_of(
-                    choice.accepting.iter().map(|sig| sig.return_type.clone()),
-                );
+                let returned =
+                    Self::union_of(choice.accepting.iter().map(|sig| sig.return_type.clone()));
                 let differ = choice
                     .accepting
                     .iter()

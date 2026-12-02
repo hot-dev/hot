@@ -793,15 +793,14 @@ impl VirtualMachine {
                     Some((ns, _)) if !payload.starts_with("::") => format!("{ns}/{payload}"),
                     _ => payload.to_string(),
                 };
-                let record = [qualified.as_str(), payload].into_iter().find_map(|name| {
+                [qualified.as_str(), payload].into_iter().find_map(|name| {
                     match self.program.resolved_type_kind(name) {
                         Some(crate::lang::bytecode::TypeKind::Struct { info: Some(info) }) => {
                             Some(*info)
                         }
                         _ => None,
                     }
-                })?;
-                record
+                })?
             }
             _ => return None,
         };

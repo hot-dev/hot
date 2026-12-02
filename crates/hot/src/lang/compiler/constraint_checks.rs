@@ -172,8 +172,9 @@ fn literal(value: &Value) -> Option<&Val> {
 /// `literal_problem`.
 fn literal_kind_rules_out(ty: &TypeExpr, literal: &Val) -> bool {
     let fits = |name: &str| match name.rsplit('/').next().unwrap_or(name) {
-        "Int" => matches!(literal, Val::Int(_))
-            || matches!(literal, Val::Dec(d) if d.floor() == *d),
+        "Int" => {
+            matches!(literal, Val::Int(_)) || matches!(literal, Val::Dec(d) if d.floor() == *d)
+        }
         "Dec" => matches!(literal, Val::Int(_) | Val::Dec(_)),
         "Str" => matches!(literal, Val::Str(_)),
         "Bool" => matches!(literal, Val::Bool(_)),

@@ -13605,9 +13605,8 @@ impl CallScope<'_> {
             // A call no overload of the name takes goes through the VM by
             // name, which reports it as the interpreter does, rather than to
             // a function given the wrong number of arguments.
-            return find_function_exact(program, name, Some(arity)).filter(|&index| {
-                takes_arg_count(&program.functions[index], arity)
-            });
+            return find_function_exact(program, name, Some(arity))
+                .filter(|&index| takes_arg_count(&program.functions[index], arity));
         }
         if self.local_function || self.namespace_binds(program, name) {
             return None;
@@ -13667,7 +13666,8 @@ impl CallScope<'_> {
 /// lookup by name requires. A call passing fewer goes through the VM, which
 /// reports it as the interpreter does.
 fn takes_arg_count(function: &crate::lang::bytecode::FunctionInfo, count: u8) -> bool {
-    function.arity == count || (function.is_variadic && count as usize + 1 >= function.arity as usize)
+    function.arity == count
+        || (function.is_variadic && count as usize + 1 >= function.arity as usize)
 }
 
 /// When `arity` is provided, prefer the overload that matches the arg count.
