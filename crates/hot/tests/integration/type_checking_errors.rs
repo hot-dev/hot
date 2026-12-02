@@ -513,12 +513,12 @@ mod type_checking_tests {
             }
 
             custom CustomType({"value": "test"})
-            result ::hot::type/Str(custom)
+            result ::hot::type/Int(custom)
         "#;
 
         let errors = compile_and_get_type_errors(source);
 
-        // Should have missing implementation error - CustomType doesn't implement Str
+        // Should have missing implementation error - CustomType doesn't implement Int
         assert!(
             !errors.is_empty(),
             "Missing type implementation should produce errors"
@@ -5350,5 +5350,654 @@ mod type_checker_review_static_a {
             !warning_codes(&warnings).contains(&"unknown-variant"),
             "Got: {warnings:?}"
         );
+    }
+}
+
+/// Regressions from the December 2026 static checker review (calls,
+/// constructors, matches, annotations and inference).
+#[cfg(test)]
+mod static_review_regressions {
+    use super::*;
+
+    /// Compile `source` once and return its error and warning codes.
+    fn codes(source: &str) -> (Vec<&'static str>, Vec<&'static str>) {
+        let program = parser::parse_hot(source).expect("parse");
+        let mut program = build_program_with_hot_std(program);
+        let mut compiler = Compiler::new();
+        let errors = match compiler.compile_program(&mut program) {
+            Ok(()) => vec![],
+            Err(errors) => errors.errors,
+        };
+        let warnings = compiler.diagnostics().warnings.clone();
+        (
+            errors.iter().map(CompilerError::code).collect(),
+            warnings.iter().map(CompilerError::code).collect(),
+        )
+    }
+
+    fn errors_of(source: &str) -> Vec<CompilerError> {
+        compile_and_get_type_errors(source)
+    }
+
+    fn count(codes: &[&str], code: &str) -> usize {
+        codes.iter().filter(|c| **c == code).count()
+    }
+
+    // S-C3: constructor calls are checked against the declared fields and
+    // the custom constructors' own signatures.
+    #[test]
+    fn test_constructor_arguments_are_checked() {
+        let (errors, _) = codes(
+            r#"
+            ::test ns
+            Money type fn (c: Int): Money { {cents: c} }
+            Money type { cents: Int }
+            Shipped type { id: Str, receipt: Str }
+            a Money("str")
+            b Money(1, 2)
+            c Shipped({id: "x"})
+            "#,
+        );
+        assert_eq!(count(&errors, "type-mismatch"), 1, "{errors:?}");
+        assert_eq!(count(&errors, "arity-mismatch"), 1, "{errors:?}");
+        assert_eq!(count(&errors, "missing-field"), 1, "{errors:?}");
+
+        let (errors, _) = codes(
+            r#"
+            ::test ns
+            T type { a: Int }
+            T type fn (a: Int): T { T({a: a}) }
+            y T(1, 2, 3)
+            ok T(1)
+            ok2 T({a: 1})
+            "#,
+        );
+        assert_eq!(errors, vec!["arity-mismatch"]);
+    }
+
+    // S-C3: inside a type's own custom constructor, a call of the type is
+    // its default constructor.
+    #[test]
+    fn test_constructor_body_calls_the_default_constructor() {
+        let (errors, _) = codes(
+            r#"
+            ::test ns
+            Lbl type Str
+            Lbl type fn (a: Int, b: Int): Lbl { Lbl("x") }
+            v Lbl(1, 2)
+            "#,
+        );
+        assert!(errors.is_empty(), "{errors:?}");
+    }
+
+    // S-C4: custom constructor bodies are checked like function bodies.
+    #[test]
+    fn test_constructor_bodies_are_checked() {
+        let (errors, _) = codes(
+            r#"
+            ::test ns
+            need-int fn (i: Int): Int { i }
+            Money type fn (c: Int): Money { {cents: need-int(1, 2), y: need-int("s")} }
+            Money type { cents: Int }
+            "#,
+        );
+        assert_eq!(count(&errors, "arity-mismatch"), 1, "{errors:?}");
+        assert_eq!(count(&errors, "type-mismatch"), 1, "{errors:?}");
+
+        let (errors, warnings) = codes(
+            r#"
+            ::test ns
+            Money type fn (cents: Int): Money { "notmoney" }
+            Money type { cents: Int }
+            "#,
+        );
+        assert!(errors.is_empty(), "{errors:?}");
+        assert!(warnings.contains(&"annotation-mismatch"), "{warnings:?}");
+    }
+
+    // S-C5: variant payloads are checked against the declared payload type.
+    #[test]
+    fn test_variant_payloads_are_checked() {
+        let (errors, _) = codes(
+            r#"
+            ::test ns
+            Shipped type { id: Str, receipt: Str }
+            E enum { A(Int), S(Shipped), B }
+            a E.A("str")
+            s E.S({id: "x"})
+            s2 E.S({id: 1, receipt: "r"})
+            b E.B(1)
+            v E.A(5)
+            w E.S({id: "x", receipt: "r"})
+            "#,
+        );
+        assert_eq!(count(&errors, "type-mismatch"), 2, "{errors:?}");
+        assert_eq!(count(&errors, "missing-field"), 1, "{errors:?}");
+        assert_eq!(count(&errors, "arity-mismatch"), 1, "{errors:?}");
+    }
+
+    // S-C6: every spelling of a conversion takes one argument, and the
+    // missing-implementation check doesn't depend on the spelling.
+    #[test]
+    fn test_conversion_calls_follow_one_rule() {
+        for call in [
+            r#"::hot::type/Int("12", 5)"#,
+            r#"::t/Int("12", 5)"#,
+            "Int(1, 2)",
+        ] {
+            let source = format!("::test ns\n::t ::hot::type\na {call}\n");
+            let (errors, _) = codes(&source);
+            assert_eq!(errors, vec!["arity-mismatch"], "{call}");
+        }
+        for call in ["Int(Draft({id: 1}))", "::t/Int(Draft({id: 1}))"] {
+            let source =
+                format!("::test ns\n::t ::hot::type\nDraft type {{ id: Int }}\na {call}\n");
+            let (errors, _) = codes(&source);
+            assert_eq!(errors, vec!["missing-type-implementation"], "{call}");
+        }
+        // Every value converts to a `Str`, and a struct to a `Map`.
+        for call in [
+            "Str(Draft({id: 1}))",
+            "::hot::type/Str(Draft({id: 1}))",
+            "Map(Draft({id: 1}))",
+        ] {
+            let source = format!("::test ns\nDraft type {{ id: Int }}\na {call}\n");
+            let (errors, _) = codes(&source);
+            assert!(errors.is_empty(), "{call}: {errors:?}");
+        }
+        // Later arguments are inferred, so their calls are checked.
+        let (errors, _) = codes(
+            "::test ns\nneed-int fn (a: Int): Int { a }\na ::hot::type/Str(1, need-int(\"x\"))\n",
+        );
+        assert!(errors.contains(&"type-mismatch"), "{errors:?}");
+    }
+
+    // S-C7: a function read off a value is that value, not a function the
+    // root's name also names.
+    #[test]
+    fn test_call_through_a_field_calls_the_field() {
+        let (errors, _) = codes(
+            r#"
+            ::test ns
+            abs {f: (s) { concat(s, "!") }}
+            r abs.f("x")
+            h fn (): Str { abs.f("x", "y") }
+            "#,
+        );
+        assert!(errors.is_empty(), "{errors:?}");
+    }
+
+    // S-C9: calls under a spread or `do` are checked.
+    #[test]
+    fn test_spread_and_do_operands_are_checked() {
+        for value in [
+            r#"[1, ...need-int("d")]"#,
+            r#"if(true, do need-int("d"), 2)"#,
+        ] {
+            let source = format!("::test ns\nneed-int fn (a: Int): Int {{ a }}\nw {value}\n");
+            let (errors, _) = codes(&source);
+            assert_eq!(errors, vec!["type-mismatch"], "{value}");
+        }
+    }
+
+    // S-C12: a fn bound in a top-level block shadows the function of the
+    // same name, in the checker as at runtime.
+    #[test]
+    fn test_top_level_block_local_shadows_a_function() {
+        let (errors, _) = codes(
+            r#"
+            ::test ns
+            inc fn (x: Int): Int { add(x, 1) }
+            r do {
+                inc (s: Str): Str { concat(s, "!") }
+                inc("a")
+            }
+            "#,
+        );
+        assert!(errors.is_empty(), "{errors:?}");
+    }
+
+    // S-D1: a standalone match is the union of its arms.
+    #[test]
+    fn test_standalone_match_type_is_the_union_of_its_arms() {
+        let (errors, _) = codes(
+            r#"
+            ::test ns
+            Dir enum { Up, Down }
+            d Dir.Up
+            r match d {
+                Dir.Up => { 1 }
+                Dir.Down => { "s" }
+            }
+            n uppercase(r)
+            "#,
+        );
+        assert_eq!(errors, vec!["type-mismatch"]);
+    }
+
+    // S-D4: a nullable enum subject needs an arm for null.
+    #[test]
+    fn test_nullable_enum_match_needs_a_null_arm() {
+        let source = r#"
+            ::test ns
+            Dir enum { Up, Down }
+            f fn match (d: Dir?): Str {
+                Dir.Up => { "up" }
+                Dir.Down => { "down" }
+            }
+        "#;
+        let errors = errors_of(source);
+        let message = errors
+            .iter()
+            .find(|e| e.code() == "non-exhaustive-match")
+            .map(|e| e.to_string())
+            .unwrap_or_default();
+        assert!(message.contains("`null`"), "{errors:?}");
+
+        let (errors, _) = codes(&source.replace(
+            "Dir.Down => { \"down\" }",
+            "Dir.Down => { \"down\" }\n null => { \"none\" }",
+        ));
+        assert!(errors.is_empty(), "{errors:?}");
+    }
+
+    // S-D5: a lone `Result.Ok` arm swallows errors: a warning, not an error.
+    #[test]
+    fn test_ok_only_match_warns_that_err_is_swallowed() {
+        let (errors, warnings) = codes(
+            r#"
+            ::test ns
+            f fn match (r: Result): Str {
+                Result.Ok => { "ok" }
+            }
+            "#,
+        );
+        assert!(errors.is_empty(), "{errors:?}");
+        assert_eq!(count(&warnings, "unhandled-err"), 1, "{warnings:?}");
+
+        let (_, warnings) = codes(
+            r#"
+            ::test ns
+            f fn match (r: Result): Str {
+                Result.Ok => { "ok" }
+                Result.Err => { "err" }
+            }
+            "#,
+        );
+        assert_eq!(count(&warnings, "unhandled-err"), 0, "{warnings:?}");
+    }
+
+    // S-D7: a type arm naming an open enum takes every variant.
+    #[test]
+    fn test_open_enum_type_arm_covers_every_variant() {
+        let (errors, _) = codes(
+            r#"
+            ::test ns
+            Animal enum open { Dog }
+            f fn match (a: Animal): Str {
+                Animal.Dog => { "dog" }
+                Animal => { "some animal" }
+            }
+            "#,
+        );
+        assert!(errors.is_empty(), "{errors:?}");
+    }
+
+    // S-D8: a `Result.Err` arm is not reported missing.
+    #[test]
+    fn test_result_err_arm_is_not_reported_missing() {
+        let errors = errors_of(
+            r#"
+            ::test ns
+            f fn match (r: Result): Str {
+                Result.Err => { "err" }
+                Int => { "int" }
+            }
+            "#,
+        );
+        for error in &errors {
+            assert!(!error.to_string().contains("Result.Err"), "{error}");
+        }
+    }
+
+    // S-E1: `Fn<A, B>` takes functions.
+    #[test]
+    fn test_generic_fn_annotation_takes_functions() {
+        let (errors, _) = codes(
+            r#"
+            ::test ns
+            ap fn (g: Fn<Int, Int>, x: Int): Int { g(x) }
+            inc fn (n: Int): Int { add(n, 1) }
+            lf fn (a: Str): Str { a }, (a: Int): Int { a }
+            a ap((n) { add(n, 1) }, 1)
+            b ap(inc, 1)
+            c ap(lf, 1)
+            d ap(5, 1)
+            "#,
+        );
+        assert_eq!(errors, vec!["type-mismatch"]);
+    }
+
+    // S-E2, S-E9: an arrow's parameter, declared return and body are
+    // checked against its source and target, for every arity, and its
+    // parameter doesn't leak out.
+    #[test]
+    fn test_arrow_implementations_are_checked() {
+        for arrow in [
+            "Code -> Str fn (c: Other): Str { \"ok\" }",
+            "Code -> Int fn (c: Code): Any { \"notint\" }",
+            "Str -> Code fn (s: Str): Code { s }",
+            "Code -> Str fn (c: Code): Str { \"ok\" }, (c: Code, x: Int): Str { 5 }",
+        ] {
+            let source =
+                format!("::test ns\nCode type {{ code: Int }}\nOther type {{ o: Int }}\n{arrow}\n");
+            let (errors, _) = codes(&source);
+            assert!(
+                errors.contains(&"invalid-implementation"),
+                "{arrow}: {errors:?}"
+            );
+        }
+        let (errors, _) = codes(
+            r#"
+            ::test ns
+            Code type { code: Int }
+            n "hello"
+            Int -> Code fn (n: Int): Code { Code({code: n}) }
+            need fn (s: Str): Str { s }
+            r need(n)
+            "#,
+        );
+        assert!(errors.is_empty(), "{errors:?}");
+    }
+
+    // S-E3: a literal checked against a union with a literal member.
+    #[test]
+    fn test_literal_against_a_union_with_literal_members() {
+        for (annotation, ok) in [
+            (r#""low" | "high" | Null"#, false),
+            (r#""low" | "high" | Int"#, false),
+            (r#""low" | "medium""#, true),
+            (r#""low" | Str"#, true),
+        ] {
+            let source =
+                format!("::test ns\ng fn (s: {annotation}): Str {{ \"x\" }}\nr g(\"medium\")\n");
+            let (errors, _) = codes(&source);
+            assert_eq!(errors.is_empty(), ok, "{annotation}: {errors:?}");
+        }
+    }
+
+    // S-E4, S-E5: `T?` takes a nullable union, and a record may leave out
+    // an optional field.
+    #[test]
+    fn test_optional_union_and_optional_field() {
+        let (errors, _) = codes(
+            r#"
+            ::test ns
+            f fn (s: Str?): Str { "ok" }
+            u if(true, "a")
+            r f(u)
+            M type "a" | null
+            m: M "a"
+            r2 f(m)
+            T type { a: Int, b: Str? }
+            g fn (t: T): Int { t.a }
+            r3 g({a: 1})
+            "#,
+        );
+        assert!(errors.is_empty(), "{errors:?}");
+    }
+
+    // S-E6: a one-letter type name is a type, not a generic parameter.
+    #[test]
+    fn test_one_letter_type_names_resolve() {
+        let (errors, _) = codes(
+            r#"
+            ::test ns
+            A type { n: Int }
+            B type { a: A }
+            B type fn (a: A): B { {a: a} }
+            "#,
+        );
+        assert!(errors.is_empty(), "{errors:?}");
+    }
+
+    // S-E7: unresolved types are reported in bodies, and composite
+    // literals count as literal arguments there.
+    #[test]
+    fn test_body_annotations_and_composite_literals() {
+        let (errors, _) = codes(
+            r#"
+            ::test ns
+            f fn (a: Int): Str {
+                inner fn (x: Intt): Int { 1 }
+                b: Strr 1
+                "f"
+            }
+            "#,
+        );
+        assert_eq!(count(&errors, "unresolved-type"), 2, "{errors:?}");
+
+        let (errors, _) = codes(
+            r#"
+            ::test ns
+            need-int fn (i: Int): Int { i }
+            b1 fn (): Int { need-int({a: 1}) }
+            b2 fn (): Int { need-int([1]) }
+            "#,
+        );
+        assert_eq!(count(&errors, "type-mismatch"), 2, "{errors:?}");
+    }
+
+    // S-E8: generic annotations check their base and their arity.
+    #[test]
+    fn test_generic_annotations_check_base_and_arity() {
+        for (annotation, code) in [
+            ("Option<Int>", "unresolved-type"),
+            ("Vecc<Str>", "unresolved-type"),
+            ("Result<Strr>", "unresolved-type"),
+            ("Map<Str>", "invalid-generic-arity"),
+            ("Map<Str, Int, Int>", "invalid-generic-arity"),
+        ] {
+            let source = format!("::test ns\np fn (a: {annotation}): Str {{ \"p\" }}\n");
+            let (errors, _) = codes(&source);
+            assert!(errors.contains(&code), "{annotation}: {errors:?}");
+        }
+    }
+
+    // S-A5: a closed enum takes its payload type only through an arrow.
+    #[test]
+    fn test_closed_enum_takes_payload_only_through_an_arrow() {
+        let (errors, _) = codes(
+            r#"
+            ::test ns
+            Shape enum { Circle(Int) }
+            area fn (s: Shape): Int { match s { Shape.Circle(r) => r } }
+            r area(5)
+            r2 area(Shape.Circle(7))
+            "#,
+        );
+        assert_eq!(errors, vec!["type-mismatch"]);
+    }
+
+    // S-A6: a struct is not a Vec or a function; a type name is its
+    // constructor, which is a function.
+    #[test]
+    fn test_named_types_against_vec_and_fn() {
+        for call in ["cnt(d)", "apply(d, 1)", "takes-draft([])"] {
+            let source = format!(
+                r#"
+                ::test ns
+                Draft type {{ id: Int }}
+                d Draft({{id: 1}})
+                cnt fn (v: Vec): Int {{ length(v) }}
+                apply fn (g: Fn, x: Int): Any {{ g(x) }}
+                takes-draft fn (x: Draft): Int {{ 1 }}
+                r {call}
+                "#
+            );
+            let (errors, _) = codes(&source);
+            assert_eq!(errors, vec!["type-mismatch"], "{call}");
+        }
+        let (errors, _) = codes(
+            r#"
+            ::test ns
+            Draft type { id: Int }
+            apply fn (g: Fn, x: Any): Any { g(x) }
+            r apply(Draft, {id: 1})
+            s map-vals({a: 1}, Str)
+            "#,
+        );
+        assert!(errors.is_empty(), "{errors:?}");
+    }
+
+    // S-F1: a Vec literal's element type is the union of its elements.
+    #[test]
+    fn test_vec_literal_element_type_is_a_union() {
+        let (errors, warnings) = codes(
+            r#"
+            ::test ns
+            takes-str fn (s: Str): Str { s }
+            v [1, "a"]
+            r takes-str(v[1])
+            f: Vec<Int> ["a", "b"]
+            "#,
+        );
+        assert_eq!(errors, vec!["type-mismatch"]);
+        assert!(warnings.contains(&"annotation-mismatch"), "{warnings:?}");
+    }
+
+    // S-F2: top-level deep sets update the root's type.
+    #[test]
+    fn test_top_level_deep_set_updates_the_root_type() {
+        let (errors, warnings) = codes(
+            r#"
+            ::test ns
+            cfg {port: "unset"}
+            cfg.port 8080
+            cfg.host "localhost"
+            a add(cfg.port, 1)
+            b concat(cfg.host, ":x")
+            m {a: 1}
+            m.a "str"
+            c add(m.a, 1)
+            "#,
+        );
+        assert_eq!(errors, vec!["type-mismatch"]);
+        assert!(!warnings.contains(&"unknown-field"), "{warnings:?}");
+    }
+
+    // S-F3: a rebinding to a value of unknown type doesn't keep the
+    // earlier type for other namespaces.
+    #[test]
+    fn test_rebinding_drops_the_earlier_type() {
+        let errors = compile_files_and_get_errors(&[
+            (
+                "a.hot",
+                "::demo::a ns\nread fn () { \"s\" }\nx 5\nx read()\n",
+            ),
+            ("b.hot", "::demo::b ns\nr concat(::demo::a/x, \"!\")\n"),
+        ]);
+        assert!(errors.is_empty(), "{errors:?}");
+    }
+
+    // S-F4: a top-level read of a later binding is an error; functions and
+    // types are bound before anything runs.
+    #[test]
+    fn test_top_level_use_before_definition() {
+        let (errors, _) = codes("::test ns\ny add(x, 1)\nx 5\n");
+        assert_eq!(errors, vec!["use-before-definition"]);
+
+        let (errors, _) = codes(
+            r#"
+            ::test ns
+            y f(1)
+            f fn (a: Int): Int { add(a, x) }
+            x 5
+            T2 type { a: Int }
+            z T2({a: 1})
+            "#,
+        );
+        assert!(errors.is_empty(), "{errors:?}");
+    }
+
+    // S-F5: a variant whose payload is `T?` reads through to `T`.
+    #[test]
+    fn test_optional_record_payload_reads_through() {
+        let (errors, _) = codes(
+            r#"
+            ::test ns
+            Shipped type { id: Str, receipt: Str }
+            E enum { A(Shipped?), B }
+            show fn (s: Shipped): Str { s.receipt }
+            v E.A({id: "x", receipt: "r"})
+            out match v {
+                E.A => { show(v) }
+                E.B => { "b" }
+            }
+            "#,
+        );
+        assert!(errors.is_empty(), "{errors:?}");
+    }
+
+    // S-F6: a scalar member of a union doesn't hide an unknown field.
+    #[test]
+    fn test_unknown_field_on_a_union_with_scalar_members() {
+        let (_, warnings) = codes(
+            r#"
+            ::test ns
+            Draft type { id: Str }
+            b fn (x: Draft | Null): Any { x.nope }
+            d fn (x: Draft | Str): Any { x.nope }
+            "#,
+        );
+        assert_eq!(count(&warnings, "unknown-field"), 2, "{warnings:?}");
+    }
+
+    // S-B5: a path read through a qualified name is checked.
+    #[test]
+    fn test_qualified_path_reads_are_checked() {
+        let (_, warnings) = compile_files(&[
+            ("a.hot", "::demo::a ns\ncfg {port: 8080}\n"),
+            ("b.hot", "::demo::b ns\n::a ::demo::a\nr ::a/cfg.nope\n"),
+        ]);
+        let warnings: Vec<_> = warnings.iter().map(CompilerError::code).collect();
+        assert!(warnings.contains(&"unknown-field"), "{warnings:?}");
+    }
+
+    // Cosmetic: one unresolved-type per parameter; the arity error names
+    // the nearest arity; a nested function's mismatch names it.
+    #[test]
+    fn test_diagnostic_details() {
+        let (errors, _) = codes("::test ns\np fn (a: Strr): Str { \"p\" }\n");
+        assert_eq!(errors, vec!["unresolved-type"]);
+
+        let errors = errors_of(
+            "::test ns\nf fn (a: Int): Int { a }, (a: Int, b: Int, c: Int, d: Int): Int { a }\nr f(1, 2, 3, 4, 5)\n",
+        );
+        assert!(
+            errors
+                .iter()
+                .any(|e| matches!(e, CompilerError::ArityMismatch { expected: 4, .. })),
+            "{errors:?}"
+        );
+
+        let warnings = compile_and_get_warnings(
+            "::test ns\nouter fn (xs: Vec<Int>): Int {\n  g fn (x: Int): Int { \"nope\" }\n  1\n}\n",
+        );
+        assert!(
+            warnings.iter().any(|w| matches!(
+                w,
+                CompilerError::AnnotationMismatch { name, .. } if name == "g"
+            )),
+            "{warnings:?}"
+        );
+
+        let errors = errors_of("::test ns\nFruit type open \"a\" | \"b\"\nFruit type \"c\"\n");
+        let mismatches: Vec<_> = errors
+            .iter()
+            .filter(|e| matches!(e, CompilerError::OpenLiteralUnionMismatch { .. }))
+            .collect();
+        assert_eq!(mismatches.len(), 1, "{errors:?}");
+        assert!(mismatches[0].location().is_some(), "{errors:?}");
     }
 }

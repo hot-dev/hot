@@ -25,7 +25,10 @@ fn () {
   assert(is-null(stats.fromdate))
   search ::search/SearchOutboundMessagesRequest({count: "10", offset: "0", recipient: "a+b@example.com"})
   assert(not(is-err(search)), "count, offset and one filter")
-  assert(is-err(::search/SearchOutboundMessagesRequest({recipient: "a@example.com"})), "count and offset stay required, as Postmark requires them")
+  // Leaves out `count` and `offset` on purpose: a Map literal would fail
+  // `hot check`.
+  no-paging {recipient: "a@example.com"}
+  assert(is-err(::search/SearchOutboundMessagesRequest(no-paging)), "count and offset stay required, as Postmark requires them")
 }
 
 // A template is named by its id or its alias, not both.

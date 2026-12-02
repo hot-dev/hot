@@ -148,6 +148,9 @@ pub struct Compiler {
     /// ends). A call or reference by such a name resolves at runtime, where
     /// the lexical scope is checked before any function of the same name.
     local_names: Vec<String>,
+    /// True while a top-level binding's value compiles, outside any
+    /// function body: the names its blocks bind are locals too.
+    compiling_top_level_value: bool,
     /// Current file being compiled (for error reporting)
     current_file: Option<std::path::PathBuf>,
     /// Phase 1: Symbol table for function aliases (alias_name -> target_function_name)
@@ -376,6 +379,7 @@ impl Compiler {
             local_function_names: Vec::new(),
             enclosing_bindings: Vec::new(),
             local_names: Vec::new(),
+            compiling_top_level_value: false,
             current_file: None,
             symbol_table: IndexMap::new(),
             file_contents: AHashMap::new(),
@@ -1884,6 +1888,28 @@ impl Compiler {
 
     /// Compile a variable declaration
     fn compile_variable_declaration(
+        &mut self,
+        var: &Var,
+        value: &Value,
+    ) -> Result<RegisterId, String> {
+        if self.emitting_function_body {
+            return self.compile_variable_declaration_inner(var, value);
+        }
+        // A top-level binding's value may hold a block that binds names of
+        // its own (`r { inc (s) {...} inc("a") }`). A call by such a name
+        // reaches that local at runtime, as in a function body, so it is
+        // recorded as shadowing while the binding compiles (see
+        // `local_names`), and forgotten after it: the block's scope ends
+        // with it.
+        let local_names_len = self.local_names.len();
+        let saved = std::mem::replace(&mut self.compiling_top_level_value, true);
+        let result = self.compile_variable_declaration_inner(var, value);
+        self.compiling_top_level_value = saved;
+        self.local_names.truncate(local_names_len);
+        result
+    }
+
+    fn compile_variable_declaration_inner(
         &mut self,
         var: &Var,
         value: &Value,
@@ -8047,7 +8073,7 @@ impl Compiler {
             self.enclosing_bindings.push(name.to_string());
         }
 
-        if self.emitting_function_body {
+        if self.emitting_function_body || self.compiling_top_level_value {
             self.local_names.push(name.to_string());
         }
 
@@ -9043,7 +9069,7 @@ impl Compiler {
                     // Compile the value expression as a thunk (zero-arg lambda)
                     let thunk_reg = self.compile_expression_as_thunk(value_expr)?;
 
-                    if self.emitting_function_body {
+                    if self.emitting_function_body || self.compiling_top_level_value {
                         self.local_names.push(var_name.to_string());
                     }
 

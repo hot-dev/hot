@@ -114,7 +114,10 @@ meta ["test"] fn () {
 
 test-a-type-declared-twice-keeps-its-field-checks
 meta ["test"] fn () {
-    assert(is-err(Spot({x: 1})), "a missing field is an Err")
+    // A Map literal that leaves out a field is a check error, so the Map
+    // is built first.
+    partial {x: 1}
+    assert(is-err(Spot(partial)), "a missing field is an Err")
     assert-eq(10, Spot(1, 2).x, "custom constructor")
     assert-eq(1, Spot({x: 1, y: 2}).x, "default constructor")
     assert-eq(2, Pair(1, 2).b, "Map in a variable in a custom constructor")

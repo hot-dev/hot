@@ -367,6 +367,24 @@ fn union_members(type_def: &TypeDef) -> Option<Vec<Val>> {
     }
 }
 
+/// The members of a union, nested unions flattened.
+fn flatten_union<'t>(members: &'t [TypeExpr], out: &mut Vec<&'t TypeExpr>) {
+    for member in members {
+        match member {
+            TypeExpr::Union(inner) => flatten_union(inner, out),
+            other => out.push(other),
+        }
+    }
+}
+
+/// Whether two number literals are equal across Int and Dec (`1`, `1.0`).
+fn numbers_equal(a: &Val, b: &Val) -> bool {
+    match (a, b) {
+        (Val::Int(n), Val::Dec(d)) | (Val::Dec(d), Val::Int(n)) => fastnum::D256::from(*n) == *d,
+        _ => false,
+    }
+}
+
 fn val_text(val: &Val) -> String {
     match val {
         Val::Str(s) => format!("\"{s}\""),
@@ -1177,7 +1195,11 @@ impl<'a> Index<'a> {
     /// What is wrong with a literal for the type an annotation names, in
     /// `ns`, when bounded constant evaluation can tell.
     fn literal_problem(&self, ns: &str, annotation: &str, literal: &Val) -> Option<LiteralProblem> {
-        let name = match parse_type_annotation(annotation)? {
+        let parsed = parse_type_annotation(annotation)?;
+        if let TypeExpr::Union(members) = &parsed {
+            return self.union_literal_problem(ns, annotation, members, literal);
+        }
+        let name = match parsed {
             TypeExpr::Named(name) | TypeExpr::Simple(name) => name,
             TypeExpr::Optional(inner) if *literal != Val::Null => match *inner {
                 TypeExpr::Named(name) | TypeExpr::Simple(name) => name,
@@ -1230,6 +1252,114 @@ impl<'a> Index<'a> {
             help: None,
             warning: false,
         })
+    }
+
+    /// What is wrong with a literal for an inline union (`"a" | "b"`,
+    /// `Level | Null`, `Level | Int`): every member rules it out. A member
+    /// this can't judge, such as a struct, takes it. A union of built-in
+    /// types only is left to the type checker.
+    fn union_literal_problem(
+        &self,
+        ns: &str,
+        annotation: &str,
+        members: &[TypeExpr],
+        literal: &Val,
+    ) -> Option<LiteralProblem> {
+        let mut flat = Vec::new();
+        flatten_union(members, &mut flat);
+        let mut judged_by_value = false;
+        for member in &flat {
+            match self.member_takes_literal(ns, member, literal, &mut judged_by_value) {
+                Some(false) => {}
+                // Takes it, or can't tell.
+                _ => return None,
+            }
+        }
+        if !judged_by_value {
+            return None;
+        }
+        Some(LiteralProblem {
+            code: "constraint-violation",
+            message: format!(
+                "{} isn't one of the values of `{}`",
+                val_text(literal),
+                annotation.trim()
+            ),
+            help: None,
+            warning: false,
+        })
+    }
+
+    /// Whether a union member takes a literal: `Some(true)` or
+    /// `Some(false)` when that is certain, `None` otherwise.
+    /// `judged_by_value` is set for a member that rules out a literal by its
+    /// values (a literal type, a literal union, a refinement), which the
+    /// type checker doesn't see.
+    fn member_takes_literal(
+        &self,
+        ns: &str,
+        member: &TypeExpr,
+        literal: &Val,
+        judged_by_value: &mut bool,
+    ) -> Option<bool> {
+        let built_in = |name: &str| -> Option<bool> {
+            Some(match (name, literal) {
+                ("Any", _) => true,
+                ("Str", Val::Str(_))
+                | ("Int", Val::Int(_))
+                | ("Dec", Val::Dec(_) | Val::Int(_))
+                | ("Bool", Val::Bool(_))
+                | ("Null", Val::Null) => true,
+                // A whole Dec converts to an Int.
+                ("Int", Val::Dec(_)) => return None,
+                ("Str" | "Int" | "Dec" | "Bool" | "Null" | "Vec" | "Map" | "Bytes", _) => false,
+                _ => return None,
+            })
+        };
+        match member {
+            TypeExpr::Any => Some(true),
+            TypeExpr::Literal(lit) => {
+                *judged_by_value = true;
+                let value = literal_type_val(lit);
+                Some(value == *literal || numbers_equal(&value, literal))
+            }
+            TypeExpr::Builtin(builtin) => built_in(&builtin.to_string()),
+            TypeExpr::Optional(inner) => {
+                if *literal == Val::Null {
+                    return Some(true);
+                }
+                self.member_takes_literal(ns, inner, literal, judged_by_value)
+            }
+            TypeExpr::Named(name) | TypeExpr::Simple(name) => {
+                if let Some(taken) = built_in(name) {
+                    return Some(taken);
+                }
+                let key = self.type_key(ns, name)?;
+                let type_def = self.types.get(&key).copied()?;
+                if let Some(values) = self.literal_members.get(&key) {
+                    *judged_by_value = true;
+                    return Some(type_def.is_open || values.contains(literal));
+                }
+                type_def.refinement.as_ref()?;
+                *judged_by_value = true;
+                let type_ns = key.rsplit_once('/').map_or(ns, |(n, _)| n);
+                Some(self.literal_fails(type_ns, type_def, literal, 0).is_none())
+            }
+            TypeExpr::Union(members) => {
+                let mut flat = Vec::new();
+                flatten_union(members, &mut flat);
+                let mut all_reject = true;
+                for inner in flat {
+                    match self.member_takes_literal(ns, inner, literal, judged_by_value) {
+                        Some(true) => return Some(true),
+                        Some(false) => {}
+                        None => all_reject = false,
+                    }
+                }
+                all_reject.then_some(false)
+            }
+            TypeExpr::Generic(..) => None,
+        }
     }
 
     /// The record a constructor call builds: the type itself, or the payload
