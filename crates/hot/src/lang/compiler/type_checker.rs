@@ -628,12 +628,19 @@ struct PlainVariant {
 type LazyMasks = AHashMap<(String, usize, bool), Vec<Vec<bool>>>;
 
 /// How specifically a parameter takes its argument, as the VM's
-/// `overload_param_rank` ranks it; lower is more specific.
-const RANK_EXACT: u32 = 0;
-const RANK_LOOSE: u32 = 1;
-const RANK_ANY: u32 = 2;
-/// A declared name nothing resolves: it may stand for any value.
-const RANK_UNKNOWN: u32 = 3;
+/// `overload_param_rank` ranks it; lower is more specific. The VM ranks a
+/// refinement or literal union the argument satisfies ahead of these; the
+/// checker reads those types as their base, so it ranks them as the base.
+const RANK_EXACT: u32 = 1;
+/// A union or nullable type naming the argument's type, a record at `Map`,
+/// a plain Map at a record.
+const RANK_LOOSE: u32 = 2;
+/// A type the parameter converts the argument to (`Int` at `Dec`).
+const RANK_CONVERT: u32 = 3;
+const RANK_ANY: u32 = 4;
+/// A declared name nothing resolves: it may stand for any value. The VM
+/// counts it as `Any` in an overload's rank.
+const RANK_UNKNOWN: u32 = RANK_ANY;
 /// The argument reaches the parameter only through an arrow, which
 /// outweighs any number of parameters that take theirs as they are.
 const RANK_ARROW: u32 = 1 << 16;
@@ -8952,8 +8959,11 @@ impl TypeChecker {
             TypeExpr::Optional(inner) => {
                 if matches!(**inner, TypeExpr::Any) {
                     RANK_ANY
-                } else {
+                } else if matches!(actual, TypeExpr::Null | TypeExpr::Literal(LiteralType::Null))
+                {
                     RANK_LOOSE
+                } else {
+                    self.compatible_rank(inner, actual).max(RANK_LOOSE)
                 }
             }
             TypeExpr::Union(members) => members
@@ -8962,6 +8972,12 @@ impl TypeChecker {
                 .map(|member| self.compatible_rank(member, actual).max(RANK_LOOSE))
                 .min()
                 .unwrap_or(RANK_LOOSE),
+            // A Result parameter receives any argument as it is.
+            TypeExpr::Named(name)
+                if name.strip_prefix("::hot::type/").unwrap_or(name) == "Result" =>
+            {
+                RANK_ANY
+            }
             TypeExpr::Named(name)
                 if name != "Fn"
                     && !Self::names_result(param)
@@ -8971,6 +8987,23 @@ impl TypeChecker {
                 RANK_UNKNOWN
             }
             _ if self.exact_param(param, actual) => RANK_EXACT,
+            // Exact numbers convert: an Int at `Dec`, a whole Dec at `Int`.
+            TypeExpr::Dec
+                if matches!(
+                    actual,
+                    TypeExpr::Int | TypeExpr::Literal(LiteralType::Int(_))
+                ) =>
+            {
+                RANK_CONVERT
+            }
+            TypeExpr::Int
+                if matches!(
+                    actual,
+                    TypeExpr::Dec | TypeExpr::Literal(LiteralType::Dec(_))
+                ) =>
+            {
+                RANK_CONVERT
+            }
             _ => RANK_LOOSE,
         }
     }
@@ -8987,6 +9020,8 @@ impl TypeChecker {
             | (TypeExpr::Byte, TypeExpr::Byte)
             | (TypeExpr::Vec(_), TypeExpr::Vec(_))
             | (TypeExpr::Map(_, _), TypeExpr::Map(_, _))
+            // A plain record is a Map, as the VM dispatches it.
+            | (TypeExpr::Map(_, _), TypeExpr::Record { nominal: false, .. })
             | (TypeExpr::Function(_, _), TypeExpr::Function(_, _)) => true,
             (TypeExpr::Literal(a), TypeExpr::Literal(b)) => a == b,
             (TypeExpr::Named(name), TypeExpr::Function(_, _)) => name == "Fn",

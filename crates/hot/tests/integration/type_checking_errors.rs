@@ -5322,6 +5322,63 @@ mod type_checker_review_static_a {
         );
     }
 
+    /// S-C2: the checker ranks overloads as the VM does, so a call the VM
+    /// settles doesn't warn: a Map literal is a `Map` before it is a record,
+    /// and a union naming the argument's type beats a conversion.
+    #[test]
+    fn s_c2_overloads_the_vm_settles_do_not_warn() {
+        let source = r#"
+            ::demo::x ns
+            User type { id: Int }
+            f fn
+              (x: Map): Str { "map" },
+              (x: User): Int { 1 }
+            r f({id: 1})
+            g fn
+              (x: Int | Str): Str { "union" },
+              (x: Dec): Int { 1 }
+            s g(1)
+        "#;
+        let warnings = compile_and_get_warnings(source);
+        assert!(
+            !warning_codes(&warnings).contains(&"ambiguous-overload"),
+            "Got: {warnings:?}"
+        );
+    }
+
+    /// A literal is reported against a refinement or literal union only
+    /// when no overload of the call takes it: the VM runs `(x: Int)` for
+    /// `-5` and `(x: Str)` for `"kiwi"`.
+    #[test]
+    fn literal_checks_follow_overload_dispatch() {
+        let source = r#"
+            ::demo::x ns
+            Pos type Int where gt(%, 0)
+            Fruit type "apple" | "banana"
+            h1 fn
+              (x: Pos): Str { "pos" },
+              (x: Int): Str { "int" }
+            a h1(-5)
+            h2 fn
+              (x: Fruit): Str { "fruit" },
+              (x: Str): Str { "str" }
+            b h2("kiwi")
+        "#;
+        let errors = compile_and_get_type_errors(source);
+        assert!(errors.is_empty(), "Got: {errors:?}");
+
+        let source = r#"
+            ::demo::x ns
+            Pos type Int where gt(%, 0)
+            h1 fn
+              (x: Pos): Str { "pos" },
+              (x: Str): Str { "str" }
+            a h1(-5)
+        "#;
+        let errors = compile_and_get_type_errors(source);
+        assert_eq!(errors.len(), 1, "no overload takes -5: {errors:?}");
+    }
+
     /// S-A3: a record-payload variant keeps the fields its constructor is
     /// given, as a struct does, so reading them doesn't warn.
     #[test]

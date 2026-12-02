@@ -166,6 +166,38 @@ fn literal(value: &Value) -> Option<&Val> {
     }
 }
 
+/// Whether an annotation that names only built-in types (`Str`,
+/// `Int | Null`) rules out a literal of another kind. A whole Dec is an Int
+/// and an Int a Dec, as a parameter converts them. Other types are left to
+/// `literal_problem`.
+fn literal_kind_rules_out(ty: &TypeExpr, literal: &Val) -> bool {
+    let fits = |name: &str| match name.rsplit('/').next().unwrap_or(name) {
+        "Int" => matches!(literal, Val::Int(_))
+            || matches!(literal, Val::Dec(d) if d.floor() == *d),
+        "Dec" => matches!(literal, Val::Int(_) | Val::Dec(_)),
+        "Str" => matches!(literal, Val::Str(_)),
+        "Bool" => matches!(literal, Val::Bool(_)),
+        "Null" => matches!(literal, Val::Null),
+        _ => false,
+    };
+    let builtin = |name: &str| {
+        matches!(
+            name.rsplit('/').next().unwrap_or(name),
+            "Int" | "Dec" | "Str" | "Bool" | "Null" | "Vec" | "Map" | "Bytes"
+        )
+    };
+    match ty {
+        TypeExpr::Simple(name) | TypeExpr::Named(name) => builtin(name) && !fits(name),
+        TypeExpr::Builtin(b) => !fits(&b.to_string()),
+        TypeExpr::Generic(name, _) => matches!(name.as_str(), "Vec" | "Map"),
+        TypeExpr::Optional(inner) => {
+            !matches!(literal, Val::Null) && literal_kind_rules_out(inner, literal)
+        }
+        TypeExpr::Union(members) => members.iter().all(|m| literal_kind_rules_out(m, literal)),
+        TypeExpr::Literal(_) | TypeExpr::Any => false,
+    }
+}
+
 /// A scalar literal, when a Map literal's entry is one.
 fn scalar_literal(val: &Val) -> Option<&Val> {
     match val {
@@ -1188,20 +1220,59 @@ impl<'a> Index<'a> {
                 }
             }
             Some((_, Value::Fn(defs))) => {
-                let Some(def) = defs
+                // Overloads dispatch on their arguments, so a literal is
+                // reported only when every overload of the call's arity
+                // refuses the call: by a literal its type rules out, or by
+                // one of another kind (left to the type checker to report).
+                let fitting: Vec<&FnDef> = defs
                     .iter()
-                    .find(|d| d.args.args.len() == call.args.len() && !d.args.variadic)
-                else {
-                    return;
-                };
-                for (arg, param) in call.args.iter().zip(&def.args.args) {
-                    let (Some(literal), Some(annotation)) =
-                        (literal(&arg.value), param.type_annotation.as_deref())
-                    else {
-                        continue;
-                    };
-                    let location = arg.src.as_ref().map(error_location).or(location.clone());
-                    self.check_literal_against(&callee_ns, annotation, literal, location, out);
+                    .filter(|d| {
+                        if d.args.variadic {
+                            call.args.len() + 1 >= d.args.args.len()
+                        } else {
+                            d.args.args.len() == call.args.len()
+                        }
+                    })
+                    .collect();
+                let mut reported: Option<Vec<(LiteralProblem, Option<ErrorLocation>)>> = None;
+                for def in fitting {
+                    if def.args.variadic {
+                        // Not judged here: it may take the call.
+                        return;
+                    }
+                    let mut problems = Vec::new();
+                    let mut refused = false;
+                    for (arg, param) in call.args.iter().zip(&def.args.args) {
+                        let (Some(literal), Some(annotation)) =
+                            (literal(&arg.value), param.type_annotation.as_deref())
+                        else {
+                            continue;
+                        };
+                        if let Some(problem) = self.literal_problem(&callee_ns, annotation, literal)
+                        {
+                            refused |= !problem.warning;
+                            let location =
+                                arg.src.as_ref().map(error_location).or(location.clone());
+                            problems.push((problem, location));
+                        } else if parse_type_annotation(annotation)
+                            .is_some_and(|ty| literal_kind_rules_out(&ty, literal))
+                        {
+                            refused = true;
+                        }
+                    }
+                    if !refused {
+                        // This overload takes the call; its warnings stand.
+                        for (problem, location) in problems {
+                            problem.report(String::new(), location, out);
+                        }
+                        return;
+                    }
+                    if reported.is_none() && !problems.is_empty() {
+                        reported = Some(problems);
+                    }
+                }
+                for (problem, location) in reported.into_iter().flatten() {
+                    problem.report(String::new(), location, out);
                 }
             }
             _ => {}

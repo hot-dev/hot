@@ -164,6 +164,10 @@ int-or-dec fn
 (x: Dec): Str { "dec" },
 (x: Int): Str { "int" }
 
+union-or-dec fn
+(x: Int | Str): Str { "union" },
+(x: Dec): Str { "dec" }
+
 test-conversions-rank-below-exact-types-in-either-order
 meta ["test"] fn () {
     assert-eq("dec", dec-first(identity(1)), "an Int at Dec")
@@ -172,6 +176,9 @@ meta ["test"] fn () {
     assert-eq("int", int-first(identity(Meters(5))), "a newtype at its base")
     assert-eq("int", int-or-dec(identity(1)), "an exact type over a conversion")
     assert-eq("dec", int-or-dec(identity(1.5)), "and the other way")
+    assert-eq("union", union-or-dec(identity(1)), "a union naming the type over a conversion")
+    assert-eq("union", union-or-dec(1), "a literal too")
+    assert-eq("dec", union-or-dec(1.5), "and a Dec its own type")
 }
 
 Aa type {
@@ -239,6 +246,26 @@ meta ["test"] fn () {
     assert(contains(halt-message(call-adult-or-c, [Person({age: 5})]), "No overload"), "one who isn't")
     assert-eq("pos", pos-or-int(identity(5)), "a Pos over an Int")
     assert-eq("int", pos-or-int(identity(-5)), "an Int that isn't one")
+    // `hot check` reports a literal only when no overload takes it.
+    assert-eq("int", pos-or-int(-5), "a literal that fails the refinement")
+    assert-eq("str", fruit-or-str("kiwi"), "a literal outside the union")
+    assert-eq("fruit", fruit-or-str("apple"), "and one inside it")
+}
+
+Fruit type "apple" | "banana"
+
+fruit-or-str fn
+(x: Fruit): Str { "fruit" },
+(x: Str): Str { "str" }
+
+map-or-record fn
+(x: Map): Str { "map" },
+(x: Aa): Str { "record" }
+
+test-a-plain-map-is-a-map-and-a-record-its-type
+meta ["test"] fn () {
+    assert-eq("map", map-or-record({a: 1}), "a Map literal")
+    assert-eq("record", map-or-record(Aa({a: 1})), "a record")
 }
 
 fn-or-str fn
