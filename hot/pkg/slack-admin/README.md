@@ -10,7 +10,7 @@ Add this to the `deps` in your `hot.hot` file:
 "hot.dev/slack-admin": "0.11.4"
 ```
 
-It depends on `hot.dev/slack` (1.1.0), which is installed with it.
+It depends on `hot.dev/slack` (1.2.3), which is installed with it.
 
 ## Setup
 

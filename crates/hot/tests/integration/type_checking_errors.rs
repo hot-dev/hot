@@ -6516,3 +6516,349 @@ plain fn (s: Str): Code { Code({code: need-int(s)}) }
         );
     }
 }
+
+/// Regressions from the PR #409 review (static checker: overload choice,
+/// match subjects, annotations, constructors and edge cases).
+#[cfg(test)]
+mod pr409_review_checker {
+    use super::*;
+
+    fn check(source: &str) -> (Vec<CompilerError>, Vec<CompilerError>) {
+        compile_files(&[("test.hot", source)])
+    }
+
+    fn codes(errors: &[CompilerError]) -> Vec<&'static str> {
+        errors.iter().map(CompilerError::code).collect()
+    }
+
+    fn ambiguous(warnings: &[CompilerError]) -> bool {
+        warnings.iter().any(|w| w.code() == "ambiguous-overload")
+    }
+
+    /// H12: an overload declaring a variant's own type beats one declaring
+    /// its enum, as the VM's tie-break does.
+    #[test]
+    fn variant_overload_beats_its_enum_without_ambiguity() {
+        for order in [
+            "f fn\n  (a: Action): Str { \"enum\" },\n  (a: Action.AddItem): Str { \"variant\" }\n",
+            "f fn\n  (a: Action.AddItem): Str { \"variant\" },\n  (a: Action): Str { \"enum\" }\n",
+        ] {
+            let source = format!(
+                "::test ns\nAction enum {{ AddItem(Str), Clear }}\n{order}r: Str f(Action.AddItem(\"x\"))\n"
+            );
+            let (errors, warnings) = check(&source);
+            assert!(errors.is_empty(), "{order}: {errors:?}");
+            assert!(!ambiguous(&warnings), "{order}: {warnings:?}");
+        }
+    }
+
+    /// H14: a `Fn` parameter declares a function argument's own type, ahead
+    /// of a union naming `Fn`.
+    #[test]
+    fn fn_parameter_beats_a_union_naming_fn() {
+        let source = "::test ns
+f fn
+  (cb: Fn): Str { \"fn\" },
+  (x: Fn | Str): Str { \"fn-or-str\" }
+r f((x) { x })
+";
+        let (errors, warnings) = check(source);
+        assert!(errors.is_empty(), "{errors:?}");
+        assert!(!ambiguous(&warnings), "{warnings:?}");
+    }
+
+    /// H15: a literal argument fits only the literal unions that list it,
+    /// written or piped.
+    #[test]
+    fn literal_argument_fits_only_unions_listing_it() {
+        let source = "::test ns
+A type \"a\" | \"b\"
+B type \"c\" | \"d\"
+handle fn
+  (x: A): Str { \"A\" },
+  (x: B): Str { \"B\" }
+r handle(\"c\")
+s \"a\" |> handle()
+";
+        let (errors, warnings) = check(source);
+        assert!(errors.is_empty(), "{errors:?}");
+        assert!(!ambiguous(&warnings), "{warnings:?}");
+
+        let source = "::test ns
+Fruit type \"apple\" | \"pear\"
+f fn (x: Fruit): Str { x }
+r \"plum\" |> f()
+";
+        let (errors, _) = check(source);
+        assert_eq!(codes(&errors), vec!["type-mismatch"], "{errors:?}");
+    }
+
+    /// H17: a top-level `Enum.Variant` annotation keeps the variant type
+    /// where another namespace reads the value.
+    #[test]
+    fn top_level_variant_annotation_is_the_variant() {
+        let (errors, _) = compile_files(&[
+            (
+                "a.hot",
+                "::test::a ns\nDir enum { Up, Down }\nx: Dir.Up Dir.Up\nneed-down fn (d: Dir.Down): Str { \"down\" }\n",
+            ),
+            (
+                "b.hot",
+                "::test::b ns\nr ::test::a/need-down(::test::a/x)\n",
+            ),
+        ]);
+        assert_eq!(codes(&errors), vec!["type-mismatch"], "{errors:?}");
+    }
+
+    /// H18: a function named after a type over a built-in one is a
+    /// constructor, so the literal it takes isn't reported.
+    #[test]
+    fn standalone_constructor_takes_its_literal() {
+        let source = "::test ns
+Meters type Int
+Meters fn (s: Str): Meters { Meters(length(s)) }
+m Meters(\"abc\")
+";
+        let (errors, _) = check(source);
+        assert!(errors.is_empty(), "{errors:?}");
+    }
+
+    /// A value of an enum isn't a function; a payload variant's
+    /// constructor is.
+    #[test]
+    fn enum_value_is_not_a_function() {
+        let source = "::test ns
+Dir enum { Up, Down }
+takes-fn fn (cb: Fn): Str { \"fn\" }
+d: Dir Dir.Up
+a takes-fn(d)
+";
+        let (errors, _) = check(source);
+        assert_eq!(codes(&errors), vec!["type-mismatch"], "{errors:?}");
+    }
+
+    /// A var import of a type names it by the importing namespace's path.
+    #[test]
+    fn reexported_type_resolves_by_its_import_path() {
+        let (errors, _) = compile_files(&[
+            ("a.hot", "::test::a ns\nPoint type { x: Int }\n"),
+            ("b.hot", "::test::b ns\nPoint ::test::a/Point\n"),
+            (
+                "c.hot",
+                "::test::c ns\nf fn (p: ::test::b/Point): Int { p.x }\nr f(::test::a/Point({x: 3}))\n",
+            ),
+        ]);
+        assert!(errors.is_empty(), "{errors:?}");
+    }
+
+    /// An arrow can't add a variant to a closed enum, whichever namespace
+    /// is registered first.
+    #[test]
+    fn closed_enum_arrow_is_reported_in_any_namespace_order() {
+        let (errors, _) = compile_files(&[
+            (
+                "a.hot",
+                "::test::a ns\nBird type { name: Str }\nBird -> ::test::z/Animal.Bird\n",
+            ),
+            ("z.hot", "::test::z ns\nAnimal enum { Dog, Cat }\n"),
+        ]);
+        assert!(
+            errors
+                .iter()
+                .any(|e| e.code() == "unresolved-type" && e.to_string().contains("closed enum")),
+            "{errors:?}"
+        );
+    }
+
+    /// `Order?` matches need an arm for each member and for null.
+    #[test]
+    fn nullable_union_and_variant_matches_need_null() {
+        let source = "::test ns
+Draft type { id: Int }
+Paid type { id: Int, receipt: Str }
+Order type Draft | Paid
+Action enum { AddItem(Int), Clear }
+opt-union fn (o: Order?): Str {
+  match o {
+    Draft => { \"draft\" }
+    Paid => { \"paid\" }
+  }
+}
+opt-variant fn (a: Action.AddItem?): Str {
+  match a {
+    Action.AddItem => { \"add\" }
+  }
+}
+";
+        let (errors, _) = check(source);
+        let missing: Vec<&Vec<String>> = errors
+            .iter()
+            .filter_map(|e| match e {
+                CompilerError::NonExhaustiveMatch {
+                    missing_variants, ..
+                } => Some(missing_variants),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            missing,
+            vec![&vec!["Null".to_string()], &vec!["null".to_string()]],
+            "{errors:?}"
+        );
+    }
+
+    /// `Map(record)` converts a record declared in another namespace.
+    #[test]
+    fn map_of_a_record_from_another_namespace() {
+        let (errors, _) = compile_files(&[
+            ("a.hot", "::test::a ns\nRec type { x: Int }\n"),
+            ("b.hot", "::test::b ns\nm Map(::test::a/Rec({x: 1}))\n"),
+        ]);
+        assert!(errors.is_empty(), "{errors:?}");
+    }
+
+    /// `Fn<A, R>` in a type alias or a record field is a function type,
+    /// which a `Fn` or `Fn<A, R>` parameter takes.
+    #[test]
+    fn fn_generic_in_alias_and_field_is_a_function() {
+        let source = "::test ns
+Handler type { run: Fn<Int, Str> }
+Mapper type Fn<Int, Str>
+takes-fn fn (cb: Fn): Str { \"fn\" }
+takes-typed fn (cb: Fn<Int, Str>): Str { \"typed\" }
+h Handler({run: (x) { \"a\" }})
+m: Mapper (x) { \"b\" }
+a takes-fn(h.run)
+b takes-typed(h.run)
+c takes-fn(m)
+d takes-typed(m)
+";
+        let (errors, warnings) = check(source);
+        assert!(errors.is_empty(), "{errors:?}");
+        assert!(
+            !warnings.iter().any(|w| w.code() == "annotation-mismatch"),
+            "{warnings:?}"
+        );
+    }
+
+    /// H16: a name a record-payload variant's arm matched still holds the
+    /// variant: it is its enum and its variant at a parameter, in a pipe
+    /// as in a call, at the top level as in a body, and a parameter of one
+    /// signature declaring the payload's type takes it too, as the VM's
+    /// parameter check reads it through.
+    #[test]
+    fn matched_record_payload_variant_keeps_its_type() {
+        let source = "::test ns
+Draft type { id: Int }
+Order enum { Draft(Draft), Placed(Draft) }
+takes-order fn (o: Order): Str { \"order\" }
+takes-draft fn (d: Draft): Str { \"draft\" }
+takes-variant fn (d: Order.Draft): Str { \"variant\" }
+ov fn
+  (o: Order): Str { \"ov-order\" },
+  (d: Draft): Str { \"ov-draft\" }
+order Order.Draft(Draft({id: 1}))
+a match order {
+  Order.Draft => { takes-order(order) }
+  _ => { \"other\" }
+}
+b match order {
+  Order.Draft => { order |> takes-order() }
+  _ => { \"other\" }
+}
+c match order {
+  Order.Draft => { takes-draft(order) }
+  _ => { \"other\" }
+}
+d match order {
+  Order.Draft => { takes-variant(order) }
+  _ => { \"other\" }
+}
+e: Int match order {
+  Order.Draft => { order.id }
+  _ => { 0 }
+}
+f match order {
+  Order.Draft => { ov(order) }
+  _ => { \"other\" }
+}
+g takes-draft(order)
+in-body fn (o: Order): Str {
+  match o {
+    Order.Draft => { o |> takes-order() }
+    _ => { \"other\" }
+  }
+}
+";
+        let (errors, warnings) = check(source);
+        assert!(errors.is_empty(), "{errors:?}");
+        assert!(!ambiguous(&warnings), "{warnings:?}");
+    }
+
+    /// H16: overload dispatch goes by the variant's tag, so overloads that
+    /// declare only payload-like records take no variant.
+    #[test]
+    fn overloads_of_payload_records_take_no_variant() {
+        let source = "::test ns
+Draft type { id: Int }
+Paid type { id: Int, r: Str }
+Order enum { Draft(Draft), Placed(Draft) }
+ov fn
+  (d: Draft): Str { \"ov-draft\" },
+  (p: Paid): Str { \"ov-paid\" }
+r ov(Order.Draft(Draft({id: 1})))
+";
+        let (errors, _) = check(source);
+        assert_eq!(codes(&errors), vec!["type-mismatch"], "{errors:?}");
+    }
+
+    /// A lone `Result.Ok` arm takes no `Err`, so the match may be null,
+    /// whatever its subject.
+    #[test]
+    fn lone_ok_arm_match_may_be_null() {
+        let source = "::test ns
+Dir enum { Up, Down }
+d: Dir Dir.Up
+x: Int match d { Result.Ok => { \"ok\" } }
+";
+        let (_, warnings) = check(source);
+        let shown: Vec<String> = warnings
+            .iter()
+            .filter(|w| w.code() == "annotation-mismatch")
+            .map(ToString::to_string)
+            .collect();
+        assert_eq!(shown.len(), 1, "{warnings:?}");
+        assert!(shown[0].contains("Str?"), "{shown:?}");
+    }
+
+    /// `Enum.Variant.callback(x)` calls what the path reads, not the
+    /// variant's constructor.
+    #[test]
+    fn call_through_a_variant_path_is_not_its_constructor() {
+        let source = "::test ns
+E enum { V(Int), U }
+r: Int E.V.callback(1)
+";
+        let (_, warnings) = check(source);
+        assert!(
+            !warnings
+                .iter()
+                .any(|w| matches!(w.code(), "annotation-mismatch" | "variant-as-payload")),
+            "{warnings:?}"
+        );
+    }
+
+    /// A record field's type is certain unless its own type has
+    /// constructors: a same-named function in another namespace isn't one.
+    #[test]
+    fn unrelated_same_named_function_leaves_a_field_certain() {
+        let (errors, _) = compile_files(&[
+            (
+                "a.hot",
+                "::test::a ns\nInner type { x: Int }\nOuter type { inner: Inner }\no Outer({inner: 5})\n",
+            ),
+            ("b.hot", "::test::b ns\nInner fn (s: Str): Str { s }\n"),
+        ]);
+        assert_eq!(codes(&errors), vec!["type-mismatch"], "{errors:?}");
+    }
+}
