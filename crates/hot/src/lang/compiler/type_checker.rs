@@ -416,14 +416,15 @@ impl TypeContext {
         self.functions
             .insert("::hot::math/sub".to_string(), math_sigs(1));
 
-        // String/Vec/Bytes concat is variadic (min 2 args). The actual stdlib signature
-        // accepts Vec | Str | Bytes uniformly across all positions; we use Any here so
-        // we don't reject legitimate calls just because we lost the precise overload.
+        // String/Vec/Bytes concat is variadic (min 2 args: two parameters and
+        // a rest one). The actual stdlib signature accepts Vec | Str | Bytes
+        // uniformly across all positions; we use Any here so we don't reject
+        // legitimate calls just because we lost the precise overload.
         self.functions.insert(
             "concat".to_string(),
             vec![FunctionSignature {
                 return_type: TypeExpr::Any,
-                parameter_types: vec![TypeExpr::Any, TypeExpr::Any],
+                parameter_types: vec![TypeExpr::Any, TypeExpr::Any, TypeExpr::Any],
                 variadic: true,
             }],
         );
