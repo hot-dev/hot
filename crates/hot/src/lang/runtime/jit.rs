@@ -4094,9 +4094,10 @@ unsafe fn hot_jit_call_vm_body(function_id: i64, args_ptr: *const i64, args_coun
     // Same runtime overload dispatch and implicit coercion as the
     // interpreter's CallUserFunction, with the arguments prepared for the
     // overload called.
-    let function_id = vm
-        .overload_for_args(function_id as u32, &args)
-        .unwrap_or(function_id as u32);
+    let function_id = match vm.overload_for_args(function_id as u32, &args) {
+        Ok(chosen) => chosen.unwrap_or(function_id as u32),
+        Err(err) => return vm_error_to_owned_val(err, error_capture),
+    };
     let target = crate::lang::runtime::vm::CallTarget::Function(function_id);
     let prepared = vm
         .prepare_call_args(target, args)

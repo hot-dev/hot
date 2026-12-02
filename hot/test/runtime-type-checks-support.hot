@@ -3,3 +3,9 @@
 ::hot::test::runtime-type-checks-support ns
 
 Pos type Int where gt(%, 100)
+
+User type {
+    name: Str
+}
+
+twice fn (x: Int): Int { mul(x, 2) }
