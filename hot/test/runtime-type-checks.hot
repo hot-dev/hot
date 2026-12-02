@@ -1,0 +1,310 @@
+// Runtime type checks: which tagged values pass built-in checks, the
+// constraint engine's container and `Fn` rules, how specs are compiled for
+// bindings, local functions and recursive types, and the checks that
+// construction and updates run.
+::hot::test::runtime-type-checks ns
+meta ["test"]
+
+::rtcdecoy ::hot::test::runtime-type-checks-support
+SupportPos ::hot::test::runtime-type-checks-support/Pos
+
+// Values reach their boundary at run time, where a literal would be
+// rejected by `hot check` already.
+dynamic fn (value: Any): Any {
+    value
+}
+
+// The kind of constraint error a result holds, or "ok".
+constraint-kind fn (lazy result: Any): Str {
+    forced do result
+    cond {
+        is-ok(forced) => { "ok" }
+        => {
+            match err-value(forced) {
+                ConstraintError.Violation => { "violation" }
+                ConstraintError.BudgetExceeded => { "budget" }
+                _ => { "other" }
+            }
+        }
+    }
+}
+
+Pos type Int where gt(%, 0)
+Big type Int where gt(%, 100)
+Meters type Int
+Tags type Vec<Str>
+Box type {
+    n: Int
+}
+
+Choice enum { Num(Int), Text(Str), None }
+
+takes-int fn (x: Int): Str { "ran" }
+takes-map fn (x: Map): Str { "ran" }
+
+// --- Engine ----------------------------------------------------------------
+
+test-variant-does-not-pass-a-built-in-check
+meta ["test"] fn () {
+    assert-eq("ok", constraint-kind(takes-int(dynamic(Meters(5)))), "a newtype over Int passes Int")
+    assert-eq("violation", constraint-kind(takes-int(dynamic(Choice.Num(5)))), "a variant carrying an Int doesn't")
+    IntField type {
+        n: Int
+    }
+
+    assert-eq("violation", constraint-kind(IntField({n: dynamic(Choice.Num(5))})), "nor does it at an Int field")
+}
+
+test-map-check-takes-records-only
+meta ["test"] fn () {
+    assert-eq("ok", constraint-kind(takes-map(dynamic({a: 1}))), "a plain map")
+    assert-eq("ok", constraint-kind(takes-map(dynamic(Box({n: 1})))), "a record")
+    assert-eq("violation", constraint-kind(takes-map(dynamic(Meters(5)))), "a newtype over Int")
+    assert-eq("violation", constraint-kind(takes-map(dynamic(Choice.Num(5)))), "a variant with a payload")
+    assert-eq("violation", constraint-kind(takes-map(dynamic(Choice.None))), "a unit variant")
+    assert-eq(true, is-map(Box({n: 1})), "is-map on a record")
+    assert-eq(false, is-map(Choice.Num(5)), "is-map on a variant")
+    assert-eq(false, is-map(Meters(5)), "is-map on a newtype")
+    assert-eq(true, is-type(Box({n: 1}), Map), "is-type Map on a record")
+}
+
+IntList type {
+    nums: Vec<Int>
+}
+
+Holds enum { Many(Vec<Int>) }
+Labels type {
+    tags: Vec<Str>
+}
+
+test-tagged-vec-checks-its-items
+meta ["test"] fn () {
+    assert-eq("violation", constraint-kind(IntList({nums: dynamic(Tags(["a"]))})), "a Tags of Str at Vec<Int>")
+    assert-eq("violation", constraint-kind(Holds.Many(dynamic(Tags(["a"])))), "and as a payload")
+    assert-eq(true, is-type(Labels({tags: Tags(["a"])}).tags, Tags), "a valid Tags passes and keeps its tag")
+}
+
+Tree type "leaf" | Vec<Tree>
+
+nest fn (depth: Int): Any {
+    reduce(range(0, depth), (acc, i) { [acc] }, "leaf")
+}
+
+takes-tree fn (t: Tree): Str { "ran" }
+
+test-deep-recursive-check-fails-instead-of-overflowing
+meta ["test"] fn () {
+    assert-eq("ok", constraint-kind(takes-tree(dynamic(nest(10)))), "a shallow tree")
+    assert-eq("budget", constraint-kind(takes-tree(dynamic(nest(20000)))), "a tree too deep to check")
+}
+
+Callback type Fn where (f) { true }
+OrNone type Fn | "none"
+
+test-fn-spec-takes-functions-only
+meta ["test"] fn () {
+    assert-eq("ok", constraint-kind(Callback(takes-int)), "a function value")
+    assert-eq("ok", constraint-kind(Callback(dynamic("::hot::test::runtime-type-checks/takes-int"))), "a name that resolves")
+    assert-eq("violation", constraint-kind(Callback(dynamic("definitely-not-a-function"))), "a name that doesn't")
+    assert-eq("violation", constraint-kind(OrNone(dynamic("nope"))), "in a union")
+    assert-eq("ok", constraint-kind(OrNone(dynamic("none"))), "the literal member")
+}
+
+// --- Specs -----------------------------------------------------------------
+
+g fn (x: Pos): Str { "top" }
+
+shadowing-caller fn (p: Pos): Str {
+    g fn (x: Big): Str { "local" }
+    g(p)
+}
+
+test-local-function-takes-no-proof-of-a-top-level-one
+meta ["test"] fn () {
+    assert-eq("violation", constraint-kind(shadowing-caller(dynamic(5))), "the local `g` checks Big")
+    assert-eq("local", shadowing-caller(dynamic(500)), "and runs when it passes")
+}
+
+test-parallel-bindings-are-checked
+meta ["test"] fn () {
+    bad-pos parallel {
+        a: Pos dynamic(-1)
+    }
+
+    assert-eq("violation", constraint-kind(bad-pos.a), "a refinement binding")
+    good parallel {
+        a: Pos dynamic(3)
+    }
+
+    assert-eq(3, good.a, "a passing binding")
+}
+
+// `Beta` is declared after `Alpha`, which reaches it before it's known.
+Alpha type {
+    b: Beta?,
+    p: Pos
+}
+
+Beta type {
+    a: Alpha?
+}
+
+takes-beta fn (x: Beta): Str { "ran" }
+
+test-recursive-records-are-checked-in-either-order
+meta ["test"] fn () {
+    assert-eq("violation", constraint-kind(takes-beta(dynamic({a: {b: null, p: -1}}))), "Beta through Alpha")
+    assert-eq("ok", constraint-kind(takes-beta(dynamic({a: {b: null, p: 1}}))), "a valid Beta")
+}
+
+Shape enum { Sq(Int), Pt, Hole } where (s) { and(not(eq(s, Shape.Sq(0))), not(eq(s, Shape.Hole))) }
+
+test-enum-where-runs-when-a-variant-is-built
+meta ["test"] fn () {
+    assert-eq("violation", constraint-kind(Shape.Sq(dynamic(0))), "the invariant fails")
+    assert-eq("ok", constraint-kind(Shape.Sq(dynamic(2))), "the invariant passes")
+    assert-eq("violation", constraint-kind(Shape.Hole), "a unit variant")
+    assert-eq("ok", constraint-kind(Shape.Pt), "another unit variant")
+}
+
+support-pos fn (x: ::rtcdecoy/Pos): Str { "ran" }
+imported-pos fn (x: SupportPos): Str { "ran" }
+Wide type SupportPos | "none"
+
+is-wide fn (x: Any): Bool {
+    match x {
+        Wide => { true }
+        _ => { false }
+    }
+}
+
+test-namespace-alias-and-var-imports-reach-the-right-type
+meta ["test"] fn () {
+    assert-eq("violation", constraint-kind(support-pos(dynamic(50))), "the alias's Pos is gt 100")
+    assert-eq("ok", constraint-kind(support-pos(dynamic(500))), "and passes above it")
+    assert-eq("violation", constraint-kind(imported-pos(dynamic(50))), "through a var import")
+    assert-eq(true, is-wide(dynamic(500)), "a composed alias of an imported refinement matches")
+    assert-eq(false, is-wide(dynamic(50)), "and doesn't match what fails it")
+}
+
+// --- Construction and updates ----------------------------------------------
+
+Inner type {
+    n: Pos
+}
+
+Ev enum { R(Inner), V(Pos) }
+Holder type {
+    e: Ev
+}
+
+set-payload fn (n: Any): Any {
+    ev Ev.R({n: 1})
+    ev.n n
+    ev
+}
+
+test-variant-updates-check-the-payload
+meta ["test"] fn () {
+    ev Ev.R({n: 1})
+    assert-eq("violation", constraint-kind(assoc-in(Holder({e: ev}), ["e", "n"], dynamic(0))), "assoc-in through a record")
+    assert-eq("violation", constraint-kind(update-in(Holder({e: ev}), ["e", "n"], (n) { dynamic(-4) })), "update-in through a record")
+    assert-eq("violation", constraint-kind(set-payload(dynamic(0))), "a deep-path set")
+    assert-eq(2, assoc-in(Holder({e: ev}), ["e", "n"], 2).e.n, "a valid update")
+    // A variant isn't a Map, so `assoc` and `merge` don't take one.
+    assert-eq(false, is-map(ev), "is-map on a record-payload variant")
+}
+
+Aa type {
+    x: Int
+} where gt(%.x, 0)
+Cc type {
+    z: Int
+}
+
+Cc -> Aa fn (c: Cc): Aa { Aa({x: c.z}) }
+
+test-constrained-record-takes-arrows-and-reports-missing-fields
+meta ["test"] fn () {
+    assert-eq(5, Aa(Cc({z: 5})).x, "the arrow runs before the check")
+    r Aa(dynamic({}))
+    assert-eq(true, contains(err-value(r).message, "missing"), "a missing field reads as missing")
+    assert-eq("violation", constraint-kind(Aa(dynamic({x: 0}))), "the invariant still runs")
+}
+
+Plain type {
+    i: Inner?
+}
+
+test-merge-checks-typed-values-under-the-keys-it-writes
+meta ["test"] fn () {
+    holder {i: Inner({n: 1})}
+    assert-eq("violation", constraint-kind(merge(holder, dynamic({i: {n: 0}}))), "a plain holder")
+    assert-eq("violation", constraint-kind(merge(Plain({i: Inner({n: 1})}), dynamic({i: {n: 0}}))), "a typed holder")
+}
+
+deep-set-through-plain fn (): Any {
+    m {i: Inner({n: 1})}
+    m.i.n dynamic(0)
+    m
+}
+
+deep-set-through-typed fn (): Any {
+    p Plain({i: Inner({n: 1})})
+    p.i.n dynamic(0)
+    p
+}
+
+test-deep-set-returns-the-failed-update
+meta ["test"] fn () {
+    r deep-set-through-plain()
+    assert-eq(true, is-err(r), "the function returns the error")
+    assert-eq(true, contains(err-value(r).message, "Pos"), "naming the refinement")
+    t deep-set-through-typed()
+    assert-eq(true, contains(err-value(t).message, "Pos"), "under a typed record too")
+}
+
+Rec type {
+    x: Int
+}
+fn (a: Int, b: Int): Rec { Rec({x: add(a, b)}) }
+
+// Extra constructor arguments halt the call; the VM tests cover them.
+test-custom-constructor-still-takes-its-arity
+meta ["test"] fn () {
+    assert-eq(3, Rec(1, 2).x, "the custom constructor")
+}
+
+Lbl type Str
+Lbl type fn (n: Int): Lbl { Lbl(Str(n)) }
+
+NextLine type Str
+fn (n: Int): NextLine { NextLine(Str(n)) }
+
+LblHolder type {
+    l: Lbl
+}
+
+test-newtype-with-custom-constructor-takes-its-base
+meta ["test"] fn () {
+    assert-eq(Lbl("a"), Lbl(dynamic("a")), "the base")
+    assert-eq("5", untype(Lbl(5)), "the custom constructor")
+    assert-eq("a", untype(LblHolder({l: "a"}).l), "a field built from the base")
+    assert-eq("7", untype(NextLine(7)), "a constructor on the next line")
+    assert-eq("b", untype(NextLine("b")), "keeps the base")
+}
+
+Person type {
+    name: Str,
+    age: Int
+} where gte(%.age, 0)
+
+test-updates-check-written-field-types
+meta ["test"] fn () {
+    p Person({name: "a", age: 1})
+    assert-eq("violation", constraint-kind(assoc(p, "name", dynamic(12345))), "assoc of a wrong type")
+    assert-eq("violation", constraint-kind(update(p, "age", (a) { dynamic("x") })), "update to a wrong type")
+    assert-eq("violation", constraint-kind(merge(p, dynamic({name: 1}))), "merge of a wrong type")
+    assert-eq(2, assoc(p, "age", 2.0).age, "an exact conversion")
+    assert-eq(true, is-int(assoc(p, "age", dynamic(2.0)).age), "stores the converted value")
+}
