@@ -814,13 +814,17 @@ struct OverloadSet {
 const OVERLOAD_RANK_REFINED: u32 = 0;
 const OVERLOAD_RANK_EXACT: u32 = 1;
 /// A union or nullable type naming the argument's type, a record at `Map`,
-/// or a type the parameter converts the argument to: an `Int` at `Dec`, a
-/// whole `Dec` at `Int`, a type over a built-in one at that built-in one.
+/// or a plain Map at a record.
 const OVERLOAD_RANK_LOOSE: u32 = 2;
-const OVERLOAD_RANK_ANY: u32 = 3;
+/// A type the parameter converts the argument to: an `Int` at `Dec`, a
+/// whole `Dec` at `Int`, a type over a built-in one at that built-in one, a
+/// built-in value at a type over it. Behind a union naming the argument's
+/// own type, so `(x: Int | Str)` takes 1 over `(x: Dec)`.
+const OVERLOAD_RANK_CONVERT: u32 = 3;
+const OVERLOAD_RANK_ANY: u32 = 4;
 /// A type name no declaration here resolves. It accepts, as gradual typing
 /// does, behind `Any`; see `OverloadFit`.
-const OVERLOAD_RANK_UNKNOWN: u32 = 4;
+const OVERLOAD_RANK_UNKNOWN: u32 = 5;
 /// A built-in type the argument reaches only through an arrow. It outweighs any
 /// number of parameters that accept their arguments as they are.
 const OVERLOAD_RANK_ARROW: u32 = 1 << 16;
@@ -1041,7 +1045,7 @@ fn overload_param_rank(
                         kind == "Any" || converts(kind)
                     })
                 });
-            accepted.then_some(OVERLOAD_RANK_LOOSE)
+            accepted.then_some(OVERLOAD_RANK_CONVERT)
         } else if path == "::hot::type/Result" {
             // A Result parameter receives any argument as it is.
             Some(OVERLOAD_RANK_ANY)
@@ -1063,7 +1067,7 @@ fn overload_param_rank(
                     || (optional && actual == "Null")
                     || matches!((kind, actual), ("Int", "Dec") | ("Dec", "Int"))
             });
-            accepted.then_some(OVERLOAD_RANK_LOOSE)
+            accepted.then_some(OVERLOAD_RANK_CONVERT)
         } else if types.program.resolved_type_kind(path).is_some() {
             // A declared type the argument isn't.
             None
@@ -14618,23 +14622,28 @@ mod tests {
         );
         assert_eq!(
             rank("Int", "::a/Meters"),
-            Some(OVERLOAD_RANK_LOOSE),
+            Some(OVERLOAD_RANK_CONVERT),
             "a newtype at its base"
         );
         assert_eq!(
             rank("Dec", "Int"),
-            Some(OVERLOAD_RANK_LOOSE),
+            Some(OVERLOAD_RANK_CONVERT),
             "an Int at Dec"
         );
         assert_eq!(
             rank("Int", "Dec"),
-            Some(OVERLOAD_RANK_LOOSE),
+            Some(OVERLOAD_RANK_CONVERT),
             "a Dec at Int"
         );
         assert_eq!(rank("Int", "Int"), Some(OVERLOAD_RANK_EXACT));
         assert_eq!(
-            rank("::a/Num", "Int"),
+            rank("Int | Str", "Int"),
             Some(OVERLOAD_RANK_LOOSE),
+            "a union naming the argument's own type beats a conversion"
+        );
+        assert_eq!(
+            rank("::a/Num", "Int"),
+            Some(OVERLOAD_RANK_CONVERT),
             "a plain value at a newtype"
         );
         assert_eq!(rank("::a/Num", "Bool"), None);
