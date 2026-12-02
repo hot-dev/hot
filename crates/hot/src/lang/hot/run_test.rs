@@ -1336,7 +1336,11 @@ f fn (n: Any): Int {
                     .iter()
                     .position(|function| function.name == "::t/f")
                     .expect("the function exists");
-                let plans = detect_compilable_pipelines(&program.functions[id].instructions, program);
+                let plans = detect_compilable_pipelines(
+                    &program.functions[id].instructions,
+                    program,
+                    Some(&program.functions[id]),
+                );
                 let [plan] = plans.as_slice() else {
                     panic!("expected one pipeline, found {plans:?}");
                 };
@@ -7101,6 +7105,98 @@ caller(true)"#;
                 !text.contains("caller-completed"),
                 "{mode}: the caller continued past the halt: {text}"
             );
+        }
+    }
+
+    /// The interpreter, the VM's default and code compiled from the first
+    /// call give the same value, or the same failure, for `source`.
+    fn same_in_every_jit_mode(source: &str) -> Result<Val, String> {
+        // A failure's message, without where the interpreter stopped.
+        let run = |conf: Option<Val>| {
+            compile_and_run_with_std_conf(source, conf)
+                .map_err(|err| err.split(", location:").next().unwrap_or("").to_string())
+        };
+        let interpreted = run(Some(val!({"jit": {"mode": "disabled"}})));
+        let default = run(None);
+        let compiled = run(Some(val!({"jit": {"threshold": 1}})));
+        assert_eq!(default, interpreted, "default vs interpreted for:\n{source}");
+        assert_eq!(compiled, interpreted, "compiled vs interpreted for:\n{source}");
+        interpreted
+    }
+
+    // Compiled `add` and the like refused a numeric newtype's value, which
+    // hot-std's function unwraps at its parameter, and reported the native's
+    // refusal rather than the sum.
+    #[test]
+    fn compiled_arithmetic_takes_numeric_newtypes() {
+        let source = r#"::t ns
+Meters type Int
+Cash type Dec
+f fn (x: Meters): Vec {
+    [add(x, 1), sub(x, 1), mul(x, 2), div(x, 2), mod(x, 4), lt(x, 10), gt(x, 10)]
+}
+g fn (x: Cash): Any { add(x, 1.5) }
+bad fn (x: Any): Bool { is-err(add(x, 1)) }
+first(map(range(0, 3), (i) { [f(Meters(5)), g(Cash(2.5)), bad("s")] }))
+"#;
+        let value = same_in_every_jit_mode(source).expect("the program runs");
+        let dec = |tenths: i64| Val::Dec(fastnum::D256::from(tenths) / fastnum::D256::from(10));
+        let sums = Val::vec(vec![
+            val!(6),
+            val!(4),
+            val!(10),
+            dec(25),
+            val!(1),
+            val!(true),
+            val!(false),
+        ]);
+        assert_eq!(value, Val::vec(vec![sums, dec(40), val!(true)]));
+    }
+
+    // A newtype over a numeric newtype reaches hot-std's `add` as the
+    // interpreter's call does, whatever that call makes of it.
+    #[test]
+    fn compiled_arithmetic_takes_nested_newtypes_as_the_interpreter_does() {
+        let source = r#"::t ns
+Meters type Int
+Box type Any
+f fn (x: Any): Any { add(x, 1) }
+first(map(range(0, 3), (i) { f(Box(Meters(5))) }))
+"#;
+        let _ = same_in_every_jit_mode(source);
+    }
+
+    // A self call prepares its arguments left to right, every one before any
+    // arrow runs, as the interpreter's call does: compiled code halted on an
+    // argument for a raw parameter before an earlier one, and ran an
+    // argument's arrow before a later argument's Err halted.
+    #[test]
+    fn compiled_self_calls_halt_on_the_first_err_before_any_arrow() {
+        let raw_after_owned = r#"::t ns
+e1 fn (n: Int): Any { if(gt(n, 2), err("first"), "s") }
+e2 fn (n: Int): Any { if(gt(n, 2), err("second"), add(n, 1)) }
+lp fn (a: Any, n: Int): Any { if(gt(n, 5), a, lp(e1(n), e2(n))) }
+lp("x", 0)
+"#;
+        let err = same_in_every_jit_mode(raw_after_owned).expect_err("the first Err halts");
+        assert!(err.contains("first"), "{err}");
+        let arrow_before_err = r#"::t ns
+Meters type { v: Int }
+Str -> Meters fn (s: Str): Meters {
+    if(eq(s, "3"), fail("the arrow ran"), Meters({v: length(s)}))
+}
+e2 fn (n: Int): Any { if(gt(n, 2), err("second"), "t") }
+lp fn (m: Meters, b: Any, n: Int): Any {
+    if(gt(n, 5), [m, b], lp(Str(n), e2(n), add(n, 1)))
+}
+nt fn (m: Meters, b: Any, n: Int): Any {
+    if(gt(n, 5), [m, b], first([nt(Str(n), e2(n), add(n, 1))]))
+}
+"#;
+        for call in ["lp", "nt"] {
+            let source = format!("{arrow_before_err}{call}(Meters({{v: 0}}), \"y\", 0)\n");
+            let err = same_in_every_jit_mode(&source).expect_err("the Err halts");
+            assert!(err.contains("second") && !err.contains("arrow ran"), "{call}: {err}");
         }
     }
 
