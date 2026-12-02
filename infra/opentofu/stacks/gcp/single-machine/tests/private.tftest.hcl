@@ -832,8 +832,8 @@ run "provisioned_buckets" {
     }
   }
   assert {
-    condition     = google_storage_bucket.storage["acme-hot-builds"].public_access_prevention == "enforced" && google_storage_bucket.storage["acme-hot-builds"].uniform_bucket_level_access && !google_storage_bucket.storage["acme-hot-builds"].force_destroy
-    error_message = "Provisioned buckets are private, IAM-only, and never emptied on destroy."
+    condition     = google_storage_bucket.storage["acme-hot-builds"].public_access_prevention == "enforced" && google_storage_bucket.storage["acme-hot-builds"].uniform_bucket_level_access && !google_storage_bucket.storage["acme-hot-builds"].force_destroy && google_storage_bucket.storage["acme-hot-builds"].location == "US-CENTRAL1"
+    error_message = "Provisioned buckets are private, IAM-only, default to the installation region, and are never emptied on destroy."
   }
   assert {
     condition     = google_storage_bucket.storage["acme-hot-builds"].versioning[0].enabled && length(google_storage_bucket.storage["acme-hot-builds"].lifecycle_rule) == 3 && contains(flatten([for rule in google_storage_bucket.storage["acme-hot-builds"].lifecycle_rule : [for c in rule.condition : coalesce(c.matches_prefix, [])]]), "builds/.uploads/")
@@ -1115,5 +1115,30 @@ run "api_order_and_address_upgrade" {
       "google_project_iam_member.snapshots",
     ] : strcontains(regex("(?s)depends_on = \\[(.*?)\\]", regex("(?s)resource \"google_compute_instance\" \"host\" \\{.*?\\n\\}", file("${path.module}/main.tf")))[0], grant)])
     error_message = "The agent acts on new metadata within a cycle, so the VM must change only once the host holds the grants its configuration relies on: otherwise an apply that sets storage can start a move the host cannot write."
+  }
+}
+
+run "provisioned_bucket_honors_explicit_gcs_location" {
+  command = plan
+  variables {
+    installation = {
+      "schema_version" : 1,
+      "name" : "hot-example",
+      "cloud" : "gcp",
+      "region" : "us-central1",
+      "zone" : "us-central1-a",
+      "host_image" : "projects/example-project/global/images/hot-host-amd64",
+      "project" : "example-project",
+      "app_hostname" : "app.hot.internal",
+      "api_hostname" : "api.hot.internal",
+      "storage" : {
+        "build" : { "backend" : "gcs", "bucket" : "acme-hot-builds-us", "prefix" : "builds", "provision" : true, "location" : "US" },
+        "file" : { "backend" : "local" }
+      }
+    }
+  }
+  assert {
+    condition     = google_storage_bucket.storage["acme-hot-builds-us"].location == "US" && !contains(keys(local.host_config.storage.build), "location")
+    error_message = "Explicit storage.<role>.location sets the GCS bucket location while keeping host metadata unchanged."
   }
 }

@@ -121,14 +121,16 @@ variable "installation" {
     app_exposure = optional(string, "private")
     api_exposure = optional(string, "private")
     # Each role uses local disk, or S3 or GCS. With provision, the stack
-    # creates the bucket (in the installation's own cloud and region) and
-    # keeps noncurrent object versions for noncurrent_days; otherwise the
-    # bucket already exists and is never managed.
+    # creates the bucket (in the installation's own cloud and region, or in
+    # `location` for GCS such as US or NAM4) and keeps noncurrent object
+    # versions for noncurrent_days; otherwise the bucket already exists and is
+    # never managed.
     storage = object({
       build = object({
         backend         = string
         bucket          = optional(string, "")
         region          = optional(string, "")
+        location        = optional(string, "")
         prefix          = optional(string, "builds")
         provision       = optional(bool, false)
         noncurrent_days = optional(number, 30)
@@ -137,6 +139,7 @@ variable "installation" {
         backend         = string
         bucket          = optional(string, "")
         region          = optional(string, "")
+        location        = optional(string, "")
         prefix          = optional(string, "files")
         provision       = optional(bool, false)
         noncurrent_days = optional(number, 30)
@@ -259,10 +262,17 @@ variable "installation" {
     error_message = "A provisioned bucket is S3 in the installation's AWS region or GCS on GCP, with a valid bucket name and noncurrent_days between 1 and 3650."
   }
   validation {
+    condition = alltrue([for s in [var.installation.storage.build, var.installation.storage.file] :
+      s.location == "" || (s.backend == "gcs" && s.provision && can(regex("^([A-Za-z]{2,4}[0-9]?|[A-Za-z]+-[A-Za-z]+[0-9]+)$", s.location)))
+    ])
+    error_message = "storage.<role>.location is only for provisioned GCS buckets and must be a valid GCS region, dual-region, or multi-region (such as US, NAM4, or us-central1)."
+  }
+  validation {
     condition = (var.installation.storage.build.bucket != var.installation.storage.file.bucket || var.installation.storage.build.bucket == ""
       || (var.installation.storage.build.provision == var.installation.storage.file.provision
-    && var.installation.storage.build.noncurrent_days == var.installation.storage.file.noncurrent_days))
-    error_message = "Build and file storage sharing a bucket must agree on provision and noncurrent_days."
+        && var.installation.storage.build.noncurrent_days == var.installation.storage.file.noncurrent_days
+    && upper(var.installation.storage.build.location) == upper(var.installation.storage.file.location)))
+    error_message = "Build and file storage sharing a bucket must agree on provision, noncurrent_days, and location."
   }
   validation {
     condition     = alltrue([for e in [var.installation.app_exposure, var.installation.api_exposure] : contains(["private", "public"], e)])
@@ -616,6 +626,12 @@ locals {
 
 output "configuration" {
   value = var.installation
+}
+output "host_storage" {
+  description = "Storage configuration passed to hosts, without bucket-provisioning location so older host images and existing instance templates stay unchanged."
+  value = { for role, s in var.installation.storage : role => {
+    for k, v in s : k => v if k != "location"
+  } }
 }
 output "capacity" {
   description = "Conservative starting allocations; not benchmarked throughput guarantees."

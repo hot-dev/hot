@@ -78,8 +78,9 @@ Implemented:
   SSM command document (AWS) or Pub/Sub (GCP).
 - Buckets: each storage role (`storage.build`, `storage.file`) uses local
   disk, S3, or GCS. A bucket is used as it exists unless `provision` is
-  true. Then the stack creates it in the installation's own cloud and region,
-  with these settings:
+  true. Then the stack creates it in the installation's own cloud and region
+  (or, on GCS, in `location` such as `US` or `NAM4` for multi-region or
+  dual-region redundancy), with these settings:
   - private, encrypted, and TLS-only on S3;
   - versioned, with old versions kept for `noncurrent_days` (default 30);
   - abandoned multipart uploads deleted after a week;
@@ -1271,8 +1272,9 @@ and agent as a single machine, with its own role:
   backends and `terraform_data.storage_locations` the buckets and prefixes. A backend
   change reports only the backend refusal; a bucket or prefix changed with it is
   refused once the backend is put back. Only the backend, bucket, and prefix count: a
-  trailing slash on a prefix, `region`, `noncurrent_days`, and `provision` do not,
-  though turning `provision` off still stops on the bucket's `prevent_destroy`.
+  trailing slash on a prefix, `region`, `location`, `noncurrent_days`, and
+  `provision` do not, though changing `location` or turning `provision` off
+  still stops on the bucket's `prevent_destroy`.
   An installation that has stored nothing, such as one whose first apply failed or
   named the wrong existing bucket, can start again with
   `tofu apply -replace=terraform_data.storage_locations` on AWS, or

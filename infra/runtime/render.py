@@ -514,12 +514,17 @@ def validate(document):
     if set(config.get("storage", {})) != {"build", "file"}:
         raise ValueError("Choose build and file storage independently")
     for role, storage in config["storage"].items():
-        if set(storage) - {"backend", "bucket", "region", "prefix", "provision", "noncurrent_days"}:
+        if set(storage) - {"backend", "bucket", "region", "prefix", "provision", "noncurrent_days", "location"}:
             raise ValueError(f"Unknown {role} storage fields; secret values do not belong here")
         if storage.get("backend") not in {"local", "s3", "gcs"}:
             raise ValueError(f"{role}: select local, existing S3, or existing GCS")
         if storage["backend"] == "gcs" and config["cloud"] != "gcp":
             raise ValueError(f"{role}: GCS uses the VM's Google identity, so it needs cloud=gcp in this release")
+        location = storage.get("location", "")
+        if location:
+            if (not isinstance(location, str) or storage["backend"] != "gcs" or not storage.get("provision")
+                    or not re.fullmatch(r"([A-Za-z]{2,4}[0-9]?|[A-Za-z]+-[A-Za-z]+[0-9]+)", location)):
+                raise ValueError(f"{role}: storage location is only for provisioned GCS buckets and must be a valid GCS location")
         prefix = storage.get("prefix", role + "s")
         if prefix.startswith("/") or ".." in prefix:
             raise ValueError(f"{role}: unsafe storage prefix")

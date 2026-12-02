@@ -3864,3 +3864,90 @@ run "data_deny_cidrs_of_a_default_local_service_are_refused" {
   }
   expect_failures = [var.installation]
 }
+
+run "provisioned_gcs_buckets_accept_redundant_location_and_keep_host_storage_unchanged" {
+  command = plan
+  variables {
+    installation = {
+      "name" : "hot-example",
+      "cloud" : "gcp",
+      "project" : "example-project",
+      "region" : "us-central1",
+      "zone" : "us-central1-a",
+      "host_image" : "projects/example-project/global/images/hot",
+      "app_hostname" : "app.hot.internal",
+      "api_hostname" : "api.hot.internal",
+      "storage" : {
+        "build" : { "backend" : "gcs", "bucket" : "acme-hot-us", "prefix" : "builds", "provision" : true, "location" : "US" },
+        "file" : { "backend" : "gcs", "bucket" : "acme-hot-us", "prefix" : "files", "provision" : true, "location" : "us" }
+      }
+    }
+  }
+  assert {
+    condition     = output.configuration.storage.build.location == "US" && !contains(keys(output.host_storage.build), "location") && !contains(keys(output.host_storage.file), "location")
+    error_message = "Provisioned GCS buckets accept multi-region locations, while host_storage strips location so older host images and existing templates stay unchanged."
+  }
+}
+
+run "storage_location_requires_a_provisioned_gcs_bucket" {
+  command = plan
+  variables {
+    installation = {
+      "name" : "hot-example",
+      "cloud" : "gcp",
+      "project" : "example-project",
+      "region" : "us-central1",
+      "zone" : "us-central1-a",
+      "host_image" : "projects/example-project/global/images/hot",
+      "app_hostname" : "app.hot.internal",
+      "api_hostname" : "api.hot.internal",
+      "storage" : {
+        "build" : { "backend" : "gcs", "bucket" : "acme-hot-us", "prefix" : "builds", "provision" : false, "location" : "US" },
+        "file" : { "backend" : "local" }
+      }
+    }
+  }
+  expect_failures = [var.installation]
+}
+
+run "storage_location_refuses_invalid_location_values" {
+  command = plan
+  variables {
+    installation = {
+      "name" : "hot-example",
+      "cloud" : "gcp",
+      "project" : "example-project",
+      "region" : "us-central1",
+      "zone" : "us-central1-a",
+      "host_image" : "projects/example-project/global/images/hot",
+      "app_hostname" : "app.hot.internal",
+      "api_hostname" : "api.hot.internal",
+      "storage" : {
+        "build" : { "backend" : "gcs", "bucket" : "acme-hot-us", "prefix" : "builds", "provision" : true, "location" : "us-central" },
+        "file" : { "backend" : "local" }
+      }
+    }
+  }
+  expect_failures = [var.installation]
+}
+
+run "a_shared_bucket_must_agree_on_location" {
+  command = plan
+  variables {
+    installation = {
+      "name" : "hot-example",
+      "cloud" : "gcp",
+      "project" : "example-project",
+      "region" : "us-central1",
+      "zone" : "us-central1-a",
+      "host_image" : "projects/example-project/global/images/hot",
+      "app_hostname" : "app.hot.internal",
+      "api_hostname" : "api.hot.internal",
+      "storage" : {
+        "build" : { "backend" : "gcs", "bucket" : "acme-hot-us", "prefix" : "builds", "provision" : true, "location" : "US" },
+        "file" : { "backend" : "gcs", "bucket" : "acme-hot-us", "prefix" : "files", "provision" : true, "location" : "NAM4" }
+      }
+    }
+  }
+  expect_failures = [var.installation]
+}

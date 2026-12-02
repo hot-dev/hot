@@ -194,8 +194,43 @@ run "provisioned_bucket_policy_is_the_stacks_own" {
     error_message = "Destroying the policy would empty the bucket's, even of its owners, so it is kept like the bucket; and an existing bucket's binding goes before the policy is set, not after."
   }
   assert {
-    condition     = strcontains(file("${path.module}/storage.tf"), "removed {\n  from = google_storage_bucket_iam_member.storage\n  lifecycle { destroy = false }\n}")
-    error_message = "Earlier versions' bindings are forgotten, not destroyed: destroying one after the policy is set would take the hosts' access out of it."
+    condition     = google_storage_bucket.storage["acme-hot"].location == "US-CENTRAL1" && strcontains(file("${path.module}/storage.tf"), "removed {\n  from = google_storage_bucket_iam_member.storage\n  lifecycle { destroy = false }\n}")
+    error_message = "Provisioned buckets default to the installation region, and earlier versions' bindings are forgotten rather than destroyed."
+  }
+}
+
+run "provisioned_bucket_honors_explicit_gcs_location_without_changing_host_storage" {
+  command = plan
+  variables {
+    installation = {
+      "schema_version" : 1,
+      "preset" : "scalable",
+      "name" : "hot-example",
+      "cloud" : "gcp",
+      "region" : "us-central1",
+      "zone" : "us-central1-a",
+      "size" : "small",
+      "host_image" : "projects/example-project/global/images/hot-host-amd64",
+      "project" : "example-project",
+      "app_hostname" : "app.hot.internal",
+      "api_hostname" : "api.hot.internal",
+      "api_exposure" : "public",
+      "network" : { "client_cidrs" : ["10.10.0.0/16"] },
+      "data" : { "postgres" : { "mode" : "managed", "high_availability" : true }, "valkey" : { "mode" : "managed", "high_availability" : true } },
+      "storage" : {
+        "build" : { "backend" : "gcs", "bucket" : "acme-hot-us", "prefix" : "builds", "provision" : true, "location" : "US" },
+        "file" : { "backend" : "gcs", "bucket" : "acme-hot-us", "prefix" : "files", "provision" : true, "location" : "US" }
+      },
+      "scaling" : { "worker" : { "min" : 2, "max" : 4 }, "task_worker" : { "min" : 1, "max" : 3 } }
+    }
+  }
+  assert {
+    condition     = google_storage_bucket.storage["acme-hot-us"].location == "US"
+    error_message = "A provisioned GCS bucket uses storage.<role>.location when set."
+  }
+  assert {
+    condition     = alltrue([for config in values(local.host_config) : !contains(keys(config.storage.build), "location") && !contains(keys(config.storage.file), "location")])
+    error_message = "Host metadata omits storage.<role>.location so older host images and existing instance templates stay compatible."
   }
 }
 
