@@ -494,9 +494,18 @@ pub fn call(vm: &mut crate::lang::runtime::vm::VirtualMachine, args: &[Val]) -> 
     // Do NOT dispatch to hotlib here; `call-lib` handles that. This prevents
     // recursion where hot test runner code calls back into `call` via hotlib.
     let arg_count = arg_vals.len();
-    if let Some(function_id) =
-        vm.find_best_user_function_overload(&resolved_function_name, &arg_vals)
-    {
+    let best = match vm.find_best_user_function_overload(&resolved_function_name, &arg_vals) {
+        Ok(best) => best,
+        Err(err) => {
+            let message = handle_call_execution_error(vm, &err);
+            vm.decrement_call_depth();
+            return HotResult::Err(Val::from(format!(
+                "Error executing function '{}': {}",
+                resolved_function_name, message
+            )));
+        }
+    };
+    if let Some(function_id) = best {
         let exec = execute_user_function_for_call(vm, function_id, &arg_vals, disposition);
         vm.decrement_call_depth();
         return match exec {
@@ -735,12 +744,17 @@ pub fn contain(vm: &mut crate::lang::runtime::vm::VirtualMachine, args: &[Val]) 
 
     // Call the function and catch ANY error
     let arg_count = arg_vals.len();
-    if let Some(function_id) =
-        vm.find_best_user_function_overload(&resolved_function_name, &arg_vals)
-    {
-        let exec = vm.execute_compiled_user_function(function_id, &arg_vals);
-        vm.decrement_call_depth();
-        return contain_outcome(vm, exec);
+    match vm.find_best_user_function_overload(&resolved_function_name, &arg_vals) {
+        Ok(Some(function_id)) => {
+            let exec = vm.execute_compiled_user_function(function_id, &arg_vals);
+            vm.decrement_call_depth();
+            return contain_outcome(vm, exec);
+        }
+        Err(err) => {
+            vm.decrement_call_depth();
+            return contain_outcome(vm, Err(err));
+        }
+        Ok(None) => {}
     }
 
     vm.decrement_call_depth();

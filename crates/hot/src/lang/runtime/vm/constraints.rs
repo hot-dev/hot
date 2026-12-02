@@ -205,6 +205,23 @@ fn is_tagged_node(node: &Val) -> bool {
 /// Whether a field's value needs no checked path: it is of `kinds`, and each
 /// item and key is of `item_kinds` and `key_kinds` when those aren't 0. A
 /// tagged value, an Err included, always takes the checked path.
+/// Whether `value` passes a field or base check (see `check_constructed`)
+/// as it is.
+fn passes_check_as_is(value: &Val, check: &Val) -> bool {
+    match check {
+        Val::Vec(check) => match check.as_slice() {
+            [
+                Val::Int(kinds),
+                Val::Int(item_kinds),
+                Val::Int(key_kinds),
+                _,
+            ] => passes_as_is(value, *kinds as u32, *item_kinds as u32, *key_kinds as u32),
+            _ => false,
+        },
+        _ => false,
+    }
+}
+
 fn passes_as_is(value: &Val, kinds: u32, item_kinds: u32, key_kinds: u32) -> bool {
     let plain = |value: &Val, kinds: u32| param_mask::accepts(value, kinds) && !value.is_err();
     let is_of = |value: &Val, kinds: u32| kinds == 0 || plain(value, kinds);
@@ -718,6 +735,10 @@ impl VirtualMachine {
         field: &Val,
         record: &str,
     ) -> VmResult<Result<Val, Val>> {
+        // The usual value passes as it is: no path or boundary is built.
+        if passes_check_as_is(value, check) {
+            return Ok(Ok(value.clone()));
+        }
         self.check_constructed(
             value,
             check,
@@ -734,6 +755,9 @@ impl VirtualMachine {
         check: &Val,
         type_name: &str,
     ) -> VmResult<Result<Val, Val>> {
+        if passes_check_as_is(value, check) {
+            return Ok(Ok(value.clone()));
+        }
         self.check_constructed(value, check, Vec::new(), &Boundary::constructor(type_name))
     }
 

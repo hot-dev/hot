@@ -34,7 +34,10 @@ fn call_fn_with_vm(
     }
     match function_val {
         Val::Str(name) => {
-            if let Some(fid) = vm.find_best_user_function_overload(name, args) {
+            if let Some(fid) = vm
+                .find_best_user_function_overload(name, args)
+                .map_err(|e| format!("{e:?}"))?
+            {
                 return vm
                     .execute_compiled_user_function(fid, args)
                     .map_err(|e| format!("{e:?}"));
@@ -55,7 +58,10 @@ fn call_fn_with_vm(
                 .downcast_ref::<crate::lang::runtime::function_ref::FunctionRef>(
             ) {
                 let name = function_ref.name();
-                if let Some(fid) = vm.find_best_user_function_overload(name, args) {
+                if let Some(fid) = vm
+                    .find_best_user_function_overload(name, args)
+                    .map_err(|e| format!("{e:?}"))?
+                {
                     return vm
                         .execute_compiled_user_function(fid, args)
                         .map_err(|e| format!("{e:?}"));

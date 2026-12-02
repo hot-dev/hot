@@ -2719,6 +2719,213 @@ m {a: 1}
         );
     }
 
+    /// Run `src` with the JIT at its default, compiling after one call, and
+    /// disabled: each must produce `expected`.
+    fn assert_same_in_every_mode(src: &str, expected: &Val) {
+        for conf in [
+            None,
+            Some(crate::val!({"jit": {"threshold": 1}})),
+            Some(crate::val!({"jit": {"mode": "disabled"}})),
+        ] {
+            let label = format!("{conf:?}");
+            let out = compile_and_run_with_std_conf(src, conf)
+                .unwrap_or_else(|e| panic!("{label} run failed: {e}\n{src}"));
+            assert_eq!(&out, expected, "{label} result for:\n{src}");
+        }
+    }
+
+    /// Run `src` in every mode; each must fail with a message containing
+    /// `expected`.
+    fn assert_fails_in_every_mode(src: &str, expected: &str) {
+        for conf in [
+            None,
+            Some(crate::val!({"jit": {"threshold": 1}})),
+            Some(crate::val!({"jit": {"mode": "disabled"}})),
+        ] {
+            let label = format!("{conf:?}");
+            match compile_and_run_with_std_conf(src, conf) {
+                Ok(out) => assert!(
+                    out.is_err() && out.to_string().contains(expected),
+                    "{label}: expected a failure with {expected:?}, got {out:?}\n{src}"
+                ),
+                Err(e) => assert!(
+                    e.contains(expected),
+                    "{label}: expected a failure with {expected:?}, got {e}\n{src}"
+                ),
+            }
+        }
+    }
+
+    /// A choice among overloads that test their argument (a refinement, a
+    /// literal union) depends on the value, so a by-name call doesn't keep
+    /// it for the next call with an argument of the same type: `-5` after `5`
+    /// used to reach the `Pos` overload and fail its check.
+    #[test]
+    fn by_name_dispatch_to_a_tested_overload_is_not_cached_by_type() {
+        let src = r#"::t ns
+Pos type Int where gt(%, 0)
+Fruit type "apple" | "pear"
+pos-or-int fn
+(x: Pos): Str { "Pos" },
+(x: Int): Str { "Int" }
+fruit-or-str fn
+(x: Fruit): Str { "Fruit" },
+(x: Str): Str { "Str" }
+f ::t/pos-or-int
+g ::t/fruit-or-str
+[f(5), f(-5), f(6), g("apple"), g("kiwi"), call(::t/pos-or-int, [-1]),
+ map([3, -3], ::t/pos-or-int), ::t/pos-or-int(...[-2])]"#;
+        assert_same_in_every_mode(
+            src,
+            &crate::val!([
+                "Pos",
+                "Int",
+                "Pos",
+                "Fruit",
+                "Str",
+                "Int",
+                ["Pos", "Int"],
+                "Int"
+            ]),
+        );
+    }
+
+    /// `call`, `map` and the other callers of a function by name fail a call
+    /// no overload accepts, as a direct call does, rather than run one of
+    /// them on an argument it doesn't declare.
+    #[test]
+    fn a_call_by_name_no_overload_accepts_fails() {
+        let overloads = r#"::t ns
+A type { a: Int }
+B type { b: Int }
+f fn
+(x: A): Str { "A" },
+(x: B): Str { "B" }
+"#;
+        for call in ["call(::t/f, [5])", "map([5], ::t/f)", "filter([5], ::t/f)"] {
+            assert_fails_in_every_mode(&format!("{overloads}{call}"), "No overload of `f`");
+        }
+        // An argument one of them takes still reaches it.
+        assert_same_in_every_mode(
+            &format!("{overloads}[call(::t/f, [B({{b: 1}})]), map([A({{a: 1}})], ::t/f)]"),
+            &crate::val!(["B", ["A"]]),
+        );
+    }
+    /// A union of types ranks each member as it would rank on its own: a
+    /// `Str` overload is more specific for `"hi"` than `Pos | Str`, and `Null`
+    /// for null than `Pos?`. An optional alias of a record (`Draft?`) takes
+    /// the record and null.
+    #[test]
+    fn a_union_or_optional_alias_ranks_by_its_members() {
+        let src = r#"::t ns
+Pos type Int where gt(%, 0)
+U type Pos | Str
+OptPos type Pos?
+Draft type { x: Int }
+OptDraft type Draft?
+as-any fn (x: Any): Any { x }
+f fn
+(x: U): Str { "U" },
+(x: Str): Str { "Str" }
+g fn
+(x: OptPos): Str { "OptPos" },
+(x: Null): Str { "Null" }
+h fn
+(x: OptDraft): Str { "OptDraft" },
+(x: Int): Str { "Int" }
+[f(as-any("hi")), f(as-any(5)), g(as-any(null)), g(as-any(3)),
+ h(as-any(Draft({x: 1}))), h(as-any(null)), h(as-any(1))]"#;
+        assert_same_in_every_mode(
+            src,
+            &crate::val!(["Str", "U", "Null", "OptPos", "OptDraft", "OptDraft", "Int"]),
+        );
+    }
+
+    /// Dispatch ranks a parameter by what its check makes of the value: a
+    /// Dec with a fraction is no `Int`, and a type over `Int?` holding null
+    /// reaches a `Null` parameter.
+    #[test]
+    fn overload_ranking_reads_the_value_a_parameter_check_reads() {
+        let src = r#"::t ns
+OptInt type Int?
+as-any fn (x: Any): Any { x }
+f fn
+(x: Int): Str { "Int" },
+(x: Any): Str { "Any" }
+g fn
+(x: Null): Str { "Null" },
+(x: Str): Str { "Str" }
+k fn
+(x: Int): Str { "Int" },
+(x: Null): Str { "Null" }
+[f(as-any(1.5)), f(as-any(2.0)), f(as-any(1.5)), g(as-any(OptInt(null))),
+ k(as-any(OptInt(5))), k(as-any(OptInt(null))), k(as-any(OptInt(6)))]"#;
+        assert_same_in_every_mode(
+            src,
+            &crate::val!(["Any", "Int", "Any", "Null", "Int", "Null", "Int"]),
+        );
+    }
+
+    /// A union's constructor builds a value of one of its members, and a
+    /// member's constructor refuses what it doesn't take: `42` is no record,
+    /// and a closed enum has no values but its variants. A built-in numeric
+    /// member converts an exact number.
+    #[test]
+    fn a_union_constructor_builds_only_a_value_of_a_member() {
+        let types = r#"::t ns
+Aa type { a: Int }
+U type Aa | Str
+CE enum { X(Int), Y(Str) }
+UE type CE | Bool
+UD type Aa | Dec
+as-any fn (x: Any): Any { x }
+"#;
+        for call in ["U(as-any(42))", "UE(as-any(5))", "UE(as-any({bad: 1}))"] {
+            let out = compile_and_run_with_std_conf(&format!("{types}{call}"), None);
+            assert!(
+                matches!(&out, Ok(v) if v.is_err()) || out.is_err(),
+                "{call} should be refused, got {out:?}"
+            );
+        }
+        assert_same_in_every_mode(
+            &format!(
+                "{types}[U(as-any({{a: 1}})), U(as-any(\"s\")), UD(as-any(1)), is-type(UD(as-any(1)), Dec)]"
+            ),
+            &crate::val!([
+                {"$type": "::t/Aa", "$val": {"a": 1}},
+                "s",
+                (Val::Dec(fastnum::D256::from(1))),
+                true
+            ]),
+        );
+    }
+    /// A record field refuses a record of another type unless the field's
+    /// type declares a constructor taking it, and the type that constructor
+    /// declares is the one of its own namespace: a same-named record of
+    /// another namespace used to be copied across under the field's tag.
+    #[test]
+    fn a_constructor_taking_a_type_does_not_take_a_same_named_one() {
+        let src = r#"::a ns
+Draft type { x: Int }
+Order type { x: Int, src: Str }
+Order fn (d: Draft): Order { Order({x: d.x, src: "draft"}) }
+Holder type { o: Order }
+
+::b ns
+Draft type { x: Int, src: Str }
+as-any fn (x: Any): Any { x }
+[::a/Holder(as-any({o: ::a/Draft({x: 1})})), ::a/Holder(as-any({o: Draft({x: 2, src: "b"})}))]"#;
+        let out = compile_and_run_with_std_conf(src, None).expect("run");
+        let Val::Vec(items) = &out else {
+            panic!("expected a Vec, got {out:?}");
+        };
+        assert_eq!(
+            items[0],
+            crate::val!({"$type": "::a/Holder", "$val": {"o": {"$type": "::a/Order", "$val": {"x": 1, "src": "draft"}}}}),
+        );
+        assert!(items[1].is_err(), "a ::b/Draft is no ::a/Order: {out:?}");
+    }
+
     /// Same-arity overloads whose parameter types share a short name reach the
     /// overload of the argument's own type, whichever is declared last and
     /// however the type is written, on a direct call or as a callback. Dispatch
