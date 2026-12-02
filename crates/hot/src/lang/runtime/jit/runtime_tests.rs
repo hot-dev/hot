@@ -1162,3 +1162,62 @@ fn a_redeclared_constraint_type_reads_its_last_spec() {
     assert!(spec_keeps_raw_kind(&program, &named, RawKind::Int, 0));
     assert!(!spec_keeps_raw_kind(&program, &named, RawKind::Dec, 0));
 }
+
+// A compiled call to a function none of whose overloads takes its arguments
+// never ran the callee, so a proof a `ProvenArgs` set for it must not wait
+// for a later call of that function.
+#[test]
+fn a_call_no_overload_takes_spends_its_proof() {
+    let source = r#"
+::t ns
+
+Left type { l: Int }
+Right type { r: Int }
+f fn (a: Left): Int { 1 }
+f fn (a: Right): Int { 2 }
+"#;
+    let mut vm = source_vm(source, val!({"mode": "enabled", "threshold": 1}));
+    let id = function_id(&vm, "::t/f");
+    vm.pending_proven = Some((id, 1));
+    let arg = new_owned_val(val!("text"));
+    let args = [HELPER_VAL_KIND_OWNED, arg];
+    let prev = set_jit_vm_ptr(&mut vm as *mut VirtualMachine);
+    let result = unsafe { hot_jit_call_vm_body(i64::from(id), args.as_ptr(), 1) };
+    set_jit_vm_ptr(prev);
+    let failure = if result != HALT_SENTINEL && result != 0 {
+        let value = unsafe { &*(result as *const Val) }.to_string();
+        unsafe { hot_jit_drop_owned_val(result) };
+        value
+    } else {
+        vm.get_failure()
+            .map(|failure| failure.msg)
+            .unwrap_or_default()
+    };
+    unsafe {
+        hot_jit_drop_owned_val(arg);
+    }
+    assert!(failure.contains("No overload"), "{failure}");
+    assert_eq!(vm.pending_proven, None, "the failed call spent its proof");
+}
+
+// A call by name to a function with both a fixed overload and one with a
+// rest parameter that take its arguments reaches the fixed one, as the
+// interpreter's lookup by name does, whichever is declared first.
+#[test]
+fn a_call_by_name_prefers_the_overload_of_its_exact_arity() {
+    for source in [
+        "::t ns\nf fn (a: Int, ...rest: Any): Str { \"rest\" }\nf fn (a: Int): Str { \"fixed\" }\n",
+        "::t ns\nf fn (a: Int): Str { \"fixed\" }\nf fn (a: Int, ...rest: Any): Str { \"rest\" }\n",
+    ] {
+        let mut vm = interpreted_vm(source);
+        let interpreted = vm
+            .execute_function_call_by_name("::t/f", &[val!(1)])
+            .map_err(|err| err.to_string());
+        assert_eq!(interpreted, Ok(val!("fixed")), "{source}");
+        let picked = find_function_exact(&vm.program, "::t/f", Some(1)).expect("f resolves");
+        assert!(!vm.program.functions[picked].is_variadic, "{source}");
+        // Two arguments only the rest overload takes.
+        let picked = find_function_exact(&vm.program, "::t/f", Some(2)).expect("f resolves");
+        assert!(vm.program.functions[picked].is_variadic, "{source}");
+    }
+}

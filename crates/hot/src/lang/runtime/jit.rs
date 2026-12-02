@@ -3804,7 +3804,10 @@ unsafe fn hot_jit_owned_raw_arg_body(
 /// with the parameter named, unless the parameter keeps its argument), and
 /// apply the arrow that can reach it, without nesting a call. `arrows` is a
 /// `param_arrows_code`. Returns an owned handle to the value the call passes,
-/// or `HALT_SENTINEL` if preparing it halts. Borrows `raw`.
+/// or `HALT_SENTINEL` if preparing it halts. Borrows `raw`, except with
+/// `PARAM_ARROWS_ONLY` set, for an argument this call prepared already: only
+/// the arrow runs, and the handle is the call's (returned as it is, or
+/// released for the converted value) unless it halts.
 unsafe fn hot_jit_self_call_owned_arg_body(
     function_id: i64,
     index: i64,
@@ -3814,17 +3817,33 @@ unsafe fn hot_jit_self_call_owned_arg_body(
     let vm_ptr = get_jit_vm_ptr();
     if raw != 0 && !vm_ptr.is_null() {
         let value = unsafe { &*(raw as *const Val) };
-        let arrows = match arrows {
+        let arrow_only = arrows & PARAM_ARROWS_ONLY != 0;
+        let arrows = match arrows & !PARAM_ARROWS_ONLY {
             1 => ParamArrows::FromTagged,
             2 => ParamArrows::FromAny,
             _ => ParamArrows::None,
         };
         let vm = unsafe { &mut *vm_ptr };
+        if arrow_only {
+            // The argument was prepared by this call already: the call takes
+            // it, as it is or converted, unless the arrow halts.
+            return match vm.self_call_arg_arrow(function_id as u32, index as usize, value, arrows) {
+                Ok(Some(converted)) => {
+                    unsafe { hot_jit_drop_owned_val(raw) };
+                    new_owned_val(converted)
+                }
+                Ok(None) => raw,
+                Err(err) => vm_runtime_error_to_halt(vm, err),
+            };
+        }
         match vm.prepare_self_call_arg(function_id as u32, index as usize, value, arrows) {
             Ok(Some(prepared)) => return new_owned_val(prepared),
             Ok(None) => {}
             Err(err) => return vm_runtime_error_to_halt(vm, err),
         }
+    }
+    if arrows & PARAM_ARROWS_ONLY != 0 {
+        return raw;
     }
     unsafe { hot_jit_clone_owned_val(raw) }
 }
@@ -3851,6 +3870,10 @@ unsafe extern "C" fn hot_jit_self_call_owned_arg(
         || unsafe { hot_jit_self_call_owned_arg_body(function_id, index, arrows, raw) },
     )
 }
+
+/// A flag of the `arrows` argument of `hot_jit_self_call_owned_arg`: the
+/// argument is prepared already, so only its arrow runs.
+const PARAM_ARROWS_ONLY: i64 = 4;
 
 /// The `arrows` argument of `hot_jit_self_call_owned_arg`.
 fn param_arrows_code(arrows: ParamArrows) -> i64 {
@@ -3934,22 +3957,63 @@ unsafe fn hot_jit_binop_general_body(
     };
     let args = [left, right];
     use crate::lang::hot::r#type::HotResult;
-    let result = match op {
-        BINOP_ADD => crate::lang::hot::math::add(&args),
-        BINOP_SUB => crate::lang::hot::math::sub(&args),
-        BINOP_MUL => crate::lang::hot::math::mul(&args),
-        BINOP_DIV => crate::lang::hot::math::div(&args),
-        BINOP_MOD => crate::lang::hot::math::modulo(&args),
+    let native: fn(&[Val]) -> HotResult<Val> = match op {
+        BINOP_ADD => crate::lang::hot::math::add,
+        BINOP_SUB => crate::lang::hot::math::sub,
+        BINOP_MUL => crate::lang::hot::math::mul,
+        BINOP_DIV => crate::lang::hot::math::div,
+        BINOP_MOD => crate::lang::hot::math::modulo,
         _ => {
             return new_owned_val(Val::err(Val::Str(
                 format!("unknown binop op {}", op).into(),
             )));
         }
     };
-    match result {
+    match native(&args) {
         HotResult::Ok(val) => new_owned_val(val),
-        HotResult::Err(err) => new_owned_val(core_native_refusal(binop_core_name(op), &args, err)),
+        HotResult::Err(err) => native_refusal_handle(native, binop_core_name(op), &args, err),
     }
+}
+
+/// The answer to a lowered core call whose native refused `args`. A
+/// numeric newtype's value is what hot-std's `Int | Dec` parameter reads,
+/// so the native takes the arguments with those values in place; anything
+/// else is `core_native_refusal_handle`'s.
+fn native_refusal_handle(
+    native: fn(&[Val]) -> crate::lang::hot::r#type::HotResult<Val>,
+    core: &str,
+    args: &[Val],
+    native_err: Val,
+) -> i64 {
+    if let Some(values) = numeric_newtype_values(args)
+        && let crate::lang::hot::r#type::HotResult::Ok(answer) = native(&values)
+    {
+        return new_owned_val(answer);
+    }
+    core_native_refusal_handle(core, args, native_err)
+}
+
+/// `args` with each numeric newtype's value (an Int or a Dec) in its
+/// place, when any of them is one.
+fn numeric_newtype_values(args: &[Val]) -> Option<Vec<Val>> {
+    let vm_ptr = get_jit_vm_ptr();
+    if vm_ptr.is_null() {
+        return None;
+    }
+    let vm = unsafe { &*vm_ptr };
+    let numeric = |arg: &Val| {
+        vm.newtype_value(arg)
+            .filter(|value| matches!(value, Val::Int(_) | Val::Dec(_)))
+            .cloned()
+    };
+    if !args.iter().any(|arg| numeric(arg).is_some()) {
+        return None;
+    }
+    Some(
+        args.iter()
+            .map(|arg| numeric(arg).unwrap_or_else(|| arg.clone()))
+            .collect(),
+    )
 }
 
 /// The operands of a lowered comparison that may hold any value.
@@ -4033,20 +4097,20 @@ unsafe fn hot_jit_order_general_body(
         return HALT_SENTINEL;
     };
     use crate::lang::hot::r#type::HotResult;
-    let result = match op {
-        0 => crate::lang::hot::cmp::lt(&args),
-        1 => crate::lang::hot::cmp::gt(&args),
-        2 => crate::lang::hot::cmp::lte(&args),
-        3 => crate::lang::hot::cmp::gte(&args),
+    let native: fn(&[Val]) -> HotResult<Val> = match op {
+        0 => crate::lang::hot::cmp::lt,
+        1 => crate::lang::hot::cmp::gt,
+        2 => crate::lang::hot::cmp::lte,
+        3 => crate::lang::hot::cmp::gte,
         _ => {
             return new_owned_val(Val::err(Val::Str(
                 format!("unknown comparison op {}", op).into(),
             )));
         }
     };
-    match result {
+    match native(&args) {
         HotResult::Ok(val) => new_owned_val(val),
-        HotResult::Err(err) => new_owned_val(core_native_refusal(cmp_core_name(op), &args, err)),
+        HotResult::Err(err) => native_refusal_handle(native, cmp_core_name(op), &args, err),
     }
 }
 
@@ -4096,7 +4160,11 @@ unsafe fn hot_jit_call_vm_body(function_id: i64, args_ptr: *const i64, args_coun
     // overload called.
     let function_id = match vm.overload_for_args(function_id as u32, &args) {
         Ok(chosen) => chosen.unwrap_or(function_id as u32),
-        Err(err) => return vm_error_to_owned_val(err, error_capture),
+        Err(err) => {
+            // No overload takes the call, so the proof set for it is spent.
+            vm.pending_proven = None;
+            return vm_error_to_owned_val(err, error_capture);
+        }
     };
     let target = crate::lang::runtime::vm::CallTarget::Function(function_id);
     let prepared = vm
@@ -5955,36 +6023,54 @@ fn write_numeric_result(
     args: &[Val],
     result: crate::lang::hot::r#type::HotResult<Val>,
 ) -> i64 {
-    match result {
-        crate::lang::hot::r#type::HotResult::Ok(Val::Dec(dec)) => unsafe {
+    let answer = match result {
+        crate::lang::hot::r#type::HotResult::Ok(answer) => answer,
+        crate::lang::hot::r#type::HotResult::Err(err) => core_native_refusal(core, args, err),
+    };
+    match answer {
+        Val::Dec(dec) => unsafe {
             *result_ptr = dec;
             0
         },
-        crate::lang::hot::r#type::HotResult::Ok(Val::Int(value)) => unsafe {
+        Val::Int(value) => unsafe {
             *result_ptr = D256::from(value);
             0
         },
         // An Err value, such as `Division by zero`, is the op's result.
-        crate::lang::hot::r#type::HotResult::Ok(other) if other.is_err() => new_owned_val(other),
-        crate::lang::hot::r#type::HotResult::Ok(other) => new_owned_val(Val::err(Val::Str(
+        other if other.is_err() => new_owned_val(other),
+        other => new_owned_val(Val::err(Val::Str(
             format!("numeric operation returned unexpected type: {:?}", other).into(),
         ))),
-        crate::lang::hot::r#type::HotResult::Err(err) => {
-            new_owned_val(core_native_refusal(core, args, err))
-        }
     }
 }
 
-/// The Err of a core function whose native refused its arguments: what
-/// hot-std's function answers for them, which names the parameter
-/// (`ConstraintError.Violation`), as the interpreter reports it.
+/// What a core function whose native refused its arguments answers for
+/// them: hot-std's function, which names the parameter
+/// (`ConstraintError.Violation`) as the interpreter reports it, or takes a
+/// value the native can't, such as a numeric newtype. A halt there leaves
+/// the native's Err.
 fn core_native_refusal(core: &str, args: &[Val], native_err: Val) -> Val {
     let vm_ptr = get_jit_vm_ptr();
     if vm_ptr.is_null() {
         return Val::err(native_err);
     }
     let vm = unsafe { &mut *vm_ptr };
-    vm.core_native_refusal(core, args, native_err)
+    vm.core_native_refusal(core, args, native_err.clone())
+        .unwrap_or_else(|_| Val::err(native_err))
+}
+
+/// `core_native_refusal` as an OwnedVal handle, or `HALT_SENTINEL` when
+/// hot-std's function halts.
+fn core_native_refusal_handle(core: &str, args: &[Val], native_err: Val) -> i64 {
+    let vm_ptr = get_jit_vm_ptr();
+    if vm_ptr.is_null() {
+        return new_owned_val(Val::err(native_err));
+    }
+    let vm = unsafe { &mut *vm_ptr };
+    match vm.core_native_refusal(core, args, native_err) {
+        Ok(answer) => new_owned_val(answer),
+        Err(err) => vm_runtime_error_to_halt(vm, err),
+    }
 }
 
 fn eval_numeric_cmp(
@@ -8067,61 +8153,136 @@ impl<'a> EmitCtx<'a> {
     /// The owned arguments of a native self call, each prepared as the
     /// interpreter's call prepares it (see `hot_jit_self_call_owned_arg`):
     /// an owned handle per owned parameter, which the call takes, and `None`
-    /// for a raw one. A halt releases the handles made before it and returns
-    /// the failure from the frame.
+    /// for a raw one. As in the interpreter, every argument is prepared, left
+    /// to right, before any arrow runs. A halt releases the handles made
+    /// before it and returns the failure from the frame.
     fn prepare_self_call_owned_args(
         &self,
         builder: &mut FunctionBuilder<'_>,
         args_start: u32,
         args_count: u8,
     ) -> Result<Vec<Option<cranelift_codegen::ir::Value>>, String> {
-        let mut prepared = Vec::with_capacity(usize::from(args_count));
-        let mut made = Vec::new();
+        let mut made: Vec<(usize, cranelift_codegen::ir::Value)> = Vec::new();
+        let mut halts = Vec::new();
+        let mut owned_args = Vec::new();
         for idx in 0..usize::from(args_count) {
             let reg = args_start + idx as u32;
             let owned = self.signature.args.get(idx).and_then(|arg| arg.raw_kind())
                 == Some(RawKind::OwnedVal);
-            if !owned || self.register_kind(reg)? != RawKind::OwnedVal {
-                prepared.push(None);
-                continue;
+            if owned && self.register_kind(reg)? == RawKind::OwnedVal {
+                owned_args.push(idx);
             }
+        }
+        let fused = self.fused_self_call_arrow(&owned_args, owned_args.last().copied());
+        for &idx in &owned_args {
+            let reg = args_start + idx as u32;
             let raw = self.reg_value(builder, reg)?;
-            let arrows = self.call_scope.names.param_arrows.get(idx);
-            let arrows = arrows.copied().unwrap_or(ParamArrows::None);
             let callee = builder
                 .ins()
                 .iconst(types::I64, i64::from(self.function_id));
             let index = builder.ins().iconst(types::I64, idx as i64);
-            let arrows = builder.ins().iconst(types::I64, param_arrows_code(arrows));
+            let arrows = builder
+                .ins()
+                .iconst(types::I64, self.self_call_prepare_arrows(idx, fused));
             let call = builder.ins().call(
                 self.helper_refs.self_call_owned_arg,
                 &[callee, index, arrows, raw],
             );
             let value = builder.inst_results(call)[0];
-            let halt_block = builder.create_block();
-            let cont_block = builder.create_block();
-            let is_halt = builder.ins().icmp_imm_s(
-                cranelift_codegen::ir::condcodes::IntCC::Equal,
-                value,
-                HALT_SENTINEL,
-            );
-            builder
-                .ins()
-                .brif(is_halt, halt_block, &[], cont_block, &[]);
+            let earlier = made.iter().map(|&(_, value)| value).collect();
+            halts.push((emit_halt_check(builder, value), earlier));
+            made.push((idx, value));
+        }
+        self.emit_self_call_arg_arrows(builder, self.function_id, &mut made, &mut halts, fused);
+        // The halt exits, emitted out of line, then back to the call.
+        let resume = builder.create_block();
+        builder.ins().jump(resume, &[]);
+        for (halt_block, earlier) in halts {
             builder.switch_to_block(halt_block);
             builder.seal_block(halt_block);
-            for &earlier in &made {
-                drop_owned_raw(builder, &self.helper_refs, earlier);
+            for value in earlier {
+                drop_owned_raw(builder, &self.helper_refs, value);
             }
             let return_block = builder.create_block();
             builder.ins().jump(return_block, &[]);
             self.emit_halt_return(builder, return_block);
-            builder.switch_to_block(cont_block);
-            builder.seal_block(cont_block);
-            made.push(value);
-            prepared.push(Some(value));
+        }
+        builder.switch_to_block(resume);
+        builder.seal_block(resume);
+        let mut prepared = vec![None; usize::from(args_count)];
+        for (idx, value) in made {
+            prepared[idx] = Some(value);
         }
         Ok(prepared)
+    }
+
+    /// The implicit arrows that can reach parameter `idx` of a self call.
+    fn self_call_param_arrows(&self, idx: usize) -> ParamArrows {
+        let arrows = self.call_scope.names.param_arrows.get(idx);
+        arrows.copied().unwrap_or(ParamArrows::None)
+    }
+
+    /// The argument of a self call whose arrow can run in the same helper
+    /// call that prepares it: `last`, the last argument the call prepares,
+    /// when it is in `owned_args` and the only one of `owned_args` an arrow
+    /// can reach. Its arrow runs after every preparation and alone, as
+    /// `emit_self_call_arg_arrows` would run it, one helper call sooner.
+    fn fused_self_call_arrow(&self, owned_args: &[usize], last: Option<usize>) -> Option<usize> {
+        let last = last.filter(|idx| owned_args.contains(idx))?;
+        let mut reached = owned_args
+            .iter()
+            .filter(|&&idx| self.self_call_param_arrows(idx) != ParamArrows::None);
+        (reached.next() == Some(&last) && reached.next().is_none()).then_some(last)
+    }
+
+    /// The `arrows` code with which a self call prepares argument `idx`.
+    fn self_call_prepare_arrows(&self, idx: usize, fused: Option<usize>) -> i64 {
+        if fused == Some(idx) {
+            param_arrows_code(self.self_call_param_arrows(idx))
+        } else {
+            param_arrows_code(ParamArrows::None)
+        }
+    }
+
+    /// Run the implicit arrows that can reach the parameters of a self call
+    /// of `function_id` on its `prepared` owned arguments, each `(index,
+    /// handle)`, left to right, once all of them are prepared, as the
+    /// interpreter's `coerce_call_args` does. The handle the arrow gives back
+    /// (the same one, or the converted value's) replaces the one it took. A
+    /// halt is pushed to `halts` with every handle it must release. Emits
+    /// nothing for parameters no arrow reaches.
+    fn emit_self_call_arg_arrows(
+        &self,
+        builder: &mut FunctionBuilder<'_>,
+        function_id: FunctionId,
+        prepared: &mut [(usize, cranelift_codegen::ir::Value)],
+        halts: &mut Vec<(
+            cranelift_codegen::ir::Block,
+            Vec<cranelift_codegen::ir::Value>,
+        )>,
+        fused: Option<usize>,
+    ) {
+        for i in 0..prepared.len() {
+            let (idx, value) = prepared[i];
+            let arrows = self.self_call_param_arrows(idx);
+            if arrows == ParamArrows::None || fused == Some(idx) {
+                continue;
+            }
+            let callee = builder.ins().iconst(types::I64, i64::from(function_id));
+            let index = builder.ins().iconst(types::I64, idx as i64);
+            let code = builder
+                .ins()
+                .iconst(types::I64, param_arrows_code(arrows) | PARAM_ARROWS_ONLY);
+            let call = builder.ins().call(
+                self.helper_refs.self_call_owned_arg,
+                &[callee, index, code, value],
+            );
+            // The helper takes `value` unless it halts.
+            let converted = builder.inst_results(call)[0];
+            let held = prepared.iter().map(|&(_, value)| value).collect();
+            halts.push((emit_halt_check(builder, converted), held));
+            prepared[i].1 = converted;
+        }
     }
 
     /// Handle a self-recursive CallUserFunction (used by both body and thunk).
@@ -8974,10 +9135,11 @@ impl<'a> EmitCtx<'a> {
                         .call(self.helper_refs.is_type_check, &[val_owned, type_owned]);
                     let result = builder.inst_results(call)[0];
                     self.drop_owned_temps(builder, &[val_temp, type_temp]);
-                    let halt_block = emit_halt_check(builder, result);
+                    // The halt exit releases `dest` as it holds now, before
+                    // the Bool takes it.
+                    self.emit_halt_exit_before_redefining(builder, result);
                     self.define_register(builder, *dest, RawKind::Bool, result)?;
                     self.jump_to_next(builder, ip)?;
-                    self.emit_halt_return(builder, halt_block);
                     return Ok(EmitResult::Handled);
                 }
                 self.jump_to_next(builder, ip)?;
@@ -9934,7 +10096,9 @@ impl<'a> EmitCtx<'a> {
                 );
                 let result = builder.inst_results(call)[0];
                 self.drop_owned_temps(builder, &[src_temp]);
-                let halt_block = emit_halt_check(builder, result);
+                // The halt exit releases `dest` as it holds now, before the
+                // check's result takes it.
+                self.emit_halt_exit_before_redefining(builder, result);
                 if fused {
                     let call = builder.ins().call(self.helper_refs.is_err, &[result]);
                     let is_err = builder.inst_results(call)[0];
@@ -9956,7 +10120,6 @@ impl<'a> EmitCtx<'a> {
                     self.define_register(builder, *dest, RawKind::OwnedVal, result)?;
                 }
                 self.jump_to_next(builder, ip)?;
-                self.emit_halt_return(builder, halt_block);
                 Ok(EmitResult::Handled)
             }
             // A raw parameter's kind was guarded on entry, so one in the mask
@@ -10255,7 +10418,7 @@ fn build_supported_body(
     let mut active_flows: Vec<ActiveFlowState> = Vec::new();
     let mut return_kind: Option<JitValueKind> = None;
     let fused_plans = if call_scope.fuses_pipelines() {
-        jit_hof::detect_compilable_pipelines(instructions, program)
+        jit_hof::detect_compilable_pipelines(instructions, program, Some(function_info))
     } else {
         Vec::new()
     };
@@ -10796,75 +10959,116 @@ fn build_supported_body(
                     ));
                     builder.ins().stack_addr(ptr_ty, slot, 0)
                 };
+                // Every argument is prepared as the interpreter's call
+                // prepares it (Ok unwraps, Err halts), left to right, before
+                // any arrow runs, then the arrows run: the first Err halts
+                // whatever the arguments after it hold. An owned argument for
+                // a parameter the loop holds raw (`owned_raws`) unboxes, or
+                // goes through the VM when it holds another type. A halt, or
+                // the way through the VM, releases what earlier arguments
+                // made. Nothing is let go of before the loop's jump.
                 let mut through_vm = None;
-                let mut halts = Vec::new();
+                let mut halts: Vec<(
+                    cranelift_codegen::ir::Block,
+                    Vec<cranelift_codegen::ir::Value>,
+                )> = Vec::new();
                 let mut unboxed = AHashMap::new();
-                for &idx in &owned_raws {
-                    let param_kind = param_locals[idx].1;
-                    let reg = *args_start + idx as u32;
-                    let raw = ctx.reg_value(builder, reg)?;
-                    let out = if param_kind == RawKind::Dec {
-                        dec_slot(builder)
-                    } else {
-                        let slot = builder.create_sized_stack_slot(StackSlotData::new(
-                            StackSlotKind::ExplicitSlot,
-                            mem::size_of::<i64>() as u32,
-                            3,
-                        ));
-                        builder.ins().stack_addr(ptr_ty, slot, 0)
-                    };
-                    let kind = builder
-                        .ins()
-                        .iconst(types::I64, helper_value_kind(param_kind));
-                    let callee = builder.ins().iconst(types::I64, i64::from(function_id));
-                    let index = builder.ins().iconst(types::I64, idx as i64);
-                    let call = builder.ins().call(
-                        ctx.helper_refs.owned_raw_arg,
-                        &[callee, index, raw, kind, out],
-                    );
-                    let status = builder.inst_results(call)[0];
-                    halts.push(emit_halt_check(builder, status));
-                    let other_block = *through_vm.get_or_insert_with(|| builder.create_block());
-                    let raw_block = builder.create_block();
-                    builder.ins().brif(status, other_block, &[], raw_block, &[]);
-                    builder.switch_to_block(raw_block);
-                    builder.seal_block(raw_block);
-                    let value = match param_kind {
-                        RawKind::Dec => out,
-                        RawKind::Null => builder.ins().iconst(types::I64, 0),
-                        _ => builder.ins().load(types::I64, MemFlagsData::new(), out, 0),
-                    };
-                    unboxed.insert(idx, value);
-                }
-                // An owned argument is prepared here as the interpreter's call
-                // prepares it (Ok unwraps, Err halts, an arrow that can reach
-                // the parameter applies), before the loop lets go of
-                // anything. A later argument's failure releases what the
-                // earlier ones made.
-                let mut arrow_halts = Vec::new();
-                let mut coerced = Vec::new();
+                let mut coerced: Vec<(usize, cranelift_codegen::ir::Value)> = Vec::new();
+                let prepared_args: Vec<usize> = param_locals
+                    .iter()
+                    .enumerate()
+                    .take(usize::from(*args_count))
+                    .filter(|&(idx, &(_, kind))| {
+                        owned_raws.contains(&idx) || kind == RawKind::OwnedVal
+                    })
+                    .map(|(idx, _)| idx)
+                    .collect();
+                let owned_args: Vec<usize> = prepared_args
+                    .iter()
+                    .copied()
+                    .filter(|idx| !owned_raws.contains(idx))
+                    .collect();
+                let fused = ctx.fused_self_call_arrow(&owned_args, prepared_args.last().copied());
                 for (idx, &(_, param_kind)) in param_locals
                     .iter()
                     .enumerate()
                     .take(usize::from(*args_count))
                 {
-                    if param_kind != RawKind::OwnedVal {
-                        continue;
-                    }
-                    let arrows = ctx.call_scope.names.param_arrows.get(idx);
-                    let arrows = arrows.copied().unwrap_or(ParamArrows::None);
                     let reg = *args_start + idx as u32;
-                    let raw = ctx.reg_value(builder, reg)?;
-                    let callee = builder.ins().iconst(types::I64, i64::from(function_id));
-                    let index = builder.ins().iconst(types::I64, idx as i64);
-                    let arrows = builder.ins().iconst(types::I64, param_arrows_code(arrows));
-                    let call = builder.ins().call(
-                        ctx.helper_refs.self_call_owned_arg,
-                        &[callee, index, arrows, raw],
-                    );
-                    let value = builder.inst_results(call)[0];
-                    arrow_halts.push((emit_halt_check(builder, value), coerced.clone()));
-                    coerced.push(value);
+                    let made: Vec<_> = coerced.iter().map(|&(_, value)| value).collect();
+                    if owned_raws.contains(&idx) {
+                        let raw = ctx.reg_value(builder, reg)?;
+                        let out = if param_kind == RawKind::Dec {
+                            dec_slot(builder)
+                        } else {
+                            let slot = builder.create_sized_stack_slot(StackSlotData::new(
+                                StackSlotKind::ExplicitSlot,
+                                mem::size_of::<i64>() as u32,
+                                3,
+                            ));
+                            builder.ins().stack_addr(ptr_ty, slot, 0)
+                        };
+                        let kind = builder
+                            .ins()
+                            .iconst(types::I64, helper_value_kind(param_kind));
+                        let callee = builder.ins().iconst(types::I64, i64::from(function_id));
+                        let index = builder.ins().iconst(types::I64, idx as i64);
+                        let call = builder.ins().call(
+                            ctx.helper_refs.owned_raw_arg,
+                            &[callee, index, raw, kind, out],
+                        );
+                        let status = builder.inst_results(call)[0];
+                        halts.push((emit_halt_check(builder, status), made.clone()));
+                        let other_block = *through_vm.get_or_insert_with(|| builder.create_block());
+                        // The way through the VM releases what earlier
+                        // arguments made first.
+                        let exit_block = if made.is_empty() {
+                            other_block
+                        } else {
+                            builder.create_block()
+                        };
+                        let raw_block = builder.create_block();
+                        builder.ins().brif(status, exit_block, &[], raw_block, &[]);
+                        if exit_block != other_block {
+                            builder.switch_to_block(exit_block);
+                            builder.seal_block(exit_block);
+                            for &value in &made {
+                                drop_owned_raw(builder, &ctx.helper_refs, value);
+                            }
+                            builder.ins().jump(other_block, &[]);
+                        }
+                        builder.switch_to_block(raw_block);
+                        builder.seal_block(raw_block);
+                        let value = match param_kind {
+                            RawKind::Dec => out,
+                            RawKind::Null => builder.ins().iconst(types::I64, 0),
+                            _ => builder.ins().load(types::I64, MemFlagsData::new(), out, 0),
+                        };
+                        unboxed.insert(idx, value);
+                    } else if param_kind == RawKind::OwnedVal {
+                        let raw = ctx.reg_value(builder, reg)?;
+                        let callee = builder.ins().iconst(types::I64, i64::from(function_id));
+                        let index = builder.ins().iconst(types::I64, idx as i64);
+                        let arrows = builder
+                            .ins()
+                            .iconst(types::I64, ctx.self_call_prepare_arrows(idx, fused));
+                        let call = builder.ins().call(
+                            ctx.helper_refs.self_call_owned_arg,
+                            &[callee, index, arrows, raw],
+                        );
+                        let value = builder.inst_results(call)[0];
+                        halts.push((emit_halt_check(builder, value), made));
+                        coerced.push((idx, value));
+                    }
+                }
+                ctx.emit_self_call_arg_arrows(
+                    builder,
+                    function_id,
+                    &mut coerced,
+                    &mut halts,
+                    fused,
+                );
+                for &(idx, value) in &coerced {
                     unboxed.insert(idx, value);
                 }
                 let mut new_values = Vec::with_capacity(param_locals.len());
@@ -10928,10 +11132,7 @@ fn build_supported_body(
                     }
                 }
                 builder.ins().jump(ctx.blocks[0], &[]);
-                for halt_block in halts {
-                    ctx.emit_halt_return(builder, halt_block);
-                }
-                for (halt_block, earlier) in arrow_halts {
+                for (halt_block, earlier) in halts {
                     builder.switch_to_block(halt_block);
                     builder.seal_block(halt_block);
                     for value in earlier {
@@ -13613,10 +13814,8 @@ impl CallScope<'_> {
         }
         let core_name =
             crate::lang::runtime::vm::core_function_name(self.names.core_functions?, name)?;
-        program
-            .functions
-            .iter()
-            .position(|f| f.name == core_name && takes_arg_count(f, arity))
+        find_function_exact(program, core_name, Some(arity))
+            .filter(|&index| takes_arg_count(&program.functions[index], arity))
     }
 
     /// Whether a bare call to the core function `name`, which the emitter
@@ -13670,16 +13869,22 @@ fn takes_arg_count(function: &crate::lang::bytecode::FunctionInfo, count: u8) ->
         || (function.is_variadic && count as usize + 1 >= function.arity as usize)
 }
 
-/// When `arity` is provided, prefer the overload that matches the arg count.
+/// When `arity` is provided, prefer the overload that matches the arg count:
+/// one of exactly that many parameters, as the interpreter's lookup by name
+/// prefers, then one whose rest parameter takes them, whichever comes first.
 /// Find a function by exact qualified name match, optionally filtering by arity.
 /// Only matches functions whose name is exactly `name`. No fuzzy suffix matching.
 fn find_function_exact(program: &BytecodeProgram, name: &str, arity: Option<u8>) -> Option<usize> {
     let mut first_match = None;
+    let mut rest_match = None;
     for (i, f) in program.functions.iter().enumerate() {
         if f.name == name {
             if let Some(a) = arity {
-                if takes_arg_count(f, a) {
+                if !f.is_variadic && f.arity == a {
                     return Some(i);
+                }
+                if rest_match.is_none() && takes_arg_count(f, a) {
+                    rest_match = Some(i);
                 }
             } else {
                 return Some(i);
@@ -13689,7 +13894,7 @@ fn find_function_exact(program: &BytecodeProgram, name: &str, arity: Option<u8>)
             }
         }
     }
-    first_match
+    rest_match.or(first_match)
 }
 
 /// Try to inline a lazy branch-selector call.

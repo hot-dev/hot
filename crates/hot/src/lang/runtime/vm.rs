@@ -10082,12 +10082,27 @@ impl VirtualMachine {
             Some(self.prepare_call_arg(arg.clone())?)
         };
         let arrow_input = prepared.as_ref().unwrap_or(arg);
-        let coerced = match arrows {
-            ParamArrows::None => None,
-            ParamArrows::FromTagged if !matches!(arrow_input, Val::Map(_)) => None,
-            _ => self.coerce_self_tail_arg(function_id, index, arrow_input)?,
-        };
+        let coerced = self.self_call_arg_arrow(function_id, index, arrow_input, arrows)?;
         Ok(coerced.or(prepared))
+    }
+
+    /// The implicit arrow `arrows` says can reach parameter `index` of
+    /// `function_id`, applied to an argument of a self call in compiled code
+    /// that is prepared already. A call runs the arrows only once every
+    /// argument is prepared, so a later argument's Err halts first. `None`
+    /// when the argument passes unchanged.
+    pub(crate) fn self_call_arg_arrow(
+        &mut self,
+        function_id: FunctionId,
+        index: usize,
+        arg: &Val,
+        arrows: ParamArrows,
+    ) -> VmResult<Option<Val>> {
+        match arrows {
+            ParamArrows::None => Ok(None),
+            ParamArrows::FromTagged if !matches!(arg, Val::Map(_)) => Ok(None),
+            _ => self.coerce_self_tail_arg(function_id, index, arg),
+        }
     }
 
     /// `arg` converted by the implicit arrow to `param_type`, if there is one.
@@ -14184,24 +14199,22 @@ impl VirtualMachine {
         }
     }
 
-    /// The Err of the core function `short_name` for arguments its native
-    /// refused, when compiled code called the native itself: what hot-std's
-    /// function answers, whose parameter check names the argument. The
-    /// interpreter's fast path gets there by falling through to that
-    /// function.
+    /// What the core function `short_name` answers for arguments its native
+    /// refused, when compiled code called the native itself: hot-std's
+    /// function, whose parameter check names the argument, or which takes
+    /// what the native can't (a newtype's value unwraps at its parameter
+    /// boundary). The interpreter's fast path gets there by falling through
+    /// to that function. `Err` is a halt.
     pub(crate) fn core_native_refusal(
         &mut self,
         short_name: &str,
         args: &[Val],
         native_err: Val,
-    ) -> Val {
+    ) -> VmResult<Val> {
         let Some(qualified) = self.lookup_core_function_name(short_name) else {
-            return Val::err(native_err);
+            return Ok(Val::err(native_err));
         };
-        match self.execute_function_call_by_name(&qualified, args) {
-            Ok(answer) if answer.is_err() => answer,
-            _ => Val::err(native_err),
-        }
+        self.execute_function_call_by_name(&qualified, args)
     }
 
     /// Convert a hotlib `HotResult::Err` payload into a `VmResult` honoring
@@ -14398,8 +14411,12 @@ impl VirtualMachine {
                     None => {
                         let program = self.program.clone();
                         let plans: std::rc::Rc<[crate::lang::runtime::jit_hof::PipelinePlan]> =
-                            crate::lang::runtime::jit_hof::detect_pipelines(instructions, &program)
-                                .into();
+                            crate::lang::runtime::jit_hof::detect_pipelines(
+                                instructions,
+                                &program,
+                                function_id.and_then(|fid| program.functions.get(fid as usize)),
+                            )
+                            .into();
                         if let Some(fid) = function_id {
                             self.hof_plan_cache.insert(fid, std::rc::Rc::clone(&plans));
                         }
