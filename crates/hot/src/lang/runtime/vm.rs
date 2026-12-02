@@ -10686,16 +10686,20 @@ impl VirtualMachine {
         // A `where` predicate may only call pure natives.
         self.check_constraint_native(function_name)?;
         let merge = function_name == "::hot::coll/merge";
+        // A plain JSON map with a `$type` key is no typed value: only the
+        // wrapper's shape is (see `val::is_tagged_wrapper`).
         let typed_target = matches!(
             args.first(),
-            Some(Val::Map(entries)) if crate::val::tagged_type_name(entries).is_some()
+            Some(Val::Map(entries)) if crate::val::is_tagged_wrapper(entries)
         );
         if merge && !typed_target {
             // A plain Map's own fields declare no types, so a merge into one
             // can break only a typed value it deep-merges a Map into: one a
             // patch writes a Map over. A patch of plain values (`{k: n}`)
-            // writes values that were checked when they were made.
-            let deep = !self.program.constraint_types.is_empty()
+            // writes values that were checked when they were made. A program
+            // with no typed values has nothing to check (as `check_merge`).
+            let deep = !(self.program.constraint_types.is_empty()
+                && self.program.type_meta.is_empty())
                 && args.iter().skip(1).any(|patch| {
                     matches!(
                         crate::val::as_fields(patch),

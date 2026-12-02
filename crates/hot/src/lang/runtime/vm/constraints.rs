@@ -1039,12 +1039,9 @@ impl VirtualMachine {
         value: Val,
         keys: impl Iterator<Item = &'k Val>,
     ) -> VmResult<Val> {
-        let checks = match &value {
-            Val::Map(entries) => match crate::val::tagged_type_name(entries) {
-                Some(type_name) => self.read_tag(type_name, |info| info.field_checks.clone()),
-                None => None,
-            },
-            _ => None,
+        let checks = match Self::wrapper_type_name(&value) {
+            Some(type_name) => self.read_tag(type_name, |info| info.field_checks.clone()),
+            None => None,
         };
         let Some(Val::Map(checks)) = checks else {
             return Ok(value);
@@ -1066,10 +1063,7 @@ impl VirtualMachine {
                 continue;
             }
             let field_value = field_value.clone();
-            let type_name = match &current {
-                Val::Map(entries) => crate::val::tagged_type_name(entries).unwrap_or_default(),
-                _ => "",
-            };
+            let type_name = Self::wrapper_type_name(&current).unwrap_or_default();
             let boundary = Boundary::of_type("update", type_name);
             match self.check_constructed(&field_value, check, vec![key.clone()], &boundary)? {
                 Ok(checked) => {
@@ -1326,10 +1320,9 @@ impl VirtualMachine {
         }
         match native {
             "::hot::coll/assoc" | "::hot::coll/assoc-some" | "::hot::coll/update" => {
-                let typed_target = matches!(
-                    args.first(),
-                    Some(Val::Map(entries)) if crate::val::tagged_type_name(entries).is_some()
-                );
+                let typed_target = args
+                    .first()
+                    .is_some_and(|target| Self::wrapper_type_name(target).is_some());
                 let keys = match args.get(1) {
                     Some(key) if typed_target => std::slice::from_ref(key),
                     _ => &[],
@@ -1358,8 +1351,7 @@ impl VirtualMachine {
                 return Ok(merged);
             }
         }
-        if !matches!(&merged, Val::Map(entries) if crate::val::tagged_type_name(entries).is_some())
-        {
+        if Self::wrapper_type_name(&merged).is_none() {
             return Ok(merged);
         }
         let keys = patches
@@ -1595,10 +1587,8 @@ impl VirtualMachine {
     /// Check a typed value against its type's constraints, at a boundary
     /// such as `update`. Values of unconstrained types pass unchanged.
     pub(crate) fn check_typed_value(&mut self, value: Val, boundary: &str) -> VmResult<Val> {
-        let Val::Map(entries) = &value else {
-            return Ok(value);
-        };
-        let Some(type_name) = crate::val::tagged_type_name(entries) else {
+        // A plain JSON map with a `$type` key is no typed value.
+        let Some(type_name) = Self::wrapper_type_name(&value) else {
             return Ok(value);
         };
         if !self.read_tag(type_name, |info| info.has_spec) {

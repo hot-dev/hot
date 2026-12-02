@@ -1650,6 +1650,35 @@ f()"#;
         );
     }
 
+    /// A plain JSON map carrying a `"$type"` key is no typed value: an
+    /// update of it checks nothing of the type it names.
+    #[test]
+    fn an_update_of_a_plain_map_with_a_type_key_checks_no_type() {
+        let source = r#"::t ns
+User type { age: Int where gt(%, 18) }
+f fn (): Vec {
+    j from-json(`{"$type": "::t/User", "age": 10}`)
+    a assoc(j, "age", 5)
+    m merge(j, {age: 3})
+    [is-err(a), a.age, is-err(m), m.age, is-err(assoc(User({age: 20}), "age", 5))]
+}
+f()
+f()"#;
+        assert_same_in_every_mode(source, &val!([false, 5, false, 3, true]));
+    }
+
+    /// A merge into a plain Map checks a typed value it deep-merges into in
+    /// a program with no `where` or literal types at all, as `check_merge`
+    /// does.
+    #[test]
+    fn a_merge_checks_typed_values_without_constraint_types() {
+        let source = r#"::t ns
+Inner type { n: Int }
+call-lib(::hot::coll/merge, [{inner: Inner({n: 1})}, {inner: {n: "bad"}}])"#;
+        let out = compile_and_run(source).expect("run");
+        assert!(out.is_err(), "expected the merge's ConstraintError, got {out:?}");
+    }
+
     /// Types named across namespaces resolve in the namespace that wrote
     /// them: a chain of types over a built-in one (`D` over `::aa/Dist`
     /// over `Meters`), and a type another namespace re-exports.
