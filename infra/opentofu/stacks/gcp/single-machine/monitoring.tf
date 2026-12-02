@@ -316,7 +316,7 @@ resource "google_monitoring_alert_policy" "database_connections" {
 # Disk read and write IOPS on a managed database near the disk's baseline limit
 # (30 IOPS per GB on PD-SSD).
 resource "google_monitoring_alert_policy" "database_io" {
-  count                 = local.managed_postgres ? 1 : 0
+  count                 = local.managed_postgres && local.config.monitoring.database_io_alert ? 1 : 0
   display_name          = "hot-${local.config.name}-database-io"
   combiner              = "OR"
   severity              = "WARNING"

@@ -210,12 +210,46 @@ run "endpoints" {
     error_message = "Every signal alarms, and a missing scheduler status breaches."
   }
   assert {
-    condition     = aws_cloudwatch_metric_alarm.database_io["read"].metric_name == "ReadIOPS" && aws_cloudwatch_metric_alarm.database_io["write"].metric_name == "WriteIOPS" && aws_cloudwatch_metric_alarm.database_io["read"].threshold == 2400 && aws_cloudwatch_metric_alarm.database_io["write"].threshold == 2400
-    error_message = "A managed RDS database alarms on both read and write IOPS at 80% of its gp3 baseline."
+    condition     = length(aws_cloudwatch_metric_alarm.database_io) == 0
+    error_message = "The managed RDS disk I/O alarms are off unless monitoring.database_io_alert is true."
   }
   assert {
     condition     = aws_cloudwatch_metric_alarm.hot["synthetic-failed"].treat_missing_data == "notBreaching" && aws_cloudwatch_metric_alarm.hot["synthetic-failed"].evaluation_periods == 2
     error_message = "The synthetic check reports once per run: one failure, even after a quiet spell, never fires the alarm."
+  }
+}
+
+run "database_io_alert_is_opt_in" {
+  command = plan
+  variables {
+    installation = {
+      "schema_version" : 1,
+      "preset" : "scalable",
+      "name" : "hot-example",
+      "cloud" : "aws",
+      "region" : "us-east-1",
+      "zone" : "us-east-1a",
+      "size" : "small",
+      "host_image" : "ami-0123456789abcdef0",
+      "app_hostname" : "app.hot.internal",
+      "api_hostname" : "api.hot.internal",
+      "app_exposure" : "public",
+      "network" : { "client_cidrs" : ["10.10.0.0/16"] },
+      "data" : { "postgres" : { "mode" : "managed", "high_availability" : true }, "valkey" : { "mode" : "managed", "high_availability" : true } },
+      "monitoring" : { "database_io_alert" : true },
+      "storage" : {
+        "build" : { "backend" : "s3", "bucket" : "acme-hot", "region" : "us-east-1", "prefix" : "builds", "provision" : true },
+        "file" : { "backend" : "s3", "bucket" : "acme-hot", "region" : "us-east-1", "prefix" : "files", "provision" : true }
+      }
+    }
+  }
+  assert {
+    condition = (aws_cloudwatch_metric_alarm.database_io["read"].metric_name == "ReadIOPS"
+      && aws_cloudwatch_metric_alarm.database_io["write"].metric_name == "WriteIOPS"
+      && aws_cloudwatch_metric_alarm.database_io["read"].threshold == 2400
+      && aws_cloudwatch_metric_alarm.database_io["write"].threshold == 2400
+    && alltrue([for config in values(local.host_config) : !contains(keys(config.monitoring), "database_io_alert")]))
+    error_message = "Enabling monitoring.database_io_alert creates ReadIOPS and WriteIOPS alarms without changing host metadata."
   }
 }
 

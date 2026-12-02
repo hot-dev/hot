@@ -50,6 +50,7 @@ locals {
     secret_references = { generated = aws_secretsmanager_secret.generated.arn, operator = aws_secretsmanager_secret.operator.arn }
     data              = local.host_data
     storage           = module.contract.host_storage
+    monitoring        = module.contract.host_monitoring
   }) }
   # An idle task host leaves its group (see the agent's retire_if_idle):
   # it reads the group's size and terminates itself, shrinking the group.

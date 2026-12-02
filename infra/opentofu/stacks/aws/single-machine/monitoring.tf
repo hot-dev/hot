@@ -229,7 +229,7 @@ resource "aws_cloudwatch_metric_alarm" "database_connections" {
 # Disk read and write IOPS on a managed database near gp3's baseline (3,000
 # IOPS below 400 GB, 12,000 IOPS from 400 GB).
 resource "aws_cloudwatch_metric_alarm" "database_io" {
-  for_each = local.managed_postgres ? {
+  for_each = local.managed_postgres && local.config.monitoring.database_io_alert ? {
     read  = { metric = "ReadIOPS", verb = "read" }
     write = { metric = "WriteIOPS", verb = "write" }
   } : {}

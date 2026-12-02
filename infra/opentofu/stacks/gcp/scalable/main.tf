@@ -52,6 +52,7 @@ locals {
     secret_references    = { generated = google_secret_manager_secret.generated.id, operator = google_secret_manager_secret.operator.id }
     data                 = local.host_data
     storage              = module.contract.host_storage
+    monitoring           = module.contract.host_monitoring
   }) }
 }
 resource "google_project_service" "required" {

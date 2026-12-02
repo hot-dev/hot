@@ -102,9 +102,10 @@ variable "installation" {
       # An event type a deployed Hot handler answers. Hosts serving the API
       # publish it every 5 minutes with the operator secret's
       # HOT_SYNTHETIC_API_KEY and alert when its run does not succeed.
-      synthetic_event = optional(string, "")
-      monthly_budget  = optional(number, 0)
-      billing_account = optional(string, "")
+      synthetic_event   = optional(string, "")
+      monthly_budget    = optional(number, 0)
+      billing_account   = optional(string, "")
+      database_io_alert = optional(bool, false)
     }), {})
     # A registry that mirrors Hot's images (registry host and path, such as
     # 123456789012.dkr.ecr.us-east-1.amazonaws.com/hot-mirror). Images keep
@@ -632,6 +633,10 @@ output "host_storage" {
   value = { for role, s in var.installation.storage : role => {
     for k, v in s : k => v if k != "location"
   } }
+}
+output "host_monitoring" {
+  description = "Monitoring configuration passed to hosts, without opt-in alert toggles so existing instance templates stay unchanged."
+  value       = { for k, v in var.installation.monitoring : k => v if k != "database_io_alert" }
 }
 output "capacity" {
   description = "Conservative starting allocations; not benchmarked throughput guarantees."

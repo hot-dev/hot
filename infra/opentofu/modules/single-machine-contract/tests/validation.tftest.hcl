@@ -3951,3 +3951,25 @@ run "a_shared_bucket_must_agree_on_location" {
   }
   expect_failures = [var.installation]
 }
+
+run "database_io_alert_is_optional_and_omitted_from_host_monitoring" {
+  command = plan
+  variables {
+    installation = {
+      "name" : "hot-example",
+      "cloud" : "gcp",
+      "project" : "example-project",
+      "region" : "us-central1",
+      "zone" : "us-central1-a",
+      "host_image" : "projects/example-project/global/images/hot",
+      "app_hostname" : "app.hot.internal",
+      "api_hostname" : "api.hot.internal",
+      "monitoring" : { "database_io_alert" : true },
+      "storage" : { "build" : { "backend" : "local" }, "file" : { "backend" : "local" } }
+    }
+  }
+  assert {
+    condition     = output.configuration.monitoring.database_io_alert && !contains(keys(output.host_monitoring), "database_io_alert")
+    error_message = "monitoring.database_io_alert is opt-in and omitted from host_monitoring so existing templates stay unchanged."
+  }
+}

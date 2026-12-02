@@ -226,6 +226,7 @@ locals {
     secret_references    = { generated = google_secret_manager_secret.generated.id, operator = google_secret_manager_secret.operator.id }
     data                 = local.host_data
     storage              = module.contract.host_storage
+    monitoring           = module.contract.host_monitoring
     # The global load balancer appends its own address to X-Forwarded-For,
     # after the client's: the ingress trusts it, to reach the client's.
     load_balancer_addresses = local.public ? [google_compute_global_address.public[0].address] : []

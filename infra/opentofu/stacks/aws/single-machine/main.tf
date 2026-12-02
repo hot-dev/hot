@@ -256,6 +256,7 @@ locals {
     secret_references      = { generated = aws_secretsmanager_secret.generated.arn, operator = aws_secretsmanager_secret.operator.arn }
     data                   = local.host_data
     storage                = module.contract.host_storage
+    monitoring             = module.contract.host_monitoring
   }, local.load_balancer_sources)
   # Where a public load balancer's requests come from, which the ingress
   # trusts for client addresses: its own subnets, on either kind of network.
