@@ -1610,6 +1610,106 @@ f()"#;
         assert_same_with_and_without_jit(source, &val!([true, true, true, true, 5, "went on"]));
     }
 
+    /// A failed update stored by an ordinary write is a value like any
+    /// other: the map, record or vector written keeps its other fields.
+    /// Only a deep path's write-back of the part it updated makes the
+    /// holder the error.
+    #[test]
+    fn a_stored_failed_update_is_an_ordinary_value() {
+        let source = r#"::t ns
+Pos type Int where gt(%, 0)
+Rec type { n: Pos }
+In type { n: Pos, last: Any? }
+M type { i: In }
+id fn (x: Any): Any { x }
+f fn (): Vec {
+    e assoc(Rec({n: 1}), "n", id(-1))
+    state {count: 1}
+    state.last-err e
+    s2 {count: 2, inner: {x: 1}}
+    s2.inner.last-err e
+    s3 {count: 3}
+    k "last-err"
+    s3[k] e
+    v [{a: 1}]
+    v[0].err e
+    m M({i: In({n: 1})})
+    m.i.n id(-1)
+    d {a: {i: In({n: 1})}}
+    k2 "a"
+    d[k2].i.n id(-1)
+    [is-err(e), state.count, is-err(state.last-err), s2.count, s2.inner.x,
+     is-err(s2.inner.last-err), s3.count, is-err(s3.last-err), v[0].a, is-err(v[0].err),
+     is-err(m), is-err(d)]
+}
+f()
+f()"#;
+        assert_same_in_every_mode(
+            source,
+            &val!([true, 1, true, 2, 1, true, 3, true, 1, true, true, true]),
+        );
+    }
+
+    /// A plain JSON map carrying a `"$type"` key is no typed value: an
+    /// update of it checks nothing of the type it names.
+    #[test]
+    fn an_update_of_a_plain_map_with_a_type_key_checks_no_type() {
+        let source = r#"::t ns
+User type { age: Int where gt(%, 18) }
+f fn (): Vec {
+    j from-json(`{"$type": "::t/User", "age": 10}`)
+    a assoc(j, "age", 5)
+    m merge(j, {age: 3})
+    [is-err(a), a.age, is-err(m), m.age, is-err(assoc(User({age: 20}), "age", 5))]
+}
+f()
+f()"#;
+        assert_same_in_every_mode(source, &val!([false, 5, false, 3, true]));
+    }
+
+    /// A refined newtype's constructor gives a plain value, so a map tagged
+    /// with its name was made some other way, and `is-type` checks it.
+    #[test]
+    fn is_type_checks_a_tagged_value_of_a_refined_newtype() {
+        let source = r#"::t ns
+Pos type Int where gt(%, 0)
+f fn (): Vec {
+    bad from-json(`{"$type": "::t/Pos", "$val": -5}`)
+    [is-type(bad, Pos), is-type(Pos(5), Pos), is-type(5, Pos), is-type(-5, Pos)]
+}
+f()
+f()"#;
+        assert_same_in_every_mode(source, &val!([false, true, true, false]));
+    }
+
+    /// An open enum takes a plain Map as one of its values; its `where`
+    /// holds for that Map too.
+    #[test]
+    fn an_open_enum_checks_its_where_on_a_plain_map() {
+        let source = r#"::t ns
+Shape enum open { Sq(Int), Pt } where (s) { not(eq(s, {bad: true})) }
+takes fn (c: Shape): Str { "ok" }
+id fn (x: Any): Any { x }
+f fn (): Vec {
+    [takes(id({bad: false})), is-err(takes(id({bad: true}))), takes(id(Shape.Pt))]
+}
+f()
+f()"#;
+        assert_same_in_every_mode(source, &val!(["ok", true, "ok"]));
+    }
+
+    /// A merge into a plain Map checks a typed value it deep-merges into in
+    /// a program with no `where` or literal types at all, as `check_merge`
+    /// does.
+    #[test]
+    fn a_merge_checks_typed_values_without_constraint_types() {
+        let source = r#"::t ns
+Inner type { n: Int }
+call-lib(::hot::coll/merge, [{inner: Inner({n: 1})}, {inner: {n: "bad"}}])"#;
+        let out = compile_and_run(source).expect("run");
+        assert!(out.is_err(), "expected the merge's ConstraintError, got {out:?}");
+    }
+
     /// Types named across namespaces resolve in the namespace that wrote
     /// them: a chain of types over a built-in one (`D` over `::aa/Dist`
     /// over `Meters`), and a type another namespace re-exports.

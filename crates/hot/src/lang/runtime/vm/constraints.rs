@@ -828,7 +828,12 @@ impl VirtualMachine {
         // The common answers, read without building a check: a value
         // tagged with the type itself, which its constructor checked, and
         // an untagged value, which is no record, variant or plain newtype.
-        if Self::wrapper_type_name(value) == Some(path) {
+        // A refined newtype's constructor gives no tag, so a value tagged
+        // with one was made some other way (`{"$type": ..., "$val": -5}`
+        // from JSON) and takes the check.
+        if Self::wrapper_type_name(value) == Some(path)
+            && self.read_tag(path, |info| info.nominal || !info.has_spec)
+        {
             return Ok(true);
         }
         if !matches!(value, Val::Map(_) | Val::Box(_))
@@ -1039,12 +1044,9 @@ impl VirtualMachine {
         value: Val,
         keys: impl Iterator<Item = &'k Val>,
     ) -> VmResult<Val> {
-        let checks = match &value {
-            Val::Map(entries) => match crate::val::tagged_type_name(entries) {
-                Some(type_name) => self.read_tag(type_name, |info| info.field_checks.clone()),
-                None => None,
-            },
-            _ => None,
+        let checks = match Self::wrapper_type_name(&value) {
+            Some(type_name) => self.read_tag(type_name, |info| info.field_checks.clone()),
+            None => None,
         };
         let Some(Val::Map(checks)) = checks else {
             return Ok(value);
@@ -1066,10 +1068,7 @@ impl VirtualMachine {
                 continue;
             }
             let field_value = field_value.clone();
-            let type_name = match &current {
-                Val::Map(entries) => crate::val::tagged_type_name(entries).unwrap_or_default(),
-                _ => "",
-            };
+            let type_name = Self::wrapper_type_name(&current).unwrap_or_default();
             let boundary = Boundary::of_type("update", type_name);
             match self.check_constructed(&field_value, check, vec![key.clone()], &boundary)? {
                 Ok(checked) => {
@@ -1326,10 +1325,9 @@ impl VirtualMachine {
         }
         match native {
             "::hot::coll/assoc" | "::hot::coll/assoc-some" | "::hot::coll/update" => {
-                let typed_target = matches!(
-                    args.first(),
-                    Some(Val::Map(entries)) if crate::val::tagged_type_name(entries).is_some()
-                );
+                let typed_target = args
+                    .first()
+                    .is_some_and(|target| Self::wrapper_type_name(target).is_some());
                 let keys = match args.get(1) {
                     Some(key) if typed_target => std::slice::from_ref(key),
                     _ => &[],
@@ -1358,8 +1356,7 @@ impl VirtualMachine {
                 return Ok(merged);
             }
         }
-        if !matches!(&merged, Val::Map(entries) if crate::val::tagged_type_name(entries).is_some())
-        {
+        if Self::wrapper_type_name(&merged).is_none() {
             return Ok(merged);
         }
         let keys = patches
@@ -1595,10 +1592,8 @@ impl VirtualMachine {
     /// Check a typed value against its type's constraints, at a boundary
     /// such as `update`. Values of unconstrained types pass unchanged.
     pub(crate) fn check_typed_value(&mut self, value: Val, boundary: &str) -> VmResult<Val> {
-        let Val::Map(entries) = &value else {
-            return Ok(value);
-        };
-        let Some(type_name) = crate::val::tagged_type_name(entries) else {
+        // A plain JSON map with a `$type` key is no typed value.
+        let Some(type_name) = Self::wrapper_type_name(&value) else {
             return Ok(value);
         };
         if !self.read_tag(type_name, |info| info.has_spec) {
@@ -1873,11 +1868,21 @@ impl VirtualMachine {
             "struct" => self.check_struct(value, node, path),
             "variant" => self.check_variant(value, node, path, true),
             "enum" => {
-                // A value of another type is none of this enum's.
+                // A value of another type is none of this enum's. One an
+                // open enum takes as it is (a plain Map) keeps its `where`.
                 if let Some(enum_name) = get_str(node, "type").map(str::to_string)
                     && !self.value_is_of_type(&value, &enum_name)?
                 {
-                    return self.check_nominal(value, node, path);
+                    return match (
+                        self.check_nominal(value, node, path)?,
+                        get(node, "invariant"),
+                    ) {
+                        (Ok(value), Some(invariant)) if !matches!(invariant, Val::Null) => {
+                            let invariant = invariant.clone();
+                            self.check_value(value, &invariant, path)
+                        }
+                        (checked, _) => Ok(checked),
+                    };
                 }
                 // A variant with a constrained payload checks it first.
                 let variant_spec = match &value {

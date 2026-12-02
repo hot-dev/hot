@@ -291,6 +291,7 @@ pub fn operands(instruction: &Instruction) -> Option<Operands> {
             object,
             property,
             value,
+            ..
         } => Operands::reads2(*property, *value).updates(*object),
         I::MergeMaps { dest, source } => Operands::reads(*source).updates(*dest),
         // A cond or match whose default arm ran keeps the value already in

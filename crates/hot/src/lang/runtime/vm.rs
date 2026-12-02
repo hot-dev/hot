@@ -214,11 +214,12 @@ pub fn max_parallel_depth() -> usize {
 
 /// Whether `value` is a typed value's failed update: an Err holding a
 /// `ConstraintError` of an update. A deep-path set (`m.i.n -1`) writes each
-/// part it updated back into the value holding it, so a part whose update
-/// failed reaches its holder as this error, and the holder becomes it, as a
-/// typed value whose own update fails does: no container holds a failed
-/// update as a field, and the enclosing code goes on.
-fn is_failed_update(value: &Val) -> bool {
+/// part it updated back into the value holding it (`Instruction::DotSet`'s
+/// `back`), so a part whose update failed reaches its holder as this error,
+/// and the holder becomes it, as a typed value whose own update fails does,
+/// and the enclosing code goes on. An ordinary write stores the error as it
+/// stores any value (`state.last-err e`).
+pub(crate) fn is_failed_update(value: &Val) -> bool {
     if !value.is_err() {
         return false;
     }
@@ -4222,13 +4223,20 @@ impl VirtualMachine {
                 object,
                 property,
                 value,
+                back,
             } => {
                 let object = *object;
                 let property = *property;
                 let value = *value;
+                let back = *back;
                 // Execute dot assignment (property setting)
                 let property_name = self.get_constant_string(property)?;
                 let new_value = self.get_register(value)?.clone();
+                if back && is_failed_update(&new_value) {
+                    self.set_register(object, new_value)?;
+                    self.instruction_pointer += 1;
+                    return Ok(());
+                }
                 // The register gives its value up for the write, which is
                 // then in place unless something else holds the object.
                 let mut object_val = self.take_register(object)?;
@@ -4245,13 +4253,20 @@ impl VirtualMachine {
                 object,
                 property,
                 value,
+                back,
             } => {
                 let object = *object;
                 let property = *property;
                 let value = *value;
+                let back = *back;
                 // Execute dynamic dot assignment (property setting with runtime key/index)
                 let property_val = self.get_register(property)?.clone();
                 let new_value = self.get_register(value)?.clone();
+                if back && is_failed_update(&new_value) {
+                    self.set_register(object, new_value)?;
+                    self.instruction_pointer += 1;
+                    return Ok(());
+                }
                 let mut object_val = self.take_register(object)?;
 
                 let written = self.set_dynamic_property(&mut object_val, &property_val, new_value);
@@ -10671,16 +10686,20 @@ impl VirtualMachine {
         // A `where` predicate may only call pure natives.
         self.check_constraint_native(function_name)?;
         let merge = function_name == "::hot::coll/merge";
+        // A plain JSON map with a `$type` key is no typed value: only the
+        // wrapper's shape is (see `val::is_tagged_wrapper`).
         let typed_target = matches!(
             args.first(),
-            Some(Val::Map(entries)) if crate::val::tagged_type_name(entries).is_some()
+            Some(Val::Map(entries)) if crate::val::is_tagged_wrapper(entries)
         );
         if merge && !typed_target {
             // A plain Map's own fields declare no types, so a merge into one
             // can break only a typed value it deep-merges a Map into: one a
             // patch writes a Map over. A patch of plain values (`{k: n}`)
-            // writes values that were checked when they were made.
-            let deep = !self.program.constraint_types.is_empty()
+            // writes values that were checked when they were made. A program
+            // with no typed values has nothing to check (as `check_merge`).
+            let deep = !(self.program.constraint_types.is_empty()
+                && self.program.type_meta.is_empty())
                 && args.iter().skip(1).any(|patch| {
                     matches!(
                         crate::val::as_fields(patch),
@@ -13868,10 +13887,6 @@ impl VirtualMachine {
         if value.is_err() {
             return self.propagate_assignment_result_err(value);
         }
-        if is_failed_update(&new_value) {
-            *value = new_value;
-            return Ok(());
-        }
 
         match value {
             Val::Map(map) => {
@@ -13976,10 +13991,6 @@ impl VirtualMachine {
         }
         if value.is_err() {
             return self.propagate_assignment_result_err(value);
-        }
-        if is_failed_update(&new_value) {
-            *value = new_value;
-            return Ok(());
         }
 
         match value {

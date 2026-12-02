@@ -288,6 +288,8 @@ pub enum Instruction {
         object: RegisterId,
         property: RegisterId, // Register containing the key/index value
         value: RegisterId,
+        /// Whether this writes a part of a deep path back (see `DotSet`).
+        back: bool,
     },
 
     /// Set property on object (dot assignment)
@@ -295,6 +297,11 @@ pub enum Instruction {
         object: RegisterId,
         property: ConstantId,
         value: RegisterId,
+        /// Whether this writes a part of a deep path back into the value
+        /// holding it (`m.i.n v` writes `m.i` back into `m`). A part whose
+        /// update failed is its `ConstraintError`, which the holder then
+        /// becomes in place of the write.
+        back: bool,
     },
 
     /// Append value to vector (items[] = value syntax)
@@ -1423,12 +1430,28 @@ impl fmt::Display for Instruction {
                 object,
                 property,
                 value,
-            } => write!(f, "DYNAMIC_DOT_SET r{}, r{}, r{}", object, property, value),
+                back,
+            } => write!(
+                f,
+                "DYNAMIC_DOT_SET{} r{}, r{}, r{}",
+                if *back { "_BACK" } else { "" },
+                object,
+                property,
+                value
+            ),
             Instruction::DotSet {
                 object,
                 property,
                 value,
-            } => write!(f, "DOT_SET r{}, c{}, r{}", object, property, value),
+                back,
+            } => write!(
+                f,
+                "DOT_SET{} r{}, c{}, r{}",
+                if *back { "_BACK" } else { "" },
+                object,
+                property,
+                value
+            ),
             Instruction::VecAppend { vec, value } => {
                 write!(f, "VEC_APPEND r{}, r{}", vec, value)
             }
