@@ -281,18 +281,26 @@ resource "aws_cloudwatch_metric_alarm" "database_cpu" {
   lifecycle { ignore_changes = [actions_enabled] }
 }
 
-# Freeable memory on a managed database sustained below 10% of the size's
-# planned memory.
+# Freeable memory on a managed database sustained below 10% of its class's
+# memory. Neither RDS nor CloudWatch reports a class's memory, so it is read
+# from the EC2 instance type the class is named after (db.m7g.large is
+# m7g.large). That follows data.postgres.tier when it is set, which the size's
+# own memory would not. A class with no EC2 type of its name, such as db.x2g,
+# fails the plan here: leave the alert off for one.
+data "aws_ec2_instance_type" "postgres" {
+  count         = local.managed_postgres && local.config.monitoring.database_memory_alert ? 1 : 0
+  instance_type = trimprefix(module.contract.managed_postgres.tier, "db.")
+}
 resource "aws_cloudwatch_metric_alarm" "database_memory" {
   count               = local.managed_postgres && local.config.monitoring.database_memory_alert ? 1 : 0
   alarm_name          = "hot-${local.config.name}-database-memory"
-  alarm_description   = "PostgreSQL freeable memory stayed below 10% of the size's planned memory for 15 minutes. Check active queries, work_mem, and connection counts, or choose a larger database tier."
+  alarm_description   = "PostgreSQL freeable memory stayed below 10% of the database class's memory for 15 minutes. Check active queries, work_mem, and connection counts, or choose a larger database tier."
   namespace           = "AWS/RDS"
   metric_name         = "FreeableMemory"
   dimensions          = { DBInstanceIdentifier = aws_db_instance.postgres[0].identifier }
   statistic           = "Average"
   comparison_operator = "LessThanThreshold"
-  threshold           = floor(0.1 * module.contract.capacity.memory_mb * 1024 * 1024)
+  threshold           = floor(0.1 * data.aws_ec2_instance_type.postgres[0].memory_size * 1024 * 1024)
   period              = 300
   evaluation_periods  = 3
   treat_missing_data  = "notBreaching"

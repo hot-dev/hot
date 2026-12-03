@@ -1,4 +1,8 @@
 mock_provider "aws" {
+  # MiB, as db.m7g.large has. A run for another class overrides it.
+  mock_data "aws_ec2_instance_type" {
+    defaults = { memory_size = 8192 }
+  }
   mock_data "aws_subnet" {
     defaults = { availability_zone = "us-east-1a", cidr_block = "172.31.0.0/20" }
   }
@@ -210,7 +214,7 @@ run "endpoints" {
     error_message = "Every signal alarms, and a missing scheduler status breaches."
   }
   assert {
-    condition     = length(aws_cloudwatch_metric_alarm.database_io) == 0 && length(aws_cloudwatch_metric_alarm.database_cpu) == 0 && length(aws_cloudwatch_metric_alarm.database_memory) == 0 && length(aws_cloudwatch_metric_alarm.database_disk) == 0 && length(aws_cloudwatch_metric_alarm.host_cpu) == 0
+    condition     = length(aws_cloudwatch_metric_alarm.database_io) == 0 && length(aws_cloudwatch_metric_alarm.database_cpu) == 0 && length(aws_cloudwatch_metric_alarm.database_memory) == 0 && length(data.aws_ec2_instance_type.postgres) == 0 && length(aws_cloudwatch_metric_alarm.database_disk) == 0 && length(aws_cloudwatch_metric_alarm.host_cpu) == 0
     error_message = "The optional RDS and host CPU alarms are off unless enabled in monitoring."
   }
   assert {
@@ -261,8 +265,9 @@ run "database_io_alert_is_opt_in" {
     condition = (aws_cloudwatch_metric_alarm.database_memory[0].metric_name == "FreeableMemory"
       && aws_cloudwatch_metric_alarm.database_memory[0].comparison_operator == "LessThanThreshold"
       && aws_cloudwatch_metric_alarm.database_memory[0].threshold == 858993459
+      && data.aws_ec2_instance_type.postgres[0].instance_type == "m7g.large"
     && alltrue([for config in values(local.host_config) : !contains(keys(config.monitoring), "database_memory_alert")]))
-    error_message = "Enabling monitoring.database_memory_alert creates the RDS FreeableMemory alarm without changing host metadata."
+    error_message = "Enabling monitoring.database_memory_alert creates the RDS FreeableMemory alarm at 10% of the database class's memory, without changing host metadata."
   }
   assert {
     condition = (aws_cloudwatch_metric_alarm.database_disk[0].metric_name == "FreeStorageSpace"
@@ -281,6 +286,39 @@ run "database_io_alert_is_opt_in" {
       ])
     && alltrue([for config in values(local.host_config) : !contains(keys(config.monitoring), "host_cpu_alert")]))
     error_message = "Enabling monitoring.host_cpu_alert creates an EC2 CPUUtilization alarm per role Auto Scaling group without changing host metadata."
+  }
+}
+
+run "database_memory_alert_follows_the_database_tier" {
+  command = plan
+  override_data {
+    target = data.aws_ec2_instance_type.postgres[0]
+    values = { memory_size = 4096 }
+  }
+  variables {
+    installation = {
+      "schema_version" : 1,
+      "preset" : "scalable",
+      "name" : "hot-example",
+      "cloud" : "aws",
+      "region" : "us-east-1",
+      "zone" : "us-east-1a",
+      "size" : "small",
+      "host_image" : "ami-0123456789abcdef0",
+      "app_hostname" : "app.hot.internal",
+      "api_hostname" : "api.hot.internal",
+      "network" : { "client_cidrs" : ["10.10.0.0/16"] },
+      "data" : { "postgres" : { "mode" : "managed", "tier" : "db.t4g.medium" }, "valkey" : { "mode" : "managed" } },
+      "monitoring" : { "database_memory_alert" : true },
+      "storage" : {
+        "build" : { "backend" : "s3", "bucket" : "acme-hot", "region" : "us-east-1", "prefix" : "builds", "provision" : true },
+        "file" : { "backend" : "s3", "bucket" : "acme-hot", "region" : "us-east-1", "prefix" : "files", "provision" : true }
+      }
+    }
+  }
+  assert {
+    condition     = data.aws_ec2_instance_type.postgres[0].instance_type == "t4g.medium" && aws_cloudwatch_metric_alarm.database_memory[0].threshold == 429496729
+    error_message = "With data.postgres.tier set, the memory alarm is 10% of that class's memory (4 GiB for db.t4g.medium), not of the size's."
   }
 }
 
