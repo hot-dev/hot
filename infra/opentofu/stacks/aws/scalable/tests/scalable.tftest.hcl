@@ -210,8 +210,8 @@ run "endpoints" {
     error_message = "Every signal alarms, and a missing scheduler status breaches."
   }
   assert {
-    condition     = length(aws_cloudwatch_metric_alarm.database_io) == 0 && length(aws_cloudwatch_metric_alarm.database_cpu) == 0 && length(aws_cloudwatch_metric_alarm.database_memory) == 0 && length(aws_cloudwatch_metric_alarm.database_disk) == 0
-    error_message = "The managed RDS disk I/O, CPU, memory, and free-storage alarms are off unless enabled in monitoring."
+    condition     = length(aws_cloudwatch_metric_alarm.database_io) == 0 && length(aws_cloudwatch_metric_alarm.database_cpu) == 0 && length(aws_cloudwatch_metric_alarm.database_memory) == 0 && length(aws_cloudwatch_metric_alarm.database_disk) == 0 && length(aws_cloudwatch_metric_alarm.host_cpu) == 0
+    error_message = "The optional RDS and host CPU alarms are off unless enabled in monitoring."
   }
   assert {
     condition     = aws_cloudwatch_metric_alarm.hot["synthetic-failed"].treat_missing_data == "notBreaching" && aws_cloudwatch_metric_alarm.hot["synthetic-failed"].evaluation_periods == 2
@@ -236,7 +236,7 @@ run "database_io_alert_is_opt_in" {
       "app_exposure" : "public",
       "network" : { "client_cidrs" : ["10.10.0.0/16"] },
       "data" : { "postgres" : { "mode" : "managed", "high_availability" : true }, "valkey" : { "mode" : "managed", "high_availability" : true } },
-      "monitoring" : { "database_io_alert" : true, "database_cpu_alert" : true, "database_memory_alert" : true, "database_disk_alert" : true },
+      "monitoring" : { "database_io_alert" : true, "database_cpu_alert" : true, "database_memory_alert" : true, "database_disk_alert" : true, "host_cpu_alert" : true },
       "storage" : {
         "build" : { "backend" : "s3", "bucket" : "acme-hot", "region" : "us-east-1", "prefix" : "builds", "provision" : true },
         "file" : { "backend" : "s3", "bucket" : "acme-hot", "region" : "us-east-1", "prefix" : "files", "provision" : true }
@@ -270,6 +270,17 @@ run "database_io_alert_is_opt_in" {
       && aws_cloudwatch_metric_alarm.database_disk[0].threshold == 10737418240
     && alltrue([for config in values(local.host_config) : !contains(keys(config.monitoring), "database_disk_alert")]))
     error_message = "Enabling monitoring.database_disk_alert creates the RDS FreeStorageSpace alarm without changing host metadata."
+  }
+  assert {
+    condition = (length(aws_cloudwatch_metric_alarm.host_cpu) == 5
+      && alltrue([for role, alarm in aws_cloudwatch_metric_alarm.host_cpu :
+        alarm.namespace == "AWS/EC2"
+        && alarm.metric_name == "CPUUtilization"
+        && alarm.threshold == 85
+        && alarm.dimensions["AutoScalingGroupName"] == "hot-hot-example-${role}"
+      ])
+    && alltrue([for config in values(local.host_config) : !contains(keys(config.monitoring), "host_cpu_alert")]))
+    error_message = "Enabling monitoring.host_cpu_alert creates an EC2 CPUUtilization alarm per role Auto Scaling group without changing host metadata."
   }
 }
 
@@ -461,7 +472,7 @@ run "refuses_a_misspelled_data_service" {
 run "an_apply_keeps_the_maintenance_silence" {
   command = plan
   assert {
-    condition = length(regexall("resource \"aws_cloudwatch_metric_alarm\"", join("\n", [for f in fileset(path.module, "*.tf") : file("${path.module}/${f}")]))) == 6 && alltrue([
+    condition = length(regexall("resource \"aws_cloudwatch_metric_alarm\"", join("\n", [for f in fileset(path.module, "*.tf") : file("${path.module}/${f}")]))) == 7 && alltrue([
       for alarm in regexall("(?s)resource \"aws_cloudwatch_metric_alarm\" \"\\w+\" \\{.*?\\n\\}", join("\n", [for f in fileset(path.module, "*.tf") : file("${path.module}/${f}")])) :
       strcontains(alarm, "lifecycle { ignore_changes = [actions_enabled] }")
     ])

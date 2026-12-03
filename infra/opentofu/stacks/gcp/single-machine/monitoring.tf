@@ -458,3 +458,30 @@ resource "google_monitoring_alert_policy" "pubsub_message_age" {
     }
   }
 }
+
+# CPU utilization on the host sustained over 85%.
+resource "google_monitoring_alert_policy" "host_cpu" {
+  count                 = local.config.monitoring.host_cpu_alert ? 1 : 0
+  display_name          = "hot-${local.config.name}-host-cpu"
+  combiner              = "OR"
+  severity              = "WARNING"
+  notification_channels = [for channel in google_monitoring_notification_channel.email : channel.id]
+  documentation {
+    content   = "Host CPU utilization stayed over 85% for 15 minutes. Check active load and diagnostics, or choose a larger size."
+    mime_type = "text/markdown"
+  }
+  conditions {
+    display_name = "Host CPU utilization over 85%"
+    condition_threshold {
+      filter          = "resource.type = \"gce_instance\" AND metric.type = \"compute.googleapis.com/instance/cpu/utilization\" AND metadata.user_labels.\"hot-installation\" = \"${local.config.name}\""
+      comparison      = "COMPARISON_GT"
+      threshold_value = 0.85
+      duration        = "900s"
+      aggregations {
+        alignment_period     = "300s"
+        per_series_aligner   = "ALIGN_MEAN"
+        cross_series_reducer = "REDUCE_MAX"
+      }
+    }
+  }
+}

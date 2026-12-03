@@ -264,3 +264,22 @@ resource "aws_cloudwatch_metric_alarm" "database_disk" {
   ok_actions          = [aws_sns_topic.alerts.arn]
   lifecycle { ignore_changes = [actions_enabled] }
 }
+
+# CPU utilization on each role's Auto Scaling group sustained over 85%.
+resource "aws_cloudwatch_metric_alarm" "host_cpu" {
+  for_each            = local.config.monitoring.host_cpu_alert ? local.roles : {}
+  alarm_name          = "hot-${local.config.name}-${each.key}-cpu"
+  alarm_description   = "The ${each.key} group's CPU utilization stayed over 85% for 15 minutes. Check active load, or raise the role's scaling maximum or size."
+  namespace           = "AWS/EC2"
+  metric_name         = "CPUUtilization"
+  dimensions          = { AutoScalingGroupName = aws_autoscaling_group.role[each.key].name }
+  statistic           = "Average"
+  comparison_operator = "GreaterThanThreshold"
+  threshold           = 85
+  period              = 300
+  evaluation_periods  = 3
+  treat_missing_data  = "notBreaching"
+  alarm_actions       = [aws_sns_topic.alerts.arn]
+  ok_actions          = [aws_sns_topic.alerts.arn]
+  lifecycle { ignore_changes = [actions_enabled] }
+}

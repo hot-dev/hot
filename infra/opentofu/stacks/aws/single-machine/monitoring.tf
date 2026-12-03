@@ -320,3 +320,22 @@ resource "aws_cloudwatch_metric_alarm" "database_disk" {
   ok_actions          = [aws_sns_topic.alerts.arn]
   lifecycle { ignore_changes = [actions_enabled] }
 }
+
+# CPU utilization on the host sustained over 85%.
+resource "aws_cloudwatch_metric_alarm" "host_cpu" {
+  count               = local.config.monitoring.host_cpu_alert ? 1 : 0
+  alarm_name          = "hot-${local.config.name}-host-cpu"
+  alarm_description   = "Host CPU utilization stayed over 85% for 15 minutes. Check active load and diagnostics, or choose a larger size."
+  namespace           = "AWS/EC2"
+  metric_name         = "CPUUtilization"
+  dimensions          = { InstanceId = aws_instance.host.id }
+  statistic           = "Average"
+  comparison_operator = "GreaterThanThreshold"
+  threshold           = 85
+  period              = 300
+  evaluation_periods  = 3
+  treat_missing_data  = "notBreaching"
+  alarm_actions       = [aws_sns_topic.alerts.arn]
+  ok_actions          = [aws_sns_topic.alerts.arn]
+  lifecycle { ignore_changes = [actions_enabled] }
+}

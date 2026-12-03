@@ -603,7 +603,7 @@ run "managed_postgres" {
     error_message = "User code is denied the whole private services range the stack reserves, which the network's own range does not cover."
   }
   assert {
-    condition     = one(google_sql_database_instance.postgres[0].settings[0].database_flags).name == "max_connections" && one(google_sql_database_instance.postgres[0].settings[0].database_flags).value == "400" && google_sql_database_instance.postgres[0].settings[0].disk_autoresize && length(google_monitoring_alert_policy.database_io) == 0 && length(google_monitoring_alert_policy.database_cpu) == 0 && length(google_monitoring_alert_policy.database_memory) == 0 && length(google_monitoring_alert_policy.database_disk) == 0 && length(google_monitoring_alert_policy.pubsub_message_age) == 0
+    condition     = one(google_sql_database_instance.postgres[0].settings[0].database_flags).name == "max_connections" && one(google_sql_database_instance.postgres[0].settings[0].database_flags).value == "400" && google_sql_database_instance.postgres[0].settings[0].disk_autoresize && length(google_monitoring_alert_policy.database_io) == 0 && length(google_monitoring_alert_policy.database_cpu) == 0 && length(google_monitoring_alert_policy.database_memory) == 0 && length(google_monitoring_alert_policy.database_disk) == 0 && length(google_monitoring_alert_policy.host_cpu) == 0 && length(google_monitoring_alert_policy.pubsub_message_age) == 0
     error_message = "Cloud SQL accepts the size's planned connections, grows its disk, and leaves opt-in compliance alerts off by default."
   }
 }
@@ -623,7 +623,7 @@ run "managed_postgres_medium" {
       "app_hostname" : "app.hot.internal",
       "api_hostname" : "api.hot.internal",
       "data" : { "postgres" : { "mode" : "managed" } },
-      "monitoring" : { "database_io_alert" : true, "database_cpu_alert" : true, "database_memory_alert" : true, "database_disk_alert" : true, "pubsub_message_age_alert" : true },
+      "monitoring" : { "database_io_alert" : true, "database_cpu_alert" : true, "database_memory_alert" : true, "database_disk_alert" : true, "host_cpu_alert" : true, "pubsub_message_age_alert" : true },
       "storage" : { "build" : { "backend" : "local" }, "file" : { "backend" : "local" } }
     }
   }
@@ -674,6 +674,16 @@ run "managed_postgres_medium" {
       && strcontains(one(google_monitoring_alert_policy.pubsub_message_age[0].conditions).condition_threshold[0].filter, "subscription_id = \"hot-hot-example-agent\"")
     && !contains(keys(local.host_config.monitoring), "pubsub_message_age_alert"))
     error_message = "Enabling monitoring.pubsub_message_age_alert alerts on oldest unacked message age on the agent Pub/Sub subscription without changing host metadata."
+  }
+  assert {
+    condition = (google_monitoring_alert_policy.host_cpu[0].display_name == "hot-hot-example-host-cpu"
+      && one(google_monitoring_alert_policy.host_cpu[0].conditions).condition_threshold[0].threshold_value == 0.85
+      && one(google_monitoring_alert_policy.host_cpu[0].conditions).condition_threshold[0].aggregations[0].per_series_aligner == "ALIGN_MEAN"
+      && one(google_monitoring_alert_policy.host_cpu[0].conditions).condition_threshold[0].aggregations[0].cross_series_reducer == "REDUCE_MAX"
+      && strcontains(one(google_monitoring_alert_policy.host_cpu[0].conditions).condition_threshold[0].filter, "compute.googleapis.com/instance/cpu/utilization")
+      && strcontains(one(google_monitoring_alert_policy.host_cpu[0].conditions).condition_threshold[0].filter, "metadata.user_labels.\"hot-installation\" = \"hot-example\"")
+    && !contains(keys(local.host_config.monitoring), "host_cpu_alert"))
+    error_message = "Enabling monitoring.host_cpu_alert alerts on GCE CPU utilization for this installation's VM without changing host metadata."
   }
 }
 

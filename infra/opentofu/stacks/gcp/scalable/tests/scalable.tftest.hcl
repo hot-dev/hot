@@ -365,7 +365,7 @@ run "endpoints_and_scaling" {
     error_message = "The singleton scheduler and every per-host signal alert."
   }
   assert {
-    condition     = length(google_monitoring_alert_policy.database_io) == 0 && length(google_monitoring_alert_policy.database_cpu) == 0 && length(google_monitoring_alert_policy.database_memory) == 0 && length(google_monitoring_alert_policy.database_disk) == 0 && length(google_monitoring_alert_policy.pubsub_message_age) == 0
+    condition     = length(google_monitoring_alert_policy.database_io) == 0 && length(google_monitoring_alert_policy.database_cpu) == 0 && length(google_monitoring_alert_policy.database_memory) == 0 && length(google_monitoring_alert_policy.database_disk) == 0 && length(google_monitoring_alert_policy.host_cpu) == 0 && length(google_monitoring_alert_policy.pubsub_message_age) == 0
     error_message = "Optional compliance alerts stay off unless enabled in monitoring."
   }
   assert {
@@ -446,7 +446,7 @@ run "fixed_task_worker_count" {
       "app_hostname" : "app.hot.internal",
       "api_hostname" : "api.hot.internal",
       "data" : { "postgres" : { "mode" : "managed" }, "valkey" : { "mode" : "managed" } },
-      "monitoring" : { "database_io_alert" : true, "database_cpu_alert" : true, "database_memory_alert" : true, "database_disk_alert" : true, "pubsub_message_age_alert" : true },
+      "monitoring" : { "database_io_alert" : true, "database_cpu_alert" : true, "database_memory_alert" : true, "database_disk_alert" : true, "host_cpu_alert" : true, "pubsub_message_age_alert" : true },
       "labels" : {
         "environment" : "production",
         "owner" : "platform",
@@ -544,6 +544,16 @@ run "fixed_task_worker_count" {
       && strcontains(one(google_monitoring_alert_policy.pubsub_message_age[0].conditions).condition_threshold[0].filter, "subscription_id = \"hot-hot-example-agent\"")
     && alltrue([for config in values(local.host_config) : !contains(keys(config.monitoring), "pubsub_message_age_alert")]))
     error_message = "Enabling monitoring.pubsub_message_age_alert alerts on oldest unacked message age on the agent Pub/Sub subscription without changing host metadata."
+  }
+  assert {
+    condition = (google_monitoring_alert_policy.host_cpu[0].display_name == "hot-hot-example-host-cpu"
+      && one(google_monitoring_alert_policy.host_cpu[0].conditions).condition_threshold[0].threshold_value == 0.85
+      && one(google_monitoring_alert_policy.host_cpu[0].conditions).condition_threshold[0].aggregations[0].per_series_aligner == "ALIGN_MEAN"
+      && strcontains(one(google_monitoring_alert_policy.host_cpu[0].conditions).condition_threshold[0].filter, "compute.googleapis.com/instance/cpu/utilization")
+      && strcontains(one(google_monitoring_alert_policy.host_cpu[0].conditions).condition_threshold[0].filter, "metadata.user_labels.\"hot-installation\" = \"hot-example\"")
+      && google_monitoring_alert_policy.host_cpu[0].alert_strategy[0].auto_close == "1800s"
+    && alltrue([for config in values(local.host_config) : !contains(keys(config.monitoring), "host_cpu_alert")]))
+    error_message = "Enabling monitoring.host_cpu_alert alerts on GCE CPU utilization for this installation's VMs without changing host metadata."
   }
 }
 
