@@ -8,6 +8,7 @@ use crate::lang::ast::{
     Flow, FlowType, FnCall, FnDef, MatchArm, Namespace, Program, Ref, Source, Value, Var,
 };
 use crate::lang::compiler::core_registry::CoreVariableRegistry;
+use crate::lang::compiler::local_names;
 use crate::lang::errors::{CompilerError, CompilerErrors, CompilerResult, ErrorLocation};
 use crate::val::Val;
 use ahash::{AHashMap, AHashSet};
@@ -40,8 +41,6 @@ fn collect_fn_defs<'a>(value: &'a Value, out: &mut Vec<&'a FnDef>) {
 struct AliasBase {
     namespace: String,
     base: crate::lang::ast::TypeExpr,
-    /// Declared inside a function body.
-    nested: bool,
 }
 
 /// Recursively traverse a `Value`, invoking `visit` on every nested `Value`
@@ -1047,6 +1046,8 @@ impl TypeChecker {
 
     /// Create an error location by searching for the type name in source files
     fn create_error_location_for_type(&self, type_name: &str) -> Option<ErrorLocation> {
+        // The source holds a body's type by the name it is written with.
+        let type_name = local_names::written_name(type_name);
         // Search the current file first, then the others in a fixed order:
         // the cache is a hash map, and its order changes from run to run.
         let current = self.current_file.as_ref().map(|f| f.display().to_string());
@@ -1079,6 +1080,8 @@ impl TypeChecker {
 
     /// Create an error location by searching for function call patterns
     fn create_error_location_for_function_call(&self, func_name: &str) -> Option<ErrorLocation> {
+        // The source holds a body's declaration by its written name.
+        let func_name = local_names::written_name(func_name);
         // Search for function call patterns like "func_name(" in source files
         let call_pattern = format!("{} ", func_name); // Look for "add " pattern
         let paren_pattern = format!("{}(", func_name); // Look for "add(" pattern
@@ -1499,24 +1502,9 @@ impl TypeChecker {
     /// name would leave it nominal while `Money(5.0)` is inferred as its base
     /// `Dec`, and would look it up wherever the alias happens to be used.
     fn resolve_alias_bases(&mut self) {
-        use crate::lang::ast::is_inline_refinement_type;
-        // Function bodies may each declare their own type of one name, so
-        // such a type stays by name once the aliases over it have read it. An
-        // inline refinement's name is unique to its base.
-        let local: Vec<String> = self
-            .alias_bases
-            .iter()
-            .filter(|(name, alias)| alias.nested && !is_inline_refinement_type(name))
-            .map(|(name, _)| name.clone())
-            .collect();
         let names: Vec<String> = self.alias_bases.keys().cloned().collect();
         for name in names {
             self.resolve_alias_base(&name);
-        }
-        for name in local {
-            let short = Self::short_type_name(&name);
-            self.registry_generation += 1;
-            self.qualified_types.insert(name, TypeExpr::Named(short));
         }
     }
 
@@ -2008,78 +1996,8 @@ impl TypeChecker {
         match value {
             Value::TypeDef(type_def) => {
                 let short = var.sym.name().to_string();
-                let qualified = format!("{}/{}", ns_str, short);
-
-                // Pre-register enum/literal-union metadata first so the
-                // resolver below can read back the *accumulated* literal
-                // members for open literal unions (a second declaration
-                // contributes additional members and must update the
-                // resolved expression to reflect the union).
-                self.register_enum_metadata(&short, ns_str, type_def, var.src.as_ref());
-
-                // A declaration of constructors only (`Lbl type fn (n: Int)`)
-                // adds to the type another declaration gives (`Lbl type Str`),
-                // which keeps its shape.
-                let constructors_only = type_def.fields.is_none()
-                    && type_def.type_alias.is_none()
-                    && type_def.variants.is_none()
-                    && type_def.refinement.is_none();
-                let declared_elsewhere = constructors_only
-                    && (self.alias_bases.contains_key(&qualified)
-                        || self.qualified_types.contains_key(&qualified));
-                if !declared_elsewhere {
-                    self.alias_bases.remove(&qualified);
-                }
-                let resolved = if declared_elsewhere {
-                    None
-                } else if ns_str == "::hot::type"
-                    && let Some(primitive) = self.try_resolve_builtin_type(&short)
-                {
-                    Some(primitive)
-                } else if let Some(td) = self.context.types.get(&qualified)
-                    && td.is_literal_union
-                {
-                    // Build the resolved type from the *accumulated*
-                    // literal members so re-declarations of an open
-                    // literal union update the union's shape. For closed
-                    // literal unions this is identical to the original
-                    // alias (one declaration, no accumulation). The
-                    // qualified entry, not the short-name one, which also
-                    // holds same-named types from other namespaces.
-                    Some(Self::literal_members_to_type_expr(&td.literal_members))
-                } else if let Some(alias) = &type_def.type_alias {
-                    // Mixed/non-literal aliases (e.g. `Foo type Int | Str`)
-                    // fall through here.
-                    self.alias_bases.insert(
-                        qualified.clone(),
-                        AliasBase {
-                            namespace: ns_str.to_string(),
-                            base: alias.clone(),
-                            nested: false,
-                        },
-                    );
-                    Some(Self::ast_type_to_type_expr(alias))
-                } else {
-                    Some(TypeExpr::Named(qualified.clone()))
-                };
-
-                if let Some(resolved) = resolved {
-                    self.registry_generation += 1;
-                    self.qualified_types.insert(qualified.clone(), resolved);
-                }
-                if let Some(constructors) = &type_def.constructor_functions {
-                    self.registry_generation += 1;
-                    self.custom_constructors.insert(qualified.clone());
-                    let defs = self
-                        .custom_constructor_defs
-                        .entry(qualified.clone())
-                        .or_default();
-                    for constructor in constructors {
-                        if !defs.contains(constructor) {
-                            defs.push(constructor.clone());
-                        }
-                    }
-                }
+                let qualified =
+                    self.register_type_declaration(ns_str, &short, type_def, var.src.as_ref());
 
                 if CoreVariableRegistry::has_core_metadata(var) {
                     self.registry_generation += 1;
@@ -2109,6 +2027,91 @@ impl TypeChecker {
             }
             _ => {}
         }
+    }
+
+    /// Register the type `short` that `type_def` declares in `ns_str`, at
+    /// the top of the namespace or in a body, under its qualified name:
+    /// what the name resolves to, its metadata and its constructors.
+    /// Returns the qualified name.
+    fn register_type_declaration(
+        &mut self,
+        ns_str: &str,
+        short: &str,
+        type_def: &crate::lang::ast::TypeDef,
+        src: Option<&Source>,
+    ) -> String {
+        let qualified = format!("{}/{}", ns_str, short);
+
+        // Pre-register enum/literal-union metadata first so the
+        // resolver below can read back the *accumulated* literal
+        // members for open literal unions (a second declaration
+        // contributes additional members and must update the
+        // resolved expression to reflect the union).
+        self.register_enum_metadata(short, ns_str, type_def, src);
+
+        // A declaration of constructors only (`Lbl type fn (n: Int)`)
+        // adds to the type another declaration gives (`Lbl type Str`),
+        // which keeps its shape.
+        let constructors_only = type_def.fields.is_none()
+            && type_def.type_alias.is_none()
+            && type_def.variants.is_none()
+            && type_def.refinement.is_none();
+        let declared_elsewhere = constructors_only
+            && (self.alias_bases.contains_key(&qualified)
+                || self.qualified_types.contains_key(&qualified));
+        if !declared_elsewhere {
+            self.alias_bases.remove(&qualified);
+        }
+        let resolved = if declared_elsewhere {
+            None
+        } else if ns_str == "::hot::type"
+            && let Some(primitive) = self.try_resolve_builtin_type(short)
+        {
+            Some(primitive)
+        } else if let Some(td) = self.context.types.get(&qualified)
+            && td.is_literal_union
+        {
+            // Build the resolved type from the *accumulated*
+            // literal members so re-declarations of an open
+            // literal union update the union's shape. For closed
+            // literal unions this is identical to the original
+            // alias (one declaration, no accumulation). The
+            // qualified entry, not the short-name one, which also
+            // holds same-named types from other namespaces.
+            Some(Self::literal_members_to_type_expr(&td.literal_members))
+        } else if let Some(alias) = &type_def.type_alias {
+            // Mixed/non-literal aliases (e.g. `Foo type Int | Str`)
+            // fall through here.
+            self.alias_bases.insert(
+                qualified.clone(),
+                AliasBase {
+                    namespace: ns_str.to_string(),
+                    base: alias.clone(),
+                },
+            );
+            Some(Self::ast_type_to_type_expr(alias))
+        } else {
+            Some(TypeExpr::Named(qualified.clone()))
+        };
+
+        if let Some(resolved) = resolved {
+            self.registry_generation += 1;
+            self.qualified_types.insert(qualified.clone(), resolved);
+        }
+        if let Some(constructors) = &type_def.constructor_functions {
+            self.registry_generation += 1;
+            self.custom_constructors.insert(qualified.clone());
+            let defs = self
+                .custom_constructor_defs
+                .entry(qualified.clone())
+                .or_default();
+            for constructor in constructors {
+                if !defs.contains(constructor) {
+                    defs.push(constructor.clone());
+                }
+            }
+        }
+        qualified
     }
 
     /// Enforce exhaustiveness/default-arm rules for a `match` flow.
@@ -3686,27 +3689,12 @@ impl TypeChecker {
     /// inside function/lambda/flow bodies. Unlike `register_top_level_value`,
     /// there's no paired `Var` here, so we use the type's own `name` and
     /// don't auto-import via `core: true` (locally scoped types are intended
-    /// to stay local).
+    /// to stay local). The name is the type's alone (see the compiler's
+    /// `local_names`), so the type is registered as a top-level one is.
     fn register_nested_value(&mut self, ns_str: &str, value: &Value, src: Option<&Source>) {
         match value {
             Value::TypeDef(type_def) => {
                 let short = type_def.name.name().to_string();
-                let qualified = format!("{}/{}", ns_str, short);
-                if !self.qualified_types.contains_key(&qualified) {
-                    self.registry_generation += 1;
-                    if let Some(base) = &type_def.type_alias {
-                        self.alias_bases.insert(
-                            qualified.clone(),
-                            AliasBase {
-                                namespace: ns_str.to_string(),
-                                base: base.clone(),
-                                nested: true,
-                            },
-                        );
-                    }
-                    self.qualified_types
-                        .insert(qualified, TypeExpr::Named(short.clone()));
-                }
 
                 // Open literal-union *extensions* must live at top level.
                 // A literal-union TypeDef found inside a function body
@@ -3736,7 +3724,7 @@ impl TypeChecker {
                     }
                 }
 
-                self.register_enum_metadata(&short, ns_str, type_def, None);
+                self.register_type_declaration(ns_str, &short, type_def, None);
 
                 if let Some(impls) = &type_def.implementations {
                     for ti in impls {
@@ -8908,6 +8896,8 @@ impl TypeChecker {
     /// Where `name` first appears in the definition being checked, from
     /// the definition's start; the definition itself when it doesn't.
     fn definition_location_of(&self, name: &str) -> Option<ErrorLocation> {
+        // The source holds a body's type by the name it is written with.
+        let name = local_names::written_name(name);
         let src = self.current_def_src.as_ref()?;
         let file = src.file.as_ref();
         let content = file.and_then(|file| self.errors.source_cache.get(file));
@@ -12781,6 +12771,129 @@ mod tests {
             matches!(resolved, TypeExpr::Str),
             "::chain::c/z must resolve through b -> a to Str, got {:?}",
             resolved
+        );
+    }
+
+    /// Check `source` with each function and type a body declares given
+    /// its own name, as the compiler checks it.
+    fn check_renamed(source: &str) -> TypeChecker {
+        let mut program = crate::lang::parser::parse_hot(source).expect("parse");
+        local_names::rename(&mut program, &|_| false);
+        let mut checker = TypeChecker::new();
+        let _ = checker.check_program(&program);
+        checker
+    }
+
+    /// An enum a body declares is registered under its qualified name, so
+    /// a `match` naming each of its variants is exhaustive.
+    #[test]
+    fn match_on_a_local_enum_is_exhaustive() {
+        let checker = check_renamed(
+            r#"
+        ::test ns
+        f fn (): Int {
+          Dir enum { Up, Down }
+          Msg enum { Count(Int), Empty }
+          go fn (d: Dir): Int { match d { Dir.Up => { 1 } Dir.Down => { 2 } } }
+          g fn match (m: Msg): Int { Msg.Count => { 1 } Msg.Empty => { 0 } }
+          add(go(Dir.Up), g(Msg.Empty))
+        }
+        "#,
+        );
+        assert!(
+            checker.errors.errors.is_empty() && checker.errors.warnings.is_empty(),
+            "{:?} {:?}",
+            checker.errors.errors,
+            checker.errors.warnings
+        );
+        assert_eq!(
+            checker.qualified_types.get("::test/Dir@f"),
+            Some(&TypeExpr::Named("::test/Dir@f".to_string()))
+        );
+    }
+
+    /// A variant a `match` on a local enum leaves out is reported.
+    #[test]
+    fn match_on_a_local_enum_reports_a_missing_variant() {
+        let checker = check_renamed(
+            r#"
+        ::test ns
+        f fn (): Int {
+          Dir enum { Up, Down }
+          go fn (d: Dir): Int { match d { Dir.Up => { 1 } } }
+          go(Dir.Up)
+        }
+        "#,
+        );
+        let missing: Vec<&Vec<String>> = checker
+            .errors
+            .errors
+            .iter()
+            .filter_map(|e| match e {
+                CompilerError::NonExhaustiveMatch {
+                    missing_variants, ..
+                } => Some(missing_variants),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(missing, vec![&vec!["Down".to_string()]]);
+    }
+
+    /// An alias a body declares resolves to its base, as a top-level one
+    /// does.
+    #[test]
+    fn local_alias_resolves_to_its_base() {
+        let checker = check_renamed(
+            r#"
+        ::test ns
+        f fn (): Any {
+          Meters type Int
+          ws: Vec<Meters> [1, 2]
+          ws
+        }
+        "#,
+        );
+        assert_eq!(
+            checker.qualified_types.get("::test/Meters@f"),
+            Some(&TypeExpr::Int)
+        );
+        assert!(
+            checker.errors.errors.is_empty() && checker.errors.warnings.is_empty(),
+            "{:?} {:?}",
+            checker.errors.errors,
+            checker.errors.warnings
+        );
+    }
+
+    /// The fallback locations look for a body's type by its written name.
+    #[test]
+    fn fallback_locations_find_a_local_type_as_written() {
+        let source = "::test ns\nf fn () {\n  Pt type { n: Int }\n  Pt({n: 1})\n}\n";
+        let mut checker = TypeChecker::new();
+        checker.set_source_info(Some(PathBuf::from("t.hot")), Some(source.to_string()));
+        let by_type = checker
+            .create_error_location_for_type("Pt@f")
+            .expect("location");
+        assert_eq!((by_type.line, by_type.column, by_type.length), (3, 3, 2));
+        let by_call = checker
+            .create_error_location_for_function_call("Pt@f")
+            .expect("location");
+        assert_eq!((by_call.line, by_call.column, by_call.length), (3, 3, 2));
+        checker.current_def_src = Some(Source {
+            file: Some("t.hot".to_string()),
+            line: 2,
+            column: 1,
+            position: 10,
+            length: 1,
+        });
+        let in_definition = checker.definition_location_of("Pt@f").expect("location");
+        assert_eq!(
+            (
+                in_definition.line,
+                in_definition.column,
+                in_definition.length
+            ),
+            (3, 3, 2)
         );
     }
 }

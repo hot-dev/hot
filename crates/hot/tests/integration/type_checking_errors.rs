@@ -7119,4 +7119,87 @@ f fn (): Any {
             "{text}"
         );
     }
+
+    /// The checker's findings for `body` in a function: with `types`
+    /// declared in that body, then at the top of the namespace. Each is the
+    /// errors' codes, then the warnings' that name a type, sorted.
+    fn local_and_top(types: &str, body: &str) -> [Vec<&'static str>; 2] {
+        let local = format!("::test ns\nf fn (): Any {{\n{types}\n{body}\n}}\n");
+        let top = format!("::test ns\n{types}\nf fn (): Any {{\n{body}\n}}\n");
+        [local, top].map(|source| {
+            let (errors, warnings) = check(&source);
+            let text = format!("{errors:?} {warnings:?}");
+            assert!(!text.contains('@'), "{text}");
+            let mut found = codes(&errors);
+            found.extend(codes(&warnings).into_iter().filter(|code| {
+                matches!(
+                    *code,
+                    "annotation-mismatch"
+                        | "arm-never-matches"
+                        | "unknown-field"
+                        | "unknown-variant"
+                )
+            }));
+            found.sort_unstable();
+            found
+        })
+    }
+
+    /// A `match` on an enum a body declares is checked against that enum's
+    /// variants. Covering them all is exhaustive, in a `match` and in a
+    /// `fn match`.
+    #[test]
+    fn a_match_on_a_local_enum_is_exhaustive() {
+        let (errors, warnings) = check(
+            "::test ns
+f fn (): Int {
+  Dir enum { Up, Down }
+  Msg enum { Count(Int), Empty }
+  go fn (d: Dir): Int { match d { Dir.Up => { 1 } Dir.Down => { 2 } } }
+  g fn match (m: Msg): Int { Msg.Count => { 1 } Msg.Empty => { 0 } }
+  add(go(Dir.Up), g(Msg.Empty))
+}
+",
+        );
+        // Only the checker's findings: the bytecode compiler has its own
+        // rule about a body's type in a match pattern.
+        assert!(
+            !codes(&errors).contains(&"non-exhaustive-match"),
+            "{errors:?}"
+        );
+        assert!(
+            !codes(&warnings)
+                .iter()
+                .any(|code| matches!(*code, "arm-never-matches" | "unknown-variant")),
+            "{warnings:?}"
+        );
+    }
+
+    /// A type over a built-in one that a body declares reads as its base,
+    /// as a top-level one does: an `Int` is a `Meters`, in a `Vec` too.
+    #[test]
+    fn a_local_alias_reads_as_its_base() {
+        let [local, top] = local_and_top(
+            "Meters type Int",
+            "ws: Vec<Meters> [1, 2]
+m: Meters 5
+h fn (x: Meters): Meters { x }
+[ws, m, h(5)]",
+        );
+        assert_eq!(local, Vec::<&str>::new());
+        assert_eq!(local, top);
+    }
+
+    /// A value that isn't the base of a body's alias is reported.
+    #[test]
+    fn a_local_alias_refuses_another_type() {
+        let [local, top] = local_and_top(
+            "Meters type Int",
+            "n: Meters \"bad\"
+r fn (): Meters { \"bad\" }
+[n, r()]",
+        );
+        assert_eq!(local, vec!["annotation-mismatch", "annotation-mismatch"]);
+        assert_eq!(local, top);
+    }
 }
