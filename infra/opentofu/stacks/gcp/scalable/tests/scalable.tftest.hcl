@@ -365,7 +365,7 @@ run "endpoints_and_scaling" {
     error_message = "The singleton scheduler and every per-host signal alert."
   }
   assert {
-    condition     = length(google_monitoring_alert_policy.database_io) == 0 && length(google_monitoring_alert_policy.database_cpu) == 0 && length(google_monitoring_alert_policy.database_memory) == 0 && length(google_monitoring_alert_policy.pubsub_message_age) == 0
+    condition     = length(google_monitoring_alert_policy.database_io) == 0 && length(google_monitoring_alert_policy.database_cpu) == 0 && length(google_monitoring_alert_policy.database_memory) == 0 && length(google_monitoring_alert_policy.database_disk) == 0 && length(google_monitoring_alert_policy.pubsub_message_age) == 0
     error_message = "Optional compliance alerts stay off unless enabled in monitoring."
   }
   assert {
@@ -446,7 +446,7 @@ run "fixed_task_worker_count" {
       "app_hostname" : "app.hot.internal",
       "api_hostname" : "api.hot.internal",
       "data" : { "postgres" : { "mode" : "managed" }, "valkey" : { "mode" : "managed" } },
-      "monitoring" : { "database_io_alert" : true, "database_cpu_alert" : true, "database_memory_alert" : true, "pubsub_message_age_alert" : true },
+      "monitoring" : { "database_io_alert" : true, "database_cpu_alert" : true, "database_memory_alert" : true, "database_disk_alert" : true, "pubsub_message_age_alert" : true },
       "labels" : {
         "environment" : "production",
         "owner" : "platform",
@@ -527,6 +527,14 @@ run "fixed_task_worker_count" {
       && strcontains(one(google_monitoring_alert_policy.database_memory[0].conditions).condition_threshold[0].filter, "cloudsql.googleapis.com/database/memory/utilization")
     && alltrue([for config in values(local.host_config) : !contains(keys(config.monitoring), "database_memory_alert")]))
     error_message = "Enabling monitoring.database_memory_alert alerts on Cloud SQL memory utilization without changing host metadata."
+  }
+  assert {
+    condition = (google_monitoring_alert_policy.database_disk[0].display_name == "hot-hot-example-database-disk"
+      && one(google_monitoring_alert_policy.database_disk[0].conditions).condition_threshold[0].threshold_value == 0.8
+      && one(google_monitoring_alert_policy.database_disk[0].conditions).condition_threshold[0].aggregations[0].per_series_aligner == "ALIGN_MEAN"
+      && strcontains(one(google_monitoring_alert_policy.database_disk[0].conditions).condition_threshold[0].filter, "cloudsql.googleapis.com/database/disk/utilization")
+    && alltrue([for config in values(local.host_config) : !contains(keys(config.monitoring), "database_disk_alert")]))
+    error_message = "Enabling monitoring.database_disk_alert alerts on Cloud SQL disk utilization without changing host metadata."
   }
   assert {
     condition = (google_monitoring_alert_policy.pubsub_message_age[0].display_name == "hot-hot-example-command-queue-age"

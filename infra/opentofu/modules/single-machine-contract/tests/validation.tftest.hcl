@@ -3964,13 +3964,13 @@ run "database_io_alert_is_optional_and_omitted_from_host_monitoring" {
       "host_image" : "projects/example-project/global/images/hot",
       "app_hostname" : "app.hot.internal",
       "api_hostname" : "api.hot.internal",
-      "monitoring" : { "database_io_alert" : true, "database_cpu_alert" : true, "database_memory_alert" : true },
+      "monitoring" : { "database_io_alert" : true, "database_cpu_alert" : true, "database_memory_alert" : true, "database_disk_alert" : true },
       "storage" : { "build" : { "backend" : "local" }, "file" : { "backend" : "local" } }
     }
   }
   assert {
-    condition     = output.configuration.monitoring.database_io_alert && output.configuration.monitoring.database_cpu_alert && output.configuration.monitoring.database_memory_alert && !contains(keys(output.host_monitoring), "database_io_alert") && !contains(keys(output.host_monitoring), "database_cpu_alert") && !contains(keys(output.host_monitoring), "database_memory_alert") && !contains(keys(output.host_configuration.monitoring), "database_cpu_alert") && !contains(keys(output.host_configuration.monitoring), "database_memory_alert")
-    error_message = "monitoring.database_io_alert, database_cpu_alert, and database_memory_alert are opt-in and omitted from host metadata so existing templates stay unchanged."
+    condition     = output.configuration.monitoring.database_io_alert && output.configuration.monitoring.database_cpu_alert && output.configuration.monitoring.database_memory_alert && output.configuration.monitoring.database_disk_alert && !contains(keys(output.host_monitoring), "database_io_alert") && !contains(keys(output.host_monitoring), "database_cpu_alert") && !contains(keys(output.host_monitoring), "database_memory_alert") && !contains(keys(output.host_monitoring), "database_disk_alert") && !contains(keys(output.host_configuration.monitoring), "database_cpu_alert") && !contains(keys(output.host_configuration.monitoring), "database_memory_alert") && !contains(keys(output.host_configuration.monitoring), "database_disk_alert")
+    error_message = "monitoring database alert toggles are opt-in and omitted from host metadata so existing templates stay unchanged."
   }
 }
 

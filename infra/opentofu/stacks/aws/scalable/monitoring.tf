@@ -231,3 +231,23 @@ resource "aws_cloudwatch_metric_alarm" "database_memory" {
   ok_actions          = [aws_sns_topic.alerts.arn]
   lifecycle { ignore_changes = [actions_enabled] }
 }
+
+# Free storage space on a managed database sustained below 20% of allocated
+# storage.
+resource "aws_cloudwatch_metric_alarm" "database_disk" {
+  count               = local.managed_postgres && local.config.monitoring.database_disk_alert ? 1 : 0
+  alarm_name          = "hot-${local.config.name}-database-disk"
+  alarm_description   = "PostgreSQL free storage space stayed below 20% of allocated storage for 15 minutes. Check table bloat and retention, or raise data.postgres.storage_gb."
+  namespace           = "AWS/RDS"
+  metric_name         = "FreeStorageSpace"
+  dimensions          = { DBInstanceIdentifier = aws_db_instance.postgres[0].identifier }
+  statistic           = "Average"
+  comparison_operator = "LessThanThreshold"
+  threshold           = floor(0.2 * module.contract.managed_postgres.storage_gb * 1024 * 1024 * 1024)
+  period              = 300
+  evaluation_periods  = 3
+  treat_missing_data  = "notBreaching"
+  alarm_actions       = [aws_sns_topic.alerts.arn]
+  ok_actions          = [aws_sns_topic.alerts.arn]
+  lifecycle { ignore_changes = [actions_enabled] }
+}

@@ -374,6 +374,32 @@ resource "google_monitoring_alert_policy" "database_memory" {
   }
 }
 
+# Disk utilization on a managed database sustained over 80%.
+resource "google_monitoring_alert_policy" "database_disk" {
+  count                 = local.managed_postgres && local.config.monitoring.database_disk_alert ? 1 : 0
+  display_name          = "hot-${local.config.name}-database-disk"
+  combiner              = "OR"
+  severity              = "WARNING"
+  notification_channels = [for channel in google_monitoring_notification_channel.email : channel.id]
+  documentation {
+    content   = "PostgreSQL disk utilization stayed over 80% for 15 minutes. Check table bloat and retention, or raise data.postgres.storage_gb."
+    mime_type = "text/markdown"
+  }
+  conditions {
+    display_name = "Database disk utilization over 80%"
+    condition_threshold {
+      filter          = "resource.type = \"cloudsql_database\" AND resource.labels.database_id = \"${local.config.project}:${google_sql_database_instance.postgres[0].name}\" AND metric.type = \"cloudsql.googleapis.com/database/disk/utilization\""
+      comparison      = "COMPARISON_GT"
+      threshold_value = 0.8
+      duration        = "900s"
+      aggregations {
+        alignment_period   = "300s"
+        per_series_aligner = "ALIGN_MEAN"
+      }
+    }
+  }
+}
+
 # Agent command messages left unacknowledged on the Pub/Sub subscription.
 resource "google_monitoring_alert_policy" "pubsub_message_age" {
   count                 = local.config.monitoring.pubsub_message_age_alert ? 1 : 0

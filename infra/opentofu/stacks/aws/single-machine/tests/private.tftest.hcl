@@ -497,8 +497,8 @@ run "managed_postgres" {
     error_message = "The host learns the data subnets, where a standby's address is, so user code is denied them."
   }
   assert {
-    condition     = length(aws_cloudwatch_metric_alarm.database_io) == 0 && length(aws_cloudwatch_metric_alarm.database_cpu) == 0 && length(aws_cloudwatch_metric_alarm.database_memory) == 0
-    error_message = "The managed RDS disk I/O, CPU, and memory alarms are off unless enabled in monitoring."
+    condition     = length(aws_cloudwatch_metric_alarm.database_io) == 0 && length(aws_cloudwatch_metric_alarm.database_cpu) == 0 && length(aws_cloudwatch_metric_alarm.database_memory) == 0 && length(aws_cloudwatch_metric_alarm.database_disk) == 0
+    error_message = "The managed RDS disk I/O, CPU, memory, and free-storage alarms are off unless enabled in monitoring."
   }
 }
 
@@ -515,7 +515,7 @@ run "database_io_alert_is_opt_in" {
       "app_hostname" : "app.hot.internal",
       "api_hostname" : "api.hot.internal",
       "data" : { "postgres" : { "mode" : "managed" } },
-      "monitoring" : { "database_io_alert" : true, "database_cpu_alert" : true, "database_memory_alert" : true },
+      "monitoring" : { "database_io_alert" : true, "database_cpu_alert" : true, "database_memory_alert" : true, "database_disk_alert" : true },
       "storage" : { "build" : { "backend" : "local" }, "file" : { "backend" : "local" } }
     }
   }
@@ -539,6 +539,13 @@ run "database_io_alert_is_opt_in" {
       && aws_cloudwatch_metric_alarm.database_memory[0].threshold == 858993459
     && !contains(keys(local.host_config.monitoring), "database_memory_alert"))
     error_message = "Enabling monitoring.database_memory_alert creates the RDS FreeableMemory alarm without changing host metadata."
+  }
+  assert {
+    condition = (aws_cloudwatch_metric_alarm.database_disk[0].metric_name == "FreeStorageSpace"
+      && aws_cloudwatch_metric_alarm.database_disk[0].comparison_operator == "LessThanThreshold"
+      && aws_cloudwatch_metric_alarm.database_disk[0].threshold == 10737418240
+    && !contains(keys(local.host_config.monitoring), "database_disk_alert"))
+    error_message = "Enabling monitoring.database_disk_alert creates the RDS FreeStorageSpace alarm without changing host metadata."
   }
 }
 
@@ -879,7 +886,7 @@ run "backups_and_alerts" {
 run "an_apply_keeps_the_maintenance_silence" {
   command = plan
   assert {
-    condition = length(regexall("resource \"aws_cloudwatch_metric_alarm\"", join("\n", [for f in fileset(path.module, "*.tf") : file("${path.module}/${f}")]))) == 6 && alltrue([
+    condition = length(regexall("resource \"aws_cloudwatch_metric_alarm\"", join("\n", [for f in fileset(path.module, "*.tf") : file("${path.module}/${f}")]))) == 7 && alltrue([
       for alarm in regexall("(?s)resource \"aws_cloudwatch_metric_alarm\" \"\\w+\" \\{.*?\\n\\}", join("\n", [for f in fileset(path.module, "*.tf") : file("${path.module}/${f}")])) :
       strcontains(alarm, "lifecycle { ignore_changes = [actions_enabled] }")
     ])
