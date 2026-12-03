@@ -2067,7 +2067,9 @@ fn find_unambiguous_function(program: &BytecodeProgram, name: &str, arity: u8) -
         if program.local_functions.contains(&(id as FunctionId)) {
             return None;
         }
-        if f.arity == arity && !f.is_variadic && found.replace(id).is_some() {
+        // A variadic overload of the same parameter count shares the
+        // `name/arity` dispatch slot and can shadow a fixed-arity one.
+        if f.arity == arity && (f.is_variadic || found.replace(id).is_some()) {
             return None;
         }
     }
@@ -3171,5 +3173,30 @@ f fn (n: Int): Vec {
                 "::t/f".to_string()
             ))
         );
+    }
+
+    #[test]
+    fn pr409_r4_variadic_same_arity_overload_disables_stage_fusion() {
+        let prog = compile(
+            r#"::t ns
+f1 fn
+  (x: Int): Int { mul(x, 100) },
+  (...xs: Int): Int { 99 }
+run fn (items: Vec<Int>): Int {
+    items |> map(f1) |> reduce((acc, y) { add(acc, y) }, 0)
+}
+"#,
+        );
+        let func = prog
+            .functions
+            .iter()
+            .find(|f| f.name == "::t/run")
+            .expect("fn run");
+        for plan in detect_pipelines(&func.instructions, &prog, Some(func)) {
+            assert!(
+                plan.stages.iter().all(|stage| stage.stage != HofStage::Map),
+                "f1 has a same-arity variadic sibling and must not fuse: {plan:?}"
+            );
+        }
     }
 }

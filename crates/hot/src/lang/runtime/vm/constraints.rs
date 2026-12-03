@@ -1514,49 +1514,77 @@ impl VirtualMachine {
         // What the walk reads, held apart from `current`, which takes what
         // the checks converted.
         let snapshot = current.clone();
-        let held = match &snapshot {
+        let wrapper_payload = match &snapshot {
             Val::Map(map) if crate::val::is_tagged_wrapper(map) => {
-                crate::val::str_entry(map, "$val").unwrap_or(&Val::Null)
+                Some(crate::val::str_entry(map, "$val").unwrap_or(&Val::Null))
             }
-            other => other,
+            _ => None,
         };
-        match held {
-            Val::Map(entries) => {
-                for (key, child) in entries.iter() {
-                    if !matches!(child, Val::Map(_) | Val::Vec(_)) {
-                        continue;
-                    }
-                    let checked = self.check_within(child.clone(), boundary)?;
-                    if checked.is_err() {
-                        return Ok(checked);
-                    }
-                    if !unchanged(&checked, child) {
-                        current = with_step(&current, key, checked);
+        if let Some(held) = wrapper_payload
+            && Self::wrapper_type_name(held).is_some()
+        {
+            // A tagged wrapper directly holding another typed value (such as a
+            // newtype over `Any` or an enum variant wrapping a record): check
+            // the inner typed value as a whole instead of iterating its raw
+            // wrapper keys.
+            let checked = self.check_within(held.clone(), boundary)?;
+            if checked.is_err() {
+                return Ok(checked);
+            }
+            if !unchanged(&checked, held) {
+                current = with_payload(&current, checked);
+            }
+        } else {
+            let held = wrapper_payload.unwrap_or(&snapshot);
+            match held {
+                Val::Map(entries) => {
+                    for (key, child) in entries.iter() {
+                        if !matches!(child, Val::Map(_) | Val::Vec(_)) {
+                            continue;
+                        }
+                        let checked = self.check_within(child.clone(), boundary)?;
+                        if checked.is_err() {
+                            return Ok(checked);
+                        }
+                        if !unchanged(&checked, child) {
+                            current = with_step(&current, key, checked);
+                        }
                     }
                 }
-            }
-            Val::Vec(items) => {
-                for (index, child) in items.iter().enumerate() {
-                    if !matches!(child, Val::Map(_) | Val::Vec(_)) {
-                        continue;
-                    }
-                    let checked = self.check_within(child.clone(), boundary)?;
-                    if checked.is_err() {
-                        return Ok(checked);
-                    }
-                    if !unchanged(&checked, child) {
-                        current = with_step(&current, &Val::Int(index as i64), checked);
+                Val::Vec(items) => {
+                    for (index, child) in items.iter().enumerate() {
+                        if !matches!(child, Val::Map(_) | Val::Vec(_)) {
+                            continue;
+                        }
+                        let checked = self.check_within(child.clone(), boundary)?;
+                        if checked.is_err() {
+                            return Ok(checked);
+                        }
+                        if !unchanged(&checked, child) {
+                            current = with_step(&current, &Val::Int(index as i64), checked);
+                        }
                     }
                 }
+                _ => {}
             }
-            _ => {}
         }
         if Self::wrapper_type_name(&current).is_some() {
             let keys: Vec<Val> = match &current {
-                Val::Map(map) => match crate::val::str_entry(map, "$val") {
-                    Some(Val::Map(fields)) => fields.keys().cloned().collect(),
-                    _ => Vec::new(),
-                },
+                Val::Map(map) if crate::val::is_tagged_wrapper(map) => {
+                    match crate::val::str_entry(map, "$val") {
+                        Some(payload @ Val::Map(fields))
+                            if Self::wrapper_type_name(payload).is_none() =>
+                        {
+                            fields.keys().cloned().collect()
+                        }
+                        _ => Vec::new(),
+                    }
+                }
+                Val::Map(map) => map
+                    .keys()
+                    .filter(|key| !matches!(key, Val::Str(s) if &**s == "$type"))
+                    .cloned()
+                    .collect(),
                 _ => Vec::new(),
             };
             current = self.check_updated_fields(current, &keys)?;
@@ -1820,22 +1848,28 @@ impl VirtualMachine {
                 if let Some(held @ Val::Map(_)) = self.read_through(&value) {
                     return self.check_value(held, node, path);
                 }
+                let mut flat_tag = false;
                 if Self::wrapper_type_name(&value).is_some() {
                     if !self.is_structural_map(&value) || self.newtype_value(&value).is_some() {
                         return Ok(Err(self.base_mismatch("Map", &value, path)));
                     }
                     // A record, or a Map under a tag no type here declares:
                     // its entries are checked, and it keeps its tag.
-                    let inner = match &value {
-                        Val::Map(map) => crate::val::str_entry(map, "$val").cloned(),
-                        _ => None,
-                    };
-                    if let Some(inner @ Val::Map(_)) = inner {
-                        return Ok(self
-                            .check_value(inner, node, path)?
-                            .map(|checked| with_payload(&value, checked)));
+                    if let Val::Map(map) = &value
+                        && crate::val::is_tagged_wrapper(map)
+                    {
+                        if let Some(inner @ Val::Map(_)) =
+                            crate::val::str_entry(map, "$val").cloned()
+                        {
+                            return Ok(self
+                                .check_value(inner, node, path)?
+                                .map(|checked| with_payload(&value, checked)));
+                        }
+                        return Ok(Err(self.base_mismatch("Map", &value, path)));
                     }
-                    return Ok(Err(self.base_mismatch("Map", &value, path)));
+                    // A flat native record (`{"$type": "::hot::time/Instant", ...}`):
+                    // check its fields while preserving `$type`.
+                    flat_tag = true;
                 }
                 let Val::Map(entries) = value else {
                     return Ok(Err(self.base_mismatch("Map", &value, path)));
@@ -1845,6 +1879,10 @@ impl VirtualMachine {
                 let mut checked_entries =
                     ValIndexMap::with_capacity_and_hasher(entries.len(), Default::default());
                 for (key, item) in std::sync::Arc::unwrap_or_clone(entries).into_iter() {
+                    if flat_tag && matches!(&key, Val::Str(s) if &**s == "$type") {
+                        checked_entries.insert(key, item);
+                        continue;
+                    }
                     path.push(key.clone());
                     let failure =
                         match self.check_map_entry(key, item, key_spec.as_ref(), &elem, path)? {
@@ -2546,9 +2584,9 @@ fn holds_tagged_value(value: &Val, depth: usize) -> bool {
         return true;
     }
     match value {
-        // A tagged wrapper has at most `$type`, `$val` and `$origin`.
+        // A typed value is a tagged wrapper or a flat native record (`hot_tag`).
         Val::Map(map) => {
-            (map.len() <= 3 && crate::val::is_tagged_wrapper(map))
+            crate::val::hot_tag(map).is_some()
                 || map.values().any(|nested| {
                     matches!(nested, Val::Map(_) | Val::Vec(_))
                         && holds_tagged_value(nested, depth + 1)
