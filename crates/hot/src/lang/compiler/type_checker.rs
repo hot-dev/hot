@@ -301,6 +301,10 @@ pub struct TypeContext {
     /// Parameter names per scope (parallel to `scopes`). Rebinding a name
     /// drops it: the binding's value isn't what the caller passed.
     param_names: Vec<AHashSet<String>>,
+    /// Names a body binds to a type it declares, per scope (parallel to
+    /// `scopes`). Such a name is the type, as a top-level type's is, so it
+    /// doesn't shadow it.
+    type_names: Vec<AHashSet<String>>,
     /// Shared, so a call's check takes a name's signatures without
     /// copying them.
     functions: AHashMap<String, std::sync::Arc<Vec<FunctionSignature>>>,
@@ -327,6 +331,7 @@ impl TypeContext {
             scopes: vec![AHashMap::new()],
             lazy_names: vec![AHashSet::new()],
             param_names: vec![AHashSet::new()],
+            type_names: vec![AHashSet::new()],
             functions: AHashMap::new(),
             types: AHashMap::new(),
             implementations: AHashMap::new(),
@@ -345,6 +350,7 @@ impl TypeContext {
         self.scopes.push(AHashMap::new());
         self.lazy_names.push(AHashSet::new());
         self.param_names.push(AHashSet::new());
+        self.type_names.push(AHashSet::new());
     }
 
     /// Pop the topmost lexical scope. No-op if only the global scope is left.
@@ -353,6 +359,7 @@ impl TypeContext {
             self.scopes.pop();
             self.lazy_names.pop();
             self.param_names.pop();
+            self.type_names.pop();
         }
     }
 
@@ -370,6 +377,11 @@ impl TypeContext {
         {
             self.lazy_names.pop();
             self.param_names.pop();
+            let type_names = self.type_names.pop().unwrap_or_default();
+            if let Some(parent) = self.type_names.last_mut() {
+                parent.retain(|name| !scope.contains_key(name));
+                parent.extend(type_names);
+            }
             if let Some(parent) = self.scopes.last_mut() {
                 parent.extend(scope);
             }
@@ -386,6 +398,8 @@ impl TypeContext {
         self.lazy_names.push(AHashSet::new());
         self.param_names.clear();
         self.param_names.push(AHashSet::new());
+        self.type_names.clear();
+        self.type_names.push(AHashSet::new());
         self.current_namespace = namespace;
     }
 
@@ -518,7 +532,19 @@ impl TypeContext {
         if let Some(params) = self.param_names.last_mut() {
             params.remove(&name);
         }
+        if let Some(types) = self.type_names.last_mut() {
+            types.remove(&name);
+        }
         top.insert(name, type_expr);
+    }
+
+    /// Bind `name` in the topmost scope to the type a declaration there
+    /// gives it (`Pt type { .. }` in a body).
+    pub fn add_type_name(&mut self, name: String, type_expr: TypeExpr) {
+        self.add_variable(name.clone(), type_expr);
+        if let Some(types) = self.type_names.last_mut() {
+            types.insert(name);
+        }
     }
 
     /// Snapshot the current binding for `name` from the topmost scope.
@@ -602,11 +628,19 @@ impl TypeContext {
 
     /// Whether `name` is bound by a function or lambda body (a parameter or
     /// local binding, not a namespace-level var), so it shadows any function
-    /// of the same name. Lazy parameters do not shadow.
+    /// of the same name. Lazy parameters do not shadow, and neither does the
+    /// name of a type the body declares: it is that type.
     pub fn is_shadowing_local(&self, name: &str) -> bool {
-        for (scope, lazy) in self.scopes.iter().zip(&self.lazy_names).skip(1).rev() {
+        for ((scope, lazy), types) in self
+            .scopes
+            .iter()
+            .zip(&self.lazy_names)
+            .zip(&self.type_names)
+            .skip(1)
+            .rev()
+        {
             if scope.contains_key(name) {
-                return !lazy.contains(name);
+                return !lazy.contains(name) && !types.contains(name);
             }
         }
         false
@@ -2159,10 +2193,10 @@ impl TypeChecker {
         })
     }
 
-    /// The top-level enum declaration a type name written in the current
-    /// namespace names (`Dir`, `::alias/Dir`, a var import or a core
-    /// type), with its qualified name. `None` for a local binding, a type
-    /// declared inside a body, and anything that isn't an enum.
+    /// The enum declaration a type name written in the current namespace
+    /// names (`Dir`, `::alias/Dir`, a var import, a core type or a type a
+    /// body declares), with its qualified name. `None` for a local binding
+    /// and anything that isn't an enum.
     fn enum_declaration(&self, type_name: &str) -> Option<(String, &TypeDefinition)> {
         let resolved = if type_name.starts_with("::") {
             self.try_resolve_namespaced_type(type_name)?
@@ -5146,7 +5180,7 @@ impl TypeChecker {
                         self.untyped_binding_type(&values[1], inferred)
                     };
                     let name = var_ref.var.sym.name().to_string();
-                    self.context.add_variable(name, assigned.clone());
+                    self.bind_local(name, &values[1], assigned.clone());
                     assigned
                 } else {
                     let mut last_type = TypeExpr::Any;
@@ -10205,6 +10239,17 @@ impl TypeChecker {
         }
     }
 
+    /// Bind `name` to `value`, of type `bound`, in the body being walked.
+    /// A type declaration's name is the type and shadows nothing; any other
+    /// binding is a local variable.
+    fn bind_local(&mut self, name: String, value: &Value, bound: TypeExpr) {
+        if matches!(value, Value::TypeDef(_)) {
+            self.context.add_type_name(name, bound);
+        } else {
+            self.context.add_variable(name, bound);
+        }
+    }
+
     fn walk_paired_bindings(&mut self, expressions: &[Value]) -> Vec<TypeExpr> {
         let mut result_types = Vec::new();
         let mut i = 0;
@@ -10240,7 +10285,7 @@ impl TypeChecker {
                     inferred = self.untyped_binding_type(value, inferred);
                 }
                 let name = var_ref.var.sym.name().to_string();
-                self.context.add_variable(name, inferred.clone());
+                self.bind_local(name, value, inferred.clone());
                 result_types.push(inferred);
                 i += 2;
                 continue;

@@ -7175,6 +7175,27 @@ f fn (): Int {
         );
     }
 
+    /// A `match` that leaves out a variant of a body's enum, or names one
+    /// it doesn't have, is reported as for a top-level enum.
+    #[test]
+    fn a_match_on_a_local_enum_reports_what_it_misses() {
+        let [local, top] = local_and_top(
+            "Dir enum { Up, Down, Left }",
+            "go fn (d: Dir): Int { match d { Dir.Up => { 1 } Dir.Dwn => { 2 } } }
+g fn match (d: Dir): Int { Dir.Up => { 1 } }
+[go(Dir.Up), g(Dir.Up)]",
+        );
+        assert_eq!(
+            local,
+            vec![
+                "non-exhaustive-match",
+                "non-exhaustive-match",
+                "unknown-variant"
+            ]
+        );
+        assert_eq!(local, top);
+    }
+
     /// A type over a built-in one that a body declares reads as its base,
     /// as a top-level one does: an `Int` is a `Meters`, in a `Vec` too.
     #[test]
@@ -7201,5 +7222,137 @@ r fn (): Meters { \"bad\" }
         );
         assert_eq!(local, vec!["annotation-mismatch", "annotation-mismatch"]);
         assert_eq!(local, top);
+    }
+
+    /// The name of a type a body declares is the type, not a variable that
+    /// shadows it: passed as a value it is the type's constructor, and a
+    /// call of it that fits reports nothing.
+    #[test]
+    fn a_local_type_name_is_its_constructor() {
+        let [local, top] = local_and_top(
+            "Pt type { n: Int }
+Dir enum { Up, Down }",
+            "p Pt({n: 1})
+[map([{n: 1}], Pt), p.n, Dir.Up]",
+        );
+        assert_eq!(local, Vec::<&str>::new());
+        assert_eq!(local, top);
+    }
+
+    /// Calls and reads of a body's types are checked as a top-level
+    /// type's are: a constructor's field and argument count, a variant's
+    /// name, a field read.
+    #[test]
+    fn a_local_type_is_checked_as_a_top_level_one() {
+        let [local, top] = local_and_top(
+            "Pt type { n: Int }
+Dir enum { Up, Down }",
+            "a Pt({n: \"bad\"})
+b Pt(1, 2, 3)
+c Dir.Upp
+p Pt({n: 1})
+[a, b, c, p.typo]",
+        );
+        assert_eq!(
+            local,
+            vec![
+                "arity-mismatch",
+                "type-mismatch",
+                "unknown-field",
+                "unknown-variant"
+            ]
+        );
+        assert_eq!(local, top);
+    }
+
+    /// So are a body's type with constructors of its own, a variant with a
+    /// payload, and a record whose fields are other types of the body.
+    #[test]
+    fn a_local_type_checks_its_constructors_and_fields() {
+        let [local, top] = local_and_top(
+            "Lbl type Str
+Lbl type fn (n: Int): Lbl { Lbl(Str(n)) }, (a: Int, b: Int): Lbl { Lbl(Str(add(a, b))) }",
+            "[Lbl(1), Lbl(1, 2, 3), Lbl(true)]",
+        );
+        assert_eq!(local, vec!["arity-mismatch", "type-mismatch"]);
+        assert_eq!(local, top);
+
+        let [local, top] = local_and_top(
+            "Circle type { radius: Dec }
+Shape enum { Circle(Circle), Point, Tag(Str) }",
+            "a Shape.Circle(radius: \"x\")
+b Shape.Point(1)
+c Shape.Tag(5)
+[a, b, c]",
+        );
+        assert_eq!(
+            local,
+            vec!["arity-mismatch", "type-mismatch", "type-mismatch"]
+        );
+        assert_eq!(local, top);
+
+        let [local, top] = local_and_top(
+            "Pt type { n: Int }
+Shape enum { Dot, Line }
+Holder type { pt: Pt, shape: Shape }",
+            "Holder({pt: \"bad\", shape: {bogus: 1}})",
+        );
+        assert_eq!(local, vec!["type-mismatch"]);
+        assert_eq!(local, top);
+    }
+
+    /// A parameter or variable named as a body's type is still a variable:
+    /// a call of it is not the type's constructor.
+    #[test]
+    fn a_variable_still_shadows_a_local_type() {
+        let (errors, _) = check(
+            "::test ns
+f fn (): Any {
+  Pt type { n: Int }
+  g fn (Pt: Fn): Any { Pt(1, 2, 3) }
+  h (Pt) { Pt(4, 5, 6) }
+  [g((a, b, c) { a }), h((a, b, c) { b }), Pt({n: 1})]
+}
+k fn (): Any {
+  Pt type { n: Int }
+  p Pt({n: 1})
+  Pt (a, b, c) { c }
+  [p, Pt(1, 2, 3)]
+}
+",
+        );
+        assert!(errors.is_empty(), "{errors:?}");
+    }
+
+    /// Each of two types a body declares under one name is checked as
+    /// itself, and named as written.
+    #[test]
+    fn same_named_local_types_are_checked_apart() {
+        let (errors, _) = check(
+            "::test ns
+f fn (x: Int): Any {
+  cond {
+    gt(x, 0) => {
+      P type { a: Int }
+      P({a: \"bad\"})
+    }
+    => {
+      P type { b: Str }
+      P({b: 1})
+    }
+  }
+}
+",
+        );
+        assert_eq!(
+            codes(&errors),
+            vec!["type-mismatch", "type-mismatch"],
+            "{errors:?}"
+        );
+        let text = format!("{errors:?}");
+        assert!(
+            text.contains("field `a`") && text.contains("field `b`") && !text.contains('@'),
+            "{text}"
+        );
     }
 }
