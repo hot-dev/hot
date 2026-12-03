@@ -763,7 +763,6 @@ impl LexicalScope {
         frame
     }
 
-    /// Add a local type constructor to this scope
     /// Add a local type implementation to this scope
     pub fn add_local_implementation(
         &mut self,
@@ -10911,8 +10910,6 @@ impl VirtualMachine {
         self.execute_lambda_args(lambda_val, CallArgs::Lent(args))
     }
 
-    /// Run a lambda on arguments its caller lends or gives up; a given
-    /// argument is bound to its parameter by moving it.
     /// Run a lambda whose function has more than one signature, a variadic
     /// one, or a body that calls itself in tail position
     /// (`LambdaInfo::overloads`). The call goes to the
@@ -10947,6 +10944,8 @@ impl VirtualMachine {
         result
     }
 
+    /// Run a lambda on arguments its caller lends or gives up; a given
+    /// argument is bound to its parameter by moving it.
     pub(crate) fn execute_lambda_args(
         &mut self,
         lambda_val: &Val,
