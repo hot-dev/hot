@@ -267,3 +267,23 @@ resource "aws_cloudwatch_metric_alarm" "database_cpu" {
   ok_actions          = [aws_sns_topic.alerts.arn]
   lifecycle { ignore_changes = [actions_enabled] }
 }
+
+# Freeable memory on a managed database sustained below 10% of the size's
+# planned memory.
+resource "aws_cloudwatch_metric_alarm" "database_memory" {
+  count               = local.managed_postgres && local.config.monitoring.database_memory_alert ? 1 : 0
+  alarm_name          = "hot-${local.config.name}-database-memory"
+  alarm_description   = "PostgreSQL freeable memory stayed below 10% of the size's planned memory for 15 minutes. Check active queries, work_mem, and connection counts, or choose a larger database tier."
+  namespace           = "AWS/RDS"
+  metric_name         = "FreeableMemory"
+  dimensions          = { DBInstanceIdentifier = aws_db_instance.postgres[0].identifier }
+  statistic           = "Average"
+  comparison_operator = "LessThanThreshold"
+  threshold           = floor(0.1 * module.contract.capacity.memory_mb * 1024 * 1024)
+  period              = 300
+  evaluation_periods  = 3
+  treat_missing_data  = "notBreaching"
+  alarm_actions       = [aws_sns_topic.alerts.arn]
+  ok_actions          = [aws_sns_topic.alerts.arn]
+  lifecycle { ignore_changes = [actions_enabled] }
+}

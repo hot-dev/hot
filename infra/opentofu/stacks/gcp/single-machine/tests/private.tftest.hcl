@@ -603,7 +603,7 @@ run "managed_postgres" {
     error_message = "User code is denied the whole private services range the stack reserves, which the network's own range does not cover."
   }
   assert {
-    condition     = one(google_sql_database_instance.postgres[0].settings[0].database_flags).name == "max_connections" && one(google_sql_database_instance.postgres[0].settings[0].database_flags).value == "400" && google_sql_database_instance.postgres[0].settings[0].disk_autoresize && length(google_monitoring_alert_policy.database_io) == 0 && length(google_monitoring_alert_policy.database_cpu) == 0 && length(google_monitoring_alert_policy.pubsub_message_age) == 0
+    condition     = one(google_sql_database_instance.postgres[0].settings[0].database_flags).name == "max_connections" && one(google_sql_database_instance.postgres[0].settings[0].database_flags).value == "400" && google_sql_database_instance.postgres[0].settings[0].disk_autoresize && length(google_monitoring_alert_policy.database_io) == 0 && length(google_monitoring_alert_policy.database_cpu) == 0 && length(google_monitoring_alert_policy.database_memory) == 0 && length(google_monitoring_alert_policy.pubsub_message_age) == 0
     error_message = "Cloud SQL accepts the size's planned connections, grows its disk, and leaves opt-in compliance alerts off by default."
   }
 }
@@ -623,7 +623,7 @@ run "managed_postgres_medium" {
       "app_hostname" : "app.hot.internal",
       "api_hostname" : "api.hot.internal",
       "data" : { "postgres" : { "mode" : "managed" } },
-      "monitoring" : { "database_io_alert" : true, "database_cpu_alert" : true, "pubsub_message_age_alert" : true },
+      "monitoring" : { "database_io_alert" : true, "database_cpu_alert" : true, "database_memory_alert" : true, "pubsub_message_age_alert" : true },
       "storage" : { "build" : { "backend" : "local" }, "file" : { "backend" : "local" } }
     }
   }
@@ -650,6 +650,14 @@ run "managed_postgres_medium" {
       && strcontains(one(google_monitoring_alert_policy.database_cpu[0].conditions).condition_threshold[0].filter, "cloudsql.googleapis.com/database/cpu/utilization")
     && !contains(keys(local.host_config.monitoring), "database_cpu_alert"))
     error_message = "Enabling monitoring.database_cpu_alert alerts on Cloud SQL CPU utilization without changing host metadata."
+  }
+  assert {
+    condition = (google_monitoring_alert_policy.database_memory[0].display_name == "hot-hot-example-database-memory"
+      && one(google_monitoring_alert_policy.database_memory[0].conditions).condition_threshold[0].threshold_value == 0.9
+      && one(google_monitoring_alert_policy.database_memory[0].conditions).condition_threshold[0].aggregations[0].per_series_aligner == "ALIGN_MEAN"
+      && strcontains(one(google_monitoring_alert_policy.database_memory[0].conditions).condition_threshold[0].filter, "cloudsql.googleapis.com/database/memory/utilization")
+    && !contains(keys(local.host_config.monitoring), "database_memory_alert"))
+    error_message = "Enabling monitoring.database_memory_alert alerts on Cloud SQL memory utilization without changing host metadata."
   }
   assert {
     condition = (google_monitoring_alert_policy.pubsub_message_age[0].display_name == "hot-hot-example-command-queue-age"

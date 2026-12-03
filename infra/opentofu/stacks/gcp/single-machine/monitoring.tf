@@ -379,6 +379,32 @@ resource "google_monitoring_alert_policy" "database_cpu" {
   }
 }
 
+# Memory utilization on a managed database sustained over 90%.
+resource "google_monitoring_alert_policy" "database_memory" {
+  count                 = local.managed_postgres && local.config.monitoring.database_memory_alert ? 1 : 0
+  display_name          = "hot-${local.config.name}-database-memory"
+  combiner              = "OR"
+  severity              = "WARNING"
+  notification_channels = [for channel in google_monitoring_notification_channel.email : channel.id]
+  documentation {
+    content   = "PostgreSQL memory utilization stayed over 90% for 15 minutes. Check active queries, work_mem, and connection counts, or choose a larger database tier."
+    mime_type = "text/markdown"
+  }
+  conditions {
+    display_name = "Database memory utilization over 90%"
+    condition_threshold {
+      filter          = "resource.type = \"cloudsql_database\" AND resource.labels.database_id = \"${local.config.project}:${google_sql_database_instance.postgres[0].name}\" AND metric.type = \"cloudsql.googleapis.com/database/memory/utilization\""
+      comparison      = "COMPARISON_GT"
+      threshold_value = 0.9
+      duration        = "900s"
+      aggregations {
+        alignment_period   = "300s"
+        per_series_aligner = "ALIGN_MEAN"
+      }
+    }
+  }
+}
+
 # Agent command messages left unacknowledged on the Pub/Sub subscription.
 resource "google_monitoring_alert_policy" "pubsub_message_age" {
   count                 = local.config.monitoring.pubsub_message_age_alert ? 1 : 0
