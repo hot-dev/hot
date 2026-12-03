@@ -192,3 +192,22 @@ resource "aws_cloudwatch_metric_alarm" "database_io" {
   ok_actions          = [aws_sns_topic.alerts.arn]
   lifecycle { ignore_changes = [actions_enabled] }
 }
+
+# CPU utilization on a managed database sustained over 80%.
+resource "aws_cloudwatch_metric_alarm" "database_cpu" {
+  count               = local.managed_postgres && local.config.monitoring.database_cpu_alert ? 1 : 0
+  alarm_name          = "hot-${local.config.name}-database-cpu"
+  alarm_description   = "PostgreSQL CPU utilization stayed over 80% for 15 minutes. Check slow queries and active load, or choose a larger database tier."
+  namespace           = "AWS/RDS"
+  metric_name         = "CPUUtilization"
+  dimensions          = { DBInstanceIdentifier = aws_db_instance.postgres[0].identifier }
+  statistic           = "Average"
+  comparison_operator = "GreaterThanThreshold"
+  threshold           = 80
+  period              = 300
+  evaluation_periods  = 3
+  treat_missing_data  = "notBreaching"
+  alarm_actions       = [aws_sns_topic.alerts.arn]
+  ok_actions          = [aws_sns_topic.alerts.arn]
+  lifecycle { ignore_changes = [actions_enabled] }
+}

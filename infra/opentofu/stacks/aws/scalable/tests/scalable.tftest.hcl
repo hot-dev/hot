@@ -210,8 +210,8 @@ run "endpoints" {
     error_message = "Every signal alarms, and a missing scheduler status breaches."
   }
   assert {
-    condition     = length(aws_cloudwatch_metric_alarm.database_io) == 0
-    error_message = "The managed RDS disk I/O alarms are off unless monitoring.database_io_alert is true."
+    condition     = length(aws_cloudwatch_metric_alarm.database_io) == 0 && length(aws_cloudwatch_metric_alarm.database_cpu) == 0
+    error_message = "The managed RDS disk I/O and CPU alarms are off unless enabled in monitoring."
   }
   assert {
     condition     = aws_cloudwatch_metric_alarm.hot["synthetic-failed"].treat_missing_data == "notBreaching" && aws_cloudwatch_metric_alarm.hot["synthetic-failed"].evaluation_periods == 2
@@ -236,7 +236,7 @@ run "database_io_alert_is_opt_in" {
       "app_exposure" : "public",
       "network" : { "client_cidrs" : ["10.10.0.0/16"] },
       "data" : { "postgres" : { "mode" : "managed", "high_availability" : true }, "valkey" : { "mode" : "managed", "high_availability" : true } },
-      "monitoring" : { "database_io_alert" : true },
+      "monitoring" : { "database_io_alert" : true, "database_cpu_alert" : true },
       "storage" : {
         "build" : { "backend" : "s3", "bucket" : "acme-hot", "region" : "us-east-1", "prefix" : "builds", "provision" : true },
         "file" : { "backend" : "s3", "bucket" : "acme-hot", "region" : "us-east-1", "prefix" : "files", "provision" : true }
@@ -250,6 +250,12 @@ run "database_io_alert_is_opt_in" {
       && aws_cloudwatch_metric_alarm.database_io["write"].threshold == 2400
     && alltrue([for config in values(local.host_config) : !contains(keys(config.monitoring), "database_io_alert")]))
     error_message = "Enabling monitoring.database_io_alert creates ReadIOPS and WriteIOPS alarms without changing host metadata."
+  }
+  assert {
+    condition = (aws_cloudwatch_metric_alarm.database_cpu[0].metric_name == "CPUUtilization"
+      && aws_cloudwatch_metric_alarm.database_cpu[0].threshold == 80
+    && alltrue([for config in values(local.host_config) : !contains(keys(config.monitoring), "database_cpu_alert")]))
+    error_message = "Enabling monitoring.database_cpu_alert creates the RDS CPUUtilization alarm without changing host metadata."
   }
 }
 
@@ -441,7 +447,7 @@ run "refuses_a_misspelled_data_service" {
 run "an_apply_keeps_the_maintenance_silence" {
   command = plan
   assert {
-    condition = length(regexall("resource \"aws_cloudwatch_metric_alarm\"", join("\n", [for f in fileset(path.module, "*.tf") : file("${path.module}/${f}")]))) == 3 && alltrue([
+    condition = length(regexall("resource \"aws_cloudwatch_metric_alarm\"", join("\n", [for f in fileset(path.module, "*.tf") : file("${path.module}/${f}")]))) == 4 && alltrue([
       for alarm in regexall("(?s)resource \"aws_cloudwatch_metric_alarm\" \"\\w+\" \\{.*?\\n\\}", join("\n", [for f in fileset(path.module, "*.tf") : file("${path.module}/${f}")])) :
       strcontains(alarm, "lifecycle { ignore_changes = [actions_enabled] }")
     ])

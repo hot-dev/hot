@@ -497,8 +497,8 @@ run "managed_postgres" {
     error_message = "The host learns the data subnets, where a standby's address is, so user code is denied them."
   }
   assert {
-    condition     = length(aws_cloudwatch_metric_alarm.database_io) == 0
-    error_message = "The managed RDS disk I/O alarms are off unless monitoring.database_io_alert is true."
+    condition     = length(aws_cloudwatch_metric_alarm.database_io) == 0 && length(aws_cloudwatch_metric_alarm.database_cpu) == 0
+    error_message = "The managed RDS disk I/O and CPU alarms are off unless enabled in monitoring."
   }
 }
 
@@ -515,7 +515,7 @@ run "database_io_alert_is_opt_in" {
       "app_hostname" : "app.hot.internal",
       "api_hostname" : "api.hot.internal",
       "data" : { "postgres" : { "mode" : "managed" } },
-      "monitoring" : { "database_io_alert" : true },
+      "monitoring" : { "database_io_alert" : true, "database_cpu_alert" : true },
       "storage" : { "build" : { "backend" : "local" }, "file" : { "backend" : "local" } }
     }
   }
@@ -526,6 +526,12 @@ run "database_io_alert_is_opt_in" {
       && aws_cloudwatch_metric_alarm.database_io["write"].threshold == 2400
     && !contains(keys(local.host_config.monitoring), "database_io_alert"))
     error_message = "Enabling monitoring.database_io_alert creates ReadIOPS and WriteIOPS alarms without changing host metadata."
+  }
+  assert {
+    condition = (aws_cloudwatch_metric_alarm.database_cpu[0].metric_name == "CPUUtilization"
+      && aws_cloudwatch_metric_alarm.database_cpu[0].threshold == 80
+    && !contains(keys(local.host_config.monitoring), "database_cpu_alert"))
+    error_message = "Enabling monitoring.database_cpu_alert creates the RDS CPUUtilization alarm without changing host metadata."
   }
 }
 
@@ -866,7 +872,7 @@ run "backups_and_alerts" {
 run "an_apply_keeps_the_maintenance_silence" {
   command = plan
   assert {
-    condition = length(regexall("resource \"aws_cloudwatch_metric_alarm\"", join("\n", [for f in fileset(path.module, "*.tf") : file("${path.module}/${f}")]))) == 4 && alltrue([
+    condition = length(regexall("resource \"aws_cloudwatch_metric_alarm\"", join("\n", [for f in fileset(path.module, "*.tf") : file("${path.module}/${f}")]))) == 5 && alltrue([
       for alarm in regexall("(?s)resource \"aws_cloudwatch_metric_alarm\" \"\\w+\" \\{.*?\\n\\}", join("\n", [for f in fileset(path.module, "*.tf") : file("${path.module}/${f}")])) :
       strcontains(alarm, "lifecycle { ignore_changes = [actions_enabled] }")
     ])
