@@ -267,6 +267,10 @@ pub struct Compiler {
     /// The names given to functions and types declared in bodies (see
     /// `local_names`).
     local_declarations: Vec<String>,
+    /// The definitions of the functions declared in bodies, by qualified
+    /// name: what a function declared above one of them captures for it
+    /// (see `local_function_captures`).
+    local_function_defs: AHashMap<String, Vec<FnDef>>,
     /// Set when `type_is_constrained` met a type it was still checking.
     constraint_cycle_seen: bool,
     /// Parameters of the function body being compiled that stay proven, with
@@ -279,6 +283,13 @@ pub struct Compiler {
     /// Local functions whose bodies are being compiled, before they join
     /// `program.local_functions`: a call to one takes no proofs.
     compiling_local_functions: AHashSet<FunctionId>,
+    /// Functions declared in bodies that read their definer's locals, by
+    /// name. A call of one goes through its closure, which holds those
+    /// locals as they were at its declaration (see `calls_closure`).
+    capturing_local_functions: AHashSet<String>,
+    /// The function declared in a body whose own body is being compiled,
+    /// outside any lambda in it.
+    own_local_body: Option<String>,
 }
 
 /// Complete append-only compiler state for compiling code against an already
@@ -443,11 +454,14 @@ impl Compiler {
             constraint_ns_aliases: AHashMap::new(),
             constraint_var_imports: AHashMap::new(),
             local_declarations: Vec::new(),
+            local_function_defs: AHashMap::new(),
             constraint_cycle_seen: false,
             proven_params: AHashMap::new(),
             param_annotations: AHashMap::new(),
             callee_param_specs: AHashMap::new(),
             compiling_local_functions: AHashSet::new(),
+            capturing_local_functions: AHashSet::new(),
+            own_local_body: None,
         }
     }
 
@@ -1147,6 +1161,19 @@ impl Compiler {
         let core_variables = &self.core_variables;
         self.local_declarations =
             local_names::rename(program, &|name| core_variables.contains(name));
+        if self.local_declarations.is_empty() {
+            return;
+        }
+        for (ns_path, namespace) in &program.namespaces {
+            for value in namespace.scope.vars.values() {
+                local_names::for_each_local(value, &mut |name, bound| {
+                    if let Value::Fn(function_defs) = bound {
+                        self.local_function_defs
+                            .insert(format!("{ns_path}/{name}"), function_defs.clone());
+                    }
+                });
+            }
+        }
     }
 
     /// Show local declarations by the names they are written with in what a
@@ -3569,8 +3596,10 @@ impl Compiler {
                     self.current_namespace,
                     self.program.functions.len()
                 );
+                let mut capture_vars = self.free_variables_of(function_defs);
+                capture_vars.sort();
                 let ids = self.compile_local_signatures(&function_name, function_defs)?;
-                self.load_overloaded_lambda(&function_name, function_defs, ids[0])
+                self.load_overloaded_lambda(&function_name, function_defs, ids[0], capture_vars)
             }
             Value::Fn(function_defs) => {
                 // Compile anonymous function into a LambdaInfo and return it boxed
@@ -4721,6 +4750,10 @@ impl Compiler {
                         .local_function_names
                         .iter()
                         .any(|name| name == function_name);
+                // So is a function declared in a body that reads its
+                // definer's locals (see `calls_closure`).
+                let call_local_value = call_local_value
+                    || (function_id.is_some() && self.calls_closure(function_name));
                 if call_local_value {
                     function_id = None;
                 }
@@ -4746,8 +4779,10 @@ impl Compiler {
                         .program
                         .add_constant(Constant::Val(called_name().into()));
 
-                    // Load function name into register, or the local value
-                    if call_local_value {
+                    // Load function name into register, or the local value.
+                    // A local that shadows the name is loaded too: compiled
+                    // code keeps locals where a lookup by name can't see.
+                    if call_local_value || shadowed_by_local {
                         self.emit_instruction(Instruction::LoadVar {
                             dest: function_name_reg,
                             var_name: function_name_constant,
@@ -5307,7 +5342,8 @@ impl Compiler {
                         })
                 };
 
-                if shadowed_by_local {
+                if shadowed_by_local || (function_id.is_some() && self.calls_closure(function_name))
+                {
                     // Call the local's value (see `compile_function_call`).
                     let function_reg = self.allocate_register();
                     let name_constant = self
@@ -5456,6 +5492,7 @@ impl Compiler {
         let saved_proven = std::mem::take(&mut self.proven_params);
         let saved_bindings = self.enclosing_bindings.len();
         let saved_lambda_body = std::mem::replace(&mut self.lambda_body, true);
+        let saved_own_local_body = self.own_local_body.take();
         self.next_register = 0;
         self.enclosing_bindings.extend(parameters.iter().cloned());
         self.in_tail_position = false;
@@ -5503,6 +5540,7 @@ impl Compiler {
         self.enclosing_bindings.truncate(saved_bindings);
         self.local_names.truncate(saved_local_names_len);
         self.lambda_body = saved_lambda_body;
+        self.own_local_body = saved_own_local_body;
         let lambda_instructions = lambda_instructions?;
 
         // Create closure environment by capturing current variable values
@@ -5939,6 +5977,104 @@ impl Compiler {
         self.program.add_function(placeholder_info)
     }
 
+    /// Whether a call of the function `name` goes through its closure
+    /// rather than to the function registered under its name.
+    ///
+    /// A function declared in a body reads its definer's locals. Its
+    /// closure holds them as they were at its declaration. The registered
+    /// function finds them by name in whatever is running when it is
+    /// called: a parameter of a lambda that calls it would stand in for
+    /// one, and none are left once the definer has returned. Only a call
+    /// in its own body goes to the registered function, where the running
+    /// call already has them.
+    fn calls_closure(&self, name: &str) -> bool {
+        self.capturing_local_functions.contains(name)
+            && self.own_local_body.as_deref() != Some(name)
+    }
+
+    /// The free variables of a function's definitions together.
+    fn free_variables_of(&self, function_defs: &[FnDef]) -> Vec<String> {
+        let mut free: Vec<String> = Vec::new();
+        for fn_def in function_defs {
+            let parameters: Vec<String> = fn_def
+                .args
+                .args
+                .iter()
+                .map(|arg| arg.var.sym.name().to_string())
+                .collect();
+            for name in self.analyze_free_variables(&fn_def.body, &parameters) {
+                if !free.contains(&name) {
+                    free.push(name);
+                }
+            }
+        }
+        free
+    }
+
+    /// What the closure of the function `var_name` declared in a body
+    /// captures: its free variables, and those of the functions it reaches
+    /// through one declared further down the body.
+    ///
+    /// A function declared above it is captured as a closure, which holds
+    /// what that function reads. One declared below has no closure yet
+    /// when this one is created. While the body's call is live the name
+    /// is found there. Afterwards the function registered under the name
+    /// stands in (see the VM's `load_variable`), and reads its variables
+    /// from this closure.
+    fn local_function_captures(&self, var_name: &str, function_defs: &[FnDef]) -> Vec<String> {
+        let mut captures = self.free_variables_of(function_defs);
+        let is_declared =
+            |name: &str| name == var_name || self.local_function_names.iter().any(|f| f == name);
+        let mut reached: Vec<String> = Vec::new();
+        let mut pending: Vec<String> = captures
+            .iter()
+            .filter(|name| !is_declared(name))
+            .cloned()
+            .collect();
+        while let Some(name) = pending.pop() {
+            if name == var_name || reached.contains(&name) {
+                continue;
+            }
+            let qualified = format!("{}/{}", self.current_namespace, name);
+            let Some(defs) = self.local_function_defs.get(&qualified) else {
+                continue;
+            };
+            for free in self.free_variables_of(defs) {
+                if local_names::is_local_name(&free) {
+                    pending.push(free.clone());
+                }
+                if !captures.contains(&free) {
+                    captures.push(free);
+                }
+            }
+            reached.push(name);
+        }
+        captures.sort();
+        captures
+    }
+
+    /// Record whether the function `var_name` declared in a body reads a
+    /// local of that body (see `calls_closure`): a parameter, a variable,
+    /// or another function declared there that does.
+    fn note_local_captures(&mut self, var_name: &str, captures: &[String]) {
+        if !self.emitting_function_body {
+            return;
+        }
+        let reads_definer = captures.iter().any(|name| {
+            if name == var_name {
+                return false;
+            }
+            if self.local_function_names.contains(name) {
+                return self.capturing_local_functions.contains(name);
+            }
+            // A declaration further down the body: unknown yet.
+            self.is_enclosing_binding(name) || local_names::is_local_name(name)
+        });
+        if reads_definer {
+            self.capturing_local_functions.insert(var_name.to_string());
+        }
+    }
+
     /// Compile the signatures of a function declared in a body that has
     /// more than one, or a variadic one, as a top-level function's are:
     /// each registered under its arity and its signature before any body
@@ -5993,21 +6129,8 @@ impl Compiler {
         function_name: &str,
         function_defs: &[FnDef],
         first_id: FunctionId,
+        capture_vars: Vec<String>,
     ) -> Result<RegisterId, String> {
-        let mut capture_vars: Vec<String> = Vec::new();
-        for fn_def in function_defs {
-            let parameters: Vec<String> = fn_def
-                .args
-                .args
-                .iter()
-                .map(|arg| arg.var.sym.name().to_string())
-                .collect();
-            for name in self.analyze_free_variables(&fn_def.body, &parameters) {
-                if !capture_vars.contains(&name) {
-                    capture_vars.push(name);
-                }
-            }
-        }
         let func_info = self
             .program
             .functions
@@ -6056,12 +6179,23 @@ impl Compiler {
         if let Some(first_fn_def) = function_defs.first() {
             // Create the qualified function name
             let function_name = format!("{}/{}", self.current_namespace, var_name);
+            // What its closure captures (before its name joins
+            // `local_function_names`: it is not declared above itself).
+            let capture_vars = self.local_function_captures(var_name, function_defs);
+            self.note_local_captures(var_name, &capture_vars);
             if function_defs.len() > 1 || first_fn_def.args.variadic {
                 // References to it by name load its closure (see
                 // `local_function_names`).
                 self.local_function_names.push(var_name.to_string());
-                let ids = self.compile_local_signatures(&function_name, function_defs)?;
-                return self.load_overloaded_lambda(&function_name, function_defs, ids[0]);
+                let enclosing_body = self.own_local_body.replace(var_name.to_string());
+                let ids = self.compile_local_signatures(&function_name, function_defs);
+                self.own_local_body = enclosing_body;
+                return self.load_overloaded_lambda(
+                    &function_name,
+                    function_defs,
+                    ids?[0],
+                    capture_vars,
+                );
             }
             let arity = first_fn_def.args.args.len();
             let arity_key = format!("{}/{}", function_name, arity);
@@ -6084,23 +6218,14 @@ impl Compiler {
                 placeholder_id
             );
 
-            // Extract parameter names for free variable analysis
-            let parameters: Vec<String> = first_fn_def
-                .args
-                .args
-                .iter()
-                .map(|arg| arg.var.sym.name().to_string())
-                .collect();
-
-            // Analyze free variables in the function body for closure capture
-            let capture_vars = self.analyze_free_variables(&first_fn_def.body, &parameters);
-
             // Compile body to instructions with proper function context. Its
             // calls to itself take no proofs from a top-level function of
             // its name.
             self.compiling_local_functions.insert(placeholder_id);
+            let enclosing_body = self.own_local_body.replace(var_name.to_string());
             let function_id =
                 self.compile_function_definition_and_get_id(&function_name, first_fn_def, None);
+            self.own_local_body = enclosing_body;
             self.compiling_local_functions.remove(&placeholder_id);
             let function_id = function_id?;
 
@@ -6123,7 +6248,12 @@ impl Compiler {
                         .any(|instruction| matches!(instruction, Instruction::TailCall { .. }))
                 });
             if calls_itself_last {
-                return self.load_overloaded_lambda(&function_name, function_defs, function_id);
+                return self.load_overloaded_lambda(
+                    &function_name,
+                    function_defs,
+                    function_id,
+                    capture_vars,
+                );
             }
 
             // Extract compiled function instructions to build a LambdaInfo-like value

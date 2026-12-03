@@ -4808,11 +4808,11 @@ unsafe extern "C" fn hot_jit_lookup_var_required(name_ptr: i64) -> i64 {
     }
     let vm = unsafe { &mut *vm_ptr };
     let name_val = unsafe { &*(name_ptr as *const Val) };
-    let name = match name_val {
-        Val::Str(s) => s.as_ref().to_string(),
+    let name: &str = match name_val {
+        Val::Str(s) => s.as_ref(),
         _ => return new_owned_val(Val::Null),
     };
-    match vm.lookup_variable(&name) {
+    match vm.load_variable(name) {
         Ok(val) => new_owned_val(val),
         Err(err) => vm_runtime_error_to_halt(vm, err),
     }
@@ -5315,21 +5315,12 @@ unsafe fn hot_jit_call_with_spread_body(
         }
     }
 
-    let name_val_ptr = name_ptr as *const Val;
-    let name_val = unsafe { &*name_val_ptr };
-
-    match name_val {
-        Val::Str(s) => match vm.execute_function_call_by_name(s.as_ref(), &expanded_args) {
-            Ok(result) => new_owned_val(result),
-            Err(err) => vm_error_to_owned_val(err, error_capture),
-        },
-        _ => {
-            let name_str = vm.value_to_string(name_val);
-            match vm.execute_function_call_by_name(&name_str, &expanded_args) {
-                Ok(result) => new_owned_val(result),
-                Err(err) => vm_error_to_owned_val(err, error_capture),
-            }
-        }
+    // The register holds what the interpreter's `CallWithSpread` finds
+    // there: a name, which may be a local's, or a function value.
+    let function_val = unsafe { &*(name_ptr as *const Val) }.clone();
+    match vm.call_register_value(function_val, expanded_args) {
+        Ok(result) => new_owned_val(result),
+        Err(err) => vm_error_to_owned_val(err, error_capture),
     }
 }
 

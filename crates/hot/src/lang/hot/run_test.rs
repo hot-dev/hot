@@ -2065,6 +2065,117 @@ all fn (): Any {
         );
     }
 
+    /// A function declared in a body reads that body's variables as they
+    /// were at its declaration, whoever calls it. A call by name ran the
+    /// function registered under the name, which read them from whatever
+    /// was running: a block's variable, a lambda's parameter or a sibling's
+    /// parameter of the same name stood in (`k 99`, `(k) { .. }`, `h`'s
+    /// `y`), a later binding of the name replaced the one it was declared
+    /// under, and a parallel branch found none.
+    #[test]
+    fn a_local_function_reads_the_variables_it_was_declared_with() {
+        let source = r#"::t ns
+f fn (y: Int): Any {
+    k 10
+    sq fn (x: Int): Int { add(add(x, y), k) }
+    t fn (a: Int): Int { add(a, y) }, (a: Int, b: Int): Int { add(t(a), b) },
+      (a: Str): Str { `${a}${y}` }
+    go fn (i: Int, acc: Int): Int { if(eq(i, 0), acc, go(sub(i, 1), add(acc, y))) }
+    in-block cond { true => { k 99
+        sq(0) } => { 0 } }
+    in-lambda [1, 2] |> map((k) { sq(k) })
+    h fn (y: Int): Int { sq(0) }
+    p parallel {
+        a sq(1)
+        b sq(2)
+    }
+    before [sq(0), in-block, in-lambda, h(100), 5 |> sq(), sq(...[3]),
+            first(map([100], (y) { [t(1), t(1, 2), t("s"), go(y, 0)] })), p,
+            if(gt(y, 0), sq(4), 0)]
+    y 7
+    [before, sq(0), map([0], sq)]
+}
+f(1)"#;
+        assert_same_in_every_mode(
+            source,
+            &val!([
+                [11, 11, [12, 13], 11, 16, 14, [2, 4, "s1", 100], {"a": 12, "b": 13}, 15],
+                11,
+                [11]
+            ]),
+        );
+    }
+
+    /// A function declared in a body still has that body's variables once
+    /// the body has returned: called by a lambda the body returned, by a
+    /// sibling declared above or below it, by itself from a lambda, and
+    /// through the function registered under its name where its closure is
+    /// out of reach. Each of the first three failed with "Variable 'y' not
+    /// found".
+    #[test]
+    fn a_local_function_outlives_the_call_that_declared_it() {
+        let source = r#"::t ns
+through-lambda fn (y: Int): Any {
+    k 10
+    sq fn (x: Int): Int { add(add(x, y), k) }
+    (x) { sq(x) }
+}
+sibling-above fn (y: Int): Any {
+    a fn (x: Int): Int { add(x, y) }
+    b fn (x: Int): Int { mul(a(x), 2) }
+    b
+}
+sibling-below fn (limit: Int, z: Int): Any {
+    walk fn (n: Int): Int { step(n) }
+    step fn (n: Int): Int { if(gt(n, limit), tail(n), walk(add(n, 1))) }
+    tail fn (n: Int): Int { add(n, z) }
+    walk
+}
+each-other fn (y: Int, z: Int): Any {
+    even fn (n: Int): Any { if(eq(n, 0), ["e", y], odd(sub(n, 1))) }
+    odd fn (n: Int): Any { if(eq(n, 0), ["o", z], even(sub(n, 1))) }
+    {e: even, o: odd}
+}
+itself fn (y: Int): Any {
+    walk fn (n: Int): Vec {
+        if(eq(n, 0), [y], concat([n], first(map([sub(n, 1)], (m) { walk(m) }))))
+    }
+    walk
+}
+a through-lambda(1)
+b sibling-above(5)
+c sibling-below(3, 100)
+d each-other(1, 2)
+e itself(9)
+even d.e
+odd d.o
+[a(1), map([1, 2], a), b(1), map([1, 2], b), c(0), map([0, 9], c),
+ even(3), even(4), odd(3), odd(4), e(2)]"#;
+        assert_same_in_every_mode(
+            source,
+            &val!([
+                12, [12, 13], 12, [12, 14], 104, [104, 109],
+                ["o", 2], ["e", 1], ["e", 1], ["o", 2], [2, 1, 9]
+            ]),
+        );
+    }
+
+    /// A spread call reaches a lambda held in a local in compiled code too.
+    /// The compiled call looked the local's name up as a function's and
+    /// found none.
+    #[test]
+    fn a_spread_call_reaches_a_local_lambda_in_every_mode() {
+        let source = r#"::t ns
+g (x) { add(x, 2) }
+f fn (): Any {
+    args [3]
+    k (x) { add(x, 3) }
+    [g(...args), k(...args)]
+}
+f()"#;
+        assert_same_in_every_mode(source, &val!([5, 6]));
+    }
+
     /// A function declared in a body with several signatures takes all of
     /// them, by arity and by type, as a namespace function does, and so
     /// does its value: returned, passed to `map` or kept in a Map. A

@@ -282,6 +282,21 @@ namespace functions do. A local function is also a value: returning it, or
 passing it to `map`, works, and its calls reach the same signatures. Only its
 name stays inside the function.
 
+A local function reads the variables of the function it is declared in, as
+they were at its declaration. It keeps them wherever it is called from: a
+lambda parameter of the same name does not replace one, and a local function
+returned from its function still has them.
+
+```hot
+counter fn (step: Int): Fn {
+  bump fn (n: Int): Int { add(n, step) }
+  (step) { bump(step) }   // this step is the lambda's own
+}
+
+by-two counter(2)
+by-two(10)   // 12
+```
+
 A function declared in a block at the top of a namespace, outside any
 function, is a namespace function, as a variable declared there is a
 namespace variable.

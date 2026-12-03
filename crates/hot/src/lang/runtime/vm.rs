@@ -3881,7 +3881,7 @@ impl VirtualMachine {
                 let value = if moves & crate::lang::moves::flag::VAR != 0 {
                     self.take_variable(&name)?
                 } else {
-                    self.lookup_variable(&name)?
+                    self.load_variable(&name)?
                 };
 
                 self.set_register(dest, value)?;
@@ -6307,6 +6307,40 @@ impl VirtualMachine {
         self.unified_variable_lookup(name)
     }
 
+    /// The value `LoadVar` reads for `name`.
+    ///
+    /// A function declared in a body is read through its closure (see the
+    /// compiler's `calls_closure`). The closure is out of reach where code
+    /// runs without its definer's frames: in a function that was declared
+    /// above this one and has outlived the call that declared both, or in
+    /// a lambda that calls the function it was created in. The function
+    /// registered under the name stands in there, and reads the variables
+    /// of whatever is running.
+    pub(crate) fn load_variable(&mut self, name: &str) -> VmResult<Val> {
+        let missing = match self.lookup_variable(name) {
+            Ok(value) => return Ok(value),
+            Err(missing) => missing,
+        };
+        if !crate::lang::compiler::local_names::is_local_name(name) {
+            return Err(missing);
+        }
+        // Every signature is registered under its arity, or under a key
+        // that starts with it.
+        let qualified = format!("{}/{}", self.current_namespace, name);
+        let prefix = format!("{qualified}/");
+        let registered = (0..=4).any(|arity| {
+            self.function_mapping
+                .contains_key(&format!("{prefix}{arity}"))
+        }) || self
+            .function_mapping
+            .keys()
+            .any(|key| key.starts_with(&prefix));
+        if registered {
+            return Ok(crate::lang::runtime::function_ref::function_ref(qualified));
+        }
+        Err(missing)
+    }
+
     /// A binding visible from the current frame: what a lambda created here
     /// would capture.
     fn lookup_in_current_call(&self, name: &str) -> Option<Val> {
@@ -7976,9 +8010,35 @@ impl VirtualMachine {
 
     /// Execute a function call with proper Hot semantics
     fn execute_function_call(&mut self, function_register: u32, args: Vec<Val>) -> VmResult<Val> {
+        // A closure is called where it is: a copy of one copies its code and
+        // what it captured. Its register gives it up for the call, which
+        // runs in registers of its own, and has it back afterwards.
+        let index = self.register_base + function_register as usize;
+        let holds_closure = matches!(
+            self.registers.get(index),
+            Some(Val::Box(boxed))
+                if boxed.as_any().is::<crate::lang::bytecode::LambdaInfo>()
+        );
+        if holds_closure {
+            let closure = std::mem::replace(&mut self.registers[index], Val::Null);
+            let result = self.call_function_val(&closure, args);
+            if let Some(register) = self.registers.get_mut(index) {
+                *register = closure;
+            }
+            return result;
+        }
         // Inspect without stringifying so lambdas and refs are preserved
-        let mut function_val = self.get_register(function_register as RegisterId)?.clone();
+        let function_val = self.get_register(function_register as RegisterId)?.clone();
+        self.call_register_value(function_val, args)
+    }
 
+    /// Call the value a call instruction's function register holds: a
+    /// lambda, a function's name, a FunctionRef, or one of those typed.
+    pub(crate) fn call_register_value(
+        &mut self,
+        mut function_val: Val,
+        args: Vec<Val>,
+    ) -> VmResult<Val> {
         // Unwrap typed Fn maps: `{$type: "::hot::type/Fn", $val: <callable>}`.
         // These appear when a function value is stored in an `Fn`/`Fn?`-typed struct
         // field or constructor slot. The downstream resolver below only knows how to
@@ -8010,10 +8070,15 @@ impl VirtualMachine {
     pub(crate) fn call_function_val_owned(
         &mut self,
         function_val: Val,
-        mut args: Vec<Val>,
+        args: Vec<Val>,
     ) -> VmResult<Val> {
+        self.call_function_val(&function_val, args)
+    }
+
+    /// [`Self::call_function_val_owned`] for a function the caller keeps.
+    fn call_function_val(&mut self, function_val: &Val, mut args: Vec<Val>) -> VmResult<Val> {
         // Determine if this is a dispatch function without stringifying lambdas
-        let is_dispatch_function = match &function_val {
+        let is_dispatch_function = match function_val {
             Val::Str(name) => &**name == "call-lib" || &**name == "call",
             Val::Box(b) => {
                 if let Some(fr) = b
@@ -8052,12 +8117,12 @@ impl VirtualMachine {
         tracing::trace!("VM: Function call - function: {:?}", function_val);
 
         // Directly execute lambdas without converting to names
-        if let Val::Box(b) = &function_val
+        if let Val::Box(b) = function_val
             && b.as_any()
                 .downcast_ref::<crate::lang::bytecode::LambdaInfo>()
                 .is_some()
         {
-            let exec = self.execute_lambda_args(&function_val, args.into());
+            let exec = self.execute_lambda_args(function_val, args.into());
             if !is_dispatch_function {
                 self.decrement_function_call_depth("<lambda>");
             }
@@ -8067,7 +8132,7 @@ impl VirtualMachine {
         // Resolve to a function name for normal dispatch paths.
         // Arc<str> so the common Val::Str case is a refcount bump, not a
         // fresh String allocation on every dispatched call.
-        let function_name: Arc<str> = match &function_val {
+        let function_name: Arc<str> = match function_val {
             Val::Str(name) => Arc::clone(name),
             Val::Box(boxed_val)
                 if let Some(function_ref) = boxed_val
@@ -8081,7 +8146,7 @@ impl VirtualMachine {
                 // Not a function: neither a name nor a dispatch function, so
                 // the depth taken above is given back.
                 self.decrement_function_call_depth("");
-                return Ok(self.not_callable(&function_val));
+                return Ok(self.not_callable(function_val));
             }
         };
         let function_name: &str = &function_name;
@@ -10938,8 +11003,8 @@ impl VirtualMachine {
         };
         let depth = self.scope_stack.len();
         self.scope_stack.push(scope);
-        let function = crate::lang::runtime::function_ref::function_ref(name.to_string());
-        let result = self.call_function_val_owned(function, args);
+        let function = Val::Str(Arc::from(name));
+        let result = self.call_function_val(&function, args);
         self.scope_stack.truncate(depth);
         result
     }
@@ -11368,7 +11433,7 @@ impl VirtualMachine {
                         let value = if moves & crate::lang::moves::flag::VAR != 0 {
                             self.take_variable(&name)?
                         } else {
-                            self.lookup_variable(&name)?
+                            self.load_variable(&name)?
                         };
                         self.set_register(*dest, value)?;
                         last_result = self.get_register(*dest)?.clone();
