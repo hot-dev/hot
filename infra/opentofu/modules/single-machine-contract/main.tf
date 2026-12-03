@@ -108,10 +108,11 @@ variable "installation" {
       # An event type a deployed Hot handler answers. Hosts serving the API
       # publish it every 5 minutes with the operator secret's
       # HOT_SYNTHETIC_API_KEY and alert when its run does not succeed.
-      synthetic_event   = optional(string, "")
-      monthly_budget    = optional(number, 0)
-      billing_account   = optional(string, "")
-      database_io_alert = optional(bool, false)
+      synthetic_event          = optional(string, "")
+      monthly_budget           = optional(number, 0)
+      billing_account          = optional(string, "")
+      database_io_alert        = optional(bool, false)
+      pubsub_message_age_alert = optional(bool, false)
     }), {})
     # A registry that mirrors Hot's images (registry host and path, such as
     # 123456789012.dkr.ecr.us-east-1.amazonaws.com/hot-mirror). Images keep
@@ -187,6 +188,10 @@ variable "installation" {
       var.installation.monitoring.monthly_budget == 0 || var.installation.cloud == "aws"
     || can(regex("^[0-9A-F]{6}-[0-9A-F]{6}-[0-9A-F]{6}$", var.installation.monitoring.billing_account)))
     error_message = "queue_backlog_alert must be at least 1 and queue_wait_alert at least 60 seconds; a monthly_budget on GCP needs billing_account (XXXXXX-XXXXXX-XXXXXX)."
+  }
+  validation {
+    condition     = !var.installation.monitoring.pubsub_message_age_alert || var.installation.cloud == "gcp"
+    error_message = "monitoring.pubsub_message_age_alert applies only to GCP installations."
   }
   validation {
     condition = (var.installation.scaling.worker.waiting_per_host >= 1
@@ -671,7 +676,7 @@ output "host_configuration" {
       storage = { for role, s in var.installation.storage : role => {
         for k, v in s : k => v if k != "location"
       } }
-      monitoring = { for k, v in var.installation.monitoring : k => v if k != "database_io_alert" }
+      monitoring = { for k, v in var.installation.monitoring : k => v if !contains(["database_io_alert", "pubsub_message_age_alert"], k) }
       scaling    = { for k, v in var.installation.scaling : k => v if k != "scheduler_autoscaler" }
     },
   )
@@ -684,7 +689,7 @@ output "host_storage" {
 }
 output "host_monitoring" {
   description = "Monitoring configuration passed to hosts, without opt-in alert toggles so existing instance templates stay unchanged."
-  value       = { for k, v in var.installation.monitoring : k => v if k != "database_io_alert" }
+  value       = { for k, v in var.installation.monitoring : k => v if !contains(["database_io_alert", "pubsub_message_age_alert"], k) }
 }
 output "host_scaling" {
   description = "Scaling configuration passed to hosts, without opt-in scheduler autoscaler toggle so existing instance templates stay unchanged."

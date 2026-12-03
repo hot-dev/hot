@@ -4126,3 +4126,43 @@ run "aws_labels_refuse_reserved_keys" {
   }
   expect_failures = [var.installation]
 }
+
+run "pubsub_message_age_alert_is_opt_in_for_gcp_and_omitted_from_host_config" {
+  command = plan
+  variables {
+    installation = {
+      "name" : "hot-example",
+      "cloud" : "gcp",
+      "project" : "example-project",
+      "region" : "us-central1",
+      "zone" : "us-central1-a",
+      "host_image" : "projects/example-project/global/images/hot",
+      "app_hostname" : "app.hot.internal",
+      "api_hostname" : "api.hot.internal",
+      "monitoring" : { "pubsub_message_age_alert" : true },
+      "storage" : { "build" : { "backend" : "local" }, "file" : { "backend" : "local" } }
+    }
+  }
+  assert {
+    condition     = output.configuration.monitoring.pubsub_message_age_alert && !contains(keys(output.host_monitoring), "pubsub_message_age_alert") && !contains(keys(output.host_configuration.monitoring), "pubsub_message_age_alert")
+    error_message = "monitoring.pubsub_message_age_alert is opt-in on GCP and omitted from host metadata so existing templates stay unchanged."
+  }
+}
+
+run "pubsub_message_age_alert_refuses_aws" {
+  command = plan
+  variables {
+    installation = {
+      "name" : "hot-example",
+      "cloud" : "aws",
+      "region" : "us-east-1",
+      "zone" : "us-east-1a",
+      "host_image" : "ami-0123456789abcdef0",
+      "app_hostname" : "app.hot.internal",
+      "api_hostname" : "api.hot.internal",
+      "monitoring" : { "pubsub_message_age_alert" : true },
+      "storage" : { "build" : { "backend" : "local" }, "file" : { "backend" : "local" } }
+    }
+  }
+  expect_failures = [var.installation]
+}

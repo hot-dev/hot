@@ -352,3 +352,29 @@ resource "google_monitoring_alert_policy" "database_io" {
     }
   }
 }
+
+# Agent command messages left unacknowledged on the Pub/Sub subscription.
+resource "google_monitoring_alert_policy" "pubsub_message_age" {
+  count                 = local.config.monitoring.pubsub_message_age_alert ? 1 : 0
+  display_name          = "hot-${local.config.name}-command-queue-age"
+  combiner              = "OR"
+  severity              = "WARNING"
+  notification_channels = [for channel in google_monitoring_notification_channel.email : channel.id]
+  documentation {
+    content   = "A command on the ${google_pubsub_subscription.commands.name} Pub/Sub subscription stayed unacknowledged for over 5 minutes. Check that the host agent is running and can pull from Pub/Sub."
+    mime_type = "text/markdown"
+  }
+  conditions {
+    display_name = "Oldest unacknowledged command message over 5 minutes"
+    condition_threshold {
+      filter          = "resource.type = \"pubsub_subscription\" AND resource.labels.subscription_id = \"${google_pubsub_subscription.commands.name}\" AND metric.type = \"pubsub.googleapis.com/subscription/oldest_unacked_message_age\""
+      comparison      = "COMPARISON_GT"
+      threshold_value = 300
+      duration        = "300s"
+      aggregations {
+        alignment_period   = "60s"
+        per_series_aligner = "ALIGN_MAX"
+      }
+    }
+  }
+}

@@ -603,8 +603,8 @@ run "managed_postgres" {
     error_message = "User code is denied the whole private services range the stack reserves, which the network's own range does not cover."
   }
   assert {
-    condition     = one(google_sql_database_instance.postgres[0].settings[0].database_flags).name == "max_connections" && one(google_sql_database_instance.postgres[0].settings[0].database_flags).value == "400" && google_sql_database_instance.postgres[0].settings[0].disk_autoresize && length(google_monitoring_alert_policy.database_io) == 0
-    error_message = "Cloud SQL accepts the size's planned connections, grows its disk, and leaves the disk I/O alert off by default."
+    condition     = one(google_sql_database_instance.postgres[0].settings[0].database_flags).name == "max_connections" && one(google_sql_database_instance.postgres[0].settings[0].database_flags).value == "400" && google_sql_database_instance.postgres[0].settings[0].disk_autoresize && length(google_monitoring_alert_policy.database_io) == 0 && length(google_monitoring_alert_policy.pubsub_message_age) == 0
+    error_message = "Cloud SQL accepts the size's planned connections, grows its disk, and leaves opt-in compliance alerts off by default."
   }
 }
 
@@ -623,7 +623,7 @@ run "managed_postgres_medium" {
       "app_hostname" : "app.hot.internal",
       "api_hostname" : "api.hot.internal",
       "data" : { "postgres" : { "mode" : "managed" } },
-      "monitoring" : { "database_io_alert" : true },
+      "monitoring" : { "database_io_alert" : true, "pubsub_message_age_alert" : true },
       "storage" : { "build" : { "backend" : "local" }, "file" : { "backend" : "local" } }
     }
   }
@@ -643,6 +643,14 @@ run "managed_postgres_medium" {
       && strcontains(google_monitoring_alert_policy.database_io[0].conditions[1].condition_threshold[0].filter, "cloudsql.googleapis.com/database/disk/write_ops_count")
     && !contains(keys(local.host_config.monitoring), "database_io_alert"))
     error_message = "Enabling monitoring.database_io_alert alerts on Cloud SQL read and write IOPS without changing host metadata."
+  }
+  assert {
+    condition = (google_monitoring_alert_policy.pubsub_message_age[0].display_name == "hot-hot-example-command-queue-age"
+      && one(google_monitoring_alert_policy.pubsub_message_age[0].conditions).condition_threshold[0].threshold_value == 300
+      && strcontains(one(google_monitoring_alert_policy.pubsub_message_age[0].conditions).condition_threshold[0].filter, "pubsub.googleapis.com/subscription/oldest_unacked_message_age")
+      && strcontains(one(google_monitoring_alert_policy.pubsub_message_age[0].conditions).condition_threshold[0].filter, "subscription_id = \"hot-hot-example-agent\"")
+    && !contains(keys(local.host_config.monitoring), "pubsub_message_age_alert"))
+    error_message = "Enabling monitoring.pubsub_message_age_alert alerts on oldest unacked message age on the agent Pub/Sub subscription without changing host metadata."
   }
 }
 

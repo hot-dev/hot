@@ -365,8 +365,8 @@ run "endpoints_and_scaling" {
     error_message = "The singleton scheduler and every per-host signal alert."
   }
   assert {
-    condition     = length(google_monitoring_alert_policy.database_io) == 0
-    error_message = "The managed database disk I/O alert is off unless monitoring.database_io_alert is true."
+    condition     = length(google_monitoring_alert_policy.database_io) == 0 && length(google_monitoring_alert_policy.pubsub_message_age) == 0
+    error_message = "Optional compliance alerts stay off unless enabled in monitoring."
   }
   assert {
     condition     = alltrue([for tile in jsondecode(google_monitoring_dashboard.hot.dashboard_json).mosaicLayout.tiles : try(tile.xPos, 1) != 0 && try(tile.yPos, 1) != 0])
@@ -446,7 +446,7 @@ run "fixed_task_worker_count" {
       "app_hostname" : "app.hot.internal",
       "api_hostname" : "api.hot.internal",
       "data" : { "postgres" : { "mode" : "managed" }, "valkey" : { "mode" : "managed" } },
-      "monitoring" : { "database_io_alert" : true },
+      "monitoring" : { "database_io_alert" : true, "pubsub_message_age_alert" : true },
       "labels" : {
         "environment" : "production",
         "owner" : "platform",
@@ -511,6 +511,15 @@ run "fixed_task_worker_count" {
       && strcontains(google_monitoring_alert_policy.database_io[0].conditions[1].condition_threshold[0].filter, "cloudsql.googleapis.com/database/disk/write_ops_count")
     && alltrue([for config in values(local.host_config) : !contains(keys(config.monitoring), "database_io_alert")]))
     error_message = "Enabling monitoring.database_io_alert alerts on Cloud SQL read and write IOPS without changing host metadata."
+  }
+  assert {
+    condition = (google_monitoring_alert_policy.pubsub_message_age[0].display_name == "hot-hot-example-command-queue-age"
+      && one(google_monitoring_alert_policy.pubsub_message_age[0].conditions).condition_threshold[0].threshold_value == 300
+      && one(google_monitoring_alert_policy.pubsub_message_age[0].conditions).condition_threshold[0].aggregations[0].per_series_aligner == "ALIGN_MAX"
+      && strcontains(one(google_monitoring_alert_policy.pubsub_message_age[0].conditions).condition_threshold[0].filter, "pubsub.googleapis.com/subscription/oldest_unacked_message_age")
+      && strcontains(one(google_monitoring_alert_policy.pubsub_message_age[0].conditions).condition_threshold[0].filter, "subscription_id = \"hot-hot-example-agent\"")
+    && alltrue([for config in values(local.host_config) : !contains(keys(config.monitoring), "pubsub_message_age_alert")]))
+    error_message = "Enabling monitoring.pubsub_message_age_alert alerts on oldest unacked message age on the agent Pub/Sub subscription without changing host metadata."
   }
 }
 
