@@ -170,26 +170,39 @@ resource "aws_cloudwatch_metric_alarm" "database_connections" {
   lifecycle { ignore_changes = [actions_enabled] }
 }
 
-# Disk read and write IOPS on a managed database near gp3's baseline (3,000
-# IOPS below 400 GB, 12,000 IOPS from 400 GB).
+# Disk IOPS on a managed database near gp3's baseline (3,000 IOPS below 400 GB,
+# 12,000 IOPS from 400 GB). Reads and writes share that baseline, so one alarm
+# watches their sum. The baseline is worked out from data.postgres.storage_gb,
+# not from a disk RDS has grown since: see the alert table in infra/README.md.
 resource "aws_cloudwatch_metric_alarm" "database_io" {
-  for_each = local.managed_postgres && local.config.monitoring.database_io_alert ? {
-    read  = { metric = "ReadIOPS", verb = "read" }
-    write = { metric = "WriteIOPS", verb = "write" }
-  } : {}
-  alarm_name          = "hot-${local.config.name}-database-${each.key}-iops"
-  alarm_description   = "PostgreSQL disk ${each.value.verb} IOPS stayed over 80% of gp3's baseline for 15 minutes. Check slow queries and table scans, or raise data.postgres.storage_gb."
-  namespace           = "AWS/RDS"
-  metric_name         = each.value.metric
-  dimensions          = { DBInstanceIdentifier = aws_db_instance.postgres[0].identifier }
-  statistic           = "Average"
+  count               = local.managed_postgres && local.config.monitoring.database_io_alert ? 1 : 0
+  alarm_name          = "hot-${local.config.name}-database-io"
+  alarm_description   = "PostgreSQL disk read and write IOPS together stayed over 80% of gp3's baseline for 15 minutes. Check slow queries and table scans. The baseline is 3,000 IOPS below 400 GB and 12,000 IOPS from 400 GB of data.postgres.storage_gb: if RDS has grown the disk to 400 GB or more, set storage_gb to its size so this alarm follows it, or raise storage_gb to 400 or more for the higher baseline."
   comparison_operator = "GreaterThanThreshold"
   threshold           = floor(0.8 * (module.contract.managed_postgres.storage_gb >= 400 ? 12000 : 3000))
-  period              = 300
   evaluation_periods  = 3
   treat_missing_data  = "notBreaching"
-  alarm_actions       = [aws_sns_topic.alerts.arn]
-  ok_actions          = [aws_sns_topic.alerts.arn]
+  metric_query {
+    id          = "total"
+    expression  = "read + write"
+    label       = "Read and write IOPS"
+    return_data = true
+  }
+  dynamic "metric_query" {
+    for_each = { read = "ReadIOPS", write = "WriteIOPS" }
+    content {
+      id = metric_query.key
+      metric {
+        namespace   = "AWS/RDS"
+        metric_name = metric_query.value
+        dimensions  = { DBInstanceIdentifier = aws_db_instance.postgres[0].identifier }
+        period      = 300
+        stat        = "Average"
+      }
+    }
+  }
+  alarm_actions = [aws_sns_topic.alerts.arn]
+  ok_actions    = [aws_sns_topic.alerts.arn]
   lifecycle { ignore_changes = [actions_enabled] }
 }
 

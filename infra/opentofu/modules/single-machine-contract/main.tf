@@ -452,12 +452,18 @@ variable "installation" {
     error_message = "GCP labels require lowercase keys (1-63 chars starting with a-z) and values (0-63 chars of a-z, 0-9, _, -), and cannot override hot-installation, hot-role, or managed-by."
   }
   validation {
-    condition = var.installation.cloud != "aws" || alltrue([for k, v in var.installation.labels :
-      length(k) >= 1 && length(k) <= 128 && length(v) <= 256
+    # The labels become the AWS provider's default tags, so they reach every
+    # taggable resource, IAM roles among them. IAM is the strictest: letters,
+    # digits, spaces, and _ . : / = + - @ only, and keys that differ only in
+    # case are one key. A label EC2 would take can fail the apply partway there.
+    condition = var.installation.cloud != "aws" || (alltrue([for k, v in var.installation.labels :
+      length(k) <= 128 && length(v) <= 256
+      && can(regex("^[\\p{L}\\p{Z}\\p{N}_.:/=+@-]+$", k))
+      && can(regex("^[\\p{L}\\p{Z}\\p{N}_.:/=+@-]*$", v))
       && !startswith(lower(k), "aws:")
-      && !contains(["Name", "HotInstallation", "HotRole", "HotDataVolume", "ManagedBy"], k)
-    ])
-    error_message = "AWS labels (tags) require keys of 1-128 chars (not starting with aws:), values up to 256 chars, and cannot override Name, HotInstallation, HotRole, HotDataVolume, or ManagedBy."
+      && !contains(["name", "hotinstallation", "hotrole", "hotdatavolume", "managedby"], lower(k))
+    ]) && length(distinct([for k in keys(var.installation.labels) : lower(k)])) == length(var.installation.labels))
+    error_message = "AWS labels (tags) require keys of 1-128 chars and values up to 256 chars, of letters, digits, spaces, and _ . : / = + - @ only (the tags reach IAM, which takes nothing else). Keys must differ by more than case, must not start with aws:, and cannot be Name, HotInstallation, HotRole, HotDataVolume, or ManagedBy in any case."
   }
   validation {
     # The runtime bundle sets these itself or hard-codes what they would change,

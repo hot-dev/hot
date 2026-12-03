@@ -283,7 +283,9 @@ resource "google_monitoring_alert_policy" "database_connections" {
 }
 
 # Disk read and write IOPS on a managed database near the disk's baseline limit
-# (30 IOPS per GB on PD-SSD).
+# (30 IOPS per GB on PD-SSD). The limit is worked out from
+# data.postgres.storage_gb, not from a disk Cloud SQL has grown since
+# (postgres.tf ignores disk_size): see the alert table in infra/README.md.
 resource "google_monitoring_alert_policy" "database_io" {
   count                 = local.managed_postgres && local.config.monitoring.database_io_alert ? 1 : 0
   display_name          = "hot-${local.config.name}-database-io"
@@ -291,7 +293,7 @@ resource "google_monitoring_alert_policy" "database_io" {
   severity              = "WARNING"
   notification_channels = [for channel in google_monitoring_notification_channel.email : channel.id]
   documentation {
-    content   = "PostgreSQL disk read or write IOPS stayed over 80% of the disk's baseline PD-SSD limit (30 IOPS/GB) for 15 minutes. Check slow queries and table scans, or raise data.postgres.storage_gb for more IOPS."
+    content   = "PostgreSQL disk read or write IOPS stayed over 80% of the PD-SSD baseline (30 IOPS/GB) for the configured disk size for 15 minutes. Check slow queries and table scans. The threshold follows data.postgres.storage_gb (or the size's default), not a disk Cloud SQL has grown since: if the disk is larger now, set storage_gb to its current size so this alert follows it. For more IOPS, grow the disk with `gcloud sql instances patch INSTANCE --storage-size=SIZE`, then set storage_gb to match."
     mime_type = "text/markdown"
   }
   conditions {
@@ -382,7 +384,7 @@ resource "google_monitoring_alert_policy" "database_disk" {
   severity              = "WARNING"
   notification_channels = [for channel in google_monitoring_notification_channel.email : channel.id]
   documentation {
-    content   = "PostgreSQL disk utilization stayed over 80% for 15 minutes. Check table bloat and retention, or raise data.postgres.storage_gb."
+    content   = "PostgreSQL disk utilization stayed over 80% for 15 minutes. Check table bloat and retention. Cloud SQL grows the disk by itself as it fills; to grow it ahead of demand, run `gcloud sql instances patch INSTANCE --storage-size=SIZE`. data.postgres.storage_gb sets only the starting size, so raising it changes no disk."
     mime_type = "text/markdown"
   }
   conditions {

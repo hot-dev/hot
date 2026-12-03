@@ -528,10 +528,10 @@ Hot's own email, and both firing and resolving are sent.
 | `new-dead-letters` | Jobs were dead-lettered since the last measurement | Read the worker's `logs` for the failing jobs' errors. |
 | `memory-pressure` | A host over 90% memory for 15 minutes | Read `diagnostics` and the host journal for OOM kills; move to a larger size. |
 | `database-connections` | Managed PostgreSQL over 80% of the size's planned connections (400, 800, or 1,600) for 15 minutes | Look for connection leaks in the services' `logs`; lower the scaling maximums or choose a larger size. |
-| `database-io` (`database-read-iops` and `database-write-iops` on AWS) | Managed PostgreSQL disk read or write IOPS over 80% of the disk's baseline (30 IOPS/GB on GCP PD-SSD; 3,000 IOPS below 400 GB or 12,000 IOPS from 400 GB on AWS gp3) for 15 minutes (only with `monitoring.database_io_alert = true`) | Check slow queries and table scans; raise `data.postgres.storage_gb` for more IOPS. |
+| `database-io` | Managed PostgreSQL disk IOPS over 80% of the disk's baseline for 15 minutes (only with `monitoring.database_io_alert = true`). On GCP, read or write IOPS against 30 IOPS/GB (PD-SSD); on AWS, read and write IOPS together against gp3's 3,000 IOPS below 400 GB or 12,000 IOPS from 400 GB. The baseline is worked out from `data.postgres.storage_gb` (or the size's default), not from a disk the provider has grown since | Check slow queries and table scans. If the disk has grown past the configured size, the real limit is higher than the alert's: set `storage_gb` to the disk's current size so the alert follows it. For more IOPS, on GCP grow the disk with `gcloud sql instances patch INSTANCE --storage-size=SIZE` and set `storage_gb` to match; on AWS raise `storage_gb` to 400 or more. |
 | `database-cpu` | Managed PostgreSQL CPU utilization over 80% for 15 minutes (only with `monitoring.database_cpu_alert = true`) | Check slow queries and active load; choose a larger database tier. |
 | `database-memory` | Managed PostgreSQL memory utilization over 90% on GCP, or freeable memory below 10% of the size's planned memory on AWS, for 15 minutes (only with `monitoring.database_memory_alert = true`) | Check active queries, `work_mem`, and connection counts; choose a larger database tier. |
-| `database-disk` | Managed PostgreSQL disk utilization over 80% on GCP, or free storage space below 20% of allocated storage on AWS, for 15 minutes (only with `monitoring.database_disk_alert = true`) | Check table bloat and retention; raise `data.postgres.storage_gb`. |
+| `database-disk` | Managed PostgreSQL disk utilization over 80% on GCP, or free storage space below 20% of allocated storage on AWS, for 15 minutes (only with `monitoring.database_disk_alert = true`) | Check table bloat and retention. On AWS raise `data.postgres.storage_gb`. On GCP `storage_gb` sets only the starting size and Cloud SQL grows the disk as it fills: to grow it ahead of demand, run `gcloud sql instances patch INSTANCE --storage-size=SIZE`. |
 | `command-queue-age` | Oldest unacknowledged agent command message on the GCP Pub/Sub subscription (`hot-NAME-agent`) over 5 minutes for 5 minutes (only with `monitoring.pubsub_message_age_alert = true`) | Check that the host agent is running and able to pull from Pub/Sub. |
 | `synthetic-failed` | The synthetic event's run has not succeeded for 10 minutes (only with `monitoring.synthetic_event`) | Something fails end to end. Check `services-unhealthy`, `dependencies-unreachable`, and the queue alerts, then the API's and worker's `logs` for the synthetic event. |
 | `alert-test` | The `test-alert` command was sent | Nothing is wrong: it checks the path to your inbox, and resolves by itself within about 15 minutes. |
@@ -2696,8 +2696,9 @@ Hot is down from `drain-and-stop` until the deploy reports `deployed`.
   again ([Drift](#state-drift-and-teardown)); Cloud SQL applies a new tier
   during the apply, which restarts it. Cloud SQL's disk is the exception: on GCP
   `storage_gb` and the size set only its starting size, and Cloud SQL grows it as it
-  fills. Raising either later changes nothing, and neither does a smaller `storage_gb`,
-  with no warning in the plan. To grow it ahead of demand, run
+  fills. Raising either later changes nothing on the disk, and neither does a smaller
+  `storage_gb`, with no warning in the plan; `storage_gb` still sets the `database-io`
+  alert's threshold ([alerts](#backups-logs-and-alerts)). To grow it ahead of demand, run
   `gcloud sql instances patch INSTANCE --storage-size=SIZE`.
 - **A smaller size is refused.** EBS cannot shrink, so the AWS apply fails;
   on GCP a smaller disk would be a new disk, which `prevent_destroy`
@@ -2744,7 +2745,9 @@ the scheduler at one instance while satisfying policies that require an active
 autoscaler on every MIG. Optional top-level `labels` (default `{}`) merges
 user-defined GCP resource labels (or AWS resource tags) onto compute VMs/templates
 and managed data resources without overriding Hot's own labels (`hot-installation`,
-`hot-role`, `managed-by`) or changing host boot metadata. On AWS,
+`hot-role`, `managed-by`) or changing host boot metadata. AWS tags reach every
+taggable resource, IAM roles among them, so keys and values take only letters,
+digits, spaces, and `_ . : / = + - @`, and keys must differ by more than case. On AWS,
 hosts protected by an autoscaled group leave through the rolling refresh or idle
 retirement, not through scale-in. A smaller size works for the hosts if the
 maximums fit its budget, but RDS storage that follows the size cannot shrink.

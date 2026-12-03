@@ -520,12 +520,12 @@ run "database_io_alert_is_opt_in" {
     }
   }
   assert {
-    condition = (aws_cloudwatch_metric_alarm.database_io["read"].metric_name == "ReadIOPS"
-      && aws_cloudwatch_metric_alarm.database_io["write"].metric_name == "WriteIOPS"
-      && aws_cloudwatch_metric_alarm.database_io["read"].threshold == 2400
-      && aws_cloudwatch_metric_alarm.database_io["write"].threshold == 2400
+    condition = (aws_cloudwatch_metric_alarm.database_io[0].alarm_name == "hot-hot-example-database-io"
+      && aws_cloudwatch_metric_alarm.database_io[0].threshold == 2400
+      && one([for q in aws_cloudwatch_metric_alarm.database_io[0].metric_query : q.expression if q.id == "total"]) == "read + write"
+      && toset([for q in aws_cloudwatch_metric_alarm.database_io[0].metric_query : q.metric[0].metric_name if q.id != "total"]) == toset(["ReadIOPS", "WriteIOPS"])
     && !contains(keys(local.host_config.monitoring), "database_io_alert"))
-    error_message = "Enabling monitoring.database_io_alert creates ReadIOPS and WriteIOPS alarms without changing host metadata."
+    error_message = "Enabling monitoring.database_io_alert creates one alarm on ReadIOPS plus WriteIOPS, which share gp3's baseline, without changing host metadata."
   }
   assert {
     condition = (aws_cloudwatch_metric_alarm.database_cpu[0].metric_name == "CPUUtilization"
