@@ -255,6 +255,36 @@ Use explicit `(params) { body }` when:
 - The parameter is unused (side-effect only)
 - Clarity is more important than brevity
 
+## Functions Inside Functions
+
+A function declared inside a function body belongs to that body, as a local
+variable does. It is visible from its declaration to the end of the function,
+in nested blocks, branches and lambdas too, and nowhere else. Two functions can
+each declare a helper of the same name, and a helper can share its name with a
+namespace function without replacing it:
+
+```hot
+sq fn (x: Int): Int { mul(x, x) }
+
+f fn (): Int {
+  sq fn (x: Int): Int { add(x, 1000) }   // only f sees this sq
+  sq(1)
+}
+
+f()     // 1001
+sq(3)   // 9
+```
+
+A local function can call one declared after it, so local functions can be
+mutually recursive, as long as that name means nothing outside the function. They take several signatures, typed overloads and variadic
+parameters, as namespace functions do. A local function is also a value:
+returning it, or passing it to `map`, works, and its calls reach the same
+signatures. Only its name stays inside the function.
+
+A function declared in a block at the top of a namespace, outside any
+function, is a namespace function, as a variable declared there is a
+namespace variable.
+
 ## Lazy Arguments
 
 Ordinary function arguments are evaluated before the function body runs.
@@ -389,6 +419,7 @@ sum-acc fn cond (xs: Vec, acc: Int): Int {
 - Parameters and local bindings shadow functions with the same name
 - A namespace's own or imported function shadows a core function of the same name
 - Overload by arity or type
+- A function declared inside a function is visible only in that function
 - Use lambdas `(x) { body }` for inline functions, or `%` for concise single-param lambdas
 - Mark parameters `lazy` to defer evaluation of their arguments
 - Tail-recursive functions are automatically optimized (TCO)

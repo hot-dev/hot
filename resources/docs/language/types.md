@@ -342,6 +342,15 @@ A constructor called with more arguments than any of its definitions takes fails
 
 A record field or enum payload of such a type builds through the constructor that takes the value's type, as `Temp(value)` would. With `temp: Temp`, `Reading({temp: "21.5"})` runs `Temp("21.5")`. That is how a `::hot::time/PlainDate` field takes `"2026-01-02"`, and a string that doesn't parse makes the record an `Err`. A value that no constructor takes by its type is an `Err`.
 
+### Types Inside Functions
+
+A type declared inside a function body is local to that function, as a local
+function is (see [Functions Inside Functions](/docs/language/functions#functions-inside-functions)).
+It is a type of its own: a namespace type of the same name is a different type,
+and code outside the function can't name it. Its values can still leave the
+function. They print with the name Hot gives the type, such as `::app/Point@f`
+for `Point` declared in `f`.
+
 ### Empty Types (Markers)
 
 Types with no fields work as markers or tags:
