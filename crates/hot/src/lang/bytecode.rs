@@ -517,7 +517,8 @@ pub enum Instruction {
         implementation_function_name: ConstantId,
     },
 
-    /// Register a local type constructor in the current scope
+    /// No longer emitted: a type declared in a body has a name of its own
+    /// (see `compiler::local_names`). Older bytecode's are skipped.
     RegisterLocalType {
         type_name: ConstantId,
         constructor_function_name: ConstantId,
@@ -789,6 +790,14 @@ pub struct LambdaInfo {
     /// argument as it is, an Err included; any other parameter consumes it.
     #[serde(default)]
     pub result_params: Vec<bool>,
+    /// For a function declared in a body that has more than one signature,
+    /// a variadic one, or a body that calls itself in tail position: the
+    /// name its signatures are registered under.
+    /// A call of the lambda goes to the signature a call of a function of
+    /// that name would (see `Vm::execute_lambda_args`); the other fields
+    /// describe its first signature. `None` for any other lambda.
+    #[serde(default)]
+    pub overloads: Option<String>,
 }
 
 impl LambdaInfo {
@@ -826,6 +835,29 @@ impl FrameLink {
     };
 }
 
+impl BytecodeProgram {
+    /// The bodies a call of `lambda` may run: its instructions and, for a
+    /// lambda with overloads, those of each of its signatures.
+    pub fn lambda_bodies<'a>(
+        &'a self,
+        lambda: &'a LambdaInfo,
+    ) -> impl Iterator<Item = &'a [Instruction]> + 'a {
+        let overloads = lambda.overloads.as_deref();
+        let signatures = if overloads.is_some() {
+            self.functions.len()
+        } else {
+            0
+        };
+        std::iter::once(lambda.instructions.as_slice()).chain(
+            self.functions
+                .iter()
+                .take(signatures)
+                .filter(move |function| Some(function.name.as_str()) == overloads)
+                .map(|function| function.instructions.as_slice()),
+        )
+    }
+}
+
 impl PartialEq for LambdaInfo {
     fn eq(&self, other: &Self) -> bool {
         self.parameters == other.parameters
@@ -834,6 +866,7 @@ impl PartialEq for LambdaInfo {
             && self.capture_vars == other.capture_vars
             && self.defining_namespace == other.defining_namespace
             && self.result_params == other.result_params
+            && self.overloads == other.overloads
         // Skip closure_env comparison for now
     }
 }
@@ -847,6 +880,7 @@ impl std::hash::Hash for LambdaInfo {
         self.register_count.hash(state);
         self.capture_vars.hash(state);
         self.result_params.hash(state);
+        self.overloads.hash(state);
         // Skip closure_env for hashing
     }
 }
@@ -865,6 +899,7 @@ impl Ord for LambdaInfo {
             .then_with(|| self.register_count.cmp(&other.register_count))
             .then_with(|| self.capture_vars.cmp(&other.capture_vars))
             .then_with(|| self.result_params.cmp(&other.result_params))
+            .then_with(|| self.overloads.cmp(&other.overloads))
         // Skip closure_env for ordering
     }
 }

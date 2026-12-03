@@ -457,6 +457,271 @@ fn format_missing_arms(enum_name: &str, missing: &[String], literal_values: bool
         .join(", ")
 }
 
+impl CompilerError {
+    /// Apply `f` to each text this error shows.
+    pub(crate) fn for_each_text(&mut self, mut f: impl FnMut(&mut String)) {
+        let f = &mut f;
+        match self {
+            Self::UnresolvedVariable {
+                var_name,
+                namespace,
+                message,
+                ..
+            } => {
+                f(var_name);
+                f(namespace);
+                f(message);
+            }
+            Self::UnresolvedFunction {
+                func_name,
+                namespace,
+                message,
+                ..
+            } => {
+                f(func_name);
+                f(namespace);
+                f(message);
+            }
+            Self::UnresolvedType {
+                type_name,
+                namespace,
+                message,
+                ..
+            } => {
+                f(type_name);
+                f(namespace);
+                f(message);
+            }
+            Self::TypeMismatch {
+                expected,
+                actual,
+                message,
+                var_name,
+                ..
+            } => {
+                f(expected);
+                f(actual);
+                f(message);
+                var_name.iter_mut().for_each(&mut *f);
+            }
+            Self::ArityMismatch {
+                func_name, message, ..
+            } => {
+                f(func_name);
+                f(message);
+            }
+            Self::InvalidFunctionCall {
+                func_name, message, ..
+            } => {
+                f(func_name);
+                f(message);
+            }
+            Self::CallLibError {
+                func_name, message, ..
+            } => {
+                f(func_name);
+                f(message);
+            }
+            Self::InvalidTypeAnnotation {
+                annotation, reason, ..
+            } => {
+                f(annotation);
+                f(reason);
+            }
+            Self::CircularTypeReference {
+                type_name,
+                cycle_path,
+                ..
+            } => {
+                f(type_name);
+                cycle_path.iter_mut().for_each(&mut *f);
+            }
+            Self::TypeInferenceDidNotConverge { variables, .. } => {
+                variables.iter_mut().for_each(&mut *f);
+            }
+            Self::InvalidGenericArity { type_name, .. } => {
+                f(type_name);
+            }
+            Self::InvalidUnionType { reason, types, .. } => {
+                f(reason);
+                types.iter_mut().for_each(&mut *f);
+            }
+            Self::InvalidImplementation {
+                source_type,
+                target_type,
+                reason,
+                ..
+            } => {
+                f(source_type);
+                f(target_type);
+                f(reason);
+            }
+            Self::MissingTypeImplementation {
+                source_type,
+                target_type,
+                ..
+            } => {
+                f(source_type);
+                f(target_type);
+            }
+            Self::AmbiguousTypeImplementation {
+                source_type,
+                target_type,
+                candidates,
+                ..
+            } => {
+                f(source_type);
+                f(target_type);
+                candidates.iter_mut().for_each(&mut *f);
+            }
+            Self::InvalidLazyUsage { context, .. } => {
+                f(context);
+            }
+            Self::InvalidVariadicUsage { context, .. } => {
+                f(context);
+            }
+            Self::InvalidFlowType {
+                flow_type,
+                actual_type,
+                expected_types,
+                ..
+            } => {
+                f(flow_type);
+                f(actual_type);
+                expected_types.iter_mut().for_each(&mut *f);
+            }
+            Self::IncompatibleFlowBranches { branch_types, .. } => {
+                branch_types.iter_mut().for_each(&mut *f);
+            }
+            Self::InvalidScheduledFunction {
+                func_name, message, ..
+            } => {
+                f(func_name);
+                f(message);
+            }
+            Self::InvalidSchedule {
+                func_name,
+                schedule,
+                message,
+                ..
+            } => {
+                f(func_name);
+                f(schedule);
+                f(message);
+            }
+            Self::InvalidRunTimeout {
+                func_name, message, ..
+            } => {
+                f(func_name);
+                f(message);
+            }
+            Self::InvalidEventHandler {
+                func_name,
+                event_type,
+                message,
+                ..
+            } => {
+                f(func_name);
+                f(event_type);
+                f(message);
+            }
+            Self::InvalidFunctionSyntax {
+                context,
+                func_name,
+                message,
+                ..
+            } => {
+                f(context);
+                f(func_name);
+                f(message);
+            }
+            Self::OpenEnumMatchMissingDefault { enum_name, .. } => {
+                f(enum_name);
+            }
+            Self::NonExhaustiveMatch {
+                enum_name,
+                missing_variants,
+                ..
+            } => {
+                f(enum_name);
+                missing_variants.iter_mut().for_each(&mut *f);
+            }
+            Self::OpenLiteralUnionMismatch {
+                type_name, message, ..
+            } => {
+                f(type_name);
+                f(message);
+            }
+            Self::NestedTypeImplementation {
+                source_type,
+                target_type,
+                ..
+            } => {
+                f(source_type);
+                f(target_type);
+            }
+            Self::DeprecatedUsage { name, note, .. } => {
+                f(name);
+                note.iter_mut().for_each(&mut *f);
+            }
+            Self::UnknownField {
+                type_name,
+                field_name,
+                ..
+            } => {
+                f(type_name);
+                f(field_name);
+            }
+            Self::MissingContext {
+                key, required_by, ..
+            } => {
+                f(key);
+                f(required_by);
+            }
+            Self::Constraint { message, help, .. } => {
+                f(message);
+                help.iter_mut().for_each(&mut *f);
+            }
+            Self::NestedPlaceholder {
+                function,
+                parameter,
+                inner_function,
+                ..
+            } => {
+                f(function);
+                parameter.iter_mut().for_each(&mut *f);
+                inner_function.iter_mut().for_each(&mut *f);
+            }
+            Self::NamedArgument {
+                callee, message, ..
+            } => {
+                f(callee);
+                f(message);
+            }
+            Self::AnnotationMismatch {
+                name,
+                annotation,
+                inferred,
+                ..
+            } => {
+                f(name);
+                f(annotation);
+                f(inferred);
+            }
+            Self::DuplicateCoreName {
+                name,
+                shadowed,
+                winner,
+                ..
+            } => {
+                f(name);
+                f(shadowed);
+                f(winner);
+            }
+        }
+    }
+}
+
 impl fmt::Display for CompilerError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {

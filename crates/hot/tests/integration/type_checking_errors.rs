@@ -4900,10 +4900,11 @@ mod type_checker_review_static_a {
         assert!(unresolved_types(&errors).is_empty(), "Got: {errors:?}");
     }
 
-    /// S-B4: a type declared in a function body is hoisted to its
-    /// namespace, as the VM hoists it, so a sibling function can build it.
+    /// S-B4: a type declared in a function body is that function's alone,
+    /// as at run time: a sibling function can't name it, and the error
+    /// names it as written.
     #[test]
-    fn s_b4_fn_local_type_is_hoisted() {
+    fn s_b4_fn_local_type_stays_in_its_function() {
         let source = r#"
             ::demo::n ns
             f fn (): Int {
@@ -4911,11 +4912,15 @@ mod type_checker_review_static_a {
               p Local({x: 1})
               p.x
             }
-            mk fn (): Local { Local({x: 2}) }
+            mk fn (): Any { Local({x: 2}) }
             r mk()
         "#;
         let errors = compile_and_get_type_errors(source);
-        assert!(errors.is_empty(), "Got: {errors:?}");
+        let text = format!("{errors:?}");
+        assert!(
+            !errors.is_empty() && text.contains("'Local'") && !text.contains('@'),
+            "Got: {errors:?}"
+        );
     }
 
     /// S-B1/S-B2: two namespaces declaring `User` are two types. A
@@ -6496,15 +6501,16 @@ plain fn (s: Str): Code { Code({code: need-int(s)}) }
         assert!(!shown[0].contains("<record>"), "{shown:?}");
     }
 
-    // R-B7: a local type named as a constrained namespace type is checked
-    // against that type's constraint, so it is reported.
+    // R-B7: a local type named as a constrained namespace type is a type of
+    // its own, so that type's constraint doesn't apply to it and nothing is
+    // reported.
     #[test]
     fn test_local_type_shadowing_constrained_type() {
         let errors = compile_and_get_type_errors(
             "::test ns\nPos type Int where gt(%, 0)\nmain fn () {\n  Pos type { name: Str }\n  Pos({name: \"a\"})\n}\n",
         );
         assert!(
-            errors.iter().any(|e| e.code() == "unsupported-constraint"),
+            !errors.iter().any(|e| e.code() == "unsupported-constraint"),
             "{errors:?}"
         );
         let errors = compile_and_get_type_errors(
@@ -7020,6 +7026,97 @@ y2 takes-int(two)
             codes(&errors),
             vec!["type-mismatch", "type-mismatch"],
             "{errors:?}"
+        );
+    }
+}
+
+/// Functions and types declared in a function body are that body's alone
+/// in the checker, as at run time.
+mod block_local_scope {
+    use super::*;
+
+    fn check(source: &str) -> (Vec<CompilerError>, Vec<CompilerError>) {
+        compile_files(&[("test.hot", source)])
+    }
+
+    fn codes(errors: &[CompilerError]) -> Vec<&'static str> {
+        errors.iter().map(CompilerError::code).collect()
+    }
+
+    /// A type a body declares doesn't reach the namespace: `Meters(5)` at
+    /// the top is the namespace's `Meters`, and `g` takes the namespace's
+    /// `Pt` alone.
+    #[test]
+    fn a_local_type_leaves_the_namespace_type_alone() {
+        let (errors, _) = check(
+            "::test ns
+Meters type Int
+Pt type { x: Int }
+f fn (): Any {
+  Meters type { m: Int }
+  Pt type { y: Str }
+  [Meters({m: 1}), Pt({y: \"q\"})]
+}
+g fn (p: Pt): Int { p.x }
+r [f(), Meters(5), g(Pt({x: 3}))]
+",
+        );
+        assert!(errors.is_empty(), "{errors:?}");
+    }
+
+    /// A function a body declares doesn't reach another function, even
+    /// from a block of the body, and its name in an error is as written.
+    #[test]
+    fn a_local_function_stays_in_its_function() {
+        let (errors, _) = check(
+            "::test ns
+f fn (): Any {
+  r {
+    one fn (s: Str): Str { s }
+    one(\"a\")
+  }
+  one(\"b\")
+}
+g fn (): Any { one(\"c\") }
+",
+        );
+        assert_eq!(codes(&errors), vec!["unresolved-variable"], "{errors:?}");
+        let text = format!("{errors:?}");
+        assert!(text.contains("'one'") && !text.contains('@'), "{text}");
+    }
+
+    /// A local function can call one its body declares after it.
+    #[test]
+    fn a_local_function_reaches_a_later_one() {
+        let (errors, _) = check(
+            "::test ns
+f fn (): Bool {
+  ev fn (n: Int): Bool { if(eq(n, 0), true, od(sub(n, 1))) }
+  od fn (n: Int): Bool { if(eq(n, 0), false, ev(sub(n, 1))) }
+  ev(4)
+}
+",
+        );
+        assert!(errors.is_empty(), "{errors:?}");
+    }
+
+    /// An error about a local type names the type, and the function it
+    /// is declared in, as written.
+    #[test]
+    fn errors_name_a_local_type_as_written() {
+        let (errors, _) = check(
+            "::test ns
+f fn (): Any {
+  Pos type Int where gt(%, 0)
+  Pos(1)
+}
+",
+        );
+        assert_eq!(codes(&errors), vec!["unsupported-constraint"], "{errors:?}");
+        let text = format!("{errors:?}");
+        assert!(
+            text.contains("`Pos`") && text.contains("`f`") && !text.contains('@'),
+            "{text}"
         );
     }
 }

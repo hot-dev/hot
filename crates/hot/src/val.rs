@@ -6798,6 +6798,7 @@ mod tests {
             structural_hash_cache: Default::default(),
             defining_frame: None,
             result_params: Vec::new(),
+            overloads: None,
         };
 
         let boxed = Val::Box(Box::new(lambda));
@@ -6840,6 +6841,7 @@ mod tests {
             structural_hash_cache: Default::default(),
             defining_frame: None,
             result_params: Vec::new(),
+            overloads: None,
         };
 
         let boxed = Val::Box(Box::new(lambda));
@@ -6899,6 +6901,7 @@ mod tests {
             structural_hash_cache: Default::default(),
             defining_frame: None,
             result_params: Vec::new(),
+            overloads: None,
         }))
     }
 

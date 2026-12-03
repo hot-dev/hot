@@ -1977,7 +1977,9 @@ fn thunk_calls_function(
     thunk: &crate::lang::bytecode::LambdaInfo,
     scope: CallScope<'_>,
 ) -> bool {
-    body_calls_function(program, function_id, &thunk.instructions, scope)
+    program
+        .lambda_bodies(thunk)
+        .any(|body| body_calls_function(program, function_id, body, scope))
 }
 
 /// Whether `instructions`, or a thunk nested in them, call `function_id`.
@@ -2022,7 +2024,7 @@ fn body_calls_function(
                             .as_any()
                             .downcast_ref::<crate::lang::bytecode::LambdaInfo>()
                     {
-                        bodies.push(&lambda.instructions);
+                        bodies.extend(program.lambda_bodies(lambda));
                     }
                 }
                 _ => {}
@@ -2072,7 +2074,7 @@ fn calls_read_caller_locals(
                             .as_any()
                             .downcast_ref::<crate::lang::bytecode::LambdaInfo>()
                     {
-                        bodies.push(&lambda.instructions);
+                        bodies.extend(program.lambda_bodies(lambda));
                     }
                 }
                 Instruction::CallUserFunction {
@@ -2126,6 +2128,11 @@ fn lambda_reads_definer_frame(
     while let Some((body, mut bound)) = bodies.pop() {
         seen += 1;
         if seen > 64 {
+            return Ok(true);
+        }
+        // A lambda with overloads reads its definer's frames through its
+        // closure's frame.
+        if body.overloads.is_some() {
             return Ok(true);
         }
         bound.extend(body.parameters.iter().map(String::as_str));
@@ -2237,7 +2244,7 @@ fn shadowed_native_call(
                             .as_any()
                             .downcast_ref::<crate::lang::bytecode::LambdaInfo>()
                     {
-                        bodies.push(&lambda.instructions);
+                        bodies.extend(program.lambda_bodies(lambda));
                     }
                 }
                 _ => {}
@@ -6838,6 +6845,7 @@ fn prescan_return_kind(
                         if let Some(lambda) = b
                             .as_any()
                             .downcast_ref::<crate::lang::bytecode::LambdaInfo>()
+                            && lambda.overloads.is_none()
                         {
                             prescan_thunks.insert(*dest, lambda.clone());
                         }
@@ -8732,7 +8740,11 @@ impl<'a> EmitCtx<'a> {
                             .downcast_ref::<crate::lang::bytecode::LambdaInfo>()
                             .unwrap()
                             .clone();
-                        self.thunk_registry.insert(*dest, lambda_info.clone());
+                        // A lambda with overloads is never inlined: its
+                        // instructions are only its first signature.
+                        if lambda_info.overloads.is_none() {
+                            self.thunk_registry.insert(*dest, lambda_info.clone());
+                        }
                         let base_lambda = builder
                             .ins()
                             .iconst(types::I64, baked_owned_val(Val::Box(b.clone())));
@@ -10497,7 +10509,11 @@ fn build_supported_body(
                 &ctx.helper_refs,
                 acc_var,
                 flow.result_modifier,
-                || constant_string(program, *var_name).map(str::to_string),
+                || {
+                    constant_string(program, *var_name).map(|name| {
+                        crate::lang::compiler::local_names::written_name(name).to_string()
+                    })
+                },
                 value_owned,
             )?;
         }
@@ -14234,6 +14250,7 @@ mod tests {
             structural_hash_cache: Default::default(),
             defining_frame: None,
             result_params: Vec::new(),
+            overloads: None,
         };
 
         let conf = val!({"jit": {"mode": "enabled", "threshold": 1}});
@@ -14283,6 +14300,7 @@ mod tests {
             structural_hash_cache: Default::default(),
             defining_frame: None,
             result_params: Vec::new(),
+            overloads: None,
         };
 
         let conf = val!({"jit": {"mode": "enabled", "threshold": 1}});
@@ -14347,6 +14365,7 @@ mod tests {
             structural_hash_cache: Default::default(),
             defining_frame: None,
             result_params: Vec::new(),
+            overloads: None,
         };
 
         let conf = val!({"jit": {"mode": "enabled", "threshold": 1}});
@@ -14379,6 +14398,7 @@ mod tests {
             structural_hash_cache: Default::default(),
             defining_frame: None,
             result_params: Vec::new(),
+            overloads: None,
         };
 
         let conf = val!({"jit": {"mode": "enabled", "threshold": 1}});
@@ -15960,6 +15980,7 @@ mod tests {
             structural_hash_cache: Default::default(),
             defining_frame: None,
             result_params: Vec::new(),
+            overloads: None,
         }));
 
         let make_vm = |conf| {
@@ -17255,6 +17276,7 @@ mod tests {
             structural_hash_cache: Default::default(),
             defining_frame: None,
             result_params: Vec::new(),
+            overloads: None,
         };
 
         // Thunk for "else" branch: { b }
@@ -17276,6 +17298,7 @@ mod tests {
             structural_hash_cache: Default::default(),
             defining_frame: None,
             result_params: Vec::new(),
+            overloads: None,
         };
 
         let then_const = program.constants.len() as u32;
@@ -17417,6 +17440,7 @@ mod tests {
             structural_hash_cache: Default::default(),
             defining_frame: None,
             result_params: Vec::new(),
+            overloads: None,
         };
 
         // "else" thunk: { add(fib(sub(n, 1)), fib(sub(n, 2))) }
@@ -17477,6 +17501,7 @@ mod tests {
             structural_hash_cache: Default::default(),
             defining_frame: None,
             result_params: Vec::new(),
+            overloads: None,
         };
 
         let then_const = program.constants.len() as u32;
@@ -17614,6 +17639,7 @@ mod tests {
             structural_hash_cache: Default::default(),
             defining_frame: None,
             result_params: Vec::new(),
+            overloads: None,
         };
         let else_thunk = LambdaInfo {
             parameters: vec![],
@@ -17633,6 +17659,7 @@ mod tests {
             structural_hash_cache: Default::default(),
             defining_frame: None,
             result_params: Vec::new(),
+            overloads: None,
         };
         let then_const = program.constants.len() as u32;
         program
@@ -17740,6 +17767,7 @@ mod tests {
             structural_hash_cache: Default::default(),
             defining_frame: None,
             result_params: Vec::new(),
+            overloads: None,
         };
         let lazy_const = program.constants.len() as u32;
         program
@@ -17834,6 +17862,7 @@ mod tests {
             structural_hash_cache: Default::default(),
             defining_frame: None,
             result_params: Vec::new(),
+            overloads: None,
         };
         let thunk_const = program.constants.len() as u32;
         program
@@ -17903,6 +17932,7 @@ mod tests {
             structural_hash_cache: Default::default(),
             defining_frame: None,
             result_params: Vec::new(),
+            overloads: None,
         };
         let thunk_const = program.constants.len() as u32;
         program

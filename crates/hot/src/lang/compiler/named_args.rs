@@ -29,6 +29,7 @@ use crate::lang::ast::{
 };
 use crate::lang::compiler::Compiler;
 use crate::lang::compiler::core_registry::CoreVariableRegistry;
+use crate::lang::compiler::local_names;
 use crate::val::Val;
 use crate::val::ValIndexMap;
 use ahash::AHashMap;
@@ -72,7 +73,7 @@ pub(super) struct RecordTypes {
 }
 
 impl RecordTypes {
-    pub(super) fn build(program: &Program) -> Self {
+    pub(super) fn build(program: &Program, locals: bool) -> Self {
         let mut types = RecordTypes {
             declared: AHashMap::new(),
             core: AHashMap::new(),
@@ -94,6 +95,13 @@ impl RecordTypes {
                 .collect();
             for (var, value) in &namespace.scope.vars {
                 let name = var.sym.name();
+                if locals {
+                    local_names::for_each_local(value, &mut |name, value| {
+                        if let Value::TypeDef(def) = value {
+                            types.declare(&ns, name, def);
+                        }
+                    });
+                }
                 match value {
                     Value::TypeDef(def) => {
                         // The last core declaration of a name wins, as in the
@@ -102,14 +110,7 @@ impl RecordTypes {
                         if CoreVariableRegistry::has_core_metadata(var) {
                             types.core.insert(name.to_string(), ns.clone());
                         }
-                        match types.declared.get_mut(&(ns.clone(), name.to_string())) {
-                            Some(declared) => merge_declaration(declared, def),
-                            None => {
-                                types
-                                    .declared
-                                    .insert((ns.clone(), name.to_string()), def.clone());
-                            }
-                        }
+                        types.declare(&ns, name, def);
                     }
                     Value::Ref(Ref::Ns(ns_ref)) => {
                         if let Some(target) = &ns_ref.function_name {
@@ -144,6 +145,17 @@ impl RecordTypes {
             }
         }
         types
+    }
+
+    /// Add a declaration of the type `name` in namespace `ns`.
+    fn declare(&mut self, ns: &str, name: &str, def: &TypeDef) {
+        match self.declared.get_mut(&(ns.to_string(), name.to_string())) {
+            Some(declared) => merge_declaration(declared, def),
+            None => {
+                self.declared
+                    .insert((ns.to_string(), name.to_string()), def.clone());
+            }
+        }
     }
 
     /// Make the types and namespace aliases a block declares visible while

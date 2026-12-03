@@ -881,12 +881,8 @@ impl Compiler {
     /// Qualified name of a declared type, or `None` when it isn't one. A
     /// namespace alias wins over a namespace of the same name, as it does
     /// for every other name, and a var import (`P ::lib/Pos`) names its
-    /// target. A type declared in the function body being compiled is none
-    /// of these: it shadows any type of its name.
+    /// target.
     pub(super) fn resolve_constraint_type(&self, name: &str) -> Option<String> {
-        if self.local_type_names.iter().any(|local| local == name) {
-            return None;
-        }
         let dealiased = self.dealias_type_name(name);
         if let Some(dealiased) = &dealiased
             && self.constraint_type_defs.contains_key(dealiased)
@@ -1020,14 +1016,13 @@ impl Compiler {
     }
 
     /// Run `f` with the namespace that declares `qualified` current, its
-    /// aliases in effect and no body's local types in scope.
+    /// aliases in effect.
     pub(super) fn in_declaring_namespace<R>(
         &mut self,
         qualified: &str,
         f: impl FnOnce(&mut Self) -> R,
     ) -> R {
         let namespace = namespace_of(qualified);
-        let saved_local_types = std::mem::take(&mut self.local_type_names);
         let switched = (namespace != self.current_namespace).then(|| {
             let aliases = self
                 .constraint_ns_aliases
@@ -1044,7 +1039,6 @@ impl Compiler {
             self.current_namespace = namespace;
             self.current_aliases = aliases;
         }
-        self.local_type_names = saved_local_types;
         result
     }
 

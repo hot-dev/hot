@@ -1482,6 +1482,7 @@ mod tests {
             structural_hash_cache: Default::default(),
             defining_frame: None,
             result_params: Vec::new(),
+            overloads: None,
         };
         let constants = vec![
             Constant::StringRef("acc".into()),
@@ -1510,6 +1511,7 @@ mod tests {
             structural_hash_cache: Default::default(),
             defining_frame: None,
             result_params: Vec::new(),
+            overloads: None,
         };
         let constants = vec![
             Constant::Val(Val::from("xs")),

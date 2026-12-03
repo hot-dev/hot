@@ -592,8 +592,6 @@ pub(crate) type NameMap<K, V> = IndexMap<K, V, std::hash::BuildHasherDefault<aha
 pub struct LexicalScope {
     /// Variables in this scope (ordered by insertion)
     variables: NameMap<String, Val>,
-    /// Local type constructors in this scope: type_name -> constructor_function_name
-    local_types: NameMap<String, String>,
     /// Local type implementations in this scope: (source_type, target_type) -> implementation_function_name
     local_implementations: NameMap<(String, String), String>,
     /// The frame of a call to a top-level function. A name lookup that
@@ -731,7 +729,6 @@ impl LexicalScope {
     pub fn root_namespace() -> Self {
         Self {
             variables: NameMap::default(),
-            local_types: NameMap::default(),
             local_implementations: NameMap::default(),
             is_boundary: false,
             frame_id: 0,
@@ -743,7 +740,6 @@ impl LexicalScope {
     pub fn new(scope_type: ScopeType, _parent_depth: Option<usize>) -> Self {
         Self {
             variables: NameMap::default(),
-            local_types: NameMap::default(),
             local_implementations: NameMap::default(),
             is_boundary: false,
             frame_id: NEXT_FRAME_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
@@ -768,11 +764,6 @@ impl LexicalScope {
     }
 
     /// Add a local type constructor to this scope
-    pub fn add_local_type(&mut self, type_name: String, constructor_function_name: String) {
-        self.local_types
-            .insert(type_name, constructor_function_name);
-    }
-
     /// Add a local type implementation to this scope
     pub fn add_local_implementation(
         &mut self,
@@ -782,11 +773,6 @@ impl LexicalScope {
     ) {
         self.local_implementations
             .insert((source_type, target_type), implementation_function_name);
-    }
-
-    /// Get a local type constructor from this scope
-    pub fn get_local_type(&self, type_name: &str) -> Option<&String> {
-        self.local_types.get(type_name)
     }
 
     /// Get a local type implementation from this scope
@@ -1987,43 +1973,6 @@ impl VirtualMachine {
     /// Store a variable in the current namespace (for parallel execution setup)
     pub fn store_variable_public(&mut self, var_name: &str, value: Val) -> Result<(), VmError> {
         self.store_variable(var_name, value)
-    }
-
-    /// Resolve a type constructor using scope chain (local scope first, then global)
-    pub fn resolve_type_constructor(&self, type_name: &str) -> Option<String> {
-        // First, search in local scopes (from innermost to outermost)
-        for scope in self.scope_stack.iter().rev() {
-            if let Some(constructor_name) = scope.get_local_type(type_name) {
-                tracing::trace!(
-                    "VM: Found local type constructor for '{}': {}",
-                    type_name,
-                    constructor_name
-                );
-                return Some(constructor_name.clone());
-            }
-        }
-
-        // If not found in local scopes, check global function mapping for namespace-level types
-        // Try various forms of the type name
-        let potential_names = vec![
-            format!("{}/{}", self.current_namespace, type_name),
-            format!("::hot::type/{}", type_name),
-            type_name.to_string(),
-        ];
-
-        for name in potential_names {
-            if self.function_mapping.contains_key(&name) {
-                tracing::trace!(
-                    "VM: Found global type constructor for '{}': {}",
-                    type_name,
-                    name
-                );
-                return Some(name);
-            }
-        }
-
-        tracing::trace!("VM: No type constructor found for '{}'", type_name);
-        None
     }
 
     /// Get the type name of a value for type dispatch
@@ -4773,28 +4722,9 @@ impl VirtualMachine {
                 self.instruction_pointer += 1;
             }
 
-            Instruction::RegisterLocalType {
-                type_name,
-                constructor_function_name,
-            } => {
-                let type_name = *type_name;
-                let constructor_function_name = *constructor_function_name;
-                // Register a type constructor in the current lexical scope
-                let type_name_str = self.get_string_constant(type_name)?;
-                let constructor_fn_str = self.get_string_constant(constructor_function_name)?;
-                if let Some(current_scope) = self.scope_stack.last_mut() {
-                    tracing::trace!(
-                        "VM: Registering local type constructor: {} (function: {})",
-                        type_name_str,
-                        constructor_fn_str
-                    );
-                    current_scope.add_local_type(
-                        (*type_name_str).to_owned(),
-                        (*constructor_fn_str).to_owned(),
-                    );
-                } else {
-                    tracing::warn!("VM: No current scope for RegisterLocalType");
-                }
+            // Older bytecode registered a type declared in a body with its
+            // scope; such a type now has a name of its own.
+            Instruction::RegisterLocalType { .. } => {
                 self.instruction_pointer += 1;
             }
 
@@ -6815,8 +6745,11 @@ impl VirtualMachine {
                         // Create a map from variable references
                         let mut result_map = ValIndexMap::default();
 
+                        // A function or type declared in the flow by the name
+                        // it is written with (`dbl`, not `dbl@f`).
                         for (var_name, var_value) in &flow_context.flow_variable_refs {
-                            result_map.insert(Val::from(var_name.clone()), var_value.clone());
+                            let key = crate::lang::compiler::local_names::written_name(var_name);
+                            result_map.insert(Val::from(key), var_value.clone());
                         }
 
                         tracing::trace!("VM: Serial/Parallel flow |map -> {:?}", result_map);
@@ -7151,6 +7084,11 @@ impl VirtualMachine {
                 };
                 Some(format!("an Err passed to {param} of {name}; {DECLARE}"))
             }
+            CallTarget::Lambda(lambda) if lambda.overloads.is_some() => {
+                let name = lambda.overloads.clone().unwrap_or_default();
+                let function = crate::lang::runtime::function_ref::function_ref(name);
+                self.consumed_arg_context(CallTarget::Value(&function), index)
+            }
             CallTarget::Lambda(lambda) => {
                 let param = param_name(&lambda.parameters, false);
                 Some(format!("an Err passed to {param} of a lambda; {DECLARE}"))
@@ -7265,9 +7203,15 @@ impl VirtualMachine {
             CallTarget::Function(function_id) => (0..args.len())
                 .map(|index| self.program.keeps_param(function_id, index))
                 .collect(),
-            CallTarget::Lambda(lambda) => (0..args.len())
-                .map(|index| lambda.keeps_param(index))
-                .collect(),
+            CallTarget::Lambda(lambda) => match &lambda.overloads {
+                Some(name) => {
+                    let function = crate::lang::runtime::function_ref::function_ref(name.clone());
+                    self.kept_args(CallTarget::Value(&function), args)
+                }
+                None => (0..args.len())
+                    .map(|index| lambda.keeps_param(index))
+                    .collect(),
+            },
             CallTarget::Native(name) => vec![Self::is_result_aware_native(name); args.len()],
             CallTarget::Value(value) => {
                 let mut value = value;
@@ -8021,9 +7965,11 @@ impl VirtualMachine {
             );
         }
 
+        // A function or type declared in a body by the name it is written
+        // with (`g`, not `g@f#2`).
         Err(VmError::runtime(format!(
             "Variable '{}' not found (unified lookup)",
-            var_name
+            crate::lang::compiler::local_names::written_name(var_name)
         )))
     }
 
@@ -9317,11 +9263,12 @@ impl VirtualMachine {
     }
 
     fn build_overload_set(&mut self, function_id: FunctionId) -> Option<OverloadSet> {
-        // A local function shadows any top-level one of its name: it never
-        // shares a set with them, and they never dispatch to it.
-        if self.program.local_functions.contains(&function_id) {
-            return None;
-        }
+        // A function declared in a block at the top of a namespace keeps the
+        // qualified name it is written with, and shadows a top-level one of
+        // that name: it never shares a set with them, and they never
+        // dispatch to it. (One declared in a function body has a name of its
+        // own.)
+        let local = self.program.local_functions.contains(&function_id);
         let info = self.program.functions.get(function_id as usize)?;
         let variadic = info.is_variadic;
         let arity = info.arity as usize;
@@ -9370,7 +9317,7 @@ impl VirtualMachine {
             .collect();
         let mut candidates = Vec::new();
         for (id, param_types) in declared {
-            if self.program.local_functions.contains(&id) {
+            if self.program.local_functions.contains(&id) != local {
                 continue;
             }
             let Some(overload) = self.program.functions.get(id as usize) else {
@@ -9754,7 +9701,7 @@ impl VirtualMachine {
                 let given: Vec<&str> = names.iter().map(|name| short_type_name(name)).collect();
                 Err(VmError::runtime(format!(
                     "No overload of `{}` with {} parameter(s) accepts ({})",
-                    short_type_name(name),
+                    crate::lang::compiler::local_names::written_name(short_type_name(name)),
                     set.arity,
                     given.join(", ")
                 )))
@@ -10966,6 +10913,40 @@ impl VirtualMachine {
 
     /// Run a lambda on arguments its caller lends or gives up; a given
     /// argument is bound to its parameter by moving it.
+    /// Run a lambda whose function has more than one signature, a variadic
+    /// one, or a body that calls itself in tail position
+    /// (`LambdaInfo::overloads`). The call goes to the
+    /// signature a call of a function of that name reaches, chosen and
+    /// checked as for any function. The signatures read their captures, and
+    /// the frames the lambda was created in, through a frame holding its
+    /// closure, as each lambda's own frame does.
+    fn execute_overloaded_lambda(
+        &mut self,
+        lambda: &crate::lang::bytecode::LambdaInfo,
+        name: &str,
+        args: CallArgs<'_>,
+    ) -> VmResult<Val> {
+        let mut scope = LexicalScope::new(ScopeType::Function, Some(self.scope_stack.len()));
+        scope.link = lambda.defining_frame;
+        for (var_name, value) in &lambda.closure_env {
+            // A placeholder the creation couldn't fill is looked up through
+            // the link instead.
+            if !matches!(value, Val::Null) {
+                scope.variables.insert(var_name.clone(), value.clone());
+            }
+        }
+        let args = match args {
+            CallArgs::Lent(args) => args.to_vec(),
+            CallArgs::Given(args) => args,
+        };
+        let depth = self.scope_stack.len();
+        self.scope_stack.push(scope);
+        let function = crate::lang::runtime::function_ref::function_ref(name.to_string());
+        let result = self.call_function_val_owned(function, args);
+        self.scope_stack.truncate(depth);
+        result
+    }
+
     pub(crate) fn execute_lambda_args(
         &mut self,
         lambda_val: &Val,
@@ -11004,6 +10985,10 @@ impl VirtualMachine {
                 )));
             }
         };
+
+        if let Some(name) = &lambda_info_ref.overloads {
+            return self.execute_overloaded_lambda(lambda_info_ref, name, args);
+        }
 
         tracing::trace!(
             "VM: Executing lambda with {} parameters, {} args, {} captured vars, is_lazy_param: {}",
@@ -11716,7 +11701,8 @@ impl VirtualMachine {
         let Some(lambda_info) = lambda_info else {
             return Ok(Err(args));
         };
-        if lambda_info.is_lazy_param {
+        // A lambda with overloads runs the signature its call reaches.
+        if lambda_info.is_lazy_param || lambda_info.overloads.is_some() {
             return Ok(Err(args));
         }
 

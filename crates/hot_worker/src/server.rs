@@ -5194,6 +5194,11 @@ fn bytecode_has_function(
     cache_key: &str,
     function_name: &str,
 ) -> CacheCheckResult {
+    // A function declared in a body is its body's alone: no call by name
+    // from outside reaches it.
+    if hot::lang::compiler::local_names::is_local_name(function_name) {
+        return CacheCheckResult::NotFound;
+    }
     // Check in-memory cache first via `try_load` without probing disk `stat()`.
     match cache.try_load(cache_key) {
         Ok(Some(cached)) => {

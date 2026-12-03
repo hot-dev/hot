@@ -2194,7 +2194,7 @@ fn a_local_function_shadowing_a_top_level_one_takes_no_proofs() {
         .iter()
         .enumerate()
         .find(|(id, f)| {
-            f.name == "::test/foo" && program.local_functions.contains(&(*id as FunctionId))
+            f.name == "::test/foo@outer" && program.local_functions.contains(&(*id as FunctionId))
         })
         .map(|(_, f)| f)
         .expect("the local foo is compiled");

@@ -24,6 +24,7 @@ mod constraint_specs;
 pub mod core_registry;
 pub mod ctx_checker;
 pub mod dependency_graph;
+pub mod local_names;
 mod named_args;
 mod namespace_order;
 pub mod placeholder_lowering;
@@ -263,9 +264,9 @@ pub struct Compiler {
     /// Var imports of types (`P ::lib/Pos`): `namespace/name` to the target's
     /// qualified name, with its namespace alias resolved.
     constraint_var_imports: AHashMap<String, String>,
-    /// Types declared in the function bodies being compiled, which shadow
-    /// any type of their name.
-    local_type_names: Vec<String>,
+    /// The names given to functions and types declared in bodies (see
+    /// `local_names`).
+    local_declarations: Vec<String>,
     /// Set when `type_is_constrained` met a type it was still checking.
     constraint_cycle_seen: bool,
     /// Parameters of the function body being compiled that stay proven, with
@@ -441,7 +442,7 @@ impl Compiler {
             non_canonical_predicates: AHashSet::new(),
             constraint_ns_aliases: AHashMap::new(),
             constraint_var_imports: AHashMap::new(),
-            local_type_names: Vec::new(),
+            local_declarations: Vec::new(),
             constraint_cycle_seen: false,
             proven_params: AHashMap::new(),
             param_annotations: AHashMap::new(),
@@ -1137,6 +1138,37 @@ impl Compiler {
     /// that exercise the bytecode emitter against synthetic AST fragments
     /// which cannot satisfy resolution.
     pub fn compile_program(&mut self, program: &mut Program) -> CompilerResult<()> {
+        let result = self.check_and_compile_program(program);
+        self.show_written_names(result)
+    }
+
+    /// Give each function and type declared in a body a name of its own.
+    fn rename_local_declarations(&mut self, program: &mut Program) {
+        let core_variables = &self.core_variables;
+        self.local_declarations =
+            local_names::rename(program, &|name| core_variables.contains(name));
+    }
+
+    /// Show local declarations by the names they are written with in what a
+    /// compilation reports.
+    fn show_written_names(&mut self, result: CompilerResult<()>) -> CompilerResult<()> {
+        if self.local_declarations.is_empty() {
+            return result;
+        }
+        let names = &self.local_declarations;
+        let show = |error: &mut crate::lang::errors::CompilerError| {
+            error.for_each_text(|text| local_names::display(text, names));
+        };
+        self.diagnostics.errors.iter_mut().for_each(show);
+        self.diagnostics.warnings.iter_mut().for_each(show);
+        result.map_err(|mut errors| {
+            errors.errors.iter_mut().for_each(show);
+            errors.warnings.iter_mut().for_each(show);
+            errors
+        })
+    }
+
+    fn check_and_compile_program(&mut self, program: &mut Program) -> CompilerResult<()> {
         tracing::debug!("Compiler: Starting compilation with validation");
 
         // Phase 0: Core variable extraction
@@ -1146,6 +1178,13 @@ impl Compiler {
             self.extract_core_variables(program)?;
         }
 
+        // Functions and types declared in a body get names of their own, so
+        // that every later phase tells them from a namespace's.
+        {
+            let _phase = crate::lang::phase_timing::phase("  local-names");
+            self.rename_local_declarations(program);
+        }
+
         // Phase 0.5: Lower `%` placeholders into lambdas at the nearest
         // enclosing `Fn`-typed parameter slot (using project-wide signatures).
         // This must run before resolution so the resolver sees real lambdas
@@ -1153,7 +1192,10 @@ impl Compiler {
         tracing::debug!("Compiler: Phase 0.5 - Placeholder lowering");
         {
             let _phase = crate::lang::phase_timing::phase("  placeholder-lowering");
-            crate::lang::compiler::placeholder_lowering::lower_program(program)?;
+            crate::lang::compiler::placeholder_lowering::lower_program(
+                program,
+                !self.local_declarations.is_empty(),
+            )?;
         }
 
         // `where` constraints: purity, Bool results, lazy parameters, and
@@ -1246,6 +1288,15 @@ impl Compiler {
         validation_program: &mut Program,
         extension_program: &Program,
     ) -> CompilerResult<()> {
+        let result = self.check_and_compile_extension(validation_program, extension_program);
+        self.show_written_names(result)
+    }
+
+    fn check_and_compile_extension(
+        &mut self,
+        validation_program: &mut Program,
+        extension_program: &Program,
+    ) -> CompilerResult<()> {
         tracing::debug!("Compiler: Starting seeded extension compilation");
 
         // Shadow merges append for execution ordering, but the validation AST
@@ -1261,7 +1312,11 @@ impl Compiler {
         // the merged AST before resolution.
         self.extract_core_variables(validation_program)?;
 
-        crate::lang::compiler::placeholder_lowering::lower_program(validation_program)?;
+        self.rename_local_declarations(validation_program);
+        crate::lang::compiler::placeholder_lowering::lower_program(
+            validation_program,
+            !self.local_declarations.is_empty(),
+        )?;
         let constraint_warnings = self.check_constraints(validation_program)?;
 
         let mut resolver =
@@ -1342,8 +1397,17 @@ impl Compiler {
             for (var, _) in &namespace.scope.vars {
                 let qualified_name = format!("{}/{}", ns_path, var.sym.name());
                 let arity_prefix = format!("{}/", qualified_name);
-                self.function_mapping
-                    .retain(|name, _| name != &qualified_name && !name.starts_with(&arity_prefix));
+                let ns_prefix = format!("{}/", ns_path);
+                // Its local functions and types go with it.
+                let local = |name: &str| {
+                    name.strip_prefix(&ns_prefix).is_some_and(|rest| {
+                        let name = rest.split('/').next().unwrap_or(rest);
+                        local_names::is_declared_in(name, var.sym.name())
+                    })
+                };
+                self.function_mapping.retain(|name, _| {
+                    name != &qualified_name && !name.starts_with(&arity_prefix) && !local(name)
+                });
                 self.lazy_params_registry
                     .retain(|name, _| name != &qualified_name && !name.starts_with(&arity_prefix));
                 self.known_functions
@@ -1638,8 +1702,12 @@ impl Compiler {
     pub fn compile_program_unchecked(&mut self, program: &mut Program) -> Result<(), String> {
         let start_time = Instant::now();
 
-        crate::lang::compiler::placeholder_lowering::lower_program(program)
-            .map_err(|e| format!("Placeholder lowering failed: {:?}", e))?;
+        self.rename_local_declarations(program);
+        crate::lang::compiler::placeholder_lowering::lower_program(
+            program,
+            !self.local_declarations.is_empty(),
+        )
+        .map_err(|e| format!("Placeholder lowering failed: {:?}", e))?;
 
         // Extract lazy parameter info and known functions before bytecode compilation
         self.extract_lazy_params(program);
@@ -1675,8 +1743,9 @@ impl Compiler {
     /// Compile additional Hot code (like test invocation) into the existing program
     pub fn compile_additional_code(&mut self, code: &str) -> Result<(), String> {
         // Parse the additional code
-        let additional_program = crate::lang::parser::parse_hot(code)
+        let mut additional_program = crate::lang::parser::parse_hot(code)
             .map_err(|e| format!("Parser error in additional code: {}", e))?;
+        self.rename_local_declarations(&mut additional_program);
 
         // Compile the additional program into the existing bytecode
         let mut max_entry_register = self.program.entry_register_count;
@@ -2113,27 +2182,8 @@ impl Compiler {
                     // Reserve a slot in program.functions with a placeholder FunctionInfo.
                     // This ensures the ID is stable even if sibling body compilation
                     // adds nested functions (lambdas) that consume intermediate IDs.
-                    let placeholder_info = FunctionInfo {
-                        name: function_name.to_string(),
-                        namespace: self.current_namespace.clone(),
-                        arity: fn_def.args.args.len() as u8,
-                        is_variadic: fn_def.args.variadic,
-                        param_names: fn_def
-                            .args
-                            .args
-                            .iter()
-                            .map(|a| a.var.sym.name().to_string())
-                            .collect(),
-                        param_types: self.declared_param_types(&fn_def.args),
-                        return_type: 0,
-                        lazy_params: vec![false; fn_def.args.args.len()],
-                        flow_type: None,
-                        instructions: Vec::new(),
-                        register_count: 10,
-                        moves: Vec::new(),
-                        source: source.clone(),
-                    };
-                    let reserved_id = self.program.add_function(placeholder_info);
+                    let reserved_id =
+                        self.reserve_function_slot(&function_name, fn_def, source.clone());
 
                     if owns_arity_key {
                         self.function_mapping.insert(arity_key.clone(), reserved_id);
@@ -2833,7 +2883,6 @@ impl Compiler {
         self.current_function_params = param_names;
         // Local functions defined in this body stay local to it.
         let saved_local_functions = self.local_function_names.len();
-        let saved_local_types = self.local_type_names.len();
         let saved_local_names = self.local_names.len();
         let local_params = self.non_lazy_param_names(actual_function_id);
         self.local_names.extend(local_params);
@@ -2862,7 +2911,6 @@ impl Compiler {
         // Restore previous function parameters
         self.current_function_params = saved_params;
         self.local_function_names.truncate(saved_local_functions);
-        self.local_type_names.truncate(saved_local_types);
         self.enclosing_bindings.truncate(saved_bindings);
         self.local_names.truncate(saved_local_names);
 
@@ -2990,7 +3038,6 @@ impl Compiler {
         self.current_function_params = param_names;
         // Local functions defined in this body stay local to it.
         let saved_local_functions = self.local_function_names.len();
-        let saved_local_types = self.local_type_names.len();
         let saved_local_names = self.local_names.len();
         let local_params = self.non_lazy_param_names(reserved_id);
         self.local_names.extend(local_params);
@@ -3019,7 +3066,6 @@ impl Compiler {
         // Restore previous function parameters
         self.current_function_params = saved_params;
         self.local_function_names.truncate(saved_local_functions);
-        self.local_type_names.truncate(saved_local_types);
         self.enclosing_bindings.truncate(saved_bindings);
         self.local_names.truncate(saved_local_names);
 
@@ -3511,6 +3557,21 @@ impl Compiler {
                 });
                 Ok(reg)
             }
+            Value::Fn(function_defs)
+                if function_defs.len() > 1
+                    || function_defs.first().is_some_and(|def| def.args.variadic) =>
+            {
+                // A function value with more than one signature, or a
+                // variadic one: its signatures are registered under a name
+                // no source name can be, as a local function's are.
+                let function_name = format!(
+                    "{}/<lambda>@{}",
+                    self.current_namespace,
+                    self.program.functions.len()
+                );
+                let ids = self.compile_local_signatures(&function_name, function_defs)?;
+                self.load_overloaded_lambda(&function_name, function_defs, ids[0])
+            }
             Value::Fn(function_defs) => {
                 // Compile anonymous function into a LambdaInfo and return it boxed
                 if let Some(first_fn_def) = function_defs.first() {
@@ -3560,6 +3621,7 @@ impl Compiler {
                         structural_hash_cache: Default::default(),
                         defining_frame: None,
                         result_params: result_param_flags(&first_fn_def.args).unwrap_or_default(),
+                        overloads: None,
                     };
 
                     // Add boxed LambdaInfo as a constant and load it
@@ -4648,10 +4710,11 @@ impl Compiler {
                     }
                 }
 
-                // A function defined in another function's body is registered
-                // under its name, but only code inside that body can call it.
-                // Elsewhere the name is a local value, such as a parameter
-                // holding that function's closure: call the value.
+                // A function defined in a block at the top of a namespace is
+                // registered under its name, but only code inside that block
+                // calls it by id. Elsewhere the name is a value, the one the
+                // block stored: call the value. (One defined in a function
+                // body has a name of its own, see `local_names`.)
                 let call_local_value = function_id
                     .is_some_and(|id| self.program.local_functions.contains(&id))
                     && !self
@@ -5099,6 +5162,7 @@ impl Compiler {
                 structural_hash_cache: Default::default(),
                 defining_frame: None,
                 result_params: Vec::new(),
+                overloads: None,
             };
 
             // Store lambda as constant and load it
@@ -5231,8 +5295,9 @@ impl Compiler {
                                 .or_else(|| self.function_mapping.get(function_name))
                         })
                         .copied()
-                        // A function defined in another function's body is
-                        // callable by id only from inside that body.
+                        // A function defined in a block at the top of a
+                        // namespace is callable by id only from inside that
+                        // block (see `call_local_value`).
                         .filter(|id| {
                             !self.program.local_functions.contains(id)
                                 || self
@@ -5390,7 +5455,6 @@ impl Compiler {
         // The enclosing body's proofs don't reach into a lambda.
         let saved_proven = std::mem::take(&mut self.proven_params);
         let saved_bindings = self.enclosing_bindings.len();
-        let saved_local_types = self.local_type_names.len();
         let saved_lambda_body = std::mem::replace(&mut self.lambda_body, true);
         self.next_register = 0;
         self.enclosing_bindings.extend(parameters.iter().cloned());
@@ -5438,7 +5502,6 @@ impl Compiler {
         self.proven_params = saved_proven;
         self.enclosing_bindings.truncate(saved_bindings);
         self.local_names.truncate(saved_local_names_len);
-        self.local_type_names.truncate(saved_local_types);
         self.lambda_body = saved_lambda_body;
         let lambda_instructions = lambda_instructions?;
 
@@ -5493,6 +5556,7 @@ impl Compiler {
             structural_hash_cache: Default::default(),
             defining_frame: None,
             result_params: result_param_flags(&lambda.args).unwrap_or_default(),
+            overloads: None,
         };
 
         // Create a boxed LambdaInfo value
@@ -5545,7 +5609,6 @@ impl Compiler {
         // it declares is local, as in a lambda.
         let in_body = self.in_function_body();
         let saved_lambda_body = std::mem::replace(&mut self.lambda_body, in_body);
-        let saved_local_types = self.local_type_names.len();
         let saved_function_name = self.current_function_name.take();
         let saved_function_id = self.current_function_id.take();
         let saved_tail_position = self.in_tail_position;
@@ -5581,7 +5644,6 @@ impl Compiler {
         self.emitting_function_body = saved_emitting_function_body;
         self.proven_params = saved_proven;
         self.enclosing_bindings.truncate(saved_bindings);
-        self.local_type_names.truncate(saved_local_types);
         self.lambda_body = saved_lambda_body;
         let thunk_instructions = thunk_instructions?;
 
@@ -5635,6 +5697,7 @@ impl Compiler {
             structural_hash_cache: Default::default(),
             defining_frame: None,
             result_params: Vec::new(),
+            overloads: None,
         };
 
         // Create a boxed LambdaInfo value
@@ -5848,6 +5911,143 @@ impl Compiler {
 
     /// Compile a named function definition inside a flow (local function)
     /// This registers the function properly for TCO support
+    /// Reserve a slot in `program.functions` for a function to compile.
+    fn reserve_function_slot(
+        &mut self,
+        function_name: &str,
+        fn_def: &FnDef,
+        source: Option<crate::lang::bytecode::SourceLocation>,
+    ) -> FunctionId {
+        let placeholder_info = FunctionInfo {
+            name: function_name.to_string(),
+            namespace: self.current_namespace.clone(),
+            arity: fn_def.args.args.len() as u8,
+            is_variadic: fn_def.args.variadic,
+            param_names: fn_def
+                .args
+                .args
+                .iter()
+                .map(|a| a.var.sym.name().to_string())
+                .collect(),
+            param_types: self.declared_param_types(&fn_def.args),
+            return_type: 0,
+            lazy_params: vec![false; fn_def.args.args.len()],
+            flow_type: None,
+            instructions: Vec::new(),
+            register_count: 10,
+            moves: Vec::new(),
+            source,
+        };
+        self.program.add_function(placeholder_info)
+    }
+
+    /// Compile the signatures of a function declared in a body that has
+    /// more than one, or a variadic one, as a top-level function's are:
+    /// each registered under its arity and its signature before any body
+    /// is compiled. Returns their IDs in declaration order.
+    fn compile_local_signatures(
+        &mut self,
+        function_name: &str,
+        function_defs: &[FnDef],
+    ) -> Result<Vec<FunctionId>, String> {
+        // An untyped overload owns its arity's key (see the top-level case).
+        let untyped_arities: Vec<usize> = function_defs
+            .iter()
+            .filter(|fn_def| {
+                self.create_function_signature(function_name, fn_def)
+                    == format!("{}/{}", function_name, fn_def.args.args.len())
+            })
+            .map(|fn_def| fn_def.args.args.len())
+            .collect();
+        let mut ids = Vec::with_capacity(function_defs.len());
+        for fn_def in function_defs {
+            let arity = fn_def.args.args.len();
+            let arity_key = format!("{}/{}", function_name, arity);
+            let signature = self.create_function_signature(function_name, fn_def);
+            let owns_arity_key = signature == arity_key || !untyped_arities.contains(&arity);
+            let reserved_id = self.reserve_function_slot(function_name, fn_def, None);
+            if owns_arity_key {
+                self.function_mapping.insert(arity_key, reserved_id);
+            }
+            self.function_mapping.insert(signature, reserved_id);
+            self.program.local_functions.insert(reserved_id);
+            ids.push(reserved_id);
+        }
+        for (fn_def, &reserved_id) in function_defs.iter().zip(&ids) {
+            self.compiling_local_functions.insert(reserved_id);
+            let compiled = self.compile_function_definition_with_reserved_id(
+                function_name,
+                fn_def,
+                None,
+                reserved_id,
+            );
+            self.compiling_local_functions.remove(&reserved_id);
+            compiled?;
+        }
+        Ok(ids)
+    }
+
+    /// Load the closure of a function declared in a body that a lambda's
+    /// executor can't run as it is (see `LambdaInfo::overloads`): a call of
+    /// it goes to the signature a call of `function_name` would.
+    fn load_overloaded_lambda(
+        &mut self,
+        function_name: &str,
+        function_defs: &[FnDef],
+        first_id: FunctionId,
+    ) -> Result<RegisterId, String> {
+        let mut capture_vars: Vec<String> = Vec::new();
+        for fn_def in function_defs {
+            let parameters: Vec<String> = fn_def
+                .args
+                .args
+                .iter()
+                .map(|arg| arg.var.sym.name().to_string())
+                .collect();
+            for name in self.analyze_free_variables(&fn_def.body, &parameters) {
+                if !capture_vars.contains(&name) {
+                    capture_vars.push(name);
+                }
+            }
+        }
+        let func_info = self
+            .program
+            .functions
+            .get(first_id as usize)
+            .cloned()
+            .ok_or_else(|| "Missing compiled function info".to_string())?;
+        let closure_env = capture_vars
+            .iter()
+            .map(|name| (name.clone(), Val::Null))
+            .collect();
+        let lambda_info = crate::lang::bytecode::LambdaInfo {
+            parameters: func_info.param_names,
+            instructions: func_info.instructions,
+            register_count: func_info.register_count,
+            moves: func_info.moves,
+            capture_vars,
+            closure_env,
+            defining_namespace: func_info.namespace,
+            is_lazy_param: false,
+            structural_hash_cache: Default::default(),
+            defining_frame: None,
+            result_params: function_defs
+                .first()
+                .and_then(|fn_def| result_param_flags(&fn_def.args))
+                .unwrap_or_default(),
+            overloads: Some(function_name.to_string()),
+        };
+        let reg = self.allocate_register();
+        let constant_id = self
+            .program
+            .add_constant(Constant::Val(Val::Box(Box::new(lambda_info))));
+        self.emit_instruction(Instruction::LoadConst {
+            dest: reg,
+            constant: constant_id,
+        });
+        Ok(reg)
+    }
+
     fn compile_named_function_in_flow(
         &mut self,
         var_name: &str,
@@ -5856,6 +6056,13 @@ impl Compiler {
         if let Some(first_fn_def) = function_defs.first() {
             // Create the qualified function name
             let function_name = format!("{}/{}", self.current_namespace, var_name);
+            if function_defs.len() > 1 || first_fn_def.args.variadic {
+                // References to it by name load its closure (see
+                // `local_function_names`).
+                self.local_function_names.push(var_name.to_string());
+                let ids = self.compile_local_signatures(&function_name, function_defs)?;
+                return self.load_overloaded_lambda(&function_name, function_defs, ids[0]);
+            }
             let arity = first_fn_def.args.args.len();
             let arity_key = format!("{}/{}", function_name, arity);
             let signature = self.create_function_signature(&function_name, first_fn_def);
@@ -5904,6 +6111,21 @@ impl Compiler {
             }
             self.program.local_functions.insert(function_id);
 
+            // A body that calls itself in tail position runs as a function
+            // does, which its TailCall needs, also through its value.
+            let calls_itself_last = self
+                .program
+                .functions
+                .get(function_id as usize)
+                .is_some_and(|info| {
+                    info.instructions
+                        .iter()
+                        .any(|instruction| matches!(instruction, Instruction::TailCall { .. }))
+                });
+            if calls_itself_last {
+                return self.load_overloaded_lambda(&function_name, function_defs, function_id);
+            }
+
             // Extract compiled function instructions to build a LambdaInfo-like value
             let func_info = self
                 .program
@@ -5930,6 +6152,7 @@ impl Compiler {
                 structural_hash_cache: Default::default(),
                 defining_frame: None,
                 result_params: result_param_flags(&first_fn_def.args).unwrap_or_default(),
+                overloads: None,
             };
 
             // Add boxed LambdaInfo as a constant and load it
@@ -6296,29 +6519,6 @@ impl Compiler {
             );
         }
 
-        // Check if we're in function scope and emit RegisterLocalType instruction
-        // Use current_function_name instead of params - a zero-arg function is still a function scope!
-        let is_function_scope = self.in_function_body();
-        if is_function_scope {
-            tracing::trace!(
-                "Compiler: Registering function-scoped type constructor: {} (function: {})",
-                type_name,
-                constructor_name
-            );
-
-            // Constraint lookups of its name no longer reach a type declared
-            // at the top of the namespace.
-            self.local_type_names.push(type_name.to_string());
-
-            // Emit instruction to register the type constructor in the VM's current scope
-            let type_name_id = self.program.add_string_ref(type_name.to_string());
-            let constructor_name_id = self.program.add_string_ref(constructor_name.clone());
-            self.emit_instruction(crate::lang::bytecode::Instruction::RegisterLocalType {
-                type_name: type_name_id,
-                constructor_function_name: constructor_name_id,
-            });
-        }
-
         // Return a register containing the function reference
         let reg = self.allocate_register();
         let fn_name_id = self.program.add_string_ref(constructor_name);
@@ -6338,15 +6538,9 @@ impl Compiler {
         self.current_function_name.is_some() || self.lambda_body
     }
 
-    /// Record a type's kind. A type declared in a function body has the
-    /// qualified name of one declared at the top of its namespace, which
-    /// keeps its own.
+    /// Record a type's kind.
     fn record_type_meta(&mut self, qualified: String, meta: crate::lang::bytecode::TypeMeta) {
-        if self.in_function_body() {
-            self.program.type_meta.entry(qualified).or_insert(meta);
-        } else {
-            self.program.type_meta.insert(qualified, meta);
-        }
+        self.program.type_meta.insert(qualified, meta);
     }
 
     /// Compile a variant union type (tagged union)

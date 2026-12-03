@@ -8,6 +8,7 @@ use crate::lang::ast::{
     AstNode, Flow, FnCall, MatchArm, Namespace, NamespaceAliases, Program, Ref, Source,
     TemplatePart, Value,
 };
+use crate::lang::compiler::local_names;
 use crate::lang::errors::{CompilerError, CompilerErrors, CompilerResult, ErrorLocation};
 use crate::lang::runtime::resolution::UnifiedResolver;
 use crate::val::Val;
@@ -130,6 +131,11 @@ impl ResolutionContext {
             return true;
         }
 
+        // Only a reference a local declaration is visible to has its name.
+        if local_names::is_local_name(var_name) {
+            return true;
+        }
+
         // Use unified resolver for consistent resolution logic. A type
         // name (`Event(...)`) resolves like any other name, as the VM
         // resolves it: a type declared in another namespace, such as
@@ -139,6 +145,9 @@ impl ResolutionContext {
 
     /// Check if a function can be resolved using unified resolution logic
     pub fn can_resolve_function(&self, func_name: &str) -> bool {
+        if local_names::is_local_name(func_name) {
+            return true;
+        }
         // Use unified resolver for consistent resolution logic
         // We don't have arity information at this point, so pass None
         self.unified_resolver.can_resolve_function(func_name, None)

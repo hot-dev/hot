@@ -1823,7 +1823,7 @@ all()"#;
                 "y",
                 true,
                 2,
-                [{"$type": "::t/Lbl", "$val": "a"}, {"$type": "::t/Lbl", "$val": "n5"}]
+                [{"$type": "::t/Lbl@labels", "$val": "a"}, {"$type": "::t/Lbl@labels", "$val": "n5"}]
             ]),
         );
     }
@@ -1876,9 +1876,165 @@ f()"#;
         assert_eq!(
             compile_and_run(source),
             Ok(val!([
-                {"$type": "::t/Pos", "$val": {"x": 1}},
-                {"$type": "::t/Dir.Left", "$val": 2}
+                {"$type": "::t/Pos@f", "$val": {"x": 1}},
+                {"$type": "::t/Dir@f.Left", "$val": 2}
             ]))
+        );
+    }
+
+    /// A function declared in a function body is visible in that body
+    /// alone: it never replaces a namespace function of its name, a core
+    /// function, or another body's function of its name, whatever runs
+    /// first. In its body it is visible after its block, before its
+    /// declaration (mutual recursion), in lambdas and nested local
+    /// functions, as a value, through pipes and spreads.
+    #[test]
+    fn local_functions_keep_to_their_functions() {
+        let source = r#"::t ns
+sq fn (x: Int): Int { mul(x, x) }
+f fn (): Int {
+    sq fn (x: Int): Int { add(x, 1000) }
+    sq(1)
+}
+g fn (): Int {
+    sq fn (x: Int): Int { add(x, 2000) }
+    sq(1)
+}
+h fn (): Any {
+    length fn (x: Any): Str { "mine" }
+    length("abc")
+}
+uses-length fn (): Int { length("abc") }
+k fn (n: Int): Any {
+    v serial {
+        ev fn (m: Int): Bool { if(eq(m, 0), true, od(sub(m, 1))) }
+        od fn (m: Int): Bool { if(eq(m, 0), false, ev(sub(m, 1))) }
+        1
+    }
+    go fn (m: Int): Int { if(eq(m, 0), n, go(sub(m, 1))) }
+    twice fn (x: Int): Int {
+        inc fn (y: Int): Int { add(y, n) }
+        inc(inc(x))
+    }
+    pick fn (c: Bool, lazy a: Any, lazy b: Any): Any { if(c, do(a), do(b)) }
+    [ev(4), od(4), map([1, 2], (x) { go(x) }), map([1, 2], sq), map([1, 2], go),
+     [1, 2] |> map(twice), go(...[3]), pick(true, go(2), fail("no")), v]
+}
+all fn (): Any {
+    [sq(3), f(), g(), sq(3), h(), uses-length(), k(5), sq(3)]
+}
+[all(), sq(4)]"#;
+        assert_same_in_every_mode(
+            source,
+            &val!([
+                [9, 1001, 2001, 9, "mine", 3,
+                 [true, false, [5, 5], [1, 4], [5, 5], [11, 12], 5, 5, 1], 9],
+                16
+            ]),
+        );
+    }
+
+    /// A function declared in a body with several signatures takes all of
+    /// them, by arity and by type, as a namespace function does, and so
+    /// does its value: returned, passed to `map` or kept in a Map. A
+    /// variadic one gathers its rest arguments through its value too.
+    #[test]
+    fn a_local_function_takes_every_signature() {
+        let source = r#"::t ns
+P type { a: Int }
+Q type { b: Int }
+f fn (k: Str): Any {
+    two fn (a: Str): Str { `one:${a}${k}` }, (a: Str, b: Str): Str { `two:${a}${b}${k}` }
+    ty fn (x: Int): Str { `int${k}` }, (x: Str): Str { `str${k}` }
+    pq fn (x: P): Str { "P" }, (x: Q): Str { "Q" }
+    va fn (a: Int, ...r): Any { [a, r, k] }
+    m {t: two, y: ty}
+    [two("a"), two("a", "b"), ty(1), ty("s"), pq(Q({b: 1})), map(["x"], two),
+     map([1, "b"], ty), map([P({a: 1}), Q({b: 1})], pq), va(1, 2, 3), map([5], va),
+     m.t("q", "r"), m.y(2), two]
+}
+r f("!")
+t last(r)
+concat(butlast(r), [t("z"), t("y", "w")])"#;
+        assert_same_in_every_mode(
+            source,
+            &val!([
+                "one:a!", "two:ab!", "int!", "str!", "Q", ["one:x!"], ["int!", "str!"],
+                ["P", "Q"], [1, [2, 3], "!"], [[5, [], "!"]], "two:qr!", "int!", "one:z!",
+                "two:yw!"
+            ]),
+        );
+    }
+
+    /// A call of a local function's value that no signature takes fails as
+    /// a call of a namespace function's value does.
+    #[test]
+    fn a_local_function_value_fails_as_a_namespace_functions_does() {
+        assert_fails_in_every_mode(
+            r#"::t ns
+f fn (): Any { two fn (a: Str): Str { a }, (a: Str, b: Str): Str { b }
+    two }
+t f()
+t("a", "b", "c")"#,
+            "expects 1 or 2 arguments, got 3",
+        );
+        assert_fails_in_every_mode(
+            r#"::t ns
+P type { a: Int }
+Q type { b: Int }
+f fn (): Any { pq fn (x: P): Str { "P" }, (x: Q): Str { "Q" }
+    pq }
+t f()
+t(5)"#,
+            "No overload of `pq` with 1 parameter(s) accepts (Int)",
+        );
+    }
+
+    /// A type declared in a function body is a type of its own: a namespace
+    /// type of its name, or another body's, is another type, before and
+    /// after the body runs, and its values carry its own tag.
+    #[test]
+    fn local_types_are_types_of_their_own() {
+        let source = r#"::t ns
+Pt type { x: Int }
+as-any fn (x: Any): Any { x }
+f fn (): Any {
+    Pt type Str
+    Pt("local")
+}
+g fn (): Any {
+    Pt type { y: Str }
+    Pt({y: "q"})
+}
+h fn (): Any {
+    T type { a: Int }
+    T type { b: Str }
+    E enum { A(Int), B }
+    [T({b: "x"}), E.A(3), E.B]
+}
+x fn (p: Pt): Int { p.x }
+all fn (): Any {
+    [f(), is-err(Pt(as-any("zz"))), Pt({x: 1}), g(), is-type(g(), Pt), x(Pt({x: 3})), h()]
+}
+[all(), is-err(Pt(as-any("zz")))]"#;
+        assert_same_in_every_mode(
+            source,
+            &val!([
+                [
+                    {"$type": "::t/Pt@f", "$val": "local"},
+                    true,
+                    {"$type": "::t/Pt", "$val": {"x": 1}},
+                    {"$type": "::t/Pt@g", "$val": {"y": "q"}},
+                    false,
+                    3,
+                    [
+                        {"$type": "::t/T@h#2", "$val": {"b": "x"}},
+                        {"$type": "::t/E@h.A", "$val": 3},
+                        {"$type": "::t/E@h.B"}
+                    ]
+                ],
+                true
+            ]),
         );
     }
 

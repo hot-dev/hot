@@ -1481,6 +1481,7 @@ mod tests {
             structural_hash_cache: Default::default(),
             defining_frame: None,
             result_params: Vec::new(),
+            overloads: None,
         };
 
         let args = Val::vec(vec![
@@ -1533,6 +1534,7 @@ mod tests {
             structural_hash_cache: Default::default(),
             defining_frame: None,
             result_params: Vec::new(),
+            overloads: None,
         };
 
         emitter.emit(EngineEvent::call_start(

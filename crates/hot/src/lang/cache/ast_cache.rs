@@ -1743,6 +1743,7 @@ mod tests {
             structural_hash_cache: Default::default(),
             defining_frame: None,
             result_params: Vec::new(),
+            overloads: None,
         };
         let lambda_val = Val::Box(Box::new(lambda.clone()));
         let restored = Val::try_from(TaggedVal::from(&lambda_val)).expect("lambda must decode");

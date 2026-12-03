@@ -376,7 +376,12 @@ fn const_str(program: &BytecodeProgram, id: u32) -> Option<String> {
 
 fn lambda_from_const(program: &BytecodeProgram, id: u32) -> Option<&LambdaInfo> {
     match program.constants.get(id as usize)? {
-        Constant::Val(Val::Box(b)) => b.as_any().downcast_ref::<LambdaInfo>(),
+        // A lambda with overloads runs the signature its call reaches: its
+        // instructions are only its first.
+        Constant::Val(Val::Box(b)) => b
+            .as_any()
+            .downcast_ref::<LambdaInfo>()
+            .filter(|lambda| lambda.overloads.is_none()),
         _ => None,
     }
 }
@@ -2590,10 +2595,10 @@ plain fn (n: Int): Int {
         assert!(fuses_stage(&prog, "::t/plain", HofStage::Filter));
     }
 
-    // A function defined in a body has the qualified name of one declared at
-    // the top of its namespace and reads its definer's locals, so neither a
-    // bare name another function reads nor one a local function reads is
-    // known to be a function here.
+    // A function defined in a body reads its definer's locals, so neither a
+    // bare name another function reads while a body defines a function of
+    // that name, nor one a local function reads, is known to be a function
+    // here.
     #[test]
     fn a_stage_callable_is_no_function_defined_in_a_body() {
         let prog = compile(
@@ -2614,7 +2619,7 @@ outer fn (xs: Vec<Int>, tw: Any): Int {
 "#,
         );
         assert!(!fuses_stage(&prog, "::t/reads", HofStage::Map));
-        assert!(!fuses_stage(&prog, "::u/inner", HofStage::Map));
+        assert!(!fuses_stage(&prog, "::u/inner@outer", HofStage::Map));
     }
 
     // A bare name reaches a function of another namespace only when that

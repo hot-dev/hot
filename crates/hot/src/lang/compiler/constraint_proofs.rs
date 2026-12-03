@@ -122,8 +122,10 @@ impl Compiler {
     /// Each parameter's spec for `function_id`, built in the callee's own
     /// namespace as its prologue's are. `None` unless the call can only
     /// reach one definition. The annotations are those of the namespace's
-    /// top-level definitions, so a function defined in a body, which may
-    /// shadow one of them with other annotations, takes no proofs.
+    /// top-level definitions, so a function defined in a block takes no
+    /// proofs: one in a block at the top of a namespace has the name of the
+    /// top-level one it may shadow with other annotations, and one in a
+    /// function body has none collected.
     fn callee_param_specs(&mut self, function_id: FunctionId) -> Option<Vec<Option<Val>>> {
         if self.program.local_functions.contains(&function_id)
             || self.compiling_local_functions.contains(&function_id)
