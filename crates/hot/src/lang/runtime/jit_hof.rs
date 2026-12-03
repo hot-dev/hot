@@ -3154,7 +3154,7 @@ f fn (n: Int): Vec {
         let fn_const = prog.constants.len() as u32;
         prog.constants.push(Constant::FunctionRef("::t/f".into()));
         let mut rewrote = false;
-        for inst in &mut lam.instructions {
+        for inst in &mut lam.code_mut().instructions {
             if let Instruction::LoadVar { dest, var_name } = inst
                 && const_str(&prog, *var_name).as_deref() == Some("g")
             {

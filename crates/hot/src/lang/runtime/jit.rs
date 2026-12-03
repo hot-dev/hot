@@ -14214,7 +14214,7 @@ mod tests {
         let one_const = program.constants.len() as u32;
         program.constants.push(Constant::Val(val!(1)));
 
-        let lambda = crate::lang::bytecode::LambdaInfo {
+        let lambda = crate::lang::bytecode::LambdaInfo::from(crate::lang::bytecode::LambdaParts {
             moves: Vec::new(),
             parameters: vec!["x".to_string()],
             instructions: vec![
@@ -14242,7 +14242,7 @@ mod tests {
             defining_frame: None,
             result_params: Vec::new(),
             overloads: None,
-        };
+        });
 
         let conf = val!({"jit": {"mode": "enabled", "threshold": 1}});
         let mut jit = JitRuntimeState::new(program.functions.len(), &conf);
@@ -14264,7 +14264,7 @@ mod tests {
         let mut closure_env = AHashMap::new();
         closure_env.insert("offset".to_string(), val!(10));
 
-        let lambda = crate::lang::bytecode::LambdaInfo {
+        let lambda = crate::lang::bytecode::LambdaInfo::from(crate::lang::bytecode::LambdaParts {
             moves: Vec::new(),
             parameters: vec!["x".to_string()],
             instructions: vec![
@@ -14292,7 +14292,7 @@ mod tests {
             defining_frame: None,
             result_params: Vec::new(),
             overloads: None,
-        };
+        });
 
         let conf = val!({"jit": {"mode": "enabled", "threshold": 1}});
         let mut jit = JitRuntimeState::new(program.functions.len(), &conf);
@@ -14324,7 +14324,7 @@ mod tests {
         let mut closure_env = AHashMap::new();
         closure_env.insert("add".to_string(), add_ref.clone());
 
-        let lambda = crate::lang::bytecode::LambdaInfo {
+        let lambda = crate::lang::bytecode::LambdaInfo::from(crate::lang::bytecode::LambdaParts {
             moves: Vec::new(),
             parameters: vec!["x".to_string()],
             instructions: vec![
@@ -14357,7 +14357,7 @@ mod tests {
             defining_frame: None,
             result_params: Vec::new(),
             overloads: None,
-        };
+        });
 
         let conf = val!({"jit": {"mode": "enabled", "threshold": 1}});
         let mut jit = JitRuntimeState::new(program.functions.len(), &conf);
@@ -14377,7 +14377,7 @@ mod tests {
     #[test]
     fn jit_does_not_compile_lazy_param_lambda_callback() {
         let program = BytecodeProgram::new();
-        let lambda = crate::lang::bytecode::LambdaInfo {
+        let lambda = crate::lang::bytecode::LambdaInfo::from(crate::lang::bytecode::LambdaParts {
             parameters: vec![],
             instructions: vec![Instruction::Return { value: 0 }],
             register_count: 1,
@@ -14390,7 +14390,7 @@ mod tests {
             defining_frame: None,
             result_params: Vec::new(),
             overloads: None,
-        };
+        });
 
         let conf = val!({"jit": {"mode": "enabled", "threshold": 1}});
         let mut jit = JitRuntimeState::new(program.functions.len(), &conf);
@@ -15953,26 +15953,28 @@ mod tests {
         function_mapping.insert("::hot::coll/call-predicate".to_string(), 0);
         function_mapping.insert("::hot::coll/call-predicate/1".to_string(), 0);
 
-        let predicate = Val::Box(Box::new(crate::lang::bytecode::LambdaInfo {
-            parameters: vec!["x".to_string()],
-            instructions: vec![
-                Instruction::LoadConst {
-                    dest: 0,
-                    constant: true_const,
-                },
-                Instruction::Return { value: 0 },
-            ],
-            register_count: 1,
-            moves: Vec::new(),
-            capture_vars: vec![],
-            closure_env: AHashMap::new(),
-            defining_namespace: "::test".to_string(),
-            is_lazy_param: false,
-            structural_hash_cache: Default::default(),
-            defining_frame: None,
-            result_params: Vec::new(),
-            overloads: None,
-        }));
+        let predicate = Val::Box(Box::new(crate::lang::bytecode::LambdaInfo::from(
+            crate::lang::bytecode::LambdaParts {
+                parameters: vec!["x".to_string()],
+                instructions: vec![
+                    Instruction::LoadConst {
+                        dest: 0,
+                        constant: true_const,
+                    },
+                    Instruction::Return { value: 0 },
+                ],
+                register_count: 1,
+                moves: Vec::new(),
+                capture_vars: vec![],
+                closure_env: AHashMap::new(),
+                defining_namespace: "::test".to_string(),
+                is_lazy_param: false,
+                structural_hash_cache: Default::default(),
+                defining_frame: None,
+                result_params: Vec::new(),
+                overloads: None,
+            },
+        )));
 
         let make_vm = |conf| {
             VirtualMachine::new(
@@ -17249,7 +17251,7 @@ mod tests {
         program.constants.push(Constant::FunctionRef("if".into()));
 
         // Thunk for "then" branch: { a }  (just returns captured var a)
-        let then_thunk = LambdaInfo {
+        let then_thunk = LambdaInfo::from(crate::lang::bytecode::LambdaParts {
             parameters: vec![],
             instructions: vec![
                 Instruction::LoadVar {
@@ -17268,10 +17270,10 @@ mod tests {
             defining_frame: None,
             result_params: Vec::new(),
             overloads: None,
-        };
+        });
 
         // Thunk for "else" branch: { b }
-        let else_thunk = LambdaInfo {
+        let else_thunk = LambdaInfo::from(crate::lang::bytecode::LambdaParts {
             parameters: vec![],
             instructions: vec![
                 Instruction::LoadVar {
@@ -17290,7 +17292,7 @@ mod tests {
             defining_frame: None,
             result_params: Vec::new(),
             overloads: None,
-        };
+        });
 
         let then_const = program.constants.len() as u32;
         program
@@ -17413,7 +17415,7 @@ mod tests {
         program.constants.push(Constant::Val(val!(2)));
 
         // "then" thunk: { n }
-        let then_thunk = LambdaInfo {
+        let then_thunk = LambdaInfo::from(crate::lang::bytecode::LambdaParts {
             parameters: vec![],
             instructions: vec![
                 Instruction::LoadVar {
@@ -17432,10 +17434,10 @@ mod tests {
             defining_frame: None,
             result_params: Vec::new(),
             overloads: None,
-        };
+        });
 
         // "else" thunk: { add(fib(sub(n, 1)), fib(sub(n, 2))) }
-        let else_thunk = LambdaInfo {
+        let else_thunk = LambdaInfo::from(crate::lang::bytecode::LambdaParts {
             moves: Vec::new(),
             parameters: vec![],
             instructions: vec![
@@ -17493,7 +17495,7 @@ mod tests {
             defining_frame: None,
             result_params: Vec::new(),
             overloads: None,
-        };
+        });
 
         let then_const = program.constants.len() as u32;
         program
@@ -17612,7 +17614,7 @@ mod tests {
             .constants
             .push(Constant::Val(val!({"role": "member"})));
 
-        let then_thunk = LambdaInfo {
+        let then_thunk = LambdaInfo::from(crate::lang::bytecode::LambdaParts {
             parameters: vec![],
             instructions: vec![
                 Instruction::LoadConst {
@@ -17631,8 +17633,8 @@ mod tests {
             defining_frame: None,
             result_params: Vec::new(),
             overloads: None,
-        };
-        let else_thunk = LambdaInfo {
+        });
+        let else_thunk = LambdaInfo::from(crate::lang::bytecode::LambdaParts {
             parameters: vec![],
             instructions: vec![
                 Instruction::LoadConst {
@@ -17651,7 +17653,7 @@ mod tests {
             defining_frame: None,
             result_params: Vec::new(),
             overloads: None,
-        };
+        });
         let then_const = program.constants.len() as u32;
         program
             .constants
@@ -17740,7 +17742,7 @@ mod tests {
         let result_const = program.constants.len() as u32;
         program.constants.push(Constant::Val(val!(99)));
 
-        let lazy_arg = LambdaInfo {
+        let lazy_arg = LambdaInfo::from(crate::lang::bytecode::LambdaParts {
             parameters: vec![],
             instructions: vec![
                 Instruction::LoadConst {
@@ -17759,7 +17761,7 @@ mod tests {
             defining_frame: None,
             result_params: Vec::new(),
             overloads: None,
-        };
+        });
         let lazy_const = program.constants.len() as u32;
         program
             .constants
@@ -17835,7 +17837,7 @@ mod tests {
         let mut program = BytecodeProgram::new();
         let value_const = program.constants.len() as u32;
         program.constants.push(Constant::Val(val!("unused")));
-        let thunk = LambdaInfo {
+        let thunk = LambdaInfo::from(crate::lang::bytecode::LambdaParts {
             parameters: vec![],
             instructions: vec![
                 Instruction::LoadConst {
@@ -17854,7 +17856,7 @@ mod tests {
             defining_frame: None,
             result_params: Vec::new(),
             overloads: None,
-        };
+        });
         let thunk_const = program.constants.len() as u32;
         program
             .constants
@@ -17905,7 +17907,7 @@ mod tests {
         let mut program = BytecodeProgram::new();
         let value_const = program.constants.len() as u32;
         program.constants.push(Constant::Val(val!("escaped")));
-        let thunk = LambdaInfo {
+        let thunk = LambdaInfo::from(crate::lang::bytecode::LambdaParts {
             parameters: vec![],
             instructions: vec![
                 Instruction::LoadConst {
@@ -17924,7 +17926,7 @@ mod tests {
             defining_frame: None,
             result_params: Vec::new(),
             overloads: None,
-        };
+        });
         let thunk_const = program.constants.len() as u32;
         program
             .constants

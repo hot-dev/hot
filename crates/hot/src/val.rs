@@ -6780,7 +6780,7 @@ mod tests {
         let mut closure_env = ahash::AHashMap::new();
         closure_env.insert("value".to_string(), Val::from("captured"));
 
-        let lambda = crate::lang::bytecode::LambdaInfo {
+        let lambda = crate::lang::bytecode::LambdaInfo::from(crate::lang::bytecode::LambdaParts {
             parameters: vec![],
             instructions: vec![
                 crate::lang::bytecode::Instruction::LoadVar {
@@ -6799,7 +6799,7 @@ mod tests {
             defining_frame: None,
             result_params: Vec::new(),
             overloads: None,
-        };
+        });
 
         let boxed = Val::Box(Box::new(lambda));
         let display = ToString::to_string(&boxed);
@@ -6819,7 +6819,7 @@ mod tests {
         let mut closure_env = ahash::AHashMap::new();
         closure_env.insert("value".to_string(), Val::from("captured"));
 
-        let lambda = crate::lang::bytecode::LambdaInfo {
+        let lambda = crate::lang::bytecode::LambdaInfo::from(crate::lang::bytecode::LambdaParts {
             parameters: vec![],
             instructions: vec![
                 crate::lang::bytecode::Instruction::LoadVar {
@@ -6842,7 +6842,7 @@ mod tests {
             defining_frame: None,
             result_params: Vec::new(),
             overloads: None,
-        };
+        });
 
         let boxed = Val::Box(Box::new(lambda));
         let display = ToString::to_string(&boxed);
@@ -6889,20 +6889,22 @@ mod tests {
     fn lambda_capturing(value: Val) -> Val {
         let mut closure_env = ahash::AHashMap::new();
         closure_env.insert("value".to_string(), value);
-        Val::Box(Box::new(crate::lang::bytecode::LambdaInfo {
-            parameters: vec!["x".to_string()],
-            instructions: vec![],
-            register_count: 1,
-            moves: Vec::new(),
-            capture_vars: vec!["value".to_string()],
-            closure_env,
-            defining_namespace: "::hot::test".to_string(),
-            is_lazy_param: false,
-            structural_hash_cache: Default::default(),
-            defining_frame: None,
-            result_params: Vec::new(),
-            overloads: None,
-        }))
+        Val::Box(Box::new(crate::lang::bytecode::LambdaInfo::from(
+            crate::lang::bytecode::LambdaParts {
+                parameters: vec!["x".to_string()],
+                instructions: vec![],
+                register_count: 1,
+                moves: Vec::new(),
+                capture_vars: vec!["value".to_string()],
+                closure_env,
+                defining_namespace: "::hot::test".to_string(),
+                is_lazy_param: false,
+                structural_hash_cache: Default::default(),
+                defining_frame: None,
+                result_params: Vec::new(),
+                overloads: None,
+            },
+        )))
     }
 
     #[test]

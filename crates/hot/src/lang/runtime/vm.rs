@@ -3052,7 +3052,7 @@ impl VirtualMachine {
                         captured_lambda.closure_env.clear();
                         captured_lambda.defining_frame = self.current_frame_link();
 
-                        for var_name in &captured_lambda.capture_vars {
+                        for var_name in &captured_lambda.code().capture_vars {
                             // In parallel flow context, skip variable capture - defer to execution time
                             // This allows thunks to see computed_vars from previous dependency levels
                             if in_parallel_flow {
@@ -6526,7 +6526,7 @@ impl VirtualMachine {
             return value.clone();
         };
         let mut lambda = lambda.clone();
-        for name in &lambda.capture_vars {
+        for name in &lambda.code().capture_vars {
             if lambda
                 .closure_env
                 .get(name)
@@ -11350,7 +11350,7 @@ impl VirtualMachine {
                                 captured_lambda.closure_env.clear();
                                 captured_lambda.defining_frame = self.current_frame_link();
 
-                                for var_name in &captured_lambda.capture_vars {
+                                for var_name in &captured_lambda.code().capture_vars {
                                     if let Ok(var_value) = self.lookup_variable(var_name) {
                                         captured_lambda
                                             .closure_env

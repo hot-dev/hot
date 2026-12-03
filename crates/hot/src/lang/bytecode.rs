@@ -753,9 +753,11 @@ impl LambdaHashCache {
     }
 }
 
-/// Lambda function information
+/// A lambda as it is written and stored: every field of [`LambdaInfo`], flat.
+/// A lambda is built from one, and serialized as one, so the stored form
+/// doesn't depend on how [`LambdaInfo`] holds its fields.
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
-pub struct LambdaInfo {
+pub struct LambdaParts {
     /// Parameter names for binding
     pub parameters: Vec<String>,
     /// Bytecode instructions for lambda body
@@ -798,6 +800,125 @@ pub struct LambdaInfo {
     /// describe its first signature. `None` for any other lambda.
     #[serde(default)]
     pub overloads: Option<String>,
+}
+
+/// What every copy of a lambda has in common: its code, and what the
+/// compiler worked out about it.
+#[derive(Debug, Clone)]
+pub struct LambdaCode {
+    /// Parameter names for binding
+    pub parameters: Vec<String>,
+    /// Bytecode instructions for lambda body
+    pub instructions: Vec<Instruction>,
+    /// Number of registers needed for execution
+    pub register_count: u32,
+    /// What each instruction may move instead of copy, as
+    /// `FunctionInfo::moves`. Derived from `instructions`, so it is not part
+    /// of equality or of the structural hash.
+    pub moves: Vec<u8>,
+    /// Variables captured from outer scope
+    pub capture_vars: Vec<String>,
+    /// Namespace where this lambda was defined (for lexical scoping)
+    pub defining_namespace: String,
+    /// Whether this lambda represents a lazy parameter (should not be auto-evaluated)
+    pub is_lazy_param: bool,
+    /// Which parameters are declared `Result`. Such a parameter receives its
+    /// argument as it is, an Err included; any other parameter consumes it.
+    pub result_params: Vec<bool>,
+    /// For a function declared in a body that has more than one signature,
+    /// a variadic one, or a body that calls itself in tail position: the
+    /// name its signatures are registered under.
+    /// A call of the lambda goes to the signature a call of a function of
+    /// that name would (see `Vm::execute_lambda_args`); the other fields
+    /// describe its first signature. `None` for any other lambda.
+    pub overloads: Option<String>,
+}
+
+/// Lambda function information: its code, which its copies share, and what
+/// each copy has of its own. The code's fields read as fields of the lambda
+/// (`lambda.parameters`).
+///
+/// A lambda is copied whenever it is read from a variable or created from
+/// its constant, so a copy must not copy the code.
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+#[serde(from = "LambdaParts", into = "LambdaParts")]
+pub struct LambdaInfo {
+    code: std::sync::Arc<LambdaCode>,
+    /// Closure environment (captured variable values)
+    pub closure_env: AHashMap<String, crate::val::Val>,
+    /// Lazily-computed structural hash (see `LambdaHashCache`). Not part of
+    /// equality/ordering/hashing; skipped in serialization.
+    pub structural_hash_cache: LambdaHashCache,
+    /// The frames this lambda was created in, set when the VM creates it.
+    /// Its calls look names up there rather than in their caller's frames.
+    /// Runtime-only: not part of equality, hashing or serialization.
+    pub defining_frame: Option<FrameLink>,
+}
+
+impl std::ops::Deref for LambdaInfo {
+    type Target = LambdaCode;
+
+    fn deref(&self) -> &LambdaCode {
+        &self.code
+    }
+}
+
+impl From<LambdaParts> for LambdaInfo {
+    fn from(parts: LambdaParts) -> Self {
+        Self {
+            code: std::sync::Arc::new(LambdaCode {
+                parameters: parts.parameters,
+                instructions: parts.instructions,
+                register_count: parts.register_count,
+                moves: parts.moves,
+                capture_vars: parts.capture_vars,
+                defining_namespace: parts.defining_namespace,
+                is_lazy_param: parts.is_lazy_param,
+                result_params: parts.result_params,
+                overloads: parts.overloads,
+            }),
+            closure_env: parts.closure_env,
+            structural_hash_cache: parts.structural_hash_cache,
+            defining_frame: parts.defining_frame,
+        }
+    }
+}
+
+impl From<LambdaInfo> for LambdaParts {
+    fn from(lambda: LambdaInfo) -> Self {
+        let code = std::sync::Arc::unwrap_or_clone(lambda.code);
+        Self {
+            parameters: code.parameters,
+            instructions: code.instructions,
+            register_count: code.register_count,
+            moves: code.moves,
+            capture_vars: code.capture_vars,
+            closure_env: lambda.closure_env,
+            defining_namespace: code.defining_namespace,
+            is_lazy_param: code.is_lazy_param,
+            structural_hash_cache: lambda.structural_hash_cache,
+            defining_frame: lambda.defining_frame,
+            result_params: code.result_params,
+            overloads: code.overloads,
+        }
+    }
+}
+
+impl LambdaInfo {
+    /// The lambda's code, to change: this copy's own from then on.
+    pub fn code_mut(&mut self) -> &mut LambdaCode {
+        std::sync::Arc::make_mut(&mut self.code)
+    }
+
+    /// The lambda's code, to read while this copy's own fields change.
+    pub fn code(&self) -> std::sync::Arc<LambdaCode> {
+        std::sync::Arc::clone(&self.code)
+    }
+
+    /// Whether `other` is a copy of the same lambda's code.
+    pub fn shares_code_with(&self, other: &Self) -> bool {
+        std::sync::Arc::ptr_eq(&self.code, &other.code)
+    }
 }
 
 impl LambdaInfo {
@@ -860,6 +981,10 @@ impl BytecodeProgram {
 
 impl PartialEq for LambdaInfo {
     fn eq(&self, other: &Self) -> bool {
+        // Copies of one lambda differ only in what equality leaves out.
+        if self.shares_code_with(other) {
+            return true;
+        }
         self.parameters == other.parameters
             && self.instructions == other.instructions
             && self.register_count == other.register_count

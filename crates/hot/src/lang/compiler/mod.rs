@@ -3638,20 +3638,23 @@ impl Compiler {
                         closure_env.insert(var_name.clone(), crate::val::Val::Null);
                     }
 
-                    let lambda_info = crate::lang::bytecode::LambdaInfo {
-                        parameters: func_info.param_names.clone(),
-                        instructions: func_info.instructions.clone(),
-                        register_count: func_info.register_count,
-                        moves: func_info.moves.clone(),
-                        capture_vars,
-                        closure_env,
-                        defining_namespace: func_info.namespace.clone(),
-                        is_lazy_param: false,
-                        structural_hash_cache: Default::default(),
-                        defining_frame: None,
-                        result_params: result_param_flags(&first_fn_def.args).unwrap_or_default(),
-                        overloads: None,
-                    };
+                    let lambda_info = crate::lang::bytecode::LambdaInfo::from(
+                        crate::lang::bytecode::LambdaParts {
+                            parameters: func_info.param_names.clone(),
+                            instructions: func_info.instructions.clone(),
+                            register_count: func_info.register_count,
+                            moves: func_info.moves.clone(),
+                            capture_vars,
+                            closure_env,
+                            defining_namespace: func_info.namespace.clone(),
+                            is_lazy_param: false,
+                            structural_hash_cache: Default::default(),
+                            defining_frame: None,
+                            result_params: result_param_flags(&first_fn_def.args)
+                                .unwrap_or_default(),
+                            overloads: None,
+                        },
+                    );
 
                     // Add boxed LambdaInfo as a constant and load it
                     let reg = self.allocate_register();
@@ -5185,20 +5188,21 @@ impl Compiler {
             let moves = self.plan_moves(&lambda_instructions, &[]);
 
             // Create the lambda info
-            let lambda_info = crate::lang::bytecode::LambdaInfo {
-                parameters: vec![],
-                instructions: lambda_instructions,
-                register_count: 1,
-                moves,
-                capture_vars: vec![capture_name],
-                closure_env: AHashMap::new(),
-                defining_namespace: self.current_namespace.clone(),
-                is_lazy_param: true,
-                structural_hash_cache: Default::default(),
-                defining_frame: None,
-                result_params: Vec::new(),
-                overloads: None,
-            };
+            let lambda_info =
+                crate::lang::bytecode::LambdaInfo::from(crate::lang::bytecode::LambdaParts {
+                    parameters: vec![],
+                    instructions: lambda_instructions,
+                    register_count: 1,
+                    moves,
+                    capture_vars: vec![capture_name],
+                    closure_env: AHashMap::new(),
+                    defining_namespace: self.current_namespace.clone(),
+                    is_lazy_param: true,
+                    structural_hash_cache: Default::default(),
+                    defining_frame: None,
+                    result_params: Vec::new(),
+                    overloads: None,
+                });
 
             // Store lambda as constant and load it
             let lambda_val = Val::Box(Box::new(lambda_info));
@@ -5582,20 +5586,21 @@ impl Compiler {
 
         let moves = self.plan_moves(&lambda_instructions, &parameters);
 
-        let lambda_info = crate::lang::bytecode::LambdaInfo {
-            parameters: parameters.clone(),
-            instructions: lambda_instructions,
-            register_count,
-            moves,
-            capture_vars,
-            closure_env,
-            defining_namespace: self.current_namespace.clone(),
-            is_lazy_param,
-            structural_hash_cache: Default::default(),
-            defining_frame: None,
-            result_params: result_param_flags(&lambda.args).unwrap_or_default(),
-            overloads: None,
-        };
+        let lambda_info =
+            crate::lang::bytecode::LambdaInfo::from(crate::lang::bytecode::LambdaParts {
+                parameters: parameters.clone(),
+                instructions: lambda_instructions,
+                register_count,
+                moves,
+                capture_vars,
+                closure_env,
+                defining_namespace: self.current_namespace.clone(),
+                is_lazy_param,
+                structural_hash_cache: Default::default(),
+                defining_frame: None,
+                result_params: result_param_flags(&lambda.args).unwrap_or_default(),
+                overloads: None,
+            });
 
         // Create a boxed LambdaInfo value
         let lambda_val = Val::Box(Box::new(lambda_info));
@@ -5723,20 +5728,21 @@ impl Compiler {
         let moves = self.plan_moves(&thunk_instructions, &[]);
 
         // Create LambdaInfo structure (zero parameters = thunk)
-        let thunk_info = crate::lang::bytecode::LambdaInfo {
-            parameters: Vec::new(), // Zero args - this is a thunk
-            instructions: thunk_instructions,
-            register_count: thunk_register_count,
-            moves,
-            capture_vars,
-            closure_env,
-            defining_namespace: self.current_namespace.clone(),
-            is_lazy_param: false,
-            structural_hash_cache: Default::default(),
-            defining_frame: None,
-            result_params: Vec::new(),
-            overloads: None,
-        };
+        let thunk_info =
+            crate::lang::bytecode::LambdaInfo::from(crate::lang::bytecode::LambdaParts {
+                parameters: Vec::new(), // Zero args - this is a thunk
+                instructions: thunk_instructions,
+                register_count: thunk_register_count,
+                moves,
+                capture_vars,
+                closure_env,
+                defining_namespace: self.current_namespace.clone(),
+                is_lazy_param: false,
+                structural_hash_cache: Default::default(),
+                defining_frame: None,
+                result_params: Vec::new(),
+                overloads: None,
+            });
 
         // Create a boxed LambdaInfo value
         let thunk_val = Val::Box(Box::new(thunk_info));
@@ -6141,23 +6147,24 @@ impl Compiler {
             .iter()
             .map(|name| (name.clone(), Val::Null))
             .collect();
-        let lambda_info = crate::lang::bytecode::LambdaInfo {
-            parameters: func_info.param_names,
-            instructions: func_info.instructions,
-            register_count: func_info.register_count,
-            moves: func_info.moves,
-            capture_vars,
-            closure_env,
-            defining_namespace: func_info.namespace,
-            is_lazy_param: false,
-            structural_hash_cache: Default::default(),
-            defining_frame: None,
-            result_params: function_defs
-                .first()
-                .and_then(|fn_def| result_param_flags(&fn_def.args))
-                .unwrap_or_default(),
-            overloads: Some(function_name.to_string()),
-        };
+        let lambda_info =
+            crate::lang::bytecode::LambdaInfo::from(crate::lang::bytecode::LambdaParts {
+                parameters: func_info.param_names,
+                instructions: func_info.instructions,
+                register_count: func_info.register_count,
+                moves: func_info.moves,
+                capture_vars,
+                closure_env,
+                defining_namespace: func_info.namespace,
+                is_lazy_param: false,
+                structural_hash_cache: Default::default(),
+                defining_frame: None,
+                result_params: function_defs
+                    .first()
+                    .and_then(|fn_def| result_param_flags(&fn_def.args))
+                    .unwrap_or_default(),
+                overloads: Some(function_name.to_string()),
+            });
         let reg = self.allocate_register();
         let constant_id = self
             .program
@@ -6270,20 +6277,21 @@ impl Compiler {
                 closure_env.insert(var_name.clone(), crate::val::Val::Null);
             }
 
-            let lambda_info = crate::lang::bytecode::LambdaInfo {
-                parameters: func_info.param_names.clone(),
-                instructions: func_info.instructions.clone(),
-                register_count: func_info.register_count,
-                moves: func_info.moves.clone(),
-                capture_vars,
-                closure_env,
-                defining_namespace: func_info.namespace.clone(),
-                is_lazy_param: false,
-                structural_hash_cache: Default::default(),
-                defining_frame: None,
-                result_params: result_param_flags(&first_fn_def.args).unwrap_or_default(),
-                overloads: None,
-            };
+            let lambda_info =
+                crate::lang::bytecode::LambdaInfo::from(crate::lang::bytecode::LambdaParts {
+                    parameters: func_info.param_names.clone(),
+                    instructions: func_info.instructions.clone(),
+                    register_count: func_info.register_count,
+                    moves: func_info.moves.clone(),
+                    capture_vars,
+                    closure_env,
+                    defining_namespace: func_info.namespace.clone(),
+                    is_lazy_param: false,
+                    structural_hash_cache: Default::default(),
+                    defining_frame: None,
+                    result_params: result_param_flags(&first_fn_def.args).unwrap_or_default(),
+                    overloads: None,
+                });
 
             // Add boxed LambdaInfo as a constant and load it
             let reg = self.allocate_register();

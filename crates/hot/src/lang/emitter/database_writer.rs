@@ -4080,7 +4080,7 @@ mod tests {
         let mut closure_env = ahash::AHashMap::new();
         closure_env.insert("value".to_string(), Val::Bool(false));
 
-        let lazy_thunk = LambdaInfo {
+        let lazy_thunk = LambdaInfo::from(crate::lang::bytecode::LambdaParts {
             parameters: vec![],
             instructions: vec![
                 crate::lang::bytecode::Instruction::LoadVar {
@@ -4103,7 +4103,7 @@ mod tests {
             defining_frame: None,
             result_params: Vec::new(),
             overloads: None,
-        };
+        });
 
         let json = val_to_jsonb_string(&Val::Box(Box::new(lazy_thunk)));
 

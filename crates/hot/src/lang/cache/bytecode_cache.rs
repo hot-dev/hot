@@ -1550,7 +1550,7 @@ mod tests {
 
     #[test]
     fn full_payload_roundtrips_boxed_ctx_default_thunk() {
-        let lambda = LambdaInfo {
+        let lambda = LambdaInfo::from(crate::lang::bytecode::LambdaParts {
             parameters: Vec::new(),
             instructions: vec![Instruction::Return { value: 0 }],
             register_count: 1,
@@ -1565,7 +1565,7 @@ mod tests {
             defining_frame: None,
             result_params: Vec::new(),
             overloads: None,
-        };
+        });
         let ctx_defaults = [(
             "test.default".to_string(),
             Val::Box(Box::new(lambda.clone())),

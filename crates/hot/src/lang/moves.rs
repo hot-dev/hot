@@ -1470,7 +1470,7 @@ mod tests {
         assert_eq!(plan_of(&body, &["count"], &constants)[0] & flag::VAR, 0);
 
         // A lambda created in the body reads the frame by name.
-        let lambda = LambdaInfo {
+        let lambda = LambdaInfo::from(crate::lang::bytecode::LambdaParts {
             parameters: vec![],
             instructions: vec![load(1, 0)],
             register_count: 2,
@@ -1483,7 +1483,7 @@ mod tests {
             defining_frame: None,
             result_params: Vec::new(),
             overloads: None,
-        };
+        });
         let constants = vec![
             Constant::StringRef("acc".into()),
             Constant::Val(Val::Box(Box::new(lambda))),
@@ -1499,7 +1499,7 @@ mod tests {
     fn a_name_a_nested_body_reads_without_capturing_is_not_taken() {
         // As the compiler emits it: the name is a Str constant, and the
         // lambda lists no captures, so it reads the frame when it runs.
-        let lambda = LambdaInfo {
+        let lambda = LambdaInfo::from(crate::lang::bytecode::LambdaParts {
             parameters: vec![],
             instructions: vec![load(1, 0)],
             register_count: 2,
@@ -1512,7 +1512,7 @@ mod tests {
             defining_frame: None,
             result_params: Vec::new(),
             overloads: None,
-        };
+        });
         let constants = vec![
             Constant::Val(Val::from("xs")),
             Constant::Val(Val::Box(Box::new(lambda))),

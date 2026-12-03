@@ -524,7 +524,7 @@ fn a_compiled_lambda_owns_its_dec_constants() {
     program
         .constants
         .push(Constant::Val(Val::Dec(D256::from(5) / D256::from(2))));
-    let lambda = LambdaInfo {
+    let lambda = LambdaInfo::from(crate::lang::bytecode::LambdaParts {
         parameters: vec![],
         instructions: vec![
             Instruction::LoadConst {
@@ -543,7 +543,7 @@ fn a_compiled_lambda_owns_its_dec_constants() {
         defining_frame: None,
         result_params: Vec::new(),
         overloads: None,
-    };
+    });
     let conf = val!({"jit": {"mode": "enabled", "threshold": 1}});
     let mut jit = JitRuntimeState::new(0, &conf);
     let (compiled, args) = jit
