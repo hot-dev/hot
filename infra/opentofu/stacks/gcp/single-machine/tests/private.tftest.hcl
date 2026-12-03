@@ -603,7 +603,7 @@ run "managed_postgres" {
     error_message = "User code is denied the whole private services range the stack reserves, which the network's own range does not cover."
   }
   assert {
-    condition     = one(google_sql_database_instance.postgres[0].settings[0].database_flags).name == "max_connections" && one(google_sql_database_instance.postgres[0].settings[0].database_flags).value == "400" && google_sql_database_instance.postgres[0].settings[0].disk_autoresize && length(google_monitoring_alert_policy.database_io) == 0 && length(google_monitoring_alert_policy.database_cpu) == 0 && length(google_monitoring_alert_policy.database_memory) == 0 && length(google_monitoring_alert_policy.database_disk) == 0 && length(google_monitoring_alert_policy.host_cpu) == 0 && length(google_monitoring_alert_policy.pubsub_message_age) == 0
+    condition     = one(google_sql_database_instance.postgres[0].settings[0].database_flags).name == "max_connections" && one(google_sql_database_instance.postgres[0].settings[0].database_flags).value == "400" && google_sql_database_instance.postgres[0].settings[0].disk_autoresize && length(google_monitoring_alert_policy.database_io) == 0 && length(google_monitoring_alert_policy.database_io_total) == 0 && length(google_monitoring_alert_policy.database_cpu) == 0 && length(google_monitoring_alert_policy.database_memory) == 0 && length(google_monitoring_alert_policy.database_disk) == 0 && length(google_monitoring_alert_policy.host_cpu) == 0 && length(google_monitoring_alert_policy.pubsub_message_age) == 0
     error_message = "Cloud SQL accepts the size's planned connections, grows its disk, and leaves opt-in compliance alerts off by default."
   }
 }
@@ -641,8 +641,12 @@ run "managed_postgres_medium" {
       && alltrue([for c in google_monitoring_alert_policy.database_io[0].conditions : c.condition_threshold[0].threshold_value == 2400 && c.condition_threshold[0].aggregations[0].per_series_aligner == "ALIGN_RATE"])
       && strcontains(google_monitoring_alert_policy.database_io[0].conditions[0].condition_threshold[0].filter, "cloudsql.googleapis.com/database/disk/read_ops_count")
       && strcontains(google_monitoring_alert_policy.database_io[0].conditions[1].condition_threshold[0].filter, "cloudsql.googleapis.com/database/disk/write_ops_count")
+      && google_monitoring_alert_policy.database_io_total[0].display_name == "hot-hot-example-database-io-total"
+      && strcontains(one(google_monitoring_alert_policy.database_io_total[0].conditions).condition_prometheus_query_language[0].query, "cloudsql_googleapis_com:database_disk_read_ops_count{monitored_resource=\"cloudsql_database\",database_id=\"example-project:hot-hot-example\"}")
+      && strcontains(one(google_monitoring_alert_policy.database_io_total[0].conditions).condition_prometheus_query_language[0].query, "cloudsql_googleapis_com:database_disk_write_ops_count{")
+      && endswith(one(google_monitoring_alert_policy.database_io_total[0].conditions).condition_prometheus_query_language[0].query, " > 2400")
     && !contains(keys(local.host_config.monitoring), "database_io_alert"))
-    error_message = "Enabling monitoring.database_io_alert alerts on Cloud SQL read and write IOPS without changing host metadata."
+    error_message = "Enabling monitoring.database_io_alert alerts on Cloud SQL read and write IOPS, each alone and the two together since they share the limit, without changing host metadata."
   }
   assert {
     condition = (google_monitoring_alert_policy.database_cpu[0].display_name == "hot-hot-example-database-cpu"
@@ -661,11 +665,11 @@ run "managed_postgres_medium" {
   }
   assert {
     condition = (google_monitoring_alert_policy.database_disk[0].display_name == "hot-hot-example-database-disk"
-      && one(google_monitoring_alert_policy.database_disk[0].conditions).condition_threshold[0].threshold_value == 0.8
+      && abs(one(google_monitoring_alert_policy.database_disk[0].conditions).condition_threshold[0].threshold_value - 0.955) < 0.0001
       && one(google_monitoring_alert_policy.database_disk[0].conditions).condition_threshold[0].aggregations[0].per_series_aligner == "ALIGN_MEAN"
       && strcontains(one(google_monitoring_alert_policy.database_disk[0].conditions).condition_threshold[0].filter, "cloudsql.googleapis.com/database/disk/utilization")
     && !contains(keys(local.host_config.monitoring), "database_disk_alert"))
-    error_message = "Enabling monitoring.database_disk_alert alerts on Cloud SQL disk utilization without changing host metadata."
+    error_message = "Enabling monitoring.database_disk_alert alerts where free space is under half of what Cloud SQL keeps before it grows the disk (4.5 of 9 GB at 100 GB, so 95.5% used), without changing host metadata."
   }
   assert {
     condition = (google_monitoring_alert_policy.pubsub_message_age[0].display_name == "hot-hot-example-command-queue-age"

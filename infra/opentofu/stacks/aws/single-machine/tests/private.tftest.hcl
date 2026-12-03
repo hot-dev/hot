@@ -548,9 +548,9 @@ run "database_io_alert_is_opt_in" {
   assert {
     condition = (aws_cloudwatch_metric_alarm.database_disk[0].metric_name == "FreeStorageSpace"
       && aws_cloudwatch_metric_alarm.database_disk[0].comparison_operator == "LessThanThreshold"
-      && aws_cloudwatch_metric_alarm.database_disk[0].threshold == 10737418240
+      && aws_cloudwatch_metric_alarm.database_disk[0].threshold == 5368709120
     && !contains(keys(local.host_config.monitoring), "database_disk_alert"))
-    error_message = "Enabling monitoring.database_disk_alert creates the RDS FreeStorageSpace alarm without changing host metadata."
+    error_message = "Enabling monitoring.database_disk_alert creates the RDS FreeStorageSpace alarm at 10% of the configured storage, where RDS grows the disk itself, without changing host metadata."
   }
   assert {
     condition = (aws_cloudwatch_metric_alarm.host_cpu[0].namespace == "AWS/EC2"

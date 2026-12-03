@@ -272,9 +272,9 @@ run "database_io_alert_is_opt_in" {
   assert {
     condition = (aws_cloudwatch_metric_alarm.database_disk[0].metric_name == "FreeStorageSpace"
       && aws_cloudwatch_metric_alarm.database_disk[0].comparison_operator == "LessThanThreshold"
-      && aws_cloudwatch_metric_alarm.database_disk[0].threshold == 10737418240
+      && aws_cloudwatch_metric_alarm.database_disk[0].threshold == 5368709120
     && alltrue([for config in values(local.host_config) : !contains(keys(config.monitoring), "database_disk_alert")]))
-    error_message = "Enabling monitoring.database_disk_alert creates the RDS FreeStorageSpace alarm without changing host metadata."
+    error_message = "Enabling monitoring.database_disk_alert creates the RDS FreeStorageSpace alarm at 10% of the configured storage, where RDS grows the disk itself, without changing host metadata."
   }
   assert {
     condition = (length(aws_cloudwatch_metric_alarm.host_cpu) == 5
@@ -565,8 +565,11 @@ run "a_fixed_task_worker_count_can_shrink" {
         && spec.tags["HotInstallation"] == "hot-example"
         && spec.tags["HotRole"] == role
       ])
+      ]) && alltrue([for group in aws_autoscaling_group.role :
+      contains([for t in group.tag : "${t.key}=${t.value}/${t.propagate_at_launch}"], "environment=production/false")
+      && contains([for t in group.tag : t.key], "HotRole")
     ]) && alltrue([for config in values(local.host_config) : !contains(keys(config), "labels")]))
-    error_message = "Optional installation.labels merge onto launch template instance and volume tags without changing host metadata."
+    error_message = "Optional installation.labels merge onto launch template instance and volume tags and onto the groups, which default tags do not reach, without changing host metadata."
   }
   assert {
     condition     = !aws_autoscaling_group.role["task-worker"].protect_from_scale_in

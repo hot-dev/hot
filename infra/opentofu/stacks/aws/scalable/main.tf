@@ -462,6 +462,16 @@ resource "aws_autoscaling_group" "role" {
     value               = each.key
     propagate_at_launch = true
   }
+  # User labels: the provider's default tags do not reach a group. Instances
+  # and volumes take theirs from the launch template, so these stay on the group.
+  dynamic "tag" {
+    for_each = local.config.labels
+    content {
+      key                 = tag.key
+      value               = tag.value
+      propagate_at_launch = false
+    }
+  }
   # Queue-driven scaling divides the jobs waiting by the hosts in service.
   enabled_metrics = each.key == "worker" && each.value.max > each.value.min ? ["GroupInServiceInstances"] : []
   lifecycle { ignore_changes = [desired_capacity] }

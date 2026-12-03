@@ -355,6 +355,30 @@ resource "google_monitoring_alert_policy" "database_io" {
   }
 }
 
+# Reads and writes share the disk's IOPS limit, which the two conditions above
+# cannot add up: each can sit under 80% while their sum is at the limit. A
+# threshold condition reads one metric, so the sum is a PromQL condition. It is
+# a policy of its own, so the threshold conditions above stay as they are.
+resource "google_monitoring_alert_policy" "database_io_total" {
+  count                 = local.managed_postgres && local.config.monitoring.database_io_alert ? 1 : 0
+  display_name          = "hot-${local.config.name}-database-io-total"
+  combiner              = "OR"
+  severity              = "WARNING"
+  notification_channels = [for channel in google_monitoring_notification_channel.email : channel.id]
+  documentation {
+    content   = "PostgreSQL disk read and write IOPS together stayed over 80% of the PD-SSD baseline (30 IOPS/GB) for the configured disk size for 15 minutes. Reads and writes share that limit. Check slow queries and table scans. The threshold follows data.postgres.storage_gb (or the size's default), not a disk Cloud SQL has grown since: if the disk is larger now, set storage_gb to its current size so this alert follows it. For more IOPS, grow the disk with `gcloud sql instances patch INSTANCE --storage-size=SIZE`, then set storage_gb to match."
+    mime_type = "text/markdown"
+  }
+  conditions {
+    display_name = "Disk read and write IOPS together over 80% of baseline"
+    condition_prometheus_query_language {
+      query               = "sum by (database_id) (rate(cloudsql_googleapis_com:database_disk_read_ops_count{monitored_resource=\"cloudsql_database\",database_id=\"${local.config.project}:${google_sql_database_instance.postgres[0].name}\"}[5m])) + sum by (database_id) (rate(cloudsql_googleapis_com:database_disk_write_ops_count{monitored_resource=\"cloudsql_database\",database_id=\"${local.config.project}:${google_sql_database_instance.postgres[0].name}\"}[5m])) > ${floor(0.8 * 30 * module.contract.managed_postgres.storage_gb)}"
+      duration            = "900s"
+      evaluation_interval = "60s"
+    }
+  }
+}
+
 # CPU utilization on a managed database sustained over 80%.
 resource "google_monitoring_alert_policy" "database_cpu" {
   count                 = local.managed_postgres && local.config.monitoring.database_cpu_alert ? 1 : 0
@@ -407,7 +431,12 @@ resource "google_monitoring_alert_policy" "database_memory" {
   }
 }
 
-# Disk utilization on a managed database sustained over 80%.
+# Disk utilization on a managed database above the level Cloud SQL's own growth
+# holds it to. Cloud SQL adds storage to an SSD disk whenever its free space
+# falls below min(5 + size/25, 25) GB, so a disk that has filled once stays
+# over 80% from then on. The alert is at half that free space: growth is not
+# keeping up. The size is data.postgres.storage_gb, not a disk grown since:
+# see the alert table in infra/README.md.
 resource "google_monitoring_alert_policy" "database_disk" {
   count                 = local.managed_postgres && local.config.monitoring.database_disk_alert ? 1 : 0
   display_name          = "hot-${local.config.name}-database-disk"
@@ -415,15 +444,15 @@ resource "google_monitoring_alert_policy" "database_disk" {
   severity              = "WARNING"
   notification_channels = [for channel in google_monitoring_notification_channel.email : channel.id]
   documentation {
-    content   = "PostgreSQL disk utilization stayed over 80% for 15 minutes. Check table bloat and retention. Cloud SQL grows the disk by itself as it fills; to grow it ahead of demand, run `gcloud sql instances patch INSTANCE --storage-size=SIZE`. data.postgres.storage_gb sets only the starting size, so raising it changes no disk."
+    content   = "PostgreSQL's disk stayed fuller than Cloud SQL's automatic growth should leave it for 15 minutes: free space is under half the level at which Cloud SQL adds storage, so growth is not keeping up or has stopped. Check the instance's storage and recent operations, and table bloat and retention. To add storage now, run `gcloud sql instances patch INSTANCE --storage-size=SIZE`. The threshold is worked out from data.postgres.storage_gb (or the size's default): once the disk is several times that size, normal use crosses it, so set storage_gb to the disk's current size, which changes no disk."
     mime_type = "text/markdown"
   }
   conditions {
-    display_name = "Database disk utilization over 80%"
+    display_name = "Database disk free space under half of Cloud SQL's growth threshold"
     condition_threshold {
       filter          = "resource.type = \"cloudsql_database\" AND resource.labels.database_id = \"${local.config.project}:${google_sql_database_instance.postgres[0].name}\" AND metric.type = \"cloudsql.googleapis.com/database/disk/utilization\""
       comparison      = "COMPARISON_GT"
-      threshold_value = 0.8
+      threshold_value = 1 - min(floor(5 + module.contract.managed_postgres.storage_gb / 25), 25) / (2 * module.contract.managed_postgres.storage_gb)
       duration        = "900s"
       aggregations {
         alignment_period   = "300s"

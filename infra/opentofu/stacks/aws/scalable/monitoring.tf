@@ -253,18 +253,22 @@ resource "aws_cloudwatch_metric_alarm" "database_memory" {
   lifecycle { ignore_changes = [actions_enabled] }
 }
 
-# Free storage space on a managed database sustained below 20% of allocated
-# storage.
+# Free storage space on a managed database sustained below the level at which
+# RDS grows the disk by itself: 10% of allocated storage, for five minutes, and
+# not within six hours of the last growth, up to max_allocated_storage. Below
+# it for 15 minutes, growth is not keeping up. An alarm above that level would
+# fire ahead of every routine growth. The size is data.postgres.storage_gb,
+# not a disk grown since: see the alert table in infra/README.md.
 resource "aws_cloudwatch_metric_alarm" "database_disk" {
   count               = local.managed_postgres && local.config.monitoring.database_disk_alert ? 1 : 0
   alarm_name          = "hot-${local.config.name}-database-disk"
-  alarm_description   = "PostgreSQL free storage space stayed below 20% of allocated storage for 15 minutes. Check table bloat and retention, or raise data.postgres.storage_gb."
+  alarm_description   = "PostgreSQL free storage space stayed below 10% of data.postgres.storage_gb for 15 minutes. RDS grows the disk by itself at that level, so automatic growth is not keeping up: it has reached its ceiling of four times storage_gb, or it last grew under six hours ago. Check table bloat and retention, or raise data.postgres.storage_gb."
   namespace           = "AWS/RDS"
   metric_name         = "FreeStorageSpace"
   dimensions          = { DBInstanceIdentifier = aws_db_instance.postgres[0].identifier }
   statistic           = "Average"
   comparison_operator = "LessThanThreshold"
-  threshold           = floor(0.2 * module.contract.managed_postgres.storage_gb * 1024 * 1024 * 1024)
+  threshold           = floor(0.1 * module.contract.managed_postgres.storage_gb * 1024 * 1024 * 1024)
   period              = 300
   evaluation_periods  = 3
   treat_missing_data  = "notBreaching"

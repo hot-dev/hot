@@ -3884,8 +3884,8 @@ run "provisioned_gcs_buckets_accept_redundant_location_and_keep_host_storage_unc
     }
   }
   assert {
-    condition     = output.configuration.storage.build.location == "US" && !contains(keys(output.host_storage.build), "location") && !contains(keys(output.host_storage.file), "location")
-    error_message = "Provisioned GCS buckets accept multi-region locations, while host_storage strips location so older host images and existing templates stay unchanged."
+    condition     = output.configuration.storage.build.location == "US" && !contains(keys(output.host_configuration.storage.build), "location") && !contains(keys(output.host_configuration.storage.file), "location")
+    error_message = "Provisioned GCS buckets accept multi-region locations, while host_configuration.storage strips location so older host images and existing templates stay unchanged."
   }
 }
 
@@ -3969,7 +3969,7 @@ run "database_io_alert_is_optional_and_omitted_from_host_monitoring" {
     }
   }
   assert {
-    condition     = output.configuration.monitoring.database_io_alert && output.configuration.monitoring.database_cpu_alert && output.configuration.monitoring.database_memory_alert && output.configuration.monitoring.database_disk_alert && output.configuration.monitoring.host_cpu_alert && !contains(keys(output.host_monitoring), "database_io_alert") && !contains(keys(output.host_monitoring), "database_cpu_alert") && !contains(keys(output.host_monitoring), "database_memory_alert") && !contains(keys(output.host_monitoring), "database_disk_alert") && !contains(keys(output.host_monitoring), "host_cpu_alert") && !contains(keys(output.host_configuration.monitoring), "database_cpu_alert") && !contains(keys(output.host_configuration.monitoring), "database_memory_alert") && !contains(keys(output.host_configuration.monitoring), "database_disk_alert") && !contains(keys(output.host_configuration.monitoring), "host_cpu_alert")
+    condition     = output.configuration.monitoring.database_io_alert && output.configuration.monitoring.database_cpu_alert && output.configuration.monitoring.database_memory_alert && output.configuration.monitoring.database_disk_alert && output.configuration.monitoring.host_cpu_alert && !contains(keys(output.host_configuration.monitoring), "database_io_alert") && !contains(keys(output.host_configuration.monitoring), "database_cpu_alert") && !contains(keys(output.host_configuration.monitoring), "database_memory_alert") && !contains(keys(output.host_configuration.monitoring), "database_disk_alert") && !contains(keys(output.host_configuration.monitoring), "host_cpu_alert") && !contains(keys(output.host_configuration.monitoring), "database_cpu_alert") && !contains(keys(output.host_configuration.monitoring), "database_memory_alert") && !contains(keys(output.host_configuration.monitoring), "database_disk_alert") && !contains(keys(output.host_configuration.monitoring), "host_cpu_alert")
     error_message = "monitoring opt-in alert toggles are omitted from host metadata so existing templates stay unchanged."
   }
 }
@@ -3996,8 +3996,8 @@ run "scheduler_autoscaler_is_opt_in_for_scalable_gcp_and_omitted_from_host_scali
     }
   }
   assert {
-    condition     = output.configuration.scaling.scheduler_autoscaler && !contains(keys(output.host_scaling), "scheduler_autoscaler")
-    error_message = "scaling.scheduler_autoscaler is opt-in for scalable GCP and omitted from host_scaling so existing templates stay unchanged."
+    condition     = output.configuration.scaling.scheduler_autoscaler && !contains(keys(output.host_configuration.scaling), "scheduler_autoscaler")
+    error_message = "scaling.scheduler_autoscaler is opt-in for scalable GCP and omitted from host_configuration.scaling so existing templates stay unchanged."
   }
 }
 
@@ -4058,7 +4058,7 @@ run "labels_are_optional_and_omitted_from_host_configuration" {
       "labels" : {
         "environment" : "production",
         "owner" : "platform-team",
-        "project" : "leela",
+        "project" : "example",
         "dataclassification" : "confidential",
         "application" : "hot"
       },
@@ -4144,7 +4144,7 @@ run "pubsub_message_age_alert_is_opt_in_for_gcp_and_omitted_from_host_config" {
     }
   }
   assert {
-    condition     = output.configuration.monitoring.pubsub_message_age_alert && !contains(keys(output.host_monitoring), "pubsub_message_age_alert") && !contains(keys(output.host_configuration.monitoring), "pubsub_message_age_alert")
+    condition     = output.configuration.monitoring.pubsub_message_age_alert && !contains(keys(output.host_configuration.monitoring), "pubsub_message_age_alert") && !contains(keys(output.host_configuration.monitoring), "pubsub_message_age_alert")
     error_message = "monitoring.pubsub_message_age_alert is opt-in on GCP and omitted from host metadata so existing templates stay unchanged."
   }
 }

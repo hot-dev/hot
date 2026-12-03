@@ -261,6 +261,9 @@ resource "google_compute_instance_template" "role" {
     disk_size_gb = 40
     disk_type    = "pd-balanced"
     auto_delete  = true
+    # An instance's labels do not reach its disks. Null without user labels,
+    # so a template made before them is not replaced.
+    labels = length(local.config.labels) > 0 ? local.config.labels : null
   }
   # Scratch: releases, logs, and box storage. Nothing on it outlives the
   # instance; data lives in the managed services and buckets.
@@ -269,6 +272,7 @@ resource "google_compute_instance_template" "role" {
     disk_size_gb = each.key == "task-worker" ? module.contract.capacity.data_gb : 20
     disk_type    = "pd-balanced"
     auto_delete  = true
+    labels       = length(local.config.labels) > 0 ? local.config.labels : null
   }
   network_interface {
     subnetwork = local.subnet_id

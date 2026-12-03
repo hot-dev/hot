@@ -691,20 +691,6 @@ output "host_configuration" {
     },
   )
 }
-output "host_storage" {
-  description = "Storage configuration passed to hosts, without bucket-provisioning location so older host images and existing instance templates stay unchanged."
-  value = { for role, s in var.installation.storage : role => {
-    for k, v in s : k => v if k != "location"
-  } }
-}
-output "host_monitoring" {
-  description = "Monitoring configuration passed to hosts, without opt-in alert toggles so existing instance templates stay unchanged."
-  value       = { for k, v in var.installation.monitoring : k => v if !contains(["database_io_alert", "database_cpu_alert", "database_memory_alert", "database_disk_alert", "host_cpu_alert", "pubsub_message_age_alert"], k) }
-}
-output "host_scaling" {
-  description = "Scaling configuration passed to hosts, without opt-in scheduler autoscaler toggle so existing instance templates stay unchanged."
-  value       = { for k, v in var.installation.scaling : k => v if k != "scheduler_autoscaler" }
-}
 output "capacity" {
   description = "Conservative starting allocations; not benchmarked throughput guarantees."
   value       = local.capacity
