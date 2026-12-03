@@ -1745,6 +1745,137 @@ all()"#;
         assert_same_with_and_without_jit(source, &val!([true, true, true, 1]));
     }
 
+    #[test]
+    fn pr409_r4_flat_native_records_pass_generic_map_checks() {
+        let source = r#"::t ns
+Hold type { m: Map<Str, Any> }
+Ints type { m: Map<Str, Int> }
+takes-map fn (m: Map<Str, Any>): Bool { is-map(m) }
+id fn (x: Any): Any { x }
+all fn (): Vec {
+    t ::hot::time/now()
+    u ::hot::uri/parse("https://a.b:80/c")
+    [is-err(takes-map(id(t))), is-err(takes-map(id(u))),
+     is-err(Hold({m: id(t)})), is-err(Hold({m: id(u)})),
+     is-type(Hold({m: id(t)}).m, ::hot::time/Instant),
+     is-type(Hold({m: id(u)}).m, ::hot::uri/Uri),
+     is-err(Ints({m: id(t)})), is-err(Ints({m: id(u)}))]
+}
+all()
+all()"#;
+        assert_same_in_every_mode(
+            source,
+            &val!([false, false, false, false, true, true, false, true]),
+        );
+    }
+
+    #[test]
+    fn pr409_r4_postwalk_checks_flat_native_records() {
+        let source = r#"::t ns
+all fn (): Vec {
+    u ::hot::uri/parse("https://a.b:80/c")
+    bad-top postwalk((x) { if(eq(x, 80), "bad", x) }, u)
+    bad-nested postwalk((x) { if(eq(x, 80), "bad", x) }, {u: u})
+    [is-err(bad-top), is-err(bad-nested)]
+}
+all()
+all()"#;
+        assert_same_in_every_mode(source, &val!([true, true]));
+    }
+
+    #[test]
+    fn pr409_r4_postwalk_checks_directly_nested_tagged_wrappers() {
+        let source = r#"::t ns
+Inner type { x: Int where gt(%, 0), y: Int } where gt(%.x, %.y)
+Wrap type Any
+E enum { A(Inner | Str) }
+all fn (): Vec {
+    bad-field from-json(`{"$type": "::t/Inner", "$val": {"x": -5, "y": 1}}`)
+    bad-where from-json(`{"$type": "::t/Inner", "$val": {"x": 5, "y": 10}}`)
+    conv-inner from-json(`{"$type": "::t/Inner", "$val": {"x": 5.0, "y": 1}}`)
+    bad-wrap-field postwalk((v) { Wrap(bad-field) }, 0)
+    bad-wrap-where postwalk((v) { Wrap(bad-where) }, 0)
+    bad-enum-field postwalk((v) { from-json(`{"$type": "::t/E.A", "$val": {"$type": "::t/Inner", "$val": {"x": -5, "y": 1}}}`) }, 0)
+    bad-enum-where postwalk((v) { from-json(`{"$type": "::t/E.A", "$val": {"$type": "::t/Inner", "$val": {"x": 5, "y": 10}}}`) }, 0)
+    conv-wrap postwalk((v) { Wrap(conv-inner) }, 0)
+    [is-err(bad-wrap-field), is-err(bad-wrap-where),
+     is-err(bad-enum-field), is-err(bad-enum-where),
+     conv-wrap]
+}
+all()
+all()"#;
+        assert_same_in_every_mode(
+            source,
+            &val!([
+                true,
+                true,
+                true,
+                true,
+                {"$type": "::t/Wrap", "$val": {"$type": "::t/Inner", "$val": {"x": 5, "y": 1}}}
+            ]),
+        );
+    }
+
+    #[test]
+    fn pr409_r4_enum_variant_fn_payload_is_checked() {
+        let source = r#"::t ns
+MyFn type Fn
+Action enum { Callback(Fn) }
+id fn (x: Any): Any { x }
+all fn (): Vec {
+    [is-err(Action.Callback(id(42))),
+     is-err(Action.Callback(id("nope"))),
+     is-err(Action.Callback((x) { x })),
+     is-err(Action.Callback(id(::t/id))),
+     is-err(Action.Callback(MyFn((x) { x })))]
+}
+all()
+all()"#;
+        assert_same_in_every_mode(source, &val!([true, true, false, false, false]));
+    }
+
+    #[test]
+    fn pr409_r4_hof_does_not_fuse_fixed_overload_shadowed_by_variadic() {
+        // f1 has a fusible fixed 1-arg body (mul(x, 100)), then a variadic
+        // 1-param overload (...xs: Int) returning 99. At runtime, the VM
+        // dispatches 1-arg calls to the last-declared overload (variadic -> 99).
+        // map |> reduce triggers jit_hof fusion; it must agree with the VM.
+        let source = r#"::t ns
+f1 fn
+  (x: Int): Int { mul(x, 100) },
+  (...xs: Int): Int { 99 }
+run fn (items: Vec<Int>): Int {
+    items |> map(f1) |> reduce((acc, y) { add(acc, y) }, 0)
+}
+all fn (): Vec {
+    [f1(1), run([1, 2])]
+}
+all()
+all()
+all()"#;
+        assert_same_in_every_mode(source, &val!([99, 198]));
+    }
+
+    #[test]
+    fn pr409_r4_composed_alias_with_any_key_matches_str_key_behavior() {
+        // Map<Any, Pos> should be treated as a composed plain alias just like
+        // Map<Str, Pos>: its TypeMeta is Alias (not nominal Newtype), so a
+        // forged tagged map from JSON with an invalid value fails is-type.
+        let source = r#"::t ns
+Pos type Int where gt(%, 0)
+MS type Map<Str, Pos>
+MA type Map<Any, Pos>
+all fn (): Vec {
+    bad-ms from-json(`{"$type": "::t/MS", "$val": {"a": -1}}`)
+    bad-ma from-json(`{"$type": "::t/MA", "$val": {"a": -1}}`)
+    [is-type(bad-ms, MS), is-type(bad-ma, MA),
+     is-type({a: 1}, MA), is-type({a: -1}, MA)]
+}
+all()
+all()"#;
+        assert_same_in_every_mode(source, &val!([false, false, true, false]));
+    }
+
     /// Aliases composed of a refinement keep their values plain, as the
     /// refinement does: `OptPos type Pos?` takes what `Pos` and `Null`
     /// take, and `PosVec type Vec<Pos>` checks its items. Its constructor

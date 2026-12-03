@@ -196,6 +196,15 @@ impl ParamAnnotation {
     }
 }
 
+/// Base check for a `Fn` value at construction (where `plain_field_spec`
+/// returns `None` so newtypes over `Fn` stay unrefined).
+pub(super) fn fn_field_spec() -> Val {
+    node(
+        "base",
+        vec![("type", Val::from("Fn")), ("tagged", Val::Bool(true))],
+    )
+}
+
 /// The check of a record field or enum payload's built-in annotation, for its
 /// constructor; `None` when it names anything else, such as a user type,
 /// `Any` or `Fn`, which construction handles or leaves alone. Unlike a
@@ -575,7 +584,7 @@ impl Compiler {
                     .iter()
                     .map(|member| match member {
                         TypeExpr::Literal(_) => Some(Member::Literal),
-                        TypeExpr::Builtin(_) => Some(Member::Base),
+                        TypeExpr::Any | TypeExpr::Builtin(_) => Some(Member::Base),
                         TypeExpr::Simple(name) | TypeExpr::Named(name)
                             if is_base_type_name(name) =>
                         {

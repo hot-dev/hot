@@ -6503,11 +6503,20 @@ impl Compiler {
                     None
                 };
             // A built-in payload is checked the same way, as a field of that
-            // type is at a record's constructor.
+            // type is at a record's constructor; `Fn` isn't in `plain_field_spec`,
+            // so it gets its own base check here.
             let payload_check = constrained_payload
                 .or_else(|| {
-                    crate::lang::parser::parse_type_annotation(type_ref)
-                        .and_then(|expr| constraint_specs::plain_field_spec(&expr))
+                    parsed_payload
+                        .as_ref()
+                        .and_then(constraint_specs::plain_field_spec)
+                })
+                .or_else(|| {
+                    matches!(
+                        &parsed_payload,
+                        Some(TypeExpr::Simple(name) | TypeExpr::Named(name)) if name == "Fn"
+                    )
+                    .then(constraint_specs::fn_field_spec)
                 })
                 .map(|spec| {
                     let boundary = constraint_specs::Boundary {
