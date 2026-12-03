@@ -5909,8 +5909,6 @@ impl Compiler {
         self.function_mapping.contains_key(name) || self.core_functions.contains_key(name)
     }
 
-    /// Compile a named function definition inside a flow (local function)
-    /// This registers the function properly for TCO support
     /// Reserve a slot in `program.functions` for a function to compile.
     fn reserve_function_slot(
         &mut self,
@@ -6048,6 +6046,8 @@ impl Compiler {
         Ok(reg)
     }
 
+    /// Compile a named function definition inside a flow (local function)
+    /// This registers the function properly for TCO support
     fn compile_named_function_in_flow(
         &mut self,
         var_name: &str,

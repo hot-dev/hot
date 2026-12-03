@@ -276,10 +276,11 @@ sq(3)   // 9
 ```
 
 A local function can call one declared after it, so local functions can be
-mutually recursive, as long as that name means nothing outside the function. They take several signatures, typed overloads and variadic
-parameters, as namespace functions do. A local function is also a value:
-returning it, or passing it to `map`, works, and its calls reach the same
-signatures. Only its name stays inside the function.
+mutually recursive, as long as that name means nothing outside the function.
+They take several signatures, typed overloads and variadic parameters, as
+namespace functions do. A local function is also a value: returning it, or
+passing it to `map`, works, and its calls reach the same signatures. Only its
+name stays inside the function.
 
 A function declared in a block at the top of a namespace, outside any
 function, is a namespace function, as a variable declared there is a
