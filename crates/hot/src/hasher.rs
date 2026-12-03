@@ -31,7 +31,7 @@ impl CacheType {
     /// These are separate because the formats evolve independently
     pub fn format_version(&self) -> u32 {
         match self {
-            CacheType::Bytecode => 28, // Bumped for names of their own for functions and types declared in bodies, and LambdaInfo::overloads
+            CacheType::Bytecode => 29, // Bumped for BytecodeProgram::direct_locals
             CacheType::Ast => 7, // Bumped for expression spreads in vector literals (Value::Spread)
         }
     }

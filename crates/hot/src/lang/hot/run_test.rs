@@ -6375,18 +6375,208 @@ g()"#;
     }
 
     #[test]
-    fn a_where_type_declared_in_a_function_is_a_compile_error() {
+    fn a_where_type_declared_in_a_function_is_checked() {
         // Its constraint was never checked: 80 passed for a type that
-        // wants more than 100000.
+        // wants more than 100000. It is a type of its own now, checked as
+        // one declared at the top of the namespace is.
         let src = r#"::t ns
 fd fn (p: Int): Any {
     Big type Int where gt(%, 100000)
     q: Big p
     q
 }
-fd(80)"#;
-        let text = run_text(src, None);
-        assert!(text.contains("is declared inside `fd`"), "{text}");
+[fd(200000), is-err(fd(80)), err-message(fd(80))]"#;
+        for conf in [
+            None,
+            Some(crate::val!({"jit": {"threshold": 1}})),
+            Some(crate::val!({"jit": {"mode": "disabled"}})),
+        ] {
+            assert_eq!(
+                run_text(src, conf),
+                r#"OK:Vec([Int(200000), Bool(true), Str("`q` failed `Big` (gt(%, 100000))")])"#
+            );
+        }
+    }
+
+    #[test]
+    fn types_declared_in_a_function_are_checked_as_types_of_the_namespace_are() {
+        // Fields, payloads, literal unions and nested records of types
+        // declared in a body went unchecked or were refused.
+        let src = r#"::t ns
+f fn (n: Int, bad: Any): Any {
+    Pt type { n: Int }
+    Row type { qty: Int where gt(%, 0), pt: Pt }
+    Kind enum { Small(Int where lt(%, 10)), Many(Vec<Pt>), Maybe(Pt?), None }
+    Sev type "low" | "high"
+    pick fn (k: Kind): Any {
+        match k {
+            Kind.Small(v) => { add(v, 1) }
+            Kind.Many(pts) => { length(pts) }
+            Kind.Maybe(p) => { is-null(p) }
+            Kind.None => { "none" }
+        }
+    }
+    [
+        is-err(Row({qty: n, pt: {n: 1}})),
+        is-err(Row({qty: 1, pt: bad})),
+        is-err(Kind.Small(add(n, 50))),
+        is-err(Kind.Many([bad])),
+        pick(Kind.Small(3)),
+        pick(Kind.Many([{n: 1}, {n: 2}])),
+        pick(Kind.Maybe(null)),
+        pick(Kind.None),
+        is-type("high", Sev),
+        is-type("mid", Sev),
+    ]
+}
+[f(0, "bad"), f(2, "bad")]"#;
+        for conf in [
+            None,
+            Some(crate::val!({"jit": {"threshold": 1}})),
+            Some(crate::val!({"jit": {"mode": "disabled"}})),
+        ] {
+            assert_eq!(
+                run_text(src, conf),
+                concat!(
+                    "OK:Vec([",
+                    r#"Vec([Bool(true), Bool(true), Bool(true), Bool(true), Int(4), Int(2), Bool(true), Str("none"), Bool(true), Bool(false)]), "#,
+                    r#"Vec([Bool(false), Bool(true), Bool(true), Bool(true), Int(4), Int(2), Bool(true), Str("none"), Bool(true), Bool(false)])"#,
+                    "])"
+                )
+            );
+        }
+    }
+
+    #[test]
+    fn a_function_declared_in_a_body_reads_that_body_wherever_it_is_called() {
+        // Each of these read the wrong frame or none: a null captured by a
+        // function with several signatures, a parameter of a sibling
+        // signature or a rebinding in the function's own body standing in
+        // for the body's variable, a function declared further down read
+        // after the body returned, and a lambda made by such a function
+        // once it has left the body. A parameter with an arrow was not
+        // coerced, a lazy parameter of a function declared further down
+        // was evaluated, and a call in a `match` pattern or in a `where`
+        // predicate did not find the function.
+        let src = r#"::t ns
+Temp type { deg: Int }
+Int -> Temp fn (n: Int): Temp { Temp({deg: n}) }
+over fn (x: Any): Fn {
+    f fn (a: Int): Any { [a, x] }, (a: Str): Any { [a, x] }
+    f
+}
+coerce fn (k: Int): Any {
+    read-temp fn (t: Temp): Int { add(t.deg, k) }
+    read-temp(3)
+}
+sibling fn (y: Int): Any {
+    f fn (a: Int): Any { [a, y] }, (y: Str, b: Int): Any { f(b) }
+    f("s", 2)
+}
+rebind fn (y: Int): Any {
+    walk fn (n: Int): Int {
+        if(lte(n, 0), y, { y 999, add(walk(sub(n, 1)), 0) })
+    }
+    walk(2)
+}
+forward fn (x: Int): Any {
+    l () { b() }
+    b fn (): Int { x }
+    l
+}
+made-inside fn (x: Int): Any {
+    g fn (go: Bool): Any {
+        cond {
+            go => { () { g(false) } }
+            => { x }
+        }
+    }
+    g
+}
+handed-out fn (x: Int): Any {
+    get-b fn () { b }
+    b fn (): Int { x }
+    get-b
+}
+lazy-forward fn (): Any {
+    a fn (n: Int) { pick(false, boom(n), 7) }
+    pick fn (c: Bool, lazy x: Any, y: Any) { if(c, x, y) }
+    boom fn (n: Int) { fail("evaluated") }
+    a(1)
+}
+pattern fn (v: Vec): Any {
+    sq fn (x: Int): Int { mul(x, x) }
+    match v {
+        [sq(1)] => { "one" }
+        _ => { "other" }
+    }
+}
+predicate fn (n: Int): Any {
+    small fn (x: Int): Bool { lt(x, 10) }
+    S type Int where small(%)
+    [S(3), is-err(S(n))]
+}
+g1 over(null)
+g2 forward(5)
+g3 made-inside(5)
+l3 g3(true)
+g4 handed-out(5)
+b4 g4()
+[g1(1), coerce(1), sibling(7), rebind(7), g2(), l3(), b4(), lazy-forward(), pattern([1]), pattern([2]), predicate(30)]"#;
+        for conf in [
+            None,
+            Some(crate::val!({"jit": {"threshold": 1}})),
+            Some(crate::val!({"jit": {"mode": "disabled"}})),
+        ] {
+            assert_eq!(
+                run_text(src, conf),
+                concat!(
+                    "OK:Vec([Vec([Int(1), Null]), Int(4), Vec([Int(2), Int(7)]), Int(7), ",
+                    r#"Int(5), Int(5), Int(5), Int(7), Str("one"), Str("other"), "#,
+                    "Vec([Int(3), Bool(true)])])"
+                )
+            );
+        }
+    }
+
+    #[test]
+    fn a_function_declared_in_a_body_takes_only_its_own_arguments() {
+        // One that reads the body's variables took any number of
+        // arguments. A spread into a lambda was checked by the
+        // interpreter and not by compiled code.
+        let arity = r#"::t ns
+outer fn (k: Int): Any {
+    one fn (a: Any): Any { [a, k] }
+    one("a", "b", "c")
+}
+outer(1)"#;
+        let spread = r#"::t ns
+f fn (): Any {
+    k (a) { a }
+    [k(...[ok(3)]), is-err(k(...[err("boom")]))]
+}
+f()"#;
+        let modes = || {
+            [
+                None,
+                Some(crate::val!({"jit": {"threshold": 1}})),
+                Some(crate::val!({"jit": {"mode": "disabled"}})),
+            ]
+        };
+        for conf in modes() {
+            let out = run_text(arity, conf);
+            assert!(
+                out.contains("expects 1 arguments, got 3") && !out.contains('@'),
+                "{out}"
+            );
+        }
+        for conf in modes() {
+            let out = run_text(spread, conf);
+            assert!(
+                out.contains("boom (an Err passed to parameter `a` of a lambda"),
+                "{out}"
+            );
+        }
     }
 
     #[test]

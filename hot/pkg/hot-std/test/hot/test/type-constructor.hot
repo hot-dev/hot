@@ -48,8 +48,10 @@ meta ["test"] fn () {
         age: Int
     }
 
-    // Missing 'age' field should return Result.Err
-    result Person({name: "Alice"})
+    // Missing 'age' field should return Result.Err. The input is bound
+    // first: given as a literal, the missing field is a compile error.
+    input {name: "Alice"}
+    result Person(input)
 
     assert(is-err(result), "Missing required field should return Result.Err")
 
@@ -71,7 +73,8 @@ meta ["test"] fn () {
     }
 
     // Missing multiple fields
-    result Address({street: "123 Main"})
+    input {street: "123 Main"}
+    result Address(input)
 
     assert(is-err(result), "Missing multiple fields should return Result.Err")
 
@@ -152,10 +155,12 @@ meta ["test"] fn () {
     }
 
     // Nested Config is missing required 'port' field
-    result App({
+    input {
         name: "MyApp",
         config: {host: "localhost"}
-    })
+    }
+
+    result App(input)
 
     assert(is-err(result), "Nested type missing field should return error")
 
@@ -302,7 +307,8 @@ meta ["test"] fn () {
     }
 
     // Pass a string instead of map
-    result Data("not a map")
+    input "not a map"
+    result Data(input)
 
     assert(is-err(result), "Wrong type should return error")
 
@@ -356,7 +362,8 @@ meta ["test"] fn () {
     assert(not(is-err(config2)), "All fields should work")
 
     // Missing required should fail
-    config3 Config({name: "api", ssl: true})
+    partial {name: "api", ssl: true}
+    config3 Config(partial)
     assert(is-err(config3), "Missing required 'port' should fail")
 }
 

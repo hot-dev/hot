@@ -389,7 +389,8 @@ limit: Int fetch-limit() where gt(%, 0)   // binding; `where` may start the next
   plain maps and aren't checked. A failed deep-path assignment through a
   plain map returns the error from the function.
 - An enum's own `where` runs whenever a variant is built. A type declared
-  inside a function body can't have constraints (a compile error).
+  inside a function body is checked the same way; its predicate can't read
+  the function's variables.
 - Refinement values have no type tag: `add(port, 1)` is an `Int`,
   `is-type(443, Port)` runs the predicate, and a `Port =>` match arm is a
   guard. A struct keeps its tag. `is-type` and arms convert nothing:

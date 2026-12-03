@@ -276,6 +276,10 @@ impl FailureState {
     }
 }
 
+/// A local function's name as a scope holds it, and its one signature for
+/// an argument count when it has no other (see `Vm::local_dispatch`).
+type LocalDispatch = (Arc<str>, Option<(FunctionId, usize)>);
+
 /// Thread-safe failure state holder
 #[derive(Debug)]
 pub struct VmFailureState {
@@ -608,6 +612,10 @@ pub struct LexicalScope {
     /// The frame of a call (a function's or a lambda's), not a scope a call
     /// opens inside its frame, such as a flow's.
     call: bool,
+    /// For the scope that holds the captures of a closure over a function
+    /// declared in a body: that function's qualified name. The frames of
+    /// its calls continue their lookups here.
+    closure_of: Option<Arc<str>>,
 }
 
 /// Flow execution context
@@ -734,6 +742,7 @@ impl LexicalScope {
             frame_id: 0,
             link: None,
             call: false,
+            closure_of: None,
         }
     }
 
@@ -745,6 +754,7 @@ impl LexicalScope {
             frame_id: NEXT_FRAME_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
             link: None,
             call: scope_type == ScopeType::Function,
+            closure_of: None,
         }
     }
 
@@ -1362,6 +1372,16 @@ pub struct VirtualMachine {
     /// The name of a binding that was read after its value was taken (see
     /// `note_moved_read`), until the instruction that read it fails.
     moved_read: std::cell::RefCell<Option<String>>,
+    /// The program's closures over functions declared in bodies, by the
+    /// function's qualified name, to their constants: for the first
+    /// `.0` constants of the program (see `stand_in_closure`).
+    local_closures: std::cell::RefCell<(usize, AHashMap<String, usize>)>,
+    /// Where a closure over a function declared in a body sends its call,
+    /// by the function's name: the name as the scope of its captures holds
+    /// it and, when the last call found a signature with no sibling of its
+    /// arity, that signature and its arity. For the functions the program
+    /// had at the count kept with it.
+    local_dispatch: (usize, AHashMap<String, LocalDispatch>),
     /// Failure state (thread-safe for parallel execution)
     failure_state: Arc<VmFailureState>,
     /// Cancellation state (thread-safe for parallel execution)
@@ -1662,6 +1682,8 @@ impl VirtualMachine {
             meta_calls_read: Arc::new(AtomicBool::new(false)),
             run_row_memo: Arc::default(),
             moved_read: std::cell::RefCell::new(None),
+            local_closures: std::cell::RefCell::new((0, AHashMap::new())),
+            local_dispatch: (0, AHashMap::new()),
             failure_state: Arc::new(VmFailureState {
                 failed: AtomicBool::new(false),
                 failure: RwLock::new(None),
@@ -3114,6 +3136,13 @@ impl VirtualMachine {
                                     "VM: Captured '{}' at lambda creation time (unified)",
                                     var_name
                                 );
+                            } else if let Some(own_closure) = self.running_closure(var_name) {
+                                // The function this lambda is created in,
+                                // whose definer has returned: the lambda
+                                // keeps the closure the running call has.
+                                captured_lambda
+                                    .closure_env
+                                    .insert(var_name.clone(), own_closure);
                             } else if let Some(core_fn_name) =
                                 self.lookup_core_function_name(var_name)
                             {
@@ -6336,9 +6365,109 @@ impl VirtualMachine {
             .keys()
             .any(|key| key.starts_with(&prefix));
         if registered {
-            return Ok(crate::lang::runtime::function_ref::function_ref(qualified));
+            return Ok(self
+                .stand_in_closure(&qualified)
+                .unwrap_or_else(|| crate::lang::runtime::function_ref::function_ref(qualified)));
         }
         Err(missing)
+    }
+
+    /// The closure constant of the function `qualified` declared in a body,
+    /// if it has one that carries its name (it captures something).
+    fn local_closure_constant(&self, qualified: &str) -> Option<usize> {
+        let mut known = self.local_closures.borrow_mut();
+        let constants = &self.program.constants;
+        if known.0 > constants.len() {
+            *known = (0, AHashMap::new());
+        }
+        for (index, constant) in constants.iter().enumerate().skip(known.0) {
+            if let crate::lang::bytecode::Constant::Val(Val::Box(boxed)) = constant
+                && let Some(lambda) = boxed
+                    .as_any()
+                    .downcast_ref::<crate::lang::bytecode::LambdaInfo>()
+                && let Some(name) = &lambda.overloads
+            {
+                known.1.insert(name.clone(), index);
+            }
+        }
+        known.0 = constants.len();
+        known.1.get(qualified).copied()
+    }
+
+    /// The scope that holds the captures of a closure over `qualified`, if
+    /// the running code is inside a call of it: found the way a name is,
+    /// through frames and their links.
+    fn closure_scope_in_reach(&self, qualified: &str) -> Option<usize> {
+        let mut idx = self.scope_stack.len();
+        while idx > 0 {
+            idx -= 1;
+            let scope = &self.scope_stack[idx];
+            if scope.closure_of.as_deref() == Some(qualified) {
+                return Some(idx);
+            }
+            if scope.is_boundary {
+                return None;
+            }
+            if let Some(link) = scope.link {
+                match self.live_link_target(link) {
+                    Some(target) if target < idx => idx = target + 1,
+                    _ => return None,
+                }
+            }
+        }
+        None
+    }
+
+    /// The closure of the function `name` declared in a body, when the
+    /// running code is inside a call of it.
+    pub(crate) fn running_closure(&self, name: &str) -> Option<Val> {
+        if !crate::lang::compiler::local_names::is_local_name(name) {
+            return None;
+        }
+        let qualified = format!("{}/{}", self.current_namespace, name);
+        self.closure_scope_in_reach(&qualified)?;
+        self.stand_in_closure(&qualified)
+    }
+
+    /// A closure over the function `qualified` declared in a body, made
+    /// where its own is out of reach (see `load_variable`). Inside a call
+    /// of the function it holds what that call's closure holds. Elsewhere
+    /// it captures by name from the running code, which holds what the
+    /// function reads when it was declared above it (see the compiler's
+    /// `local_function_captures`).
+    fn stand_in_closure(&self, qualified: &str) -> Option<Val> {
+        let constant = self.local_closure_constant(qualified)?;
+        let crate::lang::bytecode::Constant::Val(Val::Box(boxed)) =
+            self.program.constants.get(constant)?
+        else {
+            return None;
+        };
+        let mut closure = boxed
+            .as_any()
+            .downcast_ref::<crate::lang::bytecode::LambdaInfo>()?
+            .clone();
+        closure.closure_env.clear();
+        let captures = closure.code();
+        match self.closure_scope_in_reach(qualified) {
+            Some(index) => {
+                let scope = &self.scope_stack[index];
+                for name in &captures.capture_vars {
+                    if let Some(value) = scope.variables.get(name) {
+                        closure.closure_env.insert(name.clone(), value.clone());
+                    }
+                }
+                closure.defining_frame = scope.link;
+            }
+            None => {
+                for name in &captures.capture_vars {
+                    if let Some(value) = self.lookup_in_current_call(name) {
+                        closure.closure_env.insert(name.clone(), value);
+                    }
+                }
+                closure.defining_frame = self.current_frame_link();
+            }
+        }
+        Some(Val::Box(Box::new(closure)))
     }
 
     /// A binding visible from the current frame: what a lambda created here
@@ -7228,6 +7357,43 @@ impl VirtualMachine {
         }
         let callee = self.get_register(function_register)?.clone();
         self.prepare_call_args(CallTarget::Value(&callee), args)
+    }
+
+    /// The arguments of a spread call (`f(a, ...rest)`) to the value
+    /// `function`, prepared for it: `spread` says which of `given` are
+    /// spread. A spread operand must be a Vec; its items and the other
+    /// arguments reach the callee as the arguments of any call do.
+    pub(crate) fn spread_call_args(
+        &mut self,
+        function: &Val,
+        given: Vec<Val>,
+        spread: impl Fn(usize) -> bool,
+    ) -> VmResult<Vec<Val>> {
+        let mut args = Vec::with_capacity(given.len());
+        for (index, arg) in given.into_iter().enumerate() {
+            if !spread(index) {
+                args.push(arg);
+                continue;
+            }
+            // The spread operand is consumed: it must be a Vec.
+            let unwrapped = self.unwrap_result_if_ok(&arg)?;
+            match self.resolve_call_arg(unwrapped)? {
+                Val::Vec(items) => args.extend(items.iter().cloned()),
+                other => {
+                    return Err(VmError::runtime(format!(
+                        "Cannot spread non-vector value: {:?}",
+                        other
+                    )));
+                }
+            }
+        }
+        if !args.iter().any(Self::is_result_shaped) {
+            return args
+                .into_iter()
+                .map(|arg| self.prepare_call_arg(arg))
+                .collect();
+        }
+        self.prepare_call_args(CallTarget::Value(function), args)
     }
 
     /// Which arguments of a call to `target` pass as they are.
@@ -10437,7 +10603,8 @@ impl VirtualMachine {
                 .unwrap_or_else(|| {
                     format!(
                         "Function '{}' expects {} arguments, got {arg_count}",
-                        function.name, function.arity
+                        crate::lang::compiler::local_names::written_name(&function.name),
+                        function.arity
                     )
                 }),
         )
@@ -10463,9 +10630,12 @@ impl VirtualMachine {
             .collect();
         counts.sort();
         counts.dedup();
+        // A function declared in a body goes by the name it is written
+        // with.
+        let shown = crate::lang::compiler::local_names::written_name(qualified_name);
         (!counts.is_empty()).then(|| {
             format!(
-                "Function '{qualified_name}' expects {} arguments, got {arity}",
+                "Function '{shown}' expects {} arguments, got {arity}",
                 counts.join(" or ")
             )
         })
@@ -10988,13 +11158,44 @@ impl VirtualMachine {
         name: &str,
         args: CallArgs<'_>,
     ) -> VmResult<Val> {
+        let functions = self.program.functions.len();
+        if self.local_dispatch.0 != functions {
+            self.local_dispatch = (functions, AHashMap::new());
+        }
+        let (held_name, sole) = match self.local_dispatch.1.get(name) {
+            Some((held, sole)) => (Arc::clone(held), *sole),
+            None => {
+                let held: Arc<str> = Arc::from(name);
+                self.local_dispatch
+                    .1
+                    .insert(name.to_string(), (Arc::clone(&held), None));
+                (held, None)
+            }
+        };
         let mut scope = LexicalScope::new(ScopeType::Function, Some(self.scope_stack.len()));
         scope.link = lambda.defining_frame;
-        for (var_name, value) in &lambda.closure_env {
-            // A placeholder the creation couldn't fill is looked up through
-            // the link instead.
-            if !matches!(value, Val::Null) {
-                scope.variables.insert(var_name.clone(), value.clone());
+        scope.closure_of = Some(held_name);
+        let definer = lambda
+            .defining_frame
+            .and_then(|link| self.live_link_target(link));
+        for var_name in &lambda.code().capture_vars {
+            match lambda.closure_env.get(var_name) {
+                Some(value) if !matches!(value, Val::Null) => {
+                    scope.variables.insert(var_name.clone(), value.clone());
+                }
+                // Null is a value captured as null, or what the creation
+                // left for a name it couldn't resolve: a function declared
+                // further down the body. While the definer's call is live
+                // the name is read there, through the link.
+                captured => {
+                    let late =
+                        definer.and_then(|target| self.lookup_in_definer_call(target, var_name));
+                    if late.is_none()
+                        && let Some(null) = captured
+                    {
+                        scope.variables.insert(var_name.clone(), null.clone());
+                    }
+                }
             }
         }
         let args = match args {
@@ -11003,10 +11204,93 @@ impl VirtualMachine {
         };
         let depth = self.scope_stack.len();
         self.scope_stack.push(scope);
-        let function = Val::Str(Arc::from(name));
-        let result = self.call_function_val(&function, args);
+        let result = match sole {
+            Some((function_id, arity)) if arity == args.len() => {
+                self.execute_compiled_user_function_given(function_id, args)
+            }
+            _ => match self.find_best_function_overload(name, &args) {
+                Some(function_id) => match self.overload_for_args(function_id, &args) {
+                    Ok(fitting) => {
+                        if fitting.is_none()
+                            && self.is_sole_signature(function_id, args.len())
+                            && let Some(entry) = self.local_dispatch.1.get_mut(name)
+                        {
+                            entry.1 = Some((function_id, args.len()));
+                        }
+                        self.execute_compiled_user_function_given(
+                            fitting.unwrap_or(function_id),
+                            args,
+                        )
+                    }
+                    Err(error) => Err(error),
+                },
+                // No signature takes these arguments: the call by name says so.
+                None => self.call_function_val(&Val::Str(Arc::from(name)), args),
+            },
+        };
         self.scope_stack.truncate(depth);
         result
+    }
+
+    /// Whether a call with `args` of the closure over the function `name`,
+    /// declared in a body, can run the closure's own code, as a lambda's
+    /// runs: the function takes exactly these arguments as they are (see
+    /// `BytecodeProgram::direct_locals`). Any other call goes to the
+    /// function registered under the name, for what a call of a function
+    /// does with its arguments.
+    fn runs_direct(&self, name: &str, args: &[Val]) -> bool {
+        self.program.direct_locals.get(name).is_some_and(|types| {
+            types.len() == args.len()
+                && types.iter().zip(args).all(|(declared, arg)| {
+                    if declared.is_empty() {
+                        !arg.is_err() && !arg.is_ok()
+                    } else {
+                        declared == Self::val_type_name(arg)
+                    }
+                })
+        })
+    }
+
+    /// Whether `function_id` is the one signature its name has for `count`
+    /// arguments, whatever their types.
+    fn is_sole_signature(&mut self, function_id: FunctionId, count: usize) -> bool {
+        let fixed = self
+            .program
+            .functions
+            .get(function_id as usize)
+            .is_some_and(|info| !info.is_variadic && info.arity as usize == count);
+        fixed && self.overload_set(function_id).is_none()
+    }
+
+    /// Where the frame of a call to `function_id`, a function declared in a
+    /// body, continues its name lookups: the scope that holds its closure's
+    /// captures. A call through the closure has it right below; a call from
+    /// the function's own body has it as its own frame's link. Without it
+    /// the frame would read a captured name from its caller's frames, where
+    /// a parameter or a later binding of the name stands in for it.
+    fn closure_scope_link(
+        &self,
+        function_id: FunctionId,
+    ) -> Option<crate::lang::bytecode::FrameLink> {
+        let name = self
+            .program
+            .functions
+            .get(function_id as usize)?
+            .name
+            .as_str();
+        let holds_captures =
+            |index: usize| self.scope_stack[index].closure_of.as_deref() == Some(name);
+        let link = |index: usize| crate::lang::bytecode::FrameLink {
+            scope: (index, self.scope_stack[index].frame_id),
+            boundary: None,
+        };
+        let top = self.scope_stack.len().checked_sub(1)?;
+        if holds_captures(top) {
+            return Some(link(top));
+        }
+        let caller = self.scope_stack.iter().rposition(|scope| scope.call)?;
+        let target = self.live_link_target(self.scope_stack[caller].link?)?;
+        holds_captures(target).then(|| link(target))
     }
 
     /// Run a lambda on arguments its caller lends or gives up; a given
@@ -11050,7 +11334,9 @@ impl VirtualMachine {
             }
         };
 
-        if let Some(name) = &lambda_info_ref.overloads {
+        if let Some(name) = &lambda_info_ref.overloads
+            && !self.runs_direct(name, args.as_slice())
+        {
             return self.execute_overloaded_lambda(lambda_info_ref, name, args);
         }
 
@@ -11369,6 +11655,12 @@ impl VirtualMachine {
                                             "VM: Captured '{}' at inner lambda creation time (unified)",
                                             var_name
                                         );
+                                    } else if let Some(own_closure) = self.running_closure(var_name)
+                                    {
+                                        // See the main loop's capture.
+                                        captured_lambda
+                                            .closure_env
+                                            .insert(var_name.clone(), own_closure);
                                     } else if let Some(core_fn_name) =
                                         self.lookup_core_function_name(var_name)
                                     {
@@ -11652,8 +11944,11 @@ impl VirtualMachine {
             }
             // The compiled call's frame, as an interpreted call has.
             let is_boundary = !self.program.local_functions.contains(&function_id);
-            self.scope_stack
-                .push(LexicalScope::call_frame(param_names, args, is_boundary));
+            let mut frame = LexicalScope::call_frame(param_names, args, is_boundary);
+            if !is_boundary {
+                frame.link = self.closure_scope_link(function_id);
+            }
+            self.scope_stack.push(frame);
         }
 
         let result = {
@@ -11711,11 +12006,11 @@ impl VirtualMachine {
                     }
                 })
                 .collect();
-            self.scope_stack.push(LexicalScope::call_frame(
-                param_names,
-                &frame_args,
-                is_boundary,
-            ));
+            let mut frame = LexicalScope::call_frame(param_names, &frame_args, is_boundary);
+            if !is_boundary {
+                frame.link = self.closure_scope_link(function_id);
+            }
+            self.scope_stack.push(frame);
         }
 
         let result = {
@@ -11765,8 +12060,14 @@ impl VirtualMachine {
         let Some(lambda_info) = lambda_info else {
             return Ok(Err(args));
         };
-        // A lambda with overloads runs the signature its call reaches.
-        if lambda_info.is_lazy_param || lambda_info.overloads.is_some() {
+        // A lambda with overloads runs the signature its call reaches,
+        // unless these arguments reach its own code as they are.
+        if lambda_info.is_lazy_param
+            || lambda_info
+                .overloads
+                .as_deref()
+                .is_some_and(|name| !self.runs_direct(name, &args))
+        {
             return Ok(Err(args));
         }
 
@@ -12401,6 +12702,12 @@ impl VirtualMachine {
             );
             let is_boundary = !self.program.local_functions.contains(&function_id);
             function_scope.is_boundary = is_boundary;
+            let closure_link = if is_boundary {
+                None
+            } else {
+                self.closure_scope_link(function_id)
+            };
+            function_scope.link = closure_link;
 
             // Bind parameters to arguments (handle argument count mismatch gracefully)
             // For variadic functions, the last param collects all remaining args as a Vec
@@ -12540,6 +12847,7 @@ impl VirtualMachine {
                             self.scope_stack.truncate(saved_scope_depth);
                             let mut frame = LexicalScope::new(ScopeType::Function, None);
                             frame.is_boundary = is_boundary;
+                            frame.link = closure_link;
                             for (i, param_name) in function_param_names.iter().enumerate() {
                                 // The tail call's arguments are this
                                 // frame's alone: it binds them by moving.

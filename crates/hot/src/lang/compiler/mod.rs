@@ -707,6 +707,12 @@ impl Compiler {
             return (core_path, true);
         }
 
+        // A type declared in a function body, under the name the compiler
+        // gave it.
+        if self.constraint_type_defs.contains_key(&local_path) {
+            return (local_path, true);
+        }
+
         // Not found - assume local (for function-scoped types)
         (local_path, false)
     }
@@ -914,11 +920,19 @@ impl Compiler {
                     self.namespace_values
                         .insert(format!("{}/{}", namespace_str, var.sym.name()));
                 }
-                // Check if this is a function definition
+                // The function, and those declared in bodies inside it: a
+                // call can come before the declaration it reaches.
+                let mut functions: Vec<(&str, &[FnDef], bool)> = Vec::new();
                 if let Value::Fn(fn_defs) = value {
-                    let func_name = var.sym.name();
+                    functions.push((var.sym.name(), fn_defs, Self::is_core_var(var)));
+                }
+                local_names::for_each_local(value, &mut |name, bound| {
+                    if let Value::Fn(fn_defs) = bound {
+                        functions.push((name, fn_defs, false));
+                    }
+                });
+                for (func_name, fn_defs, is_core) in functions {
                     let qualified_name = format!("{}/{}", namespace_str, func_name);
-                    let is_core = Self::is_core_var(var);
 
                     // Process each arity variant of the function
                     for fn_def in fn_defs {
@@ -5476,8 +5490,16 @@ impl Compiler {
             .map(|arg| arg.var.sym.name().to_string())
             .collect();
 
-        // Analyze lambda body for free variables (closure capture)
-        let capture_vars = self.analyze_free_variables(&lambda.body, &parameters);
+        // Analyze lambda body for free variables (closure capture). A
+        // function declared further down the enclosing body has no closure
+        // yet: the lambda captures what it reads, as a function declared
+        // here would (see `local_function_captures`).
+        let mut capture_vars = self.analyze_free_variables(&lambda.body, &parameters);
+        for name in self.forward_function_captures(&capture_vars) {
+            if !capture_vars.contains(&name) && !parameters.contains(&name) {
+                capture_vars.push(name);
+            }
+        }
 
         tracing::trace!(
             "Compiler: Lambda parameters: {:?}, captured variables: {:?}",
@@ -6059,6 +6081,39 @@ impl Compiler {
         captures
     }
 
+    /// What the functions among `free` that are declared further down the
+    /// enclosing body read, and those they reach in turn.
+    fn forward_function_captures(&self, free: &[String]) -> Vec<String> {
+        let mut captures: Vec<String> = Vec::new();
+        let mut reached: Vec<String> = Vec::new();
+        let mut pending: Vec<String> = free
+            .iter()
+            .filter(|name| {
+                local_names::is_local_name(name)
+                    && !self.local_function_names.iter().any(|f| f == *name)
+            })
+            .cloned()
+            .collect();
+        while let Some(name) = pending.pop() {
+            if reached.contains(&name) {
+                continue;
+            }
+            let qualified = format!("{}/{}", self.current_namespace, name);
+            if let Some(defs) = self.local_function_defs.get(&qualified) {
+                for read in self.free_variables_of(defs) {
+                    if local_names::is_local_name(&read) {
+                        pending.push(read.clone());
+                    }
+                    if !captures.contains(&read) {
+                        captures.push(read);
+                    }
+                }
+            }
+            reached.push(name);
+        }
+        captures
+    }
+
     /// Record whether the function `var_name` declared in a body reads a
     /// local of that body (see `calls_closure`): a parameter, a variable,
     /// or another function declared there that does.
@@ -6125,6 +6180,46 @@ impl Compiler {
             compiled?;
         }
         Ok(ids)
+    }
+
+    /// The types a call's arguments must already have for the closure of
+    /// the function `var_name`, declared in a body, to run its code itself
+    /// (see `BytecodeProgram::direct_locals`): one per parameter, empty for
+    /// any type.
+    ///
+    /// `None` when every call needs what the function's dispatch does: a
+    /// choice of signature, a lazy or `Result` parameter, an arrow to a
+    /// declared type, or a frame apart from the closure's captures for a
+    /// call back to itself.
+    fn direct_parameters(&self, var_name: &str, function_defs: &[FnDef]) -> Option<Vec<String>> {
+        const PLAIN: [&str; 4] = ["Int", "Dec", "Str", "Bool"];
+        let [fn_def] = function_defs else {
+            return None;
+        };
+        let plain_return = match fn_def.return_type.as_deref() {
+            None | Some("Any") => true,
+            Some(declared) => PLAIN.contains(&declared),
+        };
+        if fn_def.args.variadic
+            || !plain_return
+            || result_param_flags(&fn_def.args).is_some()
+            || self
+                .free_variables_of(function_defs)
+                .iter()
+                .any(|name| name == var_name)
+        {
+            return None;
+        }
+        fn_def
+            .args
+            .args
+            .iter()
+            .map(|arg| match arg.type_annotation.as_deref() {
+                _ if arg.lazy => None,
+                None | Some("Any") => Some(String::new()),
+                Some(declared) => PLAIN.contains(&declared).then(|| declared.to_string()),
+            })
+            .collect()
     }
 
     /// Load the closure of a function declared in a body that a lambda's
@@ -6254,7 +6349,18 @@ impl Compiler {
                         .iter()
                         .any(|instruction| matches!(instruction, Instruction::TailCall { .. }))
                 });
-            if calls_itself_last {
+            // So does one that reads its definer's variables: its calls go
+            // through its closure, and take what a call of a function takes
+            // (arrows to its parameter types, lazy and `Result` parameters,
+            // an arity that fits).
+            if calls_itself_last || self.capturing_local_functions.contains(var_name) {
+                if !calls_itself_last
+                    && let Some(types) = self.direct_parameters(var_name, function_defs)
+                {
+                    self.program
+                        .direct_locals
+                        .insert(function_name.clone(), types);
+                }
                 return self.load_overloaded_lambda(
                     &function_name,
                     function_defs,
@@ -6401,20 +6507,18 @@ impl Compiler {
         let newtype_def = if is_core_type || has_struct_fields || type_def.variants.is_some() {
             None
         } else {
-            // A type declared in a function body is its own declaration: one
-            // at the top of the namespace may share its name.
-            if self.in_function_body() {
-                Some(type_def)
-            } else {
-                self.constraint_type_defs.get(&qualified)
-            }
-            .filter(|def| {
-                def.constructor_functions.is_some()
-                    && def.type_alias.is_some()
-                    && def.fields.is_none()
-                    && def.variants.is_none()
-            })
-            .cloned()
+            // A type declared in a block at the top of a namespace is known
+            // by this declaration alone.
+            self.constraint_type_defs
+                .get(&qualified)
+                .or_else(|| self.in_function_body().then_some(type_def))
+                .filter(|def| {
+                    def.constructor_functions.is_some()
+                        && def.type_alias.is_some()
+                        && def.fields.is_none()
+                        && def.variants.is_none()
+                })
+                .cloned()
         };
         let newtype_base_key = newtype_def.as_ref().and_then(|def| {
             def.type_alias.as_ref().map(|base| {
@@ -6676,6 +6780,13 @@ impl Compiler {
         self.current_function_name.is_some() || self.lambda_body
     }
 
+    /// Whether the type `qualified` being declared has no declaration of
+    /// its own among the program's types. One declared in a function body
+    /// has, under the name the compiler gave it (`::ns/Pt@f`).
+    fn shares_namespace_name(&self, qualified: &str) -> bool {
+        self.in_function_body() && !self.constraint_type_defs.contains_key(qualified)
+    }
+
     /// Record a type's kind.
     fn record_type_meta(&mut self, qualified: String, meta: crate::lang::bytecode::TypeMeta) {
         self.program.type_meta.insert(qualified, meta);
@@ -6760,10 +6871,10 @@ impl Compiler {
         );
 
         // An update of the variant checks its payload and enum; building it
-        // checks the enum's `where`. An enum declared in a function body has
-        // the qualified name of one declared at the top of its namespace,
-        // whose specs aren't its own.
-        let enum_check = if self.in_function_body() {
+        // checks the enum's `where`. An enum declared in a block of a
+        // lambda at the top of a namespace has the qualified name of one
+        // declared at the top, whose specs aren't its own.
+        let enum_check = if self.shares_namespace_name(type_name) {
             None
         } else {
             self.register_variant_spec(type_name, &constructor_name, variant.type_ref.as_deref())
@@ -7081,10 +7192,10 @@ impl Compiler {
         // `where` constraints: a constrained alias checks the value and keeps
         // it a plain base value; a constrained struct checks the value it
         // built, as an alias does whose contents need building. A type
-        // declared in a function body has the qualified name of one declared
-        // at the top of its namespace, whose constraints aren't its own (its
-        // own go unchecked, see `local-type-constraint`).
-        let local = self.in_function_body();
+        // declared in a block of a lambda at the top of a namespace has the
+        // qualified name of one declared at the top, whose constraints
+        // aren't its own.
+        let local = self.shares_namespace_name(&type_tag_name);
         let check = if local {
             None
         } else {
@@ -10409,9 +10520,12 @@ impl Compiler {
                 _ => "_value".to_string(),
             }
         } else {
+            // A type declared in a function body goes by the name it is
+            // written with.
+            let written = |type_name: &str| local_names::written_name(type_name).to_string();
             match (type_name, variant) {
-                (Some(type_name), Some(variant)) => format!("{}.{}", type_name, variant),
-                (Some(type_name), None) => type_name.clone(),
+                (Some(type_name), Some(variant)) => format!("{}.{}", written(type_name), variant),
+                (Some(type_name), None) => written(type_name),
                 (None, Some(variant)) => variant.clone(),
                 (None, None) => "_".to_string(),
             }

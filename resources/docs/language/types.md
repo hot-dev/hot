@@ -351,6 +351,12 @@ and code outside the function can't name it. Its values can still leave the
 function. They print with the name Hot gives the type, such as `::app/Point@f`
 for `Point` declared in `f`.
 
+In its function it works as a namespace type does: constraints are checked,
+`match` arms can name it and its variants, and a separate `Point type fn (...)`
+in the same block adds constructors to it. A constructor declared that way
+can't read the function's variables. Arrows (`A -> B`) still belong at the top
+of a namespace.
+
 ### Empty Types (Markers)
 
 Types with no fields work as markers or tags:

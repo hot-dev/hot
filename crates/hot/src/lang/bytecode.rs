@@ -1347,6 +1347,13 @@ pub struct BytecodeProgram {
     /// For each function with a parameter declared `Result`, which ones are.
     /// Such a parameter receives its argument as it is, an Err included.
     pub result_params: AHashMap<FunctionId, Vec<bool>>,
+    /// The functions declared in a body whose closure can run a call by
+    /// its own code instead of through the function registered under its
+    /// name, by that name: for each parameter, the type an argument must
+    /// already have (empty for any). A call with other arguments needs what
+    /// the function's dispatch does, such as an arrow or an arity error.
+    #[serde(default)]
+    pub direct_locals: AHashMap<String, Vec<String>>,
     /// Each declared type's kind, by qualified name: records, enums and
     /// their variants, newtypes, aliases and unions.
     pub type_meta: AHashMap<String, TypeMeta>,
@@ -1822,6 +1829,7 @@ impl BytecodeProgram {
             constraint_types: Vec::new(),
             local_functions: AHashSet::new(),
             result_params: AHashMap::new(),
+            direct_locals: AHashMap::new(),
             type_meta: AHashMap::new(),
             constant_index: AHashMap::new(),
             jit_shared: JitShareSlot::default(),

@@ -4871,12 +4871,19 @@ unsafe extern "C" fn hot_jit_populate_closure(
         for i in 0..n {
             let name_raw = unsafe { *names_ptr.add(i) };
             let value_raw = unsafe { *values_ptr.add(i) };
+            let name_val = unsafe { &*(name_raw as *const Val) };
             // A name that didn't resolve stays uncaptured (see
-            // `hot_jit_lookup_var`).
+            // `hot_jit_lookup_var`), but for the function this lambda is
+            // created in, whose closure the running call has.
             if value_raw == 0 {
+                if let Val::Str(name) = name_val
+                    && !vm_ptr.is_null()
+                    && let Some(own_closure) = unsafe { &*vm_ptr }.running_closure(name)
+                {
+                    captured.closure_env.insert(name.to_string(), own_closure);
+                }
                 continue;
             }
-            let name_val = unsafe { &*(name_raw as *const Val) };
             let value_val = unsafe { &*(value_raw as *const Val) };
             if let Val::Str(name) = name_val {
                 captured
@@ -5293,31 +5300,22 @@ unsafe fn hot_jit_call_with_spread_body(
     let mask = spread_mask as u64;
 
     let error_capture = vm.error_capture_active;
-    let mut expanded_args = Vec::new();
-    for i in 0..count {
-        let kind = unsafe { *args_ptr.add(i * 2) };
-        let raw = unsafe { *args_ptr.add(i * 2 + 1) };
-        let val = unsafe { decode_helper_val(kind, raw) };
-        let val = match vm.unwrap_result_if_ok(&val) {
-            Ok(val) => val,
-            Err(err) => return vm_error_to_owned_val(err, error_capture),
-        };
-        if (mask >> i) & 1 == 1 {
-            if let Val::Vec(elements) = &val {
-                for elem in elements.iter() {
-                    expanded_args.push(elem.clone());
-                }
-            } else {
-                expanded_args.push(val);
-            }
-        } else {
-            expanded_args.push(val);
-        }
-    }
+    let given: Vec<Val> = (0..count)
+        .map(|i| {
+            let kind = unsafe { *args_ptr.add(i * 2) };
+            let raw = unsafe { *args_ptr.add(i * 2 + 1) };
+            unsafe { decode_helper_val(kind, raw) }
+        })
+        .collect();
 
-    // The register holds what the interpreter's `CallWithSpread` finds
-    // there: a name, which may be a local's, or a function value.
+    // The callee is whatever the register held: a name, a FunctionRef, or a
+    // closure, which has no name to look up. Its arguments are prepared as
+    // the interpreter's `CallWithSpread` prepares them.
     let function_val = unsafe { &*(name_ptr as *const Val) }.clone();
+    let expanded_args = match vm.spread_call_args(&function_val, given, |i| (mask >> i) & 1 == 1) {
+        Ok(args) => args,
+        Err(err) => return vm_error_to_owned_val(err, error_capture),
+    };
     match vm.call_register_value(function_val, expanded_args) {
         Ok(result) => new_owned_val(result),
         Err(err) => vm_error_to_owned_val(err, error_capture),

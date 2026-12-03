@@ -2847,38 +2847,38 @@ mod integration_tests {
         }
     }
 
-    /// A type declared in a function body gets no constraint specs, so every
-    /// constrained form of one is rejected: a closed literal union and an
-    /// inline `where` on a field, as well as a `where` of its own. An open
-    /// union and a plain record are fine.
+    /// A type declared in a function body is checked as one at the top of
+    /// the namespace is: a literal that fails its constraint is a compile
+    /// error, whether the constraint is a literal union, an inline `where`
+    /// on a field or a payload, or a `where` of its own.
     #[test]
-    fn test_where_rejects_constrained_local_types() {
-        for (body, constraint) in [
-            ("F type \"a\" | \"b\"", "literal union"),
+    fn test_where_checks_constrained_local_types() {
+        for (types, failing, passing) in [
+            ("F type \"a\" | \"b\"", "F(\"c\")", "F(\"a\")"),
             (
                 "R type { n: Int where gt(%, 0) }",
-                "inline `where` constraint",
+                "R({n: -1})",
+                "R({n: 1})",
             ),
-            (
-                "E enum { V(Int where gt(%, 0)) }",
-                "inline `where` constraint",
-            ),
-            ("P type Int where gt(%, 0)", "`where` constraint"),
+            ("E enum { V(Int where gt(%, 0)) }", "E.V(-1)", "E.V(1)"),
+            ("P type Int where gt(%, 0)", "P(-1)", "P(1)"),
         ] {
-            let source = format!("::test ns\nf fn (): Any {{\n  {body}\n  1\n}}\n");
-            let errors = compile_and_get_type_errors(&source);
-            assert!(
-                errors.iter().any(|e| format!("{e:?}").contains(constraint)),
-                "Expected a local {constraint} error for {body}. Got: {errors:?}"
-            );
-        }
-        for body in ["F type open \"a\" | \"b\"", "R type { n: Int }"] {
-            let source = format!("::test ns\nf fn (): Any {{\n  {body}\n  1\n}}\n");
-            let errors = compile_and_get_type_errors(&source);
-            assert!(
-                !has_constraint_code(&errors, "unsupported-constraint"),
-                "Expected no error for {body}. Got: {errors:?}"
-            );
+            for (call, fails) in [(failing, true), (passing, false)] {
+                let local = format!("::test ns\nf fn (): Any {{\n  {types}\n  {call}\n}}\n");
+                let top = format!("::test ns\n{types}\nf fn (): Any {{\n  {call}\n}}\n");
+                for source in [local, top] {
+                    let errors = compile_and_get_type_errors(&source);
+                    assert_eq!(
+                        has_constraint_code(&errors, "constraint-violation"),
+                        fails,
+                        "{source}\nGot: {errors:?}"
+                    );
+                    assert!(
+                        !has_constraint_code(&errors, "unsupported-constraint"),
+                        "{source}\nGot: {errors:?}"
+                    );
+                }
+            }
         }
     }
 
@@ -7100,24 +7100,68 @@ f fn (): Bool {
         assert!(errors.is_empty(), "{errors:?}");
     }
 
-    /// An error about a local type names the type, and the function it
-    /// is declared in, as written.
+    /// A `where` predicate is checked wherever a value of its type is
+    /// made, so it can call a function declared in its body, but not one
+    /// that reads the body's variables.
+    #[test]
+    fn a_predicate_cannot_reach_a_variable_of_its_body() {
+        let (errors, _) = check(
+            "::test ns
+f fn (n: Int): Any {
+  small fn (x: Int): Bool { lt(x, 10) }
+  S type Int where small(%)
+  S(n)
+}
+",
+        );
+        assert!(errors.is_empty(), "{errors:?}");
+        for helper in [
+            "under fn (x: Int): Bool { lt(x, k) }",
+            "inner fn (x: Int): Bool { lt(x, k) }\n  under fn (x: Int): Bool { inner(x) }",
+        ] {
+            let (errors, _) = check(&format!(
+                "::test ns
+f fn (k: Int): Any {{
+  {helper}
+  x: Int where under(%) 9
+  x
+}}
+"
+            ));
+            assert_eq!(codes(&errors), vec!["invalid-constraint"], "{errors:?}");
+            let text = format!("{errors:?}");
+            assert!(text.contains("reads `k`") && !text.contains('@'), "{text}");
+        }
+        // A name the function binds itself is its own.
+        let (errors, _) = check(
+            "::test ns
+f fn (k: Int): Any {
+  under fn (x: Int): Bool {
+    k 10
+    lt(x, k)
+  }
+  x: Int where under(%) 9
+  x
+}
+",
+        );
+        assert!(errors.is_empty(), "{errors:?}");
+    }
+
+    /// An error about a local type names the type as written.
     #[test]
     fn errors_name_a_local_type_as_written() {
         let (errors, _) = check(
             "::test ns
 f fn (): Any {
   Pos type Int where gt(%, 0)
-  Pos(1)
+  Pos(-1)
 }
 ",
         );
-        assert_eq!(codes(&errors), vec!["unsupported-constraint"], "{errors:?}");
+        assert_eq!(codes(&errors), vec!["constraint-violation"], "{errors:?}");
         let text = format!("{errors:?}");
-        assert!(
-            text.contains("`Pos`") && text.contains("`f`") && !text.contains('@'),
-            "{text}"
-        );
+        assert!(text.contains("`Pos`") && !text.contains('@'), "{text}");
     }
 
     /// The checker's findings for `body` in a function: with `types`

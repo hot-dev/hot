@@ -56,9 +56,12 @@ a literal union, or refine its type inline, as in
 ``constructor of `Due.Hours` failed `gt(%, 0)` ``. A `where` after an enum's
 closing brace is checked each time one of its variants is built.
 
-A type declared inside a function body can't have constraints: a `where`, or a
-closed literal union, there is a compile error. Declare the type at the top of
-the namespace.
+A type declared inside a function body is checked as one declared at the top
+of the namespace is: its `where`, its fields and payloads, and a closed literal
+union. Its predicate can call a function declared above it in the same body.
+It can't read the body's variables, directly or through such a function: a
+predicate runs wherever a value of the type is made, which can be after the
+body has returned.
 
 ## Bindings
 

@@ -214,7 +214,7 @@ const REMOVED_RESULT_MODIFIER_MSG: &str = "The |map, |vec, and |one result modif
 /// Parse a type annotation string (the `Display` form of a type expression)
 /// back into a type expression.
 pub(crate) fn parse_type_annotation(annotation: &str) -> Option<TypeExpr> {
-    let mut lexer = Lexer::new(annotation);
+    let mut lexer = Lexer::for_annotation(annotation);
     let tokens = lexer.tokenize();
     if !lexer.errors().is_empty() {
         return None;

@@ -470,22 +470,30 @@ impl Compiler {
             }
             for (var, value) in &namespace.scope.vars {
                 let name = var.sym.name();
-                match value {
-                    crate::lang::ast::Value::TypeDef(type_def) => {
-                        let qualified = format!("{ns_path}/{name}");
-                        // `A type { … } where …` and a separate `A type fn
-                        // (…)` declare one type, in either order.
-                        match self.constraint_type_defs.get_mut(&qualified) {
-                            Some(earlier) if declared.contains(&qualified) => {
-                                merge_type_declaration(earlier, type_def);
-                            }
-                            _ => {
-                                self.constraint_type_defs
-                                    .insert(qualified.clone(), type_def.clone());
-                                declared.insert(qualified);
-                            }
+                // `A type { … } where …` and a separate `A type fn (…)`
+                // declare one type, in either order.
+                let mut declare = |name: &str, type_def: &crate::lang::ast::TypeDef| {
+                    let qualified = format!("{ns_path}/{name}");
+                    match self.constraint_type_defs.get_mut(&qualified) {
+                        Some(earlier) if declared.contains(&qualified) => {
+                            merge_type_declaration(earlier, type_def);
+                        }
+                        _ => {
+                            self.constraint_type_defs
+                                .insert(qualified.clone(), type_def.clone());
+                            declared.insert(qualified);
                         }
                     }
+                };
+                // A type declared in a function body is a type of its own,
+                // under the name the compiler gave it.
+                super::local_names::for_each_local(value, &mut |local, bound| {
+                    if let crate::lang::ast::Value::TypeDef(type_def) = bound {
+                        declare(local, type_def);
+                    }
+                });
+                match value {
+                    crate::lang::ast::Value::TypeDef(type_def) => declare(name, type_def),
                     crate::lang::ast::Value::Ref(crate::lang::ast::Ref::Ns(ns_ref)) => {
                         if let Some(target) = &ns_ref.function_name {
                             let target_ns = namespace

@@ -88,15 +88,41 @@ pub(super) fn display(text: &mut String, names: &[String]) {
     }
 }
 
+/// `text` with the local declarations that `sources` name (a type tag, an
+/// annotation, a function's name) shown by their written names.
+pub fn show_written(text: &mut String, sources: &[&str]) {
+    if !text.contains(SEPARATOR) {
+        return;
+    }
+    let part_of_name = |c: char| is_name_char(c) || c == SEPARATOR || c == '#';
+    let mut names: Vec<String> = sources
+        .iter()
+        .flat_map(|source| source.split(|c: char| !part_of_name(c)))
+        .filter(|name| is_local_name(name))
+        .map(str::to_string)
+        .collect();
+    names.sort_by(|a, b| b.len().cmp(&a.len()).then_with(|| a.cmp(b)));
+    names.dedup();
+    display(text, &names);
+}
+
 /// Call `f` with each local function and type of `value`, under the name it
 /// was given.
-pub(super) fn for_each_local(value: &Value, f: &mut dyn FnMut(&str, &Value)) {
+pub(super) fn for_each_local<'a>(value: &'a Value, f: &mut dyn FnMut(&'a str, &'a Value)) {
+    for_each_local_declaration(value, &mut |target, bound| f(target.var.sym.name(), bound));
+}
+
+/// [`for_each_local`], with the declaration's name as it is bound.
+pub(super) fn for_each_local_declaration<'a>(
+    value: &'a Value,
+    f: &mut dyn FnMut(&'a VarRef, &'a Value),
+) {
     bindings(value, &mut |target, bound| {
         if declares(target, bound) && is_local_name(target.var.sym.name()) {
-            f(target.var.sym.name(), bound);
+            f(target, bound);
         }
     });
-    children(value, &mut |child| for_each_local(child, f));
+    children(value, &mut |child| for_each_local_declaration(child, f));
 }
 
 /// Rename every local declaration of `program`, and the references to it.
@@ -211,8 +237,8 @@ fn is_parallel(flow: &Flow) -> bool {
 }
 
 /// Visit what `value` holds, but for the values it binds to names.
-fn children(value: &Value, f: &mut dyn FnMut(&Value)) {
-    fn val(literal: &Val, f: &mut dyn FnMut(&Value)) {
+fn children<'a>(value: &'a Value, f: &mut dyn FnMut(&'a Value)) {
+    fn val<'a>(literal: &'a Val, f: &mut dyn FnMut(&'a Value)) {
         match literal {
             Val::Box(boxed) => {
                 if let Some(node) = boxed.as_any().downcast_ref::<AstNode>() {
@@ -261,9 +287,9 @@ fn children(value: &Value, f: &mut dyn FnMut(&Value)) {
         Value::Lambda(lambda) => f(&lambda.body),
         Value::Match(expr) => {
             f(&expr.value);
-            expr.arms.iter().for_each(|arm| f(&arm.body));
+            expr.arms.iter().for_each(|arm| match_arm_children(arm, f));
         }
-        Value::MatchArm(arm) => f(&arm.body),
+        Value::MatchArm(arm) => match_arm_children(arm, f),
         Value::MapWithSpread {
             base_entries,
             spread_entries,
@@ -276,8 +302,22 @@ fn children(value: &Value, f: &mut dyn FnMut(&Value)) {
     }
 }
 
+/// What a match arm holds: the values its patterns compare with, and its
+/// body.
+fn match_arm_children<'a>(arm: &'a MatchArm, f: &mut dyn FnMut(&'a Value)) {
+    if let Some(literal) = &arm.value_literal {
+        f(literal);
+    }
+    for alternative in &arm.alternatives {
+        if let Some(literal) = &alternative.value_literal {
+            f(literal);
+        }
+    }
+    f(&arm.body);
+}
+
 /// The bindings of a block: those `expressions` make, in order.
-fn bindings(value: &Value, f: &mut dyn FnMut(&VarRef, &Value)) {
+pub(super) fn bindings<'a>(value: &'a Value, f: &mut dyn FnMut(&'a VarRef, &'a Value)) {
     match value {
         Value::Flow(flow) => block_bindings(flow, f),
         Value::Cond(_, _, flow) | Value::CondDefault(flow) => block_bindings(flow, f),
@@ -290,7 +330,7 @@ fn bindings(value: &Value, f: &mut dyn FnMut(&VarRef, &Value)) {
     }
 }
 
-fn block_bindings(flow: &Flow, f: &mut dyn FnMut(&VarRef, &Value)) {
+fn block_bindings<'a>(flow: &'a Flow, f: &mut dyn FnMut(&'a VarRef, &'a Value)) {
     if flow.flow_type == FlowType::Pipe {
         return;
     }
@@ -342,10 +382,49 @@ fn find_block_names(value: &Value, names: &mut AHashSet<String>) {
     children(value, &mut |child| find_block_names(child, names));
 }
 
+/// The names a function's own body binds, parameters included: those a
+/// function declared in that body can read.
+pub(super) fn body_names(defs: &[FnDef]) -> AHashSet<String> {
+    let mut names = AHashSet::new();
+    for def in defs {
+        names.extend(
+            def.args
+                .args
+                .iter()
+                .map(|arg| arg.var.sym.name().to_string()),
+        );
+        find_block_names(&def.body, &mut names);
+    }
+    names
+}
+
+/// The function at the top of a namespace that the local declaration `name`
+/// (`sq@g@f#2`) is written in: `f`.
+pub(super) fn top_owner(name: &str) -> Option<&str> {
+    let (_, owner) = name.rsplit_once(SEPARATOR)?;
+    Some(owner.split('#').next().unwrap_or(owner))
+}
+
 /// The functions and types declared in the body `value` itself, in order.
 fn find_own_declarations(value: &Value, block: &mut usize, found: &mut Vec<OwnDeclaration>) {
-    *block += 1;
-    let current = *block;
+    find_declarations_of_block(value, block, *block, found);
+}
+
+/// [`find_own_declarations`] for `value` in the block numbered `enclosing`.
+/// A statement that binds a name is part of the block around it; a flow or
+/// a branch is a block of its own.
+fn find_declarations_of_block(
+    value: &Value,
+    block: &mut usize,
+    enclosing: usize,
+    found: &mut Vec<OwnDeclaration>,
+) {
+    let current = if matches!(value, Value::MultipleValues(_)) {
+        enclosing
+    } else {
+        *block += 1;
+        *block
+    };
     bindings(value, &mut |target, bound| {
         if declares(target, bound) && !is_local_name(target.var.sym.name()) {
             found.push(OwnDeclaration {
@@ -362,7 +441,7 @@ fn find_own_declarations(value: &Value, block: &mut usize, found: &mut Vec<OwnDe
     });
     if !opens_body(value) {
         children(value, &mut |child| {
-            find_own_declarations(child, block, found)
+            find_declarations_of_block(child, block, current, found)
         });
     }
 }
@@ -790,8 +869,14 @@ impl Renamer<'_> {
 
     fn match_arm(&mut self, arm: &mut MatchArm) {
         self.pattern(&mut arm.type_name, &mut arm.variant);
+        if let Some(literal) = &mut arm.value_literal {
+            self.value(literal);
+        }
         for alternative in &mut arm.alternatives {
             self.pattern(&mut alternative.type_name, &mut alternative.variant);
+            if let Some(literal) = &mut alternative.value_literal {
+                self.value(literal);
+            }
         }
         self.branch(|renamer| {
             if let Some(binding) = &arm.binding {

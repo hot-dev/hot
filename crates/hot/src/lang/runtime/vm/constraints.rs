@@ -2413,6 +2413,24 @@ impl VirtualMachine {
                 ],
             ),
         };
+        // The message names a function or type declared in a body as it
+        // is written; the fields keep the name it has.
+        let mut message = message;
+        let expected = match &failure.kind {
+            FailureKind::BaseMismatch { expected } | FailureKind::Ambiguous { expected, .. } => {
+                expected.as_str()
+            }
+            _ => "",
+        };
+        crate::lang::compiler::local_names::show_written(
+            &mut message,
+            &[
+                constraint.as_str(),
+                expected,
+                boundary.declared_type.as_deref().unwrap_or(""),
+                boundary.function.as_deref().unwrap_or(""),
+            ],
+        );
         let optional = |value: &Option<String>| value.clone().map(Val::from).unwrap_or(Val::Null);
         let constraint_name =
             if constraint.starts_with("$Where-") || constraint.contains("/$Where-") {

@@ -23,6 +23,7 @@ use ahash::{AHashMap, AHashSet};
 
 use super::constraint_specs::is_constructor_only;
 use super::core_registry::CoreVariableRegistry;
+use super::local_names;
 use super::refinements::error_location;
 use crate::lang::ast::{
     AstNode, BuiltinType, DeepPath, Flow, FlowType, FnCall, FnDef, LiteralType, NamespaceAliases,
@@ -459,44 +460,52 @@ impl<'a> Index<'a> {
             let ns = ns_path.to_string();
             index.aliases.insert(ns.clone(), &namespace.aliases);
             for (var, value) in &namespace.scope.vars {
-                let name = var.sym.name().to_string();
-                match value {
-                    Value::TypeDef(type_def) => {
-                        let qualified = format!("{ns}/{name}");
-                        if let Some(members) = union_members(type_def) {
-                            let known = index.literal_members.entry(qualified.clone()).or_default();
-                            for member in members {
-                                if !known.contains(&member) {
-                                    known.push(member);
-                                }
-                            }
-                        }
-                        index
-                            .constructors
-                            .entry(qualified.clone())
-                            .or_default()
-                            .extend(type_def.constructor_functions.iter().flatten());
-                        if !(is_constructor_only(type_def) && index.types.contains_key(&qualified))
-                        {
-                            index.types.insert(qualified, type_def);
-                        }
-                        if let Some(refinement) = &type_def.refinement {
-                            index.refinements.push(refinement);
-                        }
-                    }
-                    Value::Fn(defs) => {
-                        for def in defs {
-                            if let Some(refinement) = &def.precondition {
-                                index.refinements.push(refinement);
-                            }
-                        }
-                    }
-                    _ => {}
-                }
-                index.vars.insert((ns.clone(), name), (var, value));
+                index.declare(&ns, var, value);
+                // Functions and types declared in function bodies, under
+                // the names the compiler gave them.
+                local_names::for_each_local_declaration(value, &mut |target, bound| {
+                    index.declare(&ns, &target.var, bound);
+                });
             }
         }
         index
+    }
+
+    /// Record the declaration of `var` as `value` in namespace `ns`.
+    fn declare(&mut self, ns: &str, var: &'a Var, value: &'a Value) {
+        let name = var.sym.name().to_string();
+        match value {
+            Value::TypeDef(type_def) => {
+                let qualified = format!("{ns}/{name}");
+                if let Some(members) = union_members(type_def) {
+                    let known = self.literal_members.entry(qualified.clone()).or_default();
+                    for member in members {
+                        if !known.contains(&member) {
+                            known.push(member);
+                        }
+                    }
+                }
+                self.constructors
+                    .entry(qualified.clone())
+                    .or_default()
+                    .extend(type_def.constructor_functions.iter().flatten());
+                if !(is_constructor_only(type_def) && self.types.contains_key(&qualified)) {
+                    self.types.insert(qualified, type_def);
+                }
+                if let Some(refinement) = &type_def.refinement {
+                    self.refinements.push(refinement);
+                }
+            }
+            Value::Fn(defs) => {
+                for def in defs {
+                    if let Some(refinement) = &def.precondition {
+                        self.refinements.push(refinement);
+                    }
+                }
+            }
+            _ => {}
+        }
+        self.vars.insert((ns.to_string(), name), (var, value));
     }
 
     /// The namespace and name a call's function refers to, through var
@@ -623,7 +632,86 @@ impl<'a> Index<'a> {
         None
     }
 
-    /// `impure-constraint` and `constraint-not-bool`.
+    /// A variable of an enclosing body that `value` reads through a function
+    /// declared in that body, with the function's name as written.
+    ///
+    /// A predicate is checked wherever a value of its type is made, long
+    /// after the body it is written in may have returned, so nothing of
+    /// that body is there to read.
+    fn find_body_read(
+        &self,
+        ns: &str,
+        value: &Value,
+        visited: &mut AHashSet<String>,
+    ) -> Option<(String, String)> {
+        let mut reached = Vec::new();
+        walk(value, &mut |v| {
+            if let Value::Ref(Ref::Var(var_ref)) = v
+                && local_names::is_local_name(var_ref.var.sym.name())
+            {
+                reached.push(var_ref.var.sym.name());
+            }
+        });
+        for name in reached {
+            if !visited.insert(name.to_string()) {
+                continue;
+            }
+            let Some(defs) = self.function_defs(ns, name) else {
+                continue;
+            };
+            let enclosing = local_names::top_owner(name)
+                .and_then(|owner| self.function_defs(ns, owner))
+                .map(local_names::body_names)
+                .unwrap_or_default();
+            for def in defs {
+                // Every name the function binds itself, wherever in it.
+                let mut own: AHashSet<&str> =
+                    def.args.args.iter().map(|a| a.var.sym.name()).collect();
+                walk(&def.body, &mut |v| {
+                    local_names::bindings(v, &mut |target, _| {
+                        own.insert(target.var.sym.name());
+                    });
+                    match v {
+                        Value::Lambda(lambda) => {
+                            own.extend(lambda.args.args.iter().map(|a| a.var.sym.name()));
+                        }
+                        Value::Fn(inner) => {
+                            for inner_def in inner {
+                                own.extend(inner_def.args.args.iter().map(|a| a.var.sym.name()));
+                            }
+                        }
+                        Value::Match(m) => {
+                            own.extend(m.arms.iter().filter_map(|arm| arm.binding.as_deref()));
+                        }
+                        Value::MatchArm(arm) => own.extend(arm.binding.as_deref()),
+                        _ => {}
+                    }
+                });
+                let mut read = None;
+                walk(&def.body, &mut |v| {
+                    if let Value::Ref(Ref::Var(var_ref)) = v {
+                        let read_name = var_ref.var.sym.name();
+                        if read.is_none()
+                            && !local_names::is_local_name(read_name)
+                            && enclosing.contains(read_name)
+                            && !own.contains(read_name)
+                        {
+                            read = Some(read_name.to_string());
+                        }
+                    }
+                });
+                if let Some(variable) = read {
+                    return Some((local_names::written_name(name).to_string(), variable));
+                }
+                if let Some(found) = self.find_body_read(ns, &def.body, visited) {
+                    return Some(found);
+                }
+            }
+        }
+        None
+    }
+
+    /// `impure-constraint`, `invalid-constraint` and `constraint-not-bool`.
     fn check_predicates(&self, out: &mut ConstraintDiagnostics) {
         for refinement in &self.refinements {
             let Some((ns, defs)) = self.predicate_defs(refinement) else {
@@ -658,6 +746,22 @@ impl<'a> Index<'a> {
                     ));
                     break;
                 }
+            }
+            let mut reached = AHashSet::new();
+            if let Some((function, variable)) = defs
+                .iter()
+                .find_map(|def| self.find_body_read(ns, &def.body, &mut reached))
+            {
+                out.errors.push(diagnostic(
+                    "invalid-constraint",
+                    format!(
+                        "The `where` predicate `{}` calls `{function}`, which reads `{variable}` of the body it is declared in. A predicate can't read a body's variables",
+                        refinement.source
+                    ),
+                    Some("check the value in the body instead"),
+                    false,
+                    location.clone(),
+                ));
             }
             if let Some(def) = defs.first()
                 && let Some(types) = self.result_types(ns, &def.body, 0)
@@ -934,7 +1038,6 @@ impl<'a> Index<'a> {
             }
             for def in defs {
                 self.check_captured_parameters(ns, name, def, out);
-                self.check_local_constrained_types(ns, name, &def.body, out);
                 for arg in def.args.args.iter().filter(|a| a.lazy) {
                     if arg
                         .type_annotation
@@ -970,111 +1073,6 @@ impl<'a> Index<'a> {
                 }
             }
         }
-    }
-
-    /// The constraint a type declaration carries: a `where` of its own, on
-    /// a field or on a variant's payload, or a closed literal union.
-    fn declared_constraint(type_def: &TypeDef) -> Option<&'static str> {
-        let inline_where = |annotation: &str| annotation.contains(WHERE_TYPE_PREFIX);
-        let literal = |expr: &TypeExpr| matches!(expr, TypeExpr::Literal(_));
-        if type_def.refinement.is_some() {
-            Some("`where` constraint")
-        } else if type_def
-            .fields
-            .iter()
-            .flatten()
-            .any(|field| inline_where(&field.type_annotation))
-            || type_def
-                .variants
-                .iter()
-                .flatten()
-                .any(|variant| variant.type_ref.as_deref().is_some_and(inline_where))
-            || type_def
-                .type_alias
-                .as_ref()
-                .is_some_and(|alias| inline_where(&alias.to_string()))
-        {
-            Some("inline `where` constraint")
-        } else if !type_def.is_open
-            && match &type_def.type_alias {
-                Some(TypeExpr::Union(members)) => members.iter().all(literal),
-                Some(alias) => literal(alias),
-                None => false,
-            }
-        {
-            Some("literal union")
-        } else {
-            None
-        }
-    }
-
-    /// `unsupported-constraint` for a type declared inside a function body
-    /// with a constraint. Constraint specs are built from the namespace's
-    /// own declarations, so such a constraint was never checked: a value
-    /// that fails it passed, with no diagnostic. A local type named as a
-    /// constrained type of the namespace shares that type's qualified name,
-    /// so it is reported too.
-    fn check_local_constrained_types(
-        &self,
-        ns: &str,
-        function: &str,
-        body: &Value,
-        out: &mut ConstraintDiagnostics,
-    ) {
-        let mut report = |target: &VarRef, type_def: &TypeDef| {
-            let name = target.var.sym.name();
-            let (message, help) = if let Some(constraint) = Self::declared_constraint(type_def) {
-                (
-                    format!(
-                        "Type `{name}` is declared inside `{function}`, so its {constraint} isn't checked"
-                    ),
-                    "declare the type at the top level of its namespace",
-                )
-            } else if let Some(constraint) = self
-                .types
-                .get(&format!("{ns}/{name}"))
-                .and_then(|top| Self::declared_constraint(top))
-            {
-                (
-                    format!(
-                        "Type `{name}` is declared inside `{function}` under the name of `{ns}/{name}`, which has a {constraint}"
-                    ),
-                    "rename the local type, or declare it at the top level of its namespace",
-                )
-            } else {
-                return;
-            };
-            out.errors.push(diagnostic(
-                "unsupported-constraint",
-                message,
-                Some(help),
-                false,
-                target
-                    .var
-                    .src
-                    .as_ref()
-                    .or(target.src.as_ref())
-                    .map(error_location),
-            ));
-        };
-        walk(body, &mut |value| match value {
-            // A body binds `Name type ...` as a reference directly before
-            // the declaration, or as a pair of its own.
-            Value::Flow(flow) => {
-                for pair in flow.expressions.windows(2) {
-                    if let [Value::Ref(Ref::Var(target)), Value::TypeDef(type_def)] = pair {
-                        report(target, type_def);
-                    }
-                }
-            }
-            Value::MultipleValues(values) => {
-                if let [Value::Ref(Ref::Var(target)), Value::TypeDef(type_def)] = values.as_slice()
-                {
-                    report(target, type_def);
-                }
-            }
-            _ => {}
-        });
     }
 
     /// A parameter's predicate sees only its own value, so naming another

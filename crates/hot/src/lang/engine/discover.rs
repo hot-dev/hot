@@ -298,6 +298,9 @@ pub(crate) fn merge_namespace(
     }
 
     let mut same_file_answers: AHashMap<(String, String), bool> = AHashMap::new();
+    // The files the namespace held before this merge, found when asked for.
+    let held = existing.scope.vars.len();
+    let mut held_files: Option<Vec<String>> = None;
 
     for (var, value) in incoming.scope.vars {
         let name = var.sym.name();
@@ -305,6 +308,35 @@ pub(crate) fn merge_namespace(
             .get(name)
             .map(Vec::as_slice)
             .unwrap_or_default();
+
+        // A `where` clause's hidden declarations are named after the file's
+        // path as spelled, so a file merged twice under two spellings brings
+        // them again under other names. The bindings kept from the first
+        // merge refer to the first names: drop the second.
+        if positions.is_empty()
+            && (crate::lang::ast::is_where_predicate(name)
+                || crate::lang::ast::is_inline_refinement_type(name))
+            && let Some(incoming_file) = binding_file(&var, &incoming_source_file)
+        {
+            let files = held_files.get_or_insert_with(|| {
+                let mut files: Vec<String> = Vec::new();
+                for (prior, _) in existing.scope.vars.iter().take(held) {
+                    if let Some(file) = binding_file(prior, &existing.source_file)
+                        && !files.contains(&file)
+                    {
+                        files.push(file);
+                    }
+                }
+                files
+            });
+            if files.iter().any(|file| {
+                *same_file_answers
+                    .entry((file.clone(), incoming_file.clone()))
+                    .or_insert_with(|| same_source_file(file, &incoming_file))
+            }) {
+                continue;
+            }
+        }
 
         // Every file's `::path ns` declaration parses to a `ns` binding, so a
         // namespace assembled from several files legitimately sees one per
