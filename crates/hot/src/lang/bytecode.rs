@@ -982,13 +982,16 @@ pub enum FamilyMember {
 /// Only a call that makes such a closure has one.
 ///
 /// A record holds its members and a closure holds its record, so a member
-/// must not hold a closure of the record it is in: neither would ever be
-/// freed. A closure inside a member (one the member captured, in a variable
-/// or in a collection there) holds `Family::held()` in the record's place
+/// must not hold a closure of the record it is in, of one above it, or of
+/// one below either: none of them would ever be freed. A closure inside a
+/// member (one the member captured, in a variable or in a collection there)
+/// holds `Family::held(n)` in place of the record `n` above the member's
 /// while the member is stored, and the record again in what `find` gives.
+/// The records between that one and the closure's own are copies for the
+/// member: a copy shares what its call declared (`same`).
 pub struct Family {
     /// A body declares a handful, so a list does.
-    members: parking_lot::Mutex<Vec<Member>>,
+    members: Arc<parking_lot::Mutex<Vec<Member>>>,
     parent: Option<Arc<Family>>,
 }
 
@@ -996,7 +999,7 @@ struct Member {
     /// The name the declaration has in its namespace (`b@f`).
     name: Box<str>,
     known: FamilyMember,
-    /// Whether closures in `known` hold `Family::held()` for this record.
+    /// Whether closures in `known` hold `Family::held(n)` for a record.
     relinked: bool,
 }
 
@@ -1007,27 +1010,42 @@ impl fmt::Debug for Family {
 }
 
 impl Family {
-    /// How many values of a member are looked at for closures of its
-    /// record. A member that holds more is stored as it is.
+    /// The longest collection of a member that is looked into for closures
+    /// of the member's records. A closure in a longer one keeps its record.
     const HELD_VALUES: usize = 4096;
+
+    /// How many values of a member are looked at in all. A member that
+    /// holds more is stored as it is.
+    const LOOKED_AT: usize = 4 * Self::HELD_VALUES;
+
+    /// How many records, the member's own and those above it, a stored
+    /// closure can hold a stand-in for.
+    const HELD_ABOVE: usize = 8;
 
     pub fn new(parent: Option<Arc<Family>>) -> Arc<Self> {
         Arc::new(Self {
-            members: parking_lot::Mutex::new(Vec::new()),
+            members: Arc::default(),
             parent,
         })
     }
 
-    /// What a closure inside a member holds in place of the record the
-    /// member is in. It is never read: `find` puts the record back.
-    fn held() -> &'static Arc<Family> {
-        static HELD: std::sync::LazyLock<Arc<Family>> =
-            std::sync::LazyLock::new(|| Family::new(None));
-        &HELD
+    /// What a closure inside a member holds in place of the record `above`
+    /// the one the member is in. It is never read: `find` puts the record
+    /// back.
+    fn held(above: usize) -> Option<&'static Arc<Family>> {
+        static HELD: std::sync::LazyLock<Vec<Arc<Family>>> = std::sync::LazyLock::new(|| {
+            (0..Family::HELD_ABOVE).map(|_| Family::new(None)).collect()
+        });
+        HELD.get(above)
     }
 
     pub fn parent(&self) -> Option<&Arc<Family>> {
         self.parent.as_ref()
+    }
+
+    /// Whether `other` is the record of the same call: this one or a copy.
+    pub fn same(&self, other: &Family) -> bool {
+        Arc::ptr_eq(&self.members, &other.members)
     }
 
     /// Whether nothing was declared or stood in for here.
@@ -1043,26 +1061,22 @@ impl Family {
     }
 
     /// The call declared `name`.
-    pub fn declare(self: &Arc<Self>, name: &str, value: crate::val::Val) {
+    pub fn declare(&self, name: &str, value: crate::val::Val) {
         self.set(name, FamilyMember::Declared(value), |_| true);
     }
 
     /// `value` stands in for `name` until the call declares it.
-    pub fn stand_in(self: &Arc<Self>, name: &str, value: crate::val::Val) {
+    pub fn stand_in(&self, name: &str, value: crate::val::Val) {
         self.set(name, FamilyMember::StandIn(value), |known| {
             matches!(known, FamilyMember::StandIn(_))
         });
     }
 
-    fn set(
-        self: &Arc<Self>,
-        name: &str,
-        to: FamilyMember,
-        replaces: impl Fn(&FamilyMember) -> bool,
-    ) {
+    fn set(&self, name: &str, to: FamilyMember, replaces: impl Fn(&FamilyMember) -> bool) {
+        let stored = |family: &Family| self.stored(family);
         let (known, relinked) = match &to {
             FamilyMember::Declared(value) | FamilyMember::StandIn(value) => {
-                match Self::relinked(value, self, Self::held()) {
+                match Self::relinked(value, &stored) {
                     Some(value) => (
                         match to {
                             FamilyMember::Declared(_) => FamilyMember::Declared(value),
@@ -1103,14 +1117,15 @@ impl Family {
                 .iter()
                 .find(|member| &*member.name == name)
                 .map(|member| (member.known.clone(), member.relinked));
+            let found = |held: &Family| family.found(held);
             let known = known.map(|(known, relinked)| match known {
                 _ if !relinked => known,
-                FamilyMember::Declared(value) => FamilyMember::Declared(
-                    Self::relinked(&value, Self::held(), family).unwrap_or(value),
-                ),
-                FamilyMember::StandIn(value) => FamilyMember::StandIn(
-                    Self::relinked(&value, Self::held(), family).unwrap_or(value),
-                ),
+                FamilyMember::Declared(value) => {
+                    FamilyMember::Declared(Self::relinked(&value, &found).unwrap_or(value))
+                }
+                FamilyMember::StandIn(value) => {
+                    FamilyMember::StandIn(Self::relinked(&value, &found).unwrap_or(value))
+                }
             });
             match known {
                 Some(FamilyMember::StandIn(_)) if stand_in.is_none() => {
@@ -1126,25 +1141,67 @@ impl Family {
         }
     }
 
-    /// `value` with `to` as the record of each closure in it whose record
-    /// is `from`: the closure itself, those it captured, those in the
-    /// collections it captured. `None` when there is none, or when `value`
-    /// holds more than `HELD_VALUES` values: then it is left whole, so a
-    /// closure is never given a record in one direction only.
+    /// What a closure in a member of this record holds for `family`, when
+    /// that is this record or one above it.
+    fn stored(&self, family: &Family) -> Option<Arc<Family>> {
+        let mut above = Some(self);
+        for held in 0..Self::HELD_ABOVE {
+            let record = above?;
+            if record.same(family) {
+                return Self::held(held).cloned();
+            }
+            above = record.parent.as_deref();
+        }
+        None
+    }
+
+    /// The record that `held` stands for in a member found in this one.
+    fn found(self: &Arc<Self>, held: &Family) -> Option<Arc<Family>> {
+        let mut above = Some(self);
+        for index in 0..Self::HELD_ABOVE {
+            let record = above?;
+            if Self::held(index).is_some_and(|known| std::ptr::eq(&**known, held)) {
+                return Some(Arc::clone(record));
+            }
+            above = record.parent.as_ref();
+        }
+        None
+    }
+
+    /// `family` with what `to` gives in place of it, or in place of the
+    /// nearest record above it that `to` gives one for: the records below
+    /// that one are copied onto it.
+    fn rechained(
+        family: &Arc<Family>,
+        to: &dyn Fn(&Family) -> Option<Arc<Family>>,
+    ) -> Option<Arc<Family>> {
+        if let Some(to) = to(family) {
+            return Some(to);
+        }
+        let parent = Self::rechained(family.parent.as_ref()?, to)?;
+        Some(Arc::new(Self {
+            members: Arc::clone(&family.members),
+            parent: Some(parent),
+        }))
+    }
+
+    /// `value` with the record of each closure in it changed by `to`
+    /// (`rechained`): the closure itself, those it captured, those in the
+    /// collections it captured. `None` when none changes, or when `value`
+    /// holds more than `LOOKED_AT` values: then it is left whole, so what
+    /// `find` looks through is what `set` did.
     fn relinked(
         value: &crate::val::Val,
-        from: &Arc<Family>,
-        to: &Arc<Family>,
+        to: &dyn Fn(&Family) -> Option<Arc<Family>>,
     ) -> Option<crate::val::Val> {
-        let mut left = Self::HELD_VALUES;
-        let relinked = Self::relinked_within(value, from, to, 0, &mut left);
+        let mut left = Self::LOOKED_AT;
+        let relinked = Self::relinked_within(value, to, 0, &mut left);
         if left == 0 { None } else { relinked }
     }
 
     fn relinked_within(
         value: &crate::val::Val,
-        from: &Arc<Family>,
-        to: &Arc<Family>,
+        to: &dyn Fn(&Family) -> Option<Arc<Family>>,
         depth: usize,
         left: &mut usize,
     ) -> Option<crate::val::Val> {
@@ -1157,30 +1214,30 @@ impl Family {
         match value {
             Val::Box(boxed) => {
                 let lambda = boxed.as_any().downcast_ref::<LambdaInfo>()?;
-                let own = lambda
+                let family = lambda
                     .family
                     .as_ref()
-                    .is_some_and(|family| Arc::ptr_eq(family, from));
+                    .and_then(|family| Self::rechained(family, to));
                 let mut changed: Vec<(String, Val)> = Vec::new();
                 for (name, held) in &lambda.closure_env {
-                    if let Some(held) = Self::relinked_within(held, from, to, depth + 1, left) {
+                    if let Some(held) = Self::relinked_within(held, to, depth + 1, left) {
                         changed.push((name.clone(), held));
                     }
                 }
-                if !own && changed.is_empty() {
+                if family.is_none() && changed.is_empty() {
                     return None;
                 }
                 let mut lambda = lambda.clone();
-                if own {
-                    lambda.family = Some(Arc::clone(to));
+                if family.is_some() {
+                    lambda.family = family;
                 }
                 lambda.closure_env.extend(changed);
                 Some(Val::Box(Box::new(lambda)))
             }
-            Val::Vec(items) => {
+            Val::Vec(items) if items.len() <= Self::HELD_VALUES => {
                 let mut changed = None;
                 for (index, item) in items.iter().enumerate() {
-                    if let Some(item) = Self::relinked_within(item, from, to, depth + 1, left) {
+                    if let Some(item) = Self::relinked_within(item, to, depth + 1, left) {
                         Arc::make_mut(changed.get_or_insert_with(|| Arc::clone(items)))[index] =
                             item;
                     }
@@ -1190,10 +1247,10 @@ impl Family {
                 }
                 changed.map(Val::Vec)
             }
-            Val::Map(entries) => {
+            Val::Map(entries) if entries.len() <= Self::HELD_VALUES => {
                 let mut changed = None;
                 for (key, item) in entries.iter() {
-                    if let Some(item) = Self::relinked_within(item, from, to, depth + 1, left) {
+                    if let Some(item) = Self::relinked_within(item, to, depth + 1, left) {
                         Arc::make_mut(changed.get_or_insert_with(|| Arc::clone(entries)))
                             .insert(key.clone(), item);
                     }
@@ -2478,15 +2535,16 @@ mod tests {
         assert!(alive.upgrade().is_none(), "the record outlived its holders");
     }
 
-    /// A member too large to look through is stored as it is: what it
-    /// holds still has its record.
+    /// A closure in a collection too long to look into keeps its record. One
+    /// the member captured next to such a collection doesn't keep the record
+    /// alive.
     #[test]
-    fn a_large_family_member_is_stored_whole() {
+    fn a_long_collection_of_a_family_member_is_not_looked_into() {
         use crate::val::Val;
         let family = Family::new(None);
         let ahead = Val::Box(Box::new(closure(Some(&family), AHashMap::new())));
         let mut items = vec![Val::Int(0); Family::HELD_VALUES + 8];
-        items.push(ahead);
+        items.push(ahead.clone());
         let mut env = AHashMap::new();
         env.insert("xs".to_string(), Val::Vec(Arc::new(items.into())));
         family.declare("use@f", Val::Box(Box::new(closure(None, env))));
@@ -2498,6 +2556,93 @@ mod tests {
         };
         let own = family_of(items.last().unwrap()).expect("a record");
         assert!(Arc::ptr_eq(&own, &family));
+        drop(found);
+
+        let family = Family::new(None);
+        let ahead = Val::Box(Box::new(closure(Some(&family), AHashMap::new())));
+        let rows = vec![Val::Int(0); Family::LOOKED_AT + 8];
+        let mut env = AHashMap::new();
+        env.insert("rows".to_string(), Val::Vec(Arc::new(rows.into())));
+        env.insert("cb".to_string(), ahead);
+        family.declare("use@f", Val::Box(Box::new(closure(None, env))));
+        let Some((FamilyMember::Declared(found), _)) = family.find("use@f") else {
+            panic!("not declared");
+        };
+        let own = family_of(held(&found, "cb")).expect("a record");
+        assert!(Arc::ptr_eq(&own, &family));
+        let alive = Arc::downgrade(&family);
+        drop((found, own, family));
+        assert!(alive.upgrade().is_none(), "the record outlived its holders");
+    }
+
+    /// A member with more values in short collections than are looked at
+    /// is stored as it is: what it holds still has its record.
+    #[test]
+    fn a_large_family_member_is_stored_whole() {
+        use crate::val::Val;
+        let family = Family::new(None);
+        let ahead = Val::Box(Box::new(closure(Some(&family), AHashMap::new())));
+        let short = Val::Vec(Arc::new(vec![Val::Int(0); Family::HELD_VALUES].into()));
+        let mut env = AHashMap::new();
+        for index in 0..5 {
+            env.insert(format!("xs{index}"), short.clone());
+        }
+        env.insert("cb".to_string(), ahead);
+        family.declare("use@f", Val::Box(Box::new(closure(None, env))));
+        let stored = family.members.lock()[0].relinked;
+        assert!(!stored);
+        let Some((FamilyMember::Declared(found), _)) = family.find("use@f") else {
+            panic!("not declared");
+        };
+        let own = family_of(held(&found, "cb")).expect("a record");
+        assert!(Arc::ptr_eq(&own, &family));
+    }
+
+    /// A member that holds a closure a call below returned, whose own
+    /// record is under the member's, doesn't keep either alive; nor does a
+    /// member down there that holds a closure of the record above. Each
+    /// reads back with its records in place.
+    #[test]
+    fn a_family_is_freed_when_a_member_holds_a_closure_of_a_record_below() {
+        use crate::val::Val;
+        let family = Family::new(None);
+        let below = Family::new(Some(Arc::clone(&family)));
+        let ahead = Val::Box(Box::new(closure(Some(&family), AHashMap::new())));
+        let mut env = AHashMap::new();
+        env.insert("cb".to_string(), ahead.clone());
+        below.declare("ib@g", Val::Box(Box::new(closure(None, env))));
+        let returned = Val::Box(Box::new(closure(Some(&below), AHashMap::new())));
+        let mut env = AHashMap::new();
+        env.insert("h".to_string(), returned.clone());
+        env.insert("cb".to_string(), ahead.clone());
+        family.declare("use@f", Val::Box(Box::new(closure(None, env))));
+        drop((ahead, returned));
+
+        let Some((FamilyMember::Declared(found), _)) = family.find("use@f") else {
+            panic!("not declared");
+        };
+        let own = family_of(held(&found, "cb")).expect("a record");
+        assert!(Arc::ptr_eq(&own, &family));
+        let copy = family_of(held(&found, "h")).expect("a record");
+        assert!(copy.same(&below));
+        assert!(Arc::ptr_eq(copy.parent().expect("a parent"), &family));
+        let Some((FamilyMember::Declared(inner), at)) = copy.find("ib@g") else {
+            panic!("not declared");
+        };
+        assert!(Arc::ptr_eq(&at, &copy));
+        let above = family_of(held(&inner, "cb")).expect("a record");
+        assert!(Arc::ptr_eq(&above, &family));
+
+        let alive = (Arc::downgrade(&family), Arc::downgrade(&below.members));
+        drop((found, own, copy, inner, at, above, below, family));
+        assert!(
+            alive.0.upgrade().is_none(),
+            "the record outlived its holders"
+        );
+        assert!(
+            alive.1.upgrade().is_none(),
+            "the record below outlived its holders"
+        );
     }
 
     /// A union whose members are unions of records is a union of records:

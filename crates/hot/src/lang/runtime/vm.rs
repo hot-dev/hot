@@ -6640,11 +6640,9 @@ impl VirtualMachine {
                     // (a parallel branch made it): reading it gives it this
                     // one.
                     if lambda.family.as_ref().is_some_and(|own| {
-                        Arc::ptr_eq(own, family)
+                        own.same(family)
                             || (own.is_empty()
-                                && own
-                                    .parent()
-                                    .is_some_and(|parent| Arc::ptr_eq(parent, family)))
+                                && own.parent().is_some_and(|parent| parent.same(family)))
                     }) {
                         lambda.family = None;
                     }

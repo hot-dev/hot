@@ -277,9 +277,10 @@ pub struct Compiler {
     /// The types declared in bodies that the fields, or the base, of a type
     /// declared in a body name, by the qualified name of that type.
     local_type_fields: AHashMap<String, Vec<String>>,
-    /// The enums declared in bodies, by qualified name. An enum has no
-    /// closure, so what its payloads need is brought by what names it.
-    local_enums: AHashSet<String>,
+    /// The enums declared in bodies, by qualified name, each with its
+    /// variants that take a payload. An enum has no closure, so what its
+    /// payloads need is brought by what names it.
+    local_enums: AHashMap<String, Vec<String>>,
     /// The names the parallel blocks being compiled bind. Each is in scope
     /// of the block's declarations wherever in the block it is written.
     parallel_bindings: Vec<String>,
@@ -504,7 +505,7 @@ impl Compiler {
             has_nested_declarations: false,
             local_function_defs: AHashMap::new(),
             local_type_fields: AHashMap::new(),
-            local_enums: AHashSet::new(),
+            local_enums: AHashMap::new(),
             parallel_bindings: Vec::new(),
             constraint_cycle_seen: false,
             proven_params: AHashMap::new(),
@@ -1248,8 +1249,15 @@ impl Compiler {
                                     .or_default()
                                     .extend(ctors.iter().cloned());
                             }
-                            if type_def.variants.is_some() {
-                                self.local_enums.insert(format!("{ns_path}/{name}"));
+                            if let Some(variants) = &type_def.variants {
+                                self.local_enums.insert(
+                                    format!("{ns_path}/{name}"),
+                                    variants
+                                        .iter()
+                                        .filter(|variant| variant.type_ref.is_some())
+                                        .map(|variant| variant.name.name().to_string())
+                                        .collect(),
+                                );
                             }
                             let held = local_types_named(type_def);
                             if !held.is_empty() {
@@ -4716,7 +4724,8 @@ impl Compiler {
             Value::Ref(Ref::Var(var_ref)) if var_ref.var.deep_path.is_some() => {
                 // Method call on a deep path (e.g., Shape.Circle({...}))
                 // First, compile the reference to get the function value (e.g., FunctionRef)
-                let function_value_reg = self.compile_reference(&Ref::Var(var_ref.clone()))?;
+                let function_value_reg =
+                    self.compile_reference_as(&Ref::Var(var_ref.clone()), true)?;
 
                 // Now use this as a dynamic function call
                 if has_spread {
@@ -7100,7 +7109,7 @@ impl Compiler {
                 continue;
             }
             let qualified = self.qualify_in_current_namespace(&name);
-            if self.local_enums.contains(&qualified)
+            if self.local_enums.contains_key(&qualified)
                 && let Some(payloads) = self.local_type_fields.get(&qualified)
             {
                 pending.extend(payloads.iter().cloned());
@@ -7108,6 +7117,80 @@ impl Compiler {
             found.push(name);
         }
         found
+    }
+
+    /// The lambda that `E.A` named as a value stands for, when `E` is an
+    /// enum declared in a body and `A` takes a payload whose type, declared
+    /// there too, has a closure that holds something. The function
+    /// registered for the variant finds that type where its caller has it,
+    /// and what the value is handed to (`map`) doesn't have it: the lambda
+    /// brings it, as code that calls `E.A` does.
+    fn variant_constructor_closure(
+        &self,
+        named: &crate::lang::ast::VarRef,
+    ) -> Option<crate::lang::ast::Lambda> {
+        use crate::lang::ast::{FnArg, FnArgs, FnCall, FnCallArg, Lambda, Var, VarRef};
+        const PAYLOAD: &str = "variant-payload";
+        let enum_name = named.var.sym.name();
+        let crate::lang::ast::DeepPath::Key(variant) = named.var.deep_path.as_ref()? else {
+            return None;
+        };
+        let qualified = self.qualify_in_current_namespace(enum_name);
+        if !self
+            .local_enums
+            .get(&qualified)?
+            .iter()
+            .any(|takes_payload| takes_payload == variant)
+            || self
+                .current_function_params
+                .iter()
+                .any(|param| param == enum_name)
+        {
+            return None;
+        }
+        self.through_local_enums(vec![enum_name.to_string()])
+            .iter()
+            .find(|name| {
+                !self
+                    .local_enums
+                    .contains_key(&self.qualify_in_current_namespace(name))
+                    && self.local_type_holds_something(name)
+            })?;
+        let payload = Var {
+            sym: PAYLOAD.into(),
+            deep_set: None,
+            deep_path: None,
+            meta: None,
+            type_annotation: None,
+            src: named.var.src.clone(),
+        };
+        Some(Lambda {
+            args: FnArgs {
+                args: vec![FnArg {
+                    var: payload.clone(),
+                    lazy: false,
+                    type_annotation: None,
+                }],
+                variadic: false,
+            },
+            body: Box::new(Value::FnCall(FnCall {
+                function: Box::new(Value::Ref(Ref::Var(named.clone()))),
+                args: vec![FnCallArg {
+                    value: Value::Ref(Ref::Var(VarRef {
+                        var: payload,
+                        src: named.src.clone(),
+                    })),
+                    lazy: false,
+                    spread: false,
+                    name: None,
+                    src: named.src.clone(),
+                }],
+                result_path: None,
+                src: named.src.clone(),
+            })),
+            flow_type: None,
+            return_type: None,
+        })
     }
 
     /// Whether the code being compiled is in a function or lambda body,
@@ -9238,7 +9321,7 @@ impl Compiler {
                 .iter()
                 .filter(|name| {
                     self.local_enums
-                        .contains(&self.qualify_in_current_namespace(name))
+                        .contains_key(&self.qualify_in_current_namespace(name))
                 })
                 .cloned()
                 .collect();
@@ -10540,12 +10623,21 @@ impl Compiler {
 
     /// Compile a reference (variable, namespace, or deferred)
     fn compile_reference(&mut self, hot_ref: &Ref) -> Result<RegisterId, String> {
+        self.compile_reference_as(hot_ref, false)
+    }
+
+    /// [`Self::compile_reference`], for a reference that is `called` there
+    /// and then or one that stands as a value.
+    fn compile_reference_as(&mut self, hot_ref: &Ref, called: bool) -> Result<RegisterId, String> {
         match hot_ref {
             Ref::Var(var_ref) => {
                 // Variable reference - check if it has a deep path (like colors.red)
                 let var_name = &var_ref.var.sym.name();
 
                 if let Some(deep_path) = &var_ref.var.deep_path {
+                    if !called && let Some(lambda) = self.variant_constructor_closure(var_ref) {
+                        return self.compile_lambda_internal(&lambda, false);
+                    }
                     // This is a deep path access like colors.red
                     // First load the base variable, then traverse the deep path
                     let local_type_path = format!("{}/{}", self.current_namespace, var_name);

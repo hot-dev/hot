@@ -3984,6 +3984,73 @@ ta out[2]
         assert_same_in_every_mode(source, &val!([46, 46, 24, 26, 54, [30, 32], [34]]));
     }
 
+    /// A member that holds a closure a call made in the body returned,
+    /// which holds the record of that call under the body's own, calls it
+    /// wherever the member has gone, and a member of the call below calls
+    /// a closure of the body. (The records hold such members without the
+    /// members holding the records: `bytecode::Family`.)
+    #[test]
+    fn pr409_r8_member_that_holds_a_closure_of_a_call_below_calls_it_anywhere() {
+        let source = r#"::t ns
+f fn (k: Int): Any {
+    cb (x) { later(x) }
+    g fn (j: Int) {
+        ia (x) { ib(x) }
+        ib fn (x) { add(cb(x), j) }
+        ia
+    }
+    h g(100)
+    use fn (y) { add(h(y), cb(y)) }
+    pick fn () { [use, h] }
+    later fn (z) { add(z, k) }
+    [use(1), use, pick, h]
+}
+r f(10)
+use r[1]
+pick r[2]
+h r[3]
+got pick()
+u2 got[0]
+h2 got[1]
+[r[0], use(2), h(3), u2(4), h2(5), pmap([6, 7], (i) { use(i) }), map([8], h)]"#;
+        assert_same_in_every_mode(source, &val!([122, 124, 113, 128, 115, [132, 134], [118]]));
+    }
+
+    /// The constructor of a variant of an enum declared in a body, named as
+    /// a value (`map(xs, E.A)`, `E.A` bound, returned or held in a Vec),
+    /// builds a payload whose type has a constructor that reads the body:
+    /// in the body, out of it, on a worker, and in a closure written above
+    /// the enum. Each call of the body has its own. A variant with a plain
+    /// payload stays the function it is.
+    #[test]
+    fn pr409_r8_variant_constructor_of_a_body_enum_as_a_value_builds_its_payload() {
+        let source = r#"::t ns
+x-of fn (v: Any): Any { untype(v).A.x }
+f fn (k: Int): Any {
+    later (xs) { map(xs, G.A) }
+    P type { x: Int }
+    P type fn (x: Int): P { P({x: add(x, k)}) }
+    E enum { A(P), B }
+    F enum { W(E), N }
+    G enum { A(P) }
+    D enum { I(Int), B }
+    wrap E.A
+    {live: map([1, 2], E.A), out: E.A, bound: wrap(5), w: length(map([E.B], F.W)),
+     par: pmap([7, 8], E.A), later: later, plain: map([9], D.I), all: [E.A]}
+}
+r f(10)
+s f(100)
+mk r.out
+smk s.all[0]
+later r.later
+[map(r.live, x-of), x-of(mk(3)), map(map([4], mk), x-of), x-of(r.bound), r.w, map(r.par, x-of),
+ map(later([1]), x-of), map(r.plain, (v) { untype(v).I }), x-of(smk(1))]"#;
+        assert_same_in_every_mode(
+            source,
+            &val!([[11, 12], 13, [14], 15, 1, [17, 18], [11], [9], 101]),
+        );
+    }
+
     /// In a parallel block at the top of a namespace a binding reads the
     /// block's other names in any order, and a function declared there
     /// calls itself and reads them, as in a serial block: the program
