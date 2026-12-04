@@ -282,10 +282,18 @@ resource "google_monitoring_alert_policy" "database_connections" {
   }
 }
 
-# Disk read and write IOPS on a managed database near the disk's baseline limit
-# (30 IOPS per GB on PD-SSD). The limit is worked out from
-# data.postgres.storage_gb, not from a disk Cloud SQL has grown since
-# (postgres.tf ignores disk_size): see the alert table in infra/README.md.
+locals {
+  # A PD-SSD disk's IOPS limit: 6,000 plus 30 per GB, up to the 15,000 that an
+  # instance under 16 vCPUs reaches. These are Compute Engine's persistent disk
+  # limits, which Cloud SQL's quotas page points to. A larger instance reaches
+  # more, so the alerts below are early for one. Zero without a managed
+  # database, which has no such alert.
+  database_io_limit = local.managed_postgres ? min(15000, 6000 + 30 * module.contract.managed_postgres.storage_gb) : 0
+}
+# Disk read and write IOPS on a managed database near the disk's limit. The
+# limit is worked out from data.postgres.storage_gb, not from a disk Cloud SQL
+# has grown since (postgres.tf ignores disk_size): see the alert table in
+# infra/README.md.
 resource "google_monitoring_alert_policy" "database_io" {
   count                 = local.managed_postgres && local.config.monitoring.database_io_alert ? 1 : 0
   display_name          = "hot-${local.config.name}-database-io"
@@ -293,15 +301,15 @@ resource "google_monitoring_alert_policy" "database_io" {
   severity              = "WARNING"
   notification_channels = [for channel in google_monitoring_notification_channel.email : channel.id]
   documentation {
-    content   = "PostgreSQL disk read or write IOPS stayed over 80% of the PD-SSD baseline (30 IOPS/GB) for the configured disk size for 15 minutes. Check slow queries and table scans. The threshold follows data.postgres.storage_gb (or the size's default), not a disk Cloud SQL has grown since: if the disk is larger now, set storage_gb to its current size so this alert follows it. For more IOPS, grow the disk with `gcloud sql instances patch INSTANCE --storage-size=SIZE`, then set storage_gb to match."
+    content   = "PostgreSQL disk read or write IOPS stayed over 80% of the PD-SSD limit for the configured disk size (6,000 IOPS plus 30 per GB, up to 15,000) for 15 minutes. Check slow queries and table scans. The threshold follows data.postgres.storage_gb (or the size's default), not a disk Cloud SQL has grown since: if the disk is larger now, set storage_gb to its current size so this alert follows it. For more IOPS, grow the disk with `gcloud sql instances patch INSTANCE --storage-size=SIZE`, then set storage_gb to match."
     mime_type = "text/markdown"
   }
   conditions {
-    display_name = "Disk read IOPS over 80% of baseline"
+    display_name = "Disk read IOPS over 80% of the limit"
     condition_threshold {
       filter          = "resource.type = \"cloudsql_database\" AND resource.labels.database_id = \"${local.config.project}:${google_sql_database_instance.postgres[0].name}\" AND metric.type = \"cloudsql.googleapis.com/database/disk/read_ops_count\""
       comparison      = "COMPARISON_GT"
-      threshold_value = floor(0.8 * 30 * module.contract.managed_postgres.storage_gb)
+      threshold_value = floor(0.8 * local.database_io_limit)
       duration        = "900s"
       aggregations {
         alignment_period   = "300s"
@@ -310,11 +318,11 @@ resource "google_monitoring_alert_policy" "database_io" {
     }
   }
   conditions {
-    display_name = "Disk write IOPS over 80% of baseline"
+    display_name = "Disk write IOPS over 80% of the limit"
     condition_threshold {
       filter          = "resource.type = \"cloudsql_database\" AND resource.labels.database_id = \"${local.config.project}:${google_sql_database_instance.postgres[0].name}\" AND metric.type = \"cloudsql.googleapis.com/database/disk/write_ops_count\""
       comparison      = "COMPARISON_GT"
-      threshold_value = floor(0.8 * 30 * module.contract.managed_postgres.storage_gb)
+      threshold_value = floor(0.8 * local.database_io_limit)
       duration        = "900s"
       aggregations {
         alignment_period   = "300s"
@@ -335,13 +343,13 @@ resource "google_monitoring_alert_policy" "database_io_total" {
   severity              = "WARNING"
   notification_channels = [for channel in google_monitoring_notification_channel.email : channel.id]
   documentation {
-    content   = "PostgreSQL disk read and write IOPS together stayed over 80% of the PD-SSD baseline (30 IOPS/GB) for the configured disk size for 15 minutes. Reads and writes share that limit. Check slow queries and table scans. The threshold follows data.postgres.storage_gb (or the size's default), not a disk Cloud SQL has grown since: if the disk is larger now, set storage_gb to its current size so this alert follows it. For more IOPS, grow the disk with `gcloud sql instances patch INSTANCE --storage-size=SIZE`, then set storage_gb to match."
+    content   = "PostgreSQL disk read and write IOPS together stayed over 80% of the PD-SSD limit for the configured disk size (6,000 IOPS plus 30 per GB, up to 15,000) for 15 minutes. Reads and writes share that limit. Check slow queries and table scans. The threshold follows data.postgres.storage_gb (or the size's default), not a disk Cloud SQL has grown since: if the disk is larger now, set storage_gb to its current size so this alert follows it. For more IOPS, grow the disk with `gcloud sql instances patch INSTANCE --storage-size=SIZE`, then set storage_gb to match."
     mime_type = "text/markdown"
   }
   conditions {
-    display_name = "Disk read and write IOPS together over 80% of baseline"
+    display_name = "Disk read and write IOPS together over 80% of the limit"
     condition_prometheus_query_language {
-      query               = "sum by (database_id) (rate(cloudsql_googleapis_com:database_disk_read_ops_count{monitored_resource=\"cloudsql_database\",database_id=\"${local.config.project}:${google_sql_database_instance.postgres[0].name}\"}[5m])) + sum by (database_id) (rate(cloudsql_googleapis_com:database_disk_write_ops_count{monitored_resource=\"cloudsql_database\",database_id=\"${local.config.project}:${google_sql_database_instance.postgres[0].name}\"}[5m])) > ${floor(0.8 * 30 * module.contract.managed_postgres.storage_gb)}"
+      query               = "sum by (database_id) (rate(cloudsql_googleapis_com:database_disk_read_ops_count{monitored_resource=\"cloudsql_database\",database_id=\"${local.config.project}:${google_sql_database_instance.postgres[0].name}\"}[5m])) + sum by (database_id) (rate(cloudsql_googleapis_com:database_disk_write_ops_count{monitored_resource=\"cloudsql_database\",database_id=\"${local.config.project}:${google_sql_database_instance.postgres[0].name}\"}[5m])) > ${floor(0.8 * local.database_io_limit)}"
       duration            = "900s"
       evaluation_interval = "60s"
     }

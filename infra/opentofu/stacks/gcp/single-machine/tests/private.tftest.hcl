@@ -638,13 +638,13 @@ run "managed_postgres_medium" {
   assert {
     condition = (google_monitoring_alert_policy.database_io[0].display_name == "hot-hot-example-database-io"
       && length(google_monitoring_alert_policy.database_io[0].conditions) == 2
-      && alltrue([for c in google_monitoring_alert_policy.database_io[0].conditions : c.condition_threshold[0].threshold_value == 2400 && c.condition_threshold[0].aggregations[0].per_series_aligner == "ALIGN_RATE"])
+      && alltrue([for c in google_monitoring_alert_policy.database_io[0].conditions : c.condition_threshold[0].threshold_value == 7200 && c.condition_threshold[0].aggregations[0].per_series_aligner == "ALIGN_RATE"])
       && strcontains(google_monitoring_alert_policy.database_io[0].conditions[0].condition_threshold[0].filter, "cloudsql.googleapis.com/database/disk/read_ops_count")
       && strcontains(google_monitoring_alert_policy.database_io[0].conditions[1].condition_threshold[0].filter, "cloudsql.googleapis.com/database/disk/write_ops_count")
       && google_monitoring_alert_policy.database_io_total[0].display_name == "hot-hot-example-database-io-total"
       && strcontains(one(google_monitoring_alert_policy.database_io_total[0].conditions).condition_prometheus_query_language[0].query, "cloudsql_googleapis_com:database_disk_read_ops_count{monitored_resource=\"cloudsql_database\",database_id=\"example-project:hot-hot-example\"}")
       && strcontains(one(google_monitoring_alert_policy.database_io_total[0].conditions).condition_prometheus_query_language[0].query, "cloudsql_googleapis_com:database_disk_write_ops_count{")
-      && endswith(one(google_monitoring_alert_policy.database_io_total[0].conditions).condition_prometheus_query_language[0].query, " > 2400")
+      && endswith(one(google_monitoring_alert_policy.database_io_total[0].conditions).condition_prometheus_query_language[0].query, " > 7200")
     && !contains(keys(local.host_config.monitoring), "database_io_alert"))
     error_message = "Enabling monitoring.database_io_alert alerts on Cloud SQL read and write IOPS, each alone and the two together since they share the limit, without changing host metadata."
   }
