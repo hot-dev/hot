@@ -982,82 +982,190 @@ pub enum FamilyMember {
 /// Only a call that makes such a closure has one.
 ///
 /// A record holds its members and a closure holds its record, so a member
-/// must not hold a closure of the record it is in, of one above it, or of
-/// one below either: none of them would ever be freed. A closure inside a
-/// member (one the member captured, in a variable or in a collection there)
-/// holds `Family::held(n)` in place of the record `n` above the member's
-/// while the member is stored, and the record again in what `find` gives.
-/// The records between that one and the closure's own are copies for the
-/// member: a copy shares what its call declared (`same`).
+/// that held a closure of its own record as closures are held would keep
+/// both for good. So would two records whose members hold a closure of
+/// each other's. A closure inside a member (one the member captured, in a
+/// variable or in a collection there) therefore holds a record in a way
+/// that doesn't keep it (`Link::Stored`) when that record is the member's
+/// own, one above it, or one of its group; `find` gives the closure with
+/// the record held again. Records whose members reach each other are one
+/// group: every closure of any of them keeps them all, and they are freed
+/// together.
 pub struct Family {
-    /// A body declares a handful, so a list does.
-    members: Arc<parking_lot::Mutex<Vec<Member>>>,
+    table: Link,
     parent: Option<Arc<Family>>,
+    /// The group of the record's call. `None` in a closure inside a member
+    /// that doesn't keep the record.
+    group: Option<Arc<Group>>,
+}
+
+/// How a closure holds what a call declared.
+#[derive(Clone)]
+enum Link {
+    /// As a closure that code can call does.
+    Held(Arc<Table>),
+    /// As one inside a member does, when the member's record or its group
+    /// keeps the declarations.
+    Stored(std::sync::Weak<Table>),
+}
+
+/// What a call declared. A body declares a handful, so a list does.
+#[derive(Default)]
+struct Table {
+    members: parking_lot::Mutex<Vec<Member>>,
+    /// Whether a closure in a member holds a record as `Link::Held`: one
+    /// that this record keeps. Only such a record leads to other groups.
+    keeps: std::sync::atomic::AtomicBool,
+}
+
+/// Records that are freed together. Each call's record starts in a group
+/// of its own.
+#[derive(Default)]
+struct Group {
+    /// Its records, once it holds more than the one it was made for.
+    tables: parking_lot::Mutex<Vec<Arc<Table>>>,
+    /// The group this one became part of.
+    into: parking_lot::Mutex<Option<Arc<Group>>>,
+}
+
+impl Group {
+    /// The group this one is part of by now: itself, until it joins one.
+    fn joined(self: &Arc<Self>) -> Arc<Group> {
+        let Some(mut group) = self.into.lock().clone() else {
+            return Arc::clone(self);
+        };
+        let mut passed = false;
+        loop {
+            let into = group.into.lock().clone();
+            match into {
+                Some(into) => {
+                    group = into;
+                    passed = true;
+                }
+                None => break,
+            }
+        }
+        if passed {
+            *self.into.lock() = Some(Arc::clone(&group));
+        }
+        group
+    }
 }
 
 struct Member {
     /// The name the declaration has in its namespace (`b@f`).
     name: Box<str>,
     known: FamilyMember,
-    /// Whether closures in `known` hold `Family::held(n)` for a record.
+    /// Whether a closure in `known` holds a record as `Link::Stored`.
     relinked: bool,
+}
+
+impl Member {
+    fn value(&self) -> &crate::val::Val {
+        match &self.known {
+            FamilyMember::Declared(value) | FamilyMember::StandIn(value) => value,
+        }
+    }
+
+    fn relink(&mut self, value: crate::val::Val) {
+        match &mut self.known {
+            FamilyMember::Declared(known) | FamilyMember::StandIn(known) => *known = value,
+        }
+        self.relinked = true;
+    }
+}
+
+/// What the closures in a value about to be a member hold.
+enum Holds {
+    /// No record.
+    Nothing,
+    /// The member's own record or one above it only.
+    Own,
+    /// Some other record, or more than is looked at.
+    Others,
+}
+
+/// A group met while looking for the records a member reaches.
+struct Reached {
+    group: Arc<Group>,
+    /// Its record, for a group that has only the one it was made for.
+    only: Option<Arc<Table>>,
+    /// Its records whose members were looked through.
+    looked_in: Vec<Arc<Table>>,
+    /// The groups its members hold closures of, by index.
+    to: Vec<usize>,
+    /// Whether it reaches the group of the member's record.
+    joins: bool,
 }
 
 impl fmt::Debug for Family {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "Family({} declared)", self.members.lock().len())
+        match self.with_members(|members| members.len()) {
+            Some(declared) => write!(f, "Family({declared} declared)"),
+            None => write!(f, "Family(freed)"),
+        }
     }
 }
 
 impl Family {
     /// The longest collection of a member that is looked into for closures
-    /// of the member's records. A closure in a longer one keeps its record.
+    /// that hold a record. A closure in a longer one holds its record as
+    /// any closure does.
     const HELD_VALUES: usize = 4096;
 
     /// How many values of a member are looked at in all. A member that
     /// holds more is stored as it is.
     const LOOKED_AT: usize = 4 * Self::HELD_VALUES;
 
-    /// How many records, the member's own and those above it, a stored
-    /// closure can hold a stand-in for.
-    const HELD_ABOVE: usize = 8;
+    /// How many groups are looked through for a way back to a member's
+    /// record. Past that the groups stay apart.
+    const REACHED: usize = Self::HELD_VALUES;
 
     pub fn new(parent: Option<Arc<Family>>) -> Arc<Self> {
         Arc::new(Self {
-            members: Arc::default(),
+            table: Link::Held(Arc::default()),
             parent,
+            group: Some(Arc::default()),
         })
-    }
-
-    /// What a closure inside a member holds in place of the record `above`
-    /// the one the member is in. It is never read: `find` puts the record
-    /// back.
-    fn held(above: usize) -> Option<&'static Arc<Family>> {
-        static HELD: std::sync::LazyLock<Vec<Arc<Family>>> = std::sync::LazyLock::new(|| {
-            (0..Family::HELD_ABOVE).map(|_| Family::new(None)).collect()
-        });
-        HELD.get(above)
     }
 
     pub fn parent(&self) -> Option<&Arc<Family>> {
         self.parent.as_ref()
     }
 
+    fn key(&self) -> *const Table {
+        match &self.table {
+            Link::Held(table) => Arc::as_ptr(table),
+            Link::Stored(table) => table.as_ptr(),
+        }
+    }
+
     /// Whether `other` is the record of the same call: this one or a copy.
     pub fn same(&self, other: &Family) -> bool {
-        Arc::ptr_eq(&self.members, &other.members)
+        self.key() == other.key()
+    }
+
+    fn with_members<R>(&self, read: impl FnOnce(&mut Vec<Member>) -> R) -> Option<R> {
+        match &self.table {
+            Link::Held(table) => Some(read(&mut table.members.lock())),
+            Link::Stored(table) => Some(read(&mut table.upgrade()?.members.lock())),
+        }
     }
 
     /// Whether nothing was declared or stood in for here.
     pub fn is_empty(&self) -> bool {
-        self.members.lock().is_empty()
+        self.with_members(|members| members.is_empty())
+            .unwrap_or(true)
     }
 
     /// Whether the call has declared `name`.
     pub fn holds(&self, name: &str) -> bool {
-        self.members.lock().iter().any(|member| {
-            &*member.name == name && matches!(member.known, FamilyMember::Declared(_))
+        self.with_members(|members| {
+            members.iter().any(|member| {
+                &*member.name == name && matches!(member.known, FamilyMember::Declared(_))
+            })
         })
+        .unwrap_or(false)
     }
 
     /// The call declared `name`.
@@ -1073,22 +1181,36 @@ impl Family {
     }
 
     fn set(&self, name: &str, to: FamilyMember, replaces: impl Fn(&FamilyMember) -> bool) {
-        let stored = |family: &Family| self.stored(family);
-        let (known, relinked) = match &to {
-            FamilyMember::Declared(value) | FamilyMember::StandIn(value) => {
-                match Self::relinked(value, &stored) {
-                    Some(value) => (
-                        match to {
-                            FamilyMember::Declared(_) => FamilyMember::Declared(value),
-                            FamilyMember::StandIn(_) => FamilyMember::StandIn(value),
-                        },
-                        true,
-                    ),
-                    None => (to, false),
-                }
+        let (FamilyMember::Declared(value) | FamilyMember::StandIn(value)) = &to;
+        let mut keeps = false;
+        let stored = match self.join(value) {
+            Holds::Nothing => None,
+            holds => {
+                let own = match holds {
+                    Holds::Others => self.group.as_ref().map(Group::joined),
+                    _ => None,
+                };
+                let kept = |held: &Family| self.above(held) || Self::grouped(held, own.as_ref());
+                let stored = Self::relinked(value, &|family| Self::stored(family, &kept));
+                keeps =
+                    matches!(holds, Holds::Others) && Self::keeps(stored.as_ref().unwrap_or(value));
+                stored
             }
         };
-        let mut members = self.members.lock();
+        let (known, relinked) = match stored {
+            Some(value) => (
+                match to {
+                    FamilyMember::Declared(_) => FamilyMember::Declared(value),
+                    FamilyMember::StandIn(_) => FamilyMember::StandIn(value),
+                },
+                true,
+            ),
+            None => (to, false),
+        };
+        let Link::Held(table) = &self.table else {
+            return;
+        };
+        let mut members = table.members.lock();
         match members.iter_mut().find(|member| &*member.name == name) {
             Some(member) => {
                 if replaces(&member.known) {
@@ -1102,6 +1224,12 @@ impl Family {
                 relinked,
             }),
         }
+        // Under the lock, so a group joining meanwhile doesn't unset it.
+        if keeps {
+            table
+                .keeps
+                .store(true, std::sync::atomic::Ordering::Relaxed);
+        }
     }
 
     /// What this record, or failing that the nearest one above it, knows of
@@ -1112,12 +1240,14 @@ impl Family {
         let mut family = self;
         loop {
             let known = family
-                .members
-                .lock()
-                .iter()
-                .find(|member| &*member.name == name)
-                .map(|member| (member.known.clone(), member.relinked));
-            let found = |held: &Family| family.found(held);
+                .with_members(|members| {
+                    members
+                        .iter()
+                        .find(|member| &*member.name == name)
+                        .map(|member| (member.known.clone(), member.relinked))
+                })
+                .flatten();
+            let found = |held: &Arc<Family>| family.found(held);
             let known = known.map(|(known, relinked)| match known {
                 _ if !relinked => known,
                 FamilyMember::Declared(value) => {
@@ -1141,58 +1271,330 @@ impl Family {
         }
     }
 
-    /// What a closure in a member of this record holds for `family`, when
-    /// that is this record or one above it.
-    fn stored(&self, family: &Family) -> Option<Arc<Family>> {
+    /// Whether `held` is this record or one above it.
+    fn above(&self, held: &Family) -> bool {
         let mut above = Some(self);
-        for held in 0..Self::HELD_ABOVE {
-            let record = above?;
-            if record.same(family) {
-                return Self::held(held).cloned();
+        while let Some(record) = above {
+            if record.same(held) {
+                return true;
             }
             above = record.parent.as_deref();
         }
-        None
+        false
     }
 
-    /// The record that `held` stands for in a member found in this one.
-    fn found(self: &Arc<Self>, held: &Family) -> Option<Arc<Family>> {
-        let mut above = Some(self);
-        for index in 0..Self::HELD_ABOVE {
-            let record = above?;
-            if Self::held(index).is_some_and(|known| std::ptr::eq(&**known, held)) {
-                return Some(Arc::clone(record));
-            }
-            above = record.parent.as_ref();
+    /// Whether the record `held` is of the group `own`.
+    fn grouped(held: &Family, own: Option<&Arc<Group>>) -> bool {
+        match (&held.group, own) {
+            (Some(group), Some(own)) => Arc::ptr_eq(&group.joined(), own),
+            _ => false,
         }
-        None
     }
 
-    /// `family` with what `to` gives in place of it, or in place of the
-    /// nearest record above it that `to` gives one for: the records below
-    /// that one are copied onto it.
-    fn rechained(
-        family: &Arc<Family>,
-        to: &dyn Fn(&Family) -> Option<Arc<Family>>,
-    ) -> Option<Arc<Family>> {
-        if let Some(to) = to(family) {
-            return Some(to);
+    /// `family` as a closure inside a member holds it: each record of it
+    /// and of those above it that is `kept` without the closure is held as
+    /// `Link::Stored`. `None` when none is.
+    fn stored(family: &Arc<Family>, kept: &dyn Fn(&Family) -> bool) -> Option<Arc<Family>> {
+        let parent = family
+            .parent
+            .as_ref()
+            .and_then(|parent| Self::stored(parent, kept));
+        let table = match &family.table {
+            Link::Held(table) if kept(family) => Some(Link::Stored(Arc::downgrade(table))),
+            _ => None,
+        };
+        if table.is_none() && parent.is_none() {
+            return None;
         }
-        let parent = Self::rechained(family.parent.as_ref()?, to)?;
         Some(Arc::new(Self {
-            members: Arc::clone(&family.members),
-            parent: Some(parent),
+            group: match table {
+                Some(_) => None,
+                None => family.group.clone(),
+            },
+            table: table.unwrap_or_else(|| family.table.clone()),
+            parent: parent.or_else(|| family.parent.clone()),
         }))
     }
 
-    /// `value` with the record of each closure in it changed by `to`
-    /// (`rechained`): the closure itself, those it captured, those in the
-    /// collections it captured. `None` when none changes, or when `value`
-    /// holds more than `LOOKED_AT` values: then it is left whole, so what
-    /// `find` looks through is what `set` did.
+    /// `held`, which a closure inside a member of this record holds, as a
+    /// closure that code can call holds it. `None` when it is that already.
+    fn found(self: &Arc<Self>, held: &Arc<Family>) -> Option<Arc<Family>> {
+        match &held.table {
+            Link::Stored(table) => {
+                let mut above = Some(self);
+                while let Some(record) = above {
+                    if record.key() == table.as_ptr() {
+                        return Some(Arc::clone(record));
+                    }
+                    above = record.parent.as_ref();
+                }
+                Some(Arc::new(Self {
+                    table: Link::Held(table.upgrade()?),
+                    parent: held
+                        .parent
+                        .as_ref()
+                        .map(|parent| self.found(parent).unwrap_or_else(|| Arc::clone(parent))),
+                    group: self.group.clone(),
+                }))
+            }
+            Link::Held(_) => {
+                let parent = self.found(held.parent.as_ref()?)?;
+                Some(Arc::new(Self {
+                    table: held.table.clone(),
+                    parent: Some(parent),
+                    group: held.group.clone(),
+                }))
+            }
+        }
+    }
+
+    /// Make one group of this record's and each group that `value`, about
+    /// to be a member of this record, reaches it back through: the records
+    /// whose members hold a closure of this one, at any remove. From then
+    /// on their members hold each other's closures as `Link::Stored`.
+    /// Gives what the closures in `value` hold.
+    fn join(&self, value: &crate::val::Val) -> Holds {
+        let mut left = Self::LOOKED_AT;
+        let mut held = Vec::new();
+        let mut holds = Holds::Nothing;
+        Self::held_in(value, &mut left, &mut |family, kept| {
+            if kept && !self.above(family) {
+                held.push(Arc::clone(family));
+            } else if matches!(holds, Holds::Nothing) {
+                holds = Holds::Own;
+            }
+        });
+        if left == 0 || !held.is_empty() {
+            holds = Holds::Others;
+        }
+        let (Some(own), Link::Held(table)) = (&self.group, &self.table) else {
+            return holds;
+        };
+        if held.is_empty() || left == 0 {
+            return holds;
+        }
+        let mut reached = vec![Reached {
+            group: own.joined(),
+            only: Some(Arc::clone(table)),
+            looked_in: vec![Arc::clone(table)],
+            to: Vec::new(),
+            joins: true,
+        }];
+        if Self::reach(held, &mut reached, &mut left).is_none() {
+            return holds;
+        }
+        // A group joins when a member of it holds a closure of this
+        // record's group or of a group that joins.
+        let mut from: Vec<Vec<usize>> = vec![Vec::new(); reached.len()];
+        for (index, group) in reached.iter().enumerate() {
+            for &to in &group.to {
+                from[to].push(index);
+            }
+        }
+        let mut joined = vec![0];
+        while let Some(to) = joined.pop() {
+            for &index in &from[to] {
+                if !reached[index].joins {
+                    reached[index].joins = true;
+                    joined.push(index);
+                }
+            }
+        }
+        if !reached[1..].iter().any(|group| group.joins) {
+            return holds;
+        }
+
+        static JOINING: parking_lot::Mutex<()> = parking_lot::Mutex::new(());
+        let _joining = JOINING.lock();
+        // Each group as it is by now, once. The one with the most records
+        // takes the others'.
+        let mut groups: Vec<(Arc<Group>, Option<Arc<Table>>, usize)> = Vec::new();
+        let mut known: AHashSet<*const Group> = AHashSet::new();
+        let mut looked_in = Vec::new();
+        for group in reached.into_iter().filter(|group| group.joins) {
+            looked_in.extend(group.looked_in);
+            let joined = group.group.joined();
+            if known.insert(Arc::as_ptr(&joined)) {
+                let records = joined.tables.lock().len();
+                groups.push((joined, group.only, records));
+            }
+        }
+        let Some(most) = (0..groups.len()).max_by_key(|&index| groups[index].2) else {
+            return holds;
+        };
+        let (into, only, _) = groups.swap_remove(most);
+        {
+            let mut tables = into.tables.lock();
+            if tables.is_empty() {
+                tables.extend(only);
+            }
+            for (group, only, _) in groups {
+                let mut moved = std::mem::take(&mut *group.tables.lock());
+                if moved.is_empty() {
+                    moved.extend(only);
+                }
+                tables.extend(moved);
+                *group.into.lock() = Some(Arc::clone(&into));
+            }
+        }
+        let kept = |held: &Family| Self::grouped(held, Some(&into));
+        let stored = |family: &Arc<Family>| Self::stored(family, &kept);
+        for table in &looked_in {
+            let mut members = table.members.lock();
+            for member in members.iter_mut() {
+                if let Some(value) = Self::relinked(member.value(), &stored) {
+                    member.relink(value);
+                }
+            }
+            let keeps = members.iter().any(|member| Self::keeps(member.value()));
+            table
+                .keeps
+                .store(keeps, std::sync::atomic::Ordering::Relaxed);
+        }
+        holds
+    }
+
+    /// Whether a closure in `value` holds a record as `Link::Held`, or
+    /// `value` holds more than is looked at.
+    fn keeps(value: &crate::val::Val) -> bool {
+        let mut left = Self::LOOKED_AT;
+        let mut keeps = false;
+        Self::held_in(value, &mut left, &mut |_, kept| keeps |= kept);
+        keeps || left == 0
+    }
+
+    /// Add to `reached` the group of each record in `held`, which a member
+    /// holds closures of, and each group the members of those hold closures
+    /// of in turn, with what each leads to. `None` past `REACHED` groups or
+    /// `LOOKED_AT` values.
+    fn reach(held: Vec<Arc<Family>>, reached: &mut Vec<Reached>, left: &mut usize) -> Option<()> {
+        let keeps = |table: &Arc<Table>| table.keeps.load(std::sync::atomic::Ordering::Relaxed);
+        let mut known: AHashMap<*const Group, usize> = reached
+            .iter()
+            .enumerate()
+            .map(|(index, group)| (Arc::as_ptr(&group.group), index))
+            .collect();
+        let mut pending: Vec<(Option<usize>, Arc<Family>)> =
+            held.into_iter().map(|family| (None, family)).collect();
+        while let Some((from, family)) = pending.pop() {
+            let Link::Held(table) = &family.table else {
+                return None;
+            };
+            let group = family.group.as_ref()?.joined();
+            let index = match known.get(&Arc::as_ptr(&group)) {
+                Some(&index) => index,
+                None => {
+                    if reached.len() >= Self::REACHED {
+                        return None;
+                    }
+                    let (only, looked_in): (_, Vec<Arc<Table>>) = {
+                        let tables = group.tables.lock();
+                        if tables.is_empty() {
+                            let own = keeps(table).then(|| Arc::clone(table));
+                            (Some(Arc::clone(table)), own.into_iter().collect())
+                        } else {
+                            let kept = tables.iter().filter(|table| keeps(table));
+                            (None, kept.cloned().collect())
+                        }
+                    };
+                    let index = reached.len();
+                    known.insert(Arc::as_ptr(&group), index);
+                    for table in &looked_in {
+                        let values: Vec<crate::val::Val> = table
+                            .members
+                            .lock()
+                            .iter()
+                            .map(|member| member.value().clone())
+                            .collect();
+                        for value in &values {
+                            Self::held_in(value, left, &mut |family, kept| {
+                                if kept {
+                                    pending.push((Some(index), Arc::clone(family)));
+                                }
+                            });
+                        }
+                        if *left == 0 {
+                            return None;
+                        }
+                    }
+                    reached.push(Reached {
+                        group,
+                        only,
+                        looked_in,
+                        to: Vec::new(),
+                        joins: false,
+                    });
+                    index
+                }
+            };
+            if let Some(from) = from
+                && from != index
+            {
+                reached[from].to.push(index);
+            }
+        }
+        Some(())
+    }
+
+    /// Each record that a closure in `value` holds, its own and those
+    /// above it, and whether it keeps it (`Link::Held`). Looks where
+    /// `relinked` does.
+    fn held_in(
+        value: &crate::val::Val,
+        left: &mut usize,
+        holds: &mut dyn FnMut(&Arc<Family>, bool),
+    ) {
+        Self::held_within(value, 0, left, holds);
+    }
+
+    fn held_within(
+        value: &crate::val::Val,
+        depth: usize,
+        left: &mut usize,
+        holds: &mut dyn FnMut(&Arc<Family>, bool),
+    ) {
+        use crate::val::Val;
+        if *left == 0 || depth > 32 {
+            *left = 0;
+            return;
+        }
+        *left -= 1;
+        match value {
+            Val::Box(boxed) => {
+                let Some(lambda) = boxed.as_any().downcast_ref::<LambdaInfo>() else {
+                    return;
+                };
+                let mut family = lambda.family.as_ref();
+                while let Some(record) = family {
+                    holds(record, matches!(record.table, Link::Held(_)));
+                    family = record.parent.as_ref();
+                }
+                for held in lambda.closure_env.values() {
+                    Self::held_within(held, depth + 1, left, holds);
+                }
+            }
+            Val::Vec(items) if items.len() <= Self::HELD_VALUES => {
+                for item in items.iter() {
+                    Self::held_within(item, depth + 1, left, holds);
+                }
+            }
+            Val::Map(entries) if entries.len() <= Self::HELD_VALUES => {
+                for (_, item) in entries.iter() {
+                    Self::held_within(item, depth + 1, left, holds);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// `value` with the record of each closure in it changed by `to`: the
+    /// closure itself, those it captured, those in the collections it
+    /// captured. `None` when none changes, or when `value` holds more than
+    /// `LOOKED_AT` values: then it is left whole, so what `find` looks
+    /// through is what `set` did.
     fn relinked(
         value: &crate::val::Val,
-        to: &dyn Fn(&Family) -> Option<Arc<Family>>,
+        to: &dyn Fn(&Arc<Family>) -> Option<Arc<Family>>,
     ) -> Option<crate::val::Val> {
         let mut left = Self::LOOKED_AT;
         let relinked = Self::relinked_within(value, to, 0, &mut left);
@@ -1201,7 +1603,7 @@ impl Family {
 
     fn relinked_within(
         value: &crate::val::Val,
-        to: &dyn Fn(&Family) -> Option<Arc<Family>>,
+        to: &dyn Fn(&Arc<Family>) -> Option<Arc<Family>>,
         depth: usize,
         left: &mut usize,
     ) -> Option<crate::val::Val> {
@@ -1214,10 +1616,7 @@ impl Family {
         match value {
             Val::Box(boxed) => {
                 let lambda = boxed.as_any().downcast_ref::<LambdaInfo>()?;
-                let family = lambda
-                    .family
-                    .as_ref()
-                    .and_then(|family| Self::rechained(family, to));
+                let family = lambda.family.as_ref().and_then(to);
                 let mut changed: Vec<(String, Val)> = Vec::new();
                 for (name, held) in &lambda.closure_env {
                     if let Some(held) = Self::relinked_within(held, to, depth + 1, left) {
@@ -2589,8 +2988,8 @@ mod tests {
         }
         env.insert("cb".to_string(), ahead);
         family.declare("use@f", Val::Box(Box::new(closure(None, env))));
-        let stored = family.members.lock()[0].relinked;
-        assert!(!stored);
+        let stored = family.with_members(|members| members[0].relinked);
+        assert_eq!(stored, Some(false));
         let Some((FamilyMember::Declared(found), _)) = family.find("use@f") else {
             panic!("not declared");
         };
@@ -2633,7 +3032,10 @@ mod tests {
         let above = family_of(held(&inner, "cb")).expect("a record");
         assert!(Arc::ptr_eq(&above, &family));
 
-        let alive = (Arc::downgrade(&family), Arc::downgrade(&below.members));
+        let Link::Held(table) = &below.table else {
+            panic!("not held");
+        };
+        let alive = (Arc::downgrade(&family), Arc::downgrade(table));
         drop((found, own, copy, inner, at, above, below, family));
         assert!(
             alive.0.upgrade().is_none(),
@@ -2643,6 +3045,173 @@ mod tests {
             alive.1.upgrade().is_none(),
             "the record below outlived its holders"
         );
+    }
+
+    fn table_of(family: &Arc<Family>) -> std::sync::Weak<Table> {
+        match &family.table {
+            Link::Held(table) => Arc::downgrade(table),
+            Link::Stored(table) => table.clone(),
+        }
+    }
+
+    /// Two calls that are not nested, each with a member that holds a
+    /// closure of the other's record, are one group: a closure of either
+    /// keeps both, each member reads back with the other's record in
+    /// place, and both are freed once no closure of either is left.
+    #[test]
+    fn records_whose_members_hold_each_other_are_freed_together() {
+        use crate::val::Val;
+        let body = Family::new(None);
+        let other = Family::new(None);
+        body.declare("later@f", Val::Int(1));
+        let ahead = Val::Box(Box::new(closure(Some(&body), AHashMap::new())));
+        let mut env = AHashMap::new();
+        env.insert("c".to_string(), ahead.clone());
+        other.declare("b@q", Val::Box(Box::new(closure(None, env))));
+        let returned = Val::Box(Box::new(closure(Some(&other), AHashMap::new())));
+        let mut env = AHashMap::new();
+        env.insert("h".to_string(), returned.clone());
+        body.declare("use@f", Val::Box(Box::new(closure(None, env))));
+        let alive = (table_of(&body), table_of(&other));
+        drop((ahead, body, other));
+
+        // Only the closure the other call returned is left.
+        let kept = family_of(&returned).expect("a record");
+        let Some((FamilyMember::Declared(inner), _)) = kept.find("b@q") else {
+            panic!("not declared");
+        };
+        let back = family_of(held(&inner, "c")).expect("a record");
+        assert!(matches!(
+            back.find("later@f"),
+            Some((FamilyMember::Declared(Val::Int(1)), _))
+        ));
+        let Some((FamilyMember::Declared(found), _)) = back.find("use@f") else {
+            panic!("not declared");
+        };
+        let again = family_of(held(&found, "h")).expect("a record");
+        assert!(again.same(&kept));
+        assert!(again.find("b@q").is_some());
+
+        drop((returned, kept, inner, back, found, again));
+        assert!(alive.0.upgrade().is_none(), "the body's record was kept");
+        assert!(
+            alive.1.upgrade().is_none(),
+            "the other call's record was kept"
+        );
+    }
+
+    /// The same through a third call: the body holds a closure of one
+    /// call, which holds one of another, which holds one of the body.
+    #[test]
+    fn records_that_reach_each_other_through_a_third_are_freed_together() {
+        use crate::val::Val;
+        let body = Family::new(None);
+        let first = Family::new(None);
+        let second = Family::new(None);
+        let holds = |name: &str, family: &Arc<Family>| {
+            let mut env = AHashMap::new();
+            env.insert(
+                name.to_string(),
+                Val::Box(Box::new(closure(Some(family), AHashMap::new()))),
+            );
+            Val::Box(Box::new(closure(None, env)))
+        };
+        second.declare("m@s", holds("c", &body));
+        first.declare("m@q", holds("c", &second));
+        body.declare("use@f", holds("c", &first));
+        let alive = [table_of(&body), table_of(&first), table_of(&second)];
+
+        let Some((FamilyMember::Declared(used), _)) = body.find("use@f") else {
+            panic!("not declared");
+        };
+        let one = family_of(held(&used, "c")).expect("a record");
+        assert!(one.same(&first));
+        let Some((FamilyMember::Declared(middle), _)) = one.find("m@q") else {
+            panic!("not declared");
+        };
+        let two = family_of(held(&middle, "c")).expect("a record");
+        assert!(two.same(&second));
+        let Some((FamilyMember::Declared(last), _)) = two.find("m@s") else {
+            panic!("not declared");
+        };
+        let round = family_of(held(&last, "c")).expect("a record");
+        assert!(round.same(&body));
+
+        drop((used, middle, last, one, two, round, body, first));
+        assert!(alive.iter().all(|table| table.upgrade().is_some()));
+        drop(second);
+        assert!(alive.iter().all(|table| table.upgrade().is_none()));
+    }
+
+    /// A group that has joined others keeps every record of each: a chain
+    /// of calls, each of which holds a closure of the one before it and of
+    /// the one after, is read from end to end and freed as one.
+    #[test]
+    fn a_chain_of_records_that_hold_their_neighbours_is_one_group() {
+        use crate::val::Val;
+        let holds = |held: &[(&str, &Arc<Family>)]| {
+            let mut env = AHashMap::new();
+            for (name, family) in held {
+                env.insert(
+                    name.to_string(),
+                    Val::Box(Box::new(closure(Some(family), AHashMap::new()))),
+                );
+            }
+            Val::Box(Box::new(closure(None, env)))
+        };
+        let mut records: Vec<Arc<Family>> = (0..40).map(|_| Family::new(None)).collect();
+        // The innermost call declares first; each holds the caller's
+        // closure and, but for the innermost, what the call below returned.
+        records[0].declare("use@f", holds(&[("c", &records[1])]));
+        for level in 1..records.len() - 1 {
+            records[level].declare(
+                "use@f",
+                holds(&[("h", &records[level - 1]), ("c", &records[level + 1])]),
+            );
+        }
+        let last = records.len() - 1;
+        records[last].declare("use@f", holds(&[("h", &records[last - 1])]));
+        let alive: Vec<_> = records.iter().map(table_of).collect();
+        let mut at = records.pop().expect("a record");
+        drop(records);
+        for level in (0..last).rev() {
+            let Some((FamilyMember::Declared(found), _)) = at.find("use@f") else {
+                panic!("level {level} lost its member");
+            };
+            at = family_of(held(&found, "h")).expect("a record");
+            assert!(matches!(at.table, Link::Held(_)), "level {level} was freed");
+        }
+        assert!(alive.iter().all(|table| table.upgrade().is_some()));
+        drop(at);
+        assert!(alive.iter().all(|table| table.upgrade().is_none()));
+    }
+
+    /// A record whose member holds a closure of another's, which holds
+    /// none of its own, stays apart from it: it is freed on its own, and
+    /// keeps the other for as long as it is there.
+    #[test]
+    fn a_record_that_only_holds_another_is_freed_on_its_own() {
+        use crate::val::Val;
+        let body = Family::new(None);
+        let other = Family::new(None);
+        let ahead = Val::Box(Box::new(closure(Some(&body), AHashMap::new())));
+        let mut env = AHashMap::new();
+        env.insert("c".to_string(), ahead);
+        other.declare("b@q", Val::Box(Box::new(closure(None, env))));
+        let alive = (table_of(&body), table_of(&other));
+        drop(body);
+        assert!(
+            alive.0.upgrade().is_some(),
+            "the member's closure lost its record"
+        );
+        let Some((FamilyMember::Declared(found), _)) = other.find("b@q") else {
+            panic!("not declared");
+        };
+        let back = family_of(held(&found, "c")).expect("a record");
+        assert!(matches!(back.table, Link::Held(_)));
+        drop((found, back, other));
+        assert!(alive.0.upgrade().is_none());
+        assert!(alive.1.upgrade().is_none());
     }
 
     /// A union whose members are unions of records is a union of records:

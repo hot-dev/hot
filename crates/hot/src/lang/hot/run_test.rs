@@ -4016,6 +4016,43 @@ h2 got[1]
         assert_same_in_every_mode(source, &val!([122, 124, 113, 128, 115, [132, 134], [118]]));
     }
 
+    /// Two calls that are not nested hold a closure of each other: the body
+    /// hands a lambda that reaches a later declaration to a function, which
+    /// keeps it in a declaration of its own and returns a lambda that
+    /// reaches that one, and a later declaration of the body holds the
+    /// result. Each calls the other wherever it has gone. (Their records
+    /// are one group, freed together: `bytecode::Family`.)
+    #[test]
+    fn pr409_r9_calls_that_hold_each_others_closures_call_them_anywhere() {
+        let source = r#"::t ns
+q fn (c) {
+    a (x) { b(x) }
+    b fn (x) { add(c(x), 1000) }
+    a
+}
+f fn (k: Int): Any {
+    cb (x) { later(x) }
+    h q(cb)
+    use fn (y) { add(h(y), cb(y)) }
+    pick fn () { [use, h] }
+    later fn (z) { add(z, k) }
+    [use(1), use, pick, h]
+}
+r f(10)
+use r[1]
+pick r[2]
+h r[3]
+got pick()
+u2 got[0]
+h2 got[1]
+[r[0], use(2), h(3), u2(4), h2(5), pmap([6, 7], (i) { use(i) }), map([8], h),
+ length(pmap(range(0, 40), (i) { f(i)[0] }))]"#;
+        assert_same_in_every_mode(
+            source,
+            &val!([1022, 1024, 1013, 1028, 1015, [1032, 1034], [1018], 40]),
+        );
+    }
+
     /// The constructor of a variant of an enum declared in a body, named as
     /// a value (`map(xs, E.A)`, `E.A` bound, returned or held in a Vec),
     /// builds a payload whose type has a constructor that reads the body:
