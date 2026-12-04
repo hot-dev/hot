@@ -462,7 +462,9 @@ resource "google_monitoring_alert_policy" "database_disk" {
   }
 }
 
-# Agent command messages left unacknowledged on the Pub/Sub subscription.
+# Agent command messages left unacknowledged on the Pub/Sub subscription. The
+# agent acknowledges a command as it takes it, one at a time between its other
+# steps, so one also waits behind a long deploy or command (infra/agent).
 resource "google_monitoring_alert_policy" "pubsub_message_age" {
   count                 = local.config.monitoring.pubsub_message_age_alert ? 1 : 0
   display_name          = "hot-${local.config.name}-command-queue-age"
@@ -470,7 +472,7 @@ resource "google_monitoring_alert_policy" "pubsub_message_age" {
   severity              = "WARNING"
   notification_channels = [for channel in google_monitoring_notification_channel.email : channel.id]
   documentation {
-    content   = "A command on the ${google_pubsub_subscription.commands.name} Pub/Sub subscription stayed unacknowledged for over 5 minutes. Check that the host agent is running and can pull from Pub/Sub."
+    content   = "A command on the ${google_pubsub_subscription.commands.name} Pub/Sub subscription stayed unacknowledged for over 5 minutes. Check that the host agent is running and can pull from Pub/Sub. A host takes commands one at a time between its other work, so a command sent during a long deploy or an earlier long command, such as a backup, also waits until that ends."
     mime_type = "text/markdown"
   }
   conditions {
