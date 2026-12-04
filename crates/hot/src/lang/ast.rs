@@ -253,7 +253,17 @@ pub enum LiteralType {
 impl std::fmt::Display for LiteralType {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            LiteralType::Str(s) => write!(f, "\"{}\"", s),
+            LiteralType::Str(s) => {
+                write!(f, "\"")?;
+                for c in s.chars() {
+                    match c {
+                        '\\' => write!(f, "\\\\")?,
+                        '"' => write!(f, "\\\"")?,
+                        _ => write!(f, "{c}")?,
+                    }
+                }
+                write!(f, "\"")
+            }
             LiteralType::Int(n) => write!(f, "{}", n),
             LiteralType::Dec(d) => write!(f, "{}", d),
             LiteralType::Bool(b) => write!(f, "{}", b),
@@ -274,7 +284,18 @@ impl LiteralType {
         }
 
         if let Some(inner) = s.strip_prefix('"').and_then(|rest| rest.strip_suffix('"')) {
-            return Some(LiteralType::Str(inner.to_string()));
+            let mut unescaped = String::with_capacity(inner.len());
+            let mut chars = inner.chars();
+            while let Some(c) = chars.next() {
+                if c == '\\' {
+                    unescaped.push(chars.next()?);
+                } else if c == '"' {
+                    return None;
+                } else {
+                    unescaped.push(c);
+                }
+            }
+            return Some(LiteralType::Str(unescaped));
         }
 
         let unsigned = s.strip_prefix('-').unwrap_or(s);

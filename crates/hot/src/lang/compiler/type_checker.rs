@@ -3758,7 +3758,7 @@ impl TypeChecker {
                     }
                 }
 
-                self.register_type_declaration(ns_str, &short, type_def, None);
+                self.register_type_declaration(ns_str, &short, type_def, src);
 
                 if let Some(impls) = &type_def.implementations {
                     for ti in impls {

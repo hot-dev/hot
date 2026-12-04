@@ -2247,12 +2247,15 @@ impl VirtualMachine {
         let kind = match self.run_predicate(&predicate, &checked) {
             PredicateOutcome::Pass => return Ok(Ok(checked)),
             PredicateOutcome::Fail => FailureKind::Violation,
-            PredicateOutcome::NotBool(type_name) => FailureKind::Evaluation {
-                cause: Val::from(format!(
-                    "the predicate returned {}, not a Bool",
-                    with_article(&type_name)
-                )),
-            },
+            PredicateOutcome::NotBool(type_name) => {
+                let shown = crate::lang::compiler::local_names::strip_local_owner(&type_name);
+                FailureKind::Evaluation {
+                    cause: Val::from(format!(
+                        "the predicate returned {}, not a Bool",
+                        with_article(&shown)
+                    )),
+                }
+            }
             PredicateOutcome::Err(cause) => FailureKind::Evaluation { cause },
             PredicateOutcome::Halted(message) => FailureKind::Evaluation {
                 cause: Val::from(message),
@@ -2381,10 +2384,11 @@ impl VirtualMachine {
             FailureKind::Evaluation { cause } => {
                 let cause_text = match cause {
                     Val::Str(s) => s.to_string(),
-                    other => format!(
-                        "the predicate returned an error ({})",
-                        self.type_name_of(other)
-                    ),
+                    other => {
+                        let ty = self.type_name_of(other);
+                        let shown = crate::lang::compiler::local_names::strip_local_owner(&ty);
+                        format!("the predicate returned an error ({shown})")
+                    }
                 };
                 (
                     "EvaluationFailed",
@@ -2427,6 +2431,7 @@ impl VirtualMachine {
             &[
                 constraint.as_str(),
                 expected,
+                failure.value_type.as_str(),
                 boundary.declared_type.as_deref().unwrap_or(""),
                 boundary.function.as_deref().unwrap_or(""),
             ],

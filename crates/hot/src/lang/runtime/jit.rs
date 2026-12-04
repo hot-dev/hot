@@ -2125,78 +2125,93 @@ fn lambda_reads_definer_frame(
     // Each body with the names bound by it and by the bodies around it.
     let mut bodies: Vec<(&LambdaInfo, Vec<&str>)> = vec![(lambda, Vec::new())];
     let mut seen = 0usize;
-    while let Some((body, mut bound)) = bodies.pop() {
+    let mut reads_frame = false;
+    while let Some((body, outer_bound)) = bodies.pop() {
         seen += 1;
         if seen > 64 {
             return Ok(true);
         }
-        // A lambda with overloads reads its definer's frames through its
-        // closure's frame.
-        if body.overloads.is_some() {
-            return Ok(true);
-        }
-        bound.extend(body.parameters.iter().map(String::as_str));
-        bound.extend(body.capture_vars.iter().map(String::as_str));
-        for inst in &body.instructions {
-            if let Instruction::StoreVar { var_name, .. } = inst
-                && let Ok(name) = constant_string(program, *var_name)
-            {
-                bound.push(name);
+        let mut sigs: Vec<(&[String], &[Instruction])> =
+            vec![(&body.parameters, &body.instructions)];
+        if let Some(name) = body.overloads.as_deref() {
+            let matched: Vec<_> = program
+                .functions
+                .iter()
+                .filter(|f| f.name == name)
+                .collect();
+            if matched.len() > 1 {
+                reads_frame = true;
+            }
+            for func in matched {
+                sigs.push((&func.param_names, &func.instructions));
             }
         }
-        for inst in &body.instructions {
-            match inst {
-                Instruction::CallUserFunction { function_id, .. }
-                | Instruction::TailCall { function_id, .. }
-                    if program.local_functions.contains(function_id) =>
+        for (params, instructions) in sigs {
+            let mut bound = outer_bound.clone();
+            bound.extend(params.iter().map(String::as_str));
+            bound.extend(body.capture_vars.iter().map(String::as_str));
+            for inst in instructions {
+                if let Instruction::StoreVar { var_name, .. } = inst
+                    && let Ok(name) = constant_string(program, *var_name)
                 {
-                    return Ok(true);
+                    bound.push(name);
                 }
-                Instruction::LoadVar { var_name, .. }
-                | Instruction::LoadVarOrDefault { var_name, .. }
-                | Instruction::LoadScoped { var_name, .. }
-                | Instruction::CaptureVar { var_name, .. } => {
-                    let Ok(name) = constant_string(program, *var_name) else {
-                        return Ok(true);
-                    };
-                    if bound.contains(&name) {
-                        continue;
+            }
+            for inst in instructions {
+                match inst {
+                    Instruction::CallUserFunction { function_id, .. }
+                    | Instruction::TailCall { function_id, .. }
+                        if program.local_functions.contains(function_id) =>
+                    {
+                        reads_frame = true;
                     }
-                    match definer_binds(name) {
-                        Some(DefinerBinding::Local) => {
-                            return Err(format!(
-                                "JIT uncaptured read: a lambda reads '{name}', a local of the body that creates it, without capturing it"
-                            ));
+                    Instruction::LoadVar { var_name, .. }
+                    | Instruction::LoadVarOrDefault { var_name, .. }
+                    | Instruction::LoadScoped { var_name, .. }
+                    | Instruction::CaptureVar { var_name, .. } => {
+                        let Ok(name) = constant_string(program, *var_name) else {
+                            reads_frame = true;
+                            continue;
+                        };
+                        if bound.contains(&name) {
+                            continue;
                         }
-                        Some(DefinerBinding::InFrame) => return Ok(true),
-                        None if definer_nested => return Ok(true),
-                        None => {}
-                    }
-                }
-                Instruction::LoadConst { constant, .. } => {
-                    match program.constants.get(*constant as usize) {
-                        Some(Constant::Val(Val::Box(boxed))) => {
-                            if let Some(nested) = boxed.as_any().downcast_ref::<LambdaInfo>() {
-                                bodies.push((nested, bound.clone()));
+                        match definer_binds(name) {
+                            Some(DefinerBinding::Local) => {
+                                return Err(format!(
+                                    "JIT uncaptured read: a lambda reads '{name}', a local of the body that creates it, without capturing it"
+                                ));
                             }
+                            Some(DefinerBinding::InFrame) => reads_frame = true,
+                            None if definer_nested => reads_frame = true,
+                            None => {}
                         }
-                        // A call through a bare name calls a binding of
-                        // that name before any function.
-                        Some(Constant::Val(Val::Str(name)))
-                        | Some(Constant::StringRef(name))
-                        | Some(Constant::FunctionRef(name))
-                            if !bound.contains(&&**name) && definer_binds(name).is_some() =>
-                        {
-                            return Ok(true);
-                        }
-                        _ => {}
                     }
+                    Instruction::LoadConst { constant, .. } => {
+                        match program.constants.get(*constant as usize) {
+                            Some(Constant::Val(Val::Box(boxed))) => {
+                                if let Some(nested) = boxed.as_any().downcast_ref::<LambdaInfo>() {
+                                    bodies.push((nested, bound.clone()));
+                                }
+                            }
+                            // A call through a bare name calls a binding of
+                            // that name before any function.
+                            Some(Constant::Val(Val::Str(name)))
+                            | Some(Constant::StringRef(name))
+                            | Some(Constant::FunctionRef(name))
+                                if !bound.contains(&&**name) && definer_binds(name).is_some() =>
+                            {
+                                reads_frame = true;
+                            }
+                            _ => {}
+                        }
+                    }
+                    _ => {}
                 }
-                _ => {}
             }
         }
     }
-    Ok(false)
+    Ok(reads_frame)
 }
 
 /// How the body compiled code is made from binds a name.
@@ -8927,6 +8942,13 @@ impl<'a> EmitCtx<'a> {
             }
             Instruction::StoreVar { var_name, value } => {
                 let name = constant_string(self.program, *var_name)?.to_string();
+                if !self.scope_snapshots.is_empty()
+                    && crate::lang::compiler::local_names::is_local_name(&name)
+                {
+                    return Err(format!(
+                        "JIT scoped local declaration '{name}' lives in call frame"
+                    ));
+                }
                 let kind = self.register_kind(*value)?;
                 let mut raw = self.reg_value(builder, *value)?;
                 if kind == RawKind::OwnedVal {

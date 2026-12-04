@@ -54,15 +54,55 @@ pub fn written_name(name: &str) -> &str {
     name.split(SEPARATOR).next().unwrap_or(name)
 }
 
-/// Whether `name` (`sq@f`, `sq@g@f#2`) is declared somewhere in the function
-/// or type `owner`.
+/// `name` with any local `@owner` segment removed while keeping a trailing
+/// `.Variant` suffix (`::t/Kind@f.Small` -> `::t/Kind.Small`).
+pub fn strip_local_owner(name: &str) -> std::borrow::Cow<'_, str> {
+    let Some((written, rest)) = name.split_once(SEPARATOR) else {
+        return std::borrow::Cow::Borrowed(name);
+    };
+    match rest.find('.') {
+        Some(dot) => std::borrow::Cow::Owned(format!("{written}{}", &rest[dot..])),
+        None => std::borrow::Cow::Borrowed(written),
+    }
+}
+
+/// Whether `name` (`sq@f`, `sq@g@f#2`, `Shape@f.Circle`) is declared somewhere
+/// in the function or type `owner`.
 pub(super) fn is_declared_in(name: &str, owner: &str) -> bool {
     name.rsplit_once(SEPARATOR)
-        .is_some_and(|(_, outermost)| outermost.split('#').next() == Some(owner))
+        .is_some_and(|(_, outermost)| outermost.split(['#', '.']).next() == Some(owner))
+}
+
+/// Skip a double-quoted string literal at the start of `s`, returning its byte
+/// length (including both quotes).
+fn quoted_literal_len(s: &str) -> usize {
+    let mut chars = s.char_indices();
+    if !matches!(chars.next(), Some((_, '"'))) {
+        return 0;
+    }
+    while let Some((idx, c)) = chars.next() {
+        if c == '\\' {
+            let _ = chars.next();
+        } else if c == '"' {
+            return idx + 1;
+        }
+    }
+    s.len()
+}
+
+/// Whether `after` starts with `.` followed by a lowercase ASCII letter (such
+/// as `.dev` or `.com` in an email address, as opposed to `.Variant` or a
+/// sentence-ending period).
+fn starts_with_domain_dot(after: &str) -> bool {
+    after
+        .strip_prefix('.')
+        .and_then(|rest| rest.chars().next())
+        .is_some_and(|c| c.is_ascii_lowercase())
 }
 
 /// `text` with each of the given declarations shown by its written name.
-/// Only a whole name is replaced, never a part of a longer one.
+/// Only a whole name outside string literals is replaced, never a part of a
+/// longer name or an email/domain like `curtis@hot.dev`.
 pub(super) fn display(text: &mut String, names: &[String]) {
     if !text.contains(SEPARATOR) {
         return;
@@ -70,19 +110,35 @@ pub(super) fn display(text: &mut String, names: &[String]) {
     let part_of_name = |c: char| is_name_char(c) || c == SEPARATOR || c == '#';
     for name in names {
         let mut shown = String::with_capacity(text.len());
-        let mut rest = text.as_str();
+        let mut index = 0;
+        let bytes = text.as_str();
         let mut found = false;
-        while let Some(at) = rest.find(name.as_str()) {
-            let end = at + name.len();
-            let whole =
-                !rest[..at].ends_with(part_of_name) && !rest[end..].starts_with(part_of_name);
-            shown.push_str(&rest[..at]);
-            shown.push_str(if whole { written_name(name) } else { name });
-            found |= whole;
-            rest = &rest[end..];
+        while index < bytes.len() {
+            let rest = &bytes[index..];
+            if rest.starts_with('"') {
+                let len = quoted_literal_len(rest);
+                shown.push_str(&rest[..len]);
+                index += len;
+                continue;
+            }
+            let next_quote = rest.find('"').unwrap_or(rest.len());
+            let segment = &rest[..next_quote];
+            if let Some(at) = segment.find(name.as_str()) {
+                let abs_start = index + at;
+                let abs_end = abs_start + name.len();
+                let whole = !bytes[..abs_start].ends_with(part_of_name)
+                    && !bytes[abs_end..].starts_with(part_of_name)
+                    && !starts_with_domain_dot(&bytes[abs_end..]);
+                shown.push_str(&segment[..at]);
+                shown.push_str(if whole { written_name(name) } else { name });
+                found |= whole;
+                index = abs_end;
+            } else {
+                shown.push_str(segment);
+                index += next_quote;
+            }
         }
         if found {
-            shown.push_str(rest);
             *text = shown;
         }
     }
@@ -95,30 +151,54 @@ pub fn show_written(text: &mut String, sources: &[&str]) {
         return;
     }
     let part_of_name = |c: char| is_name_char(c) || c == SEPARATOR || c == '#';
-    let mut names: Vec<String> = sources
-        .iter()
-        .flat_map(|source| source.split(|c: char| !part_of_name(c)))
-        .filter(|name| is_local_name(name))
-        .map(str::to_string)
-        .collect();
+    let mut names: Vec<String> = Vec::new();
+    for source in sources {
+        let mut rest = *source;
+        while !rest.is_empty() {
+            if rest.starts_with('"') {
+                rest = &rest[quoted_literal_len(rest)..];
+                continue;
+            }
+            let next_quote = rest.find('"').unwrap_or(rest.len());
+            let chunk = &rest[..next_quote];
+            let mut pos = 0;
+            while pos < chunk.len() {
+                let tail = &chunk[pos..];
+                if let Some(c) = tail.chars().next() {
+                    if part_of_name(c) {
+                        let len = tail.find(|ch| !part_of_name(ch)).unwrap_or(tail.len());
+                        let candidate = &tail[..len];
+                        let after = &rest[pos + len..];
+                        if is_local_name(candidate) && !starts_with_domain_dot(after) {
+                            names.push(candidate.to_string());
+                        }
+                        pos += len;
+                    } else {
+                        pos += c.len_utf8();
+                    }
+                }
+            }
+            rest = &rest[next_quote..];
+        }
+    }
     names.sort_by(|a, b| b.len().cmp(&a.len()).then_with(|| a.cmp(b)));
     names.dedup();
     display(text, &names);
 }
 
-/// Call `f` with each local function and type of `value`, under the name it
-/// was given.
+/// Call `f` with each nested function and type declaration inside `value`.
 pub(super) fn for_each_local<'a>(value: &'a Value, f: &mut dyn FnMut(&'a str, &'a Value)) {
     for_each_local_declaration(value, &mut |target, bound| f(target.var.sym.name(), bound));
 }
 
-/// [`for_each_local`], with the declaration's name as it is bound.
+/// [`for_each_local`], with the declaration's name as it is bound (including
+/// functions and types declared in top-level `{ ... }` blocks).
 pub(super) fn for_each_local_declaration<'a>(
     value: &'a Value,
     f: &mut dyn FnMut(&'a VarRef, &'a Value),
 ) {
     bindings(value, &mut |target, bound| {
-        if declares(target, bound) && is_local_name(target.var.sym.name()) {
+        if declares(target, bound) {
             f(target, bound);
         }
     });
@@ -382,29 +462,6 @@ fn find_block_names(value: &Value, names: &mut AHashSet<String>) {
     children(value, &mut |child| find_block_names(child, names));
 }
 
-/// The names a function's own body binds, parameters included: those a
-/// function declared in that body can read.
-pub(super) fn body_names(defs: &[FnDef]) -> AHashSet<String> {
-    let mut names = AHashSet::new();
-    for def in defs {
-        names.extend(
-            def.args
-                .args
-                .iter()
-                .map(|arg| arg.var.sym.name().to_string()),
-        );
-        find_block_names(&def.body, &mut names);
-    }
-    names
-}
-
-/// The function at the top of a namespace that the local declaration `name`
-/// (`sq@g@f#2`) is written in: `f`.
-pub(super) fn top_owner(name: &str) -> Option<&str> {
-    let (_, owner) = name.rsplit_once(SEPARATOR)?;
-    Some(owner.split('#').next().unwrap_or(owner))
-}
-
 /// The functions and types declared in the body `value` itself, in order.
 fn find_own_declarations(value: &Value, block: &mut usize, found: &mut Vec<OwnDeclaration>) {
     find_declarations_of_block(value, block, *block, found);
@@ -472,12 +529,14 @@ impl OwnDeclaration {
 struct Visible {
     written: String,
     given: Option<String>,
+    is_type: bool,
 }
 
 /// A declaration of a body being renamed.
 struct Declaration {
     written: String,
     given: String,
+    is_type: bool,
     reached: bool,
 }
 
@@ -529,6 +588,33 @@ impl Renamer<'_> {
             .map(|declaration| declaration.given.clone())
     }
 
+    /// The name given to a local type `name` in type/pattern position, where
+    /// value variables and parameters do not shadow types.
+    fn given_type(&self, name: &str) -> Option<String> {
+        if !self.declared.contains(name) {
+            return None;
+        }
+        if let Some(entry) = self
+            .visible
+            .iter()
+            .rev()
+            .find(|entry| entry.is_type && entry.written == name)
+        {
+            return entry.given.clone();
+        }
+        if self.outside.contains(name) || (self.is_core)(name) {
+            return None;
+        }
+        self.scopes
+            .iter()
+            .rev()
+            .flatten()
+            .find(|declaration| {
+                !declaration.reached && declaration.is_type && declaration.written == name
+            })
+            .map(|declaration| declaration.given.clone())
+    }
+
     fn rename(&self, name: &mut String) {
         if let Some(given) = self.given(name) {
             *name = given;
@@ -549,8 +635,8 @@ impl Renamer<'_> {
         let mut qualified = false;
         while let Some(c) = rest.chars().next() {
             let len = if c == '"' {
-                // A literal type.
-                rest[1..].find('"').map_or(rest.len(), |end| end + 2)
+                // A literal type, with any escaped quotes skipped.
+                quoted_literal_len(rest)
             } else if is_name_char(c) {
                 rest.find(|c| !is_name_char(c)).unwrap_or(rest.len())
             } else {
@@ -561,7 +647,7 @@ impl Renamer<'_> {
                 if token.starts_with(WHERE_TYPE_PREFIX) {
                     self.hide(token);
                 }
-                match self.given(token) {
+                match self.given_type(token) {
                     Some(given) => {
                         out.push_str(&given);
                         changed = true;
@@ -579,16 +665,43 @@ impl Renamer<'_> {
         changed.then_some(out)
     }
 
-    /// Note a hidden declaration of a `where` clause written here.
+    /// Note a hidden declaration of a `where` clause written here, including
+    /// local declarations further down in the enclosing body scopes.
     fn hide(&mut self, name: &str) {
         let short = name.rsplit('/').next().unwrap_or(name);
-        if (short.starts_with(WHERE_PREDICATE_PREFIX) || short.starts_with(WHERE_TYPE_PREFIX))
-            && self.visible.iter().any(|entry| entry.given.is_some())
-        {
-            self.hidden
-                .entry(short.to_string())
-                .or_insert_with(|| self.visible.clone());
+        if !(short.starts_with(WHERE_PREDICATE_PREFIX) || short.starts_with(WHERE_TYPE_PREFIX)) {
+            return;
         }
+        let has_local =
+            !self.scopes.is_empty() || self.visible.iter().any(|entry| entry.given.is_some());
+        if !has_local {
+            return;
+        }
+        self.hidden.entry(short.to_string()).or_insert_with(|| {
+            let mut snapshot = self.visible.clone();
+            // Include unreached declarations from enclosing scopes (oldest
+            // first so `rev()` prefers inner scopes), unless shadowed by an
+            // outer namespace/core binding or already in `snapshot`.
+            let mut forward: Vec<Visible> = Vec::new();
+            for scope in &self.scopes {
+                for decl in scope {
+                    if !decl.reached
+                        && !self.outside.contains(&decl.written)
+                        && !(self.is_core)(&decl.written)
+                        && !snapshot.iter().any(|v| v.written == decl.written)
+                    {
+                        forward.push(Visible {
+                            written: decl.written.clone(),
+                            given: Some(decl.given.clone()),
+                            is_type: decl.is_type,
+                        });
+                    }
+                }
+            }
+            forward.extend(snapshot);
+            snapshot = forward;
+            snapshot
+        });
     }
 
     fn refinement(&mut self, refinement: &Option<Refinement>) {
@@ -638,6 +751,7 @@ impl Renamer<'_> {
                     Some(earlier) => declarations[earlier].given.clone(),
                     None => self.give(&declaration.written),
                 },
+                is_type: declaration.shape.is_some(),
                 reached: false,
             });
         }
@@ -666,6 +780,7 @@ impl Renamer<'_> {
             self.visible.push(Visible {
                 written: name,
                 given: None,
+                is_type: false,
             });
         }
     }
@@ -683,7 +798,7 @@ impl Renamer<'_> {
     }
 
     /// Bring the declaration of `target` into scope, and rename it.
-    fn declare(&mut self, target: &mut Var) {
+    fn declare(&mut self, target: &mut Var, is_type: bool) {
         let written = target.sym.name().to_string();
         let given = self
             .scopes
@@ -700,6 +815,7 @@ impl Renamer<'_> {
             self.visible.push(Visible {
                 written,
                 given: Some(given),
+                is_type,
             });
         }
     }
@@ -713,7 +829,7 @@ impl Renamer<'_> {
         }
         if declares(target, value) {
             if !declared {
-                self.declare(&mut target.var);
+                self.declare(&mut target.var, matches!(value, Value::TypeDef(_)));
             }
             let owner = match target.var.sym.name() {
                 name if self.scopes.is_empty() => owner_name(name),
@@ -777,6 +893,7 @@ impl Renamer<'_> {
             return;
         }
         let parallel = is_parallel(flow);
+        let mark = self.visible.len();
         if parallel {
             // Its bindings read each other in any order.
             let mut i = 0;
@@ -787,7 +904,7 @@ impl Renamer<'_> {
                     continue;
                 };
                 if declares(target, &tail[0]) {
-                    self.declare(&mut target.var);
+                    self.declare(&mut target.var, matches!(&tail[0], Value::TypeDef(_)));
                 } else {
                     self.bind(target.var.sym.name().to_string());
                 }
@@ -805,16 +922,30 @@ impl Renamer<'_> {
                         }
                         // Each branch is a body of its own.
                         self.scope([], value, |renamer, value| renamer.value(value));
+                    } else if parallel {
+                        if let Some(annotation) = &mut target.var.type_annotation {
+                            self.annotation(annotation);
+                        }
+                        self.scope([], value, |renamer, value| {
+                            renamer.binding(target, value, true);
+                        });
                     } else {
-                        self.binding(target, value, parallel);
+                        self.binding(target, value, false);
                     }
                     i += 2;
                 }
                 (expression, _) => {
-                    self.value(expression);
+                    if parallel {
+                        self.scope([], expression, |renamer, expr| renamer.value(expr));
+                    } else {
+                        self.value(expression);
+                    }
                     i += 1;
                 }
             }
+        }
+        if parallel {
+            self.visible.truncate(mark);
         }
     }
 

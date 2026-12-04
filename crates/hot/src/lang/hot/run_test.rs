@@ -1876,6 +1876,338 @@ all()"#;
         assert_same_in_every_mode(source, &val!([false, false, true, false]));
     }
 
+    #[test]
+    fn pr409_r5_null_captures_stay_null_across_direct_locals_lambdas_and_jit() {
+        let source = r#"::t ns
+x 999
+rebind-after-null fn (): Any {
+    y null
+    a fn (): Any { y }
+    y 77
+    [a(), a]
+}
+shadow-top-and-core fn (x: Any, count: Any): Vec {
+    f fn (n: Int): Vec { [x, count, n] }
+    l () { [x, count] }
+    [f, l]
+}
+all fn (): Vec {
+    r rebind-after-null()
+    a2 r[1]
+    s shadow-top-and-core(null, null)
+    f s[0]
+    l s[1]
+    [r[0], a2(), f(1), l()]
+}
+all()
+all()
+all()"#;
+        assert_same_in_every_mode(
+            source,
+            &val!([null, null, [null, null, 1], [null, null]]),
+        );
+    }
+
+    #[test]
+    fn pr409_r5_local_custom_constructors_capture_enclosing_variables() {
+        let source = r#"::t ns
+outer fn (offset: Int): Vec {
+    Shifted type { x: Int }
+    Shifted type fn (n: Int): Shifted { Shifted({x: add(n, offset)}) }
+    Newt type Int
+    Newt type fn (n: Int, extra: Int): Newt { Newt(add(add(n, extra), offset)) }
+    s Shifted(5)
+    [s.x, is-type(s, Shifted), Newt(2, 3), (n: Int) { Shifted(n).x }, Shifted]
+}
+all fn (): Vec {
+    r outer(10)
+    mk r[3]
+    ctor r[4]
+    [r[0], r[1], eq(Int(r[2]), 15), mk(7), ctor(8).x]
+}
+all()
+all()"#;
+        assert_same_in_every_mode(source, &val!([15, true, true, 17, 18]));
+    }
+
+    #[test]
+    fn pr409_r5_mid_loop_tco_to_jit_preserves_closure_link() {
+        let source = r#"::t ns
+rebind fn (y: Int): Any {
+    walk fn (n: Int): Any {
+        if(lte(n, 0), y, walk(sub(n, 1)))
+    }, (y: Int, n: Int): Any {
+        walk(n)
+    }
+    walk(999, 120)
+}
+rebind(7)"#;
+        assert_same_in_every_mode(source, &val!(7));
+    }
+
+    #[test]
+    fn pr409_r5_closure_forward_between_bound_branch_and_mutual_chains() {
+        let source = r#"::t ns
+between fn (x: Int): Fn {
+    a fn (): Int { b() }
+    y add(x, 10)
+    b fn (): Int { y }
+    a
+}
+branch-escaped fn (k: Int): Fn {
+    ignored cond {
+        true => {
+            m add(k, 1)
+            h fn (): Int { m }
+            h()
+        }
+        => { 0 }
+    }
+    () { h() }
+}
+mutual-direct fn (x: Int): Fn {
+    a fn (n: Int): Int {
+        cond {
+            eq(n, 0) => { x }
+            => {
+                inner b()
+                inner()
+            }
+        }
+    }
+    b fn (): Fn { () { a(0) } }
+    a
+}
+anon-fn-escape fn (x: Int): Vec {
+    g fn (go: Bool): Any {
+        cond {
+            go => { fn () { g(false) } }
+            => { x }
+        }
+    }
+    k [fn () { later() }]
+    later fn (): Int { x }
+    [g, k[0]]
+}
+forward-shadow fn (y: Int): Vec {
+    l (y: Str) { b() }
+    get-b fn (y: Str): Fn { b }
+    c1 (y: Int) { b() }
+    res1 c1(999)
+    b fn (): Int { y }
+    res2 step(1, 999)
+    step fn (n: Int): Int { y }, (n: Int, y: Int): Int { step(n) }
+    [l, get-b, res1, res2]
+}
+top-block {
+    x 10
+    f fn (): Int { x }
+    call-f (x: Int) { f() }
+    call-f(999)
+}
+all fn (): Vec {
+    bw between(5)
+    be branch-escaped(41)
+    md mutual-direct(42)
+    af anon-fn-escape(5)
+    g3 af[0]
+    k3 af[1]
+    l3 g3(true)
+    fs forward-shadow(5)
+    l1 fs[0]
+    gb fs[1]
+    b2 gb("wrong")
+    [bw(),
+     be(),
+     md(1),
+     l3(),
+     k3(),
+     l1("wrong"),
+     b2(),
+     fs[2],
+     fs[3],
+     top-block]
+}
+all()
+all()"#;
+        assert_same_in_every_mode(source, &val!([15, 42, 42, 5, 5, 5, 5, 5, 5, 10]));
+    }
+
+    #[test]
+    fn pr409_r5_moves_walks_all_overload_bodies_and_non_capturing_locals_dispatch() {
+        let source = r#"::t ns
+Temp type { deg: Int }
+Int -> Temp fn (n: Int): Temp { Temp({deg: n}) }
+moves-overload fn (): Vec {
+    f fn (): Int { 0 }, (a: Int): Any { range }
+    g f
+    range [1, 2]
+    pushed concat(range, [3])
+    [pushed, g(1)]
+}
+local-dispatch fn (): Vec {
+    read-temp fn (t: Temp): Int { t.deg }
+    unbox fn match (x: Any): Int { Result.Ok(n) => { n } Result.Err(e) => { -1 } }
+    call-f () { f(err("boom")) }
+    f fn (): Int { 0 }, (r: Result): Bool { is-err(r) }
+    g read-temp
+    u unbox
+    [g(3), u(err("boom")), call-f()]
+}
+all fn (): Vec {
+    [moves-overload(), local-dispatch()]
+}
+all()
+all()"#;
+        assert_same_in_every_mode(source, &val!([[[1, 2, 3], [1, 2]], [3, -1, true]]));
+
+        let arity_val = r#"::t ns
+f fn (): Any {
+    one fn (a: Any): Any { a }
+    g one
+    g(1, 2)
+}
+f()"#;
+        let arity_spread = r#"::t ns
+f fn (): Any {
+    one fn (a: Any): Any { a }
+    one(...["a", "b", "c"])
+}
+f()"#;
+        for conf in [
+            None,
+            Some(crate::val!({"jit": {"threshold": 1}})),
+            Some(crate::val!({"jit": {"mode": "disabled"}})),
+        ] {
+            let out1 = run_text(arity_val, conf.clone());
+            assert!(
+                out1.contains("expects 1 arguments, got 2") && !out1.contains('@'),
+                "{out1}"
+            );
+            let out2 = run_text(arity_spread, conf);
+            assert!(
+                out2.contains("expects 1 arguments, got 3") && !out2.contains('@'),
+                "{out2}"
+            );
+        }
+    }
+
+    #[test]
+    fn pr409_r5_runtime_demangling_and_parallel_and_top_block_types() {
+        let source = r#"::t ns
+id fn (x: Any): Any { x }
+top-checked {
+    Pos type Int where gt(%, 0)
+    [Pos(5), is-err(Pos(id(-1)))]
+}
+forward-where fn (n: Int): Vec {
+    S type Int where small(%)
+    y: Int where small(%) 4
+    small fn (x: Int): Bool { lt(x, 10) }
+    [S(n), is-err(S(id(20))), y]
+}
+value-does-not-shadow-type fn (): Vec {
+    Pt type { n: Int }
+    p Pt({n: 1})
+    Pt 42
+    q: Pt p
+    Dir enum { Up, Down }
+    go fn (Dir: Dir): Int {
+        match Dir { Dir.Up => { 1 } Dir.Down => { 2 } }
+    }
+    lit: "say \"Pt\" now" | Pt p
+    [q.n, Pt, go(Dir.Up), lit.n]
+}
+demangle-checks fn (): Vec {
+    Email type "curtis@hot.dev" | "admin@hot.dev"
+    e2 Email(id("wrong@hot.dev"))
+    Pt type { x: Int }
+    Row type { n: Int } where gt(%.n, 0)
+    bad Pt({x: 1})
+    e3 Row({n: id(bad)})
+    p1: All<Map> parallel {
+        sq fn (x: Int): Int { mul(x, x) }
+        a sq(4)
+    }
+    p2 parallel {
+        b {
+            sq fn (x: Int): Int { add(x, 1) }
+            sq(4)
+        }
+    }
+    m2 err-value(e2).message
+    m3 err-value(e3).message
+    [contains(m2, "curtis@hot.dev"),
+     and(contains(m3, "got Pt"), not(contains(m3, "@"))),
+     is-fn(p1.sq),
+     p1.a,
+     p2.b]
+}
+all fn (): Vec {
+    [top-checked, forward-where(3), value-does-not-shadow-type(), demangle-checks()]
+}
+all()
+all()"#;
+        assert_same_in_every_mode(
+            source,
+            &val!([
+                [5, true],
+                [3, true, 4],
+                [1, 42, 1, 1],
+                [true, true, true, 16, 5]
+            ]),
+        );
+
+        let variant_arity = r#"::t ns
+f fn (): Any {
+    Kind enum { Small(Int) }
+    g Kind.Small
+    g(1, 2)
+}
+f()"#;
+        let overload_err = r#"::t ns
+id fn (x: Any): Any { x }
+f fn (): Any {
+    A type { a: Int }
+    B type { b: Int }
+    Pt type { x: Int }
+    ov fn (x: A): Int { x.a }, (x: B): Int { x.b }
+    ov(id(Pt({x: 1})))
+}
+f()"#;
+        let consumed_err = r#"::t ns
+f fn (): Any {
+    take-int fn (n: Int): Int { n }
+    g take-int
+    g(err("boom"))
+}
+f()"#;
+        for conf in [
+            None,
+            Some(crate::val!({"jit": {"threshold": 1}})),
+            Some(crate::val!({"jit": {"mode": "disabled"}})),
+        ] {
+            let out_var = run_text(variant_arity, conf.clone());
+            assert!(
+                out_var.contains("Kind.Small") && !out_var.contains('@'),
+                "{out_var}"
+            );
+            let out_ov = run_text(overload_err, conf.clone());
+            assert!(
+                out_ov.contains("No overload of `ov` with 1 parameter(s) accepts (Pt)")
+                    && !out_ov.contains('@'),
+                "{out_ov}"
+            );
+            let out_cons = run_text(consumed_err, conf);
+            assert!(
+                out_cons.contains("parameter `n`")
+                    && out_cons.contains("take-int")
+                    && !out_cons.contains('@'),
+                "{out_cons}"
+            );
+        }
+    }
+
     /// Aliases composed of a refinement keep their values plain, as the
     /// refinement does: `OptPos type Pos?` takes what `Pos` and `Null`
     /// take, and `PosVec type Vec<Pos>` checks its items. Its constructor

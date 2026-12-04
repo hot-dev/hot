@@ -985,11 +985,21 @@ pub fn is_type(vm: &mut crate::lang::runtime::vm::VirtualMachine, args: &[Val]) 
         // Direct string - normalize to full path if it's a short name
         Val::Str(s) => qualified(std::borrow::Cow::Borrowed(&**s)),
 
-        // Function reference box - get the full qualified name
+        // Function reference box (or local type constructor closure) - get the full qualified name
         Val::Box(boxed) => match crate::lang::runtime::function_ref::extract_function_ref(type_ref)
         {
             Some(function) => qualified(std::borrow::Cow::Borrowed(function.name())),
-            None => qualified(std::borrow::Cow::Owned(boxed.to_string())),
+            None => {
+                if let Some(lambda) = boxed
+                    .as_any()
+                    .downcast_ref::<crate::lang::bytecode::LambdaInfo>()
+                    && let Some(name) = lambda.overloads.as_deref()
+                {
+                    qualified(std::borrow::Cow::Borrowed(name))
+                } else {
+                    qualified(std::borrow::Cow::Owned(boxed.to_string()))
+                }
+            }
         },
 
         // Map-based type references or type descriptors

@@ -7399,4 +7399,54 @@ f fn (x: Int): Any {
             "{text}"
         );
     }
+
+    #[test]
+    fn pr409_r5_where_predicates_reject_direct_and_nested_body_reads() {
+        let cases = [
+            // Direct read inside cond (previously 0 compile errors, crashed at runtime)
+            "::test ns\nf fn (limit: Int): Any {\n  Pos type Int where (x) { cond { lt(x, limit) => { true } => { false } } }\n  Pos(5)\n}\n",
+            // Direct read shadowing top-level binding (previously 0 errors, silently read 100)
+            "::test ns\nlimit 100\nf fn (limit: Int): Any {\n  Pos type Int where lt(%, limit)\n  Pos(50)\n}\n",
+            // Direct read shadowing core function (previously 0 errors, failed at runtime)
+            "::test ns\nf fn (max: Int): Any {\n  Pos type Int where lt(%, max)\n  Pos(5)\n}\n",
+            // Nested local function inside g inside f
+            "::test ns\nf fn (): Any {\n  g fn (k: Int): Any {\n    under fn (x: Int): Bool { lt(x, k) }\n    S type Int where under(%)\n    S(5)\n  }\n  g(3)\n}\n",
+            // Top-level lambda owner
+            "::test ns\ng (k: Int) {\n  under fn (x: Int): Bool { lt(x, k) }\n  S type Int where under(%)\n  S(5)\n}\n",
+            // Match arm binding in f
+            "::test ns\nf fn (m: Result): Any {\n  match m {\n    Result.Ok(k) => {\n      under fn (x: Int): Bool { lt(x, k) }\n      S type Int where under(%)\n      S(5)\n    }\n    Result.Err(e) => { 0 }\n  }\n}\n",
+            // Inner lambda param (k) { k } inside under must NOT hide outer read of k
+            "::test ns\nf fn (k: Int): Any {\n  under fn (x: Int): Bool {\n    id (k) { k }\n    lt(x, k)\n  }\n  x: Int where under(%) 9\n  x\n}\n",
+            // Custom constructor precondition reaching enclosing variable
+            "::test ns\nf fn (k: Int): Any {\n  under fn (x: Int): Bool { lt(x, k) }\n  Pt type { x: Int }\n  Pt type fn (x: Int): Pt where under(%.x) { Pt({x: x}) }\n  Pt(5)\n}\n",
+        ];
+        for source in cases {
+            let (errors, _) = check(source);
+            assert!(
+                errors.iter().any(|e| e.code() == "invalid-constraint"),
+                "expected invalid-constraint for:\n{source}\ngot: {errors:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn pr409_r5_value_bindings_do_not_shadow_local_types_in_annotations() {
+        let (errors, _) = check(
+            "::test ns
+Pt type Str
+f fn (): Any {
+  Pt type { n: Int }
+  p Pt({n: 1})
+  Pt 42
+  q: Pt p
+  Dir enum { Up, Down }
+  go fn (Dir: Dir): Int {
+    match Dir { Dir.Up => { 1 } Dir.Down => { 2 } }
+  }
+  [q.n, Pt, go(Dir.Up)]
+}
+",
+        );
+        assert!(errors.is_empty(), "{errors:?}");
+    }
 }

@@ -3166,8 +3166,9 @@ impl VirtualMachine {
                                 }
                             } else if let Some(function_id) =
                                 self.find_best_function_overload(var_name, &[])
+                                && !self.program.local_functions.contains(&function_id)
                             {
-                                // If it's any other user function, capture as a function reference
+                                // If it's any other non-local user function, capture as a function reference
                                 if let Some(fn_info) =
                                     self.program.functions.get(function_id as usize)
                                 {
@@ -6418,6 +6419,42 @@ impl VirtualMachine {
         None
     }
 
+    /// Immediate `(ns, owner)` of a local declaration `::ns/name@owner` (or
+    /// `::ns/name@inner@outer#2` -> `("::ns", "inner@outer#2")`).
+    fn local_immediate_owner(qualified: &str) -> Option<(&str, &str)> {
+        let (ns, local) = qualified.rsplit_once('/')?;
+        let (_, owner) = local.split_once('@')?;
+        let owner = owner.split('.').next().unwrap_or(owner);
+        Some((ns, owner))
+    }
+
+    /// Any closure scope in reach whose function was declared in the same
+    /// immediate owner body as `qualified` (for forward sibling calls like
+    /// `get-b(y: Str)` returning or calling `b` declared below `get-b`).
+    fn owner_closure_scope_in_reach(&self, qualified: &str) -> Option<usize> {
+        let target_owner = Self::local_immediate_owner(qualified)?;
+        let mut idx = self.scope_stack.len();
+        while idx > 0 {
+            idx -= 1;
+            let scope = &self.scope_stack[idx];
+            if let Some(ref other) = scope.closure_of
+                && Self::local_immediate_owner(other) == Some(target_owner)
+            {
+                return Some(idx);
+            }
+            if scope.is_boundary {
+                return None;
+            }
+            if let Some(link) = scope.link {
+                match self.live_link_target(link) {
+                    Some(target) if target < idx => idx = target + 1,
+                    _ => return None,
+                }
+            }
+        }
+        None
+    }
+
     /// The closure of the function `name` declared in a body, when the
     /// running code is inside a call of it.
     pub(crate) fn running_closure(&self, name: &str) -> Option<Val> {
@@ -6429,12 +6466,66 @@ impl VirtualMachine {
         self.stand_in_closure(&qualified)
     }
 
+    /// Whether `qualified` (`::ns/b@owner`) is stored directly by `owner`'s
+    /// `FunctionInfo` (rather than inside an inner lambda).
+    fn owner_function_stores_local(&self, qualified: &str) -> bool {
+        let Some((ns, local)) = qualified.rsplit_once('/') else {
+            return false;
+        };
+        let Some((_, owner_raw)) = local.split_once('@') else {
+            return false;
+        };
+        let owner = owner_raw.split(['#', '.']).next().unwrap_or(owner_raw);
+        let owner_qualified = format!("{ns}/{owner}");
+        self.program
+            .functions
+            .iter()
+            .filter(|f| f.name == owner_qualified || (f.namespace == ns && f.name == owner))
+            .any(|f| {
+                f.instructions.iter().any(|inst| match inst {
+                    Instruction::StoreVar { var_name, .. } => self
+                        .get_constant_string(*var_name)
+                        .is_ok_and(|s| &*s == local),
+                    _ => false,
+                })
+            })
+    }
+
+    /// Scope index (`len`-style exclusive upper bound) for `stand_in_closure`
+    /// when `qualified` has no closure scope in reach: steps out of inner
+    /// `Lambda` call frames when `qualified` belongs to the enclosing function.
+    fn stand_in_lookup_start(&self, qualified: &str) -> usize {
+        let mut start = self.scope_stack.len();
+        if !self.owner_function_stores_local(qualified) {
+            return start;
+        }
+        while start > 0 {
+            let Some(call_idx) = self.scope_stack[..start].iter().rposition(|s| s.call) else {
+                break;
+            };
+            let call_scope = &self.scope_stack[call_idx];
+            if call_scope.is_boundary || call_scope.closure_of.is_some() {
+                break;
+            }
+            let Some(link) = call_scope.link else {
+                break;
+            };
+            let Some(target) = self.live_link_target(link) else {
+                break;
+            };
+            if target >= call_idx || self.scope_stack[target].closure_of.is_some() {
+                break;
+            }
+            start = target + 1;
+        }
+        start
+    }
+
     /// A closure over the function `qualified` declared in a body, made
     /// where its own is out of reach (see `load_variable`). Inside a call
-    /// of the function it holds what that call's closure holds. Elsewhere
-    /// it captures by name from the running code, which holds what the
-    /// function reads when it was declared above it (see the compiler's
-    /// `local_function_captures`).
+    /// of the function (or a sibling closure of the same owner) it holds
+    /// what that closure holds. Elsewhere it captures by name from the
+    /// running code.
     fn stand_in_closure(&self, qualified: &str) -> Option<Val> {
         let constant = self.local_closure_constant(qualified)?;
         let crate::lang::bytecode::Constant::Val(Val::Box(boxed)) =
@@ -6448,23 +6539,43 @@ impl VirtualMachine {
             .clone();
         closure.closure_env.clear();
         let captures = closure.code();
-        match self.closure_scope_in_reach(qualified) {
+        match self
+            .closure_scope_in_reach(qualified)
+            .or_else(|| self.owner_closure_scope_in_reach(qualified))
+        {
             Some(index) => {
-                let scope = &self.scope_stack[index];
+                let scope_link = self.scope_stack[index].link;
+                let live_definer = scope_link.and_then(|link| self.live_link_target(link));
                 for name in &captures.capture_vars {
-                    if let Some(value) = scope.variables.get(name) {
+                    if let Some(value) = self.scope_stack[index].variables.get(name) {
                         closure.closure_env.insert(name.clone(), value.clone());
-                    }
-                }
-                closure.defining_frame = scope.link;
-            }
-            None => {
-                for name in &captures.capture_vars {
-                    if let Some(value) = self.lookup_in_current_call(name) {
+                    } else if let Some(value) =
+                        live_definer.and_then(|target| self.lookup_in_definer_call(target, name))
+                    {
                         closure.closure_env.insert(name.clone(), value);
                     }
                 }
-                closure.defining_frame = self.current_frame_link();
+                closure.defining_frame = scope_link;
+            }
+            None => {
+                let start = self.stand_in_lookup_start(qualified);
+                for name in &captures.capture_vars {
+                    if let Some(value) = self.lookup_from(start, name) {
+                        closure.closure_env.insert(name.clone(), value);
+                    }
+                }
+                closure.defining_frame = start.checked_sub(1).map(|innermost| {
+                    let boundary = self.scope_stack[..start]
+                        .iter()
+                        .enumerate()
+                        .rev()
+                        .find(|(_, scope)| scope.is_boundary)
+                        .map(|(index, scope)| (index, scope.frame_id));
+                    crate::lang::bytecode::FrameLink {
+                        scope: (innermost, self.scope_stack[innermost].frame_id),
+                        boundary,
+                    }
+                });
             }
         }
         Some(Val::Box(Box::new(closure)))
@@ -6656,11 +6767,7 @@ impl VirtualMachine {
         };
         let mut lambda = lambda.clone();
         for name in &lambda.code().capture_vars {
-            if lambda
-                .closure_env
-                .get(name)
-                .is_some_and(|value| !matches!(value, Val::Null))
-            {
+            if lambda.closure_env.contains_key(name) {
                 continue;
             }
             if let Some(found) = self.lookup_in_current_call(name) {
@@ -6668,6 +6775,116 @@ impl VirtualMachine {
             }
         }
         Val::Box(Box::new(lambda))
+    }
+
+    /// Whether `val` holds any `LambdaInfo` (directly or inside a `Vec`/`Map`)
+    /// with unresolved hoisted local-declaration captures (`@owner`).
+    fn has_incomplete_closure(val: &Val, depth: usize) -> bool {
+        if depth > 16 {
+            return false;
+        }
+        match val {
+            Val::Box(boxed) => boxed
+                .as_any()
+                .downcast_ref::<crate::lang::bytecode::LambdaInfo>()
+                .is_some_and(|l| {
+                    l.closure_env.len() < l.capture_vars.len()
+                        && l.capture_vars.iter().any(|name| {
+                            crate::lang::compiler::local_names::is_local_name(name)
+                                && !l.closure_env.contains_key(name)
+                        })
+                }),
+            Val::Vec(items) => items
+                .iter()
+                .any(|item| Self::has_incomplete_closure(item, depth + 1)),
+            Val::Map(entries) => entries
+                .values()
+                .any(|item| Self::has_incomplete_closure(item, depth + 1)),
+            _ => false,
+        }
+    }
+
+    /// Fill any unresolved hoisted local-declaration captures (`@owner`
+    /// functions and constructors) in closures inside `val` from the returning
+    /// frame's scopes (`scope_stack[frame_scope_depth..]`) right before that
+    /// frame is popped. Plain value variables bound after a closure stay out
+    /// (see `unresolved_capture_comes_from_the_definer_only`).
+    fn resolve_late_captures_in_val(&self, val: &mut Val, frame_scope_depth: usize) {
+        self.resolve_late_captures_inner(val, frame_scope_depth, 0);
+    }
+
+    fn resolve_late_captures_inner(&self, val: &mut Val, frame_scope_depth: usize, depth: usize) {
+        if depth > 16 || frame_scope_depth >= self.scope_stack.len() {
+            return;
+        }
+        match val {
+            Val::Box(boxed) => {
+                let Some(lambda) = boxed
+                    .as_any()
+                    .downcast_ref::<crate::lang::bytecode::LambdaInfo>()
+                else {
+                    return;
+                };
+                if lambda.closure_env.len() >= lambda.capture_vars.len() {
+                    return;
+                }
+                let mut updated = lambda.clone();
+                let mut changed = false;
+                for name in &updated.code().capture_vars {
+                    if !crate::lang::compiler::local_names::is_local_name(name)
+                        || updated.closure_env.contains_key(name)
+                    {
+                        continue;
+                    }
+                    let found = self.scope_stack[frame_scope_depth..]
+                        .iter()
+                        .rev()
+                        .find_map(|scope| scope.variables.get(name).cloned());
+                    if let Some(mut resolved) = found {
+                        self.resolve_late_captures_inner(
+                            &mut resolved,
+                            frame_scope_depth,
+                            depth + 1,
+                        );
+                        updated.closure_env.insert(name.clone(), resolved);
+                        changed = true;
+                    }
+                }
+                if changed {
+                    *val = Val::Box(Box::new(updated));
+                }
+            }
+            Val::Vec(items) => {
+                if !items
+                    .iter()
+                    .any(|item| Self::has_incomplete_closure(item, depth + 1))
+                {
+                    return;
+                }
+                let mut new_items: Vec<Val> = items.iter().cloned().collect();
+                for item in &mut new_items {
+                    self.resolve_late_captures_inner(item, frame_scope_depth, depth + 1);
+                }
+                *val = Val::vec(new_items);
+            }
+            Val::Map(entries) => {
+                if !entries
+                    .values()
+                    .any(|item| Self::has_incomplete_closure(item, depth + 1))
+                {
+                    return;
+                }
+                let mut new_map: ValIndexMap = entries
+                    .iter()
+                    .map(|(k, v)| (k.clone(), v.clone()))
+                    .collect();
+                for item in new_map.values_mut() {
+                    self.resolve_late_captures_inner(item, frame_scope_depth, depth + 1);
+                }
+                *val = Val::map(new_map);
+            }
+            _ => {}
+        }
     }
 
     /// Get a variable from the VM's namespace registry (similar to lang1's get_var)
@@ -7244,7 +7461,8 @@ impl VirtualMachine {
                 } else {
                     format!("{}/{}", function.namespace, function.name)
                 };
-                Some(format!("an Err passed to {param} of {name}; {DECLARE}"))
+                let shown = crate::lang::compiler::local_names::strip_local_owner(&name);
+                Some(format!("an Err passed to {param} of {shown}; {DECLARE}"))
             }
             CallTarget::Lambda(lambda) if lambda.overloads.is_some() => {
                 let name = lambda.overloads.clone().unwrap_or_default();
@@ -7255,10 +7473,13 @@ impl VirtualMachine {
                 let param = param_name(&lambda.parameters, false);
                 Some(format!("an Err passed to {param} of a lambda; {DECLARE}"))
             }
-            CallTarget::Native(name) => Some(format!(
-                "an Err passed as argument {} of {name}, which needs a value; test a Result with is-err or is-ok",
-                index + 1
-            )),
+            CallTarget::Native(name) => {
+                let shown = crate::lang::compiler::local_names::strip_local_owner(name);
+                Some(format!(
+                    "an Err passed as argument {} of {shown}, which needs a value; test a Result with is-err or is-ok",
+                    index + 1
+                ))
+            }
             CallTarget::Value(value) => {
                 let mut value = value;
                 if let Val::Map(map) = value
@@ -7294,7 +7515,16 @@ impl VirtualMachine {
                     return self.consumed_arg_context(CallTarget::Lambda(lambda), index);
                 }
                 let name = self.resolve_function_name(&name).unwrap_or(name);
-                match self.function_mapping.get(&name).copied() {
+                let function_id = self.function_mapping.get(&name).copied().or_else(|| {
+                    if !crate::lang::compiler::local_names::is_local_name(&name) {
+                        return None;
+                    }
+                    let prefix = format!("{name}/");
+                    self.function_mapping
+                        .iter()
+                        .find_map(|(key, &id)| key.starts_with(&prefix).then_some(id))
+                });
+                match function_id {
                     Some(function_id) => {
                         self.consumed_arg_context(CallTarget::Function(function_id), index)
                     }
@@ -7454,9 +7684,7 @@ impl VirtualMachine {
                         .downcast_ref::<crate::lang::bytecode::LambdaInfo>()
                     && !lambda.is_lazy_param
                 {
-                    return (0..args.len())
-                        .map(|index| lambda.keeps_param(index))
-                        .collect();
+                    return self.kept_args(CallTarget::Lambda(lambda), args);
                 }
                 let name = self.resolve_function_name(&name).unwrap_or(name);
                 match self.find_best_function_overload(&name, args) {
@@ -8072,6 +8300,10 @@ impl VirtualMachine {
                     function_name
                 );
             }
+        }
+
+        if let Some(message) = self.arity_mismatch_message(&qualified_name, args.len()) {
+            return Err(VmError::runtime_with_ip(message, self.instruction_pointer));
         }
 
         // Function not found anywhere - add detailed debugging
@@ -9928,10 +10160,15 @@ impl VirtualMachine {
                     .map_or("?", |info| info.name.as_str());
                 let names: Vec<std::borrow::Cow<'_, str>> =
                     args.iter().map(Self::dispatch_type_name).collect();
-                let given: Vec<&str> = names.iter().map(|name| short_type_name(name)).collect();
+                let given: Vec<std::borrow::Cow<'_, str>> = names
+                    .iter()
+                    .map(|name| {
+                        crate::lang::compiler::local_names::strip_local_owner(short_type_name(name))
+                    })
+                    .collect();
                 Err(VmError::runtime(format!(
                     "No overload of `{}` with {} parameter(s) accepts ({})",
-                    crate::lang::compiler::local_names::written_name(short_type_name(name)),
+                    crate::lang::compiler::local_names::strip_local_owner(short_type_name(name)),
                     set.arity,
                     given.join(", ")
                 )))
@@ -10603,7 +10840,7 @@ impl VirtualMachine {
                 .unwrap_or_else(|| {
                     format!(
                         "Function '{}' expects {} arguments, got {arg_count}",
-                        crate::lang::compiler::local_names::written_name(&function.name),
+                        crate::lang::compiler::local_names::strip_local_owner(&function.name),
                         function.arity
                     )
                 }),
@@ -10631,8 +10868,16 @@ impl VirtualMachine {
         counts.sort();
         counts.dedup();
         // A function declared in a body goes by the name it is written
-        // with.
-        let shown = crate::lang::compiler::local_names::written_name(qualified_name);
+        // with, preserving any `.Variant` or namespace prefix on constructors.
+        let shown = if crate::lang::compiler::local_names::is_local_name(qualified_name)
+            && !qualified_name.contains('.')
+        {
+            std::borrow::Cow::Borrowed(crate::lang::compiler::local_names::written_name(
+                qualified_name,
+            ))
+        } else {
+            crate::lang::compiler::local_names::strip_local_owner(qualified_name)
+        };
         (!counts.is_empty()).then(|| {
             format!(
                 "Function '{shown}' expects {} arguments, got {arity}",
@@ -11179,23 +11424,12 @@ impl VirtualMachine {
             .defining_frame
             .and_then(|link| self.live_link_target(link));
         for var_name in &lambda.code().capture_vars {
-            match lambda.closure_env.get(var_name) {
-                Some(value) if !matches!(value, Val::Null) => {
-                    scope.variables.insert(var_name.clone(), value.clone());
-                }
-                // Null is a value captured as null, or what the creation
-                // left for a name it couldn't resolve: a function declared
-                // further down the body. While the definer's call is live
-                // the name is read there, through the link.
-                captured => {
-                    let late =
-                        definer.and_then(|target| self.lookup_in_definer_call(target, var_name));
-                    if late.is_none()
-                        && let Some(null) = captured
-                    {
-                        scope.variables.insert(var_name.clone(), null.clone());
-                    }
-                }
+            if let Some(value) = lambda.closure_env.get(var_name) {
+                scope.variables.insert(var_name.clone(), value.clone());
+            } else if let Some(value) =
+                definer.and_then(|target| self.lookup_in_definer_call(target, var_name))
+            {
+                scope.variables.insert(var_name.clone(), value);
             }
         }
         let args = match args {
@@ -11357,18 +11591,11 @@ impl VirtualMachine {
             );
         }
 
-        // Check if closure environment was already populated at creation time.
-        // Compiler-created lambdas use Null placeholders for capture slots; if
-        // JIT materializes one without the interpreter LoadConst capture step,
-        // those placeholders need a best-effort refresh from the active VM
-        // scope before the body runs.
         let already_captured = lambda_info_ref.capture_vars.is_empty()
-            || lambda_info_ref.capture_vars.iter().all(|name| {
-                lambda_info_ref
-                    .closure_env
-                    .get(name)
-                    .is_some_and(|value| !matches!(value, Val::Null))
-            });
+            || lambda_info_ref
+                .capture_vars
+                .iter()
+                .all(|name| lambda_info_ref.closure_env.contains_key(name));
 
         // Use Cow pattern: only clone if we need to mutate closure_env
         let lambda_info: std::borrow::Cow<'_, crate::lang::bytecode::LambdaInfo> =
@@ -11388,15 +11615,9 @@ impl VirtualMachine {
                 // bindings sit in the definer's frames while its call is live.
                 // Once they are gone (a lambda returned from its definer, or
                 // one compiled code created), the name means what it means in
-                // the lambda's namespace: no other call's frame is searched. A
-                // value captured at creation is kept; one genuinely captured as
-                // Null and no longer resolvable stays Null.
+                // the lambda's namespace: no other call's frame is searched.
                 for var_name in &lambda_info_owned.capture_vars.clone() {
-                    if lambda_info_owned
-                        .closure_env
-                        .get(var_name)
-                        .is_some_and(|value| !matches!(value, Val::Null))
-                    {
+                    if lambda_info_owned.closure_env.contains_key(var_name) {
                         continue;
                     }
                     let from_definer = lambda_info_owned
@@ -11679,17 +11900,21 @@ impl VirtualMachine {
                                         );
                                     } else if let Some(function_id) =
                                         self.find_best_function_overload(var_name, &[])
+                                        && !self.program.local_functions.contains(&function_id)
                                     {
-                                        // If it's any other user function, capture as a function reference
+                                        // If it's any other non-local user function, capture as a function reference
                                         if let Some(fn_info) =
                                             self.program.functions.get(function_id as usize)
                                         {
-                                            let qualified_name =
-                                                format!("{}/{}", fn_info.namespace, fn_info.name);
+                                            let qualified_name = if fn_info.name.starts_with("::") {
+                                                fn_info.name.clone()
+                                            } else {
+                                                format!("{}/{}", fn_info.namespace, fn_info.name)
+                                            };
                                             let fn_ref =
-                                            crate::lang::runtime::function_ref::FunctionRef::new(
-                                                qualified_name.clone(),
-                                            );
+                                                crate::lang::runtime::function_ref::FunctionRef::new(
+                                                    qualified_name.clone(),
+                                                );
                                             captured_lambda.closure_env.insert(
                                                 var_name.clone(),
                                                 Val::Box(Box::new(fn_ref)),
@@ -11827,7 +12052,8 @@ impl VirtualMachine {
             self.skip_until_branch_end = saved_skip_flag;
             self.skip_remaining_cond_flow = saved_skip_cond_flow;
         } else {
-            self.scope_stack.pop();
+            self.resolve_late_captures_in_val(&mut last_result, saved_scope_depth);
+            self.scope_stack.truncate(saved_scope_depth);
         }
 
         // Restore original namespace
@@ -11951,11 +12177,14 @@ impl VirtualMachine {
             self.scope_stack.push(frame);
         }
 
-        let result = {
+        let mut result = {
             let _jit_guard =
                 crate::lang::runtime::jit::enter_jit_vm_ptr(self as *mut VirtualMachine);
             compiled.call(args)
         };
+        if let Ok(ref mut val) = result {
+            self.resolve_late_captures_in_val(val, saved_scope_depth);
+        }
         self.scope_stack.truncate(saved_scope_depth);
         self.current_namespace = saved_namespace;
         result
@@ -12013,11 +12242,14 @@ impl VirtualMachine {
             self.scope_stack.push(frame);
         }
 
-        let result = {
+        let mut result = {
             let _jit_guard =
                 crate::lang::runtime::jit::enter_jit_vm_ptr(self as *mut VirtualMachine);
             compiled.call_owned(args)
         };
+        if let Ok(ref mut val) = result {
+            self.resolve_late_captures_in_val(val, saved_scope_depth);
+        }
         self.scope_stack.truncate(saved_scope_depth);
         self.current_namespace = saved_namespace;
         result
@@ -12205,11 +12437,14 @@ impl VirtualMachine {
             // Install JIT_VM_PTR only after all `&mut self` mutations finish
             // so the raw pointer stays valid under Stacked Borrows, and restore
             // via RAII guard even on resumed helper panic unwinds.
-            let result = {
+            let mut result = {
                 let _jit_guard =
                     crate::lang::runtime::jit::enter_jit_vm_ptr(self as *mut VirtualMachine);
                 crate::lang::runtime::jit::call_compiled_lambda_owned(compiled, effective_args)
             };
+            if let Ok(ref mut val) = result {
+                self.resolve_late_captures_in_val(val, saved_scope_depth);
+            }
             self.scope_stack.truncate(saved_scope_depth);
             self.current_namespace = saved_namespace;
             result
@@ -12954,11 +13189,13 @@ impl VirtualMachine {
                                     let was_halted = self.has_failed() || self.has_cancelled();
                                     // The compiled iteration's frame, as in `try_jit_call`.
                                     self.scope_stack.truncate(saved_scope_depth);
-                                    self.scope_stack.push(LexicalScope::call_frame(
+                                    let mut frame = LexicalScope::call_frame(
                                         function_param_names,
                                         &new_args,
                                         is_boundary,
-                                    ));
+                                    );
+                                    frame.link = closure_link;
+                                    self.scope_stack.push(frame);
                                     if let Some(compiled) =
                                         self.jit.compiled_function(function_id, &new_args)
                                     {
@@ -12997,6 +13234,11 @@ impl VirtualMachine {
                 self.flow_contexts.truncate(saved_flow_context_depth);
             }
             self.flow_frame_base = saved_flow_frame_base;
+
+            let mut result = result;
+            if let Ok(ref mut val) = result {
+                self.resolve_late_captures_in_val(val, saved_scope_depth);
+            }
 
             // Restore scope stack to pre-function depth.
             // This pops the function scope AND any scopes leaked by flow constructs
@@ -13909,9 +14151,21 @@ impl VirtualMachine {
             self.insert_namespace_var(&ns, name.to_string(), value);
             Ok(())
         } else {
-            // Lexical scope variable (function parameter, local variable)
+            // Lexical scope variable (function parameter, local variable).
+            // A renamed local declaration (`@owner` function or type) belongs
+            // to the enclosing call frame so it survives `cond`/`match` arm
+            // `ExitScope`, matching `local_names::Renamer::branch`.
             tracing::trace!("VM: Storing lexical variable '{}' in scope", name);
-            if let Some(scope) = self.scope_stack.last_mut() {
+            let target_idx = if crate::lang::compiler::local_names::is_local_name(name) {
+                self.scope_stack.iter().rposition(|scope| scope.call)
+            } else {
+                None
+            };
+            let target_scope = match target_idx {
+                Some(idx) => self.scope_stack.get_mut(idx),
+                None => self.scope_stack.last_mut(),
+            };
+            if let Some(scope) = target_scope {
                 // A local stays in its scope. It is never written to the
                 // namespace, where other functions would see it.
                 scope.variables.insert(name.to_string(), value);
