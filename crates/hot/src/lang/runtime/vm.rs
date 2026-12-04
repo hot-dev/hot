@@ -6631,11 +6631,10 @@ impl VirtualMachine {
                     let mut lambda = lambda.clone();
                     // Members reach each other through the record, not
                     // through copies of each other, so the record holds no
-                    // member that holds the record. (A member that captured
-                    // a plain variable bound to a closure of this record
-                    // still does: one record per such call is never freed.
-                    // Finding those would take a walk of everything each
-                    // member captured.)
+                    // member that holds the record. (A closure of this
+                    // record that the member captured, in a plain variable
+                    // or a collection, is taken care of where the record
+                    // stores the member: `Family::declare`.)
                     lambda.closure_env.retain(|held, _| !family.holds(held));
                     // Its own record is this one, or an empty one below it
                     // (a parallel branch made it): reading it gives it this

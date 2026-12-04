@@ -277,6 +277,9 @@ pub struct Compiler {
     /// The types declared in bodies that the fields, or the base, of a type
     /// declared in a body name, by the qualified name of that type.
     local_type_fields: AHashMap<String, Vec<String>>,
+    /// The enums declared in bodies, by qualified name. An enum has no
+    /// closure, so what its payloads need is brought by what names it.
+    local_enums: AHashSet<String>,
     /// The names the parallel blocks being compiled bind. Each is in scope
     /// of the block's declarations wherever in the block it is written.
     parallel_bindings: Vec<String>,
@@ -361,8 +364,8 @@ struct MatchOkPayload {
     type_path: RegisterId,
 }
 
-/// The types declared in bodies that the fields, or the base, of `type_def`
-/// name.
+/// The types declared in bodies that the fields, the base or the variant
+/// payloads of `type_def` name.
 fn local_types_named(type_def: &crate::lang::ast::TypeDef) -> Vec<String> {
     fn names(type_expr: &TypeExpr, found: &mut Vec<String>) {
         match type_expr {
@@ -382,6 +385,15 @@ fn local_types_named(type_def: &crate::lang::ast::TypeDef) -> Vec<String> {
     }
     if let Some(base) = &type_def.type_alias {
         names(base, &mut found);
+    }
+    for variant in type_def.variants.iter().flatten() {
+        if let Some(payload) = variant
+            .type_ref
+            .as_deref()
+            .and_then(crate::lang::parser::parse_type_annotation)
+        {
+            names(&payload, &mut found);
+        }
     }
     found.retain(|name| local_names::is_local_name(name));
     found
@@ -492,6 +504,7 @@ impl Compiler {
             has_nested_declarations: false,
             local_function_defs: AHashMap::new(),
             local_type_fields: AHashMap::new(),
+            local_enums: AHashSet::new(),
             parallel_bindings: Vec::new(),
             constraint_cycle_seen: false,
             proven_params: AHashMap::new(),
@@ -1216,6 +1229,7 @@ impl Compiler {
         self.has_nested_declarations = !self.local_declarations.is_empty();
         self.local_function_defs.clear();
         self.local_type_fields.clear();
+        self.local_enums.clear();
         // A compilation that failed inside a parallel block left its names.
         self.parallel_bindings.clear();
         for (ns_path, namespace) in &program.namespaces {
@@ -1233,6 +1247,9 @@ impl Compiler {
                                     .entry(format!("{ns_path}/{name}"))
                                     .or_default()
                                     .extend(ctors.iter().cloned());
+                            }
+                            if type_def.variants.is_some() {
+                                self.local_enums.insert(format!("{ns_path}/{name}"));
                             }
                             let held = local_types_named(type_def);
                             if !held.is_empty() {
@@ -5746,7 +5763,7 @@ impl Compiler {
                 Some(constructors) => self.local_function_captures(type_name, constructors),
                 None => Vec::new(),
             };
-            reads.extend(local_types_named(type_def));
+            reads.extend(self.through_local_enums(local_types_named(type_def)));
             for name in reads {
                 if name != type_name && !capture_vars.contains(&name) {
                     capture_vars.push(name);
@@ -7050,20 +7067,46 @@ impl Compiler {
         type_name: &str,
         type_def: &crate::lang::ast::TypeDef,
     ) -> Vec<String> {
-        let mut found = local_types_named(type_def);
-        found.retain(|name| {
-            if name == type_name {
-                return false;
-            }
-            let qualified = self.qualify_in_current_namespace(name);
-            self.capturing_local_functions.contains(&qualified)
-                || !self.function_mapping.keys().any(|key| {
-                    key.strip_prefix(qualified.as_str())
-                        .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
-                })
-        });
+        let mut found = self.through_local_enums(local_types_named(type_def));
+        found.retain(|name| name != type_name && self.local_type_holds_something(name));
         found.sort();
         found.dedup();
+        found
+    }
+
+    /// Whether the closure of the type `name` declared in a body holds
+    /// something, or may: its constructors read the body, it holds a type
+    /// whose closure does, or it is declared further down, of which that
+    /// isn't known yet.
+    fn local_type_holds_something(&self, name: &str) -> bool {
+        let qualified = self.qualify_in_current_namespace(name);
+        self.capturing_local_functions.contains(&qualified)
+            || !self.function_mapping.keys().any(|key| {
+                key.strip_prefix(qualified.as_str())
+                    .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
+            })
+    }
+
+    /// `names` and, for each enum declared in a body among them, the types
+    /// declared in bodies that its payloads name, through any enum among
+    /// those in turn. An enum is no closure: a value of it is built by a
+    /// function registered under the variant's name, which finds the
+    /// payload's type where its caller has it.
+    fn through_local_enums(&self, names: Vec<String>) -> Vec<String> {
+        let mut found: Vec<String> = Vec::new();
+        let mut pending = names;
+        while let Some(name) = pending.pop() {
+            if found.contains(&name) {
+                continue;
+            }
+            let qualified = self.qualify_in_current_namespace(&name);
+            if self.local_enums.contains(&qualified)
+                && let Some(payloads) = self.local_type_fields.get(&qualified)
+            {
+                pending.extend(payloads.iter().cloned());
+            }
+            found.push(name);
+        }
         found
     }
 
@@ -9187,6 +9230,25 @@ impl Compiler {
 
         self.collect_free_variables(body, &mut free_vars, &mut bound_vars);
 
+        // Code that names an enum declared in a body builds its payloads:
+        // it brings the types they name whose closures hold something, as
+        // the closure of a record brings those of its fields.
+        if !self.local_enums.is_empty() {
+            let enums: Vec<String> = free_vars
+                .iter()
+                .filter(|name| {
+                    self.local_enums
+                        .contains(&self.qualify_in_current_namespace(name))
+                })
+                .cloned()
+                .collect();
+            for name in self.through_local_enums(enums) {
+                if !bound_vars.contains(&name) && self.local_type_holds_something(&name) {
+                    free_vars.insert(name);
+                }
+            }
+        }
+
         // Convert to sorted vector for deterministic behavior
         let mut result: Vec<String> = free_vars.into_iter().collect();
         result.sort();
@@ -10544,13 +10606,16 @@ impl Compiler {
 
                     // Check if this is a function parameter, a function defined
                     // in an enclosing body, or another local: each is a local
-                    // value, which shadows a function of the same name.
+                    // value, which shadows a function of the same name. So is
+                    // a type declared in a body whose closure holds something
+                    // (the types its fields name): its value is that closure.
                     if self.current_function_params.contains(&var_name.to_string())
                         || self
                             .local_function_names
                             .iter()
                             .any(|name| name == var_name)
                         || self.is_local_name(var_name)
+                        || self.calls_closure(var_name)
                     {
                         // This is a function parameter - generate LoadVar instruction for parameter
                         let var_name_constant = self

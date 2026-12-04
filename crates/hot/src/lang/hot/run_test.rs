@@ -3867,6 +3867,123 @@ mk o[0]
         assert_same_in_every_mode(plain, &val!([5, 10, 1, 1, [1, 2]]));
     }
 
+    /// An enum declared in a body has no closure: its values are built by
+    /// functions registered under the variants' names. Code that names the
+    /// enum brings the types its payloads name, as the closure of a record
+    /// brings those of its fields, so a payload is built by its type's
+    /// constructor with the body's variables wherever that code has gone:
+    /// out of the body, into a record's field, onto a `pmap` worker, and
+    /// when the payload's type is declared further down.
+    #[test]
+    fn pr409_r7_enum_declared_in_a_body_takes_its_payload_types_where_it_goes() {
+        let escaped = r#"::t ns
+f fn (k: Int): Any {
+    P type { x: Int }
+    P type fn (x: Int): P { P({x: add(x, k)}) }
+    E enum { A(P), L(Vec<P>), O(P?), C }
+    F enum { W(E), N }
+    Q type { e: E, n: Int }
+    one (v) { E.A(v).x }
+    g fn (v: Int): Any { map(untype(E.L([v, add(v, 1)])).L, (p) { p.x }) }
+    h (v) { F.W(E.O(v)).x }
+    q (v) { Q({e: E.A(v), n: 1}).e.x }
+    [one, g, h, q, E.A(3).x, pmap([1, 2], (i) { E.A(i).x })]
+}
+r f(10)
+one r[0]
+g r[1]
+h r[2]
+q r[3]
+[one(3), g(1), h(2), q(4), r[4], r[5], pmap([1, 2], (i) { one(i) })]"#;
+        assert_same_in_every_mode(escaped, &val!([13, [11, 12], 12, 14, 13, [11, 12], [11, 12]]));
+        let declared_below = r#"::t ns
+f fn (k: Int): Any {
+    E enum { A(P), C }
+    P type { x: Int }
+    P type fn (x: Int): P { P({x: add(x, k)}) }
+    (v) { E.A(v).x }
+}
+mk f(10)
+[mk(3), pmap([1, 2], (i) { mk(i) })]"#;
+        assert_same_in_every_mode(declared_below, &val!([13, [11, 12]]));
+        let plain = r#"::t ns
+f fn (k: Int): Any {
+    P type { x: Int }
+    E enum { A(P), B }
+    mk (v) { E.A({x: add(v, k)}) }
+    sz (e) {
+        match e {
+            E.A => { e.x }
+            E.B => { 0 }
+        }
+    }
+    [mk, sz]
+}
+r f(10)
+mk r[0]
+sz r[1]
+[sz(mk(4)), map([1, 2], (i) { sz(mk(i)) })]"#;
+        assert_same_in_every_mode(plain, &val!([14, [11, 12]]));
+    }
+
+    /// The value of a type declared in a body whose fields name a type
+    /// with a constructor that reads the body is its closure, which holds
+    /// that type: passed to `map` in the body, or called after the body
+    /// returned it, it builds the field with that constructor.
+    #[test]
+    fn pr409_r7_local_type_passed_as_a_value_builds_its_fields() {
+        let source = r#"::t ns
+f fn (k: Int): Any {
+    P type { x: Int }
+    P type fn (x: Int): P { P({x: add(x, k)}) }
+    Q type { p: P }
+    [map([{p: 1}], Q), Q, P]
+}
+r f(10)
+q r[1]
+p r[2]
+[first(r[0]).p.x, q({p: 2}).p.x, p(3).x, first(map([{p: 4}], q)).p.x]"#;
+        assert_same_in_every_mode(source, &val!([11, 12, 13, 14]));
+    }
+
+    /// A function that captured a closure of its own body's record (a
+    /// lambda that reaches a later declaration, in a variable, a Vec or a
+    /// Map) still calls it after the body returned, from the body's VM and
+    /// from a worker's, and what it hands on reaches the later declaration
+    /// too. (The record holds such a member without the member holding the
+    /// record: `bytecode::Family`.)
+    #[test]
+    fn pr409_r7_member_that_holds_a_closure_of_its_record_calls_it_anywhere() {
+        let source = r#"::t ns
+f fn (k: Int): Any {
+    cb (x) { later(x) }
+    wrap (x) { cb(add(x, 1)) }
+    cbs [cb, wrap]
+    tbl {a: cb, b: [wrap]}
+    use fn (y) {
+        c first(cbs)
+        w tbl.b[0]
+        [add(c(y), w(y)), cb, tbl.a]
+    }
+    pick fn () { use }
+    later fn (z) { more(add(z, k)) }
+    more fn (z) { mul(z, 2) }
+    [use, pick, use(1)[0]]
+}
+r f(10)
+use r[0]
+pick r[1]
+u2 pick()
+out use(1)
+cb out[1]
+ta out[2]
+[r[2], out[0], cb(2), ta(3), u2(3)[0], pmap([5, 6], (i) {
+    c use(i)[1]
+    c(i)
+}), map([7], cb)]"#;
+        assert_same_in_every_mode(source, &val!([46, 46, 24, 26, 54, [30, 32], [34]]));
+    }
+
     /// In a parallel block at the top of a namespace a binding reads the
     /// block's other names in any order, and a function declared there
     /// calls itself and reads them, as in a serial block: the program
