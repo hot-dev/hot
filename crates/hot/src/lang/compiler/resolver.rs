@@ -5,9 +5,10 @@
 // references can be resolved within their scope.
 
 use crate::lang::ast::{
-    AstNode, Flow, FnCall, MatchArm, Namespace, NamespaceAliases, Program, Ref, Source,
+    AstNode, Flow, FlowType, FnCall, MatchArm, Namespace, NamespaceAliases, Program, Ref, Source,
     TemplatePart, Value,
 };
+use crate::lang::compiler::local_names;
 use crate::lang::errors::{CompilerError, CompilerErrors, CompilerResult, ErrorLocation};
 use crate::lang::runtime::resolution::UnifiedResolver;
 use crate::val::Val;
@@ -22,6 +23,14 @@ pub struct ResolutionContext {
     current_function_params: Vec<String>,
     /// Current local variables (for local scope within functions)
     current_local_variables: AHashSet<String>,
+    /// Names bound by blocks at the top of the namespace being validated,
+    /// outside any function. They are names of the namespace, bound when
+    /// their block runs.
+    block_names: AHashSet<String>,
+    /// How many function, lambda or constructor bodies the walk is inside.
+    /// Their code runs later, so it may read a block name bound further
+    /// down, as it may a top-level binding.
+    body_depth: u32,
     /// Source file information for error reporting
     current_file: Option<PathBuf>,
     /// Source content for error reporting
@@ -42,6 +51,8 @@ impl ResolutionContext {
             unified_resolver: UnifiedResolver::new(),
             current_function_params: Vec::new(),
             current_local_variables: AHashSet::new(),
+            block_names: AHashSet::new(),
+            body_depth: 0,
             current_file: None,
             source_content: None,
             source_files: AHashMap::new(),
@@ -57,6 +68,8 @@ impl ResolutionContext {
             unified_resolver: UnifiedResolver::with_namespace_registry(namespace_registry),
             current_function_params: Vec::new(),
             current_local_variables: AHashSet::new(),
+            block_names: AHashSet::new(),
+            body_depth: 0,
             current_file: None,
             source_content: None,
             source_files: AHashMap::new(),
@@ -73,6 +86,8 @@ impl ResolutionContext {
             unified_resolver: UnifiedResolver::with_registries(namespace_registry, core_variables),
             current_function_params: Vec::new(),
             current_local_variables: AHashSet::new(),
+            block_names: AHashSet::new(),
+            body_depth: 0,
             current_file: None,
             source_content: None,
             source_files: AHashMap::new(),
@@ -130,6 +145,15 @@ impl ResolutionContext {
             return true;
         }
 
+        if self.body_depth > 0 && self.block_names.contains(var_name) {
+            return true;
+        }
+
+        // Only a reference a local declaration is visible to has its name.
+        if local_names::is_local_name(var_name) {
+            return true;
+        }
+
         // Use unified resolver for consistent resolution logic. A type
         // name (`Event(...)`) resolves like any other name, as the VM
         // resolves it: a type declared in another namespace, such as
@@ -139,6 +163,9 @@ impl ResolutionContext {
 
     /// Check if a function can be resolved using unified resolution logic
     pub fn can_resolve_function(&self, func_name: &str) -> bool {
+        if local_names::is_local_name(func_name) {
+            return true;
+        }
         // Use unified resolver for consistent resolution logic
         // We don't have arity information at this point, so pass None
         self.unified_resolver.can_resolve_function(func_name, None)
@@ -312,6 +339,20 @@ impl Resolver {
                 if matches!(value, Value::Fn(_)) {
                     self.context.add_function(&ns_str, var_name);
                 }
+
+                // A type declared in a function body is hoisted: the
+                // compiler registers its constructor as `::ns/Name`, so the
+                // VM resolves the name anywhere in the namespace, as it
+                // does a top-level type.
+                let mut is_root = true;
+                crate::lang::compiler::type_checker::walk_values(value, &mut |nested| {
+                    if std::mem::take(&mut is_root) {
+                        return;
+                    }
+                    if let Value::TypeDef(type_def) = nested {
+                        self.context.add_variable(&ns_str, type_def.name.name());
+                    }
+                });
             }
         }
     }
@@ -333,6 +374,10 @@ impl Resolver {
 
     /// Validate references in a namespace
     fn validate_namespace_references(&mut self, namespace: &Namespace) -> CompilerResult<()> {
+        self.context.block_names.clear();
+        for value in namespace.scope.vars.values() {
+            local_names::find_block_names(value, &mut self.context.block_names);
+        }
         for (var, value) in &namespace.scope.vars {
             self.current_def_src = var.src.clone();
             self.validate_value_references(value)?;
@@ -396,7 +441,7 @@ impl Resolver {
                                 .push(param.var.sym.name().to_string());
                         }
                         // Validate body explicitly
-                        self.validate_value_references(&lambda.body)?;
+                        self.validate_body_references(&lambda.body)?;
                         // Restore params
                         self.context.current_function_params = saved_params;
                     } else if let Value::FnCall(fn_call) = &values[1]
@@ -410,7 +455,7 @@ impl Resolver {
                                     .current_function_params
                                     .push(param.var.sym.name().to_string());
                             }
-                            self.validate_value_references(&lambda.body)?;
+                            self.validate_body_references(&lambda.body)?;
                             self.context.current_function_params = saved_params;
                         }
                     } else {
@@ -445,7 +490,7 @@ impl Resolver {
                     }
                     // Collect and validate function body
                     self.collect_local_variables(&fn_def.body)?;
-                    self.validate_value_references(&fn_def.body)?;
+                    self.validate_body_references(&fn_def.body)?;
                 }
 
                 // Restore previous scope
@@ -470,15 +515,23 @@ impl Resolver {
                 }
 
                 // Validate lambda body with both outer scope variables AND lambda parameters in scope
-                self.validate_value_references(&lambda.body)?;
+                self.validate_body_references(&lambda.body)?;
 
                 // Restore previous scope
                 self.context.current_function_params = saved_params;
                 self.context.current_local_variables = saved_locals;
             }
-            Value::TypeDef(_) => {
-                // Type definitions don't contain variable references that need validation
-                // Type field names are not variables
+            Value::TypeDef(type_def) => {
+                // Type field names are not variables, but a custom
+                // constructor's body is code like a function's. It was
+                // unchecked before, so what it can't resolve is a warning
+                // (see `report_unresolved`).
+                if let Some(constructors) = &type_def.constructor_functions {
+                    self.unchecked_before += 1;
+                    let result = self.validate_value_references(&Value::Fn(constructors.clone()));
+                    self.unchecked_before -= 1;
+                    result?;
+                }
             }
             Value::Spread(inner) => self.validate_value_references(inner)?,
             Value::Cond(..)
@@ -516,6 +569,14 @@ impl Resolver {
             }
         }
         Ok(())
+    }
+
+    /// Validate the references in the body of a function or lambda.
+    fn validate_body_references(&mut self, body: &Value) -> CompilerResult<()> {
+        self.context.body_depth += 1;
+        let result = self.validate_value_references(body);
+        self.context.body_depth -= 1;
+        result
     }
 
     /// Validate the references inside a flow arm, template, spread, `do`
@@ -790,6 +851,21 @@ impl Resolver {
         };
         let mut alias_cursor = 0;
 
+        // A parallel block's bindings read each other in any order.
+        if matches!(flow.flow_type, FlowType::Parallel | FlowType::ParallelShort) {
+            let mut i = 0;
+            while i + 1 < flow.expressions.len() {
+                if let Value::Ref(Ref::Var(var_ref)) = &flow.expressions[i] {
+                    self.context
+                        .current_local_variables
+                        .insert(var_ref.var.sym.name().to_string());
+                    i += 2;
+                } else {
+                    i += 1;
+                }
+            }
+        }
+
         // Sequential lexical scoping: variables bound earlier in the flow are
         // available to later expressions. Recognize assignment patterns of the
         // form: Ref(Var(name)) followed by an expression.
@@ -818,7 +894,7 @@ impl Resolver {
                             .current_function_params
                             .push(param.var.sym.name().to_string());
                     }
-                    self.validate_value_references(&lambda.body)?;
+                    self.validate_body_references(&lambda.body)?;
                     self.context.current_function_params = saved_params;
                 } else if let Value::Fn(fn_defs) = rhs {
                     // Handle `name fn (params) { body }` pattern
@@ -833,7 +909,7 @@ impl Resolver {
                         }
                         // Collect and validate function body
                         self.collect_local_variables(&fn_def.body)?;
-                        self.validate_value_references(&fn_def.body)?;
+                        self.validate_body_references(&fn_def.body)?;
                         self.context.current_function_params = saved_params;
                     }
                 } else {
@@ -872,14 +948,7 @@ impl Resolver {
                         for p in param_names {
                             self.context.current_function_params.push(p);
                         }
-                        match body_expr {
-                            Value::Flow(body_flow) => {
-                                self.validate_flow_references(body_flow)?;
-                            }
-                            other => {
-                                self.validate_value_references(other)?;
-                            }
-                        }
+                        self.validate_body_references(body_expr)?;
                         self.context.current_function_params = saved_params;
 
                         // Bind local name for subsequent expressions
@@ -907,7 +976,7 @@ impl Resolver {
                                 .current_function_params
                                 .push(param.var.sym.name().to_string());
                         }
-                        self.validate_value_references(&lambda.body)?;
+                        self.validate_body_references(&lambda.body)?;
                         self.context.current_function_params = saved_params;
                         // Bind local name and continue
                         self.context.current_local_variables.insert(local_name);

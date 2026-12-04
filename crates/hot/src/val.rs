@@ -68,16 +68,89 @@ pub fn check_json_shape(value: &JsonValue, operation: &str) -> Result<(), String
 /// inspect them with the language's type operations rather than reading or
 /// writing representation keys directly.
 pub(crate) fn tagged_type_name(map: &ValIndexMap) -> Option<&str> {
-    static TYPE_KEY: OnceLock<Val> = OnceLock::new();
-    match map.get(TYPE_KEY.get_or_init(|| Val::from("$type"))) {
+    match str_entry(map, "$type") {
         Some(Val::Str(name)) => Some(name),
         _ => None,
+    }
+}
+
+/// The value at the `Str` key `key` of `map`, read without building a `Val`
+/// for the key. A small map (a tagged value, a record, a spec node) is
+/// scanned, which costs less than hashing the key; a larger one is hashed.
+#[inline]
+pub(crate) fn str_entry<'a>(map: &'a ValIndexMap, key: &str) -> Option<&'a Val> {
+    if map.len() <= 8 {
+        return map.iter().find_map(|(entry, value)| match entry {
+            Val::Str(text) if &**text == key => Some(value),
+            _ => None,
+        });
+    }
+    map.get(&StrKey(key))
+}
+
+/// The value at `key` of `map`, as [`str_entry`] reads a `Str` key.
+#[inline]
+pub(crate) fn map_entry<'a>(map: &'a ValIndexMap, key: &Val) -> Option<&'a Val> {
+    match key {
+        Val::Str(text) => str_entry(map, text),
+        _ => map.get(key),
+    }
+}
+
+/// A `Str` key looked up without building a `Val` for it: it hashes and
+/// compares as `Val::Str` of the same text does.
+pub(crate) struct StrKey<'a>(pub(crate) &'a str);
+
+impl std::hash::Hash for StrKey<'_> {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        static STR: OnceLock<std::mem::Discriminant<Val>> = OnceLock::new();
+        STR.get_or_init(|| std::mem::discriminant(&Val::from("")))
+            .hash(state);
+        self.0.hash(state);
+    }
+}
+
+impl indexmap::Equivalent<Val> for StrKey<'_> {
+    fn equivalent(&self, key: &Val) -> bool {
+        matches!(key, Val::Str(text) if &**text == self.0)
     }
 }
 
 fn tagged_payload_key() -> &'static Val {
     static VAL_KEY: OnceLock<Val> = OnceLock::new();
     VAL_KEY.get_or_init(|| Val::from("$val"))
+}
+
+/// The type name and the `$val` payload (when it has one) of a map in
+/// Hot's tagged wrapper representation (see [`is_tagged_wrapper`]), read
+/// in one pass over its at most three keys. `None` for any other map.
+#[inline]
+pub(crate) fn tagged_wrapper_parts(map: &ValIndexMap) -> Option<(&str, Option<&Val>)> {
+    if map.is_empty() || map.len() > 3 {
+        return None;
+    }
+    let mut type_name = None;
+    let mut payload = None;
+    for (key, value) in map.iter() {
+        let Val::Str(key) = key else {
+            return None;
+        };
+        match &**key {
+            "$type" => match value {
+                Val::Str(name) => type_name = Some(&**name),
+                _ => return None,
+            },
+            "$val" => payload = Some(value),
+            "$origin" => {}
+            _ => return None,
+        }
+    }
+    let type_name = type_name.filter(|name| name.starts_with("::"))?;
+    match payload {
+        Some(_) => Some((type_name, payload)),
+        None if map.len() == 1 && names_variant(type_name) => Some((type_name, None)),
+        None => None,
+    }
 }
 
 /// Return true when a map uses Hot's tagged JSON wrapper representation.
@@ -88,27 +161,66 @@ fn tagged_payload_key() -> &'static Val {
 /// other sibling field keeps foreign maps stable instead of guessing that
 /// arbitrary `$...` application data is Hot metadata.
 pub(crate) fn is_tagged_wrapper(map: &ValIndexMap) -> bool {
-    let Some(type_name) = tagged_type_name(map) else {
-        return false;
-    };
-    if !type_name.starts_with("::") {
-        return false;
-    }
-    if map.contains_key(tagged_payload_key()) {
-        return map.keys().all(
-            |key| matches!(key, Val::Str(name) if matches!(&**name, "$type" | "$val" | "$origin")),
-        );
-    }
+    tagged_wrapper_parts(map).is_some()
+}
 
-    map.len() == 1 && names_variant(type_name)
+/// The tag of a value in one of Hot's tagged representations: a wrapper
+/// (see [`is_tagged_wrapper`]), or a qualified type's fields beside its tag,
+/// as a native record (`::hot::time/Instant`) or a function alias
+/// (`{$type, $target}`) is held. A variant, an `Ok` or an `Err` is only
+/// ever a wrapper. `None` for an untagged map, including data that merely
+/// holds a `$type` key, such as parsed JSON (`{"$type": "customer"}`,
+/// `{"$type": "::hot::type/Result.Ok", "extra": 1}`).
+#[inline]
+pub(crate) fn hot_tag(map: &ValIndexMap) -> Option<&str> {
+    if map.len() > 3 {
+        // Too many keys for a wrapper: only a record's fields beside its tag.
+        return tagged_type_name(map).filter(|name| name.starts_with("::") && !names_variant(name));
+    }
+    // A tagged value is small: read its tag and whether it has the wrapper
+    // shape in one pass over its keys.
+    let mut name = None;
+    let mut payload = false;
+    let mut wrapper = true;
+    for (key, value) in map.iter() {
+        match key {
+            Val::Str(key) if &**key == "$type" => match value {
+                Val::Str(tag) => name = Some(&**tag),
+                _ => return None,
+            },
+            Val::Str(key) if &**key == "$val" => payload = true,
+            Val::Str(key) if &**key == "$origin" => {}
+            _ => wrapper = false,
+        }
+    }
+    let name = name.filter(|name| name.starts_with("::"))?;
+    if !names_variant(name) {
+        return Some(name);
+    }
+    // A variant, an `Ok` or an `Err` is a wrapper: with its payload, or
+    // its tag alone (a unit variant).
+    (wrapper && (payload || map.len() == 1)).then_some(name)
+}
+
+/// Whether `map` is the `Ok` or `Err` wrapper `tag` names. The tag is read
+/// first, so another map costs no more than reading its tag; a map that
+/// holds the tag among other data (parsed JSON) is data, not a Result.
+#[inline]
+pub(crate) fn is_result_wrapper(map: &ValIndexMap, tag: &str) -> bool {
+    tagged_type_name(map) == Some(tag) && is_tagged_wrapper(map)
 }
 
 /// Whether a type name has the `Enum.Variant` form.
-fn names_variant(type_name: &str) -> bool {
-    type_name
-        .rsplit('/')
-        .next()
-        .is_some_and(|local_name| local_name.contains('.'))
+pub(crate) fn names_variant(type_name: &str) -> bool {
+    // A `.` after the last `/`, read back from the end in one pass.
+    for &byte in type_name.as_bytes().iter().rev() {
+        match byte {
+            b'.' => return true,
+            b'/' => return false,
+            _ => {}
+        }
+    }
+    false
 }
 
 /// The entries a map spread (`{...source}`) contributes, or `None` when
@@ -141,11 +253,9 @@ fn typed_fields(val: &Val) -> Option<&Val> {
     let Val::Map(map) = val else {
         return None;
     };
-    if !is_tagged_wrapper(map) || val.is_err() {
-        return None;
-    }
-    match map.get(tagged_payload_key()) {
-        Some(fields @ Val::Map(_)) => Some(fields),
+    match tagged_wrapper_parts(map)? {
+        ("::hot::type/Result.Err", _) => None,
+        (_, Some(fields @ Val::Map(_))) => Some(fields),
         _ => None,
     }
 }
@@ -156,6 +266,34 @@ fn typed_fields(val: &Val) -> Option<&Val> {
 /// `keys`, `length`, `reduce` and the rest follow suit.
 pub(crate) fn as_fields(val: &Val) -> &Val {
     typed_fields(val).unwrap_or(val)
+}
+
+/// How the collection fast paths (`length`, `get`, `is-empty`) see a value,
+/// as the parameter check of the full call reads it: an untagged value is
+/// itself, a record is its fields, and a value of a type over a built-in
+/// one (`Tags type Vec`, `Box type Any`, through any number of such types)
+/// is what it holds, so `length(Tags([1, 2]))` counts the two items, not
+/// the wrapper's keys. `None` for what no collection function takes as a
+/// collection: an enum variant, an `Err`, a function alias, or a type over
+/// a scalar (`Meters(5)`); the full call answers for those.
+pub(crate) fn as_collection(val: &Val) -> Option<&Val> {
+    let Val::Map(map) = val else {
+        return Some(val);
+    };
+    let Some((type_name, payload)) = tagged_wrapper_parts(map) else {
+        return match tagged_type_name(map) {
+            Some("::hot::type/FunctionAlias") => None,
+            _ => Some(val),
+        };
+    };
+    if names_variant(type_name) {
+        return None;
+    }
+    match payload? {
+        held @ Val::Map(_) => as_collection(held),
+        held @ (Val::Vec(_) | Val::Str(_) | Val::Bytes(_)) => Some(held),
+        _ => None,
+    }
 }
 
 /// Where the collection writes of this thread landed, for the tests that
@@ -269,11 +407,11 @@ pub(crate) fn as_scalar(val: &Val) -> &Val {
     let Val::Map(map) = val else {
         return val;
     };
-    if !is_tagged_wrapper(map) || tagged_type_name(map).is_some_and(names_variant) {
-        return val;
-    }
-    match map.get(tagged_payload_key()) {
-        Some(scalar @ (Val::Int(_) | Val::Dec(_) | Val::Str(_) | Val::Bool(_))) => scalar,
+    match tagged_wrapper_parts(map) {
+        Some((
+            type_name,
+            Some(scalar @ (Val::Int(_) | Val::Dec(_) | Val::Str(_) | Val::Bool(_))),
+        )) if !names_variant(type_name) => scalar,
         _ => val,
     }
 }
@@ -1019,7 +1157,7 @@ impl Hash for Val {
             Val::Vec(v) => Hash::hash(v, state),
             Val::Map(m) => {
                 // Check if this is a typed map (has $type field)
-                if let Some(Val::Str(type_str)) = m.get(&Val::from("$type")) {
+                if let Some(Val::Str(type_str)) = str_entry(m, "$type") {
                     // Hash the type first (from $type field)
                     Hash::hash(type_str, state);
                     // Then hash the other entries (sorted for consistency)
@@ -1176,7 +1314,7 @@ impl fmt::Display for Val {
             }
             Val::Map(m) => {
                 // Check if this is a typed map with unified pattern
-                if let Some(Val::Str(type_str)) = m.get(&Val::from("$type")) {
+                if let Some(Val::Str(type_str)) = str_entry(m, "$type") {
                     // Extract the type name from the full path (e.g., "::hot::type/Result" -> "Result")
                     let type_name = if let Some(last_part) = type_str.split('/').next_back() {
                         last_part
@@ -1187,7 +1325,7 @@ impl fmt::Display for Val {
                     };
 
                     // Display as TypeName($val) format
-                    if let Some(val) = m.get(&Val::from("$val")) {
+                    if let Some(val) = str_entry(m, "$val") {
                         // Clean up Debug format of TypeExpr if present (e.g., Named("TypeName") -> TypeName)
                         let val_str = ToString::to_string(&val);
                         let cleaned_val = Self::clean_type_debug_format(&val_str);
@@ -1359,8 +1497,8 @@ impl Val {
             }
             Val::Map(m) => {
                 // Check if this is a typed value with $type and $val - format as ::ns/Type({...})
-                if let Some(Val::Str(type_str)) = m.get(&Val::from("$type"))
-                    && let Some(val) = m.get(&Val::from("$val"))
+                if let Some(Val::Str(type_str)) = str_entry(m, "$type")
+                    && let Some(val) = str_entry(m, "$val")
                 {
                     let val_str = val.format_hot_display_internal(indent, true);
                     return format!("{}({})", type_str, val_str);
@@ -3742,7 +3880,7 @@ impl Val {
                 } else {
                     // If direct access fails, check if this is a struct-like type with $val
                     if self.is_struct_like_type() {
-                        if let Some(Val::Map(val_map)) = map.get(&Val::from("$val")) {
+                        if let Some(Val::Map(val_map)) = str_entry(map, "$val") {
                             // Try to access the field from the $val map
                             if let Some(value) = val_map.get(&key) {
                                 if deep_path_parts.len() == 1 {
@@ -3848,7 +3986,7 @@ impl Val {
                         && key != Val::from("$val")
                     {
                         // Try to set the field in the $val map
-                        if let Some(Val::Map(val_map)) = map.get(&Val::from("$val")) {
+                        if let Some(Val::Map(val_map)) = str_entry(map, "$val") {
                             let mut new_val_map = (**val_map).clone(); // Clone inner IndexMap
                             new_val_map.insert(key, value);
                             new_indexmap
@@ -3870,7 +4008,7 @@ impl Val {
                     } else {
                         // Check if this is a struct-like type and we should look in $val
                         if self.is_struct_like_type()
-                            && let Some(Val::Map(val_map)) = map.get(&Val::from("$val"))
+                            && let Some(Val::Map(val_map)) = str_entry(map, "$val")
                         {
                             if let Some(existing) = val_map.get(&key) {
                                 // Found the field in $val, update it
@@ -4215,7 +4353,7 @@ impl Val {
     pub fn is_type(&self, type_name: &str) -> bool {
         match self {
             Val::Map(map) => {
-                if let Some(Val::Str(type_str)) = map.get(&Val::from("$type")) {
+                if let Some(Val::Str(type_str)) = str_entry(map, "$type") {
                     &**type_str == type_name
                 } else {
                     false
@@ -4246,45 +4384,35 @@ impl Val {
     /// Check if this is a Result.Ok variant
     /// Format: {$type: "::hot::type/Result.Ok", $val: ...}
     pub fn is_ok(&self) -> bool {
-        if let Val::Map(map) = self
-            && tagged_type_name(map) == Some("::hot::type/Result.Ok")
-        {
-            return true;
-        }
-        false
+        matches!(self, Val::Map(map) if is_result_wrapper(map, "::hot::type/Result.Ok"))
     }
 
     /// Check if this is a Result.Err variant
     /// Format: {$type: "::hot::type/Result.Err", $val: ...}
     pub fn is_err(&self) -> bool {
-        if let Val::Map(map) = self
-            && tagged_type_name(map) == Some("::hot::type/Result.Err")
-        {
-            return true;
-        }
-        false
+        matches!(self, Val::Map(map) if is_result_wrapper(map, "::hot::type/Result.Err"))
     }
 
     /// Extract ok value if this is a Result.Ok variant
     /// Returns the $val field from {$type: "::hot::type/Result.Ok", $val: ...}
     pub fn unwrap_ok(&self) -> Option<&Val> {
-        if let Val::Map(map) = self
-            && tagged_type_name(map) == Some("::hot::type/Result.Ok")
-        {
-            return map.get(&Val::from("$val"));
+        match self {
+            Val::Map(map) if is_result_wrapper(map, "::hot::type/Result.Ok") => {
+                str_entry(map, "$val")
+            }
+            _ => None,
         }
-        None
     }
 
     /// Extract err value if this is a Result.Err variant
     /// Returns the $val field from {$type: "::hot::type/Result.Err", $val: ...}
     pub fn unwrap_err(&self) -> Option<&Val> {
-        if let Val::Map(map) = self
-            && tagged_type_name(map) == Some("::hot::type/Result.Err")
-        {
-            return map.get(&Val::from("$val"));
+        match self {
+            Val::Map(map) if is_result_wrapper(map, "::hot::type/Result.Err") => {
+                str_entry(map, "$val")
+            }
+            _ => None,
         }
-        None
     }
 
     /// Check if this is a Cancellation type (run or task)
@@ -4308,7 +4436,7 @@ impl Val {
                 Some("::hot::run/Cancellation" | "::hot::task/Cancellation")
             )
         {
-            return map.get(&Val::from("$val"));
+            return str_entry(map, "$val");
         }
         None
     }
@@ -4351,6 +4479,69 @@ impl Val {
 mod tests {
     use super::*;
     use fastnum::decimal::Context;
+
+    /// The one-pass read of a tagged wrapper takes exactly the maps
+    /// `is_tagged_wrapper` describes, and the scanned key lookup finds what
+    /// the hashed one does, in a small map and a large one.
+    #[test]
+    fn tagged_wrapper_parts_read_only_the_wrapper_shape() {
+        let map = |entries: Vec<(Val, Val)>| entries.into_iter().collect::<ValIndexMap>();
+        let ty = || Val::from("$type");
+        let payload = || Val::from("$val");
+
+        let record = map(vec![(ty(), Val::from("::a/B")), (payload(), Val::Int(1))]);
+        assert_eq!(
+            tagged_wrapper_parts(&record),
+            Some(("::a/B", Some(&Val::Int(1))))
+        );
+        let with_origin = map(vec![
+            (Val::from("$origin"), Val::from("x")),
+            (payload(), Val::Int(1)),
+            (ty(), Val::from("::a/B")),
+        ]);
+        assert_eq!(
+            tagged_wrapper_parts(&with_origin),
+            Some(("::a/B", Some(&Val::Int(1))))
+        );
+        let unit = map(vec![(ty(), Val::from("::a/E.V"))]);
+        assert_eq!(tagged_wrapper_parts(&unit), Some(("::a/E.V", None)));
+
+        for not_wrapper in [
+            map(vec![(ty(), Val::from("::a/B"))]),
+            map(vec![(ty(), Val::from("a/B")), (payload(), Val::Int(1))]),
+            map(vec![(ty(), Val::Int(5)), (payload(), Val::Int(1))]),
+            map(vec![(payload(), Val::Int(1))]),
+            map(vec![
+                (ty(), Val::from("::a/B")),
+                (payload(), Val::Int(1)),
+                (Val::from("extra"), Val::Int(2)),
+            ]),
+            map(vec![
+                (ty(), Val::from("::a/E.V")),
+                (Val::from("$origin"), Val::from("x")),
+            ]),
+            map(vec![]),
+        ] {
+            assert_eq!(tagged_wrapper_parts(&not_wrapper), None, "{not_wrapper:?}");
+            assert!(!is_tagged_wrapper(&not_wrapper));
+        }
+
+        for size in [3, 8, 9, 20] {
+            let entries: ValIndexMap = (0..size)
+                .map(|i| (Val::from(format!("k{i}")), Val::Int(i)))
+                .chain([(Val::Int(7), Val::from("seven"))])
+                .collect();
+            for i in 0..size {
+                assert_eq!(
+                    str_entry(&entries, &format!("k{i}")),
+                    entries.get(&Val::from(format!("k{i}")))
+                );
+            }
+            assert_eq!(str_entry(&entries, "7"), None);
+            assert_eq!(map_entry(&entries, &Val::Int(7)), Some(&Val::from("seven")));
+            assert_eq!(str_entry(&entries, "missing"), None);
+        }
+    }
 
     #[test]
     fn map_drop_hint_survives_mutation_and_serialization() {
@@ -5828,7 +6019,7 @@ mod tests {
         // Check content
         if let Val::Map(map) = &typed_map {
             assert_eq!(map.get(&Val::from("key")), Some(&Val::Int(42)));
-            assert_eq!(map.get(&Val::from("$type")), Some(&Val::from("Tag")));
+            assert_eq!(str_entry(map, "$type"), Some(&Val::from("Tag")));
         } else {
             panic!("Expected map with $type field");
         }
@@ -6589,7 +6780,7 @@ mod tests {
         let mut closure_env = ahash::AHashMap::new();
         closure_env.insert("value".to_string(), Val::from("captured"));
 
-        let lambda = crate::lang::bytecode::LambdaInfo {
+        let lambda = crate::lang::bytecode::LambdaInfo::from(crate::lang::bytecode::LambdaParts {
             parameters: vec![],
             instructions: vec![
                 crate::lang::bytecode::Instruction::LoadVar {
@@ -6607,7 +6798,8 @@ mod tests {
             structural_hash_cache: Default::default(),
             defining_frame: None,
             result_params: Vec::new(),
-        };
+            overloads: None,
+        });
 
         let boxed = Val::Box(Box::new(lambda));
         let display = ToString::to_string(&boxed);
@@ -6627,7 +6819,7 @@ mod tests {
         let mut closure_env = ahash::AHashMap::new();
         closure_env.insert("value".to_string(), Val::from("captured"));
 
-        let lambda = crate::lang::bytecode::LambdaInfo {
+        let lambda = crate::lang::bytecode::LambdaInfo::from(crate::lang::bytecode::LambdaParts {
             parameters: vec![],
             instructions: vec![
                 crate::lang::bytecode::Instruction::LoadVar {
@@ -6649,7 +6841,8 @@ mod tests {
             structural_hash_cache: Default::default(),
             defining_frame: None,
             result_params: Vec::new(),
-        };
+            overloads: None,
+        });
 
         let boxed = Val::Box(Box::new(lambda));
         let display = ToString::to_string(&boxed);
@@ -6696,19 +6889,22 @@ mod tests {
     fn lambda_capturing(value: Val) -> Val {
         let mut closure_env = ahash::AHashMap::new();
         closure_env.insert("value".to_string(), value);
-        Val::Box(Box::new(crate::lang::bytecode::LambdaInfo {
-            parameters: vec!["x".to_string()],
-            instructions: vec![],
-            register_count: 1,
-            moves: Vec::new(),
-            capture_vars: vec!["value".to_string()],
-            closure_env,
-            defining_namespace: "::hot::test".to_string(),
-            is_lazy_param: false,
-            structural_hash_cache: Default::default(),
-            defining_frame: None,
-            result_params: Vec::new(),
-        }))
+        Val::Box(Box::new(crate::lang::bytecode::LambdaInfo::from(
+            crate::lang::bytecode::LambdaParts {
+                parameters: vec!["x".to_string()],
+                instructions: vec![],
+                register_count: 1,
+                moves: Vec::new(),
+                capture_vars: vec!["value".to_string()],
+                closure_env,
+                defining_namespace: "::hot::test".to_string(),
+                is_lazy_param: false,
+                structural_hash_cache: Default::default(),
+                defining_frame: None,
+                result_params: Vec::new(),
+                overloads: None,
+            },
+        )))
     }
 
     #[test]

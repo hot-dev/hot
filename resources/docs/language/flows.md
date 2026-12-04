@@ -187,7 +187,10 @@ A `match` on a closed literal union (`Severity type "low" | "medium" |
 "high"`, or an inline `"low" | "high"` parameter) follows the same rule:
 every value needs an arm, or a default, `Any`, or type arm (`Str`) covers
 the rest. The error lists the missing values. A nullable subject
-(`Severity?`) also needs a `null` arm.
+(`Severity?`) also needs a `null` arm, and so does a nullable enum (`Dir?`).
+
+A `match` on a named union of declared types (`Order type Draft | Paid`), or on
+an inline one, needs an arm for each member, or a default.
 
 The subject's type comes from a `fn match` parameter, a typed binding
 (`s: Severity rate-of(x)`), or, for a `match` on a call (`match rate-of(x)
@@ -196,7 +199,15 @@ The subject's type comes from a `fn match` parameter, a typed binding
 Arms naming `Result` match the subject as a Result. A `Result` or `Result.Ok`
 arm takes every `Ok`, so nothing else needs covering. A `Result.Err` arm
 covers no value of the subject's type, so the other arms still must cover
-each one.
+each one. An `Err` matches no `Result.Ok` arm, so a `match` with a
+`Result.Ok` arm and nothing for an `Err` (a `Result.Err`, `Result`, `Any` or
+default arm) returns null for one, and `hot check` warns with
+`unhandled-err`.
+
+An arm naming a type the subject's values never have, such as `Circle =>` on a
+`Shape` whose `Shape.Circle` variant holds a `Circle`, never matches: the
+value is a `Shape.Circle`. `hot check` warns with `arm-never-matches`. Match the
+variant, and bind its payload: `Shape.Circle (c) =>`.
 
 A `match` on an `open enum` MUST include a `_` / bare `=>` default arm,
 because additional variants can be enrolled later via

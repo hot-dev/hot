@@ -199,6 +199,24 @@ fn deps_add_and_remove_fail_instead_of_pretending() {
     assert_eq!(output.status.code(), Some(1), "{}", text(&output));
 }
 
+/// `hot run file.hot` loads the file twice: as part of its directory, by
+/// its full path, and as the target, by the path as typed. A `where`
+/// clause's hidden declarations are named after the path, so the second
+/// load left a copy that nothing renamed for the body it was written in.
+#[test]
+fn run_of_a_bare_file_name_checks_a_predicate_that_calls_a_local_function() {
+    let dir = tempfile::tempdir().unwrap();
+    write(
+        &dir.path().join("main.hot"),
+        "::main ns\n\nf fn (n: Int): Any {\n    small fn (x: Int): Bool { lt(x, 10) }\n    S type Int where small(%)\n    [S(3), is-err(S(n))]\n}\n\nf(30)\n",
+    );
+    let output = run_hot(dir.path(), &["run", "main.hot"]);
+    let out = text(&output);
+    assert_eq!(output.status.code(), Some(0), "{out}");
+    let compact: String = out.split_whitespace().collect();
+    assert!(compact.contains("[3,true]"), "{out}");
+}
+
 #[test]
 fn run_of_a_bare_file_name_loads_sibling_namespaces() {
     let dir = tempfile::tempdir().unwrap();

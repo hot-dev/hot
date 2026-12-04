@@ -23,7 +23,8 @@
 //! lookup key.
 
 use crate::lang::bytecode::{
-    BytecodeProgram, Constant, Instruction, LambdaInfo, RegisterId, param_mask,
+    BytecodeProgram, Constant, ConstantId, DECLARED_PARAM_TYPE, FunctionId, FunctionInfo,
+    Instruction, LambdaInfo, RegisterId, param_mask,
 };
 use crate::lang::hot::libmap::{self, HofExecution, HofStage, PureOp};
 use crate::lang::hot::r#type::{HotResult, str_internal};
@@ -375,7 +376,12 @@ fn const_str(program: &BytecodeProgram, id: u32) -> Option<String> {
 
 fn lambda_from_const(program: &BytecodeProgram, id: u32) -> Option<&LambdaInfo> {
     match program.constants.get(id as usize)? {
-        Constant::Val(Val::Box(b)) => b.as_any().downcast_ref::<LambdaInfo>(),
+        // A lambda with overloads runs the signature its call reaches: its
+        // instructions are only its first.
+        Constant::Val(Val::Box(b)) => b
+            .as_any()
+            .downcast_ref::<LambdaInfo>()
+            .filter(|lambda| lambda.overloads.is_none()),
         _ => None,
     }
 }
@@ -1126,8 +1132,14 @@ enum StageCallable {
 
 /// Detect fusible pipelines in a function's instruction stream. Returns a
 /// (possibly empty) list of plans. This is the compile-time recognition pass; it
-/// performs no mutation.
-pub fn detect_pipelines(instrs: &[Instruction], program: &BytecodeProgram) -> Vec<PipelinePlan> {
+/// performs no mutation. `function` is the function `instrs` belong to: a
+/// stage callable read by its bare name resolves as the interpreter's lookup
+/// does from there (see `resolve_bare_function`), and not at all without it.
+pub fn detect_pipelines(
+    instrs: &[Instruction],
+    program: &BytecodeProgram,
+    function: Option<&FunctionInfo>,
+) -> Vec<PipelinePlan> {
     // First, recover candidate sequential stage calls.
     let mut stage_calls: Vec<StageCall> = Vec::new();
     for (ip, ins) in instrs.iter().enumerate() {
@@ -1164,7 +1176,8 @@ pub fn detect_pipelines(instrs: &[Instruction], program: &BytecodeProgram) -> Ve
                     continue;
                 }
                 let lam_reg = args_start + 1;
-                let Some(callable) = trace_stage_callable(instrs, program, ip, lam_reg, role.stage)
+                let Some(callable) =
+                    trace_stage_callable(instrs, program, function, ip, lam_reg, role.stage)
                 else {
                     continue;
                 };
@@ -1307,8 +1320,9 @@ pub fn detect_pipelines(instrs: &[Instruction], program: &BytecodeProgram) -> Ve
 pub fn detect_compilable_pipelines(
     instrs: &[Instruction],
     program: &BytecodeProgram,
+    function: Option<&FunctionInfo>,
 ) -> Vec<PipelinePlan> {
-    let plans = detect_pipelines(instrs, program);
+    let plans = detect_pipelines(instrs, program, function);
     let overlaps = |plan: &PipelinePlan| {
         plans.iter().any(|other| {
             !std::ptr::eq(other, plan)
@@ -1900,6 +1914,7 @@ fn trace_move_src(instrs: &[Instruction], call_ip: usize, reg: RegisterId) -> Op
 fn trace_stage_callable(
     instrs: &[Instruction],
     program: &BytecodeProgram,
+    function: Option<&FunctionInfo>,
     call_ip: usize,
     reg: RegisterId,
     stage: HofStage,
@@ -1938,7 +1953,7 @@ fn trace_stage_callable(
             Instruction::LoadVar { dest, var_name } if *dest == cur => {
                 let name = const_str(program, *var_name)?;
                 let arity = stage_callable_arity(stage)?;
-                return find_unambiguous_function(program, &name, arity)
+                return resolve_bare_function(instrs, program, function?, &name, arity)
                     .map(|id| StageCallable::FunctionId(id as u32));
             }
             _ => {
@@ -1951,6 +1966,85 @@ fn trace_stage_callable(
     None
 }
 
+/// The function a bare `name` read in `function`'s body `instrs` is, as the
+/// interpreter's lookup finds it: a parameter or a local of the function
+/// shadows any function of its name, then the function's namespace binds
+/// it (its own function of that name, or else an alias, an import or a
+/// lambda, known only when the call runs), then a core function.
+fn resolve_bare_function(
+    instrs: &[Instruction],
+    program: &BytecodeProgram,
+    function: &FunctionInfo,
+    name: &str,
+    arity: u8,
+) -> Option<usize> {
+    let names = |id: &ConstantId| const_str(program, *id).is_some_and(|bound| bound == name);
+    let local = function.param_names.iter().any(|param| param == name)
+        || instrs.iter().any(|ins| match ins {
+            Instruction::StoreVar { var_name, .. } | Instruction::StoreScoped { var_name, .. } => {
+                names(var_name)
+            }
+            Instruction::DefineFunction { function_id, .. } => program
+                .functions
+                .get(*function_id as usize)
+                .is_some_and(|f| f.name == name || f.name.ends_with(&format!("/{name}"))),
+            _ => false,
+        });
+    // A function defined in another's body reads the names of its
+    // definer's body too, which aren't in `instrs`.
+    if local || is_local_function(program, &function.name) {
+        return None;
+    }
+    let own = format!("{}/{}", function.namespace, name);
+    if program.functions.iter().any(|f| f.name == own) {
+        return find_unambiguous_function(program, &own, arity);
+    }
+    let bound = program
+        .namespaces
+        .namespaces
+        .get(&function.namespace)
+        .is_some_and(|ns| ns.variables.contains_key(name) || ns.variables.contains_key(&own));
+    if bound {
+        return None;
+    }
+    find_unambiguous_function(program, name, arity)
+        .filter(|&id| is_core_function(program, &program.functions[id]))
+}
+
+/// Whether a function of `name` is defined in a function body. Such a
+/// function has the qualified name of one declared at the top of its
+/// namespace, and reads its definer's locals.
+fn is_local_function(program: &BytecodeProgram, name: &str) -> bool {
+    !program.local_functions.is_empty()
+        && program
+            .functions
+            .iter()
+            .enumerate()
+            .any(|(id, f)| f.name == name && program.local_functions.contains(&(id as FunctionId)))
+}
+
+/// Whether `function` is a core function, which a bare name reaches from
+/// any namespace: its declaration's metadata marks it `core`.
+fn is_core_function(program: &BytecodeProgram, function: &FunctionInfo) -> bool {
+    let Some((namespace, name)) = function.name.rsplit_once('/') else {
+        return false;
+    };
+    let meta = program
+        .namespaces
+        .namespaces
+        .get(namespace)
+        .and_then(|ns| ns.variables.get(name))
+        .and_then(|variable| variable.metadata.as_ref());
+    match meta {
+        Some(Val::Map(entries)) => matches!(entries.get(&Val::from("core")), Some(Val::Bool(true))),
+        Some(Val::Vec(tags)) => tags
+            .iter()
+            .any(|tag| matches!(tag, Val::Str(tag) if &**tag == "core")),
+        Some(Val::Str(tag)) => &**tag == "core",
+        _ => false,
+    }
+}
+
 fn stage_callable_arity(stage: HofStage) -> Option<u8> {
     match stage {
         HofStage::Map | HofStage::Filter | HofStage::Some | HofStage::All => Some(1),
@@ -1959,18 +2053,27 @@ fn stage_callable_arity(stage: HofStage) -> Option<u8> {
     }
 }
 
+/// The one fixed-arity function of `name` taking `arity` arguments. A
+/// function of the name defined in a function body leaves it unknown: it has
+/// the qualified name of one at the top of its namespace, and a call by name
+/// may reach either.
 fn find_unambiguous_function(program: &BytecodeProgram, name: &str, arity: u8) -> Option<usize> {
     let suffix = format!("/{}", name);
-    let mut matches = program.functions.iter().enumerate().filter(|(_, f)| {
-        f.arity == arity
-            && !f.is_variadic
-            && (f.name == name || (!name.starts_with("::") && f.name.ends_with(&suffix)))
-    });
-    let (id, _) = matches.next()?;
-    if matches.next().is_some() {
-        return None;
+    let mut found = None;
+    for (id, f) in program.functions.iter().enumerate() {
+        if f.name != name && (name.starts_with("::") || !f.name.ends_with(&suffix)) {
+            continue;
+        }
+        if program.local_functions.contains(&(id as FunctionId)) {
+            return None;
+        }
+        // A variadic overload of the same parameter count shares the
+        // `name/arity` dispatch slot and can shadow a fixed-arity one.
+        if f.arity == arity && (f.is_variadic || found.replace(id).is_some()) {
+            return None;
+        }
     }
-    Some(id)
+    found
 }
 
 fn lower_stage_callable(
@@ -1988,10 +2091,14 @@ fn lower_stage_callable(
                 .get(id as usize)
                 .ok_or(Bailout::PipelineShape)?;
             let expected_arity = stage_callable_arity(stage).ok_or(Bailout::PipelineShape)?;
+            // A call checks and converts (by an implicit arrow) an argument
+            // at a parameter of a declared type before the body runs; the
+            // fused body would take it as it is.
             if func.arity != expected_arity
                 || func.is_variadic
                 || func.flow_type.is_some()
                 || func.lazy_params.iter().any(|lazy| *lazy)
+                || func.param_types.contains(&DECLARED_PARAM_TYPE)
             {
                 return Err(Bailout::PipelineShape);
             }
@@ -2400,6 +2507,143 @@ f fn (n: Int): Str {
         assert_eq!(eval_expr(&z, &[]), EvalOutcome::DeoptToInterpreter);
     }
 
+    // A stage callable read by its bare name is what the interpreter's
+    // lookup finds from the function: a parameter, a local or a binding of
+    // its namespace, not a function of that name in another namespace.
+    #[test]
+    fn a_stage_callable_bound_locally_is_not_a_function_of_its_name() {
+        let prog = compile(
+            r#"::other ns
+tw fn (x: Int): Int { mul(x, 100) }
+sq fn (x: Int): Int { mul(x, x) }
+
+::t ns
+sq fn (x: Int): Int { mul(x, 100) }
+by-param fn (tw: Any): Int {
+    [1, 2] |> map(tw) |> reduce((acc, y) { add(acc, y) }, 0)
+}
+by-local fn (n: Int): Int {
+    tw (x) { add(x, n) }
+    [1, 2] |> map(tw) |> reduce((acc, y) { add(acc, y) }, 0)
+}
+by-param-shadowing-own fn (sq: Any): Int {
+    [1, 2] |> map(sq) |> reduce((acc, y) { add(acc, y) }, 0)
+}
+by-own fn (n: Int): Int {
+    [1, 2] |> map(sq) |> reduce((acc, y) { add(acc, y) }, 0)
+}
+"#,
+        );
+        // The namespace's own function of the name fuses, not another's.
+        let own = prog
+            .functions
+            .iter()
+            .find(|f| f.name == "::t/by-own")
+            .expect("the function exists");
+        let plans = detect_pipelines(&own.instructions, &prog, Some(own));
+        assert_eq!(plans.len(), 1, "by-own fuses");
+        assert_eq!(
+            run_pipeline(&plans[0], &Val::vec(vec![Val::Int(1), Val::Int(2)])),
+            FusedRun::Produced(Val::Int(300))
+        );
+        for name in ["::t/by-param", "::t/by-local", "::t/by-param-shadowing-own"] {
+            let func = prog
+                .functions
+                .iter()
+                .find(|f| f.name == name)
+                .expect("the function exists");
+            for plan in detect_pipelines(&func.instructions, &prog, Some(func)) {
+                assert!(
+                    plan.stages.iter().all(|stage| stage.stage != HofStage::Map),
+                    "{name}: the map stage fused {:?}",
+                    plan.stages
+                );
+            }
+        }
+    }
+
+    /// Whether `function`'s pipelines fuse a `stage` stage.
+    fn fuses_stage(prog: &BytecodeProgram, function: &str, stage: HofStage) -> bool {
+        let func = prog
+            .functions
+            .iter()
+            .find(|f| f.name == function)
+            .expect("the function exists");
+        detect_pipelines(&func.instructions, prog, Some(func))
+            .iter()
+            .any(|plan| plan.stages.iter().any(|s| s.stage == stage))
+    }
+
+    // A call converts an argument at a parameter of a declared type by an
+    // implicit arrow, or rejects it, before the body runs: a fused stage
+    // would run the body on the element as it is.
+    #[test]
+    fn a_stage_callable_with_a_declared_parameter_type_does_not_fuse() {
+        let prog = compile(
+            r#"::t ns
+Meters type { v: Int }
+Int -> Meters fn (n: Int): Meters { Meters({v: mul(n, 10)}) }
+by-type fn (m: Meters): Bool { eq(m, 3) }
+by-int fn (m: Int): Bool { eq(m, 3) }
+typed fn (n: Int): Int {
+    range(1, n) |> filter(by-type) |> map((x) { 1 }) |> reduce((a, y) { add(a, y) }, 0)
+}
+plain fn (n: Int): Int {
+    range(1, n) |> filter(by-int) |> map((x) { 1 }) |> reduce((a, y) { add(a, y) }, 0)
+}
+"#,
+        );
+        assert!(!fuses_stage(&prog, "::t/typed", HofStage::Filter));
+        assert!(fuses_stage(&prog, "::t/plain", HofStage::Filter));
+    }
+
+    // A function defined in a body reads its definer's locals, so neither a
+    // bare name another function reads while a body defines a function of
+    // that name, nor one a local function reads, is known to be a function
+    // here.
+    #[test]
+    fn a_stage_callable_is_no_function_defined_in_a_body() {
+        let prog = compile(
+            r#"::t ns
+sq (x) { add(x, 100) }
+defines fn (xs: Vec<Int>): Int {
+    sq fn (x: Int): Int { mul(x, x) }
+    xs |> map(sq) |> reduce((a, y) { add(a, y) }, 0)
+}
+reads fn (xs: Vec<Int>): Int { xs |> map(sq) |> reduce((a, y) { add(a, y) }, 0) }
+
+::u ns
+tw fn (x: Int): Int { mul(x, x) }
+outer fn (xs: Vec<Int>, tw: Any): Int {
+    inner fn (ys: Vec<Int>): Int { ys |> map(tw) |> reduce((a, y) { add(a, y) }, 0) }
+    inner(xs)
+}
+"#,
+        );
+        assert!(!fuses_stage(&prog, "::t/reads", HofStage::Map));
+        assert!(!fuses_stage(&prog, "::u/inner@outer", HofStage::Map));
+    }
+
+    // A bare name reaches a function of another namespace only when that
+    // function is a core one.
+    #[test]
+    fn a_bare_stage_callable_reaches_only_core_functions() {
+        let prog = compile(
+            r#"::hot::nc ns
+nc-sq fn (x: Int): Int { mul(x, x) }
+c-sq
+meta { core: true }
+fn (x: Int): Int { mul(x, x) }
+
+::t ns
+non-core fn (xs: Vec<Int>): Int { xs |> map(nc-sq) |> reduce((a, y) { add(a, y) }, 0) }
+core fn (xs: Vec<Int>): Int { xs |> map(c-sq) |> reduce((a, y) { add(a, y) }, 0) }
+"#,
+        );
+        assert!(!fuses_stage(&prog, "::t/non-core", HofStage::Map));
+        assert!(fuses_stage(&prog, "::t/core", HofStage::Map));
+    }
+
     #[test]
     fn detects_sum_even_squares_pipeline() {
         let prog = compile(
@@ -2417,7 +2661,7 @@ f fn (n: Int): Int {
             .iter()
             .find(|f| f.name.ends_with("/f"))
             .expect("fn f");
-        let plans = detect_pipelines(&func.instructions, &prog);
+        let plans = detect_pipelines(&func.instructions, &prog, Some(func));
         assert_eq!(plans.len(), 1, "expected one pipeline plan");
         let p = &plans[0];
         assert_eq!(p.stages.len(), 3);
@@ -2444,7 +2688,7 @@ f fn (n: Int): Int {
             .iter()
             .find(|f| f.name.ends_with("/f"))
             .expect("fn f");
-        let plan = &detect_pipelines(&func.instructions, &prog)[0];
+        let plan = &detect_pipelines(&func.instructions, &prog, Some(func))[0];
         // range(1, 11) = [1..10]; evens 2,4,6,8,10; squares 4,16,36,64,100; sum=220.
         let source = Val::vec((1..=10).map(Val::Int).collect());
         assert_eq!(
@@ -2472,7 +2716,7 @@ f fn (xs: Vec): Int {
             .iter()
             .find(|f| f.name.ends_with("/f"))
             .expect("fn f");
-        let plan = &detect_pipelines(&func.instructions, &prog)[0];
+        let plan = &detect_pipelines(&func.instructions, &prog, Some(func))[0];
         let plain = Val::vec(vec![Val::Int(1), Val::Int(2), Val::Int(3)]);
         assert_eq!(run_pipeline(plan, &plain), FusedRun::Produced(Val::Int(3)));
         let with_err = Val::vec(vec![
@@ -2498,7 +2742,7 @@ f fn (): Int {
             .iter()
             .find(|f| f.name.ends_with("/f"))
             .expect("fn f");
-        let plans = detect_pipelines(&func.instructions, &prog);
+        let plans = detect_pipelines(&func.instructions, &prog, Some(func));
         assert!(
             plans
                 .iter()
@@ -2520,7 +2764,7 @@ f fn (): Int {
             .iter()
             .find(|f| f.name.ends_with("/sc"))
             .expect("fn sc");
-        let plans = detect_pipelines(&func.instructions, &prog);
+        let plans = detect_pipelines(&func.instructions, &prog, Some(func));
         assert_eq!(plans.len(), 1);
         assert!(plans[0].range_source.is_some(), "the range should stream");
     }
@@ -2541,7 +2785,7 @@ f fn (n: Int): Int {
             .iter()
             .find(|f| f.name.ends_with("/f"))
             .expect("fn f");
-        let plans = detect_pipelines(&func.instructions, &prog);
+        let plans = detect_pipelines(&func.instructions, &prog, Some(func));
         assert!(
             !plans.is_empty(),
             "expected named-function pipeline; functions={:#?}; instrs={:#?}",
@@ -2571,7 +2815,7 @@ f fn (n: Int): Int {
             .iter()
             .find(|f| f.name.ends_with("/f"))
             .expect("fn f");
-        let plan = &detect_pipelines(&func.instructions, &prog)[0];
+        let plan = &detect_pipelines(&func.instructions, &prog, Some(func))[0];
         assert!(plan.range_source.is_some());
         assert_eq!(
             run_pipeline_range(plan, &[Val::Int(1), Val::Int(11)]),
@@ -2613,7 +2857,7 @@ f fn (n: Int): Int {
             .iter()
             .find(|f| f.name.ends_with("/f"))
             .expect("fn f");
-        let plans = detect_pipelines(&func.instructions, &prog);
+        let plans = detect_pipelines(&func.instructions, &prog, Some(func));
         assert!(
             !plans.is_empty(),
             "expected named-function pipeline; functions={:#?}; instrs={:#?}",
@@ -2645,7 +2889,7 @@ f fn (n: Int): Int {
             .iter()
             .find(|f| f.name.ends_with("/f"))
             .expect("fn f");
-        let plan = &detect_pipelines(&func.instructions, &prog)[0];
+        let plan = &detect_pipelines(&func.instructions, &prog, Some(func))[0];
         let source = Val::vec(vec![Val::Int(2), Val::from("oops"), Val::Int(4)]);
         assert_eq!(run_pipeline(plan, &source), FusedRun::Deopt);
     }
@@ -2666,7 +2910,7 @@ f fn (n: Int): Bool {
             .iter()
             .find(|f| f.name.ends_with("/f"))
             .expect("fn f");
-        let plan = &detect_pipelines(&func.instructions, &prog)[0];
+        let plan = &detect_pipelines(&func.instructions, &prog, Some(func))[0];
         assert_eq!(plan.stages.len(), 2);
         assert_eq!(plan.stages[1].stage, HofStage::Some);
         let source = Val::vec((1..=5).map(Val::Int).collect());
@@ -2698,7 +2942,7 @@ f fn (n: Int): Bool {
             .iter()
             .find(|f| f.name.ends_with("/f"))
             .expect("fn f");
-        let plan = &detect_pipelines(&func.instructions, &prog)[0];
+        let plan = &detect_pipelines(&func.instructions, &prog, Some(func))[0];
         assert_eq!(plan.stages.len(), 2);
         assert_eq!(plan.stages[1].stage, HofStage::All);
         let source = Val::vec((1..=5).map(Val::Int).collect());
@@ -2730,7 +2974,7 @@ f fn (n: Int): Int {
             .iter()
             .find(|f| f.name.ends_with("/f"))
             .expect("fn f");
-        let plans = detect_pipelines(&func.instructions, &prog);
+        let plans = detect_pipelines(&func.instructions, &prog, Some(func));
         // pmap is parallel; the reduce alone is < 2 sequential stages chained
         // from a fusible source, so no plan should form through pmap.
         assert!(
@@ -2764,7 +3008,7 @@ f fn (rows: Vec<Map>): Int {
             .iter()
             .find(|f| f.name.ends_with("/f"))
             .expect("fn f");
-        let plan = &detect_pipelines(&func.instructions, &prog)[0];
+        let plan = &detect_pipelines(&func.instructions, &prog, Some(func))[0];
         // counts: 3, -1 (dropped), 0 (dropped), 5  -> 3 + 5 = 8
         let source = Val::vec(vec![record(3), record(-1), record(0), record(5)]);
         assert_eq!(run_pipeline(plan, &source), FusedRun::Produced(Val::Int(8)));
@@ -2790,7 +3034,7 @@ f fn (n: Int): Str {
             .iter()
             .find(|f| f.name.ends_with("/f"))
             .expect("fn f");
-        let plans = detect_pipelines(&func.instructions, &prog);
+        let plans = detect_pipelines(&func.instructions, &prog, Some(func));
         assert_eq!(plans.len(), 1, "expected exactly one pipeline");
         let plan = &plans[0];
         let terminal_args_start = match &func.instructions[plan.last_stage_ip] {
@@ -2817,7 +3061,7 @@ f fn (items: Vec<Str>): Str {
             .iter()
             .find(|f| f.name.ends_with("/f"))
             .expect("fn f");
-        let plan = &detect_pipelines(&func.instructions, &prog)[0];
+        let plan = &detect_pipelines(&func.instructions, &prog, Some(func))[0];
         assert!(
             string_reduce_builder(plan.stages.last().expect("terminal")).is_some(),
             "string concat reduce should use the builder specialization"
@@ -2843,7 +3087,7 @@ f fn (items: Vec<Int>): Str {
             .iter()
             .find(|f| f.name.ends_with("/f"))
             .expect("fn f");
-        let plan = &detect_pipelines(&func.instructions, &prog)[0];
+        let plan = &detect_pipelines(&func.instructions, &prog, Some(func))[0];
         let source = Val::vec(vec![Val::Int(1), Val::Int(2), Val::Int(3)]);
         assert_eq!(
             run_pipeline(plan, &source),
@@ -2865,7 +3109,7 @@ f fn (items: Vec): Str {
             .iter()
             .find(|f| f.name.ends_with("/f"))
             .expect("fn f");
-        let plan = &detect_pipelines(&func.instructions, &prog)[0];
+        let plan = &detect_pipelines(&func.instructions, &prog, Some(func))[0];
         let source = Val::vec(vec![Val::Null, Val::from("ok")]);
         assert_eq!(
             run_pipeline(plan, &source),
@@ -2887,7 +3131,7 @@ f fn (items: Vec<Map>): Str {
             .iter()
             .find(|f| f.name.ends_with("/f"))
             .expect("fn f");
-        let plan = &detect_pipelines(&func.instructions, &prog)[0];
+        let plan = &detect_pipelines(&func.instructions, &prog, Some(func))[0];
         let source = Val::vec(vec![record(1)]);
         assert_eq!(run_pipeline(plan, &source), FusedRun::Deopt);
     }
@@ -2910,7 +3154,7 @@ f fn (n: Int): Vec {
         let fn_const = prog.constants.len() as u32;
         prog.constants.push(Constant::FunctionRef("::t/f".into()));
         let mut rewrote = false;
-        for inst in &mut lam.instructions {
+        for inst in &mut lam.code_mut().instructions {
             if let Instruction::LoadVar { dest, var_name } = inst
                 && const_str(&prog, *var_name).as_deref() == Some("g")
             {
@@ -2929,5 +3173,30 @@ f fn (n: Int): Vec {
                 "::t/f".to_string()
             ))
         );
+    }
+
+    #[test]
+    fn pr409_r4_variadic_same_arity_overload_disables_stage_fusion() {
+        let prog = compile(
+            r#"::t ns
+f1 fn
+  (x: Int): Int { mul(x, 100) },
+  (...xs: Int): Int { 99 }
+run fn (items: Vec<Int>): Int {
+    items |> map(f1) |> reduce((acc, y) { add(acc, y) }, 0)
+}
+"#,
+        );
+        let func = prog
+            .functions
+            .iter()
+            .find(|f| f.name == "::t/run")
+            .expect("fn run");
+        for plan in detect_pipelines(&func.instructions, &prog, Some(func)) {
+            assert!(
+                plan.stages.iter().all(|stage| stage.stage != HofStage::Map),
+                "f1 has a same-arity variadic sibling and must not fuse: {plan:?}"
+            );
+        }
     }
 }

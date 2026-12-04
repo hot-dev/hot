@@ -308,6 +308,22 @@ class RuntimeContract(unittest.TestCase):
         local["storage"]["file"] = {"backend": "local", "prefix": "any thing"}
         renderer.validate(local)
 
+    def test_provisioned_gcs_storage_accepts_redundant_location_and_refuses_invalid_ones(self):
+        for location in ("US", "us", "NAM4", "us-central1"):
+            config = copy.deepcopy(example("gcp")["installation"])
+            config["storage"]["build"] = {"backend": "gcs", "bucket": "acme-hot", "prefix": "builds",
+                                          "provision": True, "location": location}
+            self.assertEqual(renderer.validate(config)["storage"]["build"]["location"], location)
+        for bad in (
+                {"backend": "gcs", "bucket": "acme-hot", "prefix": "builds", "provision": False, "location": "US"},
+                {"backend": "gcs", "bucket": "acme-hot", "prefix": "builds", "provision": True, "location": "us-central"},
+                {"backend": "s3", "bucket": "acme-hot", "region": "us-east-1", "prefix": "builds", "provision": True, "location": "US"},
+        ):
+            config = copy.deepcopy(example("gcp")["installation"])
+            config["storage"]["build"] = bad
+            with self.assertRaisesRegex(ValueError, "storage location", msg=bad):
+                renderer.validate(config)
+
     def test_call_retention_must_be_a_value_hot_honors(self):
         for days in ("-1", "1", "30", "36500"):
             renderer.validate(dict(example()["installation"], settings={"HOT_DB_RETENTION_CALL_DAYS": days}))

@@ -40,7 +40,7 @@ locals {
   # those beside the connections the contract budgets for the maximums.
   rollout_surge       = 3
   rollout_connections = (length(local.roles) - 1) * local.rollout_surge * module.contract.roles.db_pool
-  host_config = { for role in keys(local.roles) : role => merge(local.config, {
+  host_config = { for role in keys(local.roles) : role => merge(module.contract.host_configuration, {
     roles                = [role]
     migrations           = role == "scheduler"
     data_disk            = "scratch"
@@ -254,13 +254,16 @@ resource "google_compute_instance_template" "role" {
   for_each     = local.roles
   name_prefix  = "${local.tag}-${local.role_codes[each.key]}-"
   machine_type = each.value.gcp
-  labels       = { hot-installation = local.config.name, hot-role = each.key, managed-by = "opentofu" }
+  labels       = merge(local.config.labels, { hot-installation = local.config.name, hot-role = each.key, managed-by = "opentofu" })
   disk {
     boot         = true
     source_image = local.config.host_image
     disk_size_gb = 40
     disk_type    = "pd-balanced"
     auto_delete  = true
+    # An instance's labels do not reach its disks. Null without user labels,
+    # so a template made before them is not replaced.
+    labels = length(local.config.labels) > 0 ? local.config.labels : null
   }
   # Scratch: releases, logs, and box storage. Nothing on it outlives the
   # instance; data lives in the managed services and buckets.
@@ -269,6 +272,7 @@ resource "google_compute_instance_template" "role" {
     disk_size_gb = each.key == "task-worker" ? module.contract.capacity.data_gb : 20
     disk_type    = "pd-balanced"
     auto_delete  = true
+    labels       = length(local.config.labels) > 0 ? local.config.labels : null
   }
   network_interface {
     subnetwork = local.subnet_id
@@ -343,12 +347,13 @@ resource "google_compute_region_instance_group_manager" "role" {
   lifecycle { ignore_changes = [target_size, version[0].name] }
 }
 # The scheduler: one instance, replaced stop-before-start so two schedulers
-# never run at once.
+# never run at once. When scaling.scheduler_autoscaler is enabled, the zonal
+# autoscaler below owns the group's size at 1 instead of target_size.
 resource "google_compute_instance_group_manager" "scheduler" {
   name               = "${local.tag}-scheduler"
   zone               = local.config.zone
   base_instance_name = "${local.tag}-${local.role_codes["scheduler"]}"
-  target_size        = 1
+  target_size        = local.config.scaling.scheduler_autoscaler ? null : 1
   version {
     instance_template = google_compute_instance_template.role["scheduler"].id
   }
@@ -406,6 +411,24 @@ resource "google_compute_region_autoscaler" "role" {
         target = local.config.scaling.task_worker.slots_target
         type   = "GAUGE"
       }
+    }
+  }
+}
+# Optional fixed-size autoscaler for the scheduler's zonal group: keeps the
+# singleton pinned at one instance while satisfying policies that require
+# every managed instance group to attach an active autoscaler.
+resource "google_compute_autoscaler" "scheduler" {
+  count  = local.config.scaling.scheduler_autoscaler ? 1 : 0
+  name   = "${local.tag}-scheduler"
+  zone   = local.config.zone
+  target = google_compute_instance_group_manager.scheduler.id
+  autoscaling_policy {
+    min_replicas    = 1
+    max_replicas    = 1
+    cooldown_period = 300
+    mode            = "ON"
+    cpu_utilization {
+      target = 0.6
     }
   }
 }

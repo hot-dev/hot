@@ -9,7 +9,9 @@ variable "installation" {
     # single-machine runs every role on one VM; scalable runs each role on
     # its own group of VMs, on managed data and shared object storage.
     preset = optional(string, "single-machine")
-    # Scalable only: instances per role. The scheduler always runs exactly one.
+    # Scalable only: instances per role. The scheduler always runs exactly one;
+    # scheduler_autoscaler (GCP scalable only) attaches a fixed 1-to-1 zonal
+    # autoscaler in mode ON to its managed instance group.
     # With a maximum above the minimum, workers also scale on the jobs
     # waiting per host, and task workers scale out on the share of their
     # slots in use. On AWS an idle task host leaves its group after
@@ -29,6 +31,7 @@ variable "installation" {
         slots_target        = optional(number, 70)
         retire_idle_minutes = optional(number, 30)
       }), {})
+      scheduler_autoscaler = optional(bool, false)
     }), {})
     name       = string
     cloud      = string
@@ -47,6 +50,9 @@ variable "installation" {
     manifest_base_url = optional(string, "")
     # Non-secret HOT_* settings for every Hot service, such as HOT_EMAIL_PROVIDER.
     settings = optional(map(string), {})
+    # Optional user resource labels (GCP) or tags (AWS) merged onto managed
+    # compute and data resources without overriding Hot's own system labels.
+    labels = optional(map(string), {})
     # local runs PostgreSQL or Valkey on the VM; managed provisions the cloud
     # service; existing uses the operator's, with connection settings in the
     # operator secret. endpoint.deny_cidrs (managed and existing) lists networks
@@ -102,9 +108,15 @@ variable "installation" {
       # An event type a deployed Hot handler answers. Hosts serving the API
       # publish it every 5 minutes with the operator secret's
       # HOT_SYNTHETIC_API_KEY and alert when its run does not succeed.
-      synthetic_event = optional(string, "")
-      monthly_budget  = optional(number, 0)
-      billing_account = optional(string, "")
+      synthetic_event          = optional(string, "")
+      monthly_budget           = optional(number, 0)
+      billing_account          = optional(string, "")
+      database_io_alert        = optional(bool, false)
+      database_cpu_alert       = optional(bool, false)
+      database_memory_alert    = optional(bool, false)
+      database_disk_alert      = optional(bool, false)
+      host_cpu_alert           = optional(bool, false)
+      pubsub_message_age_alert = optional(bool, false)
     }), {})
     # A registry that mirrors Hot's images (registry host and path, such as
     # 123456789012.dkr.ecr.us-east-1.amazonaws.com/hot-mirror). Images keep
@@ -121,14 +133,16 @@ variable "installation" {
     app_exposure = optional(string, "private")
     api_exposure = optional(string, "private")
     # Each role uses local disk, or S3 or GCS. With provision, the stack
-    # creates the bucket (in the installation's own cloud and region) and
-    # keeps noncurrent object versions for noncurrent_days; otherwise the
-    # bucket already exists and is never managed.
+    # creates the bucket (in the installation's own cloud and region, or in
+    # `location` for GCS such as US or NAM4) and keeps noncurrent object
+    # versions for noncurrent_days; otherwise the bucket already exists and is
+    # never managed.
     storage = object({
       build = object({
         backend         = string
         bucket          = optional(string, "")
         region          = optional(string, "")
+        location        = optional(string, "")
         prefix          = optional(string, "builds")
         provision       = optional(bool, false)
         noncurrent_days = optional(number, 30)
@@ -137,6 +151,7 @@ variable "installation" {
         backend         = string
         bucket          = optional(string, "")
         region          = optional(string, "")
+        location        = optional(string, "")
         prefix          = optional(string, "files")
         provision       = optional(bool, false)
         noncurrent_days = optional(number, 30)
@@ -179,6 +194,10 @@ variable "installation" {
     error_message = "queue_backlog_alert must be at least 1 and queue_wait_alert at least 60 seconds; a monthly_budget on GCP needs billing_account (XXXXXX-XXXXXX-XXXXXX)."
   }
   validation {
+    condition     = !var.installation.monitoring.pubsub_message_age_alert || var.installation.cloud == "gcp"
+    error_message = "monitoring.pubsub_message_age_alert applies only to GCP installations."
+  }
+  validation {
     condition = (var.installation.scaling.worker.waiting_per_host >= 1
       && var.installation.scaling.task_worker.slots_target >= 10 && var.installation.scaling.task_worker.slots_target <= 100
       && (var.installation.scaling.task_worker.retire_idle_minutes == 0
@@ -210,9 +229,18 @@ variable "installation" {
     error_message = "A scalable installation needs managed or existing PostgreSQL and Valkey, and S3 or GCS for builds and files."
   }
   validation {
-    condition = alltrue([for role in values(var.installation.scaling) :
+    condition = alltrue([for role in [
+      var.installation.scaling.app,
+      var.installation.scaling.api,
+      var.installation.scaling.worker,
+      var.installation.scaling.task_worker,
+      ] :
     role.min >= 1 && role.max >= role.min && role.max <= 20])
     error_message = "Each scaling role needs 1 <= min <= max <= 20."
+  }
+  validation {
+    condition     = !var.installation.scaling.scheduler_autoscaler || (var.installation.preset == "scalable" && var.installation.cloud == "gcp")
+    error_message = "scaling.scheduler_autoscaler applies only to scalable GCP installations."
   }
   validation {
     # Every instance's pool (20 connections) at the maximums, plus the
@@ -259,10 +287,17 @@ variable "installation" {
     error_message = "A provisioned bucket is S3 in the installation's AWS region or GCS on GCP, with a valid bucket name and noncurrent_days between 1 and 3650."
   }
   validation {
+    condition = alltrue([for s in [var.installation.storage.build, var.installation.storage.file] :
+      s.location == "" || (s.backend == "gcs" && s.provision && can(regex("^([A-Za-z]{2,4}[0-9]?|[A-Za-z]+-[A-Za-z]+[0-9]+)$", s.location)))
+    ])
+    error_message = "storage.<role>.location is only for provisioned GCS buckets and must be a valid GCS region, dual-region, or multi-region (such as US, NAM4, or us-central1)."
+  }
+  validation {
     condition = (var.installation.storage.build.bucket != var.installation.storage.file.bucket || var.installation.storage.build.bucket == ""
       || (var.installation.storage.build.provision == var.installation.storage.file.provision
-    && var.installation.storage.build.noncurrent_days == var.installation.storage.file.noncurrent_days))
-    error_message = "Build and file storage sharing a bucket must agree on provision and noncurrent_days."
+        && var.installation.storage.build.noncurrent_days == var.installation.storage.file.noncurrent_days
+    && upper(var.installation.storage.build.location) == upper(var.installation.storage.file.location)))
+    error_message = "Build and file storage sharing a bucket must agree on provision, noncurrent_days, and location."
   }
   validation {
     condition     = alltrue([for e in [var.installation.app_exposure, var.installation.api_exposure] : contains(["private", "public"], e)])
@@ -404,6 +439,32 @@ variable "installation" {
     # values, whose functions can't take one.
     condition     = alltrue([for value in values(var.installation.settings) : value != null])
     error_message = "settings values must be strings; to clear a setting, remove its entry."
+  }
+  validation {
+    condition     = alltrue([for value in values(var.installation.labels) : value != null]) && length(var.installation.labels) <= 45
+    error_message = "labels values must be strings (up to 45 entries); to clear a label, remove its entry."
+  }
+  validation {
+    condition = var.installation.cloud != "gcp" || alltrue([for k, v in var.installation.labels :
+      can(regex("^[a-z][a-z0-9_-]{0,62}$", k))
+      && can(regex("^[a-z0-9_-]{0,63}$", v))
+      && !contains(["hot-installation", "hot-role", "managed-by"], k)
+    ])
+    error_message = "GCP labels require lowercase keys (1-63 chars starting with a-z) and values (0-63 chars of a-z, 0-9, _, -), and cannot override hot-installation, hot-role, or managed-by."
+  }
+  validation {
+    # The labels become the AWS provider's default tags, so they reach every
+    # taggable resource, IAM roles among them. IAM is the strictest: letters,
+    # digits, spaces, and _ . : / = + - @ only, and keys that differ only in
+    # case are one key. A label EC2 would take can fail the apply partway there.
+    condition = var.installation.cloud != "aws" || (alltrue([for k, v in var.installation.labels :
+      length(k) <= 128 && length(v) <= 256
+      && can(regex("^[\\p{L}\\p{Z}\\p{N}_.:/=+@-]+$", k))
+      && can(regex("^[\\p{L}\\p{Z}\\p{N}_.:/=+@-]*$", v))
+      && !startswith(lower(k), "aws:")
+      && !contains(["name", "hotinstallation", "hotrole", "hotdatavolume", "managedby"], lower(k))
+    ]) && length(distinct([for k in keys(var.installation.labels) : lower(k)])) == length(var.installation.labels))
+    error_message = "AWS labels (tags) require keys of 1-128 chars and values up to 256 chars, of letters, digits, spaces, and _ . : / = + - @ only (the tags reach IAM, which takes nothing else). Keys must differ by more than case, must not start with aws:, and cannot be Name, HotInstallation, HotRole, HotDataVolume, or ManagedBy in any case."
   }
   validation {
     # The runtime bundle sets these itself or hard-codes what they would change,
@@ -616,6 +677,19 @@ locals {
 
 output "configuration" {
   value = var.installation
+}
+output "host_configuration" {
+  description = "Installation configuration passed to hosts, without OpenTofu-only fields so older host images and existing instance templates stay unchanged."
+  value = merge(
+    { for k, v in var.installation : k => v if k != "labels" },
+    {
+      storage = { for role, s in var.installation.storage : role => {
+        for k, v in s : k => v if k != "location"
+      } }
+      monitoring = { for k, v in var.installation.monitoring : k => v if !contains(["database_io_alert", "database_cpu_alert", "database_memory_alert", "database_disk_alert", "host_cpu_alert", "pubsub_message_age_alert"], k) }
+      scaling    = { for k, v in var.installation.scaling : k => v if k != "scheduler_autoscaler" }
+    },
+  )
 }
 output "capacity" {
   description = "Conservative starting allocations; not benchmarked throughput guarantees."

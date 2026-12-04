@@ -524,7 +524,7 @@ fn a_compiled_lambda_owns_its_dec_constants() {
     program
         .constants
         .push(Constant::Val(Val::Dec(D256::from(5) / D256::from(2))));
-    let lambda = LambdaInfo {
+    let lambda = LambdaInfo::from(crate::lang::bytecode::LambdaParts {
         parameters: vec![],
         instructions: vec![
             Instruction::LoadConst {
@@ -542,7 +542,8 @@ fn a_compiled_lambda_owns_its_dec_constants() {
         structural_hash_cache: Default::default(),
         defining_frame: None,
         result_params: Vec::new(),
-    };
+        overloads: None,
+    });
     let conf = val!({"jit": {"mode": "enabled", "threshold": 1}});
     let mut jit = JitRuntimeState::new(0, &conf);
     let (compiled, args) = jit
@@ -1019,4 +1020,205 @@ bad-map fn (x: Int): Map {
     let compiled = run(val!({"mode": "enabled", "threshold": 1}));
     assert_eq!(interpreted, (true, true));
     assert_eq!(compiled, interpreted);
+}
+
+/// A core `if`, as the standard library declares it, for sources that use
+/// one unqualified.
+const IF_PRELUDE: &str = r#"
+::my::bool ns
+
+if
+meta { core: true }
+fn
+cond (pred: Any, lazy then: Any): Any {
+    pred => { do then }
+},
+cond (pred: Any, lazy then: Any, lazy else: Any): Any {
+    pred => { do then }
+    => { do else }
+}
+"#;
+
+// A constructor that halted (a nested field constructor calling a missing
+// function) gave compiled code an Err value, which it went on with.
+#[test]
+fn a_halt_in_a_compiled_constructor_halts() {
+    let source = format!(
+        r#"{IF_PRELUDE}
+::t ns
+
+Inner type {{ v: Int }}
+Inner type fn (data: Map): Inner {{
+    if(::hot::cmp/gt(data.v, 0), Inner({{v: data.v}}), no-such-fn(1))
+}}
+Outer type {{ inner: Inner }}
+
+build fn (v: Int): Any {{
+    r Outer({{inner: {{v: v}}}})
+    if(::hot::type/is-err(r), "got Err value", "ok")
+}}
+"#
+    );
+    let run = |jit: Val| {
+        let mut vm = source_vm(&source, jit);
+        // The constructor's ok call compiles `build`; the halt ends the run.
+        let built = call(&mut vm, "::t/build", &[Val::Int(1)]);
+        let halted = call(&mut vm, "::t/build", &[Val::Int(0)]);
+        let compiled = vm.jit_has_compiled_function(function_id(&vm, "::t/build"));
+        (built, halted, compiled)
+    };
+    let (built, halted, _) = run(val!({"mode": "disabled"}));
+    assert_eq!(built, Ok(val!("ok")));
+    assert!(
+        halted.as_ref().is_err_and(|err| err.contains("no-such-fn")),
+        "{halted:?}"
+    );
+    assert_eq!(
+        run(val!({"mode": "enabled", "threshold": 1})),
+        (built, halted, true)
+    );
+}
+
+// A self call in compiled code passed an Ok as it was, where the interpreter
+// unwraps it, and an Err halted without naming the parameter it was passed
+// to, or not at all: the loop went on with it.
+#[test]
+fn compiled_self_calls_prepare_their_arguments() {
+    let source = format!(
+        r#"{IF_PRELUDE}
+::t ns
+
+wrap fn (k: Int): Any {{
+    if(::hot::cmp/eq(k, 0), ::hot::type/ok([7]), ::hot::type/err("boom"))
+}}
+
+tail-vec fn (n: Int, s: Vec, k: Int): Any {{
+    e wrap(k)
+    if(::hot::cmp/lt(n, 2), [s], tail-vec(::hot::math/sub(n, 1), e, k))
+}}
+
+nested-vec fn (n: Int, s: Vec, k: Int): Any {{
+    e wrap(k)
+    if(::hot::cmp/lt(n, 2), s, [nested-vec(::hot::math/sub(n, 1), e, k)])
+}}
+
+tail-int fn (n: Int, s: Int): Any {{
+    e wrap(1)
+    if(::hot::cmp/lt(n, 2), s, tail-int(::hot::math/sub(n, 1), e))
+}}
+"#
+    );
+    let calls: Vec<(&str, Vec<Val>)> = vec![
+        ("::t/tail-vec", vec![val!(3), val!([1]), val!(0)]),
+        ("::t/nested-vec", vec![val!(3), val!([1]), val!(0)]),
+        ("::t/tail-vec", vec![val!(3), val!([1]), val!(1)]),
+        ("::t/nested-vec", vec![val!(3), val!([1]), val!(1)]),
+        ("::t/tail-int", vec![val!(3), val!(1)]),
+    ];
+    // A VM per call: a halt ends its run, which keeps the failure.
+    let run = |jit: Val| {
+        calls
+            .iter()
+            .map(|(name, args)| {
+                let mut vm = source_vm(&source, jit.clone());
+                let result = call(&mut vm, name, args);
+                (result, vm.jit_has_compiled_function(function_id(&vm, name)))
+            })
+            .collect::<Vec<_>>()
+    };
+    let interpreted = run(val!({"mode": "disabled"}));
+    assert_eq!(interpreted[0].0, Ok(val!([[7]])));
+    assert_eq!(interpreted[1].0, Ok(val!([[[7]]])));
+    for (result, _) in &interpreted[2..] {
+        assert!(
+            result
+                .as_ref()
+                .is_err_and(|err| err.contains("boom (an Err passed to parameter `s`")),
+            "{result:?}"
+        );
+    }
+    let compiled = run(val!({"mode": "enabled", "threshold": 1}));
+    for (((name, _), (expected, _)), (actual, was_compiled)) in
+        calls.iter().zip(&interpreted).zip(&compiled)
+    {
+        assert_eq!(actual, expected, "{name}");
+        assert!(was_compiled, "{name} compiles");
+    }
+}
+
+// A type declared again (a REPL input redefining it) adds a second entry to
+// the constraint table, and the VM reads the last one: the JIT read the
+// first, so it could keep a raw kind the new declaration converts.
+#[test]
+fn a_redeclared_constraint_type_reads_its_last_spec() {
+    let mut program = BytecodeProgram::new();
+    program
+        .constants
+        .push(Constant::Val(val!({"kind": "base", "type": "Dec"})));
+    program
+        .constants
+        .push(Constant::Val(val!({"kind": "base", "type": "Int"})));
+    program.constraint_types = vec![("::t/Count".to_string(), 0), ("::t/Count".to_string(), 1)];
+    let named = val!({"kind": "named", "type": "::t/Count"});
+    assert!(spec_keeps_raw_kind(&program, &named, RawKind::Int, 0));
+    assert!(!spec_keeps_raw_kind(&program, &named, RawKind::Dec, 0));
+}
+
+// A compiled call to a function none of whose overloads takes its arguments
+// never ran the callee, so a proof a `ProvenArgs` set for it must not wait
+// for a later call of that function.
+#[test]
+fn a_call_no_overload_takes_spends_its_proof() {
+    let source = r#"
+::t ns
+
+Left type { l: Int }
+Right type { r: Int }
+f fn (a: Left): Int { 1 }
+f fn (a: Right): Int { 2 }
+"#;
+    let mut vm = source_vm(source, val!({"mode": "enabled", "threshold": 1}));
+    let id = function_id(&vm, "::t/f");
+    vm.pending_proven = Some((id, 1));
+    let arg = new_owned_val(val!("text"));
+    let args = [HELPER_VAL_KIND_OWNED, arg];
+    let prev = set_jit_vm_ptr(&mut vm as *mut VirtualMachine);
+    let result = unsafe { hot_jit_call_vm_body(i64::from(id), args.as_ptr(), 1) };
+    set_jit_vm_ptr(prev);
+    let failure = if result != HALT_SENTINEL && result != 0 {
+        let value = unsafe { &*(result as *const Val) }.to_string();
+        unsafe { hot_jit_drop_owned_val(result) };
+        value
+    } else {
+        vm.get_failure()
+            .map(|failure| failure.msg)
+            .unwrap_or_default()
+    };
+    unsafe {
+        hot_jit_drop_owned_val(arg);
+    }
+    assert!(failure.contains("No overload"), "{failure}");
+    assert_eq!(vm.pending_proven, None, "the failed call spent its proof");
+}
+
+// A call by name to a function with both a fixed overload and one with a
+// rest parameter that take its arguments reaches the fixed one, as the
+// interpreter's lookup by name does, whichever is declared first.
+#[test]
+fn a_call_by_name_prefers_the_overload_of_its_exact_arity() {
+    for source in [
+        "::t ns\nf fn (a: Int, ...rest: Any): Str { \"rest\" }\nf fn (a: Int): Str { \"fixed\" }\n",
+        "::t ns\nf fn (a: Int): Str { \"fixed\" }\nf fn (a: Int, ...rest: Any): Str { \"rest\" }\n",
+    ] {
+        let mut vm = interpreted_vm(source);
+        let interpreted = vm
+            .execute_function_call_by_name("::t/f", &[val!(1)])
+            .map_err(|err| err.to_string());
+        assert_eq!(interpreted, Ok(val!("fixed")), "{source}");
+        let picked = find_function_exact(&vm.program, "::t/f", Some(1)).expect("f resolves");
+        assert!(!vm.program.functions[picked].is_variadic, "{source}");
+        // Two arguments only the rest overload takes.
+        let picked = find_function_exact(&vm.program, "::t/f", Some(2)).expect("f resolves");
+        assert!(vm.program.functions[picked].is_variadic, "{source}");
+    }
 }

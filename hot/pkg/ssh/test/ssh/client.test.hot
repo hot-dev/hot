@@ -3,7 +3,9 @@ meta ["test"]
 
 test-host-verification-is-required
 meta ["test"] fn () {
-    assert(is-err(::ssh/connect({host: "invalid.example", user: "test", password: "test"})))
+    // Leaves out `host-key` on purpose: a Map literal would fail `hot check`.
+    no-host-key {host: "invalid.example", user: "test", password: "test"}
+    assert(is-err(::ssh/connect(no-host-key)))
     assert(is-err(::ssh/connect({host: "invalid.example", user: "test", password: "test", host-key: "SHA256:bad"})))
 }
 

@@ -121,8 +121,17 @@ impl Compiler {
 
     /// Each parameter's spec for `function_id`, built in the callee's own
     /// namespace as its prologue's are. `None` unless the call can only
-    /// reach one definition.
+    /// reach one definition. The annotations are those of the namespace's
+    /// top-level definitions, so a function defined in a block takes no
+    /// proofs: one in a block at the top of a namespace has the name of the
+    /// top-level one it may shadow with other annotations, and one in a
+    /// function body has none collected.
     fn callee_param_specs(&mut self, function_id: FunctionId) -> Option<Vec<Option<Val>>> {
+        if self.program.local_functions.contains(&function_id)
+            || self.compiling_local_functions.contains(&function_id)
+        {
+            return None;
+        }
         if let Some(specs) = self.callee_param_specs.get(&function_id) {
             return specs.clone();
         }
@@ -187,6 +196,16 @@ fn collect_bound_names(value: &Value, names: &mut AHashSet<String>) {
             }
         }
         Value::Flow(flow) | Value::CondDefault(flow) => {
+            // A binding is also written as a name followed by its value
+            // (`p do -1` on a line of its own): the name is rebound. A
+            // pipe's elements are all expressions.
+            if flow.flow_type != FlowType::Pipe {
+                for pair in flow.expressions.windows(2) {
+                    if let Value::Ref(Ref::Var(var_ref)) = &pair[0] {
+                        names.insert(var_ref.var.sym.name().to_string());
+                    }
+                }
+            }
             for expr in &flow.expressions {
                 collect_bound_names(expr, names);
             }

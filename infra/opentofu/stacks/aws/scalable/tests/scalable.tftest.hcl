@@ -1,4 +1,8 @@
 mock_provider "aws" {
+  # MiB, as db.m7g.large has. A run for another class overrides it.
+  mock_data "aws_ec2_instance_type" {
+    defaults = { memory_size = 8192 }
+  }
   mock_data "aws_subnet" {
     defaults = { availability_zone = "us-east-1a", cidr_block = "172.31.0.0/20" }
   }
@@ -210,8 +214,111 @@ run "endpoints" {
     error_message = "Every signal alarms, and a missing scheduler status breaches."
   }
   assert {
+    condition     = length(aws_cloudwatch_metric_alarm.database_io) == 0 && length(aws_cloudwatch_metric_alarm.database_cpu) == 0 && length(aws_cloudwatch_metric_alarm.database_memory) == 0 && length(data.aws_ec2_instance_type.postgres) == 0 && length(aws_cloudwatch_metric_alarm.database_disk) == 0 && length(aws_cloudwatch_metric_alarm.host_cpu) == 0
+    error_message = "The optional RDS and host CPU alarms are off unless enabled in monitoring."
+  }
+  assert {
     condition     = aws_cloudwatch_metric_alarm.hot["synthetic-failed"].treat_missing_data == "notBreaching" && aws_cloudwatch_metric_alarm.hot["synthetic-failed"].evaluation_periods == 2
     error_message = "The synthetic check reports once per run: one failure, even after a quiet spell, never fires the alarm."
+  }
+}
+
+run "database_io_alert_is_opt_in" {
+  command = plan
+  variables {
+    installation = {
+      "schema_version" : 1,
+      "preset" : "scalable",
+      "name" : "hot-example",
+      "cloud" : "aws",
+      "region" : "us-east-1",
+      "zone" : "us-east-1a",
+      "size" : "small",
+      "host_image" : "ami-0123456789abcdef0",
+      "app_hostname" : "app.hot.internal",
+      "api_hostname" : "api.hot.internal",
+      "app_exposure" : "public",
+      "network" : { "client_cidrs" : ["10.10.0.0/16"] },
+      "data" : { "postgres" : { "mode" : "managed", "high_availability" : true }, "valkey" : { "mode" : "managed", "high_availability" : true } },
+      "monitoring" : { "database_io_alert" : true, "database_cpu_alert" : true, "database_memory_alert" : true, "database_disk_alert" : true, "host_cpu_alert" : true },
+      "storage" : {
+        "build" : { "backend" : "s3", "bucket" : "acme-hot", "region" : "us-east-1", "prefix" : "builds", "provision" : true },
+        "file" : { "backend" : "s3", "bucket" : "acme-hot", "region" : "us-east-1", "prefix" : "files", "provision" : true }
+      }
+    }
+  }
+  assert {
+    condition = (aws_cloudwatch_metric_alarm.database_io[0].alarm_name == "hot-hot-example-database-io"
+      && aws_cloudwatch_metric_alarm.database_io[0].threshold == 2400
+      && one([for q in aws_cloudwatch_metric_alarm.database_io[0].metric_query : q.expression if q.id == "total"]) == "read + write"
+      && toset([for q in aws_cloudwatch_metric_alarm.database_io[0].metric_query : q.metric[0].metric_name if q.id != "total"]) == toset(["ReadIOPS", "WriteIOPS"])
+    && alltrue([for config in values(local.host_config) : !contains(keys(config.monitoring), "database_io_alert")]))
+    error_message = "Enabling monitoring.database_io_alert creates one alarm on ReadIOPS plus WriteIOPS, which share gp3's baseline, without changing host metadata."
+  }
+  assert {
+    condition = (aws_cloudwatch_metric_alarm.database_cpu[0].metric_name == "CPUUtilization"
+      && aws_cloudwatch_metric_alarm.database_cpu[0].threshold == 80
+    && alltrue([for config in values(local.host_config) : !contains(keys(config.monitoring), "database_cpu_alert")]))
+    error_message = "Enabling monitoring.database_cpu_alert creates the RDS CPUUtilization alarm without changing host metadata."
+  }
+  assert {
+    condition = (aws_cloudwatch_metric_alarm.database_memory[0].metric_name == "FreeableMemory"
+      && aws_cloudwatch_metric_alarm.database_memory[0].comparison_operator == "LessThanThreshold"
+      && aws_cloudwatch_metric_alarm.database_memory[0].threshold == 858993459
+      && data.aws_ec2_instance_type.postgres[0].instance_type == "m7g.large"
+    && alltrue([for config in values(local.host_config) : !contains(keys(config.monitoring), "database_memory_alert")]))
+    error_message = "Enabling monitoring.database_memory_alert creates the RDS FreeableMemory alarm at 10% of the database class's memory, without changing host metadata."
+  }
+  assert {
+    condition = (aws_cloudwatch_metric_alarm.database_disk[0].metric_name == "FreeStorageSpace"
+      && aws_cloudwatch_metric_alarm.database_disk[0].comparison_operator == "LessThanThreshold"
+      && aws_cloudwatch_metric_alarm.database_disk[0].threshold == 5368709120
+    && alltrue([for config in values(local.host_config) : !contains(keys(config.monitoring), "database_disk_alert")]))
+    error_message = "Enabling monitoring.database_disk_alert creates the RDS FreeStorageSpace alarm at 10% of the configured storage, where RDS grows the disk itself, without changing host metadata."
+  }
+  assert {
+    condition = (length(aws_cloudwatch_metric_alarm.host_cpu) == 5
+      && alltrue([for role, alarm in aws_cloudwatch_metric_alarm.host_cpu :
+        alarm.namespace == "AWS/EC2"
+        && alarm.metric_name == "CPUUtilization"
+        && alarm.threshold == 85
+        && alarm.dimensions["AutoScalingGroupName"] == "hot-hot-example-${role}"
+      ])
+    && alltrue([for config in values(local.host_config) : !contains(keys(config.monitoring), "host_cpu_alert")]))
+    error_message = "Enabling monitoring.host_cpu_alert creates an EC2 CPUUtilization alarm per role Auto Scaling group without changing host metadata."
+  }
+}
+
+run "database_memory_alert_follows_the_database_tier" {
+  command = plan
+  override_data {
+    target = data.aws_ec2_instance_type.postgres[0]
+    values = { memory_size = 4096 }
+  }
+  variables {
+    installation = {
+      "schema_version" : 1,
+      "preset" : "scalable",
+      "name" : "hot-example",
+      "cloud" : "aws",
+      "region" : "us-east-1",
+      "zone" : "us-east-1a",
+      "size" : "small",
+      "host_image" : "ami-0123456789abcdef0",
+      "app_hostname" : "app.hot.internal",
+      "api_hostname" : "api.hot.internal",
+      "network" : { "client_cidrs" : ["10.10.0.0/16"] },
+      "data" : { "postgres" : { "mode" : "managed", "tier" : "db.t4g.medium" }, "valkey" : { "mode" : "managed" } },
+      "monitoring" : { "database_memory_alert" : true },
+      "storage" : {
+        "build" : { "backend" : "s3", "bucket" : "acme-hot", "region" : "us-east-1", "prefix" : "builds", "provision" : true },
+        "file" : { "backend" : "s3", "bucket" : "acme-hot", "region" : "us-east-1", "prefix" : "files", "provision" : true }
+      }
+    }
+  }
+  assert {
+    condition     = data.aws_ec2_instance_type.postgres[0].instance_type == "t4g.medium" && aws_cloudwatch_metric_alarm.database_memory[0].threshold == 429496729
+    error_message = "With data.postgres.tier set, the memory alarm is 10% of that class's memory (4 GiB for db.t4g.medium), not of the size's."
   }
 }
 
@@ -403,7 +510,7 @@ run "refuses_a_misspelled_data_service" {
 run "an_apply_keeps_the_maintenance_silence" {
   command = plan
   assert {
-    condition = length(regexall("resource \"aws_cloudwatch_metric_alarm\"", join("\n", [for f in fileset(path.module, "*.tf") : file("${path.module}/${f}")]))) == 2 && alltrue([
+    condition = length(regexall("resource \"aws_cloudwatch_metric_alarm\"", join("\n", [for f in fileset(path.module, "*.tf") : file("${path.module}/${f}")]))) == 7 && alltrue([
       for alarm in regexall("(?s)resource \"aws_cloudwatch_metric_alarm\" \"\\w+\" \\{.*?\\n\\}", join("\n", [for f in fileset(path.module, "*.tf") : file("${path.module}/${f}")])) :
       strcontains(alarm, "lifecycle { ignore_changes = [actions_enabled] }")
     ])
@@ -442,12 +549,27 @@ run "a_fixed_task_worker_count_can_shrink" {
       "app_hostname" : "app.hot.internal",
       "api_hostname" : "api.hot.internal",
       "data" : { "postgres" : { "mode" : "managed" }, "valkey" : { "mode" : "managed" } },
+      "labels" : { "environment" : "production", "owner" : "platform" },
       "storage" : {
         "build" : { "backend" : "s3", "bucket" : "acme-hot", "region" : "us-east-1", "prefix" : "builds", "provision" : true },
         "file" : { "backend" : "s3", "bucket" : "acme-hot", "region" : "us-east-1", "prefix" : "files", "provision" : true }
       },
       "scaling" : { "task_worker" : { "min" : 2, "max" : 2 } }
     }
+  }
+  assert {
+    condition = (alltrue([for role, tmpl in aws_launch_template.role :
+      alltrue([for spec in tmpl.tag_specifications :
+        spec.tags["environment"] == "production"
+        && spec.tags["owner"] == "platform"
+        && spec.tags["HotInstallation"] == "hot-example"
+        && spec.tags["HotRole"] == role
+      ])
+      ]) && alltrue([for group in aws_autoscaling_group.role :
+      contains([for t in group.tag : "${t.key}=${t.value}/${t.propagate_at_launch}"], "environment=production/false")
+      && contains([for t in group.tag : t.key], "HotRole")
+    ]) && alltrue([for config in values(local.host_config) : !contains(keys(config), "labels")]))
+    error_message = "Optional installation.labels merge onto launch template instance and volume tags and onto the groups, which default tags do not reach, without changing host metadata."
   }
   assert {
     condition     = !aws_autoscaling_group.role["task-worker"].protect_from_scale_in

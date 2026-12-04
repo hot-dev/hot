@@ -1,0 +1,11 @@
+// Types for runtime-type-checks.hot to reach through a namespace alias and
+// a var import.
+::hot::test::runtime-type-checks-support ns
+
+Pos type Int where gt(%, 100)
+
+User type {
+    name: Str
+}
+
+twice fn (x: Int): Int { mul(x, 2) }

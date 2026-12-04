@@ -75,7 +75,7 @@ resource "google_sql_database_instance" "postgres" {
     disk_size                   = module.contract.managed_postgres.storage_gb
     disk_autoresize             = true
     deletion_protection_enabled = local.postgres.deletion_protection
-    user_labels                 = { hot-installation = local.config.name, managed-by = "opentofu" }
+    user_labels                 = merge(local.config.labels, { hot-installation = local.config.name, managed-by = "opentofu" })
     # The connections the contract plans for this size, which Cloud SQL's
     # memory-based default (500 for 16 GB, 600 for 32 GB) would refuse.
     database_flags {

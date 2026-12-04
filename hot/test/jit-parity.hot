@@ -263,3 +263,59 @@ test-parallel-binding-reads-its-sibling
 meta ["test"] fn () {
     assert-eq({user: 298, orders: 299}, last(map(range(0, 150), (i) { enrich(i) })), "dependent binding")
 }
+
+// ----------------------------------------------------------------------------
+// A call of a function from its own body prepares its arguments as any call
+// does, whether it loops (a tail call) or nests: an Ok unwraps, and an
+// implicit arrow converts a value to the parameter's type.
+// ----------------------------------------------------------------------------
+
+self-call-any fn (x: Any): Any { x }
+
+wrap-seven fn (): Any { ok([7]) }
+
+SelfTemp type {
+    c: Int
+}
+
+SelfLabel type {
+    s: Str
+}
+
+SelfTemp -> SelfLabel fn (t: SelfTemp): SelfLabel { SelfLabel({s: "from-temp"}) }
+
+tail-ok-arg fn (n: Int, s: Vec): Any {
+    e wrap-seven()
+    if(lt(n, 2), [s], tail-ok-arg(sub(n, 1), e))
+}
+
+nested-ok-arg fn (n: Int, s: Vec): Any {
+    e wrap-seven()
+    if(lt(n, 2), s, [nested-ok-arg(sub(n, 1), e)])
+}
+
+tail-arrow-arg fn (n: Int, s: SelfLabel): Any {
+    t self-call-any(SelfTemp({c: 1}))
+    if(lt(n, 2), s.s, tail-arrow-arg(sub(n, 1), t))
+}
+
+nested-arrow-arg fn (n: Int, s: SelfLabel): Any {
+    t self-call-any(SelfTemp({c: 1}))
+    if(lt(n, 2), s.s, [nested-arrow-arg(sub(n, 1), t)])
+}
+
+test-self-call-prepares-its-arguments
+meta ["test"] fn () {
+    assert-eq([[7]], last(map(range(0, 150), (i) { tail-ok-arg(2, [1]) })), "a tail call's Ok")
+    assert-eq([[7]], last(map(range(0, 150), (i) { nested-ok-arg(2, [1]) })), "a nested call's Ok")
+    assert-eq(
+        "from-temp",
+        last(map(range(0, 150), (i) { tail-arrow-arg(2, SelfLabel({s: "x"})) })),
+        "a tail call's arrow",
+    )
+    assert-eq(
+        ["from-temp"],
+        last(map(range(0, 150), (i) { nested-arrow-arg(2, SelfLabel({s: "x"})) })),
+        "a nested call's arrow",
+    )
+}

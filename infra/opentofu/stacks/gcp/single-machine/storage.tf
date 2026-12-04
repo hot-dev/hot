@@ -13,11 +13,11 @@ resource "google_storage_bucket" "storage" {
   for_each                    = local.provisioned_buckets
   name                        = each.key
   project                     = local.config.project
-  location                    = upper(local.config.region)
+  location                    = upper(each.value.location != "" ? each.value.location : local.config.region)
   uniform_bucket_level_access = true
   public_access_prevention    = "enforced"
   force_destroy               = false
-  labels                      = { hot-installation = local.config.name }
+  labels                      = merge(local.config.labels, { hot-installation = local.config.name })
   versioning {
     enabled = true
   }

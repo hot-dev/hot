@@ -230,6 +230,9 @@ pub struct Lexer {
     line: usize,
     column: usize,
     errors: Vec<LexerError>,
+    /// Whether a name may hold the marks the compiler gives a declaration
+    /// made in a function body (`Pt@f`, `Pt#2@f`). No source has them.
+    local_names: bool,
 }
 
 /// Stands in a template token's content for a `$` written with an escape
@@ -325,7 +328,16 @@ impl Lexer {
             line: 1,
             column: 1,
             errors: Vec::new(),
+            local_names: false,
         }
+    }
+
+    /// A lexer for a type annotation the compiler holds as text, where a
+    /// type declared in a function body goes by its compiler-given name.
+    pub(crate) fn for_annotation(annotation: &str) -> Self {
+        let mut lexer = Self::new(annotation);
+        lexer.local_names = true;
+        lexer
     }
 
     /// Tokenize source code, filtering out comments (for parser use)
@@ -1014,7 +1026,8 @@ impl Lexer {
             && (self.peek().is_alphanumeric()
                 || self.peek() == '_'
                 || self.peek() == '$'
-                || self.peek() == '-')
+                || self.peek() == '-'
+                || (self.local_names && matches!(self.peek(), '@' | '#')))
         {
             identifier.push(self.peek());
             self.advance();

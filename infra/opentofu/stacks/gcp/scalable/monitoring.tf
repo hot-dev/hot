@@ -281,3 +281,217 @@ resource "google_monitoring_alert_policy" "database_connections" {
     }
   }
 }
+
+locals {
+  # A PD-SSD disk's IOPS limit: 6,000 plus 30 per GB, up to the 15,000 that an
+  # instance under 16 vCPUs reaches. These are Compute Engine's persistent disk
+  # limits, which Cloud SQL's quotas page points to. A larger instance reaches
+  # more, so the alerts below are early for one. Zero without a managed
+  # database, which has no such alert.
+  database_io_limit = local.managed_postgres ? min(15000, 6000 + 30 * module.contract.managed_postgres.storage_gb) : 0
+}
+# Disk read and write IOPS on a managed database near the disk's limit. The
+# limit is worked out from data.postgres.storage_gb, not from a disk Cloud SQL
+# has grown since (postgres.tf ignores disk_size): see the alert table in
+# infra/README.md.
+resource "google_monitoring_alert_policy" "database_io" {
+  count                 = local.managed_postgres && local.config.monitoring.database_io_alert ? 1 : 0
+  display_name          = "hot-${local.config.name}-database-io"
+  combiner              = "OR"
+  severity              = "WARNING"
+  notification_channels = [for channel in google_monitoring_notification_channel.email : channel.id]
+  documentation {
+    content   = "PostgreSQL disk read or write IOPS stayed over 80% of the PD-SSD limit for the configured disk size (6,000 IOPS plus 30 per GB, up to 15,000) for 15 minutes. Check slow queries and table scans. The threshold follows data.postgres.storage_gb (or the size's default), not a disk Cloud SQL has grown since: if the disk is larger now, set storage_gb to its current size so this alert follows it. For more IOPS, grow the disk with `gcloud sql instances patch INSTANCE --storage-size=SIZE`, then set storage_gb to match."
+    mime_type = "text/markdown"
+  }
+  conditions {
+    display_name = "Disk read IOPS over 80% of the limit"
+    condition_threshold {
+      filter          = "resource.type = \"cloudsql_database\" AND resource.labels.database_id = \"${local.config.project}:${google_sql_database_instance.postgres[0].name}\" AND metric.type = \"cloudsql.googleapis.com/database/disk/read_ops_count\""
+      comparison      = "COMPARISON_GT"
+      threshold_value = floor(0.8 * local.database_io_limit)
+      duration        = "900s"
+      aggregations {
+        alignment_period   = "300s"
+        per_series_aligner = "ALIGN_RATE"
+      }
+    }
+  }
+  conditions {
+    display_name = "Disk write IOPS over 80% of the limit"
+    condition_threshold {
+      filter          = "resource.type = \"cloudsql_database\" AND resource.labels.database_id = \"${local.config.project}:${google_sql_database_instance.postgres[0].name}\" AND metric.type = \"cloudsql.googleapis.com/database/disk/write_ops_count\""
+      comparison      = "COMPARISON_GT"
+      threshold_value = floor(0.8 * local.database_io_limit)
+      duration        = "900s"
+      aggregations {
+        alignment_period   = "300s"
+        per_series_aligner = "ALIGN_RATE"
+      }
+    }
+  }
+}
+
+# Reads and writes share the disk's IOPS limit, which the two conditions above
+# cannot add up: each can sit under 80% while their sum is at the limit. A
+# threshold condition reads one metric, so the sum is a PromQL condition. It is
+# a policy of its own, so the threshold conditions above stay as they are.
+resource "google_monitoring_alert_policy" "database_io_total" {
+  count                 = local.managed_postgres && local.config.monitoring.database_io_alert ? 1 : 0
+  display_name          = "hot-${local.config.name}-database-io-total"
+  combiner              = "OR"
+  severity              = "WARNING"
+  notification_channels = [for channel in google_monitoring_notification_channel.email : channel.id]
+  documentation {
+    content   = "PostgreSQL disk read and write IOPS together stayed over 80% of the PD-SSD limit for the configured disk size (6,000 IOPS plus 30 per GB, up to 15,000) for 15 minutes. Reads and writes share that limit. Check slow queries and table scans. The threshold follows data.postgres.storage_gb (or the size's default), not a disk Cloud SQL has grown since: if the disk is larger now, set storage_gb to its current size so this alert follows it. For more IOPS, grow the disk with `gcloud sql instances patch INSTANCE --storage-size=SIZE`, then set storage_gb to match."
+    mime_type = "text/markdown"
+  }
+  conditions {
+    display_name = "Disk read and write IOPS together over 80% of the limit"
+    condition_prometheus_query_language {
+      query               = "sum by (database_id) (rate(cloudsql_googleapis_com:database_disk_read_ops_count{monitored_resource=\"cloudsql_database\",database_id=\"${local.config.project}:${google_sql_database_instance.postgres[0].name}\"}[5m])) + sum by (database_id) (rate(cloudsql_googleapis_com:database_disk_write_ops_count{monitored_resource=\"cloudsql_database\",database_id=\"${local.config.project}:${google_sql_database_instance.postgres[0].name}\"}[5m])) > ${floor(0.8 * local.database_io_limit)}"
+      duration            = "900s"
+      evaluation_interval = "60s"
+    }
+  }
+}
+
+# CPU utilization on a managed database sustained over 80%.
+resource "google_monitoring_alert_policy" "database_cpu" {
+  count                 = local.managed_postgres && local.config.monitoring.database_cpu_alert ? 1 : 0
+  display_name          = "hot-${local.config.name}-database-cpu"
+  combiner              = "OR"
+  severity              = "WARNING"
+  notification_channels = [for channel in google_monitoring_notification_channel.email : channel.id]
+  documentation {
+    content   = "PostgreSQL CPU utilization stayed over 80% for 15 minutes. Check slow queries and active load, or choose a larger database tier."
+    mime_type = "text/markdown"
+  }
+  conditions {
+    display_name = "Database CPU utilization over 80%"
+    condition_threshold {
+      filter          = "resource.type = \"cloudsql_database\" AND resource.labels.database_id = \"${local.config.project}:${google_sql_database_instance.postgres[0].name}\" AND metric.type = \"cloudsql.googleapis.com/database/cpu/utilization\""
+      comparison      = "COMPARISON_GT"
+      threshold_value = 0.8
+      duration        = "900s"
+      aggregations {
+        alignment_period   = "300s"
+        per_series_aligner = "ALIGN_MEAN"
+      }
+    }
+  }
+}
+
+# Memory utilization on a managed database sustained over 90%.
+resource "google_monitoring_alert_policy" "database_memory" {
+  count                 = local.managed_postgres && local.config.monitoring.database_memory_alert ? 1 : 0
+  display_name          = "hot-${local.config.name}-database-memory"
+  combiner              = "OR"
+  severity              = "WARNING"
+  notification_channels = [for channel in google_monitoring_notification_channel.email : channel.id]
+  documentation {
+    content   = "PostgreSQL memory utilization stayed over 90% for 15 minutes. Check active queries, work_mem, and connection counts, or choose a larger database tier."
+    mime_type = "text/markdown"
+  }
+  conditions {
+    display_name = "Database memory utilization over 90%"
+    condition_threshold {
+      filter          = "resource.type = \"cloudsql_database\" AND resource.labels.database_id = \"${local.config.project}:${google_sql_database_instance.postgres[0].name}\" AND metric.type = \"cloudsql.googleapis.com/database/memory/utilization\""
+      comparison      = "COMPARISON_GT"
+      threshold_value = 0.9
+      duration        = "900s"
+      aggregations {
+        alignment_period   = "300s"
+        per_series_aligner = "ALIGN_MEAN"
+      }
+    }
+  }
+}
+
+# Disk utilization on a managed database above the level Cloud SQL's own growth
+# holds it to. Cloud SQL adds storage to an SSD disk whenever its free space
+# falls below min(5 + size/25, 25) GB, so a disk that has filled once stays
+# over 80% from then on. The alert is at half that free space: growth is not
+# keeping up. The size is data.postgres.storage_gb, not a disk grown since:
+# see the alert table in infra/README.md.
+resource "google_monitoring_alert_policy" "database_disk" {
+  count                 = local.managed_postgres && local.config.monitoring.database_disk_alert ? 1 : 0
+  display_name          = "hot-${local.config.name}-database-disk"
+  combiner              = "OR"
+  severity              = "WARNING"
+  notification_channels = [for channel in google_monitoring_notification_channel.email : channel.id]
+  documentation {
+    content   = "PostgreSQL's disk stayed fuller than Cloud SQL's automatic growth should leave it for 15 minutes: free space is under half the level at which Cloud SQL adds storage, so growth is not keeping up or has stopped. Check the instance's storage and recent operations, and table bloat and retention. To add storage now, run `gcloud sql instances patch INSTANCE --storage-size=SIZE`. The threshold is worked out from data.postgres.storage_gb (or the size's default): once the disk is several times that size, normal use crosses it, so set storage_gb to the disk's current size, which changes no disk."
+    mime_type = "text/markdown"
+  }
+  conditions {
+    display_name = "Database disk free space under half of Cloud SQL's growth threshold"
+    condition_threshold {
+      filter          = "resource.type = \"cloudsql_database\" AND resource.labels.database_id = \"${local.config.project}:${google_sql_database_instance.postgres[0].name}\" AND metric.type = \"cloudsql.googleapis.com/database/disk/utilization\""
+      comparison      = "COMPARISON_GT"
+      threshold_value = 1 - min(floor(5 + module.contract.managed_postgres.storage_gb / 25), 25) / (2 * module.contract.managed_postgres.storage_gb)
+      duration        = "900s"
+      aggregations {
+        alignment_period   = "300s"
+        per_series_aligner = "ALIGN_MEAN"
+      }
+    }
+  }
+}
+
+# Agent command messages left unacknowledged on the Pub/Sub subscription. The
+# agent acknowledges a command as it takes it, one at a time between its other
+# steps, so one also waits behind a long deploy or command (infra/agent).
+resource "google_monitoring_alert_policy" "pubsub_message_age" {
+  count                 = local.config.monitoring.pubsub_message_age_alert ? 1 : 0
+  display_name          = "hot-${local.config.name}-command-queue-age"
+  combiner              = "OR"
+  severity              = "WARNING"
+  notification_channels = [for channel in google_monitoring_notification_channel.email : channel.id]
+  documentation {
+    content   = "A command on the ${google_pubsub_subscription.commands.name} Pub/Sub subscription stayed unacknowledged for over 5 minutes. Check that the host agent is running and can pull from Pub/Sub. A host takes commands one at a time between its other work, so a command sent during a long deploy or an earlier long command, such as a backup, also waits until that ends."
+    mime_type = "text/markdown"
+  }
+  conditions {
+    display_name = "Oldest unacknowledged command message over 5 minutes"
+    condition_threshold {
+      filter          = "resource.type = \"pubsub_subscription\" AND resource.labels.subscription_id = \"${google_pubsub_subscription.commands.name}\" AND metric.type = \"pubsub.googleapis.com/subscription/oldest_unacked_message_age\""
+      comparison      = "COMPARISON_GT"
+      threshold_value = 300
+      duration        = "300s"
+      aggregations {
+        alignment_period   = "60s"
+        per_series_aligner = "ALIGN_MAX"
+      }
+    }
+  }
+}
+
+# CPU utilization on any host sustained over 85%.
+resource "google_monitoring_alert_policy" "host_cpu" {
+  count                 = local.config.monitoring.host_cpu_alert ? 1 : 0
+  display_name          = "hot-${local.config.name}-host-cpu"
+  combiner              = "OR"
+  severity              = "WARNING"
+  notification_channels = local.channels
+  documentation {
+    content   = "A host's CPU utilization stayed over 85% for 15 minutes. Check active load and diagnostics, or raise the role's scaling maximum or size."
+    mime_type = "text/markdown"
+  }
+  conditions {
+    display_name = "Host CPU utilization over 85%"
+    condition_threshold {
+      filter          = "resource.type = \"gce_instance\" AND metric.type = \"compute.googleapis.com/instance/cpu/utilization\" AND metadata.user_labels.\"hot-installation\" = \"${local.config.name}\""
+      comparison      = "COMPARISON_GT"
+      threshold_value = 0.85
+      duration        = "900s"
+      aggregations {
+        alignment_period   = "300s"
+        per_series_aligner = "ALIGN_MEAN"
+      }
+    }
+  }
+  alert_strategy {
+    auto_close = "1800s"
+  }
+}

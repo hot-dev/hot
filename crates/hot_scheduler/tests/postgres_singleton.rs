@@ -49,8 +49,11 @@ async fn start_scheduler_with(
 }
 
 async fn lock_holder(admin: &PgPool) -> Option<i32> {
+    // pg_locks is cluster-wide; scope to this test's database so parallel
+    // integration tests running a scheduler in their own database don't match.
     sqlx::query_scalar(
         "SELECT pid FROM pg_locks WHERE locktype = 'advisory' AND granted AND objsubid = 1 \
+         AND database = (SELECT oid FROM pg_database WHERE datname = current_database()) \
          AND classid = (($1 >> 32) & 4294967295)::oid AND objid = ($1 & 4294967295)::oid",
     )
     .bind(SCHEDULER_ADVISORY_LOCK_ID)

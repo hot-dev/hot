@@ -20,14 +20,16 @@
 
 use crate::val::ValIndexMap;
 use ahash::{AHashMap, AHashSet};
+use indexmap::IndexMap;
 
 use super::constraint_specs::is_constructor_only;
 use super::core_registry::CoreVariableRegistry;
+use super::local_names;
 use super::refinements::error_location;
 use crate::lang::ast::{
-    AstNode, BuiltinType, DeepPath, Flow, FlowType, FnCall, FnDef, LiteralType, NamespaceAliases,
-    NsRef, Program, Ref, Refinement, TemplatePart, TypeDef, TypeExpr, Value, Var, VarRef,
-    WHERE_TYPE_PREFIX, is_where_predicate,
+    AstNode, BuiltinType, DeepPath, Flow, FlowType, FnCall, FnDef, LiteralType, MatchArm,
+    NamespaceAliases, NsRef, Program, Ref, Refinement, Source, TemplatePart, TypeDef, TypeExpr,
+    Value, Var, VarRef, WHERE_TYPE_PREFIX, is_inline_refinement_type, is_where_predicate,
 };
 use crate::lang::errors::{CompilerError, ErrorLocation};
 use crate::lang::hot::libmap::is_pure_native;
@@ -101,6 +103,15 @@ fn walk<'v>(value: &'v Value, visit: &mut dyn FnMut(&'v Value)) {
                 walk(&def.body, visit);
             }
         }
+        Value::TypeDef(def) => {
+            for ctor in def.constructor_functions.iter().flatten() {
+                walk(&ctor.body, visit);
+            }
+            for arrow in def.implementations.iter().flatten() {
+                walk(&arrow.implementation, visit);
+            }
+        }
+        Value::TypeImplementation(arrow) => walk(&arrow.implementation, visit),
         Value::MultipleValues(values) => {
             for value in values {
                 walk(value, visit);
@@ -117,10 +128,10 @@ fn walk<'v>(value: &'v Value, visit: &mut dyn FnMut(&'v Value)) {
         Value::Match(m) => {
             walk(&m.value, visit);
             for arm in &m.arms {
-                walk(&arm.body, visit);
+                walk_match_arm(arm, visit);
             }
         }
-        Value::MatchArm(arm) => walk(&arm.body, visit),
+        Value::MatchArm(arm) => walk_match_arm(arm, visit),
         Value::MapWithSpread {
             base_entries,
             spread_entries,
@@ -137,11 +148,28 @@ fn walk<'v>(value: &'v Value, visit: &mut dyn FnMut(&'v Value)) {
     }
 }
 
+fn walk_match_arm<'v>(arm: &'v MatchArm, visit: &mut dyn FnMut(&'v Value)) {
+    if let Some(literal) = &arm.value_literal {
+        walk(literal, visit);
+    }
+    for alt in &arm.alternatives {
+        if let Some(literal) = &alt.value_literal {
+            walk(literal, visit);
+        }
+    }
+    walk(&arm.body, visit);
+}
+
 fn walk_val<'v>(val: &'v Val, visit: &mut dyn FnMut(&'v Value)) {
     match val {
         Val::Box(boxed) => {
             if let Some(node) = boxed.as_any().downcast_ref::<AstNode>() {
                 walk(&node.0, visit);
+            } else if let Some(call) = boxed.as_any().downcast_ref::<FnCall>() {
+                walk(&call.function, visit);
+                for arg in &call.args {
+                    walk(&arg.value, visit);
+                }
             }
         }
         Val::Vec(items) => {
@@ -163,6 +191,39 @@ fn literal(value: &Value) -> Option<&Val> {
     match value {
         Value::Val(val, _) => scalar_literal(val),
         _ => None,
+    }
+}
+
+/// Whether an annotation that names only built-in types (`Str`,
+/// `Int | Null`) rules out a literal of another kind. A whole Dec is an Int
+/// and an Int a Dec, as a parameter converts them. Other types are left to
+/// `literal_problem`.
+fn literal_kind_rules_out(ty: &TypeExpr, literal: &Val) -> bool {
+    let fits = |name: &str| match name.rsplit('/').next().unwrap_or(name) {
+        "Int" => {
+            matches!(literal, Val::Int(_)) || matches!(literal, Val::Dec(d) if d.floor() == *d)
+        }
+        "Dec" => matches!(literal, Val::Int(_) | Val::Dec(_)),
+        "Str" => matches!(literal, Val::Str(_)),
+        "Bool" => matches!(literal, Val::Bool(_)),
+        "Null" => matches!(literal, Val::Null),
+        _ => false,
+    };
+    let builtin = |name: &str| {
+        matches!(
+            name.rsplit('/').next().unwrap_or(name),
+            "Int" | "Dec" | "Str" | "Bool" | "Null" | "Vec" | "Map" | "Bytes"
+        )
+    };
+    match ty {
+        TypeExpr::Simple(name) | TypeExpr::Named(name) => builtin(name) && !fits(name),
+        TypeExpr::Builtin(b) => !fits(&b.to_string()),
+        TypeExpr::Generic(name, _) => matches!(name.as_str(), "Vec" | "Map"),
+        TypeExpr::Optional(inner) => {
+            !matches!(literal, Val::Null) && literal_kind_rules_out(inner, literal)
+        }
+        TypeExpr::Union(members) => members.iter().all(|m| literal_kind_rules_out(m, literal)),
+        TypeExpr::Literal(_) | TypeExpr::Any => false,
     }
 }
 
@@ -367,6 +428,24 @@ fn union_members(type_def: &TypeDef) -> Option<Vec<Val>> {
     }
 }
 
+/// The members of a union, nested unions flattened.
+fn flatten_union<'t>(members: &'t [TypeExpr], out: &mut Vec<&'t TypeExpr>) {
+    for member in members {
+        match member {
+            TypeExpr::Union(inner) => flatten_union(inner, out),
+            other => out.push(other),
+        }
+    }
+}
+
+/// Whether two number literals are equal across Int and Dec (`1`, `1.0`).
+fn numbers_equal(a: &Val, b: &Val) -> bool {
+    match (a, b) {
+        (Val::Int(n), Val::Dec(d)) | (Val::Dec(d), Val::Int(n)) => fastnum::D256::from(*n) == *d,
+        _ => false,
+    }
+}
+
 fn val_text(val: &Val) -> String {
     match val {
         Val::Str(s) => format!("\"{s}\""),
@@ -374,9 +453,78 @@ fn val_text(val: &Val) -> String {
     }
 }
 
+/// The variables of the function bodies around a point, innermost last. A
+/// block that is in no function binds names of its namespace, which a
+/// predicate may read, so nothing is in scope there.
+#[derive(Default)]
+struct BodyScope {
+    names: Vec<String>,
+    /// How many function, lambda and constructor bodies are around the point.
+    depth: usize,
+}
+
+impl BodyScope {
+    fn bind(&mut self, name: &str) {
+        if self.depth > 0 {
+            self.names.push(name.to_string());
+        }
+    }
+
+    /// Enter a function body. The result is what `leave_body` takes.
+    fn enter_body(&mut self) -> usize {
+        self.depth += 1;
+        self.names.len()
+    }
+
+    fn leave_body(&mut self, mark: usize) {
+        self.depth -= 1;
+        self.names.truncate(mark);
+    }
+}
+
+/// A statement of a block.
+enum Statement<'v> {
+    /// `name value`
+    Binding(&'v VarRef, &'v Value),
+    Other(&'v Value),
+}
+
+/// The statement at `expressions[i]` and the index of the next one. A
+/// binding is a reference followed by its value, or the two in one
+/// `MultipleValues`.
+fn statement_at(expressions: &[Value], i: usize) -> (Statement<'_>, usize) {
+    match &expressions[i] {
+        Value::Ref(Ref::Var(target)) if i + 1 < expressions.len() => {
+            (Statement::Binding(target, &expressions[i + 1]), i + 2)
+        }
+        Value::MultipleValues(values) => match local_binding(values) {
+            Some((target, bound)) => (Statement::Binding(target, bound), i + 1),
+            None => (Statement::Other(&expressions[i]), i + 1),
+        },
+        other => (Statement::Other(other), i + 1),
+    }
+}
+
+fn is_parallel(flow: &Flow) -> bool {
+    matches!(flow.flow_type, FlowType::Parallel | FlowType::ParallelShort)
+}
+
+/// Whether `value` is a Map literal, with or without a spread.
+fn is_map_literal(value: &Value) -> bool {
+    match value {
+        Value::MapWithSpread { .. } => true,
+        Value::Val(val, _) => map_literal(val).is_some(),
+        _ => false,
+    }
+}
+
+/// The functions a block declares, by name, in source order.
+type BlockFunctions<'a> = IndexMap<String, &'a [FnDef], ahash::RandomState>;
+
 /// The program's declarations, indexed for the checks.
 struct Index<'a> {
-    vars: AHashMap<(String, String), (&'a Var, &'a Value)>,
+    /// Declarations by namespace and name, in source order.
+    vars: IndexMap<(String, String), (&'a Var, &'a Value), ahash::RandomState>,
     aliases: AHashMap<String, &'a NamespaceAliases>,
     core: &'a CoreVariableRegistry,
     /// Every `where` clause, with a description of what it constrains.
@@ -388,64 +536,449 @@ struct Index<'a> {
     /// Custom constructors of each type by qualified name, from every
     /// declaration of it.
     constructors: AHashMap<String, Vec<&'a FnDef>>,
+    /// The function or constructor each argument-list precondition (by
+    /// qualified `$where-...` name) belongs to.
+    preconditions: AHashMap<String, &'a FnDef>,
+    /// Where each function and type declared in a body is declared.
+    local_sources: AHashMap<(String, String), &'a Source>,
     /// Members of each literal union by qualified name, accumulated across
     /// every declaration (an open union can be extended).
     literal_members: AHashMap<String, Vec<Val>>,
+    /// Enclosing body variables in scope where each `where` predicate (by
+    /// qualified `$where-...` name) was written.
+    refinement_enclosing: AHashMap<String, AHashSet<String>>,
+    /// Enclosing body variables in scope where each local function or type
+    /// `(ns, name)` was declared.
+    fn_enclosing: AHashMap<(String, String), AHashSet<String>>,
+    /// The variables the block around each such declaration has bound by
+    /// its end. One that isn't in `fn_enclosing` is bound after the
+    /// declaration, which reads it once it is bound; a call the declaration
+    /// makes by such a name was compiled before the variable was there.
+    fn_later: AHashMap<(String, String), AHashSet<String>>,
+    /// The functions each block at the top of a namespace declares, by the
+    /// namespace, the block's place among its declarations and the name as
+    /// written. Another block may declare the name again, and a call in a
+    /// block is to the block's own.
+    block_functions: IndexMap<(String, usize), BlockFunctions<'a>, ahash::RandomState>,
 }
 
 impl<'a> Index<'a> {
     fn new(program: &'a Program, core: &'a CoreVariableRegistry) -> Self {
         let mut index = Index {
-            vars: AHashMap::new(),
+            vars: IndexMap::default(),
             aliases: AHashMap::new(),
             core,
             refinements: Vec::new(),
             types: AHashMap::new(),
             constructors: AHashMap::new(),
+            preconditions: AHashMap::new(),
+            local_sources: AHashMap::new(),
             literal_members: AHashMap::new(),
+            refinement_enclosing: AHashMap::new(),
+            fn_enclosing: AHashMap::new(),
+            fn_later: AHashMap::new(),
+            block_functions: IndexMap::default(),
         };
         for (ns_path, namespace) in &program.namespaces {
             let ns = ns_path.to_string();
             index.aliases.insert(ns.clone(), &namespace.aliases);
-            for (var, value) in &namespace.scope.vars {
-                let name = var.sym.name().to_string();
-                match value {
-                    Value::TypeDef(type_def) => {
-                        let qualified = format!("{ns}/{name}");
-                        if let Some(members) = union_members(type_def) {
-                            let known = index.literal_members.entry(qualified.clone()).or_default();
-                            for member in members {
-                                if !known.contains(&member) {
-                                    known.push(member);
-                                }
-                            }
-                        }
+            for (place, (var, value)) in namespace.scope.vars.iter().enumerate() {
+                index.declare(&ns, var, value);
+                // Functions and types declared in function bodies, under
+                // the names the compiler gave them.
+                local_names::for_each_local_declaration(value, &mut |target, bound| {
+                    index.declare(&ns, &target.var, bound);
+                    let name = target.var.sym.name();
+                    if let Value::Fn(defs) = bound
+                        && !local_names::is_local_name(name)
+                    {
                         index
-                            .constructors
-                            .entry(qualified.clone())
+                            .block_functions
+                            .entry((ns.clone(), place))
                             .or_default()
-                            .extend(type_def.constructor_functions.iter().flatten());
-                        if !(is_constructor_only(type_def) && index.types.contains_key(&qualified))
-                        {
-                            index.types.insert(qualified, type_def);
-                        }
-                        if let Some(refinement) = &type_def.refinement {
-                            index.refinements.push(refinement);
-                        }
+                            .insert(name.to_string(), defs.as_slice());
                     }
-                    Value::Fn(defs) => {
-                        for def in defs {
-                            if let Some(refinement) = &def.precondition {
-                                index.refinements.push(refinement);
-                            }
-                        }
+                    if let Some(src) = target.src.as_ref().or(target.var.src.as_ref()) {
+                        let name = target.var.sym.name().to_string();
+                        index.local_sources.insert((ns.clone(), name), src);
                     }
-                    _ => {}
+                });
+            }
+        }
+        for (ns_path, namespace) in &program.namespaces {
+            let ns = ns_path.to_string();
+            for (var, value) in &namespace.scope.vars {
+                let name = var.sym.name();
+                if is_where_predicate(name) || is_inline_refinement_type(name) {
+                    continue;
                 }
-                index.vars.insert((ns.clone(), name), (var, value));
+                index.collect_enclosing(&ns, value, &mut BodyScope::default());
             }
         }
         index
+    }
+
+    /// Record the declaration of `var` as `value` in namespace `ns`.
+    fn declare(&mut self, ns: &str, var: &'a Var, value: &'a Value) {
+        let name = var.sym.name().to_string();
+        match value {
+            Value::TypeDef(type_def) => {
+                let qualified = format!("{ns}/{name}");
+                if let Some(members) = union_members(type_def) {
+                    let known = self.literal_members.entry(qualified.clone()).or_default();
+                    for member in members {
+                        if !known.contains(&member) {
+                            known.push(member);
+                        }
+                    }
+                }
+                self.constructors
+                    .entry(qualified.clone())
+                    .or_default()
+                    .extend(type_def.constructor_functions.iter().flatten());
+                if !(is_constructor_only(type_def) && self.types.contains_key(&qualified)) {
+                    self.types.insert(qualified, type_def);
+                }
+                if let Some(refinement) = &type_def.refinement {
+                    self.refinements.push(refinement);
+                }
+                for ctor in type_def.constructor_functions.iter().flatten() {
+                    self.declare_precondition(ctor);
+                }
+            }
+            Value::Fn(defs) => {
+                for def in defs {
+                    self.declare_precondition(def);
+                }
+            }
+            _ => {}
+        }
+        self.vars.insert((ns.to_string(), name), (var, value));
+    }
+
+    fn declare_precondition(&mut self, def: &'a FnDef) {
+        if let Some(refinement) = &def.precondition {
+            self.refinements.push(refinement);
+            self.preconditions.insert(refinement.predicate.clone(), def);
+        }
+    }
+
+    fn record_refinement_enclosing(&mut self, refinement: &Option<Refinement>, scope: &BodyScope) {
+        if scope.names.is_empty() {
+            return;
+        }
+        if let Some(r) = refinement {
+            self.refinement_enclosing
+                .entry(r.predicate.clone())
+                .or_default()
+                .extend(scope.names.iter().cloned());
+        }
+    }
+
+    fn record_annotation_enclosing(
+        &mut self,
+        ns: &str,
+        annotation: Option<&str>,
+        scope: &BodyScope,
+    ) {
+        if scope.names.is_empty() {
+            return;
+        }
+        let Some(annotation) = annotation else {
+            return;
+        };
+        let mut rest = annotation;
+        while let Some(start) = rest.find(WHERE_TYPE_PREFIX) {
+            let after_prefix = start + WHERE_TYPE_PREFIX.len();
+            let end = rest[after_prefix..]
+                .find(|c: char| !(c.is_ascii_alphanumeric() || c == '-'))
+                .map_or(rest.len(), |i| after_prefix + i);
+            let where_type = &rest[start..end];
+            if let Some(predicate) = self
+                .types
+                .get(&format!("{ns}/{where_type}"))
+                .and_then(|t| t.refinement.as_ref())
+                .map(|r| r.predicate.clone())
+            {
+                self.refinement_enclosing
+                    .entry(predicate)
+                    .or_default()
+                    .extend(scope.names.iter().cloned());
+            }
+            rest = &rest[end..];
+        }
+    }
+
+    /// Record, for each `where` predicate and each function or type declared
+    /// in a body inside `value`, the body variables in scope there.
+    fn collect_enclosing(&mut self, ns: &str, value: &'a Value, scope: &mut BodyScope) {
+        match value {
+            Value::Fn(defs) => {
+                for def in defs {
+                    self.collect_fn_def_enclosing(ns, def, scope);
+                }
+            }
+            Value::Lambda(lambda) => {
+                let mark = scope.enter_body();
+                for arg in &lambda.args.args {
+                    scope.bind(arg.var.sym.name());
+                }
+                for arg in &lambda.args.args {
+                    self.record_annotation_enclosing(ns, arg.type_annotation.as_deref(), scope);
+                }
+                self.record_annotation_enclosing(ns, lambda.return_type.as_deref(), scope);
+                self.collect_enclosing(ns, &lambda.body, scope);
+                scope.leave_body(mark);
+            }
+            Value::TypeDef(type_def) => {
+                self.record_refinement_enclosing(&type_def.refinement, scope);
+                if let Some(alias) = &type_def.type_alias {
+                    let text = alias.to_string();
+                    self.record_annotation_enclosing(ns, Some(&text), scope);
+                }
+                for field in type_def.fields.iter().flatten() {
+                    self.record_annotation_enclosing(ns, Some(&field.type_annotation), scope);
+                }
+                for variant in type_def.variants.iter().flatten() {
+                    self.record_annotation_enclosing(ns, variant.type_ref.as_deref(), scope);
+                }
+                for ctor in type_def.constructor_functions.iter().flatten() {
+                    self.collect_fn_def_enclosing(ns, ctor, scope);
+                }
+                for arrow in type_def.implementations.iter().flatten() {
+                    self.record_annotation_enclosing(ns, Some(&arrow.source_type), scope);
+                    self.record_annotation_enclosing(ns, Some(&arrow.target_type), scope);
+                    self.collect_enclosing(ns, &arrow.implementation, scope);
+                }
+            }
+            Value::TypeImplementation(arrow) => {
+                self.record_annotation_enclosing(ns, Some(&arrow.source_type), scope);
+                self.record_annotation_enclosing(ns, Some(&arrow.target_type), scope);
+                self.collect_enclosing(ns, &arrow.implementation, scope);
+            }
+            // A block's variables last to the end of the body around it.
+            Value::Flow(flow) => self.collect_flow_enclosing(ns, flow, scope),
+            // A branch's variables end with it.
+            Value::CondDefault(flow) => {
+                let mark = scope.names.len();
+                self.collect_flow_enclosing(ns, flow, scope);
+                scope.names.truncate(mark);
+            }
+            Value::Cond(_, cond, flow) => {
+                self.collect_enclosing(ns, cond, scope);
+                let mark = scope.names.len();
+                self.collect_flow_enclosing(ns, flow, scope);
+                scope.names.truncate(mark);
+            }
+            Value::Match(m) => {
+                self.collect_enclosing(ns, &m.value, scope);
+                for arm in &m.arms {
+                    self.collect_match_arm_enclosing(ns, arm, scope);
+                }
+            }
+            Value::MatchArm(arm) => self.collect_match_arm_enclosing(ns, arm, scope),
+            Value::MultipleValues(values) => {
+                if let Some((target, bound)) = local_binding(values) {
+                    let mut declared = Vec::new();
+                    self.collect_binding_enclosing(ns, target, bound, scope, &mut declared);
+                } else {
+                    for v in values {
+                        self.collect_enclosing(ns, v, scope);
+                    }
+                }
+            }
+            Value::FnCall(call) => self.collect_call_enclosing(ns, call, scope),
+            Value::TemplateLiteral(template) => {
+                for part in &template.parts {
+                    if let TemplatePart::Expression(expr) = part {
+                        self.collect_enclosing(ns, expr, scope);
+                    }
+                }
+            }
+            Value::Raw(inner) | Value::Do(inner) | Value::Spread(inner) => {
+                self.collect_enclosing(ns, inner, scope);
+            }
+            Value::MapWithSpread {
+                base_entries,
+                spread_entries,
+            } => {
+                for value in base_entries.values() {
+                    self.collect_val_enclosing(ns, value, scope);
+                }
+                for (_, value) in spread_entries {
+                    self.collect_enclosing(ns, value, scope);
+                }
+            }
+            Value::Val(val, annotation) => {
+                self.record_annotation_enclosing(ns, annotation.as_deref(), scope);
+                self.collect_val_enclosing(ns, val, scope);
+            }
+            Value::Ref(_)
+            | Value::Unbound(_)
+            | Value::VariadicExpansion(_)
+            | Value::Placeholder(_) => {}
+        }
+    }
+
+    /// A function or constructor signature and its body. A parameter's
+    /// predicate sees its own value alone (`check_captured_parameters`
+    /// reports another parameter in it). The return type's predicate is
+    /// written where the parameters are in scope, so a parameter named bare
+    /// in it is a read of the body's variable. The precondition is recorded
+    /// with the variables of the bodies around the function:
+    /// `check_predicates` adds the parameters, which a precondition reaches
+    /// through `%` alone.
+    fn collect_fn_def_enclosing(&mut self, ns: &str, def: &'a FnDef, scope: &mut BodyScope) {
+        for arg in &def.args.args {
+            self.record_annotation_enclosing(ns, arg.type_annotation.as_deref(), scope);
+        }
+        self.record_refinement_enclosing(&def.precondition, scope);
+        let mark = scope.enter_body();
+        for arg in &def.args.args {
+            scope.bind(arg.var.sym.name());
+        }
+        self.record_annotation_enclosing(ns, def.return_type.as_deref(), scope);
+        self.collect_enclosing(ns, &def.body, scope);
+        scope.leave_body(mark);
+    }
+
+    fn collect_call_enclosing(&mut self, ns: &str, call: &'a FnCall, scope: &mut BodyScope) {
+        self.collect_enclosing(ns, &call.function, scope);
+        for arg in &call.args {
+            // A block passed as an argument is a branch: it may run where
+            // it is forced.
+            let mark = scope.names.len();
+            self.collect_enclosing(ns, &arg.value, scope);
+            if matches!(arg.value, Value::Flow(_)) {
+                scope.names.truncate(mark);
+            }
+        }
+    }
+
+    fn collect_val_enclosing(&mut self, ns: &str, val: &'a Val, scope: &mut BodyScope) {
+        match val {
+            Val::Box(boxed) => {
+                if let Some(node) = boxed.as_any().downcast_ref::<AstNode>() {
+                    self.collect_enclosing(ns, &node.0, scope);
+                } else if let Some(call) = boxed.as_any().downcast_ref::<FnCall>() {
+                    self.collect_call_enclosing(ns, call, scope);
+                }
+            }
+            Val::Vec(items) => {
+                for item in items.iter() {
+                    self.collect_val_enclosing(ns, item, scope);
+                }
+            }
+            Val::Map(entries) => {
+                for value in entries.values() {
+                    self.collect_val_enclosing(ns, value, scope);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn collect_match_arm_enclosing(&mut self, ns: &str, arm: &'a MatchArm, scope: &mut BodyScope) {
+        if let Some(literal) = &arm.value_literal {
+            self.collect_enclosing(ns, literal, scope);
+        }
+        for alt in &arm.alternatives {
+            if let Some(literal) = &alt.value_literal {
+                self.collect_enclosing(ns, literal, scope);
+            }
+        }
+        let mark = scope.names.len();
+        if let Some(binding) = &arm.binding {
+            scope.bind(binding);
+        }
+        self.collect_enclosing(ns, &arm.body, scope);
+        scope.names.truncate(mark);
+    }
+
+    /// A block. What it binds stays in scope after it, as the caller ends
+    /// the branch or body the block is in.
+    fn collect_flow_enclosing(&mut self, ns: &str, flow: &'a Flow, scope: &mut BodyScope) {
+        if flow.flow_type == FlowType::Pipe {
+            for expr in &flow.expressions {
+                self.collect_enclosing(ns, expr, scope);
+            }
+            return;
+        }
+        let is_parallel = is_parallel(flow);
+        let mark = scope.names.len();
+        if is_parallel {
+            // The bindings of a `parallel` block read each other in any
+            // order.
+            let mut i = 0;
+            while i < flow.expressions.len() {
+                let (statement, next) = statement_at(&flow.expressions, i);
+                if let Statement::Binding(target, _) = statement {
+                    scope.bind(target.var.sym.name());
+                }
+                i = next;
+            }
+        }
+        let mut declared = Vec::new();
+        let mut i = 0;
+        while i < flow.expressions.len() {
+            let (statement, next) = statement_at(&flow.expressions, i);
+            i = next;
+            match statement {
+                Statement::Binding(target, bound) => {
+                    let arm_mark = scope.names.len();
+                    self.collect_binding_enclosing(ns, target, bound, scope, &mut declared);
+                    if is_parallel {
+                        // Each binding's value is a body of its own.
+                        scope.names.truncate(arm_mark);
+                    }
+                }
+                Statement::Other(expr) => self.collect_enclosing(ns, expr, scope),
+            }
+        }
+        if !is_parallel && !declared.is_empty() && scope.names.len() > mark {
+            for name in declared {
+                self.fn_later
+                    .entry((ns.to_string(), name))
+                    .or_default()
+                    .extend(scope.names[mark..].iter().cloned());
+            }
+        }
+    }
+
+    fn collect_binding_enclosing(
+        &mut self,
+        ns: &str,
+        target: &'a VarRef,
+        bound: &'a Value,
+        scope: &mut BodyScope,
+        declared: &mut Vec<String>,
+    ) {
+        self.record_annotation_enclosing(ns, target.var.type_annotation.as_deref(), scope);
+        let name = target.var.sym.name();
+        if target.var.deep_path.is_none()
+            && target.var.deep_set.is_none()
+            && matches!(bound, Value::Fn(_) | Value::TypeDef(_))
+        {
+            if !scope.names.is_empty() {
+                self.fn_enclosing
+                    .entry((ns.to_string(), name.to_string()))
+                    .or_default()
+                    .extend(scope.names.iter().cloned());
+            }
+            declared.push(name.to_string());
+            self.collect_enclosing(ns, bound, scope);
+            return;
+        }
+        // A lambda may call itself by the name being bound. Any other
+        // value, and a deep set (`config.limit 1`), is read before the name
+        // is the body's.
+        if matches!(bound, Value::Lambda(_)) {
+            scope.bind(name);
+            self.collect_enclosing(ns, bound, scope);
+        } else {
+            self.collect_enclosing(ns, bound, scope);
+            scope.bind(name);
+        }
     }
 
     /// The namespace and name a call's function refers to, through var
@@ -556,13 +1089,28 @@ impl<'a> Index<'a> {
             let Some((callee_ns, callee)) = self.resolve(ns, &call.function) else {
                 continue;
             };
-            if !visited.insert((callee_ns.clone(), callee.clone())) {
-                continue;
-            }
             if let Some(defs) = self.function_defs(&callee_ns, &callee) {
+                if !visited.insert((callee_ns.clone(), callee.clone())) {
+                    continue;
+                }
                 chain.push(format!("{callee_ns}/{callee}"));
                 for def in defs {
                     if let Some(native) = self.find_impure(&callee_ns, &def.body, visited, chain) {
+                        return Some(native);
+                    }
+                }
+                chain.pop();
+            } else if let Some(ctors) = self.constructors.get(&format!("{callee_ns}/{callee}")) {
+                let form = self.constructor_call(&callee_ns, &callee, call);
+                if !visited.insert((callee_ns.clone(), form.key(&callee))) {
+                    continue;
+                }
+                chain.push(format!("{callee_ns}/{callee}"));
+                for ctor in ctors {
+                    if !form.runs(ctor) {
+                        continue;
+                    }
+                    if let Some(native) = self.find_impure(&callee_ns, &ctor.body, visited, chain) {
                         return Some(native);
                     }
                 }
@@ -572,7 +1120,143 @@ impl<'a> Index<'a> {
         None
     }
 
-    /// `impure-constraint` and `constraint-not-bool`.
+    /// Which of its own constructors a call of the type `name` runs.
+    ///
+    /// A call that passes the type's fields, as named arguments or one Map
+    /// literal, to a type with a default constructor for them (a record, or
+    /// a type declared by its constructors alone) runs none of the type's
+    /// own, unless one takes a Map.
+    fn constructor_call(&self, ns: &str, name: &str, call: &FnCall) -> ConstructorCall {
+        let fields = call.args.iter().any(|arg| arg.name.is_some())
+            || matches!(call.args.as_slice(), [arg] if !arg.spread && is_map_literal(&arg.value));
+        let default_takes_fields = || {
+            self.types.get(&format!("{ns}/{name}")).is_some_and(|t| {
+                t.fields.is_some() || (t.type_alias.is_none() && t.variants.is_none())
+            })
+        };
+        if fields && default_takes_fields() {
+            ConstructorCall::Fields
+        } else if call.args.iter().any(|arg| arg.spread) {
+            ConstructorCall::Spread
+        } else {
+            ConstructorCall::Arity(call.args.len())
+        }
+    }
+
+    /// A variable of an enclosing body that `value` reads through a function
+    /// or custom constructor declared in that body, with the callee's name as
+    /// written.
+    ///
+    /// A predicate is checked wherever a value of its type is made, long
+    /// after the body it is written in may have returned, so nothing of
+    /// that body is there to read.
+    fn find_body_read(
+        &self,
+        ns: &str,
+        value: &Value,
+        visited: &mut AHashSet<String>,
+    ) -> Option<(String, BodyRead)> {
+        // The declarations `value` names, each with the call that names it
+        // when it is called.
+        let mut reached: Vec<(&str, Option<&FnCall>)> = Vec::new();
+        let declared_in_body = |name: &str| {
+            local_names::is_local_name(name)
+                || (!(self.fn_enclosing.is_empty() && self.fn_later.is_empty()) && {
+                    let key = (ns.to_string(), name.to_string());
+                    self.fn_enclosing.contains_key(&key) || self.fn_later.contains_key(&key)
+                })
+        };
+        // `walk` visits a call, then the function it calls.
+        let mut callee: Option<&VarRef> = None;
+        walk(value, &mut |v| match v {
+            Value::FnCall(call) => {
+                if let Value::Ref(Ref::Var(function)) = call.function.as_ref()
+                    && declared_in_body(function.var.sym.name())
+                {
+                    reached.push((function.var.sym.name(), Some(call)));
+                    callee = Some(function);
+                }
+            }
+            Value::Ref(Ref::Var(var_ref)) => {
+                let called = callee.take().is_some_and(|c| std::ptr::eq(c, var_ref));
+                if !called && declared_in_body(var_ref.var.sym.name()) {
+                    reached.push((var_ref.var.sym.name(), None));
+                }
+            }
+            _ => {}
+        });
+        for (name, call) in reached {
+            let fn_defs = self.function_defs(ns, name);
+            let ctor_defs = self.constructors.get(&format!("{ns}/{name}"));
+            if fn_defs.is_none() && ctor_defs.is_none() {
+                continue;
+            }
+            // A call of a type runs the constructors its arguments choose.
+            // A type named any other way may run any of them.
+            let form = call
+                .filter(|_| fn_defs.is_none())
+                .map(|call| self.constructor_call(ns, name, call));
+            let visit_key = match &form {
+                Some(form) => form.key(name),
+                None => name.to_string(),
+            };
+            if !visited.insert(visit_key) {
+                continue;
+            }
+            let enclosing = self.declaration_enclosing(ns, name);
+            let ctor_defs = ctor_defs
+                .into_iter()
+                .flatten()
+                .copied()
+                .filter(|ctor| form.as_ref().is_none_or(|form| form.runs(ctor)));
+            for def in fn_defs.into_iter().flatten().chain(ctor_defs) {
+                if let Some((enclosing, functions)) = &enclosing {
+                    let mut bound: Vec<String> = def
+                        .args
+                        .args
+                        .iter()
+                        .map(|a| a.var.sym.name().to_string())
+                        .collect();
+                    if let Some(read) = first_free_read(&def.body, &mut bound, enclosing, functions)
+                    {
+                        return Some((local_names::written_name(name).to_string(), read));
+                    }
+                }
+                if let Some(found) = self.find_body_read(ns, &def.body, visited) {
+                    return Some(found);
+                }
+            }
+        }
+        None
+    }
+
+    /// The body variables a function or type declared in a body can read,
+    /// and those of them that are a function outside the body when the
+    /// declaration calls them: a variable its block binds after the
+    /// declaration wasn't there when the call was compiled, so the call is
+    /// to the function the name had then.
+    fn declaration_enclosing(
+        &self,
+        ns: &str,
+        name: &str,
+    ) -> Option<(AHashSet<String>, AHashSet<String>)> {
+        let key = (ns.to_string(), name.to_string());
+        let declared = self.fn_enclosing.get(&key);
+        let later = self.fn_later.get(&key);
+        if declared.is_none() && later.is_none() {
+            return None;
+        }
+        let mut enclosing = declared.cloned().unwrap_or_default();
+        let mut functions = AHashSet::new();
+        for variable in later.into_iter().flatten() {
+            if enclosing.insert(variable.clone()) && self.names_function(ns, variable) {
+                functions.insert(variable.clone());
+            }
+        }
+        Some((enclosing, functions))
+    }
+
+    /// `impure-constraint`, `invalid-constraint` and `constraint-not-bool`.
     fn check_predicates(&self, out: &mut ConstraintDiagnostics) {
         for refinement in &self.refinements {
             let Some((ns, defs)) = self.predicate_defs(refinement) else {
@@ -608,6 +1292,66 @@ impl<'a> Index<'a> {
                     break;
                 }
             }
+            let no_names = AHashSet::new();
+            let around = self
+                .refinement_enclosing
+                .get(&refinement.predicate)
+                .unwrap_or(&no_names);
+            // A precondition reaches its parameters through `%` alone. A
+            // parameter's name is otherwise what it is outside the function:
+            // called, the function of that name when there is one.
+            let mut parameters = AHashSet::new();
+            let mut functions = AHashSet::new();
+            if let Some(owner) = self.preconditions.get(&refinement.predicate) {
+                for parameter in &owner.args.args {
+                    let name = parameter.var.sym.name();
+                    if around.contains(name) {
+                        continue;
+                    }
+                    if self.names_function(ns, name) {
+                        functions.insert(name.to_string());
+                    }
+                    parameters.insert(name.to_string());
+                }
+            }
+            let with_parameters;
+            let enclosing = if parameters.is_empty() {
+                around
+            } else {
+                with_parameters = around | &parameters;
+                &with_parameters
+            };
+            let direct_read = defs.iter().find_map(|def| {
+                if enclosing.is_empty() {
+                    return None;
+                }
+                let mut bound: Vec<String> = def
+                    .args
+                    .args
+                    .iter()
+                    .map(|a| a.var.sym.name().to_string())
+                    .collect();
+                first_free_read(&def.body, &mut bound, enclosing, &functions)
+            });
+            if let Some(read) = direct_read {
+                let own_parameter = parameters.contains(&read.name);
+                out.errors
+                    .push(self.body_read_error(ns, refinement, &read, None, own_parameter));
+            } else {
+                let mut reached = AHashSet::new();
+                if let Some((function, read)) = defs
+                    .iter()
+                    .find_map(|def| self.find_body_read(ns, &def.body, &mut reached))
+                {
+                    out.errors.push(self.body_read_error(
+                        ns,
+                        refinement,
+                        &read,
+                        Some(&function),
+                        false,
+                    ));
+                }
+            }
             if let Some(def) = defs.first()
                 && let Some(types) = self.result_types(ns, &def.body, 0)
                 && !types.iter().any(|t| t == "Bool" || t == "Any")
@@ -624,6 +1368,75 @@ impl<'a> Index<'a> {
                     location,
                 ));
             }
+        }
+    }
+
+    /// `invalid-constraint` for a predicate that reads a body's variable: in
+    /// its own text, or through `function`, declared in that body.
+    /// `own_parameter` says the variable is a parameter of the signature the
+    /// predicate is the precondition of.
+    fn body_read_error(
+        &self,
+        ns: &str,
+        refinement: &Refinement,
+        read: &BodyRead,
+        function: Option<&str>,
+        own_parameter: bool,
+    ) -> CompilerError {
+        let variable = &read.name;
+        let source = &refinement.source;
+        // The name is called, and a function has it outside the body: the
+        // body's variable hides the function the predicate means.
+        let hides_function = read.called && self.names_function(ns, variable);
+        let message = match function {
+            Some(function) => format!(
+                "The `where` predicate `{source}` calls `{function}`, which reads `{variable}` of the body it is declared in. A predicate can't read a body's variables"
+            ),
+            None if own_parameter => format!(
+                "The precondition `{source}` reads the parameter `{variable}` by its name. A precondition reads a parameter through `%`"
+            ),
+            None => format!(
+                "The `where` predicate `{source}` reads `{variable}` of the body it is written in. A predicate can't read a body's variables"
+            ),
+        };
+        let help = match function {
+            _ if own_parameter => format!(
+                "write `%.{variable}`, or rename the parameter if `{variable}` is to be another value"
+            ),
+            Some(function) if hides_function => format!(
+                "`{variable}` is a variable of that body, which hides the function `{variable}`: rename the variable, or declare `{function}` at the top of the namespace"
+            ),
+            None if hides_function => format!(
+                "`{variable}` is a variable of the body here, which hides the function `{variable}`: rename the variable, or declare the constrained type at the top of the namespace"
+            ),
+            _ => "check the value in the body instead".to_string(),
+        };
+        diagnostic(
+            "invalid-constraint",
+            message,
+            Some(&help),
+            false,
+            refinement.src.as_ref().map(error_location),
+        )
+    }
+
+    /// Whether `name` is a function outside any body: a core one, or one
+    /// declared at the top of `ns` or imported there (`sha ::hot::hash/sha256`).
+    fn names_function(&self, ns: &str, name: &str) -> bool {
+        let (mut ns, mut name) = (ns.to_string(), name.to_string());
+        let mut seen = AHashSet::new();
+        while let Some(target) = self.import_target(&ns, &name) {
+            if !seen.insert(target.clone()) {
+                return false;
+            }
+            (ns, name) = target;
+        }
+        match self.vars.get(&(ns, name.clone())) {
+            Some((_, value)) => matches!(value, Value::Fn(_)),
+            None => self.core.get(&name).is_some_and(|info| {
+                info.variable_type
+                    == crate::lang::compiler::core_registry::CoreVariableType::Function
+            }),
         }
     }
 
@@ -872,103 +1685,112 @@ impl<'a> Index<'a> {
         })
     }
 
-    /// `unsupported-constraint`.
+    /// `unsupported-constraint`, and a parameter's predicate that names
+    /// another parameter: of each function, and of each type's constructors
+    /// where the type is first declared. In source order.
     fn check_signatures(&self, out: &mut ConstraintDiagnostics) {
+        let start = out.errors.len();
         for ((ns, name), (var, value)) in &self.vars {
-            let Value::Fn(defs) = value else {
-                continue;
-            };
             if is_where_predicate(name) {
                 continue;
             }
-            for def in defs {
-                self.check_captured_parameters(ns, name, def, out);
-                Self::check_local_constrained_types(name, &def.body, out);
-                for arg in def.args.args.iter().filter(|a| a.lazy) {
-                    if arg
-                        .type_annotation
-                        .as_deref()
-                        .is_some_and(|a| self.annotation_is_refined(ns, a))
-                    {
-                        out.errors.push(diagnostic(
-                            "unsupported-constraint",
-                            format!(
-                                "Parameter `{}` of `{}` is lazy, so its `where` constraint can't be checked when `{}` is called",
-                                arg.var.sym.name(),
-                                name,
-                                name
-                            ),
-                            Some("drop `lazy`, or check the value after forcing it"),
-                            false,
-                            arg.var.src.as_ref().or(var.src.as_ref()).map(error_location),
-                        ));
-                    }
+            let (functions, constructors): (&[FnDef], &[&FnDef]) = match value {
+                Value::Fn(defs) => (defs, &[]),
+                Value::TypeDef(_) => match self.constructors.get(&format!("{ns}/{name}")) {
+                    Some(constructors) => (&[], constructors),
+                    None => continue,
+                },
+                _ => continue,
+            };
+            if functions.is_empty() && constructors.is_empty() {
+                continue;
+            }
+            let src = var
+                .src
+                .as_ref()
+                .or_else(|| self.local_sources.get(&(ns.clone(), name.clone())).copied());
+            for def in functions.iter().chain(constructors.iter().copied()) {
+                self.check_fn_def_signature(ns, name, src, def, out);
+            }
+        }
+        // A function of a block whose name a later block declares again
+        // isn't the one `vars` holds.
+        for ((ns, _), functions) in &self.block_functions {
+            for (name, defs) in functions {
+                let held = self.function_defs(ns, name);
+                if held.is_some_and(|held| std::ptr::eq(held, *defs)) {
+                    continue;
                 }
-                if let Some(precondition) = &def.precondition
-                    && def.args.args.iter().any(|a| a.lazy)
-                {
-                    out.errors.push(diagnostic(
-                        "unsupported-constraint",
-                        format!(
-                            "`{name}` has lazy parameters, so its argument-list precondition can't be checked"
-                        ),
-                        Some("drop `lazy`, or check the arguments in the body"),
-                        false,
-                        precondition.src.as_ref().map(error_location),
-                    ));
+                for def in *defs {
+                    self.check_fn_def_signature(ns, name, None, def, out);
                 }
             }
         }
+        // The declarations of a body are indexed after the declarations
+        // around them, so each file's errors are put in the file's order.
+        let file = |e: &CompilerError| e.location().and_then(|l| l.file.clone());
+        for run in out.errors[start..].chunk_by_mut(|a, b| file(a) == file(b)) {
+            run.sort_by_key(|e| e.location().map(|l| (l.line, l.column)));
+        }
     }
 
-    /// `unsupported-constraint` for a type declared with `where` inside a
-    /// function body. Constraint specs are built from the namespace's own
-    /// declarations, so such a type's predicate was never checked: a value
-    /// that fails it passed, with no diagnostic.
-    fn check_local_constrained_types(
-        function: &str,
-        body: &Value,
+    fn check_fn_def_signature(
+        &self,
+        ns: &str,
+        name: &str,
+        fallback_src: Option<&Source>,
+        def: &FnDef,
         out: &mut ConstraintDiagnostics,
     ) {
-        let mut report = |target: &VarRef, type_def: &TypeDef| {
-            if type_def.refinement.is_none() {
-                return;
+        self.check_captured_parameters(ns, name, def, out);
+        for arg in def.args.args.iter().filter(|a| a.lazy) {
+            if arg
+                .type_annotation
+                .as_deref()
+                .is_some_and(|a| self.annotation_is_refined(ns, a))
+            {
+                out.errors.push(diagnostic(
+                    "unsupported-constraint",
+                    format!(
+                        "Parameter `{}` of `{}` is lazy, so its `where` constraint can't be checked when `{}` is called",
+                        arg.var.sym.name(),
+                        name,
+                        name
+                    ),
+                    Some("drop `lazy`, or check the value after forcing it"),
+                    false,
+                    arg.var
+                        .src
+                        .as_ref()
+                        .or_else(|| self.inline_refinement(ns, arg)?.src.as_ref())
+                        .or(fallback_src)
+                        .map(error_location),
+                ));
             }
+        }
+        if let Some(precondition) = &def.precondition
+            && def.args.args.iter().any(|a| a.lazy)
+        {
             out.errors.push(diagnostic(
                 "unsupported-constraint",
                 format!(
-                    "Type `{}` is declared inside `{}`, so its `where` constraint isn't checked",
-                    target.var.sym.name(),
-                    function
+                    "`{name}` has lazy parameters, so its argument-list precondition can't be checked"
                 ),
-                Some("declare the type at the top level of its namespace"),
+                Some("drop `lazy`, or check the arguments in the body"),
                 false,
-                target
-                    .var
-                    .src
-                    .as_ref()
-                    .or(target.src.as_ref())
-                    .map(error_location),
+                precondition.src.as_ref().map(error_location),
             ));
-        };
-        walk(body, &mut |value| match value {
-            // A body binds `Name type ...` as a reference directly before
-            // the declaration, or as a pair of its own.
-            Value::Flow(flow) => {
-                for pair in flow.expressions.windows(2) {
-                    if let [Value::Ref(Ref::Var(target)), Value::TypeDef(type_def)] = pair {
-                        report(target, type_def);
-                    }
-                }
-            }
-            Value::MultipleValues(values) => {
-                if let [Value::Ref(Ref::Var(target)), Value::TypeDef(type_def)] = values.as_slice()
-                {
-                    report(target, type_def);
-                }
-            }
-            _ => {}
-        });
+        }
+    }
+
+    /// The `where` clause written on a parameter's type, as in
+    /// `x: Int where gt(%, 0)`.
+    fn inline_refinement(&self, ns: &str, arg: &crate::lang::ast::FnArg) -> Option<&'a Refinement> {
+        let annotation = arg.type_annotation.as_deref()?;
+        if !annotation.starts_with(WHERE_TYPE_PREFIX) {
+            return None;
+        }
+        self.type_def(ns, annotation)?.refinement.as_ref()
     }
 
     /// A parameter's predicate sees only its own value, so naming another
@@ -980,18 +1802,8 @@ impl<'a> Index<'a> {
         def: &FnDef,
         out: &mut ConstraintDiagnostics,
     ) {
-        let params: AHashSet<&str> = def.args.args.iter().map(|a| a.var.sym.name()).collect();
         for arg in &def.args.args {
-            let Some(annotation) = arg.type_annotation.as_deref() else {
-                continue;
-            };
-            if !annotation.starts_with(WHERE_TYPE_PREFIX) {
-                continue;
-            }
-            let Some(refinement) = self
-                .type_def(ns, annotation)
-                .and_then(|t| t.refinement.as_ref())
-            else {
+            let Some(refinement) = self.inline_refinement(ns, arg) else {
                 continue;
             };
             let Some((_, defs)) = self.predicate_defs(refinement) else {
@@ -1000,35 +1812,45 @@ impl<'a> Index<'a> {
             let Some(predicate) = defs.first() else {
                 continue;
             };
-            let own = predicate.args.args.first().map(|a| a.var.sym.name());
-            let mut captured = None;
-            walk(&predicate.body, &mut |v| {
-                if let Value::Ref(Ref::Var(var_ref)) = v {
-                    let name = var_ref.var.sym.name();
-                    if captured.is_none()
-                        && Some(name) != own
-                        && name != arg.var.sym.name()
-                        && params.contains(name)
-                    {
-                        captured = Some(name.to_string());
-                    }
-                }
-            });
-            if let Some(other) = captured {
-                out.errors.push(diagnostic(
-                    "invalid-constraint",
-                    format!(
-                        "The `where` predicate on parameter `{}` of `{function}` uses `{other}`, another parameter. A parameter's predicate sees only its own value",
-                        arg.var.sym.name()
-                    ),
-                    Some(&format!(
-                        "relate parameters in an argument-list precondition: `fn (...) where gte(%.{}, %.{other})`",
-                        arg.var.sym.name()
-                    )),
-                    false,
-                    refinement.src.as_ref().map(error_location),
-                ));
-            }
+            let parameter = arg.var.sym.name();
+            let others: AHashSet<String> = def
+                .args
+                .args
+                .iter()
+                .map(|a| a.var.sym.name())
+                .filter(|name| *name != parameter)
+                .map(str::to_string)
+                .collect();
+            let mut bound: Vec<String> = predicate
+                .args
+                .args
+                .iter()
+                .map(|a| a.var.sym.name().to_string())
+                .collect();
+            let Some(read) =
+                first_free_read(&predicate.body, &mut bound, &others, &AHashSet::new())
+            else {
+                continue;
+            };
+            let other = &read.name;
+            let help = if read.called && self.names_function(ns, other) {
+                format!(
+                    "`{other}` is a parameter here, which hides the function `{other}`: rename the parameter"
+                )
+            } else {
+                format!(
+                    "relate parameters in an argument-list precondition: `fn (...) where gte(%.{parameter}, %.{other})`"
+                )
+            };
+            out.errors.push(diagnostic(
+                "invalid-constraint",
+                format!(
+                    "The `where` predicate on parameter `{parameter}` of `{function}` uses `{other}`, another parameter. A parameter's predicate sees only its own value"
+                ),
+                Some(&help),
+                false,
+                refinement.src.as_ref().map(error_location),
+            ));
         }
     }
 
@@ -1038,10 +1860,11 @@ impl<'a> Index<'a> {
         let mut representation_warned: AHashSet<String> = AHashSet::new();
         for (ns_path, namespace) in &program.namespaces {
             let ns = ns_path.to_string();
-            for (var, value) in &namespace.scope.vars {
+            for (place, (var, value)) in namespace.scope.vars.iter().enumerate() {
                 if is_where_predicate(var.sym.name()) {
                     continue;
                 }
+                let block_functions = self.block_functions.get(&(ns.clone(), place));
                 self.check_top_level_shadow(var, value, out);
                 // A typed binding with a literal initializer.
                 if let (Some(annotation), Some(literal)) =
@@ -1053,7 +1876,7 @@ impl<'a> Index<'a> {
                 walk(value, &mut |v| match v {
                     Value::MultipleValues(values) => self.check_local_binding(&ns, values, out),
                     Value::FnCall(call) => {
-                        self.check_call(&ns, call, out);
+                        self.check_call(&ns, call, block_functions, out);
                         self.check_representation_call(&ns, call, &mut representation_warned, out);
                     }
                     Value::Ref(Ref::Var(var_ref)) => {
@@ -1097,10 +1920,24 @@ impl<'a> Index<'a> {
     }
 
     /// Literal arguments of a call: to a constructor or to refined or
-    /// open-union parameters.
-    fn check_call(&self, ns: &str, call: &FnCall, out: &mut ConstraintDiagnostics) {
+    /// open-union parameters. `block_functions` are the functions declared
+    /// by the block at the top of the namespace that the call is in, which
+    /// a call there reaches before any other of the name.
+    fn check_call(
+        &self,
+        ns: &str,
+        call: &FnCall,
+        block_functions: Option<&BlockFunctions<'a>>,
+        out: &mut ConstraintDiagnostics,
+    ) {
         let Some((callee_ns, callee)) = self.resolve(ns, &call.function) else {
             return;
+        };
+        let own_function = match call.function.as_ref() {
+            Value::Ref(Ref::Var(function)) if callee_ns == ns => block_functions
+                .and_then(|functions| functions.get(function.var.sym.name()))
+                .copied(),
+            _ => None,
         };
         let location = call.src.as_ref().map(error_location);
         if let [arg] = call.args.as_slice()
@@ -1109,8 +1946,16 @@ impl<'a> Index<'a> {
             let location = arg.src.as_ref().map(error_location).or(location.clone());
             check_registry_auth(registry_auth, location, out);
         }
-        match self.vars.get(&(callee_ns.clone(), callee.clone())) {
-            Some((_, Value::TypeDef(_))) => {
+        let declared = match own_function {
+            Some(defs) => Some(Declared::Function(defs)),
+            None => match self.vars.get(&(callee_ns.clone(), callee.clone())) {
+                Some((_, Value::TypeDef(_))) => Some(Declared::Type),
+                Some((_, Value::Fn(defs))) => Some(Declared::Function(defs.as_slice())),
+                _ => None,
+            },
+        };
+        match declared {
+            Some(Declared::Type) => {
                 let [arg] = call.args.as_slice() else {
                     return;
                 };
@@ -1139,24 +1984,63 @@ impl<'a> Index<'a> {
                     self.check_record_fields(&record_ns, record, entries, &mut site, out);
                 }
             }
-            Some((_, Value::Fn(defs))) => {
-                let Some(def) = defs
+            Some(Declared::Function(defs)) => {
+                // Overloads dispatch on their arguments, so a literal is
+                // reported only when every overload of the call's arity
+                // refuses the call: by a literal its type rules out, or by
+                // one of another kind (left to the type checker to report).
+                let fitting: Vec<&FnDef> = defs
                     .iter()
-                    .find(|d| d.args.args.len() == call.args.len() && !d.args.variadic)
-                else {
-                    return;
-                };
-                for (arg, param) in call.args.iter().zip(&def.args.args) {
-                    let (Some(literal), Some(annotation)) =
-                        (literal(&arg.value), param.type_annotation.as_deref())
-                    else {
-                        continue;
-                    };
-                    let location = arg.src.as_ref().map(error_location).or(location.clone());
-                    self.check_literal_against(&callee_ns, annotation, literal, location, out);
+                    .filter(|d| {
+                        if d.args.variadic {
+                            call.args.len() + 1 >= d.args.args.len()
+                        } else {
+                            d.args.args.len() == call.args.len()
+                        }
+                    })
+                    .collect();
+                let mut reported: Option<Vec<(LiteralProblem, Option<ErrorLocation>)>> = None;
+                for def in fitting {
+                    if def.args.variadic {
+                        // Not judged here: it may take the call.
+                        return;
+                    }
+                    let mut problems = Vec::new();
+                    let mut refused = false;
+                    for (arg, param) in call.args.iter().zip(&def.args.args) {
+                        let (Some(literal), Some(annotation)) =
+                            (literal(&arg.value), param.type_annotation.as_deref())
+                        else {
+                            continue;
+                        };
+                        if let Some(problem) = self.literal_problem(&callee_ns, annotation, literal)
+                        {
+                            refused |= !problem.warning;
+                            let location =
+                                arg.src.as_ref().map(error_location).or(location.clone());
+                            problems.push((problem, location));
+                        } else if parse_type_annotation(annotation)
+                            .is_some_and(|ty| literal_kind_rules_out(&ty, literal))
+                        {
+                            refused = true;
+                        }
+                    }
+                    if !refused {
+                        // This overload takes the call; its warnings stand.
+                        for (problem, location) in problems {
+                            problem.report(String::new(), location, out);
+                        }
+                        return;
+                    }
+                    if reported.is_none() && !problems.is_empty() {
+                        reported = Some(problems);
+                    }
+                }
+                for (problem, location) in reported.into_iter().flatten() {
+                    problem.report(String::new(), location, out);
                 }
             }
-            _ => {}
+            None => {}
         }
     }
 
@@ -1177,7 +2061,11 @@ impl<'a> Index<'a> {
     /// What is wrong with a literal for the type an annotation names, in
     /// `ns`, when bounded constant evaluation can tell.
     fn literal_problem(&self, ns: &str, annotation: &str, literal: &Val) -> Option<LiteralProblem> {
-        let name = match parse_type_annotation(annotation)? {
+        let parsed = parse_type_annotation(annotation)?;
+        if let TypeExpr::Union(members) = &parsed {
+            return self.union_literal_problem(ns, annotation, members, literal);
+        }
+        let name = match parsed {
             TypeExpr::Named(name) | TypeExpr::Simple(name) => name,
             TypeExpr::Optional(inner) if *literal != Val::Null => match *inner {
                 TypeExpr::Named(name) | TypeExpr::Simple(name) => name,
@@ -1218,6 +2106,18 @@ impl<'a> Index<'a> {
             });
         }
         let type_ns = key.rsplit_once('/').map_or(ns, |(n, _)| n);
+        // An alias of a union (`Lvl type Level | Null`) is checked as the
+        // union is.
+        if type_def.refinement.is_none()
+            && let Some(alias @ (TypeExpr::Union(_) | TypeExpr::Optional(_))) = &type_def.type_alias
+        {
+            return self.union_literal_problem(
+                type_ns,
+                annotation,
+                std::slice::from_ref(alias),
+                literal,
+            );
+        }
         let failed = self.literal_fails(type_ns, type_def, literal, 0)?;
         let shown = if name.contains(WHERE_TYPE_PREFIX) {
             format!("`{failed}`")
@@ -1230,6 +2130,134 @@ impl<'a> Index<'a> {
             help: None,
             warning: false,
         })
+    }
+
+    /// What is wrong with a literal for an inline union (`"a" | "b"`,
+    /// `Level | Null`, `Level | Int`): every member rules it out. A member
+    /// this can't judge, such as a struct, takes it. A union of built-in
+    /// types only is left to the type checker.
+    fn union_literal_problem(
+        &self,
+        ns: &str,
+        annotation: &str,
+        members: &[TypeExpr],
+        literal: &Val,
+    ) -> Option<LiteralProblem> {
+        let mut flat = Vec::new();
+        flatten_union(members, &mut flat);
+        let mut judged_by_value = false;
+        for member in &flat {
+            match self.member_takes_literal(ns, member, literal, &mut judged_by_value, 0) {
+                Some(false) => {}
+                // Takes it, or can't tell.
+                _ => return None,
+            }
+        }
+        if !judged_by_value {
+            return None;
+        }
+        Some(LiteralProblem {
+            code: "constraint-violation",
+            message: format!(
+                "{} isn't one of the values of `{}`",
+                val_text(literal),
+                annotation.trim()
+            ),
+            help: None,
+            warning: false,
+        })
+    }
+
+    /// Whether a union member takes a literal: `Some(true)` or
+    /// `Some(false)` when that is certain, `None` otherwise.
+    /// `judged_by_value` is set for a member that rules out a literal by its
+    /// values (a literal type, a literal union, a refinement), which the
+    /// type checker doesn't see.
+    fn member_takes_literal(
+        &self,
+        ns: &str,
+        member: &TypeExpr,
+        literal: &Val,
+        judged_by_value: &mut bool,
+        depth: usize,
+    ) -> Option<bool> {
+        // Only an alias defined in terms of itself nests this deep.
+        if depth > 16 {
+            return None;
+        }
+        let built_in = |name: &str| -> Option<bool> {
+            Some(match (name, literal) {
+                ("Any", _) => true,
+                ("Str", Val::Str(_))
+                | ("Int", Val::Int(_))
+                | ("Dec", Val::Dec(_) | Val::Int(_))
+                | ("Bool", Val::Bool(_))
+                | ("Null", Val::Null) => true,
+                // A whole Dec converts to an Int.
+                ("Int", Val::Dec(_)) => return None,
+                ("Str" | "Int" | "Dec" | "Bool" | "Null" | "Vec" | "Map" | "Bytes", _) => false,
+                _ => return None,
+            })
+        };
+        match member {
+            TypeExpr::Any => Some(true),
+            TypeExpr::Literal(lit) => {
+                *judged_by_value = true;
+                let value = literal_type_val(lit);
+                Some(value == *literal || numbers_equal(&value, literal))
+            }
+            TypeExpr::Builtin(builtin) => built_in(&builtin.to_string()),
+            TypeExpr::Optional(inner) => {
+                if *literal == Val::Null {
+                    return Some(true);
+                }
+                self.member_takes_literal(ns, inner, literal, judged_by_value, depth)
+            }
+            TypeExpr::Named(name) | TypeExpr::Simple(name) => {
+                if let Some(taken) = built_in(name) {
+                    return Some(taken);
+                }
+                let key = self.type_key(ns, name)?;
+                let type_def = self.types.get(&key).copied()?;
+                if let Some(values) = self.literal_members.get(&key) {
+                    *judged_by_value = true;
+                    return Some(type_def.is_open || values.contains(literal));
+                }
+                let type_ns = key.rsplit_once('/').map_or(ns, |(n, _)| n);
+                // An alias (`Lvl type Level | Null`) takes what its target
+                // takes.
+                if type_def.refinement.is_none()
+                    && type_def.fields.is_none()
+                    && type_def.variants.is_none()
+                    && let Some(alias) = &type_def.type_alias
+                {
+                    return self.member_takes_literal(
+                        type_ns,
+                        alias,
+                        literal,
+                        judged_by_value,
+                        depth + 1,
+                    );
+                }
+                type_def.refinement.as_ref()?;
+                *judged_by_value = true;
+                Some(self.literal_fails(type_ns, type_def, literal, 0).is_none())
+            }
+            TypeExpr::Union(members) => {
+                let mut flat = Vec::new();
+                flatten_union(members, &mut flat);
+                let mut all_reject = true;
+                for inner in flat {
+                    match self.member_takes_literal(ns, inner, literal, judged_by_value, depth) {
+                        Some(true) => return Some(true),
+                        Some(false) => {}
+                        None => all_reject = false,
+                    }
+                }
+                all_reject.then_some(false)
+            }
+            TypeExpr::Generic(..) => None,
+        }
     }
 
     /// The record a constructor call builds: the type itself, or the payload
@@ -1548,11 +2576,318 @@ impl<'a> Index<'a> {
         warned: &mut AHashSet<String>,
         out: &mut ConstraintDiagnostics,
     ) {
+        let location = arm.src.as_ref().map(error_location);
         if let Some(type_name) = arm.type_name.as_deref()
             && arm.variant.is_none()
         {
-            let location = arm.src.as_ref().map(error_location);
-            self.warn_representation(ns, type_name, warned, out, location);
+            self.warn_representation(ns, type_name, warned, out, location.clone());
+        }
+        for alt in &arm.alternatives {
+            if let Some(type_name) = alt.type_name.as_deref()
+                && alt.variant.is_none()
+            {
+                self.warn_representation(ns, type_name, warned, out, location.clone());
+            }
+        }
+    }
+}
+
+/// What a call's name is declared as.
+enum Declared<'a> {
+    Type,
+    Function(&'a [FnDef]),
+}
+
+/// A read of a body's variable in a predicate, or in a function it calls.
+struct BodyRead {
+    name: String,
+    /// Whether the name is called, as `length` in `gt(length(%), 0)`.
+    called: bool,
+}
+
+/// The names a body's variables can be read under, and the search for the
+/// first such read in an expression that binds names of its own.
+struct FreeReads<'s> {
+    /// The body's variables.
+    enclosing: &'s AHashSet<String>,
+    /// The names the expression has bound so far, innermost last. They are
+    /// bound as a body binds them: a block's to the end of the body around
+    /// it, a branch's to the end of the branch, and those of a `parallel`
+    /// block for each of its bindings and after it.
+    bound: &'s mut Vec<String>,
+    /// Those of the body's variables that the expression doesn't read by
+    /// calling them: called, each is the function its name is outside the
+    /// body.
+    functions: &'s AHashSet<String>,
+}
+
+/// The first read in `value` of a name in `enclosing` that `bound`, and the
+/// names `value` binds on the way, don't hide. A call by a name in
+/// `functions` isn't a read.
+fn first_free_read(
+    value: &Value,
+    bound: &mut Vec<String>,
+    enclosing: &AHashSet<String>,
+    functions: &AHashSet<String>,
+) -> Option<BodyRead> {
+    FreeReads {
+        enclosing,
+        bound,
+        functions,
+    }
+    .value(value)
+}
+
+/// Which of a type's own constructors a call of the type runs.
+enum ConstructorCall {
+    /// The one that takes a Map, before the default constructor: the call
+    /// passes the type's fields.
+    Fields,
+    /// Any: the call spreads its arguments.
+    Spread,
+    /// Those that take this many arguments.
+    Arity(usize),
+}
+
+impl ConstructorCall {
+    /// A name for the constructors the call runs, among the type's.
+    fn key(&self, callee: &str) -> String {
+        match self {
+            ConstructorCall::Fields => format!("{callee}/Map"),
+            ConstructorCall::Spread => callee.to_string(),
+            ConstructorCall::Arity(arity) => format!("{callee}/{arity}"),
+        }
+    }
+
+    fn runs(&self, constructor: &FnDef) -> bool {
+        let declared = constructor.args.args.len();
+        match self {
+            ConstructorCall::Fields => super::named_args::map_parameter(constructor).is_some(),
+            ConstructorCall::Spread => true,
+            ConstructorCall::Arity(arity) if constructor.args.variadic => {
+                *arity >= declared.saturating_sub(1)
+            }
+            ConstructorCall::Arity(arity) => declared == *arity,
+        }
+    }
+}
+
+impl FreeReads<'_> {
+    fn name(&self, name: &str) -> Option<BodyRead> {
+        (!local_names::is_local_name(name)
+            && self.enclosing.contains(name)
+            && !self.bound.iter().any(|b| b == name))
+        .then(|| BodyRead {
+            name: name.to_string(),
+            called: false,
+        })
+    }
+
+    /// The dynamic indexes of a path: `i` in `xs[i]`.
+    fn path(&self, path: &DeepPath) -> Option<BodyRead> {
+        match path {
+            DeepPath::DynamicIndex(name) => self.name(name),
+            DeepPath::Chain(first, rest) => self.path(first).or_else(|| self.path(rest)),
+            DeepPath::Index(_) | DeepPath::Key(_) | DeepPath::Append => None,
+        }
+    }
+
+    fn var(&self, var: &Var) -> Option<BodyRead> {
+        self.name(var.sym.name()).or_else(|| {
+            [&var.deep_path, &var.deep_set]
+                .into_iter()
+                .flatten()
+                .find_map(|path| self.path(path))
+        })
+    }
+
+    /// Run `branch`, whose bindings end with it.
+    fn scoped<T>(&mut self, branch: impl FnOnce(&mut Self) -> T) -> T {
+        let mark = self.bound.len();
+        let out = branch(self);
+        self.bound.truncate(mark);
+        out
+    }
+
+    /// A function, lambda or constructor body.
+    fn body(&mut self, params: &[crate::lang::ast::FnArg], body: &Value) -> Option<BodyRead> {
+        self.scoped(|reads| {
+            reads
+                .bound
+                .extend(params.iter().map(|a| a.var.sym.name().to_string()));
+            reads.value(body)
+        })
+    }
+
+    fn call(&mut self, call: &FnCall) -> Option<BodyRead> {
+        let names_function = matches!(call.function.as_ref(), Value::Ref(Ref::Var(function))
+            if self.functions.contains(function.var.sym.name()));
+        if !names_function {
+            let callee = self.value(&call.function).map(|read| BodyRead {
+                called: matches!(call.function.as_ref(), Value::Ref(Ref::Var(function))
+                    if function.var.sym.name() == read.name),
+                ..read
+            });
+            if callee.is_some() {
+                return callee;
+            }
+        }
+        for arg in &call.args {
+            // A block passed as an argument is a branch: it may run where
+            // it is forced.
+            let found = if matches!(arg.value, Value::Flow(_)) {
+                self.scoped(|reads| reads.value(&arg.value))
+            } else {
+                self.value(&arg.value)
+            };
+            if found.is_some() {
+                return found;
+            }
+        }
+        call.result_path.as_ref().and_then(|path| self.path(path))
+    }
+
+    fn val(&mut self, val: &Val) -> Option<BodyRead> {
+        match val {
+            Val::Box(boxed) => {
+                if let Some(node) = boxed.as_any().downcast_ref::<AstNode>() {
+                    self.value(&node.0)
+                } else if let Some(call) = boxed.as_any().downcast_ref::<FnCall>() {
+                    self.call(call)
+                } else {
+                    None
+                }
+            }
+            Val::Vec(items) => items.iter().find_map(|item| self.val(item)),
+            Val::Map(entries) => entries.values().find_map(|item| self.val(item)),
+            _ => None,
+        }
+    }
+
+    /// A block. What it binds stays bound after it, as the caller ends the
+    /// branch or body the block is in.
+    fn flow(&mut self, flow: &Flow) -> Option<BodyRead> {
+        if flow.flow_type == FlowType::Pipe {
+            return flow.expressions.iter().find_map(|expr| self.value(expr));
+        }
+        let is_parallel = is_parallel(flow);
+        if is_parallel {
+            // The bindings of a `parallel` block read each other in any
+            // order.
+            let mut i = 0;
+            while i < flow.expressions.len() {
+                let (statement, next) = statement_at(&flow.expressions, i);
+                if let Statement::Binding(target, _) = statement {
+                    self.bound.push(target.var.sym.name().to_string());
+                }
+                i = next;
+            }
+        }
+        let mut i = 0;
+        while i < flow.expressions.len() {
+            let (statement, next) = statement_at(&flow.expressions, i);
+            i = next;
+            let found = match statement {
+                // Each binding's value is a body of its own.
+                Statement::Binding(target, bound) if is_parallel => {
+                    self.scoped(|reads| reads.binding(target, bound))
+                }
+                Statement::Binding(target, bound) => self.binding(target, bound),
+                Statement::Other(expr) => self.value(expr),
+            };
+            if found.is_some() {
+                return found;
+            }
+        }
+        None
+    }
+
+    fn binding(&mut self, target: &VarRef, bound: &Value) -> Option<BodyRead> {
+        let name = target.var.sym.name().to_string();
+        // A function, a type and a lambda may name themselves.
+        if target.var.deep_path.is_none()
+            && target.var.deep_set.is_none()
+            && matches!(bound, Value::Fn(_) | Value::TypeDef(_) | Value::Lambda(_))
+        {
+            self.bound.push(name);
+            return self.value(bound);
+        }
+        let mut found = self.value(bound);
+        if found.is_none() && (target.var.deep_path.is_some() || target.var.deep_set.is_some()) {
+            // A deep set (`config.limit 1`) reads the variable it changes.
+            found = self.var(&target.var);
+        }
+        self.bound.push(name);
+        found
+    }
+
+    fn arm(&mut self, arm: &MatchArm) -> Option<BodyRead> {
+        let literals = arm.value_literal.iter().chain(
+            arm.alternatives
+                .iter()
+                .filter_map(|alt| alt.value_literal.as_ref()),
+        );
+        for literal in literals {
+            let found = self.value(literal);
+            if found.is_some() {
+                return found;
+            }
+        }
+        self.scoped(|reads| {
+            reads.bound.extend(arm.binding.iter().cloned());
+            reads.value(&arm.body)
+        })
+    }
+
+    fn value(&mut self, value: &Value) -> Option<BodyRead> {
+        match value {
+            Value::Ref(Ref::Var(var_ref)) => self.var(&var_ref.var),
+            // `[...allowed]`
+            Value::VariadicExpansion(name) => self.name(name),
+            Value::Ref(Ref::Ns(_)) | Value::Unbound(_) | Value::Placeholder(_) => None,
+            Value::FnCall(call) => self.call(call),
+            Value::Flow(flow) => self.flow(flow),
+            Value::CondDefault(flow) => self.scoped(|reads| reads.flow(flow)),
+            Value::Cond(_, condition, flow) => self
+                .value(condition)
+                .or_else(|| self.scoped(|reads| reads.flow(flow))),
+            Value::Lambda(lambda) => self.body(&lambda.args.args, &lambda.body),
+            Value::Fn(defs) => defs
+                .iter()
+                .find_map(|def| self.body(&def.args.args, &def.body)),
+            Value::TypeDef(def) => def
+                .constructor_functions
+                .iter()
+                .flatten()
+                .find_map(|ctor| self.body(&ctor.args.args, &ctor.body))
+                .or_else(|| {
+                    def.implementations
+                        .iter()
+                        .flatten()
+                        .find_map(|arrow| self.value(&arrow.implementation))
+                }),
+            Value::TypeImplementation(arrow) => self.value(&arrow.implementation),
+            Value::MultipleValues(values) => match local_binding(values) {
+                Some((target, bound)) => self.binding(target, bound),
+                None => values.iter().find_map(|v| self.value(v)),
+            },
+            Value::TemplateLiteral(template) => template.parts.iter().find_map(|part| match part {
+                TemplatePart::Expression(expr) => self.value(expr),
+                TemplatePart::Text(_) => None,
+            }),
+            Value::Raw(inner) | Value::Do(inner) | Value::Spread(inner) => self.value(inner),
+            Value::Match(m) => self
+                .value(&m.value)
+                .or_else(|| m.arms.iter().find_map(|arm| self.arm(arm))),
+            Value::MatchArm(arm) => self.arm(arm),
+            Value::MapWithSpread {
+                base_entries,
+                spread_entries,
+            } => base_entries
+                .values()
+                .find_map(|v| self.val(v))
+                .or_else(|| spread_entries.iter().find_map(|(_, v)| self.value(v))),
+            Value::Val(val, _) => self.val(val),
         }
     }
 }

@@ -23,6 +23,7 @@
 
 use crate::lang::ast::*;
 use crate::lang::compiler::core_registry::CoreVariableRegistry;
+use crate::lang::compiler::local_names;
 use crate::lang::compiler::named_args::{RecordTypes, into_map_call};
 use crate::lang::errors::{CompilerError, CompilerErrors, CompilerResult, ErrorLocation};
 use crate::lang::parser::{contains_placeholder, count_placeholder_lambdas, wrap_placeholder_arg};
@@ -38,8 +39,10 @@ use std::path::PathBuf;
 /// [`CompilerErrors`] describes each `%` that did not land in a `Fn` slot
 /// (with source location and a `%(expr)` migration hint), and each implicit
 /// lambda that would contain another implicit lambda.
-pub fn lower_program(program: &mut Program) -> CompilerResult<()> {
-    let registry = SignatureRegistry::build(program);
+/// `locals` says whether a function body declares a function or type (see
+/// `local_names`).
+pub fn lower_program(program: &mut Program, locals: bool) -> CompilerResult<()> {
+    let registry = SignatureRegistry::build(program, locals);
     let mut errors: Vec<CompilerError> = Vec::new();
 
     // Walk every function body in every namespace and lower placeholders.
@@ -206,7 +209,7 @@ fn callee_name(function: &Value) -> String {
 }
 
 impl SignatureRegistry {
-    fn build(program: &Program) -> Self {
+    fn build(program: &Program, locals: bool) -> Self {
         let mut by_qualified: IndexMap<(String, String), Vec<FnArgs>> = IndexMap::new();
         let mut by_short_name: IndexMap<String, Vec<FnArgs>> = IndexMap::new();
         let mut by_short_name_non_core: IndexMap<String, Vec<FnArgs>> = IndexMap::new();
@@ -214,6 +217,16 @@ impl SignatureRegistry {
         for (ns_path, namespace) in &program.namespaces {
             let ns_str = ns_path.to_string();
             for (var, value) in &namespace.scope.vars {
+                if locals {
+                    local_names::for_each_local(value, &mut |name, value| {
+                        if let Value::Fn(fn_defs) = value {
+                            by_qualified
+                                .entry((ns_str.clone(), name.to_string()))
+                                .or_default()
+                                .extend(fn_defs.iter().map(|fn_def| fn_def.args.clone()));
+                        }
+                    });
+                }
                 let Value::Fn(fn_defs) = value else { continue };
                 let name = var.sym.name().to_string();
                 let qualified_entry = by_qualified
@@ -242,7 +255,7 @@ impl SignatureRegistry {
             by_short_name,
             nested: RefCell::new(Vec::new()),
             implicit: RefCell::new(Vec::new()),
-            records: RecordTypes::build(program),
+            records: RecordTypes::build(program, locals),
         }
     }
 

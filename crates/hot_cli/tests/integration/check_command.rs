@@ -221,12 +221,36 @@ fn a_declared_qualified_type_has_no_finding() {
 }
 
 #[test]
-fn a_type_declared_in_a_function_body_has_no_finding() {
+fn a_type_declared_in_a_function_body_has_no_finding_there() {
     let source = "::sec::m ns\n\n\
-                  make fn (): Int {\n    Local type {n: Int}\n    1\n}\n\n\
-                  f fn (a: ::sec::m/Local): Int { 1 }\n";
+                  make fn (): Int {\n    Local type {n: Int}\n    \
+                  get-n fn (a: Local): Int { a.n }\n    \
+                  x: Local Local({n: 1})\n    get-n(x)\n}\n";
     let output = check_with_lib(source, &["--check.format", "json-min"]);
     assert_eq!(output.status.code(), Some(0), "{}", text(&output));
+    assert_eq!(
+        json_diagnostics(&output),
+        Vec::<serde_json::Value>::new(),
+        "{}",
+        text(&output)
+    );
+}
+
+/// The type is a name of its function alone: another function can't name
+/// it, by its short name or through the namespace.
+#[test]
+fn a_type_declared_in_a_function_body_is_unresolved_outside_it() {
+    for annotation in ["Local", "::sec::m/Local"] {
+        let source = format!(
+            "::sec::m ns\n\n\
+             make fn (): Int {{\n    Local type {{n: Int}}\n    1\n}}\n\n\
+             f fn (a: {annotation}): Int {{ 1 }}\n"
+        );
+        let output = check_with_lib(&source, &["--check.format", "simple"]);
+        let said = text(&output);
+        assert_eq!(output.status.code(), Some(1), "{annotation}: {said}");
+        assert!(said.contains("unresolved-type"), "{annotation}: {said}");
+    }
 }
 
 #[test]

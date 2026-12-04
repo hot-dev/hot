@@ -8,7 +8,7 @@ terraform {
 provider "aws" {
   region = var.installation.region
   default_tags {
-    tags = { HotInstallation = var.installation.name, ManagedBy = "OpenTofu" }
+    tags = merge(try(var.installation.labels, null) != null ? var.installation.labels : {}, { HotInstallation = var.installation.name, ManagedBy = "OpenTofu" })
   }
 }
 module "contract" {
@@ -38,7 +38,7 @@ locals {
   private_subnet_cidrs = local.new_network ? aws_subnet.private[*].cidr_block : [for s in data.aws_subnet.private : s.cidr_block]
   private_zones        = local.new_network ? local.zones : distinct([for s in data.aws_subnet.private : s.availability_zone])
   public_zones         = local.new_network ? local.zones : distinct([for s in data.aws_subnet.public : s.availability_zone])
-  host_config = { for role in keys(local.roles) : role => merge(local.config, {
+  host_config = { for role in keys(local.roles) : role => merge(module.contract.host_configuration, {
     roles             = [role]
     migrations        = role == "scheduler"
     data_disk         = "scratch"
@@ -418,7 +418,7 @@ resource "aws_launch_template" "role" {
     for_each = ["instance", "volume"]
     content {
       resource_type = tag_specifications.value
-      tags          = { Name = "hot-${local.config.name}-${each.key}", HotRole = each.key, HotInstallation = local.config.name }
+      tags          = merge(local.config.labels, { Name = "hot-${local.config.name}-${each.key}", HotRole = each.key, HotInstallation = local.config.name })
     }
   }
   # New hosts boot with this configuration: what it names exists first.
@@ -461,6 +461,16 @@ resource "aws_autoscaling_group" "role" {
     key                 = "HotRole"
     value               = each.key
     propagate_at_launch = true
+  }
+  # User labels: the provider's default tags do not reach a group. Instances
+  # and volumes take theirs from the launch template, so these stay on the group.
+  dynamic "tag" {
+    for_each = local.config.labels
+    content {
+      key                 = tag.key
+      value               = tag.value
+      propagate_at_launch = false
+    }
   }
   # Queue-driven scaling divides the jobs waiting by the hosts in service.
   enabled_metrics = each.key == "worker" && each.value.max > each.value.min ? ["GroupInServiceInstances"] : []

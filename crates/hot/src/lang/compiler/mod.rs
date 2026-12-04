@@ -24,6 +24,7 @@ mod constraint_specs;
 pub mod core_registry;
 pub mod ctx_checker;
 pub mod dependency_graph;
+pub mod local_names;
 mod named_args;
 mod namespace_order;
 pub mod placeholder_lowering;
@@ -148,6 +149,9 @@ pub struct Compiler {
     /// ends). A call or reference by such a name resolves at runtime, where
     /// the lexical scope is checked before any function of the same name.
     local_names: Vec<String>,
+    /// True while a top-level binding's value compiles, outside any
+    /// function body: the names its blocks bind are locals too.
+    compiling_top_level_value: bool,
     /// Current file being compiled (for error reporting)
     current_file: Option<std::path::PathBuf>,
     /// Phase 1: Symbol table for function aliases (alias_name -> target_function_name)
@@ -189,6 +193,8 @@ pub struct Compiler {
     /// scratch buffer. Their relative indexes must not overwrite absolute
     /// entry-point source-map locations.
     emitting_function_body: bool,
+    /// Set while a lambda's body is compiled (see `in_function_body`).
+    lambda_body: bool,
     /// Pre-extracted lazy parameter info for all functions (populated before bytecode compilation)
     /// Maps qualified function name -> (lazy_params, is_variadic)
     lazy_params_registry: IndexMap<String, (Vec<bool>, bool)>,
@@ -235,6 +241,13 @@ pub struct Compiler {
     /// with a constraint among them (`Ext type Weekday | "holiday"`). Their
     /// values stay plain, as a literal union's do.
     composed_aliases: AHashSet<String>,
+    /// Types over a built-in one whose constructor builds what they hold
+    /// (see `declared_contents_info`), each worked out in the namespace
+    /// that declares it.
+    contents_builders: AHashSet<String>,
+    /// What each parameter annotation asks of a call, by its text: worked
+    /// out once, as hot-std alone writes `Str` on thousands of parameters.
+    param_annotation_reads: AHashMap<String, constraint_specs::ParamAnnotation>,
     /// Constant ids of registered constraint specs, by qualified type name.
     constraint_spec_ids: AHashMap<String, ConstantId>,
     /// `where` predicate functions by qualified name: parameter and body.
@@ -248,6 +261,31 @@ pub struct Compiler {
     /// Each namespace's aliases, so `::alias/Type` in a constraint resolves
     /// against the namespace that wrote it.
     constraint_ns_aliases: AHashMap<String, crate::lang::ast::NamespaceAliases>,
+    /// Var imports of types (`P ::lib/Pos`): `namespace/name` to the target's
+    /// qualified name, with its namespace alias resolved.
+    constraint_var_imports: AHashMap<String, String>,
+    /// The names given to functions and types declared in bodies (see
+    /// `local_names`).
+    local_declarations: Vec<String>,
+    /// Whether any namespace has nested function or type declarations
+    /// (including top-level `{ ... }` blocks).
+    has_nested_declarations: bool,
+    /// The definitions of the functions (and custom type constructors)
+    /// declared in bodies, by qualified name: what a function declared above
+    /// one of them captures for it (see `local_function_captures`).
+    local_function_defs: AHashMap<String, Vec<FnDef>>,
+    /// The types declared in bodies that the fields, or the base, of a type
+    /// declared in a body name, by the qualified name of that type.
+    local_type_fields: AHashMap<String, Vec<String>>,
+    /// The enums declared in bodies, by qualified name, each with its
+    /// variants that take a payload. An enum has no closure, so what its
+    /// payloads need is brought by what names it.
+    local_enums: AHashMap<String, Vec<String>>,
+    /// The names the parallel blocks being compiled bind. Each is in scope
+    /// of the block's declarations wherever in the block it is written.
+    parallel_bindings: Vec<String>,
+    /// Set when `type_is_constrained` met a type it was still checking.
+    constraint_cycle_seen: bool,
     /// Parameters of the function body being compiled that stay proven, with
     /// their specs (see `constraint_proofs`).
     proven_params: AHashMap<String, Val>,
@@ -255,6 +293,16 @@ pub struct Compiler {
     param_annotations: AHashMap<String, constraint_proofs::ParamAnnotations>,
     /// Parameter specs by callee (memo); `None` when its calls can't be proven.
     callee_param_specs: AHashMap<FunctionId, Option<Vec<Option<Val>>>>,
+    /// Local functions whose bodies are being compiled, before they join
+    /// `program.local_functions`: a call to one takes no proofs.
+    compiling_local_functions: AHashSet<FunctionId>,
+    /// Functions declared in bodies that read their definer's locals, by
+    /// name. A call of one goes through its closure, which holds those
+    /// locals as they were at its declaration (see `calls_closure`).
+    capturing_local_functions: AHashSet<String>,
+    /// The function declared in a body whose own body is being compiled,
+    /// outside any lambda in it.
+    own_local_body: Option<String>,
 }
 
 /// Complete append-only compiler state for compiling code against an already
@@ -284,6 +332,7 @@ pub struct CompilerSeed {
     next_cond_id: u64,
     constraint_type_defs: AHashMap<String, crate::lang::ast::TypeDef>,
     constraint_ns_aliases: AHashMap<String, crate::lang::ast::NamespaceAliases>,
+    constraint_var_imports: AHashMap<String, String>,
 }
 
 impl CompilerSeed {
@@ -314,6 +363,41 @@ struct MatchOkPayload {
     value: RegisterId,
     /// The type path of `value`.
     type_path: RegisterId,
+}
+
+/// The types declared in bodies that the fields, the base or the variant
+/// payloads of `type_def` name.
+fn local_types_named(type_def: &crate::lang::ast::TypeDef) -> Vec<String> {
+    fn names(type_expr: &TypeExpr, found: &mut Vec<String>) {
+        match type_expr {
+            TypeExpr::Simple(name) | TypeExpr::Named(name) => found.push(name.clone()),
+            TypeExpr::Generic(name, params) => {
+                found.push(name.clone());
+                params.iter().for_each(|p| names(p, found));
+            }
+            TypeExpr::Union(members) => members.iter().for_each(|m| names(m, found)),
+            TypeExpr::Optional(inner) => names(inner, found),
+            TypeExpr::Builtin(_) | TypeExpr::Literal(_) | TypeExpr::Any => {}
+        }
+    }
+    let mut found = Vec::new();
+    for field in type_def.fields.iter().flatten() {
+        names(&field.type_expr, &mut found);
+    }
+    if let Some(base) = &type_def.type_alias {
+        names(base, &mut found);
+    }
+    for variant in type_def.variants.iter().flatten() {
+        if let Some(payload) = variant
+            .type_ref
+            .as_deref()
+            .and_then(crate::lang::parser::parse_type_annotation)
+        {
+            names(&payload, &mut found);
+        }
+    }
+    found.retain(|name| local_names::is_local_name(name));
+    found
 }
 
 impl Compiler {
@@ -376,6 +460,7 @@ impl Compiler {
             local_function_names: Vec::new(),
             enclosing_bindings: Vec::new(),
             local_names: Vec::new(),
+            compiling_top_level_value: false,
             current_file: None,
             symbol_table: IndexMap::new(),
             file_contents: AHashMap::new(),
@@ -395,6 +480,7 @@ impl Compiler {
             current_function_id: None,
             in_tail_position: false,
             emitting_function_body: false,
+            lambda_body: false,
             lazy_params_registry: IndexMap::new(),
             core_lazy_function_names: IndexMap::new(),
             namespace_values: AHashSet::new(),
@@ -407,14 +493,27 @@ impl Compiler {
             constraint_type_defs: AHashMap::new(),
             constrained_types: AHashMap::new(),
             composed_aliases: AHashSet::new(),
+            contents_builders: AHashSet::new(),
+            param_annotation_reads: AHashMap::new(),
             constraint_spec_ids: AHashMap::new(),
             constraint_predicates: AHashMap::new(),
             shadowing_namespaces: AHashSet::new(),
             non_canonical_predicates: AHashSet::new(),
             constraint_ns_aliases: AHashMap::new(),
+            constraint_var_imports: AHashMap::new(),
+            local_declarations: Vec::new(),
+            has_nested_declarations: false,
+            local_function_defs: AHashMap::new(),
+            local_type_fields: AHashMap::new(),
+            local_enums: AHashMap::new(),
+            parallel_bindings: Vec::new(),
+            constraint_cycle_seen: false,
             proven_params: AHashMap::new(),
             param_annotations: AHashMap::new(),
             callee_param_specs: AHashMap::new(),
+            compiling_local_functions: AHashSet::new(),
+            capturing_local_functions: AHashSet::new(),
+            own_local_body: None,
         }
     }
 
@@ -441,6 +540,7 @@ impl Compiler {
             next_cond_id: self.next_cond_id,
             constraint_type_defs: self.constraint_type_defs.clone(),
             constraint_ns_aliases: self.constraint_ns_aliases.clone(),
+            constraint_var_imports: self.constraint_var_imports.clone(),
         }
     }
 
@@ -466,6 +566,7 @@ impl Compiler {
         compiler.next_cond_id = seed.next_cond_id;
         compiler.constraint_type_defs = seed.constraint_type_defs;
         compiler.constraint_ns_aliases = seed.constraint_ns_aliases;
+        compiler.constraint_var_imports = seed.constraint_var_imports;
         compiler
     }
 
@@ -656,6 +757,12 @@ impl Compiler {
         if let Some(core_info) = self.core_variables.get(type_name) {
             let core_path = format!("{}/{}", core_info.namespace_path, type_name);
             return (core_path, true);
+        }
+
+        // A type declared in a function body, under the name the compiler
+        // gave it.
+        if self.constraint_type_defs.contains_key(&local_path) {
+            return (local_path, true);
         }
 
         // Not found - assume local (for function-scoped types)
@@ -865,11 +972,19 @@ impl Compiler {
                     self.namespace_values
                         .insert(format!("{}/{}", namespace_str, var.sym.name()));
                 }
-                // Check if this is a function definition
+                // The function, and those declared in bodies inside it: a
+                // call can come before the declaration it reaches.
+                let mut functions: Vec<(&str, &[FnDef], bool)> = Vec::new();
                 if let Value::Fn(fn_defs) = value {
-                    let func_name = var.sym.name();
+                    functions.push((var.sym.name(), fn_defs, Self::is_core_var(var)));
+                }
+                local_names::for_each_local(value, &mut |name, bound| {
+                    if let Value::Fn(fn_defs) = bound {
+                        functions.push((name, fn_defs, false));
+                    }
+                });
+                for (func_name, fn_defs, is_core) in functions {
                     let qualified_name = format!("{}/{}", namespace_str, func_name);
-                    let is_core = Self::is_core_var(var);
 
                     // Process each arity variant of the function
                     for fn_def in fn_defs {
@@ -1103,6 +1218,82 @@ impl Compiler {
     /// that exercise the bytecode emitter against synthetic AST fragments
     /// which cannot satisfy resolution.
     pub fn compile_program(&mut self, program: &mut Program) -> CompilerResult<()> {
+        let result = self.check_and_compile_program(program);
+        self.show_written_names(result)
+    }
+
+    /// Give each function and type declared in a body a name of its own.
+    fn rename_local_declarations(&mut self, program: &mut Program) {
+        let core_variables = &self.core_variables;
+        self.local_declarations =
+            local_names::rename(program, &|name| core_variables.contains(name));
+        self.has_nested_declarations = !self.local_declarations.is_empty();
+        self.local_function_defs.clear();
+        self.local_type_fields.clear();
+        self.local_enums.clear();
+        // A compilation that failed inside a parallel block left its names.
+        self.parallel_bindings.clear();
+        for (ns_path, namespace) in &program.namespaces {
+            for value in namespace.scope.vars.values() {
+                local_names::for_each_local(value, &mut |name, bound| {
+                    self.has_nested_declarations = true;
+                    match bound {
+                        Value::Fn(function_defs) => {
+                            self.local_function_defs
+                                .insert(format!("{ns_path}/{name}"), function_defs.clone());
+                        }
+                        Value::TypeDef(type_def) => {
+                            if let Some(ctors) = &type_def.constructor_functions {
+                                self.local_function_defs
+                                    .entry(format!("{ns_path}/{name}"))
+                                    .or_default()
+                                    .extend(ctors.iter().cloned());
+                            }
+                            if let Some(variants) = &type_def.variants {
+                                self.local_enums.insert(
+                                    format!("{ns_path}/{name}"),
+                                    variants
+                                        .iter()
+                                        .filter(|variant| variant.type_ref.is_some())
+                                        .map(|variant| variant.name.name().to_string())
+                                        .collect(),
+                                );
+                            }
+                            let held = local_types_named(type_def);
+                            if !held.is_empty() {
+                                self.local_type_fields
+                                    .entry(format!("{ns_path}/{name}"))
+                                    .or_default()
+                                    .extend(held);
+                            }
+                        }
+                        _ => {}
+                    }
+                });
+            }
+        }
+    }
+
+    /// Show local declarations by the names they are written with in what a
+    /// compilation reports.
+    fn show_written_names(&mut self, result: CompilerResult<()>) -> CompilerResult<()> {
+        if self.local_declarations.is_empty() {
+            return result;
+        }
+        let names = &self.local_declarations;
+        let show = |error: &mut crate::lang::errors::CompilerError| {
+            error.for_each_text(|text| local_names::display(text, names));
+        };
+        self.diagnostics.errors.iter_mut().for_each(show);
+        self.diagnostics.warnings.iter_mut().for_each(show);
+        result.map_err(|mut errors| {
+            errors.errors.iter_mut().for_each(show);
+            errors.warnings.iter_mut().for_each(show);
+            errors
+        })
+    }
+
+    fn check_and_compile_program(&mut self, program: &mut Program) -> CompilerResult<()> {
         tracing::debug!("Compiler: Starting compilation with validation");
 
         // Phase 0: Core variable extraction
@@ -1112,6 +1303,13 @@ impl Compiler {
             self.extract_core_variables(program)?;
         }
 
+        // Functions and types declared in a body get names of their own, so
+        // that every later phase tells them from a namespace's.
+        {
+            let _phase = crate::lang::phase_timing::phase("  local-names");
+            self.rename_local_declarations(program);
+        }
+
         // Phase 0.5: Lower `%` placeholders into lambdas at the nearest
         // enclosing `Fn`-typed parameter slot (using project-wide signatures).
         // This must run before resolution so the resolver sees real lambdas
@@ -1119,7 +1317,10 @@ impl Compiler {
         tracing::debug!("Compiler: Phase 0.5 - Placeholder lowering");
         {
             let _phase = crate::lang::phase_timing::phase("  placeholder-lowering");
-            crate::lang::compiler::placeholder_lowering::lower_program(program)?;
+            crate::lang::compiler::placeholder_lowering::lower_program(
+                program,
+                self.has_nested_declarations,
+            )?;
         }
 
         // `where` constraints: purity, Bool results, lazy parameters, and
@@ -1212,6 +1413,15 @@ impl Compiler {
         validation_program: &mut Program,
         extension_program: &Program,
     ) -> CompilerResult<()> {
+        let result = self.check_and_compile_extension(validation_program, extension_program);
+        self.show_written_names(result)
+    }
+
+    fn check_and_compile_extension(
+        &mut self,
+        validation_program: &mut Program,
+        extension_program: &Program,
+    ) -> CompilerResult<()> {
         tracing::debug!("Compiler: Starting seeded extension compilation");
 
         // Shadow merges append for execution ordering, but the validation AST
@@ -1227,7 +1437,11 @@ impl Compiler {
         // the merged AST before resolution.
         self.extract_core_variables(validation_program)?;
 
-        crate::lang::compiler::placeholder_lowering::lower_program(validation_program)?;
+        self.rename_local_declarations(validation_program);
+        crate::lang::compiler::placeholder_lowering::lower_program(
+            validation_program,
+            self.has_nested_declarations,
+        )?;
         let constraint_warnings = self.check_constraints(validation_program)?;
 
         let mut resolver =
@@ -1306,14 +1520,33 @@ impl Compiler {
         // emitter registers the extension's current shape.
         for (ns_path, namespace) in &emission_program.namespaces {
             for (var, _) in &namespace.scope.vars {
+                if var.deep_set.is_some() || var.deep_path.is_some() {
+                    continue;
+                }
                 let qualified_name = format!("{}/{}", ns_path, var.sym.name());
                 let arity_prefix = format!("{}/", qualified_name);
-                self.function_mapping
-                    .retain(|name, _| name != &qualified_name && !name.starts_with(&arity_prefix));
-                self.lazy_params_registry
-                    .retain(|name, _| name != &qualified_name && !name.starts_with(&arity_prefix));
-                self.known_functions
-                    .retain(|name| name != &qualified_name && !name.starts_with(&arity_prefix));
+                let ns_prefix = format!("{}/", ns_path);
+                // Its local functions and types go with it.
+                let local = |name: &str| {
+                    name.strip_prefix(&ns_prefix).is_some_and(|rest| {
+                        let name = rest.split('/').next().unwrap_or(rest);
+                        local_names::is_declared_in(name, var.sym.name())
+                    })
+                };
+                self.function_mapping.retain(|name, _| {
+                    name != &qualified_name && !name.starts_with(&arity_prefix) && !local(name)
+                });
+                self.lazy_params_registry.retain(|name, _| {
+                    name != &qualified_name && !name.starts_with(&arity_prefix) && !local(name)
+                });
+                self.known_functions.retain(|name| {
+                    name != &qualified_name && !name.starts_with(&arity_prefix) && !local(name)
+                });
+                self.program
+                    .direct_locals
+                    .retain(|name, _| name != &qualified_name && !local(name));
+                self.capturing_local_functions
+                    .retain(|name| name != &qualified_name && !local(name));
                 self.core_lazy_function_names
                     .retain(|_, name| name != &qualified_name);
             }
@@ -1604,8 +1837,12 @@ impl Compiler {
     pub fn compile_program_unchecked(&mut self, program: &mut Program) -> Result<(), String> {
         let start_time = Instant::now();
 
-        crate::lang::compiler::placeholder_lowering::lower_program(program)
-            .map_err(|e| format!("Placeholder lowering failed: {:?}", e))?;
+        self.rename_local_declarations(program);
+        crate::lang::compiler::placeholder_lowering::lower_program(
+            program,
+            self.has_nested_declarations,
+        )
+        .map_err(|e| format!("Placeholder lowering failed: {:?}", e))?;
 
         // Extract lazy parameter info and known functions before bytecode compilation
         self.extract_lazy_params(program);
@@ -1641,8 +1878,9 @@ impl Compiler {
     /// Compile additional Hot code (like test invocation) into the existing program
     pub fn compile_additional_code(&mut self, code: &str) -> Result<(), String> {
         // Parse the additional code
-        let additional_program = crate::lang::parser::parse_hot(code)
+        let mut additional_program = crate::lang::parser::parse_hot(code)
             .map_err(|e| format!("Parser error in additional code: {}", e))?;
+        self.rename_local_declarations(&mut additional_program);
 
         // Compile the additional program into the existing bytecode
         let mut max_entry_register = self.program.entry_register_count;
@@ -1888,6 +2126,28 @@ impl Compiler {
         var: &Var,
         value: &Value,
     ) -> Result<RegisterId, String> {
+        if self.emitting_function_body {
+            return self.compile_variable_declaration_inner(var, value);
+        }
+        // A top-level binding's value may hold a block that binds names of
+        // its own (`r { inc (s) {...} inc("a") }`). A call by such a name
+        // reaches that local at runtime, as in a function body, so it is
+        // recorded as shadowing while the binding compiles (see
+        // `local_names`), and forgotten after it: the block's scope ends
+        // with it.
+        let local_names_len = self.local_names.len();
+        let saved = std::mem::replace(&mut self.compiling_top_level_value, true);
+        let result = self.compile_variable_declaration_inner(var, value);
+        self.compiling_top_level_value = saved;
+        self.local_names.truncate(local_names_len);
+        result
+    }
+
+    fn compile_variable_declaration_inner(
+        &mut self,
+        var: &Var,
+        value: &Value,
+    ) -> Result<RegisterId, String> {
         tracing::trace!(
             "Compiler: Compiling variable '{}' in namespace '{}' with value type: {:?}",
             var.sym.name(),
@@ -2057,27 +2317,8 @@ impl Compiler {
                     // Reserve a slot in program.functions with a placeholder FunctionInfo.
                     // This ensures the ID is stable even if sibling body compilation
                     // adds nested functions (lambdas) that consume intermediate IDs.
-                    let placeholder_info = FunctionInfo {
-                        name: function_name.to_string(),
-                        namespace: self.current_namespace.clone(),
-                        arity: fn_def.args.args.len() as u8,
-                        is_variadic: fn_def.args.variadic,
-                        param_names: fn_def
-                            .args
-                            .args
-                            .iter()
-                            .map(|a| a.var.sym.name().to_string())
-                            .collect(),
-                        param_types: vec![0; fn_def.args.args.len()],
-                        return_type: 0,
-                        lazy_params: vec![false; fn_def.args.args.len()],
-                        flow_type: None,
-                        instructions: Vec::new(),
-                        register_count: 10,
-                        moves: Vec::new(),
-                        source: source.clone(),
-                    };
-                    let reserved_id = self.program.add_function(placeholder_info);
+                    let reserved_id =
+                        self.reserve_function_slot(&function_name, fn_def, source.clone());
 
                     if owns_arity_key {
                         self.function_mapping.insert(arity_key.clone(), reserved_id);
@@ -2754,8 +2995,8 @@ impl Compiler {
             arity: fn_def.args.args.len() as u8,
             is_variadic: fn_def.args.variadic,
             param_names: param_names.clone(),
-            param_types: vec![0; fn_def.args.args.len()], // Default type IDs
-            return_type: 0,                               // Default return type
+            param_types: self.declared_param_types(&fn_def.args),
+            return_type: 0, // Default return type
             lazy_params,
             flow_type,
             instructions: Vec::new(),
@@ -2787,9 +3028,10 @@ impl Compiler {
         self.current_function_name = Some(function_name.to_string());
         self.current_function_id = Some(actual_function_id);
 
-        // Compile function body into separate instruction context
+        // Compile function body into separate instruction context. A
+        // check names a block function as it is written.
         let checks = self.signature_checks(
-            function_name,
+            local_names::block_function_written(function_name).unwrap_or(function_name),
             &fn_def.args,
             fn_def.return_type.as_deref(),
             fn_def.precondition.as_ref(),
@@ -2908,13 +3150,14 @@ impl Compiler {
         let keeps_result = lazy_params.first().copied().unwrap_or(false);
 
         // Update the pre-reserved FunctionInfo slot with full metadata
+        let param_types = self.declared_param_types(&fn_def.args);
         if let Some(func_info) = self.program.functions.get_mut(reserved_id as usize) {
             func_info.name = function_name.to_string();
             func_info.namespace = self.current_namespace.clone();
             func_info.arity = fn_def.args.args.len() as u8;
             func_info.is_variadic = fn_def.args.variadic;
             func_info.param_names = param_names.clone();
-            func_info.param_types = vec![0; fn_def.args.args.len()];
+            func_info.param_types = param_types;
             func_info.return_type = 0;
             func_info.lazy_params = lazy_params;
             func_info.flow_type = flow_type;
@@ -2941,9 +3184,10 @@ impl Compiler {
         self.current_function_name = Some(function_name.to_string());
         self.current_function_id = Some(reserved_id);
 
-        // Compile function body into separate instruction context
+        // Compile function body into separate instruction context. A
+        // check names a block function as it is written.
         let checks = self.signature_checks(
-            function_name,
+            local_names::block_function_written(function_name).unwrap_or(function_name),
             &fn_def.args,
             fn_def.return_type.as_deref(),
             fn_def.precondition.as_ref(),
@@ -3450,6 +3694,37 @@ impl Compiler {
                 });
                 Ok(reg)
             }
+            Value::Fn(function_defs)
+                if function_defs.len() > 1
+                    || function_defs.first().is_some_and(|def| def.args.variadic) =>
+            {
+                // A function value with more than one signature, or a
+                // variadic one: its signatures are registered under a name
+                // no source name can be, as a local function's are.
+                let function_name = format!(
+                    "{}/<lambda>@{}",
+                    self.current_namespace,
+                    self.program.functions.len()
+                );
+                let mut capture_vars = self.free_variables_of(function_defs);
+                for name in self.forward_function_captures(&capture_vars) {
+                    let bound_in_every_sig = function_defs.iter().all(|def| {
+                        def.args
+                            .args
+                            .iter()
+                            .any(|arg| arg.var.sym.name() == name.as_str())
+                    });
+                    if !capture_vars.contains(&name) && !bound_in_every_sig {
+                        capture_vars.push(name);
+                    }
+                }
+                capture_vars.sort();
+                let saved_own_local_body = self.own_local_body.take();
+                let ids = self.compile_local_signatures(&function_name, None, function_defs);
+                self.own_local_body = saved_own_local_body;
+                let ids = ids?;
+                self.load_overloaded_lambda(&function_name, function_defs, ids[0], capture_vars)
+            }
             Value::Fn(function_defs) => {
                 // Compile anonymous function into a LambdaInfo and return it boxed
                 if let Some(first_fn_def) = function_defs.first() {
@@ -3462,15 +3737,21 @@ impl Compiler {
                         .collect();
 
                     // Analyze free variables in the function body for closure capture
-                    let capture_vars = self.analyze_free_variables(&first_fn_def.body, &parameters);
+                    let mut capture_vars =
+                        self.analyze_free_variables(&first_fn_def.body, &parameters);
+                    for name in self.forward_function_captures(&capture_vars) {
+                        if !capture_vars.contains(&name) && !parameters.contains(&name) {
+                            capture_vars.push(name);
+                        }
+                    }
 
                     // Compile body to instructions using existing mechanism
                     // Lambdas don't have a named variable, so no source location from Var
-                    let function_id = self.compile_function_definition_and_get_id(
-                        "<lambda>",
-                        first_fn_def,
-                        None,
-                    )?;
+                    let saved_own_local_body = self.own_local_body.take();
+                    let function_id =
+                        self.compile_function_definition_and_get_id("<lambda>", first_fn_def, None);
+                    self.own_local_body = saved_own_local_body;
+                    let function_id = function_id?;
                     self.program.local_functions.insert(function_id);
 
                     // Extract compiled function instructions to build a LambdaInfo-like value
@@ -3481,25 +3762,23 @@ impl Compiler {
                         .cloned()
                         .ok_or_else(|| "Missing compiled function info".to_string())?;
 
-                    // Create closure environment placeholders (will be populated at runtime)
-                    let mut closure_env = AHashMap::new();
-                    for var_name in &capture_vars {
-                        closure_env.insert(var_name.clone(), crate::val::Val::Null);
-                    }
-
-                    let lambda_info = crate::lang::bytecode::LambdaInfo {
-                        parameters: func_info.param_names.clone(),
-                        instructions: func_info.instructions.clone(),
-                        register_count: func_info.register_count,
-                        moves: func_info.moves.clone(),
-                        capture_vars,
-                        closure_env,
-                        defining_namespace: func_info.namespace.clone(),
-                        is_lazy_param: false,
-                        structural_hash_cache: Default::default(),
-                        defining_frame: None,
-                        result_params: result_param_flags(&first_fn_def.args).unwrap_or_default(),
-                    };
+                    let lambda_info = crate::lang::bytecode::LambdaInfo::from(
+                        crate::lang::bytecode::LambdaParts {
+                            parameters: func_info.param_names.clone(),
+                            instructions: func_info.instructions.clone(),
+                            register_count: func_info.register_count,
+                            moves: func_info.moves.clone(),
+                            capture_vars,
+                            closure_env: AHashMap::new(),
+                            defining_namespace: func_info.namespace.clone(),
+                            is_lazy_param: false,
+                            structural_hash_cache: Default::default(),
+                            defining_frame: None,
+                            result_params: result_param_flags(&first_fn_def.args)
+                                .unwrap_or_default(),
+                            overloads: None,
+                        },
+                    );
 
                     // Add boxed LambdaInfo as a constant and load it
                     let reg = self.allocate_register();
@@ -4445,7 +4724,8 @@ impl Compiler {
             Value::Ref(Ref::Var(var_ref)) if var_ref.var.deep_path.is_some() => {
                 // Method call on a deep path (e.g., Shape.Circle({...}))
                 // First, compile the reference to get the function value (e.g., FunctionRef)
-                let function_value_reg = self.compile_reference(&Ref::Var(var_ref.clone()))?;
+                let function_value_reg =
+                    self.compile_reference_as(&Ref::Var(var_ref.clone()), true)?;
 
                 // Now use this as a dynamic function call
                 if has_spread {
@@ -4587,26 +4867,25 @@ impl Compiler {
                     }
                 }
 
-                // A function defined in another function's body is registered
-                // under its name, but only code inside that body can call it.
-                // Elsewhere the name is a local value, such as a parameter
-                // holding that function's closure: call the value.
-                let call_local_value = function_id
-                    .is_some_and(|id| self.program.local_functions.contains(&id))
-                    && !self
-                        .local_function_names
-                        .iter()
-                        .any(|name| name == function_name);
+                let call_local_value = self.should_call_local_value(function_name, function_id);
                 if call_local_value {
                     function_id = None;
                 }
+
+                let is_in_local_function_names = self
+                    .local_function_names
+                    .iter()
+                    .any(|name| name == function_name);
 
                 // The name a call by name carries. A bare name is looked up
                 // when the call runs, core functions first. The namespace's
                 // own function of a core function's name goes by its
                 // qualified name, which is that function or nothing.
                 let called_name = || {
-                    if shadows_core && !call_local_value {
+                    if shadows_core
+                        && !call_local_value
+                        && !(has_spread && is_in_local_function_names)
+                    {
                         qualified_function_name.clone()
                     } else {
                         function_name.to_string()
@@ -4622,8 +4901,10 @@ impl Compiler {
                         .program
                         .add_constant(Constant::Val(called_name().into()));
 
-                    // Load function name into register, or the local value
-                    if call_local_value {
+                    // Load function name into register, or the local value.
+                    // A local that shadows the name is loaded too: compiled
+                    // code keeps locals where a lookup by name can't see.
+                    if call_local_value || shadowed_by_local || is_in_local_function_names {
                         self.emit_instruction(Instruction::LoadVar {
                             dest: function_name_reg,
                             var_name: function_name_constant,
@@ -5026,19 +5307,21 @@ impl Compiler {
             let moves = self.plan_moves(&lambda_instructions, &[]);
 
             // Create the lambda info
-            let lambda_info = crate::lang::bytecode::LambdaInfo {
-                parameters: vec![],
-                instructions: lambda_instructions,
-                register_count: 1,
-                moves,
-                capture_vars: vec![capture_name],
-                closure_env: AHashMap::new(),
-                defining_namespace: self.current_namespace.clone(),
-                is_lazy_param: true,
-                structural_hash_cache: Default::default(),
-                defining_frame: None,
-                result_params: Vec::new(),
-            };
+            let lambda_info =
+                crate::lang::bytecode::LambdaInfo::from(crate::lang::bytecode::LambdaParts {
+                    parameters: vec![],
+                    instructions: lambda_instructions,
+                    register_count: 1,
+                    moves,
+                    capture_vars: vec![capture_name],
+                    closure_env: AHashMap::new(),
+                    defining_namespace: self.current_namespace.clone(),
+                    is_lazy_param: true,
+                    structural_hash_cache: Default::default(),
+                    defining_frame: None,
+                    result_params: Vec::new(),
+                    overloads: None,
+                });
 
             // Store lambda as constant and load it
             let lambda_val = Val::Box(Box::new(lambda_info));
@@ -5170,8 +5453,9 @@ impl Compiler {
                                 .or_else(|| self.function_mapping.get(function_name))
                         })
                         .copied()
-                        // A function defined in another function's body is
-                        // callable by id only from inside that body.
+                        // A function defined in a block at the top of a
+                        // namespace is callable by id only from inside that
+                        // block (see `call_local_value`).
                         .filter(|id| {
                             !self.program.local_functions.contains(id)
                                 || self
@@ -5181,7 +5465,7 @@ impl Compiler {
                         })
                 };
 
-                if shadowed_by_local {
+                if shadowed_by_local || self.should_call_local_value(function_name, function_id) {
                     // Call the local's value (see `compile_function_call`).
                     let function_reg = self.allocate_register();
                     let name_constant = self
@@ -5310,8 +5594,16 @@ impl Compiler {
             .map(|arg| arg.var.sym.name().to_string())
             .collect();
 
-        // Analyze lambda body for free variables (closure capture)
-        let capture_vars = self.analyze_free_variables(&lambda.body, &parameters);
+        // Analyze lambda body for free variables (closure capture). A
+        // function declared further down the enclosing body has no closure
+        // yet: the lambda captures what it reads, as a function declared
+        // here would (see `local_function_captures`).
+        let mut capture_vars = self.analyze_free_variables(&lambda.body, &parameters);
+        for name in self.forward_function_captures(&capture_vars) {
+            if !capture_vars.contains(&name) && !parameters.contains(&name) {
+                capture_vars.push(name);
+            }
+        }
 
         tracing::trace!(
             "Compiler: Lambda parameters: {:?}, captured variables: {:?}",
@@ -5329,6 +5621,8 @@ impl Compiler {
         // The enclosing body's proofs don't reach into a lambda.
         let saved_proven = std::mem::take(&mut self.proven_params);
         let saved_bindings = self.enclosing_bindings.len();
+        let saved_lambda_body = std::mem::replace(&mut self.lambda_body, true);
+        let saved_own_local_body = self.own_local_body.take();
         self.next_register = 0;
         self.enclosing_bindings.extend(parameters.iter().cloned());
         self.in_tail_position = false;
@@ -5375,15 +5669,9 @@ impl Compiler {
         self.proven_params = saved_proven;
         self.enclosing_bindings.truncate(saved_bindings);
         self.local_names.truncate(saved_local_names_len);
+        self.lambda_body = saved_lambda_body;
+        self.own_local_body = saved_own_local_body;
         let lambda_instructions = lambda_instructions?;
-
-        // Create closure environment by capturing current variable values
-        let mut closure_env = AHashMap::new();
-        for var_name in &capture_vars {
-            // For now, we'll populate the closure environment at runtime
-            // The compiler just identifies what needs to be captured
-            closure_env.insert(var_name.clone(), crate::val::Val::Null);
-        }
 
         // Create LambdaInfo structure with proper closure capture
         // register_count must be >= highest register used in instructions + 1
@@ -5416,19 +5704,21 @@ impl Compiler {
 
         let moves = self.plan_moves(&lambda_instructions, &parameters);
 
-        let lambda_info = crate::lang::bytecode::LambdaInfo {
-            parameters: parameters.clone(),
-            instructions: lambda_instructions,
-            register_count,
-            moves,
-            capture_vars,
-            closure_env,
-            defining_namespace: self.current_namespace.clone(),
-            is_lazy_param,
-            structural_hash_cache: Default::default(),
-            defining_frame: None,
-            result_params: result_param_flags(&lambda.args).unwrap_or_default(),
-        };
+        let lambda_info =
+            crate::lang::bytecode::LambdaInfo::from(crate::lang::bytecode::LambdaParts {
+                parameters: parameters.clone(),
+                instructions: lambda_instructions,
+                register_count,
+                moves,
+                capture_vars,
+                closure_env: AHashMap::new(),
+                defining_namespace: self.current_namespace.clone(),
+                is_lazy_param,
+                structural_hash_cache: Default::default(),
+                defining_frame: None,
+                result_params: result_param_flags(&lambda.args).unwrap_or_default(),
+                overloads: None,
+            });
 
         // Create a boxed LambdaInfo value
         let lambda_val = Val::Box(Box::new(lambda_info));
@@ -5457,11 +5747,43 @@ impl Compiler {
         self.compile_lambda_internal(lambda, false)
     }
 
-    /// Compile an expression as a zero-arg thunk for deferred/parallel execution.
-    /// Returns a register containing the LambdaInfo thunk.
-    fn compile_expression_as_thunk(&mut self, expr: &Value) -> Result<RegisterId, String> {
+    /// Compile the value of a binding as a zero-arg thunk for parallel
+    /// execution. Returns a register containing the LambdaInfo thunk. A
+    /// typed binding (`a: Pos …`) checks its value as it would outside it.
+    fn compile_binding_as_thunk(
+        &mut self,
+        expr: &Value,
+        binding: Option<&crate::lang::ast::Var>,
+    ) -> Result<RegisterId, String> {
         // Analyze expression for free variables that need to be captured
-        let capture_vars = self.analyze_free_variables_in_value(expr);
+        let mut capture_vars = self.analyze_free_variables_in_value(expr);
+        // The closure of a type declared in a body takes what its
+        // constructors read, and the types its fields name, where it is
+        // made, which is where the thunk runs: the thunk brings them.
+        if let (Value::TypeDef(type_def), Some(var)) = (expr, binding)
+            && (self.in_function_body() || local_names::is_local_name(var.sym.name()))
+        {
+            let type_name = var.sym.name();
+            let constructors = self
+                .local_function_defs
+                .get(&self.qualify_in_current_namespace(type_name))
+                .or(type_def.constructor_functions.as_ref());
+            let mut reads = match constructors {
+                Some(constructors) => self.local_function_captures(type_name, constructors),
+                None => Vec::new(),
+            };
+            reads.extend(self.through_local_enums(local_types_named(type_def)));
+            for name in reads {
+                if name != type_name && !capture_vars.contains(&name) {
+                    capture_vars.push(name);
+                }
+            }
+        }
+        for name in self.forward_function_captures(&capture_vars) {
+            if !capture_vars.contains(&name) {
+                capture_vars.push(name);
+            }
+        }
 
         tracing::trace!(
             "Compiler: Creating thunk for expression, captured variables: {:?}",
@@ -5471,6 +5793,11 @@ impl Compiler {
         // Save current entry point instructions
         let saved_instructions = std::mem::take(&mut self.program.entry_point);
         let saved_next_register = self.next_register;
+        // A branch of a function body's flow is still in that body: a type
+        // it declares is local, as in a lambda.
+        let in_body = self.in_function_body();
+        let saved_lambda_body = std::mem::replace(&mut self.lambda_body, in_body);
+        let saved_own_local_body = self.own_local_body.take();
         let saved_function_name = self.current_function_name.take();
         let saved_function_id = self.current_function_id.take();
         let saved_tail_position = self.in_tail_position;
@@ -5487,7 +5814,24 @@ impl Compiler {
         let saved_local_names_len = self.local_names.len();
 
         let thunk_instructions: Result<Vec<Instruction>, String> = (|| {
-            let body_reg = self.compile_value(expr)?;
+            let body_reg = match (expr, binding) {
+                // A function declared in a parallel flow is compiled as one
+                // declared in a serial flow is: registered under its name,
+                // so a function declared above reaches it from a branch
+                // that runs before this one has bound it.
+                (Value::Fn(function_defs), Some(var)) => {
+                    self.compile_named_function_in_flow(var.sym.name(), function_defs)?
+                }
+                // A type takes the name it is bound to, as in a serial flow.
+                (Value::TypeDef(type_def), Some(var)) => {
+                    self.compile_type_constructor(var.sym.name(), type_def, false)?
+                }
+                _ => self.compile_value(expr)?,
+            };
+            let body_reg = match binding {
+                Some(var) => self.constrain_binding(var, expr, body_reg),
+                None => body_reg,
+            };
             self.emit_instruction(Instruction::Return { value: body_reg });
             Ok(std::mem::take(&mut self.program.entry_point))
         })();
@@ -5502,6 +5846,8 @@ impl Compiler {
         self.emitting_function_body = saved_emitting_function_body;
         self.proven_params = saved_proven;
         self.enclosing_bindings.truncate(saved_bindings);
+        self.lambda_body = saved_lambda_body;
+        self.own_local_body = saved_own_local_body;
         let thunk_instructions = thunk_instructions?;
 
         // Calculate register count for the thunk
@@ -5533,28 +5879,24 @@ impl Compiler {
         // counter covers every register the thunk allocated.
         let thunk_register_count = std::cmp::max(body_next_register, max_reg_in_instructions + 1);
 
-        // Create closure environment
-        let mut closure_env = AHashMap::new();
-        for var_name in &capture_vars {
-            closure_env.insert(var_name.clone(), crate::val::Val::Null);
-        }
-
         let moves = self.plan_moves(&thunk_instructions, &[]);
 
         // Create LambdaInfo structure (zero parameters = thunk)
-        let thunk_info = crate::lang::bytecode::LambdaInfo {
-            parameters: Vec::new(), // Zero args - this is a thunk
-            instructions: thunk_instructions,
-            register_count: thunk_register_count,
-            moves,
-            capture_vars,
-            closure_env,
-            defining_namespace: self.current_namespace.clone(),
-            is_lazy_param: false,
-            structural_hash_cache: Default::default(),
-            defining_frame: None,
-            result_params: Vec::new(),
-        };
+        let thunk_info =
+            crate::lang::bytecode::LambdaInfo::from(crate::lang::bytecode::LambdaParts {
+                parameters: Vec::new(), // Zero args - this is a thunk
+                instructions: thunk_instructions,
+                register_count: thunk_register_count,
+                moves,
+                capture_vars,
+                closure_env: AHashMap::new(),
+                defining_namespace: self.current_namespace.clone(),
+                is_lazy_param: false,
+                structural_hash_cache: Default::default(),
+                defining_frame: None,
+                result_params: Vec::new(),
+                overloads: None,
+            });
 
         // Create a boxed LambdaInfo value
         let thunk_val = Val::Box(Box::new(thunk_info));
@@ -5688,10 +6030,14 @@ impl Compiler {
             Value::Val(val, _) => {
                 self.collect_free_variables_in_val_for_value(val, free_vars);
             }
+            // A function value captures its free variables where it is
+            // made, which is where the thunk runs: the thunk brings them.
+            Value::Fn(function_defs) => {
+                free_vars.extend(self.free_variables_of(function_defs));
+            }
             // These don't contain free variables
             Value::TypeDef(_)
             | Value::TypeImplementation(_)
-            | Value::Fn(_)
             | Value::Unbound(_)
             | Value::VariadicExpansion(_)
             | Value::Placeholder(_) => {}
@@ -5732,9 +6078,13 @@ impl Compiler {
     /// entry.
     fn plan_moves(&self, instructions: &[Instruction], parameters: &[String]) -> Vec<u8> {
         let program = &self.program;
-        let moves = crate::lang::moves::plan(instructions, parameters, &program.constants, &|id| {
-            program.local_functions.contains(&id)
-        });
+        let moves = crate::lang::moves::plan_with_functions(
+            instructions,
+            parameters,
+            &program.constants,
+            &program.functions,
+            &|id| program.local_functions.contains(&id),
+        );
         // The compiler writes an argument register for one call, so a plan
         // moves every call's arguments. A call it leaves copying them
         // means a register is read where this compiler never read one.
@@ -5765,6 +6115,384 @@ impl Compiler {
         self.function_mapping.contains_key(name) || self.core_functions.contains_key(name)
     }
 
+    /// Reserve a slot in `program.functions` for a function to compile.
+    fn reserve_function_slot(
+        &mut self,
+        function_name: &str,
+        fn_def: &FnDef,
+        source: Option<crate::lang::bytecode::SourceLocation>,
+    ) -> FunctionId {
+        let placeholder_info = FunctionInfo {
+            name: function_name.to_string(),
+            namespace: self.current_namespace.clone(),
+            arity: fn_def.args.args.len() as u8,
+            is_variadic: fn_def.args.variadic,
+            param_names: fn_def
+                .args
+                .args
+                .iter()
+                .map(|a| a.var.sym.name().to_string())
+                .collect(),
+            param_types: self.declared_param_types(&fn_def.args),
+            return_type: 0,
+            lazy_params: vec![false; fn_def.args.args.len()],
+            flow_type: None,
+            instructions: Vec::new(),
+            register_count: 10,
+            moves: Vec::new(),
+            source,
+        };
+        self.program.add_function(placeholder_info)
+    }
+
+    /// Whether a call of the function `name` goes through its closure
+    /// rather than to the function registered under its name.
+    ///
+    /// A function declared in a body reads its definer's locals. Its
+    /// closure holds them as they were at its declaration. The registered
+    /// function finds them by name in whatever is running when it is
+    /// called: a parameter of a lambda that calls it would stand in for
+    /// one, and none are left once the definer has returned. Only a call
+    /// in its own body goes to the registered function, where the running
+    /// call already has them.
+    fn qualify_in_current_namespace(&self, name: &str) -> String {
+        if self.current_namespace.starts_with("::") {
+            format!("{}/{}", self.current_namespace, name)
+        } else {
+            format!("::{}/{}", self.current_namespace, name)
+        }
+    }
+
+    fn calls_closure(&self, name: &str) -> bool {
+        let qualified = self.qualify_in_current_namespace(name);
+        self.capturing_local_functions.contains(&qualified)
+            && self.own_local_body.as_deref() != Some(name)
+    }
+
+    /// Whether a call to `function_name` (when `function_id` was looked up in
+    /// `function_mapping`) must load `function_name` from scope via `LoadVar`
+    /// rather than calling by ID or bare-name `LoadConst`.
+    fn should_call_local_value(
+        &self,
+        function_name: &str,
+        function_id: Option<FunctionId>,
+    ) -> bool {
+        if function_id.is_some_and(|id| self.program.local_functions.contains(&id))
+            && !self
+                .local_function_names
+                .iter()
+                .any(|name| name == function_name)
+        {
+            return true;
+        }
+        if function_id.is_some() && self.calls_closure(function_name) {
+            return true;
+        }
+        if local_names::is_local_name(function_name)
+            && !function_name.contains('.')
+            && self.own_local_body.as_deref() != Some(function_name)
+        {
+            let qualified = self.qualify_in_current_namespace(function_name);
+            if self.local_function_defs.contains_key(&qualified)
+                && (function_id.is_none()
+                    || self.capturing_local_functions.contains(&qualified)
+                    || !self
+                        .local_function_names
+                        .iter()
+                        .any(|name| name == function_name))
+            {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// The free variables of a function's definitions together.
+    fn free_variables_of(&self, function_defs: &[FnDef]) -> Vec<String> {
+        let mut free: Vec<String> = Vec::new();
+        for fn_def in function_defs {
+            let parameters: Vec<String> = fn_def
+                .args
+                .args
+                .iter()
+                .map(|arg| arg.var.sym.name().to_string())
+                .collect();
+            for name in self.analyze_free_variables(&fn_def.body, &parameters) {
+                if !free.contains(&name) {
+                    free.push(name);
+                }
+            }
+        }
+        free
+    }
+
+    /// What the closure of the function `var_name` declared in a body
+    /// captures: its free variables, and those of the functions it reaches
+    /// through one declared further down the body.
+    ///
+    /// A function declared above it is captured as a closure, which holds
+    /// what that function reads. One declared below has no closure yet
+    /// when this one is created. While the body's call is live the name
+    /// is found there. Afterwards the function registered under the name
+    /// stands in (see the VM's `load_variable`), and reads its variables
+    /// from this closure.
+    fn local_function_captures(&self, var_name: &str, function_defs: &[FnDef]) -> Vec<String> {
+        let mut captures = self.free_variables_of(function_defs);
+        let is_declared =
+            |name: &str| name == var_name || self.local_function_names.iter().any(|f| f == name);
+        let mut reached: Vec<String> = Vec::new();
+        let mut pending: Vec<String> = captures
+            .iter()
+            .filter(|name| !is_declared(name))
+            .cloned()
+            .collect();
+        while let Some(name) = pending.pop() {
+            if name == var_name || reached.contains(&name) {
+                continue;
+            }
+            let qualified = self.qualify_in_current_namespace(&name);
+            let Some(defs) = self.local_function_defs.get(&qualified) else {
+                continue;
+            };
+            for free in self.free_variables_of(defs) {
+                if local_names::is_local_name(&free) {
+                    pending.push(free.clone());
+                }
+                if !captures.contains(&free) {
+                    captures.push(free);
+                }
+            }
+            reached.push(name);
+        }
+        captures.sort();
+        captures
+    }
+
+    /// What the functions among `free` that are declared further down the
+    /// enclosing body read, and those they reach in turn.
+    fn forward_function_captures(&self, free: &[String]) -> Vec<String> {
+        let mut captures: Vec<String> = Vec::new();
+        let mut reached: Vec<String> = Vec::new();
+        let mut pending: Vec<String> = free
+            .iter()
+            .filter(|name| {
+                local_names::is_local_name(name)
+                    && !self.local_function_names.iter().any(|f| f == *name)
+            })
+            .cloned()
+            .collect();
+        while let Some(name) = pending.pop() {
+            if reached.contains(&name) {
+                continue;
+            }
+            let qualified = self.qualify_in_current_namespace(&name);
+            if let Some(defs) = self.local_function_defs.get(&qualified) {
+                for read in self.free_variables_of(defs) {
+                    if local_names::is_local_name(&read) {
+                        pending.push(read.clone());
+                    }
+                    if !captures.contains(&read) {
+                        captures.push(read);
+                    }
+                }
+            }
+            reached.push(name);
+        }
+        captures
+    }
+
+    /// Record whether the function `var_name` declared in a body reads a
+    /// local of that body (see `calls_closure`): a parameter, a variable,
+    /// or another function declared there that does.
+    fn note_local_captures(&mut self, var_name: &str, captures: &[String]) {
+        let reads_definer = captures.iter().any(|name| {
+            if name == var_name {
+                return false;
+            }
+            if self.local_function_names.contains(name) {
+                let dep_qualified = self.qualify_in_current_namespace(name);
+                return self.capturing_local_functions.contains(&dep_qualified);
+            }
+            // A declaration further down the body: unknown yet.
+            self.is_enclosing_binding(name)
+                || self.is_local_name(name)
+                || local_names::is_local_name(name)
+        });
+        if reads_definer {
+            let qualified = self.qualify_in_current_namespace(var_name);
+            self.capturing_local_functions.insert(qualified);
+        }
+    }
+
+    /// A name of its own for the signatures of a function declared, as
+    /// `written` (`::ns/h`), in a block at the top of a namespace: `::ns/h@1`
+    /// for the first such declaration the program holds, `::ns/h@2` for the
+    /// next. It reads as a local declaration's name does, so messages show
+    /// the function as it is written (see `local_names`), and no function
+    /// declared in a body has it: an owner there is a function's name.
+    fn block_function_name(&mut self, written: &str) -> String {
+        let mut count = 1;
+        loop {
+            let given = local_names::block_function_name(written, count);
+            let prefix = format!("{given}/");
+            if !self
+                .function_mapping
+                .keys()
+                .any(|key| key.starts_with(&prefix))
+            {
+                if let Some(short) = given.rsplit('/').next() {
+                    self.local_declarations.push(short.to_string());
+                }
+                return given;
+            }
+            count += 1;
+        }
+    }
+
+    /// Compile the signatures of a function declared in a body that has
+    /// more than one, or a variadic one, as a top-level function's are:
+    /// each registered under its arity and its signature before any body
+    /// is compiled. Returns their IDs in declaration order.
+    ///
+    /// `written` is the name a block function is written with, when
+    /// `function_name` is another (see `block_function_name`): a call by it
+    /// reaches these signatures from here on.
+    fn compile_local_signatures(
+        &mut self,
+        function_name: &str,
+        written: Option<&str>,
+        function_defs: &[FnDef],
+    ) -> Result<Vec<FunctionId>, String> {
+        // An untyped overload owns its arity's key (see the top-level case).
+        let untyped_arities: Vec<usize> = function_defs
+            .iter()
+            .filter(|fn_def| {
+                self.create_function_signature(function_name, fn_def)
+                    == format!("{}/{}", function_name, fn_def.args.args.len())
+            })
+            .map(|fn_def| fn_def.args.args.len())
+            .collect();
+        let mut ids = Vec::with_capacity(function_defs.len());
+        for fn_def in function_defs {
+            let arity = fn_def.args.args.len();
+            let arity_key = format!("{}/{}", function_name, arity);
+            let signature = self.create_function_signature(function_name, fn_def);
+            let owns_arity_key = signature == arity_key || !untyped_arities.contains(&arity);
+            let reserved_id = self.reserve_function_slot(function_name, fn_def, None);
+            if let Some(written) = written {
+                if owns_arity_key {
+                    self.function_mapping
+                        .insert(format!("{written}/{arity}"), reserved_id);
+                }
+                self.function_mapping
+                    .insert(self.create_function_signature(written, fn_def), reserved_id);
+            }
+            if owns_arity_key {
+                self.function_mapping.insert(arity_key, reserved_id);
+            }
+            self.function_mapping.insert(signature, reserved_id);
+            self.program.local_functions.insert(reserved_id);
+            ids.push(reserved_id);
+        }
+        for (fn_def, &reserved_id) in function_defs.iter().zip(&ids) {
+            self.compiling_local_functions.insert(reserved_id);
+            let compiled = self.compile_function_definition_with_reserved_id(
+                function_name,
+                fn_def,
+                None,
+                reserved_id,
+            );
+            self.compiling_local_functions.remove(&reserved_id);
+            compiled?;
+        }
+        Ok(ids)
+    }
+
+    /// The types a call's arguments must already have for the closure of
+    /// the function `var_name`, declared in a body, to run its code itself
+    /// (see `BytecodeProgram::direct_locals`): one per parameter, empty for
+    /// any type.
+    ///
+    /// `None` when every call needs what the function's dispatch does: a
+    /// choice of signature, a lazy or `Result` parameter, an arrow to a
+    /// declared type, or a frame apart from the closure's captures for a
+    /// call back to itself.
+    fn direct_parameters(&self, var_name: &str, function_defs: &[FnDef]) -> Option<Vec<String>> {
+        const PLAIN: [&str; 4] = ["Int", "Dec", "Str", "Bool"];
+        let [fn_def] = function_defs else {
+            return None;
+        };
+        let plain_return = match fn_def.return_type.as_deref() {
+            None | Some("Any") => true,
+            Some(declared) => PLAIN.contains(&declared),
+        };
+        if fn_def.args.variadic
+            || !plain_return
+            || result_param_flags(&fn_def.args).is_some()
+            || self
+                .free_variables_of(function_defs)
+                .iter()
+                .any(|name| name == var_name || local_names::is_local_name(name))
+        {
+            return None;
+        }
+        fn_def
+            .args
+            .args
+            .iter()
+            .map(|arg| match arg.type_annotation.as_deref() {
+                _ if arg.lazy => None,
+                None | Some("Any") => Some(String::new()),
+                Some(declared) => PLAIN.contains(&declared).then(|| declared.to_string()),
+            })
+            .collect()
+    }
+
+    /// Load the closure of a function declared in a body that a lambda's
+    /// executor can't run as it is (see `LambdaInfo::overloads`): a call of
+    /// it goes to the signature a call of `function_name` would.
+    fn load_overloaded_lambda(
+        &mut self,
+        function_name: &str,
+        function_defs: &[FnDef],
+        first_id: FunctionId,
+        capture_vars: Vec<String>,
+    ) -> Result<RegisterId, String> {
+        let func_info = self
+            .program
+            .functions
+            .get(first_id as usize)
+            .cloned()
+            .ok_or_else(|| "Missing compiled function info".to_string())?;
+        let lambda_info =
+            crate::lang::bytecode::LambdaInfo::from(crate::lang::bytecode::LambdaParts {
+                parameters: func_info.param_names,
+                instructions: func_info.instructions,
+                register_count: func_info.register_count,
+                moves: func_info.moves,
+                capture_vars,
+                closure_env: AHashMap::new(),
+                defining_namespace: func_info.namespace,
+                is_lazy_param: false,
+                structural_hash_cache: Default::default(),
+                defining_frame: None,
+                result_params: function_defs
+                    .first()
+                    .and_then(|fn_def| result_param_flags(&fn_def.args))
+                    .unwrap_or_default(),
+                overloads: Some(function_name.to_string()),
+            });
+        let reg = self.allocate_register();
+        let constant_id = self
+            .program
+            .add_constant(Constant::Val(Val::Box(Box::new(lambda_info))));
+        self.emit_instruction(Instruction::LoadConst {
+            dest: reg,
+            constant: constant_id,
+        });
+        Ok(reg)
+    }
+
     /// Compile a named function definition inside a flow (local function)
     /// This registers the function properly for TCO support
     fn compile_named_function_in_flow(
@@ -5773,8 +6501,40 @@ impl Compiler {
         function_defs: &[crate::lang::ast::FnDef],
     ) -> Result<RegisterId, String> {
         if let Some(first_fn_def) = function_defs.first() {
-            // Create the qualified function name
-            let function_name = format!("{}/{}", self.current_namespace, var_name);
+            // The name its signatures are registered under. A function
+            // declared in a block at the top of a namespace is a variable
+            // of the namespace under the name it is written with, which a
+            // later block, or a later compilation of the session, may bind
+            // again. Its signatures get a name of their own, so its value
+            // reaches them whatever the written name means by then; a call
+            // by the written name finds them through keys of that name.
+            let written = format!("{}/{}", self.current_namespace, var_name);
+            let block_function = !local_names::is_local_name(var_name);
+            let function_name = if block_function {
+                self.block_function_name(&written)
+            } else {
+                written.clone()
+            };
+            let written = block_function.then_some(written.as_str());
+            // What its closure captures (before its name joins
+            // `local_function_names`: it is not declared above itself).
+            let capture_vars = self.local_function_captures(var_name, function_defs);
+            self.note_local_captures(var_name, &capture_vars);
+            if function_defs.len() > 1 || first_fn_def.args.variadic {
+                // References to it by name load its closure (see
+                // `local_function_names`).
+                self.local_function_names.push(var_name.to_string());
+                let enclosing_body = self.own_local_body.replace(var_name.to_string());
+                let ids = self.compile_local_signatures(&function_name, written, function_defs);
+                self.own_local_body = enclosing_body;
+                let ids = ids?;
+                return self.load_overloaded_lambda(
+                    &function_name,
+                    function_defs,
+                    ids[0],
+                    capture_vars,
+                );
+            }
             let arity = first_fn_def.args.args.len();
             let arity_key = format!("{}/{}", function_name, arity);
             let signature = self.create_function_signature(&function_name, first_fn_def);
@@ -5785,10 +6545,14 @@ impl Compiler {
 
             // Pre-register the function ID for TCO (before compiling the body)
             let placeholder_id = self.program.functions.len() as FunctionId;
-            self.function_mapping
-                .insert(arity_key.clone(), placeholder_id);
-            self.function_mapping
-                .insert(signature.clone(), placeholder_id);
+            let mut keys = vec![arity_key, signature];
+            if let Some(written) = written {
+                keys.push(format!("{written}/{arity}"));
+                keys.push(self.create_function_signature(written, first_fn_def));
+            }
+            for key in &keys {
+                self.function_mapping.insert(key.clone(), placeholder_id);
+            }
 
             tracing::trace!(
                 "Compiler: Pre-registering local function '{}' for TCO with ID {}",
@@ -5796,67 +6560,48 @@ impl Compiler {
                 placeholder_id
             );
 
-            // Extract parameter names for free variable analysis
-            let parameters: Vec<String> = first_fn_def
-                .args
-                .args
-                .iter()
-                .map(|arg| arg.var.sym.name().to_string())
-                .collect();
-
-            // Analyze free variables in the function body for closure capture
-            let capture_vars = self.analyze_free_variables(&first_fn_def.body, &parameters);
-
-            // Compile body to instructions with proper function context
+            // Compile body to instructions with proper function context. Its
+            // calls to itself take no proofs from a top-level function of
+            // its name.
+            self.compiling_local_functions.insert(placeholder_id);
+            let enclosing_body = self.own_local_body.replace(var_name.to_string());
             let function_id =
-                self.compile_function_definition_and_get_id(&function_name, first_fn_def, None)?;
+                self.compile_function_definition_and_get_id(&function_name, first_fn_def, None);
+            self.own_local_body = enclosing_body;
+            self.compiling_local_functions.remove(&placeholder_id);
+            let function_id = function_id?;
 
             // Update function mapping if the ID changed
             if function_id != placeholder_id {
-                self.function_mapping.insert(arity_key, function_id);
-                self.function_mapping.insert(signature, function_id);
+                for key in keys {
+                    self.function_mapping.insert(key, function_id);
+                }
             }
             self.program.local_functions.insert(function_id);
 
-            // Extract compiled function instructions to build a LambdaInfo-like value
-            let func_info = self
+            // A body that calls itself in tail position runs as a function
+            // does, which its TailCall needs, also through its value.
+            let calls_itself_last = self
                 .program
                 .functions
                 .get(function_id as usize)
-                .cloned()
-                .ok_or_else(|| "Missing compiled function info".to_string())?;
-
-            // Create closure environment placeholders (will be populated at runtime)
-            let mut closure_env = AHashMap::new();
-            for var_name in &capture_vars {
-                closure_env.insert(var_name.clone(), crate::val::Val::Null);
+                .is_some_and(|info| {
+                    info.instructions
+                        .iter()
+                        .any(|instruction| matches!(instruction, Instruction::TailCall { .. }))
+                });
+            // Its value carries `overloads: Some(function_name)` so
+            // wrong-arity calls, implicit arrows, and `fn match` Result
+            // parameters dispatch through `execute_overloaded_lambda`, while
+            // leaf functions admitted into `direct_locals` run directly.
+            if !calls_itself_last
+                && let Some(types) = self.direct_parameters(var_name, function_defs)
+            {
+                self.program
+                    .direct_locals
+                    .insert(function_name.clone(), types);
             }
-
-            let lambda_info = crate::lang::bytecode::LambdaInfo {
-                parameters: func_info.param_names.clone(),
-                instructions: func_info.instructions.clone(),
-                register_count: func_info.register_count,
-                moves: func_info.moves.clone(),
-                capture_vars,
-                closure_env,
-                defining_namespace: func_info.namespace.clone(),
-                is_lazy_param: false,
-                structural_hash_cache: Default::default(),
-                defining_frame: None,
-                result_params: result_param_flags(&first_fn_def.args).unwrap_or_default(),
-            };
-
-            // Add boxed LambdaInfo as a constant and load it
-            let reg = self.allocate_register();
-            let constant_id = self
-                .program
-                .add_constant(Constant::Val(Val::Box(Box::new(lambda_info))));
-            self.emit_instruction(Instruction::LoadConst {
-                dest: reg,
-                constant: constant_id,
-            });
-
-            Ok(reg)
+            self.load_overloaded_lambda(&function_name, function_defs, function_id, capture_vars)
         } else {
             let reg = self.allocate_register();
             let constant_id = self.program.add_constant(Constant::Val(Val::Null));
@@ -5875,13 +6620,8 @@ impl Compiler {
     /// leave Maps to the default constructor.
     fn map_param_rank(annotation: &str) -> Option<u8> {
         let members = crate::lang::ast::split_top_level(annotation, '|');
-        let takes_map = members.iter().any(|member| {
-            let member = member.trim_end_matches('?');
-            let name = member.split('<').next().unwrap_or(member).trim();
-            matches!(name, "Map" | "::hot::type/Map")
-        });
         let exact = members.len() == 1 && !annotation.trim_end().ends_with('?');
-        takes_map.then_some(if exact { 0 } else { 1 })
+        named_args::takes_map(annotation).then_some(if exact { 0 } else { 1 })
     }
 
     /// Compile a type definition as a callable constructor function
@@ -5904,6 +6644,11 @@ impl Compiler {
     ) -> Result<RegisterId, String> {
         tracing::trace!("Compiler: Creating type constructor for '{}'", type_name);
         tracing::trace!("Compiler: Type def: {:?}", type_def);
+
+        let qualified = format!("{}/{}", self.current_namespace, type_name);
+        if let Some(meta) = self.type_meta_of(&qualified, type_def) {
+            self.record_type_meta(qualified.clone(), meta);
+        }
 
         // Handle variant union types specially
         if let Some(variants) = &type_def.variants {
@@ -5941,10 +6686,44 @@ impl Compiler {
         // compiles each declaration. The custom constructors keep the default
         // constructor of the declaration with the fields.
         let custom_with_default = type_def.constructor_functions.is_some() && !is_core_type;
+        // A newtype with custom constructors (`Lbl type Str` with `Lbl type
+        // fn (n: Int)`) keeps its default constructor for its base, under
+        // the key of a constructor taking the base: `Lbl("a")` reaches it
+        // unless a custom constructor takes a `Str` itself. Its declarations
+        // may come in either order, so the default is built from both.
+        let newtype_def = if is_core_type || has_struct_fields || type_def.variants.is_some() {
+            None
+        } else {
+            // A type declared in a block at the top of a namespace is known
+            // by this declaration alone.
+            self.constraint_type_defs
+                .get(&qualified)
+                .or_else(|| self.in_function_body().then_some(type_def))
+                .filter(|def| {
+                    def.constructor_functions.is_some()
+                        && def.type_alias.is_some()
+                        && def.fields.is_none()
+                        && def.variants.is_none()
+                })
+                .cloned()
+        };
+        let newtype_base_key = newtype_def.as_ref().and_then(|def| {
+            def.type_alias.as_ref().map(|base| {
+                format!(
+                    "{}/1:{}",
+                    constructor_name,
+                    self.signature_param_type(&base.to_string())
+                )
+            })
+        });
         let declared_default = if has_struct_fields || !custom_with_default {
             None
         } else {
-            self.function_mapping.get(&map_typed_key).copied()
+            newtype_base_key
+                .as_ref()
+                .and_then(|key| self.function_mapping.get(key))
+                .or_else(|| self.function_mapping.get(&map_typed_key))
+                .copied()
         };
         let mut default_map_constructor = declared_default;
 
@@ -5953,13 +6732,23 @@ impl Compiler {
                 "Compiler: Creating default Map constructor for type '{}'",
                 constructor_name
             );
-            let default_fn_id =
-                self.create_default_type_constructor(&constructor_name, type_def)?;
+            let default_fn_id = self.create_default_type_constructor(
+                &constructor_name,
+                newtype_def.as_ref().unwrap_or(type_def),
+            )?;
+            if let Some(key) = &newtype_base_key {
+                self.function_mapping
+                    .entry(key.clone())
+                    .or_insert(default_fn_id);
+            }
             default_map_constructor = Some(default_fn_id);
 
-            // Register with type-specific key so it can be found when arg is a Map
-            self.function_mapping
-                .insert(map_typed_key.clone(), default_fn_id);
+            // Register with type-specific key so it can be found when arg is
+            // a Map. A newtype's default takes its base instead.
+            if newtype_base_key.is_none() {
+                self.function_mapping
+                    .insert(map_typed_key.clone(), default_fn_id);
+            }
 
             // Only register at arity key if no explicit constructors will claim it
             if type_def.constructor_functions.is_none() {
@@ -5998,8 +6787,57 @@ impl Compiler {
                 .insert(format!("{}/1", constructor_name), default_fn_id);
         }
 
+        let is_local_type = self.in_function_body() || local_names::is_local_name(type_name);
+        let all_ctor_defs = if is_local_type {
+            self.local_function_defs
+                .get(&self.qualify_in_current_namespace(type_name))
+                .cloned()
+                .or_else(|| type_def.constructor_functions.clone())
+        } else {
+            None
+        };
+        // Constructing a value of the type constructs its fields: the
+        // closure of a type declared in a body holds the types its fields
+        // name whose own closures hold something, so it reaches them
+        // wherever it goes.
+        let field_types = if is_local_type {
+            self.capturing_field_types(type_name, type_def)
+        } else {
+            Vec::new()
+        };
+        let capture_vars = if all_ctor_defs.is_some() || !field_types.is_empty() {
+            let mut captures = match &all_ctor_defs {
+                Some(ctor_defs) => self.local_function_captures(type_name, ctor_defs),
+                None => Vec::new(),
+            };
+            for name in field_types {
+                if !captures.contains(&name) {
+                    captures.push(name);
+                }
+            }
+            captures.sort();
+            self.note_local_captures(type_name, &captures);
+            // A constructor that reads a binding of the parallel block the
+            // type is declared in reads the body, also when the binding is
+            // written further down the block.
+            if captures
+                .iter()
+                .any(|name| name != type_name && self.parallel_bindings.contains(name))
+            {
+                let qualified = self.qualify_in_current_namespace(type_name);
+                self.capturing_local_functions.insert(qualified);
+            }
+            captures
+        } else {
+            Vec::new()
+        };
+        let mut first_ctor_id: Option<FunctionId> = None;
+
         // If the type has explicit constructor functions defined, compile ALL overloads
         if let Some(constructor_functions) = &type_def.constructor_functions {
+            if is_local_type {
+                self.local_function_names.push(type_name.to_string());
+            }
             // As for plain functions, an untyped constructor overload keeps the
             // arity key even when a typed overload of the same arity follows.
             let untyped_arities: Vec<usize> = constructor_functions
@@ -6020,99 +6858,138 @@ impl Compiler {
             let map_owner = constructor_functions
                 .iter()
                 .enumerate()
-                .filter_map(|(index, fn_def)| match fn_def.args.args.as_slice() {
-                    [param] if custom_with_default => param
+                .filter_map(|(index, fn_def)| {
+                    named_args::map_parameter(fn_def)
+                        .filter(|_| custom_with_default)?
                         .type_annotation
                         .as_deref()
                         .and_then(Self::map_param_rank)
-                        .map(|rank| (rank, std::cmp::Reverse(index))),
-                    _ => None,
+                        .map(|rank| (rank, std::cmp::Reverse(index)))
                 })
                 .min()
                 .map(|(_, std::cmp::Reverse(index))| index);
             let leaves_map_key = |key: &str| map_owner.is_some() && key == map_typed_key;
             let mut map_owner_id = None;
             let arity_one_key = format!("{}/1", constructor_name);
-            for (index, fn_def) in constructor_functions.iter().enumerate() {
-                // The constructor that takes the Map passes it on with
-                // `Name(map)`, so `Name(x)` in its body calls the default
-                // constructor, whichever constructors were declared before it.
-                let is_map_owner = map_owner == Some(index);
-                let displaced = match default_map_constructor {
-                    Some(default_fn_id) if is_map_owner => self
-                        .function_mapping
-                        .insert(arity_one_key.clone(), default_fn_id),
-                    _ => None,
-                };
-                // Type constructors don't have Var source, use None
-                let function_id =
-                    self.compile_function_definition_and_get_id(&constructor_name, fn_def, None)?;
-                if let Some(previous) = displaced {
+            let enclosing_body = if is_local_type {
+                Some(self.own_local_body.replace(type_name.to_string()))
+            } else {
+                None
+            };
+            let compile_ctors: Result<(), String> = (|| {
+                for (index, fn_def) in constructor_functions.iter().enumerate() {
+                    // The constructor that takes the Map passes it on with
+                    // `Name(map)`, so `Name(x)` in its body calls the default
+                    // constructor, whichever constructors were declared before it.
+                    let is_map_owner = map_owner == Some(index);
+                    let displaced = match default_map_constructor {
+                        Some(default_fn_id) if is_map_owner => self
+                            .function_mapping
+                            .insert(arity_one_key.clone(), default_fn_id),
+                        _ => None,
+                    };
+                    // Type constructors don't have Var source, use None
+                    let function_id = self.compile_function_definition_and_get_id(
+                        &constructor_name,
+                        fn_def,
+                        None,
+                    )?;
+                    if is_local_type {
+                        self.program.local_functions.insert(function_id);
+                    }
+                    if first_ctor_id.is_none() {
+                        first_ctor_id = Some(function_id);
+                    }
+                    if let Some(previous) = displaced {
+                        self.function_mapping
+                            .insert(arity_one_key.clone(), previous);
+                    }
+                    if is_map_owner {
+                        map_owner_id = Some(function_id);
+                    }
+
+                    // Create signature and arity keys for overload resolution
+                    let signature = self.create_function_signature(&constructor_name, fn_def);
+                    if !leaves_map_key(&signature) {
+                        self.function_mapping.insert(signature.clone(), function_id);
+                    }
+
+                    let arity = fn_def.args.args.len();
+                    let arity_key = format!("{}/{}", constructor_name, arity);
+                    // Register at arity key (may override default for non-Map types)
+                    if signature == arity_key || !untyped_arities.contains(&arity) {
+                        self.function_mapping.insert(arity_key, function_id);
+                    }
+
+                    // Also add a type-based signature using parameter type names for better matching
+                    let param_types: Vec<String> = fn_def
+                        .args
+                        .args
+                        .iter()
+                        .map(|arg| {
+                            let type_annotation = arg
+                                .type_annotation
+                                .as_ref()
+                                .cloned()
+                                .unwrap_or_else(|| "Any".to_string());
+                            // Normalize type annotation to match VM's get_val_type_name format
+                            self.signature_param_type(&Self::normalize_type_annotation(
+                                &type_annotation,
+                            ))
+                        })
+                        .collect();
+                    let typed_key =
+                        format!("{}/{}:{}", constructor_name, arity, param_types.join(","));
+                    if !leaves_map_key(&typed_key) {
+                        self.function_mapping.insert(typed_key.clone(), function_id);
+                    }
+
+                    tracing::trace!(
+                        "Compiler: Registered typed constructor overload: '{}' -> function ID {}",
+                        typed_key,
+                        function_id
+                    );
+
+                    // Also store bare name mapping as a convenience (will be disambiguated by arity later)
                     self.function_mapping
-                        .insert(arity_one_key.clone(), previous);
+                        .entry(constructor_name.clone())
+                        .or_insert(function_id);
+
+                    tracing::trace!(
+                        "Compiler: Registered type constructor overload '{}' (arity {}), sig '{}' with function ID {}",
+                        constructor_name,
+                        arity,
+                        signature,
+                        function_id
+                    );
                 }
-                if is_map_owner {
-                    map_owner_id = Some(function_id);
-                }
-
-                // Create signature and arity keys for overload resolution
-                let signature = self.create_function_signature(&constructor_name, fn_def);
-                if !leaves_map_key(&signature) {
-                    self.function_mapping.insert(signature.clone(), function_id);
-                }
-
-                let arity = fn_def.args.args.len();
-                let arity_key = format!("{}/{}", constructor_name, arity);
-                // Register at arity key (may override default for non-Map types)
-                if signature == arity_key || !untyped_arities.contains(&arity) {
-                    self.function_mapping.insert(arity_key, function_id);
-                }
-
-                // Also add a type-based signature using parameter type names for better matching
-                let param_types: Vec<String> = fn_def
-                    .args
-                    .args
-                    .iter()
-                    .map(|arg| {
-                        let type_annotation = arg
-                            .type_annotation
-                            .as_ref()
-                            .cloned()
-                            .unwrap_or_else(|| "Any".to_string());
-                        // Normalize type annotation to match VM's get_val_type_name format
-                        self.signature_param_type(&Self::normalize_type_annotation(
-                            &type_annotation,
-                        ))
-                    })
-                    .collect();
-                let typed_key = format!("{}/{}:{}", constructor_name, arity, param_types.join(","));
-                if !leaves_map_key(&typed_key) {
-                    self.function_mapping.insert(typed_key.clone(), function_id);
-                }
-
-                tracing::trace!(
-                    "Compiler: Registered typed constructor overload: '{}' -> function ID {}",
-                    typed_key,
-                    function_id
-                );
-
-                // Also store bare name mapping as a convenience (will be disambiguated by arity later)
-                self.function_mapping
-                    .entry(constructor_name.clone())
-                    .or_insert(function_id);
-
-                tracing::trace!(
-                    "Compiler: Registered type constructor overload '{}' (arity {}), sig '{}' with function ID {}",
-                    constructor_name,
-                    arity,
-                    signature,
-                    function_id
-                );
+                Ok(())
+            })();
+            if let Some(saved) = enclosing_body {
+                self.own_local_body = saved;
             }
+            compile_ctors?;
             if let Some(owner_id) = map_owner_id {
                 self.function_mapping
                     .insert(map_typed_key.clone(), owner_id);
             }
+        } else if let Some(base_key) = &newtype_base_key {
+            // The base declaration of a newtype whose custom constructors
+            // are declared apart: they keep the name and arity keys.
+            let function_id = match self.function_mapping.get(base_key) {
+                Some(id) => *id,
+                None => {
+                    let id = self.create_default_type_constructor(&constructor_name, type_def)?;
+                    self.function_mapping.insert(base_key.clone(), id);
+                    id
+                }
+            };
+            self.function_mapping
+                .entry(constructor_name.clone())
+                .or_insert(function_id);
+            self.function_mapping
+                .entry(format!("{}/1", constructor_name))
+                .or_insert(function_id);
         } else if !has_struct_fields {
             // No struct fields and no explicit constructors (e.g., empty marker types)
             // Create a simple default constructor
@@ -6142,23 +7019,40 @@ impl Compiler {
             );
         }
 
-        // Check if we're in function scope and emit RegisterLocalType instruction
-        // Use current_function_name instead of params - a zero-arg function is still a function scope!
-        let is_function_scope = self.current_function_name.is_some();
-        if is_function_scope {
-            tracing::trace!(
-                "Compiler: Registering function-scoped type constructor: {} (function: {})",
-                type_name,
-                constructor_name
-            );
+        // The default constructor of a local type with constructors of its
+        // own is one of the type's signatures as they are, whichever is
+        // declared first: dispatch chooses among functions of one kind (see
+        // the VM's `build_overload_set`).
+        if is_local_type
+            && let Some(default_fn_id) = default_map_constructor
+            && self
+                .local_function_names
+                .iter()
+                .any(|name| name == type_name)
+        {
+            self.program.local_functions.insert(default_fn_id);
+        }
 
-            // Emit instruction to register the type constructor in the VM's current scope
-            let type_name_id = self.program.add_string_ref(type_name.to_string());
-            let constructor_name_id = self.program.add_string_ref(constructor_name.clone());
-            self.emit_instruction(crate::lang::bytecode::Instruction::RegisterLocalType {
-                type_name: type_name_id,
-                constructor_function_name: constructor_name_id,
-            });
+        if is_local_type
+            && (all_ctor_defs.is_some() || !capture_vars.is_empty())
+            && self
+                .capturing_local_functions
+                .contains(&self.qualify_in_current_namespace(type_name))
+            && let Some(first_id) = first_ctor_id
+                .or(default_map_constructor)
+                .or_else(|| self.function_mapping.get(&constructor_name).copied())
+        {
+            // A constructor the compiler wrote runs in a frame that reads
+            // the closure's captures, as a declared one does.
+            if all_ctor_defs.is_none() {
+                self.program.local_functions.insert(first_id);
+            }
+            return self.load_overloaded_lambda(
+                &constructor_name,
+                all_ctor_defs.as_deref().unwrap_or_default(),
+                first_id,
+                capture_vars,
+            );
         }
 
         // Return a register containing the function reference
@@ -6170,6 +7064,153 @@ impl Compiler {
         });
 
         Ok(reg)
+    }
+
+    /// The types declared in a body that the fields, or the base, of the
+    /// type `type_name` declared there name, when their closures hold
+    /// something: a type declared above whose constructors read the body
+    /// or which holds such a type in turn, or one declared further down,
+    /// of which that isn't known yet.
+    fn capturing_field_types(
+        &self,
+        type_name: &str,
+        type_def: &crate::lang::ast::TypeDef,
+    ) -> Vec<String> {
+        let mut found = self.through_local_enums(local_types_named(type_def));
+        found.retain(|name| name != type_name && self.local_type_holds_something(name));
+        found.sort();
+        found.dedup();
+        found
+    }
+
+    /// Whether the closure of the type `name` declared in a body holds
+    /// something, or may: its constructors read the body, it holds a type
+    /// whose closure does, or it is declared further down, of which that
+    /// isn't known yet.
+    fn local_type_holds_something(&self, name: &str) -> bool {
+        let qualified = self.qualify_in_current_namespace(name);
+        self.capturing_local_functions.contains(&qualified)
+            || !self.function_mapping.keys().any(|key| {
+                key.strip_prefix(qualified.as_str())
+                    .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
+            })
+    }
+
+    /// `names` and, for each enum declared in a body among them, the types
+    /// declared in bodies that its payloads name, through any enum among
+    /// those in turn. An enum is no closure: a value of it is built by a
+    /// function registered under the variant's name, which finds the
+    /// payload's type where its caller has it.
+    fn through_local_enums(&self, names: Vec<String>) -> Vec<String> {
+        let mut found: Vec<String> = Vec::new();
+        let mut pending = names;
+        while let Some(name) = pending.pop() {
+            if found.contains(&name) {
+                continue;
+            }
+            let qualified = self.qualify_in_current_namespace(&name);
+            if self.local_enums.contains_key(&qualified)
+                && let Some(payloads) = self.local_type_fields.get(&qualified)
+            {
+                pending.extend(payloads.iter().cloned());
+            }
+            found.push(name);
+        }
+        found
+    }
+
+    /// The lambda that `E.A` named as a value stands for, when `E` is an
+    /// enum declared in a body and `A` takes a payload whose type, declared
+    /// there too, has a closure that holds something. The function
+    /// registered for the variant finds that type where its caller has it,
+    /// and what the value is handed to (`map`) doesn't have it: the lambda
+    /// brings it, as code that calls `E.A` does.
+    fn variant_constructor_closure(
+        &self,
+        named: &crate::lang::ast::VarRef,
+    ) -> Option<crate::lang::ast::Lambda> {
+        use crate::lang::ast::{FnArg, FnArgs, FnCall, FnCallArg, Lambda, Var, VarRef};
+        const PAYLOAD: &str = "variant-payload";
+        let enum_name = named.var.sym.name();
+        let crate::lang::ast::DeepPath::Key(variant) = named.var.deep_path.as_ref()? else {
+            return None;
+        };
+        let qualified = self.qualify_in_current_namespace(enum_name);
+        if !self
+            .local_enums
+            .get(&qualified)?
+            .iter()
+            .any(|takes_payload| takes_payload == variant)
+            || self
+                .current_function_params
+                .iter()
+                .any(|param| param == enum_name)
+        {
+            return None;
+        }
+        self.through_local_enums(vec![enum_name.to_string()])
+            .iter()
+            .find(|name| {
+                !self
+                    .local_enums
+                    .contains_key(&self.qualify_in_current_namespace(name))
+                    && self.local_type_holds_something(name)
+            })?;
+        let payload = Var {
+            sym: PAYLOAD.into(),
+            deep_set: None,
+            deep_path: None,
+            meta: None,
+            type_annotation: None,
+            src: named.var.src.clone(),
+        };
+        Some(Lambda {
+            args: FnArgs {
+                args: vec![FnArg {
+                    var: payload.clone(),
+                    lazy: false,
+                    type_annotation: None,
+                }],
+                variadic: false,
+            },
+            body: Box::new(Value::FnCall(FnCall {
+                function: Box::new(Value::Ref(Ref::Var(named.clone()))),
+                args: vec![FnCallArg {
+                    value: Value::Ref(Ref::Var(VarRef {
+                        var: payload,
+                        src: named.src.clone(),
+                    })),
+                    lazy: false,
+                    spread: false,
+                    name: None,
+                    src: named.src.clone(),
+                }],
+                result_path: None,
+                src: named.src.clone(),
+            })),
+            flow_type: None,
+            return_type: None,
+        })
+    }
+
+    /// Whether the code being compiled is in a function or lambda body,
+    /// where a declared type is local to it. A lambda's body clears
+    /// `current_function_name`, which names the function for tail calls
+    /// only.
+    fn in_function_body(&self) -> bool {
+        self.current_function_name.is_some() || self.lambda_body
+    }
+
+    /// Whether the type `qualified` being declared has no declaration of
+    /// its own among the program's types. One declared in a function body
+    /// has, under the name the compiler gave it (`::ns/Pt@f`).
+    fn shares_namespace_name(&self, qualified: &str) -> bool {
+        self.in_function_body() && !self.constraint_type_defs.contains_key(qualified)
+    }
+
+    /// Record a type's kind.
+    fn record_type_meta(&mut self, qualified: String, meta: crate::lang::bytecode::TypeMeta) {
+        self.program.type_meta.insert(qualified, meta);
     }
 
     /// Compile a variant union type (tagged union)
@@ -6233,6 +7274,32 @@ impl Compiler {
     ) -> Result<FunctionId, String> {
         let variant_name = variant.name.name();
         let constructor_name = format!("{}.{}", type_name, variant_name);
+        self.record_type_meta(
+            constructor_name.clone(),
+            crate::lang::bytecode::TypeMeta {
+                kind: crate::lang::bytecode::TypeKind::Variant {
+                    enum_name: type_name.to_string(),
+                    // A declared type by its qualified name, so an update of
+                    // the variant finds the record a var import names.
+                    payload: variant.type_ref.as_ref().map(|payload| {
+                        self.resolve_constraint_type(payload.trim())
+                            .unwrap_or_else(|| payload.clone())
+                    }),
+                },
+                refined: false,
+                open: false,
+            },
+        );
+
+        // An update of the variant checks its payload and enum; building it
+        // checks the enum's `where`. An enum declared in a block of a
+        // lambda at the top of a namespace has the qualified name of one
+        // declared at the top, whose specs aren't its own.
+        let enum_check = if self.shares_namespace_name(type_name) {
+            None
+        } else {
+            self.register_variant_spec(type_name, &constructor_name, variant.type_ref.as_deref())
+        };
 
         tracing::trace!(
             "Compiler: Creating variant constructor '{}' (type_ref: {:?})",
@@ -6259,17 +7326,24 @@ impl Compiler {
             // A payload written as a type expression (`Vec<Ask>`, `Ask?`,
             // `Ask | Bid`) checks its data as a record field of that type
             // would, and takes the data as given, tags included.
-            let payload_expr =
-                crate::lang::parser::parse_type_annotation(type_ref).filter(|expr| {
-                    !matches!(
-                        expr,
-                        TypeExpr::Named(_)
-                            | TypeExpr::Simple(_)
-                            | TypeExpr::Builtin(_)
-                            | TypeExpr::Any
-                    )
-                });
-            let data_reg = if payload_expr.is_some() { 1 } else { 6 };
+            let parsed_payload = crate::lang::parser::parse_type_annotation(type_ref);
+            let payload_expr = parsed_payload.clone().filter(|expr| {
+                !matches!(
+                    expr,
+                    TypeExpr::Named(_) | TypeExpr::Simple(_) | TypeExpr::Builtin(_) | TypeExpr::Any
+                )
+            });
+            // An `Any` payload holds what it's given, an Err included, as an
+            // `Any` field does.
+            let any_payload = matches!(parsed_payload, Some(TypeExpr::Any));
+            // A built-in payload holds what its check gives: the value a
+            // newtype holds, exactly converted numbers.
+            let builtin_payload = matches!(parsed_payload, Some(TypeExpr::Builtin(_)))
+                || matches!(&parsed_payload, Some(TypeExpr::Simple(name) | TypeExpr::Named(name))
+                    if constraint_specs::is_base_type_name(name));
+            // The data goes to the payload's check and constructor with its
+            // tag: a variant of another enum is no value of a newtype.
+            let data_reg = 1;
 
             let associated_type_info = match &payload_expr {
                 Some(expr) => self.build_checked_type_info(expr),
@@ -6293,11 +7367,20 @@ impl Compiler {
                     None
                 };
             // A built-in payload is checked the same way, as a field of that
-            // type is at a record's constructor.
+            // type is at a record's constructor; `Fn` isn't in `plain_field_spec`,
+            // so it gets its own base check here.
             let payload_check = constrained_payload
                 .or_else(|| {
-                    crate::lang::parser::parse_type_annotation(type_ref)
-                        .and_then(|expr| constraint_specs::plain_field_spec(&expr))
+                    parsed_payload
+                        .as_ref()
+                        .and_then(constraint_specs::plain_field_spec)
+                })
+                .or_else(|| {
+                    matches!(
+                        &parsed_payload,
+                        Some(TypeExpr::Simple(name) | TypeExpr::Named(name)) if name == "Fn"
+                    )
+                    .then(constraint_specs::fn_field_spec)
                 })
                 .map(|spec| {
                     let boundary = constraint_specs::Boundary {
@@ -6318,7 +7401,6 @@ impl Compiler {
                     var_name: data_var_constant,
                 },
                 // R6 = extracted inner value (if input is typed, extract $val; otherwise use as-is)
-                Instruction::ExtractInnerVal { dest: 6, src: 1 },
             ];
             // R9 = the payload, checked against its constraints
             let construct_src = match payload_check {
@@ -6334,20 +7416,35 @@ impl Compiler {
                 }
                 None => data_reg,
             };
-            instructions.extend([
-                // R7 = validate through associated type's constructor using ConstructTyped
-                // This calls e.g. EnumTestCircle({radius: 5.0}) to validate the data
-                // Returns {$type: "Circle", $val: {radius: 5.0}} on success, or error on failure
-                Instruction::ConstructTyped {
-                    dest: 7,
+            if any_payload || builtin_payload {
+                // R8 = the payload as given, or as its check converted it
+                instructions.push(Instruction::Move {
+                    dest: 8,
                     src: construct_src,
-                    type_info: associated_type_info_constant,
-                },
-                // If validation failed (error), return the error immediately
-                Instruction::ReturnIfErr { src: 7 },
-                // R8 = extract just the raw data from the typed result
-                // We want $val to contain raw data like {radius: 5.0}, not {$type: "Circle", $val: {radius: 5.0}}
-                Instruction::ExtractInnerVal { dest: 8, src: 7 },
+                });
+            } else {
+                instructions.extend([
+                    // R7 = validate through associated type's constructor using ConstructTyped
+                    // This calls e.g. EnumTestCircle({radius: 5.0}) to validate the data
+                    // Returns {$type: "Circle", $val: {radius: 5.0}} on success, or error on failure
+                    Instruction::ConstructTyped {
+                        dest: 7,
+                        src: construct_src,
+                        type_info: associated_type_info_constant,
+                    },
+                    // If validation failed (error), return the error immediately
+                    Instruction::ReturnIfErr { src: 7 },
+                ]);
+                instructions.push(if payload_expr.is_some() {
+                    // A type expression's value is kept as it's built.
+                    Instruction::Move { dest: 8, src: 7 }
+                } else {
+                    // R8 = extract just the raw data from the typed result
+                    // We want $val to contain raw data like {radius: 5.0}, not {$type: "Circle", $val: {radius: 5.0}}
+                    Instruction::ExtractInnerVal { dest: 8, src: 7 }
+                });
+            }
+            instructions.extend([
                 // R2 = empty map for result
                 Instruction::LoadConst {
                     dest: 2,
@@ -6380,9 +7477,20 @@ impl Compiler {
                     index: 5, // $val key
                     value: 8, // raw data extracted from typed result
                 },
-                // Return the result map
-                Instruction::Return { value: 2 },
             ]);
+            match enum_check {
+                Some(spec) => instructions.extend([
+                    Instruction::CheckConstraint {
+                        dest: 10,
+                        src: 2,
+                        spec,
+                        test: false,
+                    },
+                    Instruction::Return { value: 10 },
+                ]),
+                // Return the result map
+                None => instructions.push(Instruction::Return { value: 2 }),
+            }
 
             FunctionInfo {
                 name: constructor_name.clone(),
@@ -6395,13 +7503,49 @@ impl Compiler {
                 lazy_params: vec![false],
                 flow_type: None,
                 instructions,
-                register_count: 10,
+                register_count: 11,
                 moves: Vec::new(),
                 source: None,
             }
         } else {
             // Unit variant: takes no arguments, returns {$type: "::namespace/Type.Variant"}
             let empty_map_constant = self.program.add_constant(Constant::Val(Val::map_empty()));
+            let mut instructions = vec![
+                // R0 = empty map for result
+                Instruction::LoadConst {
+                    dest: 0,
+                    constant: empty_map_constant,
+                },
+                // R1 = $type key
+                Instruction::LoadConst {
+                    dest: 1,
+                    constant: type_key_constant,
+                },
+                // R2 = full type name
+                Instruction::LoadConst {
+                    dest: 2,
+                    constant: type_name_constant,
+                },
+                // Set $type field on result map
+                Instruction::SetElement {
+                    collection: 0,
+                    index: 1, // $type key
+                    value: 2, // full type name
+                },
+            ];
+            match enum_check {
+                Some(spec) => instructions.extend([
+                    Instruction::CheckConstraint {
+                        dest: 3,
+                        src: 0,
+                        spec,
+                        test: false,
+                    },
+                    Instruction::Return { value: 3 },
+                ]),
+                // Return the result map
+                None => instructions.push(Instruction::Return { value: 0 }),
+            }
 
             FunctionInfo {
                 name: constructor_name.clone(),
@@ -6413,38 +7557,18 @@ impl Compiler {
                 return_type: 0,
                 lazy_params: vec![],
                 flow_type: None,
-                instructions: vec![
-                    // R0 = empty map for result
-                    Instruction::LoadConst {
-                        dest: 0,
-                        constant: empty_map_constant,
-                    },
-                    // R1 = $type key
-                    Instruction::LoadConst {
-                        dest: 1,
-                        constant: type_key_constant,
-                    },
-                    // R2 = full type name
-                    Instruction::LoadConst {
-                        dest: 2,
-                        constant: type_name_constant,
-                    },
-                    // Set $type field on result map
-                    Instruction::SetElement {
-                        collection: 0,
-                        index: 1, // $type key
-                        value: 2, // full type name
-                    },
-                    // Return the result map
-                    Instruction::Return { value: 0 },
-                ],
-                register_count: 3,
+                instructions,
+                register_count: 4,
                 moves: Vec::new(),
                 source: None,
             }
         };
 
         self.program.functions.push(function_info);
+        // An `Any` payload receives an Err as it is (see `any_payload`).
+        if variant.type_ref.as_deref().map(str::trim) == Some("Any") {
+            self.program.result_params.insert(function_id, vec![true]);
+        }
 
         // Register function in mapping
         self.function_mapping
@@ -6487,12 +7611,22 @@ impl Compiler {
         );
 
         // `where` constraints: a constrained alias checks the value and keeps
-        // it a plain base value; a constrained struct checks its input before
-        // constructing it, as an alias does whose contents need building.
-        let check = self.constructor_check_constant(&type_tag_name);
+        // it a plain base value; a constrained struct checks the value it
+        // built, as an alias does whose contents need building. A type
+        // declared in a block of a lambda at the top of a namespace has the
+        // qualified name of one declared at the top, whose constraints
+        // aren't its own.
+        let local = self.shares_namespace_name(&type_tag_name);
+        let check = if local {
+            None
+        } else {
+            self.constructor_check_constant(&type_tag_name)
+        };
         if let Some(check) = check
             && self.is_plain_alias(&type_tag_name)
-            && self.declared_contents_info(type_def).is_none()
+            && self
+                .declared_contents_info(constraint_specs::namespace_of(&type_tag_name), type_def)
+                .is_none()
         {
             let data = self.program.add_constant(Constant::Val(Val::from("data")));
             let function_info = FunctionInfo {
@@ -6530,6 +7664,18 @@ impl Compiler {
         // Format: {$type: "TypeName", $fields: {field_name: {$type: "FieldType", ...}, ...}}
         let type_info = self.build_type_info(&type_tag_name, type_def);
         let type_info_constant = self.program.add_constant(Constant::Val(type_info));
+        // A type declared in a function body keeps the info of the one of
+        // its name declared at the top of the namespace (see
+        // `record_type_meta`).
+        if type_def.fields.is_some()
+            && let Some(crate::lang::bytecode::TypeMeta {
+                kind: crate::lang::bytecode::TypeKind::Struct { info },
+                ..
+            }) = self.program.type_meta.get_mut(&type_tag_name)
+            && (!local || info.is_none())
+        {
+            *info = Some(type_info_constant);
+        }
 
         let function_info = FunctionInfo {
             name: constructor_name.to_string(),
@@ -6542,23 +7688,25 @@ impl Compiler {
             lazy_params: vec![false],
             flow_type: None, // Type constructors are not flow functions
             instructions: match check {
-                // Check the input, then construct from the checked value.
+                // Construct first, so an arrow from another type fires and
+                // a missing field reports as missing, then check the built
+                // value.
                 Some(check) => vec![
                     Instruction::LoadVar {
                         dest: 1,
                         var_name: self.program.add_constant(Constant::Val(Val::from("data"))),
                     },
-                    Instruction::CheckConstraint {
+                    Instruction::ConstructTyped {
                         dest: 2,
                         src: 1,
-                        spec: check,
-                        test: false,
+                        type_info: type_info_constant,
                     },
                     Instruction::ReturnIfErr { src: 2 },
-                    Instruction::ConstructTyped {
+                    Instruction::CheckConstraint {
                         dest: 0,
                         src: 2,
-                        type_info: type_info_constant,
+                        spec: check,
+                        test: false,
                     },
                     Instruction::Return { value: 0 },
                 ],
@@ -6652,9 +7800,10 @@ impl Compiler {
             type_info.insert(Val::from("$all_fields"), Val::vec(vec![]));
         }
 
-        if let Some(spec) = self.declared_base_spec(type_def) {
+        let namespace = constraint_specs::namespace_of(type_name);
+        if let Some(spec) = self.declared_base_spec(namespace, type_def) {
             type_info.insert(Val::from("$base"), constraint_specs::field_check(spec));
-            if let Some(contents) = self.declared_contents_info(type_def) {
+            if let Some(contents) = self.declared_contents_info(namespace, type_def) {
                 type_info.insert(Val::from("$contents"), contents);
                 if self.is_plain_alias(type_name) {
                     type_info.insert(Val::from("$plain"), Val::Bool(true));
@@ -6738,6 +7887,12 @@ impl Compiler {
                         Val::map_empty()
                     }
                 } else if self.names_constrained_alias(name) {
+                    // A refinement of a record, an enum or a type over a
+                    // built-in one (`d: Draft where …`) builds a value of
+                    // that type; its constraint is checked once it's built.
+                    if let Some(target) = self.refinement_target(name) {
+                        return self.build_field_type_info_from_expr(&target, include_builtin);
+                    }
                     // A constrained alias's values stay plain base values; the
                     // constructor's constraint check already validated them.
                     // Its constructor is still what builds their contents.
@@ -7212,7 +8367,7 @@ impl Compiler {
 
         // Handle type implementations based on scope
         // Use current_function_name instead of params - a zero-arg function is still a function scope!
-        let is_function_scope = self.current_function_name.is_some();
+        let is_function_scope = self.in_function_body();
 
         if is_function_scope {
             tracing::trace!(
@@ -7677,6 +8832,7 @@ impl Compiler {
                     object: base_reg,
                     property: key_constant,
                     value: value_reg,
+                    back: false,
                 });
 
                 Ok(())
@@ -7692,6 +8848,7 @@ impl Compiler {
                     object: base_reg,
                     property: index_constant,
                     value: value_reg,
+                    back: false,
                 });
 
                 Ok(())
@@ -7714,6 +8871,7 @@ impl Compiler {
                     object: base_reg,
                     property: index_reg,
                     value: value_reg,
+                    back: false,
                 });
 
                 Ok(())
@@ -7754,6 +8912,9 @@ impl Compiler {
 
                 // Finally, store the modified intermediate object back
                 // We need to set it back at the left path
+                // A typed part whose update failed is now its
+                // `ConstraintError`; writing it back makes the whole value
+                // that error (see `Instruction::DotSet`'s `back`).
                 self.compile_deep_path_set_back(base_reg, left, intermediate_reg)?;
 
                 Ok(())
@@ -7925,6 +9086,7 @@ impl Compiler {
                     object: base_reg,
                     property: key_constant,
                     value: value_reg,
+                    back: true,
                 });
 
                 Ok(())
@@ -7959,6 +9121,7 @@ impl Compiler {
                     object: base_reg,
                     property: index_constant,
                     value: value_reg,
+                    back: true,
                 });
 
                 Ok(())
@@ -7979,6 +9142,7 @@ impl Compiler {
                     object: base_reg,
                     property: index_reg,
                     value: value_reg,
+                    back: true,
                 });
 
                 Ok(())
@@ -8047,7 +9211,7 @@ impl Compiler {
             self.enclosing_bindings.push(name.to_string());
         }
 
-        if self.emitting_function_body {
+        if self.emitting_function_body || self.compiling_top_level_value {
             self.local_names.push(name.to_string());
         }
 
@@ -8148,6 +9312,25 @@ impl Compiler {
         }
 
         self.collect_free_variables(body, &mut free_vars, &mut bound_vars);
+
+        // Code that names an enum declared in a body builds its payloads:
+        // it brings the types they name whose closures hold something, as
+        // the closure of a record brings those of its fields.
+        if !self.local_enums.is_empty() {
+            let enums: Vec<String> = free_vars
+                .iter()
+                .filter(|name| {
+                    self.local_enums
+                        .contains_key(&self.qualify_in_current_namespace(name))
+                })
+                .cloned()
+                .collect();
+            for name in self.through_local_enums(enums) {
+                if !bound_vars.contains(&name) && self.local_type_holds_something(&name) {
+                    free_vars.insert(name);
+                }
+            }
+        }
 
         // Convert to sorted vector for deterministic behavior
         let mut result: Vec<String> = free_vars.into_iter().collect();
@@ -8324,6 +9507,21 @@ impl Compiler {
                     self.collect_free_variables(&fn_def.body, free_vars, &mut fn_bound);
                 }
             }
+            Value::TypeDef(type_def) => {
+                for ctor in type_def.constructor_functions.iter().flatten() {
+                    let mut ctor_bound = bound_vars.clone();
+                    for arg in &ctor.args.args {
+                        ctor_bound.insert(arg.var.sym.name().to_string());
+                    }
+                    self.collect_free_variables(&ctor.body, free_vars, &mut ctor_bound);
+                }
+                for arrow in type_def.implementations.iter().flatten() {
+                    self.collect_free_variables(&arrow.implementation, free_vars, bound_vars);
+                }
+            }
+            Value::TypeImplementation(arrow) => {
+                self.collect_free_variables(&arrow.implementation, free_vars, bound_vars);
+            }
             // Other value types don't contain variable references
             _ => {}
         }
@@ -8353,7 +9551,10 @@ impl Compiler {
                 bound_vars,
             );
         }
-        if matches!(values, [Value::Lambda(_) | Value::Fn(_)]) {
+        if matches!(
+            values,
+            [Value::Lambda(_) | Value::Fn(_) | Value::TypeDef(_)]
+        ) {
             bound_vars.insert(name.to_string());
         }
         for value in values {
@@ -8375,6 +9576,12 @@ impl Compiler {
             Val::Box(boxed) => {
                 if let Some(ast_node) = boxed.as_any().downcast_ref::<crate::lang::ast::AstNode>() {
                     self.collect_free_variables(&ast_node.0, free_vars, bound_vars);
+                } else if let Some(call) = boxed.as_any().downcast_ref::<crate::lang::ast::FnCall>()
+                {
+                    self.collect_free_variables(&call.function, free_vars, bound_vars);
+                    for arg in &call.args {
+                        self.collect_free_variables(&arg.value, free_vars, bound_vars);
+                    }
                 }
             }
             Val::Map(map) => {
@@ -9005,6 +10212,18 @@ impl Compiler {
             constant: metadata_constant,
         });
 
+        let enclosing_parallel_bindings = self.parallel_bindings.len();
+        let mut i = 0;
+        while i + 1 < flow.expressions.len() {
+            if let Value::Ref(Ref::Var(var_ref)) = &flow.expressions[i] {
+                self.parallel_bindings
+                    .push(var_ref.var.sym.name().to_string());
+                i += 2;
+            } else {
+                i += 1;
+            }
+        }
+
         // Compile all variable assignments as deferred thunks for parallel execution
         // Each variable expression becomes a zero-arg lambda that will be evaluated in parallel
         if !flow.expressions.is_empty() {
@@ -9041,9 +10260,10 @@ impl Compiler {
                     );
 
                     // Compile the value expression as a thunk (zero-arg lambda)
-                    let thunk_reg = self.compile_expression_as_thunk(value_expr)?;
+                    let thunk_reg =
+                        self.compile_binding_as_thunk(value_expr, Some(&var_ref.var))?;
 
-                    if self.emitting_function_body {
+                    if self.emitting_function_body || self.compiling_top_level_value {
                         self.local_names.push(var_name.to_string());
                     }
 
@@ -9065,6 +10285,7 @@ impl Compiler {
                 i += 1;
             }
         }
+        self.parallel_bindings.truncate(enclosing_parallel_bindings);
 
         // End flow context and collect result
         self.emit_instruction(Instruction::EndFlow { dest: result_reg });
@@ -9402,12 +10623,21 @@ impl Compiler {
 
     /// Compile a reference (variable, namespace, or deferred)
     fn compile_reference(&mut self, hot_ref: &Ref) -> Result<RegisterId, String> {
+        self.compile_reference_as(hot_ref, false)
+    }
+
+    /// [`Self::compile_reference`], for a reference that is `called` there
+    /// and then or one that stands as a value.
+    fn compile_reference_as(&mut self, hot_ref: &Ref, called: bool) -> Result<RegisterId, String> {
         match hot_ref {
             Ref::Var(var_ref) => {
                 // Variable reference - check if it has a deep path (like colors.red)
                 let var_name = &var_ref.var.sym.name();
 
                 if let Some(deep_path) = &var_ref.var.deep_path {
+                    if !called && let Some(lambda) = self.variant_constructor_closure(var_ref) {
+                        return self.compile_lambda_internal(&lambda, false);
+                    }
                     // This is a deep path access like colors.red
                     // First load the base variable, then traverse the deep path
                     let local_type_path = format!("{}/{}", self.current_namespace, var_name);
@@ -9468,13 +10698,16 @@ impl Compiler {
 
                     // Check if this is a function parameter, a function defined
                     // in an enclosing body, or another local: each is a local
-                    // value, which shadows a function of the same name.
+                    // value, which shadows a function of the same name. So is
+                    // a type declared in a body whose closure holds something
+                    // (the types its fields name): its value is that closure.
                     if self.current_function_params.contains(&var_name.to_string())
                         || self
                             .local_function_names
                             .iter()
                             .any(|name| name == var_name)
                         || self.is_local_name(var_name)
+                        || self.calls_closure(var_name)
                     {
                         // This is a function parameter - generate LoadVar instruction for parameter
                         let var_name_constant = self
@@ -9776,9 +11009,12 @@ impl Compiler {
                 _ => "_value".to_string(),
             }
         } else {
+            // A type declared in a function body goes by the name it is
+            // written with.
+            let written = |type_name: &str| local_names::strip_local_owner(type_name).into_owned();
             match (type_name, variant) {
-                (Some(type_name), Some(variant)) => format!("{}.{}", type_name, variant),
-                (Some(type_name), None) => type_name.clone(),
+                (Some(type_name), Some(variant)) => format!("{}.{}", written(type_name), variant),
+                (Some(type_name), None) => written(type_name),
                 (None, Some(variant)) => variant.clone(),
                 (None, None) => "_".to_string(),
             }
