@@ -4253,6 +4253,34 @@ f(1)"#;
     }
 
     #[test]
+    fn pr409_direct_local_hof_loop_cache_respects_result_wrappers_and_namespaces() {
+        let source = r#"::a ns
+ns-val 40
+
+make-mapper fn (k: Int): Fn {
+    step fn (x): Any { [k, add(ns-val, 2), x] }
+    step
+}
+
+::t ns
+f fn (): Any {
+    step ::a/make-mapper(7)
+    foreign {"$type": "::hot::type/Result.Ok", "extra": 1}
+    xs concat(map(range(70), (_i) { foreign }), [ok(ok(99))])
+    out map(xs, step)
+    [first(out), last(out)]
+}
+f()"#;
+        assert_same_in_every_mode(
+            source,
+            &val!([
+                [7, 42, {"$type": "::hot::type/Result.Ok", "extra": 1}],
+                [7, 42, 99]
+            ]),
+        );
+    }
+
+    #[test]
     fn pr409_r5_closure_forward_between_bound_branch_and_mutual_chains() {
         let source = r#"::t ns
 between fn (x: Int): Fn {

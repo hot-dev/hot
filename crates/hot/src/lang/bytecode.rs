@@ -802,6 +802,51 @@ pub struct LambdaParts {
     pub overloads: Option<String>,
 }
 
+/// What a parameter in [`BytecodeProgram::direct_locals`] asks of its argument
+/// for the closure to run its own code.
+#[derive(Debug, Clone, Copy)]
+pub enum DirectParam {
+    /// No declared type, or `Any`: anything other than a `Result` wrapper.
+    AnyPlain,
+    Int,
+    Dec,
+    Str,
+    Bool,
+}
+
+impl DirectParam {
+    pub fn from_declared(declared: &str) -> Option<Self> {
+        match declared {
+            "" => Some(Self::AnyPlain),
+            "Int" => Some(Self::Int),
+            "Dec" => Some(Self::Dec),
+            "Str" => Some(Self::Str),
+            "Bool" => Some(Self::Bool),
+            _ => None,
+        }
+    }
+
+    #[inline]
+    pub fn matches(self, arg: &crate::val::Val) -> bool {
+        use crate::val::Val;
+        match self {
+            Self::AnyPlain => match arg {
+                Val::Map(map) => {
+                    !matches!(
+                        crate::val::tagged_type_name(map),
+                        Some("::hot::type/Result.Ok" | "::hot::type/Result.Err")
+                    ) || !crate::val::is_tagged_wrapper(map)
+                }
+                _ => true,
+            },
+            Self::Int => matches!(arg, Val::Int(_)),
+            Self::Dec => matches!(arg, Val::Dec(_)),
+            Self::Str => matches!(arg, Val::Str(_)),
+            Self::Bool => matches!(arg, Val::Bool(_)),
+        }
+    }
+}
+
 /// What every copy of a lambda has in common: its code, and what the
 /// compiler worked out about it.
 #[derive(Debug, Clone)]
@@ -832,6 +877,10 @@ pub struct LambdaCode {
     /// that name would (see `Vm::execute_lambda_args`); the other fields
     /// describe its first signature. `None` for any other lambda.
     pub overloads: Option<String>,
+    /// Resolved [`BytecodeProgram::direct_locals`] entry for `overloads`, set
+    /// on the first call so repeated calls neither hash the name nor compare
+    /// type strings. Runtime-only: not part of equality, hashing or serde.
+    pub direct_params: std::sync::OnceLock<Option<Box<[DirectParam]>>>,
 }
 
 /// What a lambda captured, by name. Copies of a lambda share it until one
@@ -942,6 +991,7 @@ impl From<LambdaParts> for LambdaInfo {
                 is_lazy_param: parts.is_lazy_param,
                 result_params: parts.result_params,
                 overloads: parts.overloads,
+                direct_params: std::sync::OnceLock::new(),
             }),
             closure_env: parts.closure_env.into(),
             structural_hash_cache: parts.structural_hash_cache,

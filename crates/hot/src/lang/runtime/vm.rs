@@ -12020,22 +12020,33 @@ impl VirtualMachine {
         result
     }
 
-    /// Whether a call with `args` of the closure over the function `name`,
-    /// declared in a body, can run the closure's own code, as a lambda's
-    /// runs: the function takes exactly these arguments as they are (see
-    /// `BytecodeProgram::direct_locals`). Any other call goes to the
+    /// Whether a call with `args` of `lambda`, the closure over the function
+    /// `name` declared in a body, can run the closure's own code, as a
+    /// lambda's runs: the function takes exactly these arguments as they are
+    /// (see `BytecodeProgram::direct_locals`). Any other call goes to the
     /// function registered under the name, for what a call of a function
     /// does with its arguments.
-    fn runs_direct(&self, name: &str, args: &[Val]) -> bool {
-        self.program.direct_locals.get(name).is_some_and(|types| {
-            types.len() == args.len()
-                && types.iter().zip(args).all(|(declared, arg)| {
-                    if declared.is_empty() {
-                        !arg.is_err() && !arg.is_ok()
-                    } else {
-                        declared == Self::val_type_name(arg)
-                    }
-                })
+    #[inline]
+    fn runs_direct(
+        &self,
+        lambda: &crate::lang::bytecode::LambdaInfo,
+        name: &str,
+        args: &[Val],
+    ) -> bool {
+        let params = lambda.direct_params.get_or_init(|| {
+            self.program.direct_locals.get(name).and_then(|types| {
+                types
+                    .iter()
+                    .map(|declared| crate::lang::bytecode::DirectParam::from_declared(declared))
+                    .collect()
+            })
+        });
+        params.as_deref().is_some_and(|params| {
+            params.len() == args.len()
+                && params
+                    .iter()
+                    .zip(args)
+                    .all(|(param, arg)| param.matches(arg))
         })
     }
 
@@ -12123,7 +12134,7 @@ impl VirtualMachine {
         };
 
         if let Some(name) = &lambda_info_ref.overloads
-            && !self.runs_direct(name, args.as_slice())
+            && !self.runs_direct(lambda_info_ref, name, args.as_slice())
         {
             return self.execute_overloaded_lambda(lambda_info_ref, name, args);
         }
@@ -12145,7 +12156,8 @@ impl VirtualMachine {
             );
         }
 
-        let already_captured = lambda_info_ref.capture_vars.is_empty()
+        let already_captured = lambda_info_ref.closure_env.len()
+            >= lambda_info_ref.capture_vars.len()
             || lambda_info_ref
                 .capture_vars
                 .iter()
@@ -12277,6 +12289,9 @@ impl VirtualMachine {
         let mut lambda_scope = LexicalScope::new(ScopeType::Function, Some(self.scope_stack.len()));
         lambda_scope.link = lambda_info.defining_frame;
         lambda_scope.family = lambda_info.family.clone();
+        lambda_scope
+            .variables
+            .reserve(lambda_info.closure_env.len() + lambda_info.parameters.len());
 
         // Bind captured variables to closure environment FIRST
         // (so parameters can shadow them if names conflict)
@@ -12310,15 +12325,22 @@ impl VirtualMachine {
         let saved_skip_cond_flow = self.skip_remaining_cond_flow;
         self.scope_stack.push(lambda_scope);
 
-        // Save current namespace and switch to lambda's defining namespace for proper lexical scoping
-        let saved_namespace = self.current_namespace.clone();
-        self.current_namespace = lambda_info.defining_namespace.clone();
-
-        tracing::trace!(
-            "VM: Switched namespace from '{}' to '{}' for lambda execution",
-            saved_namespace,
-            self.current_namespace
-        );
+        // Switch to the lambda's defining namespace when it differs from the
+        // caller's; same-namespace calls have nothing to switch or restore.
+        let saved_namespace = if self.current_namespace != lambda_info.defining_namespace {
+            let prev = std::mem::replace(
+                &mut self.current_namespace,
+                lambda_info.defining_namespace.clone(),
+            );
+            tracing::trace!(
+                "VM: Switched namespace from '{}' to '{}' for lambda execution",
+                prev,
+                self.current_namespace
+            );
+            Some(prev)
+        } else {
+            None
+        };
 
         // Save current instruction pointer and push a disjoint register frame
         // for the lambda body so nested/recursive calls never clobber caller registers.
@@ -12629,12 +12651,14 @@ impl VirtualMachine {
             self.scope_stack.truncate(saved_scope_depth);
         }
 
-        // Restore original namespace
-        self.current_namespace = saved_namespace;
-        tracing::trace!(
-            "VM: Restored namespace to '{}' after lambda execution",
-            self.current_namespace
-        );
+        // Restore original namespace if switched
+        if let Some(saved_namespace) = saved_namespace {
+            self.current_namespace = saved_namespace;
+            tracing::trace!(
+                "VM: Restored namespace to '{}' after lambda execution",
+                self.current_namespace
+            );
+        }
         body?;
         self.check_moved_read()?;
 
@@ -12861,19 +12885,13 @@ impl VirtualMachine {
         let Some(lambda_info) = lambda_info else {
             return Ok(Err(args));
         };
-        // A lambda with overloads runs the signature its call reaches,
-        // unless these arguments reach its own code as they are.
-        if lambda_info.is_lazy_param
-            || lambda_info
-                .overloads
-                .as_deref()
-                .is_some_and(|name| !self.runs_direct(name, &args))
-        {
+        if lambda_info.is_lazy_param {
             return Ok(Err(args));
         }
 
         // The code an earlier call of this loop ran by, when these
-        // arguments fit it as theirs did.
+        // arguments fit it as theirs did. An entry is only cached after
+        // `runs_direct` succeeded for this closure and these argument tags.
         let mut args = args;
         if let Some(cache) = cache
             && args.len() == lambda_info.parameters.len()
@@ -12893,6 +12911,16 @@ impl VirtualMachine {
                 args = effective.split_off(captures_len);
                 *cache.borrow_mut() = None;
             }
+        }
+
+        // A lambda with overloads runs the signature its call reaches,
+        // unless these arguments reach its own code as they are.
+        if lambda_info
+            .overloads
+            .as_deref()
+            .is_some_and(|name| !self.runs_direct(lambda_info, name, &args))
+        {
+            return Ok(Err(args));
         }
 
         // Counted before anything is built for the call: a lambda far from
@@ -12947,11 +12975,27 @@ impl VirtualMachine {
             crate::lang::runtime::jit::increment_lambda_fallback_count();
             return give_back(normalized_args, original);
         }
+        // `JitTypeTag::TypedMap` checks `$type` without `is_tagged_wrapper`, so
+        // a foreign map carrying a `Result` tag stays out of the loop cache on
+        // a direct-local closure rather than matching a nested `Result` wrapper.
+        let cacheable = lambda_info.overloads.is_none()
+            || !normalized_args.iter().any(|arg| {
+                matches!(
+                    arg,
+                    Val::Map(map)
+                        if matches!(
+                            crate::val::tagged_type_name(map),
+                            Some("::hot::type/Result.Err" | "::hot::type/Result.Ok")
+                        )
+                )
+            });
         // Only the compiled call's arguments hold the values from here.
         drop(normalized_args);
         drop(original);
         let captures_len = captures.len();
-        if let Some(cache) = cache {
+        if let Some(cache) = cache
+            && cacheable
+        {
             *cache.borrow_mut() = Some(CompiledLambdaEntry {
                 compiled: Arc::clone(&compiled),
                 captures,
