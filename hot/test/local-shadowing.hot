@@ -38,3 +38,24 @@ meta ["test"] fn () {
     assert-eq("custom", apply-first([1, 2], (v) { "custom" }), "param named first")
     assert-eq(1, first([1, 2]), "core first itself")
 }
+
+// Regression: a fn binding in a top-level block is a local of that block.
+// It used to call the namespace function of the same name at runtime, while
+// the checker and the lint treated it as shadowing.
+block-scale {
+    scale (v) { mul(v, 7) }
+    scale(2)
+}
+
+block-scale-ref {
+    scale (v) { mul(v, 3) }
+    f scale
+    f(2)
+}
+
+test-top-level-block-local-shadows-namespace-function
+meta ["test"] fn () {
+    assert-eq(14, block-scale, "called by name")
+    assert-eq(6, block-scale-ref, "read as a value")
+    assert-eq(0, scale(1), "the namespace function itself")
+}

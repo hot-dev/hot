@@ -82,7 +82,9 @@ meta ["test"] fn () {
 
 test-spread-of-the-wrong-length-says-so
 meta ["test"] fn () {
-    attempt ::hot::internal::exec/contain(() { two-args-for-spread(...[1, 2, 3]) })
+    // A spread of a variable, so `hot check` leaves its length to the runtime.
+    three [1, 2, 3]
+    attempt ::hot::internal::exec/contain(() { two-args-for-spread(...three) })
     assert(is-err(attempt))
     failure if-err(attempt, (failure) { failure })
     assert(contains(Str(failure), "expects 2 arguments, got 3"), Str(failure))

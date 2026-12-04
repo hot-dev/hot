@@ -1459,7 +1459,7 @@ mod tests {
         let mut closure_env = ahash::AHashMap::new();
         closure_env.insert("value".to_string(), Val::Bool(false));
 
-        let lazy_thunk = LambdaInfo {
+        let lazy_thunk = LambdaInfo::from(crate::lang::bytecode::LambdaParts {
             parameters: vec![],
             instructions: vec![
                 crate::lang::bytecode::Instruction::LoadVar {
@@ -1481,7 +1481,8 @@ mod tests {
             structural_hash_cache: Default::default(),
             defining_frame: None,
             result_params: Vec::new(),
-        };
+            overloads: None,
+        });
 
         let args = Val::vec(vec![
             Val::Box(Box::new(FunctionRef::new("::hot::math/add".to_string()))),
@@ -1515,7 +1516,7 @@ mod tests {
         let mut closure_env = ahash::AHashMap::new();
         closure_env.insert("value".to_string(), Val::Bool(false));
 
-        let lazy_thunk = LambdaInfo {
+        let lazy_thunk = LambdaInfo::from(crate::lang::bytecode::LambdaParts {
             parameters: vec![],
             instructions: vec![
                 crate::lang::bytecode::Instruction::LoadVar {
@@ -1533,7 +1534,8 @@ mod tests {
             structural_hash_cache: Default::default(),
             defining_frame: None,
             result_params: Vec::new(),
-        };
+            overloads: None,
+        });
 
         emitter.emit(EngineEvent::call_start(
             &execution_context,

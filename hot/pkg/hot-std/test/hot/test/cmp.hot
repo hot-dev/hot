@@ -183,7 +183,9 @@ meta ["test"] fn () {
     assert(lt(1), "one number is in order")
     assert(gte(1), "one number is in order")
     assert(lt(...[1, 2, 3]), "lt checks a whole Vec")
-    assert(is-err(lt(...[])), "lt takes at least one number")
+    // A spread of a variable, so `hot check` leaves its length to the runtime.
+    none []
+    assert(is-err(lt(...none)), "lt takes at least one number")
 }
 
 test-eq-ne-take-any-count

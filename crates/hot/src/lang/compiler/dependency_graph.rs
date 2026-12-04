@@ -10,7 +10,7 @@
 //! beyond the AST it walks.
 
 use super::Compiler;
-use crate::lang::ast::{Flow, FnCall, Ref, Value};
+use crate::lang::ast::{Flow, FnArgs, FnCall, Ref, Value};
 use crate::val::Val;
 use ahash::AHashMap;
 use indexmap::{IndexMap, IndexSet};
@@ -75,12 +75,17 @@ impl Compiler {
                 }
             }
             Value::Fn(fn_defs) => {
-                // Extract dependencies from function bodies
                 for fn_def in fn_defs {
-                    self.extract_dependencies_recursive(&fn_def.body, deps);
+                    self.extract_body_dependencies(&fn_def.args, &fn_def.body, deps);
                 }
             }
-            Value::TypeDef(_) | Value::TypeImplementation(_) | Value::Unbound(_) => {}
+            Value::TypeDef(type_def) => {
+                // A constructor's body reads as a function's does.
+                for constructor in type_def.constructor_functions.iter().flatten() {
+                    self.extract_body_dependencies(&constructor.args, &constructor.body, deps);
+                }
+            }
+            Value::TypeImplementation(_) | Value::Unbound(_) => {}
             Value::Cond(_, condition, result_flow) => {
                 self.extract_dependencies_recursive(condition, deps);
                 for expr in &result_flow.expressions {
@@ -117,8 +122,7 @@ impl Compiler {
                 }
             }
             Value::Lambda(lambda) => {
-                // Extract dependencies from lambda body
-                self.extract_dependencies_recursive(&lambda.body, deps);
+                self.extract_body_dependencies(&lambda.args, &lambda.body, deps);
             }
             Value::MatchArm(arm) => {
                 // Extract dependencies from match arm body
@@ -137,6 +141,17 @@ impl Compiler {
             }
             Value::Placeholder(_) => {}
         }
+    }
+
+    /// Dependencies of a function or lambda body. A parameter is the body's
+    /// own, so a block binding of the same name is not read through it.
+    fn extract_body_dependencies(&self, args: &FnArgs, body: &Value, deps: &mut IndexSet<String>) {
+        let mut read = IndexSet::new();
+        self.extract_dependencies_recursive(body, &mut read);
+        for arg in &args.args {
+            read.shift_remove(arg.var.sym.name());
+        }
+        deps.extend(read);
     }
 
     /// Dependencies of a literal. A Map or Vec literal holds each entry that
@@ -175,6 +190,9 @@ impl Compiler {
     pub fn build_dependency_graph(&self, flow: &Flow) -> Result<DependencyGraphResult, String> {
         let mut graph: IndexMap<String, IndexSet<String>> = IndexMap::new();
         let var_sources: IndexMap<String, ()> = IndexMap::new();
+        // The functions and types the flow declares, and its other bindings.
+        let mut declared: IndexSet<String> = IndexSet::new();
+        let mut evaluated: Vec<String> = Vec::new();
 
         // Parse flow expressions to find variable assignments
         // Format: var_name value_expression
@@ -188,16 +206,86 @@ impl Compiler {
                 let value_expr = &flow.expressions[i + 1];
 
                 // Extract dependencies from the value expression
-                let dependencies = self.extract_dependencies(value_expr);
+                let mut dependencies = self.extract_dependencies(value_expr);
+                // A function calling itself, or a constructor building its
+                // type, reads the name being bound, which is no reason to
+                // wait for the binding.
+                let declares = matches!(value_expr, Value::Fn(_) | Value::TypeDef(_));
+                if declares {
+                    dependencies.shift_remove(&var_name);
+                } else {
+                    evaluated.push(var_name.clone());
+                }
 
-                graph.insert(var_name, dependencies);
+                // A type declared in two parts is one binding.
+                match graph.get_mut(&var_name) {
+                    Some(earlier) if declares && declared.contains(&var_name) => {
+                        earlier.extend(dependencies)
+                    }
+                    _ => {
+                        graph.insert(var_name.clone(), dependencies);
+                    }
+                }
+                if declares {
+                    declared.insert(var_name);
+                }
                 i += 2;
                 continue;
             }
             i += 1;
         }
 
+        // A binding that is evaluated runs the functions it names: it waits
+        // for the flow's declarations they reach, and so for what those
+        // read. A declaration runs nothing.
+        for name in evaluated {
+            if declared.contains(&name) {
+                continue;
+            }
+            let reached = self.reached_declarations(&graph[&name], &declared);
+            graph[&name].extend(reached);
+        }
+
         Ok((graph, var_sources))
+    }
+
+    /// Those of the functions and types `declared` in a flow that
+    /// evaluating an expression reading `names` can reach: the ones a
+    /// function declared in a body reads, or a type declared there holds,
+    /// starting from `names`, and so on through such functions and types.
+    fn reached_declarations(
+        &self,
+        names: &IndexSet<String>,
+        declared: &IndexSet<String>,
+    ) -> Vec<String> {
+        use super::local_names::is_local_name;
+        let mut reached = Vec::new();
+        let mut seen: IndexSet<String> = IndexSet::new();
+        let mut pending: Vec<String> = names
+            .iter()
+            .filter(|name| is_local_name(name))
+            .cloned()
+            .collect();
+        while let Some(name) = pending.pop() {
+            if !seen.insert(name.clone()) {
+                continue;
+            }
+            let qualified = self.qualify_in_current_namespace(&name);
+            if let Some(defs) = self.local_function_defs.get(&qualified) {
+                pending.extend(
+                    self.free_variables_of(defs)
+                        .into_iter()
+                        .filter(|read| is_local_name(read)),
+                );
+            }
+            if let Some(held) = self.local_type_fields.get(&qualified) {
+                pending.extend(held.iter().cloned());
+            }
+            if declared.contains(&name) {
+                reached.push(name);
+            }
+        }
+        reached
     }
 
     /// Perform topological sort on a dependency graph using Kahn's algorithm.

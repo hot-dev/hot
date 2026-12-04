@@ -20,7 +20,15 @@ checked:
 
 A refinement's values are plain values of its base type. There is no type tag:
 arithmetic, equality, and JSON work as they do for the base type. `is-type`
-checks the base type and runs the predicate.
+checks the base type and runs the predicate. It converts nothing, so
+`is-type(5.0, Pos)` is false. A refinement of a declared type keeps that type's
+check: `Short type Name where lt(length(%), 5)` over `Name type Str` takes only
+strings, and a refinement of a record, such as `Adult type Person where …`,
+takes only a `Person`, or a Map that builds one, where a value is built.
+
+A value of a type over a built-in one passes a refinement of that built-in type
+as the value it holds: `Meters(5)` passes `x: Pos` and the parameter receives
+`5`. The predicate runs on that value.
 
 {{snippet:constraints#refinement-values}}
 
@@ -45,7 +53,18 @@ invariant. The error's `path` leads to the part that failed.
 An enum variant's payload is checked the same way. It can name a refinement or
 a literal union, or refine its type inline, as in
 `Due enum { Hours(Int where gt(%, 0)) }`. The error names the variant:
-``constructor of `Due.Hours` failed `gt(%, 0)` ``.
+``constructor of `Due.Hours` failed `gt(%, 0)` ``. A `where` after an enum's
+closing brace is checked each time one of its variants is built.
+
+A type declared inside a function body is checked as one declared at the top
+of the namespace is: its `where`, its fields and payloads, and a closed literal
+union. Its predicate can call a function declared above it in the same body.
+It can't read the body's variables, directly or through such a function: a
+predicate runs wherever a value of the type is made, which can be after the
+body has returned. A name the body binds is that variable in the predicate,
+even when it is called: after `length length(xs)`, `where gt(length(%), 0)` is
+an error, so rename the variable or declare the type at the top of the
+namespace.
 
 ## Bindings
 
@@ -177,8 +196,9 @@ A literal union is a constraint too. A closed union accepts only its members,
 at every boundary: parameters, typed fields, constructors, return values, and
 updates. Any other value is `Err(ConstraintError.Violation)` when it arrives
 at run time. An `open` union also accepts unknown values of the same type,
-which suits values an external service may add to over time. Use `open` for
-values that come from outside your code, such as API responses.
+which suits values an external service may add to over time, and still refuses
+a value of another type: `5` isn't a value of an open union of strings. Use
+`open` for values that come from outside your code, such as API responses.
 
 {{snippet:constraints#literal-unions}}
 
@@ -194,8 +214,19 @@ keep a typed value's type, so they check its constraints too:
 {{result:constraints#updates}}
 
 The checks reach typed values nested inside the one you change. `assoc-in`,
-`update-in`, and `merge` check every typed value along the way, not only the
-outermost one. `postwalk` and `prewalk` check each typed value they rebuild.
+`update-in`, and deep-path assignment check every typed value along the way,
+not only the outermost one, and `merge` checks every typed value under the keys
+it writes. `postwalk` and `prewalk` check each typed value they rebuild. A field
+an update writes is also checked against its declared type, as the constructor
+checks it. A deep-path assignment into an enum variant's record payload
+(`ev.n 5`), or an `assoc-in` or `update-in` through a record holding the
+variant, checks the fields it writes, the payload's type and the enum's
+`where`. `assoc`, `update` and `merge` take a Map, which a variant isn't, so
+they refuse one with a `ConstraintError`: assign the field, or build a new
+variant.
+
+When a deep-path assignment through a plain map fails, the function returns the
+`ConstraintError`, as it would from a failed check of its own parameter.
 
 Map spread (`{...server}`) and transforms like `map-vals` and `delete` return
 plain maps, which claim no type and are not checked.

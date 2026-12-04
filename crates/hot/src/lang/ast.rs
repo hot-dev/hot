@@ -80,7 +80,7 @@ impl Sym {
 
 impl Display for Sym {
     fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
-        write!(f, "{}", self.name())
+        f.write_str(self.name())
     }
 }
 
@@ -174,13 +174,13 @@ impl NsPath {
 
 impl Display for NsPath {
     fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
-        write!(f, "::")?;
+        f.write_str("::")?;
         for (i, part) in self.0.iter().enumerate() {
             if i > 0 {
-                write!(f, "::")?;
+                f.write_str("::")?;
             }
             match part {
-                NsPathPart::Sym(sym) => write!(f, "{}", sym)?,
+                NsPathPart::Sym(sym) => f.write_str(sym.name())?,
             }
         }
         Ok(())
@@ -253,7 +253,17 @@ pub enum LiteralType {
 impl std::fmt::Display for LiteralType {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            LiteralType::Str(s) => write!(f, "\"{}\"", s),
+            LiteralType::Str(s) => {
+                write!(f, "\"")?;
+                for c in s.chars() {
+                    match c {
+                        '\\' => write!(f, "\\\\")?,
+                        '"' => write!(f, "\\\"")?,
+                        _ => write!(f, "{c}")?,
+                    }
+                }
+                write!(f, "\"")
+            }
             LiteralType::Int(n) => write!(f, "{}", n),
             LiteralType::Dec(d) => write!(f, "{}", d),
             LiteralType::Bool(b) => write!(f, "{}", b),
@@ -273,8 +283,8 @@ impl LiteralType {
             _ => {}
         }
 
-        if let Some(inner) = s.strip_prefix('"').and_then(|rest| rest.strip_suffix('"')) {
-            return Some(LiteralType::Str(inner.to_string()));
+        if s.starts_with('"') {
+            return str_literal_text(s).map(|text| LiteralType::Str(text.into_owned()));
         }
 
         let unsigned = s.strip_prefix('-').unwrap_or(s);
@@ -288,6 +298,28 @@ impl LiteralType {
             .ok()
             .map(|_| LiteralType::Dec(s.to_string()))
     }
+}
+
+/// The text of a string literal type as `LiteralType`'s `Display` renders it
+/// (`"a\"b"` is `a"b`): the quotes removed and each `\x` read as `x`. `None`
+/// when `rendered` isn't one whole string literal. Every reader of a rendered
+/// annotation goes through this, so a quote or backslash in a literal means
+/// the same to the checker, the constructors and the dispatch.
+pub fn str_literal_text(rendered: &str) -> Option<std::borrow::Cow<'_, str>> {
+    let inner = rendered.strip_prefix('"')?.strip_suffix('"')?;
+    if !inner.contains(['\\', '"']) {
+        return Some(std::borrow::Cow::Borrowed(inner));
+    }
+    let mut text = String::with_capacity(inner.len());
+    let mut chars = inner.chars();
+    while let Some(c) = chars.next() {
+        match c {
+            '\\' => text.push(chars.next()?),
+            '"' => return None,
+            _ => text.push(c),
+        }
+    }
+    Some(std::borrow::Cow::Owned(text))
 }
 
 // Type expressions for type checking
@@ -326,15 +358,21 @@ impl std::fmt::Display for TypeExpr {
 
 /// Split a rendered type annotation at each top-level `sep`, trimming the
 /// parts. A separator inside `<...>` or a string literal (`"a | b"`) does
-/// not split.
+/// not split, and an escaped quote (`"a\"b"`) doesn't end its literal.
 pub fn split_top_level(annotation: &str, sep: char) -> Vec<&str> {
     let mut parts = Vec::new();
     let mut start = 0;
     let mut depth = 0;
     let mut in_str = false;
+    let mut escaped = false;
 
     for (i, ch) in annotation.char_indices() {
+        if escaped {
+            escaped = false;
+            continue;
+        }
         match ch {
+            '\\' if in_str => escaped = true,
             '"' => in_str = !in_str,
             _ if in_str => {}
             '<' => depth += 1,

@@ -338,7 +338,10 @@ fn call_prepared_with_vm_multi_args(
             {
                 return Ok(value);
             }
-            if let Some(function_id) = vm.find_best_user_function_overload(name, args) {
+            if let Some(function_id) = vm
+                .find_best_user_function_overload(name, args)
+                .map_err(|vm_error| halted(vm, "Compiled function call failed", vm_error))?
+            {
                 let args = prepare_callback_args(vm, CallTarget::Function(function_id), args)
                     .map_err(|vm_error| halted(vm, "Compiled function call failed", vm_error))?;
                 return vm
@@ -403,7 +406,10 @@ fn call_prepared_given(
             {
                 return Ok(value);
             }
-            if let Some(function_id) = vm.find_best_user_function_overload(name, &args) {
+            if let Some(function_id) = vm
+                .find_best_user_function_overload(name, &args)
+                .map_err(|vm_error| halted(vm, "Compiled function call failed", vm_error))?
+            {
                 let args = prepare(vm, CallTarget::Function(function_id), args)
                     .map_err(|vm_error| halted(vm, "Compiled function call failed", vm_error))?;
                 return vm
@@ -1029,7 +1035,7 @@ pub fn length(args: &[Val]) -> HotResult<Val> {
 /// What `length` gives `val`: its element count, or `None` when it isn't a
 /// collection. Compiled code counts with it too.
 pub fn collection_length(val: &Val) -> Option<usize> {
-    match crate::val::as_fields(val) {
+    match crate::val::as_collection(val)? {
         Val::Vec(v) => Some(v.len()),
         Val::Map(m) => Some(m.len()),
         Val::Str(s) => Some(s.chars().count()),
@@ -1049,7 +1055,11 @@ pub fn get(args: &[Val]) -> HotResult<Val> {
         ));
     }
 
-    let coll = crate::val::as_fields(&args[0]);
+    let Some(coll) = crate::val::as_collection(&args[0]) else {
+        return HotResult::Err(Val::from(
+            "::hot::coll/get expects a collection (Map, Vec, Str, or Bytes)".to_string(),
+        ));
+    };
     let key = &args[1];
     let not_found = if args.len() == 3 {
         args[2].clone()
@@ -2559,11 +2569,11 @@ pub fn is_empty(args: &[Val]) -> HotResult<Val> {
         )));
     }
 
-    match crate::val::as_fields(&args[0]) {
-        Val::Vec(vec) => HotResult::Ok(Val::Bool(vec.is_empty())),
-        Val::Map(map) => HotResult::Ok(Val::Bool(map.is_empty())),
-        Val::Str(s) => HotResult::Ok(Val::Bool(s.is_empty())),
-        Val::Null => HotResult::Ok(Val::Bool(true)),
+    match crate::val::as_collection(&args[0]) {
+        Some(Val::Vec(vec)) => HotResult::Ok(Val::Bool(vec.is_empty())),
+        Some(Val::Map(map)) => HotResult::Ok(Val::Bool(map.is_empty())),
+        Some(Val::Str(s)) => HotResult::Ok(Val::Bool(s.is_empty())),
+        Some(Val::Null) => HotResult::Ok(Val::Bool(true)),
         _ => HotResult::Err(Val::from("is-empty requires a collection")),
     }
 }

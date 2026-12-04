@@ -1,0 +1,557 @@
+// Runtime type checks: which tagged values pass built-in checks, the
+// constraint engine's container and `Fn` rules, how specs are compiled for
+// bindings, local functions and recursive types, and the checks that
+// construction and updates run.
+::hot::test::runtime-type-checks ns
+meta ["test"]
+
+::rtcdecoy ::hot::test::runtime-type-checks-support
+SupportPos ::hot::test::runtime-type-checks-support/Pos
+
+// Values reach their boundary at run time, where a literal would be
+// rejected by `hot check` already.
+dynamic fn (value: Any): Any {
+    value
+}
+
+// The kind of constraint error a result holds, or "ok".
+constraint-kind fn (lazy result: Any): Str {
+    forced do result
+    cond {
+        is-ok(forced) => { "ok" }
+        => {
+            match err-value(forced) {
+                ConstraintError.Violation => { "violation" }
+                ConstraintError.BudgetExceeded => { "budget" }
+                _ => { "other" }
+            }
+        }
+    }
+}
+
+Pos type Int where gt(%, 0)
+Big type Int where gt(%, 100)
+Meters type Int
+Tags type Vec<Str>
+Box type {
+    n: Int
+}
+
+Choice enum { Num(Int), Text(Str), None }
+
+takes-int fn (x: Int): Str { "ran" }
+takes-map fn (x: Map): Str { "ran" }
+
+// --- Engine ----------------------------------------------------------------
+
+test-variant-does-not-pass-a-built-in-check
+meta ["test"] fn () {
+    assert-eq("ok", constraint-kind(takes-int(dynamic(Meters(5)))), "a newtype over Int passes Int")
+    assert-eq("violation", constraint-kind(takes-int(dynamic(Choice.Num(5)))), "a variant carrying an Int doesn't")
+    IntField type {
+        n: Int
+    }
+
+    assert-eq("violation", constraint-kind(IntField({n: dynamic(Choice.Num(5))})), "nor does it at an Int field")
+}
+
+test-map-check-takes-records-only
+meta ["test"] fn () {
+    assert-eq("ok", constraint-kind(takes-map(dynamic({a: 1}))), "a plain map")
+    assert-eq("ok", constraint-kind(takes-map(dynamic(Box({n: 1})))), "a record")
+    assert-eq("violation", constraint-kind(takes-map(dynamic(Meters(5)))), "a newtype over Int")
+    assert-eq("violation", constraint-kind(takes-map(dynamic(Choice.Num(5)))), "a variant with a payload")
+    assert-eq("violation", constraint-kind(takes-map(dynamic(Choice.None))), "a unit variant")
+    assert-eq(true, is-map(Box({n: 1})), "is-map on a record")
+    assert-eq(false, is-map(Choice.Num(5)), "is-map on a variant")
+    assert-eq(false, is-map(Meters(5)), "is-map on a newtype")
+    assert-eq(true, is-type(Box({n: 1}), Map), "is-type Map on a record")
+}
+
+IntList type {
+    nums: Vec<Int>
+}
+
+Holds enum { Many(Vec<Int>) }
+Labels type {
+    tags: Vec<Str>
+}
+
+test-tagged-vec-checks-its-items
+meta ["test"] fn () {
+    assert-eq("violation", constraint-kind(IntList({nums: dynamic(Tags(["a"]))})), "a Tags of Str at Vec<Int>")
+    assert-eq("violation", constraint-kind(Holds.Many(dynamic(Tags(["a"])))), "and as a payload")
+    assert-eq(["a"], Labels({tags: Tags(["a"])}).tags, "a valid Tags passes as its base")
+    assert-eq(false, is-type(Labels({tags: Tags(["a"])}).tags, Tags), "without its tag")
+}
+
+Tree type "leaf" | Vec<Tree>
+
+nest fn (depth: Int): Any {
+    reduce(range(0, depth), (acc, i) { [acc] }, "leaf")
+}
+
+takes-tree fn (t: Tree): Str { "ran" }
+
+test-deep-recursive-check-fails-instead-of-overflowing
+meta ["test"] fn () {
+    assert-eq("ok", constraint-kind(takes-tree(dynamic(nest(10)))), "a shallow tree")
+    assert-eq("budget", constraint-kind(takes-tree(dynamic(nest(20000)))), "a tree too deep to check")
+}
+
+Callback type Fn where (f) { true }
+OrNone type Fn | "none"
+
+test-fn-spec-takes-functions-only
+meta ["test"] fn () {
+    assert-eq("ok", constraint-kind(Callback(takes-int)), "a function value")
+    assert-eq("ok", constraint-kind(Callback(dynamic("::hot::test::runtime-type-checks/takes-int"))), "a name that resolves")
+    assert-eq("violation", constraint-kind(Callback(dynamic("definitely-not-a-function"))), "a name that doesn't")
+    assert-eq("violation", constraint-kind(OrNone(dynamic("nope"))), "in a union")
+    assert-eq("ok", constraint-kind(OrNone(dynamic("none"))), "the literal member")
+}
+
+// --- Specs -----------------------------------------------------------------
+
+g fn (x: Pos): Str { "top" }
+
+shadowing-caller fn (p: Pos): Str {
+    g fn (x: Big): Str { "local" }
+    g(p)
+}
+
+test-local-function-takes-no-proof-of-a-top-level-one
+meta ["test"] fn () {
+    assert-eq("violation", constraint-kind(shadowing-caller(dynamic(5))), "the local `g` checks Big")
+    assert-eq("local", shadowing-caller(dynamic(500)), "and runs when it passes")
+}
+
+test-parallel-bindings-are-checked
+meta ["test"] fn () {
+    bad-pos parallel {
+        a: Pos dynamic(-1)
+    }
+
+    assert-eq("violation", constraint-kind(bad-pos.a), "a refinement binding")
+    good parallel {
+        a: Pos dynamic(3)
+    }
+
+    assert-eq(3, good.a, "a passing binding")
+}
+
+// `Beta` is declared after `Alpha`, which reaches it before it's known.
+Alpha type {
+    b: Beta?,
+    p: Pos
+}
+
+Beta type {
+    a: Alpha?
+}
+
+takes-beta fn (x: Beta): Str { "ran" }
+
+test-recursive-records-are-checked-in-either-order
+meta ["test"] fn () {
+    assert-eq("violation", constraint-kind(takes-beta(dynamic({a: {b: null, p: -1}}))), "Beta through Alpha")
+    assert-eq("ok", constraint-kind(takes-beta(dynamic({a: {b: null, p: 1}}))), "a valid Beta")
+}
+
+Shape enum { Sq(Int), Pt, Hole } where (s) { and(not(eq(s, Shape.Sq(0))), not(eq(s, Shape.Hole))) }
+
+test-enum-where-runs-when-a-variant-is-built
+meta ["test"] fn () {
+    assert-eq("violation", constraint-kind(Shape.Sq(dynamic(0))), "the invariant fails")
+    assert-eq("ok", constraint-kind(Shape.Sq(dynamic(2))), "the invariant passes")
+    assert-eq("violation", constraint-kind(Shape.Hole), "a unit variant")
+    assert-eq("ok", constraint-kind(Shape.Pt), "another unit variant")
+}
+
+support-pos fn (x: ::rtcdecoy/Pos): Str { "ran" }
+imported-pos fn (x: SupportPos): Str { "ran" }
+Wide type SupportPos | "none"
+
+is-wide fn (x: Any): Bool {
+    match x {
+        Wide => { true }
+        _ => { false }
+    }
+}
+
+test-namespace-alias-and-var-imports-reach-the-right-type
+meta ["test"] fn () {
+    assert-eq("violation", constraint-kind(support-pos(dynamic(50))), "the alias's Pos is gt 100")
+    assert-eq("ok", constraint-kind(support-pos(dynamic(500))), "and passes above it")
+    assert-eq("violation", constraint-kind(imported-pos(dynamic(50))), "through a var import")
+    assert-eq(true, is-wide(dynamic(500)), "a composed alias of an imported refinement matches")
+    assert-eq(false, is-wide(dynamic(50)), "and doesn't match what fails it")
+}
+
+// --- Construction and updates ----------------------------------------------
+
+Inner type {
+    n: Pos
+}
+
+Ev enum { R(Inner), V(Pos) }
+Holder type {
+    e: Ev
+}
+
+set-payload fn (n: Any): Any {
+    ev Ev.R({n: 1})
+    ev.n n
+    ev
+}
+
+test-variant-updates-check-the-payload
+meta ["test"] fn () {
+    ev Ev.R({n: 1})
+    assert-eq("violation", constraint-kind(assoc-in(Holder({e: ev}), ["e", "n"], dynamic(0))), "assoc-in through a record")
+    assert-eq("violation", constraint-kind(update-in(Holder({e: ev}), ["e", "n"], (n) { dynamic(-4) })), "update-in through a record")
+    assert-eq("violation", constraint-kind(set-payload(dynamic(0))), "a deep-path set")
+    assert-eq(2, assoc-in(Holder({e: ev}), ["e", "n"], 2).e.n, "a valid update")
+    // A variant isn't a Map, so `assoc` and `merge` don't take one.
+    assert-eq(false, is-map(ev), "is-map on a record-payload variant")
+}
+
+PlainInner type {
+    n: Int
+}
+
+PlainEv enum { B(PlainInner) }
+
+set-plain-payload fn (n: Any): Any {
+    ev PlainEv.B({n: 1})
+    ev.n n
+    ev
+}
+
+test-variant-updates-check-the-payload-field-types
+meta ["test"] fn () {
+    assert-eq("violation", constraint-kind(set-plain-payload(dynamic("x"))), "a Str at an Int field")
+    assert-eq(2, set-plain-payload(dynamic(2.0)).n, "a whole Dec converts")
+}
+
+Aa type {
+    x: Int
+} where gt(%.x, 0)
+Cc type {
+    z: Int
+}
+
+Cc -> Aa fn (c: Cc): Aa { Aa({x: c.z}) }
+
+test-constrained-record-takes-arrows-and-reports-missing-fields
+meta ["test"] fn () {
+    assert-eq(5, Aa(Cc({z: 5})).x, "the arrow runs before the check")
+    r Aa(dynamic({}))
+    assert-eq(true, contains(err-value(r).message, "missing"), "a missing field reads as missing")
+    assert-eq("violation", constraint-kind(Aa(dynamic({x: 0}))), "the invariant still runs")
+}
+
+Plain type {
+    i: Inner?
+}
+
+test-merge-checks-typed-values-under-the-keys-it-writes
+meta ["test"] fn () {
+    holder {i: Inner({n: 1})}
+    assert-eq("violation", constraint-kind(merge(holder, dynamic({i: {n: 0}}))), "a plain holder")
+    assert-eq("violation", constraint-kind(merge(Plain({i: Inner({n: 1})}), dynamic({i: {n: 0}}))), "a typed holder")
+}
+
+deep-set-through-plain fn (): Any {
+    m {i: Inner({n: 1})}
+    m.i.n dynamic(0)
+    m
+}
+
+deep-set-through-typed fn (): Any {
+    p Plain({i: Inner({n: 1})})
+    p.i.n dynamic(0)
+    p
+}
+
+test-deep-set-returns-the-failed-update
+meta ["test"] fn () {
+    r deep-set-through-plain()
+    assert-eq(true, is-err(r), "the function returns the error")
+    assert-eq(true, contains(err-value(r).message, "Pos"), "naming the refinement")
+    t deep-set-through-typed()
+    assert-eq(true, contains(err-value(t).message, "Pos"), "under a typed record too")
+}
+
+Rec type {
+    x: Int
+}
+fn (a: Int, b: Int): Rec { Rec({x: add(a, b)}) }
+
+// Extra constructor arguments halt the call; the VM tests cover them.
+test-custom-constructor-still-takes-its-arity
+meta ["test"] fn () {
+    assert-eq(3, Rec(1, 2).x, "the custom constructor")
+}
+
+Lbl type Str
+Lbl type fn (n: Int): Lbl { Lbl(Str(n)) }
+
+NextLine type Str
+fn (n: Int): NextLine { NextLine(Str(n)) }
+
+LblHolder type {
+    l: Lbl
+}
+
+test-newtype-with-custom-constructor-takes-its-base
+meta ["test"] fn () {
+    assert-eq(Lbl("a"), Lbl(dynamic("a")), "the base")
+    assert-eq("5", untype(Lbl(5)), "the custom constructor")
+    assert-eq("a", untype(LblHolder({l: "a"}).l), "a field built from the base")
+    assert-eq("7", untype(NextLine(7)), "a constructor on the next line")
+    assert-eq("b", untype(NextLine("b")), "keeps the base")
+}
+
+Person type {
+    name: Str,
+    age: Int
+} where gte(%.age, 0)
+
+test-updates-check-written-field-types
+meta ["test"] fn () {
+    p Person({name: "a", age: 1})
+    assert-eq("violation", constraint-kind(assoc(p, "name", dynamic(12345))), "assoc of a wrong type")
+    assert-eq("violation", constraint-kind(update(p, "age", (a) { dynamic("x") })), "update to a wrong type")
+    assert-eq("violation", constraint-kind(merge(p, dynamic({name: 1}))), "merge of a wrong type")
+    assert-eq(2, assoc(p, "age", 2.0).age, "an exact conversion")
+    assert-eq(true, is-int(assoc(p, "age", dynamic(2.0)).age), "stores the converted value")
+}
+
+// --- Nominal specs ---------------------------------------------------------
+
+Draft type {
+    id: Int,
+    total: Int
+}
+
+Paid type {
+    id: Int,
+    total: Int,
+    receipt: Str
+}
+
+AnyOrder type Draft | Paid where not(is-null(%))
+WrapWhere type {
+    d: Draft where gt(%.id, 0)
+}
+
+Name type Str
+Short type Name where lt(length(%), 5)
+
+test-a-refinement-over-declared-types-checks-their-tags
+meta ["test"] fn () {
+    assert-eq(false, is-type(999, AnyOrder), "an Int is no order")
+    assert-eq(true, is-type(Draft({id: 1, total: 0}), AnyOrder), "a Draft is one")
+    assert-eq("violation", constraint-kind(WrapWhere({d: dynamic(Paid({id: 1, total: 0, receipt: "r"}))})), "a Paid at a refined Draft field")
+    assert(contains(err-value(WrapWhere({d: dynamic({id: 1})})).message, "missing"), "a map missing a Draft field")
+    assert-eq(true, is-type(WrapWhere({d: dynamic({id: 1, total: 0})}).d, Draft), "a map builds the Draft")
+    assert-eq("violation", constraint-kind(WrapWhere({d: dynamic({id: 0, total: 0})})), "and the refinement runs")
+    assert-eq(false, is-type(["a"], Short), "a refinement over a newtype keeps its base")
+    assert-eq("violation", constraint-kind(Short(dynamic([1]))), "at its constructor too")
+}
+
+Mood type open "calm" | "busy"
+MoodOrFlag type Mood | Bool
+takes-mood fn (m: Mood): Str { "ran" }
+
+test-an-open-literal-union-takes-values-of-its-type
+meta ["test"] fn () {
+    assert-eq("ok", constraint-kind(takes-mood(dynamic("sleepy"))), "an unlisted Str")
+    assert-eq("violation", constraint-kind(takes-mood(dynamic(5))), "an Int")
+    assert-eq(false, is-type(5, MoodOrFlag), "inside a union alias")
+    assert-eq(true, is-type("sleepy", MoodOrFlag), "where a Str still passes")
+}
+
+DraftHolder type {
+    d: Draft
+}
+
+Sent type {
+    id: Int,
+    total: Int
+}
+
+Sent -> Draft fn (s: Sent): Draft { Draft({id: s.id, total: s.total}) }
+
+Quote type {
+    id: Int
+}
+
+Draft type fn (q: Quote): Draft { Draft({id: q.id, total: 0}) }
+
+test-a-field-takes-another-record-only-through-an-arrow-or-constructor
+meta ["test"] fn () {
+    paid Paid({id: 1, total: 2, receipt: "r"})
+    r DraftHolder({d: dynamic(paid)})
+    assert-eq("constructor of `DraftHolder` at `d` expected Draft, got Paid", err-value(r).message, "another record")
+    assert-eq(true, is-type(DraftHolder({d: dynamic({id: 1, total: 2})}).d, Draft), "a plain map still builds")
+    assert-eq(true, is-type(DraftHolder({d: dynamic(Sent({id: 1, total: 2}))}).d, Draft), "an arrow converts")
+    assert-eq(0, DraftHolder({d: dynamic(Quote({id: 3}))}).d.total, "a constructor taking the type converts")
+}
+
+// --- Newtypes at built-in checks -------------------------------------------
+// A newtype passes where its base is declared as the value it holds: the
+// boundary unwraps it, at parameters, fields, payloads, returns and
+// bindings alike.
+
+MetersDec type Dec
+Code type Str
+Fruit type "apple" | "pear"
+DecField type {
+    d: Dec
+}
+
+IntField type {
+    n: Int
+}
+
+PosField type {
+    n: Pos
+}
+
+takes-pos fn (x: Pos): Any { x }
+takes-fruit fn (x: Fruit): Any { x }
+takes-int-or-auto fn (x: Int | "auto"): Any { x }
+takes-ints fn (...xs: Int): Any { xs }
+returns-pos fn (): Pos { dynamic(Meters(5)) }
+
+test-a-newtype-passes-as-its-base-everywhere
+meta ["test"] fn () {
+    assert-eq(5, takes-pos(dynamic(Meters(5))), "a refinement parameter")
+    assert-eq("apple", takes-fruit(dynamic(Code("apple"))), "a literal union")
+    assert-eq(5, takes-int-or-auto(dynamic(Meters(5))), "a union with a literal")
+    assert-eq([5], takes-ints(dynamic(Meters(5))), "a variadic parameter")
+    assert-eq(5, returns-pos(), "a return value")
+    assert-eq(5, PosField({n: dynamic(Meters(5))}).n, "a refined field")
+    assert-eq("violation", constraint-kind(takes-pos(dynamic(Meters(0)))), "the refinement runs on what it holds")
+    p: Pos dynamic(Meters(3))
+    assert-eq(3, p, "a binding")
+}
+
+NtTags type Vec
+
+// `length`, `is-empty` and `get` have fast paths in the VM and the JIT that
+// skip the parameter check; they read a newtype's collection as it does.
+test-collection-functions-read-a-newtype-collection
+meta ["test"] fn () {
+    tags NtTags([1, 2, 3])
+    empty NtTags([])
+    code Code("abcde")
+    assert-eq(3, length(tags), "a Vec newtype")
+    assert-eq(5, length(code), "a Str newtype")
+    assert-eq(5, length(dynamic(code)), "through Any")
+    assert-eq(true, is-empty(empty), "an empty Vec newtype")
+    assert-eq(false, is-empty(dynamic(tags)), "a full one")
+    assert-eq(2, get(tags, 1), "get by index")
+    len length
+    assert-eq(5, len(code), "and through a function value")
+}
+
+test-a-newtype-converts-as-its-value-would
+meta ["test"] fn () {
+    assert(is-dec(DecField({d: dynamic(Meters(5))}).d), "an Int newtype at a Dec field")
+    assert(is-int(IntField({n: dynamic(MetersDec(5.0))}).n), "a whole Dec newtype at an Int field")
+    assert-eq("violation", constraint-kind(IntField({n: dynamic(MetersDec(5.5))})), "but not a fraction")
+}
+
+test-is-type-and-match-test-the-exact-kind
+meta ["test"] fn () {
+    assert-eq(false, is-type(dynamic(5.0), Pos), "a whole Dec is no Int refinement")
+    assert-eq("other", match dynamic(5.0) { Pos => { "pos" } _ => { "other" } }, "nor does it match one")
+    assert-eq(true, is-type(dynamic(5), Pos), "an Int is")
+    assert-eq(false, is-type(dynamic(Meters(5)), Int), "a newtype is its own type")
+}
+
+Payloads enum { Num(Int), Held(Any), Dist(Meters), Either(Meters | Str) }
+Anyish type Any
+
+test-a-variant-is-never-a-newtype-value
+meta ["test"] fn () {
+    assert-eq("violation", constraint-kind(Meters(dynamic(Choice.Num(5)))), "at a newtype constructor")
+    assert-eq("violation", constraint-kind(Payloads.Num(dynamic(Choice.Num(5)))), "at an Int payload")
+    assert-eq("violation", constraint-kind(Payloads.Dist(dynamic(Choice.Num(5)))), "at a newtype payload")
+    num match Payloads.Num(dynamic(Meters(3))) {
+        Payloads.Num (p) => { p }
+        _ => { null }
+    }
+
+    assert(is-int(num), "a newtype at an Int payload is its value")
+    held match Payloads.Held(dynamic(Choice.Num(5))) {
+        Payloads.Held (p) => { p }
+        _ => { null }
+    }
+
+    assert(is-type(held, Choice.Num), "an Any payload keeps the variant")
+    assert(is-type(Anyish(dynamic(Choice.Num(5))), Anyish), "a type over Any holds a variant")
+}
+
+test-an-any-payload-holds-an-err
+meta ["test"] fn () {
+    held match Payloads.Held(err("boom")) {
+        Payloads.Held (p) => { is-err(p) }
+        _ => { false }
+    }
+
+    assert(held, "the Err is the payload")
+}
+
+IntOrBox type {
+    v: Int | Box
+}
+
+test-a-union-field-converts-a-whole-dec-to-its-int-member
+meta ["test"] fn () {
+    made IntOrBox({v: dynamic(5.0)})
+    assert-eq(5, made.v)
+    assert(is-int(made.v), "an Int")
+    assert-eq("violation", constraint-kind(IntOrBox({v: dynamic(5.5)})), "not a fraction")
+}
+
+// --- Cleanup ---------------------------------------------------------------
+
+Score type {
+    a: Int
+}
+
+pos-map fn (m: Map<Str, Pos>): Any { m }
+
+test-a-map-check-reports-the-record-fields
+meta ["test"] fn () {
+    message err-value(pos-map(dynamic(Score({a: -1})))).message
+    assert(contains(message, "`a`"), message)
+    assert(not(contains(message, "$type")), message)
+}
+
+result-arms fn match (r: Pos): Str {
+    Result.Ok => { "ok arm" }
+    Result.Err => { "err arm" }
+}
+
+test-a-result-match-takes-an-err-at-a-refined-first-parameter
+meta ["test"] fn () {
+    assert-eq("err arm", result-arms(err("boom")), "the Err arm runs")
+    assert-eq("ok arm", result-arms(dynamic(3)), "and the Ok arm")
+}
+
+Id type Int | Str
+IntOrRecord type Int | Box
+
+// The JIT tests a type against built-in kinds inline; a declared type goes
+// to the full check, in every JIT mode.
+test-is-type-on-a-union-agrees-everywhere
+meta ["test"] fn () {
+    values [1, "a", 1.5, null, Meters(2), Box({n: 1}), Id(1)]
+    assert-eq([false, false, false, false, false, false, true], map(values, (v) { is-type(v, Id) }), "a type over Int | Str")
+    assert-eq([true, false, false, false, false, true, false], map(values, (v) { is-type(v, IntOrRecord) }), "a union with a record")
+}

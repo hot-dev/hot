@@ -6,12 +6,19 @@
 //! - `refine`: `base` must pass, then the predicate function `pred` must
 //!   return `true`. Carries `constraint`, `source` and `location` for errors.
 //! - `base`: the value's runtime type must be `type` (strict; only exact
-//!   numeric conversions apply). With `tagged`, a value tagged with a type
-//!   over that kind passes as it is, as it does at a parameter.
-//! - `literal`: the value must equal one of `values`.
+//!   numeric conversions apply). A value of a type declared over a built-in
+//!   one is read as the value it holds, which passes on untagged (the newtype
+//!   rule). With `tagged`, an Err fails, and a value tagged with a type no
+//!   declaration names is read by its shape and kept.
+//! - `literal`: the value must equal one of `values`, read as for `base`.
 //! - `vec` / `map`: every element, or every map value, must pass `elem`.
 //!   A map's keys must also pass `key` when present, as themselves or as the
-//!   JSON number they spell. With `tagged`, as for `base`.
+//!   JSON number they spell. A newtype is read as for `base`; a record's
+//!   fields are its entries, and it keeps its tag.
+//! - `nominal`: a value of the declared `type`, by its tag (see
+//!   `VirtualMachine::value_is_of_type`). Outside a test a plain Map passes
+//!   for a record or an open enum; `base`, when present, takes an untagged
+//!   value of a newtype's base.
 //! - `optional`: `null`, or `inner`.
 //! - `union`: at least one of `members`.
 //! - `struct`: each constrained field passes its spec, then `invariant`.
@@ -20,8 +27,8 @@
 //!   `constraint_types` table, which also handles recursive types.
 //! - `any`: anything.
 //!
-//! Only types that contain a refinement or a closed literal type are
-//! constrained. A parameter with a primitive annotation gets a `base` check
+//! Only types that contain a refinement or a literal type (an open literal
+//! union is constrained to its members' types) are constrained. A parameter with a primitive annotation gets a `base` check
 //! through `CheckParam` (see `plain_param_spec`), and a record field or enum
 //! payload one at construction (see `plain_field_spec`); every other
 //! annotation produces no check at all.
@@ -33,7 +40,9 @@ use crate::lang::ast::{
     BuiltinType, LiteralType, Refinement, TypeDef, TypeExpr, WHERE_TYPE_PREFIX,
     is_inline_refinement_type,
 };
-use crate::lang::bytecode::{Constant, ConstantId, FunctionId, Instruction, RegisterId};
+use crate::lang::bytecode::{
+    Constant, ConstantId, FunctionId, Instruction, RegisterId, TypeKind, TypeMeta,
+};
 use crate::lang::parser::parse_type_annotation;
 use crate::val::Val;
 
@@ -159,6 +168,43 @@ fn plain_param_spec(type_expr: &TypeExpr) -> Option<Val> {
     }
 }
 
+/// What a parameter annotation asks of a call (see
+/// `Compiler::param_annotation`).
+#[derive(Clone)]
+pub(super) struct ParamAnnotation {
+    /// A type a call checks or converts its argument to, rather than `Any`
+    /// or a built-in type the body's `CheckParam` checks.
+    declared: bool,
+    /// The `CheckParam` spec of a built-in annotation (`plain_param_spec`).
+    plain_spec: Option<Val>,
+}
+
+impl ParamAnnotation {
+    fn of(annotation: &str) -> Self {
+        let parsed = parse_type_annotation(annotation);
+        let plain_spec = parsed.as_ref().and_then(plain_param_spec);
+        let declared = match &parsed {
+            Some(TypeExpr::Any) => false,
+            Some(TypeExpr::Simple(name) | TypeExpr::Named(name)) if name == "Any" => false,
+            Some(_) => plain_spec.is_none(),
+            None => true,
+        };
+        Self {
+            declared,
+            plain_spec,
+        }
+    }
+}
+
+/// Base check for a `Fn` value at construction (where `plain_field_spec`
+/// returns `None` so newtypes over `Fn` stay unrefined).
+pub(super) fn fn_field_spec() -> Val {
+    node(
+        "base",
+        vec![("type", Val::from("Fn")), ("tagged", Val::Bool(true))],
+    )
+}
+
 /// The check of a record field or enum payload's built-in annotation, for its
 /// constructor; `None` when it names anything else, such as a user type,
 /// `Any` or `Fn`, which construction handles or leaves alone. Unlike a
@@ -246,6 +292,138 @@ pub(super) fn is_constructor_only(type_def: &TypeDef) -> bool {
     type_def.fields.is_none() && type_def.type_alias.is_none() && type_def.variants.is_none()
 }
 
+/// What a value is built from, as its own constructor passes it to its
+/// default one.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum BuiltFrom {
+    Map,
+    Other,
+}
+
+/// The kind of a type declared only by constructors (`AddItem type fn
+/// (price: Int): AddItem { AddItem({price}) }`), as its constructors build
+/// it through its default one, which makes a record of a Map and holds any
+/// other value. It's a record with no declared fields, unless they build it
+/// only from values that aren't Maps (`Lbl type fn (n: Int): Lbl {
+/// Lbl(Str(n)) }`), which makes it a type over `Any`. `None` when no
+/// constructor shows what it builds from, as for a core type (`Str type fn
+/// (value: Any): Str`) or one whose values a native function builds: such a
+/// value is read by its shape.
+fn constructor_only_kind(qualified: &str, type_def: &TypeDef) -> Option<TypeKind> {
+    let short = qualified.rsplit('/').next().unwrap_or(qualified);
+    let mut built = Vec::new();
+    for def in type_def.constructor_functions.iter().flatten() {
+        let mut bindings: Vec<(&str, &crate::lang::ast::Value)> = Vec::new();
+        let mut self_calls = Vec::new();
+        super::type_checker::walk_values(&def.body, &mut |value| match value {
+            crate::lang::ast::Value::Flow(flow) => {
+                for pair in flow.expressions.windows(2) {
+                    if let crate::lang::ast::Value::Ref(crate::lang::ast::Ref::Var(var_ref)) =
+                        &pair[0]
+                        && var_ref.var.deep_path.is_none()
+                        && var_ref.var.deep_set.is_none()
+                    {
+                        bindings.push((var_ref.var.sym.name(), &pair[1]));
+                    }
+                }
+            }
+            // A same-line binding (`s Str(n)`) is one element.
+            crate::lang::ast::Value::MultipleValues(values) if values.len() == 2 => {
+                if let crate::lang::ast::Value::Ref(crate::lang::ast::Ref::Var(var_ref)) =
+                    &values[0]
+                    && var_ref.var.deep_path.is_none()
+                    && var_ref.var.deep_set.is_none()
+                {
+                    bindings.push((var_ref.var.sym.name(), &values[1]));
+                }
+            }
+            crate::lang::ast::Value::FnCall(call)
+                if call.args.len() == 1
+                    && !call.args[0].spread
+                    && call_names(call).is_some_and(|name| {
+                        name == qualified || name.rsplit('/').next() == Some(short)
+                    }) =>
+            {
+                self_calls.push(&call.args[0].value);
+            }
+            _ => {}
+        });
+        built.extend(
+            self_calls
+                .into_iter()
+                .filter_map(|arg| built_from(arg, def, &bindings, 0)),
+        );
+    }
+    if built.is_empty() {
+        None
+    } else if built.iter().all(|from| *from == BuiltFrom::Other) {
+        Some(TypeKind::Newtype {
+            base: "Any".to_string(),
+        })
+    } else {
+        Some(TypeKind::Struct { info: None })
+    }
+}
+
+/// The name a call's function is referenced by, when it's a plain name.
+fn call_names(call: &crate::lang::ast::FnCall) -> Option<&str> {
+    match call.function.as_ref() {
+        crate::lang::ast::Value::Ref(crate::lang::ast::Ref::Var(var_ref))
+            if var_ref.var.deep_path.is_none() =>
+        {
+            Some(var_ref.var.sym.name())
+        }
+        _ => None,
+    }
+}
+
+/// What a constructor's argument to its type's default constructor is
+/// built from, as far as its form shows: a Map or another literal, a
+/// parameter by its annotation, a local binding by its value, or a built-in
+/// type's conversion. `None` when the form doesn't show it.
+fn built_from(
+    value: &crate::lang::ast::Value,
+    def: &crate::lang::ast::FnDef,
+    bindings: &[(&str, &crate::lang::ast::Value)],
+    depth: usize,
+) -> Option<BuiltFrom> {
+    use crate::lang::ast::{Ref, Value};
+    let of_annotation = |annotation: &str| {
+        let name = annotation.split('<').next().unwrap_or(annotation).trim();
+        let name = name.rsplit('/').next().unwrap_or(name);
+        if name == "Map" {
+            Some(BuiltFrom::Map)
+        } else if is_base_type_name(name) && !annotation.contains(['|', '?']) {
+            Some(BuiltFrom::Other)
+        } else {
+            None
+        }
+    };
+    match value {
+        Value::Val(Val::Map(_), _) | Value::MapWithSpread { .. } => Some(BuiltFrom::Map),
+        Value::Val(Val::Null, _) => None,
+        Value::Val(_, _) | Value::TemplateLiteral(_) => Some(BuiltFrom::Other),
+        Value::Ref(Ref::Var(var_ref))
+            if var_ref.var.deep_path.is_none() && var_ref.var.deep_set.is_none() =>
+        {
+            let name = var_ref.var.sym.name();
+            if let Some((_, bound)) = bindings.iter().rev().find(|(bound, _)| *bound == name) {
+                return (depth < 8)
+                    .then(|| built_from(bound, def, bindings, depth + 1))
+                    .flatten();
+            }
+            def.args
+                .args
+                .iter()
+                .find(|arg| arg.var.sym.name() == name)
+                .and_then(|arg| arg.type_annotation.as_deref())
+                .and_then(of_annotation)
+        }
+        Value::FnCall(call) => call_names(call).and_then(of_annotation),
+        _ => None,
+    }
+}
+
 /// Merge a later declaration of a type into an earlier one of the same
 /// namespace. A constructor-only declaration adds its constructors to the
 /// one that declares the fields and `where` clause, whichever comes first;
@@ -267,8 +445,13 @@ fn merge_type_declaration(def: &mut TypeDef, later: &TypeDef) {
     def.constructor_functions = (!constructors.is_empty()).then_some(constructors);
 }
 
+/// The namespace of a qualified name: `::a` for `::a/Pos`.
+pub(super) fn namespace_of(qualified: &str) -> &str {
+    qualified.rsplit_once('/').map_or("", |(ns, _)| ns)
+}
+
 /// Runtime type names a strict base check understands.
-fn is_base_type_name(name: &str) -> bool {
+pub(super) fn is_base_type_name(name: &str) -> bool {
     matches!(
         name,
         "Str" | "Int" | "Dec" | "Bool" | "Vec" | "Map" | "Null" | "Fn" | "Bytes" | "Byte"
@@ -287,20 +470,40 @@ impl Compiler {
             }
             for (var, value) in &namespace.scope.vars {
                 let name = var.sym.name();
+                // `A type { … } where …` and a separate `A type fn (…)`
+                // declare one type, in either order.
+                let mut declare = |name: &str, type_def: &crate::lang::ast::TypeDef| {
+                    let qualified = format!("{ns_path}/{name}");
+                    match self.constraint_type_defs.get_mut(&qualified) {
+                        Some(earlier) if declared.contains(&qualified) => {
+                            merge_type_declaration(earlier, type_def);
+                        }
+                        _ => {
+                            self.constraint_type_defs
+                                .insert(qualified.clone(), type_def.clone());
+                            declared.insert(qualified);
+                        }
+                    }
+                };
+                // A type declared in a function body is a type of its own,
+                // under the name the compiler gave it.
+                super::local_names::for_each_local(value, &mut |local, bound| {
+                    if let crate::lang::ast::Value::TypeDef(type_def) = bound {
+                        declare(local, type_def);
+                    }
+                });
                 match value {
-                    crate::lang::ast::Value::TypeDef(type_def) => {
-                        let qualified = format!("{ns_path}/{name}");
-                        // `A type { … } where …` and a separate `A type fn
-                        // (…)` declare one type, in either order.
-                        match self.constraint_type_defs.get_mut(&qualified) {
-                            Some(earlier) if declared.contains(&qualified) => {
-                                merge_type_declaration(earlier, type_def);
-                            }
-                            _ => {
-                                self.constraint_type_defs
-                                    .insert(qualified.clone(), type_def.clone());
-                                declared.insert(qualified);
-                            }
+                    crate::lang::ast::Value::TypeDef(type_def) => declare(name, type_def),
+                    crate::lang::ast::Value::Ref(crate::lang::ast::Ref::Ns(ns_ref)) => {
+                        if let Some(target) = &ns_ref.function_name {
+                            let target_ns = namespace
+                                .aliases
+                                .get(&ns_ref.ns)
+                                .map_or_else(|| ns_ref.ns.to_string(), |ns| ns.to_string());
+                            self.constraint_var_imports.insert(
+                                format!("{ns_path}/{name}"),
+                                format!("{target_ns}/{target}"),
+                            );
                         }
                     }
                     crate::lang::ast::Value::Fn(defs) => {
@@ -333,6 +536,7 @@ impl Compiler {
         }
         self.constrained_types.clear();
         self.collect_composed_aliases();
+        self.collect_contents_builders();
         self.constraint_spec_ids = self.program.constraint_types.iter().cloned().collect();
         // A type declared again (a REPL input redefining it) gets a fresh spec;
         // the VM reads the table's last entry for a name.
@@ -360,32 +564,47 @@ impl Compiler {
             if type_def.is_open || Self::is_constrained_alias(type_def) {
                 continue;
             }
-            let members = match &type_def.type_alias {
-                Some(TypeExpr::Union(members)) => members.clone(),
-                Some(alias) => vec![alias.clone()],
+            // `T?` is `T | Null`, and a `Vec` or `Map` is composed of
+            // what it holds (`Vec<Pos>` of `Pos`).
+            fn flatten(type_expr: &TypeExpr, members: &mut Vec<TypeExpr>) {
+                match type_expr {
+                    TypeExpr::Union(union) => {
+                        union.iter().for_each(|member| flatten(member, members))
+                    }
+                    TypeExpr::Optional(inner) => {
+                        flatten(inner, members);
+                        members.push(TypeExpr::Named("Null".to_string()));
+                    }
+                    TypeExpr::Generic(name, params) if matches!(name.as_str(), "Vec" | "Map") => {
+                        members.push(TypeExpr::Named(name.clone()));
+                        params.iter().for_each(|param| flatten(param, members));
+                    }
+                    other => members.push(other.clone()),
+                }
+            }
+            let mut members = Vec::new();
+            match &type_def.type_alias {
+                Some(alias) => flatten(alias, &mut members),
                 None => continue,
-            };
-            let saved_namespace = std::mem::replace(
-                &mut self.current_namespace,
-                qualified
-                    .rsplit_once('/')
-                    .map_or_else(String::new, |(ns, _)| ns.to_string()),
-            );
-            let resolved: Option<Vec<Member>> = members
-                .iter()
-                .map(|member| match member {
-                    TypeExpr::Literal(_) => Some(Member::Literal),
-                    TypeExpr::Builtin(_) => Some(Member::Base),
-                    TypeExpr::Simple(name) | TypeExpr::Named(name) if is_base_type_name(name) => {
-                        Some(Member::Base)
-                    }
-                    TypeExpr::Simple(name) | TypeExpr::Named(name) => {
-                        self.resolve_constraint_type(name).map(Member::Alias)
-                    }
-                    _ => None,
-                })
-                .collect();
-            self.current_namespace = saved_namespace;
+            }
+            let resolved: Option<Vec<Member>> = self.in_declaring_namespace(&qualified, |this| {
+                members
+                    .iter()
+                    .map(|member| match member {
+                        TypeExpr::Literal(_) => Some(Member::Literal),
+                        TypeExpr::Any | TypeExpr::Builtin(_) => Some(Member::Base),
+                        TypeExpr::Simple(name) | TypeExpr::Named(name)
+                            if is_base_type_name(name) =>
+                        {
+                            Some(Member::Base)
+                        }
+                        TypeExpr::Simple(name) | TypeExpr::Named(name) => {
+                            this.resolve_constraint_type(name).map(Member::Alias)
+                        }
+                        _ => None,
+                    })
+                    .collect()
+            });
             if let Some(resolved) = resolved {
                 candidates.push((qualified, resolved));
             }
@@ -403,6 +622,43 @@ impl Compiler {
                 });
                 if plain && members.iter().any(|m| !matches!(m, Member::Base)) {
                     self.composed_aliases.insert(qualified.clone());
+                    changed = true;
+                }
+            }
+            if !changed {
+                break;
+            }
+        }
+    }
+
+    /// Find the types over a built-in one whose constructor builds what they
+    /// hold (see `contents_builders`), each in the namespace that declares
+    /// it, to a fixed point, as one can be over another declared elsewhere.
+    fn collect_contents_builders(&mut self) {
+        self.contents_builders.clear();
+        let candidates: Vec<String> = self
+            .constraint_type_defs
+            .iter()
+            .filter(|(_, def)| {
+                def.type_alias.is_some() && def.fields.is_none() && def.variants.is_none()
+            })
+            .map(|(qualified, _)| qualified.clone())
+            .collect();
+        loop {
+            let mut changed = false;
+            for qualified in &candidates {
+                if self.contents_builders.contains(qualified) {
+                    continue;
+                }
+                let Some(def) = self.constraint_type_defs.get(qualified).cloned() else {
+                    continue;
+                };
+                let builds = self.in_declaring_namespace(qualified, |this| {
+                    this.declared_contents_info(namespace_of(qualified), &def)
+                        .is_some()
+                });
+                if builds {
+                    self.contents_builders.insert(qualified.clone());
                     changed = true;
                 }
             }
@@ -489,8 +745,9 @@ impl Compiler {
         }
     }
 
-    /// A strict base-type check for an unconstrained type. Custom types
-    /// without constraints are not checked (gradual typing).
+    /// A strict base-type check for an unconstrained type. A declared type
+    /// is checked by its tag (see `declared_type_spec`); a name that resolves
+    /// to no declaration is not checked (gradual typing).
     fn base_spec(&mut self, type_expr: &TypeExpr) -> Val {
         match type_expr {
             TypeExpr::Any => node("any", vec![]),
@@ -501,7 +758,12 @@ impl Compiler {
                 if is_base_type_name(name) {
                     node("base", vec![("type", Val::from(name.as_str()))])
                 } else {
-                    node("any", vec![])
+                    match self.resolve_constraint_type(name) {
+                        Some(qualified) => {
+                            self.declared_type_spec(&qualified, &mut AHashSet::new())
+                        }
+                        None => node("any", vec![]),
+                    }
                 }
             }
             TypeExpr::Generic(name, params) => match (name.as_str(), params.as_slice()) {
@@ -529,6 +791,95 @@ impl Compiler {
         }
     }
 
+    /// The spec of an unconstrained declared type: a `nominal` node, which
+    /// takes the type's own values by their tag, for a record, an enum, a
+    /// variant or a type over a built-in one. A union of declared types is
+    /// structural, the union of its members' specs, and an alias is its
+    /// target's. `Result` is never checked here: a parameter declared with
+    /// it keeps its argument as it is.
+    fn declared_type_spec(&mut self, qualified: &str, visiting: &mut AHashSet<String>) -> Val {
+        let nominal = || node("nominal", vec![("type", Val::from(qualified))]);
+        if qualified == "::hot::type/Result" {
+            return node("any", vec![]);
+        }
+        let Some(type_def) = self.constraint_type_defs.get(qualified).cloned() else {
+            return nominal();
+        };
+        let Some(alias) = type_def.type_alias.clone() else {
+            return nominal();
+        };
+        if type_def.variants.is_some() || type_def.fields.is_some() {
+            return nominal();
+        }
+        if self
+            .newtype_base(namespace_of(qualified), &type_def)
+            .is_some()
+            && !self.is_plain_alias(qualified)
+        {
+            return nominal();
+        }
+        if !visiting.insert(qualified.to_string()) {
+            return nominal();
+        }
+        let spec = self.in_declaring_namespace(qualified, |this| match &alias {
+            TypeExpr::Union(members) => {
+                let members = members
+                    .iter()
+                    .map(|member| this.member_spec(member, visiting))
+                    .collect();
+                node("union", vec![("members", Val::vec(members))])
+            }
+            other => this.member_spec(other, visiting),
+        });
+        visiting.remove(qualified);
+        spec
+    }
+
+    /// The spec of a union member or alias target inside
+    /// `declared_type_spec`, resolved in the current namespace.
+    fn member_spec(&mut self, type_expr: &TypeExpr, visiting: &mut AHashSet<String>) -> Val {
+        match type_expr {
+            TypeExpr::Simple(name) | TypeExpr::Named(name)
+                if !is_base_type_name(name) && name != "Any" =>
+            {
+                match self.resolve_constraint_type(name) {
+                    Some(qualified)
+                        if self.type_is_constrained(&qualified, &mut AHashSet::new())
+                            && self.named_spec_id(&qualified).is_some() =>
+                    {
+                        node("named", vec![("type", Val::from(qualified))])
+                    }
+                    Some(qualified) => self.declared_type_spec(&qualified, visiting),
+                    None => node("any", vec![]),
+                }
+            }
+            other => self.full_spec(other),
+        }
+    }
+
+    /// The spec a refinement over a type declared over a built-in one
+    /// (`Short type Name where …`) refines: values of that type, by their
+    /// tag, or untagged values of its base, which its constructor makes.
+    fn refined_newtype_spec(&mut self, alias: &TypeExpr) -> Option<Val> {
+        let (TypeExpr::Simple(name) | TypeExpr::Named(name)) = alias else {
+            return None;
+        };
+        if is_base_type_name(name) {
+            return None;
+        }
+        let qualified = self.resolve_constraint_type(name)?;
+        let type_def = self.constraint_type_defs.get(&qualified)?.clone();
+        let namespace = namespace_of(&qualified);
+        if self.is_plain_alias(&qualified) || self.newtype_base(namespace, &type_def).is_none() {
+            return None;
+        }
+        let base = self.declared_base_spec(namespace, &type_def)?;
+        Some(node(
+            "nominal",
+            vec![("type", Val::from(qualified)), ("base", base)],
+        ))
+    }
+
     fn literal_spec(&self, members: &[TypeExpr], type_name: Option<&str>) -> Val {
         let values = members
             .iter()
@@ -544,24 +895,83 @@ impl Compiler {
         node("literal", entries)
     }
 
-    /// Qualified name of a declared type, or `None` when it isn't one.
-    fn resolve_constraint_type(&self, name: &str) -> Option<String> {
+    /// Qualified name of a declared type, or `None` when it isn't one. A
+    /// namespace alias wins over a namespace of the same name, as it does
+    /// for every other name, and a var import (`P ::lib/Pos`) names its
+    /// target.
+    pub(super) fn resolve_constraint_type(&self, name: &str) -> Option<String> {
+        let dealiased = self.dealias_type_name(name);
+        if let Some(dealiased) = &dealiased
+            && self.constraint_type_defs.contains_key(dealiased)
+        {
+            return Some(dealiased.clone());
+        }
         if self.constraint_type_defs.contains_key(name) {
             return Some(name.to_string());
-        }
-        if let Some(dealiased) = self.dealias_type_name(name)
-            && self.constraint_type_defs.contains_key(&dealiased)
-        {
-            return Some(dealiased);
         }
         let (resolved, _) = self.resolve_type_path(name);
         if self.constraint_type_defs.contains_key(&resolved) {
             return Some(resolved);
         }
         let local = format!("{}/{}", self.current_namespace, name);
-        self.constraint_type_defs
-            .contains_key(&local)
-            .then_some(local)
+        if self.constraint_type_defs.contains_key(&local) {
+            return Some(local);
+        }
+        // A var import, followed from the declarations themselves: the
+        // compiler registers imports after `collect_composed_aliases` runs.
+        // A qualified name may reach one another namespace re-exports
+        // (`::b/Pos` for `Pos ::a/Pos` in `::b`).
+        [Some(local), dealiased, Some(resolved)]
+            .into_iter()
+            .flatten()
+            .find_map(|start| self.follow_type_import(&start))
+    }
+
+    /// `name` as written in `namespace`: in the current namespace as
+    /// [`Self::resolve_constraint_type`] resolves it, in another by that
+    /// namespace's declarations, aliases and imports.
+    pub(super) fn resolve_constraint_type_in(&self, name: &str, namespace: &str) -> Option<String> {
+        if namespace == self.current_namespace {
+            return self.resolve_constraint_type(name);
+        }
+        let mut candidates = Vec::new();
+        if let Some((ns, type_name)) = name.strip_prefix("::").and_then(|n| n.rsplit_once('/')) {
+            if let Some(source) = self
+                .constraint_ns_aliases
+                .get(namespace)
+                .and_then(|aliases| aliases.get(&crate::lang::ast::NsPath::from(ns)))
+            {
+                candidates.push(format!("{source}/{type_name}"));
+            }
+            candidates.push(name.to_string());
+        } else {
+            candidates.push(format!("{namespace}/{name}"));
+            if let Some(core) = self.core_variables.get(name) {
+                candidates.push(format!("{}/{}", core.namespace_path, name));
+            }
+        }
+        if let Some(found) = candidates
+            .iter()
+            .find(|candidate| self.constraint_type_defs.contains_key(candidate.as_str()))
+        {
+            return Some(found.clone());
+        }
+        candidates
+            .iter()
+            .find_map(|start| self.follow_type_import(start))
+    }
+
+    /// The declared type a var import of a type (`P ::lib/Pos`) names,
+    /// through any chain of them.
+    fn follow_type_import(&self, start: &str) -> Option<String> {
+        let mut target = self.constraint_var_imports.get(start)?;
+        for _ in 0..16 {
+            if self.constraint_type_defs.contains_key(target.as_str()) {
+                return Some(target.clone());
+            }
+            target = self.constraint_var_imports.get(target.as_str())?;
+        }
+        None
     }
 
     /// `::alias/Type` with the alias replaced by the namespace it names in the
@@ -586,35 +996,79 @@ impl Compiler {
             return *known;
         }
         if !visiting.insert(qualified.to_string()) {
+            // A type on the path being checked counts as unconstrained here;
+            // whoever started the walk adds what it has itself.
+            self.constraint_cycle_seen = true;
             return false;
         }
         let Some(type_def) = self.constraint_type_defs.get(qualified).cloned() else {
+            visiting.remove(qualified);
             return false;
         };
+        let outer_cycle_seen = std::mem::take(&mut self.constraint_cycle_seen);
+        // The declaration names other types in its own namespace, which a
+        // type of the body being compiled doesn't shadow.
         let constrained = type_def.refinement.is_some()
-            || match (&type_def.type_alias, &type_def.fields) {
-                (Some(alias), _) => self.type_expr_is_constrained(alias, visiting, &type_def),
-                (None, Some(fields)) => fields
-                    .iter()
-                    .any(|f| self.type_expr_is_constrained(&f.type_expr, visiting, &type_def)),
-                _ => false,
-            };
+            || self.in_declaring_namespace(qualified, |this| {
+                match (&type_def.type_alias, &type_def.fields) {
+                    (Some(alias), _) => this.type_expr_is_constrained(alias, visiting),
+                    (None, Some(fields)) => fields
+                        .iter()
+                        .any(|f| this.type_expr_is_constrained(&f.type_expr, visiting)),
+                    _ => false,
+                }
+            });
         visiting.remove(qualified);
-        self.constrained_types
-            .insert(qualified.to_string(), constrained);
+        // `false` reached through a type still being checked holds only for
+        // the walk's own start (`Beta { a: Alpha? }` inside `Alpha { b:
+        // Beta?, p: Pos }` is constrained through `Alpha`), so it is kept
+        // only once no other type of the walk is open.
+        let cycle_seen = self.constraint_cycle_seen;
+        self.constraint_cycle_seen = outer_cycle_seen || cycle_seen;
+        if constrained || !cycle_seen || visiting.is_empty() {
+            self.constrained_types
+                .insert(qualified.to_string(), constrained);
+        }
         constrained
+    }
+
+    /// Run `f` with the namespace that declares `qualified` current, its
+    /// aliases in effect.
+    pub(super) fn in_declaring_namespace<R>(
+        &mut self,
+        qualified: &str,
+        f: impl FnOnce(&mut Self) -> R,
+    ) -> R {
+        let namespace = namespace_of(qualified);
+        let switched = (namespace != self.current_namespace).then(|| {
+            let aliases = self
+                .constraint_ns_aliases
+                .get(namespace)
+                .cloned()
+                .unwrap_or_default();
+            (
+                std::mem::replace(&mut self.current_namespace, namespace.to_string()),
+                std::mem::replace(&mut self.current_aliases, aliases),
+            )
+        });
+        let result = f(self);
+        if let Some((namespace, aliases)) = switched {
+            self.current_namespace = namespace;
+            self.current_aliases = aliases;
+        }
+        result
     }
 
     fn type_expr_is_constrained(
         &mut self,
         type_expr: &TypeExpr,
         visiting: &mut AHashSet<String>,
-        owner: &TypeDef,
     ) -> bool {
         match type_expr {
             TypeExpr::Any | TypeExpr::Builtin(_) => false,
-            // A literal alias is a closed union unless declared `open`.
-            TypeExpr::Literal(_) => !owner.is_open,
+            // A literal union is constrained: a closed one to its values, an
+            // open one to their types.
+            TypeExpr::Literal(_) => true,
             TypeExpr::Simple(name) | TypeExpr::Named(name) => {
                 if is_base_type_name(name) {
                     return false;
@@ -626,15 +1080,15 @@ impl Compiler {
             }
             TypeExpr::Generic(_, params) => params
                 .iter()
-                .any(|p| self.type_expr_is_constrained(p, visiting, owner)),
-            TypeExpr::Optional(inner) => self.type_expr_is_constrained(inner, visiting, owner),
+                .any(|p| self.type_expr_is_constrained(p, visiting)),
+            TypeExpr::Optional(inner) => self.type_expr_is_constrained(inner, visiting),
             TypeExpr::Union(members) => {
                 if members.iter().all(|m| matches!(m, TypeExpr::Literal(_))) {
-                    return !owner.is_open;
+                    return true;
                 }
                 members
                     .iter()
-                    .any(|m| self.type_expr_is_constrained(m, visiting, owner))
+                    .any(|m| self.type_expr_is_constrained(m, visiting))
             }
         }
     }
@@ -650,14 +1104,9 @@ impl Compiler {
         let placeholder = self.program.add_constant(Constant::Val(Val::Null));
         self.constraint_spec_ids
             .insert(qualified.to_string(), placeholder);
-        let saved_namespace = std::mem::replace(
-            &mut self.current_namespace,
-            qualified
-                .rsplit_once('/')
-                .map_or_else(String::new, |(ns, _)| ns.to_string()),
-        );
-        let spec = self.build_named_spec(qualified, &type_def);
-        self.current_namespace = saved_namespace;
+        let spec = self.in_declaring_namespace(qualified, |this| {
+            this.build_named_spec(qualified, &type_def)
+        });
         // Constants are interned, so store the spec under a fresh id and
         // point the table at it.
         let id = self.program.add_constant(Constant::Val(spec));
@@ -675,20 +1124,27 @@ impl Compiler {
             qualified.to_string()
         };
         if let Some(alias) = &type_def.type_alias {
-            if let Some(spec) = self.open_union_spec(type_def) {
-                return spec;
-            }
-            let base = match alias {
-                TypeExpr::Literal(_) if !type_def.is_open => {
+            // An open literal union checks its members' base types, then
+            // its `where` clause as any other alias does.
+            let base = match (self.open_union_spec(type_def), alias) {
+                (Some(spec), _) => spec,
+                (None, TypeExpr::Literal(_)) if !type_def.is_open => {
                     self.literal_spec(std::slice::from_ref(alias), Some(qualified))
                 }
-                TypeExpr::Union(members)
+                (None, TypeExpr::Union(members))
                     if !type_def.is_open
                         && members.iter().all(|m| matches!(m, TypeExpr::Literal(_))) =>
                 {
                     self.literal_spec(members, Some(qualified))
                 }
-                _ => self.full_spec(alias),
+                (None, _)
+                    if type_def.refinement.is_some()
+                        && self.constraint_spec(alias).is_none()
+                        && let Some(spec) = self.refined_newtype_spec(alias) =>
+                {
+                    spec
+                }
+                (None, _) => self.full_spec(alias),
             };
             return match &type_def.refinement {
                 Some(refinement) => self.refine_node(base, refinement, &display_name),
@@ -830,6 +1286,42 @@ pub(super) struct SignatureChecks {
 }
 
 impl Compiler {
+    /// What the parameter annotation `annotation` asks of a call. It reads
+    /// the same in any namespace, so it's worked out once per text.
+    fn param_annotation(&mut self, annotation: &str) -> &ParamAnnotation {
+        if !self.param_annotation_reads.contains_key(annotation) {
+            self.param_annotation_reads
+                .insert(annotation.to_string(), ParamAnnotation::of(annotation));
+        }
+        &self.param_annotation_reads[annotation]
+    }
+
+    /// `FunctionInfo::param_types` for `args`: a parameter declared with a
+    /// type a call checks or converts its argument to, rather than `Any` or
+    /// a built-in type the body's `CheckParam` checks, is
+    /// [`DECLARED_PARAM_TYPE`].
+    ///
+    /// [`DECLARED_PARAM_TYPE`]: crate::lang::bytecode::DECLARED_PARAM_TYPE
+    pub(super) fn declared_param_types(
+        &mut self,
+        args: &crate::lang::ast::FnArgs,
+    ) -> Vec<crate::lang::bytecode::TypeId> {
+        args.args
+            .iter()
+            .map(|arg| {
+                let declared = arg
+                    .type_annotation
+                    .as_deref()
+                    .is_some_and(|annotation| self.param_annotation(annotation).declared);
+                if declared {
+                    crate::lang::bytecode::DECLARED_PARAM_TYPE
+                } else {
+                    0
+                }
+            })
+            .collect()
+    }
+
     /// The checks a signature needs, or `None` when it has none. `keeps_result`
     /// says the first parameter holds its argument unconsumed, as a `fn match`
     /// with `Result` arms does, so its annotation can't be checked on entry.
@@ -845,7 +1337,8 @@ impl Compiler {
         let mut primitive_params = Vec::new();
         for (index, arg) in args.args.iter().enumerate() {
             // Lazy parameters are rejected statically (`unsupported-constraint`).
-            if arg.lazy {
+            // A first parameter kept unconsumed is tested by the arms instead.
+            if arg.lazy || (keeps_result && index == 0) {
                 continue;
             }
             let Some(annotation) = arg.type_annotation.as_deref() else {
@@ -853,11 +1346,7 @@ impl Compiler {
             };
             let variadic = args.variadic && index + 1 == args.args.len();
             let Some(spec) = self.constraint_spec_for_annotation(annotation) else {
-                if !(keeps_result && index == 0)
-                    && let Some(spec) = parse_type_annotation(annotation)
-                        .as_ref()
-                        .and_then(plain_param_spec)
-                {
+                if let Some(spec) = self.param_annotation(annotation).plain_spec.clone() {
                     primitive_params.push((
                         arg.var.sym.name().to_string(),
                         spec,
@@ -1176,6 +1665,45 @@ impl Compiler {
         Some(self.constraint_boundary_constant(spec, &boundary))
     }
 
+    /// Register the spec of a variant whose payload or enum has
+    /// constraints, so an update of a variant value checks them. The result
+    /// is the enum's constructor check, for the variant's constructor.
+    pub(super) fn register_variant_spec(
+        &mut self,
+        enum_name: &str,
+        variant_type: &str,
+        payload: Option<&str>,
+    ) -> Option<ConstantId> {
+        let enum_check = self.constructor_check_constant(enum_name);
+        if self.constraint_spec_ids.contains_key(variant_type) {
+            return enum_check;
+        }
+        let payload_spec = payload.and_then(|p| self.constraint_spec_for_annotation(p));
+        if payload_spec.is_none() && enum_check.is_none() {
+            return None;
+        }
+        let enum_spec = if enum_check.is_some() {
+            node("named", vec![("type", Val::from(enum_name))])
+        } else {
+            Val::Null
+        };
+        let spec = node(
+            "variant",
+            vec![
+                ("type", Val::from(variant_type)),
+                ("payload", payload_spec.unwrap_or(Val::Null)),
+                ("enum", enum_spec),
+            ],
+        );
+        let id = self.program.add_constant(Constant::Val(spec));
+        self.constraint_spec_ids
+            .insert(variant_type.to_string(), id);
+        self.program
+            .constraint_types
+            .push((variant_type.to_string(), id));
+        enum_check
+    }
+
     /// A refinement alias (`Port type Int where …`) or a literal union
     /// (`Fruit type "apple" | "banana"`, closed or open): its values stay
     /// plain base values.
@@ -1223,7 +1751,9 @@ impl Compiler {
         self.constraint_type_defs.get(qualified).is_some_and(|def| {
             def.variants.is_some()
                 || def.fields.as_ref().is_some_and(|f| !f.is_empty())
-                || self.declared_base_spec(def).is_some()
+                || self
+                    .declared_base_spec(namespace_of(qualified), def)
+                    .is_some()
         })
     }
 
@@ -1237,15 +1767,19 @@ impl Compiler {
     /// The check of what a type declared over a built-in one holds, as for
     /// `Meters type Int` or `Distance type Meters` over it; `None` for any
     /// other type, such as one over `Any`, `Fn` or a record.
-    pub(super) fn declared_base_spec(&self, type_def: &TypeDef) -> Option<Val> {
+    /// `namespace` is the one that declares `type_def`; each type of the
+    /// chain names the next in its own.
+    pub(super) fn declared_base_spec(&self, namespace: &str, type_def: &TypeDef) -> Option<Val> {
         let mut seen = AHashSet::new();
         let mut alias = type_def.type_alias.as_ref()?;
+        let mut namespace = namespace.to_string();
         loop {
             match alias {
                 TypeExpr::Simple(name) | TypeExpr::Named(name) if !is_base_type_name(name) => {
-                    let qualified = self.resolve_constraint_type(name)?;
+                    let qualified = self.resolve_constraint_type_in(name, &namespace)?;
                     let declared = self.constraint_type_defs.get(&qualified)?;
                     alias = declared.type_alias.as_ref()?;
+                    namespace = namespace_of(&qualified).to_string();
                     if !seen.insert(qualified) {
                         return None;
                     }
@@ -1259,8 +1793,12 @@ impl Compiler {
     /// more than its check: `Circles type Vec<Circle>` builds each `Circle`.
     /// Over another declared type it's that type's constructor, which builds
     /// its contents in the namespace that declares them.
-    pub(super) fn declared_contents_info(&self, type_def: &TypeDef) -> Option<Val> {
-        self.declared_base_spec(type_def)?;
+    pub(super) fn declared_contents_info(
+        &self,
+        namespace: &str,
+        type_def: &TypeDef,
+    ) -> Option<Val> {
+        self.declared_base_spec(namespace, type_def)?;
         let alias = type_def.type_alias.as_ref()?;
         let info = self.build_field_type_info_from_expr(alias, false);
         let builds = match alias {
@@ -1271,11 +1809,11 @@ impl Compiler {
     }
 
     /// Whether the type `name` is one over a built-in one whose constructor
-    /// builds what it holds.
+    /// builds what it holds, as worked out where it's declared (what it
+    /// holds is named there).
     pub(super) fn builds_declared_contents(&self, name: &str) -> bool {
         self.resolve_constraint_type(name)
-            .and_then(|qualified| self.constraint_type_defs.get(&qualified))
-            .is_some_and(|def| self.declared_contents_info(def).is_some())
+            .is_some_and(|qualified| self.contents_builders.contains(&qualified))
     }
 
     /// Whether this type info builds the items of a `Vec` or values of a
@@ -1291,6 +1829,124 @@ impl Compiler {
                     || entries.contains_key(&Val::from("$value_type"))
             }
         }
+    }
+
+    /// What the declaration of `qualified` makes it, as its constructor
+    /// builds its values (see `TypeKind`); `None` for a declaration that only
+    /// adds constructors to a type declared elsewhere.
+    pub(super) fn type_meta_of(&self, qualified: &str, type_def: &TypeDef) -> Option<TypeMeta> {
+        if is_constructor_only(type_def) {
+            // Declared only by constructors, here and in every other
+            // declaration of the namespace: its values are what its
+            // constructors build through its default one.
+            let declared = self.constraint_type_defs.get(qualified).unwrap_or(type_def);
+            if !is_constructor_only(declared) {
+                return None;
+            }
+            return Some(TypeMeta {
+                kind: constructor_only_kind(qualified, declared)?,
+                refined: false,
+                open: false,
+            });
+        }
+        let kind = if let Some(variants) = &type_def.variants {
+            TypeKind::Enum {
+                variants: variants.iter().map(|v| v.name.name().to_string()).collect(),
+            }
+        } else if type_def.fields.is_some() {
+            TypeKind::Struct { info: None }
+        } else {
+            let alias = type_def.type_alias.as_ref()?;
+            // A refinement, a literal union or an alias composed of them
+            // keeps its values plain; another type over a built-in one tags
+            // them.
+            let plain =
+                self.constraint_type_defs.contains_key(qualified) && self.is_plain_alias(qualified);
+            match (plain, self.newtype_base(namespace_of(qualified), type_def)) {
+                (false, Some(base)) => TypeKind::Newtype {
+                    base: base.to_string(),
+                },
+                _ => match alias {
+                    TypeExpr::Union(members) => TypeKind::Union {
+                        members: members.iter().map(|m| self.qualify_type_expr(m)).collect(),
+                    },
+                    other => TypeKind::Alias {
+                        target: self.qualify_type_expr(other),
+                    },
+                },
+            }
+        };
+        Some(TypeMeta {
+            kind,
+            refined: type_def.refinement.is_some(),
+            open: type_def.is_open,
+        })
+    }
+
+    /// An annotation with each declared type in it qualified.
+    fn qualify_type_expr(&self, type_expr: &TypeExpr) -> String {
+        match type_expr {
+            TypeExpr::Simple(name) | TypeExpr::Named(name) if !is_base_type_name(name) => self
+                .resolve_constraint_type(name)
+                .unwrap_or_else(|| name.clone()),
+            TypeExpr::Optional(inner) => format!("{}?", self.qualify_type_expr(inner)),
+            TypeExpr::Union(members) => members
+                .iter()
+                .map(|m| self.qualify_type_expr(m))
+                .collect::<Vec<_>>()
+                .join(" | "),
+            other => other.to_string(),
+        }
+    }
+
+    /// The built-in annotation a type over one holds, following other such
+    /// types as `declared_base_spec` does; also `Any` and `Fn`, which the
+    /// constructor wraps as they are.
+    fn newtype_base(&self, namespace: &str, type_def: &TypeDef) -> Option<TypeExpr> {
+        let mut seen = AHashSet::new();
+        let mut alias = type_def.type_alias.as_ref()?;
+        let mut namespace = namespace.to_string();
+        loop {
+            match alias {
+                TypeExpr::Any => return Some(TypeExpr::Any),
+                TypeExpr::Simple(name) | TypeExpr::Named(name) if name == "Any" || name == "Fn" => {
+                    return Some(alias.clone());
+                }
+                TypeExpr::Simple(name) | TypeExpr::Named(name) if !is_base_type_name(name) => {
+                    let qualified = self.resolve_constraint_type_in(name, &namespace)?;
+                    let declared = self.constraint_type_defs.get(&qualified)?;
+                    alias = declared.type_alias.as_ref()?;
+                    namespace = namespace_of(&qualified).to_string();
+                    if !seen.insert(qualified) {
+                        return None;
+                    }
+                }
+                _ => return plain_field_spec(alias).is_some().then(|| alias.clone()),
+            }
+        }
+    }
+
+    /// What a refinement declared in the current namespace refines, when
+    /// that's a type whose values its constructor builds (a record, an enum,
+    /// a type over a built-in one): `Draft` for `d: Draft where …`.
+    pub(super) fn refinement_target(&self, name: &str) -> Option<TypeExpr> {
+        let qualified = self.resolve_constraint_type(name)?;
+        let (namespace, _) = qualified.rsplit_once('/')?;
+        if namespace != self.current_namespace {
+            return None;
+        }
+        let type_def = self.constraint_type_defs.get(&qualified)?;
+        type_def.refinement.as_ref()?;
+        let target = type_def.type_alias.as_ref()?;
+        let (TypeExpr::Simple(target_name) | TypeExpr::Named(target_name)) = target else {
+            return None;
+        };
+        if is_base_type_name(target_name) || target_name == "Any" {
+            return None;
+        }
+        let target_qualified = self.resolve_constraint_type(target_name)?;
+        (!self.is_plain_alias(&target_qualified) && self.is_constructed_type(&target_qualified))
+            .then(|| target.clone())
     }
 
     /// Whether a type name resolves to a constrained alias, or an alias

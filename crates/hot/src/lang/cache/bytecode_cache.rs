@@ -1550,7 +1550,7 @@ mod tests {
 
     #[test]
     fn full_payload_roundtrips_boxed_ctx_default_thunk() {
-        let lambda = LambdaInfo {
+        let lambda = LambdaInfo::from(crate::lang::bytecode::LambdaParts {
             parameters: Vec::new(),
             instructions: vec![Instruction::Return { value: 0 }],
             register_count: 1,
@@ -1564,7 +1564,8 @@ mod tests {
             structural_hash_cache: Default::default(),
             defining_frame: None,
             result_params: Vec::new(),
-        };
+            overloads: None,
+        });
         let ctx_defaults = [(
             "test.default".to_string(),
             Val::Box(Box::new(lambda.clone())),
@@ -1741,7 +1742,7 @@ mod tests {
         let bytes = program.serialize().expect("program must serialize");
         let hash = crate::hasher::HotHasher::hash_content(&bytes);
 
-        let expected = "f84a9a2e1f41ed4b7ff01fe90363fb9c0a5a0d4dd3a7edc820b424b0992cbe59";
+        let expected = "e85d2f092851f597924824427d7ff979d79c3a82c31ad0623cf63d115c97614c";
         assert_eq!(
             hash, expected,
             "postcard bytecode wire layout changed (got hash {hash}). If \

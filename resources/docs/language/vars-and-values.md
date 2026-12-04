@@ -72,6 +72,12 @@ A Var is a name bound to a Value. Unlike most languages, Hot uses **no `=` sign*
 
 Think of it as "name is Value" rather than "name equals Value".
 
+A Var declared in a function body is local to that function. Functions and
+types declared there are too (see
+[Functions Inside Functions](/docs/language/functions#functions-inside-functions)). A Var
+declared in a block at the top of a namespace, outside any function, is a
+namespace Var.
+
 ### With Type Annotations
 
 You can optionally add a type between the name and Value:

@@ -13,6 +13,7 @@ use ahash::{AHashMap, AHashSet};
 
 use super::Compiler;
 use super::constraint_specs::is_constructor_only;
+use super::local_names;
 use crate::lang::ast::{NamespaceAliases, NsPath, Program, Ref, TypeDef, Value};
 
 /// Built-in type names a payload type expression can start with.
@@ -43,16 +44,20 @@ impl Compiler {
         for (ns_path, namespace) in &program.namespaces {
             let ns = prefixed(&ns_path.to_string());
             for (var, value) in &namespace.scope.vars {
-                if let Value::TypeDef(def) = value {
-                    let record = records
-                        .entry(format!("{ns}/{}", var.sym.name()))
-                        .or_insert(false);
-                    // A separate `A type fn (…)` adds constructors to the
-                    // declaration with the fields.
-                    if !is_constructor_only(def) {
-                        *record = def.fields.is_some();
+                let mut declare = |name: &str, value: &Value| {
+                    if let Value::TypeDef(def) = value {
+                        let record = records.entry(format!("{ns}/{name}")).or_insert(false);
+                        // A separate `A type fn (…)` adds constructors to
+                        // the declaration with the fields.
+                        if !is_constructor_only(def) {
+                            *record = def.fields.is_some();
+                        }
                     }
-                }
+                };
+                declare(var.sym.name(), value);
+                // Types declared in function bodies, under the names the
+                // compiler gave them.
+                local_names::for_each_local(value, &mut declare);
             }
         }
 
@@ -98,12 +103,13 @@ impl Compiler {
                     })
             };
             for (var, value) in &namespace.scope.vars {
-                match value {
-                    Value::TypeDef(TypeDef {
+                let mut declare = |name: &str, value: &Value| {
+                    if let Value::TypeDef(TypeDef {
                         variants: Some(variants),
                         ..
-                    }) => {
-                        let enum_name = format!("{ns}/{}", var.sym.name());
+                    }) = value
+                    {
+                        let enum_name = format!("{ns}/{name}");
                         for variant in variants {
                             if let Some(payload) = &variant.type_ref
                                 && is_plain(payload)
@@ -112,18 +118,16 @@ impl Compiler {
                             }
                         }
                     }
-                    Value::TypeImplementation(arrow) => {
-                        let Some((enum_path, variant)) = arrow.target_type.rsplit_once('.') else {
-                            continue;
-                        };
-                        if let Some(enum_name) =
-                            self.qualify_type(&ns, aliases, &records, &imports, enum_path)
-                            && is_plain(&arrow.source_type)
-                        {
-                            plain.insert(format!("{enum_name}.{variant}"));
-                        }
-                    }
-                    _ => {}
+                };
+                declare(var.sym.name(), value);
+                local_names::for_each_local(value, &mut declare);
+                if let Value::TypeImplementation(arrow) = value
+                    && let Some((enum_path, variant)) = arrow.target_type.rsplit_once('.')
+                    && let Some(enum_name) =
+                        self.qualify_type(&ns, aliases, &records, &imports, enum_path)
+                    && is_plain(&arrow.source_type)
+                {
+                    plain.insert(format!("{enum_name}.{variant}"));
                 }
             }
         }

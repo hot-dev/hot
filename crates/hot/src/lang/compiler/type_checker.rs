@@ -8,6 +8,7 @@ use crate::lang::ast::{
     Flow, FlowType, FnCall, FnDef, MatchArm, Namespace, Program, Ref, Source, Value, Var,
 };
 use crate::lang::compiler::core_registry::CoreVariableRegistry;
+use crate::lang::compiler::local_names;
 use crate::lang::errors::{CompilerError, CompilerErrors, CompilerResult, ErrorLocation};
 use crate::val::Val;
 use ahash::{AHashMap, AHashSet};
@@ -40,14 +41,12 @@ fn collect_fn_defs<'a>(value: &'a Value, out: &mut Vec<&'a FnDef>) {
 struct AliasBase {
     namespace: String,
     base: crate::lang::ast::TypeExpr,
-    /// Declared inside a function body.
-    nested: bool,
 }
 
 /// Recursively traverse a `Value`, invoking `visit` on every nested `Value`
 /// (including the value itself). Used by `collect_known_types` to find
 /// `TypeDef`s declared inside function bodies, lambda bodies, flow arms, etc.
-fn walk_values<'a>(value: &'a Value, visit: &mut impl FnMut(&'a Value)) {
+pub(crate) fn walk_values<'a>(value: &'a Value, visit: &mut impl FnMut(&'a Value)) {
     visit(value);
     match value {
         Value::Fn(defs) => {
@@ -107,9 +106,6 @@ fn walk_values<'a>(value: &'a Value, visit: &mut impl FnMut(&'a Value)) {
 struct LiteralUnionSubject {
     /// Name used in diagnostics: `Severity`, `Severity?`, or `"a" | "b"`.
     name: String,
-    /// `name` without the nullable `?`; a type arm with this name covers
-    /// every non-null member.
-    base_name: String,
     /// Members in declaration order, plus `null` for a nullable subject.
     members: Vec<LiteralType>,
     is_open: bool,
@@ -164,6 +160,10 @@ pub enum TypeExpr {
         fields: AHashMap<String, TypeExpr>,
         open: bool,
         type_name: Option<String>,
+        /// Built by `type_name`'s constructor, so the value carries that
+        /// type's tag: it is that type and no other, as the VM tests it.
+        /// A map that only an annotation names stays structural.
+        nominal: bool,
     }, // statically known map/record shape
 
     // User-defined types
@@ -194,6 +194,10 @@ pub struct FunctionSignature {
     return_type: TypeExpr,
     parameter_types: Vec<TypeExpr>,
     variadic: bool,
+    /// A project function's declared return type, when it is a declared
+    /// type whose values carry its tag (see [`TypeChecker::is_nominal_type`]).
+    /// `return_type` stays `Any` for project functions.
+    nominal_return: Option<TypeExpr>,
 }
 
 /// One arity of a top-level function: how many parameters it takes and
@@ -297,7 +301,13 @@ pub struct TypeContext {
     /// Parameter names per scope (parallel to `scopes`). Rebinding a name
     /// drops it: the binding's value isn't what the caller passed.
     param_names: Vec<AHashSet<String>>,
-    functions: AHashMap<String, Vec<FunctionSignature>>,
+    /// Names a body binds to a type it declares, per scope (parallel to
+    /// `scopes`). Such a name is the type, as a top-level type's is, so it
+    /// doesn't shadow it.
+    type_names: Vec<AHashSet<String>>,
+    /// Shared, so a call's check takes a name's signatures without
+    /// copying them.
+    functions: AHashMap<String, std::sync::Arc<Vec<FunctionSignature>>>,
     types: AHashMap<String, TypeDefinition>,
     implementations: AHashMap<String, Vec<Implementation>>, // Type -> [Implementation]
     current_namespace: String,
@@ -321,6 +331,7 @@ impl TypeContext {
             scopes: vec![AHashMap::new()],
             lazy_names: vec![AHashSet::new()],
             param_names: vec![AHashSet::new()],
+            type_names: vec![AHashSet::new()],
             functions: AHashMap::new(),
             types: AHashMap::new(),
             implementations: AHashMap::new(),
@@ -339,6 +350,7 @@ impl TypeContext {
         self.scopes.push(AHashMap::new());
         self.lazy_names.push(AHashSet::new());
         self.param_names.push(AHashSet::new());
+        self.type_names.push(AHashSet::new());
     }
 
     /// Pop the topmost lexical scope. No-op if only the global scope is left.
@@ -347,6 +359,32 @@ impl TypeContext {
             self.scopes.pop();
             self.lazy_names.pop();
             self.param_names.pop();
+            self.type_names.pop();
+        }
+    }
+
+    /// Pop the topmost lexical scope, keeping in the scope below it the
+    /// names it bound. A top-level binding's value (`r serial { n 5 ... }`,
+    /// `r { n 5 ... }`) binds into the namespace at run time, as a block in
+    /// a function body binds into the body. So does a function it binds,
+    /// of one signature or several: the compiler registers it under the
+    /// namespace's path, where a call by its name finds it after the block,
+    /// in another binding or a function body, ahead of a core function of
+    /// that name.
+    pub fn pop_scope_keeping_values(&mut self) {
+        if self.scopes.len() > 1
+            && let Some(scope) = self.scopes.pop()
+        {
+            self.lazy_names.pop();
+            self.param_names.pop();
+            let type_names = self.type_names.pop().unwrap_or_default();
+            if let Some(parent) = self.type_names.last_mut() {
+                parent.retain(|name| !scope.contains_key(name));
+                parent.extend(type_names);
+            }
+            if let Some(parent) = self.scopes.last_mut() {
+                parent.extend(scope);
+            }
         }
     }
 
@@ -360,6 +398,8 @@ impl TypeContext {
         self.lazy_names.push(AHashSet::new());
         self.param_names.clear();
         self.param_names.push(AHashSet::new());
+        self.type_names.clear();
+        self.type_names.push(AHashSet::new());
         self.current_namespace = namespace;
     }
 
@@ -383,69 +423,75 @@ impl TypeContext {
                 return_type: return_type.clone(),
                 parameter_types: vec![param.clone(); required + 1],
                 variadic: true,
+                nominal_return: None,
             };
             vec![form(&TypeExpr::Int, &TypeExpr::Int), form(&number, &number)]
         };
-        self.functions.insert("add".to_string(), math_sigs(0));
-        self.functions
-            .insert("::hot::math/add".to_string(), math_sigs(0));
-        self.functions.insert("sub".to_string(), math_sigs(1));
-        self.functions
-            .insert("::hot::math/sub".to_string(), math_sigs(1));
+        self.replace_function_signatures("add".to_string(), math_sigs(0));
+        self.replace_function_signatures("::hot::math/add".to_string(), math_sigs(0));
+        self.replace_function_signatures("sub".to_string(), math_sigs(1));
+        self.replace_function_signatures("::hot::math/sub".to_string(), math_sigs(1));
 
-        // String/Vec/Bytes concat is variadic (min 2 args). The actual stdlib signature
-        // accepts Vec | Str | Bytes uniformly across all positions; we use Any here so
-        // we don't reject legitimate calls just because we lost the precise overload.
-        self.functions.insert(
+        // String/Vec/Bytes concat is variadic (min 2 args: two parameters and
+        // a rest one). The actual stdlib signature accepts Vec | Str | Bytes
+        // uniformly across all positions; we use Any here so we don't reject
+        // legitimate calls just because we lost the precise overload.
+        self.replace_function_signatures(
             "concat".to_string(),
             vec![FunctionSignature {
                 return_type: TypeExpr::Any,
-                parameter_types: vec![TypeExpr::Any, TypeExpr::Any],
+                parameter_types: vec![TypeExpr::Any, TypeExpr::Any, TypeExpr::Any],
                 variadic: true,
+                nominal_return: None,
             }],
         );
 
         // Type checking functions
-        self.functions.insert(
+        self.replace_function_signatures(
             "is-int".to_string(),
             vec![FunctionSignature {
                 return_type: TypeExpr::Bool,
                 parameter_types: vec![TypeExpr::Any], // Can check any type
                 variadic: false,
+                nominal_return: None,
             }],
         );
 
         // Test functions
         // assert-eq has 2-arg (expected, actual) and 3-arg (expected, actual, msg) arities
-        self.functions.insert(
+        self.replace_function_signatures(
             "assert-eq".to_string(),
             vec![
                 FunctionSignature {
                     return_type: TypeExpr::Bool,
                     parameter_types: vec![TypeExpr::Any, TypeExpr::Any],
                     variadic: false,
+                    nominal_return: None,
                 },
                 FunctionSignature {
                     return_type: TypeExpr::Bool,
                     parameter_types: vec![TypeExpr::Any, TypeExpr::Any, TypeExpr::Str],
                     variadic: false,
+                    nominal_return: None,
                 },
             ],
         );
 
         // Boolean functions - support both 2-arg and 3-arg arities
-        self.functions.insert(
+        self.replace_function_signatures(
             "if".to_string(),
             vec![
                 FunctionSignature {
                     return_type: TypeExpr::Any, // Can return any type based on branches
                     parameter_types: vec![TypeExpr::Any, TypeExpr::Any], // (pred, then)
                     variadic: false,
+                    nominal_return: None,
                 },
                 FunctionSignature {
                     return_type: TypeExpr::Any, // Can return any type based on branches
                     parameter_types: vec![TypeExpr::Any, TypeExpr::Any, TypeExpr::Any], // (pred, then, else)
                     variadic: false,
+                    nominal_return: None,
                 },
             ],
         );
@@ -486,7 +532,19 @@ impl TypeContext {
         if let Some(params) = self.param_names.last_mut() {
             params.remove(&name);
         }
+        if let Some(types) = self.type_names.last_mut() {
+            types.remove(&name);
+        }
         top.insert(name, type_expr);
+    }
+
+    /// Bind `name` in the topmost scope to the type a declaration there
+    /// gives it (`Pt type { .. }` in a body).
+    pub fn add_type_name(&mut self, name: String, type_expr: TypeExpr) {
+        self.add_variable(name.clone(), type_expr);
+        if let Some(types) = self.type_names.last_mut() {
+            types.insert(name);
+        }
     }
 
     /// Snapshot the current binding for `name` from the topmost scope.
@@ -520,7 +578,7 @@ impl TypeContext {
     }
 
     pub fn add_function(&mut self, name: String, signature: FunctionSignature) {
-        self.functions.entry(name).or_default().push(signature);
+        std::sync::Arc::make_mut(self.functions.entry(name).or_default()).push(signature);
     }
 
     pub fn replace_function_signatures(
@@ -528,7 +586,7 @@ impl TypeContext {
         name: String,
         signatures: Vec<FunctionSignature>,
     ) {
-        self.functions.insert(name, signatures);
+        self.functions.insert(name, std::sync::Arc::new(signatures));
     }
 
     pub fn add_type(&mut self, name: String, type_def: TypeDefinition) {
@@ -570,11 +628,19 @@ impl TypeContext {
 
     /// Whether `name` is bound by a function or lambda body (a parameter or
     /// local binding, not a namespace-level var), so it shadows any function
-    /// of the same name. Lazy parameters do not shadow.
+    /// of the same name. Lazy parameters do not shadow, and neither does the
+    /// name of a type the body declares: it is that type.
     pub fn is_shadowing_local(&self, name: &str) -> bool {
-        for (scope, lazy) in self.scopes.iter().zip(&self.lazy_names).skip(1).rev() {
+        for ((scope, lazy), types) in self
+            .scopes
+            .iter()
+            .zip(&self.lazy_names)
+            .zip(&self.type_names)
+            .skip(1)
+            .rev()
+        {
             if scope.contains_key(name) {
-                return !lazy.contains(name);
+                return !lazy.contains(name) && !types.contains(name);
             }
         }
         false
@@ -591,7 +657,15 @@ impl TypeContext {
     }
 
     pub fn get_function_signature(&self, name: &str) -> Option<&Vec<FunctionSignature>> {
-        self.functions.get(name)
+        self.functions.get(name).map(|signatures| &**signatures)
+    }
+
+    /// `name`'s signatures, shared.
+    pub fn function_signatures(
+        &self,
+        name: &str,
+    ) -> Option<std::sync::Arc<Vec<FunctionSignature>>> {
+        self.functions.get(name).cloned()
     }
 
     pub fn get_type_definition(&self, name: &str) -> Option<&TypeDefinition> {
@@ -623,6 +697,48 @@ struct PlainVariant {
     payload: TypeExpr,
 }
 
+/// The namespaces declaring a type of each short name (see
+/// `TypeChecker::is_foreign_top_level_type`).
+type ShortTypeNamespaces = AHashMap<String, Vec<String>>;
+
+/// Lazy-parameter masks seen per (function, parameter count, variadic).
+type LazyMasks<'a> = AHashMap<(&'a str, usize, bool), Vec<Vec<bool>>>;
+
+/// How specifically a parameter takes its argument, as the VM's
+/// `overload_param_rank` ranks it; lower is more specific. The VM ranks a
+/// refinement or literal union the argument satisfies ahead of these; the
+/// checker reads those types as their base, so it ranks them as the base.
+const RANK_EXACT: u32 = 1;
+/// A union or nullable type naming the argument's type, a record at `Map`,
+/// a plain Map at a record.
+const RANK_LOOSE: u32 = 2;
+/// A type the parameter converts the argument to (`Int` at `Dec`).
+const RANK_CONVERT: u32 = 3;
+const RANK_ANY: u32 = 4;
+/// A declared name nothing resolves: it may stand for any value. The VM
+/// counts it as `Any` in an overload's rank.
+const RANK_UNKNOWN: u32 = RANK_ANY;
+/// The argument reaches the parameter only through an arrow, which
+/// outweighs any number of parameters that take theirs as they are.
+const RANK_ARROW: u32 = 1 << 16;
+
+/// How an overload takes a call's arguments.
+#[derive(Clone, Copy)]
+struct SignatureFit {
+    /// Summed rank over the parameters.
+    rank: u32,
+    /// Every parameter declares its argument's own type.
+    own_types: bool,
+}
+
+/// The overloads that take a call (see `TypeChecker::choose_signature`).
+struct SignatureChoice<'a> {
+    accepting: Vec<&'a FunctionSignature>,
+    /// The one the VM runs, when the argument types tell.
+    chosen: Option<&'a FunctionSignature>,
+    ambiguous: bool,
+}
+
 /// The implicit subject of a `fn match` / `fn match-all` body: the
 /// function's first parameter.
 struct FnMatchSubject {
@@ -640,12 +756,6 @@ pub struct TypeChecker {
     current_file: Option<PathBuf>,
     /// Track if we're inside a pipe flow (for adjusting arity checks)
     in_pipe_flow: bool,
-    /// All type names discovered in the program (for type resolution).
-    ///
-    /// This is populated by `collect_known_types`, indexed by SHORT name only
-    /// (no namespace prefix). It is used as a permissive fallback for
-    /// `looks_like_custom_type` when more specific resolution can't decide.
-    known_types: AHashSet<String>,
     /// Fully-qualified type registry: `::ns/Name` → resolved `TypeExpr`.
     ///
     /// Built-in primitives declared in `::hot::type` map to their primitive
@@ -662,6 +772,14 @@ pub struct TypeChecker {
     declared_names: AHashSet<String>,
     /// Qualified names of the types that declare a constructor of their own.
     custom_constructors: AHashSet<String>,
+    /// The constructors those types declare, by qualified type name, for
+    /// checking calls against them.
+    custom_constructor_defs: AHashMap<String, Vec<FnDef>>,
+    /// The parameter count of each function declared in a body, or in a
+    /// block at the top of a namespace, with one signature that isn't
+    /// variadic, by the name the declaration has there (`sq@f`): the one
+    /// count a call of it can pass.
+    local_fixed_arities: AHashMap<String, usize>,
     /// Var imports of a type (`::c/Port` for `Port ::a/Port` in `::c`) →
     /// what the type they name resolves to. Kept apart from
     /// `qualified_types`, which holds only the types declared in each
@@ -699,6 +817,13 @@ pub struct TypeChecker {
     /// both declarations when a second arrow with the same
     /// `(source, target)` short-name pair is encountered.
     impl_locations: AHashMap<(String, String), Option<ErrorLocation>>,
+    /// Each arrow to an enum variant (`Bird -> Animal.Bird`), with the
+    /// namespace declaring it, checked against its enum once every
+    /// namespace is registered (see `check_variant_arrows`).
+    variant_arrows: Vec<((String, String), String)>,
+    /// `(source, enum)` for each arrow from `source` to a variant of
+    /// `enum`, so `coercion_available` needn't scan every arrow.
+    arrows_into_enums: AHashSet<(String, String)>,
     /// How each hidden inline-refinement type (`$Where-…`) reads in source,
     /// so diagnostics show `Int where gt(%, 0)` instead of its hidden name.
     refinement_displays: AHashMap<String, String>,
@@ -733,17 +858,20 @@ pub struct TypeChecker {
     core_variables: AHashMap<String, Vec<String>>,
     /// Depth counter: how many fn / lambda bodies we are currently inside.
     ///
-    /// While > 0 we suppress emission of `type-mismatch` and
-    /// `unresolved-type` errors because the inference paths involved
-    /// (Union vs Union compatibility, dot-access value typing, generic-aware
-    /// annotation parsing) have known gaps that produce false positives.
-    /// The one exception is a call that a scalar literal argument rules out
-    /// under every overload: a literal's type is exact, so no inference gap
-    /// is involved (see `validate_function_call_arguments`).
-    /// `arity-mismatch` errors are always emitted — that's the whole point
-    /// of walking bodies. Top-level expressions still get the full check,
-    /// so nothing existing is lost.
+    /// While > 0, an argument `type-mismatch` is reported only for a
+    /// definite argument (see `is_definite_argument`): a literal, a value
+    /// of a declared record, enum or variant type, or a parameter declared
+    /// with a scalar type. Other inferred types have known gaps (Union vs
+    /// Union compatibility, dot-access value typing, generic-aware
+    /// annotation parsing) that would produce false positives. A call is
+    /// reported only when a definite argument rules out every overload
+    /// (see `validate_function_call_arguments`). `arity-mismatch` errors
+    /// are always emitted. Top-level expressions get the full check.
     in_fn_body: u32,
+    /// Names a match arm binds to the payload of the variant it matched,
+    /// which the value reads through (`Order.Draft => { order.sku }`). The
+    /// value is still the variant, so its type isn't definite.
+    read_through_names: Vec<String>,
     /// Stack of `fn match` subjects. Pushed when we descend into the body
     /// of a `fn match (s: T) { ... }` or `fn match-all` (the subject is
     /// the first parameter); popped on exit. The arms inside the body
@@ -765,6 +893,12 @@ pub struct TypeChecker {
     /// itself (e.g. one arity delegating to another), which would otherwise
     /// flag the stdlib definition site and surface on every downstream user.
     current_def: Option<String>,
+    /// The local name a function defined inside a body is bound to, while
+    /// that function is checked (`g fn (...)` in `outer`'s body).
+    nested_fn_name: Option<(String, Option<Source>)>,
+    /// The qualified type whose custom constructors are being checked.
+    /// Inside them, a call of the type is its default constructor.
+    constructing_type: Option<String>,
     /// Source of the definition named by `current_def`, used as the warning
     /// location for diagnostics (like return-annotation mismatches) that
     /// have no more precise source of their own. Warnings without a
@@ -774,17 +908,29 @@ pub struct TypeChecker {
     /// Type of the value a pipe passes to the stage being walked. Only that
     /// stage's call takes it, not the calls in its arguments.
     piped_type: Option<TypeExpr>,
+    /// The literal a pipe starts with (`"abc" |> f()`), while its first
+    /// stage is walked: its type is exact, as a literal argument's is.
+    piped_head: Option<Value>,
+    /// While a namespace's top-level bindings are checked: the position of
+    /// the binding being checked, and where each name is first bound. A
+    /// top-level expression runs in order, so it can't read a name bound
+    /// after it.
+    top_level_position: Option<(usize, AHashMap<String, usize>)>,
     /// Where each variant type (`::ns/Enum.Variant`) was last read by name.
     /// A use found later, such as in the type a body returns, reports there.
     variant_reads: AHashMap<String, Source>,
     /// Counts changes to the registries an annotation resolves against
     /// (`qualified_types`, `custom_constructors`, `core_types`,
-    /// `known_types`, `type_imports`). Every write to one of them bumps it,
+    /// `type_imports`). Every write to one of them bumps it,
     /// which retires `annotation_scratch`.
     registry_generation: u64,
     /// Annotations already parsed by [`Self::parse_type_annotation_pure`],
     /// with the checker that parses them.
     annotation_scratch: std::cell::RefCell<Option<AnnotationScratch>>,
+    /// The namespaces outside `::hot::type` that declare a top-level type of
+    /// each short name, as `qualified_types` held them at the generation
+    /// noted (see `is_foreign_top_level_type`).
+    short_type_namespaces: std::cell::RefCell<Option<(u64, ShortTypeNamespaces)>>,
 }
 
 /// A checker holding a copy of the type registries, and the annotations it
@@ -811,17 +957,20 @@ impl TypeChecker {
             errors: CompilerErrors::new(),
             current_file: None,
             in_pipe_flow: false,
-            known_types: AHashSet::new(),
             qualified_types: AHashMap::new(),
             held_namespaces: AHashSet::new(),
             declared_names: AHashSet::new(),
             custom_constructors: AHashSet::new(),
+            custom_constructor_defs: AHashMap::new(),
+            local_fixed_arities: AHashMap::new(),
             type_imports: AHashMap::new(),
             import_targets: AHashMap::new(),
             alias_bases: AHashMap::new(),
             core_types: AHashMap::new(),
             impl_registry: AHashSet::new(),
             impl_locations: AHashMap::new(),
+            variant_arrows: Vec::new(),
+            arrows_into_enums: AHashSet::new(),
             refinement_displays: AHashMap::new(),
             qualified_variables: AHashMap::new(),
             declared_functions: AHashMap::new(),
@@ -829,14 +978,20 @@ impl TypeChecker {
             pending_dependency: std::cell::Cell::new(false),
             core_variables: AHashMap::new(),
             in_fn_body: 0,
+            read_through_names: Vec::new(),
             match_subject_stack: Vec::new(),
             deprecated_defs: AHashMap::new(),
             current_def: None,
+            nested_fn_name: None,
+            constructing_type: None,
             current_def_src: None,
             piped_type: None,
+            piped_head: None,
+            top_level_position: None,
             variant_reads: AHashMap::new(),
             registry_generation: 0,
             annotation_scratch: std::cell::RefCell::new(None),
+            short_type_namespaces: std::cell::RefCell::new(None),
         }
     }
 
@@ -931,8 +1086,16 @@ impl TypeChecker {
 
     /// Create an error location by searching for the type name in source files
     fn create_error_location_for_type(&self, type_name: &str) -> Option<ErrorLocation> {
-        // Search through all source files for the type name
-        for (file_path_str, content) in &self.errors.source_cache {
+        // The source holds a body's type by the name it is written with.
+        let type_name = local_names::written_name(type_name);
+        // Search the current file first, then the others in a fixed order:
+        // the cache is a hash map, and its order changes from run to run.
+        let current = self.current_file.as_ref().map(|f| f.display().to_string());
+        let mut files: Vec<(&String, &String)> = self.errors.source_cache.iter().collect();
+        files.sort_by(|a, b| {
+            (Some(a.0) != current.as_ref(), a.0).cmp(&(Some(b.0) != current.as_ref(), b.0))
+        });
+        for (file_path_str, content) in files {
             if let Some(position) = content.find(type_name) {
                 let (line, column) = self.calculate_line_column(content, position);
                 return Some(ErrorLocation {
@@ -957,6 +1120,8 @@ impl TypeChecker {
 
     /// Create an error location by searching for function call patterns
     fn create_error_location_for_function_call(&self, func_name: &str) -> Option<ErrorLocation> {
+        // The source holds a body's declaration by its written name.
+        let func_name = local_names::written_name(func_name);
         // Search for function call patterns like "func_name(" in source files
         let call_pattern = format!("{} ", func_name); // Look for "add " pattern
         let paren_pattern = format!("{}(", func_name); // Look for "add(" pattern
@@ -1193,11 +1358,18 @@ impl TypeChecker {
         self.refinement_displays =
             crate::lang::ast::inline_refinement_displays(program.namespaces.values());
         // First, as registering a type can already parse an annotation.
+        // This runs twice per check: the second time finds every name held.
+        let mut name = String::new();
         for (ns_path, namespace) in &program.namespaces {
             let ns_str = ns_path.to_string();
             for var in namespace.scope.vars.keys() {
-                self.declared_names
-                    .insert(format!("{}/{}", ns_str, var.sym.name()));
+                name.clear();
+                name.push_str(&ns_str);
+                name.push('/');
+                name.push_str(var.sym.name());
+                if !self.declared_names.contains(&name) {
+                    self.declared_names.insert(name.clone());
+                }
             }
             self.held_namespaces.insert(ns_str);
         }
@@ -1229,15 +1401,35 @@ impl TypeChecker {
                 // (a) double-account, and (b) trigger Policy-1 errors against
                 // legitimate top-level open literal-union extensions.
                 let mut is_root = true;
+                // A body binds `Name type ...` as a reference to the name
+                // just before the declaration, which carries its source.
+                let mut last_ref: Option<&crate::lang::ast::VarRef> = None;
                 walk_values(value, &mut |v| {
                     if is_root {
                         is_root = false;
                         return;
                     }
-                    self.register_nested_value(&ns_str, v);
+                    if let Value::Ref(Ref::Var(var_ref)) = v {
+                        last_ref = Some(var_ref);
+                    }
+                    // Only a type declaration reads its source.
+                    let Value::TypeDef(type_def) = v else {
+                        self.register_nested_value(&ns_str, v, None);
+                        return;
+                    };
+                    let src = match last_ref {
+                        Some(var_ref) if var_ref.var.sym.name() == type_def.name.name() => {
+                            var_ref.var.src.clone().or_else(|| var_ref.src.clone())
+                        }
+                        _ => None,
+                    }
+                    .or_else(|| var.src.clone());
+                    self.register_nested_value(&ns_str, v, src.as_ref());
                 });
             }
         }
+        self.check_variant_arrows();
+        self.enroll_arrow_variants();
         let imports = self.collect_var_imports(program);
         self.import_targets = imports.iter().cloned().collect();
         self.resolve_alias_bases();
@@ -1248,6 +1440,53 @@ impl TypeChecker {
             self.core_types.len(),
             self.impl_registry.len(),
         );
+    }
+
+    /// Report each arrow to a variant its closed enum doesn't declare
+    /// (`Bird -> Animal.Bird` for `Animal enum { Dog, Cat }`): a closed enum's
+    /// variants are those its declaration lists.
+    fn check_variant_arrows(&mut self) {
+        for (key, namespace) in std::mem::take(&mut self.variant_arrows) {
+            let Some((enum_fqn, variant_name)) = key.1.split_once('.') else {
+                continue;
+            };
+            let Some(td) = self.context.types.get(enum_fqn) else {
+                continue;
+            };
+            if !td.is_enum || td.enum_is_open || td.variants.contains(variant_name) {
+                continue;
+            }
+            self.errors.add(CompilerError::UnresolvedType {
+                type_name: format!("{}.{}", Self::short_type_name(enum_fqn), variant_name),
+                namespace,
+                message: format!(
+                    "`{}` is a closed enum, so an arrow can't add `{}`: declare the variant in \
+                     it, or declare it `enum open`",
+                    Self::short_type_name(enum_fqn),
+                    variant_name
+                ),
+                location: self.impl_locations.get(&key).cloned().flatten(),
+            });
+        }
+    }
+
+    /// Enroll every `Source -> Enum.Variant` arrow's variant in its open
+    /// enum, by qualified name. An arrow registered before its enum's
+    /// namespace (`Compat -> ::reg/Provider.Compat` ahead of `::reg`) found
+    /// no declaration to enroll in then.
+    fn enroll_arrow_variants(&mut self) {
+        let arrows: Vec<(String, String)> = self.impl_registry.iter().cloned().collect();
+        for (source, target) in arrows {
+            if let Some((enum_fqn, variant)) = target.split_once('.')
+                && let Some(td) = self.context.types.get_mut(enum_fqn)
+                && td.enum_is_open
+            {
+                td.variants.insert(variant.to_string());
+                td.variant_payloads
+                    .entry(variant.to_string())
+                    .or_insert(source);
+            }
+        }
     }
 
     /// Every var import (`Port ::a/Port`), as its qualified name and target.
@@ -1303,24 +1542,9 @@ impl TypeChecker {
     /// name would leave it nominal while `Money(5.0)` is inferred as its base
     /// `Dec`, and would look it up wherever the alias happens to be used.
     fn resolve_alias_bases(&mut self) {
-        use crate::lang::ast::is_inline_refinement_type;
-        // Function bodies may each declare their own type of one name, so
-        // such a type stays by name once the aliases over it have read it. An
-        // inline refinement's name is unique to its base.
-        let local: Vec<String> = self
-            .alias_bases
-            .iter()
-            .filter(|(name, alias)| alias.nested && !is_inline_refinement_type(name))
-            .map(|(name, _)| name.clone())
-            .collect();
         let names: Vec<String> = self.alias_bases.keys().cloned().collect();
         for name in names {
             self.resolve_alias_base(&name);
-        }
-        for name in local {
-            let short = Self::short_type_name(&name);
-            self.registry_generation += 1;
-            self.qualified_types.insert(name, TypeExpr::Named(short));
         }
     }
 
@@ -1419,7 +1643,18 @@ impl TypeChecker {
                 // from the assigned value would clobber the root's recorded
                 // type (Vec -> Int) and fail later collection calls with a
                 // spurious mismatch.
+                // The assignment still sets its path in the root's type:
+                // `cfg.port 8080` makes `cfg.port` an Int.
                 if var.deep_set.is_some() || var.deep_path.is_some() {
+                    if let Some(path) = var.deep_set.as_ref().or(var.deep_path.as_ref())
+                        && let Some(root) = self.qualified_variables.get(&qualified).cloned()
+                    {
+                        let assigned =
+                            self.shallow_infer_top_level_type(var, value, &alias_map, &ns_str);
+                        self.pending_dependency.set(false);
+                        self.qualified_variables
+                            .insert(qualified, Self::deep_set_type(&root, path, assigned));
+                    }
                     continue;
                 }
 
@@ -1438,8 +1673,17 @@ impl TypeChecker {
                         value: value.clone(),
                     });
                 }
+                // The parser splits a function's repeated declarations
+                // into several entries; one that tells nothing more keeps
+                // what an earlier one told. Any other rebinding replaces
+                // the value, so its type is the new value's, `Any`
+                // included.
+                let splits_a_function = matches!(value, Value::Fn(_))
+                    || matches!(value, Value::MultipleValues(values)
+                        if values.iter().any(|v| matches!(v, Value::Fn(_))));
                 if !matches!(inferred, TypeExpr::Any)
                     || !self.qualified_variables.contains_key(&qualified)
+                    || !splits_a_function
                 {
                     self.qualified_variables.insert(qualified.clone(), inferred);
                 }
@@ -1486,7 +1730,9 @@ impl TypeChecker {
         let inferred = match value {
             Value::Val(val, type_annot) => {
                 if let Some(annotation) = type_annot {
-                    if annotation == "Map" && matches!(val, Val::Map(_)) {
+                    if (annotation == "Map" && matches!(val, Val::Map(_)))
+                        || (annotation == "Vec" && matches!(val, Val::Vec(_)))
+                    {
                         return self.apply_annotation_constraint_pure(
                             self.infer_val_type(val),
                             var.type_annotation.as_deref(),
@@ -1498,6 +1744,10 @@ impl TypeChecker {
                 } else {
                     self.infer_val_type(val)
                 }
+            }
+            // A function of several arities is a plain `Fn`.
+            Value::Fn(fn_defs) if fn_defs.len() > 1 => {
+                self.parse_type_annotation_pure("Fn", ns_str, alias_map)
             }
             Value::Fn(fn_defs) => {
                 if let Some(first) = fn_defs.first() {
@@ -1587,6 +1837,16 @@ impl TypeChecker {
                 // Var imports declared as `local ::ns/var` are parsed into
                 // [VarRef(local-self), Ref::Ns(target)]. Skip self-VarRefs and
                 // pick the first informative entry.
+                let arities: usize = values
+                    .iter()
+                    .map(|v| match v {
+                        Value::Fn(defs) => defs.len(),
+                        _ => 0,
+                    })
+                    .sum();
+                if arities > 1 {
+                    return self.parse_type_annotation_pure("Fn", ns_str, alias_map);
+                }
                 for v in values {
                     let inferred = self.shallow_infer_top_level_type(var, v, alias_map, ns_str);
                     if !matches!(inferred, TypeExpr::Any) {
@@ -1628,9 +1888,13 @@ impl TypeChecker {
         alias_map: &AHashMap<String, String>,
     ) -> Option<String> {
         let func_name = ns_ref.function_name.as_ref()?;
-        let raw_ns = ns_ref.ns.to_string();
-        let resolved_ns = alias_map.get(&raw_ns).cloned().unwrap_or(raw_ns);
-        Some(format!("{}/{}", resolved_ns, func_name))
+        let mut qualified = ns_ref.ns.to_string();
+        if let Some(resolved) = alias_map.get(&qualified) {
+            qualified.clone_from(resolved);
+        }
+        qualified.push('/');
+        qualified.push_str(func_name);
+        Some(qualified)
     }
 
     /// Record a top-level function's arities and declared return types,
@@ -1723,10 +1987,12 @@ impl TypeChecker {
             checker.qualified_types = self.qualified_types.clone();
             checker.custom_constructors = self.custom_constructors.clone();
             checker.core_types = self.core_types.clone();
-            checker.known_types = self.known_types.clone();
             checker.type_imports = self.type_imports.clone();
             checker.held_namespaces = self.held_namespaces.clone();
             checker.declared_names = self.declared_names.clone();
+            // An `Enum.Variant` annotation reads its enum's declaration.
+            checker.context.types = self.context.types.clone();
+            checker.import_targets = self.import_targets.clone();
             *slot = Some(AnnotationScratch {
                 generation: self.registry_generation,
                 checker,
@@ -1770,56 +2036,8 @@ impl TypeChecker {
         match value {
             Value::TypeDef(type_def) => {
                 let short = var.sym.name().to_string();
-                let qualified = format!("{}/{}", ns_str, short);
-
-                self.registry_generation += 1;
-                self.known_types.insert(short.clone());
-
-                // Pre-register enum/literal-union metadata first so the
-                // resolver below can read back the *accumulated* literal
-                // members for open literal unions (a second declaration
-                // contributes additional members and must update the
-                // resolved expression to reflect the union).
-                self.register_enum_metadata(&short, ns_str, type_def, var.src.as_ref());
-
-                self.alias_bases.remove(&qualified);
-                let resolved = if ns_str == "::hot::type"
-                    && let Some(primitive) = self.try_resolve_builtin_type(&short)
-                {
-                    primitive
-                } else if let Some(td) = self.context.types.get(&qualified)
-                    && td.is_literal_union
-                {
-                    // Build the resolved type from the *accumulated*
-                    // literal members so re-declarations of an open
-                    // literal union update the union's shape. For closed
-                    // literal unions this is identical to the original
-                    // alias (one declaration, no accumulation). The
-                    // qualified entry, not the short-name one, which also
-                    // holds same-named types from other namespaces.
-                    Self::literal_members_to_type_expr(&td.literal_members)
-                } else if let Some(alias) = &type_def.type_alias {
-                    // Mixed/non-literal aliases (e.g. `Foo type Int | Str`)
-                    // fall through here.
-                    self.alias_bases.insert(
-                        qualified.clone(),
-                        AliasBase {
-                            namespace: ns_str.to_string(),
-                            base: alias.clone(),
-                            nested: false,
-                        },
-                    );
-                    Self::ast_type_to_type_expr(alias)
-                } else {
-                    TypeExpr::Named(qualified.clone())
-                };
-
-                self.registry_generation += 1;
-                self.qualified_types.insert(qualified.clone(), resolved);
-                if type_def.constructor_functions.is_some() {
-                    self.registry_generation += 1;
-                    self.custom_constructors.insert(qualified.clone());
-                }
+                let qualified =
+                    self.register_type_declaration(ns_str, &short, type_def, var.src.as_ref());
 
                 if CoreVariableRegistry::has_core_metadata(var) {
                     self.registry_generation += 1;
@@ -1849,6 +2067,91 @@ impl TypeChecker {
             }
             _ => {}
         }
+    }
+
+    /// Register the type `short` that `type_def` declares in `ns_str`, at
+    /// the top of the namespace or in a body, under its qualified name:
+    /// what the name resolves to, its metadata and its constructors.
+    /// Returns the qualified name.
+    fn register_type_declaration(
+        &mut self,
+        ns_str: &str,
+        short: &str,
+        type_def: &crate::lang::ast::TypeDef,
+        src: Option<&Source>,
+    ) -> String {
+        let qualified = format!("{}/{}", ns_str, short);
+
+        // Pre-register enum/literal-union metadata first so the
+        // resolver below can read back the *accumulated* literal
+        // members for open literal unions (a second declaration
+        // contributes additional members and must update the
+        // resolved expression to reflect the union).
+        self.register_enum_metadata(short, ns_str, type_def, src);
+
+        // A declaration of constructors only (`Lbl type fn (n: Int)`)
+        // adds to the type another declaration gives (`Lbl type Str`),
+        // which keeps its shape.
+        let constructors_only = type_def.fields.is_none()
+            && type_def.type_alias.is_none()
+            && type_def.variants.is_none()
+            && type_def.refinement.is_none();
+        let declared_elsewhere = constructors_only
+            && (self.alias_bases.contains_key(&qualified)
+                || self.qualified_types.contains_key(&qualified));
+        if !declared_elsewhere {
+            self.alias_bases.remove(&qualified);
+        }
+        let resolved = if declared_elsewhere {
+            None
+        } else if ns_str == "::hot::type"
+            && let Some(primitive) = self.try_resolve_builtin_type(short)
+        {
+            Some(primitive)
+        } else if let Some(td) = self.context.types.get(&qualified)
+            && td.is_literal_union
+        {
+            // Build the resolved type from the *accumulated*
+            // literal members so re-declarations of an open
+            // literal union update the union's shape. For closed
+            // literal unions this is identical to the original
+            // alias (one declaration, no accumulation). The
+            // qualified entry, not the short-name one, which also
+            // holds same-named types from other namespaces.
+            Some(Self::literal_members_to_type_expr(&td.literal_members))
+        } else if let Some(alias) = &type_def.type_alias {
+            // Mixed/non-literal aliases (e.g. `Foo type Int | Str`)
+            // fall through here.
+            self.alias_bases.insert(
+                qualified.clone(),
+                AliasBase {
+                    namespace: ns_str.to_string(),
+                    base: alias.clone(),
+                },
+            );
+            Some(Self::ast_type_to_type_expr(alias))
+        } else {
+            Some(TypeExpr::Named(qualified.clone()))
+        };
+
+        if let Some(resolved) = resolved {
+            self.registry_generation += 1;
+            self.qualified_types.insert(qualified.clone(), resolved);
+        }
+        if let Some(constructors) = &type_def.constructor_functions {
+            self.registry_generation += 1;
+            self.custom_constructors.insert(qualified.clone());
+            let defs = self
+                .custom_constructor_defs
+                .entry(qualified.clone())
+                .or_default();
+            for constructor in constructors {
+                if !defs.contains(constructor) {
+                    defs.push(constructor.clone());
+                }
+            }
+        }
+        qualified
     }
 
     /// Enforce exhaustiveness/default-arm rules for a `match` flow.
@@ -1896,10 +2199,10 @@ impl TypeChecker {
         })
     }
 
-    /// The top-level enum declaration a type name written in the current
-    /// namespace names (`Dir`, `::alias/Dir`, a var import or a core
-    /// type), with its qualified name. `None` for a local binding, a type
-    /// declared inside a body, and anything that isn't an enum.
+    /// The enum declaration a type name written in the current namespace
+    /// names (`Dir`, `::alias/Dir`, a var import, a core type or a type a
+    /// body declares), with its qualified name. `None` for a local binding
+    /// and anything that isn't an enum.
     fn enum_declaration(&self, type_name: &str) -> Option<(String, &TypeDefinition)> {
         let resolved = if type_name.starts_with("::") {
             self.try_resolve_namespaced_type(type_name)?
@@ -1937,6 +2240,10 @@ impl TypeChecker {
                 Some((var_ref.var.sym.name().to_string(), variant.clone(), src))
             }
             Value::Ref(Ref::Ns(ns_ref)) => {
+                // The member a variant reference names is `Type.Variant`.
+                if !ns_ref.function_name.as_ref()?.contains('.') {
+                    return None;
+                }
                 let qualified =
                     Self::qualified_ns_ref_name(ns_ref, self.context.current_aliases_ref())?;
                 let (namespace, member) = qualified.rsplit_once('/')?;
@@ -1970,23 +2277,36 @@ impl TypeChecker {
         self.warn_unknown_variant(message, location);
     }
 
+    /// The type of a `Type.Variant` reference (`Dir.Up`, `::alias/Dir.Up`)
+    /// naming a variant its enum has: the variant's own type,
+    /// `::ns/Dir.Up`. `None` for anything else, and for `Result`'s
+    /// variants, which stand for the value they hold.
+    fn variant_value_type(&self, value: &Value) -> Option<TypeExpr> {
+        let (type_name, variant, _) = self.variant_reference_parts(value)?;
+        // `Result` values unwrap wherever they're used, a local `Result`
+        // enum's too (see `names_result`).
+        if self.atom_names_result(&Some(type_name.clone()), &None)
+            || Self::short_type_name(&type_name) == "Result"
+        {
+            return None;
+        }
+        let (qualified, declaration) = self.enum_declaration(&type_name)?;
+        self.declares_variant(&qualified, declaration, &variant)
+            .then(|| TypeExpr::Named(format!("{qualified}.{variant}")))
+    }
+
     /// Whether the enum declared as `qualified` has `variant`, declared or
     /// enrolled by an arrow.
     fn declares_variant(
         &self,
-        qualified: &str,
+        _qualified: &str,
         declaration: &TypeDefinition,
         variant: &str,
     ) -> bool {
-        // Arrows written through a namespace alias enroll their variant
-        // under the enum's short name only.
+        // Arrows enroll their variant under the enum's qualified name (see
+        // `register_implementation`), never under another namespace's
+        // same-named enum.
         declaration.variants.contains(variant)
-            || (declaration.enum_is_open
-                && self
-                    .context
-                    .types
-                    .get(&Self::short_type_name(qualified))
-                    .is_some_and(|td| td.variants.contains(variant)))
     }
 
     /// `unknown-variant` warning for a match arm naming a variant its enum
@@ -2066,6 +2386,7 @@ impl TypeChecker {
             Self::arm_atoms(arm)
                 .any(|(type_name, variant, _)| self.atom_takes_every_ok(type_name, variant))
         }) {
+            self.warn_swallowed_err(arms, location);
             return;
         }
 
@@ -2074,33 +2395,141 @@ impl TypeChecker {
             return;
         }
 
-        let Some(short_name) = Self::type_expr_short_name(subject_type) else {
+        if let TypeExpr::Union(_) = subject_type {
+            self.check_union_exhaustiveness(subject_type, arms, location);
             return;
-        };
-
-        // A qualified subject type names its own declaration. The short-name
-        // entry merges every namespace's type of that name, so one module's
-        // open `Shape` would open another's closed one.
-        let declared = Self::type_expr_name(subject_type)
-            .and_then(|name| self.context.types.get(name))
-            .or_else(|| self.context.types.get(&short_name));
-        let (is_enum, is_open, declared_variants) = match declared {
-            Some(td) if td.is_enum => (true, td.enum_is_open, td.variants.clone()),
-            _ => return,
-        };
-        if !is_enum {
+        }
+        // A nullable union (`Order?`) is the union with `Null` in it.
+        if let TypeExpr::Optional(inner) = subject_type
+            && let TypeExpr::Union(_) = inner.as_ref()
+        {
+            let mut members = Vec::new();
+            Self::flatten_union(inner, &mut members);
+            if !members.contains(&TypeExpr::Null) {
+                members.push(TypeExpr::Null);
+            }
+            self.check_union_exhaustiveness(&TypeExpr::Union(members), arms, location);
             return;
         }
 
+        // A plain Map, annotated or not, carries no type tag, and the VM
+        // matches a record type's arm only on a value its constructor built.
+        if let TypeExpr::Record { nominal: false, .. } = subject_type {
+            for arm in arms {
+                for (type_name, variant, value_literal) in Self::arm_atoms(arm) {
+                    if let (Some(type_name), None, None) = (type_name, variant, value_literal)
+                        && self.declared_outside_hot_std(type_name)
+                        && self
+                            .named_type_definition(type_name)
+                            .is_some_and(|td| td.is_struct)
+                    {
+                        self.warn_arm_never_matches(arm, type_name, "Map");
+                    }
+                }
+            }
+            return;
+        }
+
+        let Some(subject_name) = Self::type_expr_name(subject_type).map(str::to_string) else {
+            return;
+        };
+
+        // A variant subject (`Action.AddItem`) holds that one variant, and
+        // a nullable one (`Action.AddItem?`) null too.
+        if let Some((enum_fqn, variant)) = self.variant_type_parts(&subject_name) {
+            let mut covered = false;
+            let mut covers_null = !Self::type_admits_null(subject_type);
+            for arm in arms {
+                if Self::is_default_arm(arm) {
+                    covered = true;
+                    covers_null = true;
+                    continue;
+                }
+                for (type_name, arm_variant, value_literal) in Self::arm_atoms(arm) {
+                    if matches!(value_literal.as_deref(), Some(Value::Val(Val::Null, _)))
+                        || (arm_variant.is_none()
+                            && type_name.as_deref().is_some_and(|name| {
+                                matches!(Self::short_type_name(name).as_str(), "Null" | "Any")
+                            }))
+                    {
+                        covers_null = true;
+                    }
+                    if value_literal.is_some() || self.atom_names_result(type_name, arm_variant) {
+                        continue;
+                    }
+                    let Some(type_name) = type_name else {
+                        continue;
+                    };
+                    match arm_variant {
+                        // A sibling variant's arm is left alone: the subject
+                        // is often a binding the code goes on to vary.
+                        // Another enum's variant never matches.
+                        Some(arm_variant) => match self.enum_fqn(type_name) {
+                            Some(arm_enum) if arm_enum == enum_fqn => {
+                                covered |= *arm_variant == variant;
+                            }
+                            Some(_) => self.warn_arm_never_matches(
+                                arm,
+                                &format!("{type_name}.{arm_variant}"),
+                                &subject_name,
+                            ),
+                            None => {}
+                        },
+                        None if Self::short_type_name(type_name) == "Any" => covered = true,
+                        None => match self.arm_type_covers(type_name, &subject_name) {
+                            Some(true) => covered = true,
+                            Some(false) => {
+                                self.warn_arm_never_matches(arm, type_name, &subject_name)
+                            }
+                            None => {}
+                        },
+                    }
+                }
+            }
+            let mut missing = Vec::new();
+            if !covered {
+                missing.push(variant);
+            }
+            if !covers_null {
+                missing.push("null".to_string());
+            }
+            if !missing.is_empty() {
+                self.errors.add(CompilerError::NonExhaustiveMatch {
+                    enum_name: Self::short_type_name(&enum_fqn),
+                    missing_variants: missing,
+                    literal_values: false,
+                    location,
+                });
+            }
+            return;
+        }
+
+        // The subject's own declaration, by its qualified name: another
+        // namespace's enum of the same short name is a different type.
+        let Some(declared) = self.named_type_definition(&subject_name) else {
+            return;
+        };
+        if !declared.is_enum {
+            return;
+        }
+        let is_open = declared.enum_is_open;
+        let declared_variants = declared.variants.clone();
+        let subject_fqn = self
+            .declared_type_fqn(&subject_name)
+            .unwrap_or_else(|| subject_name.clone());
+        let short_name = Self::short_type_name(&subject_fqn);
+
         let mut has_default = false;
         let mut has_type_level_cover = false;
+        // A nullable subject (`Dir?`) needs an arm for `null` too.
+        let nullable = Self::type_admits_null(subject_type);
+        let mut covers_null = false;
         let mut covered: AHashSet<String> = AHashSet::new();
+        let subject_is_result = Self::type_expr_name(subject_type)
+            .is_some_and(|name| name == "::hot::type/Result" || name == "Result")
+            && self.atom_names_result(&Some("Result".to_string()), &None);
         for arm in arms {
-            let is_default = arm.type_name.is_none()
-                && arm.variant.is_none()
-                && arm.value_literal.is_none()
-                && arm.alternatives.is_empty();
-            if is_default {
+            if Self::is_default_arm(arm) {
                 has_default = true;
                 continue;
             }
@@ -2108,46 +2537,95 @@ impl TypeChecker {
             // independently.
             for (type_name, variant, value_literal) in Self::arm_atoms(arm) {
                 if self.atom_names_result(type_name, variant) {
-                    continue;
-                }
-                if variant.is_none()
-                    && value_literal.is_none()
-                    && let Some(type_name) = type_name
-                {
-                    let short = Self::short_type_name(type_name);
-                    if short == "Any" {
-                        // `Any` matches every value — as good as a default arm
-                        // for both open and closed enums.
-                        has_default = true;
-                    } else if short == short_name {
-                        has_type_level_cover = true;
+                    // A `Result.Err` arm handles a `Result` subject's errors.
+                    if variant.as_deref() == Some("Err") && subject_is_result {
+                        covered.insert("Err".to_string());
                     }
                     continue;
                 }
-                if let Some(variant) = variant {
-                    covered.insert(variant.clone());
+                if matches!(value_literal.as_deref(), Some(Value::Val(Val::Null, _)))
+                    || (variant.is_none()
+                        && type_name
+                            .as_deref()
+                            .is_some_and(|name| Self::short_type_name(name) == "Null"))
+                {
+                    covers_null = true;
+                    continue;
+                }
+                if value_literal.is_some() {
+                    continue;
+                }
+                let Some(type_name) = type_name else {
+                    continue;
+                };
+                match variant {
+                    // `Dir.Up` covers `Up` only when `Dir` is the subject's
+                    // enum: `Way.Up`, or another namespace's `Dir.Up`, is a
+                    // different value and never matches.
+                    Some(variant) => match self.enum_fqn(type_name) {
+                        Some(arm_enum) if arm_enum == subject_fqn => {
+                            covered.insert(variant.clone());
+                        }
+                        Some(_) => self.warn_arm_never_matches(
+                            arm,
+                            &format!("{type_name}.{variant}"),
+                            &subject_fqn,
+                        ),
+                        // An enum name the namespace can't resolve fails to
+                        // compile on its own; count it by short name rather
+                        // than pile a coverage error on top.
+                        None if Self::short_type_name(type_name) == short_name => {
+                            covered.insert(variant.clone());
+                        }
+                        None => {}
+                    },
+                    None => {
+                        if Self::short_type_name(type_name) == "Any" {
+                            // `Any` matches every value — as good as a default
+                            // arm for both open and closed enums.
+                            has_default = true;
+                            continue;
+                        }
+                        match self.arm_type_covers(type_name, &subject_fqn) {
+                            Some(true) => has_type_level_cover = true,
+                            Some(false) => {
+                                self.warn_arm_never_matches(arm, type_name, &subject_fqn)
+                            }
+                            None => {}
+                        }
+                    }
                 }
             }
         }
 
+        if has_default {
+            return;
+        }
+        let null_missing = nullable && !covers_null;
         if is_open {
-            if !has_default {
+            // A type arm naming the enum (`Animal =>`) takes every variant,
+            // enrolled ones included.
+            if !has_type_level_cover {
                 self.errors.add(CompilerError::OpenEnumMatchMissingDefault {
                     enum_name: short_name,
                     location,
                 });
+                return;
             }
-            return;
         }
 
-        if has_default || has_type_level_cover {
-            return;
+        let mut missing: Vec<String> = if has_type_level_cover {
+            Vec::new()
+        } else {
+            declared_variants
+                .iter()
+                .filter(|v| !covered.contains(*v))
+                .cloned()
+                .collect()
+        };
+        if null_missing {
+            missing.push("null".to_string());
         }
-        let missing: Vec<String> = declared_variants
-            .iter()
-            .filter(|v| !covered.contains(*v))
-            .cloned()
-            .collect();
         if !missing.is_empty() {
             let mut sorted = missing;
             sorted.sort();
@@ -2158,6 +2636,402 @@ impl TypeChecker {
                 location,
             });
         }
+    }
+
+    /// Whether `arm` is a default arm (`_ =>` or a bare `=>`).
+    fn is_default_arm(arm: &MatchArm) -> bool {
+        arm.type_name.is_none()
+            && arm.variant.is_none()
+            && arm.value_literal.is_none()
+            && arm.alternatives.is_empty()
+    }
+
+    /// Whether a type arm naming `type_name` matches every value of the
+    /// declared type `subject` (`Some(true)`), or none (`Some(false)`: it
+    /// names another struct, enum or variant, such as a variant's payload
+    /// type). `None` when that can't be told, such as for a built-in name.
+    fn arm_type_covers(&mut self, type_name: &str, subject: &str) -> Option<bool> {
+        let namespace = self.context.current_namespace.clone();
+        let arm_type = self.parse_type_annotation_in(type_name, &namespace);
+        let mut members = Vec::new();
+        Self::flatten_union(&arm_type, &mut members);
+        let mut declared_only = true;
+        for member in &members {
+            match Self::type_expr_name(member) {
+                Some(name) if self.type_names_match(name, subject) => return Some(true),
+                Some(name)
+                    if self.variant_type_parts(name).is_some()
+                        || self
+                            .named_type_definition(name)
+                            .is_some_and(|td| td.is_struct || td.is_enum) => {}
+                _ => declared_only = false,
+            }
+        }
+        (declared_only && !members.is_empty()).then_some(false)
+    }
+
+    /// `arm-never-matches` warning: a type or variant arm naming a type the
+    /// subject's values never have, such as `Circle =>` on a `Shape` whose
+    /// `Shape.Circle` variant holds a `Circle`. The VM matches the value's
+    /// own type, so the value falls through to a later arm.
+    fn warn_arm_never_matches(&mut self, arm: &MatchArm, type_name: &str, subject: &str) {
+        let location = arm.src.as_ref().map(|s| self.source_to_error_location(s));
+        if self.warned_at("arm-never-matches", &location) {
+            return;
+        }
+        let shown = Self::short_type_name(type_name);
+        self.errors.add_warning(CompilerError::Constraint {
+            code: "arm-never-matches",
+            message: format!(
+                "the matched value is a `{}`, never a `{shown}`, so this arm never matches",
+                Self::short_type_name(subject)
+            ),
+            help: Some(
+                "match the subject's own type or variants; bind a variant's payload with `Enum.Variant (payload) =>`"
+                    .to_string(),
+            ),
+            warning: true,
+            location,
+        });
+    }
+
+    /// `t`'s members, with nested unions flattened.
+    fn flatten_union(t: &TypeExpr, members: &mut Vec<TypeExpr>) {
+        match t {
+            TypeExpr::Union(parts) => {
+                for part in parts {
+                    Self::flatten_union(part, members);
+                }
+            }
+            other => {
+                if !members.contains(other) {
+                    members.push(other.clone());
+                }
+            }
+        }
+    }
+
+    /// Exhaustiveness for a `match` on a union whose members are records,
+    /// enums or variants, as a named union of records is
+    /// (`Order type Draft | Paid | Shipped`). Such a union is structural: a
+    /// value of `Draft` is a member of `Order`. Every member needs an arm
+    /// that takes it, or a default arm. Unions with a member this can't
+    /// tell arms for (`Any`, a generic, an unresolved name) are left alone,
+    /// and so are unions of built-in types only.
+    fn check_union_exhaustiveness(
+        &mut self,
+        subject_type: &TypeExpr,
+        arms: &[&MatchArm],
+        location: Option<ErrorLocation>,
+    ) {
+        let Some(members) = self.checked_union_members(subject_type) else {
+            return;
+        };
+        let namespace = self.context.current_namespace.clone();
+        let mut covered = vec![false; members.len()];
+        // Variants each enum member's variant arms cover.
+        let mut variants_seen: Vec<AHashSet<String>> = vec![AHashSet::new(); members.len()];
+        for arm in arms {
+            if Self::is_default_arm(arm) {
+                return;
+            }
+            for (type_name, variant, value_literal) in Self::arm_atoms(arm) {
+                if let Some(literal) = value_literal {
+                    let Value::Val(val, _) = literal.as_ref() else {
+                        continue;
+                    };
+                    for (member, covered) in members.iter().zip(&mut covered) {
+                        *covered |= match member {
+                            TypeExpr::Literal(lit) => Self::literal_equals_val(lit, val),
+                            TypeExpr::Null => matches!(val, Val::Null),
+                            _ => false,
+                        };
+                    }
+                    continue;
+                }
+                let Some(type_name) = type_name else {
+                    continue;
+                };
+                if let Some(variant) = variant {
+                    let Some(arm_enum) = self.enum_fqn(type_name) else {
+                        continue;
+                    };
+                    for (i, member) in members.iter().enumerate() {
+                        let Some(name) = Self::type_expr_name(member) else {
+                            continue;
+                        };
+                        if let Some((enum_fqn, member_variant)) = self.variant_type_parts(name) {
+                            covered[i] |= enum_fqn == arm_enum && member_variant == *variant;
+                        } else if self.declared_type_fqn(name).as_deref() == Some(arm_enum.as_str())
+                        {
+                            variants_seen[i].insert(variant.clone());
+                        }
+                    }
+                    continue;
+                }
+                if Self::short_type_name(type_name) == "Any" {
+                    return;
+                }
+                let arm_type = self.parse_type_annotation_in(type_name, &namespace);
+                let mut arm_members = Vec::new();
+                Self::flatten_union(&arm_type, &mut arm_members);
+                for (member, covered) in members.iter().zip(&mut covered) {
+                    *covered |= arm_members
+                        .iter()
+                        .any(|arm_member| self.type_arm_member_takes(arm_member, member));
+                }
+            }
+        }
+        // An enum member is covered once its variant arms name every variant
+        // of a closed enum.
+        for (i, member) in members.iter().enumerate() {
+            if covered[i] || variants_seen[i].is_empty() {
+                continue;
+            }
+            if let Some(name) = Self::type_expr_name(member)
+                && let Some(td) = self.named_type_definition(name)
+                && td.is_enum
+                && !td.enum_is_open
+                && td.variants.iter().all(|v| variants_seen[i].contains(v))
+            {
+                covered[i] = true;
+            }
+        }
+        let missing: Vec<String> = members
+            .iter()
+            .zip(&covered)
+            .filter(|(_, covered)| !**covered)
+            .map(|(member, _)| match Self::type_expr_name(member) {
+                Some(name) => Self::short_type_name(name),
+                None => member.to_string(),
+            })
+            .collect();
+        if !missing.is_empty() {
+            let shown: Vec<String> = members
+                .iter()
+                .map(|member| match Self::type_expr_name(member) {
+                    Some(name) => Self::short_type_name(name),
+                    None => member.to_string(),
+                })
+                .collect();
+            self.errors.add(CompilerError::NonExhaustiveMatch {
+                enum_name: shown.join(" | "),
+                missing_variants: missing,
+                literal_values: true,
+                location,
+            });
+        }
+    }
+
+    /// The members of a union subject that `check_union_exhaustiveness`
+    /// checks: one with a record, enum or variant member and no member it
+    /// can't tell arms for (`Any`, a generic, an unresolved name).
+    fn checked_union_members(&self, subject_type: &TypeExpr) -> Option<Vec<TypeExpr>> {
+        if !matches!(subject_type, TypeExpr::Union(_)) {
+            return None;
+        }
+        let mut members = Vec::new();
+        Self::flatten_union(subject_type, &mut members);
+        let mut declared = false;
+        for member in &members {
+            match member {
+                TypeExpr::Int
+                | TypeExpr::Dec
+                | TypeExpr::Str
+                | TypeExpr::Bool
+                | TypeExpr::Bytes
+                | TypeExpr::Null
+                | TypeExpr::Literal(_)
+                | TypeExpr::Vec(_)
+                | TypeExpr::Map(_, _) => {}
+                _ => match Self::type_expr_name(member) {
+                    Some(name)
+                        if !matches!(member, TypeExpr::Optional(_))
+                            && (self.variant_type_parts(name).is_some()
+                                || self
+                                    .named_type_definition(name)
+                                    .is_some_and(|td| td.is_struct || td.is_enum)) =>
+                    {
+                        declared = true;
+                    }
+                    _ => return None,
+                },
+            }
+        }
+        declared.then_some(members)
+    }
+
+    /// Whether `subject_type` is a nullable union (`Order?`) whose members
+    /// and `null` `check_match_exhaustiveness_for` checks arms for.
+    fn checked_nullable_union(&self, subject_type: &TypeExpr) -> bool {
+        let TypeExpr::Optional(inner) = subject_type else {
+            return false;
+        };
+        if !matches!(inner.as_ref(), TypeExpr::Union(_)) {
+            return false;
+        }
+        let mut members = Vec::new();
+        Self::flatten_union(inner, &mut members);
+        if !members.contains(&TypeExpr::Null) {
+            members.push(TypeExpr::Null);
+        }
+        self.checked_union_members(&TypeExpr::Union(members))
+            .is_some()
+    }
+
+    /// Whether a type arm whose type is (or has the member) `arm_member`
+    /// takes every value of the union member `member`. The runtime matches
+    /// a type arm on the value's own type, so `Int` takes no `Dec`, and
+    /// `Map` no typed record.
+    fn type_arm_member_takes(&self, arm_member: &TypeExpr, member: &TypeExpr) -> bool {
+        match (arm_member, member) {
+            (TypeExpr::Any, _) => true,
+            (TypeExpr::Literal(a), TypeExpr::Literal(b)) => a == b,
+            (TypeExpr::Null, TypeExpr::Null) => true,
+            (TypeExpr::Int, TypeExpr::Int | TypeExpr::Literal(LiteralType::Int(_)))
+            | (TypeExpr::Dec, TypeExpr::Dec | TypeExpr::Literal(LiteralType::Dec(_)))
+            | (TypeExpr::Str, TypeExpr::Str | TypeExpr::Literal(LiteralType::Str(_)))
+            | (TypeExpr::Bool, TypeExpr::Bool | TypeExpr::Literal(LiteralType::Bool(_)))
+            | (TypeExpr::Bytes, TypeExpr::Bytes)
+            | (TypeExpr::Vec(_), TypeExpr::Vec(_))
+            | (TypeExpr::Map(_, _), TypeExpr::Map(_, _)) => true,
+            _ => match (
+                Self::type_expr_name(arm_member),
+                Self::type_expr_name(member),
+            ) {
+                (Some(arm_name), Some(name)) => self.type_names_match(arm_name, name),
+                _ => false,
+            },
+        }
+    }
+
+    /// Whether some arm of a first-match `match` takes every value its
+    /// subject can have, so the match never falls through to null: a
+    /// default or `Any` arm, a type arm naming the subject's type, `Result`
+    /// arms taking both an `Ok` and an `Err`, or arms covering every
+    /// variant or value of a closed enum or literal union (checked by
+    /// `check_match_exhaustiveness_for`, which the caller ran first).
+    fn match_takes_every_value(&self, subject_type: &TypeExpr, arms: &[&MatchArm]) -> bool {
+        let subject_name = Self::type_expr_name(subject_type);
+        let (mut takes_ok, mut takes_err) = (false, false);
+        for arm in arms {
+            if Self::is_default_arm(arm) {
+                return true;
+            }
+            for (type_name, variant, value_literal) in Self::arm_atoms(arm) {
+                if self.atom_names_result(type_name, variant) {
+                    match variant.as_deref() {
+                        Some("Ok") => takes_ok = true,
+                        Some(_) => takes_err = true,
+                        None => return true,
+                    }
+                    continue;
+                }
+                let Some(name) = type_name.as_deref() else {
+                    continue;
+                };
+                if variant.is_some() || value_literal.is_some() {
+                    continue;
+                }
+                if Self::short_type_name(name) == "Any"
+                    || (subject_name.is_some_and(|subject| self.type_names_match(name, subject))
+                        && !Self::type_admits_null(subject_type))
+                {
+                    return true;
+                }
+            }
+        }
+        if takes_ok && takes_err {
+            return true;
+        }
+        // A lone `Result.Ok` arm takes no `Err`, which falls through to null.
+        if takes_ok {
+            return false;
+        }
+        let literal_union = self.literal_union_subject(subject_type);
+        // A variant subject, or a union of records, enums or variants, whose
+        // check passed: every value has an arm, `null` included. The check
+        // of a nullable one (`Action.AddItem?`, `Order?`) requires an arm
+        // for `null` too.
+        if literal_union.is_none()
+            && !takes_ok
+            && (subject_name.is_some_and(|name| {
+                (!Self::type_admits_null(subject_type)
+                    || matches!(subject_type, TypeExpr::Optional(_)))
+                    && self.variant_type_parts(name).is_some()
+            }) || self.checked_union_members(subject_type).is_some()
+                || self.checked_nullable_union(subject_type))
+        {
+            return true;
+        }
+        if Self::type_admits_null(subject_type) && !matches!(subject_type, TypeExpr::Optional(_)) {
+            return false;
+        }
+        // A closed enum or literal union whose check passed.
+        if let Some(subject) = literal_union {
+            return !subject.is_open;
+        }
+        let declared = subject_name.and_then(|name| self.named_type_definition(name));
+        declared.is_some_and(|td| td.is_enum && !td.enum_is_open)
+            || declared.is_some_and(|td| td.is_enum)
+                && arms.iter().any(|arm| {
+                    Self::arm_atoms(arm).any(|(type_name, variant, _)| {
+                        variant.is_none()
+                            && type_name
+                                .as_deref()
+                                .zip(subject_name)
+                                .is_some_and(|(name, subject)| self.type_names_match(name, subject))
+                    })
+                })
+    }
+
+    /// Whether a value of `ty` may be null: `T?`, or a union with `Null`.
+    fn type_admits_null(ty: &TypeExpr) -> bool {
+        match ty {
+            TypeExpr::Optional(_) | TypeExpr::Null | TypeExpr::Literal(LiteralType::Null) => true,
+            TypeExpr::Union(members) => members.iter().any(Self::type_admits_null),
+            _ => false,
+        }
+    }
+
+    /// `unhandled-err` warning: a `Result.Ok` arm with no arm for an `Err`
+    /// (`Result.Err`, `Result`, `Any` or a default arm). The `Ok` arm makes
+    /// the match exhaustive by design, so an `Err` matches no arm and the
+    /// match returns null, swallowing the error.
+    fn warn_swallowed_err(&mut self, arms: &[&MatchArm], location: Option<ErrorLocation>) {
+        let mut takes_ok = false;
+        for arm in arms {
+            if Self::is_default_arm(arm) {
+                return;
+            }
+            for (type_name, variant, _) in Self::arm_atoms(arm) {
+                if type_name
+                    .as_deref()
+                    .is_some_and(|name| Self::short_type_name(name) == "Any")
+                {
+                    return;
+                }
+                if self.atom_names_result(type_name, variant) {
+                    match variant.as_deref() {
+                        Some("Ok") => takes_ok = true,
+                        // `Result =>` and `Result.Err =>` take an Err.
+                        _ => return,
+                    }
+                }
+            }
+        }
+        if !takes_ok || self.warned_at("unhandled-err", &location) {
+            return;
+        }
+        self.errors.add_warning(CompilerError::Constraint {
+            code: "unhandled-err",
+            message: "this `match` has a `Result.Ok` arm but no arm for an `Err`, so an `Err` \
+                      matches no arm and the match returns null"
+                .to_string(),
+            help: Some("add a `Result.Err` arm, or a `_` arm, to handle the error".to_string()),
+            warning: true,
+            location,
+        });
     }
 
     /// The pattern atoms of a match arm: the arm's own, then each alternative
@@ -2303,22 +3177,20 @@ impl TypeChecker {
             }
         };
         let arg_count = fn_call.args.len() + piped;
-        // Overloads of one arity dispatch on argument types at run time, so
+        // Every overload the argument count fits, variadic ones included,
+        // may run: dispatch picks one by argument type at run time, so
         // their declared return types only count when they agree.
-        let mut same_arity = arities
-            .iter()
-            .filter(|a| !a.variadic && a.params == arg_count);
-        let arity = match same_arity.next() {
-            Some(first) => {
-                if same_arity.any(|a| a.return_type != first.return_type) {
-                    return None;
-                }
-                first
+        let mut fitting = arities.iter().filter(|a| {
+            if a.variadic {
+                arg_count + 1 >= a.params
+            } else {
+                a.params == arg_count
             }
-            None => arities
-                .iter()
-                .find(|a| a.variadic && arg_count + 1 >= a.params)?,
-        };
+        });
+        let arity = fitting.next()?;
+        if fitting.any(|a| a.return_type != arity.return_type) {
+            return None;
+        }
         let return_type = arity.return_type.clone()?;
         let namespace = namespace.clone();
         Some(self.parse_type_annotation_in(&return_type, &namespace))
@@ -2387,9 +3259,8 @@ impl TypeChecker {
             name: if nullable {
                 format!("{}?", base_name)
             } else {
-                base_name.clone()
+                base_name
             },
-            base_name,
             members,
             is_open,
         })
@@ -2450,14 +3321,10 @@ impl TypeChecker {
         true
     }
 
-    /// The literal-union definition `name` refers to. A qualified name has
-    /// its own entry; a short-name entry merges every namespace's type of
-    /// that name, so it counts only when no enum or struct shares it.
+    /// The literal-union definition `name` refers to, resolved as
+    /// [`Self::named_type_definition`] resolves it.
     fn literal_union_def(&self, name: &str) -> Option<&TypeDefinition> {
-        self.context
-            .types
-            .get(name)
-            .or_else(|| self.context.types.get(&Self::short_type_name(name)))
+        self.named_type_definition(name)
             .filter(|td| td.is_literal_union && !td.is_enum && !td.is_struct)
     }
 
@@ -2541,8 +3408,10 @@ impl TypeChecker {
                         LiteralType::Bool(_) => "Bool",
                         LiteralType::Null => "Null",
                     };
-                    let named_cover = short == subject.base_name && *member != LiteralType::Null;
-                    if short == kind || named_cover {
+                    // A type arm naming the subject's union covers it
+                    // through `arm_members`: the name resolves here, so a
+                    // same-named union of another namespace covers nothing.
+                    if short == kind {
                         covered[i] = true;
                     }
                 }
@@ -2649,13 +3518,13 @@ impl TypeChecker {
         let alias_present = type_def.type_alias.is_some();
 
         if type_def.is_open && alias_present && !alias_is_literal_union {
-            self.errors.add(CompilerError::OpenLiteralUnionMismatch {
-                type_name: short.to_string(),
-                message: "the `open` modifier only applies to literal unions \
+            self.add_open_union_mismatch(
+                short,
+                "the `open` modifier only applies to literal unions \
                      (e.g. `\"a\" | \"b\"` or `1 | 2 | 3`); this alias is not a literal union"
                     .to_string(),
-                location: src.map(|s| self.source_to_error_location(s)),
-            });
+                src,
+            );
         }
 
         // `context.types` is keyed by short name and is global across
@@ -2695,11 +3564,7 @@ impl TypeChecker {
                     short
                 )
             };
-            self.errors.add(CompilerError::OpenLiteralUnionMismatch {
-                type_name: short.to_string(),
-                message: msg,
-                location: src.map(|s| self.source_to_error_location(s)),
-            });
+            self.add_open_union_mismatch(short, msg, src);
         }
 
         {
@@ -2794,6 +3659,25 @@ impl TypeChecker {
     /// practice (an entry isn't marked `is_literal_union` until at least
     /// one member has been recorded), but for robustness we collapse the
     /// empty case to `Never`.
+    /// `OpenLiteralUnionMismatch`, once per type and message: a declaration
+    /// is registered by the pre-pass, with its location, and again when the
+    /// namespace is checked, without one.
+    fn add_open_union_mismatch(&mut self, short: &str, message: String, src: Option<&Source>) {
+        let reported = self.errors.errors.iter().any(|e| {
+            matches!(e, CompilerError::OpenLiteralUnionMismatch { type_name, message: m, .. }
+                if type_name == short && *m == message)
+        });
+        if reported {
+            return;
+        }
+        let location = src.map(|s| self.source_to_error_location(s));
+        self.errors.add(CompilerError::OpenLiteralUnionMismatch {
+            type_name: short.to_string(),
+            message,
+            location,
+        });
+    }
+
     fn literal_members_to_type_expr(members: &[LiteralType]) -> TypeExpr {
         match members {
             [] => TypeExpr::Never,
@@ -2845,29 +3729,12 @@ impl TypeChecker {
     /// inside function/lambda/flow bodies. Unlike `register_top_level_value`,
     /// there's no paired `Var` here, so we use the type's own `name` and
     /// don't auto-import via `core: true` (locally scoped types are intended
-    /// to stay local).
-    fn register_nested_value(&mut self, ns_str: &str, value: &Value) {
+    /// to stay local). The name is the type's alone (see the compiler's
+    /// `local_names`), so the type is registered as a top-level one is.
+    fn register_nested_value(&mut self, ns_str: &str, value: &Value, src: Option<&Source>) {
         match value {
             Value::TypeDef(type_def) => {
                 let short = type_def.name.name().to_string();
-                let qualified = format!("{}/{}", ns_str, short);
-                self.registry_generation += 1;
-                self.known_types.insert(short.clone());
-
-                if !self.qualified_types.contains_key(&qualified) {
-                    if let Some(base) = &type_def.type_alias {
-                        self.alias_bases.insert(
-                            qualified.clone(),
-                            AliasBase {
-                                namespace: ns_str.to_string(),
-                                base: base.clone(),
-                                nested: true,
-                            },
-                        );
-                    }
-                    self.qualified_types
-                        .insert(qualified, TypeExpr::Named(short.clone()));
-                }
 
                 // Open literal-union *extensions* must live at top level.
                 // A literal-union TypeDef found inside a function body
@@ -2881,16 +3748,23 @@ impl TypeChecker {
                     && !Self::extract_literal_members(type_def.type_alias.as_ref().unwrap())
                         .is_empty()
                 {
-                    self.errors.add(CompilerError::OpenLiteralUnionMismatch {
-                        type_name: short.clone(),
-                        message: "open literal-union extensions must be at top level; \
-                                  declare or extend the union outside any function body"
-                            .to_string(),
-                        location: None,
+                    let location = src.map(|s| self.source_to_error_location(s));
+                    let duplicate = self.errors.errors.iter().any(|e| {
+                        matches!(e, CompilerError::OpenLiteralUnionMismatch { type_name, location: l, .. }
+                            if *type_name == short && *l == location)
                     });
+                    if !duplicate {
+                        self.errors.add(CompilerError::OpenLiteralUnionMismatch {
+                            type_name: short.clone(),
+                            message: "open literal-union extensions must be at top level; \
+                                      declare or extend the union outside any function body"
+                                .to_string(),
+                            location,
+                        });
+                    }
                 }
 
-                self.register_enum_metadata(&short, ns_str, type_def, None);
+                self.register_type_declaration(ns_str, &short, type_def, src);
 
                 if let Some(impls) = &type_def.implementations {
                     for ti in impls {
@@ -2944,6 +3818,17 @@ impl TypeChecker {
         }
     }
 
+    /// The literal an `eq` / `ne` operand writes, a Dec one included.
+    fn compared_literal(value: &Value) -> Option<LiteralType> {
+        match value {
+            Value::Val(Val::Dec(d), _) => Some(LiteralType::Dec(d.to_string())),
+            _ => match Self::literal_type_of_value(value) {
+                Some(TypeExpr::Literal(lit)) => Some(lit),
+                _ => None,
+            },
+        }
+    }
+
     /// Whether `value` is a Str, Int, Dec, or Bool literal, whose type is
     /// exact. `null` is left out: the runtime accepts it for parameters not
     /// marked `?`, and overloads rely on that to delegate with `null`
@@ -2953,6 +3838,157 @@ impl TypeChecker {
             value,
             Value::Val(Val::Str(_) | Val::Int(_) | Val::Dec(_) | Val::Bool(_), _)
         )
+    }
+
+    /// Whether a call argument is a literal whose type is exact: a scalar
+    /// literal, or a Vec or Map literal. The entries of a composite literal
+    /// that aren't literals infer as `Any`, which every type takes, so only
+    /// what the literal itself writes can rule out a parameter.
+    fn is_literal_argument(value: &Value) -> bool {
+        Self::is_scalar_literal(value) || matches!(value, Value::Val(Val::Vec(_) | Val::Map(_), _))
+    }
+
+    /// Whether an argument's type is certain even inside a body, where
+    /// inference has gaps (see `in_fn_body`): a literal's, a parameter's
+    /// declared scalar type, or a value of a declared record, enum or
+    /// variant type. Such a value is built by its constructor or checked at
+    /// a parameter that declares its type, and the runtime checks it by
+    /// name. A type read as a value (its constructor) and a matched value
+    /// read through its variant's payload are not definite.
+    fn is_definite_argument(&self, value: Option<&Value>, actual: &TypeExpr) -> bool {
+        if value.is_some_and(Self::is_literal_argument) {
+            return true;
+        }
+        if value.is_some_and(|value| self.reads_type(value)) {
+            return false;
+        }
+        if let Some(Value::Ref(Ref::Var(var_ref))) = value
+            && var_ref.var.deep_path.is_none()
+            && self
+                .read_through_names
+                .iter()
+                .any(|name| name == var_ref.var.sym.name())
+        {
+            return false;
+        }
+        // A parameter declared with a scalar type holds that type: the
+        // call checked it.
+        if let Some(Value::Ref(Ref::Var(var_ref))) = value
+            && var_ref.var.deep_path.is_none()
+            && let Some(declared) = self.context.get_parameter_type(var_ref.var.sym.name())
+            && matches!(
+                declared,
+                TypeExpr::Str | TypeExpr::Int | TypeExpr::Dec | TypeExpr::Bool | TypeExpr::Bytes
+            )
+        {
+            return true;
+        }
+        self.is_nominal_type(actual)
+    }
+
+    /// Whether `actual` is a declared record, enum or variant type, or one
+    /// of constructors only, whose values carry its tag: the runtime checks
+    /// them by name.
+    fn is_nominal_type(&self, actual: &TypeExpr) -> bool {
+        let name = match actual {
+            TypeExpr::Named(name) => name,
+            TypeExpr::Record {
+                type_name: Some(name),
+                nominal: true,
+                ..
+            } => name,
+            _ => return false,
+        };
+        if Self::names_result(actual) {
+            return false;
+        }
+        self.variant_type_parts(name).is_some()
+            || self
+                .named_type_definition(name)
+                .is_some_and(|td| td.is_struct || td.is_enum)
+            // A type of constructors only (`Ship type fn (t: Str): Ship`)
+            // tags what its constructors build.
+            || self.declared_type_fqn(name).is_some_and(|fqn| {
+                self.custom_constructors.contains(&fqn)
+                    && matches!(self.qualified_types.get(&fqn), Some(TypeExpr::Named(own)) if *own == fqn)
+            })
+    }
+
+    /// Whether a value of `actual`, an enum, may be a variant `expected`
+    /// names: `Action` where `Action.AddItem` is taken.
+    fn enum_may_be_variant(&self, actual: &TypeExpr, expected: &TypeExpr) -> bool {
+        let name = match actual {
+            TypeExpr::Named(name) => name,
+            TypeExpr::Record {
+                type_name: Some(name),
+                ..
+            } => name,
+            _ => return false,
+        };
+        if !self
+            .named_type_definition(name)
+            .is_some_and(|td| td.is_enum)
+        {
+            return false;
+        }
+        let Some(enum_fqn) = self.declared_type_fqn(name) else {
+            return false;
+        };
+        fn names_variant_of(checker: &TypeChecker, t: &TypeExpr, enum_fqn: &str) -> bool {
+            match t {
+                TypeExpr::Named(name) => checker
+                    .variant_type_parts(name)
+                    .is_some_and(|(owner, _)| owner == enum_fqn),
+                TypeExpr::Optional(inner) | TypeExpr::Constrained(inner, _) => {
+                    names_variant_of(checker, inner, enum_fqn)
+                }
+                TypeExpr::Union(members) => members
+                    .iter()
+                    .any(|m| names_variant_of(checker, m, enum_fqn)),
+                _ => false,
+            }
+        }
+        names_variant_of(self, expected, &enum_fqn)
+    }
+
+    /// The type a parameter's name holds in the body: a rest parameter
+    /// (`...nums: Int`) holds a Vec of what it declares.
+    fn bound_parameter_type(
+        args: &crate::lang::ast::FnArgs,
+        arg: &crate::lang::ast::FnArg,
+        declared: TypeExpr,
+    ) -> TypeExpr {
+        if args.variadic && args.args.last().is_some_and(|last| std::ptr::eq(last, arg)) {
+            TypeExpr::Vec(Box::new(declared))
+        } else {
+            declared
+        }
+    }
+
+    /// Whether `value` reads a type itself, which as a value is its
+    /// constructor: `Mount` bound to `::hot::box/BoxMount`, passed where a
+    /// function is taken. It infers as the type it constructs.
+    fn reads_type(&self, value: &Value) -> bool {
+        let namespace = self.context.current_namespace.as_str();
+        let qualified = match value {
+            Value::Ref(Ref::Var(var_ref)) if var_ref.var.deep_path.is_none() => {
+                let name = var_ref.var.sym.name();
+                if self.context.is_shadowing_local(name) {
+                    return false;
+                }
+                self.qualified_type_name(name, namespace)
+            }
+            Value::Ref(Ref::Ns(ns_ref)) => {
+                let Some(name) =
+                    Self::qualified_ns_ref_name(ns_ref, self.context.current_aliases_ref())
+                else {
+                    return false;
+                };
+                self.qualified_type_name(&name, namespace)
+            }
+            _ => return false,
+        };
+        self.qualified_types.contains_key(&qualified) || self.type_imports.contains_key(&qualified)
     }
 
     /// Convert the parser's `ast::TypeExpr` to the type-checker's `TypeExpr`.
@@ -2987,6 +4023,13 @@ impl TypeChecker {
                     Box::new(Self::ast_type_to_type_expr(k)),
                     Box::new(Self::ast_type_to_type_expr(v)),
                 ),
+                // `Fn<A, B, R>`, as `parse_type_annotation` reads it.
+                (name, [params @ .., ret]) if Self::short_type_name(name) == "Fn" => {
+                    TypeExpr::Function(
+                        params.iter().map(Self::ast_type_to_type_expr).collect(),
+                        Box::new(Self::ast_type_to_type_expr(ret)),
+                    )
+                }
                 _ => TypeExpr::Generic(
                     name.clone(),
                     params.iter().map(Self::ast_type_to_type_expr).collect(),
@@ -3043,6 +4086,16 @@ impl TypeChecker {
                     Box::new(self.ast_type_to_type_expr_in_namespace(k, ns_str)),
                     Box::new(self.ast_type_to_type_expr_in_namespace(v, ns_str)),
                 ),
+                // `Fn<A, B, R>`, as `parse_type_annotation` reads it.
+                (name, [params @ .., ret]) if Self::short_type_name(name) == "Fn" => {
+                    TypeExpr::Function(
+                        params
+                            .iter()
+                            .map(|param| self.ast_type_to_type_expr_in_namespace(param, ns_str))
+                            .collect(),
+                        Box::new(self.ast_type_to_type_expr_in_namespace(ret, ns_str)),
+                    )
+                }
                 _ => TypeExpr::Generic(
                     name.clone(),
                     params
@@ -3074,15 +4127,16 @@ impl TypeChecker {
     /// Resolve a (possibly bare) type name to its fully-qualified form,
     /// preserving any `Enum.Variant` suffix. Resolution order:
     ///
-    ///   1. **Already qualified** — names containing `/` are returned as-is.
+    ///   1. **Already qualified** — names containing `/` are returned with
+    ///      a namespace alias of `ns` resolved.
     ///   2. **Dotted variant** — `Enum.Variant` resolves `Enum` recursively
     ///      and re-attaches `.Variant`, so the registry can key
     ///      `Source -> ::myapp/Shape.Tri` consistently.
-    ///   3. **Core types** — short names registered in `core_types` resolve
+    ///   3. **Current namespace** — `format!("{}/{}", ns, name)` if the
+    ///      type was declared in `ns`, or a var import there names it (then
+    ///      the type it imports).
+    ///   4. **Core types** — short names registered in `core_types` resolve
     ///      to the namespace where the `core: true` declaration lives.
-    ///   4. **Current namespace** — `format!("{}/{}", ns, name)` if the
-    ///      result appears in `qualified_types` (i.e. the type was declared
-    ///      in the namespace currently being checked).
     ///   5. **Built-in primitives** — `Str`, `Int`, etc. resolve to
     ///      `::hot::type/Foo`, matching the canonical names used in
     ///      `add_builtin_types`.
@@ -3099,21 +4153,36 @@ impl TypeChecker {
         if name.is_empty() {
             return name.to_string();
         }
-        if name.contains('/') {
-            return name.to_string();
+        if let Some((prefix, short)) = name.rsplit_once('/') {
+            // `::alias/Shape.Tri` names `::target/Shape.Tri`.
+            let prefix = self
+                .namespace_aliases
+                .get(ns)
+                .and_then(|aliases| aliases.get(prefix))
+                .or_else(|| {
+                    (ns == self.context.current_namespace)
+                        .then(|| self.context.resolve_alias(prefix))
+                        .flatten()
+                })
+                .map_or(prefix, String::as_str);
+            return format!("{prefix}/{short}");
         }
         if let Some((enum_part, variant)) = name.split_once('.') {
             let enum_fqn = self.resolve_to_fqn(enum_part, ns);
             return format!("{}.{}", enum_fqn, variant);
         }
-        if let Some(fqn) = self.core_types.get(name) {
-            return fqn.clone();
-        }
+        // The namespace's own type or var import, then a core type, as the
+        // VM resolves a bare name.
         if !ns.is_empty() {
             let candidate = format!("{}/{}", ns, name);
-            if self.qualified_types.contains_key(&candidate) {
-                return candidate;
+            if self.qualified_types.contains_key(&candidate)
+                || self.import_targets.contains_key(&candidate)
+            {
+                return self.qualified_type_name(name, ns);
             }
+        }
+        if let Some(fqn) = self.core_types.get(name) {
+            return fqn.clone();
         }
         if Self::is_primitive_type_name(name) {
             return format!("::hot::type/{}", name);
@@ -3161,6 +4230,10 @@ impl TypeChecker {
 
         let new_loc = src.map(|src| self.source_to_error_location(src));
 
+        if let Some((enum_fqn, _)) = key.1.split_once('.') {
+            self.arrows_into_enums
+                .insert((key.0.clone(), enum_fqn.to_string()));
+        }
         if !self.impl_registry.insert(key.clone()) {
             // Duplicate: arrow with this (source, target) short-name pair
             // was already registered. Build candidate strings citing both
@@ -3238,25 +4311,16 @@ impl TypeChecker {
         // short name).
         // The qualified entry is the target's own declaration; the short-name
         // entry merges every namespace's enum of that name, so one module's
-        // open `Media` would let arrows extend another's closed one.
-        if let Some((enum_fqn, variant_name)) = key.1.split_once('.')
-            && let Some(td) = self.context.types.get(enum_fqn)
-            && td.is_enum
-            && !td.enum_is_open
-            && !td.variants.contains(variant_name)
-        {
-            self.errors.add(CompilerError::UnresolvedType {
-                type_name: format!("{}.{}", Self::short_type_name(enum_fqn), variant_name),
-                namespace: ns_str.to_string(),
-                message: format!(
-                    "`{}` is a closed enum, so an arrow can't add `{}`: declare the variant in \
-                     it, or declare it `enum open`",
-                    Self::short_type_name(enum_fqn),
-                    variant_name
-                ),
-                location: new_loc,
-            });
-            return;
+        // open `Media` would let arrows extend another's closed one. A closed
+        // enum takes no variant from an arrow; that is checked once every
+        // namespace is registered, as the enum's may come after this one.
+        if let Some((enum_fqn, variant_name)) = key.1.split_once('.') {
+            self.variant_arrows.push((key.clone(), ns_str.to_string()));
+            if self.context.types.get(enum_fqn).is_some_and(|td| {
+                td.is_enum && !td.enum_is_open && !td.variants.contains(variant_name)
+            }) {
+                return;
+            }
         }
         if let Some((enum_fqn, variant_name)) = key.1.split_once('.')
             && let Some(td) = self.context.types.get_mut(enum_fqn)
@@ -3447,42 +4511,22 @@ impl TypeChecker {
         // (or any enum that already declares `Bar` as a variant), accept
         // the call. The runtime stores variants and enums in the same
         // tagged-map shape so no actual conversion is needed.
-        // The enum lookup goes through `context.types` which is keyed by
-        // short name, so we shorten just for that probe.
         if let Some((src_enum_fqn, src_variant)) = src_fqn.split_once('.')
             && src_enum_fqn == target_fqn
-            && let Some(td) = self.context.types.get(&Self::short_type_name(src_enum_fqn))
+            && let Some(td) = self.named_type_definition(src_enum_fqn)
             && (td.enum_is_open || td.variants.contains(src_variant))
         {
             return true;
         }
-        // Payload-to-enum: if `expected` is an enum and `src` is the
-        // declared payload type of one of its variants, accept the call.
-        // The runtime applies the variant's wrap function at the
-        // `CallUserFunction` opcode boundary (see `coerce_call_args` in
-        // `vm.rs`) so the callee receives
-        // the properly tagged enum value. Test coverage:
+        // Payload-to-enum: if `expected` is an enum and an arrow runs from
+        // `src` into one of its variants (`Triangle -> Geom.Tri`), accept
+        // the call: the runtime applies that arrow at the call boundary
+        // (see `coerce_call_args` in `vm.rs`). Test coverage:
         // `hot/test/docs/coercion-implicit.hot::test-runtime-coerces-to-variant`.
-        //
-        // Payloads in `variant_payloads` are stored as the user wrote them
-        // (often bare); resolve each through the enum's *own* declaring
-        // namespace so a type defined in the same module as the enum
-        // matches even when `coercion_available` is called from a
-        // different namespace.
-        let target_enum_short = Self::short_type_name(&target_fqn);
-        if let Some(td) = self.context.types.get(&target_enum_short)
-            && td.is_enum
-        {
-            let enum_ns = td.declaring_namespace.as_str();
-            if td
-                .variant_payloads
-                .values()
-                .any(|payload| self.resolve_to_fqn(payload, enum_ns) == src_fqn)
-            {
-                return true;
-            }
-        }
-        false
+        // A value of a variant's declared payload type with no such arrow
+        // is not wrapped: no arm of the callee's `match` would take it.
+        self.arrows_into_enums
+            .contains(&(src_fqn, target_fqn.to_string()))
     }
 
     /// Whether an arrow runs from `source` to `target`. A variant takes its
@@ -3551,6 +4595,7 @@ impl TypeChecker {
         // registering so later entries don't clobber earlier ones.
         let mut sigs_by_name: ahash::AHashMap<String, Vec<FunctionSignature>> =
             ahash::AHashMap::new();
+        let mut lazy_masks = LazyMasks::new();
 
         for (var, value) in &namespace.scope.vars {
             let var_name = var.sym.name().to_string();
@@ -3563,21 +4608,34 @@ impl TypeChecker {
                 continue;
             }
 
+            self.check_mixed_lazy_overloads(var, &all_fn_defs, &mut lazy_masks);
             let entry = sigs_by_name.entry(qualified_name).or_default();
             for fn_def in all_fn_defs {
                 let mut parameter_types = Vec::new();
                 for arg in &fn_def.args.args {
                     if let Some(type_annotation) = &arg.type_annotation {
-                        parameter_types.push(self.parse_type_annotation(type_annotation, None));
+                        parameter_types.push(self.parse_type_annotation(
+                            type_annotation,
+                            arg.var.src.as_ref().or(var.src.as_ref()),
+                        ));
                     } else {
                         parameter_types.push(TypeExpr::Any);
                     }
                 }
 
+                // hot-std's declarations name what a call gives when it
+                // returns, and some never do: `fail` declares `Failure`.
+                let nominal_return = fn_def
+                    .return_type
+                    .as_deref()
+                    .filter(|_| !crate::lang::runtime::native_core::is_hot_std_namespace(ns_path))
+                    .map(|annotation| self.parse_type_annotation_in(annotation, ns_path))
+                    .filter(|declared| self.is_nominal_type(declared));
                 entry.push(FunctionSignature {
                     return_type: TypeExpr::Any,
                     parameter_types,
                     variadic: fn_def.args.variadic,
+                    nominal_return,
                 });
             }
         }
@@ -3588,26 +4646,120 @@ impl TypeChecker {
         }
     }
 
+    /// `mixed-lazy-overloads`: overloads taking the same number of
+    /// arguments that defer different parameters. The call site evaluates
+    /// its arguments for the overload it binds, and the VM only switches to
+    /// a sibling deferring the same parameters, so the other overload never
+    /// runs for that call, whatever the argument types.
+    fn check_mixed_lazy_overloads<'a>(
+        &mut self,
+        var: &'a Var,
+        fn_defs: &[&crate::lang::ast::FnDef],
+        lazy_masks: &mut LazyMasks<'a>,
+    ) {
+        let name = var.sym.name();
+        for fn_def in fn_defs {
+            let mask: Vec<bool> = fn_def.args.args.iter().map(|a| a.lazy).collect();
+            let key = (name, mask.len(), fn_def.args.variadic);
+            let seen = lazy_masks.entry(key).or_default();
+            let differs = seen.first().is_some_and(|first| *first != mask);
+            if !seen.contains(&mask) {
+                seen.push(mask);
+            }
+            if !differs {
+                continue;
+            }
+            let location = fn_def
+                .args
+                .args
+                .first()
+                .and_then(|a| a.var.src.as_ref())
+                .or(var.src.as_ref())
+                .map(|s| self.source_to_error_location(s));
+            if self.warned_at("mixed-lazy-overloads", &location) {
+                continue;
+            }
+            let count = fn_def.args.args.len();
+            self.errors.add_warning(CompilerError::Constraint {
+                code: "mixed-lazy-overloads",
+                message: format!(
+                    "overloads of `{name}` taking {count} argument{} differ in which parameters \
+                     are `lazy`, so a call can't switch between them by argument type",
+                    if count == 1 { "" } else { "s" }
+                ),
+                help: Some(
+                    "mark the same parameters `lazy` in every overload of one arity, or give \
+                     the overloads different names"
+                        .to_string(),
+                ),
+                warning: true,
+                location,
+            });
+        }
+    }
+
     fn check_namespace(&mut self, namespace: &Namespace) -> CompilerResult<()> {
         let ns_path = self.enter_namespace(namespace);
         self.register_function_signatures(namespace, &ns_path);
 
-        // Infer types for all variables
+        // Where each name is first bound. Only values count: a function or
+        // a type is bound before any top-level expression runs.
+        let mut first_bound: AHashMap<String, usize> = AHashMap::new();
+        // Repeated declarations of one function are one `MultipleValues`.
+        let is_definition = |value: &Value| {
+            let defines = |v: &Value| {
+                matches!(
+                    v,
+                    Value::Fn(_) | Value::TypeDef(_) | Value::TypeImplementation(_)
+                )
+            };
+            match value {
+                Value::MultipleValues(values) => values.iter().any(defines),
+                other => defines(other),
+            }
+        };
+        for (index, (var, value)) in namespace.scope.vars.iter().enumerate() {
+            if !is_definition(value) && var.deep_set.is_none() && var.deep_path.is_none() {
+                first_bound
+                    .entry(var.sym.name().to_string())
+                    .or_insert(index);
+            }
+        }
+        // A name bound as a function or a type anywhere isn't a forward
+        // reference to a value.
         for (var, value) in &namespace.scope.vars {
+            if is_definition(value) {
+                first_bound.remove(var.sym.name());
+            }
+        }
+        self.top_level_position = Some((0, first_bound));
+
+        // Infer types for all variables
+        for (index, (var, value)) in namespace.scope.vars.iter().enumerate() {
+            if let Some((position, _)) = self.top_level_position.as_mut() {
+                *position = index;
+            }
             let var_name = var.sym.name().to_string();
 
             // Track the qualified name of the definition whose body we're about
             // to walk so the deprecation check can suppress self-references.
             self.current_def = Some(format!("{}/{}", ns_path, var_name));
             self.current_def_src = var.src.clone();
+            // Names bound inside the value (`r { inc (s) {...} inc("a") }`)
+            // are locals of it, and shadow functions as the compiler does.
+            self.context.push_scope();
             let inferred_type = self.infer_value_type(value);
+            self.context.pop_scope_keeping_values();
             let inferred_type = if let Some(annotation) = &var.type_annotation {
                 let constraint = self.parse_type_annotation(annotation, var.src.as_ref());
+                // A user function call infers as `Any`: check the type its
+                // callee declares it returns.
+                let returned = self.untyped_binding_type(value, inferred_type.clone());
                 self.warn_annotation_mismatch(
                     &var_name,
                     annotation,
                     &constraint,
-                    &inferred_type,
+                    &returned,
                     var.src.as_ref(),
                 );
                 self.check_variant_result(
@@ -3629,10 +4781,72 @@ impl TypeChecker {
             // still walked above so errors inside it are reported.
             if var.deep_set.is_none() && var.deep_path.is_none() {
                 self.context.add_variable(var_name, inferred_type);
+            } else if let Some(path) = var.deep_set.as_ref().or(var.deep_path.as_ref())
+                && let Some(root) = self.context.get_variable_type(&var_name).cloned()
+            {
+                // `cfg.port 8080` binds `cfg` again, with the path set.
+                let updated = Self::deep_set_type(&root, path, inferred_type);
+                self.context.add_variable(var_name, updated);
             }
         }
+        self.top_level_position = None;
 
         Ok(())
+    }
+
+    /// The type of a value after a deep-path assignment sets `path` in it
+    /// to a value of type `value`: `{port: Str}` with `.port` set to an Int
+    /// is `{port: Int}`. A path into a value whose shape isn't known leaves
+    /// its type as it was.
+    fn deep_set_type(
+        base: &TypeExpr,
+        path: &crate::lang::ast::DeepPath,
+        value: TypeExpr,
+    ) -> TypeExpr {
+        use crate::lang::ast::DeepPath;
+        let (key, rest) = match path {
+            DeepPath::Key(key) => (Some(key), None),
+            DeepPath::Chain(head, tail) => match &**head {
+                DeepPath::Key(key) => (Some(key), Some(&**tail)),
+                _ => (None, Some(&**tail)),
+            },
+            _ => (None, None),
+        };
+        match base {
+            TypeExpr::Record {
+                fields,
+                open,
+                type_name,
+                nominal,
+            } if key.is_some() => {
+                let key = key.expect("checked above");
+                let mut fields = fields.clone();
+                let field_value = match rest {
+                    None => value,
+                    Some(rest) => {
+                        let inner = fields.get(key).cloned().unwrap_or(TypeExpr::Record {
+                            fields: AHashMap::new(),
+                            open: false,
+                            type_name: None,
+                            nominal: false,
+                        });
+                        Self::deep_set_type(&inner, rest, value)
+                    }
+                };
+                fields.insert(key.clone(), field_value);
+                TypeExpr::Record {
+                    fields,
+                    open: *open,
+                    type_name: type_name.clone(),
+                    nominal: *nominal,
+                }
+            }
+            // An index or an append into a Vec adds an element type.
+            TypeExpr::Vec(element) if key.is_none() && rest.is_none() => {
+                TypeExpr::Vec(Box::new(Self::union_of([(**element).clone(), value])))
+            }
+            _ => base.clone(),
+        }
     }
 
     /// Infer the type of a Value
@@ -3641,7 +4855,10 @@ impl TypeChecker {
             Value::Val(val, type_info) => {
                 self.check_literal_expressions(val);
                 if let Some(ann) = type_info {
-                    if ann == "Map" && matches!(val, Val::Map(_)) {
+                    // A literal's own tag says less than its entries do.
+                    if (ann == "Map" && matches!(val, Val::Map(_)))
+                        || (ann == "Vec" && matches!(val, Val::Vec(_)))
+                    {
                         return self.infer_val_type(val);
                     }
                     self.parse_type_annotation(ann, None)
@@ -3653,7 +4870,15 @@ impl TypeChecker {
             Value::Ref(hot_ref) => match hot_ref {
                 Ref::Var(var_ref) => {
                     self.check_variant_reference(value);
+                    if matches!(
+                        var_ref.var.deep_path,
+                        Some(crate::lang::ast::DeepPath::Key(_))
+                    ) && let Some(variant) = self.variant_value_type(value)
+                    {
+                        return variant;
+                    }
                     let var_name = &var_ref.var.sym.name();
+                    self.check_top_level_order(var_name, var_ref);
                     let base = self
                         .context
                         .get_variable_type(var_name)
@@ -3694,11 +4919,34 @@ impl TypeChecker {
                 }
                 Ref::Ns(ns_ref) => {
                     self.check_variant_reference(value);
+                    if let Some(variant) = self.variant_value_type(value) {
+                        return variant;
+                    }
                     // Resolve `::alias/name` against the current namespace
                     // alias map, then look up the qualified variable type
                     // populated during `collect_qualified_variables`.
-                    self.lookup_qualified_ns_ref(ns_ref, self.context.current_aliases_ref())
-                        .unwrap_or(TypeExpr::Any)
+                    let base = self
+                        .lookup_qualified_ns_ref(ns_ref, self.context.current_aliases_ref())
+                        .unwrap_or(TypeExpr::Any);
+                    let Some(qualified) =
+                        Self::qualified_ns_ref_name(ns_ref, self.context.current_aliases_ref())
+                    else {
+                        return base;
+                    };
+                    let Some((namespace, member)) = qualified.rsplit_once('/') else {
+                        return base;
+                    };
+                    match member.split_once('.') {
+                        // `::ns/cfg.port`: a path read off a namespace's var.
+                        Some((root, path)) if !root.is_empty() => self
+                            .ns_ref_path_type(
+                                &format!("{namespace}/{root}"),
+                                path,
+                                ns_ref.src.as_ref(),
+                            )
+                            .unwrap_or(base),
+                        _ => base,
+                    }
                 }
             },
 
@@ -3767,13 +5015,32 @@ impl TypeChecker {
                     };
                     parameter_types.push(param_type.clone());
                     let name = arg.var.sym.name().to_string();
+                    let param_type = Self::bound_parameter_type(&lambda.args, arg, param_type);
                     self.context.add_parameter(name, param_type);
                 }
 
                 self.in_fn_body += 1;
                 let saved_pipe = self.in_pipe_flow;
                 self.in_pipe_flow = false;
-                let _body_type = self.infer_value_type(&lambda.body);
+                let body_type = self.infer_value_type(&lambda.body);
+                // A declared return type gets the same definite-mismatch
+                // warning a named function's does.
+                if let Some(ret_ann) = &lambda.return_type {
+                    let constraint = self.parse_type_annotation_quiet(ret_ann);
+                    let src = lambda
+                        .args
+                        .args
+                        .first()
+                        .and_then(|a| a.var.src.clone())
+                        .or_else(|| self.current_def_src.clone());
+                    self.warn_annotation_mismatch(
+                        "anonymous function",
+                        ret_ann,
+                        &constraint,
+                        &body_type,
+                        src.as_ref(),
+                    );
+                }
                 self.in_pipe_flow = saved_pipe;
                 self.in_fn_body -= 1;
 
@@ -3785,10 +5052,19 @@ impl TypeChecker {
             Value::Cond(_label, predicate, body) => {
                 // A cond branch: walk both predicate and body for side-effect checks.
                 let _ = self.infer_value_type(predicate);
-                self.infer_flow_type(body)
+                // A branch's body is a scope of its own at run time.
+                self.context.push_scope();
+                let body_type = self.infer_flow_type(body);
+                self.context.pop_scope();
+                body_type
             }
 
-            Value::CondDefault(body) => self.infer_flow_type(body),
+            Value::CondDefault(body) => {
+                self.context.push_scope();
+                let body_type = self.infer_flow_type(body);
+                self.context.pop_scope();
+                body_type
+            }
 
             Value::Match(match_expr) => {
                 let mut subject_type = self.infer_value_type(&match_expr.value);
@@ -3818,13 +5094,14 @@ impl TypeChecker {
                     &arm_refs,
                     !match_expr.match_all,
                 );
-                let mut arm_types: Vec<TypeExpr> = arm_refs
+                let arm_types: Vec<TypeExpr> = arm_refs
                     .iter()
                     .zip(held)
                     .map(|(arm, held)| {
                         self.infer_match_arm_body(arm, subject_name.as_deref(), held)
                     })
                     .collect();
+                let errors_before = self.errors.errors.len();
                 if !match_expr.match_all {
                     let location = match_expr
                         .src
@@ -3832,6 +5109,8 @@ impl TypeChecker {
                         .map(|s| self.source_to_error_location(s));
                     self.check_match_exhaustiveness_for(&subject_type, &arm_refs, location);
                 }
+                let exhaustive = self.errors.errors.len() == errors_before
+                    && self.match_takes_every_value(&subject_type, &arm_refs);
                 if match_expr.match_all {
                     self.flow_result_type(
                         match_expr.result_modifier.as_ref(),
@@ -3846,15 +5125,18 @@ impl TypeChecker {
                         false,
                         false,
                     )
-                } else if arm_types
-                    .iter()
-                    .any(|arm_type| !self.plain_variants_in(arm_type).is_empty())
-                {
-                    // The last arm doesn't stand for the others here: an
-                    // earlier one yields a variant a declaration can rule out.
-                    TypeExpr::Union(arm_types)
                 } else {
-                    arm_types.pop().unwrap_or(TypeExpr::Any)
+                    // The match yields any arm's value, and null when no arm
+                    // matches.
+                    let mut arm_types = arm_types;
+                    if !exhaustive {
+                        arm_types.push(TypeExpr::Null);
+                    }
+                    if arm_types.iter().any(|t| matches!(t, TypeExpr::Any)) {
+                        TypeExpr::Any
+                    } else {
+                        Self::union_with_null(arm_types)
+                    }
                 }
             }
 
@@ -3872,14 +5154,25 @@ impl TypeChecker {
                     && var_ref.var.deep_path.is_none()
                     && var_ref.var.deep_set.is_none()
                 {
+                    if matches!(values[1], Value::Fn(_)) {
+                        // The function's body can call it by name.
+                        self.context
+                            .add_variable(var_ref.var.sym.name().to_string(), TypeExpr::Any);
+                        self.nested_fn_name = Some((
+                            var_ref.var.sym.name().to_string(),
+                            var_ref.src.clone().or_else(|| var_ref.var.src.clone()),
+                        ));
+                    }
                     let inferred = self.infer_value_type(&values[1]);
+                    self.nested_fn_name = None;
                     let assigned = if let Some(ann) = var_ref.var.type_annotation.as_ref() {
                         let constraint = self.parse_type_annotation(ann, None);
+                        let returned = self.untyped_binding_type(&values[1], inferred.clone());
                         self.warn_annotation_mismatch(
                             var_ref.var.sym.name(),
                             ann,
                             &constraint,
-                            &inferred,
+                            &returned,
                             var_ref.src.as_ref().or(var_ref.var.src.as_ref()),
                         );
                         self.check_variant_result(
@@ -3893,12 +5186,23 @@ impl TypeChecker {
                         self.untyped_binding_type(&values[1], inferred)
                     };
                     let name = var_ref.var.sym.name().to_string();
-                    self.context.add_variable(name, assigned.clone());
+                    self.bind_local(name, &values[1], assigned.clone());
                     assigned
                 } else {
                     let mut last_type = TypeExpr::Any;
                     for v in values {
                         last_type = self.infer_value_type(v);
+                    }
+                    // Arities declared one by one make a plain `Fn`.
+                    let arities: usize = values
+                        .iter()
+                        .map(|v| match v {
+                            Value::Fn(defs) => defs.len(),
+                            _ => 0,
+                        })
+                        .sum();
+                    if arities > 1 {
+                        return self.parse_type_annotation_quiet("Fn");
                     }
                     last_type
                 }
@@ -3916,9 +5220,113 @@ impl TypeChecker {
                 }
                 TypeExpr::Map(Box::new(TypeExpr::Any), Box::new(TypeExpr::Any))
             }
+            // `do expr` and a raw value are the expression's value.
+            Value::Do(inner) | Value::Raw(inner) => match self.infer_value_type(inner) {
+                TypeExpr::Lazy(inner_type) => *inner_type,
+                other => other,
+            },
+            // `...expr` in a Vec literal: the expression is checked, and
+            // what it spreads is not one value.
+            Value::Spread(inner) => {
+                let _ = self.infer_value_type(inner);
+                TypeExpr::Any
+            }
             // Other value types default to Any for now
             _ => TypeExpr::Any,
         }
+    }
+
+    /// `use-before-definition`: a top-level expression reading a value
+    /// its namespace binds only later (`y add(x, 1)` then `x 5`). Top-level
+    /// bindings run in order, so the read fails at run time. Function
+    /// bodies run later, when every binding is made.
+    fn check_top_level_order(&mut self, name: &str, var_ref: &crate::lang::ast::VarRef) {
+        if self.in_fn_body > 0 {
+            return;
+        }
+        let Some((position, first_bound)) = &self.top_level_position else {
+            return;
+        };
+        let Some(&bound_at) = first_bound.get(name) else {
+            return;
+        };
+        if bound_at < *position
+            || self.context.get_variable_type(name).is_some()
+            || self.core_variables.contains_key(name)
+        {
+            return;
+        }
+        let location = var_ref
+            .src
+            .as_ref()
+            .or(var_ref.var.src.as_ref())
+            .map(|s| self.source_to_error_location(s));
+        if self.errors.errors.iter().any(|e| {
+            matches!(e, CompilerError::Constraint { code: "use-before-definition", location: l, .. } if *l == location)
+        }) {
+            return;
+        }
+        self.errors.errors.push(CompilerError::Constraint {
+            code: "use-before-definition",
+            message: format!(
+                "`{name}` is read here, before the binding that makes it runs: top-level \
+                 bindings run in order"
+            ),
+            help: Some(format!(
+                "bind `{name}` before this line, or read it in a function"
+            )),
+            warning: false,
+            location,
+        });
+    }
+
+    /// The type of a type's name used as a value (`map-vals(m, Str)`,
+    /// `apply(Draft, ...)`): its constructor, a function returning the type.
+    /// A value *of* the type has the type itself. `name` is the name as
+    /// written and `base` the type its binding has: the type declaration
+    /// binds the type's own name to `Named(type)`.
+    fn constructor_reference_type(&self, name: &str, base: &TypeExpr) -> Option<TypeExpr> {
+        let TypeExpr::Named(type_name) = base else {
+            return None;
+        };
+        let short = Self::short_type_name(type_name);
+        if short != name || !name.starts_with(char::is_uppercase) || type_name.contains('.') {
+            return None;
+        }
+        let declared = self.named_type_definition(type_name).is_some()
+            || self.qualified_types.contains_key(type_name)
+            || self.try_resolve_local_type(name).is_some()
+            || self.try_resolve_core_type(name).is_some();
+        declared.then(|| TypeExpr::Function(vec![TypeExpr::Any], Box::new(base.clone())))
+    }
+
+    /// The type of a path read off another namespace's var
+    /// (`::b/cfg.port`): the var's type, walked down the path, with an
+    /// `unknown-field` warning for a field a known record lacks. `None`
+    /// when `root` names no var, or the path isn't a plain field path:
+    /// `::ns/Enum.Variant` names a variant.
+    fn ns_ref_path_type(
+        &mut self,
+        root: &str,
+        path: &str,
+        src: Option<&Source>,
+    ) -> Option<TypeExpr> {
+        let mut current = self.qualified_variables.get(root)?.clone();
+        if matches!(current, TypeExpr::Named(_)) && self.qualified_types.contains_key(root) {
+            return None;
+        }
+        let location = src.map(|s| self.source_to_error_location(s));
+        for key in path.split('.') {
+            if key.is_empty()
+                || !key
+                    .chars()
+                    .all(|c| c.is_alphanumeric() || c == '-' || c == '_')
+            {
+                return None;
+            }
+            current = self.value_type(&current, key, location.as_ref());
+        }
+        Some(current)
     }
 
     /// Check the expressions a literal holds. A Map or Vec literal keeps
@@ -3962,14 +5370,10 @@ impl TypeChecker {
             Val::Str(_) => TypeExpr::Str,
             Val::Byte(_) => TypeExpr::Byte,
             Val::Bytes(_) => TypeExpr::Bytes,
-            Val::Vec(elements) => {
-                if elements.is_empty() {
-                    TypeExpr::Vec(Box::new(TypeExpr::Any))
-                } else {
-                    let element_type = self.infer_val_type(&elements[0]);
-                    TypeExpr::Vec(Box::new(element_type))
-                }
-            }
+            // Every element counts: `[1, "a"]` is a `Vec<Int | Str>`.
+            Val::Vec(elements) => TypeExpr::Vec(Box::new(Self::union_of(
+                elements.iter().map(|element| self.infer_val_type(element)),
+            ))),
             Val::Map(_) => self.infer_record_type(val),
             Val::Box(_) => TypeExpr::Any, // Boxed values are dynamic
         }
@@ -3992,15 +5396,18 @@ impl TypeChecker {
             fields,
             open: false,
             type_name: None,
+            nominal: false,
         }
     }
 
     /// True when a type is definite enough to participate in the
     /// annotation-mismatch warning: a concrete primitive, literal, or
-    /// container. `Any`, unresolved `Named` types, functions, and other
-    /// inference-weak shapes never participate, so the check stays
-    /// quiet at the cost of missing some mismatches.
-    fn type_is_definite(t: &TypeExpr) -> bool {
+    /// container, a declared struct, enum or variant (a literal union is
+    /// already its members), and a union of definite members. `Any`,
+    /// unresolved `Named` types, functions, and other inference-weak shapes
+    /// never participate, so the check stays quiet at the cost of missing
+    /// some mismatches.
+    fn type_is_definite(&self, t: &TypeExpr) -> bool {
         match t {
             TypeExpr::Null
             | TypeExpr::Bool
@@ -4013,9 +5420,34 @@ impl TypeChecker {
             | TypeExpr::Vec(_)
             | TypeExpr::Map(_, _)
             | TypeExpr::Record { .. } => true,
-            TypeExpr::Optional(inner) => Self::type_is_definite(inner),
+            TypeExpr::Optional(inner) => self.type_is_definite(inner),
+            TypeExpr::Union(members) => members.iter().all(|m| self.type_is_definite(m)),
+            TypeExpr::Named(name) => {
+                !Self::names_result(t)
+                    && (self.variant_type_parts(name).is_some()
+                        || self
+                            .named_type_definition(name)
+                            .is_some_and(|td| td.is_struct || td.is_enum))
+            }
             _ => false,
         }
+    }
+
+    /// Whether a value inferred as `inferred` may be `constraint`, for the
+    /// annotation-mismatch warning. A Map or Vec of unknown shape may be a
+    /// record of a declared type: only its fields would tell.
+    fn may_be(&self, constraint: &TypeExpr, inferred: &TypeExpr) -> bool {
+        fn names_declared(t: &TypeExpr) -> bool {
+            match t {
+                TypeExpr::Named(_) => true,
+                TypeExpr::Optional(inner) => names_declared(inner),
+                TypeExpr::Union(members) => members.iter().any(names_declared),
+                _ => false,
+            }
+        }
+        self.types_are_compatible(constraint, inferred)
+            || (matches!(inferred, TypeExpr::Map(_, _) | TypeExpr::Vec(_))
+                && names_declared(constraint))
     }
 
     /// Warn when an annotation names a type the value can never be
@@ -4037,18 +5469,18 @@ impl TypeChecker {
         if base == "All" || base.ends_with("/All") {
             return;
         }
-        if !Self::type_is_definite(constraint) {
+        if !self.type_is_definite(constraint) {
             return;
         }
         let compatible = match inferred {
             TypeExpr::Union(members) => members
                 .iter()
-                .any(|m| !Self::type_is_definite(m) || self.types_are_compatible(constraint, m)),
+                .any(|m| !self.type_is_definite(m) || self.may_be(constraint, m)),
             _ => {
-                if !Self::type_is_definite(inferred) {
+                if !self.type_is_definite(inferred) {
                     return;
                 }
-                self.types_are_compatible(constraint, inferred)
+                self.may_be(constraint, inferred)
             }
         };
         if compatible {
@@ -4107,6 +5539,7 @@ impl TypeChecker {
             fields,
             open,
             type_name,
+            nominal,
         } = actual
         else {
             return actual;
@@ -4116,20 +5549,182 @@ impl TypeChecker {
             TypeExpr::Named(name) => Some(name.clone()),
             _ => type_name,
         };
+        // A declared field the Map leaves out holds null: it is still a
+        // known field.
+        let mut fields = fields;
+        if let TypeExpr::Named(name) = constraint
+            && let Some(td) = self.named_type_definition(name)
+            && td.is_struct
+        {
+            for (field, ty) in &td.fields {
+                fields.entry(field.clone()).or_insert_with(|| ty.clone());
+            }
+        }
 
         TypeExpr::Record {
             fields,
             open,
             type_name: constrained_name,
+            nominal,
         }
     }
 
+    /// What a constructor call `T({...})` returns for a map argument of
+    /// type `actual`: a value of `T`, keeping the fields the map is known
+    /// to hold beyond `T`'s own.
+    fn constructed_record(&self, actual: TypeExpr, constructed: &TypeExpr) -> TypeExpr {
+        let (TypeExpr::Record { fields, open, .. }, TypeExpr::Named(name)) = (&actual, constructed)
+        else {
+            return constructed.clone();
+        };
+        // A declared field the Map leaves out holds null: it is still a
+        // known field.
+        let mut fields = fields.clone();
+        if let Some(td) = self.named_type_definition(name)
+            && td.is_struct
+        {
+            for (field, ty) in &td.fields {
+                fields.entry(field.clone()).or_insert_with(|| ty.clone());
+            }
+        }
+        TypeExpr::Record {
+            fields,
+            open: *open,
+            type_name: Some(name.clone()),
+            nominal: true,
+        }
+    }
+
+    /// A record-payload variant built from a map or a constructed payload,
+    /// `Media.Image({file: f, prompt: "p"})`: the variant, with its
+    /// payload's declared fields and the argument's own, as a struct keeps
+    /// the known extra fields its constructor is given.
+    fn constructed_variant_record(
+        &mut self,
+        variant: &TypeExpr,
+        arg: &TypeExpr,
+    ) -> Option<TypeExpr> {
+        let (TypeExpr::Named(name), TypeExpr::Record { fields: given, .. }) = (variant, arg) else {
+            return None;
+        };
+        let (enum_fqn, variant_name) = self.variant_type_parts(name)?;
+        let payload = self.variant_payload_type(&enum_fqn, &variant_name)?;
+        let (mut fields, open) = match &payload {
+            TypeExpr::Record { fields, open, .. } => (fields.clone(), *open),
+            TypeExpr::Named(payload_name) => {
+                let declared = self.named_type_definition(payload_name)?;
+                if !declared.is_struct {
+                    return None;
+                }
+                (declared.fields.clone(), false)
+            }
+            _ => return None,
+        };
+        for (key, field_type) in given {
+            fields.insert(key.clone(), field_type.clone());
+        }
+        Some(TypeExpr::Record {
+            fields,
+            open,
+            type_name: Some(name.clone()),
+            nominal: true,
+        })
+    }
+
+    /// The declaration a type name resolves to, by its qualified name. A
+    /// qualified name (`::ns/Name`, through an alias) is its own key. A bare
+    /// one resolves as the VM resolves it: the current namespace's type or
+    /// var import, else a core type. Only a bare name nothing qualifies
+    /// falls back to the short-name entry, which merges every namespace's
+    /// type of that name.
     fn named_type_definition(&self, name: &str) -> Option<&TypeDefinition> {
-        let short = Self::short_type_name(name);
+        if let Some(qualified) = self.declared_type_fqn(name) {
+            return self.context.types.get(&qualified);
+        }
+        if name.contains('/') {
+            return None;
+        }
+        self.context.types.get(name)
+    }
+
+    /// The qualified name of the declared type `name` names in the current
+    /// namespace (see [`Self::named_type_definition`]), or `None` when it
+    /// names no declared type.
+    fn declared_type_fqn(&self, name: &str) -> Option<String> {
+        let namespace = self.context.current_namespace.as_str();
+        let qualified = if let Some((prefix, short)) = name.rsplit_once('/') {
+            let prefix = self
+                .context
+                .resolve_alias(prefix)
+                .map_or(prefix, String::as_str);
+            let mut qualified = format!("{prefix}/{short}");
+            for _ in 0..self.import_targets.len() {
+                match self.import_targets.get(&qualified) {
+                    Some(target) => qualified.clone_from(target),
+                    None => break,
+                }
+            }
+            qualified
+        } else {
+            let local = format!("{namespace}/{name}");
+            if self.context.types.contains_key(&local) {
+                local
+            } else {
+                self.qualified_type_name(name, namespace)
+            }
+        };
         self.context
             .types
-            .get(name)
-            .or_else(|| self.context.types.get(&short))
+            .contains_key(&qualified)
+            .then_some(qualified)
+    }
+
+    /// The enum and variant a variant type name (`::ns/Enum.Variant`) is
+    /// made of, when the enum is a declared one and has the variant.
+    fn variant_type_parts(&self, name: &str) -> Option<(String, String)> {
+        let (prefix, member) = match name.rsplit_once('/') {
+            Some((prefix, member)) => (Some(prefix), member),
+            None => (None, name),
+        };
+        let (enum_short, variant) = member.split_once('.')?;
+        if enum_short.is_empty() || variant.is_empty() || variant.contains('.') {
+            return None;
+        }
+        let enum_name = match prefix {
+            Some(prefix) => format!("{prefix}/{enum_short}"),
+            None => enum_short.to_string(),
+        };
+        let enum_fqn = self.declared_type_fqn(&enum_name)?;
+        let declaration = self.context.types.get(&enum_fqn)?;
+        (declaration.is_enum && self.declares_variant(&enum_fqn, declaration, variant))
+            .then(|| (enum_fqn, variant.to_string()))
+    }
+
+    /// Whether two declared type names name the same type, or `actual` a
+    /// variant of the enum `expected` names. As the VM's
+    /// `declared_type_matches`: two qualified names must match in full, and
+    /// only a bare name is compared by its short name.
+    fn type_names_match(&self, expected: &str, actual: &str) -> bool {
+        if expected == actual {
+            return true;
+        }
+        let both_qualified = expected.contains('/') && actual.contains('/');
+        let (expected_cmp, actual_cmp) = if both_qualified {
+            (expected, actual)
+        } else {
+            (
+                expected.rsplit('/').next().unwrap_or(expected),
+                actual.rsplit('/').next().unwrap_or(actual),
+            )
+        };
+        if expected_cmp == actual_cmp {
+            return true;
+        }
+        // A variant is a value of its enum.
+        actual_cmp
+            .strip_prefix(expected_cmp)
+            .is_some_and(|rest| rest.starts_with('.'))
+            && self.variant_type_parts(actual).is_some()
     }
 
     pub fn known_fields_for_type(&self, base: &TypeExpr) -> Option<AHashMap<String, TypeExpr>> {
@@ -4170,9 +5765,12 @@ impl TypeChecker {
     }
 
     /// Element type for an indexed access. `Vec<T>` → `T`, anything else →
-    /// `Any` (we don't model tuples or struct field access yet).
+    /// `Any` (we don't model tuples or struct field access yet). An element
+    /// of a Vec of several types (`[1, "a"]`) is `Any`: which one an index
+    /// reads isn't known, and a union would refuse every one of them.
     fn element_type(&self, base: &TypeExpr) -> TypeExpr {
         match base {
+            TypeExpr::Vec(inner) if matches!(**inner, TypeExpr::Union(_)) => TypeExpr::Any,
             TypeExpr::Vec(inner) => (**inner).clone(),
             TypeExpr::Optional(inner) => self.element_type(inner),
             TypeExpr::Union(variants) => {
@@ -4193,20 +5791,40 @@ impl TypeChecker {
     ) -> TypeExpr {
         match base {
             TypeExpr::Map(_, val) => (**val).clone(),
-            TypeExpr::Record { fields, open, .. } => {
+            TypeExpr::Record {
+                fields,
+                open,
+                type_name,
+                ..
+            } => {
                 if let Some(field_type) = fields.get(key) {
                     field_type.clone()
                 } else {
                     if !open {
-                        self.add_unknown_field_warning("<record>", key, location.cloned());
+                        // A plain Map literal's shape has no name of its own.
+                        let shown = type_name.clone().unwrap_or_else(|| "Map".to_string());
+                        self.add_unknown_field_warning(&shown, key, location.cloned());
                     }
                     TypeExpr::Any
                 }
             }
+            TypeExpr::Named(name) if self.variant_type_parts(name).is_some() => {
+                // A record payload's fields read through its variant.
+                let (enum_fqn, variant) = self.variant_type_parts(name).unwrap_or_default();
+                match self.variant_payload_type(&enum_fqn, &variant) {
+                    Some(payload) if self.payload_reads_through(&payload) => {
+                        self.value_type(&payload, key, location)
+                    }
+                    _ => TypeExpr::Any,
+                }
+            }
             TypeExpr::Named(name) => {
                 if let Some(type_def) = self.named_type_definition(name) {
+                    // `Enum.Variant`. An open enum's variants may come from
+                    // arrows anywhere; a lowercase key is a field read.
                     if type_def.is_enum
-                        && (type_def.enum_is_open || type_def.variants.contains(key))
+                        && (type_def.variants.contains(key)
+                            || (type_def.enum_is_open && key.starts_with(char::is_uppercase)))
                     {
                         return base.clone();
                     }
@@ -4234,11 +5852,32 @@ impl TypeChecker {
                 // A field read off a union warns only when no member can
                 // have the field: packages declare `Response | HttpError`
                 // for calls whose error comes back as an Err, so the read
-                // only ever sees the member that declares it.
+                // only ever sees the member that declares it. A member that
+                // has no fields at all (`Null`, `Str`) can't have it either,
+                // so it doesn't stand for the field: `Draft | Null` warns
+                // as `Draft?` does.
+                let has_no_fields = |v: &TypeExpr| {
+                    matches!(
+                        v,
+                        TypeExpr::Null
+                            | TypeExpr::Str
+                            | TypeExpr::Int
+                            | TypeExpr::Dec
+                            | TypeExpr::Bool
+                            | TypeExpr::Byte
+                            | TypeExpr::Bytes
+                            | TypeExpr::Literal(_)
+                            | TypeExpr::Vec(_)
+                    )
+                };
+                if variants.iter().all(has_no_fields) {
+                    return TypeExpr::Any;
+                }
                 let warnings_before = self.errors.warnings.len();
                 let mut some_member_has_field = false;
                 let resolved: Vec<_> = variants
                     .iter()
+                    .filter(|v| !has_no_fields(v))
                     .map(|v| {
                         let before = self.errors.warnings.len();
                         let field_type = self.value_type(v, key, location);
@@ -4289,11 +5928,20 @@ impl TypeChecker {
         subject: Option<&str>,
         held: Option<TypeExpr>,
     ) -> TypeExpr {
+        let mut reads_through = false;
         let (payload, matched) = match (&arm.type_name, &arm.variant) {
             (Some(type_name), Some(variant)) if arm.alternatives.is_empty() => {
                 let payload = self.variant_payload_type(type_name, variant);
+                // The name still holds the variant, which the VM dispatches
+                // by its tag; a record payload's fields read through it, and
+                // a parameter of the payload's type takes it (see
+                // `variant_reads_through_to`).
                 let matched = match &payload {
-                    Some(payload) if self.payload_reads_through(payload) => Some(payload.clone()),
+                    Some(payload) if self.payload_reads_through(payload) => {
+                        reads_through = true;
+                        self.variant_type(type_name, variant)
+                            .or_else(|| Some(payload.clone()))
+                    }
                     Some(_) => self.variant_type(type_name, variant),
                     None => None,
                 };
@@ -4303,6 +5951,7 @@ impl TypeChecker {
             // holds the same value the matched name does.
             _ => (held.clone().filter(|_| arm.type_name.is_some()), held),
         };
+        let read_through = subject.filter(|_| reads_through && matched.is_some());
         let mut bindings: Vec<(&str, TypeExpr)> = Vec::new();
         if let (Some(name), Some(matched)) = (subject, matched) {
             bindings.push((name, matched));
@@ -4310,14 +5959,19 @@ impl TypeChecker {
         if let Some(name) = arm.binding.as_deref() {
             bindings.push((name, payload.unwrap_or(TypeExpr::Any)));
         }
-        if bindings.is_empty() {
-            return self.infer_value_type(&arm.body);
-        }
+        // An arm's body is a scope of its own at run time: what it binds
+        // doesn't outlive the arm.
         self.context.push_scope();
         for (name, ty) in bindings {
             self.context.add_variable(name.to_string(), ty);
         }
+        if let Some(name) = read_through {
+            self.read_through_names.push(name.to_string());
+        }
         let body_type = self.infer_value_type(&arm.body);
+        if read_through.is_some() {
+            self.read_through_names.pop();
+        }
         self.context.pop_scope();
         body_type
     }
@@ -4377,6 +6031,8 @@ impl TypeChecker {
     fn payload_reads_through(&self, payload: &TypeExpr) -> bool {
         match payload {
             TypeExpr::Union(members) => members.iter().all(|m| self.is_record_type(m)),
+            // `Shipped?`: a record, or null, whose fields read as null.
+            TypeExpr::Optional(inner) => self.payload_reads_through(inner),
             _ => self.is_record_type(payload),
         }
     }
@@ -4633,10 +6289,7 @@ impl TypeChecker {
         match ty {
             TypeExpr::Record { .. } => true,
             TypeExpr::Named(name) => self
-                .context
-                .types
-                .get(name)
-                .or_else(|| self.context.types.get(&Self::short_type_name(name)))
+                .named_type_definition(name)
                 .is_some_and(|td| td.is_struct),
             _ => false,
         }
@@ -4903,8 +6556,17 @@ impl TypeChecker {
             (TypeExpr::Optional(expected_inner), TypeExpr::Optional(actual_inner)) => {
                 self.types_are_compatible(expected_inner, actual_inner)
             }
+            // A union fits a `T?` when each member does: `Str | Null` and
+            // `"a" | null` are `Str?`s.
+            (TypeExpr::Optional(_), TypeExpr::Union(actual_variants)) => actual_variants
+                .iter()
+                .all(|variant| self.types_are_compatible(expected, variant)),
             (TypeExpr::Optional(inner), actual) => {
-                self.types_are_compatible(inner, actual) || matches!(actual, TypeExpr::Null)
+                self.types_are_compatible(inner, actual)
+                    || matches!(
+                        actual,
+                        TypeExpr::Null | TypeExpr::Literal(LiteralType::Null)
+                    )
             }
             (expected, TypeExpr::Optional(inner)) => {
                 // Anything that already accepts Null can absorb an Optional;
@@ -4956,14 +6618,29 @@ impl TypeChecker {
             // Struct constraints are structural: a known record satisfies a
             // struct when it provides every declared field with a compatible
             // type. Extra record fields are deliberately preserved elsewhere.
+            // A constructed record is its own type, whatever fields it has
+            // (the VM's match arms, `is-type` and dispatch test the tag).
+            (
+                TypeExpr::Named(expected_name),
+                TypeExpr::Record {
+                    type_name: Some(actual_name),
+                    nominal: true,
+                    ..
+                },
+            ) => self.type_names_match(expected_name, actual_name),
             (TypeExpr::Named(expected_name), TypeExpr::Record { fields, .. }) => {
                 if let Some(type_def) = self.named_type_definition(expected_name)
                     && type_def.is_struct
                 {
+                    // A `T?` field may be left out: the constructor fills
+                    // it with null.
                     type_def.fields.iter().all(|(field_name, expected_type)| {
-                        fields.get(field_name).is_some_and(|actual_type| {
-                            self.types_are_compatible(expected_type, actual_type)
-                        })
+                        match fields.get(field_name) {
+                            Some(actual_type) => {
+                                self.types_are_compatible(expected_type, actual_type)
+                            }
+                            None => Self::type_admits_null(expected_type),
+                        }
                     })
                 } else {
                     false
@@ -4998,11 +6675,14 @@ impl TypeChecker {
             // Vec<Any> behaves the same way: an unannotated `[...]` infers as
             // `Vec<Any>` and we should let it flow into Named container types
             // (and vice versa) without complaint.
-            (TypeExpr::Named(_), TypeExpr::Vec(elem))
-            | (TypeExpr::Vec(elem), TypeExpr::Named(_))
+            // A struct or an enum is never a Vec, though.
+            (TypeExpr::Named(name), TypeExpr::Vec(elem))
+            | (TypeExpr::Vec(elem), TypeExpr::Named(name))
                 if matches!(**elem, TypeExpr::Any) =>
             {
-                true
+                !self
+                    .named_type_definition(name)
+                    .is_some_and(|td| td.is_struct || td.is_enum)
             }
 
             // Literal types are compatible with their underlying primitive.
@@ -5032,22 +6712,34 @@ impl TypeChecker {
                 .iter()
                 .any(|variant| self.types_are_compatible(variant, actual)),
 
-            // Named type "Fn" is compatible with any function type
-            (TypeExpr::Named(name), TypeExpr::Function(_, _)) if name == "Fn" => true,
+            // Named type "Fn" is compatible with any function type, and a
+            // value declared `Fn` with any `Fn<A, R>`: neither says more.
+            (TypeExpr::Named(name), TypeExpr::Function(_, _))
+            | (TypeExpr::Function(_, _), TypeExpr::Named(name))
+                if Self::short_type_name(name) == "Fn" =>
+            {
+                true
+            }
 
             // Type constructors (`::hot::type/Str`, `::hot::type/Int`, …)
             // double as coercion functions. When we infer one of these as a
             // value (e.g. passing `Str` as the second arg to `map-vals`), it
             // should satisfy a `Fn` parameter the same way a lambda would.
-            // We accept any registered Named type here because user-defined
-            // types are also callable via their constructor.
+            // A user type's constructor, named as a value, infers as a
+            // function (see `constructor_reference_type`); a value *of* a
+            // user type is not a function.
             (TypeExpr::Named(name), TypeExpr::Named(actual))
-                if name == "Fn"
-                    && (actual == "Fn"
+                if Self::short_type_name(name) == "Fn"
+                    && (Self::short_type_name(actual) == "Fn"
                         || actual.starts_with("::hot::type/")
-                        || self.qualified_types.contains_key(actual)
-                        || self.context.types.contains_key(actual)
-                        || self.core_types.contains_key(actual)) =>
+                        // A payload variant's type (`E.V`) named bare is its
+                        // constructor; a unit variant, or any other value of
+                        // an enum, is a value.
+                        || self.variant_type_parts(actual).is_some_and(|(enum_name, variant)| {
+                            self.named_type_definition(&enum_name).is_some_and(|td| {
+                                td.is_enum && td.variant_payloads.contains_key(&variant)
+                            })
+                        })) =>
             {
                 true
             }
@@ -5076,13 +6768,11 @@ impl TypeChecker {
             // `: ::hot::xml/Xml` lands as `Named("::hot::xml/Xml")` (qualified).
             // They denote the same type, so accept short ↔ qualified matches
             // when one form's tail equals the other.
+            // Two qualified names must match in full; only a bare name is
+            // compared by its short name (as the VM's `declared_type_matches`).
+            // A variant (`::ns/Order.Draft`) is a value of its enum.
             (TypeExpr::Named(expected_name), TypeExpr::Named(actual_name)) => {
-                if expected_name == actual_name {
-                    return true;
-                }
-                let expected_short = expected_name.rsplit('/').next().unwrap_or(expected_name);
-                let actual_short = actual_name.rsplit('/').next().unwrap_or(actual_name);
-                expected_short == actual_short
+                self.type_names_match(expected_name, actual_name)
             }
 
             // Generic types (simplified - check base type and parameters)
@@ -5164,9 +6854,15 @@ impl TypeChecker {
     /// literal union and a literal outside it, such as a misspelled
     /// `eq(caused-by, "compnay")`, is always false (`ne`: always true).
     /// `null` is left out, as a defensive null check is common.
-    fn check_literal_comparison(&mut self, name: &str, fn_call: &FnCall, arg_types: &[TypeExpr]) {
+    fn check_literal_comparison(
+        &mut self,
+        name: &str,
+        fn_call: &FnCall,
+        arg_types: &[TypeExpr],
+        piped: Option<&TypeExpr>,
+    ) {
         let short = name.strip_prefix("::hot::cmp/").unwrap_or(name);
-        if !matches!(short, "eq" | "ne") || self.in_pipe_flow {
+        if !matches!(short, "eq" | "ne") {
             return;
         }
         if name == short && self.context.current_namespace != "::hot::cmp" {
@@ -5175,20 +6871,34 @@ impl TypeChecker {
                 return;
             }
         }
-        let ([a, b], [a_type, b_type]) = (fn_call.args.as_slice(), arg_types) else {
-            return;
-        };
-        // A spread's type is its Vec's, not an operand's.
-        if a.spread || b.spread {
-            return;
-        }
-        let (literal, literal_arg, other_type) = match (
-            Self::literal_type_of_value(&a.value),
-            Self::literal_type_of_value(&b.value),
-        ) {
-            (Some(TypeExpr::Literal(lit)), None) => (lit, a, b_type),
-            (None, Some(TypeExpr::Literal(lit))) => (lit, b, a_type),
-            _ => return,
+        // In a pipe the piped value is the first operand: `x |> eq("a")`.
+        let (literal, literal_arg, other_type) = if self.in_pipe_flow {
+            let (Some(piped), [b], [_]) = (piped, fn_call.args.as_slice(), arg_types) else {
+                return;
+            };
+            if b.spread {
+                return;
+            }
+            match Self::compared_literal(&b.value) {
+                Some(lit) => (lit, b, piped),
+                _ => return,
+            }
+        } else {
+            let ([a, b], [a_type, b_type]) = (fn_call.args.as_slice(), arg_types) else {
+                return;
+            };
+            // A spread's type is its Vec's, not an operand's.
+            if a.spread || b.spread {
+                return;
+            }
+            match (
+                Self::compared_literal(&a.value),
+                Self::compared_literal(&b.value),
+            ) {
+                (Some(lit), None) => (lit, a, b_type),
+                (None, Some(lit)) => (lit, b, a_type),
+                _ => return,
+            }
         };
         if literal == LiteralType::Null {
             return;
@@ -5217,8 +6927,10 @@ impl TypeChecker {
         let Some(subject) = self.literal_union_subject(other_type) else {
             return;
         };
-        // An Int and a Dec member can be numerically equal.
-        let numeric_mix = matches!(literal, LiteralType::Int(_))
+        // An Int and a Dec member can be numerically equal. A Dec literal
+        // is told from Dec members only by value, which its spelling
+        // (`1.0`, `1.00`) doesn't settle; it never equals an Int.
+        let numeric_mix = matches!(literal, LiteralType::Int(_) | LiteralType::Dec(_))
             && subject
                 .members
                 .iter()
@@ -5289,9 +7001,10 @@ impl TypeChecker {
                 if let Some(td) = self.literal_union_def(name) {
                     return !td.is_open && !td.literal_members.contains(&LiteralType::Null);
                 }
-                self.context
-                    .get_type_definition(&Self::short_type_name(name))
-                    .is_some_and(|td| td.is_struct || td.is_enum)
+                self.variant_type_parts(name).is_some()
+                    || self
+                        .named_type_definition(name)
+                        .is_some_and(|td| td.is_struct || td.is_enum)
             }
             _ => false,
         }
@@ -5305,7 +7018,9 @@ impl TypeChecker {
             return self.context.current_namespace == home
                 || self.context.get_function_signature(&local).is_none();
         }
-        name == format!("{home}/{short}")
+        name.strip_prefix(home)
+            .and_then(|rest| rest.strip_prefix('/'))
+            == Some(short)
     }
 
     /// Whether a warning with `code` was already reported at `location`:
@@ -5368,18 +7083,35 @@ impl TypeChecker {
 
     /// `null-for-non-nullable`: a literal `null` argument where every
     /// signature of that arity declares a type without `?`.
-    fn check_null_arguments(&mut self, fn_call: &FnCall, signatures: &[FunctionSignature]) {
+    fn check_null_arguments(
+        &mut self,
+        fn_call: &FnCall,
+        signatures: &[FunctionSignature],
+        piped_head: Option<&Value>,
+    ) {
         let offset = usize::from(self.in_pipe_flow);
         let arity = fn_call.args.len() + offset;
-        for (i, arg) in fn_call.args.iter().enumerate() {
+        // A `null` piped in from a pipe's head is the first argument.
+        let piped_null = piped_head.filter(|v| matches!(v, Value::Val(Val::Null, _)));
+        let args = piped_null
+            .map(|v| (0, None, v))
+            .into_iter()
+            .chain(
+                fn_call
+                    .args
+                    .iter()
+                    .enumerate()
+                    .map(|(i, arg)| (i + offset, Some(arg), &arg.value)),
+            )
+            .collect::<Vec<_>>();
+        for (position, arg, value) in args {
             // A spread makes the later positions unknown.
-            if arg.spread {
+            if arg.is_some_and(|a| a.spread) {
                 return;
             }
-            if !matches!(arg.value, Value::Val(Val::Null, _)) {
+            if !matches!(value, Value::Val(Val::Null, _)) {
                 continue;
             }
-            let position = i + offset;
             let mut declared = None;
             let mut rejected = true;
             for sig in signatures {
@@ -5407,8 +7139,7 @@ impl TypeChecker {
                 continue;
             };
             let location = arg
-                .src
-                .as_ref()
+                .and_then(|a| a.src.as_ref())
                 .or(fn_call.src.as_ref())
                 .map(|s| self.source_to_error_location(s));
             if self.warned_at("null-for-non-nullable", &location) {
@@ -5490,14 +7221,41 @@ impl TypeChecker {
 
     fn infer_function_call_type(&mut self, fn_call: &FnCall) -> TypeExpr {
         let piped = self.piped_type.take();
-        // A variant constructor, `Shape.Circle(...)`.
+        let piped_head = self.piped_head.take();
+        // A variant constructor, `Shape.Circle(...)`, builds that variant.
         self.check_variant_reference(&fn_call.function);
+        // `Enum.Variant.callback(x)` calls what the chain reads, not the
+        // variant's constructor.
+        let reads_past_variant = matches!(
+            &*fn_call.function,
+            Value::Ref(Ref::Var(var_ref))
+                if !matches!(var_ref.var.deep_path, Some(crate::lang::ast::DeepPath::Key(_)))
+        );
+        if !reads_past_variant && let Some(variant) = self.variant_value_type(&fn_call.function) {
+            let arg_types: Vec<TypeExpr> = fn_call
+                .args
+                .iter()
+                .map(|arg| self.infer_argument_type(&arg.value))
+                .collect();
+            if let Some((enum_name, variant_name)) = self.variant_constructor_parts(fn_call) {
+                self.check_variant_constructor(fn_call, &arg_types, &enum_name, &variant_name);
+            }
+            if let [arg_type] = arg_types.as_slice()
+                && let Some(constructed) = self.constructed_variant_record(&variant, arg_type)
+            {
+                return constructed;
+            }
+            return variant;
+        }
         // Check for type conversion calls like `::hot::type/Str(value)`. These
         // are constructor calls that double as coercion functions; if the
         // source type doesn't have a registered `SourceType -> TargetType`
         // implementation, the call should fail with a `MissingTypeImplementation`
         // error rather than silently coercing.
-        if let Some(func_name) = self.extract_function_name(fn_call)
+        //
+        // The callee is resolved first, so `Str(x)`, `::t/Str(x)` (through
+        // a namespace alias) and `::hot::type/Str(x)` follow one rule.
+        if let Some(func_name) = self.conversion_callee(fn_call)
             && let Some(target_type) = func_name.strip_prefix("::hot::type/")
             // Only treat `::hot::type/X` as a coercion when X is actually a
             // registered type. The same namespace also exposes plain helper
@@ -5505,9 +7263,44 @@ impl TypeChecker {
             // — those should fall through to normal function-signature lookup.
             && (Self::is_primitive_type_name(target_type)
                 || self.qualified_types.contains_key(&func_name))
-            && let Some(first_arg) = fn_call.args.first()
         {
-            let source_type = self.infer_argument_type(&first_arg.value);
+            let arg_types: Vec<TypeExpr> = fn_call
+                .args
+                .iter()
+                .map(|arg| self.infer_argument_type(&arg.value))
+                .collect();
+            // In a pipe the piped value is the one converted: `x |> Int()`.
+            let piped_arg = self.in_pipe_flow && piped.is_some();
+            let arg_count = fn_call.args.len() + usize::from(piped_arg);
+            if arg_count != 1
+                && !fn_call.args.iter().any(|arg| arg.spread)
+                && !self.is_variadic_conversion(&func_name)
+            {
+                let shown = Self::short_type_name(target_type);
+                self.errors.errors.push(CompilerError::ArityMismatch {
+                    func_name: shown.clone(),
+                    expected: 1,
+                    actual: arg_count,
+                    message: format!(
+                        "Conversion '{shown}' expects 1 argument, but {arg_count} were provided"
+                    ),
+                    location: fn_call
+                        .src
+                        .as_ref()
+                        .map(|s| self.source_to_error_location(s)),
+                });
+            }
+            let source_type = if piped_arg {
+                self.trusted_piped(piped.as_ref())
+                    .cloned()
+                    .unwrap_or(TypeExpr::Any)
+            } else {
+                match (fn_call.args.first(), arg_types.first()) {
+                    (Some(first_arg), _) if first_arg.spread => TypeExpr::Any,
+                    (Some(_), Some(source_type)) => source_type.clone(),
+                    _ => return self.parse_type_annotation(target_type, None),
+                }
+            };
 
             // Resolve the source type to a short name we can look up in the
             // implementation registry. For shapes like Vec/Map/Function or an
@@ -5519,7 +7312,12 @@ impl TypeChecker {
                 // are kept for the diagnostic payload below so users see
                 // the form they wrote.
                 let ns = self.context.current_namespace.as_str();
-                let source_fqn = self.resolve_to_fqn(&source_short, ns);
+                // A qualified source type (`::hot::time/Day`) names its own
+                // declaration.
+                let source_fqn = match Self::type_expr_name(&source_type) {
+                    Some(name) if name.contains('/') => name.to_string(),
+                    _ => self.resolve_to_fqn(&source_short, ns),
+                };
                 // `target_type` here is the suffix after `::hot::type/`, so
                 // its FQN is exactly that path. Reusing `resolve_to_fqn`
                 // would re-prefix correctly via the primitive branch.
@@ -5539,9 +7337,16 @@ impl TypeChecker {
                 // is name-based because `target_short` always comes from the
                 // trusted `::hot::type/...` path suffix here.
                 let source_is_primitive = Self::is_primitive_type_expr(&source_type);
-                let always_allowed = source_is_primitive
+                // Every value renders as a `Str`, and a struct is already a
+                // `Map`; the runtime converts both without an arrow.
+                let always_allowed = (source_is_primitive
                     && (source_short == target_short
-                        || Self::is_primitive_type_name(&target_short));
+                        || Self::is_primitive_type_name(&target_short)))
+                    || target_short == "Str"
+                    || (target_short == "Map"
+                        && self
+                            .named_type_definition(&source_fqn)
+                            .is_some_and(|td| td.is_struct));
 
                 if !always_allowed && !self.has_implementation(&source_fqn, &target_fqn) {
                     self.errors
@@ -5560,6 +7365,32 @@ impl TypeChecker {
             // Return the target type for successful conversions
             return self.parse_type_annotation(target_type, None);
         }
+        // A call of a function read off a value (`tools.abs("x")`) calls
+        // that value, not a function the root's name might also name. A
+        // variant constructor (`Shape.Circle(...)`) is the one exception.
+        if let Some((enum_name, variant)) = self.variant_constructor_parts(fn_call) {
+            let arg_types: Vec<TypeExpr> = fn_call
+                .args
+                .iter()
+                .map(|arg| self.infer_argument_type(&arg.value))
+                .collect();
+            self.check_variant_constructor(fn_call, &arg_types, &enum_name, &variant);
+            return self
+                .qualified_types
+                .get(&enum_name)
+                .cloned()
+                .unwrap_or(TypeExpr::Named(enum_name));
+        }
+        if let Value::Ref(Ref::Var(var_ref)) = &*fn_call.function
+            && var_ref.var.deep_path.is_some()
+        {
+            let _ = self.infer_value_type(&fn_call.function);
+            for arg in &fn_call.args {
+                let _ = self.infer_argument_type(&arg.value);
+            }
+            return TypeExpr::Any;
+        }
+
         // Continue with regular function call type inference
         let function_name = self.extract_function_name(fn_call);
 
@@ -5572,6 +7403,7 @@ impl TypeChecker {
             for arg in &fn_call.args {
                 let _ = self.infer_argument_type(&arg.value);
             }
+            self.check_local_function_arity(fn_call, var_ref.var.sym.name());
             return match self.context.get_variable_type(var_ref.var.sym.name()) {
                 Some(TypeExpr::Function(_, return_type)) => (**return_type).clone(),
                 _ => TypeExpr::Any,
@@ -5629,35 +7461,23 @@ impl TypeChecker {
                 // the constructed type instead of falling through to the
                 // generic function-signature path (which doesn't know about
                 // type constructors and would hand back `Any`).
-                let mut arg_types = Vec::new();
-                for arg in &fn_call.args {
-                    arg_types.push(self.infer_argument_type(&arg.value));
-                }
-                self.check_variant_fields(&t, fn_call);
-                self.check_declared_type_literal(fn_call, &arg_types, lookup_name, &t);
-                if let Some(first_arg_type) = arg_types.first()
-                    && matches!(first_arg_type, TypeExpr::Record { .. })
-                    && self.types_are_compatible(&t, first_arg_type)
-                {
-                    return self.apply_annotation_constraint(first_arg_type.clone(), &t);
-                }
-                return t;
+                return self.constructor_call_type(
+                    fn_call,
+                    lookup_name,
+                    t,
+                    piped.as_ref(),
+                    piped_head.as_ref(),
+                );
             }
             let qualified_lookup = format!("{}/{}", self.context.current_namespace, lookup_name);
             if let Some(t) = self.qualified_types.get(&qualified_lookup).cloned() {
-                let mut arg_types = Vec::new();
-                for arg in &fn_call.args {
-                    arg_types.push(self.infer_argument_type(&arg.value));
-                }
-                self.check_variant_fields(&t, fn_call);
-                self.check_declared_type_literal(fn_call, &arg_types, &qualified_lookup, &t);
-                if let Some(first_arg_type) = arg_types.first()
-                    && matches!(first_arg_type, TypeExpr::Record { .. })
-                    && self.types_are_compatible(&t, first_arg_type)
-                {
-                    return self.apply_annotation_constraint(first_arg_type.clone(), &t);
-                }
-                return t;
+                return self.constructor_call_type(
+                    fn_call,
+                    &qualified_lookup,
+                    t,
+                    piped.as_ref(),
+                    piped_head.as_ref(),
+                );
             }
 
             // Try to find function signature, as the call resolves when run:
@@ -5671,7 +7491,7 @@ impl TypeChecker {
             // 4. The core variable registry (auto-imported
             //    `meta {core: true}` functions defined in another namespace)
             let signatures = if bound_in_namespace || lookup_name.starts_with("::") {
-                self.context.get_function_signature(lookup_name).cloned()
+                self.context.function_signatures(lookup_name)
             } else {
                 self.core_signatures(lookup_name)
             };
@@ -5687,34 +7507,50 @@ impl TypeChecker {
                     .map(|arg| self.infer_argument_type(&arg.value))
                     .collect();
 
-                self.check_null_arguments(fn_call, &signatures);
+                let trusted = self.trusted_piped(piped.as_ref()).cloned();
+                self.check_null_arguments(fn_call, &signatures, piped_head.as_ref());
                 self.check_variant_arguments(fn_call, &arg_types, piped.as_ref(), &signatures);
 
-                // Validate argument types against parameter types for all arities
-                // Find the first matching arity signature
-                let matching_sig = self.find_matching_signature(fn_call, &arg_types, &signatures);
-
-                if let Some(sig) = matching_sig {
-                    let declared = if Self::positioned_args(fn_call) < fn_call.args.len() {
-                        self.spread_call_type(fn_call, &arg_types, &signatures)
-                    } else {
-                        sig.return_type.clone()
-                    };
-                    self.check_literal_comparison(lookup_name, fn_call, &arg_types);
+                // Choose the overload the VM runs, ranking each as its
+                // dispatch does, the piped value included.
+                let project_function = lookup_name.rsplit_once('/').is_some_and(|(ns, _)| {
+                    !crate::lang::runtime::native_core::is_hot_std_namespace(ns)
+                });
+                let choice = self.choose_signature(
+                    fn_call,
+                    &arg_types,
+                    trusted.as_ref(),
+                    piped_head.as_ref(),
+                    &signatures,
+                    project_function,
+                );
+                let unknown_args = arg_types.iter().any(|t| matches!(t, TypeExpr::Any))
+                    || (self.in_pipe_flow && trusted.is_none());
+                if let Some(declared) = Self::chosen_return_type(&choice, unknown_args) {
+                    if choice.ambiguous && project_function {
+                        self.warn_ambiguous_overload(fn_call, reported_name);
+                    }
+                    let nominal = Self::chosen_nominal_return(&choice);
+                    // As an argument's type is, the piped one is trusted
+                    // here even when imprecise: only literal unions and
+                    // variants warn.
+                    self.check_literal_comparison(lookup_name, fn_call, &arg_types, piped.as_ref());
                     self.check_null_check(lookup_name, fn_call);
                     if let Some(precise) = self.logic_result_type(lookup_name, fn_call, &arg_types)
                     {
                         return precise;
                     }
-                    return declared;
+                    return nominal.unwrap_or(declared);
                 }
 
-                // No matching signature found - report error
-                // This will be handled by validate_function_call_arguments
+                // No overload takes the call: report it.
                 self.validate_function_call_arguments(
                     fn_call,
                     &arg_types,
+                    trusted.as_ref(),
+                    piped_head.as_ref(),
                     reported_name,
+                    project_function,
                     &signatures,
                 );
 
@@ -5735,23 +7571,720 @@ impl TypeChecker {
         TypeExpr::Any
     }
 
+    /// The type a constructor call `TypeName(...)` builds. In a pipe the
+    /// piped value is the constructor's first argument: `{id: 1} |> Draft()`.
+    fn constructor_call_type(
+        &mut self,
+        fn_call: &FnCall,
+        type_name: &str,
+        t: TypeExpr,
+        piped: Option<&TypeExpr>,
+        piped_head: Option<&Value>,
+    ) -> TypeExpr {
+        let mut arg_types = Vec::new();
+        for arg in &fn_call.args {
+            arg_types.push(self.infer_argument_type(&arg.value));
+        }
+        self.check_variant_fields(&t, fn_call);
+        self.check_constructor_arguments(fn_call, &arg_types, type_name, &t);
+        // The first argument and its literal, if it is one: piped in, or
+        // written in the call.
+        let piped_first = self.in_pipe_flow && fn_call.args.is_empty();
+        let (first_type, first_literal, first_src) = if piped_first {
+            (piped, piped_head, None)
+        } else if self.in_pipe_flow {
+            (None, None, None)
+        } else {
+            match (fn_call.args.as_slice(), arg_types.as_slice()) {
+                ([arg], [actual]) => (Some(actual), Some(&arg.value), arg.src.as_ref()),
+                (_, [actual, ..]) => (Some(actual), None, None),
+                _ => (None, None, None),
+            }
+        };
+        if let (Some(actual), Some(literal)) = (first_type, first_literal) {
+            let location = first_src.or(fn_call.src.as_ref()).cloned();
+            self.check_declared_type_literal(literal, actual, location, type_name, &t);
+        }
+        if let Some(first_arg_type) = first_type
+            && matches!(first_arg_type, TypeExpr::Record { nominal: false, .. })
+            && self.types_are_compatible(&t, first_arg_type)
+        {
+            return self.constructed_record(first_arg_type.clone(), &t);
+        }
+        t
+    }
+
+    /// `arity-mismatch` for a call of a function declared in a body, or in
+    /// a block at the top of a namespace, that passes a count its one
+    /// signature doesn't take, as a call of a top-level function gets. A
+    /// piped, spread or named argument leaves the count to the call's own
+    /// rules, and so does a call in the function's own body, where its name
+    /// isn't bound to it yet.
+    fn check_local_function_arity(&mut self, fn_call: &FnCall, name: &str) {
+        let Some(&expected) = self.local_fixed_arities.get(name) else {
+            return;
+        };
+        let bound = matches!(
+            self.context.get_variable_type(name),
+            Some(TypeExpr::Function(params, _)) if params.len() == expected
+        );
+        let actual = fn_call.args.len();
+        if !bound
+            || actual == expected
+            || self.in_pipe_flow
+            || fn_call
+                .args
+                .iter()
+                .any(|arg| arg.spread || arg.name.is_some())
+        {
+            return;
+        }
+        let func_name = local_names::written_name(name).to_string();
+        self.errors.errors.push(CompilerError::ArityMismatch {
+            message: format!(
+                "Function '{func_name}' expects {expected} arguments, but {actual} were provided"
+            ),
+            func_name,
+            expected,
+            actual,
+            location: fn_call
+                .src
+                .as_ref()
+                .map(|s| self.source_to_error_location(s)),
+        });
+    }
+
+    /// The enum and variant a call like `Shape.Circle(...)` constructs.
+    fn variant_constructor_parts(&self, fn_call: &FnCall) -> Option<(String, String)> {
+        let (type_name, variant, _) = self.variant_reference_parts(&fn_call.function)?;
+        if let Value::Ref(Ref::Var(var_ref)) = &*fn_call.function
+            && !matches!(
+                var_ref.var.deep_path,
+                Some(crate::lang::ast::DeepPath::Key(_))
+            )
+        {
+            return None;
+        }
+        let (qualified, _) = self.enum_declaration(&type_name)?;
+        Some((qualified, variant))
+    }
+
+    /// Check a variant constructor call against the variant's payload: a
+    /// unit variant takes no argument, and a payload variant one, of its
+    /// payload type. A record payload's fields are checked as a record
+    /// constructor's are.
+    fn check_variant_constructor(
+        &mut self,
+        fn_call: &FnCall,
+        arg_types: &[TypeExpr],
+        enum_name: &str,
+        variant: &str,
+    ) {
+        if self.in_pipe_flow
+            || fn_call
+                .args
+                .iter()
+                .any(|arg| arg.spread || arg.name.is_some())
+        {
+            return;
+        }
+        let Some(declaration) = self.named_type_definition(enum_name) else {
+            return;
+        };
+        if !declaration.variants.contains(variant) {
+            // `check_variant_reference` reports an unknown variant.
+            return;
+        }
+        let has_payload = declaration.variant_payloads.contains_key(variant);
+        // An arrow-enrolled variant of an open enum may not have its payload
+        // recorded.
+        if !has_payload && declaration.enum_is_open {
+            return;
+        }
+        let shown = format!("{}.{variant}", Self::short_type_name(enum_name));
+        let location = fn_call
+            .src
+            .as_ref()
+            .map(|s| self.source_to_error_location(s));
+        let expected_arity = usize::from(has_payload);
+        if fn_call.args.len() != expected_arity {
+            let message = if has_payload {
+                format!(
+                    "Variant '{shown}' takes 1 argument, its payload, but {} were provided",
+                    fn_call.args.len()
+                )
+            } else {
+                format!(
+                    "Variant '{shown}' has no payload, so it takes no arguments, but {} were \
+                     provided",
+                    fn_call.args.len()
+                )
+            };
+            self.errors.errors.push(CompilerError::ArityMismatch {
+                func_name: shown,
+                expected: expected_arity,
+                actual: fn_call.args.len(),
+                message,
+                location,
+            });
+            return;
+        }
+        let (Some(payload), [arg], [actual]) = (
+            self.variant_payload_type(enum_name, variant),
+            fn_call.args.as_slice(),
+            arg_types,
+        ) else {
+            return;
+        };
+        if let Some(fields) = self.known_fields_for_type(&payload)
+            && self.is_record_type(&payload)
+        {
+            self.check_record_argument(fn_call, &shown, &fields, &arg.value, actual);
+            return;
+        }
+        self.check_constructor_value(fn_call, &shown, &payload, arg, actual);
+    }
+
+    /// Check a call's arguments against the constructors of the type it
+    /// names: its own (`T type fn (...)`) and the default one. A record's
+    /// default constructor takes one Map of its fields, and a type over a
+    /// built-in one a value of that type. Arity is always checked. A Map
+    /// literal argument to a record's default constructor is checked field
+    /// by field, a required field it leaves out included.
+    fn check_constructor_arguments(
+        &mut self,
+        fn_call: &FnCall,
+        arg_types: &[TypeExpr],
+        type_name: &str,
+        t: &TypeExpr,
+    ) {
+        // Named arguments not yet lowered to a Map are checked by
+        // `named_args`.
+        if self.in_pipe_flow
+            || fn_call
+                .args
+                .iter()
+                .any(|arg| arg.spread || arg.name.is_some())
+        {
+            return;
+        }
+        let definition = self.named_type_definition(type_name).cloned();
+        let is_struct = definition.as_ref().is_some_and(|td| td.is_struct);
+        if definition
+            .as_ref()
+            .is_some_and(|td| td.is_enum || td.is_literal_union)
+        {
+            return;
+        }
+        // Only a type over a built-in one has a default constructor whose
+        // argument this can tell; an alias of another user type is left to
+        // that type's rules.
+        let built_in_base = !is_struct && Self::is_built_in(t);
+        if !is_struct && !built_in_base && !self.custom_constructors.contains(type_name) {
+            return;
+        }
+        let fields = definition.map(|td| td.fields).unwrap_or_default();
+        let shown = Self::short_type_name(type_name);
+        let written = fn_call.args.len();
+
+        // The constructors declared with the type, read in its namespace.
+        let namespace = type_name
+            .rsplit_once('/')
+            .map_or(self.context.current_namespace.clone(), |(ns, _)| {
+                ns.to_string()
+            });
+        // Inside the type's own custom constructors, the call is its
+        // default constructor.
+        let own_constructor = self.constructing_type.as_deref().is_some_and(|building| {
+            building == type_name
+                || (!type_name.contains('/') && Self::short_type_name(building) == type_name)
+        });
+        let mut custom: Vec<FunctionSignature> = self
+            .custom_constructor_defs
+            .get(type_name)
+            .filter(|_| !own_constructor)
+            .cloned()
+            .unwrap_or_default()
+            .iter()
+            .map(|def| FunctionSignature {
+                return_type: t.clone(),
+                parameter_types: def
+                    .args
+                    .args
+                    .iter()
+                    .map(|arg| match &arg.type_annotation {
+                        Some(annotation) => self.parse_type_annotation_in(annotation, &namespace),
+                        None => TypeExpr::Any,
+                    })
+                    .collect(),
+                variadic: def.args.variadic,
+                nominal_return: None,
+            })
+            .collect();
+        // A function named after the type (`Label fn (text: Str)`) is a
+        // constructor too.
+        if !own_constructor && let Some(sigs) = self.context.get_function_signature(type_name) {
+            for sig in sigs {
+                if !custom
+                    .iter()
+                    .any(|known| known.parameter_types == sig.parameter_types)
+                {
+                    custom.push(sig.clone());
+                }
+            }
+        }
+        let required = fields
+            .values()
+            .filter(|field| !Self::type_admits_null(field))
+            .count();
+        // Every type's default constructor takes one value, whatever
+        // custom constructors it has.
+        let default_takes = |count: usize| match count {
+            1 => true,
+            0 => is_struct && required == 0,
+            _ => false,
+        };
+        let custom_fitting: Vec<&FunctionSignature> = custom
+            .iter()
+            .filter(|sig| Self::arity_fits(sig, written, false))
+            .collect();
+        if custom_fitting.is_empty() && !default_takes(written) {
+            let mut arities: Vec<String> = custom
+                .iter()
+                .map(|sig| {
+                    let count = sig.parameter_types.len();
+                    if sig.variadic {
+                        format!("{}+", count.saturating_sub(1))
+                    } else {
+                        count.to_string()
+                    }
+                })
+                .collect();
+            arities.push("1".to_string());
+            arities.sort();
+            arities.dedup();
+            let expected = arities
+                .first()
+                .and_then(|a| a.trim_end_matches('+').parse().ok())
+                .unwrap_or(1);
+            let message = format!(
+                "Constructor '{shown}' expects {} argument(s), but {written} were provided",
+                arities.join(" or ")
+            );
+            self.errors.errors.push(CompilerError::ArityMismatch {
+                func_name: shown,
+                expected,
+                actual: written,
+                message,
+                location: fn_call
+                    .src
+                    .as_ref()
+                    .map(|s| self.source_to_error_location(s)),
+            });
+            return;
+        }
+
+        let ([arg], [actual]) = (fn_call.args.as_slice(), arg_types) else {
+            // Several arguments: only a custom constructor takes them.
+            self.check_custom_constructor_arguments(fn_call, arg_types, &shown, &custom_fitting);
+            return;
+        };
+        // A value an arrow converts to the type: `Dec(measurement)` with
+        // `Measurement -> Dec`.
+        if self.coercion_available(actual, t) {
+            return;
+        }
+        // A Map goes to a record's default constructor, unless a
+        // constructor of its own takes a Map, by the rule the compiler
+        // sends it by (`named_args::map_parameter`).
+        let is_map = matches!(actual, TypeExpr::Record { .. } | TypeExpr::Map(_, _));
+        let custom_takes_map = !own_constructor
+            && self
+                .custom_constructor_defs
+                .get(type_name)
+                .is_some_and(|constructors| {
+                    constructors
+                        .iter()
+                        .any(|constructor| super::named_args::map_parameter(constructor).is_some())
+                });
+        // So does a type declared only by its constructors, whose default
+        // constructor takes a Map.
+        if is_map && !custom_takes_map && (is_struct || !built_in_base) {
+            if is_struct {
+                self.check_record_argument(fn_call, &shown, &fields, &arg.value, actual);
+            }
+            return;
+        }
+        if !custom_fitting.is_empty() {
+            let default_accepts = default_takes(1)
+                && (self.types_are_compatible(t, actual) || matches!(actual, TypeExpr::Any));
+            if !default_accepts {
+                self.check_custom_constructor_arguments(
+                    fn_call,
+                    arg_types,
+                    &shown,
+                    &custom_fitting,
+                );
+            }
+            return;
+        }
+        if is_struct {
+            // A record's default constructor takes a Map of its fields, or
+            // a value an arrow converts. Other user types are left to the
+            // nominal checks.
+            if Self::is_built_in(actual)
+                && !matches!(actual, TypeExpr::Map(_, _))
+                && !self.coercion_available(actual, t)
+            {
+                self.report_constructor_mismatch(
+                    fn_call,
+                    &arg.value,
+                    &shown,
+                    None,
+                    &TypeExpr::Map(Box::new(TypeExpr::Any), Box::new(TypeExpr::Any)),
+                    actual,
+                );
+            }
+            return;
+        }
+        // A type over a built-in one: a scalar literal is reported by
+        // `check_declared_type_literal`.
+        if !Self::is_scalar_literal(&arg.value) {
+            self.check_constructor_value(fn_call, &shown, t, arg, actual);
+        }
+    }
+
+    /// Check the arguments of a call that only a type's own constructors of
+    /// the call's arity take. Reported when none takes them.
+    fn check_custom_constructor_arguments(
+        &mut self,
+        fn_call: &FnCall,
+        arg_types: &[TypeExpr],
+        shown: &str,
+        signatures: &[&FunctionSignature],
+    ) {
+        let mut best: Option<Vec<(usize, TypeExpr, TypeExpr)>> = None;
+        for sig in signatures {
+            let mut mismatches = Vec::new();
+            for (i, (arg, actual)) in fn_call.args.iter().zip(arg_types).enumerate() {
+                let Some(expected) = Self::parameter_at(sig, i) else {
+                    continue;
+                };
+                let expected = match expected {
+                    TypeExpr::Lazy(inner) | TypeExpr::Variadic(inner) => (**inner).clone(),
+                    other => other.clone(),
+                };
+                let fits = self.types_are_compatible(&expected, actual)
+                    || Self::literal_type_of_value(&arg.value)
+                        .is_some_and(|lit| self.types_are_compatible(&expected, &lit))
+                    || self.coercion_available(actual, &expected);
+                if !fits {
+                    mismatches.push((i, expected, actual.clone()));
+                }
+            }
+            if mismatches.is_empty() {
+                return;
+            }
+            if best.as_ref().is_none_or(|b| mismatches.len() < b.len()) {
+                best = Some(mismatches);
+            }
+        }
+        for (i, expected, actual) in best.unwrap_or_default() {
+            let arg = &fn_call.args[i];
+            self.report_constructor_mismatch(fn_call, &arg.value, shown, None, &expected, &actual);
+        }
+    }
+
+    /// Check a constructor's one argument against the type it takes.
+    fn check_constructor_value(
+        &mut self,
+        fn_call: &FnCall,
+        shown: &str,
+        expected: &TypeExpr,
+        arg: &crate::lang::ast::FnCallArg,
+        actual: &TypeExpr,
+    ) {
+        if !self.field_type_is_certain(expected) {
+            return;
+        }
+        let expected = &Self::erase_collection_items(expected);
+        let is_number = |t: &TypeExpr| matches!(t, TypeExpr::Int | TypeExpr::Dec);
+        let fits = self.types_are_compatible(expected, actual)
+            || Self::literal_type_of_value(&arg.value)
+                .is_some_and(|lit| self.types_are_compatible(expected, &lit))
+            || self.coercion_available(actual, expected)
+            // An exact number converts.
+            || (is_number(actual) && Self::accepts(expected, &is_number));
+        if !fits {
+            self.report_constructor_mismatch(fn_call, &arg.value, shown, None, expected, actual);
+        }
+    }
+
+    /// `ty` with its collections' item types left out. The runtime converts
+    /// a collection's items (an exact `2.0` to an `Int`, a Map's keys to its
+    /// key type), so a constructor check only tells the collection itself.
+    fn erase_collection_items(ty: &TypeExpr) -> TypeExpr {
+        match ty {
+            TypeExpr::Vec(_) => TypeExpr::Vec(Box::new(TypeExpr::Any)),
+            TypeExpr::Map(_, _) => TypeExpr::Map(Box::new(TypeExpr::Any), Box::new(TypeExpr::Any)),
+            TypeExpr::Optional(inner) => {
+                TypeExpr::Optional(Box::new(Self::erase_collection_items(inner)))
+            }
+            TypeExpr::Union(members) => {
+                TypeExpr::Union(members.iter().map(Self::erase_collection_items).collect())
+            }
+            other => other.clone(),
+        }
+    }
+
+    /// Whether a field of type `ty` takes only the values its type says. A
+    /// record with constructors of its own (`PlainDate` parses a `Str`)
+    /// takes what they take, which is left to the runtime.
+    fn field_type_is_certain(&self, ty: &TypeExpr) -> bool {
+        match ty {
+            TypeExpr::Named(name) => {
+                if !self.is_record_type(ty) {
+                    return false;
+                }
+                // Its constructors are declared under its qualified name. A
+                // name that resolves to no declaration is left uncertain.
+                self.declared_type_fqn(name).is_some_and(|qualified| {
+                    !self.custom_constructors.contains(&qualified)
+                        && !self.context.functions.contains_key(&qualified)
+                })
+            }
+            TypeExpr::Optional(inner) => self.field_type_is_certain(inner),
+            // Checked as a bare collection (`erase_collection_items`).
+            TypeExpr::Vec(_) | TypeExpr::Map(_, _) => true,
+            TypeExpr::Union(members) => members.iter().all(|m| self.field_type_is_certain(m)),
+            TypeExpr::Null | TypeExpr::Literal(LiteralType::Null) => true,
+            other => Self::is_built_in(other),
+        }
+    }
+
+    /// Check the Map a record's default constructor is given against the
+    /// record's declared `fields`. A Map literal's literal entries are
+    /// checked, and every required field it leaves out is reported. A known
+    /// record given by name has its known fields checked.
+    fn check_record_argument(
+        &mut self,
+        fn_call: &FnCall,
+        shown: &str,
+        fields: &AHashMap<String, TypeExpr>,
+        arg: &Value,
+        actual: &TypeExpr,
+    ) {
+        let literal_entries = match arg {
+            Value::Val(Val::Map(entries), _) => Some(entries),
+            _ => None,
+        };
+        let TypeExpr::Record { fields: given, .. } = actual else {
+            return;
+        };
+        let mut names: Vec<&String> = fields.keys().collect();
+        names.sort();
+        let mut missing = Vec::new();
+        for name in names {
+            let expected = &fields[name];
+            let Some(given_type) = given.get(name) else {
+                if literal_entries.is_some() && !Self::type_admits_null(expected) {
+                    missing.push(name.clone());
+                }
+                continue;
+            };
+            // A variant built in the literal (`{n: E.A(5)}`) is that
+            // variant, though the literal's own type leaves it out.
+            let boxed_variant = literal_entries
+                .and_then(|entries| entries.get(&Val::from(name.as_str())))
+                .and_then(|value| self.boxed_variant_type(value));
+            let given_type = boxed_variant.as_ref().unwrap_or(given_type);
+            // A literal entry's type is exact; another entry's is known
+            // only outside a body.
+            let literal = literal_entries.and_then(|entries| {
+                entries
+                    .get(&Val::from(name.as_str()))
+                    .filter(|value| !matches!(value, Val::Box(_)))
+            });
+            if literal.is_none()
+                && boxed_variant.is_none()
+                && self.in_fn_body > 0
+                && !self.is_definite_argument(None, given_type)
+            {
+                continue;
+            }
+            // A literal union or a refinement checks its literals in
+            // `constraint_checks`.
+            if !self.field_type_is_certain(expected) {
+                continue;
+            }
+            let expected = &Self::erase_collection_items(expected);
+            let precise = match literal {
+                Some(val @ (Val::Str(_) | Val::Int(_) | Val::Bool(_))) => {
+                    Self::literal_type_of_value(&Value::Val(val.clone(), None))
+                        .unwrap_or_else(|| given_type.clone())
+                }
+                _ => given_type.clone(),
+            };
+            let is_number = |t: &TypeExpr| matches!(t, TypeExpr::Int | TypeExpr::Dec);
+            let fits = self.types_are_compatible(expected, &precise)
+                || self.types_are_compatible(expected, given_type)
+                || self.coercion_available(given_type, expected)
+                || (is_number(given_type) && Self::accepts(expected, &is_number));
+            if !fits {
+                self.report_constructor_mismatch(
+                    fn_call,
+                    arg,
+                    shown,
+                    Some(name),
+                    expected,
+                    given_type,
+                );
+            }
+        }
+        if missing.is_empty() {
+            return;
+        }
+        let list = missing
+            .iter()
+            .map(|name| format!("`{name}`"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let location = fn_call
+            .src
+            .as_ref()
+            .map(|s| self.source_to_error_location(s));
+        if self.errors.errors.iter().any(|e| {
+            matches!(e, CompilerError::Constraint { code: "missing-field", location: l, .. } if *l == location)
+        }) {
+            return;
+        }
+        self.errors.errors.push(CompilerError::Constraint {
+            code: "missing-field",
+            message: format!(
+                "`{shown}` requires {} {list}, which this Map leaves out",
+                if missing.len() == 1 {
+                    "field"
+                } else {
+                    "fields"
+                }
+            ),
+            help: Some("add the field, or declare it optional with `?`".to_string()),
+            warning: false,
+            location,
+        });
+    }
+
+    /// The variant a Map or Vec literal entry constructs, `E.A(5)`, read
+    /// off the call without inferring it again.
+    fn boxed_variant_type(&self, value: &Val) -> Option<TypeExpr> {
+        let Val::Box(boxed) = value else {
+            return None;
+        };
+        let any = boxed.as_any();
+        let call = any.downcast_ref::<FnCall>().or_else(|| {
+            match any.downcast_ref::<crate::lang::ast::AstNode>() {
+                Some(crate::lang::ast::AstNode(Value::FnCall(call))) => Some(call),
+                _ => None,
+            }
+        })?;
+        self.variant_value_type(&call.function)
+    }
+
+    /// `TypeMismatch` for a constructor argument, or one field of it.
+    fn report_constructor_mismatch(
+        &mut self,
+        fn_call: &FnCall,
+        arg: &Value,
+        shown: &str,
+        field: Option<&str>,
+        expected: &TypeExpr,
+        actual: &TypeExpr,
+    ) {
+        let position = fn_call
+            .args
+            .iter()
+            .find(|a| std::ptr::eq(&a.value, arg))
+            .and_then(|a| a.src.as_ref())
+            .or(fn_call.src.as_ref());
+        let location = position.map(|s| self.source_to_error_location(s));
+        // Inside a body only a literal's type is trusted (see `in_fn_body`).
+        if field.is_none() && self.in_fn_body > 0 && !self.is_definite_argument(Some(arg), actual) {
+            return;
+        }
+        let what = match field {
+            Some(field) => format!("constructor of '{shown}' field `{field}`"),
+            None => format!("constructor of '{shown}'"),
+        };
+        let message = format!("Type mismatch in {what}: expected {expected}, got {actual}");
+        if self.errors.errors.iter().any(|e| {
+            matches!(e, CompilerError::TypeMismatch { message: m, location: l, .. }
+                if *m == message && *l == location)
+        }) {
+            return;
+        }
+        self.errors.errors.push(CompilerError::TypeMismatch {
+            expected: expected.to_string(),
+            actual: actual.to_string(),
+            var_name: field.map(str::to_string),
+            message,
+            location,
+        });
+    }
+
+    /// The qualified name a call reaches when it may be a conversion
+    /// (`::hot::type/Str`): a qualified name through any namespace alias,
+    /// or a bare name of a core type that nothing in scope rebinds.
+    fn conversion_callee(&self, fn_call: &FnCall) -> Option<String> {
+        let func_name = self.extract_function_name(fn_call)?;
+        if func_name.starts_with("::") {
+            return Some(
+                self.resolve_aliased_function_name(&func_name)
+                    .unwrap_or(func_name),
+            );
+        }
+        let Value::Ref(Ref::Var(var_ref)) = &*fn_call.function else {
+            return None;
+        };
+        if var_ref.var.deep_path.is_some()
+            || self.context.is_shadowing_local(&func_name)
+            || self.namespace_callee(fn_call).is_some()
+        {
+            return None;
+        }
+        self.core_types
+            .get(&func_name)
+            .filter(|qualified| qualified.starts_with("::hot::type/"))
+            .cloned()
+    }
+
+    /// Whether a `::hot::type` conversion takes any number of values, as
+    /// `Vec(1, 2, 3)` does.
+    fn is_variadic_conversion(&self, qualified: &str) -> bool {
+        self.custom_constructor_defs
+            .get(qualified)
+            .is_some_and(|defs| {
+                defs.iter()
+                    .any(|def| def.args.variadic || def.args.args.len() != 1)
+            })
+    }
+
     /// Report a scalar literal that the constructor of a type declared over a
     /// built-in one refuses: `Meters("x")` for `Meters type Int`. A number
     /// isn't reported, as the constructor converts it when nothing is lost,
     /// and neither is an argument a declared constructor may take.
     fn check_declared_type_literal(
         &mut self,
-        fn_call: &FnCall,
-        arg_types: &[TypeExpr],
+        literal: &Value,
+        actual: &TypeExpr,
+        src: Option<Source>,
         type_name: &str,
         declared: &TypeExpr,
     ) {
-        let ([arg], [actual]) = (fn_call.args.as_slice(), arg_types) else {
-            return;
-        };
-        if self.in_pipe_flow
-            || !Self::is_scalar_literal(&arg.value)
+        // A function named after the type (`Meters fn (s: Str)`) is a
+        // constructor too, as `check_constructor_arguments` reads it.
+        if !Self::is_scalar_literal(literal)
             || self.custom_constructors.contains(type_name)
+            || self.context.get_function_signature(type_name).is_some()
         {
             return;
         }
@@ -5778,8 +8311,7 @@ impl TypeChecker {
                 expected,
                 actual
             ),
-            location: arg
-                .src
+            location: src
                 .as_ref()
                 .map(|s| self.source_to_error_location(s))
                 .or_else(|| self.create_error_location_for_function_call(type_name)),
@@ -5816,7 +8348,23 @@ impl TypeChecker {
         let saved_pipe = std::mem::replace(&mut self.in_pipe_flow, false);
         let arg_type = self.infer_value_type(arg);
         self.in_pipe_flow = saved_pipe;
-        arg_type
+        // A type's name passed as a value is its constructor.
+        let written = match arg {
+            Value::Ref(Ref::Var(var_ref))
+                if var_ref.var.deep_path.is_none()
+                    && !self.context.is_shadowing_local(var_ref.var.sym.name()) =>
+            {
+                Some(var_ref.var.sym.name())
+            }
+            Value::Ref(Ref::Ns(ns_ref)) => ns_ref
+                .function_name
+                .as_deref()
+                .filter(|name| !name.contains('.')),
+            _ => None,
+        };
+        written
+            .and_then(|name| self.constructor_reference_type(name, &arg_type))
+            .unwrap_or(arg_type)
     }
 
     /// The qualified name of what a call by bare name reaches when the
@@ -5833,11 +8381,12 @@ impl TypeChecker {
         if var_ref.var.deep_path.is_some() {
             return None;
         }
-        let mut qualified = format!(
-            "{}/{}",
-            self.context.current_namespace,
-            var_ref.var.sym.name()
-        );
+        let namespace = &self.context.current_namespace;
+        let name = var_ref.var.sym.name();
+        let mut qualified = String::with_capacity(namespace.len() + 1 + name.len());
+        qualified.push_str(namespace);
+        qualified.push('/');
+        qualified.push_str(name);
         if !self.qualified_variables.contains_key(&qualified)
             && self.context.get_function_signature(&qualified).is_none()
         {
@@ -5859,11 +8408,11 @@ impl TypeChecker {
     /// aliases (e.g. `length` lives in both `::hot::coll` and
     /// `::hot::str`), so the type checker accepts the call when ANY
     /// available signature matches.
-    fn core_signatures(&self, name: &str) -> Option<Vec<FunctionSignature>> {
+    fn core_signatures(&self, name: &str) -> Option<std::sync::Arc<Vec<FunctionSignature>>> {
         if !self.project_declares_core(name)
-            && let Some(built_in) = self.context.get_function_signature(name)
+            && let Some(built_in) = self.context.function_signatures(name)
         {
-            return Some(built_in.clone());
+            return Some(built_in);
         }
         let qualifieds = self.core_variables.get(name)?;
         let combined: Vec<FunctionSignature> = qualifieds
@@ -5872,7 +8421,7 @@ impl TypeChecker {
             .flatten()
             .cloned()
             .collect();
-        (!combined.is_empty()).then_some(combined)
+        (!combined.is_empty()).then(|| std::sync::Arc::new(combined))
     }
 
     /// Whether a project declares a core function `name` of its own. Every
@@ -5914,6 +8463,10 @@ impl TypeChecker {
 
         let mut first_param_types: Option<Vec<TypeExpr>> = None;
         let mut first_return_type: Option<TypeExpr> = None;
+        // A function defined inside a body is reported by its own name,
+        // not the enclosing definition's.
+        let nested_name = self.nested_fn_name.take();
+        let nested = self.in_fn_body > 0;
 
         for fn_def in fn_defs {
             // Extract parameter types from type annotations.
@@ -5927,7 +8480,8 @@ impl TypeChecker {
 
             for arg in &fn_def.args.args {
                 let param_type = if let Some(type_annotation) = &arg.type_annotation {
-                    self.parse_type_annotation(type_annotation, None)
+                    let src = arg.var.src.clone().or_else(|| self.current_def_src.clone());
+                    self.parse_type_annotation(type_annotation, src.as_ref())
                 } else {
                     TypeExpr::Any
                 };
@@ -5937,6 +8491,7 @@ impl TypeChecker {
                 if arg.lazy {
                     self.context.mark_lazy_param(&name);
                 }
+                let param_type = Self::bound_parameter_type(&fn_def.args, arg, param_type);
                 self.context.add_parameter(name, param_type);
             }
 
@@ -5966,16 +8521,24 @@ impl TypeChecker {
             // ending in a call (Any), which `warn_annotation_mismatch`
             // skips, so this only fires on statically certain bodies.
             if let Some(ret_ann) = &fn_def.return_type {
-                let constraint = self.parse_type_annotation(ret_ann, None);
-                let def_name = self
-                    .current_def
-                    .clone()
-                    .unwrap_or_else(|| "function".to_string());
+                // Unresolved names were reported above, as warnings.
+                let constraint = self.parse_type_annotation_quiet(ret_ann);
+                let def_name = if nested {
+                    nested_name
+                        .as_ref()
+                        .map(|(name, _)| name.clone())
+                        .unwrap_or_else(|| "anonymous function".to_string())
+                } else {
+                    self.current_def
+                        .clone()
+                        .unwrap_or_else(|| "function".to_string())
+                };
                 let src = fn_def
                     .args
                     .args
                     .first()
                     .and_then(|a| a.var.src.clone())
+                    .or_else(|| nested_name.as_ref().and_then(|(_, src)| src.clone()))
                     .or_else(|| self.current_def_src.clone());
                 self.warn_annotation_mismatch(
                     &def_name,
@@ -6000,6 +8563,11 @@ impl TypeChecker {
             }
         }
 
+        // A function of several arities isn't any one of them: it is a
+        // plain `Fn`, which a `Fn<...>` parameter takes.
+        if fn_defs.len() > 1 {
+            return self.parse_type_annotation_quiet("Fn");
+        }
         TypeExpr::Function(
             first_param_types.unwrap_or_default(),
             Box::new(first_return_type.unwrap_or(TypeExpr::Any)),
@@ -6055,83 +8623,131 @@ impl TypeChecker {
         let expected_source_type = self.parse_type_annotation(source_type, None);
         let expected_return_type = self.parse_type_annotation(target_type, None);
 
-        // Extract the function definition from the implementation
-        // The parser has already filled in inferred types from source_type/target_type
+        // Extract the function definitions from the implementation. The
+        // parser has already filled in inferred types from
+        // source_type/target_type. Every arity is checked the same way.
         if let Value::Fn(fn_defs) = &type_impl.implementation
-            && let Some(fn_def) = fn_defs.first()
+            && !fn_defs.is_empty()
         {
-            // Best-effort source location for InvalidImplementation diagnostics:
-            // the first parameter's var span typically falls within the
-            // `Source -> Target fn (param) { ... }` declaration, so editors
-            // can highlight the problematic implementation.
-            let impl_location = fn_def
-                .args
-                .args
-                .first()
-                .and_then(|a| a.var.src.as_ref())
-                .map(|s| self.source_to_error_location(s));
-
-            // Build parameter types from annotations (now always present due to parser inference)
-            let mut parameter_types = Vec::new();
-            for (i, arg) in fn_def.args.args.iter().enumerate() {
-                let param_type = if let Some(type_annotation) = &arg.type_annotation {
-                    let declared_type = self.parse_type_annotation(type_annotation, None);
-
-                    // For the first argument, validate it's compatible with source_type
-                    if i == 0 && !self.types_are_compatible(&declared_type, &expected_source_type) {
-                        let arg_location = arg
-                            .var
-                            .src
-                            .as_ref()
-                            .map(|s| self.source_to_error_location(s))
-                            .or_else(|| impl_location.clone());
-                        self.errors.errors.push(CompilerError::InvalidImplementation {
-                            source_type: source_type.clone(),
-                            target_type: target_type.clone(),
-                            reason: format!(
-                                "Implementation parameter type {} is not compatible with source type {}",
-                                declared_type, expected_source_type
-                            ),
-                            location: arg_location,
-                        });
-                    }
-                    declared_type
-                } else {
-                    TypeExpr::Any
-                };
-
-                // Add parameter to context for body type-checking
-                let var_name = arg.var.sym.name().to_string();
-                self.context.add_variable(var_name, param_type.clone());
-                parameter_types.push(param_type);
+            let mut first_type = None;
+            for fn_def in fn_defs {
+                let fn_type = self.check_implementation_arity(
+                    type_impl,
+                    fn_def,
+                    &expected_source_type,
+                    &expected_return_type,
+                );
+                first_type.get_or_insert(fn_type);
             }
+            return first_type.unwrap_or(TypeExpr::Any);
+        }
 
-            // Get the return type from annotation (now always present due to parser inference)
-            let declared_return_type = if let Some(return_type_annotation) = &fn_def.return_type {
-                let declared = self.parse_type_annotation(return_type_annotation, None);
+        // Fallback for non-function implementations
+        self.infer_value_type(&type_impl.implementation)
+    }
 
-                // Validate declared return type matches target_type
-                if !self.types_are_compatible(&declared, &expected_return_type) {
-                    self.errors
-                        .errors
-                        .push(CompilerError::InvalidImplementation {
-                            source_type: source_type.clone(),
-                            target_type: target_type.clone(),
-                            reason: format!(
-                                "Implementation declares return type {}, but should return {}",
-                                declared, expected_return_type
-                            ),
-                            location: impl_location.clone(),
-                        });
+    /// Check one arity of an arrow implementation: its first parameter
+    /// against the source type, and its declared return type and its body
+    /// against the target type. The parameters are bound in a scope of
+    /// their own, as a function's are, so they don't leak into the code
+    /// around the arrow.
+    fn check_implementation_arity(
+        &mut self,
+        type_impl: &crate::lang::ast::TypeImplementation,
+        fn_def: &FnDef,
+        expected_source_type: &TypeExpr,
+        expected_return_type: &TypeExpr,
+    ) -> TypeExpr {
+        let source_type = &type_impl.source_type;
+        let target_type = &type_impl.target_type;
+        // Best-effort source location for InvalidImplementation diagnostics:
+        // the first parameter's var span typically falls within the
+        // `Source -> Target fn (param) { ... }` declaration, so editors
+        // can highlight the problematic implementation.
+        let impl_location = fn_def
+            .args
+            .args
+            .first()
+            .and_then(|a| a.var.src.as_ref())
+            .map(|s| self.source_to_error_location(s))
+            .or_else(|| {
+                type_impl
+                    .src
+                    .as_ref()
+                    .map(|s| self.source_to_error_location(s))
+            });
+
+        self.context.push_scope();
+        self.in_fn_body += 1;
+        let saved_pipe = std::mem::replace(&mut self.in_pipe_flow, false);
+
+        // Build parameter types from annotations (now always present due to parser inference)
+        let mut parameter_types = Vec::new();
+        for (i, arg) in fn_def.args.args.iter().enumerate() {
+            let param_type = if let Some(type_annotation) = &arg.type_annotation {
+                let src = arg.var.src.clone().or_else(|| self.current_def_src.clone());
+                let declared_type = self.parse_type_annotation(type_annotation, src.as_ref());
+
+                // For the first argument, validate it's compatible with source_type
+                if i == 0 && !self.types_are_compatible(&declared_type, expected_source_type) {
+                    let arg_location = arg
+                        .var
+                        .src
+                        .as_ref()
+                        .map(|s| self.source_to_error_location(s))
+                        .or_else(|| impl_location.clone());
+                    self.errors.errors.push(CompilerError::InvalidImplementation {
+                        source_type: source_type.clone(),
+                        target_type: target_type.clone(),
+                        reason: format!(
+                            "Implementation parameter type {} is not compatible with source type {}",
+                            declared_type, expected_source_type
+                        ),
+                        location: arg_location,
+                    });
                 }
-                declared
+                declared_type
             } else {
-                expected_return_type.clone()
+                TypeExpr::Any
             };
 
-            // Type-check the function body and verify it matches the expected return type
-            let body_type = self.infer_fn_body(fn_def, &parameter_types);
-            if !self.types_are_compatible(&declared_return_type, &body_type) {
+            let var_name = arg.var.sym.name().to_string();
+            if arg.lazy {
+                self.context.mark_lazy_param(&var_name);
+            }
+            self.context.add_parameter(var_name, param_type.clone());
+            parameter_types.push(param_type);
+        }
+
+        // Get the return type from annotation (now always present due to parser inference)
+        let declared_return_type = if let Some(return_type_annotation) = &fn_def.return_type {
+            let declared = self.parse_type_annotation(return_type_annotation, None);
+
+            // Validate declared return type matches target_type
+            if !self.types_are_compatible(&declared, expected_return_type) {
+                self.errors
+                    .errors
+                    .push(CompilerError::InvalidImplementation {
+                        source_type: source_type.clone(),
+                        target_type: target_type.clone(),
+                        reason: format!(
+                            "Implementation declares return type {}, but should return {}",
+                            declared, expected_return_type
+                        ),
+                        location: impl_location.clone(),
+                    });
+            }
+            declared
+        } else {
+            expected_return_type.clone()
+        };
+
+        // Type-check the function body. What it returns is what the arrow
+        // converts to, so it must fit the target, whatever the arity
+        // declares (`: Any` doesn't widen the target).
+        let body_type = self.infer_fn_body(fn_def, &parameter_types);
+        for expected in [&declared_return_type, expected_return_type] {
+            if !self.types_are_compatible(expected, &body_type) {
                 self.errors
                     .errors
                     .push(CompilerError::InvalidImplementation {
@@ -6139,18 +8755,19 @@ impl TypeChecker {
                         target_type: target_type.clone(),
                         reason: format!(
                             "Implementation body returns {}, but should return {}",
-                            body_type, declared_return_type
+                            body_type, expected
                         ),
                         location: impl_location.clone(),
                     });
+                break;
             }
-
-            // Return the function type
-            return TypeExpr::Function(parameter_types, Box::new(declared_return_type));
         }
 
-        // Fallback for non-function implementations
-        self.infer_value_type(&type_impl.implementation)
+        self.in_pipe_flow = saved_pipe;
+        self.in_fn_body -= 1;
+        self.context.pop_scope();
+
+        TypeExpr::Function(parameter_types, Box::new(declared_return_type))
     }
 
     /// Process a type definition and validate generic parameters.
@@ -6209,6 +8826,10 @@ impl TypeChecker {
             }
         }
 
+        if let Some(constructors) = &type_def.constructor_functions {
+            self.check_constructor_bodies(&type_name, constructors);
+        }
+
         // Capture enum metadata so `match` exhaustiveness can be enforced.
         // The pre-pass may have already registered this enum (and even
         // enrolled open-enum variants from arrow declarations); merging
@@ -6217,9 +8838,90 @@ impl TypeChecker {
         // No `Var.src` available at this call site (the pre-pass already
         // produced a located diagnostic if applicable, so passing `None`
         // here just avoids duplicating the error).
+        // The pre-pass registered this declaration already and reported its
+        // openness problems, with their location.
+        let errors = self.errors.errors.len();
         self.register_enum_metadata(&type_name, &ns_for_enum, type_def, None);
+        let mut index = errors;
+        while index < self.errors.errors.len() {
+            if matches!(
+                self.errors.errors[index],
+                CompilerError::OpenLiteralUnionMismatch { .. }
+            ) {
+                self.errors.errors.remove(index);
+            } else {
+                index += 1;
+            }
+        }
 
         TypeExpr::Named(type_name)
+    }
+
+    /// Walk a type's custom constructors (`Money type fn (c: Int) {...}`)
+    /// as function bodies are walked, with their parameters bound, so the
+    /// calls in them are checked. A record's constructor returns the Map it
+    /// is built from, and a constructor of a type over a built-in one a
+    /// value of that type: a body that can't be one gets an
+    /// `annotation-mismatch` warning.
+    fn check_constructor_bodies(&mut self, type_name: &str, constructors: &[FnDef]) {
+        let qualified = format!("{}/{}", self.context.current_namespace, type_name);
+        let built = match self.named_type_definition(&qualified) {
+            Some(td) if td.is_struct => Some(TypeExpr::Map(
+                Box::new(TypeExpr::Any),
+                Box::new(TypeExpr::Any),
+            )),
+            Some(td) if td.is_enum || td.is_literal_union => None,
+            _ => self
+                .qualified_types
+                .get(&qualified)
+                .filter(|base| Self::is_built_in(base))
+                .cloned(),
+        };
+        let saved_constructing = self.constructing_type.replace(qualified.clone());
+        for constructor in constructors {
+            if let Some(ret_ann) = &constructor.return_type {
+                self.warn_unresolved_type_names(ret_ann);
+            }
+            self.context.push_scope();
+            let mut parameter_types = Vec::new();
+            for arg in &constructor.args.args {
+                let param_type = match &arg.type_annotation {
+                    Some(annotation) => {
+                        self.parse_type_annotation(annotation, arg.var.src.as_ref())
+                    }
+                    None => TypeExpr::Any,
+                };
+                let name = arg.var.sym.name().to_string();
+                if arg.lazy {
+                    self.context.mark_lazy_param(&name);
+                }
+                let bound = Self::bound_parameter_type(&constructor.args, arg, param_type.clone());
+                self.context.add_parameter(name, bound);
+                parameter_types.push(param_type);
+            }
+            self.in_fn_body += 1;
+            let saved_pipe = std::mem::replace(&mut self.in_pipe_flow, false);
+            let body_type = self.infer_fn_body(constructor, &parameter_types);
+            self.in_pipe_flow = saved_pipe;
+            self.in_fn_body -= 1;
+            self.context.pop_scope();
+            if let Some(built) = &built {
+                let src = constructor
+                    .args
+                    .args
+                    .first()
+                    .and_then(|a| a.var.src.clone())
+                    .or_else(|| self.current_def_src.clone());
+                self.warn_annotation_mismatch(
+                    type_name,
+                    type_name,
+                    built,
+                    &body_type,
+                    src.as_ref(),
+                );
+            }
+        }
+        self.constructing_type = saved_constructing;
     }
 
     /// `unresolved-type` warning for each type name in a declaration's
@@ -6255,9 +8957,29 @@ impl TypeChecker {
         }
     }
 
+    /// Parse an annotation whose unresolved names were already reported.
+    fn parse_type_annotation_quiet(&mut self, annotation: &str) -> TypeExpr {
+        let errors = self.errors.errors.len();
+        let parsed = self.parse_type_annotation(annotation, None);
+        let mut index = errors;
+        while index < self.errors.errors.len() {
+            if matches!(
+                self.errors.errors[index],
+                CompilerError::UnresolvedType { .. }
+            ) {
+                self.errors.errors.remove(index);
+            } else {
+                index += 1;
+            }
+        }
+        parsed
+    }
+
     /// Where `name` first appears in the definition being checked, from
     /// the definition's start; the definition itself when it doesn't.
     fn definition_location_of(&self, name: &str) -> Option<ErrorLocation> {
+        // The source holds a body's type by the name it is written with.
+        let name = local_names::written_name(name);
         let src = self.current_def_src.as_ref()?;
         let file = src.file.as_ref();
         let content = file.and_then(|file| self.errors.source_cache.get(file));
@@ -6280,8 +9002,13 @@ impl TypeChecker {
     /// Check if a type annotation references an undeclared generic parameter
     fn is_undeclared_generic_type(&self, type_annotation: &str) -> bool {
         // Simple heuristic: single uppercase letter likely indicates a generic type parameter
-        // In a more sophisticated system, we'd track declared generic parameters
-        type_annotation.len() == 1 && type_annotation.chars().next().unwrap().is_ascii_uppercase()
+        // In a more sophisticated system, we'd track declared generic parameters.
+        // A one-letter name a type declaration gives (`A type { n: Int }`)
+        // is that type.
+        type_annotation.len() == 1
+            && type_annotation.chars().next().unwrap().is_ascii_uppercase()
+            && self.try_resolve_local_type(type_annotation).is_none()
+            && self.try_resolve_core_type(type_annotation).is_none()
     }
 
     /// Parse and resolve a type annotation using proper lexical scoping
@@ -6296,7 +9023,11 @@ impl TypeChecker {
 
         // Handle union types with pipe syntax (e.g., "Int | Dec" -> Union([Int, Dec])).
         // A `|` inside `<...>` or a string literal doesn't split.
-        let parts = crate::lang::ast::split_top_level(annotation, '|');
+        let parts = if annotation.contains('|') {
+            crate::lang::ast::split_top_level(annotation, '|')
+        } else {
+            Vec::new()
+        };
         if parts.len() > 1 {
             let type_exprs: Vec<TypeExpr> = parts
                 .iter()
@@ -6314,33 +9045,134 @@ impl TypeChecker {
         if let Some(open_bracket) = annotation.find('<')
             && let Some(close_bracket) = annotation.rfind('>')
         {
-            let base_name = &annotation[..open_bracket];
+            let base_name = annotation[..open_bracket].trim();
             let params_str = &annotation[open_bracket + 1..close_bracket];
+            let parts: Vec<&str> = crate::lang::ast::split_top_level(params_str, ',')
+                .into_iter()
+                .map(str::trim)
+                .filter(|part| !part.is_empty())
+                .collect();
 
             // Handle common generic types
             match base_name {
-                "Vec" => {
-                    let inner_type = self.parse_type_annotation(params_str, source);
+                "Vec" if parts.len() == 1 => {
+                    let inner_type = self.parse_type_annotation(parts[0], source);
                     return TypeExpr::Vec(Box::new(inner_type));
                 }
-                "Map" => {
-                    // Parse Map<Key, Value>
-                    let parts = crate::lang::ast::split_top_level(params_str, ',');
-                    if parts.len() == 2 {
-                        let key_type = self.parse_type_annotation(parts[0], source);
-                        let value_type = self.parse_type_annotation(parts[1], source);
-                        return TypeExpr::Map(Box::new(key_type), Box::new(value_type));
-                    }
+                "Map" if parts.len() == 2 => {
+                    let key_type = self.parse_type_annotation(parts[0], source);
+                    let value_type = self.parse_type_annotation(parts[1], source);
+                    return TypeExpr::Map(Box::new(key_type), Box::new(value_type));
                 }
+                "Vec" | "Map" => {
+                    self.report_generic_arity(
+                        base_name,
+                        if base_name == "Vec" { 1 } else { 2 },
+                        parts.len(),
+                        source,
+                    );
+                    for part in &parts {
+                        let _ = self.parse_type_annotation(part, source);
+                    }
+                    return self
+                        .try_resolve_builtin_type(base_name)
+                        .unwrap_or(TypeExpr::Any);
+                }
+                // `Fn<A, B, R>`: a function taking `A` and `B` and returning
+                // `R`, as the docs write it (`mapper: Fn<Int, Str>`).
+                "Fn" if !parts.is_empty() => {
+                    let mut types: Vec<TypeExpr> = parts
+                        .iter()
+                        .map(|part| self.parse_type_annotation(part, source))
+                        .collect();
+                    let return_type = types.pop().unwrap_or(TypeExpr::Any);
+                    return TypeExpr::Function(types, Box::new(return_type));
+                }
+                // A flow shape annotation: `All<Vec>`, `All<Map>`.
+                "All" => return TypeExpr::Named(annotation.to_string()),
                 _ => {
-                    // Other generic types - return as Named for now
-                    return TypeExpr::Named(annotation.to_string());
+                    // The parameters name types too, as written.
+                    for part in &parts {
+                        let _ = self.parse_type_annotation(part, source);
+                    }
+                    // A built-in type takes no parameters.
+                    if let Some(builtin) = self.try_resolve_builtin_type(base_name)
+                        && base_name != "Any"
+                    {
+                        self.report_generic_arity(base_name, 0, parts.len(), source);
+                        return builtin;
+                    }
+                    // Any other base must name a declared type. Its
+                    // parameters aren't tracked, so it stands for the base.
+                    return match self.resolve_type_annotation(base_name, source) {
+                        TypeExpr::Named(name) if Self::short_type_name(&name) == "Result" => {
+                            TypeExpr::Named(name)
+                        }
+                        // A type a program declares takes no parameters.
+                        TypeExpr::Named(name) if self.declared_outside_hot_std(&name) => {
+                            self.report_generic_arity(base_name, 0, parts.len(), source);
+                            TypeExpr::Named(name)
+                        }
+                        TypeExpr::Any => TypeExpr::Any,
+                        _ => TypeExpr::Named(annotation.to_string()),
+                    };
                 }
             }
         }
 
         // Use proper type resolution instead of hard-coded matching
         self.resolve_type_annotation(annotation, source)
+    }
+
+    /// Whether `name` is a record, enum or variant type declared outside
+    /// hot-std. Such a type has no type parameters.
+    fn declared_outside_hot_std(&self, name: &str) -> bool {
+        let fqn = match self.variant_type_parts(name) {
+            Some((enum_fqn, _)) => enum_fqn,
+            None => match self.declared_type_fqn(name) {
+                Some(fqn)
+                    if self
+                        .context
+                        .types
+                        .get(&fqn)
+                        .is_some_and(|td| td.is_struct || td.is_enum) =>
+                {
+                    fqn
+                }
+                _ => return false,
+            },
+        };
+        fqn.rsplit_once('/')
+            .is_some_and(|(ns, _)| !crate::lang::runtime::native_core::is_hot_std_namespace(ns))
+    }
+
+    /// `InvalidGenericArity` for a generic annotation with the wrong number
+    /// of parameters: `Map<Str>`, `Str<Int>`.
+    fn report_generic_arity(
+        &mut self,
+        type_name: &str,
+        expected: usize,
+        actual: usize,
+        source: Option<&Source>,
+    ) {
+        if expected == actual {
+            return;
+        }
+        let location = source
+            .map(|s| self.source_to_error_location(s))
+            .or_else(|| self.create_error_location_for_type(type_name));
+        let duplicate = self.errors.errors.iter().any(|e| {
+            matches!(e, CompilerError::InvalidGenericArity { type_name: t, location: l, .. }
+                if t == type_name && *l == location)
+        });
+        if !duplicate {
+            self.errors.errors.push(CompilerError::InvalidGenericArity {
+                type_name: type_name.to_string(),
+                expected,
+                actual,
+                location,
+            });
+        }
     }
 
     /// Resolve a type annotation using the same lexical scoping as the compiler/VM
@@ -6360,36 +9192,26 @@ impl TypeChecker {
             return core_type;
         }
 
-        // 3b. Dotted variant annotations like `Shape.Tri`: a variant is
-        //     statically the same shape as its enum (a tagged map). Resolve
-        //     `Enum.Variant` to whatever `Enum` resolves to so user-written
-        //     annotations - and the synthesized return types of bodyless
-        //     `Source -> Enum.Variant` arrows - typecheck without forcing
-        //     us to register every variant as its own top-level type.
+        // 3b. Dotted variant annotations like `Shape.Tri`, and the
+        //     synthesized return types of bodyless `Source -> Enum.Variant`
+        //     arrows, resolve to the variant's own type `::ns/Shape.Tri`.
         if let Some((enum_name, variant_name)) = type_name.split_once('.')
             && !enum_name.is_empty()
             && !variant_name.is_empty()
             && !variant_name.contains('.')
         {
-            // Only accept the dotted form if the enum actually exists and
-            // the named variant is one we know about (declared, or enrolled
-            // via an arrow). Otherwise fall through so the user gets an
-            // UnresolvedType error at the original type_name. The enum may
-            // be qualified (`::app/Shape.Tri`, `::alias/Shape.Tri`);
-            // `context.types` is keyed by short name.
-            let known_enum = self
-                .context
-                .types
-                .get(&Self::short_type_name(enum_name))
-                .filter(|td| td.is_enum && (td.enum_is_open || td.variants.contains(variant_name)))
-                .is_some();
-            if known_enum
-                && let Some(enum_type) = self
-                    .try_resolve_local_type(enum_name)
-                    .or_else(|| self.try_resolve_core_type(enum_name))
-                    .or_else(|| self.try_resolve_namespaced_type(enum_name))
+            // Only accept the dotted form if the enum the name resolves to
+            // (local, imported or core, as the VM resolves it) declares the
+            // variant, or enrolled it through an arrow. Otherwise fall
+            // through so the user gets an UnresolvedType error at the
+            // original type_name. A variant is its own type: a value of
+            // its enum, and not of a sibling variant.
+            if let Some(enum_fqn) = self.enum_fqn(enum_name)
+                && let Some(declaration) = self.context.types.get(&enum_fqn)
+                && declaration.is_enum
+                && declaration.variants.contains(variant_name)
             {
-                return enum_type;
+                return TypeExpr::Named(format!("{enum_fqn}.{variant_name}"));
             }
         }
 
@@ -6410,13 +9232,18 @@ impl TypeChecker {
         }
 
         // Unresolved name — emit an UnresolvedType error so type annotations
-        // like `: NoSuchType` and `: ::ns/NoSuchType` are caught at compile time. Suppress
-        // inside function bodies (see `in_fn_body` docs) until the body-walk
-        // inference paths are fully reliable.
-        if self.in_fn_body == 0 {
-            let location = source
-                .map(|s| self.source_to_error_location(s))
-                .or_else(|| self.create_error_location_for_type(type_name));
+        // like `: NoSuchType` and `: ::ns/NoSuchType` are caught at compile
+        // time, inside function bodies too: a name nothing declares is not
+        // an inference gap. A signature is read more than once, so report
+        // each name at each place once.
+        let location = source
+            .map(|s| self.source_to_error_location(s))
+            .or_else(|| self.create_error_location_for_type(type_name));
+        let duplicate = self.errors.errors.iter().any(|e| {
+            matches!(e, CompilerError::UnresolvedType { type_name: t, location: l, .. }
+                if t == type_name && *l == location)
+        });
+        if !duplicate {
             self.errors.errors.push(CompilerError::UnresolvedType {
                 type_name: type_name.to_string(),
                 namespace: self.context.current_namespace.clone(),
@@ -6495,11 +9322,35 @@ impl TypeChecker {
     /// names don't. Only reached on the fallback path of
     /// `try_resolve_local_type`, after the current-namespace lookup missed.
     fn is_foreign_top_level_type(&self, short: &str) -> bool {
-        self.qualified_types.keys().any(|qualified| {
-            qualified.rsplit_once('/').is_some_and(|(ns, name)| {
-                name == short && ns != "::hot::type" && ns != self.context.current_namespace
+        // Indexed by short name once per registry generation: a scan of
+        // every qualified type per lookup made bare-name resolution (`Fn`,
+        // a core type) cost the size of the program.
+        let mut cache = self.short_type_namespaces.borrow_mut();
+        if cache
+            .as_ref()
+            .is_none_or(|(generation, _)| *generation != self.registry_generation)
+        {
+            let mut index = ShortTypeNamespaces::new();
+            for qualified in self.qualified_types.keys() {
+                if let Some((ns, name)) = qualified.rsplit_once('/')
+                    && ns != "::hot::type"
+                {
+                    index
+                        .entry(name.to_string())
+                        .or_default()
+                        .push(ns.to_string());
+                }
+            }
+            *cache = Some((self.registry_generation, index));
+        }
+        cache
+            .as_ref()
+            .and_then(|(_, index)| index.get(short))
+            .is_some_and(|namespaces| {
+                namespaces
+                    .iter()
+                    .any(|ns| *ns != self.context.current_namespace)
             })
-        })
     }
 
     /// Try to resolve a bare type name as a core (auto-imported) type from any
@@ -6537,6 +9388,11 @@ impl TypeChecker {
 
         if let Some(t) = self.qualified_types.get(&canonical) {
             return Some(t.clone());
+        }
+        // A var import of a type (`Point ::a/Point` in `::b`) names the
+        // imported type by its qualified path too: `::b/Point`.
+        if let Some(imported) = self.type_imports.get(&canonical) {
+            return Some(imported.clone());
         }
 
         // Belt-and-suspenders: when the program is compiled without `hot-std`
@@ -6592,16 +9448,8 @@ impl TypeChecker {
             || type_name.contains(" | ")  // Union types: "Int | Dec"
             || type_name.contains('<')    // Generic types: "Vec<Str>"
             || type_name.starts_with("::") // Namespaced types
-            // Allow PascalCase identifiers that are likely custom types from hot-std
-            || self.looks_like_custom_type(type_name)
         // Note: We intentionally do NOT include Named() expressions here
         // because simple Named("SomeType") should be validated as regular types
-    }
-
-    /// Check if a type name is a known type from the program (including hot-std)
-    fn looks_like_custom_type(&self, type_name: &str) -> bool {
-        // Check against types discovered during the first pass of type checking
-        self.known_types.contains(type_name)
     }
 
     /// The parameter at `position` of `sig`, a rest parameter standing for
@@ -6635,81 +9483,478 @@ impl TypeChecker {
         }
     }
 
-    /// The arguments a call writes out, spreads aside, and the piped value.
+    /// The parameter count of the overloads the VM dispatches a call of
+    /// `written` arguments among, when the call has no open spread: those
+    /// declaring exactly that many (fixed or variadic), as the call's
+    /// `name/N` key finds them; else the variadic ones with the most
+    /// parameters below it; else those whose rest is left empty. A
+    /// variadic overload with fewer parameters never takes a call a
+    /// fixed-arity one of its count takes.
+    fn dispatched_arity(
+        signatures: &[FunctionSignature],
+        written: usize,
+        has_spread: bool,
+    ) -> Option<usize> {
+        if has_spread {
+            return None;
+        }
+        let count = |sig: &FunctionSignature| sig.parameter_types.len();
+        if signatures.iter().any(|sig| count(sig) == written) {
+            return Some(written);
+        }
+        signatures
+            .iter()
+            .filter(|sig| sig.variadic && count(sig) < written)
+            .map(count)
+            .max()
+            .or_else(|| {
+                signatures
+                    .iter()
+                    .any(|sig| sig.variadic && count(sig) == written + 1)
+                    .then_some(written + 1)
+            })
+    }
+
+    /// The arguments a call writes out, the piped value, and the items of
+    /// a spread Vec literal (`...[1, 2]`), whose count is known.
     fn written_args(&self, fn_call: &FnCall) -> usize {
-        let written = fn_call.args.iter().filter(|arg| !arg.spread).count();
+        let written: usize = fn_call
+            .args
+            .iter()
+            .map(|arg| match arg.spread {
+                false => 1,
+                true => Self::spread_literal_len(&arg.value).unwrap_or(0),
+            })
+            .sum();
         written + usize::from(self.in_pipe_flow)
     }
 
-    /// Whether `sig` takes a call: its arity fits, and so does each argument
-    /// with a known position. `arg_types` are the call's written arguments.
-    fn signature_accepts(
+    /// The number of values a spread argument stands for, when it spreads
+    /// a Vec literal of plain values.
+    fn spread_literal_len(value: &Value) -> Option<usize> {
+        match value {
+            Value::Val(Val::Vec(items), _)
+                if !items.iter().any(|item| matches!(item, Val::Box(_))) =>
+            {
+                Some(items.len())
+            }
+            _ => None,
+        }
+    }
+
+    /// Whether a call spreads a value whose length isn't known.
+    fn has_open_spread(fn_call: &FnCall) -> bool {
+        fn_call
+            .args
+            .iter()
+            .any(|arg| arg.spread && Self::spread_literal_len(&arg.value).is_none())
+    }
+
+    /// Whether an argument's type says which overload the VM runs: one
+    /// kind of value, and not `Any`, a union, an optional, a `Result` or a
+    /// name this can't resolve.
+    fn is_precise_arg(&self, t: &TypeExpr) -> bool {
+        match t {
+            TypeExpr::Any
+            | TypeExpr::Never
+            | TypeExpr::Union(_)
+            | TypeExpr::Optional(_)
+            | TypeExpr::Lazy(_)
+            | TypeExpr::Variadic(_)
+            | TypeExpr::Generic(_, _)
+            | TypeExpr::Namespace(_)
+            | TypeExpr::TypeRef(_) => false,
+            TypeExpr::Constrained(inner, _) => self.is_precise_arg(inner),
+            TypeExpr::Named(name) => {
+                !Self::names_result(t)
+                    && (self.variant_type_parts(name).is_some()
+                        || self.named_type_definition(name).is_some())
+            }
+            _ => true,
+        }
+    }
+
+    /// The piped value's type when a check can trust it (see
+    /// [`Self::is_precise_arg`]), else `None`. Only in a pipe stage.
+    fn trusted_piped<'a>(&self, piped: Option<&'a TypeExpr>) -> Option<&'a TypeExpr> {
+        piped.filter(|t| self.in_pipe_flow && self.is_precise_arg(t))
+    }
+
+    /// How `param` takes an argument of type `actual` (written as `value`,
+    /// when known), as the VM's `overload_param_rank` ranks it, or `None`
+    /// when it doesn't take it.
+    fn param_rank(
+        &self,
+        param: &TypeExpr,
+        actual: &TypeExpr,
+        value: Option<&Value>,
+    ) -> Option<u32> {
+        if matches!(param, TypeExpr::Any) || matches!(actual, TypeExpr::Any) {
+            return Some(RANK_ANY);
+        }
+        // A literal argument also fits a literal-union parameter that takes
+        // its value, and only such a one when the union is closed: the VM
+        // tests the value against its members.
+        let literal = value.and_then(Self::literal_type_of_value);
+        let compatible = match &literal {
+            Some(lit) => self.literal_param_takes(param, actual, lit),
+            None => self.types_are_compatible(param, actual),
+        };
+        if !compatible {
+            // Last resort: a directly registered `actual -> param` arrow.
+            return self.coercion_available(actual, param).then_some(RANK_ARROW);
+        }
+        Some(self.compatible_rank(param, literal.as_ref().unwrap_or(actual)))
+    }
+
+    /// Whether `param` takes a literal argument `literal` (of type
+    /// `actual`): some member of it takes the literal's value, or the
+    /// argument's type when that member isn't a closed literal union, as
+    /// the VM tests the value against a closed one's members (`"c"` fits
+    /// no `Status | Int` for a `Status type "a" | "b"`).
+    fn literal_param_takes(&self, param: &TypeExpr, actual: &TypeExpr, literal: &TypeExpr) -> bool {
+        if self.types_are_compatible(param, literal) {
+            return true;
+        }
+        // (`literal_union_subject` is asked last: it may scan the types.)
+        let literal_union = || self.literal_union_subject(param);
+        match param {
+            // A union of literals is open or closed as a whole; a mixed one
+            // takes the literal when one of its members does.
+            TypeExpr::Union(members) if literal_union().is_none() => members
+                .iter()
+                .any(|member| self.literal_param_takes(member, actual, literal)),
+            TypeExpr::Optional(inner) if matches!(inner.as_ref(), TypeExpr::Union(_)) => {
+                self.literal_param_takes(inner, actual, literal)
+            }
+            _ => {
+                self.types_are_compatible(param, actual)
+                    && !literal_union().is_some_and(|union| !union.is_open)
+            }
+        }
+    }
+
+    /// The rank of a parameter that takes an argument of type `actual`.
+    /// Only a single declared type that is the argument's own is exact; a
+    /// union member or a nullable type is loose, and a name nothing
+    /// declares ranks below `Any`, as it may be anything.
+    fn compatible_rank(&self, param: &TypeExpr, actual: &TypeExpr) -> u32 {
+        match param {
+            TypeExpr::Any => RANK_ANY,
+            TypeExpr::Constrained(inner, _) => self.compatible_rank(inner, actual),
+            TypeExpr::Optional(inner) => {
+                if matches!(**inner, TypeExpr::Any) {
+                    RANK_ANY
+                } else if matches!(
+                    actual,
+                    TypeExpr::Null | TypeExpr::Literal(LiteralType::Null)
+                ) {
+                    RANK_LOOSE
+                } else {
+                    self.compatible_rank(inner, actual).max(RANK_LOOSE)
+                }
+            }
+            TypeExpr::Union(members) => members
+                .iter()
+                .filter(|member| self.types_are_compatible(member, actual))
+                .map(|member| self.compatible_rank(member, actual).max(RANK_LOOSE))
+                .min()
+                .unwrap_or(RANK_LOOSE),
+            // A Result parameter receives any argument as it is.
+            TypeExpr::Named(name)
+                if name.strip_prefix("::hot::type/").unwrap_or(name) == "Result" =>
+            {
+                RANK_ANY
+            }
+            TypeExpr::Named(name)
+                if Self::short_type_name(name) != "Fn"
+                    && !Self::names_result(param)
+                    && self.variant_type_parts(name).is_none()
+                    && self.named_type_definition(name).is_none() =>
+            {
+                RANK_UNKNOWN
+            }
+            _ if self.exact_param(param, actual) => RANK_EXACT,
+            // Exact numbers convert: an Int at `Dec`, a whole Dec at `Int`.
+            TypeExpr::Dec
+                if matches!(
+                    actual,
+                    TypeExpr::Int | TypeExpr::Literal(LiteralType::Int(_))
+                ) =>
+            {
+                RANK_CONVERT
+            }
+            TypeExpr::Int
+                if matches!(
+                    actual,
+                    TypeExpr::Dec | TypeExpr::Literal(LiteralType::Dec(_))
+                ) =>
+            {
+                RANK_CONVERT
+            }
+            _ => RANK_LOOSE,
+        }
+    }
+
+    /// Whether `param` declares the argument's own type.
+    fn exact_param(&self, param: &TypeExpr, actual: &TypeExpr) -> bool {
+        match (param, actual) {
+            (TypeExpr::Int, TypeExpr::Int | TypeExpr::Literal(LiteralType::Int(_)))
+            | (TypeExpr::Dec, TypeExpr::Dec | TypeExpr::Literal(LiteralType::Dec(_)))
+            | (TypeExpr::Str, TypeExpr::Str | TypeExpr::Literal(LiteralType::Str(_)))
+            | (TypeExpr::Bool, TypeExpr::Bool | TypeExpr::Literal(LiteralType::Bool(_)))
+            | (TypeExpr::Null, TypeExpr::Null | TypeExpr::Literal(LiteralType::Null))
+            | (TypeExpr::Bytes, TypeExpr::Bytes)
+            | (TypeExpr::Byte, TypeExpr::Byte)
+            | (TypeExpr::Vec(_), TypeExpr::Vec(_))
+            | (TypeExpr::Map(_, _), TypeExpr::Map(_, _))
+            // A plain record is a Map, as the VM dispatches it.
+            | (TypeExpr::Map(_, _), TypeExpr::Record { nominal: false, .. })
+            | (TypeExpr::Function(_, _), TypeExpr::Function(_, _)) => true,
+            (TypeExpr::Literal(a), TypeExpr::Literal(b)) => a == b,
+            (TypeExpr::Named(name), TypeExpr::Function(_, _)) => {
+                Self::short_type_name(name) == "Fn"
+            }
+            (TypeExpr::Named(declared), TypeExpr::Named(given))
+            | (
+                TypeExpr::Named(declared),
+                TypeExpr::Record {
+                    type_name: Some(given),
+                    nominal: true,
+                    ..
+                },
+            ) => self.type_names_match(declared, given),
+            _ => false,
+        }
+    }
+
+    /// Whether `actual` is a variant whose record payload `param` takes. A
+    /// function's parameter check reads such a variant through to its
+    /// payload (`takes-draft(Order.Draft(d))`); overload dispatch goes by the
+    /// variant's tag, so only a function of one signature takes it this way.
+    fn variant_reads_through_to(&mut self, param: &TypeExpr, actual: &TypeExpr) -> bool {
+        let Some((enum_fqn, variant)) =
+            Self::type_expr_name(actual).and_then(|name| self.variant_type_parts(name))
+        else {
+            return false;
+        };
+        self.variant_payload_type(&enum_fqn, &variant)
+            .is_some_and(|payload| {
+                self.payload_reads_through(&payload)
+                    && self.param_rank(param, &payload, None).is_some()
+            })
+    }
+
+    /// Whether `param` declares the enum of the variant `actual` is
+    /// (`Action` for an `Action.AddItem`). It takes the variant exactly, but
+    /// doesn't declare its own type, which the VM's tie-break prefers.
+    fn variant_at_its_enum(&self, param: &TypeExpr, actual: &TypeExpr) -> bool {
+        let (TypeExpr::Named(declared), Some(given)) = (param, Self::type_expr_name(actual)) else {
+            return false;
+        };
+        declared != given
+            && self.variant_type_parts(given).is_some()
+            && self.variant_type_parts(declared).is_none()
+    }
+
+    /// How `sig` takes a call, or `None` when its arity or an argument with
+    /// a known position doesn't fit. `arg_types` are the call's written
+    /// arguments; `piped`, the type of the value a pipe passes first, when
+    /// it can be trusted (see [`Self::trusted_piped`]).
+    fn signature_fit(
         &self,
         sig: &FunctionSignature,
         fn_call: &FnCall,
         arg_types: &[TypeExpr],
-    ) -> bool {
+        piped: Option<&TypeExpr>,
+        piped_head: Option<&Value>,
+    ) -> Option<SignatureFit> {
         let positioned = Self::positioned_args(fn_call);
-        let has_spread = positioned < fn_call.args.len();
+        let has_spread = Self::has_open_spread(fn_call);
         if !Self::arity_fits(sig, self.written_args(fn_call), has_spread) {
-            return false;
+            return None;
         }
-        // When in pipe flow, we skip the first parameter (the piped value)
-        // and check the explicit arguments against remaining parameters.
-        //
+        let mut fit = SignatureFit {
+            rank: 0,
+            own_types: true,
+        };
+        let mut take = |param: &TypeExpr, actual: &TypeExpr, value: Option<&Value>| {
+            let rank = self.param_rank(param, actual, value)?;
+            fit.rank = fit.rank.saturating_add(rank);
+            fit.own_types &= rank == RANK_EXACT && !self.variant_at_its_enum(param, actual);
+            Some(())
+        };
         // Note the canonical argument order is
         // `types_are_compatible(expected, actual)`.
         let param_offset = usize::from(self.in_pipe_flow);
-        arg_types
+        if let Some(piped) = piped
+            && let Some(param) = Self::parameter_at(sig, 0)
+        {
+            take(param, piped, piped_head)?;
+        }
+        for (i, (arg, actual)) in fn_call
+            .args
             .iter()
+            .zip(arg_types)
             .take(positioned)
             .enumerate()
-            .all(|(i, actual_type)| {
-                Self::parameter_at(sig, i + param_offset).is_none_or(|expected_type| {
-                    self.types_are_compatible(expected_type, actual_type)
-                        || self.coercion_available(actual_type, expected_type)
-                })
-            })
+        {
+            if let Some(param) = Self::parameter_at(sig, i + param_offset) {
+                take(param, actual, Some(&arg.value))?;
+            }
+        }
+        Some(fit)
     }
 
-    /// Find matching signature for a function call from available arities.
-    /// `arg_types` are the call's written arguments, inferred once by the
-    /// caller.
-    fn find_matching_signature<'a>(
+    /// The overloads that take a call, and the one the VM runs when the
+    /// arguments' types tell (`chosen`): the most specific by summed rank,
+    /// then one declaring every argument's own type, then the last
+    /// declared, as the VM breaks ties. `ambiguous` when overloads that
+    /// declare different types tie.
+    fn choose_signature<'a>(
         &self,
         fn_call: &FnCall,
         arg_types: &[TypeExpr],
+        piped: Option<&TypeExpr>,
+        piped_head: Option<&Value>,
         signatures: &'a [FunctionSignature],
-    ) -> Option<&'a FunctionSignature> {
-        signatures
+        project_function: bool,
+    ) -> SignatureChoice<'a> {
+        let written = self.written_args(fn_call);
+        let has_spread = Self::has_open_spread(fn_call);
+        // A project function's call reaches only the overloads of one
+        // parameter count (see `dispatched_arity`).
+        let group = project_function
+            .then(|| Self::dispatched_arity(signatures, written, has_spread))
+            .flatten();
+        let fits: Vec<(&'a FunctionSignature, SignatureFit)> = signatures
             .iter()
-            .find(|sig| self.signature_accepts(sig, fn_call, arg_types))
+            .filter(|sig| group.is_none_or(|count| sig.parameter_types.len() == count))
+            .filter_map(|sig| {
+                let fit = self.signature_fit(sig, fn_call, arg_types, piped, piped_head)?;
+                Some((sig, fit))
+            })
+            .collect();
+        let positioned = Self::positioned_args(fn_call);
+        let precise = positioned == fn_call.args.len()
+            && arg_types.iter().all(|t| self.is_precise_arg(t))
+            && (!self.in_pipe_flow || piped.is_some());
+        let mut choice = SignatureChoice {
+            accepting: fits.iter().map(|(sig, _)| *sig).collect(),
+            chosen: None,
+            ambiguous: false,
+        };
+        if !precise {
+            return choice;
+        }
+        let Some(best) = fits.iter().map(|(_, fit)| fit.rank).min() else {
+            return choice;
+        };
+        let mut tied: Vec<&(&FunctionSignature, SignatureFit)> =
+            fits.iter().filter(|(_, fit)| fit.rank == best).collect();
+        if tied.iter().any(|(_, fit)| fit.own_types) {
+            tied.retain(|(_, fit)| fit.own_types);
+        }
+        // The VM runs the last declared of tied overloads. hot-std's
+        // native built-ins list a narrow form before a broad one
+        // (`(...Int) -> Int`, `(...Int | Dec) -> Int | Dec`), and the
+        // narrowest that takes the arguments is the result they give.
+        let chosen = if project_function {
+            tied.last()
+        } else {
+            tied.first()
+        }
+        .map(|(sig, _)| *sig);
+        choice.ambiguous = tied.iter().any(|(sig, _)| {
+            chosen.is_some_and(|chosen| {
+                sig.parameter_types != chosen.parameter_types || sig.variadic != chosen.variadic
+            })
+        });
+        choice.chosen = chosen;
+        choice
     }
 
-    /// What a call with a spread returns: any overload may take it once its
-    /// length is known, so every one that could contributes.
-    fn spread_call_type(
-        &self,
-        fn_call: &FnCall,
-        arg_types: &[TypeExpr],
-        signatures: &[FunctionSignature],
-    ) -> TypeExpr {
-        Self::union_of(
-            signatures
-                .iter()
-                .filter(|sig| self.signature_accepts(sig, fn_call, arg_types))
-                .map(|sig| sig.return_type.clone()),
-        )
+    /// What a call returns: the chosen overload's declared return type, or,
+    /// when the arguments don't tell which one runs, any accepting one's.
+    /// When that is left to an argument of unknown type (`Any`) and the
+    /// overloads return different types, the result is unknown too: `add(d,
+    /// 1)` with an untyped `d` may be an Int or a Dec, and checking the
+    /// result as `Int | Dec` would reject both.
+    fn chosen_return_type(choice: &SignatureChoice<'_>, unknown_args: bool) -> Option<TypeExpr> {
+        match choice.chosen {
+            Some(sig) => Some(sig.return_type.clone()),
+            None if choice.accepting.is_empty() => None,
+            None => {
+                let returned =
+                    Self::union_of(choice.accepting.iter().map(|sig| sig.return_type.clone()));
+                let differ = choice
+                    .accepting
+                    .iter()
+                    .any(|sig| sig.return_type != choice.accepting[0].return_type);
+                Some(if unknown_args && differ {
+                    TypeExpr::Any
+                } else {
+                    returned
+                })
+            }
+        }
+    }
+
+    /// The declared type a project function's call returns, when it is a
+    /// declared type whose values carry its tag (see
+    /// [`Self::is_nominal_type`]): the chosen overload's, or the one every
+    /// overload that takes the call declares. A tie between overloads that
+    /// declare different types tells none.
+    fn chosen_nominal_return(choice: &SignatureChoice<'_>) -> Option<TypeExpr> {
+        if let Some(sig) = choice.chosen
+            && !choice.ambiguous
+        {
+            return sig.nominal_return.clone();
+        }
+        let (first, rest) = choice.accepting.split_first()?;
+        let declared = first.nominal_return.as_ref()?;
+        rest.iter()
+            .all(|sig| sig.nominal_return.as_ref() == Some(declared))
+            .then(|| declared.clone())
+    }
+
+    /// `ambiguous-overload` warning: overloads of a project function that
+    /// declare different types take a call equally well. The VM then runs
+    /// the last declared one, so the choice rests on declaration order.
+    fn warn_ambiguous_overload(&mut self, fn_call: &FnCall, func_name: &str) {
+        let location = fn_call
+            .src
+            .as_ref()
+            .map(|s| self.source_to_error_location(s));
+        if self.warned_at("ambiguous-overload", &location) {
+            return;
+        }
+        self.errors.add_warning(CompilerError::Constraint {
+            code: "ambiguous-overload",
+            message: format!(
+                "more than one overload of `{func_name}` takes these arguments equally well, so \
+                 the last one declared runs"
+            ),
+            help: Some(
+                "declare the arguments' own types in the overload that should run".to_string(),
+            ),
+            warning: true,
+            location,
+        });
     }
 
     /// Validate function call arguments against parameter types (for multiple arities).
     /// `arg_types` are the call's written arguments, inferred once by the
     /// caller.
+    #[allow(clippy::too_many_arguments)]
     fn validate_function_call_arguments(
         &mut self,
         fn_call: &FnCall,
         arg_types: &[TypeExpr],
+        piped: Option<&TypeExpr>,
+        piped_head: Option<&Value>,
         func_name: &str,
+        project_function: bool,
         signatures: &[FunctionSignature],
     ) {
         // The pipe context only applies to THIS call, whose first arg is the
@@ -6717,13 +9962,26 @@ impl TypeChecker {
         let in_pipe_flow = self.in_pipe_flow;
         let call_arity = self.written_args(fn_call);
         let positioned = Self::positioned_args(fn_call);
-        let has_spread = positioned < fn_call.args.len();
+        let has_spread = Self::has_open_spread(fn_call);
 
         // Check if any signature matches the arity
         let matching_arity_sigs: Vec<&FunctionSignature> = signatures
             .iter()
             .filter(|sig| Self::arity_fits(sig, call_arity, has_spread))
             .collect();
+
+        // A project function's call reaches only the overloads of one
+        // parameter count (see `dispatched_arity`).
+        let matching_arity_sigs = match project_function
+            .then(|| Self::dispatched_arity(signatures, call_arity, has_spread))
+            .flatten()
+        {
+            Some(count) => matching_arity_sigs
+                .into_iter()
+                .filter(|sig| sig.parameter_types.len() == count)
+                .collect(),
+            None => matching_arity_sigs,
+        };
 
         if matching_arity_sigs.is_empty() {
             // No signature with matching arity found
@@ -6775,9 +10033,15 @@ impl TypeChecker {
                 )
             };
 
+            // The arity nearest the call's is the one it most likely meant.
+            let expected = signatures
+                .iter()
+                .map(|sig| sig.parameter_types.len())
+                .min_by_key(|arity| arity.abs_diff(call_arity))
+                .unwrap_or(0);
             self.errors.errors.push(CompilerError::ArityMismatch {
                 func_name: func_name.to_string(),
-                expected: signatures[0].parameter_types.len(),
+                expected,
                 actual: call_arity,
                 message,
                 location: fn_call
@@ -6789,25 +10053,51 @@ impl TypeChecker {
             return;
         }
 
-        // Check type compatibility for matching arity signatures.
-        // When in pipe flow, we skip the first parameter (the piped value).
+        // Check type compatibility for matching arity signatures. In a pipe
+        // stage the piped value is the first argument, checked when its
+        // type can be trusted (`piped`).
         //
         // Strategy: walk every matching-arity signature and remember the
         // per-signature type errors. If any signature accepts the call we
-        // bail out cleanly. Otherwise we fall through and report errors
-        // against the "best" candidate (the signature with the fewest
-        // mismatches), which keeps error output sane for overloaded
-        // builtins like `add` that register both a narrow `(Int, Int)`
-        // form and a broader `(Int|Dec, Int|Dec)` form — picking a
-        // wildly different overload would just produce noise.
+        // bail out cleanly. Otherwise one overload is reported by its
+        // mismatched arguments, and several as one error naming the call's
+        // argument types, as an error against an arbitrary overload misleads.
         let param_offset = if in_pipe_flow { 1 } else { 0 };
-        let mut best_errors: Option<Vec<(usize, TypeExpr, TypeExpr)>> = None;
-        // Whether every rejecting overload rejects a scalar literal argument.
-        // Only then can a body report the call without trusting inference.
-        let mut literal_rules_out_all = true;
-        for sig in matching_arity_sigs {
-            let mut type_errors = Vec::new();
-
+        // Each mismatch: the argument (`None` for the piped value), and the
+        // declared and actual types.
+        // and whether it is definite (see `is_definite_argument`).
+        type Mismatch = (Option<usize>, TypeExpr, TypeExpr, bool);
+        let mut best_errors: Option<Vec<Mismatch>> = None;
+        // Whether every rejecting overload rejects a definite argument (see
+        // `is_definite_argument`). Only then can a body report the call
+        // without trusting inference.
+        let mut definite_rules_out_all = true;
+        let definite_args: Vec<bool> = fn_call
+            .args
+            .iter()
+            .zip(arg_types)
+            .map(|(arg, actual)| self.is_definite_argument(Some(&arg.value), actual))
+            .collect();
+        let definite_piped = piped_head.is_some_and(Self::is_scalar_literal)
+            || piped.is_some_and(|t| self.is_definite_argument(None, t));
+        let is_definite = |i: Option<usize>| match i {
+            Some(i) => definite_args.get(i).copied().unwrap_or(false),
+            None => definite_piped,
+        };
+        let mut distinct: Vec<&FunctionSignature> = Vec::new();
+        for sig in &matching_arity_sigs {
+            if !distinct.iter().any(|known| {
+                known.parameter_types == sig.parameter_types && known.variadic == sig.variadic
+            }) {
+                distinct.push(sig);
+            }
+        }
+        for sig in &matching_arity_sigs {
+            let mut type_errors: Vec<Mismatch> = Vec::new();
+            let mut passed: Vec<(Option<usize>, Option<&Value>, &TypeExpr, usize)> = Vec::new();
+            if let Some(piped) = piped {
+                passed.push((None, piped_head, piped, 0));
+            }
             for (i, (arg, actual_type)) in fn_call
                 .args
                 .iter()
@@ -6815,28 +10105,18 @@ impl TypeChecker {
                 .take(positioned)
                 .enumerate()
             {
-                if let Some(expected_type) = Self::parameter_at(sig, i + param_offset) {
-                    // Check if actual type is compatible with expected (e.g., Int is compatible with Int | Str | Bool)
-                    let mut compatible = self.types_are_compatible(expected_type, actual_type);
-
-                    // For literal arguments (e.g. `pick-fruit("apple")`), also
-                    // check the precise literal type. This lets a `Str` literal
-                    // satisfy a literal-union parameter like
-                    // `"apple" | "banana" | "orange"` without admitting arbitrary
-                    // strings.
-                    if !compatible && let Some(lit_type) = Self::literal_type_of_value(&arg.value) {
-                        compatible = self.types_are_compatible(expected_type, &lit_type);
-                    }
-
-                    // Last-resort: implicit coercion via a directly-registered
-                    // `actual -> expected` arrow.
-                    if !compatible && self.coercion_available(actual_type, expected_type) {
-                        compatible = true;
-                    }
-
-                    if !compatible {
-                        type_errors.push((i, expected_type.clone(), actual_type.clone()));
-                    }
+                passed.push((Some(i), Some(&arg.value), actual_type, i + param_offset));
+            }
+            for (i, value, actual_type, position) in passed {
+                if let Some(expected_type) = Self::parameter_at(sig, position)
+                    && self.param_rank(expected_type, actual_type, value).is_none()
+                    && !(distinct.len() == 1
+                        && self.variant_reads_through_to(expected_type, actual_type))
+                {
+                    // A value of an enum may be the variant a parameter takes.
+                    let definite =
+                        is_definite(i) && !self.enum_may_be_variant(actual_type, expected_type);
+                    type_errors.push((i, expected_type.clone(), actual_type.clone(), definite));
                 }
             }
 
@@ -6845,11 +10125,8 @@ impl TypeChecker {
                 return;
             }
 
-            if !type_errors
-                .iter()
-                .any(|(i, _, _)| Self::is_scalar_literal(&fn_call.args[*i].value))
-            {
-                literal_rules_out_all = false;
+            if !type_errors.iter().any(|(_, _, _, definite)| *definite) {
+                definite_rules_out_all = false;
             }
 
             // Track the closest-matching signature so we can report against
@@ -6861,44 +10138,88 @@ impl TypeChecker {
         }
 
         // No overload accepted the call. Inside a fn / lambda body (see
-        // `in_fn_body` docs), report only the scalar literal arguments, and
-        // only when a literal rules out every overload, to avoid surfacing
-        // latent inference gaps as false positives. Arity errors above are
-        // still emitted regardless.
+        // `in_fn_body` docs), report only the definite arguments, and only
+        // when a definite argument rules out every overload, to avoid
+        // surfacing latent inference gaps as false positives. Arity errors
+        // above are still emitted regardless.
         let in_fn_body = self.in_fn_body > 0;
-        if (!in_fn_body || literal_rules_out_all)
-            && let Some(type_errors) = best_errors
-        {
-            for (i, expected_type, actual_type) in type_errors {
-                if in_fn_body && !Self::is_scalar_literal(&fn_call.args[i].value) {
-                    continue;
-                }
-                let location = fn_call.args[i]
-                    .src
-                    .as_ref()
-                    .map(|s| self.source_to_error_location(s))
-                    .or_else(|| {
-                        fn_call
-                            .src
-                            .as_ref()
-                            .map(|s| self.source_to_error_location(s))
-                    })
-                    .or_else(|| self.create_error_location_for_function_call(func_name));
-
-                self.errors.errors.push(CompilerError::TypeMismatch {
-                    expected: format!("{}", expected_type),
-                    actual: format!("{}", actual_type),
-                    var_name: None,
-                    message: format!(
-                        "Type mismatch in function '{}' argument {}: expected {}, got {}",
-                        func_name,
-                        i + 1 + param_offset, // Adjust argument number for pipe context
-                        expected_type,
-                        actual_type
-                    ),
-                    location,
+        if in_fn_body && !definite_rules_out_all {
+            return;
+        }
+        let Some(type_errors) = best_errors else {
+            return;
+        };
+        let call_location = fn_call
+            .src
+            .as_ref()
+            .map(|s| self.source_to_error_location(s))
+            .or_else(|| self.create_error_location_for_function_call(func_name));
+        // hot-std's built-ins pair a narrow form with a broad one
+        // (`(...Int)`, `(...Int | Dec)`), where the broad one's mismatch
+        // says it all.
+        if distinct.len() > 1 && project_function {
+            let mut given: Vec<String> = Vec::new();
+            if let Some(piped) = piped {
+                given.push(piped.to_string());
+            } else if in_pipe_flow {
+                given.push("_".to_string());
+            }
+            for (i, actual_type) in arg_types.iter().enumerate() {
+                given.push(if fn_call.args[i].spread {
+                    format!("...{}", actual_type)
+                } else {
+                    actual_type.to_string()
                 });
             }
+            let given = format!("({})", given.join(", "));
+            let declared: Vec<String> = distinct
+                .iter()
+                .map(|sig| {
+                    let params: Vec<String> = sig
+                        .parameter_types
+                        .iter()
+                        .map(ToString::to_string)
+                        .collect();
+                    let rest = if sig.variadic { "..." } else { "" };
+                    format!("({rest}{})", params.join(", "))
+                })
+                .collect();
+            self.errors.errors.push(CompilerError::TypeMismatch {
+                expected: declared.join(" or "),
+                actual: given.clone(),
+                var_name: None,
+                message: format!(
+                    "No overload of '{}' accepts {}; its overloads take {}",
+                    func_name,
+                    given,
+                    declared.join(", ")
+                ),
+                location: call_location,
+            });
+            return;
+        }
+        for (i, expected_type, actual_type, definite) in type_errors {
+            if in_fn_body && !definite {
+                continue;
+            }
+            let location = i
+                .and_then(|i| fn_call.args[i].src.as_ref())
+                .map(|s| self.source_to_error_location(s))
+                .or_else(|| call_location.clone());
+            let (number, what) = match i {
+                Some(i) => (i + 1 + param_offset, "argument"),
+                None => (1, "piped argument"),
+            };
+            self.errors.errors.push(CompilerError::TypeMismatch {
+                expected: expected_type.to_string(),
+                actual: actual_type.to_string(),
+                var_name: None,
+                message: format!(
+                    "Type mismatch in function '{}' {} {}: expected {}, got {}",
+                    func_name, what, number, expected_type, actual_type
+                ),
+                location,
+            });
         }
     }
 
@@ -6966,6 +10287,34 @@ impl TypeChecker {
         }
     }
 
+    /// Bind `name` to `value`, of type `bound`, in the body being walked.
+    /// A type declaration's name is the type and shadows nothing; any other
+    /// binding is a local variable.
+    fn bind_local(&mut self, name: String, value: &Value, bound: TypeExpr) {
+        // A function declared in a block at the top of a namespace keeps
+        // its written name, which a later block may bind to anything.
+        match value {
+            Value::Fn(fn_defs) => match fn_defs.as_slice() {
+                [fn_def] if !fn_def.args.variadic => {
+                    self.local_fixed_arities
+                        .insert(name.clone(), fn_def.args.args.len());
+                }
+                _ => {
+                    self.local_fixed_arities.remove(&name);
+                }
+            },
+            _ if !self.local_fixed_arities.is_empty() => {
+                self.local_fixed_arities.remove(&name);
+            }
+            _ => {}
+        }
+        if matches!(value, Value::TypeDef(_)) {
+            self.context.add_type_name(name, bound);
+        } else {
+            self.context.add_variable(name, bound);
+        }
+    }
+
     fn walk_paired_bindings(&mut self, expressions: &[Value]) -> Vec<TypeExpr> {
         let mut result_types = Vec::new();
         let mut i = 0;
@@ -6976,7 +10325,18 @@ impl TypeChecker {
                 && var_ref.var.deep_path.is_none()
                 && var_ref.var.deep_set.is_none()
             {
+                if matches!(value, Value::Fn(_)) {
+                    // The function's body can call it by name, and a
+                    // mismatch in it is reported under that name.
+                    self.context
+                        .add_variable(var_ref.var.sym.name().to_string(), TypeExpr::Any);
+                    self.nested_fn_name = Some((
+                        var_ref.var.sym.name().to_string(),
+                        var_ref.src.clone().or_else(|| var_ref.var.src.clone()),
+                    ));
+                }
                 let mut inferred = self.infer_value_type(value);
+                self.nested_fn_name = None;
                 if let Some(annotation) = &var_ref.var.type_annotation {
                     let namespace = self.context.current_namespace.clone();
                     let constraint = self.parse_type_annotation_in(annotation, &namespace);
@@ -6990,7 +10350,7 @@ impl TypeChecker {
                     inferred = self.untyped_binding_type(value, inferred);
                 }
                 let name = var_ref.var.sym.name().to_string();
-                self.context.add_variable(name, inferred.clone());
+                self.bind_local(name, value, inferred.clone());
                 result_types.push(inferred);
                 i += 2;
                 continue;
@@ -7091,11 +10451,16 @@ impl TypeChecker {
 
                 // Process remaining expressions with pipe context
                 let mut stage_types = vec![last_type.clone()];
+                let mut head = flow.expressions.first().filter(|first| {
+                    Self::is_scalar_literal(first) || matches!(first, Value::Val(Val::Null, _))
+                });
                 self.in_pipe_flow = true;
                 for expr in flow.expressions.iter().skip(1) {
                     self.piped_type = Some(last_type.clone());
+                    self.piped_head = head.take().cloned();
                     last_type = self.infer_value_type(expr);
                     self.piped_type = None;
+                    self.piped_head = None;
                     stage_types.push(last_type.clone());
                 }
                 self.in_pipe_flow = false;
@@ -7226,6 +10591,11 @@ impl std::fmt::Display for TypeExpr {
                 let param_strs: Vec<String> = params.iter().map(|t| t.to_string()).collect();
                 write!(f, "({}) -> {}", param_strs.join(", "), return_type)
             }
+            TypeExpr::Record {
+                type_name: Some(name),
+                nominal: true,
+                ..
+            } => write!(f, "{}", name),
             TypeExpr::Record { fields, open, .. } => {
                 let mut field_strs: Vec<String> = fields
                     .iter()
@@ -9511,6 +12881,129 @@ mod tests {
             matches!(resolved, TypeExpr::Str),
             "::chain::c/z must resolve through b -> a to Str, got {:?}",
             resolved
+        );
+    }
+
+    /// Check `source` with each function and type a body declares given
+    /// its own name, as the compiler checks it.
+    fn check_renamed(source: &str) -> TypeChecker {
+        let mut program = crate::lang::parser::parse_hot(source).expect("parse");
+        local_names::rename(&mut program, &|_| false);
+        let mut checker = TypeChecker::new();
+        let _ = checker.check_program(&program);
+        checker
+    }
+
+    /// An enum a body declares is registered under its qualified name, so
+    /// a `match` naming each of its variants is exhaustive.
+    #[test]
+    fn match_on_a_local_enum_is_exhaustive() {
+        let checker = check_renamed(
+            r#"
+        ::test ns
+        f fn (): Int {
+          Dir enum { Up, Down }
+          Msg enum { Count(Int), Empty }
+          go fn (d: Dir): Int { match d { Dir.Up => { 1 } Dir.Down => { 2 } } }
+          g fn match (m: Msg): Int { Msg.Count => { 1 } Msg.Empty => { 0 } }
+          add(go(Dir.Up), g(Msg.Empty))
+        }
+        "#,
+        );
+        assert!(
+            checker.errors.errors.is_empty() && checker.errors.warnings.is_empty(),
+            "{:?} {:?}",
+            checker.errors.errors,
+            checker.errors.warnings
+        );
+        assert_eq!(
+            checker.qualified_types.get("::test/Dir@f"),
+            Some(&TypeExpr::Named("::test/Dir@f".to_string()))
+        );
+    }
+
+    /// A variant a `match` on a local enum leaves out is reported.
+    #[test]
+    fn match_on_a_local_enum_reports_a_missing_variant() {
+        let checker = check_renamed(
+            r#"
+        ::test ns
+        f fn (): Int {
+          Dir enum { Up, Down }
+          go fn (d: Dir): Int { match d { Dir.Up => { 1 } } }
+          go(Dir.Up)
+        }
+        "#,
+        );
+        let missing: Vec<&Vec<String>> = checker
+            .errors
+            .errors
+            .iter()
+            .filter_map(|e| match e {
+                CompilerError::NonExhaustiveMatch {
+                    missing_variants, ..
+                } => Some(missing_variants),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(missing, vec![&vec!["Down".to_string()]]);
+    }
+
+    /// An alias a body declares resolves to its base, as a top-level one
+    /// does.
+    #[test]
+    fn local_alias_resolves_to_its_base() {
+        let checker = check_renamed(
+            r#"
+        ::test ns
+        f fn (): Any {
+          Meters type Int
+          ws: Vec<Meters> [1, 2]
+          ws
+        }
+        "#,
+        );
+        assert_eq!(
+            checker.qualified_types.get("::test/Meters@f"),
+            Some(&TypeExpr::Int)
+        );
+        assert!(
+            checker.errors.errors.is_empty() && checker.errors.warnings.is_empty(),
+            "{:?} {:?}",
+            checker.errors.errors,
+            checker.errors.warnings
+        );
+    }
+
+    /// The fallback locations look for a body's type by its written name.
+    #[test]
+    fn fallback_locations_find_a_local_type_as_written() {
+        let source = "::test ns\nf fn () {\n  Pt type { n: Int }\n  Pt({n: 1})\n}\n";
+        let mut checker = TypeChecker::new();
+        checker.set_source_info(Some(PathBuf::from("t.hot")), Some(source.to_string()));
+        let by_type = checker
+            .create_error_location_for_type("Pt@f")
+            .expect("location");
+        assert_eq!((by_type.line, by_type.column, by_type.length), (3, 3, 2));
+        let by_call = checker
+            .create_error_location_for_function_call("Pt@f")
+            .expect("location");
+        assert_eq!((by_call.line, by_call.column, by_call.length), (3, 3, 2));
+        checker.current_def_src = Some(Source {
+            file: Some("t.hot".to_string()),
+            line: 2,
+            column: 1,
+            position: 10,
+            length: 1,
+        });
+        let in_definition = checker.definition_location_of("Pt@f").expect("location");
+        assert_eq!(
+            (
+                in_definition.line,
+                in_definition.column,
+                in_definition.length
+            ),
+            (3, 3, 2)
         );
     }
 }

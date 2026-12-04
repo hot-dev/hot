@@ -1731,7 +1731,7 @@ mod tests {
 
     #[test]
     fn tagged_val_roundtrips_lambda_and_namespace_boxes() {
-        let lambda = LambdaInfo {
+        let lambda = LambdaInfo::from(crate::lang::bytecode::LambdaParts {
             parameters: vec!["value".to_string()],
             instructions: Vec::new(),
             register_count: 1,
@@ -1743,7 +1743,8 @@ mod tests {
             structural_hash_cache: Default::default(),
             defining_frame: None,
             result_params: Vec::new(),
-        };
+            overloads: None,
+        });
         let lambda_val = Val::Box(Box::new(lambda.clone()));
         let restored = Val::try_from(TaggedVal::from(&lambda_val)).expect("lambda must decode");
         let Val::Box(restored) = restored else {

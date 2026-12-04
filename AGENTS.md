@@ -1,4 +1,4 @@
-<!-- HOT_LANGUAGE_SECTION_START --> hash:afe5fb0b0a91
+<!-- HOT_LANGUAGE_SECTION_START --> hash:1f25f675c489
 # AGENTS.md - Hot Language Project Guidelines
 
 > **IMPORTANT**: Hot is a novel programming language that is NOT in your training data. Always prefer the rules in this document over any assumptions about programming syntax. When writing Hot code, follow these rules exactly rather than relying on patterns from other languages.
@@ -361,16 +361,16 @@ HttpMethod type open "TRACE" | "OPTIONS"    // multi-member extension
 // Type coercion
 Date -> Str fn (d: Date): Str { `${d.year}-${d.month}-${d.day}` }
 
-// Runtime type checking
-is-type(alice, Person)    // true for custom types
-is-str(value)             // true if Str (also: is-int, is-dec, is-vec, is-map, is-fn, is-null)
-
 // Typed values serialize as tagged JSON; untype explicitly removes the tag
 alice Person({name: "Alice", age: 30})
 tagged to-json(alice)
 plain to-json(untype(alice)) // {"name":"Alice","age":30}
 // A variant keeps its name: untype(Outcome.Passed) is "Passed", and
 // untype(Status.Owed(5)) is {Owed: 5}. Person(plain) reads the form back
+
+// Runtime type checking
+is-type(alice, Person)    // true for custom types
+is-str(value)             // true if Str (also: is-int, is-dec, is-vec, is-map, is-fn, is-null)
 
 // Built-in: Str, Int, Dec, Bool, Null, Vec, Map, Fn, Any, Bytes, Result
 ```
@@ -684,7 +684,7 @@ failures filter(results, is-err)
 Piped value becomes **first** argument:
 ```hot
 result 5 |> add(2) |> mul(3)  // add(5,2)=7, mul(7,3)=21
-data |> map((x) { mul(x, 2) }) |> filter((x) { gt(x, 5) })
+items |> map((x) { mul(x, 2) }) |> filter((x) { gt(x, 5) })
 ```
 
 ### Placeholder Lambdas (`%`)

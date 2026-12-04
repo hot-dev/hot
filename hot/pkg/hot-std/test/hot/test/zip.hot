@@ -138,7 +138,10 @@ meta ["test"]
 fn () {
     assert(is-err(::zip/create([{name: "a.txt"}])))
     assert(is-err(::zip/create([{data: "x"}])))
-    assert(is-err(::zip/create(["a.txt"])))
+    // A Str entry is wrong on purpose; `Any` keeps the checker from
+    // rejecting the call before it runs.
+    entries: Any ["a.txt"]
+    assert(is-err(::zip/create(entries)))
 }
 
 test-create-is-deterministic

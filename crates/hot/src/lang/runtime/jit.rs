@@ -688,7 +688,7 @@ struct JitHelperRefs {
     failure_err: FuncRef,
     consume_err: FuncRef,
     owned_raw_arg: FuncRef,
-    self_tail_owned_arg: FuncRef,
+    self_call_owned_arg: FuncRef,
     call_vm_by_name: FuncRef,
     promote_to_owned: FuncRef,
     make_vec: FuncRef,
@@ -776,7 +776,7 @@ impl JitHelperRefs {
             self.failure_err,
             self.consume_err,
             self.owned_raw_arg,
-            self.self_tail_owned_arg,
+            self.self_call_owned_arg,
             self.promote_to_owned,
             self.make_vec,
             self.make_map,
@@ -1977,7 +1977,9 @@ fn thunk_calls_function(
     thunk: &crate::lang::bytecode::LambdaInfo,
     scope: CallScope<'_>,
 ) -> bool {
-    body_calls_function(program, function_id, &thunk.instructions, scope)
+    program
+        .lambda_bodies(thunk)
+        .any(|body| body_calls_function(program, function_id, body, scope))
 }
 
 /// Whether `instructions`, or a thunk nested in them, call `function_id`.
@@ -2022,7 +2024,7 @@ fn body_calls_function(
                             .as_any()
                             .downcast_ref::<crate::lang::bytecode::LambdaInfo>()
                     {
-                        bodies.push(&lambda.instructions);
+                        bodies.extend(program.lambda_bodies(lambda));
                     }
                 }
                 _ => {}
@@ -2035,7 +2037,9 @@ fn body_calls_function(
 /// Whether this function, or a lambda it creates, calls a function that reads
 /// one of its locals by name. A local function such as hot-ai's `item-text`
 /// in `fit` does: called directly, it finds the values it captured in its
-/// caller's scope, and compiled code doesn't keep its locals in the VM.
+/// caller's scope, and compiled code doesn't keep its locals in the VM. So
+/// does one this body holds by reference: a call through the reference
+/// reads the same frame.
 fn calls_read_caller_locals(
     program: &BytecodeProgram,
     function_id: FunctionId,
@@ -2056,6 +2060,12 @@ fn calls_read_caller_locals(
     if locals.is_empty() {
         return false;
     }
+    let reads_locals = |callee: &FunctionInfo| {
+        let own = names(&callee.instructions, true);
+        names(&callee.instructions, false).iter().any(|name| {
+            locals.contains(name) && !own.contains(name) && !callee.param_names.contains(name)
+        })
+    };
     let mut bodies: Vec<&[Instruction]> = vec![&function_info.instructions];
     let mut seen = 0usize;
     while let Some(body) = bodies.pop() {
@@ -2072,7 +2082,7 @@ fn calls_read_caller_locals(
                             .as_any()
                             .downcast_ref::<crate::lang::bytecode::LambdaInfo>()
                     {
-                        bodies.push(&lambda.instructions);
+                        bodies.extend(program.lambda_bodies(lambda));
                     }
                 }
                 Instruction::CallUserFunction {
@@ -2082,18 +2092,75 @@ fn calls_read_caller_locals(
                     let Some(callee) = program.functions.get(*callee_id as usize) else {
                         continue;
                     };
-                    let own = names(&callee.instructions, true);
-                    let reads = names(&callee.instructions, false);
-                    if reads.iter().any(|name| {
-                        locals.contains(name)
-                            && !own.contains(name)
-                            && !callee.param_names.contains(name)
-                    }) {
+                    if reads_locals(callee) {
+                        return true;
+                    }
+                }
+                // A reference to a function or constructor declared in a
+                // body, loaded where it has no closure yet.
+                Instruction::LoadFunctionRef { function_name, .. } => {
+                    let Ok(name) = constant_string(program, *function_name) else {
+                        continue;
+                    };
+                    if crate::lang::compiler::local_names::is_local_name(name)
+                        && program.functions.iter().enumerate().any(|(id, callee)| {
+                            id != function_id as usize
+                                && callee.name == name
+                                && reads_locals(callee)
+                        })
+                    {
                         return true;
                     }
                 }
                 _ => {}
             }
+        }
+    }
+    false
+}
+
+/// Whether this body makes a closure and then declares a function or type
+/// the closure's code reaches. The closure finds the declaration in the
+/// call's record of its declarations (`bytecode::Family`), which the VM
+/// fills as the call binds them in its frame; compiled code keeps its
+/// bindings to itself, so such a body runs interpreted.
+fn declares_after_closure(program: &BytecodeProgram, instructions: &[Instruction]) -> bool {
+    let mut reached: Vec<&str> = Vec::new();
+    for inst in instructions {
+        match inst {
+            Instruction::LoadConst { constant, .. } => {
+                if let Some(Constant::Val(Val::Box(boxed))) =
+                    program.constants.get(*constant as usize)
+                    && let Some(lambda) = boxed
+                        .as_any()
+                        .downcast_ref::<crate::lang::bytecode::LambdaInfo>()
+                {
+                    // A function's own name is not ahead of it.
+                    let own = lambda
+                        .overloads
+                        .as_deref()
+                        .and_then(|name| name.rsplit_once('/'))
+                        .map(|(_, own)| own);
+                    reached.extend(
+                        lambda
+                            .capture_vars
+                            .iter()
+                            .map(String::as_str)
+                            .filter(|name| {
+                                crate::lang::compiler::local_names::is_local_name(name)
+                                    && Some(*name) != own
+                            }),
+                    );
+                }
+            }
+            Instruction::StoreVar { var_name, .. }
+                if !reached.is_empty()
+                    && constant_string(program, *var_name)
+                        .is_ok_and(|name| reached.contains(&name)) =>
+            {
+                return true;
+            }
+            _ => {}
         }
     }
     false
@@ -2123,73 +2190,93 @@ fn lambda_reads_definer_frame(
     // Each body with the names bound by it and by the bodies around it.
     let mut bodies: Vec<(&LambdaInfo, Vec<&str>)> = vec![(lambda, Vec::new())];
     let mut seen = 0usize;
-    while let Some((body, mut bound)) = bodies.pop() {
+    let mut reads_frame = false;
+    while let Some((body, outer_bound)) = bodies.pop() {
         seen += 1;
         if seen > 64 {
             return Ok(true);
         }
-        bound.extend(body.parameters.iter().map(String::as_str));
-        bound.extend(body.capture_vars.iter().map(String::as_str));
-        for inst in &body.instructions {
-            if let Instruction::StoreVar { var_name, .. } = inst
-                && let Ok(name) = constant_string(program, *var_name)
-            {
-                bound.push(name);
+        let mut sigs: Vec<(&[String], &[Instruction])> =
+            vec![(&body.parameters, &body.instructions)];
+        if let Some(name) = body.overloads.as_deref() {
+            let matched: Vec<_> = program
+                .functions
+                .iter()
+                .filter(|f| f.name == name)
+                .collect();
+            if matched.len() > 1 {
+                reads_frame = true;
+            }
+            for func in matched {
+                sigs.push((&func.param_names, &func.instructions));
             }
         }
-        for inst in &body.instructions {
-            match inst {
-                Instruction::CallUserFunction { function_id, .. }
-                | Instruction::TailCall { function_id, .. }
-                    if program.local_functions.contains(function_id) =>
+        for (params, instructions) in sigs {
+            let mut bound = outer_bound.clone();
+            bound.extend(params.iter().map(String::as_str));
+            bound.extend(body.capture_vars.iter().map(String::as_str));
+            for inst in instructions {
+                if let Instruction::StoreVar { var_name, .. } = inst
+                    && let Ok(name) = constant_string(program, *var_name)
                 {
-                    return Ok(true);
+                    bound.push(name);
                 }
-                Instruction::LoadVar { var_name, .. }
-                | Instruction::LoadVarOrDefault { var_name, .. }
-                | Instruction::LoadScoped { var_name, .. }
-                | Instruction::CaptureVar { var_name, .. } => {
-                    let Ok(name) = constant_string(program, *var_name) else {
-                        return Ok(true);
-                    };
-                    if bound.contains(&name) {
-                        continue;
+            }
+            for inst in instructions {
+                match inst {
+                    Instruction::CallUserFunction { function_id, .. }
+                    | Instruction::TailCall { function_id, .. }
+                        if program.local_functions.contains(function_id) =>
+                    {
+                        reads_frame = true;
                     }
-                    match definer_binds(name) {
-                        Some(DefinerBinding::Local) => {
-                            return Err(format!(
-                                "JIT uncaptured read: a lambda reads '{name}', a local of the body that creates it, without capturing it"
-                            ));
+                    Instruction::LoadVar { var_name, .. }
+                    | Instruction::LoadVarOrDefault { var_name, .. }
+                    | Instruction::LoadScoped { var_name, .. }
+                    | Instruction::CaptureVar { var_name, .. } => {
+                        let Ok(name) = constant_string(program, *var_name) else {
+                            reads_frame = true;
+                            continue;
+                        };
+                        if bound.contains(&name) {
+                            continue;
                         }
-                        Some(DefinerBinding::InFrame) => return Ok(true),
-                        None if definer_nested => return Ok(true),
-                        None => {}
-                    }
-                }
-                Instruction::LoadConst { constant, .. } => {
-                    match program.constants.get(*constant as usize) {
-                        Some(Constant::Val(Val::Box(boxed))) => {
-                            if let Some(nested) = boxed.as_any().downcast_ref::<LambdaInfo>() {
-                                bodies.push((nested, bound.clone()));
+                        match definer_binds(name) {
+                            Some(DefinerBinding::Local) => {
+                                return Err(format!(
+                                    "JIT uncaptured read: a lambda reads '{name}', a local of the body that creates it, without capturing it"
+                                ));
                             }
+                            Some(DefinerBinding::InFrame) => reads_frame = true,
+                            None if definer_nested => reads_frame = true,
+                            None => {}
                         }
-                        // A call through a bare name calls a binding of
-                        // that name before any function.
-                        Some(Constant::Val(Val::Str(name)))
-                        | Some(Constant::StringRef(name))
-                        | Some(Constant::FunctionRef(name))
-                            if !bound.contains(&&**name) && definer_binds(name).is_some() =>
-                        {
-                            return Ok(true);
-                        }
-                        _ => {}
                     }
+                    Instruction::LoadConst { constant, .. } => {
+                        match program.constants.get(*constant as usize) {
+                            Some(Constant::Val(Val::Box(boxed))) => {
+                                if let Some(nested) = boxed.as_any().downcast_ref::<LambdaInfo>() {
+                                    bodies.push((nested, bound.clone()));
+                                }
+                            }
+                            // A call through a bare name calls a binding of
+                            // that name before any function.
+                            Some(Constant::Val(Val::Str(name)))
+                            | Some(Constant::StringRef(name))
+                            | Some(Constant::FunctionRef(name))
+                                if !bound.contains(&&**name) && definer_binds(name).is_some() =>
+                            {
+                                reads_frame = true;
+                            }
+                            _ => {}
+                        }
+                    }
+                    _ => {}
                 }
-                _ => {}
             }
         }
     }
-    Ok(false)
+    Ok(reads_frame)
 }
 
 /// How the body compiled code is made from binds a name.
@@ -2199,6 +2286,84 @@ enum DefinerBinding {
     InFrame,
     /// A local, which compiled code keeps in a register of its own.
     Local,
+}
+
+/// Whether `instructions` name `name`, which the instruction at `bound`
+/// binds inside a scope, anywhere outside that scope: a read, a capture by a
+/// lambda, a call through the bare name or another binding. Also true when
+/// the scope's bounds aren't both in `instructions`.
+fn named_outside_scope(
+    program: &BytecodeProgram,
+    instructions: &[Instruction],
+    bound: usize,
+    name: &str,
+) -> bool {
+    let mut depth = 0usize;
+    let mut enter = None;
+    for (ip, inst) in instructions.iter().enumerate().take(bound).rev() {
+        match inst {
+            Instruction::ExitScope => depth += 1,
+            Instruction::EnterScope { .. } if depth == 0 => {
+                enter = Some(ip);
+                break;
+            }
+            Instruction::EnterScope { .. } => depth -= 1,
+            _ => {}
+        }
+    }
+    let mut depth = 0usize;
+    let mut exit = None;
+    for (ip, inst) in instructions.iter().enumerate().skip(bound + 1) {
+        match inst {
+            Instruction::EnterScope { .. } => depth += 1,
+            Instruction::ExitScope if depth == 0 => {
+                exit = Some(ip);
+                break;
+            }
+            Instruction::ExitScope => depth -= 1,
+            _ => {}
+        }
+    }
+    let (Some(enter), Some(exit)) = (enter, exit) else {
+        return true;
+    };
+    let is_name = |constant: u32| constant_string(program, constant).is_ok_and(|s| s == name);
+    let holds_name = |text: &str| {
+        text == name
+            || text
+                .rsplit_once('/')
+                .is_some_and(|(_, local)| local == name)
+    };
+    instructions.iter().enumerate().any(|(ip, inst)| {
+        if (enter..=exit).contains(&ip) {
+            return false;
+        }
+        match inst {
+            Instruction::LoadVar { var_name, .. }
+            | Instruction::LoadVarOrDefault { var_name, .. }
+            | Instruction::StoreVar { var_name, .. }
+            | Instruction::LoadScoped { var_name, .. }
+            | Instruction::StoreScoped { var_name, .. }
+            | Instruction::DeferredVarExpr { var_name, .. }
+            | Instruction::CaptureVar { var_name, .. } => is_name(*var_name),
+            Instruction::LoadFunctionRef { function_name, .. } => {
+                constant_string(program, *function_name).is_ok_and(holds_name)
+            }
+            Instruction::LoadConst { constant, .. } => {
+                match program.constants.get(*constant as usize) {
+                    Some(Constant::Val(Val::Box(boxed))) => boxed
+                        .as_any()
+                        .downcast_ref::<crate::lang::bytecode::LambdaInfo>()
+                        .is_some_and(|lambda| lambda.capture_vars.iter().any(|c| c == name)),
+                    Some(Constant::Val(Val::Str(text)))
+                    | Some(Constant::StringRef(text))
+                    | Some(Constant::FunctionRef(text)) => holds_name(text),
+                    _ => false,
+                }
+            }
+            _ => false,
+        }
+    })
 }
 
 /// Whether `instructions` bind the variable `name`.
@@ -2237,7 +2402,7 @@ fn shadowed_native_call(
                             .as_any()
                             .downcast_ref::<crate::lang::bytecode::LambdaInfo>()
                     {
-                        bodies.push(&lambda.instructions);
+                        bodies.extend(program.lambda_bodies(lambda));
                     }
                 }
                 _ => {}
@@ -2588,6 +2753,12 @@ fn compile_supported_function(
             "a function this calls reads its locals by name",
         ));
     }
+    if declares_after_closure(program, &function_info.instructions) {
+        return Err(unsupported_jit_bailout(
+            "forward_declaration",
+            "a closure this makes reaches a declaration made after it",
+        ));
+    }
     if let Some(name) = shadowed_native_call(program, function_info, scope) {
         // The emitter, its kind predictions and the Err-use analysis all
         // treat a bare call to an intrinsic's name as the native op, so a
@@ -2695,8 +2866,8 @@ fn compile_with_return_kind(
     builder.symbol("hot_jit_consume_err", hot_jit_consume_err as *const u8);
     builder.symbol("hot_jit_owned_raw_arg", hot_jit_owned_raw_arg as *const u8);
     builder.symbol(
-        "hot_jit_self_tail_owned_arg",
-        hot_jit_self_tail_owned_arg as *const u8,
+        "hot_jit_self_call_owned_arg",
+        hot_jit_self_call_owned_arg as *const u8,
     );
     builder.symbol(
         "hot_jit_call_vm_by_name",
@@ -3280,27 +3451,24 @@ contained_helpers! {
     hot_jit_ensure_result = hot_jit_ensure_result_body(
         val_ptr: i64
     ) -> HALT_SENTINEL;
-    hot_jit_self_tail_owned_arg = hot_jit_self_tail_owned_arg_body(
-        function_id: i64, index: i64, tagged_only: i64, raw: i64
-    ) -> HALT_SENTINEL;
     hot_jit_owned_raw_arg = hot_jit_owned_raw_arg_body(
-        raw: i64, kind: i64, out: *mut u8
+        function_id: i64, index: i64, raw: i64, kind: i64, out: *mut u8
     ) -> HALT_SENTINEL;
     hot_jit_dot_set = hot_jit_dot_set_body(
-        obj_ptr: i64, key_ptr: i64, val_ptr: i64
+        obj_ptr: i64, key_ptr: i64, val_ptr: i64, back: i64
     ) -> HALT_SENTINEL;
     hot_jit_dynamic_dot_access = hot_jit_dynamic_dot_access_body(
         obj_ptr: i64, key_ptr: i64
     ) -> HALT_SENTINEL;
     hot_jit_dynamic_dot_set = hot_jit_dynamic_dot_set_body(
-        obj_ptr: i64, key_ptr: i64, val_ptr: i64
+        obj_ptr: i64, key_ptr: i64, val_ptr: i64, back: i64
     ) -> HALT_SENTINEL;
     hot_jit_construct_typed = hot_jit_construct_typed_body(
         src_ptr: i64, type_info_ptr: i64
-    ) -> helper_panic_err();
+    ) -> HALT_SENTINEL;
     hot_jit_is_type_check = hot_jit_is_type_check_body(
         val_ptr: i64, type_path_ptr: i64
-    ) -> 0;
+    ) -> HALT_SENTINEL;
     hot_jit_check_constraint = hot_jit_check_constraint_body(
         src_ptr: i64, spec_ptr: i64, test: i64
     ) -> HALT_SENTINEL;
@@ -3754,13 +3922,20 @@ unsafe extern "C" fn hot_jit_consume_err(raw: i64, consumer: i64, payload: i64, 
     unsafe { hot_jit_failure_err() }
 }
 
-/// A self tail call passes an owned value to a parameter the compiled loop
-/// holds raw (an Int, Bool, Dec or Null, as `kind` names it with a
-/// `HELPER_VAL_KIND_*`): prepare it as the interpreter's call would. Writes
-/// the raw value to `out` (an i64, or a D256 for a Dec) and returns 0, halts
-/// on an Err (`HALT_SENTINEL`), or returns 1 for a value of another type,
-/// which the call passes through the VM. Borrows `raw`.
-unsafe fn hot_jit_owned_raw_arg_body(raw: i64, kind: i64, out: *mut u8) -> i64 {
+/// A self tail call passes an owned value to parameter `index` of
+/// `function_id` that the compiled loop holds raw (an Int, Bool, Dec or Null,
+/// as `kind` names it with a `HELPER_VAL_KIND_*`): prepare it as the
+/// interpreter's call would. Writes the raw value to `out` (an i64, or a D256
+/// for a Dec) and returns 0, halts on an Err (`HALT_SENTINEL`) naming the
+/// parameter, or returns 1 for a value of another type, which the call passes
+/// through the VM. Borrows `raw`.
+unsafe fn hot_jit_owned_raw_arg_body(
+    function_id: i64,
+    index: i64,
+    raw: i64,
+    kind: i64,
+    out: *mut u8,
+) -> i64 {
     let vm_ptr = get_jit_vm_ptr();
     if vm_ptr.is_null() || out.is_null() {
         return 1;
@@ -3770,6 +3945,11 @@ unsafe fn hot_jit_owned_raw_arg_body(raw: i64, kind: i64, out: *mut u8) -> i64 {
     }
     let vm = unsafe { &mut *vm_ptr };
     let value = unsafe { &*(raw as *const Val) };
+    if value.is_err() {
+        // The run now holds the failure.
+        vm.consume_err_for_function(function_id as FunctionId, index as usize, value);
+        return HALT_SENTINEL;
+    }
     match (kind, vm.unwrap_result_if_ok(value)) {
         // The run now holds the failure.
         (_, Err(_)) => HALT_SENTINEL,
@@ -3790,32 +3970,89 @@ unsafe fn hot_jit_owned_raw_arg_body(raw: i64, kind: i64, out: *mut u8) -> i64 {
     }
 }
 
-/// A self tail call passes an owned value to a parameter the compiled loop
-/// holds owned, and an arrow can reach that parameter: apply it, as the
-/// interpreter's call would, without nesting a call per iteration. `tagged_only`
-/// says only a tagged value can need one (`ParamArrows::FromTagged`). Returns an
-/// owned handle to the value the loop goes on with, or `HALT_SENTINEL` if the
-/// arrow fails. Borrows `raw`.
-unsafe fn hot_jit_self_tail_owned_arg_body(
+/// A self call passes an owned value to a parameter compiled code holds
+/// owned: prepare it as the interpreter's call would (Ok unwraps, Err halts
+/// with the parameter named, unless the parameter keeps its argument), and
+/// apply the arrow that can reach it, without nesting a call. `arrows` is a
+/// `param_arrows_code`. Returns an owned handle to the value the call passes,
+/// or `HALT_SENTINEL` if preparing it halts. Borrows `raw`, except with
+/// `PARAM_ARROWS_ONLY` set, for an argument this call prepared already: only
+/// the arrow runs, and the handle is the call's (returned as it is, or
+/// released for the converted value) unless it halts.
+unsafe fn hot_jit_self_call_owned_arg_body(
     function_id: i64,
     index: i64,
-    tagged_only: i64,
+    arrows: i64,
     raw: i64,
 ) -> i64 {
     let vm_ptr = get_jit_vm_ptr();
     if raw != 0 && !vm_ptr.is_null() {
         let value = unsafe { &*(raw as *const Val) };
-        if tagged_only != 0 && !matches!(value, Val::Map(_)) {
-            return unsafe { hot_jit_clone_owned_val(raw) };
-        }
+        let arrow_only = arrows & PARAM_ARROWS_ONLY != 0;
+        let arrows = match arrows & !PARAM_ARROWS_ONLY {
+            1 => ParamArrows::FromTagged,
+            2 => ParamArrows::FromAny,
+            _ => ParamArrows::None,
+        };
         let vm = unsafe { &mut *vm_ptr };
-        match vm.coerce_self_tail_arg(function_id as u32, index as usize, value) {
-            Ok(Some(coerced)) => return new_owned_val(coerced),
+        if arrow_only {
+            // The argument was prepared by this call already: the call takes
+            // it, as it is or converted, unless the arrow halts.
+            return match vm.self_call_arg_arrow(function_id as u32, index as usize, value, arrows) {
+                Ok(Some(converted)) => {
+                    unsafe { hot_jit_drop_owned_val(raw) };
+                    new_owned_val(converted)
+                }
+                Ok(None) => raw,
+                Err(err) => vm_runtime_error_to_halt(vm, err),
+            };
+        }
+        match vm.prepare_self_call_arg(function_id as u32, index as usize, value, arrows) {
+            Ok(Some(prepared)) => return new_owned_val(prepared),
             Ok(None) => {}
             Err(err) => return vm_runtime_error_to_halt(vm, err),
         }
     }
+    if arrows & PARAM_ARROWS_ONLY != 0 {
+        return raw;
+    }
     unsafe { hot_jit_clone_owned_val(raw) }
+}
+
+/// `hot_jit_self_call_owned_arg_body`, contained (see `contained_helpers!`)
+/// past its usual case: an argument with nothing to prepare is cloned
+/// without the panic guard's cost, which a loop pays on every iteration.
+unsafe extern "C" fn hot_jit_self_call_owned_arg(
+    function_id: i64,
+    index: i64,
+    arrows: i64,
+    raw: i64,
+) -> i64 {
+    let vm_ptr = get_jit_vm_ptr();
+    if raw != 0
+        && arrows == param_arrows_code(ParamArrows::None)
+        && !vm_ptr.is_null()
+        && !unsafe { &*vm_ptr }.self_call_arg_needs_preparing(unsafe { &*(raw as *const Val) })
+    {
+        return unsafe { hot_jit_clone_owned_val(raw) };
+    }
+    contain_helper_panic(
+        || HALT_SENTINEL,
+        || unsafe { hot_jit_self_call_owned_arg_body(function_id, index, arrows, raw) },
+    )
+}
+
+/// A flag of the `arrows` argument of `hot_jit_self_call_owned_arg`: the
+/// argument is prepared already, so only its arrow runs.
+const PARAM_ARROWS_ONLY: i64 = 4;
+
+/// The `arrows` argument of `hot_jit_self_call_owned_arg`.
+fn param_arrows_code(arrows: ParamArrows) -> i64 {
+    match arrows {
+        ParamArrows::None => 0,
+        ParamArrows::FromTagged => 1,
+        ParamArrows::FromAny => 2,
+    }
 }
 
 unsafe extern "C" fn hot_jit_drop_owned_val(raw: i64) {
@@ -3891,22 +4128,63 @@ unsafe fn hot_jit_binop_general_body(
     };
     let args = [left, right];
     use crate::lang::hot::r#type::HotResult;
-    let result = match op {
-        BINOP_ADD => crate::lang::hot::math::add(&args),
-        BINOP_SUB => crate::lang::hot::math::sub(&args),
-        BINOP_MUL => crate::lang::hot::math::mul(&args),
-        BINOP_DIV => crate::lang::hot::math::div(&args),
-        BINOP_MOD => crate::lang::hot::math::modulo(&args),
+    let native: fn(&[Val]) -> HotResult<Val> = match op {
+        BINOP_ADD => crate::lang::hot::math::add,
+        BINOP_SUB => crate::lang::hot::math::sub,
+        BINOP_MUL => crate::lang::hot::math::mul,
+        BINOP_DIV => crate::lang::hot::math::div,
+        BINOP_MOD => crate::lang::hot::math::modulo,
         _ => {
             return new_owned_val(Val::err(Val::Str(
                 format!("unknown binop op {}", op).into(),
             )));
         }
     };
-    match result {
+    match native(&args) {
         HotResult::Ok(val) => new_owned_val(val),
-        HotResult::Err(err) => new_owned_val(core_native_refusal(binop_core_name(op), &args, err)),
+        HotResult::Err(err) => native_refusal_handle(native, binop_core_name(op), &args, err),
     }
+}
+
+/// The answer to a lowered core call whose native refused `args`. A
+/// numeric newtype's value is what hot-std's `Int | Dec` parameter reads,
+/// so the native takes the arguments with those values in place; anything
+/// else is `core_native_refusal_handle`'s.
+fn native_refusal_handle(
+    native: fn(&[Val]) -> crate::lang::hot::r#type::HotResult<Val>,
+    core: &str,
+    args: &[Val],
+    native_err: Val,
+) -> i64 {
+    if let Some(values) = numeric_newtype_values(args)
+        && let crate::lang::hot::r#type::HotResult::Ok(answer) = native(&values)
+    {
+        return new_owned_val(answer);
+    }
+    core_native_refusal_handle(core, args, native_err)
+}
+
+/// `args` with each numeric newtype's value (an Int or a Dec) in its
+/// place, when any of them is one.
+fn numeric_newtype_values(args: &[Val]) -> Option<Vec<Val>> {
+    let vm_ptr = get_jit_vm_ptr();
+    if vm_ptr.is_null() {
+        return None;
+    }
+    let vm = unsafe { &*vm_ptr };
+    let numeric = |arg: &Val| {
+        vm.newtype_value(arg)
+            .filter(|value| matches!(value, Val::Int(_) | Val::Dec(_)))
+            .cloned()
+    };
+    if !args.iter().any(|arg| numeric(arg).is_some()) {
+        return None;
+    }
+    Some(
+        args.iter()
+            .map(|arg| numeric(arg).unwrap_or_else(|| arg.clone()))
+            .collect(),
+    )
 }
 
 /// The operands of a lowered comparison that may hold any value.
@@ -3990,20 +4268,20 @@ unsafe fn hot_jit_order_general_body(
         return HALT_SENTINEL;
     };
     use crate::lang::hot::r#type::HotResult;
-    let result = match op {
-        0 => crate::lang::hot::cmp::lt(&args),
-        1 => crate::lang::hot::cmp::gt(&args),
-        2 => crate::lang::hot::cmp::lte(&args),
-        3 => crate::lang::hot::cmp::gte(&args),
+    let native: fn(&[Val]) -> HotResult<Val> = match op {
+        0 => crate::lang::hot::cmp::lt,
+        1 => crate::lang::hot::cmp::gt,
+        2 => crate::lang::hot::cmp::lte,
+        3 => crate::lang::hot::cmp::gte,
         _ => {
             return new_owned_val(Val::err(Val::Str(
                 format!("unknown comparison op {}", op).into(),
             )));
         }
     };
-    match result {
+    match native(&args) {
         HotResult::Ok(val) => new_owned_val(val),
-        HotResult::Err(err) => new_owned_val(core_native_refusal(cmp_core_name(op), &args, err)),
+        HotResult::Err(err) => native_refusal_handle(native, cmp_core_name(op), &args, err),
     }
 }
 
@@ -4051,9 +4329,14 @@ unsafe fn hot_jit_call_vm_body(function_id: i64, args_ptr: *const i64, args_coun
     // Same runtime overload dispatch and implicit coercion as the
     // interpreter's CallUserFunction, with the arguments prepared for the
     // overload called.
-    let function_id = vm
-        .overload_for_args(function_id as u32, &args)
-        .unwrap_or(function_id as u32);
+    let function_id = match vm.overload_for_args(function_id as u32, &args) {
+        Ok(chosen) => chosen.unwrap_or(function_id as u32),
+        Err(err) => {
+            // No overload takes the call, so the proof set for it is spent.
+            vm.pending_proven = None;
+            return vm_error_to_owned_val(err, error_capture);
+        }
+    };
     let target = crate::lang::runtime::vm::CallTarget::Function(function_id);
     let prepared = vm
         .prepare_call_args(target, args)
@@ -4431,6 +4714,7 @@ unsafe fn hot_jit_ensure_result_body(val_ptr: i64) -> i64 {
     if let Val::Map(ref map) = val
         && let Some(s) = crate::val::tagged_type_name(map)
         && (s == "::hot::type/Result.Ok" || s == "::hot::type/Result.Err")
+        && crate::val::is_tagged_wrapper(map)
     {
         return new_owned_val(val);
     }
@@ -4509,7 +4793,10 @@ unsafe fn hot_jit_construct_typed_body(src_ptr: i64, type_info_ptr: i64) -> i64 
     let type_info_val = unsafe { &*(type_info_ptr as *const Val) };
     match vm.construct_typed_recursive(src_val, type_info_val) {
         Ok(result) => new_owned_val(result),
-        Err(err) => new_owned_val(Val::err(Val::Str(err.to_string().into()))),
+        // A constructor that halted (a missing function, say) halts here
+        // too, as the interpreter's does, under an error capture as well:
+        // an Err value is a constructor's result, never its failure.
+        Err(err) => vm_runtime_error_to_halt(vm, err),
     }
 }
 
@@ -4526,10 +4813,11 @@ unsafe fn hot_jit_check_constraint_body(src_ptr: i64, spec_ptr: i64, test: i64) 
     let vm = unsafe { &mut *vm_ptr };
     let value = unsafe { &*(src_ptr as *const Val) }.clone();
     let spec = unsafe { &*(spec_ptr as *const Val) };
-    let error_capture = vm.error_capture_active;
+    // A halt halts under an error capture too: the interpreter captures
+    // only a call's failure.
     match vm.execute_check_constraint(value, spec, test != 0) {
         Ok(result) => new_owned_val(result),
-        Err(err) => vm_error_to_owned_val(err, error_capture),
+        Err(err) => vm_runtime_error_to_halt(vm, err),
     }
 }
 
@@ -4550,12 +4838,12 @@ unsafe fn hot_jit_check_param_body(src_ptr: i64, spec_ptr: i64, mask: i64, each:
     }
     let vm = unsafe { &mut *vm_ptr };
     let spec = unsafe { &*(spec_ptr as *const Val) };
-    let error_capture = vm.error_capture_active;
     use crate::lang::runtime::vm::ParamCheck;
+    // A halt halts under an error capture too, as in `check_constraint`.
     match vm.check_param_value(value.clone(), spec, mask as u32) {
         Ok(ParamCheck::Passed) => 0,
         Ok(ParamCheck::Converted(value) | ParamCheck::Failed(value)) => new_owned_val(value),
-        Err(err) => vm_error_to_owned_val(err, error_capture),
+        Err(err) => vm_runtime_error_to_halt(vm, err),
     }
 }
 
@@ -4624,18 +4912,16 @@ unsafe fn hot_jit_is_type_check_body(val_ptr: i64, type_path_ptr: i64) -> i64 {
     if vm_ptr.is_null() {
         return 0;
     }
-    let vm = unsafe { &*vm_ptr };
+    let vm = unsafe { &mut *vm_ptr };
     let val = unsafe { &*(val_ptr as *const Val) };
     let type_path_val = unsafe { &*(type_path_ptr as *const Val) };
-    let expected_type = match type_path_val {
-        Val::Str(s) => s.as_ref().to_string(),
-        _ => return 0,
+    let Val::Str(expected_type) = type_path_val else {
+        return 0;
     };
-    let actual_type = vm.get_value_type_path(val);
-    if actual_type == expected_type || actual_type.starts_with(&format!("{}.", expected_type)) {
-        1
-    } else {
-        0
+    // A type defined in terms of itself halts, as in the interpreter.
+    match vm.value_is_of_type(val, expected_type) {
+        Ok(matches) => i64::from(matches),
+        Err(err) => vm_runtime_error_to_halt(vm, err),
     }
 }
 
@@ -4686,11 +4972,11 @@ unsafe extern "C" fn hot_jit_lookup_var_required(name_ptr: i64) -> i64 {
     }
     let vm = unsafe { &mut *vm_ptr };
     let name_val = unsafe { &*(name_ptr as *const Val) };
-    let name = match name_val {
-        Val::Str(s) => s.as_ref().to_string(),
+    let name: &str = match name_val {
+        Val::Str(s) => s.as_ref(),
         _ => return new_owned_val(Val::Null),
     };
-    match vm.lookup_variable(&name) {
+    match vm.load_variable(name) {
         Ok(val) => new_owned_val(val),
         Err(err) => vm_runtime_error_to_halt(vm, err),
     }
@@ -4749,18 +5035,30 @@ unsafe extern "C" fn hot_jit_populate_closure(
         for i in 0..n {
             let name_raw = unsafe { *names_ptr.add(i) };
             let value_raw = unsafe { *values_ptr.add(i) };
+            let name_val = unsafe { &*(name_raw as *const Val) };
             // A name that didn't resolve stays uncaptured (see
-            // `hot_jit_lookup_var`).
+            // `hot_jit_lookup_var`), but for the function this lambda is
+            // created in, whose closure the running call has.
             if value_raw == 0 {
+                if let Val::Str(name) = name_val
+                    && !vm_ptr.is_null()
+                    && let Some(own_closure) = unsafe { &*vm_ptr }.running_closure(name)
+                {
+                    captured.closure_env.insert(name.to_string(), own_closure);
+                }
                 continue;
             }
-            let name_val = unsafe { &*(name_raw as *const Val) };
             let value_val = unsafe { &*(value_raw as *const Val) };
             if let Val::Str(name) = name_val {
                 captured
                     .closure_env
                     .insert(name.to_string(), value_val.clone());
             }
+        }
+        // A closure made before a declaration its code reaches holds the
+        // call's record of its declarations, as in the interpreter.
+        if !vm_ptr.is_null() {
+            unsafe { &mut *vm_ptr }.join_family(&mut captured);
         }
         return new_owned_val(Val::Box(Box::new(captured)));
     }
@@ -4803,8 +5101,9 @@ unsafe fn hot_jit_dynamic_dot_access_body(obj_ptr: i64, key_ptr: i64) -> i64 {
 /// `obj_ptr` - OwnedVal pointer to the object (Map or Vec)
 /// `key_ptr` - OwnedVal pointer to the key
 /// `val_ptr` - OwnedVal pointer to the value
+/// `back` - nonzero for a deep path's write-back (see `Instruction::DotSet`)
 /// Returns OwnedVal handle to the modified object.
-unsafe fn hot_jit_dynamic_dot_set_body(obj_ptr: i64, key_ptr: i64, val_ptr: i64) -> i64 {
+unsafe fn hot_jit_dynamic_dot_set_body(obj_ptr: i64, key_ptr: i64, val_ptr: i64, back: i64) -> i64 {
     let vm_ptr = get_jit_vm_ptr();
     if vm_ptr.is_null() {
         return new_owned_val(Val::err(Val::Str(
@@ -4815,6 +5114,9 @@ unsafe fn hot_jit_dynamic_dot_set_body(obj_ptr: i64, key_ptr: i64, val_ptr: i64)
     let obj_val = unsafe { &*(obj_ptr as *const Val) };
     let key_val = unsafe { &*(key_ptr as *const Val) };
     let new_value = unsafe { &*(val_ptr as *const Val) };
+    if back != 0 && crate::lang::runtime::vm::is_failed_update(new_value) {
+        return new_owned_val(new_value.clone());
+    }
     let mut result = obj_val.clone();
     if let Err(err) = vm.set_dynamic_property(&mut result, key_val, new_value.clone()) {
         return vm_runtime_error_to_halt(vm, err);
@@ -4826,13 +5128,20 @@ unsafe fn hot_jit_dynamic_dot_set_body(obj_ptr: i64, key_ptr: i64, val_ptr: i64)
 /// `obj_ptr` - OwnedVal pointer to the object
 /// `key_ptr` - OwnedVal pointer to the key (Val::Str)
 /// `val_ptr` - OwnedVal pointer to the value
+/// `back` - nonzero for a deep path's write-back (see `Instruction::DotSet`)
 /// Returns OwnedVal handle to the modified object.
-unsafe fn hot_jit_dot_set_body(obj_ptr: i64, key_ptr: i64, val_ptr: i64) -> i64 {
+unsafe fn hot_jit_dot_set_body(obj_ptr: i64, key_ptr: i64, val_ptr: i64, back: i64) -> i64 {
     let vm_ptr = get_jit_vm_ptr();
     if vm_ptr.is_null() {
         return unsafe { hot_jit_clone_owned_val(obj_ptr) };
     }
     let vm = unsafe { &mut *vm_ptr };
+    if back != 0 {
+        let new_value = unsafe { &*(val_ptr as *const Val) };
+        if crate::lang::runtime::vm::is_failed_update(new_value) {
+            return new_owned_val(new_value.clone());
+        }
+    }
     let mut obj_val = unsafe { &*(obj_ptr as *const Val) }.clone();
     let key_val = unsafe { &*(key_ptr as *const Val) };
     let new_value = unsafe { &*(val_ptr as *const Val) }.clone();
@@ -5023,7 +5332,7 @@ unsafe extern "C" fn hot_jit_is_null(val_ptr: i64) -> i64 {
 /// (An Err never gets here: `hot_jit_check_consumable` halts on it first.)
 fn ok_payload(val: &Val) -> &Val {
     if let Val::Map(map) = val
-        && crate::val::tagged_type_name(map) == Some("::hot::type/Result.Ok")
+        && crate::val::is_result_wrapper(map, "::hot::type/Result.Ok")
     {
         return map.get(&Val::from("$val")).unwrap_or(&Val::Null);
     }
@@ -5160,43 +5469,25 @@ unsafe fn hot_jit_call_with_spread_body(
     let mask = spread_mask as u64;
 
     let error_capture = vm.error_capture_active;
-    let mut expanded_args = Vec::new();
-    for i in 0..count {
-        let kind = unsafe { *args_ptr.add(i * 2) };
-        let raw = unsafe { *args_ptr.add(i * 2 + 1) };
-        let val = unsafe { decode_helper_val(kind, raw) };
-        let val = match vm.unwrap_result_if_ok(&val) {
-            Ok(val) => val,
-            Err(err) => return vm_error_to_owned_val(err, error_capture),
-        };
-        if (mask >> i) & 1 == 1 {
-            if let Val::Vec(elements) = &val {
-                for elem in elements.iter() {
-                    expanded_args.push(elem.clone());
-                }
-            } else {
-                expanded_args.push(val);
-            }
-        } else {
-            expanded_args.push(val);
-        }
-    }
+    let given: Vec<Val> = (0..count)
+        .map(|i| {
+            let kind = unsafe { *args_ptr.add(i * 2) };
+            let raw = unsafe { *args_ptr.add(i * 2 + 1) };
+            unsafe { decode_helper_val(kind, raw) }
+        })
+        .collect();
 
-    let name_val_ptr = name_ptr as *const Val;
-    let name_val = unsafe { &*name_val_ptr };
-
-    match name_val {
-        Val::Str(s) => match vm.execute_function_call_by_name(s.as_ref(), &expanded_args) {
-            Ok(result) => new_owned_val(result),
-            Err(err) => vm_error_to_owned_val(err, error_capture),
-        },
-        _ => {
-            let name_str = vm.value_to_string(name_val);
-            match vm.execute_function_call_by_name(&name_str, &expanded_args) {
-                Ok(result) => new_owned_val(result),
-                Err(err) => vm_error_to_owned_val(err, error_capture),
-            }
-        }
+    // The callee is whatever the register held: a name, a FunctionRef, or a
+    // closure, which has no name to look up. Its arguments are prepared as
+    // the interpreter's `CallWithSpread` prepares them.
+    let function_val = unsafe { &*(name_ptr as *const Val) }.clone();
+    let expanded_args = match vm.spread_call_args(&function_val, given, |i| (mask >> i) & 1 == 1) {
+        Ok(args) => args,
+        Err(err) => return vm_error_to_owned_val(err, error_capture),
+    };
+    match vm.call_register_value(function_val, expanded_args) {
+        Ok(result) => new_owned_val(result),
+        Err(err) => vm_error_to_owned_val(err, error_capture),
     }
 }
 
@@ -5423,14 +5714,14 @@ fn declare_jit_helpers(
             func,
             ptr_ty,
             "hot_jit_owned_raw_arg",
-            &[types::I64, types::I64, ptr_ty],
+            &[types::I64, types::I64, types::I64, types::I64, ptr_ty],
             &[types::I64],
         )?,
-        self_tail_owned_arg: declare_helper_func(
+        self_call_owned_arg: declare_helper_func(
             module,
             func,
             ptr_ty,
-            "hot_jit_self_tail_owned_arg",
+            "hot_jit_self_call_owned_arg",
             &[types::I64, types::I64, types::I64, types::I64],
             &[types::I64],
         )?,
@@ -5647,7 +5938,7 @@ fn declare_jit_helpers(
             func,
             ptr_ty,
             "hot_jit_dynamic_dot_set",
-            &[types::I64, types::I64, types::I64],
+            &[types::I64, types::I64, types::I64, types::I64],
             &[types::I64],
         )?,
         dot_set: declare_helper_func(
@@ -5655,7 +5946,7 @@ fn declare_jit_helpers(
             func,
             ptr_ty,
             "hot_jit_dot_set",
-            &[types::I64, types::I64, types::I64],
+            &[types::I64, types::I64, types::I64, types::I64],
             &[types::I64],
         )?,
         make_vec_with_spread: declare_helper_func(
@@ -5908,36 +6199,54 @@ fn write_numeric_result(
     args: &[Val],
     result: crate::lang::hot::r#type::HotResult<Val>,
 ) -> i64 {
-    match result {
-        crate::lang::hot::r#type::HotResult::Ok(Val::Dec(dec)) => unsafe {
+    let answer = match result {
+        crate::lang::hot::r#type::HotResult::Ok(answer) => answer,
+        crate::lang::hot::r#type::HotResult::Err(err) => core_native_refusal(core, args, err),
+    };
+    match answer {
+        Val::Dec(dec) => unsafe {
             *result_ptr = dec;
             0
         },
-        crate::lang::hot::r#type::HotResult::Ok(Val::Int(value)) => unsafe {
+        Val::Int(value) => unsafe {
             *result_ptr = D256::from(value);
             0
         },
         // An Err value, such as `Division by zero`, is the op's result.
-        crate::lang::hot::r#type::HotResult::Ok(other) if other.is_err() => new_owned_val(other),
-        crate::lang::hot::r#type::HotResult::Ok(other) => new_owned_val(Val::err(Val::Str(
+        other if other.is_err() => new_owned_val(other),
+        other => new_owned_val(Val::err(Val::Str(
             format!("numeric operation returned unexpected type: {:?}", other).into(),
         ))),
-        crate::lang::hot::r#type::HotResult::Err(err) => {
-            new_owned_val(core_native_refusal(core, args, err))
-        }
     }
 }
 
-/// The Err of a core function whose native refused its arguments: what
-/// hot-std's function answers for them, which names the parameter
-/// (`ConstraintError.Violation`), as the interpreter reports it.
+/// What a core function whose native refused its arguments answers for
+/// them: hot-std's function, which names the parameter
+/// (`ConstraintError.Violation`) as the interpreter reports it, or takes a
+/// value the native can't, such as a numeric newtype. A halt there leaves
+/// the native's Err.
 fn core_native_refusal(core: &str, args: &[Val], native_err: Val) -> Val {
     let vm_ptr = get_jit_vm_ptr();
     if vm_ptr.is_null() {
         return Val::err(native_err);
     }
     let vm = unsafe { &mut *vm_ptr };
-    vm.core_native_refusal(core, args, native_err)
+    vm.core_native_refusal(core, args, native_err.clone())
+        .unwrap_or_else(|_| Val::err(native_err))
+}
+
+/// `core_native_refusal` as an OwnedVal handle, or `HALT_SENTINEL` when
+/// hot-std's function halts.
+fn core_native_refusal_handle(core: &str, args: &[Val], native_err: Val) -> i64 {
+    let vm_ptr = get_jit_vm_ptr();
+    if vm_ptr.is_null() {
+        return new_owned_val(Val::err(native_err));
+    }
+    let vm = unsafe { &mut *vm_ptr };
+    match vm.core_native_refusal(core, args, native_err) {
+        Ok(answer) => new_owned_val(answer),
+        Err(err) => vm_runtime_error_to_halt(vm, err),
+    }
 }
 
 fn eval_numeric_cmp(
@@ -6499,6 +6808,7 @@ fn collect_used_registers(instructions: &[Instruction]) -> std::collections::BTr
                 object,
                 property,
                 value,
+                ..
             } => {
                 regs.insert(*object);
                 regs.insert(*property);
@@ -6693,6 +7003,7 @@ fn prescan_return_kind(
                         if let Some(lambda) = b
                             .as_any()
                             .downcast_ref::<crate::lang::bytecode::LambdaInfo>()
+                            && lambda.overloads.is_none()
                         {
                             prescan_thunks.insert(*dest, lambda.clone());
                         }
@@ -7830,6 +8141,7 @@ impl<'a> EmitCtx<'a> {
         {
             self.relies_on_expected_return = true;
             self.emit_self_call_cancel_poll(builder);
+            let prepared = self.prepare_self_call_owned_args(builder, args_start, args_count)?;
             let (result_kind, raw, error_info) = emit_self_recursive_call(
                 builder,
                 self.ptr_ty,
@@ -7843,6 +8155,7 @@ impl<'a> EmitCtx<'a> {
                 &self.register_kinds,
                 args_start,
                 args_count,
+                &prepared,
                 self.call_frame,
             )?;
             let err_use = self.numeric_err_use(instructions, ip, dest);
@@ -8015,6 +8328,141 @@ impl<'a> EmitCtx<'a> {
         builder.seal_block(resume);
     }
 
+    /// The owned arguments of a native self call, each prepared as the
+    /// interpreter's call prepares it (see `hot_jit_self_call_owned_arg`):
+    /// an owned handle per owned parameter, which the call takes, and `None`
+    /// for a raw one. As in the interpreter, every argument is prepared, left
+    /// to right, before any arrow runs. A halt releases the handles made
+    /// before it and returns the failure from the frame.
+    fn prepare_self_call_owned_args(
+        &self,
+        builder: &mut FunctionBuilder<'_>,
+        args_start: u32,
+        args_count: u8,
+    ) -> Result<Vec<Option<cranelift_codegen::ir::Value>>, String> {
+        let mut made: Vec<(usize, cranelift_codegen::ir::Value)> = Vec::new();
+        let mut halts = Vec::new();
+        let mut owned_args = Vec::new();
+        for idx in 0..usize::from(args_count) {
+            let reg = args_start + idx as u32;
+            let owned = self.signature.args.get(idx).and_then(|arg| arg.raw_kind())
+                == Some(RawKind::OwnedVal);
+            if owned && self.register_kind(reg)? == RawKind::OwnedVal {
+                owned_args.push(idx);
+            }
+        }
+        let fused = self.fused_self_call_arrow(&owned_args, owned_args.last().copied());
+        for &idx in &owned_args {
+            let reg = args_start + idx as u32;
+            let raw = self.reg_value(builder, reg)?;
+            let callee = builder
+                .ins()
+                .iconst(types::I64, i64::from(self.function_id));
+            let index = builder.ins().iconst(types::I64, idx as i64);
+            let arrows = builder
+                .ins()
+                .iconst(types::I64, self.self_call_prepare_arrows(idx, fused));
+            let call = builder.ins().call(
+                self.helper_refs.self_call_owned_arg,
+                &[callee, index, arrows, raw],
+            );
+            let value = builder.inst_results(call)[0];
+            let earlier = made.iter().map(|&(_, value)| value).collect();
+            halts.push((emit_halt_check(builder, value), earlier));
+            made.push((idx, value));
+        }
+        self.emit_self_call_arg_arrows(builder, self.function_id, &mut made, &mut halts, fused);
+        // The halt exits, emitted out of line, then back to the call.
+        let resume = builder.create_block();
+        builder.ins().jump(resume, &[]);
+        for (halt_block, earlier) in halts {
+            builder.switch_to_block(halt_block);
+            builder.seal_block(halt_block);
+            for value in earlier {
+                drop_owned_raw(builder, &self.helper_refs, value);
+            }
+            let return_block = builder.create_block();
+            builder.ins().jump(return_block, &[]);
+            self.emit_halt_return(builder, return_block);
+        }
+        builder.switch_to_block(resume);
+        builder.seal_block(resume);
+        let mut prepared = vec![None; usize::from(args_count)];
+        for (idx, value) in made {
+            prepared[idx] = Some(value);
+        }
+        Ok(prepared)
+    }
+
+    /// The implicit arrows that can reach parameter `idx` of a self call.
+    fn self_call_param_arrows(&self, idx: usize) -> ParamArrows {
+        let arrows = self.call_scope.names.param_arrows.get(idx);
+        arrows.copied().unwrap_or(ParamArrows::None)
+    }
+
+    /// The argument of a self call whose arrow can run in the same helper
+    /// call that prepares it: `last`, the last argument the call prepares,
+    /// when it is in `owned_args` and the only one of `owned_args` an arrow
+    /// can reach. Its arrow runs after every preparation and alone, as
+    /// `emit_self_call_arg_arrows` would run it, one helper call sooner.
+    fn fused_self_call_arrow(&self, owned_args: &[usize], last: Option<usize>) -> Option<usize> {
+        let last = last.filter(|idx| owned_args.contains(idx))?;
+        let mut reached = owned_args
+            .iter()
+            .filter(|&&idx| self.self_call_param_arrows(idx) != ParamArrows::None);
+        (reached.next() == Some(&last) && reached.next().is_none()).then_some(last)
+    }
+
+    /// The `arrows` code with which a self call prepares argument `idx`.
+    fn self_call_prepare_arrows(&self, idx: usize, fused: Option<usize>) -> i64 {
+        if fused == Some(idx) {
+            param_arrows_code(self.self_call_param_arrows(idx))
+        } else {
+            param_arrows_code(ParamArrows::None)
+        }
+    }
+
+    /// Run the implicit arrows that can reach the parameters of a self call
+    /// of `function_id` on its `prepared` owned arguments, each `(index,
+    /// handle)`, left to right, once all of them are prepared, as the
+    /// interpreter's `coerce_call_args` does. The handle the arrow gives back
+    /// (the same one, or the converted value's) replaces the one it took. A
+    /// halt is pushed to `halts` with every handle it must release. Emits
+    /// nothing for parameters no arrow reaches.
+    fn emit_self_call_arg_arrows(
+        &self,
+        builder: &mut FunctionBuilder<'_>,
+        function_id: FunctionId,
+        prepared: &mut [(usize, cranelift_codegen::ir::Value)],
+        halts: &mut Vec<(
+            cranelift_codegen::ir::Block,
+            Vec<cranelift_codegen::ir::Value>,
+        )>,
+        fused: Option<usize>,
+    ) {
+        for i in 0..prepared.len() {
+            let (idx, value) = prepared[i];
+            let arrows = self.self_call_param_arrows(idx);
+            if arrows == ParamArrows::None || fused == Some(idx) {
+                continue;
+            }
+            let callee = builder.ins().iconst(types::I64, i64::from(function_id));
+            let index = builder.ins().iconst(types::I64, idx as i64);
+            let code = builder
+                .ins()
+                .iconst(types::I64, param_arrows_code(arrows) | PARAM_ARROWS_ONLY);
+            let call = builder.ins().call(
+                self.helper_refs.self_call_owned_arg,
+                &[callee, index, code, value],
+            );
+            // The helper takes `value` unless it halts.
+            let converted = builder.inst_results(call)[0];
+            let held = prepared.iter().map(|&(_, value)| value).collect();
+            halts.push((emit_halt_check(builder, converted), held));
+            prepared[i].1 = converted;
+        }
+    }
+
     /// Handle a self-recursive CallUserFunction (used by both body and thunk).
     fn emit_self_call(
         &mut self,
@@ -8030,6 +8478,7 @@ impl<'a> EmitCtx<'a> {
         })?;
         self.relies_on_expected_return = true;
         self.emit_self_call_cancel_poll(builder);
+        let prepared = self.prepare_self_call_owned_args(builder, args_start, args_count)?;
         let (result_kind, raw, error_info) = emit_self_recursive_call(
             builder,
             self.ptr_ty,
@@ -8043,6 +8492,7 @@ impl<'a> EmitCtx<'a> {
             &self.register_kinds,
             args_start,
             args_count,
+            &prepared,
             self.call_frame,
         )?;
         let err_use = self.numeric_err_use(instructions, ip, dest);
@@ -8448,7 +8898,11 @@ impl<'a> EmitCtx<'a> {
                             .downcast_ref::<crate::lang::bytecode::LambdaInfo>()
                             .unwrap()
                             .clone();
-                        self.thunk_registry.insert(*dest, lambda_info.clone());
+                        // A lambda with overloads is never inlined: its
+                        // instructions are only its first signature.
+                        if lambda_info.overloads.is_none() {
+                            self.thunk_registry.insert(*dest, lambda_info.clone());
+                        }
                         let base_lambda = builder
                             .ins()
                             .iconst(types::I64, baked_owned_val(Val::Box(b.clone())));
@@ -8642,6 +9096,19 @@ impl<'a> EmitCtx<'a> {
             }
             Instruction::StoreVar { var_name, value } => {
                 let name = constant_string(self.program, *var_name)?.to_string();
+                // A function or type declared in a branch, an arm or a block
+                // is bound in the call's frame and outlives that scope. Here
+                // its binding ends with the scope, which is the same thing
+                // only while nothing outside the scope names it.
+                if !self.scope_snapshots.is_empty()
+                    && crate::lang::compiler::local_names::is_local_name(&name)
+                    && (!self.function_body
+                        || named_outside_scope(self.program, instructions, ip, &name))
+                {
+                    return Err(format!(
+                        "JIT scoped local declaration '{name}' lives in call frame"
+                    ));
+                }
                 let kind = self.register_kind(*value)?;
                 let mut raw = self.reg_value(builder, *value)?;
                 if kind == RawKind::OwnedVal {
@@ -8863,7 +9330,12 @@ impl<'a> EmitCtx<'a> {
                         .call(self.helper_refs.is_type_check, &[val_owned, type_owned]);
                     let result = builder.inst_results(call)[0];
                     self.drop_owned_temps(builder, &[val_temp, type_temp]);
+                    // The halt exit releases `dest` as it holds now, before
+                    // the Bool takes it.
+                    self.emit_halt_exit_before_redefining(builder, result);
                     self.define_register(builder, *dest, RawKind::Bool, result)?;
+                    self.jump_to_next(builder, ip)?;
+                    return Ok(EmitResult::Handled);
                 }
                 self.jump_to_next(builder, ip)?;
                 Ok(EmitResult::Handled)
@@ -9277,6 +9749,7 @@ impl<'a> EmitCtx<'a> {
                     .call(self.helper_refs.construct_typed, &[src_val, type_info_raw]);
                 let result = builder.inst_results(call)[0];
                 self.drop_owned_temps(builder, &[src_temp]);
+                self.emit_halt_exit_before_redefining(builder, result);
                 self.define_register(builder, *dest, RawKind::OwnedVal, result)?;
                 self.jump_to_next(builder, ip)?;
                 Ok(EmitResult::Handled)
@@ -9542,14 +10015,16 @@ impl<'a> EmitCtx<'a> {
                 object,
                 property,
                 value,
+                back,
             } => {
                 let object_idx = self.remap_reg(*object)?;
                 let (obj_ptr, obj_temp) = self.owned_operand(builder, *object)?;
                 let (prop_ptr, prop_temp) = self.owned_operand(builder, *property)?;
                 let (val_ptr, val_temp) = self.owned_operand(builder, *value)?;
+                let back = builder.ins().iconst(types::I64, i64::from(*back));
                 let call = builder.ins().call(
                     self.helper_refs.dynamic_dot_set,
-                    &[obj_ptr, prop_ptr, val_ptr],
+                    &[obj_ptr, prop_ptr, val_ptr, back],
                 );
                 let result = builder.inst_results(call)[0];
                 // The helper returns a replacement object. Release the old
@@ -9571,6 +10046,7 @@ impl<'a> EmitCtx<'a> {
                 object,
                 property,
                 value,
+                back,
             } => {
                 let object_idx = self.remap_reg(*object)?;
                 let (obj_ptr, obj_temp) = self.owned_operand(builder, *object)?;
@@ -9578,9 +10054,11 @@ impl<'a> EmitCtx<'a> {
                 let prop_val = baked_owned_val(Val::Str(prop_name.to_string().into()));
                 let prop_ptr = builder.ins().iconst(types::I64, prop_val);
                 let (val_ptr, val_temp) = self.owned_operand(builder, *value)?;
-                let call = builder
-                    .ins()
-                    .call(self.helper_refs.dot_set, &[obj_ptr, prop_ptr, val_ptr]);
+                let back = builder.ins().iconst(types::I64, i64::from(*back));
+                let call = builder.ins().call(
+                    self.helper_refs.dot_set,
+                    &[obj_ptr, prop_ptr, val_ptr, back],
+                );
                 let result = builder.inst_results(call)[0];
                 if obj_temp.is_none() && !self.compile_time_owned.contains(&object_idx) {
                     drop_owned_raw(builder, &self.helper_refs, obj_ptr);
@@ -9818,7 +10296,9 @@ impl<'a> EmitCtx<'a> {
                 );
                 let result = builder.inst_results(call)[0];
                 self.drop_owned_temps(builder, &[src_temp]);
-                let halt_block = emit_halt_check(builder, result);
+                // The halt exit releases `dest` as it holds now, before the
+                // check's result takes it.
+                self.emit_halt_exit_before_redefining(builder, result);
                 if fused {
                     let call = builder.ins().call(self.helper_refs.is_err, &[result]);
                     let is_err = builder.inst_results(call)[0];
@@ -9840,7 +10320,6 @@ impl<'a> EmitCtx<'a> {
                     self.define_register(builder, *dest, RawKind::OwnedVal, result)?;
                 }
                 self.jump_to_next(builder, ip)?;
-                self.emit_halt_return(builder, halt_block);
                 Ok(EmitResult::Handled)
             }
             // A raw parameter's kind was guarded on entry, so one in the mask
@@ -10139,7 +10618,7 @@ fn build_supported_body(
     let mut active_flows: Vec<ActiveFlowState> = Vec::new();
     let mut return_kind: Option<JitValueKind> = None;
     let fused_plans = if call_scope.fuses_pipelines() {
-        jit_hof::detect_compilable_pipelines(instructions, program)
+        jit_hof::detect_compilable_pipelines(instructions, program, Some(function_info))
     } else {
         Vec::new()
     };
@@ -10201,7 +10680,11 @@ fn build_supported_body(
                 &ctx.helper_refs,
                 acc_var,
                 flow.result_modifier,
-                || constant_string(program, *var_name).map(str::to_string),
+                || {
+                    constant_string(program, *var_name).map(|name| {
+                        crate::lang::compiler::local_names::written_name(name).to_string()
+                    })
+                },
                 value_owned,
             )?;
         }
@@ -10680,72 +11163,116 @@ fn build_supported_body(
                     ));
                     builder.ins().stack_addr(ptr_ty, slot, 0)
                 };
+                // Every argument is prepared as the interpreter's call
+                // prepares it (Ok unwraps, Err halts), left to right, before
+                // any arrow runs, then the arrows run: the first Err halts
+                // whatever the arguments after it hold. An owned argument for
+                // a parameter the loop holds raw (`owned_raws`) unboxes, or
+                // goes through the VM when it holds another type. A halt, or
+                // the way through the VM, releases what earlier arguments
+                // made. Nothing is let go of before the loop's jump.
                 let mut through_vm = None;
-                let mut halts = Vec::new();
+                let mut halts: Vec<(
+                    cranelift_codegen::ir::Block,
+                    Vec<cranelift_codegen::ir::Value>,
+                )> = Vec::new();
                 let mut unboxed = AHashMap::new();
-                for &idx in &owned_raws {
-                    let param_kind = param_locals[idx].1;
-                    let reg = *args_start + idx as u32;
-                    let raw = ctx.reg_value(builder, reg)?;
-                    let out = if param_kind == RawKind::Dec {
-                        dec_slot(builder)
-                    } else {
-                        let slot = builder.create_sized_stack_slot(StackSlotData::new(
-                            StackSlotKind::ExplicitSlot,
-                            mem::size_of::<i64>() as u32,
-                            3,
-                        ));
-                        builder.ins().stack_addr(ptr_ty, slot, 0)
-                    };
-                    let kind = builder
-                        .ins()
-                        .iconst(types::I64, helper_value_kind(param_kind));
-                    let call = builder
-                        .ins()
-                        .call(ctx.helper_refs.owned_raw_arg, &[raw, kind, out]);
-                    let status = builder.inst_results(call)[0];
-                    halts.push(emit_halt_check(builder, status));
-                    let other_block = *through_vm.get_or_insert_with(|| builder.create_block());
-                    let raw_block = builder.create_block();
-                    builder.ins().brif(status, other_block, &[], raw_block, &[]);
-                    builder.switch_to_block(raw_block);
-                    builder.seal_block(raw_block);
-                    let value = match param_kind {
-                        RawKind::Dec => out,
-                        RawKind::Null => builder.ins().iconst(types::I64, 0),
-                        _ => builder.ins().load(types::I64, MemFlagsData::new(), out, 0),
-                    };
-                    unboxed.insert(idx, value);
-                }
-                // An owned argument that an arrow can reach gets it here,
-                // before the loop lets go of anything. A later arrow's failure
-                // releases what the earlier ones made.
-                let mut arrow_halts = Vec::new();
-                let mut coerced = Vec::new();
+                let mut coerced: Vec<(usize, cranelift_codegen::ir::Value)> = Vec::new();
+                let prepared_args: Vec<usize> = param_locals
+                    .iter()
+                    .enumerate()
+                    .take(usize::from(*args_count))
+                    .filter(|&(idx, &(_, kind))| {
+                        owned_raws.contains(&idx) || kind == RawKind::OwnedVal
+                    })
+                    .map(|(idx, _)| idx)
+                    .collect();
+                let owned_args: Vec<usize> = prepared_args
+                    .iter()
+                    .copied()
+                    .filter(|idx| !owned_raws.contains(idx))
+                    .collect();
+                let fused = ctx.fused_self_call_arrow(&owned_args, prepared_args.last().copied());
                 for (idx, &(_, param_kind)) in param_locals
                     .iter()
                     .enumerate()
                     .take(usize::from(*args_count))
                 {
-                    let arrows = ctx.call_scope.names.param_arrows.get(idx);
-                    let arrows = arrows.copied().unwrap_or(ParamArrows::None);
-                    if param_kind != RawKind::OwnedVal || arrows == ParamArrows::None {
-                        continue;
-                    }
                     let reg = *args_start + idx as u32;
-                    let raw = ctx.reg_value(builder, reg)?;
-                    let callee = builder.ins().iconst(types::I64, i64::from(function_id));
-                    let index = builder.ins().iconst(types::I64, idx as i64);
-                    let tagged_only = builder
-                        .ins()
-                        .iconst(types::I64, i64::from(arrows == ParamArrows::FromTagged));
-                    let call = builder.ins().call(
-                        ctx.helper_refs.self_tail_owned_arg,
-                        &[callee, index, tagged_only, raw],
-                    );
-                    let value = builder.inst_results(call)[0];
-                    arrow_halts.push((emit_halt_check(builder, value), coerced.clone()));
-                    coerced.push(value);
+                    let made: Vec<_> = coerced.iter().map(|&(_, value)| value).collect();
+                    if owned_raws.contains(&idx) {
+                        let raw = ctx.reg_value(builder, reg)?;
+                        let out = if param_kind == RawKind::Dec {
+                            dec_slot(builder)
+                        } else {
+                            let slot = builder.create_sized_stack_slot(StackSlotData::new(
+                                StackSlotKind::ExplicitSlot,
+                                mem::size_of::<i64>() as u32,
+                                3,
+                            ));
+                            builder.ins().stack_addr(ptr_ty, slot, 0)
+                        };
+                        let kind = builder
+                            .ins()
+                            .iconst(types::I64, helper_value_kind(param_kind));
+                        let callee = builder.ins().iconst(types::I64, i64::from(function_id));
+                        let index = builder.ins().iconst(types::I64, idx as i64);
+                        let call = builder.ins().call(
+                            ctx.helper_refs.owned_raw_arg,
+                            &[callee, index, raw, kind, out],
+                        );
+                        let status = builder.inst_results(call)[0];
+                        halts.push((emit_halt_check(builder, status), made.clone()));
+                        let other_block = *through_vm.get_or_insert_with(|| builder.create_block());
+                        // The way through the VM releases what earlier
+                        // arguments made first.
+                        let exit_block = if made.is_empty() {
+                            other_block
+                        } else {
+                            builder.create_block()
+                        };
+                        let raw_block = builder.create_block();
+                        builder.ins().brif(status, exit_block, &[], raw_block, &[]);
+                        if exit_block != other_block {
+                            builder.switch_to_block(exit_block);
+                            builder.seal_block(exit_block);
+                            for &value in &made {
+                                drop_owned_raw(builder, &ctx.helper_refs, value);
+                            }
+                            builder.ins().jump(other_block, &[]);
+                        }
+                        builder.switch_to_block(raw_block);
+                        builder.seal_block(raw_block);
+                        let value = match param_kind {
+                            RawKind::Dec => out,
+                            RawKind::Null => builder.ins().iconst(types::I64, 0),
+                            _ => builder.ins().load(types::I64, MemFlagsData::new(), out, 0),
+                        };
+                        unboxed.insert(idx, value);
+                    } else if param_kind == RawKind::OwnedVal {
+                        let raw = ctx.reg_value(builder, reg)?;
+                        let callee = builder.ins().iconst(types::I64, i64::from(function_id));
+                        let index = builder.ins().iconst(types::I64, idx as i64);
+                        let arrows = builder
+                            .ins()
+                            .iconst(types::I64, ctx.self_call_prepare_arrows(idx, fused));
+                        let call = builder.ins().call(
+                            ctx.helper_refs.self_call_owned_arg,
+                            &[callee, index, arrows, raw],
+                        );
+                        let value = builder.inst_results(call)[0];
+                        halts.push((emit_halt_check(builder, value), made));
+                        coerced.push((idx, value));
+                    }
+                }
+                ctx.emit_self_call_arg_arrows(
+                    builder,
+                    function_id,
+                    &mut coerced,
+                    &mut halts,
+                    fused,
+                );
+                for &(idx, value) in &coerced {
                     unboxed.insert(idx, value);
                 }
                 let mut new_values = Vec::with_capacity(param_locals.len());
@@ -10809,10 +11336,7 @@ fn build_supported_body(
                     }
                 }
                 builder.ins().jump(ctx.blocks[0], &[]);
-                for halt_block in halts {
-                    ctx.emit_halt_return(builder, halt_block);
-                }
-                for (halt_block, earlier) in arrow_halts {
+                for (halt_block, earlier) in halts {
                     builder.switch_to_block(halt_block);
                     builder.seal_block(halt_block);
                     for value in earlier {
@@ -11008,10 +11532,11 @@ fn spec_keeps_raw_kind(program: &BytecodeProgram, node: &Val, kind: RawKind, dep
             let Some(Val::Str(name)) = get_val(node, "type") else {
                 return false;
             };
+            // The last entry for a name, as the VM's spec cache keeps it.
             program
                 .constraint_types
                 .iter()
-                .find(|(type_name, _)| type_name.as_str() == name.as_ref())
+                .rfind(|(type_name, _)| type_name.as_str() == name.as_ref())
                 .and_then(|(_, id)| match program.constants.get(*id as usize) {
                     Some(Constant::Val(spec)) => Some(spec),
                     _ => None,
@@ -13235,6 +13760,7 @@ fn emit_self_recursive_call(
     register_kinds: &[Option<RawKind>],
     args_start: u32,
     args_count: u8,
+    prepared: &[Option<cranelift_codegen::ir::Value>],
     call_frame: CallFrame,
 ) -> SelfRecursiveCallResult {
     if usize::from(args_count) != signature.args.len() {
@@ -13280,10 +13806,13 @@ fn emit_self_recursive_call(
                     .stack_store(ptr_ty, zero, slot, arg_layout.offset(idx)? as i32);
             }
             RawKind::OwnedVal => {
-                let cloned = clone_owned_raw(builder, helper_refs, raw);
+                let passed = match prepared.get(idx).copied().flatten() {
+                    Some(value) => value,
+                    None => clone_owned_raw(builder, helper_refs, raw),
+                };
                 builder
                     .ins()
-                    .stack_store(ptr_ty, cloned, slot, arg_layout.offset(idx)? as i32);
+                    .stack_store(ptr_ty, passed, slot, arg_layout.offset(idx)? as i32);
             }
             RawKind::TypeTag | RawKind::StringConst => {
                 return Err("JIT self-recursive internal tokens not supported".to_string());
@@ -13481,20 +14010,16 @@ impl CallScope<'_> {
             // A call no overload of the name takes goes through the VM by
             // name, which reports it as the interpreter does, rather than to
             // a function given the wrong number of arguments.
-            return find_function_exact(program, name, Some(arity)).filter(|&index| {
-                let function = &program.functions[index];
-                function.arity == arity || function.is_variadic
-            });
+            return find_function_exact(program, name, Some(arity))
+                .filter(|&index| takes_arg_count(&program.functions[index], arity));
         }
         if self.local_function || self.namespace_binds(program, name) {
             return None;
         }
         let core_name =
             crate::lang::runtime::vm::core_function_name(self.names.core_functions?, name)?;
-        program
-            .functions
-            .iter()
-            .position(|f| f.name == core_name && (f.arity == arity || f.is_variadic))
+        find_function_exact(program, core_name, Some(arity))
+            .filter(|&index| takes_arg_count(&program.functions[index], arity))
     }
 
     /// Whether a bare call to the core function `name`, which the emitter
@@ -13539,16 +14064,31 @@ impl CallScope<'_> {
     }
 }
 
-/// When `arity` is provided, prefer the overload that matches the arg count.
+/// Whether `function` takes `count` arguments: its own number, or for one
+/// with a rest parameter, at least the parameters before it, as the VM's
+/// lookup by name requires. A call passing fewer goes through the VM, which
+/// reports it as the interpreter does.
+fn takes_arg_count(function: &crate::lang::bytecode::FunctionInfo, count: u8) -> bool {
+    function.arity == count
+        || (function.is_variadic && count as usize + 1 >= function.arity as usize)
+}
+
+/// When `arity` is provided, prefer the overload that matches the arg count:
+/// one of exactly that many parameters, as the interpreter's lookup by name
+/// prefers, then one whose rest parameter takes them, whichever comes first.
 /// Find a function by exact qualified name match, optionally filtering by arity.
 /// Only matches functions whose name is exactly `name`. No fuzzy suffix matching.
 fn find_function_exact(program: &BytecodeProgram, name: &str, arity: Option<u8>) -> Option<usize> {
     let mut first_match = None;
+    let mut rest_match = None;
     for (i, f) in program.functions.iter().enumerate() {
         if f.name == name {
             if let Some(a) = arity {
-                if f.arity == a || f.is_variadic {
+                if !f.is_variadic && f.arity == a {
                     return Some(i);
+                }
+                if rest_match.is_none() && takes_arg_count(f, a) {
+                    rest_match = Some(i);
                 }
             } else {
                 return Some(i);
@@ -13558,7 +14098,7 @@ fn find_function_exact(program: &BytecodeProgram, name: &str, arity: Option<u8>)
             }
         }
     }
-    first_match
+    rest_match.or(first_match)
 }
 
 /// Try to inline a lazy branch-selector call.
@@ -13854,7 +14394,7 @@ mod tests {
         let one_const = program.constants.len() as u32;
         program.constants.push(Constant::Val(val!(1)));
 
-        let lambda = crate::lang::bytecode::LambdaInfo {
+        let lambda = crate::lang::bytecode::LambdaInfo::from(crate::lang::bytecode::LambdaParts {
             moves: Vec::new(),
             parameters: vec!["x".to_string()],
             instructions: vec![
@@ -13881,7 +14421,8 @@ mod tests {
             structural_hash_cache: Default::default(),
             defining_frame: None,
             result_params: Vec::new(),
-        };
+            overloads: None,
+        });
 
         let conf = val!({"jit": {"mode": "enabled", "threshold": 1}});
         let mut jit = JitRuntimeState::new(program.functions.len(), &conf);
@@ -13903,7 +14444,7 @@ mod tests {
         let mut closure_env = AHashMap::new();
         closure_env.insert("offset".to_string(), val!(10));
 
-        let lambda = crate::lang::bytecode::LambdaInfo {
+        let lambda = crate::lang::bytecode::LambdaInfo::from(crate::lang::bytecode::LambdaParts {
             moves: Vec::new(),
             parameters: vec!["x".to_string()],
             instructions: vec![
@@ -13930,7 +14471,8 @@ mod tests {
             structural_hash_cache: Default::default(),
             defining_frame: None,
             result_params: Vec::new(),
-        };
+            overloads: None,
+        });
 
         let conf = val!({"jit": {"mode": "enabled", "threshold": 1}});
         let mut jit = JitRuntimeState::new(program.functions.len(), &conf);
@@ -13962,7 +14504,7 @@ mod tests {
         let mut closure_env = AHashMap::new();
         closure_env.insert("add".to_string(), add_ref.clone());
 
-        let lambda = crate::lang::bytecode::LambdaInfo {
+        let lambda = crate::lang::bytecode::LambdaInfo::from(crate::lang::bytecode::LambdaParts {
             moves: Vec::new(),
             parameters: vec!["x".to_string()],
             instructions: vec![
@@ -13994,7 +14536,8 @@ mod tests {
             structural_hash_cache: Default::default(),
             defining_frame: None,
             result_params: Vec::new(),
-        };
+            overloads: None,
+        });
 
         let conf = val!({"jit": {"mode": "enabled", "threshold": 1}});
         let mut jit = JitRuntimeState::new(program.functions.len(), &conf);
@@ -14014,7 +14557,7 @@ mod tests {
     #[test]
     fn jit_does_not_compile_lazy_param_lambda_callback() {
         let program = BytecodeProgram::new();
-        let lambda = crate::lang::bytecode::LambdaInfo {
+        let lambda = crate::lang::bytecode::LambdaInfo::from(crate::lang::bytecode::LambdaParts {
             parameters: vec![],
             instructions: vec![Instruction::Return { value: 0 }],
             register_count: 1,
@@ -14026,7 +14569,8 @@ mod tests {
             structural_hash_cache: Default::default(),
             defining_frame: None,
             result_params: Vec::new(),
-        };
+            overloads: None,
+        });
 
         let conf = val!({"jit": {"mode": "enabled", "threshold": 1}});
         let mut jit = JitRuntimeState::new(program.functions.len(), &conf);
@@ -15338,6 +15882,7 @@ mod tests {
                     object: 0,
                     property: 1,
                     value: 2,
+                    back: false,
                 },
                 Instruction::Return { value: 0 },
             ],
@@ -15381,6 +15926,7 @@ mod tests {
                     object: 0,
                     property,
                     value: 1,
+                    back: false,
                 },
                 Instruction::Return { value: 0 },
             ],
@@ -15418,12 +15964,14 @@ mod tests {
                 object: 0,
                 property: 2,
                 value: 1,
+                back: false,
             });
         } else {
             instructions.push(Instruction::DotSet {
                 object: 0,
                 property,
                 value: 1,
+                back: false,
             });
         }
         instructions.push(Instruction::Return { value: 0 });
@@ -15585,25 +16133,28 @@ mod tests {
         function_mapping.insert("::hot::coll/call-predicate".to_string(), 0);
         function_mapping.insert("::hot::coll/call-predicate/1".to_string(), 0);
 
-        let predicate = Val::Box(Box::new(crate::lang::bytecode::LambdaInfo {
-            parameters: vec!["x".to_string()],
-            instructions: vec![
-                Instruction::LoadConst {
-                    dest: 0,
-                    constant: true_const,
-                },
-                Instruction::Return { value: 0 },
-            ],
-            register_count: 1,
-            moves: Vec::new(),
-            capture_vars: vec![],
-            closure_env: AHashMap::new(),
-            defining_namespace: "::test".to_string(),
-            is_lazy_param: false,
-            structural_hash_cache: Default::default(),
-            defining_frame: None,
-            result_params: Vec::new(),
-        }));
+        let predicate = Val::Box(Box::new(crate::lang::bytecode::LambdaInfo::from(
+            crate::lang::bytecode::LambdaParts {
+                parameters: vec!["x".to_string()],
+                instructions: vec![
+                    Instruction::LoadConst {
+                        dest: 0,
+                        constant: true_const,
+                    },
+                    Instruction::Return { value: 0 },
+                ],
+                register_count: 1,
+                moves: Vec::new(),
+                capture_vars: vec![],
+                closure_env: AHashMap::new(),
+                defining_namespace: "::test".to_string(),
+                is_lazy_param: false,
+                structural_hash_cache: Default::default(),
+                defining_frame: None,
+                result_params: Vec::new(),
+                overloads: None,
+            },
+        )));
 
         let make_vm = |conf| {
             VirtualMachine::new(
@@ -16880,7 +17431,7 @@ mod tests {
         program.constants.push(Constant::FunctionRef("if".into()));
 
         // Thunk for "then" branch: { a }  (just returns captured var a)
-        let then_thunk = LambdaInfo {
+        let then_thunk = LambdaInfo::from(crate::lang::bytecode::LambdaParts {
             parameters: vec![],
             instructions: vec![
                 Instruction::LoadVar {
@@ -16898,10 +17449,11 @@ mod tests {
             structural_hash_cache: Default::default(),
             defining_frame: None,
             result_params: Vec::new(),
-        };
+            overloads: None,
+        });
 
         // Thunk for "else" branch: { b }
-        let else_thunk = LambdaInfo {
+        let else_thunk = LambdaInfo::from(crate::lang::bytecode::LambdaParts {
             parameters: vec![],
             instructions: vec![
                 Instruction::LoadVar {
@@ -16919,7 +17471,8 @@ mod tests {
             structural_hash_cache: Default::default(),
             defining_frame: None,
             result_params: Vec::new(),
-        };
+            overloads: None,
+        });
 
         let then_const = program.constants.len() as u32;
         program
@@ -17042,7 +17595,7 @@ mod tests {
         program.constants.push(Constant::Val(val!(2)));
 
         // "then" thunk: { n }
-        let then_thunk = LambdaInfo {
+        let then_thunk = LambdaInfo::from(crate::lang::bytecode::LambdaParts {
             parameters: vec![],
             instructions: vec![
                 Instruction::LoadVar {
@@ -17060,10 +17613,11 @@ mod tests {
             structural_hash_cache: Default::default(),
             defining_frame: None,
             result_params: Vec::new(),
-        };
+            overloads: None,
+        });
 
         // "else" thunk: { add(fib(sub(n, 1)), fib(sub(n, 2))) }
-        let else_thunk = LambdaInfo {
+        let else_thunk = LambdaInfo::from(crate::lang::bytecode::LambdaParts {
             moves: Vec::new(),
             parameters: vec![],
             instructions: vec![
@@ -17120,7 +17674,8 @@ mod tests {
             structural_hash_cache: Default::default(),
             defining_frame: None,
             result_params: Vec::new(),
-        };
+            overloads: None,
+        });
 
         let then_const = program.constants.len() as u32;
         program
@@ -17239,7 +17794,7 @@ mod tests {
             .constants
             .push(Constant::Val(val!({"role": "member"})));
 
-        let then_thunk = LambdaInfo {
+        let then_thunk = LambdaInfo::from(crate::lang::bytecode::LambdaParts {
             parameters: vec![],
             instructions: vec![
                 Instruction::LoadConst {
@@ -17257,8 +17812,9 @@ mod tests {
             structural_hash_cache: Default::default(),
             defining_frame: None,
             result_params: Vec::new(),
-        };
-        let else_thunk = LambdaInfo {
+            overloads: None,
+        });
+        let else_thunk = LambdaInfo::from(crate::lang::bytecode::LambdaParts {
             parameters: vec![],
             instructions: vec![
                 Instruction::LoadConst {
@@ -17276,7 +17832,8 @@ mod tests {
             structural_hash_cache: Default::default(),
             defining_frame: None,
             result_params: Vec::new(),
-        };
+            overloads: None,
+        });
         let then_const = program.constants.len() as u32;
         program
             .constants
@@ -17365,7 +17922,7 @@ mod tests {
         let result_const = program.constants.len() as u32;
         program.constants.push(Constant::Val(val!(99)));
 
-        let lazy_arg = LambdaInfo {
+        let lazy_arg = LambdaInfo::from(crate::lang::bytecode::LambdaParts {
             parameters: vec![],
             instructions: vec![
                 Instruction::LoadConst {
@@ -17383,7 +17940,8 @@ mod tests {
             structural_hash_cache: Default::default(),
             defining_frame: None,
             result_params: Vec::new(),
-        };
+            overloads: None,
+        });
         let lazy_const = program.constants.len() as u32;
         program
             .constants
@@ -17459,7 +18017,7 @@ mod tests {
         let mut program = BytecodeProgram::new();
         let value_const = program.constants.len() as u32;
         program.constants.push(Constant::Val(val!("unused")));
-        let thunk = LambdaInfo {
+        let thunk = LambdaInfo::from(crate::lang::bytecode::LambdaParts {
             parameters: vec![],
             instructions: vec![
                 Instruction::LoadConst {
@@ -17477,7 +18035,8 @@ mod tests {
             structural_hash_cache: Default::default(),
             defining_frame: None,
             result_params: Vec::new(),
-        };
+            overloads: None,
+        });
         let thunk_const = program.constants.len() as u32;
         program
             .constants
@@ -17528,7 +18087,7 @@ mod tests {
         let mut program = BytecodeProgram::new();
         let value_const = program.constants.len() as u32;
         program.constants.push(Constant::Val(val!("escaped")));
-        let thunk = LambdaInfo {
+        let thunk = LambdaInfo::from(crate::lang::bytecode::LambdaParts {
             parameters: vec![],
             instructions: vec![
                 Instruction::LoadConst {
@@ -17546,7 +18105,8 @@ mod tests {
             structural_hash_cache: Default::default(),
             defining_frame: None,
             result_params: Vec::new(),
-        };
+            overloads: None,
+        });
         let thunk_const = program.constants.len() as u32;
         program
             .constants
@@ -19420,6 +19980,7 @@ mod tests {
                     object: 0,
                     property: prop_name,
                     value: 1,
+                    back: false,
                 },
                 Instruction::Return { value: 0 },
             ],

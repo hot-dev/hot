@@ -953,59 +953,6 @@ pub fn extract_type_name(args: &[Val]) -> HotResult<Val> {
     }
 }
 
-/// Get the canonical type path for a value
-/// Maps primitive Val types to their ::hot::type paths
-fn get_value_type_path(value: &Val) -> Option<String> {
-    match value {
-        Val::Str(_) => Some("::hot::type/Str".to_string()),
-        Val::Int(_) => Some("::hot::type/Int".to_string()),
-        Val::Dec(_) => Some("::hot::type/Dec".to_string()),
-        Val::Bool(_) => Some("::hot::type/Bool".to_string()),
-        Val::Null => Some("::hot::type/Null".to_string()),
-        Val::Vec(_) => Some("::hot::type/Vec".to_string()),
-        Val::Byte(_) => Some("::hot::type/Byte".to_string()),
-        Val::Bytes(_) => Some("::hot::type/Bytes".to_string()),
-        Val::Map(map) => {
-            if let Some(type_str) = crate::val::tagged_type_name(map) {
-                Some(type_str.to_owned())
-            } else {
-                // Plain map
-                Some("::hot::type/Map".to_string())
-            }
-        }
-        Val::Box(boxed) => {
-            // Check for function ref, namespace ref, lambda, etc.
-            if boxed
-                .as_any()
-                .downcast_ref::<crate::lang::runtime::function_ref::FunctionRef>()
-                .is_some()
-            {
-                Some("::hot::type/Fn".to_string())
-            } else if boxed
-                .as_any()
-                .downcast_ref::<crate::lang::refs::NamespaceRef>()
-                .is_some()
-            {
-                Some("::hot::type/Namespace".to_string())
-            } else if boxed
-                .as_any()
-                .downcast_ref::<crate::lang::bytecode::LambdaInfo>()
-                .is_some()
-            {
-                Some("::hot::type/Fn".to_string())
-            } else if boxed
-                .as_any()
-                .downcast_ref::<crate::lang::hot::iter::IteratorBox>()
-                .is_some()
-            {
-                Some("::hot::iter/Iter".to_string())
-            } else {
-                None
-            }
-        }
-    }
-}
-
 /// Check if a value is of a given type.
 /// Handles primitives, custom types, enum variants, and type-level matching.
 ///
@@ -1024,40 +971,52 @@ pub fn is_type(vm: &mut crate::lang::runtime::vm::VirtualMachine, args: &[Val]) 
 
     let type_ref = &args[1]; // Second arg: type reference
 
-    // Extract type path from type_ref - keep full qualified path for proper comparison
-    let type_path = match type_ref {
+    // Extract type path from type_ref - keep full qualified path for proper
+    // comparison. A name is read where it is, not copied.
+    fn qualified(name: std::borrow::Cow<'_, str>) -> std::borrow::Cow<'_, str> {
+        if name.contains('/') || name.starts_with("::") {
+            name
+        } else {
+            // Short name like "Str" -> assume it's in ::hot::type
+            std::borrow::Cow::Owned(format!("::hot::type/{}", name))
+        }
+    }
+    let type_path: std::borrow::Cow<'_, str> = match type_ref {
         // Direct string - normalize to full path if it's a short name
-        Val::Str(s) => {
-            if s.contains('/') || s.starts_with("::") {
-                (**s).to_owned()
-            } else {
-                // Short name like "Str" -> assume it's in ::hot::type
-                format!("::hot::type/{}", s)
-            }
-        }
+        Val::Str(s) => qualified(std::borrow::Cow::Borrowed(&**s)),
 
-        // Function reference box - get the full qualified name
-        Val::Box(boxed) => {
-            let box_str = boxed.to_string();
-            if box_str.contains('/') || box_str.starts_with("::") {
-                box_str
-            } else {
-                format!("::hot::type/{}", box_str)
+        // Function reference box (or local type constructor closure) - get the full qualified name
+        Val::Box(boxed) => match crate::lang::runtime::function_ref::extract_function_ref(type_ref)
+        {
+            Some(function) => qualified(std::borrow::Cow::Borrowed(function.name())),
+            None => {
+                if let Some(lambda) = boxed
+                    .as_any()
+                    .downcast_ref::<crate::lang::bytecode::LambdaInfo>()
+                    && let Some(name) = lambda.overloads.as_deref()
+                {
+                    qualified(std::borrow::Cow::Borrowed(name))
+                } else {
+                    qualified(std::borrow::Cow::Owned(boxed.to_string()))
+                }
             }
-        }
+        },
 
         // Map-based type references or type descriptors
         Val::Map(map) => {
-            if let Some(Val::Str(type_str)) = map.get(&Val::from("$type"))
-                && &**type_str == "::hot::type/FunctionAlias"
-                && let Some(Val::Str(target)) = map.get(&Val::from("$target"))
+            let type_str = match crate::val::str_entry(map, "$type") {
+                Some(Val::Str(type_str)) => Some(&**type_str),
+                _ => None,
+            };
+            if type_str == Some("::hot::type/FunctionAlias")
+                && let Some(Val::Str(target)) = crate::val::str_entry(map, "$target")
             {
                 // A var import of a type, as `PlainDate ::hot::time/PlainDate`
-                (**target).to_owned()
-            } else if let Some(Val::Str(type_str)) = map.get(&Val::from("$type")) {
-                (**type_str).to_owned()
-            } else if let Some(Val::Str(fnref)) = map.get(&Val::from("$fnref")) {
-                (**fnref).to_owned()
+                std::borrow::Cow::Borrowed(&**target)
+            } else if let Some(type_str) = type_str {
+                std::borrow::Cow::Borrowed(type_str)
+            } else if let Some(Val::Str(fnref)) = crate::val::str_entry(map, "$fnref") {
+                std::borrow::Cow::Borrowed(&**fnref)
             } else {
                 return HotResult::Err(Val::from("Invalid type reference map"));
             }
@@ -1070,37 +1029,12 @@ pub fn is_type(vm: &mut crate::lang::runtime::vm::VirtualMachine, args: &[Val]) 
         }
     };
 
-    // Get the canonical type path for the value
-    let value_type_path = get_value_type_path(&value);
-
-    // Special case: Any type always matches
-    if type_path == "::hot::type/Any" {
-        return HotResult::Ok(Val::Bool(true));
-    }
-
-    // A type with `where` constraints: check the value against them. A
-    // refinement's values are plain base values, so the tag can't decide.
-    match vm.satisfies_constrained_type(&value, &type_path) {
-        Ok(Some(satisfied)) => return HotResult::Ok(Val::Bool(satisfied)),
-        Ok(None) => {}
+    // The type itself, a variant of the enum named, a member of a union
+    // named, a value satisfying a refinement, or a record for `Map` (see
+    // `value_is_of_type`).
+    let matches = match vm.value_is_of_type(&value, &type_path) {
+        Ok(matches) => matches,
         Err(e) => return HotResult::Err(Val::from(e.to_string())),
-    }
-
-    // Compare paths - support both exact and type-level matching
-    let matches = match value_type_path {
-        Some(vtp) => {
-            if type_path == vtp {
-                // Exact match (e.g., Result.Ok matches Result.Ok)
-                true
-            } else if vtp.starts_with(&format!("{}.", type_path)) {
-                // Type-level match: type_path is "Result", vtp is "Result.Ok"
-                // This allows is-type(result_ok_value, Result) to return true
-                true
-            } else {
-                false
-            }
-        }
-        None => false,
     };
 
     HotResult::Ok(Val::Bool(matches))

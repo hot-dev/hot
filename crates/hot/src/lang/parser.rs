@@ -214,7 +214,7 @@ const REMOVED_RESULT_MODIFIER_MSG: &str = "The |map, |vec, and |one result modif
 /// Parse a type annotation string (the `Display` form of a type expression)
 /// back into a type expression.
 pub(crate) fn parse_type_annotation(annotation: &str) -> Option<TypeExpr> {
-    let mut lexer = Lexer::new(annotation);
+    let mut lexer = Lexer::for_annotation(annotation);
     let tokens = lexer.tokenize();
     if !lexer.errors().is_empty() {
         return None;
@@ -2898,6 +2898,129 @@ impl Parser {
         })
     }
 
+    /// The constructor functions of a type, after its `fn`: `(args) {
+    /// body }` or flow-prefixed definitions, separated by commas.
+    fn parse_constructor_functions(&mut self) -> ParseResult<Vec<FnDef>> {
+        let mut constructors = Vec::new();
+
+        // Parse constructor functions using the same logic as regular function definitions
+        // Skip newlines after 'fn' keyword
+        while let Some(token) = self.peek() {
+            if matches!(token.token_type, TokenType::Newline) {
+                self.next(); // consume newline
+            } else {
+                break;
+            }
+        }
+
+        // Check if the first thing after 'fn' is a flow keyword
+        let starts_with_flow = if let Some(token) = self.peek() {
+            matches!(
+                token.token_type,
+                TokenType::Keyword(KeywordKind::Serial)
+                    | TokenType::Keyword(KeywordKind::Parallel)
+                    | TokenType::Keyword(KeywordKind::Cond)
+                    | TokenType::Keyword(KeywordKind::CondAll)
+            )
+        } else {
+            false
+        };
+
+        if starts_with_flow {
+            // Parse multiple flow-based constructor definitions: >flow (args) { body }, >flow (args) { body }, ...
+            loop {
+                // Skip newlines before flow keyword
+                while let Some(token) = self.peek() {
+                    if matches!(token.token_type, TokenType::Newline) {
+                        self.next(); // consume newline
+                    } else {
+                        break;
+                    }
+                }
+
+                // Check for flow keyword
+                if let Some(token) = self.peek() {
+                    let flow_type = match &token.token_type {
+                        TokenType::Keyword(KeywordKind::Serial) => {
+                            self.next(); // consume serial
+                            FlowType::Serial
+                        }
+                        TokenType::Keyword(KeywordKind::Parallel) => {
+                            self.next(); // consume parallel
+                            FlowType::Parallel
+                        }
+                        TokenType::Keyword(KeywordKind::Cond) => {
+                            self.next(); // consume cond
+                            FlowType::Cond
+                        }
+                        TokenType::Keyword(KeywordKind::CondAll) => {
+                            self.next(); // consume cond-all
+                            FlowType::CondAll
+                        }
+                        TokenType::Keyword(KeywordKind::Match) => {
+                            self.next(); // consume match
+                            FlowType::Match
+                        }
+                        TokenType::Keyword(KeywordKind::MatchAll) => {
+                            self.next(); // consume match-all
+                            FlowType::MatchAll
+                        }
+                        _ => break, // No more flow definitions
+                    };
+
+                    constructors.push(self.parse_single_function_definition_with_flow(flow_type)?);
+
+                    // Check for comma (indicating more definitions)
+                    if let Some(token) = self.peek() {
+                        if matches!(token.token_type, TokenType::Comma) {
+                            self.next(); // consume comma
+                        } else {
+                            break; // No comma, end of definitions
+                        }
+                    } else {
+                        break;
+                    }
+                } else {
+                    break;
+                }
+            }
+        } else {
+            // Parse regular constructor definitions: (args) { body }, (args) { body }, ...
+            constructors.push(self.parse_single_function_definition()?);
+
+            // Check for additional definitions (different arities)
+            while let Some(token) = self.peek() {
+                if matches!(token.token_type, TokenType::Comma) {
+                    self.next(); // consume comma
+                    constructors.push(self.parse_single_function_definition()?);
+                } else {
+                    break;
+                }
+            }
+        }
+        Ok(constructors)
+    }
+
+    /// Constructor functions after a declaration, when the next line that
+    /// isn't blank starts with `fn`. Otherwise nothing is consumed.
+    fn parse_next_line_constructors(&mut self) -> ParseResult<Option<Vec<FnDef>>> {
+        let mut ahead = 0;
+        while self
+            .peek_n(ahead)
+            .is_some_and(|token| matches!(token.token_type, TokenType::Newline))
+        {
+            ahead += 1;
+        }
+        if !self
+            .peek_n(ahead)
+            .is_some_and(|token| matches!(token.token_type, TokenType::Keyword(KeywordKind::Fn)))
+        {
+            return Ok(None);
+        }
+        self.token_index += ahead + 1; // the newlines and `fn`
+        self.parse_constructor_functions().map(Some)
+    }
+
     /// Parse a type definition.
     fn parse_type_definition(&mut self, name: Sym) -> ParseResult<TypeDef> {
         // Optional `open` modifier for literal-union type aliases.
@@ -2961,8 +3084,7 @@ impl Parser {
                 | TokenType::Int(_)
                 | TokenType::Dec(_)
                 | TokenType::Bool(_)
-                | TokenType::Null
-                | TokenType::DoubleColon => {
+                | TokenType::Null => {
                     let type_expr = self.parse_union_type()?;
                     let refinement = self.parse_declaration_where()?;
                     return Ok(TypeDef {
@@ -2976,16 +3098,21 @@ impl Parser {
                         refinement,
                     });
                 }
-                // Identifier on same line (but not 'meta') = type alias
-                TokenType::Identifier(ident) if ident != "meta" => {
+                // Identifier on same line (but not 'meta') = type alias, as
+                // is a qualified name (`Lbl type ::other/Base`)
+                TokenType::Identifier(_) | TokenType::DoubleColon if !matches!(&token.token_type, TokenType::Identifier(ident) if ident == "meta") =>
+                {
                     let type_expr = self.parse_union_type()?;
                     let refinement = self.parse_declaration_where()?;
+                    // `Lbl type Str` with `fn (n: Int): Lbl { ... }` on the
+                    // next line declares its constructors, as after a record.
+                    let constructor_functions = self.parse_next_line_constructors()?;
                     return Ok(TypeDef {
                         name,
                         fields: None,
                         type_alias: Some(type_expr),
                         variants: None,
-                        constructor_functions: None,
+                        constructor_functions,
                         implementations: None,
                         is_open: is_open_alias,
                         refinement,
@@ -3118,107 +3245,7 @@ impl Parser {
                             && matches!(token.token_type, TokenType::Keyword(KeywordKind::Fn))
                         {
                             self.next(); // consume "fn"
-                            let mut constructors = Vec::new();
-
-                            // Parse constructor functions using the same logic as regular function definitions
-                            // Skip newlines after 'fn' keyword
-                            while let Some(token) = self.peek() {
-                                if matches!(token.token_type, TokenType::Newline) {
-                                    self.next(); // consume newline
-                                } else {
-                                    break;
-                                }
-                            }
-
-                            // Check if the first thing after 'fn' is a flow keyword
-                            let starts_with_flow = if let Some(token) = self.peek() {
-                                matches!(
-                                    token.token_type,
-                                    TokenType::Keyword(KeywordKind::Serial)
-                                        | TokenType::Keyword(KeywordKind::Parallel)
-                                        | TokenType::Keyword(KeywordKind::Cond)
-                                        | TokenType::Keyword(KeywordKind::CondAll)
-                                )
-                            } else {
-                                false
-                            };
-
-                            if starts_with_flow {
-                                // Parse multiple flow-based constructor definitions: >flow (args) { body }, >flow (args) { body }, ...
-                                loop {
-                                    // Skip newlines before flow keyword
-                                    while let Some(token) = self.peek() {
-                                        if matches!(token.token_type, TokenType::Newline) {
-                                            self.next(); // consume newline
-                                        } else {
-                                            break;
-                                        }
-                                    }
-
-                                    // Check for flow keyword
-                                    if let Some(token) = self.peek() {
-                                        let flow_type = match &token.token_type {
-                                            TokenType::Keyword(KeywordKind::Serial) => {
-                                                self.next(); // consume serial
-                                                FlowType::Serial
-                                            }
-                                            TokenType::Keyword(KeywordKind::Parallel) => {
-                                                self.next(); // consume parallel
-                                                FlowType::Parallel
-                                            }
-                                            TokenType::Keyword(KeywordKind::Cond) => {
-                                                self.next(); // consume cond
-                                                FlowType::Cond
-                                            }
-                                            TokenType::Keyword(KeywordKind::CondAll) => {
-                                                self.next(); // consume cond-all
-                                                FlowType::CondAll
-                                            }
-                                            TokenType::Keyword(KeywordKind::Match) => {
-                                                self.next(); // consume match
-                                                FlowType::Match
-                                            }
-                                            TokenType::Keyword(KeywordKind::MatchAll) => {
-                                                self.next(); // consume match-all
-                                                FlowType::MatchAll
-                                            }
-                                            _ => break, // No more flow definitions
-                                        };
-
-                                        constructors.push(
-                                            self.parse_single_function_definition_with_flow(
-                                                flow_type,
-                                            )?,
-                                        );
-
-                                        // Check for comma (indicating more definitions)
-                                        if let Some(token) = self.peek() {
-                                            if matches!(token.token_type, TokenType::Comma) {
-                                                self.next(); // consume comma
-                                            } else {
-                                                break; // No comma, end of definitions
-                                            }
-                                        } else {
-                                            break;
-                                        }
-                                    } else {
-                                        break;
-                                    }
-                                }
-                            } else {
-                                // Parse regular constructor definitions: (args) { body }, (args) { body }, ...
-                                constructors.push(self.parse_single_function_definition()?);
-
-                                // Check for additional definitions (different arities)
-                                while let Some(token) = self.peek() {
-                                    if matches!(token.token_type, TokenType::Comma) {
-                                        self.next(); // consume comma
-                                        constructors.push(self.parse_single_function_definition()?);
-                                    } else {
-                                        break;
-                                    }
-                                }
-                            }
+                            let constructors = self.parse_constructor_functions()?;
 
                             return Ok(TypeDef {
                                 name,
@@ -3269,105 +3296,7 @@ impl Parser {
                     TokenType::Keyword(KeywordKind::Fn) => {
                         // Type with constructor functions: type Name fn ...
                         self.next(); // consume "fn"
-                        let mut constructors = Vec::new();
-
-                        // Parse constructor functions using the same logic as regular function definitions
-                        // Skip newlines after 'fn' keyword
-                        while let Some(token) = self.peek() {
-                            if matches!(token.token_type, TokenType::Newline) {
-                                self.next(); // consume newline
-                            } else {
-                                break;
-                            }
-                        }
-
-                        // Check if the first thing after 'fn' is a flow keyword
-                        let starts_with_flow = if let Some(token) = self.peek() {
-                            matches!(
-                                token.token_type,
-                                TokenType::Keyword(KeywordKind::Serial)
-                                    | TokenType::Keyword(KeywordKind::Parallel)
-                                    | TokenType::Keyword(KeywordKind::Cond)
-                                    | TokenType::Keyword(KeywordKind::CondAll)
-                            )
-                        } else {
-                            false
-                        };
-
-                        if starts_with_flow {
-                            // Parse multiple flow-based constructor definitions: >flow (args) { body }, >flow (args) { body }, ...
-                            loop {
-                                // Skip newlines before flow keyword
-                                while let Some(token) = self.peek() {
-                                    if matches!(token.token_type, TokenType::Newline) {
-                                        self.next(); // consume newline
-                                    } else {
-                                        break;
-                                    }
-                                }
-
-                                // Check for flow keyword
-                                if let Some(token) = self.peek() {
-                                    let flow_type = match &token.token_type {
-                                        TokenType::Keyword(KeywordKind::Serial) => {
-                                            self.next(); // consume serial
-                                            FlowType::Serial
-                                        }
-                                        TokenType::Keyword(KeywordKind::Parallel) => {
-                                            self.next(); // consume parallel
-                                            FlowType::Parallel
-                                        }
-                                        TokenType::Keyword(KeywordKind::Cond) => {
-                                            self.next(); // consume cond
-                                            FlowType::Cond
-                                        }
-                                        TokenType::Keyword(KeywordKind::CondAll) => {
-                                            self.next(); // consume cond-all
-                                            FlowType::CondAll
-                                        }
-                                        TokenType::Keyword(KeywordKind::Match) => {
-                                            self.next(); // consume match
-                                            FlowType::Match
-                                        }
-                                        TokenType::Keyword(KeywordKind::MatchAll) => {
-                                            self.next(); // consume match-all
-                                            FlowType::MatchAll
-                                        }
-                                        _ => break, // No more flow definitions
-                                    };
-
-                                    constructors.push(
-                                        self.parse_single_function_definition_with_flow(flow_type)?,
-                                    );
-
-                                    // Check for comma (indicating more definitions)
-                                    if let Some(token) = self.peek() {
-                                        if matches!(token.token_type, TokenType::Comma) {
-                                            self.next(); // consume comma
-                                        } else {
-                                            break; // No comma, end of definitions
-                                        }
-                                    } else {
-                                        break;
-                                    }
-                                } else {
-                                    break;
-                                }
-                            }
-                        } else {
-                            // Parse regular constructor definitions: (args) { body }, (args) { body }, ...
-                            constructors.push(self.parse_single_function_definition()?);
-
-                            // Check for additional definitions (different arities) - NO additional 'fn' keyword needed
-                            while let Some(token) = self.peek() {
-                                if matches!(token.token_type, TokenType::Comma) {
-                                    self.next(); // consume comma
-                                    constructors.push(self.parse_single_function_definition()?);
-                                } else {
-                                    break;
-                                }
-                            }
-                        }
+                        let constructors = self.parse_constructor_functions()?;
 
                         Ok(TypeDef {
                             name,

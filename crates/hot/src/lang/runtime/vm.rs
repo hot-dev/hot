@@ -212,6 +212,29 @@ pub fn max_parallel_depth() -> usize {
     })
 }
 
+/// Whether `value` is a typed value's failed update: an Err holding a
+/// `ConstraintError` of an update. A deep-path set (`m.i.n -1`) writes each
+/// part it updated back into the value holding it (`Instruction::DotSet`'s
+/// `back`), so a part whose update failed reaches its holder as this error,
+/// and the holder becomes it, as a typed value whose own update fails does,
+/// and the enclosing code goes on. An ordinary write stores the error as it
+/// stores any value (`state.last-err e`).
+pub(crate) fn is_failed_update(value: &Val) -> bool {
+    if !value.is_err() {
+        return false;
+    }
+    let Some(Val::Map(cause)) = value.unwrap_err() else {
+        return false;
+    };
+    crate::val::tagged_type_name(cause)
+        .is_some_and(|name| name.starts_with("::hot::type/ConstraintError."))
+        && matches!(
+            cause.get(&Val::from("$val")),
+            Some(Val::Map(payload))
+                if matches!(payload.get(&Val::from("boundary")), Some(Val::Str(b)) if &**b == "update")
+        )
+}
+
 /// The error for a call refused at `depth` because it would pass `max`
 /// (see [`max_recursion_depth`]).
 pub(crate) fn recursion_limit_message(depth: usize, max: usize) -> String {
@@ -252,6 +275,10 @@ impl FailureState {
         }
     }
 }
+
+/// A local function's name as a scope holds it, and its one signature for
+/// an argument count when it has no other (see `Vm::local_dispatch`).
+type LocalDispatch = (Arc<str>, Option<(FunctionId, usize)>);
 
 /// Thread-safe failure state holder
 #[derive(Debug)]
@@ -569,8 +596,6 @@ pub(crate) type NameMap<K, V> = IndexMap<K, V, std::hash::BuildHasherDefault<aha
 pub struct LexicalScope {
     /// Variables in this scope (ordered by insertion)
     variables: NameMap<String, Val>,
-    /// Local type constructors in this scope: type_name -> constructor_function_name
-    local_types: NameMap<String, String>,
     /// Local type implementations in this scope: (source_type, target_type) -> implementation_function_name
     local_implementations: NameMap<(String, String), String>,
     /// The frame of a call to a top-level function. A name lookup that
@@ -587,6 +612,20 @@ pub struct LexicalScope {
     /// The frame of a call (a function's or a lambda's), not a scope a call
     /// opens inside its frame, such as a flow's.
     call: bool,
+    /// For the scope that holds the captures of a closure over a function
+    /// declared in a body: that function's qualified name. The frames of
+    /// its calls continue their lookups here.
+    closure_of: Option<Arc<str>>,
+    /// The record of the declarations a call has made, for the closures it
+    /// made before one their code reaches (see `bytecode::Family`). On a
+    /// call's frame it is that call's own once `owns_family` is set; until
+    /// then, and on the scope that holds a closure's captures, it is the
+    /// record the running closure holds. `None` for nearly every scope.
+    family: Option<Arc<crate::lang::bytecode::Family>>,
+    /// Whether `family` is the record of this frame's own call.
+    owns_family: bool,
+    /// For the frame of a function call: the function.
+    function: Option<FunctionId>,
 }
 
 /// Flow execution context
@@ -708,24 +747,30 @@ impl LexicalScope {
     pub fn root_namespace() -> Self {
         Self {
             variables: NameMap::default(),
-            local_types: NameMap::default(),
             local_implementations: NameMap::default(),
             is_boundary: false,
             frame_id: 0,
             link: None,
             call: false,
+            closure_of: None,
+            family: None,
+            owns_family: false,
+            function: None,
         }
     }
 
     pub fn new(scope_type: ScopeType, _parent_depth: Option<usize>) -> Self {
         Self {
             variables: NameMap::default(),
-            local_types: NameMap::default(),
             local_implementations: NameMap::default(),
             is_boundary: false,
             frame_id: NEXT_FRAME_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
             link: None,
             call: scope_type == ScopeType::Function,
+            closure_of: None,
+            family: None,
+            owns_family: false,
+            function: None,
         }
     }
 
@@ -744,12 +789,6 @@ impl LexicalScope {
         frame
     }
 
-    /// Add a local type constructor to this scope
-    pub fn add_local_type(&mut self, type_name: String, constructor_function_name: String) {
-        self.local_types
-            .insert(type_name, constructor_function_name);
-    }
-
     /// Add a local type implementation to this scope
     pub fn add_local_implementation(
         &mut self,
@@ -759,11 +798,6 @@ impl LexicalScope {
     ) {
         self.local_implementations
             .insert((source_type, target_type), implementation_function_name);
-    }
-
-    /// Get a local type constructor from this scope
-    pub fn get_local_type(&self, type_name: &str) -> Option<&String> {
-        self.local_types.get(type_name)
     }
 
     /// Get a local type implementation from this scope
@@ -777,6 +811,16 @@ impl LexicalScope {
     }
 }
 
+/// A `&'static Val` of a string literal, for the representation keys
+/// (`$type`, `$val`, ...) read and written on hot paths: built once, where
+/// `Val::from` allocates on every use.
+macro_rules! static_key {
+    ($key:literal) => {{
+        static KEY: std::sync::OnceLock<Val> = std::sync::OnceLock::new();
+        KEY.get_or_init(|| Val::from($key))
+    }};
+}
+
 /// Default number of engine threads for parallel execution
 pub const DEFAULT_ENGINE_THREADS: usize = 4;
 
@@ -784,8 +828,12 @@ pub const DEFAULT_ENGINE_THREADS: usize = 4;
 struct OverloadCandidate {
     function_id: FunctionId,
     /// Declared parameter types (`Str`, `Int | Dec`, `Str?`, ...), each member
-    /// resolved in the overload's namespace (`::a/Type`).
+    /// resolved in the overload's namespace (`::a/Type`), with unions and
+    /// aliases of declared types replaced by their members.
     param_types: Vec<String>,
+    /// For each parameter, the members of its type that are tested against
+    /// the argument: refinements, literal unions and aliases of them.
+    tested: Vec<Vec<String>>,
     lazy_params: Vec<bool>,
 }
 
@@ -799,16 +847,28 @@ struct OverloadSet {
     /// fewer than `arity`, or any number more.
     variadic: bool,
     candidates: Vec<OverloadCandidate>,
+    /// Some parameter's type is tested against its argument, so a choice
+    /// depends on the values and not only their types.
+    tested: bool,
 }
 
 /// How specifically a declared parameter type accepts an argument; lower is
-/// more specific.
-const OVERLOAD_RANK_EXACT: u32 = 0;
-const OVERLOAD_RANK_LOOSE: u32 = 1;
-const OVERLOAD_RANK_ANY: u32 = 2;
-/// A custom type that isn't the argument's. It may be an alias or a literal
-/// union, so it accepts, and counts as `OVERLOAD_RANK_ANY`; see `OverloadFit`.
-const OVERLOAD_RANK_UNKNOWN: u32 = 3;
+/// more specific. A refinement (`Pos type Int where …`) or literal union the
+/// argument satisfies is more specific than its base type.
+const OVERLOAD_RANK_REFINED: u32 = 0;
+const OVERLOAD_RANK_EXACT: u32 = 1;
+/// A union or nullable type naming the argument's type, a record at `Map`,
+/// or a plain Map at a record.
+const OVERLOAD_RANK_LOOSE: u32 = 2;
+/// A type the parameter converts the argument to: an `Int` at `Dec`, a
+/// whole `Dec` at `Int`, a type over a built-in one at that built-in one, a
+/// built-in value at a type over it. Behind a union naming the argument's
+/// own type, so `(x: Int | Str)` takes 1 over `(x: Dec)`.
+const OVERLOAD_RANK_CONVERT: u32 = 3;
+const OVERLOAD_RANK_ANY: u32 = 4;
+/// A type name no declaration here resolves. It accepts, as gradual typing
+/// does, behind `Any`; see `OverloadFit`.
+const OVERLOAD_RANK_UNKNOWN: u32 = 5;
 /// A built-in type the argument reaches only through an arrow. It outweighs any
 /// number of parameters that accept their arguments as they are.
 const OVERLOAD_RANK_ARROW: u32 = 1 << 16;
@@ -829,17 +889,32 @@ struct OverloadFit {
     own_types: bool,
 }
 
+/// What overload dispatch reads of an argument besides its type name (see
+/// `dispatch_type_name`): what a parameter's check makes of the value.
+#[derive(Clone, Copy, Default, PartialEq, Eq, Hash)]
+struct ArgShape {
+    /// Structurally a Map (see `dispatch_is_map`).
+    map: bool,
+    /// A Dec with a fraction, or a type over a built-in one holding one: an
+    /// `Int` parameter refuses it.
+    fractional: bool,
+    /// A type over a built-in one holding null (`OptInt(null)`): a `Null`
+    /// or nullable (`Int?`) parameter takes it, and no other built-in one.
+    holds_null: bool,
+}
+
 impl OverloadCandidate {
     /// The overload's fit, or `None` when a parameter does not accept its
-    /// argument. `names` are the arguments' dispatch type names, `maps` whether
-    /// each is structurally a Map, and `arrow_to` whether a tagged argument has
-    /// an implicit arrow to a declared type.
+    /// argument. `names` are the arguments' dispatch type names, `shapes` what
+    /// else dispatch reads of them, and `arrow_to` whether a tagged argument
+    /// has an implicit arrow to a declared type.
     fn fit(
         &self,
         names: &[std::borrow::Cow<'_, str>],
-        maps: &[bool],
+        shapes: &[ArgShape],
         variadic: bool,
         arrow_to: impl Fn(&str, &str) -> bool,
+        rank: impl Fn(usize, &str, &str, ArgShape) -> Option<u32>,
     ) -> Option<OverloadFit> {
         if !variadic && self.param_types.len() != names.len() {
             return None;
@@ -865,7 +940,12 @@ impl OverloadCandidate {
                 continue;
             }
             fit.own_types &= declared.as_str() == name.as_ref();
-            let rank = overload_param_rank(declared, name, maps.get(i).copied().unwrap_or(false));
+            let rank = rank(
+                i,
+                declared,
+                name,
+                shapes.get(i).copied().unwrap_or_default(),
+            );
             let arrow = coerces
                 && matches!(rank, None | Some(OVERLOAD_RANK_UNKNOWN))
                 && arrow_to(name, declared);
@@ -908,13 +988,14 @@ fn is_tagged_dispatch_name(name: &str) -> bool {
 
 /// Whether a declared type names the argument's type or, for an enum, a variant
 /// of it (`Shape.Circle`). Two qualified names must match in full: same-named
-/// types in two namespaces are different types. A builtin or a value carrying a
-/// short `$type` has only its short name to go by.
+/// types in two namespaces are different types. A built-in type matches by
+/// its short name, and never a declared type that shares it
+/// (`::hot::store/Map` is no `Map`).
 fn declared_type_matches(declared: &str, actual: &str) -> bool {
-    let (declared, actual) = if declared.starts_with("::") && actual.starts_with("::") {
-        (declared, actual)
-    } else {
-        (short_type_name(declared), short_type_name(actual))
+    let (declared, actual) = match (builtin_type_name(declared), builtin_type_name(actual)) {
+        (Some(declared), Some(actual)) => (declared, actual),
+        (None, None) => (declared, actual),
+        _ => return false,
     };
     declared == actual
         || actual
@@ -926,11 +1007,77 @@ fn short_type_name(path: &str) -> &str {
     path.rsplit('/').next().unwrap_or(path)
 }
 
+/// The short name of a built-in type, written bare (`Int`, as dispatch
+/// names an untagged argument) or qualified with its core namespace
+/// (`::hot::type/Int`, `::hot::iter/Iter`). `None` for a declared type.
+fn builtin_type_name(path: &str) -> Option<&str> {
+    if path == "::hot::iter/Iter" {
+        return Some("Iter");
+    }
+    let name = path.strip_prefix("::hot::type/").unwrap_or(path);
+    (!name.starts_with("::")).then_some(name)
+}
+
+/// What `overload_param_rank` knows of the program's types.
+struct RankTypes<'a> {
+    program: &'a BytecodeProgram,
+    /// Whether the argument satisfies a tested member of the declared type
+    /// (see `OverloadCandidate::tested`); `None` for any other member.
+    tested: &'a dyn Fn(&str) -> Option<bool>,
+}
+
+/// Whether a member of a union annotation is a literal (`"apple"`, `3`,
+/// `true`), which a value is tested against.
+fn is_literal_type_member(member: &str) -> bool {
+    member.starts_with('"')
+        || member.starts_with('\'')
+        || member.starts_with(|c: char| c.is_ascii_digit() || c == '-')
+        || matches!(member, "true" | "false")
+}
+
+/// Whether a built-in type name is one a dispatch name can be.
+fn is_builtin_dispatch_type(name: &str) -> bool {
+    matches!(
+        name,
+        "Str"
+            | "Int"
+            | "Dec"
+            | "Bool"
+            | "Null"
+            | "Vec"
+            | "Map"
+            | "Bytes"
+            | "Byte"
+            | "Fn"
+            | "Namespace"
+            | "Var"
+            | "Iter"
+    )
+}
+
+/// Whether a parameter type member (resolved, generics dropped) is a
+/// built-in type a parameter checks on entry (see `plain_param_spec`):
+/// `Fn` and a declared type that shares a built-in's name are not.
+fn is_entry_checked_builtin(path: &str) -> bool {
+    let name = path.strip_prefix("::hot::type/").unwrap_or(path);
+    matches!(
+        name,
+        "Str" | "Int" | "Dec" | "Bool" | "Null" | "Vec" | "Map" | "Bytes" | "Byte"
+    )
+}
+
 /// Rank how the declared parameter type `declared` accepts an argument with
-/// dispatch type name `actual`. Only builtin type names reject: a custom name
-/// may be a type alias, a literal union of builtin values, or the target of a
-/// coercion arrow, so it accepts as `OVERLOAD_RANK_UNKNOWN`.
-fn overload_param_rank(declared: &str, actual: &str, is_map: bool) -> Option<u32> {
+/// dispatch type name `actual`, as the parameter's check would take it: a
+/// refinement or literal union by testing the argument, a declared record,
+/// enum, variant or type over a built-in one by its tag, a built-in type with
+/// the conversions a parameter makes. A name no declaration resolves accepts,
+/// behind `Any`.
+fn overload_param_rank(
+    declared: &str,
+    actual: &str,
+    shape: ArgShape,
+    types: &RankTypes<'_>,
+) -> Option<u32> {
     let declared = declared.trim();
     if declared.is_empty() || declared == "Any" || actual == "Any" {
         return Some(OVERLOAD_RANK_ANY);
@@ -939,7 +1086,9 @@ fn overload_param_rank(declared: &str, actual: &str, is_map: bool) -> Option<u32
         Some(body) => (body, true),
         None => (declared, false),
     };
-    if nullable && actual == "Null" {
+    // What a type over a built-in one holds is what the parameter receives:
+    // `OptInt(null)` and `Box(null)` are null at `x: Int?`.
+    if nullable && (actual == "Null" || shape.holds_null) {
         return Some(OVERLOAD_RANK_LOOSE);
     }
     let members = split_top_level(body, '|');
@@ -948,9 +1097,17 @@ fn overload_param_rank(declared: &str, actual: &str, is_map: bool) -> Option<u32
     let mut unknown = false;
     for member in members {
         let path = member.split('<').next().unwrap_or(member).trim();
-        let name = short_type_name(path);
+        // A declared type sharing a built-in's name (`::hot::store/Map`)
+        // is ranked as the declared type it is.
+        let name = builtin_type_name(path).unwrap_or(path);
         let rank = if name == "Any" {
             Some(OVERLOAD_RANK_ANY)
+        } else if let Some(satisfied) = (types.tested)(path) {
+            satisfied.then_some(if single {
+                OVERLOAD_RANK_REFINED
+            } else {
+                OVERLOAD_RANK_LOOSE
+            })
         } else if declared_type_matches(path, actual) {
             // The same type, or a variant of the declared enum (`Shape.Circle`).
             Some(if single {
@@ -958,25 +1115,73 @@ fn overload_param_rank(declared: &str, actual: &str, is_map: bool) -> Option<u32
             } else {
                 OVERLOAD_RANK_LOOSE
             })
-        } else if name == "Map" && is_map {
+        } else if name == "Map" && shape.map {
             // A typed record is structurally a Map.
             Some(OVERLOAD_RANK_LOOSE)
+        } else if actual == "Map"
+            && matches!(
+                types.program.resolved_type_kind(path),
+                Some(crate::lang::bytecode::TypeKind::Struct { .. })
+            )
+        {
+            // A plain Map is a record's data, as a record parameter takes it.
+            Some(OVERLOAD_RANK_LOOSE)
+        } else if is_builtin_dispatch_type(name) && !path.contains('.') {
+            // What the parameter's check converts: a type over a built-in
+            // one to the value it holds, and exact numbers.
+            let held = match types.program.type_meta.get(actual).map(|meta| &meta.kind) {
+                Some(crate::lang::bytecode::TypeKind::Newtype { base }) => Some(base.as_str()),
+                _ => None,
+            };
+            // A Dec with a fraction is no Int.
+            let converts = |kind: &str| {
+                kind == name
+                    || (kind, name) == ("Int", "Dec")
+                    || ((kind, name) == ("Dec", "Int") && !shape.fractional)
+            };
+            let accepted = converts(actual)
+                || held.is_some_and(|held| {
+                    split_top_level(held, '|').into_iter().any(|kind| {
+                        let optional = kind.trim().ends_with('?');
+                        let kind = kind.trim().trim_end_matches('?');
+                        let kind = kind.split('<').next().unwrap_or(kind).trim();
+                        // What it holds is what the parameter receives.
+                        if shape.holds_null {
+                            name == "Null" && (optional || kind == "Any" || kind == "Null")
+                        } else {
+                            kind == "Any" || converts(kind)
+                        }
+                    })
+                });
+            accepted.then_some(OVERLOAD_RANK_CONVERT)
+        } else if path == "::hot::type/Result" {
+            // A Result parameter receives any argument as it is.
+            Some(OVERLOAD_RANK_ANY)
+        } else if path == "::hot::type/Result.Ok" && !actual.starts_with("::hot::type/Result.Err") {
+            // Any value but an `Err` is an `Ok` (`is-ok(5)`).
+            Some(OVERLOAD_RANK_LOOSE)
+        } else if let Some(crate::lang::bytecode::TypeKind::Newtype { base }) =
+            types.program.resolved_type_kind(path)
+            && is_builtin_dispatch_type(actual)
+        {
+            // A type over a built-in one takes a plain value its base takes,
+            // as its parameter check does (`Num type Int | Dec` takes 1).
+            let accepted = split_top_level(base, '|').into_iter().any(|kind| {
+                let optional = kind.trim().ends_with('?');
+                let kind = kind.trim().trim_end_matches('?');
+                let kind = kind.split('<').next().unwrap_or(kind).trim();
+                kind == "Any"
+                    || kind == actual
+                    || (optional && actual == "Null")
+                    || (kind, actual) == ("Dec", "Int")
+                    || ((kind, actual) == ("Int", "Dec") && !shape.fractional)
+            });
+            accepted.then_some(OVERLOAD_RANK_CONVERT)
+        } else if types.program.resolved_type_kind(path).is_some() {
+            // A declared type the argument isn't.
+            None
         } else {
-            unknown |= !matches!(
-                name,
-                "Str"
-                    | "Int"
-                    | "Dec"
-                    | "Bool"
-                    | "Null"
-                    | "Vec"
-                    | "Map"
-                    | "Bytes"
-                    | "Byte"
-                    | "Fn"
-                    | "Namespace"
-                    | "Var"
-            );
+            unknown = true;
             None
         };
         best = match (best, rank) {
@@ -988,7 +1193,7 @@ fn overload_param_rank(declared: &str, actual: &str, is_map: bool) -> Option<u32
 }
 
 /// Split `s` on `sep` outside `<...>`, where type parameters can contain it.
-fn split_top_level(s: &str, sep: char) -> Vec<&str> {
+pub(crate) fn split_top_level(s: &str, sep: char) -> Vec<&str> {
     let mut parts = Vec::new();
     let mut depth = 0usize;
     let mut start = 0;
@@ -1108,8 +1313,14 @@ pub struct VirtualMachine {
     /// Suppress automatic Result checking during lazy thunk evaluation
     /// Set while a `where` predicate runs (see `constraints`).
     constraint: Option<constraints::ConstraintGuard>,
+    /// Set while a check runs as a test (`is-type`, a `match` arm): a value
+    /// must be of its type as it is, with no conversion and no newtype read
+    /// through to its base.
+    pub(crate) exact_check: bool,
     /// Constraint specs of named types, from the program's table.
     constraint_spec_cache: constraints::ConstraintSpecCache,
+    /// What the checks read of the type names values are tagged with.
+    tag_cache: std::cell::RefCell<constraints::TagCache>,
     /// Set by `ProvenArgs` for the call that follows it.
     pub(crate) pending_proven: Option<(FunctionId, u64)>,
     /// The running call's proven arguments: its function, and the
@@ -1147,7 +1358,8 @@ pub struct VirtualMachine {
     overload_set_cache: AHashMap<FunctionId, Option<std::rc::Rc<OverloadSet>>>,
     /// Overload chosen per (resolved function, runtime argument type names)
     /// hash, so repeated calls skip ranking.
-    overload_choice_cache: AHashMap<u64, FunctionId>,
+    /// `None` where no overload accepts the arguments' types.
+    overload_choice_cache: AHashMap<u64, Option<FunctionId>>,
     /// Indices into `function_mapping` sorted by key, so the keys sharing a
     /// `name/N` prefix are found by binary search. Built on first use or
     /// shared directly from `CachedBytecode`.
@@ -1176,6 +1388,20 @@ pub struct VirtualMachine {
     /// The name of a binding that was read after its value was taken (see
     /// `note_moved_read`), until the instruction that read it fails.
     moved_read: std::cell::RefCell<Option<String>>,
+    /// The program's closures over functions declared in bodies, by the
+    /// function's qualified name, to their constants: for the first
+    /// `.0` constants of the program (see `stand_in_closure`).
+    local_closures: std::cell::RefCell<(usize, AHashMap<String, usize>)>,
+    /// Whether the function a local declaration is named after stores it
+    /// (see `owner_function_stores_local`), by the declaration's qualified
+    /// name, for the `.0` functions the program had when it was worked out.
+    stored_locals: std::cell::RefCell<(usize, AHashMap<String, bool>)>,
+    /// Where a closure over a function declared in a body sends its call,
+    /// by the function's name: the name as the scope of its captures holds
+    /// it and, when the last call found a signature with no sibling of its
+    /// arity, that signature and its arity. For the functions the program
+    /// had at the count kept with it.
+    local_dispatch: (usize, AHashMap<String, LocalDispatch>),
     /// Failure state (thread-safe for parallel execution)
     failure_state: Arc<VmFailureState>,
     /// Cancellation state (thread-safe for parallel execution)
@@ -1453,7 +1679,9 @@ impl VirtualMachine {
             call_function_depth: 0,
             error_capture_active: false,
             constraint: None,
+            exact_check: false,
             constraint_spec_cache: Default::default(),
+            tag_cache: Default::default(),
             pending_proven: None,
             entry_proven: None,
             context_storage: AHashMap::new(),
@@ -1474,6 +1702,9 @@ impl VirtualMachine {
             meta_calls_read: Arc::new(AtomicBool::new(false)),
             run_row_memo: Arc::default(),
             moved_read: std::cell::RefCell::new(None),
+            local_closures: std::cell::RefCell::new((0, AHashMap::new())),
+            stored_locals: std::cell::RefCell::new((0, AHashMap::new())),
+            local_dispatch: (0, AHashMap::new()),
             failure_state: Arc::new(VmFailureState {
                 failed: AtomicBool::new(false),
                 failure: RwLock::new(None),
@@ -1784,43 +2015,6 @@ impl VirtualMachine {
     /// Store a variable in the current namespace (for parallel execution setup)
     pub fn store_variable_public(&mut self, var_name: &str, value: Val) -> Result<(), VmError> {
         self.store_variable(var_name, value)
-    }
-
-    /// Resolve a type constructor using scope chain (local scope first, then global)
-    pub fn resolve_type_constructor(&self, type_name: &str) -> Option<String> {
-        // First, search in local scopes (from innermost to outermost)
-        for scope in self.scope_stack.iter().rev() {
-            if let Some(constructor_name) = scope.get_local_type(type_name) {
-                tracing::trace!(
-                    "VM: Found local type constructor for '{}': {}",
-                    type_name,
-                    constructor_name
-                );
-                return Some(constructor_name.clone());
-            }
-        }
-
-        // If not found in local scopes, check global function mapping for namespace-level types
-        // Try various forms of the type name
-        let potential_names = vec![
-            format!("{}/{}", self.current_namespace, type_name),
-            format!("::hot::type/{}", type_name),
-            type_name.to_string(),
-        ];
-
-        for name in potential_names {
-            if self.function_mapping.contains_key(&name) {
-                tracing::trace!(
-                    "VM: Found global type constructor for '{}': {}",
-                    type_name,
-                    name
-                );
-                return Some(name);
-            }
-        }
-
-        tracing::trace!("VM: No type constructor found for '{}'", type_name);
-        None
     }
 
     /// Get the type name of a value for type dispatch
@@ -2901,7 +3095,7 @@ impl VirtualMachine {
                         captured_lambda.closure_env.clear();
                         captured_lambda.defining_frame = self.current_frame_link();
 
-                        for var_name in &captured_lambda.capture_vars {
+                        for var_name in &captured_lambda.code().capture_vars {
                             // In parallel flow context, skip variable capture - defer to execution time
                             // This allows thunks to see computed_vars from previous dependency levels
                             if in_parallel_flow {
@@ -2963,6 +3157,13 @@ impl VirtualMachine {
                                     "VM: Captured '{}' at lambda creation time (unified)",
                                     var_name
                                 );
+                            } else if let Some(own_closure) = self.running_closure(var_name) {
+                                // The function this lambda is created in,
+                                // whose definer has returned: the lambda
+                                // keeps the closure the running call has.
+                                captured_lambda
+                                    .closure_env
+                                    .insert(var_name.clone(), own_closure);
                             } else if let Some(core_fn_name) =
                                 self.lookup_core_function_name(var_name)
                             {
@@ -2986,8 +3187,9 @@ impl VirtualMachine {
                                 }
                             } else if let Some(function_id) =
                                 self.find_best_function_overload(var_name, &[])
+                                && !self.program.local_functions.contains(&function_id)
                             {
-                                // If it's any other user function, capture as a function reference
+                                // If it's any other non-local user function, capture as a function reference
                                 if let Some(fn_info) =
                                     self.program.functions.get(function_id as usize)
                                 {
@@ -3029,6 +3231,17 @@ impl VirtualMachine {
                                 }
                             }
                             // If variable not found, leave it out - will error at execution time
+                        }
+                        // A parallel flow's thunks take their captures when
+                        // they run: one lacks a declaration if the name is
+                        // unbound here.
+                        if !in_parallel_flow {
+                            self.join_family(&mut captured_lambda);
+                        } else if captured_lambda.capture_vars.iter().any(|name| {
+                            crate::lang::compiler::local_names::is_local_name(name)
+                                && self.lookup_in_current_call(name).is_none()
+                        }) {
+                            captured_lambda.family = self.call_family();
                         }
 
                         Val::Box(Box::new(captured_lambda))
@@ -3680,7 +3893,7 @@ impl VirtualMachine {
                 // parameters: one that declares a `Result` receives an Err.
                 // `coerce_call_args` then applies any implicit arrows to the
                 // parameters of the function called.
-                if let Some(chosen) = self.overload_for_args(function_id, &args) {
+                if let Some(chosen) = self.overload_for_args(function_id, &args)? {
                     function_id = chosen;
                 }
                 let args = self.prepare_call_args(CallTarget::Function(function_id), args)?;
@@ -3730,7 +3943,7 @@ impl VirtualMachine {
                 let value = if moves & crate::lang::moves::flag::VAR != 0 {
                     self.take_variable(&name)?
                 } else {
-                    self.lookup_variable(&name)?
+                    self.load_variable(&name)?
                 };
 
                 self.set_register(dest, value)?;
@@ -4047,13 +4260,20 @@ impl VirtualMachine {
                 object,
                 property,
                 value,
+                back,
             } => {
                 let object = *object;
                 let property = *property;
                 let value = *value;
+                let back = *back;
                 // Execute dot assignment (property setting)
                 let property_name = self.get_constant_string(property)?;
                 let new_value = self.get_register(value)?.clone();
+                if back && is_failed_update(&new_value) {
+                    self.set_register(object, new_value)?;
+                    self.instruction_pointer += 1;
+                    return Ok(());
+                }
                 // The register gives its value up for the write, which is
                 // then in place unless something else holds the object.
                 let mut object_val = self.take_register(object)?;
@@ -4070,13 +4290,20 @@ impl VirtualMachine {
                 object,
                 property,
                 value,
+                back,
             } => {
                 let object = *object;
                 let property = *property;
                 let value = *value;
+                let back = *back;
                 // Execute dynamic dot assignment (property setting with runtime key/index)
                 let property_val = self.get_register(property)?.clone();
                 let new_value = self.get_register(value)?.clone();
+                if back && is_failed_update(&new_value) {
+                    self.set_register(object, new_value)?;
+                    self.instruction_pointer += 1;
+                    return Ok(());
+                }
                 let mut object_val = self.take_register(object)?;
 
                 let written = self.set_dynamic_property(&mut object_val, &property_val, new_value);
@@ -4128,15 +4355,10 @@ impl VirtualMachine {
                     }
                 };
 
-                // Get the actual type path of the value
-                let actual_type_path = self.get_value_type_path(&val);
-
-                // Check for match:
-                // 1. Exact match: actual == expected (e.g., "Int" == "Int")
-                // 2. Type-level match: actual starts with expected + "."
-                //    (e.g., "Result.Ok" starts with "Result.")
-                let is_match = actual_type_path == expected_type_path
-                    || actual_type_path.starts_with(&format!("{}.", expected_type_path));
+                // The same type, a variant of the enum named ("Result.Ok"
+                // for "Result"), a member of a union named, or a record for
+                // `Map` (see `value_is_of_type`).
+                let is_match = self.value_is_of_type(&val, &expected_type_path)?;
 
                 self.set_register(dest, Val::Bool(is_match))?;
                 self.instruction_pointer += 1;
@@ -4561,28 +4783,9 @@ impl VirtualMachine {
                 self.instruction_pointer += 1;
             }
 
-            Instruction::RegisterLocalType {
-                type_name,
-                constructor_function_name,
-            } => {
-                let type_name = *type_name;
-                let constructor_function_name = *constructor_function_name;
-                // Register a type constructor in the current lexical scope
-                let type_name_str = self.get_string_constant(type_name)?;
-                let constructor_fn_str = self.get_string_constant(constructor_function_name)?;
-                if let Some(current_scope) = self.scope_stack.last_mut() {
-                    tracing::trace!(
-                        "VM: Registering local type constructor: {} (function: {})",
-                        type_name_str,
-                        constructor_fn_str
-                    );
-                    current_scope.add_local_type(
-                        (*type_name_str).to_owned(),
-                        (*constructor_fn_str).to_owned(),
-                    );
-                } else {
-                    tracing::warn!("VM: No current scope for RegisterLocalType");
-                }
+            // Older bytecode registered a type declared in a body with its
+            // scope; such a type now has a name of its own.
+            Instruction::RegisterLocalType { .. } => {
                 self.instruction_pointer += 1;
             }
 
@@ -5079,19 +5282,19 @@ impl VirtualMachine {
         // not `$optional`.
         if matches!(data, Val::Null)
             && matches!(
-                type_info_map.get(&Val::from("$optional")),
+                type_info_map.get(static_key!("$optional")),
                 Some(Val::Bool(true))
             )
         {
             return Ok(Val::Null);
         }
 
-        if let Some(Val::Vec(members)) = type_info_map.get(&Val::from("$union")) {
+        if let Some(Val::Vec(members)) = type_info_map.get(static_key!("$union")) {
             return self.construct_union_typed(data, members);
         }
 
         let checked;
-        let data = if let Some(spec) = type_info_map.get(&Val::from("$check")) {
+        let data = if let Some(spec) = type_info_map.get(static_key!("$check")) {
             checked = self.execute_check_constraint(data.clone(), spec, false)?;
             if checked.is_err() {
                 return Ok(checked);
@@ -5102,7 +5305,7 @@ impl VirtualMachine {
         };
 
         // Get the type name
-        let type_name = match type_info_map.get(&Val::from("$type")) {
+        let type_name = match type_info_map.get(static_key!("$type")) {
             Some(Val::Str(s)) => (**s).to_string(),
             _ => {
                 // No type info - return data as-is
@@ -5113,8 +5316,8 @@ impl VirtualMachine {
         // Check if it's a builtin type (no construction needed)
         // BUT: Vec with $item_type and Map with $value_type need special
         // handling for nested custom types
-        let has_item_type = type_info_map.contains_key(&Val::from("$item_type"));
-        let value_type = type_info_map.get(&Val::from("$value_type"));
+        let has_item_type = type_info_map.contains_key(static_key!("$item_type"));
+        let value_type = type_info_map.get(static_key!("$value_type"));
         if Self::is_builtin_type(&type_name) && !has_item_type && value_type.is_none() {
             return Ok(data.clone());
         }
@@ -5134,7 +5337,7 @@ impl VirtualMachine {
         // Handle Vec with custom item type: process each item through its constructor
         if type_name == "Vec" && has_item_type {
             if let Val::Vec(vec) = data {
-                let item_type_info = match type_info_map.get(&Val::from("$item_type")) {
+                let item_type_info = match type_info_map.get(static_key!("$item_type")) {
                     Some(v) => v,
                     None => {
                         // contains_key said yes a moment ago; if we land here the
@@ -5167,9 +5370,9 @@ impl VirtualMachine {
         // Check if this is a nested type reference (has only $type, no $fields/$required/$all_fields)
         // In this case, we call the nested type's constructor function
         // Note: $all_fields indicates a top-level type_info from the compiler, not a nested reference
-        let has_fields = type_info_map.contains_key(&Val::from("$fields"));
-        let has_required = type_info_map.contains_key(&Val::from("$required"));
-        let has_all_fields = type_info_map.contains_key(&Val::from("$all_fields"));
+        let has_fields = type_info_map.contains_key(static_key!("$fields"));
+        let has_required = type_info_map.contains_key(static_key!("$required"));
+        let has_all_fields = type_info_map.contains_key(static_key!("$all_fields"));
 
         let is_nested_reference =
             !has_fields && !has_required && !has_all_fields && type_name.starts_with("::");
@@ -5178,7 +5381,7 @@ impl VirtualMachine {
             // This is a reference to another custom type - call its constructor
             // If data is already typed with matching type (or enum variant), return as-is
             if let Val::Map(m) = data
-                && let Some(existing_type) = crate::val::tagged_type_name(m)
+                && let Some(existing_type) = crate::val::hot_tag(m)
             {
                 let existing = existing_type;
                 // Exact match (e.g., "::ns/Type" == "::ns/Type")
@@ -5195,6 +5398,12 @@ impl VirtualMachine {
                 // inference we look up the arrow and call it.
                 if let Some(coerced) = self.coerce_tagged_via_arrow(data, existing, &type_name)? {
                     return Ok(coerced);
+                }
+
+                // A record or variant of another type is no value of this
+                // one: its fields aren't copied across under a new tag.
+                if self.refuses_foreign_tag(&type_name, existing) {
+                    return Ok(self.constructor_mismatch(&type_name, data));
                 }
             }
 
@@ -5220,32 +5429,26 @@ impl VirtualMachine {
             if !matches!(data, Val::Map(_)) {
                 let typed_key = format!("{}/1:{}", type_name, self.get_val_type_name(data));
                 let constructed = matches!(
-                    type_info_map.get(&Val::from("$constructed")),
+                    type_info_map.get(static_key!("$constructed")),
                     Some(Val::Bool(true))
                 );
                 if self.function_mapping.contains_key(&typed_key)
                     || (constructed && has_direct_constructor)
                 {
-                    return self.execute_function_call_by_qualified_name(
-                        &type_name,
-                        std::slice::from_ref(data),
-                    );
+                    return self.construct_by_name(&type_name, data);
                 }
                 if constructed {
                     return Ok(self.constructor_mismatch(&type_name, data));
                 }
                 let mut result_map = ValIndexMap::default();
-                result_map.insert(Val::from("$type"), Val::from(type_name.clone()));
-                result_map.insert(Val::from("$val"), data.clone());
+                result_map.insert(static_key!("$type").clone(), Val::from(type_name.clone()));
+                result_map.insert(static_key!("$val").clone(), data.clone());
                 return Ok(Val::map(result_map));
             }
 
             if has_direct_constructor {
                 // Call the struct type's constructor
-                return self.execute_function_call_by_qualified_name(
-                    &type_name,
-                    std::slice::from_ref(data),
-                );
+                return self.construct_by_name(&type_name, data);
             }
 
             // No direct constructor - try enum variant inference
@@ -5318,7 +5521,7 @@ impl VirtualMachine {
                 // may have variants this program doesn't know, so a Map it
                 // can't place stays as it is, for a `_` arm.
                 let closed = matches!(
-                    type_info_map.get(&Val::from("$closed")),
+                    type_info_map.get(static_key!("$closed")),
                     Some(Val::Bool(true))
                 );
                 match successful_constructions.len() {
@@ -5364,36 +5567,37 @@ impl VirtualMachine {
                 "VM: construct_typed_recursive calling nested constructor '{}' for nested type",
                 type_name
             );
-            return self
-                .execute_function_call_by_qualified_name(&type_name, std::slice::from_ref(data));
+            return self.construct_by_name(&type_name, data);
         }
 
         // `T(value)` where `value` carries another type's tag runs a
         // declared `Source -> T` arrow instead of copying fields across:
         // the arrow is the author's statement of how to build a T from it.
         if let Val::Map(m) = data
-            && let Some(existing) = crate::val::tagged_type_name(m)
+            && let Some(existing) = crate::val::hot_tag(m)
             && existing != type_name
             && !existing.starts_with(&format!("{}.", type_name))
             && let Some(coerced) = self.coerce_tagged_via_arrow(data, existing, &type_name)?
         {
             return Ok(coerced);
         }
+        if let Val::Map(m) = data
+            && let Some(existing) = crate::val::hot_tag(m)
+            && self.refuses_foreign_tag(&type_name, existing)
+        {
+            return Ok(self.constructor_mismatch(&type_name, data));
+        }
 
-        // A type over a built-in one holds a value of it, whatever tag that
-        // value came with.
-        if let Some(check) = type_info_map.get(&Val::from("$base")) {
-            let held = match data {
-                Val::Map(m) if crate::val::tagged_type_name(m).is_some() => {
-                    m.get(&Val::from("$val")).unwrap_or(data)
-                }
-                _ => data,
-            };
+        // A type over a built-in one holds a value of it: another such
+        // type's value gives the value it holds. A record or a variant is
+        // checked as it is, and fails a built-in base.
+        if let Some(check) = type_info_map.get(static_key!("$base")) {
+            let held = self.newtype_inner(data).unwrap_or(data);
             let value = match self.check_declared_base(held, check, &type_name)? {
                 Ok(value) => value,
                 Err(error) => return Ok(error),
             };
-            let value = match type_info_map.get(&Val::from("$contents")) {
+            let value = match type_info_map.get(static_key!("$contents")) {
                 Some(contents) => {
                     let built = self.construct_typed_recursive(&value, contents)?;
                     if built.is_err() {
@@ -5403,7 +5607,7 @@ impl VirtualMachine {
                     // A type this one is declared over tags what it builds.
                     match &built {
                         Val::Map(m) if crate::val::tagged_type_name(m).is_some() => {
-                            m.get(&Val::from("$val")).cloned().unwrap_or(Val::Null)
+                            m.get(static_key!("$val")).cloned().unwrap_or(Val::Null)
                         }
                         _ => built,
                     }
@@ -5411,18 +5615,43 @@ impl VirtualMachine {
                 None => value,
             };
             // A refinement's value stays plain, whatever it holds.
-            if type_info_map.contains_key(&Val::from("$plain")) {
+            if type_info_map.contains_key(static_key!("$plain")) {
                 return Ok(value);
             }
             return Ok(Val::map_from_iter([
-                (Val::from("$type"), Val::from(type_name)),
-                (Val::from("$val"), value),
+                (static_key!("$type").clone(), Val::from(type_name)),
+                (static_key!("$val").clone(), value),
             ]));
+        }
+
+        // A union of declared types is structural: its constructor checks a
+        // value against the members and returns a member's value, never one
+        // tagged with the union's name. A type over `Any` holds the value as
+        // it's given, tags included. (A type over a built-in one, with its
+        // `$base`, was built above.)
+        match self.program.resolved_type_kind(&type_name) {
+            Some(crate::lang::bytecode::TypeKind::Union { .. }) => {
+                if let Some(constructed) = self.construct_declared_union(data, &type_name)? {
+                    return Ok(constructed);
+                }
+            }
+            Some(crate::lang::bytecode::TypeKind::Newtype { base }) if base.trim() == "Any" => {
+                if let Val::Map(m) = data
+                    && crate::val::hot_tag(m) == Some(type_name.as_str())
+                {
+                    return Ok(data.clone());
+                }
+                return Ok(Val::map_from_iter([
+                    (static_key!("$type").clone(), Val::from(type_name)),
+                    (static_key!("$val").clone(), data.clone()),
+                ]));
+            }
+            _ => {}
         }
 
         // Get all_fields list to check for newtypes
         let all_fields: Vec<String> = type_info_map
-            .get(&Val::from("$all_fields"))
+            .get(static_key!("$all_fields"))
             .and_then(|v| match v {
                 Val::Vec(fields) => Some(
                     fields
@@ -5439,7 +5668,7 @@ impl VirtualMachine {
 
         // Get required fields list
         let required_fields: Vec<String> = type_info_map
-            .get(&Val::from("$required"))
+            .get(static_key!("$required"))
             .and_then(|v| match v {
                 Val::Vec(fields) => Some(
                     fields
@@ -5456,7 +5685,7 @@ impl VirtualMachine {
 
         // Get field type definitions (if any)
         let field_types = type_info_map
-            .get(&Val::from("$fields"))
+            .get(static_key!("$fields"))
             .and_then(|v| match v {
                 Val::Map(m) => Some(m.as_ref()),
                 _ => None,
@@ -5464,7 +5693,7 @@ impl VirtualMachine {
 
         // Get the checks of built-in field annotations (if any)
         let field_checks = type_info_map
-            .get(&Val::from("$checks"))
+            .get(static_key!("$checks"))
             .and_then(|v| match v {
                 Val::Map(m) => Some(m.as_ref()),
                 _ => None,
@@ -5474,15 +5703,15 @@ impl VirtualMachine {
         // If $all_fields is empty and data is not a map, just wrap with $type/$val
         if all_fields.is_empty() && !matches!(data, Val::Map(_)) {
             let mut result_map = ValIndexMap::default();
-            result_map.insert(Val::from("$type"), Val::from(type_name.clone()));
-            result_map.insert(Val::from("$val"), data.clone());
+            result_map.insert(static_key!("$type").clone(), Val::from(type_name.clone()));
+            result_map.insert(static_key!("$val").clone(), data.clone());
             return Ok(Val::map(result_map));
         }
 
         // If data is already typed (has $type), extract its $val for reconstruction
         let raw_data = match data {
-            Val::Map(m) if crate::val::tagged_type_name(m).is_some() => {
-                m.get(&Val::from("$val")).cloned().unwrap_or(data.clone())
+            Val::Map(m) if crate::val::hot_tag(m).is_some() => {
+                m.get(static_key!("$val")).cloned().unwrap_or(data.clone())
             }
             _ => data.clone(),
         };
@@ -5574,7 +5803,7 @@ impl VirtualMachine {
             }
             Val::Vec(vec) => {
                 // For vector data, check if we have item type info
-                let item_type_info = type_info_map.get(&Val::from("$item_type"));
+                let item_type_info = type_info_map.get(static_key!("$item_type"));
 
                 if let Some(item_info) = item_type_info {
                     // Recursively construct each item
@@ -5607,10 +5836,201 @@ impl VirtualMachine {
 
         // Wrap in typed structure: {$type: "...", $val: processed_val}
         let mut result_map = ValIndexMap::default();
-        result_map.insert(Val::from("$type"), Val::from(type_name));
-        result_map.insert(Val::from("$val"), processed_val);
+        result_map.insert(static_key!("$type").clone(), Val::from(type_name));
+        result_map.insert(static_key!("$val").clone(), processed_val);
 
         Ok(Val::map(result_map))
+    }
+
+    /// `U(value)` for a union `U` with a declared member: the value itself
+    /// when it's already one of the members (`U(A(a: 1))` stays an `A`),
+    /// else the one declared member whose constructor builds it. `None` for
+    /// any other type, which its own constructor builds.
+    fn construct_declared_union(&mut self, data: &Val, type_name: &str) -> VmResult<Option<Val>> {
+        let members = match self.program.resolved_type_kind(type_name) {
+            Some(crate::lang::bytecode::TypeKind::Union { members })
+                if members
+                    .iter()
+                    .any(|member| self.program.type_meta.contains_key(member.as_str())) =>
+            {
+                members.clone()
+            }
+            _ => return Ok(None),
+        };
+        if self.value_is_of_type(data, type_name)? {
+            return Ok(Some(data.clone()));
+        }
+        let mut built = Vec::new();
+        let mut failure = None;
+        for member in &members {
+            if !self.program.type_meta.contains_key(member.as_str()) {
+                continue;
+            }
+            let reference = self.member_type_reference(member);
+            let constructed = self.construct_typed_recursive(data, &reference)?;
+            if constructed.is_err() {
+                failure.get_or_insert(constructed);
+            } else {
+                built.push(constructed);
+            }
+        }
+        if built.is_empty()
+            && let Some(converted) = Self::convert_to_builtin_member(data, &members)
+        {
+            return Ok(Some(converted));
+        }
+        Ok(Some(match built.len() {
+            1 => built.remove(0),
+            0 => match failure {
+                // One declared member: its own refusal says why.
+                Some(error) if members.len() == 1 => error,
+                _ => self.constructor_mismatch(type_name, data),
+            },
+            _ => self.union_ambiguity(type_name, data),
+        }))
+    }
+
+    /// The reference a field of the declared type `member` holds, as the
+    /// compiler builds it (`build_custom_type_info`): a record, an enum and a
+    /// type over a built-in one come only from their constructors
+    /// (`$constructed`), so a value none of them takes isn't wrapped under
+    /// their tag, and a closed enum has no values but its variants (`$closed`).
+    fn member_type_reference(&self, member: &str) -> Val {
+        use crate::lang::bytecode::TypeKind;
+        // An alias with no `where` of its own (`EA type E`) builds what the
+        // type it names does, and is open or closed as that type is.
+        let mut member = member;
+        for _ in 0..32 {
+            match self.program.type_meta.get(member) {
+                Some(meta) if !meta.refined => match &meta.kind {
+                    TypeKind::Alias { target }
+                        if self.program.type_meta.contains_key(target.as_str()) =>
+                    {
+                        member = target;
+                    }
+                    _ => break,
+                },
+                _ => break,
+            }
+        }
+        let meta = self.program.type_meta.get(member);
+        // Only a type over `Any` or `Fn` with no `where` wraps whatever it
+        // is given; every other declared member's constructor decides what
+        // it takes: a nested union (`AB` in `AB | Str`) doesn't wrap 42.
+        let constructed = meta.is_some_and(|meta| match &meta.kind {
+            TypeKind::Newtype { base } => {
+                let base = base.trim();
+                meta.refined || (base != "Any" && base != "Fn" && !base.starts_with("Fn<"))
+            }
+            TypeKind::Alias { .. } => meta.refined,
+            _ => true,
+        });
+        let closed = matches!(meta.map(|meta| &meta.kind), Some(TypeKind::Enum { .. }))
+            && meta.is_some_and(|meta| !meta.open);
+        let mut reference = ValIndexMap::default();
+        if constructed {
+            reference.insert(static_key!("$constructed").clone(), Val::Bool(true));
+        }
+        if closed {
+            reference.insert(static_key!("$closed").clone(), Val::Bool(true));
+        }
+        reference.insert(static_key!("$type").clone(), Val::from(member));
+        Val::map(reference)
+    }
+
+    /// `data` converted to a built-in numeric member of a union, as a
+    /// parameter of that type converts it: an Int to `Dec`, a whole Dec to
+    /// `Int`.
+    fn convert_to_builtin_member(data: &Val, members: &[String]) -> Option<Val> {
+        members
+            .iter()
+            .flat_map(|member| split_top_level(member, '|'))
+            .find_map(|member| exact_number_for_param(data, short_type_name(member.trim())))
+    }
+
+    /// Whether a record or enum type must refuse a value tagged `existing`:
+    /// a record or variant of another type (a variant of another enum, for an
+    /// enum), which no constructor of `type_name` is declared to take. The
+    /// caller has tried a `existing -> type_name` arrow. A type over a
+    /// built-in one is read as the value it holds, and an `Ok` as its value.
+    fn refuses_foreign_tag(&mut self, type_name: &str, existing: &str) -> bool {
+        use crate::lang::bytecode::{TagClass, TypeKind};
+        if existing.starts_with("::hot::type/Result.") {
+            return false;
+        }
+        let canonical = |name: &str| -> String {
+            let mut name = name.to_string();
+            for _ in 0..32 {
+                match self.program.type_meta.get(&name).map(|meta| &meta.kind) {
+                    Some(TypeKind::Alias { target })
+                        if self.program.type_meta.contains_key(target.as_str()) =>
+                    {
+                        name = target.clone();
+                    }
+                    _ => break,
+                }
+            }
+            name
+        };
+        let (target, tag) = (canonical(type_name), canonical(existing));
+        if tag == target
+            || tag
+                .strip_prefix(target.as_str())
+                .is_some_and(|rest| rest.starts_with('.'))
+        {
+            return false;
+        }
+        let foreign = matches!(
+            (
+                self.program.tag_class(existing),
+                self.program.resolved_type_kind(type_name),
+            ),
+            (TagClass::Record, Some(TypeKind::Struct { .. }))
+                | (
+                    TagClass::Variant,
+                    Some(TypeKind::Struct { .. } | TypeKind::Enum { .. })
+                )
+        );
+        foreign && !self.has_constructor_taking(type_name, existing)
+    }
+
+    /// Whether `type_name` has a one-argument constructor declared to take a
+    /// value of the type `existing` (or of its enum). The declared type is
+    /// resolved in the constructor's namespace: a same-named type of another
+    /// namespace is a different type.
+    fn has_constructor_taking(&mut self, type_name: &str, existing: &str) -> bool {
+        let prefix = format!("{type_name}/1:");
+        let order = self.sorted_key_indices();
+        let key_at = |i: usize| self.function_mapping.get_index(i);
+        let start = order
+            .partition_point(|&i| key_at(i).is_some_and(|(key, _)| key.as_str() < prefix.as_str()));
+        // Keys with this prefix are contiguous in sorted order.
+        let declared: Vec<(FunctionId, String)> = order[start..]
+            .iter()
+            .map_while(|&i| {
+                let (key, &id) = key_at(i)?;
+                Some((id, key.strip_prefix(prefix.as_str())?.to_string()))
+            })
+            .collect();
+        declared.into_iter().any(|(id, declared)| {
+            let Some(namespace) = self
+                .program
+                .functions
+                .get(id as usize)
+                .map(|info| info.namespace.clone())
+            else {
+                return false;
+            };
+            split_top_level(&declared, '|').into_iter().any(|member| {
+                let member = member.trim().trim_end_matches('?');
+                let member = member.split('<').next().unwrap_or(member).trim();
+                !matches!(member, "Map" | "Any")
+                    && declared_type_matches(
+                        &self.resolved_param_type_path(&namespace, member),
+                        existing,
+                    )
+            })
+        })
     }
 
     /// The first Err among the items of a `Vec<T>` or values of a `Map<K, V>`
@@ -5625,13 +6045,13 @@ impl VirtualMachine {
         };
         match data {
             Val::Vec(items) => {
-                let item_type = info.get(&Val::from("$item_type"))?;
+                let item_type = info.get(static_key!("$item_type"))?;
                 items
                     .iter()
                     .find_map(|item| Self::err_in_contents(item, item_type))
             }
             Val::Map(entries) if crate::val::tagged_type_name(entries).is_none() => {
-                let value_type = info.get(&Val::from("$value_type"))?;
+                let value_type = info.get(static_key!("$value_type"))?;
                 entries
                     .values()
                     .find_map(|value| Self::err_in_contents(value, value_type))
@@ -5744,6 +6164,18 @@ impl VirtualMachine {
         match constructed_matches.len() {
             1 => Ok(constructed_matches.remove(0)),
             0 => {
+                // A whole Dec is an Int member's value, as at an `Int` field.
+                if let Val::Dec(d) = data
+                    && d.floor() == *d
+                    && let Ok(n) = d.to_i64()
+                    && members.iter().any(|member| {
+                        Self::type_info_type_name(member)
+                            .and_then(Self::normalized_builtin_type_name)
+                            == Some("Int")
+                    })
+                {
+                    return Ok(Val::Int(n));
+                }
                 for member in after_records {
                     let constructed = self.construct_typed_recursive(data, member)?;
                     if !constructed.is_err() {
@@ -5764,9 +6196,9 @@ impl VirtualMachine {
             return false;
         };
 
-        matches!(map.get(&Val::from("$optional")), Some(Val::Bool(true)))
-            || matches!(map.get(&Val::from("$type")), Some(Val::Str(t)) if Self::normalized_builtin_type_name(t) == Some("Null"))
-            || matches!(map.get(&Val::from("$literal")), Some(Val::Str(t)) if &**t == "null")
+        matches!(map.get(static_key!("$optional")), Some(Val::Bool(true)))
+            || matches!(map.get(static_key!("$type")), Some(Val::Str(t)) if Self::normalized_builtin_type_name(t) == Some("Null"))
+            || matches!(map.get(static_key!("$literal")), Some(Val::Str(t)) if &**t == "null")
     }
 
     fn typed_value_type(data: &Val) -> Option<&str> {
@@ -5852,10 +6284,9 @@ impl VirtualMachine {
         };
 
         match value {
-            Val::Str(s) => literal
-                .strip_prefix('"')
-                .and_then(|s| s.strip_suffix('"'))
-                .is_some_and(|lit| lit == &**s),
+            Val::Str(s) => {
+                crate::lang::ast::str_literal_text(literal).is_some_and(|text| *text == **s)
+            }
             Val::Int(i) => literal == i.to_string(),
             Val::Dec(d) => literal == d.to_string(),
             Val::Bool(b) => literal == b.to_string(),
@@ -5875,7 +6306,7 @@ impl VirtualMachine {
         let Val::Map(map) = type_info else {
             return None;
         };
-        let Some(Val::Str(type_name)) = map.get(&Val::from("$type")) else {
+        let Some(Val::Str(type_name)) = map.get(static_key!("$type")) else {
             return None;
         };
         Some(type_name)
@@ -5885,7 +6316,7 @@ impl VirtualMachine {
         let Val::Map(map) = type_info else {
             return None;
         };
-        let Some(Val::Str(literal)) = map.get(&Val::from("$literal")) else {
+        let Some(Val::Str(literal)) = map.get(static_key!("$literal")) else {
             return None;
         };
         Some(literal)
@@ -5901,7 +6332,7 @@ impl VirtualMachine {
         let Val::Map(map) = type_info else {
             return false;
         };
-        let Some(Val::Vec(members)) = map.get(&Val::from("$union")) else {
+        let Some(Val::Vec(members)) = map.get(static_key!("$union")) else {
             return false;
         };
         members.iter().any(Self::type_info_preserves_result_values)
@@ -5924,10 +6355,596 @@ impl VirtualMachine {
         Self::normalized_builtin_type_name(type_name).is_some()
     }
 
+    /// Construct a value of the type `type_name` from `data`, as a call of
+    /// the type would. A type declared in a body is a variable of that body
+    /// bound to a closure when a constructor of its own reads the body's
+    /// variables, which a call by the type's name alone would not give it.
+    fn construct_by_name(&mut self, type_name: &str, data: &Val) -> VmResult<Val> {
+        if let Some((namespace, name)) = type_name.rsplit_once('/')
+            && crate::lang::compiler::local_names::is_local_name(name)
+            && namespace == self.current_namespace
+            && let Some(constructor) = self.local_type_in_reach(name)
+            && let Val::Box(boxed) = &constructor
+            && boxed.as_any().is::<crate::lang::bytecode::LambdaInfo>()
+        {
+            return self.call_function_val(&constructor, vec![data.clone()]);
+        }
+        self.execute_function_call_by_qualified_name(type_name, std::slice::from_ref(data))
+    }
+
+    /// What the type `name`, declared in a body, is bound to where the
+    /// running code can reach it: in the frames in reach, or in the record
+    /// of declarations a closure there holds.
+    ///
+    /// A value is constructed inside the constructor of the type that has
+    /// it as a field, whose frame is a function's: names are not looked up
+    /// past it. What called that constructor had its type in reach, and
+    /// the types declared beside it, so the search goes on from there.
+    fn local_type_in_reach(&self, name: &str) -> Option<Val> {
+        use crate::lang::bytecode::FamilyMember;
+        let mut start = self.scope_stack.len();
+        loop {
+            if let Some(value) = self.lookup_from(start, name) {
+                return Some(value);
+            }
+            if let Some((FamilyMember::Declared(value), family)) =
+                self.family_member_from(start, name)
+            {
+                return Some(Self::in_family(value, &family));
+            }
+            let frame = self.scope_stack[..start]
+                .iter()
+                .rposition(|scope| scope.call)?;
+            let scope = &self.scope_stack[frame];
+            let constructs_local_type = scope.is_boundary
+                && scope
+                    .function
+                    .and_then(|id| self.program.functions.get(id as usize))
+                    .is_some_and(|info| {
+                        crate::lang::compiler::local_names::is_local_name(&info.name)
+                    });
+            if !constructs_local_type {
+                return None;
+            }
+            start = frame;
+        }
+    }
+
     /// Look up a variable in the scope chain (lexical scoping)
     pub fn lookup_variable(&mut self, name: &str) -> VmResult<Val> {
         // Delegate to unified variable lookup to ensure strict, consistent ordering
         self.unified_variable_lookup(name)
+    }
+
+    /// The value `LoadVar` reads for `name`.
+    ///
+    /// A function or type declared in a body is a variable of the call that
+    /// declared it. Code that runs where that variable is out of reach (a
+    /// closure the call made before the declaration, which has left the
+    /// call since, or runs on another VM) finds it in the call's record of
+    /// its declarations, which the closure holds (`bytecode::Family`).
+    ///
+    /// A function the call hasn't declared has no value. Code that reaches
+    /// it runs the function registered under the name, in a closure that
+    /// reads the variables in reach as they are (`stand_in_closure`): the
+    /// call's own while it is live. On another VM than the call's, what the
+    /// call handed over to stand in comes first.
+    pub(crate) fn load_variable(&mut self, name: &str) -> VmResult<Val> {
+        let missing = match self.lookup_variable(name) {
+            Ok(value) => return Ok(value),
+            Err(missing) => missing,
+        };
+        if !crate::lang::compiler::local_names::is_local_name(name) {
+            return Err(missing);
+        }
+        use crate::lang::bytecode::FamilyMember;
+        let handed = match self.family_member(name) {
+            Some((FamilyMember::Declared(value), family)) => {
+                return Ok(Self::in_family(value, &family));
+            }
+            Some((FamilyMember::StandIn(value), family)) => Some(Self::in_family(value, &family)),
+            None => None,
+        };
+        let qualified = format!("{}/{}", self.current_namespace, name);
+        if !self.is_registered_function(&qualified) {
+            return Err(missing);
+        }
+        // A function's own closure is in reach of its body wherever it runs.
+        let live = self.closure_scope_in_reach(&qualified).is_some() || self.written_in_live_call();
+        if let Some(handed) = handed.filter(|_| !live) {
+            return Ok(handed);
+        }
+        Ok(self
+            .stand_in_closure(&qualified)
+            .unwrap_or_else(|| crate::lang::runtime::function_ref::function_ref(qualified)))
+    }
+
+    /// Whether a function is registered under `qualified`. Every signature
+    /// is registered under its arity, or under a key that starts with it.
+    fn is_registered_function(&self, qualified: &str) -> bool {
+        let prefix = format!("{qualified}/");
+        (0..=4).any(|arity| {
+            self.function_mapping
+                .contains_key(&format!("{prefix}{arity}"))
+        }) || self
+            .function_mapping
+            .keys()
+            .any(|key| key.starts_with(&prefix))
+    }
+
+    /// Whether the running code is inside the call of the top-level function
+    /// it was written in (or at the top of a namespace): the frames it was
+    /// written in are all live, down to that call's. A closure that has
+    /// left its call, or runs on another VM, is not.
+    fn written_in_live_call(&self) -> bool {
+        let mut idx = self.scope_stack.len();
+        while idx > 0 {
+            idx -= 1;
+            let scope = &self.scope_stack[idx];
+            if scope.is_boundary {
+                return true;
+            }
+            if let Some(link) = scope.link {
+                match self.live_link_target(link) {
+                    Some(target) if target < idx => idx = target + 1,
+                    _ => return false,
+                }
+            }
+        }
+        true
+    }
+
+    /// The nearest record of a call's declarations among the scopes below
+    /// `start`, found the way a name is: through frames and their links.
+    fn family_in_reach(&self, start: usize) -> Option<Arc<crate::lang::bytecode::Family>> {
+        let mut idx = start.min(self.scope_stack.len());
+        while idx > 0 {
+            idx -= 1;
+            let scope = &self.scope_stack[idx];
+            if let Some(family) = &scope.family {
+                return Some(Arc::clone(family));
+            }
+            if scope.is_boundary {
+                return None;
+            }
+            if let Some(link) = scope.link {
+                match self.live_link_target(link) {
+                    Some(target) if target < idx => idx = target + 1,
+                    _ => return None,
+                }
+            }
+        }
+        None
+    }
+
+    /// What the records in reach of the running code know of the
+    /// declaration `name`, and the record that knows it. What any of them
+    /// knows of the declaration itself comes before a stand-in for it.
+    fn family_member(
+        &self,
+        name: &str,
+    ) -> Option<(
+        crate::lang::bytecode::FamilyMember,
+        Arc<crate::lang::bytecode::Family>,
+    )> {
+        self.family_member_from(self.scope_stack.len(), name)
+    }
+
+    /// [`Self::family_member`] for code whose scopes are those below `start`.
+    fn family_member_from(
+        &self,
+        start: usize,
+        name: &str,
+    ) -> Option<(
+        crate::lang::bytecode::FamilyMember,
+        Arc<crate::lang::bytecode::Family>,
+    )> {
+        let mut stand_in = None;
+        let mut idx = start.min(self.scope_stack.len());
+        while idx > 0 {
+            idx -= 1;
+            let scope = &self.scope_stack[idx];
+            if let Some(family) = &scope.family {
+                match family.find(name) {
+                    Some(known @ (crate::lang::bytecode::FamilyMember::StandIn(_), _)) => {
+                        stand_in.get_or_insert(known);
+                    }
+                    Some(known) => return Some(known),
+                    None => {}
+                }
+            }
+            if scope.is_boundary {
+                break;
+            }
+            if let Some(link) = scope.link {
+                match self.live_link_target(link) {
+                    Some(target) if target < idx => idx = target + 1,
+                    _ => break,
+                }
+            }
+        }
+        stand_in
+    }
+
+    /// `value`, a member of `family`, as code reads it: a closure holds the
+    /// record it came from, so what it reaches next is found there too.
+    fn in_family(value: Val, family: &Arc<crate::lang::bytecode::Family>) -> Val {
+        if let Val::Box(boxed) = &value
+            && let Some(lambda) = boxed
+                .as_any()
+                .downcast_ref::<crate::lang::bytecode::LambdaInfo>()
+        {
+            let mut lambda = lambda.clone();
+            lambda.family = Some(Arc::clone(family));
+            return Val::Box(Box::new(lambda));
+        }
+        value
+    }
+
+    /// The record of the running call's declarations, made if the call has
+    /// none yet. Its parent is the nearest record in reach of the call: that
+    /// of the call its code was written in, which the running closure holds.
+    ///
+    /// A call gets one when it makes a closure before a declaration the
+    /// closure reaches (`join_family`).
+    fn call_family(&mut self) -> Option<Arc<crate::lang::bytecode::Family>> {
+        let frame = self.scope_stack.iter().rposition(|scope| scope.call)?;
+        if self.scope_stack[frame].owns_family {
+            return self.scope_stack[frame].family.clone();
+        }
+        let family = crate::lang::bytecode::Family::new(self.family_in_reach(frame + 1));
+        let scope = &mut self.scope_stack[frame];
+        scope.family = Some(Arc::clone(&family));
+        scope.owns_family = true;
+        Some(family)
+    }
+
+    /// Give `lambda`, a closure the running call has just made, the call's
+    /// record of its declarations, if its code reaches a function or type
+    /// the call hasn't declared yet. A closure that lacks nothing gets none.
+    pub(crate) fn join_family(&mut self, lambda: &mut crate::lang::bytecode::LambdaInfo) {
+        if Self::lacks_local_capture(lambda) {
+            lambda.family = self.call_family();
+        }
+    }
+
+    /// What the record `lambda` holds has for the declaration `name`, once
+    /// the call that made the lambda has declared it.
+    fn declared_for(lambda: &crate::lang::bytecode::LambdaInfo, name: &str) -> Option<Val> {
+        match lambda.family.as_ref()?.find(name)? {
+            (crate::lang::bytecode::FamilyMember::Declared(value), family) => {
+                Some(Self::in_family(value, &family))
+            }
+            _ => None,
+        }
+    }
+
+    /// The call whose record is `family` has declared `name` as `value`:
+    /// the record takes it for the closures that hold the record.
+    fn declare_in_family(family: &Arc<crate::lang::bytecode::Family>, name: &str, value: &Val) {
+        let member = match value {
+            Val::Box(boxed) => match boxed
+                .as_any()
+                .downcast_ref::<crate::lang::bytecode::LambdaInfo>()
+            {
+                Some(lambda) => {
+                    let mut lambda = lambda.clone();
+                    // Members reach each other through the record, not
+                    // through copies of each other, so the record holds no
+                    // member that holds the record. (A closure of this
+                    // record that the member captured, in a plain variable
+                    // or a collection, is taken care of where the record
+                    // stores the member: `Family::declare`.)
+                    if lambda.closure_env.keys().any(|held| family.holds(held)) {
+                        lambda.closure_env.retain(|held, _| !family.holds(held));
+                    }
+                    // Its own record is this one, or an empty one below it
+                    // (a parallel branch made it): reading it gives it this
+                    // one.
+                    if lambda.family.as_ref().is_some_and(|own| {
+                        own.same(family)
+                            || (own.is_empty()
+                                && own.parent().is_some_and(|parent| parent.same(family)))
+                    }) {
+                        lambda.family = None;
+                    }
+                    Val::Box(Box::new(lambda))
+                }
+                None => value.clone(),
+            },
+            _ => value.clone(),
+        };
+        family.declare(name, member);
+    }
+
+    /// The closure constant of the function `qualified` declared in a body,
+    /// if it has one that carries its name (it captures something).
+    fn local_closure_constant(&self, qualified: &str) -> Option<usize> {
+        let mut known = self.local_closures.borrow_mut();
+        let constants = &self.program.constants;
+        if known.0 > constants.len() {
+            *known = (0, AHashMap::new());
+        }
+        for (index, constant) in constants.iter().enumerate().skip(known.0) {
+            if let crate::lang::bytecode::Constant::Val(Val::Box(boxed)) = constant
+                && let Some(lambda) = boxed
+                    .as_any()
+                    .downcast_ref::<crate::lang::bytecode::LambdaInfo>()
+                && let Some(name) = &lambda.overloads
+            {
+                known.1.insert(name.clone(), index);
+            }
+        }
+        known.0 = constants.len();
+        known.1.get(qualified).copied()
+    }
+
+    /// The scope that holds the captures of a closure over `qualified`, if
+    /// the running code is inside a call of it: found the way a name is,
+    /// through frames and their links.
+    fn closure_scope_in_reach(&self, qualified: &str) -> Option<usize> {
+        let mut idx = self.scope_stack.len();
+        while idx > 0 {
+            idx -= 1;
+            let scope = &self.scope_stack[idx];
+            if scope.closure_of.as_deref() == Some(qualified) {
+                return Some(idx);
+            }
+            if scope.is_boundary {
+                return None;
+            }
+            if let Some(link) = scope.link {
+                match self.live_link_target(link) {
+                    Some(target) if target < idx => idx = target + 1,
+                    _ => return None,
+                }
+            }
+        }
+        None
+    }
+
+    /// Immediate `(ns, owner)` of a local declaration `::ns/name@owner`:
+    /// `("::ns", "inner@outer")` for `::ns/name@inner@outer`. What follows
+    /// the first `@` is the owner's own name, so `::ns/b#2@f` is declared in
+    /// `f`, as `::ns/a@f` is.
+    fn local_immediate_owner(qualified: &str) -> Option<(&str, &str)> {
+        let (ns, local) = qualified.rsplit_once('/')?;
+        let (_, owner) = local.split_once('@')?;
+        Some((ns, owner.split('.').next().unwrap_or(owner)))
+    }
+
+    /// Any closure scope in reach whose function was declared in the same
+    /// immediate owner body as `qualified` (for forward sibling calls like
+    /// `get-b(y: Str)` returning or calling `b` declared below `get-b`).
+    fn owner_closure_scope_in_reach(&self, qualified: &str) -> Option<usize> {
+        let target_owner = Self::local_immediate_owner(qualified)?;
+        let mut idx = self.scope_stack.len();
+        while idx > 0 {
+            idx -= 1;
+            let scope = &self.scope_stack[idx];
+            if let Some(ref other) = scope.closure_of
+                && Self::local_immediate_owner(other) == Some(target_owner)
+            {
+                return Some(idx);
+            }
+            if scope.is_boundary {
+                return None;
+            }
+            if let Some(link) = scope.link {
+                match self.live_link_target(link) {
+                    Some(target) if target < idx => idx = target + 1,
+                    _ => return None,
+                }
+            }
+        }
+        None
+    }
+
+    /// The closure of the function `name` declared in a body, when the
+    /// running code is inside a call of it.
+    pub(crate) fn running_closure(&self, name: &str) -> Option<Val> {
+        if !crate::lang::compiler::local_names::is_local_name(name) {
+            return None;
+        }
+        let qualified = format!("{}/{}", self.current_namespace, name);
+        self.closure_scope_in_reach(&qualified)?;
+        self.stand_in_closure(&qualified)
+    }
+
+    /// Whether `qualified` (`::ns/b@owner`) is stored directly by `owner`'s
+    /// `FunctionInfo` (rather than inside an inner lambda). Worked out once
+    /// per name for the functions the program has.
+    fn owner_function_stores_local(&self, qualified: &str) -> bool {
+        let functions = self.program.functions.len();
+        let mut known = self.stored_locals.borrow_mut();
+        if known.0 != functions {
+            *known = (functions, AHashMap::new());
+        }
+        if let Some(&stored) = known.1.get(qualified) {
+            return stored;
+        }
+        let stored = self.scan_owner_function_for_local(qualified);
+        known.1.insert(qualified.to_string(), stored);
+        stored
+    }
+
+    fn scan_owner_function_for_local(&self, qualified: &str) -> bool {
+        let Some((ns, owner)) = Self::local_immediate_owner(qualified) else {
+            return false;
+        };
+        let local = &qualified[ns.len() + 1..];
+        let is_owner = |f: &crate::lang::bytecode::FunctionInfo| {
+            (f.namespace == ns && f.name == owner)
+                || f.name
+                    .strip_prefix(ns)
+                    .and_then(|rest| rest.strip_prefix('/'))
+                    == Some(owner)
+        };
+        self.program
+            .functions
+            .iter()
+            .filter(|f| is_owner(f))
+            .any(|f| {
+                f.instructions.iter().any(|inst| match inst {
+                    Instruction::StoreVar { var_name, .. } => self
+                        .get_constant_string(*var_name)
+                        .is_ok_and(|s| &*s == local),
+                    _ => false,
+                })
+            })
+    }
+
+    /// Scope index (`len`-style exclusive upper bound) for `stand_in_closure`
+    /// when `qualified` has no closure scope in reach: steps out of inner
+    /// `Lambda` call frames when `qualified` belongs to the enclosing function.
+    fn stand_in_lookup_start(&self, qualified: &str) -> usize {
+        let mut start = self.scope_stack.len();
+        if !self.owner_function_stores_local(qualified) {
+            return start;
+        }
+        while start > 0 {
+            let Some(call_idx) = self.scope_stack[..start].iter().rposition(|s| s.call) else {
+                break;
+            };
+            let call_scope = &self.scope_stack[call_idx];
+            if call_scope.is_boundary || call_scope.closure_of.is_some() {
+                break;
+            }
+            let Some(link) = call_scope.link else {
+                break;
+            };
+            let Some(target) = self.live_link_target(link) else {
+                break;
+            };
+            if target >= call_idx || self.scope_stack[target].closure_of.is_some() {
+                break;
+            }
+            start = target + 1;
+        }
+        start
+    }
+
+    /// A closure over the function `qualified` declared in a body, made
+    /// where the function has no value in reach (see `load_variable`).
+    /// Inside a call of the function it holds what that call's closure
+    /// holds. Inside a call of a function declared beside it, it reads the
+    /// body's variables as they are (see `closure_from_scope`). Elsewhere
+    /// it captures by name from the running code. It holds the record of
+    /// declarations in reach, as the closure of the declaration would.
+    fn stand_in_closure(&self, qualified: &str) -> Option<Val> {
+        if let Some(own) = self.closure_scope_in_reach(qualified) {
+            return self.closure_from_scope(qualified, own);
+        }
+        if let Some(sibling) = self.owner_closure_scope_in_reach(qualified) {
+            return self.closure_from_scope(qualified, sibling);
+        }
+        let mut closure = self.local_closure(qualified)?;
+        let captures = closure.code();
+        let start = self.stand_in_lookup_start(qualified);
+        for name in &captures.capture_vars {
+            if let Some(value) = self.lookup_from(start, name) {
+                closure.closure_env.insert(name.clone(), value);
+            }
+        }
+        closure.defining_frame = start.checked_sub(1).map(|innermost| {
+            let boundary = self.scope_stack[..start]
+                .iter()
+                .enumerate()
+                .rev()
+                .find(|(_, scope)| scope.is_boundary)
+                .map(|(index, scope)| (index, scope.frame_id));
+            crate::lang::bytecode::FrameLink {
+                scope: (innermost, self.scope_stack[innermost].frame_id),
+                boundary,
+            }
+        });
+        closure.family = self.family_in_reach(self.scope_stack.len());
+        Some(Val::Box(Box::new(closure)))
+    }
+
+    /// What stands in for the function `name` on another VM, for `waiting`,
+    /// a closure of a live call that reaches the function before the call
+    /// has declared it: a closure over the function that reads the call's
+    /// variables as they are now, which is what a call of `waiting` here
+    /// would run (see `closure_from_scope`), and takes the rest from what
+    /// `waiting` holds.
+    fn stand_in_over_definer(
+        &self,
+        waiting: &crate::lang::bytecode::LambdaInfo,
+        name: &str,
+    ) -> Option<Val> {
+        let link = waiting.defining_frame?;
+        let definer = self.live_link_target(link)?;
+        let qualified = format!("{}/{}", waiting.defining_namespace, name);
+        let Some(mut closure) = self.local_closure(&qualified) else {
+            // A function that captures nothing is the same wherever it runs.
+            return self
+                .is_registered_function(&qualified)
+                .then(|| crate::lang::runtime::function_ref::function_ref(qualified));
+        };
+        for capture in &closure.code().capture_vars {
+            if let Some(value) = self
+                .lookup_in_definer_call(definer, capture)
+                .or_else(|| waiting.closure_env.get(capture).cloned())
+            {
+                closure.closure_env.insert(capture.clone(), value);
+            }
+        }
+        closure.defining_frame = Some(link);
+        closure.family = waiting.family.clone();
+        Some(Val::Box(Box::new(closure)))
+    }
+
+    /// The closure constant of the function `qualified` declared in a body,
+    /// with nothing captured yet.
+    fn local_closure(&self, qualified: &str) -> Option<crate::lang::bytecode::LambdaInfo> {
+        let constant = self.local_closure_constant(qualified)?;
+        let crate::lang::bytecode::Constant::Val(Val::Box(boxed)) =
+            self.program.constants.get(constant)?
+        else {
+            return None;
+        };
+        let mut closure = boxed
+            .as_any()
+            .downcast_ref::<crate::lang::bytecode::LambdaInfo>()?
+            .clone();
+        closure.closure_env.clear();
+        Some(closure)
+    }
+
+    /// A closure over `qualified` made from the closure scope at `index`.
+    ///
+    /// When the scope is the function's own, the closure holds what the
+    /// scope holds of its captures, and reads the rest where the scope's
+    /// closure was made while that call is live. When it is the scope of a
+    /// function declared beside it, the function's own declaration hasn't
+    /// run: the closure reads the body's variables as they are now, which
+    /// is what the declaration will capture, and takes from the sibling's
+    /// captures only what the body no longer has (it has returned). Either
+    /// way it holds the record of declarations the scope's closure holds.
+    fn closure_from_scope(&self, qualified: &str, index: usize) -> Option<Val> {
+        let mut closure = self.local_closure(qualified)?;
+        let captures = closure.code();
+        let scope = &self.scope_stack[index];
+        let scope_link = scope.link;
+        let live_definer = scope_link.and_then(|link| self.live_link_target(link));
+        let own = scope.closure_of.as_deref() == Some(qualified);
+        for name in &captures.capture_vars {
+            let held = || scope.variables.get(name).cloned();
+            let current =
+                || live_definer.and_then(|target| self.lookup_in_definer_call(target, name));
+            let value = if own {
+                held().or_else(current)
+            } else {
+                current().or_else(held)
+            };
+            if let Some(value) = value {
+                closure.closure_env.insert(name.clone(), value);
+            }
+        }
+        closure.defining_frame = scope_link;
+        closure.family = scope.family.clone().or_else(|| self.family_in_reach(index));
+        Some(Val::Box(Box::new(closure)))
     }
 
     /// A binding visible from the current frame: what a lambda created here
@@ -5942,6 +6959,7 @@ impl VirtualMachine {
     /// while they are live, rather than in its caller's.
     fn lookup_from(&self, start: usize, name: &str) -> Option<Val> {
         let mut idx = start.min(self.scope_stack.len());
+        let mut left_function = false;
         while idx > 0 {
             idx -= 1;
             let scope = &self.scope_stack[idx];
@@ -5958,6 +6976,55 @@ impl VirtualMachine {
             if let Some(link) = scope.link {
                 match self.live_link_target(link) {
                     // Continue at the target: the loop steps down to it.
+                    Some(target) if target < idx => idx = target + 1,
+                    _ => return None,
+                }
+            } else if !left_function && let Some(function) = scope.function {
+                left_function = true;
+                if let Some(value) = self.declared_capture(idx, function, name) {
+                    return Some(value);
+                }
+            }
+        }
+        None
+    }
+
+    /// What `function`, declared in a body, captured of `name` at its
+    /// declaration, for a call of it by name whose frame is at `frame`.
+    ///
+    /// Such a call runs without the scope of the function's closure when
+    /// the function reads no variable of the body (the compiler's
+    /// `calls_closure`). A name the body binds after the declaration is not
+    /// one the function reads: it means what it meant at the declaration,
+    /// which the closure the declaration bound holds, as a call through
+    /// that closure and a lambda in its place read it. A name with no
+    /// meaning then is read by name where the call runs.
+    fn declared_capture(&self, frame: usize, function: FunctionId, name: &str) -> Option<Val> {
+        let qualified = self.program.functions.get(function as usize)?.name.as_str();
+        let own = qualified.rsplit_once('/').map_or(qualified, |(_, own)| own);
+        if own == name {
+            return None;
+        }
+        let mut idx = frame;
+        while idx > 0 {
+            idx -= 1;
+            let scope = &self.scope_stack[idx];
+            if let Some(declared) = scope.variables.get(own) {
+                let Val::Box(boxed) = declared else {
+                    return None;
+                };
+                return boxed
+                    .as_any()
+                    .downcast_ref::<crate::lang::bytecode::LambdaInfo>()?
+                    .closure_env
+                    .get(name)
+                    .cloned();
+            }
+            if scope.is_boundary {
+                return None;
+            }
+            if let Some(link) = scope.link {
+                match self.live_link_target(link) {
                     Some(target) if target < idx => idx = target + 1,
                     _ => return None,
                 }
@@ -6101,9 +7168,18 @@ impl VirtualMachine {
         })
     }
 
-    /// `value` with every capture it couldn't resolve at creation filled from
-    /// the current call's frames, if it is a lambda. For running it on a
-    /// fresh VM (a parallel branch, `pmap`), which has none of these frames.
+    /// `value` readied for a VM that has none of this one's frames (a
+    /// parallel branch, `pmap`), if it is a lambda: every capture it
+    /// couldn't resolve at creation is filled from the frames of the call
+    /// that made it (a lambda whose maker has returned reads the running
+    /// call's), and the closures it holds take what they left to their
+    /// definer's frames.
+    ///
+    /// A function those closures reach that the call hasn't declared yet has
+    /// no value to take. Here a call of such a closure runs a stand-in that
+    /// reads the call's variables (`stand_in_closure`); the other VM has no
+    /// such variables, so the call's record of declarations gets the
+    /// stand-in for it, until the declaration runs.
     pub(crate) fn with_captures_resolved(&self, value: &Val) -> Val {
         let Val::Box(boxed) = value else {
             return value.clone();
@@ -6115,19 +7191,252 @@ impl VirtualMachine {
             return value.clone();
         };
         let mut lambda = lambda.clone();
-        for name in &lambda.capture_vars {
-            if lambda
-                .closure_env
-                .get(name)
-                .is_some_and(|value| !matches!(value, Val::Null))
-            {
+        let definer = lambda
+            .defining_frame
+            .and_then(|link| self.live_link_target(link));
+        for name in &lambda.code().capture_vars {
+            if lambda.closure_env.contains_key(name) {
                 continue;
             }
-            if let Some(found) = self.lookup_in_current_call(name) {
+            let found = match definer {
+                Some(target) => self.lookup_in_definer_call(target, name),
+                None => self.lookup_in_current_call(name),
+            };
+            if let Some(found) = found {
                 lambda.closure_env.insert(name.clone(), found);
             }
         }
+        let mut looked_at = Self::HANDED_VALUES;
+        if let Some(held) = self.held_closures_resolved(&lambda, 0, &mut looked_at) {
+            lambda = held;
+        }
+        let mut looked_at = Self::HANDED_VALUES;
+        self.stand_in_for_undeclared(&lambda, &mut Vec::new(), 0, &mut looked_at);
         Val::Box(Box::new(lambda))
+    }
+
+    /// How many of the values held in the Vecs and Maps of code being handed
+    /// to another VM are looked at for closures (`with_captures_resolved`):
+    /// a hand-over costs no more than this however much the code holds. A
+    /// closure held past that many values is handed over as it is.
+    const HANDED_VALUES: usize = 4096;
+
+    /// Call `f` with each closure `held` is or, in Vecs and Maps at any
+    /// depth, holds, until `looked_at` values have been looked at.
+    fn for_each_held_closure<'a>(
+        held: &'a Val,
+        looked_at: &mut usize,
+        f: &mut dyn FnMut(&'a crate::lang::bytecode::LambdaInfo),
+    ) {
+        if *looked_at == 0 {
+            return;
+        }
+        *looked_at -= 1;
+        match held {
+            Val::Box(boxed) => {
+                if let Some(closure) = boxed
+                    .as_any()
+                    .downcast_ref::<crate::lang::bytecode::LambdaInfo>()
+                {
+                    f(closure);
+                }
+            }
+            Val::Vec(items) => {
+                for item in items.iter() {
+                    if *looked_at == 0 {
+                        break;
+                    }
+                    Self::for_each_held_closure(item, looked_at, f);
+                }
+            }
+            Val::Map(entries) => {
+                for item in entries.values() {
+                    if *looked_at == 0 {
+                        break;
+                    }
+                    Self::for_each_held_closure(item, looked_at, f);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// Put a stand-in, in the record `lambda` or a closure it captured
+    /// holds, for each function its code reaches that the call which made
+    /// it, still live, hasn't declared (see `with_captures_resolved`).
+    /// `seen` are the functions already stood in for; `looked_at` bounds
+    /// the values looked at (`HANDED_VALUES`).
+    fn stand_in_for_undeclared(
+        &self,
+        lambda: &crate::lang::bytecode::LambdaInfo,
+        seen: &mut Vec<String>,
+        depth: usize,
+        looked_at: &mut usize,
+    ) {
+        if depth > 16 {
+            return;
+        }
+        if let Some(family) = &lambda.family
+            && lambda
+                .defining_frame
+                .is_some_and(|link| self.live_link_target(link).is_some())
+        {
+            use crate::lang::bytecode::FamilyMember;
+            let own = Self::own_local_name(lambda);
+            for name in &lambda.code().capture_vars {
+                if !crate::lang::compiler::local_names::is_local_name(name)
+                    || Some(name.as_str()) == own
+                    || lambda.closure_env.contains_key(name)
+                    || seen.contains(name)
+                    || matches!(family.find(name), Some((FamilyMember::Declared(_), _)))
+                {
+                    continue;
+                }
+                let Some(stand_in) = self.stand_in_over_definer(lambda, name) else {
+                    continue;
+                };
+                seen.push(name.clone());
+                if let Val::Box(boxed) = &stand_in
+                    && let Some(closure) = boxed
+                        .as_any()
+                        .downcast_ref::<crate::lang::bytecode::LambdaInfo>()
+                {
+                    self.stand_in_for_undeclared(closure, seen, depth + 1, looked_at);
+                }
+                family.stand_in(name, stand_in);
+            }
+        }
+        for held in lambda.closure_env.values() {
+            let mut closures = Vec::new();
+            Self::for_each_held_closure(held, looked_at, &mut |closure| closures.push(closure));
+            for closure in closures {
+                self.stand_in_for_undeclared(closure, seen, depth + 1, looked_at);
+            }
+        }
+    }
+
+    /// `lambda` with the closures it holds given the variables they read
+    /// from their definer's frames when called: those bound after the
+    /// closure was made, which a call on another VM can't reach. `None`
+    /// when no closure it holds, at any depth, reads one. A closure is held
+    /// as a capture, or in a Vec or Map that is one; `looked_at` bounds the
+    /// values looked at (`HANDED_VALUES`). A function or type declared
+    /// after a closure comes from the record the closure holds
+    /// (`bytecode::Family`).
+    fn held_closures_resolved(
+        &self,
+        lambda: &crate::lang::bytecode::LambdaInfo,
+        depth: usize,
+        looked_at: &mut usize,
+    ) -> Option<crate::lang::bytecode::LambdaInfo> {
+        if depth > 16 {
+            return None;
+        }
+        let mut changed: Vec<(String, Val)> = Vec::new();
+        for (held_name, held) in &lambda.closure_env {
+            if let Some(resolved) = self.held_value_resolved(held, depth, looked_at) {
+                changed.push((held_name.clone(), resolved));
+            }
+        }
+        if changed.is_empty() {
+            return None;
+        }
+        let mut lambda = lambda.clone();
+        lambda.closure_env.extend(changed);
+        Some(lambda)
+    }
+
+    /// `held`, a value that code being handed to another VM holds, with
+    /// the closures in it resolved (`held_closures_resolved`); `None` when
+    /// none of them changes.
+    fn held_value_resolved(&self, held: &Val, depth: usize, looked_at: &mut usize) -> Option<Val> {
+        if *looked_at == 0 {
+            return None;
+        }
+        *looked_at -= 1;
+        match held {
+            Val::Box(boxed) => {
+                let closure = boxed
+                    .as_any()
+                    .downcast_ref::<crate::lang::bytecode::LambdaInfo>()?;
+                let definer = closure
+                    .defining_frame
+                    .and_then(|link| self.live_link_target(link));
+                let mut read: Vec<(String, Val)> = Vec::new();
+                if let Some(target) = definer {
+                    for name in &closure.code().capture_vars {
+                        if !closure.closure_env.contains_key(name)
+                            && !crate::lang::compiler::local_names::is_local_name(name)
+                            && let Some(value) = self.lookup_in_definer_call(target, name)
+                        {
+                            read.push((name.clone(), value));
+                        }
+                    }
+                }
+                let mut resolved = (!read.is_empty()).then(|| {
+                    let mut closure = closure.clone();
+                    closure.closure_env.extend(read);
+                    closure
+                });
+                if let Some(inner) = self.held_closures_resolved(
+                    resolved.as_ref().unwrap_or(closure),
+                    depth + 1,
+                    looked_at,
+                ) {
+                    resolved = Some(inner);
+                }
+                resolved.map(|resolved| Val::Box(Box::new(resolved)))
+            }
+            Val::Vec(items) => {
+                let mut changed = None;
+                for (index, item) in items.iter().enumerate() {
+                    if *looked_at == 0 {
+                        break;
+                    }
+                    if let Some(resolved) = self.held_value_resolved(item, depth, looked_at) {
+                        Arc::make_mut(changed.get_or_insert_with(|| Arc::clone(items)))[index] =
+                            resolved;
+                    }
+                }
+                changed.map(Val::Vec)
+            }
+            Val::Map(entries) => {
+                let mut changed = None;
+                for (key, item) in entries.iter() {
+                    if *looked_at == 0 {
+                        break;
+                    }
+                    if let Some(resolved) = self.held_value_resolved(item, depth, looked_at) {
+                        Arc::make_mut(changed.get_or_insert_with(|| Arc::clone(entries)))
+                            .insert(key.clone(), resolved);
+                    }
+                }
+                changed.map(Val::Map)
+            }
+            _ => None,
+        }
+    }
+
+    /// The name `lambda` has in its namespace, if it is the closure of a
+    /// function declared in a body (`b@f`).
+    fn own_local_name(lambda: &crate::lang::bytecode::LambdaInfo) -> Option<&str> {
+        let (_, own) = lambda.overloads.as_deref()?.rsplit_once('/')?;
+        Some(own)
+    }
+
+    /// Whether `lambda` was made without a function or type declared in a
+    /// body that its code reaches by name: one declared further down. Its
+    /// own name is not one: its calls find the closure they run in.
+    fn lacks_local_capture(lambda: &crate::lang::bytecode::LambdaInfo) -> bool {
+        if lambda.closure_env.len() >= lambda.capture_vars.len() {
+            return false;
+        }
+        let own = Self::own_local_name(lambda);
+        lambda.capture_vars.iter().any(|name| {
+            crate::lang::compiler::local_names::is_local_name(name)
+                && Some(name.as_str()) != own
+                && !lambda.closure_env.contains_key(name)
+        })
     }
 
     /// Get a variable from the VM's namespace registry (similar to lang1's get_var)
@@ -6367,8 +7676,11 @@ impl VirtualMachine {
                         // Create a map from variable references
                         let mut result_map = ValIndexMap::default();
 
+                        // A function or type declared in the flow by the name
+                        // it is written with (`dbl`, not `dbl@f`).
                         for (var_name, var_value) in &flow_context.flow_variable_refs {
-                            result_map.insert(Val::from(var_name.clone()), var_value.clone());
+                            let key = crate::lang::compiler::local_names::written_name(var_name);
+                            result_map.insert(Val::from(key), var_value.clone());
                         }
 
                         tracing::trace!("VM: Serial/Parallel flow |map -> {:?}", result_map);
@@ -6582,6 +7894,8 @@ impl VirtualMachine {
         // Format: {$type: "::hot::type/Result.Ok", $val: ...} or {$type: "::hot::type/Result.Err", $val: ...}
         if let Val::Map(m) = val
             && let Some(type_str) = crate::val::tagged_type_name(m)
+            && matches!(type_str, "::hot::type/Result.Ok" | "::hot::type/Result.Err")
+            && crate::val::is_tagged_wrapper(m)
         {
             // Result.Ok - return the inner value
             if type_str == "::hot::type/Result.Ok" {
@@ -6699,16 +8013,25 @@ impl VirtualMachine {
                 } else {
                     format!("{}/{}", function.namespace, function.name)
                 };
-                Some(format!("an Err passed to {param} of {name}; {DECLARE}"))
+                let shown = crate::lang::compiler::local_names::strip_local_owner(&name);
+                Some(format!("an Err passed to {param} of {shown}; {DECLARE}"))
+            }
+            CallTarget::Lambda(lambda) if lambda.overloads.is_some() => {
+                let name = lambda.overloads.clone().unwrap_or_default();
+                let function = crate::lang::runtime::function_ref::function_ref(name);
+                self.consumed_arg_context(CallTarget::Value(&function), index)
             }
             CallTarget::Lambda(lambda) => {
                 let param = param_name(&lambda.parameters, false);
                 Some(format!("an Err passed to {param} of a lambda; {DECLARE}"))
             }
-            CallTarget::Native(name) => Some(format!(
-                "an Err passed as argument {} of {name}, which needs a value; test a Result with is-err or is-ok",
-                index + 1
-            )),
+            CallTarget::Native(name) => {
+                let shown = crate::lang::compiler::local_names::strip_local_owner(name);
+                Some(format!(
+                    "an Err passed as argument {} of {shown}, which needs a value; test a Result with is-err or is-ok",
+                    index + 1
+                ))
+            }
             CallTarget::Value(value) => {
                 let mut value = value;
                 if let Val::Map(map) = value
@@ -6744,7 +8067,16 @@ impl VirtualMachine {
                     return self.consumed_arg_context(CallTarget::Lambda(lambda), index);
                 }
                 let name = self.resolve_function_name(&name).unwrap_or(name);
-                match self.function_mapping.get(&name).copied() {
+                let function_id = self.function_mapping.get(&name).copied().or_else(|| {
+                    if !crate::lang::compiler::local_names::is_local_name(&name) {
+                        return None;
+                    }
+                    let prefix = format!("{name}/");
+                    self.function_mapping
+                        .iter()
+                        .find_map(|(key, &id)| key.starts_with(&prefix).then_some(id))
+                });
+                match function_id {
                     Some(function_id) => {
                         self.consumed_arg_context(CallTarget::Function(function_id), index)
                     }
@@ -6809,15 +8141,58 @@ impl VirtualMachine {
         self.prepare_call_args(CallTarget::Value(&callee), args)
     }
 
+    /// The arguments of a spread call (`f(a, ...rest)`) to the value
+    /// `function`, prepared for it: `spread` says which of `given` are
+    /// spread. A spread operand must be a Vec; its items and the other
+    /// arguments reach the callee as the arguments of any call do.
+    pub(crate) fn spread_call_args(
+        &mut self,
+        function: &Val,
+        given: Vec<Val>,
+        spread: impl Fn(usize) -> bool,
+    ) -> VmResult<Vec<Val>> {
+        let mut args = Vec::with_capacity(given.len());
+        for (index, arg) in given.into_iter().enumerate() {
+            if !spread(index) {
+                args.push(arg);
+                continue;
+            }
+            // The spread operand is consumed: it must be a Vec.
+            let unwrapped = self.unwrap_result_if_ok(&arg)?;
+            match self.resolve_call_arg(unwrapped)? {
+                Val::Vec(items) => args.extend(items.iter().cloned()),
+                other => {
+                    return Err(VmError::runtime(format!(
+                        "Cannot spread non-vector value: {:?}",
+                        other
+                    )));
+                }
+            }
+        }
+        if !args.iter().any(Self::is_result_shaped) {
+            return args
+                .into_iter()
+                .map(|arg| self.prepare_call_arg(arg))
+                .collect();
+        }
+        self.prepare_call_args(CallTarget::Value(function), args)
+    }
+
     /// Which arguments of a call to `target` pass as they are.
     fn kept_args(&mut self, target: CallTarget<'_>, args: &[Val]) -> Vec<bool> {
         match target {
             CallTarget::Function(function_id) => (0..args.len())
                 .map(|index| self.program.keeps_param(function_id, index))
                 .collect(),
-            CallTarget::Lambda(lambda) => (0..args.len())
-                .map(|index| lambda.keeps_param(index))
-                .collect(),
+            CallTarget::Lambda(lambda) => match &lambda.overloads {
+                Some(name) => {
+                    let function = crate::lang::runtime::function_ref::function_ref(name.clone());
+                    self.kept_args(CallTarget::Value(&function), args)
+                }
+                None => (0..args.len())
+                    .map(|index| lambda.keeps_param(index))
+                    .collect(),
+            },
             CallTarget::Native(name) => vec![Self::is_result_aware_native(name); args.len()],
             CallTarget::Value(value) => {
                 let mut value = value;
@@ -6861,9 +8236,7 @@ impl VirtualMachine {
                         .downcast_ref::<crate::lang::bytecode::LambdaInfo>()
                     && !lambda.is_lazy_param
                 {
-                    return (0..args.len())
-                        .map(|index| lambda.keeps_param(index))
-                        .collect();
+                    return self.kept_args(CallTarget::Lambda(lambda), args);
                 }
                 let name = self.resolve_function_name(&name).unwrap_or(name);
                 match self.find_best_function_overload(&name, args) {
@@ -6872,6 +8245,8 @@ impl VirtualMachine {
                     Some(function_id) => {
                         let function_id = self
                             .overload_for_args(function_id, args)
+                            .ok()
+                            .flatten()
                             .unwrap_or(function_id);
                         self.kept_args(CallTarget::Function(function_id), args)
                     }
@@ -7011,9 +8386,11 @@ impl VirtualMachine {
     /// Includes the Val discriminant of each argument so that overloads dispatched
     /// by type (e.g. `add(Int, Int)` vs `add(Str, Str)`) get distinct cache entries.
     /// For tagged `Val::Map` values, also includes the nominal type name so
-    /// custom types (e.g. `User` vs `Shape`) produce distinct cache keys.
+    /// custom types (e.g. `User` vs `Shape`) produce distinct cache keys,
+    /// and its `ArgShape` (`Wrap({a: 1})` and `Wrap(42)` share a tag, `1.5`
+    /// and `2.0` a type), as `overload_for_args` keys its choice.
     #[inline(always)]
-    fn dispatch_cache_key(name: &str, args: &[Val]) -> u64 {
+    fn dispatch_cache_key(&self, name: &str, args: &[Val]) -> u64 {
         use std::hash::{Hash, Hasher};
         let mut hasher = ahash::AHasher::default();
         name.hash(&mut hasher);
@@ -7024,6 +8401,12 @@ impl VirtualMachine {
                 && let Some(type_name) = crate::val::tagged_type_name(m)
             {
                 type_name.hash(&mut hasher);
+                // A plain Map's shape goes with its type name; a tagged
+                // value's need not.
+                self.dispatch_shape(arg).hash(&mut hasher);
+            }
+            if let Val::Dec(_) = arg {
+                self.dispatch_shape(arg).hash(&mut hasher);
             }
             if let Val::Map(_) | Val::Box(_) = arg {
                 // Overload dispatch tells boxed functions, namespaces and
@@ -7047,11 +8430,21 @@ impl VirtualMachine {
         function_id: FunctionId,
         args: &[Val],
     ) -> VmResult<Val> {
-        let function_id = self
-            .overload_for_args(function_id, args)
+        let chosen = self
+            .overload_for_args(function_id, args)?
             .unwrap_or(function_id);
-        self.dispatch_cache.insert(cache_key, function_id);
-        self.execute_compiled_user_function(function_id, args)
+        self.cache_dispatch(cache_key, function_id, chosen);
+        self.execute_compiled_user_function(chosen, args)
+    }
+
+    /// Remember `chosen` as the overload a call keyed `cache_key` resolves
+    /// to, unless the choice among `resolved`'s overloads tests the argument
+    /// values (a refinement or literal union), which the key doesn't hold:
+    /// `pos-or-int(5)` and `pos-or-int(-5)` share it.
+    fn cache_dispatch(&mut self, cache_key: u64, resolved: FunctionId, chosen: FunctionId) {
+        if self.overload_set(resolved).is_none_or(|set| !set.tested) {
+            self.dispatch_cache.insert(cache_key, chosen);
+        }
     }
 
     /// UNIFIED VARIABLE/FUNCTION LOOKUP - Single canonical method for all resolution
@@ -7078,7 +8471,7 @@ impl VirtualMachine {
         }
 
         // Compute cache key early (cheap hash), but don't check until after lexical scope.
-        let cache_key = Self::dispatch_cache_key(function_name, args);
+        let cache_key = self.dispatch_cache_key(function_name, args);
 
         // A qualified name has no binding to shadow it and resolves the same
         // way each time, so the dispatch cache answers it first: no string
@@ -7115,9 +8508,6 @@ impl VirtualMachine {
                     self.find_best_function_overload(function_name, args)
                         .unwrap_or(function_id)
                 };
-                let function_id = self
-                    .overload_for_args(function_id, args)
-                    .unwrap_or(function_id);
                 return self.execute_user_function_cached(cache_key, function_id, args);
             } else {
                 tracing::trace!(
@@ -7464,6 +8854,10 @@ impl VirtualMachine {
             }
         }
 
+        if let Some(message) = self.arity_mismatch_message(&qualified_name, args.len()) {
+            return Err(VmError::runtime_with_ip(message, self.instruction_pointer));
+        }
+
         // Function not found anywhere - add detailed debugging
         tracing::error!(
             "VM: Function '{}' not found anywhere. Current namespace: '{}', IP: {}",
@@ -7554,9 +8948,11 @@ impl VirtualMachine {
             );
         }
 
+        // A function or type declared in a body by the name it is written
+        // with (`g`, not `g#2@f`).
         Err(VmError::runtime(format!(
             "Variable '{}' not found (unified lookup)",
-            var_name
+            crate::lang::compiler::local_names::written_name(var_name)
         )))
     }
 
@@ -7564,9 +8960,35 @@ impl VirtualMachine {
 
     /// Execute a function call with proper Hot semantics
     fn execute_function_call(&mut self, function_register: u32, args: Vec<Val>) -> VmResult<Val> {
+        // A closure is called where it is: a copy of one copies its code and
+        // what it captured. Its register gives it up for the call, which
+        // runs in registers of its own, and has it back afterwards.
+        let index = self.register_base + function_register as usize;
+        let holds_closure = matches!(
+            self.registers.get(index),
+            Some(Val::Box(boxed))
+                if boxed.as_any().is::<crate::lang::bytecode::LambdaInfo>()
+        );
+        if holds_closure {
+            let closure = std::mem::replace(&mut self.registers[index], Val::Null);
+            let result = self.call_function_val(&closure, args);
+            if let Some(register) = self.registers.get_mut(index) {
+                *register = closure;
+            }
+            return result;
+        }
         // Inspect without stringifying so lambdas and refs are preserved
-        let mut function_val = self.get_register(function_register as RegisterId)?.clone();
+        let function_val = self.get_register(function_register as RegisterId)?.clone();
+        self.call_register_value(function_val, args)
+    }
 
+    /// Call the value a call instruction's function register holds: a
+    /// lambda, a function's name, a FunctionRef, or one of those typed.
+    pub(crate) fn call_register_value(
+        &mut self,
+        mut function_val: Val,
+        args: Vec<Val>,
+    ) -> VmResult<Val> {
         // Unwrap typed Fn maps: `{$type: "::hot::type/Fn", $val: <callable>}`.
         // These appear when a function value is stored in an `Fn`/`Fn?`-typed struct
         // field or constructor slot. The downstream resolver below only knows how to
@@ -7598,10 +9020,15 @@ impl VirtualMachine {
     pub(crate) fn call_function_val_owned(
         &mut self,
         function_val: Val,
-        mut args: Vec<Val>,
+        args: Vec<Val>,
     ) -> VmResult<Val> {
+        self.call_function_val(&function_val, args)
+    }
+
+    /// [`Self::call_function_val_owned`] for a function the caller keeps.
+    fn call_function_val(&mut self, function_val: &Val, mut args: Vec<Val>) -> VmResult<Val> {
         // Determine if this is a dispatch function without stringifying lambdas
-        let is_dispatch_function = match &function_val {
+        let is_dispatch_function = match function_val {
             Val::Str(name) => &**name == "call-lib" || &**name == "call",
             Val::Box(b) => {
                 if let Some(fr) = b
@@ -7640,12 +9067,12 @@ impl VirtualMachine {
         tracing::trace!("VM: Function call - function: {:?}", function_val);
 
         // Directly execute lambdas without converting to names
-        if let Val::Box(b) = &function_val
+        if let Val::Box(b) = function_val
             && b.as_any()
                 .downcast_ref::<crate::lang::bytecode::LambdaInfo>()
                 .is_some()
         {
-            let exec = self.execute_lambda_args(&function_val, args.into());
+            let exec = self.execute_lambda_args(function_val, args.into());
             if !is_dispatch_function {
                 self.decrement_function_call_depth("<lambda>");
             }
@@ -7655,7 +9082,7 @@ impl VirtualMachine {
         // Resolve to a function name for normal dispatch paths.
         // Arc<str> so the common Val::Str case is a refcount bump, not a
         // fresh String allocation on every dispatched call.
-        let function_name: Arc<str> = match &function_val {
+        let function_name: Arc<str> = match function_val {
             Val::Str(name) => Arc::clone(name),
             Val::Box(boxed_val)
                 if let Some(function_ref) = boxed_val
@@ -7669,7 +9096,7 @@ impl VirtualMachine {
                 // Not a function: neither a name nor a dispatch function, so
                 // the depth taken above is given back.
                 self.decrement_function_call_depth("");
-                return Ok(self.not_callable(&function_val));
+                return Ok(self.not_callable(function_val));
             }
         };
         let function_name: &str = &function_name;
@@ -7764,7 +9191,7 @@ impl VirtualMachine {
                     }
                 }
                 Err(_) => {
-                    let cache_key = Self::dispatch_cache_key(function_name, &args);
+                    let cache_key = self.dispatch_cache_key(function_name, &args);
                     if let Some(&cached_fn_id) = self.dispatch_cache.get(&cache_key) {
                         return self.execute_compiled_user_function_given(cached_fn_id, args);
                     }
@@ -7776,7 +9203,7 @@ impl VirtualMachine {
         if function_name.starts_with("::")
             && let Some(&cached_fn_id) = self
                 .dispatch_cache
-                .get(&Self::dispatch_cache_key(function_name, &args))
+                .get(&self.dispatch_cache_key(function_name, &args))
         {
             return self.execute_compiled_user_function_given(cached_fn_id, args);
         }
@@ -7796,12 +9223,12 @@ impl VirtualMachine {
                 self.find_best_function_overload(function_name, &args)
                     .unwrap_or(function_id)
             };
-            let function_id = self
-                .overload_for_args(function_id, &args)
+            let chosen = self
+                .overload_for_args(function_id, &args)?
                 .unwrap_or(function_id);
-            let cache_key = Self::dispatch_cache_key(function_name, &args);
-            self.dispatch_cache.insert(cache_key, function_id);
-            return self.execute_compiled_user_function_given(function_id, args);
+            let cache_key = self.dispatch_cache_key(function_name, &args);
+            self.cache_dispatch(cache_key, function_id, chosen);
+            return self.execute_compiled_user_function_given(chosen, args);
         }
         // Its second: the name with this call's argument count, which is
         // how a function with more than one is registered.
@@ -7810,12 +9237,12 @@ impl VirtualMachine {
                 self.function_mapping
                     .get(&format!("{}/{}", function_name, args.len()))
         {
-            let function_id = self
-                .overload_for_args(function_id, &args)
+            let chosen = self
+                .overload_for_args(function_id, &args)?
                 .unwrap_or(function_id);
-            let cache_key = Self::dispatch_cache_key(function_name, &args);
-            self.dispatch_cache.insert(cache_key, function_id);
-            return self.execute_compiled_user_function_given(function_id, args);
+            let cache_key = self.dispatch_cache_key(function_name, &args);
+            self.cache_dispatch(cache_key, function_id, chosen);
+            return self.execute_compiled_user_function_given(chosen, args);
         }
         self.unified_function_lookup(function_name, &args)
     }
@@ -7832,7 +9259,7 @@ impl VirtualMachine {
             && let Some(function_id) = self.find_best_function_overload(name, &args)
         {
             let function_id = self
-                .overload_for_args(function_id, &args)
+                .overload_for_args(function_id, &args)?
                 .unwrap_or(function_id);
             return self.execute_user_function(function_id, args.into());
         }
@@ -7853,7 +9280,7 @@ impl VirtualMachine {
                 // An arity match ignores the argument types; prefer the
                 // overload that fits them, as a direct call does.
                 let function_id = self
-                    .overload_for_args(function_id, &args)
+                    .overload_for_args(function_id, &args)?
                     .unwrap_or(function_id);
                 return self.execute_compiled_user_function_given(function_id, args);
             }
@@ -7943,18 +9370,18 @@ impl VirtualMachine {
                     _ if has_std => return None,
                     _ => fast_return_once!(math::is_zero(args)),
                 },
-                "is-empty" => match crate::val::as_fields(&args[0]) {
-                    Val::Vec(v) => fast_return!(coll::fast_is_empty_vec(v)),
-                    Val::Str(s) => fast_return!(coll::fast_is_empty_str(s)),
-                    Val::Map(m) => fast_return!(coll::fast_is_empty_map(m)),
-                    Val::Null => fast_return!(Val::Bool(true)),
+                "is-empty" => match crate::val::as_collection(&args[0]) {
+                    Some(Val::Vec(v)) => fast_return!(coll::fast_is_empty_vec(v)),
+                    Some(Val::Str(s)) => fast_return!(coll::fast_is_empty_str(s)),
+                    Some(Val::Map(m)) => fast_return!(coll::fast_is_empty_map(m)),
+                    Some(Val::Null) => fast_return!(Val::Bool(true)),
                     _ if has_std => return None,
                     _ => fast_return_once!(coll::is_empty(args)),
                 },
-                "length" => match crate::val::as_fields(&args[0]) {
-                    Val::Vec(v) => fast_return!(coll::fast_length_vec(v)),
-                    Val::Str(s) => fast_return!(coll::fast_length_str(s)),
-                    Val::Map(m) => fast_return!(coll::fast_length_map(m)),
+                "length" => match crate::val::as_collection(&args[0]) {
+                    Some(Val::Vec(v)) => fast_return!(coll::fast_length_vec(v)),
+                    Some(Val::Str(s)) => fast_return!(coll::fast_length_str(s)),
+                    Some(Val::Map(m)) => fast_return!(coll::fast_length_map(m)),
                     _ if has_std => return None,
                     _ => fast_return_once!(coll::length(args)),
                 },
@@ -8018,11 +9445,11 @@ impl VirtualMachine {
 
                 // Tier 1: collection operations with common type combos
                 match function_name {
-                    "get" => match (crate::val::as_fields(&args[0]), &args[1]) {
-                        (Val::Vec(v), Val::Int(i)) => {
+                    "get" => match (crate::val::as_collection(&args[0]), &args[1]) {
+                        (Some(Val::Vec(v)), Val::Int(i)) => {
                             fast_return!(coll::fast_get_vec_int(v, *i))
                         }
-                        (Val::Map(m), key) => fast_return!(coll::fast_get_map(m, key)),
+                        (Some(Val::Map(m)), key) => fast_return!(coll::fast_get_map(m, key)),
                         _ if has_std => return None,
                         _ => fast_return_once!(coll::get(args)),
                     },
@@ -8294,17 +9721,21 @@ impl VirtualMachine {
     }
 
     /// Public helper to find best user function overload for `call` and for
-    /// callbacks, which dispatch on the argument types as a direct call does.
+    /// callbacks, which dispatch on the argument types as a direct call does:
+    /// `Ok(None)` when no compiled function has the name, and the error of a
+    /// call no overload accepts, as a direct call fails.
     pub fn find_best_user_function_overload(
         &mut self,
         function_name: &str,
         args: &[Val],
-    ) -> Option<u32> {
-        let function_id = self.find_best_function_overload(function_name, args)?;
-        Some(
-            self.overload_for_args(function_id, args)
+    ) -> VmResult<Option<u32>> {
+        let Some(function_id) = self.find_best_function_overload(function_name, args) else {
+            return Ok(None);
+        };
+        Ok(Some(
+            self.overload_for_args(function_id, args)?
                 .unwrap_or(function_id),
-        )
+        ))
     }
 
     /// Public helper to execute a compiled user function by id for `call`,
@@ -8351,7 +9782,7 @@ impl VirtualMachine {
                 function_id
             );
             let function_id = self
-                .overload_for_args(function_id, args)
+                .overload_for_args(function_id, args)?
                 .unwrap_or(function_id);
             return self.execute_user_function(function_id, args.into());
         }
@@ -8431,7 +9862,7 @@ impl VirtualMachine {
                         // An arity match ignores the argument types; prefer the
                         // overload that fits them, as a direct call does.
                         let function_id = self
-                            .overload_for_args(function_id, args)
+                            .overload_for_args(function_id, args)?
                             .unwrap_or(function_id);
                         return self.execute_compiled_user_function(function_id, args);
                     }
@@ -8529,13 +9960,27 @@ impl VirtualMachine {
             }
         }
 
-        // 1. Try exact signature match with type information (most specific)
-        let arg_types: Vec<String> = args.iter().map(|arg| self.get_val_type_name(arg)).collect();
-        let type_signature = format!("{}/{}:{}", function_name, arity, arg_types.join(","));
+        // 1. Try exact signature match with type information (most specific):
+        // `name/arity:T1,T2`, built in one buffer whose `name/arity` prefix
+        // is the arity key below.
+        let mut digits = [0u8; 20];
+        let arity_digits = int_digits(arity as i64, &mut digits);
+        let mut type_signature =
+            String::with_capacity(function_name.len() + arity_digits.len() + 2 + args.len() * 8);
+        type_signature.push_str(function_name);
+        type_signature.push('/');
+        type_signature.push_str(arity_digits);
+        let arity_key_len = type_signature.len();
+        type_signature.push(':');
+        for (i, arg) in args.iter().enumerate() {
+            if i > 0 {
+                type_signature.push(',');
+            }
+            type_signature.push_str(Self::val_type_name(arg));
+        }
         tracing::trace!(
-            "VM: Looking for exact type match with signature '{}', arg_types: {:?}",
-            type_signature,
-            arg_types
+            "VM: Looking for exact type match with signature '{}'",
+            type_signature
         );
         if let Some(&function_id) = self.function_mapping.get(&type_signature) {
             tracing::trace!(
@@ -8559,8 +10004,8 @@ impl VirtualMachine {
         }
 
         // 2. Try arity-only match (fallback for functions without specific type constraints)
-        let arity_key = format!("{}/{}", function_name, arity);
-        if let Some(&function_id) = self.function_mapping.get(&arity_key) {
+        let arity_key = &type_signature[..arity_key_len];
+        if let Some(&function_id) = self.function_mapping.get(arity_key) {
             tracing::trace!(
                 "VM: Found arity match for '{}' with key '{}'",
                 function_name,
@@ -8627,28 +10072,32 @@ impl VirtualMachine {
 
     /// Get the type name of a Val for function overload resolution
     fn get_val_type_name(&self, val: &Val) -> String {
+        Self::val_type_name(val).to_string()
+    }
+
+    /// [`Self::get_val_type_name`], read where it is.
+    fn val_type_name(val: &Val) -> &str {
         match val {
-            Val::Str(_) => "Str".to_string(),
-            Val::Int(_) => "Int".to_string(),
-            Val::Dec(_) => "Dec".to_string(),
-            Val::Bool(_) => "Bool".to_string(),
-            Val::Vec(_) => "Vec".to_string(),
+            Val::Str(_) => "Str",
+            Val::Int(_) => "Int",
+            Val::Dec(_) => "Dec",
+            Val::Bool(_) => "Bool",
+            Val::Vec(_) => "Vec",
             Val::Map(map) => {
-                if let Some(type_name) = crate::val::tagged_type_name(map) {
+                if let Some(type_name) = crate::val::hot_tag(map) {
                     // Extract just the type name from "::namespace/TypeName"
-                    if let Some(slash_pos) = type_name.rfind('/') {
-                        type_name[slash_pos + 1..].to_string()
-                    } else {
-                        type_name.to_owned()
+                    match type_name.rfind('/') {
+                        Some(slash_pos) => &type_name[slash_pos + 1..],
+                        None => type_name,
                     }
                 } else {
-                    "Map".to_string()
+                    "Map"
                 }
             }
-            Val::Bytes(_) => "Bytes".to_string(),
-            Val::Byte(_) => "Byte".to_string(),
-            Val::Null => "Null".to_string(),
-            Val::Box(_) => "Any".to_string(), // Boxed values are treated as Any for now
+            Val::Bytes(_) => "Bytes",
+            Val::Byte(_) => "Byte",
+            Val::Null => "Null",
+            Val::Box(_) => "Any", // Boxed values are treated as Any for now
         }
     }
 
@@ -8665,7 +10114,7 @@ impl VirtualMachine {
             Val::Byte(_) => "::hot::type/Byte".to_string(),
             Val::Bytes(_) => "::hot::type/Bytes".to_string(),
             Val::Map(map) => {
-                if let Some(type_str) = crate::val::tagged_type_name(map) {
+                if let Some(type_str) = crate::val::hot_tag(map) {
                     type_str.to_owned()
                 } else {
                     // Plain map
@@ -8804,21 +10253,37 @@ impl VirtualMachine {
         if let Some(cached) = self.overload_set_cache.get(&function_id) {
             return cached.clone();
         }
-        if self.sorted_key_indices.is_none() {
-            let mapping = &self.function_mapping;
-            let mut order: Vec<usize> = (0..mapping.len()).collect();
-            order.sort_unstable_by(|&a, &b| {
-                let key = |i| mapping.get_index(i).map(|(key, _)| key.as_str());
-                key(a).cmp(&key(b))
-            });
-            self.sorted_key_indices = Some(Arc::new(order));
-        }
+        self.sorted_key_indices();
         let set = self.build_overload_set(function_id).map(std::rc::Rc::new);
         self.overload_set_cache.insert(function_id, set.clone());
         set
     }
 
-    fn build_overload_set(&self, function_id: FunctionId) -> Option<OverloadSet> {
+    /// The indices of `function_mapping`'s keys in sorted order, where the
+    /// keys sharing a prefix are contiguous.
+    fn sorted_key_indices(&mut self) -> Arc<Vec<usize>> {
+        if let Some(order) = &self.sorted_key_indices {
+            return Arc::clone(order);
+        }
+        let mapping = &self.function_mapping;
+        let mut order: Vec<usize> = (0..mapping.len()).collect();
+        order.sort_unstable_by(|&a, &b| {
+            let key = |i| mapping.get_index(i).map(|(key, _)| key.as_str());
+            key(a).cmp(&key(b))
+        });
+        let order = Arc::new(order);
+        self.sorted_key_indices = Some(Arc::clone(&order));
+        order
+    }
+
+    fn build_overload_set(&mut self, function_id: FunctionId) -> Option<OverloadSet> {
+        // A function declared in a body, or in a block at the top of a
+        // namespace, is registered under a name of its own (`::ns/h@f`,
+        // `::ns/h@1`). A block function's signatures also have keys of the
+        // name it is written with, where it shadows a top-level function of
+        // that name: it never shares a set with them, and they never
+        // dispatch to it.
+        let local = self.program.local_functions.contains(&function_id);
         let info = self.program.functions.get(function_id as usize)?;
         let variadic = info.is_variadic;
         let arity = info.arity as usize;
@@ -8854,7 +10319,7 @@ impl VirtualMachine {
         }
         // An untyped overload has no typed key; it owns the arity-only key.
         let untyped = arity_key_owner.filter(|id| !typed.contains_key(id));
-        let mut candidates: Vec<OverloadCandidate> = typed
+        let declared: Vec<(FunctionId, Vec<String>)> = typed
             .iter()
             .map(|(&id, types)| {
                 let params = split_top_level(types, ',')
@@ -8864,58 +10329,181 @@ impl VirtualMachine {
                 (id, params)
             })
             .chain(untyped.map(|id| (id, vec!["Any".to_string(); arity])))
-            .filter_map(|(id, param_types): (FunctionId, Vec<String>)| {
-                let overload = self.program.functions.get(id as usize)?;
-                (overload.is_variadic == variadic && param_types.len() == arity).then(|| {
-                    OverloadCandidate {
-                        function_id: id,
-                        param_types: param_types
-                            .iter()
-                            .map(|declared| self.dispatch_param_type(&overload.namespace, declared))
-                            .collect(),
-                        lazy_params: overload.lazy_params.clone(),
-                    }
-                })
-            })
             .collect();
+        let mut candidates = Vec::new();
+        for (id, param_types) in declared {
+            if self.program.local_functions.contains(&id) != local {
+                continue;
+            }
+            let Some(overload) = self.program.functions.get(id as usize) else {
+                continue;
+            };
+            if overload.is_variadic != variadic || param_types.len() != arity {
+                continue;
+            }
+            let namespace = overload.namespace.clone();
+            let lazy_params = overload.lazy_params.clone();
+            let mut resolved = Vec::with_capacity(param_types.len());
+            let mut tested = Vec::with_capacity(param_types.len());
+            for declared in &param_types {
+                let (param, members) = self.dispatch_param_type(&namespace, declared);
+                resolved.push(param);
+                tested.push(members);
+            }
+            candidates.push(OverloadCandidate {
+                function_id: id,
+                param_types: resolved,
+                tested,
+                lazy_params,
+            });
+        }
         candidates.sort_by_key(|c| c.function_id);
         candidates.dedup_by_key(|c| c.function_id);
         let belongs = candidates.iter().any(|c| c.function_id == function_id);
+        let tested = candidates
+            .iter()
+            .any(|c| c.tested.iter().any(|members| !members.is_empty()));
         (candidates.len() > 1 && belongs).then_some(OverloadSet {
             prefix,
             arity,
             variadic,
             candidates,
+            tested,
         })
     }
 
     /// A declared parameter type with each member of a union or nullable type
     /// resolved in the overload's `namespace`, for `overload_param_rank`, through
     /// any namespaces that re-export it: a value is tagged with the type's own
-    /// path. Generic arguments play no part in dispatch and are dropped.
-    fn dispatch_param_type(&self, namespace: &str, declared: &str) -> String {
-        // The cap only bounds imports that form a cycle.
-        const MAX_REEXPORTS: usize = 16;
+    /// path. Generic arguments play no part in dispatch and are dropped. A
+    /// union of declared types is replaced by its members (unions are
+    /// structural), and an alias by its target. Also returns the members
+    /// tested against the argument: refinements, literal unions and aliases
+    /// composed of them.
+    fn dispatch_param_type(&mut self, namespace: &str, declared: &str) -> (String, Vec<String>) {
         let (body, nullable) = match declared.strip_suffix('?') {
             Some(body) => (body, "?"),
             None => (declared, ""),
         };
-        let members: Vec<String> = split_top_level(body, '|')
-            .into_iter()
-            .map(|member| {
-                let written = member.split('<').next().unwrap_or(member).trim();
-                let mut path = self.param_type_path(namespace, written);
-                for _ in 0..MAX_REEXPORTS {
-                    let next = self.param_type_path(namespace, &path);
-                    if next == path {
-                        break;
-                    }
-                    path = next;
+        let mut members = Vec::new();
+        let mut tested = Vec::new();
+        let mut nullable = nullable.to_string();
+        for member in split_top_level(body, '|') {
+            let written = member.split('<').next().unwrap_or(member).trim();
+            let path = self.resolved_param_type_path(namespace, written);
+            self.expand_dispatch_member(path, &mut members, &mut tested, &mut nullable, 0);
+        }
+        (format!("{}{nullable}", members.join(" | ")), tested)
+    }
+
+    /// `param_type_path` followed through the namespaces that re-export it,
+    /// to the type's own path, which its values are tagged with.
+    fn resolved_param_type_path(&self, namespace: &str, written: &str) -> String {
+        // The cap only bounds imports that form a cycle.
+        const MAX_REEXPORTS: usize = 16;
+        let mut path = self.param_type_path(namespace, written);
+        for _ in 0..MAX_REEXPORTS {
+            let next = self.param_type_path(namespace, &path);
+            if next == path {
+                break;
+            }
+            path = next;
+        }
+        path
+    }
+
+    /// Add a qualified member of a declared parameter type to `members`,
+    /// replacing a union of declared types by its members and an alias by
+    /// its target; a member with a constraint of its own stays, in `tested`.
+    fn expand_dispatch_member(
+        &mut self,
+        path: String,
+        members: &mut Vec<String>,
+        tested: &mut Vec<String>,
+        nullable: &mut String,
+        depth: usize,
+    ) {
+        use crate::lang::bytecode::TypeKind;
+        // Only a type defined in terms of itself nests this deep.
+        const MAX_DEPTH: usize = 16;
+        let meta = self.program.type_meta.get(&path);
+        let refined = meta.is_some_and(|meta| meta.refined);
+        let kind = meta.map(|meta| meta.kind.clone());
+        // A union of types (`Pos | Str`), an optional alias (`Pos?`,
+        // `Draft?`) or an alias of a declared type (`AliasU type U`) with no
+        // `where` of its own tests only its tested members: each member
+        // ranks as it would on its own, and `"hi"` takes `Str` over
+        // `Pos | Str`. A literal union is tested as a whole.
+        let expands = !refined
+            && match &kind {
+                Some(TypeKind::Union { members: parts }) => !parts.iter().any(|part| {
+                    split_top_level(part, '|')
+                        .into_iter()
+                        .any(|part| is_literal_type_member(part.trim().trim_end_matches('?')))
+                }),
+                Some(TypeKind::Alias { target }) => {
+                    target.ends_with('?') || self.program.type_meta.contains_key(target.as_str())
                 }
-                path
-            })
-            .collect();
-        format!("{}{nullable}", members.join(" | "))
+                _ => false,
+            };
+        if depth < MAX_DEPTH && !expands && self.is_tested_type(&path) {
+            tested.push(path.clone());
+            members.push(path);
+            return;
+        }
+        match kind {
+            Some(TypeKind::Union { members: parts }) if depth < MAX_DEPTH => {
+                for part in parts {
+                    for part in split_top_level(&part, '|') {
+                        let part = part.trim();
+                        let part = match part.strip_suffix('?') {
+                            Some(inner) => {
+                                *nullable = "?".to_string();
+                                inner
+                            }
+                            None => part,
+                        };
+                        let part = part.split('<').next().unwrap_or(part).trim();
+                        let part = if is_builtin_dispatch_type(part) || part == "Any" {
+                            format!("::hot::type/{part}")
+                        } else {
+                            part.to_string()
+                        };
+                        self.expand_dispatch_member(part, members, tested, nullable, depth + 1);
+                    }
+                }
+            }
+            Some(TypeKind::Alias { target }) if depth < MAX_DEPTH => {
+                // An optional alias (`OptDraft type Draft?`) names its target
+                // with the `?`.
+                let (inner, optional) = match target.strip_suffix('?') {
+                    Some(inner) => (inner.to_string(), true),
+                    None => (target, false),
+                };
+                // A built-in target is written bare (`Int?`, `Vec<Int>?`,
+                // `Any?`); a declared one is qualified (`::hot::store/Map?`).
+                let base = inner.split('<').next().unwrap_or(&inner).trim();
+                let inner = if optional
+                    && !base.starts_with("::")
+                    && (is_builtin_dispatch_type(base) || base == "Any")
+                {
+                    format!("::hot::type/{base}")
+                } else {
+                    inner
+                };
+                if self.program.type_meta.contains_key(inner.as_str())
+                    || (optional && inner.starts_with("::hot::type/"))
+                {
+                    if optional {
+                        *nullable = "?".to_string();
+                    }
+                    self.expand_dispatch_member(inner, members, tested, nullable, depth + 1);
+                } else {
+                    members.push(path);
+                }
+            }
+            _ => members.push(path),
+        }
     }
 
     /// The type name overload dispatch matches declared parameter types
@@ -8925,7 +10513,7 @@ impl VirtualMachine {
     /// so that `Fn` parameters can be selected. An Ok is matched
     /// by its value, which any parameter but a `Result` one receives; an Err
     /// matches `Result`, and isn't a Map.
-    fn dispatch_type_name(val: &Val) -> (std::borrow::Cow<'_, str>, bool) {
+    fn dispatch_type_name(val: &Val) -> std::borrow::Cow<'_, str> {
         let name = match val {
             Val::Str(_) => "Str",
             Val::Int(_) => "Int",
@@ -8935,22 +10523,17 @@ impl VirtualMachine {
             Val::Bytes(_) => "Bytes",
             Val::Byte(_) => "Byte",
             Val::Null => "Null",
-            Val::Map(map) => match crate::val::tagged_type_name(map) {
+            Val::Map(map) => match crate::val::hot_tag(map) {
                 Some("::hot::type/Result.Ok") => {
-                    return match map.get(&Val::from("$val")) {
+                    return match map.get(static_key!("$val")) {
                         Some(value) => Self::dispatch_type_name(value),
-                        None => (std::borrow::Cow::Borrowed("Null"), false),
+                        None => std::borrow::Cow::Borrowed("Null"),
                     };
                 }
-                Some(type_name) => {
-                    // A typed record or variant is structurally a Map; an Err
-                    // is not.
-                    return (
-                        std::borrow::Cow::Borrowed(type_name),
-                        type_name != "::hot::type/Result.Err",
-                    );
-                }
-                None => return (std::borrow::Cow::Borrowed("Map"), true),
+                // A var-imported function or type is a function value.
+                Some("::hot::type/FunctionAlias") => "Fn",
+                Some(type_name) => return std::borrow::Cow::Borrowed(type_name),
+                None => "Map",
             },
             Val::Box(boxed) => {
                 let any = boxed.as_any();
@@ -8967,7 +10550,63 @@ impl VirtualMachine {
                 }
             }
         };
-        (std::borrow::Cow::Borrowed(name), false)
+        std::borrow::Cow::Borrowed(name)
+    }
+
+    /// Whether a `Map` parameter takes `val` in overload dispatch, by the one
+    /// `Map` rule (see `is_structural_map`). An Ok is read by its value.
+    fn dispatch_is_map(&self, val: &Val) -> bool {
+        match val {
+            Val::Map(map) if crate::val::is_result_wrapper(map, "::hot::type/Result.Ok") => map
+                .get(static_key!("$val"))
+                .is_some_and(|value| self.dispatch_is_map(value)),
+            _ => self.is_structural_map(val),
+        }
+    }
+
+    /// What overload dispatch reads of `val` besides its type name.
+    #[inline]
+    fn dispatch_shape(&self, val: &Val) -> ArgShape {
+        // The common arguments need no lookups: a plain Map is a Map, and
+        // no other untagged value but a Dec has a shape.
+        match val {
+            Val::Map(map) if crate::val::hot_tag(map).is_none() => {
+                return ArgShape {
+                    map: true,
+                    ..ArgShape::default()
+                };
+            }
+            Val::Map(_) | Val::Dec(_) => {}
+            _ => return ArgShape::default(),
+        }
+        // An Ok is read by its value, and a type over a built-in one by the
+        // value it holds, as a built-in parameter receives it.
+        let mut held = val;
+        let mut tagged = false;
+        for _ in 0..32 {
+            let next = match held {
+                Val::Map(map) if crate::val::is_result_wrapper(map, "::hot::type/Result.Ok") => {
+                    match map.get(static_key!("$val")) {
+                        Some(value) => value,
+                        None => break,
+                    }
+                }
+                Val::Map(_) => match self.newtype_inner(held) {
+                    Some(inner) => {
+                        tagged = true;
+                        inner
+                    }
+                    None => break,
+                },
+                _ => break,
+            };
+            held = next;
+        }
+        ArgShape {
+            map: matches!(val, Val::Map(_)) && self.dispatch_is_map(val),
+            fractional: matches!(held, Val::Dec(d) if d.floor() != *d),
+            holds_null: tagged && matches!(held, Val::Null),
+        }
     }
 
     /// Runtime overload dispatch for a call resolved without the argument
@@ -8982,42 +10621,112 @@ impl VirtualMachine {
     /// nothing to do with. The resolved overload is kept on ties and when
     /// nothing else accepts the arguments. Implicit coercion then applies to
     /// whichever overload is called. Returns the overload to call instead, if
-    /// any.
+    /// any. When no overload accepts the arguments and the resolved one
+    /// declares a type an argument isn't (a record, an enum, a variant), the
+    /// call fails: that overload's parameter is not checked on entry.
     pub(crate) fn overload_for_args(
         &mut self,
         function_id: FunctionId,
         args: &[Val],
-    ) -> Option<FunctionId> {
-        let set = self.overload_set(function_id)?;
+    ) -> VmResult<Option<FunctionId>> {
+        let Some(set) = self.overload_set(function_id) else {
+            return Ok(None);
+        };
         let fits = if set.variadic {
             args.len() + 1 >= set.arity
         } else {
             args.len() == set.arity
         };
         if !fits {
-            return None;
+            return Ok(None);
         }
-        let (names, maps): (Vec<std::borrow::Cow<'_, str>>, Vec<bool>) =
-            args.iter().map(Self::dispatch_type_name).unzip();
+        if set.tested {
+            let names: Vec<std::borrow::Cow<'_, str>> =
+                args.iter().map(Self::dispatch_type_name).collect();
+            let shapes: Vec<ArgShape> = args.iter().map(|arg| self.dispatch_shape(arg)).collect();
+            // Which arguments satisfy the tested members: the choice depends
+            // on the values, so it isn't cached.
+            let mut tests: AHashMap<(usize, String), bool> = AHashMap::new();
+            let rest = set.arity.saturating_sub(1);
+            for candidate in &set.candidates {
+                for (i, arg) in args.iter().enumerate() {
+                    let param = if set.variadic { i.min(rest) } else { i };
+                    if candidate.lazy_params.get(param).copied().unwrap_or(false) {
+                        continue;
+                    }
+                    for member in candidate.tested.get(param).into_iter().flatten() {
+                        if tests.contains_key(&(i, member.clone())) {
+                            continue;
+                        }
+                        let satisfied = self.passes_constrained_type(arg, member).unwrap_or(false);
+                        tests.insert((i, member.clone()), satisfied);
+                    }
+                }
+            }
+            let chosen = self.choose_overload(&set, function_id, &names, &shapes, &tests);
+            return self.chosen_overload(&set, function_id, args, chosen);
+        }
+        // The choice depends only on each argument's type name and shape, so
+        // a call seen before is answered without materializing them.
         let cache_key = {
             use std::hash::{Hash, Hasher};
             let mut hasher = ahash::AHasher::default();
             function_id.hash(&mut hasher);
-            for (name, is_map) in names.iter().zip(&maps) {
-                name.hash(&mut hasher);
-                is_map.hash(&mut hasher);
+            for arg in args {
+                Self::dispatch_type_name(arg).hash(&mut hasher);
+                self.dispatch_shape(arg).hash(&mut hasher);
             }
             hasher.finish()
         };
         let chosen = match self.overload_choice_cache.get(&cache_key) {
             Some(&chosen) => chosen,
             None => {
-                let chosen = self.choose_overload(&set, function_id, &names, &maps);
+                let names: Vec<std::borrow::Cow<'_, str>> =
+                    args.iter().map(Self::dispatch_type_name).collect();
+                let shapes: Vec<ArgShape> =
+                    args.iter().map(|arg| self.dispatch_shape(arg)).collect();
+                let chosen =
+                    self.choose_overload(&set, function_id, &names, &shapes, &AHashMap::new());
                 self.overload_choice_cache.insert(cache_key, chosen);
                 chosen
             }
         };
-        (chosen != function_id).then_some(chosen)
+        self.chosen_overload(&set, function_id, args, chosen)
+    }
+
+    /// The overload to call instead of `function_id`, or the error of a call
+    /// no overload accepts (`chosen` is `None`).
+    fn chosen_overload(
+        &self,
+        set: &OverloadSet,
+        function_id: FunctionId,
+        args: &[Val],
+        chosen: Option<FunctionId>,
+    ) -> VmResult<Option<FunctionId>> {
+        match chosen {
+            Some(chosen) => Ok((chosen != function_id).then_some(chosen)),
+            None => {
+                let name = self
+                    .program
+                    .functions
+                    .get(function_id as usize)
+                    .map_or("?", |info| info.name.as_str());
+                let names: Vec<std::borrow::Cow<'_, str>> =
+                    args.iter().map(Self::dispatch_type_name).collect();
+                let given: Vec<std::borrow::Cow<'_, str>> = names
+                    .iter()
+                    .map(|name| {
+                        crate::lang::compiler::local_names::strip_local_owner(short_type_name(name))
+                    })
+                    .collect();
+                Err(VmError::runtime(format!(
+                    "No overload of `{}` with {} parameter(s) accepts ({})",
+                    crate::lang::compiler::local_names::strip_local_owner(short_type_name(name)),
+                    set.arity,
+                    given.join(", ")
+                )))
+            }
+        }
     }
 
     fn choose_overload(
@@ -9025,13 +10734,14 @@ impl VirtualMachine {
         set: &OverloadSet,
         function_id: FunctionId,
         names: &[std::borrow::Cow<'_, str>],
-        maps: &[bool],
-    ) -> FunctionId {
+        shapes: &[ArgShape],
+        tests: &AHashMap<(usize, String), bool>,
+    ) -> Option<FunctionId> {
         // The call site evaluated its arguments for the resolved overload's
         // lazy parameters, so only a sibling that defers the same ones can
         // take them.
         let Some(resolved) = set.candidates.iter().find(|c| c.function_id == function_id) else {
-            return function_id;
+            return Some(function_id);
         };
         let arrow_to = |name: &str, declared: &str| {
             is_tagged_dispatch_name(name)
@@ -9039,11 +10749,23 @@ impl VirtualMachine {
                     .find_coercion_target(name, short_type_name(name), declared)
                     .is_some()
         };
+        let rank = |i: usize, declared: &str, actual: &str, shape: ArgShape| {
+            let tested = |member: &str| tests.get(&(i, member.to_string())).copied();
+            overload_param_rank(
+                declared,
+                actual,
+                shape,
+                &RankTypes {
+                    program: &self.program,
+                    tested: &tested,
+                },
+            )
+        };
         let fits: Vec<OverloadFit> = set
             .candidates
             .iter()
             .filter(|c| c.lazy_params == resolved.lazy_params)
-            .filter_map(|c| c.fit(names, maps, set.variadic, arrow_to))
+            .filter_map(|c| c.fit(names, shapes, set.variadic, arrow_to, rank))
             .collect();
         let fit_of = |id: FunctionId| fits.iter().find(|fit| fit.function_id == id);
         let mut best = fit_of(function_id);
@@ -9054,8 +10776,9 @@ impl VirtualMachine {
                 best = Some(fit);
             }
         }
-        // The overload whose key spells the argument types settles a tie, but a
-        // short name in that key may be a different type from the argument's.
+        // The overload whose key spells the argument types settles a tie,
+        // when each of its parameters declares its argument's own type: a
+        // short name in that key may be a different type of the same name.
         let short_names: Vec<&str> = names.iter().map(|name| short_type_name(name)).collect();
         let exact_key = format!("{}:{}", set.prefix, short_names.join(","));
         if let Some(fit) = self
@@ -9063,11 +10786,76 @@ impl VirtualMachine {
             .get(&exact_key)
             .and_then(|&id| fit_of(id))
             && best.is_none_or(|best| fit.rank <= best.rank)
+            && set
+                .candidates
+                .iter()
+                .find(|c| c.function_id == fit.function_id)
+                .is_some_and(|c| {
+                    names.iter().enumerate().all(|(i, name)| {
+                        let param = if set.variadic {
+                            i.min(c.param_types.len().saturating_sub(1))
+                        } else {
+                            i
+                        };
+                        c.param_types
+                            .get(param)
+                            .is_some_and(|declared| declared_type_matches(declared, name))
+                    })
+                })
         {
             best = Some(fit);
         }
         let Some(best) = best else {
-            return function_id;
+            // No overload takes the arguments. An overload checks on entry a
+            // parameter of built-in types (`Int`, `Str | Vec`, `Int?`), but
+            // not one that names a declared type (`Adult`, `A | Int`), `Fn`
+            // or a declared type that shares a built-in name
+            // (`::hot::store/Map`): the call goes to the resolved overload,
+            // or else the first, whose entry check refuses the arguments, and
+            // halts when none would.
+            let checks_entry = |candidate: &OverloadCandidate| {
+                !candidate
+                    .param_types
+                    .iter()
+                    .enumerate()
+                    .any(|(param, declared)| {
+                        let args: Vec<usize> =
+                            if set.variadic && param + 1 == candidate.param_types.len() {
+                                (param..names.len()).collect()
+                            } else {
+                                vec![param]
+                            };
+                        args.into_iter().any(|i| {
+                            names.get(i).is_some_and(|name| {
+                                !candidate.lazy_params.get(param).copied().unwrap_or(false)
+                                    && rank(
+                                        i,
+                                        declared,
+                                        name,
+                                        shapes.get(i).copied().unwrap_or_default(),
+                                    )
+                                    .is_none()
+                                    && !arrow_to(name, declared)
+                                    && split_top_level(declared.trim_end_matches('?'), '|')
+                                        .into_iter()
+                                        .any(|member| {
+                                            let path =
+                                                member.split('<').next().unwrap_or(member).trim();
+                                            !is_entry_checked_builtin(path)
+                                        })
+                            })
+                        })
+                    })
+            };
+            if checks_entry(resolved) {
+                return Some(function_id);
+            }
+            return set
+                .candidates
+                .iter()
+                .filter(|c| c.lazy_params == resolved.lazy_params)
+                .find(|c| checks_entry(c))
+                .map(|c| c.function_id);
         };
         // Reached by arrows alone, the arguments have no reason to prefer one
         // overload over another that is as good, so neither is picked.
@@ -9075,7 +10863,7 @@ impl VirtualMachine {
             && best.function_id != function_id
             && fits.iter().filter(|fit| fit.rank == best.rank).count() > 1
         {
-            return function_id;
+            return Some(function_id);
         }
         if best.unknown {
             // A declared arrow says more than a type that may be an alias.
@@ -9089,11 +10877,11 @@ impl VirtualMachine {
                     }
                 });
                 if count == 1 {
-                    return lowest.function_id;
+                    return Some(lowest.function_id);
                 }
             }
         }
-        best.function_id
+        Some(best.function_id)
     }
 
     /// Compiled code makes self calls natively, skipping the runtime overload
@@ -9313,12 +11101,67 @@ impl VirtualMachine {
         let arg = match arg {
             Val::Map(map) => match crate::val::tagged_type_name(map) {
                 Some(tag) if tag == param_type.as_str() => return Ok(None),
-                Some("::hot::type/Result.Ok") => map.get(&Val::from("$val")).unwrap_or(&Val::Null),
+                Some("::hot::type/Result.Ok") if crate::val::is_tagged_wrapper(map) => {
+                    map.get(&Val::from("$val")).unwrap_or(&Val::Null)
+                }
                 _ => arg,
             },
             _ => arg,
         };
         self.run_implicit_arrow(arg, param_type)
+    }
+
+    /// Whether a self call's argument needs `prepare_self_call_arg` beyond an
+    /// arrow: usually not, as only a Result or a value read from meta does.
+    pub(crate) fn self_call_arg_needs_preparing(&self, arg: &Val) -> bool {
+        self.meta_calls_read.load(Ordering::Relaxed) || Self::is_result_shaped(arg)
+    }
+
+    /// One argument of a self call in compiled code, prepared as an
+    /// interpreted call prepares it: `prepare_call_args` (Ok unwraps, Err
+    /// halts with the parameter named, unless the parameter keeps its
+    /// argument), then the implicit arrow `arrows` says can reach the
+    /// parameter. `None` when the argument passes unchanged.
+    pub(crate) fn prepare_self_call_arg(
+        &mut self,
+        function_id: FunctionId,
+        index: usize,
+        arg: &Val,
+        arrows: ParamArrows,
+    ) -> VmResult<Option<Val>> {
+        let meta = self.meta_calls_read.load(Ordering::Relaxed);
+        let prepared = if !self.self_call_arg_needs_preparing(arg) {
+            None
+        } else if self.program.keeps_param(function_id, index) {
+            meta.then(|| self.resolve_call_arg(arg.clone()))
+                .transpose()?
+        } else if arg.is_err() {
+            return Err(self.consume_err_for_function(function_id, index, arg));
+        } else {
+            Some(self.prepare_call_arg(arg.clone())?)
+        };
+        let arrow_input = prepared.as_ref().unwrap_or(arg);
+        let coerced = self.self_call_arg_arrow(function_id, index, arrow_input, arrows)?;
+        Ok(coerced.or(prepared))
+    }
+
+    /// The implicit arrow `arrows` says can reach parameter `index` of
+    /// `function_id`, applied to an argument of a self call in compiled code
+    /// that is prepared already. A call runs the arrows only once every
+    /// argument is prepared, so a later argument's Err halts first. `None`
+    /// when the argument passes unchanged.
+    pub(crate) fn self_call_arg_arrow(
+        &mut self,
+        function_id: FunctionId,
+        index: usize,
+        arg: &Val,
+        arrows: ParamArrows,
+    ) -> VmResult<Option<Val>> {
+        match arrows {
+            ParamArrows::None => Ok(None),
+            ParamArrows::FromTagged if !matches!(arg, Val::Map(_)) => Ok(None),
+            _ => self.coerce_self_tail_arg(function_id, index, arg),
+        }
     }
 
     /// `arg` converted by the implicit arrow to `param_type`, if there is one.
@@ -9421,7 +11264,7 @@ impl VirtualMachine {
             // An arity-only match ignores the argument types; prefer the
             // same-arity overload that fits them (no coercion here).
             let function_id = self
-                .overload_for_args(function_id, args)
+                .overload_for_args(function_id, args)?
                 .unwrap_or(function_id);
             return self.execute_user_function(function_id, args.into());
         } else {
@@ -9533,6 +11376,30 @@ impl VirtualMachine {
             })
     }
 
+    /// The error of a call that passes a type's constructor more arguments
+    /// than it takes. Other functions are lenient about their argument
+    /// counts here; a constructor would silently drop the extra ones.
+    fn constructor_arity_error(&self, function_id: u32, arg_count: usize) -> Option<String> {
+        let function = self.program.functions.get(function_id as usize)?;
+        if function.is_variadic || arg_count <= function.arity as usize {
+            return None;
+        }
+        let type_name = function.name.trim_end_matches("__compiled");
+        if !self.program.type_meta.contains_key(type_name) {
+            return None;
+        }
+        Some(
+            self.arity_mismatch_message(&function.name, arg_count)
+                .unwrap_or_else(|| {
+                    format!(
+                        "Function '{}' expects {} arguments, got {arg_count}",
+                        crate::lang::compiler::local_names::strip_local_owner(&function.name),
+                        function.arity
+                    )
+                }),
+        )
+    }
+
     /// What to say of a call that passes `arity` arguments to
     /// `qualified_name` when functions of that name exist and none takes
     /// that many. `None` when no function has the name.
@@ -9553,9 +11420,20 @@ impl VirtualMachine {
             .collect();
         counts.sort();
         counts.dedup();
+        // A function declared in a body goes by the name it is written
+        // with, preserving any `.Variant` or namespace prefix on constructors.
+        let shown = if crate::lang::compiler::local_names::is_local_name(qualified_name)
+            && !qualified_name.contains('.')
+        {
+            std::borrow::Cow::Borrowed(crate::lang::compiler::local_names::written_name(
+                qualified_name,
+            ))
+        } else {
+            crate::lang::compiler::local_names::strip_local_owner(qualified_name)
+        };
         (!counts.is_empty()).then(|| {
             format!(
-                "Function '{qualified_name}' expects {} arguments, got {arity}",
+                "Function '{shown}' expects {} arguments, got {arity}",
                 counts.join(" or ")
             )
         })
@@ -9842,13 +11720,68 @@ impl VirtualMachine {
         let _native_scope = self.guard_native(function_name, &args)?;
         // A `where` predicate may only call pure natives.
         self.check_constraint_native(function_name)?;
-        match writer(args) {
-            // An update keeps a typed value's type, so it must keep the
-            // type's constraints too. None of these reads its arguments.
-            crate::lang::hot::r#type::HotResult::Ok(val) => {
-                self.check_updated_value(function_name, &[], val)
+        let merge = function_name == "::hot::coll/merge";
+        // A plain JSON map with a `$type` key is no typed value: only a
+        // wrapper or a native record's qualified tag is (see `val::hot_tag`).
+        let typed_target = matches!(
+            args.first(),
+            Some(Val::Map(entries)) if crate::val::hot_tag(entries).is_some()
+        );
+        if merge && !typed_target {
+            // A plain Map's own fields declare no types, so a merge into one
+            // can break only a typed value it deep-merges a Map into: one a
+            // patch writes a Map over. A patch of plain values (`{k: n}`)
+            // writes values that were checked when they were made. A program
+            // with no typed values has nothing to check (as `check_merge`).
+            let deep = !(self.program.constraint_types.is_empty()
+                && self.program.type_meta.is_empty())
+                && args.iter().skip(1).any(|patch| {
+                    matches!(
+                        crate::val::as_fields(patch),
+                        Val::Map(fields) if fields.values().any(|value| matches!(value, Val::Map(_)))
+                    )
+                });
+            if !deep {
+                return match writer(args) {
+                    crate::lang::hot::r#type::HotResult::Ok(val) => Ok(val),
+                    crate::lang::hot::r#type::HotResult::Err(err) => self.dispatch_hotlib_err(err),
+                };
             }
-            crate::lang::hot::r#type::HotResult::Err(err) => self.dispatch_hotlib_err(err),
+        }
+        match function_name {
+            // A merge's check follows what it merged in; the target itself
+            // is given up for the write.
+            "::hot::coll/merge" => {
+                // The usual merge has one patch, held without a Vec.
+                let (patch, patches) = match args.as_slice() {
+                    [_, patch] => (Some(patch.clone()), Vec::new()),
+                    _ => (None, args.iter().skip(1).cloned().collect()),
+                };
+                match writer(args) {
+                    crate::lang::hot::r#type::HotResult::Ok(val) => match &patch {
+                        Some(patch) => self.check_merge(val, std::slice::from_ref(patch)),
+                        None => self.check_merge(val, &patches),
+                    },
+                    crate::lang::hot::r#type::HotResult::Err(err) => self.dispatch_hotlib_err(err),
+                }
+            }
+            // An update keeps a typed value's type, so it must keep the
+            // type's constraints too: the field it wrote, and its `where`.
+            "::hot::coll/assoc" if typed_target => {
+                let key = args.get(1).cloned().unwrap_or(Val::Null);
+                match writer(args) {
+                    crate::lang::hot::r#type::HotResult::Ok(val) => {
+                        self.check_updated_record(val, std::slice::from_ref(&key))
+                    }
+                    crate::lang::hot::r#type::HotResult::Err(err) => self.dispatch_hotlib_err(err),
+                }
+            }
+            _ => match writer(args) {
+                crate::lang::hot::r#type::HotResult::Ok(val) => {
+                    self.check_update(function_name, &[], &[], val)
+                }
+                crate::lang::hot::r#type::HotResult::Err(err) => self.dispatch_hotlib_err(err),
+            },
         }
     }
 
@@ -9905,12 +11838,12 @@ impl VirtualMachine {
     }
 
     pub(crate) fn is_result_shaped(val: &Val) -> bool {
-        if let Val::Map(map) = val
-            && let Some(type_str) = crate::val::tagged_type_name(map)
-        {
-            return type_str == "::hot::type/Result.Err" || type_str == "::hot::type/Result.Ok";
-        }
-        false
+        // The tag is read once; only an Ok or Err tag has its shape checked.
+        matches!(val, Val::Map(map)
+            if matches!(
+                crate::val::tagged_type_name(map),
+                Some("::hot::type/Result.Err" | "::hot::type/Result.Ok")
+            ) && crate::val::is_tagged_wrapper(map))
     }
 
     /// Look up core function name by unqualified name
@@ -10010,6 +11943,155 @@ impl VirtualMachine {
         self.execute_lambda_args(lambda_val, CallArgs::Lent(args))
     }
 
+    /// Run a lambda whose function has more than one signature, a variadic
+    /// one, or a body that calls itself in tail position
+    /// (`LambdaInfo::overloads`). The call goes to the
+    /// signature a call of a function of that name reaches, chosen and
+    /// checked as for any function. The signatures read their captures, and
+    /// the frames the lambda was created in, through a frame holding its
+    /// closure, as each lambda's own frame does.
+    fn execute_overloaded_lambda(
+        &mut self,
+        lambda: &crate::lang::bytecode::LambdaInfo,
+        name: &str,
+        args: CallArgs<'_>,
+    ) -> VmResult<Val> {
+        let functions = self.program.functions.len();
+        if self.local_dispatch.0 != functions {
+            self.local_dispatch = (functions, AHashMap::new());
+        }
+        let (held_name, sole) = match self.local_dispatch.1.get(name) {
+            Some((held, sole)) => (Arc::clone(held), *sole),
+            None => {
+                let held: Arc<str> = Arc::from(name);
+                self.local_dispatch
+                    .1
+                    .insert(name.to_string(), (Arc::clone(&held), None));
+                (held, None)
+            }
+        };
+        let mut scope = LexicalScope::new(ScopeType::Function, Some(self.scope_stack.len()));
+        scope.link = lambda.defining_frame;
+        scope.closure_of = Some(held_name);
+        scope.family = lambda.family.clone();
+        let definer = lambda
+            .defining_frame
+            .and_then(|link| self.live_link_target(link));
+        for var_name in &lambda.code().capture_vars {
+            if let Some(value) = lambda.closure_env.get(var_name) {
+                scope.variables.insert(var_name.clone(), value.clone());
+            } else if let Some(value) =
+                definer.and_then(|target| self.lookup_in_definer_call(target, var_name))
+            {
+                scope.variables.insert(var_name.clone(), value);
+            }
+        }
+        let args = match args {
+            CallArgs::Lent(args) => args.to_vec(),
+            CallArgs::Given(args) => args,
+        };
+        let depth = self.scope_stack.len();
+        self.scope_stack.push(scope);
+        let result = match sole {
+            Some((function_id, arity)) if arity == args.len() => {
+                self.execute_compiled_user_function_given(function_id, args)
+            }
+            _ => match self.find_best_function_overload(name, &args) {
+                Some(function_id) => match self.overload_for_args(function_id, &args) {
+                    Ok(fitting) => {
+                        if fitting.is_none()
+                            && self.is_sole_signature(function_id, args.len())
+                            && let Some(entry) = self.local_dispatch.1.get_mut(name)
+                        {
+                            entry.1 = Some((function_id, args.len()));
+                        }
+                        self.execute_compiled_user_function_given(
+                            fitting.unwrap_or(function_id),
+                            args,
+                        )
+                    }
+                    Err(error) => Err(error),
+                },
+                // No signature takes these arguments: the call by name says so.
+                None => self.call_function_val(&Val::Str(Arc::from(name)), args),
+            },
+        };
+        self.scope_stack.truncate(depth);
+        result
+    }
+
+    /// Whether a call with `args` of `lambda`, the closure over the function
+    /// `name` declared in a body, can run the closure's own code, as a
+    /// lambda's runs: the function takes exactly these arguments as they are
+    /// (see `BytecodeProgram::direct_locals`). Any other call goes to the
+    /// function registered under the name, for what a call of a function
+    /// does with its arguments.
+    #[inline]
+    fn runs_direct(
+        &self,
+        lambda: &crate::lang::bytecode::LambdaInfo,
+        name: &str,
+        args: &[Val],
+    ) -> bool {
+        let params = lambda.direct_params.get_or_init(|| {
+            self.program.direct_locals.get(name).and_then(|types| {
+                types
+                    .iter()
+                    .map(|declared| crate::lang::bytecode::DirectParam::from_declared(declared))
+                    .collect()
+            })
+        });
+        params.as_deref().is_some_and(|params| {
+            params.len() == args.len()
+                && params
+                    .iter()
+                    .zip(args)
+                    .all(|(param, arg)| param.matches(arg))
+        })
+    }
+
+    /// Whether `function_id` is the one signature its name has for `count`
+    /// arguments, whatever their types.
+    fn is_sole_signature(&mut self, function_id: FunctionId, count: usize) -> bool {
+        let fixed = self
+            .program
+            .functions
+            .get(function_id as usize)
+            .is_some_and(|info| !info.is_variadic && info.arity as usize == count);
+        fixed && self.overload_set(function_id).is_none()
+    }
+
+    /// Where the frame of a call to `function_id`, a function declared in a
+    /// body, continues its name lookups: the scope that holds its closure's
+    /// captures. A call through the closure has it right below; a call from
+    /// the function's own body has it as its own frame's link. Without it
+    /// the frame would read a captured name from its caller's frames, where
+    /// a parameter or a later binding of the name stands in for it.
+    fn closure_scope_link(
+        &self,
+        function_id: FunctionId,
+    ) -> Option<crate::lang::bytecode::FrameLink> {
+        let name = self
+            .program
+            .functions
+            .get(function_id as usize)?
+            .name
+            .as_str();
+        let holds_captures =
+            |index: usize| self.scope_stack[index].closure_of.as_deref() == Some(name);
+        let link = |index: usize| crate::lang::bytecode::FrameLink {
+            scope: (index, self.scope_stack[index].frame_id),
+            boundary: None,
+        };
+        let top = self.scope_stack.len().checked_sub(1)?;
+        if holds_captures(top) {
+            return Some(link(top));
+        }
+        let caller = self.scope_stack.iter().rposition(|scope| scope.call)?;
+        let target = self.live_link_target(self.scope_stack[caller].link?)?;
+        holds_captures(target).then(|| link(target))
+    }
+
     /// Run a lambda on arguments its caller lends or gives up; a given
     /// argument is bound to its parameter by moving it.
     pub(crate) fn execute_lambda_args(
@@ -10051,6 +12133,12 @@ impl VirtualMachine {
             }
         };
 
+        if let Some(name) = &lambda_info_ref.overloads
+            && !self.runs_direct(lambda_info_ref, name, args.as_slice())
+        {
+            return self.execute_overloaded_lambda(lambda_info_ref, name, args);
+        }
+
         tracing::trace!(
             "VM: Executing lambda with {} parameters, {} args, {} captured vars, is_lazy_param: {}",
             lambda_info_ref.parameters.len(),
@@ -10068,18 +12156,12 @@ impl VirtualMachine {
             );
         }
 
-        // Check if closure environment was already populated at creation time.
-        // Compiler-created lambdas use Null placeholders for capture slots; if
-        // JIT materializes one without the interpreter LoadConst capture step,
-        // those placeholders need a best-effort refresh from the active VM
-        // scope before the body runs.
-        let already_captured = lambda_info_ref.capture_vars.is_empty()
-            || lambda_info_ref.capture_vars.iter().all(|name| {
-                lambda_info_ref
-                    .closure_env
-                    .get(name)
-                    .is_some_and(|value| !matches!(value, Val::Null))
-            });
+        let already_captured = lambda_info_ref.closure_env.len()
+            >= lambda_info_ref.capture_vars.len()
+            || lambda_info_ref
+                .capture_vars
+                .iter()
+                .all(|name| lambda_info_ref.closure_env.contains_key(name));
 
         // Use Cow pattern: only clone if we need to mutate closure_env
         let lambda_info: std::borrow::Cow<'_, crate::lang::bytecode::LambdaInfo> =
@@ -10099,20 +12181,16 @@ impl VirtualMachine {
                 // bindings sit in the definer's frames while its call is live.
                 // Once they are gone (a lambda returned from its definer, or
                 // one compiled code created), the name means what it means in
-                // the lambda's namespace: no other call's frame is searched. A
-                // value captured at creation is kept; one genuinely captured as
-                // Null and no longer resolvable stays Null.
+                // the lambda's namespace: no other call's frame is searched.
                 for var_name in &lambda_info_owned.capture_vars.clone() {
-                    if lambda_info_owned
-                        .closure_env
-                        .get(var_name)
-                        .is_some_and(|value| !matches!(value, Val::Null))
-                    {
+                    if lambda_info_owned.closure_env.contains_key(var_name) {
                         continue;
                     }
-                    let from_definer = lambda_info_owned
+                    let definer = lambda_info_owned
                         .defining_frame
-                        .and_then(|link| self.live_link_target(link))
+                        .map(|link| self.live_link_target(link));
+                    let from_definer = definer
+                        .flatten()
                         .and_then(|target| self.lookup_in_definer_call(target, var_name));
                     if let Some(var_value) = from_definer {
                         lambda_info_owned
@@ -10124,6 +12202,22 @@ impl VirtualMachine {
                             lambda_info_owned.closure_env.get(var_name)
                         );
                         continue;
+                    }
+                    // A function or type declared in a body after the lambda
+                    // was made: its maker's record of declarations has it.
+                    // Without one, the name is left to the read of it (see
+                    // `load_variable`); only a lambda still inside its
+                    // maker's call takes the stand-ins below.
+                    if crate::lang::compiler::local_names::is_local_name(var_name) {
+                        if let Some(declared) = Self::declared_for(&lambda_info_owned, var_name) {
+                            lambda_info_owned
+                                .closure_env
+                                .insert(var_name.clone(), declared);
+                            continue;
+                        }
+                        if definer == Some(None) {
+                            continue;
+                        }
                     }
                     // The lambda's namespace and core. The frames on the stack
                     // now are its caller's, which it doesn't see. (Code with no
@@ -10194,6 +12288,10 @@ impl VirtualMachine {
         // continue in the frames the lambda was created in.
         let mut lambda_scope = LexicalScope::new(ScopeType::Function, Some(self.scope_stack.len()));
         lambda_scope.link = lambda_info.defining_frame;
+        lambda_scope.family = lambda_info.family.clone();
+        lambda_scope
+            .variables
+            .reserve(lambda_info.closure_env.len() + lambda_info.parameters.len());
 
         // Bind captured variables to closure environment FIRST
         // (so parameters can shadow them if names conflict)
@@ -10227,15 +12325,22 @@ impl VirtualMachine {
         let saved_skip_cond_flow = self.skip_remaining_cond_flow;
         self.scope_stack.push(lambda_scope);
 
-        // Save current namespace and switch to lambda's defining namespace for proper lexical scoping
-        let saved_namespace = self.current_namespace.clone();
-        self.current_namespace = lambda_info.defining_namespace.clone();
-
-        tracing::trace!(
-            "VM: Switched namespace from '{}' to '{}' for lambda execution",
-            saved_namespace,
-            self.current_namespace
-        );
+        // Switch to the lambda's defining namespace when it differs from the
+        // caller's; same-namespace calls have nothing to switch or restore.
+        let saved_namespace = if self.current_namespace != lambda_info.defining_namespace {
+            let prev = std::mem::replace(
+                &mut self.current_namespace,
+                lambda_info.defining_namespace.clone(),
+            );
+            tracing::trace!(
+                "VM: Switched namespace from '{}' to '{}' for lambda execution",
+                prev,
+                self.current_namespace
+            );
+            Some(prev)
+        } else {
+            None
+        };
 
         // Save current instruction pointer and push a disjoint register frame
         // for the lambda body so nested/recursive calls never clobber caller registers.
@@ -10347,7 +12452,7 @@ impl VirtualMachine {
                                 captured_lambda.closure_env.clear();
                                 captured_lambda.defining_frame = self.current_frame_link();
 
-                                for var_name in &captured_lambda.capture_vars {
+                                for var_name in &captured_lambda.code().capture_vars {
                                     if let Ok(var_value) = self.lookup_variable(var_name) {
                                         captured_lambda
                                             .closure_env
@@ -10366,6 +12471,12 @@ impl VirtualMachine {
                                             "VM: Captured '{}' at inner lambda creation time (unified)",
                                             var_name
                                         );
+                                    } else if let Some(own_closure) = self.running_closure(var_name)
+                                    {
+                                        // See the main loop's capture.
+                                        captured_lambda
+                                            .closure_env
+                                            .insert(var_name.clone(), own_closure);
                                     } else if let Some(core_fn_name) =
                                         self.lookup_core_function_name(var_name)
                                     {
@@ -10384,17 +12495,21 @@ impl VirtualMachine {
                                         );
                                     } else if let Some(function_id) =
                                         self.find_best_function_overload(var_name, &[])
+                                        && !self.program.local_functions.contains(&function_id)
                                     {
-                                        // If it's any other user function, capture as a function reference
+                                        // If it's any other non-local user function, capture as a function reference
                                         if let Some(fn_info) =
                                             self.program.functions.get(function_id as usize)
                                         {
-                                            let qualified_name =
-                                                format!("{}/{}", fn_info.namespace, fn_info.name);
+                                            let qualified_name = if fn_info.name.starts_with("::") {
+                                                fn_info.name.clone()
+                                            } else {
+                                                format!("{}/{}", fn_info.namespace, fn_info.name)
+                                            };
                                             let fn_ref =
-                                            crate::lang::runtime::function_ref::FunctionRef::new(
-                                                qualified_name.clone(),
-                                            );
+                                                crate::lang::runtime::function_ref::FunctionRef::new(
+                                                    qualified_name.clone(),
+                                                );
                                             captured_lambda.closure_env.insert(
                                                 var_name.clone(),
                                                 Val::Box(Box::new(fn_ref)),
@@ -10408,6 +12523,7 @@ impl VirtualMachine {
                                     }
                                 }
 
+                                self.join_family(&mut captured_lambda);
                                 Val::Box(Box::new(captured_lambda))
                             } else {
                                 constant_val
@@ -10430,7 +12546,7 @@ impl VirtualMachine {
                         let value = if moves & crate::lang::moves::flag::VAR != 0 {
                             self.take_variable(&name)?
                         } else {
-                            self.lookup_variable(&name)?
+                            self.load_variable(&name)?
                         };
                         self.set_register(*dest, value)?;
                         last_result = self.get_register(*dest)?.clone();
@@ -10532,15 +12648,17 @@ impl VirtualMachine {
             self.skip_until_branch_end = saved_skip_flag;
             self.skip_remaining_cond_flow = saved_skip_cond_flow;
         } else {
-            self.scope_stack.pop();
+            self.scope_stack.truncate(saved_scope_depth);
         }
 
-        // Restore original namespace
-        self.current_namespace = saved_namespace;
-        tracing::trace!(
-            "VM: Restored namespace to '{}' after lambda execution",
-            self.current_namespace
-        );
+        // Restore original namespace if switched
+        if let Some(saved_namespace) = saved_namespace {
+            self.current_namespace = saved_namespace;
+            tracing::trace!(
+                "VM: Restored namespace to '{}' after lambda execution",
+                self.current_namespace
+            );
+        }
         body?;
         self.check_moved_read()?;
 
@@ -10649,8 +12767,12 @@ impl VirtualMachine {
             }
             // The compiled call's frame, as an interpreted call has.
             let is_boundary = !self.program.local_functions.contains(&function_id);
-            self.scope_stack
-                .push(LexicalScope::call_frame(param_names, args, is_boundary));
+            let mut frame = LexicalScope::call_frame(param_names, args, is_boundary);
+            frame.function = Some(function_id);
+            if !is_boundary {
+                frame.link = self.closure_scope_link(function_id);
+            }
+            self.scope_stack.push(frame);
         }
 
         let result = {
@@ -10708,11 +12830,12 @@ impl VirtualMachine {
                     }
                 })
                 .collect();
-            self.scope_stack.push(LexicalScope::call_frame(
-                param_names,
-                &frame_args,
-                is_boundary,
-            ));
+            let mut frame = LexicalScope::call_frame(param_names, &frame_args, is_boundary);
+            frame.function = Some(function_id);
+            if !is_boundary {
+                frame.link = self.closure_scope_link(function_id);
+            }
+            self.scope_stack.push(frame);
         }
 
         let result = {
@@ -10767,7 +12890,8 @@ impl VirtualMachine {
         }
 
         // The code an earlier call of this loop ran by, when these
-        // arguments fit it as theirs did.
+        // arguments fit it as theirs did. An entry is only cached after
+        // `runs_direct` succeeded for this closure and these argument tags.
         let mut args = args;
         if let Some(cache) = cache
             && args.len() == lambda_info.parameters.len()
@@ -10787,6 +12911,16 @@ impl VirtualMachine {
                 args = effective.split_off(captures_len);
                 *cache.borrow_mut() = None;
             }
+        }
+
+        // A lambda with overloads runs the signature its call reaches,
+        // unless these arguments reach its own code as they are.
+        if lambda_info
+            .overloads
+            .as_deref()
+            .is_some_and(|name| !self.runs_direct(lambda_info, name, &args))
+        {
+            return Ok(Err(args));
         }
 
         // Counted before anything is built for the call: a lambda far from
@@ -10841,11 +12975,27 @@ impl VirtualMachine {
             crate::lang::runtime::jit::increment_lambda_fallback_count();
             return give_back(normalized_args, original);
         }
+        // `JitTypeTag::TypedMap` checks `$type` without `is_tagged_wrapper`, so
+        // a foreign map carrying a `Result` tag stays out of the loop cache on
+        // a direct-local closure rather than matching a nested `Result` wrapper.
+        let cacheable = lambda_info.overloads.is_none()
+            || !normalized_args.iter().any(|arg| {
+                matches!(
+                    arg,
+                    Val::Map(map)
+                        if matches!(
+                            crate::val::tagged_type_name(map),
+                            Some("::hot::type/Result.Err" | "::hot::type/Result.Ok")
+                        )
+                )
+            });
         // Only the compiled call's arguments hold the values from here.
         drop(normalized_args);
         drop(original);
         let captures_len = captures.len();
-        if let Some(cache) = cache {
+        if let Some(cache) = cache
+            && cacheable
+        {
             *cache.borrow_mut() = Some(CompiledLambdaEntry {
                 compiled: Arc::clone(&compiled),
                 captures,
@@ -10890,6 +13040,7 @@ impl VirtualMachine {
             let mut frame = LexicalScope::call_frame(&lambda_info.parameters, &frame_args, false);
             drop(frame_args);
             frame.link = lambda_info.defining_frame;
+            frame.family = lambda_info.family.clone();
             for (name, value) in &lambda_info.closure_env {
                 frame
                     .variables
@@ -11276,6 +13427,9 @@ impl VirtualMachine {
         function_id: u32,
         mut args: CallArgs<'_>,
     ) -> VmResult<Val> {
+        if let Some(message) = self.constructor_arity_error(function_id, args.as_slice().len()) {
+            return Err(VmError::runtime(message));
+        }
         if self.jit.config.is_enabled() && !self.in_constraint_predicate() {
             self.jit.record_call(function_id, args.as_slice());
 
@@ -11394,6 +13548,13 @@ impl VirtualMachine {
             );
             let is_boundary = !self.program.local_functions.contains(&function_id);
             function_scope.is_boundary = is_boundary;
+            function_scope.function = Some(function_id);
+            let closure_link = if is_boundary {
+                None
+            } else {
+                self.closure_scope_link(function_id)
+            };
+            function_scope.link = closure_link;
 
             // Bind parameters to arguments (handle argument count mismatch gracefully)
             // For variadic functions, the last param collects all remaining args as a Vec
@@ -11533,6 +13694,8 @@ impl VirtualMachine {
                             self.scope_stack.truncate(saved_scope_depth);
                             let mut frame = LexicalScope::new(ScopeType::Function, None);
                             frame.is_boundary = is_boundary;
+                            frame.link = closure_link;
+                            frame.function = Some(function_id);
                             for (i, param_name) in function_param_names.iter().enumerate() {
                                 // The tail call's arguments are this
                                 // frame's alone: it binds them by moving.
@@ -11639,11 +13802,13 @@ impl VirtualMachine {
                                     let was_halted = self.has_failed() || self.has_cancelled();
                                     // The compiled iteration's frame, as in `try_jit_call`.
                                     self.scope_stack.truncate(saved_scope_depth);
-                                    self.scope_stack.push(LexicalScope::call_frame(
+                                    let mut frame = LexicalScope::call_frame(
                                         function_param_names,
                                         &new_args,
                                         is_boundary,
-                                    ));
+                                    );
+                                    frame.link = closure_link;
+                                    self.scope_stack.push(frame);
                                     if let Some(compiled) =
                                         self.jit.compiled_function(function_id, &new_args)
                                     {
@@ -11752,9 +13917,9 @@ impl VirtualMachine {
             match &core_var_info.value {
                 crate::lang::ast::Value::Val(val, _) => Some(val.clone()),
                 crate::lang::ast::Value::Fn(_) => {
-                    // For function values, return a function reference
-                    // The actual function call will be handled by unified_function_lookup
-                    Some(Val::from(format!(
+                    // A function value, as `::ns/name` loads it (see
+                    // `LoadFunctionRef`): `add` is a `Fn`, not a `Str`.
+                    Some(crate::lang::runtime::function_ref::function_ref(format!(
                         "{}/{}",
                         core_var_info.namespace_path, var_name
                     )))
@@ -12243,10 +14408,7 @@ impl VirtualMachine {
             // the parameters and locals it uses from here.
             let level_thunks: Vec<(String, Val)> = level_thunks
                 .into_iter()
-                .map(|(name, thunk)| {
-                    let thunk = self.with_captures_resolved(&thunk);
-                    (name, thunk)
-                })
+                .map(|(name, thunk)| (name, self.with_captures_resolved(&thunk)))
                 .collect();
 
             // A branch's VM counts as one flow deeper, and goes on counting
@@ -12594,9 +14756,29 @@ impl VirtualMachine {
             self.insert_namespace_var(&ns, name.to_string(), value);
             Ok(())
         } else {
-            // Lexical scope variable (function parameter, local variable)
+            // Lexical scope variable (function parameter, local variable).
+            // A renamed local declaration (`@owner` function or type) belongs
+            // to the enclosing call frame so it survives `cond`/`match` arm
+            // `ExitScope`, matching `local_names::Renamer::branch`.
             tracing::trace!("VM: Storing lexical variable '{}' in scope", name);
-            if let Some(scope) = self.scope_stack.last_mut() {
+            let target_idx = if crate::lang::compiler::local_names::is_local_name(name) {
+                self.scope_stack.iter().rposition(|scope| scope.call)
+            } else {
+                None
+            };
+            // The call's record of its declarations takes it too, for the
+            // closures made before it.
+            if let Some(idx) = target_idx
+                && self.scope_stack[idx].owns_family
+                && let Some(family) = &self.scope_stack[idx].family
+            {
+                Self::declare_in_family(family, name, &value);
+            }
+            let target_scope = match target_idx {
+                Some(idx) => self.scope_stack.get_mut(idx),
+                None => self.scope_stack.last_mut(),
+            };
+            if let Some(scope) = target_scope {
                 // A local stays in its scope. It is never written to the
                 // namespace, where other functions would see it.
                 scope.variables.insert(name.to_string(), value);
@@ -13001,7 +15183,8 @@ impl VirtualMachine {
                     // The update keeps the value's type, so it must keep the
                     // type's `where` constraints too.
                     let updated = std::mem::replace(value, Val::Null);
-                    *value = self.check_typed_value(updated, "update")?;
+                    *value =
+                        self.check_updated_record(updated, &[Val::from(property.to_string())])?;
                     return Ok(());
                 }
 
@@ -13102,7 +15285,7 @@ impl VirtualMachine {
                 // The update keeps the value's type, so it must keep the
                 // type's `where` constraints too.
                 let updated = std::mem::replace(value, Val::Null);
-                *value = self.check_typed_value(updated, "update")?;
+                *value = self.check_updated_record(updated, std::slice::from_ref(property))?;
                 Ok(())
             }
             Val::Map(map) => {
@@ -13252,7 +15435,8 @@ impl VirtualMachine {
                             let full_type = format!("{}.{}", type_ref.name, property);
                             let mut result_map = ValIndexMap::default();
                             result_map.insert(Val::from("$type"), Val::from(full_type));
-                            return Ok(Val::map(result_map));
+                            let enum_name = type_ref.name.clone();
+                            return self.check_built_variant(&enum_name, Val::map(result_map));
                         } else {
                             // Type-reference variant: return a function reference to the constructor
                             let constructor_name = format!("{}.{}", type_ref.name, property);
@@ -13335,24 +15519,22 @@ impl VirtualMachine {
         }
     }
 
-    /// The Err of the core function `short_name` for arguments its native
-    /// refused, when compiled code called the native itself: what hot-std's
-    /// function answers, whose parameter check names the argument. The
-    /// interpreter's fast path gets there by falling through to that
-    /// function.
+    /// What the core function `short_name` answers for arguments its native
+    /// refused, when compiled code called the native itself: hot-std's
+    /// function, whose parameter check names the argument, or which takes
+    /// what the native can't (a newtype's value unwraps at its parameter
+    /// boundary). The interpreter's fast path gets there by falling through
+    /// to that function. `Err` is a halt.
     pub(crate) fn core_native_refusal(
         &mut self,
         short_name: &str,
         args: &[Val],
         native_err: Val,
-    ) -> Val {
+    ) -> VmResult<Val> {
         let Some(qualified) = self.lookup_core_function_name(short_name) else {
-            return Val::err(native_err);
+            return Ok(Val::err(native_err));
         };
-        match self.execute_function_call_by_name(&qualified, args) {
-            Ok(answer) if answer.is_err() => answer,
-            _ => Val::err(native_err),
-        }
+        self.execute_function_call_by_name(&qualified, args)
     }
 
     /// Convert a hotlib `HotResult::Err` payload into a `VmResult` honoring
@@ -13549,8 +15731,12 @@ impl VirtualMachine {
                     None => {
                         let program = self.program.clone();
                         let plans: std::rc::Rc<[crate::lang::runtime::jit_hof::PipelinePlan]> =
-                            crate::lang::runtime::jit_hof::detect_pipelines(instructions, &program)
-                                .into();
+                            crate::lang::runtime::jit_hof::detect_pipelines(
+                                instructions,
+                                &program,
+                                function_id.and_then(|fid| program.functions.get(fid as usize)),
+                            )
+                            .into();
                         if let Some(fid) = function_id {
                             self.hof_plan_cache.insert(fid, std::rc::Rc::clone(&plans));
                         }
@@ -13706,7 +15892,7 @@ impl VirtualMachine {
                 // as a regular call. The args are prepared for the function
                 // called and get its implicit arrows, as on any call.
                 let function_id = self
-                    .overload_for_args(*function_id, &new_args)
+                    .overload_for_args(*function_id, &new_args)?
                     .unwrap_or(*function_id);
                 let new_args =
                     self.prepare_call_args(CallTarget::Function(function_id), new_args)?;
@@ -14016,6 +16202,129 @@ mod tests {
     use std::future::Future;
     use std::pin::Pin;
 
+    // The dispatch ranking the static checker mirrors: a refinement the
+    // argument satisfies, its own type, a conversion or union member, `Any`,
+    // then a name nothing declares. A declared type the argument isn't takes
+    // nothing.
+    #[test]
+    fn overload_param_rank_orders_the_ways_a_type_takes_an_argument() {
+        use crate::lang::bytecode::{TypeKind, TypeMeta};
+        let mut program = BytecodeProgram::new();
+        let meta = |kind| TypeMeta {
+            kind,
+            refined: false,
+            open: false,
+        };
+        program
+            .type_meta
+            .insert("::a/Draft".into(), meta(TypeKind::Struct { info: None }));
+        program
+            .type_meta
+            .insert("::a/Paid".into(), meta(TypeKind::Struct { info: None }));
+        program.type_meta.insert(
+            "::a/Meters".into(),
+            meta(TypeKind::Newtype { base: "Int".into() }),
+        );
+        program.type_meta.insert(
+            "::a/Num".into(),
+            meta(TypeKind::Newtype {
+                base: "Int | Dec".into(),
+            }),
+        );
+        for variant in ["Ok", "Err"] {
+            program.type_meta.insert(
+                format!("::hot::type/Result.{variant}"),
+                meta(TypeKind::Variant {
+                    enum_name: "::hot::type/Result".into(),
+                    payload: Some("Any".into()),
+                }),
+            );
+        }
+        let untested = |_: &str| None;
+        let types = RankTypes {
+            program: &program,
+            tested: &untested,
+        };
+        let rank = |declared: &str, actual: &str| {
+            overload_param_rank(declared, actual, ArgShape::default(), &types)
+        };
+
+        assert_eq!(rank("::a/Draft", "::a/Draft"), Some(OVERLOAD_RANK_EXACT));
+        assert_eq!(rank("::a/Draft", "::a/Paid"), None, "another record");
+        assert_eq!(
+            rank("::a/Draft", "Map"),
+            Some(OVERLOAD_RANK_LOOSE),
+            "a plain Map is record data"
+        );
+        assert_eq!(rank("::a/Meters", "Map"), None);
+        assert_eq!(
+            rank("::a/Draft | ::a/Paid", "::a/Paid"),
+            Some(OVERLOAD_RANK_LOOSE)
+        );
+        assert_eq!(
+            rank("Int", "::a/Meters"),
+            Some(OVERLOAD_RANK_CONVERT),
+            "a newtype at its base"
+        );
+        assert_eq!(
+            rank("Dec", "Int"),
+            Some(OVERLOAD_RANK_CONVERT),
+            "an Int at Dec"
+        );
+        assert_eq!(
+            rank("Int", "Dec"),
+            Some(OVERLOAD_RANK_CONVERT),
+            "a Dec at Int"
+        );
+        assert_eq!(rank("Int", "Int"), Some(OVERLOAD_RANK_EXACT));
+        assert_eq!(
+            rank("Int | Str", "Int"),
+            Some(OVERLOAD_RANK_LOOSE),
+            "a union naming the argument's own type beats a conversion"
+        );
+        assert_eq!(
+            rank("::a/Num", "Int"),
+            Some(OVERLOAD_RANK_CONVERT),
+            "a plain value at a newtype"
+        );
+        assert_eq!(rank("::a/Num", "Bool"), None);
+        assert_eq!(rank("Any", "::a/Paid"), Some(OVERLOAD_RANK_ANY));
+        assert_eq!(
+            rank("::hot::type/Result.Ok", "Int"),
+            Some(OVERLOAD_RANK_LOOSE),
+            "a value is an Ok"
+        );
+        assert_eq!(
+            rank("::hot::type/Result.Ok", "::hot::type/Result.Err"),
+            None
+        );
+        let unknown = rank("::nowhere/Thing", "Int");
+        assert!(
+            unknown.is_none_or(|rank| rank > OVERLOAD_RANK_ANY),
+            "a name nothing declares ranks below Any: {unknown:?}"
+        );
+
+        let satisfied = |member: &str| (member == "::a/Pos").then_some(true);
+        let tested = RankTypes {
+            program: &program,
+            tested: &satisfied,
+        };
+        assert_eq!(
+            overload_param_rank("::a/Pos", "Int", ArgShape::default(), &tested),
+            Some(OVERLOAD_RANK_REFINED),
+            "a satisfied refinement outranks its base"
+        );
+        let failed = |member: &str| (member == "::a/Pos").then_some(false);
+        let tested = RankTypes {
+            program: &program,
+            tested: &failed,
+        };
+        assert_eq!(
+            overload_param_rank("::a/Pos", "Int", ArgShape::default(), &tested),
+            None
+        );
+    }
+
     // Regression (nested-Err bug): the escalation halt for an unhandled
     // Result.Err must carry the payload's actual message, never the
     // opaque "Error Result encountered" placeholder.
@@ -14086,9 +16395,12 @@ mod tests {
             vm.lookup_core_function_name("shout").as_deref(),
             Some("::second/shout")
         );
+        // A function value, as `LoadFunctionRef` loads it.
         assert_eq!(
             vm.lookup_core_variable("shout"),
-            Some(Val::from("::second/shout"))
+            Some(crate::lang::runtime::function_ref::function_ref(
+                "::second/shout".to_string()
+            ))
         );
     }
 

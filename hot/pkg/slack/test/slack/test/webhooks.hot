@@ -39,7 +39,7 @@ meta ["test"] fn () {
 test-verify-rejects-wrong-secret-and-missing-headers
 meta ["test"] fn () {
     assert(not(::webhooks/verify-request(slack-request(SLACK_SIG, SLACK_TS), "other", 0)))
-    assert(not(::webhooks/verify-request({headers: {}, body-raw: SLACK_BODY}, SECRET, 0)), "missing headers fail")
+    assert(not(::webhooks/verify-request({method: "POST", url: "/slack", headers: {}, body-raw: SLACK_BODY}, SECRET, 0)), "missing headers fail")
 }
 
 test-verify-with-signing-secret-in-opts

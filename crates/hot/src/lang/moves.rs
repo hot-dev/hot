@@ -40,7 +40,7 @@
 //!   same body can sit above this one and read such a name from this frame.
 
 use crate::lang::bytecode::{
-    Constant, ConstantId, FlowType, FunctionId, Instruction, LambdaInfo, RegisterId,
+    Constant, ConstantId, FlowType, FunctionId, FunctionInfo, Instruction, LambdaInfo, RegisterId,
 };
 use crate::val::Val;
 use ahash::{AHashMap, AHashSet};
@@ -291,6 +291,7 @@ pub fn operands(instruction: &Instruction) -> Option<Operands> {
             object,
             property,
             value,
+            ..
         } => Operands::reads2(*property, *value).updates(*object),
         I::MergeMaps { dest, source } => Operands::reads(*source).updates(*dest),
         // A cond or match whose default arm ran keeps the value already in
@@ -357,6 +358,9 @@ struct Named<'a> {
     /// A constant holds a value whose names can't be listed: syntax kept
     /// for evaluation at run time, which looks its variables up by name.
     opaque: bool,
+    /// Compiled functions of the program, so an overloaded `LambdaInfo` scans
+    /// every signature registered under `lambda.overloads`.
+    functions: &'a [FunctionInfo],
 }
 
 impl<'a> Named<'a> {
@@ -426,7 +430,32 @@ impl<'a> Named<'a> {
             self.names.insert(name);
             self.add_value(value, constants, is_local_function, depth + 1);
         }
-        for instruction in &lambda.instructions {
+        self.add_instructions(&lambda.instructions, constants, is_local_function, depth);
+        if self.opaque {
+            return;
+        }
+        if let Some(overloads_name) = lambda.overloads.as_deref() {
+            for func in self.functions {
+                if func.name == overloads_name {
+                    self.names
+                        .extend(func.param_names.iter().map(String::as_str));
+                    self.add_instructions(&func.instructions, constants, is_local_function, depth);
+                    if self.opaque {
+                        return;
+                    }
+                }
+            }
+        }
+    }
+
+    fn add_instructions(
+        &mut self,
+        instructions: &'a [Instruction],
+        constants: &'a [Constant],
+        is_local_function: &impl Fn(FunctionId) -> bool,
+        depth: usize,
+    ) {
+        for instruction in instructions {
             match instruction {
                 Instruction::DeferredVarExpr { .. }
                 | Instruction::LoadScoped { .. }
@@ -595,6 +624,18 @@ pub fn plan(
     constants: &[Constant],
     is_local_function: &dyn Fn(FunctionId) -> bool,
 ) -> Vec<u8> {
+    plan_with_functions(instructions, parameters, constants, &[], is_local_function)
+}
+
+/// [`plan`] with `functions` so overloaded local function closures inspect all
+/// of their registered signatures.
+pub fn plan_with_functions(
+    instructions: &[Instruction],
+    parameters: &[String],
+    constants: &[Constant],
+    functions: &[FunctionInfo],
+    is_local_function: &dyn Fn(FunctionId) -> bool,
+) -> Vec<u8> {
     let mut flags = vec![0u8; instructions.len()];
     let Some(operands) = instructions
         .iter()
@@ -611,6 +652,7 @@ pub fn plan(
             instructions,
             parameters,
             constants,
+            functions,
             is_local_function,
             regions,
             &mut flags,
@@ -911,6 +953,7 @@ fn plan_variables<'a>(
     instructions: &'a [Instruction],
     parameters: &[String],
     constants: &'a [Constant],
+    functions: &'a [FunctionInfo],
     is_local_function: &dyn Fn(FunctionId) -> bool,
     regions: &Regions,
     flags: &mut [u8],
@@ -930,7 +973,10 @@ fn plan_variables<'a>(
     // The instructions that name each string outside a binding, in order.
     let mut named_at: AHashMap<&str, Vec<usize>> = AHashMap::new();
     // Every string a nested body or a collection constant holds.
-    let mut nested = Named::default();
+    let mut nested = Named {
+        functions,
+        ..Named::default()
+    };
     for (index, instruction) in instructions.iter().enumerate() {
         match instruction {
             // A parallel flow binds and reads its names when it ends, in
@@ -1469,7 +1515,7 @@ mod tests {
         assert_eq!(plan_of(&body, &["count"], &constants)[0] & flag::VAR, 0);
 
         // A lambda created in the body reads the frame by name.
-        let lambda = LambdaInfo {
+        let lambda = LambdaInfo::from(crate::lang::bytecode::LambdaParts {
             parameters: vec![],
             instructions: vec![load(1, 0)],
             register_count: 2,
@@ -1481,7 +1527,8 @@ mod tests {
             structural_hash_cache: Default::default(),
             defining_frame: None,
             result_params: Vec::new(),
-        };
+            overloads: None,
+        });
         let constants = vec![
             Constant::StringRef("acc".into()),
             Constant::Val(Val::Box(Box::new(lambda))),
@@ -1497,7 +1544,7 @@ mod tests {
     fn a_name_a_nested_body_reads_without_capturing_is_not_taken() {
         // As the compiler emits it: the name is a Str constant, and the
         // lambda lists no captures, so it reads the frame when it runs.
-        let lambda = LambdaInfo {
+        let lambda = LambdaInfo::from(crate::lang::bytecode::LambdaParts {
             parameters: vec![],
             instructions: vec![load(1, 0)],
             register_count: 2,
@@ -1509,7 +1556,8 @@ mod tests {
             structural_hash_cache: Default::default(),
             defining_frame: None,
             result_params: Vec::new(),
-        };
+            overloads: None,
+        });
         let constants = vec![
             Constant::Val(Val::from("xs")),
             Constant::Val(Val::Box(Box::new(lambda))),

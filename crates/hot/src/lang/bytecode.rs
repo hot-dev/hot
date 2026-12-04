@@ -288,6 +288,8 @@ pub enum Instruction {
         object: RegisterId,
         property: RegisterId, // Register containing the key/index value
         value: RegisterId,
+        /// Whether this writes a part of a deep path back (see `DotSet`).
+        back: bool,
     },
 
     /// Set property on object (dot assignment)
@@ -295,6 +297,11 @@ pub enum Instruction {
         object: RegisterId,
         property: ConstantId,
         value: RegisterId,
+        /// Whether this writes a part of a deep path back into the value
+        /// holding it (`m.i.n v` writes `m.i` back into `m`). A part whose
+        /// update failed is its `ConstraintError`, which the holder then
+        /// becomes in place of the write.
+        back: bool,
     },
 
     /// Append value to vector (items[] = value syntax)
@@ -510,7 +517,8 @@ pub enum Instruction {
         implementation_function_name: ConstantId,
     },
 
-    /// Register a local type constructor in the current scope
+    /// No longer emitted: a type declared in a body has a name of its own
+    /// (see `compiler::local_names`). Older bytecode's are skipped.
     RegisterLocalType {
         type_name: ConstantId,
         constructor_function_name: ConstantId,
@@ -561,7 +569,9 @@ pub mod param_mask {
     pub const BYTE: u32 = 1 << 8;
 
     /// Whether `value`'s kind is in `mask`, reading it in place. A tagged
-    /// value is a `Map`.
+    /// value is in no mask: whether a record, a newtype or a variant fits
+    /// depends on its type (see `VirtualMachine::check_param_value`), so it
+    /// always takes the checked path.
     #[inline]
     pub fn accepts(value: &Val, mask: u32) -> bool {
         let bit = match value {
@@ -571,6 +581,7 @@ pub mod param_mask {
             Val::Dec(_) => DEC,
             Val::Str(_) => STR,
             Val::Vec(_) => VEC,
+            Val::Map(map) if crate::val::tagged_type_name(map).is_some() => return false,
             Val::Map(_) => MAP,
             Val::Bytes(_) => BYTES,
             Val::Byte(_) => BYTE,
@@ -587,6 +598,68 @@ pub mod param_mask {
         }
         matches!(value, Val::Vec(items) if items.iter().all(|item| accepts(item, mask)))
     }
+}
+
+/// What a declared type is, for runtime checks that must tell a record from
+/// a newtype or an enum variant. All three are tagged Maps: a record is
+/// `{$type, $val: Map}`, a newtype `{$type, $val: <base value>}`, a variant
+/// `{$type: "E.V", $val}` or, without a payload, `{$type: "E.V"}`.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub enum TypeKind {
+    /// A record, `T type { ... }`, a marker with no fields included.
+    Struct {
+        /// The type info its default constructor builds from (`$fields`,
+        /// `$checks`, `$required`, `$all_fields`; see
+        /// `Compiler::build_type_info`), when it has one.
+        info: Option<ConstantId>,
+    },
+    /// An enum, by its variants' names. Its values are its variants.
+    Enum { variants: Vec<String> },
+    /// A variant of the enum `enum_name`, with its payload's annotation, or
+    /// `None` for a unit variant.
+    Variant {
+        enum_name: String,
+        payload: Option<String>,
+    },
+    /// A type over a built-in one, directly or through other such types
+    /// (`Meters type Int`, `Tags type Vec<Str>`, `Dist type Meters`, `Box
+    /// type Any`). Its values are tagged; `base` is the built-in annotation
+    /// they hold (`Int`, `Vec<Str>`, `Int | Str`, `Any`).
+    Newtype { base: String },
+    /// A type that names another one: a refinement or alias whose values
+    /// stay plain (`Pos type Int where …` has the target `Int`), or an alias
+    /// of a declared type, by its qualified name.
+    Alias { target: String },
+    /// A union, whose members are annotations with declared types qualified
+    /// (`Order type Draft | Paid`, `Fruit type "apple" | "pear"`).
+    Union { members: Vec<String> },
+}
+
+/// A declared type's kind, and how it was declared.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct TypeMeta {
+    pub kind: TypeKind,
+    /// Declared with a `where` clause.
+    pub refined: bool,
+    /// Declared `open`: an open enum or literal union.
+    pub open: bool,
+}
+
+/// How a runtime check reads a value by its tag (see
+/// `BytecodeProgram::tag_class`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TagClass {
+    /// A record, or a type naming one: a structural `Map`.
+    Record,
+    /// A type over a built-in one: its `$val` is a value of that type.
+    Newtype,
+    /// An enum variant, or an `Err`/`Ok`.
+    Variant,
+    /// A tag no check reads through: a function alias, a union's or an
+    /// enum's own name.
+    Other,
+    /// A tag no declaration in this program names.
+    Unknown,
 }
 
 /// Constant pool entry for storing literal values
@@ -606,6 +679,11 @@ pub enum Constant {
     StringRef(Arc<str>),
 }
 
+/// A `FunctionInfo::param_types` entry for a parameter whose argument a call
+/// checks or converts by its declared type (dispatch, implicit arrows), which
+/// code that runs the body without the call must not skip.
+pub const DECLARED_PARAM_TYPE: TypeId = 1;
+
 /// Function metadata for efficient dispatch
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct FunctionInfo {
@@ -619,7 +697,10 @@ pub struct FunctionInfo {
     pub is_variadic: bool,
     /// Parameter names for proper variable binding
     pub param_names: Vec<String>,
-    /// Parameter types for compile-time checking
+    /// Per parameter, [`DECLARED_PARAM_TYPE`] when a call checks or converts
+    /// its argument by its declared type before the body runs (a type other
+    /// than `Any` or a built-in one, which the body's `CheckParam` checks),
+    /// else 0.
     pub param_types: Vec<TypeId>,
     /// Return type
     pub return_type: TypeId,
@@ -672,9 +753,11 @@ impl LambdaHashCache {
     }
 }
 
-/// Lambda function information
+/// A lambda as it is written and stored: every field of [`LambdaInfo`], flat.
+/// A lambda is built from one, and serialized as one, so the stored form
+/// doesn't depend on how [`LambdaInfo`] holds its fields.
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
-pub struct LambdaInfo {
+pub struct LambdaParts {
     /// Parameter names for binding
     pub parameters: Vec<String>,
     /// Bytecode instructions for lambda body
@@ -709,6 +792,250 @@ pub struct LambdaInfo {
     /// argument as it is, an Err included; any other parameter consumes it.
     #[serde(default)]
     pub result_params: Vec<bool>,
+    /// For a function declared in a body that has more than one signature,
+    /// a variadic one, or a body that calls itself in tail position: the
+    /// name its signatures are registered under.
+    /// A call of the lambda goes to the signature a call of a function of
+    /// that name would (see `Vm::execute_lambda_args`); the other fields
+    /// describe its first signature. `None` for any other lambda.
+    #[serde(default)]
+    pub overloads: Option<String>,
+}
+
+/// What a parameter in [`BytecodeProgram::direct_locals`] asks of its argument
+/// for the closure to run its own code.
+#[derive(Debug, Clone, Copy)]
+pub enum DirectParam {
+    /// No declared type, or `Any`: anything other than a `Result` wrapper.
+    AnyPlain,
+    Int,
+    Dec,
+    Str,
+    Bool,
+}
+
+impl DirectParam {
+    pub fn from_declared(declared: &str) -> Option<Self> {
+        match declared {
+            "" => Some(Self::AnyPlain),
+            "Int" => Some(Self::Int),
+            "Dec" => Some(Self::Dec),
+            "Str" => Some(Self::Str),
+            "Bool" => Some(Self::Bool),
+            _ => None,
+        }
+    }
+
+    #[inline]
+    pub fn matches(self, arg: &crate::val::Val) -> bool {
+        use crate::val::Val;
+        match self {
+            Self::AnyPlain => match arg {
+                Val::Map(map) => {
+                    !matches!(
+                        crate::val::tagged_type_name(map),
+                        Some("::hot::type/Result.Ok" | "::hot::type/Result.Err")
+                    ) || !crate::val::is_tagged_wrapper(map)
+                }
+                _ => true,
+            },
+            Self::Int => matches!(arg, Val::Int(_)),
+            Self::Dec => matches!(arg, Val::Dec(_)),
+            Self::Str => matches!(arg, Val::Str(_)),
+            Self::Bool => matches!(arg, Val::Bool(_)),
+        }
+    }
+}
+
+/// What every copy of a lambda has in common: its code, and what the
+/// compiler worked out about it.
+#[derive(Debug, Clone)]
+pub struct LambdaCode {
+    /// Parameter names for binding
+    pub parameters: Vec<String>,
+    /// Bytecode instructions for lambda body
+    pub instructions: Vec<Instruction>,
+    /// Number of registers needed for execution
+    pub register_count: u32,
+    /// What each instruction may move instead of copy, as
+    /// `FunctionInfo::moves`. Derived from `instructions`, so it is not part
+    /// of equality or of the structural hash.
+    pub moves: Vec<u8>,
+    /// Variables captured from outer scope
+    pub capture_vars: Vec<String>,
+    /// Namespace where this lambda was defined (for lexical scoping)
+    pub defining_namespace: String,
+    /// Whether this lambda represents a lazy parameter (should not be auto-evaluated)
+    pub is_lazy_param: bool,
+    /// Which parameters are declared `Result`. Such a parameter receives its
+    /// argument as it is, an Err included; any other parameter consumes it.
+    pub result_params: Vec<bool>,
+    /// For a function declared in a body that has more than one signature,
+    /// a variadic one, or a body that calls itself in tail position: the
+    /// name its signatures are registered under.
+    /// A call of the lambda goes to the signature a call of a function of
+    /// that name would (see `Vm::execute_lambda_args`); the other fields
+    /// describe its first signature. `None` for any other lambda.
+    pub overloads: Option<String>,
+    /// Resolved [`BytecodeProgram::direct_locals`] entry for `overloads`, set
+    /// on the first call so repeated calls neither hash the name nor compare
+    /// type strings. Runtime-only: not part of equality, hashing or serde.
+    pub direct_params: std::sync::OnceLock<Option<Box<[DirectParam]>>>,
+}
+
+/// What a lambda captured, by name. Copies of a lambda share it until one
+/// of them changes it (that copy then has its own), so copying a closure
+/// does not copy the closures it captured, and those they captured.
+#[derive(Debug, Clone, Default)]
+pub struct ClosureEnv(Arc<AHashMap<String, crate::val::Val>>);
+
+impl ClosureEnv {
+    /// Whether `other` is a copy that hasn't changed since.
+    pub fn shared_with(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
+
+    /// Capture nothing. The copies this one shared with keep theirs.
+    pub fn clear(&mut self) {
+        if !self.0.is_empty() {
+            *self = Self::default();
+        }
+    }
+}
+
+impl std::ops::Deref for ClosureEnv {
+    type Target = AHashMap<String, crate::val::Val>;
+
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+impl std::ops::DerefMut for ClosureEnv {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        Arc::make_mut(&mut self.0)
+    }
+}
+
+impl From<AHashMap<String, crate::val::Val>> for ClosureEnv {
+    fn from(captured: AHashMap<String, crate::val::Val>) -> Self {
+        Self(Arc::new(captured))
+    }
+}
+
+impl From<ClosureEnv> for AHashMap<String, crate::val::Val> {
+    fn from(captured: ClosureEnv) -> Self {
+        Arc::unwrap_or_clone(captured.0)
+    }
+}
+
+impl FromIterator<(String, crate::val::Val)> for ClosureEnv {
+    fn from_iter<I: IntoIterator<Item = (String, crate::val::Val)>>(captured: I) -> Self {
+        Self(Arc::new(captured.into_iter().collect()))
+    }
+}
+
+impl<'a> IntoIterator for &'a ClosureEnv {
+    type Item = (&'a String, &'a crate::val::Val);
+    type IntoIter = std::collections::hash_map::Iter<'a, String, crate::val::Val>;
+
+    fn into_iter(self) -> Self::IntoIter {
+        self.0.iter()
+    }
+}
+
+/// Lambda function information: its code, which its copies share, and what
+/// each copy has of its own. The code's fields read as fields of the lambda
+/// (`lambda.parameters`).
+///
+/// A lambda is copied whenever it is read from a variable or created from
+/// its constant, so a copy must not copy the code.
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+#[serde(from = "LambdaParts", into = "LambdaParts")]
+pub struct LambdaInfo {
+    code: std::sync::Arc<LambdaCode>,
+    /// Closure environment (captured variable values)
+    pub closure_env: ClosureEnv,
+    /// Lazily-computed structural hash (see `LambdaHashCache`). Not part of
+    /// equality/ordering/hashing; skipped in serialization.
+    pub structural_hash_cache: LambdaHashCache,
+    /// The frames this lambda was created in, set when the VM creates it.
+    /// Its calls look names up there rather than in their caller's frames.
+    /// Runtime-only: not part of equality, hashing or serialization.
+    pub defining_frame: Option<FrameLink>,
+    /// The declarations of the call that made this closure, when its code
+    /// reaches one the call hadn't made yet (see [`Family`]). Runtime-only,
+    /// as `defining_frame` is: a closure that is serialized comes back
+    /// without it.
+    pub family: Option<Arc<Family>>,
+}
+
+impl std::ops::Deref for LambdaInfo {
+    type Target = LambdaCode;
+
+    fn deref(&self) -> &LambdaCode {
+        &self.code
+    }
+}
+
+impl From<LambdaParts> for LambdaInfo {
+    fn from(parts: LambdaParts) -> Self {
+        Self {
+            code: std::sync::Arc::new(LambdaCode {
+                parameters: parts.parameters,
+                instructions: parts.instructions,
+                register_count: parts.register_count,
+                moves: parts.moves,
+                capture_vars: parts.capture_vars,
+                defining_namespace: parts.defining_namespace,
+                is_lazy_param: parts.is_lazy_param,
+                result_params: parts.result_params,
+                overloads: parts.overloads,
+                direct_params: std::sync::OnceLock::new(),
+            }),
+            closure_env: parts.closure_env.into(),
+            structural_hash_cache: parts.structural_hash_cache,
+            defining_frame: parts.defining_frame,
+            family: None,
+        }
+    }
+}
+
+impl From<LambdaInfo> for LambdaParts {
+    fn from(lambda: LambdaInfo) -> Self {
+        let code = std::sync::Arc::unwrap_or_clone(lambda.code);
+        Self {
+            parameters: code.parameters,
+            instructions: code.instructions,
+            register_count: code.register_count,
+            moves: code.moves,
+            capture_vars: code.capture_vars,
+            closure_env: lambda.closure_env.into(),
+            defining_namespace: code.defining_namespace,
+            is_lazy_param: code.is_lazy_param,
+            structural_hash_cache: lambda.structural_hash_cache,
+            defining_frame: lambda.defining_frame,
+            result_params: code.result_params,
+            overloads: code.overloads,
+        }
+    }
+}
+
+impl LambdaInfo {
+    /// The lambda's code, to change: this copy's own from then on.
+    pub fn code_mut(&mut self) -> &mut LambdaCode {
+        std::sync::Arc::make_mut(&mut self.code)
+    }
+
+    /// The lambda's code, to read while this copy's own fields change.
+    pub fn code(&self) -> std::sync::Arc<LambdaCode> {
+        std::sync::Arc::clone(&self.code)
+    }
+
+    /// Whether `other` is a copy of the same lambda's code.
+    pub fn shares_code_with(&self, other: &Self) -> bool {
+        std::sync::Arc::ptr_eq(&self.code, &other.code)
+    }
 }
 
 impl LambdaInfo {
@@ -746,14 +1073,746 @@ impl FrameLink {
     };
 }
 
+/// What a [`Family`] knows of a function or type declared in a body.
+#[derive(Clone)]
+pub enum FamilyMember {
+    /// Its value: the declaration has run.
+    Declared(crate::val::Val),
+    /// What stands in for it on another VM, which got code of the call
+    /// before the declaration ran.
+    StandIn(crate::val::Val),
+}
+
+/// The functions and types one call of a body has declared, for the closures
+/// that call made before a declaration their code reaches. Such a closure
+/// holds the record, not a copy of what is in it, so it finds a later
+/// declaration wherever it has gone by then: out of the call, into a
+/// collection, to another VM. `parent` is the record of the call whose code
+/// that body was written in.
+///
+/// Only a call that makes such a closure has one.
+///
+/// A record holds its members and a closure holds its record, so a member
+/// that held a closure of its own record as closures are held would keep
+/// both for good. So would two records whose members hold a closure of
+/// each other's. A closure inside a member (one the member captured, in a
+/// variable or in a collection there) therefore holds a record in a way
+/// that doesn't keep it (`Link::Stored`) when that record is the member's
+/// own, one above it, or one of its group; `find` gives the closure with
+/// the record held again. Records whose members reach each other are one
+/// group: every closure of any of them keeps them all, and they are freed
+/// together.
+pub struct Family {
+    table: Link,
+    parent: Option<Arc<Family>>,
+    /// The group of the record's call. `None` in a closure inside a member
+    /// that doesn't keep the record.
+    group: Option<Arc<Group>>,
+}
+
+/// How a closure holds what a call declared.
+#[derive(Clone)]
+enum Link {
+    /// As a closure that code can call does.
+    Held(Arc<Table>),
+    /// As one inside a member does, when the member's record or its group
+    /// keeps the declarations.
+    Stored(std::sync::Weak<Table>),
+}
+
+/// What a call declared. A body declares a handful, so a list does.
+#[derive(Default)]
+struct Table {
+    members: parking_lot::Mutex<Vec<Member>>,
+    /// Whether a closure in a member holds a record as `Link::Held`: one
+    /// that this record keeps. Only such a record leads to other groups.
+    keeps: std::sync::atomic::AtomicBool,
+}
+
+/// Records that are freed together. Each call's record starts in a group
+/// of its own.
+#[derive(Default)]
+struct Group {
+    /// Its records, once it holds more than the one it was made for.
+    tables: parking_lot::Mutex<Vec<Arc<Table>>>,
+    /// The group this one became part of.
+    into: parking_lot::Mutex<Option<Arc<Group>>>,
+}
+
+impl Group {
+    /// The group this one is part of by now: itself, until it joins one.
+    fn joined(self: &Arc<Self>) -> Arc<Group> {
+        let Some(mut group) = self.into.lock().clone() else {
+            return Arc::clone(self);
+        };
+        let mut passed = false;
+        loop {
+            let into = group.into.lock().clone();
+            match into {
+                Some(into) => {
+                    group = into;
+                    passed = true;
+                }
+                None => break,
+            }
+        }
+        if passed {
+            *self.into.lock() = Some(Arc::clone(&group));
+        }
+        group
+    }
+}
+
+struct Member {
+    /// The name the declaration has in its namespace (`b@f`).
+    name: Box<str>,
+    known: FamilyMember,
+    /// Whether a closure in `known` holds a record as `Link::Stored`.
+    relinked: bool,
+}
+
+impl Member {
+    fn value(&self) -> &crate::val::Val {
+        match &self.known {
+            FamilyMember::Declared(value) | FamilyMember::StandIn(value) => value,
+        }
+    }
+
+    fn relink(&mut self, value: crate::val::Val) {
+        match &mut self.known {
+            FamilyMember::Declared(known) | FamilyMember::StandIn(known) => *known = value,
+        }
+        self.relinked = true;
+    }
+}
+
+/// What the closures in a value about to be a member hold.
+enum Holds {
+    /// No record.
+    Nothing,
+    /// The member's own record or one above it only.
+    Own,
+    /// Some other record, or more than is looked at.
+    Others,
+}
+
+/// A group met while looking for the records a member reaches.
+struct Reached {
+    group: Arc<Group>,
+    /// Its record, for a group that has only the one it was made for.
+    only: Option<Arc<Table>>,
+    /// Its records whose members were looked through.
+    looked_in: Vec<Arc<Table>>,
+    /// The groups its members hold closures of, by index.
+    to: Vec<usize>,
+    /// Whether it reaches the group of the member's record.
+    joins: bool,
+}
+
+impl fmt::Debug for Family {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self.with_members(|members| members.len()) {
+            Some(declared) => write!(f, "Family({declared} declared)"),
+            None => write!(f, "Family(freed)"),
+        }
+    }
+}
+
+impl Family {
+    /// The longest collection of a member that is looked into for closures
+    /// that hold a record. A closure in a longer one holds its record as
+    /// any closure does.
+    const HELD_VALUES: usize = 4096;
+
+    /// How many values of a member are looked at in all. A member that
+    /// holds more is stored as it is.
+    const LOOKED_AT: usize = 4 * Self::HELD_VALUES;
+
+    /// How many groups are looked through for a way back to a member's
+    /// record. Past that the groups stay apart.
+    const REACHED: usize = Self::HELD_VALUES;
+
+    pub fn new(parent: Option<Arc<Family>>) -> Arc<Self> {
+        Arc::new(Self {
+            table: Link::Held(Arc::default()),
+            parent,
+            group: Some(Arc::default()),
+        })
+    }
+
+    pub fn parent(&self) -> Option<&Arc<Family>> {
+        self.parent.as_ref()
+    }
+
+    fn key(&self) -> *const Table {
+        match &self.table {
+            Link::Held(table) => Arc::as_ptr(table),
+            Link::Stored(table) => table.as_ptr(),
+        }
+    }
+
+    /// Whether `other` is the record of the same call: this one or a copy.
+    pub fn same(&self, other: &Family) -> bool {
+        self.key() == other.key()
+    }
+
+    fn with_members<R>(&self, read: impl FnOnce(&mut Vec<Member>) -> R) -> Option<R> {
+        match &self.table {
+            Link::Held(table) => Some(read(&mut table.members.lock())),
+            Link::Stored(table) => Some(read(&mut table.upgrade()?.members.lock())),
+        }
+    }
+
+    /// Whether nothing was declared or stood in for here.
+    pub fn is_empty(&self) -> bool {
+        self.with_members(|members| members.is_empty())
+            .unwrap_or(true)
+    }
+
+    /// Whether the call has declared `name`.
+    pub fn holds(&self, name: &str) -> bool {
+        self.with_members(|members| {
+            members.iter().any(|member| {
+                &*member.name == name && matches!(member.known, FamilyMember::Declared(_))
+            })
+        })
+        .unwrap_or(false)
+    }
+
+    /// The call declared `name`.
+    pub fn declare(&self, name: &str, value: crate::val::Val) {
+        self.set(name, FamilyMember::Declared(value), |_| true);
+    }
+
+    /// `value` stands in for `name` until the call declares it.
+    pub fn stand_in(&self, name: &str, value: crate::val::Val) {
+        self.set(name, FamilyMember::StandIn(value), |known| {
+            matches!(known, FamilyMember::StandIn(_))
+        });
+    }
+
+    fn set(&self, name: &str, to: FamilyMember, replaces: impl Fn(&FamilyMember) -> bool) {
+        let (FamilyMember::Declared(value) | FamilyMember::StandIn(value)) = &to;
+        let mut keeps = false;
+        let stored = match self.join(value) {
+            Holds::Nothing => None,
+            holds => {
+                let own = match holds {
+                    Holds::Others => self.group.as_ref().map(Group::joined),
+                    _ => None,
+                };
+                let kept = |held: &Family| self.above(held) || Self::grouped(held, own.as_ref());
+                let stored = Self::relinked(value, &|family| Self::stored(family, &kept));
+                keeps =
+                    matches!(holds, Holds::Others) && Self::keeps(stored.as_ref().unwrap_or(value));
+                stored
+            }
+        };
+        let (known, relinked) = match stored {
+            Some(value) => (
+                match to {
+                    FamilyMember::Declared(_) => FamilyMember::Declared(value),
+                    FamilyMember::StandIn(_) => FamilyMember::StandIn(value),
+                },
+                true,
+            ),
+            None => (to, false),
+        };
+        let Link::Held(table) = &self.table else {
+            return;
+        };
+        let mut members = table.members.lock();
+        match members.iter_mut().find(|member| &*member.name == name) {
+            Some(member) => {
+                if replaces(&member.known) {
+                    member.known = known;
+                    member.relinked = relinked;
+                }
+            }
+            None => members.push(Member {
+                name: name.into(),
+                known,
+                relinked,
+            }),
+        }
+        // Under the lock, so a group joining meanwhile doesn't unset it.
+        if keeps {
+            table
+                .keeps
+                .store(true, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+
+    /// What this record, or failing that the nearest one above it, knows of
+    /// `name`, with the record that knows it. A stand-in gives way to what
+    /// any of them knows of the declaration itself.
+    pub fn find(self: &Arc<Self>, name: &str) -> Option<(FamilyMember, Arc<Family>)> {
+        let mut stand_in = None;
+        let mut family = self;
+        loop {
+            let known = family
+                .with_members(|members| {
+                    members
+                        .iter()
+                        .find(|member| &*member.name == name)
+                        .map(|member| (member.known.clone(), member.relinked))
+                })
+                .flatten();
+            let found = |held: &Arc<Family>| family.found(held);
+            let known = known.map(|(known, relinked)| match known {
+                _ if !relinked => known,
+                FamilyMember::Declared(value) => {
+                    FamilyMember::Declared(Self::relinked(&value, &found).unwrap_or(value))
+                }
+                FamilyMember::StandIn(value) => {
+                    FamilyMember::StandIn(Self::relinked(&value, &found).unwrap_or(value))
+                }
+            });
+            match known {
+                Some(FamilyMember::StandIn(_)) if stand_in.is_none() => {
+                    stand_in = known.map(|known| (known, Arc::clone(family)));
+                }
+                Some(FamilyMember::StandIn(_)) | None => {}
+                Some(known) => return Some((known, Arc::clone(family))),
+            }
+            match &family.parent {
+                Some(parent) => family = parent,
+                None => return stand_in,
+            }
+        }
+    }
+
+    /// Whether `held` is this record or one above it.
+    fn above(&self, held: &Family) -> bool {
+        let mut above = Some(self);
+        while let Some(record) = above {
+            if record.same(held) {
+                return true;
+            }
+            above = record.parent.as_deref();
+        }
+        false
+    }
+
+    /// Whether the record `held` is of the group `own`.
+    fn grouped(held: &Family, own: Option<&Arc<Group>>) -> bool {
+        match (&held.group, own) {
+            (Some(group), Some(own)) => Arc::ptr_eq(&group.joined(), own),
+            _ => false,
+        }
+    }
+
+    /// `family` as a closure inside a member holds it: each record of it
+    /// and of those above it that is `kept` without the closure is held as
+    /// `Link::Stored`. `None` when none is.
+    fn stored(family: &Arc<Family>, kept: &dyn Fn(&Family) -> bool) -> Option<Arc<Family>> {
+        let parent = family
+            .parent
+            .as_ref()
+            .and_then(|parent| Self::stored(parent, kept));
+        let table = match &family.table {
+            Link::Held(table) if kept(family) => Some(Link::Stored(Arc::downgrade(table))),
+            _ => None,
+        };
+        if table.is_none() && parent.is_none() {
+            return None;
+        }
+        Some(Arc::new(Self {
+            group: match table {
+                Some(_) => None,
+                None => family.group.clone(),
+            },
+            table: table.unwrap_or_else(|| family.table.clone()),
+            parent: parent.or_else(|| family.parent.clone()),
+        }))
+    }
+
+    /// `held`, which a closure inside a member of this record holds, as a
+    /// closure that code can call holds it. `None` when it is that already.
+    fn found(self: &Arc<Self>, held: &Arc<Family>) -> Option<Arc<Family>> {
+        match &held.table {
+            Link::Stored(table) => {
+                let mut above = Some(self);
+                while let Some(record) = above {
+                    if record.key() == table.as_ptr() {
+                        return Some(Arc::clone(record));
+                    }
+                    above = record.parent.as_ref();
+                }
+                Some(Arc::new(Self {
+                    table: Link::Held(table.upgrade()?),
+                    parent: held
+                        .parent
+                        .as_ref()
+                        .map(|parent| self.found(parent).unwrap_or_else(|| Arc::clone(parent))),
+                    group: self.group.clone(),
+                }))
+            }
+            Link::Held(_) => {
+                let parent = self.found(held.parent.as_ref()?)?;
+                Some(Arc::new(Self {
+                    table: held.table.clone(),
+                    parent: Some(parent),
+                    group: held.group.clone(),
+                }))
+            }
+        }
+    }
+
+    /// Make one group of this record's and each group that `value`, about
+    /// to be a member of this record, reaches it back through: the records
+    /// whose members hold a closure of this one, at any remove. From then
+    /// on their members hold each other's closures as `Link::Stored`.
+    /// Gives what the closures in `value` hold.
+    fn join(&self, value: &crate::val::Val) -> Holds {
+        let mut left = Self::LOOKED_AT;
+        let mut held = Vec::new();
+        let mut holds = Holds::Nothing;
+        Self::held_in(value, &mut left, &mut |family, kept| {
+            if kept && !self.above(family) {
+                held.push(Arc::clone(family));
+            } else if matches!(holds, Holds::Nothing) {
+                holds = Holds::Own;
+            }
+        });
+        if left == 0 || !held.is_empty() {
+            holds = Holds::Others;
+        }
+        let (Some(own), Link::Held(table)) = (&self.group, &self.table) else {
+            return holds;
+        };
+        if held.is_empty() || left == 0 {
+            return holds;
+        }
+        let mut reached = vec![Reached {
+            group: own.joined(),
+            only: Some(Arc::clone(table)),
+            looked_in: vec![Arc::clone(table)],
+            to: Vec::new(),
+            joins: true,
+        }];
+        if Self::reach(held, &mut reached, &mut left).is_none() {
+            return holds;
+        }
+        // A group joins when a member of it holds a closure of this
+        // record's group or of a group that joins.
+        let mut from: Vec<Vec<usize>> = vec![Vec::new(); reached.len()];
+        for (index, group) in reached.iter().enumerate() {
+            for &to in &group.to {
+                from[to].push(index);
+            }
+        }
+        let mut joined = vec![0];
+        while let Some(to) = joined.pop() {
+            for &index in &from[to] {
+                if !reached[index].joins {
+                    reached[index].joins = true;
+                    joined.push(index);
+                }
+            }
+        }
+        if !reached[1..].iter().any(|group| group.joins) {
+            return holds;
+        }
+
+        static JOINING: parking_lot::Mutex<()> = parking_lot::Mutex::new(());
+        let _joining = JOINING.lock();
+        // Each group as it is by now, once. The one with the most records
+        // takes the others'.
+        let mut groups: Vec<(Arc<Group>, Option<Arc<Table>>, usize)> = Vec::new();
+        let mut known: AHashSet<*const Group> = AHashSet::new();
+        let mut looked_in = Vec::new();
+        for group in reached.into_iter().filter(|group| group.joins) {
+            looked_in.extend(group.looked_in);
+            let joined = group.group.joined();
+            if known.insert(Arc::as_ptr(&joined)) {
+                let records = joined.tables.lock().len();
+                groups.push((joined, group.only, records));
+            }
+        }
+        let Some(most) = (0..groups.len()).max_by_key(|&index| groups[index].2) else {
+            return holds;
+        };
+        let (into, only, _) = groups.swap_remove(most);
+        {
+            let mut tables = into.tables.lock();
+            if tables.is_empty() {
+                tables.extend(only);
+            }
+            for (group, only, _) in groups {
+                let mut moved = std::mem::take(&mut *group.tables.lock());
+                if moved.is_empty() {
+                    moved.extend(only);
+                }
+                tables.extend(moved);
+                *group.into.lock() = Some(Arc::clone(&into));
+            }
+        }
+        let kept = |held: &Family| Self::grouped(held, Some(&into));
+        let stored = |family: &Arc<Family>| Self::stored(family, &kept);
+        for table in &looked_in {
+            let mut members = table.members.lock();
+            for member in members.iter_mut() {
+                if let Some(value) = Self::relinked(member.value(), &stored) {
+                    member.relink(value);
+                }
+            }
+            let keeps = members.iter().any(|member| Self::keeps(member.value()));
+            table
+                .keeps
+                .store(keeps, std::sync::atomic::Ordering::Relaxed);
+        }
+        holds
+    }
+
+    /// Whether a closure in `value` holds a record as `Link::Held`, or
+    /// `value` holds more than is looked at.
+    fn keeps(value: &crate::val::Val) -> bool {
+        let mut left = Self::LOOKED_AT;
+        let mut keeps = false;
+        Self::held_in(value, &mut left, &mut |_, kept| keeps |= kept);
+        keeps || left == 0
+    }
+
+    /// Add to `reached` the group of each record in `held`, which a member
+    /// holds closures of, and each group the members of those hold closures
+    /// of in turn, with what each leads to. `None` past `REACHED` groups or
+    /// `LOOKED_AT` values.
+    fn reach(held: Vec<Arc<Family>>, reached: &mut Vec<Reached>, left: &mut usize) -> Option<()> {
+        let keeps = |table: &Arc<Table>| table.keeps.load(std::sync::atomic::Ordering::Relaxed);
+        let mut known: AHashMap<*const Group, usize> = reached
+            .iter()
+            .enumerate()
+            .map(|(index, group)| (Arc::as_ptr(&group.group), index))
+            .collect();
+        let mut pending: Vec<(Option<usize>, Arc<Family>)> =
+            held.into_iter().map(|family| (None, family)).collect();
+        while let Some((from, family)) = pending.pop() {
+            let Link::Held(table) = &family.table else {
+                return None;
+            };
+            let group = family.group.as_ref()?.joined();
+            let index = match known.get(&Arc::as_ptr(&group)) {
+                Some(&index) => index,
+                None => {
+                    if reached.len() >= Self::REACHED {
+                        return None;
+                    }
+                    let (only, looked_in): (_, Vec<Arc<Table>>) = {
+                        let tables = group.tables.lock();
+                        if tables.is_empty() {
+                            let own = keeps(table).then(|| Arc::clone(table));
+                            (Some(Arc::clone(table)), own.into_iter().collect())
+                        } else {
+                            let kept = tables.iter().filter(|table| keeps(table));
+                            (None, kept.cloned().collect())
+                        }
+                    };
+                    let index = reached.len();
+                    known.insert(Arc::as_ptr(&group), index);
+                    for table in &looked_in {
+                        let values: Vec<crate::val::Val> = table
+                            .members
+                            .lock()
+                            .iter()
+                            .map(|member| member.value().clone())
+                            .collect();
+                        for value in &values {
+                            Self::held_in(value, left, &mut |family, kept| {
+                                if kept {
+                                    pending.push((Some(index), Arc::clone(family)));
+                                }
+                            });
+                        }
+                        if *left == 0 {
+                            return None;
+                        }
+                    }
+                    reached.push(Reached {
+                        group,
+                        only,
+                        looked_in,
+                        to: Vec::new(),
+                        joins: false,
+                    });
+                    index
+                }
+            };
+            if let Some(from) = from
+                && from != index
+            {
+                reached[from].to.push(index);
+            }
+        }
+        Some(())
+    }
+
+    /// Each record that a closure in `value` holds, its own and those
+    /// above it, and whether it keeps it (`Link::Held`). Looks where
+    /// `relinked` does.
+    fn held_in(
+        value: &crate::val::Val,
+        left: &mut usize,
+        holds: &mut dyn FnMut(&Arc<Family>, bool),
+    ) {
+        Self::held_within(value, 0, left, holds);
+    }
+
+    fn held_within(
+        value: &crate::val::Val,
+        depth: usize,
+        left: &mut usize,
+        holds: &mut dyn FnMut(&Arc<Family>, bool),
+    ) {
+        use crate::val::Val;
+        if *left == 0 || depth > 32 {
+            *left = 0;
+            return;
+        }
+        *left -= 1;
+        match value {
+            Val::Box(boxed) => {
+                let Some(lambda) = boxed.as_any().downcast_ref::<LambdaInfo>() else {
+                    return;
+                };
+                let mut family = lambda.family.as_ref();
+                while let Some(record) = family {
+                    holds(record, matches!(record.table, Link::Held(_)));
+                    family = record.parent.as_ref();
+                }
+                for held in lambda.closure_env.values() {
+                    Self::held_within(held, depth + 1, left, holds);
+                }
+            }
+            Val::Vec(items) if items.len() <= Self::HELD_VALUES => {
+                for item in items.iter() {
+                    Self::held_within(item, depth + 1, left, holds);
+                }
+            }
+            Val::Map(entries) if entries.len() <= Self::HELD_VALUES => {
+                for (_, item) in entries.iter() {
+                    Self::held_within(item, depth + 1, left, holds);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// `value` with the record of each closure in it changed by `to`: the
+    /// closure itself, those it captured, those in the collections it
+    /// captured. `None` when none changes, or when `value` holds more than
+    /// `LOOKED_AT` values: then it is left whole, so what `find` looks
+    /// through is what `set` did.
+    fn relinked(
+        value: &crate::val::Val,
+        to: &dyn Fn(&Arc<Family>) -> Option<Arc<Family>>,
+    ) -> Option<crate::val::Val> {
+        let mut left = Self::LOOKED_AT;
+        let relinked = Self::relinked_within(value, to, 0, &mut left);
+        if left == 0 { None } else { relinked }
+    }
+
+    fn relinked_within(
+        value: &crate::val::Val,
+        to: &dyn Fn(&Arc<Family>) -> Option<Arc<Family>>,
+        depth: usize,
+        left: &mut usize,
+    ) -> Option<crate::val::Val> {
+        use crate::val::Val;
+        if *left == 0 || depth > 32 {
+            *left = 0;
+            return None;
+        }
+        *left -= 1;
+        match value {
+            Val::Box(boxed) => {
+                let lambda = boxed.as_any().downcast_ref::<LambdaInfo>()?;
+                let family = lambda.family.as_ref().and_then(to);
+                let mut changed: Vec<(String, Val)> = Vec::new();
+                for (name, held) in &lambda.closure_env {
+                    if let Some(held) = Self::relinked_within(held, to, depth + 1, left) {
+                        changed.push((name.clone(), held));
+                    }
+                }
+                if family.is_none() && changed.is_empty() {
+                    return None;
+                }
+                let mut lambda = lambda.clone();
+                if family.is_some() {
+                    lambda.family = family;
+                }
+                if !changed.is_empty() {
+                    lambda.closure_env.extend(changed);
+                }
+                Some(Val::Box(Box::new(lambda)))
+            }
+            Val::Vec(items) if items.len() <= Self::HELD_VALUES => {
+                let mut changed = None;
+                for (index, item) in items.iter().enumerate() {
+                    if let Some(item) = Self::relinked_within(item, to, depth + 1, left) {
+                        Arc::make_mut(changed.get_or_insert_with(|| Arc::clone(items)))[index] =
+                            item;
+                    }
+                    if *left == 0 {
+                        break;
+                    }
+                }
+                changed.map(Val::Vec)
+            }
+            Val::Map(entries) if entries.len() <= Self::HELD_VALUES => {
+                let mut changed = None;
+                for (key, item) in entries.iter() {
+                    if let Some(item) = Self::relinked_within(item, to, depth + 1, left) {
+                        Arc::make_mut(changed.get_or_insert_with(|| Arc::clone(entries)))
+                            .insert(key.clone(), item);
+                    }
+                    if *left == 0 {
+                        break;
+                    }
+                }
+                changed.map(Val::Map)
+            }
+            _ => None,
+        }
+    }
+}
+
+impl BytecodeProgram {
+    /// The bodies a call of `lambda` may run: its instructions and, for a
+    /// lambda with overloads, those of each of its signatures.
+    pub fn lambda_bodies<'a>(
+        &'a self,
+        lambda: &'a LambdaInfo,
+    ) -> impl Iterator<Item = &'a [Instruction]> + 'a {
+        let overloads = lambda.overloads.as_deref();
+        let signatures = if overloads.is_some() {
+            self.functions.len()
+        } else {
+            0
+        };
+        std::iter::once(lambda.instructions.as_slice()).chain(
+            self.functions
+                .iter()
+                .take(signatures)
+                .filter(move |function| Some(function.name.as_str()) == overloads)
+                .map(|function| function.instructions.as_slice()),
+        )
+    }
+}
+
 impl PartialEq for LambdaInfo {
     fn eq(&self, other: &Self) -> bool {
+        // Copies of one lambda differ only in what equality leaves out.
+        if self.shares_code_with(other) {
+            return true;
+        }
         self.parameters == other.parameters
             && self.instructions == other.instructions
             && self.register_count == other.register_count
             && self.capture_vars == other.capture_vars
             && self.defining_namespace == other.defining_namespace
             && self.result_params == other.result_params
+            && self.overloads == other.overloads
         // Skip closure_env comparison for now
     }
 }
@@ -767,6 +1826,7 @@ impl std::hash::Hash for LambdaInfo {
         self.register_count.hash(state);
         self.capture_vars.hash(state);
         self.result_params.hash(state);
+        self.overloads.hash(state);
         // Skip closure_env for hashing
     }
 }
@@ -785,6 +1845,7 @@ impl Ord for LambdaInfo {
             .then_with(|| self.register_count.cmp(&other.register_count))
             .then_with(|| self.capture_vars.cmp(&other.capture_vars))
             .then_with(|| self.result_params.cmp(&other.result_params))
+            .then_with(|| self.overloads.cmp(&other.overloads))
         // Skip closure_env for ordering
     }
 }
@@ -1107,6 +2168,16 @@ pub struct BytecodeProgram {
     /// For each function with a parameter declared `Result`, which ones are.
     /// Such a parameter receives its argument as it is, an Err included.
     pub result_params: AHashMap<FunctionId, Vec<bool>>,
+    /// The functions declared in a body whose closure can run a call by
+    /// its own code instead of through the function registered under its
+    /// name, by that name: for each parameter, the type an argument must
+    /// already have (empty for any). A call with other arguments needs what
+    /// the function's dispatch does, such as an arrow or an arity error.
+    #[serde(default)]
+    pub direct_locals: AHashMap<String, Vec<String>>,
+    /// Each declared type's kind, by qualified name: records, enums and
+    /// their variants, newtypes, aliases and unions.
+    pub type_meta: AHashMap<String, TypeMeta>,
     /// Content-hash index over `constants` so `add_constant` dedup is O(1)
     /// instead of a linear scan (which made pool construction quadratic on
     /// large programs). Values are candidate ids sharing a hash; equality is
@@ -1347,12 +2418,28 @@ impl fmt::Display for Instruction {
                 object,
                 property,
                 value,
-            } => write!(f, "DYNAMIC_DOT_SET r{}, r{}, r{}", object, property, value),
+                back,
+            } => write!(
+                f,
+                "DYNAMIC_DOT_SET{} r{}, r{}, r{}",
+                if *back { "_BACK" } else { "" },
+                object,
+                property,
+                value
+            ),
             Instruction::DotSet {
                 object,
                 property,
                 value,
-            } => write!(f, "DOT_SET r{}, c{}, r{}", object, property, value),
+                back,
+            } => write!(
+                f,
+                "DOT_SET{} r{}, c{}, r{}",
+                if *back { "_BACK" } else { "" },
+                object,
+                property,
+                value
+            ),
             Instruction::VecAppend { vec, value } => {
                 write!(f, "VEC_APPEND r{}, r{}", vec, value)
             }
@@ -1563,6 +2650,8 @@ impl BytecodeProgram {
             constraint_types: Vec::new(),
             local_functions: AHashSet::new(),
             result_params: AHashMap::new(),
+            direct_locals: AHashMap::new(),
+            type_meta: AHashMap::new(),
             constant_index: AHashMap::new(),
             jit_shared: JitShareSlot::default(),
         }
@@ -1737,6 +2826,62 @@ impl BytecodeProgram {
                 .unwrap_or(false)
     }
 
+    /// The kind of the type `name` comes to through aliases of declared
+    /// types: an alias of a record is a record.
+    pub fn resolved_type_kind(&self, name: &str) -> Option<&TypeKind> {
+        let mut kind = &self.type_meta.get(name)?.kind;
+        for _ in 0..32 {
+            match kind {
+                TypeKind::Alias { target } => match self.type_meta.get(target.as_str()) {
+                    Some(meta) => kind = &meta.kind,
+                    None => return Some(kind),
+                },
+                _ => return Some(kind),
+            }
+        }
+        None
+    }
+
+    /// How a runtime check reads a value tagged `name`. A tag of no type
+    /// declared here is a variant by its `Enum.Variant` form, and otherwise
+    /// `Unknown`, for the caller to read by shape.
+    pub fn tag_class(&self, name: &str) -> TagClass {
+        if name == "::hot::type/FunctionAlias" {
+            return TagClass::Other;
+        }
+        match self.resolved_type_kind(name) {
+            Some(TypeKind::Struct { .. }) => TagClass::Record,
+            Some(TypeKind::Newtype { .. }) => TagClass::Newtype,
+            Some(TypeKind::Variant { .. }) => TagClass::Variant,
+            // A union's constructor tags record data with the union's name.
+            Some(kind @ TypeKind::Union { .. }) => {
+                if self.is_record_kind(kind, 0) {
+                    TagClass::Record
+                } else {
+                    TagClass::Other
+                }
+            }
+            Some(_) => TagClass::Other,
+            None if crate::val::names_variant(name) => TagClass::Variant,
+            None => TagClass::Unknown,
+        }
+    }
+
+    /// Whether values of `kind` are records: a record type, or a union of
+    /// them, a union member included (`ABC type AB | C`).
+    fn is_record_kind(&self, kind: &TypeKind, depth: usize) -> bool {
+        match kind {
+            TypeKind::Struct { .. } => true,
+            TypeKind::Union { members } if !members.is_empty() && depth < 16 => {
+                members.iter().all(|member| {
+                    self.resolved_type_kind(member)
+                        .is_some_and(|kind| self.is_record_kind(kind, depth + 1))
+                })
+            }
+            _ => false,
+        }
+    }
+
     /// Get the size in bytes of the bytecode program
     pub fn size_bytes(&self) -> usize {
         // Rough estimate - could be more precise
@@ -1820,6 +2965,439 @@ pub struct CompilationStats {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn closure(
+        family: Option<&Arc<Family>>,
+        closure_env: AHashMap<String, crate::val::Val>,
+    ) -> LambdaInfo {
+        let mut lambda = LambdaInfo::from(LambdaParts {
+            parameters: vec![],
+            instructions: vec![],
+            register_count: 0,
+            moves: Vec::new(),
+            capture_vars: closure_env.keys().cloned().collect(),
+            closure_env,
+            defining_namespace: "::t".to_string(),
+            is_lazy_param: false,
+            structural_hash_cache: Default::default(),
+            defining_frame: None,
+            result_params: Vec::new(),
+            overloads: None,
+        });
+        lambda.family = family.cloned();
+        lambda
+    }
+
+    fn family_of(value: &crate::val::Val) -> Option<Arc<Family>> {
+        let crate::val::Val::Box(boxed) = value else {
+            return None;
+        };
+        boxed.as_any().downcast_ref::<LambdaInfo>()?.family.clone()
+    }
+
+    fn held<'a>(value: &'a crate::val::Val, name: &str) -> &'a crate::val::Val {
+        let crate::val::Val::Box(boxed) = value else {
+            panic!("not a closure");
+        };
+        &boxed
+            .as_any()
+            .downcast_ref::<LambdaInfo>()
+            .unwrap()
+            .closure_env[name]
+    }
+
+    /// A member that captured closures of the record it is declared in (in
+    /// a variable, in a Vec, inside another closure) doesn't keep the
+    /// record alive, and reads back with the record in each of them.
+    /// A copy of a closure shares what it captured, so copying one that
+    /// captured a closure that captured a closure, and so on, does not copy
+    /// the whole chain. A copy that changes its captures has its own from
+    /// then on.
+    #[test]
+    fn a_copy_of_a_closure_shares_its_captures_until_one_changes() {
+        use crate::val::Val;
+        let inner = closure(None, AHashMap::from([("n".to_string(), Val::Int(1))]));
+        let outer = closure(
+            None,
+            AHashMap::from([("inner".to_string(), Val::Box(Box::new(inner)))]),
+        );
+        let mut copy = outer.clone();
+        assert!(copy.closure_env.shared_with(&outer.closure_env));
+        // Reading does not take a copy.
+        assert!(copy.closure_env.contains_key("inner"));
+        assert_eq!(copy.closure_env.len(), 1);
+        assert!(copy.closure_env.shared_with(&outer.closure_env));
+
+        copy.closure_env.insert("more".to_string(), Val::Int(2));
+        assert!(!copy.closure_env.shared_with(&outer.closure_env));
+        assert_eq!(copy.closure_env.len(), 2);
+        assert_eq!(outer.closure_env.len(), 1);
+
+        let mut cleared = outer.clone();
+        cleared.closure_env.clear();
+        assert!(cleared.closure_env.is_empty());
+        assert_eq!(outer.closure_env.len(), 1);
+    }
+
+    #[test]
+    fn a_family_is_freed_when_a_member_holds_its_closures() {
+        use crate::val::Val;
+        let family = Family::new(None);
+        let ahead = Val::Box(Box::new(closure(Some(&family), AHashMap::new())));
+        let mut inner_env = AHashMap::new();
+        inner_env.insert("cb".to_string(), ahead.clone());
+        let wraps = Val::Box(Box::new(closure(None, inner_env)));
+        let mut env = AHashMap::new();
+        env.insert("cb".to_string(), ahead.clone());
+        env.insert(
+            "cbs".to_string(),
+            Val::Vec(Arc::new(vec![Val::Int(1), ahead.clone()].into())),
+        );
+        env.insert("wraps".to_string(), wraps);
+        env.insert("n".to_string(), Val::Int(7));
+        family.declare("use@f", Val::Box(Box::new(closure(None, env))));
+        drop(ahead);
+
+        let (found, at) = family.find("use@f").expect("declared");
+        assert!(Arc::ptr_eq(&at, &family));
+        let FamilyMember::Declared(found) = found else {
+            panic!("not declared");
+        };
+        let holds = |value: &Val| family_of(value).is_some_and(|own| Arc::ptr_eq(&own, &family));
+        assert!(holds(held(&found, "cb")));
+        assert!(holds(held(held(&found, "wraps"), "cb")));
+        let Val::Vec(items) = held(&found, "cbs") else {
+            panic!("not a Vec");
+        };
+        assert!(holds(&items[1]));
+        assert_eq!(held(&found, "n"), &Val::Int(7));
+
+        let alive = Arc::downgrade(&family);
+        drop((found, at, family));
+        assert!(alive.upgrade().is_none(), "the record outlived its holders");
+    }
+
+    /// A closure in a collection too long to look into keeps its record. One
+    /// the member captured next to such a collection doesn't keep the record
+    /// alive.
+    #[test]
+    fn a_long_collection_of_a_family_member_is_not_looked_into() {
+        use crate::val::Val;
+        let family = Family::new(None);
+        let ahead = Val::Box(Box::new(closure(Some(&family), AHashMap::new())));
+        let mut items = vec![Val::Int(0); Family::HELD_VALUES + 8];
+        items.push(ahead.clone());
+        let mut env = AHashMap::new();
+        env.insert("xs".to_string(), Val::Vec(Arc::new(items.into())));
+        family.declare("use@f", Val::Box(Box::new(closure(None, env))));
+        let Some((FamilyMember::Declared(found), _)) = family.find("use@f") else {
+            panic!("not declared");
+        };
+        let Val::Vec(items) = held(&found, "xs") else {
+            panic!("not a Vec");
+        };
+        let own = family_of(items.last().unwrap()).expect("a record");
+        assert!(Arc::ptr_eq(&own, &family));
+        drop(found);
+
+        let family = Family::new(None);
+        let ahead = Val::Box(Box::new(closure(Some(&family), AHashMap::new())));
+        let rows = vec![Val::Int(0); Family::LOOKED_AT + 8];
+        let mut env = AHashMap::new();
+        env.insert("rows".to_string(), Val::Vec(Arc::new(rows.into())));
+        env.insert("cb".to_string(), ahead);
+        family.declare("use@f", Val::Box(Box::new(closure(None, env))));
+        let Some((FamilyMember::Declared(found), _)) = family.find("use@f") else {
+            panic!("not declared");
+        };
+        let own = family_of(held(&found, "cb")).expect("a record");
+        assert!(Arc::ptr_eq(&own, &family));
+        let alive = Arc::downgrade(&family);
+        drop((found, own, family));
+        assert!(alive.upgrade().is_none(), "the record outlived its holders");
+    }
+
+    /// A member with more values in short collections than are looked at
+    /// is stored as it is: what it holds still has its record.
+    #[test]
+    fn a_large_family_member_is_stored_whole() {
+        use crate::val::Val;
+        let family = Family::new(None);
+        let ahead = Val::Box(Box::new(closure(Some(&family), AHashMap::new())));
+        let short = Val::Vec(Arc::new(vec![Val::Int(0); Family::HELD_VALUES].into()));
+        let mut env = AHashMap::new();
+        for index in 0..5 {
+            env.insert(format!("xs{index}"), short.clone());
+        }
+        env.insert("cb".to_string(), ahead);
+        family.declare("use@f", Val::Box(Box::new(closure(None, env))));
+        let stored = family.with_members(|members| members[0].relinked);
+        assert_eq!(stored, Some(false));
+        let Some((FamilyMember::Declared(found), _)) = family.find("use@f") else {
+            panic!("not declared");
+        };
+        let own = family_of(held(&found, "cb")).expect("a record");
+        assert!(Arc::ptr_eq(&own, &family));
+    }
+
+    /// A member that holds a closure a call below returned, whose own
+    /// record is under the member's, doesn't keep either alive; nor does a
+    /// member down there that holds a closure of the record above. Each
+    /// reads back with its records in place.
+    #[test]
+    fn a_family_is_freed_when_a_member_holds_a_closure_of_a_record_below() {
+        use crate::val::Val;
+        let family = Family::new(None);
+        let below = Family::new(Some(Arc::clone(&family)));
+        let ahead = Val::Box(Box::new(closure(Some(&family), AHashMap::new())));
+        let mut env = AHashMap::new();
+        env.insert("cb".to_string(), ahead.clone());
+        below.declare("ib@g", Val::Box(Box::new(closure(None, env))));
+        let returned = Val::Box(Box::new(closure(Some(&below), AHashMap::new())));
+        let mut env = AHashMap::new();
+        env.insert("h".to_string(), returned.clone());
+        env.insert("cb".to_string(), ahead.clone());
+        family.declare("use@f", Val::Box(Box::new(closure(None, env))));
+        drop((ahead, returned));
+
+        let Some((FamilyMember::Declared(found), _)) = family.find("use@f") else {
+            panic!("not declared");
+        };
+        let own = family_of(held(&found, "cb")).expect("a record");
+        assert!(Arc::ptr_eq(&own, &family));
+        let copy = family_of(held(&found, "h")).expect("a record");
+        assert!(copy.same(&below));
+        assert!(Arc::ptr_eq(copy.parent().expect("a parent"), &family));
+        let Some((FamilyMember::Declared(inner), at)) = copy.find("ib@g") else {
+            panic!("not declared");
+        };
+        assert!(Arc::ptr_eq(&at, &copy));
+        let above = family_of(held(&inner, "cb")).expect("a record");
+        assert!(Arc::ptr_eq(&above, &family));
+
+        let Link::Held(table) = &below.table else {
+            panic!("not held");
+        };
+        let alive = (Arc::downgrade(&family), Arc::downgrade(table));
+        drop((found, own, copy, inner, at, above, below, family));
+        assert!(
+            alive.0.upgrade().is_none(),
+            "the record outlived its holders"
+        );
+        assert!(
+            alive.1.upgrade().is_none(),
+            "the record below outlived its holders"
+        );
+    }
+
+    fn table_of(family: &Arc<Family>) -> std::sync::Weak<Table> {
+        match &family.table {
+            Link::Held(table) => Arc::downgrade(table),
+            Link::Stored(table) => table.clone(),
+        }
+    }
+
+    /// Two calls that are not nested, each with a member that holds a
+    /// closure of the other's record, are one group: a closure of either
+    /// keeps both, each member reads back with the other's record in
+    /// place, and both are freed once no closure of either is left.
+    #[test]
+    fn records_whose_members_hold_each_other_are_freed_together() {
+        use crate::val::Val;
+        let body = Family::new(None);
+        let other = Family::new(None);
+        body.declare("later@f", Val::Int(1));
+        let ahead = Val::Box(Box::new(closure(Some(&body), AHashMap::new())));
+        let mut env = AHashMap::new();
+        env.insert("c".to_string(), ahead.clone());
+        other.declare("b@q", Val::Box(Box::new(closure(None, env))));
+        let returned = Val::Box(Box::new(closure(Some(&other), AHashMap::new())));
+        let mut env = AHashMap::new();
+        env.insert("h".to_string(), returned.clone());
+        body.declare("use@f", Val::Box(Box::new(closure(None, env))));
+        let alive = (table_of(&body), table_of(&other));
+        drop((ahead, body, other));
+
+        // Only the closure the other call returned is left.
+        let kept = family_of(&returned).expect("a record");
+        let Some((FamilyMember::Declared(inner), _)) = kept.find("b@q") else {
+            panic!("not declared");
+        };
+        let back = family_of(held(&inner, "c")).expect("a record");
+        assert!(matches!(
+            back.find("later@f"),
+            Some((FamilyMember::Declared(Val::Int(1)), _))
+        ));
+        let Some((FamilyMember::Declared(found), _)) = back.find("use@f") else {
+            panic!("not declared");
+        };
+        let again = family_of(held(&found, "h")).expect("a record");
+        assert!(again.same(&kept));
+        assert!(again.find("b@q").is_some());
+
+        drop((returned, kept, inner, back, found, again));
+        assert!(alive.0.upgrade().is_none(), "the body's record was kept");
+        assert!(
+            alive.1.upgrade().is_none(),
+            "the other call's record was kept"
+        );
+    }
+
+    /// The same through a third call: the body holds a closure of one
+    /// call, which holds one of another, which holds one of the body.
+    #[test]
+    fn records_that_reach_each_other_through_a_third_are_freed_together() {
+        use crate::val::Val;
+        let body = Family::new(None);
+        let first = Family::new(None);
+        let second = Family::new(None);
+        let holds = |name: &str, family: &Arc<Family>| {
+            let mut env = AHashMap::new();
+            env.insert(
+                name.to_string(),
+                Val::Box(Box::new(closure(Some(family), AHashMap::new()))),
+            );
+            Val::Box(Box::new(closure(None, env)))
+        };
+        second.declare("m@s", holds("c", &body));
+        first.declare("m@q", holds("c", &second));
+        body.declare("use@f", holds("c", &first));
+        let alive = [table_of(&body), table_of(&first), table_of(&second)];
+
+        let Some((FamilyMember::Declared(used), _)) = body.find("use@f") else {
+            panic!("not declared");
+        };
+        let one = family_of(held(&used, "c")).expect("a record");
+        assert!(one.same(&first));
+        let Some((FamilyMember::Declared(middle), _)) = one.find("m@q") else {
+            panic!("not declared");
+        };
+        let two = family_of(held(&middle, "c")).expect("a record");
+        assert!(two.same(&second));
+        let Some((FamilyMember::Declared(last), _)) = two.find("m@s") else {
+            panic!("not declared");
+        };
+        let round = family_of(held(&last, "c")).expect("a record");
+        assert!(round.same(&body));
+
+        drop((used, middle, last, one, two, round, body, first));
+        assert!(alive.iter().all(|table| table.upgrade().is_some()));
+        drop(second);
+        assert!(alive.iter().all(|table| table.upgrade().is_none()));
+    }
+
+    /// A group that has joined others keeps every record of each: a chain
+    /// of calls, each of which holds a closure of the one before it and of
+    /// the one after, is read from end to end and freed as one.
+    #[test]
+    fn a_chain_of_records_that_hold_their_neighbours_is_one_group() {
+        use crate::val::Val;
+        let holds = |held: &[(&str, &Arc<Family>)]| {
+            let mut env = AHashMap::new();
+            for (name, family) in held {
+                env.insert(
+                    name.to_string(),
+                    Val::Box(Box::new(closure(Some(family), AHashMap::new()))),
+                );
+            }
+            Val::Box(Box::new(closure(None, env)))
+        };
+        let mut records: Vec<Arc<Family>> = (0..40).map(|_| Family::new(None)).collect();
+        // The innermost call declares first; each holds the caller's
+        // closure and, but for the innermost, what the call below returned.
+        records[0].declare("use@f", holds(&[("c", &records[1])]));
+        for level in 1..records.len() - 1 {
+            records[level].declare(
+                "use@f",
+                holds(&[("h", &records[level - 1]), ("c", &records[level + 1])]),
+            );
+        }
+        let last = records.len() - 1;
+        records[last].declare("use@f", holds(&[("h", &records[last - 1])]));
+        let alive: Vec<_> = records.iter().map(table_of).collect();
+        let mut at = records.pop().expect("a record");
+        drop(records);
+        for level in (0..last).rev() {
+            let Some((FamilyMember::Declared(found), _)) = at.find("use@f") else {
+                panic!("level {level} lost its member");
+            };
+            at = family_of(held(&found, "h")).expect("a record");
+            assert!(matches!(at.table, Link::Held(_)), "level {level} was freed");
+        }
+        assert!(alive.iter().all(|table| table.upgrade().is_some()));
+        drop(at);
+        assert!(alive.iter().all(|table| table.upgrade().is_none()));
+    }
+
+    /// A record whose member holds a closure of another's, which holds
+    /// none of its own, stays apart from it: it is freed on its own, and
+    /// keeps the other for as long as it is there.
+    #[test]
+    fn a_record_that_only_holds_another_is_freed_on_its_own() {
+        use crate::val::Val;
+        let body = Family::new(None);
+        let other = Family::new(None);
+        let ahead = Val::Box(Box::new(closure(Some(&body), AHashMap::new())));
+        let mut env = AHashMap::new();
+        env.insert("c".to_string(), ahead);
+        other.declare("b@q", Val::Box(Box::new(closure(None, env))));
+        let alive = (table_of(&body), table_of(&other));
+        drop(body);
+        assert!(
+            alive.0.upgrade().is_some(),
+            "the member's closure lost its record"
+        );
+        let Some((FamilyMember::Declared(found), _)) = other.find("b@q") else {
+            panic!("not declared");
+        };
+        let back = family_of(held(&found, "c")).expect("a record");
+        assert!(matches!(back.table, Link::Held(_)));
+        drop((found, back, other));
+        assert!(alive.0.upgrade().is_none());
+        assert!(alive.1.upgrade().is_none());
+    }
+
+    /// A union whose members are unions of records is a union of records:
+    /// a value tagged with its name is a structural Map.
+    #[test]
+    fn a_union_of_record_unions_tags_records() {
+        let mut program = BytecodeProgram::new();
+        let meta = |kind| TypeMeta {
+            kind,
+            refined: false,
+            open: false,
+        };
+        for name in ["::t/A", "::t/B", "::t/C"] {
+            program
+                .type_meta
+                .insert(name.to_string(), meta(TypeKind::Struct { info: None }));
+        }
+        program.type_meta.insert(
+            "::t/N".to_string(),
+            meta(TypeKind::Newtype {
+                base: "Int".to_string(),
+            }),
+        );
+        let union = |members: &[&str]| TypeKind::Union {
+            members: members.iter().map(|m| m.to_string()).collect(),
+        };
+        program
+            .type_meta
+            .insert("::t/AB".to_string(), meta(union(&["::t/A", "::t/B"])));
+        program
+            .type_meta
+            .insert("::t/ABC".to_string(), meta(union(&["::t/AB", "::t/C"])));
+        program
+            .type_meta
+            .insert("::t/ABN".to_string(), meta(union(&["::t/AB", "::t/N"])));
+        program
+            .type_meta
+            .insert("::t/Loop".to_string(), meta(union(&["::t/Loop"])));
+        assert_eq!(program.tag_class("::t/AB"), TagClass::Record);
+        assert_eq!(program.tag_class("::t/ABC"), TagClass::Record);
+        assert_eq!(program.tag_class("::t/ABN"), TagClass::Other);
+        assert_eq!(program.tag_class("::t/Loop"), TagClass::Other);
+    }
 
     #[test]
     fn test_bytecode_program_creation() {

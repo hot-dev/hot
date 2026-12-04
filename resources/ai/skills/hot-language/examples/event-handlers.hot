@@ -207,7 +207,7 @@ process-payment fn (payment: Map): Map {
 }
 
 cleanup-old-sessions fn (): Int {
-    threshold sub(::hot::time/now(), mul(86400000, 7))  // 7 days ago
+    threshold sub(::hot::time/epoch-millis(::hot::time/now()), mul(86400000, 7))  // 7 days ago
     delete-sessions-before(threshold)
 }
 

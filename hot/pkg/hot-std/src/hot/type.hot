@@ -967,10 +967,11 @@ meta {
     core: true,
     doc: """
     Payload of `ConstraintError.BudgetExceeded`: a `where` predicate ran out
-    of its instruction or call-depth budget.
+    of its instruction or call-depth budget, or the value was nested too
+    deeply to check.
 
-    Has the fields of `ConstraintViolation`, plus `budget` (`"instructions"`
-    or `"depth"`) and `limit`.
+    Has the fields of `ConstraintViolation`, plus `budget` (`"instructions"`,
+    `"depth"` or `"nesting"`) and `limit`.
     """
 }
 type {
