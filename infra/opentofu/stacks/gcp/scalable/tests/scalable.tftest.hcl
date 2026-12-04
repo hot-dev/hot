@@ -194,8 +194,43 @@ run "provisioned_bucket_policy_is_the_stacks_own" {
     error_message = "Destroying the policy would empty the bucket's, even of its owners, so it is kept like the bucket; and an existing bucket's binding goes before the policy is set, not after."
   }
   assert {
-    condition     = strcontains(file("${path.module}/storage.tf"), "removed {\n  from = google_storage_bucket_iam_member.storage\n  lifecycle { destroy = false }\n}")
-    error_message = "Earlier versions' bindings are forgotten, not destroyed: destroying one after the policy is set would take the hosts' access out of it."
+    condition     = google_storage_bucket.storage["acme-hot"].location == "US-CENTRAL1" && strcontains(file("${path.module}/storage.tf"), "removed {\n  from = google_storage_bucket_iam_member.storage\n  lifecycle { destroy = false }\n}")
+    error_message = "Provisioned buckets default to the installation region, and earlier versions' bindings are forgotten rather than destroyed."
+  }
+}
+
+run "provisioned_bucket_honors_explicit_gcs_location_without_changing_host_storage" {
+  command = plan
+  variables {
+    installation = {
+      "schema_version" : 1,
+      "preset" : "scalable",
+      "name" : "hot-example",
+      "cloud" : "gcp",
+      "region" : "us-central1",
+      "zone" : "us-central1-a",
+      "size" : "small",
+      "host_image" : "projects/example-project/global/images/hot-host-amd64",
+      "project" : "example-project",
+      "app_hostname" : "app.hot.internal",
+      "api_hostname" : "api.hot.internal",
+      "api_exposure" : "public",
+      "network" : { "client_cidrs" : ["10.10.0.0/16"] },
+      "data" : { "postgres" : { "mode" : "managed", "high_availability" : true }, "valkey" : { "mode" : "managed", "high_availability" : true } },
+      "storage" : {
+        "build" : { "backend" : "gcs", "bucket" : "acme-hot-us", "prefix" : "builds", "provision" : true, "location" : "US" },
+        "file" : { "backend" : "gcs", "bucket" : "acme-hot-us", "prefix" : "files", "provision" : true, "location" : "US" }
+      },
+      "scaling" : { "worker" : { "min" : 2, "max" : 4 }, "task_worker" : { "min" : 1, "max" : 3 } }
+    }
+  }
+  assert {
+    condition     = google_storage_bucket.storage["acme-hot-us"].location == "US"
+    error_message = "A provisioned GCS bucket uses storage.<role>.location when set."
+  }
+  assert {
+    condition     = alltrue([for config in values(local.host_config) : !contains(keys(config.storage.build), "location") && !contains(keys(config.storage.file), "location")])
+    error_message = "Host metadata omits storage.<role>.location so older host images and existing instance templates stay compatible."
   }
 }
 
@@ -322,12 +357,20 @@ run "endpoints_and_scaling" {
     error_message = "Autoscaled workers only scale out, since nothing drains a host before the group removes it; app and API scale both ways."
   }
   assert {
-    condition     = length(google_compute_region_autoscaler.role) == 4 && !contains(keys(google_compute_region_autoscaler.role), "scheduler")
-    error_message = "Every role group but the scheduler's has an autoscaler, so a new count takes effect even when fixed."
+    condition     = alltrue([for tmpl in google_compute_instance_template.role : alltrue([for disk in tmpl.disk : disk.labels == null])])
+    error_message = "Without user labels the hosts' disks set none, so an existing instance template is not replaced."
+  }
+  assert {
+    condition     = length(google_compute_region_autoscaler.role) == 4 && !contains(keys(google_compute_region_autoscaler.role), "scheduler") && length(google_compute_autoscaler.scheduler) == 0 && alltrue([for config in values(local.host_config) : !contains(keys(config.scaling), "scheduler_autoscaler")])
+    error_message = "Every role group but the scheduler's has an autoscaler by default, and the scheduler autoscaler toggle stays out of host metadata."
   }
   assert {
     condition     = google_monitoring_alert_policy.scheduler.display_name == "hot-hot-example-scheduler-stopped" && length(google_monitoring_alert_policy.hot) == 12 && length(jsondecode(google_monitoring_dashboard.hot.dashboard_json).mosaicLayout.tiles) == 10 && one(google_monitoring_alert_policy.database_connections[0].conditions).condition_threshold[0].threshold_value == 320
     error_message = "The singleton scheduler and every per-host signal alert."
+  }
+  assert {
+    condition     = length(google_monitoring_alert_policy.database_io) == 0 && length(google_monitoring_alert_policy.database_io_total) == 0 && length(google_monitoring_alert_policy.database_cpu) == 0 && length(google_monitoring_alert_policy.database_memory) == 0 && length(google_monitoring_alert_policy.database_disk) == 0 && length(google_monitoring_alert_policy.host_cpu) == 0 && length(google_monitoring_alert_policy.pubsub_message_age) == 0
+    error_message = "Optional compliance alerts stay off unless enabled in monitoring."
   }
   assert {
     condition     = alltrue([for tile in jsondecode(google_monitoring_dashboard.hot.dashboard_json).mosaicLayout.tiles : try(tile.xPos, 1) != 0 && try(tile.yPos, 1) != 0])
@@ -407,12 +450,38 @@ run "fixed_task_worker_count" {
       "app_hostname" : "app.hot.internal",
       "api_hostname" : "api.hot.internal",
       "data" : { "postgres" : { "mode" : "managed" }, "valkey" : { "mode" : "managed" } },
+      "monitoring" : { "database_io_alert" : true, "database_cpu_alert" : true, "database_memory_alert" : true, "database_disk_alert" : true, "host_cpu_alert" : true, "pubsub_message_age_alert" : true },
+      "labels" : {
+        "environment" : "production",
+        "owner" : "platform",
+        "project" : "example",
+        "dataclassification" : "confidential",
+        "application" : "hot"
+      },
       "storage" : {
         "build" : { "backend" : "gcs", "bucket" : "acme-hot", "prefix" : "builds", "provision" : true },
         "file" : { "backend" : "gcs", "bucket" : "acme-hot", "prefix" : "files", "provision" : true }
       },
-      "scaling" : { "task_worker" : { "min" : 2, "max" : 2 } }
+      "scaling" : { "task_worker" : { "min" : 2, "max" : 2 }, "scheduler_autoscaler" : true }
     }
+  }
+  assert {
+    condition = (alltrue([for role, tmpl in google_compute_instance_template.role :
+      tmpl.labels["environment"] == "production"
+      && tmpl.labels["owner"] == "platform"
+      && tmpl.labels["project"] == "example"
+      && tmpl.labels["dataclassification"] == "confidential"
+      && tmpl.labels["application"] == "hot"
+      && tmpl.labels["hot-installation"] == "hot-example"
+      && tmpl.labels["hot-role"] == role
+      && tmpl.labels["managed-by"] == "opentofu"
+      && alltrue([for disk in tmpl.disk : disk.labels["environment"] == "production" && disk.labels["owner"] == "platform"])
+      ])
+      && google_sql_database_instance.postgres[0].settings[0].user_labels["environment"] == "production"
+      && google_storage_bucket.storage["acme-hot"].labels["environment"] == "production"
+      && google_memorystore_instance.valkey[0].labels["environment"] == "production"
+    && alltrue([for config in values(local.host_config) : !contains(keys(config), "labels")]))
+    error_message = "Optional installation.labels merge onto compute templates and managed data resources while preserving Hot's system labels and staying out of host metadata."
   }
   assert {
     condition     = google_compute_region_autoscaler.role["task-worker"].autoscaling_policy[0].mode == "ON" && google_compute_region_autoscaler.role["task-worker"].autoscaling_policy[0].max_replicas == 2
@@ -423,8 +492,77 @@ run "fixed_task_worker_count" {
     error_message = "A fixed worker count lets the autoscaler scale in, so a lower count takes effect."
   }
   assert {
+    condition = (length(google_compute_autoscaler.scheduler) == 1
+      && google_compute_autoscaler.scheduler[0].name == "hot-hot-example-scheduler"
+      && google_compute_autoscaler.scheduler[0].zone == "us-central1-a"
+      && google_compute_autoscaler.scheduler[0].autoscaling_policy[0].min_replicas == 1
+      && google_compute_autoscaler.scheduler[0].autoscaling_policy[0].max_replicas == 1
+      && google_compute_autoscaler.scheduler[0].autoscaling_policy[0].mode == "ON"
+      && google_compute_autoscaler.scheduler[0].autoscaling_policy[0].cpu_utilization[0].target == 0.6
+      && google_compute_instance_group_manager.scheduler.update_policy[0].max_surge_fixed == 0
+      && google_compute_instance_group_manager.scheduler.update_policy[0].replacement_method == "RECREATE"
+    && alltrue([for config in values(local.host_config) : !contains(keys(config.scaling), "scheduler_autoscaler")]))
+    error_message = "Enabling scaling.scheduler_autoscaler attaches a 1-to-1 zonal autoscaler in mode ON to the scheduler MIG without changing host metadata."
+  }
+  assert {
     condition     = one(google_sql_database_instance.postgres[0].settings[0].database_flags).value == "1040" && one(google_monitoring_alert_policy.database_connections[0].conditions).condition_threshold[0].threshold_value == 640
     error_message = "A 16 GB tier defaults to 500 connections; the database takes the medium budget of 800 and a rolling update's 240, and the alert is 80% of the budget."
+  }
+  assert {
+    condition = (google_monitoring_alert_policy.database_io[0].display_name == "hot-hot-example-database-io"
+      && length(google_monitoring_alert_policy.database_io[0].conditions) == 2
+      && alltrue([for c in google_monitoring_alert_policy.database_io[0].conditions : c.condition_threshold[0].threshold_value == 7200 && c.condition_threshold[0].aggregations[0].per_series_aligner == "ALIGN_RATE"])
+      && strcontains(google_monitoring_alert_policy.database_io[0].conditions[0].condition_threshold[0].filter, "cloudsql.googleapis.com/database/disk/read_ops_count")
+      && strcontains(google_monitoring_alert_policy.database_io[0].conditions[1].condition_threshold[0].filter, "cloudsql.googleapis.com/database/disk/write_ops_count")
+      && google_monitoring_alert_policy.database_io_total[0].display_name == "hot-hot-example-database-io-total"
+      && strcontains(one(google_monitoring_alert_policy.database_io_total[0].conditions).condition_prometheus_query_language[0].query, "cloudsql_googleapis_com:database_disk_read_ops_count{monitored_resource=\"cloudsql_database\",database_id=\"example-project:hot-hot-example\"}")
+      && strcontains(one(google_monitoring_alert_policy.database_io_total[0].conditions).condition_prometheus_query_language[0].query, "cloudsql_googleapis_com:database_disk_write_ops_count{")
+      && endswith(one(google_monitoring_alert_policy.database_io_total[0].conditions).condition_prometheus_query_language[0].query, " > 7200")
+    && alltrue([for config in values(local.host_config) : !contains(keys(config.monitoring), "database_io_alert")]))
+    error_message = "Enabling monitoring.database_io_alert alerts on Cloud SQL read and write IOPS, each alone and the two together since they share the limit, without changing host metadata."
+  }
+  assert {
+    condition = (google_monitoring_alert_policy.database_cpu[0].display_name == "hot-hot-example-database-cpu"
+      && one(google_monitoring_alert_policy.database_cpu[0].conditions).condition_threshold[0].threshold_value == 0.8
+      && one(google_monitoring_alert_policy.database_cpu[0].conditions).condition_threshold[0].aggregations[0].per_series_aligner == "ALIGN_MEAN"
+      && strcontains(one(google_monitoring_alert_policy.database_cpu[0].conditions).condition_threshold[0].filter, "cloudsql.googleapis.com/database/cpu/utilization")
+    && alltrue([for config in values(local.host_config) : !contains(keys(config.monitoring), "database_cpu_alert")]))
+    error_message = "Enabling monitoring.database_cpu_alert alerts on Cloud SQL CPU utilization without changing host metadata."
+  }
+  assert {
+    condition = (google_monitoring_alert_policy.database_memory[0].display_name == "hot-hot-example-database-memory"
+      && one(google_monitoring_alert_policy.database_memory[0].conditions).condition_threshold[0].threshold_value == 0.9
+      && one(google_monitoring_alert_policy.database_memory[0].conditions).condition_threshold[0].aggregations[0].per_series_aligner == "ALIGN_MEAN"
+      && strcontains(one(google_monitoring_alert_policy.database_memory[0].conditions).condition_threshold[0].filter, "cloudsql.googleapis.com/database/memory/utilization")
+    && alltrue([for config in values(local.host_config) : !contains(keys(config.monitoring), "database_memory_alert")]))
+    error_message = "Enabling monitoring.database_memory_alert alerts on Cloud SQL memory utilization without changing host metadata."
+  }
+  assert {
+    condition = (google_monitoring_alert_policy.database_disk[0].display_name == "hot-hot-example-database-disk"
+      && abs(one(google_monitoring_alert_policy.database_disk[0].conditions).condition_threshold[0].threshold_value - 0.955) < 0.0001
+      && one(google_monitoring_alert_policy.database_disk[0].conditions).condition_threshold[0].aggregations[0].per_series_aligner == "ALIGN_MEAN"
+      && strcontains(one(google_monitoring_alert_policy.database_disk[0].conditions).condition_threshold[0].filter, "cloudsql.googleapis.com/database/disk/utilization")
+    && alltrue([for config in values(local.host_config) : !contains(keys(config.monitoring), "database_disk_alert")]))
+    error_message = "Enabling monitoring.database_disk_alert alerts where free space is under half of what Cloud SQL keeps before it grows the disk (4.5 of 9 GB at 100 GB, so 95.5% used), without changing host metadata."
+  }
+  assert {
+    condition = (google_monitoring_alert_policy.pubsub_message_age[0].display_name == "hot-hot-example-command-queue-age"
+      && one(google_monitoring_alert_policy.pubsub_message_age[0].conditions).condition_threshold[0].threshold_value == 300
+      && one(google_monitoring_alert_policy.pubsub_message_age[0].conditions).condition_threshold[0].aggregations[0].per_series_aligner == "ALIGN_MAX"
+      && strcontains(one(google_monitoring_alert_policy.pubsub_message_age[0].conditions).condition_threshold[0].filter, "pubsub.googleapis.com/subscription/oldest_unacked_message_age")
+      && strcontains(one(google_monitoring_alert_policy.pubsub_message_age[0].conditions).condition_threshold[0].filter, "subscription_id = \"hot-hot-example-agent\"")
+    && alltrue([for config in values(local.host_config) : !contains(keys(config.monitoring), "pubsub_message_age_alert")]))
+    error_message = "Enabling monitoring.pubsub_message_age_alert alerts on oldest unacked message age on the agent Pub/Sub subscription without changing host metadata."
+  }
+  assert {
+    condition = (google_monitoring_alert_policy.host_cpu[0].display_name == "hot-hot-example-host-cpu"
+      && one(google_monitoring_alert_policy.host_cpu[0].conditions).condition_threshold[0].threshold_value == 0.85
+      && one(google_monitoring_alert_policy.host_cpu[0].conditions).condition_threshold[0].aggregations[0].per_series_aligner == "ALIGN_MEAN"
+      && strcontains(one(google_monitoring_alert_policy.host_cpu[0].conditions).condition_threshold[0].filter, "compute.googleapis.com/instance/cpu/utilization")
+      && strcontains(one(google_monitoring_alert_policy.host_cpu[0].conditions).condition_threshold[0].filter, "metadata.user_labels.\"hot-installation\" = \"hot-example\"")
+      && google_monitoring_alert_policy.host_cpu[0].alert_strategy[0].auto_close == "1800s"
+    && alltrue([for config in values(local.host_config) : !contains(keys(config.monitoring), "host_cpu_alert")]))
+    error_message = "Enabling monitoring.host_cpu_alert alerts on GCE CPU utilization for this installation's VMs without changing host metadata."
   }
 }
 

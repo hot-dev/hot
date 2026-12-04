@@ -169,3 +169,129 @@ resource "aws_cloudwatch_metric_alarm" "database_connections" {
   ok_actions          = [aws_sns_topic.alerts.arn]
   lifecycle { ignore_changes = [actions_enabled] }
 }
+
+# Disk IOPS on a managed database near gp3's baseline (3,000 IOPS below 400 GB,
+# 12,000 IOPS from 400 GB). Reads and writes share that baseline, so one alarm
+# watches their sum. The baseline is worked out from data.postgres.storage_gb,
+# not from a disk RDS has grown since: see the alert table in infra/README.md.
+resource "aws_cloudwatch_metric_alarm" "database_io" {
+  count               = local.managed_postgres && local.config.monitoring.database_io_alert ? 1 : 0
+  alarm_name          = "hot-${local.config.name}-database-io"
+  alarm_description   = "PostgreSQL disk read and write IOPS together stayed over 80% of gp3's baseline for 15 minutes. Check slow queries and table scans. The baseline is 3,000 IOPS below 400 GB and 12,000 IOPS from 400 GB of data.postgres.storage_gb: if RDS has grown the disk to 400 GB or more, set storage_gb to its size so this alarm follows it, or raise storage_gb to 400 or more for the higher baseline."
+  comparison_operator = "GreaterThanThreshold"
+  threshold           = floor(0.8 * (module.contract.managed_postgres.storage_gb >= 400 ? 12000 : 3000))
+  evaluation_periods  = 3
+  treat_missing_data  = "notBreaching"
+  metric_query {
+    id          = "total"
+    expression  = "read + write"
+    label       = "Read and write IOPS"
+    return_data = true
+  }
+  dynamic "metric_query" {
+    for_each = { read = "ReadIOPS", write = "WriteIOPS" }
+    content {
+      id = metric_query.key
+      metric {
+        namespace   = "AWS/RDS"
+        metric_name = metric_query.value
+        dimensions  = { DBInstanceIdentifier = aws_db_instance.postgres[0].identifier }
+        period      = 300
+        stat        = "Average"
+      }
+    }
+  }
+  alarm_actions = [aws_sns_topic.alerts.arn]
+  ok_actions    = [aws_sns_topic.alerts.arn]
+  lifecycle { ignore_changes = [actions_enabled] }
+}
+
+# CPU utilization on a managed database sustained over 80%.
+resource "aws_cloudwatch_metric_alarm" "database_cpu" {
+  count               = local.managed_postgres && local.config.monitoring.database_cpu_alert ? 1 : 0
+  alarm_name          = "hot-${local.config.name}-database-cpu"
+  alarm_description   = "PostgreSQL CPU utilization stayed over 80% for 15 minutes. Check slow queries and active load, or choose a larger database tier."
+  namespace           = "AWS/RDS"
+  metric_name         = "CPUUtilization"
+  dimensions          = { DBInstanceIdentifier = aws_db_instance.postgres[0].identifier }
+  statistic           = "Average"
+  comparison_operator = "GreaterThanThreshold"
+  threshold           = 80
+  period              = 300
+  evaluation_periods  = 3
+  treat_missing_data  = "notBreaching"
+  alarm_actions       = [aws_sns_topic.alerts.arn]
+  ok_actions          = [aws_sns_topic.alerts.arn]
+  lifecycle { ignore_changes = [actions_enabled] }
+}
+
+# Freeable memory on a managed database sustained below 10% of its class's
+# memory. Neither RDS nor CloudWatch reports a class's memory, so it is read
+# from the EC2 instance type the class is named after (db.m7g.large is
+# m7g.large). That follows data.postgres.tier when it is set, which the size's
+# own memory would not. A class with no EC2 type of its name, such as db.x2g,
+# fails the plan here: leave the alert off for one.
+data "aws_ec2_instance_type" "postgres" {
+  count         = local.managed_postgres && local.config.monitoring.database_memory_alert ? 1 : 0
+  instance_type = trimprefix(module.contract.managed_postgres.tier, "db.")
+}
+resource "aws_cloudwatch_metric_alarm" "database_memory" {
+  count               = local.managed_postgres && local.config.monitoring.database_memory_alert ? 1 : 0
+  alarm_name          = "hot-${local.config.name}-database-memory"
+  alarm_description   = "PostgreSQL freeable memory stayed below 10% of the database class's memory for 15 minutes. Check active queries, work_mem, and connection counts, or choose a larger database tier."
+  namespace           = "AWS/RDS"
+  metric_name         = "FreeableMemory"
+  dimensions          = { DBInstanceIdentifier = aws_db_instance.postgres[0].identifier }
+  statistic           = "Average"
+  comparison_operator = "LessThanThreshold"
+  threshold           = floor(0.1 * data.aws_ec2_instance_type.postgres[0].memory_size * 1024 * 1024)
+  period              = 300
+  evaluation_periods  = 3
+  treat_missing_data  = "notBreaching"
+  alarm_actions       = [aws_sns_topic.alerts.arn]
+  ok_actions          = [aws_sns_topic.alerts.arn]
+  lifecycle { ignore_changes = [actions_enabled] }
+}
+
+# Free storage space on a managed database sustained below the level at which
+# RDS grows the disk by itself: 10% of allocated storage, for five minutes, and
+# not within six hours of the last growth, up to max_allocated_storage. Below
+# it for 15 minutes, growth is not keeping up. An alarm above that level would
+# fire ahead of every routine growth. The size is data.postgres.storage_gb,
+# not a disk grown since: see the alert table in infra/README.md.
+resource "aws_cloudwatch_metric_alarm" "database_disk" {
+  count               = local.managed_postgres && local.config.monitoring.database_disk_alert ? 1 : 0
+  alarm_name          = "hot-${local.config.name}-database-disk"
+  alarm_description   = "PostgreSQL free storage space stayed below 10% of data.postgres.storage_gb for 15 minutes. RDS grows the disk by itself at that level, so automatic growth is not keeping up: it has reached its ceiling of four times storage_gb, or it last grew under six hours ago. Check table bloat and retention, or raise data.postgres.storage_gb."
+  namespace           = "AWS/RDS"
+  metric_name         = "FreeStorageSpace"
+  dimensions          = { DBInstanceIdentifier = aws_db_instance.postgres[0].identifier }
+  statistic           = "Average"
+  comparison_operator = "LessThanThreshold"
+  threshold           = floor(0.1 * module.contract.managed_postgres.storage_gb * 1024 * 1024 * 1024)
+  period              = 300
+  evaluation_periods  = 3
+  treat_missing_data  = "notBreaching"
+  alarm_actions       = [aws_sns_topic.alerts.arn]
+  ok_actions          = [aws_sns_topic.alerts.arn]
+  lifecycle { ignore_changes = [actions_enabled] }
+}
+
+# CPU utilization on each role's Auto Scaling group sustained over 85%.
+resource "aws_cloudwatch_metric_alarm" "host_cpu" {
+  for_each            = local.config.monitoring.host_cpu_alert ? local.roles : {}
+  alarm_name          = "hot-${local.config.name}-${each.key}-cpu"
+  alarm_description   = "The ${each.key} group's CPU utilization stayed over 85% for 15 minutes. Check active load, or raise the role's scaling maximum or size."
+  namespace           = "AWS/EC2"
+  metric_name         = "CPUUtilization"
+  dimensions          = { AutoScalingGroupName = aws_autoscaling_group.role[each.key].name }
+  statistic           = "Average"
+  comparison_operator = "GreaterThanThreshold"
+  threshold           = 85
+  period              = 300
+  evaluation_periods  = 3
+  treat_missing_data  = "notBreaching"
+  alarm_actions       = [aws_sns_topic.alerts.arn]
+  ok_actions          = [aws_sns_topic.alerts.arn]
+  lifecycle { ignore_changes = [actions_enabled] }
+}

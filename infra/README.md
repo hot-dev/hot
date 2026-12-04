@@ -78,8 +78,9 @@ Implemented:
   SSM command document (AWS) or Pub/Sub (GCP).
 - Buckets: each storage role (`storage.build`, `storage.file`) uses local
   disk, S3, or GCS. A bucket is used as it exists unless `provision` is
-  true. Then the stack creates it in the installation's own cloud and region,
-  with these settings:
+  true. Then the stack creates it in the installation's own cloud and region
+  (or, on GCS, in `location` such as `US` or `NAM4` for multi-region or
+  dual-region redundancy), with these settings:
   - private, encrypted, and TLS-only on S3;
   - versioned, with old versions kept for `noncurrent_days` (default 30);
   - abandoned multipart uploads deleted after a week;
@@ -526,7 +527,13 @@ Hot's own email, and both firing and resolving are sent.
 | `task-wait` | A task has waited more than `monitoring.queue_wait_alert` seconds for 10 minutes | Task capacity is short: check the task-worker's `logs` and `TaskSlotsUsedPercent`, then raise `scaling.task_worker.max` or the size. |
 | `new-dead-letters` | Jobs were dead-lettered since the last measurement | Read the worker's `logs` for the failing jobs' errors. |
 | `memory-pressure` | A host over 90% memory for 15 minutes | Read `diagnostics` and the host journal for OOM kills; move to a larger size. |
+| `host-cpu` (`<role>-cpu` per Auto Scaling group on scalable AWS) | Host CPU utilization over 85% for 15 minutes (only with `monitoring.host_cpu_alert = true`) | Check active load and `diagnostics`; raise the role's scaling maximum or choose a larger size. |
 | `database-connections` | Managed PostgreSQL over 80% of the size's planned connections (400, 800, or 1,600) for 15 minutes | Look for connection leaks in the services' `logs`; lower the scaling maximums or choose a larger size. |
+| `database-io` (and `database-io-total` on GCP) | Managed PostgreSQL disk IOPS over 80% of the disk's limit for 15 minutes (only with `monitoring.database_io_alert = true`). Reads and writes share the limit. On GCP it is PD-SSD's 6,000 IOPS plus 30 per GB, up to the 15,000 an instance under 16 vCPUs reaches: `database-io` fires on read or write IOPS alone, `database-io-total` on the two together. On AWS, read and write IOPS together against gp3's 3,000 IOPS below 400 GB or 12,000 IOPS from 400 GB. The limit is worked out from `data.postgres.storage_gb` (or the size's default), not from a disk the provider has grown since | Check slow queries and table scans. If the disk has grown past the configured size, the real limit is higher than the alert's: set `storage_gb` to the disk's current size so the alert follows it. For more IOPS, on GCP grow the disk with `gcloud sql instances patch INSTANCE --storage-size=SIZE` and set `storage_gb` to match; on AWS raise `storage_gb` to 400 or more. |
+| `database-cpu` | Managed PostgreSQL CPU utilization over 80% for 15 minutes (only with `monitoring.database_cpu_alert = true`) | Check slow queries and active load; choose a larger database tier. |
+| `database-memory` | Managed PostgreSQL memory utilization over 90% on GCP, or freeable memory below 10% of the database class's memory on AWS (read from the EC2 instance type the class is named after, so it follows `data.postgres.tier`), for 15 minutes (only with `monitoring.database_memory_alert = true`) | Check active queries, `work_mem`, and connection counts; choose a larger database tier. |
+| `database-disk` | A managed PostgreSQL disk fuller than automatic growth should leave it, for 15 minutes (only with `monitoring.database_disk_alert = true`). On GCP, Cloud SQL adds storage when free space falls below min(5 + size/25, 25) GB, and the alert is at half that free space for a disk of `data.postgres.storage_gb`: 93% used at 50 GB, 95.5% at 100 GB, 96.75% at 200 GB. On AWS, free storage space below 10% of `storage_gb`, the level at which RDS grows the disk by itself | Automatic growth is not keeping up or has stopped; on AWS it has reached its ceiling of four times `storage_gb`, or last grew under six hours ago. Check table bloat and retention. To add storage, on AWS raise `data.postgres.storage_gb`; on GCP run `gcloud sql instances patch INSTANCE --storage-size=SIZE`. The level is worked out from `storage_gb`: once the disk is several times that size, set `storage_gb` to its current size so the alert keeps its margin. |
+| `command-queue-age` | Oldest unacknowledged agent command message on the GCP Pub/Sub subscription (`hot-NAME-agent`) over 5 minutes for 5 minutes (only with `monitoring.pubsub_message_age_alert = true`) | Check that the host agent is running and able to pull from Pub/Sub. A host takes commands one at a time between its other work, so a command sent during a long deploy or an earlier long command, such as a backup, waits until that ends: on a single machine that alone can fire this alert. |
 | `synthetic-failed` | The synthetic event's run has not succeeded for 10 minutes (only with `monitoring.synthetic_event`) | Something fails end to end. Check `services-unhealthy`, `dependencies-unreachable`, and the queue alerts, then the API's and worker's `logs` for the synthetic event. |
 | `alert-test` | The `test-alert` command was sent | Nothing is wrong: it checks the path to your inbox, and resolves by itself within about 15 minutes. |
 
@@ -705,7 +712,11 @@ and `hot-NAME-app`. Nothing drains first, so work cut off on a host runs again l
 # AWS, for each group
 aws autoscaling update-auto-scaling-group --auto-scaling-group-name GROUP --min-size 0 --desired-capacity 0
 
-# GCP. The scheduler's group is zonal and has no autoscaler.
+# GCP. The scheduler's group is zonal. Without scaling.scheduler_autoscaler:
+gcloud compute instance-groups managed resize hot-NAME-scheduler --size 0 --zone ZONE
+# With scaling.scheduler_autoscaler = true, its autoscaling goes off first, or
+# the autoscaler brings the scheduler back within minutes:
+gcloud compute instance-groups managed update-autoscaling hot-NAME-scheduler --zone ZONE --mode off
 gcloud compute instance-groups managed resize hot-NAME-scheduler --size 0 --zone ZONE
 # Each other group is regional: its autoscaling goes off first.
 gcloud compute instance-groups managed update-autoscaling GROUP --region REGION --mode off
@@ -1115,7 +1126,10 @@ fails to start Hot again. On a single machine, follow **Failures** above and
 
      ```sh
      aws autoscaling update-auto-scaling-group --auto-scaling-group-name hot-NAME-scheduler --min-size 1 --desired-capacity 1
+     # Without scaling.scheduler_autoscaler:
      gcloud compute instance-groups managed resize hot-NAME-scheduler --size 1 --zone ZONE
+     # With scaling.scheduler_autoscaler = true:
+     gcloud compute instance-groups managed update-autoscaling hot-NAME-scheduler --zone ZONE --mode on
      ```
 
   5. Run `release` with that version. It writes nothing, since the pointers already name
@@ -1270,8 +1284,9 @@ and agent as a single machine, with its own role:
   backends and `terraform_data.storage_locations` the buckets and prefixes. A backend
   change reports only the backend refusal; a bucket or prefix changed with it is
   refused once the backend is put back. Only the backend, bucket, and prefix count: a
-  trailing slash on a prefix, `region`, `noncurrent_days`, and `provision` do not,
-  though turning `provision` off still stops on the bucket's `prevent_destroy`.
+  trailing slash on a prefix, `region`, `location`, `noncurrent_days`, and
+  `provision` do not, though changing `location` or turning `provision` off
+  still stops on the bucket's `prevent_destroy`.
   An installation that has stored nothing, such as one whose first apply failed or
   named the wrong existing bucket, can start again with
   `tofu apply -replace=terraform_data.storage_locations` on AWS, or
@@ -2684,8 +2699,9 @@ Hot is down from `drain-and-stop` until the deploy reports `deployed`.
   again ([Drift](#state-drift-and-teardown)); Cloud SQL applies a new tier
   during the apply, which restarts it. Cloud SQL's disk is the exception: on GCP
   `storage_gb` and the size set only its starting size, and Cloud SQL grows it as it
-  fills. Raising either later changes nothing, and neither does a smaller `storage_gb`,
-  with no warning in the plan. To grow it ahead of demand, run
+  fills. Raising either later changes nothing on the disk, and neither does a smaller
+  `storage_gb`, with no warning in the plan; `storage_gb` still sets the `database-io`
+  alert's threshold ([alerts](#backups-logs-and-alerts)). To grow it ahead of demand, run
   `gcloud sql instances patch INSTANCE --storage-size=SIZE`.
 - **A smaller size is refused.** EBS cannot shrink, so the AWS apply fails;
   on GCP a smaller disk would be a new disk, which `prevent_destroy`
@@ -2724,7 +2740,23 @@ refresh runs each group at up to twice its size across the two subnets, so each
 subnet holds every role's maximum. An existing network's subnets are yours to
 size the same way.
 AWS moves each group's desired capacity into the new bounds, and GCP's
-autoscalers take them, for a fixed count (`min` equal to `max`) too. On AWS,
+autoscalers take them, for a fixed count (`min` equal to `max`) too. On a
+scalable GCP installation, setting `scaling.scheduler_autoscaler = true`
+(default `false`) attaches a fixed 1-to-1 zonal autoscaler (`mode = "ON"`) to
+the scheduler's managed instance group without changing host templates, keeping
+the scheduler at one instance while satisfying policies that require an active
+autoscaler on every MIG. Optional top-level `labels` (default `{}`) merges
+user-defined GCP resource labels (or AWS resource tags) onto compute VMs/templates
+and managed data resources without overriding Hot's own labels (`hot-installation`,
+`hot-role`, `managed-by`) or changing host boot metadata. On a scalable
+installation a label is part of the hosts' template, so adding or changing one
+replaces every host, the scheduler included, and cuts off the work running on them:
+apply it in a maintenance window. On GCP the labels reach the VMs, a scalable host's
+disks, the single machine's data disk, Cloud SQL, Memorystore, and provisioned
+buckets; the single machine's boot disk and its data disk's snapshots are left as
+they are. AWS tags reach every taggable resource, the Auto Scaling groups and IAM
+roles among them, so keys and values take only letters, digits, spaces, and
+`_ . : / = + - @`, and keys must differ by more than case. On AWS,
 hosts protected by an autoscaled group leave through the rolling refresh or idle
 retirement, not through scale-in. A smaller size works for the hosts if the
 maximums fit its budget, but RDS storage that follows the size cannot shrink.

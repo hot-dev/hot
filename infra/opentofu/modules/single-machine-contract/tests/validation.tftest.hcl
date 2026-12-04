@@ -3864,3 +3864,380 @@ run "data_deny_cidrs_of_a_default_local_service_are_refused" {
   }
   expect_failures = [var.installation]
 }
+
+run "provisioned_gcs_buckets_accept_redundant_location_and_keep_host_storage_unchanged" {
+  command = plan
+  variables {
+    installation = {
+      "name" : "hot-example",
+      "cloud" : "gcp",
+      "project" : "example-project",
+      "region" : "us-central1",
+      "zone" : "us-central1-a",
+      "host_image" : "projects/example-project/global/images/hot",
+      "app_hostname" : "app.hot.internal",
+      "api_hostname" : "api.hot.internal",
+      "storage" : {
+        "build" : { "backend" : "gcs", "bucket" : "acme-hot-us", "prefix" : "builds", "provision" : true, "location" : "US" },
+        "file" : { "backend" : "gcs", "bucket" : "acme-hot-us", "prefix" : "files", "provision" : true, "location" : "us" }
+      }
+    }
+  }
+  assert {
+    condition     = output.configuration.storage.build.location == "US" && !contains(keys(output.host_configuration.storage.build), "location") && !contains(keys(output.host_configuration.storage.file), "location")
+    error_message = "Provisioned GCS buckets accept multi-region locations, while host_configuration.storage strips location so older host images and existing templates stay unchanged."
+  }
+}
+
+run "storage_location_requires_a_provisioned_gcs_bucket" {
+  command = plan
+  variables {
+    installation = {
+      "name" : "hot-example",
+      "cloud" : "gcp",
+      "project" : "example-project",
+      "region" : "us-central1",
+      "zone" : "us-central1-a",
+      "host_image" : "projects/example-project/global/images/hot",
+      "app_hostname" : "app.hot.internal",
+      "api_hostname" : "api.hot.internal",
+      "storage" : {
+        "build" : { "backend" : "gcs", "bucket" : "acme-hot-us", "prefix" : "builds", "provision" : false, "location" : "US" },
+        "file" : { "backend" : "local" }
+      }
+    }
+  }
+  expect_failures = [var.installation]
+}
+
+run "storage_location_refuses_invalid_location_values" {
+  command = plan
+  variables {
+    installation = {
+      "name" : "hot-example",
+      "cloud" : "gcp",
+      "project" : "example-project",
+      "region" : "us-central1",
+      "zone" : "us-central1-a",
+      "host_image" : "projects/example-project/global/images/hot",
+      "app_hostname" : "app.hot.internal",
+      "api_hostname" : "api.hot.internal",
+      "storage" : {
+        "build" : { "backend" : "gcs", "bucket" : "acme-hot-us", "prefix" : "builds", "provision" : true, "location" : "us-central" },
+        "file" : { "backend" : "local" }
+      }
+    }
+  }
+  expect_failures = [var.installation]
+}
+
+run "a_shared_bucket_must_agree_on_location" {
+  command = plan
+  variables {
+    installation = {
+      "name" : "hot-example",
+      "cloud" : "gcp",
+      "project" : "example-project",
+      "region" : "us-central1",
+      "zone" : "us-central1-a",
+      "host_image" : "projects/example-project/global/images/hot",
+      "app_hostname" : "app.hot.internal",
+      "api_hostname" : "api.hot.internal",
+      "storage" : {
+        "build" : { "backend" : "gcs", "bucket" : "acme-hot-us", "prefix" : "builds", "provision" : true, "location" : "US" },
+        "file" : { "backend" : "gcs", "bucket" : "acme-hot-us", "prefix" : "files", "provision" : true, "location" : "NAM4" }
+      }
+    }
+  }
+  expect_failures = [var.installation]
+}
+
+run "database_io_alert_is_optional_and_omitted_from_host_monitoring" {
+  command = plan
+  variables {
+    installation = {
+      "name" : "hot-example",
+      "cloud" : "gcp",
+      "project" : "example-project",
+      "region" : "us-central1",
+      "zone" : "us-central1-a",
+      "host_image" : "projects/example-project/global/images/hot",
+      "app_hostname" : "app.hot.internal",
+      "api_hostname" : "api.hot.internal",
+      "monitoring" : { "database_io_alert" : true, "database_cpu_alert" : true, "database_memory_alert" : true, "database_disk_alert" : true, "host_cpu_alert" : true },
+      "storage" : { "build" : { "backend" : "local" }, "file" : { "backend" : "local" } }
+    }
+  }
+  assert {
+    condition     = output.configuration.monitoring.database_io_alert && output.configuration.monitoring.database_cpu_alert && output.configuration.monitoring.database_memory_alert && output.configuration.monitoring.database_disk_alert && output.configuration.monitoring.host_cpu_alert && !contains(keys(output.host_configuration.monitoring), "database_io_alert") && !contains(keys(output.host_configuration.monitoring), "database_cpu_alert") && !contains(keys(output.host_configuration.monitoring), "database_memory_alert") && !contains(keys(output.host_configuration.monitoring), "database_disk_alert") && !contains(keys(output.host_configuration.monitoring), "host_cpu_alert") && !contains(keys(output.host_configuration.monitoring), "database_cpu_alert") && !contains(keys(output.host_configuration.monitoring), "database_memory_alert") && !contains(keys(output.host_configuration.monitoring), "database_disk_alert") && !contains(keys(output.host_configuration.monitoring), "host_cpu_alert")
+    error_message = "monitoring opt-in alert toggles are omitted from host metadata so existing templates stay unchanged."
+  }
+}
+
+run "scheduler_autoscaler_is_opt_in_for_scalable_gcp_and_omitted_from_host_scaling" {
+  command = plan
+  variables {
+    installation = {
+      "preset" : "scalable",
+      "name" : "hot-example",
+      "cloud" : "gcp",
+      "project" : "example-project",
+      "region" : "us-central1",
+      "zone" : "us-central1-a",
+      "host_image" : "projects/example-project/global/images/hot",
+      "app_hostname" : "app.hot.internal",
+      "api_hostname" : "api.hot.internal",
+      "scaling" : { "scheduler_autoscaler" : true },
+      "data" : { "postgres" : { "mode" : "managed" }, "valkey" : { "mode" : "managed" } },
+      "storage" : {
+        "build" : { "backend" : "gcs", "bucket" : "acme-hot", "prefix" : "builds", "provision" : true },
+        "file" : { "backend" : "gcs", "bucket" : "acme-hot", "prefix" : "files", "provision" : true }
+      }
+    }
+  }
+  assert {
+    condition     = output.configuration.scaling.scheduler_autoscaler && !contains(keys(output.host_configuration.scaling), "scheduler_autoscaler")
+    error_message = "scaling.scheduler_autoscaler is opt-in for scalable GCP and omitted from host_configuration.scaling so existing templates stay unchanged."
+  }
+}
+
+run "scheduler_autoscaler_refuses_single_machine" {
+  command = plan
+  variables {
+    installation = {
+      "name" : "hot-example",
+      "cloud" : "gcp",
+      "project" : "example-project",
+      "region" : "us-central1",
+      "zone" : "us-central1-a",
+      "host_image" : "projects/example-project/global/images/hot",
+      "app_hostname" : "app.hot.internal",
+      "api_hostname" : "api.hot.internal",
+      "scaling" : { "scheduler_autoscaler" : true },
+      "storage" : { "build" : { "backend" : "local" }, "file" : { "backend" : "local" } }
+    }
+  }
+  expect_failures = [var.installation]
+}
+
+run "scheduler_autoscaler_refuses_aws" {
+  command = plan
+  variables {
+    installation = {
+      "preset" : "scalable",
+      "name" : "hot-example",
+      "cloud" : "aws",
+      "region" : "us-east-1",
+      "zone" : "us-east-1a",
+      "host_image" : "ami-0123456789abcdef0",
+      "app_hostname" : "app.hot.internal",
+      "api_hostname" : "api.hot.internal",
+      "scaling" : { "scheduler_autoscaler" : true },
+      "data" : { "postgres" : { "mode" : "managed" }, "valkey" : { "mode" : "managed" } },
+      "storage" : {
+        "build" : { "backend" : "s3", "bucket" : "acme-hot", "region" : "us-east-1", "prefix" : "builds" },
+        "file" : { "backend" : "s3", "bucket" : "acme-hot", "region" : "us-east-1", "prefix" : "files" }
+      }
+    }
+  }
+  expect_failures = [var.installation]
+}
+
+run "labels_are_optional_and_omitted_from_host_configuration" {
+  command = plan
+  variables {
+    installation = {
+      "name" : "hot-example",
+      "cloud" : "gcp",
+      "project" : "example-project",
+      "region" : "us-central1",
+      "zone" : "us-central1-a",
+      "host_image" : "projects/example-project/global/images/hot",
+      "app_hostname" : "app.hot.internal",
+      "api_hostname" : "api.hot.internal",
+      "labels" : {
+        "environment" : "production",
+        "owner" : "platform-team",
+        "project" : "example",
+        "dataclassification" : "confidential",
+        "application" : "hot"
+      },
+      "storage" : { "build" : { "backend" : "local" }, "file" : { "backend" : "local" } }
+    }
+  }
+  assert {
+    condition     = output.configuration.labels["environment"] == "production" && !contains(keys(output.host_configuration), "labels")
+    error_message = "Optional labels are preserved on configuration and omitted from host_configuration so host metadata stays compatible."
+  }
+}
+
+run "gcp_labels_refuse_uppercase_values" {
+  command = plan
+  variables {
+    installation = {
+      "name" : "hot-example",
+      "cloud" : "gcp",
+      "project" : "example-project",
+      "region" : "us-central1",
+      "zone" : "us-central1-a",
+      "host_image" : "projects/example-project/global/images/hot",
+      "app_hostname" : "app.hot.internal",
+      "api_hostname" : "api.hot.internal",
+      "labels" : { "environment" : "Production" },
+      "storage" : { "build" : { "backend" : "local" }, "file" : { "backend" : "local" } }
+    }
+  }
+  expect_failures = [var.installation]
+}
+
+run "gcp_labels_refuse_reserved_hot_keys" {
+  command = plan
+  variables {
+    installation = {
+      "name" : "hot-example",
+      "cloud" : "gcp",
+      "project" : "example-project",
+      "region" : "us-central1",
+      "zone" : "us-central1-a",
+      "host_image" : "projects/example-project/global/images/hot",
+      "app_hostname" : "app.hot.internal",
+      "api_hostname" : "api.hot.internal",
+      "labels" : { "hot-installation" : "other" },
+      "storage" : { "build" : { "backend" : "local" }, "file" : { "backend" : "local" } }
+    }
+  }
+  expect_failures = [var.installation]
+}
+
+run "aws_labels_refuse_reserved_keys" {
+  command = plan
+  variables {
+    installation = {
+      "name" : "hot-example",
+      "cloud" : "aws",
+      "region" : "us-east-1",
+      "zone" : "us-east-1a",
+      "host_image" : "ami-0123456789abcdef0",
+      "app_hostname" : "app.hot.internal",
+      "api_hostname" : "api.hot.internal",
+      "labels" : { "HotInstallation" : "other" },
+      "storage" : { "build" : { "backend" : "local" }, "file" : { "backend" : "local" } }
+    }
+  }
+  expect_failures = [var.installation]
+}
+
+run "pubsub_message_age_alert_is_opt_in_for_gcp_and_omitted_from_host_config" {
+  command = plan
+  variables {
+    installation = {
+      "name" : "hot-example",
+      "cloud" : "gcp",
+      "project" : "example-project",
+      "region" : "us-central1",
+      "zone" : "us-central1-a",
+      "host_image" : "projects/example-project/global/images/hot",
+      "app_hostname" : "app.hot.internal",
+      "api_hostname" : "api.hot.internal",
+      "monitoring" : { "pubsub_message_age_alert" : true },
+      "storage" : { "build" : { "backend" : "local" }, "file" : { "backend" : "local" } }
+    }
+  }
+  assert {
+    condition     = output.configuration.monitoring.pubsub_message_age_alert && !contains(keys(output.host_configuration.monitoring), "pubsub_message_age_alert") && !contains(keys(output.host_configuration.monitoring), "pubsub_message_age_alert")
+    error_message = "monitoring.pubsub_message_age_alert is opt-in on GCP and omitted from host metadata so existing templates stay unchanged."
+  }
+}
+
+run "pubsub_message_age_alert_refuses_aws" {
+  command = plan
+  variables {
+    installation = {
+      "name" : "hot-example",
+      "cloud" : "aws",
+      "region" : "us-east-1",
+      "zone" : "us-east-1a",
+      "host_image" : "ami-0123456789abcdef0",
+      "app_hostname" : "app.hot.internal",
+      "api_hostname" : "api.hot.internal",
+      "monitoring" : { "pubsub_message_age_alert" : true },
+      "storage" : { "build" : { "backend" : "local" }, "file" : { "backend" : "local" } }
+    }
+  }
+  expect_failures = [var.installation]
+}
+
+run "aws_labels_refuse_reserved_keys_in_any_case" {
+  command = plan
+  variables {
+    installation = {
+      "name" : "hot-example",
+      "cloud" : "aws",
+      "region" : "us-east-1",
+      "zone" : "us-east-1a",
+      "host_image" : "ami-0123456789abcdef0",
+      "app_hostname" : "app.hot.internal",
+      "api_hostname" : "api.hot.internal",
+      "labels" : { "managedby" : "other" },
+      "storage" : { "build" : { "backend" : "local" }, "file" : { "backend" : "local" } }
+    }
+  }
+  expect_failures = [var.installation]
+}
+
+run "aws_labels_refuse_characters_iam_rejects" {
+  command = plan
+  variables {
+    installation = {
+      "name" : "hot-example",
+      "cloud" : "aws",
+      "region" : "us-east-1",
+      "zone" : "us-east-1a",
+      "host_image" : "ami-0123456789abcdef0",
+      "app_hostname" : "app.hot.internal",
+      "api_hostname" : "api.hot.internal",
+      "labels" : { "owner" : "Platform (EU)" },
+      "storage" : { "build" : { "backend" : "local" }, "file" : { "backend" : "local" } }
+    }
+  }
+  expect_failures = [var.installation]
+}
+
+run "aws_labels_refuse_keys_that_differ_only_by_case" {
+  command = plan
+  variables {
+    installation = {
+      "name" : "hot-example",
+      "cloud" : "aws",
+      "region" : "us-east-1",
+      "zone" : "us-east-1a",
+      "host_image" : "ami-0123456789abcdef0",
+      "app_hostname" : "app.hot.internal",
+      "api_hostname" : "api.hot.internal",
+      "labels" : { "Owner" : "platform", "owner" : "platform" },
+      "storage" : { "build" : { "backend" : "local" }, "file" : { "backend" : "local" } }
+    }
+  }
+  expect_failures = [var.installation]
+}
+
+run "aws_labels_accept_what_iam_accepts" {
+  command = plan
+  variables {
+    installation = {
+      "name" : "hot-example",
+      "cloud" : "aws",
+      "region" : "us-east-1",
+      "zone" : "us-east-1a",
+      "host_image" : "ami-0123456789abcdef0",
+      "app_hostname" : "app.hot.internal",
+      "api_hostname" : "api.hot.internal",
+      "labels" : { "Owner" : "Platform Team", "cost-center" : "eu/42: ops+billing@example.com", "empty" : "" },
+      "storage" : { "build" : { "backend" : "local" }, "file" : { "backend" : "local" } }
+    }
+  }
+  assert {
+    condition     = output.configuration.labels["cost-center"] == "eu/42: ops+billing@example.com" && output.configuration.labels["empty"] == ""
+    error_message = "AWS labels take mixed case, spaces, and the punctuation IAM allows, and an empty value."
+  }
+}

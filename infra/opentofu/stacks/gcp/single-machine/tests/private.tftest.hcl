@@ -603,8 +603,8 @@ run "managed_postgres" {
     error_message = "User code is denied the whole private services range the stack reserves, which the network's own range does not cover."
   }
   assert {
-    condition     = one(google_sql_database_instance.postgres[0].settings[0].database_flags).name == "max_connections" && one(google_sql_database_instance.postgres[0].settings[0].database_flags).value == "400" && google_sql_database_instance.postgres[0].settings[0].disk_autoresize
-    error_message = "Cloud SQL accepts the size's planned connections, and grows its disk."
+    condition     = one(google_sql_database_instance.postgres[0].settings[0].database_flags).name == "max_connections" && one(google_sql_database_instance.postgres[0].settings[0].database_flags).value == "400" && google_sql_database_instance.postgres[0].settings[0].disk_autoresize && length(google_monitoring_alert_policy.database_io) == 0 && length(google_monitoring_alert_policy.database_io_total) == 0 && length(google_monitoring_alert_policy.database_cpu) == 0 && length(google_monitoring_alert_policy.database_memory) == 0 && length(google_monitoring_alert_policy.database_disk) == 0 && length(google_monitoring_alert_policy.host_cpu) == 0 && length(google_monitoring_alert_policy.pubsub_message_age) == 0
+    error_message = "Cloud SQL accepts the size's planned connections, grows its disk, and leaves opt-in compliance alerts off by default."
   }
 }
 
@@ -623,6 +623,7 @@ run "managed_postgres_medium" {
       "app_hostname" : "app.hot.internal",
       "api_hostname" : "api.hot.internal",
       "data" : { "postgres" : { "mode" : "managed" } },
+      "monitoring" : { "database_io_alert" : true, "database_cpu_alert" : true, "database_memory_alert" : true, "database_disk_alert" : true, "host_cpu_alert" : true, "pubsub_message_age_alert" : true },
       "storage" : { "build" : { "backend" : "local" }, "file" : { "backend" : "local" } }
     }
   }
@@ -633,6 +634,60 @@ run "managed_postgres_medium" {
   assert {
     condition     = one(google_monitoring_alert_policy.database_connections[0].conditions).condition_threshold[0].threshold_value == 640
     error_message = "The connections alert is 80% of a limit the database actually has."
+  }
+  assert {
+    condition = (google_monitoring_alert_policy.database_io[0].display_name == "hot-hot-example-database-io"
+      && length(google_monitoring_alert_policy.database_io[0].conditions) == 2
+      && alltrue([for c in google_monitoring_alert_policy.database_io[0].conditions : c.condition_threshold[0].threshold_value == 7200 && c.condition_threshold[0].aggregations[0].per_series_aligner == "ALIGN_RATE"])
+      && strcontains(google_monitoring_alert_policy.database_io[0].conditions[0].condition_threshold[0].filter, "cloudsql.googleapis.com/database/disk/read_ops_count")
+      && strcontains(google_monitoring_alert_policy.database_io[0].conditions[1].condition_threshold[0].filter, "cloudsql.googleapis.com/database/disk/write_ops_count")
+      && google_monitoring_alert_policy.database_io_total[0].display_name == "hot-hot-example-database-io-total"
+      && strcontains(one(google_monitoring_alert_policy.database_io_total[0].conditions).condition_prometheus_query_language[0].query, "cloudsql_googleapis_com:database_disk_read_ops_count{monitored_resource=\"cloudsql_database\",database_id=\"example-project:hot-hot-example\"}")
+      && strcontains(one(google_monitoring_alert_policy.database_io_total[0].conditions).condition_prometheus_query_language[0].query, "cloudsql_googleapis_com:database_disk_write_ops_count{")
+      && endswith(one(google_monitoring_alert_policy.database_io_total[0].conditions).condition_prometheus_query_language[0].query, " > 7200")
+    && !contains(keys(local.host_config.monitoring), "database_io_alert"))
+    error_message = "Enabling monitoring.database_io_alert alerts on Cloud SQL read and write IOPS, each alone and the two together since they share the limit, without changing host metadata."
+  }
+  assert {
+    condition = (google_monitoring_alert_policy.database_cpu[0].display_name == "hot-hot-example-database-cpu"
+      && one(google_monitoring_alert_policy.database_cpu[0].conditions).condition_threshold[0].threshold_value == 0.8
+      && strcontains(one(google_monitoring_alert_policy.database_cpu[0].conditions).condition_threshold[0].filter, "cloudsql.googleapis.com/database/cpu/utilization")
+    && !contains(keys(local.host_config.monitoring), "database_cpu_alert"))
+    error_message = "Enabling monitoring.database_cpu_alert alerts on Cloud SQL CPU utilization without changing host metadata."
+  }
+  assert {
+    condition = (google_monitoring_alert_policy.database_memory[0].display_name == "hot-hot-example-database-memory"
+      && one(google_monitoring_alert_policy.database_memory[0].conditions).condition_threshold[0].threshold_value == 0.9
+      && one(google_monitoring_alert_policy.database_memory[0].conditions).condition_threshold[0].aggregations[0].per_series_aligner == "ALIGN_MEAN"
+      && strcontains(one(google_monitoring_alert_policy.database_memory[0].conditions).condition_threshold[0].filter, "cloudsql.googleapis.com/database/memory/utilization")
+    && !contains(keys(local.host_config.monitoring), "database_memory_alert"))
+    error_message = "Enabling monitoring.database_memory_alert alerts on Cloud SQL memory utilization without changing host metadata."
+  }
+  assert {
+    condition = (google_monitoring_alert_policy.database_disk[0].display_name == "hot-hot-example-database-disk"
+      && abs(one(google_monitoring_alert_policy.database_disk[0].conditions).condition_threshold[0].threshold_value - 0.955) < 0.0001
+      && one(google_monitoring_alert_policy.database_disk[0].conditions).condition_threshold[0].aggregations[0].per_series_aligner == "ALIGN_MEAN"
+      && strcontains(one(google_monitoring_alert_policy.database_disk[0].conditions).condition_threshold[0].filter, "cloudsql.googleapis.com/database/disk/utilization")
+    && !contains(keys(local.host_config.monitoring), "database_disk_alert"))
+    error_message = "Enabling monitoring.database_disk_alert alerts where free space is under half of what Cloud SQL keeps before it grows the disk (4.5 of 9 GB at 100 GB, so 95.5% used), without changing host metadata."
+  }
+  assert {
+    condition = (google_monitoring_alert_policy.pubsub_message_age[0].display_name == "hot-hot-example-command-queue-age"
+      && one(google_monitoring_alert_policy.pubsub_message_age[0].conditions).condition_threshold[0].threshold_value == 300
+      && strcontains(one(google_monitoring_alert_policy.pubsub_message_age[0].conditions).condition_threshold[0].filter, "pubsub.googleapis.com/subscription/oldest_unacked_message_age")
+      && strcontains(one(google_monitoring_alert_policy.pubsub_message_age[0].conditions).condition_threshold[0].filter, "subscription_id = \"hot-hot-example-agent\"")
+    && !contains(keys(local.host_config.monitoring), "pubsub_message_age_alert"))
+    error_message = "Enabling monitoring.pubsub_message_age_alert alerts on oldest unacked message age on the agent Pub/Sub subscription without changing host metadata."
+  }
+  assert {
+    condition = (google_monitoring_alert_policy.host_cpu[0].display_name == "hot-hot-example-host-cpu"
+      && one(google_monitoring_alert_policy.host_cpu[0].conditions).condition_threshold[0].threshold_value == 0.85
+      && one(google_monitoring_alert_policy.host_cpu[0].conditions).condition_threshold[0].aggregations[0].per_series_aligner == "ALIGN_MEAN"
+      && one(google_monitoring_alert_policy.host_cpu[0].conditions).condition_threshold[0].aggregations[0].cross_series_reducer == "REDUCE_MAX"
+      && strcontains(one(google_monitoring_alert_policy.host_cpu[0].conditions).condition_threshold[0].filter, "compute.googleapis.com/instance/cpu/utilization")
+      && strcontains(one(google_monitoring_alert_policy.host_cpu[0].conditions).condition_threshold[0].filter, "metadata.user_labels.\"hot-installation\" = \"hot-example\"")
+    && !contains(keys(local.host_config.monitoring), "host_cpu_alert"))
+    error_message = "Enabling monitoring.host_cpu_alert alerts on GCE CPU utilization for this installation's VM without changing host metadata."
   }
 }
 
@@ -824,8 +879,8 @@ run "provisioned_buckets" {
     }
   }
   assert {
-    condition     = google_storage_bucket.storage["acme-hot-builds"].public_access_prevention == "enforced" && google_storage_bucket.storage["acme-hot-builds"].uniform_bucket_level_access && !google_storage_bucket.storage["acme-hot-builds"].force_destroy
-    error_message = "Provisioned buckets are private, IAM-only, and never emptied on destroy."
+    condition     = google_storage_bucket.storage["acme-hot-builds"].public_access_prevention == "enforced" && google_storage_bucket.storage["acme-hot-builds"].uniform_bucket_level_access && !google_storage_bucket.storage["acme-hot-builds"].force_destroy && google_storage_bucket.storage["acme-hot-builds"].location == "US-CENTRAL1"
+    error_message = "Provisioned buckets are private, IAM-only, default to the installation region, and are never emptied on destroy."
   }
   assert {
     condition     = google_storage_bucket.storage["acme-hot-builds"].versioning[0].enabled && length(google_storage_bucket.storage["acme-hot-builds"].lifecycle_rule) == 3 && contains(flatten([for rule in google_storage_bucket.storage["acme-hot-builds"].lifecycle_rule : [for c in rule.condition : coalesce(c.matches_prefix, [])]]), "builds/.uploads/")
@@ -1107,5 +1162,39 @@ run "api_order_and_address_upgrade" {
       "google_project_iam_member.snapshots",
     ] : strcontains(regex("(?s)depends_on = \\[(.*?)\\]", regex("(?s)resource \"google_compute_instance\" \"host\" \\{.*?\\n\\}", file("${path.module}/main.tf")))[0], grant)])
     error_message = "The agent acts on new metadata within a cycle, so the VM must change only once the host holds the grants its configuration relies on: otherwise an apply that sets storage can start a move the host cannot write."
+  }
+}
+
+run "provisioned_bucket_honors_explicit_gcs_location" {
+  command = plan
+  variables {
+    installation = {
+      "schema_version" : 1,
+      "name" : "hot-example",
+      "cloud" : "gcp",
+      "region" : "us-central1",
+      "zone" : "us-central1-a",
+      "host_image" : "projects/example-project/global/images/hot-host-amd64",
+      "project" : "example-project",
+      "app_hostname" : "app.hot.internal",
+      "api_hostname" : "api.hot.internal",
+      "labels" : { "environment" : "production", "owner" : "platform" },
+      "storage" : {
+        "build" : { "backend" : "gcs", "bucket" : "acme-hot-builds-us", "prefix" : "builds", "provision" : true, "location" : "US" },
+        "file" : { "backend" : "local" }
+      }
+    }
+  }
+  assert {
+    condition     = google_storage_bucket.storage["acme-hot-builds-us"].location == "US" && !contains(keys(local.host_config.storage.build), "location")
+    error_message = "Explicit storage.<role>.location sets the GCS bucket location while keeping host metadata unchanged."
+  }
+  assert {
+    condition = (google_compute_instance.host.labels["environment"] == "production"
+      && google_compute_instance.host.labels["hot-installation"] == "hot-example"
+      && google_compute_disk.data.labels["owner"] == "platform"
+      && google_storage_bucket.storage["acme-hot-builds-us"].labels["environment"] == "production"
+    && !contains(keys(local.host_config), "labels"))
+    error_message = "Optional installation.labels apply to the VM, data disk, and provisioned buckets without changing host metadata."
   }
 }
