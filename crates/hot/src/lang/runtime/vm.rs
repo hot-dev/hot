@@ -6635,7 +6635,9 @@ impl VirtualMachine {
                     // record that the member captured, in a plain variable
                     // or a collection, is taken care of where the record
                     // stores the member: `Family::declare`.)
-                    lambda.closure_env.retain(|held, _| !family.holds(held));
+                    if lambda.closure_env.keys().any(|held| family.holds(held)) {
+                        lambda.closure_env.retain(|held, _| !family.holds(held));
+                    }
                     // Its own record is this one, or an empty one below it
                     // (a parallel branch made it): reading it gives it this
                     // one.

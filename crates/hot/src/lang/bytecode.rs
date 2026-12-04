@@ -834,6 +834,67 @@ pub struct LambdaCode {
     pub overloads: Option<String>,
 }
 
+/// What a lambda captured, by name. Copies of a lambda share it until one
+/// of them changes it (that copy then has its own), so copying a closure
+/// does not copy the closures it captured, and those they captured.
+#[derive(Debug, Clone, Default)]
+pub struct ClosureEnv(Arc<AHashMap<String, crate::val::Val>>);
+
+impl ClosureEnv {
+    /// Whether `other` is a copy that hasn't changed since.
+    pub fn shared_with(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
+
+    /// Capture nothing. The copies this one shared with keep theirs.
+    pub fn clear(&mut self) {
+        if !self.0.is_empty() {
+            *self = Self::default();
+        }
+    }
+}
+
+impl std::ops::Deref for ClosureEnv {
+    type Target = AHashMap<String, crate::val::Val>;
+
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+impl std::ops::DerefMut for ClosureEnv {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        Arc::make_mut(&mut self.0)
+    }
+}
+
+impl From<AHashMap<String, crate::val::Val>> for ClosureEnv {
+    fn from(captured: AHashMap<String, crate::val::Val>) -> Self {
+        Self(Arc::new(captured))
+    }
+}
+
+impl From<ClosureEnv> for AHashMap<String, crate::val::Val> {
+    fn from(captured: ClosureEnv) -> Self {
+        Arc::unwrap_or_clone(captured.0)
+    }
+}
+
+impl FromIterator<(String, crate::val::Val)> for ClosureEnv {
+    fn from_iter<I: IntoIterator<Item = (String, crate::val::Val)>>(captured: I) -> Self {
+        Self(Arc::new(captured.into_iter().collect()))
+    }
+}
+
+impl<'a> IntoIterator for &'a ClosureEnv {
+    type Item = (&'a String, &'a crate::val::Val);
+    type IntoIter = std::collections::hash_map::Iter<'a, String, crate::val::Val>;
+
+    fn into_iter(self) -> Self::IntoIter {
+        self.0.iter()
+    }
+}
+
 /// Lambda function information: its code, which its copies share, and what
 /// each copy has of its own. The code's fields read as fields of the lambda
 /// (`lambda.parameters`).
@@ -845,7 +906,7 @@ pub struct LambdaCode {
 pub struct LambdaInfo {
     code: std::sync::Arc<LambdaCode>,
     /// Closure environment (captured variable values)
-    pub closure_env: AHashMap<String, crate::val::Val>,
+    pub closure_env: ClosureEnv,
     /// Lazily-computed structural hash (see `LambdaHashCache`). Not part of
     /// equality/ordering/hashing; skipped in serialization.
     pub structural_hash_cache: LambdaHashCache,
@@ -882,7 +943,7 @@ impl From<LambdaParts> for LambdaInfo {
                 result_params: parts.result_params,
                 overloads: parts.overloads,
             }),
-            closure_env: parts.closure_env,
+            closure_env: parts.closure_env.into(),
             structural_hash_cache: parts.structural_hash_cache,
             defining_frame: parts.defining_frame,
             family: None,
@@ -899,7 +960,7 @@ impl From<LambdaInfo> for LambdaParts {
             register_count: code.register_count,
             moves: code.moves,
             capture_vars: code.capture_vars,
-            closure_env: lambda.closure_env,
+            closure_env: lambda.closure_env.into(),
             defining_namespace: code.defining_namespace,
             is_lazy_param: code.is_lazy_param,
             structural_hash_cache: lambda.structural_hash_cache,
@@ -1630,7 +1691,9 @@ impl Family {
                 if family.is_some() {
                     lambda.family = family;
                 }
-                lambda.closure_env.extend(changed);
+                if !changed.is_empty() {
+                    lambda.closure_env.extend(changed);
+                }
                 Some(Val::Box(Box::new(lambda)))
             }
             Val::Vec(items) if items.len() <= Self::HELD_VALUES => {
@@ -2896,6 +2959,36 @@ mod tests {
     /// A member that captured closures of the record it is declared in (in
     /// a variable, in a Vec, inside another closure) doesn't keep the
     /// record alive, and reads back with the record in each of them.
+    /// A copy of a closure shares what it captured, so copying one that
+    /// captured a closure that captured a closure, and so on, does not copy
+    /// the whole chain. A copy that changes its captures has its own from
+    /// then on.
+    #[test]
+    fn a_copy_of_a_closure_shares_its_captures_until_one_changes() {
+        use crate::val::Val;
+        let inner = closure(None, AHashMap::from([("n".to_string(), Val::Int(1))]));
+        let outer = closure(
+            None,
+            AHashMap::from([("inner".to_string(), Val::Box(Box::new(inner)))]),
+        );
+        let mut copy = outer.clone();
+        assert!(copy.closure_env.shared_with(&outer.closure_env));
+        // Reading does not take a copy.
+        assert!(copy.closure_env.contains_key("inner"));
+        assert_eq!(copy.closure_env.len(), 1);
+        assert!(copy.closure_env.shared_with(&outer.closure_env));
+
+        copy.closure_env.insert("more".to_string(), Val::Int(2));
+        assert!(!copy.closure_env.shared_with(&outer.closure_env));
+        assert_eq!(copy.closure_env.len(), 2);
+        assert_eq!(outer.closure_env.len(), 1);
+
+        let mut cleared = outer.clone();
+        cleared.closure_env.clear();
+        assert!(cleared.closure_env.is_empty());
+        assert_eq!(outer.closure_env.len(), 1);
+    }
+
     #[test]
     fn a_family_is_freed_when_a_member_holds_its_closures() {
         use crate::val::Val;

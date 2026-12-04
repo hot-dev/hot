@@ -4016,6 +4016,27 @@ h2 got[1]
         assert_same_in_every_mode(source, &val!([122, 124, 113, 128, 115, [132, 134], [118]]));
     }
 
+    /// A chain of closures, each of which captured the one before: built
+    /// and called through all its levels, with and without a function the
+    /// level declares after the closure that reaches it. (Copying a closure
+    /// does not copy the chain it captured: `bytecode::ClosureEnv`.)
+    #[test]
+    fn a_long_chain_of_closures_that_capture_each_other_is_built_and_called() {
+        let source = r#"::t ns
+f fn (prev) { (x) { prev(add(x, 1)) } }
+g fn (prev) {
+    cb (x) { later(x) }
+    later fn (z) { prev(add(z, 2)) }
+    cb
+}
+top (x) { x }
+go fn (n: Int, acc, step) { if(eq(n, 0), acc, go(sub(n, 1), step(acc), step)) }
+plain go(100, top, f)
+forward go(100, top, g)
+[plain(0), forward(0)]"#;
+        assert_same_in_every_mode(source, &val!([100, 200]));
+    }
+
     /// Two calls that are not nested hold a closure of each other: the body
     /// hands a lambda that reaches a later declaration to a function, which
     /// keeps it in a declaration of its own and returns a lambda that
