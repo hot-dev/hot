@@ -36,6 +36,14 @@ $env:HOT_VERSION = "2.3.0"; irm https://get.hot.dev/install.ps1 | iex
 
 Pinned installs are useful when you need to finish database migrations with an older release line before moving to a newer major version.
 
+## Upgrading from Hot 3.0.19 to 3.0.20 {#upgrading-from-3-0-19-to-3-0-20}
+
+**No database migrations.** 3.0.20 runs on a 3.0.19 database as is. Replace the binaries and restart.
+
+Run `hot check` on your projects before you deploy them with 3.0.20. The checker and the runtime type checks are stricter: a type name from a namespace that isn't imported is `unresolved-type`, a constructed record no longer passes as another record type, and a call that fits no overload fails instead of running one. The [3.0.20 release notes](https://github.com/hot-dev/hot/releases/tag/v3.0.20) list every change.
+
+If you are upgrading from 3.0.16 or earlier, check the 3.0.17 notes below first: a self-hosted installation still requires a renderer-2 host image (`v3.0.17` or later) and the renamed `hot.db.*` pool configuration keys.
+
 ## Upgrading from Hot 3.0.18 to 3.0.19 {#upgrading-from-3-0-18-to-3-0-19}
 
 **No database migrations.** 3.0.19 runs on a 3.0.18 database as is. Replace the binaries and restart.
