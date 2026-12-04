@@ -20,6 +20,7 @@
 
 use crate::val::ValIndexMap;
 use ahash::{AHashMap, AHashSet};
+use indexmap::IndexMap;
 
 use super::constraint_specs::is_constructor_only;
 use super::core_registry::CoreVariableRegistry;
@@ -452,9 +453,78 @@ fn val_text(val: &Val) -> String {
     }
 }
 
+/// The variables of the function bodies around a point, innermost last. A
+/// block that is in no function binds names of its namespace, which a
+/// predicate may read, so nothing is in scope there.
+#[derive(Default)]
+struct BodyScope {
+    names: Vec<String>,
+    /// How many function, lambda and constructor bodies are around the point.
+    depth: usize,
+}
+
+impl BodyScope {
+    fn bind(&mut self, name: &str) {
+        if self.depth > 0 {
+            self.names.push(name.to_string());
+        }
+    }
+
+    /// Enter a function body. The result is what `leave_body` takes.
+    fn enter_body(&mut self) -> usize {
+        self.depth += 1;
+        self.names.len()
+    }
+
+    fn leave_body(&mut self, mark: usize) {
+        self.depth -= 1;
+        self.names.truncate(mark);
+    }
+}
+
+/// A statement of a block.
+enum Statement<'v> {
+    /// `name value`
+    Binding(&'v VarRef, &'v Value),
+    Other(&'v Value),
+}
+
+/// The statement at `expressions[i]` and the index of the next one. A
+/// binding is a reference followed by its value, or the two in one
+/// `MultipleValues`.
+fn statement_at(expressions: &[Value], i: usize) -> (Statement<'_>, usize) {
+    match &expressions[i] {
+        Value::Ref(Ref::Var(target)) if i + 1 < expressions.len() => {
+            (Statement::Binding(target, &expressions[i + 1]), i + 2)
+        }
+        Value::MultipleValues(values) => match local_binding(values) {
+            Some((target, bound)) => (Statement::Binding(target, bound), i + 1),
+            None => (Statement::Other(&expressions[i]), i + 1),
+        },
+        other => (Statement::Other(other), i + 1),
+    }
+}
+
+fn is_parallel(flow: &Flow) -> bool {
+    matches!(flow.flow_type, FlowType::Parallel | FlowType::ParallelShort)
+}
+
+/// Whether `value` is a Map literal, with or without a spread.
+fn is_map_literal(value: &Value) -> bool {
+    match value {
+        Value::MapWithSpread { .. } => true,
+        Value::Val(val, _) => map_literal(val).is_some(),
+        _ => false,
+    }
+}
+
+/// The functions a block declares, by name, in source order.
+type BlockFunctions<'a> = IndexMap<String, &'a [FnDef], ahash::RandomState>;
+
 /// The program's declarations, indexed for the checks.
 struct Index<'a> {
-    vars: AHashMap<(String, String), (&'a Var, &'a Value)>,
+    /// Declarations by namespace and name, in source order.
+    vars: IndexMap<(String, String), (&'a Var, &'a Value), ahash::RandomState>,
     aliases: AHashMap<String, &'a NamespaceAliases>,
     core: &'a CoreVariableRegistry,
     /// Every `where` clause, with a description of what it constrains.
@@ -466,6 +536,11 @@ struct Index<'a> {
     /// Custom constructors of each type by qualified name, from every
     /// declaration of it.
     constructors: AHashMap<String, Vec<&'a FnDef>>,
+    /// The function or constructor each argument-list precondition (by
+    /// qualified `$where-...` name) belongs to.
+    preconditions: AHashMap<String, &'a FnDef>,
+    /// Where each function and type declared in a body is declared.
+    local_sources: AHashMap<(String, String), &'a Source>,
     /// Members of each literal union by qualified name, accumulated across
     /// every declaration (an open union can be extended).
     literal_members: AHashMap<String, Vec<Val>>,
@@ -475,30 +550,58 @@ struct Index<'a> {
     /// Enclosing body variables in scope where each local function or type
     /// `(ns, name)` was declared.
     fn_enclosing: AHashMap<(String, String), AHashSet<String>>,
+    /// The variables the block around each such declaration has bound by
+    /// its end. One that isn't in `fn_enclosing` is bound after the
+    /// declaration, which reads it once it is bound; a call the declaration
+    /// makes by such a name was compiled before the variable was there.
+    fn_later: AHashMap<(String, String), AHashSet<String>>,
+    /// The functions each block at the top of a namespace declares, by the
+    /// namespace, the block's place among its declarations and the name as
+    /// written. Another block may declare the name again, and a call in a
+    /// block is to the block's own.
+    block_functions: IndexMap<(String, usize), BlockFunctions<'a>, ahash::RandomState>,
 }
 
 impl<'a> Index<'a> {
     fn new(program: &'a Program, core: &'a CoreVariableRegistry) -> Self {
         let mut index = Index {
-            vars: AHashMap::new(),
+            vars: IndexMap::default(),
             aliases: AHashMap::new(),
             core,
             refinements: Vec::new(),
             types: AHashMap::new(),
             constructors: AHashMap::new(),
+            preconditions: AHashMap::new(),
+            local_sources: AHashMap::new(),
             literal_members: AHashMap::new(),
             refinement_enclosing: AHashMap::new(),
             fn_enclosing: AHashMap::new(),
+            fn_later: AHashMap::new(),
+            block_functions: IndexMap::default(),
         };
         for (ns_path, namespace) in &program.namespaces {
             let ns = ns_path.to_string();
             index.aliases.insert(ns.clone(), &namespace.aliases);
-            for (var, value) in &namespace.scope.vars {
+            for (place, (var, value)) in namespace.scope.vars.iter().enumerate() {
                 index.declare(&ns, var, value);
                 // Functions and types declared in function bodies, under
                 // the names the compiler gave them.
                 local_names::for_each_local_declaration(value, &mut |target, bound| {
                     index.declare(&ns, &target.var, bound);
+                    let name = target.var.sym.name();
+                    if let Value::Fn(defs) = bound
+                        && !local_names::is_local_name(name)
+                    {
+                        index
+                            .block_functions
+                            .entry((ns.clone(), place))
+                            .or_default()
+                            .insert(name.to_string(), defs.as_slice());
+                    }
+                    if let Some(src) = target.src.as_ref().or(target.var.src.as_ref()) {
+                        let name = target.var.sym.name().to_string();
+                        index.local_sources.insert((ns.clone(), name), src);
+                    }
                 });
             }
         }
@@ -509,8 +612,7 @@ impl<'a> Index<'a> {
                 if is_where_predicate(name) || is_inline_refinement_type(name) {
                     continue;
                 }
-                let mut scope = Vec::new();
-                index.collect_enclosing(&ns, value, &mut scope);
+                index.collect_enclosing(&ns, value, &mut BodyScope::default());
             }
         }
         index
@@ -541,16 +643,12 @@ impl<'a> Index<'a> {
                     self.refinements.push(refinement);
                 }
                 for ctor in type_def.constructor_functions.iter().flatten() {
-                    if let Some(refinement) = &ctor.precondition {
-                        self.refinements.push(refinement);
-                    }
+                    self.declare_precondition(ctor);
                 }
             }
             Value::Fn(defs) => {
                 for def in defs {
-                    if let Some(refinement) = &def.precondition {
-                        self.refinements.push(refinement);
-                    }
+                    self.declare_precondition(def);
                 }
             }
             _ => {}
@@ -558,15 +656,22 @@ impl<'a> Index<'a> {
         self.vars.insert((ns.to_string(), name), (var, value));
     }
 
-    fn record_refinement_enclosing(&mut self, refinement: &Option<Refinement>, scope: &[String]) {
-        if scope.is_empty() {
+    fn declare_precondition(&mut self, def: &'a FnDef) {
+        if let Some(refinement) = &def.precondition {
+            self.refinements.push(refinement);
+            self.preconditions.insert(refinement.predicate.clone(), def);
+        }
+    }
+
+    fn record_refinement_enclosing(&mut self, refinement: &Option<Refinement>, scope: &BodyScope) {
+        if scope.names.is_empty() {
             return;
         }
         if let Some(r) = refinement {
             self.refinement_enclosing
                 .entry(r.predicate.clone())
                 .or_default()
-                .extend(scope.iter().cloned());
+                .extend(scope.names.iter().cloned());
         }
     }
 
@@ -574,9 +679,9 @@ impl<'a> Index<'a> {
         &mut self,
         ns: &str,
         annotation: Option<&str>,
-        scope: &[String],
+        scope: &BodyScope,
     ) {
-        if scope.is_empty() {
+        if scope.names.is_empty() {
             return;
         }
         let Some(annotation) = annotation else {
@@ -598,42 +703,32 @@ impl<'a> Index<'a> {
                 self.refinement_enclosing
                     .entry(predicate)
                     .or_default()
-                    .extend(scope.iter().cloned());
+                    .extend(scope.names.iter().cloned());
             }
             rest = &rest[end..];
         }
     }
 
-    fn collect_enclosing(&mut self, ns: &str, value: &'a Value, scope: &mut Vec<String>) {
+    /// Record, for each `where` predicate and each function or type declared
+    /// in a body inside `value`, the body variables in scope there.
+    fn collect_enclosing(&mut self, ns: &str, value: &'a Value, scope: &mut BodyScope) {
         match value {
             Value::Fn(defs) => {
                 for def in defs {
-                    self.record_refinement_enclosing(&def.precondition, scope);
-                    for arg in &def.args.args {
-                        self.record_annotation_enclosing(ns, arg.type_annotation.as_deref(), scope);
-                    }
-                    let mark = scope.len();
-                    scope.extend(def.args.args.iter().map(|a| a.var.sym.name().to_string()));
-                    self.record_annotation_enclosing(ns, def.return_type.as_deref(), scope);
-                    self.collect_enclosing(ns, &def.body, scope);
-                    scope.truncate(mark);
+                    self.collect_fn_def_enclosing(ns, def, scope);
                 }
             }
             Value::Lambda(lambda) => {
-                let mark = scope.len();
-                scope.extend(
-                    lambda
-                        .args
-                        .args
-                        .iter()
-                        .map(|a| a.var.sym.name().to_string()),
-                );
+                let mark = scope.enter_body();
+                for arg in &lambda.args.args {
+                    scope.bind(arg.var.sym.name());
+                }
                 for arg in &lambda.args.args {
                     self.record_annotation_enclosing(ns, arg.type_annotation.as_deref(), scope);
                 }
                 self.record_annotation_enclosing(ns, lambda.return_type.as_deref(), scope);
                 self.collect_enclosing(ns, &lambda.body, scope);
-                scope.truncate(mark);
+                scope.leave_body(mark);
             }
             Value::TypeDef(type_def) => {
                 self.record_refinement_enclosing(&type_def.refinement, scope);
@@ -648,15 +743,7 @@ impl<'a> Index<'a> {
                     self.record_annotation_enclosing(ns, variant.type_ref.as_deref(), scope);
                 }
                 for ctor in type_def.constructor_functions.iter().flatten() {
-                    self.record_refinement_enclosing(&ctor.precondition, scope);
-                    for arg in &ctor.args.args {
-                        self.record_annotation_enclosing(ns, arg.type_annotation.as_deref(), scope);
-                    }
-                    let mark = scope.len();
-                    scope.extend(ctor.args.args.iter().map(|a| a.var.sym.name().to_string()));
-                    self.record_annotation_enclosing(ns, ctor.return_type.as_deref(), scope);
-                    self.collect_enclosing(ns, &ctor.body, scope);
-                    scope.truncate(mark);
+                    self.collect_fn_def_enclosing(ns, ctor, scope);
                 }
                 for arrow in type_def.implementations.iter().flatten() {
                     self.record_annotation_enclosing(ns, Some(&arrow.source_type), scope);
@@ -669,12 +756,19 @@ impl<'a> Index<'a> {
                 self.record_annotation_enclosing(ns, Some(&arrow.target_type), scope);
                 self.collect_enclosing(ns, &arrow.implementation, scope);
             }
-            Value::Flow(flow) | Value::CondDefault(flow) => {
+            // A block's variables last to the end of the body around it.
+            Value::Flow(flow) => self.collect_flow_enclosing(ns, flow, scope),
+            // A branch's variables end with it.
+            Value::CondDefault(flow) => {
+                let mark = scope.names.len();
                 self.collect_flow_enclosing(ns, flow, scope);
+                scope.names.truncate(mark);
             }
             Value::Cond(_, cond, flow) => {
                 self.collect_enclosing(ns, cond, scope);
+                let mark = scope.names.len();
                 self.collect_flow_enclosing(ns, flow, scope);
+                scope.names.truncate(mark);
             }
             Value::Match(m) => {
                 self.collect_enclosing(ns, &m.value, scope);
@@ -684,23 +778,16 @@ impl<'a> Index<'a> {
             }
             Value::MatchArm(arm) => self.collect_match_arm_enclosing(ns, arm, scope),
             Value::MultipleValues(values) => {
-                if let [Value::Ref(Ref::Var(target)), bound] = values.as_slice() {
-                    let mark = scope.len();
+                if let Some((target, bound)) = local_binding(values) {
                     let mut declared = Vec::new();
                     self.collect_binding_enclosing(ns, target, bound, scope, &mut declared);
-                    scope.truncate(mark);
                 } else {
                     for v in values {
                         self.collect_enclosing(ns, v, scope);
                     }
                 }
             }
-            Value::FnCall(call) => {
-                self.collect_enclosing(ns, &call.function, scope);
-                for arg in &call.args {
-                    self.collect_enclosing(ns, &arg.value, scope);
-                }
-            }
+            Value::FnCall(call) => self.collect_call_enclosing(ns, call, scope),
             Value::TemplateLiteral(template) => {
                 for part in &template.parts {
                     if let TemplatePart::Expression(expr) = part {
@@ -726,20 +813,55 @@ impl<'a> Index<'a> {
                 self.record_annotation_enclosing(ns, annotation.as_deref(), scope);
                 self.collect_val_enclosing(ns, val, scope);
             }
-            _ => {}
+            Value::Ref(_)
+            | Value::Unbound(_)
+            | Value::VariadicExpansion(_)
+            | Value::Placeholder(_) => {}
         }
     }
 
-    fn collect_val_enclosing(&mut self, ns: &str, val: &'a Val, scope: &mut Vec<String>) {
+    /// A function or constructor signature and its body. A parameter's
+    /// predicate sees its own value alone (`check_captured_parameters`
+    /// reports another parameter in it). The return type's predicate is
+    /// written where the parameters are in scope, so a parameter named bare
+    /// in it is a read of the body's variable. The precondition is recorded
+    /// with the variables of the bodies around the function:
+    /// `check_predicates` adds the parameters, which a precondition reaches
+    /// through `%` alone.
+    fn collect_fn_def_enclosing(&mut self, ns: &str, def: &'a FnDef, scope: &mut BodyScope) {
+        for arg in &def.args.args {
+            self.record_annotation_enclosing(ns, arg.type_annotation.as_deref(), scope);
+        }
+        self.record_refinement_enclosing(&def.precondition, scope);
+        let mark = scope.enter_body();
+        for arg in &def.args.args {
+            scope.bind(arg.var.sym.name());
+        }
+        self.record_annotation_enclosing(ns, def.return_type.as_deref(), scope);
+        self.collect_enclosing(ns, &def.body, scope);
+        scope.leave_body(mark);
+    }
+
+    fn collect_call_enclosing(&mut self, ns: &str, call: &'a FnCall, scope: &mut BodyScope) {
+        self.collect_enclosing(ns, &call.function, scope);
+        for arg in &call.args {
+            // A block passed as an argument is a branch: it may run where
+            // it is forced.
+            let mark = scope.names.len();
+            self.collect_enclosing(ns, &arg.value, scope);
+            if matches!(arg.value, Value::Flow(_)) {
+                scope.names.truncate(mark);
+            }
+        }
+    }
+
+    fn collect_val_enclosing(&mut self, ns: &str, val: &'a Val, scope: &mut BodyScope) {
         match val {
             Val::Box(boxed) => {
                 if let Some(node) = boxed.as_any().downcast_ref::<AstNode>() {
                     self.collect_enclosing(ns, &node.0, scope);
                 } else if let Some(call) = boxed.as_any().downcast_ref::<FnCall>() {
-                    self.collect_enclosing(ns, &call.function, scope);
-                    for arg in &call.args {
-                        self.collect_enclosing(ns, &arg.value, scope);
-                    }
+                    self.collect_call_enclosing(ns, call, scope);
                 }
             }
             Val::Vec(items) => {
@@ -756,12 +878,7 @@ impl<'a> Index<'a> {
         }
     }
 
-    fn collect_match_arm_enclosing(
-        &mut self,
-        ns: &str,
-        arm: &'a MatchArm,
-        scope: &mut Vec<String>,
-    ) {
+    fn collect_match_arm_enclosing(&mut self, ns: &str, arm: &'a MatchArm, scope: &mut BodyScope) {
         if let Some(literal) = &arm.value_literal {
             self.collect_enclosing(ns, literal, scope);
         }
@@ -770,66 +887,62 @@ impl<'a> Index<'a> {
                 self.collect_enclosing(ns, literal, scope);
             }
         }
-        let mark = scope.len();
+        let mark = scope.names.len();
         if let Some(binding) = &arm.binding {
-            scope.push(binding.clone());
+            scope.bind(binding);
         }
         self.collect_enclosing(ns, &arm.body, scope);
-        scope.truncate(mark);
+        scope.names.truncate(mark);
     }
 
-    fn collect_flow_enclosing(&mut self, ns: &str, flow: &'a Flow, scope: &mut Vec<String>) {
+    /// A block. What it binds stays in scope after it, as the caller ends
+    /// the branch or body the block is in.
+    fn collect_flow_enclosing(&mut self, ns: &str, flow: &'a Flow, scope: &mut BodyScope) {
         if flow.flow_type == FlowType::Pipe {
             for expr in &flow.expressions {
                 self.collect_enclosing(ns, expr, scope);
             }
             return;
         }
-        let is_parallel = matches!(flow.flow_type, FlowType::Parallel | FlowType::ParallelShort);
-        let mark = scope.len();
+        let is_parallel = is_parallel(flow);
+        let mark = scope.names.len();
+        if is_parallel {
+            // The bindings of a `parallel` block read each other in any
+            // order.
+            let mut i = 0;
+            while i < flow.expressions.len() {
+                let (statement, next) = statement_at(&flow.expressions, i);
+                if let Statement::Binding(target, _) = statement {
+                    scope.bind(target.var.sym.name());
+                }
+                i = next;
+            }
+        }
         let mut declared = Vec::new();
         let mut i = 0;
         while i < flow.expressions.len() {
-            if let Some(Value::Ref(Ref::Var(target))) = flow.expressions.get(i)
-                && i + 1 < flow.expressions.len()
-            {
-                let arm_mark = scope.len();
-                self.collect_binding_enclosing(
-                    ns,
-                    target,
-                    &flow.expressions[i + 1],
-                    scope,
-                    &mut declared,
-                );
-                if is_parallel {
-                    scope.truncate(arm_mark);
+            let (statement, next) = statement_at(&flow.expressions, i);
+            i = next;
+            match statement {
+                Statement::Binding(target, bound) => {
+                    let arm_mark = scope.names.len();
+                    self.collect_binding_enclosing(ns, target, bound, scope, &mut declared);
+                    if is_parallel {
+                        // Each binding's value is a body of its own.
+                        scope.names.truncate(arm_mark);
+                    }
                 }
-                i += 2;
-                continue;
+                Statement::Other(expr) => self.collect_enclosing(ns, expr, scope),
             }
-            if let Value::MultipleValues(values) = &flow.expressions[i]
-                && let [Value::Ref(Ref::Var(target)), bound] = values.as_slice()
-            {
-                let arm_mark = scope.len();
-                self.collect_binding_enclosing(ns, target, bound, scope, &mut declared);
-                if is_parallel {
-                    scope.truncate(arm_mark);
-                }
-                i += 1;
-                continue;
-            }
-            self.collect_enclosing(ns, &flow.expressions[i], scope);
-            i += 1;
         }
-        if !is_parallel && !declared.is_empty() && scope.len() > mark {
+        if !is_parallel && !declared.is_empty() && scope.names.len() > mark {
             for name in declared {
-                self.fn_enclosing
+                self.fn_later
                     .entry((ns.to_string(), name))
                     .or_default()
-                    .extend(scope[mark..].iter().cloned());
+                    .extend(scope.names[mark..].iter().cloned());
             }
         }
-        scope.truncate(mark);
     }
 
     fn collect_binding_enclosing(
@@ -837,36 +950,34 @@ impl<'a> Index<'a> {
         ns: &str,
         target: &'a VarRef,
         bound: &'a Value,
-        scope: &mut Vec<String>,
+        scope: &mut BodyScope,
         declared: &mut Vec<String>,
     ) {
         self.record_annotation_enclosing(ns, target.var.type_annotation.as_deref(), scope);
+        let name = target.var.sym.name();
         if target.var.deep_path.is_none()
             && target.var.deep_set.is_none()
             && matches!(bound, Value::Fn(_) | Value::TypeDef(_))
         {
-            let name = target.var.sym.name().to_string();
-            if !scope.is_empty() {
+            if !scope.names.is_empty() {
                 self.fn_enclosing
-                    .entry((ns.to_string(), name.clone()))
+                    .entry((ns.to_string(), name.to_string()))
                     .or_default()
-                    .extend(scope.iter().cloned());
+                    .extend(scope.names.iter().cloned());
             }
-            declared.push(name);
+            declared.push(name.to_string());
             self.collect_enclosing(ns, bound, scope);
             return;
         }
-        if target.var.deep_path.is_some() || target.var.deep_set.is_some() {
-            self.collect_enclosing(ns, bound, scope);
-            return;
-        }
-        let name = target.var.sym.name().to_string();
+        // A lambda may call itself by the name being bound. Any other
+        // value, and a deep set (`config.limit 1`), is read before the name
+        // is the body's.
         if matches!(bound, Value::Lambda(_)) {
-            scope.push(name);
+            scope.bind(name);
             self.collect_enclosing(ns, bound, scope);
         } else {
             self.collect_enclosing(ns, bound, scope);
-            scope.push(name);
+            scope.bind(name);
         }
     }
 
@@ -990,22 +1101,13 @@ impl<'a> Index<'a> {
                 }
                 chain.pop();
             } else if let Some(ctors) = self.constructors.get(&format!("{callee_ns}/{callee}")) {
-                let has_spread = call.args.iter().any(|a| a.spread);
-                let arity = call.args.len();
-                let visit_key = if has_spread {
-                    callee.clone()
-                } else {
-                    format!("{callee}/{arity}")
-                };
-                if !visited.insert((callee_ns.clone(), visit_key)) {
+                let form = self.constructor_call(&callee_ns, &callee, call);
+                if !visited.insert((callee_ns.clone(), form.key(&callee))) {
                     continue;
                 }
                 chain.push(format!("{callee_ns}/{callee}"));
                 for ctor in ctors {
-                    let fits_arity = has_spread
-                        || (ctor.args.variadic && arity >= ctor.args.args.len().saturating_sub(1))
-                        || (!ctor.args.variadic && ctor.args.args.len() == arity);
-                    if !fits_arity {
+                    if !form.runs(ctor) {
                         continue;
                     }
                     if let Some(native) = self.find_impure(&callee_ns, &ctor.body, visited, chain) {
@@ -1016,6 +1118,29 @@ impl<'a> Index<'a> {
             }
         }
         None
+    }
+
+    /// Which of its own constructors a call of the type `name` runs.
+    ///
+    /// A call that passes the type's fields, as named arguments or one Map
+    /// literal, to a type with a default constructor for them (a record, or
+    /// a type declared by its constructors alone) runs none of the type's
+    /// own, unless one takes a Map.
+    fn constructor_call(&self, ns: &str, name: &str, call: &FnCall) -> ConstructorCall {
+        let fields = call.args.iter().any(|arg| arg.name.is_some())
+            || matches!(call.args.as_slice(), [arg] if !arg.spread && is_map_literal(&arg.value));
+        let default_takes_fields = || {
+            self.types.get(&format!("{ns}/{name}")).is_some_and(|t| {
+                t.fields.is_some() || (t.type_alias.is_none() && t.variants.is_none())
+            })
+        };
+        if fields && default_takes_fields() {
+            ConstructorCall::Fields
+        } else if call.args.iter().any(|arg| arg.spread) {
+            ConstructorCall::Spread
+        } else {
+            ConstructorCall::Arity(call.args.len())
+        }
     }
 
     /// A variable of an enclosing body that `value` reads through a function
@@ -1030,44 +1155,71 @@ impl<'a> Index<'a> {
         ns: &str,
         value: &Value,
         visited: &mut AHashSet<String>,
-    ) -> Option<(String, String)> {
-        let mut reached = Vec::new();
-        walk(value, &mut |v| {
-            if let Value::Ref(Ref::Var(var_ref)) = v {
-                let name = var_ref.var.sym.name();
-                if local_names::is_local_name(name)
-                    || self
-                        .fn_enclosing
-                        .contains_key(&(ns.to_string(), name.to_string()))
+    ) -> Option<(String, BodyRead)> {
+        // The declarations `value` names, each with the call that names it
+        // when it is called.
+        let mut reached: Vec<(&str, Option<&FnCall>)> = Vec::new();
+        let declared_in_body = |name: &str| {
+            local_names::is_local_name(name)
+                || (!(self.fn_enclosing.is_empty() && self.fn_later.is_empty()) && {
+                    let key = (ns.to_string(), name.to_string());
+                    self.fn_enclosing.contains_key(&key) || self.fn_later.contains_key(&key)
+                })
+        };
+        // `walk` visits a call, then the function it calls.
+        let mut callee: Option<&VarRef> = None;
+        walk(value, &mut |v| match v {
+            Value::FnCall(call) => {
+                if let Value::Ref(Ref::Var(function)) = call.function.as_ref()
+                    && declared_in_body(function.var.sym.name())
                 {
-                    reached.push(name);
+                    reached.push((function.var.sym.name(), Some(call)));
+                    callee = Some(function);
                 }
             }
-        });
-        for name in reached {
-            if !visited.insert(name.to_string()) {
-                continue;
+            Value::Ref(Ref::Var(var_ref)) => {
+                let called = callee.take().is_some_and(|c| std::ptr::eq(c, var_ref));
+                if !called && declared_in_body(var_ref.var.sym.name()) {
+                    reached.push((var_ref.var.sym.name(), None));
+                }
             }
+            _ => {}
+        });
+        for (name, call) in reached {
             let fn_defs = self.function_defs(ns, name);
             let ctor_defs = self.constructors.get(&format!("{ns}/{name}"));
             if fn_defs.is_none() && ctor_defs.is_none() {
                 continue;
             }
-            let enclosing = self.fn_enclosing.get(&(ns.to_string(), name.to_string()));
-            let defs_iter = fn_defs
+            // A call of a type runs the constructors its arguments choose.
+            // A type named any other way may run any of them.
+            let form = call
+                .filter(|_| fn_defs.is_none())
+                .map(|call| self.constructor_call(ns, name, call));
+            let visit_key = match &form {
+                Some(form) => form.key(name),
+                None => name.to_string(),
+            };
+            if !visited.insert(visit_key) {
+                continue;
+            }
+            let enclosing = self.declaration_enclosing(ns, name);
+            let ctor_defs = ctor_defs
                 .into_iter()
                 .flatten()
-                .chain(ctor_defs.into_iter().flatten().copied());
-            for def in defs_iter {
-                if let Some(enclosing) = enclosing {
+                .copied()
+                .filter(|ctor| form.as_ref().is_none_or(|form| form.runs(ctor)));
+            for def in fn_defs.into_iter().flatten().chain(ctor_defs) {
+                if let Some((enclosing, functions)) = &enclosing {
                     let mut bound: Vec<String> = def
                         .args
                         .args
                         .iter()
                         .map(|a| a.var.sym.name().to_string())
                         .collect();
-                    if let Some(variable) = first_free_read(&def.body, &mut bound, enclosing) {
-                        return Some((local_names::written_name(name).to_string(), variable));
+                    if let Some(read) = first_free_read(&def.body, &mut bound, enclosing, functions)
+                    {
+                        return Some((local_names::written_name(name).to_string(), read));
                     }
                 }
                 if let Some(found) = self.find_body_read(ns, &def.body, visited) {
@@ -1076,6 +1228,32 @@ impl<'a> Index<'a> {
             }
         }
         None
+    }
+
+    /// The body variables a function or type declared in a body can read,
+    /// and those of them that are a function outside the body when the
+    /// declaration calls them: a variable its block binds after the
+    /// declaration wasn't there when the call was compiled, so the call is
+    /// to the function the name had then.
+    fn declaration_enclosing(
+        &self,
+        ns: &str,
+        name: &str,
+    ) -> Option<(AHashSet<String>, AHashSet<String>)> {
+        let key = (ns.to_string(), name.to_string());
+        let declared = self.fn_enclosing.get(&key);
+        let later = self.fn_later.get(&key);
+        if declared.is_none() && later.is_none() {
+            return None;
+        }
+        let mut enclosing = declared.cloned().unwrap_or_default();
+        let mut functions = AHashSet::new();
+        for variable in later.into_iter().flatten() {
+            if enclosing.insert(variable.clone()) && self.names_function(ns, variable) {
+                functions.insert(variable.clone());
+            }
+        }
+        Some((enclosing, functions))
     }
 
     /// `impure-constraint`, `invalid-constraint` and `constraint-not-bool`.
@@ -1114,46 +1292,63 @@ impl<'a> Index<'a> {
                     break;
                 }
             }
-            let direct_read = self
+            let no_names = AHashSet::new();
+            let around = self
                 .refinement_enclosing
                 .get(&refinement.predicate)
-                .and_then(|enclosing| {
-                    defs.iter().find_map(|def| {
-                        let mut bound: Vec<String> = def
-                            .args
-                            .args
-                            .iter()
-                            .map(|a| a.var.sym.name().to_string())
-                            .collect();
-                        first_free_read(&def.body, &mut bound, enclosing)
-                    })
-                });
-            if let Some(variable) = direct_read {
-                out.errors.push(diagnostic(
-                    "invalid-constraint",
-                    format!(
-                        "The `where` predicate `{}` reads `{variable}` of the body it is written in. A predicate can't read a body's variables",
-                        refinement.source
-                    ),
-                    Some("check the value in the body instead"),
-                    false,
-                    location.clone(),
-                ));
+                .unwrap_or(&no_names);
+            // A precondition reaches its parameters through `%` alone. A
+            // parameter's name is otherwise what it is outside the function:
+            // called, the function of that name when there is one.
+            let mut parameters = AHashSet::new();
+            let mut functions = AHashSet::new();
+            if let Some(owner) = self.preconditions.get(&refinement.predicate) {
+                for parameter in &owner.args.args {
+                    let name = parameter.var.sym.name();
+                    if around.contains(name) {
+                        continue;
+                    }
+                    if self.names_function(ns, name) {
+                        functions.insert(name.to_string());
+                    }
+                    parameters.insert(name.to_string());
+                }
+            }
+            let with_parameters;
+            let enclosing = if parameters.is_empty() {
+                around
+            } else {
+                with_parameters = around | &parameters;
+                &with_parameters
+            };
+            let direct_read = defs.iter().find_map(|def| {
+                if enclosing.is_empty() {
+                    return None;
+                }
+                let mut bound: Vec<String> = def
+                    .args
+                    .args
+                    .iter()
+                    .map(|a| a.var.sym.name().to_string())
+                    .collect();
+                first_free_read(&def.body, &mut bound, enclosing, &functions)
+            });
+            if let Some(read) = direct_read {
+                let own_parameter = parameters.contains(&read.name);
+                out.errors
+                    .push(self.body_read_error(ns, refinement, &read, None, own_parameter));
             } else {
                 let mut reached = AHashSet::new();
-                if let Some((function, variable)) = defs
+                if let Some((function, read)) = defs
                     .iter()
                     .find_map(|def| self.find_body_read(ns, &def.body, &mut reached))
                 {
-                    out.errors.push(diagnostic(
-                        "invalid-constraint",
-                        format!(
-                            "The `where` predicate `{}` calls `{function}`, which reads `{variable}` of the body it is declared in. A predicate can't read a body's variables",
-                            refinement.source
-                        ),
-                        Some("check the value in the body instead"),
+                    out.errors.push(self.body_read_error(
+                        ns,
+                        refinement,
+                        &read,
+                        Some(&function),
                         false,
-                        location.clone(),
                     ));
                 }
             }
@@ -1173,6 +1368,75 @@ impl<'a> Index<'a> {
                     location,
                 ));
             }
+        }
+    }
+
+    /// `invalid-constraint` for a predicate that reads a body's variable: in
+    /// its own text, or through `function`, declared in that body.
+    /// `own_parameter` says the variable is a parameter of the signature the
+    /// predicate is the precondition of.
+    fn body_read_error(
+        &self,
+        ns: &str,
+        refinement: &Refinement,
+        read: &BodyRead,
+        function: Option<&str>,
+        own_parameter: bool,
+    ) -> CompilerError {
+        let variable = &read.name;
+        let source = &refinement.source;
+        // The name is called, and a function has it outside the body: the
+        // body's variable hides the function the predicate means.
+        let hides_function = read.called && self.names_function(ns, variable);
+        let message = match function {
+            Some(function) => format!(
+                "The `where` predicate `{source}` calls `{function}`, which reads `{variable}` of the body it is declared in. A predicate can't read a body's variables"
+            ),
+            None if own_parameter => format!(
+                "The precondition `{source}` reads the parameter `{variable}` by its name. A precondition reads a parameter through `%`"
+            ),
+            None => format!(
+                "The `where` predicate `{source}` reads `{variable}` of the body it is written in. A predicate can't read a body's variables"
+            ),
+        };
+        let help = match function {
+            _ if own_parameter => format!(
+                "write `%.{variable}`, or rename the parameter if `{variable}` is to be another value"
+            ),
+            Some(function) if hides_function => format!(
+                "`{variable}` is a variable of that body, which hides the function `{variable}`: rename the variable, or declare `{function}` at the top of the namespace"
+            ),
+            None if hides_function => format!(
+                "`{variable}` is a variable of the body here, which hides the function `{variable}`: rename the variable, or declare the constrained type at the top of the namespace"
+            ),
+            _ => "check the value in the body instead".to_string(),
+        };
+        diagnostic(
+            "invalid-constraint",
+            message,
+            Some(&help),
+            false,
+            refinement.src.as_ref().map(error_location),
+        )
+    }
+
+    /// Whether `name` is a function outside any body: a core one, or one
+    /// declared at the top of `ns` or imported there (`sha ::hot::hash/sha256`).
+    fn names_function(&self, ns: &str, name: &str) -> bool {
+        let (mut ns, mut name) = (ns.to_string(), name.to_string());
+        let mut seen = AHashSet::new();
+        while let Some(target) = self.import_target(&ns, &name) {
+            if !seen.insert(target.clone()) {
+                return false;
+            }
+            (ns, name) = target;
+        }
+        match self.vars.get(&(ns, name.clone())) {
+            Some((_, value)) => matches!(value, Value::Fn(_)),
+            None => self.core.get(&name).is_some_and(|info| {
+                info.variable_type
+                    == crate::lang::compiler::core_registry::CoreVariableType::Function
+            }),
         }
     }
 
@@ -1421,26 +1685,52 @@ impl<'a> Index<'a> {
         })
     }
 
-    /// `unsupported-constraint`.
+    /// `unsupported-constraint`, and a parameter's predicate that names
+    /// another parameter: of each function, and of each type's constructors
+    /// where the type is first declared. In source order.
     fn check_signatures(&self, out: &mut ConstraintDiagnostics) {
+        let start = out.errors.len();
         for ((ns, name), (var, value)) in &self.vars {
-            let Value::Fn(defs) = value else {
-                continue;
-            };
             if is_where_predicate(name) {
                 continue;
             }
-            for def in defs {
-                self.check_fn_def_signature(ns, name, var.src.as_ref(), def, out);
+            let (functions, constructors): (&[FnDef], &[&FnDef]) = match value {
+                Value::Fn(defs) => (defs, &[]),
+                Value::TypeDef(_) => match self.constructors.get(&format!("{ns}/{name}")) {
+                    Some(constructors) => (&[], constructors),
+                    None => continue,
+                },
+                _ => continue,
+            };
+            if functions.is_empty() && constructors.is_empty() {
+                continue;
+            }
+            let src = var
+                .src
+                .as_ref()
+                .or_else(|| self.local_sources.get(&(ns.clone(), name.clone())).copied());
+            for def in functions.iter().chain(constructors.iter().copied()) {
+                self.check_fn_def_signature(ns, name, src, def, out);
             }
         }
-        for (qualified, ctors) in &self.constructors {
-            let Some((ns, name)) = qualified.rsplit_once('/') else {
-                continue;
-            };
-            for ctor in ctors {
-                self.check_fn_def_signature(ns, name, None, ctor, out);
+        // A function of a block whose name a later block declares again
+        // isn't the one `vars` holds.
+        for ((ns, _), functions) in &self.block_functions {
+            for (name, defs) in functions {
+                let held = self.function_defs(ns, name);
+                if held.is_some_and(|held| std::ptr::eq(held, *defs)) {
+                    continue;
+                }
+                for def in *defs {
+                    self.check_fn_def_signature(ns, name, None, def, out);
+                }
             }
+        }
+        // The declarations of a body are indexed after the declarations
+        // around them, so each file's errors are put in the file's order.
+        let file = |e: &CompilerError| e.location().and_then(|l| l.file.clone());
+        for run in out.errors[start..].chunk_by_mut(|a, b| file(a) == file(b)) {
+            run.sort_by_key(|e| e.location().map(|l| (l.line, l.column)));
         }
     }
 
@@ -1469,7 +1759,12 @@ impl<'a> Index<'a> {
                     ),
                     Some("drop `lazy`, or check the value after forcing it"),
                     false,
-                    arg.var.src.as_ref().or(fallback_src).map(error_location),
+                    arg.var
+                        .src
+                        .as_ref()
+                        .or_else(|| self.inline_refinement(ns, arg)?.src.as_ref())
+                        .or(fallback_src)
+                        .map(error_location),
                 ));
             }
         }
@@ -1488,6 +1783,16 @@ impl<'a> Index<'a> {
         }
     }
 
+    /// The `where` clause written on a parameter's type, as in
+    /// `x: Int where gt(%, 0)`.
+    fn inline_refinement(&self, ns: &str, arg: &crate::lang::ast::FnArg) -> Option<&'a Refinement> {
+        let annotation = arg.type_annotation.as_deref()?;
+        if !annotation.starts_with(WHERE_TYPE_PREFIX) {
+            return None;
+        }
+        self.type_def(ns, annotation)?.refinement.as_ref()
+    }
+
     /// A parameter's predicate sees only its own value, so naming another
     /// parameter is an error that points to argument-list preconditions.
     fn check_captured_parameters(
@@ -1497,18 +1802,8 @@ impl<'a> Index<'a> {
         def: &FnDef,
         out: &mut ConstraintDiagnostics,
     ) {
-        let params: AHashSet<&str> = def.args.args.iter().map(|a| a.var.sym.name()).collect();
         for arg in &def.args.args {
-            let Some(annotation) = arg.type_annotation.as_deref() else {
-                continue;
-            };
-            if !annotation.starts_with(WHERE_TYPE_PREFIX) {
-                continue;
-            }
-            let Some(refinement) = self
-                .type_def(ns, annotation)
-                .and_then(|t| t.refinement.as_ref())
-            else {
+            let Some(refinement) = self.inline_refinement(ns, arg) else {
                 continue;
             };
             let Some((_, defs)) = self.predicate_defs(refinement) else {
@@ -1517,35 +1812,45 @@ impl<'a> Index<'a> {
             let Some(predicate) = defs.first() else {
                 continue;
             };
-            let own = predicate.args.args.first().map(|a| a.var.sym.name());
-            let mut captured = None;
-            walk(&predicate.body, &mut |v| {
-                if let Value::Ref(Ref::Var(var_ref)) = v {
-                    let name = var_ref.var.sym.name();
-                    if captured.is_none()
-                        && Some(name) != own
-                        && name != arg.var.sym.name()
-                        && params.contains(name)
-                    {
-                        captured = Some(name.to_string());
-                    }
-                }
-            });
-            if let Some(other) = captured {
-                out.errors.push(diagnostic(
-                    "invalid-constraint",
-                    format!(
-                        "The `where` predicate on parameter `{}` of `{function}` uses `{other}`, another parameter. A parameter's predicate sees only its own value",
-                        arg.var.sym.name()
-                    ),
-                    Some(&format!(
-                        "relate parameters in an argument-list precondition: `fn (...) where gte(%.{}, %.{other})`",
-                        arg.var.sym.name()
-                    )),
-                    false,
-                    refinement.src.as_ref().map(error_location),
-                ));
-            }
+            let parameter = arg.var.sym.name();
+            let others: AHashSet<String> = def
+                .args
+                .args
+                .iter()
+                .map(|a| a.var.sym.name())
+                .filter(|name| *name != parameter)
+                .map(str::to_string)
+                .collect();
+            let mut bound: Vec<String> = predicate
+                .args
+                .args
+                .iter()
+                .map(|a| a.var.sym.name().to_string())
+                .collect();
+            let Some(read) =
+                first_free_read(&predicate.body, &mut bound, &others, &AHashSet::new())
+            else {
+                continue;
+            };
+            let other = &read.name;
+            let help = if read.called && self.names_function(ns, other) {
+                format!(
+                    "`{other}` is a parameter here, which hides the function `{other}`: rename the parameter"
+                )
+            } else {
+                format!(
+                    "relate parameters in an argument-list precondition: `fn (...) where gte(%.{parameter}, %.{other})`"
+                )
+            };
+            out.errors.push(diagnostic(
+                "invalid-constraint",
+                format!(
+                    "The `where` predicate on parameter `{parameter}` of `{function}` uses `{other}`, another parameter. A parameter's predicate sees only its own value"
+                ),
+                Some(&help),
+                false,
+                refinement.src.as_ref().map(error_location),
+            ));
         }
     }
 
@@ -1555,10 +1860,11 @@ impl<'a> Index<'a> {
         let mut representation_warned: AHashSet<String> = AHashSet::new();
         for (ns_path, namespace) in &program.namespaces {
             let ns = ns_path.to_string();
-            for (var, value) in &namespace.scope.vars {
+            for (place, (var, value)) in namespace.scope.vars.iter().enumerate() {
                 if is_where_predicate(var.sym.name()) {
                     continue;
                 }
+                let block_functions = self.block_functions.get(&(ns.clone(), place));
                 self.check_top_level_shadow(var, value, out);
                 // A typed binding with a literal initializer.
                 if let (Some(annotation), Some(literal)) =
@@ -1570,7 +1876,7 @@ impl<'a> Index<'a> {
                 walk(value, &mut |v| match v {
                     Value::MultipleValues(values) => self.check_local_binding(&ns, values, out),
                     Value::FnCall(call) => {
-                        self.check_call(&ns, call, out);
+                        self.check_call(&ns, call, block_functions, out);
                         self.check_representation_call(&ns, call, &mut representation_warned, out);
                     }
                     Value::Ref(Ref::Var(var_ref)) => {
@@ -1614,10 +1920,24 @@ impl<'a> Index<'a> {
     }
 
     /// Literal arguments of a call: to a constructor or to refined or
-    /// open-union parameters.
-    fn check_call(&self, ns: &str, call: &FnCall, out: &mut ConstraintDiagnostics) {
+    /// open-union parameters. `block_functions` are the functions declared
+    /// by the block at the top of the namespace that the call is in, which
+    /// a call there reaches before any other of the name.
+    fn check_call(
+        &self,
+        ns: &str,
+        call: &FnCall,
+        block_functions: Option<&BlockFunctions<'a>>,
+        out: &mut ConstraintDiagnostics,
+    ) {
         let Some((callee_ns, callee)) = self.resolve(ns, &call.function) else {
             return;
+        };
+        let own_function = match call.function.as_ref() {
+            Value::Ref(Ref::Var(function)) if callee_ns == ns => block_functions
+                .and_then(|functions| functions.get(function.var.sym.name()))
+                .copied(),
+            _ => None,
         };
         let location = call.src.as_ref().map(error_location);
         if let [arg] = call.args.as_slice()
@@ -1626,8 +1946,16 @@ impl<'a> Index<'a> {
             let location = arg.src.as_ref().map(error_location).or(location.clone());
             check_registry_auth(registry_auth, location, out);
         }
-        match self.vars.get(&(callee_ns.clone(), callee.clone())) {
-            Some((_, Value::TypeDef(_))) => {
+        let declared = match own_function {
+            Some(defs) => Some(Declared::Function(defs)),
+            None => match self.vars.get(&(callee_ns.clone(), callee.clone())) {
+                Some((_, Value::TypeDef(_))) => Some(Declared::Type),
+                Some((_, Value::Fn(defs))) => Some(Declared::Function(defs.as_slice())),
+                _ => None,
+            },
+        };
+        match declared {
+            Some(Declared::Type) => {
                 let [arg] = call.args.as_slice() else {
                     return;
                 };
@@ -1656,7 +1984,7 @@ impl<'a> Index<'a> {
                     self.check_record_fields(&record_ns, record, entries, &mut site, out);
                 }
             }
-            Some((_, Value::Fn(defs))) => {
+            Some(Declared::Function(defs)) => {
                 // Overloads dispatch on their arguments, so a literal is
                 // reported only when every overload of the call's arity
                 // refuses the call: by a literal its type rules out, or by
@@ -1712,7 +2040,7 @@ impl<'a> Index<'a> {
                     problem.report(String::new(), location, out);
                 }
             }
-            _ => {}
+            None => {}
         }
     }
 
@@ -2264,279 +2592,303 @@ impl<'a> Index<'a> {
     }
 }
 
-/// First read inside `value` of a name in `enclosing` that is not lexically
-/// shadowed by `bound`.
+/// What a call's name is declared as.
+enum Declared<'a> {
+    Type,
+    Function(&'a [FnDef]),
+}
+
+/// A read of a body's variable in a predicate, or in a function it calls.
+struct BodyRead {
+    name: String,
+    /// Whether the name is called, as `length` in `gt(length(%), 0)`.
+    called: bool,
+}
+
+/// The names a body's variables can be read under, and the search for the
+/// first such read in an expression that binds names of its own.
+struct FreeReads<'s> {
+    /// The body's variables.
+    enclosing: &'s AHashSet<String>,
+    /// The names the expression has bound so far, innermost last. They are
+    /// bound as a body binds them: a block's to the end of the body around
+    /// it, a branch's to the end of the branch, and those of a `parallel`
+    /// block for each of its bindings and after it.
+    bound: &'s mut Vec<String>,
+    /// Those of the body's variables that the expression doesn't read by
+    /// calling them: called, each is the function its name is outside the
+    /// body.
+    functions: &'s AHashSet<String>,
+}
+
+/// The first read in `value` of a name in `enclosing` that `bound`, and the
+/// names `value` binds on the way, don't hide. A call by a name in
+/// `functions` isn't a read.
 fn first_free_read(
     value: &Value,
     bound: &mut Vec<String>,
     enclosing: &AHashSet<String>,
-) -> Option<String> {
-    let check_name = |name: &str, bound: &[String]| -> Option<String> {
-        if !local_names::is_local_name(name)
-            && enclosing.contains(name)
-            && !bound.iter().any(|b| b == name)
-        {
-            Some(name.to_string())
-        } else {
-            None
-        }
-    };
-    fn check_deep_path(
-        path: &DeepPath,
-        bound: &[String],
-        enclosing: &AHashSet<String>,
-    ) -> Option<String> {
-        match path {
-            DeepPath::DynamicIndex(var) => {
-                if !local_names::is_local_name(var)
-                    && enclosing.contains(var)
-                    && !bound.iter().any(|b| b == var)
-                {
-                    Some(var.clone())
-                } else {
-                    None
-                }
-            }
-            DeepPath::Chain(left, right) => check_deep_path(left, bound, enclosing)
-                .or_else(|| check_deep_path(right, bound, enclosing)),
-            _ => None,
+    functions: &AHashSet<String>,
+) -> Option<BodyRead> {
+    FreeReads {
+        enclosing,
+        bound,
+        functions,
+    }
+    .value(value)
+}
+
+/// Which of a type's own constructors a call of the type runs.
+enum ConstructorCall {
+    /// The one that takes a Map, before the default constructor: the call
+    /// passes the type's fields.
+    Fields,
+    /// Any: the call spreads its arguments.
+    Spread,
+    /// Those that take this many arguments.
+    Arity(usize),
+}
+
+impl ConstructorCall {
+    /// A name for the constructors the call runs, among the type's.
+    fn key(&self, callee: &str) -> String {
+        match self {
+            ConstructorCall::Fields => format!("{callee}/Map"),
+            ConstructorCall::Spread => callee.to_string(),
+            ConstructorCall::Arity(arity) => format!("{callee}/{arity}"),
         }
     }
-    fn check_val(
-        val: &Val,
-        bound: &mut Vec<String>,
-        enclosing: &AHashSet<String>,
-    ) -> Option<String> {
+
+    fn runs(&self, constructor: &FnDef) -> bool {
+        let declared = constructor.args.args.len();
+        match self {
+            ConstructorCall::Fields => super::named_args::map_parameter(constructor).is_some(),
+            ConstructorCall::Spread => true,
+            ConstructorCall::Arity(arity) if constructor.args.variadic => {
+                *arity >= declared.saturating_sub(1)
+            }
+            ConstructorCall::Arity(arity) => declared == *arity,
+        }
+    }
+}
+
+impl FreeReads<'_> {
+    fn name(&self, name: &str) -> Option<BodyRead> {
+        (!local_names::is_local_name(name)
+            && self.enclosing.contains(name)
+            && !self.bound.iter().any(|b| b == name))
+        .then(|| BodyRead {
+            name: name.to_string(),
+            called: false,
+        })
+    }
+
+    /// The dynamic indexes of a path: `i` in `xs[i]`.
+    fn path(&self, path: &DeepPath) -> Option<BodyRead> {
+        match path {
+            DeepPath::DynamicIndex(name) => self.name(name),
+            DeepPath::Chain(first, rest) => self.path(first).or_else(|| self.path(rest)),
+            DeepPath::Index(_) | DeepPath::Key(_) | DeepPath::Append => None,
+        }
+    }
+
+    fn var(&self, var: &Var) -> Option<BodyRead> {
+        self.name(var.sym.name()).or_else(|| {
+            [&var.deep_path, &var.deep_set]
+                .into_iter()
+                .flatten()
+                .find_map(|path| self.path(path))
+        })
+    }
+
+    /// Run `branch`, whose bindings end with it.
+    fn scoped<T>(&mut self, branch: impl FnOnce(&mut Self) -> T) -> T {
+        let mark = self.bound.len();
+        let out = branch(self);
+        self.bound.truncate(mark);
+        out
+    }
+
+    /// A function, lambda or constructor body.
+    fn body(&mut self, params: &[crate::lang::ast::FnArg], body: &Value) -> Option<BodyRead> {
+        self.scoped(|reads| {
+            reads
+                .bound
+                .extend(params.iter().map(|a| a.var.sym.name().to_string()));
+            reads.value(body)
+        })
+    }
+
+    fn call(&mut self, call: &FnCall) -> Option<BodyRead> {
+        let names_function = matches!(call.function.as_ref(), Value::Ref(Ref::Var(function))
+            if self.functions.contains(function.var.sym.name()));
+        if !names_function {
+            let callee = self.value(&call.function).map(|read| BodyRead {
+                called: matches!(call.function.as_ref(), Value::Ref(Ref::Var(function))
+                    if function.var.sym.name() == read.name),
+                ..read
+            });
+            if callee.is_some() {
+                return callee;
+            }
+        }
+        for arg in &call.args {
+            // A block passed as an argument is a branch: it may run where
+            // it is forced.
+            let found = if matches!(arg.value, Value::Flow(_)) {
+                self.scoped(|reads| reads.value(&arg.value))
+            } else {
+                self.value(&arg.value)
+            };
+            if found.is_some() {
+                return found;
+            }
+        }
+        call.result_path.as_ref().and_then(|path| self.path(path))
+    }
+
+    fn val(&mut self, val: &Val) -> Option<BodyRead> {
         match val {
             Val::Box(boxed) => {
                 if let Some(node) = boxed.as_any().downcast_ref::<AstNode>() {
-                    first_free_read(&node.0, bound, enclosing)
+                    self.value(&node.0)
                 } else if let Some(call) = boxed.as_any().downcast_ref::<FnCall>() {
-                    first_free_read(&call.function, bound, enclosing).or_else(|| {
-                        call.args
-                            .iter()
-                            .find_map(|arg| first_free_read(&arg.value, bound, enclosing))
-                    })
+                    self.call(call)
                 } else {
                     None
                 }
             }
-            Val::Vec(items) => items
-                .iter()
-                .find_map(|item| check_val(item, bound, enclosing)),
-            Val::Map(entries) => entries
-                .values()
-                .find_map(|item| check_val(item, bound, enclosing)),
+            Val::Vec(items) => items.iter().find_map(|item| self.val(item)),
+            Val::Map(entries) => entries.values().find_map(|item| self.val(item)),
             _ => None,
         }
     }
-    fn check_flow(
-        flow: &Flow,
-        bound: &mut Vec<String>,
-        enclosing: &AHashSet<String>,
-    ) -> Option<String> {
+
+    /// A block. What it binds stays bound after it, as the caller ends the
+    /// branch or body the block is in.
+    fn flow(&mut self, flow: &Flow) -> Option<BodyRead> {
         if flow.flow_type == FlowType::Pipe {
-            return flow
-                .expressions
-                .iter()
-                .find_map(|expr| first_free_read(expr, bound, enclosing));
+            return flow.expressions.iter().find_map(|expr| self.value(expr));
         }
-        let is_parallel = matches!(flow.flow_type, FlowType::Parallel | FlowType::ParallelShort);
-        let mark = bound.len();
+        let is_parallel = is_parallel(flow);
+        if is_parallel {
+            // The bindings of a `parallel` block read each other in any
+            // order.
+            let mut i = 0;
+            while i < flow.expressions.len() {
+                let (statement, next) = statement_at(&flow.expressions, i);
+                if let Statement::Binding(target, _) = statement {
+                    self.bound.push(target.var.sym.name().to_string());
+                }
+                i = next;
+            }
+        }
         let mut i = 0;
         while i < flow.expressions.len() {
-            if let Some(Value::Ref(Ref::Var(target))) = flow.expressions.get(i)
-                && i + 1 < flow.expressions.len()
-            {
-                let arm_mark = bound.len();
-                let found = check_binding(target, &flow.expressions[i + 1], bound, enclosing);
-                if is_parallel {
-                    bound.truncate(arm_mark);
+            let (statement, next) = statement_at(&flow.expressions, i);
+            i = next;
+            let found = match statement {
+                // Each binding's value is a body of its own.
+                Statement::Binding(target, bound) if is_parallel => {
+                    self.scoped(|reads| reads.binding(target, bound))
                 }
-                if found.is_some() {
-                    bound.truncate(mark);
-                    return found;
-                }
-                i += 2;
-                continue;
+                Statement::Binding(target, bound) => self.binding(target, bound),
+                Statement::Other(expr) => self.value(expr),
+            };
+            if found.is_some() {
+                return found;
             }
-            if let Value::MultipleValues(values) = &flow.expressions[i]
-                && let [Value::Ref(Ref::Var(target)), rhs] = values.as_slice()
-            {
-                let arm_mark = bound.len();
-                let found = check_binding(target, rhs, bound, enclosing);
-                if is_parallel {
-                    bound.truncate(arm_mark);
-                }
-                if found.is_some() {
-                    bound.truncate(mark);
-                    return found;
-                }
-                i += 1;
-                continue;
-            }
-            if let Some(found) = first_free_read(&flow.expressions[i], bound, enclosing) {
-                bound.truncate(mark);
-                return Some(found);
-            }
-            i += 1;
         }
-        bound.truncate(mark);
         None
     }
-    fn check_binding(
-        target: &VarRef,
-        rhs: &Value,
-        bound: &mut Vec<String>,
-        enclosing: &AHashSet<String>,
-    ) -> Option<String> {
-        if target.var.deep_path.is_some() || target.var.deep_set.is_some() {
-            if let Some(found) = first_free_read(rhs, bound, enclosing) {
-                return Some(found);
-            }
-            return first_free_read(&Value::Ref(Ref::Var(target.clone())), bound, enclosing);
-        }
+
+    fn binding(&mut self, target: &VarRef, bound: &Value) -> Option<BodyRead> {
         let name = target.var.sym.name().to_string();
-        if matches!(rhs, Value::Fn(_) | Value::TypeDef(_)) {
-            bound.push(name);
-            return first_free_read(rhs, bound, enclosing);
-        }
-        if matches!(rhs, Value::Lambda(_)) {
-            bound.push(name);
-            return first_free_read(rhs, bound, enclosing);
-        }
-        let found = first_free_read(rhs, bound, enclosing);
-        bound.push(name);
-        found
-    }
-    fn check_arm(
-        arm: &MatchArm,
-        bound: &mut Vec<String>,
-        enclosing: &AHashSet<String>,
-    ) -> Option<String> {
-        if let Some(lit) = &arm.value_literal
-            && let Some(found) = first_free_read(lit, bound, enclosing)
+        // A function, a type and a lambda may name themselves.
+        if target.var.deep_path.is_none()
+            && target.var.deep_set.is_none()
+            && matches!(bound, Value::Fn(_) | Value::TypeDef(_) | Value::Lambda(_))
         {
-            return Some(found);
+            self.bound.push(name);
+            return self.value(bound);
         }
-        for alt in &arm.alternatives {
-            if let Some(lit) = &alt.value_literal
-                && let Some(found) = first_free_read(lit, bound, enclosing)
-            {
-                return Some(found);
-            }
+        let mut found = self.value(bound);
+        if found.is_none() && (target.var.deep_path.is_some() || target.var.deep_set.is_some()) {
+            // A deep set (`config.limit 1`) reads the variable it changes.
+            found = self.var(&target.var);
         }
-        let mark = bound.len();
-        if let Some(binding) = &arm.binding {
-            bound.push(binding.clone());
-        }
-        let found = first_free_read(&arm.body, bound, enclosing);
-        bound.truncate(mark);
+        self.bound.push(name);
         found
     }
-    match value {
-        Value::Ref(Ref::Var(var_ref)) => {
-            if let Some(found) = check_name(var_ref.var.sym.name(), bound) {
-                return Some(found);
-            }
-            if let Some(path) = &var_ref.var.deep_path
-                && let Some(found) = check_deep_path(path, bound, enclosing)
-            {
-                return Some(found);
-            }
-            if let Some(path) = &var_ref.var.deep_set
-                && let Some(found) = check_deep_path(path, bound, enclosing)
-            {
-                return Some(found);
-            }
-            None
-        }
-        Value::FnCall(call) => first_free_read(&call.function, bound, enclosing).or_else(|| {
-            call.args
+
+    fn arm(&mut self, arm: &MatchArm) -> Option<BodyRead> {
+        let literals = arm.value_literal.iter().chain(
+            arm.alternatives
                 .iter()
-                .find_map(|arg| first_free_read(&arg.value, bound, enclosing))
-        }),
-        Value::Flow(flow) | Value::CondDefault(flow) => check_flow(flow, bound, enclosing),
-        Value::Cond(_, condition, flow) => first_free_read(condition, bound, enclosing)
-            .or_else(|| check_flow(flow, bound, enclosing)),
-        Value::Lambda(lambda) => {
-            let mark = bound.len();
-            bound.extend(
-                lambda
-                    .args
-                    .args
-                    .iter()
-                    .map(|a| a.var.sym.name().to_string()),
-            );
-            let found = first_free_read(&lambda.body, bound, enclosing);
-            bound.truncate(mark);
-            found
-        }
-        Value::Fn(defs) => defs.iter().find_map(|def| {
-            let mark = bound.len();
-            bound.extend(def.args.args.iter().map(|a| a.var.sym.name().to_string()));
-            let found = first_free_read(&def.body, bound, enclosing);
-            bound.truncate(mark);
-            found
-        }),
-        Value::TypeDef(def) => def
-            .constructor_functions
-            .iter()
-            .flatten()
-            .find_map(|ctor| {
-                let mark = bound.len();
-                bound.extend(ctor.args.args.iter().map(|a| a.var.sym.name().to_string()));
-                let found = first_free_read(&ctor.body, bound, enclosing);
-                bound.truncate(mark);
-                found
-            })
-            .or_else(|| {
-                def.implementations
-                    .iter()
-                    .flatten()
-                    .find_map(|arrow| first_free_read(&arrow.implementation, bound, enclosing))
-            }),
-        Value::TypeImplementation(arrow) => {
-            first_free_read(&arrow.implementation, bound, enclosing)
-        }
-        Value::MultipleValues(values) => {
-            if let [Value::Ref(Ref::Var(target)), rhs] = values.as_slice() {
-                let mark = bound.len();
-                let found = check_binding(target, rhs, bound, enclosing);
-                bound.truncate(mark);
-                found
-            } else {
-                values
-                    .iter()
-                    .find_map(|v| first_free_read(v, bound, enclosing))
+                .filter_map(|alt| alt.value_literal.as_ref()),
+        );
+        for literal in literals {
+            let found = self.value(literal);
+            if found.is_some() {
+                return found;
             }
         }
-        Value::TemplateLiteral(template) => template.parts.iter().find_map(|part| match part {
-            TemplatePart::Expression(expr) => first_free_read(expr, bound, enclosing),
-            TemplatePart::Text(_) => None,
-        }),
-        Value::Raw(inner) | Value::Do(inner) | Value::Spread(inner) => {
-            first_free_read(inner, bound, enclosing)
-        }
-        Value::Match(m) => first_free_read(&m.value, bound, enclosing).or_else(|| {
-            m.arms
+        self.scoped(|reads| {
+            reads.bound.extend(arm.binding.iter().cloned());
+            reads.value(&arm.body)
+        })
+    }
+
+    fn value(&mut self, value: &Value) -> Option<BodyRead> {
+        match value {
+            Value::Ref(Ref::Var(var_ref)) => self.var(&var_ref.var),
+            // `[...allowed]`
+            Value::VariadicExpansion(name) => self.name(name),
+            Value::Ref(Ref::Ns(_)) | Value::Unbound(_) | Value::Placeholder(_) => None,
+            Value::FnCall(call) => self.call(call),
+            Value::Flow(flow) => self.flow(flow),
+            Value::CondDefault(flow) => self.scoped(|reads| reads.flow(flow)),
+            Value::Cond(_, condition, flow) => self
+                .value(condition)
+                .or_else(|| self.scoped(|reads| reads.flow(flow))),
+            Value::Lambda(lambda) => self.body(&lambda.args.args, &lambda.body),
+            Value::Fn(defs) => defs
                 .iter()
-                .find_map(|arm| check_arm(arm, bound, enclosing))
-        }),
-        Value::MatchArm(arm) => check_arm(arm, bound, enclosing),
-        Value::MapWithSpread {
-            base_entries,
-            spread_entries,
-        } => base_entries
-            .values()
-            .find_map(|v| check_val(v, bound, enclosing))
-            .or_else(|| {
-                spread_entries
-                    .iter()
-                    .find_map(|(_, v)| first_free_read(v, bound, enclosing))
+                .find_map(|def| self.body(&def.args.args, &def.body)),
+            Value::TypeDef(def) => def
+                .constructor_functions
+                .iter()
+                .flatten()
+                .find_map(|ctor| self.body(&ctor.args.args, &ctor.body))
+                .or_else(|| {
+                    def.implementations
+                        .iter()
+                        .flatten()
+                        .find_map(|arrow| self.value(&arrow.implementation))
+                }),
+            Value::TypeImplementation(arrow) => self.value(&arrow.implementation),
+            Value::MultipleValues(values) => match local_binding(values) {
+                Some((target, bound)) => self.binding(target, bound),
+                None => values.iter().find_map(|v| self.value(v)),
+            },
+            Value::TemplateLiteral(template) => template.parts.iter().find_map(|part| match part {
+                TemplatePart::Expression(expr) => self.value(expr),
+                TemplatePart::Text(_) => None,
             }),
-        Value::Val(val, _) => check_val(val, bound, enclosing),
-        _ => None,
+            Value::Raw(inner) | Value::Do(inner) | Value::Spread(inner) => self.value(inner),
+            Value::Match(m) => self
+                .value(&m.value)
+                .or_else(|| m.arms.iter().find_map(|arm| self.arm(arm))),
+            Value::MatchArm(arm) => self.arm(arm),
+            Value::MapWithSpread {
+                base_entries,
+                spread_entries,
+            } => base_entries
+                .values()
+                .find_map(|v| self.val(v))
+                .or_else(|| spread_entries.iter().find_map(|(_, v)| self.value(v))),
+            Value::Val(val, _) => self.val(val),
+        }
     }
 }
 

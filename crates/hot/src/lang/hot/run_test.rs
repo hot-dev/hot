@@ -1931,6 +1931,586 @@ all()"#;
     }
 
     #[test]
+    fn pr409_r6_parallel_declarations_and_variables_outlive_the_block() {
+        // A function, type or variable a `parallel` block binds is in scope
+        // after it, and a variable it binds shadows an earlier local function
+        // of that name. A declaration in one of its branches ends with the
+        // branch.
+        let source = r#"::t ns
+decl-after fn (n: Int): Vec {
+    r parallel {
+        sq fn (x: Int): Int { mul(x, x) }
+        a sq(2)
+    }
+    t parallel {
+        P type { x: Int }
+        b P({x: 1})
+    }
+    c parallel {
+        h fn (x: Int): Int { add(x, n) }
+        a h(1)
+    }
+    g fn (x: Int): Int { h(x) }
+    [r.a, sq(4), t.b.x, P({x: 2}).x, c.a, c.h(2), g(3)]
+}
+var-shadows fn (n: Int): Vec {
+    h fn () { 1 }
+    x fn () { "fn" }
+    before h()
+    r parallel {
+        h 5
+        k add(h, 1)
+        x add(n, 1)
+    }
+    [before, r.k, h, add(h, 1), is-fn(x), x, is-err(h())]
+}
+branch-local fn (n: Int): Vec {
+    p1: All<Map> parallel {
+        sq fn (x: Int): Int { mul(x, x) }
+        a sq(4)
+    }
+    p2 parallel {
+        b {
+            sq fn (x: Int): Int { add(x, 1) }
+            sq(4)
+        }
+        c sq(5)
+        {
+            q fn (x: Int): Int { add(x, n) }
+            q(1)
+        }
+    }
+    [p1.a, p2.b, p2.c, sq(6)]
+}
+all fn (): Vec {
+    [decl-after(100), var-shadows(1), branch-local(1)]
+}
+all()
+all()"#;
+        assert_same_in_every_mode(
+            source,
+            &val!([
+                [4, 16, 1, 2, 101, 102, 103],
+                [1, 6, 5, 6, false, 2, true],
+                [16, 5, 25, 36]
+            ]),
+        );
+    }
+
+    #[test]
+    fn pr409_r6_local_type_default_constructor_joins_its_custom_ones() {
+        // A value whose type is known only when the call runs reaches the
+        // default constructor of a type declared in a body, as it does at
+        // the top of a namespace (`top`).
+        let source = r#"::t ns
+rows fn (rs: Vec): Vec {
+    Row type { id: Int, name: Str }
+    Row type fn (id: Int): Row { Row({id: id, name: "anon"}) }
+    concat(map(rs, (r) { Row(r).name }), [Row(7).name])
+}
+fields-last fn (rs: Vec): Vec {
+    Row type fn (id: Int): Row { Row({id: id, name: "anon"}) }
+    Row type { id: Int, name: Str }
+    seven add(3, 4)
+    concat(map(rs, (r) { Row(r).name }), [Row(seven).name])
+}
+plain fn (n: Int): Vec {
+    Meters type Int
+    Meters type fn (s: Str): Meters { Meters(length(s)) }
+    five add(2, 3)
+    [Int(Meters("abc")), Int(Meters(5)), Int(Meters(five))]
+}
+capturing fn (n: Int): Vec {
+    Meters type Int
+    Meters type fn (s: Str): Meters { Meters(add(length(s), n)) }
+    five add(2, 3)
+    [Int(Meters("abc")), Int(Meters(5)), Int(Meters(five))]
+}
+TopM type Int
+TopM type fn (s: Str): TopM { TopM(length(s)) }
+top fn (): Vec {
+    five add(2, 3)
+    [Int(TopM("abc")), Int(TopM(5)), Int(TopM(five))]
+}
+all fn (): Vec {
+    rs [{id: 1, name: "a"}, {id: 2, name: "b"}]
+    [rows(rs), fields-last(rs), plain(100), capturing(100), top()]
+}
+all()
+all()"#;
+        assert_same_in_every_mode(
+            source,
+            &val!([
+                ["a", "b", "anon"],
+                ["a", "b", "anon"],
+                [3, 5, 5],
+                [103, 5, 5],
+                [3, 5, 5]
+            ]),
+        );
+    }
+
+    #[test]
+    fn pr409_r6_local_function_values_run_their_own_declaration() {
+        // Two blocks at the top of a namespace declare `h`, and so do two
+        // bodies whose names differ only by a count (`g@f`'s second `h` and
+        // the first `h` of the second `g@f`): each value runs its own code.
+        // `once` is the block function whose name nothing shares; `m1` and
+        // `m2` share the name of one with several signatures.
+        let source = r#"::t ns
+r1 {
+    k 5
+    h fn (x: Vec): Int { add(length(x), k) }
+    map([[1], [1, 2]], h)
+}
+r2 {
+    k 7
+    h fn (x: Vec): Int { add(length(x), mul(k, 100)) }
+    map([[1], [1, 2]], h)
+}
+once {
+    solo fn (x: Vec): Int { length(x) }
+    map([[1], [1, 2]], solo)
+}
+m1 {
+    k 1
+    pick fn (x: Int): Int { add(x, k) }, (x: Str): Str { concat(x, "1") }
+    map([1, "a"], pick)
+}
+m2 {
+    k 100
+    pick fn (x: Int): Int { add(x, k) }, (x: Str): Str { concat(x, "2") }
+    map([1, "a"], pick)
+}
+nested fn (n: Int): Vec {
+    a {
+        g fn (x: Int) {
+            p {
+                h fn (y: Vec): Int { 1 }
+                map([[x]], h)
+            }
+            q {
+                h fn (y: Vec): Int { 2 }
+                map([[x]], h)
+            }
+            [p, q]
+        }
+        g(n)
+    }
+    b {
+        g fn (x: Int) {
+            h fn (y: Vec): Int { 3 }
+            map([[x]], h)
+        }
+        g(n)
+    }
+    [a, b]
+}
+all fn (): Vec {
+    [r1, r2, once, [m1, m2], nested(1)]
+}
+all()
+all()"#;
+        assert_same_in_every_mode(
+            source,
+            &val!([
+                [6, 7],
+                [701, 702],
+                [1, 2],
+                [[2, "a1"], [101, "a2"]],
+                [[[1], [2]], [3]]
+            ]),
+        );
+    }
+
+    #[test]
+    fn pr409_r6_block_function_value_is_as_strict_as_a_function() {
+        // The value of a function declared in a block at the top of a
+        // namespace takes the arguments the function does, whether or not
+        // another block declares the name: another count is refused, with
+        // the function named as written.
+        let blocks = |call: &str| {
+            format!(
+                r#"::t ns
+r1 {{
+    h fn (x: Int): Int {{ x }}
+    two fn (a: Int): Int {{ a }}, (a: Int, b: Int): Int {{ add(a, b) }}
+    g h
+    t two
+    [{call}, t(1), t(1, 2), map([5], g)]
+}}
+r2 {{
+    h fn (x: Int): Int {{ add(x, 100) }}
+    two fn (a: Int): Int {{ add(a, 100) }}, (a: Int, b: Int): Int {{ add(a, b, 100) }}
+    g h
+    t two
+    [g(1), t(1), t(1, 2), map([5], g)]
+}}
+[r1, r2]"#
+            )
+        };
+        assert_same_in_every_mode(
+            &blocks("g(1)"),
+            &val!([[1, 1, 3, [5]], [101, 101, 103, [105]]]),
+        );
+        assert_fails_in_every_mode(
+            &blocks("g(1, 2)"),
+            "Function 'h' expects 1 arguments, got 2",
+        );
+        assert_fails_in_every_mode(
+            &blocks("t(1, 2, 3)"),
+            "Function 'two' expects 1 or 2 arguments, got 3",
+        );
+        let alone = r#"::t ns
+r {
+    h fn (x: Int): Int { x }
+    g h
+    g(1, 2)
+}
+r"#;
+        assert_fails_in_every_mode(alone, "Function 'h' expects 1 arguments, got 2");
+    }
+
+    #[test]
+    fn pr409_r6_block_function_values_keep_their_code_across_repl_entries() {
+        // Each entry of a session is compiled apart. A block of a later
+        // entry that declares `h` again leaves the first block's function
+        // value running its own code, and as strict as it was.
+        let mut repl = crate::lang::repl::ReplSession::new_default();
+        repl.eval("r1 { h fn (x: Vec): Int { 1 } h }").unwrap();
+        assert_eq!(repl.eval("[r1([0]), h([0])]").unwrap(), val!([1, 1]));
+        repl.eval("r2 { h fn (x: Vec): Int { 2 } h }").unwrap();
+        assert_eq!(
+            repl.eval("[r1([0]), r2([0]), h([0])]").unwrap(),
+            val!([1, 2, 2])
+        );
+        let error = repl
+            .eval("[r1([0], [0])]")
+            .expect_err("one argument too many");
+        assert!(
+            error.contains("Function 'h' expects 1 arguments, got 2"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn pr409_r6_block_functions_recur_and_reach_later_ones() {
+        // In a block at the top of a namespace a function calls itself, in
+        // tail position or not, and one declared further down the block,
+        // as the same declarations do in a function body.
+        let first = r#"
+    k 1
+    v fn (a: Int, ...rest: Int): Int { add(a, length(rest), k) }
+    cnt fn (n: Int, acc: Int): Int { if(lte(n, 0), acc, cnt(sub(n, 1), add(acc, k))) }
+    fact fn (x: Int): Int { if(lte(x, 1), k, mul(x, fact(sub(x, 1)))) }
+    go fn cond (x: Int, acc: Int): Int {
+        eq(x, 0) => { add(acc, k) }
+        => { go(sub(x, 1), add(acc, 1)) }
+    }
+    ev fn (x: Int): Bool { if(eq(x, 0), true, od(sub(x, 1))) }
+    od fn (x: Int): Bool { if(eq(x, 0), false, ev(sub(x, 1))) }
+    first fn (x: Int): Int { second(x) }
+    second fn (x: Int): Int { add(x, k) }
+    [map([10], v), apply([1, 2, 3], v), map([3], (n) { cnt(n, 0) }), fact(4), map([3], fact),
+     go(5000, 0), ev(10), map([3, 4], od), first(1), map([1], first)]
+"#;
+        let second = r#"
+    k 100
+    v fn (a: Int, ...rest: Int): Int { add(a, length(rest), k) }
+    cnt fn (n: Int, acc: Int): Int { if(lte(n, 0), acc, cnt(sub(n, 1), add(acc, k))) }
+    fact fn (x: Int): Int { if(lte(x, 1), k, mul(x, fact(sub(x, 1)))) }
+    [map([10], v), apply([1, 2, 3], v), map([3], (n) { cnt(n, 0) }), fact(4), map([3], fact)]
+"#;
+        let expected = val!([
+            [[11], 4, [3], 24, [6], 5001, true, [true, false], 2, [2]],
+            [[110], 103, [300], 2400, [600]]
+        ]);
+        let blocks = format!("::t ns\nr1 {{{first}}}\nr2 {{{second}}}\n[r1, r2]");
+        assert_same_in_every_mode(&blocks, &expected);
+        let bodies = format!(
+            "::t ns\nf1 fn (): Vec {{{first}}}\nf2 fn (): Vec {{{second}}}\n[f1(), f2()]"
+        );
+        assert_same_in_every_mode(&bodies, &expected);
+    }
+
+    #[test]
+    fn pr409_r6_block_predicates_read_the_names_of_their_namespace() {
+        // A variable or function a block at the top of a namespace binds is
+        // a name of the namespace, so a `where` predicate written in the
+        // block reads it as one written at the top of the namespace does.
+        let declarations = [
+            "n 5",
+            "big fn (x: Int): Bool { gt(x, 3) }",
+            "over fn (x: Int): Bool { gt(x, n) }",
+            "x: Int where gt(%, n) 10",
+            "Pos type Int where gt(%, n)",
+            "Big type Int where big(%)",
+            "Over type Int where over(%)",
+        ]
+        .join("\n");
+        let result = "[x, Pos(7), is-err(Pos(id(1))), Big(7), is-err(Big(id(1))), Over(7), is-err(Over(id(5))), n]";
+        let head = "::t ns\nid fn (x: Any): Any { x }\n";
+        let expected = val!([10, 7, true, 7, true, 7, true, 5]);
+        assert_same_in_every_mode(
+            &format!("{head}r {{\n{declarations}\n{result}\n}}\nr"),
+            &expected,
+        );
+        assert_same_in_every_mode(
+            &format!("{head}{declarations}\nr {result}\nr"),
+            &expected,
+        );
+    }
+
+    #[test]
+    fn pr409_r6_preconditions_call_functions_their_parameters_are_named_as() {
+        // A precondition reaches its parameters through `%`, so `in`,
+        // `length`, `first` and `not` in it are the functions, whatever the
+        // parameters are called: at the top of a namespace, in a body and
+        // in a block.
+        let signatures = "g fn (in: Vec, value: Int) where in(%.value, %.in): Int { value }
+i fn (length: Int, xs: Vec) where eq(length(%.xs), %.length): Int { length }
+j fn (first: Int, xs: Vec) where eq(first(%.xs), %.first): Int { first }
+k fn (not: Bool, x: Int) where not(lt(%.x, 0)): Int { x }";
+        let calls = "[g([1, 2], id(2)), is-err(g([1, 2], id(3))), i(id(2), [1, 2]), is-err(i(id(1), [1, 2])), j(id(1), [1, 2]), is-err(j(id(2), [1, 2])), k(true, id(1)), is-err(k(true, id(-1)))]";
+        let head = "::t ns\nid fn (x: Any): Any { x }\n";
+        let expected = val!([2, true, 2, true, 1, true, 1, true]);
+        for source in [
+            format!("{head}{signatures}\nr {calls}\nr"),
+            format!("{head}f fn (v: Int): Any {{\n{signatures}\n{calls}\n}}\nf(1)"),
+            format!("{head}r {{\n{signatures}\n{calls}\n}}\nr"),
+        ] {
+            assert_same_in_every_mode(&source, &expected);
+        }
+    }
+
+    #[test]
+    fn pr409_r6_messages_show_written_names_and_leave_text_alone() {
+        // `user@host.com` in a template literal of a predicate's source
+        // reads like the name of `user` declared in `host`, and stays as
+        // written. A second `P` in the body is `P` in the message a field
+        // of it fails with, whatever its type's literals hold.
+        let source = r#"::t ns
+host fn (x: Any, c: Any, z: Any): Any {
+    user fn (s: Str where ne(%, `user@host.com`)): Str { s }
+    Mail type Str where ne(%, `Mail@host.com`)
+    P type { v: Int }
+    P type { v: Int where gt(%, 0), w: "a@host.x" | "b" }
+    [err-value(user(x)).message, err-value(Mail(c)).message, err-value(P({v: 1, w: c})).message, err-value(P({v: z, w: "b"})).message]
+}
+host("user@host.com", "Mail@host.com", 0)"#;
+        assert_same_in_every_mode(
+            source,
+            &val!([
+                "parameter `s` of `::t/user` failed `ne(%, `user@host.com`)`",
+                "constructor of `Mail` failed `ne(%, `Mail@host.com`)`",
+                "constructor of `P` at `w` expected \"a@host.x\" | \"b\", got Str",
+                "constructor of `P` at `v` failed `gt(%, 0)`"
+            ]),
+        );
+    }
+
+    #[test]
+    fn pr409_r6_predicates_run_the_constructor_their_call_names() {
+        // Fields passed to a record go to its default constructor, which
+        // reads nothing of the body, so a predicate may build one that way
+        // while a constructor of the record's own reads a body variable.
+        let source = "::t ns
+f fn (q: Int): Any {
+    k 5
+    P type { x: Int }
+    P type fn (x: Int): P { P({x: add(x, k)}) }, (a: Int, b: Int): P { P({x: a}) }
+    A type Int where is-ok(P(%, 2))
+    B type Int where eq(P({x: %}).x, 1)
+    C type Int where eq(P(x: %).x, 1)
+    [is-ok(A(q)), is-ok(B(q)), is-ok(C(q)), is-ok(B(add(q, 1))), P(q).x]
+}
+f(1)";
+        assert_same_in_every_mode(source, &val!([true, true, true, false, 6]));
+    }
+
+    #[test]
+    fn pr409_r6_block_functions_keep_their_own_parameter_checks() {
+        // Each block's `pc` checks its own argument: 2 passes the first
+        // block's and would fail the second's.
+        let source = "::t ns
+id fn (x: Any): Any { x }
+r1 {
+    pc fn (n: Int where gt(%, 0)): Int { n }
+    [pc(2), is-err(pc(id(0)))]
+}
+r2 {
+    pc fn (n: Int where gt(%, 10)): Int { n }
+    [pc(20), is-err(pc(id(2)))]
+}
+[r1, r2]";
+        assert_same_in_every_mode(source, &val!([[2, true], [20, true]]));
+    }
+
+    #[test]
+    fn pr409_r6_helpers_declared_before_a_variable_call_the_outer_function() {
+        // `ok-len` was compiled before the body bound `length`, so its
+        // `length(s)` is the function, in a predicate as in the body.
+        let source = "::t ns
+f fn (x: Int): Any {
+    ok-len fn (s: Str): Bool { gt(length(s), 0) }
+    T type Str where ok-len(%)
+    length 5
+    [T(\"abc\"), is-err(T(lowercase(\"\"))), ok-len(\"a\"), length]
+}
+f(1)";
+        assert_same_in_every_mode(source, &val!(["abc", true, true, 5]));
+    }
+
+    #[test]
+    fn pr409_r6_literal_types_with_quotes_and_backslashes() {
+        // A quote or backslash in a literal type means the same to a field,
+        // a parameter and the checker, at the top of a namespace and in a
+        // body; `|` in a literal next to an escaped quote doesn't split it.
+        let source = r#"::t ns
+R type { tag: "a\"b" | "z", n: Int }
+B type { tag: "a\\b" | "z", n: Int }
+g fn (v: "x\"y" | "p|q"): Str { v }
+f fn (n: Int): Vec {
+    L type { tag: "a\"b" | "z", n: Int }
+    h fn (v: "x\"y" | "p|q"): Str { v }
+    k fn (v: "a" | "b\\"): Str { v }
+    [L({tag: "a\"b", n: 1}).tag, h("x\"y"), h("p|q"), is-err(h(lowercase("NOPE"))), k("b\\"), is-err(k(lowercase("C")))]
+}
+all fn (): Vec {
+    [R({tag: "a\"b", n: 1}).tag, R(tag: "z", n: 1).tag, is-err(R({tag: lowercase("Q"), n: 1})),
+     B({tag: "a\\b", n: 1}).tag, is-err(B({tag: concat("a", "b"), n: 1})),
+     g("x\"y"), g("p|q"), is-err(g(lowercase("NOPE"))), is-err(g(lowercase("Q"))), f(1)]
+}
+all()
+all()"#;
+        assert_same_in_every_mode(
+            source,
+            &val!([
+                "a\"b",
+                "z",
+                true,
+                "a\\b",
+                true,
+                "x\"y",
+                "p|q",
+                true,
+                true,
+                ["a\"b", "x\"y", "p|q", true, "b\\", true]
+            ]),
+        );
+    }
+
+    #[test]
+    fn pr409_r6_messages_show_local_variants_and_counted_names_as_written() {
+        // A lowercase variant of a local enum, and a second declaration of
+        // a name in one body, are shown as written. The address in a
+        // literal type stays whole.
+        let source = r#"::t ns
+id fn (x: Any): Any { x }
+f fn (): Vec {
+    Kind enum { small(Int), Big }
+    Tag type "a@b.c" | "x"
+    e1 Kind.small(id("no"))
+    e2 Tag(id("q@r.s"))
+    [err-value(e1).message, err-value(e2).message]
+}
+g fn (): Vec {
+    Kind enum { small(Int), Big }
+    Kind enum { small(Str), Big }
+    sq fn (x: Int): Int { x }
+    sq fn (x: Str): Str { x }
+    e1 Kind.small(id(5))
+    e2 sq(id(5))
+    [err-value(e1).message, err-value(e2).message, sq("s")]
+}
+[f(), g()]"#;
+        assert_same_in_every_mode(
+            source,
+            &val!([
+                [
+                    "constructor of `Kind.small` expected Int, got Str",
+                    "constructor of `Tag` must be one of \"a@b.c\" | \"x\""
+                ],
+                [
+                    "constructor of `Kind.small` expected Str, got Int",
+                    "parameter `x` of `::t/sq` expected Str, got Int",
+                    "s"
+                ]
+            ]),
+        );
+    }
+
+    #[test]
+    fn pr409_r6_forward_where_helper_is_the_first_later_declaration() {
+        // A `where` clause and a call that both name a function declared
+        // twice further down reach the same one, the first. After both
+        // declarations the name is the second.
+        let source = r#"::t ns
+f fn (n: Int): Vec {
+    g fn (x: Int where okn(%)): Int { x }
+    a okn(add(n, 4))
+    okn fn (v: Int): Bool { gt(v, 0) }
+    okn fn (v: Int): Bool { lt(v, 0) }
+    [a, is-err(g(add(n, 4))), is-err(g(sub(0, n))), okn(5)]
+}
+f(1)
+f(1)"#;
+        assert_same_in_every_mode(source, &val!([true, false, true, false]));
+    }
+
+    #[test]
+    fn pr409_r6_local_function_arity_is_checked_and_named_as_written() {
+        // A call of a local function with one fixed signature by another
+        // count is an `arity-mismatch`, as a top-level function's is, and
+        // names the function as written although a namespace function
+        // shares the name.
+        let by_name = r#"::s ns
+two fn (a: Int): Str { "top1" }, (a: Int, b: Int): Str { "top2" }
+h fn (): Any {
+    two fn (a: Int): Str { "loc1" }
+    two(1, 2)
+}
+h()"#;
+        assert_fails_in_every_mode(
+            by_name,
+            "Function 'two' expects 1 arguments, but 2 were provided",
+        );
+        // Through a value the count is known only when the call runs.
+        let by_value = r#"::s ns
+two fn (a: Int): Str { "top1" }, (a: Int, b: Int): Str { "top2" }
+h fn (): Any {
+    two fn (a: Int): Str { "loc1" }
+    g two
+    g(1, 2)
+}
+h()"#;
+        assert_fails_in_every_mode(by_value, "Function 'two' expects 1 arguments, got 2");
+        let capturing_by_value = r#"::t ns
+outer fn (k: Int): Any {
+    one fn (a: Any): Any { [a, k] }
+    g one
+    g("a", "b", "c")
+}
+outer(1)"#;
+        assert_fails_in_every_mode(
+            capturing_by_value,
+            "Function 'one' expects 1 arguments, got 3",
+        );
+        // Calls the check leaves alone: a piped or spread argument, a rest
+        // parameter and a function of several signatures.
+        let fitting = r#"::s ns
+h fn (): Any {
+    one fn (a: Int): Str { "loc1" }
+    v fn (a: Int, ...rest: Int): Int { add(a, length(rest)) }
+    m fn (a: Int): Int { a }, (a: Int, b: Int): Int { add(a, b) }
+    xs [1]
+    [one(1), 1 |> one(), one(...xs), v(1), v(1, 2, 3), m(1), m(1, 2)]
+}
+h()"#;
+        assert_same_in_every_mode(fitting, &val!(["loc1", "loc1", "loc1", 1, 3, 1, 3]));
+    }
+
+    #[test]
     fn pr409_r5_mid_loop_tco_to_jit_preserves_closure_link() {
         let source = r#"::t ns
 rebind fn (y: Int): Any {
@@ -1943,6 +2523,1491 @@ rebind fn (y: Int): Any {
 }
 rebind(7)"#;
         assert_same_in_every_mode(source, &val!(7));
+    }
+
+    /// A closure made before a function it calls was declared takes that
+    /// function from the call that made it. Another call of the same body
+    /// that the closure passes through holds a function of the same name,
+    /// which is not the closure's.
+    #[test]
+    fn pr409_r6_late_closure_is_completed_by_its_own_call_only() {
+        let source = r#"::t ns
+f fn (x: Int, prev: Any): Any {
+    a fn (): Int { b() }
+    r if(is-null(prev), f(add(x, 100), a), prev)
+    b fn (): Int { x }
+    r
+}
+collect fn (n: Int, acc: Vec): Vec {
+    show fn (): Str { fmt(n) }
+    r if(gt(n, 1), collect(sub(n, 1), [...acc, show]), [...acc, show])
+    fmt fn (v: Int): Str { `item ${v} of level ${n}` }
+    r
+}
+inner fn (x: Int): Any {
+    g fn (n: Int, prev: Any): Any {
+        a fn (): Int { b() }
+        r if(is-null(prev), g(add(n, 100), a), prev)
+        b fn (): Int { add(n, x) }
+        r
+    }
+    g(1, null)
+}
+both fn (y: Int, prev: Any): Any {
+    even fn (n: Int): Any { if(eq(n, 0), ["e", y], odd(sub(n, 1))) }
+    r if(is-null(prev), both(add(y, 100), even), prev)
+    odd fn (n: Int): Any { if(eq(n, 0), ["o", y], even(sub(n, 1))) }
+    [r, even]
+}
+all fn (): Vec {
+    g f(1, null)
+    h inner(1000)
+    r both(1, null)
+    e1 r[0][0]
+    e101 r[0][1]
+    [g(), map(collect(3, []), (s) { s() }), h(), e1(5), e1(6), e101(5), e101(6)]
+}
+all()
+all()"#;
+        assert_same_in_every_mode(
+            source,
+            &val!([
+                1,
+                ["item 3 of level 3", "item 2 of level 2", "item 1 of level 1"],
+                1001,
+                ["o", 1],
+                ["e", 1],
+                ["o", 101],
+                ["e", 101]
+            ]),
+        );
+        // The twin: the call that made the closure completes it.
+        let own = r#"::t ns
+f fn (x: Int): Any {
+    a fn (): Int { b() }
+    b fn (): Int { x }
+    a
+}
+all fn (): Vec {
+    g f(1)
+    h f(101)
+    [g(), h()]
+}
+all()
+all()"#;
+        assert_same_in_every_mode(own, &val!([1, 101]));
+    }
+
+    /// A call that made no closure ahead of a declaration returns its result
+    /// as it is: what a call costs doesn't grow with what it returns. The
+    /// two runs differ only in the Vec the loop's calls return.
+    #[test]
+    fn pr409_r6_return_does_not_walk_the_result() {
+        let source = |returned: &str| {
+            format!(
+                r#"::t ns
+pick fn (v: Vec, i: Int): Vec {{ v }}
+tagged fn (rows: Vec, i: Int): Vec {{
+    extra parallel {{
+        a add(i, 1)
+        b add(i, 2)
+    }}
+    rows
+}}
+loop fn (v: Vec, i: Int, acc: Int): Int {{
+    cond {{
+        eq(i, 0) => {{ acc }}
+        => {{
+            r pick(v, i)
+            loop(v, sub(i, 1), add(acc, length(r)))
+        }}
+    }}
+}}
+big map(range(200000), (i) {{ [i, {{a: i}}] }})
+[loop({returned}, 4000, 0), length(tagged({returned}, 1)), length(reduce(range(4000), (acc, i) {{ {returned} }}, []))]"#
+            )
+        };
+        let timed = |returned: &str| {
+            let start = std::time::Instant::now();
+            let out = compile_and_run_with_std_conf(
+                &source(returned),
+                Some(val!({"jit": {"mode": "disabled"}})),
+            )
+            .expect("runs");
+            (out, start.elapsed())
+        };
+        let (small_out, small) = timed("[1]");
+        let (big_out, big) = timed("big");
+        assert_eq!(small_out, val!([4000, 1, 1]));
+        assert_eq!(big_out, val!([800000000, 200000, 200000]));
+        assert!(
+            big < small * 3 + std::time::Duration::from_secs(1),
+            "returning a large Vec took {big:?}, a small one {small:?}"
+        );
+    }
+
+    /// Functions declared in a body that call each other go on doing so at
+    /// any depth once the body has returned one of them.
+    #[test]
+    fn pr409_r6_escaped_mutual_recursion_reaches_any_depth() {
+        let source = r#"::t ns
+z 999
+call fn (g: Fn, n: Int): Any { g(n) }
+two fn (y: Int, z: Int): Any {
+    even fn (n: Int): Any { if(eq(n, 0), ["e", y], odd(sub(n, 1))) }
+    odd fn (n: Int): Any { if(eq(n, 0), ["o", z], even(sub(n, 1))) }
+    {e: even, o: odd}
+}
+flag fn (y: Int): Any {
+    even fn (n: Int): Bool { if(eq(n, 0), eq(y, 1), odd(sub(n, 1))) }
+    odd fn (n: Int): Bool { if(eq(n, 0), false, even(sub(n, 1))) }
+    even
+}
+three fn (p: Int, q: Int, r: Int): Any {
+    a fn (n: Int): Any { if(eq(n, 0), ["a", p], b(sub(n, 1))) }
+    b fn (n: Int): Any { if(eq(n, 0), ["b", q], c(sub(n, 1))) }
+    c fn (n: Int): Any { if(eq(n, 0), ["c", r], a(sub(n, 1))) }
+    {a: a, b: b, c: c}
+}
+bound-between fn (y: Int): Any {
+    even fn (n: Int): Any { if(eq(n, 0), ["e", y], odd(sub(n, 1))) }
+    z add(y, 1)
+    odd fn (n: Int): Any { if(eq(n, 0), ["o", z], even(sub(n, 1))) }
+    even
+}
+passed-on fn (y: Int, z: Int): Any {
+    even fn (n: Int): Any { if(eq(n, 0), ["e", y], call(odd, sub(n, 1))) }
+    odd fn (n: Int): Any { if(eq(n, 0), ["o", z], first(map([sub(n, 1)], even))) }
+    even
+}
+all fn (): Vec {
+    m two(1, 2)
+    e m.e
+    o m.o
+    t flag(1)
+    m3 three(1, 2, 3)
+    a m3.a
+    b m3.b
+    c m3.c
+    s bound-between(1)
+    s10 bound-between(10)
+    p passed-on(1, 2)
+    [[e(4), e(5), e(10), o(3), o(4), e(41)],
+     map([0, 2, 4, 6, 8, 40], t),
+     [a(0), a(1), a(2), a(30), b(31), c(32), a(41)],
+     [s(1), s(9), s(41), s10(7), s(8)],
+     [p(4), p(5), p(12)]]
+}
+all()
+all()"#;
+        assert_same_in_every_mode(
+            source,
+            &val!([
+                [["e", 1], ["o", 2], ["e", 1], ["e", 1], ["o", 2], ["o", 2]],
+                [true, true, true, true, true, true],
+                [["a", 1], ["b", 2], ["c", 3], ["a", 1], ["c", 3], ["b", 2], ["c", 3]],
+                [["o", 2], ["o", 2], ["o", 2], ["o", 11], ["e", 1]],
+                [["e", 1], ["o", 2], ["e", 1]]
+            ]),
+        );
+        // The twin: the same functions called while their body runs.
+        let live = r#"::t ns
+two fn (y: Int, z: Int): Any {
+    even fn (n: Int): Any { if(eq(n, 0), ["e", y], odd(sub(n, 1))) }
+    odd fn (n: Int): Any { if(eq(n, 0), ["o", z], even(sub(n, 1))) }
+    [even(4), even(7), odd(6), odd(9)]
+}
+two(1, 2)"#;
+        assert_same_in_every_mode(live, &val!([["e", 1], ["o", 2], ["o", 2], ["e", 1]]));
+    }
+
+    /// A closure made before a function it calls was declared is completed
+    /// wherever it leaves its body: inside another lambda's captures, in the
+    /// branches of a parallel flow, made by a call nested in the body, or as
+    /// an argument of the body's tail call.
+    #[test]
+    fn pr409_r6_late_closure_is_completed_inside_what_holds_it() {
+        let source = r#"::t ns
+y 999
+wrapped fn (x: Int): Fn {
+    a fn (): Int { b() }
+    w () { a() }
+    y add(x, 10)
+    b fn (): Int { y }
+    w
+}
+direct fn (x: Int): Fn {
+    a fn (): Int { b() }
+    y add(x, 10)
+    b fn (): Int { y }
+    a
+}
+mapped fn (x: Int): Any {
+    a fn (): Int { b() }
+    y add(x, 10)
+    b fn (): Int { y }
+    pmap([1, 2], (i) { add(i, a()) })
+}
+branches fn (x: Int): Any {
+    a fn (): Int { b() }
+    y add(x, 10)
+    b fn (): Int { y }
+    parallel {
+        p a()
+        q map([1, 2], (i) { add(i, a()) })
+    }
+}
+in-lazy fn (x: Int, c: Bool): Fn {
+    ws if(c, [() { b() }], [() { 0 }])
+    y add(x, 10)
+    b fn (): Int { y }
+    ws[0]
+}
+in-nested fn (x: Int): Vec {
+    mk fn (n: Int): Any {
+        a fn (): Int { add(n, b()) }
+        a
+    }
+    a1 mk(100)
+    y add(x, 10)
+    b fn (): Int { y }
+    [a1, mk(200)]
+}
+tail fn (x: Int, prev: Any): Any {
+    a fn (): Int { b() }
+    y add(x, 10)
+    b fn (): Int { y }
+    if(is-null(prev), tail(add(x, 100), a), [prev, a])
+}
+in-branches fn (x: Int): Any {
+    r parallel {
+        p () { b() }
+        q [() { b() }]
+    }
+    y add(x, 10)
+    b fn (): Int { y }
+    [r.p, r.q[0]]
+}
+in-callback fn (x: Int): Vec {
+    fs map([1, 2], (i) { () { add(i, b()) } })
+    y add(x, 10)
+    b fn (): Int { y }
+    fs
+}
+in-arm fn (x: Int, c: Bool): Any {
+    a fn (): Int { b() }
+    r cond {
+        c => {
+            y add(x, 10)
+            b fn (): Int { y }
+            a
+        }
+        => { a }
+    }
+    r
+}
+chain fn (x: Int): Fn {
+    a fn (): Int { add(1, b()) }
+    b fn (): Int { add(10, c()) }
+    y add(x, 100)
+    c fn (): Int { y }
+    a
+}
+all fn (): Vec {
+    w wrapped(5)
+    a direct(5)
+    l in-lazy(5, true)
+    n in-nested(5)
+    n0 n[0]
+    n1 n[1]
+    t tail(1, null)
+    t0 t[0]
+    t1 t[1]
+    pb in-branches(5)
+    pb0 pb[0]
+    pb1 pb[1]
+    cb in-callback(5)
+    cb0 cb[0]
+    cb1 cb[1]
+    arm in-arm(5, true)
+    ch chain(5)
+    [[a(), w(), mapped(5), branches(5), l(), n0(), n1(), t0(), t1()],
+     [pb0(), pb1(), cb0(), cb1(), arm(), ch()]]
+}
+all()
+all()"#;
+        assert_same_in_every_mode(
+            source,
+            &val!([
+                [15, 15, [16, 17], {"p": 15, "q": [16, 17]}, 15, 115, 215, 11, 111],
+                [15, 15, 16, 17, 15, 116]
+            ]),
+        );
+    }
+
+    /// A function reaches one declared beside it under a name that carries
+    /// a count (`b#2@f`, the second `b` of `f`), with the variables of the
+    /// body and not those of its own call.
+    #[test]
+    fn pr409_r6_sibling_with_a_counted_name_reads_the_body() {
+        let source = r#"::t ns
+f fn (): Int {
+    b fn (): Int { 1 }
+    b()
+}, (y: Int): Any {
+    a fn (y: Str): Any { b() }
+    r a("shadow")
+    b fn (): Int { y }
+    [r, a("shadow2"), a]
+}
+all fn (): Vec {
+    r f(5)
+    a r[2]
+    [r[0], r[1], a("shadow3"), f()]
+}
+all()
+all()"#;
+        assert_same_in_every_mode(source, &val!([5, 5, 5, 1]));
+    }
+
+    /// A function with a declaration inside a branch is compiled while
+    /// nothing outside the branch names the declaration, and left to the
+    /// interpreter when something does.
+    #[test]
+    fn pr409_r6_declaration_in_a_branch_compiles_when_it_stays_there() {
+        let source = r#"::t ns
+within fn (n: Int, k: Int): Int {
+    cond {
+        gt(n, 0) => {
+            bump fn (v: Int): Int { add(v, k) }
+            bump(n)
+        }
+        => { 0 }
+    }
+}
+beyond fn (n: Int, k: Int): Int {
+    ignored cond {
+        gt(n, 0) => {
+            bump fn (v: Int): Int { add(v, k) }
+            bump(n)
+        }
+        => { 0 }
+    }
+    bump(add(ignored, 1))
+}
+[within(1, 2), within(2, 2), within(3, 2), beyond(1, 2), beyond(2, 2), beyond(3, 2)]"#;
+        let (compiler, hot_ast) = compile_with_std(source, false, false).expect("compiles");
+        let program = compiler.get_program_arc();
+        let id_of = |name: &str| {
+            program
+                .functions
+                .iter()
+                .position(|f| f.namespace == "::t" && f.name.rsplit('/').next() == Some(name))
+                .unwrap_or_else(|| panic!("{name} is a function"))
+                as crate::lang::bytecode::FunctionId
+        };
+        let (within, beyond) = (id_of("within"), id_of("beyond"));
+        let mut vm = VirtualMachine::new(
+            program,
+            hot_ast,
+            compiler.get_function_mapping_arc(),
+            compiler.get_core_functions_arc(),
+            compiler.get_type_implementations_arc(),
+            compiler.get_core_variables_arc(),
+            Some(val!({"jit": {"threshold": 1}})),
+        );
+        let out = vm.execute().expect("runs");
+        assert_eq!(out, val!([3, 4, 5, 6, 7, 8]));
+        assert!(vm.jit_has_compiled_function(within), "within is compiled");
+        assert!(!vm.jit_has_compiled_function(beyond), "beyond is not");
+        assert_same_in_every_mode(source, &val!([3, 4, 5, 6, 7, 8]));
+    }
+
+    /// A constructor declared in a body, held by reference from before its
+    /// declaration, reads the body's variables in compiled code as in the
+    /// interpreter.
+    #[test]
+    fn pr409_r6_reference_to_a_later_local_constructor_reads_the_body() {
+        let source = r#"::t ns
+f fn (n: Int): Vec {
+    Spot type { x: Int }
+    c Spot
+    k mul(n, 2)
+    Spot type fn (a: Int, b: Int): Spot { Spot({x: add(a, add(b, k))}) }
+    [c({x: 1}).x, Spot(1, 2).x, c(1, 2).x]
+}
+[f(100), f(100), f(1)]"#;
+        assert_same_in_every_mode(source, &val!([[1, 203, 203], [1, 203, 203], [1, 5, 5]]));
+    }
+
+    /// A closure a `pmap` callback makes on a worker reaches a function its
+    /// definer declares after the `pmap` the way one a `map` callback makes
+    /// does: through the declaration the definer's call made, with the
+    /// variables as they were at that declaration. So does a function the
+    /// callback holds from before. One the callback calls ahead of its
+    /// declaration reads the definer's variables as they are at the `pmap`.
+    #[test]
+    fn pr409_r6_pmap_worker_closures_reach_what_map_closures_reach() {
+        let template = r#"::t ns
+lambdas fn (xs: Vec): Any {
+    k 1
+    rs EACH(xs, (x) { () { add(x, b()) } })
+    k add(length(xs), 100)
+    b fn (): Int { k }
+    rs
+}
+declared fn (xs: Vec): Any {
+    k 1
+    rs EACH(xs, (x) {
+        a fn (): Int { add(x, b()) }
+        {c: a, v: [() { b() }]}
+    })
+    k 7
+    b fn (): Int { k }
+    rs
+}
+nested fn (xs: Vec): Any {
+    k 1
+    inner () { EACH(xs, (x) { () { add(x, b()) } }) }
+    rs inner()
+    k 50
+    b fn (): Int { k }
+    rs
+}
+held fn (xs: Vec): Any {
+    g fn (x: Int): Int { h(x) }
+    k 1
+    h fn (x: Int): Int { add(x, k) }
+    EACH(xs, (i) { g(i) })
+}
+ahead fn (xs: Vec): Any {
+    k 1
+    g fn (x: Int): Int { h(x) }
+    k 10
+    rs EACH(xs, (i) { add(g(i), j()) })
+    k 20
+    h fn (x: Int): Int { add(x, k) }
+    j fn (): Int { mul(k, 100) }
+    rs
+}
+all fn (): Vec {
+    xs range(16)
+    ls map(lambdas(xs), (c) { c() })
+    ds map(declared(xs), (m) {
+        g first(m.v)
+        add(m.c(), g())
+    })
+    ns map(nested(xs), (c) { c() })
+    [slice(ls, 0, 2), last(ls), slice(ds, 0, 2), last(ns), slice(held(xs), 0, 2), slice(ahead(xs), 0, 2)]
+}
+all()
+all()"#;
+        for each in ["pmap", "map"] {
+            assert_same_in_every_mode(
+                &template.replace("EACH", each),
+                &val!([[116, 117], 131, [14, 15], 65, [1, 2], [1010, 1011]]),
+            );
+        }
+    }
+
+    /// A call that reaches a function before the body has declared it runs
+    /// the function on the body's variables as they are then, which is what
+    /// the declaration is about to capture, not on what the calling sibling
+    /// captured at its own declaration. Once the body has returned, the
+    /// sibling's captures are what is left.
+    #[test]
+    fn pr409_r6_stand_in_for_a_later_function_reads_the_live_body() {
+        let source = r#"::t ns
+direct fn (x: Int): Any {
+    y 1
+    a fn (): Any { [y, b()] }
+    y add(x, 10)
+    r a()
+    b fn (): Int { y }
+    [r, a()]
+}
+wrapped fn (x: Int): Any {
+    y 1
+    a fn (): Any { [y, b()] }
+    w () { a() }
+    y add(x, 10)
+    r w()
+    b fn (): Int { y }
+    [r, w()]
+}
+escaped fn (x: Int): Any {
+    y 1
+    a fn (): Any { [y, b()] }
+    w () { a() }
+    y add(x, 10)
+    b fn (): Int { y }
+    w
+}
+all fn (): Vec {
+    w escaped(5)
+    [direct(5), wrapped(5), w()]
+}
+all()
+all()"#;
+        assert_same_in_every_mode(
+            source,
+            &val!([[[1, 15], [1, 15]], [[1, 15], [1, 15]], [1, 15]]),
+        );
+    }
+
+    /// A function declared in a `parallel` block that reads the body's
+    /// variables has them on the branch that declares it, beside a binding
+    /// it doesn't depend on, as it has when it is declared above the block.
+    #[test]
+    fn pr409_r6_parallel_function_brings_its_captures_to_its_branch() {
+        let source = r#"::t ns
+with-user fn (n: Int): Vec {
+    r parallel {
+        h fn (x: Int): Int { add(x, n) }
+        a h(1)
+        b 1
+    }
+    g fn (x: Int): Int { h(x) }
+    [r.h(2), g(3), r.a, r.b]
+}
+beside fn (n: Int): Vec {
+    r parallel {
+        h fn (x: Int): Int { add(x, n) }
+        b add(n, 1)
+    }
+    [r.h(2), h(3), r.b]
+}
+twin fn (n: Int): Vec {
+    h fn (x: Int): Int { add(x, n) }
+    r parallel {
+        a h(1)
+        b add(n, 1)
+    }
+    g fn (x: Int): Int { h(x) }
+    [h(2), g(3), r.a, r.b]
+}
+all fn (): Vec {
+    [with-user(100), beside(100), twin(100)]
+}
+all()
+all()"#;
+        assert_same_in_every_mode(
+            source,
+            &val!([[102, 103, 101, 1], [102, 103, 101], [102, 103, 101, 101]]),
+        );
+    }
+
+    /// A function declared above a `parallel` block reaches one the block
+    /// declares, from a branch that runs beside the declaration and after
+    /// the block, as it reaches one declared later in a serial body: on the
+    /// body's variables as they are at the block.
+    #[test]
+    fn pr409_r6_function_declared_in_a_parallel_block_is_reached_from_above() {
+        let source = r#"::t ns
+plain fn (n: Int): Vec {
+    g fn (x: Int): Int { h(x) }
+    r parallel {
+        h fn (x: Int): Int { add(x, 1) }
+        P type { v: Int }
+        a g(n)
+        b P({v: n}).v
+    }
+    [r.a, r.b, g(5)]
+}
+capturing fn (n: Int): Vec {
+    k 1
+    g fn (x: Int): Int { h(x) }
+    k 10
+    r parallel {
+        h fn (x: Int): Int { add(x, n, k) }
+        a g(n)
+        b add(n, 1)
+        c map([1, 2], (i) { g(i) })
+    }
+    w () { g(7) }
+    [r.a, r.b, r.c, g(5), w]
+}
+twin fn (n: Int): Vec {
+    k 1
+    g fn (x: Int): Int { h(x) }
+    k 10
+    h fn (x: Int): Int { add(x, n, k) }
+    a g(n)
+    b add(n, 1)
+    c map([1, 2], (i) { g(i) })
+    w () { g(7) }
+    [a, b, c, g(5), w]
+}
+all fn (): Vec {
+    c capturing(1)
+    t twin(1)
+    cw c[4]
+    tw t[4]
+    [plain(1), slice(c, 0, 4), cw(), slice(t, 0, 4), tw()]
+}
+all()
+all()"#;
+        assert_same_in_every_mode(
+            source,
+            &val!([
+                [2, 1, 6],
+                [12, 2, [12, 13], 16],
+                18,
+                [12, 2, [12, 13], 16],
+                18
+            ]),
+        );
+    }
+
+    /// A closure handed to a worker VM (a parallel branch, a `pmap`
+    /// callback) reads a variable its definer bound after making it, as a
+    /// call of it in the definer's own frames does.
+    #[test]
+    fn pr409_r6_worker_reads_what_a_held_closure_left_to_its_definer() {
+        let source = r#"::t ns
+branch fn (n: Int): Vec {
+    g () { add(n, k) }
+    k 1
+    r parallel {
+        a g()
+        b add(n, 1)
+    }
+    [r.a, r.b, g()]
+}
+mapped fn (n: Int): Vec {
+    g () { add(n, k) }
+    cb (i) { add(i, j, g()) }
+    k 1
+    j 100
+    [slice(pmap(range(16), cb), 0, 2), slice(map(range(16), cb), 0, 2)]
+}
+all fn (): Vec {
+    [branch(1), mapped(1)]
+}
+all()
+all()"#;
+        assert_same_in_every_mode(
+            source,
+            &val!([[2, 2, 2], [[102, 103], [102, 103]]]),
+        );
+    }
+
+    /// A closure made ahead of a function's declaration, by a lambda the
+    /// body calls or in an arm of a `cond`, reaches the declaration its
+    /// body's call made once that call has returned it, whichever call
+    /// that is: a function's, a lambda's, a `map` callback's.
+    #[test]
+    fn pr409_r6_closure_made_ahead_reaches_the_declaration_its_call_made() {
+        let through_a_lambda = r#"::t ns
+y 999
+top fn (x: Int): Any {
+    mk () { (i) { () { add(i, b()) } } }
+    g mk()
+    l g(1)
+    y add(x, 10)
+    b fn (): Int { y }
+    l
+}
+outer fn (x: Int): Any {
+    inner fn (k: Int): Any {
+        mk () { (i) { () { add(i, b()) } } }
+        g mk()
+        l g(1)
+        y add(x, k)
+        b fn (): Int { y }
+        l
+    }
+    inner(10)
+}
+in-lambda fn (x: Int): Any {
+    inner (k) {
+        mk () { (i) { () { add(i, b()) } } }
+        g mk()
+        l g(1)
+        y add(x, k)
+        b fn (): Int { y }
+        l
+    }
+    inner(10)
+}
+through-map fn (x: Int): Any {
+    inner fn (k: Int): Any {
+        gs map([1], (j) { (i) { () { add(i, b()) } } })
+        g gs[0]
+        l g(1)
+        y add(x, k)
+        b fn (): Int { y }
+        l
+    }
+    inner(10)
+}
+all fn (): Vec {
+    t top(5)
+    o outer(5)
+    l in-lambda(5)
+    m through-map(5)
+    [t(), o(), l(), m()]
+}
+all()
+all()"#;
+        assert_same_in_every_mode(through_a_lambda, &val!([16, 16, 16, 16]));
+
+        // DECLARED stands where the declaration is: after the closure is
+        // made, or before it (the ordered twin).
+        let in_an_arm = r#"::t ns
+y 999
+via-arm fn (x: Int): Any {
+    inner fn (k: Int): Any {
+        EARLY
+        g cond {
+            gt(k, 0) => { (i) { () { add(i, b()) } } }
+            => { (i) { () { 0 } } }
+        }
+        l g(1)
+        LATE
+        l
+    }
+    inner(10)
+}
+via-map fn (x: Int): Any {
+    map([10, 20], (k) {
+        EARLY
+        g cond {
+            gt(k, 0) => { (i) { () { add(i, b()) } } }
+            => { (i) { () { 0 } } }
+        }
+        l g(1)
+        LATE
+        l
+    })
+}
+all fn (): Vec {
+    a via-arm(5)
+    m via-map(5)
+    m0 m[0]
+    m1 m[1]
+    [a(), m0(), m1()]
+}
+all()
+all()"#;
+        let declaration = "y add(x, k)\n        b fn (): Int { y }";
+        for (early, late) in [("", declaration), (declaration, "")] {
+            assert_same_in_every_mode(
+                &in_an_arm.replace("EARLY", early).replace("LATE", late),
+                &val!([16, 16, 26]),
+            );
+        }
+    }
+
+    /// A closure a `pmap` callback makes on a worker, alone or inside what
+    /// the callback returns, reaches a function its definer declares after
+    /// the `pmap`, as one a `map` callback makes does and as it would were
+    /// the function declared first.
+    #[test]
+    fn pr409_r6_worker_made_closure_reaches_a_later_declaration() {
+        let template = r#"::t ns
+y 999
+plain fn (x: Int): Vec {
+    EARLY
+    fs EACH(range(200), (i) { () { add(i, b()) } })
+    LATE
+    [fs[0], fs[199]]
+}
+held fn (x: Int): Any {
+    a fn (): Int { b() }
+    y add(x, 10)
+    b fn (): Int { y }
+    r EACH(range(200), (i) { add(i, a()) })
+    [r[0], r[199]]
+}
+nested fn (x: Int): Any {
+    mk fn (i: Int): Any { () { add(i, b()) } }
+    EARLY
+    fs EACH(range(200), (i) { mk(i) })
+    LATE
+    [fs[0], fs[199]]
+}
+in-parallel fn (x: Int): Any {
+    EARLY
+    r parallel {
+        p EACH(range(200), (i) { () { add(i, b()) } })
+        q 1
+    }
+    LATE
+    [r.p[0], r.p[199]]
+}
+wrapped fn (x: Int): Any {
+    EARLY
+    fs EACH(range(200), (i) { {k: [() { add(i, b()) }]} })
+    LATE
+    [fs[0].k[0], fs[199].k[0]]
+}
+all fn (): Vec {
+    [held(5), ...map([plain(5), nested(5), in-parallel(5), wrapped(5)], (pair) {
+        low pair[0]
+        high pair[1]
+        [low(), high()]
+    })]
+}
+all()
+all()"#;
+        let declaration = "y add(x, 10)\n    b fn (): Int { y }";
+        for each in ["pmap", "map"] {
+            for (early, late) in [("", declaration), (declaration, "")] {
+                assert_same_in_every_mode(
+                    &template
+                        .replace("EACH", each)
+                        .replace("EARLY", early)
+                        .replace("LATE", late),
+                    &val!([[15, 214], [15, 214], [15, 214], [15, 214], [15, 214]]),
+                );
+            }
+        }
+    }
+
+    /// Functions of one body that call each other do so at any depth once
+    /// one has escaped, when they are declared in different scopes of the
+    /// body and when each hands the other on as a value.
+    #[test]
+    fn pr409_r6_escaped_siblings_reach_each_other_across_scopes() {
+        let across_an_arm = r#"::t ns
+z 999
+f fn (y: Int, c: Bool): Any {
+    even fn (n: Int): Any { if(eq(n, 0), ["e", y], odd(sub(n, 1))) }
+    r cond {
+        c => {
+            z add(y, 1)
+            odd fn (n: Int): Any { if(eq(n, 0), ["o", z], even(sub(n, 1))) }
+            even
+        }
+        => { even }
+    }
+    r
+}
+all fn (): Vec {
+    e f(1, true)
+    [e(0), e(1), e(2), e(3), e(5), e(7), e(41)]
+}
+all()
+all()"#;
+        // The twin: both declared in the arm, in order.
+        let in_one_arm = r#"::t ns
+z 999
+f fn (y: Int, c: Bool): Any {
+    r cond {
+        c => {
+            z add(y, 1)
+            odd fn (n: Int): Any { if(eq(n, 0), ["o", z], even(sub(n, 1))) }
+            even fn (n: Int): Any { if(eq(n, 0), ["e", y], odd(sub(n, 1))) }
+            even
+        }
+        => { 0 }
+    }
+    r
+}
+all fn (): Vec {
+    e f(1, true)
+    [e(0), e(1), e(2), e(3), e(5), e(7), e(41)]
+}
+all()
+all()"#;
+        for source in [across_an_arm, in_one_arm] {
+            assert_same_in_every_mode(
+                source,
+                &val!([
+                    ["e", 1],
+                    ["o", 2],
+                    ["e", 1],
+                    ["o", 2],
+                    ["o", 2],
+                    ["o", 2],
+                    ["o", 2]
+                ]),
+            );
+        }
+
+        let expected = val!([
+            ["ping", 1, 3],
+            ["pong", 2, 3],
+            ["ping", 1, 3],
+            ["pong", 2, 3],
+            ["pong", 2, 3],
+            ["ping", 1, 3],
+            ["pong", 2, 3],
+            ["ping", 1, 3]
+        ]);
+        let escaped = r#"::t ns
+z 999
+y 888
+make fn (y: Int, z: Int): Map {
+    ping fn (n: Int): Any { if(gte(n, 3), ["ping", y, n], {next: pong, n: add(n, 1)}) }
+    pong fn (n: Int): Any { if(gte(n, 3), ["pong", z, n], {next: ping, n: add(n, 1)}) }
+    {a: ping, b: pong}
+}
+drive fn (s: Any, n: Int): Any {
+    r s(n)
+    if(is-vec(r), r, drive(r.next, r.n))
+}
+all fn (): Vec {
+    m make(1, 2)
+    [drive(m.a, 3), drive(m.a, 2), drive(m.a, 1), drive(m.a, 0), drive(m.b, 3), drive(m.b, 2), drive(m.b, 1), drive(m.b, 0)]
+}
+all()
+all()"#;
+        assert_same_in_every_mode(escaped, &expected);
+        // The twin: driven while the body is live.
+        let live = r#"::t ns
+z 999
+y 888
+drive fn (s: Any, n: Int): Any {
+    r s(n)
+    if(is-vec(r), r, drive(r.next, r.n))
+}
+make fn (y: Int, z: Int): Any {
+    ping fn (n: Int): Any { if(gte(n, 3), ["ping", y, n], {next: pong, n: add(n, 1)}) }
+    pong fn (n: Int): Any { if(gte(n, 3), ["pong", z, n], {next: ping, n: add(n, 1)}) }
+    m {a: ping, b: pong}
+    [drive(m.a, 3), drive(m.a, 2), drive(m.a, 1), drive(m.a, 0), drive(m.b, 3), drive(m.b, 2), drive(m.b, 1), drive(m.b, 0)]
+}
+make(1, 2)
+make(1, 2)"#;
+        assert_same_in_every_mode(live, &expected);
+    }
+
+    /// A closure called while its body is still running reaches a function
+    /// declared since it was made through that declaration, with the
+    /// variables as they were there, as it does once the body has returned.
+    #[test]
+    fn pr409_r6_closure_called_in_its_body_reaches_a_declaration_made_since() {
+        let source = r#"::t ns
+direct fn (x: Int): Any {
+    g () { b() }
+    y add(x, 10)
+    b fn (): Int { y }
+    g()
+}
+nested fn (x: Int): Any {
+    h () { () { b() } }
+    g h()
+    y add(x, 10)
+    b fn (): Int { y }
+    g()
+}
+mapped fn (x: Int): Any {
+    fs map(range(3), (i) { () { add(i, b()) } })
+    y add(x, 10)
+    b fn (): Int { y }
+    g last(fs)
+    g()
+}
+rebound fn (xs: Vec, live: Bool): Any {
+    k 1
+    rs map(xs, (x) { () { add(x, b()) } })
+    k 100
+    b fn (): Int { k }
+    k 1000
+    c rs[0]
+    if(live, c(), c)
+}
+all fn (): Vec {
+    escaped rebound([0, 1], false)
+    [direct(5), nested(5), mapped(5), rebound([0, 1], true), escaped()]
+}
+all()
+all()"#;
+        assert_same_in_every_mode(source, &val!([15, 15, 17, 100, 100]));
+    }
+
+    /// A function declared in an arm the call didn't take is called as one
+    /// declared in the arm it took is, whether or not it reads the body: the
+    /// call runs the function over the variables in reach, from the body,
+    /// from a function declared above it, and from that function after the
+    /// body has returned it. It fails only for a variable the arm would
+    /// have bound.
+    #[test]
+    fn pr409_r6_function_of_an_arm_not_taken_is_called_like_one_taken() {
+        let template = r#"::t ns
+f fn (x: Int): Any {
+    k 10
+    a fn (): Any { b() }
+    c cond {
+        gt(x, 100) => {
+            y add(x, 1)
+            b fn (): Int { BODY }
+            1
+        }
+        => { 2 }
+    }
+    USE
+}
+r f(5)
+s f(500)
+[CALL_R, CALL_S]"#;
+        for (usage, call_r, call_s) in [("b()", "r", "s"), ("a()", "r", "s"), ("a", "r()", "s()")] {
+            let source = template
+                .replace("USE", usage)
+                .replace("CALL_R", call_r)
+                .replace("CALL_S", call_s);
+            // One reading the body and one reading nothing agree.
+            assert_same_in_every_mode(&source.replace("BODY", "add(k, 1)"), &val!([11, 11]));
+            assert_same_in_every_mode(&source.replace("BODY", "11"), &val!([11, 11]));
+            assert_fails_in_every_mode(&source.replace("BODY", "y"), "Variable 'y' not found");
+        }
+    }
+
+    /// A body whose only function declared ahead of its use is one calling
+    /// itself keeps nothing for its return to do: what a call of it costs
+    /// doesn't grow with what it returns. The two runs differ only in the
+    /// Vec the loop's calls return.
+    #[test]
+    fn pr409_r6_self_recursive_local_function_adds_nothing_to_a_return() {
+        let source = |returned: &str| {
+            format!(
+                r#"::t ns
+pick fn (v: Vec, i: Int): Vec {{
+    go fn (n: Int, acc: Int): Int {{ if(lte(n, 0), acc, go(sub(n, 1), add(acc, i))) }}
+    k go(2, 0)
+    v
+}}
+loop fn (v: Vec, i: Int, acc: Int): Int {{
+    cond {{
+        eq(i, 0) => {{ acc }}
+        => {{
+            r pick(v, i)
+            loop(v, sub(i, 1), add(acc, length(r)))
+        }}
+    }}
+}}
+big map(range(200000), (i) {{ [i, {{a: i}}] }})
+loop({returned}, 4000, 0)"#
+            )
+        };
+        let timed = |returned: &str| {
+            let start = std::time::Instant::now();
+            let out = compile_and_run_with_std_conf(
+                &source(returned),
+                Some(val!({"jit": {"mode": "disabled"}})),
+            )
+            .expect("runs");
+            (out, start.elapsed())
+        };
+        let (small_out, small) = timed("[1]");
+        let (big_out, big) = timed("big");
+        assert_eq!(small_out, val!(4000));
+        assert_eq!(big_out, val!(800000000));
+        assert!(
+            big < small * 3 + std::time::Duration::from_secs(1),
+            "returning a large Vec took {big:?}, a small one {small:?}"
+        );
+    }
+
+    /// A function declared in a parallel block may call itself, have more
+    /// than one signature or be variadic, and name its parameters as the
+    /// block names its bindings: none of that makes its binding wait for
+    /// itself or for a binding that reads it. A lambda's parameters are its
+    /// own in the same way.
+    #[test]
+    fn pr409_r6_parallel_block_function_does_not_depend_on_its_own_names() {
+        let source = r#"::t ns
+recursive fn (n: Int): Vec {
+    r parallel {
+        count fn (i: Int, acc: Int): Int {
+            cond {
+                eq(i, 0) => { acc }
+                => { count(sub(i, 1), add(acc, n)) }
+            }
+        }
+        b add(n, 1)
+    }
+    [r.b, count(20000, 0), r.count(2, 0)]
+}
+signatures fn (k: Int): Any {
+    r parallel {
+        ms fn (n: Int): Int { n }, (a: Int, b: Int): Int { add(a, b, k) }
+        a ms(1, 2)
+    }
+    [r.a, ms(3, 4)]
+}
+variadic fn (k: Int): Any {
+    r parallel {
+        vr fn (a: Int, ...rest: Int): Int { add(a, length(rest), k) }
+        a vr(1, 2)
+    }
+    [r.a, vr(3)]
+}
+lambdas fn (k: Int): Any {
+    r parallel {
+        g (a) { add(a, k) }
+        a g(1)
+        b map([1, 2], (a) { add(a, 1) })
+    }
+    [r.a, r.b]
+}
+[recursive(2), signatures(10), variadic(10), lambdas(10)]"#;
+        assert_same_in_every_mode(
+            source,
+            &val!([[3, 40000, 4], [13, 17], [12, 13], [11, [2, 3]]]),
+        );
+    }
+
+    /// A type declared in a parallel block of a body is the type a serial
+    /// block's declaration makes: named for its declaration, so two of them
+    /// with constructors of their own stay two types.
+    #[test]
+    fn pr409_r6_parallel_block_type_is_named_as_a_serial_block_type_is() {
+        let template = r#"::t ns
+f fn (k: Int): Any {
+    r BLOCK {
+        P type { x: Int }
+        P type fn (x: Int): P { P({x: add(x, 1)}) }
+        Q type { x: Int }
+        Q type fn (x: Int): Q { Q({x: add(x, 2)}) }
+        a P(1)
+        b Q(1)
+        RESULT
+    }
+    c P(5)
+    d Q(5)
+    [`${r.a} ${r.b} ${c} ${d}`, is-type(c, P), is-type(d, P), is-type(c, Q), is-type(r.a, P), is-type(r.a, Q), is-type(Q({x: 1}), P)]
+}
+f(10)"#;
+        for (block, result) in [("parallel", ""), ("", "{a, b}")] {
+            assert_same_in_every_mode(
+                &template.replace("BLOCK", block).replace("RESULT", result),
+                &val!([
+                    "::t/P@f({x: 2}) ::t/Q@f({x: 3}) ::t/P@f({x: 6}) ::t/Q@f({x: 7})",
+                    true,
+                    false,
+                    false,
+                    true,
+                    false,
+                    false
+                ]),
+            );
+        }
+    }
+
+    /// Functions and a type declared in a parallel block at the top of a
+    /// namespace are what a serial block there declares: the functions
+    /// recur, keep their signatures and are values, the type has its name.
+    #[test]
+    fn pr409_r6_top_level_parallel_block_declares_as_a_serial_block_does() {
+        let template = r#"::t ns
+k 10
+r BLOCK {
+    sq fn (n: Int): Int { add(mul(n, n), k) }
+    count fn (i: Int, acc: Int): Int {
+        cond {
+            eq(i, 0) => { acc }
+            => { count(sub(i, 1), add(acc, 1)) }
+        }
+    }
+    ms fn (n: Int): Int { n }, (a: Int, b: Int): Int { add(a, b, k) }
+    P type { x: Int }
+    a sq(3)
+    b count(20000, 0)
+    c [ms(1), ms(1, 2)]
+    p P({x: 1})
+    RESULT
+}
+[r.a, r.b, r.c, `${r.p}`, sq(2), count(5, 0), ms(4), map([1, 2], sq), is-type(r.p, P)]"#;
+        for (block, result) in [("parallel", ""), ("", "{a, b, c, p}")] {
+            assert_same_in_every_mode(
+                &template.replace("BLOCK", block).replace("RESULT", result),
+                &val!([
+                    19,
+                    20000,
+                    [1, 13],
+                    "::t/P({x: 1})",
+                    14,
+                    5,
+                    4,
+                    [11, 14],
+                    true
+                ]),
+            );
+        }
+    }
+
+    /// A function declared in a body doesn't read a variable the body binds
+    /// after it: the name means in the function what it meant at the
+    /// declaration (here the namespace's variable), whether the function is
+    /// called by name, through its value, or after the body has returned
+    /// it. A lambda bound in its place reads the same. A name that meant
+    /// nothing at the declaration is read by name where the call runs, by
+    /// both.
+    #[test]
+    fn pr409_r6_local_function_does_not_read_a_variable_bound_after_it() {
+        let template = r#"::t ns
+later 99
+known fn (x: Int): Any {
+    rd LATER
+    a rd()
+    later 7
+    v rd
+    [a, rd(), later, v(), map([1], (i) { rd() })]
+}
+unknown fn (x: Int): Any {
+    rd UNKNOWN
+    k 7
+    rd()
+}
+returned fn (x: Int): Any {
+    rd LATER
+    later 7
+    rd
+}
+escaped returned(1)
+[known(1), unknown(1), escaped()]"#;
+        for (later, unknown) in [
+            ("fn (): Any { later }", "fn (): Any { k }"),
+            ("() { later }", "() { k }"),
+        ] {
+            assert_same_in_every_mode(
+                &template
+                    .replace("LATER", later)
+                    .replace("UNKNOWN", unknown),
+                &val!([[99, 99, 7, 99, [99]], 7, 99]),
+            );
+        }
+        let recursive = r#"::t ns
+later 99
+f fn (x: Int): Any {
+    rd fn (n: Int): Any { if(gt(n, 0), rd(sub(n, 1)), later) }
+    a rd(3)
+    later 7
+    [a, rd(3), later]
+}
+f(1)"#;
+        assert_same_in_every_mode(recursive, &val!([99, 99, 7]));
+    }
+
+    /// A record field whose type is declared in the body, with a
+    /// constructor of its own that reads the body's variables, is built by
+    /// that constructor with those variables: from the body, from a
+    /// function declared there, through a record that holds the record, and
+    /// from a function declared ahead of the types once the body has
+    /// returned it.
+    #[test]
+    fn pr409_r6_field_of_a_local_type_is_built_by_its_constructor_in_the_body() {
+        let live = r#"::t ns
+f fn (k: Int): Any {
+    P type { x: Int }
+    P type fn (x: Int): P { P({x: add(x, k)}) }
+    Q type { p: P, n: Int }
+    R type { q: Q }
+    g fn (v: Int): Any { Q({p: v, n: 1}).p.x }
+    [Q({p: 3, n: 1}).p.x, g(4), map([5], g), Q({p: P(3), n: 1}).p.x, Q({p: {x: 3}, n: 1}).p.x, R({q: Q({p: 1, n: 1})}).q.p.x]
+}
+[f(10), f(20)]"#;
+        assert_same_in_every_mode(
+            live,
+            &val!([[13, 14, [15], 13, 3, 11], [23, 24, [25], 23, 3, 21]]),
+        );
+        let escaped = r#"::t ns
+f fn (k: Int): Any {
+    g fn (v: Int): Any { Q({p: v, n: 1}).p.x }
+    P type { x: Int }
+    P type fn (x: Int): P { P({x: add(x, k)}) }
+    Q type { p: P, n: Int }
+    [g(3), g]
+}
+r f(10)
+g r[1]
+[r[0], g(4), g(5)]"#;
+        assert_same_in_every_mode(escaped, &val!([13, 14, 15]));
+    }
+
+    /// The closure of a type declared in a body holds the types declared
+    /// there that its fields name, so a value of it is built with their
+    /// constructors wherever the type has gone: returned from the body,
+    /// inside a lambda, on a `pmap` worker, and when the field's type is
+    /// declared further down the body. A type whose field types have no
+    /// constructor reading the body builds the same values.
+    #[test]
+    fn pr409_r6_local_type_takes_its_field_types_where_it_goes() {
+        let escaped = r#"::t ns
+f fn (k: Int): Any {
+    P type { x: Int }
+    P type fn (x: Int): P { P({x: add(x, k)}) }
+    Q type { p: P, n: Int }
+    R type { qs: Vec<Q>, o: Q? }
+    mk (v) { Q({p: v, n: 1}) }
+    deep (v) { R({qs: [{p: v, n: 1}], o: {p: add(v, 1), n: 2}}) }
+    [mk, deep, pmap([1, 2], (i) { Q({p: i, n: 1}).p.x }), Q({p: 3, n: 1}).p.x]
+}
+r f(10)
+mk r[0]
+deep r[1]
+d deep(3)
+[mk(3).p.x, first(d.qs).p.x, d.o.p.x, r[2], r[3], pmap([1, 2], (i) { mk(i).p.x })]"#;
+        assert_same_in_every_mode(escaped, &val!([13, 13, 14, [11, 12], 13, [11, 12]]));
+        let declared_below = r#"::t ns
+f fn (k: Int): Any {
+    Q type { p: P, n: Int }
+    P type { x: Int }
+    P type fn (x: Int): P { P({x: add(x, k)}) }
+    (v) { Q({p: v, n: 1}) }
+}
+mk f(10)
+[mk(3).p.x, pmap([1, 2], (i) { mk(i).p.x })]"#;
+        assert_same_in_every_mode(declared_below, &val!([13, [11, 12]]));
+        let plain = r#"::t ns
+f fn (k: Int): Any {
+    P type { x: Int }
+    Q type { p: P, n: Int }
+    T type { l: T?, v: Int }
+    mk (v) { Q({p: {x: v}, n: k}) }
+    t T({l: {l: null, v: 1}, v: 2})
+    [mk, t.l.v, Q({p: {x: 1}, n: 2}).p.x]
+}
+o f(10)
+mk o[0]
+[mk(5).p.x, mk(5).n, o[1], o[2], pmap([1, 2], (i) { mk(i).p.x })]"#;
+        assert_same_in_every_mode(plain, &val!([5, 10, 1, 1, [1, 2]]));
+    }
+
+    /// In a parallel block at the top of a namespace a binding reads the
+    /// block's other names in any order, and a function declared there
+    /// calls itself and reads them, as in a serial block: the program
+    /// compiles, where each of these names was reported as unresolved.
+    #[test]
+    fn pr409_r6_top_level_parallel_block_names_resolve_in_any_order() {
+        let source = r#"::t ns
+k 10
+r parallel {
+    a sq(3)
+    sq fn (n: Int): Int { add(mul(n, n), k) }
+    count fn (i: Int, acc: Int): Int {
+        if(eq(i, 0), acc, count(sub(i, 1), add(acc, 1)))
+    }
+    down fn (i: Int): Int {
+        cond {
+            eq(i, 0) => { base }
+            => { down(sub(i, 1)) }
+        }
+    }
+    base 7
+    b count(2000, 0)
+    c down(3)
+}
+[r.a, r.b, r.c, count(5, 0), down(1)]"#;
+        assert_same_in_every_mode(source, &val!([19, 2000, 7, 5, 7]));
+    }
+
+    /// A branch of a parallel block runs after the functions and types of
+    /// the block that its calls reach, and after what those read: through
+    /// a function declared above the block, through a type's constructor,
+    /// and through the type of a field. Each block gives what the same
+    /// bindings give in a serial body.
+    #[test]
+    fn pr409_r6_parallel_branch_waits_for_the_declarations_its_calls_reach() {
+        let through_functions = r#"::t ns
+f fn (k: Int): Any {
+    g fn (n: Int): Int { g2(n) }
+    g2 fn (n: Int): Int { h(n) }
+    r parallel {
+        a map([1, 2], (i) { g(i) })
+        h fn (n: Int): Int { j(add(n, base)) }
+        j fn (n: Int): Int { add(n, off) }
+        off mul(base, 2)
+        base add(k, 100)
+        b {m: g(5)}
+        c is-err(g(1))
+    }
+    [r.a, r.b.m, r.c, g(3)]
+}
+twin fn (k: Int): Any {
+    g fn (n: Int): Int { g2(n) }
+    g2 fn (n: Int): Int { h(n) }
+    base add(k, 100)
+    off mul(base, 2)
+    j fn (n: Int): Int { add(n, off) }
+    h fn (n: Int): Int { j(add(n, base)) }
+    a map([1, 2], (i) { g(i) })
+    b {m: g(5)}
+    c is-err(g(1))
+    [a, b.m, c, g(3)]
+}
+[f(10), twin(10)]"#;
+        let expected = val!([[331, 332], 335, false, 333]);
+        assert_same_in_every_mode(through_functions, &val!([expected.clone(), expected]));
+        let through_types = r#"::t ns
+f fn (k: Int): Any {
+    r parallel {
+        a P(1).x
+        b Q({p: 3, n: 1}).p.x
+        Q type { p: P, n: Int }
+        P type { x: Int }
+        P type fn (x: Int): P { P({x: add(x, base)}) }
+        base add(k, 100)
+    }
+    mk (v) { Q({p: v, n: 1}) }
+    [r.a, r.b, P(3).x, mk(3).p.x, pmap([1, 2], (i) { Q({p: i, n: 1}).p.x }), mk]
+}
+o f(10)
+mk o[5]
+[o[0], o[1], o[2], o[3], o[4], mk(5).p.x]"#;
+        assert_same_in_every_mode(through_types, &val!([111, 113, 113, 113, [111, 112], 115]));
+        // A function above the block that reads a variable of the body is
+        // not waiting for the block's binding of that name.
+        let outer_variable = r#"::t ns
+f fn (k: Int): Any {
+    base 1
+    g fn (n: Int): Int { add(n, base) }
+    r parallel {
+        base add(a, 100)
+        a g(1)
+    }
+    [r.a, r.base]
+}
+f(10)"#;
+        assert_same_in_every_mode(outer_variable, &val!([2, 102]));
+    }
+
+    /// A closure held in a Vec or Map that code handed to another VM holds
+    /// is readied as one the code captured is: a `pmap` worker or a
+    /// parallel branch calls it with the variables a call here would give
+    /// it, and reaches a function the body declares after the hand-over.
+    #[test]
+    fn pr409_r6_closures_held_in_collections_are_readied_for_other_vms() {
+        let template = r#"::t ns
+f fn (xs: Vec): Any {
+    k 1
+    g fn (x: Int): Int { h(x) }
+    fs [g]
+    m {fns: {g: g}, held: [g]}
+    k 10
+    a MAP(xs, (i) {
+        g2 first(fs)
+        g2(i)
+    })
+    b MAP(xs, (i) { m.fns.g(i) })
+    c MAP(xs, (i) { map(m.held, (q) { q(i) }) })
+    h fn (x: Int): Int { add(x, k) }
+    [slice(a, 0, 3), slice(b, 0, 3), slice(c, 0, 2)]
+}
+f(range(200))"#;
+        let expected = val!([[10, 11, 12], [10, 11, 12], [[10], [11]]]);
+        assert_same_in_every_mode(&template.replace("MAP", "map"), &expected);
+        assert_same_in_every_mode(&template.replace("MAP", "pmap"), &expected);
+        let later_variable = r#"::t ns
+f fn (n: Int): Any {
+    mk (d) { (x) { add(x, d, late) } }
+    fs [mk(1), mk(2)]
+    late 100
+    r parallel {
+        a map(fs, (g) { g(n) })
+        b {
+            g first(fs)
+            g(n)
+        }
+        c add(n, 1)
+    }
+    [r.a, r.b, r.c]
+}
+f(1)"#;
+        assert_same_in_every_mode(later_variable, &val!([[102, 103], 102, 2]));
     }
 
     #[test]
@@ -2602,7 +4667,7 @@ all fn (): Any {
                     false,
                     3,
                     [
-                        {"$type": "::t/T@h#2", "$val": {"b": "x"}},
+                        {"$type": "::t/T#2@h", "$val": {"b": "x"}},
                         {"$type": "::t/E@h.A", "$val": 3},
                         {"$type": "::t/E@h.B"}
                     ]
@@ -6898,7 +8963,8 @@ f()"#;
         for conf in modes() {
             let out = run_text(arity, conf);
             assert!(
-                out.contains("expects 1 arguments, got 3") && !out.contains('@'),
+                out.contains("Function 'one' expects 1 arguments, but 3 were provided")
+                    && !out.contains('@'),
                 "{out}"
             );
         }

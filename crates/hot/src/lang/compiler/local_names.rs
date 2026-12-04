@@ -11,10 +11,12 @@
 //! This pass gives each such declaration a name of its own before anything
 //! is resolved, checked or compiled: `sq` declared in `f` is `sq@f`, and
 //! `sq@g@f` when `g` is itself local to `f`. A second declaration of the same
-//! name there is `sq@f#2`. Source names hold no `@`, so nothing else can have
-//! such a name. Each reference the declaration is visible to is renamed with
-//! it, so the later phases need no rule about where a name is visible: an
-//! outer name and a local one are different names.
+//! name there is `sq#2@f`: the count belongs to the written name, so what
+//! follows the first `@` is always the owner's own name, and two
+//! declarations never share a name. Source names hold no `@`, so nothing
+//! else can have such a name. Each reference the declaration is visible to is
+//! renamed with it, so the later phases need no rule about where a name is
+//! visible: an outer name and a local one are different names.
 //!
 //! A name is looked up as a variable's is. A reference before the declaration
 //! is to whatever the name means outside the body; when it means nothing
@@ -23,7 +25,9 @@
 //!
 //! A declaration in a block that is in no function (`r { h fn … }`) makes a
 //! name of its namespace, as a variable there does, and keeps the name it is
-//! written with.
+//! written with. Another block may bind the name again, so the compiler
+//! registers such a function's signatures under a name of their own as well
+//! (see [`block_function_name`]).
 //!
 //! The names appear in runtime messages, call traces and the tags of a local
 //! type's values. Compile errors show a declaration by the name it is written
@@ -48,10 +52,18 @@ pub fn is_local_name(name: &str) -> bool {
     name.contains(SEPARATOR)
 }
 
-/// The name a local declaration is written with: `sq` for `sq@f`. Any other
-/// name is as written already.
+/// The count that tells a later declaration of a name from an earlier one
+/// in the same body (`sq#2@f`).
+const COUNT: char = '#';
+
+/// The name a local declaration is written with: `sq` for `sq@f`, `sq#2@f`
+/// and `::ns/sq@f`. Any other name is as written already.
 pub fn written_name(name: &str) -> &str {
-    name.split(SEPARATOR).next().unwrap_or(name)
+    let Some((given, _)) = name.split_once(SEPARATOR) else {
+        return name;
+    };
+    let short = given.rsplit('/').next().unwrap_or(given);
+    short.split(COUNT).next().unwrap_or(short)
 }
 
 /// `name` with any local `@owner` segment removed while keeping a trailing
@@ -60,130 +72,215 @@ pub fn strip_local_owner(name: &str) -> std::borrow::Cow<'_, str> {
     let Some((written, rest)) = name.split_once(SEPARATOR) else {
         return std::borrow::Cow::Borrowed(name);
     };
+    let written = written.split(COUNT).next().unwrap_or(written);
     match rest.find('.') {
         Some(dot) => std::borrow::Cow::Owned(format!("{written}{}", &rest[dot..])),
         None => std::borrow::Cow::Borrowed(written),
     }
 }
 
-/// Whether `name` (`sq@f`, `sq@g@f#2`, `Shape@f.Circle`) is declared somewhere
+/// Whether `name` (`sq@f`, `sq#2@g@f`, `Shape@f.Circle`) is declared somewhere
 /// in the function or type `owner`.
 pub(super) fn is_declared_in(name: &str, owner: &str) -> bool {
     name.rsplit_once(SEPARATOR)
-        .is_some_and(|(_, outermost)| outermost.split(['#', '.']).next() == Some(owner))
+        .is_some_and(|(_, outermost)| outermost.split('.').next() == Some(owner))
 }
 
-/// Skip a double-quoted string literal at the start of `s`, returning its byte
-/// length (including both quotes).
+/// The name the signatures of the `count`th function declared as `written`
+/// in blocks at the top of a namespace are registered under: `::ns/h@1`. A
+/// count stands where a body's declaration has its owner, which no function
+/// is named.
+pub(super) fn block_function_name(written: &str, count: usize) -> String {
+    format!("{written}{SEPARATOR}{count}")
+}
+
+/// The name a block function is written with, given the name its signatures
+/// are registered under: `::ns/h` for `::ns/h@1`. `None` for any other name.
+pub(super) fn block_function_written(name: &str) -> Option<&str> {
+    let (written, count) = name.split_once(SEPARATOR)?;
+    (!count.is_empty() && count.bytes().all(|digit| digit.is_ascii_digit())).then_some(written)
+}
+
+/// The length of the double-quoted string literal `s` starts with, both
+/// quotes included: all of `s` when the literal doesn't end.
 fn quoted_literal_len(s: &str) -> usize {
-    let mut chars = s.char_indices();
-    if !matches!(chars.next(), Some((_, '"'))) {
-        return 0;
-    }
-    while let Some((idx, c)) = chars.next() {
+    let mut chars = s.char_indices().skip(1);
+    while let Some((index, c)) = chars.next() {
         if c == '\\' {
             let _ = chars.next();
         } else if c == '"' {
-            return idx + 1;
+            return index + 1;
         }
     }
     s.len()
 }
 
-/// Whether `after` starts with `.` followed by a lowercase ASCII letter (such
-/// as `.dev` or `.com` in an email address, as opposed to `.Variant` or a
-/// sentence-ending period).
-fn starts_with_domain_dot(after: &str) -> bool {
-    after
-        .strip_prefix('.')
-        .and_then(|rest| rest.chars().next())
-        .is_some_and(|c| c.is_ascii_lowercase())
+/// The length of the template literal `s` starts with, both backticks
+/// included, or `None` when it doesn't end. An interpolation (`${...}`) may
+/// hold string and template literals of its own.
+fn template_literal_len(s: &str) -> Option<usize> {
+    let bytes = s.as_bytes();
+    let mut index = 1;
+    while index < bytes.len() {
+        match bytes[index] {
+            b'\\' => index += 2,
+            b'`' => return Some(index + 1),
+            b'$' if bytes.get(index + 1) == Some(&b'{') => {
+                index += 2;
+                let mut open = 1;
+                while open > 0 {
+                    match bytes.get(index)? {
+                        b'"' => index += quoted_literal_len(&s[index..]),
+                        b'`' => index += template_literal_len(&s[index..])?,
+                        b'{' => {
+                            open += 1;
+                            index += 1;
+                        }
+                        b'}' => {
+                            open -= 1;
+                            index += 1;
+                        }
+                        _ => index += 1,
+                    }
+                }
+            }
+            _ => index += 1,
+        }
+    }
+    None
 }
 
-/// `text` with each of the given declarations shown by its written name.
-/// Only a whole name outside string literals is replaced, never a part of a
-/// longer name or an email/domain like `curtis@hot.dev`.
+/// Whether `c` can be part of a declaration's name, given or written.
+fn is_part_of_name(c: char) -> bool {
+    is_name_char(c) || c == SEPARATOR || c == COUNT
+}
+
+/// Read `text` as a message, giving each local declaration's name in it
+/// (`sq@f`, `P#2@f`) to `written`, and return the text with each name
+/// replaced by what `written` returned for it, or `None` when nothing was
+/// replaced. A name ends where its characters do, so one is found with a
+/// namespace before it (`::ns/sq@f`) and a variant or field after it
+/// (`Kind@f.small`), and never as a part of a longer name.
+///
+/// What a program wrote as text is never read for names:
+///
+/// - a string literal, `"..."`, wherever it stands;
+/// - a template literal. A message quotes names and source with backticks
+///   of its own, so a backtick opens a quote, and the next one closes it,
+///   unless that one stands at the start of the quote or where the quote
+///   has a bracket open (`(`, `[`, `{`): it starts a template literal then,
+///   which runs to its own closing backtick. Quoted source is a whole
+///   expression, so its brackets are closed where the quote ends.
+///
+/// Text that doesn't pair up (a literal with no end) is left as it is from
+/// there on.
+fn rewrite_names<'t>(
+    text: &'t str,
+    written: &mut dyn FnMut(&'t str) -> Option<&'t str>,
+) -> Option<String> {
+    let mut shown: Option<String> = None;
+    // Up to where `text` has been copied to `shown`.
+    let mut copied = 0;
+    // The brackets open in the quote the scan is in.
+    let mut quote: Option<usize> = None;
+    let mut quote_start = 0;
+    let mut index = 0;
+    while let Some(c) = text[index..].chars().next() {
+        let rest = &text[index..];
+        match c {
+            '"' => index += quoted_literal_len(rest),
+            '`' => {
+                let in_source = quote.is_some_and(|open| open > 0 || index == quote_start);
+                let template = if in_source {
+                    template_literal_len(rest)
+                } else {
+                    None
+                };
+                match template {
+                    Some(len) => index += len,
+                    None => {
+                        index += 1;
+                        quote = match quote {
+                            None => {
+                                quote_start = index;
+                                Some(0)
+                            }
+                            Some(_) => None,
+                        };
+                    }
+                }
+            }
+            '(' | '[' | '{' => {
+                quote = quote.map(|open| open + 1);
+                index += 1;
+            }
+            ')' | ']' | '}' => {
+                quote = quote.map(|open| open.saturating_sub(1));
+                index += 1;
+            }
+            c if is_part_of_name(c) => {
+                let len = rest.find(|c| !is_part_of_name(c)).unwrap_or(rest.len());
+                let name = &rest[..len];
+                if is_local_name(name)
+                    && let Some(written) = written(name)
+                {
+                    let shown = shown.get_or_insert_with(|| String::with_capacity(text.len()));
+                    shown.push_str(&text[copied..index]);
+                    shown.push_str(written);
+                    copied = index + len;
+                }
+                index += len;
+            }
+            c => index += c.len_utf8(),
+        }
+    }
+    shown.map(|mut shown| {
+        shown.push_str(&text[copied..]);
+        shown
+    })
+}
+
+/// `text` with each of the given declarations shown by its written name
+/// (see [`rewrite_names`] for what of the text is read).
 pub(super) fn display(text: &mut String, names: &[String]) {
     if !text.contains(SEPARATOR) {
         return;
     }
-    let part_of_name = |c: char| is_name_char(c) || c == SEPARATOR || c == '#';
-    for name in names {
-        let mut shown = String::with_capacity(text.len());
-        let mut index = 0;
-        let bytes = text.as_str();
-        let mut found = false;
-        while index < bytes.len() {
-            let rest = &bytes[index..];
-            if rest.starts_with('"') {
-                let len = quoted_literal_len(rest);
-                shown.push_str(&rest[..len]);
-                index += len;
-                continue;
-            }
-            let next_quote = rest.find('"').unwrap_or(rest.len());
-            let segment = &rest[..next_quote];
-            if let Some(at) = segment.find(name.as_str()) {
-                let abs_start = index + at;
-                let abs_end = abs_start + name.len();
-                let whole = !bytes[..abs_start].ends_with(part_of_name)
-                    && !bytes[abs_end..].starts_with(part_of_name)
-                    && !starts_with_domain_dot(&bytes[abs_end..]);
-                shown.push_str(&segment[..at]);
-                shown.push_str(if whole { written_name(name) } else { name });
-                found |= whole;
-                index = abs_end;
-            } else {
-                shown.push_str(segment);
-                index += next_quote;
-            }
-        }
-        if found {
-            *text = shown;
-        }
+    let shown = rewrite_names(text, &mut |name| {
+        names
+            .iter()
+            .any(|declared| declared == name)
+            .then(|| written_name(name))
+    });
+    if let Some(shown) = shown {
+        *text = shown;
     }
 }
 
 /// `text` with the local declarations that `sources` name (a type tag, an
-/// annotation, a function's name) shown by their written names.
+/// annotation, a function's name) shown by their written names. A source
+/// holds names and literal types only, so a name with `@` outside a
+/// literal is a local declaration's.
 pub fn show_written(text: &mut String, sources: &[&str]) {
     if !text.contains(SEPARATOR) {
         return;
     }
-    let part_of_name = |c: char| is_name_char(c) || c == SEPARATOR || c == '#';
-    let mut names: Vec<String> = Vec::new();
+    let mut names: Vec<&str> = Vec::new();
     for source in sources {
-        let mut rest = *source;
-        while !rest.is_empty() {
-            if rest.starts_with('"') {
-                rest = &rest[quoted_literal_len(rest)..];
-                continue;
-            }
-            let next_quote = rest.find('"').unwrap_or(rest.len());
-            let chunk = &rest[..next_quote];
-            let mut pos = 0;
-            while pos < chunk.len() {
-                let tail = &chunk[pos..];
-                if let Some(c) = tail.chars().next() {
-                    if part_of_name(c) {
-                        let len = tail.find(|ch| !part_of_name(ch)).unwrap_or(tail.len());
-                        let candidate = &tail[..len];
-                        let after = &rest[pos + len..];
-                        if is_local_name(candidate) && !starts_with_domain_dot(after) {
-                            names.push(candidate.to_string());
-                        }
-                        pos += len;
-                    } else {
-                        pos += c.len_utf8();
-                    }
-                }
-            }
-            rest = &rest[next_quote..];
-        }
+        rewrite_names(source, &mut |name| {
+            names.push(name);
+            None
+        });
     }
-    names.sort_by(|a, b| b.len().cmp(&a.len()).then_with(|| a.cmp(b)));
-    names.dedup();
-    display(text, &names);
+    if names.is_empty() {
+        return;
+    }
+    let shown = rewrite_names(text, &mut |name| {
+        names.contains(&name).then(|| written_name(name))
+    });
+    if let Some(shown) = shown {
+        *text = shown;
+    }
 }
 
 /// Call `f` with each nested function and type declaration inside `value`.
@@ -451,14 +548,15 @@ fn find_declarations(value: &Value, in_body: bool, found: &mut AHashSet<String>)
 }
 
 /// Add to `names` those bound by blocks of `value` that are in no body: names
-/// of the namespace.
-fn find_block_names(value: &Value, names: &mut AHashSet<String>) {
-    if opens_body(value) {
-        return;
-    }
+/// of the namespace. A parallel block's own bindings are; each of its
+/// branches is a body.
+pub(super) fn find_block_names(value: &Value, names: &mut AHashSet<String>) {
     bindings(value, &mut |target, _| {
         names.insert(target.var.sym.name().to_string());
     });
+    if opens_body(value) {
+        return;
+    }
     children(value, &mut |child| find_block_names(child, names));
 }
 
@@ -659,7 +757,7 @@ impl Renamer<'_> {
             }
             // The name in `::ns/Name`, the variant in `Type.Variant`, and a
             // name already given (`sq@f`) are not names to look up.
-            qualified = matches!(c, '/' | ':' | '.' | '@' | '#');
+            qualified = matches!(c, '/' | ':' | '.' | SEPARATOR | COUNT);
             rest = after;
         }
         changed.then_some(out)
@@ -679,12 +777,15 @@ impl Renamer<'_> {
         }
         self.hidden.entry(short.to_string()).or_insert_with(|| {
             let mut snapshot = self.visible.clone();
-            // Include unreached declarations from enclosing scopes (oldest
-            // first so `rev()` prefers inner scopes), unless shadowed by an
-            // outer namespace/core binding or already in `snapshot`.
+            // Include unreached declarations from enclosing scopes, unless
+            // shadowed by an outer namespace/core binding or already in
+            // `snapshot`. A lookup reads the list from its end, and a
+            // forward reference is to the innermost body's first declaration
+            // of the name (see `given`): outer bodies come first, and each
+            // body's declarations last to first.
             let mut forward: Vec<Visible> = Vec::new();
             for scope in &self.scopes {
-                for decl in scope {
+                for decl in scope.iter().rev() {
                     if !decl.reached
                         && !self.outside.contains(&decl.written)
                         && !(self.is_core)(&decl.written)
@@ -761,14 +862,16 @@ impl Renamer<'_> {
         self.visible.truncate(mark);
     }
 
-    /// A name for the declaration of `written` in the current owner.
+    /// A name for the declaration of `written` in the current owner. The
+    /// owner's name is its own, so the written name, its count and the owner
+    /// tell every declaration of the namespace apart.
     fn give(&mut self, written: &str) -> String {
         let base = format!("{written}{SEPARATOR}{}", self.owner);
         let used = self.used.entry(base.clone()).or_default();
         *used += 1;
         let given = match *used {
             1 => base,
-            n => format!("{base}#{n}"),
+            n => format!("{written}{COUNT}{n}{SEPARATOR}{}", self.owner),
         };
         self.names.push(given.clone());
         given
@@ -893,9 +996,9 @@ impl Renamer<'_> {
             return;
         }
         let parallel = is_parallel(flow);
-        let mark = self.visible.len();
         if parallel {
-            // Its bindings read each other in any order.
+            // Its bindings read each other in any order, and stay in scope
+            // after it, as the variables it binds do.
             let mut i = 0;
             while i + 1 < flow.expressions.len() {
                 let (head, tail) = flow.expressions.split_at_mut(i + 1);
@@ -943,9 +1046,6 @@ impl Renamer<'_> {
                     i += 1;
                 }
             }
-        }
-        if parallel {
-            self.visible.truncate(mark);
         }
     }
 
@@ -1116,5 +1216,103 @@ impl Renamer<'_> {
                     .for_each(|(_, spread)| self.value(spread));
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn shown(text: &str, names: &[&str]) -> String {
+        let names: Vec<String> = names.iter().map(|name| name.to_string()).collect();
+        let mut text = text.to_string();
+        display(&mut text, &names);
+        text
+    }
+
+    #[test]
+    fn a_message_shows_a_local_declaration_as_written() {
+        let names = ["sq@f", "P#2@f", "Kind@f", "user@host", "h@1"];
+        for (message, expected) in [
+            ("`P#2@f` and `::t/sq@f`", "`P` and `::t/sq`"),
+            (
+                "constructor of `Kind@f.small`",
+                "constructor of `Kind.small`",
+            ),
+            (
+                "Expected 'sq@f', got Vec<P#2@f>",
+                "Expected 'sq', got Vec<P>",
+            ),
+            (
+                "`::t/h@1` expects 2 arguments",
+                "`::t/h` expects 2 arguments",
+            ),
+            // Never a part of a longer name.
+            ("`xsq@f` `sq@f@g` `sq@fn`", "`xsq@f` `sq@f@g` `sq@fn`"),
+        ] {
+            assert_eq!(shown(message, &names), expected);
+        }
+    }
+
+    #[test]
+    fn a_message_keeps_what_the_program_wrote_as_text() {
+        let names = ["user@host", "P#2@f", "a@f"];
+        for (message, expected) in [
+            // A string literal.
+            (
+                "constructor of `P#2@f` at `w` expected \"a@f.x\" | \"b\", got Str",
+                "constructor of `P` at `w` expected \"a@f.x\" | \"b\", got Str",
+            ),
+            // An escaped quote doesn't end one.
+            (
+                "`P#2@f` got \"a\\\"user@host\" for `user@host`",
+                "`P` got \"a\\\"user@host\" for `user`",
+            ),
+            // A template literal where the quoted source has a bracket open.
+            (
+                "parameter `s` of `::t/user@host` failed `ne(%, `user@host.com`)`",
+                "parameter `s` of `::t/user` failed `ne(%, `user@host.com`)`",
+            ),
+            // One at the start of a quote.
+            (
+                "the predicate ``user@host`` of `user@host`",
+                "the predicate ``user@host`` of `user`",
+            ),
+            // An interpolation holds literals of its own.
+            (
+                "`eq(%, `a ${f(`user@host`, \"}\")} user@host`)` in `user@host`",
+                "`eq(%, `a ${f(`user@host`, \"}\")} user@host`)` in `user`",
+            ),
+            // A lambda's braces are brackets too.
+            (
+                "`(n) { ne(n, `user@host`) }` in `user@host`",
+                "`(n) { ne(n, `user@host`) }` in `user`",
+            ),
+            // A literal with no end: the rest is left as it is.
+            (
+                "`user@host` got \"user@host and `user@host`",
+                "`user` got \"user@host and `user@host`",
+            ),
+        ] {
+            assert_eq!(shown(message, &names), expected, "{message}");
+        }
+    }
+
+    #[test]
+    fn a_runtime_message_takes_its_names_from_its_sources() {
+        let mut message =
+            "constructor of `P#2@f` at `w` expected \"a@f.x\" | \"b\", got Row@g".to_string();
+        show_written(
+            &mut message,
+            &["\"a@f.x\" | \"b\"", "", "::t/Row@g", "::t/P#2@f"],
+        );
+        assert_eq!(
+            message,
+            "constructor of `P` at `w` expected \"a@f.x\" | \"b\", got Row"
+        );
+        // A name no source holds isn't a declaration's.
+        let mut message = "`mail@f` of `P#2@f`".to_string();
+        show_written(&mut message, &["::t/P#2@f"]);
+        assert_eq!(message, "`mail@f` of `P`");
     }
 }

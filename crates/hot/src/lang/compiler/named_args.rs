@@ -24,8 +24,8 @@
 //! that name goes to the type it names.
 
 use crate::lang::ast::{
-    AstNode, DeepPath, FnCall, FnCallArg, NsPath, Program, Ref, Source, TypeDef, TypeField, Value,
-    split_top_level,
+    AstNode, DeepPath, FnArg, FnCall, FnCallArg, FnDef, NsPath, Program, Ref, Source, TypeDef,
+    TypeField, Value, split_top_level,
 };
 use crate::lang::compiler::Compiler;
 use crate::lang::compiler::core_registry::CoreVariableRegistry;
@@ -571,22 +571,36 @@ fn map_constructor(def: &TypeDef) -> Option<String> {
     def.constructor_functions
         .iter()
         .flatten()
-        .find_map(|constructor| match constructor.args.args.as_slice() {
-            [param] => {
-                let annotation = param.type_annotation.as_deref()?;
-                takes_map(annotation).then(|| {
-                    let lazy = if param.lazy { "lazy " } else { "" };
-                    format!("({lazy}{}: {annotation})", param.var.sym.name())
-                })
-            }
-            _ => None,
+        .find_map(|constructor| {
+            let param = map_parameter(constructor)?;
+            let annotation = param.type_annotation.as_deref()?;
+            let lazy = if param.lazy { "lazy " } else { "" };
+            Some(format!("({lazy}{}: {annotation})", param.var.sym.name()))
         })
+}
+
+/// The parameter through which a custom constructor takes a Map argument,
+/// or named arguments, before the default constructor does: its only
+/// parameter, when that one's type takes a Map.
+///
+/// This and [`takes_map`] are the one statement of the rule. The compiler's
+/// choice of the constructor a Map goes to, named arguments, and the purity
+/// check of `where` predicates all read it.
+pub(super) fn map_parameter(constructor: &FnDef) -> Option<&FnArg> {
+    match constructor.args.args.as_slice() {
+        [param] => param
+            .type_annotation
+            .as_deref()
+            .is_some_and(takes_map)
+            .then_some(param),
+        _ => None,
+    }
 }
 
 /// Whether a parameter type takes a Map: `Map`, with or without type
 /// arguments or `?`, or a union with such a member. `Any` doesn't count, as
 /// a Map argument still goes to the default constructor then.
-fn takes_map(annotation: &str) -> bool {
+pub(super) fn takes_map(annotation: &str) -> bool {
     split_top_level(annotation, '|').into_iter().any(|member| {
         let member = member.trim_end_matches('?');
         let name = member.split('<').next().unwrap_or(member).trim();
@@ -672,6 +686,33 @@ mod tests {
         }
         for annotation in ["Any", "Str", "Vec<Map>", "MapEntry", "::hot::store/Map"] {
             assert!(!takes_map(annotation), "{annotation}");
+        }
+    }
+
+    #[test]
+    fn a_constructor_takes_a_map_through_its_only_parameter() {
+        let constructor = |params: &str| {
+            let source = format!(
+                "::test ns\nP type {{ x: Int }}\nP type fn ({params}): P {{ P({{x: 1}}) }}\n"
+            );
+            let program = crate::lang::parser::parse_hot(&source).unwrap();
+            let found = program
+                .namespaces
+                .values()
+                .flat_map(|namespace| namespace.scope.vars.values())
+                .find_map(|value| match value {
+                    Value::TypeDef(def) => def.constructor_functions.clone(),
+                    _ => None,
+                });
+            found.unwrap().remove(0)
+        };
+        for params in ["m: Map", "m: Map?", "m: Str | Map<Str, Int>", "lazy m: Map"] {
+            let constructor = constructor(params);
+            let param = map_parameter(&constructor).expect(params);
+            assert_eq!(param.var.sym.name(), "m", "{params}");
+        }
+        for params in ["m: Any", "m", "x: Int", "m: Map, n: Int", ""] {
+            assert!(map_parameter(&constructor(params)).is_none(), "{params}");
         }
     }
 }

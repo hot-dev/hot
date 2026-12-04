@@ -231,7 +231,7 @@ pub struct Lexer {
     column: usize,
     errors: Vec<LexerError>,
     /// Whether a name may hold the marks the compiler gives a declaration
-    /// made in a function body (`Pt@f`, `Pt@f#2`). No source has them.
+    /// made in a function body (`Pt@f`, `Pt#2@f`). No source has them.
     local_names: bool,
 }
 

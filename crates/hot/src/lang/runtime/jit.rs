@@ -2037,7 +2037,9 @@ fn body_calls_function(
 /// Whether this function, or a lambda it creates, calls a function that reads
 /// one of its locals by name. A local function such as hot-ai's `item-text`
 /// in `fit` does: called directly, it finds the values it captured in its
-/// caller's scope, and compiled code doesn't keep its locals in the VM.
+/// caller's scope, and compiled code doesn't keep its locals in the VM. So
+/// does one this body holds by reference: a call through the reference
+/// reads the same frame.
 fn calls_read_caller_locals(
     program: &BytecodeProgram,
     function_id: FunctionId,
@@ -2058,6 +2060,12 @@ fn calls_read_caller_locals(
     if locals.is_empty() {
         return false;
     }
+    let reads_locals = |callee: &FunctionInfo| {
+        let own = names(&callee.instructions, true);
+        names(&callee.instructions, false).iter().any(|name| {
+            locals.contains(name) && !own.contains(name) && !callee.param_names.contains(name)
+        })
+    };
     let mut bodies: Vec<&[Instruction]> = vec![&function_info.instructions];
     let mut seen = 0usize;
     while let Some(body) = bodies.pop() {
@@ -2084,18 +2092,75 @@ fn calls_read_caller_locals(
                     let Some(callee) = program.functions.get(*callee_id as usize) else {
                         continue;
                     };
-                    let own = names(&callee.instructions, true);
-                    let reads = names(&callee.instructions, false);
-                    if reads.iter().any(|name| {
-                        locals.contains(name)
-                            && !own.contains(name)
-                            && !callee.param_names.contains(name)
-                    }) {
+                    if reads_locals(callee) {
+                        return true;
+                    }
+                }
+                // A reference to a function or constructor declared in a
+                // body, loaded where it has no closure yet.
+                Instruction::LoadFunctionRef { function_name, .. } => {
+                    let Ok(name) = constant_string(program, *function_name) else {
+                        continue;
+                    };
+                    if crate::lang::compiler::local_names::is_local_name(name)
+                        && program.functions.iter().enumerate().any(|(id, callee)| {
+                            id != function_id as usize
+                                && callee.name == name
+                                && reads_locals(callee)
+                        })
+                    {
                         return true;
                     }
                 }
                 _ => {}
             }
+        }
+    }
+    false
+}
+
+/// Whether this body makes a closure and then declares a function or type
+/// the closure's code reaches. The closure finds the declaration in the
+/// call's record of its declarations (`bytecode::Family`), which the VM
+/// fills as the call binds them in its frame; compiled code keeps its
+/// bindings to itself, so such a body runs interpreted.
+fn declares_after_closure(program: &BytecodeProgram, instructions: &[Instruction]) -> bool {
+    let mut reached: Vec<&str> = Vec::new();
+    for inst in instructions {
+        match inst {
+            Instruction::LoadConst { constant, .. } => {
+                if let Some(Constant::Val(Val::Box(boxed))) =
+                    program.constants.get(*constant as usize)
+                    && let Some(lambda) = boxed
+                        .as_any()
+                        .downcast_ref::<crate::lang::bytecode::LambdaInfo>()
+                {
+                    // A function's own name is not ahead of it.
+                    let own = lambda
+                        .overloads
+                        .as_deref()
+                        .and_then(|name| name.rsplit_once('/'))
+                        .map(|(_, own)| own);
+                    reached.extend(
+                        lambda
+                            .capture_vars
+                            .iter()
+                            .map(String::as_str)
+                            .filter(|name| {
+                                crate::lang::compiler::local_names::is_local_name(name)
+                                    && Some(*name) != own
+                            }),
+                    );
+                }
+            }
+            Instruction::StoreVar { var_name, .. }
+                if !reached.is_empty()
+                    && constant_string(program, *var_name)
+                        .is_ok_and(|name| reached.contains(&name)) =>
+            {
+                return true;
+            }
+            _ => {}
         }
     }
     false
@@ -2221,6 +2286,84 @@ enum DefinerBinding {
     InFrame,
     /// A local, which compiled code keeps in a register of its own.
     Local,
+}
+
+/// Whether `instructions` name `name`, which the instruction at `bound`
+/// binds inside a scope, anywhere outside that scope: a read, a capture by a
+/// lambda, a call through the bare name or another binding. Also true when
+/// the scope's bounds aren't both in `instructions`.
+fn named_outside_scope(
+    program: &BytecodeProgram,
+    instructions: &[Instruction],
+    bound: usize,
+    name: &str,
+) -> bool {
+    let mut depth = 0usize;
+    let mut enter = None;
+    for (ip, inst) in instructions.iter().enumerate().take(bound).rev() {
+        match inst {
+            Instruction::ExitScope => depth += 1,
+            Instruction::EnterScope { .. } if depth == 0 => {
+                enter = Some(ip);
+                break;
+            }
+            Instruction::EnterScope { .. } => depth -= 1,
+            _ => {}
+        }
+    }
+    let mut depth = 0usize;
+    let mut exit = None;
+    for (ip, inst) in instructions.iter().enumerate().skip(bound + 1) {
+        match inst {
+            Instruction::EnterScope { .. } => depth += 1,
+            Instruction::ExitScope if depth == 0 => {
+                exit = Some(ip);
+                break;
+            }
+            Instruction::ExitScope => depth -= 1,
+            _ => {}
+        }
+    }
+    let (Some(enter), Some(exit)) = (enter, exit) else {
+        return true;
+    };
+    let is_name = |constant: u32| constant_string(program, constant).is_ok_and(|s| s == name);
+    let holds_name = |text: &str| {
+        text == name
+            || text
+                .rsplit_once('/')
+                .is_some_and(|(_, local)| local == name)
+    };
+    instructions.iter().enumerate().any(|(ip, inst)| {
+        if (enter..=exit).contains(&ip) {
+            return false;
+        }
+        match inst {
+            Instruction::LoadVar { var_name, .. }
+            | Instruction::LoadVarOrDefault { var_name, .. }
+            | Instruction::StoreVar { var_name, .. }
+            | Instruction::LoadScoped { var_name, .. }
+            | Instruction::StoreScoped { var_name, .. }
+            | Instruction::DeferredVarExpr { var_name, .. }
+            | Instruction::CaptureVar { var_name, .. } => is_name(*var_name),
+            Instruction::LoadFunctionRef { function_name, .. } => {
+                constant_string(program, *function_name).is_ok_and(holds_name)
+            }
+            Instruction::LoadConst { constant, .. } => {
+                match program.constants.get(*constant as usize) {
+                    Some(Constant::Val(Val::Box(boxed))) => boxed
+                        .as_any()
+                        .downcast_ref::<crate::lang::bytecode::LambdaInfo>()
+                        .is_some_and(|lambda| lambda.capture_vars.iter().any(|c| c == name)),
+                    Some(Constant::Val(Val::Str(text)))
+                    | Some(Constant::StringRef(text))
+                    | Some(Constant::FunctionRef(text)) => holds_name(text),
+                    _ => false,
+                }
+            }
+            _ => false,
+        }
+    })
 }
 
 /// Whether `instructions` bind the variable `name`.
@@ -2608,6 +2751,12 @@ fn compile_supported_function(
         return Err(unsupported_jit_bailout(
             "caller_locals",
             "a function this calls reads its locals by name",
+        ));
+    }
+    if declares_after_closure(program, &function_info.instructions) {
+        return Err(unsupported_jit_bailout(
+            "forward_declaration",
+            "a closure this makes reaches a declaration made after it",
         ));
     }
     if let Some(name) = shadowed_native_call(program, function_info, scope) {
@@ -4905,6 +5054,11 @@ unsafe extern "C" fn hot_jit_populate_closure(
                     .closure_env
                     .insert(name.to_string(), value_val.clone());
             }
+        }
+        // A closure made before a declaration its code reaches holds the
+        // call's record of its declarations, as in the interpreter.
+        if !vm_ptr.is_null() {
+            unsafe { &mut *vm_ptr }.join_family(&mut captured);
         }
         return new_owned_val(Val::Box(Box::new(captured)));
     }
@@ -8942,8 +9096,14 @@ impl<'a> EmitCtx<'a> {
             }
             Instruction::StoreVar { var_name, value } => {
                 let name = constant_string(self.program, *var_name)?.to_string();
+                // A function or type declared in a branch, an arm or a block
+                // is bound in the call's frame and outlives that scope. Here
+                // its binding ends with the scope, which is the same thing
+                // only while nothing outside the scope names it.
                 if !self.scope_snapshots.is_empty()
                     && crate::lang::compiler::local_names::is_local_name(&name)
+                    && (!self.function_body
+                        || named_outside_scope(self.program, instructions, ip, &name))
                 {
                     return Err(format!(
                         "JIT scoped local declaration '{name}' lives in call frame"

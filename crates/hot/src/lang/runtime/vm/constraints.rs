@@ -1205,7 +1205,15 @@ impl VirtualMachine {
         let mut path = Vec::with_capacity(inner_path.len() + 1);
         path.extend(step);
         path.extend(inner_path.iter().cloned());
-        let rest = get_str(payload, "message")?.strip_prefix(&opening(inner_record, inner_path))?;
+        // The inner message opens with its own type: as declared, or, for a
+        // record declared in a body, as written.
+        let inner_message = get_str(payload, "message")?;
+        let rest = inner_message
+            .strip_prefix(&opening(inner_record, inner_path))
+            .or_else(|| {
+                let written = crate::lang::compiler::local_names::strip_local_owner(inner_record);
+                inner_message.strip_prefix(&opening(&written, inner_path))
+            })?;
         // The inner constructor left out its own name, which the outer
         // record's message needs: "failed `Crowd` (gt(length(%), 0))".
         let predicate = get_str(payload, "predicate").unwrap_or_default();
@@ -1218,7 +1226,9 @@ impl VirtualMachine {
             }
             _ => rest.to_string(),
         };
-        let message = format!("{}{rest}", opening(record, &path));
+        // The message names a record declared in a body as it is written.
+        let written = crate::lang::compiler::local_names::strip_local_owner(record);
+        let message = format!("{}{rest}", opening(&written, &path));
 
         let Val::Map(payload) = payload else {
             return None;
@@ -2476,11 +2486,8 @@ fn literal_annotation(annotation: &str) -> Option<Val> {
         "null" => return Some(Val::Null),
         _ => {}
     }
-    if let Some(text) = annotation
-        .strip_prefix('"')
-        .and_then(|rest| rest.strip_suffix('"'))
-    {
-        return Some(Val::from(text));
+    if annotation.starts_with('"') {
+        return crate::lang::ast::str_literal_text(annotation).map(|text| Val::from(&*text));
     }
     let first = annotation.chars().next()?;
     if !(first.is_ascii_digit() || first == '-') {

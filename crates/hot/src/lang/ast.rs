@@ -283,19 +283,8 @@ impl LiteralType {
             _ => {}
         }
 
-        if let Some(inner) = s.strip_prefix('"').and_then(|rest| rest.strip_suffix('"')) {
-            let mut unescaped = String::with_capacity(inner.len());
-            let mut chars = inner.chars();
-            while let Some(c) = chars.next() {
-                if c == '\\' {
-                    unescaped.push(chars.next()?);
-                } else if c == '"' {
-                    return None;
-                } else {
-                    unescaped.push(c);
-                }
-            }
-            return Some(LiteralType::Str(unescaped));
+        if s.starts_with('"') {
+            return str_literal_text(s).map(|text| LiteralType::Str(text.into_owned()));
         }
 
         let unsigned = s.strip_prefix('-').unwrap_or(s);
@@ -309,6 +298,28 @@ impl LiteralType {
             .ok()
             .map(|_| LiteralType::Dec(s.to_string()))
     }
+}
+
+/// The text of a string literal type as `LiteralType`'s `Display` renders it
+/// (`"a\"b"` is `a"b`): the quotes removed and each `\x` read as `x`. `None`
+/// when `rendered` isn't one whole string literal. Every reader of a rendered
+/// annotation goes through this, so a quote or backslash in a literal means
+/// the same to the checker, the constructors and the dispatch.
+pub fn str_literal_text(rendered: &str) -> Option<std::borrow::Cow<'_, str>> {
+    let inner = rendered.strip_prefix('"')?.strip_suffix('"')?;
+    if !inner.contains(['\\', '"']) {
+        return Some(std::borrow::Cow::Borrowed(inner));
+    }
+    let mut text = String::with_capacity(inner.len());
+    let mut chars = inner.chars();
+    while let Some(c) = chars.next() {
+        match c {
+            '\\' => text.push(chars.next()?),
+            '"' => return None,
+            _ => text.push(c),
+        }
+    }
+    Some(std::borrow::Cow::Owned(text))
 }
 
 // Type expressions for type checking
@@ -347,15 +358,21 @@ impl std::fmt::Display for TypeExpr {
 
 /// Split a rendered type annotation at each top-level `sep`, trimming the
 /// parts. A separator inside `<...>` or a string literal (`"a | b"`) does
-/// not split.
+/// not split, and an escaped quote (`"a\"b"`) doesn't end its literal.
 pub fn split_top_level(annotation: &str, sep: char) -> Vec<&str> {
     let mut parts = Vec::new();
     let mut start = 0;
     let mut depth = 0;
     let mut in_str = false;
+    let mut escaped = false;
 
     for (i, ch) in annotation.char_indices() {
+        if escaped {
+            escaped = false;
+            continue;
+        }
         match ch {
+            '\\' if in_str => escaped = true,
             '"' => in_str = !in_str,
             _ if in_str => {}
             '<' => depth += 1,

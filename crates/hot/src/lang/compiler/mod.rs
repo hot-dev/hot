@@ -274,6 +274,12 @@ pub struct Compiler {
     /// declared in bodies, by qualified name: what a function declared above
     /// one of them captures for it (see `local_function_captures`).
     local_function_defs: AHashMap<String, Vec<FnDef>>,
+    /// The types declared in bodies that the fields, or the base, of a type
+    /// declared in a body name, by the qualified name of that type.
+    local_type_fields: AHashMap<String, Vec<String>>,
+    /// The names the parallel blocks being compiled bind. Each is in scope
+    /// of the block's declarations wherever in the block it is written.
+    parallel_bindings: Vec<String>,
     /// Set when `type_is_constrained` met a type it was still checking.
     constraint_cycle_seen: bool,
     /// Parameters of the function body being compiled that stay proven, with
@@ -353,6 +359,32 @@ struct MatchOkPayload {
     value: RegisterId,
     /// The type path of `value`.
     type_path: RegisterId,
+}
+
+/// The types declared in bodies that the fields, or the base, of `type_def`
+/// name.
+fn local_types_named(type_def: &crate::lang::ast::TypeDef) -> Vec<String> {
+    fn names(type_expr: &TypeExpr, found: &mut Vec<String>) {
+        match type_expr {
+            TypeExpr::Simple(name) | TypeExpr::Named(name) => found.push(name.clone()),
+            TypeExpr::Generic(name, params) => {
+                found.push(name.clone());
+                params.iter().for_each(|p| names(p, found));
+            }
+            TypeExpr::Union(members) => members.iter().for_each(|m| names(m, found)),
+            TypeExpr::Optional(inner) => names(inner, found),
+            TypeExpr::Builtin(_) | TypeExpr::Literal(_) | TypeExpr::Any => {}
+        }
+    }
+    let mut found = Vec::new();
+    for field in type_def.fields.iter().flatten() {
+        names(&field.type_expr, &mut found);
+    }
+    if let Some(base) = &type_def.type_alias {
+        names(base, &mut found);
+    }
+    found.retain(|name| local_names::is_local_name(name));
+    found
 }
 
 impl Compiler {
@@ -459,6 +491,8 @@ impl Compiler {
             local_declarations: Vec::new(),
             has_nested_declarations: false,
             local_function_defs: AHashMap::new(),
+            local_type_fields: AHashMap::new(),
+            parallel_bindings: Vec::new(),
             constraint_cycle_seen: false,
             proven_params: AHashMap::new(),
             param_annotations: AHashMap::new(),
@@ -1181,6 +1215,9 @@ impl Compiler {
             local_names::rename(program, &|name| core_variables.contains(name));
         self.has_nested_declarations = !self.local_declarations.is_empty();
         self.local_function_defs.clear();
+        self.local_type_fields.clear();
+        // A compilation that failed inside a parallel block left its names.
+        self.parallel_bindings.clear();
         for (ns_path, namespace) in &program.namespaces {
             for value in namespace.scope.vars.values() {
                 local_names::for_each_local(value, &mut |name, bound| {
@@ -1196,6 +1233,13 @@ impl Compiler {
                                     .entry(format!("{ns_path}/{name}"))
                                     .or_default()
                                     .extend(ctors.iter().cloned());
+                            }
+                            let held = local_types_named(type_def);
+                            if !held.is_empty() {
+                                self.local_type_fields
+                                    .entry(format!("{ns_path}/{name}"))
+                                    .or_default()
+                                    .extend(held);
                             }
                         }
                         _ => {}
@@ -2959,9 +3003,10 @@ impl Compiler {
         self.current_function_name = Some(function_name.to_string());
         self.current_function_id = Some(actual_function_id);
 
-        // Compile function body into separate instruction context
+        // Compile function body into separate instruction context. A
+        // check names a block function as it is written.
         let checks = self.signature_checks(
-            function_name,
+            local_names::block_function_written(function_name).unwrap_or(function_name),
             &fn_def.args,
             fn_def.return_type.as_deref(),
             fn_def.precondition.as_ref(),
@@ -3114,9 +3159,10 @@ impl Compiler {
         self.current_function_name = Some(function_name.to_string());
         self.current_function_id = Some(reserved_id);
 
-        // Compile function body into separate instruction context
+        // Compile function body into separate instruction context. A
+        // check names a block function as it is written.
         let checks = self.signature_checks(
-            function_name,
+            local_names::block_function_written(function_name).unwrap_or(function_name),
             &fn_def.args,
             fn_def.return_type.as_deref(),
             fn_def.precondition.as_ref(),
@@ -3649,7 +3695,7 @@ impl Compiler {
                 }
                 capture_vars.sort();
                 let saved_own_local_body = self.own_local_body.take();
-                let ids = self.compile_local_signatures(&function_name, function_defs);
+                let ids = self.compile_local_signatures(&function_name, None, function_defs);
                 self.own_local_body = saved_own_local_body;
                 let ids = ids?;
                 self.load_overloaded_lambda(&function_name, function_defs, ids[0], capture_vars)
@@ -5685,6 +5731,28 @@ impl Compiler {
     ) -> Result<RegisterId, String> {
         // Analyze expression for free variables that need to be captured
         let mut capture_vars = self.analyze_free_variables_in_value(expr);
+        // The closure of a type declared in a body takes what its
+        // constructors read, and the types its fields name, where it is
+        // made, which is where the thunk runs: the thunk brings them.
+        if let (Value::TypeDef(type_def), Some(var)) = (expr, binding)
+            && (self.in_function_body() || local_names::is_local_name(var.sym.name()))
+        {
+            let type_name = var.sym.name();
+            let constructors = self
+                .local_function_defs
+                .get(&self.qualify_in_current_namespace(type_name))
+                .or(type_def.constructor_functions.as_ref());
+            let mut reads = match constructors {
+                Some(constructors) => self.local_function_captures(type_name, constructors),
+                None => Vec::new(),
+            };
+            reads.extend(local_types_named(type_def));
+            for name in reads {
+                if name != type_name && !capture_vars.contains(&name) {
+                    capture_vars.push(name);
+                }
+            }
+        }
         for name in self.forward_function_captures(&capture_vars) {
             if !capture_vars.contains(&name) {
                 capture_vars.push(name);
@@ -5720,7 +5788,20 @@ impl Compiler {
         let saved_local_names_len = self.local_names.len();
 
         let thunk_instructions: Result<Vec<Instruction>, String> = (|| {
-            let body_reg = self.compile_value(expr)?;
+            let body_reg = match (expr, binding) {
+                // A function declared in a parallel flow is compiled as one
+                // declared in a serial flow is: registered under its name,
+                // so a function declared above reaches it from a branch
+                // that runs before this one has bound it.
+                (Value::Fn(function_defs), Some(var)) => {
+                    self.compile_named_function_in_flow(var.sym.name(), function_defs)?
+                }
+                // A type takes the name it is bound to, as in a serial flow.
+                (Value::TypeDef(type_def), Some(var)) => {
+                    self.compile_type_constructor(var.sym.name(), type_def, false)?
+                }
+                _ => self.compile_value(expr)?,
+            };
             let body_reg = match binding {
                 Some(var) => self.constrain_binding(var, expr, body_reg),
                 None => body_reg,
@@ -5923,10 +6004,14 @@ impl Compiler {
             Value::Val(val, _) => {
                 self.collect_free_variables_in_val_for_value(val, free_vars);
             }
+            // A function value captures its free variables where it is
+            // made, which is where the thunk runs: the thunk brings them.
+            Value::Fn(function_defs) => {
+                free_vars.extend(self.free_variables_of(function_defs));
+            }
             // These don't contain free variables
             Value::TypeDef(_)
             | Value::TypeImplementation(_)
-            | Value::Fn(_)
             | Value::Unbound(_)
             | Value::VariadicExpansion(_)
             | Value::Placeholder(_) => {}
@@ -6213,13 +6298,43 @@ impl Compiler {
         }
     }
 
+    /// A name of its own for the signatures of a function declared, as
+    /// `written` (`::ns/h`), in a block at the top of a namespace: `::ns/h@1`
+    /// for the first such declaration the program holds, `::ns/h@2` for the
+    /// next. It reads as a local declaration's name does, so messages show
+    /// the function as it is written (see `local_names`), and no function
+    /// declared in a body has it: an owner there is a function's name.
+    fn block_function_name(&mut self, written: &str) -> String {
+        let mut count = 1;
+        loop {
+            let given = local_names::block_function_name(written, count);
+            let prefix = format!("{given}/");
+            if !self
+                .function_mapping
+                .keys()
+                .any(|key| key.starts_with(&prefix))
+            {
+                if let Some(short) = given.rsplit('/').next() {
+                    self.local_declarations.push(short.to_string());
+                }
+                return given;
+            }
+            count += 1;
+        }
+    }
+
     /// Compile the signatures of a function declared in a body that has
     /// more than one, or a variadic one, as a top-level function's are:
     /// each registered under its arity and its signature before any body
     /// is compiled. Returns their IDs in declaration order.
+    ///
+    /// `written` is the name a block function is written with, when
+    /// `function_name` is another (see `block_function_name`): a call by it
+    /// reaches these signatures from here on.
     fn compile_local_signatures(
         &mut self,
         function_name: &str,
+        written: Option<&str>,
         function_defs: &[FnDef],
     ) -> Result<Vec<FunctionId>, String> {
         // An untyped overload owns its arity's key (see the top-level case).
@@ -6238,6 +6353,14 @@ impl Compiler {
             let signature = self.create_function_signature(function_name, fn_def);
             let owns_arity_key = signature == arity_key || !untyped_arities.contains(&arity);
             let reserved_id = self.reserve_function_slot(function_name, fn_def, None);
+            if let Some(written) = written {
+                if owns_arity_key {
+                    self.function_mapping
+                        .insert(format!("{written}/{arity}"), reserved_id);
+                }
+                self.function_mapping
+                    .insert(self.create_function_signature(written, fn_def), reserved_id);
+            }
             if owns_arity_key {
                 self.function_mapping.insert(arity_key, reserved_id);
             }
@@ -6352,8 +6475,21 @@ impl Compiler {
         function_defs: &[crate::lang::ast::FnDef],
     ) -> Result<RegisterId, String> {
         if let Some(first_fn_def) = function_defs.first() {
-            // Create the qualified function name
-            let function_name = format!("{}/{}", self.current_namespace, var_name);
+            // The name its signatures are registered under. A function
+            // declared in a block at the top of a namespace is a variable
+            // of the namespace under the name it is written with, which a
+            // later block, or a later compilation of the session, may bind
+            // again. Its signatures get a name of their own, so its value
+            // reaches them whatever the written name means by then; a call
+            // by the written name finds them through keys of that name.
+            let written = format!("{}/{}", self.current_namespace, var_name);
+            let block_function = !local_names::is_local_name(var_name);
+            let function_name = if block_function {
+                self.block_function_name(&written)
+            } else {
+                written.clone()
+            };
+            let written = block_function.then_some(written.as_str());
             // What its closure captures (before its name joins
             // `local_function_names`: it is not declared above itself).
             let capture_vars = self.local_function_captures(var_name, function_defs);
@@ -6363,12 +6499,13 @@ impl Compiler {
                 // `local_function_names`).
                 self.local_function_names.push(var_name.to_string());
                 let enclosing_body = self.own_local_body.replace(var_name.to_string());
-                let ids = self.compile_local_signatures(&function_name, function_defs);
+                let ids = self.compile_local_signatures(&function_name, written, function_defs);
                 self.own_local_body = enclosing_body;
+                let ids = ids?;
                 return self.load_overloaded_lambda(
                     &function_name,
                     function_defs,
-                    ids?[0],
+                    ids[0],
                     capture_vars,
                 );
             }
@@ -6382,10 +6519,14 @@ impl Compiler {
 
             // Pre-register the function ID for TCO (before compiling the body)
             let placeholder_id = self.program.functions.len() as FunctionId;
-            self.function_mapping
-                .insert(arity_key.clone(), placeholder_id);
-            self.function_mapping
-                .insert(signature.clone(), placeholder_id);
+            let mut keys = vec![arity_key, signature];
+            if let Some(written) = written {
+                keys.push(format!("{written}/{arity}"));
+                keys.push(self.create_function_signature(written, first_fn_def));
+            }
+            for key in &keys {
+                self.function_mapping.insert(key.clone(), placeholder_id);
+            }
 
             tracing::trace!(
                 "Compiler: Pre-registering local function '{}' for TCO with ID {}",
@@ -6406,8 +6547,9 @@ impl Compiler {
 
             // Update function mapping if the ID changed
             if function_id != placeholder_id {
-                self.function_mapping.insert(arity_key, function_id);
-                self.function_mapping.insert(signature, function_id);
+                for key in keys {
+                    self.function_mapping.insert(key, function_id);
+                }
             }
             self.program.local_functions.insert(function_id);
 
@@ -6422,8 +6564,8 @@ impl Compiler {
                         .iter()
                         .any(|instruction| matches!(instruction, Instruction::TailCall { .. }))
                 });
-            // Every local function value carries `overloads: Some(function_name)`
-            // so wrong-arity calls, implicit arrows, and `fn match` Result
+            // Its value carries `overloads: Some(function_name)` so
+            // wrong-arity calls, implicit arrows, and `fn match` Result
             // parameters dispatch through `execute_overloaded_lambda`, while
             // leaf functions admitted into `direct_locals` run directly.
             if !calls_itself_last
@@ -6452,13 +6594,8 @@ impl Compiler {
     /// leave Maps to the default constructor.
     fn map_param_rank(annotation: &str) -> Option<u8> {
         let members = crate::lang::ast::split_top_level(annotation, '|');
-        let takes_map = members.iter().any(|member| {
-            let member = member.trim_end_matches('?');
-            let name = member.split('<').next().unwrap_or(member).trim();
-            matches!(name, "Map" | "::hot::type/Map")
-        });
         let exact = members.len() == 1 && !annotation.trim_end().ends_with('?');
-        takes_map.then_some(if exact { 0 } else { 1 })
+        named_args::takes_map(annotation).then_some(if exact { 0 } else { 1 })
     }
 
     /// Compile a type definition as a callable constructor function
@@ -6633,13 +6770,40 @@ impl Compiler {
         } else {
             None
         };
-        let capture_vars = match &all_ctor_defs {
-            Some(ctor_defs) => {
-                let captures = self.local_function_captures(type_name, ctor_defs);
-                self.note_local_captures(type_name, &captures);
-                captures
+        // Constructing a value of the type constructs its fields: the
+        // closure of a type declared in a body holds the types its fields
+        // name whose own closures hold something, so it reaches them
+        // wherever it goes.
+        let field_types = if is_local_type {
+            self.capturing_field_types(type_name, type_def)
+        } else {
+            Vec::new()
+        };
+        let capture_vars = if all_ctor_defs.is_some() || !field_types.is_empty() {
+            let mut captures = match &all_ctor_defs {
+                Some(ctor_defs) => self.local_function_captures(type_name, ctor_defs),
+                None => Vec::new(),
+            };
+            for name in field_types {
+                if !captures.contains(&name) {
+                    captures.push(name);
+                }
             }
-            None => Vec::new(),
+            captures.sort();
+            self.note_local_captures(type_name, &captures);
+            // A constructor that reads a binding of the parallel block the
+            // type is declared in reads the body, also when the binding is
+            // written further down the block.
+            if captures
+                .iter()
+                .any(|name| name != type_name && self.parallel_bindings.contains(name))
+            {
+                let qualified = self.qualify_in_current_namespace(type_name);
+                self.capturing_local_functions.insert(qualified);
+            }
+            captures
+        } else {
+            Vec::new()
         };
         let mut first_ctor_id: Option<FunctionId> = None;
 
@@ -6668,13 +6832,13 @@ impl Compiler {
             let map_owner = constructor_functions
                 .iter()
                 .enumerate()
-                .filter_map(|(index, fn_def)| match fn_def.args.args.as_slice() {
-                    [param] if custom_with_default => param
+                .filter_map(|(index, fn_def)| {
+                    named_args::map_parameter(fn_def)
+                        .filter(|_| custom_with_default)?
                         .type_annotation
                         .as_deref()
                         .and_then(Self::map_param_rank)
-                        .map(|rank| (rank, std::cmp::Reverse(index))),
-                    _ => None,
+                        .map(|rank| (rank, std::cmp::Reverse(index)))
                 })
                 .min()
                 .map(|(_, std::cmp::Reverse(index))| index);
@@ -6829,8 +6993,22 @@ impl Compiler {
             );
         }
 
+        // The default constructor of a local type with constructors of its
+        // own is one of the type's signatures as they are, whichever is
+        // declared first: dispatch chooses among functions of one kind (see
+        // the VM's `build_overload_set`).
         if is_local_type
-            && let Some(ref ctor_defs) = all_ctor_defs
+            && let Some(default_fn_id) = default_map_constructor
+            && self
+                .local_function_names
+                .iter()
+                .any(|name| name == type_name)
+        {
+            self.program.local_functions.insert(default_fn_id);
+        }
+
+        if is_local_type
+            && (all_ctor_defs.is_some() || !capture_vars.is_empty())
             && self
                 .capturing_local_functions
                 .contains(&self.qualify_in_current_namespace(type_name))
@@ -6838,9 +7016,14 @@ impl Compiler {
                 .or(default_map_constructor)
                 .or_else(|| self.function_mapping.get(&constructor_name).copied())
         {
+            // A constructor the compiler wrote runs in a frame that reads
+            // the closure's captures, as a declared one does.
+            if all_ctor_defs.is_none() {
+                self.program.local_functions.insert(first_id);
+            }
             return self.load_overloaded_lambda(
                 &constructor_name,
-                ctor_defs,
+                all_ctor_defs.as_deref().unwrap_or_default(),
                 first_id,
                 capture_vars,
             );
@@ -6855,6 +7038,33 @@ impl Compiler {
         });
 
         Ok(reg)
+    }
+
+    /// The types declared in a body that the fields, or the base, of the
+    /// type `type_name` declared there name, when their closures hold
+    /// something: a type declared above whose constructors read the body
+    /// or which holds such a type in turn, or one declared further down,
+    /// of which that isn't known yet.
+    fn capturing_field_types(
+        &self,
+        type_name: &str,
+        type_def: &crate::lang::ast::TypeDef,
+    ) -> Vec<String> {
+        let mut found = local_types_named(type_def);
+        found.retain(|name| {
+            if name == type_name {
+                return false;
+            }
+            let qualified = self.qualify_in_current_namespace(name);
+            self.capturing_local_functions.contains(&qualified)
+                || !self.function_mapping.keys().any(|key| {
+                    key.strip_prefix(qualified.as_str())
+                        .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
+                })
+        });
+        found.sort();
+        found.dedup();
+        found
     }
 
     /// Whether the code being compiled is in a function or lambda body,
@@ -9857,6 +10067,18 @@ impl Compiler {
             constant: metadata_constant,
         });
 
+        let enclosing_parallel_bindings = self.parallel_bindings.len();
+        let mut i = 0;
+        while i + 1 < flow.expressions.len() {
+            if let Value::Ref(Ref::Var(var_ref)) = &flow.expressions[i] {
+                self.parallel_bindings
+                    .push(var_ref.var.sym.name().to_string());
+                i += 2;
+            } else {
+                i += 1;
+            }
+        }
+
         // Compile all variable assignments as deferred thunks for parallel execution
         // Each variable expression becomes a zero-arg lambda that will be evaluated in parallel
         if !flow.expressions.is_empty() {
@@ -9918,6 +10140,7 @@ impl Compiler {
                 i += 1;
             }
         }
+        self.parallel_bindings.truncate(enclosing_parallel_bindings);
 
         // End flow context and collect result
         self.emit_instruction(Instruction::EndFlow { dest: result_reg });

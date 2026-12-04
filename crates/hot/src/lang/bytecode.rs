@@ -853,6 +853,11 @@ pub struct LambdaInfo {
     /// Its calls look names up there rather than in their caller's frames.
     /// Runtime-only: not part of equality, hashing or serialization.
     pub defining_frame: Option<FrameLink>,
+    /// The declarations of the call that made this closure, when its code
+    /// reaches one the call hadn't made yet (see [`Family`]). Runtime-only,
+    /// as `defining_frame` is: a closure that is serialized comes back
+    /// without it.
+    pub family: Option<Arc<Family>>,
 }
 
 impl std::ops::Deref for LambdaInfo {
@@ -880,6 +885,7 @@ impl From<LambdaParts> for LambdaInfo {
             closure_env: parts.closure_env,
             structural_hash_cache: parts.structural_hash_cache,
             defining_frame: parts.defining_frame,
+            family: None,
         }
     }
 }
@@ -954,6 +960,114 @@ impl FrameLink {
         scope: (0, 0),
         boundary: None,
     };
+}
+
+/// What a [`Family`] knows of a function or type declared in a body.
+#[derive(Clone)]
+pub enum FamilyMember {
+    /// Its value: the declaration has run.
+    Declared(crate::val::Val),
+    /// What stands in for it on another VM, which got code of the call
+    /// before the declaration ran.
+    StandIn(crate::val::Val),
+}
+
+/// The functions and types one call of a body has declared, for the closures
+/// that call made before a declaration their code reaches. Such a closure
+/// holds the record, not a copy of what is in it, so it finds a later
+/// declaration wherever it has gone by then: out of the call, into a
+/// collection, to another VM. `parent` is the record of the call whose code
+/// that body was written in.
+///
+/// Only a call that makes such a closure has one.
+pub struct Family {
+    /// By the name the declaration has in its namespace (`b@f`). A body
+    /// declares a handful, so a list does.
+    members: parking_lot::Mutex<Vec<(Box<str>, FamilyMember)>>,
+    parent: Option<Arc<Family>>,
+}
+
+impl fmt::Debug for Family {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "Family({} declared)", self.members.lock().len())
+    }
+}
+
+impl Family {
+    pub fn new(parent: Option<Arc<Family>>) -> Arc<Self> {
+        Arc::new(Self {
+            members: parking_lot::Mutex::new(Vec::new()),
+            parent,
+        })
+    }
+
+    pub fn parent(&self) -> Option<&Arc<Family>> {
+        self.parent.as_ref()
+    }
+
+    /// Whether nothing was declared or stood in for here.
+    pub fn is_empty(&self) -> bool {
+        self.members.lock().is_empty()
+    }
+
+    /// Whether the call has declared `name`.
+    pub fn holds(&self, name: &str) -> bool {
+        self.members
+            .lock()
+            .iter()
+            .any(|(member, known)| &**member == name && matches!(known, FamilyMember::Declared(_)))
+    }
+
+    /// The call declared `name`.
+    pub fn declare(&self, name: &str, value: crate::val::Val) {
+        self.set(name, FamilyMember::Declared(value), |_| true);
+    }
+
+    /// `value` stands in for `name` until the call declares it.
+    pub fn stand_in(&self, name: &str, value: crate::val::Val) {
+        self.set(name, FamilyMember::StandIn(value), |known| {
+            matches!(known, FamilyMember::StandIn(_))
+        });
+    }
+
+    fn set(&self, name: &str, to: FamilyMember, replaces: impl Fn(&FamilyMember) -> bool) {
+        let mut members = self.members.lock();
+        match members.iter_mut().find(|(member, _)| &**member == name) {
+            Some((_, known)) => {
+                if replaces(known) {
+                    *known = to;
+                }
+            }
+            None => members.push((name.into(), to)),
+        }
+    }
+
+    /// What this record, or failing that the nearest one above it, knows of
+    /// `name`, with the record that knows it. A stand-in gives way to what
+    /// any of them knows of the declaration itself.
+    pub fn find(self: &Arc<Self>, name: &str) -> Option<(FamilyMember, Arc<Family>)> {
+        let mut stand_in = None;
+        let mut family = self;
+        loop {
+            let known = family
+                .members
+                .lock()
+                .iter()
+                .find(|(member, _)| &**member == name)
+                .map(|(_, known)| known.clone());
+            match known {
+                Some(FamilyMember::StandIn(_)) if stand_in.is_none() => {
+                    stand_in = known.map(|known| (known, Arc::clone(family)));
+                }
+                Some(FamilyMember::StandIn(_)) | None => {}
+                Some(known) => return Some((known, Arc::clone(family))),
+            }
+            match &family.parent {
+                Some(parent) => family = parent,
+                None => return stand_in,
+            }
+        }
+    }
 }
 
 impl BytecodeProgram {

@@ -616,6 +616,16 @@ pub struct LexicalScope {
     /// declared in a body: that function's qualified name. The frames of
     /// its calls continue their lookups here.
     closure_of: Option<Arc<str>>,
+    /// The record of the declarations a call has made, for the closures it
+    /// made before one their code reaches (see `bytecode::Family`). On a
+    /// call's frame it is that call's own once `owns_family` is set; until
+    /// then, and on the scope that holds a closure's captures, it is the
+    /// record the running closure holds. `None` for nearly every scope.
+    family: Option<Arc<crate::lang::bytecode::Family>>,
+    /// Whether `family` is the record of this frame's own call.
+    owns_family: bool,
+    /// For the frame of a function call: the function.
+    function: Option<FunctionId>,
 }
 
 /// Flow execution context
@@ -743,6 +753,9 @@ impl LexicalScope {
             link: None,
             call: false,
             closure_of: None,
+            family: None,
+            owns_family: false,
+            function: None,
         }
     }
 
@@ -755,6 +768,9 @@ impl LexicalScope {
             link: None,
             call: scope_type == ScopeType::Function,
             closure_of: None,
+            family: None,
+            owns_family: false,
+            function: None,
         }
     }
 
@@ -1376,6 +1392,10 @@ pub struct VirtualMachine {
     /// function's qualified name, to their constants: for the first
     /// `.0` constants of the program (see `stand_in_closure`).
     local_closures: std::cell::RefCell<(usize, AHashMap<String, usize>)>,
+    /// Whether the function a local declaration is named after stores it
+    /// (see `owner_function_stores_local`), by the declaration's qualified
+    /// name, for the `.0` functions the program had when it was worked out.
+    stored_locals: std::cell::RefCell<(usize, AHashMap<String, bool>)>,
     /// Where a closure over a function declared in a body sends its call,
     /// by the function's name: the name as the scope of its captures holds
     /// it and, when the last call found a signature with no sibling of its
@@ -1683,6 +1703,7 @@ impl VirtualMachine {
             run_row_memo: Arc::default(),
             moved_read: std::cell::RefCell::new(None),
             local_closures: std::cell::RefCell::new((0, AHashMap::new())),
+            stored_locals: std::cell::RefCell::new((0, AHashMap::new())),
             local_dispatch: (0, AHashMap::new()),
             failure_state: Arc::new(VmFailureState {
                 failed: AtomicBool::new(false),
@@ -3210,6 +3231,17 @@ impl VirtualMachine {
                                 }
                             }
                             // If variable not found, leave it out - will error at execution time
+                        }
+                        // A parallel flow's thunks take their captures when
+                        // they run: one lacks a declaration if the name is
+                        // unbound here.
+                        if !in_parallel_flow {
+                            self.join_family(&mut captured_lambda);
+                        } else if captured_lambda.capture_vars.iter().any(|name| {
+                            crate::lang::compiler::local_names::is_local_name(name)
+                                && self.lookup_in_current_call(name).is_none()
+                        }) {
+                            captured_lambda.family = self.call_family();
                         }
 
                         Val::Box(Box::new(captured_lambda))
@@ -5403,10 +5435,7 @@ impl VirtualMachine {
                 if self.function_mapping.contains_key(&typed_key)
                     || (constructed && has_direct_constructor)
                 {
-                    return self.execute_function_call_by_qualified_name(
-                        &type_name,
-                        std::slice::from_ref(data),
-                    );
+                    return self.construct_by_name(&type_name, data);
                 }
                 if constructed {
                     return Ok(self.constructor_mismatch(&type_name, data));
@@ -5419,10 +5448,7 @@ impl VirtualMachine {
 
             if has_direct_constructor {
                 // Call the struct type's constructor
-                return self.execute_function_call_by_qualified_name(
-                    &type_name,
-                    std::slice::from_ref(data),
-                );
+                return self.construct_by_name(&type_name, data);
             }
 
             // No direct constructor - try enum variant inference
@@ -5541,8 +5567,7 @@ impl VirtualMachine {
                 "VM: construct_typed_recursive calling nested constructor '{}' for nested type",
                 type_name
             );
-            return self
-                .execute_function_call_by_qualified_name(&type_name, std::slice::from_ref(data));
+            return self.construct_by_name(&type_name, data);
         }
 
         // `T(value)` where `value` carries another type's tag runs a
@@ -6259,10 +6284,9 @@ impl VirtualMachine {
         };
 
         match value {
-            Val::Str(s) => literal
-                .strip_prefix('"')
-                .and_then(|s| s.strip_suffix('"'))
-                .is_some_and(|lit| lit == &**s),
+            Val::Str(s) => {
+                crate::lang::ast::str_literal_text(literal).is_some_and(|text| *text == **s)
+            }
             Val::Int(i) => literal == i.to_string(),
             Val::Dec(d) => literal == d.to_string(),
             Val::Bool(b) => literal == b.to_string(),
@@ -6331,6 +6355,61 @@ impl VirtualMachine {
         Self::normalized_builtin_type_name(type_name).is_some()
     }
 
+    /// Construct a value of the type `type_name` from `data`, as a call of
+    /// the type would. A type declared in a body is a variable of that body
+    /// bound to a closure when a constructor of its own reads the body's
+    /// variables, which a call by the type's name alone would not give it.
+    fn construct_by_name(&mut self, type_name: &str, data: &Val) -> VmResult<Val> {
+        if let Some((namespace, name)) = type_name.rsplit_once('/')
+            && crate::lang::compiler::local_names::is_local_name(name)
+            && namespace == self.current_namespace
+            && let Some(constructor) = self.local_type_in_reach(name)
+            && let Val::Box(boxed) = &constructor
+            && boxed.as_any().is::<crate::lang::bytecode::LambdaInfo>()
+        {
+            return self.call_function_val(&constructor, vec![data.clone()]);
+        }
+        self.execute_function_call_by_qualified_name(type_name, std::slice::from_ref(data))
+    }
+
+    /// What the type `name`, declared in a body, is bound to where the
+    /// running code can reach it: in the frames in reach, or in the record
+    /// of declarations a closure there holds.
+    ///
+    /// A value is constructed inside the constructor of the type that has
+    /// it as a field, whose frame is a function's: names are not looked up
+    /// past it. What called that constructor had its type in reach, and
+    /// the types declared beside it, so the search goes on from there.
+    fn local_type_in_reach(&self, name: &str) -> Option<Val> {
+        use crate::lang::bytecode::FamilyMember;
+        let mut start = self.scope_stack.len();
+        loop {
+            if let Some(value) = self.lookup_from(start, name) {
+                return Some(value);
+            }
+            if let Some((FamilyMember::Declared(value), family)) =
+                self.family_member_from(start, name)
+            {
+                return Some(Self::in_family(value, &family));
+            }
+            let frame = self.scope_stack[..start]
+                .iter()
+                .rposition(|scope| scope.call)?;
+            let scope = &self.scope_stack[frame];
+            let constructs_local_type = scope.is_boundary
+                && scope
+                    .function
+                    .and_then(|id| self.program.functions.get(id as usize))
+                    .is_some_and(|info| {
+                        crate::lang::compiler::local_names::is_local_name(&info.name)
+                    });
+            if !constructs_local_type {
+                return None;
+            }
+            start = frame;
+        }
+    }
+
     /// Look up a variable in the scope chain (lexical scoping)
     pub fn lookup_variable(&mut self, name: &str) -> VmResult<Val> {
         // Delegate to unified variable lookup to ensure strict, consistent ordering
@@ -6339,13 +6418,17 @@ impl VirtualMachine {
 
     /// The value `LoadVar` reads for `name`.
     ///
-    /// A function declared in a body is read through its closure (see the
-    /// compiler's `calls_closure`). The closure is out of reach where code
-    /// runs without its definer's frames: in a function that was declared
-    /// above this one and has outlived the call that declared both, or in
-    /// a lambda that calls the function it was created in. The function
-    /// registered under the name stands in there, and reads the variables
-    /// of whatever is running.
+    /// A function or type declared in a body is a variable of the call that
+    /// declared it. Code that runs where that variable is out of reach (a
+    /// closure the call made before the declaration, which has left the
+    /// call since, or runs on another VM) finds it in the call's record of
+    /// its declarations, which the closure holds (`bytecode::Family`).
+    ///
+    /// A function the call hasn't declared has no value. Code that reaches
+    /// it runs the function registered under the name, in a closure that
+    /// reads the variables in reach as they are (`stand_in_closure`): the
+    /// call's own while it is live. On another VM than the call's, what the
+    /// call handed over to stand in comes first.
     pub(crate) fn load_variable(&mut self, name: &str) -> VmResult<Val> {
         let missing = match self.lookup_variable(name) {
             Ok(value) => return Ok(value),
@@ -6354,23 +6437,225 @@ impl VirtualMachine {
         if !crate::lang::compiler::local_names::is_local_name(name) {
             return Err(missing);
         }
-        // Every signature is registered under its arity, or under a key
-        // that starts with it.
+        use crate::lang::bytecode::FamilyMember;
+        let handed = match self.family_member(name) {
+            Some((FamilyMember::Declared(value), family)) => {
+                return Ok(Self::in_family(value, &family));
+            }
+            Some((FamilyMember::StandIn(value), family)) => Some(Self::in_family(value, &family)),
+            None => None,
+        };
         let qualified = format!("{}/{}", self.current_namespace, name);
+        if !self.is_registered_function(&qualified) {
+            return Err(missing);
+        }
+        // A function's own closure is in reach of its body wherever it runs.
+        let live = self.closure_scope_in_reach(&qualified).is_some() || self.written_in_live_call();
+        if let Some(handed) = handed.filter(|_| !live) {
+            return Ok(handed);
+        }
+        Ok(self
+            .stand_in_closure(&qualified)
+            .unwrap_or_else(|| crate::lang::runtime::function_ref::function_ref(qualified)))
+    }
+
+    /// Whether a function is registered under `qualified`. Every signature
+    /// is registered under its arity, or under a key that starts with it.
+    fn is_registered_function(&self, qualified: &str) -> bool {
         let prefix = format!("{qualified}/");
-        let registered = (0..=4).any(|arity| {
+        (0..=4).any(|arity| {
             self.function_mapping
                 .contains_key(&format!("{prefix}{arity}"))
         }) || self
             .function_mapping
             .keys()
-            .any(|key| key.starts_with(&prefix));
-        if registered {
-            return Ok(self
-                .stand_in_closure(&qualified)
-                .unwrap_or_else(|| crate::lang::runtime::function_ref::function_ref(qualified)));
+            .any(|key| key.starts_with(&prefix))
+    }
+
+    /// Whether the running code is inside the call of the top-level function
+    /// it was written in (or at the top of a namespace): the frames it was
+    /// written in are all live, down to that call's. A closure that has
+    /// left its call, or runs on another VM, is not.
+    fn written_in_live_call(&self) -> bool {
+        let mut idx = self.scope_stack.len();
+        while idx > 0 {
+            idx -= 1;
+            let scope = &self.scope_stack[idx];
+            if scope.is_boundary {
+                return true;
+            }
+            if let Some(link) = scope.link {
+                match self.live_link_target(link) {
+                    Some(target) if target < idx => idx = target + 1,
+                    _ => return false,
+                }
+            }
         }
-        Err(missing)
+        true
+    }
+
+    /// The nearest record of a call's declarations among the scopes below
+    /// `start`, found the way a name is: through frames and their links.
+    fn family_in_reach(&self, start: usize) -> Option<Arc<crate::lang::bytecode::Family>> {
+        let mut idx = start.min(self.scope_stack.len());
+        while idx > 0 {
+            idx -= 1;
+            let scope = &self.scope_stack[idx];
+            if let Some(family) = &scope.family {
+                return Some(Arc::clone(family));
+            }
+            if scope.is_boundary {
+                return None;
+            }
+            if let Some(link) = scope.link {
+                match self.live_link_target(link) {
+                    Some(target) if target < idx => idx = target + 1,
+                    _ => return None,
+                }
+            }
+        }
+        None
+    }
+
+    /// What the records in reach of the running code know of the
+    /// declaration `name`, and the record that knows it. What any of them
+    /// knows of the declaration itself comes before a stand-in for it.
+    fn family_member(
+        &self,
+        name: &str,
+    ) -> Option<(
+        crate::lang::bytecode::FamilyMember,
+        Arc<crate::lang::bytecode::Family>,
+    )> {
+        self.family_member_from(self.scope_stack.len(), name)
+    }
+
+    /// [`Self::family_member`] for code whose scopes are those below `start`.
+    fn family_member_from(
+        &self,
+        start: usize,
+        name: &str,
+    ) -> Option<(
+        crate::lang::bytecode::FamilyMember,
+        Arc<crate::lang::bytecode::Family>,
+    )> {
+        let mut stand_in = None;
+        let mut idx = start.min(self.scope_stack.len());
+        while idx > 0 {
+            idx -= 1;
+            let scope = &self.scope_stack[idx];
+            if let Some(family) = &scope.family {
+                match family.find(name) {
+                    Some(known @ (crate::lang::bytecode::FamilyMember::StandIn(_), _)) => {
+                        stand_in.get_or_insert(known);
+                    }
+                    Some(known) => return Some(known),
+                    None => {}
+                }
+            }
+            if scope.is_boundary {
+                break;
+            }
+            if let Some(link) = scope.link {
+                match self.live_link_target(link) {
+                    Some(target) if target < idx => idx = target + 1,
+                    _ => break,
+                }
+            }
+        }
+        stand_in
+    }
+
+    /// `value`, a member of `family`, as code reads it: a closure holds the
+    /// record it came from, so what it reaches next is found there too.
+    fn in_family(value: Val, family: &Arc<crate::lang::bytecode::Family>) -> Val {
+        if let Val::Box(boxed) = &value
+            && let Some(lambda) = boxed
+                .as_any()
+                .downcast_ref::<crate::lang::bytecode::LambdaInfo>()
+        {
+            let mut lambda = lambda.clone();
+            lambda.family = Some(Arc::clone(family));
+            return Val::Box(Box::new(lambda));
+        }
+        value
+    }
+
+    /// The record of the running call's declarations, made if the call has
+    /// none yet. Its parent is the nearest record in reach of the call: that
+    /// of the call its code was written in, which the running closure holds.
+    ///
+    /// A call gets one when it makes a closure before a declaration the
+    /// closure reaches (`join_family`).
+    fn call_family(&mut self) -> Option<Arc<crate::lang::bytecode::Family>> {
+        let frame = self.scope_stack.iter().rposition(|scope| scope.call)?;
+        if self.scope_stack[frame].owns_family {
+            return self.scope_stack[frame].family.clone();
+        }
+        let family = crate::lang::bytecode::Family::new(self.family_in_reach(frame + 1));
+        let scope = &mut self.scope_stack[frame];
+        scope.family = Some(Arc::clone(&family));
+        scope.owns_family = true;
+        Some(family)
+    }
+
+    /// Give `lambda`, a closure the running call has just made, the call's
+    /// record of its declarations, if its code reaches a function or type
+    /// the call hasn't declared yet. A closure that lacks nothing gets none.
+    pub(crate) fn join_family(&mut self, lambda: &mut crate::lang::bytecode::LambdaInfo) {
+        if Self::lacks_local_capture(lambda) {
+            lambda.family = self.call_family();
+        }
+    }
+
+    /// What the record `lambda` holds has for the declaration `name`, once
+    /// the call that made the lambda has declared it.
+    fn declared_for(lambda: &crate::lang::bytecode::LambdaInfo, name: &str) -> Option<Val> {
+        match lambda.family.as_ref()?.find(name)? {
+            (crate::lang::bytecode::FamilyMember::Declared(value), family) => {
+                Some(Self::in_family(value, &family))
+            }
+            _ => None,
+        }
+    }
+
+    /// The call whose record is `family` has declared `name` as `value`:
+    /// the record takes it for the closures that hold the record.
+    fn declare_in_family(family: &Arc<crate::lang::bytecode::Family>, name: &str, value: &Val) {
+        let member = match value {
+            Val::Box(boxed) => match boxed
+                .as_any()
+                .downcast_ref::<crate::lang::bytecode::LambdaInfo>()
+            {
+                Some(lambda) => {
+                    let mut lambda = lambda.clone();
+                    // Members reach each other through the record, not
+                    // through copies of each other, so the record holds no
+                    // member that holds the record. (A member that captured
+                    // a plain variable bound to a closure of this record
+                    // still does: one record per such call is never freed.
+                    // Finding those would take a walk of everything each
+                    // member captured.)
+                    lambda.closure_env.retain(|held, _| !family.holds(held));
+                    // Its own record is this one, or an empty one below it
+                    // (a parallel branch made it): reading it gives it this
+                    // one.
+                    if lambda.family.as_ref().is_some_and(|own| {
+                        Arc::ptr_eq(own, family)
+                            || (own.is_empty()
+                                && own
+                                    .parent()
+                                    .is_some_and(|parent| Arc::ptr_eq(parent, family)))
+                    }) {
+                        lambda.family = None;
+                    }
+                    Val::Box(Box::new(lambda))
+                }
+                None => value.clone(),
+            },
+            _ => value.clone(),
+        };
+        family.declare(name, member);
     }
 
     /// The closure constant of the function `qualified` declared in a body,
@@ -6419,13 +6704,14 @@ impl VirtualMachine {
         None
     }
 
-    /// Immediate `(ns, owner)` of a local declaration `::ns/name@owner` (or
-    /// `::ns/name@inner@outer#2` -> `("::ns", "inner@outer#2")`).
+    /// Immediate `(ns, owner)` of a local declaration `::ns/name@owner`:
+    /// `("::ns", "inner@outer")` for `::ns/name@inner@outer`. What follows
+    /// the first `@` is the owner's own name, so `::ns/b#2@f` is declared in
+    /// `f`, as `::ns/a@f` is.
     fn local_immediate_owner(qualified: &str) -> Option<(&str, &str)> {
         let (ns, local) = qualified.rsplit_once('/')?;
         let (_, owner) = local.split_once('@')?;
-        let owner = owner.split('.').next().unwrap_or(owner);
-        Some((ns, owner))
+        Some((ns, owner.split('.').next().unwrap_or(owner)))
     }
 
     /// Any closure scope in reach whose function was declared in the same
@@ -6467,20 +6753,38 @@ impl VirtualMachine {
     }
 
     /// Whether `qualified` (`::ns/b@owner`) is stored directly by `owner`'s
-    /// `FunctionInfo` (rather than inside an inner lambda).
+    /// `FunctionInfo` (rather than inside an inner lambda). Worked out once
+    /// per name for the functions the program has.
     fn owner_function_stores_local(&self, qualified: &str) -> bool {
-        let Some((ns, local)) = qualified.rsplit_once('/') else {
+        let functions = self.program.functions.len();
+        let mut known = self.stored_locals.borrow_mut();
+        if known.0 != functions {
+            *known = (functions, AHashMap::new());
+        }
+        if let Some(&stored) = known.1.get(qualified) {
+            return stored;
+        }
+        let stored = self.scan_owner_function_for_local(qualified);
+        known.1.insert(qualified.to_string(), stored);
+        stored
+    }
+
+    fn scan_owner_function_for_local(&self, qualified: &str) -> bool {
+        let Some((ns, owner)) = Self::local_immediate_owner(qualified) else {
             return false;
         };
-        let Some((_, owner_raw)) = local.split_once('@') else {
-            return false;
+        let local = &qualified[ns.len() + 1..];
+        let is_owner = |f: &crate::lang::bytecode::FunctionInfo| {
+            (f.namespace == ns && f.name == owner)
+                || f.name
+                    .strip_prefix(ns)
+                    .and_then(|rest| rest.strip_prefix('/'))
+                    == Some(owner)
         };
-        let owner = owner_raw.split(['#', '.']).next().unwrap_or(owner_raw);
-        let owner_qualified = format!("{ns}/{owner}");
         self.program
             .functions
             .iter()
-            .filter(|f| f.name == owner_qualified || (f.namespace == ns && f.name == owner))
+            .filter(|f| is_owner(f))
             .any(|f| {
                 f.instructions.iter().any(|inst| match inst {
                     Instruction::StoreVar { var_name, .. } => self
@@ -6522,11 +6826,79 @@ impl VirtualMachine {
     }
 
     /// A closure over the function `qualified` declared in a body, made
-    /// where its own is out of reach (see `load_variable`). Inside a call
-    /// of the function (or a sibling closure of the same owner) it holds
-    /// what that closure holds. Elsewhere it captures by name from the
-    /// running code.
+    /// where the function has no value in reach (see `load_variable`).
+    /// Inside a call of the function it holds what that call's closure
+    /// holds. Inside a call of a function declared beside it, it reads the
+    /// body's variables as they are (see `closure_from_scope`). Elsewhere
+    /// it captures by name from the running code. It holds the record of
+    /// declarations in reach, as the closure of the declaration would.
     fn stand_in_closure(&self, qualified: &str) -> Option<Val> {
+        if let Some(own) = self.closure_scope_in_reach(qualified) {
+            return self.closure_from_scope(qualified, own);
+        }
+        if let Some(sibling) = self.owner_closure_scope_in_reach(qualified) {
+            return self.closure_from_scope(qualified, sibling);
+        }
+        let mut closure = self.local_closure(qualified)?;
+        let captures = closure.code();
+        let start = self.stand_in_lookup_start(qualified);
+        for name in &captures.capture_vars {
+            if let Some(value) = self.lookup_from(start, name) {
+                closure.closure_env.insert(name.clone(), value);
+            }
+        }
+        closure.defining_frame = start.checked_sub(1).map(|innermost| {
+            let boundary = self.scope_stack[..start]
+                .iter()
+                .enumerate()
+                .rev()
+                .find(|(_, scope)| scope.is_boundary)
+                .map(|(index, scope)| (index, scope.frame_id));
+            crate::lang::bytecode::FrameLink {
+                scope: (innermost, self.scope_stack[innermost].frame_id),
+                boundary,
+            }
+        });
+        closure.family = self.family_in_reach(self.scope_stack.len());
+        Some(Val::Box(Box::new(closure)))
+    }
+
+    /// What stands in for the function `name` on another VM, for `waiting`,
+    /// a closure of a live call that reaches the function before the call
+    /// has declared it: a closure over the function that reads the call's
+    /// variables as they are now, which is what a call of `waiting` here
+    /// would run (see `closure_from_scope`), and takes the rest from what
+    /// `waiting` holds.
+    fn stand_in_over_definer(
+        &self,
+        waiting: &crate::lang::bytecode::LambdaInfo,
+        name: &str,
+    ) -> Option<Val> {
+        let link = waiting.defining_frame?;
+        let definer = self.live_link_target(link)?;
+        let qualified = format!("{}/{}", waiting.defining_namespace, name);
+        let Some(mut closure) = self.local_closure(&qualified) else {
+            // A function that captures nothing is the same wherever it runs.
+            return self
+                .is_registered_function(&qualified)
+                .then(|| crate::lang::runtime::function_ref::function_ref(qualified));
+        };
+        for capture in &closure.code().capture_vars {
+            if let Some(value) = self
+                .lookup_in_definer_call(definer, capture)
+                .or_else(|| waiting.closure_env.get(capture).cloned())
+            {
+                closure.closure_env.insert(capture.clone(), value);
+            }
+        }
+        closure.defining_frame = Some(link);
+        closure.family = waiting.family.clone();
+        Some(Val::Box(Box::new(closure)))
+    }
+
+    /// The closure constant of the function `qualified` declared in a body,
+    /// with nothing captured yet.
+    fn local_closure(&self, qualified: &str) -> Option<crate::lang::bytecode::LambdaInfo> {
         let constant = self.local_closure_constant(qualified)?;
         let crate::lang::bytecode::Constant::Val(Val::Box(boxed)) =
             self.program.constants.get(constant)?
@@ -6538,46 +6910,41 @@ impl VirtualMachine {
             .downcast_ref::<crate::lang::bytecode::LambdaInfo>()?
             .clone();
         closure.closure_env.clear();
+        Some(closure)
+    }
+
+    /// A closure over `qualified` made from the closure scope at `index`.
+    ///
+    /// When the scope is the function's own, the closure holds what the
+    /// scope holds of its captures, and reads the rest where the scope's
+    /// closure was made while that call is live. When it is the scope of a
+    /// function declared beside it, the function's own declaration hasn't
+    /// run: the closure reads the body's variables as they are now, which
+    /// is what the declaration will capture, and takes from the sibling's
+    /// captures only what the body no longer has (it has returned). Either
+    /// way it holds the record of declarations the scope's closure holds.
+    fn closure_from_scope(&self, qualified: &str, index: usize) -> Option<Val> {
+        let mut closure = self.local_closure(qualified)?;
         let captures = closure.code();
-        match self
-            .closure_scope_in_reach(qualified)
-            .or_else(|| self.owner_closure_scope_in_reach(qualified))
-        {
-            Some(index) => {
-                let scope_link = self.scope_stack[index].link;
-                let live_definer = scope_link.and_then(|link| self.live_link_target(link));
-                for name in &captures.capture_vars {
-                    if let Some(value) = self.scope_stack[index].variables.get(name) {
-                        closure.closure_env.insert(name.clone(), value.clone());
-                    } else if let Some(value) =
-                        live_definer.and_then(|target| self.lookup_in_definer_call(target, name))
-                    {
-                        closure.closure_env.insert(name.clone(), value);
-                    }
-                }
-                closure.defining_frame = scope_link;
-            }
-            None => {
-                let start = self.stand_in_lookup_start(qualified);
-                for name in &captures.capture_vars {
-                    if let Some(value) = self.lookup_from(start, name) {
-                        closure.closure_env.insert(name.clone(), value);
-                    }
-                }
-                closure.defining_frame = start.checked_sub(1).map(|innermost| {
-                    let boundary = self.scope_stack[..start]
-                        .iter()
-                        .enumerate()
-                        .rev()
-                        .find(|(_, scope)| scope.is_boundary)
-                        .map(|(index, scope)| (index, scope.frame_id));
-                    crate::lang::bytecode::FrameLink {
-                        scope: (innermost, self.scope_stack[innermost].frame_id),
-                        boundary,
-                    }
-                });
+        let scope = &self.scope_stack[index];
+        let scope_link = scope.link;
+        let live_definer = scope_link.and_then(|link| self.live_link_target(link));
+        let own = scope.closure_of.as_deref() == Some(qualified);
+        for name in &captures.capture_vars {
+            let held = || scope.variables.get(name).cloned();
+            let current =
+                || live_definer.and_then(|target| self.lookup_in_definer_call(target, name));
+            let value = if own {
+                held().or_else(current)
+            } else {
+                current().or_else(held)
+            };
+            if let Some(value) = value {
+                closure.closure_env.insert(name.clone(), value);
             }
         }
+        closure.defining_frame = scope_link;
+        closure.family = scope.family.clone().or_else(|| self.family_in_reach(index));
         Some(Val::Box(Box::new(closure)))
     }
 
@@ -6593,6 +6960,7 @@ impl VirtualMachine {
     /// while they are live, rather than in its caller's.
     fn lookup_from(&self, start: usize, name: &str) -> Option<Val> {
         let mut idx = start.min(self.scope_stack.len());
+        let mut left_function = false;
         while idx > 0 {
             idx -= 1;
             let scope = &self.scope_stack[idx];
@@ -6609,6 +6977,55 @@ impl VirtualMachine {
             if let Some(link) = scope.link {
                 match self.live_link_target(link) {
                     // Continue at the target: the loop steps down to it.
+                    Some(target) if target < idx => idx = target + 1,
+                    _ => return None,
+                }
+            } else if !left_function && let Some(function) = scope.function {
+                left_function = true;
+                if let Some(value) = self.declared_capture(idx, function, name) {
+                    return Some(value);
+                }
+            }
+        }
+        None
+    }
+
+    /// What `function`, declared in a body, captured of `name` at its
+    /// declaration, for a call of it by name whose frame is at `frame`.
+    ///
+    /// Such a call runs without the scope of the function's closure when
+    /// the function reads no variable of the body (the compiler's
+    /// `calls_closure`). A name the body binds after the declaration is not
+    /// one the function reads: it means what it meant at the declaration,
+    /// which the closure the declaration bound holds, as a call through
+    /// that closure and a lambda in its place read it. A name with no
+    /// meaning then is read by name where the call runs.
+    fn declared_capture(&self, frame: usize, function: FunctionId, name: &str) -> Option<Val> {
+        let qualified = self.program.functions.get(function as usize)?.name.as_str();
+        let own = qualified.rsplit_once('/').map_or(qualified, |(_, own)| own);
+        if own == name {
+            return None;
+        }
+        let mut idx = frame;
+        while idx > 0 {
+            idx -= 1;
+            let scope = &self.scope_stack[idx];
+            if let Some(declared) = scope.variables.get(own) {
+                let Val::Box(boxed) = declared else {
+                    return None;
+                };
+                return boxed
+                    .as_any()
+                    .downcast_ref::<crate::lang::bytecode::LambdaInfo>()?
+                    .closure_env
+                    .get(name)
+                    .cloned();
+            }
+            if scope.is_boundary {
+                return None;
+            }
+            if let Some(link) = scope.link {
+                match self.live_link_target(link) {
                     Some(target) if target < idx => idx = target + 1,
                     _ => return None,
                 }
@@ -6752,9 +7169,18 @@ impl VirtualMachine {
         })
     }
 
-    /// `value` with every capture it couldn't resolve at creation filled from
-    /// the current call's frames, if it is a lambda. For running it on a
-    /// fresh VM (a parallel branch, `pmap`), which has none of these frames.
+    /// `value` readied for a VM that has none of this one's frames (a
+    /// parallel branch, `pmap`), if it is a lambda: every capture it
+    /// couldn't resolve at creation is filled from the frames of the call
+    /// that made it (a lambda whose maker has returned reads the running
+    /// call's), and the closures it holds take what they left to their
+    /// definer's frames.
+    ///
+    /// A function those closures reach that the call hasn't declared yet has
+    /// no value to take. Here a call of such a closure runs a stand-in that
+    /// reads the call's variables (`stand_in_closure`); the other VM has no
+    /// such variables, so the call's record of declarations gets the
+    /// stand-in for it, until the declaration runs.
     pub(crate) fn with_captures_resolved(&self, value: &Val) -> Val {
         let Val::Box(boxed) = value else {
             return value.clone();
@@ -6766,125 +7192,252 @@ impl VirtualMachine {
             return value.clone();
         };
         let mut lambda = lambda.clone();
+        let definer = lambda
+            .defining_frame
+            .and_then(|link| self.live_link_target(link));
         for name in &lambda.code().capture_vars {
             if lambda.closure_env.contains_key(name) {
                 continue;
             }
-            if let Some(found) = self.lookup_in_current_call(name) {
+            let found = match definer {
+                Some(target) => self.lookup_in_definer_call(target, name),
+                None => self.lookup_in_current_call(name),
+            };
+            if let Some(found) = found {
                 lambda.closure_env.insert(name.clone(), found);
             }
         }
+        let mut looked_at = Self::HANDED_VALUES;
+        if let Some(held) = self.held_closures_resolved(&lambda, 0, &mut looked_at) {
+            lambda = held;
+        }
+        let mut looked_at = Self::HANDED_VALUES;
+        self.stand_in_for_undeclared(&lambda, &mut Vec::new(), 0, &mut looked_at);
         Val::Box(Box::new(lambda))
     }
 
-    /// Whether `val` holds any `LambdaInfo` (directly or inside a `Vec`/`Map`)
-    /// with unresolved hoisted local-declaration captures (`@owner`).
-    fn has_incomplete_closure(val: &Val, depth: usize) -> bool {
-        if depth > 16 {
-            return false;
-        }
-        match val {
-            Val::Box(boxed) => boxed
-                .as_any()
-                .downcast_ref::<crate::lang::bytecode::LambdaInfo>()
-                .is_some_and(|l| {
-                    l.closure_env.len() < l.capture_vars.len()
-                        && l.capture_vars.iter().any(|name| {
-                            crate::lang::compiler::local_names::is_local_name(name)
-                                && !l.closure_env.contains_key(name)
-                        })
-                }),
-            Val::Vec(items) => items
-                .iter()
-                .any(|item| Self::has_incomplete_closure(item, depth + 1)),
-            Val::Map(entries) => entries
-                .values()
-                .any(|item| Self::has_incomplete_closure(item, depth + 1)),
-            _ => false,
-        }
-    }
+    /// How many of the values held in the Vecs and Maps of code being handed
+    /// to another VM are looked at for closures (`with_captures_resolved`):
+    /// a hand-over costs no more than this however much the code holds. A
+    /// closure held past that many values is handed over as it is.
+    const HANDED_VALUES: usize = 4096;
 
-    /// Fill any unresolved hoisted local-declaration captures (`@owner`
-    /// functions and constructors) in closures inside `val` from the returning
-    /// frame's scopes (`scope_stack[frame_scope_depth..]`) right before that
-    /// frame is popped. Plain value variables bound after a closure stay out
-    /// (see `unresolved_capture_comes_from_the_definer_only`).
-    fn resolve_late_captures_in_val(&self, val: &mut Val, frame_scope_depth: usize) {
-        self.resolve_late_captures_inner(val, frame_scope_depth, 0);
-    }
-
-    fn resolve_late_captures_inner(&self, val: &mut Val, frame_scope_depth: usize, depth: usize) {
-        if depth > 16 || frame_scope_depth >= self.scope_stack.len() {
+    /// Call `f` with each closure `held` is or, in Vecs and Maps at any
+    /// depth, holds, until `looked_at` values have been looked at.
+    fn for_each_held_closure<'a>(
+        held: &'a Val,
+        looked_at: &mut usize,
+        f: &mut dyn FnMut(&'a crate::lang::bytecode::LambdaInfo),
+    ) {
+        if *looked_at == 0 {
             return;
         }
-        match val {
+        *looked_at -= 1;
+        match held {
             Val::Box(boxed) => {
-                let Some(lambda) = boxed
+                if let Some(closure) = boxed
                     .as_any()
                     .downcast_ref::<crate::lang::bytecode::LambdaInfo>()
-                else {
-                    return;
-                };
-                if lambda.closure_env.len() >= lambda.capture_vars.len() {
-                    return;
-                }
-                let mut updated = lambda.clone();
-                let mut changed = false;
-                for name in &updated.code().capture_vars {
-                    if !crate::lang::compiler::local_names::is_local_name(name)
-                        || updated.closure_env.contains_key(name)
-                    {
-                        continue;
-                    }
-                    let found = self.scope_stack[frame_scope_depth..]
-                        .iter()
-                        .rev()
-                        .find_map(|scope| scope.variables.get(name).cloned());
-                    if let Some(mut resolved) = found {
-                        self.resolve_late_captures_inner(
-                            &mut resolved,
-                            frame_scope_depth,
-                            depth + 1,
-                        );
-                        updated.closure_env.insert(name.clone(), resolved);
-                        changed = true;
-                    }
-                }
-                if changed {
-                    *val = Val::Box(Box::new(updated));
+                {
+                    f(closure);
                 }
             }
             Val::Vec(items) => {
-                if !items
-                    .iter()
-                    .any(|item| Self::has_incomplete_closure(item, depth + 1))
-                {
-                    return;
+                for item in items.iter() {
+                    if *looked_at == 0 {
+                        break;
+                    }
+                    Self::for_each_held_closure(item, looked_at, f);
                 }
-                let mut new_items: Vec<Val> = items.iter().cloned().collect();
-                for item in &mut new_items {
-                    self.resolve_late_captures_inner(item, frame_scope_depth, depth + 1);
-                }
-                *val = Val::vec(new_items);
             }
             Val::Map(entries) => {
-                if !entries
-                    .values()
-                    .any(|item| Self::has_incomplete_closure(item, depth + 1))
-                {
-                    return;
+                for item in entries.values() {
+                    if *looked_at == 0 {
+                        break;
+                    }
+                    Self::for_each_held_closure(item, looked_at, f);
                 }
-                let mut new_map: ValIndexMap = entries
-                    .iter()
-                    .map(|(k, v)| (k.clone(), v.clone()))
-                    .collect();
-                for item in new_map.values_mut() {
-                    self.resolve_late_captures_inner(item, frame_scope_depth, depth + 1);
-                }
-                *val = Val::map(new_map);
             }
             _ => {}
         }
+    }
+
+    /// Put a stand-in, in the record `lambda` or a closure it captured
+    /// holds, for each function its code reaches that the call which made
+    /// it, still live, hasn't declared (see `with_captures_resolved`).
+    /// `seen` are the functions already stood in for; `looked_at` bounds
+    /// the values looked at (`HANDED_VALUES`).
+    fn stand_in_for_undeclared(
+        &self,
+        lambda: &crate::lang::bytecode::LambdaInfo,
+        seen: &mut Vec<String>,
+        depth: usize,
+        looked_at: &mut usize,
+    ) {
+        if depth > 16 {
+            return;
+        }
+        if let Some(family) = &lambda.family
+            && lambda
+                .defining_frame
+                .is_some_and(|link| self.live_link_target(link).is_some())
+        {
+            use crate::lang::bytecode::FamilyMember;
+            let own = Self::own_local_name(lambda);
+            for name in &lambda.code().capture_vars {
+                if !crate::lang::compiler::local_names::is_local_name(name)
+                    || Some(name.as_str()) == own
+                    || lambda.closure_env.contains_key(name)
+                    || seen.contains(name)
+                    || matches!(family.find(name), Some((FamilyMember::Declared(_), _)))
+                {
+                    continue;
+                }
+                let Some(stand_in) = self.stand_in_over_definer(lambda, name) else {
+                    continue;
+                };
+                seen.push(name.clone());
+                if let Val::Box(boxed) = &stand_in
+                    && let Some(closure) = boxed
+                        .as_any()
+                        .downcast_ref::<crate::lang::bytecode::LambdaInfo>()
+                {
+                    self.stand_in_for_undeclared(closure, seen, depth + 1, looked_at);
+                }
+                family.stand_in(name, stand_in);
+            }
+        }
+        for held in lambda.closure_env.values() {
+            let mut closures = Vec::new();
+            Self::for_each_held_closure(held, looked_at, &mut |closure| closures.push(closure));
+            for closure in closures {
+                self.stand_in_for_undeclared(closure, seen, depth + 1, looked_at);
+            }
+        }
+    }
+
+    /// `lambda` with the closures it holds given the variables they read
+    /// from their definer's frames when called: those bound after the
+    /// closure was made, which a call on another VM can't reach. `None`
+    /// when no closure it holds, at any depth, reads one. A closure is held
+    /// as a capture, or in a Vec or Map that is one; `looked_at` bounds the
+    /// values looked at (`HANDED_VALUES`). A function or type declared
+    /// after a closure comes from the record the closure holds
+    /// (`bytecode::Family`).
+    fn held_closures_resolved(
+        &self,
+        lambda: &crate::lang::bytecode::LambdaInfo,
+        depth: usize,
+        looked_at: &mut usize,
+    ) -> Option<crate::lang::bytecode::LambdaInfo> {
+        if depth > 16 {
+            return None;
+        }
+        let mut changed: Vec<(String, Val)> = Vec::new();
+        for (held_name, held) in &lambda.closure_env {
+            if let Some(resolved) = self.held_value_resolved(held, depth, looked_at) {
+                changed.push((held_name.clone(), resolved));
+            }
+        }
+        if changed.is_empty() {
+            return None;
+        }
+        let mut lambda = lambda.clone();
+        lambda.closure_env.extend(changed);
+        Some(lambda)
+    }
+
+    /// `held`, a value that code being handed to another VM holds, with
+    /// the closures in it resolved (`held_closures_resolved`); `None` when
+    /// none of them changes.
+    fn held_value_resolved(&self, held: &Val, depth: usize, looked_at: &mut usize) -> Option<Val> {
+        if *looked_at == 0 {
+            return None;
+        }
+        *looked_at -= 1;
+        match held {
+            Val::Box(boxed) => {
+                let closure = boxed
+                    .as_any()
+                    .downcast_ref::<crate::lang::bytecode::LambdaInfo>()?;
+                let definer = closure
+                    .defining_frame
+                    .and_then(|link| self.live_link_target(link));
+                let mut read: Vec<(String, Val)> = Vec::new();
+                if let Some(target) = definer {
+                    for name in &closure.code().capture_vars {
+                        if !closure.closure_env.contains_key(name)
+                            && !crate::lang::compiler::local_names::is_local_name(name)
+                            && let Some(value) = self.lookup_in_definer_call(target, name)
+                        {
+                            read.push((name.clone(), value));
+                        }
+                    }
+                }
+                let mut resolved = (!read.is_empty()).then(|| {
+                    let mut closure = closure.clone();
+                    closure.closure_env.extend(read);
+                    closure
+                });
+                if let Some(inner) = self.held_closures_resolved(
+                    resolved.as_ref().unwrap_or(closure),
+                    depth + 1,
+                    looked_at,
+                ) {
+                    resolved = Some(inner);
+                }
+                resolved.map(|resolved| Val::Box(Box::new(resolved)))
+            }
+            Val::Vec(items) => {
+                let mut changed = None;
+                for (index, item) in items.iter().enumerate() {
+                    if *looked_at == 0 {
+                        break;
+                    }
+                    if let Some(resolved) = self.held_value_resolved(item, depth, looked_at) {
+                        Arc::make_mut(changed.get_or_insert_with(|| Arc::clone(items)))[index] =
+                            resolved;
+                    }
+                }
+                changed.map(Val::Vec)
+            }
+            Val::Map(entries) => {
+                let mut changed = None;
+                for (key, item) in entries.iter() {
+                    if *looked_at == 0 {
+                        break;
+                    }
+                    if let Some(resolved) = self.held_value_resolved(item, depth, looked_at) {
+                        Arc::make_mut(changed.get_or_insert_with(|| Arc::clone(entries)))
+                            .insert(key.clone(), resolved);
+                    }
+                }
+                changed.map(Val::Map)
+            }
+            _ => None,
+        }
+    }
+
+    /// The name `lambda` has in its namespace, if it is the closure of a
+    /// function declared in a body (`b@f`).
+    fn own_local_name(lambda: &crate::lang::bytecode::LambdaInfo) -> Option<&str> {
+        let (_, own) = lambda.overloads.as_deref()?.rsplit_once('/')?;
+        Some(own)
+    }
+
+    /// Whether `lambda` was made without a function or type declared in a
+    /// body that its code reaches by name: one declared further down. Its
+    /// own name is not one: its calls find the closure they run in.
+    fn lacks_local_capture(lambda: &crate::lang::bytecode::LambdaInfo) -> bool {
+        if lambda.closure_env.len() >= lambda.capture_vars.len() {
+            return false;
+        }
+        let own = Self::own_local_name(lambda);
+        lambda.capture_vars.iter().any(|name| {
+            crate::lang::compiler::local_names::is_local_name(name)
+                && Some(name.as_str()) != own
+                && !lambda.closure_env.contains_key(name)
+        })
     }
 
     /// Get a variable from the VM's namespace registry (similar to lang1's get_var)
@@ -8397,7 +8950,7 @@ impl VirtualMachine {
         }
 
         // A function or type declared in a body by the name it is written
-        // with (`g`, not `g@f#2`).
+        // with (`g`, not `g#2@f`).
         Err(VmError::runtime(format!(
             "Variable '{}' not found (unified lookup)",
             crate::lang::compiler::local_names::written_name(var_name)
@@ -9725,11 +10278,12 @@ impl VirtualMachine {
     }
 
     fn build_overload_set(&mut self, function_id: FunctionId) -> Option<OverloadSet> {
-        // A function declared in a block at the top of a namespace keeps the
-        // qualified name it is written with, and shadows a top-level one of
+        // A function declared in a body, or in a block at the top of a
+        // namespace, is registered under a name of its own (`::ns/h@f`,
+        // `::ns/h@1`). A block function's signatures also have keys of the
+        // name it is written with, where it shadows a top-level function of
         // that name: it never shares a set with them, and they never
-        // dispatch to it. (One declared in a function body has a name of its
-        // own.)
+        // dispatch to it.
         let local = self.program.local_functions.contains(&function_id);
         let info = self.program.functions.get(function_id as usize)?;
         let variadic = info.is_variadic;
@@ -11420,6 +11974,7 @@ impl VirtualMachine {
         let mut scope = LexicalScope::new(ScopeType::Function, Some(self.scope_stack.len()));
         scope.link = lambda.defining_frame;
         scope.closure_of = Some(held_name);
+        scope.family = lambda.family.clone();
         let definer = lambda
             .defining_frame
             .and_then(|link| self.live_link_target(link));
@@ -11620,9 +12175,11 @@ impl VirtualMachine {
                     if lambda_info_owned.closure_env.contains_key(var_name) {
                         continue;
                     }
-                    let from_definer = lambda_info_owned
+                    let definer = lambda_info_owned
                         .defining_frame
-                        .and_then(|link| self.live_link_target(link))
+                        .map(|link| self.live_link_target(link));
+                    let from_definer = definer
+                        .flatten()
                         .and_then(|target| self.lookup_in_definer_call(target, var_name));
                     if let Some(var_value) = from_definer {
                         lambda_info_owned
@@ -11634,6 +12191,22 @@ impl VirtualMachine {
                             lambda_info_owned.closure_env.get(var_name)
                         );
                         continue;
+                    }
+                    // A function or type declared in a body after the lambda
+                    // was made: its maker's record of declarations has it.
+                    // Without one, the name is left to the read of it (see
+                    // `load_variable`); only a lambda still inside its
+                    // maker's call takes the stand-ins below.
+                    if crate::lang::compiler::local_names::is_local_name(var_name) {
+                        if let Some(declared) = Self::declared_for(&lambda_info_owned, var_name) {
+                            lambda_info_owned
+                                .closure_env
+                                .insert(var_name.clone(), declared);
+                            continue;
+                        }
+                        if definer == Some(None) {
+                            continue;
+                        }
                     }
                     // The lambda's namespace and core. The frames on the stack
                     // now are its caller's, which it doesn't see. (Code with no
@@ -11704,6 +12277,7 @@ impl VirtualMachine {
         // continue in the frames the lambda was created in.
         let mut lambda_scope = LexicalScope::new(ScopeType::Function, Some(self.scope_stack.len()));
         lambda_scope.link = lambda_info.defining_frame;
+        lambda_scope.family = lambda_info.family.clone();
 
         // Bind captured variables to closure environment FIRST
         // (so parameters can shadow them if names conflict)
@@ -11928,6 +12502,7 @@ impl VirtualMachine {
                                     }
                                 }
 
+                                self.join_family(&mut captured_lambda);
                                 Val::Box(Box::new(captured_lambda))
                             } else {
                                 constant_val
@@ -12052,7 +12627,6 @@ impl VirtualMachine {
             self.skip_until_branch_end = saved_skip_flag;
             self.skip_remaining_cond_flow = saved_skip_cond_flow;
         } else {
-            self.resolve_late_captures_in_val(&mut last_result, saved_scope_depth);
             self.scope_stack.truncate(saved_scope_depth);
         }
 
@@ -12171,20 +12745,18 @@ impl VirtualMachine {
             // The compiled call's frame, as an interpreted call has.
             let is_boundary = !self.program.local_functions.contains(&function_id);
             let mut frame = LexicalScope::call_frame(param_names, args, is_boundary);
+            frame.function = Some(function_id);
             if !is_boundary {
                 frame.link = self.closure_scope_link(function_id);
             }
             self.scope_stack.push(frame);
         }
 
-        let mut result = {
+        let result = {
             let _jit_guard =
                 crate::lang::runtime::jit::enter_jit_vm_ptr(self as *mut VirtualMachine);
             compiled.call(args)
         };
-        if let Ok(ref mut val) = result {
-            self.resolve_late_captures_in_val(val, saved_scope_depth);
-        }
         self.scope_stack.truncate(saved_scope_depth);
         self.current_namespace = saved_namespace;
         result
@@ -12236,20 +12808,18 @@ impl VirtualMachine {
                 })
                 .collect();
             let mut frame = LexicalScope::call_frame(param_names, &frame_args, is_boundary);
+            frame.function = Some(function_id);
             if !is_boundary {
                 frame.link = self.closure_scope_link(function_id);
             }
             self.scope_stack.push(frame);
         }
 
-        let mut result = {
+        let result = {
             let _jit_guard =
                 crate::lang::runtime::jit::enter_jit_vm_ptr(self as *mut VirtualMachine);
             compiled.call_owned(args)
         };
-        if let Ok(ref mut val) = result {
-            self.resolve_late_captures_in_val(val, saved_scope_depth);
-        }
         self.scope_stack.truncate(saved_scope_depth);
         self.current_namespace = saved_namespace;
         result
@@ -12427,6 +12997,7 @@ impl VirtualMachine {
             let mut frame = LexicalScope::call_frame(&lambda_info.parameters, &frame_args, false);
             drop(frame_args);
             frame.link = lambda_info.defining_frame;
+            frame.family = lambda_info.family.clone();
             for (name, value) in &lambda_info.closure_env {
                 frame
                     .variables
@@ -12437,14 +13008,11 @@ impl VirtualMachine {
             // Install JIT_VM_PTR only after all `&mut self` mutations finish
             // so the raw pointer stays valid under Stacked Borrows, and restore
             // via RAII guard even on resumed helper panic unwinds.
-            let mut result = {
+            let result = {
                 let _jit_guard =
                     crate::lang::runtime::jit::enter_jit_vm_ptr(self as *mut VirtualMachine);
                 crate::lang::runtime::jit::call_compiled_lambda_owned(compiled, effective_args)
             };
-            if let Ok(ref mut val) = result {
-                self.resolve_late_captures_in_val(val, saved_scope_depth);
-            }
             self.scope_stack.truncate(saved_scope_depth);
             self.current_namespace = saved_namespace;
             result
@@ -12937,6 +13505,7 @@ impl VirtualMachine {
             );
             let is_boundary = !self.program.local_functions.contains(&function_id);
             function_scope.is_boundary = is_boundary;
+            function_scope.function = Some(function_id);
             let closure_link = if is_boundary {
                 None
             } else {
@@ -13083,6 +13652,7 @@ impl VirtualMachine {
                             let mut frame = LexicalScope::new(ScopeType::Function, None);
                             frame.is_boundary = is_boundary;
                             frame.link = closure_link;
+                            frame.function = Some(function_id);
                             for (i, param_name) in function_param_names.iter().enumerate() {
                                 // The tail call's arguments are this
                                 // frame's alone: it binds them by moving.
@@ -13234,11 +13804,6 @@ impl VirtualMachine {
                 self.flow_contexts.truncate(saved_flow_context_depth);
             }
             self.flow_frame_base = saved_flow_frame_base;
-
-            let mut result = result;
-            if let Ok(ref mut val) = result {
-                self.resolve_late_captures_in_val(val, saved_scope_depth);
-            }
 
             // Restore scope stack to pre-function depth.
             // This pops the function scope AND any scopes leaked by flow constructs
@@ -13800,10 +14365,7 @@ impl VirtualMachine {
             // the parameters and locals it uses from here.
             let level_thunks: Vec<(String, Val)> = level_thunks
                 .into_iter()
-                .map(|(name, thunk)| {
-                    let thunk = self.with_captures_resolved(&thunk);
-                    (name, thunk)
-                })
+                .map(|(name, thunk)| (name, self.with_captures_resolved(&thunk)))
                 .collect();
 
             // A branch's VM counts as one flow deeper, and goes on counting
@@ -14161,6 +14723,14 @@ impl VirtualMachine {
             } else {
                 None
             };
+            // The call's record of its declarations takes it too, for the
+            // closures made before it.
+            if let Some(idx) = target_idx
+                && self.scope_stack[idx].owns_family
+                && let Some(family) = &self.scope_stack[idx].family
+            {
+                Self::declare_in_family(family, name, &value);
+            }
             let target_scope = match target_idx {
                 Some(idx) => self.scope_stack.get_mut(idx),
                 None => self.scope_stack.last_mut(),

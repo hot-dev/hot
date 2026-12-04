@@ -61,7 +61,10 @@ of the namespace is: its `where`, its fields and payloads, and a closed literal
 union. Its predicate can call a function declared above it in the same body.
 It can't read the body's variables, directly or through such a function: a
 predicate runs wherever a value of the type is made, which can be after the
-body has returned.
+body has returned. A name the body binds is that variable in the predicate,
+even when it is called: after `length length(xs)`, `where gt(length(%), 0)` is
+an error, so rename the variable or declare the type at the top of the
+namespace.
 
 ## Bindings
 

@@ -775,6 +775,11 @@ pub struct TypeChecker {
     /// The constructors those types declare, by qualified type name, for
     /// checking calls against them.
     custom_constructor_defs: AHashMap<String, Vec<FnDef>>,
+    /// The parameter count of each function declared in a body, or in a
+    /// block at the top of a namespace, with one signature that isn't
+    /// variadic, by the name the declaration has there (`sq@f`): the one
+    /// count a call of it can pass.
+    local_fixed_arities: AHashMap<String, usize>,
     /// Var imports of a type (`::c/Port` for `Port ::a/Port` in `::c`) →
     /// what the type they name resolves to. Kept apart from
     /// `qualified_types`, which holds only the types declared in each
@@ -957,6 +962,7 @@ impl TypeChecker {
             declared_names: AHashSet::new(),
             custom_constructors: AHashSet::new(),
             custom_constructor_defs: AHashMap::new(),
+            local_fixed_arities: AHashMap::new(),
             type_imports: AHashMap::new(),
             import_targets: AHashMap::new(),
             alias_bases: AHashMap::new(),
@@ -7397,6 +7403,7 @@ impl TypeChecker {
             for arg in &fn_call.args {
                 let _ = self.infer_argument_type(&arg.value);
             }
+            self.check_local_function_arity(fn_call, var_ref.var.sym.name());
             return match self.context.get_variable_type(var_ref.var.sym.name()) {
                 Some(TypeExpr::Function(_, return_type)) => (**return_type).clone(),
                 _ => TypeExpr::Any,
@@ -7605,6 +7612,46 @@ impl TypeChecker {
             return self.constructed_record(first_arg_type.clone(), &t);
         }
         t
+    }
+
+    /// `arity-mismatch` for a call of a function declared in a body, or in
+    /// a block at the top of a namespace, that passes a count its one
+    /// signature doesn't take, as a call of a top-level function gets. A
+    /// piped, spread or named argument leaves the count to the call's own
+    /// rules, and so does a call in the function's own body, where its name
+    /// isn't bound to it yet.
+    fn check_local_function_arity(&mut self, fn_call: &FnCall, name: &str) {
+        let Some(&expected) = self.local_fixed_arities.get(name) else {
+            return;
+        };
+        let bound = matches!(
+            self.context.get_variable_type(name),
+            Some(TypeExpr::Function(params, _)) if params.len() == expected
+        );
+        let actual = fn_call.args.len();
+        if !bound
+            || actual == expected
+            || self.in_pipe_flow
+            || fn_call
+                .args
+                .iter()
+                .any(|arg| arg.spread || arg.name.is_some())
+        {
+            return;
+        }
+        let func_name = local_names::written_name(name).to_string();
+        self.errors.errors.push(CompilerError::ArityMismatch {
+            message: format!(
+                "Function '{func_name}' expects {expected} arguments, but {actual} were provided"
+            ),
+            func_name,
+            expected,
+            actual,
+            location: fn_call
+                .src
+                .as_ref()
+                .map(|s| self.source_to_error_location(s)),
+        });
     }
 
     /// The enum and variant a call like `Shape.Circle(...)` constructs.
@@ -7848,17 +7895,18 @@ impl TypeChecker {
             return;
         }
         // A Map goes to a record's default constructor, unless a
-        // constructor of its own takes a Map.
+        // constructor of its own takes a Map, by the rule the compiler
+        // sends it by (`named_args::map_parameter`).
         let is_map = matches!(actual, TypeExpr::Record { .. } | TypeExpr::Map(_, _));
-        let custom_takes_map = custom_fitting.iter().any(|sig| {
-            Self::parameter_at(sig, 0).is_some_and(|param| {
-                !matches!(param, TypeExpr::Any)
-                    && self.types_are_compatible(
-                        param,
-                        &TypeExpr::Map(Box::new(TypeExpr::Any), Box::new(TypeExpr::Any)),
-                    )
-            })
-        });
+        let custom_takes_map = !own_constructor
+            && self
+                .custom_constructor_defs
+                .get(type_name)
+                .is_some_and(|constructors| {
+                    constructors
+                        .iter()
+                        .any(|constructor| super::named_args::map_parameter(constructor).is_some())
+                });
         // So does a type declared only by its constructors, whose default
         // constructor takes a Map.
         if is_map && !custom_takes_map && (is_struct || !built_in_base) {
@@ -10243,6 +10291,23 @@ impl TypeChecker {
     /// A type declaration's name is the type and shadows nothing; any other
     /// binding is a local variable.
     fn bind_local(&mut self, name: String, value: &Value, bound: TypeExpr) {
+        // A function declared in a block at the top of a namespace keeps
+        // its written name, which a later block may bind to anything.
+        match value {
+            Value::Fn(fn_defs) => match fn_defs.as_slice() {
+                [fn_def] if !fn_def.args.variadic => {
+                    self.local_fixed_arities
+                        .insert(name.clone(), fn_def.args.args.len());
+                }
+                _ => {
+                    self.local_fixed_arities.remove(&name);
+                }
+            },
+            _ if !self.local_fixed_arities.is_empty() => {
+                self.local_fixed_arities.remove(&name);
+            }
+            _ => {}
+        }
         if matches!(value, Value::TypeDef(_)) {
             self.context.add_type_name(name, bound);
         } else {

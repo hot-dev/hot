@@ -7028,6 +7028,50 @@ y2 takes-int(two)
             "{errors:?}"
         );
     }
+
+    /// What a block at the top of a namespace binds is a name of the
+    /// namespace. Code that runs later reads it wherever the block binds
+    /// it: a function of the block calling itself or one declared further
+    /// down, a function declared above the block, a lambda, a `where`
+    /// predicate. The block's own statements read it once it is bound.
+    #[test]
+    fn block_names_resolve_in_code_that_runs_later() {
+        let source = "::test ns
+before fn (x: Int): Int { if(late(x), k, 0) }
+r {
+  fact fn (x: Int): Int { if(lte(x, 1), 1, mul(x, fact(sub(x, 1)))) }
+  ev fn (x: Int): Bool { if(eq(x, 0), true, od(sub(x, 1))) }
+  od fn (x: Int): Bool { if(eq(x, 0), false, ev(sub(x, 1))) }
+  lam (x) { add(x, k) }
+  Small type Int where lt(%, k)
+  Checked type Int where late(%)
+  k 5
+  late fn (x: Int): Bool { gt(x, 0) }
+  [fact(3), ev(2), lam(1), before(1)]
+}
+";
+        let (errors, warnings) = check(source);
+        assert!(errors.is_empty(), "{errors:?}");
+        assert!(
+            !codes(&warnings)
+                .iter()
+                .any(|code| code.starts_with("unresolved")),
+            "{warnings:?}"
+        );
+        for (early, name) in [
+            ("r {\n  a k\n  k 5\n  a\n}", "k"),
+            (
+                "r {\n  a late(1)\n  late fn (x: Int): Int { x }\n  a\n}",
+                "late",
+            ),
+            ("a k\nr {\n  k 5\n  k\n}", "k"),
+        ] {
+            let (errors, _) = check(&format!("::test ns\n{early}\n"));
+            assert_eq!(codes(&errors), vec!["unresolved-variable"], "{early}");
+            let text = format!("{:?}", errors[0]);
+            assert!(text.contains(&format!("'{name}'")), "{text}");
+        }
+    }
 }
 
 /// Functions and types declared in a function body are that body's alone
@@ -7400,33 +7444,799 @@ f fn (x: Int): Any {
         );
     }
 
+    /// The errors of `source` as text, after asserting each is an
+    /// `invalid-constraint`.
+    fn invalid_constraints(source: &str) -> Vec<String> {
+        let (errors, _) = check(source);
+        assert!(
+            errors.iter().all(|e| e.code() == "invalid-constraint"),
+            "{source}\n{errors:?}"
+        );
+        errors.iter().map(|e| format!("{e:?}")).collect()
+    }
+
+    /// `rejected` has one `invalid-constraint` for each of `reads`, in
+    /// order and holding its text, and no other error. `twin`, the same
+    /// program without the read, has no error at all.
+    fn assert_body_reads(rejected: &str, reads: &[&str], twin: &str) {
+        let found = invalid_constraints(rejected);
+        assert_eq!(found.len(), reads.len(), "{rejected}\n{found:#?}");
+        for (message, read) in found.iter().zip(reads) {
+            assert!(message.contains(read), "{rejected}\nwant {read}\n{message}");
+        }
+        assert_ne!(rejected, twin);
+        let (errors, _) = check(twin);
+        assert!(errors.is_empty(), "{twin}\n{errors:?}");
+    }
+
     #[test]
     fn pr409_r5_where_predicates_reject_direct_and_nested_body_reads() {
-        let cases = [
-            // Direct read inside cond (previously 0 compile errors, crashed at runtime)
-            "::test ns\nf fn (limit: Int): Any {\n  Pos type Int where (x) { cond { lt(x, limit) => { true } => { false } } }\n  Pos(5)\n}\n",
-            // Direct read shadowing top-level binding (previously 0 errors, silently read 100)
-            "::test ns\nlimit 100\nf fn (limit: Int): Any {\n  Pos type Int where lt(%, limit)\n  Pos(50)\n}\n",
-            // Direct read shadowing core function (previously 0 errors, failed at runtime)
-            "::test ns\nf fn (max: Int): Any {\n  Pos type Int where lt(%, max)\n  Pos(5)\n}\n",
-            // Nested local function inside g inside f
-            "::test ns\nf fn (): Any {\n  g fn (k: Int): Any {\n    under fn (x: Int): Bool { lt(x, k) }\n    S type Int where under(%)\n    S(5)\n  }\n  g(3)\n}\n",
-            // Top-level lambda owner
-            "::test ns\ng (k: Int) {\n  under fn (x: Int): Bool { lt(x, k) }\n  S type Int where under(%)\n  S(5)\n}\n",
-            // Match arm binding in f
-            "::test ns\nf fn (m: Result): Any {\n  match m {\n    Result.Ok(k) => {\n      under fn (x: Int): Bool { lt(x, k) }\n      S type Int where under(%)\n      S(5)\n    }\n    Result.Err(e) => { 0 }\n  }\n}\n",
-            // Inner lambda param (k) { k } inside under must NOT hide outer read of k
-            "::test ns\nf fn (k: Int): Any {\n  under fn (x: Int): Bool {\n    id (k) { k }\n    lt(x, k)\n  }\n  x: Int where under(%) 9\n  x\n}\n",
-            // Custom constructor precondition reaching enclosing variable
-            "::test ns\nf fn (k: Int): Any {\n  under fn (x: Int): Bool { lt(x, k) }\n  Pt type { x: Int }\n  Pt type fn (x: Int): Pt where under(%.x) { Pt({x: x}) }\n  Pt(5)\n}\n",
+        // (the program, what each error says, the text to replace for the
+        // twin, its replacement)
+        let cases: [(&str, &[&str], &str, &str); 11] = [
+            // A read inside a `cond` of the predicate's own lambda.
+            (
+                "::test ns\nf fn (limit: Int): Any {\n  Pos type Int where (x) { cond { lt(x, limit) => { true } => { false } } }\n  Pos(5)\n}\n",
+                &["reads `limit` of the body it is written in"],
+                "lt(x, limit)",
+                "lt(x, 10)",
+            ),
+            // A parameter that hides a namespace value. Renamed, the
+            // predicate reads the namespace's `limit`.
+            (
+                "::test ns\nlimit 100\nf fn (limit: Int): Any {\n  Pos type Int where lt(%, limit)\n  Pos(50)\n}\n",
+                &["reads `limit` of the body it is written in"],
+                "f fn (limit: Int)",
+                "f fn (cap: Int)",
+            ),
+            // A parameter that hides a core function, read as a value.
+            (
+                "::test ns\nf fn (max: Int): Any {\n  Pos type Int where lt(%, max)\n  Pos(5)\n}\n",
+                &["reads `max` of the body it is written in"],
+                "lt(%, max)",
+                "lt(%, 9)",
+            ),
+            // A function declared in `g`, itself declared in `f`.
+            (
+                "::test ns\nf fn (): Any {\n  g fn (k: Int): Any {\n    under fn (x: Int): Bool { lt(x, k) }\n    S type Int where under(%)\n    S(5)\n  }\n  g(3)\n}\n",
+                &["calls `under`, which reads `k` of the body it is declared in"],
+                "lt(x, k)",
+                "lt(x, 9)",
+            ),
+            // The body of a lambda bound at the top of a namespace.
+            (
+                "::test ns\ng (k: Int) {\n  under fn (x: Int): Bool { lt(x, k) }\n  S type Int where under(%)\n  S(5)\n}\n",
+                &["calls `under`, which reads `k` of the body it is declared in"],
+                "lt(x, k)",
+                "lt(x, 9)",
+            ),
+            // A match arm's binding.
+            (
+                "::test ns\nf fn (m: Result): Any {\n  match m {\n    Result.Ok(k) => {\n      under fn (x: Int): Bool { lt(x, k) }\n      S type Int where under(%)\n      S(5)\n    }\n    Result.Err(e) => { 0 }\n  }\n}\n",
+                &["calls `under`, which reads `k` of the body it is declared in"],
+                "lt(x, k)",
+                "lt(x, 9)",
+            ),
+            // The parameter of an inner lambda doesn't hide a read of the
+            // body's `k` outside it. The twin's `k` is the lambda's alone.
+            (
+                "::test ns\nf fn (k: Int): Any {\n  under fn (x: Int): Bool {\n    id (k) { k }\n    lt(x, k)\n  }\n  x: Int where under(%) 9\n  x\n}\n",
+                &["calls `under`, which reads `k` of the body it is declared in"],
+                "lt(x, k)",
+                "lt(x, id(10))",
+            ),
+            // A custom constructor's precondition, through a function.
+            (
+                "::test ns\nf fn (limit: Int): Any {\n  under fn (x: Int): Bool { lt(x, limit) }\n  Qt type { x: Int }\n  Qt type fn (x: Int) where under(%.x) : Qt { Qt({x: x}) }\n  Qt(50)\n}\n",
+                &["calls `under`, which reads `limit` of the body it is declared in"],
+                "lt(x, limit)",
+                "lt(x, 9)",
+            ),
+            // A custom constructor's precondition, directly.
+            (
+                "::test ns\nf fn (limit: Int): Any {\n  Pt type { x: Int }\n  Pt type fn (x: Int) where lt(%.x, limit) : Pt { Pt({x: x}) }\n  Pt(50)\n}\n",
+                &["reads `limit` of the body it is written in"],
+                "lt(%.x, limit)",
+                "lt(%.x, 9)",
+            ),
+            // A custom constructor's return type.
+            (
+                "::test ns\nf fn (k: Int): Any {\n  under fn (x: Int): Bool { lt(x, k) }\n  Pt type { x: Int }\n  Pt type fn (x: Int): Pt where under(%.x) { Pt({x: x}) }\n  Pt(5)\n}\n",
+                &["calls `under`, which reads `k` of the body it is declared in"],
+                "lt(x, k)",
+                "lt(x, 9)",
+            ),
+            // A function's return type naming its own parameter.
+            (
+                "::test ns\nlimit 100\nf fn (limit: Int): Int where lt(%, limit) { 5 }\n",
+                &["reads `limit` of the body it is written in"],
+                "f fn (limit: Int)",
+                "f fn (cap: Int)",
+            ),
         ];
-        for source in cases {
-            let (errors, _) = check(source);
+        for (rejected, reads, from, to) in cases {
+            assert_body_reads(rejected, reads, &rejected.replace(from, to));
+        }
+    }
+
+    /// Every way a predicate can name a variable is a read of it: a spread,
+    /// an index of a call's result, a variable a deep set made the body's,
+    /// and the bindings of a `parallel` block, for each other and after it.
+    #[test]
+    fn a_predicate_reads_a_body_variable_however_it_names_it() {
+        let cases: [(&str, &[&str], &str, &str); 10] = [
+            (
+                "::test ns\nallowed [50]\nf fn (allowed: Vec): Any {\n  T type Int where in(%, [...allowed, 0])\n  T(50)\n}\n",
+                &["reads `allowed` of the body it is written in"],
+                "f fn (allowed: Vec)",
+                "f fn (other: Vec)",
+            ),
+            (
+                "::test ns\nallowed [50]\nf fn (allowed: Vec): Any {\n  ok fn (x: Int): Bool { in(x, [...allowed, 0]) }\n  T type Int where ok(%)\n  T(50)\n}\n",
+                &["calls `ok`, which reads `allowed` of the body it is declared in"],
+                "f fn (allowed: Vec)",
+                "f fn (other: Vec)",
+            ),
+            (
+                "::test ns\ni 1\nopts fn (): Vec { [1, 100] }\nf fn (i: Int): Any {\n  T type Int where lt(%, opts()[i])\n  T(50)\n}\n",
+                &["reads `i` of the body it is written in"],
+                "f fn (i: Int)",
+                "f fn (j: Int)",
+            ),
+            (
+                "::test ns\ni 1\nopts fn (): Vec { [1, 100] }\nf fn (i: Int): Any {\n  under fn (x: Int): Bool { lt(x, opts()[i]) }\n  T type Int where under(%)\n  T(50)\n}\n",
+                &["calls `under`, which reads `i` of the body it is declared in"],
+                "f fn (i: Int)",
+                "f fn (j: Int)",
+            ),
+            // An index of a call's result inside a Vec literal.
+            (
+                "::test ns\ni 1\nopts fn (): Vec { [1, 100] }\nf fn (i: Int): Any {\n  T type Int where in(%, [opts()[i]])\n  T(50)\n}\n",
+                &["reads `i` of the body it is written in"],
+                "f fn (i: Int)",
+                "f fn (j: Int)",
+            ),
+            (
+                "::test ns\nconfig {limit: 100}\nf fn (): Any {\n  config.limit 1\n  T type Int where lt(%, config.limit)\n  T(50)\n}\n",
+                &["reads `config` of the body it is written in"],
+                "  config.limit 1\n",
+                "",
+            ),
+            (
+                "::test ns\na 100\nf fn (): Any {\n  r parallel {\n    a 1\n    b: Int where lt(%, a) 50\n  }\n  r\n}\n",
+                &["reads `a` of the body it is written in"],
+                "    a 1\n",
+                "    c 1\n",
+            ),
+            // A binding of the block declared after the one that reads it.
+            (
+                "::test ns\na 100\nf fn (): Any {\n  r parallel {\n    b: Int where lt(%, a) 50\n    a 1\n  }\n  r\n}\n",
+                &["reads `a` of the body it is written in"],
+                "    a 1\n",
+                "    c 1\n",
+            ),
+            // After the block.
+            (
+                "::test ns\na 100\nf fn (): Any {\n  r parallel {\n    a 1\n    b 2\n  }\n  T type Int where lt(%, a)\n  [r, T(50)]\n}\n",
+                &["reads `a` of the body it is written in"],
+                "    a 1\n",
+                "    c 1\n",
+            ),
+            // A block's variable lasts to the end of the body around it.
+            (
+                "::test ns\nlimit 100\nf fn (): Any {\n  r {\n    limit 1\n    limit\n  }\n  T type Int where lt(%, limit)\n  [r, T(50)]\n}\n",
+                &["reads `limit` of the body it is written in"],
+                "    limit 1\n    limit\n",
+                "    cap 1\n    cap\n",
+            ),
+        ];
+        for (rejected, reads, from, to) in cases {
+            assert_body_reads(rejected, reads, &rejected.replace(from, to));
+        }
+    }
+
+    /// A parameter's predicate names another parameter through a spread or
+    /// an index too. A lambda's parameter of that name is the lambda's.
+    #[test]
+    fn a_parameter_predicate_names_another_parameter_however_it_names_it() {
+        let spread = "::test ns
+allowed [1]
+h fn (x: Int where in(%, [...allowed]), allowed: Vec): Int { x }
+";
+        assert_body_reads(
+            spread,
+            &["parameter `x` of `h` uses `allowed`, another parameter"],
+            &spread.replace(", allowed: Vec)", ", other: Vec)"),
+        );
+        let index = "::test ns
+xs [1]
+i 0
+h fn (x: Int where lt(%, xs[i]), i: Int): Int { x }
+";
+        assert_body_reads(
+            index,
+            &["parameter `x` of `h` uses `i`, another parameter"],
+            &index.replace(", i: Int)", ", j: Int)"),
+        );
+        let (errors, _) = check(
+            "::test ns
+k fn (x: Vec where all(%, (y) { gt(y, 0) }), y: Int): Int { y }
+",
+        );
+        assert!(errors.is_empty(), "{errors:?}");
+    }
+
+    /// An argument-list precondition reads a parameter as `%.name`. Named
+    /// bare, the parameter isn't there when the precondition runs.
+    #[test]
+    fn a_precondition_cant_name_its_parameter_bare() {
+        let rejected = "::test ns
+limit 100
+j fn (limit: Int) where lt(%.limit, limit) : Int { 50 }
+g fn (k: Int): Any {
+  h fn (limit: Int) where lt(%.limit, limit) : Int { 50 }
+  h(1)
+}
+";
+        let bare = "reads the parameter `limit` by its name";
+        assert_body_reads(
+            rejected,
+            &[bare, bare],
+            &rejected.replace(
+                "(limit: Int) where lt(%.limit, limit)",
+                "(n: Int) where lt(%.n, limit)",
+            ),
+        );
+        let found = invalid_constraints(rejected);
+        assert!(found[0].contains("write `%.limit`"), "{found:#?}");
+    }
+
+    /// A precondition reaches its parameters through `%` alone, so a name
+    /// it calls is the function of that name outside the function, whatever
+    /// the parameters are named: at the top of a namespace, in a body and
+    /// in a block.
+    #[test]
+    fn pr409_r6_a_precondition_calls_the_function_a_parameter_is_named_as() {
+        let signatures = "g fn (in: Vec, value: Int) where in(%.value, %.in): Int { value }
+i fn (length: Int, xs: Vec) where eq(length(%.xs), %.length): Int { length }
+j fn (first: Int, xs: Vec) where eq(first(%.xs), %.first): Int { first }
+k fn (not: Bool, x: Int) where not(lt(%.x, 0)): Int { x }
+m fn (sha: Str, s: Str) where eq(sha(%.s), %.sha): Str { s }
+own fn (ok: Bool, x: Int) where ok(%.x): Int { x }";
+        let head = "::test ns\nsha ::hot::hash/sha256\nok fn (x: Int): Bool { gt(x, 0) }\n";
+        let calls = "[g([1], 1), i(1, [1]), j(1, [1]), k(true, 1), m(\"a\", \"b\"), own(true, 1)]";
+        for source in [
+            format!("{head}{signatures}\nr {calls}\n"),
+            format!("{head}f fn (v: Int): Any {{\n{signatures}\n{calls}\n}}\n"),
+            format!("{head}r {{\n{signatures}\n{calls}\n}}\n"),
+        ] {
+            let (errors, _) = check(&source);
+            assert!(errors.is_empty(), "{source}\n{errors:?}");
+        }
+    }
+
+    /// A parameter a precondition calls that is no function outside is a
+    /// read of the parameter, reported as one. A variable of the body
+    /// around a function is that body's in the function's precondition, as
+    /// in any predicate written there.
+    #[test]
+    fn pr409_r6_a_precondition_cant_call_its_parameter() {
+        let rejected = "::test ns
+limit 100
+a fn (p: Fn, x: Int) where p(%.x): Int { x }
+b fn (limit: Int, x: Int) where limit(%.x): Int { x }
+c fn (length: Int, xs: Vec) where gt(length(map(%.xs, length)), 0): Int { 1 }
+f fn (v: Int): Any {
+  h fn (p: Fn, x: Int) where p(%.x): Int { x }
+  h((n) { true }, v)
+}
+";
+        let found = invalid_constraints(rejected);
+        let parameters = ["p", "limit", "length", "p"];
+        assert_eq!(found.len(), parameters.len(), "{found:#?}");
+        for (message, parameter) in found.iter().zip(parameters) {
             assert!(
-                errors.iter().any(|e| e.code() == "invalid-constraint"),
-                "expected invalid-constraint for:\n{source}\ngot: {errors:?}"
+                message.contains(&format!("reads the parameter `{parameter}` by its name"))
+                    && message.contains(&format!("write `%.{parameter}`"))
+                    && !message.contains("of the body"),
+                "{message}"
             );
         }
+
+        let hidden = "::test ns
+f fn (xs: Vec): Any {
+  length length(xs)
+  h fn (length: Int, ys: Vec) where eq(length(%.ys), %.length): Int { 1 }
+  [length, h(1, xs)]
+}
+";
+        assert_body_reads(
+            hidden,
+            &["reads `length` of the body it is written in"],
+            &hidden
+                .replace("length length(xs)", "n length(xs)")
+                .replace("[length,", "[n,"),
+        );
+    }
+
+    /// A call of a type declared in a body runs the constructors its
+    /// arguments choose: fields, as one Map or by name, go to the default
+    /// constructor unless a constructor takes a Map.
+    #[test]
+    fn pr409_r6_a_predicate_reads_through_the_constructor_its_call_runs() {
+        let source = |predicate: &str| {
+            format!(
+                "::test ns
+f fn (q: Int): Any {{
+  k 5
+  P type {{ x: Int }}
+  P type fn (x: Int): P {{ P({{x: add(x, k)}}) }}, (a: Int, b: Int): P {{ P({{x: a}}) }}
+  M type {{ x: Int }}
+  M type fn (m: Map): M {{ M({{x: add(m.x, k)}}) }}
+  T type Int where {predicate}
+  is-ok(T(q))
+}}
+"
+            )
+        };
+        for runs_none in ["is-ok(P({x: %}))", "is-ok(P(x: %))", "is-ok(P(%, 2))"] {
+            let (errors, _) = check(&source(runs_none));
+            assert!(errors.is_empty(), "{runs_none}\n{errors:?}");
+        }
+        for (reads_k, through) in [
+            ("is-ok(P(%))", "P"),
+            ("is-ok(M({x: %}))", "M"),
+            ("is-ok(first(map([%], P)))", "P"),
+        ] {
+            let found = invalid_constraints(&source(reads_k));
+            assert_eq!(found.len(), 1, "{reads_k}\n{found:#?}");
+            assert!(
+                found[0].contains(&format!(
+                    "calls `{through}`, which reads `k` of the body it is declared in"
+                )),
+                "{found:#?}"
+            );
+        }
+    }
+
+    /// A function declared before a variable of its body is bound was
+    /// compiled without it: a call by the variable's name is to the
+    /// function of that name outside the body. It still reads the variable
+    /// once the body has bound it.
+    #[test]
+    fn pr409_r6_a_helper_declared_before_a_variable_calls_the_outer_function() {
+        let (errors, _) = check(
+            "::test ns
+f fn (x: Int): Any {
+  ok-len fn (s: Str): Bool { gt(length(s), 0) }
+  T type Str where ok-len(%)
+  length 5
+  [T(\"abc\"), length]
+}
+",
+        );
+        assert!(errors.is_empty(), "{errors:?}");
+
+        let read = "::test ns
+later 99
+f fn (x: Int): Any {
+  under fn (v: Int): Bool { lt(v, later) }
+  T type Int where under(%)
+  later 7
+  [T(5), later]
+}
+";
+        assert_body_reads(
+            read,
+            &["calls `under`, which reads `later` of the body it is declared in"],
+            &read
+                .replace("later 7", "bound 7")
+                .replace("[T(5), later]", "[T(5), bound]"),
+        );
+
+        // Bound before the helper, the name is the body's variable in it.
+        let before = "::test ns
+f fn (x: Int): Any {
+  length 5
+  ok-len fn (s: Str): Bool { gt(length(s), 0) }
+  T type Str where ok-len(%)
+  [T(\"abc\"), length]
+}
+";
+        let found = invalid_constraints(before);
+        assert_eq!(found.len(), 1, "{found:#?}");
+        assert!(
+            found[0].contains("calls `ok-len`, which reads `length` of the body"),
+            "{found:#?}"
+        );
+    }
+
+    /// Two blocks at the top of a namespace may each declare a function
+    /// under one name. A call in a block is checked against the block's
+    /// own: its literals, and the count of its arguments.
+    #[test]
+    fn pr409_r6_a_block_function_is_checked_as_its_own_block_declares_it() {
+        let blocks = |first: &str, second: &str| {
+            format!(
+                "::test ns
+r1 {{
+  pc fn (n: Int where gt(%, 0)): Int {{ n }}
+  two fn (a: Int, b: Int): Any {{ [a, b] }}
+  {first}
+}}
+r2 {{
+  pc fn (n: Int where gt(%, 10)): Int {{ n }}
+  two fn (a: Int): Any {{ a }}
+  {second}
+}}
+"
+            )
+        };
+        let (errors, _) = check(&blocks("[pc(2), two(1, 2)]", "[pc(20), two(1)]"));
+        assert!(errors.is_empty(), "{errors:?}");
+
+        let (errors, _) = check(&blocks("pc(0)", "pc(5)"));
+        assert_eq!(
+            codes(&errors),
+            vec!["constraint-violation", "constraint-violation"],
+            "{errors:?}"
+        );
+        let text: Vec<String> = errors.iter().map(|e| format!("{e:?}")).collect();
+        assert!(text[0].contains("0 fails `gt(%, 0)`"), "{text:#?}");
+        assert!(text[1].contains("5 fails `gt(%, 10)`"), "{text:#?}");
+
+        let (errors, _) = check(&blocks("two(1)", "two(1, 2)"));
+        assert_eq!(
+            codes(&errors),
+            vec!["arity-mismatch", "arity-mismatch"],
+            "{errors:?}"
+        );
+        let text: Vec<String> = errors.iter().map(|e| format!("{e:?}")).collect();
+        assert!(
+            text[0].contains("Function 'two' expects 2 arguments, but 1 were provided"),
+            "{text:#?}"
+        );
+        assert!(
+            text[1].contains("Function 'two' expects 1 arguments, but 2 were provided"),
+            "{text:#?}"
+        );
+
+        // Its signature is checked whichever block declares it.
+        let (errors, _) = check(
+            "::test ns
+r1 {
+  lz fn (lazy a: Int where gt(%, 0)): Any { 1 }
+  1
+}
+r2 {
+  lz fn (a: Int): Any { 1 }
+  1
+}
+",
+        );
+        assert_eq!(codes(&errors), vec!["unsupported-constraint"], "{errors:?}");
+    }
+
+    /// A message shows a declaration of a body by its written name, and
+    /// leaves what the program wrote as text alone: a template literal in
+    /// the source it quotes reads like the name of `user` in `host`.
+    #[test]
+    fn pr409_r6_a_message_leaves_template_text_alone() {
+        let (errors, _) = check(
+            "::test ns
+host fn (x: Any): Any {
+  user fn (s: Str): Bool { ::hot::env/get(s, \"user@host.io\") }
+  Mail type Str where and(ne(%, `user@host.com`), user(%))
+  Mail(x)
+}
+",
+        );
+        assert_eq!(codes(&errors), vec!["impure-constraint"], "{errors:?}");
+        let message = format!("{:?}", errors[0]);
+        assert!(
+            message.contains(
+                "predicate `and(ne(%, `user@host.com`), user(%))` calls `::hot::env/get` (through `::test/user`, `::hot::env/get`)"
+            ),
+            "{message}"
+        );
+    }
+
+    /// A Map goes to a record's default constructor unless a constructor
+    /// of the record's own takes a Map by the compiler's rule: one
+    /// parameter typed `Map`. An alias of `Map` doesn't make one.
+    #[test]
+    fn pr409_r6_a_map_argument_is_checked_by_the_constructor_it_goes_to() {
+        let source = "::test ns
+Conf type Map
+R type { a: Int }
+R type fn (c: Conf): R { R({a: 1}) }
+S type { a: Int }
+S type fn (m: Map): S { S({a: 2}) }
+r [R({a: 5}).a, S({b: 5}).a, R({b: 5})]
+";
+        let (errors, _) = check(source);
+        assert_eq!(codes(&errors), vec!["missing-field"], "{errors:?}");
+        assert!(format!("{:?}", errors[0]).contains("`R` requires field `a`"));
+        let (errors, _) = check(&source.replace(", R({b: 5})]", "]"));
+        assert!(errors.is_empty(), "{errors:?}");
+    }
+
+    /// What a body binds is its own: a `cond` branch's variable ends with
+    /// the branch, a function's own block and `parallel` bindings are not
+    /// the body's around it, and a block in no function binds names of its
+    /// namespace.
+    #[test]
+    fn a_predicate_reads_what_is_not_the_bodys() {
+        for source in [
+            // `limit` after the `cond` is the namespace's.
+            "::test ns\nlimit 100\nf fn (x: Int): Any {\n  r cond {\n    gt(x, 0) => {\n      limit 1\n      limit\n    }\n    => { 0 }\n  }\n  T type Int where lt(%, limit)\n  [r, T(50)]\n}\n",
+            // `k` in `h` is its own `parallel` binding, not the `k` of `f`.
+            "::test ns\nf fn (k: Int, v: Int): Any {\n  h fn (x: Int): Bool {\n    r parallel {\n      k add(x, 1)\n      j gt(k, 1)\n    }\n    r.j\n  }\n  T type Int where h(%)\n  T(v)\n}\n",
+            // `limit` in `ok` is its own, bound in a block.
+            "::test ns\nf fn (limit: Int, v: Int): Any {\n  ok fn (x: Int): Bool {\n    r {\n      limit 1\n      limit\n    }\n    lt(x, limit)\n  }\n  T type Int where ok(%)\n  [limit, T(v)]\n}\n",
+        ] {
+            let (errors, _) = check(source);
+            assert!(errors.is_empty(), "{source}\n{errors:?}");
+        }
+        // `n` is a name of the namespace, bound when the block runs. The
+        // predicate reads it as a function would, and as a predicate at the
+        // top of the namespace does; the block's own code can't read it
+        // before it is bound.
+        let (errors, _) = check("::test ns\nr {\n  n 5\n  x: Int where gt(%, n) 10\n  x\n}\n");
+        assert!(errors.is_empty(), "{errors:?}");
+        let (errors, _) = check("::test ns\nr {\n  x n\n  n 5\n  x\n}\n");
+        assert_eq!(codes(&errors), vec!["unresolved-variable"], "{errors:?}");
+    }
+
+    /// In a body, a name is the body's variable where one has it, in call
+    /// position too: `length(%)` under `length length(xs)` calls the
+    /// variable, which the predicate can't read. The error says how to
+    /// reach the function.
+    #[test]
+    fn a_body_variable_hides_a_function_in_a_predicate() {
+        let direct = "::test ns
+f fn (xs: Vec): Any {
+  length length(xs)
+  NonEmpty type Vec where gt(length(%), 0)
+  [length, NonEmpty(xs)]
+}
+";
+        assert_body_reads(
+            direct,
+            &["reads `length` of the body it is written in"],
+            &direct
+                .replace("length length(xs)", "n length(xs)")
+                .replace("[length,", "[n,"),
+        );
+        let found = invalid_constraints(direct);
+        assert!(
+            found[0].contains(
+                "which hides the function `length`: rename the variable, or declare the constrained type at the top of the namespace"
+            ),
+            "{found:#?}"
+        );
+
+        // A parameter that hides a function of the namespace.
+        let parameter = "::test ns
+check fn (x: Int): Bool { gt(x, 0) }
+f fn (check: Bool, v: Int): Any {
+  Pos type Int where check(%)
+  [check, Pos(v)]
+}
+";
+        assert_body_reads(
+            parameter,
+            &["reads `check` of the body it is written in"],
+            &parameter
+                .replace("f fn (check: Bool,", "f fn (on: Bool,")
+                .replace("[check,", "[on,"),
+        );
+        let found = invalid_constraints(parameter);
+        assert!(found[0].contains("rename the variable"), "{found:#?}");
+
+        // Through a function declared in the body.
+        let through = "::test ns
+f fn (max: Int, v: Int): Any {
+  ok fn (x: Int): Bool { lte(x, max(10, 20)) }
+  Pos type Int where ok(%)
+  [max, Pos(v)]
+}
+";
+        assert_body_reads(
+            through,
+            &["calls `ok`, which reads `max` of the body it is declared in"],
+            &through
+                .replace("f fn (max: Int,", "f fn (top: Int,")
+                .replace("[max,", "[top,"),
+        );
+        let found = invalid_constraints(through);
+        assert!(
+            found[0].contains("rename the variable, or declare `ok` at the top of the namespace"),
+            "{found:#?}"
+        );
+
+        // On a parameter, where the other parameter is the variable.
+        let on_parameter = "::test ns
+conv fn (in: Str, mode: Str where in(%, [\"fast\", \"slow\"])): Str { mode }
+";
+        assert_body_reads(
+            on_parameter,
+            &["uses `in`, another parameter"],
+            &on_parameter.replace("conv fn (in: Str,", "conv fn (text: Str,"),
+        );
+        let found = invalid_constraints(on_parameter);
+        assert!(found[0].contains("rename the parameter"), "{found:#?}");
+
+        // A precondition reaches the parameters through `%` alone, so the
+        // name it calls is the function.
+        let (errors, _) = check(
+            "::test ns
+conv fn (in: Str, mode: Str) where in(%.mode, [\"fast\", \"slow\"]) : Str { mode }
+",
+        );
+        assert!(errors.is_empty(), "{errors:?}");
+
+        // A variable that holds a function is the predicate's to call no
+        // more than any other: there is nothing to rename it for.
+        let found = invalid_constraints(
+            "::test ns
+f fn (limit: Int): Any {
+  under (x) { lt(x, limit) }
+  T type Int where under(%)
+  T(5)
+}
+",
+        );
+        assert_eq!(found.len(), 1, "{found:#?}");
+        assert!(
+            found[0].contains("reads `under` of the body it is written in")
+                && found[0].contains("check the value in the body instead"),
+            "{found:#?}"
+        );
+    }
+
+    /// A predicate is impure through the constructor its call runs, and
+    /// through no other: named arguments and a Map literal go to a record's
+    /// default constructor unless a constructor of its own takes a Map.
+    #[test]
+    fn a_predicate_is_impure_through_the_constructor_it_runs() {
+        let impure = |call: &str, constructor: &str| {
+            let (errors, _) = check(&format!(
+                "::test ns
+P type {{ x: Int }}
+P type fn {constructor}: P {{
+  println(\"made\")
+  P({{x: 1}})
+}}
+T type Int where is-ok({call})
+"
+            ));
+            let found = codes(&errors);
+            if let Some(error) = errors.first() {
+                let text = format!("{error:?}");
+                assert!(
+                    text.contains("calls `::hot::io/println` (through `::test/P`"),
+                    "{text}"
+                );
+            }
+            found
+        };
+        // `(x: Int)` takes neither form: both reach the default constructor.
+        assert!(impure("P(x: %)", "(x: Int)").is_empty());
+        assert!(impure("P({x: %})", "(x: Int)").is_empty());
+        // A plain argument reaches it.
+        assert_eq!(impure("P(%)", "(x: Int)"), vec!["impure-constraint"]);
+        // No constructor of two parameters is run by one argument.
+        assert!(impure("P(%)", "(x: Int, y: Int)").is_empty());
+        assert_eq!(
+            impure("P(%, 1)", "(x: Int, y: Int)"),
+            vec!["impure-constraint"]
+        );
+        // A constructor that takes a Map takes both forms.
+        assert_eq!(impure("P({x: %})", "(m: Map)"), vec!["impure-constraint"]);
+        assert_eq!(
+            impure("P({x: %})", "(m: Str | Map<Str, Int>)"),
+            vec!["impure-constraint"]
+        );
+    }
+
+    /// A constructor's signature is checked as a function's is: a refined
+    /// `lazy` parameter, a precondition beside `lazy` parameters, and a
+    /// parameter's predicate that names another parameter. Each error is
+    /// located, and they come in source order.
+    #[test]
+    fn constructor_signatures_are_checked_in_source_order() {
+        let source = "::test ns
+P type { x: Int }
+P type fn (lazy x: Int where gt(%, 0)): P { P({x: do(x)}) }
+f fn (): Any {
+  Q type { x: Int }
+  Q type fn (lazy x: Int where gt(%, 0)): Q { Q({x: do(x)}) }
+  R type { x: Int }
+  R type fn (lazy x: Int, y: Int) where gt(%.y, 0) : R { R({x: do(x)}) }
+  g fn (lazy x: Int where gt(%, 0)): Int { do(x) }
+  1
+}
+S type { x: Int }
+S type fn (x: Int where lt(%, y), y: Int): S { S({x: x}) }
+";
+        let expected = [
+            ("unsupported-constraint", "Parameter `x` of `P` is lazy", 3),
+            ("unsupported-constraint", "Parameter `x` of `Q` is lazy", 6),
+            ("unsupported-constraint", "`R` has lazy parameters", 8),
+            ("unsupported-constraint", "Parameter `x` of `g` is lazy", 9),
+            (
+                "invalid-constraint",
+                "parameter `x` of `S` uses `y`, another parameter",
+                13,
+            ),
+        ];
+        // The same on every compile.
+        for _ in 0..3 {
+            let (errors, _) = check(source);
+            let found: Vec<(&str, String, Option<usize>)> = errors
+                .iter()
+                .map(|e| (e.code(), format!("{e:?}"), e.location().map(|l| l.line)))
+                .collect();
+            assert_eq!(found.len(), expected.len(), "{found:#?}");
+            for ((code, text, line), (want_code, want_text, want_line)) in
+                found.iter().zip(expected)
+            {
+                assert_eq!(*code, want_code, "{found:#?}");
+                assert!(text.contains(want_text), "{found:#?}");
+                assert_eq!(*line, Some(want_line), "{found:#?}");
+            }
+        }
+
+        // Without `lazy`, and with a precondition to relate the
+        // parameters, the same constructors are fine.
+        let (errors, _) = check(
+            "::test ns
+P type { x: Int }
+P type fn (x: Int where gt(%, 0)): P { P({x: x}) }
+f fn (): Any {
+  R type { x: Int }
+  R type fn (x: Int, y: Int) where gt(%.y, 0) : R { R({x: x}) }
+  1
+}
+S type { x: Int }
+S type fn (x: Int, y: Int) where lt(%.x, %.y) : S { S({x: x}) }
+",
+        );
+        assert!(errors.is_empty(), "{errors:?}");
+    }
+
+    /// A refined primitive type in a union arm is matched by its predicate,
+    /// as it is in an arm of its own, and warns the same.
+    #[test]
+    fn a_union_arm_warns_of_a_refined_primitive_type() {
+        let source = "::test ns
+Pos type Int where gt(%, 0)
+f fn (x: Any): Str {
+  match x {
+    Null | Pos => { \"pos-or-null\" }
+    _ => { \"other\" }
+  }
+}
+";
+        let representation = |source: &str| -> Vec<String> {
+            let (errors, warnings) = check(source);
+            assert!(errors.is_empty(), "{errors:?}");
+            warnings
+                .iter()
+                .filter(|w| w.code() == "where-changes-representation")
+                .map(|w| format!("{w:?}"))
+                .collect()
+        };
+        let found = representation(source);
+        assert_eq!(found.len(), 1, "{found:#?}");
+        assert!(
+            found[0].contains("`Pos` has a `where` clause"),
+            "{found:#?}"
+        );
+        // An unrefined type has a tag to match.
+        let plain = source.replace("Pos type Int where gt(%, 0)", "Pos type Int");
+        assert!(representation(&plain).is_empty());
     }
 
     #[test]
