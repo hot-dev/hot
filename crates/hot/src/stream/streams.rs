@@ -901,6 +901,40 @@ impl RedisStreamsPubSub {
         }
     }
 
+    /// `subscribe_task` before it is boxed, so the tests can read the
+    /// subscriber's state.
+    async fn subscribe_task_inbox(
+        &self,
+        task_id: Uuid,
+    ) -> Result<MultiplexedTaskSubscriber, StreamPubSubError> {
+        let stream_key = legacy_channel_name(&task_id);
+        // Register on the shared wakeup mux BEFORE the initial `XRANGE` replay
+        // so any message published while replaying leaves a stored wakeup
+        // permit and cannot be lost between replay and live delivery.
+        let guard = self
+            .task_inboxes
+            .watch(task_id, TASK_WAKEUP_COLD_START_WAIT)
+            .await;
+        let (next_last_id, events, full_page) =
+            drain_task_stream(&self.connection_pool, &stream_key, "0-0").await?;
+        let last_id = next_last_id.unwrap_or_else(|| "0-0".to_string());
+        Ok(MultiplexedTaskSubscriber {
+            pool: Arc::clone(&self.connection_pool),
+            stream_key,
+            guard,
+            last_id,
+            buffered: events.into(),
+            needs_drain: full_page,
+            drain_triggered_by_fallback: false,
+            hint_confirmed: false,
+            failures: 0,
+            fallback_poll_interval: self.task_inbox_fallback_poll,
+            hinted_fallback_poll_interval: self.task_inbox_hinted_fallback_poll,
+            next_fallback_at: tokio::time::Instant::now() + self.task_inbox_fallback_poll,
+            idle_interval: self.task_inbox_idle_interval,
+        })
+    }
+
     #[cfg(test)]
     fn is_task_wakeup_reader_running(&self) -> bool {
         self.task_wakeups.is_reader_running()
@@ -1121,32 +1155,7 @@ impl StreamSubscriberFactory for RedisStreamsPubSub {
         &self,
         task_id: Uuid,
     ) -> Result<Box<dyn StreamSubscriber>, StreamPubSubError> {
-        let stream_key = legacy_channel_name(&task_id);
-        // Register on the shared wakeup mux BEFORE the initial `XRANGE` replay
-        // so any message published while replaying leaves a stored wakeup
-        // permit and cannot be lost between replay and live delivery.
-        let guard = self
-            .task_inboxes
-            .watch(task_id, TASK_WAKEUP_COLD_START_WAIT)
-            .await;
-        let (next_last_id, events, full_page) =
-            drain_task_stream(&self.connection_pool, &stream_key, "0-0").await?;
-        let last_id = next_last_id.unwrap_or_else(|| "0-0".to_string());
-        Ok(Box::new(MultiplexedTaskSubscriber {
-            pool: Arc::clone(&self.connection_pool),
-            stream_key,
-            guard,
-            last_id,
-            buffered: events.into(),
-            needs_drain: full_page,
-            drain_triggered_by_fallback: false,
-            hint_confirmed: false,
-            failures: 0,
-            fallback_poll_interval: self.task_inbox_fallback_poll,
-            hinted_fallback_poll_interval: self.task_inbox_hinted_fallback_poll,
-            next_fallback_at: tokio::time::Instant::now() + self.task_inbox_fallback_poll,
-            idle_interval: self.task_inbox_idle_interval,
-        }))
+        Ok(Box::new(self.subscribe_task_inbox(task_id).await?))
     }
     async fn subscribe(
         &self,
@@ -3065,24 +3074,47 @@ mod tests {
         let wakeup_key = format!("hot:task:inbox:wakeup:adaptive:{}", Uuid::now_v7());
         let short_poll = Duration::from_millis(80);
         let hinted_poll = Duration::from_millis(450);
-        let pubsub = RedisStreamsPubSub::with_inbox_test_config_full(
-            client.clone(),
-            wakeup_key.clone(),
-            Duration::from_millis(50),
-            Duration::from_millis(120),
-            short_poll,
-            hinted_poll,
-            Duration::from_secs(30),
-        );
+        let inbox = || {
+            RedisStreamsPubSub::with_inbox_test_config_full(
+                client.clone(),
+                wakeup_key.clone(),
+                Duration::from_millis(50),
+                Duration::from_millis(120),
+                short_poll,
+                hinted_poll,
+                Duration::from_secs(30),
+            )
+        };
+        // The publisher is another instance, as another pod is. One sharing
+        // the subscriber's hub wakes it twice for one message, directly and
+        // through the wakeup stream, and the second wakeup can arrive after
+        // the first is taken: it would then deliver step 2's message at once.
+        let pubsub = inbox();
+        let publisher = inbox();
 
         let env_id = Uuid::now_v7();
         let task_id = Uuid::now_v7();
         let stream_key = legacy_channel_name(&task_id);
-        let mut sub = pubsub.subscribe_task(task_id).await.unwrap();
+        let mut sub = pubsub.subscribe_task_inbox(task_id).await.unwrap();
+
+        // Subscribing waits only so long for the wakeup reader. One that starts
+        // after the hint is published starts past it and never delivers it.
+        let mut ready = pubsub.task_inboxes.ensure_reader_started();
+        tokio::time::timeout(
+            Duration::from_secs(10),
+            ready.wait_for(|state| *state == WakeupReaderReadiness::Ready),
+        )
+        .await
+        .expect("the wakeup reader should become ready")
+        .expect("the wakeup reader should not stop");
 
         // 1) Deliver a normal hinted message so the subscriber promotes to the
-        // longer hinted fallback interval.
-        pubsub
+        // longer hinted fallback interval. The fallback poll is put out of
+        // reach first, so only the hint can deliver it: a poll that beat the
+        // hint on a slow machine would count the message as unhinted.
+        sub.next_fallback_at = tokio::time::Instant::now() + Duration::from_secs(60);
+        let published_after = tokio::time::Instant::now();
+        publisher
             .publish(StreamEvent::TaskMessage {
                 task_id: task_id.to_string(),
                 env_id: Some(env_id),
@@ -3090,17 +3122,27 @@ mod tests {
             })
             .await
             .unwrap();
-        let item = tokio::time::timeout(Duration::from_secs(2), sub.next())
+        let item = tokio::time::timeout(Duration::from_secs(10), sub.next())
             .await
-            .expect("hinted message should arrive quickly");
+            .expect("hinted message should arrive");
+        let received_by = tokio::time::Instant::now();
         assert!(
             matches!(&item, StreamNext::Event(StreamEvent::TaskMessage { payload, .. }) if payload == "hinted-1"),
             "{item:?}"
         );
+        assert!(sub.hint_confirmed, "a hint should confirm hints");
+        // The drain that delivered it set the next fallback, between the
+        // publish and the receipt: these bounds hold on any machine.
+        let due = sub.next_fallback_at;
+        assert!(
+            due >= published_after + hinted_poll && due <= received_by + hinted_poll,
+            "after confirming hints, the next fallback should be hinted_poll (450ms) after the drain, not short_poll (80ms); it is {:?} after the publish",
+            due.duration_since(published_after)
+        );
 
-        // 2) Write an unhinted message directly to stream:{task_id}; it should
-        // NOT be polled at `short_poll` (80ms) because hints were confirmed,
-        // and SHOULD arrive once `hinted_poll` (450ms) elapses.
+        // 2) Write an unhinted message directly to stream:{task_id}. Nothing
+        // wakes the subscriber for it, so only the fallback poll finds it, and
+        // not before that poll is due.
         let mut conn = client.get_multiplexed_async_connection().await.unwrap();
         let unhinted_1 = serde_json::to_string(&StreamEvent::TaskMessage {
             task_id: task_id.to_string(),
@@ -3117,22 +3159,32 @@ mod tests {
             .await
             .unwrap();
 
-        let started = tokio::time::Instant::now();
-        let item = tokio::time::timeout(Duration::from_secs(2), sub.next())
+        let item = tokio::time::timeout(Duration::from_secs(10), sub.next())
             .await
             .expect("hinted fallback must still deliver unhinted message");
-        let elapsed = started.elapsed();
+        let received_by = tokio::time::Instant::now();
         assert!(
             matches!(&item, StreamNext::Event(StreamEvent::TaskMessage { payload, .. }) if payload == "unhinted-1"),
             "{item:?}"
         );
         assert!(
-            elapsed >= Duration::from_millis(250),
-            "after confirming hints, fallback should wait for hinted_poll (450ms), not short_poll (80ms); elapsed={elapsed:?}"
+            received_by >= due,
+            "the unhinted message should wait for the hinted fallback poll; it came {:?} early",
+            due.duration_since(received_by)
         );
 
-        // 3) Because the fallback discovered an unhinted message, the next
-        // unhinted message should revert to `short_poll` (80ms).
+        // 3) Because the fallback discovered an unhinted message, the
+        // subscriber reverts to `short_poll` (80ms), and the next unhinted
+        // message still arrives.
+        assert!(
+            !sub.hint_confirmed,
+            "an unhinted message should unconfirm hints"
+        );
+        assert!(
+            sub.next_fallback_at <= received_by + short_poll,
+            "after discovering an unhinted message, the next fallback should be short_poll (80ms) after the drain; it is {:?} after the receipt",
+            sub.next_fallback_at.duration_since(received_by)
+        );
         let unhinted_2 = serde_json::to_string(&StreamEvent::TaskMessage {
             task_id: task_id.to_string(),
             env_id: Some(env_id),
@@ -3148,22 +3200,21 @@ mod tests {
             .await
             .unwrap();
 
-        let started = tokio::time::Instant::now();
-        let item = tokio::time::timeout(Duration::from_secs(2), sub.next())
+        let item = tokio::time::timeout(Duration::from_secs(10), sub.next())
             .await
-            .expect("reverted short fallback should deliver quickly");
-        let elapsed = started.elapsed();
+            .expect("reverted short fallback should deliver");
         assert!(
             matches!(&item, StreamNext::Event(StreamEvent::TaskMessage { payload, .. }) if payload == "unhinted-2"),
             "{item:?}"
         );
-        assert!(
-            elapsed < Duration::from_millis(300),
-            "after discovering an unhinted message, fallback should revert to short_poll (80ms); elapsed={elapsed:?}"
-        );
 
         drop(sub);
-        delete_key(&client, &wakeup_key).await;
-        delete_key(&client, &stream_key).await;
+        // On the connection already open: cleanup should not fail the test on
+        // a new connection that a loaded machine is slow to make.
+        let _: redis::RedisResult<()> = redis::cmd("DEL")
+            .arg(&wakeup_key)
+            .arg(&stream_key)
+            .query_async(&mut conn)
+            .await;
     }
 }
