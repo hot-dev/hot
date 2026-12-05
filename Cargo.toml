@@ -124,7 +124,10 @@ croner = "5.0"
 english-to-cron = "0.1.7"
 humantime = "2.4"
 ahash = { version = "0.8", features = ["serde"] }
-temporal_rs = { version = "0.2.6", features = ["compiled_data", "sys"] }
+# No `compiled_data`: every temporal_rs call names a time zone provider, and
+# Hot's (crates/hot/src/lang/hot/time_zone.rs) corrects timezone_provider 0.2.6.
+temporal_rs = { version = "0.2.6", default-features = false, features = ["tzdb"] }
+timezone_provider = { version = "0.2.6", features = ["tzif"] }
 anyhow = "1.0"
 clap_complete = "4.6"
 hot_lsp = { path = "crates/hot_lsp" }

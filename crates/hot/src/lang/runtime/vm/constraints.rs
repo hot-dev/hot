@@ -979,29 +979,19 @@ impl VirtualMachine {
     /// record a variant holds (`Ev.B(Box)`), so an update of the variant's
     /// fields checks them as an update of the record does.
     fn record_field_checks(&self, type_name: &str) -> Option<Val> {
-        let info = match self.program.resolved_type_kind(type_name)? {
-            crate::lang::bytecode::TypeKind::Struct { info: Some(info) } => *info,
-            crate::lang::bytecode::TypeKind::Variant {
-                enum_name,
-                payload: Some(payload),
-            } => {
-                let payload = payload.trim();
-                let qualified = match enum_name.rsplit_once('/') {
-                    Some((ns, _)) if !payload.starts_with("::") => format!("{ns}/{payload}"),
-                    _ => payload.to_string(),
-                };
-                [qualified.as_str(), payload].into_iter().find_map(|name| {
-                    match self.program.resolved_type_kind(name) {
-                        Some(crate::lang::bytecode::TypeKind::Struct { info: Some(info) }) => {
-                            Some(*info)
-                        }
-                        _ => None,
-                    }
-                })?
+        use crate::lang::bytecode::TypeKind;
+        let held;
+        let record = match self.program.resolved_type_kind(type_name)? {
+            TypeKind::Variant { .. } => {
+                held = self.program.variant_struct_payload(type_name)?;
+                held.as_str()
             }
-            _ => return None,
+            _ => type_name,
         };
-        match self.program.constants.get(info as usize) {
+        let TypeKind::Struct { info: Some(info) } = self.program.resolved_type_kind(record)? else {
+            return None;
+        };
+        match self.program.constants.get(*info as usize) {
             Some(crate::lang::bytecode::Constant::Val(info)) => get(info, "$checks").cloned(),
             _ => None,
         }
@@ -1981,10 +1971,11 @@ impl VirtualMachine {
     }
 
     /// A declared type named in a spec: a value of it (see
-    /// `value_is_of_type`). Outside a test, a plain Map is taken for a record
-    /// or an open enum, as gradual typing reads it; and `base` (a refinement
-    /// over a newtype, whose values may be plain) takes an untagged value of
-    /// the newtype's base.
+    /// `value_is_of_type`). Outside a test, a variant that holds the record
+    /// reads as it; a plain Map is taken for a record or an open enum, as
+    /// gradual typing reads it; and `base` (a refinement over a newtype,
+    /// whose values may be plain) takes an untagged value of the newtype's
+    /// base.
     fn check_nominal(
         &mut self,
         value: Val,
@@ -1993,6 +1984,12 @@ impl VirtualMachine {
     ) -> VmResult<Result<Val, Box<Failure>>> {
         let name = get_str(node, "type").unwrap_or_default().to_string();
         if self.value_is_of_type(&value, &name)? {
+            return Ok(Ok(value));
+        }
+        if !self.exact_check
+            && Self::wrapper_type_name(&value)
+                .is_some_and(|tag| self.program.variant_holds_struct(tag, &name))
+        {
             return Ok(Ok(value));
         }
         let untagged = match &value {
@@ -2139,10 +2136,14 @@ impl VirtualMachine {
             )));
         }
         // A record of another type, a variant or a newtype is no record
-        // of this one; record data a parameter builds one from is, though a
-        // test (`is-type`) wants the record itself.
+        // of this one; record data a parameter builds one from is, and so
+        // is a variant that holds this record, which reads as it and keeps
+        // its tag. A test (`is-type`) wants the record itself.
         let fits = match Self::wrapper_type_name(&value) {
-            Some(_) => self.value_is_of_type(&value, &type_name)?,
+            Some(tag) => {
+                (!self.exact_check && self.program.variant_holds_struct(tag, &type_name))
+                    || self.value_is_of_type(&value, &type_name)?
+            }
             None => !self.exact_check,
         };
         if !fits {

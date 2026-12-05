@@ -1,0 +1,10 @@
+// A record another namespace declares, for `variant-read-through.hot`: a
+// variant there holds this `Ask`, not the `Ask` that namespace declares.
+::hot::test::variant-read-through::payloads ns
+
+Positive type Int where gt(%, 0)
+
+Ask type {
+    step: Str,
+    hours: Positive?
+}

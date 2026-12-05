@@ -496,6 +496,42 @@ meta ["test"] fn () {
     assert-eq("America/Los_Angeles", zdt.timezone, "timezone should be America/Los_Angeles")
 }
 
+// The 7th, 14th, 21st and 28th of a month used to read a week late
+// near a daylight-saving change.
+test-zoned-offset-near-a-change
+meta ["test"] fn () {
+    // 7 March 2028 is the Tuesday before the change on the 12th.
+    before ZonedDateTime(PlainDateTime(2028, 3, 7, 9, 0, 0), "America/New_York")
+    assert-eq("-05:00", before.offset, "still standard time on 7 March 2028")
+    assert-eq(9, before.hour, "the wall time is kept")
+    assert-eq(1836050400000, epoch-millis(to-instant(before)), "09:00 in New York is 14:00 UTC")
+    parsed ZonedDateTime("2028-03-07T09:00:00-05:00[America/New_York]")
+    assert-eq(1836050400000, epoch-millis(to-instant(parsed)), "the same time parses")
+    assert(is-err(ZonedDateTime("2028-03-07T09:00:00-04:00[America/New_York]")), "the daylight offset is wrong that day")
+
+    assert-eq("-05:00", ZonedDateTime(PlainDateTime(2027, 3, 7, 9, 0, 0), "America/New_York").offset, "7 March 2027, a week before the change")
+    assert-eq("-04:00", ZonedDateTime(PlainDateTime(2027, 3, 14, 9, 0, 0), "America/New_York").offset, "14 March 2027, the day of the change")
+    assert-eq("-04:00", ZonedDateTime(PlainDateTime(2027, 3, 21, 9, 0, 0), "America/New_York").offset, "21 March 2027, a week after")
+    assert-eq("+00:00", ZonedDateTime(PlainDateTime(2027, 3, 21, 9, 0, 0), "Europe/London").offset, "21 March 2027 in London, a week before")
+    assert-eq("+01:00", ZonedDateTime(PlainDateTime(2027, 3, 28, 9, 0, 0), "Europe/London").offset, "28 March 2027 in London, the day of the change")
+    assert-eq("-08:00", ZonedDateTime(PlainDateTime(2027, 11, 7, 9, 0, 0), "America/Los_Angeles").offset, "7 November 2027, the day the clocks go back")
+    assert-eq("-07:00", ZonedDateTime(PlainDateTime(2026, 10, 28, 9, 0, 0), "America/Los_Angeles").offset, "28 October 2026, before they do")
+}
+
+test-zoned-repeated-and-skipped-hours
+meta ["test"] fn () {
+    // 7 November 2027: 01:30 happens twice in New York. The first is taken.
+    twice ZonedDateTime(PlainDateTime(2027, 11, 7, 1, 30, 0), "America/New_York")
+    assert-eq("-04:00", twice.offset, "a repeated time reads as the earlier one")
+    assert-eq("-05:00", ZonedDateTime("2027-11-07T01:30:00-05:00[America/New_York]").offset, "the later one can be named by its offset")
+
+    // 14 March 2027: 02:30 never happens. It reads as 03:30.
+    never ZonedDateTime(PlainDateTime(2027, 3, 14, 2, 30, 0), "America/New_York")
+    assert-eq(3, never.hour, "a skipped time moves past the gap")
+    assert-eq(30, never.minute, "by the length of the gap")
+    assert-eq("-04:00", never.offset, "into daylight time")
+}
+
 test-zoned-with-timezone
 meta ["test"] fn () {
     chicago ZonedDateTime("2026-02-17T10:30:00-06:00[America/Chicago]")

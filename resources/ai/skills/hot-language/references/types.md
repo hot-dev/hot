@@ -94,9 +94,11 @@ Server(body)   // Err: constructor of `Server` at `port` expected Int, got Str
 - Unlike a parameter, `Vec<T>` and `Map<K, V>` check their contents. The
   error names the item: `values[1]`.
 - A record or enum field takes a value of that type, a Map to build it from,
-  or what a declared constructor or arrow takes. A record or variant of
-  another type fails (its fields aren't copied across), and so does any other
-  value, null included unless the field allows it.
+  or what a declared constructor or arrow takes. A variant that holds the
+  field's record builds that record: `Holder(ask: Status.Open(ask))` holds an
+  `Ask`. Any other record or variant of another type fails (its fields aren't
+  copied across), and so does any other value, null included unless the field
+  allows it.
 - A Map at an enum field builds the one variant it fits. At a closed enum, a
   Map that fits no variant, or more than one, fails. At an open enum it stays
   a Map, for a `_` arm.

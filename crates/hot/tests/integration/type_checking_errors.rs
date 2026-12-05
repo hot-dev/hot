@@ -6818,6 +6818,115 @@ r ov(Order.Draft(Draft({id: 1})))
         assert_eq!(codes(&errors), vec!["type-mismatch"], "{errors:?}");
     }
 
+    /// A variant that holds a record reads as it where the record is
+    /// declared: a field builds the record from it, in both constructor
+    /// forms and through `?` and `Vec`, and an annotation takes it. Another
+    /// record's field or annotation doesn't, and neither does a variant that
+    /// holds something else.
+    #[test]
+    fn record_payload_variant_fits_where_its_record_is_declared() {
+        let source = "::test ns
+Draft type { id: Int }
+Paid type { id: Int }
+Order enum { Draft(Draft), Note(Str) }
+Holder type { d: Draft }
+Opt type { d: Draft? }
+Many type { ds: Vec<Draft> }
+order Order.Draft(Draft({id: 1}))
+a Holder(d: Order.Draft(Draft({id: 1})))
+b Holder({d: Order.Draft(Draft({id: 1}))})
+c Opt(d: Order.Draft(Draft({id: 1})))
+e Many(ds: [Order.Draft(Draft({id: 1}))])
+f Draft(Order.Draft(Draft({id: 1})))
+in-body fn (): Int {
+  g: Draft Order.Draft(Draft({id: 1}))
+  g.id
+}
+";
+        let (errors, warnings) = check(source);
+        assert!(errors.is_empty(), "{errors:?}");
+        assert!(warnings.is_empty(), "{warnings:?}");
+
+        let source = "::test ns
+Draft type { id: Int }
+Paid type { id: Int }
+Order enum { Draft(Draft), Note(Str) }
+Holder type { d: Draft }
+PaidHolder type { p: Paid }
+a PaidHolder(p: Order.Draft(Draft({id: 1})))
+b Holder(d: Order.Note(\"n\"))
+in-body fn (): Int {
+  c: Paid Order.Draft(Draft({id: 1}))
+  c.id
+}
+";
+        let (errors, warnings) = check(source);
+        assert_eq!(
+            codes(&errors),
+            vec!["type-mismatch", "type-mismatch"],
+            "{errors:?}"
+        );
+        assert_eq!(
+            codes(&warnings),
+            vec!["annotation-mismatch"],
+            "{warnings:?}"
+        );
+    }
+
+    /// In a `Result.Err` arm the matched name holds what the Err carries,
+    /// not the type the name had before the match. The other arms keep
+    /// that type.
+    #[test]
+    fn result_err_arm_does_not_keep_the_subject_type() {
+        let source = "::test ns
+Item type { id: Str }
+mk fn (id: Str?): Item {
+  if(is-null(id), Result.Err(\"no id\"), Item({id: id}))
+}
+by-name fn (): Bool {
+  item mk(null)
+  match item {
+    Result.Err => { contains(item, \"no id\") }
+    _ => { false }
+  }
+}
+by-binding fn (): Bool {
+  item mk(null)
+  match item {
+    Result.Err (e) => { contains(e, \"no id\") }
+    _ => { false }
+  }
+}
+ok-arm fn (): Str {
+  item mk(\"a\")
+  match item {
+    Result.Err => { \"err\" }
+    Result.Ok => { item.id }
+  }
+}
+";
+        let (errors, warnings) = check(source);
+        assert!(errors.is_empty(), "{errors:?}");
+        assert!(warnings.is_empty(), "{warnings:?}");
+
+        let source = "::test ns
+Item type { id: Str }
+mk fn (id: Str?): Item {
+  if(is-null(id), Result.Err(\"no id\"), Item({id: id}))
+}
+default-arm fn (): Str {
+  item mk(\"a\")
+  match item {
+    Result.Err => { \"err\" }
+    _ => { item.nope }
+  }
+}
+";
+        let (errors, warnings) = check(source);
+        assert!(errors.is_empty(), "{errors:?}");
+        assert_eq!(codes(&warnings), vec!["unknown-field"], "{warnings:?}");
+    }
+
     /// A lone `Result.Ok` arm takes no `Err`, so the match may be null,
     /// whatever its subject.
     #[test]

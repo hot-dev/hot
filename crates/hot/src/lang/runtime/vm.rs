@@ -5952,31 +5952,20 @@ impl VirtualMachine {
     /// a record or variant of another type (a variant of another enum, for an
     /// enum), which no constructor of `type_name` is declared to take. The
     /// caller has tried a `existing -> type_name` arrow. A type over a
-    /// built-in one is read as the value it holds, and an `Ok` as its value.
+    /// built-in one is read as the value it holds, an `Ok` as its value, and
+    /// a variant that holds the record `type_name` as that record.
     fn refuses_foreign_tag(&mut self, type_name: &str, existing: &str) -> bool {
         use crate::lang::bytecode::{TagClass, TypeKind};
         if existing.starts_with("::hot::type/Result.") {
             return false;
         }
-        let canonical = |name: &str| -> String {
-            let mut name = name.to_string();
-            for _ in 0..32 {
-                match self.program.type_meta.get(&name).map(|meta| &meta.kind) {
-                    Some(TypeKind::Alias { target })
-                        if self.program.type_meta.contains_key(target.as_str()) =>
-                    {
-                        name = target.clone();
-                    }
-                    _ => break,
-                }
-            }
-            name
-        };
-        let (target, tag) = (canonical(type_name), canonical(existing));
+        let target = self.program.canonical_type_name(type_name);
+        let tag = self.program.canonical_type_name(existing);
         if tag == target
             || tag
                 .strip_prefix(target.as_str())
                 .is_some_and(|rest| rest.starts_with('.'))
+            || self.program.variant_holds_struct(existing, &target)
         {
             return false;
         }
