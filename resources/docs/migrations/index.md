@@ -36,6 +36,12 @@ $env:HOT_VERSION = "2.3.0"; irm https://get.hot.dev/install.ps1 | iex
 
 Pinned installs are useful when you need to finish database migrations with an older release line before moving to a newer major version.
 
+## Upgrading from Hot 3.0.21 to 3.0.22 {#upgrading-from-3-0-21-to-3-0-22}
+
+**No database migrations.** 3.0.22 runs on a 3.0.21 database as is. Replace the binaries and restart.
+
+If you are upgrading from 3.0.19 or earlier, redeploy any build that bundles an older package the stricter checks reject. Since 3.0.20 a worker checks every package a build bundles, and a deployed build stops compiling if one no longer passes. Known cases are `hot.dev/slack` before 1.2.3, `hot.dev/openai` before 1.3.0 and `hot.dev/supabase` before 1.1.0. Move the pins to the current versions, run `hot check`, and deploy again.
+
 ## Upgrading from Hot 3.0.20 to 3.0.21 {#upgrading-from-3-0-20-to-3-0-21}
 
 **No database migrations.** 3.0.21 runs on a 3.0.20 database as is. Replace the binaries and restart.
