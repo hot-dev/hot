@@ -77,6 +77,7 @@ croner = { workspace = true }
 english-to-cron = { workspace = true }
 humantime = { workspace = true }
 temporal_rs = { workspace = true }
+timezone_provider = { workspace = true }
 aes-gcm = { workspace = true }
 hkdf = { workspace = true }
 sha2 = { workspace = true }

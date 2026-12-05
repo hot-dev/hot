@@ -2,6 +2,7 @@
 //
 // Basic time functionality for testing and benchmarking
 
+use crate::lang::hot::time_zone::TZ;
 use crate::lang::hot::r#type::{HotResult, untype_recursive};
 use crate::val::Val;
 use crate::val::ValIndexMap;
@@ -1610,7 +1611,7 @@ fn zoned_datetime_to_val(zdt: &TemporalZonedDateTime) -> Val {
     );
     let tz_id = zdt
         .time_zone()
-        .identifier()
+        .identifier_with_provider(&*TZ)
         .unwrap_or_else(|_| "UTC".to_string());
     data.insert(Val::from("timezone"), Val::from(tz_id));
     data.insert(Val::from("offset"), Val::from(zdt.offset()));
@@ -1640,10 +1641,11 @@ pub fn zoned_date_time_from_string(args: &[Val]) -> HotResult<Val> {
         _ => return HotResult::Err(Val::from("zoned-date-time-from-string expects a string")),
     };
 
-    match TemporalZonedDateTime::from_utf8(
+    match TemporalZonedDateTime::from_utf8_with_provider(
         input.as_bytes(),
         Disambiguation::Compatible,
         OffsetDisambiguation::Reject,
+        &*TZ,
     ) {
         Ok(zdt) => HotResult::Ok(zoned_datetime_to_val(&zdt)),
         Err(e) => HotResult::Err(Val::from(format!("Failed to parse ZonedDateTime: {}", e))),
@@ -1675,14 +1677,19 @@ pub fn zoned_date_time_from_instant(args: &[Val]) -> HotResult<Val> {
         _ => return HotResult::Err(Val::from("Second argument must be a timezone string")),
     };
 
-    let time_zone = match TemporalTimeZone::try_from_str(tz_str) {
+    let time_zone = match TemporalTimeZone::try_from_str_with_provider(tz_str, &*TZ) {
         Ok(tz) => tz,
         Err(e) => {
             return HotResult::Err(Val::from(format!("Invalid timezone '{}': {}", tz_str, e)));
         }
     };
 
-    match TemporalZonedDateTime::try_new(epoch_nanos, time_zone, TemporalCalendar::default()) {
+    match TemporalZonedDateTime::try_new_with_provider(
+        epoch_nanos,
+        time_zone,
+        TemporalCalendar::default(),
+        &*TZ,
+    ) {
         Ok(zdt) => HotResult::Ok(zoned_datetime_to_val(&zdt)),
         Err(e) => HotResult::Err(Val::from(format!("Failed to create ZonedDateTime: {}", e))),
     }
@@ -1707,14 +1714,14 @@ pub fn zoned_date_time_from_plain_date_time(args: &[Val]) -> HotResult<Val> {
         _ => return HotResult::Err(Val::from("Second argument must be a timezone string")),
     };
 
-    let time_zone = match TemporalTimeZone::try_from_str(tz_str) {
+    let time_zone = match TemporalTimeZone::try_from_str_with_provider(tz_str, &*TZ) {
         Ok(tz) => tz,
         Err(e) => {
             return HotResult::Err(Val::from(format!("Invalid timezone '{}': {}", tz_str, e)));
         }
     };
 
-    match pdt.to_zoned_date_time(time_zone, Disambiguation::Compatible) {
+    match pdt.to_zoned_date_time_with_provider(time_zone, Disambiguation::Compatible, &*TZ) {
         Ok(zdt) => HotResult::Ok(zoned_datetime_to_val(&zdt)),
         Err(e) => HotResult::Err(Val::from(format!("Failed to create ZonedDateTime: {}", e))),
     }
@@ -1734,14 +1741,19 @@ pub fn now_zoned(args: &[Val]) -> HotResult<Val> {
         Err(e) => return HotResult::Err(Val::from(e)),
     };
 
-    let time_zone = match TemporalTimeZone::try_from_str(tz_str) {
+    let time_zone = match TemporalTimeZone::try_from_str_with_provider(tz_str, &*TZ) {
         Ok(tz) => tz,
         Err(e) => {
             return HotResult::Err(Val::from(format!("Invalid timezone '{}': {}", tz_str, e)));
         }
     };
 
-    match TemporalZonedDateTime::try_new(epoch_nanos, time_zone, TemporalCalendar::default()) {
+    match TemporalZonedDateTime::try_new_with_provider(
+        epoch_nanos,
+        time_zone,
+        TemporalCalendar::default(),
+        &*TZ,
+    ) {
         Ok(zdt) => HotResult::Ok(zoned_datetime_to_val(&zdt)),
         Err(e) => HotResult::Err(Val::from(format!("Failed to create ZonedDateTime: {}", e))),
     }
@@ -1771,9 +1783,9 @@ pub fn with_timezone(args: &[Val]) -> HotResult<Val> {
         _ => "UTC".to_string(),
     };
 
-    let old_tz = match TemporalTimeZone::try_from_str(&old_tz_str) {
+    let old_tz = match TemporalTimeZone::try_from_str_with_provider(&old_tz_str, &*TZ) {
         Ok(tz) => tz,
-        Err(_) => TemporalTimeZone::utc(),
+        Err(_) => TemporalTimeZone::utc_with_provider(&*TZ),
     };
 
     let new_tz_str = match &args[1] {
@@ -1781,7 +1793,7 @@ pub fn with_timezone(args: &[Val]) -> HotResult<Val> {
         _ => return HotResult::Err(Val::from("Second argument must be a timezone string")),
     };
 
-    let new_tz = match TemporalTimeZone::try_from_str(new_tz_str) {
+    let new_tz = match TemporalTimeZone::try_from_str_with_provider(new_tz_str, &*TZ) {
         Ok(tz) => tz,
         Err(e) => {
             return HotResult::Err(Val::from(format!(
@@ -1792,8 +1804,13 @@ pub fn with_timezone(args: &[Val]) -> HotResult<Val> {
     };
 
     // Reconstruct the original ZonedDateTime, then convert
-    match TemporalZonedDateTime::try_new(epoch_nanos, old_tz, TemporalCalendar::default()) {
-        Ok(zdt) => match zdt.with_timezone(new_tz) {
+    match TemporalZonedDateTime::try_new_with_provider(
+        epoch_nanos,
+        old_tz,
+        TemporalCalendar::default(),
+        &*TZ,
+    ) {
+        Ok(zdt) => match zdt.with_time_zone_with_provider(new_tz, &*TZ) {
             Ok(new_zdt) => HotResult::Ok(zoned_datetime_to_val(&new_zdt)),
             Err(e) => HotResult::Err(Val::from(format!("Failed to convert timezone: {}", e))),
         },

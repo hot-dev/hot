@@ -58,6 +58,7 @@ pub mod task;
 pub mod tcp;
 pub mod test;
 pub mod time;
+mod time_zone;
 pub mod tls;
 pub mod r#type;
 pub mod uri;
