@@ -5932,6 +5932,16 @@ impl TypeChecker {
     ) -> TypeExpr {
         let mut reads_through = false;
         let (payload, matched) = match (&arm.type_name, &arm.variant) {
+            // In a `Result.Err` arm the name holds what the Err carries,
+            // which no declaration types: not the success type the name
+            // had before the match.
+            (Some(_), Some(variant))
+                if arm.alternatives.is_empty()
+                    && variant == "Err"
+                    && self.atom_names_result(&arm.type_name, &arm.variant) =>
+            {
+                (Some(TypeExpr::Any), Some(TypeExpr::Any))
+            }
             (Some(type_name), Some(variant)) if arm.alternatives.is_empty() => {
                 let payload = self.variant_payload_type(type_name, variant);
                 // The name still holds the variant, which the VM dispatches

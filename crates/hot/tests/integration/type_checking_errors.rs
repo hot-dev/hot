@@ -6873,6 +6873,60 @@ in-body fn (): Int {
         );
     }
 
+    /// In a `Result.Err` arm the matched name holds what the Err carries,
+    /// not the type the name had before the match. The other arms keep
+    /// that type.
+    #[test]
+    fn result_err_arm_does_not_keep_the_subject_type() {
+        let source = "::test ns
+Item type { id: Str }
+mk fn (id: Str?): Item {
+  if(is-null(id), Result.Err(\"no id\"), Item({id: id}))
+}
+by-name fn (): Bool {
+  item mk(null)
+  match item {
+    Result.Err => { contains(item, \"no id\") }
+    _ => { false }
+  }
+}
+by-binding fn (): Bool {
+  item mk(null)
+  match item {
+    Result.Err (e) => { contains(e, \"no id\") }
+    _ => { false }
+  }
+}
+ok-arm fn (): Str {
+  item mk(\"a\")
+  match item {
+    Result.Err => { \"err\" }
+    Result.Ok => { item.id }
+  }
+}
+";
+        let (errors, warnings) = check(source);
+        assert!(errors.is_empty(), "{errors:?}");
+        assert!(warnings.is_empty(), "{warnings:?}");
+
+        let source = "::test ns
+Item type { id: Str }
+mk fn (id: Str?): Item {
+  if(is-null(id), Result.Err(\"no id\"), Item({id: id}))
+}
+default-arm fn (): Str {
+  item mk(\"a\")
+  match item {
+    Result.Err => { \"err\" }
+    _ => { item.nope }
+  }
+}
+";
+        let (errors, warnings) = check(source);
+        assert!(errors.is_empty(), "{errors:?}");
+        assert_eq!(codes(&warnings), vec!["unknown-field"], "{warnings:?}");
+    }
+
     /// A lone `Result.Ok` arm takes no `Err`, so the match may be null,
     /// whatever its subject.
     #[test]
