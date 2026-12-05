@@ -261,9 +261,9 @@ pub enum CompilerError {
     NonExhaustiveMatch {
         enum_name: String,
         missing_variants: Vec<String>,
-        /// True for a literal union, whose missing entries are rendered
-        /// values (`"medium"`, `2`, `null`) rather than variant names.
-        literal_values: bool,
+        /// What the subject is, which decides how the missing entries are
+        /// rendered and what the help says.
+        subject: MatchSubject,
         location: Option<ErrorLocation>,
     },
     /// A literal-union type was re-declared with mismatched openness, or
@@ -440,14 +440,27 @@ fn nested_placeholder_owner(function: &str) -> String {
     }
 }
 
+/// What a non-exhaustive `match` is on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MatchSubject {
+    /// A closed enum: the missing entries are its variants.
+    Enum,
+    /// A closed literal union: the missing entries are values (`"medium"`,
+    /// `2`, `null`).
+    LiteralUnion,
+    /// A union of records, enums or variants: the missing entries are the
+    /// members no arm takes.
+    TypeUnion,
+}
+
 /// The missing arms of a non-exhaustive match, as `` `Enum.Variant` `` or,
-/// for a literal union, `` `"value"` ``.
-fn format_missing_arms(enum_name: &str, missing: &[String], literal_values: bool) -> String {
+/// for a union, the value or the member as written.
+fn format_missing_arms(enum_name: &str, missing: &[String], subject: MatchSubject) -> String {
     missing
         .iter()
         .map(|v| {
             // A nullable subject's missing `null` arm.
-            if literal_values || v == "null" {
+            if subject != MatchSubject::Enum || v == "null" {
                 format!("`{}`", v)
             } else {
                 format!("`{}.{}`", enum_name, v)
@@ -1348,10 +1361,10 @@ impl fmt::Display for CompilerError {
             CompilerError::NonExhaustiveMatch {
                 enum_name,
                 missing_variants,
-                literal_values,
+                subject,
                 location,
             } => {
-                let missing = format_missing_arms(enum_name, missing_variants, *literal_values);
+                let missing = format_missing_arms(enum_name, missing_variants, *subject);
                 if let Some(loc) = location {
                     write!(
                         f,
@@ -2173,16 +2186,25 @@ impl CompilerErrors {
             CompilerError::NonExhaustiveMatch {
                 enum_name,
                 missing_variants,
-                literal_values,
+                subject,
                 ..
             } => {
-                let missing = format_missing_arms(enum_name, missing_variants, *literal_values);
-                let help = if *literal_values {
-                    "Closed literal unions require every value to be matched. \
-                     Either add the missing arms or add a `_` default arm."
-                } else {
-                    "Closed enums (`enum { ... }`) require every variant to be matched. \
-                     Either add the missing arms or add a `_` default arm."
+                let missing = format_missing_arms(enum_name, missing_variants, *subject);
+                let help = match subject {
+                    MatchSubject::LiteralUnion => {
+                        "Closed literal unions require every value to be matched. \
+                         Either add the missing arms or add a `_` default arm."
+                    }
+                    MatchSubject::TypeUnion => {
+                        "A `match` on a union of types needs an arm that takes every member. \
+                         Variant arms take an enum member only when the enum is closed and \
+                         they name every variant. Either add a type arm for each missing \
+                         member or add a `_` default arm."
+                    }
+                    MatchSubject::Enum => {
+                        "Closed enums (`enum { ... }`) require every variant to be matched. \
+                         Either add the missing arms or add a `_` default arm."
+                    }
                 };
                 report = report
                     .with_code("non-exhaustive-match")

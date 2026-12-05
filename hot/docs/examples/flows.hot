@@ -7,9 +7,9 @@
 
 add ::hot::math/add
 mul ::hot::math/mul
-gt ::hot::math/gt
-lt ::hot::math/lt
-gte ::hot::math/gte
+gt ::hot::cmp/gt
+lt ::hot::cmp/lt
+gte ::hot::cmp/gte
 eq ::hot::cmp/eq
 length ::hot::coll/length
 is-null ::hot::type/is-null
