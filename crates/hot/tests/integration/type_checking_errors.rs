@@ -6927,6 +6927,118 @@ default-arm fn (): Str {
         assert_eq!(codes(&warnings), vec!["unknown-field"], "{warnings:?}");
     }
 
+    /// An arm of a `cond`, `match` or `if` that is itself one has a union of
+    /// its own. The flow's type is one flat union, so an annotation that
+    /// names one of the inner alternatives is not reported: handing an Err
+    /// back from two levels of `is-err` checks is the ordinary way to
+    /// propagate it.
+    #[test]
+    fn nested_flow_arms_make_one_flat_union() {
+        let source = "::test ns
+Box type { n: Int }
+mk fn (s: Str): Box { Box({n: length(s)}) }
+name fn (i: Int): Str { Str(i) }
+by-cond fn (i: Int): Int {
+  a name(i)
+  cond {
+    is-err(a) => { a }
+    => {
+      b mk(a)
+      cond {
+        is-err(b) => { b }
+        => { b.n }
+      }
+    }
+  }
+}
+by-if fn (i: Int): Int {
+  a name(i)
+  cond {
+    is-err(a) => { a }
+    => {
+      b mk(a)
+      if(is-err(b), b, b.n)
+    }
+  }
+}
+by-match fn (i: Int): Int {
+  a name(i)
+  match a {
+    Result.Err => { a }
+    _ => {
+      b mk(a)
+      match b {
+        Result.Err => { b }
+        _ => { b.n }
+      }
+    }
+  }
+}
+";
+        let (errors, warnings) = check(source);
+        assert!(errors.is_empty(), "{errors:?}");
+        assert!(warnings.is_empty(), "{warnings:?}");
+
+        // No alternative, at any depth, is the annotation: still reported.
+        let source = "::test ns
+Box type { n: Int }
+mk fn (s: Str): Box { Box({n: length(s)}) }
+name fn (i: Int): Str { Str(i) }
+wrong fn (i: Int): Bool {
+  a name(i)
+  cond {
+    is-err(a) => { a }
+    => {
+      b mk(a)
+      cond {
+        is-err(b) => { b }
+        => { b.n }
+      }
+    }
+  }
+}
+";
+        let (errors, warnings) = check(source);
+        assert!(errors.is_empty(), "{errors:?}");
+        assert_eq!(
+            codes(&warnings),
+            vec!["annotation-mismatch"],
+            "{warnings:?}"
+        );
+    }
+
+    /// A non-exhaustive `match` on a union of types says so. It used to
+    /// carry the help for a literal union.
+    #[test]
+    fn union_of_types_match_is_reported_as_one() {
+        use hot::lang::errors::MatchSubject;
+        let source = "::test ns
+Media enum open { Image(Str) }
+Failure type { status: Int }
+load fn (path: Str): Media | Failure { Failure({status: 404}) }
+show fn (path: Str): Str {
+  got load(path)
+  match got {
+    Media.Image => { \"image\" }
+    Failure => { \"failure\" }
+  }
+}
+";
+        let (errors, _) = check(source);
+        assert_eq!(codes(&errors), vec!["non-exhaustive-match"], "{errors:?}");
+        assert!(
+            matches!(
+                &errors[0],
+                CompilerError::NonExhaustiveMatch {
+                    subject: MatchSubject::TypeUnion,
+                    missing_variants,
+                    ..
+                } if missing_variants == &vec!["Media".to_string()]
+            ),
+            "{errors:?}"
+        );
+    }
+
     /// A lone `Result.Ok` arm takes no `Err`, so the match may be null,
     /// whatever its subject.
     #[test]

@@ -9,7 +9,9 @@ use crate::lang::ast::{
 };
 use crate::lang::compiler::core_registry::CoreVariableRegistry;
 use crate::lang::compiler::local_names;
-use crate::lang::errors::{CompilerError, CompilerErrors, CompilerResult, ErrorLocation};
+use crate::lang::errors::{
+    CompilerError, CompilerErrors, CompilerResult, ErrorLocation, MatchSubject,
+};
 use crate::val::Val;
 use ahash::{AHashMap, AHashSet};
 use std::path::PathBuf;
@@ -2497,7 +2499,7 @@ impl TypeChecker {
                 self.errors.add(CompilerError::NonExhaustiveMatch {
                     enum_name: Self::short_type_name(&enum_fqn),
                     missing_variants: missing,
-                    literal_values: false,
+                    subject: MatchSubject::Enum,
                     location,
                 });
             }
@@ -2632,7 +2634,7 @@ impl TypeChecker {
             self.errors.add(CompilerError::NonExhaustiveMatch {
                 enum_name: short_name,
                 missing_variants: sorted,
-                literal_values: false,
+                subject: MatchSubject::Enum,
                 location,
             });
         }
@@ -2708,6 +2710,21 @@ impl TypeChecker {
                     members.push(other.clone());
                 }
             }
+        }
+    }
+
+    /// The union of a flow's arm types. An arm that is itself a flow has a
+    /// union of its own, so the members are flattened: a consumer that reads
+    /// the members (`warn_annotation_mismatch`) would otherwise meet a union
+    /// where it expects one alternative.
+    fn union_of_arms(types: Vec<TypeExpr>) -> TypeExpr {
+        let mut members = Vec::new();
+        for t in &types {
+            Self::flatten_union(t, &mut members);
+        }
+        match members.len() {
+            1 => members.remove(0),
+            _ => TypeExpr::Union(members),
         }
     }
 
@@ -2817,7 +2834,7 @@ impl TypeChecker {
             self.errors.add(CompilerError::NonExhaustiveMatch {
                 enum_name: shown.join(" | "),
                 missing_variants: missing,
-                literal_values: true,
+                subject: MatchSubject::TypeUnion,
                 location,
             });
         }
@@ -3428,7 +3445,7 @@ impl TypeChecker {
             self.errors.add(CompilerError::NonExhaustiveMatch {
                 enum_name: subject.name,
                 missing_variants: missing,
-                literal_values: true,
+                subject: MatchSubject::LiteralUnion,
                 location,
             });
         }
@@ -5472,8 +5489,12 @@ impl TypeChecker {
         if !self.type_is_definite(constraint) {
             return;
         }
+        // A union's members are read one by one, so a union among them is
+        // read as its own members.
+        let mut alternatives = Vec::new();
+        Self::flatten_union(inferred, &mut alternatives);
         let compatible = match inferred {
-            TypeExpr::Union(members) => members
+            TypeExpr::Union(_) => alternatives
                 .iter()
                 .any(|m| !self.type_is_definite(m) || self.may_be(constraint, m)),
             _ => {
@@ -10437,7 +10458,7 @@ impl TypeChecker {
                     0 => TypeExpr::Null,
                     1 if has_default => result_types[0].clone(),
                     1 => TypeExpr::Optional(Box::new(result_types[0].clone())),
-                    _ => TypeExpr::Union(result_types),
+                    _ => Self::union_of_arms(result_types),
                 }
             }
             FlowType::CondAll => {
@@ -10528,7 +10549,7 @@ impl TypeChecker {
                         false,
                     );
                 }
-                TypeExpr::Optional(Box::new(TypeExpr::Union(result_types)))
+                TypeExpr::Optional(Box::new(Self::union_of_arms(result_types)))
             }
             FlowType::CondAllShort => {
                 let result_types: Vec<TypeExpr> = flow
@@ -10556,7 +10577,7 @@ impl TypeChecker {
                 } else if result_types.len() == 1 {
                     TypeExpr::Optional(Box::new(result_types[0].clone()))
                 } else {
-                    TypeExpr::Union(result_types)
+                    Self::union_of_arms(result_types)
                 }
             }
             FlowType::MatchAll | FlowType::MatchAllShort => {
