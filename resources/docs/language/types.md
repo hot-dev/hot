@@ -268,7 +268,7 @@ Server(body)  // Err: constructor of `Server` at `port` expected Int, got Str
 - Unlike a parameter, `Vec<T>` and `Map<K, V>` check their contents: `Numbers type { values: Vec<Int> }` refuses `{values: [1, "x"]}`, and the error names `values[1]`.
 - A `Map<K, V>` field checks its keys too. JSON keys are strings, so a key that spells a number takes that number where `K` is numeric: `{"1": 2}` at `Map<Int, Int>` has the key `1`. Two keys that become one fail rather than losing an entry.
 - In a union, `Map<K, V>` comes after any record member, so data that builds the record is that record, whatever the order of the union.
-- A field typed as a record or enum takes a value of that type, a Map to build it from, or whatever a constructor it declares takes. A record or variant of another type fails unless an arrow such as `Paid -> Draft` converts it; its fields aren't copied across. Any other value fails, null included unless the field allows it.
+- A field typed as a record or enum takes a value of that type, a Map to build it from, or whatever a constructor it declares takes. A variant that holds the field's record builds that record: `Holder(ask: Status.Open(ask))` holds an `Ask`. Any other record or variant of another type fails unless an arrow such as `Paid -> Draft` converts it; its fields aren't copied across. Any other value fails, null included unless the field allows it.
 - A Map at an enum field builds the one variant it fits. At a closed enum, a Map that fits no variant, or more than one, fails. An open enum can have variants this program doesn't know, so there the Map stays as it is, for a `_` arm.
 - A `Vec<T>` or `Map<K, V>` of a record or enum treats each item or value as such a field: `Album type { photos: Map<Str, Photo> }` builds every value into a `Photo`, and a value that can't be one fails.
 - A failure inside a nested record, or a `Vec` or `Map` of records, is reported from the outermost record, with the whole path: `constructor of `Order` at `items[2].price` expected Dec, got Str`.
@@ -459,6 +459,15 @@ its fields read through to the payload. A unit variant has no payload:
 
 A union arm (`Reply.Steps | Reply.Declined =>`) and a type-level arm
 (`Reply =>`) keep the whole variant, since their payloads can differ.
+
+A variant that holds a record reads as that record. With `Status enum {
+Open(Ask) }`, a parameter, return type, annotated binding or collection that
+declares `Ask` takes a `Status.Open` as it is. The record's constraints are
+checked, and the value stays the variant. The record's constructor builds the
+record itself: `Ask(status)` is an `Ask`, and so is the field of
+`Holder(ask: status)`. An update such as `assoc` checks the value and keeps
+the variant. `is-type`, a `match` arm and overload dispatch stay exact: a
+`Status.Open` is a `Status`, never an `Ask`.
 
 Using the matched name as the payload fails at run time or gives a wrong
 value: `length(r)` counts the variant's own keys, and `${r}` shows

@@ -1,0 +1,250 @@
+// A variant that holds a record reads as that record. Its fields read
+// through, and a parameter, return, binding or collection that declares the
+// record takes the variant as it is, constraints checked, tag kept. The
+// record's constructor, called on the variant or building a field from it,
+// gives the record itself. `is-type`, `match` arms and overload dispatch stay
+// exact: the variant is its enum's, not the record's.
+::hot::test::variant-read-through ns
+meta ["test"]
+
+Positive type Int where gt(%, 0)
+Meters type Int
+
+Ask type {
+    step: Str,
+    hours: Positive?
+}
+
+Other type {
+    step: Str,
+    hours: Positive?
+}
+
+Range type {
+    low: Int,
+    high: Int
+} where lte(%.low, %.high)
+
+PlainAsk type {
+    step: Str
+}
+
+NonEmptyPlain type PlainAsk where gt(length(%.step), 0)
+
+FarAsk ::hot::test::variant-read-through::payloads/Ask
+
+Holder type {
+    ask: Ask
+}
+
+OptHolder type {
+    ask: Ask?
+}
+
+VecHolder type {
+    asks: Vec<Ask>
+}
+
+MapHolder type {
+    asks: Map<Str, Ask>
+}
+
+RefinedHolder type {
+    p: NonEmptyPlain
+}
+
+OtherHolder type {
+    o: Other
+}
+
+Status enum { Open(Ask), OpenAll(Vec<Ask>), Waiting(Ask), Plain(PlainAsk), Span(Range), Far(FarAsk), Done(Str) }
+
+Due enum { Days(Int), Never }
+
+Bird type {
+    species: Str,
+    wingspan: Positive
+}
+
+Animal enum open { Dog, Cat }
+Bird -> Animal.Bird
+
+// What the checker can't see through: a negative case must reach the runtime.
+unknown fn (v: Any): Any {
+    v
+}
+
+step-of fn (ask: Ask): Str {
+    ask.step
+}
+
+opt-step fn (ask: Ask?): Str {
+    if(is-null(ask), "none", ask.step)
+}
+
+union-step fn (ask: Ask | Str): Str {
+    if(is-str(ask), ask, ask.step)
+}
+
+refined-step fn (p: NonEmptyPlain): Str {
+    p.step
+}
+
+width fn (r: Range): Int {
+    sub(r.high, r.low)
+}
+
+species fn (b: Bird): Str {
+    b.species
+}
+
+far-step fn (ask: FarAsk): Str {
+    ask.step
+}
+
+echo fn (ask: Ask): Ask {
+    ask
+}
+
+other-step fn (o: Other): Str {
+    o.step
+}
+
+size fn (m: Map): Int {
+    length(m)
+}
+
+ov fn (s: Status): Str {
+    "status"
+}, (a: Ask): Str {
+    "ask"
+}
+
+opened fn match (s: Status): Vec<Ask> {
+    Status.Open (ask) => { [ask] }
+    Status.OpenAll (asks) => { asks }
+    _ => { [] }
+}
+
+key-of fn match (s: Status): Str {
+    Status.Open (ask) => { step-of(ask) }
+    Status.Waiting => { step-of(s) }
+    _ => { "" }
+}
+
+hold fn match (s: Status): Holder? {
+    Status.Open (ask) => { Holder(ask: ask) }
+    _ => { null }
+}
+
+review fn (): Ask {
+    Ask(step: "review", hours: 4)
+}
+
+test-parameter-takes-the-variant
+meta ["test"] fn () {
+    open Status.Open(review())
+
+    assert-eq("review", key-of(open), "an arm's binding passes as the record")
+    assert-eq("review", key-of(Status.Waiting(review())), "the matched name passes as the record")
+    assert-eq("review", step-of(open), "the variant itself passes as the record")
+    assert-eq("review", opt-step(open), "at an optional parameter")
+    assert-eq("review", union-step(open), "at a union parameter")
+}
+
+test-refinement-and-invariant-take-the-variant
+meta ["test"] fn () {
+    assert-eq("x", refined-step(Status.Plain(PlainAsk(step: "x"))),
+        "a refinement of the record takes the variant")
+    assert(is-err(refined-step(unknown(Status.Plain(PlainAsk(step: ""))))),
+        "and still checks its predicate")
+    assert-eq(3, width(Status.Span(Range(low: 1, high: 4))), "a record with a `where` takes the variant")
+}
+
+test-arrow-variant-reads-through
+meta ["test"] fn () {
+    assert-eq("Eagle", species(Animal.Bird({species: "Eagle", wingspan: 2})),
+        "an arrow's variant passes as the record it holds")
+}
+
+test-return-and-binding-keep-the-variant
+meta ["test"] fn () {
+    open Status.Open(review())
+    asks opened(open)
+    bound: Ask open
+
+    assert-eq(["review"], map(asks, %.step), "a returned Vec of the record takes the variant")
+    assert(is-type(first(asks), Status.Open), "which stays the variant")
+    assert(is-type(echo(open), Status.Open), "a returned record stays the variant")
+    assert(is-type(bound, Status.Open), "an annotated binding stays the variant")
+    assert-eq("review", bound.step, "and reads through")
+}
+
+test-constructor-builds-the-record
+meta ["test"] fn () {
+    open Status.Open(review())
+    ask Ask(open)
+    held hold(open)
+
+    assert(is-type(ask, Ask), "the record's constructor builds the record from the variant")
+    assert-eq(review(), ask, "with the variant's fields")
+    assert(is-type(held.ask, Ask), "a field builds the record from an arm's binding")
+    assert(is-type(Holder(ask: open).ask, Ask), "and from the variant")
+    assert(is-type(Holder({ask: open}).ask, Ask), "in the Map form too")
+    assert(is-type(OptHolder(ask: open).ask, Ask), "an optional field builds it")
+    assert-eq([true], map(VecHolder(asks: [open]).asks, is-type(%, Ask)), "a Vec field builds each")
+    assert(is-type(get(MapHolder(asks: {k: open}).asks, "k"), Ask), "a Map field builds each")
+    assert(is-type(RefinedHolder(p: Status.Plain(PlainAsk(step: "x"))).p, PlainAsk),
+        "a refined field builds the record")
+}
+
+test-update-checks-and-keeps-the-variant
+meta ["test"] fn () {
+    open Status.Open(review())
+    held assoc(Holder(ask: Ask(step: "a", hours: 1)), "ask", open)
+
+    // An update checks what it writes and builds nothing: a Map stays a Map
+    // there, and a variant the variant.
+    assert-eq("review", held.ask.step, "an update takes the variant at a field of its record")
+    assert(is-type(held.ask, Status.Open), "and keeps it")
+}
+
+test-imported-payload-is-not-its-namesake
+meta ["test"] fn () {
+    far unknown(Status.Far(FarAsk(step: "far", hours: 1)))
+
+    assert-eq("far", far-step(far), "a variant holding an imported record passes as it")
+    assert(is-err(step-of(far)), "and not as a record of the same name declared here")
+    assert(is-err(Ask(far)), "whose constructor refuses it")
+}
+
+test-the-variant-is-not-the-record
+meta ["test"] fn () {
+    open Status.Open(review())
+    kind match open {
+        Ask => { "ask" }
+        Status.Open => { "open" }
+        _ => { "other" }
+    }
+
+    assert(not(is-type(open, Ask)), "is-type is exact")
+    assert-eq("open", kind, "a match arm of the record doesn't take the variant")
+    assert-eq("status", ov(open), "overloads dispatch by the variant's tag")
+    assert(not(is-map(open)), "and the variant is no Map")
+}
+
+test-other-types-still-refuse-it
+meta ["test"] fn () {
+    open unknown(Status.Open(review()))
+
+    assert(is-err(other-step(open)), "a parameter of another record refuses the variant")
+    assert(is-err(Other(open)), "as does another record's constructor")
+    assert(is-err(OtherHolder(o: open)), "and a field of another record")
+    assert(is-err(size(open)), "a Map parameter refuses it")
+    assert(is-err(step-of(unknown(Status.Plain(PlainAsk(step: "x"))))),
+        "a variant holding another record is refused")
+    assert(is-err(step-of(unknown(Status.Done("d")))), "as is a variant holding no record")
+    assert(is-err(step-of(unknown(Due.Days(5)))), "and a variant of another enum")
+    assert(is-err(step-of(unknown(Other(step: "o", hours: 1)))), "and another record")
+    assert(is-err(Meters(unknown(Due.Days(5)))), "a type over a built-in one refuses a variant")
+}

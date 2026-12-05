@@ -5480,7 +5480,9 @@ impl TypeChecker {
                 if !self.type_is_definite(inferred) {
                     return;
                 }
+                // A variant reads as the record it holds.
                 self.may_be(constraint, inferred)
+                    || self.variant_reads_through_to(constraint, inferred)
             }
         };
         if compatible {
@@ -8129,7 +8131,9 @@ impl TypeChecker {
             let fits = self.types_are_compatible(expected, &precise)
                 || self.types_are_compatible(expected, given_type)
                 || self.coercion_available(given_type, expected)
-                || (is_number(given_type) && Self::accepts(expected, &is_number));
+                || (is_number(given_type) && Self::accepts(expected, &is_number))
+                // The constructor builds the record a variant holds.
+                || self.variant_reads_through_to(expected, given_type);
             if !fits {
                 self.report_constructor_mismatch(
                     fn_call,
@@ -9732,6 +9736,7 @@ impl TypeChecker {
     /// function's parameter check reads such a variant through to its
     /// payload (`takes-draft(Order.Draft(d))`); overload dispatch goes by the
     /// variant's tag, so only a function of one signature takes it this way.
+    /// A record's field takes it too, and builds the payload's record.
     fn variant_reads_through_to(&mut self, param: &TypeExpr, actual: &TypeExpr) -> bool {
         let Some((enum_fqn, variant)) =
             Self::type_expr_name(actual).and_then(|name| self.variant_type_parts(name))

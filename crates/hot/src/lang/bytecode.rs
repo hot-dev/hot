@@ -2826,6 +2826,54 @@ impl BytecodeProgram {
                 .unwrap_or(false)
     }
 
+    /// The declared type `name` comes to through aliases of declared types,
+    /// by its qualified name.
+    pub(crate) fn canonical_type_name(&self, name: &str) -> String {
+        let mut current = name;
+        for _ in 0..32 {
+            match self.type_meta.get(current).map(|meta| &meta.kind) {
+                Some(TypeKind::Alias { target })
+                    if self.type_meta.contains_key(target.as_str()) =>
+                {
+                    current = target;
+                }
+                _ => break,
+            }
+        }
+        current.to_string()
+    }
+
+    /// The record a variant holds (`::ns/Ask` for `Status.Open(Ask)`), by its
+    /// canonical name; `None` for any other tag or payload. The payload is
+    /// read in the enum's namespace when it isn't qualified.
+    pub(crate) fn variant_struct_payload(&self, variant_tag: &str) -> Option<String> {
+        let TypeKind::Variant {
+            enum_name,
+            payload: Some(payload),
+        } = self.resolved_type_kind(variant_tag)?
+        else {
+            return None;
+        };
+        let payload = payload.trim();
+        let qualified = match enum_name.rsplit_once('/') {
+            Some((ns, _)) if !payload.starts_with("::") => format!("{ns}/{payload}"),
+            _ => payload.to_string(),
+        };
+        [qualified.as_str(), payload].into_iter().find_map(|name| {
+            matches!(self.resolved_type_kind(name), Some(TypeKind::Struct { .. }))
+                .then(|| self.canonical_type_name(name))
+        })
+    }
+
+    /// Whether the tag `variant_tag` is a variant that holds the record
+    /// `expected`. Such a variant reads as the record: its fields read
+    /// through, a check of the record takes it as it is, and the record's
+    /// constructor builds the record from it.
+    pub(crate) fn variant_holds_struct(&self, variant_tag: &str, expected: &str) -> bool {
+        self.variant_struct_payload(variant_tag)
+            .is_some_and(|held| held == self.canonical_type_name(expected))
+    }
+
     /// The kind of the type `name` comes to through aliases of declared
     /// types: an alias of a record is a record.
     pub fn resolved_type_kind(&self, name: &str) -> Option<&TypeKind> {
