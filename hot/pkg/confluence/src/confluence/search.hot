@@ -1,0 +1,331 @@
+::confluence::search ns
+meta {
+    doc: """
+    Confluence Cloud CQL (Confluence Query Language) search over the v1
+    search endpoint (`GET /wiki/rest/api/search`, valid on both Basic auth
+    sites and the OAuth 2.0 3LO gateway) plus a pure `build-cql` query
+    builder and cursor pagination.
+    """
+}
+
+::api ::atlassian::api
+::auth ::atlassian::auth
+::conf ::confluence
+::re ::hot::regex
+
+SEARCH_PATH
+meta {
+    doc: """
+    Canonical Confluence Cloud CQL search path (`/wiki/rest/api/search`).
+
+    **Example**
+
+    ```hot
+    ::confluence::search/SEARCH_PATH  // "/wiki/rest/api/search"
+    ```
+    """
+}
+"/wiki/rest/api/search"
+
+DEFAULT_LIMIT
+meta {no-doc: true}
+25
+
+MAX_LIMIT
+meta {no-doc: true}
+50
+
+// ---------------------------------------------------------------------------
+// Pure CQL escaping & builder
+// ---------------------------------------------------------------------------
+
+escape-cql
+meta {
+    doc: """
+    Escape backslashes and double quotes for safe inclusion inside a
+    double-quoted CQL string literal (pure).
+
+    **Example**
+
+    ```hot
+    ::confluence::search/escape-cql("say \"hello\" \\ bye")  // "say \\\"hello\\\" \\\\ bye"
+    ```
+    """
+}
+fn (value: Str): Str {
+  value
+  |> ::re/replace-all("\\\\", "\\\\")
+  |> ::re/replace-all("\"", "\\\"")
+}
+
+quote-cql
+meta {
+    doc: """
+    Wrap a value in a properly escaped CQL double-quoted literal (pure).
+
+    **Example**
+
+    ```hot
+    ::confluence::search/quote-cql("ENG")  // "\"ENG\""
+    ```
+    """
+}
+fn (value: Any): Str {
+  `"${escape-cql(Str(value))}"`
+}
+
+format-id-atom
+meta {no-doc: true}
+fn (value: Any): Str {
+  s trim(Str(value))
+  if(::re/is-match(s, "^[0-9]+$"), s, quote-cql(s))
+}
+
+format-date-atom
+meta {no-doc: true}
+fn (value: Any): Str {
+  s trim(Str(value))
+  // Preserve CQL date functions like startOfWeek(), now("-7d"), endOfMonth()
+  if(::re/is-match(s, "^[A-Za-z][A-Za-z0-9_]*\\(.*\\)$"), s, quote-cql(s))
+}
+
+eq-or-in-clause
+meta {no-doc: true}
+fn (field: Str, value: Any, formatter: Fn): Str? {
+  cond {
+    is-null(value) => { null }
+    is-vec(value) => {
+      cleaned filter(value, (v) { not(::auth/is-blank-value(v)) })
+      cond {
+        is-empty(cleaned) => { null }
+        eq(length(cleaned), 1) => { `${field} = ${formatter(first(cleaned))}` }
+        => { `${field} IN (${join(map(cleaned, formatter), ", ")})` }
+      }
+    }
+
+    ::auth/is-blank-value(value) => { null }
+    => { `${field} = ${formatter(value)}` }
+  }
+}
+
+contains-clause
+meta {no-doc: true}
+fn (field: Str, value: Any): Str? {
+  cond {
+    ::auth/is-blank-value(value) => { null }
+    => { `${field} ~ ${quote-cql(trim(Str(value)))}` }
+  }
+}
+
+compare-date-clause
+meta {no-doc: true}
+fn (field: Str, op: Str, value: Any): Str? {
+  cond {
+    ::auth/is-blank-value(value) => { null }
+    => { `${field} ${op} ${format-date-atom(value)}` }
+  }
+}
+
+raw-clauses
+meta {no-doc: true}
+fn (value: Any): Vec {
+  cond {
+    is-null(value) => { [] }
+    is-vec(value) => {
+      map(filter(value, (v) { not(::auth/is-blank-value(v)) }), (v) { trim(Str(v)) })
+    }
+
+    ::auth/is-blank-value(value) => { [] }
+    => { [trim(Str(value))] }
+  }
+}
+
+build-cql
+meta {
+    doc: """
+    Build a Confluence Query Language (CQL) expression from a Map of
+    structured filters (pure). Strings are safely escaped and quoted;
+    `Vec` filters emit `IN (...)`; blank and `null` filters are omitted.
+
+    Supported filter keys:
+    - `space` - space key or `Vec` of space keys (`space = "ENG"` / `space IN (...)`)
+    - `space-type` - space type (`space.type = "global"`)
+    - `type` - content type or `Vec` (`"page"`, `"blogpost"`, `"comment"`, `"attachment"`)
+    - `title` - title contains (`title ~ "..."`)
+    - `title-exact` - exact title (`title = "..."`)
+    - `text` - full-text search (`text ~ "..."`)
+    - `label` or `labels` - label name or `Vec` (`label = "..."` / `label IN (...)`)
+    - `ancestor` - ancestor content ID or `Vec` (`ancestor = 12345`)
+    - `parent` - direct parent content ID or `Vec` (`parent = 12345`)
+    - `id` - content ID or `Vec` (`id = 12345`)
+    - `last-modified-after` / `lastModifiedAfter` - `lastModified >= ...` (dates quoted, CQL functions like `startOfWeek()` preserved)
+    - `last-modified-before` / `lastModifiedBefore` - `lastModified <= ...`
+    - `created-after` / `createdAfter` - `created >= ...`
+    - `created-before` / `createdBefore` - `created <= ...`
+    - `raw` / `clauses` - raw CQL clause string or `Vec` of clauses appended with `AND`
+    - `order-by` / `orderBy` - trailing `ORDER BY ...` clause (e.g. `"lastModified desc"`)
+
+    **Example**
+
+    ```hot
+    ::confluence::search/build-cql({
+      space: "ENG",
+      type: "page",
+      labels: ["runbook", "prod"],
+      text: "rollback",
+      order-by: "lastModified desc"
+    })
+    // "space = \"ENG\" AND type = \"page\" AND label IN (\"runbook\", \"prod\") AND text ~ \"rollback\" ORDER BY lastModified desc"
+    ```
+    """
+}
+fn (filters: Map): Str {
+  label-val or(get(filters, "label"), get(filters, "labels"))
+  mod-after or(get(filters, "last-modified-after"), get(filters, "lastModifiedAfter"))
+  mod-before or(get(filters, "last-modified-before"), get(filters, "lastModifiedBefore"))
+  created-after or(get(filters, "created-after"), get(filters, "createdAfter"))
+  created-before or(get(filters, "created-before"), get(filters, "createdBefore"))
+  order-by or(get(filters, "order-by"), get(filters, "orderBy"))
+
+  structured filter([
+    eq-or-in-clause("space", get(filters, "space"), quote-cql),
+    eq-or-in-clause("space.type", get(filters, "space-type"), quote-cql),
+    eq-or-in-clause("type", get(filters, "type"), quote-cql),
+    eq-or-in-clause("id", get(filters, "id"), format-id-atom),
+    eq-or-in-clause("ancestor", get(filters, "ancestor"), format-id-atom),
+    eq-or-in-clause("parent", get(filters, "parent"), format-id-atom),
+    eq-or-in-clause("label", label-val, quote-cql),
+    eq-or-in-clause("title", get(filters, "title-exact"), quote-cql),
+    contains-clause("title", get(filters, "title")),
+    contains-clause("text", get(filters, "text")),
+    compare-date-clause("lastModified", ">=", mod-after),
+    compare-date-clause("lastModified", "<=", mod-before),
+    compare-date-clause("created", ">=", created-after),
+    compare-date-clause("created", "<=", created-before)
+  ], is-some)
+
+  extra concat(raw-clauses(get(filters, "raw")), raw-clauses(get(filters, "clauses")))
+  all-clauses concat(structured, extra)
+  body join(all-clauses, " AND ")
+  cond {
+    is-empty(body) => { "" }
+    ::auth/is-blank-value(order-by) => { body }
+    => { `${body} ORDER BY ${trim(Str(order-by))}` }
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Query preparation & API calls
+// ---------------------------------------------------------------------------
+
+search-params
+meta {
+    doc: """
+    Build the query parameter Map for `GET /wiki/rest/api/search` (pure):
+    attaches `cql`, strips `atlassian-core` credential keys and `null`
+    values, and JSON-encodes `cqlcontext` when passed as a Map.
+
+    **Example**
+
+    ```hot
+    ::confluence::search/search-params("type = page", {limit: 10, cqlcontext: {spaceKey: "ENG"}, cursor: null})
+    // {cql: "type = page", limit: 10, cqlcontext: "{\"spaceKey\":\"ENG\"}"}
+    ```
+    """
+}
+fn
+(cql: Str): Map {
+  search-params(cql, {}, {})
+},
+(cql: Str, params: Map): Map {
+  search-params(cql, params, {})
+},
+(cql: Str, params: Map, opts: Map): Map {
+  base ::conf/query-params(params, opts)
+  ctx-val get(base, "cqlcontext")
+  encoded-ctx cond {
+    is-null(ctx-val) => { null }
+    is-map(ctx-val) => { to-json(::api/compact(untype(ctx-val))) }
+    => { Str(ctx-val) }
+  }
+
+  filter-vals({
+    ...base,
+    cql: trim(cql),
+    cqlcontext: encoded-ctx
+  }, is-some)
+}
+
+search-cql
+meta {
+    doc: """
+    `GET /wiki/rest/api/search` - Execute one page of a Confluence CQL
+    search (works on both Basic auth sites and the OAuth 2.0 3LO gateway).
+
+    Common `params`:
+    - `limit` - page size (default 25, max 50; capped at 25 with heavy expands)
+    - `cursor` - opaque pagination cursor from `_links.next`
+    - `cqlcontext` - Map or JSON string providing CQL context (e.g. `{spaceKey: "ENG"}`)
+    - `excerpt` - `"highlight"`, `"indexed"`, `"none"`, `"highlight_unescaped"`, `"indexed_unescaped"`
+    - `expand` - string or `Vec` of properties to expand (e.g. `["content.space", "content.version"]`)
+    - `includeArchivedSpaces`, `excludeCurrentSpaces` - `Bool`
+
+    **Example**
+
+    ```hot
+    res ::confluence::search/search-cql("type = page AND space = \"ENG\"", {limit: 10})
+    map(res.results, %.title)
+    ```
+    """
+}
+fn
+(cql: Str): Map {
+  search-cql(cql, {}, {})
+},
+(cql: Str, params: Map): Map {
+  search-cql(cql, params, {})
+},
+(cql: Str, params: Map, opts: Map): Map {
+  cond {
+    ::auth/is-blank-value(cql) => { err("confluence: search-cql requires a non-blank cql query") }
+    => {
+      ::conf/call("GET", SEARCH_PATH, search-params(cql, params, opts), null, ::conf/cred-opts(params, opts))
+    }
+  }
+}
+
+search-all-cql
+meta {
+    doc: """
+    Cursor-paginate `GET /wiki/rest/api/search` across `_links.next` cursors,
+    collecting all matching search results (or up to `max-results` when
+    non-null). Stops immediately and propagates `Err` if any page fails.
+
+    **Example**
+
+    ```hot
+    cql ::confluence::search/build-cql({space: "ENG", type: "page", text: "architecture"})
+    hits ::confluence::search/search-all-cql(cql, {limit: 25}, 50)
+    map(hits, %.title)
+    ```
+    """
+}
+fn
+(cql: Str): Vec {
+  search-all-cql(cql, {}, null, {})
+},
+(cql: Str, params: Map): Vec {
+  search-all-cql(cql, params, null, {})
+},
+(cql: Str, params: Map, max-results: Int?): Vec {
+  search-all-cql(cql, params, max-results, {})
+},
+(cql: Str, params: Map, max-results: Int?, opts: Map): Vec {
+  cond {
+    ::auth/is-blank-value(cql) => { err("confluence: search-all-cql requires a non-blank cql query") }
+    => {
+      q search-params(cql, params, opts)
+      ::conf/paginate-cursor(SEARCH_PATH, q, max-results, DEFAULT_LIMIT, MAX_LIMIT, ::conf/cred-opts(params, opts))
+    }
+  }
+}

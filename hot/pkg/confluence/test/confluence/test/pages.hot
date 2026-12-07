@@ -1,0 +1,285 @@
+::confluence::test::pages ns
+meta ["test"]
+
+// Hermetic tests for ::confluence::pages: paths, body builders, compacting,
+// ADF & storage XHTML plain-text extraction, validation, and pagination.
+
+::adf ::atlassian::adf
+::api ::atlassian::api
+::conf ::confluence
+::pages ::confluence::pages
+
+test-page-and-subresource-paths
+meta ["test"] fn () {
+  assert-eq("/wiki/api/v2/pages/123456", ::pages/page-path("123456"))
+  assert-eq("/wiki/api/v2/pages/123456", ::pages/page-path(123456))
+  assert-eq("/wiki/api/v2/pages/123456/versions", ::pages/page-versions-path("123456"))
+  assert-eq("/wiki/api/v2/pages/123456/versions/4", ::pages/page-version-path("123456", 4))
+  assert-eq("/wiki/api/v2/pages/123456/labels", ::pages/page-labels-path("123456"))
+  assert-eq("/wiki/api/v2/pages/123456/attachments", ::pages/page-attachments-path("123456"))
+  assert-eq("/wiki/api/v2/attachments/att62750736", ::pages/attachment-path("att62750736"))
+  assert-eq("/wiki/api/v2/attachments/att%2F1", ::pages/attachment-path("att/1"))
+  assert-eq("/wiki/api/v2/pages/123456/footer-comments", ::pages/page-footer-comments-path("123456"))
+  assert-eq("/wiki/api/v2/pages/123456/inline-comments", ::pages/page-inline-comments-path("123456"))
+
+  assert-eq(
+    "/wiki/download/attachments/123456/spec.pdf?version=1",
+    ::pages/attachment-download-path({downloadLink: "/download/attachments/123456/spec.pdf?version=1"})
+  )
+  assert-eq(
+    "/wiki/download/attachments/123456/spec.pdf",
+    ::pages/attachment-download-path({_links: {download: "/download/attachments/123456/spec.pdf"}})
+  )
+  assert(is-null(::pages/attachment-download-path({id: "att1"})))
+}
+
+test-format-body-adf-and-storage
+meta ["test"] fn () {
+  // ADF doc Map -> representation: atlas_doc_format, value: JSON-encoded string
+  doc ::adf/doc([::adf/heading(2, "Overview"), ::adf/paragraph("Ship it.")])
+  from-adf ::pages/format-body(doc)
+  assert-eq("atlas_doc_format", from-adf.representation)
+  assert(is-str(from-adf.value), "Confluence v2 requires atlas_doc_format value to be a JSON string")
+  assert-eq(doc, from-json(from-adf.value))
+
+  // Explicit {representation: "atlas_doc_format", value: Map} also stringifies value
+  explicit-map ::pages/format-body({representation: "atlas_doc_format", value: doc})
+  assert-eq("atlas_doc_format", explicit-map.representation)
+  assert(is-str(explicit-map.value))
+  assert-eq(doc, from-json(explicit-map.value))
+
+  // Explicit {representation: "atlas_doc_format", value: Str} preserved verbatim
+  raw-json to-json(doc)
+  explicit-str ::pages/format-body({representation: "atlas_doc_format", value: raw-json})
+  assert-eq(raw-json, explicit-str.value)
+
+  // Plain string defaults to storage XHTML
+  from-str ::pages/format-body("<p>Hello</p>")
+  assert-eq({representation: "storage", value: "<p>Hello</p>"}, from-str)
+
+  // 2-arity explicit representation
+  assert-eq({representation: "storage", value: "<p>Hi</p>"}, ::pages/format-body("storage", "<p>Hi</p>"))
+  assert(is-str(::pages/format-body("atlas_doc_format", doc).value))
+
+  // GET-style nested body object
+  assert-eq(
+    {representation: "storage", value: "<p>Copied</p>"},
+    ::pages/format-body({storage: {representation: "storage", value: "<p>Copied</p>"}})
+  )
+
+  assert(is-null(::pages/format-body(null)))
+}
+
+test-build-create-and-update-page-bodies
+meta ["test"] fn () {
+  doc ::adf/doc([::adf/paragraph("Initial content")])
+
+  // Create page: kebab-case aliases, default status, null stripping, ADF stringification
+  created ::pages/build-create-page-body({
+    space-id: 9867790169,
+    title: "Architecture",
+    parent-id: null,
+    subtype: null,
+    body: doc
+  })
+  assert-eq("9867790169", created.spaceId)
+  assert-eq("current", created.status)
+  assert-eq("Architecture", created.title)
+  assert(not(in("parentId", keys(created))), "null parentId stripped")
+  assert(not(in("parent-id", keys(created))), "kebab alias removed")
+  assert(not(in("space-id", keys(created))), "kebab alias removed")
+  assert(not(in("subtype", keys(created))), "null subtype stripped")
+  assert-eq("atlas_doc_format", created.body.representation)
+  assert-eq(doc, from-json(created.body.value))
+
+  // Missing spaceId fails
+  assert(is-err(::pages/build-create-page-body({title: "No space"})))
+  assert(is-err(::pages/build-create-page-body({spaceId: "  ", title: "Blank space"})))
+
+  // Update page with version object
+  updated ::pages/build-update-page-body("123456", {
+    title: "Architecture v2",
+    body: "<p>Updated</p>",
+    parentId: null,
+    version: {number: 2, message: "Refined diagram"}
+  })
+  assert-eq("123456", updated.id)
+  assert-eq("current", updated.status)
+  assert-eq("Architecture v2", updated.title)
+  assert-eq({representation: "storage", value: "<p>Updated</p>"}, updated.body)
+  assert-eq({number: 2, message: "Refined diagram"}, updated.version)
+  assert(not(in("parentId", keys(updated))))
+
+  // Update page with integer version shorthand
+  short-ver ::pages/build-update-page-body(123456, {
+    title: "Architecture v3",
+    body: doc,
+    version: 3,
+    version-message: "Major rewrite"
+  })
+  assert-eq("123456", short-ver.id)
+  assert-eq({number: 3, message: "Major rewrite"}, short-ver.version)
+  assert-eq("atlas_doc_format", short-ver.body.representation)
+
+  // Update page validation errors
+  assert(is-err(::pages/build-update-page-body("", {title: "T", body: "<p>x</p>", version: 2})))
+  assert(is-err(::pages/build-update-page-body("123", {title: "T", body: "<p>x</p>"})))
+  assert(is-err(::pages/build-update-page-body("123", {title: "T", body: "<p>x</p>", version: {number: 0}})))
+  assert(is-err(::pages/build-update-page-body("123", {title: "", body: "<p>x</p>", version: 2})))
+  assert(is-err(::pages/build-update-page-body("123", {title: "T", version: 2})))
+}
+
+test-build-comment-bodies
+meta ["test"] fn () {
+  doc ::adf/doc([::adf/paragraph("Looks great!")])
+  footer ::pages/build-footer-comment-body({page-id: "123456", blogPostId: null, body: doc})
+  assert-eq("123456", footer.pageId)
+  assert(not(in("blogPostId", keys(footer))))
+  assert(not(in("page-id", keys(footer))))
+  assert-eq("atlas_doc_format", footer.body.representation)
+  assert-eq(doc, from-json(footer.body.value))
+
+  reply ::pages/build-footer-comment-body({parentCommentId: "999", body: "<p>Agreed.</p>"})
+  assert-eq("999", reply.parentCommentId)
+  assert-eq({representation: "storage", value: "<p>Agreed.</p>"}, reply.body)
+
+  assert(is-err(::pages/build-footer-comment-body({body: "<p>No target</p>"})))
+  assert(is-err(::pages/build-footer-comment-body({pageId: "123"})))
+
+  inline ::pages/build-inline-comment-body({
+    pageId: "123456",
+    body: "<p>Verify SLA</p>",
+    inline-comment-properties: {textSelection: "99.9%", textSelectionMatchCount: 1, textSelectionMatchIndex: 0, extra: null}
+  })
+  assert-eq("123456", inline.pageId)
+  assert-eq({textSelection: "99.9%", textSelectionMatchCount: 1, textSelectionMatchIndex: 0}, inline.inlineCommentProperties)
+  assert(not(in("inline-comment-properties", keys(inline))))
+
+  assert(is-err(::pages/build-inline-comment-body({body: "<p>No target</p>"})))
+  assert(is-err(::pages/build-inline-comment-body({pageId: "123"})))
+}
+
+test-page-text-from-adf
+meta ["test"] fn () {
+  adf-doc ::adf/doc([
+    ::adf/heading(2, "Incident Summary"),
+    ::adf/paragraph(["Assigned to ", {type: "mention", attrs: {id: "u1", text: "@Ada"}}]),
+    ::adf/bullet-list(["Root cause identified", "Fix deployed"])
+  ])
+
+  // Real Confluence v2 GET response: body.atlas_doc_format.value is a JSON string
+  v2-page {
+    id: "123456",
+    title: "Postmortem",
+    body: {
+      atlas_doc_format: {
+        representation: "atlas_doc_format",
+        value: to-json(adf-doc)
+      }
+    }
+  }
+
+  expected "Incident Summary\n\nAssigned to @Ada\n\n- Root cause identified\n- Fix deployed"
+  assert-eq(expected, ::pages/page-text(v2-page))
+
+  // Already-decoded ADF Map inside value
+  decoded-page {body: {atlas_doc_format: {value: adf-doc}}}
+  assert-eq(expected, ::pages/page-text(decoded-page))
+
+  // Direct ADF doc node
+  assert-eq(expected, ::pages/page-text(adf-doc))
+
+  // Direct {representation, value} body object
+  assert-eq(expected, ::pages/page-text({representation: "atlas_doc_format", value: to-json(adf-doc)}))
+}
+
+test-page-text-and-strip-storage-xhtml
+meta ["test"] fn () {
+  storage """
+  <!-- internal note -->
+  <style>.hidden { display: none; }</style>
+  <script>alert('x')</script>
+  <h2>Overview</h2>
+  <p>Hello <strong>world</strong> &amp; welcome! Check &lt;tag&gt; &quot;quoted&quot; &#39;single&#39; &amp;lt;literal&amp;gt;.</p>
+  <p>Line one<br/>Line two</p>
+  <ul><li><p>First item</p></li><li>Second item</li></ul>
+  <table><tbody><tr><th>Service</th><th>Owner</th></tr><tr><td>API</td><td>Platform</td></tr></tbody></table>
+  <ac:structured-macro ac:name="code"><ac:parameter ac:name="language">hot</ac:parameter><ac:plain-text-body><![CDATA[add(1, 2)]]></ac:plain-text-body></ac:structured-macro>
+  <ac:task-list><ac:task><ac:task-id>1</ac:task-id><ac:task-status>complete</ac:task-status><ac:task-body>Verify backups</ac:task-body></ac:task></ac:task-list>
+  """
+
+  text ::pages/page-text({id: "1", body: {storage: {representation: "storage", value: storage}}})
+  assert(contains(text, "Overview"), "heading extracted")
+  assert(contains(text, "Hello world & welcome! Check <tag> \"quoted\" 'single' &lt;literal&gt;."), "entities decoded safely without double-decoding &amp;lt;")
+  assert(contains(text, "Line one\nLine two"), "br preserved as newline")
+  assert(contains(text, "- First item"), "list item with inner paragraph preserved")
+  assert(contains(text, "- Second item"), "plain list item preserved")
+  assert(contains(text, "Service | Owner"), "table header row formatted")
+  assert(contains(text, "API | Platform"), "table body row formatted")
+  assert(contains(text, "add(1, 2)"), "CDATA macro body extracted")
+  assert(not(contains(text, "language")), "macro parameter metadata stripped")
+  assert(not(contains(text, "internal note")), "HTML comment stripped")
+  assert(not(contains(text, "display: none")), "style stripped")
+  assert(not(contains(text, "alert")), "script stripped")
+  assert(contains(text, "Verify backups"), "task body preserved")
+  assert(not(contains(text, "complete")), "task status metadata stripped")
+
+  // Fallback to view representation
+  view-page {body: {view: {representation: "view", value: "<p>Rendered&nbsp;view</p>"}}}
+  assert-eq("Rendered view", ::pages/page-text(view-page))
+
+  // Empty & null inputs
+  assert-eq("", ::pages/page-text(null))
+  assert-eq("", ::pages/page-text({}))
+  assert-eq("", ::pages/page-text({body: {}}))
+  assert-eq("", ::pages/strip-storage-html("   "))
+}
+
+test-page-validation-and-auth-errors
+meta ["test"] fn () {
+  assert(is-err(::pages/get-page("")))
+  assert(is-err(::pages/delete-page("   ")))
+  assert(is-err(::pages/list-versions("")))
+  assert(is-err(::pages/get-version("123", 0)))
+  assert(is-err(::pages/get-version("123", -1)))
+  assert(is-err(::pages/list-labels("")))
+  assert(is-err(::pages/list-attachments("")))
+  assert(is-err(::pages/get-attachment("")))
+  assert(is-err(::pages/download-attachment({id: "att1"})), "missing downloadLink fails")
+  assert(is-err(::pages/list-footer-comments("")))
+  assert(is-err(::pages/list-inline-comments("")))
+
+  // Blank explicit credential fails closed
+  e1 ::pages/get-page("123", {"body-format": "storage"}, {token: ""})
+  assert(is-err(e1))
+  assert(contains(err-message(e1), "token"))
+
+  e2 ::pages/create-page("9867790169", "Spec", "<p>Hi</p>", {base-url: "https://evil.example"})
+  assert(is-err(e2))
+  assert(contains(err-message(e2), "base-url"))
+
+  // Zero limit returns [] without HTTP calls
+  assert-eq([], ::pages/list-all-pages({}, 0))
+  assert-eq([], ::pages/list-all-versions("123", {}, 0))
+  assert-eq([], ::pages/list-all-labels("123", {}, 0))
+  assert-eq([], ::pages/list-all-attachments("123", {}, 0))
+  assert-eq([], ::pages/list-all-footer-comments("123", {}, 0))
+  assert-eq([], ::pages/list-all-inline-comments("123", {}, 0))
+}
+
+test-pages-cursor-pagination-over-fake-fetcher
+meta ["test"] fn () {
+  versions-pages {
+    "": {results: [{number: 3}, {number: 2}], _links: {next: "/wiki/api/v2/pages/123/versions?limit=2&cursor=v2"}},
+    "v2": {results: [{number: 1}], _links: {}}
+  }
+
+  fetch (cursor) {
+    step ::conf/next-page-request(::pages/page-versions-path("123"), {limit: 2}, cursor)
+    assert-eq("/wiki/api/v2/pages/123/versions", step.path)
+    get(versions-pages, or(get(step.query, "cursor"), ""))
+  }
+
+  assert-eq([3, 2, 1], map(::api/collect-cursor(fetch, "results"), %.number))
+  assert-eq([3, 2], map(::api/collect-cursor(fetch, "results", 2), %.number))
+}

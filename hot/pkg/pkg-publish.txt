@@ -62,7 +62,9 @@ oauth2
 
 # Developer Workflow
 atlassian-core
+confluence
 github
+jira
 linear
 
 # CRM
@@ -133,8 +135,10 @@ whisper
 # Documents & File Storage
 microsoft-graph
 microsoft-onedrive
+microsoft-outlook
 microsoft-sharepoint
 microsoft-excel
+docusign
 dropbox
 box
 
@@ -143,6 +147,8 @@ persona
 middesk
 sumsub
 cipherowl
+vanta
+drata
 ofac
 oig-leie
 uk-sanctions

@@ -1,0 +1,86 @@
+::confluence::integration::read-only ns
+meta ["test"]
+
+// =============================================================================
+// Integration smoke tests (live Confluence Cloud, strictly read-only)
+// =============================================================================
+// Configure one of the credential sets listed in ::confluence::integration::ctx.
+// Optional: CONFLUENCE_TEST_SPACE_KEY and/or CONFLUENCE_TEST_PAGE_ID.
+// When no credentials are set in the environment, each test records a clean
+// skip and passes.
+
+::ctx ::confluence::integration::ctx
+::pages ::confluence::pages
+::search ::confluence::search
+::spaces ::confluence::spaces
+
+test-spaces-and-pages-read-only
+meta ["test"] fn () {
+  cond {
+    not(::ctx/configured()) => {
+      ::ctx/skip("Atlassian credentials are not set (ATLASSIAN_EMAIL + ATLASSIAN_API_TOKEN + ATLASSIAN_SITE, or OAuth env vars)")
+    }
+    => {
+      space-key ::hot::ctx/get("confluence.test.space-key")
+      params if(is-some(space-key), {keys: [space-key], limit: 5}, {limit: 5})
+      res ::spaces/list-spaces(params)
+      assert(not(is-err(res)), `list-spaces should succeed: ${if-err(res, err-message)}`)
+      assert(is-vec(get(res, "results")), "list-spaces should return a results Vec")
+
+      spaces or(get(res, "results"), [])
+      cond {
+        not(is-empty(spaces)) => {
+          first-space first(spaces)
+          fetched ::spaces/get-space(first-space.id)
+          assert(not(is-err(fetched)), `get-space should succeed: ${if-err(fetched, err-message)}`)
+          assert-eq(first-space.id, fetched.id)
+
+          sp-pages ::spaces/list-space-pages(first-space.id, {limit: 5})
+          assert(not(is-err(sp-pages)), `list-space-pages should succeed: ${if-err(sp-pages, err-message)}`)
+          assert(is-vec(get(sp-pages, "results")), "list-space-pages should return results")
+        }
+        => { null }
+      }
+    }
+  }
+}
+
+test-page-text-and-cql-search-read-only
+meta ["test"] fn () {
+  cond {
+    not(::ctx/configured()) => {
+      ::ctx/skip("Atlassian credentials are not set")
+    }
+    => {
+      page-id ::hot::ctx/get("confluence.test.page-id")
+      cql ::search/build-cql({type: "page"})
+      hits ::search/search-cql(cql, {limit: 5})
+      assert(not(is-err(hits)), `search-cql should succeed: ${if-err(hits, err-message)}`)
+      assert(is-vec(get(hits, "results")), "search-cql should return a results Vec")
+
+      target-id cond {
+        is-some(page-id) => { page-id }
+        not(is-empty(or(get(hits, "results"), []))) => {
+          first-hit first(get(hits, "results"))
+          get(or(get(first-hit, "content"), {}), "id")
+        }
+        => { null }
+      }
+
+      cond {
+        is-some(target-id) => {
+          page ::pages/get-page(target-id, {"body-format": "atlas_doc_format"})
+          assert(not(is-err(page)), `get-page should succeed: ${if-err(page, err-message)}`)
+          assert(is-str(::pages/page-text(page)), "page-text should return a Str")
+
+          versions ::pages/list-versions(target-id, {limit: 5})
+          assert(not(is-err(versions)), `list-versions should succeed: ${if-err(versions, err-message)}`)
+
+          labels ::pages/list-labels(target-id, {limit: 5})
+          assert(not(is-err(labels)), `list-labels should succeed: ${if-err(labels, err-message)}`)
+        }
+        => { null }
+      }
+    }
+  }
+}

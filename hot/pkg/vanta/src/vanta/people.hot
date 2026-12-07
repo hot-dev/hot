@@ -1,0 +1,101 @@
+::vanta::people ns
+meta {
+    doc: """
+    Vanta personnel compliance records (`/v1/people`): list current or former
+    employees and contractors and inspect onboarding/offboarding task status.
+
+    Person records contain PII (names, email addresses, employment dates).
+    API errors are redacted automatically by `::vanta::api`, and you should
+    avoid logging raw person records.
+
+    Every function takes an optional trailing `opts` Map for per-call
+    credentials (see `::vanta::api/resolve`).
+    """
+}
+
+::api ::vanta::api
+
+seg ::vanta::api/seg
+require-id ::vanta::api/require-id
+
+list-people
+meta {
+    doc: """
+    GET /v1/people - Retrieve one page of people tracked in Vanta. Returns
+    Vanta's `{results: {data, pageInfo}}` envelope.
+
+    `params` (all optional):
+    - `employmentStatus`: `"CURRENT"`, `"FORMER"`, etc.
+    - `q`: partial match against name or email address
+    - `pageSize`: items per page (1 to 100)
+    - `pageCursor`: pagination cursor
+
+    **Example**
+
+    ```hot
+    page ::vanta::people/list-people({employmentStatus: "CURRENT", pageSize: 50})
+    ::vanta::api/page-data(page)
+    ```
+    """
+}
+fn
+(): Map {
+  list-people({}, {})
+},
+(params: Map): Map {
+  list-people(params, {})
+},
+(params: Map, opts: Map): Map {
+  ::api/list-page("/people", params, opts)
+}
+
+list-all-people
+meta {
+    doc: """
+    Collect people across all cursor pages of `GET /v1/people` up to `limit`
+    (pass `null` for all pages up to `MAX_PAGES`). `params` takes the same
+    filters as `list-people`.
+
+    **Example**
+
+    ```hot
+    current ::vanta::people/list-all-people({employmentStatus: "CURRENT"}, 500)
+    length(current)
+    ```
+    """
+}
+fn
+(): Vec {
+  list-all-people({}, null, {})
+},
+(params: Map): Vec {
+  list-all-people(params, null, {})
+},
+(params: Map, limit: Int?): Vec {
+  list-all-people(params, limit, {})
+},
+(params: Map, limit: Int?, opts: Map): Vec {
+  ::api/collect("/people", params, limit, opts)
+}
+
+get-person
+meta {
+    doc: """
+    GET /v1/people/{personId} - Retrieve a single person record by ID.
+
+    **Example**
+
+    ```hot
+    person ::vanta::people/get-person("person_a1b2c3")
+    person.id
+    ```
+    """
+}
+fn
+(person-id: Str): Map {
+  get-person(person-id, {})
+},
+(person-id: Str, opts: Map): Map {
+  id require-id("person-id", person-id)
+  if(is-err(id), id, ::api/send("GET", `/people/${seg(id)}`, {}, null, opts))
+}

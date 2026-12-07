@@ -1,0 +1,71 @@
+::drata::integration ns
+meta ["test"]
+
+// =============================================================================
+// Integration smoke tests (live Drata Public API v2, read-only)
+// =============================================================================
+// Requires ctx: drata.api.key (DRATA_API_KEY).
+// Optional: drata.region (DRATA_REGION), drata.base.url (DRATA_BASE_URL),
+// drata.workspace.id (DRATA_WORKSPACE_ID). Every test only reads. Without
+// credentials each test records a skip and passes.
+
+::ctx ::drata::integration::ctx
+::controls ::drata::controls
+::vendors ::drata::vendors
+::personnel ::drata::personnel
+
+test-list-workspaces
+meta ["test"] fn () {
+    cond {
+      not(::ctx/configured()) => { ::ctx/skip("DRATA_API_KEY is not set") }
+      => {
+        out ::personnel/list-workspaces({size: 5})
+        assert(is-map(out), "workspaces endpoint returns a map")
+      }
+    }
+}
+
+test-list-controls
+meta ["test"] fn () {
+    cond {
+      not(::ctx/configured()) => { ::ctx/skip("DRATA_API_KEY is not set") }
+      => {
+        page ::controls/list-controls({size: 5})
+        assert(is-map(page), "controls endpoint returns a map")
+        assert(is-vec(or(get(page, "data"), [])), "controls response carries a data array")
+      }
+    }
+}
+
+test-list-monitors
+meta ["test"] fn () {
+    cond {
+      not(::ctx/configured()) => { ::ctx/skip("DRATA_API_KEY is not set") }
+      => {
+        page ::controls/list-monitors({size: 5})
+        assert(is-map(page), "monitoring-tests endpoint returns a map")
+      }
+    }
+}
+
+test-list-vendors
+meta ["test"] fn () {
+    cond {
+      not(::ctx/configured()) => { ::ctx/skip("DRATA_API_KEY is not set") }
+      => {
+        page ::vendors/list-vendors({page: 1, limit: 5})
+        assert(is-map(page), "vendors endpoint returns a map")
+      }
+    }
+}
+
+test-list-personnel
+meta ["test"] fn () {
+    cond {
+      not(::ctx/configured()) => { ::ctx/skip("DRATA_API_KEY is not set") }
+      => {
+        page ::personnel/list-personnel({size: 5})
+        assert(is-map(page), "personnel endpoint returns a map")
+      }
+    }
+}

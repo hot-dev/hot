@@ -1,0 +1,63 @@
+::microsoft::outlook::test::folders ns
+meta ["test"]
+
+// Hermetic unit tests for ::microsoft::outlook::folders: well-known folder
+// constants, path builders, create-folder body builder, and auth/input guards.
+
+::folders ::microsoft::outlook::folders
+
+test-well-known-folder-constants
+meta ["test"] fn () {
+    assert-eq("inbox", ::folders/INBOX)
+    assert-eq("sentitems", ::folders/SENT_ITEMS)
+    assert-eq("drafts", ::folders/DRAFTS)
+    assert-eq("deleteditems", ::folders/DELETED_ITEMS)
+    assert-eq("archive", ::folders/ARCHIVE)
+    assert-eq("junkemail", ::folders/JUNK_EMAIL)
+    assert-eq("outbox", ::folders/OUTBOX)
+    for-each(["inbox", "sentitems", "drafts", "deleteditems", "archive", "junkemail", "outbox"], (name) {
+        assert(in(name, ::folders/WELL_KNOWN_FOLDERS), `WELL_KNOWN_FOLDERS should include ${name}`)
+    })
+}
+
+test-folder-paths
+meta ["test"] fn () {
+    assert-eq("/me/mailFolders", ::folders/folders-path())
+    assert-eq("/users/alex%40contoso.com/mailFolders", ::folders/folders-path({user: "alex@contoso.com"}))
+    assert-eq("/me/mailFolders/inbox", ::folders/folder-path("inbox"))
+    assert-eq("/me/mailFolders/AAMk%2F1", ::folders/folder-path("AAMk/1"))
+    assert-eq("/users/alex%40contoso.com/mailFolders/archive", ::folders/folder-path("archive", {user: "alex@contoso.com"}))
+    assert-eq("/me/mailFolders/inbox/childFolders", ::folders/child-folders-path("inbox"))
+    assert-eq("/users/alex%40contoso.com/mailFolders/inbox/childFolders", ::folders/child-folders-path("inbox", {user: "alex@contoso.com"}))
+}
+
+test-build-folder-body
+meta ["test"] fn () {
+    plain ::folders/build-folder-body("  Receipts  ", {})
+    assert-eq({displayName: "Receipts"}, plain)
+    assert(not(in("isHidden", keys(plain))), "unset isHidden omitted")
+
+    hidden ::folders/build-folder-body("Vault", {is-hidden: true})
+    assert-eq({displayName: "Vault", isHidden: true}, hidden)
+
+    visible ::folders/build-folder-body("Public", {is-hidden: false})
+    assert-eq({displayName: "Public", isHidden: false}, visible, "is-hidden: false preserved")
+
+    native ::folders/build-folder-body("Archive 2026", {isHidden: true})
+    assert-eq({displayName: "Archive 2026", isHidden: true}, native)
+
+    assert(is-err(::folders/build-folder-body("", {})))
+    assert(is-err(::folders/build-folder-body("   ", {})))
+}
+
+test-folder-api-guards
+meta ["test"] fn () {
+    assert(is-err(::folders/get-folder("", {token: "t"})))
+    assert(is-err(::folders/list-child-folders("  ", {token: "t"})))
+    assert(is-err(::folders/create-folder(" ", {token: "t"})))
+
+    assert(contains(err-message(::folders/list-folders({token: ""})), "token"))
+    assert(contains(err-message(::folders/get-folder("inbox", {token: ""})), "token"))
+    assert(contains(err-message(::folders/list-child-folders("inbox", {token: ""})), "token"))
+    assert(contains(err-message(::folders/create-folder("Invoices", {token: ""})), "token"))
+}

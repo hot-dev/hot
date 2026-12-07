@@ -1,0 +1,17 @@
+::hot::pkg ns
+
+hot.pkg.confluence {
+  name: "hot.dev/confluence",
+  version: "0.1.0",
+  hot-min-version: "3.0.2",
+  description: "Confluence Cloud REST API v2 and CQL search (v1) bindings for Hot built on hot.dev/atlassian-core: spaces, pages (CRUD, versions, labels, attachments, footer and inline comments), ADF and storage XHTML plain-text extraction, CQL search and query builder, cursor pagination, Basic and OAuth 2.0 (3LO) per-call or context auth, and a raw API escape hatch.",
+  author: "Hot Dev",
+  email: "support@hot.dev",
+  license: "Apache-2.0",
+  tags: ["documents"],
+  deps: {
+    "hot.dev/atlassian-core": "0.1.0"
+  },
+  src-paths: ["src/"],
+  test-paths: ["test/"]
+}

@@ -247,6 +247,20 @@ meta ["test"] fn () {
     assert(is-null(e.description))
 }
 
+test-is-retryable
+meta ["test"] fn () {
+    for-each([408, 429, 500, 502, 503, 504], (code) {
+        e HttpError(::hot::http/HttpResponse({status: code, headers: {}, body: {}}))
+        assert(::api/is-retryable(e), `${code} should be retryable`)
+    })
+    for-each([400, 401, 403, 404, 409, 422], (code) {
+        e HttpError(::hot::http/HttpResponse({status: code, headers: {}, body: {}}))
+        assert(not(::api/is-retryable(e)), `${code} should not be retryable`)
+    })
+    assert(not(::api/is-retryable(null)))
+    assert(not(::api/is-retryable("timeout")))
+}
+
 test-int-or-null-never-errs
 meta ["test"] fn () {
     assert-eq(12, ::api/int-or-null("12"))

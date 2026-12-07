@@ -1,0 +1,980 @@
+::docusign::api ns
+meta {
+    doc: """
+    Transport, error handling, rate-limit inspection, body compacting,
+    binary downloads, and pagination for the DocuSign eSignature REST API
+    v2.1 (`/restapi/v2.1/accounts/{accountId}`).
+
+    **No silent retries.** Nothing in this package retries or sleeps on
+    rate limits or transient errors. Non-2xx responses return
+    `err(HttpError)` with `error-code`, `retry-after`, and parsed
+    `rate-limit` (`X-RateLimit-*` / `X-BurstLimit-*`) fields; check
+    `is-retryable` and delegate backoff to a Hot handler or schedule retry
+    policy.
+
+    **Per-call credentials.** Every request function accepts an optional
+    trailing `opts` Map resolved via `::docusign::auth/session(opts)`.
+    """
+}
+
+::auth ::docusign::auth
+::ctx ::hot::ctx
+::http ::hot::http
+::re ::hot::regex
+::uri ::hot::uri
+
+HttpRequest ::hot::http/HttpRequest
+HttpResponse ::hot::http/HttpResponse
+is-ok-response ::hot::http/is-ok-response
+
+API_VERSION
+meta {
+    doc: """DocuSign eSignature REST API version used by this package: `"v2.1"`."""
+}
+"v2.1"
+
+USER_AGENT
+meta {no-doc: true}
+"hot-dev-docusign/0.1.0"
+
+MAX_PAGES
+meta {
+    doc: """Safety cap on the number of pages `collect-pages` / `collect-envelopes` will fetch."""
+}
+500
+
+RETRYABLE_STATUSES
+meta {
+    doc: """HTTP status codes treated as transient by `is-retryable`: `[408, 429, 500, 502, 503, 504]`."""
+}
+[408, 429, 500, 502, 503, 504]
+
+// Keys whose values are redacted in HttpError bodies (normalized lowercase without `-` or `_`).
+SENSITIVE_KEYS
+meta {no-doc: true}
+[
+  "authorization",
+  "accesstoken",
+  "refreshtoken",
+  "idtoken",
+  "clientsecret",
+  "privatekey",
+  "assertion",
+  "accesscode",
+  "documentbase64",
+  "ssn",
+  "tin",
+  "dob",
+  "socialsecuritynumber",
+  "dateofbirth",
+  "password",
+  "secret",
+  "token",
+  "signature",
+  "hmackey"
+]
+
+// ---------------------------------------------------------------------------
+// Header & integer helpers
+// ---------------------------------------------------------------------------
+
+parse-int
+meta {
+    doc: """
+    Parse an integer from an `Int` or decimal-digit `Str`; returns `null`
+    for any other input without erroring.
+
+    **Example**
+
+    ```hot
+    ::docusign::api/parse-int("3000")  // 3000
+    ::docusign::api/parse-int("n/a")  // null
+    ```
+    """
+}
+fn (value: Any): Int? {
+  cond {
+    is-int(value) => { value }
+    not(is-str(value)) => { null }
+    ::re/is-match(trim(value), "^-?[0-9]{1,15}$") => { Int(trim(value)) }
+    => { null }
+  }
+}
+
+header
+meta {
+    doc: """
+    Case-insensitive lookup of a single HTTP header from a headers Map.
+    Returns `null` when absent.
+
+    **Example**
+
+    ```hot
+    ::docusign::api/header({"X-RateLimit-Remaining": "2999"}, "x-ratelimit-remaining")  // "2999"
+    ```
+    """
+}
+fn (headers: Any, name: Str): Any {
+  cond {
+    not(is-map(headers)) => { null }
+    in(name, keys(headers)) => { get(headers, name) }
+    => {
+      target lowercase(name)
+      matched find-first(keys(headers), (k) { eq(lowercase(Str(k)), target) })
+      if(is-some(matched), get(headers, matched), null)
+    }
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Redaction
+// ---------------------------------------------------------------------------
+
+redact-text
+meta {
+    doc: """
+    Redact secrets and signer PII from free-form error text: PEM private
+    key blocks, `Bearer` / `Basic` tokens, JWTs, email addresses, and
+    SSN-shaped digit sequences.
+
+    **Example**
+
+    ```hot
+    ::docusign::api/redact-text("Failed for signer jane@example.com with Bearer secret-tok")
+    // "Failed for signer [redacted-email] with Bearer [redacted]"
+    ```
+    """
+}
+fn (text: Str): Str {
+  text
+    |> ::re/replace-all("-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\\s\\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----", "[redacted-key]")
+    |> ::re/replace-all("(?i)(Bearer|Basic)\\s+[A-Za-z0-9._~+/=-]+", "$1 [redacted]")
+    |> ::re/replace-all("eyJ[A-Za-z0-9_-]+\\.[A-Za-z0-9_-]+\\.[A-Za-z0-9_-]+", "[redacted-jwt]")
+    |> ::re/replace-all("[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\\.[A-Za-z]{2,}", "[redacted-email]")
+    |> ::re/replace-all("\\b[0-9]{3}-[0-9]{2}-[0-9]{4}\\b", "[redacted]")
+}
+
+is-sensitive-key
+meta {
+    doc: """
+    True when a JSON key name matches a secret or PII attribute in any
+    casing (`access_token`, `accessCode`, `documentBase64`, `private-key`,
+    etc.).
+
+    **Example**
+
+    ```hot
+    ::docusign::api/is-sensitive-key("access_token")  // true
+    ::docusign::api/is-sensitive-key("documentBase64")  // true
+    ::docusign::api/is-sensitive-key("errorCode")  // false
+    ```
+    """
+}
+fn (key: Any): Bool {
+  normalized lowercase(Str(key)) |> replace("-", "") |> replace("_", "")
+  in(normalized, SENSITIVE_KEYS)
+}
+
+redact
+meta {
+    doc: """
+    Recursively redact secrets and PII from a decoded error payload so
+    `HttpError` values are safe to log.
+
+    **Example**
+
+    ```hot
+    ::docusign::api/redact({errorCode: "INVALID_REQUEST", access_token: "secret", message: "bad email a@b.com"})
+    // {errorCode: "INVALID_REQUEST", access_token: "[redacted]", message: "bad email [redacted-email]"}
+    ```
+    """
+}
+fn (value: Any): Any {
+  cond {
+    is-map(value) => {
+      reduce(keys(value), (acc, k) {
+        v get(value, k)
+        assoc(acc, k, if(and(is-sensitive-key(k), is-some(v)), "[redacted]", redact(v)))
+      }, {})
+    }
+
+    is-vec(value) => { map(value, (item) { redact(item) }) }
+    is-str(value) => { redact-text(value) }
+    => { value }
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Rate-limit & error parsing
+// ---------------------------------------------------------------------------
+
+rate-limit
+meta {
+    doc: """
+    Parse DocuSign rate-limit headers (`X-RateLimit-Limit`,
+    `X-RateLimit-Remaining`, `X-RateLimit-Reset`, `X-BurstLimit-Limit`,
+    `X-BurstLimit-Remaining`) from an `HttpResponse`, `HttpError`,
+    `Result.Err`, or headers Map into `{limit, remaining, reset,
+    burst-limit, burst-remaining}` (each `Int?`).
+
+    **Example**
+
+    ```hot
+    rl ::docusign::api/rate-limit({
+      "X-RateLimit-Limit": "3000",
+      "X-RateLimit-Remaining": "2950",
+      "X-RateLimit-Reset": "1735689600",
+      "X-BurstLimit-Limit": "200",
+      "X-BurstLimit-Remaining": "199"
+    })
+    rl.remaining  // 2950
+    rl.burst-remaining  // 199
+    ```
+    """
+}
+fn (source: Result): Map {
+  payload plain-error(source)
+  headers cond {
+    and(is-map(payload), is-map(get(payload, "headers"))) => { get(payload, "headers") }
+    is-map(payload) => { payload }
+    => { {} }
+  }
+
+  {
+    limit: parse-int(header(headers, "x-ratelimit-limit")),
+    remaining: parse-int(header(headers, "x-ratelimit-remaining")),
+    reset: parse-int(header(headers, "x-ratelimit-reset")),
+    burst-limit: parse-int(header(headers, "x-burstlimit-limit")),
+    burst-remaining: parse-int(header(headers, "x-burstlimit-remaining"))
+  }
+}
+
+HttpError
+meta {
+    doc: """
+    A non-2xx DocuSign REST API response.
+
+    - `status`: HTTP status code
+    - `headers`: response headers Map
+    - `body`: decoded and redacted response body
+    - `message`: one-line redacted error summary
+    - `error-code`: DocuSign `errorCode` (e.g. `"ENVELOPE_DOES_NOT_EXIST"`, `"HOURLY_APIINVOCATION_LIMIT_EXCEEDED"`) or OAuth `error`
+    - `retry-after`: parsed `Retry-After` delay in seconds, if present
+    - `rate-limit`: parsed `X-RateLimit-*` / `X-BurstLimit-*` headers Map
+    """
+}
+type {
+    status: Int,
+    headers: Map,
+    body: Any,
+    message: Str,
+    error-code: Str?,
+    retry-after: Int?,
+    rate-limit: Map
+}
+
+decode-error-body
+meta {no-doc: true}
+fn (body: Any): Any {
+  cond {
+    is-bytes(body) => {
+      text Str(body)
+      parsed from-json(text)
+      if(is-err(parsed), text, parsed)
+    }
+
+    is-str(body) => {
+      trimmed trim(body)
+      cond {
+        or(starts-with(trimmed, "{"), starts-with(trimmed, "[")) => {
+          parsed from-json(trimmed)
+          if(is-err(parsed), body, parsed)
+        }
+        => { body }
+      }
+    }
+    => { body }
+  }
+}
+
+error-code
+meta {
+    doc: """
+    Extract the DocuSign `errorCode` (or OAuth `error`) from a decoded
+    error body, or `null` when absent.
+
+    **Example**
+
+    ```hot
+    ::docusign::api/error-code({errorCode: "ENVELOPE_DOES_NOT_EXIST", message: "Not found"})
+    // "ENVELOPE_DOES_NOT_EXIST"
+    ```
+    """
+}
+fn (body: Any): Str? {
+  cond {
+    not(is-map(body)) => { null }
+    => {
+      code or(get(body, "errorCode"), get(body, "error"))
+      if(and(is-str(code), not(is-blank(code))), trim(code), null)
+    }
+  }
+}
+
+error-message
+meta {
+    doc: """
+    Build a concise, redacted single-line message from an HTTP status and
+    DocuSign error body (`{errorCode, message}` or OAuth `{error,
+    error_description}`).
+
+    **Example**
+
+    ```hot
+    ::docusign::api/error-message(400, {errorCode: "INVALID_ENVELOPE", message: "Missing recipient"})
+    // "docusign: HTTP 400: INVALID_ENVELOPE: Missing recipient"
+    ```
+    """
+}
+fn (status: Int, body: Any): Str {
+  detail cond {
+    is-null(body) => { "" }
+    is-map(body) => {
+      code error-code(body)
+      msg or(get(body, "message"), get(body, "error_description"))
+      msg-str if(and(is-str(msg), not(is-blank(msg))), trim(msg), "")
+      cond {
+        and(is-some(code), not(is-empty(msg-str))) => { `${code}: ${msg-str}` }
+        is-some(code) => { code }
+        not(is-empty(msg-str)) => { msg-str }
+        => { "" }
+      }
+    }
+
+    is-str(body) => {
+      t trim(body)
+      if(gt(length(t), 200), `${slice(t, 0, 200)}...`, t)
+    }
+    => { trim(Str(body)) }
+  }
+
+  clean redact-text(detail)
+  if(is-empty(clean), `docusign: HTTP ${status}`, `docusign: HTTP ${status}: ${clean}`)
+}
+
+parse-retry-after-header
+meta {no-doc: true}
+fn (headers: Map): Int? {
+  parsed parse-int(header(headers, "retry-after"))
+  if(and(is-some(parsed), gte(parsed, 0)), parsed, null)
+}
+
+HttpResponse -> HttpError
+meta {
+    doc: """Coerce a non-2xx `HttpResponse` into a redacted `HttpError` with `error-code`, `retry-after`, and `rate-limit` populated."""
+}
+fn (response: HttpResponse): HttpError {
+  headers or(response.headers, {})
+  raw-body if(and(is-null(response.body), is-some(response.body-bytes)), response.body-bytes, response.body)
+  decoded redact(decode-error-body(raw-body))
+  HttpError({
+    status: response.status,
+    headers: headers,
+    body: decoded,
+    message: error-message(response.status, decoded),
+    error-code: error-code(decoded),
+    retry-after: parse-retry-after-header(headers),
+    rate-limit: rate-limit(headers)
+  })
+}
+
+plain-error
+meta {no-doc: true}
+fn (error: Result): Any {
+  payload if(is-err(error), err-value(error), error)
+  if(or(is-null(payload), is-str(payload), is-int(payload)), payload, untype(payload))
+}
+
+error-status
+meta {
+    doc: """
+    Extract the HTTP status from an `HttpError`, `HttpResponse`, or
+    `Result.Err` carrying one; returns `null` for non-HTTP errors.
+
+    **Example**
+
+    ```hot
+    ::docusign::api/error-status(err({status: 429}))  // 429
+    ::docusign::api/error-status(err("timeout"))  // null
+    ```
+    """
+}
+fn (error: Result): Int? {
+  payload plain-error(error)
+  if(is-map(payload), parse-int(get(payload, "status")), null)
+}
+
+retry-after
+meta {
+    doc: """
+    Extract the `Retry-After` delay in seconds from an `HttpError`,
+    `HttpResponse`, `Result.Err`, headers Map, or raw numeric string;
+    returns `null` when absent or non-numeric.
+
+    **Example**
+
+    ```hot
+    ::docusign::api/retry-after(err({status: 429, retry-after: 30}))  // 30
+    ::docusign::api/retry-after({"Retry-After": "15"})  // 15
+    ```
+    """
+}
+fn (error: Result): Int? {
+  payload plain-error(error)
+  parsed cond {
+    is-map(payload) => {
+      direct get(payload, "retry-after")
+      cond {
+        is-some(direct) => { parse-int(direct) }
+        is-map(get(payload, "headers")) => { parse-int(header(get(payload, "headers"), "retry-after")) }
+        => { parse-int(header(payload, "retry-after")) }
+      }
+    }
+    => { parse-int(payload) }
+  }
+
+  if(and(is-some(parsed), gte(parsed, 0)), parsed, null)
+}
+
+is-retryable
+meta {
+    doc: """
+    True when a failed DocuSign call is transient and worth retrying:
+    HTTP 408, 429, 500, 502, 503, or 504.
+
+    **Example**
+
+    ```hot
+    ::docusign::api/is-retryable(err({status: 429}))  // true
+    ::docusign::api/is-retryable(err({status: 400}))  // false
+    ```
+    """
+}
+fn (error: Result): Bool {
+  status error-status(error)
+  and(is-some(status), in(status, RETRYABLE_STATUSES))
+}
+
+// ---------------------------------------------------------------------------
+// Bodies, query strings, and URLs
+// ---------------------------------------------------------------------------
+
+compact
+meta {
+    doc: """
+    Recursively drop `null` values from Maps and Vecs while preserving
+    `false`, `0`, and `""`. Used on every request body so unset optional
+    fields are never serialized as JSON `null`.
+
+    **Example**
+
+    ```hot
+    ::docusign::api/compact({status: "sent", subject: null, signers: [{name: "Ada", note: null, active: false}]})
+    // {status: "sent", signers: [{name: "Ada", active: false}]}
+    ```
+    """
+}
+fn (value: Any): Any {
+  cond {
+    is-map(value) => {
+      reduce(keys(value), (acc, k) {
+        v get(value, k)
+        if(is-null(v), acc, assoc(acc, k, compact(v)))
+      }, {})
+    }
+
+    is-vec(value) => { map(filter(value, is-some), (item) { compact(item) }) }
+    => { value }
+  }
+}
+
+query-string
+meta {
+    doc: """
+    Build a percent-encoded query string (`?a=1&b=2`) from `params`,
+    dropping `null` values and joining `Vec` values with commas (as used
+    by DocuSign's `status` and `include` parameters). Returns `""` when
+    nothing remains.
+
+    **Example**
+
+    ```hot
+    ::docusign::api/query-string({status: ["sent", "delivered"], count: 25, to_date: null})
+    // "?status=sent%2Cdelivered&count=25"
+    ```
+    """
+}
+fn (params: Map): Str {
+  kept filter-vals(untype(params), is-some)
+  pairs map(keys(kept), (k) {
+    v get(kept, k)
+    text if(is-vec(v), join(map(v, (x) { Str(x) }), ","), Str(v))
+    `${::uri/encode(Str(k))}=${::uri/encode(text)}`
+  })
+  if(is-empty(pairs), "", `?${join(pairs, "&")}`)
+}
+
+seg
+meta {
+    doc: """
+    Percent-encode one URL path segment (account ID, envelope ID, document
+    ID, or template ID).
+
+    **Example**
+
+    ```hot
+    ::docusign::api/seg("env/1 2")  // "env%2F1%202"
+    ```
+    """
+}
+fn (value: Any): Str {
+  ::uri/encode(Str(value))
+}
+
+account-root
+meta {
+    doc: """
+    Build the DocuSign eSignature v2.1 account base URL:
+    `{base_uri}/restapi/v2.1/accounts/{accountId}`.
+
+    **Example**
+
+    ```hot
+    ::docusign::api/account-root("https://demo.docusign.net", "acct-123")
+    // "https://demo.docusign.net/restapi/v2.1/accounts/acct-123"
+    ```
+    """
+}
+fn (base-uri: Str, account-id: Str): Str {
+  `${::auth/normalize-base-uri(base-uri)}/restapi/${API_VERSION}/accounts/${seg(account-id)}`
+}
+
+build-url
+meta {
+    doc: """
+    Resolve a DocuSign path and optional query Map into an absolute URL.
+    Paths starting with `/restapi/` resolve against `base-uri`, paths
+    starting with `/v2.1/` resolve against `{base-uri}/restapi`, and
+    account-relative paths (e.g. `"/envelopes"`) resolve against
+    `{base-uri}/restapi/v2.1/accounts/{accountId}`.
+
+    **Example**
+
+    ```hot
+    ::docusign::api/build-url("https://demo.docusign.net", "acct-1", "/envelopes", {status: "sent"})
+    // "https://demo.docusign.net/restapi/v2.1/accounts/acct-1/envelopes?status=sent"
+    ```
+    """
+}
+fn
+(base-uri: Str, account-id: Str, path: Str): Str {
+  build-url(base-uri, account-id, path, {})
+},
+(base-uri: Str, account-id: Str, path: Str, query: Map): Str {
+  base ::auth/normalize-base-uri(base-uri)
+  raw trim(path)
+  resolved cond {
+    starts-with(raw, "/restapi/") => { `${base}${raw}` }
+    starts-with(raw, "/v2.1/") => { `${base}/restapi${raw}` }
+    starts-with(raw, "/") => { `${account-root(base, account-id)}${raw}` }
+    => { `${account-root(base, account-id)}/${raw}` }
+  }
+
+  qs query-string(or(query, {}))
+  cond {
+    is-empty(qs) => { resolved }
+    contains(resolved, "?") => { `${resolved}&${slice(qs, 1)}` }
+    => { `${resolved}${qs}` }
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Requests & transport
+// ---------------------------------------------------------------------------
+
+build-request
+meta {
+    doc: """
+    Build (without sending) an authenticated DocuSign `HttpRequest`. Map
+    bodies are recursively compacted with `compact` and JSON-encoded so
+    unset fields are never sent as `null`. `options` accepts `accept`,
+    `content-type`, and extra `headers`.
+
+    **Example**
+
+    ```hot
+    req ::docusign::api/build-request(
+      "post",
+      "https://demo.docusign.net/restapi/v2.1/accounts/acct-1/envelopes",
+      {emailSubject: "NDA", status: "sent", emailBlurb: null},
+      "tok-123"
+    )
+    req.method  // "POST"
+    from-json(req.body)  // {emailSubject: "NDA", status: "sent"}
+    ```
+    """
+}
+fn
+(method: Str, url: Str, body: Any, token: Str): HttpRequest {
+  build-request(method, url, body, token, {})
+},
+(method: Str, url: Str, body: Any, token: Str, options: Map): HttpRequest {
+  ::ctx/mark-secret(token)
+  o untype(options)
+  payload cond {
+    is-null(body) => { null }
+    is-map(body) => { compact(untype(body)) }
+    is-vec(body) => { compact(body) }
+    => { body }
+  }
+
+  has-body cond {
+    is-null(payload) => { false }
+    is-map(payload) => { not(is-empty(payload)) }
+    is-str(payload) => { not(is-empty(payload)) }
+    => { true }
+  }
+
+  encoded cond {
+    not(has-body) => { "" }
+    is-str(payload) => { payload }
+    => { to-json(payload) }
+  }
+
+  base-headers {
+    Authorization: `Bearer ${token}`,
+    Accept: or(get(o, "accept"), "application/json"),
+    User-Agent: USER_AGENT
+  }
+
+  with-ct if(has-body, assoc(base-headers, "Content-Type", or(get(o, "content-type"), "application/json")), base-headers)
+  headers {...with-ct, ...or(get(o, "headers"), {})}
+  HttpRequest({
+    method: uppercase(method),
+    url: url,
+    headers: headers,
+    body: encoded
+  })
+}
+
+decode-ok-body
+meta {no-doc: true}
+fn (response: HttpResponse): Any {
+  cond {
+    eq(response.status, 204) => { null }
+    and(is-str(response.body), is-blank(response.body)) => { null }
+    => { response.body }
+  }
+}
+
+send-raw
+meta {
+    doc: """
+    Send an authenticated DocuSign eSignature v2.1 request and return the
+    raw `HttpResponse` (at any HTTP status) so callers can inspect response
+    headers such as `X-RateLimit-*`. Never retries silently.
+
+    **Example**
+
+    ```hot
+    resp ::docusign::api/send-raw("GET", "/templates", {count: 5}, null, {}, {})
+    ::docusign::api/rate-limit(resp)
+    ```
+    """
+}
+fn (method: Str, path: Str, query: Map, body: Any, options: Map, opts: Map): HttpResponse {
+  session ::auth/session(opts)
+  cond {
+    is-err(session) => { session }
+    => {
+      url build-url(session.base-uri, session.account-id, path, query)
+      ::http/request(build-request(method, url, body, session.token, options))
+    }
+  }
+}
+
+send
+meta {
+    doc: """
+    Send an authenticated JSON request against the DocuSign eSignature
+    v2.1 account root. Returns the decoded body on 2xx (`null` for 204 or
+    empty body), or `err(HttpError)` on non-2xx. Never retries silently.
+
+    **Example**
+
+    ```hot
+    tpl ::docusign::api/send("GET", "/templates", {count: 10}, null, {})
+    ```
+    """
+}
+fn
+(method: Str, path: Str, query: Map, body: Any): Any {
+  send(method, path, query, body, {})
+},
+(method: Str, path: Str, query: Map, body: Any, opts: Map): Any {
+  response send-raw(method, path, query, body, {}, opts)
+  cond {
+    is-err(response) => { response }
+    is-ok-response(response) => { decode-ok-body(response) }
+    => { err(HttpError(response)) }
+  }
+}
+
+get-bytes
+meta {
+    doc: """
+    GET a binary DocuSign endpoint (such as an envelope PDF document,
+    combined PDF, or Certificate of Completion) and return the raw `Bytes`,
+    or `err(HttpError)` on non-2xx. Binary payload bytes are never included
+    in errors or logs.
+
+    **Example**
+
+    ```hot
+    pdf ::docusign::api/get-bytes("/envelopes/env-1/documents/combined", {certificate: true}, {})
+    length(pdf)
+    ```
+    """
+}
+fn
+(path: Str): Bytes {
+  get-bytes(path, {}, {})
+},
+(path: Str, query: Map): Bytes {
+  get-bytes(path, query, {})
+},
+(path: Str, query: Map, opts: Map): Bytes {
+  response send-raw("GET", path, query, null, {accept: "application/pdf, application/octet-stream, */*"}, opts)
+  cond {
+    is-err(response) => { response }
+    is-ok-response(response) => { or(response.body-bytes, Bytes("")) }
+    => { err(HttpError(response)) }
+  }
+}
+
+call
+meta {
+    doc: """
+    Low-level escape hatch for any unwrapped DocuSign eSignature v2.1
+    endpoint. `path` is relative to `/restapi/v2.1/accounts/{accountId}`
+    (or starts with `/restapi/` or `/v2.1/`). `params` become the query
+    string for `GET` / `DELETE` and the compacted JSON body for `POST` /
+    `PUT` / `PATCH`.
+
+    **Example**
+
+    ```hot
+    ::docusign::api/call("GET", "/folders")
+    ::docusign::api/call("POST", "/envelopes/env-1/views/recipient", {
+      userName: "Ada Lovelace",
+      email: "ada@example.com",
+      authenticationMethod: "none",
+      returnUrl: "https://example.com/done"
+    })
+    ```
+    """
+}
+fn
+(method: Str, path: Str): Any {
+  call(method, path, {}, {})
+},
+(method: Str, path: Str, params: Map): Any {
+  call(method, path, params, {})
+},
+(method: Str, path: Str, params: Map, opts: Map): Any {
+  m uppercase(method)
+  in-query or(eq(m, "GET"), eq(m, "DELETE"))
+  send(m, path, if(in-query, params, {}), if(in-query, null, params), opts)
+}
+
+// ---------------------------------------------------------------------------
+// Pagination
+// ---------------------------------------------------------------------------
+
+next-page-target
+meta {
+    doc: """
+    Compute the next page target from a DocuSign list response envelope.
+    Prefers a non-blank `nextUri` (`{kind: "next-uri", uri}`), and
+    otherwise checks `resultSetSize`, `endPosition`, and `totalSetSize`
+    (`{kind: "start-position", start-position}`). Returns `null` when no
+    more pages remain.
+
+    **Example**
+
+    ```hot
+    ::docusign::api/next-page-target({
+      resultSetSize: "2",
+      endPosition: "1",
+      totalSetSize: "5",
+      nextUri: "/v2.1/accounts/acct-1/envelopes?start_position=2&count=2"
+    })
+    // {kind: "next-uri", uri: "/v2.1/accounts/acct-1/envelopes?start_position=2&count=2"}
+    ```
+    """
+}
+fn (page: Any): Map? {
+  cond {
+    not(is-map(page)) => { null }
+    => {
+      next-uri get(page, "nextUri")
+      size parse-int(get(page, "resultSetSize"))
+      end-pos parse-int(get(page, "endPosition"))
+      total parse-int(get(page, "totalSetSize"))
+      cond {
+        and(is-some(size), lte(size, 0)) => { null }
+        and(is-str(next-uri), not(is-blank(next-uri))) => { {kind: "next-uri", uri: trim(next-uri)} }
+        and(is-some(end-pos), is-some(total), lt(add(end-pos, 1), total)) => {
+          {kind: "start-position", start-position: add(end-pos, 1)}
+        }
+        => { null }
+      }
+    }
+  }
+}
+
+has-more-pages
+meta {
+    doc: """
+    True when a DocuSign list response indicates another page is available
+    via `nextUri` or `endPosition` / `totalSetSize`.
+
+    **Example**
+
+    ```hot
+    ::docusign::api/has-more-pages({resultSetSize: "2", endPosition: "1", totalSetSize: "4"})  // true
+    ::docusign::api/has-more-pages({resultSetSize: "2", endPosition: "3", totalSetSize: "4"})  // false
+    ```
+    """
+}
+fn (page: Any): Bool {
+  is-some(next-page-target(page))
+}
+
+page-request
+meta {
+    doc: """
+    Convert a base list `path`, initial `params`, and a `next-page-target`
+    (`null` for the first page) into `{path, query}`.
+
+    **Example**
+
+    ```hot
+    ::docusign::api/page-request("/envelopes", {from_date: "2026-01-01"}, null)
+    // {path: "/envelopes", query: {from_date: "2026-01-01"}}
+    ```
+    """
+}
+fn (path: Str, params: Map, target: Map?): Map {
+  cond {
+    is-null(target) => { {path: path, query: params} }
+    eq(get(target, "kind"), "next-uri") => { {path: target.uri, query: {}} }
+    => { {path: path, query: assoc(params, "start_position", Str(target.start-position))} }
+  }
+}
+
+target-key
+meta {no-doc: true}
+fn (target: Map): Str {
+  if(eq(get(target, "kind"), "next-uri"), `uri:${target.uri}`, `pos:${target.start-position}`)
+}
+
+collect-pages-loop
+meta {no-doc: true}
+fn (fetch: Fn, items-key: Str, limit: Int?, target: Map?, page-num: Int, seen: Vec, acc: Vec): Vec {
+  page fetch(target)
+  cond {
+    is-err(page) => { page }
+    => {
+      raw-items if(is-map(page), get(page, items-key), null)
+      items if(is-vec(raw-items), raw-items, [])
+      combined concat(acc, items)
+      next next-page-target(page)
+      next-k if(is-some(next), target-key(next), null)
+      cond {
+        and(is-some(limit), gte(length(combined), limit)) => { slice(combined, 0, limit) }
+        is-empty(items) => { combined }
+        is-null(next) => { combined }
+        in(next-k, seen) => { combined }
+        gte(page-num, MAX_PAGES) => { combined }
+        => { collect-pages-loop(fetch, items-key, limit, next, add(page-num, 1), concat(seen, [next-k]), combined) }
+      }
+    }
+  }
+}
+
+collect-pages
+meta {
+    doc: """
+    Generic DocuSign pagination driver over a `fetch(target)` function
+    (`target` is `null` on page 1, then the Map from `next-page-target`).
+    Concatenates `page[items-key]` until `limit` items are collected,
+    `nextUri` and `endPosition` / `totalSetSize` indicate the end, an empty
+    page arrives, a target repeats, or `MAX_PAGES` is reached. Propagates
+    the first `Err`.
+
+    **Example**
+
+    ```hot
+    ::docusign::api/collect-pages(
+      (target) {
+        if(is-null(target),
+          {envelopes: [{envelopeId: "1"}], resultSetSize: "1", endPosition: "0", totalSetSize: "2"},
+          {envelopes: [{envelopeId: "2"}], resultSetSize: "1", endPosition: "1", totalSetSize: "2"})
+      },
+      "envelopes",
+      10
+    )
+    // [{envelopeId: "1"}, {envelopeId: "2"}]
+    ```
+    """
+}
+fn
+(fetch: Fn, items-key: Str): Vec {
+  collect-pages(fetch, items-key, null)
+},
+(fetch: Fn, items-key: Str, limit: Int?): Vec {
+  cond {
+    and(is-some(limit), lte(limit, 0)) => { [] }
+    => { collect-pages-loop(fetch, items-key, limit, null, 1, [], []) }
+  }
+}
+
+collect-envelopes
+meta {
+    doc: """
+    Collect envelopes from `GET /envelopes`, automatically following
+    DocuSign's `nextUri` or `resultSetSize` / `endPosition` / `totalSetSize`
+    pagination metadata up to `limit` items (`null` for all pages).
+
+    **Example**
+
+    ```hot
+    envelopes ::docusign::api/collect-envelopes({from_date: "2026-01-01T00:00:00Z", status: "completed"}, 100)
+    length(envelopes)
+    ```
+    """
+}
+fn
+(params: Map): Vec {
+  collect-envelopes(params, null, {})
+},
+(params: Map, limit: Int?): Vec {
+  collect-envelopes(params, limit, {})
+},
+(params: Map, limit: Int?, opts: Map): Vec {
+  collect-pages((target) {
+    req page-request("/envelopes", params, target)
+    send("GET", req.path, req.query, null, opts)
+  }, "envelopes", limit)
+}

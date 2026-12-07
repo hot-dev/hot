@@ -53,6 +53,25 @@ KYT_EVENTS [
   "amlCaseApproved", "amlCaseRejected", "amlCaseOnHold"
 ]
 
+TRAVEL_RULE_EVENTS
+meta {
+    doc: """
+    Transaction webhook types Sumsub fires for Travel Rule exchanges
+    (paired with `kytTxnType: "travelRule"` and optional `travelRuleStatus`).
+
+    **Example**
+
+    ```hot
+    in("applicantKytTxnDataChanged", ::sumsub::webhooks/TRAVEL_RULE_EVENTS)  // true
+    ```
+    """
+}
+[
+  "applicantKytTxnCreated", "applicantKytTxnApproved", "applicantKytTxnRejected",
+  "applicantKytTxnReviewed", "applicantKytTxnDeleted", "applicantKytOnHold",
+  "applicantKytTxnAwaitingUser", "applicantKytTxnDataChanged"
+]
+
 digest-algorithm
 meta {
     doc: """
@@ -282,6 +301,28 @@ meta {
 }
 fn (event: Map): Bool {
   in(get(event, "type"), KYT_EVENTS)
+}
+
+is-travel-rule-event
+meta {
+    doc: """
+    True when the event is a Travel Rule webhook: its `type` is in
+    `TRAVEL_RULE_EVENTS` and it carries `kyt-txn-type` / `kytTxnType`
+    `"travelRule"` or a `travel-rule-status` / `travelRuleStatus`. Accepts
+    either a `parse-event` result or a raw webhook payload.
+
+    **Example**
+
+    ```hot
+    ::sumsub::webhooks/is-travel-rule-event({type: "applicantKytTxnCreated", kyt-txn-type: "travelRule"})  // true
+    ::sumsub::webhooks/is-travel-rule-event({type: "applicantKytTxnApproved", kyt-txn-type: "finance"})  // false
+    ```
+    """
+}
+fn (event: Map): Bool {
+  txn-type or(get(event, "kyt-txn-type"), get(event, "kytTxnType"))
+  tr-status or(get(event, "travel-rule-status"), get(event, "travelRuleStatus"))
+  and(in(get(event, "type"), TRAVEL_RULE_EVENTS), or(eq(txn-type, "travelRule"), is-some(tr-status)))
 }
 
 is-final-review

@@ -1,6 +1,6 @@
 # sumsub
 
-Sumsub bindings for Hot: identity verification (KYC), business verification (KYB) and transaction monitoring (KYT/AML). The package creates and reads applicants, uploads ID documents, moves applicants between levels, resets them and submits them for review, and manages tags and notes. It mints WebSDK access tokens and hosted verification links, creates company applicants and links their beneficiaries, and submits transactions (Travel Rule transfers included) for scoring and review. Webhook deliveries are verified against their digest. A decision helper turns any review into approved, declined or pending. Every request is signed with your App Token, and `::sumsub::api/request` covers any endpoint that isn't wrapped here.
+Sumsub bindings for Hot: identity verification (KYC), business verification (KYB), transaction monitoring (KYT/AML) and Travel Rule. The package creates and reads applicants, uploads ID documents, moves applicants between levels, resets them and submits them for review, and manages tags and notes. It mints WebSDK access tokens and hosted verification links, creates company applicants and links their beneficiaries, submits transactions for scoring and review, and runs end-to-end Travel Rule workflows (VASP directory, transfer submission and search, wallet ownership confirmation and rejection, Travel Rule WebSDK, and Wallet Address Book). Webhook deliveries are verified against their digest. A decision helper turns any review into approved, declined or pending. Every request is signed with your App Token, and `::sumsub::api/request` covers any endpoint that isn't wrapped here.
 
 ## Install
 
@@ -8,7 +8,7 @@ Add it to your project's deps in `hot.hot`:
 
 ```hot
 hot.project.my-app.deps {
-  "hot.dev/sumsub": "0.1.2"
+  "hot.dev/sumsub": "0.1.3"
 }
 ```
 
@@ -84,7 +84,7 @@ Every function below also takes a trailing `opts` Map (see Setup).
 **Transaction monitoring** (`::sumsub::kyt`)
 - `submit-transaction(applicant-id, txn)` and `submit-transaction-for-user(level-name, txn)`; the second is keyed by `applicant.externalUserId` and creates the applicant if needed
 - `get-transaction(id)`, `get-transaction-by-txn-id(txn-id)`, `review-transaction(id, "GREEN" | "RED")`, `rescore-transaction(id)`, `set-payment-txn-id(id, hash)`, `delete-transaction(id)`
-- Travel Rule: submit with `type: "travelRule"`. Then use `travel-rule-status(txn)` and `confirm-wallet-ownership(id, confirmed)`
+- Legacy Travel Rule helpers: `travel-rule-status(txn)` and `confirm-wallet-ownership(id, confirmed)`. For full Travel Rule workflows, use `::sumsub::travel-rule`
 
 ```hot
 txn ::sumsub::kyt/submit-transaction("65f0c1e2a3b4c5d6e7f80912", {
@@ -96,6 +96,39 @@ txn ::sumsub::kyt/submit-transaction("65f0c1e2a3b4c5d6e7f80912", {
   counterparty: {type: "individual", fullName: "Grace Hopper", paymentMethod: {type: "bankAccount", accountId: "acct-ref-77"}}
 })
 decision ::sumsub::decisions/review-outcome(txn)
+```
+
+**Travel Rule** (`::sumsub::travel-rule`)
+- **VASP directory:** `list-vasps(options?)` (`GET /resources/vasps/-`, supports `limit`, `offset`, `order`), `list-all-vasps(limit, options?)`, `get-vasp(vasp-id)` (`GET /resources/api/vasps/{id}/one`), and pure `vasp-protocols(vasp)`
+- **Transfers:** `submit-transfer(applicant-id, transfer)` and `submit-transfer-for-user(level-name, transfer)` (automatically sets `type: "travelRule"`), `get-transfer(id)`, `get-transfer-by-txn-id(txn-id)`, and `search-transfers(criteria)` (`POST /resources/api/tr/txns/search` to match settled deposits and prevent duplicates)
+- **Lifecycle actions:** `confirm-ownership(id, {applicantId | applicantParticipant}?)` (`POST .../ownership/confirmed`), `reject-ownership(id)` (`POST .../ownership/unconfirmed`), `set-payment-txn-id(id, hash)` (`PATCH .../data/info`), `update-wallet-address(id, address)` (`PATCH .../applicantWalletAddress`), `review-transfer(id, "GREEN" | "RED")`, and `cancel-transfer(id)` (`POST /resources/api/tr/{id}/cancel`)
+- **Travel Rule WebSDK:** `init-sdk(user-id, txn-info, options?)` (`POST /resources/tr/sdk/init`); masks both returned `token` and `url` in call records
+- **Wallet Address Book (WAB):** `wallet-address-hash(address)` (lowercase UTF-8 SHA-256 -> standard Base64), `import-wallet-addresses(entries)` (`POST /resources/kyt/walletAddress/import`, up to 10,000 controlled deposit addresses per call, admin token required), and `get-wallet-address(value)` (`GET /resources/api/tr/walletAddress?value=...`)
+- **Normalization & status helpers:** `parse-transfer(txn)` returns a flat Map (`id`, `txn-id`, `status`, `protocol`, `direction`, `amount`, `currency-code`, `crypto-chain`, `payment-txn-id`, `applicant-wallet`, `counterparty-wallet`, `counterparty-vasp-id`, `counterparty-vasp-name`, `open`, `terminal`, `ready-for-transfer`, `failed`, ...), plus `is-ready-for-transfer`, `is-terminal`, `is-failed`, and status/protocol constants (`TRANSFER_STATUSES`, `OPEN_STATUSES`, `FAILED_STATUSES`, `READY_FOR_TRANSFER_STATUSES`, `TERMINAL_STATUSES`, `PROTOCOLS`, `VASP_TYPES`, `RESPONSIVENESS_STATUSES`)
+
+```hot
+::tr ::sumsub::travel-rule
+
+// 1. Look up counterparty VASP in the directory
+vasps ::tr/list-vasps({limit: 50, offset: 0, order: "name"})
+
+// 2. Submit an outbound Travel Rule transfer
+raw ::tr/submit-transfer("65f0c1e2a3b4c5d6e7f80912", {
+  txnId: "tr-1001",
+  applicant: {paymentMethod: {type: "crypto", accountId: "0x1111..."}},
+  info: {direction: "out", amount: 100.5, currencyCode: "USDT", currencyType: "crypto"},
+  counterparty: {
+    type: "individual",
+    firstName: "Jack",
+    lastName: "Posek",
+    paymentMethod: {type: "crypto", accountId: "0x7B1e4Afe1659fB2FF41E70c89BC03a92895C76FE"},
+    institutionInfo: {internalId: "645a5a60294c3b043c84594f"}
+  }
+})
+transfer ::tr/parse-transfer(raw)
+
+// 3. Once the exchange reaches awaitingOnChainTransfer, broadcast and attach the hash
+if(transfer.ready-for-transfer, ::tr/set-payment-txn-id(transfer.id, "0xdd63..."), null)
 ```
 
 **Decisions** (`::sumsub::decisions`)
@@ -146,7 +179,7 @@ fn (request) {
 - the transaction fields `kyt-txn-id` and `kyt-data-txn-id`
 - the raw `payload`
 
-`APPLICANT_EVENTS` and `KYT_EVENTS` list the documented types. The transaction on-hold event is `applicantKytOnHold`, not `applicantKytTxnOnHold`.
+`APPLICANT_EVENTS`, `KYT_EVENTS` and `TRAVEL_RULE_EVENTS` list the documented types (`is-travel-rule-event` matches `TRAVEL_RULE_EVENTS` whose `kyt-txn-type` is `"travelRule"` or that carry `travel-rule-status`). The transaction on-hold event is `applicantKytOnHold`, not `applicantKytTxnOnHold`.
 
 ## Errors and pagination
 
@@ -157,7 +190,7 @@ fn (request) {
   - `retry-after`, on the temporary 409 from approve and reject
   - `description`, Sumsub's own text
   - `message`, a readable summary that never includes request data or the description
-- `::sumsub::api/is-error-code(e, 4004)` tests a code. Match on `error-code`, not `error-name`: Sumsub spells some names inconsistently.
+- `::sumsub::api/is-error-code(e, 4004)` tests a code. Match on `error-code`, not `error-name`: Sumsub spells some names inconsistently. `::sumsub::api/is-retryable(e)` checks for transient HTTP statuses (408, 429, 500, 502, 503, 504).
 - Invalid input (no `externalUserId`, a transaction without `txnId`, ...) returns an Err before anything is sent.
 - A GET whose connection fails is retried once, freshly signed. Nothing else is retried in a run: Hot has no sleep. For a 429 or a temporary 409, let a handler or schedule `retry` policy re-run the work.
 - Rate limits are 300 GET and 50 POST requests per 5 seconds.
@@ -194,7 +227,7 @@ Sumsub handles personal data: names, dates of birth, addresses, ID numbers, docu
 ## Notes and limits
 
 - **Contract:** Sumsub needs a contract for production (sandbox is self-serve after sign-up). Some features are enabled per account: Transaction Monitoring and Travel Rule, KYB registry checks, AML screening, video identification. Calls to a feature your account lacks return 403.
-- **Not wrapped:** applicant actions, the audit trail, case management, wallet attribution and the Travel Rule VASP directory and SDK. Use `::sumsub::api/request` for them.
+- **Not wrapped:** applicant actions, the audit trail, case management and standalone wallet attribution. Use `::sumsub::api/request` for them.
 - **Legacy endpoints:** the older `POST /resources/accessTokens?userId=...` and `.../levels/{levelName}/websdkLink` still appear in places. This package uses the current `/resources/accessTokens/sdk` and `/resources/sdkIntegrations/levels/-/websdkLink`.
 - **Changing level:** `move-to-level` sends the level as `?name=`, as the API requires (not `levelName`).
 - **Document parts:** `add-id-document` sends only the `metadata` and `content` parts; Sumsub rejects any other part.

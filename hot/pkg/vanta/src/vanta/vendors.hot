@@ -1,0 +1,176 @@
+::vanta::vendors ns
+meta {
+    doc: """
+    Vanta third-party vendor risk management (`/v1/vendors`): list and inspect
+    vendors, their security reviews, uploaded vendor documents, and security
+    review findings.
+
+    Every function takes an optional trailing `opts` Map for per-call
+    credentials (see `::vanta::api/resolve`).
+    """
+}
+
+::api ::vanta::api
+
+seg ::vanta::api/seg
+require-id ::vanta::api/require-id
+
+list-vendors
+meta {
+    doc: """
+    GET /v1/vendors - Retrieve one page of third-party vendors. Returns
+    Vanta's `{results: {data, pageInfo}}` envelope. `params`: `pageSize`
+    (1 to 100), `pageCursor`.
+
+    **Example**
+
+    ```hot
+    page ::vanta::vendors/list-vendors({pageSize: 50})
+    ::vanta::api/page-data(page)
+    ```
+    """
+}
+fn
+(): Map {
+  list-vendors({}, {})
+},
+(params: Map): Map {
+  list-vendors(params, {})
+},
+(params: Map, opts: Map): Map {
+  ::api/list-page("/vendors", params, opts)
+}
+
+list-all-vendors
+meta {
+    doc: """
+    Collect vendors across all cursor pages of `GET /v1/vendors` up to
+    `limit` (pass `null` for all pages up to `MAX_PAGES`).
+
+    **Example**
+
+    ```hot
+    vendors ::vanta::vendors/list-all-vendors({}, 200)
+    map(vendors, (v) { v.name })
+    ```
+    """
+}
+fn
+(): Vec {
+  list-all-vendors({}, null, {})
+},
+(params: Map): Vec {
+  list-all-vendors(params, null, {})
+},
+(params: Map, limit: Int?): Vec {
+  list-all-vendors(params, limit, {})
+},
+(params: Map, limit: Int?, opts: Map): Vec {
+  ::api/collect("/vendors", params, limit, opts)
+}
+
+get-vendor
+meta {
+    doc: """
+    GET /v1/vendors/{vendorId} - Retrieve a single vendor by ID.
+
+    **Example**
+
+    ```hot
+    vendor ::vanta::vendors/get-vendor("647c59e2b86532001f3e4abc")
+    vendor.name
+    ```
+    """
+}
+fn
+(vendor-id: Str): Map {
+  get-vendor(vendor-id, {})
+},
+(vendor-id: Str, opts: Map): Map {
+  id require-id("vendor-id", vendor-id)
+  if(is-err(id), id, ::api/send("GET", `/vendors/${seg(id)}`, {}, null, opts))
+}
+
+list-security-reviews
+meta {
+    doc: """
+    GET /v1/vendors/{vendorId}/security-reviews - Retrieve one page of
+    security reviews for a vendor. `params`: `pageSize`, `pageCursor`.
+
+    **Example**
+
+    ```hot
+    reviews ::vanta::vendors/list-security-reviews("647c59e2b86532001f3e4abc", {pageSize: 25})
+    ::vanta::api/page-data(reviews)
+    ```
+    """
+}
+fn
+(vendor-id: Str): Map {
+  list-security-reviews(vendor-id, {}, {})
+},
+(vendor-id: Str, params: Map): Map {
+  list-security-reviews(vendor-id, params, {})
+},
+(vendor-id: Str, params: Map, opts: Map): Map {
+  id require-id("vendor-id", vendor-id)
+  if(is-err(id), id, ::api/list-page(`/vendors/${seg(id)}/security-reviews`, params, opts))
+}
+
+list-vendor-documents
+meta {
+    doc: """
+    GET /v1/vendors/{vendorId}/documents - Retrieve one page of documents
+    attached to a vendor. `params`: `pageSize`, `pageCursor`.
+
+    **Example**
+
+    ```hot
+    docs ::vanta::vendors/list-vendor-documents("647c59e2b86532001f3e4abc", {pageSize: 25})
+    ::vanta::api/page-data(docs)
+    ```
+    """
+}
+fn
+(vendor-id: Str): Map {
+  list-vendor-documents(vendor-id, {}, {})
+},
+(vendor-id: Str, params: Map): Map {
+  list-vendor-documents(vendor-id, params, {})
+},
+(vendor-id: Str, params: Map, opts: Map): Map {
+  id require-id("vendor-id", vendor-id)
+  if(is-err(id), id, ::api/list-page(`/vendors/${seg(id)}/documents`, params, opts))
+}
+
+list-vendor-findings
+meta {
+    doc: """
+    GET /v1/vendors/{vendorId}/findings - Retrieve one page of findings for a
+    vendor.
+
+    `params` (all optional):
+    - `securityReviewId`: filter by security review ID
+    - `documentId`: filter by document ID
+    - `pageSize`: items per page (1 to 100)
+    - `pageCursor`: pagination cursor
+
+    **Example**
+
+    ```hot
+    findings ::vanta::vendors/list-vendor-findings("647c59e2b86532001f3e4abc", {pageSize: 25})
+    ::vanta::api/page-data(findings)
+    ```
+    """
+}
+fn
+(vendor-id: Str): Map {
+  list-vendor-findings(vendor-id, {}, {})
+},
+(vendor-id: Str, params: Map): Map {
+  list-vendor-findings(vendor-id, params, {})
+},
+(vendor-id: Str, params: Map, opts: Map): Map {
+  id require-id("vendor-id", vendor-id)
+  if(is-err(id), id, ::api/list-page(`/vendors/${seg(id)}/findings`, params, opts))
+}

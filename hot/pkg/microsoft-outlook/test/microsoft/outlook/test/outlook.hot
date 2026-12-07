@@ -1,0 +1,232 @@
+::microsoft::outlook::test::outlook ns
+meta ["test"]
+
+// Hermetic unit tests for ::microsoft::outlook: mailbox addressing, recursive
+// compacting, query/Prefer options, credential resolution & security guards,
+// error parsing & retryability, and low-level escape hatches.
+
+::ol ::microsoft::outlook
+::api ::microsoft::graph::api
+::http ::hot::http
+
+test-mailbox-addressing
+meta ["test"] fn () {
+    assert-eq("/me", ::ol/me-mailbox())
+    assert-eq("/users/alex%40contoso.com", ::ol/user-mailbox("alex@contoso.com"))
+    assert-eq("/users/guest_contoso.com%23EXT%23%40fabrikam.onmicrosoft.com", ::ol/user-mailbox("guest_contoso.com#EXT#@fabrikam.onmicrosoft.com"))
+
+    // mailbox-base-from pure resolution
+    assert-eq("/me", ::ol/mailbox-base-from(null, null))
+    assert-eq("/me", ::ol/mailbox-base-from("", ""))
+    assert-eq("/me", ::ol/mailbox-base-from("me", "fallback@contoso.com"))
+    assert-eq("/me", ::ol/mailbox-base-from("ME", null))
+    assert-eq("/users/alex%40contoso.com", ::ol/mailbox-base-from("alex@contoso.com", null))
+    assert-eq("/users/fallback%40contoso.com", ::ol/mailbox-base-from(null, "fallback@contoso.com"))
+    assert-eq("/users/fallback%40contoso.com", ::ol/mailbox-base-from("   ", "fallback@contoso.com"))
+    assert-eq("/users/u-123", ::ol/mailbox-base-from("/users/u-123/", null))
+    assert-eq("/users/map%40contoso.com", ::ol/mailbox-base-from({user: "map@contoso.com"}, null))
+    assert-eq("/me", ::ol/mailbox-base-from({}, null))
+
+    // mailbox-base with unset microsoft.outlook.user context defaults to /me
+    assert-eq("/me", ::ol/mailbox-base())
+    assert-eq("/me", ::ol/mailbox-base({}))
+    assert-eq("/users/ops%40contoso.com", ::ol/mailbox-base({user: "ops@contoso.com"}))
+}
+
+test-message-select-constants
+meta ["test"] fn () {
+    assert-eq("microsoft-outlook", ::ol/PROVIDER)
+    fields split(::ol/MESSAGE_SELECT, ",")
+    for-each([
+        "id",
+        "conversationId",
+        "internetMessageId",
+        "subject",
+        "from",
+        "toRecipients",
+        "ccRecipients",
+        "receivedDateTime",
+        "sentDateTime",
+        "isRead",
+        "isDraft",
+        "hasAttachments",
+        "body",
+        "bodyPreview",
+        "parentFolderId"
+    ], (field) {
+        assert(in(field, fields), `MESSAGE_SELECT should include ${field}`)
+    })
+
+    summary split(::ol/MESSAGE_SUMMARY_SELECT, ",")
+    assert(in("bodyPreview", summary))
+    assert(not(in("body", summary)), "MESSAGE_SUMMARY_SELECT omits full body")
+}
+
+test-recursive-compact
+meta ["test"] fn () {
+    input {
+        subject: "Hi",
+        cc: null,
+        isRead: false,
+        count: 0,
+        comment: "",
+        body: {contentType: "Text", content: "Hello", empty: null},
+        items: [
+            {a: 1, b: null, flag: false},
+            null,
+            {nested: {keep: "ok", drop: null}}
+        ]
+    }
+
+    compacted ::ol/compact(input)
+    assert-eq({
+        subject: "Hi",
+        isRead: false,
+        count: 0,
+        comment: "",
+        body: {contentType: "Text", content: "Hello"},
+        items: [
+            {a: 1, flag: false},
+            {nested: {keep: "ok"}}
+        ]
+    }, compacted)
+    assert(not(in("cc", keys(compacted))), "top-level null dropped")
+    assert(not(in("empty", keys(compacted.body))), "nested null dropped")
+    assert-eq(false, compacted.isRead, "false boolean preserved")
+    assert-eq(0, compacted.count, "zero preserved")
+    assert-eq("", compacted.comment, "empty string preserved")
+}
+
+test-query-opts-and-prefer-headers
+meta ["test"] fn () {
+    q ::ol/query-opts(
+        {select: "id,subject", top: 50},
+        {
+            top: 10,
+            filter: "isRead eq false",
+            user: "alex@contoso.com",
+            folder: "inbox",
+            immutable-id: true,
+            max-page-size: 25,
+            token: "secret-token",
+            tenant-id: "contoso.onmicrosoft.com",
+            expand: null
+        }
+    )
+    assert-eq({select: "id,subject", top: 10, filter: "isRead eq false"}, q)
+
+    cleared ::ol/query-opts({select: "id,subject"}, {select: null})
+    assert-eq({}, cleared, "explicit null clears default")
+
+    extra ::ol/query-opts({}, {select: "id", custom-local: "x"}, ["custom-local"])
+    assert-eq({select: "id"}, extra)
+
+    // Prefer headers
+    assert-eq({}, ::ol/prefer-headers({}))
+    assert-eq({Prefer: "IdType=\"ImmutableId\""}, ::ol/prefer-headers({immutable-id: true}))
+    assert-eq(
+        {Prefer: "IdType=\"ImmutableId\", odata.maxpagesize=50, outlook.body-content-type=\"text\""},
+        ::ol/prefer-headers({immutable-id: true, max-page-size: 50, body-content-type: "Text"})
+    )
+    assert-eq(
+        {Prefer: "odata.maxpagesize=20, outlook.timezone=\"UTC\""},
+        ::ol/prefer-headers({max-page-size: 20, prefer: ["outlook.timezone=\"UTC\"", "odata.maxpagesize=20"]})
+    )
+    assert-eq({}, ::ol/prefer-headers({body-content-type: "invalid", max-page-size: 0}))
+
+    // Credential opt extraction
+    assert-eq({token: "t1", cloud: "us-gov"}, ::ol/creds({user: "alex@contoso.com", folder: "inbox", top: 10, token: "t1", cloud: "us-gov"}))
+}
+
+test-credential-resolution-and-security-guards
+meta ["test"] fn () {
+    // Per-call opts win over context
+    r1 ::ol/resolve-from({token: "call-tok"}, {token: "ctx-tok"})
+    assert-eq("token", r1.kind)
+    assert-eq("call-tok", r1.token)
+
+    // Context used when opts has no primary credential
+    r2 ::ol/resolve-from({cloud: "us-gov"}, {token: "ctx-tok"})
+    assert-eq("token", r2.kind)
+    assert-eq("https://graph.microsoft.us", r2.cloud.graph)
+
+    // Blank or null explicit credential in opts returns Err, NEVER falls back to context
+    blank-tok ::ol/resolve-from({token: ""}, {token: "ctx-tok"})
+    assert(is-err(blank-tok), "blank explicit token must fail closed")
+    assert(contains(err-message(blank-tok), "token"))
+    assert(not(contains(err-message(blank-tok), "ctx-tok")))
+
+    null-tok ::ol/resolve-from({token: null}, {token: "ctx-tok"})
+    assert(is-err(null-tok), "null explicit token must fail closed")
+    assert(contains(err-message(null-tok), "token"))
+
+    blank-refresh ::ol/resolve-from({refresh-token: "   "}, {token: "ctx-tok"})
+    assert(is-err(blank-refresh), "blank refresh-token must fail closed")
+
+    // Custom graph-url requires per-call credentials so ctx secrets never leak
+    leaked-url ::ol/resolve-from({graph-url: "https://proxy.example.com"}, {token: "ctx-tok"})
+    assert(is-err(leaked-url), "per-call graph-url without per-call credential must fail")
+    assert(not(contains(err-message(leaked-url), "ctx-tok")))
+
+    // Custom graph-url WITH per-call credential succeeds
+    custom-ok ::ol/resolve-from({graph-url: "https://proxy.example.com", token: "call-tok"}, {token: "ctx-tok"})
+    assert-eq("https://proxy.example.com", custom-ok.cloud.graph)
+    assert-eq("call-tok", custom-ok.token)
+}
+
+test-errors-retryability-and-helpers
+meta ["test"] fn () {
+    // HttpResponse -> HttpError parsing with Retry-After and Graph error code
+    throttled ::api/HttpError(::http/HttpResponse({
+        status: 429,
+        headers: {"Retry-After": "45", "request-id": "req-99"},
+        body: {
+            error: {
+                code: "ApplicationThrottled",
+                message: "Application is over its MailboxConcurrency limit.",
+                innerError: {"request-id": "req-99", "client-request-id": "cli-1"}
+            }
+        }
+    }))
+    assert-eq(429, throttled.status)
+    assert-eq("ApplicationThrottled", throttled.code)
+    assert-eq(45, throttled.retry-after)
+    assert-eq("req-99", throttled.request-id)
+    assert(::ol/has-code(err(throttled), "ApplicationThrottled"))
+    assert(::ol/is-retryable(err(throttled)))
+
+    // Retryable statuses: 408, 429, 500, 502, 503, 504
+    for-each([408, 429, 500, 502, 503, 504], (st) {
+        assert(::ol/is-retryable(err(::api/HttpError(::http/HttpResponse({status: st, headers: {}, body: ""})))), `HTTP ${st} should be retryable`)
+    })
+
+    // Non-retryable permanent statuses: 400, 401, 403, 404, 409, 410
+    for-each([400, 401, 403, 404, 409, 410], (st) {
+        assert(not(::ol/is-retryable(err(::api/HttpError(::http/HttpResponse({status: st, headers: {}, body: ""}))))), `HTTP ${st} should not be retryable`)
+    })
+
+    // done and response-bytes
+    assert-eq(true, ::ol/done({}))
+    assert(is-err(::ol/done(err("boom"))))
+    assert-eq("raw-json", Str(::ol/response-bytes({body: {a: 1}, body-bytes: Bytes("raw-json")})))
+    assert-eq("text", Str(::ol/response-bytes({body: "text"})))
+    assert-eq(0, length(::ol/response-bytes({body: null})))
+}
+
+test-escape-hatch-guards
+meta ["test"] fn () {
+    // Blank explicit token fails closed before any HTTP call
+    r-req ::ol/request("GET", "/me/mailboxSettings", {token: ""})
+    assert(is-err(r-req))
+    assert(contains(err-message(r-req), "token"))
+
+    r-call ::ol/call("GET", "/me/mailboxSettings", {token: ""})
+    assert(is-err(r-call))
+    assert(contains(err-message(r-call), "token"))
+
+    // Untrusted external host refused before sending credentials
+    refused ::ol/call("GET", "https://evil.example/v1.0/me/messages", {token: "secret-tok-123"})
+    assert(is-err(refused))
+    assert(contains(err-message(refused), "https://evil.example"))
+    assert(not(contains(err-message(refused), "secret-tok-123")))
+}

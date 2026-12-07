@@ -1,0 +1,176 @@
+::docusign::test::webhooks ns
+meta ["test"]
+
+::webhooks ::docusign::webhooks
+
+// Vectors independently computed with Python 3:
+//   base64.b64encode(hmac.new(secret.encode(), body.encode(), hashlib.sha256).digest()).decode()
+BODY """{"event":"envelope-completed","apiVersion":"v2.1","uri":"/restapi/v2.1/accounts/acct-1/envelopes/env-1","retryCount":0,"configurationId":1001,"generatedDateTime":"2026-06-07T23:15:56.3570000Z","data":{"accountId":"acct-1","userId":"usr-1","envelopeId":"env-1","envelopeSummary":{"status":"completed"}}}"""
+SECRET1 "ds_connect_secret_1"
+SECRET2 "ds_connect_secret_2"
+SIG1 "qzENxLaOViL3oGLJs+87a6uAOBJKHrwBpdoQXP4fLr8="
+SIG2 "IEH1NBPZOajvopbFfPR+R1qiKUIe3ZOR1sA/tr2ravg="
+
+UTF8_BODY """{"event":"recipient-completed","generatedDateTime":"2026-06-07T23:15:56Z","data":{"accountId":"acct-1","envelopeId":"env-1","recipientId":"1","name":"José 日本"}}"""
+UTF8_SIG "g4Af7W3QVQSdDUVYS6ILhmgr5YAXk5bEUXVFzVKXIak="
+
+// 2026-06-07T23:15:56Z in Unix epoch seconds
+GENERATED_EPOCH 1780874156
+
+request-with fn (headers: Map, body: Str): Map {
+    {headers: headers, body-raw: body}
+}
+
+// ============================================================================
+// Header extraction & HMAC-SHA256 base64 verification
+// ============================================================================
+
+test-extract-signatures
+meta ["test"] fn () {
+    sigs ::webhooks/extract-signatures({
+        "X-DocuSign-Signature-1": "sig-a",
+        "x-docusign-signature-2": " sig-b ",
+        "X-DocuSign-Signature-10": "sig-10",
+        "X-DocuSign-Signature-0": "ignored-zero",
+        "X-DocuSign-Signature-abc": "ignored-alpha",
+        "X-DocuSign-Signature-3": "   ",
+        "Content-Type": "application/json"
+    })
+    assert-eq(3, length(sigs))
+    assert(in("sig-a", sigs))
+    assert(in("sig-b", sigs))
+    assert(in("sig-10", sigs))
+}
+
+test-python-vectors-and-key-rotation
+meta ["test"] fn () {
+    assert(::webhooks/verify-signature(SIG1, BODY, SECRET1))
+    assert(::webhooks/verify-signature(SIG2, BODY, SECRET2))
+
+    // Single header + single secret
+    req1 request-with({"X-DocuSign-Signature-1": SIG1}, BODY)
+    assert(::webhooks/verify-request(req1, SECRET1))
+
+    // Key rotation: DocuSign sends Signature-1 and Signature-2; app checks rotated secret list
+    req-rot request-with({"x-docusign-signature-1": SIG1, "x-docusign-signature-2": SIG2}, BODY)
+    assert(::webhooks/verify-request(req-rot, SECRET2), "matches second header against single secret")
+    assert(::webhooks/verify-request(req-rot, ["retired-secret", SECRET2]), "matches against Vec of secrets")
+    assert(::webhooks/verify-request(req1, ["other", SECRET1]), "matches first header against second configured secret")
+}
+
+test-utf8-and-bytes-body
+meta ["test"] fn () {
+    assert(::webhooks/verify-signature(UTF8_SIG, UTF8_BODY, SECRET1), "UTF-8 Str body")
+    assert(::webhooks/verify-signature(UTF8_SIG, Bytes(UTF8_BODY), SECRET1), "UTF-8 Bytes body")
+
+    req {
+        headers: {"x-docusign-signature-1": UTF8_SIG},
+        body-raw: "stale-str",
+        body-bytes: Bytes(UTF8_BODY)
+    }
+
+    assert(::webhooks/verify-request(req, SECRET1), "raw-body prefers body-bytes")
+}
+
+test-tampered-wrong-secret-missing-header-and-empty-secret
+meta ["test"] fn () {
+    req1 request-with({"x-docusign-signature-1": SIG1}, BODY)
+    tampered request-with({"x-docusign-signature-1": SIG1}, replace(BODY, "completed", "voided"))
+
+    assert(not(::webhooks/verify-request(tampered, SECRET1)), "tampered body fails")
+    assert(not(::webhooks/verify-request(req1, "wrong-secret")), "wrong secret fails")
+    assert(not(::webhooks/verify-request(req1, ["wrong-1", "wrong-2"])), "no matching secret fails")
+    assert(not(::webhooks/verify-request({headers: {}, body-raw: BODY}, SECRET1)), "missing signature fails")
+    assert(not(::webhooks/verify-request(request-with({"x-docusign-signature-1": ""}, BODY), SECRET1)), "blank signature fails")
+    assert(not(::webhooks/verify-request(req1, "")), "empty secret fails closed")
+    assert(not(::webhooks/verify-request(req1, ["", null])), "empty secret list fails closed")
+    assert(not(::webhooks/verify-request(req1, [])), "empty Vec fails closed")
+}
+
+// ============================================================================
+// Optional replay-window enforcement on generatedDateTime
+// ============================================================================
+
+test-replay-window-check
+meta ["test"] fn () {
+    assert-eq(GENERATED_EPOCH, ::webhooks/parse-timestamp("2026-06-07T23:15:56.3570000Z"))
+    assert-eq(GENERATED_EPOCH, ::webhooks/parse-timestamp("2026-06-07T23:15:56Z"))
+    assert(is-null(::webhooks/parse-timestamp("not-a-timestamp")))
+
+    req request-with({"X-DocuSign-Signature-1": SIG1}, BODY)
+    // 120 seconds old -> inside 300s window
+    assert(::webhooks/verify-request(req, SECRET1, {max-age-seconds: 300, now: add(GENERATED_EPOCH, 120)}))
+    // 301 seconds old -> rejected as stale replay
+    assert(not(::webhooks/verify-request(req, SECRET1, {max-age-seconds: 300, now: add(GENERATED_EPOCH, 301)})), "stale replay rejected")
+    // 90 seconds in the future -> rejected (> default 60s skew)
+    assert(not(::webhooks/verify-request(req, SECRET1, {max-age-seconds: 300, now: sub(GENERATED_EPOCH, 90)})), "far-future timestamp rejected")
+    // 30 seconds in the future -> accepted within skew
+    assert(::webhooks/verify-request(req, SECRET1, {max-age-seconds: 300, now: sub(GENERATED_EPOCH, 30)}))
+
+    // Signed body missing generatedDateTime fails closed when replay window is enabled
+    no-ts-body """{"event":"envelope-sent","data":{"accountId":"acct-1","envelopeId":"env-1"}}"""
+    no-ts-sig ::hot::base64/encode(::hot::hmac/hmac-sha256-bytes(SECRET1, no-ts-body))
+    no-ts-req request-with({"X-DocuSign-Signature-1": no-ts-sig}, no-ts-body)
+    assert(::webhooks/verify-request(no-ts-req, SECRET1), "without max-age-seconds, signature alone verifies")
+    assert(not(::webhooks/verify-request(no-ts-req, SECRET1, {max-age-seconds: 300, now: GENERATED_EPOCH})), "missing timestamp rejected under replay window")
+}
+
+test-verify-request-reads-context-secrets
+meta ["test"] fn () {
+    req1 request-with({"X-DocuSign-Signature-1": SIG1}, BODY)
+    req2 request-with({"X-DocuSign-Signature-2": SIG2}, BODY)
+
+    ::hot::ctx/set-secret("docusign.webhook.secret", SECRET1)
+    assert(::webhooks/verify-request(req1))
+    assert-eq("envelope-completed", ::webhooks/construct-event(req1).event)
+    assert(not(::webhooks/verify-request(req2)))
+
+    ::hot::ctx/set-secret("docusign.webhook.secrets", [SECRET2])
+    assert(::webhooks/verify-request(req2), "rotated secret in docusign.webhook.secrets verifies")
+
+    ::hot::ctx/set-secret("docusign.webhook.secret", null)
+    ::hot::ctx/set-secret("docusign.webhook.secrets", null)
+}
+
+// ============================================================================
+// Event parsing, construct-event & dedupe-key
+// ============================================================================
+
+test-parse-event-construct-event-and-dedupe-key
+meta ["test"] fn () {
+    req request-with({"X-DocuSign-Signature-1": SIG1}, BODY)
+    ev ::webhooks/construct-event(req, SECRET1)
+    assert-eq("envelope-completed", ev.event)
+    assert-eq("v2.1", ev.api-version)
+    assert-eq(0, ev.retry-count)
+    assert-eq(1001, ev.configuration-id)
+    assert-eq("2026-06-07T23:15:56.3570000Z", ev.generated-at)
+    assert-eq("acct-1", ev.account-id)
+    assert-eq("usr-1", ev.user-id)
+    assert-eq("env-1", ev.envelope-id)
+    assert-eq("completed", ev.status)
+    assert(is-null(ev.recipient-id))
+
+    // construct-event fails on invalid signature or non-JSON body
+    assert(is-err(::webhooks/construct-event(req, "wrong")))
+    bad-json-sig ::hot::base64/encode(::hot::hmac/hmac-sha256-bytes(SECRET1, "not-json"))
+    assert(is-err(::webhooks/construct-event(request-with({"x-docusign-signature-1": bad-json-sig}, "not-json"), SECRET1)))
+
+    // Dedupe key ignores retryCount so retries produce identical keys
+    retry-ev ::webhooks/parse-event({
+        event: "envelope-completed",
+        retryCount: 3,
+        generatedDateTime: "2026-06-07T23:15:56.3570000Z",
+        data: {accountId: "acct-1", envelopeId: "env-1"}
+    })
+    assert-eq(
+        "envelope-completed|acct-1|env-1|2026-06-07T23:15:56.3570000Z",
+        ::webhooks/dedupe-key(ev)
+    )
+    assert-eq(::webhooks/dedupe-key(ev), ::webhooks/dedupe-key(retry-ev), "retries share the exact same dedupe key")
+
+    // Recipient events include recipient-id to distinguish signers
+    rec-ev ::webhooks/parse-event(UTF8_BODY)
+    assert-eq("recipient-completed|acct-1|env-1|1|2026-06-07T23:15:56Z", ::webhooks/dedupe-key(rec-ev))
+    assert(ne(::webhooks/dedupe-key(ev), ::webhooks/dedupe-key(rec-ev)))
+}

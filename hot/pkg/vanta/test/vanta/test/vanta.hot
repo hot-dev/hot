@@ -1,0 +1,545 @@
+::vanta::test ns
+meta ["test"]
+
+// Hermetic unit tests: no network calls.
+
+::api ::vanta::api
+::controls ::vanta::controls
+::ctx ::hot::ctx
+::documents ::vanta::documents
+::frameworks ::vanta::frameworks
+::people ::vanta::people
+::time ::hot::time
+::vanta ::vanta
+::vendors ::vanta::vendors
+::vulnerabilities ::vanta::vulnerabilities
+
+HttpError ::vanta::api/HttpError
+HttpResponse ::hot::http/HttpResponse
+RequestOptions ::vanta::api/RequestOptions
+
+BLANK {access-token: ""}
+
+CTX_TOKEN {
+  "vanta.access.token": "tok_ctx_123",
+  "vanta.client.id": "cid_ctx",
+  "vanta.client.secret": "csec_ctx",
+  "vanta.scope": "vanta-api.all:read vanta-api.all:write"
+}
+
+CTX_CLIENT {
+  "vanta.client.id": "cid_ctx",
+  "vanta.client.secret": "csec_ctx",
+  "vanta.scope": "vanta-api.all:read"
+}
+
+refused fn (result: Result, key: Str): Bool {
+  and(is-err(result), contains(err-message(result), key), contains(err-message(result), "blank or null"))
+}
+
+// ============================================================================
+// Constants & top-level exports
+// ============================================================================
+
+test-constants
+meta ["test"] fn () {
+  assert-eq("https://api.vanta.com/v1", ::vanta/BASE_URL)
+  assert-eq("https://api.vanta.com/oauth/token", ::vanta/TOKEN_URL)
+  assert-eq("vanta-api.all:read", ::vanta/DEFAULT_SCOPE)
+  assert-eq(100, ::vanta/DEFAULT_PAGE_SIZE)
+  assert(refused(::vanta/list-controls({}, BLANK), "access-token"))
+  assert(refused(::vanta/list-vendors({}, BLANK), "access-token"))
+  assert(refused(::vanta/list-documents({}, BLANK), "access-token"))
+  assert(refused(::vanta/list-people({}, BLANK), "access-token"))
+  assert(refused(::vanta/list-frameworks({}, BLANK), "access-token"))
+  assert(refused(::vanta/list-vulnerabilities({}, BLANK), "access-token"))
+}
+
+// ============================================================================
+// Auth resolution & security invariants
+// ============================================================================
+
+test-resolve-from-ctx-access-token
+meta ["test"] fn () {
+  cfg ::api/resolve-from({}, CTX_TOKEN)
+  assert-eq("access-token", cfg.flow)
+  assert-eq("tok_ctx_123", cfg.access-token)
+  assert-eq(::vanta/BASE_URL, cfg.base-url)
+  assert-eq(::vanta/TOKEN_URL, cfg.token-url)
+}
+
+test-resolve-from-ctx-client-credentials
+meta ["test"] fn () {
+  cfg ::api/resolve-from({}, CTX_CLIENT)
+  assert-eq("client-credentials", cfg.flow)
+  assert-eq("cid_ctx", cfg.client-id)
+  assert-eq("csec_ctx", cfg.client-secret)
+  assert-eq("vanta-api.all:read", cfg.scope)
+
+  default-scope ::api/resolve-from({}, {"vanta.client.id": "cid", "vanta.client.secret": "sec"})
+  assert-eq("vanta-api.all:read", default-scope.scope)
+}
+
+test-resolve-from-opts-replaces-ctx-identity
+meta ["test"] fn () {
+  cfg ::api/resolve-from({client-id: "cid_tenant", client-secret: "sec_tenant"}, CTX_TOKEN)
+  assert-eq("client-credentials", cfg.flow)
+  assert-eq("cid_tenant", cfg.client-id)
+  assert-eq("sec_tenant", cfg.client-secret)
+  assert(is-null(cfg.access-token), "ctx access token is not mixed in")
+  assert-eq("vanta-api.all:read vanta-api.all:write", cfg.scope, "scope falls back to ctx when omitted")
+
+  override-scope ::api/resolve-from({client-id: "cid_t", client-secret: "sec_t", scope: "vanta-api.all:read"}, CTX_TOKEN)
+  assert-eq("vanta-api.all:read", override-scope.scope)
+
+  tok-alias ::api/resolve-from({token: "tok_alias"}, CTX_CLIENT)
+  assert-eq("access-token", tok-alias.flow)
+  assert-eq("tok_alias", tok-alias.access-token)
+
+  // Per-call credentials never inherit a custom ctx base-url (prevents secret bleed across hosts)
+  isolated ::api/resolve-from({access-token: "tok_tenant"}, {"vanta.base.url": "https://api.vanta-gov.com/v1"})
+  assert-eq(::vanta/BASE_URL, isolated.base-url)
+  assert-eq(::vanta/TOKEN_URL, isolated.token-url)
+}
+
+test-resolve-from-no-mixing-partial-opts-with-ctx
+meta ["test"] fn () {
+  id-only ::api/resolve-from({client-id: "cid_tenant"}, CTX_CLIENT)
+  assert(is-err(id-only))
+  assert(contains(err-message(id-only), "client-secret"))
+
+  secret-only ::api/resolve-from({client-secret: "sec_tenant"}, CTX_CLIENT)
+  assert(is-err(secret-only))
+  assert(contains(err-message(secret-only), "client-id"))
+}
+
+test-resolve-from-blank-or-null-opts-never-fall-back
+meta ["test"] fn () {
+  assert(refused(::api/resolve-from({access-token: ""}, CTX_TOKEN), "access-token"))
+  assert(refused(::api/resolve-from({access-token: null}, CTX_TOKEN), "access-token"))
+  assert(refused(::api/resolve-from({token: "   "}, CTX_TOKEN), "token"))
+  assert(refused(::api/resolve-from({client-id: ""}, CTX_CLIENT), "client-id"))
+  assert(refused(::api/resolve-from({client-id: "c", client-secret: null}, CTX_CLIENT), "client-secret"))
+  assert(refused(::api/resolve-from({scope: "  "}, CTX_CLIENT), "scope"))
+  assert(refused(::api/resolve-from({base-url: ""}, CTX_TOKEN), "base-url"))
+  assert(refused(::api/resolve-from({token-url: null}, CTX_CLIENT), "token-url"))
+}
+
+test-resolve-from-per-call-url-requires-per-call-credentials
+meta ["test"] fn () {
+  base-only ::api/resolve-from({base-url: "https://api.vanta-gov.com/v1"}, CTX_TOKEN)
+  assert(is-err(base-only))
+  assert(contains(err-message(base-only), "base-url"))
+  assert(contains(err-message(base-only), "per-call credentials"))
+
+  tok-url-only ::api/resolve-from({token-url: "https://api.vanta-gov.com/oauth/token"}, CTX_CLIENT)
+  assert(is-err(tok-url-only))
+  assert(contains(err-message(tok-url-only), "token-url"))
+
+  // With per-call credentials, custom base-url succeeds and derives token-url
+  gov ::api/resolve-from({client-id: "gov_id", client-secret: "gov_sec", base-url: "https://api.vanta-gov.com/v1/"}, CTX_TOKEN)
+  assert-eq("https://api.vanta-gov.com/v1", gov.base-url)
+  assert-eq("https://api.vanta-gov.com/oauth/token", gov.token-url)
+
+  explicit ::api/resolve-from({client-id: "cid", client-secret: "sec", base-url: "https://proxy.example/v1", token-url: "https://auth.example/oauth/token/"}, {})
+  assert-eq("https://proxy.example/v1", explicit.base-url)
+  assert-eq("https://auth.example/oauth/token", explicit.token-url)
+}
+
+test-resolve-from-missing-ctx-credentials
+meta ["test"] fn () {
+  none ::api/resolve-from({}, {})
+  assert(is-err(none))
+  assert(contains(err-message(none), "no credentials configured"))
+
+  only-id ::api/resolve-from({}, {"vanta.client.id": "cid"})
+  assert(is-err(only-id))
+  assert(contains(err-message(only-id), "vanta.client.secret"))
+
+  only-sec ::api/resolve-from({}, {"vanta.client.secret": "sec"})
+  assert(is-err(only-sec))
+  assert(contains(err-message(only-sec), "vanta.client.id"))
+}
+
+test-resolve-never-writes-opts-to-ctx
+meta ["test"] fn () {
+  cfg ::api/resolve(RequestOptions({access-token: "tok_ephemeral_1", base-url: "https://api.vanta-gov.com/v1"}))
+  assert-eq("tok_ephemeral_1", cfg.access-token)
+  assert-eq("https://api.vanta-gov.com/v1", cfg.base-url)
+  assert(ne("tok_ephemeral_1", ::ctx/get("vanta.access.token")))
+  assert(ne("https://api.vanta-gov.com/v1", ::ctx/get("vanta.base.url")))
+}
+
+test-url-helpers
+meta ["test"] fn () {
+  assert-eq("https://api.vanta.com/v1", ::api/normalize-url("  https://api.vanta.com/v1/// "))
+  assert-eq("https://api.vanta-gov.com/v1", ::api/normalize-url("api.vanta-gov.com/v1/"))
+  assert-eq("http://localhost:8080/v1", ::api/normalize-url("http://localhost:8080/v1/"))
+  assert-eq("https://api.vanta.com/oauth/token", ::api/derive-token-url("https://api.vanta.com/v1"))
+  assert-eq("https://api.vanta-gov.com/oauth/token", ::api/derive-token-url("https://api.vanta-gov.com/v1"))
+  assert-eq("https://custom.example.com/oauth/token", ::api/derive-token-url("https://custom.example.com"))
+}
+
+// ============================================================================
+// OAuth 2.0 client credentials & per-run token cache
+// ============================================================================
+
+test-build-token-request-uses-json
+meta ["test"] fn () {
+  creds ::api/resolve-from({client-id: "vci_test", client-secret: "vcs_secret", scope: "vanta-api.all:read"}, {})
+  req ::api/build-token-request(creds)
+  assert-eq("POST", req.method)
+  assert-eq("https://api.vanta.com/oauth/token", req.url)
+  assert-eq("application/json", get(req.headers, "Content-Type"))
+  assert-eq("application/json", get(req.headers, "Accept"))
+  parsed from-json(req.body)
+  assert-eq("client_credentials", parsed.grant_type)
+  assert-eq("vci_test", parsed.client_id)
+  assert-eq("vcs_secret", parsed.client_secret)
+  assert-eq("vanta-api.all:read", parsed.scope)
+}
+
+test-parse-token-response
+meta ["test"] fn () {
+  ok-resp HttpResponse({
+    status: 200,
+    headers: {},
+    body: {access_token: "vanta_tok_abc", expires_in: 3600, token_type: "Bearer", scope: "vanta-api.all:read"}
+  })
+  minted ::api/parse-token-response(ok-resp, 1000)
+  assert-eq("vanta_tok_abc", minted.token)
+  assert-eq(4540, minted.expires-at)
+  assert-eq("Bearer", minted.token-type)
+  assert-eq("vanta-api.all:read", minted.scope)
+
+  no-expiry ::api/parse-token-response(HttpResponse({status: 200, headers: {}, body: {access_token: "tok_2"}}), 2000)
+  assert-eq(5540, no-expiry.expires-at)
+
+  missing-tok ::api/parse-token-response(HttpResponse({status: 200, headers: {}, body: {token_type: "Bearer"}}), 1000)
+  assert(is-err(missing-tok))
+
+  denied ::api/parse-token-response(HttpResponse({
+    status: 400,
+    headers: {},
+    body: {error: "invalid_scope", error_description: "scope is required"}
+  }), 1000)
+  assert(is-err(denied))
+  assert-eq(400, ::api/error-status(denied))
+  assert-eq("invalid_scope", err-value(denied).error-code)
+  assert(contains(err-value(denied).message, "invalid_scope: scope is required"))
+}
+
+test-token-cache-isolated-per-tenant
+meta ["test"] fn () {
+  tenant-a {client-id: "vci_a", client-secret: "vcs_secret_a", scope: "vanta-api.all:read"}
+  tenant-b {client-id: "vci_b", client-secret: "vcs_secret_b", scope: "vanta-api.all:read"}
+  creds-a ::api/resolve-from(tenant-a, {})
+  creds-b ::api/resolve-from(tenant-b, {})
+  fp-a ::api/token-fingerprint(creds-a)
+  fp-b ::api/token-fingerprint(creds-b)
+  assert-eq(64, length(fp-a))
+  assert(ne(fp-a, fp-b))
+  assert(not(contains(fp-a, "vcs_secret_a")), "fingerprint never holds raw secret")
+  assert(not(contains(::api/cache-key(fp-a), "vcs_secret_a")))
+
+  future add(::time/epoch-seconds(), 600)
+  ::ctx/set-secret(::api/cache-key(fp-a), {fingerprint: fp-a, expires-at: future, token: "cached_tok_a"})
+  ::ctx/set-secret(::api/cache-key(fp-b), {fingerprint: fp-b, expires-at: future, token: "cached_tok_b"})
+
+  assert-eq("cached_tok_a", ::api/access-token(creds-a))
+  assert-eq("cached_tok_b", ::api/access-token(creds-b))
+
+  ::api/invalidate(tenant-a)
+  assert(is-null(::ctx/get(::api/cache-key(fp-a))))
+  assert(is-some(::ctx/get(::api/cache-key(fp-b))), "invalidate only drops tenant-a")
+  ::api/invalidate(tenant-b)
+}
+
+test-cached-token-expiry-and-mismatch
+meta ["test"] fn () {
+  entry {fingerprint: "fp1", expires-at: 2000, token: "tok_1"}
+  assert-eq("tok_1", ::api/cached-token(entry, "fp1", 1999))
+  assert(is-null(::api/cached-token(entry, "fp1", 2000)), "at expiry is stale")
+  assert(is-null(::api/cached-token(entry, "fp1", 2500)), "after expiry is stale")
+  assert(is-null(::api/cached-token(entry, "fp2", 1500)), "wrong fingerprint")
+  assert(is-null(::api/cached-token(null, "fp1", 1500)))
+}
+
+// ============================================================================
+// Bodies, queries, path segments, and request building
+// ============================================================================
+
+test-compact-drops-nulls-recursively
+meta ["test"] fn () {
+  input {
+    name: "Acme",
+    notes: null,
+    active: false,
+    count: 0,
+    empty: "",
+    nested: {keep: 1, drop: null},
+    items: [{a: 1, b: null}, null, {c: ""}]
+  }
+
+  assert-eq({
+    name: "Acme",
+    active: false,
+    count: 0,
+    empty: "",
+    nested: {keep: 1},
+    items: [{a: 1}, {c: ""}]
+  }, ::api/compact(input))
+}
+
+test-query-string
+meta ["test"] fn () {
+  assert-eq("", ::api/query-string({}))
+  assert-eq("", ::api/query-string({pageCursor: null, frameworkMatchesAny: []}))
+  assert-eq(
+    "?pageSize=50&frameworkMatchesAny=soc2%2Ciso27001",
+    ::api/query-string({pageSize: 50, frameworkMatchesAny: ["soc2", "iso27001"], pageCursor: null})
+  )
+  assert-eq(
+    "?statusMatchesAny=Needs%20document%2CNeeds%20update",
+    ::api/query-string({statusMatchesAny: ["Needs document", "Needs update"]})
+  )
+}
+
+test-seg
+meta ["test"] fn () {
+  assert-eq("ctrl%2F..%2Fpeople", ::api/seg("ctrl/../people"))
+  assert-eq("doc%201", ::api/seg("doc 1"))
+}
+
+test-build-request
+meta ["test"] fn () {
+  req ::api/build-request("post", "https://api.vanta.com/v1/vendors", {name: "CloudCo", notes: null, tier: "LOW"}, "tok_abc")
+  assert-eq("POST", req.method)
+  assert-eq("https://api.vanta.com/v1/vendors", req.url)
+  assert-eq("Bearer tok_abc", req.headers.Authorization)
+  assert-eq("application/json", get(req.headers, "Accept"))
+  assert-eq("application/json", get(req.headers, "Content-Type"))
+  assert-eq({name: "CloudCo", tier: "LOW"}, from-json(req.body))
+
+  get-req ::api/build-request("get", "https://api.vanta.com/v1/controls", null, "tok_abc")
+  assert-eq("GET", get-req.method)
+  assert-eq("", get-req.body)
+  assert(is-null(get(get-req.headers, "Content-Type")), "no body omits Content-Type")
+
+  all-null-body ::api/build-request("patch", "https://api.vanta.com/v1/vendors/v1", {notes: null}, "tok_abc")
+  assert-eq("", all-null-body.body)
+  assert(is-null(get(all-null-body.headers, "Content-Type")), "empty compacted body omits Content-Type")
+}
+
+// ============================================================================
+// Errors, retry-after, retryability, and PII/secret redaction
+// ============================================================================
+
+test-http-error-parsing
+meta ["test"] fn () {
+  e HttpError(HttpResponse({
+    status: 404,
+    headers: {},
+    body: {message: "Control not found", code: "NOT_FOUND"}
+  }))
+  assert-eq(404, e.status)
+  assert-eq("NOT_FOUND", e.error-code)
+  assert-eq("vanta: HTTP 404: Control not found", e.message)
+  assert(is-null(e.retry-after))
+
+  e-display HttpError(HttpResponse({
+    status: 400,
+    headers: {},
+    body: "{\"displayMessage\":\"Invalid pageSize\"}"
+  }))
+  assert-eq("vanta: HTTP 400: Invalid pageSize", e-display.message)
+
+  e-arr HttpError(HttpResponse({
+    status: 422,
+    headers: {},
+    body: {errors: [{message: "Missing name"}, {message: "Invalid status"}]}
+  }))
+  assert-eq("vanta: HTTP 422: Missing name; Invalid status", e-arr.message)
+}
+
+test-http-error-redacts-pii-and-secrets
+meta ["test"] fn () {
+  e HttpError(HttpResponse({
+    status: 400,
+    headers: {},
+    body: {
+      message: "Person ada@acme.com DOB 1990-01-31 SSN 123-45-6789 phone 512-555-0199 failed with Bearer secret_jwt_token",
+      emailAddress: "ada@acme.com",
+      client_secret: "vcs_super_secret",
+      person: {displayName: "Ada Lovelace", ssn: "123-45-6789", dob: "1990-01-15", download_url: "https://s3.example/signed?sig=xyz"}
+    }
+  }))
+  assert(not(contains(e.message, "ada@acme.com")), "email redacted from message")
+  assert(not(contains(e.message, "1990-01-31")), "DOB redacted from message")
+  assert(not(contains(e.message, "123-45-6789")), "SSN redacted from message")
+  assert(not(contains(e.message, "512-555-0199")), "phone redacted from message")
+  assert(not(contains(e.message, "secret_jwt_token")), "Bearer token redacted from message")
+  assert-eq("[redacted]", e.body.emailAddress)
+  assert-eq("[redacted]", e.body.client_secret)
+  assert-eq("[redacted]", e.body.person.ssn)
+  assert-eq("[redacted]", e.body.person.dob)
+  assert-eq("[redacted]", e.body.person.download_url)
+  assert-eq("Ada Lovelace", e.body.person.displayName)
+}
+
+test-retry-after-and-retryability
+meta ["test"] fn () {
+  e429 HttpError(HttpResponse({status: 429, headers: {"Retry-After": "15"}, body: {message: "Rate limit exceeded"}}))
+  assert-eq(15, e429.retry-after)
+  assert-eq(15, ::api/retry-after(e429))
+  assert-eq(15, ::api/retry-after(err(e429)))
+  assert-eq(15, ::api/retry-after({"Retry-After": "15"}))
+  assert(is-null(::api/retry-after({"Retry-After": "invalid"})))
+  assert(is-null(::api/retry-after({"Retry-After": "-5"})))
+
+  assert(::api/is-retryable(err(e429)), "429 is retryable")
+  assert(::api/is-retryable(err({status: 408})), "408 is retryable")
+  assert(::api/is-retryable(err({status: 500})), "500 is retryable")
+  assert(::api/is-retryable(err({status: 502})), "502 is retryable")
+  assert(::api/is-retryable(err({status: 503})), "503 is retryable")
+  assert(::api/is-retryable(err({status: 504})), "504 is retryable")
+
+  assert(not(::api/is-retryable(err({status: 400}))), "400 is not retryable")
+  assert(not(::api/is-retryable(err({status: 401}))), "401 is not retryable")
+  assert(not(::api/is-retryable(err({status: 403}))), "403 is not retryable")
+  assert(not(::api/is-retryable(err({status: 404}))), "404 is not retryable")
+  assert(not(::api/is-retryable(err({status: 422}))), "422 is not retryable")
+  assert(not(::api/is-retryable(err("connection refused"))), "transport error is not HTTP retryable")
+}
+
+// ============================================================================
+// Cursor pagination (results.data + results.pageInfo)
+// ============================================================================
+
+test-page-data-and-next-cursor
+meta ["test"] fn () {
+  page {
+    results: {
+      data: [{id: "c1"}, {id: "c2"}],
+      pageInfo: {
+        startCursor: "cur_1",
+        endCursor: "cur_2",
+        hasNextPage: true,
+        hasPreviousPage: false
+      }
+    }
+  }
+
+  assert-eq([{id: "c1"}, {id: "c2"}], ::api/page-data(page))
+  assert-eq("cur_2", ::api/next-cursor(page))
+  assert(is-null(::api/next-cursor({results: {data: [], pageInfo: {hasNextPage: false, endCursor: "cur_2"}}})))
+  assert(is-null(::api/next-cursor({results: {data: [], pageInfo: {hasNextPage: true, endCursor: null}}})))
+  assert-eq([], ::api/page-data({}))
+}
+
+fake-cursor-fetch fn (cursor: Str?): Map {
+  cond {
+    is-null(cursor) => {
+      {results: {data: [{id: "a"}, {id: "b"}], pageInfo: {startCursor: "a", endCursor: "cur_1", hasNextPage: true, hasPreviousPage: false}}}
+    }
+
+    eq(cursor, "cur_1") => {
+      // Empty intermediate page with hasNextPage: true must still advance per Vanta docs!
+      {results: {data: [], pageInfo: {startCursor: null, endCursor: "cur_2", hasNextPage: true, hasPreviousPage: true}}}
+    }
+
+    eq(cursor, "cur_2") => {
+      {results: {data: [{id: "c"}, {id: "d"}], pageInfo: {startCursor: "c", endCursor: "cur_3", hasNextPage: true, hasPreviousPage: true}}}
+    }
+
+    => {
+      {results: {data: [{id: "e"}], pageInfo: {startCursor: "e", endCursor: "cur_4", hasNextPage: false, hasPreviousPage: true}}}
+    }
+  }
+}
+
+test-collect-cursor
+meta ["test"] fn () {
+  all ::api/collect-cursor(fake-cursor-fetch)
+  assert-eq(["a", "b", "c", "d", "e"], map(all, (x) { x.id }))
+
+  limited ::api/collect-cursor(fake-cursor-fetch, 3)
+  assert-eq(["a", "b", "c"], map(limited, (x) { x.id }))
+
+  zero ::api/collect-cursor((c) { err("should not run") }, 0)
+  assert-eq([], zero)
+
+  failed ::api/collect-cursor((c) {
+    if(is-null(c),
+      {results: {data: [{id: "a"}], pageInfo: {hasNextPage: true, endCursor: "cur_1"}}},
+      err("page 2 failed"))
+  }, 10)
+  assert(is-err(failed))
+
+  // Stuck cursor terminates instead of looping infinitely
+  stuck ::api/collect-cursor((c) {
+    {results: {data: [{id: or(c, "first")}], pageInfo: {hasNextPage: true, endCursor: "same"}}}
+  }, 100)
+  assert-eq(["first", "same"], map(stuck, (x) { x.id }))
+}
+
+// ============================================================================
+// Every endpoint module passes opts through & guards blank IDs
+// ============================================================================
+
+test-opts-reach-every-module
+meta ["test"] fn () {
+  assert(refused(::api/send("GET", "/controls", {}, null, BLANK), "access-token"))
+  assert(refused(::api/call("GET", "/controls", {}, BLANK), "access-token"))
+  assert(refused(::vanta/call("GET", "/controls", {}, BLANK), "access-token"))
+
+  assert(refused(::controls/list-controls({}, BLANK), "access-token"))
+  assert(refused(::controls/list-all-controls({}, 5, BLANK), "access-token"))
+  assert(refused(::controls/get-control("ctrl_1", BLANK), "access-token"))
+  assert(refused(::controls/list-control-tests("ctrl_1", {}, BLANK), "access-token"))
+  assert(refused(::controls/list-control-documents("ctrl_1", {}, BLANK), "access-token"))
+  assert(refused(::controls/list-tests({}, BLANK), "access-token"))
+  assert(refused(::controls/list-all-tests({}, 5, BLANK), "access-token"))
+  assert(refused(::controls/get-test("test_1", BLANK), "access-token"))
+  assert(refused(::controls/list-test-entities("test_1", {}, BLANK), "access-token"))
+  assert(refused(::controls/list-all-test-entities("test_1", {}, 5, BLANK), "access-token"))
+
+  assert(refused(::vendors/list-vendors({}, BLANK), "access-token"))
+  assert(refused(::vendors/list-all-vendors({}, 5, BLANK), "access-token"))
+  assert(refused(::vendors/get-vendor("v_1", BLANK), "access-token"))
+  assert(refused(::vendors/list-security-reviews("v_1", {}, BLANK), "access-token"))
+  assert(refused(::vendors/list-vendor-documents("v_1", {}, BLANK), "access-token"))
+  assert(refused(::vendors/list-vendor-findings("v_1", {}, BLANK), "access-token"))
+
+  assert(refused(::documents/list-documents({}, BLANK), "access-token"))
+  assert(refused(::documents/list-all-documents({}, 5, BLANK), "access-token"))
+  assert(refused(::documents/get-document("d_1", BLANK), "access-token"))
+  assert(refused(::documents/list-document-links("d_1", {}, BLANK), "access-token"))
+
+  assert(refused(::people/list-people({}, BLANK), "access-token"))
+  assert(refused(::people/list-all-people({}, 5, BLANK), "access-token"))
+  assert(refused(::people/get-person("p_1", BLANK), "access-token"))
+
+  assert(refused(::frameworks/list-frameworks({}, BLANK), "access-token"))
+  assert(refused(::frameworks/list-all-frameworks({}, 5, BLANK), "access-token"))
+
+  assert(refused(::vulnerabilities/list-vulnerabilities({}, BLANK), "access-token"))
+  assert(refused(::vulnerabilities/list-all-vulnerabilities({}, 5, BLANK), "access-token"))
+}
+
+test-blank-ids-err-before-sending
+meta ["test"] fn () {
+  assert(is-err(::controls/get-control("")))
+  assert(is-err(::controls/list-control-tests("  ")))
+  assert(is-err(::controls/list-control-documents("")))
+  assert(is-err(::controls/get-test("")))
+  assert(is-err(::controls/list-test-entities(" ")))
+  assert(is-err(::controls/list-all-test-entities("")))
+  assert(is-err(::vendors/get-vendor("")))
+  assert(is-err(::vendors/list-security-reviews("")))
+  assert(is-err(::vendors/list-vendor-documents("  ")))
+  assert(is-err(::vendors/list-vendor-findings("")))
+  assert(is-err(::documents/get-document("")))
+  assert(is-err(::documents/list-document-links("")))
+  assert(is-err(::people/get-person(" ")))
+}

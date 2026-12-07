@@ -1,0 +1,123 @@
+::vanta::documents ns
+meta {
+    doc: """
+    Vanta compliance documents and evidence links (`/v1/documents`).
+
+    Every function takes an optional trailing `opts` Map for per-call
+    credentials (see `::vanta::api/resolve`).
+    """
+}
+
+::api ::vanta::api
+
+seg ::vanta::api/seg
+require-id ::vanta::api/require-id
+
+list-documents
+meta {
+    doc: """
+    GET /v1/documents - Retrieve one page of compliance documents. Returns
+    Vanta's `{results: {data, pageInfo}}` envelope.
+
+    `params` (all optional):
+    - `frameworkMatchesAny`: framework ID Str or Vec (comma-joined, e.g. `["soc2", "iso27001"]`)
+    - `statusMatchesAny`: status Str or Vec (comma-joined, e.g. `["Needs document", "Needs update"]`)
+    - `pageSize`: items per page (1 to 100)
+    - `pageCursor`: pagination cursor
+
+    **Example**
+
+    ```hot
+    page ::vanta::documents/list-documents({frameworkMatchesAny: ["soc2"], pageSize: 50})
+    ::vanta::api/page-data(page)
+    ```
+    """
+}
+fn
+(): Map {
+  list-documents({}, {})
+},
+(params: Map): Map {
+  list-documents(params, {})
+},
+(params: Map, opts: Map): Map {
+  ::api/list-page("/documents", params, opts)
+}
+
+list-all-documents
+meta {
+    doc: """
+    Collect compliance documents across all cursor pages of `GET /v1/documents`
+    up to `limit` (pass `null` for all pages up to `MAX_PAGES`). `params`
+    takes the same filters as `list-documents`.
+
+    **Example**
+
+    ```hot
+    docs ::vanta::documents/list-all-documents({statusMatchesAny: ["Needs document"]}, 200)
+    length(docs)
+    ```
+    """
+}
+fn
+(): Vec {
+  list-all-documents({}, null, {})
+},
+(params: Map): Vec {
+  list-all-documents(params, null, {})
+},
+(params: Map, limit: Int?): Vec {
+  list-all-documents(params, limit, {})
+},
+(params: Map, limit: Int?, opts: Map): Vec {
+  ::api/collect("/documents", params, limit, opts)
+}
+
+get-document
+meta {
+    doc: """
+    GET /v1/documents/{documentId} - Retrieve a single compliance document by
+    ID.
+
+    **Example**
+
+    ```hot
+    doc ::vanta::documents/get-document("doc_a1b2c3")
+    doc.title
+    ```
+    """
+}
+fn
+(document-id: Str): Map {
+  get-document(document-id, {})
+},
+(document-id: Str, opts: Map): Map {
+  id require-id("document-id", document-id)
+  if(is-err(id), id, ::api/send("GET", `/documents/${seg(id)}`, {}, null, opts))
+}
+
+list-document-links
+meta {
+    doc: """
+    GET /v1/documents/{documentId}/links - Retrieve one page of external or
+    evidence links attached to a document. `params`: `pageSize`, `pageCursor`.
+
+    **Example**
+
+    ```hot
+    links ::vanta::documents/list-document-links("doc_a1b2c3", {pageSize: 25})
+    ::vanta::api/page-data(links)
+    ```
+    """
+}
+fn
+(document-id: Str): Map {
+  list-document-links(document-id, {}, {})
+},
+(document-id: Str, params: Map): Map {
+  list-document-links(document-id, params, {})
+},
+(document-id: Str, params: Map, opts: Map): Map {
+  id require-id("document-id", document-id)
+  if(is-err(id), id, ::api/list-page(`/documents/${seg(id)}/links`, params, opts))
+}

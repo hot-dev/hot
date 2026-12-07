@@ -1,0 +1,159 @@
+::confluence::test::search ns
+meta ["test"]
+
+// Hermetic tests for ::confluence::search: CQL escaping/building, query
+// preparation, validation, and cursor/offset _links.next pagination.
+
+::api ::atlassian::api
+::conf ::confluence
+::search ::confluence::search
+
+test-escape-and-quote-cql
+meta ["test"] fn () {
+  assert-eq("plain text", ::search/escape-cql("plain text"))
+  assert-eq("say \\\"hi\\\"", ::search/escape-cql("say \"hi\""))
+  assert-eq("a\\\\b", ::search/escape-cql("a\\b"))
+  assert-eq("c:\\\\docs\\\\\\\"spec\\\"", ::search/escape-cql("c:\\docs\\\"spec\""))
+  assert-eq("\"ENG\"", ::search/quote-cql("ENG"))
+  assert-eq("\"say \\\"hi\\\"\"", ::search/quote-cql("say \"hi\""))
+}
+
+test-build-cql-structured-filters
+meta ["test"] fn () {
+  assert-eq("", ::search/build-cql({}))
+  assert-eq("", ::search/build-cql({space: null, text: "   ", labels: []}))
+
+  basic ::search/build-cql({
+    space: "ENG",
+    type: "page",
+    title: "Runbook",
+    text: "incident \"sev1\"",
+    order-by: "lastModified desc"
+  })
+  assert-eq(
+    "space = \"ENG\" AND type = \"page\" AND title ~ \"Runbook\" AND text ~ \"incident \\\"sev1\\\"\" ORDER BY lastModified desc",
+    basic
+  )
+
+  // Vectors emit IN (...); single-item Vec emits =
+  multi ::search/build-cql({
+    space: ["ENG", "OPS"],
+    type: ["page"],
+    labels: ["soc2", "policy"],
+    ancestor: [12345, "67890"],
+    parent: 111
+  })
+  assert-eq(
+    "space IN (\"ENG\", \"OPS\") AND type = \"page\" AND ancestor IN (12345, 67890) AND parent = 111 AND label IN (\"soc2\", \"policy\")",
+    multi
+  )
+
+  // Dates quote literals and preserve CQL date functions
+  dates ::search/build-cql({
+    space-type: "global",
+    title-exact: "Architecture",
+    last-modified-after: "2026-01-01",
+    last-modified-before: "now()",
+    created-after: "startOfWeek()",
+    created-before: "2026-12-31",
+    raw: "favourite = currentUser()"
+  })
+  assert-eq(
+    "space.type = \"global\" AND title = \"Architecture\" AND lastModified >= \"2026-01-01\" AND lastModified <= now() AND created >= startOfWeek() AND created <= \"2026-12-31\" AND favourite = currentUser()",
+    dates
+  )
+
+  // Multiple raw clauses
+  with-clauses ::search/build-cql({
+    type: "page",
+    clauses: ["space != \"ARCH\"", "label = \"approved\""]
+  })
+  assert-eq("type = \"page\" AND space != \"ARCH\" AND label = \"approved\"", with-clauses)
+}
+
+test-search-params-and-validation
+meta ["test"] fn () {
+  p ::search/search-params("  type = page  ", {
+    limit: 10,
+    cursor: null,
+    cqlcontext: {spaceKey: "ENG", contentId: null},
+    expand: ["content.space", "content.version"],
+    token: "eyJ.secret"
+  })
+  assert-eq("type = page", p.cql)
+  assert-eq(10, p.limit)
+  assert-eq("""{"spaceKey":"ENG"}""", p.cqlcontext)
+  assert-eq(["content.space", "content.version"], p.expand)
+  assert(not(in("cursor", keys(p))))
+  assert(not(in("token", keys(p))))
+
+  // String cqlcontext preserved verbatim
+  p-str ::search/search-params("type = page", {cqlcontext: """{"spaceKey":"OPS"}"""})
+  assert-eq("""{"spaceKey":"OPS"}""", p-str.cqlcontext)
+
+  // Blank CQL fails before network
+  assert(is-err(::search/search-cql("")))
+  assert(is-err(::search/search-cql("   ")))
+  assert(is-err(::search/search-all-cql("")))
+  assert(is-err(::search/search-all-cql("   ")))
+
+  // Blank explicit credential fails closed
+  bad ::search/search-cql("type = page", {}, {token: ""})
+  assert(is-err(bad))
+  assert(contains(err-message(bad), "token"))
+
+  // Zero limit returns [] without HTTP calls
+  assert-eq([], ::search/search-all-cql("type = page", {}, 0))
+}
+
+test-search-pagination-cursor-and-relative-next-url
+meta ["test"] fn () {
+  // Style 1: v1 search _links.next with cursor parameter
+  cursor-pages {
+    "": {
+      results: [{title: "Doc 1"}, {title: "Doc 2"}],
+      _links: {next: "/rest/api/search?cql=type%3Dpage&limit=2&cursor=c2"}
+    },
+    "c2": {
+      results: [{title: "Doc 3"}],
+      _links: {}
+    }
+  }
+
+  fetch-cursor (cursor) {
+    step ::conf/next-page-request(::search/SEARCH_PATH, {cql: "type=page", limit: 2}, cursor)
+    assert-eq("/wiki/rest/api/search", step.path)
+    get(cursor-pages, or(get(step.query, "cursor"), ""))
+  }
+
+  assert-eq(["Doc 1", "Doc 2", "Doc 3"], map(::api/collect-cursor(fetch-cursor, "results"), %.title))
+  assert-eq(["Doc 1", "Doc 2"], map(::api/collect-cursor(fetch-cursor, "results", 2), %.title))
+
+  // Style 2: v1 search _links.next without cursor param (offset start=2)
+  offset-pages {
+    "/wiki/rest/api/search": {
+      results: [{title: "Hit A"}, {title: "Hit B"}],
+      _links: {next: "/rest/api/search?cql=type%3Dpage&start=2&limit=2"}
+    },
+    "/wiki/rest/api/search?cql=type%3Dpage&start=2&limit=2": {
+      results: [{title: "Hit C"}],
+      _links: {}
+    }
+  }
+
+  fetch-offset (cursor) {
+    step ::conf/next-page-request(::search/SEARCH_PATH, {cql: "type=page", limit: 2}, cursor)
+    get(offset-pages, step.path)
+  }
+
+  assert-eq(["Hit A", "Hit B", "Hit C"], map(::api/collect-cursor(fetch-offset, "results"), %.title))
+
+  // Error on second page propagates
+  failing (cursor) {
+    if(is-null(cursor), {results: [{title: "Ok"}], _links: {next: "/rest/api/search?cursor=fail"}}, err("atlassian: HTTP 429: throttled"))
+  }
+
+  failed ::api/collect-cursor(failing, "results")
+  assert(is-err(failed))
+  assert(contains(err-message(failed), "throttled"))
+}

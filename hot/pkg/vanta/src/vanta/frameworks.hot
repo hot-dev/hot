@@ -1,0 +1,73 @@
+::vanta::frameworks ns
+meta {
+    doc: """
+    Vanta compliance frameworks (`/v1/frameworks`): list active and available
+    frameworks (SOC 2, ISO 27001, HIPAA, PCI DSS, custom frameworks) with
+    optional status and progress summaries.
+
+    Every function takes an optional trailing `opts` Map for per-call
+    credentials (see `::vanta::api/resolve`).
+    """
+}
+
+::api ::vanta::api
+
+list-frameworks
+meta {
+    doc: """
+    GET /v1/frameworks - Retrieve one page of compliance frameworks. Returns
+    Vanta's `{results: {data, pageInfo}}` envelope.
+
+    `params` (all optional):
+    - `includeStatus`: Bool — include framework status information
+    - `purchasedOnly`: Bool — restrict to purchased/active frameworks
+    - `includeProgress`: Bool — include control, test, and document progress
+    - `pageSize`: items per page (1 to 100)
+    - `pageCursor`: pagination cursor
+
+    **Example**
+
+    ```hot
+    page ::vanta::frameworks/list-frameworks({purchasedOnly: true, includeProgress: true, pageSize: 25})
+    ::vanta::api/page-data(page)
+    ```
+    """
+}
+fn
+(): Map {
+  list-frameworks({}, {})
+},
+(params: Map): Map {
+  list-frameworks(params, {})
+},
+(params: Map, opts: Map): Map {
+  ::api/list-page("/frameworks", params, opts)
+}
+
+list-all-frameworks
+meta {
+    doc: """
+    Collect compliance frameworks across all cursor pages of `GET /v1/frameworks`
+    up to `limit` (pass `null` for all pages up to `MAX_PAGES`).
+
+    **Example**
+
+    ```hot
+    frameworks ::vanta::frameworks/list-all-frameworks({purchasedOnly: true}, 100)
+    map(frameworks, (f) { f.id })
+    ```
+    """
+}
+fn
+(): Vec {
+  list-all-frameworks({}, null, {})
+},
+(params: Map): Vec {
+  list-all-frameworks(params, null, {})
+},
+(params: Map, limit: Int?): Vec {
+  list-all-frameworks(params, limit, {})
+},
+(params: Map, limit: Int?, opts: Map): Vec {
+  ::api/collect("/frameworks", params, limit, opts)
+}

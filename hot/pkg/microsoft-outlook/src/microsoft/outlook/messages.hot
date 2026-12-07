@@ -1,0 +1,1135 @@
+::microsoft::outlook::messages ns
+meta {
+    doc: """
+    Microsoft Outlook messages over Microsoft Graph v1.0: list, get, KQL
+    search, folder-scoped delta sync (with `@removed` tombstones), create
+    and send drafts, update, move, delete, send mail, reply, reply-all,
+    forward, and normalize Graph messages with `parse-message`.
+
+    Every API function takes an optional trailing `opts` Map supporting:
+    - `user` - mailbox override (`"me"`, user id, or UPN; defaults to
+      `microsoft.outlook.user` or `"/me"`)
+    - `folder` / `folder-id` - scope `list-messages`, `search-messages`, or
+      `create-draft` to a mail folder (well-known name such as `"inbox"` or
+      folder id)
+    - `immutable-id: true` - send `Prefer: IdType="ImmutableId"` so message
+      ids remain stable across folder moves
+    - `body-content-type: "text" | "html"` - send
+      `Prefer: outlook.body-content-type="..."`
+    - OData options (`select`, `filter`, `orderby`, `top`, `skip`, `expand`,
+      `count`) and per-call `microsoft-graph` credentials
+
+    **Permissions**
+
+    - Read (`list-messages`, `get-message`, `search-messages`,
+      `delta-messages`): `Mail.Read` (or `Mail.ReadBasic` without bodies /
+      attachments)
+    - Write / organize (`create-draft`, `update-message`, `move-message`,
+      `delete-message`): `Mail.ReadWrite`
+    - Send (`send-mail`, `send-draft`, `reply`, `reply-all`, `forward`):
+      `Mail.Send` (plus `Mail.ReadWrite` for `send-draft` / `reply` /
+      `forward` on drafts/messages)
+    """
+}
+
+::ol ::microsoft::outlook
+::api ::microsoft::graph::api
+::auth ::microsoft::graph::auth
+
+DEFAULT_PAGE_SIZE
+meta {no-doc: true}
+50
+
+DEFAULT_SEARCH_PAGE_SIZE
+meta {no-doc: true}
+25
+
+FRIENDLY_MESSAGE_KEYS
+meta {no-doc: true}
+["to", "cc", "bcc", "reply-to", "from", "html", "text", "body", "body-type", "body-content", "is-read", "headers", "save-to-sent-items", "saveToSentItems", "toRecipients", "ccRecipients", "bccRecipients", "replyTo", "isRead", "internetMessageHeaders"]
+
+// ---------------------------------------------------------------------------
+// Path helpers (pure)
+// ---------------------------------------------------------------------------
+
+messages-path
+meta {
+    doc: """
+    Graph path for a mailbox's messages collection (pure):
+    `{mailbox}/mailFolders/{folder}/messages` when `opts.folder` or
+    `opts.folder-id` is set, else `{mailbox}/messages`.
+
+    **Example**
+
+    ```hot
+    ::microsoft::outlook::messages/messages-path({})  // "/me/messages"
+    ::microsoft::outlook::messages/messages-path({folder: "inbox"})  // "/me/mailFolders/inbox/messages"
+    ::microsoft::outlook::messages/messages-path({user: "alex@contoso.com", folder: "sentitems"})  // "/users/alex%40contoso.com/mailFolders/sentitems/messages"
+    ```
+    """
+}
+fn
+(): Str {
+  messages-path({})
+},
+(opts: Map): Str {
+  folder ::ol/first-some(get(opts, "folder"), get(opts, "folder-id"))
+  base ::ol/mailbox-base(opts)
+  if(::auth/is-blank-value(folder), `${base}/messages`, `${base}/mailFolders/${::api/encode-segment(Str(folder))}/messages`)
+}
+
+message-path
+meta {
+    doc: """
+    Graph path for a single message: `{mailbox}/messages/{encoded-id}` (pure).
+
+    **Example**
+
+    ```hot
+    ::microsoft::outlook::messages/message-path("AAMk+1/2", {})  // "/me/messages/AAMk%2B1%2F2"
+    ::microsoft::outlook::messages/message-path("msg-1", {user: "alex@contoso.com"})  // "/users/alex%40contoso.com/messages/msg-1"
+    ```
+    """
+}
+fn
+(id: Str): Str {
+  message-path(id, {})
+},
+(id: Str, opts: Map): Str {
+  `${::ol/mailbox-base(opts)}/messages/${::api/encode-segment(id)}`
+}
+
+// ---------------------------------------------------------------------------
+// Recipients and message body builders (pure)
+// ---------------------------------------------------------------------------
+
+recipient
+meta {
+    doc: """
+    Build a Microsoft Graph `recipient` object `{emailAddress: {address, name?}}`
+    (pure). Blank names are omitted.
+
+    **Example**
+
+    ```hot
+    ::microsoft::outlook::messages/recipient("alex@contoso.com")  // {emailAddress: {address: "alex@contoso.com"}}
+    ::microsoft::outlook::messages/recipient("alex@contoso.com", "Alex Wilber")  // {emailAddress: {address: "alex@contoso.com", name: "Alex Wilber"}}
+    ```
+    """
+}
+fn
+(address: Str): Map {
+  recipient(address, null)
+},
+(address: Str, name: Str?): Map {
+  ::ol/compact({
+    emailAddress: {
+      address: trim(address),
+      name: if(::auth/is-blank-value(name), null, trim(Str(name)))
+    }
+  })
+}
+
+normalize-recipient
+meta {no-doc: true}
+fn (r: Any): Map? {
+  cond {
+    is-str(r) => { if(::auth/is-blank-value(r), null, recipient(r)) }
+    is-map(r) => {
+      ea get(r, "emailAddress")
+      cond {
+        is-map(ea) => {
+          addr get(ea, "address")
+          if(::auth/is-blank-value(addr), null, recipient(Str(addr), get(ea, "name")))
+        }
+
+        not(::auth/is-blank-value(get(r, "address"))) => { recipient(Str(get(r, "address")), get(r, "name")) }
+        not(::auth/is-blank-value(get(r, "email"))) => { recipient(Str(get(r, "email")), get(r, "name")) }
+        => { null }
+      }
+    }
+    => { null }
+  }
+}
+
+normalize-recipients
+meta {no-doc: true}
+fn (input: Any): Vec? {
+  cond {
+    is-null(input) => { null }
+    is-vec(input) => {
+      list filter(map(input, normalize-recipient), is-some)
+      if(is-empty(list), null, list)
+    }
+    => {
+      one normalize-recipient(input)
+      if(is-null(one), null, [one])
+    }
+  }
+}
+
+normalize-content-type
+meta {no-doc: true}
+fn (value: Any): Str {
+  v lowercase(trim(Str(if(::auth/is-blank-value(value), "text", value))))
+  if(eq(v, "html"), "HTML", "Text")
+}
+
+normalize-item-body
+meta {no-doc: true}
+fn (spec: Map): Map? {
+  raw-body get(spec, "body")
+  html get(spec, "html")
+  text get(spec, "text")
+  body-content get(spec, "body-content")
+  cond {
+    is-map(raw-body) => {
+      ct ::ol/first-some(get(raw-body, "contentType"), get(raw-body, "type"))
+      content get(raw-body, "content")
+      if(is-null(content), null, {contentType: normalize-content-type(ct), content: Str(content)})
+    }
+
+    is-str(raw-body) => { {contentType: "Text", content: raw-body} }
+    is-some(html) => { {contentType: "HTML", content: Str(html)} }
+    is-some(text) => { {contentType: "Text", content: Str(text)} }
+    is-some(body-content) => {
+      {contentType: normalize-content-type(get(spec, "body-type")), content: Str(body-content)}
+    }
+    => { null }
+  }
+}
+
+normalize-headers
+meta {no-doc: true}
+fn (spec: Map): Vec? {
+  raw ::ol/first-some(get(spec, "internetMessageHeaders"), get(spec, "headers"))
+  cond {
+    is-vec(raw) => { if(is-empty(raw), null, raw) }
+    is-map(raw) => {
+      pairs map(sort(keys(raw)), (k) { {name: Str(k), value: Str(get(raw, k))} })
+      if(is-empty(pairs), null, pairs)
+    }
+    => { null }
+  }
+}
+
+build-message-body
+meta {
+    doc: """
+    Build a Microsoft Graph `message` JSON payload from friendly or native
+    Graph keys, recursively omitting `null` fields (pure).
+
+    Accepts:
+    - `subject` - Str
+    - `html` / `text` / `body` (`{contentType, content}`, `{type, content}`,
+      or Str) / `body-content` + `body-type`
+    - `to` / `toRecipients`, `cc` / `ccRecipients`, `bcc` / `bccRecipients`,
+      `reply-to` / `replyTo` - email Str, `{address, name?}`, Graph
+      `recipient`, or Vec of any of those
+    - `from` - sender recipient
+    - `is-read` / `isRead` - Bool (preserves `false`)
+    - `importance` (`"low"`, `"normal"`, `"high"`), `categories` (Vec),
+      `attachments` (Vec of Graph attachment Maps), `headers` /
+      `internetMessageHeaders` (Map or Vec of `{name, value}`), plus any
+      additional native Graph `message` fields
+
+    **Example**
+
+    ```hot
+    msg ::microsoft::outlook::messages/build-message-body({
+      subject: "Hello",
+      to: ["alex@contoso.com", {address: "sam@contoso.com", name: "Sam"}],
+      html: "<p>Hi</p>",
+      cc: null
+    })
+    msg.body  // {contentType: "HTML", content: "<p>Hi</p>"}
+    length(msg.toRecipients)  // 2
+    ```
+    """
+}
+fn (spec: Map): Map {
+  extra filter-keys(untype(spec), (k) { not(in(k, FRIENDLY_MESSAGE_KEYS)) })
+  to-list normalize-recipients(::ol/first-some(get(spec, "toRecipients"), get(spec, "to")))
+  cc-list normalize-recipients(::ol/first-some(get(spec, "ccRecipients"), get(spec, "cc")))
+  bcc-list normalize-recipients(::ol/first-some(get(spec, "bccRecipients"), get(spec, "bcc")))
+  reply-to-list normalize-recipients(::ol/first-some(get(spec, "replyTo"), get(spec, "reply-to")))
+  from-rec normalize-recipient(get(spec, "from"))
+  is-read ::ol/first-some(get(spec, "isRead"), get(spec, "is-read"))
+  body normalize-item-body(spec)
+  headers normalize-headers(spec)
+  ::ol/compact({
+    ...extra,
+    body: body,
+    from: from-rec,
+    toRecipients: to-list,
+    ccRecipients: cc-list,
+    bccRecipients: bcc-list,
+    replyTo: reply-to-list,
+    isRead: is-read,
+    internetMessageHeaders: headers
+  })
+}
+
+build-send-mail-body
+meta {
+    doc: """
+    Build a `POST {mailbox}/sendMail` payload `{message, saveToSentItems?}`
+    (pure). `saveToSentItems` is read from `opts.save-to-sent-items`,
+    `spec.save-to-sent-items`, or `spec.saveToSentItems` (omitted when unset
+    so Graph uses its default `true`; `false` is preserved). Returns an `Err`
+    when the message has no `toRecipients`, `ccRecipients`, or `bccRecipients`.
+
+    **Example**
+
+    ```hot
+    payload ::microsoft::outlook::messages/build-send-mail-body(
+      {to: "alex@contoso.com", subject: "Hi", text: "Hello"},
+      {save-to-sent-items: false}
+    )
+    payload.saveToSentItems  // false
+    payload.message.subject  // "Hi"
+    ```
+    """
+}
+fn (spec: Map, opts: Map): Map {
+  raw-msg if(is-map(get(spec, "message")), get(spec, "message"), spec)
+  msg build-message-body(raw-msg)
+  save ::ol/first-some(get(opts, "save-to-sent-items"), get(spec, "save-to-sent-items"), get(spec, "saveToSentItems"))
+  has-recipients or(is-some(get(msg, "toRecipients")), is-some(get(msg, "ccRecipients")), is-some(get(msg, "bccRecipients")))
+  cond {
+    not(has-recipients) => { err("microsoft-outlook: send-mail requires at least one recipient (to, cc, or bcc)") }
+    => { ::ol/compact({message: msg, saveToSentItems: save}) }
+  }
+}
+
+build-reply-body
+meta {
+    doc: """
+    Build a `POST .../reply` or `POST .../replyAll` payload (pure). Accepts a
+    plain `Str` (`{comment: ...}`) or a `Map` with `comment` and/or `message`
+    overrides (`html`, `text`, `body`, `to`, `cc`, `bcc`, `subject`,
+    `attachments`). Returns an `Err` if both `comment` and a message `body`
+    are supplied, which Graph rejects with HTTP 400.
+
+    **Example**
+
+    ```hot
+    ::microsoft::outlook::messages/build-reply-body("Thanks!")  // {comment: "Thanks!"}
+    ::microsoft::outlook::messages/build-reply-body({html: "<p>Thanks!</p>"})  // {message: {body: {contentType: "HTML", content: "<p>Thanks!</p>"}}}
+    is-err(::microsoft::outlook::messages/build-reply-body({comment: "Hi", html: "<p>Hi</p>"}))  // true
+    ```
+    """
+}
+fn (comment-or-spec: Str | Map): Map {
+  cond {
+    is-str(comment-or-spec) => { {comment: comment-or-spec} }
+    => {
+      comment get(comment-or-spec, "comment")
+      raw-msg get(comment-or-spec, "message")
+      msg-input if(is-map(raw-msg), raw-msg, filter-keys(untype(comment-or-spec), (k) { ne(k, "comment") }))
+      msg if(is-empty(msg-input), null, build-message-body(msg-input))
+      has-body and(is-map(msg), is-some(get(or(msg, {}), "body")))
+      cond {
+        and(is-some(comment), has-body) => {
+          err("microsoft-outlook: reply cannot specify both comment and message body")
+        }
+        => {
+          ::ol/compact({
+            comment: comment,
+            message: if(and(is-map(msg), not(is-empty(msg))), msg, null)
+          })
+        }
+      }
+    }
+  }
+}
+
+build-forward-body
+meta {
+    doc: """
+    Build a `POST .../forward` payload `{toRecipients, comment?, message?}`
+    (pure). `to` is normalized via `recipient` and required; `comment-or-spec`
+    may be null, a `Str` comment, or a `Map` with `comment` and/or `message`
+    overrides. Rejects specifying both `comment` and a message `body`, and
+    never duplicates `toRecipients` inside `message`.
+
+    **Example**
+
+    ```hot
+    body ::microsoft::outlook::messages/build-forward-body("sam@contoso.com", "FYI")
+    body.comment  // "FYI"
+    length(body.toRecipients)  // 1
+    is-err(::microsoft::outlook::messages/build-forward-body([], "FYI"))  // true
+    ```
+    """
+}
+fn (to: Str | Vec | Map, comment-or-spec: Str | Map?): Map {
+  recipients normalize-recipients(to)
+  cond {
+    is-null(recipients) => { err("microsoft-outlook: forward requires at least one recipient in to") }
+    is-null(comment-or-spec) => { {toRecipients: recipients} }
+    is-str(comment-or-spec) => { ::ol/compact({comment: comment-or-spec, toRecipients: recipients}) }
+    => {
+      comment get(comment-or-spec, "comment")
+      raw-msg get(comment-or-spec, "message")
+      raw-input if(is-map(raw-msg), raw-msg, filter-keys(untype(comment-or-spec), (k) { ne(k, "comment") }))
+      msg-input filter-keys(untype(raw-input), (k) { and(ne(k, "to"), ne(k, "toRecipients")) })
+      msg if(is-empty(msg-input), null, build-message-body(msg-input))
+      has-body and(is-map(msg), is-some(get(or(msg, {}), "body")))
+      cond {
+        and(is-some(comment), has-body) => {
+          err("microsoft-outlook: forward cannot specify both comment and message body")
+        }
+        => {
+          ::ol/compact({
+            comment: comment,
+            toRecipients: recipients,
+            message: if(and(is-map(msg), not(is-empty(msg))), msg, null)
+          })
+        }
+      }
+    }
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Message parsing (pure)
+// ---------------------------------------------------------------------------
+
+ParsedMessage
+meta {
+    doc: """
+    Normalized Outlook message record returned by `parse-message`.
+
+    **Fields**
+    - `id` - Graph message id
+    - `conversation-id` - `conversationId` thread identifier
+    - `internet-message-id` - RFC 5322 `internetMessageId`
+    - `subject` - message subject
+    - `from` - `{name, address}` Map or null
+    - `to` - Vec of `{name, address}` Maps from `toRecipients`
+    - `cc` - Vec of `{name, address}` Maps from `ccRecipients`
+    - `received-at` - `receivedDateTime` (ISO 8601 UTC)
+    - `sent-at` - `sentDateTime` (ISO 8601 UTC)
+    - `is-read` - Bool (`isRead`, defaults to `false`)
+    - `has-attachments` - Bool (`hasAttachments`, defaults to `false`)
+    - `body-type` - `"html"`, `"text"`, or null (lower-cased `body.contentType`)
+    - `body-content` - `body.content` or null
+    - `body-preview` - `bodyPreview` or null
+    - `folder-id` - `parentFolderId` or null
+    """
+}
+type {
+    id: Str,
+    conversation-id: Str?,
+    internet-message-id: Str?,
+    subject: Str?,
+    from: Map?,
+    to: Vec,
+    cc: Vec,
+    received-at: Str?,
+    sent-at: Str?,
+    is-read: Bool,
+    has-attachments: Bool,
+    body-type: Str?,
+    body-content: Str?,
+    body-preview: Str?,
+    folder-id: Str?
+}
+
+parse-recipient
+meta {no-doc: true}
+fn (raw: Any): Map? {
+  ea if(is-map(raw), or(get(raw, "emailAddress"), raw), null)
+  cond {
+    not(is-map(ea)) => { null }
+    and(is-null(get(ea, "address")), is-null(get(ea, "name"))) => { null }
+    => { {name: get(ea, "name"), address: get(ea, "address")} }
+  }
+}
+
+parse-recipient-list
+meta {no-doc: true}
+fn (raw: Any): Vec {
+  if(is-vec(raw), filter(map(raw, parse-recipient), is-some), [])
+}
+
+parse-message
+meta {
+    doc: """
+    Normalize a raw Microsoft Graph `message` Map into a clean `ParsedMessage`
+    record `{id, conversation-id, internet-message-id, subject, from, to, cc,
+    received-at, sent-at, is-read, has-attachments, body-type, body-content,
+    body-preview, folder-id}` (pure). Missing fields default safely to `null`,
+    `false`, or `[]`.
+
+    **Example**
+
+    ```hot
+    msg ::microsoft::outlook::messages/parse-message({
+      id: "m-1",
+      conversationId: "conv-1",
+      internetMessageId: "<1@contoso.com>",
+      subject: "Q3 Plan",
+      from: {emailAddress: {name: "Alex", address: "alex@contoso.com"}},
+      toRecipients: [{emailAddress: {name: "Sam", address: "sam@contoso.com"}}],
+      isRead: true,
+      hasAttachments: false,
+      body: {contentType: "HTML", content: "<p>Hello</p>"},
+      bodyPreview: "Hello",
+      parentFolderId: "inbox-id"
+    })
+    msg.from.address  // "alex@contoso.com"
+    msg.body-type  // "html"
+    msg.is-read  // true
+    ```
+    """
+}
+fn (message: Map): ParsedMessage {
+  body get(message, "body")
+  raw-body-type if(is-map(body), get(body, "contentType"), null)
+  body-type if(::auth/is-blank-value(raw-body-type), null, lowercase(trim(Str(raw-body-type))))
+  ParsedMessage({
+    id: Str(or(get(message, "id"), "")),
+    conversation-id: get(message, "conversationId"),
+    internet-message-id: get(message, "internetMessageId"),
+    subject: get(message, "subject"),
+    from: parse-recipient(get(message, "from")),
+    to: parse-recipient-list(get(message, "toRecipients")),
+    cc: parse-recipient-list(get(message, "ccRecipients")),
+    received-at: get(message, "receivedDateTime"),
+    sent-at: get(message, "sentDateTime"),
+    is-read: eq(get(message, "isRead"), true),
+    has-attachments: eq(get(message, "hasAttachments"), true),
+    body-type: body-type,
+    body-content: if(is-map(body), get(body, "content"), null),
+    body-preview: get(message, "bodyPreview"),
+    folder-id: get(message, "parentFolderId")
+  })
+}
+
+parse-messages
+meta {
+    doc: """
+    Apply `parse-message` to a Vec of Graph message Maps (pure).
+
+    **Example**
+
+    ```hot
+    map(::microsoft::outlook::messages/parse-messages([{id: "m-1", subject: "Hi"}]), %.subject)  // ["Hi"]
+    ```
+    """
+}
+fn (items: Vec): Vec {
+  map(items, parse-message)
+}
+
+// ---------------------------------------------------------------------------
+// Delta sync (pure parsing + pagination loop + API)
+// ---------------------------------------------------------------------------
+
+is-removed
+meta {
+    doc: """
+    True when a `/messages/delta` entry carries an `@removed` (or
+    `@odata.removed`) tombstone (pure).
+
+    **Example**
+
+    ```hot
+    ::microsoft::outlook::messages/is-removed({id: "m-1", "@removed": {reason: "deleted"}})  // true
+    ::microsoft::outlook::messages/is-removed({id: "m-2", subject: "Hi"})  // false
+    ```
+    """
+}
+fn (item: Map): Bool {
+  r or(get(item, "@removed"), get(item, "@odata.removed"))
+  or(is-map(r), eq(r, true))
+}
+
+parse-delta-page
+meta {
+    doc: """
+    Parse one `/mailFolders/{folder}/messages/delta` response (or
+    `::microsoft::graph::api/Page`) into `{messages, removed, next-link,
+    delta-link}` (pure). Entries carrying `@removed` go into `removed`; live
+    or updated messages go into `messages`.
+
+    **Example**
+
+    ```hot
+    page ::microsoft::outlook::messages/parse-delta-page({
+      value: [
+        {id: "m-1", subject: "Hello"},
+        {id: "m-2", "@removed": {reason: "deleted"}}
+      ],
+      "@odata.deltaLink": "https://graph.microsoft.com/v1.0/me/mailFolders/inbox/messages/delta?$deltatoken=d1"
+    })
+    length(page.messages)  // 1
+    length(page.removed)  // 1
+    ```
+    """
+}
+fn (response: Map): Map {
+  page if(is-type(response, ::api/Page), response, ::api/to-page(response))
+  entries filter(page.items, is-map)
+  {
+    messages: filter(entries, (m) { not(is-removed(m)) }),
+    removed: filter(entries, is-removed),
+    next-link: page.next-link,
+    delta-link: page.delta-link
+  }
+}
+
+delta-messages-path
+meta {
+    doc: """
+    Build the initial request URL for `delta-messages` (pure).
+
+    - When `cursor` is a full URL (`https://...`) or starts with `/`, it is
+      returned verbatim so opaque `@odata.deltaLink` / `@odata.nextLink` URLs
+      are never altered.
+    - When `cursor` is a bare token (or `opts.delta-token` is set), it is
+      passed as `$deltatoken` on `{mailbox}/mailFolders/{folder}/messages/delta`.
+    - Defaults `$select` to `::microsoft::outlook/MESSAGE_SELECT` unless
+      `opts` supplies `select` / `$select` (`{select: null}` clears it).
+    - Supports `opts.change-type` (e.g. `"created"` or `["created", "updated"]`)
+      mapped to Graph's `changeType` query parameter.
+
+    **Example**
+
+    ```hot
+    ::microsoft::outlook::messages/delta-messages-path("inbox", null, {select: "id,subject"})
+    // "/me/mailFolders/inbox/messages/delta?$select=id%2Csubject"
+    ::microsoft::outlook::messages/delta-messages-path("inbox", "https://graph.microsoft.com/v1.0/me/mailFolders/inbox/messages/delta?$deltatoken=d1", {})
+    // "https://graph.microsoft.com/v1.0/me/mailFolders/inbox/messages/delta?$deltatoken=d1"
+    ```
+    """
+}
+fn
+(folder-id: Str, cursor: Str?): Str {
+  delta-messages-path(folder-id, cursor, {})
+},
+(folder-id: Str, cursor: Str?, opts: Map): Str {
+  trimmed if(::auth/is-blank-value(cursor), null, trim(Str(cursor)))
+  is-opaque and(
+    is-some(trimmed),
+    or(
+      starts-with(or(trimmed, ""), "https://"),
+      starts-with(or(trimmed, ""), "http://"),
+      starts-with(or(trimmed, ""), "/")
+    )
+  )
+  cond {
+    is-opaque => { trimmed }
+    ::auth/is-blank-value(folder-id) => { err("microsoft-outlook: folder-id cannot be blank for delta-messages") }
+    => {
+      base `${::ol/mailbox-base(opts)}/mailFolders/${::api/encode-segment(folder-id)}/messages/delta`
+      with-select ::ol/with-default-select(opts, ::ol/MESSAGE_SELECT)
+      query ::ol/query-opts({}, with-select)
+      opt-token get(opts, "delta-token")
+      token or(trimmed, if(::auth/is-blank-value(opt-token), null, trim(Str(opt-token))))
+      raw-ct get(opts, "change-type")
+      change-type cond {
+        ::auth/is-blank-value(raw-ct) => { null }
+        is-vec(raw-ct) => { join(map(filter(raw-ct, (v) { not(::auth/is-blank-value(v)) }), (v) { trim(Str(v)) }), ",") }
+        => { trim(Str(raw-ct)) }
+      }
+
+      with-token if(is-some(token), {...query, "$deltatoken": token}, query)
+      params if(is-some(change-type), {...with-token, changeType: change-type}, with-token)
+      ::api/with-query(base, params)
+    }
+  }
+}
+
+delta-loop
+meta {no-doc: true}
+fn (fetch: Fn, next-link: Str?, acc-messages: Vec, acc-removed: Vec, pages: Int, max-pages: Int): Map {
+  raw fetch(next-link)
+  cond {
+    is-err(raw) => { raw }
+    => {
+      page parse-delta-page(if(is-map(raw), raw, {}))
+      messages concat(acc-messages, page.messages)
+      removed concat(acc-removed, page.removed)
+      cond {
+        is-null(page.next-link) => { {messages: messages, removed: removed, delta-link: page.delta-link} }
+        gte(pages, max-pages) => {
+          err(`microsoft-outlook: message delta did not finish within ${max-pages} pages; raise opts.max-pages`)
+        }
+        => { delta-loop(fetch, page.next-link, messages, removed, add(pages, 1), max-pages) }
+      }
+    }
+  }
+}
+
+collect-delta-messages
+meta {
+    doc: """
+    Follow `@odata.nextLink` across `/messages/delta` pages using a custom
+    `fetch` function `(next-link: Str?) -> Map` (null for the first page).
+    Returns `{messages, removed, delta-link}` with `@removed` tombstones
+    separated into `removed`, or an `Err` when a page fails or `max-pages` is
+    exceeded.
+
+    **Example**
+
+    ```hot
+    pages {
+      start: {value: [{id: "m-1", subject: "Hi"}], "@odata.nextLink": "p2"},
+      p2: {value: [{id: "m-2", "@removed": {reason: "deleted"}}], "@odata.deltaLink": "https://graph.microsoft.com/v1.0/me/mailFolders/inbox/messages/delta?$deltatoken=d1"}
+    }
+    res ::microsoft::outlook::messages/collect-delta-messages((link) { get(pages, or(link, "start")) })
+    length(res.messages)  // 1
+    length(res.removed)  // 1
+    ```
+    """
+}
+fn
+(fetch: Fn): Map {
+  collect-delta-messages(fetch, ::api/MAX_PAGES)
+},
+(fetch: Fn, max-pages: Int): Map {
+  delta-loop(fetch, null, [], [], 1, max(max-pages, 1))
+}
+
+// ---------------------------------------------------------------------------
+// Message CRUD & search API operations
+// ---------------------------------------------------------------------------
+
+list-messages
+meta {
+    doc: """
+    GET `{mailbox}/messages` (or `{mailbox}/mailFolders/{folder}/messages`
+    when `opts.folder` or `opts.folder-id` is set) - list messages following
+    `@odata.nextLink`, or at most `limit` items.
+
+    Defaults `$select` to `::microsoft::outlook/MESSAGE_SELECT` (`{select: null}`
+    clears it) and `$top` to 50. `opts` takes `user`, `folder`, `filter`,
+    `orderby`, `select`, `top`, `skip`, `expand`, `immutable-id`,
+    `body-content-type`, and per-call credentials.
+
+    **Example**
+
+    ```hot
+    unread ::microsoft::outlook::messages/list-messages({
+      folder: "inbox",
+      filter: "isRead eq false",
+      orderby: "receivedDateTime desc"
+    }, 25)
+    map(unread, ::microsoft::outlook::messages/parse-message)
+    ```
+    """
+}
+fn
+(): Vec {
+  list-messages({}, null)
+},
+(opts: Map): Vec {
+  list-messages(opts, null)
+},
+(opts: Map, limit: Int?): Vec {
+  with-defaults ::ol/with-default-top(::ol/with-default-select(opts, ::ol/MESSAGE_SELECT), DEFAULT_PAGE_SIZE)
+  params ::ol/query-opts({}, with-defaults)
+  ::api/collect-pages(messages-path(opts), {...params, ...::ol/request-creds(opts)}, limit)
+}
+
+get-message
+meta {
+    doc: """
+    GET `{mailbox}/messages/{id}` - retrieve one message by id. Defaults
+    `$select` to `::microsoft::outlook/MESSAGE_SELECT` (`{select: null}` clears
+    it). `opts` takes `user`, `select`, `expand` (e.g. `"attachments"`),
+    `immutable-id`, `body-content-type`, and per-call credentials.
+
+    **Example**
+
+    ```hot
+    raw ::microsoft::outlook::messages/get-message("AAMkAGI2...")
+    ::microsoft::outlook::messages/parse-message(raw).subject
+    ```
+    """
+}
+fn
+(id: Str): Map {
+  get-message(id, {})
+},
+(id: Str, opts: Map): Map {
+  cond {
+    ::auth/is-blank-value(id) => { err("microsoft-outlook: message id cannot be blank") }
+    => {
+      with-defaults ::ol/with-default-select(opts, ::ol/MESSAGE_SELECT)
+      url ::api/with-query(message-path(id, opts), ::ol/query-opts({}, with-defaults))
+      ::api/json("GET", url, {}, "", ::ol/request-creds(opts))
+    }
+  }
+}
+
+validate-search-opts
+meta {no-doc: true}
+fn (query: Str, opts: Map): Result {
+  ks keys(opts)
+  has-filter or(and(in("filter", ks), is-some(get(opts, "filter"))), and(in("$filter", ks), is-some(get(opts, "$filter"))))
+  has-orderby or(
+    and(in("orderby", ks), is-some(get(opts, "orderby"))),
+    and(in("order-by", ks), is-some(get(opts, "order-by"))),
+    and(in("$orderby", ks), is-some(get(opts, "$orderby")))
+  )
+  cond {
+    ::auth/is-blank-value(query) => { err("microsoft-outlook: search query cannot be blank") }
+    has-filter => { err("microsoft-outlook: Graph $search on messages cannot be combined with $filter") }
+    has-orderby => { err("microsoft-outlook: Graph $search on messages cannot be combined with $orderby") }
+    => { ok(true) }
+  }
+}
+
+search-messages
+meta {
+    doc: """
+    Search messages using Microsoft Graph KQL `$search` (automatically quoted
+    for Graph), following `@odata.nextLink`, or at most `limit` items.
+
+    Targets `{mailbox}/messages` or `{mailbox}/mailFolders/{folder}/messages`
+    when `opts.folder` is set. Graph does not allow combining `$search` with
+    `$filter` or `$orderby` (returns an `Err` before making a request).
+
+    **Example**
+
+    ```hot
+    hits ::microsoft::outlook::messages/search-messages("subject:invoice hasAttachments:true", {folder: "inbox"}, 20)
+    map(hits, (m) { ::microsoft::outlook::messages/parse-message(m).subject })
+    ```
+    """
+}
+fn
+(query: Str): Vec {
+  search-messages(query, {}, null)
+},
+(query: Str, opts: Map): Vec {
+  search-messages(query, opts, null)
+},
+(query: Str, opts: Map, limit: Int?): Vec {
+  valid validate-search-opts(query, opts)
+  cond {
+    is-err(valid) => { valid }
+    => {
+      with-defaults ::ol/with-default-top(::ol/with-default-select(opts, ::ol/MESSAGE_SELECT), DEFAULT_SEARCH_PAGE_SIZE)
+      params {...::ol/query-opts({}, with-defaults), search: trim(query)}
+      ::api/collect-pages(messages-path(opts), {...params, ...::ol/request-creds(opts)}, limit)
+    }
+  }
+}
+
+delta-messages
+meta {
+    doc: """
+    GET `{mailbox}/mailFolders/{folder-id}/messages/delta` - incrementally sync
+    messages in a folder, following `@odata.nextLink` until `@odata.deltaLink`.
+    Returns `{messages, removed, delta-link}` where `removed` holds `@removed`
+    tombstones and `delta-link` is the opaque `@odata.deltaLink` URL to store
+    for the next sync.
+
+    Pass `cursor: null` for an initial sync of `folder-id` (defaults to
+    `"inbox"`), or pass the saved `delta-link` for incremental changes. `opts`
+    takes `user`, `select`, `max-page-size` (`Prefer: odata.maxpagesize=...`),
+    `immutable-id`, `change-type` (e.g. `"created"`), `max-pages` (default
+    10000), and per-call credentials.
+
+    **Example**
+
+    ```hot
+    initial ::microsoft::outlook::messages/delta-messages("inbox", null, {max-page-size: 50})
+    next ::microsoft::outlook::messages/delta-messages("inbox", initial.delta-link, {})
+    length(next.messages)
+    length(next.removed)
+    ```
+    """
+}
+fn
+(): Map {
+  delta-messages("inbox", null, {})
+},
+(folder-id: Str): Map {
+  delta-messages(folder-id, null, {})
+},
+(folder-id: Str, cursor: Str?): Map {
+  delta-messages(folder-id, cursor, {})
+},
+(folder-id: Str, cursor: Str?, opts: Map): Map {
+  first-url delta-messages-path(folder-id, cursor, opts)
+  cond {
+    is-err(first-url) => { first-url }
+    => {
+      creds ::ol/request-creds(opts)
+      opt-max get(opts, "max-pages")
+      max-pages if(is-int(opt-max), max(opt-max, 1), ::api/MAX_PAGES)
+      fetch (link) {
+        target if(is-null(link), first-url, link)
+        ::api/json("GET", target, {}, "", creds)
+      }
+
+      collect-delta-messages(fetch, max-pages)
+    }
+  }
+}
+
+create-draft
+meta {
+    doc: """
+    POST `{mailbox}/messages` (or `{mailbox}/mailFolders/{folder}/messages`
+    when `opts.folder` is set) - create a draft message. `spec` uses
+    `build-message-body` (`subject`, `to`, `cc`, `bcc`, `html` / `text` /
+    `body`, `attachments`, `importance`, ...). Returns the created draft
+    message Map.
+
+    **Example**
+
+    ```hot
+    draft ::microsoft::outlook::messages/create-draft({
+      to: "alex@contoso.com",
+      subject: "Draft proposal",
+      text: "Let's review tomorrow."
+    })
+    draft.id
+    ```
+    """
+}
+fn
+(spec: Map): Map {
+  create-draft(spec, {})
+},
+(spec: Map, opts: Map): Map {
+  body build-message-body(spec)
+  ::api/json("POST", messages-path(opts), {}, body, ::ol/request-creds(opts))
+}
+
+update-message
+meta {
+    doc: """
+    PATCH `{mailbox}/messages/{id}` - update properties on a message or draft
+    (e.g. `{is-read: true}`, `{categories: ["Urgent"]}`, `{subject: "..."}`).
+    Body is built via `build-message-body` so `null` fields are omitted and
+    `false` booleans are preserved. Returns the updated message Map.
+
+    **Example**
+
+    ```hot
+    updated ::microsoft::outlook::messages/update-message("AAMkAGI2...", {is-read: true})
+    updated.isRead  // true
+    ```
+    """
+}
+fn
+(id: Str, patch: Map): Map {
+  update-message(id, patch, {})
+},
+(id: Str, patch: Map, opts: Map): Map {
+  cond {
+    ::auth/is-blank-value(id) => { err("microsoft-outlook: message id cannot be blank") }
+    => {
+      body build-message-body(patch)
+      ::api/json("PATCH", message-path(id, opts), {}, body, ::ol/request-creds(opts))
+    }
+  }
+}
+
+delete-message
+meta {
+    doc: """
+    DELETE `{mailbox}/messages/{id}` - delete a message. Returns `true` on
+    `204 No Content`, or `Err`.
+
+    **Example**
+
+    ```hot
+    ::microsoft::outlook::messages/delete-message("AAMkAGI2...")
+    ```
+    """
+}
+fn
+(id: Str): Bool {
+  delete-message(id, {})
+},
+(id: Str, opts: Map): Bool {
+  cond {
+    ::auth/is-blank-value(id) => { err("microsoft-outlook: message id cannot be blank") }
+    => { ::ol/done(::api/json("DELETE", message-path(id, opts), {}, "", ::ol/request-creds(opts))) }
+  }
+}
+
+move-message
+meta {
+    doc: """
+    POST `{mailbox}/messages/{id}/move` - move a message into
+    `destination-folder-id` (a folder id or well-known folder name such as
+    `"archive"` or `"deleteditems"`). Returns the moved message Map (note:
+    Graph assigns a new `id` unless `immutable-id: true` is used).
+
+    **Example**
+
+    ```hot
+    moved ::microsoft::outlook::messages/move-message("AAMkAGI2...", "archive")
+    moved.id
+    ```
+    """
+}
+fn
+(id: Str, destination-folder-id: Str): Map {
+  move-message(id, destination-folder-id, {})
+},
+(id: Str, destination-folder-id: Str, opts: Map): Map {
+  cond {
+    ::auth/is-blank-value(id) => { err("microsoft-outlook: message id cannot be blank") }
+    ::auth/is-blank-value(destination-folder-id) => { err("microsoft-outlook: destination-folder-id cannot be blank") }
+    => {
+      ::api/json("POST", `${message-path(id, opts)}/move`, {}, {destinationId: trim(destination-folder-id)}, ::ol/request-creds(opts))
+    }
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Send, Reply, Reply-All, Forward
+// ---------------------------------------------------------------------------
+
+send-mail
+meta {
+    doc: """
+    POST `{mailbox}/sendMail` - construct and send an email in one call.
+    `spec` uses `build-message-body` (`to`, `cc`, `bcc`, `subject`, `html` /
+    `text`, `attachments`, ...). Pass `save-to-sent-items: false` in `opts`
+    or `spec` to suppress saving a copy in Sent Items. Returns `true` on
+    `202 Accepted`, or `Err`.
+
+    **Example**
+
+    ```hot
+    ::microsoft::outlook::messages/send-mail({
+      to: "alex@contoso.com",
+      subject: "Hello",
+      text: "Quick check-in."
+    })
+    ```
+    """
+}
+fn
+(spec: Map): Bool {
+  send-mail(spec, {})
+},
+(spec: Map, opts: Map): Bool {
+  body build-send-mail-body(spec, opts)
+  cond {
+    is-err(body) => { body }
+    => { ::ol/done(::api/json("POST", `${::ol/mailbox-base(opts)}/sendMail`, {}, body, ::ol/request-creds(opts))) }
+  }
+}
+
+send-draft
+meta {
+    doc: """
+    POST `{mailbox}/messages/{id}/send` - send an existing draft message.
+    Returns `true` on `202 Accepted`, or `Err`.
+
+    **Example**
+
+    ```hot
+    draft ::microsoft::outlook::messages/create-draft({to: "alex@contoso.com", subject: "Hi", text: "Body"})
+    ::microsoft::outlook::messages/send-draft(draft.id)
+    ```
+    """
+}
+fn
+(id: Str): Bool {
+  send-draft(id, {})
+},
+(id: Str, opts: Map): Bool {
+  cond {
+    ::auth/is-blank-value(id) => { err("microsoft-outlook: draft message id cannot be blank") }
+    => { ::ol/done(::api/json("POST", `${message-path(id, opts)}/send`, {}, "", ::ol/request-creds(opts))) }
+  }
+}
+
+reply
+meta {
+    doc: """
+    POST `{mailbox}/messages/{id}/reply` - reply to the sender of a message.
+    `comment-or-spec` is either a plain text `Str` comment or a Map accepted
+    by `build-reply-body`. Returns `true` on `202 Accepted`, or `Err`.
+
+    **Example**
+
+    ```hot
+    ::microsoft::outlook::messages/reply("AAMkAGI2...", "Got it, thanks!")
+    ```
+    """
+}
+fn
+(id: Str, comment-or-spec: Str | Map): Bool {
+  reply(id, comment-or-spec, {})
+},
+(id: Str, comment-or-spec: Str | Map, opts: Map): Bool {
+  body build-reply-body(comment-or-spec)
+  cond {
+    ::auth/is-blank-value(id) => { err("microsoft-outlook: message id cannot be blank") }
+    is-err(body) => { body }
+    => { ::ol/done(::api/json("POST", `${message-path(id, opts)}/reply`, {}, body, ::ol/request-creds(opts))) }
+  }
+}
+
+reply-all
+meta {
+    doc: """
+    POST `{mailbox}/messages/{id}/replyAll` - reply to all recipients of a
+    message. `comment-or-spec` is either a plain text `Str` comment or a Map
+    accepted by `build-reply-body`. Returns `true` on `202 Accepted`, or `Err`.
+
+    **Example**
+
+    ```hot
+    ::microsoft::outlook::messages/reply-all("AAMkAGI2...", "Looping everyone in — looks good!")
+    ```
+    """
+}
+fn
+(id: Str, comment-or-spec: Str | Map): Bool {
+  reply-all(id, comment-or-spec, {})
+},
+(id: Str, comment-or-spec: Str | Map, opts: Map): Bool {
+  body build-reply-body(comment-or-spec)
+  cond {
+    ::auth/is-blank-value(id) => { err("microsoft-outlook: message id cannot be blank") }
+    is-err(body) => { body }
+    => { ::ol/done(::api/json("POST", `${message-path(id, opts)}/replyAll`, {}, body, ::ol/request-creds(opts))) }
+  }
+}
+
+forward
+meta {
+    doc: """
+    POST `{mailbox}/messages/{id}/forward` - forward a message to `to` (an
+    email Str, recipient Map, or Vec of recipients) with an optional
+    `comment-or-spec` (`Str` comment or Map accepted by `build-forward-body`).
+    Returns `true` on `202 Accepted`, or `Err`.
+
+    **Example**
+
+    ```hot
+    ::microsoft::outlook::messages/forward("AAMkAGI2...", "sam@contoso.com", "FYI — see thread below.")
+    ```
+    """
+}
+fn
+(id: Str, to: Str | Vec | Map): Bool {
+  forward(id, to, null, {})
+},
+(id: Str, to: Str | Vec | Map, comment-or-spec: Str | Map?): Bool {
+  forward(id, to, comment-or-spec, {})
+},
+(id: Str, to: Str | Vec | Map, comment-or-spec: Str | Map?, opts: Map): Bool {
+  body build-forward-body(to, comment-or-spec)
+  cond {
+    ::auth/is-blank-value(id) => { err("microsoft-outlook: message id cannot be blank") }
+    is-err(body) => { body }
+    => { ::ol/done(::api/json("POST", `${message-path(id, opts)}/forward`, {}, body, ::ol/request-creds(opts))) }
+  }
+}

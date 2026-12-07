@@ -30,10 +30,17 @@ meta {
 }
 
 ::ctx ::hot::ctx
+::re ::hot::regex
 
 is-ok-response ::hot::http/is-ok-response
 HttpRequest ::hot::http/HttpRequest
 HttpResponse ::hot::http/HttpResponse
+
+RETRYABLE_STATUSES
+meta {
+    doc: """HTTP status codes considered transient and safe to retry later: 408, 429, 500, 502, 503, 504."""
+}
+[408, 429, 500, 502, 503, 504]
 
 // ---------------------------------------------------------------------------
 // Errors
@@ -112,6 +119,88 @@ fn (e: Any, code: Str): Bool {
   }
 }
 
+plain-error
+meta {no-doc: true}
+fn (error: Result): Any {
+  payload if(is-err(error), err-value(error), error)
+  if(or(is-null(payload), is-str(payload)), payload, untype(payload))
+}
+
+parse-nonneg-int
+meta {no-doc: true}
+fn (value: Any): Int? {
+  cond {
+    and(is-int(value), gte(value, 0)) => { value }
+    not(is-str(value)) => { null }
+    ::re/is-match(trim(value), "^[0-9]{1,15}$") => { Int(trim(value)) }
+    => { null }
+  }
+}
+
+header-value
+meta {no-doc: true}
+fn (headers: Map, target: Str): Any {
+  direct get(headers, target)
+  cond {
+    is-some(direct) => { direct }
+    => {
+      match-key find-first(keys(headers), (k) { eq(lowercase(Str(k)), target) })
+      if(is-null(match-key), null, get(headers, match-key))
+    }
+  }
+}
+
+retry-after
+meta {
+    doc: """
+    Seconds to wait parsed from a `Retry-After` header (case-insensitive,
+    non-negative integer seconds) on an `HttpError`, a `Result.Err`
+    carrying one, or a headers `Map`; `null` when absent or non-numeric.
+    The package never sleeps or retries silently; use this with a handler
+    or schedule retry policy.
+
+    **Example**
+
+    ```hot
+    ::plaid::api/retry-after({retry-after: "30"})  // 30
+    ::plaid::api/retry-after(err(::plaid::api/HttpError(::hot::http/HttpResponse({status: 429, headers: {Retry-After: "15"}, body: {}}))))  // 15
+    ::plaid::api/retry-after({})  // null
+    ```
+    """
+}
+fn (source: Result): Int? {
+  payload plain-error(source)
+  headers cond {
+    not(is-map(payload)) => { null }
+    is-map(get(payload, "headers")) => { get(payload, "headers") }
+    => { payload }
+  }
+
+  if(is-map(headers), parse-nonneg-int(header-value(headers, "retry-after")), null)
+}
+
+is-retryable
+meta {
+    doc: """
+    True when `error` (an `HttpError` or a `Result.Err` holding one) has a
+    transient HTTP status: 408, 429, 500, 502, 503, or 504. The package
+    never retries silently; let your handler or schedule retry policy back
+    off (see `retry-after`).
+
+    **Example**
+
+    ```hot
+    ::plaid::api/is-retryable(err(::plaid::api/HttpError(::hot::http/HttpResponse({status: 429, headers: {}, body: {}}))))  // true
+    ::plaid::api/is-retryable(err(::plaid::api/HttpError(::hot::http/HttpResponse({status: 400, headers: {}, body: {}}))))  // false
+    ```
+    """
+}
+fn (error: Result): Bool {
+  payload plain-error(error)
+  status if(is-map(payload), get(payload, "status"), null)
+  and(is-int(status), in(status, RETRYABLE_STATUSES))
+}
+
 // ---------------------------------------------------------------------------
 // Environment and version
 // ---------------------------------------------------------------------------
@@ -185,22 +274,33 @@ fn (): Str {
 // Bodies
 // ---------------------------------------------------------------------------
 
+compact-value
+meta {no-doc: true}
+fn (value: Any): Any {
+  cond {
+    is-map(value) => { map-vals(filter-vals(value, is-some), compact-value) }
+    is-vec(value) => { map(filter(value, is-some), compact-value) }
+    => { value }
+  }
+}
+
 compact
 meta {
     doc: """
-    Drop null-valued keys from a request body. An `options` sub-object that
-    is null or empty is dropped too, so Plaid never sees `"options": null`.
-    Exposed for testing.
+    Recursively drop null-valued keys from a request body (including nested
+    maps and null entries inside vectors). An `options` sub-object that is
+    null or empty after compacting is dropped too, so Plaid never sees
+    `"options": null` or `"options": {}`. Exposed for testing.
 
     **Example**
 
     ```hot
-    ::plaid::api/compact({count: 1, cursor: null, options: {}})  // {count: 1}
+    ::plaid::api/compact({count: 1, cursor: null, options: {}, user: {email_address: "a@b.com", phone_number: null}})  // {count: 1, user: {email_address: "a@b.com"}}
     ```
     """
 }
 fn (body: Map): Map {
-  kept filter-vals(body, is-some)
+  kept map-vals(filter-vals(body, is-some), compact-value)
   options get(kept, "options")
   cond {
     and(is-map(options), is-empty(options)) => { filter-keys(kept, (k) { ne(k, "options") }) }

@@ -1,0 +1,1042 @@
+::jira::issues ns
+meta {
+    doc: """
+    Jira Cloud Platform REST API v3 issues, enhanced JQL search
+    (`/rest/api/3/search/jql`), workflow transitions, ADF comments, and
+    attachments.
+
+    **Enhanced JQL search.** Jira Cloud replaced `/rest/api/3/search` with
+    `POST /rest/api/3/search/jql`, which paginates with `nextPageToken` and
+    `isLast` and returns only issue `id`s unless `fields` is specified (for
+    example `fields: ["summary", "status", "assignee"]` or `["*navigable"]`).
+    Use `search-jql` for one page or `search-all` to collect across pages.
+
+    **Atlassian Document Format (ADF).** Jira v3 requires ADF JSON for
+    issue descriptions and comment bodies. `create-issue`, `update-issue`,
+    `transition-issue`, and `add-comment` accept either pre-built ADF maps
+    (see `::atlassian::adf`) or plain strings (automatically converted via
+    `::atlassian::adf/from-text`). `extract-description` and
+    `extract-comment-text` turn ADF back into readable plain text.
+
+    **Credentials.** Every API-calling function uses `hot.dev/atlassian-core`
+    context credentials by default and accepts an optional trailing `opts`
+    Map for per-call credentials (`token` + `cloud-id`, `refresh-token` +
+    `client-id` + `client-secret` + `cloud-id`, or `email` + `api-token` +
+    `site`).
+    """
+}
+
+::api ::atlassian::api
+::auth ::atlassian::auth
+::adf ::atlassian::adf
+
+PRODUCT
+meta {no-doc: true}
+"jira"
+
+API_PREFIX
+meta {no-doc: true}
+"/rest/api/3"
+
+SEARCH_ALL_LOCAL_KEYS
+meta {no-doc: true}
+["limit", "nextPageToken"]
+
+COMMENT_QUERY_KEYS
+meta {no-doc: true}
+["expand"]
+
+COMMENT_ALL_LOCAL_KEYS
+meta {no-doc: true}
+["limit", "startAt"]
+
+// ---------------------------------------------------------------------------
+// Internal helpers
+// ---------------------------------------------------------------------------
+
+require-non-blank
+meta {no-doc: true}
+fn (value: Any, label: Str): Str {
+  cond {
+    ::auth/is-blank-value(value) => { err(`jira: ${label} is required; nothing was sent`) }
+    => { trim(Str(value)) }
+  }
+}
+
+normalize-fields
+meta {no-doc: true}
+fn (value: Any): Any {
+  cond {
+    is-null(value) => { null }
+    is-vec(value) => {
+      cleaned filter(map(filter(value, is-some), (v) { trim(Str(v)) }), (s) { not(is-empty(s)) })
+      if(is-empty(cleaned), null, cleaned)
+    }
+
+    is-str(value) => {
+      parts filter(map(split(value, ","), trim), (s) { not(is-empty(s)) })
+      if(is-empty(parts), null, parts)
+    }
+    => { value }
+  }
+}
+
+normalize-expand
+meta {no-doc: true}
+fn (value: Any): Str? {
+  cond {
+    is-null(value) => { null }
+    is-vec(value) => {
+      parts filter(map(filter(value, is-some), (v) { trim(Str(v)) }), (s) { not(is-empty(s)) })
+      if(is-empty(parts), null, join(parts, ","))
+    }
+
+    is-str(value) => {
+      trimmed trim(value)
+      if(is-empty(trimmed), null, trimmed)
+    }
+    => { Str(value) }
+  }
+}
+
+normalize-description-in-payload
+meta {no-doc: true}
+fn (payload: Map): Map {
+  fields get(payload, "fields")
+  cond {
+    and(is-map(fields), is-str(get(fields, "description"))) => {
+      assoc(payload, "fields", assoc(fields, "description", ::adf/from-text(get(fields, "description"))))
+    }
+    => { payload }
+  }
+}
+
+normalize-comment-body
+meta {no-doc: true}
+fn (body: Str | Vec | Map): Map {
+  cond {
+    is-str(body) => {
+      cond {
+        ::auth/is-blank-value(body) => { err("jira: comment body must not be blank; nothing was sent") }
+        => { ::adf/from-text(body) }
+      }
+    }
+
+    is-vec(body) => {
+      blocks filter(body, is-some)
+      cond {
+        is-empty(blocks) => { err("jira: comment body blocks must not be empty; nothing was sent") }
+        => { ::adf/doc(blocks) }
+      }
+    }
+
+    is-map(body) => {
+      compacted ::api/compact(untype(body))
+      cond {
+        is-empty(compacted) => { err("jira: comment ADF body must not be empty; nothing was sent") }
+        => { compacted }
+      }
+    }
+
+    => { err("jira: comment body must be a Str, Vec of ADF blocks, or ADF doc Map; nothing was sent") }
+  }
+}
+
+send-spec
+meta {no-doc: true}
+fn (spec: Result, opts: Map): Any {
+  cond {
+    is-err(spec) => { spec }
+    => { ::api/request(PRODUCT, spec.method, spec.path, spec.query, spec.body, opts) }
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Enhanced JQL search (POST /rest/api/3/search/jql)
+// ---------------------------------------------------------------------------
+
+search-jql-request
+meta {
+    doc: """
+    Pure request builder for `POST /rest/api/3/search/jql` (Jira Cloud's
+    enhanced JQL search). Normalizes `fields` (accepting a `Vec` or
+    comma-separated `Str`) and `expand` (Jira expects a comma-separated
+    `Str`; `Vec` values are comma-joined), strips credential keys, and
+    recursively compacts `null` values. Rejects blank JQL queries.
+
+    **Example**
+
+    ```hot
+    spec ::jira::issues/search-jql-request("project = ENG ORDER BY updated DESC", {
+      fields: ["summary", "status"],
+      expand: ["names", "renderedFields"],
+      maxResults: 50,
+      nextPageToken: null
+    })
+    spec.path  // "/rest/api/3/search/jql"
+    spec.body.expand  // "names,renderedFields"
+    ```
+    """
+}
+fn
+(jql: Str): Map {
+  search-jql-request(jql, {})
+},
+(jql: Str, params: Map): Map {
+  query require-non-blank(jql, "jql")
+  cond {
+    is-err(query) => { query }
+    => {
+      clean ::api/api-params(untype(params))
+      raw-fields get(clean, "fields")
+      raw-expand get(clean, "expand")
+      raw-token get(clean, "nextPageToken")
+      with-fields if(in("fields", keys(clean)), assoc(clean, "fields", normalize-fields(raw-fields)), clean)
+      with-expand if(in("expand", keys(with-fields)), assoc(with-fields, "expand", normalize-expand(raw-expand)), with-fields)
+      with-token if(and(in("nextPageToken", keys(with-expand)), ::auth/is-blank-value(raw-token)), assoc(with-expand, "nextPageToken", null), with-expand)
+      body ::api/compact({...with-token, jql: query})
+      {method: "POST", path: `${API_PREFIX}/search/jql`, query: {}, body: body}
+    }
+  }
+}
+
+search-jql
+meta {
+    doc: """
+    `POST /rest/api/3/search/jql` - Run one page of an enhanced JQL search.
+    Returns `{issues, isLast, nextPageToken}`. Note that Jira Cloud returns
+    only issue `id`s unless `fields` is provided (e.g.
+    `fields: ["summary", "status", "assignee"]` or `["*navigable"]`).
+    Optional parameters: `fields`, `maxResults`, `nextPageToken`, `expand`,
+    `fieldsByKeys`, `properties`, `reconcileIssues`.
+
+    **Example**
+
+    ```hot
+    page ::jira::issues/search-jql("project = ENG ORDER BY updated DESC", {
+      fields: ["summary", "status", "assignee"],
+      maxResults: 25
+    })
+    page.issues
+    ```
+    """
+}
+fn
+(jql: Str): Map {
+  search-jql(jql, {}, {})
+},
+(jql: Str, opts: Map): Map {
+  search-jql(jql, ::api/api-params(opts), ::api/credential-opts(opts))
+},
+(jql: Str, params: Map, opts: Map): Map {
+  send-spec(search-jql-request(jql, params), opts)
+}
+
+collect-search-pages
+meta {
+    doc: """
+    Collect issues across `nextPageToken` / `isLast` pages returned by a
+    fetcher `(next-page-token: Str?) -> Map` (pure over fake fetchers).
+    Stops at `limit` items when provided (`null` collects all pages) and
+    propagates the first failing page's `Err`.
+
+    **Example**
+
+    ```hot
+    pages {
+      "": {issues: [{key: "ENG-1"}], nextPageToken: "p2", isLast: false},
+      "p2": {issues: [{key: "ENG-2"}], isLast: true}
+    }
+    ::jira::issues/collect-search-pages((tok) { get(pages, or(tok, "")) }, 10)
+    // [{key: "ENG-1"}, {key: "ENG-2"}]
+    ```
+    """
+}
+fn
+(fetch: Fn): Vec {
+  collect-search-pages(fetch, null)
+},
+(fetch: Fn, limit: Int?): Vec {
+  ::api/collect-cursor(fetch, "issues", limit)
+}
+
+search-all
+meta {
+    doc: """
+    Collect issues across all pages of `POST /rest/api/3/search/jql`,
+    following `nextPageToken` until `isLast` is `true` or `limit` items have
+    been gathered (`null` collects all pages). Pass `fields` and optional
+    `maxResults` (page size) in `params`.
+
+    **Example**
+
+    ```hot
+    issues ::jira::issues/search-all(
+      "project = ENG AND statusCategory != Done ORDER BY priority DESC",
+      {fields: ["summary", "status", "priority"], maxResults: 50},
+      200
+    )
+    ```
+    """
+}
+fn
+(jql: Str): Vec {
+  search-all(jql, {}, null, {})
+},
+(jql: Str, opts: Map): Vec {
+  search-all(jql, ::api/api-params(opts), get(opts, "limit"), ::api/credential-opts(opts))
+},
+(jql: Str, params: Map, limit: Int?): Vec {
+  search-all(jql, ::api/api-params(params), limit, ::api/credential-opts(params))
+},
+(jql: Str, params: Map, limit: Int?, opts: Map): Vec {
+  query require-non-blank(jql, "jql")
+  cond {
+    is-err(query) => { query }
+    => {
+      base-params filter-keys(::api/api-params(untype(params)), (k) { not(in(k, SEARCH_ALL_LOCAL_KEYS)) })
+      collect-search-pages((token) {
+        page-params if(is-null(token), base-params, assoc(base-params, "nextPageToken", token))
+        search-jql(query, page-params, opts)
+      }, limit)
+    }
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Issue CRUD (/rest/api/3/issue)
+// ---------------------------------------------------------------------------
+
+get-issue-request
+meta {
+    doc: """
+    Pure request builder for `GET /rest/api/3/issue/{issueIdOrKey}`.
+    Supports query parameters such as `fields`, `fieldsByKeys`, `expand`,
+    `properties`, `updateHistory`, and `failFast`.
+
+    **Example**
+
+    ```hot
+    spec ::jira::issues/get-issue-request("ENG-42", {fields: ["summary", "description"], expand: "changelog"})
+    spec.path  // "/rest/api/3/issue/ENG-42"
+    ```
+    """
+}
+fn
+(issue-id-or-key: Str): Map {
+  get-issue-request(issue-id-or-key, {})
+},
+(issue-id-or-key: Str, params: Map): Map {
+  key require-non-blank(issue-id-or-key, "issue-id-or-key")
+  cond {
+    is-err(key) => { key }
+    => {
+      {
+        method: "GET",
+        path: `${API_PREFIX}/issue/${::api/seg(key)}`,
+        query: ::api/compact(::api/api-params(untype(params))),
+        body: null
+      }
+    }
+  }
+}
+
+get-issue
+meta {
+    doc: """
+    `GET /rest/api/3/issue/{issueIdOrKey}` - Fetch a single Jira issue by ID
+    or key (e.g. `"ENG-42"`). Optional query parameters: `fields`,
+    `fieldsByKeys`, `expand`, `properties`, `updateHistory`, `failFast`.
+
+    **Example**
+
+    ```hot
+    issue ::jira::issues/get-issue("ENG-42", {fields: ["summary", "description", "status"]})
+    issue.fields.summary
+    ```
+    """
+}
+fn
+(issue-id-or-key: Str): Map {
+  get-issue(issue-id-or-key, {}, {})
+},
+(issue-id-or-key: Str, opts: Map): Map {
+  get-issue(issue-id-or-key, ::api/api-params(opts), ::api/credential-opts(opts))
+},
+(issue-id-or-key: Str, params: Map, opts: Map): Map {
+  send-spec(get-issue-request(issue-id-or-key, params), opts)
+}
+
+create-issue-request
+meta {
+    doc: """
+    Pure request builder for `POST /rest/api/3/issue`. Accepts a Jira issue
+    payload `{fields: {...}, update: {...}, ...}`, converts a plain `Str`
+    `fields.description` into an ADF v1 doc via `::atlassian::adf/from-text`,
+    and recursively compacts `null` values. Rejects payloads without a
+    non-empty `fields` map.
+
+    **Example**
+
+    ```hot
+    spec ::jira::issues/create-issue-request({
+      fields: {
+        project: {key: "ENG"},
+        issuetype: {name: "Task"},
+        summary: "Add Jira package",
+        description: "Build hot.dev/jira",
+        assignee: null
+      }
+    })
+    spec.body.fields.description.type  // "doc"
+    ```
+    """
+}
+fn
+(payload: Map): Map {
+  create-issue-request(payload, {})
+},
+(payload: Map, query: Map): Map {
+  normalized normalize-description-in-payload(untype(payload))
+  body ::api/compact(normalized)
+  fields get(body, "fields")
+  cond {
+    or(not(is-map(fields)), is-empty(or(fields, {}))) => {
+      err("jira: create-issue requires a non-empty fields map; nothing was sent")
+    }
+    => {
+      {
+        method: "POST",
+        path: `${API_PREFIX}/issue`,
+        query: ::api/compact(::api/api-params(untype(query))),
+        body: body
+      }
+    }
+  }
+}
+
+create-issue
+meta {
+    doc: """
+    `POST /rest/api/3/issue` - Create a new Jira issue. Returns
+    `{id, key, self}`. If `payload.fields.description` is a plain string, it
+    is automatically converted to an ADF v1 document. Pass optional
+    `updateHistory: true` or per-call credentials in `opts`.
+
+    **Example**
+
+    ```hot
+    created ::jira::issues/create-issue({
+      fields: {
+        project: {key: "ENG"},
+        issuetype: {name: "Task"},
+        summary: "Ship Jira integration",
+        description: "Implement issues, projects, JSM, and webhooks."
+      }
+    })
+    created.key
+    ```
+    """
+}
+fn
+(payload: Map): Map {
+  create-issue(payload, {})
+},
+(payload: Map, opts: Map): Map {
+  send-spec(create-issue-request(payload, ::api/api-params(opts)), ::api/credential-opts(opts))
+}
+
+update-issue-request
+meta {
+    doc: """
+    Pure request builder for `PUT /rest/api/3/issue/{issueIdOrKey}`.
+    Converts a plain `Str` `fields.description` to ADF, recursively drops
+    `null` values, and rejects empty payloads. Supports query parameters
+    such as `notifyUsers`, `overrideScreenSecurity`, `overrideEditableFlag`,
+    `returnIssue`, and `expand`.
+
+    **Example**
+
+    ```hot
+    spec ::jira::issues/update-issue-request("ENG-42", {fields: {summary: "Renamed", priority: null}}, {notifyUsers: false})
+    spec.method  // "PUT"
+    spec.query  // {notifyUsers: false}
+    ```
+    """
+}
+fn
+(issue-id-or-key: Str, payload: Map): Map {
+  update-issue-request(issue-id-or-key, payload, {})
+},
+(issue-id-or-key: Str, payload: Map, query: Map): Map {
+  key require-non-blank(issue-id-or-key, "issue-id-or-key")
+  normalized normalize-description-in-payload(untype(payload))
+  body ::api/compact(normalized)
+  cond {
+    is-err(key) => { key }
+    is-empty(body) => { err("jira: update-issue requires at least one non-null field or update operation; nothing was sent") }
+    => {
+      {
+        method: "PUT",
+        path: `${API_PREFIX}/issue/${::api/seg(key)}`,
+        query: ::api/compact(::api/api-params(untype(query))),
+        body: body
+      }
+    }
+  }
+}
+
+update-issue
+meta {
+    doc: """
+    `PUT /rest/api/3/issue/{issueIdOrKey}` - Edit an existing Jira issue.
+    Returns `null` on HTTP 204 (or the updated issue when `returnIssue: true`
+    is passed in `opts`). Optional query flags in `opts`: `notifyUsers`,
+    `overrideScreenSecurity`, `overrideEditableFlag`, `returnIssue`,
+    `expand`.
+
+    **Example**
+
+    ```hot
+    ::jira::issues/update-issue("ENG-42", {fields: {summary: "Updated summary"}}, {notifyUsers: false})
+    ```
+    """
+}
+fn
+(issue-id-or-key: Str, payload: Map): Any {
+  update-issue(issue-id-or-key, payload, {})
+},
+(issue-id-or-key: Str, payload: Map, opts: Map): Any {
+  send-spec(update-issue-request(issue-id-or-key, payload, ::api/api-params(opts)), ::api/credential-opts(opts))
+}
+
+delete-issue-request
+meta {
+    doc: """
+    Pure request builder for `DELETE /rest/api/3/issue/{issueIdOrKey}`.
+    Supports `deleteSubtasks: true` in `query` to delete an issue along with
+    its subtasks.
+
+    **Example**
+
+    ```hot
+    spec ::jira::issues/delete-issue-request("ENG-42", {deleteSubtasks: true})
+    spec.method  // "DELETE"
+    spec.query  // {deleteSubtasks: true}
+    ```
+    """
+}
+fn
+(issue-id-or-key: Str): Map {
+  delete-issue-request(issue-id-or-key, {})
+},
+(issue-id-or-key: Str, query: Map): Map {
+  key require-non-blank(issue-id-or-key, "issue-id-or-key")
+  cond {
+    is-err(key) => { key }
+    => {
+      {
+        method: "DELETE",
+        path: `${API_PREFIX}/issue/${::api/seg(key)}`,
+        query: ::api/compact(::api/api-params(untype(query))),
+        body: null
+      }
+    }
+  }
+}
+
+delete-issue
+meta {
+    doc: """
+    `DELETE /rest/api/3/issue/{issueIdOrKey}` - Delete a Jira issue. Returns
+    `null` on HTTP 204. Pass `{deleteSubtasks: true}` in `opts` to also
+    delete subtasks (Jira rejects deletion of issues with subtasks unless
+    `deleteSubtasks: true` is set).
+
+    **Example**
+
+    ```hot
+    ::jira::issues/delete-issue("ENG-42", {deleteSubtasks: true})
+    ```
+    """
+}
+fn
+(issue-id-or-key: Str): Any {
+  delete-issue(issue-id-or-key, {})
+},
+(issue-id-or-key: Str, opts: Map): Any {
+  send-spec(delete-issue-request(issue-id-or-key, ::api/api-params(opts)), ::api/credential-opts(opts))
+}
+
+// ---------------------------------------------------------------------------
+// Workflow transitions (/rest/api/3/issue/{issueIdOrKey}/transitions)
+// ---------------------------------------------------------------------------
+
+list-transitions-request
+meta {
+    doc: """
+    Pure request builder for `GET /rest/api/3/issue/{issueIdOrKey}/transitions`.
+    Supports query params such as `expand` (e.g. `"transitions.fields"`),
+    `transitionId`, `skipRemoteOnlyCondition`, and
+    `includeUnavailableTransitions`.
+
+    **Example**
+
+    ```hot
+    spec ::jira::issues/list-transitions-request("ENG-42", {expand: "transitions.fields"})
+    spec.path  // "/rest/api/3/issue/ENG-42/transitions"
+    ```
+    """
+}
+fn
+(issue-id-or-key: Str): Map {
+  list-transitions-request(issue-id-or-key, {})
+},
+(issue-id-or-key: Str, query: Map): Map {
+  key require-non-blank(issue-id-or-key, "issue-id-or-key")
+  cond {
+    is-err(key) => { key }
+    => {
+      {
+        method: "GET",
+        path: `${API_PREFIX}/issue/${::api/seg(key)}/transitions`,
+        query: ::api/compact(::api/api-params(untype(query))),
+        body: null
+      }
+    }
+  }
+}
+
+list-transitions
+meta {
+    doc: """
+    `GET /rest/api/3/issue/{issueIdOrKey}/transitions` - List workflow
+    transitions currently available for an issue (`{expand, transitions}`).
+    Pass `expand: "transitions.fields"` to inspect required screen fields.
+
+    **Example**
+
+    ```hot
+    res ::jira::issues/list-transitions("ENG-42")
+    map(res.transitions, (t) { {id: t.id, name: t.name} })
+    ```
+    """
+}
+fn
+(issue-id-or-key: Str): Map {
+  list-transitions(issue-id-or-key, {}, {})
+},
+(issue-id-or-key: Str, opts: Map): Map {
+  list-transitions(issue-id-or-key, ::api/api-params(opts), ::api/credential-opts(opts))
+},
+(issue-id-or-key: Str, params: Map, opts: Map): Map {
+  send-spec(list-transitions-request(issue-id-or-key, params), opts)
+}
+
+transition-issue-request
+meta {
+    doc: """
+    Pure request builder for `POST /rest/api/3/issue/{issueIdOrKey}/transitions`.
+    Builds `{transition: {id: ...}}` merged with optional screen `fields`,
+    `update`, `historyMetadata`, or `properties`, compacting `null` values.
+
+    **Example**
+
+    ```hot
+    spec ::jira::issues/transition-issue-request("ENG-42", "31", {fields: {resolution: {name: "Done"}}})
+    spec.body  // {transition: {id: "31"}, fields: {resolution: {name: "Done"}}}
+    ```
+    """
+}
+fn
+(issue-id-or-key: Str, transition-id: Str | Int): Map {
+  transition-issue-request(issue-id-or-key, transition-id, {})
+},
+(issue-id-or-key: Str, transition-id: Str | Int, payload: Map): Map {
+  key require-non-blank(issue-id-or-key, "issue-id-or-key")
+  tid require-non-blank(transition-id, "transition-id")
+  cond {
+    is-err(key) => { key }
+    is-err(tid) => { tid }
+    => {
+      extras normalize-description-in-payload(::api/api-params(untype(payload)))
+      body ::api/compact({...extras, transition: {id: tid}})
+      {
+        method: "POST",
+        path: `${API_PREFIX}/issue/${::api/seg(key)}/transitions`,
+        query: {},
+        body: body
+      }
+    }
+  }
+}
+
+transition-issue
+meta {
+    doc: """
+    `POST /rest/api/3/issue/{issueIdOrKey}/transitions` - Move an issue
+    through a workflow transition by `transition-id` (from
+    `list-transitions`). Optionally pass transition screen `fields` or
+    `update` operations. Returns `null` on HTTP 204.
+
+    **Example**
+
+    ```hot
+    ::jira::issues/transition-issue("ENG-42", "31", {fields: {resolution: {name: "Done"}}})
+    ```
+    """
+}
+fn
+(issue-id-or-key: Str, transition-id: Str | Int): Any {
+  transition-issue(issue-id-or-key, transition-id, {}, {})
+},
+(issue-id-or-key: Str, transition-id: Str | Int, opts: Map): Any {
+  transition-issue(issue-id-or-key, transition-id, ::api/api-params(opts), ::api/credential-opts(opts))
+},
+(issue-id-or-key: Str, transition-id: Str | Int, payload: Map, opts: Map): Any {
+  send-spec(transition-issue-request(issue-id-or-key, transition-id, payload), opts)
+}
+
+// ---------------------------------------------------------------------------
+// Comments (/rest/api/3/issue/{issueIdOrKey}/comment)
+// ---------------------------------------------------------------------------
+
+list-comments-request
+meta {
+    doc: """
+    Pure request builder for `GET /rest/api/3/issue/{issueIdOrKey}/comment`.
+    Supports `startAt`, `maxResults`, `orderBy`, and `expand`.
+
+    **Example**
+
+    ```hot
+    spec ::jira::issues/list-comments-request("ENG-42", {maxResults: 20, orderBy: "-created"})
+    spec.path  // "/rest/api/3/issue/ENG-42/comment"
+    ```
+    """
+}
+fn
+(issue-id-or-key: Str): Map {
+  list-comments-request(issue-id-or-key, {})
+},
+(issue-id-or-key: Str, query: Map): Map {
+  key require-non-blank(issue-id-or-key, "issue-id-or-key")
+  cond {
+    is-err(key) => { key }
+    => {
+      {
+        method: "GET",
+        path: `${API_PREFIX}/issue/${::api/seg(key)}/comment`,
+        query: ::api/compact(::api/api-params(untype(query))),
+        body: null
+      }
+    }
+  }
+}
+
+list-comments
+meta {
+    doc: """
+    `GET /rest/api/3/issue/{issueIdOrKey}/comment` - List one page of
+    comments on an issue (`{startAt, maxResults, total, comments}`).
+    Optional params: `startAt`, `maxResults`, `orderBy`, `expand`.
+
+    **Example**
+
+    ```hot
+    page ::jira::issues/list-comments("ENG-42", {maxResults: 50})
+    map(page.comments, ::jira::issues/extract-comment-text)
+    ```
+    """
+}
+fn
+(issue-id-or-key: Str): Map {
+  list-comments(issue-id-or-key, {}, {})
+},
+(issue-id-or-key: Str, opts: Map): Map {
+  list-comments(issue-id-or-key, ::api/api-params(opts), ::api/credential-opts(opts))
+},
+(issue-id-or-key: Str, params: Map, opts: Map): Map {
+  send-spec(list-comments-request(issue-id-or-key, params), opts)
+}
+
+list-all-comments
+meta {
+    doc: """
+    Collect comments across all offset-paginated pages of
+    `GET /rest/api/3/issue/{issueIdOrKey}/comment`, stopping at `limit` when
+    provided (`null` collects all comments).
+
+    **Example**
+
+    ```hot
+    comments ::jira::issues/list-all-comments("ENG-42", {orderBy: "+created"}, 100)
+    ```
+    """
+}
+fn
+(issue-id-or-key: Str): Vec {
+  list-all-comments(issue-id-or-key, {}, null, {})
+},
+(issue-id-or-key: Str, opts: Map): Vec {
+  list-all-comments(issue-id-or-key, ::api/api-params(opts), get(opts, "limit"), ::api/credential-opts(opts))
+},
+(issue-id-or-key: Str, params: Map, limit: Int?): Vec {
+  list-all-comments(issue-id-or-key, ::api/api-params(params), limit, ::api/credential-opts(params))
+},
+(issue-id-or-key: Str, params: Map, limit: Int?, opts: Map): Vec {
+  key require-non-blank(issue-id-or-key, "issue-id-or-key")
+  cond {
+    is-err(key) => { key }
+    => {
+      base-params filter-keys(::api/api-params(untype(params)), (k) { not(in(k, COMMENT_ALL_LOCAL_KEYS)) })
+      page-size or(get(base-params, "maxResults"), 50)
+      ::api/collect-start-at((start) {
+        list-comments(key, {...base-params, startAt: start, maxResults: page-size}, opts)
+      }, "comments", limit)
+    }
+  }
+}
+
+add-comment-request
+meta {
+    doc: """
+    Pure request builder for `POST /rest/api/3/issue/{issueIdOrKey}/comment`.
+    Accepts `body` as a plain string (converted to ADF via
+    `::atlassian::adf/from-text`), a `Vec` of ADF blocks (wrapped via
+    `::atlassian::adf/doc`), or a full ADF v1 `doc` Map. Optional `params`
+    may include `visibility`, `properties`, `jsdPublic`, and `expand`
+    (routed to query string).
+
+    **Example**
+
+    ```hot
+    spec ::jira::issues/add-comment-request("ENG-42", "Deployed to staging.")
+    spec.path  // "/rest/api/3/issue/ENG-42/comment"
+    spec.body.body.type  // "doc"
+    ```
+    """
+}
+fn
+(issue-id-or-key: Str, body: Str | Vec | Map): Map {
+  add-comment-request(issue-id-or-key, body, {})
+},
+(issue-id-or-key: Str, body: Str | Vec | Map, params: Map): Map {
+  key require-non-blank(issue-id-or-key, "issue-id-or-key")
+  adf-doc normalize-comment-body(body)
+  cond {
+    is-err(key) => { key }
+    is-err(adf-doc) => { adf-doc }
+    => {
+      clean ::api/api-params(untype(params))
+      query ::api/compact(filter-keys(clean, (k) { in(k, COMMENT_QUERY_KEYS) }))
+      extra-body filter-keys(clean, (k) { not(in(k, COMMENT_QUERY_KEYS)) })
+      payload ::api/compact({...extra-body, body: adf-doc})
+      {
+        method: "POST",
+        path: `${API_PREFIX}/issue/${::api/seg(key)}/comment`,
+        query: query,
+        body: payload
+      }
+    }
+  }
+}
+
+add-comment
+meta {
+    doc: """
+    `POST /rest/api/3/issue/{issueIdOrKey}/comment` - Add a comment to an
+    issue. `body` may be a plain string, a `Vec` of ADF blocks, or a full
+    ADF v1 `doc` Map built with `::atlassian::adf`. Optional params:
+    `visibility`, `properties`, `jsdPublic`, `expand`.
+
+    **Example**
+
+    ```hot
+    ::jira::issues/add-comment("ENG-42", "Verified in production.")
+
+    ::jira::issues/add-comment("ENG-42", [
+      ::atlassian::adf/heading(3, "Release"),
+      ::atlassian::adf/paragraph("All checks passed.")
+    ])
+    ```
+    """
+}
+fn
+(issue-id-or-key: Str, body: Str | Vec | Map): Map {
+  add-comment(issue-id-or-key, body, {}, {})
+},
+(issue-id-or-key: Str, body: Str | Vec | Map, opts: Map): Map {
+  add-comment(issue-id-or-key, body, ::api/api-params(opts), ::api/credential-opts(opts))
+},
+(issue-id-or-key: Str, body: Str | Vec | Map, params: Map, opts: Map): Map {
+  send-spec(add-comment-request(issue-id-or-key, body, params), opts)
+}
+
+// ---------------------------------------------------------------------------
+// Attachments (/rest/api/3/attachment/{id}, /rest/api/3/attachment/content/{id})
+// ---------------------------------------------------------------------------
+
+get-attachment-request
+meta {
+    doc: """
+    Pure request builder for `GET /rest/api/3/attachment/{id}` (attachment
+    metadata).
+
+    **Example**
+
+    ```hot
+    ::jira::issues/get-attachment-request("10001").path  // "/rest/api/3/attachment/10001"
+    ```
+    """
+}
+fn (attachment-id: Str | Int): Map {
+  aid require-non-blank(attachment-id, "attachment-id")
+  cond {
+    is-err(aid) => { aid }
+    => { {method: "GET", path: `${API_PREFIX}/attachment/${::api/seg(aid)}`, query: {}, body: null} }
+  }
+}
+
+get-attachment
+meta {
+    doc: """
+    `GET /rest/api/3/attachment/{id}` - Fetch metadata for an attachment
+    (`filename`, `mimeType`, `size`, `content`, `author`, `created`).
+
+    **Example**
+
+    ```hot
+    meta ::jira::issues/get-attachment("10001")
+    meta.filename
+    ```
+    """
+}
+fn
+(attachment-id: Str | Int): Map {
+  get-attachment(attachment-id, {})
+},
+(attachment-id: Str | Int, opts: Map): Map {
+  send-spec(get-attachment-request(attachment-id), ::api/credential-opts(opts))
+}
+
+download-attachment-request
+meta {
+    doc: """
+    Pure request builder for `GET /rest/api/3/attachment/content/{id}`.
+    Supports optional `redirect` boolean query parameter.
+
+    **Example**
+
+    ```hot
+    ::jira::issues/download-attachment-request("10001").path  // "/rest/api/3/attachment/content/10001"
+    ```
+    """
+}
+fn
+(attachment-id: Str | Int): Map {
+  download-attachment-request(attachment-id, {})
+},
+(attachment-id: Str | Int, query: Map): Map {
+  aid require-non-blank(attachment-id, "attachment-id")
+  cond {
+    is-err(aid) => { aid }
+    => {
+      {
+        method: "GET",
+        path: `${API_PREFIX}/attachment/content/${::api/seg(aid)}`,
+        query: ::api/compact(::api/api-params(untype(query))),
+        body: null
+      }
+    }
+  }
+}
+
+download-attachment
+meta {
+    doc: """
+    `GET /rest/api/3/attachment/content/{id}` - Download the binary contents
+    of a Jira attachment as `Bytes`.
+
+    **Example**
+
+    ```hot
+    raw ::jira::issues/download-attachment("10001")
+    length(raw)
+    ```
+    """
+}
+fn
+(attachment-id: Str | Int): Bytes {
+  download-attachment(attachment-id, {})
+},
+(attachment-id: Str | Int, opts: Map): Bytes {
+  spec download-attachment-request(attachment-id, ::api/api-params(opts))
+  cond {
+    is-err(spec) => { spec }
+    => { ::api/get-bytes(PRODUCT, spec.path, spec.query, ::api/credential-opts(opts)) }
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Pure ADF extraction helpers
+// ---------------------------------------------------------------------------
+
+extract-description
+meta {
+    doc: """
+    Extract readable plain text from a Jira issue's `fields.description`
+    (or directly from an ADF `doc` or plain string) using
+    `::atlassian::adf/to-text`. Returns `""` when the description is absent
+    or `null`.
+
+    **Example**
+
+    ```hot
+    issue {
+      key: "ENG-42",
+      fields: {
+        description: ::atlassian::adf/from-text("First line\n\nSecond paragraph")
+      }
+    }
+    ::jira::issues/extract-description(issue)  // "First line\n\nSecond paragraph"
+    ```
+    """
+}
+fn (issue: Any): Str {
+  cond {
+    is-null(issue) => { "" }
+    is-str(issue) => { issue }
+    not(is-map(issue)) => { "" }
+    is-map(get(issue, "fields")) => { ::adf/to-text(get(get(issue, "fields"), "description")) }
+    in("description", keys(issue)) => { ::adf/to-text(get(issue, "description")) }
+    eq(get(issue, "type"), "doc") => { ::adf/to-text(issue) }
+    => { "" }
+  }
+}
+
+extract-comment-text
+meta {
+    doc: """
+    Extract readable plain text from a Jira v3 comment Map (`comment.body`)
+    or raw ADF `doc` using `::atlassian::adf/to-text`. Returns `""` when
+    absent or `null`.
+
+    **Example**
+
+    ```hot
+    comment {id: "100", body: ::atlassian::adf/from-text("Looks good!")}
+    ::jira::issues/extract-comment-text(comment)  // "Looks good!"
+    ```
+    """
+}
+fn (comment: Any): Str {
+  cond {
+    is-null(comment) => { "" }
+    is-str(comment) => { comment }
+    not(is-map(comment)) => { "" }
+    in("body", keys(comment)) => { ::adf/to-text(get(comment, "body")) }
+    eq(get(comment, "type"), "doc") => { ::adf/to-text(comment) }
+    => { "" }
+  }
+}

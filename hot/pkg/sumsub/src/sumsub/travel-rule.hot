@@ -1,0 +1,1496 @@
+::sumsub::travel-rule ns
+meta {
+    doc: """
+    Sumsub Travel Rule bindings: VASP directory lookups, Travel Rule
+    transfer submission and lookup, duplicate search for settled deposits,
+    incoming wallet ownership confirmation and rejection, on-chain hash
+    and wallet address updates, transfer review and cancellation, Travel
+    Rule WebSDK initiation, Wallet Address Book (WAB) import and lookup,
+    and a `parse-transfer` normalizer.
+
+    Sumsub implements Travel Rule on top of Transaction Monitoring (KYT):
+    transfers are submitted as KYT transactions with `type: "travelRule"`,
+    carry their protocol exchange state under `travelRuleInfo`, and
+    deliver async updates on the `applicantKytTxn*` webhooks (where
+    `kytTxnType` is `"travelRule"` and `travelRuleStatus` mirrors
+    `travelRuleInfo.status`).
+
+    Every API-calling function accepts a trailing `opts` Map for per-call
+    credentials (see `::sumsub::api/resolve`). Calling Travel Rule
+    endpoints on an account without Travel Rule enabled returns HTTP 403.
+
+    Travel Rule payloads carry originator and beneficiary names, dates of
+    birth, addresses, ID numbers and wallet addresses. This package keeps
+    them out of error messages; Hot's run trace still records function
+    arguments and results, so treat run logs of flows that call these
+    functions as containing PII.
+    """
+}
+
+::api ::sumsub::api
+::b64 ::hot::base64
+::ctx ::hot::ctx
+::hash ::hot::hash
+::hex ::hot::hex
+
+seg ::sumsub::api/seg
+query ::sumsub::api/query
+
+// ---------------------------------------------------------------------------
+// Constants
+// ---------------------------------------------------------------------------
+
+OPEN_STATUSES
+meta {
+    doc: """
+    Open `travelRuleInfo.status` values: the exchange is still active and
+    can transition to another state (waiting on the counterparty VASP,
+    wallet ownership confirmation, compliance review, or on-chain
+    broadcast).
+
+    **Example**
+
+    ```hot
+    in("awaitingCounterparty", ::sumsub::travel-rule/OPEN_STATUSES)  // true
+    ```
+    """
+}
+["awaitingCounterparty", "awaitingWalletConfirmation", "awaitingOnChainTransfer", "onHold"]
+
+FAILED_STATUSES
+meta {
+    doc: """
+    Final `travelRuleInfo.status` values where the Travel Rule exchange did
+    not succeed (cancelled, expired, mismatched data, unreachable VASP,
+    unconfirmed ownership, counterparty decline, or insufficient data).
+
+    **Example**
+
+    ```hot
+    in("counterpartyMismatchedData", ::sumsub::travel-rule/FAILED_STATUSES)  // true
+    ```
+    """
+}
+[
+  "cancelled", "expired", "counterpartyMismatchedData",
+  "counterpartyVaspNotFound", "counterpartyVaspNotReachable",
+  "unconfirmedOwnership", "counterpartyVaspGeneralDecline",
+  "notEnoughCounterpartyData"
+]
+
+READY_FOR_TRANSFER_STATUSES
+meta {
+    doc: """
+    `travelRuleInfo.status` values indicating the Travel Rule data exchange
+    succeeded and the on-chain transfer may proceed (or has already
+    settled): `awaitingOnChainTransfer`, legacy `completed`, and `finished`.
+
+    **Example**
+
+    ```hot
+    in("awaitingOnChainTransfer", ::sumsub::travel-rule/READY_FOR_TRANSFER_STATUSES)  // true
+    ```
+    """
+}
+["awaitingOnChainTransfer", "completed", "finished"]
+
+TERMINAL_STATUSES
+meta {
+    doc: """
+    Final `travelRuleInfo.status` values that have reached an end state and
+    cannot transition further (`finished` plus `FAILED_STATUSES`).
+
+    **Example**
+
+    ```hot
+    in("finished", ::sumsub::travel-rule/TERMINAL_STATUSES)  // true
+    ```
+    """
+}
+[
+  "finished", "cancelled", "expired", "counterpartyMismatchedData",
+  "counterpartyVaspNotFound", "counterpartyVaspNotReachable",
+  "unconfirmedOwnership", "counterpartyVaspGeneralDecline",
+  "notEnoughCounterpartyData"
+]
+
+TRANSFER_STATUSES
+meta {
+    doc: """
+    Documented `travelRuleInfo.status` values (open: Sumsub may add new
+    states).
+
+    **Example**
+
+    ```hot
+    in("awaitingOnChainTransfer", ::sumsub::travel-rule/TRANSFER_STATUSES)  // true
+    ```
+    """
+}
+[
+  "awaitingCounterparty", "awaitingWalletConfirmation", "awaitingOnChainTransfer",
+  "onHold", "completed", "finished", "cancelled", "expired",
+  "counterpartyMismatchedData", "counterpartyVaspNotFound",
+  "counterpartyVaspNotReachable", "unconfirmedOwnership",
+  "counterpartyVaspGeneralDecline", "notEnoughCounterpartyData"
+]
+
+PROTOCOLS
+meta {
+    doc: """
+    Travel Rule messaging protocols supported by Sumsub (`travelRuleInfo.protocolName`).
+
+    **Example**
+
+    ```hot
+    in("sns", ::sumsub::travel-rule/PROTOCOLS)  // true
+    ```
+    """
+}
+["sns", "gtr", "code", "sygna", "trp"]
+
+VASP_TYPES
+meta {
+    doc: """
+    Business type values returned on VASP directory entries (`vasp.types`).
+
+    **Example**
+
+    ```hot
+    in("cex", ::sumsub::travel-rule/VASP_TYPES)  // true
+    ```
+    """
+}
+["cex", "p2p", "wallet", "payment", "atm", "cryptoCustodian", "infrastructure", "otc", "other"]
+
+RESPONSIVENESS_STATUSES
+meta {
+    doc: """
+    Responsiveness status values returned on VASP directory entries
+    (`vasp.responsivenessStatus`).
+
+    **Example**
+
+    ```hot
+    in("responsive", ::sumsub::travel-rule/RESPONSIVENESS_STATUSES)  // true
+    ```
+    """
+}
+["responsive", "nonResponsive", "inEvaluation"]
+
+MAX_WALLET_IMPORT_BATCH
+meta {
+    doc: """
+    Maximum number of wallet address entries Sumsub accepts in a single
+    `import-wallet-addresses` request (`10000`).
+
+    **Example**
+
+    ```hot
+    ::sumsub::travel-rule/MAX_WALLET_IMPORT_BATCH  // 10000
+    ```
+    """
+}
+10000
+
+// ---------------------------------------------------------------------------
+// Internal helpers
+// ---------------------------------------------------------------------------
+
+is-non-blank
+meta {no-doc: true}
+fn (value: Any): Bool {
+  and(is-str(value), not(is-empty(trim(value))))
+}
+
+first-some
+meta {no-doc: true}
+fn (values: Vec): Any {
+  find-first(values, is-some)
+}
+
+mark-sdk-secrets
+meta {no-doc: true}
+fn (response: Result): Any {
+  cond {
+    is-err(response) => { response }
+    => {
+      tok if(is-map(response), get(response, "token"), null)
+      link if(is-map(response), get(response, "url"), null)
+      if(is-str(tok), ::ctx/mark-secret(tok))
+      if(is-str(link), ::ctx/mark-secret(link))
+      response
+    }
+  }
+}
+
+status-of
+meta {no-doc: true}
+fn (source: Any): Str? {
+  s if(is-map(source), source, {})
+  first-some([
+    get-in(s, ["travelRuleInfo", "status"]),
+    get(s, "travel-rule-status"),
+    get(s, "travelRuleStatus"),
+    get(s, "status")
+  ])
+}
+
+wallet-entry-error
+meta {no-doc: true}
+fn (entry: Any): Str? {
+  cond {
+    not(is-map(entry)) => { "sumsub: each wallet address entry must be a Map" }
+    => {
+      compacted ::api/compact(untype(entry))
+      has-addr is-non-blank(get(compacted, "walletAddress"))
+      has-hash is-non-blank(get(compacted, "walletAddressHash"))
+      has-chain is-non-blank(get(compacted, "chain"))
+      cond {
+        and(not(has-addr), not(has-hash)) => {
+          "sumsub: each wallet address entry needs walletAddress or walletAddressHash"
+        }
+
+        not(has-chain) => {
+          "sumsub: each wallet address entry needs chain"
+        }
+        => { null }
+      }
+    }
+  }
+}
+
+// ---------------------------------------------------------------------------
+// VASP directory
+// ---------------------------------------------------------------------------
+
+list-vasps-request
+meta {
+    doc: """
+    The request spec for listing VASPs from the Sumsub directory
+    (`GET /resources/vasps/-`). `options` accepts optional `limit`,
+    `offset` and `order` (e.g. `"name"`). Unset fields are omitted.
+    Requires the `View TM transactions` permission and Travel Rule enabled.
+    Exposed for testing.
+
+    **Example**
+
+    ```hot
+    spec ::sumsub::travel-rule/list-vasps-request({limit: 100, offset: 0, order: "name"})
+    spec.path  // "/resources/vasps/-?limit=100&offset=0&order=name"
+    ```
+    """
+}
+fn (options: Map): Map {
+  params ::api/compact(untype(options))
+  lim get(params, "limit")
+  off get(params, "offset")
+  cond {
+    and(is-some(lim), or(not(is-int(lim)), lte(lim, 0))) => {
+      err("sumsub: list-vasps limit must be a positive integer")
+    }
+
+    and(is-some(off), or(not(is-int(off)), lt(off, 0))) => {
+      err("sumsub: list-vasps offset must be a non-negative integer")
+    }
+    => { {method: "GET", path: `/resources/vasps/-${query(params)}`, body: ""} }
+  }
+}
+
+list-vasps
+meta {
+    doc: """
+    Fetch one page of VASPs from the Sumsub directory (`GET /resources/vasps/-`).
+    Returns `{totalItems, items}`; read items with `::sumsub::api/page-items`
+    and the next offset with `::sumsub::api/next-offset`, or use
+    `list-all-vasps` to collect across pages. Refresh cached results
+    periodically (e.g. daily or weekly).
+
+    **Example**
+
+    ```hot
+    page ::sumsub::travel-rule/list-vasps({limit: 100, offset: 0, order: "name"})
+    ::sumsub::api/page-items(page)
+    ```
+    """
+}
+fn
+(): Map {
+  list-vasps({}, {})
+},
+(options: Map): Map {
+  list-vasps(options, {})
+},
+(options: Map, opts: Map): Map {
+  ::api/call(list-vasps-request(options), opts)
+}
+
+list-all-vasps
+meta {
+    doc: """
+    Collect up to `limit` VASPs across offset pages of `list-vasps`.
+    `options` forwards non-pagination query options such as `{order: "name"}`.
+
+    **Example**
+
+    ```hot
+    vasps ::sumsub::travel-rule/list-all-vasps(500, {order: "name"})
+    length(vasps)
+    ```
+    """
+}
+fn
+(limit: Int): Vec {
+  list-all-vasps(limit, {}, {})
+},
+(limit: Int, options: Map): Vec {
+  list-all-vasps(limit, options, {})
+},
+(limit: Int, options: Map, opts: Map): Vec {
+  cond {
+    lte(limit, 0) => { [] }
+    => {
+      base-opts filter-keys(::api/compact(untype(options)), (k) { not(in(k, ["offset", "limit"])) })
+      page-size min(100, max(1, limit))
+      ::api/collect-offset(
+        (offset, size) { list-vasps({...base-opts, offset: offset, limit: size}, opts) },
+        0,
+        page-size,
+        limit,
+        []
+      )
+    }
+  }
+}
+
+get-vasp-request
+meta {
+    doc: """
+    The request spec for fetching one VASP by its Sumsub directory id
+    (`GET /resources/api/vasps/{id}/one`). Exposed for testing.
+
+    **Example**
+
+    ```hot
+    spec ::sumsub::travel-rule/get-vasp-request("68501e980dd5de1d3ba00000")
+    spec.path  // "/resources/api/vasps/68501e980dd5de1d3ba00000/one"
+    ```
+    """
+}
+fn (vasp-id: Str): Map {
+  cond {
+    not(is-non-blank(vasp-id)) => { err("sumsub: get-vasp needs a vasp-id") }
+    => { {method: "GET", path: `/resources/api/vasps/${seg(vasp-id)}/one`, body: ""} }
+  }
+}
+
+get-vasp
+meta {
+    doc: """
+    Fetch detailed VASP directory information (business types, protocol
+    support, umbrella `parentVaspId`, regulatory status and
+    `responsivenessStatus`) by VASP id.
+
+    **Example**
+
+    ```hot
+    vasp ::sumsub::travel-rule/get-vasp("68501e980dd5de1d3ba00000")
+    vasp.name
+    ::sumsub::travel-rule/vasp-protocols(vasp)
+    ```
+    """
+}
+fn
+(vasp-id: Str): Map {
+  get-vasp(vasp-id, {})
+},
+(vasp-id: Str, opts: Map): Map {
+  ::api/call(get-vasp-request(vasp-id), opts)
+}
+
+vasp-protocols
+meta {
+    doc: """
+    Return the protocol codes supported by a VASP directory entry, derived
+    from `supportsSnsProtocol`, `supportsGtrProtocol`,
+    `supportsCodeProtocol`, `supportsSygnaProtocol` and
+    `supportsTrpProtocol`. Pure.
+
+    **Example**
+
+    ```hot
+    ::sumsub::travel-rule/vasp-protocols({supportsSnsProtocol: true, supportsGtrProtocol: true})
+    // ["sns", "gtr"]
+    ```
+    """
+}
+fn (vasp: Any): Vec<Str> {
+  v if(is-map(vasp), vasp, {})
+  pairs [
+    ["sns", eq(get(v, "supportsSnsProtocol"), true)],
+    ["gtr", eq(get(v, "supportsGtrProtocol"), true)],
+    ["code", eq(get(v, "supportsCodeProtocol"), true)],
+    ["sygna", eq(get(v, "supportsSygnaProtocol"), true)],
+    ["trp", eq(get(v, "supportsTrpProtocol"), true)]
+  ]
+  map(filter(pairs, (p) { p[1] }), (p) { p[0] })
+}
+
+// ---------------------------------------------------------------------------
+// Submit, fetch and search transfers
+// ---------------------------------------------------------------------------
+
+validate-transfer
+meta {
+    doc: """
+    Validate and compact a Travel Rule transfer payload before sending.
+    Defaults `type` to `"travelRule"` when omitted (errs if set to another
+    value), and requires `txnId`, `applicant` (a Map; `{}` is fine for an
+    existing applicant), and `info` with `direction` (`"in"` or `"out"`),
+    `amount` and `currencyCode`. Never includes submitted values in error
+    messages. Exposed for testing.
+
+    **Example**
+
+    ```hot
+    ::sumsub::travel-rule/validate-transfer({
+      txnId: "tr-1001",
+      applicant: {},
+      info: {direction: "out", amount: 100.5, currencyCode: "USDT", currencyType: "crypto"}
+    })
+    ```
+    """
+}
+fn (transfer: Map): Map {
+  body ::api/compact(untype(transfer))
+  kind or(get(body, "type"), "travelRule")
+  txn-info get(body, "info")
+  direction if(is-map(txn-info), get(txn-info, "direction"), null)
+  amount if(is-map(txn-info), get(txn-info, "amount"), null)
+  currency if(is-map(txn-info), get(txn-info, "currencyCode"), null)
+  cond {
+    ne(kind, "travelRule") => { err("sumsub: a Travel Rule transfer must have type \"travelRule\"") }
+    not(is-non-blank(get(body, "txnId"))) => { err("sumsub: a Travel Rule transfer needs txnId") }
+    not(is-map(get(body, "applicant"))) => {
+      err("sumsub: a Travel Rule transfer needs an applicant object ({} for an existing applicant)")
+    }
+
+    not(is-map(txn-info)) => {
+      err("sumsub: a Travel Rule transfer needs info (direction, amount, currencyCode, currencyType)")
+    }
+
+    not(in(direction, ["in", "out"])) => {
+      err("sumsub: Travel Rule transfer info.direction must be \"in\" or \"out\"")
+    }
+
+    is-null(amount) => { err("sumsub: Travel Rule transfer needs info.amount") }
+    not(is-non-blank(currency)) => { err("sumsub: Travel Rule transfer needs info.currencyCode") }
+    => { {...body, type: "travelRule"} }
+  }
+}
+
+submit-transfer-request
+meta {
+    doc: """
+    The request spec for submitting a Travel Rule transfer for an existing
+    applicant (`POST /resources/applicants/{id}/kyt/txns/-/data`). Sets
+    `type: "travelRule"` and drops unset fields. Include counterparty VASP
+    details in `counterparty.institutionInfo.internalId` and wallet
+    addresses in `applicant.paymentMethod` / `counterparty.paymentMethod`.
+    Exposed for testing.
+
+    **Example**
+
+    ```hot
+    spec ::sumsub::travel-rule/submit-transfer-request("65f0c1e2a3b4c5d6e7f80912", {
+      txnId: "tr-1001",
+      applicant: {},
+      info: {direction: "out", amount: 100.5, currencyCode: "USDT", currencyType: "crypto"},
+      counterparty: {
+        type: "individual",
+        firstName: "Jack",
+        lastName: "Posek",
+        paymentMethod: {type: "crypto", accountId: "0x7B1e4Afe1659fB2FF41E70c89BC03a92895C76FE"},
+        institutionInfo: {internalId: "645a5a60294c3b043c84594f"}
+      }
+    })
+    spec.path  // "/resources/applicants/65f0c1e2a3b4c5d6e7f80912/kyt/txns/-/data"
+    ```
+    """
+}
+fn (applicant-id: Str, transfer: Map): Map {
+  cond {
+    not(is-non-blank(applicant-id)) => { err("sumsub: submit-transfer needs an applicant-id") }
+    => {
+      body validate-transfer(transfer)
+      cond {
+        is-err(body) => { body }
+        => { {method: "POST", path: `/resources/applicants/${seg(applicant-id)}/kyt/txns/-/data`, body: body} }
+      }
+    }
+  }
+}
+
+submit-transfer
+meta {
+    doc: """
+    Submit a Travel Rule transfer for an existing applicant. Returns the
+    KYT transaction carrying `travelRuleInfo`, `scoringResult` and
+    `review`; normalize it with `parse-transfer` or map its review with
+    `::sumsub::decisions/review-outcome`. A repeated `txnId` returns 409.
+
+    **Example**
+
+    ```hot
+    txn ::sumsub::travel-rule/submit-transfer("65f0c1e2a3b4c5d6e7f80912", {
+      txnId: "tr-1001",
+      applicant: {paymentMethod: {type: "crypto", accountId: "0x1111..."}},
+      info: {direction: "out", amount: 100.5, currencyCode: "USDT", currencyType: "crypto"},
+      counterparty: {
+        type: "individual",
+        firstName: "Jack",
+        lastName: "Posek",
+        paymentMethod: {type: "crypto", accountId: "0x2222..."},
+        institutionInfo: {internalId: "645a5a60294c3b043c84594f"}
+      }
+    })
+    ::sumsub::travel-rule/parse-transfer(txn).status
+    ```
+    """
+}
+fn
+(applicant-id: Str, transfer: Map): Map {
+  submit-transfer(applicant-id, transfer, {})
+},
+(applicant-id: Str, transfer: Map, opts: Map): Map {
+  ::api/call(submit-transfer-request(applicant-id, transfer), opts)
+}
+
+submit-transfer-for-user-request
+meta {
+    doc: """
+    The request spec for submitting a Travel Rule transfer keyed by
+    `applicant.externalUserId` (`POST /resources/applicants/-/kyt/txns/-/data`),
+    creating the applicant on `level-name` when it does not exist yet
+    (pass null for Sumsub's default). Requires `applicant.externalUserId`.
+    Exposed for testing.
+
+    **Example**
+
+    ```hot
+    spec ::sumsub::travel-rule/submit-transfer-for-user-request("basic-kyc-level", {
+      txnId: "tr-1001",
+      applicant: {externalUserId: "user-42", firstName: "Ada", lastName: "Lovelace"},
+      info: {direction: "out", amount: 100.5, currencyCode: "USDT", currencyType: "crypto"}
+    })
+    spec.path  // "/resources/applicants/-/kyt/txns/-/data?levelName=basic-kyc-level"
+    ```
+    """
+}
+fn (level-name: Str?, transfer: Map): Map {
+  body validate-transfer(transfer)
+  applicant if(is-err(body), {}, get(body, "applicant"))
+  cond {
+    is-err(body) => { body }
+    not(is-non-blank(get(applicant, "externalUserId"))) => {
+      err("sumsub: without an applicant id, a Travel Rule transfer needs applicant.externalUserId")
+    }
+    => { {method: "POST", path: `/resources/applicants/-/kyt/txns/-/data${query({levelName: level-name})}`, body: body} }
+  }
+}
+
+submit-transfer-for-user
+meta {
+    doc: """
+    Submit a Travel Rule transfer keyed by `applicant.externalUserId`,
+    creating the applicant on `level-name` if needed (pass null for the
+    default level).
+
+    **Example**
+
+    ```hot
+    txn ::sumsub::travel-rule/submit-transfer-for-user("basic-kyc-level", {
+      txnId: "tr-1001",
+      applicant: {externalUserId: "user-42", firstName: "Ada", lastName: "Lovelace"},
+      info: {direction: "out", amount: 100.5, currencyCode: "USDT", currencyType: "crypto"}
+    })
+    ::sumsub::travel-rule/parse-transfer(txn)
+    ```
+    """
+}
+fn
+(level-name: Str?, transfer: Map): Map {
+  submit-transfer-for-user(level-name, transfer, {})
+},
+(level-name: Str?, transfer: Map, opts: Map): Map {
+  ::api/call(submit-transfer-for-user-request(level-name, transfer), opts)
+}
+
+get-transfer-request
+meta {
+    doc: """
+    The request spec for fetching a Travel Rule transaction by Sumsub's id
+    (`GET /resources/kyt/txns/{id}/one`). Exposed for testing.
+
+    **Example**
+
+    ```hot
+    ::sumsub::travel-rule/get-transfer-request("65f0c1e2a3b4c5d6e7f81234").path
+    // "/resources/kyt/txns/65f0c1e2a3b4c5d6e7f81234/one"
+    ```
+    """
+}
+fn (txn-id: Str): Map {
+  cond {
+    not(is-non-blank(txn-id)) => { err("sumsub: get-transfer needs a txn-id") }
+    => { {method: "GET", path: `/resources/kyt/txns/${seg(txn-id)}/one`, body: ""} }
+  }
+}
+
+get-transfer
+meta {
+    doc: """
+    Fetch a Travel Rule transaction by Sumsub's transaction id, including
+    `travelRuleInfo`, `scoringResult` and `review`.
+
+    **Example**
+
+    ```hot
+    txn ::sumsub::travel-rule/get-transfer("65f0c1e2a3b4c5d6e7f81234")
+    ::sumsub::travel-rule/parse-transfer(txn)
+    ```
+    """
+}
+fn
+(txn-id: Str): Map {
+  get-transfer(txn-id, {})
+},
+(txn-id: Str, opts: Map): Map {
+  ::api/call(get-transfer-request(txn-id), opts)
+}
+
+get-transfer-by-txn-id-request
+meta {
+    doc: """
+    The request spec for fetching a Travel Rule transaction by your own
+    submitted `txnId` (`GET /resources/kyt/txns/-;data.txnId={txnId}/one`).
+    Exposed for testing.
+
+    **Example**
+
+    ```hot
+    ::sumsub::travel-rule/get-transfer-by-txn-id-request("tr-1001").path
+    // "/resources/kyt/txns/-;data.txnId=tr-1001/one"
+    ```
+    """
+}
+fn (txn-id: Str): Map {
+  cond {
+    not(is-non-blank(txn-id)) => { err("sumsub: get-transfer-by-txn-id needs a txn-id") }
+    => { {method: "GET", path: `/resources/kyt/txns/-;data.txnId=${seg(txn-id)}/one`, body: ""} }
+  }
+}
+
+get-transfer-by-txn-id
+meta {
+    doc: """
+    Fetch a Travel Rule transaction by the `txnId` you submitted.
+
+    **Example**
+
+    ```hot
+    txn ::sumsub::travel-rule/get-transfer-by-txn-id("tr-1001")
+    ::sumsub::travel-rule/parse-transfer(txn).status
+    ```
+    """
+}
+fn
+(txn-id: Str): Map {
+  get-transfer-by-txn-id(txn-id, {})
+},
+(txn-id: Str, opts: Map): Map {
+  ::api/call(get-transfer-by-txn-id-request(txn-id), opts)
+}
+
+search-transfers-request
+meta {
+    doc: """
+    The request spec for searching for an existing Travel Rule transaction
+    corresponding to a settled blockchain deposit
+    (`POST /resources/api/tr/txns/search`). `criteria` accepts optional
+    `paymentTxnId` (recommended), `applicantWalletAddress`,
+    `counterpartyWalletAddress`, `amount` (positive number),
+    `currencyCode`, `cryptoChain` and `txnDate`
+    (`"yyyy-MM-dd HH:mm:ss+0000"`). At least one criterion is required.
+    Exposed for testing.
+
+    **Example**
+
+    ```hot
+    spec ::sumsub::travel-rule/search-transfers-request({
+      paymentTxnId: "0xabc123",
+      currencyCode: "USDT",
+      amount: 100
+    })
+    spec.path  // "/resources/api/tr/txns/search"
+    ```
+    """
+}
+fn (criteria: Map): Map {
+  body ::api/compact(untype(criteria))
+  amt get(body, "amount")
+  bad-amount and(is-some(amt), or(not(or(is-int(amt), is-dec(amt))), lte(amt, 0)))
+  cond {
+    is-empty(body) => { err("sumsub: search-transfers needs at least one search criterion") }
+    bad-amount => { err("sumsub: search-transfers amount must be a positive number") }
+    => { {method: "POST", path: "/resources/api/tr/txns/search", body: body} }
+  }
+}
+
+search-transfers
+meta {
+    doc: """
+    Search for an existing Travel Rule transaction matching a settled
+    on-chain deposit, to avoid creating duplicate exchanges. Matches first
+    on `paymentTxnId`, falling back to wallet addresses, asset and network.
+    Returns `{items: [...]}` (at most one match, or an empty list when
+    none is found rather than a 404).
+
+    **Example**
+
+    ```hot
+    found ::sumsub::travel-rule/search-transfers({
+      paymentTxnId: "0xabc123",
+      applicantWalletAddress: "0x1111...",
+      amount: 100,
+      currencyCode: "USDT",
+      cryptoChain: "TRX"
+    })
+    ::sumsub::api/page-items(found)
+    ```
+    """
+}
+fn
+(criteria: Map): Map {
+  search-transfers(criteria, {})
+},
+(criteria: Map, opts: Map): Map {
+  ::api/call(search-transfers-request(criteria), opts)
+}
+
+// ---------------------------------------------------------------------------
+// Ownership confirmation, updates, review and cancellation
+// ---------------------------------------------------------------------------
+
+confirm-ownership-request
+meta {
+    doc: """
+    The request spec for confirming wallet ownership on an incoming Travel
+    Rule request (`POST /resources/kyt/txns/{id}/ownership/confirmed`).
+    `identification` may be `{}` (confirm without linking a user),
+    `{applicantId: "..."}` (link an existing Sumsub applicant), or
+    `{applicantParticipant: {externalUserId, fullName, type, ...}}` (create
+    or attach a participant). Pass at most one of `applicantId` and
+    `applicantParticipant`, never both. Exposed for testing.
+
+    **Example**
+
+    ```hot
+    spec ::sumsub::travel-rule/confirm-ownership-request("65f0c1e2a3b4c5d6e7f81234", {
+      applicantId: "68a1f0c25d4b1e0012ab3400"
+    })
+    spec.path  // "/resources/kyt/txns/65f0c1e2a3b4c5d6e7f81234/ownership/confirmed"
+    ```
+    """
+}
+fn (txn-id: Str, identification: Map): Map {
+  body ::api/compact(untype(identification))
+  has-id in("applicantId", keys(body))
+  has-participant in("applicantParticipant", keys(body))
+  app-id get(body, "applicantId")
+  participant get(body, "applicantParticipant")
+  cond {
+    not(is-non-blank(txn-id)) => { err("sumsub: confirm-ownership needs a txn-id") }
+    and(has-id, has-participant) => {
+      err("sumsub: confirm-ownership accepts applicantId or applicantParticipant, not both")
+    }
+
+    and(has-id, not(is-non-blank(app-id))) => {
+      err("sumsub: confirm-ownership applicantId must be a non-blank string")
+    }
+
+    and(has-participant, or(not(is-map(participant)), is-empty(participant))) => {
+      err("sumsub: confirm-ownership applicantParticipant must be a non-empty Map")
+    }
+    => { {method: "POST", path: `/resources/kyt/txns/${seg(txn-id)}/ownership/confirmed`, body: body} }
+  }
+}
+
+confirm-ownership
+meta {
+    doc: """
+    Respond to an incoming Travel Rule request by confirming the wallet
+    belongs to your VASP and optionally identifying the participant
+    (`{applicantId}` or `{applicantParticipant}`). Clears `needMasking`
+    and advances `travelRuleInfo.status` to `awaitingOnChainTransfer` (or
+    `counterpartyMismatchedData` if names do not match).
+
+    **Example**
+
+    ```hot
+    // Link an existing applicant
+    ::sumsub::travel-rule/confirm-ownership("65f0c1e2a3b4c5d6e7f81234", {
+      applicantId: "68a1f0c25d4b1e0012ab3400"
+    })
+
+    // Or supply participant details when applicantId is unknown
+    ::sumsub::travel-rule/confirm-ownership("65f0c1e2a3b4c5d6e7f81234", {
+      applicantParticipant: {externalUserId: "user-42", fullName: "Ada Lovelace", type: "individual"}
+    })
+    ```
+    """
+}
+fn
+(txn-id: Str): Map {
+  confirm-ownership(txn-id, {}, {})
+},
+(txn-id: Str, identification: Map): Map {
+  confirm-ownership(txn-id, identification, {})
+},
+(txn-id: Str, identification: Map, opts: Map): Map {
+  ::api/call(confirm-ownership-request(txn-id, identification), opts)
+}
+
+reject-ownership-request
+meta {
+    doc: """
+    The request spec for rejecting wallet ownership on an incoming Travel
+    Rule request (`POST /resources/kyt/txns/{id}/ownership/unconfirmed`).
+    Exposed for testing.
+
+    **Example**
+
+    ```hot
+    ::sumsub::travel-rule/reject-ownership-request("65f0c1e2a3b4c5d6e7f81234").path
+    // "/resources/kyt/txns/65f0c1e2a3b4c5d6e7f81234/ownership/unconfirmed"
+    ```
+    """
+}
+fn (txn-id: Str): Map {
+  cond {
+    not(is-non-blank(txn-id)) => { err("sumsub: reject-ownership needs a txn-id") }
+    => { {method: "POST", path: `/resources/kyt/txns/${seg(txn-id)}/ownership/unconfirmed`, body: ""} }
+  }
+}
+
+reject-ownership
+meta {
+    doc: """
+    Reject wallet ownership on an incoming Travel Rule request when the
+    wallet address does not belong to your VASP. Moves
+    `travelRuleInfo.status` to `unconfirmedOwnership`.
+
+    **Example**
+
+    ```hot
+    ::sumsub::travel-rule/reject-ownership("65f0c1e2a3b4c5d6e7f81234")
+    ```
+    """
+}
+fn
+(txn-id: Str): Map {
+  reject-ownership(txn-id, {})
+},
+(txn-id: Str, opts: Map): Map {
+  ::api/call(reject-ownership-request(txn-id), opts)
+}
+
+set-payment-txn-id-request
+meta {
+    doc: """
+    The request spec for attaching the on-chain transaction hash to a
+    Travel Rule transaction (`PATCH /resources/kyt/txns/{id}/data/info`).
+    Exposed for testing.
+
+    **Example**
+
+    ```hot
+    spec ::sumsub::travel-rule/set-payment-txn-id-request("65f0c1e2a3b4c5d6e7f81234", "0xabc123")
+    spec.path  // "/resources/kyt/txns/65f0c1e2a3b4c5d6e7f81234/data/info"
+    spec.body  // {paymentTxnId: "0xabc123"}
+    ```
+    """
+}
+fn (txn-id: Str, payment-txn-id: Str): Map {
+  cond {
+    not(is-non-blank(txn-id)) => { err("sumsub: set-payment-txn-id needs a txn-id") }
+    not(is-non-blank(payment-txn-id)) => { err("sumsub: set-payment-txn-id needs a payment-txn-id") }
+    => {
+      {
+        method: "PATCH",
+        path: `/resources/kyt/txns/${seg(txn-id)}/data/info`,
+        body: {paymentTxnId: payment-txn-id}
+      }
+    }
+  }
+}
+
+set-payment-txn-id
+meta {
+    doc: """
+    Attach the blockchain transaction hash (`paymentTxnId`) to a Travel
+    Rule transaction after broadcast, transitioning an
+    `awaitingOnChainTransfer` exchange to `finished`.
+
+    **Example**
+
+    ```hot
+    ::sumsub::travel-rule/set-payment-txn-id("65f0c1e2a3b4c5d6e7f81234", "0xdd6364536f5f05cc1ea75709b676e2b1b37fad2792d3a71fb537db13100fc6b8")
+    ```
+    """
+}
+fn
+(txn-id: Str, payment-txn-id: Str): Map {
+  set-payment-txn-id(txn-id, payment-txn-id, {})
+},
+(txn-id: Str, payment-txn-id: Str, opts: Map): Map {
+  ::api/call(set-payment-txn-id-request(txn-id, payment-txn-id), opts)
+}
+
+update-wallet-address-request
+meta {
+    doc: """
+    The request spec for updating the applicant's wallet address on an
+    existing Travel Rule transaction
+    (`PATCH /resources/kyt/txns/{id}/applicantWalletAddress`). Exposed for
+    testing.
+
+    **Example**
+
+    ```hot
+    spec ::sumsub::travel-rule/update-wallet-address-request("65f0c1e2a3b4c5d6e7f81234", "bc1q080rkmk3kj86pxvf5nkxecdrw6nrx3zzy9xl7q")
+    spec.path  // "/resources/kyt/txns/65f0c1e2a3b4c5d6e7f81234/applicantWalletAddress"
+    spec.body  // {walletAddress: "bc1q080rkmk3kj86pxvf5nkxecdrw6nrx3zzy9xl7q"}
+    ```
+    """
+}
+fn (txn-id: Str, wallet-address: Str): Map {
+  cond {
+    not(is-non-blank(txn-id)) => { err("sumsub: update-wallet-address needs a txn-id") }
+    not(is-non-blank(wallet-address)) => { err("sumsub: update-wallet-address needs a wallet-address") }
+    => {
+      {
+        method: "PATCH",
+        path: `/resources/kyt/txns/${seg(txn-id)}/applicantWalletAddress`,
+        body: {walletAddress: wallet-address}
+      }
+    }
+  }
+}
+
+update-wallet-address
+meta {
+    doc: """
+    Update the applicant wallet address on a Travel Rule transaction when
+    the on-chain transfer used a different address than originally
+    declared.
+
+    **Example**
+
+    ```hot
+    ::sumsub::travel-rule/update-wallet-address("65f0c1e2a3b4c5d6e7f81234", "bc1q080rkmk3kj86pxvf5nkxecdrw6nrx3zzy9xl7q")
+    ```
+    """
+}
+fn
+(txn-id: Str, wallet-address: Str): Map {
+  update-wallet-address(txn-id, wallet-address, {})
+},
+(txn-id: Str, wallet-address: Str, opts: Map): Map {
+  ::api/call(update-wallet-address-request(txn-id, wallet-address), opts)
+}
+
+review-transfer-request
+meta {
+    doc: """
+    The request spec for approving (`"GREEN"`) or rejecting (`"RED"`) an
+    on-hold Travel Rule transaction
+    (`POST /resources/kyt/txns/{id}/review/status/completed`). Exposed for
+    testing.
+
+    **Example**
+
+    ```hot
+    spec ::sumsub::travel-rule/review-transfer-request("65f0c1e2a3b4c5d6e7f81234", "GREEN")
+    spec.path  // "/resources/kyt/txns/65f0c1e2a3b4c5d6e7f81234/review/status/completed"
+    spec.body  // {reviewAnswer: "GREEN"}
+    ```
+    """
+}
+fn (txn-id: Str, review-answer: Str): Map {
+  cond {
+    not(is-non-blank(txn-id)) => { err("sumsub: review-transfer needs a txn-id") }
+    not(in(review-answer, ["GREEN", "RED"])) => { err("sumsub: review-answer must be GREEN or RED") }
+    => {
+      {
+        method: "POST",
+        path: `/resources/kyt/txns/${seg(txn-id)}/review/status/completed`,
+        body: {reviewAnswer: review-answer}
+      }
+    }
+  }
+}
+
+review-transfer
+meta {
+    doc: """
+    Approve (`"GREEN"`) or reject (`"RED"`) a Travel Rule transaction that
+    is on hold for manual compliance review.
+
+    **Example**
+
+    ```hot
+    ::sumsub::travel-rule/review-transfer("65f0c1e2a3b4c5d6e7f81234", "GREEN")
+    ```
+    """
+}
+fn
+(txn-id: Str, review-answer: Str): Map {
+  review-transfer(txn-id, review-answer, {})
+},
+(txn-id: Str, review-answer: Str, opts: Map): Map {
+  ::api/call(review-transfer-request(txn-id, review-answer), opts)
+}
+
+cancel-transfer-request
+meta {
+    doc: """
+    The request spec for cancelling an active Travel Rule data exchange
+    (`POST /resources/api/tr/{id}/cancel`). Exposed for testing.
+
+    **Example**
+
+    ```hot
+    ::sumsub::travel-rule/cancel-transfer-request("65f0c1e2a3b4c5d6e7f81234").path
+    // "/resources/api/tr/65f0c1e2a3b4c5d6e7f81234/cancel"
+    ```
+    """
+}
+fn (txn-id: Str): Map {
+  cond {
+    not(is-non-blank(txn-id)) => { err("sumsub: cancel-transfer needs a txn-id") }
+    => { {method: "POST", path: `/resources/api/tr/${seg(txn-id)}/cancel`, body: ""} }
+  }
+}
+
+cancel-transfer
+meta {
+    doc: """
+    Cancel an active Travel Rule data exchange so the counterparty VASP is
+    notified that the transfer will not proceed. Transitions
+    `travelRuleInfo.status` to the final `cancelled` state.
+
+    **Example**
+
+    ```hot
+    ::sumsub::travel-rule/cancel-transfer("65f0c1e2a3b4c5d6e7f81234")
+    ```
+    """
+}
+fn
+(txn-id: Str): Any {
+  cancel-transfer(txn-id, {})
+},
+(txn-id: Str, opts: Map): Any {
+  ::api/call(cancel-transfer-request(txn-id), opts)
+}
+
+// ---------------------------------------------------------------------------
+// Travel Rule SDK
+// ---------------------------------------------------------------------------
+
+init-sdk-request
+meta {
+    doc: """
+    The request spec for initiating the Travel Rule WebSDK
+    (`POST /resources/tr/sdk/init`). `user-id` is your `externalUserId`;
+    `txn-info` requires `txnId`, `applicantWalletAddress`,
+    `counterpartyWalletAddress`, `amount`, `currencyCode`, `cryptoChain`
+    and `direction` (`"in"` or `"out"`), plus optional `paymentTxnId`
+    (required for deposits). `options` takes optional fields such as
+    `ttlInSecs` (default 1800). Exposed for testing.
+
+    **Example**
+
+    ```hot
+    spec ::sumsub::travel-rule/init-sdk-request("user-42", {
+      txnId: "wd-1001",
+      applicantWalletAddress: "0x1111...",
+      counterpartyWalletAddress: "0x2222...",
+      amount: 10,
+      currencyCode: "ETH",
+      cryptoChain: "ETH",
+      direction: "out"
+    }, {ttlInSecs: 1800})
+    spec.path  // "/resources/tr/sdk/init"
+    ```
+    """
+}
+fn (user-id: Str, txn-info: Map, options: Map): Map {
+  details ::api/compact(untype(txn-info))
+  extra ::api/compact(untype(options))
+  cond {
+    not(is-non-blank(user-id)) => { err("sumsub: init-sdk needs a user-id") }
+    not(is-non-blank(get(details, "txnId"))) => { err("sumsub: init-sdk needs txnInfo.txnId") }
+    not(is-non-blank(get(details, "applicantWalletAddress"))) => {
+      err("sumsub: init-sdk needs txnInfo.applicantWalletAddress")
+    }
+
+    not(is-non-blank(get(details, "counterpartyWalletAddress"))) => {
+      err("sumsub: init-sdk needs txnInfo.counterpartyWalletAddress")
+    }
+
+    is-null(get(details, "amount")) => { err("sumsub: init-sdk needs txnInfo.amount") }
+    not(is-non-blank(get(details, "currencyCode"))) => { err("sumsub: init-sdk needs txnInfo.currencyCode") }
+    not(is-non-blank(get(details, "cryptoChain"))) => { err("sumsub: init-sdk needs txnInfo.cryptoChain") }
+    not(in(get(details, "direction"), ["in", "out"])) => {
+      err("sumsub: init-sdk txnInfo.direction must be \"in\" or \"out\"")
+    }
+    => {
+      {
+        method: "POST",
+        path: "/resources/tr/sdk/init",
+        body: ::api/compact({...extra, userId: user-id, txnInfo: details})
+      }
+    }
+  }
+}
+
+init-sdk
+meta {
+    doc: """
+    Initiate a Travel Rule WebSDK flow for a user to submit counterparty
+    and wallet details (`POST /resources/tr/sdk/init`). Returns
+    `{token, url}`; both are bearer credentials for that user's session
+    and are masked in call records. Returns an Err if Travel Rule does not
+    apply under your rules.
+
+    **Example**
+
+    ```hot
+    session ::sumsub::travel-rule/init-sdk("user-42", {
+      txnId: "wd-1001",
+      applicantWalletAddress: "0x1111...",
+      counterpartyWalletAddress: "0x2222...",
+      amount: 10,
+      currencyCode: "ETH",
+      cryptoChain: "ETH",
+      direction: "out"
+    }, {ttlInSecs: 1800})
+    session.url
+    ```
+    """
+}
+fn
+(user-id: Str, txn-info: Map): Map {
+  init-sdk(user-id, txn-info, {}, {})
+},
+(user-id: Str, txn-info: Map, options: Map): Map {
+  init-sdk(user-id, txn-info, options, {})
+},
+(user-id: Str, txn-info: Map, options: Map, opts: Map): Map {
+  mark-sdk-secrets(::api/call(init-sdk-request(user-id, txn-info, options), opts))
+}
+
+// ---------------------------------------------------------------------------
+// Wallet Address Book (WAB)
+// ---------------------------------------------------------------------------
+
+wallet-address-hash
+meta {
+    doc: """
+    Compute Sumsub's Wallet Address Book hash for `address`: lowercase the
+    address, compute the SHA-256 digest of its UTF-8 bytes, and encode the
+    32-byte digest as standard Base64 (44 characters with `=` padding).
+    Pure.
+
+    **Example**
+
+    ```hot
+    ::sumsub::travel-rule/wallet-address-hash("0x52908400098527886e0f7030069857d2e4169ee7")
+    // "0zEZ1ViDxfA5kMwOjbaPL268MLY4p5TpZ190SxTQMzQ="
+    ```
+    """
+}
+fn (address: Str): Str {
+  cond {
+    not(is-non-blank(address)) => { err("sumsub: wallet-address-hash needs a non-blank address") }
+    => { ::b64/encode(::hex/decode(::hash/sha256(lowercase(address)))) }
+  }
+}
+
+import-wallet-addresses-request
+meta {
+    doc: """
+    The request spec for importing controlled deposit wallet addresses into
+    Sumsub's Wallet Address Book (`POST /resources/kyt/walletAddress/import`).
+    Accepts 1 to `MAX_WALLET_IMPORT_BATCH` (10,000) entries; each entry
+    needs `chain` (e.g. `"ETH"`) and `walletAddress`, `walletAddressHash`
+    (see `wallet-address-hash`), or both. Only upload addresses controlled
+    by your platform — never counterparty addresses. Requires an admin App
+    Token. Exposed for testing.
+
+    **Example**
+
+    ```hot
+    spec ::sumsub::travel-rule/import-wallet-addresses-request([
+      {walletAddress: "0x52908400098527886e0f7030069857d2e4169ee7", chain: "ETH"}
+    ])
+    spec.path  // "/resources/kyt/walletAddress/import"
+    ```
+    """
+}
+fn (entries: Vec): Map {
+  cond {
+    is-empty(entries) => { err("sumsub: import-wallet-addresses needs at least one entry") }
+    gt(length(entries), MAX_WALLET_IMPORT_BATCH) => {
+      err(`sumsub: import-wallet-addresses accepts at most ${MAX_WALLET_IMPORT_BATCH} entries per call`)
+    }
+    => {
+      bad find-first(map(entries, (e) { wallet-entry-error(e) }), is-some)
+      cond {
+        is-some(bad) => { err(bad) }
+        => {
+          {
+            method: "POST",
+            path: "/resources/kyt/walletAddress/import",
+            body: map(entries, (e) { ::api/compact(untype(e)) })
+          }
+        }
+      }
+    }
+  }
+}
+
+import-wallet-addresses
+meta {
+    doc: """
+    Import up to 10,000 controlled deposit wallet addresses (plain, hashed,
+    or both) into Sumsub's Wallet Address Book so inbound Travel Rule
+    requests route automatically to your VASP. Requires an admin App Token.
+
+    **Example**
+
+    ```hot
+    addr "0x52908400098527886e0f7030069857d2e4169ee7"
+    ::sumsub::travel-rule/import-wallet-addresses([
+      {walletAddressHash: ::sumsub::travel-rule/wallet-address-hash(addr), chain: "ETH"}
+    ])
+    ```
+    """
+}
+fn
+(entries: Vec): Any {
+  import-wallet-addresses(entries, {})
+},
+(entries: Vec, opts: Map): Any {
+  ::api/call(import-wallet-addresses-request(entries), opts)
+}
+
+get-wallet-address-request
+meta {
+    doc: """
+    The request spec for fetching a wallet record from the Wallet Address
+    Book by plain address or SHA-256 Base64 hash
+    (`GET /resources/api/tr/walletAddress?value=...`). Exposed for testing.
+
+    **Example**
+
+    ```hot
+    ::sumsub::travel-rule/get-wallet-address-request("0x52908400098527886e0f7030069857d2e4169ee7").path
+    // "/resources/api/tr/walletAddress?value=0x52908400098527886e0f7030069857d2e4169ee7"
+    ```
+    """
+}
+fn (value: Str): Map {
+  cond {
+    not(is-non-blank(value)) => { err("sumsub: get-wallet-address needs a wallet address or hash") }
+    => { {method: "GET", path: `/resources/api/tr/walletAddress${query({value: value})}`, body: ""} }
+  }
+}
+
+get-wallet-address
+meta {
+    doc: """
+    Fetch a wallet address record (`walletAddress`, `walletAddressHash`,
+    `cryptoChain`, `createdAt`, `source`) from Sumsub's Wallet Address Book
+    by plain address or hash.
+
+    **Example**
+
+    ```hot
+    record ::sumsub::travel-rule/get-wallet-address("0x52908400098527886e0f7030069857d2e4169ee7")
+    record.source
+    ```
+    """
+}
+fn
+(value: Str): Map {
+  get-wallet-address(value, {})
+},
+(value: Str, opts: Map): Map {
+  ::api/call(get-wallet-address-request(value), opts)
+}
+
+// ---------------------------------------------------------------------------
+// Normalization and lifecycle predicates
+// ---------------------------------------------------------------------------
+
+parse-transfer
+meta {
+    doc: """
+    Normalize a Sumsub Travel Rule transaction (or `search-transfers` item)
+    into a flat kebab-case Map:
+
+    - Identity: `id` (Sumsub's `id`/`kytTxnId`), `txn-id` (your `txnId`),
+      `applicant-id`, `type`
+    - Exchange state: `status` (`travelRuleInfo.status`), `protocol`
+      (`travelRuleInfo.protocolName`), `open`, `terminal`,
+      `ready-for-transfer`, `failed`, `need-masking`
+    - Transfer details: `direction`, `amount`, `currency-code`,
+      `currency-type`, `crypto-chain`, `payment-txn-id`, `txn-date`
+    - Wallets & VASP: `applicant-wallet`, `counterparty-wallet`,
+      `counterparty-vasp-id`, `counterparty-vasp-name`
+    - Scoring & review: `review-status`, `review-answer`, `score`,
+      `scoring-action`
+    - `raw`: the original Map (`{}` for non-Map input)
+
+    Pure.
+
+    **Example**
+
+    ```hot
+    parsed ::sumsub::travel-rule/parse-transfer({
+      id: "65f0c1e2a3b4c5d6e7f81234",
+      applicantId: "65f0c1e2a3b4c5d6e7f80912",
+      data: {
+        txnId: "tr-1001",
+        type: "travelRule",
+        info: {direction: "out", amount: 100.5, currencyCode: "USDT", currencyType: "crypto"}
+      },
+      travelRuleInfo: {status: "awaitingOnChainTransfer", protocolName: "sns"}
+    })
+    parsed.status              // "awaitingOnChainTransfer"
+    parsed.ready-for-transfer  // true
+    ```
+    """
+}
+fn (txn: Any): Map {
+  t if(is-map(txn), txn, {})
+  status status-of(t)
+  {
+    id: first-some([get(t, "id"), get(t, "kytTxnId")]),
+    txn-id: first-some([get-in(t, ["data", "txnId"]), get(t, "txnId"), get(t, "kytDataTxnId")]),
+    applicant-id: get(t, "applicantId"),
+    type: first-some([get-in(t, ["data", "type"]), get(t, "type"), get(t, "kytTxnType")]),
+    status: status,
+    protocol: get-in(t, ["travelRuleInfo", "protocolName"]),
+    direction: first-some([get-in(t, ["data", "info", "direction"]), get(t, "direction")]),
+    amount: first-some([get-in(t, ["data", "info", "amount"]), get(t, "amount")]),
+    currency-code: first-some([get-in(t, ["data", "info", "currencyCode"]), get(t, "currencyCode")]),
+    currency-type: first-some([get-in(t, ["data", "info", "currencyType"]), get(t, "currencyType")]),
+    crypto-chain: first-some([
+      get-in(t, ["data", "info", "cryptoParams", "cryptoChain"]),
+      get-in(t, ["data", "info", "cryptoChain"]),
+      get(t, "cryptoChain")
+    ]),
+    payment-txn-id: first-some([get-in(t, ["data", "info", "paymentTxnId"]), get(t, "paymentTxnId")]),
+    txn-date: first-some([get-in(t, ["data", "txnDate"]), get(t, "txnDate")]),
+    applicant-wallet: first-some([
+      get-in(t, ["data", "applicant", "paymentMethod", "accountId"]),
+      get(t, "applicantWalletAddress")
+    ]),
+    counterparty-wallet: first-some([
+      get-in(t, ["data", "counterparty", "paymentMethod", "accountId"]),
+      get-in(t, ["travelRuleInfo", "counterparty", "paymentMethod", "accountId"]),
+      get(t, "counterpartyWalletAddress")
+    ]),
+    counterparty-vasp-id: first-some([
+      get-in(t, ["travelRuleInfo", "counterparty", "institutionInfo", "internalId"]),
+      get-in(t, ["data", "counterparty", "institutionInfo", "internalId"])
+    ]),
+    counterparty-vasp-name: first-some([
+      get-in(t, ["travelRuleInfo", "counterparty", "institutionInfo", "name"]),
+      get-in(t, ["data", "counterparty", "institutionInfo", "name"])
+    ]),
+    review-status: first-some([get-in(t, ["review", "reviewStatus"]), get(t, "reviewStatus")]),
+    review-answer: get-in(t, ["review", "reviewResult", "reviewAnswer"]),
+    score: get(t, "score"),
+    scoring-action: get-in(t, ["scoringResult", "action"]),
+    need-masking: eq(get(t, "needMasking"), true),
+    open: in(status, OPEN_STATUSES),
+    terminal: in(status, TERMINAL_STATUSES),
+    ready-for-transfer: in(status, READY_FOR_TRANSFER_STATUSES),
+    failed: in(status, FAILED_STATUSES),
+    raw: t
+  }
+}
+
+is-ready-for-transfer
+meta {
+    doc: """
+    True when the Travel Rule data exchange succeeded and the on-chain
+    transfer may proceed (`awaitingOnChainTransfer`, legacy `completed`,
+    or `finished`). Accepts a raw transaction, a `parse-transfer` result,
+    or a webhook event from `::sumsub::webhooks/parse-event`. Pure.
+
+    **Example**
+
+    ```hot
+    ::sumsub::travel-rule/is-ready-for-transfer({travelRuleInfo: {status: "awaitingOnChainTransfer"}})  // true
+    ::sumsub::travel-rule/is-ready-for-transfer({travelRuleInfo: {status: "awaitingCounterparty"}})  // false
+    ```
+    """
+}
+fn (source: Any): Bool {
+  in(status-of(source), READY_FOR_TRANSFER_STATUSES)
+}
+
+is-terminal
+meta {
+    doc: """
+    True when the Travel Rule data exchange has reached a final state
+    (`TERMINAL_STATUSES`) and cannot transition further. Accepts a raw
+    transaction, a `parse-transfer` result, or a webhook event. Pure.
+
+    **Example**
+
+    ```hot
+    ::sumsub::travel-rule/is-terminal({travelRuleInfo: {status: "finished"}})  // true
+    ::sumsub::travel-rule/is-terminal({travelRuleInfo: {status: "onHold"}})  // false
+    ```
+    """
+}
+fn (source: Any): Bool {
+  in(status-of(source), TERMINAL_STATUSES)
+}
+
+is-failed
+meta {
+    doc: """
+    True when the Travel Rule data exchange ended in a failure state
+    (`FAILED_STATUSES`: cancelled, expired, mismatched data, unreachable
+    VASP, unconfirmed ownership, decline, or missing data). Accepts a raw
+    transaction, a `parse-transfer` result, or a webhook event. Pure.
+
+    **Example**
+
+    ```hot
+    ::sumsub::travel-rule/is-failed({travelRuleInfo: {status: "counterpartyMismatchedData"}})  // true
+    ::sumsub::travel-rule/is-failed({travelRuleInfo: {status: "finished"}})  // false
+    ```
+    """
+}
+fn (source: Any): Bool {
+  in(status-of(source), FAILED_STATUSES)
+}

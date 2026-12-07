@@ -1,0 +1,491 @@
+::docusign::envelopes ns
+meta {
+    doc: """
+    DocuSign eSignature REST API v2.1 wrappers for envelopes, documents
+    (including raw PDF downloads for combined PDFs and Certificates of
+    Completion), recipients, audit events, and templates.
+
+    Every API-calling function accepts an optional trailing `opts` Map for
+    per-call credentials (`access-token`, `refresh-token`, or JWT Grant;
+    see `::docusign::auth/resolve-from`). Where a function also accepts
+    optional query `params`, pass `{}` for `params` when supplying `opts`.
+    """
+}
+
+::api ::docusign::api
+
+seg ::docusign::api/seg
+
+// ---------------------------------------------------------------------------
+// Pure path & body builders (exposed for testing)
+// ---------------------------------------------------------------------------
+
+envelope-path
+meta {
+    doc: """
+    Build an account-relative envelope path (`/envelopes/{envelopeId}` plus
+    an optional sub-resource such as `"documents"`, `"recipients"`, or
+    `"audit_events"`), URL-encoding the envelope ID.
+
+    **Example**
+
+    ```hot
+    ::docusign::envelopes/envelope-path("env-123")  // "/envelopes/env-123"
+    ::docusign::envelopes/envelope-path("env-123", "recipients")  // "/envelopes/env-123/recipients"
+    ```
+    """
+}
+fn
+(envelope-id: Str): Str {
+  `/envelopes/${seg(envelope-id)}`
+},
+(envelope-id: Str, subresource: Str): Str {
+  `/envelopes/${seg(envelope-id)}/${subresource}`
+}
+
+document-path
+meta {
+    doc: """
+    Build an account-relative document download path:
+    `/envelopes/{envelopeId}/documents/{documentId}` (including special IDs
+    `"combined"`, `"certificate"`, `"archive"`, and `"portfolio"`).
+
+    **Example**
+
+    ```hot
+    ::docusign::envelopes/document-path("env-123", "combined")
+    // "/envelopes/env-123/documents/combined"
+    ```
+    """
+}
+fn (envelope-id: Str, document-id: Str): Str {
+  `/envelopes/${seg(envelope-id)}/documents/${seg(document-id)}`
+}
+
+template-path
+meta {
+    doc: """
+    Build an account-relative template path: `/templates/{templateId}`.
+
+    **Example**
+
+    ```hot
+    ::docusign::envelopes/template-path("tpl-1")  // "/templates/tpl-1"
+    ```
+    """
+}
+fn (template-id: Str): Str {
+  `/templates/${seg(template-id)}`
+}
+
+void-body
+meta {
+    doc: """
+    Validate and build the request body for voiding an in-progress
+    envelope (`{status: "voided", voidedReason: reason}`). Returns an `Err`
+    when `reason` is blank so nothing is sent.
+
+    **Example**
+
+    ```hot
+    ::docusign::envelopes/void-body("Superseded by revised agreement")
+    // {status: "voided", voidedReason: "Superseded by revised agreement"}
+    ```
+    """
+}
+fn (reason: Str): Map {
+  trimmed if(is-str(reason), trim(reason), "")
+  cond {
+    is-empty(trimmed) => { err("docusign: void-envelope requires a non-blank voidedReason") }
+    => { {status: "voided", voidedReason: trimmed} }
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Envelopes
+// ---------------------------------------------------------------------------
+
+list-envelopes
+meta {
+    doc: """
+    `GET /envelopes` (`Envelopes:listStatusChanges`) - Return one page of
+    envelopes matching `params`. DocuSign requires at least one filter such
+    as `from_date` (ISO-8601), `envelope_ids`, `folder_ids`, or
+    `transaction_ids`. Common params: `from_date`, `to_date`, `status`
+    (string or `Vec` joined by commas), `from_to_status`, `search_text`,
+    `include` (e.g. `["recipients", "documents"]`), `count`,
+    `start_position`, `order`, `order_by`.
+
+    Returns `{envelopes, resultSetSize, startPosition, endPosition,
+    totalSetSize, nextUri, previousUri}`.
+
+    **Example**
+
+    ```hot
+    page ::docusign::envelopes/list-envelopes({
+      from_date: "2026-01-01T00:00:00Z",
+      status: ["sent", "completed"],
+      count: 25
+    })
+    page.envelopes
+    ```
+    """
+}
+fn
+(params: Map): Map {
+  list-envelopes(params, {})
+},
+(params: Map, opts: Map): Map {
+  ::api/send("GET", "/envelopes", params, null, opts)
+}
+
+list-all-envelopes
+meta {
+    doc: """
+    Collect envelopes across pages from `GET /envelopes`, following
+    DocuSign's `nextUri` or `resultSetSize` / `endPosition` / `totalSetSize`
+    up to `limit` items (`null` for all pages).
+
+    **Example**
+
+    ```hot
+    items ::docusign::envelopes/list-all-envelopes({from_date: "2026-01-01T00:00:00Z"}, 200)
+    length(items)
+    ```
+    """
+}
+fn
+(params: Map): Vec {
+  list-all-envelopes(params, null, {})
+},
+(params: Map, limit: Int?): Vec {
+  list-all-envelopes(params, limit, {})
+},
+(params: Map, limit: Int?, opts: Map): Vec {
+  ::api/collect-envelopes(params, limit, opts)
+}
+
+get-envelope
+meta {
+    doc: """
+    `GET /envelopes/{envelopeId}` (`Envelopes:get`) - Retrieve a single
+    envelope's details and status. Optional query `params`: `include`
+    (e.g. `"workflow"` or `"recipients,documents,custom_fields"`),
+    `advanced_update`. Pass `{}` for `params` when supplying `opts`.
+
+    **Example**
+
+    ```hot
+    env ::docusign::envelopes/get-envelope("a1b2c3d4-...")
+    env.status
+    ```
+    """
+}
+fn
+(envelope-id: Str): Map {
+  get-envelope(envelope-id, {}, {})
+},
+(envelope-id: Str, params: Map): Map {
+  get-envelope(envelope-id, params, {})
+},
+(envelope-id: Str, params: Map, opts: Map): Map {
+  ::api/send("GET", envelope-path(envelope-id), params, null, opts)
+}
+
+create-envelope
+meta {
+    doc: """
+    `POST /envelopes` (`Envelopes:create`) - Create a draft
+    (`status: "created"`) or immediately send (`status: "sent"`) an
+    envelope from inline base64 `documents` + `recipients` or from a
+    `templateId` + `templateRoles`. Unset `null` fields are stripped
+    recursively before serialization.
+
+    **Example**
+
+    ```hot
+    created ::docusign::envelopes/create-envelope({
+      templateId: "tpl-123",
+      emailSubject: "Please sign the NDA",
+      status: "sent",
+      templateRoles: [{roleName: "Signer", name: "Ada Lovelace", email: "ada@example.com"}]
+    })
+    created.envelopeId
+    ```
+    """
+}
+fn
+(definition: Map): Map {
+  create-envelope(definition, {})
+},
+(definition: Map, opts: Map): Map {
+  ::api/send("POST", "/envelopes", {}, definition, opts)
+}
+
+update-envelope
+meta {
+    doc: """
+    `PUT /envelopes/{envelopeId}` (`Envelopes:update`) - Update an
+    envelope's status, subject, blurb, or settings. Use `void-envelope` to
+    void an in-progress envelope.
+
+    **Example**
+
+    ```hot
+    ::docusign::envelopes/update-envelope("a1b2c3d4-...", {
+      emailSubject: "Updated NDA subject"
+    })
+    ```
+    """
+}
+fn
+(envelope-id: Str, updates: Map): Map {
+  update-envelope(envelope-id, updates, {})
+},
+(envelope-id: Str, updates: Map, opts: Map): Map {
+  ::api/send("PUT", envelope-path(envelope-id), {}, updates, opts)
+}
+
+void-envelope
+meta {
+    doc: """
+    `PUT /envelopes/{envelopeId}` - Permanently void an in-progress
+    (`sent` or `delivered`) envelope with a required `voidedReason`. Returns
+    an `Err` without sending a request if `reason` is blank.
+
+    **Example**
+
+    ```hot
+    ::docusign::envelopes/void-envelope("a1b2c3d4-...", "Superseded by v2")
+    ```
+    """
+}
+fn
+(envelope-id: Str, reason: Str): Map {
+  void-envelope(envelope-id, reason, {})
+},
+(envelope-id: Str, reason: Str, opts: Map): Map {
+  body void-body(reason)
+  if(is-err(body), body, ::api/send("PUT", envelope-path(envelope-id), {}, body, opts))
+}
+
+// ---------------------------------------------------------------------------
+// Documents & binary PDF downloads
+// ---------------------------------------------------------------------------
+
+list-documents
+meta {
+    doc: """
+    `GET /envelopes/{envelopeId}/documents` (`EnvelopeDocuments:list`) -
+    List all documents in an envelope (`{envelopeId, envelopeDocuments}`).
+    Optional `params`: `include_document_size`, `include_metadata`,
+    `documents_by_userid`, `recipient_id`, `shared_user_id`.
+
+    **Example**
+
+    ```hot
+    docs ::docusign::envelopes/list-documents("a1b2c3d4-...")
+    map(docs.envelopeDocuments, (d) { d.name })
+    ```
+    """
+}
+fn
+(envelope-id: Str): Map {
+  list-documents(envelope-id, {}, {})
+},
+(envelope-id: Str, params: Map): Map {
+  list-documents(envelope-id, params, {})
+},
+(envelope-id: Str, params: Map, opts: Map): Map {
+  ::api/send("GET", envelope-path(envelope-id, "documents"), params, null, opts)
+}
+
+download-document
+meta {
+    doc: """
+    `GET /envelopes/{envelopeId}/documents/{documentId}`
+    (`EnvelopeDocuments:get`) - Download a document as raw `Bytes` (PDF by
+    default). `document-id` can be a numeric document ID (e.g. `"1"`) or a
+    DocuSign special keyword (`"combined"`, `"certificate"`, `"archive"`,
+    `"portfolio"`). Optional `params`: `certificate`, `watermark`,
+    `show_changes`, `language`.
+
+    **Example**
+
+    ```hot
+    pdf ::docusign::envelopes/download-document("a1b2c3d4-...", "1")
+    length(pdf)
+    ```
+    """
+}
+fn
+(envelope-id: Str, document-id: Str): Bytes {
+  download-document(envelope-id, document-id, {}, {})
+},
+(envelope-id: Str, document-id: Str, params: Map): Bytes {
+  download-document(envelope-id, document-id, params, {})
+},
+(envelope-id: Str, document-id: Str, params: Map, opts: Map): Bytes {
+  ::api/get-bytes(document-path(envelope-id, document-id), params, opts)
+}
+
+download-combined-pdf
+meta {
+    doc: """
+    `GET /envelopes/{envelopeId}/documents/combined` - Download all
+    documents in an envelope combined into a single PDF as raw `Bytes`.
+    Pass `{certificate: true}` in `params` to append the Certificate of
+    Completion to the combined PDF.
+
+    **Example**
+
+    ```hot
+    pdf ::docusign::envelopes/download-combined-pdf("a1b2c3d4-...", {certificate: true})
+    length(pdf)
+    ```
+    """
+}
+fn
+(envelope-id: Str): Bytes {
+  download-combined-pdf(envelope-id, {}, {})
+},
+(envelope-id: Str, params: Map): Bytes {
+  download-combined-pdf(envelope-id, params, {})
+},
+(envelope-id: Str, params: Map, opts: Map): Bytes {
+  download-document(envelope-id, "combined", params, opts)
+}
+
+download-certificate
+meta {
+    doc: """
+    `GET /envelopes/{envelopeId}/documents/certificate` - Download the
+    envelope's Certificate of Completion PDF as raw `Bytes`.
+
+    **Example**
+
+    ```hot
+    cert ::docusign::envelopes/download-certificate("a1b2c3d4-...")
+    length(cert)
+    ```
+    """
+}
+fn
+(envelope-id: Str): Bytes {
+  download-certificate(envelope-id, {})
+},
+(envelope-id: Str, opts: Map): Bytes {
+  download-document(envelope-id, "certificate", {}, opts)
+}
+
+// ---------------------------------------------------------------------------
+// Recipients & audit events
+// ---------------------------------------------------------------------------
+
+list-recipients
+meta {
+    doc: """
+    `GET /envelopes/{envelopeId}/recipients` (`EnvelopeRecipients:list`) -
+    Retrieve recipients (`signers`, `carbonCopies`, `certifiedDeliveries`,
+    `editors`, `inPersonSigners`, etc.) for an envelope. Optional `params`:
+    `include_tabs`, `include_metadata`, `include_extended`,
+    `include_anchor_tab_locations`.
+
+    **Example**
+
+    ```hot
+    rec ::docusign::envelopes/list-recipients("a1b2c3d4-...", {include_tabs: true})
+    rec.signers
+    ```
+    """
+}
+fn
+(envelope-id: Str): Map {
+  list-recipients(envelope-id, {}, {})
+},
+(envelope-id: Str, params: Map): Map {
+  list-recipients(envelope-id, params, {})
+},
+(envelope-id: Str, params: Map, opts: Map): Map {
+  ::api/send("GET", envelope-path(envelope-id, "recipients"), params, null, opts)
+}
+
+list-audit-events
+meta {
+    doc: """
+    `GET /envelopes/{envelopeId}/audit_events` (`Envelopes:listAuditEvents`)
+    - Retrieve the granular envelope audit event log (`{auditEvents}`).
+
+    **Example**
+
+    ```hot
+    audit ::docusign::envelopes/list-audit-events("a1b2c3d4-...")
+    audit.auditEvents
+    ```
+    """
+}
+fn
+(envelope-id: Str): Map {
+  list-audit-events(envelope-id, {})
+},
+(envelope-id: Str, opts: Map): Map {
+  ::api/send("GET", envelope-path(envelope-id, "audit_events"), {}, null, opts)
+}
+
+// ---------------------------------------------------------------------------
+// Templates
+// ---------------------------------------------------------------------------
+
+list-templates
+meta {
+    doc: """
+    `GET /templates` (`Templates:list`) - List templates available in the
+    account (`{envelopeTemplates, resultSetSize, totalSetSize, nextUri}`).
+    Optional `params`: `count`, `start_position`, `search_text`, `folder`,
+    `folder_ids`, `from_date`, `to_date`, `include`, `order`, `order_by`,
+    `shared_by_me`, `user_filter`.
+
+    **Example**
+
+    ```hot
+    tpls ::docusign::envelopes/list-templates({count: 20, search_text: "NDA"})
+    tpls.envelopeTemplates
+    ```
+    """
+}
+fn
+(): Map {
+  list-templates({}, {})
+},
+(params: Map): Map {
+  list-templates(params, {})
+},
+(params: Map, opts: Map): Map {
+  ::api/send("GET", "/templates", params, null, opts)
+}
+
+get-template
+meta {
+    doc: """
+    `GET /templates/{templateId}` (`Templates:get`) - Retrieve a single
+    template's definition. Optional `params`: `include` (e.g. `"documents"`,
+    `"recipients"`, `"custom_fields"`).
+
+    **Example**
+
+    ```hot
+    tpl ::docusign::envelopes/get-template("tpl-123")
+    tpl.name
+    ```
+    """
+}
+fn
+(template-id: Str): Map {
+  get-template(template-id, {}, {})
+},
+(template-id: Str, params: Map): Map {
+  get-template(template-id, params, {})
+},
+(template-id: Str, params: Map, opts: Map): Map {
+  ::api/send("GET", template-path(template-id), params, null, opts)
+}

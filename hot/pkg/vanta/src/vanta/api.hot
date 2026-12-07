@@ -1,0 +1,1448 @@
+::vanta::api ns
+meta {
+    ctx: {
+        "vanta.access.token": {required: false},
+        "vanta.client.id": {required: false},
+        "vanta.client.secret": {required: false},
+        "vanta.scope": {required: false, secret: false},
+        "vanta.base.url": {required: false, secret: false},
+        "vanta.token.url": {required: false, secret: false}
+    },
+    doc: """
+    Transport for the Vanta Manage API (`https://api.vanta.com/v1`): OAuth 2.0
+    client-credentials token exchange over JSON (`POST /oauth/token`) with
+    per-run token caching, direct Bearer token auth, cursor pagination over
+    `results.data` + `results.pageInfo`, JSON body compacting, and typed
+    `HttpError` responses with PII and secret redaction.
+
+    **No retries.** Nothing here retries or waits. Vanta caps `POST /oauth/token`
+    at 25 requests/min (tokens are cached for the run, valid for 1 hour) and
+    Manage API endpoints at 50 requests/min. A 429 comes back as
+    `err(HttpError)` (Vanta does not typically send `Retry-After`, though any
+    `Retry-After` header is parsed when present). Check `is-retryable` and let
+    a handler or schedule `retry` policy back off.
+
+    **Per-call credentials.** Every API-calling function takes an optional
+    trailing `opts` Map, resolved by `resolve`: `opts` first, then the
+    `vanta.*` context variables, then the defaults. A credential in `opts`
+    replaces the context identity entirely so credentials never mix across
+    tenants; a blank or null explicit credential in `opts` is an error, never
+    a fallback to context; a per-call `base-url` or `token-url` requires
+    per-call credentials so context secrets never leak to a custom URL. All
+    credentials are masked with `::hot::ctx/mark-secret`.
+    """
+}
+
+::ctx ::hot::ctx
+::hash ::hot::hash
+::oauth2 ::oauth2
+::re ::hot::regex
+::time ::hot::time
+::uri ::hot::uri
+
+is-ok-response ::hot::http/is-ok-response
+HttpRequest ::hot::http/HttpRequest
+HttpResponse ::hot::http/HttpResponse
+
+BASE_URL
+meta {
+    doc: """Default base URL for the Vanta Manage API v1 (no trailing slash). For Vanta Gov tenants, use `https://api.vanta-gov.com/v1`."""
+}
+"https://api.vanta.com/v1"
+
+TOKEN_URL
+meta {
+    doc: """Default OAuth 2.0 token endpoint for Vanta (`POST` with `Content-Type: application/json`). For Vanta Gov tenants, use `https://api.vanta-gov.com/oauth/token`."""
+}
+"https://api.vanta.com/oauth/token"
+
+DEFAULT_SCOPE
+meta {
+    doc: """Default OAuth 2.0 scope requested by the client-credentials grant (`vanta-api.all:read`). Vanta requires a non-empty `scope`."""
+}
+"vanta-api.all:read"
+
+DEFAULT_PAGE_SIZE
+meta {
+    doc: """Default `pageSize` used by `collect` and `list-all-*` helpers (Vanta's maximum is 100)."""
+}
+100
+
+USER_AGENT "hot-dev-vanta/0.1.0"
+
+// Safety stop for cursor pagination.
+MAX_PAGES 1000
+
+// Default token lifetime (seconds) if a token response omits `expires_in`.
+DEFAULT_TOKEN_TTL 3600
+
+// Refresh cached tokens this many seconds before expiry.
+TOKEN_EXPIRY_SLACK_SECONDS 60
+
+CACHE_KEY "vanta.token.cache"
+
+RETRYABLE_STATUSES [408, 429, 500, 502, 503, 504]
+
+// Opts keys that establish a per-call credential identity.
+IDENTITY_OPTS ["access-token", "token", "client-id", "client-secret"]
+
+// Opts keys that route requests to a custom host.
+URL_OPTS ["base-url", "token-url"]
+
+// Keys whose values are always masked in `HttpError` bodies, compared after
+// lowercasing and removing `-` and `_`.
+SENSITIVE_KEYS [
+  "accesstoken",
+  "refreshtoken",
+  "idtoken",
+  "clientsecret",
+  "secret",
+  "apikey",
+  "authorization",
+  "token",
+  "password",
+  "ssn",
+  "socialsecuritynumber",
+  "tin",
+  "dob",
+  "dateofbirth",
+  "birthdate",
+  "email",
+  "emailaddress",
+  "personalemail",
+  "phone",
+  "phonenumber",
+  "downloadurl",
+  "signedurl"
+]
+
+// ---------------------------------------------------------------------------
+// Redaction
+// ---------------------------------------------------------------------------
+
+redact-text
+meta {
+    doc: """
+    Mask PII and bearer secrets in free text: email addresses become
+    `[redacted-email]`, Bearer tokens become `Bearer [redacted]`, and SSN /
+    long digit-separator runs become `[redacted]`. Exposed for testing.
+
+    **Example**
+
+    ```hot
+    ::vanta::api/redact-text("User jane@acme.com SSN 123-45-6789 Bearer tok_secret_123")
+    // "User [redacted-email] SSN [redacted] Bearer [redacted]"
+    ```
+    """
+}
+fn (text: Str): Str {
+  text
+    |> ::re/replace-all("[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\\.[A-Za-z]{2,}", "[redacted-email]")
+    |> ::re/replace-all("(?i)Bearer\\s+[A-Za-z0-9._~+/=-]+", "Bearer [redacted]")
+    |> ::re/replace-all("[0-9]{3}-[0-9]{2}-[0-9]{4}", "[redacted]")
+    |> ::re/replace-all("[0-9][0-9 ./-]{7,}[0-9]", "[redacted]")
+}
+
+is-sensitive-key
+meta {
+    doc: """
+    True for an attribute name in `SENSITIVE_KEYS` in any casing or
+    separator style (`client_secret`, `emailAddress`, `Authorization`, ...).
+    Exposed for testing.
+
+    **Example**
+
+    ```hot
+    ::vanta::api/is-sensitive-key("client_secret")  // true
+    ::vanta::api/is-sensitive-key("emailAddress")  // true
+    ::vanta::api/is-sensitive-key("displayName")  // false
+    ```
+    """
+}
+fn (key: Any): Bool {
+  normalized lowercase(Str(key)) |> replace("-", "") |> replace("_", "")
+  in(normalized, SENSITIVE_KEYS)
+}
+
+redact
+meta {
+    doc: """
+    Remove secrets and PII from a decoded error body: values under sensitive
+    keys become `"[redacted]"`, and remaining strings are masked by
+    `redact-text`. Applied to every `HttpError`. Exposed for testing.
+
+    **Example**
+
+    ```hot
+    ::vanta::api/redact({emailAddress: "ada@acme.com", client_secret: "s", note: "see ops@acme.com"})
+    // {emailAddress: "[redacted]", client_secret: "[redacted]", note: "see [redacted-email]"}
+    ```
+    """
+}
+fn (value: Any): Any {
+  cond {
+    is-map(value) => {
+      reduce(keys(value), (acc, k) {
+        v get(value, k)
+        assoc(acc, k, if(and(is-sensitive-key(k), is-some(v)), "[redacted]", redact(v)))
+      }, {})
+    }
+
+    is-vec(value) => { map(value, (item) { redact(item) }) }
+    is-str(value) => { redact-text(value) }
+    => { value }
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Errors
+// ---------------------------------------------------------------------------
+
+HttpError
+meta {
+    doc: """
+    A non-2xx Vanta API or OAuth token response.
+
+    - `status`: HTTP status code (400, 401, 403, 404, 422, 429, 5xx)
+    - `headers`: response headers Map
+    - `body`: decoded and PII/secret-redacted response body
+    - `message`: one readable line, e.g. `"vanta: HTTP 403: Insufficient scope"`
+    - `error-code`: machine code when present (e.g. `"invalid_scope"`, `"invalid_client"`)
+    - `retry-after`: parsed `Retry-After` seconds when present, else null
+
+    Sensitive fields (emails, tokens, secrets, SSNs, phone numbers, signed
+    URLs) are redacted from `body` and `message`, so an `HttpError` is safe
+    to log.
+
+    **Example**
+
+    ```hot
+    resp ::hot::http/HttpResponse({status: 404, headers: {}, body: {message: "Control not found"}})
+    e ::vanta::api/HttpError(resp)
+    e.status  // 404
+    e.message  // "vanta: HTTP 404: Control not found"
+    ```
+    """
+}
+type {
+    status: Int,
+    headers: Map,
+    body: Any,
+    message: Str,
+    error-code: Str?,
+    retry-after: Int?
+}
+
+parse-int
+meta {
+    doc: """
+    Parse an `Int` from an `Int` or a decimal-digit `Str`; null for anything
+    else. Never errs on invalid input. Exposed for testing.
+
+    **Example**
+
+    ```hot
+    ::vanta::api/parse-int("30")  // 30
+    ::vanta::api/parse-int("soon")  // null
+    ```
+    """
+}
+fn (value: Any): Int? {
+  cond {
+    is-int(value) => { value }
+    not(is-str(value)) => { null }
+    ::re/is-match(trim(value), "^-?[0-9]{1,15}$") => { Int(trim(value)) }
+    => { null }
+  }
+}
+
+header-ci
+meta {no-doc: true}
+fn (headers: Any, name: Str): Any {
+  cond {
+    not(is-map(headers)) => { null }
+    => {
+      wanted lowercase(name)
+      found find-first(keys(headers), (k) { eq(lowercase(Str(k)), wanted) })
+      if(is-null(found), null, get(headers, found))
+    }
+  }
+}
+
+decode-body
+meta {no-doc: true}
+fn (body: Any): Any {
+  cond {
+    is-bytes(body) => {
+      text Str(body)
+      parsed from-json(text)
+      if(is-err(parsed), text, parsed)
+    }
+
+    is-str(body) => {
+      trimmed trim(body)
+      cond {
+        or(starts-with(trimmed, "{"), starts-with(trimmed, "[")) => {
+          parsed from-json(trimmed)
+          if(is-err(parsed), body, parsed)
+        }
+        => { body }
+      }
+    }
+    => { body }
+  }
+}
+
+error-code
+meta {
+    doc: """
+    Extract a machine error code from a decoded Vanta error body (`error`,
+    `code`, or `errorCode`), or null when absent. Exposed for testing.
+
+    **Example**
+
+    ```hot
+    ::vanta::api/error-code({error: "invalid_scope", error_description: "Missing scope"})  // "invalid_scope"
+    ::vanta::api/error-code({message: "Not found"})  // null
+    ```
+    """
+}
+fn (body: Any): Str? {
+  cond {
+    not(is-map(body)) => { null }
+    => {
+      raw or(get(body, "error"), get(body, "code"), get(body, "errorCode"))
+      if(and(is-str(raw), not(is-blank(raw))), raw, null)
+    }
+  }
+}
+
+error-message
+meta {
+    doc: """
+    Format a Vanta error response as one redacted line:
+    `vanta: HTTP {status}: {detail}`. Handles Vanta REST `{message}` /
+    `{displayMessage}` / `{errors}`, OAuth `{error, error_description}`, and
+    plain text bodies. Exposed for testing.
+
+    **Example**
+
+    ```hot
+    ::vanta::api/error-message(404, {message: "Control not found"})
+    // "vanta: HTTP 404: Control not found"
+
+    ::vanta::api/error-message(400, {error: "invalid_scope", error_description: "scope is required"})
+    // "vanta: HTTP 400: invalid_scope: scope is required"
+    ```
+    """
+}
+fn (status: Int, body: Any): Str {
+  detail cond {
+    is-null(body) => { "no error details" }
+    is-map(body) => {
+      oauth-err get(body, "error")
+      oauth-desc get(body, "error_description")
+      msg or(get(body, "message"), get(body, "displayMessage"))
+      errs get(body, "errors")
+      cond {
+        and(is-str(oauth-err), not(is-blank(oauth-err))) => {
+          if(and(is-str(oauth-desc), not(is-blank(oauth-desc))), `${oauth-err}: ${oauth-desc}`, oauth-err)
+        }
+
+        and(is-str(msg), not(is-blank(msg))) => { msg }
+        and(is-vec(errs), not(is-empty(errs))) => {
+          parts filter(map(errs, (e) {
+            cond {
+              is-map(e) => { or(get(e, "message"), get(e, "displayMessage"), "") }
+              is-str(e) => { e }
+              => { "" }
+            }
+          }), (s) { not(is-blank(s)) })
+          if(is-empty(parts), "no error details", join(parts, "; "))
+        }
+        => { "no error details" }
+      }
+    }
+
+    and(is-str(body), not(is-blank(body))) => {
+      t trim(body)
+      if(gt(length(t), 200), `${slice(t, 0, 200)}...`, t)
+    }
+    => { "no error details" }
+  }
+
+  `vanta: HTTP ${status}: ${redact-text(detail)}`
+}
+
+plain-error
+meta {no-doc: true}
+fn (value: Result): Any {
+  payload if(is-err(value), err-value(value), value)
+  if(or(is-null(payload), is-str(payload)), payload, untype(payload))
+}
+
+retry-after
+meta {
+    doc: """
+    Parse the `Retry-After` delay in seconds from a headers Map, an
+    `HttpResponse`, an `HttpError`, or a `Result.Err` carrying one. Returns
+    null when absent, negative, or non-numeric.
+
+    **Example**
+
+    ```hot
+    ::vanta::api/retry-after({"Retry-After": "12"})  // 12
+    ::vanta::api/retry-after({})  // null
+    ```
+    """
+}
+fn (source: Result): Int? {
+  payload plain-error(source)
+  cond {
+    not(is-map(payload)) => { null }
+    is-int(get(payload, "retry-after")) => {
+      n get(payload, "retry-after")
+      if(gte(n, 0), n, null)
+    }
+
+    is-map(get(payload, "headers")) => {
+      n parse-int(header-ci(get(payload, "headers"), "retry-after"))
+      if(and(is-some(n), gte(n, 0)), n, null)
+    }
+    => {
+      n parse-int(header-ci(payload, "retry-after"))
+      if(and(is-some(n), gte(n, 0)), n, null)
+    }
+  }
+}
+
+HttpResponse -> HttpError
+meta {
+    doc: """Coerce a non-2xx `HttpResponse` into a PII/secret-redacted `HttpError`."""
+}
+fn (response: HttpResponse): HttpError {
+  headers or(response.headers, {})
+  body redact(decode-body(response.body))
+  HttpError({
+    status: response.status,
+    headers: headers,
+    body: body,
+    message: error-message(response.status, body),
+    error-code: error-code(body),
+    retry-after: retry-after(headers)
+  })
+}
+
+error-status
+meta {
+    doc: """
+    The HTTP status of a failed call (an `HttpError` or `Result.Err` carrying
+    one), or null for transport or validation errors.
+
+    **Example**
+
+    ```hot
+    ::vanta::api/error-status(err({status: 429}))  // 429
+    ::vanta::api/error-status(err("connection refused"))  // null
+    ```
+    """
+}
+fn (error: Result): Int? {
+  payload plain-error(error)
+  if(is-map(payload), get(payload, "status"), null)
+}
+
+is-retryable
+meta {
+    doc: """
+    True when a failed call is worth retrying later: HTTP 408, 429, 500, 502,
+    503, or 504.
+
+    **Example**
+
+    ```hot
+    ::vanta::api/is-retryable(err({status: 429}))  // true
+    ::vanta::api/is-retryable(err({status: 403}))  // false
+    ```
+    """
+}
+fn (error: Result): Bool {
+  status error-status(error)
+  and(is-some(status), in(status, RETRYABLE_STATUSES))
+}
+
+// ---------------------------------------------------------------------------
+// Credentials and OAuth 2.0 client-credentials token cache
+// ---------------------------------------------------------------------------
+
+RequestOptions
+meta {
+    doc: """
+    Per-call options, accepted as the optional trailing Map of every
+    API-calling function. A plain Map with the same keys works too.
+
+    - `access-token` (or `token`): pre-minted Vanta Bearer access token
+    - `client-id` + `client-secret`: OAuth 2.0 client credentials
+    - `scope`: OAuth scope (defaults to `vanta.scope`, then `vanta-api.all:read`)
+    - `base-url`: custom API v1 base URL (requires per-call credentials)
+    - `token-url`: custom OAuth token URL (requires per-call credentials)
+
+    **Example**
+
+    ```hot
+    opts ::vanta::api/RequestOptions({access-token: ::hot::ctx/get("tenant.vanta.token")})
+    ::vanta::controls/list-controls({pageSize: 10}, opts)
+    ```
+    """
+}
+type {
+    access-token: Str?,
+    token: Str?,
+    client-id: Str?,
+    client-secret: Str?,
+    scope: Str?,
+    base-url: Str?,
+    token-url: Str?
+}
+
+non-blank
+meta {no-doc: true}
+fn (value: Any): Str? {
+  if(is-str(value), if(is-blank(value), null, trim(value)), null)
+}
+
+strip-trailing-slashes
+meta {no-doc: true}
+fn (url: Str): Str {
+  cond {
+    ends-with(url, "/") => { strip-trailing-slashes(slice(url, 0, sub(length(url), 1))) }
+    => { url }
+  }
+}
+
+normalize-url
+meta {
+    doc: """
+    Trim a URL, default the scheme to `https://` when missing, and drop
+    trailing slashes. Exposed for testing.
+
+    **Example**
+
+    ```hot
+    ::vanta::api/normalize-url("https://api.vanta-gov.com/v1/")
+    // "https://api.vanta-gov.com/v1"
+    ```
+    """
+}
+fn (url: Str): Str {
+  trimmed trim(url)
+  with-scheme cond {
+    or(starts-with(trimmed, "https://"), starts-with(trimmed, "http://")) => { trimmed }
+    => { `https://${trimmed}` }
+  }
+
+  strip-trailing-slashes(with-scheme)
+}
+
+derive-token-url
+meta {
+    doc: """
+    Derive the OAuth token URL for a base URL when no explicit `token-url`
+    is configured: replaces a trailing `/v1` with `/oauth/token`. Exposed for
+    testing.
+
+    **Example**
+
+    ```hot
+    ::vanta::api/derive-token-url("https://api.vanta-gov.com/v1")
+    // "https://api.vanta-gov.com/oauth/token"
+    ```
+    """
+}
+fn (base-url: Str): Str {
+  clean normalize-url(base-url)
+  cond {
+    eq(clean, BASE_URL) => { TOKEN_URL }
+    ends-with(clean, "/v1") => { `${slice(clean, 0, sub(length(clean), 3))}/oauth/token` }
+    => { `${clean}/oauth/token` }
+  }
+}
+
+blank-option
+meta {no-doc: true}
+fn (opts: Map, names: Vec): Str? {
+  find-first(names, (name) { and(in(name, keys(opts)), is-null(non-blank(get(opts, name)))) })
+}
+
+has-identity
+meta {no-doc: true}
+fn (opts: Map): Bool {
+  some(IDENTITY_OPTS, (name) { is-some(non-blank(get(opts, name))) })
+}
+
+mark-credentials
+meta {
+    doc: """
+    Mask any credential values present in `opts` (`access-token`, `token`,
+    `client-id`, `client-secret`) in the run's call records. Returns null.
+
+    **Example**
+
+    ```hot
+    ::vanta::api/mark-credentials({access-token: ::hot::ctx/get("tenant.vanta.token")})
+    ```
+    """
+}
+fn (opts: Map): Any {
+  secrets filter([
+    get(opts, "access-token"),
+    get(opts, "token"),
+    get(opts, "client-id"),
+    get(opts, "client-secret")
+  ], is-some)
+  if(not(is-empty(secrets)), ::ctx/mark-secret(secrets))
+  null
+}
+
+resolve-from
+meta {
+    doc: """
+    Pure credential and endpoint resolver: merges `opts` over `ctx-values`
+    (`vanta.access.token`, `vanta.client.id`, `vanta.client.secret`,
+    `vanta.scope`, `vanta.base.url`, `vanta.token.url`) and defaults.
+
+    - Any credential, `scope`, `base-url`, or `token-url` key present in
+      `opts` with a blank or null value returns an `Err` (never falls back to
+      context).
+    - A per-call `base-url` or `token-url` without per-call credentials
+      returns an `Err` so context secrets never leak to a custom URL.
+    - Per-call credentials replace the context identity completely (no mixing
+      of `opts.client-id` with `vanta.client.secret`).
+
+    Exposed for testing; `resolve` feeds it the context.
+
+    **Example**
+
+    ```hot
+    cfg ::vanta::api/resolve-from({}, {"vanta.access.token": "tok_123"})
+    cfg.flow  // "access-token"
+    cfg.base-url  // "https://api.vanta.com/v1"
+    ```
+    """
+}
+fn (opts: Map, ctx-values: Map): Map {
+  checked-keys [...IDENTITY_OPTS, ...URL_OPTS, "scope"]
+  blank blank-option(opts, checked-keys)
+  url-opt find-first(URL_OPTS, (name) { in(name, keys(opts)) })
+  has-id has-identity(opts)
+
+  cond {
+    is-some(blank) => {
+      err(`vanta: ${blank} is in the call's opts but is blank or null. Pass a non-blank value, or omit ${blank}.`)
+    }
+
+    and(is-some(url-opt), not(has-id)) => {
+      err(`vanta: ${url-opt} is in the call's opts without per-call credentials. Pass access-token or client-id + client-secret with it; context secrets are never sent to a per-call URL.`)
+    }
+
+    has-id => {
+      raw-base or(non-blank(get(opts, "base-url")), BASE_URL)
+      resolved-base normalize-url(raw-base)
+      raw-token-url non-blank(get(opts, "token-url"))
+      resolved-token-url if(is-some(raw-token-url), normalize-url(raw-token-url), derive-token-url(resolved-base))
+      tok or(non-blank(get(opts, "access-token")), non-blank(get(opts, "token")))
+      cid non-blank(get(opts, "client-id"))
+      csec non-blank(get(opts, "client-secret"))
+      scope or(non-blank(get(opts, "scope")), non-blank(get(ctx-values, "vanta.scope")), DEFAULT_SCOPE)
+      cond {
+        is-some(tok) => {
+          {
+            flow: "access-token",
+            access-token: tok,
+            client-id: null,
+            client-secret: null,
+            scope: null,
+            base-url: resolved-base,
+            token-url: resolved-token-url
+          }
+        }
+
+        is-null(cid) => { err("vanta: client-secret was provided in opts without client-id.") }
+        is-null(csec) => { err("vanta: client-id was provided in opts without client-secret.") }
+        => {
+          {
+            flow: "client-credentials",
+            access-token: null,
+            client-id: cid,
+            client-secret: csec,
+            scope: scope,
+            base-url: resolved-base,
+            token-url: resolved-token-url
+          }
+        }
+      }
+    }
+
+    => {
+      raw-base or(non-blank(get(ctx-values, "vanta.base.url")), BASE_URL)
+      resolved-base normalize-url(raw-base)
+      raw-token-url non-blank(get(ctx-values, "vanta.token.url"))
+      resolved-token-url if(is-some(raw-token-url), normalize-url(raw-token-url), derive-token-url(resolved-base))
+      tok non-blank(get(ctx-values, "vanta.access.token"))
+      cid non-blank(get(ctx-values, "vanta.client.id"))
+      csec non-blank(get(ctx-values, "vanta.client.secret"))
+      scope or(non-blank(get(opts, "scope")), non-blank(get(ctx-values, "vanta.scope")), DEFAULT_SCOPE)
+      cond {
+        is-some(tok) => {
+          {
+            flow: "access-token",
+            access-token: tok,
+            client-id: null,
+            client-secret: null,
+            scope: null,
+            base-url: resolved-base,
+            token-url: resolved-token-url
+          }
+        }
+
+        and(is-some(cid), is-some(csec)) => {
+          {
+            flow: "client-credentials",
+            access-token: null,
+            client-id: cid,
+            client-secret: csec,
+            scope: scope,
+            base-url: resolved-base,
+            token-url: resolved-token-url
+          }
+        }
+
+        is-some(cid) => { err("vanta: vanta.client.id is set but vanta.client.secret is missing.") }
+        is-some(csec) => { err("vanta: vanta.client.secret is set but vanta.client.id is missing.") }
+        => {
+          err("vanta: no credentials configured. Set vanta.access.token, or vanta.client.id and vanta.client.secret in Context Variables, or pass them in opts.")
+        }
+      }
+    }
+  }
+}
+
+ctx-values
+meta {no-doc: true}
+fn (): Map {
+  tok ::ctx/get("vanta.access.token")
+  cid ::ctx/get("vanta.client.id")
+  csec ::ctx/get("vanta.client.secret")
+  secrets filter([tok, cid, csec], is-some)
+  if(not(is-empty(secrets)), ::ctx/mark-secret(secrets))
+  {
+    "vanta.access.token": tok,
+    "vanta.client.id": cid,
+    "vanta.client.secret": csec,
+    "vanta.scope": ::ctx/get("vanta.scope"),
+    "vanta.base.url": ::ctx/get("vanta.base.url"),
+    "vanta.token.url": ::ctx/get("vanta.token.url")
+  }
+}
+
+resolve
+meta {
+    ctx: {
+        "vanta.access.token": {required: false},
+        "vanta.client.id": {required: false},
+        "vanta.client.secret": {required: false},
+        "vanta.scope": {required: false, secret: false},
+        "vanta.base.url": {required: false, secret: false},
+        "vanta.token.url": {required: false, secret: false}
+    },
+    doc: """
+    Resolve credentials and endpoints for one Vanta call from `opts` over the
+    `vanta.*` context variables (see `resolve-from`). Marks all credentials
+    with `::hot::ctx/mark-secret` and never writes `opts` into context.
+
+    **Example**
+
+    ```hot
+    creds ::vanta::api/resolve({access-token: ::hot::ctx/get("tenant.vanta.token")})
+    creds.base-url  // "https://api.vanta.com/v1"
+    ```
+    """
+}
+fn
+(): Map {
+  resolve({})
+},
+(options: Any): Map {
+  opts if(is-null(options), {}, untype(options))
+  mark-credentials(opts)
+  resolve-from(opts, ctx-values())
+}
+
+is-configured
+meta {
+    doc: """
+    True when context holds a complete Vanta credential set (`vanta.access.token`
+    or `vanta.client.id` + `vanta.client.secret`). Useful for gating live smoke
+    tests.
+
+    **Example**
+
+    ```hot
+    if(::vanta::api/is-configured(), ::vanta::controls/list-controls({pageSize: 1}), null)
+    ```
+    """
+}
+fn (): Bool {
+  is-ok(resolve-from({}, ctx-values()))
+}
+
+token-fingerprint
+meta {
+    doc: """
+    SHA-256 hash of a client-credentials configuration (`token-url`,
+    `client-id`, `client-secret`, `scope`) so cached tokens are scoped per
+    identity and raw secrets never appear in cache keys. Exposed for testing.
+
+    **Example**
+
+    ```hot
+    creds {token-url: "https://api.vanta.com/oauth/token", client-id: "cid", client-secret: "sec", scope: "vanta-api.all:read"}
+    length(::vanta::api/token-fingerprint(creds))  // 64
+    ```
+    """
+}
+fn (creds: Map): Str {
+  parts [
+    Str(or(get(creds, "token-url"), "")),
+    Str(or(get(creds, "client-id"), "")),
+    Str(or(get(creds, "client-secret"), "")),
+    Str(or(get(creds, "scope"), ""))
+  ]
+  ::hash/sha256(join(parts, "\n"))
+}
+
+cache-key
+meta {
+    doc: """
+    The per-run context key storing the cached access token for a credentials
+    fingerprint. Exposed for testing.
+
+    **Example**
+
+    ```hot
+    ::vanta::api/cache-key("abc")  // "vanta.token.cache.abc"
+    ```
+    """
+}
+fn (fingerprint: Str): Str {
+  `${CACHE_KEY}.${fingerprint}`
+}
+
+token-expiry
+meta {
+    doc: """
+    Compute the epoch-second deadline when a minted token should be refreshed:
+    `now + expires_in - TOKEN_EXPIRY_SLACK_SECONDS` (defaulting `expires_in`
+    to 3600). Exposed for testing.
+
+    **Example**
+
+    ```hot
+    ::vanta::api/token-expiry({expires_in: 3600}, 1000)  // 4540
+    ```
+    """
+}
+fn (tokens: Map, now: Int): Int {
+  lifetime or(parse-int(get(tokens, "expires_in")), DEFAULT_TOKEN_TTL)
+  sub(add(now, lifetime), TOKEN_EXPIRY_SLACK_SECONDS)
+}
+
+cached-token
+meta {
+    doc: """
+    Return the cached access token for `fingerprint` at `now` (epoch seconds),
+    or null when missing, mismatched, or expired. Exposed for testing.
+
+    **Example**
+
+    ```hot
+    entry {fingerprint: "fp1", expires-at: 2000, token: "tok_abc"}
+    ::vanta::api/cached-token(entry, "fp1", 1500)  // "tok_abc"
+    ::vanta::api/cached-token(entry, "fp1", 2000)  // null
+    ```
+    """
+}
+fn (entry: Any, fingerprint: Str, now: Int): Str? {
+  cond {
+    not(is-map(entry)) => { null }
+    ne(get(entry, "fingerprint"), fingerprint) => { null }
+    not(is-str(get(entry, "token"))) => { null }
+    and(is-int(get(entry, "expires-at")), gte(now, get(entry, "expires-at"))) => { null }
+    => { get(entry, "token") }
+  }
+}
+
+build-token-request
+meta {
+    doc: """
+    Build (without sending) Vanta's `POST /oauth/token` client-credentials
+    request. Uses `::oauth2/build-client-credentials-body` for secret masking
+    and sends `Content-Type: application/json` as required by Vanta. Exposed
+    for testing.
+
+    **Example**
+
+    ```hot
+    creds {token-url: "https://api.vanta.com/oauth/token", client-id: "vci_1", client-secret: "vcs_1", scope: "vanta-api.all:read"}
+    req ::vanta::api/build-token-request(creds)
+    req.method  // "POST"
+    get(req.headers, "Content-Type")  // "application/json"
+    ```
+    """
+}
+fn (creds: Map): HttpRequest {
+  grant-body ::oauth2/build-client-credentials-body({
+    client-id: creds.client-id,
+    client-secret: creds.client-secret,
+    scope: creds.scope
+  })
+  HttpRequest({
+    method: "POST",
+    url: creds.token-url,
+    headers: {
+      "Content-Type": "application/json",
+      Accept: "application/json",
+      "User-Agent": USER_AGENT
+    },
+    body: to-json(grant-body)
+  })
+}
+
+parse-token-response
+meta {
+    doc: """
+    Parse a `POST /oauth/token` `HttpResponse` into `{token, expires-at,
+    token-type, scope}` with tokens masked via `::oauth2/mark-tokens`, or an
+    `Err` carrying `HttpError` on non-2xx. Exposed for testing.
+
+    **Example**
+
+    ```hot
+    resp ::hot::http/HttpResponse({status: 200, headers: {}, body: {access_token: "tok_1", expires_in: 3600, token_type: "Bearer"}})
+    minted ::vanta::api/parse-token-response(resp, 1000)
+    minted.expires-at  // 4540
+    ```
+    """
+}
+fn (response: Result, now: Int): Map {
+  cond {
+    is-err(response) => { response }
+    not(is-ok-response(response)) => { err(HttpError(response)) }
+    => {
+      body ::oauth2/mark-tokens(decode-body(response.body))
+      tok if(is-map(body), non-blank(get(body, "access_token")), null)
+      cond {
+        is-null(tok) => { err("vanta: token endpoint returned 2xx without an access_token") }
+        => {
+          {
+            token: ::ctx/mark-secret(tok),
+            expires-at: token-expiry(body, now),
+            token-type: or(get(body, "token_type"), "Bearer"),
+            scope: get(body, "scope")
+          }
+        }
+      }
+    }
+  }
+}
+
+exchange-token
+meta {
+    doc: """
+    Mint a fresh OAuth 2.0 Bearer access token via `POST /oauth/token` using
+    client credentials, bypassing the cache.
+
+    **Example**
+
+    ```hot
+    creds ::vanta::api/resolve({client-id: "vci_1", client-secret: ::hot::ctx/get("vanta.client.secret")})
+    minted ::vanta::api/exchange-token(creds)
+    minted.expires-at
+    ```
+    """
+}
+fn (creds: Map): Map {
+  response ::hot::http/request(build-token-request(creds))
+  parse-token-response(response, ::time/epoch-seconds())
+}
+
+access-token
+meta {
+    doc: """
+    Obtain a Bearer access token for resolved credentials: returns
+    `creds.access-token` directly for access-token auth, or returns the
+    per-run cached client-credentials token (exchanging a new one on cache
+    miss or expiry).
+
+    **Example**
+
+    ```hot
+    creds ::vanta::api/resolve({access-token: "tok_123"})
+    ::vanta::api/access-token(creds)  // "tok_123"
+    ```
+    """
+}
+fn (creds: Map): Str {
+  cond {
+    eq(get(creds, "flow"), "access-token") => { ::ctx/mark-secret(creds.access-token) }
+    => {
+      fp token-fingerprint(creds)
+      key cache-key(fp)
+      hit cached-token(::ctx/get(key), fp, ::time/epoch-seconds())
+      cond {
+        is-some(hit) => { ::ctx/mark-secret(hit) }
+        => {
+          minted exchange-token(creds)
+          cond {
+            is-err(minted) => { minted }
+            => {
+              ::ctx/set-secret(key, {fingerprint: fp, expires-at: minted.expires-at, token: minted.token})
+              minted.token
+            }
+          }
+        }
+      }
+    }
+  }
+}
+
+invalidate
+meta {
+    doc: """
+    Drop the per-run cached OAuth token for the resolved credentials (from
+    context or `opts`) so the next call mints a fresh token. Returns null.
+
+    **Example**
+
+    ```hot
+    ::vanta::api/invalidate()
+    ::vanta::api/invalidate({client-id: "vci_1", client-secret: ::hot::ctx/get("tenant.vanta.secret")})
+    ```
+    """
+}
+fn
+(): Any {
+  invalidate({})
+},
+(opts: Map): Any {
+  creds resolve(opts)
+  cond {
+    is-err(creds) => { null }
+    ne(get(creds, "flow"), "client-credentials") => { null }
+    => {
+      ::ctx/set-secret(cache-key(token-fingerprint(creds)), null)
+      null
+    }
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Bodies, query strings, and path segments
+// ---------------------------------------------------------------------------
+
+compact
+meta {
+    doc: """
+    Recursively drop null values from Maps and Vectors so POST/PATCH payloads
+    never emit JSON `null` for unset optional fields. `false`, `0`, and `""`
+    are preserved. Exposed for testing.
+
+    **Example**
+
+    ```hot
+    ::vanta::api/compact({name: "Acme", notes: null, tags: ["soc2", null], active: false})
+    // {name: "Acme", tags: ["soc2"], active: false}
+    ```
+    """
+}
+fn (value: Any): Any {
+  cond {
+    is-map(value) => {
+      reduce(keys(value), (acc, k) {
+        v get(value, k)
+        if(is-null(v), acc, assoc(acc, k, compact(v)))
+      }, {})
+    }
+
+    is-vec(value) => { map(filter(value, is-some), (item) { compact(item) }) }
+    => { value }
+  }
+}
+
+query-string
+meta {
+    doc: """
+    Build `?a=1&b=2` from `params`, dropping null values and empty vectors.
+    Non-empty `Vec` values are comma-joined (Vanta's `frameworkMatchesAny`
+    and `statusMatchesAny` format). Returns `""` when nothing remains.
+    Exposed for testing.
+
+    **Example**
+
+    ```hot
+    ::vanta::api/query-string({pageSize: 50, frameworkMatchesAny: ["soc2", "iso27001"], pageCursor: null})
+    // "?pageSize=50&frameworkMatchesAny=soc2%2Ciso27001"
+    ```
+    """
+}
+fn (params: Map): Str {
+  kept filter-vals(untype(params), (v) {
+    cond {
+      is-null(v) => { false }
+      is-vec(v) => { not(is-empty(filter(v, is-some))) }
+      => { true }
+    }
+  })
+  pairs map(keys(kept), (k) {
+    v get(kept, k)
+    text if(is-vec(v), join(map(filter(v, is-some), (x) { Str(x) }), ","), Str(v))
+    `${::uri/encode(Str(k))}=${::uri/encode(text)}`
+  })
+  if(is-empty(pairs), "", `?${join(pairs, "&")}`)
+}
+
+seg
+meta {
+    doc: """
+    Percent-encode one URL path segment (a resource ID).
+
+    **Example**
+
+    ```hot
+    ::vanta::api/seg("ctrl/1 2")  // "ctrl%2F1%202"
+    ```
+    """
+}
+fn (id: Any): Str {
+  ::uri/encode(Str(id))
+}
+
+require-id
+meta {no-doc: true}
+fn (label: Str, id: Str): Str {
+  trimmed trim(id)
+  if(is-empty(trimmed), err(`vanta: ${label} must be a non-blank string`), trimmed)
+}
+
+// ---------------------------------------------------------------------------
+// Requests
+// ---------------------------------------------------------------------------
+
+normalize-path
+meta {no-doc: true}
+fn (path: Str): Str {
+  trimmed trim(path)
+  cond {
+    is-empty(trimmed) => { "" }
+    starts-with(trimmed, "/") => { trimmed }
+    => { `/${trimmed}` }
+  }
+}
+
+build-request
+meta {
+    doc: """
+    Build (without sending) an authenticated Vanta `HttpRequest`. A non-empty
+    Map `body` is compacted with `compact` and JSON-encoded; null or empty
+    bodies send no `Content-Type` header. Exposed for testing.
+
+    **Example**
+
+    ```hot
+    req ::vanta::api/build-request("get", "https://api.vanta.com/v1/controls", null, "tok_123")
+    req.method  // "GET"
+    req.headers.Authorization  // "Bearer tok_123"
+    ```
+    """
+}
+fn (method: Str, url: Str, body: Any, token: Str): HttpRequest {
+  ::ctx/mark-secret(token)
+  payload if(is-map(body), compact(untype(body)), null)
+  has-body and(is-map(payload), not(is-empty(payload)))
+  base {
+    Authorization: `Bearer ${token}`,
+    Accept: "application/json",
+    "User-Agent": USER_AGENT
+  }
+
+  HttpRequest({
+    method: uppercase(method),
+    url: url,
+    headers: if(has-body, {...base, "Content-Type": "application/json"}, base),
+    body: if(has-body, to-json(payload), "")
+  })
+}
+
+response-body
+meta {no-doc: true}
+fn (status: Int, body: Any): Any {
+  cond {
+    eq(status, 204) => { null }
+    and(is-str(body), is-blank(body)) => { null }
+    => { decode-body(body) }
+  }
+}
+
+send
+meta {
+    doc: """
+    Send one authenticated Vanta API request: `path` is relative to `/v1`
+    (e.g. `"/controls"`), `query` becomes the query string, and a Map `body`
+    becomes the compacted JSON body (`null` sends none). Returns the decoded
+    body on 2xx (null for 204/empty), or an `Err` carrying `HttpError` on
+    non-2xx, or the transport `Err`. Does not retry.
+
+    **Example**
+
+    ```hot
+    controls ::vanta::api/send("GET", "/controls", {pageSize: 10}, null, {})
+    if(is-err(controls), ::vanta::api/error-status(controls), controls.results.data)
+    ```
+    """
+}
+fn (method: Str, path: Str, query: Map, body: Any, opts: Map): Any {
+  creds resolve(opts)
+  cond {
+    is-err(creds) => { creds }
+    => {
+      tok access-token(creds)
+      cond {
+        is-err(tok) => { tok }
+        => {
+          url `${creds.base-url}${normalize-path(path)}${query-string(query)}`
+          response ::hot::http/request(build-request(method, url, body, tok))
+          cond {
+            is-err(response) => { response }
+            is-ok-response(response) => { response-body(response.status, response.body) }
+            => { err(HttpError(response)) }
+          }
+        }
+      }
+    }
+  }
+}
+
+call
+meta {
+    doc: """
+    Escape hatch for any Vanta Manage API endpoint relative to `/v1`. `params`
+    become the query string for `GET` and `DELETE` and the compacted JSON body
+    for `POST`, `PUT`, and `PATCH`.
+
+    **Example**
+
+    ```hot
+    ::vanta::api/call("GET", "/integrations", {pageSize: 25})
+    ::vanta::api/call("POST", "/controls/ctrl_123/set-owner", {ownerId: "user_456"})
+    ```
+    """
+}
+fn
+(method: Str, path: Str): Any {
+  call(method, path, {}, {})
+},
+(method: Str, path: Str, params: Map): Any {
+  call(method, path, params, {})
+},
+(method: Str, path: Str, params: Map, opts: Map): Any {
+  m uppercase(method)
+  in-query or(eq(m, "GET"), eq(m, "DELETE"))
+  send(m, path, if(in-query, params, {}), if(in-query, null, params), opts)
+}
+
+list-page
+meta {
+    doc: """
+    GET one paginated page from a Vanta list endpoint. Returns the raw Vanta
+    envelope `{results: {data: [...], pageInfo: {startCursor, endCursor,
+    hasNextPage, hasPreviousPage}}}`.
+
+    **Example**
+
+    ```hot
+    page ::vanta::api/list-page("/controls", {pageSize: 25})
+    ::vanta::api/page-data(page)
+    ```
+    """
+}
+fn
+(path: Str, params: Map): Any {
+  list-page(path, params, {})
+},
+(path: Str, params: Map, opts: Map): Any {
+  send("GET", path, params, null, opts)
+}
+
+// ---------------------------------------------------------------------------
+// Cursor pagination (results.data + results.pageInfo)
+// ---------------------------------------------------------------------------
+
+page-data
+meta {
+    doc: """
+    Extract the `results.data` vector from a Vanta list response, or `[]`
+    when absent. Exposed for testing.
+
+    **Example**
+
+    ```hot
+    ::vanta::api/page-data({results: {data: [{id: "c1"}], pageInfo: {hasNextPage: false}}})
+    // [{id: "c1"}]
+    ```
+    """
+}
+fn (response: Any): Vec {
+  results if(is-map(response), get(response, "results"), null)
+  data if(is-map(results), get(results, "data"), null)
+  if(is-vec(data), data, [])
+}
+
+page-info
+meta {
+    doc: """
+    Extract the `results.pageInfo` map from a Vanta list response, or `{}`
+    when absent. Exposed for testing.
+
+    **Example**
+
+    ```hot
+    ::vanta::api/page-info({results: {data: [], pageInfo: {hasNextPage: true, endCursor: "c_1"}}})
+    // {hasNextPage: true, endCursor: "c_1"}
+    ```
+    """
+}
+fn (response: Any): Map {
+  results if(is-map(response), get(response, "results"), null)
+  info if(is-map(results), get(results, "pageInfo"), null)
+  if(is-map(info), info, {})
+}
+
+next-cursor
+meta {
+    doc: """
+    The `results.pageInfo.endCursor` for the next page when
+    `results.pageInfo.hasNextPage` is true and `endCursor` is non-blank, else
+    null. Exposed for testing.
+
+    **Example**
+
+    ```hot
+    ::vanta::api/next-cursor({results: {data: [], pageInfo: {hasNextPage: true, endCursor: "cur_2"}}})  // "cur_2"
+    ::vanta::api/next-cursor({results: {data: [], pageInfo: {hasNextPage: false, endCursor: "cur_2"}}})  // null
+    ```
+    """
+}
+fn (response: Any): Str? {
+  info page-info(response)
+  has-next get(info, "hasNextPage")
+  cursor non-blank(get(info, "endCursor"))
+  if(and(eq(has-next, true), is-some(cursor)), cursor, null)
+}
+
+walk-cursor
+meta {no-doc: true}
+fn (fetch: Fn, cursor: Str?, limit: Int?, page-count: Int, acc: Vec): Vec {
+  page fetch(cursor)
+  cond {
+    is-err(page) => { page }
+    => {
+      items page-data(page)
+      combined concat(acc, items)
+      next next-cursor(page)
+      cond {
+        and(is-some(limit), gte(length(combined), limit)) => { slice(combined, 0, limit) }
+        is-null(next) => { combined }
+        eq(next, cursor) => { combined }
+        gte(page-count, MAX_PAGES) => { combined }
+        => { walk-cursor(fetch, next, limit, add(page-count, 1), combined) }
+      }
+    }
+  }
+}
+
+collect-cursor
+meta {
+    doc: """
+    Follow Vanta cursor pagination across pages until `hasNextPage` is false,
+    `limit` items are collected (pass `null` for all), the cursor stops
+    advancing, or `MAX_PAGES` is reached. `fetch` takes the cursor (`Str?`,
+    `null` on the first call) and returns a Vanta list envelope; the first
+    `Err` is returned immediately. Respects Vanta's rule that an empty page
+    with `hasNextPage: true` continues to the next cursor. Exposed for
+    testing; `collect` uses it.
+
+    **Example**
+
+    ```hot
+    fetch (cursor) {
+      if(is-null(cursor),
+        {results: {data: [{id: "1"}], pageInfo: {hasNextPage: true, endCursor: "c1"}}},
+        {results: {data: [{id: "2"}], pageInfo: {hasNextPage: false, endCursor: "c2"}}})
+    }
+    map(::vanta::api/collect-cursor(fetch, 10), (x) { x.id })  // ["1", "2"]
+    ```
+    """
+}
+fn
+(fetch: Fn): Vec {
+  collect-cursor(fetch, null)
+},
+(fetch: Fn, limit: Int?): Vec {
+  cond {
+    and(is-some(limit), lte(limit, 0)) => { [] }
+    => { walk-cursor(fetch, null, limit, 1, []) }
+  }
+}
+
+collect
+meta {
+    doc: """
+    Collect items across all cursor pages of a Vanta list endpoint up to
+    `limit` (or `null` for all pages up to `MAX_PAGES`). `params` takes any
+    endpoint filters plus optional `pageSize` (default 100) and starting
+    `pageCursor`.
+
+    **Example**
+
+    ```hot
+    all-controls ::vanta::api/collect("/controls", {frameworkMatchesAny: "soc2"}, 200)
+    length(all-controls)
+    ```
+    """
+}
+fn
+(path: Str, params: Map): Vec {
+  collect(path, params, null, {})
+},
+(path: Str, params: Map, limit: Int?): Vec {
+  collect(path, params, limit, {})
+},
+(path: Str, params: Map, limit: Int?, opts: Map): Vec {
+  cond {
+    and(is-some(limit), lte(limit, 0)) => { [] }
+    => {
+      clean untype(params)
+      start-cursor non-blank(get(clean, "pageCursor"))
+      explicit-size parse-int(get(clean, "pageSize"))
+      page-size cond {
+        is-some(explicit-size) => { max(1, min(explicit-size, DEFAULT_PAGE_SIZE)) }
+        is-some(limit) => { max(1, min(limit, DEFAULT_PAGE_SIZE)) }
+        => { DEFAULT_PAGE_SIZE }
+      }
+
+      walk-cursor((cursor) {
+        list-page(path, {...clean, pageSize: page-size, pageCursor: cursor}, opts)
+      }, start-cursor, limit, 1, [])
+    }
+  }
+}

@@ -1,0 +1,259 @@
+::confluence::spaces ns
+meta {
+    doc: """
+    Confluence Cloud REST API v2 space operations: list spaces, look up a
+    space by ID or key, and list pages within a space with cursor
+    pagination.
+
+    All API functions accept an optional trailing `opts` Map for per-call
+    credentials (`token`, `refresh-token`, `client-id`, `client-secret`,
+    `cloud-id`, `email`, `api-token`, `site`, `base-url`, `headers`).
+    """
+}
+
+::api ::atlassian::api
+::auth ::atlassian::auth
+::conf ::confluence
+
+DEFAULT_LIMIT
+meta {no-doc: true}
+100
+
+MAX_LIMIT
+meta {no-doc: true}
+250
+
+require-id
+meta {no-doc: true}
+fn (label: Str, value: Str | Int): Str {
+  s trim(Str(value))
+  if(is-empty(s), err(`confluence: ${label} must not be blank`), s)
+}
+
+space-path
+meta {
+    doc: """
+    Canonical Confluence Cloud v2 path for a single space:
+    `/wiki/api/v2/spaces/{id}` (pure).
+
+    **Example**
+
+    ```hot
+    ::confluence::spaces/space-path("9867790169")  // "/wiki/api/v2/spaces/9867790169"
+    ```
+    """
+}
+fn (space-id: Str | Int): Str {
+  ::conf/v2-path(`/spaces/${::api/seg(space-id)}`)
+}
+
+space-pages-path
+meta {
+    doc: """
+    Canonical Confluence Cloud v2 path for pages in a space:
+    `/wiki/api/v2/spaces/{id}/pages` (pure).
+
+    **Example**
+
+    ```hot
+    ::confluence::spaces/space-pages-path("9867790169")  // "/wiki/api/v2/spaces/9867790169/pages"
+    ```
+    """
+}
+fn (space-id: Str | Int): Str {
+  ::conf/v2-path(`/spaces/${::api/seg(space-id)}/pages`)
+}
+
+list-spaces
+meta {
+    doc: """
+    `GET /wiki/api/v2/spaces` - Retrieve one page of Confluence spaces.
+
+    Common `params`:
+    - `ids` - `Vec` of space IDs
+    - `keys` - `Vec` of space keys (e.g. `["ENG", "OPS"]`)
+    - `type` - `"global"` or `"personal"`
+    - `status` - `"current"` or `"archived"`
+    - `labels` - `Vec` of space label names
+    - `sort` - `"id"`, `"-id"`, `"key"`, `"-key"`, `"name"`, `"-name"`
+    - `description-format` - `"plain"` or `"view"`
+    - `include-icon` - `Bool`
+    - `cursor` - opaque pagination cursor from `_links.next`
+    - `limit` - page size (1..250)
+
+    **Example**
+
+    ```hot
+    page ::confluence::spaces/list-spaces({type: "global", status: "current", limit: 25})
+    map(page.results, %.key)
+    ```
+    """
+}
+fn
+(): Map {
+  list-spaces({}, {})
+},
+(params: Map): Map {
+  list-spaces(params, {})
+},
+(params: Map, opts: Map): Map {
+  ::conf/get-json(::conf/v2-path("/spaces"), params, opts)
+}
+
+list-all-spaces
+meta {
+    doc: """
+    Cursor-paginate `GET /wiki/api/v2/spaces`, collecting all matching spaces
+    (or up to `max-results` when non-null). Stops immediately and propagates
+    `Err` if any page fails.
+
+    **Example**
+
+    ```hot
+    spaces ::confluence::spaces/list-all-spaces({type: "global"}, 100)
+    map(spaces, %.name)
+    ```
+    """
+}
+fn
+(): Vec {
+  list-all-spaces({}, null, {})
+},
+(params: Map): Vec {
+  list-all-spaces(params, null, {})
+},
+(params: Map, max-results: Int?): Vec {
+  list-all-spaces(params, max-results, {})
+},
+(params: Map, max-results: Int?, opts: Map): Vec {
+  ::conf/paginate-cursor(::conf/v2-path("/spaces"), params, max-results, DEFAULT_LIMIT, MAX_LIMIT, opts)
+}
+
+get-space
+meta {
+    doc: """
+    `GET /wiki/api/v2/spaces/{id}` - Retrieve a single Confluence space by
+    numeric ID.
+
+    Optional `params`: `description-format` (`"plain"` or `"view"`),
+    `include-icon`, `include-labels`, `include-operations`,
+    `include-properties`, `include-permissions`, `include-role-assignments`.
+
+    **Example**
+
+    ```hot
+    space ::confluence::spaces/get-space("9867790169", {"description-format": "plain"})
+    space.name
+    ```
+    """
+}
+fn
+(space-id: Str | Int): Map {
+  get-space(space-id, {}, {})
+},
+(space-id: Str | Int, params: Map): Map {
+  get-space(space-id, params, {})
+},
+(space-id: Str | Int, params: Map, opts: Map): Map {
+  id require-id("space-id", space-id)
+  if(is-err(id), id, ::conf/get-json(space-path(id), params, opts))
+}
+
+find-space-by-key
+meta {
+    doc: """
+    Look up a single Confluence space by its key (e.g. `"ENG"`) via
+    `GET /wiki/api/v2/spaces?keys={key}&limit=1`. Returns the space Map, or
+    `null` if no accessible space matches that key.
+
+    **Example**
+
+    ```hot
+    eng ::confluence::spaces/find-space-by-key("ENG")
+    if(is-some(eng), eng.id, null)
+    ```
+    """
+}
+fn
+(space-key: Str): Map? {
+  find-space-by-key(space-key, {})
+},
+(space-key: Str, opts: Map): Map? {
+  cond {
+    ::auth/is-blank-value(space-key) => { err("confluence: space-key must not be blank") }
+    => {
+      res list-spaces({keys: [trim(space-key)], limit: 1}, opts)
+      cond {
+        is-err(res) => { res }
+        => {
+          items or(get(res, "results"), [])
+          if(is-empty(items), null, first(items))
+        }
+      }
+    }
+  }
+}
+
+list-space-pages
+meta {
+    doc: """
+    `GET /wiki/api/v2/spaces/{id}/pages` - Retrieve one page of pages in a
+    space.
+
+    Common `params`:
+    - `depth` - `"all"` or `"root"`
+    - `sort` - `"id"`, `"-id"`, `"created-date"`, `"-created-date"`, `"modified-date"`, `"-modified-date"`, `"title"`, `"-title"`
+    - `status` - `Vec` of `"current"`, `"archived"`, `"deleted"`, `"trashed"`
+    - `title` - exact page title filter
+    - `body-format` - `"storage"` or `"atlas_doc_format"`
+    - `cursor` - opaque pagination cursor
+    - `limit` - page size (1..250)
+
+    **Example**
+
+    ```hot
+    page ::confluence::spaces/list-space-pages("9867790169", {"body-format": "atlas_doc_format", limit: 25})
+    map(page.results, %.title)
+    ```
+    """
+}
+fn
+(space-id: Str | Int): Map {
+  list-space-pages(space-id, {}, {})
+},
+(space-id: Str | Int, params: Map): Map {
+  list-space-pages(space-id, params, {})
+},
+(space-id: Str | Int, params: Map, opts: Map): Map {
+  id require-id("space-id", space-id)
+  if(is-err(id), id, ::conf/get-json(space-pages-path(id), params, opts))
+}
+
+list-all-space-pages
+meta {
+    doc: """
+    Cursor-paginate `GET /wiki/api/v2/spaces/{id}/pages`, collecting all
+    matching pages in the space (or up to `max-results` when non-null).
+
+    **Example**
+
+    ```hot
+    pages ::confluence::spaces/list-all-space-pages("9867790169", {status: ["current"]}, 100)
+    map(pages, %.title)
+    ```
+    """
+}
+fn
+(space-id: Str | Int): Vec {
+  list-all-space-pages(space-id, {}, null, {})
+},
+(space-id: Str | Int, params: Map): Vec {
+  list-all-space-pages(space-id, params, null, {})
+},
+(space-id: Str | Int, params: Map, max-results: Int?): Vec {
+  list-all-space-pages(space-id, params, max-results, {})
+},
+(space-id: Str | Int, params: Map, max-results: Int?, opts: Map): Vec {
+  id require-id("space-id", space-id)
+  if(is-err(id), id, ::conf/paginate-cursor(space-pages-path(id), params, max-results, DEFAULT_LIMIT, MAX_LIMIT, opts))
+}

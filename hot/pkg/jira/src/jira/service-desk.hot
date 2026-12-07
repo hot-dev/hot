@@ -1,0 +1,938 @@
+::jira::service-desk ns
+meta {
+    doc: """
+    Jira Service Management (JSM) Cloud REST API (`/rest/servicedeskapi/...`)
+    for service desks, request types, customer requests, change-request
+    approvals, and public/internal request comments.
+
+    **Pagination.** JSM endpoints use `{start, limit, size, isLastPage,
+    values}` pagination (different from Jira Platform v3's `startAt` /
+    `maxResults` / `isLast`). Use `collect-pages` (pure over fake fetchers),
+    `list-all-requests`, or `list-all-approvals` to collect across pages.
+
+    **Change-request approvals.** Inspect pending approvals with
+    `list-approvals` / `get-approval` + `parse-approval`, and record an
+    approval decision with `answer-approval(issue-key, approval-id, "approve")`
+    or `"decline"`.
+
+    **Credentials.** Every API-calling function uses `hot.dev/atlassian-core`
+    context credentials by default and accepts an optional trailing `opts`
+    Map for per-call credentials or extra headers (such as
+    `headers: {"X-ExperimentalApi": "opt-in"}` if targeting an experimental
+    JSM endpoint).
+    """
+}
+
+::api ::atlassian::api
+::auth ::atlassian::auth
+
+PRODUCT
+meta {no-doc: true}
+"jira"
+
+SD_PREFIX
+meta {no-doc: true}
+"/rest/servicedeskapi"
+
+LIST_ALL_LOCAL_KEYS
+meta {no-doc: true}
+["limit", "start", "page-size"]
+
+APPROVAL_DECISIONS
+meta {
+    doc: """
+    Valid decisions accepted by `POST /rest/servicedeskapi/request/{issueIdOrKey}/approval/{approvalId}`:
+    `"approve"` and `"decline"`.
+
+    **Example**
+
+    ```hot
+    in("approve", ::jira::service-desk/APPROVAL_DECISIONS)  // true
+    ```
+    """
+}
+["approve", "decline"]
+
+// ---------------------------------------------------------------------------
+// Internal helpers
+// ---------------------------------------------------------------------------
+
+require-non-blank
+meta {no-doc: true}
+fn (value: Any, label: Str): Str {
+  cond {
+    ::auth/is-blank-value(value) => { err(`jira: ${label} is required; nothing was sent`) }
+    => { trim(Str(value)) }
+  }
+}
+
+non-blank
+meta {no-doc: true}
+fn (value: Any): Str? {
+  if(::auth/is-blank-value(value), null, trim(Str(value)))
+}
+
+send-spec
+meta {no-doc: true}
+fn (spec: Result, opts: Map): Any {
+  cond {
+    is-err(spec) => { spec }
+    => { ::api/request(PRODUCT, spec.method, spec.path, spec.query, spec.body, opts) }
+  }
+}
+
+// ---------------------------------------------------------------------------
+// JSM Pagination (start / limit / size / isLastPage / values)
+// ---------------------------------------------------------------------------
+
+collect-pages-loop
+meta {no-doc: true}
+fn (fetch: Fn, limit: Int?, start: Int, acc: Vec, pages: Int): Vec {
+  page fetch(start)
+  cond {
+    is-err(page) => { page }
+    => {
+      items if(is-map(page), or(get(page, "values"), []), [])
+      all concat(acc, items)
+      page-start or(::auth/parse-int(if(is-map(page), get(page, "start"), null)), start)
+      page-limit if(is-map(page), ::auth/parse-int(get(page, "limit")), null)
+      is-last if(is-map(page), get(page, "isLastPage"), null)
+      next-start add(page-start, length(items))
+      cond {
+        and(is-some(limit), gte(length(all), or(limit, 0))) => { slice(all, 0, max(or(limit, 0), 0)) }
+        is-empty(items) => { all }
+        eq(is-last, true) => { all }
+        and(is-null(is-last), is-some(page-limit), lt(length(items), or(page-limit, 0))) => { all }
+        gte(pages, ::api/MAX_PAGES) => { all }
+        => { collect-pages-loop(fetch, limit, next-start, all, add(pages, 1)) }
+      }
+    }
+  }
+}
+
+collect-pages
+meta {
+    doc: """
+    Collect items across JSM `start` / `limit` / `isLastPage` / `values`
+    pages returned by `fetch: (start: Int) -> Map` (pure over fake
+    fetchers). Stops at `limit` items when provided (`null` collects all
+    pages) and immediately propagates the first failing page's `Err`.
+
+    **Example**
+
+    ```hot
+    pages {
+      "0": {start: 0, limit: 2, size: 2, isLastPage: false, values: [{issueKey: "SD-1"}, {issueKey: "SD-2"}]},
+      "2": {start: 2, limit: 2, size: 1, isLastPage: true, values: [{issueKey: "SD-3"}]}
+    }
+    ::jira::service-desk/collect-pages((s) { get(pages, Str(s)) }, 2)
+    // [{issueKey: "SD-1"}, {issueKey: "SD-2"}]
+    ```
+    """
+}
+fn
+(fetch: Fn): Vec {
+  collect-pages(fetch, null)
+},
+(fetch: Fn, limit: Int?): Vec {
+  cond {
+    and(is-some(limit), lte(or(limit, 0), 0)) => { [] }
+    => { collect-pages-loop(fetch, limit, 0, [], 1) }
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Service desks & request types
+// ---------------------------------------------------------------------------
+
+list-service-desks-request
+meta {
+    doc: """
+    Pure request builder for `GET /rest/servicedeskapi/servicedesk`.
+    Supports `start` and `limit` pagination parameters.
+
+    **Example**
+
+    ```hot
+    spec ::jira::service-desk/list-service-desks-request({start: 0, limit: 25})
+    spec.path  // "/rest/servicedeskapi/servicedesk"
+    ```
+    """
+}
+fn
+(): Map {
+  list-service-desks-request({})
+},
+(params: Map): Map {
+  {
+    method: "GET",
+    path: `${SD_PREFIX}/servicedesk`,
+    query: ::api/compact(::api/api-params(untype(params))),
+    body: null
+  }
+}
+
+list-service-desks
+meta {
+    doc: """
+    `GET /rest/servicedeskapi/servicedesk` - List service desks visible to
+    the authenticated user (`{size, start, limit, isLastPage, values}`).
+
+    **Example**
+
+    ```hot
+    desks ::jira::service-desk/list-service-desks({limit: 50})
+    map(desks.values, (d) { {id: d.id, projectKey: d.projectKey} })
+    ```
+    """
+}
+fn
+(): Map {
+  list-service-desks({}, {})
+},
+(opts: Map): Map {
+  list-service-desks(::api/api-params(opts), ::api/credential-opts(opts))
+},
+(params: Map, opts: Map): Map {
+  send-spec(list-service-desks-request(params), opts)
+}
+
+list-request-types-request
+meta {
+    doc: """
+    Pure request builder for
+    `GET /rest/servicedeskapi/servicedesk/{serviceDeskId}/requesttype`.
+    Supports `groupId`, `expand`, `searchQuery`, `start`, and `limit`.
+
+    **Example**
+
+    ```hot
+    spec ::jira::service-desk/list-request-types-request("1", {searchQuery: "Change"})
+    spec.path  // "/rest/servicedeskapi/servicedesk/1/requesttype"
+    ```
+    """
+}
+fn
+(service-desk-id: Str | Int): Map {
+  list-request-types-request(service-desk-id, {})
+},
+(service-desk-id: Str | Int, params: Map): Map {
+  sd-id require-non-blank(service-desk-id, "service-desk-id")
+  cond {
+    is-err(sd-id) => { sd-id }
+    => {
+      {
+        method: "GET",
+        path: `${SD_PREFIX}/servicedesk/${::api/seg(sd-id)}/requesttype`,
+        query: ::api/compact(::api/api-params(untype(params))),
+        body: null
+      }
+    }
+  }
+}
+
+list-request-types
+meta {
+    doc: """
+    `GET /rest/servicedeskapi/servicedesk/{serviceDeskId}/requesttype` -
+    List request types configured on a service desk (`{size, start, limit,
+    isLastPage, values}`).
+
+    **Example**
+
+    ```hot
+    types ::jira::service-desk/list-request-types("1", {limit: 50})
+    map(types.values, (rt) { {id: rt.id, name: rt.name} })
+    ```
+    """
+}
+fn
+(service-desk-id: Str | Int): Map {
+  list-request-types(service-desk-id, {}, {})
+},
+(service-desk-id: Str | Int, opts: Map): Map {
+  list-request-types(service-desk-id, ::api/api-params(opts), ::api/credential-opts(opts))
+},
+(service-desk-id: Str | Int, params: Map, opts: Map): Map {
+  send-spec(list-request-types-request(service-desk-id, params), opts)
+}
+
+// ---------------------------------------------------------------------------
+// Customer requests (/rest/servicedeskapi/request)
+// ---------------------------------------------------------------------------
+
+list-requests-request
+meta {
+    doc: """
+    Pure request builder for `GET /rest/servicedeskapi/request`. Supports
+    `searchTerm`, `requestOwnership`, `requestStatus`, `approvalStatus`,
+    `organizationId`, `serviceDeskId`, `requestTypeId`, `expand`, `start`,
+    and `limit`.
+
+    **Example**
+
+    ```hot
+    spec ::jira::service-desk/list-requests-request({
+      serviceDeskId: "1",
+      approvalStatus: "MY_PENDING_APPROVAL",
+      limit: 25
+    })
+    spec.path  // "/rest/servicedeskapi/request"
+    ```
+    """
+}
+fn
+(): Map {
+  list-requests-request({})
+},
+(params: Map): Map {
+  {
+    method: "GET",
+    path: `${SD_PREFIX}/request`,
+    query: ::api/compact(::api/api-params(untype(params))),
+    body: null
+  }
+}
+
+list-requests
+meta {
+    doc: """
+    `GET /rest/servicedeskapi/request` - List one page of JSM customer
+    requests (`{size, start, limit, isLastPage, values}`). Filter by
+    `serviceDeskId`, `requestTypeId`, `requestStatus`, `approvalStatus`,
+    `requestOwnership`, `searchTerm`, or `organizationId`.
+
+    **Example**
+
+    ```hot
+    pending ::jira::service-desk/list-requests({approvalStatus: "MY_PENDING_APPROVAL", limit: 25})
+    map(pending.values, %.issueKey)
+    ```
+    """
+}
+fn
+(): Map {
+  list-requests({}, {})
+},
+(opts: Map): Map {
+  list-requests(::api/api-params(opts), ::api/credential-opts(opts))
+},
+(params: Map, opts: Map): Map {
+  send-spec(list-requests-request(params), opts)
+}
+
+list-all-requests
+meta {
+    doc: """
+    Collect JSM customer requests across all pages of
+    `GET /rest/servicedeskapi/request`, stopping at `limit` items when
+    provided (`null` collects every page). Pass filter parameters in
+    `params` (and optional `page-size`, default `50`).
+
+    **Example**
+
+    ```hot
+    requests ::jira::service-desk/list-all-requests({serviceDeskId: "1", requestStatus: "OPEN_REQUESTS"}, 100)
+    ```
+    """
+}
+fn
+(): Vec {
+  list-all-requests({}, null, {})
+},
+(opts: Map): Vec {
+  list-all-requests(::api/api-params(opts), get(opts, "limit"), ::api/credential-opts(opts))
+},
+(params: Map, limit: Int?): Vec {
+  list-all-requests(::api/api-params(params), limit, ::api/credential-opts(params))
+},
+(params: Map, limit: Int?, opts: Map): Vec {
+  clean ::api/api-params(untype(params))
+  page-size or(get(clean, "page-size"), or(get(opts, "page-size"), 50))
+  base-params filter-keys(clean, (k) { not(in(k, LIST_ALL_LOCAL_KEYS)) })
+  creds ::api/credential-opts(opts)
+  collect-pages((start) {
+    list-requests({...base-params, start: start, limit: page-size}, creds)
+  }, limit)
+}
+
+get-request-request
+meta {
+    doc: """
+    Pure request builder for `GET /rest/servicedeskapi/request/{issueIdOrKey}`.
+    Supports `expand` (e.g. `["participant", "status", "sla", "requestType",
+    "serviceDesk", "attachment", "action", "comment"]`).
+
+    **Example**
+
+    ```hot
+    spec ::jira::service-desk/get-request-request("CHG-42", {expand: ["status", "sla"]})
+    spec.path  // "/rest/servicedeskapi/request/CHG-42"
+    ```
+    """
+}
+fn
+(issue-id-or-key: Str): Map {
+  get-request-request(issue-id-or-key, {})
+},
+(issue-id-or-key: Str, params: Map): Map {
+  key require-non-blank(issue-id-or-key, "issue-id-or-key")
+  cond {
+    is-err(key) => { key }
+    => {
+      {
+        method: "GET",
+        path: `${SD_PREFIX}/request/${::api/seg(key)}`,
+        query: ::api/compact(::api/api-params(untype(params))),
+        body: null
+      }
+    }
+  }
+}
+
+get-request
+meta {
+    doc: """
+    `GET /rest/servicedeskapi/request/{issueIdOrKey}` - Fetch a JSM customer
+    request by issue ID or key (e.g. `"CHG-42"`).
+
+    **Example**
+
+    ```hot
+    req ::jira::service-desk/get-request("CHG-42", {expand: ["status", "requestType"]})
+    req.currentStatus.status
+    ```
+    """
+}
+fn
+(issue-id-or-key: Str): Map {
+  get-request(issue-id-or-key, {}, {})
+},
+(issue-id-or-key: Str, opts: Map): Map {
+  get-request(issue-id-or-key, ::api/api-params(opts), ::api/credential-opts(opts))
+},
+(issue-id-or-key: Str, params: Map, opts: Map): Map {
+  send-spec(get-request-request(issue-id-or-key, params), opts)
+}
+
+create-request-request
+meta {
+    doc: """
+    Pure request builder for `POST /rest/servicedeskapi/request`. Requires
+    `serviceDeskId`, `requestTypeId`, and `requestFieldValues` (a Map of
+    field IDs to values). Normalizes `serviceDeskId` and `requestTypeId` to
+    trimmed strings, preserves optional fields such as `raiseOnBehalfOf`,
+    `requestParticipants`, `channel`, and `isAdfRequest`, and compacts
+    `null` values.
+
+    **Example**
+
+    ```hot
+    spec ::jira::service-desk/create-request-request({
+      serviceDeskId: "1",
+      requestTypeId: "10",
+      requestFieldValues: {summary: "Deploy payments v2.4", description: "Standard change"},
+      raiseOnBehalfOf: null
+    })
+    spec.path  // "/rest/servicedeskapi/request"
+    ```
+    """
+}
+fn (payload: Map): Map {
+  raw ::api/compact(untype(payload))
+  sd-id require-non-blank(get(raw, "serviceDeskId"), "serviceDeskId")
+  rt-id require-non-blank(get(raw, "requestTypeId"), "requestTypeId")
+  rfv get(raw, "requestFieldValues")
+  cond {
+    is-err(sd-id) => { sd-id }
+    is-err(rt-id) => { rt-id }
+    not(is-map(rfv)) => { err("jira: create-request requires requestFieldValues as a Map; nothing was sent") }
+    => {
+      body {
+        ...raw,
+        serviceDeskId: sd-id,
+        requestTypeId: rt-id,
+        requestFieldValues: rfv
+      }
+      {method: "POST", path: `${SD_PREFIX}/request`, query: {}, body: body}
+    }
+  }
+}
+
+create-request
+meta {
+    doc: """
+    `POST /rest/servicedeskapi/request` - Create a JSM customer or change
+    request in a service desk. Returns the created request (`issueId`,
+    `issueKey`, `requestTypeId`, `serviceDeskId`, `currentStatus`, etc.).
+
+    **Example**
+
+    ```hot
+    created ::jira::service-desk/create-request({
+      serviceDeskId: "1",
+      requestTypeId: "10",
+      requestFieldValues: {
+        summary: "Production schema migration",
+        description: "Zero-downtime additive column migration."
+      }
+    })
+    created.issueKey
+    ```
+    """
+}
+fn
+(payload: Map): Map {
+  create-request(payload, {})
+},
+(payload: Map, opts: Map): Map {
+  send-spec(create-request-request(payload), ::api/credential-opts(opts))
+}
+
+// ---------------------------------------------------------------------------
+// Approvals (/rest/servicedeskapi/request/{issueIdOrKey}/approval)
+// ---------------------------------------------------------------------------
+
+list-approvals-request
+meta {
+    doc: """
+    Pure request builder for
+    `GET /rest/servicedeskapi/request/{issueIdOrKey}/approval`. Supports
+    `start` and `limit`.
+
+    **Example**
+
+    ```hot
+    spec ::jira::service-desk/list-approvals-request("CHG-42", {limit: 20})
+    spec.path  // "/rest/servicedeskapi/request/CHG-42/approval"
+    ```
+    """
+}
+fn
+(issue-id-or-key: Str): Map {
+  list-approvals-request(issue-id-or-key, {})
+},
+(issue-id-or-key: Str, params: Map): Map {
+  key require-non-blank(issue-id-or-key, "issue-id-or-key")
+  cond {
+    is-err(key) => { key }
+    => {
+      {
+        method: "GET",
+        path: `${SD_PREFIX}/request/${::api/seg(key)}/approval`,
+        query: ::api/compact(::api/api-params(untype(params))),
+        body: null
+      }
+    }
+  }
+}
+
+list-approvals
+meta {
+    doc: """
+    `GET /rest/servicedeskapi/request/{issueIdOrKey}/approval` - List one
+    page of approvals on a JSM request (`{size, start, limit, isLastPage,
+    values}`). Normalize each entry with `parse-approval`.
+
+    **Example**
+
+    ```hot
+    page ::jira::service-desk/list-approvals("CHG-42")
+    map(page.values, ::jira::service-desk/parse-approval)
+    ```
+    """
+}
+fn
+(issue-id-or-key: Str): Map {
+  list-approvals(issue-id-or-key, {}, {})
+},
+(issue-id-or-key: Str, opts: Map): Map {
+  list-approvals(issue-id-or-key, ::api/api-params(opts), ::api/credential-opts(opts))
+},
+(issue-id-or-key: Str, params: Map, opts: Map): Map {
+  send-spec(list-approvals-request(issue-id-or-key, params), opts)
+}
+
+list-all-approvals
+meta {
+    doc: """
+    Collect all approvals on a JSM request across pages of
+    `GET /rest/servicedeskapi/request/{issueIdOrKey}/approval`, stopping at
+    `limit` items when provided (`null` collects all approvals).
+
+    **Example**
+
+    ```hot
+    approvals ::jira::service-desk/list-all-approvals("CHG-42")
+    map(approvals, ::jira::service-desk/parse-approval)
+    ```
+    """
+}
+fn
+(issue-id-or-key: Str): Vec {
+  list-all-approvals(issue-id-or-key, null, {})
+},
+(issue-id-or-key: Str, limit-or-opts: Int | Map | Null): Vec {
+  cond {
+    is-map(limit-or-opts) => { list-all-approvals(issue-id-or-key, get(limit-or-opts, "limit"), limit-or-opts) }
+    => { list-all-approvals(issue-id-or-key, limit-or-opts, {}) }
+  }
+},
+(issue-id-or-key: Str, limit: Int?, opts: Map): Vec {
+  key require-non-blank(issue-id-or-key, "issue-id-or-key")
+  cond {
+    is-err(key) => { key }
+    => {
+      page-size or(get(opts, "page-size"), 50)
+      creds ::api/credential-opts(opts)
+      collect-pages((start) {
+        list-approvals(key, {start: start, limit: page-size}, creds)
+      }, limit)
+    }
+  }
+}
+
+get-approval-request
+meta {
+    doc: """
+    Pure request builder for
+    `GET /rest/servicedeskapi/request/{issueIdOrKey}/approval/{approvalId}`.
+
+    **Example**
+
+    ```hot
+    ::jira::service-desk/get-approval-request("CHG-42", "5").path
+    // "/rest/servicedeskapi/request/CHG-42/approval/5"
+    ```
+    """
+}
+fn (issue-id-or-key: Str, approval-id: Str | Int): Map {
+  key require-non-blank(issue-id-or-key, "issue-id-or-key")
+  aid require-non-blank(approval-id, "approval-id")
+  cond {
+    is-err(key) => { key }
+    is-err(aid) => { aid }
+    => {
+      {
+        method: "GET",
+        path: `${SD_PREFIX}/request/${::api/seg(key)}/approval/${::api/seg(aid)}`,
+        query: {},
+        body: null
+      }
+    }
+  }
+}
+
+get-approval
+meta {
+    doc: """
+    `GET /rest/servicedeskapi/request/{issueIdOrKey}/approval/{approvalId}` -
+    Fetch a single approval gate and its approver decisions.
+
+    **Example**
+
+    ```hot
+    approval ::jira::service-desk/parse-approval(::jira::service-desk/get-approval("CHG-42", "5"))
+    approval.decision
+    ```
+    """
+}
+fn
+(issue-id-or-key: Str, approval-id: Str | Int): Map {
+  get-approval(issue-id-or-key, approval-id, {})
+},
+(issue-id-or-key: Str, approval-id: Str | Int, opts: Map): Map {
+  send-spec(get-approval-request(issue-id-or-key, approval-id), ::api/credential-opts(opts))
+}
+
+answer-approval-request
+meta {
+    doc: """
+    Pure request builder for
+    `POST /rest/servicedeskapi/request/{issueIdOrKey}/approval/{approvalId}`.
+    Validates that `decision` is `"approve"` or `"decline"` (case-insensitive,
+    normalized to lowercase); returns `Err` for any other value so nothing is
+    sent.
+
+    **Example**
+
+    ```hot
+    spec ::jira::service-desk/answer-approval-request("CHG-42", "5", "approve")
+    spec.body  // {decision: "approve"}
+    ```
+    """
+}
+fn (issue-id-or-key: Str, approval-id: Str | Int, decision: Str): Map {
+  key require-non-blank(issue-id-or-key, "issue-id-or-key")
+  aid require-non-blank(approval-id, "approval-id")
+  norm lowercase(trim(decision))
+  cond {
+    is-err(key) => { key }
+    is-err(aid) => { aid }
+    not(in(norm, APPROVAL_DECISIONS)) => {
+      err(`jira: approval decision must be "approve" or "decline" (got ${to-json(decision)}); nothing was sent`)
+    }
+    => {
+      {
+        method: "POST",
+        path: `${SD_PREFIX}/request/${::api/seg(key)}/approval/${::api/seg(aid)}`,
+        query: {},
+        body: {decision: norm}
+      }
+    }
+  }
+}
+
+answer-approval
+meta {
+    doc: """
+    `POST /rest/servicedeskapi/request/{issueIdOrKey}/approval/{approvalId}` -
+    Approve (`"approve"`) or decline (`"decline"`) a pending JSM approval as
+    the authenticated user. Returns the updated approval object.
+
+    **Example**
+
+    ```hot
+    updated ::jira::service-desk/answer-approval("CHG-42", "5", "approve")
+    ::jira::service-desk/parse-approval(updated).is-approved
+    ```
+    """
+}
+fn
+(issue-id-or-key: Str, approval-id: Str | Int, decision: Str): Map {
+  answer-approval(issue-id-or-key, approval-id, decision, {})
+},
+(issue-id-or-key: Str, approval-id: Str | Int, decision: Str, opts: Map): Map {
+  send-spec(answer-approval-request(issue-id-or-key, approval-id, decision), ::api/credential-opts(opts))
+}
+
+// ---------------------------------------------------------------------------
+// Request comments (/rest/servicedeskapi/request/{issueIdOrKey}/comment)
+// ---------------------------------------------------------------------------
+
+list-request-comments-request
+meta {
+    doc: """
+    Pure request builder for
+    `GET /rest/servicedeskapi/request/{issueIdOrKey}/comment`. Supports
+    `public` (Bool), `internal` (Bool), `expand`, `start`, and `limit`.
+
+    **Example**
+
+    ```hot
+    spec ::jira::service-desk/list-request-comments-request("CHG-42", {public: true, internal: false, limit: 25})
+    spec.path  // "/rest/servicedeskapi/request/CHG-42/comment"
+    ```
+    """
+}
+fn
+(issue-id-or-key: Str): Map {
+  list-request-comments-request(issue-id-or-key, {})
+},
+(issue-id-or-key: Str, params: Map): Map {
+  key require-non-blank(issue-id-or-key, "issue-id-or-key")
+  cond {
+    is-err(key) => { key }
+    => {
+      {
+        method: "GET",
+        path: `${SD_PREFIX}/request/${::api/seg(key)}/comment`,
+        query: ::api/compact(::api/api-params(untype(params))),
+        body: null
+      }
+    }
+  }
+}
+
+list-request-comments
+meta {
+    doc: """
+    `GET /rest/servicedeskapi/request/{issueIdOrKey}/comment` - List comments
+    on a JSM customer request (`{size, start, limit, isLastPage, values}`).
+    Filter visibility with `public` and `internal` boolean query parameters.
+
+    **Example**
+
+    ```hot
+    comments ::jira::service-desk/list-request-comments("CHG-42", {public: true, internal: true})
+    comments.values
+    ```
+    """
+}
+fn
+(issue-id-or-key: Str): Map {
+  list-request-comments(issue-id-or-key, {}, {})
+},
+(issue-id-or-key: Str, opts: Map): Map {
+  list-request-comments(issue-id-or-key, ::api/api-params(opts), ::api/credential-opts(opts))
+},
+(issue-id-or-key: Str, params: Map, opts: Map): Map {
+  send-spec(list-request-comments-request(issue-id-or-key, params), opts)
+}
+
+add-request-comment-request
+meta {
+    doc: """
+    Pure request builder for
+    `POST /rest/servicedeskapi/request/{issueIdOrKey}/comment`. JSM requires
+    both `body` (non-blank string) and `public` (`true` for customer-visible,
+    `false` for internal agent-only note; defaults to `true` in 2-arity).
+
+    **Example**
+
+    ```hot
+    spec ::jira::service-desk/add-request-comment-request("CHG-42", "Approved for tonight's window.", false)
+    spec.body  // {body: "Approved for tonight's window.", public: false}
+    ```
+    """
+}
+fn
+(issue-id-or-key: Str, body: Str): Map {
+  add-request-comment-request(issue-id-or-key, body, true)
+},
+(issue-id-or-key: Str, body: Str, public: Bool): Map {
+  key require-non-blank(issue-id-or-key, "issue-id-or-key")
+  text require-non-blank(body, "body")
+  cond {
+    is-err(key) => { key }
+    is-err(text) => { text }
+    => {
+      {
+        method: "POST",
+        path: `${SD_PREFIX}/request/${::api/seg(key)}/comment`,
+        query: {},
+        body: {body: text, public: public}
+      }
+    }
+  }
+}
+
+add-request-comment
+meta {
+    doc: """
+    `POST /rest/servicedeskapi/request/{issueIdOrKey}/comment` - Add a public
+    (`public: true`, default) or internal (`public: false`) comment to a JSM
+    customer request.
+
+    **Example**
+
+    ```hot
+    // Customer-visible comment
+    ::jira::service-desk/add-request-comment("CHG-42", "Deployment started.")
+
+    // Internal agent note
+    ::jira::service-desk/add-request-comment("CHG-42", "Rollback plan verified.", false)
+    ```
+    """
+}
+fn
+(issue-id-or-key: Str, body: Str): Map {
+  add-request-comment(issue-id-or-key, body, true, {})
+},
+(issue-id-or-key: Str, body: Str, public-or-opts: Bool | Map): Map {
+  cond {
+    is-bool(public-or-opts) => { add-request-comment(issue-id-or-key, body, public-or-opts, {}) }
+    is-map(public-or-opts) => {
+      raw-pub if(in("public", keys(public-or-opts)), get(public-or-opts, "public"), true)
+      cond {
+        not(is-bool(raw-pub)) => { err("jira: add-request-comment public option must be a Bool; nothing was sent") }
+        => { add-request-comment(issue-id-or-key, body, raw-pub, ::api/credential-opts(public-or-opts)) }
+      }
+    }
+    => { err("jira: add-request-comment third argument must be a Bool or opts Map; nothing was sent") }
+  }
+},
+(issue-id-or-key: Str, body: Str, public: Bool, opts: Map): Map {
+  send-spec(add-request-comment-request(issue-id-or-key, body, public), ::api/credential-opts(opts))
+}
+
+// ---------------------------------------------------------------------------
+// Pure normalizer: parse-approval
+// ---------------------------------------------------------------------------
+
+date-iso
+meta {no-doc: true}
+fn (value: Any): Str? {
+  cond {
+    is-map(value) => { non-blank(get(value, "iso8601")) }
+    is-str(value) => { non-blank(value) }
+    => { null }
+  }
+}
+
+date-epoch-ms
+meta {no-doc: true}
+fn (value: Any): Int? {
+  cond {
+    is-map(value) => { ::auth/parse-int(get(value, "epochMillis")) }
+    is-int(value) => { value }
+    => { null }
+  }
+}
+
+normalize-approver
+meta {no-doc: true}
+fn (entry: Map): Map {
+  user if(is-map(get(entry, "approver")), get(entry, "approver"), {})
+  raw-dec non-blank(get(entry, "approverDecision"))
+  {
+    account-id: or(non-blank(get(user, "accountId")), or(non-blank(get(user, "key")), non-blank(get(user, "name")))),
+    display-name: non-blank(get(user, "displayName")),
+    email: non-blank(get(user, "emailAddress")),
+    active: get(user, "active"),
+    decision: if(is-some(raw-dec), lowercase(raw-dec), null)
+  }
+}
+
+parse-approval
+meta {
+    doc: """
+    Normalize a raw JSM approval object (`ApprovalDTO`) into a flat Map:
+    `{id, name, decision, final-decision, is-pending, is-approved,
+    is-declined, can-answer, created-at, created-epoch-ms, completed-at,
+    completed-epoch-ms, approvers, pending-approvers, self-url}`. Pure and
+    safe on partial or malformed inputs.
+
+    **Example**
+
+    ```hot
+    norm ::jira::service-desk/parse-approval({
+      id: "5",
+      name: "CAB Approval",
+      finalDecision: "pending",
+      canAnswerApproval: true,
+      approvers: [{approver: {accountId: "acc-1", displayName: "Ada"}, approverDecision: "pending"}]
+    })
+    norm.is-pending  // true
+    norm.can-answer  // true
+    ```
+    """
+}
+fn (raw: Any): Map {
+  a if(is-map(raw), raw, {})
+  raw-final non-blank(get(a, "finalDecision"))
+  decision if(is-some(raw-final), lowercase(raw-final), null)
+  raw-approvers get(a, "approvers")
+  approvers if(is-vec(raw-approvers), map(filter(raw-approvers, is-map), normalize-approver), [])
+  pending filter(approvers, (item) { eq(item.decision, "pending") })
+  links if(is-map(get(a, "_links")), get(a, "_links"), {})
+  created get(a, "createdDate")
+  completed get(a, "completedDate")
+  {
+    id: non-blank(get(a, "id")),
+    name: non-blank(get(a, "name")),
+    decision: decision,
+    final-decision: raw-final,
+    is-pending: eq(decision, "pending"),
+    is-approved: eq(decision, "approved"),
+    is-declined: eq(decision, "declined"),
+    can-answer: eq(get(a, "canAnswerApproval"), true),
+    created-at: date-iso(created),
+    created-epoch-ms: date-epoch-ms(created),
+    completed-at: date-iso(completed),
+    completed-epoch-ms: date-epoch-ms(completed),
+    approvers: approvers,
+    pending-approvers: pending,
+    self-url: non-blank(get(links, "self"))
+  }
+}

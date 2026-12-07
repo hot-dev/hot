@@ -1,0 +1,197 @@
+::confluence::test::core ns
+meta ["test"]
+
+// Hermetic core tests: no live HTTP calls, never mutate atlassian.* context keys.
+
+::api ::atlassian::api
+::auth ::atlassian::auth
+::conf ::confluence
+HttpResponse ::hot::http/HttpResponse
+
+test-wiki-path-and-prefix-helpers
+meta ["test"] fn () {
+  // Basic / OAuth default base URLs (no trailing /wiki)
+  assert-eq("/wiki/api/v2/pages", ::conf/wiki-path("/api/v2/pages"))
+  assert-eq("/wiki/api/v2/pages", ::conf/wiki-path("api/v2/pages"))
+  assert-eq("/wiki/api/v2/pages", ::conf/wiki-path("/wiki/api/v2/pages"))
+  assert-eq("/wiki/rest/api/search", ::conf/wiki-path("/rest/api/search"))
+  assert-eq("/wiki/rest/api/search", ::conf/wiki-path("/wiki/rest/api/search"))
+  assert-eq("/wiki/download/attachments/123/spec.pdf", ::conf/wiki-path("/download/attachments/123/spec.pdf"))
+  assert-eq("/wiki", ::conf/wiki-path("/"))
+  assert-eq("/wiki", ::conf/wiki-path("/wiki"))
+
+  // Custom base URL already ending in /wiki must not double-prefix /wiki/wiki
+  assert-eq("/api/v2/pages", ::conf/wiki-path("/wiki/api/v2/pages", "https://proxy.example.com/wiki"))
+  assert-eq("/api/v2/pages", ::conf/wiki-path("/api/v2/pages", "https://proxy.example.com/wiki/"))
+  assert-eq("/rest/api/search", ::conf/wiki-path("/rest/api/search", "https://proxy.example.com/WIKI"))
+  assert-eq("", ::conf/wiki-path("/wiki", "https://proxy.example.com/wiki"))
+
+  // Non-/wiki custom base URL keeps /wiki
+  assert-eq("/wiki/api/v2/pages", ::conf/wiki-path("/api/v2/pages", "http://localhost:8080"))
+
+  // Full URLs pass through unchanged
+  assert-eq("https://acme.atlassian.net/wiki/api/v2/pages?cursor=c2", ::conf/wiki-path("https://acme.atlassian.net/wiki/api/v2/pages?cursor=c2"))
+
+  // v2-path and v1-path avoid duplicate prefixes
+  assert-eq("/wiki/api/v2/spaces", ::conf/v2-path("/spaces"))
+  assert-eq("/wiki/api/v2/spaces", ::conf/v2-path("spaces"))
+  assert-eq("/wiki/api/v2/spaces", ::conf/v2-path("/api/v2/spaces"))
+  assert-eq("/wiki/api/v2/spaces", ::conf/v2-path("/wiki/api/v2/spaces"))
+  assert-eq("/wiki/api/v2", ::conf/v2-path("/"))
+
+  assert-eq("/wiki/rest/api/search", ::conf/v1-path("/search"))
+  assert-eq("/wiki/rest/api/search", ::conf/v1-path("search"))
+  assert-eq("/wiki/rest/api/search", ::conf/v1-path("/rest/api/search"))
+  assert-eq("/wiki/rest/api/search", ::conf/v1-path("/wiki/rest/api/search"))
+  assert-eq("/wiki/rest/api", ::conf/v1-path("/"))
+}
+
+test-request-url-for-basic-oauth-and-custom-base-url
+meta ["test"] fn () {
+  // Basic auth: https://{site}/wiki/...
+  basic ::auth/credentials-from({email: "ada@example.com", api-token: "tok", site: "acme"})
+  assert-eq(
+    "https://acme.atlassian.net/wiki/api/v2/spaces?limit=25",
+    ::conf/request-url(basic, "/api/v2/spaces", {limit: 25, cursor: null})
+  )
+  assert-eq(
+    "https://acme.atlassian.net/wiki/rest/api/search?cql=type%3Dpage",
+    ::conf/request-url(basic, "/rest/api/search", {cql: "type=page"})
+  )
+
+  // Basic auth when site already included /wiki (atlassian-core strips /wiki)
+  basic-wiki ::auth/credentials-from({email: "ada@example.com", api-token: "tok", site: "https://acme.atlassian.net/wiki/"})
+  assert-eq(
+    "https://acme.atlassian.net/wiki/api/v2/pages",
+    ::conf/request-url(basic-wiki, "/wiki/api/v2/pages")
+  )
+
+  // OAuth 2.0 (3LO): https://api.atlassian.com/ex/confluence/{cloudId}/wiki/...
+  oauth ::auth/credentials-from({token: "eyJ.access", cloud-id: "1324a887-45db-1bf4-1e99-ef0ff456d421"})
+  assert-eq(
+    "https://api.atlassian.com/ex/confluence/1324a887-45db-1bf4-1e99-ef0ff456d421/wiki/api/v2/pages?body-format=atlas_doc_format",
+    ::conf/request-url(oauth, "/api/v2/pages", {"body-format": "atlas_doc_format"})
+  )
+  assert-eq(
+    "https://api.atlassian.com/ex/confluence/1324a887-45db-1bf4-1e99-ef0ff456d421/wiki/rest/api/search?cql=space%3D%22ENG%22",
+    ::conf/request-url(oauth, "/rest/api/search", {cql: "space=\"ENG\""})
+  )
+
+  // Custom proxy base-url ending in /wiki does not double /wiki
+  proxy ::auth/credentials-from({token: "eyJ.access", base-url: "https://proxy.example.com/wiki/"})
+  assert-eq(
+    "https://proxy.example.com/wiki/api/v2/spaces",
+    ::conf/request-url(proxy, "/wiki/api/v2/spaces")
+  )
+  assert-eq(
+    "https://proxy.example.com/wiki/rest/api/search",
+    ::conf/request-url(proxy, "/rest/api/search")
+  )
+}
+
+test-query-params-and-cred-opts-splitting
+meta ["test"] fn () {
+  q ::conf/query-params({limit: 25, cursor: null, token: "eyJ.tok", site: "acme"}, {"body-format": "storage", headers: {"X-Test": "1"}})
+  assert-eq({limit: 25, "body-format": "storage"}, q)
+
+  c ::conf/cred-opts({limit: 25, token: "p-tok", cloud-id: "c1"}, {token: "o-tok", headers: {"X-Test": "1"}})
+  assert-eq({token: "o-tok", cloud-id: "c1", headers: {"X-Test": "1"}}, c)
+
+  // Explicit blank or null credentials are preserved so ::atlassian::auth/resolve rejects them
+  blank-c ::conf/cred-opts({limit: 10}, {token: null, api-token: ""})
+  assert(in("token", keys(blank-c)))
+  assert(is-null(get(blank-c, "token")))
+  assert-eq("", get(blank-c, "api-token"))
+}
+
+test-call-and-send-auth-safety-errors
+meta ["test"] fn () {
+  // Blank/null explicit credentials always fail closed and name the offending key
+  map(["token", "refresh-token", "client-id", "client-secret", "cloud-id", "email", "api-token", "site", "base-url"], (key) {
+    res ::conf/call("GET", "/api/v2/spaces", assoc({}, key, ""))
+    assert(is-err(res), `${key} blank in opts must return Err`)
+    assert(contains(err-message(res), key), `error must name ${key}`)
+  })
+
+  null-tok ::conf/call("GET", "/api/v2/spaces", {token: null})
+  assert(is-err(null-tok))
+  assert(contains(err-message(null-tok), "token"))
+
+  // Custom base-url or site without per-call credentials fails closed before any network call
+  no-creds-url ::conf/send("GET", "/api/v2/spaces", {}, null, {base-url: "https://evil.example"})
+  assert(is-err(no-creds-url))
+  assert(contains(err-message(no-creds-url), "base-url"))
+
+  no-creds-site ::conf/call("GET", "/api/v2/spaces", {site: "other.atlassian.net"})
+  assert(is-err(no-creds-site))
+  assert(contains(err-message(no-creds-site), "site"))
+
+  // Untrusted full URL rejected by atlassian-core host guard before sending credentials
+  untrusted ::conf/call("GET", "https://evil.example/wiki/api/v2/pages", {token: "eyJ.tok", cloud-id: "cloud-1"})
+  assert(is-err(untrusted))
+  assert(contains(err-message(untrusted), "refusing to send credentials"))
+}
+
+test-errors-retryable-and-compact
+meta ["test"] fn () {
+  e404 ::conf/HttpError(HttpResponse({
+    status: 404,
+    headers: {},
+    body: {
+      errors: [
+        {status: 404, code: "NOT_FOUND", title: "Not Found", detail: "Page 999 not found"}
+      ]
+    }
+  }))
+  assert-eq(404, e404.status)
+  assert-eq("NOT_FOUND", e404.code)
+  assert(contains(e404.message, "Page 999 not found"))
+  assert(not(::conf/is-retryable(err(e404))))
+
+  e429 ::conf/HttpError(HttpResponse({
+    status: 429,
+    headers: {"Retry-After": "15"},
+    body: {message: "Rate limit exceeded for Bearer secret.jwt.token"}
+  }))
+  assert-eq(15, get(e429, "retry-after"))
+  assert-eq(15, ::conf/retry-after({"retry-after": "15"}))
+  assert(::conf/is-retryable(err(e429)))
+  assert(not(contains(e429.message, "secret.jwt.token")), "Bearer token redacted in error message")
+  assert(contains(e429.message, "Bearer [REDACTED]"))
+
+  map([408, 429, 500, 502, 503, 504], (status) {
+    assert(::conf/is-retryable(err(::conf/HttpError(HttpResponse({status: status, headers: {}, body: ""})))))
+  })
+  map([400, 401, 403, 404, 409, 422], (status) {
+    assert(not(::conf/is-retryable(err(::conf/HttpError(HttpResponse({status: status, headers: {}, body: ""}))))))
+  })
+
+  assert-eq(
+    {title: "Spec", active: false, count: 0, note: "", nested: {items: ["a", {k: "v"}]}},
+    ::conf/compact({title: "Spec", parentId: null, active: false, count: 0, note: "", nested: {empty: null, items: ["a", null, {k: "v", x: null}]}})
+  )
+}
+
+test-next-page-request-and-top-level-shortcuts
+meta ["test"] fn () {
+  assert-eq(
+    {path: "/wiki/api/v2/spaces", query: {limit: 50}},
+    ::conf/next-page-request("/wiki/api/v2/spaces", {limit: 50}, null)
+  )
+  assert-eq(
+    {path: "/wiki/api/v2/spaces", query: {limit: 50, cursor: "eyJpZCI6Mn0="}},
+    ::conf/next-page-request("/wiki/api/v2/spaces", {limit: 50}, "eyJpZCI6Mn0=")
+  )
+  assert-eq(
+    {path: "/wiki/rest/api/search?cql=type%3Dpage&start=25&limit=25", query: {}},
+    ::conf/next-page-request("/wiki/rest/api/search", {cql: "type=page", limit: 25}, "/rest/api/search?cql=type%3Dpage&start=25&limit=25")
+  )
+  assert-eq(
+    {path: "https://acme.atlassian.net/wiki/api/v2/pages?cursor=c2", query: {}},
+    ::conf/next-page-request("/wiki/api/v2/pages", {limit: 25}, "https://acme.atlassian.net/wiki/api/v2/pages?cursor=c2")
+  )
+
+  // Verify top-level shortcut re-exports
+  assert-eq("Hello world", ::conf/page-text({body: {storage: {value: "<p>Hello <b>world</b></p>"}}}))
+  assert-eq("space = \"ENG\" AND type = \"page\"", ::conf/build-cql({space: "ENG", type: "page"}))
+}

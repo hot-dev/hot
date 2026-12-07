@@ -1,0 +1,453 @@
+::drata::controls ns
+meta {
+    doc: """
+    Drata Public API v2 Controls, Evidence Library, and Monitoring Tests
+    (automated compliance monitors).
+
+    In Drata v2, controls, evidence items, and monitoring tests are scoped
+    under a workspace (`/workspaces/{workspaceId}/...`). Accounts without
+    Multiple Product Support use workspace `1` by default; multi-workspace
+    accounts can set `drata.workspace.id` in Context Variables or pass
+    `{workspace-id: ...}` in the trailing `opts` Map.
+
+    Every function takes an optional trailing `opts` Map (`api-key`, `region`,
+    `base-url`, `workspace-id`).
+    """
+}
+
+::api ::drata::api
+
+seg ::drata::api/seg
+
+DEFAULT_MAX_ITEMS
+meta {no-doc: true}
+500
+
+// ---------------------------------------------------------------------------
+// Response normalization helpers
+// ---------------------------------------------------------------------------
+
+extract-control-evidence
+meta {
+    doc: """
+    Extract mapped external evidence IDs from a Drata v2 control payload
+    fetched with `expand[]=evidenceIds`. Handles both nested `evidenceIds`
+    (`{validExternalEvidenceIds, invalidExternalEvidenceIds}`) and top-level
+    arrays. Exposed for testing.
+
+    **Example**
+
+    ```hot
+    ::drata::controls/extract-control-evidence({
+      id: 42,
+      evidenceIds: {validExternalEvidenceIds: [10, 11], invalidExternalEvidenceIds: [12]}
+    }).valid-evidence-ids
+    // [10, 11]
+    ```
+    """
+}
+fn (control: Map): Map {
+  body untype(control)
+  nested get(body, "evidenceIds")
+  valid cond {
+    and(is-map(nested), is-vec(get(nested, "validExternalEvidenceIds"))) => { get(nested, "validExternalEvidenceIds") }
+    is-vec(get(body, "validExternalEvidenceIds")) => { get(body, "validExternalEvidenceIds") }
+    => { [] }
+  }
+
+  invalid cond {
+    and(is-map(nested), is-vec(get(nested, "invalidExternalEvidenceIds"))) => { get(nested, "invalidExternalEvidenceIds") }
+    is-vec(get(body, "invalidExternalEvidenceIds")) => { get(body, "invalidExternalEvidenceIds") }
+    => { [] }
+  }
+  {
+    control-id: get(body, "id"),
+    valid-evidence-ids: valid,
+    invalid-evidence-ids: invalid,
+    evidence-ids: concat(valid, invalid),
+    control: body
+  }
+}
+
+extract-control-monitors
+meta {
+    doc: """
+    Extract mapped monitoring test IDs (`testIds`) from a Drata v2 control
+    payload fetched with `expand[]=testIds`. Exposed for testing.
+
+    **Example**
+
+    ```hot
+    ::drata::controls/extract-control-monitors({id: 42, testIds: [101, 102]}).test-ids
+    // [101, 102]
+    ```
+    """
+}
+fn (control: Map): Map {
+  body untype(control)
+  raw get(body, "testIds")
+  {
+    control-id: get(body, "id"),
+    test-ids: if(is-vec(raw), raw, []),
+    control: body
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Controls
+// ---------------------------------------------------------------------------
+
+list-controls
+meta {
+    doc: """
+    GET /workspaces/{workspaceId}/controls - List one page of controls in the
+    target workspace.
+
+    `params` supports Drata v2 query options such as `cursor`, `size`,
+    `includeTotalCount`, `expand[]` (e.g. `["evidenceIds", "testIds"]`), and
+    control filters.
+
+    **Example**
+
+    ```hot
+    page ::drata::controls/list-controls({size: 50, "expand[]": ["testIds", "evidenceIds"]})
+    page.data
+    ```
+    """
+}
+fn
+(): Map {
+  list-controls({}, {})
+},
+(params: Map): Map {
+  list-controls(params, {})
+},
+(params: Map, opts: Map): Map {
+  ::api/workspace-send("GET", "/controls", params, null, opts)
+}
+
+list-all-controls
+meta {
+    doc: """
+    Collect up to `max-items` controls (default 500) from
+    `GET /workspaces/{workspaceId}/controls`, following `pagination.cursor`
+    (or `page`/`limit`/`total` if returned).
+
+    **Example**
+
+    ```hot
+    controls ::drata::controls/list-all-controls({}, 200)
+    map(controls, (c) { c.code })
+    ```
+    """
+}
+fn
+(): Vec {
+  list-all-controls({}, DEFAULT_MAX_ITEMS, {})
+},
+(params: Map): Vec {
+  list-all-controls(params, DEFAULT_MAX_ITEMS, {})
+},
+(params: Map, max-items: Int): Vec {
+  list-all-controls(params, max-items, {})
+},
+(params: Map, max-items: Int, opts: Map): Vec {
+  ::api/workspace-collect("/controls", params, max-items, opts)
+}
+
+get-control
+meta {
+    doc: """
+    GET /workspaces/{workspaceId}/controls/{controlId} - Retrieve one control
+    by its numeric or string ID.
+
+    **Example**
+
+    ```hot
+    ctrl ::drata::controls/get-control(42)
+    ctrl.name
+    ```
+    """
+}
+fn
+(control-id: Any): Map {
+  get-control(control-id, {})
+},
+(control-id: Any, opts: Map): Map {
+  ::api/workspace-send("GET", `/controls/${seg(control-id)}`, {}, null, opts)
+}
+
+list-control-requirements
+meta {
+    doc: """
+    GET /workspaces/{workspaceId}/controls/{controlId}/requirements - List
+    framework requirements mapped to a control.
+
+    **Example**
+
+    ```hot
+    reqs ::drata::controls/list-control-requirements(42, {size: 50})
+    reqs.data
+    ```
+    """
+}
+fn
+(control-id: Any): Map {
+  list-control-requirements(control-id, {}, {})
+},
+(control-id: Any, params: Map): Map {
+  list-control-requirements(control-id, params, {})
+},
+(control-id: Any, params: Map, opts: Map): Map {
+  ::api/workspace-send("GET", `/controls/${seg(control-id)}/requirements`, params, null, opts)
+}
+
+list-control-evidence
+meta {
+    doc: """
+    GET /workspaces/{workspaceId}/controls/{controlId}?expand[]=evidenceIds -
+    Retrieve the external evidence IDs mapped to a control and return
+    `{control-id, valid-evidence-ids, invalid-evidence-ids, evidence-ids,
+    control}`.
+
+    In Drata Public API v2, control-to-evidence links are exposed via
+    `expand[]=evidenceIds`; fetch individual evidence records with
+    `get-evidence` or list workspace evidence with `list-evidence`.
+
+    **Example**
+
+    ```hot
+    ev ::drata::controls/list-control-evidence(42)
+    ev.valid-evidence-ids
+    ```
+    """
+}
+fn
+(control-id: Any): Map {
+  list-control-evidence(control-id, {})
+},
+(control-id: Any, opts: Map): Map {
+  control ::api/workspace-send("GET", `/controls/${seg(control-id)}`, {"expand[]": ["evidenceIds"]}, null, opts)
+  if(is-err(control), control, extract-control-evidence(control))
+}
+
+list-control-monitors
+meta {
+    doc: """
+    GET /workspaces/{workspaceId}/controls/{controlId}?expand[]=testIds -
+    Retrieve the monitoring test IDs mapped to a control and return
+    `{control-id, test-ids, control}`.
+
+    In Drata Public API v2, control-to-monitor links are exposed via
+    `expand[]=testIds`; inspect individual monitoring tests with `get-monitor`
+    or list all tests in the workspace with `list-monitors`.
+
+    **Example**
+
+    ```hot
+    mapped ::drata::controls/list-control-monitors(42)
+    mapped.test-ids
+    ```
+    """
+}
+fn
+(control-id: Any): Map {
+  list-control-monitors(control-id, {})
+},
+(control-id: Any, opts: Map): Map {
+  control ::api/workspace-send("GET", `/controls/${seg(control-id)}`, {"expand[]": ["testIds"]}, null, opts)
+  if(is-err(control), control, extract-control-monitors(control))
+}
+
+// ---------------------------------------------------------------------------
+// Evidence Library
+// ---------------------------------------------------------------------------
+
+list-evidence
+meta {
+    doc: """
+    GET /workspaces/{workspaceId}/evidence - List one page of evidence library
+    items in the target workspace.
+
+    `params` supports `cursor`, `size` (1..500, default 50), `sort`
+    (`createdAt` or `updatedAt`), `sortDir` (`ASC` or `DESC`), `name`,
+    `ownerIds[]`, `frameworkIds[]`, `evidenceStatuses[]`, `artifactTypes[]`,
+    and `expand[]` (`"owners"`, `"artifacts"`, `"controls"`).
+
+    **Example**
+
+    ```hot
+    page ::drata::controls/list-evidence({size: 50, "expand[]": ["controls", "artifacts"]})
+    page.data
+    ```
+    """
+}
+fn
+(): Map {
+  list-evidence({}, {})
+},
+(params: Map): Map {
+  list-evidence(params, {})
+},
+(params: Map, opts: Map): Map {
+  ::api/workspace-send("GET", "/evidence", params, null, opts)
+}
+
+list-all-evidence
+meta {
+    doc: """
+    Collect up to `max-items` evidence library items (default 500) from
+    `GET /workspaces/{workspaceId}/evidence`.
+
+    **Example**
+
+    ```hot
+    items ::drata::controls/list-all-evidence({"expand[]": ["controls"]}, 200)
+    length(items)
+    ```
+    """
+}
+fn
+(): Vec {
+  list-all-evidence({}, DEFAULT_MAX_ITEMS, {})
+},
+(params: Map): Vec {
+  list-all-evidence(params, DEFAULT_MAX_ITEMS, {})
+},
+(params: Map, max-items: Int): Vec {
+  list-all-evidence(params, max-items, {})
+},
+(params: Map, max-items: Int, opts: Map): Vec {
+  ::api/workspace-collect("/evidence", params, max-items, opts)
+}
+
+get-evidence
+meta {
+    doc: """
+    GET /workspaces/{workspaceId}/evidence/{evidenceId} - Retrieve one
+    evidence library item by ID.
+
+    **Example**
+
+    ```hot
+    item ::drata::controls/get-evidence(10)
+    item.name
+    ```
+    """
+}
+fn
+(evidence-id: Any): Map {
+  get-evidence(evidence-id, {})
+},
+(evidence-id: Any, opts: Map): Map {
+  ::api/workspace-send("GET", `/evidence/${seg(evidence-id)}`, {}, null, opts)
+}
+
+// ---------------------------------------------------------------------------
+// Monitoring Tests (automated compliance monitors)
+// ---------------------------------------------------------------------------
+
+list-monitors
+meta {
+    doc: """
+    GET /workspaces/{workspaceId}/monitoring-tests - List one page of
+    automated monitoring tests (monitors) in the target workspace. Requires
+    the `Monitoring: List Monitors` (`read:monitor-test`) permission.
+
+    `params` supports `cursor`, `size`, `includeTotalCount`, and Drata's test
+    status/source filters.
+
+    **Example**
+
+    ```hot
+    page ::drata::controls/list-monitors({size: 50})
+    page.data
+    ```
+    """
+}
+fn
+(): Map {
+  list-monitors({}, {})
+},
+(params: Map): Map {
+  list-monitors(params, {})
+},
+(params: Map, opts: Map): Map {
+  ::api/workspace-send("GET", "/monitoring-tests", params, null, opts)
+}
+
+list-all-monitors
+meta {
+    doc: """
+    Collect up to `max-items` monitoring tests (default 500) from
+    `GET /workspaces/{workspaceId}/monitoring-tests`, following
+    `pagination.cursor` (or `page`/`limit`/`total` if returned).
+
+    **Example**
+
+    ```hot
+    monitors ::drata::controls/list-all-monitors({}, 200)
+    length(monitors)
+    ```
+    """
+}
+fn
+(): Vec {
+  list-all-monitors({}, DEFAULT_MAX_ITEMS, {})
+},
+(params: Map): Vec {
+  list-all-monitors(params, DEFAULT_MAX_ITEMS, {})
+},
+(params: Map, max-items: Int): Vec {
+  list-all-monitors(params, max-items, {})
+},
+(params: Map, max-items: Int, opts: Map): Vec {
+  ::api/workspace-collect("/monitoring-tests", params, max-items, opts)
+}
+
+get-monitor
+meta {
+    doc: """
+    GET /workspaces/{workspaceId}/monitoring-tests/{testId} - Retrieve details,
+    status, and findings for one monitoring test by ID.
+
+    **Example**
+
+    ```hot
+    test ::drata::controls/get-monitor(101)
+    test.name
+    ```
+    """
+}
+fn
+(test-id: Any): Map {
+  get-monitor(test-id, {})
+},
+(test-id: Any, opts: Map): Map {
+  ::api/workspace-send("GET", `/monitoring-tests/${seg(test-id)}`, {}, null, opts)
+}
+
+list-monitor-tickets
+meta {
+    doc: """
+    GET /workspaces/{workspaceId}/monitoring-tests/{testId}/tickets - List
+    external remediation tickets linked to a monitoring test.
+
+    **Example**
+
+    ```hot
+    tickets ::drata::controls/list-monitor-tickets(101)
+    tickets.data
+    ```
+    """
+}
+fn
+(test-id: Any): Map {
+  list-monitor-tickets(test-id, {}, {})
+},
+(test-id: Any, params: Map): Map {
+  list-monitor-tickets(test-id, params, {})
+},
+(test-id: Any, params: Map, opts: Map): Map {
+  ::api/workspace-send("GET", `/monitoring-tests/${seg(test-id)}/tickets`, params, null, opts)
+}

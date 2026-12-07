@@ -1,0 +1,49 @@
+::vanta::integration ns
+meta ["test"]
+
+// =============================================================================
+// Integration smoke tests (live Vanta API, strictly read-only)
+// =============================================================================
+// Set either VANTA_ACCESS_TOKEN, or VANTA_CLIENT_ID + VANTA_CLIENT_SECRET
+// (optional: VANTA_SCOPE, VANTA_BASE_URL, VANTA_TOKEN_URL). Without
+// credentials each test records a skip and passes.
+// Run with: hot test -p pkg-integration-vanta
+
+::api ::vanta::api
+::controls ::vanta::controls
+::ctx ::vanta::integration::ctx
+::documents ::vanta::documents
+::people ::vanta::people
+::vendors ::vanta::vendors
+
+test-list-controls-and-tests
+meta ["test"] fn () {
+    cond {
+        not(::ctx/configured()) => { ::ctx/skip("VANTA credentials not set") }
+        => {
+            controls ::controls/list-controls({pageSize: 2})
+            assert(is-vec(::api/page-data(controls)), "controls should return results.data")
+            assert(is-map(::api/page-info(controls)), "controls should return results.pageInfo")
+
+            tests ::controls/list-tests({pageSize: 2})
+            assert(is-vec(::api/page-data(tests)), "tests should return results.data")
+        }
+    }
+}
+
+test-list-vendors-documents-and-people
+meta ["test"] fn () {
+    cond {
+        not(::ctx/configured()) => { ::ctx/skip("VANTA credentials not set") }
+        => {
+            vendors ::vendors/list-vendors({pageSize: 2})
+            assert(is-vec(::api/page-data(vendors)), "vendors should return results.data")
+
+            docs ::documents/list-documents({pageSize: 2})
+            assert(is-vec(::api/page-data(docs)), "documents should return results.data")
+
+            people ::people/list-people({pageSize: 2})
+            assert(is-vec(::api/page-data(people)), "people should return results.data")
+        }
+    }
+}

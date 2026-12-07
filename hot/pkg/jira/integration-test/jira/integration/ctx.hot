@@ -1,0 +1,86 @@
+::jira::integration::ctx ns
+
+::env ::hot::env
+
+// Placeholder credentials for the hot.dev/jira integration suite. Unset
+// environment variables are skipped entirely so absent credentials behave
+// exactly as if never configured. Every test is strictly read-only.
+//
+// Supported env var sets (checked in order):
+//   1. ATLASSIAN_ACCESS_TOKEN + ATLASSIAN_CLOUD_ID
+//   2. ATLASSIAN_REFRESH_TOKEN + ATLASSIAN_CLIENT_ID + ATLASSIAN_CLIENT_SECRET + ATLASSIAN_CLOUD_ID
+//   3. ATLASSIAN_EMAIL + ATLASSIAN_API_TOKEN + ATLASSIAN_SITE
+::hot::ctx/set(filter-vals({
+  "atlassian.access.token": ::env/get("ATLASSIAN_ACCESS_TOKEN", ""),
+  "atlassian.cloud.id": ::env/get("ATLASSIAN_CLOUD_ID", ""),
+  "atlassian.oauth.refresh-token": ::env/get("ATLASSIAN_REFRESH_TOKEN", ""),
+  "atlassian.client.id": ::env/get("ATLASSIAN_CLIENT_ID", ""),
+  "atlassian.client.secret": ::env/get("ATLASSIAN_CLIENT_SECRET", ""),
+  "atlassian.email": ::env/get("ATLASSIAN_EMAIL", ""),
+  "atlassian.api.token": ::env/get("ATLASSIAN_API_TOKEN", ""),
+  "atlassian.site": ::env/get("ATLASSIAN_SITE", ""),
+  "atlassian.base.url": ::env/get("ATLASSIAN_BASE_URL", "")
+}, (v) { not(is-empty(v)) }))
+
+has
+meta {no-doc: true}
+fn (key: Str): Bool {
+  not(::atlassian::auth/is-blank-value(::hot::ctx/get(key)))
+}
+
+configured
+meta {
+    doc: """
+    True when a complete set of Atlassian Cloud credentials is present in
+    context (OAuth access token + cloud-id, OAuth refresh token + client id +
+    client secret + cloud-id, or Basic email + api-token + site).
+
+    **Example**
+
+    ```hot
+    ::jira::integration::ctx/configured()
+    ```
+    """
+}
+fn (): Bool {
+  or(
+    and(has("atlassian.access.token"), has("atlassian.cloud.id")),
+    and(has("atlassian.oauth.refresh-token"), has("atlassian.client.id"), has("atlassian.client.secret"), has("atlassian.cloud.id")),
+    and(has("atlassian.email"), has("atlassian.api.token"), has("atlassian.site"))
+  )
+}
+
+jsm-enabled
+meta {
+    doc: """
+    True when `JIRA_INTEGRATION_JSM` is set to `"1"` or `"true"` so optional
+    Jira Service Management smoke tests run against sites with JSM enabled.
+
+    **Example**
+
+    ```hot
+    ::jira::integration::ctx/jsm-enabled()
+    ```
+    """
+}
+fn (): Bool {
+  flag lowercase(trim(::env/get("JIRA_INTEGRATION_JSM", "")))
+  in(flag, ["1", "true", "yes"])
+}
+
+skip
+meta {
+    doc: """
+    Record an integration test skip and pass.
+
+    **Example**
+
+    ```hot
+    ::jira::integration::ctx/skip("credentials not configured")
+    ```
+    """
+}
+fn (why: Str): Bool {
+  println(`jira integration: ${why} - skipping`)
+  assert(true, `skipped: ${why}`)
+}

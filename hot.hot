@@ -81,10 +81,13 @@ hot.project.hot-pkg-all.test.paths [
     "./hot/pkg/cipherowl/test",
     "./hot/pkg/cloudflare/test",
     "./hot/pkg/companies-house/test",
+    "./hot/pkg/confluence/test",
     "./hot/pkg/congress-gov/test",
     "./hot/pkg/courtlistener/test",
     "./hot/pkg/deepgram/test",
     "./hot/pkg/discord/test",
+    "./hot/pkg/docusign/test",
+    "./hot/pkg/drata/test",
     "./hot/pkg/dropbox/test",
     "./hot/pkg/ecfr/test",
     "./hot/pkg/elevenlabs/test",
@@ -114,6 +117,7 @@ hot.project.hot-pkg-all.test.paths [
     "./hot/pkg/imagemagick/test",
     "./hot/pkg/increase/test",
     "./hot/pkg/intercom/test",
+    "./hot/pkg/jira/test",
     "./hot/pkg/json-rpc/test",
     "./hot/pkg/jwt/test",
     "./hot/pkg/legiscan/test",
@@ -123,6 +127,7 @@ hot.project.hot-pkg-all.test.paths [
     "./hot/pkg/microsoft-excel/test",
     "./hot/pkg/microsoft-graph/test",
     "./hot/pkg/microsoft-onedrive/test",
+    "./hot/pkg/microsoft-outlook/test",
     "./hot/pkg/microsoft-sharepoint/test",
     "./hot/pkg/middesk/test",
     "./hot/pkg/modern-treasury/test",
@@ -175,6 +180,7 @@ hot.project.hot-pkg-all.test.paths [
     "./hot/pkg/twilio/test",
     "./hot/pkg/uk-sanctions/test",
     "./hot/pkg/un-sanctions/test",
+    "./hot/pkg/vanta/test",
     "./hot/pkg/whatsapp/test",
     "./hot/pkg/whisper/test",
     "./hot/pkg/xai/test",
@@ -212,10 +218,13 @@ hot.project.hot-pkg-all.deps {
     "hot.dev/cipherowl": { "local": "./hot/pkg/cipherowl" },
     "hot.dev/cloudflare": { "local": "./hot/pkg/cloudflare" },
     "hot.dev/companies-house": { "local": "./hot/pkg/companies-house" },
+    "hot.dev/confluence": { "local": "./hot/pkg/confluence" },
     "hot.dev/congress-gov": { "local": "./hot/pkg/congress-gov" },
     "hot.dev/courtlistener": { "local": "./hot/pkg/courtlistener" },
     "hot.dev/deepgram": { "local": "./hot/pkg/deepgram" },
     "hot.dev/discord": { "local": "./hot/pkg/discord" },
+    "hot.dev/docusign": { "local": "./hot/pkg/docusign" },
+    "hot.dev/drata": { "local": "./hot/pkg/drata" },
     "hot.dev/dropbox": { "local": "./hot/pkg/dropbox" },
     "hot.dev/ecfr": { "local": "./hot/pkg/ecfr" },
     "hot.dev/elevenlabs": { "local": "./hot/pkg/elevenlabs" },
@@ -244,6 +253,7 @@ hot.project.hot-pkg-all.deps {
     "hot.dev/imagemagick": { "local": "./hot/pkg/imagemagick" },
     "hot.dev/increase": { "local": "./hot/pkg/increase" },
     "hot.dev/intercom": { "local": "./hot/pkg/intercom" },
+    "hot.dev/jira": { "local": "./hot/pkg/jira" },
     "hot.dev/json-rpc": { "local": "./hot/pkg/json-rpc" },
     "hot.dev/jwt": { "local": "./hot/pkg/jwt" },
     "hot.dev/legiscan": { "local": "./hot/pkg/legiscan" },
@@ -253,6 +263,7 @@ hot.project.hot-pkg-all.deps {
     "hot.dev/microsoft-excel": { "local": "./hot/pkg/microsoft-excel" },
     "hot.dev/microsoft-graph": { "local": "./hot/pkg/microsoft-graph" },
     "hot.dev/microsoft-onedrive": { "local": "./hot/pkg/microsoft-onedrive" },
+    "hot.dev/microsoft-outlook": { "local": "./hot/pkg/microsoft-outlook" },
     "hot.dev/microsoft-sharepoint": { "local": "./hot/pkg/microsoft-sharepoint" },
     "hot.dev/middesk": { "local": "./hot/pkg/middesk" },
     "hot.dev/modern-treasury": { "local": "./hot/pkg/modern-treasury" },
@@ -306,6 +317,7 @@ hot.project.hot-pkg-all.deps {
     "hot.dev/twilio": { "local": "./hot/pkg/twilio" },
     "hot.dev/uk-sanctions": { "local": "./hot/pkg/uk-sanctions" },
     "hot.dev/un-sanctions": { "local": "./hot/pkg/un-sanctions" },
+    "hot.dev/vanta": { "local": "./hot/pkg/vanta" },
     "hot.dev/whatsapp": { "local": "./hot/pkg/whatsapp" },
     "hot.dev/whisper": { "local": "./hot/pkg/whisper" },
     "hot.dev/xai": { "local": "./hot/pkg/xai" },
@@ -1157,18 +1169,20 @@ hot.project.pkg-test-google.deps {
     "hot.dev/oauth2": { "local": "./hot/pkg/oauth2" }
 }
 
-// Microsoft Graph family unit tests (graph core, onedrive, sharepoint; hermetic)
+// Microsoft Graph family unit tests (graph core, onedrive, sharepoint, excel, outlook; hermetic)
 hot.project.pkg-test-microsoft.src.paths [
     "./hot/pkg/microsoft-graph/src",
     "./hot/pkg/microsoft-onedrive/src",
     "./hot/pkg/microsoft-sharepoint/src",
-    "./hot/pkg/microsoft-excel/src"
+    "./hot/pkg/microsoft-excel/src",
+    "./hot/pkg/microsoft-outlook/src"
 ]
 hot.project.pkg-test-microsoft.test.paths [
     "./hot/pkg/microsoft-graph/test",
     "./hot/pkg/microsoft-onedrive/test",
     "./hot/pkg/microsoft-sharepoint/test",
-    "./hot/pkg/microsoft-excel/test"
+    "./hot/pkg/microsoft-excel/test",
+    "./hot/pkg/microsoft-outlook/test"
 ]
 hot.project.pkg-test-microsoft.test.capture true
 hot.project.pkg-test-microsoft.deps {
@@ -1181,13 +1195,15 @@ hot.project.pkg-integration-microsoft.src.paths [
     "./hot/pkg/microsoft-graph/src",
     "./hot/pkg/microsoft-onedrive/src",
     "./hot/pkg/microsoft-sharepoint/src",
-    "./hot/pkg/microsoft-excel/src"
+    "./hot/pkg/microsoft-excel/src",
+    "./hot/pkg/microsoft-outlook/src"
 ]
 hot.project.pkg-integration-microsoft.test.paths [
     "./hot/pkg/microsoft-graph/integration-test",
     "./hot/pkg/microsoft-onedrive/integration-test",
     "./hot/pkg/microsoft-sharepoint/integration-test",
-    "./hot/pkg/microsoft-excel/integration-test"
+    "./hot/pkg/microsoft-excel/integration-test",
+    "./hot/pkg/microsoft-outlook/integration-test"
 ]
 hot.project.pkg-integration-microsoft.test.capture true
 hot.project.pkg-integration-microsoft.deps {
@@ -1932,3 +1948,95 @@ hot.project.pkg-integration-sam-gov.src.paths ["./hot/pkg/sam-gov/src"]
 hot.project.pkg-integration-sam-gov.test.paths ["./hot/pkg/sam-gov/integration-test"]
 hot.project.pkg-integration-sam-gov.test.capture true
 hot.project.pkg-integration-sam-gov.deps {}
+
+// Jira unit tests (hermetic)
+hot.project.pkg-test-jira.src.paths ["./hot/pkg/jira/src"]
+hot.project.pkg-test-jira.test.paths ["./hot/pkg/jira/test"]
+hot.project.pkg-test-jira.test.capture true
+hot.project.pkg-test-jira.deps {
+    "hot.dev/atlassian-core": { "local": "./hot/pkg/atlassian-core" },
+    "hot.dev/oauth2": { "local": "./hot/pkg/oauth2" }
+}
+
+// Jira integration tests (live; read-only)
+hot.project.pkg-integration-jira.src.paths ["./hot/pkg/jira/src"]
+hot.project.pkg-integration-jira.test.paths ["./hot/pkg/jira/integration-test"]
+hot.project.pkg-integration-jira.test.capture true
+hot.project.pkg-integration-jira.deps {
+    "hot.dev/atlassian-core": { "local": "./hot/pkg/atlassian-core" },
+    "hot.dev/oauth2": { "local": "./hot/pkg/oauth2" }
+}
+
+// Confluence unit tests (hermetic)
+hot.project.pkg-test-confluence.src.paths ["./hot/pkg/confluence/src"]
+hot.project.pkg-test-confluence.test.paths ["./hot/pkg/confluence/test"]
+hot.project.pkg-test-confluence.test.capture true
+hot.project.pkg-test-confluence.deps {
+    "hot.dev/atlassian-core": { "local": "./hot/pkg/atlassian-core" },
+    "hot.dev/oauth2": { "local": "./hot/pkg/oauth2" }
+}
+
+// Confluence integration tests (live; read-only)
+hot.project.pkg-integration-confluence.src.paths ["./hot/pkg/confluence/src"]
+hot.project.pkg-integration-confluence.test.paths ["./hot/pkg/confluence/integration-test"]
+hot.project.pkg-integration-confluence.test.capture true
+hot.project.pkg-integration-confluence.deps {
+    "hot.dev/atlassian-core": { "local": "./hot/pkg/atlassian-core" },
+    "hot.dev/oauth2": { "local": "./hot/pkg/oauth2" }
+}
+
+// Microsoft Outlook unit tests (hermetic)
+hot.project.pkg-test-microsoft-outlook.src.paths ["./hot/pkg/microsoft-outlook/src"]
+hot.project.pkg-test-microsoft-outlook.test.paths ["./hot/pkg/microsoft-outlook/test"]
+hot.project.pkg-test-microsoft-outlook.test.capture true
+hot.project.pkg-test-microsoft-outlook.deps {
+    "hot.dev/microsoft-graph": { "local": "./hot/pkg/microsoft-graph" },
+    "hot.dev/jwt": { "local": "./hot/pkg/jwt" },
+    "hot.dev/oauth2": { "local": "./hot/pkg/oauth2" }
+}
+
+// DocuSign unit tests (hermetic)
+hot.project.pkg-test-docusign.src.paths ["./hot/pkg/docusign/src"]
+hot.project.pkg-test-docusign.test.paths ["./hot/pkg/docusign/test"]
+hot.project.pkg-test-docusign.test.capture true
+hot.project.pkg-test-docusign.deps {
+    "hot.dev/jwt": { "local": "./hot/pkg/jwt" },
+    "hot.dev/oauth2": { "local": "./hot/pkg/oauth2" }
+}
+
+// DocuSign integration tests (live; read-only)
+hot.project.pkg-integration-docusign.src.paths ["./hot/pkg/docusign/src"]
+hot.project.pkg-integration-docusign.test.paths ["./hot/pkg/docusign/integration-test"]
+hot.project.pkg-integration-docusign.test.capture true
+hot.project.pkg-integration-docusign.deps {
+    "hot.dev/jwt": { "local": "./hot/pkg/jwt" },
+    "hot.dev/oauth2": { "local": "./hot/pkg/oauth2" }
+}
+
+// Vanta unit tests (hermetic)
+hot.project.pkg-test-vanta.src.paths ["./hot/pkg/vanta/src"]
+hot.project.pkg-test-vanta.test.paths ["./hot/pkg/vanta/test"]
+hot.project.pkg-test-vanta.test.capture true
+hot.project.pkg-test-vanta.deps {
+    "hot.dev/oauth2": { "local": "./hot/pkg/oauth2" }
+}
+
+// Vanta integration tests (live; read-only)
+hot.project.pkg-integration-vanta.src.paths ["./hot/pkg/vanta/src"]
+hot.project.pkg-integration-vanta.test.paths ["./hot/pkg/vanta/integration-test"]
+hot.project.pkg-integration-vanta.test.capture true
+hot.project.pkg-integration-vanta.deps {
+    "hot.dev/oauth2": { "local": "./hot/pkg/oauth2" }
+}
+
+// Drata unit tests (hermetic)
+hot.project.pkg-test-drata.src.paths ["./hot/pkg/drata/src"]
+hot.project.pkg-test-drata.test.paths ["./hot/pkg/drata/test"]
+hot.project.pkg-test-drata.test.capture true
+hot.project.pkg-test-drata.deps {}
+
+// Drata integration tests (live; read-only)
+hot.project.pkg-integration-drata.src.paths ["./hot/pkg/drata/src"]
+hot.project.pkg-integration-drata.test.paths ["./hot/pkg/drata/integration-test"]
+hot.project.pkg-integration-drata.test.capture true
+hot.project.pkg-integration-drata.deps {}

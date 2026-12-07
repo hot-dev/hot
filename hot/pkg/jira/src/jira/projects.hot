@@ -1,0 +1,380 @@
+::jira::projects ns
+meta {
+    doc: """
+    Jira Cloud Platform REST API v3 projects, workflow statuses, and issue
+    types:
+
+    - `list-projects` / `list-all-projects` (`GET /rest/api/3/project/search`)
+    - `get-project` (`GET /rest/api/3/project/{projectIdOrKey}`)
+    - `list-statuses` (`GET /rest/api/3/status` or
+      `GET /rest/api/3/project/{projectIdOrKey}/statuses`)
+    - `list-issue-types` (`GET /rest/api/3/issuetype` or
+      `GET /rest/api/3/issuetype/project`)
+
+    All API-calling functions accept an optional trailing `opts` Map for
+    per-call `hot.dev/atlassian-core` credentials.
+    """
+}
+
+::api ::atlassian::api
+::auth ::atlassian::auth
+
+PRODUCT
+meta {no-doc: true}
+"jira"
+
+API_PREFIX
+meta {no-doc: true}
+"/rest/api/3"
+
+LIST_ALL_LOCAL_KEYS
+meta {no-doc: true}
+["limit", "startAt"]
+
+// ---------------------------------------------------------------------------
+// Internal helpers
+// ---------------------------------------------------------------------------
+
+require-non-blank
+meta {no-doc: true}
+fn (value: Any, label: Str): Str {
+  cond {
+    ::auth/is-blank-value(value) => { err(`jira: ${label} is required; nothing was sent`) }
+    => { trim(Str(value)) }
+  }
+}
+
+send-spec
+meta {no-doc: true}
+fn (spec: Result, opts: Map): Any {
+  cond {
+    is-err(spec) => { spec }
+    => { ::api/request(PRODUCT, spec.method, spec.path, spec.query, spec.body, opts) }
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Projects (/rest/api/3/project/search, /rest/api/3/project/{projectIdOrKey})
+// ---------------------------------------------------------------------------
+
+list-projects-request
+meta {
+    doc: """
+    Pure request builder for `GET /rest/api/3/project/search`. Supports
+    `startAt`, `maxResults`, `orderBy`, `id`, `keys`, `query`, `typeKey`,
+    `categoryId`, `action`, `expand`, `status`, `properties`, and
+    `propertyQuery`.
+
+    **Example**
+
+    ```hot
+    spec ::jira::projects/list-projects-request({query: "ENG", maxResults: 25, status: ["live"]})
+    spec.path  // "/rest/api/3/project/search"
+    ```
+    """
+}
+fn
+(): Map {
+  list-projects-request({})
+},
+(params: Map): Map {
+  {
+    method: "GET",
+    path: `${API_PREFIX}/project/search`,
+    query: ::api/compact(::api/api-params(untype(params))),
+    body: null
+  }
+}
+
+list-projects
+meta {
+    doc: """
+    `GET /rest/api/3/project/search` - List one page of Jira projects
+    visible to the caller (`{startAt, maxResults, total, isLast, values}`).
+
+    **Example**
+
+    ```hot
+    page ::jira::projects/list-projects({query: "Platform", maxResults: 50})
+    map(page.values, %.key)
+    ```
+    """
+}
+fn
+(): Map {
+  list-projects({}, {})
+},
+(opts: Map): Map {
+  list-projects(::api/api-params(opts), ::api/credential-opts(opts))
+},
+(params: Map, opts: Map): Map {
+  send-spec(list-projects-request(params), opts)
+}
+
+collect-project-pages
+meta {
+    doc: """
+    Collect projects across `startAt` / `isLast` / `total` pages returned by
+    a fetcher `(start-at: Int) -> Map` (pure over fake fetchers). Stops at
+    `limit` items when provided (`null` collects all pages) and propagates
+    the first failing page's `Err`.
+
+    **Example**
+
+    ```hot
+    pages {
+      "0": {startAt: 0, maxResults: 1, isLast: false, values: [{key: "ENG"}]},
+      "1": {startAt: 1, maxResults: 1, isLast: true, values: [{key: "OPS"}]}
+    }
+    ::jira::projects/collect-project-pages((s) { get(pages, Str(s)) }, 10)
+    // [{key: "ENG"}, {key: "OPS"}]
+    ```
+    """
+}
+fn
+(fetch: Fn): Vec {
+  collect-project-pages(fetch, null)
+},
+(fetch: Fn, limit: Int?): Vec {
+  ::api/collect-start-at(fetch, "values", limit)
+}
+
+list-all-projects
+meta {
+    doc: """
+    Collect Jira projects across all pages of `GET /rest/api/3/project/search`,
+    stopping at `limit` items when provided (`null` collects every page).
+
+    **Example**
+
+    ```hot
+    projects ::jira::projects/list-all-projects({typeKey: "software"}, 100)
+    map(projects, %.key)
+    ```
+    """
+}
+fn
+(): Vec {
+  list-all-projects({}, null, {})
+},
+(opts: Map): Vec {
+  list-all-projects(::api/api-params(opts), get(opts, "limit"), ::api/credential-opts(opts))
+},
+(params: Map, limit: Int?): Vec {
+  list-all-projects(::api/api-params(params), limit, ::api/credential-opts(params))
+},
+(params: Map, limit: Int?, opts: Map): Vec {
+  base-params filter-keys(::api/api-params(untype(params)), (k) { not(in(k, LIST_ALL_LOCAL_KEYS)) })
+  page-size or(get(base-params, "maxResults"), 50)
+  collect-project-pages((start) {
+    list-projects({...base-params, startAt: start, maxResults: page-size}, opts)
+  }, limit)
+}
+
+get-project-request
+meta {
+    doc: """
+    Pure request builder for `GET /rest/api/3/project/{projectIdOrKey}`.
+    Supports optional `expand` and `properties` query parameters.
+
+    **Example**
+
+    ```hot
+    spec ::jira::projects/get-project-request("ENG", {expand: ["description", "lead"]})
+    spec.path  // "/rest/api/3/project/ENG"
+    ```
+    """
+}
+fn
+(project-id-or-key: Str | Int): Map {
+  get-project-request(project-id-or-key, {})
+},
+(project-id-or-key: Str | Int, query: Map): Map {
+  key require-non-blank(project-id-or-key, "project-id-or-key")
+  cond {
+    is-err(key) => { key }
+    => {
+      {
+        method: "GET",
+        path: `${API_PREFIX}/project/${::api/seg(key)}`,
+        query: ::api/compact(::api/api-params(untype(query))),
+        body: null
+      }
+    }
+  }
+}
+
+get-project
+meta {
+    doc: """
+    `GET /rest/api/3/project/{projectIdOrKey}` - Fetch full details for one
+    Jira project by key or numeric ID. Optional query params: `expand`,
+    `properties`.
+
+    **Example**
+
+    ```hot
+    proj ::jira::projects/get-project("ENG")
+    proj.name
+    ```
+    """
+}
+fn
+(project-id-or-key: Str | Int): Map {
+  get-project(project-id-or-key, {}, {})
+},
+(project-id-or-key: Str | Int, opts: Map): Map {
+  get-project(project-id-or-key, ::api/api-params(opts), ::api/credential-opts(opts))
+},
+(project-id-or-key: Str | Int, params: Map, opts: Map): Map {
+  send-spec(get-project-request(project-id-or-key, params), opts)
+}
+
+// ---------------------------------------------------------------------------
+// Statuses (/rest/api/3/status, /rest/api/3/project/{projectIdOrKey}/statuses)
+// ---------------------------------------------------------------------------
+
+list-statuses-request
+meta {
+    doc: """
+    Pure request builder for workflow statuses:
+    - 0-arity: `GET /rest/api/3/status` (all global statuses visible to the user)
+    - 1-arity: `GET /rest/api/3/project/{projectIdOrKey}/statuses` (statuses
+      grouped by issue type for a specific project)
+
+    **Example**
+
+    ```hot
+    ::jira::projects/list-statuses-request().path  // "/rest/api/3/status"
+    ::jira::projects/list-statuses-request("ENG").path  // "/rest/api/3/project/ENG/statuses"
+    ```
+    """
+}
+fn
+(): Map {
+  {method: "GET", path: `${API_PREFIX}/status`, query: {}, body: null}
+},
+(project-id-or-key: Str | Int): Map {
+  key require-non-blank(project-id-or-key, "project-id-or-key")
+  cond {
+    is-err(key) => { key }
+    => { {method: "GET", path: `${API_PREFIX}/project/${::api/seg(key)}/statuses`, query: {}, body: null} }
+  }
+}
+
+list-statuses
+meta {
+    doc: """
+    List Jira workflow statuses.
+    - `list-statuses()` or `list-statuses(opts)` calls `GET /rest/api/3/status`
+      and returns all visible statuses.
+    - `list-statuses("ENG")` or `list-statuses("ENG", opts)` calls
+      `GET /rest/api/3/project/{projectIdOrKey}/statuses` and returns statuses
+      grouped by issue type for that project.
+
+    **Example**
+
+    ```hot
+    all ::jira::projects/list-statuses()
+    project-statuses ::jira::projects/list-statuses("ENG")
+    ```
+    """
+}
+fn
+(): Vec {
+  send-spec(list-statuses-request(), {})
+},
+(project-or-opts: Str | Int | Map): Vec {
+  cond {
+    is-map(project-or-opts) => {
+      proj get(project-or-opts, "project")
+      creds ::api/credential-opts(project-or-opts)
+      cond {
+        and(in("project", keys(project-or-opts)), is-null(proj)) => {
+          err("jira: project-id-or-key is required; nothing was sent")
+        }
+
+        in("project", keys(project-or-opts)) => { list-statuses(proj, creds) }
+        => { send-spec(list-statuses-request(), creds) }
+      }
+    }
+    => { list-statuses(project-or-opts, {}) }
+  }
+},
+(project-id-or-key: Str | Int, opts: Map): Vec {
+  send-spec(list-statuses-request(project-id-or-key), ::api/credential-opts(opts))
+}
+
+// ---------------------------------------------------------------------------
+// Issue types (/rest/api/3/issuetype, /rest/api/3/issuetype/project)
+// ---------------------------------------------------------------------------
+
+list-issue-types-request
+meta {
+    doc: """
+    Pure request builder for issue types:
+    - Without `projectId`: `GET /rest/api/3/issuetype` (all visible issue types)
+    - With `projectId` (numeric project ID, plus optional `level`):
+      `GET /rest/api/3/issuetype/project?projectId=...`
+
+    **Example**
+
+    ```hot
+    ::jira::projects/list-issue-types-request().path  // "/rest/api/3/issuetype"
+    ::jira::projects/list-issue-types-request({projectId: 10000}).path  // "/rest/api/3/issuetype/project"
+    ```
+    """
+}
+fn
+(): Map {
+  list-issue-types-request({})
+},
+(params: Map): Map {
+  clean ::api/api-params(untype(params))
+  has-project-id in("projectId", keys(clean))
+  pid get(clean, "projectId")
+  cond {
+    and(has-project-id, ::auth/is-blank-value(pid)) => {
+      err("jira: projectId must not be blank when scoping issue types to a project; nothing was sent")
+    }
+
+    has-project-id => {
+      {
+        method: "GET",
+        path: `${API_PREFIX}/issuetype/project`,
+        query: ::api/compact(clean),
+        body: null
+      }
+    }
+
+    => {
+      {method: "GET", path: `${API_PREFIX}/issuetype`, query: {}, body: null}
+    }
+  }
+}
+
+list-issue-types
+meta {
+    doc: """
+    List Jira issue types (`GET /rest/api/3/issuetype`), or issue types
+    scoped to a project when `projectId` (numeric project ID) is passed
+    (`GET /rest/api/3/issuetype/project?projectId=...&level=...`).
+
+    **Example**
+
+    ```hot
+    types ::jira::projects/list-issue-types()
+    proj-types ::jira::projects/list-issue-types({projectId: 10000})
+    ```
+    """
+}
+fn
+(): Vec {
+  list-issue-types({}, {})
+},
+(opts: Map): Vec {
+  list-issue-types(::api/api-params(opts), ::api/credential-opts(opts))
+},
+(params: Map, opts: Map): Vec {
+  send-spec(list-issue-types-request(params), opts)
+}

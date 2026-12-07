@@ -209,6 +209,42 @@ fn (e: Any, code: Int): Bool {
   }
 }
 
+RETRYABLE_STATUSES
+meta {
+    doc: """
+    HTTP status codes that are transient and safe for a caller or handler
+    retry policy to retry: 408, 429, 500, 502, 503 and 504.
+
+    **Example**
+
+    ```hot
+    in(429, ::sumsub::api/RETRYABLE_STATUSES)  // true
+    ```
+    """
+}
+[408, 429, 500, 502, 503, 504]
+
+is-retryable
+meta {
+    doc: """
+    True when `e` is an `HttpError` (or Map with a `status` key) whose
+    HTTP status is in `RETRYABLE_STATUSES` (408, 429, 500, 502, 503, 504).
+
+    **Example**
+
+    ```hot
+    e ::sumsub::api/HttpError(::hot::http/HttpResponse({status: 429, headers: {}, body: {}}))
+    ::sumsub::api/is-retryable(e)  // true
+    ```
+    """
+}
+fn (e: Any): Bool {
+  cond {
+    or(is-null(e), is-str(e)) => { false }
+    => { in(get-in(e, ["status"]), RETRYABLE_STATUSES) }
+  }
+}
+
 // ---------------------------------------------------------------------------
 // Signing
 // ---------------------------------------------------------------------------

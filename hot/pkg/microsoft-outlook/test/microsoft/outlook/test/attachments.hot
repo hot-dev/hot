@@ -1,0 +1,95 @@
+::microsoft::outlook::test::attachments ns
+meta ["test"]
+
+// Hermetic unit tests for ::microsoft::outlook::attachments: paths,
+// fileAttachment base64 encoding/decoding (including binary Bytes), raw
+// $value extraction, and auth/input guards.
+
+::atts ::microsoft::outlook::attachments
+::http ::hot::http
+
+test-attachment-constants-and-paths
+meta ["test"] fn () {
+    assert-eq("#microsoft.graph.fileAttachment", ::atts/FILE_ATTACHMENT_ODATA_TYPE)
+    assert-eq(3145728, ::atts/MAX_SIMPLE_ATTACHMENT_BYTES)
+
+    assert-eq("/me/messages/msg-1/attachments", ::atts/attachments-path("msg-1"))
+    assert-eq("/users/alex%40contoso.com/messages/msg-1/attachments", ::atts/attachments-path("msg-1", {user: "alex@contoso.com"}))
+    assert-eq("/me/messages/msg%2F1/attachments/att%2B2", ::atts/attachment-path("msg/1", "att+2"))
+    assert-eq("/me/messages/msg-1/attachments/att-1/$value", ::atts/attachment-value-path("msg-1", "att-1"))
+    assert-eq(
+        "/users/alex%40contoso.com/messages/msg-1/attachments/att-1/$value",
+        ::atts/attachment-value-path("msg-1", "att-1", {user: "alex@contoso.com"})
+    )
+}
+
+test-file-attachment-builder-and-decode
+meta ["test"] fn () {
+    // From Bytes with contentType
+    att ::atts/file-attachment("hello.txt", Bytes("Hello, Outlook!"), "text/plain")
+    assert-eq("#microsoft.graph.fileAttachment", get(att, "@odata.type"))
+    assert-eq("hello.txt", att.name)
+    assert-eq("text/plain", att.contentType)
+    assert-eq("SGVsbG8sIE91dGxvb2sh", att.contentBytes)
+    assert(not(in("isInline", keys(att))), "unset isInline omitted")
+    assert(not(in("contentId", keys(att))), "unset contentId omitted")
+    assert-eq("Hello, Outlook!", Str(::atts/decode-content-bytes(att)))
+
+    // From Str without contentType
+    from-str ::atts/file-attachment("notes.md", "# Notes")
+    assert(not(in("contentType", keys(from-str))), "null contentType omitted")
+    assert-eq("# Notes", Str(::atts/decode-content-bytes(from-str)))
+
+    // Binary safety with arbitrary byte values (0x00, 0xFF, etc.)
+    raw-bin Bytes([0, 1, 127, 128, 254, 255])
+    bin-att ::atts/file-attachment("pixel.bin", raw-bin, "application/octet-stream", {is-inline: false})
+    assert-eq(false, bin-att.isInline, "is-inline: false preserved")
+    assert-eq(raw-bin, ::atts/decode-content-bytes(bin-att))
+
+    // Inline attachment with contentId for HTML cid: references
+    inline-att ::atts/file-attachment("logo.png", Bytes([137, 80, 78, 71]), "image/png", {is-inline: true, content-id: "logo-cid"})
+    assert-eq(true, inline-att.isInline)
+    assert-eq("logo-cid", inline-att.contentId)
+
+    // Missing contentBytes decodes to null; blank name returns Err
+    assert(is-null(::atts/decode-content-bytes({name: "ref"})))
+    assert(is-err(::atts/file-attachment("  ", Bytes("x"))))
+}
+
+test-extract-attachment-bytes
+meta ["test"] fn () {
+    // Preserves raw body-bytes even when body was JSON-decoded
+    json-resp ::http/HttpResponse({status: 200, headers: {"Content-Type": "application/json"}, body: {a: 1}, body-bytes: Bytes("{\"a\":1}")})
+    assert-eq("{\"a\":1}", Str(::atts/extract-attachment-bytes(json-resp)))
+
+    // Raw binary PDF bytes
+    pdf-bytes Bytes([37, 80, 68, 70, 0, 255])
+    pdf-resp ::http/HttpResponse({status: 200, headers: {"Content-Type": "application/pdf"}, body: "", body-bytes: pdf-bytes})
+    assert-eq(pdf-bytes, ::atts/extract-attachment-bytes(pdf-resp))
+
+    // Non-2xx returns Err(HttpError)
+    not-found ::atts/extract-attachment-bytes(::http/HttpResponse({
+        status: 404,
+        headers: {},
+        body: {error: {code: "ErrorItemNotFound", message: "Attachment not found"}}
+    }))
+    assert(is-err(not-found))
+    assert-eq(404, err-value(not-found).status)
+    assert-eq("ErrorItemNotFound", err-value(not-found).code)
+
+    // Transport error propagates
+    assert(is-err(::atts/extract-attachment-bytes(err("connection reset"))))
+}
+
+test-attachment-api-guards
+meta ["test"] fn () {
+    assert(is-err(::atts/list-attachments("", {token: "t"})))
+    assert(is-err(::atts/get-attachment("", "att-1", {token: "t"})))
+    assert(is-err(::atts/get-attachment("msg-1", " ", {token: "t"})))
+    assert(is-err(::atts/download-attachment("", "att-1", {token: "t"})))
+    assert(is-err(::atts/download-attachment("msg-1", "", {token: "t"})))
+
+    assert(contains(err-message(::atts/list-attachments("msg-1", {token: ""})), "token"))
+    assert(contains(err-message(::atts/get-attachment("msg-1", "att-1", {token: ""})), "token"))
+    assert(contains(err-message(::atts/download-attachment("msg-1", "att-1", {token: ""})), "token"))
+}

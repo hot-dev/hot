@@ -14,6 +14,8 @@ meta ["test"]
 ::investments ::plaid::investments
 ::sandbox ::plaid::sandbox
 ::webhooks ::plaid::webhooks
+::idv ::plaid::identity-verification
+::monitor ::plaid::monitor
 
 BLANK {client-id: "", secret: "tenant-secret-000"}
 TENANT {client-id: "tenant-id-000", secret: "tenant-secret-000"}
@@ -143,6 +145,35 @@ meta ["test"] fn () {
     assert(refused(::sandbox/reset-login("a", BLANK), "client-id"))
     assert(refused(::webhooks/get-verification-key("kid", BLANK), "client-id"))
     assert(refused(::webhooks/cached-verification-key("kid", BLANK), "client-id"))
+    assert(refused(::idv/create("idvtmp_1", "u1", {}, BLANK), "client-id"))
+    assert(refused(::idv/get("idv_1", BLANK), "client-id"))
+    assert(refused(::idv/list("idvtmp_1", "u1", {}, BLANK), "client-id"))
+    assert(refused(::idv/list-all("idvtmp_1", "u1", {}, BLANK), "client-id"))
+    assert(refused(::idv/retry("idvtmp_1", "u1", "reset", {}, BLANK), "client-id"))
+    assert(refused(::monitor/create-individual("prg_1", "Jane Doe", {}, BLANK), "client-id"))
+    assert(refused(::monitor/get-individual("scr_1", BLANK), "client-id"))
+    assert(refused(::monitor/list-individuals("prg_1", {}, BLANK), "client-id"))
+    assert(refused(::monitor/list-all-individuals("prg_1", {}, BLANK), "client-id"))
+    assert(refused(::monitor/update-individual("scr_1", {status: "cleared"}, BLANK), "client-id"))
+    assert(refused(::monitor/list-individual-hits("scr_1", {}, BLANK), "client-id"))
+    assert(refused(::monitor/list-all-individual-hits("scr_1", {}, BLANK), "client-id"))
+    assert(refused(::monitor/list-individual-reviews("scr_1", {}, BLANK), "client-id"))
+    assert(refused(::monitor/list-all-individual-reviews("scr_1", {}, BLANK), "client-id"))
+    assert(refused(::monitor/create-individual-review("scr_1", [], ["scrhit_1"], null, BLANK), "client-id"))
+    assert(refused(::monitor/list-individual-history("scr_1", {}, BLANK), "client-id"))
+    assert(refused(::monitor/list-all-individual-history("scr_1", {}, BLANK), "client-id"))
+    assert(refused(::monitor/create-entity("entprg_1", "Acme Corp", {}, BLANK), "client-id"))
+    assert(refused(::monitor/get-entity("entscr_1", BLANK), "client-id"))
+    assert(refused(::monitor/list-entities("entprg_1", {}, BLANK), "client-id"))
+    assert(refused(::monitor/list-all-entities("entprg_1", {}, BLANK), "client-id"))
+    assert(refused(::monitor/update-entity("entscr_1", {status: "cleared"}, BLANK), "client-id"))
+    assert(refused(::monitor/list-entity-hits("entscr_1", {}, BLANK), "client-id"))
+    assert(refused(::monitor/list-all-entity-hits("entscr_1", {}, BLANK), "client-id"))
+    assert(refused(::monitor/list-entity-reviews("entscr_1", {}, BLANK), "client-id"))
+    assert(refused(::monitor/list-all-entity-reviews("entscr_1", {}, BLANK), "client-id"))
+    assert(refused(::monitor/create-entity-review("entscr_1", [], ["enthit_1"], null, BLANK), "client-id"))
+    assert(refused(::monitor/list-entity-history("entscr_1", {}, BLANK), "client-id"))
+    assert(refused(::monitor/list-all-entity-history("entscr_1", {}, BLANK), "client-id"))
 }
 
 test-verify-webhook-bad-credentials-are-an-err

@@ -1,0 +1,51 @@
+::microsoft::outlook::integration::ctx ns
+
+::env ::hot::env
+
+// Placeholder credentials for the microsoft-outlook integration smoke suite.
+// Unset environment variables are skipped entirely, so absent credentials
+// behave exactly as if never configured. Every test is read-only.
+//
+//   MS_ACCESS_TOKEN    a ready Microsoft Graph access token
+//   MS_REFRESH_TOKEN   a delegated refresh token (with MS_CLIENT_ID)
+//   MS_CLIENT_ID       Entra app (client) id
+//   MS_CLIENT_SECRET   app secret (app-only, or confidential app refresh)
+//   MS_TENANT_ID       tenant GUID or domain (required for app-only)
+//   MS_OUTLOOK_USER    mailbox user id or UPN (required for app-only; defaults to /me)
+::hot::ctx/set(filter-vals({
+    "microsoft.access.token": ::env/get("MS_ACCESS_TOKEN", ""),
+    "microsoft.oauth.refresh-token": ::env/get("MS_REFRESH_TOKEN", ""),
+    "microsoft.client.id": ::env/get("MS_CLIENT_ID", ""),
+    "microsoft.client.secret": ::env/get("MS_CLIENT_SECRET", ""),
+    "microsoft.tenant.id": ::env/get("MS_TENANT_ID", ""),
+    "microsoft.outlook.user": ::env/get("MS_OUTLOOK_USER", "")
+}, (v) { not(is-empty(v)) }))
+
+has
+meta {doc: """True when the named context key is non-blank."""}
+fn (key: Str): Bool {
+  not(::microsoft::graph::auth/is-blank-value(::hot::ctx/get(key)))
+}
+
+configured
+meta {doc: """True when some Microsoft Graph credential is configured."""}
+fn (): Bool {
+  or(
+    has("microsoft.access.token"),
+    and(has("microsoft.client.id"), has("microsoft.oauth.refresh-token")),
+    and(has("microsoft.client.id"), has("microsoft.client.secret"), has("microsoft.tenant.id"))
+  )
+}
+
+is-delegated
+meta {doc: """True when configured credentials act as a user (so /me works)."""}
+fn (): Bool {
+  or(has("microsoft.access.token"), has("microsoft.oauth.refresh-token"))
+}
+
+skip
+meta {doc: """Record a skip and pass."""}
+fn (why: Str): Bool {
+  println(`microsoft-outlook integration: ${why} - skipping`)
+  assert(true, `skipped: ${why}`)
+}

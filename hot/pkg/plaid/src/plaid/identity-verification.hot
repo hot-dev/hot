@@ -1,0 +1,422 @@
+::plaid::identity-verification ns
+meta {
+    doc: """
+    Plaid Identity Verification (`/identity_verification/*`): create,
+    fetch, list (with `next_cursor` pagination) and retry KYC identity
+    verification attempts. Responses contain sensitive PII (names, dates
+    of birth, addresses, phone numbers, government ID numbers): never log
+    responses, keep only what you need, and use an opaque `client_user_id`
+    (never an email, phone number, or SSN).
+
+    Webhooks (`webhook_type: "IDENTITY_VERIFICATION"`, codes
+    `STEP_UPDATED`, `STATUS_UPDATED`, `RETRIED`) are configured in the
+    Plaid Dashboard and verified with `::plaid::webhooks/verify-webhook`.
+    Plaid does not guarantee webhook ordering; call `get` with
+    `identity_verification_id` to read the authoritative status.
+    """
+}
+
+::api ::plaid::api
+::coll ::hot::coll
+
+DEFAULT_MAX_PAGES
+meta {
+    doc: """Default page budget for `collect-cursor` and `list-all` (100 pages)."""
+}
+100
+
+// ---------------------------------------------------------------------------
+// Internal helpers
+// ---------------------------------------------------------------------------
+
+clean-cursor
+meta {no-doc: true}
+fn (cursor: Any): Str? {
+  if(and(is-str(cursor), not(is-empty(cursor))), cursor, null)
+}
+
+non-empty-map
+meta {no-doc: true}
+fn (value: Any): Map? {
+  cond {
+    not(is-map(value)) => { null }
+    => {
+      compacted ::api/compact(value)
+      if(is-empty(compacted), null, compacted)
+    }
+  }
+}
+
+collect-cursor-loop
+meta {no-doc: true}
+fn (fetch: Fn, items-key: Str, cursor: Str?, max-pages: Int, acc: Vec, pages: Int): Map {
+  page fetch(cursor)
+  cond {
+    is-err(page) => { page }
+    => {
+      items concat(acc, or(::coll/get(page, items-key), []))
+      next clean-cursor(::coll/get(page, "next_cursor"))
+      next-pages add(pages, 1)
+      cond {
+        is-null(next) => {
+          {items: items, next_cursor: null, has_more: false, pages: next-pages}
+        }
+
+        gte(next-pages, max-pages) => {
+          {items: items, next_cursor: next, has_more: true, pages: next-pages}
+        }
+        => { collect-cursor-loop(fetch, items-key, next, max-pages, items, next-pages) }
+      }
+    }
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Pagination helper
+// ---------------------------------------------------------------------------
+
+collect-cursor
+meta {
+    doc: """
+    Follow Plaid's `next_cursor` pagination over any `fetch` function
+    `(cursor) -> page or Err`, concatenating each page's `items-key`
+    array. Stops when `next_cursor` is null/empty or when `max-pages`
+    (default `DEFAULT_MAX_PAGES`) is reached. Params: `cursor` (optional
+    starting cursor), `max-pages`. Returns `{items, next_cursor, has_more,
+    pages}`. Pure over `fetch`; exposed for testing and reused by
+    `::plaid::monitor`.
+
+    **Example**
+
+    ```hot
+    fetch (c) {
+      if(is-null(c),
+        {identity_verifications: [{id: "idv_1"}], next_cursor: "c2"},
+        {identity_verifications: [{id: "idv_2"}], next_cursor: null})
+    }
+    out ::plaid::identity-verification/collect-cursor(fetch, "identity_verifications")
+    out.items  // [{id: "idv_1"}, {id: "idv_2"}]
+    out.pages  // 2
+    ```
+    """
+}
+fn
+(fetch: Fn, items-key: Str): Map {
+  collect-cursor(fetch, items-key, {})
+},
+(fetch: Fn, items-key: Str, params: Map): Map {
+  start-cursor clean-cursor(::coll/get(params, "cursor"))
+  max-pages or(::coll/get(params, "max-pages"), DEFAULT_MAX_PAGES)
+  cond {
+    lte(max-pages, 0) => {
+      {items: [], next_cursor: start-cursor, has_more: true, pages: 0}
+    }
+    => { collect-cursor-loop(fetch, items-key, start-cursor, max-pages, [], 0) }
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Create
+// ---------------------------------------------------------------------------
+
+create-body
+meta {
+    doc: """
+    Build the `/identity_verification/create` request body (without
+    credentials). `template-id` is your Identity Verification template ID
+    (`idvtmp_...`); `client-user-id` is your opaque user ID (never PII).
+    Options: `gave_consent` (Bool, default `false` — never implicitly
+    asserted), `is_shareable` (Bool, default `false`), `is_idempotent`
+    (Bool), `user` (Map of prefill PII such as `email_address`,
+    `phone_number`, `date_of_birth`, `name`, `address`, `id_number`), and
+    `user_id`. Unset/null fields are omitted recursively. Exposed for
+    testing.
+
+    **Example**
+
+    ```hot
+    body ::plaid::identity-verification/create-body("idvtmp_123", "user-42", {
+      gave_consent: true,
+      is_shareable: true,
+      is_idempotent: true,
+      user: {email_address: "ada@example.com", phone_number: null}
+    })
+    body.gave_consent  // true
+    body.user  // {email_address: "ada@example.com"}
+    ```
+    """
+}
+fn
+(template-id: Str, client-user-id: Str): Map {
+  create-body(template-id, client-user-id, {})
+},
+(template-id: Str, client-user-id: Str, options: Map): Map {
+  gave-consent if(is-null(::coll/get(options, "gave_consent")), false, ::coll/get(options, "gave_consent"))
+  is-shareable if(is-null(::coll/get(options, "is_shareable")), false, ::coll/get(options, "is_shareable"))
+  ::api/compact({
+    ...options,
+    template_id: template-id,
+    client_user_id: client-user-id,
+    gave_consent: gave-consent,
+    is_shareable: is-shareable,
+    user: non-empty-map(::coll/get(options, "user"))
+  })
+}
+
+create
+meta {
+    doc: """
+    POST /identity_verification/create: start an Identity Verification
+    attempt for `client-user-id` against `template-id`. Pass `options` as
+    in `create-body` (set `gave_consent: true` once the user has agreed to
+    verification, `is_shareable: true` for a hosted `shareable_url`,
+    `is_idempotent: true` to return an existing active session, and `user`
+    to prefill known fields). Returns the Identity Verification object
+    (`{id, client_user_id, status, steps, user, shareable_url, ...}`).
+    PII: never log the response.
+
+    **Example**
+
+    ```hot
+    idv ::plaid::identity-verification/create("idvtmp_123", "user-42", {
+      gave_consent: true,
+      is_shareable: true,
+      is_idempotent: true
+    })
+    idv.shareable_url
+    ```
+    """
+}
+fn
+(template-id: Str, client-user-id: Str): Map {
+  create(template-id, client-user-id, {})
+},
+(template-id: Str, client-user-id: Str, options: Map): Map {
+  create(template-id, client-user-id, options, {})
+},
+(template-id: Str, client-user-id: Str, options: Map, opts: Map): Map {
+  ::api/post("/identity_verification/create", create-body(template-id, client-user-id, options), opts)
+}
+
+// ---------------------------------------------------------------------------
+// Get
+// ---------------------------------------------------------------------------
+
+get-body
+meta {
+    doc: """
+    Build the `/identity_verification/get` request body (without
+    credentials). Exposed for testing.
+
+    **Example**
+
+    ```hot
+    ::plaid::identity-verification/get-body("idv_52xR9LKo77r1Np")
+    // {identity_verification_id: "idv_52xR9LKo77r1Np"}
+    ```
+    """
+}
+fn (identity-verification-id: Str): Map {
+  {identity_verification_id: identity-verification-id}
+}
+
+get
+meta {
+    doc: """
+    POST /identity_verification/get: fetch an Identity Verification
+    attempt by `identity-verification-id` (`idv_...`). Returns the full
+    Identity Verification object (`{id, client_user_id, status, steps,
+    user, documentary_verification, kyc_check, risk_check,
+    watchlist_screening_id, ...}`). PII: never log the response.
+
+    **Example**
+
+    ```hot
+    idv ::plaid::identity-verification/get("idv_52xR9LKo77r1Np")
+    idv.status
+    ```
+    """
+}
+fn
+(identity-verification-id: Str): Map {
+  get(identity-verification-id, {})
+},
+(identity-verification-id: Str, opts: Map): Map {
+  ::api/post("/identity_verification/get", get-body(identity-verification-id), opts)
+}
+
+// ---------------------------------------------------------------------------
+// List
+// ---------------------------------------------------------------------------
+
+list-body
+meta {
+    doc: """
+    Build the `/identity_verification/list` request body (without
+    credentials). `template-id` is required; pass `client-user-id` (or
+    `null` with `params.user_id` for Plaid's `user_id`). Params: `cursor`
+    (omitted when null or empty) and `user_id`. Exposed for testing.
+
+    **Example**
+
+    ```hot
+    ::plaid::identity-verification/list-body("idvtmp_123", "user-42", {cursor: ""})
+    // {template_id: "idvtmp_123", client_user_id: "user-42"}
+    ```
+    """
+}
+fn
+(template-id: Str, client-user-id: Str?): Map {
+  list-body(template-id, client-user-id, {})
+},
+(template-id: Str, client-user-id: Str?, params: Map): Map {
+  ::api/compact({
+    template_id: template-id,
+    client_user_id: client-user-id,
+    user_id: ::coll/get(params, "user_id"),
+    cursor: clean-cursor(::coll/get(params, "cursor"))
+  })
+}
+
+list
+meta {
+    doc: """
+    POST /identity_verification/list: one page of Identity Verification
+    attempts for `template-id` and `client-user-id` (or `null` with
+    `params.user_id`). Params: `cursor`, `user_id`. Returns
+    `{identity_verifications, next_cursor, request_id}`. Use `list-all` to
+    follow `next_cursor` across pages.
+
+    **Example**
+
+    ```hot
+    page ::plaid::identity-verification/list("idvtmp_123", "user-42")
+    page.identity_verifications
+    ```
+    """
+}
+fn
+(template-id: Str, client-user-id: Str?): Map {
+  list(template-id, client-user-id, {})
+},
+(template-id: Str, client-user-id: Str?, params: Map): Map {
+  list(template-id, client-user-id, params, {})
+},
+(template-id: Str, client-user-id: Str?, params: Map, opts: Map): Map {
+  ::api/post("/identity_verification/list", list-body(template-id, client-user-id, params), opts)
+}
+
+list-all
+meta {
+    doc: """
+    Fetch all pages of `/identity_verification/list` by following
+    `next_cursor` via `collect-cursor`. Params: `cursor`, `user_id`,
+    `max-pages` (default `DEFAULT_MAX_PAGES`). Returns
+    `{identity_verifications, next_cursor, has_more, pages}`.
+
+    **Example**
+
+    ```hot
+    out ::plaid::identity-verification/list-all("idvtmp_123", "user-42", {max-pages: 10})
+    out.identity_verifications
+    ```
+    """
+}
+fn
+(template-id: Str, client-user-id: Str?): Map {
+  list-all(template-id, client-user-id, {})
+},
+(template-id: Str, client-user-id: Str?, params: Map): Map {
+  list-all(template-id, client-user-id, params, {})
+},
+(template-id: Str, client-user-id: Str?, params: Map, opts: Map): Map {
+  base-params filter-keys(params, (k) { ne(k, "max-pages") })
+  res collect-cursor(
+    (c) { list(template-id, client-user-id, {...base-params, cursor: c}, opts) },
+    "identity_verifications",
+    params
+  )
+  cond {
+    is-err(res) => { res }
+    => {
+      {
+        identity_verifications: res.items,
+        next_cursor: res.next_cursor,
+        has_more: res.has_more,
+        pages: res.pages
+      }
+    }
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Retry
+// ---------------------------------------------------------------------------
+
+retry-body
+meta {
+    doc: """
+    Build the `/identity_verification/retry` request body (without
+    credentials). `strategy` is one of `"reset"`, `"incomplete"`,
+    `"infer"`, or `"custom"`. Options: `steps` (Map required when
+    `strategy` is `"custom"`: `verify_sms`, `kyc_check`,
+    `documentary_verification`, `selfie_check`), `user` (Map of updated
+    user fields), `is_shareable` (Bool), `user_id`. Null fields and empty
+    `steps`/`user` maps are omitted. Exposed for testing.
+
+    **Example**
+
+    ```hot
+    body ::plaid::identity-verification/retry-body("idvtmp_123", "user-42", "custom", {
+      steps: {verify_sms: false, kyc_check: false, documentary_verification: true, selfie_check: true}
+    })
+    body.strategy  // "custom"
+    ```
+    """
+}
+fn
+(template-id: Str, client-user-id: Str, strategy: Str): Map {
+  retry-body(template-id, client-user-id, strategy, {})
+},
+(template-id: Str, client-user-id: Str, strategy: Str, options: Map): Map {
+  ::api/compact({
+    ...options,
+    template_id: template-id,
+    client_user_id: client-user-id,
+    strategy: strategy,
+    steps: non-empty-map(::coll/get(options, "steps")),
+    user: non-empty-map(::coll/get(options, "user"))
+  })
+}
+
+retry
+meta {
+    doc: """
+    POST /identity_verification/retry: create a retry attempt for
+    `client-user-id` on `template-id` using `strategy` (`"reset"`,
+    `"incomplete"`, `"infer"`, or `"custom"`). Pass `options` for
+    `steps` (required for `"custom"`), `user`, `is_shareable`, or
+    `user_id`. Returns the new Identity Verification object. PII: never
+    log the response.
+
+    **Example**
+
+    ```hot
+    retried ::plaid::identity-verification/retry("idvtmp_123", "user-42", "reset", {
+      is_shareable: true,
+      user: {email_address: "ada@example.com"}
+    })
+    retried.id
+    ```
+    """
+}
+fn
+(template-id: Str, client-user-id: Str, strategy: Str): Map {
+  retry(template-id, client-user-id, strategy, {})
+},
+(template-id: Str, client-user-id: Str, strategy: Str, options: Map): Map {
+  retry(template-id, client-user-id, strategy, options, {})
+},
+(template-id: Str, client-user-id: Str, strategy: Str, options: Map, opts: Map): Map {
+  ::api/post("/identity_verification/retry", retry-body(template-id, client-user-id, strategy, options), opts)
+}

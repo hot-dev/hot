@@ -1,0 +1,17 @@
+::hot::pkg ns
+
+hot.pkg.vanta {
+  name: "hot.dev/vanta",
+  version: "0.1.0",
+  hot-min-version: "3.0.2",
+  description: "Vanta REST API v1 bindings for Hot: controls, automated tests and failing entities, vendors (security reviews, documents, findings), compliance documents and links, people, frameworks, vulnerabilities, OAuth 2.0 client credentials with per-run token caching, cursor pagination, PII-redacted errors, and Svix webhook verification.",
+  author: "Hot Dev",
+  email: "support@hot.dev",
+  license: "Apache-2.0",
+  tags: ["compliance"],
+  deps: {
+    "hot.dev/oauth2": "0.2.2"
+  },
+  src-paths: ["src/"],
+  test-paths: ["test/"]
+}

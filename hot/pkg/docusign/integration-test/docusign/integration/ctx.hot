@@ -1,0 +1,51 @@
+::docusign::integration::ctx ns
+
+::auth ::docusign::auth
+::env ::hot::env
+
+// Load DocuSign credentials from environment variables for live smoke tests.
+// Unset variables are skipped so absent credentials behave as unconfigured.
+::hot::ctx/set(filter-vals({
+  "docusign.access-token": ::env/get("DOCUSIGN_ACCESS_TOKEN", ""),
+  "docusign.refresh-token": ::env/get("DOCUSIGN_REFRESH_TOKEN", ""),
+  "docusign.integration-key": ::env/get("DOCUSIGN_INTEGRATION_KEY", ""),
+  "docusign.client-secret": ::env/get("DOCUSIGN_CLIENT_SECRET", ""),
+  "docusign.user-id": ::env/get("DOCUSIGN_USER_ID", ""),
+  "docusign.private-key": ::env/get("DOCUSIGN_PRIVATE_KEY", ""),
+  "docusign.account-id": ::env/get("DOCUSIGN_ACCOUNT_ID", ""),
+  "docusign.base-uri": ::env/get("DOCUSIGN_BASE_URI", ""),
+  "docusign.env": ::env/get("DOCUSIGN_ENV", "")
+}, (v) { not(is-empty(v)) }))
+
+configured
+meta {
+    doc: """
+    True when a complete DocuSign credential set is present in context.
+
+    **Example**
+
+    ```hot
+    ::docusign::integration::ctx/configured()
+    ```
+    """
+}
+fn (): Bool {
+  ::auth/is-configured()
+}
+
+skip
+meta {
+    doc: """
+    Record a clean skip when live DocuSign credentials are not configured.
+
+    **Example**
+
+    ```hot
+    ::docusign::integration::ctx/skip("DocuSign credentials are not set")
+    ```
+    """
+}
+fn (why: Str): Bool {
+  println(`docusign integration: ${why} - skipping`)
+  assert(true, `skipped: ${why}`)
+}

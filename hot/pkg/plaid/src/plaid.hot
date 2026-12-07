@@ -1,10 +1,13 @@
 ::plaid ns
 meta {
     doc: """
-    Plaid bindings: bank account data for fintech builders. Covers the
-    Link token flow, Items, accounts, real-time balance, Auth, Identity,
-    transactions (sync, get, refresh, recurring), institutions,
-    investments, liabilities, sandbox helpers and webhook verification.
+    Plaid bindings: bank account data, KYC Identity Verification, and
+    Monitor (Watchlist Screening) for fintech builders. Covers the Link
+    token flow, Items, accounts, real-time balance, Auth, Identity,
+    Identity Verification, Monitor (individual and entity watchlist
+    screening), transactions (sync, get, refresh, recurring),
+    institutions, investments, liabilities, sandbox helpers and webhook
+    verification.
 
     **Setup**: context variables
     - `plaid.client-id` and `plaid.secret`
