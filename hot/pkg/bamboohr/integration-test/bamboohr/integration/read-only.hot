@@ -1,0 +1,57 @@
+::bamboohr::integration ns
+meta ["test"]
+
+// =============================================================================
+// Integration smoke tests (live BambooHR, read-only)
+// =============================================================================
+// Requires env vars: BAMBOOHR_API_KEY and BAMBOOHR_SUBDOMAIN (or BAMBOOHR_BASE_URL).
+// Every test only reads; when credentials are unset each test records a skip
+// and passes.
+
+::ctx ::bamboohr::integration::ctx
+::bhr ::bamboohr
+::employees ::bamboohr::employees
+::webhooks ::bamboohr::webhooks
+
+test-directory-and-get-employee
+meta ["test"] fn () {
+    cond {
+        not(::ctx/configured()) => { ::ctx/skip("BAMBOOHR_API_KEY / BAMBOOHR_SUBDOMAIN not set") }
+        => {
+            dir ::bhr/directory()
+            assert(is-map(dir), "directory returns a map")
+            assert(is-vec(dir.employees), "directory contains an employees vector")
+            cond {
+                not(is-empty(dir.employees)) => {
+                    first-id first(dir.employees).id
+                    emp ::bhr/get-employee(first-id, ["firstName", "lastName", "jobTitle"])
+                    assert-eq(Str(first-id), Str(emp.id), "fetched employee id matches directory")
+                }
+                => { assert(true, "directory was empty") }
+            }
+        }
+    }
+}
+
+test-changed-employees
+meta ["test"] fn () {
+    cond {
+        not(::ctx/configured()) => { ::ctx/skip("BAMBOOHR_API_KEY / BAMBOOHR_SUBDOMAIN not set") }
+        => {
+            out ::bhr/changed-employees("2026-01-01T00:00:00Z")
+            parsed ::employees/parse-changed-employees(out)
+            assert(is-vec(parsed.employees), "changed-employees normalizes to a vector")
+        }
+    }
+}
+
+test-list-webhooks
+meta ["test"] fn () {
+    cond {
+        not(::ctx/configured()) => { ::ctx/skip("BAMBOOHR_API_KEY / BAMBOOHR_SUBDOMAIN not set") }
+        => {
+            out ::webhooks/list-webhooks()
+            assert(is-map(out), "list-webhooks returns a map")
+        }
+    }
+}

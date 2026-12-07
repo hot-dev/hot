@@ -1,0 +1,550 @@
+::okta::users ns
+meta {
+    doc: """
+    Okta Users API (`/api/v1/users`): list and search users, read profiles,
+    inspect group memberships, admin roles, and assigned app links, create and
+    update users, and run lifecycle transitions (suspend, unsuspend,
+    deactivate).
+
+    Every API-calling function takes an optional trailing `opts` Map for
+    per-call credentials (see `::okta::api/resolve`).
+    """
+}
+
+::api ::okta::api
+
+Page ::okta::api/Page
+seg ::okta::api/seg
+
+LIST_QUERY_KEYS
+meta {no-doc: true}
+["filter", "search", "q", "limit", "after", "sortBy", "sortOrder"]
+
+CREATE_QUERY_KEYS
+meta {no-doc: true}
+["activate", "provider", "nextLogin"]
+
+non-blank
+meta {no-doc: true}
+fn (value: Any): Str? {
+  cond {
+    is-str(value) => {
+      trimmed trim(value)
+      if(is-empty(trimmed), null, trimmed)
+    }
+    => { null }
+  }
+}
+
+clean-after
+meta {no-doc: true}
+fn (params: Map): Map {
+  after get(params, "after")
+  cond {
+    and(in("after", keys(params)), is-null(non-blank(after))) => { delete(params, "after") }
+    => { params }
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Pure request builders (exposed for testing)
+// ---------------------------------------------------------------------------
+
+list-users-query
+meta {
+    doc: """
+    Extract valid `GET /api/v1/users` query parameters (`filter`, `search`, `q`,
+    `limit`, `after`, `sortBy`, `sortOrder`), dropping null values and blank
+    `after` cursors (Okta rejects empty `after=` with `E0000029`). Exposed for
+    testing.
+
+    **Example**
+
+    ```hot
+    ::okta::users/list-users-query({filter: "status eq \"ACTIVE\"", limit: 50, after: ""})
+    // {filter: "status eq \"ACTIVE\"", limit: 50}
+    ```
+    """
+}
+fn (params: Map): Map {
+  p untype(params)
+  picked filter-keys(p, (k) { in(Str(k), LIST_QUERY_KEYS) })
+  clean-after(filter-vals(picked, is-some))
+}
+
+list-users-request
+meta {
+    doc: """
+    Pure request descriptor `{method, path, query, body}` for listing users.
+    Exposed for testing.
+
+    **Example**
+
+    ```hot
+    req ::okta::users/list-users-request({q: "ada", limit: 25})
+    req.path   // "/users"
+    req.query  // {q: "ada", limit: 25}
+    ```
+    """
+}
+fn (params: Map): Map {
+  {
+    method: "GET",
+    path: "/users",
+    query: list-users-query(params),
+    body: null
+  }
+}
+
+create-user-request
+meta {
+    doc: """
+    Pure request descriptor `{method, path, query, body}` for
+    `POST /api/v1/users`. Validates that `profile` is a non-empty Map (returning
+    an `Err` without echoing PII when missing), drops nulls recursively from
+    the body, and separates query flags (`activate`, `provider`, `nextLogin`).
+    Exposed for testing.
+
+    **Example**
+
+    ```hot
+    req ::okta::users/create-user-request({
+      profile: {firstName: "Ada", lastName: "Lovelace", email: "ada@acme.com", login: "ada@acme.com", middleName: null},
+      activate: false
+    })
+    req.query  // {activate: false}
+    req.body   // {profile: {firstName: "Ada", lastName: "Lovelace", email: "ada@acme.com", login: "ada@acme.com"}}
+    ```
+    """
+}
+fn
+(params: Map): Map {
+  p untype(params)
+  query filter-vals(filter-keys(p, (k) { in(Str(k), CREATE_QUERY_KEYS) }), is-some)
+  body-in filter-keys(p, (k) { not(in(Str(k), CREATE_QUERY_KEYS)) })
+  create-user-request(body-in, query)
+},
+(body: Map, query: Map): Map {
+  compacted ::api/compact(untype(body))
+  q filter-vals(filter-keys(untype(query), (k) { in(Str(k), CREATE_QUERY_KEYS) }), is-some)
+  profile get(compacted, "profile")
+  cond {
+    or(not(is-map(profile)), is-empty(profile)) => {
+      err("okta: create-user requires a non-empty profile Map; nothing was sent")
+    }
+    => {
+      {
+        method: "POST",
+        path: "/users",
+        query: q,
+        body: compacted
+      }
+    }
+  }
+}
+
+update-user-request
+meta {
+    doc: """
+    Pure request descriptor `{method, path, query, body}` for partial user
+    updates (`POST /api/v1/users/{id}`). Compacts `params` to drop nulls so
+    unset optional attributes are not overwritten; rejects blank user IDs or
+    empty payloads. Exposed for testing.
+
+    **Example**
+
+    ```hot
+    req ::okta::users/update-user-request("00u123", {profile: {title: "Staff Engineer", nickName: null}})
+    req.method  // "POST"
+    req.path    // "/users/00u123"
+    req.body    // {profile: {title: "Staff Engineer"}}
+    ```
+    """
+}
+fn (user-id: Str, params: Map): Map {
+  uid non-blank(user-id)
+  compacted ::api/compact(untype(params))
+  cond {
+    is-null(uid) => { err("okta: update-user requires a non-blank user-id; nothing was sent") }
+    or(not(is-map(compacted)), is-empty(compacted)) => {
+      err("okta: update-user requires at least one non-null field to update; nothing was sent")
+    }
+    => {
+      {
+        method: "POST",
+        path: `/users/${seg(uid)}`,
+        query: {},
+        body: compacted
+      }
+    }
+  }
+}
+
+lifecycle-request
+meta {
+    doc: """
+    Pure request descriptor `{method, path, query, body}` for a user lifecycle
+    transition (`suspend`, `unsuspend`, `deactivate`). Exposed for testing.
+
+    **Example**
+
+    ```hot
+    req ::okta::users/lifecycle-request("00u123", "deactivate", {sendEmail: true})
+    req.path   // "/users/00u123/lifecycle/deactivate"
+    req.query  // {sendEmail: true}
+    ```
+    """
+}
+fn (user-id: Str, action: Str, query: Map): Map {
+  uid non-blank(user-id)
+  cond {
+    is-null(uid) => { err(`okta: ${action} requires a non-blank user-id; nothing was sent`) }
+    => {
+      {
+        method: "POST",
+        path: `/users/${seg(uid)}/lifecycle/${seg(action)}`,
+        query: filter-vals(untype(query), is-some),
+        body: null
+      }
+    }
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Read and list operations
+// ---------------------------------------------------------------------------
+
+list-users
+meta {
+    doc: """
+    GET /api/v1/users - List one page of users.
+
+    `params` supports:
+    - `filter`: SCIM filter expression (e.g. `status eq "SUSPENDED"`)
+    - `search`: Okta expression query (e.g. `profile.department eq "Engineering"`)
+    - `q`: substring search against `firstName`, `lastName`, and `email`
+    - `limit`: page size (Okta default 200)
+    - `after`: opaque pagination cursor from a previous `Page.after`
+    - `sortBy`, `sortOrder`: optional sort fields
+
+    Returns a `Page` (`{items, next-link, after}`).
+
+    **Example**
+
+    ```hot
+    page ::okta::users/list-users({filter: "status eq \"ACTIVE\"", limit: 50})
+    map(page.items, %.id)
+    ```
+    """
+}
+fn
+(): Page {
+  list-users({}, {})
+},
+(params: Map): Page {
+  list-users(params, {})
+},
+(params: Map, opts: Map): Page {
+  req list-users-request(params)
+  ::api/list-page(req.path, req.query, opts)
+}
+
+list-all-users
+meta {
+    doc: """
+    Follow RFC 5988 `Link: rel="next"` headers on `GET /api/v1/users` and
+    return up to `max` users (default `::okta::api/DEFAULT_MAX_ITEMS`).
+
+    **Example**
+
+    ```hot
+    suspended ::okta::users/list-all-users({filter: "status eq \"SUSPENDED\""}, 500)
+    map(suspended, %.profile.login)
+    ```
+    """
+}
+fn
+(): Vec {
+  list-all-users({}, ::api/DEFAULT_MAX_ITEMS, {})
+},
+(params: Map): Vec {
+  list-all-users(params, ::api/DEFAULT_MAX_ITEMS, {})
+},
+(params: Map, max: Int): Vec {
+  list-all-users(params, max, {})
+},
+(params: Map, opts: Map): Vec {
+  list-all-users(params, ::api/DEFAULT_MAX_ITEMS, opts)
+},
+(params: Map, max: Int, opts: Map): Vec {
+  req list-users-request(params)
+  ::api/collect(req.path, req.query, max, opts)
+}
+
+get-user
+meta {
+    doc: """
+    GET /api/v1/users/{id} - Fetch one user by Okta user ID (`00u...`), login,
+    or login shortname.
+
+    **Example**
+
+    ```hot
+    user ::okta::users/get-user("00u1234567890abcdef")
+    user.status
+    ```
+    """
+}
+fn
+(user-id: Str): Map {
+  get-user(user-id, {})
+},
+(user-id: Str, opts: Map): Map {
+  uid non-blank(user-id)
+  cond {
+    is-null(uid) => { err("okta: get-user requires a non-blank user-id; nothing was sent") }
+    => { ::api/send("GET", `/users/${seg(uid)}`, {}, null, opts) }
+  }
+}
+
+list-user-groups
+meta {
+    doc: """
+    GET /api/v1/users/{id}/groups - List groups that the user belongs to.
+    `params` supports `limit` and `after`. Returns a `Page`.
+
+    **Example**
+
+    ```hot
+    page ::okta::users/list-user-groups("00u1234567890abcdef")
+    map(page.items, %.profile.name)
+    ```
+    """
+}
+fn
+(user-id: Str): Page {
+  list-user-groups(user-id, {}, {})
+},
+(user-id: Str, params: Map): Page {
+  list-user-groups(user-id, params, {})
+},
+(user-id: Str, params: Map, opts: Map): Page {
+  uid non-blank(user-id)
+  cond {
+    is-null(uid) => { err("okta: list-user-groups requires a non-blank user-id; nothing was sent") }
+    => {
+      query clean-after(filter-vals(filter-keys(untype(params), (k) { in(Str(k), ["limit", "after"]) }), is-some))
+      ::api/list-page(`/users/${seg(uid)}/groups`, query, opts)
+    }
+  }
+}
+
+list-user-roles
+meta {
+    doc: """
+    GET /api/v1/users/{id}/roles - List administrator roles assigned to a user.
+    `params` supports `expand` (e.g. `{expand: "targets/groups"}`).
+
+    **Example**
+
+    ```hot
+    roles ::okta::users/list-user-roles("00u1234567890abcdef")
+    map(roles, %.type)
+    ```
+    """
+}
+fn
+(user-id: Str): Vec {
+  list-user-roles(user-id, {}, {})
+},
+(user-id: Str, params: Map): Vec {
+  list-user-roles(user-id, params, {})
+},
+(user-id: Str, params: Map, opts: Map): Vec {
+  uid non-blank(user-id)
+  cond {
+    is-null(uid) => { err("okta: list-user-roles requires a non-blank user-id; nothing was sent") }
+    => {
+      query filter-vals(untype(params), is-some)
+      ::api/send("GET", `/users/${seg(uid)}/roles`, query, null, opts)
+    }
+  }
+}
+
+list-user-apps
+meta {
+    doc: """
+    GET /api/v1/users/{id}/appLinks - List application links assigned to a user.
+    `params` supports `showAll` (`true` to include hidden apps).
+
+    **Example**
+
+    ```hot
+    apps ::okta::users/list-user-apps("00u1234567890abcdef")
+    map(apps, %.label)
+    ```
+    """
+}
+fn
+(user-id: Str): Vec {
+  list-user-apps(user-id, {}, {})
+},
+(user-id: Str, params: Map): Vec {
+  list-user-apps(user-id, params, {})
+},
+(user-id: Str, params: Map, opts: Map): Vec {
+  uid non-blank(user-id)
+  cond {
+    is-null(uid) => { err("okta: list-user-apps requires a non-blank user-id; nothing was sent") }
+    => {
+      query filter-vals(untype(params), is-some)
+      ::api/send("GET", `/users/${seg(uid)}/appLinks`, query, null, opts)
+    }
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Mutations and lifecycle
+// ---------------------------------------------------------------------------
+
+create-user
+meta {
+    doc: """
+    POST /api/v1/users - Create a new Okta user.
+
+    `params` must contain a `profile` Map (e.g. `firstName`, `lastName`,
+    `email`, `login`) and may include `credentials`, `groupIds`, `type`, plus
+    optional query flags `activate` (`true`/`false`), `provider`, and
+    `nextLogin`. The 3-arity form accepts `body`, `query`, and `opts`
+    separately.
+
+    **Example**
+
+    ```hot
+    user ::okta::users/create-user({
+      profile: {
+        firstName: "Ada",
+        lastName: "Lovelace",
+        email: "ada@acme.com",
+        login: "ada@acme.com"
+      },
+      activate: false
+    })
+    user.id
+    ```
+    """
+}
+fn
+(params: Map): Map {
+  create-user(params, {})
+},
+(params: Map, opts: Map): Map {
+  req create-user-request(params)
+  if(is-err(req), req, ::api/send(req.method, req.path, req.query, req.body, opts))
+},
+(body: Map, query: Map, opts: Map): Map {
+  req create-user-request(body, query)
+  if(is-err(req), req, ::api/send(req.method, req.path, req.query, req.body, opts))
+}
+
+update-user
+meta {
+    doc: """
+    POST /api/v1/users/{id} - Partially update a user's profile or credentials.
+    Fields omitted (or `null`) are preserved. For full replacement (`PUT`), use
+    `::okta::api/call("PUT", "/users/{id}", ...)`.
+
+    **Example**
+
+    ```hot
+    updated ::okta::users/update-user("00u1234567890abcdef", {
+      profile: {department: "Security"}
+    })
+    updated.profile.department
+    ```
+    """
+}
+fn
+(user-id: Str, params: Map): Map {
+  update-user(user-id, params, {})
+},
+(user-id: Str, params: Map, opts: Map): Map {
+  req update-user-request(user-id, params)
+  if(is-err(req), req, ::api/send(req.method, req.path, req.query, req.body, opts))
+}
+
+suspend-user
+meta {
+    doc: """
+    POST /api/v1/users/{id}/lifecycle/suspend - Temporarily suspend an `ACTIVE`
+    user (blocks sign-in while preserving group and app assignments).
+
+    **Example**
+
+    ```hot
+    ::okta::users/suspend-user("00u1234567890abcdef")
+    ```
+    """
+}
+fn
+(user-id: Str): Any {
+  suspend-user(user-id, {})
+},
+(user-id: Str, opts: Map): Any {
+  req lifecycle-request(user-id, "suspend", {})
+  if(is-err(req), req, ::api/send(req.method, req.path, req.query, req.body, opts))
+}
+
+unsuspend-user
+meta {
+    doc: """
+    POST /api/v1/users/{id}/lifecycle/unsuspend - Restore a `SUSPENDED` user
+    back to `ACTIVE`.
+
+    **Example**
+
+    ```hot
+    ::okta::users/unsuspend-user("00u1234567890abcdef")
+    ```
+    """
+}
+fn
+(user-id: Str): Any {
+  unsuspend-user(user-id, {})
+},
+(user-id: Str, opts: Map): Any {
+  req lifecycle-request(user-id, "unsuspend", {})
+  if(is-err(req), req, ::api/send(req.method, req.path, req.query, req.body, opts))
+}
+
+deactivate-user
+meta {
+    doc: """
+    POST /api/v1/users/{id}/lifecycle/deactivate - Transition an `ACTIVE` or
+    `SUSPENDED` user to `DEPROVISIONED` and revoke app access. Pass `send-email`
+    (`true`/`false`) to control Okta's `sendEmail` query parameter (default
+    omitted, which Okta treats as `false`).
+
+    **Example**
+
+    ```hot
+    ::okta::users/deactivate-user("00u1234567890abcdef")
+    ::okta::users/deactivate-user("00u1234567890abcdef", true)
+    ```
+    """
+}
+fn
+(user-id: Str): Any {
+  deactivate-user(user-id, {})
+},
+(user-id: Str, send-email: Bool): Any {
+  deactivate-user(user-id, send-email, {})
+},
+(user-id: Str, opts: Map): Any {
+  req lifecycle-request(user-id, "deactivate", {})
+  if(is-err(req), req, ::api/send(req.method, req.path, req.query, req.body, opts))
+},
+(user-id: Str, send-email: Bool, opts: Map): Any {
+  req lifecycle-request(user-id, "deactivate", {sendEmail: send-email})
+  if(is-err(req), req, ::api/send(req.method, req.path, req.query, req.body, opts))
+}

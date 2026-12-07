@@ -1,0 +1,229 @@
+::microsoft::graph::test::directory-audits ns
+meta ["test"]
+
+// Hermetic unit tests for ::microsoft::graph::directory-audits: paths,
+// OData $filter construction, query building, audit normalization, and
+// per-call credential guards.
+
+::audits ::microsoft::graph::directory-audits
+::api ::microsoft::graph::api
+
+test-audit-path
+meta ["test"] fn () {
+    assert-eq("/auditLogs/directoryAudits/Directory_abc-123", ::audits/audit-path("Directory_abc-123"))
+    assert-eq("/auditLogs/directoryAudits/id%2Fwith%20space", ::audits/audit-path("id/with space"))
+}
+
+test-audits-filter
+meta ["test"] fn () {
+    assert-eq("activityDateTime ge 2026-06-01T00:00:00Z", ::audits/audits-filter("2026-06-01T00:00:00Z"))
+    assert-eq("activityDateTime ge 2026-06-01T00:00:00Z", ::audits/audits-filter(" 2026-06-01T00:00:00Z ", {}))
+
+    combined ::audits/audits-filter("2026-06-01T00:00:00Z", {
+        category: "UserManagement",
+        activity: "Update user",
+        result: "success"
+    })
+    assert-eq(
+        "activityDateTime ge 2026-06-01T00:00:00Z and category eq 'UserManagement' and activityDisplayName eq 'Update user' and result eq 'success'",
+        combined
+    )
+
+    // Optional upper bound (`until`) and `activity-display-name` alias
+    bounded ::audits/audits-filter("2026-06-01T00:00:00Z", {
+        until: "2026-06-02T00:00:00Z",
+        activity-display-name: "Add member to group"
+    })
+    assert-eq(
+        "activityDateTime ge 2026-06-01T00:00:00Z and activityDateTime le 2026-06-02T00:00:00Z and activityDisplayName eq 'Add member to group'",
+        bounded
+    )
+
+    // Without since-iso
+    assert-eq("category eq 'RoleManagement' and result eq 'failure'", ::audits/audits-filter(null, {category: "RoleManagement", result: "failure"}))
+
+    // Single quotes in string literals are escaped as ''
+    escaped ::audits/audits-filter(null, {activity: "Reset user's password"})
+    assert-eq("activityDisplayName eq 'Reset user''s password'", escaped)
+
+    // Combining with raw filter preserves precedence with parentheses
+    with-raw ::audits/audits-filter("2026-06-01T00:00:00Z", {filter: "result eq 'failure' or result eq 'timeout'"})
+    assert-eq("activityDateTime ge 2026-06-01T00:00:00Z and (result eq 'failure' or result eq 'timeout')", with-raw)
+    assert-eq("loggedByService eq 'Core Directory'", ::audits/audits-filter(null, {filter: "loggedByService eq 'Core Directory'"}))
+
+    // Blank / absent clauses return null
+    assert(is-null(::audits/audits-filter(null, {})))
+    assert(is-null(::audits/audits-filter("", {category: "  ", activity: null, result: ""})))
+}
+
+test-build-audits-query
+meta ["test"] fn () {
+    q ::audits/build-audits-query("2026-06-01T00:00:00Z", {
+        category: "UserManagement",
+        activity: "Delete user",
+        result: "success",
+        orderby: "activityDateTime desc",
+        token: "secret-tok"
+    })
+    assert-eq(999, q.top, "defaults top to 999")
+    assert-eq("secret-tok", q.token, "preserves credential keys for api/collect-pages")
+    assert-eq("activityDateTime desc", q.orderby)
+    assert-eq(
+        "activityDateTime ge 2026-06-01T00:00:00Z and category eq 'UserManagement' and activityDisplayName eq 'Delete user' and result eq 'success'",
+        q.filter
+    )
+    assert(not(in("category", keys(q))), "local filter shorthands are stripped")
+    assert(not(in("activity", keys(q))))
+    assert(not(in("result", keys(q))))
+
+    // Encoded query string contains only OData keys (no local shorthands or credentials)
+    qs ::api/query-string(q)
+    assert(contains(qs, "$filter="))
+    assert(contains(qs, "$orderby="))
+    assert(contains(qs, "$top=999"))
+    assert(not(contains(qs, "secret-tok")))
+    assert(not(contains(qs, "category=")))
+
+    // Explicit top or $top is preserved
+    assert-eq(50, ::audits/build-audits-query(null, {top: 50}).top)
+    dollar ::audits/build-audits-query(null, {"$top": 25})
+    assert-eq(25, get(dollar, "$top"))
+    assert(not(in("top", keys(dollar))))
+}
+
+test-summarize-audit-user-initiated
+meta ["test"] fn () {
+    entry {
+        id: "Directory_2f81014e",
+        category: "GroupManagement",
+        correlationId: "da159bfb",
+        result: "success",
+        resultReason: "Successfully added member to group",
+        activityDisplayName: "Add member to group",
+        activityDateTime: "2026-06-07T21:20:02.7215374Z",
+        loggedByService: "Core Directory",
+        operationType: "Add",
+        initiatedBy: {
+            user: {
+                id: "admin-1",
+                displayName: "Audry Oliver",
+                userPrincipalName: "audry.oliver@contoso.com",
+                ipAddress: "192.0.2.1"
+            },
+            app: null
+        },
+        targetResources: [
+            {
+                id: "grp-1",
+                displayName: "Engineering",
+                type: "Group",
+                userPrincipalName: null,
+                groupType: "unifiedGroups",
+                modifiedProperties: [
+                    {displayName: "Group.ObjectID", oldValue: null, newValue: "\"grp-1\""}
+                ]
+            },
+            {
+                id: "usr-1",
+                displayName: "Alex Wilber",
+                type: "User",
+                userPrincipalName: "alex.wilber@contoso.com",
+                groupType: null,
+                modifiedProperties: [
+                    {displayName: "Action Client Name", oldValue: null, newValue: "DirectorySync"}
+                ]
+            }
+        ],
+        additionalDetails: [{key: "User-Agent", value: "Graph"}]
+    }
+
+    s ::audits/summarize-audit(entry)
+    assert-eq("Directory_2f81014e", s.id)
+    assert-eq("2026-06-07T21:20:02.7215374Z", s.activity-date-time)
+    assert-eq("GroupManagement", s.category)
+    assert-eq("Add member to group", s.activity)
+    assert-eq("success", s.result)
+    assert-eq("Add", s.operation-type)
+    assert-eq({
+        kind: "user",
+        id: "admin-1",
+        display-name: "Audry Oliver",
+        upn: "audry.oliver@contoso.com",
+        ip-address: "192.0.2.1"
+    }, s.initiated-by)
+    assert-eq(2, length(s.targets))
+    assert-eq({
+        id: "grp-1",
+        type: "Group",
+        display-name: "Engineering",
+        upn: null,
+        group-type: "unifiedGroups"
+    }, first(s.targets))
+    assert-eq("alex.wilber@contoso.com", last(s.targets).upn)
+    assert-eq([
+        {target-id: "grp-1", target-type: "Group", name: "Group.ObjectID", old-value: null, new-value: "\"grp-1\""},
+        {target-id: "usr-1", target-type: "User", name: "Action Client Name", old-value: null, new-value: "DirectorySync"}
+    ], s.modified-properties)
+}
+
+test-summarize-audit-app-initiated-and-minimal
+meta ["test"] fn () {
+    app-entry {
+        id: "Directory_app_1",
+        activityDateTime: "2026-06-08T00:00:00Z",
+        category: "UserManagement",
+        activityDisplayName: "Disable account",
+        result: "success",
+        operationType: "Update",
+        initiatedBy: {
+            user: null,
+            app: {
+                appId: "app-client-1",
+                servicePrincipalId: "sp-1",
+                displayName: "HR Provisioning"
+            }
+        },
+        targetResources: [
+            {
+                id: "usr-9",
+                type: "User",
+                displayName: "Jordan Lee",
+                userPrincipalName: "jordan@contoso.com",
+                modifiedProperties: [
+                    {displayName: "AccountEnabled", oldValue: "[true]", newValue: "[false]"}
+                ]
+            }
+        ]
+    }
+
+    s ::audits/summarize-audit(app-entry)
+    assert-eq({
+        kind: "app",
+        id: "sp-1",
+        app-id: "app-client-1",
+        service-principal-id: "sp-1",
+        display-name: "HR Provisioning"
+    }, s.initiated-by)
+    assert-eq(1, length(s.modified-properties))
+    assert-eq("[false]", first(s.modified-properties).new-value)
+
+    // Minimal entry with missing optional fields and top-level modifiedProperties fallback
+    minimal ::audits/summarize-audit({
+        id: "Directory_min",
+        modifiedProperties: [{displayName: "Role", oldValue: "None", newValue: "Reader"}]
+    })
+    assert-eq("Directory_min", minimal.id)
+    assert(is-null(minimal.initiated-by))
+    assert-eq([], minimal.targets)
+    assert-eq([{target-id: null, target-type: null, name: "Role", old-value: "None", new-value: "Reader"}], minimal.modified-properties)
+}
+
+test-audit-calls-enforce-credential-guards
+meta ["test"] fn () {
+    assert(contains(err-message(::audits/list-audits({token: ""})), "token"))
+    assert(contains(err-message(::audits/list-audits-since("2026-06-01T00:00:00Z", {token: ""})), "token"))
+    assert(contains(err-message(::audits/get-audit("Directory_1", {token: ""})), "token"))
+    url-err ::audits/list-audits({graph-url: "https://proxy.example.com"})
+    assert(is-err(url-err))
+    assert(contains(err-message(url-err), "graph-url"))
+}

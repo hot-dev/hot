@@ -1,0 +1,17 @@
+::hot::pkg ns
+
+hot.pkg.atlassian-core {
+  name: "hot.dev/atlassian-core",
+  version: "0.1.0",
+  hot-min-version: "3.0.2",
+  description: "Atlassian Cloud REST API foundation for Hot: Basic (email + API token) and OAuth 2.0 (3LO) credentials per call or from context, per-run token cache with refresh-token rotation, OAuth consent and accessible-resources helpers, Jira and Confluence error parsing with retry classification, offset and cursor pagination, and Atlassian Document Format (ADF) text extraction and builders for hot.dev/jira and hot.dev/confluence.",
+  author: "Hot Dev",
+  email: "support@hot.dev",
+  license: "Apache-2.0",
+  tags: ["apps"],
+  deps: {
+    "hot.dev/oauth2": "0.2.2"
+  },
+  src-paths: ["src/"],
+  test-paths: ["test/"]
+}

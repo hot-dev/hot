@@ -61,6 +61,7 @@ jwt
 oauth2
 
 # Developer Workflow
+atlassian-core
 github
 linear
 
@@ -86,6 +87,7 @@ deepgram
 elevenlabs
 
 # Business & Fintech
+bamboohr
 cal-com
 plaid
 shopify
@@ -93,6 +95,7 @@ openfigi
 
 # Infrastructure & Platform
 cloudflare
+okta
 sentry
 
 # Model Routers
@@ -141,6 +144,7 @@ middesk
 sumsub
 cipherowl
 ofac
+oig-leie
 uk-sanctions
 eu-sanctions
 un-sanctions
@@ -155,6 +159,7 @@ ecfr
 federal-register
 congress-gov
 regulations-gov
+sam-gov
 legiscan
 cfpb-complaints
 fdic-bankfind

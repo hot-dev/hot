@@ -1,0 +1,32 @@
+::oig-leie::integration::ctx ns
+
+::env ::hot::env
+
+// Optional base-url override for mirrors/proxies; unset values are skipped.
+::hot::ctx/set(filter-vals({
+  "oig-leie.base-url": ::env/get("OIG_LEIE_BASE_URL", "")
+}, (v) { not(is-empty(v)) }))
+
+// Live smoke tests hit public HHS OIG endpoints (no key required), so they only
+// run when OIG_LEIE_LIVE=1 to keep offline/CI runs hermetic.
+
+live
+meta {doc: """True when OIG_LEIE_LIVE=1: the live read-only tests may run."""}
+fn (): Bool {
+  eq(::env/get("OIG_LEIE_LIVE", ""), "1")
+}
+
+fetch-full
+meta {
+    doc: """True when both OIG_LEIE_LIVE=1 and OIG_LEIE_FETCH_FULL=1: also download and parse the ~16 MB UPDATED.csv."""
+}
+fn (): Bool {
+  and(live(), eq(::env/get("OIG_LEIE_FETCH_FULL", ""), "1"))
+}
+
+skip
+meta {doc: """Record a skip and pass."""}
+fn (why: Str): Bool {
+  println(`oig-leie integration: ${why} - skipping`)
+  assert(true, `skipped: ${why}`)
+}

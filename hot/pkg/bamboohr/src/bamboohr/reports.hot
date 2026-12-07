@@ -1,0 +1,240 @@
+::bamboohr::reports ns
+meta {
+    doc: """
+    BambooHR saved company reports (`GET /reports/{id}?format=JSON`) and
+    ad-hoc custom reports (`POST /reports/custom?format=JSON`).
+
+    Both endpoints return JSON objects shaped as `{title, fields, employees}`.
+    BambooHR requires an exact `Content-Type: application/json` header (with no
+    charset parameter) on `POST /reports/custom`, which `::bamboohr::api` sets
+    automatically. For newer paginated BambooHR Datasets endpoints, use
+    `::bamboohr::api/call` together with `::bamboohr::api/collect-pages`.
+    """
+}
+
+::api ::bamboohr::api
+
+seg ::bamboohr::api/seg
+
+MAX_CUSTOM_REPORT_FIELDS
+meta {
+    doc: """
+    Maximum number of fields allowed in a `POST /reports/custom` request (400).
+
+    **Example**
+
+    ```hot
+    ::bamboohr::reports/MAX_CUSTOM_REPORT_FIELDS  // 400
+    ```
+    """
+}
+400
+
+DEFAULT_REPORT_TITLE
+meta {
+    doc: """
+    Default `title` sent in `POST /reports/custom` when the caller does not
+    specify one.
+
+    **Example**
+
+    ```hot
+    ::bamboohr::reports/DEFAULT_REPORT_TITLE  // "Custom Report"
+    ```
+    """
+}
+"Custom Report"
+
+non-blank
+meta {no-doc: true}
+fn (value: Any): Str? {
+  if(is-str(value), if(is-empty(trim(value)), null, trim(value)), null)
+}
+
+// ---------------------------------------------------------------------------
+// Saved company reports (GET /reports/{id}?format=JSON)
+// ---------------------------------------------------------------------------
+
+get-report-request
+meta {
+    doc: """
+    Pure request spec for `GET /reports/{id}?format=JSON`. Optional `params`
+    accepts `format` (defaults to `"JSON"`), `fd` (`"yes"` or `"no"` for
+    duplicate field formatting), and `onlyCurrent` (`true` or `false`).
+
+    **Example**
+
+    ```hot
+    spec ::bamboohr::reports/get-report-request("42", {onlyCurrent: true})
+    spec.path  // "/reports/42"
+    spec.query  // {format: "JSON", onlyCurrent: true}
+    ```
+    """
+}
+fn
+(id: Str | Int): Map {
+  get-report-request(id, {})
+},
+(id: Str | Int, params: Map): Map {
+  report-id trim(Str(id))
+  cond {
+    is-empty(report-id) => {
+      err("bamboohr: report id is required and cannot be blank; nothing was sent")
+    }
+    => {
+      cleaned ::api/compact(untype(or(params, {})))
+      fmt or(non-blank(get(cleaned, "format")), "JSON")
+      query ::api/compact({...cleaned, format: fmt})
+      {method: "GET", path: `/reports/${seg(report-id)}`, query: query, body: null}
+    }
+  }
+}
+
+get-report
+meta {
+    doc: """
+    `GET /reports/{id}?format=JSON` - Execute a saved BambooHR company report
+    by its numeric report id and return the decoded JSON (`{title, fields,
+    employees}`). Optional `params` accepts `fd` (`"yes"` / `"no"`) and
+    `onlyCurrent` (`true` / `false`).
+
+    **Example**
+
+    ```hot
+    report ::bamboohr::reports/get-report("42", {onlyCurrent: true})
+    ::bamboohr::reports/report-records(report)
+    ```
+    """
+}
+fn
+(id: Str | Int): Map {
+  get-report(id, {}, {})
+},
+(id: Str | Int, params: Map): Map {
+  get-report(id, params, {})
+},
+(id: Str | Int, params: Map, opts: Map): Map {
+  spec get-report-request(id, params)
+  if(is-err(spec), spec, ::api/send(spec.method, spec.path, spec.query, spec.body, opts))
+}
+
+// ---------------------------------------------------------------------------
+// Ad-hoc custom reports (POST /reports/custom?format=JSON)
+// ---------------------------------------------------------------------------
+
+custom-report-request
+meta {
+    doc: """
+    Pure request spec for `POST /reports/custom?format=JSON`. `fields` is a
+    non-empty list of BambooHR field aliases or custom field ids (max 400).
+    `filters` may hold BambooHR filter keys directly (such as `lastChanged:
+    {includeNull: "no", value: "2026-01-01T00:00:00Z"}` or `employeeIds: [1,
+    2]`), and optionally `title` (body) and `onlyCurrent` (query parameter).
+    Null fields are dropped before encoding.
+
+    **Example**
+
+    ```hot
+    spec ::bamboohr::reports/custom-report-request(
+      ["firstName", "lastName", "workEmail"],
+      {title: "Active Roster", onlyCurrent: true, lastChanged: {includeNull: "no", value: "2026-01-01T00:00:00Z"}}
+    )
+    spec.query  // {format: "JSON", onlyCurrent: true}
+    spec.body.title  // "Active Roster"
+    ```
+    """
+}
+fn
+(fields: Vec<Str>): Map {
+  custom-report-request(fields, {})
+},
+(fields: Vec<Str>, filters: Map): Map {
+  cleaned-fields filter(map(fields, (f) { non-blank(Str(f)) }), is-some)
+  cond {
+    is-empty(cleaned-fields) => {
+      err("bamboohr: run-custom-report requires at least one field; nothing was sent")
+    }
+
+    gt(length(cleaned-fields), MAX_CUSTOM_REPORT_FIELDS) => {
+      err(`bamboohr: run-custom-report accepts at most ${MAX_CUSTOM_REPORT_FIELDS} fields (got ${length(cleaned-fields)}); nothing was sent`)
+    }
+
+    => {
+      compacted ::api/compact(untype(or(filters, {})))
+      title or(non-blank(get(compacted, "title")), DEFAULT_REPORT_TITLE)
+      only-current get(compacted, "onlyCurrent")
+      nested-filters get(compacted, "filters")
+      report-filters cond {
+        is-map(nested-filters) => { nested-filters }
+        => { delete(delete(compacted, "title"), "onlyCurrent") }
+      }
+
+      query ::api/compact({format: "JSON", onlyCurrent: only-current})
+      body ::api/compact({
+        title: title,
+        fields: cleaned-fields,
+        filters: if(is-empty(report-filters), null, report-filters)
+      })
+      {method: "POST", path: "/reports/custom", query: query, body: body}
+    }
+  }
+}
+
+run-custom-report
+meta {
+    doc: """
+    `POST /reports/custom?format=JSON` - Generate an ad-hoc JSON report for the
+    requested `fields` (up to 400 field names or custom field ids) and optional
+    `filters` (`lastChanged`, `employeeIds`, plus optional `title` and
+    `onlyCurrent`). Returns `{title, fields, employees}`.
+
+    **Example**
+
+    ```hot
+    report ::bamboohr::reports/run-custom-report(
+      ["firstName", "lastName", "department", "jobTitle"],
+      {onlyCurrent: true}
+    )
+    ::bamboohr::reports/report-records(report)
+    ```
+    """
+}
+fn
+(fields: Vec<Str>): Map {
+  run-custom-report(fields, {}, {})
+},
+(fields: Vec<Str>, filters: Map): Map {
+  run-custom-report(fields, filters, {})
+},
+(fields: Vec<Str>, filters: Map, opts: Map): Map {
+  spec custom-report-request(fields, filters)
+  if(is-err(spec), spec, ::api/send(spec.method, spec.path, spec.query, spec.body, opts))
+}
+
+// ---------------------------------------------------------------------------
+// Response helpers
+// ---------------------------------------------------------------------------
+
+report-records
+meta {
+    doc: """
+    Extract the list of employee record Maps from a BambooHR report response
+    (`report.employees`, or `report.data` for dataset-shaped responses),
+    returning `[]` when absent.
+
+    **Example**
+
+    ```hot
+    ::bamboohr::reports/report-records({title: "Roster", employees: [{id: "1", firstName: "Ada"}]})
+    // [{id: "1", firstName: "Ada"}]
+    ```
+    """
+}
+fn (report: Any): Vec {
+  cond {
+    not(is-map(report)) => { [] }
+    is-vec(get(report, "employees")) => { get(report, "employees") }
+    is-vec(get(report, "data")) => { get(report, "data") }
+    => { [] }
+  }
+}

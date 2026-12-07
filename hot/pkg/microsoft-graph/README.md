@@ -1,6 +1,6 @@
 # microsoft-graph
 
-The Microsoft Graph v1.0 foundation for Hot, shared by the `microsoft-*` packages ([onedrive](../microsoft-onedrive), [sharepoint](../microsoft-sharepoint)). It resolves Entra ID credentials from context or per call (delegated auth code + PKCE with rotating refresh tokens, app-only with a client secret or a certificate, or a ready access token), mints and caches tokens for the run, targets national clouds, builds OData queries, follows `@odata.nextLink`, sends JSON batches, turns Graph errors into readable `HttpError`s (and tells you which are worth retrying), and manages change-notification subscriptions with webhook validation.
+The Microsoft Graph v1.0 foundation for Hot, shared by the `microsoft-*` packages ([onedrive](../microsoft-onedrive), [sharepoint](../microsoft-sharepoint)). It resolves Entra ID credentials from context or per call (delegated auth code + PKCE with rotating refresh tokens, app-only with a client secret or a certificate, or a ready access token), mints and caches tokens for the run, targets national clouds, builds OData queries, follows `@odata.nextLink`, sends JSON batches, turns Graph errors into readable `HttpError`s (and tells you which are worth retrying), manages change-notification subscriptions with webhook validation, and provides Entra ID directory lifecycle sync (`/users/delta`, groups, directory roles) and directory audit log queries (`/auditLogs/directoryAudits`).
 
 You rarely call it directly for files: the service packages use it for every request. Reach for it to run the sign-in flow, to act for many users or tenants from one app, to subscribe to change notifications, or to call any Graph endpoint that has no package yet.
 
@@ -10,7 +10,7 @@ Add it to your project's deps in `hot.hot` (the service packages pull it in for 
 
 ```hot
 hot.project.my-app.deps {
-  "hot.dev/microsoft-graph": "0.1.2"
+  "hot.dev/microsoft-graph": "0.1.3"
 }
 ```
 
@@ -130,7 +130,7 @@ Minted tokens are cached in the run's execution context with `::hot::ctx/set-sec
 
 ## Permissions and admin consent
 
-Graph permissions are either **delegated** (the app acts as the signed-in user, limited to what they can see) or **application** (app-only, tenant-wide). `User.Read`, `Files.Read`, `Files.ReadWrite` and, in most tenants, `Files.Read.All` and `Sites.Read.All` delegated permissions can be consented by users. **Every application permission needs a tenant admin's consent**, as do `Sites.Selected`, `Sites.FullControl.All` and the other `*.Selected` scopes. For least-privilege app-only access to SharePoint, see [`Sites.Selected`](../microsoft-sharepoint/README.md#least-privilege-app-only-access).
+Graph permissions are either **delegated** (the app acts as the signed-in user, limited to what they can see) or **application** (app-only, tenant-wide). `User.Read`, `Files.Read`, `Files.ReadWrite` and, in most tenants, `Files.Read.All` and `Sites.Read.All` delegated permissions can be consented by users. **Every application permission needs a tenant admin's consent**, as do `Sites.Selected`, `Sites.FullControl.All` and the other `*.Selected` scopes. For directory lifecycle and audit queries, grant `User.Read.All` (plus `User-LifeCycleInfo.Read.All` when selecting `employeeLeaveDateTime`), `GroupMember.Read.All` or `Group.Read.All`, `RoleManagement.Read.Directory`, and `AuditLog.Read.All` (or `Directory.Read.All`). For least-privilege app-only access to SharePoint, see [`Sites.Selected`](../microsoft-sharepoint/README.md#least-privilege-app-only-access).
 
 ## Test tenants
 
@@ -143,14 +143,24 @@ Graph permissions are either **delegated** (the app acts as the signed-in user, 
 ```hot
 ::api ::microsoft::graph::api
 ::users ::microsoft::graph::users
+::audits ::microsoft::graph::directory-audits
 
 me ::users/me()
 
+// Incremental user directory sync with lifecycle attributes and @removed tombstones
+delta ::users/delta-users(null, {select: ::users/USER_LIFECYCLE_SELECT})
+next-delta ::users/delta-users(delta.delta-link, {})
+
+// User memberships, groups, and directory roles
+memberships ::users/list-member-of("alex@contoso.com", {}, 100)
+roles ::users/list-directory-roles()
+
+// Directory audit logs since a timestamp, normalized
+raw-audits ::audits/list-audits-since("2026-06-01T00:00:00Z", {category: "UserManagement", result: "success"}, 200)
+summaries map(raw-audits, ::audits/summarize-audit)
+
 // Any endpoint: OData options in opts, ConsistencyLevel added when needed
 people ::api/get-json("/users", {select: ["id", "displayName", "mail"], search: "displayName:alex", count: true, top: 25})
-
-// Every page, or at most a limit
-groups ::api/collect-pages("/groups", {select: "id,displayName", top: 999}, 2000)
 
 // Raw request: the HttpResponse, non-2xx included
 response ::api/request("GET", ::api/with-query("/me/drive", {select: "id,quota"}), {})
@@ -166,7 +176,9 @@ response ::api/request("GET", ::api/with-query("/me/drive", {select: "id,quota"}
 
 **`::microsoft::graph::subscriptions`**: `create-subscription`, `get-subscription`, `list-subscriptions`, `renew-subscription`, `reauthorize-subscription`, `delete-subscription`, `max-expiration-minutes`, `expiration-for`, `build-subscription`, `validation-response`, `validation-token`, `accepted`, `parse-notifications`, `verify-notifications`, `change-notifications`, `lifecycle-notifications`, `needs-reauthorization`, `needs-resync`.
 
-**`::microsoft::graph::users`**: `me`, `get-user`, `list-users`, `user-path`.
+**`::microsoft::graph::users`**: `USER_SELECT`, `USER_LIFECYCLE_SELECT`, `me`, `get-user`, `list-users`, `user-path`, `delta-users`, `delta-users-path`, `parse-delta-page`, `is-removed`, `collect-delta-users`, `list-member-of`, `member-of-path`, `list-groups`, `group-path`, `list-group-members`, `group-members-path`, `list-directory-roles`, `directory-role-path`, `list-role-members`, `role-members-path`.
+
+**`::microsoft::graph::directory-audits`**: `list-audits`, `list-audits-since`, `get-audit`, `audit-path`, `audits-filter`, `build-audits-query`, `summarize-audit`.
 
 ## OData queries and paging
 
@@ -270,6 +282,8 @@ Tokens, secrets, private keys and `clientState` are never logged or put in error
 
 - National clouds need their own app registration, and tokens are not interchangeable between clouds; personal Microsoft accounts only exist in the global cloud.
 - App-only tokens have no `/me`: address users by id or user principal name.
+- Directory delta tokens (`/users/delta`) expire after 7 days of inactivity (`410 Gone` / `syncStateNotFound`): restart with `cursor: null` to re-establish a baseline. Treat `@odata.deltaLink` as an opaque URL.
+- `GET /directoryRoles` and `GET /directoryRoles/{id}/members` do not support `$top` in Microsoft Graph v1.0, and `GET /auditLogs/directoryAudits/{id}` does not accept OData query parameters.
 - `$search` and `$count` on directory objects need `ConsistencyLevel: eventual` (added automatically); `$filter` support varies by resource.
 - Hot's HTTP client caps each response at `http.max-response-bytes` (16 MiB by default); the OneDrive package handles large downloads with Range requests.
 - No Microsoft sales contract is needed: Graph is included with Microsoft 365 / Entra ID. Some APIs (Teams export, some security APIs) are metered or licensed separately and are not wrapped here.

@@ -1,0 +1,913 @@
+::oig-leie ns
+meta {
+    ctx: {"oig-leie.base-url": {required: false, secret: false}},
+    doc: """
+    **Fetch only.** This package fetches and parses the list. It does
+    not screen names and it stores nothing. List data alone is not a
+    clearance decision. Under the Privacy Act, HHS OIG omits Social Security
+    Numbers (SSNs) and Employer Identification Numbers (EINs) from bulk CSV
+    downloads; any potential match must be verified through the OIG Online
+    Searchable Database (`https://exclusions.oig.hhs.gov/`).
+
+    The HHS Office of Inspector General (OIG) List of Excluded Individuals and
+    Entities (LEIE) (`oig-leie`), published as a free public CSV with no account
+    or API key:
+
+    - **Full database (`UPDATED.csv`)**: all currently active exclusions
+      (reinstated parties are removed), refreshed monthly (about 83,000+ rows,
+      ~16 MB). `fetch` downloads and parses it into `Entry` records, with
+      Range-chunked fallback if the file exceeds `http.max-response-bytes`.
+    - **Monthly supplements (`YYMMEXCL.csv` / `YYMMREIN.csv`)**: incremental
+      monthly additions (`"add"`) and reinstatements (`"rein"`), archived on
+      oig.hhs.gov for the previous 12 months. OIG recommends downloading the
+      full `UPDATED.csv` each month rather than layering supplements.
+
+    **Versioning**: `current-version` sends a single HTTP HEAD request and
+    returns `ETag` or `Last-Modified` without downloading the CSV. Pass the
+    held version to `fetch(known-version)` to skip downloading when unchanged.
+
+    **Example**
+
+    ```hot
+    out ::oig-leie/fetch()
+    out.version
+    first(out.entries).name
+    ```
+    """
+}
+
+::re ::hot::regex
+::http ::oig-leie::http
+
+SOURCE
+meta {
+    doc: """
+    Source identifier attached to every parsed `Entry` and fetch result
+    (`"oig-leie"`).
+
+    **Example**
+
+    ```hot
+    ::oig-leie/SOURCE  // "oig-leie"
+    ```
+    """
+}
+"oig-leie"
+
+LIST_NAME
+meta {
+    doc: """
+    Human-readable name of the HHS OIG LEIE publication.
+
+    **Example**
+
+    ```hot
+    ::oig-leie/LIST_NAME
+    ```
+    """
+}
+"HHS OIG List of Excluded Individuals/Entities (LEIE)"
+
+BASE_URL
+meta {
+    doc: """
+    Default HHS OIG downloadables base URL.
+
+    **Example**
+
+    ```hot
+    ::oig-leie/BASE_URL  // "https://oig.hhs.gov/exclusions/downloadables"
+    ```
+    """
+}
+"https://oig.hhs.gov/exclusions/downloadables"
+
+UPDATED_FILE
+meta {
+    doc: """
+    Filename of the full active LEIE CSV database (`"UPDATED.csv"`).
+
+    **Example**
+
+    ```hot
+    ::oig-leie/UPDATED_FILE  // "UPDATED.csv"
+    ```
+    """
+}
+"UPDATED.csv"
+
+SEARCH_URL
+meta {
+    doc: """
+    Official HHS OIG Online Searchable Database URL for SSN/EIN match
+    verification.
+
+    **Example**
+
+    ```hot
+    ::oig-leie/SEARCH_URL  // "https://exclusions.oig.hhs.gov/"
+    ```
+    """
+}
+"https://exclusions.oig.hhs.gov/"
+
+COLUMNS
+meta {
+    doc: """
+    The exact 18 column headers of HHS OIG LEIE CSV files in order.
+
+    **Example**
+
+    ```hot
+    length(::oig-leie/COLUMNS)  // 18
+    first(::oig-leie/COLUMNS)  // "LASTNAME"
+    ```
+    """
+}
+[
+  "LASTNAME",
+  "FIRSTNAME",
+  "MIDNAME",
+  "BUSNAME",
+  "GENERAL",
+  "SPECIALTY",
+  "UPIN",
+  "NPI",
+  "DOB",
+  "ADDRESS",
+  "CITY",
+  "STATE",
+  "ZIP",
+  "EXCLTYPE",
+  "EXCLDATE",
+  "REINDATE",
+  "WAIVERDATE",
+  "WVRSTATE"
+]
+
+SUPPLEMENT_KINDS
+meta {
+    doc: """
+    Canonical monthly supplement kinds accepted by `supplement-url` and
+    `fetch-supplement`: `"add"` (new exclusions, `YYMMEXCL.csv`) and `"rein"`
+    (reinstatements, `YYMMREIN.csv`). `"excl"` is also accepted as an alias for
+    `"add"`.
+
+    **Example**
+
+    ```hot
+    ::oig-leie/SUPPLEMENT_KINDS  // ["add", "rein"]
+    ```
+    """
+}
+["add", "rein"]
+
+EXCLUSION_TYPES
+meta {
+    doc: """
+    Lookup map from HHS OIG LEIE `EXCLTYPE` statutory exclusion authority codes
+    (Social Security Act Section 1128 / 42 U.S.C. 1320a-7, Section 1128A,
+    Section 1156, and OIG administrative codes) to concise descriptions.
+
+    **Example**
+
+    ```hot
+    get(::oig-leie/EXCLUSION_TYPES, "1128a1")
+    // "Conviction of program-related crimes (42 U.S.C. 1320a-7(a)(1))"
+    ```
+    """
+}
+{
+  "1128a1": "Conviction of program-related crimes (42 U.S.C. 1320a-7(a)(1))",
+  "1128a2": "Conviction relating to patient abuse or neglect (42 U.S.C. 1320a-7(a)(2))",
+  "1128a3": "Felony conviction relating to health care fraud (42 U.S.C. 1320a-7(a)(3))",
+  "1128a4": "Felony conviction relating to controlled substance (42 U.S.C. 1320a-7(a)(4))",
+  "1128b1": "Misdemeanor conviction relating to health care fraud or fraud in a non-health care government program (42 U.S.C. 1320a-7(b)(1))",
+  "1128b2": "Conviction relating to obstruction of an investigation or audit (42 U.S.C. 1320a-7(b)(2))",
+  "1128b3": "Misdemeanor conviction relating to controlled substance (42 U.S.C. 1320a-7(b)(3))",
+  "1128b4": "License revocation, suspension, or surrender (42 U.S.C. 1320a-7(b)(4))",
+  "1128b5": "Exclusion or suspension under federal or state health care program (42 U.S.C. 1320a-7(b)(5))",
+  "1128b6": "Claims for excessive charges, unnecessary services, or substandard care (42 U.S.C. 1320a-7(b)(6))",
+  "1128b7": "Fraud, kickbacks, and other prohibited activities (42 U.S.C. 1320a-7(b)(7))",
+  "1128b8": "Entities controlled by a sanctioned individual (42 U.S.C. 1320a-7(b)(8))",
+  "1128b9": "Failure to disclose required information (42 U.S.C. 1320a-7(b)(9))",
+  "1128b10": "Failure to supply requested information on subcontractors and suppliers (42 U.S.C. 1320a-7(b)(10))",
+  "1128b11": "Failure to supply payment information (42 U.S.C. 1320a-7(b)(11))",
+  "1128b12": "Failure to grant immediate access (42 U.S.C. 1320a-7(b)(12))",
+  "1128b13": "Failure to take corrective action (42 U.S.C. 1320a-7(b)(13))",
+  "1128b14": "Default on health education loan or scholarship obligations (42 U.S.C. 1320a-7(b)(14))",
+  "1128b15": "Individuals controlling a sanctioned entity (42 U.S.C. 1320a-7(b)(15))",
+  "1128b16": "Making false statements or misrepresentations of material fact (42 U.S.C. 1320a-7(b)(16))",
+  "1128c3Gi": "Conviction of two mandatory exclusion offenses; 10-year minimum period (42 U.S.C. 1320a-7(c)(3)(G)(i))",
+  "1128c3Gii": "Conviction of three or more mandatory exclusion offenses; permanent exclusion (42 U.S.C. 1320a-7(c)(3)(G)(ii))",
+  "1128Aa": "Civil monetary penalties and assessments (42 U.S.C. 1320a-7a)",
+  "1156": "Failure to meet statutory obligations of practitioners and providers (QIO recommendation; 42 U.S.C. 1320c-5)",
+  "1160": "Peer Review Organization recommendation (legacy code superseded by Section 1156)",
+  "BRCH SA": "Breach of settlement agreement",
+  "BRCH IA": "Breach of integrity agreement",
+  "BRCH CIA": "Breach of corporate integrity agreement"
+}
+
+EntryKind
+meta {
+    doc: """
+    Whether an LEIE record represents an `"individual"` (personal name columns
+    populated) or an `"entity"` (business name only).
+    """
+}
+type "individual" | "entity"
+
+Entry
+meta {
+    doc: """
+    One normalized HHS OIG LEIE record parsed from an 18-column CSV row.
+
+    **Fields**
+    - `source` — `"oig-leie"`
+    - `kind` — `"individual"` or `"entity"`
+    - `name` — display name (`"LASTNAME, FIRSTNAME MIDNAME"` for individuals, or
+      `business-name` for entities)
+    - `last-name`, `first-name`, `middle-name` — individual name columns (`null`
+      for entities)
+    - `business-name` — `BUSNAME` column (`null` for individuals without a DBA)
+    - `general`, `specialty` — general category and specialty columns
+    - `upin` — legacy Unique Physician Identification Number (`null` when blank
+      or all zeros)
+    - `npi` — 10-digit National Provider Identifier (`"0000000000"` normalized
+      to `null`)
+    - `dob` — date of birth normalized to ISO `YYYY-MM-DD`, or `null`
+    - `address`, `city`, `state`, `zip` — address fields (`zip` kept as `Str` to
+      preserve leading zeros)
+    - `excl-type` — statutory exclusion authority code (see `EXCLUSION_TYPES`)
+    - `excl-date` — effective exclusion date as ISO `YYYY-MM-DD`, or `null`
+    - `rein-date` — reinstatement date as ISO `YYYY-MM-DD` (`"00000000"` ->
+      `null`)
+    - `waiver-date` — waiver date as ISO `YYYY-MM-DD` (`"00000000"` -> `null`)
+    - `waiver-state` — 2-letter state associated with a waiver, or `null`
+    """
+}
+type {
+    source: Str,
+    kind: EntryKind,
+    name: Str,
+    last-name: Str?,
+    first-name: Str?,
+    middle-name: Str?,
+    business-name: Str?,
+    general: Str?,
+    specialty: Str?,
+    upin: Str?,
+    npi: Str?,
+    dob: Str?,
+    address: Str?,
+    city: Str?,
+    state: Str?,
+    zip: Str?,
+    excl-type: Str?,
+    excl-date: Str?,
+    rein-date: Str?,
+    waiver-date: Str?,
+    waiver-state: Str?
+}
+
+// ---------------------------------------------------------------------------
+// URLs
+// ---------------------------------------------------------------------------
+
+pad2
+meta {no-doc: true}
+fn (n: Int): Str {
+  s Str(n)
+  if(eq(length(s), 1), `0${s}`, s)
+}
+
+normalize-supplement-kind
+meta {no-doc: true}
+fn (kind: Str): Str? {
+  k lowercase(trim(kind))
+  cond {
+    or(eq(k, "add"), eq(k, "excl")) => { "add" }
+    eq(k, "rein") => { "rein" }
+    => { null }
+  }
+}
+
+download-url
+meta {
+    ctx: {"oig-leie.base-url": {required: false, secret: false}},
+    doc: """
+    Download URL for the full active LEIE CSV (`UPDATED.csv`), using `opts` or
+    `oig-leie.base-url` when overridden.
+
+    **Example**
+
+    ```hot
+    ::oig-leie/download-url()
+    // "https://oig.hhs.gov/exclusions/downloadables/UPDATED.csv"
+    ::oig-leie/download-url({base-url: "https://mirror.example/oig/"})
+    // "https://mirror.example/oig/UPDATED.csv"
+    ```
+    """
+}
+fn
+(): Str {
+  download-url({})
+},
+(opts: Map): Str {
+  `${::http/resolve(opts).base-url}/${UPDATED_FILE}`
+}
+
+supplement-url
+meta {
+    ctx: {"oig-leie.base-url": {required: false, secret: false}},
+    doc: """
+    Download URL for one monthly OIG LEIE supplement CSV (`YYMMEXCL.csv` for
+    `"add"` / `"excl"` additions, or `YYMMREIN.csv` for `"rein"`
+    reinstatements). `year` must be a 4-digit year in `2000..2099` and `month`
+    in `1..12`; invalid arguments return an Err. OIG retains only the previous
+    12 months of supplements online.
+
+    **Example**
+
+    ```hot
+    ::oig-leie/supplement-url(2026, 3, "add")
+    // "https://oig.hhs.gov/exclusions/downloadables/2603EXCL.csv"
+    ::oig-leie/supplement-url(2026, 3, "rein")
+    // "https://oig.hhs.gov/exclusions/downloadables/2603REIN.csv"
+    ```
+    """
+}
+fn
+(year: Int, month: Int, kind: Str): Str {
+  supplement-url(year, month, kind, {})
+},
+(year: Int, month: Int, kind: Str, opts: Map): Str {
+  norm normalize-supplement-kind(kind)
+  cond {
+    not(between(year, 2000, 2099)) => { err(`oig-leie: year must be between 2000 and 2099, got ${year}`) }
+    not(between(month, 1, 12)) => { err(`oig-leie: month must be between 1 and 12, got ${month}`) }
+    is-null(norm) => { err(`oig-leie: unknown supplement kind "${kind}"; use "add" or "rein"`) }
+    => {
+      yy pad2(mod(year, 100))
+      mm pad2(month)
+      suffix if(eq(norm, "add"), "EXCL", "REIN")
+      `${::http/resolve(opts).base-url}/${yy}${mm}${suffix}.csv`
+    }
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Normalization & lookups (pure)
+// ---------------------------------------------------------------------------
+
+max-day-in-month
+meta {no-doc: true}
+fn (month: Int): Int {
+  cond {
+    eq(month, 2) => { 29 }
+    in(month, [4, 6, 9, 11]) => { 30 }
+    => { 31 }
+  }
+}
+
+valid-ymd
+meta {no-doc: true}
+fn (y-str: Str, m-str: Str, d-str: Str): Str? {
+  y Int(y-str)
+  m Int(m-str)
+  d Int(d-str)
+  cond {
+    not(between(y, 1800, 2999)) => { null }
+    not(between(m, 1, 12)) => { null }
+    not(between(d, 1, max-day-in-month(m))) => { null }
+    => { `${y-str}-${m-str}-${d-str}` }
+  }
+}
+
+parse-date
+meta {
+    doc: """
+    Normalize an OIG LEIE `YYYYMMDD` date string to ISO `YYYY-MM-DD`, or null
+    for empty values, sentinel zeros (`"00000000"`, `"0"`), or invalid dates
+    (pure). Also accepts an already-formatted `YYYY-MM-DD` date.
+
+    **Example**
+
+    ```hot
+    ::oig-leie/parse-date("19560819")  // "1956-08-19"
+    ::oig-leie/parse-date("00000000")  // null
+    ::oig-leie/parse-date("")  // null
+    ```
+    """
+}
+fn (raw: Str?): Str? {
+  s trim(or(raw, ""))
+  compact ::re/capture(s, "^(\\d{4})(\\d{2})(\\d{2})$")
+  iso ::re/capture(s, "^(\\d{4})-(\\d{2})-(\\d{2})$")
+  cond {
+    is-empty(s) => { null }
+    ::re/is-match(s, "^0+$") => { null }
+    is-some(compact) => { valid-ymd(compact.groups[0], compact.groups[1], compact.groups[2]) }
+    is-some(iso) => { valid-ymd(iso.groups[0], iso.groups[1], iso.groups[2]) }
+    => { null }
+  }
+}
+
+normalize-npi
+meta {
+    doc: """
+    Normalize an OIG LEIE `NPI` column value (pure). OIG fills missing NPIs with
+    `"0000000000"`; blank strings and all-zero placeholders become null.
+
+    **Example**
+
+    ```hot
+    ::oig-leie/normalize-npi("1234567893")  // "1234567893"
+    ::oig-leie/normalize-npi("0000000000")  // null
+    ::oig-leie/normalize-npi("")  // null
+    ```
+    """
+}
+fn (raw: Str?): Str? {
+  s trim(or(raw, ""))
+  cond {
+    is-empty(s) => { null }
+    ::re/is-match(s, "^0+$") => { null }
+    => { s }
+  }
+}
+
+normalize-upin
+meta {no-doc: true}
+fn (raw: Str?): Str? {
+  s trim(or(raw, ""))
+  cond {
+    is-empty(s) => { null }
+    ::re/is-match(s, "^0+$") => { null }
+    => { s }
+  }
+}
+
+describe-exclusion-type
+meta {
+    doc: """
+    Look up the human-readable statutory description for an OIG LEIE `EXCLTYPE`
+    code in `EXCLUSION_TYPES`, or null when the code is unknown or null (pure).
+
+    **Example**
+
+    ```hot
+    ::oig-leie/describe-exclusion-type("1128b4")
+    // "License revocation, suspension, or surrender (42 U.S.C. 1320a-7(b)(4))"
+    ::oig-leie/describe-exclusion-type("unknown")  // null
+    ```
+    """
+}
+fn (code: Str?): Str? {
+  s trim(or(code, ""))
+  if(is-empty(s), null, get(EXCLUSION_TYPES, s))
+}
+
+// ---------------------------------------------------------------------------
+// CSV parsing (pure)
+// ---------------------------------------------------------------------------
+
+CSV_FIELD
+meta {no-doc: true}
+"(?:[ \\t]*\"((?:[^\"]|\"\")*)\"[ \\t]*|([^,\\r\\n]*))"
+
+row-pattern
+meta {
+    doc: """
+    Build a multi-line regex matching one RFC 4180 CSV row of `n` columns
+    (quoted fields may contain commas and doubled quotes `""`). Exposed for
+    testing.
+
+    **Example**
+
+    ```hot
+    ::hot::regex/is-match("\"SMITH, JR.\",JOHN", ::oig-leie/row-pattern(2))  // true
+    ```
+    """
+}
+fn (n: Int): Str {
+  `(?m)^${join(map(range(0, n), (i) { CSV_FIELD }), ",")}\\r?$`
+}
+
+strip-bom
+meta {no-doc: true}
+fn (text: Str): Str {
+  ::re/replace(text, "^\\u{feff}", "")
+}
+
+csv-value
+meta {no-doc: true}
+fn (groups: Vec, i: Int): Str? {
+  quoted get(groups, mul(i, 2))
+  bare get(groups, add(mul(i, 2), 1))
+  raw if(is-some(quoted), ::hot::str/replace(quoted, "\"\"", "\""), or(bare, ""))
+  v trim(raw)
+  if(is-empty(v), null, v)
+}
+
+is-header-row
+meta {no-doc: true}
+fn (row: Vec): Bool {
+  and(
+    gte(length(row), 18),
+    eq(uppercase(or(row[0], "")), "LASTNAME"),
+    eq(uppercase(or(row[13], "")), "EXCLTYPE")
+  )
+}
+
+has-leie-header
+meta {no-doc: true}
+fn (text: Str): Bool {
+  cleaned strip-bom(text)
+  matches ::re/capture-all(cleaned, row-pattern(18))
+  cond {
+    is-empty(matches) => { false }
+    => {
+      m first(matches)
+      row map(range(0, 18), (i) { csv-value(m.groups, i) })
+      is-header-row(row)
+    }
+  }
+}
+
+parse-csv
+meta {
+    doc: """
+    Parse RFC 4180 CSV text into rows of trimmed string-or-null cells (pure).
+    The 1-argument form parses the 18-column OIG LEIE format, strips an optional
+    UTF-8 BOM, drops the `LASTNAME,...,WVRSTATE` header row if present, and
+    skips blank lines. Quoted fields may contain commas and doubled quotes
+    (`""`). The 2-argument form parses arbitrary `n`-column CSV text without
+    dropping a header row.
+
+    **Example**
+
+    ```hot
+    rows ::oig-leie/parse-csv("\"SMITH, JR.\",\"JOHN\",\"\"\"DOC\"\"\"\r\n", 3)
+    rows  // [["SMITH, JR.", "JOHN", "\"DOC\""]]
+    ```
+    """
+}
+fn
+(text: Str): Vec<Vec> {
+  rows parse-csv(text, 18)
+  cond {
+    is-empty(rows) => { [] }
+    is-header-row(first(rows)) => { rest(rows) }
+    => { rows }
+  }
+},
+(text: Str, n: Int): Vec<Vec> {
+  cleaned strip-bom(text)
+  matches ::re/capture-all(cleaned, row-pattern(n))
+  map(matches, (m) { map(range(0, n), (i) { csv-value(m.groups, i) }) })
+}
+
+format-individual-name
+meta {no-doc: true}
+fn (last-name: Str?, first-name: Str?, middle-name: Str?): Str {
+  given-parts filter([first-name, middle-name], is-some)
+  given-name join(given-parts, " ")
+  cond {
+    and(is-some(last-name), not(is-empty(given-name))) => { `${last-name}, ${given-name}` }
+    is-some(last-name) => { last-name }
+    not(is-empty(given-name)) => { given-name }
+    => { "" }
+  }
+}
+
+parse-row
+meta {
+    doc: """
+    Convert one 18-column LEIE CSV row into an `Entry` record, or null when the
+    row has fewer than 18 columns or no individual/business name (pure). Exposed
+    for testing.
+
+    **Example**
+
+    ```hot
+    row ["DOE", "JANE", "M", null, "NURSING PROFESSION", "NURSE", null, "0000000000", "19700512", "100 MAIN ST", "BOSTON", "MA", "02115", "1128b4", "20230420", "00000000", "00000000", null]
+    e ::oig-leie/parse-row(row)
+    e.name  // "DOE, JANE M"
+    e.npi  // null
+    e.dob  // "1970-05-12"
+    ```
+    """
+}
+fn (row: Vec): Entry? {
+  cond {
+    lt(length(row), 18) => { null }
+    => {
+      last-name row[0]
+      first-name row[1]
+      middle-name row[2]
+      business-name row[3]
+      is-individual or(is-some(last-name), is-some(first-name))
+      entry-kind if(is-individual, "individual", "entity")
+      name if(is-individual, format-individual-name(last-name, first-name, middle-name), or(business-name, ""))
+      cond {
+        is-empty(name) => { null }
+        => {
+          Entry({
+            source: SOURCE,
+            kind: entry-kind,
+            name: name,
+            last-name: last-name,
+            first-name: first-name,
+            middle-name: middle-name,
+            business-name: business-name,
+            general: row[4],
+            specialty: row[5],
+            upin: normalize-upin(row[6]),
+            npi: normalize-npi(row[7]),
+            dob: parse-date(row[8]),
+            address: row[9],
+            city: row[10],
+            state: row[11],
+            zip: row[12],
+            excl-type: row[13],
+            excl-date: parse-date(row[14]),
+            rein-date: parse-date(row[15]),
+            waiver-date: parse-date(row[16]),
+            waiver-state: row[17]
+          })
+        }
+      }
+    }
+  }
+}
+
+parse
+meta {
+    doc: """
+    Parse HHS OIG LEIE CSV text (with or without the 18-column header row) into
+    a `Vec<Entry>` (pure). Blank lines and rows without a name are skipped.
+
+    **Example**
+
+    ```hot
+    csv "LASTNAME,FIRSTNAME,MIDNAME,BUSNAME,GENERAL,SPECIALTY,UPIN,NPI,DOB,ADDRESS,CITY,STATE,ZIP,EXCLTYPE,EXCLDATE,REINDATE,WAIVERDATE,WVRSTATE\n,,,ACME HEALTH INC,PHARMACY,PHARMACY,,1234567893,,100 OAK AVE,AUSTIN,TX,78701,1128a1,20240118,00000000,00000000,\n"
+    entries ::oig-leie/parse(csv)
+    first(entries).kind  // "entity"
+    first(entries).name  // "ACME HEALTH INC"
+    ```
+    """
+}
+fn (text: Str): Vec<Entry> {
+  filter(map(parse-csv(text), parse-row), is-some)
+}
+
+require-entries
+meta {
+    doc: """
+    Return `entries`, or an Err when empty: a changed file format or HTML error
+    page can parse to nothing, and an empty list must not pass for a list with
+    nobody on it (pure).
+
+    **Example**
+
+    ```hot
+    ::oig-leie/require-entries(["an entry"])  // ["an entry"]
+    is-err(::oig-leie/require-entries([]))  // true
+    ```
+    """
+}
+fn (entries: Vec): Vec {
+  cond {
+    is-empty(entries) => { err("oig-leie: the file parsed to no records; its format may have changed") }
+    => { entries }
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Versioning & fetching
+// ---------------------------------------------------------------------------
+
+version-of
+meta {
+    doc: """
+    Derive a version token from HEAD metadata (`ETag` preferred, then
+    `Last-Modified`), or null when neither header was sent (pure).
+
+    **Example**
+
+    ```hot
+    ::oig-leie/version-of({etag: "\"abc\"", last-modified: "Tue, 10 Mar 2026 12:00:00 GMT"})  // "\"abc\""
+    ::oig-leie/version-of({etag: null, last-modified: "Tue, 10 Mar 2026 12:00:00 GMT"})  // "Tue, 10 Mar 2026 12:00:00 GMT"
+    ```
+    """
+}
+fn (info: Map): Str? {
+  or(get(info, "etag"), get(info, "last-modified"))
+}
+
+current-version
+meta {
+    ctx: {"oig-leie.base-url": {required: false, secret: false}},
+    doc: """
+    Read the current LEIE version (`ETag` or `Last-Modified`) with one HTTP HEAD
+    request, without downloading `UPDATED.csv`. Compare it with the version you
+    hold to skip a download. Returns null when the server sends neither header,
+    or an Err when the request fails.
+
+    **Example**
+
+    ```hot
+    ::oig-leie/current-version()
+    ```
+    """
+}
+fn
+(): Str? {
+  current-version({})
+},
+(opts: Map): Str? {
+  info ::http/head(download-url(opts))
+  cond {
+    is-err(info) => { info }
+    => { version-of(info) }
+  }
+}
+
+fetch-with
+meta {
+    doc: """
+    Pure-injectable core of `fetch`: takes `head-fn` (`(url) -> Map | Err`) and
+    `get-fn` (`(url) -> {text, etag, last-modified} | Err`) so callers and tests
+    can exercise change detection, error propagation, and parsing without live
+    HTTP requests.
+
+    **Example**
+
+    ```hot
+    head-fn (url) { {etag: "\"v1\"", last-modified: "Tue, 10 Mar 2026 12:00:00 GMT"} }
+    get-fn (url) { err("should not download") }
+    out ::oig-leie/fetch-with(head-fn, get-fn, "\"v1\"", {})
+    out.unchanged  // true
+    ```
+    """
+}
+fn (head-fn: Fn, get-fn: Fn, known-version: Str?, opts: Map): Map {
+  url download-url(opts)
+  info head-fn(url)
+  head-ver if(is-err(info), null, version-of(info))
+  head-etag if(is-err(info), null, get(info, "etag"))
+  head-last-mod if(is-err(info), null, get(info, "last-modified"))
+  cond {
+    and(is-some(head-ver), eq(head-ver, known-version)) => {
+      {
+        source: SOURCE,
+        version: head-ver,
+        entries: null,
+        unchanged: true,
+        last-modified: head-last-mod,
+        etag: head-etag
+      }
+    }
+
+    => {
+      out get-fn(url)
+      cond {
+        is-err(out) => { out }
+        => {
+          entries require-entries(parse(out.text))
+          cond {
+            is-err(entries) => { entries }
+            => {
+              etag or(get(out, "etag"), head-etag)
+              last-mod or(get(out, "last-modified"), head-last-mod)
+              ver or(head-ver, or(etag, or(last-mod, slice(::hot::hash/sha256(out.text), 0, 16))))
+              {
+                source: SOURCE,
+                version: ver,
+                entries: entries,
+                unchanged: false,
+                last-modified: last-mod,
+                etag: etag
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+}
+
+fetch
+meta {
+    ctx: {"oig-leie.base-url": {required: false, secret: false}},
+    doc: """
+    Download and parse the full active HHS OIG LEIE CSV (`UPDATED.csv`). Returns
+    `{source, version, entries, unchanged, last-modified, etag}`. Pass
+    `known-version` (the version you already hold) to check via HEAD first: when
+    it matches, nothing is downloaded, `unchanged` is true, and `entries` is
+    null. Optional trailing `opts` accepts `{base-url}`.
+
+    **Example**
+
+    ```hot
+    out ::oig-leie/fetch()
+    again ::oig-leie/fetch(out.version)
+    again.unchanged  // true
+    ```
+    """
+}
+fn
+(): Map {
+  fetch(null, {})
+},
+(known-version: Str?): Map {
+  fetch(known-version, {})
+},
+(known-version: Str?, opts: Map): Map {
+  fetch-with(::http/head, ::http/get-text, known-version, opts)
+}
+
+fetch-supplement-with
+meta {
+    doc: """
+    Pure-injectable core of `fetch-supplement`: takes `get-fn` (`(url) ->
+    {text, etag, last-modified} | Err`) so callers and tests can exercise monthly
+    supplement URL building, parsing, and header validation without live HTTP
+    requests.
+
+    **Example**
+
+    ```hot
+    csv "LASTNAME,FIRSTNAME,MIDNAME,BUSNAME,GENERAL,SPECIALTY,UPIN,NPI,DOB,ADDRESS,CITY,STATE,ZIP,EXCLTYPE,EXCLDATE,REINDATE,WAIVERDATE,WVRSTATE\n"
+    out ::oig-leie/fetch-supplement-with((u) { {text: csv, etag: "\"e1\"", last-modified: null} }, 2026, 3, "rein", {})
+    out.entries  // []
+    ```
+    """
+}
+fn (get-fn: Fn, year: Int, month: Int, kind: Str, opts: Map): Map {
+  url supplement-url(year, month, kind, opts)
+  cond {
+    is-err(url) => { url }
+    => {
+      out get-fn(url)
+      cond {
+        is-err(out) => { out }
+        => {
+          entries parse(out.text)
+          cond {
+            and(is-empty(entries), not(has-leie-header(out.text))) => {
+              err("oig-leie: the supplement file parsed to no records and lacks the LEIE CSV header; its format may have changed")
+            }
+
+            => {
+              etag get(out, "etag")
+              last-mod get(out, "last-modified")
+              ver or(etag, or(last-mod, slice(::hot::hash/sha256(out.text), 0, 16)))
+              {
+                source: SOURCE,
+                kind: normalize-supplement-kind(kind),
+                year: year,
+                month: month,
+                url: url,
+                version: ver,
+                entries: entries,
+                unchanged: false,
+                last-modified: last-mod,
+                etag: etag
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+}
+
+fetch-supplement
+meta {
+    ctx: {"oig-leie.base-url": {required: false, secret: false}},
+    doc: """
+    Download and parse one monthly HHS OIG LEIE supplement CSV (`"add"` for
+    `YYMMEXCL.csv` new exclusions, or `"rein"` for `YYMMREIN.csv`
+    reinstatements). Returns `{source, kind, year, month, url, version, entries,
+    unchanged, last-modified, etag}`. OIG only hosts the previous 12 months of
+    supplements online and recommends downloading `UPDATED.csv` via `fetch` for
+    complete synchronization.
+
+    **Example**
+
+    ```hot
+    added ::oig-leie/fetch-supplement(2026, 3, "add")
+    reinstated ::oig-leie/fetch-supplement(2026, 3, "rein")
+    length(added.entries)
+    ```
+    """
+}
+fn
+(year: Int, month: Int, kind: Str): Map {
+  fetch-supplement(year, month, kind, {})
+},
+(year: Int, month: Int, kind: Str, opts: Map): Map {
+  fetch-supplement-with(::http/get-text, year, month, kind, opts)
+}

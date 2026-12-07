@@ -1,0 +1,85 @@
+::atlassian::test::oauth ns
+meta ["test"]
+
+::oauth ::atlassian::oauth
+::uri ::hot::uri
+
+test-constants
+meta ["test"] fn () {
+  assert-eq("https://auth.atlassian.com/authorize", ::atlassian/AUTH_URL)
+  assert-eq("https://auth.atlassian.com/oauth/token", ::atlassian/TOKEN_URL)
+  assert-eq("https://api.atlassian.com/oauth/token/accessible-resources", ::atlassian/ACCESSIBLE_RESOURCES_URL)
+  assert-eq("https://api.atlassian.com", ::atlassian/API_BASE)
+  assert-eq("api.atlassian.com", ::atlassian/AUDIENCE)
+}
+
+test-authorize-scopes
+meta ["test"] fn () {
+  assert-eq(
+    "read:jira-work read:jira-user offline_access",
+    ::oauth/authorize-scopes(["read:jira-work", "read:jira-user"], true)
+  )
+  assert-eq(
+    "read:jira-work offline_access",
+    ::oauth/authorize-scopes("read:jira-work, offline_access  read:jira-work", true),
+    "deduplicates scopes and offline_access"
+  )
+  assert-eq(
+    "read:confluence-content.all",
+    ::oauth/authorize-scopes("read:confluence-content.all", false)
+  )
+}
+
+test-authorize-url-defaults
+meta ["test"] fn () {
+  url ::oauth/authorize-url(
+    "my-client-id",
+    "https://app.example.com/oauth/atlassian",
+    ["read:jira-work", "read:confluence-content.all"],
+    "csrf-123"
+  )
+  assert(starts-with(url, "https://auth.atlassian.com/authorize?"))
+  qs last(split(url, "?"))
+  params ::uri/decode-query(qs)
+  assert-eq("code", get(params, "response_type"))
+  assert-eq("api.atlassian.com", get(params, "audience"))
+  assert-eq("consent", get(params, "prompt"))
+  assert-eq("my-client-id", get(params, "client_id"))
+  assert-eq("https://app.example.com/oauth/atlassian", get(params, "redirect_uri"))
+  assert-eq("csrf-123", get(params, "state"))
+  assert-eq("read:jira-work read:confluence-content.all offline_access", get(params, "scope"))
+}
+
+test-authorize-url-options-and-pkce
+meta ["test"] fn () {
+  verifier "dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk"
+  url ::oauth/authorize-url(
+    "cid",
+    "https://app.example.com/cb",
+    "read:jira-work",
+    "st-1",
+    {offline: false, prompt: null, code-verifier: verifier, extra: {login_hint: "ada@example.com"}}
+  )
+  params ::uri/decode-query(last(split(url, "?")))
+  assert-eq("read:jira-work", get(params, "scope"), "offline_access omitted when offline: false")
+  assert(is-null(get(params, "prompt")), "prompt omitted when explicitly null")
+  assert-eq("E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM", get(params, "code_challenge"))
+  assert-eq("S256", get(params, "code_challenge_method"))
+  assert-eq("ada@example.com", get(params, "login_hint"))
+  assert-eq(43, length(::oauth/pkce-verifier()))
+}
+
+test-granted-and-missing-scopes
+meta ["test"] fn () {
+  tokens {scope: "read:jira-work read:jira-user offline_access"}
+  assert-eq(["read:jira-work", "read:jira-user", "offline_access"], ::oauth/granted-scopes(tokens))
+  assert-eq([], ::oauth/missing-scopes(tokens, ["read:jira-work", "offline_access"]))
+  assert-eq(["write:jira-work"], ::oauth/missing-scopes(tokens, "read:jira-work, write:jira-work"))
+}
+
+test-accessible-resources-rejects-blank-token
+meta ["test"] fn () {
+  res ::oauth/accessible-resources("   ")
+  assert(is-err(res))
+  assert(contains(err-message(res), "access-token"))
+}

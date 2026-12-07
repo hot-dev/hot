@@ -1,0 +1,431 @@
+::atlassian::adf ns
+meta {
+    doc: """
+    Pure Atlassian Document Format (ADF) utilities for Jira Cloud and
+    Confluence Cloud:
+
+    - `to-text` extracts readable plain text from any ADF JSON tree (and
+      passes plain strings through unchanged).
+    - `doc`, `from-text`, `paragraph`, `heading`, `bullet-list`,
+      `ordered-list`, `code-block`, `text`, and `hard-break` build valid
+      ADF v1 JSON documents for Jira comments, issue descriptions, and
+      custom rich-text fields.
+    """
+}
+
+::auth ::atlassian::auth
+::re ::hot::regex
+
+// ---------------------------------------------------------------------------
+// ADF -> Plain text
+// ---------------------------------------------------------------------------
+
+prefix-lines
+meta {no-doc: true}
+fn (text: Str, prefix: Str): Str {
+  lines split(text, "\n")
+  first-line `${prefix}${first(lines)}`
+  rest-lines map(rest(lines), (line) { `  ${line}` })
+  join(concat([first-line], rest-lines), "\n")
+}
+
+render-node
+meta {no-doc: true}
+fn (node: Any): Str {
+  cond {
+    is-null(node) => { "" }
+    is-str(node) => { node }
+
+    is-vec(node) => {
+      parts filter(map(node, render-node), (s) { not(is-empty(s)) })
+      join(parts, "\n\n")
+    }
+
+    not(is-map(node)) => { Str(node) }
+
+    => {
+      node-type get(node, "type")
+      attrs if(is-map(get(node, "attrs")), get(node, "attrs"), {})
+      content if(is-vec(get(node, "content")), get(node, "content"), [])
+      cond {
+        eq(node-type, "text") => {
+          or(get(node, "text"), "")
+        }
+
+        eq(node-type, "hardBreak") => { "\n" }
+
+        eq(node-type, "rule") => { "---" }
+
+        eq(node-type, "mention") => {
+          cond {
+            not(::auth/is-blank-value(get(attrs, "text"))) => { Str(get(attrs, "text")) }
+            not(::auth/is-blank-value(get(attrs, "id"))) => { `@${get(attrs, "id")}` }
+            => { "" }
+          }
+        }
+
+        in(node-type, ["inlineCard", "blockCard", "embedCard"]) => {
+          if(::auth/is-blank-value(get(attrs, "url")), "", Str(get(attrs, "url")))
+        }
+
+        eq(node-type, "emoji") => {
+          cond {
+            not(::auth/is-blank-value(get(attrs, "text"))) => { Str(get(attrs, "text")) }
+            not(::auth/is-blank-value(get(attrs, "shortName"))) => { Str(get(attrs, "shortName")) }
+            => { "" }
+          }
+        }
+
+        eq(node-type, "status") => {
+          if(::auth/is-blank-value(get(attrs, "text")), "", Str(get(attrs, "text")))
+        }
+
+        eq(node-type, "date") => {
+          if(::auth/is-blank-value(get(attrs, "timestamp")), "", Str(get(attrs, "timestamp")))
+        }
+
+        in(node-type, ["paragraph", "heading", "codeBlock"]) => {
+          join(map(content, render-node), "")
+        }
+
+        eq(node-type, "bulletList") => {
+          items filter(map(content, (item) {
+            rendered render-node(item)
+            if(is-empty(rendered), null, prefix-lines(rendered, "- "))
+          }), is-some)
+          join(items, "\n")
+        }
+
+        eq(node-type, "orderedList") => {
+          start or(::auth/parse-int(get(attrs, "order")), 1)
+          items filter(map-indexed(content, (i, item) {
+            rendered render-node(item)
+            if(is-empty(rendered), null, prefix-lines(rendered, `${add(start, i)}. `))
+          }), is-some)
+          join(items, "\n")
+        }
+
+        eq(node-type, "listItem") => {
+          parts filter(map(content, render-node), (s) { not(is-empty(s)) })
+          join(parts, "\n")
+        }
+
+        eq(node-type, "taskList") => {
+          parts filter(map(content, render-node), (s) { not(is-empty(s)) })
+          join(parts, "\n")
+        }
+
+        eq(node-type, "taskItem") => {
+          prefix if(eq(get(attrs, "state"), "DONE"), "[x] ", "[ ] ")
+          body join(map(content, render-node), "")
+          if(is-empty(body), "", `${prefix}${body}`)
+        }
+
+        eq(node-type, "table") => {
+          rows filter(map(content, render-node), (s) { not(is-empty(s)) })
+          join(rows, "\n")
+        }
+
+        eq(node-type, "tableRow") => {
+          cells map(content, render-node)
+          join(cells, " | ")
+        }
+
+        in(node-type, ["tableHeader", "tableCell"]) => {
+          parts filter(map(content, render-node), (s) { not(is-empty(s)) })
+          join(parts, " ")
+        }
+
+        in(node-type, ["panel", "expand", "nestedExpand"]) => {
+          title if(::auth/is-blank-value(get(attrs, "title")), null, Str(get(attrs, "title")))
+          parts filter(map(content, render-node), (s) { not(is-empty(s)) })
+          all if(is-some(title), concat([title], parts), parts)
+          join(all, "\n\n")
+        }
+
+        in(node-type, ["doc", "blockquote"]) => {
+          parts filter(map(content, render-node), (s) { not(is-empty(s)) })
+          join(parts, "\n\n")
+        }
+
+        => {
+          cond {
+            is-str(get(node, "text")) => { get(node, "text") }
+            not(is-empty(content)) => {
+              parts filter(map(content, render-node), (s) { not(is-empty(s)) })
+              join(parts, "\n")
+            }
+            => { "" }
+          }
+        }
+      }
+    }
+  }
+}
+
+to-text
+meta {
+    doc: """
+    Extract readable plain text from an Atlassian Document Format (ADF)
+    JSON node (`doc`, `paragraph`, `text`, `heading`, `bulletList`,
+    `orderedList`, `listItem`, `table`, `tableRow`, `tableHeader`,
+    `tableCell`, `codeBlock`, `blockquote`, `panel`, `expand`, `taskList`,
+    `taskItem`, `rule`, `hardBreak`, `mention`, `inlineCard`, `emoji`,
+    `status`, `date`). Plain strings pass through unchanged; `null` returns
+    `""`.
+
+    **Example**
+
+    ```hot
+    ::atlassian::adf/to-text({
+      version: 1,
+      type: "doc",
+      content: [
+        {type: "paragraph", content: [{type: "text", text: "Hello "}, {type: "mention", attrs: {id: "1", text: "@Ada"}}]}
+      ]
+    })  // "Hello @Ada"
+
+    ::atlassian::adf/to-text("already plain text")  // "already plain text"
+    ```
+    """
+}
+fn (node: Any): Str {
+  render-node(node)
+}
+
+// ---------------------------------------------------------------------------
+// ADF v1 Builders
+// ---------------------------------------------------------------------------
+
+text
+meta {
+    doc: """
+    Create an ADF `text` inline node, optionally with `marks` (such as
+    `[{type: "strong"}]` or `[{type: "link", attrs: {href: "https://..."}}]`).
+
+    **Example**
+
+    ```hot
+    ::atlassian::adf/text("Hello")  // {type: "text", text: "Hello"}
+    ::atlassian::adf/text("Bold", [{type: "strong"}])  // {type: "text", text: "Bold", marks: [{type: "strong"}]}
+    ```
+    """
+}
+fn
+(value: Str): Map {
+  {type: "text", text: value}
+},
+(value: Str, marks: Vec): Map {
+  if(is-empty(marks), {type: "text", text: value}, {type: "text", text: value, marks: marks})
+}
+
+hard-break
+meta {
+    doc: """
+    Create an ADF `hardBreak` inline node (line break inside a paragraph).
+
+    **Example**
+
+    ```hot
+    ::atlassian::adf/hard-break()  // {type: "hardBreak"}
+    ```
+    """
+}
+fn (): Map {
+  {type: "hardBreak"}
+}
+
+inline-nodes-from-str
+meta {no-doc: true}
+fn (value: Str): Vec {
+  normalized ::re/replace-all(value, "\r\n", "\n")
+  cond {
+    is-empty(normalized) => { [] }
+    => {
+      lines split(normalized, "\n")
+      reduce(map-indexed(lines, (i, line) {
+        prefix if(gt(i, 0), [{type: "hardBreak"}], [])
+        body if(is-empty(line), [], [{type: "text", text: line}])
+        concat(prefix, body)
+      }), (acc, chunk) { concat(acc, chunk) }, [])
+    }
+  }
+}
+
+inline-content
+meta {no-doc: true}
+fn (value: Str | Vec): Vec {
+  cond {
+    is-str(value) => { inline-nodes-from-str(value) }
+    => {
+      mapcat(filter(value, is-some), (item) {
+        if(is-str(item), inline-nodes-from-str(item), [item])
+      })
+    }
+  }
+}
+
+paragraph
+meta {
+    doc: """
+    Create an ADF `paragraph` block node from a string (converting `\n` to
+    `hardBreak` nodes and omitting empty `text` nodes, which Jira rejects)
+    or a `Vec` of inline ADF nodes.
+
+    **Example**
+
+    ```hot
+    ::atlassian::adf/paragraph("Ship it")
+    // {type: "paragraph", content: [{type: "text", text: "Ship it"}]}
+    ```
+    """
+}
+fn (value: Str | Vec): Map {
+  {type: "paragraph", content: inline-content(value)}
+}
+
+heading
+meta {
+    doc: """
+    Create an ADF `heading` block node (`level` clamped to 1..6) from a
+    string or a `Vec` of inline ADF nodes.
+
+    **Example**
+
+    ```hot
+    ::atlassian::adf/heading(2, "Overview")
+    // {type: "heading", attrs: {level: 2}, content: [{type: "text", text: "Overview"}]}
+    ```
+    """
+}
+fn (level: Int, value: Str | Vec): Map {
+  {
+    type: "heading",
+    attrs: {level: min(max(level, 1), 6)},
+    content: inline-content(value)
+  }
+}
+
+code-block
+meta {
+    doc: """
+    Create an ADF `codeBlock` node with optional syntax-highlighting
+    `language`.
+
+    **Example**
+
+    ```hot
+    ::atlassian::adf/code-block("add(1, 2)", "hot")
+    // {type: "codeBlock", attrs: {language: "hot"}, content: [{type: "text", text: "add(1, 2)"}]}
+    ```
+    """
+}
+fn
+(code: Str): Map {
+  code-block(code, null)
+},
+(code: Str, language: Str?): Map {
+  content if(is-empty(code), [], [{type: "text", text: code}])
+  cond {
+    ::auth/is-blank-value(language) => { {type: "codeBlock", content: content} }
+    => { {type: "codeBlock", attrs: {language: trim(Str(language))}, content: content} }
+  }
+}
+
+to-list-item
+meta {no-doc: true}
+fn (item: Any): Map {
+  cond {
+    and(is-map(item), eq(get(item, "type"), "listItem")) => { item }
+    is-str(item) => { {type: "listItem", content: [paragraph(item)]} }
+    is-vec(item) => {
+      {type: "listItem", content: map(filter(item, is-some), (b) { if(is-str(b), paragraph(b), b) })}
+    }
+    => { {type: "listItem", content: [item]} }
+  }
+}
+
+bullet-list
+meta {
+    doc: """
+    Create an ADF `bulletList` node from a `Vec` of strings, block nodes,
+    or `listItem` nodes.
+
+    **Example**
+
+    ```hot
+    ::atlassian::adf/bullet-list(["First", "Second"]).type  // "bulletList"
+    ```
+    """
+}
+fn (items: Vec): Map {
+  {type: "bulletList", content: map(filter(items, is-some), to-list-item)}
+}
+
+ordered-list
+meta {
+    doc: """
+    Create an ADF `orderedList` node from a `Vec` of strings, block nodes,
+    or `listItem` nodes.
+
+    **Example**
+
+    ```hot
+    ::atlassian::adf/ordered-list(["Step 1", "Step 2"]).type  // "orderedList"
+    ```
+    """
+}
+fn (items: Vec): Map {
+  {type: "orderedList", content: map(filter(items, is-some), to-list-item)}
+}
+
+doc
+meta {
+    doc: """
+    Create a root ADF v1 `doc` node from a `Vec` of block nodes (strings
+    are wrapped as `paragraph`s) or a plain string (split on blank lines
+    `\n\n` into paragraphs). Ready to send as a Jira v3 issue description
+    or comment body.
+
+    **Example**
+
+    ```hot
+    body ::atlassian::adf/doc([
+      ::atlassian::adf/heading(2, "Summary"),
+      ::atlassian::adf/paragraph("Deployed to production.")
+    ])
+    body.version  // 1
+    body.type  // "doc"
+    ```
+    """
+}
+fn (blocks: Str | Vec): Map {
+  content cond {
+    is-str(blocks) => {
+      normalized ::re/replace-all(blocks, "\r\n", "\n")
+      if(is-empty(normalized), [], map(split(normalized, "\n\n"), paragraph))
+    }
+    => {
+      map(filter(blocks, is-some), (b) { if(is-str(b), paragraph(b), b) })
+    }
+  }
+  {version: 1, type: "doc", content: content}
+}
+
+from-text
+meta {
+    doc: """
+    Convert plain text into an ADF v1 `doc` node (splitting paragraphs on
+    blank lines `\n\n` and single newlines into `hardBreak`s).
+
+    **Example**
+
+    ```hot
+    d ::atlassian::adf/from-text("First paragraph\n\nSecond paragraph")
+    ::atlassian::adf/to-text(d)  // "First paragraph\n\nSecond paragraph"
+    ```
+    """
+}
+fn (value: Str): Map {
+  doc(value)
+}

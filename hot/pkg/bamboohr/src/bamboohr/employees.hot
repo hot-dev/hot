@@ -1,0 +1,628 @@
+::bamboohr::employees ns
+meta {
+    doc: """
+    BambooHR employee directory, individual employee profiles, incremental
+    change tracking, historical tabular data (`jobInfo`, `employmentStatus`,
+    `compensation`, ...), and employee creation and updates.
+
+    Every API-calling function accepts an optional trailing `opts` Map
+    (`api-key`, `subdomain`, `base-url`) resolved by `::bamboohr::api/resolve`.
+    Pure `*-request` builders are exported for hermetic testing and inspection.
+    """
+}
+
+::api ::bamboohr::api
+::re ::hot::regex
+
+seg ::bamboohr::api/seg
+
+MAX_FIELDS
+meta {
+    doc: """
+    Maximum number of fields BambooHR allows in a single `GET /employees/{id}`
+    request (400).
+
+    **Example**
+
+    ```hot
+    ::bamboohr::employees/MAX_FIELDS  // 400
+    ```
+    """
+}
+400
+
+CHANGE_TYPES
+meta {
+    doc: """
+    Valid `type` filter values for `GET /employees/changed`.
+
+    **Example**
+
+    ```hot
+    in("updated", ::bamboohr::employees/CHANGE_TYPES)  // true
+    ```
+    """
+}
+["inserted", "updated", "deleted"]
+
+non-blank
+meta {no-doc: true}
+fn (value: Any): Str? {
+  if(is-str(value), if(is-empty(trim(value)), null, trim(value)), null)
+}
+
+require-id
+meta {no-doc: true}
+fn (id: Any, label: Str): Str {
+  s if(is-null(id), "", trim(Str(id)))
+  if(is-empty(s), err(`bamboohr: ${label} is required and cannot be blank; nothing was sent`), s)
+}
+
+normalize-fields
+meta {no-doc: true}
+fn (fields: Vec<Str> | Str): Str {
+  items cond {
+    is-vec(fields) => { filter(map(fields, (f) { non-blank(Str(f)) }), is-some) }
+    is-str(fields) => { filter(map(split(fields, ","), (f) { non-blank(f) }), is-some) }
+    => { [] }
+  }
+
+  cond {
+    is-empty(items) => {
+      err("bamboohr: get-employee requires at least one field name; nothing was sent")
+    }
+
+    gt(length(items), MAX_FIELDS) => {
+      err(`bamboohr: get-employee accepts at most ${MAX_FIELDS} fields per request (got ${length(items)}); nothing was sent`)
+    }
+
+    => { join(items, ",") }
+  }
+}
+
+split-query-and-opts
+meta {no-doc: true}
+fn (mixed: Any, query-keys: Vec): Map {
+  m if(is-null(mixed), {}, untype(mixed))
+  params filter-keys(m, (k) { in(k, query-keys) })
+  opts filter-keys(m, (k) { not(in(k, query-keys)) })
+  {params: params, opts: opts}
+}
+
+// ---------------------------------------------------------------------------
+// Employee directory
+// ---------------------------------------------------------------------------
+
+directory-request
+meta {
+    doc: """
+    Pure request spec for `GET /employees/directory`.
+
+    **Example**
+
+    ```hot
+    ::bamboohr::employees/directory-request().path  // "/employees/directory"
+    ```
+    """
+}
+fn (): Map {
+  {method: "GET", path: "/employees/directory", query: {}, body: null}
+}
+
+directory
+meta {
+    doc: """
+    `GET /employees/directory` - Retrieve the company employee directory
+    (`{fields, employees}`). Returns the full directory payload (BambooHR does
+    not paginate this endpoint).
+
+    **Example**
+
+    ```hot
+    dir ::bamboohr::employees/directory()
+    length(dir.employees)
+    ```
+    """
+}
+fn
+(): Map {
+  directory({})
+},
+(opts: Map): Map {
+  spec directory-request()
+  ::api/send(spec.method, spec.path, spec.query, spec.body, opts)
+}
+
+// ---------------------------------------------------------------------------
+// Get employee
+// ---------------------------------------------------------------------------
+
+get-employee-request
+meta {
+    doc: """
+    Pure request spec for `GET /employees/{id}?fields=...`. `id` may be a
+    numeric employee id or `"0"` for the authenticated user. `fields` is a
+    non-empty `Vec<Str>` or comma-separated `Str` (max 400 fields). Optional
+    `params` supports `onlyCurrent` (`true` or `false`).
+
+    **Example**
+
+    ```hot
+    spec ::bamboohr::employees/get-employee-request("123", ["firstName", "lastName"])
+    spec.query  // {fields: "firstName,lastName"}
+    ```
+    """
+}
+fn
+(id: Str | Int, fields: Vec<Str> | Str): Map {
+  get-employee-request(id, fields, {})
+},
+(id: Str | Int, fields: Vec<Str> | Str, params: Map): Map {
+  emp-id require-id(id, "employee id")
+  field-list normalize-fields(fields)
+  cond {
+    is-err(emp-id) => { emp-id }
+    is-err(field-list) => { field-list }
+    => {
+      extra ::api/compact(untype(or(params, {})))
+      query ::api/compact({...extra, fields: field-list})
+      {method: "GET", path: `/employees/${seg(emp-id)}`, query: query, body: null}
+    }
+  }
+}
+
+get-employee
+meta {
+    doc: """
+    `GET /employees/{id}?fields=...` - Fetch selected fields for one employee.
+    Pass `id` (`"0"` for the API key owner) and `fields` (a `Vec<Str>` or
+    comma-separated string, up to 400 fields). Pass `{onlyCurrent: false}` in
+    `params` (4-arity) or `opts` (3-arity) to include future-dated values from
+    historical tables.
+
+    **Example**
+
+    ```hot
+    emp ::bamboohr::employees/get-employee("123", ["firstName", "lastName", "workEmail"])
+    emp.workEmail
+    ```
+    """
+}
+fn
+(id: Str | Int, fields: Vec<Str> | Str): Map {
+  get-employee(id, fields, {}, {})
+},
+(id: Str | Int, fields: Vec<Str> | Str, opts: Map): Map {
+  parts split-query-and-opts(opts, ["onlyCurrent"])
+  get-employee(id, fields, parts.params, parts.opts)
+},
+(id: Str | Int, fields: Vec<Str> | Str, params: Map, opts: Map): Map {
+  spec get-employee-request(id, fields, params)
+  if(is-err(spec), spec, ::api/send(spec.method, spec.path, spec.query, spec.body, opts))
+}
+
+// ---------------------------------------------------------------------------
+// Changed employees
+// ---------------------------------------------------------------------------
+
+changed-employees-request
+meta {
+    doc: """
+    Pure request spec for `GET /employees/changed?since=...&type=...`. `since`
+    is an ISO 8601 timestamp (e.g. `"2026-01-01T00:00:00Z"`). Optional `params`
+    accepts `type`: `"inserted"`, `"updated"`, or `"deleted"`.
+
+    **Example**
+
+    ```hot
+    spec ::bamboohr::employees/changed-employees-request("2026-01-01T00:00:00Z", {type: "updated"})
+    spec.query  // {since: "2026-01-01T00:00:00Z", type: "updated"}
+    ```
+    """
+}
+fn
+(since: Str): Map {
+  changed-employees-request(since, {})
+},
+(since: Str, params: Map): Map {
+  watermark non-blank(since)
+  raw-type get(or(params, {}), "type")
+  change-type if(is-null(raw-type), null, lowercase(trim(Str(raw-type))))
+  cond {
+    is-null(watermark) => {
+      err("bamboohr: since timestamp is required for changed-employees; nothing was sent")
+    }
+
+    and(is-some(change-type), not(in(change-type, CHANGE_TYPES))) => {
+      err(`bamboohr: changed-employees type must be inserted, updated, or deleted (got '${raw-type}'); nothing was sent`)
+    }
+
+    => {
+      query ::api/compact({since: watermark, type: change-type})
+      {method: "GET", path: "/employees/changed", query: query, body: null}
+    }
+  }
+}
+
+parse-changed-employees
+meta {
+    doc: """
+    Normalize a `GET /employees/changed` response into `{latest, employees}`
+    where `employees` is always a `Vec` of change records (`{id, action,
+    lastChanged}`). Handles BambooHR returning `employees` as either a Map
+    keyed by employee id or an empty array `[]` when no employees changed.
+
+    **Example**
+
+    ```hot
+    parsed ::bamboohr::employees/parse-changed-employees({
+      latest: "2026-06-06T14:30:00Z",
+      employees: {"123": {id: "123", action: "Updated", lastChanged: "2026-06-06T12:15:00Z"}}
+    })
+    length(parsed.employees)  // 1
+    ```
+    """
+}
+fn (response: Any): Map {
+  cond {
+    not(is-map(response)) => { {latest: null, employees: []} }
+    => {
+      raw get(response, "employees")
+      rows cond {
+        is-map(raw) => {
+          map(sort(keys(raw)), (k) {
+            entry get(raw, k)
+            if(is-map(entry), {id: Str(k), ...entry}, {id: Str(k)})
+          })
+        }
+
+        is-vec(raw) => { filter(raw, is-map) }
+        => { [] }
+      }
+      {latest: get(response, "latest"), employees: rows}
+    }
+  }
+}
+
+changed-employees
+meta {
+    doc: """
+    `GET /employees/changed?since=...` - Poll for employee IDs changed since an
+    ISO 8601 `since` watermark. Returns `{latest, employees}`. Store `latest`
+    as the next `since` cursor. Optional `type` filter (`"inserted"`,
+    `"updated"`, `"deleted"`) may be passed in `params` (3-arity) or `opts`
+    (2-arity).
+
+    **Example**
+
+    ```hot
+    changes ::bamboohr::employees/changed-employees("2026-06-01T00:00:00Z")
+    changes.latest
+    ```
+    """
+}
+fn
+(since: Str): Map {
+  changed-employees(since, {}, {})
+},
+(since: Str, opts: Map): Map {
+  parts split-query-and-opts(opts, ["type"])
+  changed-employees(since, parts.params, parts.opts)
+},
+(since: Str, params: Map, opts: Map): Map {
+  spec changed-employees-request(since, params)
+  if(is-err(spec), spec, ::api/send(spec.method, spec.path, spec.query, spec.body, opts))
+}
+
+// ---------------------------------------------------------------------------
+// Tabular data (jobInfo, employmentStatus, compensation, custom tables)
+// ---------------------------------------------------------------------------
+
+get-table-request
+meta {
+    doc: """
+    Pure request spec for `GET /employees/{id}/tables/{table}`. Pass `"all"` as
+    `id` to fetch rows for all accessible employees. Common tables include
+    `"jobInfo"`, `"employmentStatus"`, and `"compensation"`. Optional `params`
+    accepts `onlyCurrent`.
+
+    **Example**
+
+    ```hot
+    spec ::bamboohr::employees/get-table-request("123", "jobInfo")
+    spec.path  // "/employees/123/tables/jobInfo"
+    ```
+    """
+}
+fn
+(id: Str | Int, table: Str): Map {
+  get-table-request(id, table, {})
+},
+(id: Str | Int, table: Str, params: Map): Map {
+  emp-id require-id(id, "employee id")
+  tbl require-id(table, "table name")
+  cond {
+    is-err(emp-id) => { emp-id }
+    is-err(tbl) => { tbl }
+    => {
+      query ::api/compact(untype(or(params, {})))
+      {method: "GET", path: `/employees/${seg(emp-id)}/tables/${seg(tbl)}`, query: query, body: null}
+    }
+  }
+}
+
+table-rows
+meta {
+    doc: """
+    Extract the rows `Vec` from a `GET /employees/{id}/tables/{table}` response
+    regardless of whether BambooHR returned a top-level array, `{rows: [...]}`,
+    or `{[table]: [...]}`.
+
+    **Example**
+
+    ```hot
+    ::bamboohr::employees/table-rows({jobInfo: [{id: "45", jobTitle: "Engineer"}]}, "jobInfo")
+    // [{id: "45", jobTitle: "Engineer"}]
+    ```
+    """
+}
+fn (response: Any, table: Str): Vec {
+  cond {
+    is-vec(response) => { response }
+    is-map(response) => {
+      from-rows get(response, "rows")
+      from-table get(response, table)
+      cond {
+        is-vec(from-rows) => { from-rows }
+        is-vec(from-table) => { from-table }
+        => { [] }
+      }
+    }
+    => { [] }
+  }
+}
+
+get-table
+meta {
+    doc: """
+    `GET /employees/{id}/tables/{table}` - Fetch historical table rows for an
+    employee (e.g. `"jobInfo"`, `"employmentStatus"`, `"compensation"`, or a
+    custom table name). Pass `"all"` as `id` to retrieve rows across all
+    accessible employees. Use `table-rows` to normalize the returned rows.
+
+    **Example**
+
+    ```hot
+    history ::bamboohr::employees/get-table("123", "jobInfo")
+    ::bamboohr::employees/table-rows(history, "jobInfo")
+    ```
+    """
+}
+fn
+(id: Str | Int, table: Str): Any {
+  get-table(id, table, {}, {})
+},
+(id: Str | Int, table: Str, opts: Map): Any {
+  parts split-query-and-opts(opts, ["onlyCurrent"])
+  get-table(id, table, parts.params, parts.opts)
+},
+(id: Str | Int, table: Str, params: Map, opts: Map): Any {
+  spec get-table-request(id, table, params)
+  if(is-err(spec), spec, ::api/send(spec.method, spec.path, spec.query, spec.body, opts))
+}
+
+changed-table-request
+meta {
+    doc: """
+    Pure request spec for `GET /employees/changed/tables/{table}?since=...`.
+
+    **Example**
+
+    ```hot
+    spec ::bamboohr::employees/changed-table-request("compensation", "2026-06-01T00:00:00Z")
+    spec.path  // "/employees/changed/tables/compensation"
+    ```
+    """
+}
+fn (table: Str, since: Str): Map {
+  tbl require-id(table, "table name")
+  watermark non-blank(since)
+  cond {
+    is-err(tbl) => { tbl }
+    is-null(watermark) => {
+      err("bamboohr: since timestamp is required for changed-table; nothing was sent")
+    }
+    => {
+      {method: "GET", path: `/employees/changed/tables/${seg(tbl)}`, query: {since: watermark}, body: null}
+    }
+  }
+}
+
+changed-table
+meta {
+    doc: """
+    `GET /employees/changed/tables/{table}?since=...` - Fetch table rows for
+    employees whose records changed since `since` (ISO 8601). Note that
+    BambooHR returns all rows of `table` for any employee modified since
+    `since`, grouped by employee id under `employees`.
+
+    **Example**
+
+    ```hot
+    delta ::bamboohr::employees/changed-table("jobInfo", "2026-06-01T00:00:00Z")
+    delta.lastChanged
+    ```
+    """
+}
+fn
+(table: Str, since: Str): Map {
+  changed-table(table, since, {})
+},
+(table: Str, since: Str, opts: Map): Map {
+  spec changed-table-request(table, since)
+  if(is-err(spec), spec, ::api/send(spec.method, spec.path, spec.query, spec.body, opts))
+}
+
+// ---------------------------------------------------------------------------
+// Create & update employee
+// ---------------------------------------------------------------------------
+
+extract-employee-id
+meta {
+    doc: """
+    Extract the newly created employee id from a BambooHR `Location` response
+    header URL (e.g.
+    `"https://api.bamboohr.com/api/gateway.php/acme/v1/employees/123"` ->
+    `"123"`), or `null` when absent.
+
+    **Example**
+
+    ```hot
+    ::bamboohr::employees/extract-employee-id("https://api.bamboohr.com/api/gateway.php/acme/v1/employees/123")
+    // "123"
+    ```
+    """
+}
+fn (location: Str?): Str? {
+  loc non-blank(location)
+  cond {
+    is-null(loc) => { null }
+    => {
+      m ::re/capture(loc, "/employees/([^/?#]+)")
+      if(and(is-map(m), not(is-empty(m.groups))), first(m.groups), null)
+    }
+  }
+}
+
+create-employee-request
+meta {
+    doc: """
+    Pure request spec for `POST /employees`. Compacts null fields and verifies
+    BambooHR's required `firstName` and `lastName` fields before sending
+    (never echoing field values in error messages).
+
+    **Example**
+
+    ```hot
+    spec ::bamboohr::employees/create-employee-request({firstName: "Ada", lastName: "Lovelace", nickname: null})
+    spec.body  // {firstName: "Ada", lastName: "Lovelace"}
+    ```
+    """
+}
+fn (fields: Map): Map {
+  body ::api/compact(untype(fields))
+  missing filter([
+    if(is-null(non-blank(get(body, "firstName"))), "firstName", null),
+    if(is-null(non-blank(get(body, "lastName"))), "lastName", null)
+  ], is-some)
+  cond {
+    not(is-empty(missing)) => {
+      err(`bamboohr: create-employee needs ${join(missing, " and ")}; nothing was sent`)
+    }
+    => { {method: "POST", path: "/employees", query: {}, body: body} }
+  }
+}
+
+create-employee
+meta {
+    doc: """
+    `POST /employees` - Create a new employee record. Requires `firstName` and
+    `lastName` plus any writable BambooHR fields (null fields are compacted
+    out). BambooHR returns HTTP 201 with an empty body and the new employee URL
+    in the `Location` header; this function extracts and returns
+    `{id, location, status}`.
+
+    **Example**
+
+    ```hot
+    created ::bamboohr::employees/create-employee({
+      firstName: "Ada",
+      lastName: "Lovelace",
+      workEmail: "ada@example.com",
+      jobTitle: "Staff Engineer"
+    })
+    created.id
+    ```
+    """
+}
+fn
+(fields: Map): Map {
+  create-employee(fields, {})
+},
+(fields: Map, opts: Map): Map {
+  spec create-employee-request(fields)
+  cond {
+    is-err(spec) => { spec }
+    => {
+      response ::api/send-raw(spec.method, spec.path, spec.query, spec.body, opts)
+      cond {
+        is-err(response) => { response }
+        => {
+          location ::api/header(or(response.headers, {}), "location")
+          emp-id extract-employee-id(location)
+          {id: emp-id, location: location, status: response.status}
+        }
+      }
+    }
+  }
+}
+
+update-employee-request
+meta {
+    doc: """
+    Pure request spec for `POST /employees/{id}` (BambooHR updates employees
+    via `POST`, not `PATCH` or `PUT`). Compacts null fields and rejects empty
+    update payloads.
+
+    **Example**
+
+    ```hot
+    spec ::bamboohr::employees/update-employee-request("123", {jobTitle: "Principal Engineer", notes: null})
+    spec.method  // "POST"
+    spec.body  // {jobTitle: "Principal Engineer"}
+    ```
+    """
+}
+fn (id: Str | Int, fields: Map): Map {
+  emp-id require-id(id, "employee id")
+  body ::api/compact(untype(fields))
+  cond {
+    is-err(emp-id) => { emp-id }
+    is-empty(body) => {
+      err("bamboohr: update-employee needs at least one non-null field; nothing was sent")
+    }
+    => { {method: "POST", path: `/employees/${seg(emp-id)}`, query: {}, body: body} }
+  }
+}
+
+update-employee
+meta {
+    doc: """
+    `POST /employees/{id}` - Update one or more writable fields on an existing
+    employee (BambooHR uses HTTP `POST` for updates). Null fields are dropped
+    before sending. Returns `{id, status, updated: true}` on 2xx.
+
+    **Example**
+
+    ```hot
+    ::bamboohr::employees/update-employee("123", {jobTitle: "Principal Engineer", department: "Platform"})
+    ```
+    """
+}
+fn
+(id: Str | Int, fields: Map): Map {
+  update-employee(id, fields, {})
+},
+(id: Str | Int, fields: Map, opts: Map): Map {
+  spec update-employee-request(id, fields)
+  cond {
+    is-err(spec) => { spec }
+    => {
+      response ::api/send-raw(spec.method, spec.path, spec.query, spec.body, opts)
+      cond {
+        is-err(response) => { response }
+        => { {id: Str(id), status: response.status, updated: true} }
+      }
+    }
+  }
+}

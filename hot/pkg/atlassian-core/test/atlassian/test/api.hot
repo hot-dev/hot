@@ -1,0 +1,277 @@
+::atlassian::test::api ns
+meta ["test"]
+
+::api ::atlassian::api
+HttpResponse ::hot::http/HttpResponse
+
+JIRA_404 {
+  errorMessages: ["Issue does not exist or you do not have permission to see it."],
+  errors: {}
+}
+
+JIRA_400 {
+  errorMessages: ["Validation failed"],
+  errors: {
+    duedate: "Date format is incorrect.",
+    summary: "You must specify a summary."
+  }
+}
+
+CONFLUENCE_404 {
+  errors: [
+    {
+      status: 404,
+      code: "NOT_FOUND",
+      title: "Not Found",
+      detail: "Page 12345 was not found."
+    }
+  ]
+}
+
+test-http-error-jira-shapes
+meta ["test"] fn () {
+  e1 ::api/HttpError(HttpResponse({status: 404, headers: {}, body: JIRA_404}))
+  assert-eq(404, e1.status)
+  assert-eq(["Issue does not exist or you do not have permission to see it."], get(e1, "error-messages"))
+  assert(is-null(get(e1, "field-errors")))
+  assert-eq("atlassian: HTTP 404: Issue does not exist or you do not have permission to see it.", e1.message)
+  assert-eq(e1.message, err-message(err(e1)))
+
+  e2 ::api/HttpError(HttpResponse({status: 400, headers: {}, body: JIRA_400}))
+  assert-eq(400, e2.status)
+  assert-eq({duedate: "Date format is incorrect.", summary: "You must specify a summary."}, get(e2, "field-errors"))
+  assert(contains(e2.message, "Validation failed"))
+  assert(contains(e2.message, "duedate: Date format is incorrect."))
+  assert(contains(e2.message, "summary: You must specify a summary."))
+}
+
+test-http-error-confluence-and-generic-shapes
+meta ["test"] fn () {
+  c ::api/HttpError(HttpResponse({status: 404, headers: {}, body: CONFLUENCE_404}))
+  assert-eq(404, c.status)
+  assert-eq("NOT_FOUND", c.code)
+  assert-eq(["Not Found: Page 12345 was not found."], get(c, "error-messages"))
+  assert-eq("atlassian: HTTP 404 NOT_FOUND: Not Found: Page 12345 was not found.", c.message)
+
+  v1 ::api/HttpError(HttpResponse({status: 403, headers: {}, body: {statusCode: 403, message: "Client must be authenticated"}}))
+  assert-eq("atlassian: HTTP 403: Client must be authenticated", v1.message)
+
+  oauth ::api/HttpError(HttpResponse({status: 401, headers: {}, body: {error: "invalid_token", error_description: "Token expired"}}))
+  assert-eq("invalid_token", oauth.code)
+  assert-eq("atlassian: HTTP 401 invalid_token: Token expired", oauth.message)
+
+  as-bytes ::api/HttpError(HttpResponse({status: 404, headers: {}, body: Bytes(to-json(CONFLUENCE_404))}))
+  assert-eq("NOT_FOUND", as-bytes.code, "JSON error delivered as Bytes is decoded")
+
+  html ::api/HttpError(HttpResponse({status: 502, headers: {}, body: "<html>Bad Gateway</html>"}))
+  assert-eq("atlassian: HTTP 502: <html>Bad Gateway</html>", html.message)
+}
+
+test-http-error-redacts-credentials-and-bounds-excerpt
+meta ["test"] fn () {
+  echoed ::api/HttpError(HttpResponse({status: 401, headers: {}, body: {message: "Rejected Bearer super.secret.jwt and Basic YWRhOnRva2Vu"}}))
+  assert(not(contains(echoed.message, "super.secret.jwt")), "Bearer token redacted")
+  assert(not(contains(echoed.message, "YWRhOnRva2Vu")), "Basic credential redacted")
+  assert(contains(echoed.message, "Bearer [REDACTED]"))
+  assert(contains(echoed.message, "Basic [REDACTED]"))
+
+  long join(map(range(0, 400), (i) { "é" }), "")
+  truncated ::api/HttpError(HttpResponse({status: 500, headers: {}, body: long}))
+  assert(ends-with(truncated.message, `${join(map(range(0, 300), (i) { "é" }), "")}...`), "truncated cleanly by characters")
+}
+
+test-retry-after-and-retryable
+meta ["test"] fn () {
+  e429 ::api/HttpError(HttpResponse({status: 429, headers: {"Retry-After": "30"}, body: {message: "Rate limit exceeded"}}))
+  assert-eq(30, get(e429, "retry-after"))
+  assert-eq(45, ::api/retry-after({"retry-after": " 45 "}))
+  assert-eq(0, ::api/retry-after({"retry-after": "-3"}), "negative clamped to 0")
+  assert(is-null(::api/retry-after({"Retry-After": "Wed, 21 Oct 2026 07:28:00 GMT"})))
+  assert(is-null(::api/retry-after({"Retry-After": "9223372036854775807"})), "overflow values ignored")
+  assert(is-null(::api/retry-after(null)))
+
+  map([408, 429, 500, 502, 503, 504], (status) {
+    assert(::api/is-retryable-status(status))
+    assert(::api/is-retryable(err(::api/HttpError(HttpResponse({status: status, headers: {}, body: ""})))))
+  })
+
+  map([400, 401, 403, 404, 409, 422], (status) {
+    assert(not(::api/is-retryable-status(status)))
+    assert(not(::api/is-retryable(err(::api/HttpError(HttpResponse({status: status, headers: {}, body: ""}))))))
+  })
+
+  assert(::api/is-retryable(err("::hot::http/request: request failed: connection reset")))
+  assert(not(::api/is-retryable(err("::hot::http/request: response body exceeds 16777216 bytes"))))
+  assert(::api/is-retryable(err(::atlassian::auth/TokenError({message: "upstream", status: 503}))))
+  assert(not(::api/is-retryable(err(::atlassian::auth/token-error("atlassian: no credentials")))))
+  assert(not(::api/is-retryable({id: "10001"})), "success is not retryable")
+}
+
+test-compact-recursive
+meta ["test"] fn () {
+  input {
+    summary: "Fix bug",
+    description: null,
+    active: false,
+    count: 0,
+    note: "",
+    empty-map: {},
+    nested: {
+      assignee: null,
+      labels: ["backend", null, {id: "1", extra: null}]
+    }
+  }
+
+  expected {
+    summary: "Fix bug",
+    active: false,
+    count: 0,
+    note: "",
+    empty-map: {},
+    nested: {
+      labels: ["backend", {id: "1"}]
+    }
+  }
+
+  assert-eq(expected, ::api/compact(input))
+}
+
+test-query-string-seg-and-opts-split
+meta ["test"] fn () {
+  assert-eq("", ::api/query-string({}))
+  assert-eq("", ::api/query-string({cursor: null, fields: []}))
+  assert-eq(
+    "?expand=changelog%2CrenderedFields&jql=project%20%3D%20ENG&maxResults=50&strict=true",
+    ::api/query-string({maxResults: 50, jql: "project = ENG", expand: ["changelog", "renderedFields"], strict: true, cursor: null})
+  )
+  assert-eq("/wiki/api/v2/pages?limit=25&cursor=abc", ::api/with-query("/wiki/api/v2/pages?limit=25", {cursor: "abc", empty: null}))
+  assert-eq("PROJ-123", ::api/seg("PROJ-123"))
+  assert-eq("a%2Fb%20c", ::api/seg("a/b c"))
+  assert-eq("42", ::api/seg(42))
+
+  assert-eq({maxResults: 25}, ::api/api-params({maxResults: 25, token: "t", cloud-id: "c", site: "s", base-url: "u", headers: {}}))
+  assert-eq({token: "t", cloud-id: "c"}, ::api/credential-opts({maxResults: 25, token: "t", cloud-id: "c"}))
+}
+
+test-build-request-and-host-guard
+meta ["test"] fn () {
+  req ::api/build-request("post", "https://acme.atlassian.net/rest/api/3/issue", {Authorization: "Bearer tok"}, {
+    fields: {summary: "Ship", assignee: null, active: false}
+  })
+  assert-eq("POST", req.method)
+  assert-eq("Bearer tok", req.headers.Authorization)
+  assert-eq("application/json", get(req.headers, "Content-Type"))
+  assert-eq("application/json", req.headers.Accept)
+  assert-eq("""{"fields":{"summary":"Ship","active":false}}""", req.body, "null dropped from nested JSON body")
+
+  get-req ::api/build-request("get", "https://acme.atlassian.net/rest/api/3/myself", {Authorization: "Bearer tok"}, null)
+  assert-eq("", get-req.body)
+  assert(not(in("Content-Type", keys(get-req.headers))))
+
+  raw-req ::api/build-request("PUT", "https://acme.atlassian.net/upload", {Content-Type: "application/octet-stream"}, Bytes([1, 2, 3]))
+  assert(is-bytes(raw-req.body))
+  assert-eq("application/octet-stream", get(raw-req.headers, "Content-Type"))
+
+  assert(::api/may-receive-credentials("https://acme.atlassian.net/wiki/api/v2/pages", "https://acme.atlassian.net"))
+  assert(::api/may-receive-credentials("https://api.atlassian.com/ex/confluence/c1/wiki/api/v2/pages", "https://api.atlassian.com/ex/confluence/c1"))
+  assert(not(::api/may-receive-credentials("https://evil.example/wiki/api/v2/pages", "https://acme.atlassian.net")))
+  assert(not(::api/may-receive-credentials("https://acme.atlassian.net.evil.example/wiki", "https://acme.atlassian.net")))
+  assert(not(::api/may-receive-credentials("http://acme.atlassian.net/wiki", "https://acme.atlassian.net")))
+  assert(::api/may-receive-credentials("http://localhost:8080/rest/api/3/myself", "http://localhost:8080"))
+
+  // send refuses untrusted full URL before making any HTTP call
+  refused ::api/send("jira", "GET", "https://evil.example/steal", {}, null, {token: "eyJ.tok", cloud-id: "c1"})
+  assert(is-err(refused))
+  assert(contains(err-message(refused), "refusing to send credentials"))
+}
+
+test-unwrap
+meta ["test"] fn () {
+  assert-eq({key: "ENG-1"}, ::api/unwrap(HttpResponse({status: 200, headers: {}, body: {key: "ENG-1"}})))
+  assert(is-null(::api/unwrap(HttpResponse({status: 204, headers: {}, body: ""}))))
+  failed ::api/unwrap(HttpResponse({status: 404, headers: {}, body: JIRA_404}))
+  assert(is-err(failed))
+  assert-eq(404, err-value(failed).status)
+  assert(is-err(::api/unwrap(err("transport down"))))
+}
+
+test-collect-start-at-total-and-is-last
+meta ["test"] fn () {
+  // Style 1: total-based pagination (Jira comments/worklogs/legacy search)
+  total-pages {
+    "0": {startAt: 0, maxResults: 2, total: 5, comments: ["a", "b"]},
+    "2": {startAt: 2, maxResults: 2, total: 5, comments: ["c", "d"]},
+    "4": {startAt: 4, maxResults: 2, total: 5, comments: ["e"]}
+  }
+
+  fetch-total (start) { get(total-pages, Str(start)) }
+  assert-eq(["a", "b", "c", "d", "e"], ::api/collect-start-at(fetch-total, "comments"))
+  assert-eq(["a", "b", "c"], ::api/collect-start-at(fetch-total, "comments", 3), "limit trims cleanly")
+  assert-eq([], ::api/collect-start-at(fetch-total, "comments", 0), "zero limit returns empty")
+
+  // Style 2: isLast pagination (Jira project search)
+  last-pages {
+    "0": {startAt: 0, maxResults: 2, isLast: false, values: [1, 2]},
+    "2": {startAt: 2, maxResults: 2, isLast: true, values: [3]}
+  }
+
+  assert-eq([1, 2, 3], ::api/collect-start-at((start) { get(last-pages, Str(start)) }, "values"))
+
+  // Style 3: propagates error from failing page
+  failing (start) {
+    if(eq(start, 0), {startAt: 0, maxResults: 2, total: 10, values: [1, 2]}, err("atlassian: HTTP 500: boom"))
+  }
+
+  failed ::api/collect-start-at(failing, "values")
+  assert(is-err(failed))
+  assert(contains(err-message(failed), "boom"))
+}
+
+test-collect-cursor-links-header-and-jira-next-page-token
+meta ["test"] fn () {
+  link-hdr "<https://acme.atlassian.net/wiki>; rel=\"base\", <https://acme.atlassian.net/wiki/api/v2/pages?limit=2&cursor=eyJpZCI6Mn0%3D>; rel=\"next\""
+  assert-eq("https://acme.atlassian.net/wiki/api/v2/pages?limit=2&cursor=eyJpZCI6Mn0%3D", ::api/parse-link-next(link-hdr))
+  assert-eq("eyJpZCI6Mn0=", ::api/extract-cursor("/wiki/api/v2/pages?limit=2&cursor=eyJpZCI6Mn0%3D"))
+  assert(is-null(::api/parse-link-next("<https://acme.atlassian.net/wiki>; rel=\"base\"")))
+
+  // Confluence v2 _links.next cursor paging
+  conf-pages {
+    "": {results: ["p1", "p2"], _links: {next: "/wiki/api/v2/pages?limit=2&cursor=c2"}},
+    "c2": {results: ["p3", "p4"], _links: {next: "/wiki/api/v2/pages?limit=2&cursor=c3"}},
+    "c3": {results: ["p5"], _links: {}}
+  }
+
+  fetch-conf (cursor) { get(conf-pages, or(cursor, "")) }
+  assert-eq(["p1", "p2", "p3", "p4", "p5"], ::api/collect-cursor(fetch-conf, "results"))
+  assert-eq(["p1", "p2", "p3"], ::api/collect-cursor(fetch-conf, "results", 3))
+  assert-eq([], ::api/collect-cursor(fetch-conf, "results", 0))
+
+  // Confluence v2 Link header cursor paging over HttpResponse
+  link-pages {
+    "": HttpResponse({status: 200, headers: {Link: "<https://acme.atlassian.net/wiki/api/v2/spaces?cursor=s2>; rel=\"next\""}, body: {results: ["s1"]}}),
+    "s2": HttpResponse({status: 200, headers: {}, body: {results: ["s2"]}})
+  }
+
+  assert-eq(["s1", "s2"], ::api/collect-cursor((cursor) { get(link-pages, or(cursor, "")) }, "results"))
+
+  // Jira /rest/api/3/search/jql nextPageToken + isLast paging
+  jql-pages {
+    "": {issues: ["ENG-1", "ENG-2"], nextPageToken: "tok2", isLast: false},
+    "tok2": {issues: ["ENG-3"], nextPageToken: "tok3", isLast: true}
+  }
+
+  assert-eq(["ENG-1", "ENG-2", "ENG-3"], ::api/collect-cursor((t) { get(jql-pages, or(t, "")) }, "issues"))
+
+  // Repeated cursor guard stops instead of looping
+  stuck (cursor) { {results: ["x"], _links: {next: "/wiki/api/v2/pages?cursor=same"}} }
+  assert-eq(["x", "x"], ::api/collect-cursor(stuck, "results"))
+
+  // Propagates error
+  boom (cursor) {
+    if(is-null(cursor), {results: [1], _links: {next: "/wiki/api/v2/pages?cursor=bad"}}, err("atlassian: HTTP 429: slow down"))
+  }
+
+  res ::api/collect-cursor(boom, "results")
+  assert(is-err(res))
+  assert(contains(err-message(res), "slow down"))
+}

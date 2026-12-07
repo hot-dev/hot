@@ -1,0 +1,207 @@
+::sam-gov::test::fixtures ns
+
+// Representative SAM.gov Exclusions API v4 & Entity Information API v4 fixtures.
+
+FIRM_EXCLUSION {
+  exclusionIdentification: {
+    samNumber: "S4MR3R901",
+    name: "ACME FEDERAL CONTRACTORS LLC",
+    ueiSAM: "ZQGGHJH74DW7",
+    cageCode: "0XLE0",
+    npi: null,
+    recordStatus: "Active"
+  },
+  exclusionDetails: {
+    classificationType: "Firm",
+    exclusionType: "Ineligible (Proceedings Complete)",
+    exclusionProgram: "Procurement",
+    excludingAgencyCode: "9700",
+    excludingAgencyName: "Department of Defense",
+    is_fascsa_order: false,
+    comments: "Debarment following administrative proceedings."
+  },
+  exclusionActions: {
+    listOfActions: [
+      {
+        activateDate: "2024-05-16",
+        terminationDate: "2029-05-16",
+        creationDate: "2024-05-16",
+        updateDate: "2024-06-01",
+        recordStatus: "Active"
+      }
+    ]
+  },
+  exclusionAddress: {
+    addressLine1: "123 Federal Way",
+    addressLine2: "Suite 400",
+    city: "Arlington",
+    stateOrProvinceCode: "VA",
+    zipCode: "22202",
+    zipCodePlus4: "1234",
+    countryCode: "USA"
+  },
+  exclusionOtherInformation: {
+    additionalComments: "Additional note."
+  }
+}
+
+INDIVIDUAL_EXCLUSION {
+  exclusionIdentification: {
+    exclusionNumber: "EXC-2025-77",
+    prefix: "Dr.",
+    firstName: "JANE",
+    middleName: "M",
+    lastName: "DOE",
+    suffix: "Jr.",
+    ueiSAM: null,
+    cageCode: null,
+    npi: "1234567890",
+    isActive: false,
+    recordStatus: "Inactive"
+  },
+  exclusionDetails: {
+    classificationType: "Individual",
+    exclusionType: "Prohibition/Restriction",
+    exclusionProgram: "NonProcurement",
+    agencyCode: "HHS",
+    agencyName: "HEALTH AND HUMAN SERVICES, DEPARTMENT OF",
+    fascsaOrder: "Yes"
+  },
+  exclusionActions: [
+    {
+      activationDate: "2021-01-10",
+      terminationDate: "2025-01-10",
+      createDate: "2021-01-10",
+      updateDate: "2025-01-11",
+      comments: "Term completed."
+    }
+  ],
+  exclusionAddress: {
+    city: "Baltimore",
+    stateProvince: "MD",
+    zipCode: "21201",
+    country: "USA"
+  }
+}
+
+EXCLUSIONS_PAGE {
+  totalRecords: 2,
+  results: [FIRM_EXCLUSION, INDIVIDUAL_EXCLUSION],
+  links: {
+    selfLink: "https://api.sam.gov/entity-information/v4/exclusions?api_key=SECRET_KEY_VALUE&page=0&size=10"
+  }
+}
+
+ENTITY_RECORD {
+  entityRegistration: {
+    ueiSAM: "ZQGGHJH74DW7",
+    cageCode: "5A000",
+    legalBusinessName: "ACME FEDERAL SOLUTIONS LLC",
+    dbaName: "ACME GOV",
+    purposeOfRegistrationCode: "Z2",
+    purposeOfRegistrationDesc: "All Awards",
+    registrationStatus: "Active",
+    registrationDate: "2022-03-01",
+    activationDate: "2022-03-05",
+    registrationExpirationDate: "2027-03-01",
+    lastUpdateDate: "2026-02-15",
+    exclusionStatusFlag: "N"
+  },
+  coreData: {
+    entityInformation: {
+      entityURL: "https://acme-gov.example.com"
+    },
+    generalInformation: {
+      entityStructureCode: "2L",
+      entityStructureDesc: "Corporate Entity (Not Tax Exempt)",
+      entityTypeCode: "2X",
+      entityTypeDesc: "For Profit Organization"
+    },
+    physicalAddress: {
+      addressLine1: "450 Patriot Blvd",
+      addressLine2: "Floor 3",
+      city: "Reston",
+      stateOrProvinceCode: "VA",
+      zipCode: "20190",
+      zipCodePlus4: "5678",
+      countryCode: "USA"
+    },
+    mailingAddress: {
+      addressLine1: "PO Box 987",
+      city: "Reston",
+      stateOrProvinceCode: "VA",
+      zipCode: "20195",
+      countryCode: "USA"
+    },
+    businessTypes: {
+      businessTypeList: [
+        {businessTypeCode: "2X", businessTypeDesc: "For Profit Organization"},
+        {businessTypeCode: "VW", businessTypeDesc: "Contracts and Grants"}
+      ]
+    }
+  },
+  assertions: {
+    goodsAndServices: {
+      primaryNaics: "541512",
+      naicsList: [
+        {naicsCode: "541512", naicsDescription: "Computer Systems Design Services"},
+        {naicsCode: "541511", naicsDescription: "Custom Computer Programming Services"},
+        {naicsCode: "541512", naicsDescription: "Duplicate check"}
+      ]
+    }
+  }
+}
+
+FOREIGN_EXCLUDED_ENTITY {
+  entityRegistration: {
+    ueiSAM: "AB12CD34EF56",
+    ncageCode: "S1234",
+    legalBusinessName: "GLOBAL SUPPLY LTD",
+    registrationStatus: "Inactive",
+    expirationDate: "2025-12-31",
+    exclusionStatusFlag: "Y"
+  },
+  coreData: {
+    physicalAddress: {
+      addressLine1: "10 Downing Way",
+      city: "London",
+      postalCode: "SW1A 2AA",
+      countryCode: "GBR"
+    }
+  }
+}
+
+ENTITIES_PAGE {
+  totalRecords: 2,
+  entityData: [ENTITY_RECORD, FOREIGN_EXCLUDED_ENTITY],
+  links: {
+    selfLink: "https://api.sam.gov/entity-information/v4/entities?api_key=SECRET_KEY_VALUE&page=0&size=10"
+  }
+}
+
+API_KEY_INVALID_BODY {
+  error: {
+    code: "API_KEY_INVALID",
+    message: "An invalid api_key was supplied. Get one at https://api.sam.gov"
+  }
+}
+
+OVER_RATE_LIMIT_BODY {
+  error: {
+    code: "OVER_RATE_LIMIT",
+    message: "You have exceeded your rate limit."
+  }
+}
+
+BAD_REQUEST_BODY {
+  code: "400",
+  message: "size cannot exceed 10"
+}
+
+PII_ERROR_BODY {
+  code: "400",
+  message: "Invalid ssnOrTinOrEin 123-45-6789 for contact jane.doe@agency.gov with api_key=MY_SECRET_KEY_12345 and key MY_SECRET_KEY_12345",
+  ssn: "123-45-6789",
+  tin: "12-3456789",
+  api_key: "MY_SECRET_KEY_12345"
+}

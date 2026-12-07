@@ -1,0 +1,531 @@
+::sam-gov::test::sam-gov ns
+meta ["test"]
+
+::fx ::sam-gov::test::fixtures
+::api ::sam-gov::api
+::sam ::sam-gov
+
+HttpResponse ::hot::http/HttpResponse
+
+// ============================================================================
+// Settings resolver & per-call credentials
+// ============================================================================
+
+test-resolve-from-defaults-and-context
+meta ["test"]
+fn () {
+  cfg ::api/resolve-from({}, {"sam-gov.api-key": "ctx-key-123"})
+  assert-eq("ctx-key-123", cfg.api-key)
+  assert-eq("https://api.sam.gov", cfg.base-url)
+
+  custom ::api/resolve-from({}, {"sam-gov.api-key": " ctx-key ", "sam-gov.base-url": "https://api-alpha.sam.gov///"})
+  assert-eq("ctx-key", custom.api-key)
+  assert-eq("https://api-alpha.sam.gov", custom.base-url)
+}
+
+test-resolve-from-opts-override
+meta ["test"]
+fn () {
+  cfg ::api/resolve-from(
+    {api-key: "per-call-key", base-url: "https://proxy.example.gov/"},
+    {"sam-gov.api-key": "ctx-key", "sam-gov.base-url": "https://ctx.example.gov"}
+  )
+  assert-eq("per-call-key", cfg.api-key)
+  assert-eq("https://proxy.example.gov", cfg.base-url)
+}
+
+test-resolve-from-blank-or-null-key-never-falls-back
+meta ["test"]
+fn () {
+  for-each(["", "   ", null], (bad) {
+    out ::api/resolve-from({api-key: bad}, {"sam-gov.api-key": "ctx-key"})
+    assert(is-err(out), "explicit blank/null api-key must fail instead of falling back")
+    assert(::hot::str/contains(err-message(out), "api-key"), "error mentions api-key")
+  })
+}
+
+test-resolve-from-base-url-requires-per-call-key
+meta ["test"]
+fn () {
+  out ::api/resolve-from({base-url: "https://proxy.example.gov"}, {"sam-gov.api-key": "ctx-key"})
+  assert(is-err(out), "context key must never be sent to per-call base-url")
+  assert(::hot::str/contains(err-message(out), "base-url"), "error mentions base-url")
+
+  ok-cfg ::api/resolve-from({api-key: "per-call", base-url: "https://proxy.example.gov"}, {"sam-gov.api-key": "ctx-key"})
+  assert(is-ok(ok-cfg), "per-call base-url with per-call api-key succeeds")
+}
+
+test-resolve-from-missing-key-errors
+meta ["test"]
+fn () {
+  out ::api/resolve-from({}, {})
+  assert(is-err(out), "missing key returns Err")
+  assert(::hot::str/contains(err-message(out), "sam-gov.api-key"), "error names sam-gov.api-key")
+}
+
+test-resolve-reads-ctx-and-never-mutates-ctx
+meta ["test"]
+fn () {
+  ::hot::ctx/set({"sam-gov.api-key": null, "sam-gov.base-url": null})
+  assert(is-err(::api/resolve()), "0-arity fails when ctx unset")
+
+  per-call ::api/resolve({api-key: "tenant-secret-12345678"})
+  assert-eq("tenant-secret-12345678", per-call.api-key)
+  assert-eq("https://api.sam.gov", per-call.base-url)
+  assert-eq(null, ::hot::ctx/get("sam-gov.api-key"), "per-call key is never written to ctx")
+
+  ::hot::ctx/set({"sam-gov.api-key": "ctx-secret-12345678", "sam-gov.base-url": "https://api-alpha.sam.gov/"})
+  from-ctx ::api/resolve({})
+  assert-eq("ctx-secret-12345678", from-ctx.api-key)
+  assert-eq("https://api-alpha.sam.gov", from-ctx.base-url)
+
+  ::hot::ctx/set({"sam-gov.api-key": null, "sam-gov.base-url": null})
+}
+
+test-invalid-credentials-fail-before-request-on-every-api-fn
+meta ["test"]
+fn () {
+  ::hot::ctx/set({"sam-gov.api-key": null, "sam-gov.base-url": null})
+  assert(is-err(::sam/search-exclusions({}, {api-key: ""})), "search-exclusions")
+  assert(is-err(::sam/all-exclusions({}, 10, {api-key: ""})), "all-exclusions")
+  assert(is-err(::sam/all-exclusions({}, 0, {api-key: ""})), "all-exclusions with 0 limit still validates creds")
+  assert(is-err(::sam/search-entities({}, {api-key: ""})), "search-entities")
+  assert(is-err(::sam/all-entities({}, 10, {api-key: ""})), "all-entities")
+  assert(is-err(::sam/get-entity-by-uei("ZQGGHJH74DW7", {api-key: ""})), "get-entity-by-uei")
+  assert(is-err(::api/call("GET", "/entity-information/v4/exclusions", {}, {api-key: ""})), "api/call")
+  assert(is-err(::sam/search-exclusions({q: "Acme"})), "fails without ctx key")
+}
+
+// ============================================================================
+// Redaction
+// ============================================================================
+
+test-redact-url
+meta ["test"]
+fn () {
+  raw "https://api.sam.gov/entity-information/v4/exclusions?api_key=TOP_SECRET_999&q=Acme&ssnOrTinOrEin=123456789&size=10"
+  cleaned ::api/redact-url(raw)
+  assert(not(::hot::str/contains(cleaned, "TOP_SECRET_999")), "api_key value is redacted")
+  assert(not(::hot::str/contains(cleaned, "123456789")), "ssnOrTinOrEin value is redacted")
+  assert(::hot::str/contains(cleaned, "api_key=[redacted]"), "api_key param marked redacted")
+  assert(::hot::str/contains(cleaned, "q=Acme"), "safe query params kept")
+  assert(::hot::str/contains(cleaned, "size=10"), "size param kept")
+}
+
+test-redact-text
+meta ["test"]
+fn () {
+  raw "Failed api_key=ABC123XYZ with Bearer tok_987 for 123-45-6789, EIN 12-3456789, TIN 987654321, email compliance@acme.gov (HTTP 429)"
+  cleaned ::api/redact-text(raw)
+  assert(not(::hot::str/contains(cleaned, "ABC123XYZ")), "api_key masked")
+  assert(not(::hot::str/contains(cleaned, "tok_987")), "bearer token masked")
+  assert(not(::hot::str/contains(cleaned, "123-45-6789")), "SSN masked")
+  assert(not(::hot::str/contains(cleaned, "12-3456789")), "EIN masked")
+  assert(not(::hot::str/contains(cleaned, "987654321")), "9-digit tax id masked")
+  assert(not(::hot::str/contains(cleaned, "compliance@acme.gov")), "email masked")
+  assert(::hot::str/contains(cleaned, "HTTP 429"), "HTTP status codes preserved")
+}
+
+test-redact-recursive-and-headers
+meta ["test"]
+fn () {
+  cleaned ::api/redact({
+    api_key: "SECRET_A",
+    nested: {ssn: "123-45-6789", safe: "ok"},
+    items: [{ein: "12-3456789", note: "Contact jane@example.com"}]
+  })
+  assert-eq("[redacted]", cleaned.api_key)
+  assert-eq("[redacted]", cleaned.nested.ssn)
+  assert-eq("ok", cleaned.nested.safe)
+  assert-eq("[redacted]", cleaned.items[0].ein)
+  assert-eq("Contact [redacted-email]", cleaned.items[0].note)
+
+  hdrs ::api/redact-headers({"X-Api-Key": "SECRET_A", Authorization: "Bearer xyz", "Retry-After": "60"})
+  assert-eq("[redacted]", get(hdrs, "X-Api-Key"))
+  assert-eq("[redacted]", get(hdrs, "Authorization"))
+  assert-eq("60", get(hdrs, "Retry-After"))
+}
+
+// ============================================================================
+// Errors, coercion, retry-after, and retryability
+// ============================================================================
+
+test-http-response-to-http-error-coercion
+meta ["test"]
+fn () {
+  resp HttpResponse({status: 403, headers: {"x-api-key": "SECRET_HDR"}, body: ::fx/API_KEY_INVALID_BODY})
+  coerced ::api/HttpError(resp)
+  e untype(coerced)
+  assert-eq("sam-gov", e.source)
+  assert-eq(403, e.status)
+  assert-eq("API_KEY_INVALID", e.code)
+  assert-eq("[redacted]", get(e.headers, "x-api-key"))
+  assert(::hot::str/contains(e.message, "HTTP 403"), "includes HTTP status")
+  assert(::hot::str/contains(e.message, "invalid api_key"), "includes API detail")
+}
+
+test-http-error-redacts-url-body-headers-and-secret
+meta ["test"]
+fn () {
+  secret "MY_SECRET_KEY_12345"
+  url `https://api.sam.gov/entity-information/v4/exclusions?api_key=${secret}&q=Acme`
+  resp HttpResponse({status: 400, headers: {"x-api-key": secret}, body: ::fx/PII_ERROR_BODY})
+  e untype(::api/http-error(resp, url, secret))
+  assert(not(::hot::str/contains(e.url, secret)), "url never leaks api_key")
+  assert(not(::hot::str/contains(e.message, secret)), "message never leaks literal secret")
+  assert(not(::hot::str/contains(e.message, "123-45-6789")), "message never leaks SSN")
+  assert(not(::hot::str/contains(e.message, "jane.doe@agency.gov")), "message never leaks email")
+  assert-eq("[redacted]", e.body.ssn)
+  assert-eq("[redacted]", e.body.tin)
+  assert-eq("[redacted]", e.body.api_key)
+  assert-eq("[redacted]", get(e.headers, "x-api-key"))
+}
+
+test-http-error-sam-shapes-and-retry-after
+meta ["test"]
+fn () {
+  rate-resp HttpResponse({status: 429, headers: {"Retry-After": "120"}, body: ::fx/OVER_RATE_LIMIT_BODY})
+  e1 untype(::api/http-error(rate-resp, "https://api.sam.gov/entity-information/v4/exclusions"))
+  assert-eq(120, e1.retry-after)
+  assert-eq("OVER_RATE_LIMIT", e1.code)
+  assert-eq("sam-gov: HTTP 429: You have exceeded your rate limit.", e1.message)
+
+  bad-resp HttpResponse({status: 400, headers: {}, body: ::fx/BAD_REQUEST_BODY})
+  e2 untype(::api/http-error(bad-resp, "https://api.sam.gov/entity-information/v4/exclusions"))
+  assert-eq("400", e2.code)
+  assert-eq("sam-gov: HTTP 400: size cannot exceed 10", e2.message)
+
+  assert-eq(60, ::api/retry-after({"retry-after": "60"}))
+  assert-eq(45, ::api/retry-after({"Retry-After": 45}))
+  assert-eq(null, ::api/retry-after({"retry-after": "Wed, 21 Oct 2026 07:28:00 GMT"}))
+  assert-eq(null, ::api/retry-after({}))
+}
+
+test-is-retryable-and-is-not-found
+meta ["test"]
+fn () {
+  for-each([408, 429, 500, 502, 503, 504], (code) {
+    assert(::api/is-retryable(err(::api/HttpError(HttpResponse({status: code, headers: {}, body: ""})))), `HTTP ${code} is retryable`)
+  })
+  for-each([400, 401, 403, 404, 422], (code) {
+    assert(not(::api/is-retryable(err(::api/HttpError(HttpResponse({status: code, headers: {}, body: ""}))))), `HTTP ${code} is not retryable`)
+  })
+  assert(not(::api/is-retryable(err("connection refused"))), "transport string is not retryable")
+  assert-eq(null, ::api/error-status(err("connection refused")))
+
+  not-found err(::api/HttpError(HttpResponse({status: 404, headers: {}, body: ""})))
+  assert(::api/is-not-found(not-found), "404 is not found")
+  assert(not(::api/is-not-found(err({status: 500}))), "500 is not 404")
+}
+
+test-decode-body-and-not-json-error
+meta ["test"]
+fn () {
+  url "https://api.sam.gov/entity-information/v4/exclusions?api_key=SECRET_XYZ&size=1"
+  assert-eq({totalRecords: 0, results: []}, ::api/decode-body(HttpResponse({status: 200, headers: {}, body: "{\"totalRecords\": 0, \"results\": []}"}), url))
+  assert-eq({totalRecords: 1}, ::api/decode-body(HttpResponse({status: 200, headers: {}, body: {totalRecords: 1}}), url))
+  assert-eq([1, 2], ::api/decode-body(HttpResponse({status: 200, headers: {}, body: Bytes("[1, 2]")}), url))
+
+  html-err ::api/decode-body(HttpResponse({status: 200, headers: {}, body: "<html>Maintenance</html>"}), url, "SECRET_XYZ")
+  assert(is-err(html-err), "HTML 200 is an Err")
+  e untype(err-value(html-err))
+  assert-eq(200, e.status)
+  assert-eq("NOT_JSON", e.code)
+  assert(not(::hot::str/contains(e.url, "SECRET_XYZ")), "not-json url is redacted")
+  assert(not(::hot::str/contains(e.message, "SECRET_XYZ")), "not-json message is redacted")
+
+  bad-json ::api/decode-body(HttpResponse({status: 200, headers: {}, body: "{\"truncated\":"}), url)
+  assert(is-err(bad-json), "truncated JSON is an Err")
+}
+
+// ============================================================================
+// Compact, query strings, URLs, and parameter builders
+// ============================================================================
+
+test-compact-recursive
+meta ["test"]
+fn () {
+  out ::api/compact({
+    a: 1,
+    b: null,
+    c: false,
+    d: 0,
+    e: "",
+    nested: {keep: "yes", drop: null},
+    items: [null, {k: null, v: 2}, "ok"]
+  })
+  assert-eq({a: 1, c: false, d: 0, e: "", nested: {keep: "yes"}, items: [{v: 2}, "ok"]}, out)
+}
+
+test-query-string-and-build-url
+meta ["test"]
+fn () {
+  assert-eq("?q=Acme%20Corp&page=0&isActive=false&includeSections=entityRegistration%2CcoreData", ::api/query-string({
+    q: "Acme Corp",
+    page: 0,
+    isActive: false,
+    blank: "  ",
+    missing: null,
+    emptyVec: [null, ""],
+    includeSections: ["entityRegistration", "coreData"]
+  }))
+  assert-eq("", ::api/query-string({a: null, b: " "}))
+  assert-eq("a%2Fb%20c", ::api/path-segment("a/b c"))
+
+  built ::api/build-url("https://api.sam.gov/", "/entity-information/v4/exclusions", {api_key: "spoofed", q: "Acme", size: 5}, "real-key")
+  assert-eq("https://api.sam.gov/entity-information/v4/exclusions?api_key=real-key&q=Acme&size=5", built)
+}
+
+test-exclusions-and-entities-params
+meta ["test"]
+fn () {
+  ep ::sam/exclusions-params({
+    q: "Acme",
+    excluding-agency-code: "DOD",
+    exclusion-type: "Voluntary Exclusion",
+    uei: "ZQGGHJH74DW7",
+    cage-code: "0XLE0",
+    first-name: "Jane",
+    last-name: "Doe",
+    state-province: "VA",
+    is-active: false,
+    update-date: "01/01/2025",
+    include-sections: ["exclusionIdentification", "exclusionDetails"],
+    page: 0,
+    page-size: 99,
+    api_key: "should-be-dropped",
+    emptyField: "   "
+  })
+  assert-eq("Acme", ep.q)
+  assert-eq("DOD", ep.excludingAgencyCode)
+  assert-eq("Voluntary Exclusion", ep.exclusionType)
+  assert-eq("ZQGGHJH74DW7", ep.ueiSAM)
+  assert-eq("0XLE0", ep.cageCode)
+  assert-eq("Jane", ep.firstName)
+  assert-eq("Doe", ep.lastName)
+  assert-eq("VA", ep.stateProvince)
+  assert-eq(false, ep.isActive)
+  assert-eq("01/01/2025", ep.updateDate)
+  assert-eq(["exclusionIdentification", "exclusionDetails"], ep.includeSections)
+  assert-eq(0, ep.page)
+  assert-eq(10, ep.size, "size clamped to SAM.gov max 10")
+  assert-eq(null, get(ep, "api_key"), "api_key stripped from params")
+  assert-eq(null, get(ep, "emptyField"), "blank dropped")
+
+  entp ::sam/entities-params({
+    uei: "ZQGGHJH74DW7",
+    cage-code: "5A000",
+    legal-business-name: "ACME",
+    registration-status: "A",
+    primary-naics: "541512",
+    include-sections: ["entityRegistration", "coreData"],
+    page: -3,
+    page-size: 0,
+    api-key: "drop-me"
+  })
+  assert-eq("ZQGGHJH74DW7", entp.ueiSAM)
+  assert-eq("5A000", entp.cageCode)
+  assert-eq("ACME", entp.legalBusinessName)
+  assert-eq("A", entp.registrationStatus)
+  assert-eq("541512", entp.primaryNaics)
+  assert-eq(0, entp.page, "negative page clamped to 0")
+  assert-eq(1, entp.size, "non-positive size clamped to 1")
+  assert-eq(null, get(entp, "api-key"))
+}
+
+// ============================================================================
+// Pagination
+// ============================================================================
+
+test-next-page
+meta ["test"]
+fn () {
+  assert-eq(1, ::api/next-page({totalRecords: 25, results: []}, 0, 10))
+  assert-eq(2, ::api/next-page({totalRecords: 25, results: []}, 1, 10))
+  assert-eq(null, ::api/next-page({totalRecords: 25, results: []}, 2, 10))
+  assert-eq(null, ::api/next-page({totalRecords: 20, results: []}, 1, 10))
+  assert-eq(null, ::api/next-page({totalRecords: 50000, results: []}, 999, 10), "stops at 10,000-record sync cap")
+  assert-eq(1, ::api/next-page({links: {nextLink: "https://api.sam.gov/..."}}, 0, 10), "falls back to nextLink when totalRecords absent")
+  assert-eq(1, ::api/next-page({links: [{rel: "self", href: "https://api.sam.gov/a"}, {rel: "next", href: "https://api.sam.gov/b"}]}, 0, 10), "supports Vec links with rel=next")
+  assert-eq(null, ::api/next-page({links: [{rel: "self", href: "https://api.sam.gov/a"}]}, 0, 10))
+  assert-eq(null, ::api/next-page({}, 0, 10))
+  ex-page ::fx/EXCLUSIONS_PAGE
+  ent-page ::fx/ENTITIES_PAGE
+  assert(not(::hot::str/contains(::api/redact-url(ex-page.links.selfLink), "SECRET_KEY_VALUE")), "fixture exclusion link redacted")
+  assert(not(::hot::str/contains(::api/redact-url(ent-page.links.selfLink), "SECRET_KEY_VALUE")), "fixture entity link redacted")
+}
+
+test-collect-pages-multi-page-and-limits
+meta ["test"]
+fn () {
+  // 25 total records across 3 pages of 10 (pages 0, 1, 2).
+  fetch (page, size) {
+    start mul(page, size)
+    end min(add(start, size), 25)
+    rows if(gte(start, 25), [], map(range(start, end), (i) { {id: i, page: page} }))
+    {totalRecords: 25, results: rows}
+  }
+
+  all-rows ::api/collect-pages(fetch, "results", 100, 10)
+  assert-eq(25, length(all-rows))
+  assert-eq(0, first(all-rows).id)
+  assert-eq(24, last(all-rows).id)
+  assert-eq(2, last(all-rows).page)
+
+  capped ::api/collect-pages(fetch, "results", 12, 10)
+  assert-eq(12, length(capped))
+  assert-eq(11, last(capped).id)
+
+  small ::api/collect-pages(fetch, "results", 3, 10)
+  assert-eq(3, length(small))
+
+  none ::api/collect-pages(fetch, "results", 0, 10)
+  assert-eq([], none)
+}
+
+test-collect-pages-entities-empty-and-errors
+meta ["test"]
+fn () {
+  pages [
+    {totalRecords: 3, entityData: [::fx/ENTITY_RECORD, ::fx/FOREIGN_EXCLUDED_ENTITY]},
+    {totalRecords: 3, entityData: [::fx/ENTITY_RECORD]}
+  ]
+  rows ::api/collect-pages((p, s) { get(pages, p, {totalRecords: 3, entityData: []}) }, "entityData", 10, 2)
+  assert-eq(3, length(rows))
+  parsed map(rows, ::sam/parse-entity)
+  assert-eq("ZQGGHJH74DW7", first(parsed).uei)
+  assert-eq("AB12CD34EF56", parsed[1].uei)
+
+  // Stops cleanly on empty page even if totalRecords claims more
+  empty-stop ::api/collect-pages((p, s) { {totalRecords: 100, results: []} }, "results", 50, 10)
+  assert-eq([], empty-stop)
+
+  // Propagates error on page 1
+  err-out ::api/collect-pages((p, s) {
+    if(eq(p, 0), {totalRecords: 20, results: [{id: 0}]}, err(::api/HttpError(HttpResponse({status: 429, headers: {"retry-after": "30"}, body: ::fx/OVER_RATE_LIMIT_BODY}))))
+  }, "results", 20, 10)
+  assert(is-err(err-out), "error from later page is returned")
+  assert(::api/is-retryable(err-out), "429 is retryable")
+  assert-eq(30, err-value(err-out).retry-after)
+
+  // Treats HTML 200 maintenance response as Err
+  html-out ::api/collect-pages((p, s) {
+    ::api/decode-body(HttpResponse({status: 200, headers: {}, body: "<html>Maintenance</html>"}), "https://api.sam.gov/entity-information/v4/exclusions")
+  }, "results", 10, 10)
+  assert(is-err(html-out), "maintenance page fails pagination")
+  assert-eq("NOT_JSON", err-value(html-out).code)
+}
+
+// ============================================================================
+// Response parsers & validation
+// ============================================================================
+
+test-parse-exclusion-firm
+meta ["test"]
+fn () {
+  ex ::sam/parse-exclusion(::fx/FIRM_EXCLUSION)
+  assert-eq("S4MR3R901", ex.sam-number)
+  assert-eq("ACME FEDERAL CONTRACTORS LLC", ex.name)
+  assert-eq(null, ex.first-name)
+  assert-eq("Firm", ex.classification)
+  assert-eq("Ineligible (Proceedings Complete)", ex.exclusion-type)
+  assert-eq("Procurement", ex.exclusion-program)
+  assert-eq("9700", ex.excluding-agency-code)
+  assert-eq("Department of Defense", ex.excluding-agency-name)
+  assert-eq("ZQGGHJH74DW7", ex.uei)
+  assert-eq("0XLE0", ex.cage-code)
+  assert-eq(null, ex.npi)
+  assert-eq(true, ex.active)
+  assert-eq("Active", ex.record-status)
+  assert-eq("2024-05-16", ex.active-date)
+  assert-eq("2029-05-16", ex.termination-date)
+  assert-eq("2024-05-16", ex.create-date)
+  assert-eq("2024-06-01", ex.update-date)
+  assert-eq(false, ex.fascsa-order, "explicit boolean false must stay false, not null")
+  assert-eq("123 Federal Way, Suite 400, Arlington, VA 22202-1234, USA", ex.address)
+  assert-eq("Arlington", ex.city)
+  assert-eq("VA", ex.state-province)
+  assert-eq("22202-1234", ex.postal-code)
+  assert-eq("USA", ex.country)
+  assert-eq("Debarment following administrative proceedings.", ex.comments)
+  assert-eq(::fx/FIRM_EXCLUSION, ex.raw)
+}
+
+test-parse-exclusion-individual-and-empty
+meta ["test"]
+fn () {
+  ex ::sam/parse-exclusion(::fx/INDIVIDUAL_EXCLUSION)
+  assert-eq("EXC-2025-77", ex.sam-number)
+  assert-eq("Dr. JANE M DOE Jr.", ex.name)
+  assert-eq("JANE", ex.first-name)
+  assert-eq("M", ex.middle-name)
+  assert-eq("DOE", ex.last-name)
+  assert-eq("Individual", ex.classification)
+  assert-eq("Prohibition/Restriction", ex.exclusion-type)
+  assert-eq("NonProcurement", ex.exclusion-program)
+  assert-eq("HHS", ex.excluding-agency-code)
+  assert-eq("HEALTH AND HUMAN SERVICES, DEPARTMENT OF", ex.excluding-agency-name)
+  assert-eq("1234567890", ex.npi)
+  assert-eq(false, ex.active, "explicit isActive false must stay false")
+  assert-eq("Inactive", ex.record-status)
+  assert-eq("2021-01-10", ex.active-date)
+  assert-eq("2025-01-10", ex.termination-date)
+  assert-eq(true, ex.fascsa-order)
+  assert-eq("Baltimore, MD 21201, USA", ex.address)
+  assert-eq("Term completed.", ex.comments)
+
+  empty ::sam/parse-exclusion({})
+  assert-eq(null, empty.name)
+  assert-eq(null, empty.active)
+  assert-eq(null, empty.fascsa-order)
+}
+
+test-parse-entity
+meta ["test"]
+fn () {
+  ent ::sam/parse-entity(::fx/ENTITY_RECORD)
+  assert-eq("ZQGGHJH74DW7", ent.uei)
+  assert-eq("5A000", ent.cage-code)
+  assert-eq("ACME FEDERAL SOLUTIONS LLC", ent.legal-business-name)
+  assert-eq("ACME GOV", ent.dba-name)
+  assert-eq("Active", ent.registration-status)
+  assert-eq("All Awards", ent.purpose-of-registration)
+  assert-eq("2022-03-01", ent.registration-date)
+  assert-eq("2022-03-05", ent.activation-date)
+  assert-eq("2027-03-01", ent.expiration-date)
+  assert-eq("2026-02-15", ent.last-update-date)
+  assert-eq(false, ent.has-exclusion)
+  assert-eq("Corporate Entity (Not Tax Exempt)", ent.entity-structure)
+  assert-eq("For Profit Organization", ent.entity-type)
+  assert-eq("https://acme-gov.example.com", ent.entity-url)
+  assert-eq("541512", ent.primary-naics)
+  assert-eq(["541512", "541511"], ent.naics-codes, "dedupes NAICS codes")
+  assert-eq(["For Profit Organization", "Contracts and Grants"], ent.business-types)
+  assert-eq("450 Patriot Blvd, Floor 3, Reston, VA 20190-5678, USA", ent.physical-address)
+  assert-eq("Reston", ent.city)
+  assert-eq("VA", ent.state-province)
+  assert-eq("20190-5678", ent.postal-code)
+  assert-eq("USA", ent.country)
+  assert-eq("PO Box 987, Reston, VA 20195, USA", ent.mailing-address)
+  assert-eq(::fx/ENTITY_RECORD, ent.raw)
+
+  foreign ::sam/parse-entity(::fx/FOREIGN_EXCLUDED_ENTITY)
+  assert-eq("AB12CD34EF56", foreign.uei)
+  assert-eq("S1234", foreign.cage-code, "falls back to ncageCode")
+  assert-eq(true, foreign.has-exclusion)
+  assert-eq("2025-12-31", foreign.expiration-date)
+  assert-eq([], foreign.naics-codes)
+  assert-eq([], foreign.business-types)
+  assert-eq("10 Downing Way, London, SW1A 2AA, GBR", foreign.physical-address)
+}
+
+test-get-entity-by-uei-blank-is-err
+meta ["test"]
+fn () {
+  out1 ::sam/get-entity-by-uei("", {api-key: "k-1"})
+  assert(is-err(out1), "empty UEI returns Err")
+  assert(::hot::str/contains(err-message(out1), "UEI"))
+
+  out2 ::sam/get-entity-by-uei("   ", {api-key: "k-1"})
+  assert(is-err(out2), "whitespace UEI returns Err")
+}

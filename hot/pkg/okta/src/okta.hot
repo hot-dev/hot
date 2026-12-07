@@ -1,0 +1,221 @@
+::okta ns
+meta {
+    doc: """
+    Okta Management REST API v1 bindings for Hot: Users and lifecycle
+    transitions, Groups and memberships, System Log audit queries, Event Hook
+    verification and event normalization, SSWS API token and OAuth 2.0
+    `private_key_jwt` authentication, RFC 5988 `Link` pagination, and
+    PII-redacted error handling.
+
+    - `::okta::users` — list/search users, fetch profiles, inspect groups,
+      admin roles, and app links, create/update users, and suspend, unsuspend,
+      or deactivate accounts
+    - `::okta::groups` — list/search groups, read group members and admin
+      roles, and add or remove group memberships
+    - `::okta::logs` — query Okta System Log (`/api/v1/logs`) for hires,
+      role/group changes, departures, and access revocations
+    - `::okta::hooks` — handle Event Hook one-time
+      `X-Okta-Verification-Challenge` verification, constant-time authorization
+      header validation, and `data.events` normalization with `dedupe-key`
+    - `::okta::api` — credential resolution (SSWS, OAuth 2.0 `private_key_jwt`,
+      or pre-minted Bearer token), `HttpError` with PII redaction, RFC 5988
+      `Link` pagination, and the `call` escape hatch
+
+    **Setup**: set `okta.domain` (e.g. `"acme.okta.com"`) plus ONE auth mode in
+    context variables (or pass per-call credentials in a trailing `opts` Map):
+    - **SSWS API token**: `okta.api.token`
+    - **OAuth 2.0 service app (`private_key_jwt`)**: `okta.client.id`,
+      `okta.private.key` (PEM RSA private key), `okta.scopes` (space-separated,
+      e.g. `"okta.users.read okta.groups.read okta.logs.read"`), optional
+      `okta.key.id`
+    - **Pre-minted OAuth access token**: `okta.access.token`
+    - **Event Hooks**: `okta.hook.secret`
+
+    **Quick start**
+
+    ```hot
+    ::users ::okta::users
+    ::logs ::okta::logs
+
+    active ::users/list-users({filter: "status eq \"ACTIVE\"", limit: 50})
+    map(active.items, %.profile.login)
+
+    audit ::logs/list-events({
+      since: "2026-06-01T00:00:00Z",
+      filter: "eventType sw \"user.lifecycle\"",
+      limit: 100
+    })
+    map(audit.items, %.eventType)
+    ```
+    """
+}
+
+::api ::okta::api
+::groups ::okta::groups
+::hooks ::okta::hooks
+::logs ::okta::logs
+::users ::okta::users
+
+API_PREFIX
+meta {
+    doc: """Okta Management REST API v1 path prefix (`"/api/v1"`)."""
+}
+
+::api/API_PREFIX
+
+TOKEN_PATH
+meta {
+    doc: """Okta Org Authorization Server OAuth 2.0 token endpoint path (`"/oauth2/v1/token"`)."""
+}
+
+::api/TOKEN_PATH
+
+CLIENT_ASSERTION_TYPE
+meta {
+    doc: """RFC 7523 JWT bearer client assertion type for Okta `private_key_jwt`."""
+}
+
+::api/CLIENT_ASSERTION_TYPE
+
+DEFAULT_LIMIT
+meta {
+    doc: """Default page size for Okta Users and Groups list endpoints (`200`)."""
+}
+
+::api/DEFAULT_LIMIT
+
+DEFAULT_LOG_LIMIT
+meta {
+    doc: """Default page size for Okta System Log queries (`100`)."""
+}
+
+::api/DEFAULT_LOG_LIMIT
+
+DEFAULT_MAX_ITEMS
+meta {
+    doc: """Default maximum items collected by `list-all-*` helpers (`1000`)."""
+}
+
+::api/DEFAULT_MAX_ITEMS
+
+// Convenience re-exports for common entry points.
+
+call
+meta {
+    doc: """
+    Escape hatch for any Okta REST API v1 endpoint (alias of `::okta::api/call`).
+
+    **Example**
+
+    ```hot
+    ::okta/call("GET", "/org")
+    ```
+    """
+}
+
+::api/call
+
+list-users
+meta {
+    doc: """
+    List one page of Okta users (alias of `::okta::users/list-users`).
+
+    **Example**
+
+    ```hot
+    ::okta/list-users({limit: 25})
+    ```
+    """
+}
+
+::users/list-users
+
+get-user
+meta {
+    doc: """
+    Fetch a single Okta user by ID or login (alias of `::okta::users/get-user`).
+
+    **Example**
+
+    ```hot
+    ::okta/get-user("00u1234567890abcdef")
+    ```
+    """
+}
+
+::users/get-user
+
+list-groups
+meta {
+    doc: """
+    List one page of Okta groups (alias of `::okta::groups/list-groups`).
+
+    **Example**
+
+    ```hot
+    ::okta/list-groups({limit: 25})
+    ```
+    """
+}
+
+::groups/list-groups
+
+list-events
+meta {
+    doc: """
+    List one page of Okta System Log events (alias of `::okta::logs/list-events`).
+
+    **Example**
+
+    ```hot
+    ::okta/list-events({limit: 50})
+    ```
+    """
+}
+
+::logs/list-events
+
+verification-response
+meta {
+    doc: """
+    Handle Okta Event Hook one-time `X-Okta-Verification-Challenge` verification (alias of `::okta::hooks/verification-response`).
+
+    **Example**
+
+    ```hot
+    ::okta/verification-response({headers: {"X-Okta-Verification-Challenge": "ch_1"}})
+    ```
+    """
+}
+
+::hooks/verification-response
+
+verify-authorization
+meta {
+    doc: """
+    Verify an inbound Okta Event Hook authorization header in constant time (alias of `::okta::hooks/verify-authorization`).
+
+    **Example**
+
+    ```hot
+    ::okta/verify-authorization({headers: {Authorization: "secret"}}, "secret")
+    ```
+    """
+}
+
+::hooks/verify-authorization
+
+parse-events
+meta {
+    doc: """
+    Normalize an Okta Event Hook delivery's `data.events` array with `dedupe-key` (alias of `::okta::hooks/parse-events`).
+
+    **Example**
+
+    ```hot
+    ::okta/parse-events({data: {events: [{uuid: "u1", eventType: "user.lifecycle.create"}]}})
+    ```
+    """
+}
+
+::hooks/parse-events

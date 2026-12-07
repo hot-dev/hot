@@ -1,0 +1,15 @@
+::hot::pkg ns
+
+hot.pkg.oig-leie {
+  name: "hot.dev/oig-leie",
+  version: "0.1.0",
+  hot-min-version: "3.0.2",
+  description: "The HHS OIG List of Excluded Individuals/Entities (LEIE) for Hot: downloads the free public LEIE CSV and monthly supplement files and parses them into Entry records, with HTTP HEAD change detection. Only fetches and parses: it does not screen names and stores nothing.",
+  author: "Hot Dev",
+  email: "support@hot.dev",
+  license: "Apache-2.0",
+  tags: ["public-data"],
+  deps: {},
+  src-paths: ["src/"],
+  test-paths: ["test/"]
+}

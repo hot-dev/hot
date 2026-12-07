@@ -1,0 +1,18 @@
+::hot::pkg ns
+
+hot.pkg.okta {
+  name: "hot.dev/okta",
+  version: "0.1.0",
+  hot-min-version: "3.0.2",
+  description: "Okta Management REST API v1 bindings for Hot: Users and lifecycle (suspend, unsuspend, deactivate, groups, roles, app links), Groups and memberships, System Log queries, Event Hook verification and event normalization, SSWS API token and OAuth 2.0 private_key_jwt authentication, RFC 5988 Link pagination, and PII-redacted error handling.",
+  author: "Hot Dev",
+  email: "support@hot.dev",
+  license: "Apache-2.0",
+  tags: ["cloud"],
+  deps: {
+    "hot.dev/jwt": "0.2.2",
+    "hot.dev/oauth2": "0.2.2"
+  },
+  src-paths: ["src/"],
+  test-paths: ["test/"]
+}

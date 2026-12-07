@@ -1,0 +1,478 @@
+::bamboohr::test ns
+meta ["test"]
+
+::bhr ::bamboohr
+::api ::bamboohr::api
+::employees ::bamboohr::employees
+::reports ::bamboohr::reports
+
+RequestOptions ::bamboohr::api/RequestOptions
+HttpError ::bamboohr::api/HttpError
+HttpResponse ::hot::http/HttpResponse
+
+// ============================================================================
+// Auth, credentials & base URL resolution
+// ============================================================================
+
+CTX {"bamboohr.api.key": "ctx-secret-key", "bamboohr.subdomain": "acme"}
+
+test-auth-header-python-vectors
+meta ["test"] fn () {
+    // Generated independently with Python:
+    //   "Basic " + base64.b64encode(b"test-api-key:x").decode()
+    assert-eq("Basic dGVzdC1hcGkta2V5Ong=", ::api/auth-header("test-api-key"))
+    //   "Basic " + base64.b64encode(b"bamboo_abc123:x").decode()
+    assert-eq("Basic YmFtYm9vX2FiYzEyMzp4", ::api/auth-header("bamboo_abc123"))
+}
+
+test-default-base-url
+meta ["test"] fn () {
+    assert-eq("https://api.bamboohr.com/api/gateway.php/acme/v1", ::api/default-base-url("acme"))
+    assert-eq("https://api.bamboohr.com/api/gateway.php/acme-hr_2/v1", ::api/default-base-url(" acme-hr_2 "))
+    assert(is-err(::api/default-base-url("acme.bamboohr.com")), "full domain rejected")
+    assert(is-err(::api/default-base-url("acme/../other")), "path traversal rejected")
+    assert(is-err(::api/default-base-url("https://acme.bamboohr.com")), "URL rejected as subdomain")
+    assert(is-err(::api/default-base-url("")), "empty subdomain rejected")
+}
+
+test-normalize-base-url
+meta ["test"] fn () {
+    assert-eq("https://proxy.example.com/v1", ::api/normalize-base-url("  https://proxy.example.com/v1///  "))
+}
+
+test-resolve-opts-override-ctx
+meta ["test"] fn () {
+    from-ctx ::api/resolve-from({}, CTX)
+    assert-eq("ctx-secret-key", from-ctx.api-key)
+    assert-eq("acme", from-ctx.subdomain)
+    assert-eq("https://api.bamboohr.com/api/gateway.php/acme/v1", from-ctx.base-url)
+
+    from-opts ::api/resolve-from({api-key: "tenant-key", subdomain: "beta"}, CTX)
+    assert-eq("tenant-key", from-opts.api-key)
+    assert-eq("beta", from-opts.subdomain)
+    assert-eq("https://api.bamboohr.com/api/gateway.php/beta/v1", from-opts.base-url)
+
+    with-custom-url ::api/resolve-from({api-key: "tenant-key", base-url: "https://gw.example.com/bhr/v1/"}, CTX)
+    assert-eq("tenant-key", with-custom-url.api-key)
+    assert-eq("https://gw.example.com/bhr/v1", with-custom-url.base-url)
+
+    with-ctx-url ::api/resolve-from({}, {"bamboohr.api.key": "k", "bamboohr.base.url": "https://proxy.example.com/v1/"})
+    assert-eq("https://proxy.example.com/v1", with-ctx-url.base-url)
+
+    with-template ::api/resolve-from({}, {"bamboohr.api.key": "k", "bamboohr.subdomain": "acme", "bamboohr.base.url": "https://proxy.example.com/{subdomain}/v1/"})
+    assert-eq("https://proxy.example.com/acme/v1", with-template.base-url)
+
+    // Overriding subdomain in opts ignores a fixed ctx base-url so tenant calls route correctly
+    override-sub ::api/resolve-from({api-key: "k2", subdomain: "beta"}, {"bamboohr.api.key": "k1", "bamboohr.base.url": "https://proxy.example.com/acme/v1"})
+    assert-eq("https://api.bamboohr.com/api/gateway.php/beta/v1", override-sub.base-url)
+}
+
+test-resolve-errors-and-security-boundaries
+meta ["test"] fn () {
+    missing-key ::api/resolve-from({}, {"bamboohr.subdomain": "acme"})
+    assert(is-err(missing-key), "missing api key errs")
+    assert(contains(Str(err-value(missing-key)), "bamboohr.api.key"))
+
+    missing-sub ::api/resolve-from({}, {"bamboohr.api.key": "k"})
+    assert(is-err(missing-sub), "missing subdomain errs")
+    assert(contains(Str(err-value(missing-sub)), "bamboohr.subdomain"))
+
+    // Explicit blank or null credentials NEVER fall back to context
+    blank-key ::api/resolve-from({api-key: "   "}, CTX)
+    assert(is-err(blank-key), "blank api-key errs")
+    assert(contains(Str(err-value(blank-key)), "api-key"))
+    assert(is-err(::api/resolve-from({api-key: ""}, CTX)), "empty api-key errs")
+    assert(is-err(::api/resolve-from({api-key: null}, CTX)), "null api-key errs")
+
+    blank-sub ::api/resolve-from({subdomain: ""}, CTX)
+    assert(is-err(blank-sub), "blank subdomain never falls back to ctx")
+    assert(contains(Str(err-value(blank-sub)), "subdomain"))
+    assert(is-err(::api/resolve-from({subdomain: null}, CTX)), "null subdomain errs")
+
+    blank-url ::api/resolve-from({base-url: " "}, CTX)
+    assert(is-err(blank-url), "blank base-url errs")
+    assert(contains(Str(err-value(blank-url)), "base-url"))
+
+    // Per-call base-url MUST require per-call api-key (never leak ctx secret)
+    leak-attempt ::api/resolve-from({base-url: "https://evil.example.com/v1"}, CTX)
+    assert(is-err(leak-attempt), "per-call base-url without per-call api-key is refused")
+    assert(contains(Str(err-value(leak-attempt)), "base-url"))
+
+    bad-scheme ::api/resolve-from({api-key: "k", base-url: "ftp://bad.example.com"}, {})
+    assert(is-err(bad-scheme), "non-http(s) base-url is rejected")
+
+    missing-tpl-sub ::api/resolve-from({api-key: "k", base-url: "https://gw.example.com/{subdomain}/v1"}, {})
+    assert(is-err(missing-tpl-sub), "template without subdomain errs")
+
+    // Unset typed RequestOptions fields do not count as blank explicit credentials
+    assert-eq("ctx-secret-key", ::api/resolve-from(untype(RequestOptions({})), CTX).api-key)
+}
+
+test-resolve-marks-secret-and-never-writes-ctx
+meta ["test"] fn () {
+    r1 ::api/resolve({api-key: "per-call-key-1", subdomain: "acme"})
+    assert-eq("per-call-key-1", r1.api-key)
+    assert-eq("https://api.bamboohr.com/api/gateway.php/acme/v1", r1.base-url)
+
+    r2 ::api/resolve(RequestOptions({api-key: "per-call-key-2", subdomain: "beta"}))
+    assert-eq("per-call-key-2", r2.api-key)
+    assert(is-null(::hot::ctx/get("bamboohr.api.key")), "per-call api-key never written to ctx")
+    assert(is-null(::hot::ctx/get("bamboohr.subdomain")), "per-call subdomain never written to ctx")
+}
+
+test-wrappers-forward-opts-to-resolve
+meta ["test"] fn () {
+    out ::employees/get-employee("123", ["firstName"], {api-key: "", subdomain: "acme"})
+    assert(is-err(out), "blank api-key reaches resolve")
+    assert(contains(Str(err-value(out)), "api-key"))
+
+    out2 ::reports/get-report("1", {}, {base-url: "https://evil.example.com"})
+    assert(is-err(out2), "per-call base-url without api-key rejected in wrappers")
+    assert(contains(Str(err-value(out2)), "base-url"))
+}
+
+// ============================================================================
+// Request, query, path & body building
+// ============================================================================
+
+test-build-request
+meta ["test"] fn () {
+    req ::api/build-request("post", "https://api.bamboohr.com/api/gateway.php/acme/v1/employees", {firstName: "Ada", middleName: null, active: false}, "test-api-key")
+    assert-eq("POST", req.method)
+    assert-eq("Basic dGVzdC1hcGkta2V5Ong=", req.headers.Authorization)
+    assert-eq("application/json", get(req.headers, "Accept"))
+    assert-eq("application/json", get(req.headers, "Content-Type"), "exact application/json without charset")
+    assert-eq(::api/USER_AGENT, get(req.headers, "User-Agent"))
+    assert-eq({firstName: "Ada", active: false}, from-json(req.body))
+
+    get-req ::api/build-request("get", "https://api.bamboohr.com/api/gateway.php/acme/v1/employees/directory", null, "test-api-key")
+    assert-eq("GET", get-req.method)
+    assert-eq("", get-req.body)
+    assert(is-null(get(get-req.headers, "Content-Type")), "no body means no Content-Type")
+
+    empty-map-req ::api/build-request("POST", "https://example.com", {a: null}, "test-api-key")
+    assert-eq("", empty-map-req.body)
+    assert(is-null(get(empty-map-req.headers, "Content-Type")), "all-null body compacts to empty")
+}
+
+test-compact
+meta ["test"] fn () {
+    input {
+      firstName: "Ada",
+      middleName: null,
+      active: false,
+      count: 0,
+      note: "",
+      nested: {keep: "yes", drop: null},
+      items: [{a: 1, b: null}, null, {c: false}]
+    }
+
+    expected {
+      firstName: "Ada",
+      active: false,
+      count: 0,
+      note: "",
+      nested: {keep: "yes"},
+      items: [{a: 1}, {c: false}]
+    }
+
+    assert-eq(expected, ::api/compact(input))
+}
+
+test-query-string-and-seg
+meta ["test"] fn () {
+    assert-eq("", ::api/query-string({}))
+    assert-eq("", ::api/query-string({type: null}))
+    assert-eq("?fields=firstName%2ClastName&onlyCurrent=true", ::api/query-string({fields: ["firstName", "lastName"], onlyCurrent: true, ignored: null}))
+    assert-eq("?since=2026-06-01T00%3A00%3A00Z", ::api/query-string({since: "2026-06-01T00:00:00Z"}))
+    assert-eq("123%2F..%2Fwebhooks", ::api/seg("123/../webhooks"))
+}
+
+// ============================================================================
+// Errors, X-BambooHR-Error-Message, retryability & PII redaction
+// ============================================================================
+
+test-http-error-extracts-bamboohr-header
+meta ["test"] fn () {
+    resp HttpResponse({
+      status: 400,
+      headers: {"X-BambooHR-Error-Message": "Couldn't find jobTitle: \"Wizard\""},
+      body: ""
+    })
+    e HttpError(resp)
+    assert-eq(400, e.status)
+    assert-eq("Couldn't find jobTitle: \"Wizard\"", e.error-header)
+    assert-eq("bamboohr: HTTP 400: Couldn't find jobTitle: \"Wizard\"", e.message)
+    assert(is-null(e.retry-after))
+    assert(not(::api/is-retryable(e)), "400 is not retryable")
+}
+
+test-http-error-body-fallback-and-truncation
+meta ["test"] fn () {
+    json-err HttpError(HttpResponse({
+      status: 403,
+      headers: {},
+      body: "{\"errors\":[{\"error\":\"Insufficient permissions\"}]}"
+    }))
+    assert-eq("bamboohr: HTTP 403: Insufficient permissions", json-err.message)
+    assert(is-null(json-err.error-header))
+
+    empty-err HttpError(HttpResponse({status: 404, headers: {}, body: ""}))
+    assert-eq("bamboohr: HTTP 404: no error details", empty-err.message)
+}
+
+test-http-error-redacts-hr-pii-and-secrets
+meta ["test"] fn () {
+    resp HttpResponse({
+      status: 400,
+      headers: {
+        "X-BambooHR-Error-Message": "Invalid SSN 123-45-6789 for jane.doe@acme.com born 1990-01-31 phone (512) 555-0100 salary $145,000.00",
+        Authorization: "Basic dGVzdC1hcGkta2V5Ong=",
+        "Set-Cookie": "sid=secret123"
+      },
+      body: {
+        firstName: "Jane",
+        ssn: "123-45-6789",
+        dateOfBirth: "1990-01-31",
+        workEmail: "jane.doe@acme.com",
+        mobilePhone: "+1-512-555-0100",
+        payRate: "145000.00",
+        salary: 145000,
+        notes: ["Call +1 512-555-0199 or email hr@acme.com about $95,000"]
+      }
+    })
+    e HttpError(resp)
+
+    // Message & error-header must not leak any PII
+    assert(not(contains(e.message, "123-45-6789")), "no SSN in message")
+    assert(not(contains(e.message, "jane.doe@acme.com")), "no email in message")
+    assert(not(contains(e.message, "1990-01-31")), "no DOB in message")
+    assert(not(contains(e.message, "555-0100")), "no phone in message")
+    assert(not(contains(e.message, "145,000")), "no salary in message")
+    assert(contains(e.message, "HTTP 400"), "status code preserved")
+
+    assert(not(contains(e.error-header, "123-45-6789")), "error-header redacted")
+    assert(not(contains(get(e.headers, "X-BambooHR-Error-Message"), "jane.doe@acme.com")), "header copy redacted")
+    assert-eq("[redacted]", get(e.headers, "Authorization"))
+    assert-eq("[redacted]", get(e.headers, "Set-Cookie"))
+
+    // Body sensitive keys redacted, non-PII kept
+    assert-eq("Jane", e.body.firstName)
+    assert-eq("[redacted]", e.body.ssn)
+    assert-eq("[redacted]", e.body.dateOfBirth)
+    assert-eq("[redacted]", e.body.workEmail)
+    assert-eq("[redacted]", e.body.mobilePhone)
+    assert-eq("[redacted]", e.body.payRate)
+    assert-eq("[redacted]", e.body.salary)
+    assert(not(contains(e.body.notes[0], "555-0199")), "phone in free text redacted")
+    assert(not(contains(e.body.notes[0], "hr@acme.com")), "email in free text redacted")
+    assert(not(contains(e.body.notes[0], "95,000")), "salary in free text redacted")
+}
+
+test-retry-after-and-retryable-statuses
+meta ["test"] fn () {
+    r429 HttpError(HttpResponse({status: 429, headers: {"Retry-After": "18"}, body: "Too Many Requests"}))
+    assert-eq(18, r429.retry-after)
+    assert-eq(18, ::api/retry-after(r429))
+    assert-eq(18, ::api/retry-after(err(r429)))
+    assert-eq(42, ::api/retry-after("42"))
+    assert(is-null(::api/retry-after("Wed, 21 Oct 2026 07:28:00 GMT")), "non-integer Retry-After returns null")
+    assert(is-null(::api/retry-after(err("connection reset"))), "transport err has null retry-after")
+
+    assert(::api/is-retryable(err({status: 408})), "408 retryable")
+    assert(::api/is-retryable(r429), "429 retryable")
+    assert(::api/is-retryable(err({status: 500})), "500 retryable")
+    assert(::api/is-retryable(err({status: 502})), "502 retryable")
+    assert(::api/is-retryable(err({status: 503})), "503 retryable")
+    assert(::api/is-retryable(err({status: 504})), "504 retryable")
+    assert(not(::api/is-retryable(err({status: 400}))), "400 not retryable")
+    assert(not(::api/is-retryable(err({status: 401}))), "401 not retryable")
+    assert(not(::api/is-retryable(err({status: 403}))), "403 not retryable")
+    assert(not(::api/is-retryable(err({status: 404}))), "404 not retryable")
+    assert(not(::api/is-retryable(err("dns failure"))), "transport string is not an HTTP retryable status")
+}
+
+// ============================================================================
+// Pagination (collect-pages over fake fetchers)
+// ============================================================================
+
+fake-page fn (n: Int): Map {
+    cond {
+      eq(n, 1) => { {employees: [{id: "1"}, {id: "2"}], pagination: {current_page: 1, total_pages: 3, next_page: "https://api.bamboohr.com/p?page=2"}} }
+      eq(n, 2) => { {employees: [{id: "3"}, {id: "4"}], pagination: {current_page: 2, total_pages: 3, next_page: "https://api.bamboohr.com/p?page=3"}} }
+      => { {employees: [{id: "5"}], pagination: {current_page: 3, total_pages: 3, next_page: null}} }
+    }
+}
+
+test-next-page-and-collect-pages
+meta ["test"] fn () {
+    assert-eq(2, ::api/next-page({pagination: {current_page: 1, total_pages: 3}}, 1))
+    assert-eq(2, ::api/next-page({links: {next: "https://api.bamboohr.com/next"}}, 1))
+    assert-eq(2, ::api/next-page({meta: {currentPage: 1, totalPages: 2}}, 1))
+    assert(is-null(::api/next-page({pagination: {current_page: 3, total_pages: 3, next_page: null}}, 3)))
+    assert(is-null(::api/next-page({employees: []}, 1)))
+
+    all-rows ::api/collect-pages(fake-page, "employees", 100)
+    assert-eq(["1", "2", "3", "4", "5"], map(all-rows, (r) { r.id }))
+
+    capped ::api/collect-pages(fake-page, "employees", 3)
+    assert-eq(["1", "2", "3"], map(capped, (r) { r.id }))
+
+    assert-eq([], ::api/collect-pages(fake-page, "employees", 0))
+
+    // Stops on empty page even if pagination claims more
+    empty-stop ::api/collect-pages((n) { {data: [], pagination: {current_page: n, total_pages: 5}} }, "data", 10)
+    assert-eq([], empty-stop)
+
+    // Propagates first error immediately
+    failing ::api/collect-pages((n) { if(eq(n, 2), err("rate limited"), {data: [{id: "1"}], pagination: {current_page: 1, total_pages: 3}}) }, "data", 10)
+    assert(is-err(failing), "first error stops pagination and returns Err")
+}
+
+// ============================================================================
+// Employees request builders & response parsing
+// ============================================================================
+
+test-employees-requests
+meta ["test"] fn () {
+    dir ::employees/directory-request()
+    assert-eq("GET", dir.method)
+    assert-eq("/employees/directory", dir.path)
+
+    emp ::employees/get-employee-request("123", ["firstName", "lastName"], {onlyCurrent: false})
+    assert-eq("GET", emp.method)
+    assert-eq("/employees/123", emp.path)
+    assert-eq({fields: "firstName,lastName", onlyCurrent: false}, emp.query)
+
+    emp-str ::employees/get-employee-request(0, "firstName, workEmail")
+    assert-eq("/employees/0", emp-str.path)
+    assert-eq({fields: "firstName,workEmail"}, emp-str.query)
+
+    assert(is-err(::employees/get-employee-request("", ["firstName"])), "blank employee id rejected")
+    assert(is-err(::employees/get-employee-request("123", [])), "empty fields rejected")
+    assert(is-err(::employees/get-employee-request("123", " , ")), "blank comma fields rejected")
+    too-many map(range(0, 401), (i) { `field_${i}` })
+    assert(is-err(::employees/get-employee-request("123", too-many)), "over 400 fields rejected")
+    assert(is-err(::reports/custom-report-request(too-many)), "custom report over 400 fields rejected")
+
+    ch ::employees/changed-employees-request("2026-06-01T00:00:00Z", {type: "Updated"})
+    assert-eq("/employees/changed", ch.path)
+    assert-eq({since: "2026-06-01T00:00:00Z", type: "updated"}, ch.query)
+    assert(is-err(::employees/changed-employees-request("", {})), "blank since rejected")
+    assert(is-err(::employees/changed-employees-request("2026-06-01T00:00:00Z", {type: "archived"})), "invalid change type rejected")
+
+    tbl ::employees/get-table-request("all", "jobInfo", {onlyCurrent: false})
+    assert-eq("/employees/all/tables/jobInfo", tbl.path)
+    assert-eq({onlyCurrent: false}, tbl.query)
+    assert(is-err(::employees/get-table-request("123", "")), "blank table name rejected")
+
+    ctbl ::employees/changed-table-request("compensation", "2026-06-01T00:00:00Z")
+    assert-eq("/employees/changed/tables/compensation", ctbl.path)
+    assert-eq({since: "2026-06-01T00:00:00Z"}, ctbl.query)
+    assert(is-err(::employees/changed-table-request("compensation", "  ")), "blank since rejected")
+}
+
+test-create-and-update-employee-requests
+meta ["test"] fn () {
+    created ::employees/create-employee-request({firstName: "Ada", lastName: "Lovelace", workEmail: "ada@example.com", nickname: null})
+    assert-eq("POST", created.method)
+    assert-eq("/employees", created.path)
+    assert-eq({firstName: "Ada", lastName: "Lovelace", workEmail: "ada@example.com"}, created.body)
+
+    missing ::employees/create-employee-request({ssn: "123-45-6789"})
+    assert(is-err(missing), "requires firstName and lastName")
+    assert(not(contains(Str(err-value(missing)), "123-45-6789")), "error never echoes PII")
+    assert(contains(Str(err-value(missing)), "firstName"))
+    assert(contains(Str(err-value(missing)), "lastName"))
+
+    updated ::employees/update-employee-request("123", {jobTitle: "Staff Engineer", department: null})
+    assert-eq("POST", updated.method)
+    assert-eq("/employees/123", updated.path)
+    assert-eq({jobTitle: "Staff Engineer"}, updated.body)
+    assert(is-err(::employees/update-employee-request("123", {a: null})), "empty compacted update rejected")
+}
+
+test-employees-response-parsing
+meta ["test"] fn () {
+    assert-eq("123", ::employees/extract-employee-id("https://api.bamboohr.com/api/gateway.php/acme/v1/employees/123"))
+    assert-eq("456", ::employees/extract-employee-id("https://acme.bamboohr.com/api/v1/employees/456/"))
+    assert(is-null(::employees/extract-employee-id(null)))
+    assert(is-null(::employees/extract-employee-id("https://acme.bamboohr.com/other")))
+
+    parsed ::employees/parse-changed-employees({
+      latest: "2026-06-06T14:30:00Z",
+      employees: {
+        "20": {id: "20", action: "Inserted", lastChanged: "2026-06-06T13:00:00Z"},
+        "10": {id: "10", action: "Updated", lastChanged: "2026-06-06T12:00:00Z"}
+      }
+    })
+    assert-eq("2026-06-06T14:30:00Z", parsed.latest)
+    assert-eq(["10", "20"], map(parsed.employees, (e) { e.id }))
+
+    // Empty PHP array [] when zero employees changed
+    empty-ch ::employees/parse-changed-employees({latest: "2026-06-06T14:30:00Z", employees: []})
+    assert-eq([], empty-ch.employees)
+
+    // Table rows extraction across response shapes
+    assert-eq([{id: "1"}], ::employees/table-rows([{id: "1"}], "jobInfo"))
+    assert-eq([{id: "2"}], ::employees/table-rows({rows: [{id: "2"}]}, "jobInfo"))
+    assert-eq([{id: "3"}], ::employees/table-rows({jobInfo: [{id: "3"}]}, "jobInfo"))
+    assert-eq([], ::employees/table-rows({}, "jobInfo"))
+}
+
+// ============================================================================
+// Reports request builders & response parsing
+// ============================================================================
+
+test-reports-requests-and-records
+meta ["test"] fn () {
+    saved ::reports/get-report-request("42", {onlyCurrent: true, fd: "yes", unused: null})
+    assert-eq("GET", saved.method)
+    assert-eq("/reports/42", saved.path)
+    assert-eq({format: "JSON", onlyCurrent: true, fd: "yes"}, saved.query)
+    assert(is-err(::reports/get-report-request("")), "blank report id rejected")
+
+    custom ::reports/custom-report-request(
+      ["firstName", "lastName", "workEmail"],
+      {
+        title: "Active Roster",
+        onlyCurrent: true,
+        lastChanged: {includeNull: "no", value: "2026-01-01T00:00:00Z"},
+        ignored: null
+      }
+    )
+    assert-eq("POST", custom.method)
+    assert-eq("/reports/custom", custom.path)
+    assert-eq({format: "JSON", onlyCurrent: true}, custom.query)
+    assert-eq({
+      title: "Active Roster",
+      fields: ["firstName", "lastName", "workEmail"],
+      filters: {lastChanged: {includeNull: "no", value: "2026-01-01T00:00:00Z"}}
+    }, custom.body)
+
+    minimal ::reports/custom-report-request(["firstName"])
+    assert-eq({format: "JSON"}, minimal.query)
+    assert-eq({title: "Custom Report", fields: ["firstName"]}, minimal.body)
+    assert(is-err(::reports/custom-report-request([])), "empty custom report fields rejected")
+
+    assert-eq([{id: "1"}], ::reports/report-records({title: "T", employees: [{id: "1"}]}))
+    assert-eq([{id: "2"}], ::reports/report-records({data: [{id: "2"}]}))
+    assert-eq([], ::reports/report-records(null))
+}
+
+// ============================================================================
+// Root presets & re-exports
+// ============================================================================
+
+test-root-constants-and-reexports
+meta ["test"] fn () {
+    assert(in("firstName", ::bhr/FIELDS_BASIC))
+    assert(in("hireDate", ::bhr/FIELDS_EMPLOYMENT))
+    assert(in("workEmail", ::bhr/FIELDS_CONTACT))
+    assert(in("payRate", ::bhr/FIELDS_COMPENSATION))
+    assert-eq("jobInfo", ::bhr/TABLES.job-info)
+    assert-eq("employmentStatus", ::bhr/TABLES.employment-status)
+    assert-eq("compensation", ::bhr/TABLES.compensation)
+    assert(::bhr/is-retryable(err({status: 429})), "re-exported is-retryable")
+    assert-eq(9, ::bhr/retry-after(err({retry-after: 9})), "re-exported retry-after")
+}

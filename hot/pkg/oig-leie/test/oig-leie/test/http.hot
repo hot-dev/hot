@@ -1,0 +1,176 @@
+::oig-leie::test::http ns
+meta ["test"]
+
+::http ::oig-leie::http
+HttpResponse ::hot::http/HttpResponse
+
+// ============================================================================
+// Settings resolution
+// ============================================================================
+
+test-resolve-from-precedence
+meta ["test"]
+fn () {
+  assert-eq(
+    {base-url: "https://oig.hhs.gov/exclusions/downloadables"},
+    ::http/resolve-from({}, {})
+  )
+  assert-eq(
+    {base-url: "https://ctx.example/leie"},
+    ::http/resolve-from({}, {"oig-leie.base-url": "https://ctx.example/leie///"})
+  )
+  assert-eq(
+    {base-url: "https://opts.example/oig"},
+    ::http/resolve-from({base-url: "  https://opts.example/oig/  "}, {"oig-leie.base-url": "https://ctx.example/leie"})
+  )
+  assert-eq(
+    {base-url: "https://ctx.example/leie"},
+    ::http/resolve-from({base-url: "   "}, {"oig-leie.base-url": "https://ctx.example/leie"}),
+    "blank opts falls back to context"
+  )
+  assert-eq(
+    {base-url: "https://oig.hhs.gov/exclusions/downloadables"},
+    ::http/resolve()
+  )
+  assert-eq(
+    {base-url: "https://mirror.example/leie"},
+    ::http/resolve({base-url: "https://mirror.example/leie/"})
+  )
+}
+
+// ============================================================================
+// URL redaction & HttpError construction / coercion
+// ============================================================================
+
+test-redact-url
+meta ["test"]
+fn () {
+  assert-eq(
+    "https://oig.hhs.gov/exclusions/downloadables/UPDATED.csv",
+    ::http/redact-url("https://oig.hhs.gov/exclusions/downloadables/UPDATED.csv")
+  )
+  assert-eq(
+    "https://proxy.example/UPDATED.csv",
+    ::http/redact-url("https://user:supersecret@proxy.example/UPDATED.csv?token=abc#frag")
+  )
+  assert-eq(
+    "https://proxy.example/UPDATED.csv",
+    ::http/redact-url("https://proxy.example/UPDATED.csv?api_key=xyz")
+  )
+}
+
+test-http-error-and-coercion
+meta ["test"]
+fn () {
+  res HttpResponse({status: 429, headers: {"Retry-After": "45"}, body: "rate limited"})
+  coerced untype(::http/HttpError(res))
+  assert-eq(429, coerced.status)
+  assert-eq(null, coerced.url)
+  assert-eq(45, coerced.retry-after)
+  assert-eq("oig-leie: HTTP 429: rate limited", coerced.message)
+
+  e untype(::http/http-error(res, "https://user:pass@proxy.example/UPDATED.csv?secret=1"))
+  assert-eq(429, e.status)
+  assert-eq("https://proxy.example/UPDATED.csv", e.url, "credentials and query redacted")
+  assert-eq(45, e.retry-after)
+  assert-eq("oig-leie: HTTP 429 from https://proxy.example/UPDATED.csv: rate limited", e.message)
+
+  blank untype(::http/http-error(HttpResponse({status: 500, headers: {}, body: null}), "https://example.test/y"))
+  assert-eq("oig-leie: HTTP 500 from https://example.test/y", blank.message)
+  assert-eq(null, blank.retry-after)
+
+  map-err untype(::http/http-error(HttpResponse({status: 400, headers: {}, body: {error: "bad"}}), "https://example.test/z"))
+  assert(contains(map-err.message, "{\"error\":\"bad\"}"))
+
+  bytes-err untype(::http/http-error(HttpResponse({status: 502, headers: {}, body: Bytes("bin")}), "https://example.test/b"))
+  assert-eq("oig-leie: HTTP 502 from https://example.test/b", bytes-err.message)
+
+  long-body join(map(range(0, 220), (i) { "x" }), "")
+  long-err untype(::http/http-error(HttpResponse({status: 500, headers: {}, body: long-body}), "https://example.test/l"))
+  assert(ends-with(long-err.message, "…"), "body snippet truncated over 200 chars")
+}
+
+// ============================================================================
+// Headers, retry-after, retryability
+// ============================================================================
+
+test-header-case-insensitive
+meta ["test"]
+fn () {
+  res {headers: {ETag: "\"abc\"", "Last-Modified": "Tue, 10 Mar 2026 12:00:00 GMT"}}
+  assert-eq("\"abc\"", ::http/header(res, "etag"))
+  assert-eq("\"abc\"", ::http/header(res, "ETag"))
+  assert-eq("Tue, 10 Mar 2026 12:00:00 GMT", ::http/header(res, "last-modified"))
+  assert-eq(null, ::http/header(res, "x-missing"))
+  assert-eq(null, ::http/header(null, "etag"))
+}
+
+test-retry-after-parsing
+meta ["test"]
+fn () {
+  assert-eq(30, ::http/retry-after({retry-after: "30"}))
+  assert-eq(120, ::http/retry-after({"Retry-After": " 120 "}))
+  assert-eq(0, ::http/retry-after({retry-after: "-5"}), "negative clamped to 0")
+  assert-eq(null, ::http/retry-after({retry-after: "Wed, 21 Oct 2026 07:28:00 GMT"}), "HTTP-date yields null")
+  assert-eq(null, ::http/retry-after({}))
+  assert-eq(null, ::http/retry-after(null))
+}
+
+test-is-retryable
+meta ["test"]
+fn () {
+  mk (status) { err(::http/http-error(HttpResponse({status: status, headers: {}, body: ""}), "https://example.test/x")) }
+
+  assert(::http/is-retryable-status(408))
+  assert(::http/is-retryable-status(429))
+  assert(::http/is-retryable-status(500))
+  assert(::http/is-retryable-status(502))
+  assert(::http/is-retryable-status(503))
+  assert(::http/is-retryable-status(504))
+  assert(not(::http/is-retryable-status(400)))
+  assert(not(::http/is-retryable-status(404)))
+
+  assert(::http/is-retryable(mk(408)))
+  assert(::http/is-retryable(mk(429)))
+  assert(::http/is-retryable(mk(500)))
+  assert(::http/is-retryable(mk(502)))
+  assert(::http/is-retryable(mk(503)))
+  assert(::http/is-retryable(mk(504)))
+  assert(not(::http/is-retryable(mk(400))))
+  assert(not(::http/is-retryable(mk(401))))
+  assert(not(::http/is-retryable(mk(403))))
+  assert(not(::http/is-retryable(mk(404))))
+  assert(not(::http/is-retryable(mk(422))))
+
+  assert(::http/is-retryable(err("::hot::http/request: request failed: connection reset")))
+  assert(::http/is-retryable(err("failed to read body: timed out")))
+  assert(not(::http/is-retryable(err("response exceeds http.max-response-bytes"))))
+  assert(not(::http/is-retryable(err("oig-leie: unknown supplement kind"))))
+  assert(not(::http/is-retryable({unchanged: true})), "Ok result is not retryable")
+}
+
+// ============================================================================
+// Body decoding & Range chunking helpers
+// ============================================================================
+
+test-body-text-and-range-helpers
+meta ["test"]
+fn () {
+  assert-eq("a,b", ::http/body-text({body: "a,b"}))
+  assert-eq("Hi", ::http/body-text({body: Bytes("Hi"), body-bytes: Bytes("Hi")}))
+  assert-eq("[1,2]", ::http/body-text({body: [1, 2], body-bytes: Bytes("[1,2]")}), "prefers body-bytes")
+  assert-eq("", ::http/body-text({body: null}))
+  assert-eq("{\"a\":1}", ::http/body-text({body: {a: 1}}))
+
+  assert(::http/is-size-limit-error(err("response exceeds http.max-response-bytes")))
+  assert(not(::http/is-size-limit-error(err("connection refused"))))
+  assert(not(::http/is-size-limit-error("ok")))
+
+  assert-eq([[0, 3], [4, 7], [8, 9]], ::http/byte-ranges(10, 4))
+  assert-eq([[0, 7]], ::http/byte-ranges(8, 8))
+
+  msg ::http/too-large-message("https://user:pw@proxy.example/UPDATED.csv?k=1")
+  assert(contains(msg, "http.max-response-bytes"))
+  assert(contains(msg, "https://proxy.example/UPDATED.csv"))
+  assert(not(contains(msg, "pw")), "redacts credentials in size-limit message")
+}

@@ -1,0 +1,251 @@
+::atlassian::test::auth ns
+meta ["test"]
+
+// Hermetic auth tests: never mutate atlassian.* context keys.
+
+::auth ::atlassian::auth
+
+test-normalize-site
+meta ["test"] fn () {
+  assert-eq("acme.atlassian.net", ::auth/normalize-site("acme"))
+  assert-eq("acme.atlassian.net", ::auth/normalize-site("  Acme  "))
+  assert-eq("acme.atlassian.net", ::auth/normalize-site("acme.atlassian.net"))
+  assert-eq("acme.atlassian.net", ::auth/normalize-site("https://Acme.atlassian.net/"))
+  assert-eq("acme.atlassian.net", ::auth/normalize-site("https://acme.atlassian.net/wiki"))
+  assert-eq("acme.atlassian.net", ::auth/normalize-site("https://acme.atlassian.net/wiki/"))
+  assert-eq("jira.company.com", ::auth/normalize-site("https://jira.company.com/"))
+
+  assert(is-err(::auth/normalize-site("")), "empty site rejected")
+  assert(is-err(::auth/normalize-site("user@acme.atlassian.net")), "userinfo rejected")
+  assert(is-err(::auth/normalize-site("evil.com\\@acme.atlassian.net")), "backslash rejected")
+  assert(is-err(::auth/normalize-site("acme.atlassian.net?x=1")), "query string rejected")
+  assert(is-err(::auth/normalize-site("acme.atlassian.net/rest/api/3")), "arbitrary path rejected")
+  assert(is-err(::auth/normalize-site("bad site")), "whitespace rejected")
+}
+
+test-normalize-base-url
+meta ["test"] fn () {
+  assert-eq("https://proxy.example.com", ::auth/normalize-base-url("https://proxy.example.com/"))
+  assert-eq("http://localhost:8080/mock", ::auth/normalize-base-url("http://localhost:8080/mock///"))
+  assert(is-err(::auth/normalize-base-url("ftp://example.com")), "non-http scheme rejected")
+  assert(is-err(::auth/normalize-base-url("https://user@proxy.example.com")), "userinfo rejected")
+  assert(is-err(::auth/normalize-base-url("https://proxy.example.com?a=1")), "query rejected")
+  assert(is-err(::auth/normalize-base-url("not-a-url")), "missing scheme rejected")
+}
+
+test-resolve-from-basic-and-oauth
+meta ["test"] fn () {
+  basic ::auth/resolve-from({}, {email: "ada@example.com", api-token: "tok-1", site: "acme"})
+  assert-eq("basic", basic.kind)
+  assert-eq("ada@example.com", basic.email)
+  assert-eq("tok-1", get(basic, "api-token"))
+  assert-eq("acme.atlassian.net", basic.site)
+
+  token ::auth/resolve-from({}, {token: "eyJ.access", cloud-id: "cloud-1", email: "ada@example.com", api-token: "tok-1", site: "acme"})
+  assert-eq("token", token.kind, "OAuth access token wins over Basic")
+  assert-eq("eyJ.access", token.token)
+  assert-eq("cloud-1", get(token, "cloud-id"))
+
+  refresh ::auth/resolve-from({}, {
+    refresh-token: "rt-1",
+    client-id: "cid-1",
+    client-secret: "sec-1",
+    cloud-id: "cloud-2",
+    email: "ada@example.com",
+    api-token: "tok-1",
+    site: "acme"
+  })
+  assert-eq("refresh", refresh.kind, "OAuth refresh token wins over Basic")
+  assert-eq("rt-1", get(refresh, "refresh-token"))
+  assert-eq("cid-1", get(refresh, "client-id"))
+  assert-eq("sec-1", get(refresh, "client-secret"))
+  assert-eq("cloud-2", get(refresh, "cloud-id"))
+}
+
+test-resolve-from-per-call-overrides-and-borrowing
+meta ["test"] fn () {
+  ctx-oauth {token: "ctx-tok", cloud-id: "site-a"}
+  // Per-call cloud-id targets another site with the same OAuth user token
+  switched ::auth/resolve-from({cloud-id: "site-b"}, ctx-oauth)
+  assert-eq("token", switched.kind)
+  assert-eq("ctx-tok", switched.token)
+  assert-eq("site-b", get(switched, "cloud-id"))
+
+  // Per-call token overrides context token and inherits cloud-id when omitted
+  per-tok ::auth/resolve-from({token: "tenant-tok"}, ctx-oauth)
+  assert-eq("tenant-tok", per-tok.token)
+  assert-eq("site-a", get(per-tok, "cloud-id"))
+
+  // Per-call refresh-token borrows client-id/client-secret from same-app context
+  ctx-app {client-id: "app-1", client-secret: "app-sec", cloud-id: "site-a"}
+  tenant-rt ::auth/resolve-from({refresh-token: "tenant-rt", cloud-id: "site-b"}, ctx-app)
+  assert-eq("refresh", tenant-rt.kind)
+  assert-eq("app-1", get(tenant-rt, "client-id"))
+  assert-eq("app-sec", get(tenant-rt, "client-secret"))
+  assert-eq("site-b", get(tenant-rt, "cloud-id"))
+
+  // Per-call refresh-token with a DIFFERENT client-id must NOT borrow ctx client-secret
+  other-app ::auth/resolve-from({refresh-token: "tenant-rt", client-id: "other-app", cloud-id: "site-b"}, ctx-app)
+  assert(is-err(other-app), "different client-id must not borrow ctx client-secret")
+  assert(contains(err-message(other-app), "client-secret"))
+
+  // Per-call Basic credentials override ctx OAuth completely
+  per-basic ::auth/resolve-from({email: "bob@example.com", api-token: "b-tok", site: "beta"}, ctx-oauth)
+  assert-eq("basic", per-basic.kind)
+  assert-eq("beta.atlassian.net", per-basic.site)
+}
+
+test-resolve-from-blank-explicit-credential-never-falls-back
+meta ["test"] fn () {
+  ctx {token: "ctx-tok", cloud-id: "site-a", email: "ada@example.com", api-token: "ctx-api", site: "acme.atlassian.net"}
+  map(["token", "refresh-token", "client-id", "client-secret", "cloud-id", "email", "api-token", "site", "base-url"], (key) {
+    map(["", "   ", null], (bad) {
+      res ::auth/resolve-from(assoc({}, key, bad), ctx)
+      assert(is-err(res), `${key} blank/null must return Err instead of falling back`)
+      assert(contains(err-message(res), key), "error names the offending key")
+    })
+  })
+}
+
+test-resolve-from-custom-host-requires-per-call-credentials
+meta ["test"] fn () {
+  ctx {token: "ctx-tok", cloud-id: "site-a", email: "ada@example.com", api-token: "ctx-api", site: "acme.atlassian.net", client-id: "cid", client-secret: "sec"}
+
+  no-creds-url ::auth/resolve-from({base-url: "https://evil.example"}, ctx)
+  assert(is-err(no-creds-url), "per-call base-url without credentials rejected")
+  assert(contains(err-message(no-creds-url), "base-url"))
+
+  no-creds-site ::auth/resolve-from({site: "other.atlassian.net"}, ctx)
+  assert(is-err(no-creds-site), "per-call site without credentials rejected")
+  assert(contains(err-message(no-creds-site), "site"))
+
+  // Per-call base-url with refresh-token must NOT borrow client-secret from ctx
+  no-borrow ::auth/resolve-from({base-url: "http://localhost:9000", refresh-token: "rt"}, ctx)
+  assert(is-err(no-borrow), "base-url must not borrow ctx client-id/client-secret")
+
+  // Per-call base-url with full per-call credentials succeeds
+  with-creds ::auth/resolve-from({base-url: "http://localhost:9000/", token: "local-tok"}, ctx)
+  assert-eq("token", with-creds.kind)
+  assert-eq("http://localhost:9000", get(with-creds, "base-url"))
+  assert-eq("local-tok", with-creds.token)
+}
+
+test-resolve-from-incomplete-errors
+meta ["test"] fn () {
+  assert(is-err(::auth/resolve-from({}, {})), "empty fails")
+  assert(contains(err-message(::auth/resolve-from({}, {})), "no credentials"))
+
+  no-cloud ::auth/resolve-from({token: "eyJ..."}, {})
+  assert(is-err(no-cloud))
+  assert(contains(err-message(no-cloud), "cloud-id"))
+
+  no-cid ::auth/resolve-from({refresh-token: "rt", client-secret: "sec", cloud-id: "c1"}, {})
+  assert(is-err(no-cid))
+  assert(contains(err-message(no-cid), "client-id"))
+
+  no-sec ::auth/resolve-from({refresh-token: "rt", client-id: "cid", cloud-id: "c1"}, {})
+  assert(is-err(no-sec))
+  assert(contains(err-message(no-sec), "client-secret"))
+
+  no-rt-cloud ::auth/resolve-from({refresh-token: "rt", client-id: "cid", client-secret: "sec"}, {})
+  assert(is-err(no-rt-cloud))
+  assert(contains(err-message(no-rt-cloud), "cloud-id"))
+
+  // Partial Basic in opts must not mix with ctx Basic
+  ctx-basic {email: "ctx@example.com", api-token: "ctx-tok", site: "acme.atlassian.net"}
+  half-email ::auth/resolve-from({email: "other@example.com"}, ctx-basic)
+  assert(is-err(half-email))
+  assert(contains(err-message(half-email), "api-token"))
+
+  half-tok ::auth/resolve-from({api-token: "other-tok"}, ctx-basic)
+  assert(is-err(half-tok))
+  assert(contains(err-message(half-tok), "email"))
+
+  no-site ::auth/resolve-from({email: "ada@example.com", api-token: "tok"}, {})
+  assert(is-err(no-site))
+  assert(contains(err-message(no-site), "site"))
+}
+
+test-resolve-marks-and-returns-credentials
+meta ["test"] fn () {
+  creds ::auth/resolve({token: "eyJ.tenant", cloud-id: "cloud-99"})
+  assert-eq("token", creds.kind)
+  assert-eq("eyJ.tenant", creds.token)
+  assert-eq("cloud-99", get(creds, "cloud-id"))
+
+  blank ::auth/resolve({api-token: ""})
+  assert(is-err(blank))
+  assert(contains(err-message(blank), "api-token"))
+}
+
+test-product-base-url
+meta ["test"] fn () {
+  basic ::auth/credentials-from({email: "ada@example.com", api-token: "tok", site: "acme"})
+  assert-eq("https://acme.atlassian.net", ::auth/product-base-url(basic, "jira"))
+  assert-eq("https://acme.atlassian.net", ::auth/product-base-url(basic, "confluence"))
+
+  oauth ::auth/credentials-from({token: "eyJ.tok", cloud-id: "1324a887-45db-1bf4-1e99-ef0ff456d421"})
+  assert-eq("https://api.atlassian.com/ex/jira/1324a887-45db-1bf4-1e99-ef0ff456d421", ::auth/product-base-url(oauth, "jira"))
+  assert-eq("https://api.atlassian.com/ex/confluence/1324a887-45db-1bf4-1e99-ef0ff456d421", ::auth/product-base-url(oauth, "confluence"))
+
+  refresh ::auth/credentials-from({refresh-token: "rt", client-id: "cid", client-secret: "sec", cloud-id: "c-42"})
+  assert-eq("https://api.atlassian.com/ex/jira/c-42", ::auth/product-base-url(refresh, "jira"))
+
+  custom ::auth/credentials-from({token: "eyJ.tok", base-url: "http://localhost:8080/"})
+  assert-eq("http://localhost:8080", ::auth/product-base-url(custom, "jira"))
+
+  assert(is-err(::auth/product-base-url(oauth, "  ")), "blank product rejected")
+}
+
+test-auth-headers
+meta ["test"] fn () {
+  assert-eq("Basic YWRhQGV4YW1wbGUuY29tOlRPS0VO", ::auth/basic-auth-header("ada@example.com", "TOKEN"))
+
+  basic ::auth/credentials-from({email: "ada@example.com", api-token: "TOKEN", site: "acme"})
+  assert-eq({Authorization: "Basic YWRhQGV4YW1wbGUuY29tOlRPS0VO"}, ::auth/auth-headers(basic))
+
+  oauth ::auth/credentials-from({token: "eyJ.access", cloud-id: "cloud-1"})
+  assert-eq({Authorization: "Bearer eyJ.access"}, ::auth/auth-headers(oauth))
+}
+
+test-cache-and-rotation-helpers
+meta ["test"] fn () {
+  assert(is-null(::auth/token-cache-key({kind: "basic"})), "Basic creds are not cached")
+  assert(is-null(::auth/token-cache-key({kind: "token"})), "direct tokens are not cached")
+
+  r1 ::auth/credentials-from({refresh-token: "rt-secret-1", client-id: "cid", client-secret: "csec-1", cloud-id: "c1"})
+  r2 ::auth/credentials-from({refresh-token: "rt-secret-2", client-id: "cid", client-secret: "csec-1", cloud-id: "c1"})
+  k1 ::auth/token-cache-key(r1)
+  k2 ::auth/token-cache-key(r2)
+  assert(starts-with(k1, "atlassian.token-cache."))
+  assert(ne(k1, k2), "distinct refresh tokens get distinct cache keys")
+  assert(not(contains(k1, "rt-secret-1")), "cache key never embeds raw refresh token")
+  assert(not(contains(k1, "csec-1")), "cache key never embeds raw client secret")
+
+  rk ::auth/rotation-key(r1)
+  assert(starts-with(rk, "atlassian.refresh-rotation."))
+  assert(not(contains(rk, "rt-secret-1")), "rotation key never embeds raw refresh token")
+
+  entry ::auth/cache-entry({access_token: "at-1", expires_in: 3600}, 1000000)
+  assert-eq("at-1", get(entry, "access-token"))
+  assert-eq(add(1000000, mul(3540, 1000)), get(entry, "expires-at"), "expires 60s early")
+  assert(::auth/is-fresh(entry, 1000000))
+  assert(not(::auth/is-fresh(entry, get(entry, "expires-at"))))
+  assert(not(::auth/is-fresh(null, 0)))
+  assert-eq(false, ::auth/evict-token(null))
+}
+
+test-token-error-formatting
+meta ["test"] fn () {
+  e ::auth/token-error("atlassian: token exchange failed", {
+    status: 403,
+    body: {error: "invalid_grant", error_description: "Refresh token is invalid"}
+  })
+  assert-eq("atlassian: token exchange failed: invalid_grant (Refresh token is invalid)", e.message)
+  assert-eq("invalid_grant", get(e, "error-code"))
+  assert-eq(403, e.status)
+  assert-eq(e.message, err-message(err(e)))
+
+  transport ::auth/token-error("atlassian: token refresh failed", "::hot::http/request: request failed: dns")
+  assert(contains(transport.message, "request failed: dns"))
+}

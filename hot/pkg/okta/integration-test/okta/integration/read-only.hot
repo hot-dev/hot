@@ -1,0 +1,59 @@
+::okta::integration ns
+meta ["test"]
+
+// =============================================================================
+// Integration smoke tests (live Okta org, strictly read-only)
+// =============================================================================
+// Requires OKTA_DOMAIN plus one auth flow:
+//   - OKTA_API_TOKEN (SSWS), or
+//   - OKTA_ACCESS_TOKEN (OAuth Bearer), or
+//   - OKTA_CLIENT_ID + OKTA_PRIVATE_KEY + OKTA_SCOPES (OAuth2 private_key_jwt).
+// Without credentials each test records a skip and passes.
+
+::ctx ::okta::integration::ctx
+::groups ::okta::groups
+::logs ::okta::logs
+::users ::okta::users
+
+test-list-users-and-inspect
+meta ["test"] fn () {
+  cond {
+    not(::ctx/configured()) => { ::ctx/skip("OKTA_DOMAIN and Okta credentials are not set") }
+    => {
+      page ::users/list-users({limit: 2})
+      assert(is-vec(page.items), "list-users returns an items Vec")
+      cond {
+        is-empty(page.items) => { assert(true, "org has no users") }
+        => {
+          uid first(page.items).id
+          user ::users/get-user(uid)
+          assert-eq(uid, user.id)
+          user-groups ::users/list-user-groups(uid, {limit: 5})
+          assert(is-vec(user-groups.items), "list-user-groups returns an items Vec")
+        }
+      }
+    }
+  }
+}
+
+test-list-groups
+meta ["test"] fn () {
+  cond {
+    not(::ctx/configured()) => { ::ctx/skip("OKTA_DOMAIN and Okta credentials are not set") }
+    => {
+      page ::groups/list-groups({limit: 2})
+      assert(is-vec(page.items), "list-groups returns an items Vec")
+    }
+  }
+}
+
+test-list-system-log-events
+meta ["test"] fn () {
+  cond {
+    not(::ctx/configured()) => { ::ctx/skip("OKTA_DOMAIN and Okta credentials are not set") }
+    => {
+      page ::logs/list-events({limit: 5})
+      assert(is-vec(page.items), "list-events returns an items Vec")
+    }
+  }
+}

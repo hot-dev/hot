@@ -1,0 +1,1880 @@
+::okta::api ns
+meta {
+    ctx: {
+        "okta.domain": {required: false, secret: false},
+        "okta.base.url": {required: false, secret: false},
+        "okta.api.token": {required: false},
+        "okta.access.token": {required: false},
+        "okta.client.id": {required: false, secret: false},
+        "okta.private.key": {required: false},
+        "okta.key.id": {required: false, secret: false},
+        "okta.scopes": {required: false, secret: false},
+        "okta.auth.flow": {required: false, secret: false},
+        "okta.token.ttl": {required: false, secret: false}
+    },
+    doc: """
+    Transport for the Okta Management REST API v1 (`https://{domain}/api/v1/...`).
+
+    Supports three authentication modes:
+    - **SSWS API token** (`okta.api.token`): sends `Authorization: SSWS {token}`
+    - **OAuth 2.0 access token** (`okta.access.token`): sends `Authorization: Bearer {token}`
+    - **OAuth 2.0 for Okta service app (`private_key_jwt`)** (`okta.client.id`,
+      `okta.private.key`, `okta.scopes`, optional `okta.key.id`): signs an RS256
+      client assertion JWT and exchanges it at `https://{domain}/oauth2/v1/token`
+      (`grant_type=client_credentials`), caching the Bearer token for the run
+      keyed by a SHA-256 fingerprint of the credentials.
+
+    **No retries.** Nothing in this package retries or waits. A 429 or 5xx
+    returns `err(HttpError)`. Check `is-retryable` and `retry-after`, and let a
+    handler or schedule `retry` policy back off.
+
+    **Per-call credentials.** Every API-calling function accepts an optional
+    trailing `opts` Map (`api-token`, `access-token`, `client-id`,
+    `private-key`, `key-id`, `scopes`, `domain`, `base-url`, `flow`,
+    `token-ttl`), resolved by `resolve-from` / `resolve`. Explicit blank or null
+    credentials in `opts` are an Err (never a fallback to context), per-call
+    `domain` or `base-url` requires per-call credentials so context secrets
+    never leak to a custom host, and every credential is masked with
+    `::hot::ctx/mark-secret`.
+    """
+}
+
+::b64 ::hot::base64
+::crypto ::hot::crypto
+::ctx ::hot::ctx
+::hash ::hot::hash
+::jwt ::jwt
+::oauth2 ::oauth2
+::re ::hot::regex
+::uri ::hot::uri
+::uuid ::hot::uuid
+
+is-ok-response ::hot::http/is-ok-response
+HttpRequest ::hot::http/HttpRequest
+HttpResponse ::hot::http/HttpResponse
+
+USER_AGENT
+meta {
+    doc: """User-Agent header sent on all Okta API requests."""
+}
+"hot-dev-okta/0.1.0"
+
+API_PREFIX
+meta {
+    doc: """Okta Management REST API v1 path prefix."""
+}
+"/api/v1"
+
+TOKEN_PATH
+meta {
+    doc: """Okta Org Authorization Server OAuth 2.0 token endpoint path for Management APIs."""
+}
+"/oauth2/v1/token"
+
+CLIENT_ASSERTION_TYPE
+meta {
+    doc: """RFC 7523 client assertion type required by Okta's `private_key_jwt` token endpoint."""
+}
+"urn:ietf:params:oauth:client-assertion-type:jwt-bearer"
+
+DEFAULT_LIMIT
+meta {
+    doc: """Default page size for Okta Users and Groups list endpoints."""
+}
+200
+
+DEFAULT_LOG_LIMIT
+meta {
+    doc: """Default page size for the Okta System Log endpoint (`/api/v1/logs`)."""
+}
+100
+
+DEFAULT_MAX_ITEMS
+meta {
+    doc: """Default maximum items collected by `list-all-*` helpers."""
+}
+1000
+
+DEFAULT_JWT_EXP_SECONDS
+meta {
+    doc: """Lifetime in seconds for signed `private_key_jwt` client assertions (Okta allows up to 3600)."""
+}
+300
+
+DEFAULT_TOKEN_TTL
+meta {
+    doc: """Fallback OAuth 2.0 access token cache TTL in seconds when `expires_in` is absent."""
+}
+3600
+
+MAX_PAGES
+meta {
+    doc: """Hard safety cap on pages fetched by `collect-links`."""
+}
+1000
+
+RETRYABLE_STATUSES
+meta {
+    doc: """HTTP status codes treated as retryable by `is-retryable`."""
+}
+[408, 429, 500, 502, 503, 504]
+
+CACHE_KEY
+meta {no-doc: true}
+"okta.oauth.cache"
+
+FLOWS
+meta {no-doc: true}
+["ssws", "access-token", "oauth2"]
+
+IDENTITY_OPTS
+meta {no-doc: true}
+["api-token", "access-token", "client-id", "private-key"]
+
+CREDENTIAL_OPTS
+meta {no-doc: true}
+["api-token", "access-token", "client-id", "private-key", "key-id", "scopes"]
+
+URL_OPTS
+meta {no-doc: true}
+["domain", "base-url"]
+
+// Keys whose values are always replaced with `"[redacted]"` inside an `HttpError`,
+// compared after lowercasing and dropping `-` and `_`.
+SENSITIVE_KEYS
+meta {no-doc: true}
+[
+  "password",
+  "recoveryquestion",
+  "recoveryanswer",
+  "answer",
+  "secret",
+  "apikey",
+  "apitoken",
+  "token",
+  "accesstoken",
+  "refreshtoken",
+  "idtoken",
+  "clientsecret",
+  "clientassertion",
+  "privatekey",
+  "authorization",
+  "ssn",
+  "socialsecuritynumber",
+  "dob",
+  "dateofbirth",
+  "birthdate",
+  "email",
+  "secondemail",
+  "login",
+  "mobilephone",
+  "primaryphone",
+  "phone",
+  "streetaddress",
+  "postaladdress",
+  "zipcode"
+]
+
+// Okta error metadata keys preserved verbatim for programmatic error handling
+// and Okta Support tracing.
+PRESERVED_ERROR_KEYS
+meta {no-doc: true}
+["errorCode", "errorLink", "errorId"]
+
+// ---------------------------------------------------------------------------
+// Internal helpers
+// ---------------------------------------------------------------------------
+
+non-blank
+meta {no-doc: true}
+fn (value: Any): Str? {
+  cond {
+    is-str(value) => {
+      trimmed trim(value)
+      if(is-empty(trimmed), null, trimmed)
+    }
+    => { null }
+  }
+}
+
+is-blank-value
+meta {no-doc: true}
+fn (value: Any): Bool {
+  cond {
+    is-null(value) => { true }
+    is-str(value) => { is-empty(trim(value)) }
+    is-vec(value) => { is-empty(filter(map(value, non-blank), is-some)) }
+    => { false }
+  }
+}
+
+strip-trailing-slashes
+meta {no-doc: true}
+fn (url: Str): Str {
+  cond {
+    ends-with(url, "/") => { strip-trailing-slashes(slice(url, 0, sub(length(url), 1))) }
+    => { url }
+  }
+}
+
+mark-if-present
+meta {no-doc: true}
+fn (value: Any): Any {
+  s non-blank(value)
+  if(is-some(s), ::ctx/mark-secret(s), value)
+}
+
+header-get
+meta {no-doc: true}
+fn (headers: Any, name: Str): Any {
+  cond {
+    not(is-map(headers)) => { null }
+    => {
+      target lowercase(name)
+      matched find-first(keys(headers), (k) { eq(lowercase(Str(k)), target) })
+      if(is-some(matched), get(headers, matched), null)
+    }
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Redaction
+// ---------------------------------------------------------------------------
+
+redact-text
+meta {
+    doc: """
+    Mask PII and credentials in free text: PEM private keys become
+    `[redacted-key]`, JWTs become `[redacted-jwt]`, `SSWS`/`Bearer` tokens
+    become `[redacted-token]`, email addresses become `[redacted-email]`, and
+    phone numbers, SSNs, or long numeric identifiers become `[redacted]`.
+    Okta error codes (`E0000001`), error IDs (`oae...`), and object IDs
+    (`00u...`) are preserved. Exposed for testing.
+
+    **Example**
+
+    ```hot
+    ::okta::api/redact-text("login alice@acme.com with SSWS 00secret123 failed (E0000001)")
+    // "login [redacted-email] with [redacted-token] failed (E0000001)"
+    ```
+    """
+}
+fn (text: Str): Str {
+  text
+    |> ::re/replace-all("(?s)-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----.*?-----END [A-Z0-9 ]*PRIVATE KEY-----", "[redacted-key]")
+    |> ::re/replace-all("eyJ[A-Za-z0-9_-]+\\.[A-Za-z0-9_-]+\\.[A-Za-z0-9_-]+", "[redacted-jwt]")
+    |> ::re/replace-all("(?i)\\b(?:SSWS|Bearer)\\s+[A-Za-z0-9._~+/=-]+", "[redacted-token]")
+    |> ::re/replace-all("[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\\.[A-Za-z]{2,}", "[redacted-email]")
+    |> ::re/replace-all("\\([0-9]{3}\\)[ .-]?[0-9]{3}[ .-]?[0-9]{4}", "[redacted]")
+    |> ::re/replace-all("\\+[0-9][0-9(). -]{6,}[0-9]\\b", "[redacted]")
+    |> ::re/replace-all("\\b[0-9][0-9(). -]{6,}[0-9]\\b", "[redacted]")
+}
+
+is-sensitive-key
+meta {
+    doc: """
+    True for a map key in the sensitive PII/credential key list in any casing
+    (`email`, `login`, `mobilePhone`, `api_token`, `Authorization`, ...).
+    Exposed for testing.
+
+    **Example**
+
+    ```hot
+    ::okta::api/is-sensitive-key("mobilePhone")  // true
+    ::okta::api/is-sensitive-key("errorCode")  // false
+    ```
+    """
+}
+fn (key: Any): Bool {
+  normalized lowercase(Str(key)) |> replace("-", "") |> replace("_", "")
+  in(normalized, SENSITIVE_KEYS)
+}
+
+redact
+meta {
+    doc: """
+    Recursively redact PII and secrets from a decoded error body: values under
+    sensitive keys become `"[redacted]"`, Okta error metadata (`errorCode`,
+    `errorLink`, `errorId`) stays intact, and other strings are passed through
+    `redact-text`. Applied to every `HttpError`. Exposed for testing.
+
+    **Example**
+
+    ```hot
+    ::okta::api/redact({errorCode: "E0000001", email: "ada@acme.com", errorSummary: "Duplicate login ada@acme.com"})
+    // {errorCode: "E0000001", email: "[redacted]", errorSummary: "Duplicate login [redacted-email]"}
+    ```
+    """
+}
+fn (value: Any): Any {
+  cond {
+    is-map(value) => {
+      reduce(keys(value), (acc, k) {
+        v get(value, k)
+        redacted cond {
+          and(is-sensitive-key(k), is-some(v)) => { "[redacted]" }
+          and(in(Str(k), PRESERVED_ERROR_KEYS), is-str(v)) => { v }
+          => { redact(v) }
+        }
+
+        assoc(acc, k, redacted)
+      }, {})
+    }
+
+    is-vec(value) => { map(value, (item) { redact(item) }) }
+    is-str(value) => { redact-text(value) }
+    => { value }
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Errors and rate-limit headers
+// ---------------------------------------------------------------------------
+
+HttpError
+meta {
+    doc: """
+    A non-2xx Okta response.
+
+    - `status`: HTTP status code (400, 401, 403, 404, 429, 5xx, ...)
+    - `headers`: response headers Map
+    - `body`: decoded and PII/secret-redacted response body
+    - `message`: one readable, redacted line, e.g.
+      `"okta: HTTP 400 E0000001: Api validation failed: login (errorId: oae_123)"`
+    - `error-code`: Okta `errorCode` (e.g. `"E0000001"`) or OAuth `error`, else null
+    - `error-summary`: redacted `errorSummary` or OAuth `error_description`, else null
+    - `error-link`: Okta `errorLink`, else null
+    - `error-id`: Okta `errorId` for Support tracing, else null
+    - `error-causes`: Vec of redacted `errorCauses` entries (`[]` when absent)
+    - `retry-after`: seconds parsed from the `Retry-After` header, else null
+
+    PII and credentials are redacted from `body`, `error-summary`,
+    `error-causes`, and `message`, so an `HttpError` is safe to log.
+    """
+}
+type {
+    status: Int,
+    headers: Map,
+    body: Any,
+    message: Str,
+    error-code: Str?,
+    error-summary: Str?,
+    error-link: Str?,
+    error-id: Str?,
+    error-causes: Vec,
+    retry-after: Int?
+}
+
+parse-int
+meta {
+    doc: """
+    Parse a non-negative or signed integer from an `Int` or decimal-digit `Str`;
+    returns null for anything else. Never errs on bad input. Exposed for
+    testing.
+
+    **Example**
+
+    ```hot
+    ::okta::api/parse-int("30")  // 30
+    ::okta::api/parse-int("soon")  // null
+    ```
+    """
+}
+fn (value: Any): Int? {
+  cond {
+    is-int(value) => { value }
+    not(is-str(value)) => { null }
+    ::re/is-match(trim(value), "^-?[0-9]{1,15}$") => { Int(trim(value)) }
+    => { null }
+  }
+}
+
+parse-retry-after
+meta {
+    doc: """
+    Parse the `Retry-After` header (case-insensitive) as a non-negative integer
+    number of seconds, or null when absent or non-numeric. Exposed for testing.
+
+    **Example**
+
+    ```hot
+    ::okta::api/parse-retry-after({"Retry-After": "12"})  // 12
+    ::okta::api/parse-retry-after({})  // null
+    ```
+    """
+}
+fn (headers: Any): Int? {
+  secs parse-int(header-get(headers, "retry-after"))
+  if(and(is-some(secs), gte(secs, 0)), secs, null)
+}
+
+rate-limit-reset
+meta {
+    doc: """
+    Parse Okta's `X-Rate-Limit-Reset` header (UTC epoch seconds when the current
+    rate limit window resets), or null when absent.
+
+    **Example**
+
+    ```hot
+    ::okta::api/rate-limit-reset({"x-rate-limit-reset": "1762689660"})  // 1762689660
+    ```
+    """
+}
+fn (headers: Any): Int? {
+  parse-int(header-get(headers, "x-rate-limit-reset"))
+}
+
+rate-limit-remaining
+meta {
+    doc: """
+    Parse Okta's `X-Rate-Limit-Remaining` header as an `Int`, or null when
+    absent.
+
+    **Example**
+
+    ```hot
+    ::okta::api/rate-limit-remaining({"x-rate-limit-remaining": "42"})  // 42
+    ```
+    """
+}
+fn (headers: Any): Int? {
+  parse-int(header-get(headers, "x-rate-limit-remaining"))
+}
+
+decode-body
+meta {no-doc: true}
+fn (body: Any): Any {
+  cond {
+    is-bytes(body) => {
+      text Str(body)
+      parsed from-json(text)
+      if(is-err(parsed), text, parsed)
+    }
+
+    is-str(body) => {
+      trimmed trim(body)
+      cond {
+        or(starts-with(trimmed, "{"), starts-with(trimmed, "[")) => {
+          parsed from-json(trimmed)
+          if(is-err(parsed), body, parsed)
+        }
+        => { body }
+      }
+    }
+    => { body }
+  }
+}
+
+error-causes-list
+meta {no-doc: true}
+fn (body: Any): Vec {
+  raw if(is-map(body), get(body, "errorCauses"), null)
+  if(is-vec(raw), raw, [])
+}
+
+error-message
+meta {
+    doc: """
+    Format a one-line, redacted summary message from an HTTP status and decoded
+    Okta error body (supports Management API `{errorCode, errorSummary, errorId,
+    errorCauses}`, OAuth `{error, error_description}`, and plain text). Exposed
+    for testing.
+
+    **Example**
+
+    ```hot
+    ::okta::api/error-message(400, {
+      errorCode: "E0000001",
+      errorSummary: "Api validation failed: login",
+      errorId: "oae_123",
+      errorCauses: [{errorSummary: "login: An object with this field already exists"}]
+    })
+    // "okta: HTTP 400 E0000001: Api validation failed: login - login: An object with this field already exists (errorId: oae_123)"
+    ```
+    """
+}
+fn (status: Int, body: Any): Str {
+  code cond {
+    not(is-map(body)) => { null }
+    => { non-blank(or(get(body, "errorCode"), get(body, "error"))) }
+  }
+
+  summary cond {
+    not(is-map(body)) => { null }
+    => { non-blank(or(get(body, "errorSummary"), get(body, "error_description"))) }
+  }
+
+  error-id if(is-map(body), non-blank(get(body, "errorId")), null)
+  causes filter(map(error-causes-list(body), (c) {
+    cond {
+      is-map(c) => { non-blank(get(c, "errorSummary")) }
+      is-str(c) => { non-blank(c) }
+      => { null }
+    }
+  }), is-some)
+
+  prefix if(is-some(code), `okta: HTTP ${status} ${code}`, `okta: HTTP ${status}`)
+  detail cond {
+    and(is-some(summary), not(is-empty(causes))) => { `${summary} - ${join(causes, "; ")}` }
+    is-some(summary) => { summary }
+    not(is-empty(causes)) => { join(causes, "; ") }
+    and(is-str(body), is-some(non-blank(body))) => {
+      t trim(body)
+      if(gt(length(t), 200), `${slice(t, 0, 200)}...`, t)
+    }
+    => { "no error details" }
+  }
+
+  redacted-detail redact-text(detail)
+  suffix if(is-some(error-id), ` (errorId: ${error-id})`, "")
+  `${prefix}: ${redacted-detail}${suffix}`
+}
+
+HttpResponse -> HttpError
+meta {
+    doc: """Coerce a non-2xx `HttpResponse` into a PII-redacted `HttpError`, lifting Okta's `errorCode`, `errorSummary`, `errorLink`, `errorId`, `errorCauses`, and `Retry-After`."""
+}
+fn (response: HttpResponse): HttpError {
+  headers or(response.headers, {})
+  body redact(decode-body(response.body))
+  code if(is-map(body), non-blank(or(get(body, "errorCode"), get(body, "error"))), null)
+  summary if(is-map(body), non-blank(or(get(body, "errorSummary"), get(body, "error_description"))), null)
+  link if(is-map(body), non-blank(get(body, "errorLink")), null)
+  error-id if(is-map(body), non-blank(get(body, "errorId")), null)
+  HttpError({
+    status: response.status,
+    headers: headers,
+    body: body,
+    message: error-message(response.status, body),
+    error-code: code,
+    error-summary: summary,
+    error-link: link,
+    error-id: error-id,
+    error-causes: error-causes-list(body),
+    retry-after: parse-retry-after(headers)
+  })
+}
+
+plain-error
+meta {no-doc: true}
+fn (error: Result): Any {
+  payload if(is-err(error), err-value(error), error)
+  if(or(is-null(payload), is-str(payload)), payload, untype(payload))
+}
+
+error-status
+meta {
+    doc: """
+    The HTTP status of a failed call (an `HttpError` or a `Result.Err` holding
+    one), or null for transport or configuration errors.
+
+    **Example**
+
+    ```hot
+    ::okta::api/error-status(err({status: 429}))  // 429
+    ::okta::api/error-status(err("connection refused"))  // null
+    ```
+    """
+}
+fn (error: Result): Int? {
+  payload plain-error(error)
+  if(is-map(payload), get(payload, "status"), null)
+}
+
+retry-after
+meta {
+    doc: """
+    The `retry-after` seconds from an `HttpError`, a `Result.Err` holding one,
+    an `HttpResponse`, or a headers Map; null when absent.
+
+    **Example**
+
+    ```hot
+    ::okta::api/retry-after(err({status: 429, retry-after: 15}))  // 15
+    ::okta::api/retry-after({"Retry-After": "8"})  // 8
+    ```
+    """
+}
+fn (value: Result): Int? {
+  payload plain-error(value)
+  cond {
+    not(is-map(payload)) => { null }
+    is-some(get(payload, "retry-after")) => { parse-int(get(payload, "retry-after")) }
+    is-map(get(payload, "headers")) => { parse-retry-after(get(payload, "headers")) }
+    => { parse-retry-after(payload) }
+  }
+}
+
+is-retryable
+meta {
+    doc: """
+    True when a failed call is worth retrying later: HTTP 408, 429, 500, 502,
+    503, or 504.
+
+    **Example**
+
+    ```hot
+    ::okta::api/is-retryable(err({status: 429}))  // true
+    ::okta::api/is-retryable(err({status: 400}))  // false
+    ```
+    """
+}
+fn (error: Result): Bool {
+  status error-status(error)
+  and(is-some(status), in(status, RETRYABLE_STATUSES))
+}
+
+// ---------------------------------------------------------------------------
+// Domain normalization, credential resolution, and OAuth 2.0 private_key_jwt
+// ---------------------------------------------------------------------------
+
+RequestOptions
+meta {
+    doc: """
+    Per-request options accepted as the optional last argument of every
+    API-calling function. A plain Map with the same keys works too.
+
+    - `domain`: Okta org domain (e.g. `"acme.okta.com"` or `"https://acme.okta.com"`)
+    - `base-url`: explicit org base URL (overrides `domain`)
+    - `api-token`: SSWS API token for this call
+    - `access-token`: pre-minted OAuth 2.0 Bearer access token for this call
+    - `client-id`, `private-key`, `scopes`, `key-id`: OAuth 2.0 `private_key_jwt`
+      service app credentials for this call
+    - `flow`: force `"ssws"`, `"access-token"`, or `"oauth2"`
+    - `token-ttl`: fallback OAuth token cache TTL in seconds
+
+    Per-call `domain` or `base-url` requires per-call credentials so context
+    secrets are never sent to a custom host. Blank or null explicit keys are an
+    Err and never fall back to context.
+    """
+}
+type {
+    domain: Str?,
+    base-url: Str?,
+    api-token: Str?,
+    access-token: Str?,
+    client-id: Str?,
+    private-key: Str?,
+    key-id: Str?,
+    scopes: Any?,
+    flow: Str?,
+    token-ttl: Any?
+}
+
+normalize-domain
+meta {
+    doc: """
+    Normalize an Okta domain or org URL to an origin without trailing slash
+    (e.g. `"acme.okta.com/"` or `"https://acme.okta.com/api/v1"` becomes
+    `"https://acme.okta.com"`). Exposed for testing.
+
+    **Example**
+
+    ```hot
+    ::okta::api/normalize-domain("acme.okta.com/")  // "https://acme.okta.com"
+    ::okta::api/normalize-domain("https://acme.okta.com/api/v1")  // "https://acme.okta.com"
+    ```
+    """
+}
+fn (domain: Str): Str {
+  trimmed strip-trailing-slashes(trim(domain))
+  with-scheme cond {
+    or(starts-with(trimmed, "https://"), starts-with(trimmed, "http://")) => { trimmed }
+    => { `https://${trimmed}` }
+  }
+
+  cond {
+    ends-with(with-scheme, API_PREFIX) => { slice(with-scheme, 0, sub(length(with-scheme), length(API_PREFIX))) }
+    => { with-scheme }
+  }
+}
+
+normalize-base-url
+meta {
+    doc: """
+    Normalize an explicit `base-url` by ensuring an `https://` scheme (unless
+    `http://` or `https://` is already present) and stripping trailing slashes.
+    Exposed for testing.
+
+    **Example**
+
+    ```hot
+    ::okta::api/normalize-base-url("https://acme.okta.com/")  // "https://acme.okta.com"
+    ```
+    """
+}
+fn (url: Str): Str {
+  trimmed strip-trailing-slashes(trim(url))
+  cond {
+    or(starts-with(trimmed, "https://"), starts-with(trimmed, "http://")) => { trimmed }
+    => { `https://${trimmed}` }
+  }
+}
+
+normalize-scopes
+meta {
+    doc: """
+    Normalize Okta OAuth scopes from either a whitespace-delimited `Str` or a
+    `Vec<Str>` into a single space-separated `Str`, or null when empty. Exposed
+    for testing.
+
+    **Example**
+
+    ```hot
+    ::okta::api/normalize-scopes(["okta.users.read", "okta.logs.read"])
+    // "okta.users.read okta.logs.read"
+    ```
+    """
+}
+fn (scopes: Any): Str? {
+  cond {
+    is-null(scopes) => { null }
+    is-vec(scopes) => {
+      parts filter(map(scopes, non-blank), is-some)
+      if(is-empty(parts), null, join(parts, " "))
+    }
+
+    is-str(scopes) => {
+      parts filter(map(::re/split(trim(scopes), "\\s+"), non-blank), is-some)
+      if(is-empty(parts), null, join(parts, " "))
+    }
+    => { null }
+  }
+}
+
+blank-option
+meta {no-doc: true}
+fn (opts: Map, names: Vec): Str? {
+  find-first(names, (name) { and(in(name, keys(opts)), is-blank-value(get(opts, name))) })
+}
+
+has-identity
+meta {no-doc: true}
+fn (opts: Map): Bool {
+  some(IDENTITY_OPTS, (name) { not(is-blank-value(get(opts, name))) })
+}
+
+select-flow
+meta {
+    doc: """
+    Choose the Okta auth flow (`"ssws"`, `"access-token"`, or `"oauth2"`) from
+    explicit `flow` or the credentials present. Returns null when no credential
+    is set, or an Err for an unknown explicit flow. Exposed for testing.
+
+    **Example**
+
+    ```hot
+    ::okta::api/select-flow({api-token: "00abc"})  // "ssws"
+    ::okta::api/select-flow({client-id: "0oa1", private-key: "pem"})  // "oauth2"
+    ```
+    """
+}
+fn (cfg: Map): Any {
+  explicit non-blank(get(cfg, "flow"))
+  cond {
+    is-some(explicit) => {
+      f lowercase(explicit)
+      if(in(f, FLOWS), f, err(`okta: unknown flow '${explicit}' (use ${join(FLOWS, ", ")})`))
+    }
+
+    is-some(non-blank(get(cfg, "api-token"))) => { "ssws" }
+    is-some(non-blank(get(cfg, "access-token"))) => { "access-token" }
+    or(is-some(non-blank(get(cfg, "client-id"))), is-some(non-blank(get(cfg, "private-key")))) => { "oauth2" }
+    => { null }
+  }
+}
+
+resolve-from
+meta {
+    doc: """
+    Pure credential resolver: merges per-call `options` over `ctx-values` (a
+    Map of `okta.*` context variables) and defaults.
+
+    Security guarantees:
+    - Any credential, `domain`, or `base-url` key present in `options` with a
+      blank or null value returns an `Err` naming the key (never falls back to
+      context).
+    - Passing `base-url` or `domain` in `options` without per-call credentials
+      returns an `Err` so context secrets are never sent to a custom host.
+    - When `options` supplies any credential, context credentials are ignored
+      completely (no cross-tenant mixing).
+
+    Exposed for testing; `resolve` supplies the context values and marks
+    secrets.
+
+    **Example**
+
+    ```hot
+    creds ::okta::api/resolve-from({}, {"okta.domain": "acme.okta.com", "okta.api.token": "00abc"})
+    creds.flow      // "ssws"
+    creds.base-url  // "https://acme.okta.com"
+    ```
+    """
+}
+fn (options: Map, ctx-values: Map): Map {
+  opts untype(options)
+  blank blank-option(opts, [...CREDENTIAL_OPTS, ...URL_OPTS, "flow"])
+  url-key find-first(URL_OPTS, (name) { in(name, keys(opts)) })
+  per-call-id has-identity(opts)
+
+  cond {
+    is-some(blank) => {
+      err(`okta: ${blank} is in the call's opts but is blank or null. Pass a value, or leave ${blank} out.`)
+    }
+
+    and(is-some(url-key), not(per-call-id)) => {
+      err(`okta: ${url-key} is in the call's opts without a credential. Pass api-token, access-token, or client-id + private-key + scopes with it. Context credentials are never sent to a per-call domain or base-url.`)
+    }
+    => {
+      opt-base non-blank(get(opts, "base-url"))
+      opt-domain non-blank(get(opts, "domain"))
+      ctx-base non-blank(get(ctx-values, "okta.base.url"))
+      ctx-domain non-blank(get(ctx-values, "okta.domain"))
+
+      origin cond {
+        is-some(opt-base) => { normalize-base-url(opt-base) }
+        is-some(opt-domain) => { normalize-domain(opt-domain) }
+        is-some(ctx-base) => { normalize-base-url(ctx-base) }
+        is-some(ctx-domain) => { normalize-domain(ctx-domain) }
+        => { null }
+      }
+
+      raw-ttl if(in("token-ttl", keys(opts)), get(opts, "token-ttl"), get(ctx-values, "okta.token.ttl"))
+      parsed-ttl parse-int(raw-ttl)
+      ttl if(and(is-some(parsed-ttl), gt(parsed-ttl, 0)), parsed-ttl, DEFAULT_TOKEN_TTL)
+
+      raw-cfg cond {
+        per-call-id => {
+          {
+            api-token: non-blank(get(opts, "api-token")),
+            access-token: non-blank(get(opts, "access-token")),
+            client-id: non-blank(get(opts, "client-id")),
+            private-key: non-blank(get(opts, "private-key")),
+            key-id: non-blank(get(opts, "key-id")),
+            scopes: normalize-scopes(get(opts, "scopes")),
+            flow: non-blank(get(opts, "flow"))
+          }
+        }
+        => {
+          {
+            api-token: non-blank(get(ctx-values, "okta.api.token")),
+            access-token: non-blank(get(ctx-values, "okta.access.token")),
+            client-id: non-blank(get(ctx-values, "okta.client.id")),
+            private-key: non-blank(get(ctx-values, "okta.private.key")),
+            key-id: non-blank(get(ctx-values, "okta.key.id")),
+            scopes: normalize-scopes(get(ctx-values, "okta.scopes")),
+            flow: or(non-blank(get(opts, "flow")), non-blank(get(ctx-values, "okta.auth.flow")))
+          }
+        }
+      }
+
+      flow select-flow(raw-cfg)
+      cond {
+        is-err(flow) => { flow }
+        is-null(origin) => {
+          err("okta: okta.domain is not set. Add your Okta org domain (e.g. acme.okta.com) in Context Variables, or pass {domain: ...} with per-call credentials in opts.")
+        }
+
+        is-null(flow) => {
+          err("okta: no credentials configured. Set okta.api.token, okta.access.token, or okta.client.id + okta.private.key + okta.scopes in Context Variables, or pass them in the call's opts.")
+        }
+        => {
+          missing cond {
+            eq(flow, "ssws") => {
+              if(is-null(raw-cfg.api-token), [if(per-call-id, "api-token", "okta.api.token")], [])
+            }
+
+            eq(flow, "access-token") => {
+              if(is-null(raw-cfg.access-token), [if(per-call-id, "access-token", "okta.access.token")], [])
+            }
+            => {
+              filter([
+                if(is-null(raw-cfg.client-id), if(per-call-id, "client-id", "okta.client.id"), null),
+                if(is-null(raw-cfg.private-key), if(per-call-id, "private-key", "okta.private.key"), null),
+                if(is-null(raw-cfg.scopes), if(per-call-id, "scopes", "okta.scopes"), null)
+              ], is-some)
+            }
+          }
+
+          cond {
+            not(is-empty(missing)) => {
+              err(`okta: the ${flow} flow is missing ${join(missing, ", ")}`)
+            }
+            => {
+              {
+                flow: flow,
+                base-url: origin,
+                api-token: raw-cfg.api-token,
+                access-token: raw-cfg.access-token,
+                client-id: raw-cfg.client-id,
+                private-key: raw-cfg.private-key,
+                key-id: raw-cfg.key-id,
+                scopes: raw-cfg.scopes,
+                token-ttl: ttl
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+}
+
+resolve
+meta {
+    ctx: {
+        "okta.domain": {required: false, secret: false},
+        "okta.base.url": {required: false, secret: false},
+        "okta.api.token": {required: false},
+        "okta.access.token": {required: false},
+        "okta.client.id": {required: false, secret: false},
+        "okta.private.key": {required: false},
+        "okta.key.id": {required: false, secret: false},
+        "okta.scopes": {required: false, secret: false},
+        "okta.auth.flow": {required: false, secret: false},
+        "okta.token.ttl": {required: false, secret: false}
+    },
+    doc: """
+    Resolve credentials for one call from `options` (a Map or `RequestOptions`)
+    over context variables (see `resolve-from`). Marks every credential with
+    `::hot::ctx/mark-secret` so secrets are masked in call records, and never
+    writes credentials into context.
+
+    **Example**
+
+    ```hot
+    creds ::okta::api/resolve({domain: "acme.okta.com", api-token: ::hot::ctx/get("tenant.okta.token")})
+    creds.base-url  // "https://acme.okta.com"
+    ```
+    """
+}
+fn
+(): Map {
+  resolve({})
+},
+(options: Any): Map {
+  opts if(is-null(options), {}, untype(options))
+  mark-if-present(get(opts, "api-token"))
+  mark-if-present(get(opts, "access-token"))
+  mark-if-present(get(opts, "private-key"))
+
+  ctx-values {
+    "okta.domain": ::ctx/get("okta.domain"),
+    "okta.base.url": ::ctx/get("okta.base.url"),
+    "okta.api.token": ::ctx/get("okta.api.token"),
+    "okta.access.token": ::ctx/get("okta.access.token"),
+    "okta.client.id": ::ctx/get("okta.client.id"),
+    "okta.private.key": ::ctx/get("okta.private.key"),
+    "okta.key.id": ::ctx/get("okta.key.id"),
+    "okta.scopes": ::ctx/get("okta.scopes"),
+    "okta.auth.flow": ::ctx/get("okta.auth.flow"),
+    "okta.token.ttl": ::ctx/get("okta.token.ttl")
+  }
+
+  mark-if-present(get(ctx-values, "okta.api.token"))
+  mark-if-present(get(ctx-values, "okta.access.token"))
+  mark-if-present(get(ctx-values, "okta.private.key"))
+
+  resolve-from(opts, ctx-values)
+}
+
+token-url
+meta {
+    doc: """
+    The Okta Org Authorization Server OAuth 2.0 token endpoint URL for
+    `base-url`: `${base-url}/oauth2/v1/token`. Exposed for testing.
+
+    **Example**
+
+    ```hot
+    ::okta::api/token-url("https://acme.okta.com")
+    // "https://acme.okta.com/oauth2/v1/token"
+    ```
+    """
+}
+fn (base-url: Str): Str {
+  `${normalize-base-url(base-url)}${TOKEN_PATH}`
+}
+
+build-client-assertion-claims
+meta {
+    doc: """
+    Build the JWT claims required by Okta's `private_key_jwt` OAuth 2.0 flow:
+    `iss` and `sub` set to `client-id`, `aud` set to the token endpoint URL,
+    `iat`, `exp` (`iat + 300`), and a unique `jti`. Exposed for testing.
+
+    **Example**
+
+    ```hot
+    claims ::okta::api/build-client-assertion-claims("0oa123", "https://acme.okta.com/oauth2/v1/token", 1700000000, "jti-1")
+    claims.aud  // "https://acme.okta.com/oauth2/v1/token"
+    claims.exp  // 1700000300
+    ```
+    """
+}
+fn
+(client-id: Str, audience: Str): Map {
+  build-client-assertion-claims(client-id, audience, ::jwt/now-seconds(), Str(::uuid/Uuid()))
+},
+(client-id: Str, audience: Str, now: Int, jti: Str): Map {
+  {
+    iss: client-id,
+    sub: client-id,
+    aud: audience,
+    iat: now,
+    exp: add(now, DEFAULT_JWT_EXP_SECONDS),
+    jti: jti
+  }
+}
+
+sign-client-assertion
+meta {
+    doc: """
+    Sign an RS256 `private_key_jwt` client assertion for Okta. Uses
+    `::jwt/sign` when `key-id` is null/blank; when `key-id` is provided,
+    includes `kid` in the JWT header so Okta selects the matching public key.
+    Marks both the private key and the signed JWT as secret. Exposed for
+    testing.
+
+    **Example**
+
+    ```hot
+    claims ::okta::api/build-client-assertion-claims("0oa123", "https://acme.okta.com/oauth2/v1/token")
+    assertion ::okta::api/sign-client-assertion(claims, ::hot::ctx/get("okta.private.key"), "my-kid")
+    ::jwt/decode(assertion).header.kid  // "my-kid"
+    ```
+    """
+}
+fn
+(claims: Map, private-key: Str): Str {
+  sign-client-assertion(claims, private-key, null)
+},
+(claims: Map, private-key: Str, key-id: Str?): Str {
+  mark-if-present(private-key)
+  kid non-blank(key-id)
+  cond {
+    is-null(kid) => { ::jwt/sign(claims, private-key, "RS256") }
+    => {
+      header ::b64/encode-url(to-json({alg: "RS256", typ: "JWT", kid: kid}))
+      payload ::b64/encode-url(to-json(untype(claims)))
+      signing-input `${header}.${payload}`
+      sig ::crypto/rsa-sha256-sign(private-key, signing-input)
+      cond {
+        is-err(sig) => { sig }
+        => { ::ctx/mark-secret(`${signing-input}.${::b64/encode-url(sig)}`) }
+      }
+    }
+  }
+}
+
+build-token-request-body
+meta {
+    doc: """
+    Build the `application/x-www-form-urlencoded` grant body for Okta's
+    `private_key_jwt` `client_credentials` token exchange. Masks
+    `assertion` in call records. Exposed for testing.
+
+    **Example**
+
+    ```hot
+    body ::okta::api/build-token-request-body("hdr.pay.sig", "okta.users.read okta.logs.read")
+    body.grant_type             // "client_credentials"
+    body.client_assertion_type  // "urn:ietf:params:oauth:client-assertion-type:jwt-bearer"
+    ```
+    """
+}
+fn (assertion: Str, scopes: Str): Map {
+  mark-if-present(assertion)
+  {
+    grant_type: "client_credentials",
+    scope: scopes,
+    client_assertion_type: CLIENT_ASSERTION_TYPE,
+    client_assertion: assertion
+  }
+}
+
+oauth-fingerprint
+meta {
+    doc: """
+    SHA-256 fingerprint of an OAuth 2.0 credential set so cached Bearer tokens
+    are isolated per org, client, key, and scope list without exposing any
+    secret in the cache key. Exposed for testing.
+
+    **Example**
+
+    ```hot
+    length(::okta::api/oauth-fingerprint({base-url: "https://acme.okta.com", client-id: "0oa1", private-key: "k", scopes: "okta.users.read"}))
+    // 64
+    ```
+    """
+}
+fn (creds: Map): Str {
+  parts [
+    Str(or(get(creds, "base-url"), "")),
+    Str(or(get(creds, "client-id"), "")),
+    Str(or(get(creds, "private-key"), "")),
+    Str(or(get(creds, "key-id"), "")),
+    Str(or(get(creds, "scopes"), ""))
+  ]
+  ::hash/sha256(join(parts, "\n"))
+}
+
+oauth-cache-key
+meta {
+    doc: """
+    The context cache key for an OAuth 2.0 credential fingerprint. Exposed for
+    testing.
+
+    **Example**
+
+    ```hot
+    ::okta::api/oauth-cache-key("abc")  // "okta.oauth.cache.abc"
+    ```
+    """
+}
+fn (fingerprint: Str): Str {
+  `${CACHE_KEY}.${fingerprint}`
+}
+
+token-expiry
+meta {
+    doc: """
+    Compute the cached token expiry timestamp (epoch seconds) from a token
+    response, current epoch time, and fallback TTL, subtracting 60 seconds of
+    clock-skew slack. Exposed for testing.
+
+    **Example**
+
+    ```hot
+    ::okta::api/token-expiry({expires_in: 3600}, 1000, 3600)  // 4540
+    ```
+    """
+}
+fn (tokens: Map, now: Int, ttl: Int): Int {
+  expires-in parse-int(get(tokens, "expires_in"))
+  lifetime if(and(is-some(expires-in), gt(expires-in, 0)), expires-in, ttl)
+  sub(add(now, lifetime), 60)
+}
+
+cached-token
+meta {
+    doc: """
+    Return the cached OAuth Bearer token for `fingerprint` at epoch time `now`,
+    or null when missing, mismatched, or expired. Exposed for testing.
+
+    **Example**
+
+    ```hot
+    entry {fingerprint: "fp1", expires-at: 2000, access-token: "tok"}
+    ::okta::api/cached-token(entry, "fp1", 1000)  // "tok"
+    ::okta::api/cached-token(entry, "fp1", 2500)  // null
+    ```
+    """
+}
+fn (cache: Any, fingerprint: Str, now: Int): Str? {
+  cond {
+    not(is-map(cache)) => { null }
+    ne(get(cache, "fingerprint"), fingerprint) => { null }
+    and(is-some(get(cache, "expires-at")), gte(now, get(cache, "expires-at"))) => { null }
+    => { non-blank(get(cache, "access-token")) }
+  }
+}
+
+exchange-oauth-token
+meta {no-doc: true}
+fn (creds: Map): Str {
+  fp oauth-fingerprint(creds)
+  now ::jwt/now-seconds()
+  hit cached-token(::ctx/get(oauth-cache-key(fp)), fp, now)
+  cond {
+    is-some(hit) => { ::ctx/mark-secret(hit) }
+    => {
+      url token-url(creds.base-url)
+      claims build-client-assertion-claims(creds.client-id, url)
+      assertion sign-client-assertion(claims, creds.private-key, get(creds, "key-id"))
+      cond {
+        is-err(assertion) => { assertion }
+        => {
+          reply ::oauth2/token-request(url, build-token-request-body(assertion, creds.scopes))
+          cond {
+            is-err(reply) => {
+              raw err-value(reply)
+              cond {
+                and(is-map(raw), is-int(get(raw, "status"))) => {
+                  err(HttpError(HttpResponse({status: raw.status, headers: {}, body: get(raw, "body")})))
+                }
+                => { reply }
+              }
+            }
+            => {
+              token non-blank(get(reply, "access_token"))
+              cond {
+                is-null(token) => { err("okta: OAuth token response did not contain access_token") }
+                => {
+                  ::ctx/mark-secret(token)
+                  expires-at token-expiry(reply, now, creds.token-ttl)
+                  ::ctx/set-secret(oauth-cache-key(fp), {
+                    fingerprint: fp,
+                    expires-at: expires-at,
+                    access-token: token
+                  })
+                  token
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+}
+
+invalidate-token
+meta {
+    doc: """
+    Clear the run's cached OAuth 2.0 Bearer token for the resolved credentials
+    so the next call performs a fresh `private_key_jwt` token exchange.
+
+    **Example**
+
+    ```hot
+    ::okta::api/invalidate-token()
+    ```
+    """
+}
+fn
+(): Any {
+  invalidate-token({})
+},
+(options: Map): Any {
+  creds resolve(options)
+  cond {
+    is-err(creds) => { null }
+    ne(creds.flow, "oauth2") => { null }
+    => {
+      ::ctx/set-secret(oauth-cache-key(oauth-fingerprint(creds)), null)
+      null
+    }
+  }
+}
+
+auth-header-value
+meta {
+    doc: """
+    Format the HTTP `Authorization` header value for a resolved credentials Map
+    for direct auth flows (`ssws` -> `SSWS <token>`, `access-token` ->
+    `Bearer <token>`). For `oauth2`, `send` exchanges the `private_key_jwt`
+    assertion and passes `Bearer <token>`. Exposed for testing.
+
+    **Example**
+
+    ```hot
+    ::okta::api/auth-header-value({flow: "ssws", api-token: "00abc"})  // "SSWS 00abc"
+    ::okta::api/auth-header-value({flow: "access-token", access-token: "eyJ..."})  // "Bearer eyJ..."
+    ```
+    """
+}
+fn (creds: Map): Str {
+  cond {
+    eq(creds.flow, "ssws") => { `SSWS ${creds.api-token}` }
+    eq(creds.flow, "access-token") => { `Bearer ${creds.access-token}` }
+    => {
+      token exchange-oauth-token(creds)
+      if(is-err(token), token, `Bearer ${token}`)
+    }
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Bodies, query strings, and URL paths
+// ---------------------------------------------------------------------------
+
+compact
+meta {
+    doc: """
+    Recursively drop `null` values from maps and from vectors/maps inside them.
+    `false`, `0`, and `""` are kept so POST/PATCH/PUT bodies never serialize
+    JSON `null` for unset optional fields. Exposed for testing.
+
+    **Example**
+
+    ```hot
+    ::okta::api/compact({profile: {firstName: "Ada", middleName: null}, active: false})
+    // {profile: {firstName: "Ada"}, active: false}
+    ```
+    """
+}
+fn (value: Any): Any {
+  cond {
+    is-map(value) => {
+      reduce(keys(value), (acc, k) {
+        v get(value, k)
+        if(is-null(v), acc, assoc(acc, k, compact(v)))
+      }, {})
+    }
+
+    is-vec(value) => { map(filter(value, is-some), (item) { compact(item) }) }
+    => { value }
+  }
+}
+
+query-string
+meta {
+    doc: """
+    Build `?a=1&b=2` from `params`, dropping null values. Vec values are
+    comma-joined. Returns `""` when no parameters remain. Exposed for testing.
+
+    **Example**
+
+    ```hot
+    ::okta::api/query-string({limit: 50, filter: "status eq \"ACTIVE\"", after: null})
+    // "?limit=50&filter=status%20eq%20%22ACTIVE%22"
+
+    ::okta::api/query-string({})  // ""
+    ```
+    """
+}
+fn (params: Map): Str {
+  kept filter-vals(untype(params), is-some)
+  pairs map(keys(kept), (k) {
+    v get(kept, k)
+    text if(is-vec(v), join(map(v, (x) { Str(x) }), ","), Str(v))
+    `${::uri/encode(Str(k))}=${::uri/encode(text)}`
+  })
+  if(is-empty(pairs), "", `?${join(pairs, "&")}`)
+}
+
+seg
+meta {
+    doc: """
+    Percent-encode one URL path segment (such as an Okta user ID, login email,
+    or group ID).
+
+    **Example**
+
+    ```hot
+    ::okta::api/seg("ada@acme.com")  // "ada%40acme.com"
+    ::okta::api/seg("u/..#1")  // "u%2F..%231"
+    ```
+    """
+}
+fn (id: Any): Str {
+  ::uri/encode(Str(id))
+}
+
+api-path
+meta {
+    doc: """
+    Resolve a relative Okta endpoint path: prefixes with `/api/v1` unless the
+    path already starts with `/api/` or `/oauth2/`. Exposed for testing.
+
+    **Example**
+
+    ```hot
+    ::okta::api/api-path("/users")  // "/api/v1/users"
+    ::okta::api/api-path("/api/v1/logs")  // "/api/v1/logs"
+    ```
+    """
+}
+fn (path: Str): Str {
+  with-slash if(starts-with(path, "/"), path, `/${path}`)
+  cond {
+    or(starts-with(with-slash, "/api/"), starts-with(with-slash, "/oauth2/")) => { with-slash }
+    => { `${API_PREFIX}${with-slash}` }
+  }
+}
+
+build-url
+meta {
+    doc: """
+    Combine `base-url`, an API `path` (or full URL on the same origin), and
+    `query` parameters. Rejects full URLs pointing outside `base-url` so auth
+    headers never leak to a foreign host. Exposed for testing.
+
+    **Example**
+
+    ```hot
+    ::okta::api/build-url("https://acme.okta.com", "/users", {limit: 50})
+    // "https://acme.okta.com/api/v1/users?limit=50"
+    ```
+    """
+}
+fn (base-url: Str, path-or-url: Str, query: Map): Str {
+  origin normalize-base-url(base-url)
+  qs query-string(query)
+  cond {
+    or(starts-with(path-or-url, "https://"), starts-with(path-or-url, "http://")) => {
+      cond {
+        or(starts-with(path-or-url, `${origin}/`), starts-with(path-or-url, `${origin}?`), eq(path-or-url, origin)) => {
+          if(is-empty(qs), path-or-url, `${path-or-url}${if(contains(path-or-url, "?"), `&${slice(qs, 1)}`, qs)}`)
+        }
+        => { err(`okta: request URL is outside configured origin ${origin}`) }
+      }
+    }
+    => { `${origin}${api-path(path-or-url)}${qs}` }
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Requests
+// ---------------------------------------------------------------------------
+
+build-request
+meta {
+    doc: """
+    Build (without sending) an `HttpRequest` for an Okta API call. A non-empty
+    Map or Vec `body` is compacted (dropping nulls recursively) and
+    JSON-encoded with `Content-Type: application/json`; null or empty sends an
+    empty body and omits `Content-Type` (preventing 415 errors on Okta empty-body
+    POST lifecycle endpoints). Exposed for testing.
+
+    **Example**
+
+    ```hot
+    req ::okta::api/build-request("post", "https://acme.okta.com/api/v1/users", {profile: {firstName: "Ada", middleName: null}}, "SSWS 00abc")
+    req.method  // "POST"
+    req.headers.Authorization  // "SSWS 00abc"
+    from-json(req.body)  // {profile: {firstName: "Ada"}}
+    ```
+    """
+}
+fn (method: Str, url: Str, body: Any, auth-header: Str): HttpRequest {
+  payload cond {
+    is-null(body) => { null }
+    is-map(body) => { compact(untype(body)) }
+    is-vec(body) => { compact(body) }
+    => { body }
+  }
+
+  has-body cond {
+    is-null(payload) => { false }
+    is-map(payload) => { not(is-empty(payload)) }
+    is-str(payload) => { not(is-empty(payload)) }
+    => { true }
+  }
+
+  base {
+    Authorization: auth-header,
+    Accept: "application/json",
+    User-Agent: USER_AGENT
+  }
+
+  encoded cond {
+    not(has-body) => { "" }
+    is-str(payload) => { payload }
+    => { to-json(payload) }
+  }
+
+  HttpRequest({
+    method: uppercase(method),
+    url: url,
+    headers: if(has-body, {...base, Content-Type: "application/json"}, base),
+    body: encoded
+  })
+}
+
+response-body
+meta {no-doc: true}
+fn (response: HttpResponse): Any {
+  cond {
+    eq(response.status, 204) => { null }
+    and(is-str(response.body), is-empty(trim(or(response.body, "")))) => { null }
+    => { response.body }
+  }
+}
+
+send-raw
+meta {
+    doc: """
+    Send one authenticated Okta API request and return the raw `HttpResponse`
+    (on any HTTP status). Returns an `Err` only for configuration, credential,
+    origin-check, or network/transport failures. Useful when inspecting rate-limit
+    headers (`X-Rate-Limit-Remaining`, `X-Rate-Limit-Reset`) or raw `Link`
+    headers.
+
+    **Example**
+
+    ```hot
+    res ::okta::api/send-raw("GET", "/users", {limit: 10}, null, {})
+    ::okta::api/rate-limit-remaining(res.headers)
+    ```
+    """
+}
+fn (method: Str, path: Str, query: Map, body: Any, options: Map): HttpResponse {
+  creds resolve(options)
+  cond {
+    is-err(creds) => { creds }
+    => {
+      url build-url(creds.base-url, path, query)
+      cond {
+        is-err(url) => { url }
+        => {
+          auth auth-header-value(creds)
+          cond {
+            is-err(auth) => { auth }
+            => { ::hot::http/request(build-request(method, url, body, auth)) }
+          }
+        }
+      }
+    }
+  }
+}
+
+send
+meta {
+    doc: """
+    Send one Okta API request: `path` is relative to `/api/v1` (or starts with
+    `/api/`), `query` becomes the query string, and `body` is compacted and
+    JSON-encoded (`null` sends no body). Returns the decoded JSON body on 2xx
+    (`null` on 204 No Content), or `err(HttpError)` on non-2xx.
+
+    **Example**
+
+    ```hot
+    user ::okta::api/send("GET", "/users/00u123", {}, null, {})
+    if(is-err(user), ::okta::api/error-status(user), user.status)
+    ```
+    """
+}
+fn (method: Str, path: Str, query: Map, body: Any, options: Map): Any {
+  response send-raw(method, path, query, body, options)
+  cond {
+    is-err(response) => { response }
+    is-ok-response(response) => { response-body(response) }
+    => { err(HttpError(response)) }
+  }
+}
+
+call
+meta {
+    doc: """
+    Call any Okta REST API endpoint by path (relative to `/api/v1`, or full
+    `/api/...` path) and return the decoded JSON (`null` on 204), or
+    `err(HttpError)`. `params` become the query string for `GET` and `DELETE`,
+    and the compacted JSON body for `POST`, `PUT`, and `PATCH`. This is the
+    escape hatch for Okta endpoints without a typed wrapper.
+
+    **Example**
+
+    ```hot
+    ::okta::api/call("GET", "/org")
+    ::okta::api/call("GET", "/apps", {limit: 20})
+    ::okta::api/call("PUT", "/users/00u123", {profile: {firstName: "Ada", lastName: "Lovelace", email: "ada@acme.com", login: "ada@acme.com"}})
+    ```
+    """
+}
+fn
+(method: Str, path: Str): Any {
+  call(method, path, {}, {})
+},
+(method: Str, path: Str, params: Map): Any {
+  call(method, path, params, {})
+},
+(method: Str, path: Str, params: Map, options: Map): Any {
+  m uppercase(method)
+  in-query or(eq(m, "GET"), eq(m, "DELETE"))
+  send(m, path, if(in-query, params, {}), if(in-query, null, params), options)
+}
+
+// ---------------------------------------------------------------------------
+// RFC 5988 Link pagination
+// ---------------------------------------------------------------------------
+
+Page
+meta {
+    doc: """
+    One page returned by an Okta list endpoint.
+
+    - `items`: the Vec of objects returned on this page
+    - `next-link`: the validated `rel="next"` URL from the RFC 5988 `Link`
+      response header, or null on the final page
+    - `after`: the `after` pagination cursor extracted from `next-link`, or null
+    """
+}
+type {
+    items: Vec,
+    next-link: Str?,
+    after: Str?
+}
+
+extract-after
+meta {
+    doc: """
+    Extract the decoded `after` query parameter from an Okta pagination URL, or
+    null when absent. Exposed for testing.
+
+    **Example**
+
+    ```hot
+    ::okta::api/extract-after("https://acme.okta.com/api/v1/users?after=00u1abcd&limit=200")
+    // "00u1abcd"
+    ```
+    """
+}
+fn (url: Str?): Str? {
+  cond {
+    is-null(url) => { null }
+    => {
+      found ::re/find(url, "(?:[?&])after=([^&]+)")
+      cond {
+        not(is-map(found)) => { null }
+        => {
+          matched get(found, "match", "")
+          eq-idx length(first(split(matched, "=")))
+          raw slice(matched, add(eq-idx, 1))
+          decoded ::uri/decode(raw)
+          if(is-err(decoded), non-blank(raw), non-blank(decoded))
+        }
+      }
+    }
+  }
+}
+
+parse-next-link
+meta {
+    doc: """
+    Extract the `rel="next"` URL from an RFC 5988 `Link` response header (handles
+    case-insensitive header names, comma-separated links, multi-value Vec
+    headers, quoted or unquoted `rel=next`, and commas inside `<...>` URLs).
+    Returns null when no `rel="next"` link is present.
+
+    The 2-arity form validates that the next URL stays within `base-url` and
+    returns an `Err` if a server returns a link pointing to another origin.
+    Exposed for testing.
+
+    **Example**
+
+    ```hot
+    headers {Link: "<https://acme.okta.com/api/v1/users?limit=200>; rel=\"self\", <https://acme.okta.com/api/v1/users?after=00u1&limit=200>; rel=\"next\""}
+    ::okta::api/parse-next-link(headers)
+    // "https://acme.okta.com/api/v1/users?after=00u1&limit=200"
+    ```
+    """
+}
+fn
+(headers: Map): Str? {
+  raw header-get(headers, "link")
+  header-str cond {
+    is-null(raw) => { "" }
+    is-vec(raw) => { join(map(raw, (x) { Str(x) }), ", ") }
+    => { Str(raw) }
+  }
+
+  cond {
+    is-empty(trim(header-str)) => { null }
+    => {
+      entries ::re/find-all(header-str, "<[^>]+>(?:\\s*;\\s*[^,<]+)*")
+      next-entry find-first(entries, (entry) {
+        text get(entry, "match", "")
+        parts split(text, ">")
+        params if(gt(length(parts), 1), join(rest(parts), ">"), "")
+        ::re/is-match(params, "(?i);\\s*rel\\s*=\\s*(?:\"([^\"]*\\s)?next(\\s[^\"]*)?\"|next(?:\\s*;|\\s*$))")
+      })
+
+      cond {
+        is-null(next-entry) => { null }
+        => {
+          text get(next-entry, "match", "")
+          url trim(slice(first(split(text, ">")), 1))
+          non-blank(url)
+        }
+      }
+    }
+  }
+},
+(headers: Map, base-url: Str): Str? {
+  url parse-next-link(headers)
+  cond {
+    is-null(url) => { null }
+    => {
+      origin normalize-base-url(base-url)
+      cond {
+        or(starts-with(url, `${origin}/`), starts-with(url, `${origin}?`)) => { url }
+        => { err(`okta: pagination link is outside configured origin ${origin}`) }
+      }
+    }
+  }
+}
+
+page-from-response
+meta {
+    doc: """
+    Convert an `HttpResponse` from an Okta list endpoint into a `Page`,
+    validating `rel="next"` against `base-url`. Returns `err(HttpError)` for
+    non-2xx responses. Exposed for testing.
+
+    **Example**
+
+    ```hot
+    res ::hot::http/HttpResponse({status: 200, headers: {}, body: [{id: "00u1"}]})
+    ::okta::api/page-from-response(res, "https://acme.okta.com").items  // [{id: "00u1"}]
+    ```
+    """
+}
+fn (response: HttpResponse, base-url: Str): Page {
+  cond {
+    not(is-ok-response(response)) => { err(HttpError(response)) }
+    => {
+      next parse-next-link(or(response.headers, {}), base-url)
+      cond {
+        is-err(next) => { next }
+        => {
+          body response.body
+          cond {
+            is-null(body) => { Page({items: [], next-link: next, after: extract-after(next)}) }
+            is-vec(body) => { Page({items: body, next-link: next, after: extract-after(next)}) }
+            => { err("okta: expected a JSON array from list endpoint") }
+          }
+        }
+      }
+    }
+  }
+}
+
+list-page
+meta {
+    doc: """
+    GET one page of an Okta list endpoint (`path` relative to `/api/v1`) and
+    return a `Page` carrying `items`, `next-link`, and `after`.
+
+    **Example**
+
+    ```hot
+    page ::okta::api/list-page("/users", {limit: 50}, {})
+    page.items
+    page.after
+    ```
+    """
+}
+fn
+(path: Str, params: Map): Page {
+  list-page(path, params, {})
+},
+(path: Str, params: Map, options: Map): Page {
+  creds resolve(options)
+  cond {
+    is-err(creds) => { creds }
+    => {
+      url build-url(creds.base-url, path, params)
+      cond {
+        is-err(url) => { url }
+        => {
+          auth auth-header-value(creds)
+          cond {
+            is-err(auth) => { auth }
+            => {
+              response ::hot::http/request(build-request("GET", url, null, auth))
+              if(is-err(response), response, page-from-response(response, creds.base-url))
+            }
+          }
+        }
+      }
+    }
+  }
+}
+
+collect-links-loop
+meta {no-doc: true}
+fn (fetch: Fn, url: Str, max: Int, page-num: Int, acc: Vec): Vec {
+  page fetch(url)
+  cond {
+    is-err(page) => { page }
+    => {
+      p untype(page)
+      items or(get(p, "items"), [])
+      next get(p, "next-link")
+      combined concat(acc, items)
+      cond {
+        gte(length(combined), max) => { slice(combined, 0, max) }
+        is-empty(items) => { combined }
+        is-null(next) => { combined }
+        eq(next, url) => { combined }
+        gte(page-num, MAX_PAGES) => { combined }
+        => { collect-links-loop(fetch, next, max, add(page-num, 1), combined) }
+      }
+    }
+  }
+}
+
+collect-links
+meta {
+    doc: """
+    Follow RFC 5988 `rel="next"` links, concatenating each page's `items`, until
+    `max` items have been collected, `next-link` is null, a page returns an
+    empty `items` vector (preventing infinite loops on Okta System Log live-tail
+    polling), a link repeats the current URL, or `MAX_PAGES` is reached.
+
+    `fetch` takes a URL `Str` and returns a `Page` (or a Map with `items` and
+    `next-link`). The first `Err` stops immediately and is returned. Exposed for
+    testing.
+
+    **Example**
+
+    ```hot
+    ::okta::api/collect-links((u) {
+      if(contains(u, "after=2"),
+        {items: [{id: "3"}], next-link: null},
+        {items: [{id: "1"}, {id: "2"}], next-link: "https://acme.okta.com/api/v1/users?after=2"})
+    }, "https://acme.okta.com/api/v1/users", 10)
+    // [{id: "1"}, {id: "2"}, {id: "3"}]
+    ```
+    """
+}
+fn (fetch: Fn, initial-url: Str, max: Int): Vec {
+  cond {
+    lte(max, 0) => { [] }
+    => { collect-links-loop(fetch, initial-url, max, 1, []) }
+  }
+}
+
+collect
+meta {
+    doc: """
+    Collect up to `max` items from an Okta list endpoint by following RFC 5988
+    `Link: rel="next"` headers. Validates credentials first and ensures every
+    followed pagination link stays on the configured Okta origin.
+
+    **Example**
+
+    ```hot
+    users ::okta::api/collect("/users", {limit: 200}, 500, {})
+    length(users)
+    ```
+    """
+}
+fn
+(path: Str, params: Map, max: Int): Vec {
+  collect(path, params, max, {})
+},
+(path: Str, params: Map, max: Int, options: Map): Vec {
+  creds resolve(options)
+  cond {
+    is-err(creds) => { creds }
+    lte(max, 0) => { [] }
+    => {
+      initial-url build-url(creds.base-url, path, params)
+      cond {
+        is-err(initial-url) => { initial-url }
+        => {
+          auth auth-header-value(creds)
+          cond {
+            is-err(auth) => { auth }
+            => {
+              collect-links((u) {
+                checked build-url(creds.base-url, u, {})
+                cond {
+                  is-err(checked) => { checked }
+                  => {
+                    res ::hot::http/request(build-request("GET", checked, null, auth))
+                    if(is-err(res), res, page-from-response(res, creds.base-url))
+                  }
+                }
+              }, initial-url, max)
+            }
+          }
+        }
+      }
+    }
+  }
+}

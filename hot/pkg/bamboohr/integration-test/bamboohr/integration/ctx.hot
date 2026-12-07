@@ -1,0 +1,30 @@
+::bamboohr::integration::ctx ns
+
+::env ::hot::env
+
+// Credentials for the BambooHR read-only integration suite. Unset environment
+// variables are skipped so absent credentials behave as if never configured.
+::hot::ctx/set(filter-vals({
+    "bamboohr.api.key": ::env/get("BAMBOOHR_API_KEY", ""),
+    "bamboohr.subdomain": ::env/get("BAMBOOHR_SUBDOMAIN", ""),
+    "bamboohr.base.url": ::env/get("BAMBOOHR_BASE_URL", "")
+}, (v) { not(is-empty(v)) }))
+
+configured
+meta {doc: """True when both BAMBOOHR_API_KEY and BAMBOOHR_SUBDOMAIN are set."""}
+fn (): Bool {
+    and(
+        is-some(::hot::ctx/get("bamboohr.api.key")),
+        or(
+            is-some(::hot::ctx/get("bamboohr.subdomain")),
+            is-some(::hot::ctx/get("bamboohr.base.url"))
+        )
+    )
+}
+
+skip
+meta {doc: """Record a skip and pass."""}
+fn (why: Str): Bool {
+    println(`bamboohr integration: ${why} - skipping`)
+    assert(true, `skipped: ${why}`)
+}

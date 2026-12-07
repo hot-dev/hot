@@ -61,6 +61,7 @@ hot.project.hot-pkg-all.src.paths ["./hot/pkg/hot-std/src"]
 hot.project.hot-pkg-all.test.paths [
     "./hot/pkg/airtable/test",
     "./hot/pkg/anthropic/test",
+    "./hot/pkg/atlassian-core/test",
     "./hot/pkg/attio/test",
     "./hot/pkg/aws-bedrock/test",
     "./hot/pkg/aws-core/test",
@@ -72,6 +73,7 @@ hot.project.hot-pkg-all.test.paths [
     "./hot/pkg/aws-ses/test",
     "./hot/pkg/aws-sns/test",
     "./hot/pkg/aws-sqs/test",
+    "./hot/pkg/bamboohr/test",
     "./hot/pkg/box/test",
     "./hot/pkg/brave-search/test",
     "./hot/pkg/cal-com/test",
@@ -129,6 +131,8 @@ hot.project.hot-pkg-all.test.paths [
     "./hot/pkg/nppes/test",
     "./hot/pkg/oauth2/test",
     "./hot/pkg/ofac/test",
+    "./hot/pkg/oig-leie/test",
+    "./hot/pkg/okta/test",
     "./hot/pkg/openai-compatible/test",
     "./hot/pkg/openai/test",
     "./hot/pkg/openfigi/test",
@@ -148,6 +152,7 @@ hot.project.hot-pkg-all.test.paths [
     "./hot/pkg/regulations-gov/test",
     "./hot/pkg/resend/test",
     "./hot/pkg/salesforce/test",
+    "./hot/pkg/sam-gov/test",
     "./hot/pkg/sec-edgar/test",
     "./hot/pkg/sec-iapd/test",
     "./hot/pkg/sentry/test",
@@ -187,6 +192,7 @@ hot.project.hot-pkg-all.skills.codegen.enabled false
 hot.project.hot-pkg-all.deps {
     "hot.dev/airtable": { "local": "./hot/pkg/airtable" },
     "hot.dev/anthropic": { "local": "./hot/pkg/anthropic" },
+    "hot.dev/atlassian-core": { "local": "./hot/pkg/atlassian-core" },
     "hot.dev/attio": { "local": "./hot/pkg/attio" },
     "hot.dev/aws-bedrock": { "local": "./hot/pkg/aws-bedrock" },
     "hot.dev/aws-core": { "local": "./hot/pkg/aws-core" },
@@ -198,6 +204,7 @@ hot.project.hot-pkg-all.deps {
     "hot.dev/aws-ses": { "local": "./hot/pkg/aws-ses" },
     "hot.dev/aws-sns": { "local": "./hot/pkg/aws-sns" },
     "hot.dev/aws-sqs": { "local": "./hot/pkg/aws-sqs" },
+    "hot.dev/bamboohr": { "local": "./hot/pkg/bamboohr" },
     "hot.dev/box": { "local": "./hot/pkg/box" },
     "hot.dev/brave-search": { "local": "./hot/pkg/brave-search" },
     "hot.dev/cal-com": { "local": "./hot/pkg/cal-com" },
@@ -254,6 +261,8 @@ hot.project.hot-pkg-all.deps {
     "hot.dev/nppes": { "local": "./hot/pkg/nppes" },
     "hot.dev/oauth2": { "local": "./hot/pkg/oauth2" },
     "hot.dev/ofac": { "local": "./hot/pkg/ofac" },
+    "hot.dev/oig-leie": { "local": "./hot/pkg/oig-leie" },
+    "hot.dev/okta": { "local": "./hot/pkg/okta" },
     "hot.dev/openai": { "local": "./hot/pkg/openai" },
     "hot.dev/openai-compatible": { "local": "./hot/pkg/openai-compatible" },
     "hot.dev/openfigi": { "local": "./hot/pkg/openfigi" },
@@ -273,6 +282,7 @@ hot.project.hot-pkg-all.deps {
     "hot.dev/regulations-gov": { "local": "./hot/pkg/regulations-gov" },
     "hot.dev/resend": { "local": "./hot/pkg/resend" },
     "hot.dev/salesforce": { "local": "./hot/pkg/salesforce" },
+    "hot.dev/sam-gov": { "local": "./hot/pkg/sam-gov" },
     "hot.dev/sec-edgar": { "local": "./hot/pkg/sec-edgar" },
     "hot.dev/sec-iapd": { "local": "./hot/pkg/sec-iapd" },
     "hot.dev/sentry": { "local": "./hot/pkg/sentry" },
@@ -1852,3 +1862,73 @@ hot.project.pkg-integration-tesseract.src.paths ["./hot/pkg/tesseract/src"]
 hot.project.pkg-integration-tesseract.test.paths ["./hot/pkg/tesseract/integration-test"]
 hot.project.pkg-integration-tesseract.test.capture true
 hot.project.pkg-integration-tesseract.deps {}
+
+// Atlassian Core unit tests (hermetic)
+hot.project.pkg-test-atlassian-core.src.paths ["./hot/pkg/atlassian-core/src"]
+hot.project.pkg-test-atlassian-core.test.paths ["./hot/pkg/atlassian-core/test"]
+hot.project.pkg-test-atlassian-core.test.capture true
+hot.project.pkg-test-atlassian-core.deps {
+    "hot.dev/oauth2": { "local": "./hot/pkg/oauth2" }
+}
+
+// Atlassian Core integration tests (live; read-only)
+hot.project.pkg-integration-atlassian-core.src.paths ["./hot/pkg/atlassian-core/src"]
+hot.project.pkg-integration-atlassian-core.test.paths ["./hot/pkg/atlassian-core/integration-test"]
+hot.project.pkg-integration-atlassian-core.test.capture true
+hot.project.pkg-integration-atlassian-core.deps {
+    "hot.dev/oauth2": { "local": "./hot/pkg/oauth2" }
+}
+
+// Okta unit tests (hermetic)
+hot.project.pkg-test-okta.src.paths ["./hot/pkg/okta/src"]
+hot.project.pkg-test-okta.test.paths ["./hot/pkg/okta/test"]
+hot.project.pkg-test-okta.test.capture true
+hot.project.pkg-test-okta.deps {
+    "hot.dev/jwt": { "local": "./hot/pkg/jwt" },
+    "hot.dev/oauth2": { "local": "./hot/pkg/oauth2" }
+}
+
+// Okta integration tests (live; read-only)
+hot.project.pkg-integration-okta.src.paths ["./hot/pkg/okta/src"]
+hot.project.pkg-integration-okta.test.paths ["./hot/pkg/okta/integration-test"]
+hot.project.pkg-integration-okta.test.capture true
+hot.project.pkg-integration-okta.deps {
+    "hot.dev/jwt": { "local": "./hot/pkg/jwt" },
+    "hot.dev/oauth2": { "local": "./hot/pkg/oauth2" }
+}
+
+// BambooHR unit tests (hermetic)
+hot.project.pkg-test-bamboohr.src.paths ["./hot/pkg/bamboohr/src"]
+hot.project.pkg-test-bamboohr.test.paths ["./hot/pkg/bamboohr/test"]
+hot.project.pkg-test-bamboohr.test.capture true
+hot.project.pkg-test-bamboohr.deps {}
+
+// BambooHR integration tests (live; read-only)
+hot.project.pkg-integration-bamboohr.src.paths ["./hot/pkg/bamboohr/src"]
+hot.project.pkg-integration-bamboohr.test.paths ["./hot/pkg/bamboohr/integration-test"]
+hot.project.pkg-integration-bamboohr.test.capture true
+hot.project.pkg-integration-bamboohr.deps {}
+
+// HHS OIG LEIE unit tests (hermetic)
+hot.project.pkg-test-oig-leie.src.paths ["./hot/pkg/oig-leie/src"]
+hot.project.pkg-test-oig-leie.test.paths ["./hot/pkg/oig-leie/test"]
+hot.project.pkg-test-oig-leie.test.capture true
+hot.project.pkg-test-oig-leie.deps {}
+
+// HHS OIG LEIE integration tests (live; read-only)
+hot.project.pkg-integration-oig-leie.src.paths ["./hot/pkg/oig-leie/src"]
+hot.project.pkg-integration-oig-leie.test.paths ["./hot/pkg/oig-leie/integration-test"]
+hot.project.pkg-integration-oig-leie.test.capture true
+hot.project.pkg-integration-oig-leie.deps {}
+
+// SAM.gov unit tests (hermetic)
+hot.project.pkg-test-sam-gov.src.paths ["./hot/pkg/sam-gov/src"]
+hot.project.pkg-test-sam-gov.test.paths ["./hot/pkg/sam-gov/test"]
+hot.project.pkg-test-sam-gov.test.capture true
+hot.project.pkg-test-sam-gov.deps {}
+
+// SAM.gov integration tests (live; read-only)
+hot.project.pkg-integration-sam-gov.src.paths ["./hot/pkg/sam-gov/src"]
+hot.project.pkg-integration-sam-gov.test.paths ["./hot/pkg/sam-gov/integration-test"]
+hot.project.pkg-integration-sam-gov.test.capture true
+hot.project.pkg-integration-sam-gov.deps {}

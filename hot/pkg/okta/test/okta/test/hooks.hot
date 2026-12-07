@@ -1,0 +1,204 @@
+::okta::test::hooks ns
+meta ["test"]
+
+::hooks ::okta::hooks
+::okta ::okta
+
+HttpRequest ::hot::http/HttpRequest
+
+HOOK_SECRET "okta_hook_secret_v1_9f8e7d"
+
+EVENT_BODY """{
+  "eventId": "evh-batch-001",
+  "eventTime": "2026-06-12T12:34:56.000Z",
+  "eventType": "com.okta.event.hook",
+  "eventTypeVersion": "1.0",
+  "contentType": "application/json",
+  "cloudEventVersion": "0.1",
+  "source": "https://acme.okta.com/api/v1/eventHooks/who123",
+  "data": {
+    "events": [
+      {
+        "uuid": "log-evt-001",
+        "published": "2026-06-12T12:34:55.000Z",
+        "eventType": "user.lifecycle.create",
+        "severity": "INFO",
+        "displayMessage": "Create Okta user",
+        "actor": {
+          "id": "00uadmin",
+          "type": "User",
+          "alternateId": "admin@acme.com",
+          "displayName": "Admin User"
+        },
+        "target": [
+          {
+            "id": "00u100",
+            "type": "User",
+            "alternateId": "ada@acme.com",
+            "displayName": "Ada Lovelace"
+          }
+        ],
+        "outcome": {
+          "result": "SUCCESS",
+          "reason": null
+        }
+      },
+      {
+        "uuid": "log-evt-002",
+        "published": "2026-06-12T12:34:56.000Z",
+        "eventType": "user.lifecycle.deactivate",
+        "severity": "WARN",
+        "displayMessage": "Deactivate Okta user",
+        "actor": {
+          "id": "00uadmin",
+          "type": "User",
+          "alternateId": "admin@acme.com",
+          "displayName": "Admin User"
+        },
+        "target": [
+          {
+            "id": "00u200",
+            "type": "User",
+            "alternateId": "former@acme.com",
+            "displayName": "Former Staff"
+          }
+        ],
+        "outcome": {
+          "result": "SUCCESS"
+        }
+      }
+    ]
+  }
+}"""
+
+// ============================================================================
+// Phase 1: One-time X-Okta-Verification-Challenge handshake
+// ============================================================================
+
+test-verification-response-succeeds
+meta ["test"] fn () {
+  req {method: "GET", headers: {"X-Okta-Verification-Challenge": "ch_okta_98765"}}
+  res ::hooks/verification-response(req)
+  assert-eq(200, res.status)
+  assert-eq({verification: "ch_okta_98765"}, res.body)
+  assert-eq("application/json", get(res.headers, "Content-Type"))
+
+  // Lowercase header and HttpRequest struct also work
+  lower-res ::okta/verification-response(HttpRequest({
+    method: "GET",
+    url: "https://myapp.hot.dev/okta/events",
+    headers: {"x-okta-verification-challenge": "  ch_lower  "}
+  }))
+  assert-eq(200, lower-res.status)
+  assert-eq({verification: "ch_lower"}, lower-res.body)
+}
+
+test-verification-response-rejects-missing-or-blank
+meta ["test"] fn () {
+  missing ::hooks/verification-response({method: "GET", headers: {}})
+  assert-eq(400, missing.status)
+  assert(is-null(::hooks/verification-challenge({headers: {}})))
+
+  blank ::hooks/verification-response({method: "GET", headers: {"x-okta-verification-challenge": "   "}})
+  assert-eq(400, blank.status)
+}
+
+// ============================================================================
+// Phase 2: Authorization header verification
+// ============================================================================
+
+test-verify-authorization
+meta ["test"] fn () {
+  req {headers: {Authorization: HOOK_SECRET}, body-raw: EVENT_BODY}
+  assert(::hooks/verify-authorization(req, HOOK_SECRET), "matching Authorization verifies")
+  assert(::okta/verify-authorization({headers: {authorization: HOOK_SECRET}}, HOOK_SECRET), "case-insensitive header key verifies")
+  assert(not(::hooks/verify-authorization(req, "wrong-secret")), "wrong secret fails")
+  assert(not(::hooks/verify-authorization(req, `${HOOK_SECRET}x`)), "tampered secret fails")
+  assert(not(::hooks/verify-authorization({headers: {}}, HOOK_SECRET)), "missing header fails")
+  assert(not(::hooks/verify-authorization({headers: {Authorization: ""}}, HOOK_SECRET)), "empty header fails")
+}
+
+test-verify-authorization-fails-closed-on-empty-secret
+meta ["test"] fn () {
+  req {headers: {Authorization: HOOK_SECRET}}
+  assert(not(::hooks/verify-authorization(req, "")), "empty expected secret fails closed")
+  assert(not(::hooks/verify-authorization(req, "   ")), "whitespace expected secret fails closed")
+  assert(not(::hooks/verify-authorization({headers: {Authorization: ""}}, "")), "both empty still fails closed")
+}
+
+test-verify-authorization-custom-header
+meta ["test"] fn () {
+  req {headers: {"X-Okta-Hook-Auth": HOOK_SECRET}}
+  assert(::hooks/verify-authorization(req, HOOK_SECRET, "x-okta-hook-auth"))
+  assert(not(::hooks/verify-authorization(req, HOOK_SECRET)), "wrong header name fails")
+  assert(not(::hooks/verify-authorization(req, HOOK_SECRET, "")), "blank header name fails closed")
+}
+
+// ============================================================================
+// Event normalization & deduplication
+// ============================================================================
+
+test-parse-events-from-raw-body-and-bytes
+meta ["test"] fn () {
+  events ::hooks/parse-events({headers: {Authorization: HOOK_SECRET}, body-raw: EVENT_BODY})
+  assert-eq(2, length(events))
+
+  first-ev events[0]
+  assert-eq("log-evt-001", first-ev.uuid)
+  assert-eq("log-evt-001", first-ev.dedupe-key)
+  assert-eq("log-evt-001", ::hooks/dedupe-key(first-ev))
+  assert-eq("user.lifecycle.create", first-ev.event-type)
+  assert-eq("evh-batch-001", first-ev.delivery-id)
+  assert-eq("2026-06-12T12:34:56.000Z", first-ev.delivery-time)
+  assert-eq("admin@acme.com", first-ev.actor.alternate-id)
+  assert-eq("ada@acme.com", first-ev.targets[0].alternate-id)
+  assert-eq("SUCCESS", first-ev.outcome.result)
+
+  second-ev events[1]
+  assert-eq("log-evt-002", second-ev.dedupe-key)
+  assert-eq("user.lifecycle.deactivate", second-ev.event-type)
+
+  // body-bytes is preferred over lossy body-raw via ::hot::http/raw-body
+  from-bytes ::okta/parse-events({body-raw: "not-json", body-bytes: Bytes(EVENT_BODY)})
+  assert-eq(2, length(from-bytes))
+  assert-eq("log-evt-001", from-bytes[0].dedupe-key)
+}
+
+test-dedupe-key-fallback-when-uuid-missing
+meta ["test"] fn () {
+  payload {
+    eventId: "evh-999",
+    eventTime: "2026-06-12T00:00:00Z",
+    data: {
+      events: [
+        {eventType: "user.session.start"},
+        {eventType: "user.session.end"}
+      ]
+    }
+  }
+
+  events ::hooks/parse-events(payload)
+  assert-eq("evh-999:0", events[0].dedupe-key)
+  assert-eq("evh-999:1", events[1].dedupe-key)
+  assert-eq("evh-999:0", ::hooks/dedupe-key(events[0]))
+}
+
+test-construct-events-and-error-cases
+meta ["test"] fn () {
+  req {headers: {Authorization: HOOK_SECRET}, body-raw: EVENT_BODY}
+  ok-events ::hooks/construct-events(req, HOOK_SECRET)
+  assert-eq(2, length(ok-events))
+
+  unauth ::hooks/construct-events(req, "wrong-secret")
+  assert(is-err(unauth), "bad auth returns Err")
+
+  bad-json ::hooks/construct-events({headers: {Authorization: HOOK_SECRET}, body-raw: "{not valid json"}, HOOK_SECRET)
+  assert(is-err(bad-json), "malformed JSON returns Err")
+
+  missing-data ::hooks/parse-events({body-raw: "{\"eventId\":\"evh_1\",\"data\":{}}"})
+  assert(is-err(missing-data), "missing data.events returns Err")
+
+  // Empty data.events array is valid and yields []
+  assert-eq([], ::hooks/parse-events({eventId: "evh_empty", data: {events: []}}))
+  assert(is-null(::hooks/dedupe-key("not-a-map")), "non-map dedupe-key is null")
+}

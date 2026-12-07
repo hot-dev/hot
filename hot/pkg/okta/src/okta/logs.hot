@@ -1,0 +1,290 @@
+::okta::logs ns
+meta {
+    doc: """
+    Okta System Log API (`/api/v1/logs`): query bounded or polling audit streams
+    for staff hires, activations, role/group membership changes, suspensions,
+    departures, and access revocations.
+
+    **Polling vs bounded queries.**
+    - **Bounded** (`since` and `until` both set): filters by event `published`
+      timestamp and ends when `Link: rel="next"` disappears.
+    - **Polling** (`since` without `until`, `sortOrder: "ASCENDING"`): filters
+      by persistence time so late-arriving events aren't skipped. Okta continues
+      to send a `rel="next"` cursor even on an empty `[]` page at the live tail;
+      `list-all-events` stops automatically on an empty page so it never loops
+      forever, and `list-events` returns `Page.after` / `Page.next-link` so a
+      schedule can save the cursor and resume on the next tick.
+
+    Every API-calling function takes an optional trailing `opts` Map for
+    per-call credentials (see `::okta::api/resolve`).
+    """
+}
+
+::api ::okta::api
+
+Page ::okta::api/Page
+
+SORT_ORDERS
+meta {
+    doc: """Valid `sortOrder` values accepted by Okta's System Log API."""
+}
+["ASCENDING", "DESCENDING"]
+
+MIN_LIMIT
+meta {no-doc: true}
+1
+
+MAX_LIMIT
+meta {no-doc: true}
+1000
+
+LOG_QUERY_KEYS
+meta {no-doc: true}
+["since", "until", "filter", "q", "sortOrder", "limit", "after"]
+
+non-blank
+meta {no-doc: true}
+fn (value: Any): Str? {
+  cond {
+    is-str(value) => {
+      trimmed trim(value)
+      if(is-empty(trimmed), null, trimmed)
+    }
+    => { null }
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Pure query builders & event normalizer (exposed for testing)
+// ---------------------------------------------------------------------------
+
+list-events-query
+meta {
+    doc: """
+    Validate and build `GET /api/v1/logs` query parameters (`since`, `until`,
+    `filter`, `q`, `sortOrder`, `limit`, `after`). Normalizes `sortOrder` to
+    uppercase (`"ASCENDING"` or `"DESCENDING"`), validates `limit` is between
+    1 and 1000, and drops nulls and blank `after` cursors. Returns an `Err` on
+    invalid `sortOrder` or out-of-range `limit`. Exposed for testing.
+
+    **Example**
+
+    ```hot
+    ::okta::logs/list-events-query({
+      since: "2026-06-01T00:00:00Z",
+      filter: "eventType eq \"user.lifecycle.deactivate\"",
+      sortOrder: "ascending",
+      limit: 200
+    })
+    // {since: "2026-06-01T00:00:00Z", filter: "eventType eq \"user.lifecycle.deactivate\"", sortOrder: "ASCENDING", limit: 200}
+    ```
+    """
+}
+fn (params: Map): Map {
+  p untype(params)
+  picked filter-vals(filter-keys(p, (k) { in(Str(k), LOG_QUERY_KEYS) }), is-some)
+  cleaned if(and(in("after", keys(picked)), is-null(non-blank(get(picked, "after")))), delete(picked, "after"), picked)
+
+  raw-order get(cleaned, "sortOrder")
+  order-str non-blank(raw-order)
+  normalized-order if(is-some(order-str), uppercase(order-str), null)
+
+  raw-limit get(cleaned, "limit")
+  parsed-limit if(is-some(raw-limit), ::api/parse-int(raw-limit), null)
+
+  cond {
+    and(is-some(raw-order), or(is-null(normalized-order), not(in(normalized-order, SORT_ORDERS)))) => {
+      err(`okta: sortOrder must be ASCENDING or DESCENDING (got '${raw-order}')`)
+    }
+
+    and(is-some(raw-limit), or(is-null(parsed-limit), lt(parsed-limit, MIN_LIMIT), gt(parsed-limit, MAX_LIMIT))) => {
+      err(`okta: logs limit must be an integer between 1 and 1000 (got '${raw-limit}')`)
+    }
+    => {
+      with-order if(is-some(normalized-order), assoc(cleaned, "sortOrder", normalized-order), cleaned)
+      if(is-some(parsed-limit), assoc(with-order, "limit", parsed-limit), with-order)
+    }
+  }
+}
+
+list-events-request
+meta {
+    doc: """
+    Pure request descriptor `{method, path, query, body}` for querying the Okta
+    System Log (`GET /api/v1/logs`). Exposed for testing.
+
+    **Example**
+
+    ```hot
+    req ::okta::logs/list-events-request({since: "2026-06-01T00:00:00Z", limit: 100})
+    req.path  // "/logs"
+    ```
+    """
+}
+fn (params: Map): Map {
+  query list-events-query(params)
+  cond {
+    is-err(query) => { query }
+    => {
+      {
+        method: "GET",
+        path: "/logs",
+        query: query,
+        body: null
+      }
+    }
+  }
+}
+
+normalize-actor
+meta {no-doc: true}
+fn (actor: Any): Map? {
+  cond {
+    not(is-map(actor)) => { null }
+    => {
+      {
+        id: get(actor, "id"),
+        type: get(actor, "type"),
+        alternate-id: get(actor, "alternateId"),
+        display-name: get(actor, "displayName")
+      }
+    }
+  }
+}
+
+normalize-event
+meta {
+    doc: """
+    Normalize a raw Okta System Log event object into a consistent record with
+    kebab-case fields (`uuid`, `dedupe-key`, `published`, `event-type`,
+    `severity`, `display-message`, `actor`, `targets`, `outcome`, `client`,
+    `transaction`, `raw`).
+
+    **Example**
+
+    ```hot
+    ev ::okta::logs/normalize-event({
+      uuid: "evt-1",
+      published: "2026-06-12T12:00:00.000Z",
+      eventType: "user.lifecycle.deactivate",
+      severity: "INFO",
+      displayMessage: "Deactivate Okta user",
+      actor: {id: "00uadmin", type: "User", alternateId: "admin@acme.com", displayName: "Admin"},
+      target: [{id: "00u1", type: "User", alternateId: "ada@acme.com", displayName: "Ada"}],
+      outcome: {result: "SUCCESS"}
+    })
+    ev.event-type  // "user.lifecycle.deactivate"
+    ev.dedupe-key  // "evt-1"
+    ```
+    """
+}
+fn (raw: Any): Map {
+  e if(is-map(raw), raw, {})
+  uuid non-blank(get(e, "uuid"))
+  raw-targets get(e, "target")
+  targets if(is-vec(raw-targets), map(filter(raw-targets, is-map), normalize-actor), [])
+  raw-outcome get(e, "outcome")
+  outcome cond {
+    is-map(raw-outcome) => { {result: get(raw-outcome, "result"), reason: get(raw-outcome, "reason")} }
+    => { null }
+  }
+
+  {
+    uuid: uuid,
+    dedupe-key: uuid,
+    published: get(e, "published"),
+    event-type: get(e, "eventType"),
+    severity: get(e, "severity"),
+    display-message: get(e, "displayMessage"),
+    actor: normalize-actor(get(e, "actor")),
+    targets: targets,
+    outcome: outcome,
+    client: get(e, "client"),
+    transaction: get(e, "transaction"),
+    raw: e
+  }
+}
+
+// ---------------------------------------------------------------------------
+// System Log queries
+// ---------------------------------------------------------------------------
+
+list-events
+meta {
+    doc: """
+    GET /api/v1/logs - Query one page of Okta System Log events.
+
+    `params` supports:
+    - `since`: ISO-8601 lower bound (defaults to 7 days before `until`)
+    - `until`: ISO-8601 upper bound (omit for polling mode)
+    - `filter`: SCIM-style filter (e.g. `eventType sw "user.lifecycle"` or
+      `eventType eq "group.user_membership.add"`)
+    - `q`: keyword search (up to 10 keywords, 40 chars each)
+    - `sortOrder`: `"ASCENDING"` (default, required for polling) or `"DESCENDING"`
+    - `limit`: 1..1000 (default 100)
+    - `after`: cursor from a previous `Page.after`
+
+    Returns a `Page` (`{items, next-link, after}`).
+
+    **Example**
+
+    ```hot
+    page ::okta::logs/list-events({
+      since: "2026-06-01T00:00:00Z",
+      filter: "eventType eq \"group.user_membership.add\" or eventType eq \"user.lifecycle.deactivate\"",
+      limit: 100
+    })
+    map(page.items, %.eventType)
+    ```
+    """
+}
+fn
+(): Page {
+  list-events({}, {})
+},
+(params: Map): Page {
+  list-events(params, {})
+},
+(params: Map, opts: Map): Page {
+  req list-events-request(params)
+  if(is-err(req), req, ::api/list-page(req.path, req.query, opts))
+}
+
+list-all-events
+meta {
+    doc: """
+    Follow RFC 5988 `Link: rel="next"` headers on `GET /api/v1/logs` and return
+    up to `max` System Log events (default `::okta::api/DEFAULT_MAX_ITEMS`).
+    Stops immediately when Okta returns an empty page so polling queries
+    without `until` never loop infinitely.
+
+    **Example**
+
+    ```hot
+    events ::okta::logs/list-all-events({
+      since: "2026-06-01T00:00:00Z",
+      until: "2026-06-02T00:00:00Z",
+      filter: "eventType sw \"user.lifecycle\"",
+      limit: 500
+    }, 2000)
+    length(events)
+    ```
+    """
+}
+fn
+(): Vec {
+  list-all-events({}, ::api/DEFAULT_MAX_ITEMS, {})
+},
+(params: Map): Vec {
+  list-all-events(params, ::api/DEFAULT_MAX_ITEMS, {})
+},
+(params: Map, max: Int): Vec {
+  list-all-events(params, max, {})
+},
+(params: Map, opts: Map): Vec {
+  list-all-events(params, ::api/DEFAULT_MAX_ITEMS, opts)
+},
+(params: Map, max: Int, opts: Map): Vec {
+  req list-events-request(params)
+  if(is-err(req), req, ::api/collect(req.path, req.query, max, opts))
+}

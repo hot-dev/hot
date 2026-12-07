@@ -1,0 +1,32 @@
+::sam-gov::integration ns
+meta ["test"]
+
+// =============================================================================
+// Integration smoke tests (live, read-only)
+// =============================================================================
+// Requires SAM_GOV_API_KEY (free public key from sam.gov Account Details).
+// The test only reads; without the key it records a skip and passes.
+
+::ctx ::sam-gov::integration::ctx
+::sam ::sam-gov
+
+test-exclusions-and-entities-smoke
+meta ["test"]
+fn () {
+    cond {
+        not(::ctx/configured()) => { ::ctx/skip("SAM_GOV_API_KEY is not set") }
+        => {
+            exclusions ::sam/search-exclusions({classification: "Firm", size: 2})
+            assert(gte(exclusions.total-records, 0), "exclusions returns total-records")
+            assert(lte(length(exclusions.results), 2), "exclusions honors size")
+
+            entities ::sam/search-entities({registrationStatus: "A", size: 2})
+            assert(gt(length(entities.entities), 0), "active entities returns at least one record")
+            sample first(entities.entities)
+            assert(is-some(sample.uei), "entity has a UEI")
+
+            fetched ::sam/get-entity-by-uei(sample.uei)
+            assert-eq(sample.uei, fetched.uei, "get-entity-by-uei finds the same entity")
+        }
+    }
+}

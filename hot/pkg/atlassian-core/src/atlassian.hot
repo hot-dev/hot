@@ -1,0 +1,114 @@
+::atlassian ns
+meta {
+    doc: """
+    Atlassian Cloud REST API foundation shared by `hot.dev/jira` and
+    `hot.dev/confluence`: credential resolution (Basic auth and OAuth 2.0
+    3LO), a per-run token cache with refresh-token rotation, OAuth consent
+    and accessible-resources helpers, authenticated HTTP helpers, Jira and
+    Confluence error parsing with retry classification (`is-retryable`;
+    backoff belongs to Hot's run retry policies), offset and cursor
+    pagination, and Atlassian Document Format (ADF) text extraction and
+    builders.
+
+    **Credentials** come from context by default, checked in order:
+
+    1. `atlassian.access.token` + `atlassian.cloud.id` - a ready OAuth 2.0
+       (3LO) access token you manage
+    2. `atlassian.oauth.refresh-token` + `atlassian.client.id` +
+       `atlassian.client.secret` + `atlassian.cloud.id` - a user's OAuth 2.0
+       (3LO) refresh token (Atlassian rotates refresh tokens on every use)
+    3. `atlassian.email` + `atlassian.api.token` + `atlassian.site` - Basic
+       auth against `https://{site}` (e.g. `acme.atlassian.net`)
+
+    Every API-calling function also accepts an optional trailing `opts` Map
+    whose credential keys (`token`, `refresh-token`, `client-id`,
+    `client-secret`, `cloud-id`, `email`, `api-token`, `site`, `base-url`)
+    override context for that one call, so multi-tenant apps can serve many
+    Atlassian sites from a single deployment. Credential keys present in
+    `opts` with a blank or null value return an `Err` naming the key rather
+    than falling back to context, and per-call `base-url` or `site` requires
+    per-call credentials so context secrets are never sent to a custom host.
+    All secrets are masked in call records with `::hot::ctx/mark-secret`.
+
+    **Namespaces**
+
+    - `::atlassian::auth` - credential resolution, per-run token cache, product base URLs, auth headers
+    - `::atlassian::oauth` - `authorize-url`, `exchange-code`, `refresh-token`, `accessible-resources`
+    - `::atlassian::api` - `HttpError`, `is-retryable`, `retry-after`, `compact`, `query-string`, `seg`, `build-request`, `send`, `request`, `get-json`, `post-json`, `put-json`, `delete-json`, `get-bytes`, `collect-start-at`, `collect-cursor`
+    - `::atlassian::adf` - `to-text`, `doc`, `paragraph`, `heading`, `bullet-list`, `ordered-list`, `code-block`
+    """
+}
+
+AUTH_URL
+meta {
+    doc: """
+    Atlassian Cloud OAuth 2.0 (3LO) authorization endpoint.
+
+    **Example**
+
+    ```hot
+    ::atlassian/AUTH_URL  // "https://auth.atlassian.com/authorize"
+    ```
+    """
+}
+"https://auth.atlassian.com/authorize"
+
+TOKEN_URL
+meta {
+    doc: """
+    Atlassian Cloud OAuth 2.0 (3LO) token endpoint for authorization-code and
+    refresh-token exchanges.
+
+    **Example**
+
+    ```hot
+    ::atlassian/TOKEN_URL  // "https://auth.atlassian.com/oauth/token"
+    ```
+    """
+}
+"https://auth.atlassian.com/oauth/token"
+
+ACCESSIBLE_RESOURCES_URL
+meta {
+    doc: """
+    Atlassian Cloud endpoint listing the sites (`cloudId`, `url`, `name`,
+    `scopes`) accessible to an OAuth 2.0 bearer token.
+
+    **Example**
+
+    ```hot
+    ::atlassian/ACCESSIBLE_RESOURCES_URL  // "https://api.atlassian.com/oauth/token/accessible-resources"
+    ```
+    """
+}
+"https://api.atlassian.com/oauth/token/accessible-resources"
+
+API_BASE
+meta {
+    doc: """
+    Atlassian Cloud API gateway root used to construct OAuth product base URLs
+    (`https://api.atlassian.com/ex/{product}/{cloudId}`).
+
+    **Example**
+
+    ```hot
+    ::atlassian/API_BASE  // "https://api.atlassian.com"
+    ```
+    """
+}
+"https://api.atlassian.com"
+
+AUDIENCE
+meta {
+    doc: """
+    Required `audience` query parameter for Atlassian Cloud OAuth 2.0 (3LO)
+    authorization URLs.
+
+    **Example**
+
+    ```hot
+    ::atlassian/AUDIENCE  // "api.atlassian.com"
+    ```
+    """
+}
+"api.atlassian.com"

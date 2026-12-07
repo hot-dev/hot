@@ -1,0 +1,690 @@
+::bamboohr::webhooks ns
+meta {
+    ctx: {"bamboohr.webhook.secret": {required: false}},
+    doc: """
+    BambooHR webhook verification, event normalization, deduplication keys,
+    and webhook CRUD management (`/webhooks`).
+
+    BambooHR signs every webhook delivery with HMAC-SHA256 using the webhook's
+    `privateKey` (returned once when created via `POST /webhooks`) over the raw
+    request body concatenated directly with the `X-BambooHR-Timestamp` header
+    value (`raw_body + timestamp`), sending the lowercase hex digest in
+    `X-BambooHR-Signature`.
+
+    `verify-request` checks the signature in constant time over
+    `::hot::http/raw-body(request)`, fails closed on an empty secret or missing
+    headers, and rejects timestamps outside the replay tolerance window
+    (default 300 seconds). Deduplicate retried deliveries with `dedupe-key`.
+    """
+}
+
+::api ::bamboohr::api
+::ctx ::hot::ctx
+::hmac ::hot::hmac
+::hash ::hot::hash
+::re ::hot::regex
+::time ::hot::time
+
+seg ::bamboohr::api/seg
+
+DEFAULT_TOLERANCE_SECONDS
+meta {
+    doc: """
+    Default replay window for `X-BambooHR-Timestamp` verification: 300 seconds
+    (5 minutes).
+
+    **Example**
+
+    ```hot
+    ::bamboohr::webhooks/DEFAULT_TOLERANCE_SECONDS  // 300
+    ```
+    """
+}
+300
+
+SUPPORTED_FORMATS
+meta {
+    doc: """
+    Payload formats accepted by BambooHR `POST /webhooks` and `PUT /webhooks/{id}`.
+
+    **Example**
+
+    ```hot
+    in("json", ::bamboohr::webhooks/SUPPORTED_FORMATS)  // true
+    ```
+    """
+}
+["json", "form"]
+
+non-blank
+meta {no-doc: true}
+fn (value: Any): Str? {
+  if(is-str(value), if(is-empty(trim(value)), null, trim(value)), null)
+}
+
+to-bytes
+meta {no-doc: true}
+fn (value: Any): Bytes {
+  if(is-bytes(value), value, Bytes(Str(or(value, ""))))
+}
+
+// ---------------------------------------------------------------------------
+// Timestamp parsing & signature verification
+// ---------------------------------------------------------------------------
+
+parse-timestamp
+meta {
+    doc: """
+    Parse an `X-BambooHR-Timestamp` header value to Unix epoch seconds (`Int`),
+    or `null` when malformed. Supports Unix epoch seconds strings (e.g.
+    `"1780326120"`) as well as ISO 8601 timestamps (`"2026-06-01T15:02:00Z"`,
+    `"2026-06-01T15:02:00+0000"`, `"2026-06-01T15:02:00-07:00"`, or UTC
+    `"2026-06-01 15:02:00"`).
+
+    **Example**
+
+    ```hot
+    ::bamboohr::webhooks/parse-timestamp("1780326120")  // 1780326120
+    ::bamboohr::webhooks/parse-timestamp("2026-06-01T15:02:00Z")  // 1780326120
+    ::bamboohr::webhooks/parse-timestamp("not-a-timestamp")  // null
+    ```
+    """
+}
+fn (value: Str): Int? {
+  ts trim(value)
+  cond {
+    ::re/is-match(ts, "^[0-9]{1,12}$") => { Int(ts) }
+
+    => {
+      m ::re/capture(ts, "^([0-9]{4}-[0-9]{2}-[0-9]{2})[T ]([0-9]{2}:[0-9]{2}:[0-9]{2})(?:\\.[0-9]+)?(Z|[+-][0-9]{2}:?[0-9]{2})?$")
+      cond {
+        not(is-map(m)) => { null }
+        => {
+          groups m.groups
+          iso `${groups[0]}T${groups[1]}`
+          parsed ::time/parse(iso)
+          match parsed {
+            Result.Err => { null }
+            _ => {
+              local Int(div(::time/epoch-millis(::time/Instant(parsed)), 1000))
+              zone if(gt(length(groups), 2), groups[2], "Z")
+              cond {
+                or(is-null(zone), eq(zone, ""), eq(zone, "Z")) => { local }
+                => {
+                  sign if(starts-with(zone, "-"), -1, 1)
+                  digits ::re/replace-all(slice(zone, 1), ":", "")
+                  hours ::api/parse-int(slice(digits, 0, 2))
+                  minutes ::api/parse-int(slice(digits, 2, 4))
+                  offset mul(sign, add(mul(or(hours, 0), 3600), mul(or(minutes, 0), 60)))
+                  sub(local, offset)
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+}
+
+signed-payload
+meta {
+    doc: """
+    The exact bytes BambooHR signs: the raw HTTP request body concatenated
+    directly with the `X-BambooHR-Timestamp` header string (`raw_body +
+    timestamp`, with no separator).
+
+    **Example**
+
+    ```hot
+    Str(::bamboohr::webhooks/signed-payload("{}", "1780326120"))  // "{}1780326120"
+    ```
+    """
+}
+fn (raw-body: Str | Bytes, timestamp: Str): Bytes {
+  concat(to-bytes(raw-body), Bytes(timestamp))
+}
+
+verify-signature
+meta {
+    doc: """
+    Verify an `X-BambooHR-Signature` hex digest against `raw-body` and
+    `timestamp` using constant-time HMAC-SHA256 verification. Fails closed on
+    an empty secret, signature, or timestamp, and marks `secret` with
+    `::hot::ctx/mark-secret`.
+
+    **Example**
+
+    ```hot
+    ::bamboohr::webhooks/verify-signature("bad", "1780326120", "{}", "bhr_whsec_test")  // false
+    ```
+    """
+}
+fn (signature: Str, timestamp: Str, raw-body: Str | Bytes, secret: Str): Bool {
+  sig lowercase(trim(signature))
+  ts trim(timestamp)
+  cond {
+    or(is-empty(secret), is-blank(secret)) => { false }
+    is-empty(sig) => { false }
+    is-empty(ts) => { false }
+    => {
+      key ::ctx/mark-secret(secret)
+      ::hmac/hmac-verify-hex(key, signed-payload(raw-body, ts), sig, "sha256")
+    }
+  }
+}
+
+verification-failure
+meta {
+    doc: """
+    Return the reason a BambooHR webhook request failed verification, or `null`
+    when valid. Possible failure reasons: `"no-secret"`, `"missing-timestamp"`,
+    `"missing-signature"`, `"bad-signature"`, `"bad-timestamp"`, `"stale"`.
+
+    The HMAC signature is checked before trusting the timestamp. Pass
+    `tolerance-seconds <= 0` only to skip the age check when replaying stored
+    test fixtures. The 4-arity overload accepts `now-epoch` for deterministic
+    testing.
+
+    **Example**
+
+    ```hot
+    ::bamboohr::webhooks/verification-failure({headers: {}, body-raw: "{}"}, "", 300, 1780326120)
+    // "no-secret"
+    ```
+    """
+}
+fn
+(request: Map, secret: Str?, tolerance-seconds: Int): Str? {
+  verification-failure(request, secret, tolerance-seconds, ::time/epoch-seconds())
+},
+(request: Map, secret: Str?, tolerance-seconds: Int, now-epoch: Int): Str? {
+  headers or(get(request, "headers"), {})
+  sig or(::api/header(headers, "x-bamboohr-signature"), "")
+  ts or(::api/header(headers, "x-bamboohr-timestamp"), "")
+  cond {
+    or(is-null(secret), is-blank(secret)) => { "no-secret" }
+    is-empty(ts) => { "missing-timestamp" }
+    is-empty(sig) => { "missing-signature" }
+    => {
+      raw ::hot::http/raw-body(request)
+      matched verify-signature(sig, ts, raw, secret)
+      cond {
+        not(matched) => { "bad-signature" }
+        lte(tolerance-seconds, 0) => { null }
+        => {
+          parsed parse-timestamp(ts)
+          cond {
+            is-null(parsed) => { "bad-timestamp" }
+            gt(abs(sub(now-epoch, parsed)), tolerance-seconds) => { "stale" }
+            => { null }
+          }
+        }
+      }
+    }
+  }
+}
+
+verify-request
+meta {
+    ctx: {"bamboohr.webhook.secret": {required: false}},
+    doc: """
+    Verify an inbound BambooHR webhook request using `X-BambooHR-Signature` and
+    `X-BambooHR-Timestamp` over `::hot::http/raw-body(request)` with a replay
+    window (default 300 seconds).
+
+    The 1-arity form reads `bamboohr.webhook.secret` from context and fails the
+    run if unset; explicit empty/blank secrets return `false` (fail closed).
+    The 4-arity form accepts `now-epoch` for deterministic replay-window tests.
+
+    **Example**
+
+    ```hot
+    bamboohr-webhook
+    meta {webhook: {service: "bamboohr", path: "/bamboohr/webhook"}, secret-headers: ["x-bamboohr-signature"]}
+    fn (request) {
+      if(not(::bamboohr::webhooks/verify-request(request)),
+        ::hot::http/HttpResponse({status: 401, body: "invalid signature"}),
+        ::hot::http/HttpResponse({status: 200, body: {received: true}}))
+    }
+    ```
+    """
+}
+fn
+(request: Map): Bool {
+  secret or(::ctx/get("bamboohr.webhook.secret"), "")
+  if(is-blank(secret),
+    fail("bamboohr.webhook.secret is not set. Add the webhook privateKey in Context Variables to verify BambooHR webhook requests.")
+  )
+  verify-request(request, secret, DEFAULT_TOLERANCE_SECONDS)
+},
+(request: Map, secret: Str?): Bool {
+  verify-request(request, secret, DEFAULT_TOLERANCE_SECONDS)
+},
+(request: Map, secret: Str?, tolerance-seconds: Int): Bool {
+  is-null(verification-failure(request, secret, tolerance-seconds, ::time/epoch-seconds()))
+},
+(request: Map, secret: Str?, tolerance-seconds: Int, now-epoch: Int): Bool {
+  is-null(verification-failure(request, secret, tolerance-seconds, now-epoch))
+}
+
+// ---------------------------------------------------------------------------
+// Event normalization & deduplication
+// ---------------------------------------------------------------------------
+
+normalize-employee-event
+meta {no-doc: true}
+fn (entry: Map): Map {
+  raw-id get(entry, "id")
+  raw-changed get(entry, "changedFields")
+  changed if(is-vec(raw-changed), map(filter(raw-changed, is-some), (f) { Str(f) }), [])
+  raw-fields get(entry, "fields")
+  {
+    id: if(is-null(raw-id), null, Str(raw-id)),
+    action: non-blank(get(entry, "action")),
+    timestamp: non-blank(get(entry, "timestamp")),
+    changed-fields: changed,
+    fields: if(is-map(raw-fields), raw-fields, {})
+  }
+}
+
+parse-event
+meta {
+    doc: """
+    Normalize a decoded BambooHR webhook JSON payload into `{type,
+    company-domain, timestamp, employees, employee-ids, changed-fields}`.
+    Each entry in `employees` has `{id, action, timestamp, changed-fields,
+    fields}`. Pure and safe on malformed inputs.
+
+    **Example**
+
+    ```hot
+    event ::bamboohr::webhooks/parse-event({
+      employees: [{id: "123", action: "Updated", timestamp: "2026-06-01T15:02:00+0000", changedFields: ["Job Title"], fields: {"Job Title": "Staff Engineer"}}]
+    })
+    event.employee-ids  // ["123"]
+    event.changed-fields  // ["Job Title"]
+    ```
+    """
+}
+fn (body: Any): Map {
+  b if(is-map(body), body, {})
+  raw-emps get(b, "employees")
+  employees if(is-vec(raw-emps), map(filter(raw-emps, is-map), normalize-employee-event), [])
+  emp-ids filter(map(employees, (e) { e.id }), is-some)
+  all-changed sort(distinct(flatten(map(employees, (e) { e.changed-fields }))))
+  first-ts if(is-empty(employees), null, first(employees).timestamp)
+  explicit-type non-blank(get(b, "type"))
+  event-type cond {
+    is-some(explicit-type) => { explicit-type }
+    not(is-empty(employees)) => { "employees.changed" }
+    => { null }
+  }
+  {
+    type: event-type,
+    company-domain: or(non-blank(get(b, "companyDomain")), non-blank(get(b, "company"))),
+    timestamp: or(non-blank(get(b, "timestamp")), first-ts),
+    employees: employees,
+    employee-ids: emp-ids,
+    changed-fields: all-changed
+  }
+}
+
+dedupe-key
+meta {
+    doc: """
+    Compute a deterministic, PII-free deduplication key (`"bamboohr:<sha256>"`)
+    for a normalized BambooHR webhook event (see `parse-event`). Order-independent
+    across batched employees and `changed-fields`, and stable across BambooHR's
+    automatic delivery retries.
+
+    **Example**
+
+    ```hot
+    event ::bamboohr::webhooks/parse-event({
+      employees: [{id: "123", action: "Updated", timestamp: "2026-06-01T15:02:00+0000", changedFields: ["Job Title"]}]
+    })
+    starts-with(::bamboohr::webhooks/dedupe-key(event), "bamboohr:")  // true
+    ```
+    """
+}
+fn (event: Map): Str {
+  e if(is-map(event), event, {})
+  raw-emps get(e, "employees")
+  emps if(is-vec(raw-emps), filter(raw-emps, is-map), [])
+  emp-sigs sort(map(emps, (item) {
+    eid or(get(item, "id"), "")
+    act lowercase(Str(or(get(item, "action"), "")))
+    ets Str(or(get(item, "timestamp"), ""))
+    raw-cf get(item, "changed-fields")
+    cfs if(is-vec(raw-cf), sort(distinct(map(filter(raw-cf, is-some), (f) { Str(f) }))), [])
+    `${eid}:${act}:${ets}:${join(cfs, ",")}`
+  }))
+  canonical join([
+    Str(or(get(e, "type"), "")),
+    Str(or(get(e, "company-domain"), "")),
+    if(is-empty(emp-sigs), Str(or(get(e, "timestamp"), "")), ""),
+    join(emp-sigs, ";")
+  ], "|")
+  `bamboohr:${::hash/sha256(canonical)}`
+}
+
+construct-event
+meta {
+    ctx: {"bamboohr.webhook.secret": {required: false}},
+    doc: """
+    Verify a BambooHR webhook request (signature and replay window) and return
+    the normalized event from `parse-event`, or `Err` explaining why
+    verification or JSON decoding failed.
+
+    **Example**
+
+    ```hot
+    bamboohr-webhook
+    meta {webhook: {service: "bamboohr", path: "/bamboohr/webhook"}, secret-headers: ["x-bamboohr-signature"]}
+    fn (request) {
+      event ::bamboohr::webhooks/construct-event(request)
+      cond {
+        is-err(event) => { ::hot::http/HttpResponse({status: 401, body: "invalid signature"}) }
+        => { ::hot::http/HttpResponse({status: 200, body: {key: ::bamboohr::webhooks/dedupe-key(event)}}) }
+      }
+    }
+    ```
+    """
+}
+fn
+(request: Map): Map {
+  secret or(::ctx/get("bamboohr.webhook.secret"), "")
+  if(is-blank(secret),
+    fail("bamboohr.webhook.secret is not set. Add the webhook privateKey in Context Variables to verify BambooHR webhook requests.")
+  )
+  construct-event(request, secret, DEFAULT_TOLERANCE_SECONDS)
+},
+(request: Map, secret: Str?): Map {
+  construct-event(request, secret, DEFAULT_TOLERANCE_SECONDS)
+},
+(request: Map, secret: Str?, tolerance-seconds: Int): Map {
+  construct-event(request, secret, tolerance-seconds, ::time/epoch-seconds())
+},
+(request: Map, secret: Str?, tolerance-seconds: Int, now-epoch: Int): Map {
+  reason verification-failure(request, secret, tolerance-seconds, now-epoch)
+  cond {
+    is-some(reason) => { err(`bamboohr: webhook verification failed (${reason})`) }
+    is-map(get(request, "body")) => { parse-event(get(request, "body")) }
+    => {
+      raw ::hot::http/raw-body(request)
+      parsed from-json(if(is-bytes(raw), Str(raw), Str(raw)))
+      if(is-err(parsed), err("bamboohr: webhook body is not valid JSON"), parse-event(parsed))
+    }
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Webhook CRUD (/webhooks)
+// ---------------------------------------------------------------------------
+
+list-webhooks-request
+meta {
+    doc: """
+    Pure request spec for `GET /webhooks`.
+
+    **Example**
+
+    ```hot
+    ::bamboohr::webhooks/list-webhooks-request().path  // "/webhooks"
+    ```
+    """
+}
+fn (): Map {
+  {method: "GET", path: "/webhooks", query: {}, body: null}
+}
+
+list-webhooks
+meta {
+    doc: """
+    `GET /webhooks` - List all permissioned webhooks created by the
+    authenticated API user (`{webhooks: [...]}`).
+
+    **Example**
+
+    ```hot
+    out ::bamboohr::webhooks/list-webhooks()
+    out.webhooks
+    ```
+    """
+}
+fn
+(): Map {
+  list-webhooks({})
+},
+(opts: Map): Map {
+  spec list-webhooks-request()
+  ::api/send(spec.method, spec.path, spec.query, spec.body, opts)
+}
+
+get-webhook-request
+meta {
+    doc: """
+    Pure request spec for `GET /webhooks/{id}`.
+
+    **Example**
+
+    ```hot
+    ::bamboohr::webhooks/get-webhook-request("7").path  // "/webhooks/7"
+    ```
+    """
+}
+fn (webhook-id: Str | Int): Map {
+  wid trim(Str(webhook-id))
+  cond {
+    is-empty(wid) => { err("bamboohr: webhook id is required; nothing was sent") }
+    => { {method: "GET", path: `/webhooks/${seg(wid)}`, query: {}, body: null} }
+  }
+}
+
+get-webhook
+meta {
+    doc: """
+    `GET /webhooks/{id}` - Retrieve configuration details for one webhook
+    (note: BambooHR never returns `privateKey` after creation).
+
+    **Example**
+
+    ```hot
+    hook ::bamboohr::webhooks/get-webhook("7")
+    hook.url
+    ```
+    """
+}
+fn
+(webhook-id: Str | Int): Map {
+  get-webhook(webhook-id, {})
+},
+(webhook-id: Str | Int, opts: Map): Map {
+  spec get-webhook-request(webhook-id)
+  if(is-err(spec), spec, ::api/send(spec.method, spec.path, spec.query, spec.body, opts))
+}
+
+create-webhook-request
+meta {
+    doc: """
+    Pure request spec for `POST /webhooks`. Validates required `name`, HTTPS
+    `url` (BambooHR rejects plain HTTP), and non-empty `monitorFields`.
+    Defaults `format` to `"json"` and compacts null fields.
+
+    **Example**
+
+    ```hot
+    spec ::bamboohr::webhooks/create-webhook-request({
+      name: "HR Sync",
+      url: "https://myapp.hot.dev/bamboohr/webhook",
+      monitorFields: ["jobTitle", "department"],
+      postFields: {firstName: "First Name", jobTitle: "Job Title"}
+    })
+    spec.body.format  // "json"
+    ```
+    """
+}
+fn (params: Map): Map {
+  body ::api/compact(untype(params))
+  name non-blank(get(body, "name"))
+  url non-blank(get(body, "url"))
+  monitored get(body, "monitorFields")
+  fmt lowercase(or(non-blank(get(body, "format")), "json"))
+  cond {
+    is-null(name) => { err("bamboohr: create-webhook requires name; nothing was sent") }
+    is-null(url) => { err("bamboohr: create-webhook requires url; nothing was sent") }
+    not(starts-with(lowercase(url), "https://")) => {
+      err("bamboohr: create-webhook url must use https://; nothing was sent")
+    }
+
+    or(not(is-vec(monitored)), is-empty(or(monitored, []))) => {
+      err("bamboohr: create-webhook requires a non-empty monitorFields list; nothing was sent")
+    }
+
+    not(in(fmt, SUPPORTED_FORMATS)) => {
+      err(`bamboohr: create-webhook format must be json or form (got '${fmt}'); nothing was sent`)
+    }
+
+    => {
+      payload {...body, name: name, url: url, format: fmt}
+      {method: "POST", path: "/webhooks", query: {}, body: payload}
+    }
+  }
+}
+
+create-webhook
+meta {
+    doc: """
+    `POST /webhooks` - Create a permissioned BambooHR webhook. Returns the
+    created webhook including its one-time `privateKey` (automatically marked
+    with `::hot::ctx/mark-secret` so call records mask it). Store `privateKey`
+    as `bamboohr.webhook.secret` immediately; BambooHR never returns it again.
+
+    **Example**
+
+    ```hot
+    created ::bamboohr::webhooks/create-webhook({
+      name: "Employee Sync",
+      url: "https://myapp.hot.dev/bamboohr/webhook",
+      monitorFields: ["jobTitle", "department"],
+      postFields: {firstName: "First Name", lastName: "Last Name", jobTitle: "Job Title"}
+    })
+    created.id
+    ```
+    """
+}
+fn
+(params: Map): Map {
+  create-webhook(params, {})
+},
+(params: Map, opts: Map): Map {
+  spec create-webhook-request(params)
+  cond {
+    is-err(spec) => { spec }
+    => {
+      result ::api/send(spec.method, spec.path, spec.query, spec.body, opts)
+      cond {
+        is-err(result) => { result }
+        => {
+          pk if(is-map(result), non-blank(get(result, "privateKey")), null)
+          if(is-some(pk), ::ctx/mark-secret(pk))
+          result
+        }
+      }
+    }
+  }
+}
+
+update-webhook-request
+meta {
+    doc: """
+    Pure request spec for `PUT /webhooks/{id}`. Compacts null fields, rejects
+    empty payloads, and ensures `url` uses `https://` when provided.
+
+    **Example**
+
+    ```hot
+    spec ::bamboohr::webhooks/update-webhook-request("7", {name: "Renamed Hook", limit: null})
+    spec.method  // "PUT"
+    spec.body  // {name: "Renamed Hook"}
+    ```
+    """
+}
+fn (webhook-id: Str | Int, params: Map): Map {
+  wid trim(Str(webhook-id))
+  body ::api/compact(untype(params))
+  url non-blank(get(body, "url"))
+  cond {
+    is-empty(wid) => { err("bamboohr: webhook id is required; nothing was sent") }
+    is-empty(body) => { err("bamboohr: update-webhook needs at least one non-null field; nothing was sent") }
+    and(is-some(url), not(starts-with(lowercase(url), "https://"))) => {
+      err("bamboohr: update-webhook url must use https://; nothing was sent")
+    }
+    => { {method: "PUT", path: `/webhooks/${seg(wid)}`, query: {}, body: body} }
+  }
+}
+
+update-webhook
+meta {
+    doc: """
+    `PUT /webhooks/{id}` - Update an existing permissioned webhook (`name`,
+    `url`, `monitorFields`, `postFields`, `frequency`, `limit`, `format`,
+    `includeCompanyDomain`).
+
+    **Example**
+
+    ```hot
+    ::bamboohr::webhooks/update-webhook("7", {name: "Updated HR Sync", monitorFields: ["jobTitle"]})
+    ```
+    """
+}
+fn
+(webhook-id: Str | Int, params: Map): Map {
+  update-webhook(webhook-id, params, {})
+},
+(webhook-id: Str | Int, params: Map, opts: Map): Map {
+  spec update-webhook-request(webhook-id, params)
+  if(is-err(spec), spec, ::api/send(spec.method, spec.path, spec.query, spec.body, opts))
+}
+
+delete-webhook-request
+meta {
+    doc: """
+    Pure request spec for `DELETE /webhooks/{id}`.
+
+    **Example**
+
+    ```hot
+    ::bamboohr::webhooks/delete-webhook-request("7").method  // "DELETE"
+    ```
+    """
+}
+fn (webhook-id: Str | Int): Map {
+  wid trim(Str(webhook-id))
+  cond {
+    is-empty(wid) => { err("bamboohr: webhook id is required; nothing was sent") }
+    => { {method: "DELETE", path: `/webhooks/${seg(wid)}`, query: {}, body: null} }
+  }
+}
+
+delete-webhook
+meta {
+    doc: """
+    `DELETE /webhooks/{id}` - Delete a permissioned webhook.
+
+    **Example**
+
+    ```hot
+    ::bamboohr::webhooks/delete-webhook("7")
+    ```
+    """
+}
+fn
+(webhook-id: Str | Int): Any {
+  delete-webhook(webhook-id, {})
+},
+(webhook-id: Str | Int, opts: Map): Any {
+  spec delete-webhook-request(webhook-id)
+  if(is-err(spec), spec, ::api/send(spec.method, spec.path, spec.query, spec.body, opts))
+}
