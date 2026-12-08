@@ -1,0 +1,362 @@
+::seon::test::api ns
+meta ["test"]
+
+::api ::seon::api
+
+HttpError ::seon::api/HttpError
+RequestOptions ::seon::api/RequestOptions
+HttpResponse ::hot::http/HttpResponse
+
+CTX {
+  "seon.api.key": "ctx_seon_key",
+  "seon.region": "eu"
+}
+
+// ============================================================================
+// Regions and credential resolution
+// ============================================================================
+
+test-regions-and-base-url-for-region
+meta ["test"] fn () {
+  assert-eq("https://api.seon.io", ::api/base-url-for-region("eu"))
+  assert-eq("https://api.us-east-1-main.seon.io", ::api/base-url-for-region("US"))
+  assert-eq("https://api.me-central-1-main.seon.io", ::api/base-url-for-region(" me "))
+  assert-eq("https://api.ap-southeast-1-main.seon.io", ::api/base-url-for-region("apac"))
+  bad ::api/base-url-for-region("antarctica")
+  assert(is-err(bad), "unknown region errs")
+  assert(contains(err-value(bad), "eu"), "error lists supported regions")
+}
+
+test-resolve-from-defaults-and-ctx
+meta ["test"] fn () {
+  r ::api/resolve-from({}, {"seon.api.key": "k_default"})
+  assert-eq("k_default", r.api-key)
+  assert-eq("eu", r.region)
+  assert-eq("https://api.seon.io", r.base-url)
+
+  us ::api/resolve-from({}, {"seon.api.key": "k_us", "seon.region": "us"})
+  assert-eq("us", us.region)
+  assert-eq("https://api.us-east-1-main.seon.io", us.base-url)
+
+  custom ::api/resolve-from({}, {"seon.api.key": "k_custom", "seon.base.url": "https://proxy.seon.internal///"})
+  assert-eq("https://proxy.seon.internal", custom.base-url, "trailing slashes stripped")
+}
+
+test-resolve-from-opts-override-ctx
+meta ["test"] fn () {
+  r ::api/resolve-from({api-key: "k_tenant", region: "apac"}, CTX)
+  assert-eq("k_tenant", r.api-key)
+  assert-eq("apac", r.region)
+  assert-eq("https://api.ap-southeast-1-main.seon.io", r.base-url)
+
+  reg-only ::api/resolve-from({region: "us"}, CTX)
+  assert-eq("ctx_seon_key", reg-only.api-key, "official region override can use ctx key")
+  assert-eq("https://api.us-east-1-main.seon.io", reg-only.base-url)
+
+  custom ::api/resolve-from({api-key: "k_tenant", base-url: "https://mock.local/"}, CTX)
+  assert-eq("k_tenant", custom.api-key)
+  assert-eq("https://mock.local", custom.base-url)
+  assert(is-null(custom.region))
+}
+
+test-resolve-from-blank-or-null-credentials-never-fallback
+meta ["test"] fn () {
+  blank ::api/resolve-from({api-key: "   "}, CTX)
+  assert(is-err(blank), "blank opts api-key errs instead of falling back to ctx")
+  assert(contains(err-value(blank), "api-key"))
+
+  empty ::api/resolve-from({api-key: ""}, CTX)
+  assert(is-err(empty), "empty opts api-key errs")
+
+  null-key ::api/resolve-from({api-key: null}, CTX)
+  assert(is-err(null-key), "explicit null opts api-key errs")
+  assert(contains(err-value(null-key), "api-key"))
+
+  blank-region ::api/resolve-from({region: " "}, CTX)
+  assert(is-err(blank-region), "blank opts region errs")
+  assert(contains(err-value(blank-region), "region"))
+
+  blank-url ::api/resolve-from({base-url: ""}, CTX)
+  assert(is-err(blank-url), "blank opts base-url errs")
+  assert(contains(err-value(blank-url), "base-url"))
+
+  assert-eq("ctx_seon_key", ::api/resolve-from(untype(RequestOptions({})), CTX).api-key, "unset RequestOptions fields fall back to ctx")
+}
+
+test-resolve-from-per-call-base-url-requires-per-call-key
+meta ["test"] fn () {
+  alone ::api/resolve-from({base-url: "https://attacker.example"}, CTX)
+  assert(is-err(alone), "context credentials never leak to a per-call base-url")
+  assert(contains(err-value(alone), "base-url"))
+  assert(contains(err-value(alone), "api-key"))
+}
+
+test-resolve-from-missing-key-and-invalid-region
+meta ["test"] fn () {
+  missing ::api/resolve-from({}, {})
+  assert(is-err(missing), "missing key errs")
+  assert(contains(err-value(missing), "seon.api.key"))
+
+  bad-ctx-region ::api/resolve-from({}, {"seon.api.key": "k", "seon.region": "moon"})
+  assert(is-err(bad-ctx-region), "invalid ctx region errs")
+}
+
+test-resolve-marks-secret-and-never-writes-ctx
+meta ["test"] fn () {
+  r ::api/resolve({api-key: "seon_ephemeral_key", region: "us"})
+  assert-eq("seon_ephemeral_key", r.api-key)
+  assert-eq("https://api.us-east-1-main.seon.io", r.base-url)
+  assert(is-null(::hot::ctx/get("seon.api.key")), "resolve never writes per-call keys to ctx")
+
+  typed ::api/resolve(RequestOptions({api-key: "seon_typed_key"}))
+  assert-eq("seon_typed_key", typed.api-key)
+  assert-eq("eu", typed.region)
+
+  assert(is-err(::api/resolve({api-key: ""})), "blank api-key errs through resolve")
+}
+
+test-resolve-reads-ctx-when-opts-empty
+meta ["test"] fn () {
+  ::hot::ctx/set({"seon.api.key": "ctx_live_key", "seon.region": "us"})
+  r ::api/resolve()
+  assert-eq("ctx_live_key", r.api-key)
+  assert-eq("us", r.region)
+  assert-eq("https://api.us-east-1-main.seon.io", r.base-url)
+  over ::api/resolve({api-key: "tenant_key", region: "eu"})
+  assert-eq("tenant_key", over.api-key)
+  assert-eq("ctx_live_key", ::hot::ctx/get("seon.api.key"), "ctx untouched by opts override")
+  ::hot::ctx/set({"seon.api.key": null, "seon.region": null})
+}
+
+// ============================================================================
+// Compact, query-string, seg, build-request
+// ============================================================================
+
+test-compact-recursive
+meta ["test"] fn () {
+  out ::api/compact({
+    a: 0,
+    b: false,
+    c: "",
+    d: null,
+    nested: {keep: "yes", drop: null, empty: {}},
+    items: [{x: 1, y: null}, null, {z: false}]
+  })
+  assert-eq({
+    a: 0,
+    b: false,
+    c: "",
+    nested: {keep: "yes", empty: {}},
+    items: [{x: 1}, {z: false}]
+  }, out)
+}
+
+test-query-string
+meta ["test"] fn () {
+  assert-eq("", ::api/query-string({}))
+  assert-eq("", ::api/query-string({include: null, timeout: null}))
+  assert-eq(
+    "?include=history%2Cflags%2Cid&timeout=3000",
+    ::api/query-string({include: ["history", "flags", "id"], timeout: 3000, exclude: null})
+  )
+}
+
+test-seg
+meta ["test"] fn () {
+  assert-eq("ada%40example.com", ::api/seg("ada@example.com"))
+  assert-eq("%2B12025550142", ::api/seg("+12025550142"))
+  assert-eq("2001%3Adb8%3A%3A1", ::api/seg("2001:db8::1"))
+  assert-eq("a%2Fb", ::api/seg("a/b"))
+}
+
+test-build-request
+meta ["test"] fn () {
+  post-req ::api/build-request(
+    "post",
+    "https://api.seon.io/SeonRestService/fraud-api/v2/",
+    {action_type: "payment", email: "a@b.com", phone_number: null},
+    "k_test"
+  )
+  assert-eq("POST", post-req.method)
+  assert-eq("https://api.seon.io/SeonRestService/fraud-api/v2/", post-req.url)
+  assert-eq("k_test", get(post-req.headers, "X-API-KEY"))
+  assert-eq("application/json", get(post-req.headers, "Accept"))
+  assert-eq("application/json", get(post-req.headers, "Content-Type"))
+  assert-eq({action_type: "payment", email: "a@b.com"}, from-json(post-req.body))
+
+  get-req ::api/build-request("get", "https://api.seon.io/SeonRestService/ip-api/v1.1/1.1.1.1", null, "k_test")
+  assert-eq("GET", get-req.method)
+  assert-eq("", get-req.body)
+  assert(is-null(get(get-req.headers, "Content-Type")), "bodiless GET omits Content-Type")
+}
+
+// ============================================================================
+// Errors, HTTP 200 success:false unwrapping, retry-after, retryability
+// ============================================================================
+
+test-unwrap-success-and-http-200-success-false
+meta ["test"] fn () {
+  ok-resp HttpResponse({status: 200, headers: {}, body: {success: true, error: {}, data: {id: "t1", state: "APPROVE"}}})
+  unwrapped ::api/unwrap(ok-resp)
+  assert-eq(true, unwrapped.success)
+  assert-eq({id: "t1", state: "APPROVE"}, ::api/unwrap-data(unwrapped))
+
+  empty-resp HttpResponse({status: 200, headers: {}, body: "  "})
+  assert(is-null(::api/unwrap(empty-resp)))
+
+  app-err-resp HttpResponse({
+    status: 200,
+    headers: {},
+    body: {success: false, error: {code: "1009", message: "Invalid email address."}}
+  })
+  res ::api/unwrap(app-err-resp)
+  assert(is-err(res), "HTTP 200 with success:false unwraps to Err(HttpError)")
+  e err-value(res)
+  assert-eq(200, e.status)
+  assert-eq("1009", e.error-code)
+  assert-eq("Invalid email address.", e.error-message)
+  assert-eq("seon: HTTP 200 (code 1009): Invalid email address.", e.message)
+
+  // Also works when SEON returns numeric code inside JSON string body.
+  json-str-err HttpResponse({
+    status: 200,
+    headers: {},
+    body: "{\"success\":false,\"error\":{\"code\":1006,\"message\":\"Invalid input JSON.\"}}"
+  })
+  res2 ::api/unwrap(json-str-err)
+  assert(is-err(res2))
+  assert-eq("1006", err-value(res2).error-code)
+
+  // Transport errors pass through unchanged.
+  net-err ::api/unwrap(err("connection timed out"))
+  assert(is-err(net-err))
+  assert-eq("connection timed out", err-value(net-err))
+  assert(is-err(::api/unwrap-data(net-err)))
+}
+
+test-http-error-non-2xx-and-plain-text
+meta ["test"] fn () {
+  resp HttpResponse({
+    status: 401,
+    headers: {"X-API-KEY": "leaked_secret"},
+    body: {success: false, error: {code: "2002", message: "Invalid license key."}}
+  })
+  e HttpError(resp)
+  assert-eq(401, e.status)
+  assert-eq("2002", e.error-code)
+  assert-eq("seon: HTTP 401 (code 2002): Invalid license key.", e.message)
+  assert-eq("[redacted]", get(e.headers, "X-API-KEY"), "sensitive header redacted")
+
+  gw HttpResponse({status: 502, headers: {}, body: "Bad Gateway"})
+  e2 HttpError(gw)
+  assert-eq(502, e2.status)
+  assert(is-null(e2.error-code))
+  assert-eq("seon: HTTP 502: Bad Gateway", e2.message)
+}
+
+test-retry-after-and-retryability
+meta ["test"] fn () {
+  assert-eq(15, ::api/parse-retry-after("15"))
+  assert-eq(0, ::api/parse-retry-after(0))
+  assert(is-null(::api/parse-retry-after("-5")))
+  assert(is-null(::api/parse-retry-after("Wed, 21 Oct 2026 07:28:00 GMT")))
+  assert(is-null(::api/parse-retry-after(null)))
+
+  resp HttpResponse({status: 429, headers: {"Retry-After": "12"}, body: {success: false, error: {code: "3001", message: "Too Many Requests."}}})
+  e HttpError(resp)
+  assert-eq(12, e.retry-after)
+  assert-eq(12, ::api/retry-after(e))
+  assert-eq(12, ::api/retry-after(err(e)))
+  assert-eq(12, ::api/retry-after(resp))
+  assert-eq(12, ::api/retry-after({"Retry-After": "12"}))
+
+  for-each([408, 429, 500, 502, 503, 504], (code) {
+    he HttpError(HttpResponse({status: code, headers: {}, body: {}}))
+    assert(::api/is-retryable(he), `${code} should be retryable`)
+    assert(::api/is-retryable(err(he)), `${code} through Err should be retryable`)
+  })
+  for-each([400, 401, 403, 404, 422], (code) {
+    he HttpError(HttpResponse({status: code, headers: {}, body: {}}))
+    assert(not(::api/is-retryable(he)), `${code} should not be retryable`)
+  })
+
+  // HTTP 200 with SEON rate limit error code 3001 is retryable; 1009 is not.
+  rl200 ::api/unwrap(HttpResponse({status: 200, headers: {}, body: {success: false, error: {code: "3001", message: "Rate limit"}}}))
+  assert(::api/is-retryable(rl200), "HTTP 200 code 3001 is retryable")
+  bad200 ::api/unwrap(HttpResponse({status: 200, headers: {}, body: {success: false, error: {code: "1009", message: "Invalid email"}}}))
+  assert(not(::api/is-retryable(bad200)), "HTTP 200 code 1009 is not retryable")
+
+  assert(not(::api/is-retryable(null)))
+  assert(not(::api/is-retryable("timeout")))
+}
+
+// ============================================================================
+// PII redaction
+// ============================================================================
+
+test-redact-text-covers-pii-and-preserves-error-codes
+meta ["test"] fn () {
+  hash64 "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+  sample `Rejected email ada@example.com phone +1-202-555-0142 ip 203.0.113.42 ipv6 2001:db8::1 hash ${hash64} ssn 123-45-6789 dob 1990-01-31 code 1009`
+  cleaned ::api/redact-text(sample)
+  assert(not(contains(cleaned, "ada@example.com")), "email redacted")
+  assert(not(contains(cleaned, "202-555-0142")), "phone redacted")
+  assert(not(contains(cleaned, "203.0.113.42")), "ipv4 redacted")
+  assert(not(contains(cleaned, "2001:db8::1")), "ipv6 redacted")
+  assert(not(contains(cleaned, hash64)), "card hash redacted")
+  assert(not(contains(cleaned, "123-45-6789")), "ssn redacted")
+  assert(not(contains(cleaned, "1990-01-31")), "dob redacted")
+  assert(contains(cleaned, "[redacted-email]"))
+  assert(contains(cleaned, "[redacted-ip]"))
+  assert(contains(cleaned, "[redacted-hash]"))
+  assert(contains(cleaned, "1009"), "4-digit SEON error code preserved")
+  assert-eq("see ::seon::api for details", ::api/redact-text("see ::seon::api for details"), "Hot namespace syntax not corrupted")
+}
+
+test-http-error-redacts-structured-pii
+meta ["test"] fn () {
+  card-hash "9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08"
+  resp HttpResponse({
+    status: 400,
+    headers: {},
+    body: {
+      success: false,
+      error: {
+        code: "1001",
+        message: `Invalid email jane@acme.com or phone (555) 123-4567 from 198.51.100.9 for DOB 01/31/1990 hash ${card-hash}`
+      },
+      echo: {
+        email: "jane@acme.com",
+        phone_number: "+15551234567",
+        ip: "198.51.100.9",
+        card_hash: card-hash,
+        card_last: "4242",
+        ssn: "123-45-6789",
+        user_dob: "1990-01-31",
+        transaction_id: "txn_safe_1"
+      }
+    }
+  })
+  e HttpError(resp)
+  assert(not(contains(e.message, "jane@acme.com")))
+  assert(not(contains(e.message, "555")))
+  assert(not(contains(e.message, "198.51.100.9")))
+  assert(not(contains(e.message, "1990")))
+  assert(not(contains(e.message, card-hash)))
+  assert(contains(e.message, "code 1001"), "error code remains readable")
+  assert-eq("[redacted]", e.body.echo.email)
+  assert-eq("[redacted]", e.body.echo.phone_number)
+  assert-eq("[redacted]", e.body.echo.ip)
+  assert-eq("[redacted]", e.body.echo.card_hash)
+  assert-eq("[redacted]", e.body.echo.card_last)
+  assert-eq("[redacted]", e.body.echo.ssn)
+  assert-eq("[redacted]", e.body.echo.user_dob)
+  assert-eq("txn_safe_1", e.body.echo.transaction_id, "non-PII ids stay intact")
+}
+
+test-call-and-send-fail-closed-without-credentials
+meta ["test"] fn () {
+  assert(is-err(::api/call("GET", "/SeonRestService/ip-api/v1.1/1.1.1.1")), "call errs without key")
+  assert(is-err(::api/send("GET", "/SeonRestService/ip-api/v1.1/1.1.1.1", {}, null, {api-key: ""})), "blank key errs before sending")
+  assert(is-err(::api/send-spec(err("bad input"), {api-key: "k"})), "validation Err short-circuits without sending")
+}

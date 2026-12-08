@@ -1,0 +1,473 @@
+::onfido::test::api ns
+meta ["test"]
+
+::api ::onfido::api
+
+HttpError ::onfido::api/HttpError
+HttpResponse ::hot::http/HttpResponse
+RequestOptions ::onfido::api/RequestOptions
+
+// ============================================================================
+// Token prefixes, regions, and base URLs
+// ============================================================================
+
+test-token-region-and-env
+meta ["test"]
+fn () {
+  assert-eq("eu", ::api/token-region("api_sandbox.eu_token_123"))
+  assert-eq("eu", ::api/token-region("api_live.eu_token_123"))
+  assert-eq("eu", ::api/token-region("api_live_eu.eu_token_123"))
+  assert-eq("us", ::api/token-region("api_sandbox_us.us_token_123"))
+  assert-eq("us", ::api/token-region("api_live_us.us_token_123"))
+  assert-eq("ca", ::api/token-region("api_sandbox_ca.ca_token_123"))
+  assert-eq("ca", ::api/token-region("api_live_ca.ca_token_123"))
+  assert(is-null(::api/token-region("custom_token")), "unknown prefix yields null")
+
+  assert-eq("sandbox", ::api/token-env("api_sandbox.abc"))
+  assert-eq("sandbox", ::api/token-env("api_sandbox_us.abc"))
+  assert-eq("live", ::api/token-env("api_live.abc"))
+  assert-eq("live", ::api/token-env("api_live_ca.abc"))
+  assert(is-null(::api/token-env("custom_token")), "unknown env yields null")
+}
+
+test-resolve-region
+meta ["test"]
+fn () {
+  assert-eq("eu", ::api/resolve-region("api_sandbox.abc", null))
+  assert-eq("us", ::api/resolve-region("api_live_us.abc", null))
+  assert-eq("us", ::api/resolve-region("api_live_us.abc", " US "))
+  assert-eq("ca", ::api/resolve-region("api_sandbox_ca.abc", "ca"))
+  assert-eq("ca", ::api/resolve-region("custom-tok", "ca"))
+  assert-eq("eu", ::api/resolve-region("custom-tok", null), "defaults to eu")
+  assert(is-err(::api/resolve-region("api_live_us.abc", "eu")), "regional mismatch errs")
+  assert(is-err(::api/resolve-region("api_sandbox.abc", "us")), "eu token with us region errs")
+  assert(is-err(::api/resolve-region("custom-tok", "ap")), "unknown region errs")
+}
+
+test-base-url-and-auth-header
+meta ["test"]
+fn () {
+  assert-eq("https://api.eu.onfido.com/v3.6", ::api/base-url("eu"))
+  assert-eq("https://api.us.onfido.com/v3.6", ::api/base-url("US"))
+  assert-eq("https://api.ca.onfido.com/v3.6", ::api/base-url("ca"))
+  assert(is-err(::api/base-url("ap")), "unknown region errs")
+  assert-eq("Token token=api_sandbox.abc123", ::api/auth-header("api_sandbox.abc123"))
+}
+
+// ============================================================================
+// Credential resolution (opts over ctx, fail closed, no leakage)
+// ============================================================================
+
+CTX {"onfido.api.token": "api_sandbox.ctx_tok", "onfido.region": "eu"}
+
+test-resolve-from-opts-and-ctx
+meta ["test"]
+fn () {
+  from-ctx ::api/resolve-from({}, CTX)
+  assert-eq("api_sandbox.ctx_tok", from-ctx.api-token)
+  assert-eq("eu", from-ctx.region)
+  assert-eq("https://api.eu.onfido.com/v3.6", from-ctx.base-url)
+
+  // Per-call US token ignores ctx region "eu" and resolves US host
+  from-opts ::api/resolve-from({api-token: "api_live_us.tenant_b"}, CTX)
+  assert-eq("api_live_us.tenant_b", from-opts.api-token)
+  assert-eq("us", from-opts.region)
+  assert-eq("https://api.us.onfido.com/v3.6", from-opts.base-url)
+
+  // Custom base URL with matching per-call token strips trailing slash
+  custom ::api/resolve-from({api-token: "api_sandbox.b", base-url: "https://proxy.example.com/v3.6/"}, CTX)
+  assert-eq("https://proxy.example.com/v3.6", custom.base-url)
+
+  // Context base-url is honored when using context token
+  ctx-custom ::api/resolve-from({}, {"onfido.api.token": "api_sandbox.a", "onfido.base.url": "https://mirror.example.com/v3.6/"})
+  assert-eq("https://mirror.example.com/v3.6", ctx-custom.base-url)
+
+  // Typed RequestOptions with unset fields does not count as blank explicit keys
+  assert-eq("api_sandbox.ctx_tok", ::api/resolve-from(untype(RequestOptions({})), CTX).api-token)
+}
+
+test-resolve-from-errors-and-security
+meta ["test"]
+fn () {
+  missing ::api/resolve-from({}, {})
+  assert(is-err(missing), "missing token errs")
+  assert(contains(Str(err-value(missing)), "onfido.api.token"), "names context variable")
+
+  blank-token ::api/resolve-from({api-token: "  "}, CTX)
+  assert(is-err(blank-token), "blank api-token never falls back to ctx")
+  assert(contains(Str(err-value(blank-token)), "api-token"))
+
+  null-token ::api/resolve-from({api-token: null}, CTX)
+  assert(is-err(null-token), "null api-token never falls back to ctx")
+
+  empty-token ::api/resolve-from({api-token: ""}, CTX)
+  assert(is-err(empty-token), "empty api-token never falls back to ctx")
+
+  blank-region ::api/resolve-from({region: ""}, CTX)
+  assert(is-err(blank-region), "blank region errs")
+
+  blank-url ::api/resolve-from({base-url: " "}, CTX)
+  assert(is-err(blank-url), "blank base-url errs")
+
+  url-without-token ::api/resolve-from({base-url: "https://evil.example.com/v3.6"}, CTX)
+  assert(is-err(url-without-token), "per-call base-url requires per-call api-token")
+  assert(contains(Str(err-value(url-without-token)), "base-url"))
+  assert(contains(Str(err-value(url-without-token)), "api-token"))
+
+  bad-scheme ::api/resolve-from({api-token: "api_sandbox.x", base-url: "ftp://example.com"}, {})
+  assert(is-err(bad-scheme), "non-http(s) base-url is rejected")
+
+  mismatch ::api/resolve-from({api-token: "api_live_ca.x", region: "us"}, {})
+  assert(is-err(mismatch), "token/region mismatch errs")
+}
+
+test-resolve-never-writes-ctx
+meta ["test"]
+fn () {
+  resolved ::api/resolve({api-token: "api_sandbox_us.marked_tok"})
+  assert-eq("api_sandbox_us.marked_tok", resolved.api-token)
+  assert-eq("us", resolved.region)
+  assert(is-null(::hot::ctx/get("onfido.api.token")), "resolve never writes ctx")
+  assert(is-err(::api/resolve({api-token: ""})), "blank token errs through resolve")
+  assert(is-err(::api/resolve({})), "empty ctx errs through resolve")
+}
+
+test-resolve-with-live-ctx-overrides-and-isolation
+meta ["test"]
+fn () {
+  ::hot::ctx/set({"onfido.api.token": "api_sandbox.ctx_a", "onfido.region": "eu"})
+
+  from-ctx ::api/resolve()
+  assert-eq("api_sandbox.ctx_a", from-ctx.api-token)
+  assert-eq("eu", from-ctx.region)
+  assert-eq("https://api.eu.onfido.com/v3.6", from-ctx.base-url)
+
+  override ::api/resolve({api-token: "api_live_ca.tenant_b"})
+  assert-eq("api_live_ca.tenant_b", override.api-token)
+  assert-eq("ca", override.region)
+  assert-eq("https://api.ca.onfido.com/v3.6", override.base-url)
+  assert-eq("api_sandbox.ctx_a", ::hot::ctx/get("onfido.api.token"), "override never mutates ctx")
+
+  blank ::api/resolve({api-token: "  "})
+  assert(is-err(blank), "blank per-call token never falls back to ctx")
+
+  url-only ::api/resolve({base-url: "https://evil.example.com/v3.6"})
+  assert(is-err(url-only), "per-call base-url never receives ctx token")
+
+  ::hot::ctx/set({"onfido.api.token": null, "onfido.region": null})
+}
+
+// ============================================================================
+// Request building, compacting, query strings, paths
+// ============================================================================
+
+test-compact-drops-nulls-recursively
+meta ["test"]
+fn () {
+  out ::api/compact({
+    first_name: "Jane",
+    email: null,
+    active: false,
+    count: 0,
+    note: "",
+    address: {town: "London", line2: null},
+    tags: ["kyc", null, {k: "v", unset: null}],
+    empty_obj: {}
+  })
+  assert-eq({
+    first_name: "Jane",
+    active: false,
+    count: 0,
+    note: "",
+    address: {town: "London"},
+    tags: ["kyc", {k: "v"}],
+    empty_obj: {}
+  }, out)
+}
+
+test-query-string-and-seg
+meta ["test"]
+fn () {
+  assert-eq("", ::api/query-string({}))
+  assert-eq("", ::api/query-string({page: null}))
+  assert-eq(
+    "?page=2&per_page=20&status=approved%2Cdeclined",
+    ::api/query-string({page: 2, per_page: 20, status: ["approved", "declined"], tags: null})
+  )
+  assert-eq("?applicant_id=app%201", ::api/query-string({applicant_id: "app 1"}))
+  assert-eq("app%2F..%2Fchecks", ::api/seg("app/../checks"))
+}
+
+test-build-request
+meta ["test"]
+fn () {
+  req ::api/build-request(
+    "post",
+    "https://api.eu.onfido.com/v3.6/applicants",
+    {first_name: "Jane", last_name: "Doe", dob: null, address: {town: "London", line2: null}},
+    "api_sandbox.abc"
+  )
+  assert-eq("POST", req.method)
+  assert-eq("https://api.eu.onfido.com/v3.6/applicants", req.url)
+  assert-eq("Token token=api_sandbox.abc", get(req.headers, "Authorization"))
+  assert-eq("application/json", get(req.headers, "Accept"))
+  assert-eq("application/json", get(req.headers, "Content-Type"))
+  assert-eq({first_name: "Jane", last_name: "Doe", address: {town: "London"}}, from-json(req.body))
+
+  no-body ::api/build-request("get", "https://api.eu.onfido.com/v3.6/applicants", null, "api_sandbox.abc")
+  assert-eq("GET", no-body.method)
+  assert-eq("", no-body.body)
+  assert(is-null(get(no-body.headers, "Content-Type")), "no Content-Type when body is null")
+
+  empty-map ::api/build-request("POST", "https://api.eu.onfido.com/v3.6/checks/1/resume", {a: null}, "api_sandbox.abc")
+  assert-eq("", empty-map.body)
+  assert(is-null(get(empty-map.headers, "Content-Type")), "all-null map sends no body")
+}
+
+test-header-and-parse-int
+meta ["test"]
+fn () {
+  assert-eq("abc", ::api/header({"X-SHA2-Signature": "abc"}, "x-sha2-signature"))
+  assert-eq("a, b", ::api/header({Link: ["a", "b"]}, "link"))
+  assert(is-null(::api/header({}, "link")))
+  assert(is-null(::api/header(null, "link")))
+
+  assert-eq(42, ::api/parse-int(42))
+  assert-eq(42, ::api/parse-int(" 42 "))
+  assert(is-null(::api/parse-int("Wed, 21 Oct 2026 07:28:00 GMT")))
+  assert(is-null(::api/parse-int(null)))
+}
+
+// ============================================================================
+// Errors, retryability, Retry-After, and PII redaction
+// ============================================================================
+
+test-http-error-onfido-envelope
+meta ["test"]
+fn () {
+  res HttpResponse({
+    status: 422,
+    headers: {},
+    body: {
+      error: {
+        type: "validation_error",
+        message: "There was a validation error on this request",
+        fields: {first_name: ["can't be blank"], email: ["invalid format"]}
+      }
+    }
+  })
+  e HttpError(res)
+  assert-eq(422, e.status)
+  assert-eq("validation_error", e.error-type)
+  assert-eq("onfido: HTTP 422 (validation_error): There was a validation error on this request", e.message)
+  assert-eq(["can't be blank"], get(e.fields, "first_name"))
+  assert-eq(["invalid format"], get(e.fields, "email"))
+  assert(is-null(e.retry-after))
+  assert-eq(422, ::api/error-status(e))
+  assert-eq(422, ::api/error-status(err(e)))
+  assert(is-null(::api/error-status(err("connection refused"))))
+}
+
+test-http-error-redacts-pii-and-secrets
+meta ["test"]
+fn () {
+  res HttpResponse({
+    status: 422,
+    headers: {},
+    body: {
+      error: {
+        type: "validation_error",
+        message: "Applicant jane.doe@example.com dob 1990-01-31 phone +1 (512) 555-0199 passport P12345678 rejected with api_live_us.secret999",
+        fields: {
+          email: ["jane.doe@example.com is invalid"],
+          dob: ["1990-01-31 is not allowed"],
+          address: {postcode: ["postcode 78701 rejected"]}
+        }
+      },
+      dob: "1990-01-31",
+      email: "jane.doe@example.com",
+      phone_number: "+15125550199",
+      address: {street: "123 Main St", postcode: "78701"},
+      id_numbers: [{type: "ssn", value: "123-45-6789"}],
+      document_number: "P12345678",
+      api_token: "api_live_us.secret999",
+      status: "invalid"
+    }
+  })
+  e HttpError(res)
+  assert(not(contains(e.message, "jane.doe@example.com")), "no email in message")
+  assert(not(contains(e.message, "1990-01-31")), "no DOB in message")
+  assert(not(contains(e.message, "555-0199")), "no phone in message")
+  assert(not(contains(e.message, "P12345678")), "no passport number in message")
+  assert(not(contains(e.message, "secret999")), "no API token in message")
+
+  assert-eq("[redacted]", e.body.dob)
+  assert-eq("[redacted]", e.body.email)
+  assert-eq("[redacted]", e.body.phone_number)
+  assert-eq("[redacted]", e.body.address)
+  assert-eq("[redacted]", e.body.id_numbers)
+  assert-eq("[redacted]", e.body.document_number)
+  assert-eq("[redacted]", e.body.api_token)
+  assert-eq("invalid", e.body.status, "non-PII fields are kept")
+
+  // Validation field keys stay inspectable while echoed PII is masked
+  assert-eq(["[redacted-email] is invalid"], get(e.fields, "email"))
+  assert-eq(["[redacted] is not allowed"], get(e.fields, "dob"))
+  assert-eq(["postcode [redacted] rejected"], get-in(e.fields, ["address", "postcode"]))
+
+  // Authorization header token redaction in free text
+  assert-eq("Header Token token=[redacted-token] failed", ::api/redact-text("Header Token token=api_sandbox.abc123 failed"))
+}
+
+test-retry-after-and-retryable
+meta ["test"]
+fn () {
+  res HttpResponse({status: 429, headers: {"Retry-After": "12"}, body: "Rate limit exceeded"})
+  e HttpError(res)
+  assert-eq("onfido: HTTP 429: Rate limit exceeded", e.message)
+  assert-eq(12, e.retry-after)
+  assert-eq(12, ::api/retry-after(e))
+  assert-eq(12, ::api/retry-after(err(e)))
+  assert-eq(12, ::api/retry-after(res))
+  assert-eq(12, ::api/retry-after({"Retry-After": "12"}))
+  assert-eq(9, ::api/retry-after("9"))
+  assert(is-null(::api/retry-after("soon")))
+
+  for-each([408, 429, 500, 502, 503, 504], (code) {
+    err-item HttpError(HttpResponse({status: code, headers: {}, body: {}}))
+    assert(::api/is-retryable(err-item), `${code} should be retryable`)
+    assert(::api/is-retryable(err(err-item)), `err(${code}) should be retryable`)
+  })
+  for-each([400, 401, 403, 404, 409, 422], (code) {
+    err-item HttpError(HttpResponse({status: code, headers: {}, body: {}}))
+    assert(not(::api/is-retryable(err-item)), `${code} should not be retryable`)
+  })
+  assert(not(::api/is-retryable(null)))
+  assert(not(::api/is-retryable(err("timeout"))))
+}
+
+test-http-error-bytes-body
+meta ["test"]
+fn () {
+  raw Bytes("""{"error":{"type":"authorization_error","message":"Authorization error"}}""")
+  e HttpError(HttpResponse({status: 401, headers: {}, body: raw}))
+  assert-eq("authorization_error", e.error-type)
+  assert-eq("onfido: HTTP 401 (authorization_error): Authorization error", e.message)
+}
+
+// ============================================================================
+// Pagination (Link headers, origin check, collect-pages)
+// ============================================================================
+
+test-parse-next-link-and-origin-check
+meta ["test"]
+fn () {
+  headers {
+    Link: "<https://api.eu.onfido.com/v3.6/applicants?page=2&per_page=20>; rel=\"next\", <https://api.eu.onfido.com/v3.6/applicants?page=5&per_page=20>; rel=\"last\""
+  }
+
+  assert-eq(
+    "https://api.eu.onfido.com/v3.6/applicants?page=2&per_page=20",
+    ::api/parse-next-link(headers, "https://api.eu.onfido.com/v3.6")
+  )
+
+  unquoted {link: "<https://api.us.onfido.com/v3.6/applicants?page=3>; rel=next"}
+  assert-eq(
+    "https://api.us.onfido.com/v3.6/applicants?page=3",
+    ::api/parse-next-link(unquoted, "https://api.us.onfido.com/v3.6")
+  )
+
+  vec-header {
+    link: [
+      "<https://api.eu.onfido.com/v3.6/applicants?page=1>; rel=\"first\"",
+      "<https://api.eu.onfido.com/v3.6/applicants?page=2>; rel=\"next\""
+    ]
+  }
+
+  assert-eq(
+    "https://api.eu.onfido.com/v3.6/applicants?page=2",
+    ::api/parse-next-link(vec-header, "https://api.eu.onfido.com/v3.6")
+  )
+
+  last-page {link: "<https://api.eu.onfido.com/v3.6/applicants?page=1>; rel=\"first\""}
+  assert(is-null(::api/parse-next-link(last-page, "https://api.eu.onfido.com/v3.6")))
+
+  foreign {link: "<https://evil.example.com/v3.6/applicants?page=2>; rel=\"next\""}
+  assert(is-err(::api/parse-next-link(foreign, "https://api.eu.onfido.com/v3.6")), "foreign host Link is rejected")
+
+  downgrade {link: "<http://api.eu.onfido.com/v3.6/applicants?page=2>; rel=\"next\""}
+  assert(is-err(::api/parse-next-link(downgrade, "https://api.eu.onfido.com/v3.6")), "scheme downgrade Link is rejected")
+}
+
+test-page-from-response
+meta ["test"]
+fn () {
+  res HttpResponse({
+    status: 200,
+    headers: {
+      Link: "<https://api.eu.onfido.com/v3.6/applicants?page=2>; rel=\"next\"",
+      "X-Total-Count": "3"
+    },
+    body: {applicants: [{id: "a1"}, {id: "a2"}]}
+  })
+  page ::api/page-from-response(res, "https://api.eu.onfido.com/v3.6", "applicants")
+  assert-eq([{id: "a1"}, {id: "a2"}], page.items)
+  assert-eq("https://api.eu.onfido.com/v3.6/applicants?page=2", page.next-link)
+  assert-eq(3, page.total-count)
+
+  // Bare array response
+  arr-res HttpResponse({status: 200, headers: {}, body: [{id: "w1"}]})
+  assert-eq([{id: "w1"}], ::api/page-from-response(arr-res, "https://api.eu.onfido.com/v3.6", null).items)
+
+  // Non-2xx returns Err(HttpError)
+  bad-res HttpResponse({status: 500, headers: {}, body: {error: {type: "internal_error", message: "boom"}}})
+  assert(is-err(::api/page-from-response(bad-res, "https://api.eu.onfido.com/v3.6", "applicants")))
+}
+
+fake-applicant-page fn (url: Str): Map {
+  cond {
+    contains(url, "page=2") => {
+      {
+        items: [{id: "a3"}, {id: "a4"}],
+        next-link: "https://api.eu.onfido.com/v3.6/applicants?page=3"
+      }
+    }
+
+    contains(url, "page=3") => {
+      {items: [{id: "a5"}], next-link: null}
+    }
+    => {
+      {
+        items: [{id: "a1"}, {id: "a2"}],
+        next-link: "https://api.eu.onfido.com/v3.6/applicants?page=2"
+      }
+    }
+  }
+}
+
+test-collect-pages
+meta ["test"]
+fn () {
+  start "https://api.eu.onfido.com/v3.6/applicants?page=1"
+  all-items ::api/collect-pages(fake-applicant-page, start, 100)
+  assert-eq(["a1", "a2", "a3", "a4", "a5"], map(all-items, (x) { x.id }))
+
+  capped ::api/collect-pages(fake-applicant-page, start, 3)
+  assert-eq(["a1", "a2", "a3"], map(capped, (x) { x.id }))
+
+  assert-eq([], ::api/collect-pages(fake-applicant-page, start, 0), "limit 0 stops immediately")
+
+  // Empty page stops even if next-link is present
+  empty-loop ::api/collect-pages((u) { {items: [], next-link: `${u}&more=1`} }, start, 10)
+  assert-eq([], empty-loop)
+
+  // Self-referencing next-link stops instead of looping
+  cycle ::api/collect-pages((u) { {items: [{id: "x"}], next-link: u} }, start, 10)
+  assert-eq([{id: "x"}], cycle)
+
+  // First Err is returned immediately
+  failed ::api/collect-pages((u) {
+    if(contains(u, "page=2"), err("network error"), {items: [{id: "a1"}], next-link: "https://api.eu.onfido.com/v3.6/applicants?page=2"})
+  }, start, 10)
+  assert(is-err(failed), "error on page 2 propagates")
+}

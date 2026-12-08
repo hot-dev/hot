@@ -1,0 +1,15 @@
+::hot::pkg ns
+
+hot.pkg.freshdesk {
+  name: "hot.dev/freshdesk",
+  version: "0.1.0",
+  hot-min-version: "3.0.2",
+  description: "Freshdesk REST API v2 bindings for Hot. Tickets with RFC 5988 Link pagination and Freshdesk query search, replies and internal/public notes, conversations, ticket fields, contacts, companies, and agents. HTTP Basic API-key auth, per-call credentials, and PII-redacted errors.",
+  author: "Hot Dev",
+  email: "support@hot.dev",
+  license: "Apache-2.0",
+  tags: ["apps"],
+  deps: {},
+  src-paths: ["src/"],
+  test-paths: ["test/"]
+}

@@ -1,0 +1,15 @@
+::hot::pkg ns
+
+hot.pkg.sift {
+  name: "hot.dev/sift",
+  version: "0.1.0",
+  hot-min-version: "3.0.2",
+  description: "Sift fraud detection and trust & safety bindings for Hot: Events API v205, Labels API v205, Score API v205 (fetch, latest score, rescore, and normalized score parsing), Decisions API v3 (list, paginate, fetch, and apply decisions for users, orders, sessions, and content), Workflows API v3 run inspection, and X-Sift-Science-Signature webhook verification.",
+  author: "Hot Dev",
+  email: "support@hot.dev",
+  license: "Apache-2.0",
+  tags: ["compliance"],
+  deps: {},
+  src-paths: ["src/"],
+  test-paths: ["test/"]
+}

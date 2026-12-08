@@ -1,0 +1,59 @@
+::flagright::integration ns
+meta ["test"]
+
+// =============================================================================
+// Integration smoke tests (live Flagright sandbox, read-only)
+// =============================================================================
+// Requires FLAGRIGHT_API_KEY (sandbox key recommended); FLAGRIGHT_REGION /
+// FLAGRIGHT_ENV / FLAGRIGHT_BASE_URL are optional (default: sandbox).
+// Every test only reads; nothing is created or modified. Without credentials
+// each test records a skip and passes.
+// Run with: hot test -p pkg-integration-flagright
+
+::ctx ::flagright::integration::ctx
+
+test-unknown-transaction-returns-404
+meta ["test"] fn () {
+    cond {
+        not(::ctx/configured()) => { ::ctx/skip("FLAGRIGHT_API_KEY is not set") }
+        => {
+            missing-id `hot-integration-missing-${::hot::random/random-string(16)}`
+            out ::flagright::transactions/get-transaction(missing-id)
+            assert(is-err(out), "looking up a non-existent transaction returns an Err")
+            assert-eq(404, ::flagright::api/error-status(out), "non-existent transaction returns HTTP 404 (not 401)")
+        }
+    }
+}
+
+test-unknown-consumer-user-returns-404
+meta ["test"] fn () {
+    cond {
+        not(::ctx/configured()) => { ::ctx/skip("FLAGRIGHT_API_KEY is not set") }
+        => {
+            missing-id `hot-integration-missing-${::hot::random/random-string(16)}`
+            out ::flagright::users/get-consumer-user(missing-id)
+            assert(is-err(out), "looking up a non-existent consumer user returns an Err")
+            assert-eq(404, ::flagright::api/error-status(out), "non-existent user returns HTTP 404 (not 401)")
+        }
+    }
+}
+
+test-list-cases-or-permission-check
+meta ["test"] fn () {
+    cond {
+        not(::ctx/configured()) => { ::ctx/skip("FLAGRIGHT_API_KEY is not set") }
+        => {
+            out ::flagright::cases/list-cases({page: 1, pageSize: 5})
+            cond {
+                is-err(out) => {
+                    // Keys scoped strictly to FRAML API without Management API access return 403.
+                    status ::flagright::api/error-status(out)
+                    assert(eq(status, 403), `expected 200 or 403 for Management API cases (got ${status})`)
+                }
+                => {
+                    assert(is-map(out), "list-cases returns a response object")
+                }
+            }
+        }
+    }
+}

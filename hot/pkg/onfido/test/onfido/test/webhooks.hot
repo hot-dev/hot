@@ -1,0 +1,130 @@
+::onfido::test::webhooks ns
+meta ["test"]
+
+::webhooks ::onfido::webhooks
+
+// Vectors generated independently with Python's hmac module:
+//   hmac.new(b"onfido_whsec_test_token", body.encode("utf-8"), hashlib.sha256).hexdigest()
+SECRET "onfido_whsec_test_token"
+BODY """{"payload":{"resource_type":"check","action":"check.completed","object":{"id":"chk-123","status":"complete","completed_at_iso8601":"2026-06-08T12:00:00Z","href":"https://api.eu.onfido.com/v3.6/checks/chk-123"}}}"""
+SIG "8f98a85d370f350bdd7cd5bcae33d8cc16e772bff266c174ed6bcf9c8d936234"
+
+UTF8_BODY """{"payload":{"resource_type":"workflow_run","action":"workflow_run.completed","object":{"id":"wfr-1","status":"approved","completed_at_iso8601":"2026-06-08T12:05:00Z","href":"https://api.us.onfido.com/v3.6/workflow_runs/wfr-1"},"resource":{"id":"wfr-1","status":"approved","output":{"name":"José 日本"}}}}"""
+UTF8_SIG "70ceb9d00ab6667361d8cade8b33b471fbfa0d0c1f238c18700847bee951252e"
+
+request-with fn (sig: Str, body: Str): Map {
+  {headers: {"X-SHA2-Signature": sig}, body-raw: body}
+}
+
+test-python-vector-verifies
+meta ["test"]
+fn () {
+  assert(::webhooks/verify-signature(SIG, BODY, SECRET), "independent HMAC-SHA256 vector verifies")
+  assert(::webhooks/verify-request(request-with(SIG, BODY), SECRET), "request verification passes")
+  assert(::webhooks/verify-request({headers: {"x-sha2-signature": uppercase(SIG)}, body-raw: BODY}, SECRET), "case-insensitive header and hex")
+}
+
+test-bytes-and-utf8-body
+meta ["test"]
+fn () {
+  req {headers: {"x-sha2-signature": SIG}, body-raw: "ignored-when-bytes-present", body-bytes: Bytes(BODY)}
+  assert(::webhooks/verify-request(req, SECRET), "body-bytes are preferred by raw-body")
+
+  assert(::webhooks/verify-signature(UTF8_SIG, UTF8_BODY, SECRET), "UTF-8 Str body verifies")
+  assert(::webhooks/verify-signature(UTF8_SIG, Bytes(UTF8_BODY), SECRET), "UTF-8 Bytes body verifies")
+}
+
+test-tamper-wrong-secret-and-missing-headers-fail
+meta ["test"]
+fn () {
+  tampered replace(BODY, "complete", "withdrawn")
+  assert(not(::webhooks/verify-request(request-with(SIG, tampered), SECRET)), "tampered body fails")
+  assert(not(::webhooks/verify-request(request-with(SIG, BODY), "wrong_secret")), "wrong secret fails")
+  assert(not(::webhooks/verify-request({headers: {}, body-raw: BODY}, SECRET)), "missing signature fails")
+  assert(not(::webhooks/verify-request(request-with("", BODY), SECRET)), "empty signature fails")
+  assert(not(::webhooks/verify-request({headers: {"x-signature": SIG}, body-raw: BODY}, SECRET)), "wrong header name fails")
+  assert(not(::webhooks/verify-request(request-with("not-even-hex", BODY), SECRET)), "malformed hex fails")
+}
+
+test-empty-secret-fails-closed
+meta ["test"]
+fn () {
+  assert(not(::webhooks/verify-signature(SIG, BODY, "")), "empty secret fails closed")
+  assert(not(::webhooks/verify-signature(SIG, BODY, "   ")), "blank secret fails closed")
+  assert(not(::webhooks/verify-request(request-with(SIG, BODY), "")), "request fails closed on empty secret")
+}
+
+test-parse-event-and-construct-event
+meta ["test"]
+fn () {
+  e ::webhooks/construct-event(request-with(SIG, BODY), SECRET)
+  assert-eq("check", e.resource-type)
+  assert-eq("check.completed", e.action)
+  assert-eq("chk-123", e.object-id)
+  assert-eq("complete", e.status)
+  assert-eq("2026-06-08T12:00:00Z", e.completed-at)
+  assert-eq("https://api.eu.onfido.com/v3.6/checks/chk-123", e.href)
+  assert(is-null(e.workflow-run-id))
+
+  wf ::webhooks/construct-event(request-with(UTF8_SIG, UTF8_BODY), SECRET)
+  assert-eq("workflow_run", wf.resource-type)
+  assert-eq("workflow_run.completed", wf.action)
+  assert-eq("wfr-1", wf.object-id)
+  assert-eq("wfr-1", wf.workflow-run-id)
+  assert-eq("approved", wf.status)
+  assert-eq("José 日本", wf.resource.output.name)
+
+  // Task event exposes parent workflow_run_id
+  task-ev ::webhooks/parse-event({
+    payload: {
+      resource_type: "workflow_task",
+      action: "workflow_task.completed",
+      object: {
+        id: "task-1",
+        workflow_run_id: "wfr-99",
+        status: "completed",
+        completed_at: "2026-06-08T12:10:00Z"
+      }
+    }
+  })
+  assert-eq("wfr-99", task-ev.workflow-run-id)
+  assert-eq("2026-06-08T12:10:00Z", task-ev.completed-at)
+
+  // Bad signature and invalid JSON return Err
+  assert(is-err(::webhooks/construct-event(request-with("0000", BODY), SECRET)), "bad signature returns Err")
+  bad-json-sig ::hot::hmac/hmac-sha256(SECRET, "not-json")
+  assert(is-err(::webhooks/construct-event(request-with(bad-json-sig, "not-json"), SECRET)), "invalid JSON returns Err")
+
+  // Garbage into parse-event returns safe nulls
+  garbage ::webhooks/parse-event("not-json")
+  assert(is-null(garbage.action))
+  assert(is-null(garbage.object-id))
+}
+
+test-dedupe-key
+meta ["test"]
+fn () {
+  e ::webhooks/parse-event(BODY)
+  assert-eq("check|check.completed|chk-123|complete|2026-06-08T12:00:00Z", ::webhooks/dedupe-key(e))
+  assert-eq(::webhooks/dedupe-key(e), ::webhooks/dedupe-key(from-json(BODY)), "raw envelope and normalized event share key")
+
+  reopened ::webhooks/parse-event({
+    payload: {
+      resource_type: "check",
+      action: "check.reopened",
+      object: {id: "chk-123", status: "reopened", completed_at_iso8601: "2026-06-08T13:00:00Z"}
+    }
+  })
+  assert(ne(::webhooks/dedupe-key(e), ::webhooks/dedupe-key(reopened)), "distinct actions produce distinct keys")
+}
+
+test-verify-request-uses-ctx-webhook-token
+meta ["test"]
+fn () {
+  ::hot::ctx/set({"onfido.webhook.token": SECRET})
+  assert(::webhooks/verify-request(request-with(SIG, BODY)), "1-arity verify-request reads onfido.webhook.token")
+  e ::webhooks/construct-event(request-with(SIG, BODY))
+  assert-eq("check.completed", e.action)
+  assert-eq("chk-123", e.object-id)
+  ::hot::ctx/set({"onfido.webhook.token": null})
+}

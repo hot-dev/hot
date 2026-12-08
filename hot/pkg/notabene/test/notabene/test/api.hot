@@ -1,0 +1,548 @@
+::notabene::test::api ns
+meta ["test"]
+
+// Hermetic unit tests for ::notabene::api and root ::notabene constants/exports: no network calls.
+
+::api ::notabene::api
+::ctx ::hot::ctx
+::nb ::notabene
+::time ::hot::time
+
+HttpError ::notabene::api/HttpError
+HttpResponse ::hot::http/HttpResponse
+RequestOptions ::notabene::api/RequestOptions
+
+BLANK {access-token: ""}
+
+CTX_TOKEN {
+  "notabene.access.token": "tok_ctx_123",
+  "notabene.client.id": "cid_ctx",
+  "notabene.client.secret": "csec_ctx",
+  "notabene.env": "dev",
+  "notabene.vasp.did": "did:ethr:0xctx"
+}
+
+CTX_CLIENT {
+  "notabene.client.id": "cid_ctx",
+  "notabene.client.secret": "csec_ctx",
+  "notabene.env": "production",
+  "notabene.vasp.did": "did:ethr:0xprod"
+}
+
+refused fn (result: Result, key: Str): Bool {
+  and(is-err(result), contains(err-message(result), key), contains(err-message(result), "blank or null"))
+}
+
+// ============================================================================
+// Constants & top-level exports
+// ============================================================================
+
+test-constants
+meta ["test"] fn () {
+  assert-eq("https://api.notabene.id", ::nb/BASE_URL)
+  assert-eq("https://auth.notabene.id/oauth/token", ::nb/TOKEN_URL)
+  assert-eq("https://api.notabene.id", ::nb/AUDIENCE)
+  assert-eq("production", ::nb/DEFAULT_ENV)
+  assert-eq(50, ::nb/DEFAULT_PAGE_SIZE)
+
+  envs ::nb/ENVIRONMENTS
+  assert-eq("https://api.notabene.id", envs.production.base-url)
+  assert-eq("https://auth.notabene.id/oauth/token", envs.production.token-url)
+  assert-eq("https://api.notabene.id", envs.production.audience)
+  assert-eq("https://api.notabene.dev", envs.dev.base-url)
+  assert-eq("https://auth.notabene.dev/oauth/token", envs.dev.token-url)
+  assert-eq("https://api.notabene.dev", envs.dev.audience)
+  assert-eq(envs.dev, envs.sandbox)
+
+  assert(in("ACCEPTED", ::nb/TRANSFER_STATUSES))
+  assert(in("SENT", ::nb/OPEN_STATUSES))
+  assert(in("REJECTED", ::nb/TERMINAL_STATUSES))
+  assert(in("ACCEPTED", ::nb/READY_TO_SETTLE_STATUSES))
+  assert(in("CANCELLED", ::nb/HALTED_STATUSES))
+  assert(in("SANCTION_SCREENING", ::nb/REJECT_REASONS))
+}
+
+// ============================================================================
+// Environment & URL helpers
+// ============================================================================
+
+test-resolve-env
+meta ["test"] fn () {
+  prod ::api/resolve-env(null)
+  assert-eq("production", prod.env)
+  assert-eq("https://api.notabene.id", prod.base-url)
+  assert-eq("https://auth.notabene.id/oauth/token", prod.token-url)
+  assert-eq("https://api.notabene.id", prod.audience)
+
+  prod-alias ::api/resolve-env("PROD")
+  assert-eq("production", prod-alias.env)
+
+  dev ::api/resolve-env("dev")
+  assert-eq("dev", dev.env)
+  assert-eq("https://api.notabene.dev", dev.base-url)
+  assert-eq("https://auth.notabene.dev/oauth/token", dev.token-url)
+  assert-eq("https://api.notabene.dev", dev.audience)
+
+  dev-alias ::api/resolve-env("Development")
+  assert-eq("dev", dev-alias.env)
+
+  sbx ::api/resolve-env("sandbox")
+  assert-eq("sandbox", sbx.env)
+  assert-eq("https://api.notabene.dev", sbx.base-url)
+
+  bad ::api/resolve-env("staging")
+  assert(is-err(bad))
+  assert(contains(err-message(bad), "unknown environment"))
+}
+
+test-url-helpers
+meta ["test"] fn () {
+  assert-eq("https://api.notabene.id", ::api/normalize-url("  https://api.notabene.id/// "))
+  assert-eq("https://api.notabene.dev", ::api/normalize-url("api.notabene.dev/"))
+  assert-eq("http://localhost:8080", ::api/normalize-url("http://localhost:8080/"))
+
+  assert-eq("https://auth.notabene.dev/oauth/token", ::api/derive-token-url("https://api.notabene.dev"))
+  assert-eq("https://auth.notabene.id/oauth/token", ::api/derive-token-url("https://api.notabene.id"))
+  assert-eq("https://auth.notabene.id/oauth/token", ::api/derive-token-url("https://api.eu1.notabene.id"))
+  assert-eq("https://proxy.example.com/oauth/token", ::api/derive-token-url("https://proxy.example.com/"))
+}
+
+// ============================================================================
+// Auth resolution & security invariants
+// ============================================================================
+
+test-resolve-from-ctx-access-token
+meta ["test"] fn () {
+  cfg ::api/resolve-from({}, CTX_TOKEN)
+  assert-eq("access-token", cfg.flow)
+  assert-eq("tok_ctx_123", cfg.access-token)
+  assert-eq("dev", cfg.env)
+  assert-eq("https://api.notabene.dev", cfg.base-url)
+  assert-eq("https://auth.notabene.dev/oauth/token", cfg.token-url)
+  assert-eq("https://api.notabene.dev", cfg.audience)
+  assert-eq("did:ethr:0xctx", cfg.vasp-did)
+}
+
+test-resolve-from-ctx-client-credentials
+meta ["test"] fn () {
+  cfg ::api/resolve-from({}, CTX_CLIENT)
+  assert-eq("client-credentials", cfg.flow)
+  assert-eq("cid_ctx", cfg.client-id)
+  assert-eq("csec_ctx", cfg.client-secret)
+  assert-eq("production", cfg.env)
+  assert-eq("https://api.notabene.id", cfg.base-url)
+  assert-eq("https://auth.notabene.id/oauth/token", cfg.token-url)
+  assert-eq("https://api.notabene.id", cfg.audience)
+  assert-eq("did:ethr:0xprod", cfg.vasp-did)
+}
+
+test-resolve-from-opts-replaces-ctx-identity-and-isolates-tenant
+meta ["test"] fn () {
+  cfg ::api/resolve-from({client-id: "cid_tenant", client-secret: "sec_tenant"}, CTX_TOKEN)
+  assert-eq("client-credentials", cfg.flow)
+  assert-eq("cid_tenant", cfg.client-id)
+  assert-eq("sec_tenant", cfg.client-secret)
+  assert(is-null(cfg.access-token), "ctx access token is not mixed in")
+  assert-eq("production", cfg.env, "per-call creds default to production instead of inheriting ctx env")
+  assert-eq("https://api.notabene.id", cfg.base-url)
+  assert(is-null(cfg.vasp-did), "per-call creds do not inherit another tenant's ctx vasp-did")
+
+  dev-tenant ::api/resolve-from({client-id: "cid_t", client-secret: "sec_t", env: "dev", vasp-did: "did:ethr:0xt"}, CTX_CLIENT)
+  assert-eq("dev", dev-tenant.env)
+  assert-eq("https://api.notabene.dev", dev-tenant.base-url)
+  assert-eq("https://auth.notabene.dev/oauth/token", dev-tenant.token-url)
+  assert-eq("https://api.notabene.dev", dev-tenant.audience)
+  assert-eq("did:ethr:0xt", dev-tenant.vasp-did)
+
+  tok-alias ::api/resolve-from({token: "tok_alias"}, CTX_CLIENT)
+  assert-eq("access-token", tok-alias.flow)
+  assert-eq("tok_alias", tok-alias.access-token)
+
+  // Per-call credentials never inherit a custom ctx base-url
+  isolated ::api/resolve-from({access-token: "tok_tenant"}, {"notabene.base.url": "https://api.eu1.notabene.id"})
+  assert-eq(::nb/BASE_URL, isolated.base-url)
+  assert-eq(::nb/TOKEN_URL, isolated.token-url)
+}
+
+test-resolve-from-no-mixing-partial-opts-with-ctx
+meta ["test"] fn () {
+  id-only ::api/resolve-from({client-id: "cid_tenant"}, CTX_CLIENT)
+  assert(is-err(id-only))
+  assert(contains(err-message(id-only), "client-secret"))
+
+  secret-only ::api/resolve-from({client-secret: "sec_tenant"}, CTX_CLIENT)
+  assert(is-err(secret-only))
+  assert(contains(err-message(secret-only), "client-id"))
+}
+
+test-resolve-from-blank-or-null-opts-never-fall-back
+meta ["test"] fn () {
+  assert(refused(::api/resolve-from({access-token: ""}, CTX_TOKEN), "access-token"))
+  assert(refused(::api/resolve-from({access-token: null}, CTX_TOKEN), "access-token"))
+  assert(refused(::api/resolve-from({token: "   "}, CTX_TOKEN), "token"))
+  assert(refused(::api/resolve-from({client-id: ""}, CTX_CLIENT), "client-id"))
+  assert(refused(::api/resolve-from({client-id: "c", client-secret: null}, CTX_CLIENT), "client-secret"))
+  assert(refused(::api/resolve-from({env: " "}, CTX_TOKEN), "env"))
+  assert(refused(::api/resolve-from({vasp-did: null}, CTX_TOKEN), "vasp-did"))
+  assert(refused(::api/resolve-from({base-url: ""}, CTX_TOKEN), "base-url"))
+  assert(refused(::api/resolve-from({token-url: null}, CTX_CLIENT), "token-url"))
+  assert(refused(::api/resolve-from({audience: "  "}, CTX_CLIENT), "audience"))
+}
+
+test-resolve-from-per-call-url-requires-per-call-credentials
+meta ["test"] fn () {
+  base-only ::api/resolve-from({base-url: "https://api.eu1.notabene.id"}, CTX_TOKEN)
+  assert(is-err(base-only))
+  assert(contains(err-message(base-only), "base-url"))
+  assert(contains(err-message(base-only), "per-call credentials"))
+
+  tok-url-only ::api/resolve-from({token-url: "https://auth.example/oauth/token"}, CTX_CLIENT)
+  assert(is-err(tok-url-only))
+  assert(contains(err-message(tok-url-only), "token-url"))
+
+  aud-only ::api/resolve-from({audience: "https://api.eu1.notabene.id"}, CTX_CLIENT)
+  assert(is-err(aud-only))
+  assert(contains(err-message(aud-only), "audience"))
+
+  // With per-call credentials, custom base-url succeeds and derives token-url + audience
+  eu ::api/resolve-from({client-id: "eu_id", client-secret: "eu_sec", base-url: "https://api.eu1.notabene.id/"}, CTX_TOKEN)
+  assert-eq("https://api.eu1.notabene.id", eu.base-url)
+  assert-eq("https://auth.notabene.id/oauth/token", eu.token-url)
+  assert-eq("https://api.eu1.notabene.id", eu.audience)
+
+  explicit ::api/resolve-from({
+    client-id: "cid",
+    client-secret: "sec",
+    base-url: "https://proxy.example/",
+    token-url: "https://auth.example/oauth/token/",
+    audience: "https://custom.audience/"
+  }, {})
+  assert-eq("https://proxy.example", explicit.base-url)
+  assert-eq("https://auth.example/oauth/token", explicit.token-url)
+  assert-eq("https://custom.audience", explicit.audience)
+}
+
+test-resolve-from-missing-ctx-credentials
+meta ["test"] fn () {
+  none ::api/resolve-from({}, {})
+  assert(is-err(none))
+  assert(contains(err-message(none), "no credentials configured"))
+
+  only-id ::api/resolve-from({}, {"notabene.client.id": "cid"})
+  assert(is-err(only-id))
+  assert(contains(err-message(only-id), "notabene.client.secret"))
+
+  only-sec ::api/resolve-from({}, {"notabene.client.secret": "sec"})
+  assert(is-err(only-sec))
+  assert(contains(err-message(only-sec), "notabene.client.id"))
+}
+
+test-resolve-never-writes-opts-to-ctx
+meta ["test"] fn () {
+  cfg ::api/resolve(RequestOptions({access-token: "tok_ephemeral_1", base-url: "https://api.notabene.dev"}))
+  assert-eq("tok_ephemeral_1", cfg.access-token)
+  assert-eq("https://api.notabene.dev", cfg.base-url)
+  assert(ne("tok_ephemeral_1", ::ctx/get("notabene.access.token")))
+  assert(ne("https://api.notabene.dev", ::ctx/get("notabene.base.url")))
+}
+
+// ============================================================================
+// OAuth 2.0 client credentials & per-run token cache
+// ============================================================================
+
+test-build-token-request-uses-json-and-audience
+meta ["test"] fn () {
+  prod-creds ::api/resolve-from({client-id: "nb_id", client-secret: "nb_sec"}, {})
+  req ::api/build-token-request(prod-creds)
+  assert-eq("POST", req.method)
+  assert-eq("https://auth.notabene.id/oauth/token", req.url)
+  assert-eq("application/json", get(req.headers, "Content-Type"))
+  assert-eq("application/json", get(req.headers, "Accept"))
+  parsed from-json(req.body)
+  assert-eq("client_credentials", parsed.grant_type)
+  assert-eq("nb_id", parsed.client_id)
+  assert-eq("nb_sec", parsed.client_secret)
+  assert-eq("https://api.notabene.id", parsed.audience)
+
+  dev-creds ::api/resolve-from({client-id: "dev_id", client-secret: "dev_sec", env: "dev"}, {})
+  dev-req ::api/build-token-request(dev-creds)
+  assert-eq("https://auth.notabene.dev/oauth/token", dev-req.url)
+  assert-eq("https://api.notabene.dev", from-json(dev-req.body).audience)
+}
+
+test-parse-token-response
+meta ["test"] fn () {
+  ok-resp HttpResponse({
+    status: 200,
+    headers: {},
+    body: {access_token: "nb_jwt_abc", expires_in: 86400, token_type: "Bearer"}
+  })
+  minted ::api/parse-token-response(ok-resp, 1000)
+  assert-eq("nb_jwt_abc", minted.token)
+  assert-eq(87340, minted.expires-at)
+  assert-eq("Bearer", minted.token-type)
+
+  no-expiry ::api/parse-token-response(HttpResponse({status: 200, headers: {}, body: {access_token: "jwt_2"}}), 2000)
+  assert-eq(88340, no-expiry.expires-at)
+
+  missing-tok ::api/parse-token-response(HttpResponse({status: 200, headers: {}, body: {token_type: "Bearer"}}), 1000)
+  assert(is-err(missing-tok))
+
+  denied ::api/parse-token-response(HttpResponse({
+    status: 403,
+    headers: {},
+    body: {error: "access_denied", error_description: "Unauthorized"}
+  }), 1000)
+  assert(is-err(denied))
+  assert-eq(403, ::api/error-status(denied))
+  assert-eq("access_denied", err-value(denied).error-code)
+  assert(contains(err-value(denied).message, "access_denied: Unauthorized"))
+}
+
+test-token-cache-isolated-per-tenant-and-env
+meta ["test"] fn () {
+  tenant-a {client-id: "nb_a", client-secret: "nb_secret_a", env: "production"}
+  tenant-b {client-id: "nb_a", client-secret: "nb_secret_a", env: "dev"}
+  creds-a ::api/resolve-from(tenant-a, {})
+  creds-b ::api/resolve-from(tenant-b, {})
+  fp-a ::api/token-fingerprint(creds-a)
+  fp-b ::api/token-fingerprint(creds-b)
+  assert-eq(64, length(fp-a))
+  assert(ne(fp-a, fp-b), "prod and dev tokens never collide")
+  assert(not(contains(fp-a, "nb_secret_a")), "fingerprint never holds raw secret")
+  assert(not(contains(::api/cache-key(fp-a), "nb_secret_a")))
+
+  future add(::time/epoch-seconds(), 600)
+  ::ctx/set-secret(::api/cache-key(fp-a), {fingerprint: fp-a, expires-at: future, token: "cached_prod_jwt"})
+  ::ctx/set-secret(::api/cache-key(fp-b), {fingerprint: fp-b, expires-at: future, token: "cached_dev_jwt"})
+
+  assert-eq("cached_prod_jwt", ::api/access-token(creds-a))
+  assert-eq("cached_dev_jwt", ::api/access-token(creds-b))
+
+  ::api/invalidate(tenant-a)
+  assert(is-null(::ctx/get(::api/cache-key(fp-a))))
+  assert(is-some(::ctx/get(::api/cache-key(fp-b))), "invalidate only drops tenant-a")
+  ::api/invalidate(tenant-b)
+}
+
+test-cached-token-expiry-and-mismatch
+meta ["test"] fn () {
+  entry {fingerprint: "fp1", expires-at: 2000, token: "jwt_1"}
+  assert-eq("jwt_1", ::api/cached-token(entry, "fp1", 1999))
+  assert(is-null(::api/cached-token(entry, "fp1", 2000)), "at expiry is stale")
+  assert(is-null(::api/cached-token(entry, "fp1", 2500)), "after expiry is stale")
+  assert(is-null(::api/cached-token(entry, "fp2", 1500)), "wrong fingerprint")
+  assert(is-null(::api/cached-token(null, "fp1", 1500)))
+}
+
+// ============================================================================
+// Bodies, queries, path segments, and request building
+// ============================================================================
+
+test-compact-drops-nulls-recursively
+meta ["test"] fn () {
+  input {
+    transactionAsset: "ETH",
+    notes: null,
+    isTest: false,
+    page: 0,
+    empty: "",
+    nested: {keep: "x", drop: null, emptyMap: {}},
+    items: [{a: 1, b: null}, null, {c: ""}]
+  }
+
+  assert-eq({
+    transactionAsset: "ETH",
+    isTest: false,
+    page: 0,
+    empty: "",
+    nested: {keep: "x", emptyMap: {}},
+    items: [{a: 1}, {c: ""}]
+  }, ::api/compact(input))
+}
+
+test-query-string
+meta ["test"] fn () {
+  assert-eq("", ::api/query-string({}))
+  assert-eq("", ::api/query-string({q: null, badges: []}))
+  assert-eq(
+    "?per_page=50&fields=did%2Cname&all=true",
+    ::api/query-string({per_page: 50, fields: ["did", "name"], q: null, all: true})
+  )
+}
+
+test-seg
+meta ["test"] fn () {
+  assert-eq("did%3Aethr%3A0x46a7", ::api/seg("did:ethr:0x46a7"))
+  assert-eq("vasp%2F..%2Ftx", ::api/seg("vasp/../tx"))
+}
+
+test-build-request
+meta ["test"] fn () {
+  req ::api/build-request("post", "https://api.notabene.id/tx/create", {transactionAsset: "ETH", reason: null, isTest: false}, "jwt_abc")
+  assert-eq("POST", req.method)
+  assert-eq("https://api.notabene.id/tx/create", req.url)
+  assert-eq("Bearer jwt_abc", req.headers.Authorization)
+  assert-eq("application/json", get(req.headers, "Accept"))
+  assert-eq("application/json", get(req.headers, "Content-Type"))
+  assert-eq({transactionAsset: "ETH", isTest: false}, from-json(req.body))
+
+  get-req ::api/build-request("get", "https://api.notabene.id/tx/list", null, "jwt_abc")
+  assert-eq("GET", get-req.method)
+  assert-eq("", get-req.body)
+  assert(is-null(get(get-req.headers, "Content-Type")), "no body omits Content-Type")
+
+  all-null-body ::api/build-request("post", "https://api.notabene.id/tx/cancel", {reason: null}, "jwt_abc")
+  assert-eq("", all-null-body.body)
+  assert(is-null(get(all-null-body.headers, "Content-Type")), "empty compacted body omits Content-Type")
+}
+
+// ============================================================================
+// Errors, retry-after, retryability, and Travel Rule PII/secret redaction
+// ============================================================================
+
+test-http-error-parsing
+meta ["test"] fn () {
+  e-nested HttpError(HttpResponse({
+    status: 401,
+    headers: {},
+    body: {err: {name: "AuthError", message: "unauthorized"}}
+  }))
+  assert-eq(401, e-nested.status)
+  assert-eq("AuthError", e-nested.error-code)
+  assert-eq("notabene: HTTP 401: unauthorized", e-nested.message)
+
+  e-str HttpError(HttpResponse({
+    status: 400,
+    headers: {},
+    body: {err: "Unhandled error. ('Unsupported message type')"}
+  }))
+  assert-eq("notabene: HTTP 400: Unhandled error. ('Unsupported message type')", e-str.message)
+
+  e-val HttpError(HttpResponse({
+    status: 400,
+    headers: {},
+    body: {
+      statusCode: 400,
+      error: "Bad Request",
+      message: "Invalid request body",
+      errors: [{field: "originator", message: "originatorNameMissing"}]
+    }
+  }))
+  assert-eq("Bad Request", e-val.error-code)
+  assert-eq("notabene: HTTP 400: Invalid request body (originator: originatorNameMissing)", e-val.message)
+
+  e-rfc HttpError(HttpResponse({
+    status: 400,
+    headers: {},
+    body: "{\"title\":\"Bad Request\",\"detail\":\"Missing required parameter\"}"
+  }))
+  assert-eq("notabene: HTTP 400: Missing required parameter", e-rfc.message)
+}
+
+test-http-error-redacts-ivms101-pii-and-secrets
+meta ["test"] fn () {
+  e HttpError(HttpResponse({
+    status: 400,
+    headers: {},
+    body: {
+      message: "Customer ada@acme.com DOB 1990-01-31 SSN 123-45-6789 token Bearer secret_tok_1 jwt eyJhbGciOiJSUzI1NiJ9.eyJzdWIiOiIxIn0.sig_val",
+      client_secret: "nb_super_secret",
+      originator: {originatorPersons: [{naturalPerson: {name: "Ada Lovelace"}}]},
+      beneficiary: {accountNumber: ["0xsecret"]},
+      ivms101: {originator: {firstName: "Ada"}},
+      person: {dateOfBirth: "1990-01-31", nationalIdentifier: "AB123456", status: "INCOMPLETE"}
+    }
+  }))
+  assert(not(contains(e.message, "ada@acme.com")), "email redacted from message")
+  assert(not(contains(e.message, "1990-01-31")), "DOB redacted from message")
+  assert(not(contains(e.message, "123-45-6789")), "SSN redacted from message")
+  assert(not(contains(e.message, "secret_tok_1")), "Bearer token redacted from message")
+  assert(not(contains(e.message, "eyJhbGciOiJSUzI1NiJ9")), "JWT redacted from message")
+  assert-eq("[redacted]", e.body.client_secret)
+  assert-eq("[redacted]", e.body.originator)
+  assert-eq("[redacted]", e.body.beneficiary)
+  assert-eq("[redacted]", e.body.ivms101)
+  assert-eq("[redacted]", e.body.person.dateOfBirth)
+  assert-eq("[redacted]", e.body.person.nationalIdentifier)
+  assert-eq("INCOMPLETE", e.body.person.status)
+}
+
+test-retry-after-and-retryability
+meta ["test"] fn () {
+  e429 HttpError(HttpResponse({status: 429, headers: {"Retry-After": "30"}, body: {err: {message: "Rate limited"}}}))
+  assert-eq(30, e429.retry-after)
+  assert-eq(30, ::api/retry-after(e429))
+  assert-eq(30, ::api/retry-after(err(e429)))
+  assert-eq(30, ::api/retry-after({"Retry-After": "30"}))
+  assert(is-null(::api/retry-after({"Retry-After": "later"})))
+  assert(is-null(::api/retry-after({"Retry-After": "-1"})))
+
+  assert(::api/is-retryable(err(e429)), "429 is retryable")
+  assert(::api/is-retryable(err({status: 408})), "408 is retryable")
+  assert(::api/is-retryable(err({status: 500})), "500 is retryable")
+  assert(::api/is-retryable(err({status: 502})), "502 is retryable")
+  assert(::api/is-retryable(err({status: 503})), "503 is retryable")
+  assert(::api/is-retryable(err({status: 504})), "504 is retryable")
+
+  assert(not(::api/is-retryable(err({status: 400}))), "400 is not retryable")
+  assert(not(::api/is-retryable(err({status: 401}))), "401 is not retryable")
+  assert(not(::api/is-retryable(err({status: 403}))), "403 is not retryable")
+  assert(not(::api/is-retryable(err({status: 404}))), "404 is not retryable")
+  assert(not(::api/is-retryable(err({status: 422}))), "422 is not retryable")
+  assert(not(::api/is-retryable(err("connection refused"))), "transport error is not HTTP retryable")
+}
+
+// ============================================================================
+// Page pagination over fake fetchers
+// ============================================================================
+
+fake-tx-fetch fn (page: Int, per-page: Int): Map {
+  cond {
+    eq(page, 0) => { {transactions: [{id: "tx-1"}, {id: "tx-2"}], paginateInfo: {totalPages: 3}} }
+    eq(page, 1) => { {transactions: [{id: "tx-3"}, {id: "tx-4"}], paginateInfo: {totalPages: 3}} }
+    => { {transactions: [{id: "tx-5"}], paginateInfo: {totalPages: 3}} }
+  }
+}
+
+fake-vasp-fetch fn (page: Int, per-page: Int): Map {
+  cond {
+    eq(page, 0) => { {vasps: [{did: "did:1"}, {did: "did:2"}], pagination: {page: 0, per_page: per-page, total: 3}} }
+    => { {vasps: [{did: "did:3"}], pagination: {page: 1, per_page: per-page, total: 3}} }
+  }
+}
+
+test-collect-pages
+meta ["test"] fn () {
+  all-txs ::api/collect-pages(fake-tx-fetch, "transactions", 0, 2)
+  assert-eq(["tx-1", "tx-2", "tx-3", "tx-4", "tx-5"], map(all-txs, (t) { t.id }))
+
+  limited ::api/collect-pages(fake-tx-fetch, "transactions", 0, 2, 3)
+  assert-eq(["tx-1", "tx-2", "tx-3"], map(limited, (t) { t.id }))
+
+  vasps ::api/collect-pages(fake-vasp-fetch, "vasps", 0, 2, 10)
+  assert-eq(["did:1", "did:2", "did:3"], map(vasps, (v) { v.did }))
+
+  // No pagination metadata: falls back to short-page check
+  no-meta ::api/collect-pages((p, sz) {
+    if(eq(p, 0), {transactions: [{id: "a"}, {id: "b"}]}, {transactions: [{id: "c"}]})
+  }, "transactions", 0, 2, 10)
+  assert-eq(["a", "b", "c"], map(no-meta, (t) { t.id }))
+
+  // Zero limit short-circuits without calling fetcher
+  zero ::api/collect-pages((p, sz) { err("should not run") }, "transactions", 0, 2, 0)
+  assert-eq([], zero)
+
+  // Error on page 2 propagates immediately
+  failed ::api/collect-pages((p, sz) {
+    if(eq(p, 0), {transactions: [{id: "a"}], paginateInfo: {totalPages: 2}}, err("page 2 failed"))
+  }, "transactions", 0, 2, 10)
+  assert(is-err(failed))
+}
+
+test-escape-hatch-opts
+meta ["test"] fn () {
+  assert(refused(::api/send("GET", "/tx/list", {}, null, BLANK), "access-token"))
+  assert(refused(::api/call("GET", "/tx/list", {}, BLANK), "access-token"))
+  assert(refused(::nb/call("POST", "/tx/update", {id: "tx-1"}, BLANK), "access-token"))
+}

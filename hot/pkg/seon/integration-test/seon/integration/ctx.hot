@@ -1,0 +1,25 @@
+::seon::integration::ctx ns
+
+::env ::hot::env
+
+// Credentials and regional settings for the seon integration suite, from
+// environment variables. Unset variables are omitted so missing credentials
+// behave identically to an unconfigured project.
+::hot::ctx/set(filter-vals({
+    "seon.api.key": ::env/get("SEON_API_KEY", ""),
+    "seon.region": ::env/get("SEON_REGION", ""),
+    "seon.base.url": ::env/get("SEON_BASE_URL", "")
+}, (v) { not(is-empty(v)) }))
+
+configured
+meta {doc: """True when SEON_API_KEY is set."""}
+fn (): Bool {
+  is-some(::hot::ctx/get("seon.api.key"))
+}
+
+skip
+meta {doc: """Record a skip and pass."""}
+fn (why: Str): Bool {
+  println(`seon integration: ${why} - skipping`)
+  assert(true, `skipped: ${why}`)
+}

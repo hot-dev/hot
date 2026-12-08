@@ -1,0 +1,30 @@
+::sift::integration::ctx ns
+
+::env ::hot::env
+
+// Credentials for the sift integration suite. Unset environment variables are
+// skipped entirely, so absent credentials behave exactly as if never configured.
+::hot::ctx/set(filter-vals({
+  "sift.api.key": ::env/get("SIFT_API_KEY", ""),
+  "sift.account.id": ::env/get("SIFT_ACCOUNT_ID", ""),
+  "sift.base.url": ::env/get("SIFT_BASE_URL", "")
+}, (v) { not(is-empty(v)) }))
+
+configured-v3
+meta {doc: """True when both SIFT_API_KEY and SIFT_ACCOUNT_ID are set."""}
+fn (): Bool {
+  and(is-some(::hot::ctx/get("sift.api.key")), is-some(::hot::ctx/get("sift.account.id")))
+}
+
+configured-score
+meta {doc: """True when SIFT_API_KEY and SIFT_TEST_USER_ID are set."""}
+fn (): Bool {
+  and(is-some(::hot::ctx/get("sift.api.key")), not(is-empty(::env/get("SIFT_TEST_USER_ID", ""))))
+}
+
+skip
+meta {doc: """Record a skip and pass."""}
+fn (why: Str): Bool {
+  println(`sift integration: ${why} - skipping`)
+  assert(true, `skipped: ${why}`)
+}

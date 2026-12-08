@@ -1,0 +1,50 @@
+::onfido::integration ns
+meta ["test"]
+
+// =============================================================================
+// Integration smoke tests (live Onfido sandbox, read-only)
+// =============================================================================
+// Requires ONFIDO_API_TOKEN (a sandbox token: api_sandbox.*, api_sandbox_us.*,
+// or api_sandbox_ca.*). Optional: ONFIDO_REGION, ONFIDO_BASE_URL.
+// Every test only reads. Without credentials, each test records a skip and
+// passes.
+
+::ctx ::onfido::integration::ctx
+::applicants ::onfido::applicants
+::checks ::onfido::checks
+::workflows ::onfido::workflows
+
+test-list-applicants
+meta ["test"]
+fn () {
+  cond {
+    not(::ctx/configured()) => { ::ctx/skip("ONFIDO_API_TOKEN is not set") }
+    => {
+      page ::applicants/list-applicants({page: 1, per_page: 2})
+      assert(is-vec(page.applicants), "list-applicants returns an applicants vector")
+      cond {
+        is-empty(page.applicants) => { assert(true, "empty sandbox account") }
+        => {
+          first-app first(page.applicants)
+          fetched ::applicants/get-applicant(first-app.id)
+          assert-eq(first-app.id, fetched.id)
+
+          docs ::checks/list-documents(first-app.id)
+          assert(is-vec(docs.documents), "list-documents returns a documents vector")
+        }
+      }
+    }
+  }
+}
+
+test-list-workflow-runs
+meta ["test"]
+fn () {
+  cond {
+    not(::ctx/configured()) => { ::ctx/skip("ONFIDO_API_TOKEN is not set") }
+    => {
+      runs ::workflows/list-workflow-runs({page: 1})
+      assert(or(is-vec(runs), is-map(runs)), "list-workflow-runs returns a JSON collection")
+    }
+  }
+}

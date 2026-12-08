@@ -1,0 +1,111 @@
+::notabene::test::vasps ns
+meta ["test"]
+
+// Hermetic unit tests for ::notabene::vasps: no network calls.
+
+::api ::notabene::api
+::nb ::notabene
+::vasps ::notabene::vasps
+
+BLANK {access-token: ""}
+
+refused fn (result: Result, key: Str): Bool {
+  and(is-err(result), contains(err-message(result), key), contains(err-message(result), "blank or null"))
+}
+
+test-search-vasps-request
+meta ["test"] fn () {
+  spec ::vasps/search-vasps-request({
+    q: "HelloCrypto",
+    badges: ["notabene"],
+    fields: ["did", "name", "verificationStatus", "country"],
+    page: 0,
+    per_page: 50,
+    all: false,
+    records: null
+  })
+
+  assert-eq("GET", spec.method)
+  assert-eq("/tf/simple/vasps", spec.path)
+  assert-eq("HelloCrypto", spec.query.q)
+  assert-eq(50, spec.query.per_page)
+  assert-eq(false, spec.query.all)
+  assert(not(in("records", keys(spec.query))), "null param omitted")
+  assert(is-null(spec.body))
+
+  qs ::api/query-string(spec.query)
+  assert(contains(qs, "q=HelloCrypto"))
+  assert(contains(qs, "fields=did%2Cname%2CverificationStatus%2Ccountry"))
+  assert(contains(qs, "badges=notabene"))
+
+  // Validation guards
+  assert(is-err(::vasps/search-vasps-request({page: -1})))
+  assert(is-err(::vasps/search-vasps-request({per_page: 0})))
+  assert(is-err(::vasps/search-vasps-request({records: 0})))
+}
+
+test-get-vasp-request
+meta ["test"] fn () {
+  did "did:ethr:0x46a7ed5813ce735387df2bfb245bd7722e0de992"
+  spec ::vasps/get-vasp-request(did)
+  assert-eq("GET", spec.method)
+  assert-eq("/tf/simple/vasps/did%3Aethr%3A0x46a7ed5813ce735387df2bfb245bd7722e0de992", spec.path)
+  assert-eq({}, spec.query)
+  assert(is-null(spec.body))
+
+  with-fields ::vasps/get-vasp-request(did, {fields: "all", unused: null})
+  assert-eq({fields: "all"}, with-fields.query)
+
+  traversal ::vasps/get-vasp-request("did:ethr:../other")
+  assert-eq("/tf/simple/vasps/did%3Aethr%3A..%2Fother", traversal.path)
+
+  assert(is-err(::vasps/get-vasp-request("")))
+  assert(is-err(::vasps/get-vasp-request("   ")))
+}
+
+test-parse-vasp
+meta ["test"] fn () {
+  parsed ::vasps/parse-vasp({
+    did: "did:ethr:0x46a7ed5813ce735387df2bfb245bd7722e0de992",
+    name: "HelloCrypto",
+    verificationStatus: "VERIFIED",
+    country: "AE",
+    website: "https://hellocrypto.invalid",
+    isRegulated: "YES",
+    pii_didkey: "did:key:z6Mk...",
+    badges: ["notabene", "trisa"]
+  })
+
+  assert-eq("did:ethr:0x46a7ed5813ce735387df2bfb245bd7722e0de992", parsed.did)
+  assert-eq("HelloCrypto", parsed.name)
+  assert-eq("VERIFIED", parsed.verification-status)
+  assert-eq("AE", parsed.country)
+  assert-eq("https://hellocrypto.invalid", parsed.website)
+  assert-eq("YES", parsed.is-regulated)
+  assert-eq("did:key:z6Mk...", parsed.pii-didkey)
+  assert-eq(["notabene", "trisa"], parsed.badges)
+  assert-eq(true, parsed.verified)
+
+  unverified ::vasps/parse-vasp({did: "did:ethr:0x99", verificationStatus: "UNVERIFIED", piiDidkey: "did:key:alt"})
+  assert-eq(false, unverified.verified)
+  assert-eq("did:key:alt", unverified.pii-didkey)
+  assert-eq([], unverified.badges)
+
+  empty ::vasps/parse-vasp(null)
+  assert(is-null(empty.did))
+  assert-eq(false, empty.verified)
+  assert-eq({}, empty.raw)
+}
+
+test-opts-reach-vasp-functions
+meta ["test"] fn () {
+  assert(refused(::vasps/search-vasps({}, BLANK), "access-token"))
+  assert(refused(::vasps/list-all-vasps({}, 5, BLANK), "access-token"))
+  assert(refused(::vasps/get-vasp("did:ethr:0x1", BLANK), "access-token"))
+  assert(is-err(::vasps/get-vasp("")))
+
+  // Top-level convenience re-exports
+  assert(refused(::nb/search-vasps({}, BLANK), "access-token"))
+  assert(refused(::nb/list-all-vasps({}, 5, BLANK), "access-token"))
+  assert(refused(::nb/get-vasp("did:ethr:0x1", BLANK), "access-token"))
+}

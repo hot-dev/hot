@@ -1,0 +1,413 @@
+::sift::webhooks ns
+meta {
+    ctx: {"sift.webhook.secret": {required: false}},
+    doc: """
+    Sift webhook verification (`X-Sift-Science-Signature`) and event
+    normalization.
+
+    Sift signs every Decision and Workflow webhook delivery with an HMAC of the
+    raw HTTP request body using your account's active Webhook Signature Key
+    (Sift Console → Developer → API Keys → Signature Keys), sent in the
+    `X-Sift-Science-Signature` header formatted as `sha256=<hex>` (default) or
+    `sha1=<hex>` (legacy).
+
+    **Replay protection and deduplication.** Sift does not send a separate
+    timestamp header, so `verify-request` verifies the raw body signature in
+    constant time by default. Because the JSON payload includes a signed `time`
+    (Unix milliseconds), callers who want a replay window can pass
+    `{max-age-seconds: 300}` (or `{tolerance-ms: 300000}`) to `verify-request`
+    / `construct-event`, and should always dedupe deliveries with
+    `dedupe-key(event)`.
+    """
+}
+
+::ctx ::hot::ctx
+::hmac ::hot::hmac
+::time ::hot::time
+
+header ::sift::api/header
+parse-int ::sift::api/parse-int
+
+SIGNATURE_HEADER
+meta {
+    doc: """
+    HTTP header carrying Sift's HMAC webhook signature (`sha256=<hex>` or
+    `sha1=<hex>`).
+
+    **Example**
+
+    ```hot
+    ::sift::webhooks/SIGNATURE_HEADER  // "X-Sift-Science-Signature"
+    ```
+    """
+}
+"X-Sift-Science-Signature"
+
+SUPPORTED_ALGORITHMS
+meta {
+    doc: """
+    HMAC algorithms accepted in `X-Sift-Science-Signature` by default:
+    `["sha256", "sha1"]`. Pass `{algorithms: ["sha256"]}` to `verify-request`
+    to reject legacy SHA-1 signatures.
+
+    **Example**
+
+    ```hot
+    in("sha256", ::sift::webhooks/SUPPORTED_ALGORITHMS)  // true
+    ```
+    """
+}
+["sha256", "sha1"]
+
+plain-map
+meta {no-doc: true}
+fn (value: Any): Map {
+  cond {
+    not(is-map(value)) => { {} }
+    => { reduce(keys(value), (acc, k) { assoc(acc, k, get(value, k)) }, {}) }
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Signature verification
+// ---------------------------------------------------------------------------
+
+parse-signature
+meta {
+    doc: """
+    Parse an `X-Sift-Science-Signature` header (`"sha256=<hex>"` or
+    `"sha1=<hex>"`) into `{algorithm, digest}`, or `null` when missing,
+    malformed, or naming an unsupported algorithm.
+
+    **Example**
+
+    ```hot
+    ::sift::webhooks/parse-signature("sha256=abcdef0123")
+    // {algorithm: "sha256", digest: "abcdef0123"}
+
+    ::sift::webhooks/parse-signature("md5=abcdef")  // null
+    ```
+    """
+}
+fn (header-value: Any): Map? {
+  cond {
+    not(is-str(header-value)) => { null }
+    => {
+      cleaned trim(header-value)
+      parts split(cleaned, "=")
+      cond {
+        ne(length(parts), 2) => { null }
+        => {
+          alg lowercase(trim(parts[0]))
+          digest lowercase(trim(parts[1]))
+          cond {
+            not(in(alg, SUPPORTED_ALGORITHMS)) => { null }
+            is-empty(digest) => { null }
+            => { {algorithm: alg, digest: digest} }
+          }
+        }
+      }
+    }
+  }
+}
+
+verify-signature
+meta {
+    doc: """
+    Verify an `X-Sift-Science-Signature` value (`sha256=<hex>` or `sha1=<hex>`)
+    over `raw-body` in constant time using `::hot::hmac/hmac-verify-hex`. Fails
+    closed on an empty or blank `secret`, a malformed signature, or an
+    algorithm not in `allowed` (default `SUPPORTED_ALGORITHMS`). Masks `secret`
+    in call records.
+
+    **Example**
+
+    ```hot
+    body "{\"entity\":{\"type\":\"user\",\"id\":\"u1\"},\"decision\":{\"id\":\"block\"},\"time\":1700000000000}"
+    sig `sha256=${::hot::hmac/hmac-sha256("wh-secret", body)}`
+    ::sift::webhooks/verify-signature("wh-secret", body, sig)  // true
+    ```
+    """
+}
+fn
+(secret: Str, raw-body: Str | Bytes, sig-header: Str?): Bool {
+  verify-signature(secret, raw-body, sig-header, SUPPORTED_ALGORITHMS)
+},
+(secret: Str, raw-body: Str | Bytes, sig-header: Str?, allowed: Vec): Bool {
+  parsed parse-signature(sig-header)
+  cond {
+    // An empty key would make every signature forgeable: fail closed.
+    is-empty(trim(secret)) => { false }
+    is-null(parsed) => { false }
+    not(in(parsed.algorithm, allowed)) => { false }
+    => {
+      ::ctx/mark-secret(secret)
+      ::hmac/hmac-verify-hex(secret, raw-body, parsed.digest, parsed.algorithm)
+    }
+  }
+}
+
+tolerance-ms-of
+meta {no-doc: true}
+fn (options: Map): Int? {
+  ms parse-int(get(options, "tolerance-ms"))
+  secs parse-int(or(get(options, "max-age-seconds"), get(options, "tolerance-seconds")))
+  cond {
+    is-some(ms) => { ms }
+    is-some(secs) => { mul(secs, 1000) }
+    => { null }
+  }
+}
+
+within-replay-window
+meta {no-doc: true}
+fn (raw-body: Str | Bytes, options: Map): Bool {
+  tol tolerance-ms-of(options)
+  cond {
+    is-null(tol) => { true }
+    lt(tol, 0) => { false }
+    => {
+      payload payload-of(if(is-bytes(raw-body), Str(raw-body), raw-body))
+      event-ms parse-int(get(payload, "time"))
+      now-ms or(parse-int(get(options, "now-ms")), ::time/epoch-millis(::time/now()))
+      cond {
+        is-null(event-ms) => { false }
+        => { lte(abs(sub(now-ms, event-ms)), tol) }
+      }
+    }
+  }
+}
+
+verify-request
+meta {
+    ctx: {"sift.webhook.secret": {required: false}},
+    doc: """
+    Verify an inbound Sift webhook request by checking `X-Sift-Science-Signature`
+    against `::hot::http/raw-body(request)` in constant time.
+
+    Uses `sift.webhook.secret` by default (halting if unset), or an explicit
+    `secret` (an empty explicit secret fails closed and returns `false`).
+    Optional `options`:
+    - `algorithms`: allowed HMAC algorithms (default `["sha256", "sha1"]`; pass
+      `["sha256"]` to refuse legacy SHA-1)
+    - `max-age-seconds` / `tolerance-ms`: enforce a replay window against the
+      signed payload's `time` field (Unix ms)
+    - `now-ms`: explicit reference timestamp in ms for deterministic testing
+
+    **Example**
+
+    ```hot
+    sift-webhook
+    meta {webhook: {service: "sift", path: "/sift/webhook"}, secret-headers: ["x-sift-science-signature"]}
+    fn (request) {
+      cond {
+        not(::sift::webhooks/verify-request(request)) => {
+          ::hot::http/HttpResponse({status: 401, body: "invalid signature"})
+        }
+        => {
+          event ::sift::webhooks/parse-event(request)
+          ::hot::http/HttpResponse({status: 200, body: {received: event.decision-id}})
+        }
+      }
+    }
+    ```
+    """
+}
+fn
+(request: Map): Bool {
+  secret or(::ctx/get("sift.webhook.secret"), "")
+  if(is-empty(trim(secret)),
+    fail("sift.webhook.secret is not set. Add your Sift Webhook Signature Key (Developer -> API Keys -> Signature Keys) in Context Variables to verify webhook requests."))
+  verify-request(request, secret, {})
+},
+(request: Map, secret: Str): Bool {
+  verify-request(request, secret, {})
+},
+(request: Map, secret: Str, options: Map): Bool {
+  opts if(is-map(options), plain-map(options), {})
+  headers or(get(request, "headers"), {})
+  sig header(headers, "x-sift-science-signature")
+  allowed or(get(opts, "algorithms"), SUPPORTED_ALGORITHMS)
+  raw ::hot::http/raw-body(request)
+  and(
+    verify-signature(secret, raw, sig, allowed),
+    within-replay-window(raw, opts)
+  )
+}
+
+// ---------------------------------------------------------------------------
+// Event parsing & deduplication
+// ---------------------------------------------------------------------------
+
+payload-of
+meta {
+    doc: """
+    Extract the decoded JSON payload Map from a webhook request, a body Map, or
+    a JSON string. Returns `{}` for anything that is not a JSON object.
+
+    **Example**
+
+    ```hot
+    ::sift::webhooks/payload-of("{\"entity\":{\"type\":\"user\",\"id\":\"u1\"}}")
+    // {entity: {type: "user", id: "u1"}}
+
+    ::sift::webhooks/payload-of("not json")  // {}
+    ```
+    """
+}
+fn (source: Any): Map {
+  cond {
+    is-map(source) => {
+      body get(source, "body")
+      cond {
+        or(is-some(get(source, "decision")), or(is-some(get(source, "action")), is-some(get(source, "entity")))) => { source }
+        is-map(body) => { body }
+        is-str(body) => { payload-of(body) }
+        is-some(get(source, "body-raw")) => { payload-of(get(source, "body-raw")) }
+        is-bytes(get(source, "body-bytes")) => { payload-of(Str(get(source, "body-bytes"))) }
+        => { source }
+      }
+    }
+
+    is-bytes(source) => { payload-of(Str(source)) }
+
+    is-str(source) => {
+      parsed from-json(source)
+      match parsed {
+        Result.Err => { {} }
+        Map => { parsed }
+        _ => { {} }
+      }
+    }
+    => { {} }
+  }
+}
+
+parse-event
+meta {
+    doc: """
+    Normalize a Sift Decision or Workflow/Action webhook into a flat Map:
+    `{kind, id, entity-type, entity-id, decision-id, action-id, time, triggers,
+    payload}`. Accepts the inbound request Map, its decoded body Map, or the
+    raw JSON string. Always verify the request first with `verify-request`.
+
+    **Example**
+
+    ```hot
+    event ::sift::webhooks/parse-event({
+      entity: {type: "user", id: "soju12345"},
+      decision: {id: "block-user"},
+      time: 1461963439151
+    })
+    event.kind  // "decision"
+    event.entity-id  // "soju12345"
+    event.decision-id  // "block-user"
+    ```
+    """
+}
+fn (source: Any): Map {
+  p payload-of(source)
+  entity if(is-map(get(p, "entity")), get(p, "entity"), {})
+  decision if(is-map(get(p, "decision")), get(p, "decision"), null)
+  action if(is-map(get(p, "action")), get(p, "action"), null)
+  kind cond {
+    is-some(decision) => { "decision" }
+    is-some(action) => { "action" }
+    => { null }
+  }
+
+  dec-id cond {
+    is-some(decision) => { get(decision, "id") }
+    is-some(action) => { get(action, "id") }
+    => { null }
+  }
+
+  raw-triggers get(p, "triggers")
+  {
+    kind: kind,
+    id: get(p, "id"),
+    entity-type: get(entity, "type"),
+    entity-id: get(entity, "id"),
+    decision-id: dec-id,
+    action-id: if(is-some(action), get(action, "id"), null),
+    time: parse-int(get(p, "time")),
+    triggers: if(is-vec(raw-triggers), raw-triggers, []),
+    payload: p
+  }
+}
+
+construct-event
+meta {
+    ctx: {"sift.webhook.secret": {required: false}},
+    doc: """
+    Verify an inbound Sift webhook request (see `verify-request`) and return
+    the normalized event (see `parse-event`), or `Err` when verification fails
+    or the body is not a JSON object.
+
+    **Example**
+
+    ```hot
+    event ::sift::webhooks/construct-event(request, "wh-secret")
+    if(is-err(event), ::hot::http/HttpResponse({status: 401, body: "invalid"}), ::hot::http/HttpResponse({status: 200, body: {ok: true}}))
+    ```
+    """
+}
+fn
+(request: Map): Map {
+  secret or(::ctx/get("sift.webhook.secret"), "")
+  if(is-empty(trim(secret)),
+    fail("sift.webhook.secret is not set. Add your Sift Webhook Signature Key (Developer -> API Keys -> Signature Keys) in Context Variables to verify webhook requests."))
+  construct-event(request, secret, {})
+},
+(request: Map, secret: Str): Map {
+  construct-event(request, secret, {})
+},
+(request: Map, secret: Str, options: Map): Map {
+  cond {
+    not(verify-request(request, secret, options)) => { err("Sift webhook signature verification failed") }
+    => {
+      raw ::hot::http/raw-body(request)
+      parsed payload-of(if(is-bytes(raw), Str(raw), raw))
+      if(is-empty(parsed), err("Sift webhook body is not a JSON object"), parse-event(parsed))
+    }
+  }
+}
+
+dedupe-key
+meta {
+    doc: """
+    Compute a deterministic idempotency key for a Sift webhook delivery (from
+    either a `parse-event` Map or a raw webhook payload), joining the non-null
+    identifying parts (`kind`, `id`, `entity-type`, `entity-id`, `decision-id`,
+    `time`) with `|`. Pure.
+
+    **Example**
+
+    ```hot
+    ::sift::webhooks/dedupe-key({
+      kind: "decision",
+      entity-type: "user",
+      entity-id: "soju12345",
+      decision-id: "block-user",
+      time: 1461963439151
+    })
+    // "decision|user|soju12345|block-user|1461963439151"
+    ```
+    """
+}
+fn (event: Map): Str {
+  normalized cond {
+    or(in("entity-id", keys(event)), in("decision-id", keys(event))) => { event }
+    => { parse-event(event) }
+  }
+
+  parts [
+    get(normalized, "kind"),
+    get(normalized, "id"),
+    get(normalized, "entity-type"),
+    get(normalized, "entity-id"),
+    get(normalized, "decision-id"),
+    get(normalized, "time")
+  ]
+  join(map(filter(parts, is-some), (v) { Str(v) }), "|")
+}

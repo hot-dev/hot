@@ -1,0 +1,1025 @@
+::notabene::transfers ns
+meta {
+    doc: """
+    Notabene Travel Rule transfer lifecycle bindings (`/tx/*`): listing and
+    paginating transfers, fetching transfer details, pre-flight validation,
+    creating transfers, performing compliance actions (`approve`, `decline`,
+    `reject`, `confirm`, `cancel`), and normalizing responses with
+    `parse-transfer`.
+
+    Every API-calling function accepts an optional trailing `opts` Map for
+    per-call credentials and environment overrides (see `::notabene::api/resolve`).
+    When `vaspDID` (for `list-transfers` / `list-all-transfers`) or
+    `originatorVASPdid` (for `validate-transfer` / `create-transfer`) is
+    omitted from the request Map, the resolved `vasp-did` (`opts.vasp-did` or
+    `notabene.vasp.did`) is filled in automatically.
+
+    Travel Rule payloads carry IVMS101 originator and beneficiary PII.
+    `::notabene::api/HttpError` redacts sensitive keys and patterns from
+    errors, and local validation errors never echo submitted PII values.
+    """
+}
+
+::api ::notabene::api
+
+require-id ::notabene::api/require-id
+
+// ---------------------------------------------------------------------------
+// Constants
+// ---------------------------------------------------------------------------
+
+TRANSFER_STATUSES
+meta {
+    doc: """
+    Documented Notabene Travel Rule transfer statuses (open: Notabene may
+    introduce additional states).
+
+    **Example**
+
+    ```hot
+    in("ACCEPTED", ::notabene::transfers/TRANSFER_STATUSES)  // true
+    ```
+    """
+}
+[
+  "NEW",
+  "SENT",
+  "ACK",
+  "ACCEPTED",
+  "DECLINED",
+  "REJECTED",
+  "CANCELLED",
+  "NOT_READY",
+  "INCOMPLETE",
+  "WAITING_FOR_INFORMATION",
+  "SAVED",
+  "DELETED"
+]
+
+OPEN_STATUSES
+meta {
+    doc: """
+    Active transfer statuses that have not yet reached a terminal outcome.
+
+    **Example**
+
+    ```hot
+    in("SENT", ::notabene::transfers/OPEN_STATUSES)  // true
+    ```
+    """
+}
+[
+  "NEW",
+  "SENT",
+  "ACK",
+  "NOT_READY",
+  "INCOMPLETE",
+  "WAITING_FOR_INFORMATION",
+  "SAVED"
+]
+
+TERMINAL_STATUSES
+meta {
+    doc: """
+    Terminal transfer statuses that will not transition further.
+
+    **Example**
+
+    ```hot
+    in("ACCEPTED", ::notabene::transfers/TERMINAL_STATUSES)  // true
+    ```
+    """
+}
+["ACCEPTED", "DECLINED", "REJECTED", "CANCELLED", "DELETED"]
+
+READY_TO_SETTLE_STATUSES
+meta {
+    doc: """
+    Transfer statuses indicating Travel Rule compliance succeeded and
+    on-chain settlement may proceed (`["ACCEPTED"]`).
+
+    **Example**
+
+    ```hot
+    in("ACCEPTED", ::notabene::transfers/READY_TO_SETTLE_STATUSES)  // true
+    ```
+    """
+}
+["ACCEPTED"]
+
+HALTED_STATUSES
+meta {
+    doc: """
+    Terminal failure statuses where the transfer was stopped (`DECLINED`,
+    `REJECTED`, `CANCELLED`).
+
+    **Example**
+
+    ```hot
+    in("REJECTED", ::notabene::transfers/HALTED_STATUSES)  // true
+    ```
+    """
+}
+["DECLINED", "REJECTED", "CANCELLED"]
+
+REJECT_REASONS
+meta {
+    doc: """
+    Standard Notabene compliance rejection reason codes documented for
+    transfer rejections and declines.
+
+    **Example**
+
+    ```hot
+    in("SANCTION_SCREENING", ::notabene::transfers/REJECT_REASONS)  // true
+    ```
+    """
+}
+[
+  "COUNTERPARTY_RISK",
+  "COUNTERPARTY_DUE_DILIGENCE",
+  "BLOCKCHAIN_RISK_SCORE",
+  "SANCTION_SCREENING",
+  "ASSET_TYPE",
+  "SUSPICIOUS_TRANSACTION",
+  "COUNTERPARTY_POLICIES",
+  "COUNTERPARTY_REJECTED",
+  "COUNTERPARTY_NO_RESPONSE",
+  "CANCELED_BY_INITIATOR",
+  "REMOVED_FROM_TRANSFER",
+  "TRANSFER_PARTICIPANT",
+  "SOURCE_ADDRESS",
+  "BENEFICIARY_ADDRESS",
+  "BENEFICIARY_NOT_FOUND",
+  "ORIGINATOR_REJECT_OUTGOING",
+  "BENEFICIARY_REJECT_INCOMING",
+  "COMPLIANCE_POLICIES",
+  "OTHER"
+]
+
+// ---------------------------------------------------------------------------
+// Internal helpers
+// ---------------------------------------------------------------------------
+
+is-non-blank
+meta {no-doc: true}
+fn (value: Any): Bool {
+  and(is-str(value), not(is-blank(value)))
+}
+
+first-some
+meta {no-doc: true}
+fn (values: Vec): Any {
+  find-first(values, is-some)
+}
+
+status-of
+meta {no-doc: true}
+fn (source: Any): Str? {
+  s if(is-map(source), source, {})
+  raw first-some([
+    get(s, "status"),
+    get-in(s, ["transaction", "status"]),
+    get-in(s, ["payload", "transaction", "status"])
+  ])
+  if(is-str(raw), raw, null)
+}
+
+with-default-field
+meta {no-doc: true}
+fn (m: Map, key: Str, fallback: Str?): Map {
+  existing get(m, key)
+  cond {
+    is-some(existing) => { m }
+    is-non-blank(fallback) => { assoc(m, key, trim(fallback)) }
+    => { m }
+  }
+}
+
+action-body-request
+meta {no-doc: true}
+fn (path: Str, label: Str, id: Str, reason: Str?): Map {
+  clean-id require-id(label, id)
+  cond {
+    is-err(clean-id) => { clean-id }
+    and(is-some(reason), not(is-non-blank(reason))) => {
+      err(`notabene: ${label} reason must be a non-blank string or null`)
+    }
+    => {
+      body ::api/compact({
+        id: clean-id,
+        reason: if(is-some(reason), trim(reason), null)
+      })
+      {method: "POST", path: path, query: {}, body: body}
+    }
+  }
+}
+
+// ---------------------------------------------------------------------------
+// List and fetch transfers
+// ---------------------------------------------------------------------------
+
+list-transfers-request
+meta {
+    doc: """
+    Build the request spec for `GET /tx/list`. Drops unset (`null`) filters
+    and optionally populates `vaspDID` from `default-vasp-did` when omitted.
+
+    Supported filters (all optional): `vaspDID`, `status` (`Str` or
+    `Vec<Str>`), `fromDate`, `toDate`, `start`, `end`, `page` (non-negative
+    `Int`), `per_page` (positive `Int`), `resultsPerPage` (positive `Int`),
+    `order`, `q`, `txDirection`, `decrypt`. Exposed for testing.
+
+    **Example**
+
+    ```hot
+    spec ::notabene::transfers/list-transfers-request({status: "SENT", page: 0, per_page: 25}, "did:ethr:0x1")
+    spec.path           // "/tx/list"
+    spec.query.vaspDID  // "did:ethr:0x1"
+    ```
+    """
+}
+fn
+(params: Map): Map {
+  list-transfers-request(params, null)
+},
+(params: Map, default-vasp-did: Str?): Map {
+  cleaned with-default-field(::api/compact(untype(params)), "vaspDID", default-vasp-did)
+  page get(cleaned, "page")
+  per-page get(cleaned, "per_page")
+  results-per-page get(cleaned, "resultsPerPage")
+  cond {
+    and(is-some(page), or(not(is-int(page)), lt(page, 0))) => {
+      err("notabene: list-transfers page must be a non-negative integer")
+    }
+
+    and(is-some(per-page), or(not(is-int(per-page)), lte(per-page, 0))) => {
+      err("notabene: list-transfers per_page must be a positive integer")
+    }
+
+    and(is-some(results-per-page), or(not(is-int(results-per-page)), lte(results-per-page, 0))) => {
+      err("notabene: list-transfers resultsPerPage must be a positive integer")
+    }
+    => { {method: "GET", path: "/tx/list", query: cleaned, body: null} }
+  }
+}
+
+list-transfers
+meta {
+    doc: """
+    `GET /tx/list` — Retrieve one paginated page of Travel Rule transfers.
+    Returns Notabene's response Map (`{transactions: [...], paginateInfo /
+    pagination: ...}`); extract items with `::notabene::api/page-items`.
+
+    `params` (all optional): `vaspDID` (defaults to `opts.vasp-did` or
+    `notabene.vasp.did` when omitted), `status`, `fromDate`, `toDate`,
+    `page`, `per_page`, `resultsPerPage`, `order`, `q`, `txDirection`,
+    `decrypt`.
+
+    **Example**
+
+    ```hot
+    page ::notabene::transfers/list-transfers({status: "SENT", per_page: 25})
+    ::notabene::api/page-items(page)
+    ```
+    """
+}
+fn
+(): Map {
+  list-transfers({}, {})
+},
+(params: Map): Map {
+  list-transfers(params, {})
+},
+(params: Map, opts: Map): Map {
+  pre list-transfers-request(params, null)
+  cond {
+    is-err(pre) => { pre }
+    => {
+      creds ::api/resolve(opts)
+      cond {
+        is-err(creds) => { creds }
+        => {
+          spec list-transfers-request(params, get(creds, "vasp-did"))
+          ::api/dispatch-spec(spec, creds)
+        }
+      }
+    }
+  }
+}
+
+list-all-transfers
+meta {
+    doc: """
+    Collect transfers across all pages of `GET /tx/list` up to `limit` (pass
+    `null` for all pages up to `MAX_PAGES`). `params` takes the same filters
+    as `list-transfers` plus optional starting `page` (default `0`) and
+    `per_page` (default `50`, capped at `100`).
+
+    **Example**
+
+    ```hot
+    txs ::notabene::transfers/list-all-transfers({status: "ACCEPTED"}, 200)
+    map(txs, (t) { ::notabene::transfers/parse-transfer(t).id })
+    ```
+    """
+}
+fn
+(): Vec {
+  list-all-transfers({}, null, {})
+},
+(params: Map): Vec {
+  list-all-transfers(params, null, {})
+},
+(params: Map, limit: Int?): Vec {
+  list-all-transfers(params, limit, {})
+},
+(params: Map, limit: Int?, opts: Map): Vec {
+  cond {
+    and(is-some(limit), lte(limit, 0)) => { [] }
+    => {
+      clean ::api/compact(untype(params))
+      start-page or(get(clean, "page"), 0)
+      explicit-size or(get(clean, "per_page"), get(clean, "resultsPerPage"))
+      page-size cond {
+        and(is-int(explicit-size), gt(explicit-size, 0)) => { min(explicit-size, ::api/MAX_PAGE_SIZE) }
+        is-some(limit) => { max(1, min(limit, ::api/DEFAULT_PAGE_SIZE)) }
+        => { ::api/DEFAULT_PAGE_SIZE }
+      }
+
+      base-params filter-keys(clean, (k) { not(in(k, ["page", "per_page", "resultsPerPage"])) })
+      pre list-transfers-request({...base-params, page: start-page, per_page: page-size}, null)
+      cond {
+        is-err(pre) => { pre }
+        => {
+          creds ::api/resolve(opts)
+          cond {
+            is-err(creds) => { creds }
+            => {
+              ::api/collect-pages(
+                (p, sz) {
+                  spec list-transfers-request({...base-params, page: p, per_page: sz}, get(creds, "vasp-did"))
+                  ::api/dispatch-spec(spec, creds)
+                },
+                "transactions",
+                start-page,
+                page-size,
+                limit
+              )
+            }
+          }
+        }
+      }
+    }
+  }
+}
+
+get-transfer-request
+meta {
+    doc: """
+    Build the request spec for `GET /tx/info?id={id}`. Accepts an optional
+    second `params` Map for extra query parameters (e.g. `{decrypt: true}`).
+    Exposed for testing.
+
+    **Example**
+
+    ```hot
+    spec ::notabene::transfers/get-transfer-request("7e81cb52-7e32-430c-9130-4c0c59d97640")
+    spec.path      // "/tx/info"
+    spec.query.id  // "7e81cb52-7e32-430c-9130-4c0c59d97640"
+    ```
+    """
+}
+fn
+(id: Str): Map {
+  get-transfer-request(id, {})
+},
+(id: Str, params: Map): Map {
+  clean-id require-id("transfer-id", id)
+  cond {
+    is-err(clean-id) => { clean-id }
+    => {
+      extra ::api/compact(untype(params))
+      {method: "GET", path: "/tx/info", query: {...extra, id: clean-id}, body: null}
+    }
+  }
+}
+
+get-transfer
+meta {
+    doc: """
+    `GET /tx/info?id={id}` — Retrieve full details for a single Travel Rule
+    transfer by its Notabene UUID. Normalize the response with
+    `parse-transfer`.
+
+    **Example**
+
+    ```hot
+    tx ::notabene::transfers/get-transfer("7e81cb52-7e32-430c-9130-4c0c59d97640")
+    ::notabene::transfers/parse-transfer(tx).status
+    ```
+    """
+}
+fn
+(id: Str): Map {
+  get-transfer(id, {})
+},
+(id: Str, opts: Map): Map {
+  spec get-transfer-request(id)
+  cond {
+    is-err(spec) => { spec }
+    => {
+      creds ::api/resolve(opts)
+      if(is-err(creds), creds, ::api/dispatch-spec(spec, creds))
+    }
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Validate and create transfers
+// ---------------------------------------------------------------------------
+
+validate-transfer-body
+meta {no-doc: true}
+fn (label: Str, payload: Map, default-vasp-did: Str?): Map {
+  body with-default-field(::api/compact(untype(payload)), "originatorVASPdid", default-vasp-did)
+  asset get(body, "transactionAsset")
+  amount get(body, "transactionAmount")
+  orig-did get(body, "originatorVASPdid")
+  cond {
+    not(is-non-blank(asset)) => {
+      err(`notabene: ${label} requires a non-blank transactionAsset (e.g. "ETH", "BTC", "USDC")`)
+    }
+
+    is-null(amount) => {
+      err(`notabene: ${label} requires transactionAmount (smallest asset unit as Str or Int)`)
+    }
+
+    and(is-str(amount), is-blank(amount)) => {
+      err(`notabene: ${label} transactionAmount must not be blank`)
+    }
+
+    not(is-non-blank(orig-did)) => {
+      err(`notabene: ${label} requires originatorVASPdid (pass it in payload or set notabene.vasp.did / opts.vasp-did)`)
+    }
+    => { body }
+  }
+}
+
+validate-transfer-request
+meta {
+    doc: """
+    Build the request spec for `POST /tx/validate/full` (pre-flight Travel
+    Rule threshold, wallet identification, and jurisdiction validation).
+    Drops null fields recursively and fills `originatorVASPdid` from
+    `default-vasp-did` when omitted. Never echoes PII in validation errors.
+    Exposed for testing.
+
+    **Example**
+
+    ```hot
+    spec ::notabene::transfers/validate-transfer-request({
+      transactionAsset: "ETH",
+      transactionAmount: "1000000000000000000",
+      originatorVASPdid: "did:ethr:0x1111",
+      beneficiaryVASPdid: "did:ethr:0x2222",
+      notes: null
+    })
+    spec.path  // "/tx/validate/full"
+    ```
+    """
+}
+fn
+(payload: Map): Map {
+  validate-transfer-request(payload, null)
+},
+(payload: Map, default-vasp-did: Str?): Map {
+  body validate-transfer-body("validate-transfer", payload, default-vasp-did)
+  if(is-err(body), body, {method: "POST", path: "/tx/validate/full", query: {}, body: body})
+}
+
+validate-transfer
+meta {
+    doc: """
+    `POST /tx/validate/full` — Run Notabene's full pre-flight validation
+    (jurisdictional thresholds, beneficiary VASP / wallet checks, and
+    required IVMS101 fields) before creating a transfer. Automatically drops
+    unset (`null`) fields and fills `originatorVASPdid` from `opts.vasp-did`
+    or `notabene.vasp.did` when omitted.
+
+    **Example**
+
+    ```hot
+    check ::notabene::transfers/validate-transfer({
+      transactionAsset: "ETH",
+      transactionAmount: "1000000000000000000",
+      originatorVASPdid: "did:ethr:0x1111",
+      beneficiaryVASPdid: "did:ethr:0x2222"
+    })
+    check.isValid
+    ```
+    """
+}
+fn
+(payload: Map): Map {
+  validate-transfer(payload, {})
+},
+(payload: Map, opts: Map): Map {
+  creds ::api/resolve(opts)
+  cond {
+    is-err(creds) => { creds }
+    => {
+      spec validate-transfer-request(payload, get(creds, "vasp-did"))
+      ::api/dispatch-spec(spec, creds)
+    }
+  }
+}
+
+create-transfer-request
+meta {
+    doc: """
+    Build the request spec for `POST /tx/create`. Recursively drops `null`
+    fields so unset optional IVMS101 or blockchain attributes are never sent
+    as JSON `null`. Fills `originatorVASPdid` from `default-vasp-did` when
+    omitted. Include `transactionRef` as an idempotency key to prevent
+    duplicate transfers on retry. Exposed for testing.
+
+    **Example**
+
+    ```hot
+    spec ::notabene::transfers/create-transfer-request({
+      transactionRef: "ref-1001",
+      transactionAsset: "ETH",
+      transactionAmount: "1000000000000000000",
+      originatorVASPdid: "did:ethr:0x1111",
+      beneficiaryVASPdid: "did:ethr:0x2222"
+    })
+    spec.path  // "/tx/create"
+    ```
+    """
+}
+fn
+(payload: Map): Map {
+  create-transfer-request(payload, null)
+},
+(payload: Map, default-vasp-did: Str?): Map {
+  body validate-transfer-body("create-transfer", payload, default-vasp-did)
+  if(is-err(body), body, {method: "POST", path: "/tx/create", query: {}, body: body})
+}
+
+create-transfer
+meta {
+    doc: """
+    `POST /tx/create` — Create a new Travel Rule transfer. Pass
+    `transactionRef` for idempotency so caller retries cannot create
+    duplicates. Unset (`null`) fields are compacted out before sending, and
+    `originatorVASPdid` defaults to `opts.vasp-did` or `notabene.vasp.did`
+    when omitted. Normalize the response with `parse-transfer`.
+
+    **Example**
+
+    ```hot
+    tx ::notabene::transfers/create-transfer({
+      transactionRef: "ref-1001",
+      transactionAsset: "ETH",
+      transactionAmount: "1000000000000000000",
+      originatorVASPdid: "did:ethr:0x1111",
+      beneficiaryVASPdid: "did:ethr:0x2222",
+      transactionBlockchainInfo: {origin: "0xaaa", destination: "0xbbb"}
+    })
+    ::notabene::transfers/parse-transfer(tx)
+    ```
+    """
+}
+fn
+(payload: Map): Map {
+  create-transfer(payload, {})
+},
+(payload: Map, opts: Map): Map {
+  creds ::api/resolve(opts)
+  cond {
+    is-err(creds) => { creds }
+    => {
+      spec create-transfer-request(payload, get(creds, "vasp-did"))
+      ::api/dispatch-spec(spec, creds)
+    }
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Transfer lifecycle actions: approve, decline, reject, confirm, cancel
+// ---------------------------------------------------------------------------
+
+approve-transfer-request
+meta {
+    doc: """
+    Build the request spec for `POST /tx/approve` with `{id}`. Exposed for
+    testing.
+
+    **Example**
+
+    ```hot
+    spec ::notabene::transfers/approve-transfer-request("7e81cb52-7e32-430c-9130-4c0c59d97640")
+    spec.path  // "/tx/approve"
+    spec.body  // {id: "7e81cb52-7e32-430c-9130-4c0c59d97640"}
+    ```
+    """
+}
+fn (id: Str): Map {
+  clean-id require-id("transfer-id", id)
+  if(is-err(clean-id), clean-id, {method: "POST", path: "/tx/approve", query: {}, body: {id: clean-id}})
+}
+
+approve-transfer
+meta {
+    doc: """
+    `POST /tx/approve` — Approve a pending outgoing transfer (`NEW`) so
+    Notabene sends the Travel Rule payload to the beneficiary VASP.
+
+    **Example**
+
+    ```hot
+    ::notabene::transfers/approve-transfer("7e81cb52-7e32-430c-9130-4c0c59d97640")
+    ```
+    """
+}
+fn
+(id: Str): Any {
+  approve-transfer(id, {})
+},
+(id: Str, opts: Map): Any {
+  spec approve-transfer-request(id)
+  cond {
+    is-err(spec) => { spec }
+    => {
+      creds ::api/resolve(opts)
+      if(is-err(creds), creds, ::api/dispatch-spec(spec, creds))
+    }
+  }
+}
+
+decline-transfer-request
+meta {
+    doc: """
+    Build the request spec for `POST /tx/decline` with `{id}` and optional
+    `reason` (omitted when null). Exposed for testing.
+
+    **Example**
+
+    ```hot
+    spec ::notabene::transfers/decline-transfer-request("tx-1", "SANCTION_SCREENING")
+    spec.path  // "/tx/decline"
+    spec.body  // {id: "tx-1", reason: "SANCTION_SCREENING"}
+    ```
+    """
+}
+fn
+(id: Str): Map {
+  decline-transfer-request(id, null)
+},
+(id: Str, reason: Str?): Map {
+  action-body-request("/tx/decline", "transfer-id", id, reason)
+}
+
+decline-transfer
+meta {
+    doc: """
+    `POST /tx/decline` — Decline a Travel Rule transfer (transitioning it to
+    `DECLINED`), with an optional compliance `reason` (see `REJECT_REASONS`).
+
+    **Example**
+
+    ```hot
+    ::notabene::transfers/decline-transfer("7e81cb52-7e32-430c-9130-4c0c59d97640", "SANCTION_SCREENING")
+    ```
+    """
+}
+fn
+(id: Str): Any {
+  decline-transfer(id, null, {})
+},
+(id: Str, reason: Str?): Any {
+  decline-transfer(id, reason, {})
+},
+(id: Str, reason: Str?, opts: Map): Any {
+  spec decline-transfer-request(id, reason)
+  cond {
+    is-err(spec) => { spec }
+    => {
+      creds ::api/resolve(opts)
+      if(is-err(creds), creds, ::api/dispatch-spec(spec, creds))
+    }
+  }
+}
+
+reject-transfer-request
+meta {
+    doc: """
+    Build the request spec for `POST /tx/reject` with `{id}` and optional
+    `reason` (omitted when null). Exposed for testing.
+
+    **Example**
+
+    ```hot
+    spec ::notabene::transfers/reject-transfer-request("tx-1", "BENEFICIARY_ADDRESS")
+    spec.path  // "/tx/reject"
+    spec.body  // {id: "tx-1", reason: "BENEFICIARY_ADDRESS"}
+    ```
+    """
+}
+fn
+(id: Str): Map {
+  reject-transfer-request(id, null)
+},
+(id: Str, reason: Str?): Map {
+  action-body-request("/tx/reject", "transfer-id", id, reason)
+}
+
+reject-transfer
+meta {
+    doc: """
+    `POST /tx/reject` — Reject an incoming or outgoing transfer (transitioning
+    it to `REJECTED`, e.g. when the destination wallet address does not belong
+    to your VASP or screening failed), with an optional `reason` (see
+    `REJECT_REASONS`).
+
+    **Example**
+
+    ```hot
+    ::notabene::transfers/reject-transfer("7e81cb52-7e32-430c-9130-4c0c59d97640", "BENEFICIARY_ADDRESS")
+    ```
+    """
+}
+fn
+(id: Str): Any {
+  reject-transfer(id, null, {})
+},
+(id: Str, reason: Str?): Any {
+  reject-transfer(id, reason, {})
+},
+(id: Str, reason: Str?, opts: Map): Any {
+  spec reject-transfer-request(id, reason)
+  cond {
+    is-err(spec) => { spec }
+    => {
+      creds ::api/resolve(opts)
+      if(is-err(creds), creds, ::api/dispatch-spec(spec, creds))
+    }
+  }
+}
+
+confirm-transfer-request
+meta {
+    doc: """
+    Build the request spec for `POST /tx/confirm?id={id}`. Exposed for
+    testing.
+
+    **Example**
+
+    ```hot
+    spec ::notabene::transfers/confirm-transfer-request("7e81cb52-7e32-430c-9130-4c0c59d97640")
+    spec.path      // "/tx/confirm"
+    spec.query.id  // "7e81cb52-7e32-430c-9130-4c0c59d97640"
+    ```
+    """
+}
+fn (id: Str): Map {
+  clean-id require-id("transfer-id", id)
+  if(is-err(clean-id), clean-id, {method: "POST", path: "/tx/confirm", query: {id: clean-id}, body: null})
+}
+
+confirm-transfer
+meta {
+    doc: """
+    `POST /tx/confirm?id={id}` — Confirm control of the destination wallet
+    address on an incoming `SENT` transfer, transitioning it to `ACK` and
+    unlocking originator PII for screening.
+
+    **Example**
+
+    ```hot
+    ::notabene::transfers/confirm-transfer("7e81cb52-7e32-430c-9130-4c0c59d97640")
+    ```
+    """
+}
+fn
+(id: Str): Any {
+  confirm-transfer(id, {})
+},
+(id: Str, opts: Map): Any {
+  spec confirm-transfer-request(id)
+  cond {
+    is-err(spec) => { spec }
+    => {
+      creds ::api/resolve(opts)
+      if(is-err(creds), creds, ::api/dispatch-spec(spec, creds))
+    }
+  }
+}
+
+cancel-transfer-request
+meta {
+    doc: """
+    Build the request spec for `POST /tx/cancel` with `{id}` and optional
+    `reason` (omitted when null). Exposed for testing.
+
+    **Example**
+
+    ```hot
+    spec ::notabene::transfers/cancel-transfer-request("tx-1", "CANCELED_BY_INITIATOR")
+    spec.path  // "/tx/cancel"
+    spec.body  // {id: "tx-1", reason: "CANCELED_BY_INITIATOR"}
+    ```
+    """
+}
+fn
+(id: Str): Map {
+  cancel-transfer-request(id, null)
+},
+(id: Str, reason: Str?): Map {
+  action-body-request("/tx/cancel", "transfer-id", id, reason)
+}
+
+cancel-transfer
+meta {
+    doc: """
+    `POST /tx/cancel` — Cancel an active or incomplete transfer (transitioning
+    it to `CANCELLED`), with an optional `reason`.
+
+    **Example**
+
+    ```hot
+    ::notabene::transfers/cancel-transfer("7e81cb52-7e32-430c-9130-4c0c59d97640", "CANCELED_BY_INITIATOR")
+    ```
+    """
+}
+fn
+(id: Str): Any {
+  cancel-transfer(id, null, {})
+},
+(id: Str, reason: Str?): Any {
+  cancel-transfer(id, reason, {})
+},
+(id: Str, reason: Str?, opts: Map): Any {
+  spec cancel-transfer-request(id, reason)
+  cond {
+    is-err(spec) => { spec }
+    => {
+      creds ::api/resolve(opts)
+      if(is-err(creds), creds, ::api/dispatch-spec(spec, creds))
+    }
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Normalization and lifecycle predicates
+// ---------------------------------------------------------------------------
+
+parse-transfer
+meta {
+    doc: """
+    Normalize a Notabene transfer object (from `get-transfer`,
+    `create-transfer`, `list-transfers`, or a webhook's `payload.transaction`)
+    into a flat kebab-case Map:
+
+    - Identity: `id`, `transaction-ref`, `status`, `type`, `is-test`, `reason`
+    - Asset: `asset`, `amount`, `charged-quantity`
+    - Counterparties: `originator-vasp-did`, `beneficiary-vasp-did`,
+      `originator-vasp-name`, `beneficiary-vasp-name`
+    - Blockchain: `origin-address`, `destination-address`, `tx-hash`
+    - Timestamps: `created-at`, `updated-at`
+    - Lifecycle flags: `open`, `terminal`, `accepted`, `halted`
+    - `raw`: the original transaction Map (`{}` for non-Map input)
+
+    Pure.
+
+    **Example**
+
+    ```hot
+    parsed ::notabene::transfers/parse-transfer({
+      id: "7e81cb52-7e32-430c-9130-4c0c59d97640",
+      status: "ACCEPTED",
+      transactionAsset: "ETH",
+      transactionAmount: "1000000000000000000",
+      originatorVASPdid: "did:ethr:0x1111",
+      beneficiaryVASPdid: "did:ethr:0x2222",
+      transactionBlockchainInfo: {destination: "0xbbb", txHash: "0xhash"}
+    })
+    parsed.accepted  // true
+    parsed.tx-hash   // "0xhash"
+    ```
+    """
+}
+fn (source: Any): Map {
+  t cond {
+    not(is-map(source)) => { {} }
+    is-map(get(source, "transaction")) => { get(source, "transaction") }
+    is-map(get-in(source, ["payload", "transaction"])) => { get-in(source, ["payload", "transaction"]) }
+    => { source }
+  }
+
+  status status-of(t)
+  {
+    id: get(t, "id"),
+    transaction-ref: get(t, "transactionRef"),
+    status: status,
+    type: get(t, "transactionType"),
+    asset: get(t, "transactionAsset"),
+    amount: get(t, "transactionAmount"),
+    charged-quantity: get(t, "chargedQuantity"),
+    originator-vasp-did: first-some([get(t, "originatorVASPdid"), get(t, "originatorDid")]),
+    beneficiary-vasp-did: first-some([get(t, "beneficiaryVASPdid"), get(t, "beneficiaryDid")]),
+    originator-vasp-name: get(t, "originatorVASPname"),
+    beneficiary-vasp-name: get(t, "beneficiaryVASPname"),
+    origin-address: first-some([get-in(t, ["transactionBlockchainInfo", "origin"]), get(t, "originAddress")]),
+    destination-address: first-some([
+      get-in(t, ["transactionBlockchainInfo", "destination"]),
+      get(t, "destinationAddress")
+    ]),
+    tx-hash: first-some([get-in(t, ["transactionBlockchainInfo", "txHash"]), get(t, "txHash")]),
+    is-test: eq(get(t, "isTest"), true),
+    created-at: get(t, "createdAt"),
+    updated-at: get(t, "updatedAt"),
+    reason: get(t, "reason"),
+    open: in(status, OPEN_STATUSES),
+    terminal: in(status, TERMINAL_STATUSES),
+    accepted: in(status, READY_TO_SETTLE_STATUSES),
+    halted: in(status, HALTED_STATUSES),
+    raw: t
+  }
+}
+
+is-open
+meta {
+    doc: """
+    True when the transfer status is still active (`OPEN_STATUSES`). Accepts
+    a raw transfer, a `parse-transfer` result, or a webhook event. Pure.
+
+    **Example**
+
+    ```hot
+    ::notabene::transfers/is-open({status: "SENT"})      // true
+    ::notabene::transfers/is-open({status: "ACCEPTED"})  // false
+    ```
+    """
+}
+fn (source: Any): Bool {
+  in(status-of(source), OPEN_STATUSES)
+}
+
+is-terminal
+meta {
+    doc: """
+    True when the transfer status has reached a final state
+    (`TERMINAL_STATUSES`). Accepts a raw transfer, a `parse-transfer` result,
+    or a webhook event. Pure.
+
+    **Example**
+
+    ```hot
+    ::notabene::transfers/is-terminal({status: "ACCEPTED"})  // true
+    ::notabene::transfers/is-terminal({status: "ACK"})       // false
+    ```
+    """
+}
+fn (source: Any): Bool {
+  in(status-of(source), TERMINAL_STATUSES)
+}
+
+is-accepted
+meta {
+    doc: """
+    True when the transfer status is `ACCEPTED` and ready for blockchain
+    settlement. Accepts a raw transfer, a `parse-transfer` result, or a
+    webhook event. Pure.
+
+    **Example**
+
+    ```hot
+    ::notabene::transfers/is-accepted({status: "ACCEPTED"})  // true
+    ::notabene::transfers/is-accepted({status: "DECLINED"})  // false
+    ```
+    """
+}
+fn (source: Any): Bool {
+  in(status-of(source), READY_TO_SETTLE_STATUSES)
+}
+
+is-halted
+meta {
+    doc: """
+    True when the transfer ended in a halted state (`DECLINED`, `REJECTED`,
+    or `CANCELLED`). Accepts a raw transfer, a `parse-transfer` result, or a
+    webhook event. Pure.
+
+    **Example**
+
+    ```hot
+    ::notabene::transfers/is-halted({status: "REJECTED"})  // true
+    ::notabene::transfers/is-halted({status: "ACCEPTED"})  // false
+    ```
+    """
+}
+fn (source: Any): Bool {
+  in(status-of(source), HALTED_STATUSES)
+}

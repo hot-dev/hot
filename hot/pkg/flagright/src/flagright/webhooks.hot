@@ -1,0 +1,564 @@
+::flagright::webhooks ns
+meta {
+    ctx: {"flagright.webhook.secret": {required: false}},
+    doc: """
+    Flagright webhook signature verification, event parsing, deduplication keys,
+    and alert/case/user event predicates.
+
+    Flagright signs each webhook delivery using HMAC-SHA256 over the raw
+    request body keyed with the endpoint signing secret from the Flagright
+    Console, and sends the hex digest in `X-Flagright-Signature`. During secret
+    rotation, `X-Flagright-Signature` may contain multiple comma-separated
+    signatures; verification succeeds if any candidate matches in constant time.
+
+    **Replay protection and retries.** Flagright does not send a separate
+    signature timestamp header, and automatically retries non-2xx deliveries
+    for up to 3 days. Always deduplicate processed events using `dedupe-key`
+    (which uses Flagright's unique event `id`). When you also want a freshness
+    window over the signed payload's `createdTimestamp` (Unix ms), pass
+    `{max-age-seconds: ...}` to `verify-request` or `construct-event`.
+    """
+}
+
+::ctx ::hot::ctx
+::hmac ::hot::hmac
+::time ::hot::time
+
+header ::flagright::api/header
+parse-int ::flagright::api/parse-int
+
+// Allowed future clock skew (in seconds) when `max-age-seconds` is enforced.
+DEFAULT_FUTURE_SKEW_SECONDS
+meta {
+    doc: """
+    Default future clock-skew tolerance in seconds (`60`) when checking a
+    signed webhook payload's `createdTimestamp` with `max-age-seconds`.
+
+    **Example**
+
+    ```hot
+    ::flagright::webhooks/DEFAULT_FUTURE_SKEW_SECONDS  // 60
+    ```
+    """
+}
+60
+
+ALERT_EVENTS
+meta {
+    doc: """
+    Flagright webhook event types related to compliance alerts (including both
+    current Console event names and legacy/alternate aliases).
+
+    **Example**
+
+    ```hot
+    in("ALERT_OPEN", ::flagright::webhooks/ALERT_EVENTS)    // true
+    in("ALERT_CLOSED", ::flagright::webhooks/ALERT_EVENTS)  // true
+    ```
+    """
+}
+[
+  "ALERT_OPEN", "ALERT_OPENED",
+  "ALERT_CLOSED", "ALERT_CLOSE",
+  "ALERT_ESCALATED",
+  "ALERT_STATUS_CHANGES",
+  "ALERT_IN_INTERIM_STATUS", "ALERT_INTERIM_STATUS_UPDATE"
+]
+
+CASE_EVENTS
+meta {
+    doc: """
+    Flagright webhook event types related to compliance investigation cases
+    (including both current Console event names and legacy/alternate aliases).
+
+    **Example**
+
+    ```hot
+    in("CASE_OPEN", ::flagright::webhooks/CASE_EVENTS)    // true
+    in("CASE_CLOSED", ::flagright::webhooks/CASE_EVENTS)  // true
+    ```
+    """
+}
+[
+  "CASE_OPEN", "CASE_OPENED",
+  "CASE_CLOSED", "CASE_CLOSE",
+  "CASE_ESCALATED",
+  "CASE_STATUS_CHANGES",
+  "CASE_IN_INTERIM_STATUS", "CASE_INTERIM_STATUS_UPDATE"
+]
+
+USER_EVENTS
+meta {
+    doc: """
+    Flagright webhook event types related to user state, KYC status, CRA risk
+    level, and user tag changes.
+
+    **Example**
+
+    ```hot
+    in("USER_STATE_UPDATED", ::flagright::webhooks/USER_EVENTS)  // true
+    ```
+    """
+}
+[
+  "USER_STATE_UPDATED",
+  "KYC_STATUS_UPDATED", "KYC_STATUS_UPDATE",
+  "CRA_RISK_LEVEL_UPDATED", "CRA_RISK_LEVEL_UPDATE",
+  "USER_TAGS_UPDATED", "USER_TAGS_DELETED"
+]
+
+TRANSACTION_EVENTS
+meta {
+    doc: """
+    Flagright webhook event types related to transaction status updates.
+
+    **Example**
+
+    ```hot
+    in("TRANSACTION_STATUS_UPDATED", ::flagright::webhooks/TRANSACTION_EVENTS)  // true
+    ```
+    """
+}
+["TRANSACTION_STATUS_UPDATED"]
+
+// ---------------------------------------------------------------------------
+// Signature verification
+// ---------------------------------------------------------------------------
+
+split-signatures
+meta {no-doc: true}
+fn (signature-header: Str): Vec<Str> {
+  filter(map(split(signature-header, ","), (part) { trim(part) }), (s) { not(is-empty(s)) })
+}
+
+verify-signature
+meta {
+    doc: """
+    Verify an `X-Flagright-Signature` header value against a raw webhook body
+    using HMAC-SHA256 in constant time. Supports comma-separated signatures
+    sent during Flagright secret rotation (passes if any candidate matches).
+    Fails closed on an empty secret or empty signature, and masks `secret` in
+    call records. Exposed for testing.
+
+    **Example**
+
+    ```hot
+    body "{\"id\":\"evt_1\",\"type\":\"ALERT_OPEN\"}"
+    sig ::hot::hmac/hmac-sha256("whsec_test", body)
+    ::flagright::webhooks/verify-signature(sig, body, "whsec_test")  // true
+    ```
+    """
+}
+fn (signature: Str, raw-body: Str | Bytes, secret: Str): Bool {
+  candidates split-signatures(signature)
+  cond {
+    // An empty secret would make every HMAC forgeable: fail closed.
+    is-empty(secret) => { false }
+    is-empty(candidates) => { false }
+    => {
+      ::ctx/mark-secret(secret)
+      // Evaluate every candidate so timing doesn't leak which rotation slot matched.
+      reduce(candidates, (matched, candidate) {
+        ok-candidate ::hmac/hmac-verify-hex(secret, raw-body, candidate, "sha256")
+        or(matched, ok-candidate)
+      }, false)
+    }
+  }
+}
+
+is-fresh-timestamp
+meta {
+    doc: """
+    Check whether a webhook event's `createdTimestamp` (Unix milliseconds) falls
+    within `max-age-seconds` of `now-ms` (allowing up to `future-skew-seconds`
+    of forward clock drift, default `60`). Fails closed on missing/invalid
+    timestamps or non-positive `max-age-seconds`. Exposed for testing.
+
+    **Example**
+
+    ```hot
+    ::flagright::webhooks/is-fresh-timestamp(1700000000000, 300, 1700000100000)  // true
+    ::flagright::webhooks/is-fresh-timestamp(1700000000000, 300, 1700000500000)  // false
+    ```
+    """
+}
+fn
+(created-timestamp-ms: Any, max-age-seconds: Int, now-ms: Int): Bool {
+  is-fresh-timestamp(created-timestamp-ms, max-age-seconds, now-ms, DEFAULT_FUTURE_SKEW_SECONDS)
+},
+(created-timestamp-ms: Any, max-age-seconds: Int, now-ms: Int, future-skew-seconds: Int): Bool {
+  ts parse-int(created-timestamp-ms)
+  cond {
+    is-null(ts) => { false }
+    lte(max-age-seconds, 0) => { false }
+    lt(future-skew-seconds, 0) => { false }
+    => {
+      age-ms sub(now-ms, ts)
+      max-age-ms mul(max-age-seconds, 1000)
+      max-future-ms mul(future-skew-seconds, 1000)
+      and(lte(age-ms, max-age-ms), gte(age-ms, mul(-1, max-future-ms)))
+    }
+  }
+}
+
+parse-raw-json
+meta {no-doc: true}
+fn (raw: Str | Bytes): Any {
+  text if(is-bytes(raw), Str(raw), raw)
+  from-json(text)
+}
+
+verify-request
+meta {
+    ctx: {"flagright.webhook.secret": {required: false}},
+    doc: """
+    Verify an inbound Flagright webhook request over `::hot::http/raw-body`
+    using the `X-Flagright-Signature` header (case-insensitive) and HMAC-SHA256
+    in constant time. Uses `flagright.webhook.secret` by default (halting if
+    unset), or an explicit `secret`; an empty explicit secret never verifies.
+
+    Optional `options`:
+    - `max-age-seconds`: enforce a replay window against the signed payload's
+      `createdTimestamp` (Unix ms); fails closed if missing or stale
+    - `now-ms`: override current epoch milliseconds (for deterministic tests)
+    - `future-skew-seconds`: allowed forward clock skew (default `60`)
+
+    **Example**
+
+    ```hot
+    flagright-webhook
+    meta {webhook: {service: "flagright", path: "/flagright/webhook"}, secret-headers: ["x-flagright-signature"]}
+    fn (request) {
+      if(not(::flagright::webhooks/verify-request(request)),
+        ::hot::http/HttpResponse({status: 401, body: "invalid signature"}),
+        ::hot::http/HttpResponse({status: 200, body: {received: true}}))
+    }
+    ```
+    """
+}
+fn
+(request: Map): Bool {
+  secret or(::ctx/get("flagright.webhook.secret"), "")
+  if(is-empty(secret),
+    fail("flagright.webhook.secret is not set. Add your Flagright webhook signing secret in Context Variables to verify webhook requests.")
+  )
+  verify-request(request, secret, {})
+},
+(request: Map, secret: Str): Bool {
+  verify-request(request, secret, {})
+},
+(request: Map, secret: Str, options: Map): Bool {
+  headers or(get(request, "headers"), {})
+  sig or(header(headers, "x-flagright-signature"), "")
+  raw ::hot::http/raw-body(request)
+  sig-ok verify-signature(sig, raw, secret)
+  max-age get(options, "max-age-seconds")
+  cond {
+    not(sig-ok) => { false }
+    is-null(max-age) => { true }
+    not(is-int(max-age)) => { false }
+    => {
+      parsed parse-raw-json(raw)
+      now-ms or(parse-int(get(options, "now-ms")), ::time/epoch-millis(::time/now()))
+      skew or(parse-int(get(options, "future-skew-seconds")), DEFAULT_FUTURE_SKEW_SECONDS)
+      cond {
+        or(is-err(parsed), not(is-map(parsed))) => { false }
+        => { is-fresh-timestamp(get(parsed, "createdTimestamp"), max-age, now-ms, skew) }
+      }
+    }
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Event parsing, deduplication, and predicates
+// ---------------------------------------------------------------------------
+
+payload-of
+meta {
+    doc: """
+    Extract the decoded JSON object payload from a webhook request Map, a
+    payload Map, or a JSON string. Returns `{}` for non-JSON / non-object
+    inputs. Exposed for testing.
+
+    **Example**
+
+    ```hot
+    ::flagright::webhooks/payload-of("{\"id\":\"evt_1\",\"type\":\"ALERT_OPEN\"}")
+    // {id: "evt_1", type: "ALERT_OPEN"}
+    ```
+    """
+}
+fn (source: Any): Map {
+  cond {
+    is-map(source) => {
+      body get(source, "body")
+      cond {
+        is-some(get(source, "type")) => { untype(source) }
+        is-map(body) => { untype(body) }
+        is-str(body) => { payload-of(body) }
+        is-some(get(source, "body-raw")) => { payload-of(get(source, "body-raw")) }
+        is-bytes(get(source, "body-bytes")) => { payload-of(Str(get(source, "body-bytes"))) }
+        => { untype(source) }
+      }
+    }
+
+    is-str(source) => {
+      parsed from-json(source)
+      match parsed {
+        Result.Err => { {} }
+        Map => { parsed }
+        _ => { {} }
+      }
+    }
+
+    is-bytes(source) => { payload-of(Str(source)) }
+    => { {} }
+  }
+}
+
+parse-event
+meta {
+    doc: """
+    Normalize a Flagright webhook payload (from a request Map, decoded Map, or
+    raw JSON string) into a flat Map: `{id, type, triggered-by,
+    created-timestamp, data, case-id, alert-id, user-id, transaction-id,
+    status, state, payload}`. Always verify the request first.
+
+    **Example**
+
+    ```hot
+    event ::flagright::webhooks/parse-event({
+      id: "evt_1",
+      type: "ALERT_OPEN",
+      triggeredBy: "SYSTEM",
+      createdTimestamp: 1700000000000,
+      data: {alertId: "A-42", caseId: "C-10", status: "OPEN"}
+    })
+    event.type      // "ALERT_OPEN"
+    event.alert-id  // "A-42"
+    ```
+    """
+}
+fn (source: Any): Map {
+  p payload-of(source)
+  data if(is-map(get(p, "data")), get(p, "data"), {})
+  {
+    id: get(p, "id"),
+    type: get(p, "type"),
+    triggered-by: get(p, "triggeredBy"),
+    created-timestamp: get(p, "createdTimestamp"),
+    data: data,
+    case-id: get(data, "caseId"),
+    alert-id: get(data, "alertId"),
+    user-id: get(data, "userId"),
+    transaction-id: get(data, "transactionId"),
+    status: or(get(data, "status"), or(get(data, "alertStatus"), get(data, "caseStatus"))),
+    state: get(data, "state"),
+    payload: p
+  }
+}
+
+construct-event
+meta {
+    ctx: {"flagright.webhook.secret": {required: false}},
+    doc: """
+    Verify a Flagright webhook request (see `verify-request`) and return the
+    normalized event (see `parse-event`), or an `Err` if verification or JSON
+    parsing fails.
+
+    **Example**
+
+    ```hot
+    flagright-webhook
+    meta {webhook: {service: "flagright", path: "/flagright/webhook"}, secret-headers: ["x-flagright-signature"]}
+    fn (request) {
+      event ::flagright::webhooks/construct-event(request)
+      cond {
+        is-err(event) => { ::hot::http/HttpResponse({status: 401, body: "invalid signature"}) }
+        => { ::hot::http/HttpResponse({status: 200, body: {key: ::flagright::webhooks/dedupe-key(event)}}) }
+      }
+    }
+    ```
+    """
+}
+fn
+(request: Map): Map {
+  secret or(::ctx/get("flagright.webhook.secret"), "")
+  if(is-empty(secret),
+    fail("flagright.webhook.secret is not set. Add your Flagright webhook signing secret in Context Variables to verify webhook requests.")
+  )
+  construct-event(request, secret, {})
+},
+(request: Map, secret: Str): Map {
+  construct-event(request, secret, {})
+},
+(request: Map, secret: Str, options: Map): Map {
+  cond {
+    not(verify-request(request, secret, options)) => { err("flagright: webhook verification failed") }
+    => {
+      raw ::hot::http/raw-body(request)
+      parsed parse-raw-json(raw)
+      cond {
+        or(is-err(parsed), not(is-map(parsed))) => { err("flagright: webhook body is not a JSON object") }
+        => { parse-event(parsed) }
+      }
+    }
+  }
+}
+
+dedupe-key
+meta {
+    doc: """
+    Deterministic deduplication key for idempotent handling of Flagright's
+    webhook retries (up to 3 days). Uses `{type}|{id}` when the unique Flagright
+    event `id` is present, or falls back to `{type}|{entity-id}|{created-timestamp}`.
+    Pure.
+
+    **Example**
+
+    ```hot
+    ::flagright::webhooks/dedupe-key({id: "evt_99", type: "ALERT_OPEN"})
+    // "ALERT_OPEN|evt_99"
+    ```
+    """
+}
+fn (event: Map): Str {
+  ev-type get(event, "type")
+  ev-id get(event, "id")
+  cond {
+    is-some(ev-id) => {
+      parts filter([ev-type, ev-id], is-some)
+      join(map(parts, (v) { Str(v) }), "|")
+    }
+    => {
+      entity-id or(
+        get(event, "alert-id"),
+        or(get(event, "case-id"), or(get(event, "transaction-id"), get(event, "user-id")))
+      )
+      ts or(get(event, "created-timestamp"), get(event, "createdTimestamp"))
+      parts filter([ev-type, entity-id, ts], is-some)
+      join(map(parts, (v) { Str(v) }), "|")
+    }
+  }
+}
+
+event-type-upper
+meta {no-doc: true}
+fn (event: Any): Str {
+  t if(is-map(event), get(event, "type"), null)
+  if(is-str(t), uppercase(trim(t)), "")
+}
+
+is-alert-event
+meta {
+    doc: """
+    True when `event` is an alert lifecycle webhook (e.g. `ALERT_OPEN`,
+    `ALERT_OPENED`, `ALERT_CLOSED`, `ALERT_ESCALATED`, `ALERT_STATUS_CHANGES`,
+    `ALERT_INTERIM_STATUS_UPDATE`).
+
+    **Example**
+
+    ```hot
+    ::flagright::webhooks/is-alert-event({type: "ALERT_OPEN"})  // true
+    ::flagright::webhooks/is-alert-event({type: "CASE_OPEN"})   // false
+    ```
+    """
+}
+fn (event: Any): Bool {
+  t event-type-upper(event)
+  or(in(t, ALERT_EVENTS), starts-with(t, "ALERT_"))
+}
+
+is-case-event
+meta {
+    doc: """
+    True when `event` is a case lifecycle webhook (e.g. `CASE_OPEN`,
+    `CASE_OPENED`, `CASE_CLOSED`, `CASE_ESCALATED`, `CASE_STATUS_CHANGES`,
+    `CASE_INTERIM_STATUS_UPDATE`).
+
+    **Example**
+
+    ```hot
+    ::flagright::webhooks/is-case-event({type: "CASE_CLOSED"})  // true
+    ::flagright::webhooks/is-case-event({type: "ALERT_OPEN"})   // false
+    ```
+    """
+}
+fn (event: Any): Bool {
+  t event-type-upper(event)
+  or(in(t, CASE_EVENTS), starts-with(t, "CASE_"))
+}
+
+is-user-event
+meta {
+    doc: """
+    True when `event` is a user state, KYC status, CRA risk level, or user tags
+    webhook (`USER_STATE_UPDATED`, `KYC_STATUS_UPDATED`,
+    `CRA_RISK_LEVEL_UPDATED`, etc.).
+
+    **Example**
+
+    ```hot
+    ::flagright::webhooks/is-user-event({type: "USER_STATE_UPDATED"})  // true
+    ::flagright::webhooks/is-user-event({type: "CASE_OPEN"})           // false
+    ```
+    """
+}
+fn (event: Any): Bool {
+  t event-type-upper(event)
+  or(in(t, USER_EVENTS), or(starts-with(t, "USER_"), or(starts-with(t, "KYC_"), starts-with(t, "CRA_"))))
+}
+
+is-opened-event
+meta {
+    doc: """
+    True when `event` is an alert-opened or case-opened webhook (`ALERT_OPEN`,
+    `ALERT_OPENED`, `CASE_OPEN`, `CASE_OPENED`).
+
+    **Example**
+
+    ```hot
+    ::flagright::webhooks/is-opened-event({type: "ALERT_OPEN"})   // true
+    ::flagright::webhooks/is-opened-event({type: "CASE_CLOSED"})  // false
+    ```
+    """
+}
+fn (event: Any): Bool {
+  in(event-type-upper(event), ["ALERT_OPEN", "ALERT_OPENED", "CASE_OPEN", "CASE_OPENED"])
+}
+
+is-closed-event
+meta {
+    doc: """
+    True when `event` is an alert-closed or case-closed webhook (`ALERT_CLOSED`,
+    `ALERT_CLOSE`, `CASE_CLOSED`, `CASE_CLOSE`).
+
+    **Example**
+
+    ```hot
+    ::flagright::webhooks/is-closed-event({type: "CASE_CLOSED"})  // true
+    ::flagright::webhooks/is-closed-event({type: "ALERT_OPEN"})   // false
+    ```
+    """
+}
+fn (event: Any): Bool {
+  in(event-type-upper(event), ["ALERT_CLOSED", "ALERT_CLOSE", "CASE_CLOSED", "CASE_CLOSE"])
+}
+
+is-escalated-event
+meta {
+    doc: """
+    True when `event` is an alert-escalated or case-escalated webhook
+    (`ALERT_ESCALATED`, `CASE_ESCALATED`).
+
+    **Example**
+
+    ```hot
+    ::flagright::webhooks/is-escalated-event({type: "ALERT_ESCALATED"})  // true
+    ::flagright::webhooks/is-escalated-event({type: "ALERT_OPEN"})       // false
+    ```
+    """
+}
+fn (event: Any): Bool {
+  in(event-type-upper(event), ["ALERT_ESCALATED", "CASE_ESCALATED"])
+}

@@ -69,6 +69,7 @@ linear
 
 # CRM
 attio
+freshdesk
 hubspot
 intercom
 salesforce
@@ -146,7 +147,12 @@ box
 persona
 middesk
 sumsub
+onfido
 cipherowl
+flagright
+seon
+sift
+notabene
 vanta
 drata
 ofac

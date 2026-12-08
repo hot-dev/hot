@@ -1,0 +1,25 @@
+::onfido::integration::ctx ns
+
+::env ::hot::env
+
+// Settings for the onfido integration suite. Unset environment variables are
+// omitted completely so absent credentials behave as if never configured.
+// Use a sandbox token (api_sandbox.*, api_sandbox_us.*, or api_sandbox_ca.*).
+::hot::ctx/set(filter-vals({
+    "onfido.api.token": ::env/get("ONFIDO_API_TOKEN", ""),
+    "onfido.region": ::env/get("ONFIDO_REGION", ""),
+    "onfido.base.url": ::env/get("ONFIDO_BASE_URL", "")
+}, (v) { not(is-empty(v)) }))
+
+configured
+meta {doc: """True when `ONFIDO_API_TOKEN` is set."""}
+fn (): Bool {
+  is-some(::hot::ctx/get("onfido.api.token"))
+}
+
+skip
+meta {doc: """Record a skip and pass."""}
+fn (why: Str): Bool {
+  println(`onfido integration: ${why} - skipping`)
+  assert(true, `skipped: ${why}`)
+}

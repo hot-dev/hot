@@ -1,0 +1,246 @@
+::sift::test::resources ns
+meta ["test"]
+
+::sift ::sift
+::events ::sift::events
+::scores ::sift::scores
+::decisions ::sift::decisions
+
+// ============================================================================
+// Top-level constants & re-exports
+// ============================================================================
+
+test-top-level-exports
+meta ["test"] fn () {
+  assert-eq("https://api.sift.com", ::sift/BASE_URL)
+  assert-eq(
+    ["payment_abuse", "content_abuse", "promotion_abuse", "account_abuse", "legacy", "account_takeover"],
+    ::sift/ABUSE_TYPES
+  )
+  parsed ::sift/parse-scores({user_id: "u1", scores: {payment_abuse: {score: 0.25}}})
+  assert-eq("u1", parsed.user-id)
+  assert-eq(0.25, parsed.scores.payment_abuse.score)
+  assert(::sift/is-retryable(err({status: 503})))
+  assert-eq(9, ::sift/retry-after(err({status: 429, retry-after: 9})))
+}
+
+// ============================================================================
+// Events & Labels API v205
+// ============================================================================
+
+test-track-request
+meta ["test"] fn () {
+  spec ::events/track-request(
+    "$create_order",
+    {"$user_id": "u1", "$order_id": "ord-1", "$amount": 1000000, "$currency_code": null, "$api_key": "ignored"},
+    {return_score: true, return_workflow_status: true, abuse_types: ["payment_abuse", "account_abuse"]}
+  )
+  assert-eq("POST", spec.method)
+  assert-eq("/v205/events", spec.path)
+  assert-eq("body", spec.auth-mode)
+  assert-eq({return_score: true, return_workflow_status: true, abuse_types: "payment_abuse,account_abuse"}, spec.query)
+  assert-eq({"$type": "$create_order", "$user_id": "u1", "$order_id": "ord-1", "$amount": 1000000}, spec.body)
+
+  // Kebab-case query options work too
+  kebab ::events/track-request("$login", {"$user_id": "u1"}, {return-score: true, abuse-types: "account_takeover"})
+  assert-eq({return_score: true, abuse_types: "account_takeover"}, kebab.query)
+
+  // Nested $type fields (e.g. $payment_methods) and caller-supplied $type are preserved safely
+  nested ::events/track-request(
+    "$create_order",
+    {
+      "$type": "$ignored_old",
+      "$user_id": "u1",
+      "$payment_methods": [{"$type": "$credit_card", "$card_bin": "411111", "$note": null}]
+    },
+    {}
+  )
+  assert-eq("$create_order", get(nested.body, "$type"))
+  assert-eq([{"$type": "$credit_card", "$card_bin": "411111"}], get(nested.body, "$payment_methods"))
+
+  assert(is-err(::events/track-request("   ", {})), "blank event-type errs")
+}
+
+test-label-and-unlabel-requests
+meta ["test"] fn () {
+  spec ::events/label-user-request("user/42", {
+    is-bad: true,
+    abuse-type: "payment_abuse",
+    description: "Chargeback received",
+    source: "Chargeback",
+    analyst: null,
+    "$api_key": "stripped"
+  })
+  assert-eq("POST", spec.method)
+  assert-eq("/v205/users/user%2F42/labels", spec.path)
+  assert-eq("body", spec.auth-mode)
+  assert-eq({
+    "$is_bad": true,
+    "$abuse_type": "payment_abuse",
+    "$description": "Chargeback received",
+    "$source": "Chargeback"
+  }, spec.body)
+
+  // Explicit false is preserved (never treated as missing)
+  good ::events/label-user-request("u2", {"$is_bad": false, "$abuse_type": "content_abuse"})
+  assert-eq(false, get(good.body, "$is_bad"))
+
+  assert(is-err(::events/label-user-request("", {is-bad: true})), "blank user-id errs")
+  assert(is-err(::events/label-user-request("u1", {abuse-type: "payment_abuse"})), "missing $is_bad errs")
+
+  del-one ::events/unlabel-user-request("user/42", "payment_abuse")
+  assert-eq("DELETE", del-one.method)
+  assert-eq("/v205/users/user%2F42/labels", del-one.path)
+  assert-eq({abuse_type: "payment_abuse"}, del-one.query)
+  assert-eq("query", del-one.auth-mode)
+
+  del-all ::events/unlabel-user-request("user/42")
+  assert-eq({}, del-all.query, "omitting abuse_type clears all labels")
+  assert(is-err(::events/unlabel-user-request("  ", null)))
+}
+
+// ============================================================================
+// Score API v205
+// ============================================================================
+
+test-score-requests
+meta ["test"] fn () {
+  assert-eq("payment_abuse,account_takeover", ::scores/format-abuse-types(["payment_abuse", " account_takeover ", ""]))
+  assert-eq("payment_abuse", ::scores/format-abuse-types("payment_abuse"))
+  assert(is-null(::scores/format-abuse-types([])))
+  assert(is-null(::scores/format-abuse-types(null)))
+
+  s1 ::scores/get-score-request("user/9", ["payment_abuse", "account_takeover"], {score-percentiles: true})
+  assert-eq("GET", s1.method)
+  assert-eq("/v205/score/user%2F9", s1.path)
+  assert-eq({abuse_types: "payment_abuse,account_takeover", fields: "score_percentiles"}, s1.query)
+  assert-eq("query", s1.auth-mode)
+
+  s2 ::scores/get-latest-score-request("u9", "payment_abuse", {})
+  assert-eq("GET", s2.method)
+  assert-eq("/v205/users/u9/score", s2.path)
+  assert-eq({abuse_types: "payment_abuse"}, s2.query)
+  assert-eq("query", s2.auth-mode)
+
+  s3 ::scores/rescore-request("u9", ["payment_abuse"], {})
+  assert-eq("POST", s3.method)
+  assert-eq("/v205/users/u9/score", s3.path)
+  assert-eq({abuse_types: "payment_abuse"}, s3.query)
+  assert-eq("basic", s3.auth-mode)
+
+  assert(is-err(::scores/get-score-request("", null, {})))
+  assert(is-err(::scores/get-latest-score-request("  ", null, {})))
+  assert(is-err(::scores/rescore-request("", null, {})))
+}
+
+test-parse-scores-and-highest-score
+meta ["test"] fn () {
+  direct {
+    status: 0,
+    error_message: "OK",
+    user_id: "billy_jones_301",
+    scores: {
+      payment_abuse: {
+        score: 0.85,
+        percentiles: {last_7_days: 0.92},
+        reasons: [{name: "UsersPerDevice", value: 4}]
+      },
+      account_takeover: {
+        score: 0.12
+      }
+    },
+    latest_labels: {payment_abuse: {is_bad: false, time: 1700000000}},
+    latest_decisions: {payment_abuse: {decision: {id: "watch_user"}, time: 1700000001}},
+    workflow_statuses: [{id: "wf-1", state: "finished"}]
+  }
+
+  parsed ::scores/parse-scores(direct)
+  assert-eq("billy_jones_301", parsed.user-id)
+  assert-eq(0.85, parsed.scores.payment_abuse.score)
+  assert-eq(85.0, parsed.scores.payment_abuse.score-100)
+  assert-eq([{name: "UsersPerDevice", value: 4}], parsed.scores.payment_abuse.reasons)
+  assert-eq({last_7_days: 0.92}, parsed.scores.payment_abuse.percentiles)
+  assert-eq(0.12, parsed.scores.account_takeover.score)
+  assert-eq([], parsed.scores.account_takeover.reasons)
+  assert(is-null(parsed.scores.account_takeover.percentiles))
+  assert-eq("watch_user", get-in(parsed, ["latest-decisions", "payment_abuse", "decision", "id"]))
+  assert-eq(1, length(parsed.workflow-statuses))
+
+  // Also unwraps synchronous Events API `score_response`
+  sync-event {status: 0, error_message: "OK", time: 1700000000, score_response: direct}
+  from-sync ::scores/parse-scores(sync-event)
+  assert-eq("billy_jones_301", from-sync.user-id)
+  assert-eq(0.85, from-sync.scores.payment_abuse.score)
+
+  top ::scores/highest-score(parsed)
+  assert-eq("payment_abuse", top.abuse-type)
+  assert-eq(0.85, top.score)
+  assert-eq("payment_abuse", ::scores/highest-score(sync-event).abuse-type)
+
+  empty ::scores/parse-scores({})
+  assert(is-null(empty.user-id))
+  assert-eq({}, empty.scores)
+  assert(is-null(::scores/highest-score(empty)))
+}
+
+// ============================================================================
+// Decisions API v3 & Workflows API v3
+// ============================================================================
+
+test-decision-body-validation
+meta ["test"] fn () {
+  ok-manual ::decisions/decision-body({
+    decision-id: "block_user_payment_abuse",
+    source: "manual_review",
+    analyst: "ops@example.com",
+    description: null
+  })
+  assert-eq({
+    decision_id: "block_user_payment_abuse",
+    source: "MANUAL_REVIEW",
+    analyst: "ops@example.com"
+  }, ok-manual)
+
+  ok-auto ::decisions/decision-body({decision_id: "accept_order", source: "AUTOMATED_RULE", time: 1700000000000})
+  assert-eq({decision_id: "accept_order", source: "AUTOMATED_RULE", time: 1700000000000}, ok-auto)
+
+  assert(is-err(::decisions/decision-body({source: "AUTOMATED_RULE"})), "missing decision_id errs")
+  assert(is-err(::decisions/decision-body({decision_id: "block"})), "missing source errs")
+  missing-analyst ::decisions/decision-body({decision_id: "block", source: "MANUAL_REVIEW"})
+  assert(is-err(missing-analyst), "MANUAL_REVIEW requires analyst")
+  assert(contains(Str(err-value(missing-analyst)), "analyst"))
+}
+
+test-v3-decision-and-workflow-requests
+meta ["test"] fn () {
+  list-spec ::decisions/list-decisions-request("acct/1", {entity-type: "user", abuse-types: ["payment_abuse", "legacy"], from: 10, limit: 25})
+  assert-eq("GET", list-spec.method)
+  assert-eq("/v3/accounts/acct%2F1/decisions", list-spec.path)
+  assert-eq({entity_type: "user", abuse_types: "payment_abuse,legacy", from: 10, limit: 25}, list-spec.query)
+  assert-eq("basic", list-spec.auth-mode)
+
+  user-get ::decisions/get-user-decisions-request("acct-1", "user/7")
+  assert-eq("GET", user-get.method)
+  assert-eq("/v3/accounts/acct-1/users/user%2F7/decisions", user-get.path)
+
+  user-post ::decisions/apply-decision-request("acct-1", "user/7", {decision_id: "block_user", source: "AUTOMATED_RULE"})
+  assert-eq("POST", user-post.method)
+  assert-eq("/v3/accounts/acct-1/users/user%2F7/decisions", user-post.path)
+  assert-eq({decision_id: "block_user", source: "AUTOMATED_RULE"}, user-post.body)
+
+  ord-get ::decisions/get-order-decisions-request("acct-1", "u1", "ord/9")
+  assert-eq("/v3/accounts/acct-1/users/u1/orders/ord%2F9/decisions", ord-get.path)
+
+  ord-post ::decisions/apply-order-decision-request("acct-1", "u1", "ord/9", {decision_id: "cancel_order", source: "CHARGEBACK"})
+  assert-eq("POST", ord-post.method)
+  assert-eq("/v3/accounts/acct-1/users/u1/orders/ord%2F9/decisions", ord-post.path)
+
+  wf ::decisions/get-workflow-run-request("acct-1", "run-42")
+  assert-eq("GET", wf.method)
+  assert-eq("/v3/accounts/acct-1/workflows/runs/run-42", wf.path)
+  assert-eq("basic", wf.auth-mode)
+
+  assert(is-err(::decisions/get-workflow-run-request("acct-1", "")))
+  assert(is-err(::decisions/list-decisions({}, {api-key: "k1"})), "v3 call without account-id errs before network")
+  assert(is-err(::decisions/get-workflow-run("run-1", {api-key: "k1"})), "workflow run without account-id errs before network")
+}

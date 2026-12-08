@@ -1,0 +1,329 @@
+::flagright ns
+meta {
+    doc: """
+    Flagright AML, transaction monitoring, fraud prevention, and case
+    management bindings for Hot.
+
+    - `::flagright::transactions`: real-time transaction verification
+      (`POST /transactions`), transaction retrieval, transaction events,
+      paginated batch retrieval, and `summarize-verification`
+    - `::flagright::users`: consumer (KYC) and business (KYB) user creation,
+      retrieval, lifecycle events, and batch retrieval
+    - `::flagright::cases`: Management API cases, alerts, status transitions,
+      rule/screening hits, comments, and `parse-case` / `parse-alert`
+      normalizers for rule-hit triage workflows
+    - `::flagright::webhooks`: `X-Flagright-Signature` HMAC-SHA256 verification
+      (including secret rotation and optional `createdTimestamp` replay window),
+      `parse-event`, `dedupe-key`, and event predicates
+    - `::flagright::api`: transport, regional host resolution, per-call
+      credentials, PII-redacted `HttpError`, pagination, and the `call` escape
+      hatch
+
+    **Setup**: context variables
+    - `flagright.api.key`: API key from Flagright Console > Settings > Developers
+    - `flagright.region` (or `flagright.env`): optional, defaults to `"sandbox"`;
+      production regions include `"us-1"`, `"eu-1"`, `"eu-2"`, `"asia-1"`,
+      `"asia-2"`, `"asia-3"`, `"au-1"`, `"me-1"`
+    - `flagright.base.url`: optional custom base URL override (no trailing slash)
+    - `flagright.webhook.secret`: endpoint signing secret for
+      `::flagright::webhooks/verify-request`
+
+    **Quick start**
+
+    ```hot
+    ::txns ::flagright::transactions
+    ::users ::flagright::users
+
+    // 1. Register a consumer user
+    ::users/create-consumer-user({
+      userId: "user_123",
+      createdTimestamp: 1700000000000,
+      userDetails: {name: {firstName: "Ada", lastName: "Lovelace"}, countryOfResidence: "GB"}
+    })
+
+    // 2. Verify a transaction in real time
+    res ::txns/verify-transaction({
+      type: "DEPOSIT",
+      transactionId: "tx_1001",
+      timestamp: 1700000005000,
+      destinationUserId: "user_123",
+      destinationAmountDetails: {transactionAmount: 2500.0, transactionCurrency: "USD"}
+    })
+    ::txns/summarize-verification(res)
+    ```
+    """
+}
+
+REGIONS
+meta {
+    doc: """
+    Flagright API base URLs by region (no trailing slash). Re-exported from
+    `::flagright::api/REGIONS`.
+
+    **Example**
+
+    ```hot
+    get(::flagright/REGIONS, "sandbox")  // "https://sandbox.api.flagright.com"
+    get(::flagright/REGIONS, "us-1")     // "https://us-1.api.flagright.com"
+    ```
+    """
+}
+
+::flagright::api/REGIONS
+
+ENVIRONMENTS
+meta {
+    doc: """
+    Alias for `REGIONS`: Flagright API base URLs keyed by environment/region.
+
+    **Example**
+
+    ```hot
+    get(::flagright/ENVIRONMENTS, "eu-1")  // "https://eu-1.api.flagright.com"
+    ```
+    """
+}
+
+::flagright::api/ENVIRONMENTS
+
+DEFAULT_REGION
+meta {
+    doc: """
+    Default Flagright region (`"sandbox"`).
+
+    **Example**
+
+    ```hot
+    ::flagright/DEFAULT_REGION  // "sandbox"
+    ```
+    """
+}
+
+::flagright::api/DEFAULT_REGION
+
+DEFAULT_PAGE_SIZE
+meta {
+    doc: """
+    Default page size (`20`) for paginated Flagright endpoints.
+
+    **Example**
+
+    ```hot
+    ::flagright/DEFAULT_PAGE_SIZE  // 20
+    ```
+    """
+}
+
+::flagright::api/DEFAULT_PAGE_SIZE
+
+call
+meta {
+    doc: """
+    Re-export of `::flagright::api/call` — low-level escape hatch for any
+    Flagright FRAML or Management API endpoint.
+
+    **Example**
+
+    ```hot
+    ::flagright/call("GET", "/transactions/tx_1001")
+    ```
+    """
+}
+
+::flagright::api/call
+
+verify-transaction
+meta {
+    doc: """
+    Re-export of `::flagright::transactions/verify-transaction` (`POST /transactions`).
+
+    **Example**
+
+    ```hot
+    ::flagright/verify-transaction({type: "DEPOSIT", transactionId: "tx_1", timestamp: 1700000000000})
+    ```
+    """
+}
+
+::flagright::transactions/verify-transaction
+
+get-transaction
+meta {
+    doc: """
+    Re-export of `::flagright::transactions/get-transaction` (`GET /transactions/{transactionId}`).
+
+    **Example**
+
+    ```hot
+    ::flagright/get-transaction("tx_1")
+    ```
+    """
+}
+
+::flagright::transactions/get-transaction
+
+create-transaction-event
+meta {
+    doc: """
+    Re-export of `::flagright::transactions/create-transaction-event` (`POST /events/transaction`).
+
+    **Example**
+
+    ```hot
+    ::flagright/create-transaction-event({transactionId: "tx_1", transactionState: "SUCCESSFUL", timestamp: 1700000005000})
+    ```
+    """
+}
+
+::flagright::transactions/create-transaction-event
+
+create-consumer-user
+meta {
+    doc: """
+    Re-export of `::flagright::users/create-consumer-user` (`POST /consumer/users`).
+
+    **Example**
+
+    ```hot
+    ::flagright/create-consumer-user({userId: "u_1", createdTimestamp: 1700000000000})
+    ```
+    """
+}
+
+::flagright::users/create-consumer-user
+
+get-consumer-user
+meta {
+    doc: """
+    Re-export of `::flagright::users/get-consumer-user` (`GET /consumer/users/{userId}`).
+
+    **Example**
+
+    ```hot
+    ::flagright/get-consumer-user("u_1")
+    ```
+    """
+}
+
+::flagright::users/get-consumer-user
+
+create-business-user
+meta {
+    doc: """
+    Re-export of `::flagright::users/create-business-user` (`POST /business/users`).
+
+    **Example**
+
+    ```hot
+    ::flagright/create-business-user({userId: "biz_1", createdTimestamp: 1700000000000})
+    ```
+    """
+}
+
+::flagright::users/create-business-user
+
+get-business-user
+meta {
+    doc: """
+    Re-export of `::flagright::users/get-business-user` (`GET /business/users/{userId}`).
+
+    **Example**
+
+    ```hot
+    ::flagright/get-business-user("biz_1")
+    ```
+    """
+}
+
+::flagright::users/get-business-user
+
+list-cases
+meta {
+    doc: """
+    Re-export of `::flagright::cases/list-cases` (`GET /management/cases`).
+
+    **Example**
+
+    ```hot
+    ::flagright/list-cases({page: 1, pageSize: 20})
+    ```
+    """
+}
+
+::flagright::cases/list-cases
+
+get-case
+meta {
+    doc: """
+    Re-export of `::flagright::cases/get-case` (`GET /management/cases/{caseId}`).
+
+    **Example**
+
+    ```hot
+    ::flagright/get-case("C-1001")
+    ```
+    """
+}
+
+::flagright::cases/get-case
+
+get-alert
+meta {
+    doc: """
+    Re-export of `::flagright::cases/get-alert` (`GET /management/alerts/{alertId}`).
+
+    **Example**
+
+    ```hot
+    ::flagright/get-alert("A-1001")
+    ```
+    """
+}
+
+::flagright::cases/get-alert
+
+verify-webhook
+meta {
+    doc: """
+    Re-export of `::flagright::webhooks/verify-request` (`X-Flagright-Signature`
+    HMAC-SHA256 verification).
+
+    **Example**
+
+    ```hot
+    ::flagright/verify-webhook(request, "whsec_test")
+    ```
+    """
+}
+
+::flagright::webhooks/verify-request
+
+parse-event
+meta {
+    doc: """
+    Re-export of `::flagright::webhooks/parse-event`.
+
+    **Example**
+
+    ```hot
+    ::flagright/parse-event({id: "evt_1", type: "ALERT_OPEN", data: {alertId: "A-1"}})
+    ```
+    """
+}
+
+::flagright::webhooks/parse-event
+
+dedupe-key
+meta {
+    doc: """
+    Re-export of `::flagright::webhooks/dedupe-key`.
+
+    **Example**
+
+    ```hot
+    ::flagright/dedupe-key({id: "evt_1", type: "ALERT_OPEN"})
+    ```
+    """
+}
+
+::flagright::webhooks/dedupe-key

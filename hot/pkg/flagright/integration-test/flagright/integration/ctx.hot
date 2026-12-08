@@ -1,0 +1,26 @@
+::flagright::integration::ctx ns
+
+::env ::hot::env
+
+// Credentials for the flagright integration suite, from the environment.
+// Unset environment variables are skipped entirely, so absent credentials
+// behave exactly as if never configured.
+::hot::ctx/set(filter-vals({
+    "flagright.api.key": ::env/get("FLAGRIGHT_API_KEY", ""),
+    "flagright.region": ::env/get("FLAGRIGHT_REGION", ""),
+    "flagright.env": ::env/get("FLAGRIGHT_ENV", ""),
+    "flagright.base.url": ::env/get("FLAGRIGHT_BASE_URL", "")
+}, (v) { not(is-empty(v)) }))
+
+configured
+meta {doc: """True when FLAGRIGHT_API_KEY is set."""}
+fn (): Bool {
+    is-some(::hot::ctx/get("flagright.api.key"))
+}
+
+skip
+meta {doc: """Record a skip and pass."""}
+fn (why: Str): Bool {
+    println(`flagright integration: ${why} - skipping`)
+    assert(true, `skipped: ${why}`)
+}

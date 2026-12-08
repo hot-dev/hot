@@ -1,0 +1,810 @@
+::freshdesk::tickets ns
+meta {
+    doc: """
+    Freshdesk Tickets, Conversations, and Ticket Fields (`/api/v2/tickets`,
+    `/api/v2/search/tickets`, `/api/v2/ticket_fields`).
+
+    - List tickets with RFC 5988 `Link` pagination (`list-tickets`,
+      `list-all-tickets`)
+    - Search tickets with Freshdesk query syntax (`search-tickets`, capped at
+      10 pages / 300 results by Freshdesk)
+    - Read, create, update, and delete tickets (`get-ticket`, `create-ticket`,
+      `update-ticket`, `delete-ticket`)
+    - Read and post ticket conversations (`list-conversations`,
+      `list-all-conversations`, `reply-ticket`, `add-note`)
+    - Inspect standard and custom ticket schema (`list-ticket-fields`)
+    - Pure `*-request` builders for hermetic testing and inspection
+
+    Every API-calling function accepts an optional trailing `opts` Map for
+    per-call credentials (see `::freshdesk::api/resolve`).
+    """
+}
+
+::api ::freshdesk::api
+
+Page ::freshdesk::api/Page
+seg ::freshdesk::api/seg
+
+ORDER_TYPES
+meta {no-doc: true}
+["asc", "desc"]
+
+REQUESTER_ID_FIELDS
+meta {no-doc: true}
+["requester_id", "email", "phone", "facebook_id", "twitter_id", "unique_external_id"]
+
+MAX_SEARCH_QUERY_LENGTH
+meta {
+    doc: """Freshdesk maximum character length for the `query` parameter on `GET /search/tickets` (`512`)."""
+}
+512
+
+non-blank
+meta {no-doc: true}
+fn (value: Any): Str? {
+  cond {
+    is-str(value) => {
+      trimmed trim(value)
+      if(is-empty(trimmed), null, trimmed)
+    }
+    => { null }
+  }
+}
+
+has-identifier
+meta {no-doc: true}
+fn (body: Map, field-names: Vec): Bool {
+  some(field-names, (k) {
+    v get(body, k)
+    cond {
+      is-int(v) => { gt(v, 0) }
+      is-str(v) => { not(is-empty(trim(v))) }
+      => { false }
+    }
+  })
+}
+
+// ---------------------------------------------------------------------------
+// List tickets
+// ---------------------------------------------------------------------------
+
+list-tickets-request
+meta {
+    doc: """
+    Pure request descriptor `{method, path, query, body}` for `GET /tickets`.
+    `params` supports `updated_since` (ISO 8601), `filter` (`new_and_my_open`,
+    `watching`, `spam`, `deleted`), `include` (`description`, `requester`,
+    `company`, `stats` as a Str or Vec), `order_by` (`created_at`, `due_by`,
+    `updated_at`, `status`), `order_type` (`asc` or `desc`), `requester_id`,
+    `email`, `unique_external_id`, `company_id`, `per_page` (`1`..`100`), and
+    `page` (`>= 1`). Exposed for testing.
+
+    **Example**
+
+    ```hot
+    req ::freshdesk::tickets/list-tickets-request({
+      updated_since: "2026-01-01T00:00:00Z",
+      include: ["requester", "stats"],
+      order_by: "updated_at",
+      order_type: "desc",
+      per_page: 50
+    })
+    req.path   // "/tickets"
+    req.query  // {updated_since: "2026-01-01T00:00:00Z", include: ["requester", "stats"], order_by: "updated_at", order_type: "desc", per_page: 50}
+    ```
+    """
+}
+fn
+(): Map {
+  list-tickets-request({})
+},
+(params: Map): Map {
+  validated ::api/validate-list-params(params)
+  cond {
+    is-err(validated) => { validated }
+    => {
+      raw-order get(validated, "order_type")
+      order-type if(is-null(raw-order), null, lowercase(trim(Str(raw-order))))
+      cond {
+        and(is-some(order-type), not(in(order-type, ORDER_TYPES))) => {
+          err(`freshdesk: order_type must be "asc" or "desc" (got '${raw-order}'); nothing was sent`)
+        }
+        => {
+          query if(is-some(order-type), assoc(validated, "order_type", order-type), validated)
+          {method: "GET", path: "/tickets", query: query, body: null}
+        }
+      }
+    }
+  }
+}
+
+list-tickets
+meta {
+    doc: """
+    `GET /tickets` - Fetch one page of tickets as a `Page` (`{items, next-link,
+    next-page, rate-limit}`). By default Freshdesk returns tickets updated in
+    the last 30 days; pass `updated_since` for historical sweeps.
+
+    `params`: `updated_since`, `filter`, `include`, `order_by`, `order_type`,
+    `requester_id`, `email`, `unique_external_id`, `company_id`, `per_page`
+    (max 100), `page`.
+
+    **Example**
+
+    ```hot
+    page ::freshdesk::tickets/list-tickets({per_page: 50, include: ["requester", "stats"]})
+    map(page.items, %.subject)
+    ```
+    """
+}
+fn
+(): Page {
+  list-tickets({}, {})
+},
+(params-or-opts: Map): Page {
+  parts ::api/split-opts(params-or-opts)
+  list-tickets(parts.params, parts.opts)
+},
+(params: Map, opts: Map): Page {
+  spec list-tickets-request(params)
+  if(is-err(spec), spec, ::api/list-page(spec.path, spec.query, opts))
+}
+
+list-all-tickets
+meta {
+    doc: """
+    Collect up to `limit` tickets across RFC 5988 `Link: rel="next"` pages.
+    Returns a Vec of ticket objects.
+
+    **Example**
+
+    ```hot
+    tickets ::freshdesk::tickets/list-all-tickets(250, {updated_since: "2026-01-01T00:00:00Z"})
+    length(tickets)
+    ```
+    """
+}
+fn
+(limit: Int): Vec {
+  list-all-tickets(limit, {}, {})
+},
+(limit: Int, params-or-opts: Map): Vec {
+  parts ::api/split-opts(params-or-opts)
+  list-all-tickets(limit, parts.params, parts.opts)
+},
+(limit: Int, params: Map, opts: Map): Vec {
+  spec list-tickets-request(params)
+  if(is-err(spec), spec, ::api/collect(spec.path, spec.query, limit, opts))
+}
+
+// ---------------------------------------------------------------------------
+// Search tickets
+// ---------------------------------------------------------------------------
+
+format-search-query
+meta {
+    doc: """
+    Format a Freshdesk ticket search query string: wraps the query in required
+    double quotes (`"..."`) if not already quoted, rejects blank queries, and
+    enforces Freshdesk's 512-character query length limit. Exposed for testing.
+
+    **Example**
+
+    ```hot
+    ::freshdesk::tickets/format-search-query("status:2 AND priority:4")
+    // "\"status:2 AND priority:4\""
+    ```
+    """
+}
+fn (query: Str): Str {
+  trimmed non-blank(query)
+  cond {
+    is-null(trimmed) => { err("freshdesk: search query is required; nothing was sent") }
+    => {
+      already-quoted and(gte(length(trimmed), 2), starts-with(trimmed, "\""), ends-with(trimmed, "\""))
+      inner if(already-quoted, trim(slice(trimmed, 1, sub(length(trimmed), 1))), trimmed)
+      cond {
+        is-empty(inner) => { err("freshdesk: search query is required; nothing was sent") }
+        => {
+          quoted `"${inner}"`
+          cond {
+            gt(length(quoted), MAX_SEARCH_QUERY_LENGTH) => {
+              err(`freshdesk: search query exceeds ${MAX_SEARCH_QUERY_LENGTH} characters; nothing was sent`)
+            }
+            => { quoted }
+          }
+        }
+      }
+    }
+  }
+}
+
+search-tickets-request
+meta {
+    doc: """
+    Pure request descriptor `{method, path, query, body}` for
+    `GET /search/tickets?query="..."`. Wraps `query` in double quotes when
+    needed and validates `page` (`1`..`10`, Freshdesk's 10-page / 300-ticket
+    search cap). Exposed for testing.
+
+    **Example**
+
+    ```hot
+    req ::freshdesk::tickets/search-tickets-request("status:2 AND priority:4", {page: 2})
+    req.path   // "/search/tickets"
+    req.query  // {query: "\"status:2 AND priority:4\"", page: 2}
+    ```
+    """
+}
+fn
+(query: Str): Map {
+  search-tickets-request(query, {})
+},
+(query: Str, params: Map): Map {
+  formatted format-search-query(query)
+  cond {
+    is-err(formatted) => { formatted }
+    => {
+      cleaned ::api/compact(untype(or(params, {})))
+      raw-page get(cleaned, "page")
+      page if(is-null(raw-page), null, ::api/parse-int(raw-page))
+      cond {
+        and(is-some(raw-page), or(is-null(page), lt(page, 1), gt(page, ::api/MAX_SEARCH_PAGE))) => {
+          err(`freshdesk: search-tickets page must be between 1 and ${::api/MAX_SEARCH_PAGE} (Freshdesk caps search at 10 pages / 300 tickets); nothing was sent`)
+        }
+        => {
+          with-query assoc(cleaned, "query", formatted)
+          final-query if(is-some(page), assoc(with-query, "page", page), with-query)
+          {method: "GET", path: "/search/tickets", query: final-query, body: null}
+        }
+      }
+    }
+  }
+}
+
+search-tickets
+meta {
+    doc: """
+    `GET /search/tickets?query="..."` - Search tickets using Freshdesk query
+    syntax (e.g. `"status:2 AND priority:4"` or `"tag:'billing'"`). Returns
+    `{results, total}` (30 results per page; Freshdesk caps pagination at
+    `page: 1`..`10`, or 300 records total). For larger sweeps, use `list-tickets`
+    with `updated_since`.
+
+    **Example**
+
+    ```hot
+    hits ::freshdesk::tickets/search-tickets("status:2 AND priority:4", {page: 1})
+    hits.total
+    map(hits.results, %.id)
+    ```
+    """
+}
+fn
+(query: Str): Map {
+  search-tickets(query, {}, {})
+},
+(query: Str, params-or-opts: Map): Map {
+  parts ::api/split-opts(params-or-opts)
+  search-tickets(query, parts.params, parts.opts)
+},
+(query: Str, params: Map, opts: Map): Map {
+  spec search-tickets-request(query, params)
+  if(is-err(spec), spec, ::api/send(spec.method, spec.path, spec.query, spec.body, opts))
+}
+
+// ---------------------------------------------------------------------------
+// Single ticket CRUD
+// ---------------------------------------------------------------------------
+
+get-ticket-request
+meta {
+    doc: """
+    Pure request descriptor `{method, path, query, body}` for
+    `GET /tickets/{id}`. `params` supports `include` (`conversations`,
+    `requester`, `company`, `stats` as a Str or Vec). Exposed for testing.
+
+    **Example**
+
+    ```hot
+    req ::freshdesk::tickets/get-ticket-request(42, {include: ["conversations", "stats"]})
+    req.path   // "/tickets/42"
+    req.query  // {include: ["conversations", "stats"]}
+    ```
+    """
+}
+fn
+(id: Any): Map {
+  get-ticket-request(id, {})
+},
+(id: Any, params: Map): Map {
+  tid ::api/require-id(id, "ticket id")
+  cond {
+    is-err(tid) => { tid }
+    => {
+      {
+        method: "GET",
+        path: `/tickets/${seg(tid)}`,
+        query: ::api/compact(untype(or(params, {}))),
+        body: null
+      }
+    }
+  }
+}
+
+get-ticket
+meta {
+    doc: """
+    `GET /tickets/{id}` - Fetch a single ticket. Pass `{include: ["conversations",
+    "requester", "company", "stats"]}` (or a comma-separated Str) in `params` to
+    embed related objects.
+
+    **Example**
+
+    ```hot
+    ticket ::freshdesk::tickets/get-ticket(42, {include: ["requester", "stats"]})
+    ticket.subject
+    ```
+    """
+}
+fn
+(id: Any): Map {
+  get-ticket(id, {}, {})
+},
+(id: Any, params-or-opts: Map): Map {
+  parts ::api/split-opts(params-or-opts)
+  get-ticket(id, parts.params, parts.opts)
+},
+(id: Any, params: Map, opts: Map): Map {
+  spec get-ticket-request(id, params)
+  if(is-err(spec), spec, ::api/send(spec.method, spec.path, spec.query, spec.body, opts))
+}
+
+create-ticket-request
+meta {
+    doc: """
+    Pure request descriptor `{method, path, query, body}` for `POST /tickets`.
+    Compacts `fields` recursively to drop null optionals and validates that
+    `subject`, `description`, and at least one requester identifier
+    (`requester_id`, `email`, `phone`, `facebook_id`, `twitter_id`, or
+    `unique_external_id`) are present without echoing PII. Exposed for testing.
+
+    **Example**
+
+    ```hot
+    req ::freshdesk::tickets/create-ticket-request({
+      email: "ada@example.com",
+      subject: "Login outage",
+      description: "<p>500 error on /login</p>",
+      priority: 4,
+      status: 2,
+      responder_id: null
+    })
+    req.method  // "POST"
+    req.body    // {email: "ada@example.com", subject: "Login outage", description: "<p>500 error on /login</p>", priority: 4, status: 2}
+    ```
+    """
+}
+fn (fields: Map): Map {
+  body ::api/compact(untype(or(fields, {})))
+  has-subject is-some(non-blank(get(body, "subject")))
+  has-description is-some(non-blank(get(body, "description")))
+  has-requester has-identifier(body, REQUESTER_ID_FIELDS)
+  missing filter([
+    if(has-requester, null, "requester identifier (requester_id, email, phone, facebook_id, twitter_id, or unique_external_id)"),
+    if(has-subject, null, "subject"),
+    if(has-description, null, "description")
+  ], is-some)
+
+  cond {
+    not(is-empty(missing)) => {
+      err(`freshdesk: create-ticket requires ${join(missing, " and ")}; nothing was sent`)
+    }
+    => { {method: "POST", path: "/tickets", query: {}, body: body} }
+  }
+}
+
+create-ticket
+meta {
+    doc: """
+    `POST /tickets` - Create a new support ticket. `fields` must include
+    `subject`, `description`, and a requester identifier (`email`,
+    `requester_id`, `phone`, `facebook_id`, `twitter_id`, or
+    `unique_external_id`). Optional fields include `status` (default `2` Open),
+    `priority` (default `1` Low), `source` (default `2` Portal), `type`,
+    `responder_id`, `group_id`, `company_id`, `tags`, `cc_emails`, and
+    `custom_fields`. Null fields are omitted.
+
+    **Example**
+
+    ```hot
+    ticket ::freshdesk::tickets/create-ticket({
+      email: "ada@example.com",
+      subject: "Login page down",
+      description: "<p>Customers report 500s on /login.</p>",
+      priority: ::freshdesk/PRIORITY_URGENT,
+      status: ::freshdesk/STATUS_OPEN,
+      tags: ["login", "outage"]
+    })
+    ticket.id
+    ```
+    """
+}
+fn
+(fields: Map): Map {
+  create-ticket(fields, {})
+},
+(fields: Map, opts: Map): Map {
+  spec create-ticket-request(fields)
+  if(is-err(spec), spec, ::api/send(spec.method, spec.path, spec.query, spec.body, opts))
+}
+
+update-ticket-request
+meta {
+    doc: """
+    Pure request descriptor `{method, path, query, body}` for
+    `PUT /tickets/{id}`. Recursively compacts `changes` to drop null values and
+    rejects empty payloads. Exposed for testing.
+
+    **Example**
+
+    ```hot
+    req ::freshdesk::tickets/update-ticket-request(42, {status: 3, priority: 4, group_id: null})
+    req.method  // "PUT"
+    req.path    // "/tickets/42"
+    req.body    // {status: 3, priority: 4}
+    ```
+    """
+}
+fn (id: Any, changes: Map): Map {
+  tid ::api/require-id(id, "ticket id")
+  body ::api/compact(untype(or(changes, {})))
+  cond {
+    is-err(tid) => { tid }
+    is-empty(body) => { err("freshdesk: update-ticket requires at least one non-null field; nothing was sent") }
+    => { {method: "PUT", path: `/tickets/${seg(tid)}`, query: {}, body: body} }
+  }
+}
+
+update-ticket
+meta {
+    doc: """
+    `PUT /tickets/{id}` - Update ticket properties (`status`, `priority`,
+    `responder_id`, `group_id`, `type`, `tags`, `custom_fields`, `due_by`,
+    ...). Unset (`null`) fields are omitted.
+
+    **Example**
+
+    ```hot
+    updated ::freshdesk::tickets/update-ticket(42, {status: ::freshdesk/STATUS_PENDING, priority: ::freshdesk/PRIORITY_HIGH})
+    updated.status
+    ```
+    """
+}
+fn
+(id: Any, changes: Map): Map {
+  update-ticket(id, changes, {})
+},
+(id: Any, changes: Map, opts: Map): Map {
+  spec update-ticket-request(id, changes)
+  if(is-err(spec), spec, ::api/send(spec.method, spec.path, spec.query, spec.body, opts))
+}
+
+delete-ticket-request
+meta {
+    doc: """
+    Pure request descriptor `{method, path, query, body}` for
+    `DELETE /tickets/{id}`. Exposed for testing.
+
+    **Example**
+
+    ```hot
+    req ::freshdesk::tickets/delete-ticket-request(42)
+    req.method  // "DELETE"
+    req.path    // "/tickets/42"
+    ```
+    """
+}
+fn (id: Any): Map {
+  tid ::api/require-id(id, "ticket id")
+  if(is-err(tid), tid, {method: "DELETE", path: `/tickets/${seg(tid)}`, query: {}, body: null})
+}
+
+delete-ticket
+meta {
+    doc: """
+    `DELETE /tickets/{id}` - Move a ticket to Freshdesk Trash (recoverable from
+    deleted tickets). Returns `null` on `204 No Content`.
+
+    **Example**
+
+    ```hot
+    ::freshdesk::tickets/delete-ticket(42)
+    ```
+    """
+}
+fn
+(id: Any): Any {
+  delete-ticket(id, {})
+},
+(id: Any, opts: Map): Any {
+  spec delete-ticket-request(id)
+  if(is-err(spec), spec, ::api/send(spec.method, spec.path, spec.query, spec.body, opts))
+}
+
+// ---------------------------------------------------------------------------
+// Conversations, replies, and notes
+// ---------------------------------------------------------------------------
+
+list-conversations-request
+meta {
+    doc: """
+    Pure request descriptor `{method, path, query, body}` for
+    `GET /tickets/{id}/conversations`. `params` supports `page` (`>= 1`) and
+    `per_page` (`1`..`100`). Exposed for testing.
+
+    **Example**
+
+    ```hot
+    req ::freshdesk::tickets/list-conversations-request(42, {per_page: 50})
+    req.path   // "/tickets/42/conversations"
+    req.query  // {per_page: 50}
+    ```
+    """
+}
+fn
+(id: Any): Map {
+  list-conversations-request(id, {})
+},
+(id: Any, params: Map): Map {
+  tid ::api/require-id(id, "ticket id")
+  validated ::api/validate-list-params(params)
+  cond {
+    is-err(tid) => { tid }
+    is-err(validated) => { validated }
+    => { {method: "GET", path: `/tickets/${seg(tid)}/conversations`, query: validated, body: null} }
+  }
+}
+
+list-conversations
+meta {
+    doc: """
+    `GET /tickets/{id}/conversations` - Fetch one page of a ticket's replies and
+    notes as a `Page` (`{items, next-link, next-page, rate-limit}`). `params`
+    supports `page` and `per_page` (max 100).
+
+    **Example**
+
+    ```hot
+    page ::freshdesk::tickets/list-conversations(42, {per_page: 50})
+    map(page.items, %.body_text)
+    ```
+    """
+}
+fn
+(id: Any): Page {
+  list-conversations(id, {}, {})
+},
+(id: Any, params-or-opts: Map): Page {
+  parts ::api/split-opts(params-or-opts)
+  list-conversations(id, parts.params, parts.opts)
+},
+(id: Any, params: Map, opts: Map): Page {
+  spec list-conversations-request(id, params)
+  if(is-err(spec), spec, ::api/list-page(spec.path, spec.query, opts))
+}
+
+list-all-conversations
+meta {
+    doc: """
+    Collect up to `limit` conversations (replies and notes) on ticket `id`
+    across RFC 5988 `Link: rel="next"` pages. Returns a Vec.
+
+    **Example**
+
+    ```hot
+    thread ::freshdesk::tickets/list-all-conversations(42, 200)
+    length(thread)
+    ```
+    """
+}
+fn
+(id: Any, limit: Int): Vec {
+  list-all-conversations(id, limit, {}, {})
+},
+(id: Any, limit: Int, params-or-opts: Map): Vec {
+  parts ::api/split-opts(params-or-opts)
+  list-all-conversations(id, limit, parts.params, parts.opts)
+},
+(id: Any, limit: Int, params: Map, opts: Map): Vec {
+  spec list-conversations-request(id, params)
+  if(is-err(spec), spec, ::api/collect(spec.path, spec.query, limit, opts))
+}
+
+reply-ticket-request
+meta {
+    doc: """
+    Pure request descriptor `{method, path, query, body}` for
+    `POST /tickets/{id}/reply`. `body` is required HTML or plain text; optional
+    `options` supports `from_email`, `user_id`, `cc_emails`, and `bcc_emails`.
+    Exposed for testing.
+
+    **Example**
+
+    ```hot
+    req ::freshdesk::tickets/reply-ticket-request(42, "<p>We deployed a fix.</p>", {cc_emails: ["ops@acme.com"], bcc_emails: null})
+    req.path  // "/tickets/42/reply"
+    req.body  // {cc_emails: ["ops@acme.com"], body: "<p>We deployed a fix.</p>"}
+    ```
+    """
+}
+fn
+(id: Any, body: Str): Map {
+  reply-ticket-request(id, body, {})
+},
+(id: Any, body: Str, options: Map): Map {
+  tid ::api/require-id(id, "ticket id")
+  text non-blank(body)
+  cond {
+    is-err(tid) => { tid }
+    is-null(text) => { err("freshdesk: reply-ticket requires a non-blank body; nothing was sent") }
+    => {
+      payload ::api/compact({...untype(or(options, {})), body: body})
+      {method: "POST", path: `/tickets/${seg(tid)}/reply`, query: {}, body: payload}
+    }
+  }
+}
+
+reply-ticket
+meta {
+    doc: """
+    `POST /tickets/{id}/reply` - Send a public reply to the ticket requester.
+    `body` is HTML or plain text. `options` supports `from_email`, `user_id`,
+    `cc_emails`, and `bcc_emails`.
+
+    **Example**
+
+    ```hot
+    reply ::freshdesk::tickets/reply-ticket(42, "<p>The rollback is complete.</p>", {cc_emails: ["lead@acme.com"]})
+    reply.id
+    ```
+    """
+}
+fn
+(id: Any, body: Str): Map {
+  reply-ticket(id, body, {}, {})
+},
+(id: Any, body: Str, options-or-opts: Map): Map {
+  parts ::api/split-opts(options-or-opts)
+  reply-ticket(id, body, parts.params, parts.opts)
+},
+(id: Any, body: Str, options: Map, opts: Map): Map {
+  spec reply-ticket-request(id, body, options)
+  if(is-err(spec), spec, ::api/send(spec.method, spec.path, spec.query, spec.body, opts))
+}
+
+add-note-request
+meta {
+    doc: """
+    Pure request descriptor `{method, path, query, body}` for
+    `POST /tickets/{id}/notes`. `body` is required HTML or plain text.
+    `options` supports `private` (Bool, defaults to `true` so notes stay
+    internal unless explicitly marked `private: false`), `incoming` (Bool),
+    `notify_emails` (Vec), and `user_id`. Exposed for testing.
+
+    **Example**
+
+    ```hot
+    req ::freshdesk::tickets/add-note-request(42, "Escalating to billing.", {notify_emails: ["billing@acme.com"]})
+    req.path  // "/tickets/42/notes"
+    req.body  // {notify_emails: ["billing@acme.com"], body: "Escalating to billing.", private: true}
+    ```
+    """
+}
+fn
+(id: Any, body: Str): Map {
+  add-note-request(id, body, {})
+},
+(id: Any, body: Str, options: Map): Map {
+  tid ::api/require-id(id, "ticket id")
+  text non-blank(body)
+  raw-opts untype(or(options, {}))
+  raw-priv get(raw-opts, "private")
+  cond {
+    is-err(tid) => { tid }
+    is-null(text) => { err("freshdesk: add-note requires a non-blank body; nothing was sent") }
+    and(is-some(raw-priv), not(is-bool(raw-priv))) => {
+      err("freshdesk: add-note private option must be a Bool (true or false); nothing was sent")
+    }
+    => {
+      is-private if(is-null(raw-priv), true, raw-priv)
+      payload ::api/compact({...raw-opts, body: body, private: is-private})
+      {method: "POST", path: `/tickets/${seg(tid)}/notes`, query: {}, body: payload}
+    }
+  }
+}
+
+add-note
+meta {
+    doc: """
+    `POST /tickets/{id}/notes` - Add an internal (`private: true`, the default)
+    or public (`private: false`) note to a ticket. `options` supports `private`,
+    `incoming`, `notify_emails`, and `user_id`.
+
+    **Example**
+
+    ```hot
+    ::freshdesk::tickets/add-note(42, "Checked prod logs; root cause isolated.")
+    ::freshdesk::tickets/add-note(42, "Public status update.", {private: false})
+    ```
+    """
+}
+fn
+(id: Any, body: Str): Map {
+  add-note(id, body, {}, {})
+},
+(id: Any, body: Str, options-or-opts: Map): Map {
+  parts ::api/split-opts(options-or-opts)
+  add-note(id, body, parts.params, parts.opts)
+},
+(id: Any, body: Str, options: Map, opts: Map): Map {
+  spec add-note-request(id, body, options)
+  if(is-err(spec), spec, ::api/send(spec.method, spec.path, spec.query, spec.body, opts))
+}
+
+// ---------------------------------------------------------------------------
+// Ticket fields
+// ---------------------------------------------------------------------------
+
+list-ticket-fields-request
+meta {
+    doc: """
+    Pure request descriptor `{method, path, query, body}` for
+    `GET /ticket_fields`. `params` supports optional `type` filtering. Exposed
+    for testing.
+
+    **Example**
+
+    ```hot
+    req ::freshdesk::tickets/list-ticket-fields-request({type: "custom_dropdown"})
+    req.path   // "/ticket_fields"
+    req.query  // {type: "custom_dropdown"}
+    ```
+    """
+}
+fn
+(): Map {
+  list-ticket-fields-request({})
+},
+(params: Map): Map {
+  {method: "GET", path: "/ticket_fields", query: ::api/compact(untype(or(params, {}))), body: null}
+}
+
+list-ticket-fields
+meta {
+    doc: """
+    `GET /ticket_fields` - List all system and custom ticket fields configured
+    on the Freshdesk account (returns a Vec). Useful for discovering custom
+    field internal names and dropdown choices before calling `search-tickets` or
+    `create-ticket`.
+
+    **Example**
+
+    ```hot
+    fields ::freshdesk::tickets/list-ticket-fields()
+    map(fields, %.name)
+    ```
+    """
+}
+fn
+(): Vec {
+  list-ticket-fields({}, {})
+},
+(params-or-opts: Map): Vec {
+  parts ::api/split-opts(params-or-opts)
+  list-ticket-fields(parts.params, parts.opts)
+},
+(params: Map, opts: Map): Vec {
+  spec list-ticket-fields-request(params)
+  ::api/send(spec.method, spec.path, spec.query, spec.body, opts)
+}

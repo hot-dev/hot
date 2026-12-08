@@ -1,0 +1,635 @@
+::flagright::transactions ns
+meta {
+    doc: """
+    Flagright FRAML API transaction monitoring: real-time transaction
+    verification (`POST /transactions`), transaction retrieval
+    (`GET /transactions/{transactionId}`), transaction lifecycle events
+    (`POST /events/transaction`, `GET /events/transaction/{eventId}`),
+    paginated batch retrieval (`GET /batch/transactions/{batchId}`,
+    `GET /batch/events/transaction/{batchId}`), pure `*-request` builders,
+    and rule-hit verification summaries.
+
+    Transaction payloads can carry PII and payment identifiers (account
+    numbers, card details, counterparty names). This package redacts PII
+    from `HttpError` responses and validation errors never echo payload values.
+    """
+}
+
+::api ::flagright::api
+
+seg ::flagright::api/seg
+
+TRANSACTION_TYPES
+meta {
+    doc: """
+    Flagright transaction `type` values (open set).
+
+    **Example**
+
+    ```hot
+    in("DEPOSIT", ::flagright::transactions/TRANSACTION_TYPES)  // true
+    ```
+    """
+}
+["DEPOSIT", "WITHDRAWAL", "TRANSFER", "EXTERNAL_PAYMENT", "REFUND", "OTHER"]
+
+TRANSACTION_STATES
+meta {
+    doc: """
+    Flagright `transactionState` values (open set).
+
+    **Example**
+
+    ```hot
+    in("SUCCESSFUL", ::flagright::transactions/TRANSACTION_STATES)  // true
+    ```
+    """
+}
+["CREATED", "PROCESSING", "SENT", "EXPIRED", "DECLINED", "SUSPENDED", "REFUNDED", "SUCCESSFUL", "REVERSED"]
+
+RULE_ACTIONS
+meta {
+    doc: """
+    Flagright real-time rule evaluation actions (`status` on a transaction
+    verification response).
+
+    **Example**
+
+    ```hot
+    in("BLOCK", ::flagright::transactions/RULE_ACTIONS)  // true
+    ```
+    """
+}
+["ALLOW", "FLAG", "BLOCK", "SUSPEND"]
+
+non-blank-str
+meta {no-doc: true}
+fn (v: Any): Bool {
+  and(is-str(v), not(is-empty(trim(or(v, "")))))
+}
+
+is-number
+meta {no-doc: true}
+fn (v: Any): Bool {
+  or(is-int(v), is-dec(v))
+}
+
+// ---------------------------------------------------------------------------
+// Validation and pure request builders
+// ---------------------------------------------------------------------------
+
+validate-transaction
+meta {
+    doc: """
+    Validate required fields for `POST /transactions` (`type`, `transactionId`,
+    `timestamp`) and compact away null optional fields. Returns the compacted
+    Map, or an Err naming missing fields (never echoing submitted values).
+    Exposed for testing.
+
+    **Example**
+
+    ```hot
+    ::flagright::transactions/validate-transaction({
+      type: "DEPOSIT",
+      transactionId: "tx_1001",
+      timestamp: 1700000000000,
+      reference: null
+    })
+    // {type: "DEPOSIT", transactionId: "tx_1001", timestamp: 1700000000000}
+    ```
+    """
+}
+fn (txn: Map): Map {
+  body ::api/compact(untype(txn))
+  missing filter([
+    if(non-blank-str(get(body, "type")), null, "type"),
+    if(non-blank-str(get(body, "transactionId")), null, "transactionId"),
+    if(is-number(get(body, "timestamp")), null, "timestamp")
+  ], is-some)
+  if(is-empty(missing), body, err(`flagright: transaction requires ${join(missing, ", ")}; nothing was sent`))
+}
+
+validate-transaction-event
+meta {
+    doc: """
+    Validate required fields for `POST /events/transaction` (`transactionState`,
+    `timestamp`, `transactionId`) and compact away null optional fields. Returns
+    the compacted Map, or an Err naming missing fields. Exposed for testing.
+
+    **Example**
+
+    ```hot
+    ::flagright::transactions/validate-transaction-event({
+      transactionId: "tx_1001",
+      transactionState: "SUCCESSFUL",
+      timestamp: 1700000005000,
+      eventDescription: null
+    })
+    // {transactionId: "tx_1001", transactionState: "SUCCESSFUL", timestamp: 1700000005000}
+    ```
+    """
+}
+fn (event: Map): Map {
+  body ::api/compact(untype(event))
+  missing filter([
+    if(non-blank-str(get(body, "transactionState")), null, "transactionState"),
+    if(is-number(get(body, "timestamp")), null, "timestamp"),
+    if(non-blank-str(get(body, "transactionId")), null, "transactionId")
+  ], is-some)
+  if(is-empty(missing), body, err(`flagright: transaction event requires ${join(missing, ", ")}; nothing was sent`))
+}
+
+verify-transaction-request
+meta {
+    doc: """
+    Pure request spec for `POST /transactions`. Validates and compacts `txn`
+    and attaches optional query parameters (`validateOriginUserId`,
+    `validateDestinationUserId`). Exposed for testing.
+
+    **Example**
+
+    ```hot
+    spec ::flagright::transactions/verify-transaction-request(
+      {type: "DEPOSIT", transactionId: "tx_1", timestamp: 1700000000000},
+      {validateOriginUserId: false}
+    )
+    spec.path   // "/transactions"
+    spec.query  // {validateOriginUserId: false}
+    ```
+    """
+}
+fn
+(txn: Map): Map {
+  verify-transaction-request(txn, {})
+},
+(txn: Map, params: Map): Map {
+  body validate-transaction(txn)
+  cond {
+    is-err(body) => { body }
+    => { {method: "POST", path: "/transactions", query: ::api/compact(untype(params)), body: body} }
+  }
+}
+
+get-transaction-request
+meta {
+    doc: """
+    Pure request spec for `GET /transactions/{transactionId}`. Exposed for
+    testing.
+
+    **Example**
+
+    ```hot
+    ::flagright::transactions/get-transaction-request("tx/1").path
+    // "/transactions/tx%2F1"
+    ```
+    """
+}
+fn (transaction-id: Str): Map {
+  cond {
+    not(non-blank-str(transaction-id)) => { err("flagright: transaction-id must be a non-blank string") }
+    => { {method: "GET", path: `/transactions/${seg(transaction-id)}`, query: {}, body: null} }
+  }
+}
+
+create-transaction-event-request
+meta {
+    doc: """
+    Pure request spec for `POST /events/transaction`. Validates and compacts
+    `event` (`transactionState`, `timestamp`, `transactionId`, plus optional
+    `eventId`, `eventDescription`, `updatedTransactionAttributes`, `metaData`).
+    Exposed for testing.
+
+    **Example**
+
+    ```hot
+    spec ::flagright::transactions/create-transaction-event-request({
+      transactionId: "tx_1",
+      transactionState: "SUCCESSFUL",
+      timestamp: 1700000005000
+    })
+    spec.path  // "/events/transaction"
+    ```
+    """
+}
+fn (event: Map): Map {
+  body validate-transaction-event(event)
+  cond {
+    is-err(body) => { body }
+    => { {method: "POST", path: "/events/transaction", query: {}, body: body} }
+  }
+}
+
+get-transaction-event-request
+meta {
+    doc: """
+    Pure request spec for `GET /events/transaction/{eventId}`. Exposed for
+    testing.
+
+    **Example**
+
+    ```hot
+    ::flagright::transactions/get-transaction-event-request("evt_1").path
+    // "/events/transaction/evt_1"
+    ```
+    """
+}
+fn (event-id: Str): Map {
+  cond {
+    not(non-blank-str(event-id)) => { err("flagright: event-id must be a non-blank string") }
+    => { {method: "GET", path: `/events/transaction/${seg(event-id)}`, query: {}, body: null} }
+  }
+}
+
+list-batch-transactions-request
+meta {
+    doc: """
+    Pure request spec for `GET /batch/transactions/{batchId}`. `params` accepts
+    `page` (>= 1) and `pageSize` (1..100, default 20). Exposed for testing.
+
+    **Example**
+
+    ```hot
+    ::flagright::transactions/list-batch-transactions-request("batch_1", {page: 1, pageSize: 50}).path
+    // "/batch/transactions/batch_1"
+    ```
+    """
+}
+fn
+(batch-id: Str): Map {
+  list-batch-transactions-request(batch-id, {})
+},
+(batch-id: Str, params: Map): Map {
+  cond {
+    not(non-blank-str(batch-id)) => { err("flagright: batch-id must be a non-blank string") }
+    => { {method: "GET", path: `/batch/transactions/${seg(batch-id)}`, query: ::api/compact(untype(params)), body: null} }
+  }
+}
+
+list-batch-transaction-events-request
+meta {
+    doc: """
+    Pure request spec for `GET /batch/events/transaction/{batchId}`. `params`
+    accepts `page` (>= 1) and `pageSize` (1..100, default 20). Exposed for
+    testing.
+
+    **Example**
+
+    ```hot
+    ::flagright::transactions/list-batch-transaction-events-request("batch_1", {page: 1}).path
+    // "/batch/events/transaction/batch_1"
+    ```
+    """
+}
+fn
+(batch-id: Str): Map {
+  list-batch-transaction-events-request(batch-id, {})
+},
+(batch-id: Str, params: Map): Map {
+  cond {
+    not(non-blank-str(batch-id)) => { err("flagright: batch-id must be a non-blank string") }
+    => { {method: "GET", path: `/batch/events/transaction/${seg(batch-id)}`, query: ::api/compact(untype(params)), body: null} }
+  }
+}
+
+// ---------------------------------------------------------------------------
+// API functions
+// ---------------------------------------------------------------------------
+
+verify-transaction
+meta {
+    doc: """
+    `POST /transactions` - Submit and verify a transaction in real time against
+    your Flagright compliance and fraud rules.
+
+    Required fields in `txn`: `type` (e.g. `"DEPOSIT"`, `"WITHDRAWAL"`,
+    `"TRANSFER"`), `transactionId`, and `timestamp` (Unix ms). Optional query
+    `params`: `validateOriginUserId` (`true`/`false`),
+    `validateDestinationUserId` (`true`/`false`). Returns `{transactionId,
+    status, executedRules, hitRules, riskScoreDetails, ...}`.
+
+    **Example**
+
+    ```hot
+    res ::flagright::transactions/verify-transaction({
+      type: "DEPOSIT",
+      transactionId: "tx_1001",
+      timestamp: 1700000000000,
+      destinationUserId: "user_123",
+      destinationAmountDetails: {transactionAmount: 2500.0, transactionCurrency: "USD"}
+    })
+    res.status  // "ALLOW", "FLAG", "BLOCK", or "SUSPEND"
+    ```
+    """
+}
+fn
+(txn: Map): Map {
+  verify-transaction(txn, {}, {})
+},
+(txn: Map, params: Map): Map {
+  verify-transaction(txn, params, {})
+},
+(txn: Map, params: Map, opts: Map): Map {
+  ::api/request(verify-transaction-request(txn, params), opts)
+}
+
+get-transaction
+meta {
+    doc: """
+    `GET /transactions/{transactionId}` - Retrieve a transaction and its rule
+    evaluation details by `transactionId`.
+
+    **Example**
+
+    ```hot
+    txn ::flagright::transactions/get-transaction("tx_1001")
+    txn.status
+    ```
+    """
+}
+fn
+(transaction-id: Str): Map {
+  get-transaction(transaction-id, {})
+},
+(transaction-id: Str, opts: Map): Map {
+  ::api/request(get-transaction-request(transaction-id), opts)
+}
+
+create-transaction-event
+meta {
+    doc: """
+    `POST /events/transaction` - Record a transaction lifecycle event (such as
+    `PROCESSING`, `SUCCESSFUL`, `DECLINED`, or `REFUNDED`) and optionally
+    update transaction attributes. Required fields: `transactionState`,
+    `timestamp` (Unix ms), `transactionId`.
+
+    **Example**
+
+    ```hot
+    ::flagright::transactions/create-transaction-event({
+      transactionId: "tx_1001",
+      transactionState: "SUCCESSFUL",
+      timestamp: 1700000005000,
+      eventId: "evt_tx_1001_settled"
+    })
+    ```
+    """
+}
+fn
+(event: Map): Map {
+  create-transaction-event(event, {})
+},
+(event: Map, opts: Map): Map {
+  ::api/request(create-transaction-event-request(event), opts)
+}
+
+get-transaction-event
+meta {
+    doc: """
+    `GET /events/transaction/{eventId}` - Retrieve a previously recorded
+    transaction event by `eventId`.
+
+    **Example**
+
+    ```hot
+    evt ::flagright::transactions/get-transaction-event("evt_tx_1001_settled")
+    evt.transactionState
+    ```
+    """
+}
+fn
+(event-id: Str): Map {
+  get-transaction-event(event-id, {})
+},
+(event-id: Str, opts: Map): Map {
+  ::api/request(get-transaction-event-request(event-id), opts)
+}
+
+list-batch-transactions
+meta {
+    doc: """
+    `GET /batch/transactions/{batchId}` - Retrieve one page of transactions
+    from a submitted batch (`params`: `page` >= 1, `pageSize` 1..100). Returns
+    `{transactions, totalCount}`.
+
+    **Example**
+
+    ```hot
+    page ::flagright::transactions/list-batch-transactions("batch_2026_01", {page: 1, pageSize: 50})
+    page.totalCount
+    ```
+    """
+}
+fn
+(batch-id: Str): Map {
+  list-batch-transactions(batch-id, {}, {})
+},
+(batch-id: Str, params: Map): Map {
+  list-batch-transactions(batch-id, params, {})
+},
+(batch-id: Str, params: Map, opts: Map): Map {
+  ::api/request(list-batch-transactions-request(batch-id, params), opts)
+}
+
+collect-batch-transactions
+meta {
+    doc: """
+    Collect up to `limit` transactions from `GET /batch/transactions/{batchId}`,
+    following 1-based pages until `limit` or `totalCount` is reached.
+
+    **Example**
+
+    ```hot
+    txns ::flagright::transactions/collect-batch-transactions("batch_2026_01", {pageSize: 100}, 500)
+    length(txns)
+    ```
+    """
+}
+fn
+(batch-id: Str, limit: Int): Vec {
+  collect-batch-transactions(batch-id, {}, limit, {})
+},
+(batch-id: Str, params: Map, limit: Int): Vec {
+  collect-batch-transactions(batch-id, params, limit, {})
+},
+(batch-id: Str, params: Map, limit: Int, opts: Map): Vec {
+  cond {
+    not(non-blank-str(batch-id)) => { err("flagright: batch-id must be a non-blank string") }
+    => { ::api/collect(`/batch/transactions/${seg(batch-id)}`, params, limit, "transactions", opts) }
+  }
+}
+
+list-batch-transaction-events
+meta {
+    doc: """
+    `GET /batch/events/transaction/{batchId}` - Retrieve one page of transaction
+    events from a batch (`params`: `page`, `pageSize`).
+
+    **Example**
+
+    ```hot
+    page ::flagright::transactions/list-batch-transaction-events("batch_evt_1", {page: 1, pageSize: 20})
+    page.totalCount
+    ```
+    """
+}
+fn
+(batch-id: Str): Map {
+  list-batch-transaction-events(batch-id, {}, {})
+},
+(batch-id: Str, params: Map): Map {
+  list-batch-transaction-events(batch-id, params, {})
+},
+(batch-id: Str, params: Map, opts: Map): Map {
+  ::api/request(list-batch-transaction-events-request(batch-id, params), opts)
+}
+
+collect-batch-transaction-events
+meta {
+    doc: """
+    Collect up to `limit` transaction events from
+    `GET /batch/events/transaction/{batchId}` across pages.
+
+    **Example**
+
+    ```hot
+    events ::flagright::transactions/collect-batch-transaction-events("batch_evt_1", {pageSize: 50}, 200)
+    length(events)
+    ```
+    """
+}
+fn
+(batch-id: Str, limit: Int): Vec {
+  collect-batch-transaction-events(batch-id, {}, limit, {})
+},
+(batch-id: Str, params: Map, limit: Int): Vec {
+  collect-batch-transaction-events(batch-id, params, limit, {})
+},
+(batch-id: Str, params: Map, limit: Int, opts: Map): Vec {
+  cond {
+    not(non-blank-str(batch-id)) => { err("flagright: batch-id must be a non-blank string") }
+    => { ::api/collect(`/batch/events/transaction/${seg(batch-id)}`, params, limit, "transactionEvents", opts) }
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Rule evaluation helpers
+// ---------------------------------------------------------------------------
+
+normalize-hit-rule
+meta {no-doc: true}
+fn (rule: Map): Map {
+  {
+    rule-id: get(rule, "ruleId"),
+    rule-instance-id: get(rule, "ruleInstanceId"),
+    rule-name: get(rule, "ruleName"),
+    rule-description: get(rule, "ruleDescription"),
+    rule-action: get(rule, "ruleAction"),
+    is-shadow: eq(get(rule, "isShadow"), true)
+  }
+}
+
+summarize-verification
+meta {
+    doc: """
+    Normalize a `POST /transactions` verification response into a compact,
+    deterministic decision summary: `{transaction-id, status, allowed, flagged,
+    blocked, suspended, needs-review, hit-count, executed-count, hit-rules,
+    trs-score, trs-risk-level}`. `hit-rules` is sorted by `rule-id` then
+    `rule-instance-id`.
+
+    **Example**
+
+    ```hot
+    s ::flagright::transactions/summarize-verification({
+      transactionId: "tx_1",
+      status: "FLAG",
+      hitRules: [{ruleId: "R-1", ruleInstanceId: "RI-1", ruleName: "High Velocity", ruleAction: "FLAG"}],
+      executedRules: [{ruleId: "R-1"}],
+      riskScoreDetails: {trsScore: 72.5, trsRiskLevel: "HIGH"}
+    })
+    s.flagged     // true
+    s.hit-count   // 1
+    ```
+    """
+}
+fn (result: Any): Map {
+  r if(is-map(result), untype(result), {})
+  st get(r, "status")
+  raw-hits if(is-vec(get(r, "hitRules")), filter(get(r, "hitRules"), is-map), [])
+  raw-exec if(is-vec(get(r, "executedRules")), get(r, "executedRules"), [])
+  hits sort-by(map(raw-hits, normalize-hit-rule), (h) {
+    `${or(h.rule-id, "")}|${or(h.rule-instance-id, "")}|${or(h.rule-name, "")}`
+  })
+  risk if(is-map(get(r, "riskScoreDetails")), get(r, "riskScoreDetails"), {})
+  blocked eq(st, "BLOCK")
+  flagged eq(st, "FLAG")
+  suspended eq(st, "SUSPEND")
+  allowed eq(st, "ALLOW")
+  {
+    transaction-id: get(r, "transactionId"),
+    status: st,
+    allowed: allowed,
+    flagged: flagged,
+    blocked: blocked,
+    suspended: suspended,
+    needs-review: or(blocked, or(flagged, or(suspended, gt(length(hits), 0)))),
+    hit-count: length(hits),
+    executed-count: length(raw-exec),
+    hit-rules: hits,
+    trs-score: get(risk, "trsScore"),
+    trs-risk-level: get(risk, "trsRiskLevel")
+  }
+}
+
+is-allowed
+meta {
+    doc: """
+    True when a transaction verification response has `status` `"ALLOW"`.
+
+    **Example**
+
+    ```hot
+    ::flagright::transactions/is-allowed({status: "ALLOW"})  // true
+    ::flagright::transactions/is-allowed({status: "BLOCK"})  // false
+    ```
+    """
+}
+fn (result: Any): Bool {
+  and(is-map(result), eq(get(result, "status"), "ALLOW"))
+}
+
+is-flagged
+meta {
+    doc: """
+    True when a transaction verification response has `status` `"FLAG"`.
+
+    **Example**
+
+    ```hot
+    ::flagright::transactions/is-flagged({status: "FLAG"})   // true
+    ::flagright::transactions/is-flagged({status: "ALLOW"})  // false
+    ```
+    """
+}
+fn (result: Any): Bool {
+  and(is-map(result), eq(get(result, "status"), "FLAG"))
+}
+
+is-blocked
+meta {
+    doc: """
+    True when a transaction verification response has `status` `"BLOCK"` or
+    `"SUSPEND"`.
+
+    **Example**
+
+    ```hot
+    ::flagright::transactions/is-blocked({status: "BLOCK"})    // true
+    ::flagright::transactions/is-blocked({status: "SUSPEND"})  // true
+    ::flagright::transactions/is-blocked({status: "ALLOW"})    // false
+    ```
+    """
+}
+fn (result: Any): Bool {
+  and(is-map(result), in(get(result, "status"), ["BLOCK", "SUSPEND"]))
+}

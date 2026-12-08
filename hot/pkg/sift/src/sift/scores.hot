@@ -1,0 +1,401 @@
+::sift::scores ns
+meta {
+    doc: """
+    Sift Score API v205: retrieve real-time risk scores (`GET /v205/score/{userId}`),
+    fetch the latest cached score without recomputing
+    (`GET /v205/users/{userId}/score`), force a user rescore
+    (`POST /v205/users/{userId}/score`), and normalize score responses with
+    `parse-scores`.
+
+    Sift returns scores as floats in `0.0..1.0` (which map to `0..100` in the
+    Sift Console). `parse-scores` works on both direct Score API responses and
+    synchronous `score_response` envelopes returned by `::sift::events/track`
+    with `return_score: true`.
+    """
+}
+
+::api ::sift::api
+
+seg ::sift::api/seg
+compact ::sift::api/compact
+
+non-blank
+meta {no-doc: true}
+fn (value: Any): Str? {
+  if(is-str(value), if(is-empty(trim(value)), null, trim(value)), null)
+}
+
+format-abuse-types
+meta {
+    doc: """
+    Normalize `abuse-types` (a `Vec<Str>`, comma-separated `Str`, or `null`)
+    into a comma-joined `Str` for Sift query parameters, or `null` when empty.
+
+    **Example**
+
+    ```hot
+    ::sift::scores/format-abuse-types(["payment_abuse", "account_takeover"])
+    // "payment_abuse,account_takeover"
+
+    ::sift::scores/format-abuse-types([])  // null
+    ```
+    """
+}
+fn (abuse-types: Any): Str? {
+  cond {
+    is-vec(abuse-types) => {
+      cleaned filter(map(abuse-types, (v) { non-blank(v) }), is-some)
+      if(is-empty(cleaned), null, join(cleaned, ","))
+    }
+
+    is-str(abuse-types) => { non-blank(abuse-types) }
+    => { null }
+  }
+}
+
+plain-map
+meta {no-doc: true}
+fn (value: Any): Map {
+  cond {
+    not(is-map(value)) => { {} }
+    => { reduce(keys(value), (acc, k) { assoc(acc, k, get(value, k)) }, {}) }
+  }
+}
+
+score-query
+meta {no-doc: true}
+fn (abuse-types: Any, opts: Map): Map {
+  m if(is-map(opts), plain-map(opts), {})
+  want-percentiles eq(or(get(m, "score-percentiles"), get(m, "score_percentiles")), true)
+  fields-val or(non-blank(get(m, "fields")), if(want-percentiles, "score_percentiles", null))
+  compact({
+    abuse_types: format-abuse-types(abuse-types),
+    fields: fields-val
+  })
+}
+
+// ---------------------------------------------------------------------------
+// Request builders
+// ---------------------------------------------------------------------------
+
+get-score-request
+meta {
+    doc: """
+    Build and validate the request spec for `GET /v205/score/{userId}` without
+    sending it. Pass `opts.score-percentiles: true` (or `opts.fields`) to
+    request score percentiles.
+
+    **Example**
+
+    ```hot
+    spec ::sift::scores/get-score-request("u1", ["payment_abuse"], {score-percentiles: true})
+    spec.path  // "/v205/score/u1"
+    spec.query  // {abuse_types: "payment_abuse", fields: "score_percentiles"}
+    ```
+    """
+}
+fn
+(user-id: Str): Map {
+  get-score-request(user-id, null, {})
+},
+(user-id: Str, abuse-types: Any): Map {
+  get-score-request(user-id, abuse-types, {})
+},
+(user-id: Str, abuse-types: Any, opts: Map): Map {
+  uid non-blank(user-id)
+  cond {
+    is-null(uid) => { err("sift: user-id is required and cannot be blank") }
+    => {
+      {
+        method: "GET",
+        path: `/v205/score/${seg(uid)}`,
+        query: score-query(abuse-types, opts),
+        body: null,
+        auth-mode: "query"
+      }
+    }
+  }
+}
+
+get-latest-score-request
+meta {
+    doc: """
+    Build and validate the request spec for `GET /v205/users/{userId}/score`
+    (latest computed score without recomputation) without sending it.
+
+    **Example**
+
+    ```hot
+    spec ::sift::scores/get-latest-score-request("u1", ["payment_abuse"], {})
+    spec.path  // "/v205/users/u1/score"
+    ```
+    """
+}
+fn
+(user-id: Str): Map {
+  get-latest-score-request(user-id, null, {})
+},
+(user-id: Str, abuse-types: Any): Map {
+  get-latest-score-request(user-id, abuse-types, {})
+},
+(user-id: Str, abuse-types: Any, opts: Map): Map {
+  uid non-blank(user-id)
+  cond {
+    is-null(uid) => { err("sift: user-id is required and cannot be blank") }
+    => {
+      {
+        method: "GET",
+        path: `/v205/users/${seg(uid)}/score`,
+        query: score-query(abuse-types, opts),
+        body: null,
+        auth-mode: "query"
+      }
+    }
+  }
+}
+
+rescore-request
+meta {
+    doc: """
+    Build and validate the request spec for `POST /v205/users/{userId}/score`
+    (force score recomputation using Basic auth) without sending it.
+
+    **Example**
+
+    ```hot
+    spec ::sift::scores/rescore-request("u1", ["payment_abuse", "account_takeover"], {})
+    spec.method  // "POST"
+    spec.path  // "/v205/users/u1/score"
+    spec.auth-mode  // "basic"
+    ```
+    """
+}
+fn
+(user-id: Str): Map {
+  rescore-request(user-id, null, {})
+},
+(user-id: Str, abuse-types: Any): Map {
+  rescore-request(user-id, abuse-types, {})
+},
+(user-id: Str, abuse-types: Any, opts: Map): Map {
+  uid non-blank(user-id)
+  cond {
+    is-null(uid) => { err("sift: user-id is required and cannot be blank") }
+    => {
+      {
+        method: "POST",
+        path: `/v205/users/${seg(uid)}/score`,
+        query: score-query(abuse-types, opts),
+        body: null,
+        auth-mode: "basic"
+      }
+    }
+  }
+}
+
+// ---------------------------------------------------------------------------
+// API calls
+// ---------------------------------------------------------------------------
+
+get-score
+meta {
+    doc: """
+    GET /v205/score/{userId} - Retrieve real-time Sift Scores for a user across
+    one or more `abuse-types` (a `Vec<Str>`, comma-separated `Str`, or `null`
+    for all enabled abuse types). Pass `opts.score-percentiles: true` to include
+    percentiles, and optional per-call credentials (`api-key`, `base-url`).
+
+    **Example**
+
+    ```hot
+    raw ::sift::scores/get-score("billy_jones_301", ["payment_abuse", "account_takeover"])
+    parsed ::sift::scores/parse-scores(raw)
+    ```
+    """
+}
+fn
+(user-id: Str): Map {
+  get-score(user-id, null, {})
+},
+(user-id: Str, abuse-types: Vec<Str> | Str | Null): Map {
+  get-score(user-id, abuse-types, {})
+},
+(user-id: Str, opts: Map): Map {
+  get-score(user-id, null, opts)
+},
+(user-id: Str, abuse-types: Vec<Str> | Str | Null, opts: Map): Map {
+  spec get-score-request(user-id, abuse-types, opts)
+  cond {
+    is-err(spec) => { spec }
+    => { ::api/send(spec.method, spec.path, spec.query, spec.body, spec.auth-mode, opts) }
+  }
+}
+
+get-latest-score
+meta {
+    doc: """
+    GET /v205/users/{userId}/score - Retrieve the latest previously computed
+    Sift Score for a user without triggering a recomputation.
+
+    **Example**
+
+    ```hot
+    raw ::sift::scores/get-latest-score("billy_jones_301", ["payment_abuse"])
+    ::sift::scores/parse-scores(raw)
+    ```
+    """
+}
+fn
+(user-id: Str): Map {
+  get-latest-score(user-id, null, {})
+},
+(user-id: Str, abuse-types: Vec<Str> | Str | Null): Map {
+  get-latest-score(user-id, abuse-types, {})
+},
+(user-id: Str, opts: Map): Map {
+  get-latest-score(user-id, null, opts)
+},
+(user-id: Str, abuse-types: Vec<Str> | Str | Null, opts: Map): Map {
+  spec get-latest-score-request(user-id, abuse-types, opts)
+  cond {
+    is-err(spec) => { spec }
+    => { ::api/send(spec.method, spec.path, spec.query, spec.body, spec.auth-mode, opts) }
+  }
+}
+
+rescore
+meta {
+    doc: """
+    POST /v205/users/{userId}/score - Force Sift to recompute risk scores for a
+    user across the given `abuse-types` (or all enabled abuse types when
+    omitted/null). Uses HTTP Basic auth.
+
+    **Example**
+
+    ```hot
+    raw ::sift::scores/rescore("billy_jones_301", ["payment_abuse"])
+    ::sift::scores/parse-scores(raw)
+    ```
+    """
+}
+fn
+(user-id: Str): Map {
+  rescore(user-id, null, {})
+},
+(user-id: Str, abuse-types: Vec<Str> | Str | Null): Map {
+  rescore(user-id, abuse-types, {})
+},
+(user-id: Str, opts: Map): Map {
+  rescore(user-id, null, opts)
+},
+(user-id: Str, abuse-types: Vec<Str> | Str | Null, opts: Map): Map {
+  spec rescore-request(user-id, abuse-types, opts)
+  cond {
+    is-err(spec) => { spec }
+    => { ::api/send(spec.method, spec.path, spec.query, spec.body, spec.auth-mode, opts) }
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Response normalization
+// ---------------------------------------------------------------------------
+
+normalize-score-entry
+meta {no-doc: true}
+fn (entry: Any): Map {
+  e if(is-map(entry), entry, {})
+  raw-score get(e, "score")
+  numeric or(is-dec(raw-score), is-int(raw-score))
+  raw-reasons get(e, "reasons")
+  raw-percentiles get(e, "percentiles")
+  {
+    score: if(numeric, raw-score, null),
+    score-100: if(numeric, mul(raw-score, 100), null),
+    reasons: if(is-vec(raw-reasons), raw-reasons, []),
+    percentiles: if(is-map(raw-percentiles), raw-percentiles, null)
+  }
+}
+
+parse-scores
+meta {
+    doc: """
+    Normalize a Sift Score API response (or an Events API response containing
+    `score_response`) into `{user-id, scores, latest-labels, latest-decisions,
+    workflow-statuses}`. Each abuse type entry in `scores` is normalized to
+    `{score, score-100, reasons, percentiles}`.
+
+    **Example**
+
+    ```hot
+    parsed ::sift::scores/parse-scores({
+      status: 0,
+      user_id: "u1",
+      scores: {payment_abuse: {score: 0.85, reasons: [{name: "UsersPerDevice", value: 4}]}}
+    })
+    parsed.user-id  // "u1"
+    parsed.scores.payment_abuse.score  // 0.85
+    ```
+    """
+}
+fn (response: Any): Map {
+  outer if(is-map(response), response, {})
+  envelope if(is-map(get(outer, "score_response")), get(outer, "score_response"), outer)
+  raw-scores get(envelope, "scores")
+  normalized-scores cond {
+    is-map(raw-scores) => {
+      reduce(keys(raw-scores), (acc, abuse-type) {
+        assoc(acc, abuse-type, normalize-score-entry(get(raw-scores, abuse-type)))
+      }, {})
+    }
+    => { {} }
+  }
+
+  raw-labels get(envelope, "latest_labels")
+  raw-decisions get(envelope, "latest_decisions")
+  raw-workflows get(envelope, "workflow_statuses")
+
+  {
+    user-id: get(envelope, "user_id"),
+    scores: normalized-scores,
+    latest-labels: if(is-map(raw-labels), raw-labels, {}),
+    latest-decisions: if(is-map(raw-decisions), raw-decisions, {}),
+    workflow-statuses: if(is-vec(raw-workflows), raw-workflows, [])
+  }
+}
+
+highest-score
+meta {
+    doc: """
+    Return the highest-risk abuse type entry from a `parse-scores` Map or raw
+    Sift Score/Events response as `{abuse-type, score, score-100, reasons,
+    percentiles}`, or `null` when no numeric scores are present.
+
+    **Example**
+
+    ```hot
+    top ::sift::scores/highest-score({
+      user_id: "u1",
+      scores: {payment_abuse: {score: 0.12}, account_takeover: {score: 0.91}}
+    })
+    top.abuse-type  // "account_takeover"
+    ```
+    """
+}
+fn (source: Any): Map? {
+  parsed cond {
+    and(is-map(source), in("user-id", keys(source)), is-map(get(source, "scores"))) => { source }
+    => { parse-scores(source) }
+  }
+
+  scores-map get(parsed, "scores")
+  reduce(keys(scores-map), (best, abuse-type) {
+    entry get(scores-map, abuse-type)
+    sc get(entry, "score")
+    cond {
+      is-null(sc) => { best }
+      is-null(best) => { {...entry, abuse-type: abuse-type} }
+      gt(sc, best.score) => { {...entry, abuse-type: abuse-type} }
+      => { best }
+    }
+  }, null)
+}

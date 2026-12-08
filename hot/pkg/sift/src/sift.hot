@@ -1,0 +1,426 @@
+::sift ns
+meta {
+    doc: """
+    Sift fraud detection and trust & safety bindings for Hot.
+
+    Covers the real Sift REST API (`https://api.sift.com`):
+    - `::sift::events`: Events API v205 (`track` with optional synchronous
+      `return_score` / `return_workflow_status` / `abuse_types`) and Labels API
+      v205 (`label-user`, `unlabel-user`).
+    - `::sift::scores`: Score API v205 (`get-score`, `get-latest-score`,
+      `rescore`, and `parse-scores` / `highest-score`).
+    - `::sift::decisions`: Decisions API v3 (`list-decisions`,
+      `collect-decisions`, `get-user-decisions`, `apply-decision`, plus
+      order/session/content helpers) and Workflows API v3 (`get-workflow-run`).
+    - `::sift::webhooks`: `X-Sift-Science-Signature` (`sha256=` / `sha1=`)
+      constant-time HMAC verification, optional replay window check,
+      `parse-event`, `construct-event`, and `dedupe-key`.
+    - `::sift::api`: Transport, credential resolution, PII/key redaction,
+      `HttpError`, `is-retryable`, `retry-after`, pagination, and the `call`
+      escape hatch.
+
+    **Setup**: context variables
+    - `sift.api.key`: Sift REST API key (required unless passed in `opts`)
+    - `sift.account.id`: Sift Account ID (required for Decisions v3 & Workflows
+      v3 unless passed in `opts`)
+    - `sift.base.url`: optional base URL override (default `https://api.sift.com`)
+    - `sift.webhook.secret`: Webhook Signature Key for `::sift::webhooks/verify-request`
+
+    **Quick start**
+
+    ```hot
+    // 1. Track an order event and ask for a synchronous payment_abuse score
+    res ::sift/track(
+      "$create_order",
+      {"$user_id": "billy_jones_301", "$order_id": "ORDER-1", "$amount": 506790000, "$currency_code": "USD"},
+      {return_score: true, abuse_types: ["payment_abuse"]}
+    )
+
+    // 2. Parse the score response
+    parsed ::sift/parse-scores(res)
+    parsed.scores.payment_abuse.score
+
+    // 3. Apply a v3 decision if risk is too high
+    ::sift/apply-decision("billy_jones_301", {
+      decision_id: "block_user_payment_abuse",
+      source: "AUTOMATED_RULE"
+    })
+    ```
+    """
+}
+
+BASE_URL
+meta {
+    doc: """
+    Default Sift REST API base URL (`"https://api.sift.com"`).
+
+    **Example**
+
+    ```hot
+    ::sift/BASE_URL  // "https://api.sift.com"
+    ```
+    """
+}
+
+::sift::api/BASE_URL
+
+ABUSE_TYPES
+meta {
+    doc: """
+    Sift abuse types supported across Events, Labels, Score, and Decisions APIs:
+    `"payment_abuse"`, `"content_abuse"`, `"promotion_abuse"`, `"account_abuse"`,
+    `"legacy"`, and `"account_takeover"`.
+
+    **Example**
+
+    ```hot
+    in("payment_abuse", ::sift/ABUSE_TYPES)  // true
+    ```
+    """
+}
+[
+  "payment_abuse",
+  "content_abuse",
+  "promotion_abuse",
+  "account_abuse",
+  "legacy",
+  "account_takeover"
+]
+
+// ---------------------------------------------------------------------------
+// Top-level re-exports
+// ---------------------------------------------------------------------------
+
+HttpError
+meta {
+    doc: """
+    Typed Sift API error (re-exported from `::sift::api/HttpError`).
+
+    **Example**
+
+    ```hot
+    e ::sift/HttpError(::hot::http/HttpResponse({status: 400, headers: {}, body: {status: 51, error_message: "Invalid API key"}}))
+    e.sift-status  // 51
+    ```
+    """
+}
+
+::sift::api/HttpError
+
+RequestOptions
+meta {
+    doc: """
+    Per-call credential options (`api-key`, `account-id`, `base-url`),
+    re-exported from `::sift::api/RequestOptions`.
+
+    **Example**
+
+    ```hot
+    ::sift/RequestOptions({api-key: "k1", account-id: "acct-1"})
+    ```
+    """
+}
+
+::sift::api/RequestOptions
+
+call
+meta {
+    doc: """
+    Escape hatch for unwrapped Sift endpoints (re-exported from `::sift::api/call`).
+
+    **Example**
+
+    ```hot
+    ::sift/call("GET", "/v205/score/u1", {abuse_types: "payment_abuse"})
+    ```
+    """
+}
+
+::sift::api/call
+
+is-retryable
+meta {
+    doc: """
+    True when a Sift `HttpError` is transient and safe to retry (re-exported
+    from `::sift::api/is-retryable`).
+
+    **Example**
+
+    ```hot
+    ::sift/is-retryable(err({status: 429}))  // true
+    ```
+    """
+}
+
+::sift::api/is-retryable
+
+retry-after
+meta {
+    doc: """
+    Extract `Retry-After` delay in seconds (re-exported from
+    `::sift::api/retry-after`).
+
+    **Example**
+
+    ```hot
+    ::sift/retry-after(err({status: 429, retry-after: 10}))  // 10
+    ```
+    """
+}
+
+::sift::api/retry-after
+
+track
+meta {
+    doc: """
+    Send a Sift Events API v205 event (re-exported from `::sift::events/track`).
+
+    **Example**
+
+    ```hot
+    ::sift/track("$login", {"$user_id": "u1", "$login_status": "$success"})
+    ```
+    """
+}
+
+::sift::events/track
+
+label-user
+meta {
+    doc: """
+    Label a user via Sift Labels API v205 (re-exported from
+    `::sift::events/label-user`).
+
+    **Example**
+
+    ```hot
+    ::sift/label-user("u1", true, {abuse-type: "payment_abuse"})
+    ```
+    """
+}
+
+::sift::events/label-user
+
+unlabel-user
+meta {
+    doc: """
+    Remove a user's label via Sift Labels API v205 (re-exported from
+    `::sift::events/unlabel-user`).
+
+    **Example**
+
+    ```hot
+    ::sift/unlabel-user("u1", "payment_abuse")
+    ```
+    """
+}
+
+::sift::events/unlabel-user
+
+get-score
+meta {
+    doc: """
+    Fetch real-time Sift risk scores for a user (re-exported from
+    `::sift::scores/get-score`).
+
+    **Example**
+
+    ```hot
+    ::sift/get-score("u1", ["payment_abuse"])
+    ```
+    """
+}
+
+::sift::scores/get-score
+
+get-latest-score
+meta {
+    doc: """
+    Fetch a user's latest cached Sift risk score without recomputing
+    (re-exported from `::sift::scores/get-latest-score`).
+
+    **Example**
+
+    ```hot
+    ::sift/get-latest-score("u1", ["payment_abuse"])
+    ```
+    """
+}
+
+::sift::scores/get-latest-score
+
+rescore
+meta {
+    doc: """
+    Force Sift to recompute risk scores for a user (re-exported from
+    `::sift::scores/rescore`).
+
+    **Example**
+
+    ```hot
+    ::sift/rescore("u1", ["payment_abuse"])
+    ```
+    """
+}
+
+::sift::scores/rescore
+
+parse-scores
+meta {
+    doc: """
+    Normalize a Sift Score or synchronous Events response (re-exported from
+    `::sift::scores/parse-scores`).
+
+    **Example**
+
+    ```hot
+    ::sift/parse-scores({user_id: "u1", scores: {payment_abuse: {score: 0.42}}})
+    ```
+    """
+}
+
+::sift::scores/parse-scores
+
+list-decisions
+meta {
+    doc: """
+    List configured Sift v3 decisions (re-exported from
+    `::sift::decisions/list-decisions`).
+
+    **Example**
+
+    ```hot
+    ::sift/list-decisions({entity_type: "user", limit: 25})
+    ```
+    """
+}
+
+::sift::decisions/list-decisions
+
+get-user-decisions
+meta {
+    doc: """
+    Fetch applied decisions for a user (re-exported from
+    `::sift::decisions/get-user-decisions`).
+
+    **Example**
+
+    ```hot
+    ::sift/get-user-decisions("u1")
+    ```
+    """
+}
+
+::sift::decisions/get-user-decisions
+
+apply-decision
+meta {
+    doc: """
+    Apply a decision to a user (re-exported from
+    `::sift::decisions/apply-decision`).
+
+    **Example**
+
+    ```hot
+    ::sift/apply-decision("u1", {decision_id: "block_user", source: "AUTOMATED_RULE"})
+    ```
+    """
+}
+
+::sift::decisions/apply-decision
+
+get-order-decisions
+meta {
+    doc: """
+    Fetch applied decisions for an order (re-exported from
+    `::sift::decisions/get-order-decisions`).
+
+    **Example**
+
+    ```hot
+    ::sift/get-order-decisions("u1", "ord-1")
+    ```
+    """
+}
+
+::sift::decisions/get-order-decisions
+
+get-workflow-run
+meta {
+    doc: """
+    Inspect a Sift Workflows v3 run (re-exported from
+    `::sift::decisions/get-workflow-run`).
+
+    **Example**
+
+    ```hot
+    ::sift/get-workflow-run("run-1")
+    ```
+    """
+}
+
+::sift::decisions/get-workflow-run
+
+verify-request
+meta {
+    doc: """
+    Verify an inbound Sift webhook's `X-Sift-Science-Signature` header
+    (re-exported from `::sift::webhooks/verify-request`).
+
+    **Example**
+
+    ```hot
+    ::sift/verify-request(request, "wh-secret")
+    ```
+    """
+}
+
+::sift::webhooks/verify-request
+
+construct-event
+meta {
+    doc: """
+    Verify and parse an inbound Sift webhook request (re-exported from
+    `::sift::webhooks/construct-event`).
+
+    **Example**
+
+    ```hot
+    ::sift/construct-event(request, "wh-secret")
+    ```
+    """
+}
+
+::sift::webhooks/construct-event
+
+parse-event
+meta {
+    doc: """
+    Normalize a Sift webhook payload (re-exported from
+    `::sift::webhooks/parse-event`).
+
+    **Example**
+
+    ```hot
+    ::sift/parse-event({entity: {type: "user", id: "u1"}, decision: {id: "block"}, time: 1700000000000})
+    ```
+    """
+}
+
+::sift::webhooks/parse-event
+
+dedupe-key
+meta {
+    doc: """
+    Deterministic idempotency key for a Sift webhook delivery (re-exported from
+    `::sift::webhooks/dedupe-key`).
+
+    **Example**
+
+    ```hot
+    ::sift/dedupe-key({kind: "decision", entity-type: "user", entity-id: "u1", decision-id: "block", time: 1700000000000})
+    ```
+    """
+}
+
+::sift::webhooks/dedupe-key

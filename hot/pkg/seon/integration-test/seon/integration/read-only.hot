@@ -1,0 +1,25 @@
+::seon::integration ns
+meta ["test"]
+
+// =============================================================================
+// Integration smoke tests (live SEON, read-only)
+// =============================================================================
+// Requires SEON_API_KEY (and optionally SEON_REGION: eu, us, me, apac).
+// Performs a single read-only IP intelligence lookup; no transactions are
+// scored or labeled. When SEON_API_KEY is unset, the test skips cleanly.
+// Run with: hot test -p pkg-integration-seon
+
+::ctx ::seon::integration::ctx
+::intel ::seon::intelligence
+
+test-check-ip-read-only
+meta ["test"] fn () {
+  cond {
+    not(::ctx/configured()) => { ::ctx/skip("SEON_API_KEY is not set") }
+    => {
+      res ::intel/check-ip("1.1.1.1", {timeout: 3000})
+      assert-eq("1.1.1.1", get(res, "ip"), "SEON IP API returned enrichment data for 1.1.1.1")
+      assert(is-some(get(res, "score")), "IP enrichment includes a fraud score")
+    }
+  }
+}

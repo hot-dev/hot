@@ -99,6 +99,8 @@ hot.project.hot-pkg-all.test.paths [
     "./hot/pkg/ffiec/test",
     "./hot/pkg/ffmpeg/test",
     "./hot/pkg/firecrawl/test",
+    "./hot/pkg/flagright/test",
+    "./hot/pkg/freshdesk/test",
     "./hot/pkg/gdelt/test",
     "./hot/pkg/gemini/test",
     "./hot/pkg/github/test",
@@ -132,12 +134,14 @@ hot.project.hot-pkg-all.test.paths [
     "./hot/pkg/middesk/test",
     "./hot/pkg/modern-treasury/test",
     "./hot/pkg/mysql/test",
+    "./hot/pkg/notabene/test",
     "./hot/pkg/notion/test",
     "./hot/pkg/nppes/test",
     "./hot/pkg/oauth2/test",
     "./hot/pkg/ofac/test",
     "./hot/pkg/oig-leie/test",
     "./hot/pkg/okta/test",
+    "./hot/pkg/onfido/test",
     "./hot/pkg/openai-compatible/test",
     "./hot/pkg/openai/test",
     "./hot/pkg/openfigi/test",
@@ -161,8 +165,10 @@ hot.project.hot-pkg-all.test.paths [
     "./hot/pkg/sec-edgar/test",
     "./hot/pkg/sec-iapd/test",
     "./hot/pkg/sentry/test",
+    "./hot/pkg/seon/test",
     "./hot/pkg/sftp/test",
     "./hot/pkg/shopify/test",
+    "./hot/pkg/sift/test",
     "./hot/pkg/slack-admin/test",
     "./hot/pkg/slack/test",
     "./hot/pkg/sox/test",
@@ -236,6 +242,8 @@ hot.project.hot-pkg-all.deps {
     "hot.dev/ffiec": { "local": "./hot/pkg/ffiec" },
     "hot.dev/ffmpeg": { "local": "./hot/pkg/ffmpeg" },
     "hot.dev/firecrawl": { "local": "./hot/pkg/firecrawl" },
+    "hot.dev/flagright": { "local": "./hot/pkg/flagright" },
+    "hot.dev/freshdesk": { "local": "./hot/pkg/freshdesk" },
     "hot.dev/gdelt": { "local": "./hot/pkg/gdelt" },
     "hot.dev/gemini": { "local": "./hot/pkg/gemini" },
     "hot.dev/github": { "local": "./hot/pkg/github" },
@@ -268,12 +276,14 @@ hot.project.hot-pkg-all.deps {
     "hot.dev/middesk": { "local": "./hot/pkg/middesk" },
     "hot.dev/modern-treasury": { "local": "./hot/pkg/modern-treasury" },
     "hot.dev/mysql": { "local": "./hot/pkg/mysql" },
+    "hot.dev/notabene": { "local": "./hot/pkg/notabene" },
     "hot.dev/notion": { "local": "./hot/pkg/notion" },
     "hot.dev/nppes": { "local": "./hot/pkg/nppes" },
     "hot.dev/oauth2": { "local": "./hot/pkg/oauth2" },
     "hot.dev/ofac": { "local": "./hot/pkg/ofac" },
     "hot.dev/oig-leie": { "local": "./hot/pkg/oig-leie" },
     "hot.dev/okta": { "local": "./hot/pkg/okta" },
+    "hot.dev/onfido": { "local": "./hot/pkg/onfido" },
     "hot.dev/openai": { "local": "./hot/pkg/openai" },
     "hot.dev/openai-compatible": { "local": "./hot/pkg/openai-compatible" },
     "hot.dev/openfigi": { "local": "./hot/pkg/openfigi" },
@@ -297,8 +307,10 @@ hot.project.hot-pkg-all.deps {
     "hot.dev/sec-edgar": { "local": "./hot/pkg/sec-edgar" },
     "hot.dev/sec-iapd": { "local": "./hot/pkg/sec-iapd" },
     "hot.dev/sentry": { "local": "./hot/pkg/sentry" },
+    "hot.dev/seon": { "local": "./hot/pkg/seon" },
     "hot.dev/sftp": { "local": "./hot/pkg/sftp" },
     "hot.dev/shopify": { "local": "./hot/pkg/shopify" },
+    "hot.dev/sift": { "local": "./hot/pkg/sift" },
     "hot.dev/slack": { "local": "./hot/pkg/slack" },
     "hot.dev/slack-admin": { "local": "./hot/pkg/slack-admin" },
     "hot.dev/sox": { "local": "./hot/pkg/sox" },
@@ -2040,3 +2052,79 @@ hot.project.pkg-integration-drata.src.paths ["./hot/pkg/drata/src"]
 hot.project.pkg-integration-drata.test.paths ["./hot/pkg/drata/integration-test"]
 hot.project.pkg-integration-drata.test.capture true
 hot.project.pkg-integration-drata.deps {}
+
+// Freshdesk unit tests (hermetic)
+hot.project.pkg-test-freshdesk.src.paths ["./hot/pkg/freshdesk/src"]
+hot.project.pkg-test-freshdesk.test.paths ["./hot/pkg/freshdesk/test"]
+hot.project.pkg-test-freshdesk.test.capture true
+hot.project.pkg-test-freshdesk.deps {}
+
+// Freshdesk integration tests (live; read-only)
+hot.project.pkg-integration-freshdesk.src.paths ["./hot/pkg/freshdesk/src"]
+hot.project.pkg-integration-freshdesk.test.paths ["./hot/pkg/freshdesk/integration-test"]
+hot.project.pkg-integration-freshdesk.test.capture true
+hot.project.pkg-integration-freshdesk.deps {}
+
+// Flagright unit tests (hermetic)
+hot.project.pkg-test-flagright.src.paths ["./hot/pkg/flagright/src"]
+hot.project.pkg-test-flagright.test.paths ["./hot/pkg/flagright/test"]
+hot.project.pkg-test-flagright.test.capture true
+hot.project.pkg-test-flagright.deps {}
+
+// Flagright integration tests (live; read-only)
+hot.project.pkg-integration-flagright.src.paths ["./hot/pkg/flagright/src"]
+hot.project.pkg-integration-flagright.test.paths ["./hot/pkg/flagright/integration-test"]
+hot.project.pkg-integration-flagright.test.capture true
+hot.project.pkg-integration-flagright.deps {}
+
+// SEON unit tests (hermetic)
+hot.project.pkg-test-seon.src.paths ["./hot/pkg/seon/src"]
+hot.project.pkg-test-seon.test.paths ["./hot/pkg/seon/test"]
+hot.project.pkg-test-seon.test.capture true
+hot.project.pkg-test-seon.deps {}
+
+// SEON integration tests (live; read-only)
+hot.project.pkg-integration-seon.src.paths ["./hot/pkg/seon/src"]
+hot.project.pkg-integration-seon.test.paths ["./hot/pkg/seon/integration-test"]
+hot.project.pkg-integration-seon.test.capture true
+hot.project.pkg-integration-seon.deps {}
+
+// Sift unit tests (hermetic)
+hot.project.pkg-test-sift.src.paths ["./hot/pkg/sift/src"]
+hot.project.pkg-test-sift.test.paths ["./hot/pkg/sift/test"]
+hot.project.pkg-test-sift.test.capture true
+hot.project.pkg-test-sift.deps {}
+
+// Sift integration tests (live; read-only)
+hot.project.pkg-integration-sift.src.paths ["./hot/pkg/sift/src"]
+hot.project.pkg-integration-sift.test.paths ["./hot/pkg/sift/integration-test"]
+hot.project.pkg-integration-sift.test.capture true
+hot.project.pkg-integration-sift.deps {}
+
+// Notabene unit tests (hermetic)
+hot.project.pkg-test-notabene.src.paths ["./hot/pkg/notabene/src"]
+hot.project.pkg-test-notabene.test.paths ["./hot/pkg/notabene/test"]
+hot.project.pkg-test-notabene.test.capture true
+hot.project.pkg-test-notabene.deps {
+    "hot.dev/oauth2": { "local": "./hot/pkg/oauth2" }
+}
+
+// Notabene integration tests (live; read-only)
+hot.project.pkg-integration-notabene.src.paths ["./hot/pkg/notabene/src"]
+hot.project.pkg-integration-notabene.test.paths ["./hot/pkg/notabene/integration-test"]
+hot.project.pkg-integration-notabene.test.capture true
+hot.project.pkg-integration-notabene.deps {
+    "hot.dev/oauth2": { "local": "./hot/pkg/oauth2" }
+}
+
+// Onfido unit tests (hermetic)
+hot.project.pkg-test-onfido.src.paths ["./hot/pkg/onfido/src"]
+hot.project.pkg-test-onfido.test.paths ["./hot/pkg/onfido/test"]
+hot.project.pkg-test-onfido.test.capture true
+hot.project.pkg-test-onfido.deps {}
+
+// Onfido integration tests (live; read-only)
+hot.project.pkg-integration-onfido.src.paths ["./hot/pkg/onfido/src"]
+hot.project.pkg-integration-onfido.test.paths ["./hot/pkg/onfido/integration-test"]
+hot.project.pkg-integration-onfido.test.capture true
+hot.project.pkg-integration-onfido.deps {}

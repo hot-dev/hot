@@ -1,0 +1,1069 @@
+::flagright::cases ns
+meta {
+    doc: """
+    Flagright Management API for Cases and Alerts: list, create, retrieve,
+    update, and change status on compliance cases (`/management/cases`) and
+    alerts (`/management/alerts`), inspect rule/screening hits and comments,
+    look up alert IDs by transaction ID, and normalize case and alert payloads
+    with `parse-case` and `parse-alert` for automated rule-hit triage workflows.
+
+    All Management API endpoints share the same regional base URL and
+    `x-api-key` authentication as the FRAML API (your API key must have
+    Management API permissions enabled in the Flagright Console).
+    """
+}
+
+::api ::flagright::api
+
+seg ::flagright::api/seg
+
+OPEN_STATUSES
+meta {
+    doc: """
+    Case and alert statuses representing active, unresolved work (open set).
+
+    **Example**
+
+    ```hot
+    in("OPEN", ::flagright::cases/OPEN_STATUSES)  // true
+    ```
+    """
+}
+[
+  "OPEN", "NEW", "REOPENED",
+  "OPEN_IN_PROGRESS", "OPEN_ON_HOLD", "OPEN_IN_REVIEW",
+  "ESCALATED", "ESCALATED_IN_PROGRESS", "ESCALATED_ON_HOLD", "ESCALATED_IN_REVIEW",
+  "ESCALATED_L2", "ESCALATED_L2_IN_PROGRESS", "ESCALATED_L2_ON_HOLD", "ESCALATED_L2_IN_REVIEW"
+]
+
+CLOSED_STATUSES
+meta {
+    doc: """
+    Case and alert statuses representing resolved/closed items (open set).
+
+    **Example**
+
+    ```hot
+    in("CLOSED", ::flagright::cases/CLOSED_STATUSES)  // true
+    ```
+    """
+}
+["CLOSED", "CLOSED_IN_PROGRESS", "CLOSED_ON_HOLD", "CLOSED_IN_REVIEW"]
+
+non-blank-str
+meta {no-doc: true}
+fn (v: Any): Bool {
+  and(is-str(v), not(is-empty(trim(or(v, "")))))
+}
+
+// ---------------------------------------------------------------------------
+// Pure request builders — Cases
+// ---------------------------------------------------------------------------
+
+list-cases-request
+meta {
+    doc: """
+    Pure request spec for `GET /management/cases`. `params` accepts `page`,
+    `pageSize`, and Flagright Management API filter parameters. Exposed for
+    testing.
+
+    **Example**
+
+    ```hot
+    ::flagright::cases/list-cases-request({page: 1, pageSize: 20}).path
+    // "/management/cases"
+    ```
+    """
+}
+fn
+(): Map {
+  list-cases-request({})
+},
+(params: Map): Map {
+  {method: "GET", path: "/management/cases", query: ::api/compact(untype(params)), body: null}
+}
+
+create-case-request
+meta {
+    doc: """
+    Pure request spec for `POST /management/cases`. Compacts null fields from
+    `params`. Exposed for testing.
+
+    **Example**
+
+    ```hot
+    ::flagright::cases/create-case-request({caseId: "C-100", priority: "P1", note: null}).body
+    // {caseId: "C-100", priority: "P1"}
+    ```
+    """
+}
+fn (params: Map): Map {
+  {method: "POST", path: "/management/cases", query: {}, body: ::api/compact(untype(params))}
+}
+
+get-case-request
+meta {
+    doc: """
+    Pure request spec for `GET /management/cases/{caseId}`. Exposed for testing.
+
+    **Example**
+
+    ```hot
+    ::flagright::cases/get-case-request("C-100").path  // "/management/cases/C-100"
+    ```
+    """
+}
+fn (case-id: Str): Map {
+  cond {
+    not(non-blank-str(case-id)) => { err("flagright: case-id must be a non-blank string") }
+    => { {method: "GET", path: `/management/cases/${seg(case-id)}`, query: {}, body: null} }
+  }
+}
+
+update-case-request
+meta {
+    doc: """
+    Pure request spec for `PATCH /management/cases/{caseId}`. Compacts null
+    fields from `params`. Exposed for testing.
+
+    **Example**
+
+    ```hot
+    ::flagright::cases/update-case-request("C-100", {priority: "P2", tags: null}).path
+    // "/management/cases/C-100"
+    ```
+    """
+}
+fn (case-id: Str, params: Map): Map {
+  cond {
+    not(non-blank-str(case-id)) => { err("flagright: case-id must be a non-blank string") }
+    => { {method: "PATCH", path: `/management/cases/${seg(case-id)}`, query: {}, body: ::api/compact(untype(params))} }
+  }
+}
+
+update-case-status-request
+meta {
+    doc: """
+    Pure request spec for `POST /management/cases/status` with `caseId`,
+    `status`, and optional `details` (`reason`, `comment`, `otherReason`, etc.).
+    Exposed for testing.
+
+    **Example**
+
+    ```hot
+    spec ::flagright::cases/update-case-status-request("C-100", "CLOSED", {reason: ["False positive"]})
+    spec.path  // "/management/cases/status"
+    ```
+    """
+}
+fn
+(case-id: Str, status: Str): Map {
+  update-case-status-request(case-id, status, {})
+},
+(case-id: Str, status: Str, details: Map): Map {
+  cond {
+    not(non-blank-str(case-id)) => { err("flagright: case-id must be a non-blank string") }
+    not(non-blank-str(status)) => { err("flagright: status must be a non-blank string") }
+    => {
+      body ::api/compact({...untype(details), caseId: case-id, status: status})
+      {method: "POST", path: "/management/cases/status", query: {}, body: body}
+    }
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Pure request builders — Alerts
+// ---------------------------------------------------------------------------
+
+create-alert-request
+meta {
+    doc: """
+    Pure request spec for `POST /management/alerts`. Compacts null fields from
+    `params`. Exposed for testing.
+
+    **Example**
+
+    ```hot
+    ::flagright::cases/create-alert-request({priority: "P1", alertStatus: "OPEN"}).path
+    // "/management/alerts"
+    ```
+    """
+}
+fn (params: Map): Map {
+  {method: "POST", path: "/management/alerts", query: {}, body: ::api/compact(untype(params))}
+}
+
+get-alert-request
+meta {
+    doc: """
+    Pure request spec for `GET /management/alerts/{alertId}`. Exposed for
+    testing.
+
+    **Example**
+
+    ```hot
+    ::flagright::cases/get-alert-request("A-100").path  // "/management/alerts/A-100"
+    ```
+    """
+}
+fn (alert-id: Str): Map {
+  cond {
+    not(non-blank-str(alert-id)) => { err("flagright: alert-id must be a non-blank string") }
+    => { {method: "GET", path: `/management/alerts/${seg(alert-id)}`, query: {}, body: null} }
+  }
+}
+
+update-alert-request
+meta {
+    doc: """
+    Pure request spec for `PATCH /management/alerts/{alertId}`. Exposed for
+    testing.
+
+    **Example**
+
+    ```hot
+    ::flagright::cases/update-alert-request("A-100", {priority: "P2"}).path
+    // "/management/alerts/A-100"
+    ```
+    """
+}
+fn (alert-id: Str, params: Map): Map {
+  cond {
+    not(non-blank-str(alert-id)) => { err("flagright: alert-id must be a non-blank string") }
+    => { {method: "PATCH", path: `/management/alerts/${seg(alert-id)}`, query: {}, body: ::api/compact(untype(params))} }
+  }
+}
+
+update-alert-status-request
+meta {
+    doc: """
+    Pure request spec for `POST /management/alerts/{alertId}/statuses` with
+    `alertStatus` and optional `details` (`reason`, `comment`, etc.). Exposed
+    for testing.
+
+    **Example**
+
+    ```hot
+    spec ::flagright::cases/update-alert-status-request("A-100", "CLOSED", {reason: ["False positive"]})
+    spec.path  // "/management/alerts/A-100/statuses"
+    ```
+    """
+}
+fn
+(alert-id: Str, alert-status: Str): Map {
+  update-alert-status-request(alert-id, alert-status, {})
+},
+(alert-id: Str, alert-status: Str, details: Map): Map {
+  cond {
+    not(non-blank-str(alert-id)) => { err("flagright: alert-id must be a non-blank string") }
+    not(non-blank-str(alert-status)) => { err("flagright: alert-status must be a non-blank string") }
+    => {
+      body ::api/compact({...untype(details), alertStatus: alert-status})
+      {method: "POST", path: `/management/alerts/${seg(alert-id)}/statuses`, query: {}, body: body}
+    }
+  }
+}
+
+get-alert-ids-by-transaction-request
+meta {
+    doc: """
+    Pure request spec for `GET /management/alerts/alertIds/{transactionId}`.
+    Exposed for testing.
+
+    **Example**
+
+    ```hot
+    ::flagright::cases/get-alert-ids-by-transaction-request("tx_1").path
+    // "/management/alerts/alertIds/tx_1"
+    ```
+    """
+}
+fn (transaction-id: Str): Map {
+  cond {
+    not(non-blank-str(transaction-id)) => { err("flagright: transaction-id must be a non-blank string") }
+    => { {method: "GET", path: `/management/alerts/alertIds/${seg(transaction-id)}`, query: {}, body: null} }
+  }
+}
+
+get-alert-hits-request
+meta {
+    doc: """
+    Pure request spec for `GET /management/alerts/{alertId}/hits`. Exposed for
+    testing.
+
+    **Example**
+
+    ```hot
+    ::flagright::cases/get-alert-hits-request("A-100", {page: 1, pageSize: 20}).path
+    // "/management/alerts/A-100/hits"
+    ```
+    """
+}
+fn
+(alert-id: Str): Map {
+  get-alert-hits-request(alert-id, {})
+},
+(alert-id: Str, params: Map): Map {
+  cond {
+    not(non-blank-str(alert-id)) => { err("flagright: alert-id must be a non-blank string") }
+    => { {method: "GET", path: `/management/alerts/${seg(alert-id)}/hits`, query: ::api/compact(untype(params)), body: null} }
+  }
+}
+
+update-alert-hits-status-request
+meta {
+    doc: """
+    Pure request spec for `POST /management/alerts/{alertId}/hits/status`.
+    Exposed for testing.
+
+    **Example**
+
+    ```hot
+    ::flagright::cases/update-alert-hits-status-request("A-100", {status: "CLEARED", hitIds: ["h_1"]}).path
+    // "/management/alerts/A-100/hits/status"
+    ```
+    """
+}
+fn (alert-id: Str, params: Map): Map {
+  cond {
+    not(non-blank-str(alert-id)) => { err("flagright: alert-id must be a non-blank string") }
+    => { {method: "POST", path: `/management/alerts/${seg(alert-id)}/hits/status`, query: {}, body: ::api/compact(untype(params))} }
+  }
+}
+
+// ---------------------------------------------------------------------------
+// API functions — Cases
+// ---------------------------------------------------------------------------
+
+list-cases
+meta {
+    doc: """
+    `GET /management/cases` - List one page of compliance cases (`params`:
+    `page`, `pageSize`, and any Flagright filter parameters).
+
+    **Example**
+
+    ```hot
+    page ::flagright::cases/list-cases({page: 1, pageSize: 20})
+    page.data
+    ```
+    """
+}
+fn
+(): Map {
+  list-cases({}, {})
+},
+(params: Map): Map {
+  list-cases(params, {})
+},
+(params: Map, opts: Map): Map {
+  ::api/request(list-cases-request(params), opts)
+}
+
+collect-cases
+meta {
+    doc: """
+    Collect up to `limit` compliance cases across pages of
+    `GET /management/cases`.
+
+    **Example**
+
+    ```hot
+    items ::flagright::cases/collect-cases({pageSize: 50}, 200)
+    map(items, (c) { get(c, "caseId") })
+    ```
+    """
+}
+fn
+(limit: Int): Vec {
+  collect-cases({}, limit, {})
+},
+(params: Map, limit: Int): Vec {
+  collect-cases(params, limit, {})
+},
+(params: Map, limit: Int, opts: Map): Vec {
+  ::api/collect("/management/cases", params, limit, "data", opts)
+}
+
+create-case
+meta {
+    doc: """
+    `POST /management/cases` - Create a compliance case manually.
+
+    **Example**
+
+    ```hot
+    ::flagright::cases/create-case({caseId: "C-1001", priority: "P1"})
+    ```
+    """
+}
+fn
+(params: Map): Map {
+  create-case(params, {})
+},
+(params: Map, opts: Map): Map {
+  ::api/request(create-case-request(params), opts)
+}
+
+get-case
+meta {
+    doc: """
+    `GET /management/cases/{caseId}` - Retrieve full details of a compliance
+    case by `caseId`.
+
+    **Example**
+
+    ```hot
+    c ::flagright::cases/get-case("C-1001")
+    ::flagright::cases/parse-case(c)
+    ```
+    """
+}
+fn
+(case-id: Str): Map {
+  get-case(case-id, {})
+},
+(case-id: Str, opts: Map): Map {
+  ::api/request(get-case-request(case-id), opts)
+}
+
+update-case
+meta {
+    doc: """
+    `PATCH /management/cases/{caseId}` - Partially update case attributes
+    (priority, assignments, tags, etc.).
+
+    **Example**
+
+    ```hot
+    ::flagright::cases/update-case("C-1001", {priority: "P2"})
+    ```
+    """
+}
+fn
+(case-id: Str, params: Map): Map {
+  update-case(case-id, params, {})
+},
+(case-id: Str, params: Map, opts: Map): Map {
+  ::api/request(update-case-request(case-id, params), opts)
+}
+
+update-case-status
+meta {
+    doc: """
+    `POST /management/cases/status` - Transition a case's workflow status
+    (e.g. `"OPEN"`, `"ESCALATED"`, `"CLOSED"`, or custom interim statuses).
+
+    **Example**
+
+    ```hot
+    ::flagright::cases/update-case-status("C-1001", "CLOSED", {reason: ["False positive"], comment: "Verified source of funds"})
+    ```
+    """
+}
+fn
+(case-id: Str, status: Str): Map {
+  update-case-status(case-id, status, {}, {})
+},
+(case-id: Str, status: Str, details: Map): Map {
+  update-case-status(case-id, status, details, {})
+},
+(case-id: Str, status: Str, details: Map, opts: Map): Map {
+  ::api/request(update-case-status-request(case-id, status, details), opts)
+}
+
+list-case-comments
+meta {
+    doc: """
+    `GET /management/cases/{caseId}/comments` - Retrieve comments on a case.
+
+    **Example**
+
+    ```hot
+    ::flagright::cases/list-case-comments("C-1001")
+    ```
+    """
+}
+fn
+(case-id: Str): Any {
+  list-case-comments(case-id, {})
+},
+(case-id: Str, opts: Map): Any {
+  cond {
+    not(non-blank-str(case-id)) => { err("flagright: case-id must be a non-blank string") }
+    => { ::api/send("GET", `/management/cases/${seg(case-id)}/comments`, {}, null, opts) }
+  }
+}
+
+create-case-comment
+meta {
+    doc: """
+    `POST /management/cases/{caseId}/comments` - Add a comment to a case
+    (e.g. `{body: "Verified invoice"}`).
+
+    **Example**
+
+    ```hot
+    ::flagright::cases/create-case-comment("C-1001", {body: "Source of funds verified"})
+    ```
+    """
+}
+fn
+(case-id: Str, comment: Map): Map {
+  create-case-comment(case-id, comment, {})
+},
+(case-id: Str, comment: Map, opts: Map): Map {
+  cond {
+    not(non-blank-str(case-id)) => { err("flagright: case-id must be a non-blank string") }
+    => { ::api/send("POST", `/management/cases/${seg(case-id)}/comments`, {}, ::api/compact(untype(comment)), opts) }
+  }
+}
+
+get-case-comment
+meta {
+    doc: """
+    `GET /management/cases/{caseId}/comments/{commentId}` - Retrieve a specific
+    case comment.
+
+    **Example**
+
+    ```hot
+    ::flagright::cases/get-case-comment("C-1001", "cmt_1")
+    ```
+    """
+}
+fn
+(case-id: Str, comment-id: Str): Map {
+  get-case-comment(case-id, comment-id, {})
+},
+(case-id: Str, comment-id: Str, opts: Map): Map {
+  cond {
+    not(non-blank-str(case-id)) => { err("flagright: case-id must be a non-blank string") }
+    not(non-blank-str(comment-id)) => { err("flagright: comment-id must be a non-blank string") }
+    => { ::api/send("GET", `/management/cases/${seg(case-id)}/comments/${seg(comment-id)}`, {}, null, opts) }
+  }
+}
+
+delete-case-comment
+meta {
+    doc: """
+    `DELETE /management/cases/{caseId}/comments/{commentId}` - Delete a case
+    comment.
+
+    **Example**
+
+    ```hot
+    ::flagright::cases/delete-case-comment("C-1001", "cmt_1")
+    ```
+    """
+}
+fn
+(case-id: Str, comment-id: Str): Any {
+  delete-case-comment(case-id, comment-id, {})
+},
+(case-id: Str, comment-id: Str, opts: Map): Any {
+  cond {
+    not(non-blank-str(case-id)) => { err("flagright: case-id must be a non-blank string") }
+    not(non-blank-str(comment-id)) => { err("flagright: comment-id must be a non-blank string") }
+    => { ::api/send("DELETE", `/management/cases/${seg(case-id)}/comments/${seg(comment-id)}`, {}, null, opts) }
+  }
+}
+
+// ---------------------------------------------------------------------------
+// API functions — Alerts
+// ---------------------------------------------------------------------------
+
+create-alert
+meta {
+    doc: """
+    `POST /management/alerts` - Create an alert manually.
+
+    **Example**
+
+    ```hot
+    ::flagright::cases/create-alert({priority: "P1", alertStatus: "OPEN"})
+    ```
+    """
+}
+fn
+(params: Map): Map {
+  create-alert(params, {})
+},
+(params: Map, opts: Map): Map {
+  ::api/request(create-alert-request(params), opts)
+}
+
+get-alert
+meta {
+    doc: """
+    `GET /management/alerts/{alertId}` - Retrieve full details of an alert by
+    `alertId`.
+
+    **Example**
+
+    ```hot
+    a ::flagright::cases/get-alert("A-1001")
+    ::flagright::cases/parse-alert(a)
+    ```
+    """
+}
+fn
+(alert-id: Str): Map {
+  get-alert(alert-id, {})
+},
+(alert-id: Str, opts: Map): Map {
+  ::api/request(get-alert-request(alert-id), opts)
+}
+
+update-alert
+meta {
+    doc: """
+    `PATCH /management/alerts/{alertId}` - Partially update alert properties
+    (priority, assignments, tags, etc.).
+
+    **Example**
+
+    ```hot
+    ::flagright::cases/update-alert("A-1001", {priority: "P2"})
+    ```
+    """
+}
+fn
+(alert-id: Str, params: Map): Map {
+  update-alert(alert-id, params, {})
+},
+(alert-id: Str, params: Map, opts: Map): Map {
+  ::api/request(update-alert-request(alert-id, params), opts)
+}
+
+update-alert-status
+meta {
+    doc: """
+    `POST /management/alerts/{alertId}/statuses` - Transition an alert's
+    workflow status (e.g. `"OPEN"`, `"ESCALATED"`, `"CLOSED"`, `"REOPENED"`).
+
+    **Example**
+
+    ```hot
+    ::flagright::cases/update-alert-status("A-1001", "CLOSED", {reason: ["False positive"]})
+    ```
+    """
+}
+fn
+(alert-id: Str, alert-status: Str): Map {
+  update-alert-status(alert-id, alert-status, {}, {})
+},
+(alert-id: Str, alert-status: Str, details: Map): Map {
+  update-alert-status(alert-id, alert-status, details, {})
+},
+(alert-id: Str, alert-status: Str, details: Map, opts: Map): Map {
+  ::api/request(update-alert-status-request(alert-id, alert-status, details), opts)
+}
+
+get-alert-ids-by-transaction
+meta {
+    doc: """
+    `GET /management/alerts/alertIds/{transactionId}` - Look up alert IDs
+    associated with a transaction ID.
+
+    **Example**
+
+    ```hot
+    ::flagright::cases/get-alert-ids-by-transaction("tx_1001")
+    ```
+    """
+}
+fn
+(transaction-id: Str): Any {
+  get-alert-ids-by-transaction(transaction-id, {})
+},
+(transaction-id: Str, opts: Map): Any {
+  ::api/request(get-alert-ids-by-transaction-request(transaction-id), opts)
+}
+
+get-alert-hits
+meta {
+    doc: """
+    `GET /management/alerts/{alertId}/hits` - Retrieve rule or screening hits
+    associated with an alert.
+
+    **Example**
+
+    ```hot
+    ::flagright::cases/get-alert-hits("A-1001", {page: 1, pageSize: 20})
+    ```
+    """
+}
+fn
+(alert-id: Str): Any {
+  get-alert-hits(alert-id, {}, {})
+},
+(alert-id: Str, params: Map): Any {
+  get-alert-hits(alert-id, params, {})
+},
+(alert-id: Str, params: Map, opts: Map): Any {
+  ::api/request(get-alert-hits-request(alert-id, params), opts)
+}
+
+update-alert-hits-status
+meta {
+    doc: """
+    `POST /management/alerts/{alertId}/hits/status` - Update the review status
+    of individual hits within an alert.
+
+    **Example**
+
+    ```hot
+    ::flagright::cases/update-alert-hits-status("A-1001", {status: "CLEARED", hitIds: ["hit_1"]})
+    ```
+    """
+}
+fn
+(alert-id: Str, params: Map): Any {
+  update-alert-hits-status(alert-id, params, {})
+},
+(alert-id: Str, params: Map, opts: Map): Any {
+  ::api/request(update-alert-hits-status-request(alert-id, params), opts)
+}
+
+list-alert-comments
+meta {
+    doc: """
+    `GET /management/alerts/{alertId}/comments` - Retrieve comments on an alert.
+
+    **Example**
+
+    ```hot
+    ::flagright::cases/list-alert-comments("A-1001")
+    ```
+    """
+}
+fn
+(alert-id: Str): Any {
+  list-alert-comments(alert-id, {})
+},
+(alert-id: Str, opts: Map): Any {
+  cond {
+    not(non-blank-str(alert-id)) => { err("flagright: alert-id must be a non-blank string") }
+    => { ::api/send("GET", `/management/alerts/${seg(alert-id)}/comments`, {}, null, opts) }
+  }
+}
+
+create-alert-comment
+meta {
+    doc: """
+    `POST /management/alerts/{alertId}/comments` - Add a comment to an alert.
+
+    **Example**
+
+    ```hot
+    ::flagright::cases/create-alert-comment("A-1001", {body: "Escalating to L2"})
+    ```
+    """
+}
+fn
+(alert-id: Str, comment: Map): Map {
+  create-alert-comment(alert-id, comment, {})
+},
+(alert-id: Str, comment: Map, opts: Map): Map {
+  cond {
+    not(non-blank-str(alert-id)) => { err("flagright: alert-id must be a non-blank string") }
+    => { ::api/send("POST", `/management/alerts/${seg(alert-id)}/comments`, {}, ::api/compact(untype(comment)), opts) }
+  }
+}
+
+get-alert-comment
+meta {
+    doc: """
+    `GET /management/alerts/{alertId}/comments/{commentId}` - Retrieve a
+    specific alert comment.
+
+    **Example**
+
+    ```hot
+    ::flagright::cases/get-alert-comment("A-1001", "cmt_1")
+    ```
+    """
+}
+fn
+(alert-id: Str, comment-id: Str): Map {
+  get-alert-comment(alert-id, comment-id, {})
+},
+(alert-id: Str, comment-id: Str, opts: Map): Map {
+  cond {
+    not(non-blank-str(alert-id)) => { err("flagright: alert-id must be a non-blank string") }
+    not(non-blank-str(comment-id)) => { err("flagright: comment-id must be a non-blank string") }
+    => { ::api/send("GET", `/management/alerts/${seg(alert-id)}/comments/${seg(comment-id)}`, {}, null, opts) }
+  }
+}
+
+delete-alert-comment
+meta {
+    doc: """
+    `DELETE /management/alerts/{alertId}/comments/{commentId}` - Delete an alert
+    comment.
+
+    **Example**
+
+    ```hot
+    ::flagright::cases/delete-alert-comment("A-1001", "cmt_1")
+    ```
+    """
+}
+fn
+(alert-id: Str, comment-id: Str): Any {
+  delete-alert-comment(alert-id, comment-id, {})
+},
+(alert-id: Str, comment-id: Str, opts: Map): Any {
+  cond {
+    not(non-blank-str(alert-id)) => { err("flagright: alert-id must be a non-blank string") }
+    not(non-blank-str(comment-id)) => { err("flagright: comment-id must be a non-blank string") }
+    => { ::api/send("DELETE", `/management/alerts/${seg(alert-id)}/comments/${seg(comment-id)}`, {}, null, opts) }
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Alert and Case normalizers for rule-hit triage workflows
+// ---------------------------------------------------------------------------
+
+status-upper
+meta {no-doc: true}
+fn (v: Any): Str {
+  if(is-str(v), uppercase(trim(v)), "")
+}
+
+is-status-closed
+meta {no-doc: true}
+fn (st: Str): Bool {
+  or(in(st, CLOSED_STATUSES), starts-with(st, "CLOSED"))
+}
+
+is-status-escalated
+meta {no-doc: true}
+fn (st: Str): Bool {
+  starts-with(st, "ESCALATED")
+}
+
+is-status-open
+meta {no-doc: true}
+fn (st: Str): Bool {
+  and(not(is-empty(st)), not(is-status-closed(st)))
+}
+
+unwrap-entity
+meta {no-doc: true}
+fn (source: Any): Map {
+  cond {
+    not(is-map(source)) => { {} }
+    and(is-map(get(source, "data")), is-some(get(source, "type"))) => { get(source, "data") }
+    => { untype(source) }
+  }
+}
+
+extract-reasons
+meta {no-doc: true}
+fn (entity: Map): Vec {
+  last-change get(entity, "lastStatusChange")
+  from-change if(is-map(last-change), get(last-change, "reason"), null)
+  from-entity or(get(entity, "reasons"), get(entity, "reason"))
+  raw or(from-change, from-entity)
+  cond {
+    is-vec(raw) => { raw }
+    is-str(raw) => { [raw] }
+    => { [] }
+  }
+}
+
+parse-alert
+meta {
+    doc: """
+    Normalize a Flagright alert (from `get-alert`, a case's `alerts` array, or
+    an `ALERT_*` webhook payload) into a flat, deterministic record for rule-hit
+    triage workflows: `{alert-id, case-id, status, priority, rule-id,
+    rule-instance-id, rule-name, rule-action, rule-description,
+    transaction-ids, number-of-transactions-hit, created-timestamp,
+    updated-timestamp, assignments, reasons, comments-count, open, closed,
+    escalated, raw}`.
+
+    **Example**
+
+    ```hot
+    a ::flagright::cases/parse-alert({
+      alertId: "A-42",
+      caseId: "C-10",
+      alertStatus: "OPEN",
+      priority: "P1",
+      ruleId: "R-17",
+      ruleName: "Velocity spike",
+      ruleAction: "FLAG",
+      transactionIds: ["tx_1", "tx_2"]
+    })
+    a.alert-id  // "A-42"
+    a.open      // true
+    ```
+    """
+}
+fn (source: Any): Map {
+  a unwrap-entity(source)
+  st-raw or(get(a, "alertStatus"), get(a, "status"))
+  st status-upper(st-raw)
+  tx-ids if(is-vec(get(a, "transactionIds")), get(a, "transactionIds"), [])
+  comments if(is-vec(get(a, "comments")), get(a, "comments"), [])
+  assignments if(is-vec(get(a, "assignments")), get(a, "assignments"), [])
+  {
+    alert-id: get(a, "alertId"),
+    case-id: get(a, "caseId"),
+    status: st-raw,
+    priority: get(a, "priority"),
+    rule-id: get(a, "ruleId"),
+    rule-instance-id: get(a, "ruleInstanceId"),
+    rule-name: get(a, "ruleName"),
+    rule-action: get(a, "ruleAction"),
+    rule-description: get(a, "ruleDescription"),
+    transaction-ids: tx-ids,
+    number-of-transactions-hit: or(get(a, "numberOfTransactionsHit"), length(tx-ids)),
+    created-timestamp: get(a, "createdTimestamp"),
+    updated-timestamp: get(a, "updatedTimestamp"),
+    assignments: assignments,
+    reasons: extract-reasons(a),
+    comments-count: length(comments),
+    open: is-status-open(st),
+    closed: is-status-closed(st),
+    escalated: is-status-escalated(st),
+    raw: a
+  }
+}
+
+parse-case
+meta {
+    doc: """
+    Normalize a Flagright case (from `get-case`, `list-cases`, or a `CASE_*`
+    webhook payload) into a flat, deterministic record: `{case-id, case-type,
+    status, priority, subject-type, user-id, created-timestamp,
+    updated-timestamp, transaction-ids, alerts, alert-count, open-alert-count,
+    assignments, reasons, open, closed, escalated, needs-review, raw}`.
+
+    **Example**
+
+    ```hot
+    c ::flagright::cases/parse-case({
+      caseId: "C-10",
+      caseType: "SYSTEM",
+      caseStatus: "OPEN",
+      priority: "P1",
+      caseUsers: {origin: {userId: "u_1"}},
+      alerts: [{alertId: "A-42", alertStatus: "OPEN", ruleId: "R-17"}]
+    })
+    c.case-id           // "C-10"
+    c.open-alert-count  // 1
+    c.needs-review      // true
+    ```
+    """
+}
+fn (source: Any): Map {
+  c unwrap-entity(source)
+  st-raw or(get(c, "caseStatus"), get(c, "status"))
+  st status-upper(st-raw)
+  raw-alerts if(is-vec(get(c, "alerts")), filter(get(c, "alerts"), is-map), [])
+  alerts sort-by(map(raw-alerts, parse-alert), (al) { `${or(al.alert-id, "")}|${or(al.rule-id, "")}` })
+  open-alerts filter(alerts, (al) { al.open })
+  case-users if(is-map(get(c, "caseUsers")), get(c, "caseUsers"), {})
+  origin-user if(is-map(get(case-users, "origin")), get(case-users, "origin"), {})
+  dest-user if(is-map(get(case-users, "destination")), get(case-users, "destination"), {})
+  uid or(get(c, "userId"), or(get(origin-user, "userId"), get(dest-user, "userId")))
+  tx-ids if(is-vec(get(c, "caseTransactionsIds")), get(c, "caseTransactionsIds"),
+    if(is-vec(get(c, "transactionIds")), get(c, "transactionIds"), []))
+  assignments if(is-vec(get(c, "assignments")), get(c, "assignments"), [])
+  open-flag is-status-open(st)
+  closed-flag is-status-closed(st)
+  esc-flag is-status-escalated(st)
+  {
+    case-id: get(c, "caseId"),
+    case-type: get(c, "caseType"),
+    status: st-raw,
+    priority: get(c, "priority"),
+    subject-type: get(c, "subjectType"),
+    user-id: uid,
+    created-timestamp: get(c, "createdTimestamp"),
+    updated-timestamp: get(c, "updatedTimestamp"),
+    transaction-ids: tx-ids,
+    alerts: alerts,
+    alert-count: length(alerts),
+    open-alert-count: length(open-alerts),
+    assignments: assignments,
+    reasons: extract-reasons(c),
+    open: open-flag,
+    closed: closed-flag,
+    escalated: esc-flag,
+    needs-review: or(open-flag, gt(length(open-alerts), 0)),
+    raw: c
+  }
+}
+
+is-alert-open
+meta {
+    doc: """
+    True when an alert (raw or parsed) is in an open/active workflow status.
+
+    **Example**
+
+    ```hot
+    ::flagright::cases/is-alert-open({alertStatus: "OPEN"})    // true
+    ::flagright::cases/is-alert-open({alertStatus: "CLOSED"})  // false
+    ```
+    """
+}
+fn (alert: Any): Bool {
+  parse-alert(alert).open
+}
+
+is-alert-closed
+meta {
+    doc: """
+    True when an alert (raw or parsed) is in a closed status.
+
+    **Example**
+
+    ```hot
+    ::flagright::cases/is-alert-closed({alertStatus: "CLOSED"})  // true
+    ::flagright::cases/is-alert-closed({alertStatus: "OPEN"})    // false
+    ```
+    """
+}
+fn (alert: Any): Bool {
+  parse-alert(alert).closed
+}
+
+is-case-open
+meta {
+    doc: """
+    True when a case (raw or parsed) is in an open/active workflow status.
+
+    **Example**
+
+    ```hot
+    ::flagright::cases/is-case-open({caseStatus: "ESCALATED"})  // true
+    ::flagright::cases/is-case-open({caseStatus: "CLOSED"})     // false
+    ```
+    """
+}
+fn (case-obj: Any): Bool {
+  parse-case(case-obj).open
+}
+
+is-case-closed
+meta {
+    doc: """
+    True when a case (raw or parsed) is in a closed status.
+
+    **Example**
+
+    ```hot
+    ::flagright::cases/is-case-closed({caseStatus: "CLOSED"})  // true
+    ::flagright::cases/is-case-closed({caseStatus: "OPEN"})    // false
+    ```
+    """
+}
+fn (case-obj: Any): Bool {
+  parse-case(case-obj).closed
+}

@@ -1,0 +1,181 @@
+::flagright::test::webhooks ns
+meta ["test"]
+
+::webhooks ::flagright::webhooks
+::fr ::flagright
+
+// Vectors computed independently with Python's hmac module (SHA-256).
+SECRET_1 "fr_whsec_primary_test"
+SECRET_2 "fr_whsec_rotated_test"
+
+BODY """{"id":"evt_alert_1","type":"ALERT_OPEN","triggeredBy":"SYSTEM","createdTimestamp":1700000000000,"data":{"alertId":"A-42","caseId":"C-10","status":"OPEN"}}"""
+SIG_1 "5a5a81adcdcf62d8acb40f780d26cb9f31032999f2c425e39744f23003c339a8"
+SIG_2 "59364fc6779cec0307f63d4f2e3bf04029470881a26fecfbe91a194a2988f736"
+
+UTF8_BODY """{"id":"evt_utf8","type":"USER_STATE_UPDATED","createdTimestamp":1700000000000,"data":{"userId":"u_1","note":"José 日本"}}"""
+UTF8_SIG "e75474a905a22b57b3c1ee6a7503f399aa4e3a7e134c647417eed3776dc7f985"
+
+request-with fn (sig: Str?, body: Str): Map {
+    headers if(is-some(sig), {"x-flagright-signature": sig}, {})
+    {method: "POST", url: "/flagright/webhook", headers: headers, body-raw: body}
+}
+
+// ============================================================================
+// Signature verification
+// ============================================================================
+
+test-python-vectors-and-case-insensitivity
+meta ["test"] fn () {
+    assert(::webhooks/verify-signature(SIG_1, BODY, SECRET_1), "independent HMAC-SHA256 vector verifies")
+    assert(::webhooks/verify-request(request-with(SIG_1, BODY), SECRET_1), "verify-request passes")
+    assert(::fr/verify-webhook(request-with(SIG_1, BODY), SECRET_1), "root re-export passes")
+    assert(::webhooks/verify-request(request-with(uppercase(SIG_1), BODY), SECRET_1), "uppercase hex digest accepted")
+
+    mixed-case {headers: {"X-Flagright-Signature": SIG_1}, body-raw: BODY}
+    assert(::webhooks/verify-request(mixed-case, SECRET_1), "header lookup is case-insensitive")
+}
+
+test-secret-rotation-comma-separated-signatures
+meta ["test"] fn () {
+    rotated `${SIG_2}, ${SIG_1}`
+    assert(::webhooks/verify-request(request-with(rotated, BODY), SECRET_1), "matches second signature during rotation")
+    assert(::webhooks/verify-request(request-with(rotated, BODY), SECRET_2), "matches first signature during rotation")
+    assert(not(::webhooks/verify-request(request-with("deadbeef, cafebabe", BODY), SECRET_1)), "neither candidate matches")
+}
+
+test-utf8-and-raw-bytes-body
+meta ["test"] fn () {
+    assert(::webhooks/verify-signature(UTF8_SIG, UTF8_BODY, SECRET_1), "UTF-8 Str body verifies")
+    assert(::webhooks/verify-signature(UTF8_SIG, Bytes(UTF8_BODY), SECRET_1), "UTF-8 Bytes body verifies")
+
+    // Non-UTF-8 raw bytes are verified directly via body-bytes over lossy body-raw.
+    raw ::hot::hex/decode("7b2274797065223a22a0ff227d")
+    req {headers: {"x-flagright-signature": "2b394d2aae0e6972886246dec59af36ec6282857be712e18237b35e55c0deb0b"}, body-raw: "lossy", body-bytes: raw}
+    assert(::webhooks/verify-request(req, SECRET_1), "body-bytes preferred over body-raw")
+}
+
+test-tampered-wrong-secret-and-missing-signature-rejected
+meta ["test"] fn () {
+    tampered replace(BODY, "OPEN", "CLOSED")
+    assert(not(::webhooks/verify-request(request-with(SIG_1, tampered), SECRET_1)), "tampered body fails")
+    assert(not(::webhooks/verify-request(request-with(replace(SIG_1, "5a5a", "5a5b"), BODY), SECRET_1)), "tampered digest fails")
+    assert(not(::webhooks/verify-request(request-with(SIG_1, BODY), "wrong_secret")), "wrong secret fails")
+    assert(not(::webhooks/verify-request(request-with("not-valid-hex", BODY), SECRET_1)), "non-hex signature fails")
+    assert(not(::webhooks/verify-request(request-with(null, BODY), SECRET_1)), "missing header fails")
+    assert(not(::webhooks/verify-request(request-with("", BODY), SECRET_1)), "empty header fails")
+    assert(not(::webhooks/verify-request(request-with(" , , ", BODY), SECRET_1)), "blank comma list fails")
+    assert(not(::webhooks/verify-request({headers: {}, body-raw: BODY}, SECRET_1)), "no headers fails")
+}
+
+test-empty-secret-fails-closed
+meta ["test"] fn () {
+    forged ::hot::hmac/hmac-sha256("", BODY)
+    assert(not(::webhooks/verify-signature(forged, BODY, "")), "empty secret fails closed")
+    assert(not(::webhooks/verify-request(request-with(forged, BODY), "")), "empty secret fails closed via verify-request")
+}
+
+// ============================================================================
+// Timestamp replay window enforcement
+// ============================================================================
+
+test-is-fresh-timestamp
+meta ["test"] fn () {
+    assert(::webhooks/is-fresh-timestamp(1700000000000, 300, 1700000100000), "within 300s window")
+    assert(::webhooks/is-fresh-timestamp(1700000000000, 300, 1700000300000), "exact boundary accepted")
+    assert(not(::webhooks/is-fresh-timestamp(1700000000000, 300, 1700000300001)), "expired replay rejected")
+    assert(::webhooks/is-fresh-timestamp(1700000050000, 300, 1700000000000), "50s future skew within default 60s")
+    assert(not(::webhooks/is-fresh-timestamp(1700000120000, 300, 1700000000000)), "120s future skew rejected")
+    assert(not(::webhooks/is-fresh-timestamp(null, 300, 1700000000000)), "missing timestamp fails closed")
+    assert(not(::webhooks/is-fresh-timestamp(1700000000000, 0, 1700000000000)), "non-positive window fails closed")
+}
+
+test-verify-request-and-construct-event-replay-window
+meta ["test"] fn () {
+    req request-with(SIG_1, BODY)
+    fresh-opts {max-age-seconds: 300, now-ms: 1700000120000}
+    stale-opts {max-age-seconds: 300, now-ms: 1700000600000}
+
+    assert(::webhooks/verify-request(req, SECRET_1, fresh-opts), "fresh delivery passes replay check")
+    assert(not(::webhooks/verify-request(req, SECRET_1, stale-opts)), "replayed stale delivery rejected")
+
+    ev ::webhooks/construct-event(req, SECRET_1, fresh-opts)
+    assert-eq("evt_alert_1", ev.id)
+    assert-eq("ALERT_OPEN", ev.type)
+    assert-eq("SYSTEM", ev.triggered-by)
+    assert-eq(1700000000000, ev.created-timestamp)
+    assert-eq("A-42", ev.alert-id)
+    assert-eq("C-10", ev.case-id)
+    assert-eq("OPEN", ev.status)
+
+    assert(is-err(::webhooks/construct-event(req, SECRET_1, stale-opts)), "construct-event rejects replay")
+    assert(is-err(::webhooks/construct-event(request-with("00", BODY), SECRET_1)), "construct-event rejects bad signature")
+
+    // Payload missing createdTimestamp fails closed when max-age-seconds is requested.
+    no-ts """{"id":"evt_no_ts","type":"ALERT_OPEN","data":{}}"""
+    no-ts-sig ::hot::hmac/hmac-sha256(SECRET_1, no-ts)
+    assert(not(::webhooks/verify-request(request-with(no-ts-sig, no-ts), SECRET_1, fresh-opts)), "missing createdTimestamp fails closed")
+}
+
+// ============================================================================
+// Event parsing, dedupe keys, and predicates
+// ============================================================================
+
+test-parse-event-and-dedupe-key
+meta ["test"] fn () {
+    user-ev ::webhooks/parse-event({
+        id: "2fa554d3-1ffa-4361-9af6-5479c2d4847f",
+        type: "USER_STATE_UPDATED",
+        createdTimestamp: 1661522222301,
+        triggeredBy: "MANUAL",
+        data: {userId: "user_99", state: "UNACCEPTABLE"}
+    })
+    assert-eq("USER_STATE_UPDATED", user-ev.type)
+    assert-eq("user_99", user-ev.user-id)
+    assert-eq("UNACCEPTABLE", user-ev.state)
+    assert-eq("USER_STATE_UPDATED|2fa554d3-1ffa-4361-9af6-5479c2d4847f", ::webhooks/dedupe-key(user-ev))
+
+    // Fallback dedupe key when event id is absent
+    no-id ::webhooks/parse-event({type: "CASE_CLOSED", createdTimestamp: 1700000000000, data: {caseId: "C-10"}})
+    assert-eq("CASE_CLOSED|C-10|1700000000000", ::webhooks/dedupe-key(no-id))
+
+    // Garbage parses safely to nulls
+    garbage ::webhooks/parse-event("not json")
+    assert(is-null(garbage.id))
+    assert(is-null(garbage.type))
+    assert-eq({}, garbage.payload)
+}
+
+test-event-predicates
+meta ["test"] fn () {
+    assert(::webhooks/is-alert-event({type: "ALERT_OPEN"}))
+    assert(::webhooks/is-alert-event({type: "ALERT_OPENED"}))
+    assert(::webhooks/is-alert-event({type: "ALERT_CLOSED"}))
+    assert(::webhooks/is-alert-event({type: "ALERT_STATUS_CHANGES"}))
+    assert(::webhooks/is-alert-event({type: "ALERT_INTERIM_STATUS_UPDATE"}))
+    assert(not(::webhooks/is-alert-event({type: "CASE_OPEN"})))
+
+    assert(::webhooks/is-case-event({type: "CASE_OPEN"}))
+    assert(::webhooks/is-case-event({type: "CASE_OPENED"}))
+    assert(::webhooks/is-case-event({type: "CASE_CLOSED"}))
+    assert(::webhooks/is-case-event({type: "CASE_STATUS_CHANGES"}))
+    assert(::webhooks/is-case-event({type: "CASE_ESCALATED"}))
+    assert(not(::webhooks/is-case-event({type: "USER_STATE_UPDATED"})))
+
+    assert(::webhooks/is-user-event({type: "USER_STATE_UPDATED"}))
+    assert(::webhooks/is-user-event({type: "KYC_STATUS_UPDATED"}))
+    assert(::webhooks/is-user-event({type: "CRA_RISK_LEVEL_UPDATED"}))
+    assert(::webhooks/is-user-event({type: "USER_TAGS_UPDATED"}))
+    assert(not(::webhooks/is-user-event({type: "ALERT_OPEN"})))
+
+    assert(::webhooks/is-opened-event({type: "ALERT_OPEN"}))
+    assert(::webhooks/is-opened-event({type: "CASE_OPENED"}))
+    assert(not(::webhooks/is-opened-event({type: "ALERT_CLOSED"})))
+
+    assert(::webhooks/is-closed-event({type: "ALERT_CLOSED"}))
+    assert(::webhooks/is-closed-event({type: "CASE_CLOSE"}))
+    assert(not(::webhooks/is-closed-event({type: "CASE_OPEN"})))
+
+    assert(::webhooks/is-escalated-event({type: "ALERT_ESCALATED"}))
+    assert(::webhooks/is-escalated-event({type: "CASE_ESCALATED"}))
+    assert(not(::webhooks/is-escalated-event({type: "ALERT_OPEN"})))
+}

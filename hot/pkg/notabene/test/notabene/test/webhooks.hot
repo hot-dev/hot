@@ -1,0 +1,184 @@
+::notabene::test::webhooks ns
+meta ["test"]
+
+// Hermetic Svix / Standard Webhooks verification and event parsing tests
+// using the official Standard Webhooks reference vector and Notabene
+// Multi-Message Webhook payloads.
+
+::time ::hot::time
+::wh ::notabene::webhooks
+
+SECRET "whsec_MfKQ9r8GKYqrTwjUPD8ILPZIo2LaLaSw"
+MSG_ID "msg_p5jXN8AQM9LWM0D4loKWxJek"
+TIMESTAMP "1614265330"
+NOW 1614265330
+PAYLOAD "{\"test\": 2432232314}"
+SIGNATURE "v1,g0hM9SsE+OTPJTGt/tmIKtSyZlE3uFJELVlNIOLJ1OE="
+
+svix-headers fn (sig: Str): Map {
+  {
+    "svix-id": MSG_ID,
+    "svix-timestamp": TIMESTAMP,
+    "svix-signature": sig
+  }
+}
+
+test-decode-secret
+meta ["test"] fn () {
+  key ::wh/decode-secret(SECRET)
+  assert-eq(24, length(key))
+
+  no-prefix ::wh/decode-secret("MfKQ9r8GKYqrTwjUPD8ILPZIo2LaLaSw")
+  assert-eq(key, no-prefix)
+
+  unpadded ::wh/decode-secret("whsec_YQ")
+  assert-eq(Bytes("a"), unpadded)
+
+  assert(is-err(::wh/decode-secret("")), "empty secret errs")
+  assert(is-err(::wh/decode-secret("whsec_")), "prefix-only secret errs")
+  assert(is-err(::wh/decode-secret("whsec_not*base64!")), "non-base64 errs")
+}
+
+test-reference-vector-sign-and-verify
+meta ["test"] fn () {
+  assert-eq(SIGNATURE, ::wh/sign(SECRET, MSG_ID, TIMESTAMP, PAYLOAD))
+  assert-eq(SIGNATURE, ::wh/sign(::wh/decode-secret(SECRET), MSG_ID, TIMESTAMP, PAYLOAD))
+
+  assert(::wh/verify-at(svix-headers(SIGNATURE), PAYLOAD, SECRET, 300, NOW), "exact timestamp verifies")
+  assert(::wh/verify-at(svix-headers(SIGNATURE), PAYLOAD, SECRET, 300, add(NOW, 300)), "within +300s verifies")
+  assert(::wh/verify-at(svix-headers(SIGNATURE), PAYLOAD, SECRET, 300, sub(NOW, 300)), "within -300s verifies")
+}
+
+test-standard-and-mixed-case-headers
+meta ["test"] fn () {
+  std {
+    "Webhook-Id": MSG_ID,
+    "Webhook-Timestamp": TIMESTAMP,
+    "Webhook-Signature": SIGNATURE
+  }
+
+  assert(::wh/verify-at(std, PAYLOAD, SECRET, 300, NOW), "standard webhook-* headers work")
+
+  mixed {
+    "Svix-Id": MSG_ID,
+    "Svix-Timestamp": TIMESTAMP,
+    "Svix-Signature": `v2,ignored v1,wrong ${SIGNATURE}`
+  }
+
+  assert(::wh/verify-at(mixed, PAYLOAD, SECRET, 300, NOW), "multiple rotated signatures match")
+}
+
+test-binary-body-verification
+meta ["test"] fn () {
+  raw Bytes(PAYLOAD)
+  assert(::wh/verify-at(svix-headers(SIGNATURE), raw, SECRET, 300, NOW), "Bytes body verifies")
+}
+
+test-tamper-and-wrong-secret-rejected
+meta ["test"] fn () {
+  assert(not(::wh/verify-at(svix-headers(SIGNATURE), "{\"test\": 2432232315}", SECRET, 300, NOW)), "tampered body")
+  assert(not(::wh/verify-at(svix-headers(SIGNATURE), PAYLOAD, "whsec_MfKQ9r8GKYqrTwjUPD8ILPZIo2LaLaSx", 300, NOW)), "wrong secret")
+  assert(not(::wh/verify-at(svix-headers("v1,invalid"), PAYLOAD, SECRET, 300, NOW)), "wrong signature")
+  assert(not(::wh/verify-at({...svix-headers(SIGNATURE), "svix-id": "msg_other"}, PAYLOAD, SECRET, 300, NOW)), "changed id")
+}
+
+test-replay-window-and-fail-closed
+meta ["test"] fn () {
+  assert(not(::wh/verify-at(svix-headers(SIGNATURE), PAYLOAD, SECRET, 300, add(NOW, 301))), "expired delivery rejected")
+  assert(not(::wh/verify-at(svix-headers(SIGNATURE), PAYLOAD, SECRET, 300, sub(NOW, 301))), "far-future delivery rejected")
+  assert(not(::wh/verify-at(svix-headers(SIGNATURE), PAYLOAD, SECRET, 0, NOW)), "zero tolerance rejects")
+  assert(not(::wh/verify-at(svix-headers(SIGNATURE), PAYLOAD, SECRET, -10, NOW)), "negative tolerance rejects")
+  assert(not(::wh/verify-at(svix-headers(SIGNATURE), PAYLOAD, "", 300, NOW)), "empty secret fails closed")
+  assert(not(::wh/verify-at(svix-headers(SIGNATURE), PAYLOAD, Bytes(""), 300, NOW)), "empty bytes key fails closed")
+  assert(not(::wh/verify-at(svix-headers(SIGNATURE), PAYLOAD, "whsec_***", 300, NOW)), "malformed secret fails closed")
+  assert(not(::wh/verify-at({}, PAYLOAD, SECRET, 300, NOW)), "missing headers fail closed")
+  assert(not(::wh/verify-at({...svix-headers(SIGNATURE), "svix-timestamp": "not-a-number"}, PAYLOAD, SECRET, 300, NOW)), "non-numeric timestamp rejected")
+}
+
+test-verify-request-and-construct-event-over-raw-body
+meta ["test"] fn () {
+  ts Str(::time/epoch-seconds())
+  raw "{\"message\":\"notification.transactionUpdated\",\"version\":\"1.0.0\",\"payload\":{\"transaction\":{\"id\":\"7e81cb52-7e32-430c-9130-4c0c59d97640\",\"status\":\"ACCEPTED\",\"transactionAsset\":\"ETH\",\"transactionAmount\":\"1000000000000000000\",\"updatedAt\":\"2026-01-01T10:05:00.000Z\"}}}"
+  sig ::wh/sign(SECRET, "msg_nb_1", ts, raw)
+  req {
+    headers: {
+      "svix-id": "msg_nb_1",
+      "svix-timestamp": ts,
+      "svix-signature": sig
+    },
+    body-raw: raw,
+    body: from-json(raw)
+  }
+
+  assert(::wh/verify-request(req, SECRET))
+
+  event ::wh/construct-event(req, SECRET)
+  assert-eq("msg_nb_1", event.id)
+  assert-eq(ts, event.timestamp)
+  assert-eq("notification.transactionUpdated", event.message)
+  assert-eq("notification.transactionUpdated", event.type)
+  assert-eq("1.0.0", event.version)
+  assert-eq("7e81cb52-7e32-430c-9130-4c0c59d97640", event.transaction-id)
+  assert-eq("ACCEPTED", event.status)
+  assert-eq("ETH", event.transaction.transactionAsset)
+  assert(::wh/is-notification-event(event))
+  assert(not(::wh/is-tap-event(event)))
+  assert-eq("notabene:msg_nb_1", ::wh/dedupe-key(event))
+
+  // Tampering body-raw fails even if parsed body matches
+  bad-req {...req, body-raw: "{\"message\":\"notification.haltBlockchainTransaction\"}"}
+  assert(not(::wh/verify-request(bad-req, SECRET)))
+  assert(is-err(::wh/construct-event(bad-req, SECRET)))
+
+  // Empty explicit secret fails closed on verify-request and construct-event
+  assert(not(::wh/verify-request(req, "")))
+  assert(is-err(::wh/construct-event(req, "")))
+
+  // Validly signed non-JSON body returns Err from construct-event
+  bad-json "not valid json"
+  bad-json-sig ::wh/sign(SECRET, "msg_nb_2", ts, bad-json)
+  bad-json-req {
+    headers: {
+      "svix-id": "msg_nb_2",
+      "svix-timestamp": ts,
+      "svix-signature": bad-json-sig
+    },
+    body-raw: bad-json,
+    body: bad-json
+  }
+
+  assert(::wh/verify-request(bad-json-req, SECRET))
+  assert(is-err(::wh/construct-event(bad-json-req, SECRET)))
+}
+
+test-parse-event-categories-and-dedupe-key
+meta ["test"] fn () {
+  tap-ev ::wh/parse-event(
+    {"svix-id": "msg_tap_1", "svix-timestamp": "1700000000"},
+    {message: "tap.requireAuthorizationRequested", version: "1.0.0", payload: {id: "tx-tap-1", status: "PENDING"}}
+  )
+  assert-eq("msg_tap_1", tap-ev.id)
+  assert-eq("tap.requireAuthorizationRequested", tap-ev.message)
+  assert-eq("tx-tap-1", tap-ev.transaction-id)
+  assert-eq("PENDING", tap-ev.status)
+  assert(::wh/is-tap-event(tap-ev))
+  assert(not(::wh/is-notification-event(tap-ev)))
+  assert-eq("notabene:msg_tap_1", ::wh/dedupe-key(tap-ev))
+
+  // Fallback to body id when header is absent
+  ev2 ::wh/parse-event({id: "evt_body_1", message: "notification.transactionCreated"})
+  assert-eq("evt_body_1", ev2.id)
+  assert-eq("notabene:evt_body_1", ::wh/dedupe-key(ev2))
+
+  // Fallback to deterministic SHA-256 when no id exists
+  ev3 ::wh/parse-event({message: "notification.haltBlockchainTransaction", payload: {transaction: {id: "tx-99", status: "REJECTED"}}})
+  k3 ::wh/dedupe-key(ev3)
+  assert(starts-with(k3, "notabene:sha256:"))
+  assert-eq(k3, ::wh/dedupe-key(ev3))
+
+  // Constants sanity
+  assert(in("notification.transactionUpdated", ::wh/NOTIFICATION_EVENTS))
+  assert(in("notification.transactionCreated", ::wh/NOTIFICATION_EVENTS))
+  assert(in("tap.requirePresentationRequested", ::wh/TAP_EVENTS))
+  assert(in("notification.haltBlockchainTransaction", ::wh/WEBHOOK_EVENTS))
+}

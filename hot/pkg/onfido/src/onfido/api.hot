@@ -1,0 +1,1361 @@
+::onfido::api ns
+meta {
+    ctx: {
+        "onfido.api.token": {required: false},
+        "onfido.region": {required: false, secret: false},
+        "onfido.base.url": {required: false, secret: false}
+    },
+    doc: """
+    Transport for the Onfido (Entrust Identity Verification) REST API v3.6:
+    regional host selection (`eu`, `us`, `ca`), `Authorization: Token token=...`
+    authentication, recursive JSON body compacting, RFC 5988 `Link` header
+    pagination with origin checking, binary downloads as `Bytes`, and PII-redacted
+    `HttpError` handling.
+
+    **No silent retries.** Nothing here retries or waits. A `429` or `5xx`
+    response comes back as `err(HttpError)` with `retry-after` parsed when
+    present. Check `is-retryable` and let a handler or schedule `retry` policy
+    back off.
+
+    **Per-call credentials.** Every API-calling function accepts an optional
+    trailing `opts` Map (or `RequestOptions`), resolved by `resolve`: `opts`
+    first, then context variables, then defaults. Nothing from `opts` is ever
+    written to ctx, so one run can serve many Onfido accounts safely, and every
+    credential is masked via `::hot::ctx/mark-secret`. An `api-token` present in
+    `opts` but blank or null is an `Err`, never a fallback to context. A per-call
+    `base-url` requires a per-call `api-token` so context credentials never leak
+    to a custom URL.
+    """
+}
+
+::ctx ::hot::ctx
+::re ::hot::regex
+::uri ::hot::uri
+
+is-ok-response ::hot::http/is-ok-response
+HttpRequest ::hot::http/HttpRequest
+HttpResponse ::hot::http/HttpResponse
+
+USER_AGENT
+meta {
+    doc: """
+    `User-Agent` header sent on every Onfido API request.
+
+    **Example**
+
+    ```hot
+    ::onfido::api/USER_AGENT  // "hot-dev-onfido/0.1.0"
+    ```
+    """
+}
+"hot-dev-onfido/0.1.0"
+
+REGIONS
+meta {
+    doc: """
+    Onfido API v3.6 regional base URLs (no trailing slash). Regional tokens
+    (`api_live_us.`, `api_sandbox_us.`, `api_live_ca.`, `api_sandbox_ca.`) only
+    work against their own region's host; `api_live.` and `api_sandbox.` target
+    the EU host (`eu`).
+
+    **Example**
+
+    ```hot
+    get(::onfido::api/REGIONS, "eu")  // "https://api.eu.onfido.com/v3.6"
+    get(::onfido::api/REGIONS, "us")  // "https://api.us.onfido.com/v3.6"
+    get(::onfido::api/REGIONS, "ca")  // "https://api.ca.onfido.com/v3.6"
+    ```
+    """
+}
+{
+  eu: "https://api.eu.onfido.com/v3.6",
+  us: "https://api.us.onfido.com/v3.6",
+  ca: "https://api.ca.onfido.com/v3.6"
+}
+
+DEFAULT_REGION
+meta {
+    doc: """
+    Default Onfido API region when neither the token prefix nor `onfido.region`
+    specifies one (`"eu"`).
+
+    **Example**
+
+    ```hot
+    ::onfido::api/DEFAULT_REGION  // "eu"
+    ```
+    """
+}
+"eu"
+
+DEFAULT_PER_PAGE
+meta {
+    doc: """
+    Default page size (`20`) used by Onfido pagination helpers.
+
+    **Example**
+
+    ```hot
+    ::onfido::api/DEFAULT_PER_PAGE  // 20
+    ```
+    """
+}
+20
+
+MAX_PAGES
+meta {
+    doc: """
+    Safety ceiling on pages followed by `collect-pages` (`1000`).
+
+    **Example**
+
+    ```hot
+    ::onfido::api/MAX_PAGES  // 1000
+    ```
+    """
+}
+1000
+
+RETRYABLE_STATUSES
+meta {
+    doc: """
+    HTTP status codes that are transient and safe for a caller or handler retry
+    policy to retry: `408`, `429`, `500`, `502`, `503`, and `504`.
+
+    **Example**
+
+    ```hot
+    in(429, ::onfido::api/RETRYABLE_STATUSES)  // true
+    ```
+    """
+}
+[408, 429, 500, 502, 503, 504]
+
+// Keys whose values are always redacted in an `HttpError`, compared after
+// lowercasing and stripping `-` and `_`.
+SENSITIVE_KEYS
+meta {no-doc: true}
+[
+  "dob", "dateofbirth", "birthdate",
+  "email", "emailaddress",
+  "phone", "phonenumber", "telephone", "mobile",
+  "address", "flatnumber", "buildingnumber", "buildingname", "street", "substreet", "town", "postcode", "postalcode", "line1", "line2", "line3",
+  "idnumbers", "idnumber", "documentnumber", "passportnumber", "nationalid", "ssn", "socialsecuritynumber", "taxid", "tin", "drivinglicence", "driverslicense",
+  "token", "apitoken", "sdktoken", "webhooktoken", "secret", "authorization", "password", "downloadurl"
+]
+
+// ---------------------------------------------------------------------------
+// Redaction
+// ---------------------------------------------------------------------------
+
+redact-text
+meta {
+    doc: """
+    Mask PII and credentials in free text: Onfido API tokens become
+    `[redacted-token]`, emails become `[redacted-email]`, and dates of birth,
+    phone numbers, SSNs, and document numbers (alphanumeric IDs with 4+ digits
+    or runs of 4+ digits with separators) become `[redacted]`. Exposed for
+    testing.
+
+    **Example**
+
+    ```hot
+    ::onfido::api/redact-text("DOB 1990-01-31 for jane@example.com")
+    // "DOB [redacted] for [redacted-email]"
+    ```
+    """
+}
+fn (s: Str): Str {
+  s
+    |> ::re/replace-all("Token\\s+token=[^\\s,;\"']+", "Token token=[redacted-token]")
+    |> ::re/replace-all("api_(?:live|sandbox)(?:_[a-z]{2})?\\.[A-Za-z0-9._-]+", "[redacted-token]")
+    |> ::re/replace-all("[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\\.[A-Za-z]{2,}", "[redacted-email]")
+    |> ::re/replace-all("\\b[A-Za-z]{1,3}[0-9]{4,}\\b", "[redacted]")
+    |> ::re/replace-all("\\+?[0-9][0-9 ./()-]{2,}[0-9]", "[redacted]")
+}
+
+is-sensitive-key
+meta {
+    doc: """
+    True for an attribute name in Onfido's sensitive PII/secret key list in any
+    casing (`dob`, `email`, `phone_number`, `address`, `document_number`,
+    `api_token`, ...). Exposed for testing.
+
+    **Example**
+
+    ```hot
+    ::onfido::api/is-sensitive-key("phone_number")  // true
+    ::onfido::api/is-sensitive-key("document_number")  // true
+    ::onfido::api/is-sensitive-key("status")  // false
+    ```
+    """
+}
+fn (key: Any): Bool {
+  normalized lowercase(Str(key)) |> replace("-", "") |> replace("_", "")
+  in(normalized, SENSITIVE_KEYS)
+}
+
+redact-validation-fields
+meta {no-doc: true}
+fn (value: Any): Any {
+  cond {
+    is-map(value) => {
+      reduce(keys(value), (acc, k) {
+        assoc(acc, k, redact-validation-fields(get(value, k)))
+      }, {})
+    }
+
+    is-vec(value) => { map(value, (item) { redact-validation-fields(item) }) }
+    is-str(value) => { redact-text(value) }
+    => { value }
+  }
+}
+
+redact-error-object
+meta {no-doc: true}
+fn (err-obj: Map): Map {
+  reduce(keys(err-obj), (acc, k) {
+    v get(err-obj, k)
+    cond {
+      eq(lowercase(Str(k)), "fields") => { assoc(acc, k, redact-validation-fields(v)) }
+      and(is-sensitive-key(k), is-some(v)) => { assoc(acc, k, "[redacted]") }
+      => { assoc(acc, k, redact(v)) }
+    }
+  }, {})
+}
+
+redact
+meta {
+    doc: """
+    Recursively remove PII and credentials from a decoded error payload: values
+    under sensitive keys (`dob`, `email`, `phone_number`, `address`,
+    `id_numbers`, `document_number`, `token`, ...) become `"[redacted]"`,
+    Onfido `error.fields` keeps its schema field keys while redacting PII from
+    validation messages, and all other strings pass through `redact-text`.
+    Applied to every `HttpError`. Exposed for testing.
+
+    **Example**
+
+    ```hot
+    ::onfido::api/redact({dob: "1990-01-31", email: "jane@example.com", status: "invalid"})
+    // {dob: "[redacted]", email: "[redacted]", status: "invalid"}
+    ```
+    """
+}
+fn (value: Any): Any {
+  cond {
+    is-map(value) => {
+      reduce(keys(value), (acc, k) {
+        v get(value, k)
+        cond {
+          and(eq(lowercase(Str(k)), "error"), is-map(v)) => {
+            assoc(acc, k, redact-error-object(v))
+          }
+
+          and(is-sensitive-key(k), is-some(v)) => {
+            assoc(acc, k, "[redacted]")
+          }
+          => { assoc(acc, k, redact(v)) }
+        }
+      }, {})
+    }
+
+    is-vec(value) => { map(value, (item) { redact(item) }) }
+    is-str(value) => { redact-text(value) }
+    => { value }
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Headers and integer parsing
+// ---------------------------------------------------------------------------
+
+parse-int
+meta {
+    doc: """
+    Parse an `Int` from an `Int` or decimal-digit `Str`; returns `null` for
+    anything else without erring. Exposed for testing.
+
+    **Example**
+
+    ```hot
+    ::onfido::api/parse-int("42")  // 42
+    ::onfido::api/parse-int("Wed, 21 Oct 2026 07:28:00 GMT")  // null
+    ```
+    """
+}
+fn (value: Any): Int? {
+  cond {
+    is-int(value) => { value }
+    not(is-str(value)) => { null }
+    ::re/is-match(trim(value), "^-?[0-9]{1,15}$") => { Int(trim(value)) }
+    => { null }
+  }
+}
+
+header
+meta {
+    doc: """
+    Look up a header value by name case-insensitively (`null` when absent).
+    Preserves `Vec` values for multi-value headers when `raw` lookup is needed
+    by returning the raw value coerced to `Str` for scalar values, or joining
+    multi-value headers when passed to `header-raw`. Exposed for testing.
+
+    **Example**
+
+    ```hot
+    ::onfido::api/header({"X-SHA2-Signature": "abc123"}, "x-sha2-signature")  // "abc123"
+    ::onfido::api/header({}, "x-sha2-signature")  // null
+    ```
+    """
+}
+fn (headers: Any, name: Str): Str? {
+  raw header-raw(headers, name)
+  cond {
+    is-null(raw) => { null }
+    is-vec(raw) => { join(map(raw, (x) { Str(x) }), ", ") }
+    => { Str(raw) }
+  }
+}
+
+header-raw
+meta {no-doc: true}
+fn (headers: Any, name: Str): Any {
+  hs if(is-map(headers), headers, {})
+  wanted lowercase(name)
+  direct get(hs, wanted)
+  cond {
+    is-some(direct) => { direct }
+    => {
+      matches filter(keys(hs), (k) { eq(lowercase(Str(k)), wanted) })
+      if(is-empty(matches), null, get(hs, first(matches)))
+    }
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Errors
+// ---------------------------------------------------------------------------
+
+HttpError
+meta {
+    doc: """
+    A non-2xx Onfido API response.
+
+    - `status`: HTTP status code (`401`, `404`, `422`, `429`, ...)
+    - `error-type`: Onfido's `error.type` (e.g. `"validation_error"`,
+      `"authorization_error"`, `"resource_not_found"`, `"disabled_endpoint"`),
+      or `null`
+    - `fields`: Onfido's `error.fields` validation map with PII redacted from
+      messages, or `{}`
+    - `retry-after`: integer seconds parsed from `Retry-After`, or `null`
+    - `message`: one readable summary line with PII and tokens redacted, e.g.
+      `"onfido: HTTP 422 (validation_error): There was a validation error on this request"`
+    - `headers`, `body`: response headers and decoded body with PII redacted
+
+    **Example**
+
+    ```hot
+    res ::hot::http/HttpResponse({
+      status: 422,
+      headers: {},
+      body: {error: {type: "validation_error", message: "There was a validation error on this request", fields: {first_name: ["can't be blank"]}}}
+    })
+    e ::onfido::api/HttpError(res)
+    e.error-type  // "validation_error"
+    ```
+    """
+}
+type {
+    status: Int,
+    headers: Map,
+    body: Any,
+    message: Str,
+    error-type: Str?,
+    fields: Map,
+    retry-after: Int?
+}
+
+decode-body
+meta {no-doc: true}
+fn (body: Any): Any {
+  cond {
+    is-bytes(body) => {
+      s Str(body)
+      parsed from-json(s)
+      if(is-err(parsed), s, parsed)
+    }
+
+    is-str(body) => {
+      trimmed trim(body)
+      cond {
+        or(starts-with(trimmed, "{"), starts-with(trimmed, "[")) => {
+          parsed from-json(trimmed)
+          if(is-err(parsed), body, parsed)
+        }
+        => { body }
+      }
+    }
+    => { body }
+  }
+}
+
+error-object
+meta {no-doc: true}
+fn (body: Any): Map {
+  err-val if(is-map(body), get(body, "error"), null)
+  if(is-map(err-val), err-val, {})
+}
+
+error-message
+meta {
+    doc: """
+    Format the readable `message` for an Onfido error:
+    `onfido: HTTP {status} ({error.type}): {error.message}`, or a truncated
+    excerpt of a plain-text body, passed through `redact-text`. Exposed for
+    testing.
+
+    **Example**
+
+    ```hot
+    ::onfido::api/error-message(422, {error: {type: "validation_error", message: "Invalid request"}})
+    // "onfido: HTTP 422 (validation_error): Invalid request"
+    ```
+    """
+}
+fn (status: Int, body: Any): Str {
+  err-obj error-object(body)
+  raw-type get(err-obj, "type")
+  err-type if(and(is-str(raw-type), not(is-empty(trim(raw-type)))), trim(raw-type), null)
+  raw-msg get(err-obj, "message")
+  err-msg if(and(is-str(raw-msg), not(is-empty(trim(raw-msg)))), trim(raw-msg), null)
+
+  type-part if(is-some(err-type), ` (${err-type})`, "")
+  detail cond {
+    is-some(err-msg) => { err-msg }
+    and(is-str(body), not(is-empty(trim(body)))) => {
+      t trim(body)
+      if(gt(length(t), 200), `${slice(t, 0, 200)}...`, t)
+    }
+    => { "no error details" }
+  }
+
+  `onfido: HTTP ${status}${type-part}: ${redact-text(detail)}`
+}
+
+HttpResponse -> HttpError
+meta {
+    doc: """
+    Convert a non-2xx `HttpResponse` into an `HttpError`, decoding and
+    redacting PII/secrets from `body`, lifting `error.type` and `error.fields`,
+    and parsing `Retry-After`.
+    """
+}
+fn (response: HttpResponse): HttpError {
+  headers or(response.headers, {})
+  body redact(decode-body(response.body))
+  err-obj error-object(body)
+  raw-type get(err-obj, "type")
+  raw-fields get(err-obj, "fields")
+  HttpError({
+    status: response.status,
+    headers: headers,
+    body: body,
+    message: error-message(response.status, body),
+    error-type: if(is-str(raw-type), raw-type, null),
+    fields: if(is-map(raw-fields), raw-fields, {}),
+    retry-after: parse-int(header(headers, "retry-after"))
+  })
+}
+
+plain-error
+meta {no-doc: true}
+fn (value: Result): Any {
+  payload if(is-err(value), err-value(value), value)
+  cond {
+    or(is-null(payload), is-str(payload), is-int(payload)) => { payload }
+    => { untype(payload) }
+  }
+}
+
+error-status
+meta {
+    doc: """
+    The HTTP status of a failed call (an `HttpError` or a `Result.Err` holding
+    one), or `null` for non-HTTP errors.
+
+    **Example**
+
+    ```hot
+    ::onfido::api/error-status(err({status: 422}))  // 422
+    ::onfido::api/error-status(err("connection refused"))  // null
+    ```
+    """
+}
+fn (error: Result): Int? {
+  payload plain-error(error)
+  if(is-map(payload), parse-int(get(payload, "status")), null)
+}
+
+retry-after
+meta {
+    doc: """
+    Parse `Retry-After` integer seconds from an `HttpError`, a `Result.Err`
+    holding one, an `HttpResponse`, a headers `Map`, or a raw `Str`/`Int`;
+    returns `null` when absent or non-numeric.
+
+    **Example**
+
+    ```hot
+    ::onfido::api/retry-after(err({status: 429, retry-after: 15}))  // 15
+    ::onfido::api/retry-after({"Retry-After": "8"})  // 8
+    ```
+    """
+}
+fn (value: Result): Int? {
+  payload plain-error(value)
+  cond {
+    or(is-int(payload), is-str(payload)) => { parse-int(payload) }
+    not(is-map(payload)) => { null }
+    is-some(get(payload, "retry-after")) => { parse-int(get(payload, "retry-after")) }
+    is-map(get(payload, "headers")) => { parse-int(header(get(payload, "headers"), "retry-after")) }
+    => { parse-int(header(payload, "retry-after")) }
+  }
+}
+
+is-retryable
+meta {
+    doc: """
+    True when a failed call is worth retrying later: HTTP `408`, `429`, `500`,
+    `502`, `503`, or `504`.
+
+    **Example**
+
+    ```hot
+    ::onfido::api/is-retryable(err({status: 429}))  // true
+    ::onfido::api/is-retryable(err({status: 422}))  // false
+    ```
+    """
+}
+fn (error: Result): Bool {
+  status error-status(error)
+  and(is-some(status), in(status, RETRYABLE_STATUSES))
+}
+
+// ---------------------------------------------------------------------------
+// Regions, base URLs, and auth
+// ---------------------------------------------------------------------------
+
+token-region
+meta {
+    doc: """
+    Infer the Onfido region from an API token prefix: `api_live_us.` /
+    `api_sandbox_us.` -> `"us"`, `api_live_ca.` / `api_sandbox_ca.` -> `"ca"`,
+    `api_live_eu.` / `api_sandbox_eu.` / `api_live.` / `api_sandbox.` -> `"eu"`,
+    anything else -> `null`. Exposed for testing.
+
+    **Example**
+
+    ```hot
+    ::onfido::api/token-region("api_sandbox.abc")  // "eu"
+    ::onfido::api/token-region("api_live_us.abc")  // "us"
+    ::onfido::api/token-region("api_sandbox_ca.abc")  // "ca"
+    ```
+    """
+}
+fn (api-token: Str): Str? {
+  cond {
+    or(starts-with(api-token, "api_live_us."), starts-with(api-token, "api_sandbox_us.")) => { "us" }
+    or(starts-with(api-token, "api_live_ca."), starts-with(api-token, "api_sandbox_ca.")) => { "ca" }
+    or(
+      starts-with(api-token, "api_live_eu."),
+      starts-with(api-token, "api_sandbox_eu."),
+      starts-with(api-token, "api_live."),
+      starts-with(api-token, "api_sandbox.")
+    ) => { "eu" }
+    => { null }
+  }
+}
+
+token-env
+meta {
+    doc: """
+    Infer `"sandbox"` or `"live"` from an Onfido API token prefix (`api_sandbox`
+    vs `api_live`), or `null` for an unrecognized prefix. Exposed for testing.
+
+    **Example**
+
+    ```hot
+    ::onfido::api/token-env("api_sandbox_us.abc")  // "sandbox"
+    ::onfido::api/token-env("api_live.abc")  // "live"
+    ```
+    """
+}
+fn (api-token: Str): Str? {
+  cond {
+    or(starts-with(api-token, "api_sandbox."), starts-with(api-token, "api_sandbox_")) => { "sandbox" }
+    or(starts-with(api-token, "api_live."), starts-with(api-token, "api_live_")) => { "live" }
+    => { null }
+  }
+}
+
+resolve-region
+meta {
+    doc: """
+    Resolve the Onfido region (`"eu"`, `"us"`, or `"ca"`) for an API token and
+    optional configured region. The token's regional prefix decides; a
+    configured region must agree with it (Onfido rejects tokens sent to another
+    region's host) and is used when the token has no recognized prefix. Neither
+    defaults to `"eu"`. An unknown region name or mismatch is an `Err`. Exposed
+    for testing.
+
+    **Example**
+
+    ```hot
+    ::onfido::api/resolve-region("api_live_us.abc", null)  // "us"
+    ::onfido::api/resolve-region("custom-token", "ca")  // "ca"
+    is-err(::onfido::api/resolve-region("api_live_us.abc", "eu"))  // true
+    ```
+    """
+}
+fn (api-token: Str, configured: Str?): Str {
+  from-token token-region(api-token)
+  name if(is-some(configured), lowercase(trim(configured)), "")
+  cond {
+    and(not(is-empty(name)), not(in(name, keys(REGIONS)))) => {
+      err(`onfido: region must be "eu", "us", or "ca" (got '${configured}')`)
+    }
+
+    and(is-some(from-token), not(is-empty(name)), ne(from-token, name)) => {
+      err(`onfido: region is "${name}" but the API token belongs to "${from-token}"; Onfido tokens only work against their own regional host`)
+    }
+
+    is-some(from-token) => { from-token }
+    not(is-empty(name)) => { name }
+    => { DEFAULT_REGION }
+  }
+}
+
+normalize-base-url
+meta {no-doc: true}
+fn (raw: Str): Str {
+  trimmed trim(raw)
+  cleaned if(ends-with(trimmed, "/"), ::re/replace(trimmed, "/+$", ""), trimmed)
+  cond {
+    or(starts-with(cleaned, "https://"), starts-with(cleaned, "http://")) => { cleaned }
+    => { err(`onfido: base-url must start with https:// or http:// (got '${trimmed}')`) }
+  }
+}
+
+url-origin
+meta {no-doc: true}
+fn (url: Str): Str? {
+  parsed ::uri/parse(url)
+  cond {
+    is-err(parsed) => { null }
+    => {
+      scheme get(parsed, "scheme")
+      host get(parsed, "host")
+      port get(parsed, "port")
+      cond {
+        or(is-null(scheme), is-null(host)) => { null }
+        is-some(port) => { `${lowercase(scheme)}://${lowercase(host)}:${port}` }
+        => { `${lowercase(scheme)}://${lowercase(host)}` }
+      }
+    }
+  }
+}
+
+base-url
+meta {
+    doc: """
+    The Onfido API v3.6 base URL for a region (`"eu"`, `"us"`, or `"ca"`).
+
+    **Example**
+
+    ```hot
+    ::onfido::api/base-url("us")  // "https://api.us.onfido.com/v3.6"
+    ```
+    """
+}
+fn (region: Str): Str {
+  url get(REGIONS, lowercase(trim(region)))
+  if(is-some(url), url, err(`onfido: unknown region '${region}' (expected "eu", "us", or "ca")`))
+}
+
+auth-header
+meta {
+    doc: """
+    Onfido token authentication header value: `Token token={api-token}`.
+    Exposed for testing.
+
+    **Example**
+
+    ```hot
+    ::onfido::api/auth-header("api_sandbox.abc123")
+    // "Token token=api_sandbox.abc123"
+    ```
+    """
+}
+fn (api-token: Str): Str {
+  `Token token=${api-token}`
+}
+
+RequestOptions
+meta {
+    doc: """
+    Per-request options, the optional trailing argument of every API-calling
+    function. A plain Map with the same keys works too.
+
+    - `api-token`: overrides `onfido.api.token` for this call (masked in call
+      records). Present but blank or null is an `Err`, never a fallback to ctx.
+    - `region`: overrides `onfido.region` (`"eu"`, `"us"`, or `"ca"`).
+    - `base-url`: overrides `onfido.base.url` and the regional URL. Requires
+      `api-token` in the same `opts` so context tokens never go to a custom URL.
+
+    **Example**
+
+    ```hot
+    opts ::onfido::api/RequestOptions({region: "us"})
+    opts.region  // "us"
+    ```
+    """
+}
+type {
+    api-token: Str?,
+    region: Str?,
+    base-url: Str?
+}
+
+non-blank
+meta {no-doc: true}
+fn (value: Any): Str? {
+  if(is-str(value), if(is-empty(trim(value)), null, trim(value)), null)
+}
+
+resolve-from
+meta {
+    doc: """
+    Pure credential and endpoint resolver: `{api-token, region, base-url}` from
+    `options` first (`api-token`, `region`, `base-url`), then `ctx-values`
+    (`onfido.api.token`, `onfido.region`, `onfido.base.url`), then defaults.
+
+    Rules:
+    - An `api-token`, `region`, or `base-url` present in `options` but blank or
+      null returns `Err`, never falling back to context.
+    - A per-call `base-url` in `options` requires `api-token` in `options` so
+      context credentials never leak to a custom URL.
+    - When `api-token` is passed in `options`, context `onfido.region` and
+      `onfido.base.url` are ignored for that call so another account's settings
+      do not interfere.
+    - Nothing is written to context. Exposed for testing; `resolve` feeds it
+      the context and masks secrets.
+
+    **Example**
+
+    ```hot
+    ::onfido::api/resolve-from({}, {"onfido.api.token": "api_sandbox_us.abc"}).base-url
+    // "https://api.us.onfido.com/v3.6"
+
+    is-err(::onfido::api/resolve-from({}, {}))  // true
+    ```
+    """
+}
+fn (options: Map, ctx-values: Map): Map {
+  opts-keys keys(options)
+  has-opt-token in("api-token", opts-keys)
+  has-opt-region in("region", opts-keys)
+  has-opt-url in("base-url", opts-keys)
+  opt-token non-blank(get(options, "api-token"))
+  opt-region non-blank(get(options, "region"))
+  opt-url non-blank(get(options, "base-url"))
+
+  ctx-token non-blank(get(ctx-values, "onfido.api.token"))
+  ctx-region non-blank(get(ctx-values, "onfido.region"))
+  ctx-url non-blank(get(ctx-values, "onfido.base.url"))
+
+  cond {
+    and(has-opt-token, is-null(opt-token)) => {
+      err("onfido: api-token is in the call's opts but is blank or null. Pass a token, or omit api-token to use onfido.api.token.")
+    }
+
+    and(has-opt-region, is-null(opt-region)) => {
+      err("onfido: region is in the call's opts but is blank or null. Pass \"eu\", \"us\", or \"ca\", or omit region.")
+    }
+
+    and(has-opt-url, is-null(opt-url)) => {
+      err("onfido: base-url is in the call's opts but is blank or null. Pass a URL with api-token, or omit base-url.")
+    }
+
+    and(is-some(opt-url), is-null(opt-token)) => {
+      err("onfido: base-url is in the call's opts without api-token. Pass api-token alongside base-url; context credentials are never sent to a per-call URL.")
+    }
+    => {
+      from-opts is-some(opt-token)
+      token if(from-opts, opt-token, ctx-token)
+      cond {
+        is-null(token) => {
+          err("onfido: onfido.api.token is not set. Add your Onfido API token in Context Variables, or pass {api-token: ...} in opts.")
+        }
+        => {
+          configured-region if(from-opts, opt-region, or(opt-region, ctx-region))
+          region resolve-region(token, configured-region)
+          cond {
+            is-err(region) => { region }
+            => {
+              raw-url if(from-opts, opt-url, ctx-url)
+              resolved-url if(is-some(raw-url), normalize-base-url(raw-url), base-url(region))
+              cond {
+                is-err(resolved-url) => { resolved-url }
+                => { {api-token: token, region: region, base-url: resolved-url} }
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+}
+
+resolve
+meta {
+    ctx: {
+        "onfido.api.token": {required: false},
+        "onfido.region": {required: false, secret: false},
+        "onfido.base.url": {required: false, secret: false}
+    },
+    doc: """
+    Resolve `{api-token, region, base-url}` for one call: `opts` (a Map or
+    `RequestOptions`) over context variables (see `resolve-from`). Every
+    credential is marked secret via `::hot::ctx/mark-secret`, and nothing is
+    written to context so parallel flows and multi-tenant runs never leak
+    credentials.
+
+    **Example**
+
+    ```hot
+    creds ::onfido::api/resolve({api-token: "api_sandbox_us.example"})
+    creds.region  // "us"
+    creds.base-url  // "https://api.us.onfido.com/v3.6"
+    ```
+    """
+}
+fn
+(): Map {
+  resolve({})
+},
+(options: Any): Map {
+  opts if(is-null(options), {}, untype(options))
+  opt-token non-blank(get(opts, "api-token"))
+  if(is-some(opt-token), ::ctx/mark-secret(opt-token))
+  ctx-token ::ctx/get("onfido.api.token")
+  if(is-some(non-blank(ctx-token)), ::ctx/mark-secret(non-blank(ctx-token)))
+  resolved resolve-from(opts, {
+    "onfido.api.token": ctx-token,
+    "onfido.region": ::ctx/get("onfido.region"),
+    "onfido.base.url": ::ctx/get("onfido.base.url")
+  })
+  cond {
+    is-err(resolved) => { resolved }
+    => {
+      ::ctx/mark-secret(resolved.api-token)
+      resolved
+    }
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Bodies, queries, and paths
+// ---------------------------------------------------------------------------
+
+compact
+meta {
+    doc: """
+    Drop `null` values recursively through Maps and Vecs so POST/PUT/PATCH
+    bodies never send JSON `null` for unset optional fields. `false`, `0`,
+    `""`, and empty maps are preserved. Exposed for testing.
+
+    **Example**
+
+    ```hot
+    ::onfido::api/compact({first_name: "Jane", email: null, address: {town: "London", line2: null}})
+    // {first_name: "Jane", address: {town: "London"}}
+    ```
+    """
+}
+fn (value: Any): Any {
+  cond {
+    is-map(value) => {
+      reduce(keys(value), (acc, k) {
+        v get(value, k)
+        if(is-null(v), acc, assoc(acc, k, compact(v)))
+      }, {})
+    }
+
+    is-vec(value) => { map(filter(value, is-some), (item) { compact(item) }) }
+    => { value }
+  }
+}
+
+query-string
+meta {
+    doc: """
+    Build a `?a=1&b=2` query suffix from non-null entries of `params`. `Vec`
+    values are comma-joined (matching Onfido's `status=approved,declined`
+    syntax). Returns `""` when nothing remains. Exposed for testing.
+
+    **Example**
+
+    ```hot
+    ::onfido::api/query-string({page: 2, per_page: 20, status: ["approved", "declined"], tags: null})
+    // "?page=2&per_page=20&status=approved%2Cdeclined"
+    ```
+    """
+}
+fn (params: Map): Str {
+  kept filter-vals(untype(params), is-some)
+  pairs map(keys(kept), (k) {
+    v get(kept, k)
+    raw if(is-vec(v), join(map(v, (x) { Str(x) }), ","), Str(v))
+    `${::uri/encode(Str(k))}=${::uri/encode(raw)}`
+  })
+  if(is-empty(pairs), "", `?${join(pairs, "&")}`)
+}
+
+seg
+meta {
+    doc: """
+    Percent-encode one URL path segment (applicant id, check id, report id,
+    document id, workflow run id, or task id).
+
+    **Example**
+
+    ```hot
+    ::onfido::api/seg("app/..1")  // "app%2F..1"
+    ```
+    """
+}
+fn (id: Any): Str {
+  ::uri/encode(Str(id))
+}
+
+// ---------------------------------------------------------------------------
+// Requests
+// ---------------------------------------------------------------------------
+
+build-request
+meta {
+    doc: """
+    Build (without sending) the `HttpRequest` for an Onfido API v3.6 call. A
+    non-empty Map or Vec `body` is compacted and JSON-encoded with
+    `Content-Type: application/json`; `null` or empty bodies omit
+    `Content-Type`. Exposed for testing.
+
+    **Example**
+
+    ```hot
+    req ::onfido::api/build-request("post", "https://api.eu.onfido.com/v3.6/applicants", {first_name: "Jane", email: null}, "api_sandbox.abc")
+    req.method  // "POST"
+    req.headers.Authorization  // "Token token=api_sandbox.abc"
+    ```
+    """
+}
+fn (method: Str, url: Str, body: Any, api-token: Str): HttpRequest {
+  untyped if(is-null(body), null, untype(body))
+  payload cond {
+    or(is-map(untyped), is-vec(untyped)) => { compact(untyped) }
+    => { null }
+  }
+
+  has-body cond {
+    is-map(payload) => { not(is-empty(payload)) }
+    is-vec(payload) => { true }
+    => { false }
+  }
+
+  base {
+    Authorization: auth-header(api-token),
+    Accept: "application/json",
+    User-Agent: USER_AGENT
+  }
+
+  HttpRequest({
+    method: uppercase(method),
+    url: url,
+    headers: if(has-body, {...base, Content-Type: "application/json"}, base),
+    body: if(has-body, to-json(payload), "")
+  })
+}
+
+response-body
+meta {no-doc: true}
+fn (body: Any): Any {
+  cond {
+    and(is-str(body), is-empty(trim(body))) => { null }
+    => { body }
+  }
+}
+
+send-raw
+meta {
+    doc: """
+    Send one Onfido API request (`path` relative to `/v3.6`, e.g.
+    `"/applicants"`) and return the raw `HttpResponse` on 2xx (so callers can
+    inspect response headers such as `Link` or `X-Total-Count`), or an `Err`
+    carrying `HttpError` on non-2xx or transport failure.
+
+    **Example**
+
+    ```hot
+    res ::onfido::api/send-raw("GET", "/applicants", {page: 1, per_page: 20}, null, {})
+    if(is-err(res), ::onfido::api/error-status(res), res.status)
+    ```
+    """
+}
+fn (method: Str, path: Str, query: Map, body: Any, options: Map): HttpResponse {
+  creds resolve(options)
+  cond {
+    is-err(creds) => { creds }
+    => {
+      url `${creds.base-url}${path}${query-string(query)}`
+      response ::hot::http/request(build-request(method, url, body, creds.api-token))
+      cond {
+        is-err(response) => { response }
+        is-ok-response(response) => { response }
+        => { err(HttpError(response)) }
+      }
+    }
+  }
+}
+
+send
+meta {
+    doc: """
+    Send one Onfido API request (`path` relative to `/v3.6`), returning the
+    decoded JSON body on 2xx (`null` for `204 No Content`), or an `Err`
+    carrying `HttpError`.
+
+    **Example**
+
+    ```hot
+    res ::onfido::api/send("GET", "/applicants/app-123", {}, null, {})
+    if(is-err(res), ::onfido::api/error-status(res), res.id)
+    ```
+    """
+}
+fn (method: Str, path: Str, query: Map, body: Any, options: Map): Any {
+  response send-raw(method, path, query, body, options)
+  if(is-err(response), response, response-body(response.body))
+}
+
+get-bytes
+meta {
+    doc: """
+    GET a binary Onfido endpoint (check PDF, workflow signed evidence PDF,
+    document image, or live photo) and return the payload as `Bytes`, or an
+    `Err` carrying `HttpError`. Binary payloads are never placed in errors.
+
+    **Example**
+
+    ```hot
+    pdf ::onfido::api/get-bytes("/checks/chk-123/download", {})
+    if(is-err(pdf), ::onfido::api/error-status(pdf), length(pdf))
+    ```
+    """
+}
+fn
+(path: Str, options: Map): Bytes {
+  get-bytes(path, "application/pdf, image/*, application/octet-stream, */*", options)
+},
+(path: Str, accept: Str, options: Map): Bytes {
+  creds resolve(options)
+  cond {
+    is-err(creds) => { creds }
+    => {
+      req build-request("GET", `${creds.base-url}${path}`, null, creds.api-token)
+      response ::hot::http/request(HttpRequest({...untype(req), headers: {...req.headers, Accept: accept}}))
+      cond {
+        is-err(response) => { response }
+        is-ok-response(response) => { or(response.body-bytes, Bytes("")) }
+        => { err(HttpError(response)) }
+      }
+    }
+  }
+}
+
+call
+meta {
+    doc: """
+    Low-level escape hatch for any Onfido API v3.6 endpoint (`path` relative to
+    `/v3.6`, e.g. `"/webhooks"` or `"/motion_captures"`). `params` becomes the
+    query string for `GET` and `DELETE`, and the compacted JSON body for
+    `POST`, `PUT`, and `PATCH`.
+
+    **Example**
+
+    ```hot
+    ::onfido::api/call("GET", "/webhooks")
+    ::onfido::api/call("POST", "/webhooks", {url: "https://example.com/onfido", events: ["check.completed"]})
+    ```
+    """
+}
+fn
+(method: Str, path: Str): Any {
+  call(method, path, {}, {})
+},
+(method: Str, path: Str, params: Map): Any {
+  call(method, path, params, {})
+},
+(method: Str, path: Str, params: Map, options: Map): Any {
+  m uppercase(method)
+  in-query or(eq(m, "GET"), eq(m, "DELETE"))
+  send(m, path, if(in-query, params, {}), if(in-query, null, params), options)
+}
+
+// ---------------------------------------------------------------------------
+// Pagination (RFC 5988 Link header)
+// ---------------------------------------------------------------------------
+
+parse-next-link
+meta {
+    doc: """
+    Extract the `rel="next"` URL from an RFC 5988 `Link` response header
+    (handles case-insensitive header names, comma-separated links, multi-value
+    `Vec` headers, and quoted or unquoted `rel=next`). Returns `null` when no
+    `rel="next"` link is present.
+
+    The 2-arity form validates that the next URL has the same origin as
+    `base-url` and returns `Err` if a server returns a link to a foreign host.
+    Exposed for testing.
+
+    **Example**
+
+    ```hot
+    headers {Link: "<https://api.eu.onfido.com/v3.6/applicants?page=2&per_page=20>; rel=\"next\", <https://api.eu.onfido.com/v3.6/applicants?page=5&per_page=20>; rel=\"last\""}
+    ::onfido::api/parse-next-link(headers)
+    // "https://api.eu.onfido.com/v3.6/applicants?page=2&per_page=20"
+    ```
+    """
+}
+fn
+(headers: Map): Str? {
+  link-str header(headers, "link")
+  cond {
+    or(is-null(link-str), is-empty(trim(or(link-str, "")))) => { null }
+    => {
+      entries ::re/find-all(link-str, "<[^>]+>(?:\\s*;\\s*[^,<]+)*")
+      next-entry find-first(entries, (entry) {
+        raw-match if(is-map(entry), get(entry, "match", ""), Str(entry))
+        parts split(raw-match, ">")
+        params if(gt(length(parts), 1), join(rest(parts), ">"), "")
+        ::re/is-match(params, "(?i);\\s*rel\\s*=\\s*(?:\"([^\"]*\\s)?next(\\s[^\"]*)?\"|next(?:\\s*;|\\s*$))")
+      })
+
+      cond {
+        is-null(next-entry) => { null }
+        => {
+          raw-match if(is-map(next-entry), get(next-entry, "match", ""), Str(next-entry))
+          non-blank(slice(first(split(raw-match, ">")), 1))
+        }
+      }
+    }
+  }
+},
+(headers: Map, base-url: Str): Str? {
+  url parse-next-link(headers)
+  cond {
+    is-null(url) => { null }
+    => {
+      expected-origin url-origin(base-url)
+      next-origin url-origin(url)
+      cond {
+        and(is-some(expected-origin), eq(expected-origin, next-origin)) => { url }
+        => { err(`onfido: pagination Link header points outside configured origin ${or(expected-origin, base-url)}`) }
+      }
+    }
+  }
+}
+
+extract-items
+meta {
+    doc: """
+    Extract the item vector from an Onfido list response body: returns `body`
+    when it is already a `Vec`, `body[items-key]` when `body` is a `Map` with
+    that key, or `[]` when absent. Exposed for testing.
+
+    **Example**
+
+    ```hot
+    ::onfido::api/extract-items({applicants: [{id: "a1"}]}, "applicants")  // [{id: "a1"}]
+    ::onfido::api/extract-items([{id: "w1"}], null)  // [{id: "w1"}]
+    ```
+    """
+}
+fn (body: Any, items-key: Str?): Vec {
+  cond {
+    is-vec(body) => { body }
+    and(is-map(body), is-some(items-key)) => {
+      found get(body, items-key)
+      if(is-vec(found), found, [])
+    }
+    => { [] }
+  }
+}
+
+page-from-response
+meta {
+    doc: """
+    Convert an `HttpResponse` from an Onfido list endpoint into
+    `{items, next-link, total-count, body}`, validating `rel="next"` against
+    `base-url`. Returns `err(HttpError)` for non-2xx responses. Exposed for
+    testing.
+
+    **Example**
+
+    ```hot
+    res ::hot::http/HttpResponse({status: 200, headers: {"x-total-count": "1"}, body: {applicants: [{id: "a1"}]}})
+    ::onfido::api/page-from-response(res, "https://api.eu.onfido.com/v3.6", "applicants").items
+    // [{id: "a1"}]
+    ```
+    """
+}
+fn (response: HttpResponse, base-url: Str, items-key: Str?): Map {
+  cond {
+    not(is-ok-response(response)) => { err(HttpError(response)) }
+    => {
+      hs or(response.headers, {})
+      next parse-next-link(hs, base-url)
+      cond {
+        is-err(next) => { next }
+        => {
+          body response-body(response.body)
+          {
+            items: extract-items(body, items-key),
+            next-link: next,
+            total-count: parse-int(header(hs, "x-total-count")),
+            body: body
+          }
+        }
+      }
+    }
+  }
+}
+
+list-page
+meta {
+    doc: """
+    GET one page of a paginated Onfido list endpoint (`path` relative to
+    `/v3.6`), returning `{items, next-link, total-count, body}` with `rel="next"`
+    validated against the configured origin.
+
+    **Example**
+
+    ```hot
+    page ::onfido::api/list-page("/applicants", {page: 1, per_page: 20}, "applicants", {})
+    page.items
+    page.next-link
+    ```
+    """
+}
+fn
+(path: Str, params: Map, items-key: Str?): Map {
+  list-page(path, params, items-key, {})
+},
+(path: Str, params: Map, items-key: Str?, options: Map): Map {
+  creds resolve(options)
+  cond {
+    is-err(creds) => { creds }
+    => {
+      url `${creds.base-url}${path}${query-string(params)}`
+      res ::hot::http/request(build-request("GET", url, null, creds.api-token))
+      if(is-err(res), res, page-from-response(res, creds.base-url, items-key))
+    }
+  }
+}
+
+collect-pages-loop
+meta {no-doc: true}
+fn (fetch: Fn, url: Str, limit: Int, page-num: Int, acc: Vec): Vec {
+  page fetch(url)
+  cond {
+    is-err(page) => { page }
+    => {
+      p untype(page)
+      items or(get(p, "items"), [])
+      next get(p, "next-link")
+      combined concat(acc, items)
+      cond {
+        gte(length(combined), limit) => { slice(combined, 0, limit) }
+        is-empty(items) => { combined }
+        is-null(next) => { combined }
+        eq(next, url) => { combined }
+        gte(page-num, MAX_PAGES) => { combined }
+        => { collect-pages-loop(fetch, next, limit, add(page-num, 1), combined) }
+      }
+    }
+  }
+}
+
+collect-pages
+meta {
+    doc: """
+    Follow RFC 5988 `rel="next"` links, concatenating each page's `items`,
+    until `limit` items have been collected, `next-link` is `null`, a page
+    returns no items, a link repeats the current URL, or `MAX_PAGES` is
+    reached. `fetch` takes a URL `Str` and returns `{items, next-link}` (or an
+    `Err`, which stops immediately and is returned). Exposed for testing.
+
+    **Example**
+
+    ```hot
+    ::onfido::api/collect-pages((u) {
+      if(contains(u, "page=2"),
+        {items: [{id: "3"}], next-link: null},
+        {items: [{id: "1"}, {id: "2"}], next-link: "https://api.eu.onfido.com/v3.6/applicants?page=2"})
+    }, "https://api.eu.onfido.com/v3.6/applicants?page=1", 10)
+    // [{id: "1"}, {id: "2"}, {id: "3"}]
+    ```
+    """
+}
+fn (fetch: Fn, initial-url: Str, limit: Int): Vec {
+  cond {
+    lte(limit, 0) => { [] }
+    => { collect-pages-loop(fetch, initial-url, limit, 1, []) }
+  }
+}
+
+collect
+meta {
+    doc: """
+    Collect up to `limit` items from a paginated Onfido list endpoint by
+    following RFC 5988 `Link: rel="next"` headers. Validates credentials first
+    and rejects any pagination link pointing outside the configured origin.
+
+    **Example**
+
+    ```hot
+    items ::onfido::api/collect("/applicants", {per_page: 50}, "applicants", 200, {})
+    length(items)
+    ```
+    """
+}
+fn
+(path: Str, params: Map, items-key: Str?, limit: Int): Vec {
+  collect(path, params, items-key, limit, {})
+},
+(path: Str, params: Map, items-key: Str?, limit: Int, options: Map): Vec {
+  creds resolve(options)
+  cond {
+    is-err(creds) => { creds }
+    lte(limit, 0) => { [] }
+    => {
+      initial-url `${creds.base-url}${path}${query-string(params)}`
+      fetch-one (url) {
+        res ::hot::http/request(build-request("GET", url, null, creds.api-token))
+        if(is-err(res), res, page-from-response(res, creds.base-url, items-key))
+      }
+
+      collect-pages(fetch-one, initial-url, limit)
+    }
+  }
+}

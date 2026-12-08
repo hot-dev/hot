@@ -1,0 +1,546 @@
+::notabene::webhooks ns
+meta {
+    ctx: {
+        "notabene.webhook.secret": {required: false}
+    },
+    doc: """
+    Notabene Multi-Message Webhook verification and event normalization.
+
+    Notabene delivers webhooks through Svix (Standard Webhooks). Each
+    delivery carries three headers (accepting either `svix-*` or `webhook-*`
+    prefixes, case-insensitively):
+    - `svix-id` (or `webhook-id`): unique message ID for idempotency
+    - `svix-timestamp` (or `webhook-timestamp`): Unix epoch seconds when sent
+    - `svix-signature` (or `webhook-signature`): space-separated
+      `v1,<base64>` HMAC-SHA256 signatures over `{id}.{timestamp}.{raw-body}`
+
+    The signing secret from the Notabene Portal (Settings -> Multi-Message
+    Webhook -> Endpoint -> Advanced) starts with `whsec_` followed by base64
+    key bytes. `verify-request` verifies against
+    `::hot::http/raw-body(request)` in constant time, fails closed on an
+    empty or malformed secret, and enforces a 300-second replay window by
+    default. Deduplicate deliveries using `dedupe-key`.
+    """
+}
+
+::b64 ::hot::base64
+::ctx ::hot::ctx
+::hash ::hot::hash
+::hmac ::hot::hmac
+::re ::hot::regex
+::time ::hot::time
+
+// ---------------------------------------------------------------------------
+// Public constants
+// ---------------------------------------------------------------------------
+
+DEFAULT_TOLERANCE_SECONDS
+meta {
+    doc: """
+    Default replay-protection window for `svix-timestamp` (`300` seconds in
+    either direction).
+
+    **Example**
+
+    ```hot
+    ::notabene::webhooks/DEFAULT_TOLERANCE_SECONDS  // 300
+    ```
+    """
+}
+300
+
+NOTIFICATION_EVENTS
+meta {
+    doc: """
+    Notabene Multi-Message Webhook notification event types covering transfer
+    creation, status updates, and blockchain proceed/halt triggers.
+
+    **Example**
+
+    ```hot
+    in("notification.transactionUpdated", ::notabene::webhooks/NOTIFICATION_EVENTS)  // true
+    ```
+    """
+}
+[
+  "notification.transactionUpdated",
+  "notification.transactionCreated",
+  "notification.transferCreated",
+  "notification.transferStatusChanged",
+  "notification.processBlockchainTransaction",
+  "notification.haltBlockchainTransaction",
+  "notification.transferAgentAdded",
+  "notification.transferAgentReplaced",
+  "notification.transferAgentStatusChanged"
+]
+
+TAP_EVENTS
+meta {
+    doc: """
+    Notabene Multi-Message Webhook TAP (Transaction Authorization Protocol)
+    compliance event types.
+
+    **Example**
+
+    ```hot
+    in("tap.requireAuthorizationRequested", ::notabene::webhooks/TAP_EVENTS)  // true
+    ```
+    """
+}
+[
+  "tap.requireAuthorizationRequested",
+  "tap.requireAuthorizationSatisfied",
+  "tap.requirePresentationRequested",
+  "tap.requirePresentationSatisfied",
+  "tap.requireRelationshipConfirmationRequested",
+  "tap.requireRelationshipConfirmationSatisfied"
+]
+
+WEBHOOK_EVENTS
+meta {
+    doc: """
+    All documented Notabene Multi-Message Webhook event types
+    (`NOTIFICATION_EVENTS` plus `TAP_EVENTS`).
+
+    **Example**
+
+    ```hot
+    in("notification.transactionUpdated", ::notabene::webhooks/WEBHOOK_EVENTS)  // true
+    ```
+    """
+}
+[...NOTIFICATION_EVENTS, ...TAP_EVENTS]
+
+// ---------------------------------------------------------------------------
+// Internal constants & helpers
+// ---------------------------------------------------------------------------
+
+SECRET_PREFIX
+meta {no-doc: true}
+"whsec_"
+
+BASE64_ALPHABET
+meta {no-doc: true}
+"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+
+pad-base64
+meta {no-doc: true}
+fn (text: Str): Str {
+  bare ::re/replace-all(text, "=+$", "")
+  remainder mod(length(bare), 4)
+  unused-bits cond {
+    eq(remainder, 2) => { 16 }
+    eq(remainder, 3) => { 4 }
+    => { 1 }
+  }
+
+  last-index sub(length(bare), 1)
+  last-char if(lt(last-index, 0), "", slice(bare, last-index, length(bare)))
+  position if(is-empty(last-char), null, ::hot::bytes/index-of(Bytes(BASE64_ALPHABET), Bytes(last-char)))
+  canonical cond {
+    or(eq(unused-bits, 1), is-null(position)) => { bare }
+    => {
+      cleared sub(position, mod(position, unused-bits))
+      `${slice(bare, 0, last-index)}${slice(BASE64_ALPHABET, cleared, add(cleared, 1))}`
+    }
+  }
+
+  cond {
+    eq(remainder, 2) => { `${canonical}==` }
+    eq(remainder, 3) => { `${canonical}=` }
+    => { canonical }
+  }
+}
+
+header-ci
+meta {no-doc: true}
+fn (headers: Map, name: Str): Str {
+  wanted lowercase(name)
+  found find-first(keys(or(headers, {})), (k) { eq(lowercase(Str(k)), wanted) })
+  value if(is-null(found), null, get(headers, found))
+  if(is-str(value), trim(value), "")
+}
+
+webhook-header
+meta {no-doc: true}
+fn (headers: Map, svix-name: Str, std-name: Str): Str {
+  primary header-ci(headers, svix-name)
+  if(not(is-empty(primary)), primary, header-ci(headers, std-name))
+}
+
+parse-signatures
+meta {no-doc: true}
+fn (value: Str): Vec<Str> {
+  filter(split(trim(value), " "), (s) { not(is-empty(s)) })
+}
+
+timestamp-within
+meta {no-doc: true}
+fn (timestamp: Int, now: Int, tolerance-seconds: Int): Bool {
+  and(lte(sub(now, timestamp), tolerance-seconds), lte(sub(timestamp, now), tolerance-seconds))
+}
+
+// ---------------------------------------------------------------------------
+// Signing & signature verification (Svix / Standard Webhooks)
+// ---------------------------------------------------------------------------
+
+decode-secret
+meta {
+    doc: """
+    Decode a Notabene / Svix webhook signing secret (`whsec_<base64>`) into
+    raw HMAC key `Bytes`. Strips an optional `whsec_` prefix and tolerates
+    missing base64 padding. Marks both input and decoded key with
+    `::hot::ctx/mark-secret`. Returns an `Err` if empty or not valid base64.
+
+    **Example**
+
+    ```hot
+    key ::notabene::webhooks/decode-secret("whsec_MfKQ9r8GKYqrTwjUPD8ILPZIo2LaLaSw")
+    length(key)  // 24
+    ```
+    """
+}
+fn (secret: Str): Bytes {
+  raw trim(::ctx/mark-secret(secret))
+  body if(starts-with(raw, SECRET_PREFIX), slice(raw, length(SECRET_PREFIX), length(raw)), raw)
+  cond {
+    is-empty(body) => { err("notabene: webhook signing secret is empty") }
+    not(::re/is-match(body, "^[A-Za-z0-9+/]+={0,2}$")) => { err("notabene: webhook signing secret is not valid base64") }
+    => {
+      padded pad-base64(body)
+      if(
+        ::b64/is-valid(padded),
+        ::ctx/mark-secret(::b64/decode(padded)),
+        err("notabene: webhook signing secret is not valid base64")
+      )
+    }
+  }
+}
+
+signed-content
+meta {
+    doc: """
+    Construct the exact Svix signed message `{msg-id}.{timestamp}.{body}`.
+    Keeps `Bytes` bodies intact as bytes so non-UTF-8 payloads still verify.
+    Exposed for testing.
+
+    **Example**
+
+    ```hot
+    ::notabene::webhooks/signed-content("msg_1", "1700000000", "{}")  // "msg_1.1700000000.{}"
+    ```
+    """
+}
+fn (msg-id: Str, timestamp: Str, body: Str | Bytes): Str | Bytes {
+  if(is-bytes(body), concat(Bytes(`${msg-id}.${timestamp}.`), body), `${msg-id}.${timestamp}.${body}`)
+}
+
+sign
+meta {
+    doc: """
+    Compute the Svix / Standard Webhooks `v1,<base64>` HMAC-SHA256 signature
+    for a delivery using a decoded key (`Bytes`, from `decode-secret`) or a
+    `whsec_...` secret string. Useful for generating test vectors.
+
+    **Example**
+
+    ```hot
+    ::notabene::webhooks/sign("whsec_MfKQ9r8GKYqrTwjUPD8ILPZIo2LaLaSw", "msg_p5jXN8AQM9LWM0D4loKWxJek", "1614265330", "{\"test\": 2432232314}")
+    // "v1,g0hM9SsE+OTPJTGt/tmIKtSyZlE3uFJELVlNIOLJ1OE="
+    ```
+    """
+}
+fn (secret: Str | Bytes, msg-id: Str, timestamp: Str, body: Str | Bytes): Str {
+  key if(is-bytes(secret), ::ctx/mark-secret(secret), decode-secret(secret))
+  cond {
+    is-err(key) => { key }
+    => { `v1,${::b64/encode(::hmac/hmac-sha256-bytes(key, signed-content(msg-id, timestamp, body)))}` }
+  }
+}
+
+verify-at
+meta {
+    doc: """
+    Verify a Notabene webhook delivery against `secret` (`whsec_...` or
+    decoded `Bytes`) at an explicit Unix-second clock `now`. Reads `svix-id`,
+    `svix-timestamp`, and `svix-signature` (or `webhook-*` equivalents),
+    checks every candidate signature in constant time, fails closed on an
+    empty/invalid secret or missing header, and enforces `tolerance-seconds`
+    (values `<= 0` reject everything). Exposed for deterministic testing;
+    handlers should call `verify-request` or `construct-event`.
+
+    **Example**
+
+    ```hot
+    headers {
+      "svix-id": "msg_p5jXN8AQM9LWM0D4loKWxJek",
+      "svix-timestamp": "1614265330",
+      "svix-signature": "v1,g0hM9SsE+OTPJTGt/tmIKtSyZlE3uFJELVlNIOLJ1OE="
+    }
+    ::notabene::webhooks/verify-at(headers, "{\"test\": 2432232314}", "whsec_MfKQ9r8GKYqrTwjUPD8ILPZIo2LaLaSw", 300, 1614265330)
+    // true
+    ```
+    """
+}
+fn (headers: Map, raw-body: Str | Bytes, secret: Str | Bytes, tolerance-seconds: Int, now: Int): Bool {
+  key if(is-bytes(secret), ::ctx/mark-secret(secret), decode-secret(secret))
+  msg-id webhook-header(headers, "svix-id", "webhook-id")
+  timestamp webhook-header(headers, "svix-timestamp", "webhook-timestamp")
+  signature webhook-header(headers, "svix-signature", "webhook-signature")
+  cond {
+    is-err(key) => { false }
+    eq(length(key), 0) => { false }
+    is-empty(msg-id) => { false }
+    is-empty(signature) => { false }
+    lte(tolerance-seconds, 0) => { false }
+    not(::re/is-match(timestamp, "^[0-9]{1,15}$")) => { false }
+    => {
+      expected `v1,${::b64/encode(::hmac/hmac-sha256-bytes(key, signed-content(msg-id, timestamp, raw-body)))}`
+      matches map(parse-signatures(signature), (candidate) { secure-compare(expected, candidate) })
+      and(in(true, matches), timestamp-within(Int(timestamp), now, tolerance-seconds))
+    }
+  }
+}
+
+verify-signature
+meta {
+    doc: """
+    Verify Notabene webhook headers and raw body against `secret` at the
+    current time, with a 300-second replay window by default. Always pass the
+    raw body from `::hot::http/raw-body(request)`.
+
+    **Example**
+
+    ```hot
+    ::notabene::webhooks/verify-signature(request.headers, ::hot::http/raw-body(request), ::hot::ctx/get("notabene.webhook.secret"))
+    ```
+    """
+}
+fn
+(headers: Map, raw-body: Str | Bytes, secret: Str | Bytes): Bool {
+  verify-at(headers, raw-body, secret, DEFAULT_TOLERANCE_SECONDS, ::time/epoch-seconds())
+},
+(headers: Map, raw-body: Str | Bytes, secret: Str | Bytes, tolerance-seconds: Int): Bool {
+  verify-at(headers, raw-body, secret, tolerance-seconds, ::time/epoch-seconds())
+}
+
+verify-request
+meta {
+    ctx: {"notabene.webhook.secret": {required: false}},
+    doc: """
+    Verify an inbound Notabene webhook request over
+    `::hot::http/raw-body(request)`. Reads `notabene.webhook.secret` from
+    context when `secret` is omitted and fails closed if unset or empty.
+
+    **Example**
+
+    ```hot
+    on-notabene-webhook
+    meta {webhook: {service: "notabene", path: "/notabene/webhook"}, secret-headers: ["svix-signature", "webhook-signature"]}
+    fn (request) {
+      if(not(::notabene::webhooks/verify-request(request)),
+        ::hot::http/HttpResponse({status: 401, body: "invalid signature"}),
+        ::hot::http/HttpResponse({status: 200, body: {received: true}}))
+    }
+    ```
+    """
+}
+fn
+(request: Map): Bool {
+  secret or(::ctx/get("notabene.webhook.secret"), "")
+  if(is-empty(trim(Str(secret))),
+    fail("notabene.webhook.secret is not set. Add the Notabene webhook signing secret (whsec_...) in Context Variables to verify webhook requests.")
+  )
+  verify-request(request, secret, DEFAULT_TOLERANCE_SECONDS)
+},
+(request: Map, secret: Str | Bytes): Bool {
+  verify-request(request, secret, DEFAULT_TOLERANCE_SECONDS)
+},
+(request: Map, secret: Str | Bytes, tolerance-seconds: Int): Bool {
+  verify-signature(or(get(request, "headers"), {}), ::hot::http/raw-body(request), secret, tolerance-seconds)
+}
+
+// ---------------------------------------------------------------------------
+// Event normalization & deduplication
+// ---------------------------------------------------------------------------
+
+parse-event
+meta {
+    doc: """
+    Normalize a Notabene Multi-Message Webhook payload (and optional request
+    headers) into `{id, timestamp, message, type, version, transaction-id,
+    status, transaction, payload, raw}`.
+
+    Uses `svix-id` / `webhook-id` as `id` (falling back to body `id` /
+    `eventId`), `svix-timestamp` / `webhook-timestamp` as `timestamp`, and
+    extracts `message` (e.g. `"notification.transactionUpdated"`) and
+    `payload.transaction`. Pure.
+
+    **Example**
+
+    ```hot
+    event ::notabene::webhooks/parse-event(
+      {"svix-id": "msg_123", "svix-timestamp": "1700000000"},
+      {
+        message: "notification.transactionUpdated",
+        version: "1.0.0",
+        payload: {transaction: {id: "tx-1", status: "ACCEPTED"}}
+      }
+    )
+    event.message         // "notification.transactionUpdated"
+    event.transaction-id  // "tx-1"
+    event.status          // "ACCEPTED"
+    ```
+    """
+}
+fn
+(body: Any): Map {
+  parse-event({}, body)
+},
+(headers: Map, body: Any): Map {
+  b if(is-map(body), body, {})
+  header-id webhook-header(headers, "svix-id", "webhook-id")
+  header-ts webhook-header(headers, "svix-timestamp", "webhook-timestamp")
+  payload if(in("payload", keys(b)), get(b, "payload"), b)
+  p-map if(is-map(payload), payload, {})
+  tx if(is-map(get(p-map, "transaction")), get(p-map, "transaction"), null)
+  id cond {
+    not(is-empty(header-id)) => { header-id }
+    => { or(get(b, "id"), get(b, "eventId")) }
+  }
+
+  timestamp cond {
+    not(is-empty(header-ts)) => { header-ts }
+    => { or(get(b, "timestamp"), if(is-map(tx), get(tx, "updatedAt"), null)) }
+  }
+
+  msg or(get(b, "message"), get(b, "type"), get(b, "eventType"))
+  tx-id or(if(is-map(tx), get(tx, "id"), null), get(p-map, "transactionId"), get(p-map, "id"))
+  tx-status or(if(is-map(tx), get(tx, "status"), null), get(p-map, "status"))
+  {
+    id: id,
+    timestamp: timestamp,
+    message: msg,
+    type: msg,
+    version: get(b, "version"),
+    transaction-id: tx-id,
+    status: tx-status,
+    transaction: tx,
+    payload: payload,
+    raw: body
+  }
+}
+
+is-notification-event
+meta {
+    doc: """
+    True when the event is a Notabene notification event (in
+    `NOTIFICATION_EVENTS` or prefixed with `"notification."`). Pure.
+
+    **Example**
+
+    ```hot
+    ::notabene::webhooks/is-notification-event({message: "notification.transactionUpdated"})  // true
+    ::notabene::webhooks/is-notification-event({message: "tap.requireAuthorizationRequested"})  // false
+    ```
+    """
+}
+fn (event: Any): Bool {
+  msg if(is-map(event), or(get(event, "message"), get(event, "type")), null)
+  and(is-str(msg), or(in(msg, NOTIFICATION_EVENTS), starts-with(msg, "notification.")))
+}
+
+is-tap-event
+meta {
+    doc: """
+    True when the event is a Notabene TAP compliance event (in `TAP_EVENTS`
+    or prefixed with `"tap."`). Pure.
+
+    **Example**
+
+    ```hot
+    ::notabene::webhooks/is-tap-event({message: "tap.requirePresentationRequested"})  // true
+    ::notabene::webhooks/is-tap-event({message: "notification.transactionUpdated"})   // false
+    ```
+    """
+}
+fn (event: Any): Bool {
+  msg if(is-map(event), or(get(event, "message"), get(event, "type")), null)
+  and(is-str(msg), or(in(msg, TAP_EVENTS), starts-with(msg, "tap.")))
+}
+
+dedupe-key
+meta {
+    doc: """
+    Deterministic deduplication key for a normalized Notabene webhook event
+    (see `parse-event`). Uses `notabene:{id}` when `event.id` (`svix-id`) is
+    present, falling back to `notabene:sha256:{digest}` over the serialized
+    event. Pure.
+
+    **Example**
+
+    ```hot
+    ::notabene::webhooks/dedupe-key({id: "msg_123"})  // "notabene:msg_123"
+    ```
+    """
+}
+fn (event: Any): Str {
+  id if(is-map(event), get(event, "id"), null)
+  cond {
+    and(is-str(id), not(is-blank(id))) => { `notabene:${trim(id)}` }
+    => { `notabene:sha256:${::hash/sha256(to-json(event))}` }
+  }
+}
+
+construct-event
+meta {
+    ctx: {"notabene.webhook.secret": {required: false}},
+    doc: """
+    Verify an inbound Notabene webhook request (see `verify-request`) and
+    return the normalized event (see `parse-event`), or an `Err` when
+    verification fails or the body is not valid JSON.
+
+    **Example**
+
+    ```hot
+    on-notabene-webhook
+    meta {webhook: {service: "notabene", path: "/notabene/webhook"}, secret-headers: ["svix-signature", "webhook-signature"]}
+    fn (request) {
+      event ::notabene::webhooks/construct-event(request)
+      cond {
+        is-err(event) => { ::hot::http/HttpResponse({status: 401, body: "invalid signature"}) }
+        => {
+          key ::notabene::webhooks/dedupe-key(event)
+          ::hot::http/HttpResponse({status: 200, body: {received: true, key: key}})
+        }
+      }
+    }
+    ```
+    """
+}
+fn
+(request: Map): Map {
+  secret or(::ctx/get("notabene.webhook.secret"), "")
+  if(is-empty(trim(Str(secret))),
+    fail("notabene.webhook.secret is not set. Add the Notabene webhook signing secret (whsec_...) in Context Variables to verify webhook requests.")
+  )
+  construct-event(request, secret, DEFAULT_TOLERANCE_SECONDS)
+},
+(request: Map, secret: Str | Bytes): Map {
+  construct-event(request, secret, DEFAULT_TOLERANCE_SECONDS)
+},
+(request: Map, secret: Str | Bytes, tolerance-seconds: Int): Map {
+  headers or(get(request, "headers"), {})
+  cond {
+    not(verify-request(request, secret, tolerance-seconds)) => {
+      err("notabene: webhook signature verification failed")
+    }
+
+    is-map(get(request, "body")) => { parse-event(headers, request.body) }
+    => {
+      raw ::hot::http/raw-body(request)
+      parsed from-json(if(is-bytes(raw), Str(raw), raw))
+      if(is-err(parsed), err("notabene: webhook body is not valid JSON"), parse-event(headers, parsed))
+    }
+  }
+}

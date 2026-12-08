@@ -1,0 +1,259 @@
+::onfido::workflows ns
+meta {
+    doc: """
+    Onfido Studio Workflow Runs and Tasks (API v3.6): initiate and list
+    workflow runs, inspect run status and outputs, retrieve individual workflow
+    tasks, and download the cryptographically signed Workflow Run Evidence
+    Summary PDF (`GET /workflow_runs/{id}/signed_evidence_file`) or full
+    evidence folder archive (`GET /workflow_runs/{id}/evidence_folder`) as
+    `Bytes`.
+
+    Every API-calling function accepts an optional trailing `opts` Map for
+    per-call credentials (`api-token`, `region`, `base-url`); see
+    `::onfido::api/resolve`.
+    """
+}
+
+::api ::onfido::api
+
+seg ::onfido::api/seg
+
+TERMINAL_STATUSES
+meta {no-doc: true}
+["approved", "declined", "review", "abandoned", "error"]
+
+is-non-blank
+meta {no-doc: true}
+fn (value: Any): Bool {
+  and(is-str(value), not(is-empty(trim(or(value, "")))))
+}
+
+validate-workflow-run
+meta {
+    doc: """
+    Compact a `POST /workflow_runs` payload and verify that `workflow_id` and
+    `applicant_id` are non-blank strings. Exposed for testing.
+
+    **Example**
+
+    ```hot
+    ::onfido::workflows/validate-workflow-run({workflow_id: "wf-1", applicant_id: "app-1", tags: null})
+    // {workflow_id: "wf-1", applicant_id: "app-1"}
+    ```
+    """
+}
+fn (params: Map): Map {
+  body ::api/compact(untype(params))
+  cond {
+    not(is-non-blank(get(body, "workflow_id"))) => {
+      err("onfido: workflow_id is required and must be a non-blank string")
+    }
+
+    not(is-non-blank(get(body, "applicant_id"))) => {
+      err("onfido: applicant_id is required and must be a non-blank string")
+    }
+    => { body }
+  }
+}
+
+create-workflow-run
+meta {
+    doc: """
+    `POST /workflow_runs` — Start a Studio workflow run for an applicant.
+    Requires `workflow_id` and `applicant_id`; optional fields include
+    `custom_data`, `link`, `tags`, and `customer_user_id`. The response
+    includes a workflow-linked `sdk_token` and optional hosted `link.url`.
+
+    **Example**
+
+    ```hot
+    run ::onfido::workflows/create-workflow-run({
+      workflow_id: "e8c921eb-0495-44fe-b655-bcdcaffdafe5",
+      applicant_id: "1030303-123123-123123"
+    })
+    run.id
+    ```
+    """
+}
+fn
+(params: Map): Map {
+  create-workflow-run(params, {})
+},
+(params: Map, opts: Map): Map {
+  body validate-workflow-run(params)
+  if(is-err(body), body, ::api/send("POST", "/workflow_runs", {}, body, opts))
+}
+
+get-workflow-run
+meta {
+    doc: """
+    `GET /workflow_runs/{workflow_run_id}` — Retrieve a workflow run's current
+    status, `output`, `reasons`, `error`, and `dashboard_url`.
+
+    **Example**
+
+    ```hot
+    run ::onfido::workflows/get-workflow-run("wfr-123")
+    run.status
+    ```
+    """
+}
+fn
+(workflow-run-id: Str): Map {
+  get-workflow-run(workflow-run-id, {})
+},
+(workflow-run-id: Str, opts: Map): Map {
+  cond {
+    not(is-non-blank(workflow-run-id)) => { err("onfido: workflow-run-id must be a non-blank string") }
+    => { ::api/send("GET", `/workflow_runs/${seg(workflow-run-id)}`, {}, null, opts) }
+  }
+}
+
+list-workflow-runs
+meta {
+    doc: """
+    `GET /workflow_runs` — List workflow runs. Supported `params`: `page`,
+    `status` (string or `Vec` of statuses such as `["approved", "declined"]`,
+    comma-joined automatically), `tags`, `sort` (`"asc"` or `"desc"`),
+    `created_at_gt`, `created_at_lt`, and `applicant_id`. Onfido v3.6 returns
+    a JSON array (`Vec`) of workflow run objects.
+
+    **Example**
+
+    ```hot
+    runs ::onfido::workflows/list-workflow-runs({page: 1, status: ["approved", "review"], sort: "desc"})
+    length(runs)
+    ```
+    """
+}
+fn
+(): Any {
+  list-workflow-runs({}, {})
+},
+(params: Map): Any {
+  list-workflow-runs(params, {})
+},
+(params: Map, opts: Map): Any {
+  ::api/send("GET", "/workflow_runs", params, null, opts)
+}
+
+download-evidence
+meta {
+    doc: """
+    `GET /workflow_runs/{workflow_run_id}/signed_evidence_file` — Download the
+    cryptographically signed Workflow Run Evidence Summary PDF as `Bytes`.
+
+    **Example**
+
+    ```hot
+    pdf ::onfido::workflows/download-evidence("wfr-123")
+    length(pdf)
+    ```
+    """
+}
+fn
+(workflow-run-id: Str): Bytes {
+  download-evidence(workflow-run-id, {})
+},
+(workflow-run-id: Str, opts: Map): Bytes {
+  cond {
+    not(is-non-blank(workflow-run-id)) => { err("onfido: workflow-run-id must be a non-blank string") }
+    => { ::api/get-bytes(`/workflow_runs/${seg(workflow-run-id)}/signed_evidence_file`, "application/pdf, */*", opts) }
+  }
+}
+
+download-evidence-folder
+meta {
+    doc: """
+    `GET /workflow_runs/{workflow_run_id}/evidence_folder` — Download the
+    workflow run's full evidence folder ZIP archive (signed summary plus
+    captured media) as `Bytes`.
+
+    **Example**
+
+    ```hot
+    archive ::onfido::workflows/download-evidence-folder("wfr-123")
+    length(archive)
+    ```
+    """
+}
+fn
+(workflow-run-id: Str): Bytes {
+  download-evidence-folder(workflow-run-id, {})
+},
+(workflow-run-id: Str, opts: Map): Bytes {
+  cond {
+    not(is-non-blank(workflow-run-id)) => { err("onfido: workflow-run-id must be a non-blank string") }
+    => { ::api/get-bytes(`/workflow_runs/${seg(workflow-run-id)}/evidence_folder`, "application/zip, application/octet-stream, */*", opts) }
+  }
+}
+
+list-tasks
+meta {
+    doc: """
+    `GET /workflow_runs/{workflow_run_id}/tasks` — List all started or
+    completed tasks in a workflow run (returns a `Vec` of task objects ordered
+    ascending by `created_at`).
+
+    **Example**
+
+    ```hot
+    tasks ::onfido::workflows/list-tasks("wfr-123")
+    map(tasks, (t) { t.id })
+    ```
+    """
+}
+fn
+(workflow-run-id: Str): Any {
+  list-tasks(workflow-run-id, {})
+},
+(workflow-run-id: Str, opts: Map): Any {
+  cond {
+    not(is-non-blank(workflow-run-id)) => { err("onfido: workflow-run-id must be a non-blank string") }
+    => { ::api/send("GET", `/workflow_runs/${seg(workflow-run-id)}/tasks`, {}, null, opts) }
+  }
+}
+
+get-task
+meta {
+    doc: """
+    `GET /workflow_runs/{workflow_run_id}/tasks/{task_id}` — Retrieve a single
+    task's definition, status, input, and output within a workflow run.
+
+    **Example**
+
+    ```hot
+    task ::onfido::workflows/get-task("wfr-123", "profile_1eb92")
+    task.output
+    ```
+    """
+}
+fn
+(workflow-run-id: Str, task-id: Str): Map {
+  get-task(workflow-run-id, task-id, {})
+},
+(workflow-run-id: Str, task-id: Str, opts: Map): Map {
+  cond {
+    not(is-non-blank(workflow-run-id)) => { err("onfido: workflow-run-id must be a non-blank string") }
+    not(is-non-blank(task-id)) => { err("onfido: task-id must be a non-blank string") }
+    => { ::api/send("GET", `/workflow_runs/${seg(workflow-run-id)}/tasks/${seg(task-id)}`, {}, null, opts) }
+  }
+}
+
+is-done
+meta {
+    doc: """
+    True when a workflow run has reached a terminal status (`"approved"`,
+    `"declined"`, `"review"`, `"abandoned"`, or `"error"`).
+
+    **Example**
+
+    ```hot
+    ::onfido::workflows/is-done({status: "approved"})  // true
+    ::onfido::workflows/is-done({status: "processing"})  // false
+    ```
+    """
+}
+fn (workflow-run: Map): Bool {
+  in(get(workflow-run, "status"), TERMINAL_STATUSES)
+}

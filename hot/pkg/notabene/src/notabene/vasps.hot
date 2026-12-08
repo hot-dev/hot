@@ -1,0 +1,278 @@
+::notabene::vasps ns
+meta {
+    doc: """
+    Notabene VASP Directory bindings (`/tf/simple/vasps`): search and paginate
+    Virtual Asset Service Providers by name, badge, or fields, fetch a single
+    VASP profile by Decentralized Identifier (`did`), and normalize VASP
+    records with `parse-vasp`.
+
+    Every API-calling function accepts an optional trailing `opts` Map for
+    per-call credentials and environment overrides (see `::notabene::api/resolve`).
+    """
+}
+
+::api ::notabene::api
+
+seg ::notabene::api/seg
+require-id ::notabene::api/require-id
+
+// ---------------------------------------------------------------------------
+// Search and fetch VASPs
+// ---------------------------------------------------------------------------
+
+search-vasps-request
+meta {
+    doc: """
+    Build the request spec for `GET /tf/simple/vasps`. Drops null query
+    parameters and validates pagination integers.
+
+    `params` (all optional):
+    - `q`: search string matching VASP name or identifier
+    - `badges`: badge filter (`Str` or `Vec<Str>`, comma-joined)
+    - `fields`: comma-separated field list (`Str` or `Vec<Str>`, e.g. `"all"` or `["did", "name", "country"]`)
+    - `records`: maximum number of records (positive `Int`)
+    - `page`: 0-indexed page number (non-negative `Int`)
+    - `per_page`: items per page (positive `Int`)
+    - `all`: `Bool` to request all matching records
+    - `order`: sort order (e.g. `"name:ASC"`)
+
+    Exposed for testing.
+
+    **Example**
+
+    ```hot
+    spec ::notabene::vasps/search-vasps-request({q: "Hello", fields: ["did", "name"], per_page: 25})
+    spec.path     // "/tf/simple/vasps"
+    spec.query.q  // "Hello"
+    ```
+    """
+}
+fn (params: Map): Map {
+  cleaned ::api/compact(untype(params))
+  page get(cleaned, "page")
+  per-page get(cleaned, "per_page")
+  records get(cleaned, "records")
+  cond {
+    and(is-some(page), or(not(is-int(page)), lt(page, 0))) => {
+      err("notabene: search-vasps page must be a non-negative integer")
+    }
+
+    and(is-some(per-page), or(not(is-int(per-page)), lte(per-page, 0))) => {
+      err("notabene: search-vasps per_page must be a positive integer")
+    }
+
+    and(is-some(records), or(not(is-int(records)), lte(records, 0))) => {
+      err("notabene: search-vasps records must be a positive integer")
+    }
+    => { {method: "GET", path: "/tf/simple/vasps", query: cleaned, body: null} }
+  }
+}
+
+search-vasps
+meta {
+    doc: """
+    `GET /tf/simple/vasps` — Search and list VASPs in the Notabene VASP
+    Directory. Returns `{vasps: [...], pagination: {page, per_page, total,
+    order}}`; extract items with `::notabene::api/page-items`.
+
+    `params` (all optional): `q`, `badges`, `fields`, `records`, `page`,
+    `per_page`, `all`, `order`.
+
+    **Example**
+
+    ```hot
+    res ::notabene::vasps/search-vasps({q: "HelloCrypto", fields: ["did", "name", "country"], per_page: 20})
+    ::notabene::api/page-items(res, "vasps")
+    ```
+    """
+}
+fn
+(): Map {
+  search-vasps({}, {})
+},
+(params: Map): Map {
+  search-vasps(params, {})
+},
+(params: Map, opts: Map): Map {
+  spec search-vasps-request(params)
+  cond {
+    is-err(spec) => { spec }
+    => {
+      creds ::api/resolve(opts)
+      if(is-err(creds), creds, ::api/dispatch-spec(spec, creds))
+    }
+  }
+}
+
+list-all-vasps
+meta {
+    doc: """
+    Collect VASPs across pages of `GET /tf/simple/vasps` up to `limit` (pass
+    `null` for all pages up to `MAX_PAGES`). `params` takes the same filters
+    as `search-vasps` plus optional starting `page` (default `0`) and
+    `per_page` (default `50`, capped at `100`).
+
+    **Example**
+
+    ```hot
+    vasps ::notabene::vasps/list-all-vasps({q: "Crypto"}, 100)
+    map(vasps, (v) { v.did })
+    ```
+    """
+}
+fn
+(): Vec {
+  list-all-vasps({}, null, {})
+},
+(params: Map): Vec {
+  list-all-vasps(params, null, {})
+},
+(params: Map, limit: Int?): Vec {
+  list-all-vasps(params, limit, {})
+},
+(params: Map, limit: Int?, opts: Map): Vec {
+  cond {
+    and(is-some(limit), lte(limit, 0)) => { [] }
+    => {
+      clean ::api/compact(untype(params))
+      start-page or(get(clean, "page"), 0)
+      explicit-size get(clean, "per_page")
+      page-size cond {
+        and(is-int(explicit-size), gt(explicit-size, 0)) => { min(explicit-size, ::api/MAX_PAGE_SIZE) }
+        is-some(limit) => { max(1, min(limit, ::api/DEFAULT_PAGE_SIZE)) }
+        => { ::api/DEFAULT_PAGE_SIZE }
+      }
+
+      base-params filter-keys(clean, (k) { not(in(k, ["page", "per_page"])) })
+      pre search-vasps-request({...base-params, page: start-page, per_page: page-size})
+      cond {
+        is-err(pre) => { pre }
+        => {
+          creds ::api/resolve(opts)
+          cond {
+            is-err(creds) => { creds }
+            => {
+              ::api/collect-pages(
+                (p, sz) {
+                  spec search-vasps-request({...base-params, page: p, per_page: sz})
+                  ::api/dispatch-spec(spec, creds)
+                },
+                "vasps",
+                start-page,
+                page-size,
+                limit
+              )
+            }
+          }
+        }
+      }
+    }
+  }
+}
+
+get-vasp-request
+meta {
+    doc: """
+    Build the request spec for `GET /tf/simple/vasps/{did}`. Percent-encodes
+    `did` in the path segment and accepts an optional `params` Map (e.g.
+    `{fields: "all"}`). Exposed for testing.
+
+    **Example**
+
+    ```hot
+    spec ::notabene::vasps/get-vasp-request("did:ethr:0x46a7")
+    spec.path  // "/tf/simple/vasps/did%3Aethr%3A0x46a7"
+    ```
+    """
+}
+fn
+(did: Str): Map {
+  get-vasp-request(did, {})
+},
+(did: Str, params: Map): Map {
+  clean-did require-id("vasp-did", did)
+  cond {
+    is-err(clean-did) => { clean-did }
+    => {
+      {
+        method: "GET",
+        path: `/tf/simple/vasps/${seg(clean-did)}`,
+        query: ::api/compact(untype(params)),
+        body: null
+      }
+    }
+  }
+}
+
+get-vasp
+meta {
+    doc: """
+    `GET /tf/simple/vasps/{did}` — Retrieve full VASP directory details
+    (verification status, jurisdiction, encryption `pii_didkey`, badges) for
+    a specific VASP DID.
+
+    **Example**
+
+    ```hot
+    vasp ::notabene::vasps/get-vasp("did:ethr:0x46a7ed5813ce735387df2bfb245bd7722e0de992")
+    ::notabene::vasps/parse-vasp(vasp).name
+    ```
+    """
+}
+fn
+(did: Str): Map {
+  get-vasp(did, {})
+},
+(did: Str, opts: Map): Map {
+  spec get-vasp-request(did)
+  cond {
+    is-err(spec) => { spec }
+    => {
+      creds ::api/resolve(opts)
+      if(is-err(creds), creds, ::api/dispatch-spec(spec, creds))
+    }
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Normalization
+// ---------------------------------------------------------------------------
+
+parse-vasp
+meta {
+    doc: """
+    Normalize a Notabene VASP Directory record into a flat kebab-case Map:
+    `did`, `name`, `verification-status`, `country`, `website`,
+    `is-regulated`, `pii-didkey`, `badges`, `verified`, and `raw`. Pure.
+
+    **Example**
+
+    ```hot
+    v ::notabene::vasps/parse-vasp({
+      did: "did:ethr:0x46a7",
+      name: "HelloCrypto",
+      verificationStatus: "VERIFIED",
+      country: "AE",
+      isRegulated: "YES"
+    })
+    v.verified  // true
+    ```
+    """
+}
+fn (source: Any): Map {
+  v if(is-map(source), source, {})
+  status get(v, "verificationStatus")
+  badges get(v, "badges")
+  {
+    did: get(v, "did"),
+    name: get(v, "name"),
+    verification-status: status,
+    country: get(v, "country"),
+    website: get(v, "website"),
+    is-regulated: get(v, "isRegulated"),
+    pii-didkey: or(get(v, "pii_didkey"), get(v, "piiDidkey")),
+    badges: if(is-vec(badges), badges, []),
+    verified: eq(status, "VERIFIED"),
+    raw: v
+  }
+}

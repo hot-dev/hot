@@ -1,0 +1,15 @@
+::hot::pkg ns
+
+hot.pkg.seon {
+  name: "hot.dev/seon",
+  version: "0.1.0",
+  hot-min-version: "3.0.2",
+  description: "SEON fraud prevention, digital footprint intelligence, and AML compliance bindings for Hot: Fraud API v2 transaction scoring and decision parsing, Label API v2 outcome feedback, Lists API state-field updates, AML v1 individual and entity screening, Email/Phone/IP intelligence lookups, PII-redacted HttpError handling (including HTTP 200 success:false responses), and HMAC-SHA256 webhook verification with timestamp replay protection.",
+  author: "Hot Dev",
+  email: "support@hot.dev",
+  license: "Apache-2.0",
+  tags: ["compliance"],
+  deps: {},
+  src-paths: ["src/"],
+  test-paths: ["test/"]
+}

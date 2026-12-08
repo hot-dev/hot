@@ -1,0 +1,1768 @@
+::notabene::api ns
+meta {
+    ctx: {
+        "notabene.access.token": {required: false},
+        "notabene.client.id": {required: false},
+        "notabene.client.secret": {required: false},
+        "notabene.env": {required: false, secret: false},
+        "notabene.vasp.did": {required: false, secret: false},
+        "notabene.base.url": {required: false, secret: false},
+        "notabene.token.url": {required: false, secret: false},
+        "notabene.audience": {required: false, secret: false}
+    },
+    doc: """
+    Transport for the Notabene Travel Rule API (`https://api.notabene.id` in
+    production, `https://api.notabene.dev` in dev/sandbox): OAuth 2.0
+    client-credentials token exchange over JSON (`POST /oauth/token`) with
+    per-run token caching, direct Bearer token auth, environment switching,
+    page pagination, JSON body compacting, and typed `HttpError` responses
+    with Travel Rule / IVMS101 PII and secret redaction.
+
+    **No retries.** Nothing here retries or waits. A 429 or 5xx comes back as
+    `err(HttpError)` with any `Retry-After` header parsed into `retry-after`.
+    Check `is-retryable` and let a Hot handler or schedule `retry` policy back
+    off.
+
+    **Per-call credentials.** Every API-calling function takes an optional
+    trailing `opts` Map, resolved by `resolve`: `opts` first, then the
+    `notabene.*` context variables, then the defaults. A credential in `opts`
+    replaces the context identity and endpoints entirely so credentials never
+    mix across tenants or environments; a blank or null explicit credential
+    or endpoint key in `opts` returns an `Err` and never falls back to
+    context; a per-call `base-url`, `token-url`, or `audience` requires
+    per-call credentials so context secrets never leak to a custom host. All
+    credentials are masked with `::hot::ctx/mark-secret`.
+    """
+}
+
+::ctx ::hot::ctx
+::hash ::hot::hash
+::oauth2 ::oauth2
+::re ::hot::regex
+::time ::hot::time
+::uri ::hot::uri
+
+is-ok-response ::hot::http/is-ok-response
+HttpRequest ::hot::http/HttpRequest
+HttpResponse ::hot::http/HttpResponse
+
+// ---------------------------------------------------------------------------
+// Public constants
+// ---------------------------------------------------------------------------
+
+ENVIRONMENTS
+meta {
+    doc: """
+    Built-in Notabene Travel Rule API environments mapping `"production"`,
+    `"dev"`, and `"sandbox"` (alias of `"dev"`) to `{base-url, token-url,
+    audience}`.
+
+    - `production`: API `https://api.notabene.id`, auth `https://auth.notabene.id/oauth/token`, audience `https://api.notabene.id`
+    - `dev` / `sandbox`: API `https://api.notabene.dev`, auth `https://auth.notabene.dev/oauth/token`, audience `https://api.notabene.dev`
+
+    **Example**
+
+    ```hot
+    envs ::notabene::api/ENVIRONMENTS
+    envs.production.base-url  // "https://api.notabene.id"
+    envs.dev.token-url        // "https://auth.notabene.dev/oauth/token"
+    ```
+    """
+}
+{
+  production: {
+    base-url: "https://api.notabene.id",
+    token-url: "https://auth.notabene.id/oauth/token",
+    audience: "https://api.notabene.id"
+  },
+  dev: {
+    base-url: "https://api.notabene.dev",
+    token-url: "https://auth.notabene.dev/oauth/token",
+    audience: "https://api.notabene.dev"
+  },
+  sandbox: {
+    base-url: "https://api.notabene.dev",
+    token-url: "https://auth.notabene.dev/oauth/token",
+    audience: "https://api.notabene.dev"
+  }
+}
+
+DEFAULT_ENV
+meta {
+    doc: """
+    Default Notabene environment (`"production"`).
+
+    **Example**
+
+    ```hot
+    ::notabene::api/DEFAULT_ENV  // "production"
+    ```
+    """
+}
+"production"
+
+BASE_URL
+meta {
+    doc: """
+    Default production API base URL for Notabene (`https://api.notabene.id`).
+
+    **Example**
+
+    ```hot
+    ::notabene::api/BASE_URL  // "https://api.notabene.id"
+    ```
+    """
+}
+"https://api.notabene.id"
+
+TOKEN_URL
+meta {
+    doc: """
+    Default production OAuth 2.0 token URL for Notabene (`https://auth.notabene.id/oauth/token`).
+
+    **Example**
+
+    ```hot
+    ::notabene::api/TOKEN_URL  // "https://auth.notabene.id/oauth/token"
+    ```
+    """
+}
+"https://auth.notabene.id/oauth/token"
+
+AUDIENCE
+meta {
+    doc: """
+    Default production OAuth 2.0 audience for Notabene (`https://api.notabene.id`).
+
+    **Example**
+
+    ```hot
+    ::notabene::api/AUDIENCE  // "https://api.notabene.id"
+    ```
+    """
+}
+"https://api.notabene.id"
+
+DEFAULT_PAGE_SIZE
+meta {
+    doc: """
+    Default page size used by `list-all-*` helpers (`50`).
+
+    **Example**
+
+    ```hot
+    ::notabene::api/DEFAULT_PAGE_SIZE  // 50
+    ```
+    """
+}
+50
+
+MAX_PAGE_SIZE
+meta {
+    doc: """
+    Maximum page size requested by `list-all-*` helpers (`100`).
+
+    **Example**
+
+    ```hot
+    ::notabene::api/MAX_PAGE_SIZE  // 100
+    ```
+    """
+}
+100
+
+RETRYABLE_STATUSES
+meta {
+    doc: """
+    HTTP status codes that are transient and safe for a caller or handler
+    retry policy to retry: 408, 429, 500, 502, 503, and 504.
+
+    **Example**
+
+    ```hot
+    in(429, ::notabene::api/RETRYABLE_STATUSES)  // true
+    ```
+    """
+}
+[408, 429, 500, 502, 503, 504]
+
+// ---------------------------------------------------------------------------
+// Internal constants
+// ---------------------------------------------------------------------------
+
+USER_AGENT
+meta {no-doc: true}
+"hot-dev-notabene/0.1.0"
+
+MAX_PAGES
+meta {no-doc: true}
+1000
+
+// Notabene OAuth tokens are valid for 24 hours (86,400 seconds).
+DEFAULT_TOKEN_TTL
+meta {no-doc: true}
+86400
+
+// Refresh cached tokens this many seconds before expiry.
+TOKEN_EXPIRY_SLACK_SECONDS
+meta {no-doc: true}
+60
+
+CACHE_KEY
+meta {no-doc: true}
+"notabene.token.cache"
+
+// Opts keys that establish a per-call credential identity.
+IDENTITY_OPTS
+meta {no-doc: true}
+["access-token", "token", "client-id", "client-secret"]
+
+// Opts keys that route requests or token grants to a custom endpoint.
+URL_OPTS
+meta {no-doc: true}
+["base-url", "token-url", "audience"]
+
+// Keys whose values are always masked in `HttpError` bodies, compared after
+// lowercasing and removing `-` and `_`. Covers credentials and IVMS101 PII.
+SENSITIVE_KEYS
+meta {no-doc: true}
+[
+  "accesstoken",
+  "refreshtoken",
+  "idtoken",
+  "clientsecret",
+  "secret",
+  "apikey",
+  "authorization",
+  "token",
+  "password",
+  "privatekey",
+  "piisecret",
+  "originator",
+  "beneficiary",
+  "ivms101",
+  "pii",
+  "encryptedpii",
+  "decryptedpii",
+  "piidata",
+  "originatorpersons",
+  "beneficiarypersons",
+  "naturalperson",
+  "legalperson",
+  "nameidentifier",
+  "primaryidentifier",
+  "secondaryidentifier",
+  "firstname",
+  "lastname",
+  "fullname",
+  "legalname",
+  "dateofbirth",
+  "dob",
+  "birthdate",
+  "placeofbirth",
+  "countryofresidence",
+  "nationalidentification",
+  "nationalidentifier",
+  "passportnumber",
+  "taxidentificationnumber",
+  "tin",
+  "ssn",
+  "socialsecuritynumber",
+  "customeridentification",
+  "accountnumber",
+  "geographicaddress",
+  "streetname",
+  "buildingnumber",
+  "postcode",
+  "addressline",
+  "email",
+  "emailaddress",
+  "phone",
+  "phonenumber",
+  "downloadurl",
+  "signedurl"
+]
+
+// ---------------------------------------------------------------------------
+// Redaction
+// ---------------------------------------------------------------------------
+
+redact-text
+meta {
+    doc: """
+    Mask PII and bearer/JWT secrets in free text: email addresses become
+    `[redacted-email]`, Bearer tokens become `Bearer [redacted]`, JWTs become
+    `[redacted-jwt]`, and SSN / long digit-separator runs become `[redacted]`.
+    Exposed for testing.
+
+    **Example**
+
+    ```hot
+    ::notabene::api/redact-text("User ada@acme.com SSN 123-45-6789 Bearer tok_secret_123")
+    // "User [redacted-email] SSN [redacted] Bearer [redacted]"
+    ```
+    """
+}
+fn (text: Str): Str {
+  text
+    |> ::re/replace-all("[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\\.[A-Za-z]{2,}", "[redacted-email]")
+    |> ::re/replace-all("(?i)Bearer\\s+[A-Za-z0-9._~+/=-]+", "Bearer [redacted]")
+    |> ::re/replace-all("eyJ[A-Za-z0-9_-]+\\.[A-Za-z0-9_-]+\\.[A-Za-z0-9_-]+", "[redacted-jwt]")
+    |> ::re/replace-all("[0-9]{3}-[0-9]{2}-[0-9]{4}", "[redacted]")
+    |> ::re/replace-all("[0-9][0-9 ./-]{7,}[0-9]", "[redacted]")
+}
+
+is-sensitive-key
+meta {
+    doc: """
+    True for an attribute name in `SENSITIVE_KEYS` in any casing or
+    separator style (`client_secret`, `originatorPersons`, `dateOfBirth`,
+    `Authorization`, ...). Exposed for testing.
+
+    **Example**
+
+    ```hot
+    ::notabene::api/is-sensitive-key("client_secret")  // true
+    ::notabene::api/is-sensitive-key("dateOfBirth")    // true
+    ::notabene::api/is-sensitive-key("status")         // false
+    ```
+    """
+}
+fn (key: Any): Bool {
+  normalized lowercase(Str(key)) |> replace("-", "") |> replace("_", "")
+  in(normalized, SENSITIVE_KEYS)
+}
+
+redact
+meta {
+    doc: """
+    Remove secrets and Travel Rule / IVMS101 PII from a decoded error body:
+    values under sensitive keys become `"[redacted]"`, and remaining strings
+    are masked by `redact-text`. Applied to every `HttpError`. Exposed for
+    testing.
+
+    **Example**
+
+    ```hot
+    ::notabene::api/redact({originator: {firstName: "Ada"}, client_secret: "s", note: "see ops@acme.com"})
+    // {originator: "[redacted]", client_secret: "[redacted]", note: "see [redacted-email]"}
+    ```
+    """
+}
+fn (value: Any): Any {
+  cond {
+    is-map(value) => {
+      reduce(keys(value), (acc, k) {
+        v get(value, k)
+        assoc(acc, k, if(and(is-sensitive-key(k), is-some(v)), "[redacted]", redact(v)))
+      }, {})
+    }
+
+    is-vec(value) => { map(value, (item) { redact(item) }) }
+    is-str(value) => { redact-text(value) }
+    => { value }
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Errors
+// ---------------------------------------------------------------------------
+
+HttpError
+meta {
+    doc: """
+    A non-2xx Notabene API or OAuth token response.
+
+    - `status`: HTTP status code (400, 401, 403, 404, 409, 422, 429, 5xx)
+    - `headers`: response headers Map
+    - `body`: decoded and PII/secret-redacted response body
+    - `message`: one readable line, e.g. `"notabene: HTTP 401: unauthorized"`
+    - `error-code`: machine error code when present (e.g. `"access_denied"`, `"Bad Request"`)
+    - `retry-after`: parsed `Retry-After` seconds when present, else null
+
+    Sensitive fields (IVMS101 originator/beneficiary PII, tokens, secrets,
+    SSNs, dates of birth, emails, phones) are redacted from `body` and
+    `message`, so an `HttpError` is safe to log.
+
+    **Example**
+
+    ```hot
+    resp ::hot::http/HttpResponse({status: 401, headers: {}, body: {err: {message: "unauthorized"}}})
+    e ::notabene::api/HttpError(resp)
+    e.status   // 401
+    e.message  // "notabene: HTTP 401: unauthorized"
+    ```
+    """
+}
+type {
+    status: Int,
+    headers: Map,
+    body: Any,
+    message: Str,
+    error-code: Str?,
+    retry-after: Int?
+}
+
+parse-int
+meta {
+    doc: """
+    Parse an `Int` from an `Int` or a decimal-digit `Str`; null for anything
+    else. Never errs on invalid input. Exposed for testing.
+
+    **Example**
+
+    ```hot
+    ::notabene::api/parse-int("30")    // 30
+    ::notabene::api/parse-int("soon")  // null
+    ```
+    """
+}
+fn (value: Any): Int? {
+  cond {
+    is-int(value) => { value }
+    not(is-str(value)) => { null }
+    ::re/is-match(trim(value), "^-?[0-9]{1,15}$") => { Int(trim(value)) }
+    => { null }
+  }
+}
+
+header-ci
+meta {no-doc: true}
+fn (headers: Any, name: Str): Any {
+  cond {
+    not(is-map(headers)) => { null }
+    => {
+      wanted lowercase(name)
+      found find-first(keys(headers), (k) { eq(lowercase(Str(k)), wanted) })
+      if(is-null(found), null, get(headers, found))
+    }
+  }
+}
+
+decode-body
+meta {no-doc: true}
+fn (body: Any): Any {
+  cond {
+    is-bytes(body) => {
+      text Str(body)
+      parsed from-json(text)
+      if(is-err(parsed), text, parsed)
+    }
+
+    is-str(body) => {
+      trimmed trim(body)
+      cond {
+        or(starts-with(trimmed, "{"), starts-with(trimmed, "[")) => {
+          parsed from-json(trimmed)
+          if(is-err(parsed), body, parsed)
+        }
+        => { body }
+      }
+    }
+    => { body }
+  }
+}
+
+error-code
+meta {
+    doc: """
+    Extract a machine error code from a decoded Notabene error body
+    (`error`, `code`, `errorCode`, `err.name`, or `err.code`), or null when
+    absent. Exposed for testing.
+
+    **Example**
+
+    ```hot
+    ::notabene::api/error-code({error: "access_denied", error_description: "Unauthorized"})  // "access_denied"
+    ::notabene::api/error-code({err: {name: "NotFoundError", message: "Transfer not found"}})  // "NotFoundError"
+    ```
+    """
+}
+fn (body: Any): Str? {
+  cond {
+    not(is-map(body)) => { null }
+    => {
+      nested get(body, "err")
+      nested-code if(is-map(nested), or(get(nested, "code"), get(nested, "name")), null)
+      raw or(get(body, "error"), get(body, "code"), get(body, "errorCode"), nested-code)
+      if(and(is-str(raw), not(is-blank(raw))), raw, null)
+    }
+  }
+}
+
+format-error-items
+meta {no-doc: true}
+fn (items: Vec): Str {
+  parts filter(map(items, (e) {
+    cond {
+      is-map(e) => {
+        field get(e, "field")
+        msg or(get(e, "message"), get(e, "detail"), get(e, "error"), "")
+        cond {
+          and(is-str(field), not(is-blank(field)), is-str(msg), not(is-blank(msg))) => { `${field}: ${msg}` }
+          is-str(msg) => { msg }
+          => { "" }
+        }
+      }
+
+      is-str(e) => { e }
+      => { "" }
+    }
+  }), (s) { not(is-blank(s)) })
+  if(is-empty(parts), "", join(parts, "; "))
+}
+
+error-message
+meta {
+    doc: """
+    Format a Notabene error response as one redacted line:
+    `notabene: HTTP {status}: {detail}`. Handles Notabene `{err: {message}}`
+    / `{err: "..."}`, OAuth `{error, error_description}`, validation
+    `{message, errors}`, RFC 7807 `{title, detail}`, and plain text bodies.
+    Exposed for testing.
+
+    **Example**
+
+    ```hot
+    ::notabene::api/error-message(401, {err: {message: "unauthorized"}})
+    // "notabene: HTTP 401: unauthorized"
+
+    ::notabene::api/error-message(403, {error: "access_denied", error_description: "Unauthorized"})
+    // "notabene: HTTP 403: access_denied: Unauthorized"
+    ```
+    """
+}
+fn (status: Int, body: Any): Str {
+  detail cond {
+    is-null(body) => { "no error details" }
+    is-map(body) => {
+      oauth-err get(body, "error")
+      oauth-desc get(body, "error_description")
+      nested get(body, "err")
+      msg get(body, "message")
+      errs get(body, "errors")
+      rfc-detail get(body, "detail")
+      rfc-title get(body, "title")
+      cond {
+        and(is-str(oauth-err), not(is-blank(oauth-err)), is-str(oauth-desc), not(is-blank(oauth-desc))) => {
+          `${oauth-err}: ${oauth-desc}`
+        }
+
+        and(is-map(nested), is-str(get(nested, "message")), not(is-blank(get(nested, "message")))) => {
+          get(nested, "message")
+        }
+
+        and(is-str(nested), not(is-blank(nested))) => { nested }
+        and(is-str(msg), not(is-blank(msg))) => {
+          extra if(and(is-vec(errs), not(is-empty(errs))), format-error-items(errs), "")
+          if(is-empty(extra), msg, `${msg} (${extra})`)
+        }
+
+        and(is-vec(msg), not(is-empty(msg))) => {
+          joined format-error-items(msg)
+          if(is-empty(joined), "no error details", joined)
+        }
+
+        and(is-vec(errs), not(is-empty(errs))) => {
+          joined format-error-items(errs)
+          if(is-empty(joined), "no error details", joined)
+        }
+
+        and(is-str(rfc-detail), not(is-blank(rfc-detail))) => { rfc-detail }
+        and(is-str(rfc-title), not(is-blank(rfc-title))) => { rfc-title }
+        and(is-str(oauth-err), not(is-blank(oauth-err))) => { oauth-err }
+        => { "no error details" }
+      }
+    }
+
+    and(is-str(body), not(is-blank(body))) => {
+      t trim(body)
+      if(gt(length(t), 200), `${slice(t, 0, 200)}...`, t)
+    }
+    => { "no error details" }
+  }
+
+  `notabene: HTTP ${status}: ${redact-text(detail)}`
+}
+
+plain-error
+meta {no-doc: true}
+fn (value: Result): Any {
+  payload if(is-err(value), err-value(value), value)
+  if(or(is-null(payload), is-str(payload)), payload, untype(payload))
+}
+
+retry-after
+meta {
+    doc: """
+    Parse the `Retry-After` delay in seconds from a headers Map, an
+    `HttpResponse`, an `HttpError`, or a `Result.Err` carrying one. Returns
+    null when absent, negative, or non-numeric.
+
+    **Example**
+
+    ```hot
+    ::notabene::api/retry-after({"Retry-After": "12"})  // 12
+    ::notabene::api/retry-after({})                     // null
+    ```
+    """
+}
+fn (source: Result): Int? {
+  payload plain-error(source)
+  cond {
+    not(is-map(payload)) => { null }
+    is-int(get(payload, "retry-after")) => {
+      n get(payload, "retry-after")
+      if(gte(n, 0), n, null)
+    }
+
+    is-map(get(payload, "headers")) => {
+      n parse-int(header-ci(get(payload, "headers"), "retry-after"))
+      if(and(is-some(n), gte(n, 0)), n, null)
+    }
+    => {
+      n parse-int(header-ci(payload, "retry-after"))
+      if(and(is-some(n), gte(n, 0)), n, null)
+    }
+  }
+}
+
+HttpResponse -> HttpError
+meta {
+    doc: """
+    Coerce a non-2xx `HttpResponse` into a PII/secret-redacted `HttpError`.
+
+    **Example**
+
+    ```hot
+    resp ::hot::http/HttpResponse({status: 404, headers: {}, body: {err: {message: "Transfer not found"}}})
+    ::notabene::api/HttpError(resp).message  // "notabene: HTTP 404: Transfer not found"
+    ```
+    """
+}
+fn (response: HttpResponse): HttpError {
+  headers or(response.headers, {})
+  body redact(decode-body(response.body))
+  HttpError({
+    status: response.status,
+    headers: headers,
+    body: body,
+    message: error-message(response.status, body),
+    error-code: error-code(body),
+    retry-after: retry-after(headers)
+  })
+}
+
+error-status
+meta {
+    doc: """
+    The HTTP status of a failed call (an `HttpError` or `Result.Err` carrying
+    one), or null for transport or validation errors.
+
+    **Example**
+
+    ```hot
+    ::notabene::api/error-status(err({status: 429}))           // 429
+    ::notabene::api/error-status(err("connection refused"))    // null
+    ```
+    """
+}
+fn (error: Result): Int? {
+  payload plain-error(error)
+  if(is-map(payload), get(payload, "status"), null)
+}
+
+is-retryable
+meta {
+    doc: """
+    True when a failed call is worth retrying later: HTTP 408, 429, 500, 502,
+    503, or 504.
+
+    **Example**
+
+    ```hot
+    ::notabene::api/is-retryable(err({status: 429}))  // true
+    ::notabene::api/is-retryable(err({status: 403}))  // false
+    ```
+    """
+}
+fn (error: Result): Bool {
+  status error-status(error)
+  and(is-some(status), in(status, RETRYABLE_STATUSES))
+}
+
+// ---------------------------------------------------------------------------
+// Credentials, environments, and OAuth 2.0 client-credentials token cache
+// ---------------------------------------------------------------------------
+
+RequestOptions
+meta {
+    doc: """
+    Per-call options, accepted as the optional trailing Map of every
+    API-calling function. A plain Map with the same keys works too.
+
+    - `access-token` (or `token`): pre-minted Notabene Bearer JWT
+    - `client-id` + `client-secret`: OAuth 2.0 client credentials
+    - `env`: `"production"` (default), `"dev"`, or `"sandbox"`
+    - `vasp-did`: default VASP DID (`did:ethr:...` / `did:web:...`) for transfer queries/creation
+    - `base-url`: custom API base URL (requires per-call credentials)
+    - `token-url`: custom OAuth token URL (requires per-call credentials)
+    - `audience`: custom OAuth audience (requires per-call credentials)
+
+    **Example**
+
+    ```hot
+    opts ::notabene::api/RequestOptions({
+      access-token: ::hot::ctx/get("tenant.notabene.token"),
+      env: "dev"
+    })
+    ::notabene::transfers/list-transfers({per_page: 10}, opts)
+    ```
+    """
+}
+type {
+    access-token: Str?,
+    token: Str?,
+    client-id: Str?,
+    client-secret: Str?,
+    env: Str?,
+    vasp-did: Str?,
+    base-url: Str?,
+    token-url: Str?,
+    audience: Str?
+}
+
+non-blank
+meta {no-doc: true}
+fn (value: Any): Str? {
+  if(is-str(value), if(is-blank(value), null, trim(value)), null)
+}
+
+strip-trailing-slashes
+meta {no-doc: true}
+fn (url: Str): Str {
+  cond {
+    ends-with(url, "/") => { strip-trailing-slashes(slice(url, 0, sub(length(url), 1))) }
+    => { url }
+  }
+}
+
+normalize-url
+meta {
+    doc: """
+    Trim a URL, default the scheme to `https://` when missing, and drop
+    trailing slashes. Exposed for testing.
+
+    **Example**
+
+    ```hot
+    ::notabene::api/normalize-url("https://api.notabene.dev/")  // "https://api.notabene.dev"
+    ```
+    """
+}
+fn (url: Str): Str {
+  trimmed trim(url)
+  with-scheme cond {
+    or(starts-with(trimmed, "https://"), starts-with(trimmed, "http://")) => { trimmed }
+    => { `https://${trimmed}` }
+  }
+
+  strip-trailing-slashes(with-scheme)
+}
+
+resolve-env
+meta {
+    doc: """
+    Resolve an environment name (`"production"`, `"prod"`, `"dev"`,
+    `"development"`, `"sandbox"`, or `null` for `"production"`) to
+    `{env, base-url, token-url, audience}`. Returns an `Err` for unknown
+    environment names. Exposed for testing.
+
+    **Example**
+
+    ```hot
+    ::notabene::api/resolve-env("dev").base-url         // "https://api.notabene.dev"
+    ::notabene::api/resolve-env("production").audience  // "https://api.notabene.id"
+    ```
+    """
+}
+fn (env-name: Str?): Map {
+  raw if(is-null(env-name), DEFAULT_ENV, lowercase(trim(env-name)))
+  canonical cond {
+    or(eq(raw, ""), eq(raw, "production"), eq(raw, "prod")) => { "production" }
+    or(eq(raw, "dev"), eq(raw, "development")) => { "dev" }
+    eq(raw, "sandbox") => { "sandbox" }
+    => { null }
+  }
+
+  cond {
+    is-null(canonical) => {
+      err(`notabene: unknown environment "${env-name}". Use "production", "dev", or "sandbox".`)
+    }
+    => {
+      cfg get(ENVIRONMENTS, canonical)
+      {...cfg, env: canonical}
+    }
+  }
+}
+
+derive-token-url
+meta {
+    doc: """
+    Derive the OAuth token URL for a base URL when no explicit `token-url`
+    is configured: maps `*.notabene.dev` to `https://auth.notabene.dev/oauth/token`,
+    `*.notabene.id` to `https://auth.notabene.id/oauth/token`, and any other
+    host to `{base-url}/oauth/token`. Exposed for testing.
+
+    **Example**
+
+    ```hot
+    ::notabene::api/derive-token-url("https://api.notabene.dev")      // "https://auth.notabene.dev/oauth/token"
+    ::notabene::api/derive-token-url("https://api.eu1.notabene.id")   // "https://auth.notabene.id/oauth/token"
+    ```
+    """
+}
+fn (base-url: Str): Str {
+  clean normalize-url(base-url)
+  cond {
+    ends-with(clean, ".notabene.dev") => { "https://auth.notabene.dev/oauth/token" }
+    ends-with(clean, ".notabene.id") => { "https://auth.notabene.id/oauth/token" }
+    => { `${clean}/oauth/token` }
+  }
+}
+
+blank-option
+meta {no-doc: true}
+fn (opts: Map, names: Vec): Str? {
+  find-first(names, (name) { and(in(name, keys(opts)), is-null(non-blank(get(opts, name)))) })
+}
+
+has-identity
+meta {no-doc: true}
+fn (opts: Map): Bool {
+  some(IDENTITY_OPTS, (name) { is-some(non-blank(get(opts, name))) })
+}
+
+mark-credentials
+meta {
+    doc: """
+    Mask any credential values present in `opts` (`access-token`, `token`,
+    `client-id`, `client-secret`) in the run's call records. Returns null.
+
+    **Example**
+
+    ```hot
+    ::notabene::api/mark-credentials({access-token: ::hot::ctx/get("tenant.notabene.token")})
+    ```
+    """
+}
+fn (opts: Map): Any {
+  secrets filter([
+    get(opts, "access-token"),
+    get(opts, "token"),
+    get(opts, "client-id"),
+    get(opts, "client-secret")
+  ], is-some)
+  if(not(is-empty(secrets)), ::ctx/mark-secret(secrets))
+  null
+}
+
+resolve-from
+meta {
+    doc: """
+    Pure credential and endpoint resolver: merges `opts` over `ctx-values`
+    (`notabene.access.token`, `notabene.client.id`, `notabene.client.secret`,
+    `notabene.env`, `notabene.vasp.did`, `notabene.base.url`,
+    `notabene.token.url`, `notabene.audience`) and defaults.
+
+    - Any credential, `env`, `vasp-did`, `base-url`, `token-url`, or
+      `audience` key present in `opts` with a blank or null value returns an
+      `Err` (never falls back to context).
+    - A per-call `base-url`, `token-url`, or `audience` without per-call
+      credentials returns an `Err` so context secrets never leak to a custom
+      URL or audience.
+    - Per-call credentials replace the context identity, environment, and
+      `vasp-did` completely (no mixing across tenants).
+
+    Exposed for testing; `resolve` feeds it the context.
+
+    **Example**
+
+    ```hot
+    cfg ::notabene::api/resolve-from({}, {"notabene.access.token": "tok_123", "notabene.env": "dev"})
+    cfg.flow      // "access-token"
+    cfg.base-url  // "https://api.notabene.dev"
+    ```
+    """
+}
+fn (opts: Map, ctx-values: Map): Map {
+  checked-keys [...IDENTITY_OPTS, ...URL_OPTS, "env", "vasp-did"]
+  blank blank-option(opts, checked-keys)
+  url-opt find-first(URL_OPTS, (name) { in(name, keys(opts)) })
+  has-id has-identity(opts)
+
+  cond {
+    is-some(blank) => {
+      err(`notabene: ${blank} is in the call's opts but is blank or null. Pass a non-blank value, or omit ${blank}.`)
+    }
+
+    and(is-some(url-opt), not(has-id)) => {
+      err(`notabene: ${url-opt} is in the call's opts without per-call credentials. Pass access-token or client-id + client-secret with it; context secrets are never sent to a per-call URL.`)
+    }
+
+    has-id => {
+      env-cfg resolve-env(non-blank(get(opts, "env")))
+      cond {
+        is-err(env-cfg) => { env-cfg }
+        => {
+          raw-base non-blank(get(opts, "base-url"))
+          resolved-base if(is-some(raw-base), normalize-url(raw-base), env-cfg.base-url)
+          raw-token-url non-blank(get(opts, "token-url"))
+          resolved-token-url cond {
+            is-some(raw-token-url) => { normalize-url(raw-token-url) }
+            is-some(raw-base) => { derive-token-url(resolved-base) }
+            => { env-cfg.token-url }
+          }
+
+          raw-audience non-blank(get(opts, "audience"))
+          resolved-audience cond {
+            is-some(raw-audience) => { normalize-url(raw-audience) }
+            is-some(raw-base) => { resolved-base }
+            => { env-cfg.audience }
+          }
+
+          vasp-did non-blank(get(opts, "vasp-did"))
+          tok or(non-blank(get(opts, "access-token")), non-blank(get(opts, "token")))
+          cid non-blank(get(opts, "client-id"))
+          csec non-blank(get(opts, "client-secret"))
+          cond {
+            is-some(tok) => {
+              {
+                flow: "access-token",
+                access-token: tok,
+                client-id: null,
+                client-secret: null,
+                env: env-cfg.env,
+                vasp-did: vasp-did,
+                base-url: resolved-base,
+                token-url: resolved-token-url,
+                audience: resolved-audience
+              }
+            }
+
+            is-null(cid) => { err("notabene: client-secret was provided in opts without client-id.") }
+            is-null(csec) => { err("notabene: client-id was provided in opts without client-secret.") }
+            => {
+              {
+                flow: "client-credentials",
+                access-token: null,
+                client-id: cid,
+                client-secret: csec,
+                env: env-cfg.env,
+                vasp-did: vasp-did,
+                base-url: resolved-base,
+                token-url: resolved-token-url,
+                audience: resolved-audience
+              }
+            }
+          }
+        }
+      }
+    }
+
+    => {
+      env-cfg resolve-env(or(non-blank(get(opts, "env")), non-blank(get(ctx-values, "notabene.env"))))
+      cond {
+        is-err(env-cfg) => { env-cfg }
+        => {
+          raw-base non-blank(get(ctx-values, "notabene.base.url"))
+          resolved-base if(is-some(raw-base), normalize-url(raw-base), env-cfg.base-url)
+          raw-token-url non-blank(get(ctx-values, "notabene.token.url"))
+          resolved-token-url cond {
+            is-some(raw-token-url) => { normalize-url(raw-token-url) }
+            is-some(raw-base) => { derive-token-url(resolved-base) }
+            => { env-cfg.token-url }
+          }
+
+          raw-audience non-blank(get(ctx-values, "notabene.audience"))
+          resolved-audience cond {
+            is-some(raw-audience) => { normalize-url(raw-audience) }
+            is-some(raw-base) => { resolved-base }
+            => { env-cfg.audience }
+          }
+
+          vasp-did or(non-blank(get(opts, "vasp-did")), non-blank(get(ctx-values, "notabene.vasp.did")))
+          tok non-blank(get(ctx-values, "notabene.access.token"))
+          cid non-blank(get(ctx-values, "notabene.client.id"))
+          csec non-blank(get(ctx-values, "notabene.client.secret"))
+          cond {
+            is-some(tok) => {
+              {
+                flow: "access-token",
+                access-token: tok,
+                client-id: null,
+                client-secret: null,
+                env: env-cfg.env,
+                vasp-did: vasp-did,
+                base-url: resolved-base,
+                token-url: resolved-token-url,
+                audience: resolved-audience
+              }
+            }
+
+            and(is-some(cid), is-some(csec)) => {
+              {
+                flow: "client-credentials",
+                access-token: null,
+                client-id: cid,
+                client-secret: csec,
+                env: env-cfg.env,
+                vasp-did: vasp-did,
+                base-url: resolved-base,
+                token-url: resolved-token-url,
+                audience: resolved-audience
+              }
+            }
+
+            is-some(cid) => { err("notabene: notabene.client.id is set but notabene.client.secret is missing.") }
+            is-some(csec) => { err("notabene: notabene.client.secret is set but notabene.client.id is missing.") }
+            => {
+              err("notabene: no credentials configured. Set notabene.access.token, or notabene.client.id and notabene.client.secret in Context Variables, or pass them in opts.")
+            }
+          }
+        }
+      }
+    }
+  }
+}
+
+ctx-values
+meta {no-doc: true}
+fn (): Map {
+  tok ::ctx/get("notabene.access.token")
+  cid ::ctx/get("notabene.client.id")
+  csec ::ctx/get("notabene.client.secret")
+  secrets filter([tok, cid, csec], is-some)
+  if(not(is-empty(secrets)), ::ctx/mark-secret(secrets))
+  {
+    "notabene.access.token": tok,
+    "notabene.client.id": cid,
+    "notabene.client.secret": csec,
+    "notabene.env": ::ctx/get("notabene.env"),
+    "notabene.vasp.did": ::ctx/get("notabene.vasp.did"),
+    "notabene.base.url": ::ctx/get("notabene.base.url"),
+    "notabene.token.url": ::ctx/get("notabene.token.url"),
+    "notabene.audience": ::ctx/get("notabene.audience")
+  }
+}
+
+resolve
+meta {
+    ctx: {
+        "notabene.access.token": {required: false},
+        "notabene.client.id": {required: false},
+        "notabene.client.secret": {required: false},
+        "notabene.env": {required: false, secret: false},
+        "notabene.vasp.did": {required: false, secret: false},
+        "notabene.base.url": {required: false, secret: false},
+        "notabene.token.url": {required: false, secret: false},
+        "notabene.audience": {required: false, secret: false}
+    },
+    doc: """
+    Resolve credentials and endpoints for one Notabene call from `opts` over
+    the `notabene.*` context variables (see `resolve-from`). Marks all
+    credentials with `::hot::ctx/mark-secret` and never writes `opts` into
+    context.
+
+    **Example**
+
+    ```hot
+    creds ::notabene::api/resolve({access-token: ::hot::ctx/get("tenant.notabene.token"), env: "dev"})
+    creds.base-url  // "https://api.notabene.dev"
+    ```
+    """
+}
+fn
+(): Map {
+  resolve({})
+},
+(options: Any): Map {
+  opts if(is-null(options), {}, untype(options))
+  mark-credentials(opts)
+  resolve-from(opts, ctx-values())
+}
+
+is-configured
+meta {
+    doc: """
+    True when context holds a complete Notabene credential set
+    (`notabene.access.token` or `notabene.client.id` + `notabene.client.secret`).
+    Useful for gating live smoke tests.
+
+    **Example**
+
+    ```hot
+    if(::notabene::api/is-configured(), ::notabene::vasps/search-vasps({per_page: 1}), null)
+    ```
+    """
+}
+fn (): Bool {
+  is-ok(resolve-from({}, ctx-values()))
+}
+
+token-fingerprint
+meta {
+    doc: """
+    SHA-256 hash of a client-credentials configuration (`token-url`,
+    `client-id`, `client-secret`, `audience`) so cached tokens are scoped per
+    identity and environment and raw secrets never appear in cache keys.
+    Exposed for testing.
+
+    **Example**
+
+    ```hot
+    creds {token-url: "https://auth.notabene.id/oauth/token", client-id: "cid", client-secret: "sec", audience: "https://api.notabene.id"}
+    length(::notabene::api/token-fingerprint(creds))  // 64
+    ```
+    """
+}
+fn (creds: Map): Str {
+  parts [
+    Str(or(get(creds, "token-url"), "")),
+    Str(or(get(creds, "client-id"), "")),
+    Str(or(get(creds, "client-secret"), "")),
+    Str(or(get(creds, "audience"), ""))
+  ]
+  ::hash/sha256(join(parts, "\n"))
+}
+
+cache-key
+meta {
+    doc: """
+    The per-run context key storing the cached access token for a credentials
+    fingerprint. Exposed for testing.
+
+    **Example**
+
+    ```hot
+    ::notabene::api/cache-key("abc")  // "notabene.token.cache.abc"
+    ```
+    """
+}
+fn (fingerprint: Str): Str {
+  `${CACHE_KEY}.${fingerprint}`
+}
+
+token-expiry
+meta {
+    doc: """
+    Compute the epoch-second deadline when a minted token should be refreshed:
+    `now + expires_in - TOKEN_EXPIRY_SLACK_SECONDS` (defaulting `expires_in`
+    to 86400). Exposed for testing.
+
+    **Example**
+
+    ```hot
+    ::notabene::api/token-expiry({expires_in: 86400}, 1000)  // 87340
+    ```
+    """
+}
+fn (tokens: Map, now: Int): Int {
+  lifetime or(parse-int(get(tokens, "expires_in")), DEFAULT_TOKEN_TTL)
+  sub(add(now, lifetime), TOKEN_EXPIRY_SLACK_SECONDS)
+}
+
+cached-token
+meta {
+    doc: """
+    Return the cached access token for `fingerprint` at `now` (epoch seconds),
+    or null when missing, mismatched, or expired. Exposed for testing.
+
+    **Example**
+
+    ```hot
+    entry {fingerprint: "fp1", expires-at: 2000, token: "tok_abc"}
+    ::notabene::api/cached-token(entry, "fp1", 1500)  // "tok_abc"
+    ::notabene::api/cached-token(entry, "fp1", 2000)  // null
+    ```
+    """
+}
+fn (entry: Any, fingerprint: Str, now: Int): Str? {
+  cond {
+    not(is-map(entry)) => { null }
+    ne(get(entry, "fingerprint"), fingerprint) => { null }
+    not(is-str(get(entry, "token"))) => { null }
+    and(is-int(get(entry, "expires-at")), gte(now, get(entry, "expires-at"))) => { null }
+    => { get(entry, "token") }
+  }
+}
+
+build-token-request
+meta {
+    doc: """
+    Build (without sending) Notabene's `POST /oauth/token` client-credentials
+    request. Uses `::oauth2/build-client-credentials-body` for secret masking
+    and sends `Content-Type: application/json` with `audience`. Exposed for
+    testing.
+
+    **Example**
+
+    ```hot
+    creds {token-url: "https://auth.notabene.id/oauth/token", client-id: "cid", client-secret: "sec", audience: "https://api.notabene.id"}
+    req ::notabene::api/build-token-request(creds)
+    req.method  // "POST"
+    get(req.headers, "Content-Type")  // "application/json"
+    ```
+    """
+}
+fn (creds: Map): HttpRequest {
+  grant-body ::oauth2/build-client-credentials-body({
+    client-id: creds.client-id,
+    client-secret: creds.client-secret,
+    audience: creds.audience
+  })
+  HttpRequest({
+    method: "POST",
+    url: creds.token-url,
+    headers: {
+      "Content-Type": "application/json",
+      Accept: "application/json",
+      "User-Agent": USER_AGENT
+    },
+    body: to-json(grant-body)
+  })
+}
+
+parse-token-response
+meta {
+    doc: """
+    Parse a `POST /oauth/token` `HttpResponse` into `{token, expires-at,
+    token-type, scope}` with tokens masked via `::oauth2/mark-tokens`, or an
+    `Err` carrying `HttpError` on non-2xx. Exposed for testing.
+
+    **Example**
+
+    ```hot
+    resp ::hot::http/HttpResponse({status: 200, headers: {}, body: {access_token: "jwt_1", expires_in: 86400, token_type: "Bearer"}})
+    minted ::notabene::api/parse-token-response(resp, 1000)
+    minted.expires-at  // 87340
+    ```
+    """
+}
+fn (response: Result, now: Int): Map {
+  cond {
+    is-err(response) => { response }
+    not(is-ok-response(response)) => { err(HttpError(response)) }
+    => {
+      body ::oauth2/mark-tokens(decode-body(response.body))
+      tok if(is-map(body), non-blank(get(body, "access_token")), null)
+      cond {
+        is-null(tok) => { err("notabene: token endpoint returned 2xx without an access_token") }
+        => {
+          {
+            token: ::ctx/mark-secret(tok),
+            expires-at: token-expiry(body, now),
+            token-type: or(get(body, "token_type"), "Bearer"),
+            scope: get(body, "scope")
+          }
+        }
+      }
+    }
+  }
+}
+
+exchange-token
+meta {
+    doc: """
+    Mint a fresh OAuth 2.0 Bearer JWT access token via `POST /oauth/token`
+    using client credentials, bypassing the per-run cache.
+
+    **Example**
+
+    ```hot
+    creds ::notabene::api/resolve({client-id: "cid", client-secret: ::hot::ctx/get("notabene.client.secret")})
+    minted ::notabene::api/exchange-token(creds)
+    minted.expires-at
+    ```
+    """
+}
+fn (creds: Map): Map {
+  response ::hot::http/request(build-token-request(creds))
+  parse-token-response(response, ::time/epoch-seconds())
+}
+
+access-token
+meta {
+    doc: """
+    Obtain a Bearer access token for resolved credentials: returns
+    `creds.access-token` directly for access-token auth, or returns the
+    per-run cached client-credentials JWT (exchanging a new one on cache
+    miss or expiry).
+
+    **Example**
+
+    ```hot
+    creds ::notabene::api/resolve({access-token: "tok_123"})
+    ::notabene::api/access-token(creds)  // "tok_123"
+    ```
+    """
+}
+fn (creds: Map): Str {
+  cond {
+    eq(get(creds, "flow"), "access-token") => { ::ctx/mark-secret(creds.access-token) }
+    => {
+      fp token-fingerprint(creds)
+      key cache-key(fp)
+      hit cached-token(::ctx/get(key), fp, ::time/epoch-seconds())
+      cond {
+        is-some(hit) => { ::ctx/mark-secret(hit) }
+        => {
+          minted exchange-token(creds)
+          cond {
+            is-err(minted) => { minted }
+            => {
+              ::ctx/set-secret(key, {fingerprint: fp, expires-at: minted.expires-at, token: minted.token})
+              minted.token
+            }
+          }
+        }
+      }
+    }
+  }
+}
+
+invalidate
+meta {
+    doc: """
+    Drop the per-run cached OAuth token for the resolved credentials (from
+    context or `opts`) so the next call mints a fresh token. Returns null.
+
+    **Example**
+
+    ```hot
+    ::notabene::api/invalidate()
+    ::notabene::api/invalidate({client-id: "cid", client-secret: ::hot::ctx/get("tenant.notabene.secret")})
+    ```
+    """
+}
+fn
+(): Any {
+  invalidate({})
+},
+(opts: Map): Any {
+  creds resolve(opts)
+  cond {
+    is-err(creds) => { null }
+    ne(get(creds, "flow"), "client-credentials") => { null }
+    => {
+      ::ctx/set-secret(cache-key(token-fingerprint(creds)), null)
+      null
+    }
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Bodies, query strings, and path segments
+// ---------------------------------------------------------------------------
+
+compact
+meta {
+    doc: """
+    Recursively drop null values from Maps and Vectors so POST/PATCH payloads
+    never emit JSON `null` for unset optional fields. `false`, `0`, `""`, and
+    empty Maps `{}` are preserved. Exposed for testing.
+
+    **Example**
+
+    ```hot
+    ::notabene::api/compact({transactionAsset: "ETH", notes: null, flags: ["a", null], isTest: false})
+    // {transactionAsset: "ETH", flags: ["a"], isTest: false}
+    ```
+    """
+}
+fn (value: Any): Any {
+  cond {
+    is-map(value) => {
+      reduce(keys(value), (acc, k) {
+        v get(value, k)
+        if(is-null(v), acc, assoc(acc, k, compact(v)))
+      }, {})
+    }
+
+    is-vec(value) => { map(filter(value, is-some), (item) { compact(item) }) }
+    => { value }
+  }
+}
+
+query-string
+meta {
+    doc: """
+    Build `?a=1&b=2` from `params`, dropping null values and empty vectors.
+    Non-empty `Vec` values are comma-joined (for multi-value filters such as
+    `status`, `fields`, and `badges`). Returns `""` when nothing remains.
+    Exposed for testing.
+
+    **Example**
+
+    ```hot
+    ::notabene::api/query-string({per_page: 50, fields: ["did", "name"], q: null})
+    // "?per_page=50&fields=did%2Cname"
+    ```
+    """
+}
+fn (params: Map): Str {
+  kept filter-vals(untype(params), (v) {
+    cond {
+      is-null(v) => { false }
+      is-vec(v) => { not(is-empty(filter(v, is-some))) }
+      => { true }
+    }
+  })
+  pairs map(keys(kept), (k) {
+    v get(kept, k)
+    text if(is-vec(v), join(map(filter(v, is-some), (x) { Str(x) }), ","), Str(v))
+    `${::uri/encode(Str(k))}=${::uri/encode(text)}`
+  })
+  if(is-empty(pairs), "", `?${join(pairs, "&")}`)
+}
+
+seg
+meta {
+    doc: """
+    Percent-encode one URL path segment (such as a VASP DID or transfer ID).
+
+    **Example**
+
+    ```hot
+    ::notabene::api/seg("did:ethr:0x46a7")  // "did%3Aethr%3A0x46a7"
+    ```
+    """
+}
+fn (id: Any): Str {
+  ::uri/encode(Str(id))
+}
+
+require-id
+meta {no-doc: true}
+fn (label: Str, id: Str): Str {
+  trimmed trim(id)
+  if(is-empty(trimmed), err(`notabene: ${label} must be a non-blank string`), trimmed)
+}
+
+// ---------------------------------------------------------------------------
+// Requests
+// ---------------------------------------------------------------------------
+
+normalize-path
+meta {no-doc: true}
+fn (path: Str): Str {
+  trimmed trim(path)
+  cond {
+    is-empty(trimmed) => { "" }
+    starts-with(trimmed, "/") => { trimmed }
+    => { `/${trimmed}` }
+  }
+}
+
+build-request
+meta {
+    doc: """
+    Build (without sending) an authenticated Notabene `HttpRequest`. A
+    non-empty Map or Vec `body` is compacted with `compact` and JSON-encoded;
+    null or empty bodies omit `Content-Type`. Exposed for testing.
+
+    **Example**
+
+    ```hot
+    req ::notabene::api/build-request("get", "https://api.notabene.id/tx/list", null, "tok_123")
+    req.method                 // "GET"
+    req.headers.Authorization  // "Bearer tok_123"
+    ```
+    """
+}
+fn (method: Str, url: Str, body: Any, token: Str): HttpRequest {
+  ::ctx/mark-secret(token)
+  payload cond {
+    is-null(body) => { null }
+    is-map(body) => { compact(untype(body)) }
+    is-vec(body) => { compact(body) }
+    => { null }
+  }
+
+  has-body cond {
+    is-map(payload) => { not(is-empty(payload)) }
+    is-vec(payload) => { not(is-empty(payload)) }
+    => { false }
+  }
+
+  base {
+    Authorization: `Bearer ${token}`,
+    Accept: "application/json",
+    "User-Agent": USER_AGENT
+  }
+
+  HttpRequest({
+    method: uppercase(method),
+    url: url,
+    headers: if(has-body, {...base, "Content-Type": "application/json"}, base),
+    body: if(has-body, to-json(payload), "")
+  })
+}
+
+response-body
+meta {no-doc: true}
+fn (status: Int, body: Any): Any {
+  cond {
+    eq(status, 204) => { null }
+    and(is-str(body), is-blank(body)) => { null }
+    => { decode-body(body) }
+  }
+}
+
+send-with-creds
+meta {no-doc: true}
+fn (method: Str, path: Str, query: Map, body: Any, creds: Map): Any {
+  tok access-token(creds)
+  cond {
+    is-err(tok) => { tok }
+    => {
+      url `${creds.base-url}${normalize-path(path)}${query-string(query)}`
+      response ::hot::http/request(build-request(method, url, body, tok))
+      cond {
+        is-err(response) => { response }
+        is-ok-response(response) => { response-body(response.status, response.body) }
+        => { err(HttpError(response)) }
+      }
+    }
+  }
+}
+
+send
+meta {
+    doc: """
+    Send one authenticated Notabene API request: `path` is relative to the
+    API base URL (e.g. `"/tx/list"` or `"/tf/simple/vasps"`), `query` becomes
+    the query string, and a Map/Vec `body` becomes the compacted JSON body
+    (`null` sends none). Returns the decoded body on 2xx (null for 204/empty),
+    an `Err` carrying `HttpError` on non-2xx, or the transport `Err`. Does
+    not retry.
+
+    **Example**
+
+    ```hot
+    res ::notabene::api/send("GET", "/tx/list", {per_page: 10}, null, {})
+    if(is-err(res), ::notabene::api/error-status(res), res.transactions)
+    ```
+    """
+}
+fn (method: Str, path: Str, query: Map, body: Any, opts: Map): Any {
+  creds resolve(opts)
+  cond {
+    is-err(creds) => { creds }
+    => { send-with-creds(method, path, query, body, creds) }
+  }
+}
+
+dispatch-spec
+meta {no-doc: true}
+fn (spec: Result, creds: Map): Any {
+  cond {
+    is-err(spec) => { spec }
+    => {
+      send-with-creds(
+        spec.method,
+        spec.path,
+        or(get(spec, "query"), {}),
+        get(spec, "body"),
+        creds
+      )
+    }
+  }
+}
+
+call
+meta {
+    doc: """
+    Escape hatch for any Notabene API endpoint. `params` become the query
+    string for `GET` and `DELETE` and the compacted JSON body for `POST`,
+    `PUT`, and `PATCH`. Use `send` when an unwrapped endpoint needs both
+    query parameters and a JSON body.
+
+    **Example**
+
+    ```hot
+    ::notabene::api/call("GET", "/tx/list", {per_page: 25})
+    ::notabene::api/call("POST", "/tx/update", {id: "tx-1", txHash: "0xabc"})
+    ```
+    """
+}
+fn
+(method: Str, path: Str): Any {
+  call(method, path, {}, {})
+},
+(method: Str, path: Str, params: Map): Any {
+  call(method, path, params, {})
+},
+(method: Str, path: Str, params: Map, opts: Map): Any {
+  m uppercase(method)
+  in-query or(eq(m, "GET"), eq(m, "DELETE"))
+  send(m, path, if(in-query, params, {}), if(in-query, null, params), opts)
+}
+
+// ---------------------------------------------------------------------------
+// Page pagination (transactions / vasps + pagination / paginateInfo)
+// ---------------------------------------------------------------------------
+
+page-items
+meta {
+    doc: """
+    Extract the item vector from a Notabene list response (`transactions`,
+    `vasps`, `items`, or `data`, or a caller-supplied key). Returns `[]` when
+    absent. Exposed for testing.
+
+    **Example**
+
+    ```hot
+    ::notabene::api/page-items({transactions: [{id: "tx-1"}]})  // [{id: "tx-1"}]
+    ::notabene::api/page-items({vasps: [{did: "did:ethr:0x1"}]}, "vasps")  // [{did: "did:ethr:0x1"}]
+    ```
+    """
+}
+fn
+(response: Any): Vec {
+  cond {
+    not(is-map(response)) => { [] }
+    is-vec(get(response, "transactions")) => { get(response, "transactions") }
+    is-vec(get(response, "vasps")) => { get(response, "vasps") }
+    is-vec(get(response, "items")) => { get(response, "items") }
+    is-vec(get(response, "data")) => { get(response, "data") }
+    => { [] }
+  }
+},
+(response: Any, key: Str): Vec {
+  items if(is-map(response), get(response, key), null)
+  if(is-vec(items), items, [])
+}
+
+page-meta
+meta {
+    doc: """
+    Extract pagination metadata from a Notabene list response (`pagination`,
+    `paginateInfo`, or top-level pagination keys). Exposed for testing.
+
+    **Example**
+
+    ```hot
+    ::notabene::api/page-meta({vasps: [], pagination: {page: 0, per_page: 50, total: 120}})
+    // {page: 0, per_page: 50, total: 120}
+    ```
+    """
+}
+fn (response: Any): Map {
+  cond {
+    not(is-map(response)) => { {} }
+    is-map(get(response, "pagination")) => { get(response, "pagination") }
+    is-map(get(response, "paginateInfo")) => { get(response, "paginateInfo") }
+    => {
+      filter-vals({
+        page: get(response, "page"),
+        per_page: or(get(response, "per_page"), get(response, "resultsPerPage")),
+        total: or(get(response, "total"), get(response, "totalCount")),
+        totalPages: get(response, "totalPages"),
+        hasNextPage: or(get(response, "hasNextPage"), get(response, "has_next_page"))
+      }, is-some)
+    }
+  }
+}
+
+has-next-page
+meta {
+    doc: """
+    True when another page should be fetched after a page returning
+    `item-count` items (with `fetched-total` items accumulated so far from
+    `start-page`). Checks `totalPages`, `total`, and `hasNextPage` in
+    `page-meta`, falling back to `item-count >= page-size`. Exposed for
+    testing.
+
+    **Example**
+
+    ```hot
+    ::notabene::api/has-next-page({pagination: {page: 0, per_page: 2, total: 5}}, 0, 0, 2, 2, 2)  // true
+    ::notabene::api/has-next-page({pagination: {page: 2, per_page: 2, total: 5}}, 2, 0, 2, 1, 5)  // false
+    ```
+    """
+}
+fn (response: Any, current-page: Int, start-page: Int, page-size: Int, item-count: Int, fetched-total: Int): Bool {
+  meta-map page-meta(response)
+  total-pages parse-int(get(meta-map, "totalPages"))
+  total-items parse-int(or(get(meta-map, "total"), get(meta-map, "totalCount")))
+  flag or(get(meta-map, "hasNextPage"), get(meta-map, "has_next_page"))
+  next-index add(sub(current-page, start-page), 1)
+  cond {
+    lte(item-count, 0) => { false }
+    is-some(total-pages) => { lt(next-index, total-pages) }
+    is-some(total-items) => { lt(fetched-total, total-items) }
+    is-bool(flag) => { flag }
+    => { gte(item-count, page-size) }
+  }
+}
+
+walk-pages
+meta {no-doc: true}
+fn (
+  fetch: Fn, item-key: Str?, page: Int, start-page: Int,
+  page-size: Int, limit: Int?, page-count: Int, acc: Vec,
+): Vec {
+  resp fetch(page, page-size)
+  cond {
+    is-err(resp) => { resp }
+    => {
+      items if(is-some(item-key), page-items(resp, item-key), page-items(resp))
+      combined concat(acc, items)
+      cond {
+        and(is-some(limit), gte(length(combined), limit)) => { slice(combined, 0, limit) }
+        not(has-next-page(resp, page, start-page, page-size, length(items), length(combined))) => { combined }
+        gte(page-count, MAX_PAGES) => { combined }
+        => {
+          walk-pages(fetch, item-key, add(page, 1), start-page, page-size, limit, add(page-count, 1), combined)
+        }
+      }
+    }
+  }
+}
+
+collect-pages
+meta {
+    doc: """
+    Follow page-numbered Notabene list responses until the last page, `limit`
+    items are collected (pass `null` for all), or `MAX_PAGES` is reached.
+    `fetch` takes `(page, per-page)` and returns one response Map; the first
+    `Err` is returned immediately. Exposed for testing; `list-all-transfers`
+    and `list-all-vasps` use it.
+
+    **Example**
+
+    ```hot
+    fetch (page, per-page) {
+      if(eq(page, 0),
+        {transactions: [{id: "1"}, {id: "2"}], paginateInfo: {totalPages: 2}},
+        {transactions: [{id: "3"}], paginateInfo: {totalPages: 2}})
+    }
+    map(::notabene::api/collect-pages(fetch, "transactions", 0, 2, 10), (tx) { tx.id })
+    // ["1", "2", "3"]
+    ```
+    """
+}
+fn
+(fetch: Fn, item-key: Str?, start-page: Int, page-size: Int): Vec {
+  collect-pages(fetch, item-key, start-page, page-size, null)
+},
+(fetch: Fn, item-key: Str?, start-page: Int, page-size: Int, limit: Int?): Vec {
+  cond {
+    and(is-some(limit), lte(limit, 0)) => { [] }
+    => {
+      size max(1, min(page-size, MAX_PAGE_SIZE))
+      walk-pages(fetch, item-key, start-page, start-page, size, limit, 1, [])
+    }
+  }
+}

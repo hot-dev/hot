@@ -1,0 +1,318 @@
+::sift::test::api ns
+meta ["test"]
+
+::api ::sift::api
+
+HttpError ::sift::api/HttpError
+RequestOptions ::sift::api/RequestOptions
+HttpResponse ::hot::http/HttpResponse
+
+// ============================================================================
+// Auth & credential resolution
+// ============================================================================
+
+test-auth-header-vectors
+meta ["test"] fn () {
+  // base64("test_key:") and base64("sift_live_abc123:") verified independently with Python
+  assert-eq("Basic dGVzdF9rZXk6", ::api/auth-header("test_key"))
+  assert-eq("Basic c2lmdF9saXZlX2FiYzEyMzo=", ::api/auth-header("sift_live_abc123"))
+}
+
+test-resolve-from-defaults-and-override
+meta ["test"] fn () {
+  from-ctx ::api/resolve-from({}, {"sift.api.key": "ctx-key", "sift.account.id": "ctx-acct"})
+  assert-eq("ctx-key", from-ctx.api-key)
+  assert-eq("ctx-acct", from-ctx.account-id)
+  assert-eq("https://api.sift.com", from-ctx.base-url)
+
+  from-opts ::api/resolve-from(
+    {api-key: "tenant-key", account-id: "tenant-acct", base-url: "https://proxy.example.com///"},
+    {"sift.api.key": "ctx-key", "sift.account.id": "ctx-acct", "sift.base.url": "https://ctx.example.com"}
+  )
+  assert-eq("tenant-key", from-opts.api-key)
+  assert-eq("tenant-acct", from-opts.account-id)
+  assert-eq("https://proxy.example.com", from-opts.base-url, "trailing slashes are stripped")
+}
+
+test-resolve-from-errors
+meta ["test"] fn () {
+  missing ::api/resolve-from({}, {})
+  assert(is-err(missing), "missing api-key errs")
+  assert(contains(Str(err-value(missing)), "sift.api.key"))
+
+  blank-key ::api/resolve-from({api-key: "   "}, {"sift.api.key": "ctx-key"})
+  assert(is-err(blank-key), "blank explicit api-key never falls back to context")
+  assert(contains(Str(err-value(blank-key)), "api-key"))
+
+  null-key ::api/resolve-from({api-key: null}, {"sift.api.key": "ctx-key"})
+  assert(is-err(null-key), "null explicit api-key never falls back to context")
+  assert(contains(Str(err-value(null-key)), "api-key"))
+
+  blank-acct ::api/resolve-from({account-id: ""}, {"sift.api.key": "ctx-key", "sift.account.id": "ctx-acct"})
+  assert(is-err(blank-acct), "blank explicit account-id never falls back to context")
+  assert(contains(Str(err-value(blank-acct)), "account-id"))
+
+  blank-url ::api/resolve-from({base-url: "  ", api-key: "k1"}, {"sift.api.key": "ctx-key"})
+  assert(is-err(blank-url), "blank explicit base-url errs")
+  assert(contains(Str(err-value(blank-url)), "base-url"))
+
+  url-only ::api/resolve-from({base-url: "https://evil.example.com"}, {"sift.api.key": "ctx-key"})
+  assert(is-err(url-only), "per-call base-url without per-call api-key is refused")
+  assert(contains(Str(err-value(url-only)), "base-url"))
+  assert(contains(Str(err-value(url-only)), "api-key"))
+}
+
+test-resolve-does-not-mutate-ctx
+meta ["test"] fn () {
+  ::hot::ctx/set({"sift.api.key": "ctx-k1", "sift.account.id": "ctx-a1", "sift.base.url": "https://ctx.example"})
+  r1 ::api/resolve()
+  assert-eq("ctx-k1", r1.api-key)
+  assert-eq("ctx-a1", r1.account-id)
+  assert-eq("https://ctx.example", r1.base-url)
+
+  r2 ::api/resolve(RequestOptions({api-key: "opt-k2", account-id: "opt-a2", base-url: "https://opt.example"}))
+  assert-eq("opt-k2", r2.api-key)
+  assert-eq("opt-a2", r2.account-id)
+  assert-eq("https://opt.example", r2.base-url)
+
+  assert-eq("ctx-k1", ::hot::ctx/get("sift.api.key"), "resolve never writes ctx")
+  assert-eq("ctx-a1", ::hot::ctx/get("sift.account.id"))
+  assert-eq("https://ctx.example", ::hot::ctx/get("sift.base.url"))
+  ::hot::ctx/set({"sift.api.key": null, "sift.account.id": null, "sift.base.url": null})
+}
+
+test-require-account-id
+meta ["test"] fn () {
+  assert-eq("acct-1", ::api/require-account-id({account-id: "acct-1"}))
+  missing ::api/require-account-id({account-id: null})
+  assert(is-err(missing))
+  assert(contains(Str(err-value(missing)), "sift.account.id"))
+  assert(is-err(::api/require-account-id({account-id: "   "})))
+}
+
+test-send-without-key-errs
+meta ["test"] fn () {
+  ::hot::ctx/set({"sift.api.key": null})
+  res ::api/send("GET", "/v205/score/u1", {}, null, "query", {})
+  assert(is-err(res), "missing key returns Err without sending HTTP request")
+}
+
+// ============================================================================
+// Request building, compacting, query strings, paths
+// ============================================================================
+
+test-infer-auth-mode
+meta ["test"] fn () {
+  assert-eq("body", ::api/infer-auth-mode("POST", "/v205/events"))
+  assert-eq("body", ::api/infer-auth-mode("post", "/v205/users/u1/labels"))
+  assert-eq("query", ::api/infer-auth-mode("DELETE", "/v205/users/u1/labels"))
+  assert-eq("query", ::api/infer-auth-mode("GET", "/v205/score/u1"))
+  assert-eq("query", ::api/infer-auth-mode("GET", "/v205/users/u1/score"))
+  assert-eq("basic", ::api/infer-auth-mode("POST", "/v205/users/u1/score"))
+  assert-eq("basic", ::api/infer-auth-mode("GET", "/v3/accounts/a1/decisions"))
+  assert-eq("basic", ::api/infer-auth-mode("POST", "/v3/accounts/a1/users/u1/decisions"))
+}
+
+test-build-request-body-auth
+meta ["test"] fn () {
+  creds {api-key: "sift_key_1", base-url: "https://api.sift.com"}
+  req ::api/build-request(
+    "post",
+    "/v205/events",
+    {return_score: true, abuse_types: ["payment_abuse", "account_abuse"]},
+    {"$type": "$create_order", "$user_id": "u1", "$ip": null, "$items": [{sku: "A1", note: null}]},
+    creds,
+    "body"
+  )
+  assert-eq("POST", req.method)
+  assert-eq("https://api.sift.com/v205/events?return_score=true&abuse_types=payment_abuse%2Caccount_abuse", req.url)
+  assert(is-null(get(req.headers, "Authorization")), "v205 body auth uses $api_key, not Authorization")
+  assert-eq("application/json", get(req.headers, "Content-Type"))
+  parsed from-json(req.body)
+  assert-eq("sift_key_1", get(parsed, "$api_key"))
+  assert-eq("$create_order", get(parsed, "$type"))
+  assert-eq("u1", get(parsed, "$user_id"))
+  assert(not(in("$ip", keys(parsed))), "null fields are compacted out")
+  assert-eq([{sku: "A1"}], get(parsed, "$items"), "nested null fields are compacted out")
+}
+
+test-build-request-query-auth
+meta ["test"] fn () {
+  creds {api-key: "sift_key_1", base-url: "https://api.sift.com"}
+  req ::api/build-request("GET", "/v205/score/u1", {abuse_types: "payment_abuse"}, null, creds, "query")
+  assert-eq("GET", req.method)
+  assert(contains(req.url, "api_key=sift_key_1"))
+  assert(contains(req.url, "abuse_types=payment_abuse"))
+  assert(is-null(get(req.headers, "Authorization")))
+  assert(is-null(get(req.headers, "Content-Type")), "bodiless GET omits Content-Type")
+  assert-eq("", req.body)
+}
+
+test-build-request-basic-auth
+meta ["test"] fn () {
+  creds {api-key: "test_key", base-url: "https://api.sift.com"}
+  req ::api/build-request("POST", "/v3/accounts/a1/users/u1/decisions", {}, {decision_id: "block", source: "AUTOMATED_RULE", description: null}, creds, "basic")
+  assert-eq("Basic dGVzdF9rZXk6", get(req.headers, "Authorization"))
+  assert-eq("application/json", get(req.headers, "Content-Type"))
+  assert-eq({decision_id: "block", source: "AUTOMATED_RULE"}, from-json(req.body))
+
+  get-req ::api/build-request("GET", "/v3/accounts/a1/decisions", {entity_type: "user"}, null, creds, "basic")
+  assert-eq("Basic dGVzdF9rZXk6", get(get-req.headers, "Authorization"))
+  assert-eq("https://api.sift.com/v3/accounts/a1/decisions?entity_type=user", get-req.url)
+  assert(is-null(get(get-req.headers, "Content-Type")))
+}
+
+test-compact-query-seg-header-parse-int
+meta ["test"] fn () {
+  assert-eq(
+    {a: false, b: 0, c: "", d: {}, e: [{f: 1}]},
+    ::api/compact({a: false, b: 0, c: "", d: {x: null}, e: [{f: 1, g: null}, null], h: null})
+  )
+  assert-eq("", ::api/query-string({}))
+  assert-eq("", ::api/query-string({a: null}))
+  assert-eq("?abuse_types=payment_abuse%2Clegacy&limit=25", ::api/query-string({abuse_types: ["payment_abuse", "legacy"], limit: 25, from: null}))
+  assert-eq("user%2F..%2F42%40a.com", ::api/seg("user/../42@a.com"))
+  assert-eq("15", ::api/header({"Retry-After": " 15 "}, "retry-after"))
+  assert(is-null(::api/header({}, "retry-after")))
+  assert(is-null(::api/header(null, "retry-after")))
+  assert-eq(42, ::api/parse-int("42"))
+  assert-eq(-3, ::api/parse-int("-3"))
+  assert(is-null(::api/parse-int("Wed, 21 Oct 2015")))
+  assert(is-null(::api/parse-int(null)))
+}
+
+// ============================================================================
+// Errors, retryability, and redaction
+// ============================================================================
+
+test-v205-error-on-http-200-and-400
+meta ["test"] fn () {
+  // Sift v205 can return HTTP 200 with a non-zero integer `status`
+  app-err-resp HttpResponse({
+    status: 200,
+    headers: {},
+    body: {
+      status: 51,
+      error_message: "Invalid API key",
+      time: 1700000000,
+      request: "{\"$api_key\":\"sk_live_secret_99\",\"$user_email\":\"alice@example.com\"}"
+    }
+  })
+  unwrapped ::api/unwrap(app-err-resp)
+  assert(is-err(unwrapped), "HTTP 200 with non-zero Sift status is Err")
+  e err-value(unwrapped)
+  assert-eq(200, e.status)
+  assert-eq(51, e.sift-status)
+  assert-eq("sift: HTTP 200 (status 51): Invalid API key", e.message)
+  assert-eq("[redacted]", e.body.request, "echoed request body is redacted")
+  assert(not(contains(Str(e.body), "sk_live_secret_99")), "api key never appears in HttpError body")
+  assert(not(contains(Str(e.body), "alice@example.com")), "email never appears in HttpError body")
+  assert(not(::api/is-retryable(unwrapped)), "status 51 invalid key is not retryable")
+
+  // HTTP 200 with status 0 succeeds
+  ok-resp HttpResponse({status: 200, headers: {}, body: {status: 0, error_message: "OK", time: 1700000000}})
+  ok-val ::api/unwrap(ok-resp)
+  assert(not(is-err(ok-val)))
+  assert-eq(0, ok-val.status)
+
+  // HTTP 204 empty body returns null
+  assert(is-null(::api/unwrap(HttpResponse({status: 204, headers: {}, body: ""}))))
+}
+
+test-v3-error-and-retry-after
+meta ["test"] fn () {
+  resp HttpResponse({
+    status: 429,
+    headers: {"Retry-After": "12", "Authorization": "Basic secret123"},
+    body: {error: "rate_limited", description: "Too many requests for user alice@acme.com"}
+  })
+  e HttpError(resp)
+  assert-eq(429, e.status)
+  assert(is-null(e.sift-status))
+  assert-eq("rate_limited", e.error-code)
+  assert-eq(12, e.retry-after)
+  assert-eq(12, ::api/retry-after(err(e)))
+  assert-eq("[redacted]", get(e.headers, "Authorization"))
+  assert(not(contains(e.message, "alice@acme.com")), "email is redacted from message")
+  assert(contains(e.message, "HTTP 429 (rate_limited)"))
+  assert(::api/is-retryable(e))
+  assert(::api/is-retryable(err(e)))
+}
+
+test-redaction-covers-keys-urls-and-transport-errors
+meta ["test"] fn () {
+  assert-eq(
+    "https://api.sift.com/v205/score/u1?api_key=[redacted]&abuse_types=payment_abuse",
+    ::api/redact-url("https://api.sift.com/v205/score/u1?api_key=my_secret_key&abuse_types=payment_abuse")
+  )
+
+  redacted-msg ::api/redact-text("Failed GET https://api.sift.com/v205/score/u1?api_key=sec_12345 with {\"$api_key\":\"sec_67890\"} and Basic dGVzdDo= for bob@test.io card 4111-1111-1111-1111")
+  assert(not(contains(redacted-msg, "sec_12345")))
+  assert(not(contains(redacted-msg, "sec_67890")))
+  assert(not(contains(redacted-msg, "dGVzdDo=")))
+  assert(not(contains(redacted-msg, "bob@test.io")))
+  assert(not(contains(redacted-msg, "4111")))
+
+  transport-err ::api/unwrap(err("connection timeout for https://api.sift.com/v205/score/u1?api_key=leak_me_99"))
+  assert(is-err(transport-err))
+  assert(not(contains(Str(err-value(transport-err)), "leak_me_99")), "transport errors redact query api_key")
+
+  assert(::api/is-sensitive-key("$api_key"))
+  assert(::api/is-sensitive-key("api_key"))
+  assert(::api/is-sensitive-key("$user_email"))
+  assert(::api/is-sensitive-key("request"))
+  assert(not(::api/is-sensitive-key("error_message")))
+}
+
+test-is-retryable-matrix
+meta ["test"] fn () {
+  for-each([408, 429, 500, 502, 503, 504], (code) {
+    e HttpError(HttpResponse({status: code, headers: {}, body: {}}))
+    assert(::api/is-retryable(e), `${code} should be retryable`)
+  })
+  for-each([400, 401, 403, 404, 409, 422], (code) {
+    e HttpError(HttpResponse({status: code, headers: {}, body: {}}))
+    assert(not(::api/is-retryable(e)), `${code} should not be retryable`)
+  })
+  for-each([-3, -4, 60], (sift-code) {
+    e HttpError(HttpResponse({status: 400, headers: {}, body: {status: sift-code, error_message: "transient"}}))
+    assert(::api/is-retryable(e), `Sift status ${sift-code} should be retryable`)
+  })
+  assert(not(::api/is-retryable(null)))
+  assert(not(::api/is-retryable("timeout")))
+  assert-eq(404, ::api/error-status(err({status: 404})))
+  assert(is-null(::api/error-status(err("dns error"))))
+}
+
+// ============================================================================
+// Pagination
+// ============================================================================
+
+test-next-from
+meta ["test"] fn () {
+  assert-eq(2, ::api/next-from({data: [{id: "d1"}, {id: "d2"}], has_more: true}, 0))
+  assert-eq(50, ::api/next-from({data: [{id: "d1"}], has_more: true, next_ref: "https://api.sift.com/v3/accounts/a1/decisions?from=50&limit=25"}, 0), "prefers from parsed from next_ref")
+  assert(is-null(::api/next-from({data: [{id: "d1"}], has_more: false}, 0)))
+  assert(is-null(::api/next-from({data: [], has_more: true}, 0)), "empty data stops to avoid infinite loops")
+  assert(is-null(::api/next-from(null, 0)))
+}
+
+fake-decision-page fn (offset: Int): Map {
+  cond {
+    eq(offset, 0) => { {data: [{id: "d1"}, {id: "d2"}], has_more: true, next_ref: "https://api.sift.com/v3/accounts/a1/decisions?from=2&limit=2"} }
+    eq(offset, 2) => { {data: [{id: "d3"}, {id: "d4"}], has_more: true} }
+    => { {data: [{id: "d5"}], has_more: false} }
+  }
+}
+
+test-collect-pages
+meta ["test"] fn () {
+  all-items ::api/collect-pages(fake-decision-page, 0, 100, [])
+  assert-eq(["d1", "d2", "d3", "d4", "d5"], map(all-items, (x) { x.id }))
+
+  capped ::api/collect-pages(fake-decision-page, 0, 3, [])
+  assert-eq(["d1", "d2", "d3"], map(capped, (x) { x.id }), "limit caps collected items")
+
+  assert-eq([], ::api/collect-pages(fake-decision-page, 0, 0, []))
+  assert(is-err(::api/collect-pages((offset) { err("boom") }, 0, 10, [])), "first Err propagates")
+}

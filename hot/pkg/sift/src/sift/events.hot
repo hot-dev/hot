@@ -1,0 +1,346 @@
+::sift::events ns
+meta {
+    doc: """
+    Sift Events API v205 (`POST /v205/events`) and Labels API v205
+    (`POST` / `DELETE /v205/users/{userId}/labels`).
+
+    - `track` sends reserved (`$create_order`, `$login`, `$transaction`, ...)
+      or custom events with `$api_key` injected into the JSON body, and
+      optionally requests synchronous scores or workflow status via query
+      parameters (`return_score`, `return_workflow_status`, `abuse_types`,
+      `return_route_info`, `force_workflow_run`, `fields`).
+    - `label-user` applies a fraud/legitimate feedback label to a user
+      (Sift recommends `::sift::decisions/apply-decision` for new integrations,
+      but Labels remain supported for legacy workflows).
+    - `unlabel-user` removes one abuse type's label or all labels for a user.
+    """
+}
+
+::api ::sift::api
+
+seg ::sift::api/seg
+compact ::sift::api/compact
+
+non-blank
+meta {no-doc: true}
+fn (value: Any): Str? {
+  if(is-str(value), if(is-empty(trim(value)), null, trim(value)), null)
+}
+
+format-abuse-types
+meta {no-doc: true}
+fn (value: Any): Str? {
+  cond {
+    is-vec(value) => {
+      cleaned filter(map(value, (v) { non-blank(v) }), is-some)
+      if(is-empty(cleaned), null, join(cleaned, ","))
+    }
+
+    is-str(value) => { non-blank(value) }
+    => { null }
+  }
+}
+
+plain-map
+meta {no-doc: true}
+fn (value: Any): Map {
+  cond {
+    not(is-map(value)) => { {} }
+    => { reduce(keys(value), (acc, k) { assoc(acc, k, get(value, k)) }, {}) }
+  }
+}
+
+extract-event-query
+meta {no-doc: true}
+fn (opts: Map): Map {
+  m if(is-map(opts), plain-map(opts), {})
+  nested if(is-map(get(m, "query")), plain-map(get(m, "query")), {})
+  return-score or(get(m, "return_score"), get(m, "return-score"))
+  return-wf or(get(m, "return_workflow_status"), get(m, "return-workflow-status"))
+  return-route or(get(m, "return_route_info"), get(m, "return-route-info"))
+  force-wf or(get(m, "force_workflow_run"), get(m, "force-workflow-run"))
+  abuse-types format-abuse-types(or(get(m, "abuse_types"), get(m, "abuse-types")))
+  fields-val non-blank(get(m, "fields"))
+  compact({
+    ...nested,
+    return_score: return-score,
+    return_workflow_status: return-wf,
+    return_route_info: return-route,
+    force_workflow_run: force-wf,
+    abuse_types: abuse-types,
+    fields: fields-val
+  })
+}
+
+normalize-label-fields
+meta {no-doc: true}
+fn (fields: Map): Map {
+  raw plain-map(fields)
+  is-bad cond {
+    in("$is_bad", keys(raw)) => { get(raw, "$is_bad") }
+    in("is_bad", keys(raw)) => { get(raw, "is_bad") }
+    in("is-bad", keys(raw)) => { get(raw, "is-bad") }
+    => { null }
+  }
+
+  abuse-type or(get(raw, "$abuse_type"), or(get(raw, "abuse_type"), get(raw, "abuse-type")))
+  description or(get(raw, "$description"), get(raw, "description"))
+  source or(get(raw, "$source"), get(raw, "source"))
+  analyst or(get(raw, "$analyst"), get(raw, "analyst"))
+  ts or(get(raw, "$time"), get(raw, "time"))
+
+  alias-keys ["is_bad", "is-bad", "abuse_type", "abuse-type", "description", "source", "analyst", "time", "$api_key"]
+  passthrough reduce(keys(raw), (acc, k) {
+    if(in(Str(k), alias-keys), acc, assoc(acc, k, get(raw, k)))
+  }, {})
+
+  compact({
+    ...passthrough,
+    "$is_bad": is-bad,
+    "$abuse_type": abuse-type,
+    "$description": description,
+    "$source": source,
+    "$analyst": analyst,
+    "$time": ts
+  })
+}
+
+// ---------------------------------------------------------------------------
+// Events API v205
+// ---------------------------------------------------------------------------
+
+track-request
+meta {
+    doc: """
+    Build and validate the request spec `{method, path, query, body, auth-mode}`
+    for `POST /v205/events` without sending it. Extracts optional query
+    parameters (`return_score`, `return_workflow_status`, `return_route_info`,
+    `abuse_types`, `force_workflow_run`, `fields`) from `opts` (snake_case or
+    kebab-case), drops nulls from `fields`, and sets `"$type"`.
+
+    **Example**
+
+    ```hot
+    spec ::sift::events/track-request(
+      "$create_order",
+      {"$user_id": "u1", "$order_id": "ord-1", "$currency_code": null},
+      {return_score: true, abuse_types: ["payment_abuse"]}
+    )
+    spec.path  // "/v205/events"
+    spec.query  // {return_score: true, abuse_types: "payment_abuse"}
+    ```
+    """
+}
+fn
+(event-type: Str, fields: Map): Map {
+  track-request(event-type, fields, {})
+},
+(event-type: Str, fields: Map, opts: Map): Map {
+  ev non-blank(event-type)
+  cond {
+    is-null(ev) => { err("sift: event-type is required and cannot be blank") }
+    => {
+      clean-fields delete(plain-map(fields), "$api_key")
+      body compact(assoc(clean-fields, "$type", ev))
+      {
+        method: "POST",
+        path: "/v205/events",
+        query: extract-event-query(opts),
+        body: body,
+        auth-mode: "body"
+      }
+    }
+  }
+}
+
+track
+meta {
+    doc: """
+    POST /v205/events - Send a reserved (e.g. `"$create_order"`, `"$login"`,
+    `"$transaction"`) or custom event to Sift.
+
+    Pass optional query flags (`return_score`, `return_workflow_status`,
+    `return_route_info`, `abuse_types`, `force_workflow_run`, `fields` — in
+    snake_case or kebab-case) and/or per-call credentials (`api-key`,
+    `base-url`) in `opts`, or pass query options and credential options as
+    separate 3rd and 4th arguments.
+
+    **Example**
+
+    ```hot
+    ::sift::events/track(
+      "$create_order",
+      {"$user_id": "billy_jones_301", "$order_id": "ORDER-28168441", "$amount": 506790000, "$currency_code": "USD"},
+      {return_score: true, abuse_types: ["payment_abuse"]}
+    )
+    ```
+    """
+}
+fn
+(event-type: Str, fields: Map): Map {
+  track(event-type, fields, {})
+},
+(event-type: Str, fields: Map, opts: Map): Map {
+  track(event-type, fields, opts, opts)
+},
+(event-type: Str, fields: Map, query-opts: Map, opts: Map): Map {
+  spec track-request(event-type, fields, query-opts)
+  cond {
+    is-err(spec) => { spec }
+    => { ::api/send(spec.method, spec.path, spec.query, spec.body, spec.auth-mode, opts) }
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Labels API v205
+// ---------------------------------------------------------------------------
+
+label-user-request
+meta {
+    doc: """
+    Build and validate the request spec for `POST /v205/users/{userId}/labels`
+    without sending it. Accepts Sift `$`-prefixed keys (`$is_bad`,
+    `$abuse_type`, `$description`, `$source`, `$analyst`, `$time`) or plain
+    kebab/snake aliases (`is-bad`, `abuse-type`, `description`, `source`,
+    `analyst`, `time`). Requires a non-blank `user-id` and a boolean `$is_bad`.
+
+    **Example**
+
+    ```hot
+    spec ::sift::events/label-user-request("u1", {is-bad: true, abuse-type: "payment_abuse", source: "Manual Review"})
+    spec.path  // "/v205/users/u1/labels"
+    ```
+    """
+}
+fn (user-id: Str, fields: Map): Map {
+  uid non-blank(user-id)
+  body normalize-label-fields(fields)
+  cond {
+    is-null(uid) => { err("sift: user-id is required and cannot be blank") }
+    not(is-bool(get(body, "$is_bad"))) => { err("sift: $is_bad (Bool) is required when labeling a user") }
+    => {
+      {
+        method: "POST",
+        path: `/v205/users/${seg(uid)}/labels`,
+        query: {},
+        body: body,
+        auth-mode: "body"
+      }
+    }
+  }
+}
+
+label-user
+meta {
+    doc: """
+    POST /v205/users/{userId}/labels - Label a user as fraudulent (`is-bad:
+    true`) or legitimate (`is-bad: false`) for Sift model training.
+
+    Accepts either `(user-id, is-bad, fields?, opts?)` or
+    `(user-id, fields, opts?)` where `fields` includes `"$is_bad"` (or
+    `is-bad`). Optional label fields: `$abuse_type`, `$description`,
+    `$source`, `$analyst`, `$time`.
+
+    **Example**
+
+    ```hot
+    ::sift::events/label-user("billy_jones_301", true, {
+      abuse-type: "payment_abuse",
+      description: "Chargeback confirmed",
+      source: "Chargeback"
+    })
+    ```
+    """
+}
+fn
+(user-id: Str, is-bad: Bool): Map {
+  label-user(user-id, is-bad, {}, {})
+},
+(user-id: Str, is-bad: Bool, fields: Map): Map {
+  label-user(user-id, is-bad, fields, {})
+},
+(user-id: Str, is-bad: Bool, fields: Map, opts: Map): Map {
+  label-user(user-id, assoc(plain-map(fields), "$is_bad", is-bad), opts)
+},
+(user-id: Str, fields: Map): Map {
+  label-user(user-id, fields, {})
+},
+(user-id: Str, fields: Map, opts: Map): Map {
+  spec label-user-request(user-id, fields)
+  cond {
+    is-err(spec) => { spec }
+    => { ::api/send(spec.method, spec.path, spec.query, spec.body, spec.auth-mode, opts) }
+  }
+}
+
+unlabel-user-request
+meta {
+    doc: """
+    Build and validate the request spec for
+    `DELETE /v205/users/{userId}/labels` without sending it. Passing `null` for
+    `abuse-type` omits the `abuse_type` query param, which tells Sift to remove
+    all labels across all abuse types for the user.
+
+    **Example**
+
+    ```hot
+    spec ::sift::events/unlabel-user-request("u1", "payment_abuse")
+    spec.method  // "DELETE"
+    spec.query  // {abuse_type: "payment_abuse"}
+    ```
+    """
+}
+fn
+(user-id: Str): Map {
+  unlabel-user-request(user-id, null)
+},
+(user-id: Str, abuse-type: Str?): Map {
+  uid non-blank(user-id)
+  abuse non-blank(abuse-type)
+  cond {
+    is-null(uid) => { err("sift: user-id is required and cannot be blank") }
+    => {
+      {
+        method: "DELETE",
+        path: `/v205/users/${seg(uid)}/labels`,
+        query: if(is-some(abuse), {abuse_type: abuse}, {}),
+        body: null,
+        auth-mode: "query"
+      }
+    }
+  }
+}
+
+unlabel-user
+meta {
+    doc: """
+    DELETE /v205/users/{userId}/labels - Remove a user's label for one
+    `abuse-type`, or pass `null` (or omit `abuse-type`) to clear all labels for
+    the user. Sift returns HTTP 204 No Content (`null`).
+
+    **Example**
+
+    ```hot
+    ::sift::events/unlabel-user("billy_jones_301", "payment_abuse")
+    ::sift::events/unlabel-user("billy_jones_301")  // remove all labels
+    ```
+    """
+}
+fn
+(user-id: Str): Any {
+  unlabel-user(user-id, null, {})
+},
+(user-id: Str, abuse-type: Str?): Any {
+  unlabel-user(user-id, abuse-type, {})
+},
+(user-id: Str, opts: Map): Any {
+  abuse or(get(opts, "abuse-type"), get(opts, "abuse_type"))
+  unlabel-user(user-id, if(is-str(abuse), abuse, null), opts)
+},
+(user-id: Str, abuse-type: Str?, opts: Map): Any {
+  spec unlabel-user-request(user-id, abuse-type)
+  cond {
+    is-err(spec) => { spec }
+    => { ::api/send(spec.method, spec.path, spec.query, spec.body, spec.auth-mode, opts) }
+  }
+}
