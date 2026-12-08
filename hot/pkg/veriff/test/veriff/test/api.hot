@@ -1,0 +1,439 @@
+::veriff::test::api ns
+meta ["test"]
+
+::api ::veriff::api
+
+HttpError ::veriff::api/HttpError
+HttpResponse ::hot::http/HttpResponse
+RequestOptions ::veriff::api/RequestOptions
+
+// Independent HMAC-SHA256 vectors computed with Python's hmac module using
+// secret "veriff_shared_secret_test":
+SECRET "veriff_shared_secret_test"
+SESSION_ID "90a52754-2009-4810-a0d1-86222c4f693e"
+SESSION_ID_SIG "ed5a14a640643631bc609e013fb78b69932ffd648d9e958b9ce30b473a8bb167"
+MEDIA_ID "d69a07cf-4434-4d36-be6c-d22af7dc01fb"
+MEDIA_ID_SIG "58acacc9fb9e73a257021a19c6554b7847c4fba80cad1b3581fbdef364ea31e2"
+PATCH_BODY """{"verification":{"status":"submitted"}}"""
+PATCH_BODY_SIG "d1f472f3823a59667a666832853b689c01b4b1fd0d5d0d09dd0cfe04f5876802"
+
+// ============================================================================
+// Signing and auth headers
+// ============================================================================
+
+test-sign-and-auth-headers
+meta ["test"]
+fn () {
+  assert-eq(SESSION_ID_SIG, ::api/sign(SECRET, SESSION_ID), "sessionId HMAC-SHA256 vector")
+  assert-eq(MEDIA_ID_SIG, ::api/sign(SECRET, MEDIA_ID), "mediaId HMAC-SHA256 vector")
+  assert-eq(PATCH_BODY_SIG, ::api/sign(SECRET, PATCH_BODY), "JSON body HMAC-SHA256 vector")
+  assert-eq(PATCH_BODY_SIG, ::api/sign(SECRET, Bytes(PATCH_BODY)), "Bytes body matches Str body")
+
+  signed ::api/auth-headers("pub-key-1", SECRET, SESSION_ID)
+  assert-eq("pub-key-1", get(signed, "X-AUTH-CLIENT"))
+  assert-eq(SESSION_ID_SIG, get(signed, "X-HMAC-SIGNATURE"))
+
+  unsigned ::api/auth-headers("pub-key-1")
+  assert-eq("pub-key-1", get(unsigned, "X-AUTH-CLIENT"))
+  assert(is-null(get(unsigned, "X-HMAC-SIGNATURE")))
+
+  null-payload ::api/auth-headers("pub-key-1", SECRET, null)
+  assert-eq("pub-key-1", get(null-payload, "X-AUTH-CLIENT"))
+  assert(is-null(get(null-payload, "X-HMAC-SIGNATURE")))
+}
+
+// ============================================================================
+// Credential resolution (opts over ctx, pairing, fail closed, no leakage)
+// ============================================================================
+
+CTX {
+  "veriff.api.key": "ctx_api_key",
+  "veriff.shared.secret": "ctx_shared_secret",
+  "veriff.base.url": "https://ctx.veriff.example.com/"
+}
+
+test-resolve-from-opts-and-ctx
+meta ["test"]
+fn () {
+  from-ctx ::api/resolve-from({}, {"veriff.api.key": "k1", "veriff.shared.secret": "s1"})
+  assert-eq("k1", from-ctx.api-key)
+  assert-eq("s1", from-ctx.shared-secret)
+  assert-eq("https://stationapi.veriff.com", from-ctx.base-url)
+
+  // Context custom base-url strips trailing slash
+  from-ctx-custom ::api/resolve-from({}, CTX)
+  assert-eq("ctx_api_key", from-ctx-custom.api-key)
+  assert-eq("ctx_shared_secret", from-ctx-custom.shared-secret)
+  assert-eq("https://ctx.veriff.example.com", from-ctx-custom.base-url)
+
+  // Per-call credentials ignore ctx base-url and default to BASE_URL
+  from-opts ::api/resolve-from({api-key: "tenant_k", shared-secret: "tenant_s"}, CTX)
+  assert-eq("tenant_k", from-opts.api-key)
+  assert-eq("tenant_s", from-opts.shared-secret)
+  assert-eq("https://stationapi.veriff.com", from-opts.base-url)
+
+  // Per-call custom base-url with matching per-call pair strips trailing slashes
+  custom ::api/resolve-from(
+    {api-key: "tenant_k", shared-secret: "tenant_s", base-url: "https://eu.veriff.example.com///"},
+    CTX
+  )
+  assert-eq("https://eu.veriff.example.com", custom.base-url)
+
+  // Typed RequestOptions with unset fields falls back cleanly to ctx
+  assert-eq("ctx_api_key", ::api/resolve-from(untype(RequestOptions({})), CTX).api-key)
+}
+
+test-resolve-from-errors-and-security
+meta ["test"]
+fn () {
+  missing ::api/resolve-from({}, {})
+  assert(is-err(missing), "missing credentials errs")
+  assert(contains(Str(err-value(missing)), "veriff.api.key"))
+  assert(contains(Str(err-value(missing)), "veriff.shared.secret"))
+
+  missing-secret ::api/resolve-from({}, {"veriff.api.key": "only_key"})
+  assert(is-err(missing-secret), "missing ctx secret errs")
+
+  blank-key ::api/resolve-from({api-key: "  ", shared-secret: "s1"}, CTX)
+  assert(is-err(blank-key), "blank api-key never falls back to ctx")
+  assert(contains(Str(err-value(blank-key)), "api-key"))
+
+  null-key ::api/resolve-from({api-key: null}, CTX)
+  assert(is-err(null-key), "null api-key never falls back to ctx")
+
+  empty-secret ::api/resolve-from({api-key: "k1", shared-secret: ""}, CTX)
+  assert(is-err(empty-secret), "empty shared-secret never falls back to ctx")
+  assert(contains(Str(err-value(empty-secret)), "shared-secret"))
+
+  null-secret ::api/resolve-from({shared-secret: null}, CTX)
+  assert(is-err(null-secret), "null shared-secret never falls back to ctx")
+
+  blank-url ::api/resolve-from({api-key: "k1", shared-secret: "s1", base-url: " "}, CTX)
+  assert(is-err(blank-url), "blank base-url errs")
+
+  key-only ::api/resolve-from({api-key: "k1"}, CTX)
+  assert(is-err(key-only), "api-key without shared-secret errs")
+
+  secret-only ::api/resolve-from({shared-secret: "s1"}, CTX)
+  assert(is-err(secret-only), "shared-secret without api-key errs")
+
+  url-without-creds ::api/resolve-from({base-url: "https://evil.example.com"}, CTX)
+  assert(is-err(url-without-creds), "per-call base-url requires per-call credentials")
+  assert(contains(Str(err-value(url-without-creds)), "base-url"))
+
+  bad-scheme ::api/resolve-from({api-key: "k1", shared-secret: "s1", base-url: "ftp://example.com"}, {})
+  assert(is-err(bad-scheme), "non-http(s) base-url is rejected")
+}
+
+test-resolve-never-writes-ctx
+meta ["test"]
+fn () {
+  resolved ::api/resolve({api-key: "opt_k", shared-secret: "opt_s"})
+  assert-eq("opt_k", resolved.api-key)
+  assert-eq("opt_s", resolved.shared-secret)
+  assert(is-null(::hot::ctx/get("veriff.api.key")), "resolve never writes api key to ctx")
+  assert(is-null(::hot::ctx/get("veriff.shared.secret")), "resolve never writes shared secret to ctx")
+  assert(is-err(::api/resolve({api-key: ""})), "blank key errs through resolve")
+  assert(is-err(::api/resolve({})), "empty ctx errs through resolve")
+}
+
+test-resolve-with-live-ctx-overrides-and-isolation
+meta ["test"]
+fn () {
+  ::hot::ctx/set({"veriff.api.key": "ctx_k", "veriff.shared.secret": "ctx_s"})
+
+  from-ctx ::api/resolve()
+  assert-eq("ctx_k", from-ctx.api-key)
+  assert-eq("ctx_s", from-ctx.shared-secret)
+  assert-eq("https://stationapi.veriff.com", from-ctx.base-url)
+
+  override ::api/resolve({api-key: "tenant_k", shared-secret: "tenant_s", base-url: "https://tenant.veriff.example.com/"})
+  assert-eq("tenant_k", override.api-key)
+  assert-eq("tenant_s", override.shared-secret)
+  assert-eq("https://tenant.veriff.example.com", override.base-url)
+  assert-eq("ctx_k", ::hot::ctx/get("veriff.api.key"), "override never mutates ctx key")
+  assert-eq("ctx_s", ::hot::ctx/get("veriff.shared.secret"), "override never mutates ctx secret")
+
+  assert(is-err(::api/resolve({api-key: " "})), "blank per-call key never falls back to ctx")
+  assert(is-err(::api/resolve({base-url: "https://evil.example.com"})), "per-call base-url never receives ctx secrets")
+
+  ::hot::ctx/set({"veriff.api.key": null, "veriff.shared.secret": null})
+}
+
+// ============================================================================
+// Request building, compacting, query strings, paths, and signing rules
+// ============================================================================
+
+test-compact-and-encode-body
+meta ["test"]
+fn () {
+  out ::api/compact({
+    verification: {
+      callback: "https://example.com/done",
+      lang: null,
+      person: {firstName: "Jane", middleName: null},
+      active: false,
+      count: 0,
+      note: "",
+      tags: ["kyc", null, {k: "v", unset: null}],
+      empty_obj: {}
+    }
+  })
+  assert-eq({
+    verification: {
+      callback: "https://example.com/done",
+      person: {firstName: "Jane"},
+      active: false,
+      count: 0,
+      note: "",
+      tags: ["kyc", {k: "v"}],
+      empty_obj: {}
+    }
+  }, out)
+
+  assert-eq("", ::api/encode-body(null))
+  assert-eq(PATCH_BODY, ::api/encode-body({verification: {status: "submitted", reason: null}}))
+}
+
+test-query-string-seg-and-path-resource-id
+meta ["test"]
+fn () {
+  assert-eq("", ::api/query-string({}))
+  assert-eq("", ::api/query-string({lang: null}))
+  assert-eq("?lang=en&types=passport%2Cid_card", ::api/query-string({lang: "en", types: ["passport", "id_card"], skip: null}))
+  assert-eq("sess%2F..%2Fdecision", ::api/seg("sess/../decision"))
+
+  assert-eq(SESSION_ID, ::api/path-resource-id(`/v1/sessions/${SESSION_ID}/decision`))
+  assert-eq(SESSION_ID, ::api/path-resource-id(`/v1/sessions/${SESSION_ID}`))
+  assert-eq(SESSION_ID, ::api/path-resource-id(`https://stationapi.veriff.com/v1/sessions/${SESSION_ID}/watchlist-screening?foo=1`))
+  assert-eq(MEDIA_ID, ::api/path-resource-id(`/v1/media/${MEDIA_ID}`))
+  assert-eq("att-123", ::api/path-resource-id("/v1/attempts/att-123/media"))
+  assert-eq("sess 1", ::api/path-resource-id("/v1/sessions/sess%201/decision"))
+  assert-eq("sess-1", ::api/path-resource-id("/sessions/sess-1/decision"))
+  assert(is-null(::api/path-resource-id("/v1/sessions")), "collection path has no resource ID")
+  assert(is-null(::api/path-resource-id("/sessions")), "unversioned collection path has no resource ID")
+}
+
+test-build-request-signing-rules
+meta ["test"]
+fn () {
+  creds {api-key: "pub-1", shared-secret: SECRET, base-url: "https://stationapi.veriff.com"}
+
+  // PATCH signs the exact compacted raw JSON body
+  patch-req ::api/build-request(
+    "patch",
+    `https://stationapi.veriff.com/v1/sessions/${SESSION_ID}`,
+    {verification: {status: "submitted", extra: null}},
+    null,
+    creds
+  )
+  assert-eq("PATCH", patch-req.method)
+  assert-eq(PATCH_BODY, patch-req.body)
+  assert-eq("pub-1", get(patch-req.headers, "X-AUTH-CLIENT"))
+  assert-eq(PATCH_BODY_SIG, get(patch-req.headers, "X-HMAC-SIGNATURE"), "PATCH signs exact raw JSON body")
+  assert-eq("application/json", get(patch-req.headers, "Content-Type"))
+
+  // GET session decision signs sessionId (explicitly and via auto-extraction)
+  get-req ::api/build-request(
+    "get",
+    `https://stationapi.veriff.com/v1/sessions/${SESSION_ID}/decision`,
+    null,
+    SESSION_ID,
+    creds
+  )
+  assert-eq("GET", get-req.method)
+  assert-eq("", get-req.body)
+  assert-eq(SESSION_ID_SIG, get(get-req.headers, "X-HMAC-SIGNATURE"), "GET decision signs sessionId")
+  assert(is-null(get(get-req.headers, "Content-Type")), "bodiless GET omits Content-Type")
+
+  auto-get ::api/build-request(
+    "GET",
+    `https://stationapi.veriff.com/v1/sessions/${SESSION_ID}/person`,
+    null,
+    creds
+  )
+  assert-eq(SESSION_ID_SIG, get(auto-get.headers, "X-HMAC-SIGNATURE"), "4-arity GET auto-extracts sessionId")
+
+  // DELETE session signs sessionId
+  del-req ::api/build-request(
+    "DELETE",
+    `https://stationapi.veriff.com/v1/sessions/${SESSION_ID}`,
+    null,
+    SESSION_ID,
+    creds
+  )
+  assert-eq("DELETE", del-req.method)
+  assert-eq(SESSION_ID_SIG, get(del-req.headers, "X-HMAC-SIGNATURE"), "DELETE signs sessionId")
+
+  // GET /v1/media/{mediaId} signs mediaId
+  media-req ::api/build-request(
+    "GET",
+    `https://stationapi.veriff.com/v1/media/${MEDIA_ID}`,
+    null,
+    MEDIA_ID,
+    creds
+  )
+  assert-eq(MEDIA_ID_SIG, get(media-req.headers, "X-HMAC-SIGNATURE"), "GET media signs mediaId")
+
+  // POST /v1/sessions signs the exact compacted raw JSON body sent on the wire
+  post-req ::api/build-request(
+    "POST",
+    "https://stationapi.veriff.com/v1/sessions",
+    {verification: {vendorData: "user-42", lang: null}},
+    null,
+    creds
+  )
+  assert-eq("POST", post-req.method)
+  assert-eq(::api/sign(SECRET, post-req.body), get(post-req.headers, "X-HMAC-SIGNATURE"))
+  assert-eq({verification: {vendorData: "user-42"}}, from-json(post-req.body))
+
+  // Explicit sign-payload overrides automatic extraction
+  custom-sign ::api/build-request(
+    "GET",
+    "https://stationapi.veriff.com/v1/sessions",
+    null,
+    "custom-payload",
+    creds
+  )
+  assert-eq(::api/sign(SECRET, "custom-payload"), get(custom-sign.headers, "X-HMAC-SIGNATURE"))
+}
+
+test-header-and-parse-int
+meta ["test"]
+fn () {
+  assert-eq("sig-1", ::api/header({"X-HMAC-SIGNATURE": "sig-1"}, "x-hmac-signature"))
+  assert-eq("a, b", ::api/header({"X-Custom": ["a", "b"]}, "x-custom"))
+  assert(is-null(::api/header({}, "x-hmac-signature")))
+  assert(is-null(::api/header(null, "x-hmac-signature")))
+
+  assert-eq(9001, ::api/parse-int(9001))
+  assert-eq(9001, ::api/parse-int(" 9001 "))
+  assert(is-null(::api/parse-int("Wed, 21 Oct 2026 07:28:00 GMT")))
+  assert(is-null(::api/parse-int(null)))
+}
+
+// ============================================================================
+// Errors, retryability, Retry-After, and PII redaction
+// ============================================================================
+
+test-http-error-veriff-envelope
+meta ["test"]
+fn () {
+  res HttpResponse({
+    status: 401,
+    headers: {"X-Request-Uuid": "req-uuid-123"},
+    body: {
+      status: "fail",
+      code: "1819",
+      message: "Invalid signature"
+    }
+  })
+  e HttpError(res)
+  assert-eq(401, e.status)
+  assert-eq("1819", e.code)
+  assert-eq("req-uuid-123", e.request-uuid)
+  assert-eq("veriff: HTTP 401 (code 1819): Invalid signature", e.message)
+  assert(is-null(e.retry-after))
+  assert-eq(401, ::api/error-status(e))
+  assert-eq(401, ::api/error-status(err(e)))
+  assert(is-null(::api/error-status(err("connection refused"))))
+
+  // Numeric code + requestUuid inside body
+  num-res HttpResponse({
+    status: 403,
+    headers: {},
+    body: {status: "fail", code: 1804, requestUuid: "body-uuid-9", message: "Integration inactive"}
+  })
+  ne HttpError(num-res)
+  assert-eq("1804", ne.code)
+  assert-eq("body-uuid-9", ne.request-uuid)
+  assert-eq("veriff: HTTP 403 (code 1804): Integration inactive", ne.message)
+}
+
+test-http-error-redacts-pii-and-secrets
+meta ["test"]
+fn () {
+  res HttpResponse({
+    status: 400,
+    headers: {},
+    body: {
+      status: "fail",
+      code: "1819",
+      requestUuid: "uuid-99",
+      message: `Person jane.doe@example.com dob 1990-01-31 phone +1 (512) 555-0199 passport P12345678 sig ${SESSION_ID_SIG} X-AUTH-CLIENT: pub-secret-key`,
+      firstName: "Jane",
+      lastName: "Doe",
+      dateOfBirth: "1990-01-31",
+      email: "jane.doe@example.com",
+      phoneNumber: "+15125550199",
+      idNumber: "123-45-6789",
+      idCode: "49001310001",
+      address: {fullAddress: "123 Main St", postcode: "78701"},
+      documentNumber: "P12345678",
+      apiKey: "pub-secret-key",
+      sharedSecret: "very-secret-key",
+      sessionToken: "eyJhbGciOiJIUzI1NiJ9.payload.sig"
+    }
+  })
+  e HttpError(res)
+  assert(not(contains(e.message, "jane.doe@example.com")), "no email in message")
+  assert(not(contains(e.message, "1990-01-31")), "no DOB in message")
+  assert(not(contains(e.message, "555-0199")), "no phone in message")
+  assert(not(contains(e.message, "P12345678")), "no passport in message")
+  assert(not(contains(e.message, SESSION_ID_SIG)), "no 64-char hex signature in message")
+  assert(not(contains(e.message, "pub-secret-key")), "no auth header secret in message")
+
+  assert-eq("1819", e.code, "diagnostic code preserved on HttpError")
+  assert-eq("uuid-99", e.request-uuid, "diagnostic requestUuid preserved on HttpError")
+  assert-eq("1819", e.body.code, "diagnostic code preserved in redacted body")
+  assert-eq("fail", e.body.status, "status preserved in redacted body")
+
+  assert-eq("[redacted]", e.body.firstName)
+  assert-eq("[redacted]", e.body.lastName)
+  assert-eq("[redacted]", e.body.dateOfBirth)
+  assert-eq("[redacted]", e.body.email)
+  assert-eq("[redacted]", e.body.phoneNumber)
+  assert-eq("[redacted]", e.body.idNumber)
+  assert-eq("[redacted]", e.body.idCode)
+  assert-eq("[redacted]", e.body.address)
+  assert-eq("[redacted]", e.body.documentNumber)
+  assert-eq("[redacted]", e.body.apiKey)
+  assert-eq("[redacted]", e.body.sharedSecret)
+  assert-eq("[redacted]", e.body.sessionToken)
+}
+
+test-retry-after-and-retryable
+meta ["test"]
+fn () {
+  res HttpResponse({status: 429, headers: {"Retry-After": "12"}, body: "Too Many Requests"})
+  e HttpError(res)
+  assert-eq("veriff: HTTP 429: Too Many Requests", e.message)
+  assert-eq(12, e.retry-after)
+  assert-eq(12, ::api/retry-after(e))
+  assert-eq(12, ::api/retry-after(err(e)))
+  assert-eq(12, ::api/retry-after(res))
+  assert-eq(12, ::api/retry-after({"Retry-After": "12"}))
+  assert-eq(9, ::api/retry-after("9"))
+  assert(is-null(::api/retry-after("soon")))
+
+  for-each([408, 429, 500, 502, 503, 504], (code) {
+    err-item HttpError(HttpResponse({status: code, headers: {}, body: {}}))
+    assert(::api/is-retryable(err-item), `${code} should be retryable`)
+    assert(::api/is-retryable(err(err-item)), `err(${code}) should be retryable`)
+  })
+  for-each([400, 401, 403, 404, 409, 422], (code) {
+    err-item HttpError(HttpResponse({status: code, headers: {}, body: {}}))
+    assert(not(::api/is-retryable(err-item)), `${code} should not be retryable`)
+  })
+  assert(not(::api/is-retryable(null)))
+  assert(not(::api/is-retryable(err("timeout"))))
+}
+
+test-http-error-bytes-body
+meta ["test"]
+fn () {
+  raw Bytes("""{"status":"fail","code":"1818","message":"Missing signature"}""")
+  e HttpError(HttpResponse({status: 401, headers: {}, body: raw}))
+  assert-eq("1818", e.code)
+  assert-eq("veriff: HTTP 401 (code 1818): Missing signature", e.message)
+}

@@ -1,0 +1,42 @@
+::talentlms::integration ns
+meta ["test"]
+
+// =============================================================================
+// Integration smoke tests (live TalentLMS REST API v1, read-only)
+// =============================================================================
+// Requires env: TALENTLMS_API_KEY plus TALENTLMS_DOMAIN (or TALENTLMS_BASE_URL).
+// Every test only reads. Without credentials each test records a skip and passes.
+
+::ctx ::talentlms::integration::ctx
+::users ::talentlms::users
+::courses ::talentlms::courses
+
+test-site-info-and-rate-limit
+meta ["test"]
+fn () {
+  cond {
+    not(::ctx/configured()) => { ::ctx/skip("TALENTLMS_API_KEY / TALENTLMS_DOMAIN not set") }
+    => {
+      info ::users/site-info()
+      assert(is-map(info), "site-info returns a portal metadata map")
+
+      rl ::users/rate-limit()
+      assert(is-map(rl), "rate-limit returns quota metadata")
+    }
+  }
+}
+
+test-list-directory
+meta ["test"]
+fn () {
+  cond {
+    not(::ctx/configured()) => { ::ctx/skip("TALENTLMS_API_KEY / TALENTLMS_DOMAIN not set") }
+    => {
+      assert(is-vec(::users/list-users()), "users list")
+      assert(is-vec(::courses/list-courses()), "courses list")
+      assert(is-vec(::courses/list-groups()), "groups list")
+      assert(is-vec(::courses/list-branches()), "branches list")
+      assert(is-vec(::courses/list-categories()), "categories list")
+    }
+  }
+}

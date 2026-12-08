@@ -1,0 +1,836 @@
+::moodle::test ns
+meta ["test"]
+
+::lms ::moodle
+::api ::moodle::api
+::courses ::moodle::courses
+::users ::moodle::users
+
+RequestOptions ::moodle::api/RequestOptions
+HttpError ::moodle::api/HttpError
+HttpResponse ::hot::http/HttpResponse
+
+// ============================================================================
+// Auth, credentials & base URL resolution
+// ============================================================================
+
+CTX {"moodle.token": "ctx-secret-token-value", "moodle.base.url": "https://lms.example.edu"}
+
+test-normalize-and-endpoint-url
+meta ["test"] fn () {
+    assert-eq("https://lms.example.edu/moodle", ::api/normalize-base-url("  https://lms.example.edu/moodle///  "))
+    assert-eq("https://lms.example.edu/webservice/rest/server.php", ::api/endpoint-url("https://lms.example.edu"))
+    assert-eq("https://lms.example.edu/webservice/rest/server.php", ::api/endpoint-url("https://lms.example.edu///"))
+    assert-eq("https://lms.example.edu/moodle/webservice/rest/server.php", ::api/endpoint-url("https://lms.example.edu/moodle/"))
+    assert-eq("https://lms.example.edu/webservice/rest/server.php", ::api/endpoint-url("https://lms.example.edu/webservice/rest/server.php"))
+    assert-eq("http://localhost:8080/webservice/rest/server.php", ::api/endpoint-url("http://localhost:8080/"))
+
+    assert(is-err(::api/endpoint-url("ftp://lms.example.edu")), "non-http(s) scheme rejected")
+    assert(is-err(::api/endpoint-url("lms.example.edu")), "bare hostname rejected")
+    assert(is-err(::api/endpoint-url("https://lms.example.edu/webservice/rest/server.php?wstoken=leak")), "query string rejected")
+    assert(is-err(::api/endpoint-url("https://lms.example.edu/#frag")), "fragment rejected")
+    assert(is-err(::api/endpoint-url("https://")), "missing host rejected")
+}
+
+test-resolve-opts-override-ctx
+meta ["test"] fn () {
+    from-ctx ::api/resolve-from({}, CTX)
+    assert-eq("ctx-secret-token-value", from-ctx.token)
+    assert-eq("https://lms.example.edu", from-ctx.base-url)
+    assert-eq("https://lms.example.edu/webservice/rest/server.php", from-ctx.endpoint-url)
+
+    tok-override ::api/resolve-from({token: "tenant-token"}, CTX)
+    assert-eq("tenant-token", tok-override.token)
+    assert-eq("https://lms.example.edu/webservice/rest/server.php", tok-override.endpoint-url)
+
+    both-override ::api/resolve-from({token: "site-b-tok", base-url: "https://academy.example.org/moodle/"}, CTX)
+    assert-eq("site-b-tok", both-override.token)
+    assert-eq("https://academy.example.org/moodle", both-override.base-url)
+    assert-eq("https://academy.example.org/moodle/webservice/rest/server.php", both-override.endpoint-url)
+
+    // Unset typed RequestOptions fields do not count as blank explicit credentials
+    assert-eq("ctx-secret-token-value", ::api/resolve-from(untype(RequestOptions({})), CTX).token)
+}
+
+test-resolve-errors-and-security-boundaries
+meta ["test"] fn () {
+    missing-tok ::api/resolve-from({}, {"moodle.base.url": "https://lms.example.edu"})
+    assert(is-err(missing-tok), "missing token errs")
+    assert(contains(Str(err-value(missing-tok)), "moodle.token"))
+
+    missing-url ::api/resolve-from({}, {"moodle.token": "tok"})
+    assert(is-err(missing-url), "missing base url errs")
+    assert(contains(Str(err-value(missing-url)), "moodle.base.url"))
+
+    // Explicit blank or null credentials NEVER fall back to context
+    blank-tok ::api/resolve-from({token: "   "}, CTX)
+    assert(is-err(blank-tok), "blank token errs")
+    assert(contains(Str(err-value(blank-tok)), "token"))
+    assert(is-err(::api/resolve-from({token: ""}, CTX)), "empty token errs")
+    assert(is-err(::api/resolve-from({token: null}, CTX)), "null token errs")
+
+    blank-url ::api/resolve-from({base-url: "  "}, CTX)
+    assert(is-err(blank-url), "blank base-url errs")
+    assert(contains(Str(err-value(blank-url)), "base-url"))
+    assert(is-err(::api/resolve-from({base-url: null}, CTX)), "null base-url errs")
+
+    // Per-call base-url MUST require per-call token (never leak ctx token)
+    leak-attempt ::api/resolve-from({base-url: "https://evil.example.com"}, CTX)
+    assert(is-err(leak-attempt), "per-call base-url without per-call token is refused")
+    assert(contains(Str(err-value(leak-attempt)), "base-url"))
+
+    bad-url ::api/resolve-from({token: "tok", base-url: "https://lms.example.edu?wstoken=x"}, {})
+    assert(is-err(bad-url), "query string in base-url rejected")
+}
+
+test-resolve-marks-secret-and-never-writes-ctx
+meta ["test"] fn () {
+    r1 ::api/resolve({token: "per-call-tok-1", base-url: "https://lms.example.edu"})
+    assert-eq("per-call-tok-1", r1.token)
+    assert-eq("https://lms.example.edu/webservice/rest/server.php", r1.endpoint-url)
+
+    r2 ::api/resolve(RequestOptions({token: "per-call-tok-2", base-url: "https://academy.example.org"}))
+    assert-eq("per-call-tok-2", r2.token)
+    assert(is-null(::hot::ctx/get("moodle.token")), "per-call token never written to ctx")
+    assert(is-null(::hot::ctx/get("moodle.base.url")), "per-call base-url never written to ctx")
+}
+
+test-wrappers-forward-opts-to-resolve
+meta ["test"] fn () {
+    out1 ::courses/site-info({token: "", base-url: "https://lms.example.edu"})
+    assert(is-err(out1), "site-info forwards blank token to resolve")
+    assert(contains(Str(err-value(out1)), "token"))
+
+    out2 ::courses/list-courses([2], {base-url: "https://evil.example.com"})
+    assert(is-err(out2), "list-courses refuses per-call base-url without token")
+    assert(contains(Str(err-value(out2)), "base-url"))
+
+    out3 ::courses/list-enrolled-users(5, {onlyactive: true, base-url: "https://evil.example.com"})
+    assert(is-err(out3), "list-enrolled-users splits Moodle options from auth opts")
+    assert(contains(Str(err-value(out3)), "base-url"))
+
+    out4 ::users/get-users({email: "%@example.edu"}, {token: null})
+    assert(is-err(out4), "get-users forwards null token to resolve")
+    assert(contains(Str(err-value(out4)), "token"))
+
+    out5 ::users/list-cohorts({token: "  "})
+    assert(is-err(out5), "list-cohorts 1-arg Map overload forwards opts to resolve")
+    assert(contains(Str(err-value(out5)), "token"))
+}
+
+// ============================================================================
+// Compacting, PHP nested bracket form-encoding & build-request
+// ============================================================================
+
+test-compact
+meta ["test"] fn () {
+    input {
+      courseid: 4,
+      suspend: false,
+      offset: 0,
+      note: "",
+      timeend: null,
+      nested: {keep: "yes", drop: null},
+      ids: [2, null, 5],
+      items: [{a: 1, b: null}, null, {c: false}]
+    }
+
+    expected {
+      courseid: 4,
+      suspend: false,
+      offset: 0,
+      note: "",
+      nested: {keep: "yes"},
+      ids: [2, 5],
+      items: [{a: 1}, {c: false}]
+    }
+
+    assert-eq(expected, ::api/compact(input))
+}
+
+test-php-bracket-form-encoding-nested-structures
+meta ["test"] fn () {
+    // 1. Flat vector: courseids[0]=2&courseids[1]=5
+    assert-eq(
+      "courseids%5B0%5D=2&courseids%5B1%5D=5",
+      ::api/encode-form({courseids: [2, 5]})
+    )
+
+    // 2. Map -> Vec: options[ids][0]=2&options[ids][1]=10
+    assert-eq(
+      [{key: "options[ids][0]", value: "2"}, {key: "options[ids][1]", value: "10"}],
+      ::api/flatten-form-params({options: {ids: [2, 10]}})
+    )
+    assert-eq(
+      "options%5Bids%5D%5B0%5D=2&options%5Bids%5D%5B1%5D=10",
+      ::api/encode-form({options: {ids: [2, 10]}})
+    )
+
+    // 3. Vec of Maps with special chars & SQL % wildcard: criteria[0][key]=email&criteria[0][value]=%@example.edu
+    criteria-params {
+      criteria: [
+        {key: "email", value: "%@example.edu"},
+        {key: "auth", value: "manual"}
+      ]
+    }
+
+    assert-eq([
+      {key: "criteria[0][key]", value: "email"},
+      {key: "criteria[0][value]", value: "%@example.edu"},
+      {key: "criteria[1][key]", value: "auth"},
+      {key: "criteria[1][value]", value: "manual"}
+    ], ::api/flatten-form-params(criteria-params))
+    assert-eq(
+      "criteria%5B0%5D%5Bkey%5D=email&criteria%5B0%5D%5Bvalue%5D=%25%40example.edu&criteria%5B1%5D%5Bkey%5D=auth&criteria%5B1%5D%5Bvalue%5D=manual",
+      ::api/encode-form(criteria-params)
+    )
+
+    // 4. Booleans encode as 1 / 0 for Moodle PARAM_BOOL, nulls omitted, contiguous indices preserved
+    assert-eq([
+      {key: "addsubcategories", value: "0"},
+      {key: "onlyactive", value: "1"},
+      {key: "enrolments[0][roleid]", value: "5"},
+      {key: "enrolments[0][suspend]", value: "0"},
+      {key: "enrolments[1][roleid]", value: "3"},
+      {key: "enrolments[1][suspend]", value: "1"}
+    ], ::api/flatten-form-params({
+      addsubcategories: false,
+      onlyactive: true,
+      ignored: null,
+      enrolments: [
+        {roleid: 5, timeend: null, suspend: false},
+        null,
+        {roleid: 3, suspend: true}
+      ]
+    }))
+
+    // 5. Deep nesting (4 levels): a[b][0][c][1]
+    assert-eq([
+      {key: "a[b][0][c][0]", value: "x"},
+      {key: "a[b][0][c][1]", value: "y&z=1"}
+    ], ::api/flatten-form-params({a: {b: [{c: ["x", "y&z=1"]}]}}))
+    assert-eq(
+      "a%5Bb%5D%5B0%5D%5Bc%5D%5B0%5D=x&a%5Bb%5D%5B0%5D%5Bc%5D%5B1%5D=y%26z%3D1",
+      ::api/encode-form({a: {b: [{c: ["x", "y&z=1"]}]}})
+    )
+
+    // 6. Empty containers emit nothing
+    assert-eq("", ::api/encode-form({}))
+    assert-eq("", ::api/encode-form({options: {}, cohortids: [], empty: null}))
+}
+
+test-build-request-uses-post-body-and-protects-token
+meta ["test"] fn () {
+    req ::api/build-request(
+      "https://lms.example.edu/webservice/rest/server.php",
+      "super-secret-wstoken",
+      "core_course_get_courses",
+      {options: {ids: [2, 5]}, wstoken: "hijack", wsfunction: "evil", moodlewsrestformat: "xml", unused: null}
+    )
+
+    assert-eq("POST", req.method)
+    assert-eq("https://lms.example.edu/webservice/rest/server.php", req.url)
+    assert(not(contains(req.url, "super-secret-wstoken")), "wstoken must never appear in URL")
+    assert-eq("application/x-www-form-urlencoded", get(req.headers, "Content-Type"))
+    assert-eq("application/json", get(req.headers, "Accept"))
+    assert-eq(::api/USER_AGENT, get(req.headers, "User-Agent"))
+    assert-eq(
+      "wstoken=super-secret-wstoken&wsfunction=core_course_get_courses&moodlewsrestformat=json&options%5Bids%5D%5B0%5D=2&options%5Bids%5D%5B1%5D=5",
+      req.body
+    )
+
+    assert(is-err(::api/build-request("https://lms.example.edu/webservice/rest/server.php", "tok", "  ", {})), "blank wsfunction rejected")
+    assert(is-err(::api/build-request("https://lms.example.edu/webservice/rest/server.php", "", "core_webservice_get_site_info", {})), "blank token rejected")
+}
+
+// ============================================================================
+// HTTP 200 Moodle exception detection, errors, retryability & redaction
+// ============================================================================
+
+test-moodle-http-200-exception-detection
+meta ["test"] fn () {
+    assert(::api/is-moodle-exception({exception: "moodle_exception", errorcode: "invalidtoken", message: "Invalid token"}))
+    assert(::api/is-moodle-exception({errorcode: "accessexception", message: "Access control exception"}))
+    assert(::api/is-moodle-exception({exception: "dml_missing_record_exception"}))
+    assert(not(::api/is-moodle-exception({sitename: "Academy", userid: 2})))
+    assert(not(::api/is-moodle-exception([{id: 1, shortname: "SEC-101"}])))
+    assert(not(::api/is-moodle-exception(null)))
+    assert(not(::api/is-moodle-exception("ok")))
+
+    // HTTP 200 invalidtoken JSON becomes Err(HttpError)
+    exc-resp HttpResponse({
+      status: 200,
+      headers: {"Content-Type": "application/json"},
+      body: "{\"exception\":\"moodle_exception\",\"errorcode\":\"invalidtoken\",\"message\":\"Invalid token - token not found\"}"
+    })
+    parsed ::api/parse-response(exc-resp)
+    assert(is-err(parsed), "HTTP 200 Moodle exception returns Err")
+    assert-eq(200, ::api/error-status(parsed))
+    assert-eq("invalidtoken", ::api/error-code(parsed))
+    assert(not(::api/is-retryable(parsed)), "Moodle HTTP 200 exception is not retryable")
+    e err-value(parsed)
+    assert-eq("moodle_exception", e.exception)
+    assert-eq("moodle: HTTP 200 [invalidtoken]: Invalid token - token not found", e.message)
+
+    // HTTP 200 invalidparameter with debuginfo
+    param-resp HttpResponse({
+      status: 200,
+      headers: {},
+      body: {
+        exception: "invalid_parameter_exception",
+        errorcode: "invalidparameter",
+        message: "Invalid parameter value detected",
+        debuginfo: "Missing required key in single structure: courseid"
+      }
+    })
+    p2 ::api/parse-response(param-resp)
+    assert(is-err(p2), "invalidparameter returns Err")
+    assert-eq("invalidparameter", ::api/error-code(p2))
+    assert-eq("Missing required key in single structure: courseid", err-value(p2).debuginfo)
+}
+
+test-parse-response-success-void-and-non-json
+meta ["test"] fn () {
+    // Valid JSON Map
+    ok-map ::api/parse-response(HttpResponse({status: 200, headers: {}, body: "{\"sitename\":\"Academy\",\"userid\":2}"}))
+    assert-eq("Academy", ok-map.sitename)
+
+    // Valid JSON Array
+    ok-arr ::api/parse-response(HttpResponse({status: 200, headers: {}, body: "[{\"id\":2,\"shortname\":\"SEC-101\"}]"}))
+    assert-eq(1, length(ok-arr))
+
+    // Valid void JSON null (enrol_manual_enrol_users returns JSON null on success)
+    ok-null ::api/parse-response(HttpResponse({status: 200, headers: {}, body: "null"}))
+    assert(not(is-err(ok-null)), "JSON null is valid void success")
+    assert(is-null(ok-null))
+
+    ok-empty ::api/parse-response(HttpResponse({status: 200, headers: {}, body: ""}))
+    assert(not(is-err(ok-empty)), "empty 200 body is valid void success")
+    assert(is-null(ok-empty))
+
+    // HTML maintenance page on HTTP 200 returns Err(HttpError)
+    html-err ::api/parse-response(HttpResponse({status: 200, headers: {}, body: "<!DOCTYPE html><html><body>Site under maintenance</body></html>"}))
+    assert(is-err(html-err), "HTML 200 page returns Err")
+    assert-eq(200, ::api/error-status(html-err))
+    assert-eq("invalid_response", ::api/error-code(html-err))
+    assert(contains(err-value(html-err).message, "expected JSON"))
+
+    // Bytes body decodes cleanly for both success and Moodle exceptions
+    bytes-ok ::api/parse-response(HttpResponse({status: 200, headers: {}, body: Bytes("{\"sitename\":\"BytesAcademy\"}")}))
+    assert-eq("BytesAcademy", bytes-ok.sitename)
+
+    bytes-exc ::api/parse-response(HttpResponse({status: 200, headers: {}, body: Bytes("{\"exception\":\"webservice_access_exception\",\"errorcode\":\"accessexception\",\"message\":\"Access control exception\"}")}))
+    assert(is-err(bytes-exc), "Bytes Moodle exception returns Err")
+    assert-eq("accessexception", ::api/error-code(bytes-exc))
+
+    // Non-2xx HTTP error without details
+    err502 ::api/parse-response(HttpResponse({status: 502, headers: {}, body: ""}))
+    assert(is-err(err502), "502 returns Err")
+    assert-eq(502, ::api/error-status(err502))
+    assert-eq("moodle: HTTP 502: no error details", err-value(err502).message)
+    assert(::api/is-retryable(err502), "502 is retryable")
+}
+
+test-redact-text-exact-output
+meta ["test"] fn () {
+    assert-eq(
+      "https://lms.example.edu/webservice/rest/server.php?wstoken=[redacted]&wsfunction=core_course_get_courses",
+      ::api/redact-text("https://lms.example.edu/webservice/rest/server.php?wstoken=abc123secret&wsfunction=core_course_get_courses")
+    )
+    assert-eq(
+      "WSTOKEN=[redacted] user [redacted-email]",
+      ::api/redact-text("WSTOKEN=xyz999 user ada@example.edu")
+    )
+    assert-eq(
+      "Failed with token [redacted] on HTTP 500 course 42",
+      ::api/redact-text("Failed with token a1b2c3d4e5f60718293a4b5c6d7e8f90 on HTTP 500 course 42")
+    )
+}
+
+test-http-error-redacts-tokens-and-pii
+meta ["test"] fn () {
+    active-token "custom-live-token+abc/99"
+    hex-token "a1b2c3d4e5f60718293a4b5c6d7e8f90"
+    resp HttpResponse({
+      status: 200,
+      headers: {
+        Authorization: "Bearer top-secret-bearer",
+        "Set-Cookie": "MoodleSession=xyz987",
+        "X-Debug-Url": `https://lms.example.edu/webservice/rest/server.php?wstoken=${active-token}`
+      },
+      body: {
+        exception: "moodle_exception",
+        errorcode: "invalidtoken",
+        message: `Rejected wstoken=inline-tok-1 and ${hex-token} and ${active-token} for ada.lovelace@example.edu (512) 555-0100 SSN 123-45-6789`,
+        debuginfo: `Token ${active-token} failed for email grace@example.edu phone +1-512-555-0199`,
+        wstoken: active-token,
+        email: "ada.lovelace@example.edu",
+        phone1: "512-555-0100",
+        address: "123 Main St",
+        lastip: "198.51.100.10",
+        idnumber: "EMP-9988"
+      }
+    })
+
+    e ::api/http-error(resp, active-token)
+    assert-eq(200, e.status)
+    assert-eq("invalidtoken", e.errorcode)
+
+    // Active token, inline wstoken=, 32-char hex token, emails, phones, SSNs scrubbed
+    assert(not(contains(e.message, active-token)), "active token scrubbed from message")
+    assert(not(contains(e.message, "inline-tok-1")), "wstoken= param scrubbed from message")
+    assert(not(contains(e.message, hex-token)), "32-char hex token scrubbed from message")
+    assert(not(contains(e.message, "ada.lovelace@example.edu")), "email scrubbed from message")
+    assert(not(contains(e.message, "555-0100")), "phone scrubbed from message")
+    assert(not(contains(e.message, "123-45-6789")), "SSN scrubbed from message")
+    assert(contains(e.message, "[invalidtoken]"), "errorcode preserved in message")
+
+    assert(not(contains(e.debuginfo, active-token)), "active token scrubbed from debuginfo")
+    assert(not(contains(e.debuginfo, "grace@example.edu")), "email scrubbed from debuginfo")
+    assert(not(contains(e.debuginfo, "555-0199")), "phone scrubbed from debuginfo")
+
+    // Headers scrubbed
+    assert-eq("[redacted]", get(e.headers, "Authorization"))
+    assert-eq("[redacted]", get(e.headers, "Set-Cookie"))
+    assert(not(contains(get(e.headers, "X-Debug-Url"), active-token)), "active token scrubbed from headers")
+
+    // Sensitive keys redacted in body, error metadata preserved
+    assert-eq("invalidtoken", e.body.errorcode)
+    assert-eq("[redacted]", e.body.wstoken)
+    assert-eq("[redacted]", e.body.email)
+    assert-eq("[redacted]", e.body.phone1)
+    assert-eq("[redacted]", e.body.address)
+    assert-eq("[redacted]", e.body.lastip)
+    assert-eq("[redacted]", e.body.idnumber)
+}
+
+test-retry-after-and-retryable-statuses
+meta ["test"] fn () {
+    r429 HttpError(HttpResponse({status: 429, headers: {"Retry-After": "25"}, body: "Too Many Requests"}))
+    assert-eq(25, r429.retry-after)
+    assert-eq(25, ::api/retry-after(r429))
+    assert-eq(25, ::api/retry-after(err(r429)))
+    assert-eq(42, ::api/retry-after("42"))
+    assert(is-null(::api/retry-after("Wed, 21 Oct 2026 07:28:00 GMT")), "HTTP-date Retry-After returns null")
+    assert(is-null(::api/retry-after(err("connection reset"))), "transport err has null retry-after")
+
+    assert(::api/is-retryable(err({status: 408})), "408 retryable")
+    assert(::api/is-retryable(r429), "429 retryable")
+    assert(::api/is-retryable(err({status: 500})), "500 retryable")
+    assert(::api/is-retryable(err({status: 502})), "502 retryable")
+    assert(::api/is-retryable(err({status: 503})), "503 retryable")
+    assert(::api/is-retryable(err({status: 504})), "504 retryable")
+    assert(not(::api/is-retryable(err({status: 200, errorcode: "invalidtoken"}))), "Moodle 200 exception not retryable")
+    assert(not(::api/is-retryable(err({status: 400}))), "400 not retryable")
+    assert(not(::api/is-retryable(err({status: 401}))), "401 not retryable")
+    assert(not(::api/is-retryable(err({status: 403}))), "403 not retryable")
+    assert(not(::api/is-retryable(err({status: 404}))), "404 not retryable")
+    assert(not(::api/is-retryable(err("dns failure"))), "transport string not HTTP retryable")
+}
+
+// ============================================================================
+// Offset pagination (collect-pages over fake fetchers)
+// ============================================================================
+
+fake-enrolled-page fn (offset: Int, count: Int): Vec {
+    all [{id: 1}, {id: 2}, {id: 3}, {id: 4}, {id: 5}]
+    cond {
+      gte(offset, length(all)) => { [] }
+      => { slice(all, offset, min(add(offset, count), length(all))) }
+    }
+}
+
+test-collect-pages-offset-pagination
+meta ["test"] fn () {
+    // 3-arity: top-level Vec responses (core_enrol_get_enrolled_users)
+    all-users ::api/collect-pages(fake-enrolled-page, 2, 100)
+    assert-eq([1, 2, 3, 4, 5], map(all-users, (u) { u.id }))
+
+    // Respects limit cap
+    capped ::api/collect-pages(fake-enrolled-page, 2, 3)
+    assert-eq([1, 2, 3], map(capped, (u) { u.id }))
+
+    // Zero or negative limit returns []
+    assert-eq([], ::api/collect-pages(fake-enrolled-page, 2, 0))
+    assert(is-err(::api/collect-pages(fake-enrolled-page, 0, 10)), "non-positive page-size errs")
+
+    // 4-arity: Map-wrapped pages
+    wrapped ::api/collect-pages((offset, count) {
+      {users: fake-enrolled-page(offset, count), warnings: []}
+    }, "users", 2, 10)
+    assert-eq([1, 2, 3, 4, 5], map(wrapped, (u) { u.id }))
+
+    // Stops on empty page
+    empty-stop ::api/collect-pages((offset, count) { [] }, 2, 10)
+    assert-eq([], empty-stop)
+
+    // Propagates first error immediately
+    failing ::api/collect-pages((offset, count) {
+      if(eq(offset, 2), err({status: 503, message: "unavailable"}), [{id: 1}, {id: 2}])
+    }, 2, 10)
+    assert(is-err(failing), "first error stops pagination and returns Err")
+    assert-eq(503, ::api/error-status(failing))
+}
+
+// ============================================================================
+// Courses, categories, enrolments & completion request builders
+// ============================================================================
+
+test-site-courses-and-categories-requests
+meta ["test"] fn () {
+    si ::courses/site-info-request()
+    assert-eq("core_webservice_get_site_info", si.wsfunction)
+    assert-eq({}, si.params)
+
+    all-c ::courses/list-courses-request()
+    assert-eq("core_course_get_courses", all-c.wsfunction)
+    assert-eq({}, all-c.params)
+
+    sub-c ::courses/list-courses-request([2, "5", null])
+    assert-eq({options: {ids: [2, 5]}}, sub-c.params)
+    assert-eq("options%5Bids%5D%5B0%5D=2&options%5Bids%5D%5B1%5D=5", ::api/encode-form(sub-c.params))
+    assert(is-err(::courses/list-courses-request([0])), "course id 0 rejected")
+    assert(is-err(::courses/list-courses-request(["abc"])), "non-numeric course id rejected")
+
+    by-all ::courses/get-courses-by-field-request()
+    assert-eq("core_course_get_courses_by_field", by-all.wsfunction)
+    assert-eq({}, by-all.params)
+
+    by-short ::courses/get-courses-by-field-request("shortname", "SEC-101")
+    assert-eq({field: "shortname", value: "SEC-101"}, by-short.params)
+
+    by-ids ::courses/get-courses-by-field-request("ids", [2, 5, 9])
+    assert-eq({field: "ids", value: "2,5,9"}, by-ids.params)
+
+    assert(is-err(::courses/get-courses-by-field-request("invalid", "x")), "invalid course field rejected")
+    assert(is-err(::courses/get-courses-by-field-request("shortname", "  ")), "blank course value rejected")
+    assert(is-err(::courses/get-courses-by-field-request("ids", [])), "empty ids vec rejected")
+
+    cats-all ::courses/list-categories-request()
+    assert-eq("core_course_get_categories", cats-all.wsfunction)
+    assert-eq({}, cats-all.params)
+
+    cats-map ::courses/list-categories-request({parent: 0, visible: 1}, false)
+    assert-eq({
+      criteria: [{key: "parent", value: 0}, {key: "visible", value: 1}],
+      addsubcategories: false
+    }, cats-map.params)
+    assert-eq(
+      "criteria%5B0%5D%5Bkey%5D=parent&criteria%5B0%5D%5Bvalue%5D=0&criteria%5B1%5D%5Bkey%5D=visible&criteria%5B1%5D%5Bvalue%5D=1&addsubcategories=0",
+      ::api/encode-form(cats-map.params)
+    )
+
+    cats-vec ::courses/list-categories-request([{key: "idnumber", value: "COMP-2026"}])
+    assert-eq({criteria: [{key: "idnumber", value: "COMP-2026"}]}, cats-vec.params)
+    assert(is-err(::courses/list-categories-request([{key: "", value: "1"}])), "blank criteria key rejected")
+}
+
+test-enrolments-and-completion-requests
+meta ["test"] fn () {
+    eu-map ::courses/list-enrolled-users-request(5, {
+      onlyactive: true,
+      userfields: ["id", "email"],
+      limitfrom: 0,
+      limitnumber: 50,
+      groupid: null
+    })
+    assert-eq("core_enrol_get_enrolled_users", eu-map.wsfunction)
+    assert-eq(5, eu-map.params.courseid)
+    assert-eq([
+      {name: "onlyactive", value: true},
+      {name: "userfields", value: "id,email"},
+      {name: "limitfrom", value: 0},
+      {name: "limitnumber", value: 50}
+    ], eu-map.params.options)
+    assert-eq(
+      "courseid=5&options%5B0%5D%5Bname%5D=onlyactive&options%5B0%5D%5Bvalue%5D=1&options%5B1%5D%5Bname%5D=userfields&options%5B1%5D%5Bvalue%5D=id%2Cemail&options%5B2%5D%5Bname%5D=limitfrom&options%5B2%5D%5Bvalue%5D=0&options%5B3%5D%5Bname%5D=limitnumber&options%5B3%5D%5Bvalue%5D=50",
+      ::api/encode-form(eu-map.params)
+    )
+
+    eu-vec ::courses/list-enrolled-users-request("5", [{name: "onlyactive", value: 1}])
+    assert-eq({courseid: 5, options: [{name: "onlyactive", value: 1}]}, eu-vec.params)
+    assert(is-err(::courses/list-enrolled-users-request(0)), "courseid 0 rejected")
+
+    uc ::courses/list-user-courses-request(42, false)
+    assert-eq("core_enrol_get_users_courses", uc.wsfunction)
+    assert-eq({userid: 42, returnusercount: false}, uc.params)
+    assert-eq("userid=42&returnusercount=0", ::api/encode-form(uc.params))
+    assert(is-err(::courses/list-user-courses-request(-3)), "negative userid rejected")
+
+    enr ::courses/enrol-users-request([
+      {roleid: 5, userid: 42, courseid: 7, timestart: 1700000000, timeend: null, suspend: false},
+      {roleid: "3", userid: "10", courseid: "7", suspend: true}
+    ])
+    assert-eq("enrol_manual_enrol_users", enr.wsfunction)
+    assert-eq([
+      {roleid: 5, userid: 42, courseid: 7, timestart: 1700000000, suspend: 0},
+      {roleid: 3, userid: 10, courseid: 7, suspend: 1}
+    ], enr.params.enrolments)
+    assert-eq(
+      "enrolments%5B0%5D%5Broleid%5D=5&enrolments%5B0%5D%5Buserid%5D=42&enrolments%5B0%5D%5Bcourseid%5D=7&enrolments%5B0%5D%5Btimestart%5D=1700000000&enrolments%5B0%5D%5Bsuspend%5D=0&enrolments%5B1%5D%5Broleid%5D=3&enrolments%5B1%5D%5Buserid%5D=10&enrolments%5B1%5D%5Bcourseid%5D=7&enrolments%5B1%5D%5Bsuspend%5D=1",
+      ::api/encode-form(enr.params)
+    )
+
+    assert(is-err(::courses/enrol-users-request([])), "empty enrolments rejected")
+    assert(is-err(::courses/enrol-users-request([{userid: 42, courseid: 7}])), "missing roleid rejected")
+    assert(is-err(::courses/enrol-users-request([{roleid: 5, userid: 42, courseid: 7, suspend: 2}])), "invalid suspend rejected")
+
+    cc ::courses/get-course-completion-request(12, 34)
+    assert-eq("core_completion_get_course_completion_status", cc.wsfunction)
+    assert-eq({courseid: 12, userid: 34}, cc.params)
+    assert(is-err(::courses/get-course-completion-request(12, 0)), "invalid completion userid rejected")
+
+    ac ::courses/get-activities-completion-request(12, 34)
+    assert-eq("core_completion_get_activities_completion_status", ac.wsfunction)
+    assert-eq({courseid: 12, userid: 34}, ac.params)
+}
+
+// ============================================================================
+// Completion parsing (training_record normalization)
+// ============================================================================
+
+test-parse-completion-course-only
+meta ["test"] fn () {
+    assert-eq("incomplete", ::courses/activity-state-label(0))
+    assert-eq("complete", ::courses/activity-state-label(1))
+    assert-eq("complete_pass", ::courses/activity-state-label(2))
+    assert-eq("complete_fail", ::courses/activity-state-label(3))
+    assert-eq("unknown", ::courses/activity-state-label(99))
+    assert-eq("all", ::courses/aggregation-label(1))
+    assert-eq("any", ::courses/aggregation-label(2))
+    assert-eq("unknown", ::courses/aggregation-label(99))
+
+    // Completed course with two criteria -> picks max timecompleted
+    done-resp {
+      completionstatus: {
+        completed: true,
+        aggregation: 1,
+        completions: [
+          {type: 4, title: "Activity completion", status: "Yes", complete: true, timecompleted: 1700000100, details: {type: "Activity completion"}},
+          {type: 6, title: "Course grade", status: "Yes", complete: true, timecompleted: 1700000500, details: {type: "Course grade"}}
+        ]
+      },
+      warnings: []
+    }
+
+    rec ::courses/parse-completion(done-resp)
+    assert-eq(true, rec.completed)
+    assert-eq("completed", rec.status)
+    assert-eq("all", rec.aggregation)
+    assert-eq(1700000500, rec.completed-at)
+    assert-eq(100, rec.progress-pct)
+    assert-eq(2, rec.criteria-total)
+    assert-eq(2, rec.criteria-completed)
+
+    // In-progress course with timecompleted: 0 normalized to null
+    wip-resp {
+      completionstatus: {
+        completed: false,
+        aggregation: 2,
+        completions: [
+          {type: 1, title: "Self completion", status: "Yes", complete: true, timecompleted: 1700000100},
+          {type: 4, title: "Final exam", status: "No", complete: false, timecompleted: 0}
+        ]
+      },
+      warnings: []
+    }
+
+    wip ::courses/parse-completion(wip-resp)
+    assert-eq(false, wip.completed)
+    assert-eq("in_progress", wip.status)
+    assert-eq("any", wip.aggregation)
+    assert(is-null(wip.completed-at), "incomplete course has null completed-at")
+    assert-eq(50, wip.progress-pct)
+    assert(is-null(wip.criteria[1].timecompleted), "timecompleted 0 normalized to null")
+
+    // Not-started course with 0 of 2 criteria complete
+    not-started-resp {
+      completionstatus: {
+        completed: false,
+        aggregation: 1,
+        completions: [
+          {type: 1, title: "Module 1", status: "No", complete: false, timecompleted: 0},
+          {type: 4, title: "Module 2", status: "No", complete: false, timecompleted: 0}
+        ]
+      },
+      warnings: []
+    }
+
+    ns-rec ::courses/parse-completion(not-started-resp)
+    assert-eq(false, ns-rec.completed)
+    assert-eq("not_started", ns-rec.status)
+    assert-eq(0, ns-rec.progress-pct)
+    assert(is-null(ns-rec.completed-at))
+
+    // Not-started / null input
+    empty-rec ::courses/parse-completion(null)
+    assert-eq(false, empty-rec.completed)
+    assert-eq("not_started", empty-rec.status)
+    assert-eq(0, empty-rec.progress-pct)
+    assert(is-null(empty-rec.completed-at))
+}
+
+test-parse-completion-activities-and-combined
+meta ["test"] fn () {
+    // All activities completed (states 1 and 2)
+    acts-done {
+      statuses: [
+        {cmid: 101, modname: "page", instance: 1, state: 1, timecompleted: 1700000100, tracking: 1},
+        {cmid: 102, modname: "quiz", instance: 2, state: 2, timecompleted: 1700000900, tracking: 2}
+      ],
+      warnings: []
+    }
+
+    done-acts ::courses/parse-completion(acts-done)
+    assert-eq(true, done-acts.completed)
+    assert-eq("completed", done-acts.status)
+    assert-eq(100, done-acts.progress-pct)
+    assert-eq(1700000900, done-acts.completed-at)
+    assert-eq(2, done-acts.activities-completed)
+
+    acts-wip {
+      statuses: [
+        {cmid: 105, modname: "page", instance: 12, state: 1, timecompleted: 1700000200, tracking: 2, overrideby: null, valueused: 0},
+        {cmid: 106, modname: "quiz", instance: 5, state: 2, timecompleted: 1700000600, tracking: 2, overrideby: null, valueused: 1},
+        {cmid: 107, modname: "assign", instance: 8, state: 0, timecompleted: 0, tracking: 1, overrideby: null, valueused: 0}
+      ],
+      warnings: [{warningcode: "notice"}]
+    }
+
+    parsed-acts ::courses/parse-completion(acts-wip)
+    assert-eq(false, parsed-acts.completed)
+    assert-eq("in_progress", parsed-acts.status)
+    assert-eq(3, parsed-acts.activities-total)
+    assert-eq(2, parsed-acts.activities-completed)
+    assert-eq(0, parsed-acts.activities-failed)
+    assert-eq(67, parsed-acts.progress-pct)
+    assert-eq("complete_pass", parsed-acts.activities[1].state-label)
+    assert-eq(true, parsed-acts.activities[1].passed)
+    assert(is-null(parsed-acts.activities[2].timecompleted))
+
+    // Failed state when all activities attempted and quiz failed (state 3)
+    acts-failed {
+      statuses: [
+        {cmid: 105, modname: "page", instance: 12, state: 1, timecompleted: 1700000200, tracking: 2},
+        {cmid: 106, modname: "quiz", instance: 5, state: 3, timecompleted: 1700000400, tracking: 2}
+      ],
+      warnings: []
+    }
+
+    failed-rec ::courses/parse-completion(acts-failed)
+    assert-eq(false, failed-rec.completed)
+    assert-eq("failed", failed-rec.status)
+    assert-eq(1, failed-rec.activities-failed)
+    assert-eq("complete_fail", failed-rec.activities[1].state-label)
+    assert-eq(true, failed-rec.activities[1].failed)
+
+    // Combined course + activities completion (2-arg)
+    course-done {
+      completionstatus: {
+        completed: true,
+        aggregation: 1,
+        completions: [
+          {type: 4, title: "Quiz", status: "Yes", complete: true, timecompleted: 1700000300}
+        ]
+      },
+      warnings: [{warningcode: "course_warn"}]
+    }
+
+    combined ::courses/parse-completion(course-done, acts-wip)
+    assert-eq(true, combined.completed)
+    assert-eq("completed", combined.status)
+    assert-eq("all", combined.aggregation)
+    assert-eq(1700000600, combined.completed-at, "uses latest timestamp across course and activities")
+    assert-eq(100, combined.progress-pct)
+    assert-eq(1, combined.criteria-completed)
+    assert-eq(2, combined.activities-completed)
+    assert-eq(2, length(combined.warnings), "merges warnings from both responses")
+}
+
+// ============================================================================
+// Users & cohorts request builders and response helpers
+// ============================================================================
+
+test-users-and-cohorts-requests-and-helpers
+meta ["test"] fn () {
+    u-map ::users/get-users-request({email: "%@example.edu", auth: "manual", unused: null})
+    assert-eq("core_user_get_users", u-map.wsfunction)
+    assert-eq({
+      criteria: [
+        {key: "email", value: "%@example.edu"},
+        {key: "auth", value: "manual"}
+      ]
+    }, u-map.params)
+    assert-eq(
+      "criteria%5B0%5D%5Bkey%5D=email&criteria%5B0%5D%5Bvalue%5D=%25%40example.edu&criteria%5B1%5D%5Bkey%5D=auth&criteria%5B1%5D%5Bvalue%5D=manual",
+      ::api/encode-form(u-map.params)
+    )
+
+    u-vec ::users/get-users-request([{key: "username", value: "ada"}])
+    assert-eq({criteria: [{key: "username", value: "ada"}]}, u-vec.params)
+    assert(is-err(::users/get-users-request({})), "empty criteria rejected")
+    assert(is-err(::users/get-users-request([])), "empty criteria vec rejected")
+    bad-crit ::users/get-users-request([{key: "", value: "secret@example.edu"}])
+    assert(is-err(bad-crit), "blank criteria key rejected")
+    assert(not(contains(Str(err-value(bad-crit)), "secret@example.edu")), "error never echoes PII value")
+
+    by-f ::users/get-users-by-field-request("email", ["ada@example.edu", null, "grace@example.edu"])
+    assert-eq("core_user_get_users_by_field", by-f.wsfunction)
+    assert-eq({field: "email", values: ["ada@example.edu", "grace@example.edu"]}, by-f.params)
+    assert-eq(
+      "field=email&values%5B0%5D=ada%40example.edu&values%5B1%5D=grace%40example.edu",
+      ::api/encode-form(by-f.params)
+    )
+    assert(is-err(::users/get-users-by-field-request("phone1", ["555"])), "unsupported lookup field rejected")
+    assert(is-err(::users/get-users-by-field-request("email", [null, "  "])), "no non-blank values rejected")
+
+    coh-all ::users/list-cohorts-request()
+    assert-eq("core_cohort_get_cohorts", coh-all.wsfunction)
+    assert-eq({}, coh-all.params)
+
+    coh-sub ::users/list-cohorts-request([1, "4", null])
+    assert-eq({cohortids: [1, 4]}, coh-sub.params)
+    assert-eq("cohortids%5B0%5D=1&cohortids%5B1%5D=4", ::api/encode-form(coh-sub.params))
+    assert(is-err(::users/list-cohorts-request([-1])), "invalid cohort id rejected")
+
+    mem ::users/get-cohort-members-request([1, 4])
+    assert-eq("core_cohort_get_cohort_members", mem.wsfunction)
+    assert-eq({cohortids: [1, 4]}, mem.params)
+    assert(is-err(::users/get-cohort-members-request([])), "empty cohortids rejected for members")
+
+    // Response helpers
+    assert-eq([{id: 2}], ::users/extract-users({users: [{id: 2}], warnings: []}))
+    assert-eq([{id: 3}], ::users/extract-users([{id: 3}]))
+    assert-eq([], ::users/extract-users(null))
+
+    assert-eq(
+      [5, 8, 12],
+      ::users/flatten-cohort-user-ids([
+        {cohortid: 1, userids: [12, 5]},
+        {cohortid: 2, userids: [5, 8, null]}
+      ])
+    )
+    assert-eq([], ::users/flatten-cohort-user-ids(null))
+}
+
+// ============================================================================
+// Root constants & re-exports
+// ============================================================================
+
+test-root-constants-and-reexports
+meta ["test"] fn () {
+    assert-eq("/webservice/rest/server.php", ::lms/REST_PATH)
+    assert-eq(0, ::lms/COMPLETION_INCOMPLETE)
+    assert-eq(1, ::lms/COMPLETION_COMPLETE)
+    assert-eq(2, ::lms/COMPLETION_COMPLETE_PASS)
+    assert-eq(3, ::lms/COMPLETION_COMPLETE_FAIL)
+    assert-eq(1, ::lms/COMPLETION_AGGREGATION_ALL)
+    assert-eq(2, ::lms/COMPLETION_AGGREGATION_ANY)
+    assert-eq(5, ::lms/ROLE_STUDENT)
+    assert-eq(3, ::lms/ROLE_EDITING_TEACHER)
+    assert(::lms/is-retryable(err({status: 503})), "re-exported is-retryable")
+    assert-eq(14, ::lms/retry-after(err({retry-after: 14})), "re-exported retry-after")
+    assert-eq("invalidtoken", ::lms/error-code(err({errorcode: "invalidtoken"})), "re-exported error-code")
+    assert(::lms/is-moodle-exception({exception: "moodle_exception"}), "re-exported is-moodle-exception")
+    assert-eq("courseids%5B0%5D=2", ::lms/encode-form({courseids: [2]}), "re-exported encode-form")
+}

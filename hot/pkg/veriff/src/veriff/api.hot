@@ -1,0 +1,1119 @@
+::veriff::api ns
+meta {
+    ctx: {
+        "veriff.api.key": {required: false},
+        "veriff.shared.secret": {required: false},
+        "veriff.base.url": {required: false, secret: false}
+    },
+    doc: """
+    Transport for the Veriff Station REST API v1: credential resolution
+    (`veriff.api.key`, `veriff.shared.secret`, and optional `veriff.base.url`),
+    `X-AUTH-CLIENT` and `X-HMAC-SIGNATURE` HMAC-SHA256 request signing,
+    recursive JSON body compacting, binary media downloads as `Bytes`, and
+    PII-redacted `HttpError` handling.
+
+    **Veriff signing rule.** `X-HMAC-SIGNATURE` is the lowercase hex HMAC-SHA256
+    computed with `veriff.shared.secret`:
+    - `POST` and `PATCH` requests sign the exact raw JSON request body string
+      (note: `POST /v1/sessions` accepts `X-HMAC-SIGNATURE` though Veriff does
+      not require it for initial session creation).
+    - `GET` and `DELETE` requests sign the target resource identifier
+      (`sessionId` for `/v1/sessions/{sessionId}...`, `mediaId` for
+      `/v1/media/{mediaId}`, `attemptId` for `/v1/attempts/{attemptId}...`).
+
+    **No silent retries.** Nothing here retries or waits. A `429` or `5xx`
+    response comes back as `err(HttpError)` with `retry-after` parsed when
+    present. Check `is-retryable` and let a handler or schedule `retry` policy
+    back off.
+
+    **Per-call credentials.** Every API-calling function accepts an optional
+    trailing `opts` Map (or `RequestOptions`), resolved by `resolve`: `opts`
+    first, then context variables, then defaults. Nothing from `opts` is ever
+    written to ctx, so one run can serve many Veriff integrations safely, and
+    every credential is masked via `::hot::ctx/mark-secret`. `api-key` and
+    `shared-secret` are a pair: either present in `opts` but blank or null is
+    an `Err`, never a fallback to context, and passing one without the other is
+    an `Err`. A per-call `base-url` requires both `api-key` and `shared-secret`
+    in the same `opts` so context credentials never leak to a custom URL.
+    """
+}
+
+::ctx ::hot::ctx
+::hmac ::hot::hmac
+::re ::hot::regex
+::uri ::hot::uri
+
+is-ok-response ::hot::http/is-ok-response
+HttpRequest ::hot::http/HttpRequest
+HttpResponse ::hot::http/HttpResponse
+
+USER_AGENT
+meta {
+    doc: """
+    `User-Agent` header sent on every Veriff API request.
+
+    **Example**
+
+    ```hot
+    ::veriff::api/USER_AGENT  // "hot-dev-veriff/0.1.0"
+    ```
+    """
+}
+"hot-dev-veriff/0.1.0"
+
+BASE_URL
+meta {
+    doc: """
+    Default Veriff Station REST API base URL (no trailing slash). Integrations
+    assigned a custom or regional host in the Veriff Customer Portal can
+    override this with `veriff.base.url` or per-call `opts.base-url`.
+
+    **Example**
+
+    ```hot
+    ::veriff::api/BASE_URL  // "https://stationapi.veriff.com"
+    ```
+    """
+}
+"https://stationapi.veriff.com"
+
+RETRYABLE_STATUSES
+meta {
+    doc: """
+    HTTP status codes that are transient and safe for a caller or handler retry
+    policy to retry: `408`, `429`, `500`, `502`, `503`, and `504`.
+
+    **Example**
+
+    ```hot
+    in(429, ::veriff::api/RETRYABLE_STATUSES)  // true
+    ```
+    """
+}
+[408, 429, 500, 502, 503, 504]
+
+// Keys whose values are always redacted in an `HttpError`, compared after
+// lowercasing and stripping `-` and `_`.
+SENSITIVE_KEYS
+meta {no-doc: true}
+[
+  "dob", "dateofbirth", "birthdate", "yearofbirth", "placeofbirth",
+  "firstname", "lastname", "fullname", "middlename", "maidenname",
+  "email", "emailaddress",
+  "phone", "phonenumber", "telephone", "mobile",
+  "address", "fulladdress", "street", "housenumber", "apartment", "city", "postcode", "postalcode", "zip", "zipcode", "line1", "line2", "line3",
+  "idnumber", "idcode", "documentnumber", "passportnumber", "nationalid", "ssn", "socialsecuritynumber", "taxid", "tin", "drivinglicence", "driverslicense", "mrz",
+  "portrait", "image", "content",
+  "apikey", "sharedsecret", "secret", "sessiontoken", "token", "authorization", "xauthclient", "xhmacsignature", "signature", "password"
+]
+
+// Keys in Veriff error envelopes whose diagnostic values (error code, request
+// UUID) should be preserved verbatim without numeric redaction.
+DIAGNOSTIC_KEYS
+meta {no-doc: true}
+["code", "errorcode", "requestuuid", "requestid", "status"]
+
+// ---------------------------------------------------------------------------
+// Redaction
+// ---------------------------------------------------------------------------
+
+redact-text
+meta {
+    doc: """
+    Mask PII and credentials in free text: `X-AUTH-CLIENT` / `X-HMAC-SIGNATURE`
+    / `Bearer` values become `[redacted-secret]`, 64-character hex HMAC digests
+    become `[redacted-signature]`, emails become `[redacted-email]`, and dates
+    of birth, phone numbers, SSNs, and document numbers become `[redacted]`.
+    Exposed for testing.
+
+    **Example**
+
+    ```hot
+    ::veriff::api/redact-text("DOB 1990-01-31 for jane@example.com")
+    // "DOB [redacted] for [redacted-email]"
+    ```
+    """
+}
+fn (s: Str): Str {
+  s
+    |> ::re/replace-all("(?i)(X-AUTH-CLIENT|X-HMAC-SIGNATURE|Authorization)\\s*[:=]\\s*[^\\s,;\"']+", "$1: [redacted-secret]")
+    |> ::re/replace-all("(?i)Bearer\\s+[^\\s,;\"']+", "Bearer [redacted-secret]")
+    |> ::re/replace-all("\\b[0-9a-fA-F]{64}\\b", "[redacted-signature]")
+    |> ::re/replace-all("[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\\.[A-Za-z]{2,}", "[redacted-email]")
+    |> ::re/replace-all("\\b[A-Za-z]{1,3}[0-9]{4,}\\b", "[redacted]")
+    |> ::re/replace-all("\\+?[0-9][0-9 ./()-]{2,}[0-9]", "[redacted]")
+}
+
+normalize-key
+meta {no-doc: true}
+fn (key: Any): Str {
+  lowercase(Str(key)) |> replace("-", "") |> replace("_", "")
+}
+
+is-sensitive-key
+meta {
+    doc: """
+    True for an attribute name in Veriff's sensitive PII/secret key list in any
+    casing (`dateOfBirth`, `idNumber`, `idCode`, `email`, `fullAddress`,
+    `document_number`, `shared_secret`, `api_key`, `sessionToken`, ...).
+    Exposed for testing.
+
+    **Example**
+
+    ```hot
+    ::veriff::api/is-sensitive-key("dateOfBirth")  // true
+    ::veriff::api/is-sensitive-key("shared_secret")  // true
+    ::veriff::api/is-sensitive-key("status")  // false
+    ```
+    """
+}
+fn (key: Any): Bool {
+  in(normalize-key(key), SENSITIVE_KEYS)
+}
+
+redact
+meta {
+    doc: """
+    Recursively remove PII and credentials from a decoded error payload: values
+    under sensitive keys (`dateOfBirth`, `firstName`, `lastName`, `idNumber`,
+    `idCode`, `email`, `phoneNumber`, `address`, `documentNumber`, `apiKey`,
+    `sharedSecret`, `sessionToken`, ...) become `"[redacted]"`, Veriff
+    diagnostic keys (`status`, `code`, `requestUuid`) are preserved, and all
+    other strings pass through `redact-text`. Applied to every `HttpError`.
+    Exposed for testing.
+
+    **Example**
+
+    ```hot
+    ::veriff::api/redact({status: "fail", code: "1819", dateOfBirth: "1990-01-31", email: "jane@example.com"})
+    // {status: "fail", code: "1819", dateOfBirth: "[redacted]", email: "[redacted]"}
+    ```
+    """
+}
+fn (value: Any): Any {
+  cond {
+    is-map(value) => {
+      reduce(keys(value), (acc, k) {
+        v get(value, k)
+        nk normalize-key(k)
+        cond {
+          and(is-sensitive-key(k), is-some(v)) => {
+            assoc(acc, k, "[redacted]")
+          }
+
+          and(in(nk, DIAGNOSTIC_KEYS), or(is-str(v), is-int(v))) => {
+            assoc(acc, k, v)
+          }
+          => { assoc(acc, k, redact(v)) }
+        }
+      }, {})
+    }
+
+    is-vec(value) => { map(value, (item) { redact(item) }) }
+    is-str(value) => { redact-text(value) }
+    => { value }
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Headers and integer parsing
+// ---------------------------------------------------------------------------
+
+parse-int
+meta {
+    doc: """
+    Parse an `Int` from an `Int` or decimal-digit `Str`; returns `null` for
+    anything else without erring. Exposed for testing.
+
+    **Example**
+
+    ```hot
+    ::veriff::api/parse-int("9001")  // 9001
+    ::veriff::api/parse-int("Wed, 21 Oct 2026 07:28:00 GMT")  // null
+    ```
+    """
+}
+fn (value: Any): Int? {
+  cond {
+    is-int(value) => { value }
+    not(is-str(value)) => { null }
+    ::re/is-match(trim(value), "^-?[0-9]{1,15}$") => { Int(trim(value)) }
+    => { null }
+  }
+}
+
+header-raw
+meta {no-doc: true}
+fn (headers: Any, name: Str): Any {
+  hs if(is-map(headers), headers, {})
+  wanted lowercase(name)
+  direct get(hs, wanted)
+  cond {
+    is-some(direct) => { direct }
+    => {
+      matches filter(keys(hs), (k) { eq(lowercase(Str(k)), wanted) })
+      if(is-empty(matches), null, get(hs, first(matches)))
+    }
+  }
+}
+
+header
+meta {
+    doc: """
+    Look up a header value by name case-insensitively (`null` when absent).
+    Joins multi-value `Vec` headers with `", "`. Exposed for testing.
+
+    **Example**
+
+    ```hot
+    ::veriff::api/header({"X-HMAC-SIGNATURE": "abc123"}, "x-hmac-signature")  // "abc123"
+    ::veriff::api/header({}, "x-hmac-signature")  // null
+    ```
+    """
+}
+fn (headers: Any, name: Str): Str? {
+  raw header-raw(headers, name)
+  cond {
+    is-null(raw) => { null }
+    is-vec(raw) => { join(map(raw, (x) { Str(x) }), ", ") }
+    => { Str(raw) }
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Errors
+// ---------------------------------------------------------------------------
+
+HttpError
+meta {
+    doc: """
+    A non-2xx Veriff API response.
+
+    - `status`: HTTP status code (`400`, `401`, `403`, `404`, `429`, ...)
+    - `code`: Veriff troubleshooting/error code (e.g. `"1804"`, `"1819"`,
+      `"1820"`), or `null`
+    - `request-uuid`: Veriff `requestUuid` (from body or `X-Request-Id` /
+      `X-Request-Uuid` header) to quote to Veriff Support, or `null`
+    - `retry-after`: integer seconds parsed from `Retry-After`, or `null`
+    - `message`: one readable summary line with PII and secrets redacted, e.g.
+      `"veriff: HTTP 401 (code 1819): Invalid signature"`
+    - `headers`, `body`: response headers and decoded body with PII redacted
+
+    **Example**
+
+    ```hot
+    res ::hot::http/HttpResponse({
+      status: 401,
+      headers: {},
+      body: {status: "fail", code: "1819", message: "Invalid signature"}
+    })
+    e ::veriff::api/HttpError(res)
+    e.code  // "1819"
+    ```
+    """
+}
+type {
+    status: Int,
+    headers: Map,
+    body: Any,
+    message: Str,
+    code: Str?,
+    request-uuid: Str?,
+    retry-after: Int?
+}
+
+decode-body
+meta {no-doc: true}
+fn (body: Any): Any {
+  cond {
+    is-bytes(body) => {
+      s Str(body)
+      parsed from-json(s)
+      if(is-err(parsed), s, parsed)
+    }
+
+    is-str(body) => {
+      trimmed trim(body)
+      cond {
+        or(starts-with(trimmed, "{"), starts-with(trimmed, "[")) => {
+          parsed from-json(trimmed)
+          if(is-err(parsed), body, parsed)
+        }
+        => { body }
+      }
+    }
+    => { body }
+  }
+}
+
+extract-error-code
+meta {no-doc: true}
+fn (body: Any): Str? {
+  cond {
+    not(is-map(body)) => { null }
+    => {
+      raw or(get(body, "code"), get(body, "errorCode"))
+      cond {
+        is-int(raw) => { Str(raw) }
+        and(is-str(raw), not(is-empty(trim(raw)))) => { trim(raw) }
+        => { null }
+      }
+    }
+  }
+}
+
+extract-request-uuid
+meta {no-doc: true}
+fn (body: Any, headers: Map): Str? {
+  from-body cond {
+    not(is-map(body)) => { null }
+    => { or(get(body, "requestUuid"), get(body, "request_uuid")) }
+  }
+
+  from-header or(header(headers, "x-request-uuid"), header(headers, "x-request-id"))
+  raw or(from-body, from-header)
+  if(and(is-str(raw), not(is-empty(trim(raw)))), trim(raw), null)
+}
+
+error-message
+meta {
+    doc: """
+    Format the readable `message` for a Veriff error:
+    `veriff: HTTP {status} (code {code}): {detail}`, or a truncated excerpt of
+    a plain-text body, passed through `redact-text`. Exposed for testing.
+
+    **Example**
+
+    ```hot
+    ::veriff::api/error-message(401, "1819", {status: "fail", code: "1819", message: "Invalid signature"})
+    // "veriff: HTTP 401 (code 1819): Invalid signature"
+    ```
+    """
+}
+fn (status: Int, code: Str?, body: Any): Str {
+  raw-detail cond {
+    is-map(body) => {
+      or(get(body, "message"), get(body, "error"), get(body, "reason"), get(body, "detail"))
+    }
+    => { null }
+  }
+
+  detail cond {
+    and(is-str(raw-detail), not(is-empty(trim(raw-detail)))) => { trim(raw-detail) }
+    and(is-str(body), not(is-empty(trim(body)))) => {
+      t trim(body)
+      if(gt(length(t), 200), `${slice(t, 0, 200)}...`, t)
+    }
+    => { "no error details" }
+  }
+
+  code-part if(is-some(code), ` (code ${code})`, "")
+  `veriff: HTTP ${status}${code-part}: ${redact-text(detail)}`
+}
+
+HttpResponse -> HttpError
+meta {
+    doc: """
+    Convert a non-2xx `HttpResponse` into an `HttpError`, decoding and
+    redacting PII/secrets from `body`, lifting Veriff's `code` and
+    `requestUuid`, and parsing `Retry-After`.
+
+    **Example**
+
+    ```hot
+    res ::hot::http/HttpResponse({status: 401, headers: {}, body: {status: "fail", code: "1819", message: "Invalid signature"}})
+    ::veriff::api/HttpError(res).code  // "1819"
+    ```
+    """
+}
+fn (response: HttpResponse): HttpError {
+  headers or(response.headers, {})
+  decoded decode-body(response.body)
+  code extract-error-code(decoded)
+  req-uuid extract-request-uuid(decoded, headers)
+  redacted redact(decoded)
+  HttpError({
+    status: response.status,
+    headers: headers,
+    body: redacted,
+    message: error-message(response.status, code, redacted),
+    code: code,
+    request-uuid: req-uuid,
+    retry-after: parse-int(header(headers, "retry-after"))
+  })
+}
+
+plain-error
+meta {no-doc: true}
+fn (value: Result): Any {
+  payload if(is-err(value), err-value(value), value)
+  cond {
+    or(is-null(payload), is-str(payload), is-int(payload)) => { payload }
+    => { untype(payload) }
+  }
+}
+
+error-status
+meta {
+    doc: """
+    The HTTP status of a failed call (an `HttpError` or a `Result.Err` holding
+    one), or `null` for non-HTTP errors.
+
+    **Example**
+
+    ```hot
+    ::veriff::api/error-status(err({status: 401}))  // 401
+    ::veriff::api/error-status(err("connection refused"))  // null
+    ```
+    """
+}
+fn (error: Result): Int? {
+  payload plain-error(error)
+  if(is-map(payload), parse-int(get(payload, "status")), null)
+}
+
+retry-after
+meta {
+    doc: """
+    Parse `Retry-After` integer seconds from an `HttpError`, a `Result.Err`
+    holding one, an `HttpResponse`, a headers `Map`, or a raw `Str`/`Int`;
+    returns `null` when absent or non-numeric.
+
+    **Example**
+
+    ```hot
+    ::veriff::api/retry-after(err({status: 429, retry-after: 15}))  // 15
+    ::veriff::api/retry-after({"Retry-After": "8"})  // 8
+    ```
+    """
+}
+fn (value: Result): Int? {
+  payload plain-error(value)
+  cond {
+    or(is-int(payload), is-str(payload)) => { parse-int(payload) }
+    not(is-map(payload)) => { null }
+    is-some(get(payload, "retry-after")) => { parse-int(get(payload, "retry-after")) }
+    is-map(get(payload, "headers")) => { parse-int(header(get(payload, "headers"), "retry-after")) }
+    => { parse-int(header(payload, "retry-after")) }
+  }
+}
+
+is-retryable
+meta {
+    doc: """
+    True when a failed call is worth retrying later: HTTP `408`, `429`, `500`,
+    `502`, `503`, or `504`.
+
+    **Example**
+
+    ```hot
+    ::veriff::api/is-retryable(err({status: 429}))  // true
+    ::veriff::api/is-retryable(err({status: 401}))  // false
+    ```
+    """
+}
+fn (error: Result): Bool {
+  status error-status(error)
+  and(is-some(status), in(status, RETRYABLE_STATUSES))
+}
+
+// ---------------------------------------------------------------------------
+// Signing and authentication
+// ---------------------------------------------------------------------------
+
+sign
+meta {
+    doc: """
+    Compute Veriff's `X-HMAC-SIGNATURE` value: lowercase hex HMAC-SHA256 keyed
+    with `secret` over `payload`. For `POST`/`PATCH` requests, `payload` is the
+    exact raw JSON request body; for `GET`/`DELETE` requests, `payload` is the
+    target resource ID (`sessionId` or `mediaId`). Marks `secret` via
+    `::hot::ctx/mark-secret`.
+
+    **Example**
+
+    ```hot
+    ::veriff::api/sign("my-shared-secret", "90a52754-2009-4810-a0d1-86222c4f693e")
+    ```
+    """
+}
+fn (secret: Str, payload: Str | Bytes): Str {
+  if(not(is-empty(trim(secret))), ::ctx/mark-secret(secret))
+  ::hmac/hmac-sha256(secret, payload)
+}
+
+auth-headers
+meta {
+    doc: """
+    Build Veriff's authentication headers (`X-AUTH-CLIENT` and, when `payload`
+    is non-null, `X-HMAC-SIGNATURE`). Exposed for testing.
+
+    **Example**
+
+    ```hot
+    hs ::veriff::api/auth-headers("api-key-1", "shared-secret-1", "sess-123")
+    get(hs, "X-AUTH-CLIENT")  // "api-key-1"
+    get(hs, "X-HMAC-SIGNATURE")
+    ```
+    """
+}
+fn
+(api-key: Str): Map {
+  {"X-AUTH-CLIENT": api-key}
+},
+(api-key: Str, shared-secret: Str, payload: Str | Bytes | Null): Map {
+  cond {
+    is-null(payload) => { {"X-AUTH-CLIENT": api-key} }
+    => {
+      {
+        "X-AUTH-CLIENT": api-key,
+        "X-HMAC-SIGNATURE": sign(shared-secret, payload)
+      }
+    }
+  }
+}
+
+RequestOptions
+meta {
+    doc: """
+    Per-request options, the optional trailing argument of every API-calling
+    function. A plain Map with the same keys works too.
+
+    - `api-key`: overrides `veriff.api.key` for this call (must be paired with
+      `shared-secret`). Present but blank or null is an `Err`, never a fallback
+      to ctx.
+    - `shared-secret`: overrides `veriff.shared.secret` for this call (must be
+      paired with `api-key`). Present but blank or null is an `Err`, never a
+      fallback to ctx.
+    - `base-url`: overrides `veriff.base.url` and `BASE_URL`. Requires both
+      `api-key` and `shared-secret` in the same `opts` so context credentials
+      never leak to a custom URL.
+
+    **Example**
+
+    ```hot
+    opts ::veriff::api/RequestOptions({api-key: "pub-1", shared-secret: "sec-1"})
+    opts.api-key  // "pub-1"
+    ```
+    """
+}
+type {
+    api-key: Str?,
+    shared-secret: Str?,
+    base-url: Str?
+}
+
+non-blank
+meta {no-doc: true}
+fn (value: Any): Str? {
+  if(is-str(value), if(is-empty(trim(value)), null, trim(value)), null)
+}
+
+normalize-base-url
+meta {no-doc: true}
+fn (raw: Str): Str {
+  trimmed trim(raw)
+  cleaned if(ends-with(trimmed, "/"), ::re/replace(trimmed, "/+$", ""), trimmed)
+  cond {
+    or(starts-with(cleaned, "https://"), starts-with(cleaned, "http://")) => { cleaned }
+    => { err(`veriff: base-url must start with https:// or http:// (got '${trimmed}')`) }
+  }
+}
+
+resolve-from
+meta {
+    doc: """
+    Pure credential and endpoint resolver: `{api-key, shared-secret, base-url}`
+    from `options` first (`api-key`, `shared-secret`, `base-url`), then
+    `ctx-values` (`veriff.api.key`, `veriff.shared.secret`, `veriff.base.url`),
+    then `BASE_URL`.
+
+    Rules:
+    - An `api-key`, `shared-secret`, or `base-url` present in `options` but
+      blank or null returns `Err`, never falling back to context.
+    - `api-key` and `shared-secret` in `options` must come as a pair so one
+      integration's API key is never signed with another integration's secret.
+    - A per-call `base-url` in `options` requires both `api-key` and
+      `shared-secret` in `options` so context secrets never leak to a custom
+      URL.
+    - When per-call credentials are passed in `options`, context
+      `veriff.base.url` is ignored for that call so another integration's URL
+      does not interfere.
+    - Nothing is written to context. Exposed for testing; `resolve` feeds it
+      the context and masks secrets.
+
+    **Example**
+
+    ```hot
+    creds ::veriff::api/resolve-from({}, {"veriff.api.key": "k1", "veriff.shared.secret": "s1"})
+    creds.base-url  // "https://stationapi.veriff.com"
+
+    is-err(::veriff::api/resolve-from({}, {}))  // true
+    ```
+    """
+}
+fn (options: Map, ctx-values: Map): Map {
+  opts-keys keys(options)
+  has-opt-key in("api-key", opts-keys)
+  has-opt-secret in("shared-secret", opts-keys)
+  has-opt-url in("base-url", opts-keys)
+  opt-key non-blank(get(options, "api-key"))
+  opt-secret non-blank(get(options, "shared-secret"))
+  opt-url non-blank(get(options, "base-url"))
+
+  ctx-key non-blank(get(ctx-values, "veriff.api.key"))
+  ctx-secret non-blank(get(ctx-values, "veriff.shared.secret"))
+  ctx-url non-blank(get(ctx-values, "veriff.base.url"))
+
+  from-opts and(is-some(opt-key), is-some(opt-secret))
+
+  cond {
+    and(has-opt-key, is-null(opt-key)) => {
+      err("veriff: api-key is in the call's opts but is blank or null. Pass an API key, or omit api-key to use veriff.api.key.")
+    }
+
+    and(has-opt-secret, is-null(opt-secret)) => {
+      err("veriff: shared-secret is in the call's opts but is blank or null. Pass a shared secret, or omit shared-secret to use veriff.shared.secret.")
+    }
+
+    and(has-opt-url, is-null(opt-url)) => {
+      err("veriff: base-url is in the call's opts but is blank or null. Pass a URL with api-key and shared-secret, or omit base-url.")
+    }
+
+    and(is-some(opt-key), is-null(opt-secret)) => {
+      err("veriff: api-key was passed in opts without shared-secret. Pass api-key and shared-secret together.")
+    }
+
+    and(is-some(opt-secret), is-null(opt-key)) => {
+      err("veriff: shared-secret was passed in opts without api-key. Pass api-key and shared-secret together.")
+    }
+
+    and(is-some(opt-url), not(from-opts)) => {
+      err("veriff: base-url is in the call's opts without api-key and shared-secret. Pass both alongside base-url; context credentials are never sent to a per-call URL.")
+    }
+    => {
+      api-key if(from-opts, opt-key, ctx-key)
+      shared-secret if(from-opts, opt-secret, ctx-secret)
+      cond {
+        or(is-null(api-key), is-null(shared-secret)) => {
+          err("veriff: veriff.api.key and veriff.shared.secret must be set in Context Variables, or pass {api-key, shared-secret} in opts.")
+        }
+        => {
+          raw-url if(from-opts, opt-url, ctx-url)
+          resolved-url if(is-some(raw-url), normalize-base-url(raw-url), BASE_URL)
+          cond {
+            is-err(resolved-url) => { resolved-url }
+            => {
+              {
+                api-key: api-key,
+                shared-secret: shared-secret,
+                base-url: resolved-url
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+}
+
+resolve
+meta {
+    ctx: {
+        "veriff.api.key": {required: false},
+        "veriff.shared.secret": {required: false},
+        "veriff.base.url": {required: false, secret: false}
+    },
+    doc: """
+    Resolve `{api-key, shared-secret, base-url}` for one call: `opts` (a Map or
+    `RequestOptions`) over context variables (see `resolve-from`). Every
+    credential is marked secret via `::hot::ctx/mark-secret`, and nothing is
+    written to context so parallel flows and multi-tenant runs never leak
+    credentials.
+
+    **Example**
+
+    ```hot
+    creds ::veriff::api/resolve({api-key: "pub-1", shared-secret: "sec-1"})
+    creds.base-url  // "https://stationapi.veriff.com"
+    ```
+    """
+}
+fn
+(): Map {
+  resolve({})
+},
+(options: Any): Map {
+  opts if(is-null(options), {}, untype(options))
+  opt-key non-blank(get(opts, "api-key"))
+  opt-secret non-blank(get(opts, "shared-secret"))
+  if(is-some(opt-key), ::ctx/mark-secret(opt-key))
+  if(is-some(opt-secret), ::ctx/mark-secret(opt-secret))
+
+  ctx-key ::ctx/get("veriff.api.key")
+  ctx-secret ::ctx/get("veriff.shared.secret")
+  if(is-some(non-blank(ctx-key)), ::ctx/mark-secret(non-blank(ctx-key)))
+  if(is-some(non-blank(ctx-secret)), ::ctx/mark-secret(non-blank(ctx-secret)))
+
+  resolved resolve-from(opts, {
+    "veriff.api.key": ctx-key,
+    "veriff.shared.secret": ctx-secret,
+    "veriff.base.url": ::ctx/get("veriff.base.url")
+  })
+  cond {
+    is-err(resolved) => { resolved }
+    => {
+      ::ctx/mark-secret(resolved.api-key)
+      ::ctx/mark-secret(resolved.shared-secret)
+      resolved
+    }
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Bodies, queries, paths, and signing target extraction
+// ---------------------------------------------------------------------------
+
+compact
+meta {
+    doc: """
+    Drop `null` values recursively through Maps and Vecs so POST/PATCH bodies
+    never send JSON `null` for unset optional fields. `false`, `0`, `""`, and
+    empty maps are preserved. Exposed for testing.
+
+    **Example**
+
+    ```hot
+    ::veriff::api/compact({verification: {callback: "https://example.com", lang: null}})
+    // {verification: {callback: "https://example.com"}}
+    ```
+    """
+}
+fn (value: Any): Any {
+  cond {
+    is-map(value) => {
+      reduce(keys(value), (acc, k) {
+        v get(value, k)
+        if(is-null(v), acc, assoc(acc, k, compact(v)))
+      }, {})
+    }
+
+    is-vec(value) => { map(filter(value, is-some), (item) { compact(item) }) }
+    => { value }
+  }
+}
+
+encode-body
+meta {
+    doc: """
+    Serialize a request body once for both transmission and HMAC signing: a
+    `Map` or `Vec` becomes compacted JSON, `Str` passes through, and `null`
+    becomes `""`. Exposed for testing.
+
+    **Example**
+
+    ```hot
+    ::veriff::api/encode-body({verification: {status: "submitted", reason: null}})
+    // "{\"verification\":{\"status\":\"submitted\"}}"
+    ```
+    """
+}
+fn (body: Any): Str {
+  cond {
+    is-null(body) => { "" }
+    is-str(body) => { body }
+    => { to-json(compact(untype(body))) }
+  }
+}
+
+query-string
+meta {
+    doc: """
+    Build a `?a=1&b=2` query suffix from non-null entries of `params`
+    (URL-encoded). `Vec` values are comma-joined. Returns `""` when nothing
+    remains. Exposed for testing.
+
+    **Example**
+
+    ```hot
+    ::veriff::api/query-string({lang: "en", extra: null})  // "?lang=en"
+    ::veriff::api/query-string({})  // ""
+    ```
+    """
+}
+fn (params: Map): Str {
+  kept filter-vals(untype(params), is-some)
+  pairs map(keys(kept), (k) {
+    v get(kept, k)
+    raw if(is-vec(v), join(map(v, (x) { Str(x) }), ","), Str(v))
+    `${::uri/encode(Str(k))}=${::uri/encode(raw)}`
+  })
+  if(is-empty(pairs), "", `?${join(pairs, "&")}`)
+}
+
+seg
+meta {
+    doc: """
+    Percent-encode one URL path segment (`sessionId`, `mediaId`, `attemptId`).
+
+    **Example**
+
+    ```hot
+    ::veriff::api/seg("sess/..1")  // "sess%2F..1"
+    ```
+    """
+}
+fn (id: Any): Str {
+  ::uri/encode(Str(id))
+}
+
+path-resource-id
+meta {
+    doc: """
+    Extract the resource identifier that Veriff expects in `X-HMAC-SIGNATURE`
+    for `GET`/`DELETE` paths: `{sessionId}` from `/v1/sessions/{sessionId}...`,
+    `{mediaId}` from `/v1/media/{mediaId}`, or `{id}` from `/v1/{resource}/{id}...`
+    (stripping any query string and URL-decoding the segment). Returns `null`
+    when the path has no resource ID segment (e.g. `"/v1/sessions"`). Exposed
+    for testing.
+
+    **Example**
+
+    ```hot
+    ::veriff::api/path-resource-id("/v1/sessions/90a52754-2009-4810-a0d1-86222c4f693e/decision")
+    // "90a52754-2009-4810-a0d1-86222c4f693e"
+
+    ::veriff::api/path-resource-id("/v1/media/med-123")  // "med-123"
+    ```
+    """
+}
+fn (path-or-url: Str): Str? {
+  parsed if(or(starts-with(path-or-url, "https://"), starts-with(path-or-url, "http://")), ::uri/parse(path-or-url), null)
+  raw-path cond {
+    and(is-some(parsed), not(is-err(parsed))) => { or(get(parsed, "path"), "") }
+    => { first(split(path-or-url, "?")) }
+  }
+
+  parts filter(split(raw-path, "/"), (p) { not(is-empty(p)) })
+  // Expect ["v1", resource, id, ...] or [resource, id, ...]
+  has-version and(not(is-empty(parts)), ::re/is-match(first(parts), "^v[0-9]+$"))
+  idx cond {
+    and(has-version, gte(length(parts), 3)) => { 2 }
+    and(not(has-version), gte(length(parts), 2)) => { 1 }
+    => { -1 }
+  }
+
+  cond {
+    lt(idx, 0) => { null }
+    => {
+      raw-seg parts[idx]
+      decoded ::uri/decode(raw-seg)
+      if(is-err(decoded), raw-seg, decoded)
+    }
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Requests
+// ---------------------------------------------------------------------------
+
+build-request
+meta {
+    doc: """
+    Build (without sending) a signed `HttpRequest` for a Veriff API v1 call.
+
+    - A non-null `body` (`Map` or `Vec`) is compacted and JSON-encoded once
+      with `Content-Type: application/json`, and that exact string is signed
+      when `sign-payload` is `null`.
+    - For bodiless `GET`/`DELETE` requests, pass the resource ID (`sessionId`
+      or `mediaId`) as `sign-payload`; when omitted, `path-resource-id(url)` is
+      used automatically.
+    - Exposed for testing.
+
+    **Example**
+
+    ```hot
+    creds {api-key: "pub-1", shared-secret: "sec-1", base-url: "https://stationapi.veriff.com"}
+    req ::veriff::api/build-request("GET", "https://stationapi.veriff.com/v1/sessions/sess-1/decision", null, "sess-1", creds)
+    req.method  // "GET"
+    get(req.headers, "X-AUTH-CLIENT")  // "pub-1"
+    ```
+    """
+}
+fn
+(method: Str, url: Str, body: Any, creds: Map): HttpRequest {
+  build-request(method, url, body, null, creds)
+},
+(method: Str, url: Str, body: Any, sign-payload: Str | Bytes | Null, creds: Map): HttpRequest {
+  verb uppercase(method)
+  raw-body encode-body(body)
+  has-body not(is-empty(raw-body))
+  to-sign cond {
+    is-some(sign-payload) => { sign-payload }
+    has-body => { raw-body }
+    => { path-resource-id(url) }
+  }
+
+  auth auth-headers(creds.api-key, creds.shared-secret, to-sign)
+  base {
+    Accept: "application/json",
+    User-Agent: USER_AGENT,
+    ...auth
+  }
+
+  HttpRequest({
+    method: verb,
+    url: url,
+    headers: if(has-body, {...base, Content-Type: "application/json"}, base),
+    body: raw-body
+  })
+}
+
+response-body
+meta {no-doc: true}
+fn (body: Any): Any {
+  cond {
+    and(is-str(body), is-empty(trim(body))) => { null }
+    => { body }
+  }
+}
+
+send-raw
+meta {
+    doc: """
+    Send one signed Veriff API request (`path` starting with `/v1/...`) and
+    return the raw `HttpResponse` on 2xx, or an `Err` carrying `HttpError` on
+    non-2xx or transport failure. Does not retry.
+
+    **Example**
+
+    ```hot
+    res ::veriff::api/send-raw("GET", "/v1/sessions/sess-1/decision", {}, null, "sess-1", {})
+    if(is-err(res), ::veriff::api/error-status(res), res.status)
+    ```
+    """
+}
+fn (method: Str, path: Str, query: Map, body: Any, sign-payload: Str | Bytes | Null, options: Map): HttpResponse {
+  creds resolve(options)
+  cond {
+    is-err(creds) => { creds }
+    => {
+      url `${creds.base-url}${path}${query-string(query)}`
+      response ::hot::http/request(build-request(method, url, body, sign-payload, creds))
+      cond {
+        is-err(response) => { response }
+        is-ok-response(response) => { response }
+        => { err(HttpError(response)) }
+      }
+    }
+  }
+}
+
+send
+meta {
+    doc: """
+    Send one signed Veriff API request (`path` starting with `/v1/...`),
+    returning the decoded JSON body on 2xx (`null` for `204 No Content`), or
+    an `Err` carrying `HttpError`.
+
+    **Example**
+
+    ```hot
+    res ::veriff::api/send("GET", "/v1/sessions/sess-1/decision", {}, null, "sess-1", {})
+    if(is-err(res), ::veriff::api/error-status(res), res.status)
+    ```
+    """
+}
+fn
+(method: Str, path: Str, query: Map, body: Any): Any {
+  send(method, path, query, body, null, {})
+},
+(method: Str, path: Str, query: Map, body: Any, options: Map): Any {
+  send(method, path, query, body, null, options)
+},
+(method: Str, path: Str, query: Map, body: Any, sign-payload: Str | Bytes | Null, options: Map): Any {
+  response send-raw(method, path, query, body, sign-payload, options)
+  if(is-err(response), response, response-body(response.body))
+}
+
+get-bytes
+meta {
+    doc: """
+    GET a binary Veriff endpoint (such as `/v1/media/{mediaId}`), signing
+    `sign-payload` (the `mediaId` by default), and return the payload as
+    `Bytes`, or an `Err` carrying `HttpError`. Binary payloads are never placed
+    in errors.
+
+    **Example**
+
+    ```hot
+    img ::veriff::api/get-bytes("/v1/media/med-123", "med-123", {})
+    if(is-err(img), ::veriff::api/error-status(img), length(img))
+    ```
+    """
+}
+fn
+(path: Str, sign-payload: Str?): Bytes {
+  get-bytes(path, sign-payload, "image/*, video/*, application/pdf, application/octet-stream, */*", {})
+},
+(path: Str, sign-payload: Str?, options: Map): Bytes {
+  get-bytes(path, sign-payload, "image/*, video/*, application/pdf, application/octet-stream, */*", options)
+},
+(path: Str, sign-payload: Str?, accept: Str, options: Map): Bytes {
+  creds resolve(options)
+  cond {
+    is-err(creds) => { creds }
+    => {
+      req build-request("GET", `${creds.base-url}${path}`, null, sign-payload, creds)
+      response ::hot::http/request(HttpRequest({...untype(req), headers: {...req.headers, Accept: accept}}))
+      cond {
+        is-err(response) => { response }
+        is-ok-response(response) => { or(response.body-bytes, Bytes("")) }
+        => { err(HttpError(response)) }
+      }
+    }
+  }
+}
+
+call
+meta {
+    doc: """
+    Low-level escape hatch for any Veriff Station REST API v1 endpoint (`path`
+    starting with `/v1/...`, e.g. `"/v1/sessions/{id}/media"` or
+    `"/v1/sessions/{id}/watchlist-screening"`). `params` becomes the query
+    string for `GET` and `DELETE`, and the compacted JSON body for `POST`,
+    `PUT`, and `PATCH`.
+
+    By default, `POST`/`PUT`/`PATCH` sign the exact serialized JSON body and
+    `GET`/`DELETE` sign the resource ID extracted by `path-resource-id(path)`.
+    Pass `sign-payload` in `options` to override the string signed in
+    `X-HMAC-SIGNATURE`.
+
+    **Example**
+
+    ```hot
+    ::veriff::api/call("GET", "/v1/attempts/att-123/media")
+    ::veriff::api/call("PATCH", "/v1/sessions/sess-123/watchlist-screening", {monitorStatus: "disabled"})
+    ```
+    """
+}
+fn
+(method: Str, path: Str): Any {
+  call(method, path, {}, {})
+},
+(method: Str, path: Str, params: Map): Any {
+  call(method, path, params, {})
+},
+(method: Str, path: Str, params: Map, options: Map): Any {
+  m uppercase(method)
+  in-query or(eq(m, "GET"), eq(m, "DELETE"))
+  override-sign get(options, "sign-payload")
+  send(
+    m,
+    path,
+    if(in-query, params, {}),
+    if(in-query, null, params),
+    override-sign,
+    options
+  )
+}

@@ -1,0 +1,599 @@
+::talentlms ns
+meta {
+    doc: """
+    TalentLMS REST API v1 bindings for Hot (`https://{domain}.talentlms.com/api/v1/...`).
+
+    - `::talentlms::users` — portal `site-info` and `rate-limit`, user listings,
+      lookups by ID / email / username, user signup (`POST /usersignup`), and
+      profile updates (`POST /edituser`)
+    - `::talentlms::courses` — courses, user course completion status and
+      `parse-completion` normalizer, enrollment / unenrollment, groups and
+      group membership, branches, categories, audit timeline (`GET /gettimeline`),
+      and test / survey answers
+    - `::talentlms::api` — HTTP Basic auth (`{api-key}:`), per-call credential
+      resolution, TalentLMS `key:value,key2:value2` `path-params` encoding,
+      form-urlencoded request building, PII-redacted `HttpError`, rate-limit
+      header parsing, and the `call` escape hatch
+
+    **Setup**: set context variables (or pass per-call `{domain, api-key}` /
+    `{base-url, api-key}` in any function's trailing `opts` Map):
+    - `talentlms.api.key`: your TalentLMS API key (Account & Settings → Security
+      → Enable API), sent as `Authorization: Basic base64("{api-key}:")`
+    - `talentlms.domain`: your TalentLMS subdomain (e.g. `"acme"` or
+      `"acme.talentlms.com"`)
+    - `talentlms.base.url`: optional custom portal URL override (e.g.
+      `"https://learn.acme.com"`)
+
+    **Quick start**
+
+    ```hot
+    ::tl ::talentlms
+
+    info ::tl/site-info()
+    user ::tl/get-user-by-email("ada@example.com")
+    ::tl/enroll-user(user.id, 7)
+    status ::tl/parse-completion(::tl/get-user-course-status(user.id, 7))
+    status.completed
+    ```
+    """
+}
+
+::api ::talentlms::api
+::users ::talentlms::users
+::courses ::talentlms::courses
+
+// ---------------------------------------------------------------------------
+// API & completion status constants
+// ---------------------------------------------------------------------------
+
+API_PREFIX
+meta {
+    doc: """
+    TalentLMS REST API v1 path prefix (`"/api/v1"`).
+
+    **Example**
+
+    ```hot
+    ::talentlms/API_PREFIX  // "/api/v1"
+    ```
+    """
+}
+
+::api/API_PREFIX
+
+STATUS_COMPLETED
+meta {
+    doc: """
+    Normalized completion status for a completed course (`"completed"`).
+
+    **Example**
+
+    ```hot
+    ::talentlms/STATUS_COMPLETED  // "completed"
+    ```
+    """
+}
+
+::courses/STATUS_COMPLETED
+
+STATUS_INCOMPLETE
+meta {
+    doc: """
+    Normalized completion status for an incomplete / in-progress course (`"incomplete"`).
+
+    **Example**
+
+    ```hot
+    ::talentlms/STATUS_INCOMPLETE  // "incomplete"
+    ```
+    """
+}
+
+::courses/STATUS_INCOMPLETE
+
+STATUS_NOT_ATTEMPTED
+meta {
+    doc: """
+    Normalized completion status for an enrolled but unstarted course (`"not_attempted"`).
+
+    **Example**
+
+    ```hot
+    ::talentlms/STATUS_NOT_ATTEMPTED  // "not_attempted"
+    ```
+    """
+}
+
+::courses/STATUS_NOT_ATTEMPTED
+
+STATUS_PASSED
+meta {
+    doc: """
+    Normalized completion status for a passed course (`"passed"`).
+
+    **Example**
+
+    ```hot
+    ::talentlms/STATUS_PASSED  // "passed"
+    ```
+    """
+}
+
+::courses/STATUS_PASSED
+
+STATUS_FAILED
+meta {
+    doc: """
+    Normalized completion status for a failed course (`"failed"`).
+
+    **Example**
+
+    ```hot
+    ::talentlms/STATUS_FAILED  // "failed"
+    ```
+    """
+}
+
+::courses/STATUS_FAILED
+
+COMPLETION_STATUSES
+meta {
+    doc: """
+    Map of canonical TalentLMS completion statuses keyed by kebab-case symbol.
+
+    **Example**
+
+    ```hot
+    ::talentlms/COMPLETION_STATUSES.completed  // "completed"
+    ```
+    """
+}
+
+::courses/COMPLETION_STATUSES
+
+ROLE_LEARNER
+meta {
+    doc: """
+    TalentLMS learner enrollment role (`"learner"`).
+
+    **Example**
+
+    ```hot
+    ::talentlms/ROLE_LEARNER  // "learner"
+    ```
+    """
+}
+
+::courses/ROLE_LEARNER
+
+ROLE_INSTRUCTOR
+meta {
+    doc: """
+    TalentLMS instructor enrollment role (`"instructor"`).
+
+    **Example**
+
+    ```hot
+    ::talentlms/ROLE_INSTRUCTOR  // "instructor"
+    ```
+    """
+}
+
+::courses/ROLE_INSTRUCTOR
+
+// ---------------------------------------------------------------------------
+// Top-level re-exports
+// ---------------------------------------------------------------------------
+
+HttpError ::api/HttpError
+RequestOptions ::api/RequestOptions
+
+call
+meta {
+    doc: """
+    Escape hatch for any TalentLMS REST API v1 endpoint (alias of `::talentlms::api/call`).
+
+    **Example**
+
+    ```hot
+    ::talentlms/call("GET", "/ratelimit")
+    ```
+    """
+}
+
+::api/call
+
+is-retryable
+meta {
+    doc: """
+    True when a failed TalentLMS call is retryable: HTTP 408, 429, 500, 502,
+    503, or 504 (alias of `::talentlms::api/is-retryable`).
+
+    **Example**
+
+    ```hot
+    ::talentlms/is-retryable(err({status: 429}))  // true
+    ```
+    """
+}
+
+::api/is-retryable
+
+retry-after
+meta {
+    doc: """
+    Extract `Retry-After` seconds from a failed TalentLMS call or headers Map
+    (alias of `::talentlms::api/retry-after`).
+
+    **Example**
+
+    ```hot
+    ::talentlms/retry-after(err({status: 429, retry-after: 15}))  // 15
+    ```
+    """
+}
+
+::api/retry-after
+
+site-info
+meta {
+    doc: """
+    Retrieve TalentLMS portal metadata (`GET /siteinfo`, alias of `::talentlms::users/site-info`).
+
+    **Example**
+
+    ```hot
+    ::talentlms/site-info()
+    ```
+    """
+}
+
+::users/site-info
+
+rate-limit
+meta {
+    doc: """
+    Check current hourly TalentLMS API rate limit without consuming quota
+    (`GET /ratelimit`, alias of `::talentlms::users/rate-limit`).
+
+    **Example**
+
+    ```hot
+    ::talentlms/rate-limit()
+    ```
+    """
+}
+
+::users/rate-limit
+
+list-users
+meta {
+    doc: """
+    List all users in the portal (`GET /users`, alias of `::talentlms::users/list-users`).
+
+    **Example**
+
+    ```hot
+    ::talentlms/list-users()
+    ```
+    """
+}
+
+::users/list-users
+
+get-user
+meta {
+    doc: """
+    Fetch a user by ID (`GET /users/id:{id}`, alias of `::talentlms::users/get-user`).
+
+    **Example**
+
+    ```hot
+    ::talentlms/get-user(43)
+    ```
+    """
+}
+
+::users/get-user
+
+get-user-by-email
+meta {
+    doc: """
+    Look up a user by email (`GET /users/email:{email}`, alias of `::talentlms::users/get-user-by-email`).
+
+    **Example**
+
+    ```hot
+    ::talentlms/get-user-by-email("ada@example.com")
+    ```
+    """
+}
+
+::users/get-user-by-email
+
+get-user-by-username
+meta {
+    doc: """
+    Look up a user by login username (`GET /users/username:{username}`, alias of `::talentlms::users/get-user-by-username`).
+
+    **Example**
+
+    ```hot
+    ::talentlms/get-user-by-username("adalovelace")
+    ```
+    """
+}
+
+::users/get-user-by-username
+
+create-user
+meta {
+    doc: """
+    Register a new TalentLMS user (`POST /usersignup`, alias of `::talentlms::users/create-user`).
+
+    **Example**
+
+    ```hot
+    ::talentlms/create-user({first_name: "Ada", last_name: "Lovelace", email: "ada@example.com", login: "adalovelace"})
+    ```
+    """
+}
+
+::users/create-user
+
+update-user
+meta {
+    doc: """
+    Update an existing TalentLMS user (`POST /edituser`, alias of `::talentlms::users/update-user`).
+
+    **Example**
+
+    ```hot
+    ::talentlms/update-user(43, {first_name: "Augusta"})
+    ```
+    """
+}
+
+::users/update-user
+
+list-courses
+meta {
+    doc: """
+    List all courses in the portal (`GET /courses`, alias of `::talentlms::courses/list-courses`).
+
+    **Example**
+
+    ```hot
+    ::talentlms/list-courses()
+    ```
+    """
+}
+
+::courses/list-courses
+
+get-course
+meta {
+    doc: """
+    Fetch a course by ID (`GET /courses/id:{id}`, alias of `::talentlms::courses/get-course`).
+
+    **Example**
+
+    ```hot
+    ::talentlms/get-course(7)
+    ```
+    """
+}
+
+::courses/get-course
+
+get-user-course-status
+meta {
+    doc: """
+    Fetch a user's completion status in a course
+    (`GET /getuserstatusincourse/course_id:{cid},user_id:{uid}`, alias of
+    `::talentlms::courses/get-user-course-status`).
+
+    **Example**
+
+    ```hot
+    ::talentlms/get-user-course-status(43, 7)
+    ```
+    """
+}
+
+::courses/get-user-course-status
+
+enroll-user
+meta {
+    doc: """
+    Enroll a user into a course (`POST /addusertocourse`, alias of `::talentlms::courses/enroll-user`).
+
+    **Example**
+
+    ```hot
+    ::talentlms/enroll-user(43, 7)
+    ```
+    """
+}
+
+::courses/enroll-user
+
+unenroll-user
+meta {
+    doc: """
+    Unenroll a user from a course (`POST /removeuserfromcourse`, alias of `::talentlms::courses/unenroll-user`).
+
+    **Example**
+
+    ```hot
+    ::talentlms/unenroll-user(43, 7)
+    ```
+    """
+}
+
+::courses/unenroll-user
+
+list-groups
+meta {
+    doc: """
+    List all user groups (`GET /groups`, alias of `::talentlms::courses/list-groups`).
+
+    **Example**
+
+    ```hot
+    ::talentlms/list-groups()
+    ```
+    """
+}
+
+::courses/list-groups
+
+get-group
+meta {
+    doc: """
+    Fetch a group by ID (`GET /groups/id:{id}`, alias of `::talentlms::courses/get-group`).
+
+    **Example**
+
+    ```hot
+    ::talentlms/get-group(12)
+    ```
+    """
+}
+
+::courses/get-group
+
+add-user-to-group
+meta {
+    doc: """
+    Add a user to a group by `group_key` (`POST /addusertogroup`, alias of `::talentlms::courses/add-user-to-group`).
+
+    **Example**
+
+    ```hot
+    ::talentlms/add-user-to-group(43, "onboarding-2026")
+    ```
+    """
+}
+
+::courses/add-user-to-group
+
+list-branches
+meta {
+    doc: """
+    List all branches (`GET /branches`, alias of `::talentlms::courses/list-branches`).
+
+    **Example**
+
+    ```hot
+    ::talentlms/list-branches()
+    ```
+    """
+}
+
+::courses/list-branches
+
+get-branch
+meta {
+    doc: """
+    Fetch a branch by ID (`GET /branches/id:{id}`, alias of `::talentlms::courses/get-branch`).
+
+    **Example**
+
+    ```hot
+    ::talentlms/get-branch(3)
+    ```
+    """
+}
+
+::courses/get-branch
+
+list-categories
+meta {
+    doc: """
+    List all course categories (`GET /categories`, alias of `::talentlms::courses/list-categories`).
+
+    **Example**
+
+    ```hot
+    ::talentlms/list-categories()
+    ```
+    """
+}
+
+::courses/list-categories
+
+get-category
+meta {
+    doc: """
+    Fetch a course category by ID (`GET /categories/id:{id}`, alias of `::talentlms::courses/get-category`).
+
+    **Example**
+
+    ```hot
+    ::talentlms/get-category(5)
+    ```
+    """
+}
+
+::courses/get-category
+
+get-timeline
+meta {
+    doc: """
+    Retrieve chronological portal timeline events (`GET /gettimeline`, alias of `::talentlms::courses/get-timeline`).
+
+    **Example**
+
+    ```hot
+    ::talentlms/get-timeline({event_type: "course_completion"})
+    ```
+    """
+}
+
+::courses/get-timeline
+
+get-test-answers
+meta {
+    doc: """
+    Fetch a user's answers for a test unit (`GET /gettestanswers/test_id:{tid},user_id:{uid}`, alias of `::talentlms::courses/get-test-answers`).
+
+    **Example**
+
+    ```hot
+    ::talentlms/get-test-answers(9, 43)
+    ```
+    """
+}
+
+::courses/get-test-answers
+
+get-survey-answers
+meta {
+    doc: """
+    Fetch a user's responses for a survey unit (`GET /getsurveyanswers/survey_id:{sid},user_id:{uid}`, alias of `::talentlms::courses/get-survey-answers`).
+
+    **Example**
+
+    ```hot
+    ::talentlms/get-survey-answers(14, 43)
+    ```
+    """
+}
+
+::courses/get-survey-answers
+
+parse-completion
+meta {
+    doc: """
+    Normalize a raw TalentLMS course completion payload (alias of `::talentlms::courses/parse-completion`).
+
+    **Example**
+
+    ```hot
+    ::talentlms/parse-completion({completion_status: "Completed", completion_percentage: "100"})
+    ```
+    """
+}
+
+::courses/parse-completion

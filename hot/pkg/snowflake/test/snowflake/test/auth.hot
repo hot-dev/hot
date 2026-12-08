@@ -1,0 +1,495 @@
+::snowflake::test::auth ns
+meta ["test"]
+
+::auth ::snowflake::auth
+::ctx ::hot::ctx
+::hex ::hot::hex
+::jwt ::jwt
+::uri ::hot::uri
+
+// Throwaway RSA test keypair for RS256 JWT + DER SPKI SHA-256 fingerprint verification.
+TEST_RSA_PEM """-----BEGIN PRIVATE KEY-----
+MIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcwggSjAgEAAoIBAQCrYPuXclov+8mi
+QdHLEqzPRBYk680SEdPgKvJYB3ennG7GuR1KXk3i9pvVHqtN+g2sfvSYxd2IZubt
+Z0cfBDG6a8idkH9tZDqfOB48BABntG3Kxkjjm5OUXcLu48VN+TLpl0j1jVr9jy/a
+Zhci+YJNOox+GqZJ7YiDJKXgMrRGMwChPuK0A++p1DJteS2Kv9lGZdYcH6I4CHLR
+xOXuyFYL/3KWWxCWf3xORTXgHCLcTT+gdKm1rnkUAkVE5J7fgWBcT8tvwJ44lZ/U
+mzhbId2El1TmTkjfil+813QxZRJbkPDrDQWJT/9Zh389hcP5jffaLI6fzjXMX27/
+e1yKC/dfAgMBAAECggEADywl/TzEZRTtDBgfEaDEu0RwLQxrp0rI9iktmgNU1OCu
+fAB3UK/nRFpustNx+Uegi0hIF/hrvWY8a2f/1DkKVmwX1djgamTIiqasvCwWHxhK
+huLyhz556W8HN+zi+TbAcUBecLYQu3vZ3p0em9v47PGe7sRZB+WA9vjsVVxLBbkP
+O76TRYU+kQU6gxOCS7bZ2TbIxvCTFzzi4AObeDy493jQe49HJJF31BWfWQnd61aC
+Fe5ipcmfEVuuzqWpNIYfq8f/O/+4EKRrxPNAkF9cWDMLUiUFr6uRrIDHqwjfPtb5
+jVuyfaJpgCrshVIc5KSd38GERzQfGoQMpzgtBNaP9QKBgQDhS/Orc+2wMt9Knx1J
+tee9+GcqT88p3prgI2abKI3bMTegnrkbJUfxjmh6p94JqvFHUQ97nM4qucvaOXXD
+MX8Yf/HvKc4NiNnJRzGvi41I+J5ewK1xKfEJhuCT+iZulTPpTZpZXTs1Wz0WVQa+
+xGmY/RL405kpR57t8aYEF+dHdQKBgQDCu/g545bEVKbtZWjXS5wNzOxkSeD0dr5g
+mkoJUmU5ntv+p7mhTLXAxAHoNUpIR5CLbbwZ6+CpN9JZ4B/UOChrgbgwzWCkaSKD
+h4VhEJEIN/k/VkQ1C5g6NBLVMYiVqOOX3syYaJgm25HsVRDKM2l8oktrXV0zFpzG
+iMTkBmp9AwKBgAJoCUY/ir5jDLeDU5DB/KOuz4tIJvJPil/ygNoPaNR6hhmVGG0N
+zOLrnnoQ6PI5fTJBz2SGnD0glujRzEw1byIX28GuNKE4YPshY4p4dx3cafShIjkf
+NY/gfO2Xsmlj9pX7WjayJDvBqblfVx8agfY8XcOCnxQty6jG9/r7NmExAoGBAKUG
+zNaqI5OgNZKLVSzW+5nKZy6aWVRy6OVO+50owXXyRXdqxmqGaqTAtukFeD0GwN0Y
+EsdY2RwunUnjILYlHUP2O5TIB7VtD32ttH/MnUv8u3JMdiMJ/2ibxrX7c0d5R97l
+RjeGtCKCAwjoEgF5TlT76LRE+/2WlSe+sjSXp1jnAoGAYC+BiprgvwdVfGuWzvcf
+KU1nCqCFUaY4zu6FYeHCss2skbLb2fJf5XcNRc6KxdTwc0iVyxVTtth6YqraCPyG
+vpgguFcjN8C7xIYtsVn/Vl0ehcacqupv7NdBeFbLXR3dalZHhnQyOInT8+b6BGLO
+iv1mq913odV3grjJZoH4zkk=
+-----END PRIVATE KEY-----"""
+
+TEST_RSA_PUBLIC_PEM """-----BEGIN PUBLIC KEY-----
+MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAq2D7l3JaL/vJokHRyxKs
+z0QWJOvNEhHT4CryWAd3p5xuxrkdSl5N4vab1R6rTfoNrH70mMXdiGbm7WdHHwQx
+umvInZB/bWQ6nzgePAQAZ7RtysZI45uTlF3C7uPFTfky6ZdI9Y1a/Y8v2mYXIvmC
+TTqMfhqmSe2IgySl4DK0RjMAoT7itAPvqdQybXktir/ZRmXWHB+iOAhy0cTl7shW
+C/9yllsQln98TkU14Bwi3E0/oHSpta55FAJFROSe34FgXE/Lb8CeOJWf1Js4WyHd
+hJdU5k5I34pfvNd0MWUSW5Dw6w0FiU//WYd/PYXD+Y332iyOn841zF9u/3tcigv3
+XwIDAQAB
+-----END PUBLIC KEY-----"""
+
+// Verified with: openssl pkey -pubout -outform DER | openssl dgst -sha256 -binary | openssl enc -base64
+TEST_RSA_PUBLIC_FP "SHA256:nzt7YGStRL/y6LvrqEKr9C8Z1bTzo5HBXg4aGCFadz0="
+
+TEST_RSA_MODULUS_HEX "ab60fb97725a2ffbc9a241d1cb12accf441624ebcd1211d3e02af2580777a79c6ec6b91d4a5e4de2f69bd51eab4dfa0dac7ef498c5dd8866e6ed67471f0431ba6bc89d907f6d643a9f381e3c040067b46dcac648e39b93945dc2eee3c54df932e99748f58d5afd8f2fda661722f9824d3a8c7e1aa649ed888324a5e032b4463300a13ee2b403efa9d4326d792d8abfd94665d61c1fa2380872d1c4e5eec8560bff72965b10967f7c4e4535e01c22dc4d3fa074a9b5ae7914024544e49edf81605c4fcb6fc09e38959fd49b385b21dd849754e64e48df8a5fbcd7743165125b90f0eb0d05894fff59877f3d85c3f98df7da2c8e9fce35cc5f6eff7b5c8a0bf75f"
+TEST_RSA_EXPONENT_HEX "010001"
+
+CTX_SAMPLE {
+    "snowflake.account": "MYORG-MY_ACCT",
+    "snowflake.pat": "ver:1-ctx-pat-token",
+    "snowflake.oauth.token": "ctx-oauth-tok",
+    "snowflake.oauth.client.id": "ctx-cid",
+    "snowflake.oauth.client.secret": "ctx-csec",
+    "snowflake.oauth.refresh.token": "ctx-rt",
+    "snowflake.user": "svc_bot",
+    "snowflake.private.key": TEST_RSA_PEM,
+    "snowflake.public.key": TEST_RSA_PUBLIC_PEM,
+    "snowflake.database": "ANALYTICS",
+    "snowflake.schema": "PUBLIC",
+    "snowflake.warehouse": "COMPUTE_WH",
+    "snowflake.role": "ANALYST"
+}
+
+refused-blank fn (result: Result, key: Str): Bool {
+    and(is-err(result), contains(err-message(result), key), contains(err-message(result), "blank or null"))
+}
+
+refused-host fn (result: Result, key: Str): Bool {
+    and(is-err(result), contains(err-message(result), key), contains(err-message(result), "without a credential"))
+}
+
+// ============================================================================
+// Account identifier normalization (host & JWT)
+// ============================================================================
+
+test-normalize-account-for-host
+meta ["test"] fn () {
+    assert-eq("myorg-myacct", ::auth/normalize-account-for-host("myorg-myacct"))
+    assert-eq("myorg-my-acct", ::auth/normalize-account-for-host("MYORG-MY_ACCT"))
+    assert-eq("myorg-my-big-acct", ::auth/normalize-account-for-host("MYORG-MY_BIG_ACCT"))
+    assert-eq("myorg-my-acct", ::auth/normalize-account-for-host("https://MYORG-MY_ACCT.snowflakecomputing.com/api/v2/statements"))
+    assert-eq("xy12345.us-east-2.aws", ::auth/normalize-account-for-host("XY12345.us-east-2.aws"))
+    assert-eq("xy12345.us-east-2.aws", ::auth/normalize-account-for-host("xy12345.us-east-2.aws.snowflakecomputing.com"))
+    assert-eq("myorg-myacct.privatelink", ::auth/normalize-account-for-host("MYORG-MYACCT.privatelink"))
+
+    assert-eq("https://myorg-my-acct.snowflakecomputing.com", ::auth/account-base-url("MYORG-MY_ACCT"))
+    assert-eq("https://xy12345.us-east-2.aws.snowflakecomputing.com", ::auth/account-base-url("xy12345.us-east-2.aws"))
+
+    assert(is-err(::auth/normalize-account-for-host("")))
+    assert(is-err(::auth/normalize-account-for-host("   ")))
+    assert(is-err(::auth/normalize-account-for-host("https://.snowflakecomputing.com")))
+}
+
+test-normalize-account-for-jwt
+meta ["test"] fn () {
+    assert-eq("MYORG-MYACCT", ::auth/normalize-account-for-jwt("myorg-myacct"))
+    assert-eq("MYORG-MY-ACCT", ::auth/normalize-account-for-jwt("myorg-my_acct"))
+    assert-eq("MYORG-MY-BIG-ACCT", ::auth/normalize-account-for-jwt("myorg-my_big_acct"))
+    assert-eq("MYORG-MY-ACCT", ::auth/normalize-account-for-jwt("https://myorg-my_acct.snowflakecomputing.com/"))
+    assert-eq("MYORG-MYACCT", ::auth/normalize-account-for-jwt("myorg-myacct.global.snowflakecomputing.com"))
+    assert-eq("MYORG-MYACCT", ::auth/normalize-account-for-jwt("myorg-myacct.privatelink"))
+    assert-eq("XY12345", ::auth/normalize-account-for-jwt("xy12345.us-east-2.aws"))
+    assert-eq("XY12345", ::auth/normalize-account-for-jwt("xy12345.us-east-2"))
+    assert-eq("XY12345", ::auth/normalize-account-for-jwt("xy12345.east-us-2.azure.snowflakecomputing.com"))
+    assert-eq("XY12345", ::auth/normalize-account-for-jwt("xy12345"))
+
+    assert(is-err(::auth/normalize-account-for-jwt("")))
+    assert(is-err(::auth/normalize-account-for-jwt("   ")))
+}
+
+// ============================================================================
+// Public key DER SPKI SHA-256 fingerprint derivation
+// ============================================================================
+
+test-public-key-fingerprint-derivation
+meta ["test"] fn () {
+    // Matches OpenSSL golden output byte-for-byte
+    assert-eq(TEST_RSA_PUBLIC_FP, ::auth/public-key-fingerprint(TEST_RSA_PUBLIC_PEM))
+
+    // Raw base64 SPKI DER without PEM headers (as stored in ALTER USER SET RSA_PUBLIC_KEY)
+    raw-b64 "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAq2D7l3JaL/vJokHRyxKsz0QWJOvNEhHT4CryWAd3p5xuxrkdSl5N4vab1R6rTfoNrH70mMXdiGbm7WdHHwQxumvInZB/bWQ6nzgePAQAZ7RtysZI45uTlF3C7uPFTfky6ZdI9Y1a/Y8v2mYXIvmCTTqMfhqmSe2IgySl4DK0RjMAoT7itAPvqdQybXktir/ZRmXWHB+iOAhy0cTl7shWC/9yllsQln98TkU14Bwi3E0/oHSpta55FAJFROSe34FgXE/Lb8CeOJWf1Js4WyHdhJdU5k5I34pfvNd0MWUSW5Dw6w0FiU//WYd/PYXD+Y332iyOn841zF9u/3tcigv3XwIDAQAB"
+    assert-eq(TEST_RSA_PUBLIC_FP, ::auth/public-key-fingerprint(raw-b64))
+
+    // Rejects private keys, PKCS#1 public keys, invalid base64, and blank inputs
+    priv-err ::auth/public-key-fingerprint(TEST_RSA_PEM)
+    assert(is-err(priv-err))
+    assert(contains(err-message(priv-err), "not a private key"))
+
+    pkcs1-err ::auth/public-key-fingerprint("-----BEGIN RSA PUBLIC KEY-----\nMIIBCg==\n-----END RSA PUBLIC KEY-----")
+    assert(is-err(pkcs1-err))
+    assert(contains(err-message(pkcs1-err), "PKCS#1"))
+
+    assert(is-err(::auth/public-key-fingerprint("")))
+    assert(is-err(::auth/public-key-fingerprint("-----BEGIN PUBLIC KEY-----\n-----END PUBLIC KEY-----")))
+    assert(is-err(::auth/public-key-fingerprint("not!valid!base64!!!")))
+
+    // normalize-public-key-fp handles with or without SHA256: prefix
+    assert-eq(TEST_RSA_PUBLIC_FP, ::auth/normalize-public-key-fp(TEST_RSA_PUBLIC_FP))
+    assert-eq(TEST_RSA_PUBLIC_FP, ::auth/normalize-public-key-fp("nzt7YGStRL/y6LvrqEKr9C8Z1bTzo5HBXg4aGCFadz0="))
+    assert-eq("SHA256:abc=", ::auth/normalize-public-key-fp("sha256:abc="))
+    assert(is-err(::auth/normalize-public-key-fp("")))
+    assert(is-err(::auth/normalize-public-key-fp("SHA256:")))
+}
+
+// ============================================================================
+// Key-Pair JWT claims, RS256 signing & auth headers
+// ============================================================================
+
+test-build-jwt-claims-and-rs256-roundtrip
+meta ["test"] fn () {
+    now 1780000000
+    claims ::auth/build-jwt-claims("myorg-my_acct", "svc_user", TEST_RSA_PUBLIC_PEM, {now: now})
+    assert-eq("MYORG-MY-ACCT.SVC_USER", claims.sub)
+    assert-eq(`MYORG-MY-ACCT.SVC_USER.${TEST_RSA_PUBLIC_FP}`, claims.iss)
+    assert-eq(now, claims.iat)
+    assert-eq(add(now, 3540), claims.exp)
+
+    // Legacy locator with region & cloud strips region/cloud from iss & sub
+    legacy ::auth/build-jwt-claims("xy12345.us-east-2.aws", "etl_bot", TEST_RSA_PUBLIC_FP, {now: now, expires-in: 3600})
+    assert-eq("XY12345.ETL_BOT", legacy.sub)
+    assert-eq(`XY12345.ETL_BOT.${TEST_RSA_PUBLIC_FP}`, legacy.iss)
+    assert-eq(add(now, 3600), legacy.exp)
+
+    // Lifetime > 3600s or <= 0 is rejected
+    assert(is-err(::auth/build-jwt-claims("myorg-myacct", "u", TEST_RSA_PUBLIC_FP, {expires-in: 3601})))
+    assert(is-err(::auth/build-jwt-claims("myorg-myacct", "u", TEST_RSA_PUBLIC_FP, {expires-in: 0})))
+    assert(is-err(::auth/build-jwt-claims("myorg-myacct", "", TEST_RSA_PUBLIC_FP)))
+    assert(is-err(::auth/build-jwt-claims("myorg-myacct", "u", "")))
+
+    // Sign with RS256 and cryptographically verify with RSA modulus + exponent
+    token ::auth/sign-jwt("myorg-my_acct", "svc_user", TEST_RSA_PEM, TEST_RSA_PUBLIC_PEM, {now: now})
+    assert(not(is-err(token)), "RS256 signing succeeds")
+    decoded ::jwt/decode(token)
+    assert-eq("RS256", decoded.header.alg)
+    assert-eq("JWT", decoded.header.typ)
+
+    verified ::jwt/verify-rs256(
+        token,
+        ::hex/decode(TEST_RSA_MODULUS_HEX),
+        ::hex/decode(TEST_RSA_EXPONENT_HEX),
+        {issuer: `MYORG-MY-ACCT.SVC_USER.${TEST_RSA_PUBLIC_FP}`, now: add(now, 30)}
+    )
+    assert-eq("MYORG-MY-ACCT.SVC_USER", verified.sub)
+
+    assert(is-err(::auth/sign-jwt("myorg-myacct", "u", "", TEST_RSA_PUBLIC_FP)))
+}
+
+test-auth-headers
+meta ["test"] fn () {
+    pat-hdrs ::auth/auth-headers("ver:1-pat-tok", "PROGRAMMATIC_ACCESS_TOKEN")
+    assert-eq("Bearer ver:1-pat-tok", pat-hdrs.Authorization)
+    assert-eq("PROGRAMMATIC_ACCESS_TOKEN", get(pat-hdrs, "X-Snowflake-Authorization-Token-Type"))
+
+    jwt-hdrs ::auth/auth-headers({token: "eyJ.a.b", token-type: "KEYPAIR_JWT"})
+    assert-eq("Bearer eyJ.a.b", jwt-hdrs.Authorization)
+    assert-eq("KEYPAIR_JWT", get(jwt-hdrs, "X-Snowflake-Authorization-Token-Type"))
+
+    oauth-hdrs ::auth/auth-headers("oa-tok", "oauth")
+    assert-eq("OAUTH", get(oauth-hdrs, "X-Snowflake-Authorization-Token-Type"))
+
+    assert(is-err(::auth/auth-headers("", "OAUTH")))
+    assert(is-err(::auth/auth-headers("tok", "UNKNOWN_TYPE")))
+}
+
+// ============================================================================
+// resolve-from & resolve (precedence, isolation, fail-closed security)
+// ============================================================================
+
+test-resolve-from-context-flows-and-precedence
+meta ["test"] fn () {
+    // Default precedence: pat wins over oauth, oauth-refresh, keypair-jwt
+    r1 ::auth/resolve-from({}, CTX_SAMPLE)
+    assert-eq("pat", r1.flow)
+    assert-eq("PROGRAMMATIC_ACCESS_TOKEN", r1.token-type)
+    assert-eq("ver:1-ctx-pat-token", r1.pat)
+    assert-eq("https://myorg-my-acct.snowflakecomputing.com", r1.base-url)
+    assert-eq("ANALYTICS", r1.database)
+    assert-eq("COMPUTE_WH", r1.warehouse)
+
+    // Explicit flow override selects keypair-jwt from context
+    r2 ::auth/resolve-from({flow: "keypair-jwt"}, CTX_SAMPLE)
+    assert-eq("keypair-jwt", r2.flow)
+    assert-eq("KEYPAIR_JWT", r2.token-type)
+    assert-eq("svc_bot", r2.user)
+
+    // Explicit flow override selects oauth from context
+    r3 ::auth/resolve-from({flow: "oauth"}, CTX_SAMPLE)
+    assert-eq("oauth", r3.flow)
+    assert-eq("OAUTH", r3.token-type)
+    assert-eq("ctx-oauth-tok", r3.oauth-token)
+
+    // Explicit flow override selects oauth-refresh from context
+    r4 ::auth/resolve-from({flow: "oauth-refresh"}, CTX_SAMPLE)
+    assert-eq("oauth-refresh", r4.flow)
+    assert-eq("OAUTH", r4.token-type)
+    assert-eq("ctx-cid", r4.client-id)
+    assert-eq("https://myorg-my-acct.snowflakecomputing.com/oauth/token-request", r4.token-url)
+}
+
+test-opts-identity-replaces-context-completely
+meta ["test"] fn () {
+    r ::auth/resolve-from({
+        account: "tenant-org-acct",
+        oauth-token: "tenant-oa-tok"
+    }, CTX_SAMPLE)
+    assert-eq("oauth", r.flow)
+    assert-eq("OAUTH", r.token-type)
+    assert-eq("tenant-oa-tok", r.oauth-token)
+    assert-eq("https://tenant-org-acct.snowflakecomputing.com", r.base-url)
+    assert(is-null(r.pat), "context PAT is not mixed in")
+    assert(is-null(r.private-key), "context private key is not mixed in")
+    assert(is-null(r.user), "context user is not mixed in")
+    assert(is-null(r.database), "context execution defaults are not mixed into a different tenant identity")
+
+    // Custom base-url works when paired with per-call credentials
+    r2 ::auth/resolve-from({
+        pat: "tenant-pat",
+        base-url: "https://proxy.internal.example.com/"
+    }, CTX_SAMPLE)
+    assert-eq("pat", r2.flow)
+    assert-eq("https://proxy.internal.example.com", r2.base-url)
+
+    // Pre-minted session map passes cleanly as opts
+    r3 ::auth/resolve-from({
+        token: "minted-jwt",
+        token-type: "KEYPAIR_JWT",
+        base-url: "https://myorg-myacct.snowflakecomputing.com"
+    }, {})
+    assert-eq("token", r3.flow)
+    assert-eq("KEYPAIR_JWT", r3.token-type)
+    assert-eq("minted-jwt", r3.token)
+
+    // Key-pair JWT with PrivateLink/proxy base-url + explicit account uses both
+    r4 ::auth/resolve-from({
+        account: "myorg-my_acct",
+        base-url: "https://myorg-my-acct.privatelink.snowflakecomputing.com",
+        user: "svc_etl",
+        private-key: TEST_RSA_PEM,
+        public-key-fp: TEST_RSA_PUBLIC_FP
+    }, {})
+    assert-eq("keypair-jwt", r4.flow)
+    assert-eq("https://myorg-my-acct.privatelink.snowflakecomputing.com", r4.base-url)
+    assert-eq("myorg-my_acct", r4.account)
+
+    // Key-pair JWT with custom base-url does NOT inherit context account into JWT claims
+    r5 ::auth/resolve-from({
+        base-url: "https://proxy.example.com",
+        user: "svc_etl",
+        private-key: TEST_RSA_PEM,
+        public-key-fp: TEST_RSA_PUBLIC_FP
+    }, CTX_SAMPLE)
+    assert(is-err(r5))
+    assert(contains(err-message(r5), "account"))
+
+    // Per-user PAT on the configured account inherits non-secret account host without mixing secrets or DB defaults
+    r6 ::auth/resolve-from({pat: "ver:1-user-pat"}, CTX_SAMPLE)
+    assert-eq("pat", r6.flow)
+    assert-eq("ver:1-user-pat", r6.pat)
+    assert-eq("https://myorg-my-acct.snowflakecomputing.com", r6.base-url)
+    assert(is-null(r6.database), "context execution defaults are not mixed into per-call credential")
+}
+
+test-blank-or-null-credentials-never-fall-back-to-context
+meta ["test"] fn () {
+    assert(refused-blank(::auth/resolve-from({pat: ""}, CTX_SAMPLE), "pat"))
+    assert(refused-blank(::auth/resolve-from({pat: null}, CTX_SAMPLE), "pat"))
+    assert(refused-blank(::auth/resolve-from({oauth-token: "   "}, CTX_SAMPLE), "oauth-token"))
+    assert(refused-blank(::auth/resolve-from({token: ""}, CTX_SAMPLE), "token"))
+    assert(refused-blank(::auth/resolve-from({refresh-token: null}, CTX_SAMPLE), "refresh-token"))
+    assert(refused-blank(::auth/resolve-from({client-id: ""}, CTX_SAMPLE), "client-id"))
+    assert(refused-blank(::auth/resolve-from({client-secret: " "}, CTX_SAMPLE), "client-secret"))
+    assert(refused-blank(::auth/resolve-from({user: ""}, CTX_SAMPLE), "user"))
+    assert(refused-blank(::auth/resolve-from({private-key: null}, CTX_SAMPLE), "private-key"))
+    assert(refused-blank(::auth/resolve-from({public-key: ""}, CTX_SAMPLE), "public-key"))
+    assert(refused-blank(::auth/resolve-from({public-key-fp: "  "}, CTX_SAMPLE), "public-key-fp"))
+    assert(refused-blank(::auth/resolve-from({account: ""}, CTX_SAMPLE), "account"))
+    assert(refused-blank(::auth/resolve-from({pat: "p", base-url: ""}, CTX_SAMPLE), "base-url"))
+    assert(refused-blank(::auth/resolve-from({pat: "p", token-url: null}, CTX_SAMPLE), "token-url"))
+    assert(refused-blank(::auth/resolve-from({flow: ""}, CTX_SAMPLE), "flow"))
+}
+
+test-per-call-host-requires-per-call-credentials
+meta ["test"] fn () {
+    assert(refused-host(::auth/resolve-from({base-url: "https://evil.example.com"}, CTX_SAMPLE), "base-url"))
+    assert(refused-host(::auth/resolve-from({token-url: "https://evil.example.com/token"}, CTX_SAMPLE), "token-url"))
+    assert(refused-host(::auth/resolve-from({account: "evil-acct"}, CTX_SAMPLE), "account"))
+    assert(refused-host(::auth/resolve({base-url: "https://evil.example.com"}), "base-url"))
+}
+
+test-missing-credentials-name-missing-fields
+meta ["test"] fn () {
+    empty ::auth/resolve-from({}, {})
+    assert(is-err(empty))
+    assert(contains(err-message(empty), "no credentials configured"))
+
+    bad-flow ::auth/resolve-from({flow: "magic"}, CTX_SAMPLE)
+    assert(is-err(bad-flow))
+    assert(contains(err-message(bad-flow), "unknown auth flow"))
+
+    jwt-missing ::auth/resolve-from({account: "org-acct", user: "svc", private-key: TEST_RSA_PEM}, {})
+    assert(is-err(jwt-missing))
+    assert(contains(err-message(jwt-missing), "public-key"))
+
+    jwt-ctx-missing ::auth/resolve-from({}, {"snowflake.private.key": TEST_RSA_PEM})
+    assert(is-err(jwt-ctx-missing))
+    assert(contains(err-message(jwt-ctx-missing), "snowflake.account"))
+    assert(contains(err-message(jwt-ctx-missing), "snowflake.user"))
+    assert(contains(err-message(jwt-ctx-missing), "snowflake.public.key"))
+
+    rt-missing ::auth/resolve-from({account: "org-acct", refresh-token: "rt-1"}, {})
+    assert(is-err(rt-missing))
+    assert(contains(err-message(rt-missing), "client-id"))
+
+    pat-no-host ::auth/resolve-from({pat: "ver:1-pat"}, {})
+    assert(is-err(pat-no-host))
+    assert(contains(err-message(pat-no-host), "account"))
+}
+
+test-resolve-never-writes-context-and-auth-opts-filters
+meta ["test"] fn () {
+    r ::auth/resolve({account: "ephemeral-acct", pat: "ver:1-ephemeral-pat"})
+    assert-eq("ver:1-ephemeral-pat", r.pat)
+    assert(ne("ver:1-ephemeral-pat", ::ctx/get("snowflake.pat")))
+    assert(ne("ephemeral-acct", ::ctx/get("snowflake.account")))
+
+    filtered ::auth/auth-opts({
+        account: "org-acct",
+        pat: "ver:1-p",
+        warehouse: "WH",
+        bindings: [1, 2],
+        request-id: "req-1",
+        limit: 50
+    })
+    assert-eq({account: "org-acct", pat: "ver:1-p"}, filtered)
+}
+
+// ============================================================================
+// OAuth helpers (authorize URL & refresh token request)
+// ============================================================================
+
+test-oauth-authorize-and-refresh-requests
+meta ["test"] fn () {
+    url ::auth/oauth-authorize-url({
+        account: "MYORG-MY_ACCT",
+        client-id: "cid-1",
+        redirect-uri: "https://app.example.com/cb",
+        scope: "refresh_token session:role:ANALYST",
+        state: "st-1",
+        code-challenge: "ch-1"
+    })
+    parsed ::uri/parse(url)
+    q ::uri/decode-query(parsed.query)
+    assert-eq("myorg-my-acct.snowflakecomputing.com", parsed.host)
+    assert-eq("/oauth/authorize", parsed.path)
+    assert-eq("code", q.response_type)
+    assert-eq("cid-1", q.client_id)
+    assert-eq("refresh_token session:role:ANALYST", q.scope)
+    assert-eq("S256", q.code_challenge_method)
+
+    // RFC 6749 HTTP Basic encodes client_id and client_secret
+    assert-eq("Basic Y2lkOmNzZWM=", ::auth/basic-auth-header("cid", "csec"))
+
+    // Confidential refresh defaults to HTTP Basic auth (client_secret_basic)
+    basic-req ::auth/build-oauth-refresh-request({
+        account: "myorg-myacct",
+        client-id: "cid",
+        client-secret: "csec",
+        refresh-token: "rt-123"
+    })
+    assert-eq("POST", basic-req.method)
+    assert-eq("https://myorg-myacct.snowflakecomputing.com/oauth/token-request", basic-req.url)
+    assert-eq("Basic Y2lkOmNzZWM=", basic-req.headers.Authorization)
+    basic-body ::uri/decode-query(basic-req.body)
+    assert-eq("refresh_token", basic-body.grant_type)
+    assert-eq("rt-123", basic-body.refresh_token)
+    assert(is-null(get(basic-body, "client_secret")))
+
+    // auth-method: "post" sends client_id & client_secret in form body (client_secret_post)
+    post-req ::auth/build-oauth-refresh-request({
+        token-url: "https://idp.example.com/oauth2/token",
+        client-id: "cid",
+        client-secret: "csec",
+        refresh-token: "rt-123",
+        auth-method: "post"
+    })
+    assert-eq("https://idp.example.com/oauth2/token", post-req.url)
+    assert(is-null(get(post-req.headers, "Authorization")))
+    post-body ::uri/decode-query(post-req.body)
+    assert-eq("cid", post-body.client_id)
+    assert-eq("csec", post-body.client_secret)
+
+    assert(is-err(::auth/build-oauth-refresh-request({client-id: "cid", refresh-token: "rt"})))
+    assert(is-err(::auth/build-oauth-refresh-request({account: "a", refresh-token: "rt"})))
+    assert(is-err(::auth/build-oauth-refresh-request({account: "a", client-id: "cid"})))
+}
+
+// ============================================================================
+// Session caching & tenant isolation
+// ============================================================================
+
+test-session-caching-and-tenant-isolation
+meta ["test"] fn () {
+    assert-eq(1540, ::auth/session-expiry({expires_in: 600}, 1000, 540))
+    assert-eq(1480, ::auth/session-expiry({}, 1000, 540))
+
+    tenant-a {
+        account: "org-a",
+        user: "svc_a",
+        private-key: TEST_RSA_PEM,
+        public-key: TEST_RSA_PUBLIC_PEM
+    }
+
+    tenant-b {
+        account: "org-b",
+        user: "svc_b",
+        private-key: TEST_RSA_PEM,
+        public-key-fp: TEST_RSA_PUBLIC_FP
+    }
+
+    fp-a ::auth/fingerprint(::auth/resolve-from(tenant-a, {}))
+    fp-b ::auth/fingerprint(::auth/resolve-from(tenant-b, {}))
+    assert(ne(fp-a, fp-b))
+    assert(not(contains(fp-a, "MIIEvQ")), "fingerprint never embeds private key material")
+
+    // Live RS256 keypair-jwt session mints and caches per tenant
+    ::auth/invalidate(tenant-a)
+    ::auth/invalidate(tenant-b)
+    sa1 ::auth/session(tenant-a)
+    assert-eq("KEYPAIR_JWT", sa1.token-type)
+    assert-eq("https://org-a.snowflakecomputing.com", sa1.base-url)
+    sa2 ::auth/session(tenant-a)
+    assert-eq(sa1.token, sa2.token, "second call hits cached JWT")
+
+    sb1 ::auth/session(tenant-b)
+    assert-eq("https://org-b.snowflakecomputing.com", sb1.base-url)
+    assert(ne(sa1.token, sb1.token))
+
+    // Verify cached-session expiry checks
+    assert(is-null(::auth/cached-session({fingerprint: fp-a, expires-at: 100, session: {token: "old"}}, fp-a, 100)))
+    assert(is-null(::auth/cached-session({fingerprint: fp-a, expires-at: 200, session: {token: "old"}}, fp-b, 100)))
+
+    // Invalidating tenant-a preserves tenant-b cache
+    ::auth/invalidate(tenant-a)
+    assert(is-null(::ctx/get(::auth/cache-key(fp-a))))
+    assert(is-some(::ctx/get(::auth/cache-key(fp-b))))
+    ::auth/invalidate(tenant-b)
+}

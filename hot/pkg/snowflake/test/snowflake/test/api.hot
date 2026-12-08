@@ -1,0 +1,261 @@
+::snowflake::test::api ns
+meta ["test"]
+
+::api ::snowflake::api
+::auth ::snowflake::auth
+::gzip ::hot::gzip
+
+HttpResponse ::hot::http/HttpResponse
+
+// ============================================================================
+// Body compacting, query strings, URLs & requests
+// ============================================================================
+
+test-compact-drops-nulls-recursively
+meta ["test"] fn () {
+    raw {
+        statement: "SELECT 1",
+        database: "ANALYTICS",
+        schema: null,
+        warehouse: null,
+        timeout: 0,
+        nullable: false,
+        note: "",
+        parameters: {
+            QUERY_TAG: "hot",
+            TIMEZONE: null,
+            STRICT: false
+        },
+        nested: [
+            {a: 1, b: null},
+            null
+        ]
+    }
+
+    assert-eq({
+        statement: "SELECT 1",
+        database: "ANALYTICS",
+        timeout: 0,
+        nullable: false,
+        note: "",
+        parameters: {QUERY_TAG: "hot", STRICT: false},
+        nested: [{a: 1}]
+    }, ::api/compact(raw))
+}
+
+test-query-string-seg-and-build-url
+meta ["test"] fn () {
+    assert-eq("", ::api/query-string({}))
+    assert-eq("", ::api/query-string({async: null, partition: null}))
+    assert-eq("?async=true&nullable=false&partition=2", ::api/query-string({async: true, nullable: false, partition: 2, requestId: null}))
+    assert-eq("handle%2F1%202", ::api/seg("handle/1 2"))
+
+    base "https://myorg-myacct.snowflakecomputing.com/"
+    assert-eq(
+        "https://myorg-myacct.snowflakecomputing.com/api/v2/statements?async=true",
+        ::api/build-url(base, "/api/v2/statements", {async: true})
+    )
+    assert-eq(
+        "https://myorg-myacct.snowflakecomputing.com/api/v2/statements/h-1?partition=3",
+        ::api/build-url(base, "/statements/h-1", {partition: 3})
+    )
+    assert-eq(
+        "https://myorg-myacct.snowflakecomputing.com/api/v2/statements/h-1?partition=1&requestId=r1",
+        ::api/build-url(base, "/api/v2/statements/h-1?partition=1", {requestId: "r1"})
+    )
+    assert-eq(
+        "https://myorg-myacct.snowflakecomputing.com/oauth/token-request",
+        ::api/build-url(base, "/oauth/token-request")
+    )
+}
+
+test-build-request-headers-and-body-compacting
+meta ["test"] fn () {
+    hdrs ::auth/auth-headers("ver:1-pat", "PROGRAMMATIC_ACCESS_TOKEN")
+
+    get-req ::api/build-request("get", "https://myorg-myacct.snowflakecomputing.com/api/v2/databases", null, hdrs)
+    assert-eq("GET", get-req.method)
+    assert-eq("Bearer ver:1-pat", get-req.headers.Authorization)
+    assert-eq("PROGRAMMATIC_ACCESS_TOKEN", get(get-req.headers, "X-Snowflake-Authorization-Token-Type"))
+    assert-eq("application/json", get-req.headers.Accept)
+    assert(is-null(get(get-req.headers, "Content-Type")), "GET without body omits Content-Type")
+    assert-eq("", get-req.body)
+
+    // Default compact: true strips null fields
+    post-req ::api/build-request(
+        "post",
+        "https://myorg-myacct.snowflakecomputing.com/api/v2/statements",
+        {statement: "SELECT 1", warehouse: "WH", database: null},
+        hdrs
+    )
+    assert-eq("POST", post-req.method)
+    assert-eq("application/json", post-req.headers.Content-Type)
+    assert-eq({statement: "SELECT 1", warehouse: "WH"}, from-json(post-req.body))
+
+    // compact: false preserves explicit SQL NULL binding values
+    null-bind-req ::api/build-request(
+        "POST",
+        "https://myorg-myacct.snowflakecomputing.com/api/v2/statements",
+        {statement: "SELECT ?", bindings: {"1": {type: "TEXT", value: null}}},
+        hdrs,
+        {compact: false}
+    )
+    parsed from-json(null-bind-req.body)
+    assert-eq("TEXT", get(get(parsed.bindings, "1"), "type"))
+    assert(is-null(get(get(parsed.bindings, "1"), "value")), "explicit SQL NULL binding survives JSON encoding")
+
+    // All-null body omits Content-Type
+    empty-req ::api/build-request(
+        "POST",
+        "https://myorg-myacct.snowflakecomputing.com/api/v2/statements",
+        {database: null},
+        hdrs
+    )
+    assert-eq("", empty-req.body)
+    assert(is-null(get(empty-req.headers, "Content-Type")))
+}
+
+// ============================================================================
+// Response decoding (plain JSON, Bytes, 204, gzip-compressed partitions)
+// ============================================================================
+
+test-decode-response-body-handles-gzip-partitions
+meta ["test"] fn () {
+    // Plain Map body
+    r1 HttpResponse({status: 200, headers: {}, body: {code: "090001", data: [["1"]]}})
+    assert-eq("090001", ::api/decode-response-body(r1).code)
+
+    // 204 returns null
+    r2 HttpResponse({status: 204, headers: {}, body: ""})
+    assert(is-null(::api/decode-response-body(r2)))
+
+    // Gzip-compressed partition response (Content-Encoding: gzip)
+    gz-bytes ::gzip/encode("""{"data":[["10","alice"],["11","bob"]]}""")
+    r3 HttpResponse({
+        status: 200,
+        headers: {"Content-Encoding": "gzip", "Content-Type": "application/json"},
+        body: null,
+        body-bytes: gz-bytes
+    })
+    decoded ::api/decode-response-body(r3)
+    assert-eq([["10", "alice"], ["11", "bob"]], decoded.data)
+
+    // Bare gzipped 2D array partition
+    gz-arr ::gzip/encode("""[["20","carol"]]""")
+    r4 HttpResponse({
+        status: 200,
+        headers: {"content-encoding": "gzip"},
+        body: gz-arr
+    })
+    assert-eq([["20", "carol"]], ::api/decode-response-body(r4))
+}
+
+// ============================================================================
+// HttpError coercion, retryability & secret/PII redaction
+// ============================================================================
+
+test-http-error-coercion-snowflake-and-oauth-shapes
+meta ["test"] fn () {
+    resp HttpResponse({
+        status: 422,
+        headers: {"Retry-After": "12"},
+        body: {
+            code: "001003",
+            message: "SQL compilation error:\nsyntax error line 1 at position 7 unexpected 'FROM'.",
+            sqlState: "42000",
+            statementHandle: "019c06a4-0000-df4f-0000-00100006589e"
+        }
+    })
+    e ::api/HttpError(resp)
+    assert-eq(422, e.status)
+    assert-eq("001003", e.code)
+    assert-eq("42000", e.sql-state)
+    assert-eq("019c06a4-0000-df4f-0000-00100006589e", e.statement-handle)
+    assert-eq(12, e.retry-after)
+    assert-eq("snowflake: HTTP 422 [001003/42000]: SQL compilation error: syntax error line 1 at position 7 unexpected 'FROM'.", e.message)
+    assert(not(contains(e.message, "\n")), "multiline Snowflake error message collapsed to single line")
+
+    assert-eq(12, ::api/retry-after(err(e)))
+    assert-eq(12, ::api/retry-after(resp))
+    assert-eq(12, ::api/retry-after({"retry-after": "12"}))
+    assert(is-null(::api/retry-after({"retry-after": "Wed, 21 Oct 2026 07:28:00 GMT"})))
+
+    // OAuth error shape
+    oa HttpResponse({
+        status: 400,
+        headers: {},
+        body: {error: "invalid_grant", error_description: "Refresh token expired"}
+    })
+    oe ::api/HttpError(oa)
+    assert-eq("invalid_grant", oe.code)
+    assert(is-null(oe.sql-state))
+    assert-eq("snowflake: HTTP 400 [invalid_grant]: Refresh token expired", oe.message)
+
+    // Gzip-compressed error payload decodes cleanly inside HttpError
+    gz-err ::gzip/encode("""{"code":"002003","sqlState":"02000","message":"Object does not exist"}""")
+    gz-resp HttpResponse({
+        status: 422,
+        headers: {"Content-Encoding": "gzip"},
+        body: null,
+        body-bytes: gz-err
+    })
+    ge ::api/HttpError(gz-resp)
+    assert-eq("002003", ge.code)
+    assert-eq("02000", ge.sql-state)
+    assert-eq("snowflake: HTTP 422 [002003/02000]: Object does not exist", ge.message)
+}
+
+test-is-retryable
+meta ["test"] fn () {
+    assert(::api/is-retryable(err({status: 408})))
+    assert(::api/is-retryable(err({status: 429})))
+    assert(::api/is-retryable(err({status: 500})))
+    assert(::api/is-retryable(err({status: 502})))
+    assert(::api/is-retryable(err({status: 503})))
+    assert(::api/is-retryable(err({status: 504})))
+
+    assert(not(::api/is-retryable(err({status: 400}))))
+    assert(not(::api/is-retryable(err({status: 401}))))
+    assert(not(::api/is-retryable(err({status: 403}))))
+    assert(not(::api/is-retryable(err({status: 404}))))
+    assert(not(::api/is-retryable(err({status: 422}))))
+    assert(not(::api/is-retryable(err("connection reset"))))
+}
+
+test-error-redaction-removes-secrets-sql-creds-and-pii
+meta ["test"] fn () {
+    resp HttpResponse({
+        status: 401,
+        headers: {},
+        body: {
+            code: "390144",
+            sqlState: "08001",
+            message: "Auth failed for alice@example.com with Bearer secretTok99 JWT eyJhbGciOiJSUzI1NiJ9.eyJzdWIiOiJ4In0.sig99 PAT ver:1-abc-xyz123 SSN 123-45-6789 PASSWORD='hunter2' AWS_SECRET_KEY='wJalrXUtnFEMI'",
+            access_token: "oa-secret-token",
+            private_key: "-----BEGIN PRIVATE KEY-----\nabc\n-----END PRIVATE KEY-----",
+            password: "raw-password",
+            ssn: "123-45-6789"
+        }
+    })
+    e ::api/HttpError(resp)
+    assert-eq("[redacted]", e.body.access_token)
+    assert-eq("[redacted]", e.body.private_key)
+    assert-eq("[redacted]", e.body.password)
+    assert-eq("[redacted]", e.body.ssn)
+
+    assert(not(contains(e.message, "alice@example.com")))
+    assert(not(contains(e.message, "secretTok99")))
+    assert(not(contains(e.message, "eyJhbGciOiJSUzI1NiJ9")))
+    assert(not(contains(e.message, "ver:1-abc-xyz123")))
+    assert(not(contains(e.message, "123-45-6789")))
+    assert(not(contains(e.message, "hunter2")))
+    assert(not(contains(e.message, "wJalrXUtnFEMI")))
+
+    assert(contains(e.message, "[redacted-email]"))
+    assert(contains(e.message, "[redacted-jwt]"))
+    assert(contains(e.message, "[redacted-token]"))
+    assert(contains(e.message, "PASSWORD='[redacted]'"))
+    assert(contains(e.message, "AWS_SECRET_KEY='[redacted]'"))
+    assert-eq("390144", e.code)
+    assert-eq("08001", e.sql-state)
+}

@@ -1,0 +1,108 @@
+::merkle-science::test::alerts ns
+meta ["test"]
+
+::alerts ::merkle-science::alerts
+::ms ::merkle-science
+
+// ============================================================================
+// Request builders
+// ============================================================================
+
+test-alert-request-builders
+meta ["test"] fn () {
+    list-spec ::alerts/list-alerts-request({status: "open", limit: 25, assignee: null})
+    assert-eq("GET", list-spec.method)
+    assert-eq("/alerts/", list-spec.path)
+    assert-eq({status: "open", limit: 25}, list-spec.query)
+    assert(is-null(list-spec.body))
+
+    default-list ::alerts/list-alerts-request()
+    assert-eq({}, default-list.query)
+
+    get-spec ::alerts/get-alert-request("alt/42")
+    assert-eq("GET", get-spec.method)
+    assert-eq("/alerts/alt%2F42/", get-spec.path)
+
+    get-int ::alerts/get-alert-request(77)
+    assert-eq("/alerts/77/", get-int.path)
+
+    patch-spec ::alerts/update-alert-request("alt_42", {status: "under_review", assignee: "analyst_1", comment: null})
+    assert-eq("PATCH", patch-spec.method)
+    assert-eq("/alerts/alt_42/", patch-spec.path)
+    assert-eq({status: "under_review", assignee: "analyst_1"}, patch-spec.body)
+
+    assert(is-err(::alerts/get-alert-request("   ")))
+    assert(is-err(::alerts/get-alert-request(-5)))
+    assert(is-err(::alerts/update-alert-request("", {status: "closed"})))
+    assert(is-err(::alerts/update-alert-request("alt_42", {status: null})), "all-null patch rejected")
+    assert(is-err(::alerts/update-alert-request("alt_42", {})), "empty patch rejected")
+}
+
+// ============================================================================
+// Alert parsing and status predicates
+// ============================================================================
+
+test-parse-alert-direct-and-wrapped
+meta ["test"] fn () {
+    direct ::alerts/parse-alert({
+        id: "alt_42",
+        status: "under_review",
+        risk_level: 4,
+        risk_level_verbose: "Very High Risk",
+        entity_type: "address",
+        identifier: "0x0000000000000000000000000000000000000001",
+        currency: 1,
+        assignee: "analyst_1",
+        caller_reference: "user_9",
+        triggered_rules: [{rule_id: "r_99", rule_name: "OFAC Direct Exposure"}],
+        created_at: "2026-06-07T23:00:00Z",
+        updated_at: "2026-06-07T23:10:00Z"
+    })
+    assert-eq("alt_42", direct.id)
+    assert-eq("under_review", direct.status)
+    assert-eq(4, direct.risk-level-code)
+    assert-eq("very_high", direct.risk-level)
+    assert-eq("r_99", direct.rule-id)
+    assert-eq("OFAC Direct Exposure", direct.rule-name)
+    assert-eq("address", direct.entity-type)
+    assert-eq("analyst_1", direct.assignee)
+    assert(direct.open)
+    assert(not(direct.closed))
+    assert(direct.is-high-risk)
+    assert-eq(direct, ::ms/parse-alert(direct.raw))
+
+    // Unwraps webhook envelope with event_type + data
+    wrapped ::alerts/parse-alert({
+        event_type: "alert.updated",
+        data: {
+            alert_id: "alt_88",
+            status: "resolved",
+            alert_level: "LOW",
+            tx_hash: "0xdeadbeef",
+            currency: 1
+        }
+    })
+    assert-eq("alt_88", wrapped.id)
+    assert-eq("low", wrapped.risk-level)
+    assert-eq(1, wrapped.risk-level-code)
+    assert-eq("0xdeadbeef", wrapped.identifier)
+    assert(not(wrapped.open))
+    assert(wrapped.closed)
+    assert(not(wrapped.is-high-risk))
+}
+
+test-alert-status-predicates
+meta ["test"] fn () {
+    assert(::alerts/is-alert-open({status: "open"}))
+    assert(::alerts/is-alert-open({status: "Under Review"}))
+    assert(::alerts/is-alert-open({status: "escalated"}))
+    assert(not(::alerts/is-alert-open({status: "closed"})))
+    assert(not(::alerts/is-alert-open({status: "resolved"})))
+    assert(not(::alerts/is-alert-open({})))
+
+    assert(::alerts/is-alert-closed({status: "closed"}))
+    assert(::alerts/is-alert-closed({status: "RESOLVED"}))
+    assert(::alerts/is-alert-closed({status: "false_positive"}))
+    assert(::alerts/is-alert-closed({status: "dismissed"}))
+    assert(not(::alerts/is-alert-closed({status: "open"})))
+}

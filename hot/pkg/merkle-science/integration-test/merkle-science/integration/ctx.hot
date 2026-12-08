@@ -1,0 +1,24 @@
+::merkle-science::integration::ctx ns
+
+::env ::hot::env
+
+// Credentials for the merkle-science integration suite, from the environment.
+// Unset environment variables are skipped entirely, so absent credentials
+// behave exactly as if never configured.
+::hot::ctx/set(filter-vals({
+    "merkle-science.api.key": ::env/get("MERKLE_SCIENCE_API_KEY", ""),
+    "merkle-science.base.url": ::env/get("MERKLE_SCIENCE_BASE_URL", "")
+}, (v) { not(is-empty(v)) }))
+
+configured
+meta {doc: """True when MERKLE_SCIENCE_API_KEY is set."""}
+fn (): Bool {
+    is-some(::hot::ctx/get("merkle-science.api.key"))
+}
+
+skip
+meta {doc: """Record a skip and pass."""}
+fn (why: Str): Bool {
+    println(`merkle-science integration: ${why} - skipping`)
+    assert(true, `skipped: ${why}`)
+}

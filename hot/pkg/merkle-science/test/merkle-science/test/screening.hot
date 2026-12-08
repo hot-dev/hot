@@ -1,0 +1,182 @@
+::merkle-science::test::screening ns
+meta ["test"]
+
+::screening ::merkle-science::screening
+::ms ::merkle-science
+
+ETH_ADDR "0x0000000000000000000000000000000000000001"
+BTC_ADDR "bc1qw508d6qejxtdg4y5r3zarvary0c5xw7kv8f3t4"
+TX_HASH "0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+
+// ============================================================================
+// Constants and validators
+// ============================================================================
+
+test-constants-and-currency-validation
+meta ["test"] fn () {
+    assert-eq(0, ::ms/COMMON_CURRENCIES.BTC)
+    assert-eq(1, ::ms/COMMON_CURRENCIES.ETH)
+    assert-eq(2, ::ms/COMMON_CURRENCIES.LTC)
+    assert-eq(10, ::ms/COMMON_CURRENCIES.USDT)
+    assert-eq("high", get(::ms/RISK_LEVELS, "3"))
+    assert-eq(["no_risk", "low", "medium", "high", "very_high"], ::ms/RISK_LEVEL_NAMES)
+
+    assert-eq(0, ::screening/validate-currency(0))
+    assert-eq(10, ::screening/validate-currency(10))
+    assert-eq("ETH", ::screening/validate-currency(" ETH "))
+    assert(is-err(::screening/validate-currency(-1)))
+    assert(is-err(::screening/validate-currency("   ")))
+    assert(is-err(::screening/validate-currency(null)))
+}
+
+// ============================================================================
+// Request builders — Addresses, Bulk, Transactions, Currencies
+// ============================================================================
+
+test-address-request-builders
+meta ["test"] fn () {
+    spec ::screening/screen-address-request(`  ${ETH_ADDR}  `, 1, {caller_reference: "user_42", extra: null})
+    assert-eq("POST", spec.method)
+    assert-eq("/addresses/", spec.path)
+    assert-eq({}, spec.query)
+    assert-eq({identifier: ETH_ADDR, currency: 1, caller_reference: "user_42"}, spec.body)
+
+    list-spec ::screening/list-addresses-request({limit: 20, offset: 0, currency: null})
+    assert-eq("GET", list-spec.method)
+    assert-eq("/addresses/", list-spec.path)
+    assert-eq({limit: 20, offset: 0}, list-spec.query)
+    assert(is-null(list-spec.body))
+
+    get-spec ::screening/get-address-request("addr/42")
+    assert-eq("GET", get-spec.method)
+    assert-eq("/addresses/addr%2F42/", get-spec.path)
+
+    get-int ::screening/get-address-request(99)
+    assert-eq("/addresses/99/", get-int.path)
+
+    // Validation errors never echo submitted address
+    bad-ws ::screening/screen-address-request("0xbad address", 1)
+    assert(is-err(bad-ws))
+    assert(not(contains(Str(err-value(bad-ws)), "0xbad")), "validation err never echoes address")
+    assert(is-err(::screening/screen-address-request("   ", 1)))
+    assert(is-err(::screening/screen-address-request(ETH_ADDR, -5)))
+    assert(is-err(::screening/get-address-request("")))
+    assert(is-err(::screening/get-address-request(-1)))
+}
+
+test-bulk-address-request-builder
+meta ["test"] fn () {
+    spec ::screening/screen-addresses-bulk-request([
+        {identifier: ` ${ETH_ADDR} `, currency: 1, caller_reference: "u_1", unset: null},
+        {identifier: BTC_ADDR, currency: 0}
+    ])
+    assert-eq("POST", spec.method)
+    assert-eq("/addresses/bulk/", spec.path)
+    assert-eq([
+        {identifier: ETH_ADDR, currency: 1, caller_reference: "u_1"},
+        {identifier: BTC_ADDR, currency: 0}
+    ], spec.body)
+
+    assert(is-err(::screening/screen-addresses-bulk-request([])), "empty bulk list errs")
+    assert(is-err(::screening/screen-addresses-bulk-request([{identifier: "", currency: 1}])), "invalid entry errs")
+    assert(is-err(::screening/screen-addresses-bulk-request([{identifier: ETH_ADDR, currency: null}])), "missing currency errs")
+    assert(is-err(::screening/screen-addresses-bulk-request(["not-a-map"])), "non-map entry errs")
+}
+
+test-transaction-and-currencies-request-builders
+meta ["test"] fn () {
+    tx-spec ::screening/screen-transaction-request(TX_HASH, 1, {direction: "incoming", caller_reference: "dep_1", note: null})
+    assert-eq("POST", tx-spec.method)
+    assert-eq("/transactions/", tx-spec.path)
+    assert-eq({identifier: TX_HASH, currency: 1, direction: "incoming", caller_reference: "dep_1"}, tx-spec.body)
+
+    list-tx ::screening/list-transactions-request({limit: 10, direction: null})
+    assert-eq("GET", list-tx.method)
+    assert-eq("/transactions/", list-tx.path)
+    assert-eq({limit: 10}, list-tx.query)
+
+    get-tx ::screening/get-transaction-request("tx_789")
+    assert-eq("GET", get-tx.method)
+    assert-eq("/transactions/tx_789/", get-tx.path)
+
+    cur-spec ::screening/list-currencies-request()
+    assert-eq("GET", cur-spec.method)
+    assert-eq("/currencies/", cur-spec.path)
+    assert-eq({}, cur-spec.query)
+
+    assert(is-err(::screening/screen-transaction-request(" ", 1)))
+    assert(is-err(::screening/get-transaction-request("  ")))
+}
+
+// ============================================================================
+// Risk normalization & predicates
+// ============================================================================
+
+test-normalize-risk-level
+meta ["test"] fn () {
+    assert-eq("no_risk", ::screening/normalize-risk-level(0))
+    assert-eq("low", ::screening/normalize-risk-level(1))
+    assert-eq("medium", ::screening/normalize-risk-level(2))
+    assert-eq("high", ::screening/normalize-risk-level(3))
+    assert-eq("very_high", ::screening/normalize-risk-level(4))
+
+    assert-eq("no_risk", ::screening/normalize-risk-level(null, "No Risk"))
+    assert-eq("low", ::screening/normalize-risk-level(null, "Low Risk"))
+    assert-eq("medium", ::screening/normalize-risk-level(null, "Medium"))
+    assert-eq("high", ::screening/normalize-risk-level(null, "HIGH RISK"))
+    assert-eq("very_high", ::screening/normalize-risk-level(null, "Very High Risk"))
+    assert-eq("very_high", ::screening/normalize-risk-level("Severe"))
+    assert-eq("unknown", ::screening/normalize-risk-level(null, "unmapped"))
+    assert-eq("unknown", ::screening/normalize-risk-level(99, null))
+}
+
+test-parse-risk-and-predicates
+meta ["test"] fn () {
+    high ::screening/parse-risk({
+        id: "addr_101",
+        identifier: ETH_ADDR,
+        currency: 1,
+        currency_verbose: "Ethereum",
+        caller_reference: "user_42",
+        risk_level: 3,
+        risk_level_verbose: "High Risk",
+        risk_score: "82.5",
+        triggered_rules: [{rule_id: "r_1", rule_name: "Sanctions Exposure"}],
+        tags: {owner: "Sanctioned Entity"},
+        updated_at: "2026-06-07T23:15:56Z"
+    })
+    assert-eq("addr_101", high.id)
+    assert-eq(ETH_ADDR, high.identifier)
+    assert-eq(1, high.currency)
+    assert-eq("Ethereum", high.currency-verbose)
+    assert-eq("user_42", high.caller-reference)
+    assert-eq(3, high.risk-level-code)
+    assert-eq("high", high.risk-level)
+    assert-eq("High Risk", high.risk-level-verbose)
+    assert-eq(82.5, high.risk-score)
+    assert(high.is-high-risk)
+    assert(high.needs-review)
+    assert-eq(1, high.alerts-count)
+    assert(::screening/is-high-risk(high))
+    assert(::screening/needs-review(high))
+    assert-eq(high, ::ms/parse-risk(high.raw))
+
+    med ::screening/parse-risk({identifier: BTC_ADDR, currency: 0, risk_level: 2, risk_level_verbose: "Medium Risk"})
+    assert-eq("medium", med.risk-level)
+    assert(not(med.is-high-risk))
+    assert(med.needs-review)
+    assert(not(::screening/is-high-risk(med)))
+    assert(::screening/needs-review(med))
+
+    clean ::screening/parse-risk({identifier: BTC_ADDR, currency: 0, risk_level: 0, risk_level_verbose: "No Risk"})
+    assert-eq("no_risk", clean.risk-level)
+    assert-eq(0, clean.risk-level-code)
+    assert(not(clean.is-high-risk))
+    assert(not(clean.needs-review))
+
+    // Non-map input returns safe defaults
+    empty ::screening/parse-risk(null)
+    assert-eq("unknown", empty.risk-level)
+    assert(is-null(empty.risk-level-code))
+    assert(not(empty.is-high-risk))
+}

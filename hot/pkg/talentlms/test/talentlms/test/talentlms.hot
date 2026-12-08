@@ -1,0 +1,744 @@
+::talentlms::test ns
+meta ["test"]
+
+::tl ::talentlms
+::api ::talentlms::api
+::users ::talentlms::users
+::courses ::talentlms::courses
+
+HttpError ::talentlms::api/HttpError
+HttpResponse ::hot::http/HttpResponse
+RequestOptions ::talentlms::api/RequestOptions
+
+err-text
+meta {no-doc: true}
+fn (out: Result): Str {
+  if-err(out, (e) { Str(e) })
+}
+
+// ============================================================================
+// Top-level constants and re-exports
+// ============================================================================
+
+test-constants
+meta ["test"]
+fn () {
+  assert-eq("/api/v1", ::tl/API_PREFIX)
+  assert-eq("hot-dev-talentlms/0.1.0", ::api/USER_AGENT)
+  assert-eq(1000, ::api/MAX_PAGES)
+  assert-eq([408, 429, 500, 502, 503, 504], ::api/RETRYABLE_STATUSES)
+
+  assert-eq("completed", ::tl/STATUS_COMPLETED)
+  assert-eq("incomplete", ::tl/STATUS_INCOMPLETE)
+  assert-eq("not_attempted", ::tl/STATUS_NOT_ATTEMPTED)
+  assert-eq("passed", ::tl/STATUS_PASSED)
+  assert-eq("failed", ::tl/STATUS_FAILED)
+  assert-eq(
+    {
+      completed: "completed",
+      incomplete: "incomplete",
+      not-attempted: "not_attempted",
+      passed: "passed",
+      failed: "failed"
+    },
+    ::tl/COMPLETION_STATUSES
+  )
+
+  assert-eq("learner", ::tl/ROLE_LEARNER)
+  assert-eq("instructor", ::tl/ROLE_INSTRUCTOR)
+  assert-eq(["learner", "instructor"], ::courses/ENROLLMENT_ROLES)
+}
+
+// ============================================================================
+// Auth, domain, base-url, and credential resolution
+// ============================================================================
+
+test-auth-header-vectors
+meta ["test"]
+fn () {
+  // base64("{api-key}:") with empty password verified independently with Python
+  assert-eq("Basic dGxtc19rZXlfMTIzOg==", ::api/auth-header("tlms_key_123"))
+  assert-eq("Basic bXktYXBpLWtleTo=", ::api/auth-header("my-api-key"))
+  assert-eq("Basic YWJjMTIzWFlaOg==", ::api/auth-header("abc123XYZ"))
+}
+
+test-normalize-domain
+meta ["test"]
+fn () {
+  assert-eq("acme", ::api/normalize-domain("acme"))
+  assert-eq("acme", ::api/normalize-domain("acme.talentlms.com"))
+  assert-eq("acme", ::api/normalize-domain("https://acme.talentlms.com/"))
+  assert-eq("acme", ::api/normalize-domain("https://ACME.talentlms.com/api/v1"))
+  assert-eq("acme-learn", ::api/normalize-domain("  acme-learn  "))
+  assert-eq("https://acme.talentlms.com/api/v1", ::api/domain-base-url("acme.talentlms.com"))
+}
+
+test-normalize-domain-rejects-invalid
+meta ["test"]
+fn () {
+  assert(is-err(::api/normalize-domain("evil.com")), "non-TalentLMS host rejected")
+  assert(is-err(::api/normalize-domain("acme.talentlms.com.evil.com")), "suffix trick rejected")
+  assert(is-err(::api/normalize-domain("user@acme.talentlms.com")), "userinfo rejected")
+  assert(is-err(::api/normalize-domain("-leading-dash")), "leading dash rejected")
+  assert(is-err(::api/normalize-domain("")), "empty rejected")
+  assert(is-err(::api/domain-base-url("evil.com")), "domain-base-url propagates error")
+}
+
+test-normalize-base-url
+meta ["test"]
+fn () {
+  assert-eq("https://acme.talentlms.com/api/v1", ::api/normalize-base-url("https://acme.talentlms.com"))
+  assert-eq("https://acme.talentlms.com/api/v1", ::api/normalize-base-url("https://acme.talentlms.com/"))
+  assert-eq("https://acme.talentlms.com/api/v1", ::api/normalize-base-url("https://acme.talentlms.com/api/v1/"))
+  assert-eq("https://learn.acme.com/api/v1", ::api/normalize-base-url("HTTPS://learn.acme.com"))
+  assert-eq("http://localhost:8080/api/v1", ::api/normalize-base-url("http://localhost:8080"))
+  assert-eq("http://localhost:8080/proxy/api/v1", ::api/normalize-base-url("http://localhost:8080/proxy/api/v1"))
+
+  assert(is-err(::api/normalize-base-url("ftp://acme.talentlms.com")), "non-http scheme rejected")
+  assert(is-err(::api/normalize-base-url("https://user:pass@acme.talentlms.com")), "userinfo rejected")
+  assert(is-err(::api/normalize-base-url("https://acme.talentlms.com?a=1")), "query string rejected")
+  assert(is-err(::api/normalize-base-url("https://acme.talentlms.com#frag")), "fragment rejected")
+  assert(is-err(::api/normalize-base-url("https://")), "empty host rejected")
+  assert(is-err(::api/normalize-base-url("")), "blank url rejected")
+}
+
+test-origin-of
+meta ["test"]
+fn () {
+  assert-eq("https://acme.talentlms.com", ::api/origin-of("https://acme.talentlms.com/api/v1/users"))
+  assert-eq("http://localhost:8080", ::api/origin-of("http://localhost:8080/api/v1"))
+}
+
+CTX_VALUES {
+  "talentlms.domain": "ctx-portal",
+  "talentlms.api.key": "tlms_key_123"
+}
+
+test-resolve-from-ctx-and-overrides
+meta ["test"]
+fn () {
+  from-ctx ::api/resolve-from({}, CTX_VALUES)
+  assert-eq("https://ctx-portal.talentlms.com/api/v1", from-ctx.base-url)
+  assert-eq("https://ctx-portal.talentlms.com", from-ctx.origin)
+  assert-eq("tlms_key_123", from-ctx.api-key)
+  assert-eq("Basic dGxtc19rZXlfMTIzOg==", from-ctx.authorization)
+
+  ctx-base ::api/resolve-from({}, {
+    "talentlms.domain": "ignored",
+    "talentlms.base.url": "https://learn.acme.com",
+    "talentlms.api.key": "tlms_key_123"
+  })
+  assert-eq("https://learn.acme.com/api/v1", ctx-base.base-url, "ctx base.url wins over ctx domain")
+
+  key-only ::api/resolve-from({api-key: " my-api-key "}, CTX_VALUES)
+  assert-eq("https://ctx-portal.talentlms.com/api/v1", key-only.base-url)
+  assert-eq("Basic bXktYXBpLWtleTo=", key-only.authorization)
+
+  tenant ::api/resolve-from({domain: "tenant-b.talentlms.com", api-key: "my-api-key"}, CTX_VALUES)
+  assert-eq("https://tenant-b.talentlms.com/api/v1", tenant.base-url)
+  assert-eq("https://tenant-b.talentlms.com", tenant.origin)
+  assert-eq("Basic bXktYXBpLWtleTo=", tenant.authorization)
+
+  custom ::api/resolve-from({base-url: "http://localhost:9000", domain: "ignored", api-key: "my-api-key"}, CTX_VALUES)
+  assert-eq("http://localhost:9000/api/v1", custom.base-url, "per-call base-url wins over per-call domain")
+  assert-eq("http://localhost:9000", custom.origin)
+
+  struct-opts ::api/resolve-from(RequestOptions({domain: "tenant-c", api-key: "tlms_key_123"}), {})
+  assert-eq("https://tenant-c.talentlms.com/api/v1", struct-opts.base-url)
+}
+
+test-resolve-from-security-guards
+meta ["test"]
+fn () {
+  // Explicit blank/null credential or routing key NEVER falls back to context
+  for-each(["api-key", "domain", "base-url"], (key) {
+    for-each(["", "   ", null], (blank) {
+      out ::api/resolve-from(assoc({}, key, blank), CTX_VALUES)
+      assert(is-err(out), "blank or null explicit opt must err")
+      assert(contains(err-text(out), key), "error names the offending key")
+    })
+  })
+
+  // Per-call domain or base-url without per-call api-key NEVER leaks ctx credentials
+  dom-only ::api/resolve-from({domain: "evil"}, CTX_VALUES)
+  assert(is-err(dom-only), "per-call domain requires api-key")
+  assert(contains(err-text(dom-only), "domain"))
+  assert(contains(err-text(dom-only), "api-key"))
+
+  url-only ::api/resolve-from({base-url: "https://evil.example.com"}, CTX_VALUES)
+  assert(is-err(url-only), "per-call base-url requires api-key")
+  assert(contains(err-text(url-only), "base-url"))
+  assert(contains(err-text(url-only), "api-key"))
+
+  // Missing required context
+  no-key ::api/resolve-from({}, {"talentlms.domain": "acme"})
+  assert(is-err(no-key))
+  assert(contains(err-text(no-key), "talentlms.api.key"))
+
+  no-domain ::api/resolve-from({}, {"talentlms.api.key": "tlms_key_123"})
+  assert(is-err(no-domain))
+  assert(contains(err-text(no-domain), "talentlms.domain"))
+
+  // Invalid domain/base-url with api-key
+  assert(is-err(::api/resolve-from({domain: "evil.com", api-key: "k"}, {})))
+  assert(is-err(::api/resolve-from({base-url: "ftp://evil.com", api-key: "k"}, {})))
+}
+
+test-resolve-and-split-opts
+meta ["test"]
+fn () {
+  creds ::api/resolve({domain: "tenant-b", api-key: "tlms_key_123"})
+  assert-eq("https://tenant-b.talentlms.com/api/v1", creds.base-url)
+  assert-eq("Basic dGxtc19rZXlfMTIzOg==", creds.authorization)
+  assert(is-err(::api/resolve({api-key: ""})), "blank api-key errs")
+  assert(is-err(::api/resolve()), "unset ctx errs cleanly")
+
+  parts ::api/split-opts({event_type: "user_signin", api-key: "k", domain: "acme"})
+  assert-eq({event_type: "user_signin"}, parts.params)
+  assert-eq({api-key: "k", domain: "acme"}, parts.opts)
+
+  blank-parts ::api/split-opts({role: "learner", api-key: null})
+  assert-eq({role: "learner"}, blank-parts.params)
+  assert(in("api-key", keys(blank-parts.opts)), "null credential key preserved in opts")
+}
+
+test-api-functions-fail-fast-on-bad-opts
+meta ["test"]
+fn () {
+  assert(is-err(::tl/call("GET", "/siteinfo", {}, {api-key: ""})))
+  assert(is-err(::tl/site-info({api-key: ""})))
+  assert(is-err(::tl/rate-limit({api-key: null})))
+  assert(is-err(::tl/list-users({domain: "evil"})))
+  assert(is-err(::tl/get-user(43, {api-key: " "})))
+  assert(is-err(::tl/get-user-by-email("ada@example.com", {base-url: "https://evil.example.com"})))
+  assert(is-err(::tl/get-user-by-username("adalovelace", {api-key: ""})))
+  assert(is-err(::tl/create-user({first_name: "Ada", last_name: "Lovelace", email: "ada@example.com", login: "ada"}, {api-key: ""})))
+  assert(is-err(::tl/update-user(43, {first_name: "Augusta"}, {domain: "evil"})))
+  assert(is-err(::tl/list-courses({api-key: ""})))
+  assert(is-err(::tl/get-course(7, {api-key: null})))
+  assert(is-err(::tl/get-user-course-status(43, 7, {api-key: ""})))
+  assert(is-err(::tl/enroll-user(43, 7, {role: "learner"}, {api-key: ""})))
+  assert(is-err(::tl/enroll-user(43, 7, {api-key: ""})))
+  assert(is-err(::tl/unenroll-user(43, 7, {api-key: ""})))
+  assert(is-err(::tl/list-groups({api-key: ""})))
+  assert(is-err(::tl/get-group(12, {api-key: ""})))
+  assert(is-err(::tl/add-user-to-group(43, "grp-key", {api-key: ""})))
+  assert(is-err(::tl/list-branches({api-key: ""})))
+  assert(is-err(::tl/get-branch(3, {api-key: ""})))
+  assert(is-err(::tl/list-categories({api-key: ""})))
+  assert(is-err(::tl/get-category(5, {api-key: ""})))
+  assert(is-err(::tl/get-timeline({event_type: "user_signin"}, {api-key: ""})))
+  assert(is-err(::tl/get-timeline({api-key: ""})))
+  assert(is-err(::tl/get-test-answers(9, 43, {api-key: ""})))
+  assert(is-err(::tl/get-survey-answers(14, 43, {api-key: ""})))
+}
+
+// ============================================================================
+// TalentLMS path-params, compact, form-encode, URLs, and HttpRequest building
+// ============================================================================
+
+test-path-params
+meta ["test"]
+fn () {
+  // Ordered Vec of pairs
+  assert-eq("course_id:7,user_id:43", ::api/path-params([["course_id", 7], ["user_id", 43]]))
+  assert-eq("id:43", ::api/path-params([["id", 43], ["unused", null]]))
+  assert-eq("email:ada%40example.com", ::api/path-params([["email", "ada@example.com"]]))
+
+  // Map input sorts keys deterministically and drops nulls
+  assert-eq(
+    "course_id:7,event_type:course_completion,user_id:43",
+    ::api/path-params({user_id: 43, event_type: "course_completion", course_id: 7, branch_id: null})
+  )
+  assert-eq("", ::api/path-params({a: null}))
+  assert-eq("", ::api/path-params([]))
+
+  // Delimiter & path traversal injection values are percent-encoded safely
+  injected ::api/path-params([["email", "a@b.com,id:1/../admin?x=1#y"]])
+  assert(not(contains(injected, ",")), "comma in value must be percent-encoded")
+  assert(not(contains(injected, "/")), "slash in value must be percent-encoded")
+  assert(not(contains(injected, "?")), "query mark in value must be percent-encoded")
+  assert(not(contains(injected, "#")), "fragment mark in value must be percent-encoded")
+  assert(starts-with(injected, "email:"))
+
+  // Invalid keys and malformed pair entries return Err
+  assert(is-err(::api/path-params([["bad/key", "1"]])))
+  assert(is-err(::api/path-params([["bad:key", "1"]])))
+  assert(is-err(::api/path-params([["", "1"]])))
+  assert(is-err(::api/path-params([["only-key"]])))
+}
+
+test-compact-form-encode-query-and-urls
+meta ["test"]
+fn () {
+  assert-eq(
+    {a: false, b: 0, c: "", d: [{e: 1}]},
+    ::api/compact({a: false, b: 0, c: "", d: [{e: 1, f: null}, null], g: null})
+  )
+
+  assert-eq("course_id=7&user_id=43", ::api/form-encode({user_id: "43", course_id: "7", role: null}))
+  assert-eq(
+    "email=ada%2B1%40example.com&first_name=Ada%20Lovelace",
+    ::api/form-encode({first_name: "Ada Lovelace", email: "ada+1@example.com", bio: null})
+  )
+  assert-eq("tags=a%2Cb", ::api/form-encode({tags: ["a", "b"]}))
+  assert-eq("", ::api/form-encode({x: null}))
+
+  assert-eq("", ::api/query-string({}))
+  assert-eq("", ::api/query-string({filter: null}))
+  assert-eq("?a=1&b=hello%20world", ::api/query-string({b: "hello world", a: 1, c: null}))
+
+  assert-eq("42", ::api/seg(42))
+  assert-eq("12%2F..%2Fusers", ::api/seg("12/../users"))
+
+  assert-eq("43", ::api/require-id(43, "user id"))
+  assert-eq("43", ::api/require-id(" 43 ", "user id"))
+  assert(is-err(::api/require-id(0, "user id")))
+  assert(is-err(::api/require-id(-2, "user id")))
+  assert(is-err(::api/require-id("   ", "user id")))
+  assert(is-err(::api/require-id(null, "user id")))
+
+  assert-eq("grp-key", ::api/require-non-blank(" grp-key ", "group key"))
+  assert(is-err(::api/require-non-blank("  ", "email")))
+  assert(is-err(::api/require-non-blank(null, "email")))
+
+  assert-eq(
+    "https://acme.talentlms.com/api/v1/users/id:43",
+    ::api/build-url("https://acme.talentlms.com/api/v1", "/users/id:43", {})
+  )
+  assert-eq(
+    "https://acme.talentlms.com/api/v1/users?page=2",
+    ::api/build-url("https://acme.talentlms.com/api/v1/", "users", {page: 2})
+  )
+  assert-eq(
+    "https://acme.talentlms.com/api/v1/users?page=2&per_page=50",
+    ::api/build-url("https://acme.talentlms.com/api/v1", "https://acme.talentlms.com/api/v1/users?page=2", {per_page: 50})
+  )
+  assert(is-err(::api/build-url("https://acme.talentlms.com/api/v1", "https://evil.example.com/api/v1/users", {})))
+  assert(is-err(::api/build-url("https://acme.talentlms.com/api/v1", "  ", {})))
+}
+
+test-build-request-and-response-body
+meta ["test"]
+fn () {
+  get-req ::api/build-request("get", "https://acme.talentlms.com/api/v1/siteinfo", null, "tlms_key_123")
+  assert-eq("GET", get-req.method)
+  assert-eq("https://acme.talentlms.com/api/v1/siteinfo", get-req.url)
+  assert-eq("Basic dGxtc19rZXlfMTIzOg==", get-req.headers.Authorization)
+  assert-eq("application/json", get-req.headers.Accept)
+  assert-eq(::api/USER_AGENT, get(get-req.headers, "User-Agent"))
+  assert(not(in("Content-Type", keys(get-req.headers))), "GET without body omits Content-Type")
+  assert-eq("", get-req.body)
+
+  post-req ::api/build-request(
+    "post",
+    "https://acme.talentlms.com/api/v1/addusertocourse",
+    {user_id: "43", course_id: "7", role: null},
+    "tlms_key_123"
+  )
+  assert-eq("POST", post-req.method)
+  assert-eq("application/x-www-form-urlencoded", get(post-req.headers, "Content-Type"))
+  assert-eq("course_id=7&user_id=43", post-req.body)
+
+  empty-post ::api/build-request("POST", "https://acme.talentlms.com/api/v1/edituser", {bio: null}, "tlms_key_123")
+  assert(not(in("Content-Type", keys(empty-post.headers))), "all-null compacted body sends no Content-Type")
+  assert-eq("", empty-post.body)
+
+  assert-eq(null, ::api/response-body(""))
+  assert-eq(null, ::api/response-body("   "))
+  assert-eq({id: "43"}, ::api/response-body("{\"id\":\"43\"}"))
+  assert-eq([{id: "1"}], ::api/response-body(Bytes("[{\"id\":\"1\"}]")))
+  assert-eq({id: "43"}, ::api/response-body({id: "43"}))
+}
+
+// ============================================================================
+// Errors, rate-limit headers, retryability, and PII redaction
+// ============================================================================
+
+test-error-parsing-and-rate-limit-headers
+meta ["test"]
+fn () {
+  resp HttpResponse({
+    status: 400,
+    headers: {
+      "X-RateLimit-Limit": "2000",
+      "x-ratelimit-remaining": "1995",
+      "X-RateLimit-Reset": "1735689600"
+    },
+    body: "{\"error\":{\"type\":\"invalid_request_error\",\"message\":\"The requested course does not exist\"}}"
+  })
+  e HttpError(resp)
+  assert-eq(400, e.status)
+  assert-eq("invalid_request_error", e.error-type)
+  assert-eq("talentlms: HTTP 400 [invalid_request_error]: The requested course does not exist", e.message)
+  assert-eq(null, e.retry-after)
+  assert-eq(2000, e.rate-limit-limit)
+  assert-eq(1995, e.rate-limit-remaining)
+  assert-eq(1735689600, e.rate-limit-reset)
+
+  rl ::api/rate-limit-info({
+    "X-RateLimit-Limit": "2000",
+    "X-RateLimit-Remaining": "0",
+    "X-RateLimit-Reset": "1735689600",
+    "Retry-After": "45"
+  })
+  assert-eq({limit: 2000, remaining: 0, reset: 1735689600, retry-after: 45}, rl)
+  assert-eq(null, ::api/parse-retry-after({"Retry-After": "-5"}))
+  assert-eq(null, ::api/parse-retry-after({"Retry-After": "Wed, 21 Oct 2026 07:28:00 GMT"}))
+
+  resp-429 HttpResponse({
+    status: 429,
+    headers: {"retry-after": "12", "X-RateLimit-Remaining": "0"},
+    body: {error: {type: "api_error", message: "API rate limit exceeded"}}
+  })
+  e-429 HttpError(resp-429)
+  assert-eq(429, e-429.status)
+  assert-eq("api_error", e-429.error-type)
+  assert-eq(12, e-429.retry-after)
+  assert-eq(0, e-429.rate-limit-remaining)
+  assert-eq(12, ::api/retry-after(err(e-429)))
+  assert-eq(12, ::api/retry-after(resp-429))
+  assert-eq(8, ::api/retry-after({"Retry-After": "8"}))
+  assert-eq(30, ::api/retry-after("30"))
+  assert-eq(null, ::api/retry-after(err("connection refused")))
+
+  // Plain-text error fallback and truncation
+  plain-resp HttpResponse({status: 502, headers: {}, body: "Bad Gateway"})
+  e-502 HttpError(plain-resp)
+  assert-eq("talentlms: HTTP 502: Bad Gateway", e-502.message)
+  assert-eq(null, e-502.error-type)
+
+  empty-resp HttpResponse({status: 500, headers: {}, body: ""})
+  assert-eq("talentlms: HTTP 500: no error details", HttpError(empty-resp).message)
+}
+
+test-retryable-classification
+meta ["test"]
+fn () {
+  for-each([408, 429, 500, 502, 503, 504], (code) {
+    assert(::api/is-retryable(err({status: code})), `HTTP ${code} must be retryable`)
+    assert-eq(code, ::api/error-status(err({status: code})))
+  })
+
+  for-each([400, 401, 403, 404, 409, 422], (code) {
+    assert(not(::api/is-retryable(err({status: code}))), `HTTP ${code} must not be retryable`)
+  })
+
+  assert(not(::api/is-retryable(err("dns failure"))), "transport string error is not HTTP-retryable")
+  assert-eq(null, ::api/error-status(err("dns failure")))
+}
+
+test-pii-and-secret-redaction
+meta ["test"]
+fn () {
+  assert(::api/is-sensitive-key("email"))
+  assert(::api/is-sensitive-key("first_name"))
+  assert(::api/is-sensitive-key("lastName"))
+  assert(::api/is-sensitive-key("username"))
+  assert(::api/is-sensitive-key("login"))
+  assert(::api/is-sensitive-key("password"))
+  assert(::api/is-sensitive-key("Authorization"))
+  assert(::api/is-sensitive-key("api-key"))
+  assert(not(::api/is-sensitive-key("type")))
+  assert(not(::api/is-sensitive-key("course_id")))
+
+  text-redacted ::api/redact-text(
+    "User ada@acme.com (first_name:Ada, last_name:Lovelace, login=adalovelace, Basic dGxtc19rZXlfMTIzOg==, phone 512-555-0199) failed HTTP 400"
+  )
+  assert(not(contains(text-redacted, "ada@acme.com")), "email redacted")
+  assert(not(contains(text-redacted, "Ada")), "first_name redacted")
+  assert(not(contains(text-redacted, "Lovelace")), "last_name redacted")
+  assert(not(contains(text-redacted, "adalovelace")), "login redacted")
+  assert(not(contains(text-redacted, "dGxtc19rZXlfMTIzOg==")), "Basic token redacted")
+  assert(not(contains(text-redacted, "512-555-0199")), "phone redacted")
+  assert(contains(text-redacted, "[redacted-email]"))
+  assert(contains(text-redacted, "[redacted-token]"))
+  assert(contains(text-redacted, "400"), "3-digit HTTP status preserved")
+
+  resp HttpResponse({
+    status: 400,
+    headers: {Authorization: "Basic dGxtc19rZXlfMTIzOg==", "X-Request-Id": "req-1"},
+    body: {
+      email: "ada@acme.com",
+      first_name: "Ada",
+      last_name: "Lovelace",
+      login: "adalovelace",
+      error: {
+        type: "invalid_request_error",
+        message: "The email ada@acme.com with username:adalovelace already exists"
+      }
+    }
+  })
+  e HttpError(resp)
+  assert-eq("[redacted]", e.headers.Authorization)
+  assert-eq("req-1", get(e.headers, "X-Request-Id"))
+  assert-eq("[redacted]", e.body.email)
+  assert-eq("[redacted]", e.body.first_name)
+  assert-eq("[redacted]", e.body.last_name)
+  assert-eq("[redacted]", e.body.login)
+  assert-eq("invalid_request_error", e.body.error.type, "error.type preserved")
+  assert-eq("invalid_request_error", e.error-type)
+  assert(not(contains(e.message, "ada@acme.com")), "email absent from message")
+  assert(not(contains(e.message, "adalovelace")), "username absent from message")
+  assert(contains(e.message, "[redacted-email]"))
+}
+
+// ============================================================================
+// Pagination over fake fetchers
+// ============================================================================
+
+test-pagination-collect-pages
+meta ["test"]
+fn () {
+  assert-eq(2, ::api/next-page({current_page: 1, total_pages: 3}, 1))
+  assert-eq(null, ::api/next-page({current_page: 3, total_pages: 3}, 3))
+  assert-eq(4, ::api/next-page({pagination: {next_page: 4}}, 2))
+  assert-eq(2, ::api/next-page({has_more: true}, 1))
+  assert-eq(null, ::api/next-page({has_more: false}, 1))
+
+  // Map-enveloped pagination
+  env-items ::api/collect-pages((n) {
+    {data: [{id: n}, {id: mul(n, 10)}], current_page: n, total_pages: 3}
+  }, "data", 10)
+  assert-eq([{id: 1}, {id: 10}, {id: 2}, {id: 20}, {id: 3}, {id: 30}], env-items)
+
+  // Truncates cleanly at limit
+  capped ::api/collect-pages((n) {
+    {data: [n, add(n, 100)], current_page: n, total_pages: 5}
+  }, "data", 3)
+  assert-eq([1, 101, 2], capped)
+
+  // Array-returning fake fetcher stops on empty page
+  arr-items ::api/collect-pages((n) {
+    cond {
+      eq(n, 1) => { [{id: "a"}, {id: "b"}] }
+      eq(n, 2) => { [{id: "c"}] }
+      => { [] }
+    }
+  }, 10)
+  assert-eq([{id: "a"}, {id: "b"}, {id: "c"}], arr-items)
+
+  // Zero/negative limit returns [] without calling fetcher
+  zero ::api/collect-pages((n) { err(`should not call page ${n}`) }, 0)
+  assert-eq([], zero)
+
+  // First Err stops immediately and propagates
+  failed ::api/collect-pages((n) {
+    if(eq(n, 2), err({status: 429, message: "rate limited"}), {items: [n], has_more: true})
+  }, 10)
+  assert(is-err(failed))
+  assert-eq(429, ::api/error-status(failed))
+}
+
+// ============================================================================
+// Endpoint request builders: ::talentlms::users
+// ============================================================================
+
+test-user-request-builders
+meta ["test"]
+fn () {
+  assert-eq({method: "GET", path: "/siteinfo", query: {}, body: null}, ::users/site-info-request())
+  assert-eq({method: "GET", path: "/ratelimit", query: {}, body: null}, ::users/rate-limit-request())
+  assert-eq({method: "GET", path: "/users", query: {}, body: null}, ::users/list-users-request())
+
+  by-id ::users/get-user-request(43)
+  assert-eq("GET", by-id.method)
+  assert-eq("/users/id:43", by-id.path)
+  assert(is-err(::users/get-user-request(0)))
+  assert(is-err(::users/get-user-request("  ")))
+
+  // Injection attempt in user id is safely percent-encoded
+  safe-id ::users/get-user-request("43,email:admin@acme.com")
+  assert-eq("/users/id:43%2Cemail%3Aadmin%40acme.com", safe-id.path)
+
+  by-email ::users/get-user-by-email-request(" ada@example.com ")
+  assert-eq("GET", by-email.method)
+  assert-eq("/users/email:ada%40example.com", by-email.path)
+  assert(is-err(::users/get-user-by-email-request("  ")))
+
+  by-user ::users/get-user-by-username-request(" ada.lovelace ")
+  assert-eq("GET", by-user.method)
+  assert-eq("/users/username:ada.lovelace", by-user.path)
+  assert(is-err(::users/get-user-by-username-request("")))
+
+  created ::users/create-user-request({
+    first_name: "Ada",
+    last_name: "Lovelace",
+    email: "ada@example.com",
+    login: "adalovelace",
+    password: "ChangeMe123!",
+    bio: null,
+    custom_field_1: "Engineering"
+  })
+  assert-eq("POST", created.method)
+  assert-eq("/usersignup", created.path)
+  assert-eq(
+    {
+      first_name: "Ada",
+      last_name: "Lovelace",
+      email: "ada@example.com",
+      login: "adalovelace",
+      password: "ChangeMe123!",
+      custom_field_1: "Engineering"
+    },
+    created.body
+  )
+  assert(not(in("bio", keys(created.body))), "null optional field compacted out")
+
+  // Validation error names missing fields without echoing supplied PII
+  missing ::users/create-user-request({first_name: "SecretName", email: "secret@example.com"})
+  assert(is-err(missing))
+  assert(contains(err-text(missing), "last_name"))
+  assert(contains(err-text(missing), "login"))
+  assert(not(contains(err-text(missing), "SecretName")), "PII not echoed")
+  assert(not(contains(err-text(missing), "secret@example.com")), "PII not echoed")
+
+  updated ::users/update-user-request(43, {first_name: "Augusta", bio: null, status: "active"})
+  assert-eq("POST", updated.method)
+  assert-eq("/edituser", updated.path)
+  assert-eq({first_name: "Augusta", status: "active", user_id: "43"}, updated.body)
+  assert(is-err(::users/update-user-request(43, {bio: null})), "empty changes rejected")
+  assert(is-err(::users/update-user-request(0, {first_name: "Ada"})), "invalid id rejected")
+}
+
+// ============================================================================
+// Endpoint request builders: ::talentlms::courses
+// ============================================================================
+
+test-course-group-branch-timeline-request-builders
+meta ["test"]
+fn () {
+  assert-eq({method: "GET", path: "/courses", query: {}, body: null}, ::courses/list-courses-request())
+  assert-eq("/courses/id:7", ::courses/get-course-request(7).path)
+  assert(is-err(::courses/get-course-request("")))
+
+  status-req ::courses/get-user-course-status-request(43, 7)
+  assert-eq("GET", status-req.method)
+  assert-eq("/getuserstatusincourse/course_id:7,user_id:43", status-req.path)
+  assert(is-err(::courses/get-user-course-status-request(0, 7)))
+  assert(is-err(::courses/get-user-course-status-request(43, "")))
+
+  enroll-default ::courses/enroll-user-request(43, 7)
+  assert-eq("POST", enroll-default.method)
+  assert-eq("/addusertocourse", enroll-default.path)
+  assert-eq({user_id: "43", course_id: "7"}, enroll-default.body)
+
+  enroll-inst ::courses/enroll-user-request(43, 7, {role: "INSTRUCTOR", extra: null})
+  assert-eq({user_id: "43", course_id: "7", role: "instructor"}, enroll-inst.body)
+  assert(is-err(::courses/enroll-user-request(43, 7, {role: "superuser"})), "invalid role rejected")
+
+  unenroll ::courses/unenroll-user-request(43, 7)
+  assert-eq("POST", unenroll.method)
+  assert-eq("/removeuserfromcourse", unenroll.path)
+  assert-eq({user_id: "43", course_id: "7"}, unenroll.body)
+
+  assert-eq("/groups", ::courses/list-groups-request().path)
+  assert-eq("/groups/id:12", ::courses/get-group-request(12).path)
+
+  add-grp ::courses/add-user-to-group-request(43, " onboarding-2026 ")
+  assert-eq("POST", add-grp.method)
+  assert-eq("/addusertogroup", add-grp.path)
+  assert-eq({user_id: "43", group_key: "onboarding-2026"}, add-grp.body)
+  assert(is-err(::courses/add-user-to-group-request(43, "  ")))
+
+  assert-eq("/branches", ::courses/list-branches-request().path)
+  assert-eq("/branches/id:3", ::courses/get-branch-request(3).path)
+
+  assert-eq("/categories", ::courses/list-categories-request().path)
+  assert-eq("/categories/id:5", ::courses/get-category-request(5).path)
+
+  assert-eq("/gettimeline", ::courses/get-timeline-request().path)
+  assert-eq("/gettimeline", ::courses/get-timeline-request({user_id: null}).path)
+  tl-filtered ::courses/get-timeline-request({event_type: "course_completion", user_id: 43, course_id: 7, branch_id: null})
+  assert-eq("/gettimeline/course_id:7,event_type:course_completion,user_id:43", tl-filtered.path)
+
+  assert-eq("/gettestanswers/test_id:9,user_id:43", ::courses/get-test-answers-request(9, 43).path)
+  assert-eq("/getsurveyanswers/survey_id:14,user_id:43", ::courses/get-survey-answers-request(14, 43).path)
+  assert(is-err(::courses/get-test-answers-request(0, 43)))
+  assert(is-err(::courses/get-survey-answers-request(14, "")))
+}
+
+// ============================================================================
+// Completion status normalization & response parsing
+// ============================================================================
+
+test-parse-completion
+meta ["test"]
+fn () {
+  assert-eq("completed", ::courses/normalize-completion-status("Completed"))
+  assert-eq("completed", ::courses/normalize-completion-status("complete"))
+  assert-eq("incomplete", ::courses/normalize-completion-status("Incomplete"))
+  assert-eq("incomplete", ::courses/normalize-completion-status("In progress"))
+  assert-eq("not_attempted", ::courses/normalize-completion-status("Not attempted"))
+  assert-eq("not_attempted", ::courses/normalize-completion-status("Not started"))
+  assert-eq("not_attempted", ::courses/normalize-completion-status(""))
+  assert-eq("not_attempted", ::courses/normalize-completion-status(null))
+  assert-eq("passed", ::courses/normalize-completion-status("Passed"))
+  assert-eq("failed", ::courses/normalize-completion-status("Failed"))
+
+  // Completed course from GET /getuserstatusincourse
+  done ::tl/parse-completion({
+    user_id: "43",
+    course_id: "7",
+    role: "Learner",
+    completion_status: "Completed",
+    completion_percentage: "100",
+    enrolled_on: "01/01/2026, 08:00:00",
+    enrolled_on_timestamp: "1756713600",
+    completed_on: "15/01/2026, 11:20:00",
+    completed_on_timestamp: "1757935200",
+    expired_on: "",
+    expired_on_timestamp: "",
+    total_time: "3m 33s",
+    total_time_seconds: 213,
+    score: 95.5,
+    units: [{id: "1", name: "Intro", completion_status: "completed"}]
+  })
+  assert-eq("43", done.user-id)
+  assert-eq("7", done.course-id)
+  assert-eq("learner", done.role)
+  assert-eq("completed", done.status)
+  assert-eq("Completed", done.raw-status)
+  assert-eq(true, done.completed)
+  assert-eq(100, done.percentage)
+  assert-eq(1756713600, done.enrolled-on-timestamp)
+  assert-eq(1757935200, done.completed-on-timestamp)
+  assert-eq(null, done.expired-on)
+  assert-eq(null, done.expired-on-timestamp)
+  assert-eq(213, done.total-time-seconds)
+  assert-eq("3m 33s", done.total-time)
+  assert-eq(95.5, done.score)
+  assert-eq(1, length(done.units))
+
+  // In-progress course entry from GET /users/id:{id} courses array
+  prog ::tl/parse-completion({
+    id: "102",
+    name: "Security Awareness",
+    role: "learner",
+    completion_status: "Incomplete",
+    completion_percentage: "45%",
+    completed_on: "",
+    completed_on_timestamp: "",
+    score: "88"
+  })
+  assert-eq("102", prog.course-id)
+  assert-eq("Security Awareness", prog.course-name)
+  assert-eq("incomplete", prog.status)
+  assert-eq(false, prog.completed)
+  assert-eq(45, prog.percentage)
+  assert-eq(88, prog.score)
+  assert-eq([], prog.units)
+
+  // Unaccessed / null enrollment defaults cleanly to not_attempted
+  fresh ::tl/parse-completion({user_id: 43, course_id: 7, completion_status: "", completion_percentage: null})
+  assert-eq("43", fresh.user-id)
+  assert-eq("7", fresh.course-id)
+  assert-eq("not_attempted", fresh.status)
+  assert-eq(false, fresh.completed)
+  assert-eq(null, fresh.percentage)
+
+  // Passed counts as completed; Failed does not
+  assert-eq(true, ::tl/parse-completion({status: "Passed"}).completed)
+  assert-eq(false, ::tl/parse-completion({status: "Failed"}).completed)
+  assert-eq("not_attempted", ::tl/parse-completion(null).status)
+}

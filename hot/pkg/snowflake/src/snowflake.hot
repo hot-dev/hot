@@ -1,0 +1,143 @@
+::snowflake ns
+meta {
+    doc: """
+    Snowflake SQL REST API v2 bindings for Hot: key-pair RS256 JWT
+    authentication (with DER SPKI SHA-256 public key fingerprinting),
+    OAuth 2.0 (Bearer and refresh token), Programmatic Access Token (PAT)
+    authentication, parameterized statement execution (sync and async),
+    gzip-aware multi-partition collection, and Snowflake data-type row
+    decoding.
+
+    - `::snowflake::auth` — `resolve`, `resolve-from`,
+      `normalize-account-for-host`, `normalize-account-for-jwt`,
+      `account-base-url`, `public-key-fingerprint`, `build-jwt-claims`,
+      `sign-jwt`, `auth-headers`, `oauth-authorize-url`,
+      `refresh-oauth-token`, `session`, `invalidate`
+    - `::snowflake::api` — `HttpError`, `is-retryable`, `retry-after`,
+      `redact`, `redact-text`, `compact`, `query-string`, `seg`,
+      `build-url`, `build-request`, `decode-response-body`, `send-raw`,
+      `send`, `call`
+    - `::snowflake::rows` — `BIND_TYPES`, `bind-value`, `bindings`,
+      `decode-cell`, `decode-row`, `decode-rows`, `row-type`,
+      `partition-count`
+    - `::snowflake::statements` — `execute`, `execute-async`,
+      `get-statement`, `cancel-statement`, `query`, `build-statement-body`,
+      `is-running`, `collect-partitions`
+
+    **Setup**: configure `snowflake.account` plus ONE auth flow in Context
+    Variables, or pass credentials per call in a trailing `opts` Map:
+
+    | Flow | Context variables |
+    |---|---|
+    | Programmatic Access Token (`pat`) | `snowflake.account`, `snowflake.pat` |
+    | OAuth Bearer (`oauth`) | `snowflake.account`, `snowflake.oauth.token` |
+    | OAuth Refresh (`oauth-refresh`) | `snowflake.account`, `snowflake.oauth.client.id`, `snowflake.oauth.refresh.token` (+ optional `snowflake.oauth.client.secret`) |
+    | Key-Pair JWT (`keypair-jwt`) | `snowflake.account`, `snowflake.user`, `snowflake.private.key`, and `snowflake.public.key` (SPKI PEM) or `snowflake.public.key.fp` |
+
+    Optional execution defaults: `snowflake.database`, `snowflake.schema`,
+    `snowflake.warehouse`, `snowflake.role`.
+
+    **Quick start**
+
+    ```hot
+    rows ::snowflake/query(
+      "SELECT ID, EMAIL, TOTAL FROM ORDERS WHERE STATUS = ?",
+      {warehouse: "COMPUTE_WH", database: "ANALYTICS", bindings: ["PAID"]}
+    )
+    first(rows).TOTAL
+    ```
+    """
+}
+
+// ---------------------------------------------------------------------------
+// Constants
+// ---------------------------------------------------------------------------
+
+API_VERSION
+meta {
+    doc: """Snowflake SQL REST API version targeted by this package: `"v2"`."""
+}
+
+::snowflake::api/API_VERSION
+
+TOKEN_TYPES
+meta {
+    doc: """
+    Mapping from auth flow name to Snowflake's
+    `X-Snowflake-Authorization-Token-Type` HTTP header value.
+
+    **Example**
+
+    ```hot
+    ::snowflake/TOKEN_TYPES.pat  // "PROGRAMMATIC_ACCESS_TOKEN"
+    ```
+    """
+}
+
+::snowflake::auth/TOKEN_TYPES
+
+FLOWS
+meta {
+    doc: """
+    Supported authentication flow names in default precedence order:
+    `["pat", "oauth", "oauth-refresh", "keypair-jwt"]`.
+
+    **Example**
+
+    ```hot
+    in("keypair-jwt", ::snowflake/FLOWS)  // true
+    ```
+    """
+}
+
+::snowflake::auth/FLOWS
+
+ASYNC_RUNNING_CODE
+meta {
+    doc: """Snowflake SQL API v2 status code returned on HTTP 202 while a statement is still running: `"333334"`."""
+}
+
+::snowflake::statements/ASYNC_RUNNING_CODE
+
+// ---------------------------------------------------------------------------
+// Top-level re-exports
+// ---------------------------------------------------------------------------
+
+// Auth
+resolve ::snowflake::auth/resolve
+resolve-from ::snowflake::auth/resolve-from
+normalize-account-for-host ::snowflake::auth/normalize-account-for-host
+normalize-account-for-jwt ::snowflake::auth/normalize-account-for-jwt
+account-base-url ::snowflake::auth/account-base-url
+public-key-fingerprint ::snowflake::auth/public-key-fingerprint
+build-jwt-claims ::snowflake::auth/build-jwt-claims
+sign-jwt ::snowflake::auth/sign-jwt
+auth-headers ::snowflake::auth/auth-headers
+oauth-authorize-url ::snowflake::auth/oauth-authorize-url
+refresh-oauth-token ::snowflake::auth/refresh-oauth-token
+session ::snowflake::auth/session
+invalidate ::snowflake::auth/invalidate
+
+// API & transport
+HttpError ::snowflake::api/HttpError
+call ::snowflake::api/call
+send ::snowflake::api/send
+is-retryable ::snowflake::api/is-retryable
+retry-after ::snowflake::api/retry-after
+compact ::snowflake::api/compact
+
+// Rows & parameter bindings
+bind-value ::snowflake::rows/bind-value
+bindings ::snowflake::rows/bindings
+decode-cell ::snowflake::rows/decode-cell
+decode-row ::snowflake::rows/decode-row
+decode-rows ::snowflake::rows/decode-rows
+
+// Statements
+execute ::snowflake::statements/execute
+execute-async ::snowflake::statements/execute-async
+get-statement ::snowflake::statements/get-statement
+cancel-statement ::snowflake::statements/cancel-statement
+query ::snowflake::statements/query
+is-running ::snowflake::statements/is-running
+collect-partitions ::snowflake::statements/collect-partitions

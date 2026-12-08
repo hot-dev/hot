@@ -1,0 +1,731 @@
+::google::bigquery ns
+meta {
+    doc: """
+    Google BigQuery REST API v2 bindings: parameterized GoogleSQL queries
+    (`query`, `query-all`, `dry-run`, `get-query-results`), typed row
+    decoding (`INT64`, `FLOAT64`, `NUMERIC`/`BIGNUMERIC` preserved as `Dec`,
+    `BOOL`, `TIMESTAMP`, `JSON`, nested `RECORD`/`STRUCT`, `REPEATED`
+    arrays), datasets, tables, table data, and job inspection/cancellation.
+    Credentials, scopes, token caching and Google-shaped errors come from
+    `hot.dev/google-core`.
+
+    **Namespaces**
+
+    - `::google::bigquery::jobs` - `query`, `query-all`, `dry-run`,
+      `get-query-results`, `list-jobs`, `list-all-jobs`, `get-job`,
+      `cancel-job`, plus pure `build-query-body` and `collect-query-pages`
+    - `::google::bigquery::datasets` - `list-datasets`, `list-all-datasets`,
+      `get-dataset`, `list-tables`, `list-all-tables`, `get-table`,
+      `list-table-data`
+    - `::google::bigquery::rows` - pure BigQuery schema/row decoding
+      (`decode-value`, `decode-row`, `decode-rows`) and safe parameterized
+      SQL builders (`query-parameter`, `positional-parameter`)
+
+    **Project resolution.** Every API function accepts an explicit
+    `project-id` argument, or resolves it from `opts.project-id`, else the
+    `google.bigquery.project-id` context variable. Passing a blank or null
+    `project-id` in `opts` returns an `Err` instead of falling back to
+    context.
+
+    **Per-call credentials and custom base URLs.** Every API function
+    accepts an optional trailing `opts: Map` carrying `google-core`
+    credential keys (`token`, `refresh-token` + `client-id` +
+    `client-secret`, `service-account` + `subject`, `api-key`, `scopes`,
+    `retry`). A per-call `base-url` (or `api-root`) requires explicit
+    per-call credentials in `opts` so context secrets are never sent to a
+    custom URL.
+
+    **Quick start**
+
+    ```hot
+    ::bq ::google::bigquery
+
+    result ::bq/query-all("my-gcp-project", "SELECT name, amount FROM analytics.orders WHERE status = @status LIMIT 10", {
+      queryParameters: [::bq/query-parameter("status", "STRING", "paid")]
+    })
+    result.rows
+    ```
+    """
+}
+
+::api ::google::api
+::auth ::google::auth
+::ctx ::hot::ctx
+::re ::hot::regex
+::uri ::hot::uri
+
+HttpResponse ::hot::http/HttpResponse
+
+API_ROOT
+meta {
+    doc: """
+    Default Google BigQuery API host (`"https://bigquery.googleapis.com"`).
+
+    **Example**
+
+    ```hot
+    ::google::bigquery/API_ROOT  // "https://bigquery.googleapis.com"
+    ```
+    """
+}
+"https://bigquery.googleapis.com"
+
+BASE_URL
+meta {
+    doc: """
+    Default Google BigQuery REST API v2 base URL
+    (`"https://bigquery.googleapis.com/bigquery/v2"`).
+
+    **Example**
+
+    ```hot
+    ::google::bigquery/BASE_URL  // "https://bigquery.googleapis.com/bigquery/v2"
+    ```
+    """
+}
+"https://bigquery.googleapis.com/bigquery/v2"
+
+SCOPE_READONLY
+meta {
+    doc: """
+    Read-only OAuth 2.0 scope for BigQuery
+    (`"https://www.googleapis.com/auth/bigquery.readonly"`): datasets,
+    tables, table data, dry runs, job inspection and read-only queries.
+
+    **Example**
+
+    ```hot
+    ::google::bigquery/SCOPE_READONLY  // "https://www.googleapis.com/auth/bigquery.readonly"
+    ```
+    """
+}
+"https://www.googleapis.com/auth/bigquery.readonly"
+
+SCOPE_FULL
+meta {
+    doc: """
+    Full OAuth 2.0 scope for BigQuery
+    (`"https://www.googleapis.com/auth/bigquery"`): queries (including
+    DML/DDL), job management and dataset/table administration.
+
+    **Example**
+
+    ```hot
+    ::google::bigquery/SCOPE_FULL  // "https://www.googleapis.com/auth/bigquery"
+    ```
+    """
+}
+"https://www.googleapis.com/auth/bigquery"
+
+SCOPE_INSERTDATA
+meta {
+    doc: """
+    Write-only streaming-insert OAuth 2.0 scope for BigQuery
+    (`"https://www.googleapis.com/auth/bigquery.insertdata"`).
+
+    **Example**
+
+    ```hot
+    ::google::bigquery/SCOPE_INSERTDATA  // "https://www.googleapis.com/auth/bigquery.insertdata"
+    ```
+    """
+}
+"https://www.googleapis.com/auth/bigquery.insertdata"
+
+// Package-owned option keys that must never reach API query strings.
+PACKAGE_LOCAL_KEYS
+meta {no-doc: true}
+["project-id", "base-url", "api-root"]
+
+// ---------------------------------------------------------------------------
+// Internal helpers
+// ---------------------------------------------------------------------------
+
+strip-trailing-slash
+meta {no-doc: true}
+fn (value: Str): Str {
+  ::re/replace(value, "/+$", "")
+}
+
+normalize-path
+meta {no-doc: true}
+fn (path: Str): Str {
+  cond {
+    is-empty(path) => { "" }
+    starts-with(path, "/") => { path }
+    => { `/${path}` }
+  }
+}
+
+default-scope
+meta {no-doc: true}
+fn (method: Str): Str {
+  m uppercase(trim(method))
+  if(or(eq(m, "GET"), eq(m, "HEAD")), SCOPE_READONLY, SCOPE_FULL)
+}
+
+// ---------------------------------------------------------------------------
+// URL, base URL and project resolution
+// ---------------------------------------------------------------------------
+
+api-root
+meta {
+    ctx: {"google.bigquery.api-root": {required: false, secret: false}},
+    doc: """
+    The BigQuery API host, `https://bigquery.googleapis.com` unless the
+    `google.bigquery.api-root` context variable points at a proxy or
+    emulator.
+
+    **Example**
+
+    ```hot
+    ::google::bigquery/api-root()  // "https://bigquery.googleapis.com"
+    ```
+    """
+}
+fn (): Str {
+  root ::ctx/get("google.bigquery.api-root")
+  if(::auth/is-blank-value(root), API_ROOT, strip-trailing-slash(trim(Str(root))))
+}
+
+resolve-base-url-from
+meta {
+    doc: """
+    Pure base URL resolver from `opts` and an optional context API root.
+    Per-call `opts.base-url` (a full `/bigquery/v2` base URL) or
+    `opts.api-root` (a host root) requires explicit per-call credentials
+    in `opts` so context secrets are never sent to a custom URL. A blank
+    or null override in `opts` returns an `Err`.
+
+    **Example**
+
+    ```hot
+    ::google::bigquery/resolve-base-url-from({}, null)
+    // "https://bigquery.googleapis.com/bigquery/v2"
+
+    ::google::bigquery/resolve-base-url-from({base-url: "https://proxy.example.com/bigquery/v2", token: "ya29.test"}, null)
+    // "https://proxy.example.com/bigquery/v2"
+
+    is-err(::google::bigquery/resolve-base-url-from({base-url: "https://proxy.example.com/bigquery/v2"}, null))
+    // true
+    ```
+    """
+}
+fn (opts: Map, ctx-api-root: Str?): Str {
+  has-base-url in("base-url", keys(opts))
+  has-api-root in("api-root", keys(opts))
+  cond {
+    or(has-base-url, has-api-root) => {
+      key-name if(has-base-url, "base-url", "api-root")
+      override if(has-base-url, get(opts, "base-url"), get(opts, "api-root"))
+      cond {
+        ::auth/is-blank-value(override) => {
+          err(`google-bigquery: ${key-name} in opts is blank or null. Pass a URL or omit it to use the default BigQuery endpoint.`)
+        }
+
+        not(::auth/has-primary-credential(opts)) => {
+          err(`google-bigquery: per-call ${key-name} requires explicit per-call credentials in opts so context secrets never leak to a custom URL.`)
+        }
+
+        has-base-url => { strip-trailing-slash(trim(Str(override))) }
+        => { `${strip-trailing-slash(trim(Str(override)))}/bigquery/v2` }
+      }
+    }
+
+    not(::auth/is-blank-value(ctx-api-root)) => {
+      `${strip-trailing-slash(trim(Str(ctx-api-root)))}/bigquery/v2`
+    }
+
+    => { BASE_URL }
+  }
+}
+
+resolve-base-url
+meta {
+    ctx: {"google.bigquery.api-root": {required: false, secret: false}},
+    doc: """
+    Resolve the BigQuery v2 base URL from `opts` and the
+    `google.bigquery.api-root` context variable. Rejects per-call
+    `base-url`/`api-root` without per-call credentials.
+
+    **Example**
+
+    ```hot
+    ::google::bigquery/resolve-base-url({})
+    // "https://bigquery.googleapis.com/bigquery/v2"
+    ```
+    """
+}
+fn
+(): Str {
+  resolve-base-url({})
+},
+(opts: Map): Str {
+  resolve-base-url-from(opts, ::ctx/get("google.bigquery.api-root"))
+}
+
+resolve-project-from
+meta {
+    doc: """
+    Pure Google Cloud project ID resolver. Precedence: explicit
+    `project-id` argument, then `opts.project-id`, then `ctx-project`. An
+    explicit blank `project-id` argument or a blank/null `opts.project-id`
+    returns an `Err` rather than falling back to context.
+
+    **Example**
+
+    ```hot
+    ::google::bigquery/resolve-project-from("analytics-prod", {}, "default-proj")  // "analytics-prod"
+    ::google::bigquery/resolve-project-from(null, {project-id: "tenant-proj"}, "default-proj")  // "tenant-proj"
+    ::google::bigquery/resolve-project-from(null, {}, "default-proj")  // "default-proj"
+    is-err(::google::bigquery/resolve-project-from(null, {project-id: ""}, "default-proj"))  // true
+    ```
+    """
+}
+fn (project-id: Str?, opts: Map, ctx-project: Str?): Str {
+  cond {
+    is-some(project-id) => {
+      trimmed trim(or(project-id, ""))
+      if(is-empty(trimmed), err("google-bigquery: project-id must not be blank."), trimmed)
+    }
+
+    in("project-id", keys(opts)) => {
+      opt-val get(opts, "project-id")
+      if(::auth/is-blank-value(opt-val),
+        err("google-bigquery: project-id in opts is blank or null. Pass a project id or omit it to use google.bigquery.project-id."),
+        trim(Str(opt-val)))
+    }
+
+    not(::auth/is-blank-value(ctx-project)) => { trim(Str(ctx-project)) }
+
+    => {
+      err("google-bigquery: no project-id configured. Pass project-id, set opts.project-id, or set google.bigquery.project-id in Context Variables.")
+    }
+  }
+}
+
+resolve-project
+meta {
+    ctx: {"google.bigquery.project-id": {required: false, secret: false}},
+    doc: """
+    Resolve the Google Cloud project ID from an explicit `project-id`,
+    `opts.project-id`, or the `google.bigquery.project-id` context
+    variable.
+
+    **Example**
+
+    ```hot
+    ::google::bigquery/resolve-project("my-gcp-project", {})  // "my-gcp-project"
+    ::google::bigquery/resolve-project({project-id: "my-gcp-project"})  // "my-gcp-project"
+    ```
+    """
+}
+fn
+(): Str {
+  resolve-project(null, {})
+},
+(opts: Map): Str {
+  resolve-project(null, opts)
+},
+(project-id: Str?, opts: Map): Str {
+  resolve-project-from(project-id, opts, ::ctx/get("google.bigquery.project-id"))
+}
+
+encode-id
+meta {
+    doc: """
+    URL-encode a project, dataset, table, or job ID for a path segment.
+
+    **Example**
+
+    ```hot
+    ::google::bigquery/encode-id("my-project:us")  // "my-project%3Aus"
+    ```
+    """
+}
+fn (id: Str): Str {
+  ::uri/encode(id)
+}
+
+project-path
+meta {
+    doc: """
+    Build a `/projects/{projectId}` path (with optional `suffix`), encoding
+    `project-id`.
+
+    **Example**
+
+    ```hot
+    ::google::bigquery/project-path("my-proj")  // "/projects/my-proj"
+    ::google::bigquery/project-path("my-proj", "/queries")  // "/projects/my-proj/queries"
+    ```
+    """
+}
+fn
+(project-id: Str): Str {
+  `/projects/${encode-id(project-id)}`
+},
+(project-id: Str, suffix: Str): Str {
+  `/projects/${encode-id(project-id)}${suffix}`
+}
+
+url
+meta {
+    doc: """
+    Build a BigQuery REST API v2 URL from `path`, non-null query `params`
+    (Vec values repeat the key), and optional `opts` (for per-call
+    `base-url`/`api-root` validation).
+
+    **Example**
+
+    ```hot
+    ::google::bigquery/url("/projects/my-proj/datasets")
+    // "https://bigquery.googleapis.com/bigquery/v2/projects/my-proj/datasets"
+
+    ::google::bigquery/url("/projects/my-proj/jobs", {maxResults: 10, stateFilter: ["pending", "running"]})
+    // "https://bigquery.googleapis.com/bigquery/v2/projects/my-proj/jobs?maxResults=10&stateFilter=pending&stateFilter=running"
+    ```
+    """
+}
+fn
+(path: Str): Str {
+  url(path, {}, {})
+},
+(path: Str, params: Map): Str {
+  url(path, params, {})
+},
+(path: Str, params: Map, opts: Map): Str {
+  base resolve-base-url(opts)
+  cond {
+    is-err(base) => { base }
+    => { ::api/with-query(`${base}${normalize-path(path)}`, params) }
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Request parameter, body and parsing helpers
+// ---------------------------------------------------------------------------
+
+compact
+meta {
+    doc: """
+    Recursively drop null-valued entries from Maps (and compact any Maps
+    inside Vecs) so POST/PATCH request bodies never send JSON `null` for
+    unset optional fields. Non-null falsy values (`false`, `0`, `""`,
+    `[]`, `{}`) are preserved.
+
+    **Example**
+
+    ```hot
+    ::google::bigquery/compact({
+      query: "SELECT 1",
+      useLegacySql: false,
+      location: null,
+      defaultDataset: {datasetId: "analytics", projectId: null}
+    })
+    // {query: "SELECT 1", useLegacySql: false, defaultDataset: {datasetId: "analytics"}}
+    ```
+    """
+}
+fn (value: Any): Any {
+  cond {
+    is-map(value) => {
+      map-vals(filter-vals(untype(value), is-some), compact)
+    }
+
+    is-vec(value) => {
+      map(value, compact)
+    }
+    => { value }
+  }
+}
+
+query-params
+meta {
+    doc: """
+    Build query parameters for a BigQuery call: `defaults`, overridden by
+    API options in `opts` (credential keys, package keys like `project-id`/
+    `base-url`/`api-root`, and function-specific `local-keys` are stripped),
+    with null values removed. Pass a key as `null` in `opts` to clear a
+    default.
+
+    **Example**
+
+    ```hot
+    ::google::bigquery/query-params({maxResults: 50}, {pageToken: "tok", token: "ya29.x", project-id: "p"})
+    // {maxResults: 50, pageToken: "tok"}
+    ```
+    """
+}
+fn
+(defaults: Map, opts: Map): Map {
+  query-params(defaults, opts, [])
+},
+(defaults: Map, opts: Map, local-keys: Vec): Map {
+  excluded concat(PACKAGE_LOCAL_KEYS, local-keys)
+  params filter-keys(::api/api-params(opts), (k) { not(in(k, excluded)) })
+  filter-vals({...defaults, ...params}, is-some)
+}
+
+creds
+meta {
+    doc: """
+    Extract the `google-core` portion of `opts` (credentials, `scopes`,
+    `retry`) to forward to `::google::api`.
+
+    **Example**
+
+    ```hot
+    ::google::bigquery/creds({token: "ya29.x", retry: false, maxResults: 10})
+    // {token: "ya29.x", retry: false}
+    ```
+    """
+}
+fn (opts: Map): Map {
+  ::api/credential-opts(opts)
+}
+
+parse-int64
+meta {
+    doc: """
+    Parse a BigQuery int64 field (returned as a decimal string in JSON,
+    such as `totalRows`, `totalBytesProcessed`, `numRows`, `numBytes`, or
+    `INT64` cells) into a Hot `Int`, supporting the full signed 64-bit
+    range. Returns `null` when absent or unparseable.
+
+    **Example**
+
+    ```hot
+    ::google::bigquery/parse-int64("9007199254740993")  // 9007199254740993
+    ::google::bigquery/parse-int64(42)  // 42
+    ::google::bigquery/parse-int64(null)  // null
+    ```
+    """
+}
+fn (value: Any): Int? {
+  cond {
+    is-int(value) => { value }
+    not(is-str(value)) => { null }
+    => {
+      s trim(value)
+      cond {
+        is-empty(s) => { null }
+        not(::re/is-match(s, "^-?[0-9]+$")) => { null }
+        => {
+          parsed Int(s)
+          if(is-err(parsed), null, parsed)
+        }
+      }
+    }
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Error sanitization
+// ---------------------------------------------------------------------------
+
+redact-error
+meta {
+    doc: """
+    Redact accidental credentials and sensitive tokens from an error
+    message (Bearer tokens, Google `AIza...` API keys, PEM private keys,
+    and secret query parameters or JSON fields).
+
+    **Example**
+
+    ```hot
+    ::google::bigquery/redact-error("Bearer ya29.secret-token failed")
+    // "Bearer [REDACTED] failed"
+
+    ::google::bigquery/redact-error("GET https://x?key=AIzaSySecret123456789012345")
+    // "GET https://x?key=[REDACTED]"
+    ```
+    """
+}
+fn (text: Str): Str {
+  s1 ::re/replace-all(text, "-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\\s\\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----", "[REDACTED_PRIVATE_KEY]")
+  s2 ::re/replace-all(s1, "(?i)Bearer\\s+[A-Za-z0-9._~+/=-]+", "Bearer [REDACTED]")
+  s3 ::re/replace-all(s2, "([?&](?:key|access_token|client_secret|refresh_token)=)[^&\\s\"']+", "${1}[REDACTED]")
+  s4 ::re/replace-all(s3, "AIza[0-9A-Za-z_-]{20,}", "[REDACTED_API_KEY]")
+  s5 ::re/replace-all(s4, "ya29\\.[0-9A-Za-z._-]{10,}", "[REDACTED_TOKEN]")
+  ::re/replace-all(s5, "(\"(?:private_key|client_secret|refresh_token|access_token)\"\\s*:\\s*\")[^\"]*\"", "${1}[REDACTED]\"")
+}
+
+sanitize-result
+meta {no-doc: true}
+fn (result: Result): Any {
+  cond {
+    not(is-err(result)) => { result }
+    => {
+      payload err-value(result)
+      cond {
+        is-str(payload) => { err(redact-error(payload)) }
+
+        is-type(payload, ::api/HttpError) => {
+          plain untype(payload)
+          err(::api/HttpError({
+            ...plain,
+            message: if(is-str(plain.message), redact-error(plain.message), plain.message),
+            error-message: if(is-str(get(plain, "error-message")), redact-error(get(plain, "error-message")), get(plain, "error-message")),
+            body: if(is-str(plain.body), redact-error(plain.body), plain.body)
+          }))
+        }
+
+        is-type(payload, ::auth/TokenError) => {
+          plain untype(payload)
+          err(::auth/TokenError({
+            ...plain,
+            message: if(is-str(plain.message), redact-error(plain.message), plain.message),
+            body: if(is-str(plain.body), redact-error(plain.body), plain.body)
+          }))
+        }
+
+        and(is-map(payload), is-str(get(payload, "message"))) => {
+          err(assoc(payload, "message", redact-error(payload.message)))
+        }
+
+        => { result }
+      }
+    }
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Authenticated transport and low-level escape hatch
+// ---------------------------------------------------------------------------
+
+json
+meta {
+    doc: """
+    Send an authenticated BigQuery JSON request through `::google::api/json`
+    using `opts` credentials, compacting Map bodies and sanitizing error
+    messages.
+
+    **Example**
+
+    ```hot
+    // Package internals: prefer ::google::bigquery::jobs or ::google::bigquery::datasets
+    ::google::bigquery/json(::google::bigquery/SCOPE_READONLY, "GET",
+      ::google::bigquery/url("/projects/my-proj/datasets"), "", {})
+    ```
+    """
+}
+fn (scope: Str | Vec, method: Str, full-url: Result, body: Any, opts: Map): Any {
+  cond {
+    is-err(full-url) => { sanitize-result(full-url) }
+    => {
+      prepared if(is-map(body), compact(body), body)
+      sanitize-result(::api/json(scope, method, full-url, {}, prepared, creds(opts)))
+    }
+  }
+}
+
+request
+meta {
+    doc: """
+    Low-level escape hatch returning the raw `HttpResponse` (including
+    non-2xx responses) for any BigQuery REST API v2 endpoint not wrapped by
+    a higher-level function. `path` is relative to `/bigquery/v2` (e.g.
+    `"/projects/my-proj/datasets"`).
+
+    Options in `opts`:
+    - `params` - Map of query parameters
+    - `headers` - Map of extra HTTP headers
+    - `scope` - OAuth scope(s) override (defaults to `SCOPE_READONLY` for
+      GET/HEAD, `SCOPE_FULL` otherwise)
+    - `base-url` / `api-root` - custom endpoint (requires per-call credentials)
+    - Any `google-core` credential key (`token`, `refresh-token`,
+      `service-account`, `subject`, `scopes`, `retry`)
+
+    **Example**
+
+    ```hot
+    resp ::google::bigquery/request("GET", "/projects/my-proj/datasets", "", {params: {maxResults: 5}})
+    resp.status
+    ```
+    """
+}
+fn
+(method: Str, path: Str): HttpResponse {
+  request(method, path, "", {})
+},
+(method: Str, path: Str, body: Any): HttpResponse {
+  request(method, path, body, {})
+},
+(method: Str, path: Str, body: Any, opts: Map): HttpResponse {
+  query-map or(get(opts, "params"), {})
+  full-url url(path, query-map, opts)
+  cond {
+    is-err(full-url) => { sanitize-result(full-url) }
+    => {
+      scope or(get(opts, "scope"), default-scope(method))
+      headers or(get(opts, "headers"), {})
+      prepared if(is-map(body), compact(body), body)
+      sanitize-result(::api/request(scope, uppercase(trim(method)), full-url, headers, prepared, creds(opts)))
+    }
+  }
+}
+
+call
+meta {
+    doc: """
+    Low-level escape hatch for any BigQuery REST API v2 endpoint, returning
+    the decoded JSON body on 2xx or `err(HttpError)` on non-2xx. Takes the
+    same arguments and `opts` (`params`, `headers`, `scope`, `base-url`,
+    credentials) as `request`.
+
+    **Example**
+
+    ```hot
+    routines ::google::bigquery/call("GET", "/projects/my-proj/datasets/analytics/routines", "", {params: {maxResults: 20}})
+    routines.routines
+    ```
+    """
+}
+fn
+(method: Str, path: Str): Any {
+  call(method, path, "", {})
+},
+(method: Str, path: Str, body: Any): Any {
+  call(method, path, body, {})
+},
+(method: Str, path: Str, body: Any, opts: Map): Any {
+  resp request(method, path, body, opts)
+  sanitize-result(::api/unwrap(resp))
+}
+
+// ---------------------------------------------------------------------------
+// Error & retry re-exports from google-core
+// ---------------------------------------------------------------------------
+
+HttpError ::google::api/HttpError
+is-retryable ::google::api/is-retryable
+has-reason ::google::api/has-reason
+retry-after-seconds ::google::api/retry-after-seconds
+
+// ---------------------------------------------------------------------------
+// Top-level shortcuts to the most used functions
+// ---------------------------------------------------------------------------
+
+list-datasets ::google::bigquery::datasets/list-datasets
+list-all-datasets ::google::bigquery::datasets/list-all-datasets
+get-dataset ::google::bigquery::datasets/get-dataset
+list-tables ::google::bigquery::datasets/list-tables
+list-all-tables ::google::bigquery::datasets/list-all-tables
+get-table ::google::bigquery::datasets/get-table
+list-table-data ::google::bigquery::datasets/list-table-data
+
+query ::google::bigquery::jobs/query
+query-all ::google::bigquery::jobs/query-all
+dry-run ::google::bigquery::jobs/dry-run
+get-query-results ::google::bigquery::jobs/get-query-results
+list-jobs ::google::bigquery::jobs/list-jobs
+list-all-jobs ::google::bigquery::jobs/list-all-jobs
+get-job ::google::bigquery::jobs/get-job
+cancel-job ::google::bigquery::jobs/cancel-job
+
+decode-value ::google::bigquery::rows/decode-value
+decode-row ::google::bigquery::rows/decode-row
+decode-rows ::google::bigquery::rows/decode-rows
+query-parameter ::google::bigquery::rows/query-parameter
+positional-parameter ::google::bigquery::rows/positional-parameter

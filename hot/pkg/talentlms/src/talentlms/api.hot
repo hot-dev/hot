@@ -1,0 +1,1482 @@
+::talentlms::api ns
+meta {
+    ctx: {
+        "talentlms.api.key": {required: false},
+        "talentlms.domain": {required: false, secret: false},
+        "talentlms.base.url": {required: false, secret: false}
+    },
+    doc: """
+    Transport for the TalentLMS REST API v1 (`https://{domain}.talentlms.com/api/v1/...`).
+
+    - **Authentication**: HTTP Basic `base64("{api-key}:")` using your TalentLMS
+      API key as the username and an empty password.
+    - **Per-call credentials**: every API-calling function accepts an optional
+      trailing `opts` Map (`api-key`, `domain`, `base-url`), resolved by
+      `resolve-from` / `resolve`. Explicit blank or null keys in `opts` return an
+      `Err` and never fall back to context. Passing `domain` or `base-url` in
+      `opts` requires `api-key` in the same `opts` so context secrets never leak
+      to a custom host. Every credential is masked with `::hot::ctx/mark-secret`.
+    - **Path parameters**: `path-params` safely builds TalentLMS comma-separated
+      `key:value,key2:value2` path segments with percent-encoded values to
+      prevent path traversal and parameter injection.
+    - **Form bodies**: TalentLMS REST API v1 POST endpoints expect
+      `application/x-www-form-urlencoded` bodies. `build-request` recursively
+      compacts `null` fields and URL-form-encodes Map bodies.
+    - **No silent retries**: non-2xx responses return `err(HttpError)` with
+      `error-type`, `retry-after`, `X-RateLimit-*` metadata, and PII/secret
+      redaction on user emails, names, usernames, and credentials. Check
+      `is-retryable` and let a handler or schedule `retry` policy back off.
+    - **Escape hatch**: `call` and `send` cover any TalentLMS REST API v1
+      endpoint not explicitly wrapped.
+    """
+}
+
+::b64 ::hot::base64
+::ctx ::hot::ctx
+::re ::hot::regex
+::uri ::hot::uri
+
+is-ok-response ::hot::http/is-ok-response
+HttpRequest ::hot::http/HttpRequest
+HttpResponse ::hot::http/HttpResponse
+
+USER_AGENT
+meta {
+    doc: """
+    User-Agent header sent on every outgoing TalentLMS API request.
+
+    **Example**
+
+    ```hot
+    ::talentlms::api/USER_AGENT  // "hot-dev-talentlms/0.1.0"
+    ```
+    """
+}
+"hot-dev-talentlms/0.1.0"
+
+API_PREFIX
+meta {
+    doc: """
+    TalentLMS REST API v1 path prefix (`"/api/v1"`).
+
+    **Example**
+
+    ```hot
+    ::talentlms::api/API_PREFIX  // "/api/v1"
+    ```
+    """
+}
+"/api/v1"
+
+MAX_PAGES
+meta {
+    doc: """
+    Hard safety cap on pages followed by `collect-pages` so a broken pagination
+    loop cannot run forever.
+
+    **Example**
+
+    ```hot
+    ::talentlms::api/MAX_PAGES  // 1000
+    ```
+    """
+}
+1000
+
+RETRYABLE_STATUSES
+meta {
+    doc: """
+    HTTP status codes treated as transient and safe to retry by callers:
+    408, 429, 500, 502, 503, and 504.
+
+    **Example**
+
+    ```hot
+    in(429, ::talentlms::api/RETRYABLE_STATUSES)  // true
+    ```
+    """
+}
+[408, 429, 500, 502, 503, 504]
+
+OPT_KEYS
+meta {no-doc: true}
+["api-key", "domain", "base-url"]
+
+URL_OPT_KEYS
+meta {no-doc: true}
+["domain", "base-url"]
+
+// Normalized (lowercase, `-` and `_` stripped) field names redacted from HttpError.
+SENSITIVE_KEYS
+meta {no-doc: true}
+[
+  "apikey",
+  "apitoken",
+  "secret",
+  "password",
+  "token",
+  "authorization",
+  "accesstoken",
+  "refreshtoken",
+  "cookie",
+  "setcookie",
+  "email",
+  "useremail",
+  "restrictemail",
+  "firstname",
+  "lastname",
+  "fullname",
+  "username",
+  "login",
+  "name",
+  "phone",
+  "mobile",
+  "address",
+  "ssn",
+  "socialsecuritynumber",
+  "dob",
+  "dateofbirth",
+  "birthdate",
+  "bio"
+]
+
+PRESERVED_ERROR_KEYS
+meta {no-doc: true}
+["type"]
+
+// ---------------------------------------------------------------------------
+// Internal helpers
+// ---------------------------------------------------------------------------
+
+non-blank
+meta {no-doc: true}
+fn (value: Any): Str? {
+  cond {
+    is-str(value) => {
+      trimmed trim(value)
+      if(is-empty(trimmed), null, trimmed)
+    }
+    => { null }
+  }
+}
+
+strip-trailing-slashes
+meta {no-doc: true}
+fn (url: Str): Str {
+  cond {
+    ends-with(url, "/") => { strip-trailing-slashes(slice(url, 0, sub(length(url), 1))) }
+    => { url }
+  }
+}
+
+mark-if-present
+meta {no-doc: true}
+fn (value: Any): Any {
+  s non-blank(value)
+  if(is-some(s), ::ctx/mark-secret(s), value)
+}
+
+header-get
+meta {no-doc: true}
+fn (headers: Any, name: Str): Any {
+  cond {
+    not(is-map(headers)) => { null }
+    => {
+      target lowercase(name)
+      matched find-first(keys(headers), (k) { eq(lowercase(Str(k)), target) })
+      if(is-some(matched), get(headers, matched), null)
+    }
+  }
+}
+
+// ---------------------------------------------------------------------------
+// PII & secret redaction
+// ---------------------------------------------------------------------------
+
+redact-text
+meta {
+    doc: """
+    Mask PII and credentials in free text so `HttpError` messages and bodies
+    are safe to log: `Basic`/`Bearer` authorization values become
+    `[redacted-token]`, email addresses become `[redacted-email]`, inline
+    TalentLMS credential/name fields (`email:...`, `username:...`, `login:...`,
+    `password:...`, `first_name:...`, `last_name:...`) become `[redacted]`,
+    and phone numbers, SSNs, or 7+ character numeric runs become `[redacted]`.
+    HTTP status codes and TalentLMS error types are preserved.
+
+    **Example**
+
+    ```hot
+    ::talentlms::api/redact-text("User ada@acme.com (login:adalovelace) not found")
+    // "User [redacted-email] ([redacted]) not found"
+    ```
+    """
+}
+fn (text: Str): Str {
+  text
+    |> ::re/replace-all("(?i)\\b(?:Basic|Bearer)\\s+[A-Za-z0-9._~+/=-]+", "[redacted-token]")
+    |> ::re/replace-all("[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\\.[A-Za-z]{2,}", "[redacted-email]")
+    |> ::re/replace-all("(?i)\\b(?:email|user_email|first_name|last_name|full_name|user_name|username|login|password)\\s*[:=]\\s*(?:\"[^\"]*\"|'[^']*'|[^\\s,;)}\"]+)", "[redacted]")
+    |> ::re/replace-all("\\([0-9]{3}\\)[ .-]?[0-9]{3}[ .-]?[0-9]{4}", "[redacted]")
+    |> ::re/replace-all("\\+[0-9][0-9()./ -]{6,}[0-9]\\b", "[redacted]")
+    |> ::re/replace-all("\\b[0-9][0-9()./ -]{6,}[0-9]\\b", "[redacted]")
+}
+
+is-sensitive-key
+meta {
+    doc: """
+    True when `key` matches a sensitive PII or credential field name in any
+    casing or punctuation (`email`, `first_name`, `lastName`, `login`,
+    `username`, `password`, `api-key`, `Authorization`, ...).
+
+    **Example**
+
+    ```hot
+    ::talentlms::api/is-sensitive-key("first_name")  // true
+    ::talentlms::api/is-sensitive-key("api-key")     // true
+    ::talentlms::api/is-sensitive-key("type")        // false
+    ```
+    """
+}
+fn (key: Any): Bool {
+  normalized lowercase(Str(key)) |> replace("-", "") |> replace("_", "")
+  in(normalized, SENSITIVE_KEYS)
+}
+
+redact
+meta {
+    doc: """
+    Recursively redact user PII and secrets from a decoded error payload:
+    values under sensitive keys become `"[redacted]"`, TalentLMS error metadata
+    keys (`type`) remain intact, and other strings pass through `redact-text`.
+    Applied to every `HttpError`.
+
+    **Example**
+
+    ```hot
+    ::talentlms::api/redact({email: "ada@acme.com", first_name: "Ada", error: {type: "invalid_request_error", message: "Duplicate email ada@acme.com"}})
+    // {email: "[redacted]", first_name: "[redacted]", error: {type: "invalid_request_error", message: "Duplicate email [redacted-email]"}}
+    ```
+    """
+}
+fn (value: Any): Any {
+  cond {
+    is-map(value) => {
+      reduce(keys(value), (acc, k) {
+        v get(value, k)
+        redacted cond {
+          and(is-sensitive-key(k), is-some(v)) => { "[redacted]" }
+          and(in(Str(k), PRESERVED_ERROR_KEYS), is-str(v)) => { v }
+          => { redact(v) }
+        }
+
+        assoc(acc, k, redacted)
+      }, {})
+    }
+
+    is-vec(value) => { map(value, (item) { redact(item) }) }
+    is-str(value) => { redact-text(value) }
+    => { value }
+  }
+}
+
+redact-headers
+meta {no-doc: true}
+fn (headers: Map): Map {
+  reduce(keys(headers), (acc, k) {
+    v get(headers, k)
+    assoc(acc, k, if(and(is-sensitive-key(k), is-some(v)), "[redacted]", v))
+  }, {})
+}
+
+// ---------------------------------------------------------------------------
+// Errors & rate-limit headers
+// ---------------------------------------------------------------------------
+
+HttpError
+meta {
+    doc: """
+    A non-2xx TalentLMS HTTP response with user PII and secrets redacted.
+
+    - `status`: HTTP status code (400, 401, 403, 404, 429, 5xx, ...)
+    - `headers`: response headers Map (sensitive headers redacted)
+    - `body`: decoded and PII/secret-redacted response body
+    - `message`: one readable, redacted line, e.g.
+      `"talentlms: HTTP 400 [invalid_request_error]: The requested user does not exist"`
+    - `error-type`: TalentLMS `error.type` string (e.g. `"invalid_request_error"`,
+      `"api_error"`), else `null`
+    - `retry-after`: seconds parsed from `Retry-After`, else `null`
+    - `rate-limit-limit`: parsed `X-RateLimit-Limit`, else `null`
+    - `rate-limit-remaining`: parsed `X-RateLimit-Remaining`, else `null`
+    - `rate-limit-reset`: parsed `X-RateLimit-Reset` (UTC epoch seconds), else `null`
+
+    **Example**
+
+    ```hot
+    resp ::hot::http/HttpResponse({status: 400, headers: {}, body: {error: {type: "invalid_request_error", message: "User not found"}}})
+    err-val ::talentlms::api/HttpError(resp)
+    err-val.error-type  // "invalid_request_error"
+    ```
+    """
+}
+type {
+    status: Int,
+    headers: Map,
+    body: Any,
+    message: Str,
+    error-type: Str?,
+    retry-after: Int?,
+    rate-limit-limit: Int?,
+    rate-limit-remaining: Int?,
+    rate-limit-reset: Int?
+}
+
+parse-int
+meta {
+    doc: """
+    Parse an integer from an `Int` or decimal-digit `Str`; returns `null` for
+    anything else without failing.
+
+    **Example**
+
+    ```hot
+    ::talentlms::api/parse-int("42")    // 42
+    ::talentlms::api/parse-int("soon")  // null
+    ```
+    """
+}
+fn (value: Any): Int? {
+  cond {
+    is-int(value) => { value }
+    not(is-str(value)) => { null }
+    ::re/is-match(trim(value), "^-?[0-9]{1,15}$") => { Int(trim(value)) }
+    => { null }
+  }
+}
+
+parse-retry-after
+meta {
+    doc: """
+    Parse the `Retry-After` header (case-insensitive) as a non-negative integer
+    number of seconds, or `null` when absent or non-numeric.
+
+    **Example**
+
+    ```hot
+    ::talentlms::api/parse-retry-after({"Retry-After": "30"})  // 30
+    ::talentlms::api/parse-retry-after({})                     // null
+    ```
+    """
+}
+fn (headers: Any): Int? {
+  secs parse-int(header-get(headers, "retry-after"))
+  if(and(is-some(secs), gte(secs, 0)), secs, null)
+}
+
+rate-limit-limit
+meta {
+    doc: """
+    Parse `X-RateLimit-Limit` response header (case-insensitive), or `null`
+    when absent.
+
+    **Example**
+
+    ```hot
+    ::talentlms::api/rate-limit-limit({"X-RateLimit-Limit": "2000"})  // 2000
+    ```
+    """
+}
+fn (headers: Any): Int? {
+  parse-int(header-get(headers, "x-ratelimit-limit"))
+}
+
+rate-limit-remaining
+meta {
+    doc: """
+    Parse `X-RateLimit-Remaining` response header (case-insensitive), or `null`
+    when absent.
+
+    **Example**
+
+    ```hot
+    ::talentlms::api/rate-limit-remaining({"x-ratelimit-remaining": "1998"})  // 1998
+    ```
+    """
+}
+fn (headers: Any): Int? {
+  parse-int(header-get(headers, "x-ratelimit-remaining"))
+}
+
+rate-limit-reset
+meta {
+    doc: """
+    Parse `X-RateLimit-Reset` response header (UTC epoch seconds,
+    case-insensitive), or `null` when absent.
+
+    **Example**
+
+    ```hot
+    ::talentlms::api/rate-limit-reset({"X-RateLimit-Reset": "1735689600"})  // 1735689600
+    ```
+    """
+}
+fn (headers: Any): Int? {
+  parse-int(header-get(headers, "x-ratelimit-reset"))
+}
+
+rate-limit-info
+meta {
+    doc: """
+    Extract rate-limit headers (`X-RateLimit-Limit`, `X-RateLimit-Remaining`,
+    `X-RateLimit-Reset`, `Retry-After`) into
+    `{limit, remaining, reset, retry-after}`.
+
+    **Example**
+
+    ```hot
+    ::talentlms::api/rate-limit-info({"X-RateLimit-Limit": "2000", "X-RateLimit-Remaining": "1999", "X-RateLimit-Reset": "1735689600"})
+    // {limit: 2000, remaining: 1999, reset: 1735689600, retry-after: null}
+    ```
+    """
+}
+fn (headers: Any): Map {
+  {
+    limit: rate-limit-limit(headers),
+    remaining: rate-limit-remaining(headers),
+    reset: rate-limit-reset(headers),
+    retry-after: parse-retry-after(headers)
+  }
+}
+
+decode-body
+meta {no-doc: true}
+fn (body: Any): Any {
+  cond {
+    is-bytes(body) => {
+      text Str(body)
+      trimmed trim(text)
+      cond {
+        or(starts-with(trimmed, "{"), starts-with(trimmed, "[")) => {
+          parsed from-json(trimmed)
+          if(is-err(parsed), text, parsed)
+        }
+        => { text }
+      }
+    }
+
+    is-str(body) => {
+      trimmed trim(body)
+      cond {
+        or(starts-with(trimmed, "{"), starts-with(trimmed, "[")) => {
+          parsed from-json(trimmed)
+          if(is-err(parsed), body, parsed)
+        }
+        => { body }
+      }
+    }
+    => { body }
+  }
+}
+
+extract-error-type
+meta {no-doc: true}
+fn (body: Any): Str? {
+  cond {
+    not(is-map(body)) => { null }
+    => {
+      err-obj get(body, "error")
+      nested if(is-map(err-obj), non-blank(get(err-obj, "type")), null)
+      or(nested, non-blank(get(body, "type")))
+    }
+  }
+}
+
+extract-error-detail
+meta {no-doc: true}
+fn (body: Any): Str? {
+  cond {
+    is-map(body) => {
+      err-obj get(body, "error")
+      nested cond {
+        is-map(err-obj) => { non-blank(get(err-obj, "message")) }
+        is-str(err-obj) => { non-blank(err-obj) }
+        => { null }
+      }
+
+      or(nested, non-blank(get(body, "message")))
+    }
+
+    is-str(body) => {
+      trimmed non-blank(body)
+      cond {
+        is-null(trimmed) => { null }
+        gt(length(trimmed), 200) => { `${slice(trimmed, 0, 200)}...` }
+        => { trimmed }
+      }
+    }
+
+    => { null }
+  }
+}
+
+error-message
+meta {
+    doc: """
+    Format a one-line, PII-redacted summary message from an HTTP status and
+    decoded TalentLMS error body (`{error: {type, message}}`, `{message}`, or
+    plain text).
+
+    **Example**
+
+    ```hot
+    ::talentlms::api/error-message(400, {error: {type: "invalid_request_error", message: "The requested user does not exist"}})
+    // "talentlms: HTTP 400 [invalid_request_error]: The requested user does not exist"
+    ```
+    """
+}
+fn (status: Int, body: Any): Str {
+  err-type extract-error-type(body)
+  detail or(extract-error-detail(body), "no error details")
+  prefix if(is-some(err-type), `talentlms: HTTP ${status} [${err-type}]`, `talentlms: HTTP ${status}`)
+  `${prefix}: ${redact-text(detail)}`
+}
+
+HttpResponse -> HttpError
+meta {
+    doc: """
+    Coerce a non-2xx `HttpResponse` into a PII-redacted `HttpError`, lifting
+    TalentLMS's `error.type`, `error.message`, `Retry-After`, and
+    `X-RateLimit-*` headers.
+
+    **Example**
+
+    ```hot
+    resp ::hot::http/HttpResponse({status: 429, headers: {"Retry-After": "10"}, body: {error: {type: "api_error", message: "Rate limit exceeded"}}})
+    ::talentlms::api/HttpError(resp).retry-after  // 10
+    ```
+    """
+}
+fn (response: HttpResponse): HttpError {
+  headers redact-headers(or(response.headers, {}))
+  body redact(decode-body(response.body))
+  HttpError({
+    status: response.status,
+    headers: headers,
+    body: body,
+    message: error-message(response.status, body),
+    error-type: extract-error-type(body),
+    retry-after: parse-retry-after(headers),
+    rate-limit-limit: rate-limit-limit(headers),
+    rate-limit-remaining: rate-limit-remaining(headers),
+    rate-limit-reset: rate-limit-reset(headers)
+  })
+}
+
+plain-error
+meta {no-doc: true}
+fn (error: Result): Any {
+  payload if(is-err(error), err-value(error), error)
+  if(or(is-null(payload), is-str(payload)), payload, untype(payload))
+}
+
+error-status
+meta {
+    doc: """
+    The HTTP status of a failed call (an `HttpError`, `HttpResponse`, or a
+    `Result.Err` holding one), or `null` for transport or configuration errors.
+
+    **Example**
+
+    ```hot
+    ::talentlms::api/error-status(err({status: 429}))           // 429
+    ::talentlms::api/error-status(err("connection refused"))    // null
+    ```
+    """
+}
+fn (error: Result): Int? {
+  payload plain-error(error)
+  if(is-map(payload), get(payload, "status"), null)
+}
+
+retry-after
+meta {
+    doc: """
+    Extract the `Retry-After` delay in seconds from an `HttpError`, a
+    `Result.Err` holding one, an `HttpResponse`, a headers Map, or a raw value;
+    returns `null` when absent or non-numeric.
+
+    **Example**
+
+    ```hot
+    ::talentlms::api/retry-after(err({status: 429, retry-after: 15}))  // 15
+    ::talentlms::api/retry-after({"Retry-After": "8"})                 // 8
+    ```
+    """
+}
+fn (value: Result): Int? {
+  payload plain-error(value)
+  parsed cond {
+    is-map(payload) => {
+      direct get(payload, "retry-after")
+      cond {
+        is-some(direct) => { parse-int(direct) }
+        is-map(get(payload, "headers")) => { parse-retry-after(get(payload, "headers")) }
+        => { parse-retry-after(payload) }
+      }
+    }
+    => { parse-int(payload) }
+  }
+
+  if(and(is-some(parsed), gte(parsed, 0)), parsed, null)
+}
+
+is-retryable
+meta {
+    doc: """
+    True when a failed TalentLMS call is transient and worth retrying later:
+    HTTP 408, 429, 500, 502, 503, or 504.
+
+    **Example**
+
+    ```hot
+    ::talentlms::api/is-retryable(err({status: 429}))  // true
+    ::talentlms::api/is-retryable(err({status: 400}))  // false
+    ```
+    """
+}
+fn (error: Result): Bool {
+  status error-status(error)
+  and(is-some(status), in(status, RETRYABLE_STATUSES))
+}
+
+// ---------------------------------------------------------------------------
+// Domain, base URL, and auth
+// ---------------------------------------------------------------------------
+
+RequestOptions
+meta {
+    doc: """
+    Per-request options accepted as the optional trailing argument of every
+    API-calling function. A plain Map with the same keys works too.
+
+    - `api-key`: TalentLMS API key for this call (masked in call records)
+    - `domain`: TalentLMS subdomain (e.g. `"acme"` or `"acme.talentlms.com"`)
+    - `base-url`: explicit API base URL (overrides `domain`, e.g. for custom
+      portal domains or local test servers)
+
+    Passing `domain` or `base-url` requires `api-key` in the same `opts` so
+    context credentials are never sent to a custom host. Blank or null explicit
+    values return an `Err` and never fall back to context.
+
+    **Example**
+
+    ```hot
+    opts ::talentlms::api/RequestOptions({domain: "acme", api-key: "tlms_key_123"})
+    opts.domain  // "acme"
+    ```
+    """
+}
+type {
+    api-key: Str?,
+    domain: Str?,
+    base-url: Str?
+}
+
+normalize-domain
+meta {
+    doc: """
+    Reduce `"acme"`, `"acme.talentlms.com"`, `"https://acme.talentlms.com/"`,
+    or `"https://ACME.talentlms.com/api/v1"` to the bare lowercase handle
+    `"acme"`. Rejects non-TalentLMS hosts, userinfo, slashes, and invalid
+    characters so a bad value cannot route credentials to another host.
+
+    **Example**
+
+    ```hot
+    ::talentlms::api/normalize-domain("https://Acme.talentlms.com/api/v1")  // "acme"
+    ```
+    """
+}
+fn (domain: Str): Str {
+  stripped lowercase(trim(domain))
+    |> ::re/replace-all("^https?://", "")
+    |> ::re/replace-all("/.*$", "")
+    |> ::re/replace-all("\\.talentlms\\.com$", "")
+  cond {
+    ::re/is-match(stripped, "^[a-z0-9][a-z0-9-]*$") => { stripped }
+    => { err(`talentlms: domain must be a TalentLMS subdomain like "acme" or "acme.talentlms.com" (got '${domain}')`) }
+  }
+}
+
+domain-base-url
+meta {
+    doc: """
+    Build `https://{domain}.talentlms.com/api/v1` from a TalentLMS subdomain
+    handle or full `*.talentlms.com` host (see `normalize-domain`).
+
+    **Example**
+
+    ```hot
+    ::talentlms::api/domain-base-url("acme.talentlms.com")
+    // "https://acme.talentlms.com/api/v1"
+    ```
+    """
+}
+fn (domain: Str): Str {
+  handle normalize-domain(domain)
+  if(is-err(handle), handle, `https://${handle}.talentlms.com${API_PREFIX}`)
+}
+
+normalize-base-url
+meta {
+    doc: """
+    Validate and normalize an explicit TalentLMS `base-url`: requires an
+    `https://` or `http://` scheme with no userinfo, query, or fragment, strips
+    trailing slashes, and appends `/api/v1` if not already present.
+
+    **Example**
+
+    ```hot
+    ::talentlms::api/normalize-base-url("https://learn.acme.com/")
+    // "https://learn.acme.com/api/v1"
+
+    ::talentlms::api/normalize-base-url("https://acme.talentlms.com/api/v1/")
+    // "https://acme.talentlms.com/api/v1"
+    ```
+    """
+}
+fn (url: Str): Str {
+  trimmed strip-trailing-slashes(trim(url))
+  cond {
+    not(::re/is-match(trimmed, "(?i)^https?://[^\\s/?#@]+(?:/[^\\s?#]*)?$")) => {
+      err(`talentlms: base-url must be a valid http(s) URL without userinfo, query, or fragment (got '${url}')`)
+    }
+    => {
+      normalized cond {
+        starts-with(lowercase(trimmed), "https://") => { `https://${slice(trimmed, 8)}` }
+        => { `http://${slice(trimmed, 7)}` }
+      }
+
+      if(ends-with(normalized, API_PREFIX), normalized, `${normalized}${API_PREFIX}`)
+    }
+  }
+}
+
+origin-of
+meta {
+    doc: """
+    Extract the `scheme://host[:port]` origin from an `http(s)` URL.
+
+    **Example**
+
+    ```hot
+    ::talentlms::api/origin-of("https://acme.talentlms.com/api/v1/users")
+    // "https://acme.talentlms.com"
+    ```
+    """
+}
+fn (url: Str): Str {
+  found ::re/find(url, "(?i)^https?://[^/?#]+")
+  if(is-map(found), get(found, "match", url), url)
+}
+
+auth-header
+meta {
+    doc: """
+    TalentLMS HTTP Basic authorization header: your API key as the username and
+    an empty password (`Basic base64("{api-key}:")`).
+
+    **Example**
+
+    ```hot
+    ::talentlms::api/auth-header("tlms_key_123")
+    // "Basic dGxtc19rZXlfMTIzOg=="
+    ```
+    """
+}
+fn (api-key: Str): Str {
+  credentials `${api-key}:`
+  `Basic ${::b64/encode(Bytes(credentials))}`
+}
+
+blank-option
+meta {no-doc: true}
+fn (opts: Map, names: Vec): Str? {
+  find-first(names, (name) { and(in(name, keys(opts)), is-null(non-blank(get(opts, name)))) })
+}
+
+split-opts
+meta {
+    doc: """
+    Split a Map into `{params, opts}` by separating per-call credential/routing
+    keys (`api-key`, `domain`, `base-url`) from endpoint parameters. Blank or
+    null credential keys are preserved in `opts` so `resolve` rejects them
+    instead of falling back to context.
+
+    **Example**
+
+    ```hot
+    ::talentlms::api/split-opts({event_type: "user_signin", api-key: "k", domain: "acme"})
+    // {params: {event_type: "user_signin"}, opts: {api-key: "k", domain: "acme"}}
+    ```
+    """
+}
+fn (arg: Any): Map {
+  raw if(is-null(arg), {}, untype(arg))
+  opts filter-keys(raw, (k) { in(Str(k), OPT_KEYS) })
+  params filter-keys(raw, (k) { not(in(Str(k), OPT_KEYS)) })
+  {params: params, opts: opts}
+}
+
+resolve-from
+meta {
+    doc: """
+    Pure credential resolver: resolves `{base-url, origin, api-key,
+    authorization}` from per-call `options` over `ctx-values` (a Map of
+    `talentlms.*` context variables).
+
+    Security guarantees:
+    - Any of `api-key`, `domain`, or `base-url` present in `options` with a
+      blank or null value returns an `Err` naming the key (never falls back to
+      context).
+    - Passing `domain` or `base-url` in `options` without `api-key` returns an
+      `Err` so context secrets are never sent to a custom host.
+
+    **Example**
+
+    ```hot
+    creds ::talentlms::api/resolve-from({}, {"talentlms.domain": "acme", "talentlms.api.key": "tlms_key_123"})
+    creds.base-url       // "https://acme.talentlms.com/api/v1"
+    creds.authorization  // "Basic dGxtc19rZXlfMTIzOg=="
+    ```
+    """
+}
+fn (options: Any, ctx-values: Map): Map {
+  opts if(is-null(options), {}, untype(options))
+  blank blank-option(opts, OPT_KEYS)
+  url-key find-first(URL_OPT_KEYS, (name) { in(name, keys(opts)) })
+  has-opt-key in("api-key", keys(opts))
+
+  cond {
+    is-some(blank) => {
+      err(`talentlms: ${blank} is in the call's opts but is blank or null. Pass a value, or leave ${blank} out.`)
+    }
+
+    and(is-some(url-key), not(has-opt-key)) => {
+      err(`talentlms: ${url-key} is in the call's opts without api-key. Pass api-key with it. Context credentials are never sent to a per-call domain or base-url.`)
+    }
+
+    => {
+      api-key if(has-opt-key, non-blank(get(opts, "api-key")), non-blank(get(ctx-values, "talentlms.api.key")))
+      opt-base non-blank(get(opts, "base-url"))
+      opt-domain non-blank(get(opts, "domain"))
+      ctx-base non-blank(get(ctx-values, "talentlms.base.url"))
+      ctx-domain non-blank(get(ctx-values, "talentlms.domain"))
+
+      base cond {
+        is-some(opt-base) => { normalize-base-url(opt-base) }
+        is-some(opt-domain) => { domain-base-url(opt-domain) }
+        is-some(ctx-base) => { normalize-base-url(ctx-base) }
+        is-some(ctx-domain) => { domain-base-url(ctx-domain) }
+        => { null }
+      }
+
+      cond {
+        is-null(api-key) => {
+          err("talentlms: talentlms.api.key is not set. Add your TalentLMS API key in Context Variables, or pass {api-key: ...} in the call's opts.")
+        }
+
+        is-err(base) => { base }
+        is-null(base) => {
+          err("talentlms: talentlms.domain is not set. Add your TalentLMS subdomain (e.g. \"acme\" or \"acme.talentlms.com\") or talentlms.base.url in Context Variables, or pass {domain: ..., api-key: ...} in the call's opts.")
+        }
+
+        => {
+          {
+            base-url: base,
+            origin: origin-of(base),
+            api-key: api-key,
+            authorization: auth-header(api-key)
+          }
+        }
+      }
+    }
+  }
+}
+
+resolve
+meta {
+    ctx: {
+        "talentlms.api.key": {required: false},
+        "talentlms.domain": {required: false, secret: false},
+        "talentlms.base.url": {required: false, secret: false}
+    },
+    doc: """
+    Resolve `{base-url, origin, api-key, authorization}` for one call from
+    per-call `options` over context variables (see `resolve-from`). Marks both
+    the API key and encoded `Authorization` value as secrets via
+    `::hot::ctx/mark-secret`, and never writes `options` to context.
+
+    **Example**
+
+    ```hot
+    creds ::talentlms::api/resolve({domain: "tenant-b", api-key: "tlms_key_123"})
+    creds.base-url  // "https://tenant-b.talentlms.com/api/v1"
+    ```
+    """
+}
+fn
+(): Map {
+  resolve({})
+},
+(options: Any): Map {
+  opts if(is-null(options), {}, untype(options))
+  mark-if-present(get(opts, "api-key"))
+  ctx-key ::ctx/get("talentlms.api.key")
+  mark-if-present(ctx-key)
+  resolved resolve-from(opts, {
+    "talentlms.api.key": ctx-key,
+    "talentlms.domain": ::ctx/get("talentlms.domain"),
+    "talentlms.base.url": ::ctx/get("talentlms.base.url")
+  })
+  cond {
+    is-err(resolved) => { resolved }
+    => {
+      mark-if-present(resolved.authorization)
+      resolved
+    }
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Bodies, query strings, TalentLMS path-params, and URLs
+// ---------------------------------------------------------------------------
+
+compact
+meta {
+    doc: """
+    Recursively drop `null` values from Maps and Vectors so POST/PUT bodies
+    never send null values for unset optional fields. Preserves `false`, `0`,
+    and `""`.
+
+    **Example**
+
+    ```hot
+    ::talentlms::api/compact({first_name: "Ada", bio: null, active: false, tags: ["eng", null]})
+    // {first_name: "Ada", active: false, tags: ["eng"]}
+    ```
+    """
+}
+fn (value: Any): Any {
+  cond {
+    is-map(value) => {
+      reduce(keys(value), (acc, k) {
+        v get(value, k)
+        if(is-null(v), acc, assoc(acc, k, compact(v)))
+      }, {})
+    }
+
+    is-vec(value) => { map(filter(value, is-some), (item) { compact(item) }) }
+    => { value }
+  }
+}
+
+encode-path-pair
+meta {no-doc: true}
+fn (key: Any, value: Any): Str? {
+  k trim(Str(key))
+  cond {
+    is-null(value) => { null }
+    not(::re/is-match(k, "^[A-Za-z0-9_-]+$")) => {
+      err(`talentlms: invalid path parameter key '${k}'; nothing was sent`)
+    }
+    => { `${k}:${::uri/encode(Str(value))}` }
+  }
+}
+
+encode-pair-list
+meta {no-doc: true}
+fn (pairs: Vec, acc: Vec): Str {
+  cond {
+    is-empty(pairs) => { join(acc, ",") }
+    => {
+      pair first(pairs)
+      rest-pairs rest(pairs)
+      cond {
+        or(not(is-vec(pair)), lt(length(pair), 2)) => {
+          err("talentlms: path-params Vec entries must be [key, value] pairs; nothing was sent")
+        }
+        => {
+          encoded encode-path-pair(pair[0], pair[1])
+          cond {
+            is-err(encoded) => { encoded }
+            is-null(encoded) => { encode-pair-list(rest-pairs, acc) }
+            => { encode-pair-list(rest-pairs, concat(acc, [encoded])) }
+          }
+        }
+      }
+    }
+  }
+}
+
+path-params
+meta {
+    doc: """
+    Encode TalentLMS comma-separated `key:value,key2:value2` path segments
+    safely. Accepts either a `Vec` of `[key, value]` pairs (preserving order)
+    or a `Map` (sorting keys deterministically and omitting `null` values).
+    Validates each key against `^[A-Za-z0-9_-]+$` and percent-encodes every
+    value via `::hot::uri/encode` so slashes, commas, colons, and query
+    delimiters cannot inject extra path segments or parameters.
+
+    **Example**
+
+    ```hot
+    ::talentlms::api/path-params([["course_id", 7], ["user_id", 43]])
+    // "course_id:7,user_id:43"
+
+    ::talentlms::api/path-params({email: "ada@example.com", extra: null})
+    // "email:ada%40example.com"
+    ```
+    """
+}
+fn (pairs: Map | Vec): Str {
+  cond {
+    is-vec(pairs) => { encode-pair-list(pairs, []) }
+    is-map(pairs) => {
+      raw untype(pairs)
+      ordered map(sort(keys(raw)), (k) { [k, get(raw, k)] })
+      encode-pair-list(ordered, [])
+    }
+    => { err("talentlms: path-params requires a Map or Vec of [key, value] pairs; nothing was sent") }
+  }
+}
+
+form-encode
+meta {
+    doc: """
+    Recursively compact `params` (dropping `null` values) and encode them as a
+    deterministic `application/x-www-form-urlencoded` body string (`a=1&b=2`).
+    TalentLMS REST API v1 POST endpoints require form-encoded bodies.
+
+    **Example**
+
+    ```hot
+    ::talentlms::api/form-encode({user_id: "43", course_id: "7", role: null})
+    // "course_id=7&user_id=43"
+    ```
+    """
+}
+fn (params: Map): Str {
+  kept compact(untype(or(params, {})))
+  pairs map(sort(keys(kept)), (k) {
+    v get(kept, k)
+    text cond {
+      is-vec(v) => { join(map(v, (x) { Str(x) }), ",") }
+      is-map(v) => { to-json(v) }
+      => { Str(v) }
+    }
+    `${::uri/encode(Str(k))}=${::uri/encode(text)}`
+  })
+  join(pairs, "&")
+}
+
+query-string
+meta {
+    doc: """
+    Build a percent-encoded `?a=1&b=2` query string from `params`, dropping
+    `null` values. Returns `""` when nothing remains.
+
+    **Example**
+
+    ```hot
+    ::talentlms::api/query-string({page: 2, filter: null})  // "?page=2"
+    ::talentlms::api/query-string({})                       // ""
+    ```
+    """
+}
+fn (params: Map): Str {
+  encoded form-encode(params)
+  if(is-empty(encoded), "", `?${encoded}`)
+}
+
+seg
+meta {
+    doc: """
+    Percent-encode one URL path segment. Integers pass through as text.
+
+    **Example**
+
+    ```hot
+    ::talentlms::api/seg(42)         // "42"
+    ::talentlms::api/seg("12/../3")  // "12%2F..%2F3"
+    ```
+    """
+}
+fn (id: Any): Str {
+  ::uri/encode(Str(id))
+}
+
+require-id
+meta {
+    doc: """
+    Validate a required TalentLMS resource identifier (`Int` > 0 or non-blank
+    `Str`) and return its trimmed string form, or an `Err` naming `label`
+    without echoing input.
+
+    **Example**
+
+    ```hot
+    ::talentlms::api/require-id(43, "user id")         // "43"
+    is-err(::talentlms::api/require-id("", "user id")) // true
+    ```
+    """
+}
+fn (id: Any, label: Str): Str {
+  cond {
+    is-int(id) => {
+      if(gt(id, 0), Str(id), err(`talentlms: ${label} must be a positive integer; nothing was sent`))
+    }
+
+    is-str(id) => {
+      trimmed trim(id)
+      if(is-empty(trimmed), err(`talentlms: ${label} is required; nothing was sent`), trimmed)
+    }
+
+    => { err(`talentlms: ${label} is required; nothing was sent`) }
+  }
+}
+
+require-non-blank
+meta {
+    doc: """
+    Validate a required non-blank string value (such as an email, username, or
+    group key) and return its trimmed string form, or an `Err` naming `label`
+    without echoing PII.
+
+    **Example**
+
+    ```hot
+    ::talentlms::api/require-non-blank(" grp-key ", "group key")  // "grp-key"
+    is-err(::talentlms::api/require-non-blank("  ", "email"))     // true
+    ```
+    """
+}
+fn (value: Any, label: Str): Str {
+  cleaned non-blank(value)
+  if(is-null(cleaned), err(`talentlms: ${label} is required and cannot be blank; nothing was sent`), cleaned)
+}
+
+build-url
+meta {
+    doc: """
+    Resolve a relative TalentLMS API path (e.g. `"/users/id:43"`) against
+    `base-url` plus `query`, or validate a full URL against `base-url`'s origin
+    so credentials are never sent to another host.
+
+    **Example**
+
+    ```hot
+    ::talentlms::api/build-url("https://acme.talentlms.com/api/v1", "/users/id:43", {})
+    // "https://acme.talentlms.com/api/v1/users/id:43"
+    ```
+    """
+}
+fn (base-url: Str, path-or-url: Str, query: Map): Str {
+  base strip-trailing-slashes(trim(base-url))
+  origin origin-of(base)
+  origin-lower lowercase(origin)
+  target trim(path-or-url)
+  target-lower lowercase(target)
+  qs query-string(query)
+  cond {
+    is-empty(target) => { err("talentlms: request path cannot be empty") }
+    ::re/is-match(target, "(?i)^https?://") => {
+      cond {
+        or(starts-with(target-lower, `${origin-lower}/`), starts-with(target-lower, `${origin-lower}?`), eq(target-lower, origin-lower)) => {
+          if(is-empty(qs), target, `${target}${if(contains(target, "?"), `&${slice(qs, 1)}`, qs)}`)
+        }
+        => { err(`talentlms: URL is outside configured origin ${origin}`) }
+      }
+    }
+
+    => {
+      rel if(starts-with(target, "/"), target, `/${target}`)
+      `${base}${rel}${qs}`
+    }
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Requests & escape hatch
+// ---------------------------------------------------------------------------
+
+build-request
+meta {
+    doc: """
+    Build (without sending) an `HttpRequest` for a TalentLMS REST API v1 call.
+    Sets HTTP Basic auth (`{api-key}:`), `Accept: application/json`, and
+    `User-Agent`. When `body` is a non-empty Map, recursively compacts `null`
+    fields, form-encodes the body, and sets
+    `Content-Type: application/x-www-form-urlencoded` (as required by TalentLMS
+    API v1).
+
+    **Example**
+
+    ```hot
+    req ::talentlms::api/build-request("post", "https://acme.talentlms.com/api/v1/addusertocourse", {user_id: "43", course_id: "7", role: null}, "tlms_key_123")
+    req.method                    // "POST"
+    req.headers.Authorization     // "Basic dGxtc19rZXlfMTIzOg=="
+    get(req.headers, "Content-Type")  // "application/x-www-form-urlencoded"
+    req.body                      // "course_id=7&user_id=43"
+    ```
+    """
+}
+fn (method: Str, url: Str, body: Any, api-key: Str): HttpRequest {
+  encoded cond {
+    is-map(body) => { form-encode(body) }
+    is-str(body) => { body }
+    => { "" }
+  }
+
+  has-body not(is-empty(encoded))
+  base-headers {
+    Authorization: auth-header(api-key),
+    Accept: "application/json",
+    User-Agent: USER_AGENT
+  }
+
+  headers cond {
+    and(has-body, is-map(body)) => { {...base-headers, Content-Type: "application/x-www-form-urlencoded"} }
+    => { base-headers }
+  }
+
+  HttpRequest({
+    method: uppercase(method),
+    url: url,
+    headers: headers,
+    body: if(has-body, encoded, "")
+  })
+}
+
+response-body
+meta {
+    doc: """
+    Normalize a decoded 2xx response body: empty or whitespace-only text
+    becomes `null`; JSON strings or bytes are decoded; Maps and Vecs pass
+    through unchanged.
+
+    **Example**
+
+    ```hot
+    ::talentlms::api/response-body("")          // null
+    ::talentlms::api/response-body({id: "43"})  // {id: "43"}
+    ```
+    """
+}
+fn (body: Any): Any {
+  cond {
+    and(is-str(body), is-empty(trim(or(body, "")))) => { null }
+    => { decode-body(body) }
+  }
+}
+
+send-raw
+meta {
+    doc: """
+    Send one TalentLMS request relative to `/api/v1` and return the full
+    `HttpResponse` on 2xx, `Err(HttpError)` on non-2xx, or the transport `Err`.
+
+    **Example**
+
+    ```hot
+    resp ::talentlms::api/send-raw("GET", "/siteinfo", {}, null, {})
+    if(is-err(resp), ::talentlms::api/error-status(resp), resp.status)
+    ```
+    """
+}
+fn
+(method: Str, path: Str, query: Map, body: Any): HttpResponse {
+  send-raw(method, path, query, body, {})
+},
+(method: Str, path: Str, query: Map, body: Any, opts: Map): HttpResponse {
+  creds resolve(opts)
+  cond {
+    is-err(creds) => { creds }
+    => {
+      url build-url(creds.base-url, path, query)
+      cond {
+        is-err(url) => { url }
+        => {
+          response ::hot::http/request(build-request(method, url, body, creds.api-key))
+          cond {
+            is-err(response) => { response }
+            is-ok-response(response) => { response }
+            => { err(HttpError(response)) }
+          }
+        }
+      }
+    }
+  }
+}
+
+send
+meta {
+    doc: """
+    Send one TalentLMS REST API v1 request: `path` is relative to `/api/v1`,
+    `query` becomes the URL query string, and a Map `body` becomes the
+    compacted `application/x-www-form-urlencoded` body (`null` sends none).
+    Returns the decoded response body on 2xx (`null` when empty) or
+    `Err(HttpError)` on non-2xx.
+
+    **Example**
+
+    ```hot
+    site ::talentlms::api/send("GET", "/siteinfo", {}, null, {})
+    if(is-err(site), ::talentlms::api/error-status(site), site.domain_name)
+    ```
+    """
+}
+fn
+(method: Str, path: Str, query: Map, body: Any): Any {
+  send(method, path, query, body, {})
+},
+(method: Str, path: Str, query: Map, body: Any, opts: Map): Any {
+  response send-raw(method, path, query, body, opts)
+  cond {
+    is-err(response) => { response }
+    => { response-body(response.body) }
+  }
+}
+
+call
+meta {
+    doc: """
+    Low-level escape hatch for any TalentLMS REST API v1 endpoint by `path`
+    (relative to `/api/v1`, such as `"/ratelimit"`,
+    `"/gettestanswers/test_id:5,user_id:43"`, or `"/createcourse"`). For `GET`
+    and `DELETE`, `params` becomes the query string; for `POST`, `PUT`, and
+    `PATCH`, `params` becomes the compacted form-urlencoded body.
+
+    **Example**
+
+    ```hot
+    ::talentlms::api/call("GET", "/ratelimit")
+    ::talentlms::api/call("POST", "/addusertocourse", {user_id: "43", course_id: "7", role: "learner"})
+    ```
+    """
+}
+fn
+(method: Str, path: Str): Any {
+  call(method, path, {}, {})
+},
+(method: Str, path: Str, params: Map): Any {
+  call(method, path, params, {})
+},
+(method: Str, path: Str, params: Map, opts: Map): Any {
+  m uppercase(method)
+  in-query or(eq(m, "GET"), eq(m, "DELETE"))
+  send(m, path, if(in-query, params, {}), if(in-query, null, params), opts)
+}
+
+// ---------------------------------------------------------------------------
+// Pagination helper
+// ---------------------------------------------------------------------------
+
+next-page
+meta {
+    doc: """
+    Determine the next 1-based page number from a paginated response envelope
+    (`next_page`, `current_page < total_pages`, `pagination.current_page <
+    pagination.total_pages`, or `has_more: true`), else `null`.
+
+    **Example**
+
+    ```hot
+    ::talentlms::api/next-page({current_page: 1, total_pages: 3}, 1)  // 2
+    ::talentlms::api/next-page({current_page: 3, total_pages: 3}, 3)  // null
+    ```
+    """
+}
+fn (response: Any, current: Int): Int? {
+  cond {
+    not(is-map(response)) => { null }
+    => {
+      pg get(response, "pagination")
+      explicit parse-int(or(get(response, "next_page"), if(is-map(pg), get(pg, "next_page"), null)))
+      cur parse-int(or(get(response, "current_page"), if(is-map(pg), get(pg, "current_page"), null)))
+      tot parse-int(or(get(response, "total_pages"), if(is-map(pg), get(pg, "total_pages"), null)))
+      has-more eq(or(get(response, "has_more"), if(is-map(pg), get(pg, "has_more"), false)), true)
+      cond {
+        and(is-some(explicit), gt(explicit, current)) => { explicit }
+        and(is-some(cur), is-some(tot), lt(cur, tot)) => { add(current, 1) }
+        has-more => { add(current, 1) }
+        => { null }
+      }
+    }
+  }
+}
+
+collect-pages-loop
+meta {no-doc: true}
+fn (fetch: Fn, items-key: Str?, page-number: Int, limit: Int, acc: Vec): Vec {
+  page fetch(page-number)
+  cond {
+    is-err(page) => { page }
+    => {
+      items cond {
+        is-vec(page) => { page }
+        and(is-map(page), is-some(items-key)) => {
+          raw get(page, items-key)
+          if(is-vec(raw), raw, [])
+        }
+
+        is-map(page) => {
+          raw or(get(page, "data"), get(page, "items"))
+          if(is-vec(raw), raw, [])
+        }
+        => { [] }
+      }
+
+      combined concat(acc, items)
+      next-pg cond {
+        is-map(page) => { next-page(page, page-number) }
+        is-vec(page) => { if(is-empty(items), null, add(page-number, 1)) }
+        => { null }
+      }
+
+      cond {
+        gte(length(combined), limit) => { slice(combined, 0, limit) }
+        is-empty(items) => { combined }
+        is-null(next-pg) => { combined }
+        gte(page-number, MAX_PAGES) => { combined }
+        => { collect-pages-loop(fetch, items-key, next-pg, limit, combined) }
+      }
+    }
+  }
+}
+
+collect-pages
+meta {
+    doc: """
+    Collect up to `limit` items across pages from a `fetch(page-number)`
+    function (starting at page `1`). Works with both array-returning endpoints
+    (stopping on an empty page) and Map-enveloped pages (extracting `items-key`
+    or `data`/`items` and checking `next-page`). Stops immediately on the first
+    `Err` or at `MAX_PAGES`.
+
+    **Example**
+
+    ```hot
+    ::talentlms::api/collect-pages((n) { {data: [n], current_page: n, total_pages: 3} }, "data", 10)
+    // [1, 2, 3]
+    ```
+    """
+}
+fn
+(fetch: Fn, limit: Int): Vec {
+  if(lte(limit, 0), [], collect-pages-loop(fetch, null, 1, limit, []))
+},
+(fetch: Fn, items-key: Str, limit: Int): Vec {
+  if(lte(limit, 0), [], collect-pages-loop(fetch, items-key, 1, limit, []))
+}

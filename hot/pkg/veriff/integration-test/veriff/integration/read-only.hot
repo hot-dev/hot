@@ -1,0 +1,50 @@
+::veriff::integration ns
+meta ["test"]
+
+// =============================================================================
+// Integration smoke tests (live Veriff testing integration, read-only)
+// =============================================================================
+// Requires VERIFF_API_KEY and VERIFF_SHARED_SECRET.
+// Optional: VERIFF_BASE_URL, VERIFF_TEST_SESSION_ID.
+// Every test only reads. Without credentials, each test records a skip and
+// passes.
+
+::ctx ::veriff::integration::ctx
+::api ::veriff::api
+::sessions ::veriff::sessions
+
+test-unknown-session-returns-http-error
+meta ["test"]
+fn () {
+  cond {
+    not(::ctx/configured()) => { ::ctx/skip("VERIFF_API_KEY and VERIFF_SHARED_SECRET are not set") }
+    => {
+      res ::sessions/get-decision("00000000-0000-0000-0000-000000000000")
+      assert(is-err(res), "unknown session returns Err(HttpError)")
+      status ::api/error-status(res)
+      assert(is-int(status), "error includes HTTP status code")
+    }
+  }
+}
+
+test-read-existing-session
+meta ["test"]
+fn () {
+  sid ::ctx/test-session-id()
+  cond {
+    not(::ctx/configured()) => { ::ctx/skip("VERIFF_API_KEY and VERIFF_SHARED_SECRET are not set") }
+    is-null(sid) => { ::ctx/skip("VERIFF_TEST_SESSION_ID is not set") }
+    => {
+      decision ::sessions/get-decision(sid)
+      assert(is-map(decision), "get-decision returns a Map")
+      parsed ::sessions/parse-decision(decision)
+      assert(is-str(parsed.outcome), "parse-decision returns a normalized outcome")
+
+      attempts ::sessions/list-attempts(sid)
+      assert(is-map(attempts), "list-attempts returns a Map")
+
+      media ::sessions/list-media(sid)
+      assert(is-map(media), "list-media returns a Map")
+    }
+  }
+}

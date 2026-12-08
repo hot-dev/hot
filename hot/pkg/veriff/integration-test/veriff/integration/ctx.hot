@@ -1,0 +1,36 @@
+::veriff::integration::ctx ns
+
+::env ::hot::env
+
+// Settings for the veriff integration suite. Unset environment variables are
+// omitted completely so absent credentials behave as if never configured.
+::hot::ctx/set(filter-vals({
+    "veriff.api.key": ::env/get("VERIFF_API_KEY", ""),
+    "veriff.shared.secret": ::env/get("VERIFF_SHARED_SECRET", ""),
+    "veriff.base.url": ::env/get("VERIFF_BASE_URL", "")
+}, (v) { not(is-empty(v)) }))
+
+configured
+meta {doc: """True when both `VERIFF_API_KEY` and `VERIFF_SHARED_SECRET` are set."""}
+fn (): Bool {
+  and(
+    is-some(::hot::ctx/get("veriff.api.key")),
+    is-some(::hot::ctx/get("veriff.shared.secret"))
+  )
+}
+
+test-session-id
+meta {
+    doc: """Optional `VERIFF_TEST_SESSION_ID` for live session read tests, or `null`."""
+}
+fn (): Str? {
+  sid trim(::env/get("VERIFF_TEST_SESSION_ID", ""))
+  if(is-empty(sid), null, sid)
+}
+
+skip
+meta {doc: """Record a skip and pass."""}
+fn (why: Str): Bool {
+  println(`veriff integration: ${why} - skipping`)
+  assert(true, `skipped: ${why}`)
+}

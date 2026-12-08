@@ -1,0 +1,596 @@
+::snowflake::statements ns
+meta {
+    doc: """
+    Snowflake SQL REST API v2 statement execution, async submission,
+    status/partition retrieval, cancellation, and multi-partition row
+    materialization.
+
+    - `POST /api/v2/statements` — `execute`, `execute-async`
+    - `GET /api/v2/statements/{statementHandle}` — `get-statement`
+    - `POST /api/v2/statements/{statementHandle}/cancel` — `cancel-statement`
+    - High-level query helper — `query` (executes, collects all partitions
+      `0..N-1` via `collect-partitions`, and decodes typed rows via
+      `::snowflake::rows/decode-rows`)
+
+    Every API-calling function accepts an optional trailing `opts` Map for
+    per-call credentials (`pat`, `oauth-token`, `refresh-token`, or
+    `keypair-jwt`) as well as execution options (`database`, `schema`,
+    `warehouse`, `role`, `timeout`, `bindings`, `parameters`, `nullable`,
+    `request-id`, `retry`).
+    """
+}
+
+::api ::snowflake::api
+::auth ::snowflake::auth
+::rows ::snowflake::rows
+
+HttpResponse ::hot::http/HttpResponse
+is-ok-response ::hot::http/is-ok-response
+seg ::snowflake::api/seg
+
+// ---------------------------------------------------------------------------
+// Constants
+// ---------------------------------------------------------------------------
+
+STATEMENTS_PATH
+meta {
+    doc: """Snowflake SQL REST API v2 statements endpoint path: `"/api/v2/statements"`."""
+}
+"/api/v2/statements"
+
+ASYNC_RUNNING_CODE
+meta {
+    doc: """Snowflake SQL API v2 status code returned on HTTP 202 while a statement is still running: `"333334"`."""
+}
+"333334"
+
+MAX_PARTITIONS
+meta {
+    doc: """Safety cap on the number of result partitions `collect-partitions` will fetch in one call (`1000`)."""
+}
+1000
+
+// ---------------------------------------------------------------------------
+// Pure path, query, body & status helpers
+// ---------------------------------------------------------------------------
+
+statement-path
+meta {
+    doc: """
+    Build the path for checking status or fetching a partition of a
+    statement: `/api/v2/statements/{statementHandle}`.
+
+    **Example**
+
+    ```hot
+    ::snowflake::statements/statement-path("019c06a4-0000-df4f-0000-00100006589e")
+    // "/api/v2/statements/019c06a4-0000-df4f-0000-00100006589e"
+    ```
+    """
+}
+fn (handle: Str): Str {
+  trimmed if(is-str(handle), trim(handle), "")
+  cond {
+    is-empty(trimmed) => { err("snowflake: statementHandle cannot be blank") }
+    => { `${STATEMENTS_PATH}/${seg(trimmed)}` }
+  }
+}
+
+cancel-path
+meta {
+    doc: """
+    Build the path for canceling a running statement:
+    `/api/v2/statements/{statementHandle}/cancel`.
+
+    **Example**
+
+    ```hot
+    ::snowflake::statements/cancel-path("019c06a4-0000-df4f-0000-00100006589e")
+    // "/api/v2/statements/019c06a4-0000-df4f-0000-00100006589e/cancel"
+    ```
+    """
+}
+fn (handle: Str): Str {
+  base statement-path(handle)
+  if(is-err(base), base, `${base}/cancel`)
+}
+
+non-blank
+meta {no-doc: true}
+fn (value: Any): Str? {
+  if(and(is-str(value), not(is-blank(value))), trim(value), null)
+}
+
+build-statement-body
+meta {
+    doc: """
+    Build the JSON request body for `POST /api/v2/statements` from `sql`
+    and `opts`: `statement`, plus optional `timeout`, `database`, `schema`,
+    `warehouse`, `role`, compacted `parameters`, and `bindings` (converted
+    via `::snowflake::rows/bindings` while preserving explicit SQL `NULL`
+    values `{type: "TEXT", value: null}`). Unset optional fields are
+    omitted so JSON `null` is never sent for them.
+
+    **Example**
+
+    ```hot
+    ::snowflake::statements/build-statement-body(
+      "SELECT * FROM orders WHERE id = ?",
+      {database: "APP", warehouse: "COMPUTE_WH", schema: null, bindings: [42]}
+    )
+    // {
+    //   statement: "SELECT * FROM orders WHERE id = ?",
+    //   database: "APP",
+    //   warehouse: "COMPUTE_WH",
+    //   bindings: {"1": {type: "FIXED", value: "42"}}
+    // }
+    ```
+    """
+}
+fn
+(sql: Str): Map {
+  build-statement-body(sql, {})
+},
+(sql: Str, opts: Map): Map {
+  o untype(opts)
+  trimmed if(is-str(sql), trim(sql), "")
+  cond {
+    is-empty(trimmed) => { err("snowflake: SQL statement cannot be blank") }
+    => {
+      raw-params get(o, "parameters")
+      compacted-params if(is-map(raw-params), ::api/compact(untype(raw-params)), null)
+      raw-bindings get(o, "bindings")
+      built-bindings if(is-some(raw-bindings), ::rows/bindings(raw-bindings), null)
+      cond {
+        is-err(built-bindings) => { built-bindings }
+        => {
+          base ::api/compact({
+            statement: sql,
+            timeout: get(o, "timeout"),
+            database: non-blank(get(o, "database")),
+            schema: non-blank(get(o, "schema")),
+            warehouse: non-blank(get(o, "warehouse")),
+            role: non-blank(get(o, "role")),
+            parameters: if(and(is-map(compacted-params), not(is-empty(compacted-params))), compacted-params, null)
+          })
+          if(and(is-map(built-bindings), not(is-empty(built-bindings))), assoc(base, "bindings", built-bindings), base)
+        }
+      }
+    }
+  }
+}
+
+build-statement-query
+meta {
+    doc: """
+    Build the query parameter Map for `POST /api/v2/statements`: optional
+    `async`, `nullable`, `requestId` (accepting `request-id` or
+    `requestId`), and `retry` (idempotent resubmission paired with
+    `requestId`).
+
+    **Example**
+
+    ```hot
+    ::snowflake::statements/build-statement-query({async: true, request-id: "req-1", retry: true})
+    // {async: true, requestId: "req-1", retry: true}
+    ```
+    """
+}
+fn (opts: Map): Map {
+  o untype(opts)
+  filter-vals({
+    async: get(o, "async"),
+    nullable: get(o, "nullable"),
+    requestId: or(non-blank(get(o, "request-id")), non-blank(get(o, "requestId"))),
+    retry: get(o, "retry")
+  }, is-some)
+}
+
+build-get-query
+meta {
+    doc: """
+    Build the query parameter Map for `GET /api/v2/statements/{handle}`:
+    optional `partition` (0-based index) and `requestId`.
+
+    **Example**
+
+    ```hot
+    ::snowflake::statements/build-get-query(2, {request-id: "req-1"})
+    // {partition: 2, requestId: "req-1"}
+    ```
+    """
+}
+fn
+(partition: Int?): Map {
+  build-get-query(partition, {})
+},
+(partition: Int?, opts: Map): Map {
+  o untype(opts)
+  filter-vals({
+    partition: partition,
+    requestId: or(non-blank(get(o, "request-id")), non-blank(get(o, "requestId")))
+  }, is-some)
+}
+
+is-running
+meta {
+    doc: """
+    True when a Snowflake statement response indicates execution is still
+    in progress: HTTP `202` (`HttpResponse` or Map with `status: 202`),
+    Snowflake code `"333334"`, or a status envelope with
+    `statementStatusUrl` and no `data` / `resultSetMetaData`.
+
+    **Example**
+
+    ```hot
+    ::snowflake::statements/is-running({code: "333334", statementHandle: "h1", statementStatusUrl: "/api/v2/statements/h1"})
+    // true
+    ::snowflake::statements/is-running({code: "090001", data: [["1"]]})
+    // false
+    ```
+    """
+}
+fn (response: Any): Bool {
+  cond {
+    is-null(response) => { false }
+    => {
+      r untype(response)
+      cond {
+        not(is-map(r)) => { false }
+        eq(get(r, "status"), 202) => { true }
+        eq(Str(or(get(r, "code"), "")), ASYNC_RUNNING_CODE) => { true }
+        and(
+          is-some(non-blank(get(r, "statementStatusUrl"))),
+          is-null(get(r, "data")),
+          is-null(get(r, "resultSetMetaData"))
+        ) => { true }
+        => { false }
+      }
+    }
+  }
+}
+
+extract-partition-rows
+meta {
+    doc: """
+    Extract the 2D `data` rows array from a Snowflake partition response
+    (supports both `{data: [[...], ...]}` and a bare `[[...], ...]` JSON
+    array).
+
+    **Example**
+
+    ```hot
+    ::snowflake::statements/extract-partition-rows({data: [["1", "a"]]})  // [["1", "a"]]
+    ::snowflake::statements/extract-partition-rows([["1", "a"]])  // [["1", "a"]]
+    ```
+    """
+}
+fn (partition-response: Any): Vec {
+  cond {
+    is-vec(partition-response) => { partition-response }
+    and(is-map(partition-response), is-vec(get(partition-response, "data"))) => {
+      get(partition-response, "data")
+    }
+    => { [] }
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Multi-partition collection (pure driver over a fetcher fn)
+// ---------------------------------------------------------------------------
+
+collect-partitions-loop
+meta {no-doc: true}
+fn (meta: Any, fetch-partition: Fn, next-idx: Int, total: Int, limit: Int?, acc: Vec): Vec {
+  cond {
+    and(is-some(limit), gte(length(acc), or(limit, 0))) => { slice(acc, 0, limit) }
+    gte(next-idx, total) => { acc }
+    gte(next-idx, MAX_PARTITIONS) => { acc }
+    => {
+      part fetch-partition(next-idx)
+      cond {
+        is-err(part) => { part }
+        => {
+          decoded ::rows/decode-rows(meta, extract-partition-rows(part))
+          combined concat(acc, decoded)
+          cond {
+            and(is-some(limit), gte(length(combined), or(limit, 0))) => { slice(combined, 0, limit) }
+            => { collect-partitions-loop(meta, fetch-partition, add(next-idx, 1), total, limit, combined) }
+          }
+        }
+      }
+    }
+  }
+}
+
+collect-partitions
+meta {
+    doc: """
+    Collect and decode all result rows across Snowflake partitions
+    `0..N-1` starting from an `initial` (partition 0) statement response
+    and a `fetch-partition(partition-index)` function.
+
+    - Returns an `Err` if `initial` is still running (`is-running(initial)`,
+      HTTP 202 / code `"333334"`), carrying `statement-handle` and
+      `statement-status-url` so callers can poll with `get-statement`.
+    - Decodes partition 0 and every subsequent partition using partition
+      0's `resultSetMetaData.rowType` (Snowflake omits `resultSetMetaData`
+      on partitions `>= 1`).
+    - Optional 3rd argument `limit` caps the total number of returned rows
+      and stops fetching additional partitions once reached.
+    - Propagates the first `Err` returned by `fetch-partition`.
+
+    **Example**
+
+    ```hot
+    p0 {
+      resultSetMetaData: {
+        rowType: [{name: "ID", type: "fixed", scale: 0}],
+        partitionInfo: [{rowCount: 1}, {rowCount: 1}]
+      },
+      data: [["1"]]
+    }
+    ::snowflake::statements/collect-partitions(p0, (idx) { {data: [["2"]]} })
+    // [{ID: 1}, {ID: 2}]
+    ```
+    """
+}
+fn
+(initial: Map, fetch-partition: Fn): Vec {
+  collect-partitions(initial, fetch-partition, null)
+},
+(initial: Map, fetch-partition: Fn, limit: Int?): Vec {
+  cond {
+    is-running(initial) => {
+      err({
+        message: "snowflake: statement is still executing asynchronously (HTTP 202 / code 333334); poll get-statement with statementHandle",
+        code: or(get(initial, "code"), ASYNC_RUNNING_CODE),
+        statement-handle: get(initial, "statementHandle"),
+        statement-status-url: get(initial, "statementStatusUrl")
+      })
+    }
+
+    and(is-some(limit), lte(or(limit, 0), 0)) => { [] }
+    => {
+      meta get(initial, "resultSetMetaData")
+      total ::rows/partition-count(initial)
+      p0 ::rows/decode-rows(meta, get(initial, "data"))
+      cond {
+        and(is-some(limit), gte(length(p0), or(limit, 0))) => { slice(p0, 0, limit) }
+        lte(total, 1) => { p0 }
+        => { collect-partitions-loop(meta, fetch-partition, 1, total, limit, p0) }
+      }
+    }
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Response handling helper
+// ---------------------------------------------------------------------------
+
+unwrap-statement-response
+meta {no-doc: true}
+fn (response: Result): Any {
+  cond {
+    is-err(response) => { response }
+    is-ok-response(response) => {
+      decoded ::api/decode-response-body(response)
+      cond {
+        is-err(decoded) => { decoded }
+        and(eq(response.status, 202), is-map(decoded), is-null(get(decoded, "code"))) => {
+          assoc(decoded, "code", ASYNC_RUNNING_CODE)
+        }
+        => { decoded }
+      }
+    }
+    => { err(::api/HttpError(response)) }
+  }
+}
+
+// ---------------------------------------------------------------------------
+// API functions
+// ---------------------------------------------------------------------------
+
+execute
+meta {
+    doc: """
+    `POST /api/v2/statements` — Submit a SQL statement for execution.
+
+    Returns the decoded Snowflake statement response Map:
+    - HTTP 200 (completed within 45s): `{resultSetMetaData, data, code: "090001", statementHandle, message, sqlState, ...}`
+    - HTTP 202 (still running or `async: true`): `{code: "333334", statementHandle, statementStatusUrl, message}` — test with `is-running`.
+    - Non-2xx: `err(HttpError)` with `code`, `sql-state`, `statement-handle`, and `retry-after`.
+
+    `opts` accepts execution fields (`database`, `schema`, `warehouse`,
+    `role`, `timeout`, `bindings`, `parameters`, `async`, `nullable`,
+    `request-id`, `retry`) and per-call credentials (`pat`, `oauth-token`,
+    `refresh-token`, or key-pair JWT fields). Default `database`, `schema`,
+    `warehouse`, and `role` from Context Variables are applied when not
+    overridden.
+
+    **Example**
+
+    ```hot
+    res ::snowflake::statements/execute(
+      "SELECT ID, NAME FROM CUSTOMERS WHERE REGION = ?",
+      {warehouse: "COMPUTE_WH", bindings: ["US"]}
+    )
+    ::snowflake::rows/decode-rows(res)
+    ```
+    """
+}
+fn
+(sql: Str): Map {
+  execute(sql, {})
+},
+(sql: Str, opts: Map): Map {
+  o untype(opts)
+  sess ::auth/session(o)
+  cond {
+    is-err(sess) => { sess }
+    => {
+      merged {
+        ...o,
+        database: or(non-blank(get(o, "database")), sess.database),
+        schema: or(non-blank(get(o, "schema")), sess.schema),
+        warehouse: or(non-blank(get(o, "warehouse")), sess.warehouse),
+        role: or(non-blank(get(o, "role")), sess.role)
+      }
+
+      body build-statement-body(sql, merged)
+      cond {
+        is-err(body) => { body }
+        => {
+          query build-statement-query(o)
+          response ::api/send-with-session("POST", STATEMENTS_PATH, query, body, {compact: false}, sess)
+          unwrap-statement-response(response)
+        }
+      }
+    }
+  }
+}
+
+execute-async
+meta {
+    doc: """
+    `POST /api/v2/statements?async=true` — Submit a SQL statement
+    asynchronously. Returns immediately with HTTP 202 status metadata
+    (`{code: "333334", statementHandle, statementStatusUrl, message}`) so
+    you can poll `get-statement(handle)` or cancel with
+    `cancel-statement(handle)`.
+
+    **Example**
+
+    ```hot
+    submitted ::snowflake::statements/execute-async(
+      "CALL RUN_NIGHTLY_ROLLUP()",
+      {warehouse: "ETL_WH"}
+    )
+    submitted.statementHandle
+    ```
+    """
+}
+fn
+(sql: Str): Map {
+  execute-async(sql, {})
+},
+(sql: Str, opts: Map): Map {
+  execute(sql, assoc(untype(opts), "async", true))
+}
+
+get-statement
+meta {
+    doc: """
+    `GET /api/v2/statements/{statementHandle}` — Check execution status or
+    fetch a specific result partition (`partition`: 0-based index, `null`
+    for status / partition 0). Transparently decompresses `Content-Encoding:
+    gzip` partition responses.
+
+    Returns the decoded response Map (or row array on partitions `>= 1`),
+    or `err(HttpError)` on non-2xx. Test with `is-running` to see whether
+    an async query is still executing (HTTP 202 / code `"333334"`).
+
+    **Example**
+
+    ```hot
+    status ::snowflake::statements/get-statement("019c06a4-0000-df4f-0000-00100006589e")
+    part1 ::snowflake::statements/get-statement("019c06a4-0000-df4f-0000-00100006589e", 1)
+    ```
+    """
+}
+fn
+(handle: Str): Any {
+  get-statement(handle, null, {})
+},
+(handle: Str, partition: Int?): Any {
+  get-statement(handle, partition, {})
+},
+(handle: Str, partition: Int?, opts: Map): Any {
+  o untype(opts)
+  path statement-path(handle)
+  cond {
+    is-err(path) => { path }
+    => {
+      query build-get-query(partition, o)
+      response ::api/send-raw("GET", path, query, null, {}, o)
+      unwrap-statement-response(response)
+    }
+  }
+}
+
+cancel-statement
+meta {
+    doc: """
+    `POST /api/v2/statements/{statementHandle}/cancel` — Request best-effort
+    cancellation of a running SQL statement. Optional `opts.request-id` sets
+    the `requestId` query parameter.
+
+    **Example**
+
+    ```hot
+    ::snowflake::statements/cancel-statement("019c06a4-0000-df4f-0000-00100006589e")
+    ```
+    """
+}
+fn
+(handle: Str): Map {
+  cancel-statement(handle, {})
+},
+(handle: Str, opts: Map): Map {
+  o untype(opts)
+  path cancel-path(handle)
+  cond {
+    is-err(path) => { path }
+    => {
+      req-id or(non-blank(get(o, "request-id")), non-blank(get(o, "requestId")))
+      query if(is-some(req-id), {requestId: req-id}, {})
+      response ::api/send-raw("POST", path, query, null, {}, o)
+      unwrap-statement-response(response)
+    }
+  }
+}
+
+query
+meta {
+    doc: """
+    Execute a SQL statement synchronously, collect all result partitions
+    (`0..N-1`), and return a `Vec<Map>` of decoded rows keyed by column
+    name (using `::snowflake::rows/decode-rows`).
+
+    `opts` accepts all `execute` options (`bindings`, `database`, `schema`,
+    `warehouse`, `role`, `timeout`, `parameters`, `request-id`, `retry`),
+    optional `limit` (`Int?`, maximum rows to materialize), and per-call
+    credentials. If Snowflake returns HTTP 202 (query exceeded the 45s
+    synchronous wait), returns an `Err` carrying `statement-handle` and
+    `statement-status-url` so the caller can poll `get-statement`.
+
+    **Example**
+
+    ```hot
+    rows ::snowflake::statements/query(
+      "SELECT ID, AMOUNT, ACTIVE FROM ORDERS WHERE STATUS = ?",
+      {bindings: ["PAID"], warehouse: "COMPUTE_WH", limit: 100}
+    )
+    first(rows).AMOUNT
+    ```
+    """
+}
+fn
+(sql: Str): Vec {
+  query(sql, {})
+},
+(sql: Str, opts: Map): Vec {
+  o untype(opts)
+  initial execute(sql, o)
+  cond {
+    is-err(initial) => { initial }
+    => {
+      handle get(initial, "statementHandle")
+      part-opts ::auth/auth-opts(o)
+      limit get(o, "limit")
+      collect-partitions(initial, (p) {
+        get-statement(handle, p, part-opts)
+      }, limit)
+    }
+  }
+}

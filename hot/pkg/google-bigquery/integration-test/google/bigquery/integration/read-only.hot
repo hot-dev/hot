@@ -1,0 +1,58 @@
+::google::bigquery::integration ns
+meta ["test"]
+
+// =============================================================================
+// Integration smoke tests (live, read-only)
+// =============================================================================
+// Set GOOGLE_BIGQUERY_PROJECT_ID and GOOGLE_SERVICE_ACCOUNT (or
+// GOOGLE_ACCESS_TOKEN). Without them, tests record a skip and pass cleanly.
+
+::ctx ::google::bigquery::integration::ctx
+::datasets ::google::bigquery::datasets
+::jobs ::google::bigquery::jobs
+::rows ::google::bigquery::rows
+
+test-read-only-query-dry-run-and-listing
+meta ["test"] fn () {
+    cond {
+        not(::ctx/configured()) => {
+            ::ctx/skip("GOOGLE_BIGQUERY_PROJECT_ID and GOOGLE_SERVICE_ACCOUNT/GOOGLE_ACCESS_TOKEN are not set")
+        }
+        => {
+            // 1. Zero-byte dry run
+            est ::jobs/dry-run("SELECT 1 AS n")
+            assert(not(is-err(est)), `dry-run failed: ${if-err(est, (e) { err-message(e) })}`)
+            assert-eq(true, est.job-complete)
+            assert-eq(0, est.total-bytes-processed)
+
+            // 2. Parameterized GoogleSQL query with typed row decoding
+            sql """
+                SELECT
+                  @greeting AS greeting,
+                  @count AS count,
+                  CAST('123.45' AS NUMERIC) AS amount,
+                  STRUCT('ok' AS status, [1, 2] AS nums) AS details
+                """
+            res ::jobs/query-all(sql, {
+                queryParameters: [
+                    ::rows/query-parameter("greeting", "STRING", "hello"),
+                    ::rows/query-parameter("count", "INT64", 42)
+                ]
+            })
+            assert(not(is-err(res)), `query-all failed: ${if-err(res, (e) { err-message(e) })}`)
+            assert-eq(1, length(res.rows))
+            row first(res.rows)
+            assert-eq("hello", row.greeting)
+            assert-eq(42, row.count)
+            assert-eq(Dec("123.45"), row.amount)
+            assert-eq({status: "ok", nums: [1, 2]}, row.details)
+
+            // 3. Read-only dataset and job listings
+            ds ::datasets/list-datasets({maxResults: 5})
+            assert(not(is-err(ds)), `list-datasets failed: ${if-err(ds, (e) { err-message(e) })}`)
+
+            js ::jobs/list-jobs({maxResults: 5})
+            assert(not(is-err(js)), `list-jobs failed: ${if-err(js, (e) { err-message(e) })}`)
+        }
+    }
+}

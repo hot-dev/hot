@@ -1,0 +1,206 @@
+::veriff::test::webhooks ns
+meta ["test"]
+
+::webhooks ::veriff::webhooks
+
+// Independent HMAC-SHA256 vectors computed with Python's hmac module using
+// secret "veriff_shared_secret_test":
+SECRET "veriff_shared_secret_test"
+API_KEY "veriff_api_key_test"
+
+DECISION_BODY """{"status":"success","verification":{"id":"90a52754-2009-4810-a0d1-86222c4f693e","code":9001,"status":"approved","reason":null,"reasonCode":null,"vendorData":"user-42","decisionTime":"2026-06-08T12:00:00Z","acceptanceTime":"2026-06-08T11:55:00Z"}}"""
+DECISION_SIG "60508b3b669cab0bce16830320f0f9ac7d7466ba5b453f497588b1b255f25f9a"
+
+UTF8_BODY """{"status":"success","verification":{"id":"90a52754-2009-4810-a0d1-86222c4f693e","code":9001,"status":"approved","person":{"firstName":"José","lastName":"日本"}}}"""
+UTF8_SIG "5d826431c067cc6bc7ba053750076fa8e6f023cdfc7b25b218bd35205773d89e"
+
+EVENT_BODY """{"id":"90a52754-2009-4810-a0d1-86222c4f693e","attemptId":"e30122d1-740b-4764-853f-470374a7abf4","feature":"selfid","code":7002,"action":"submitted","vendorData":"user-42"}"""
+EVENT_SIG "1140f9e1087d3a52f872c71fddfa6f3c6df20e5034d5c8e81d4cb0c5f7dd5f1d"
+
+request-with fn (sig: Str, body: Str): Map {
+  {
+    headers: {"X-HMAC-SIGNATURE": sig, "X-AUTH-CLIENT": API_KEY},
+    body-raw: body
+  }
+}
+
+test-python-vectors-verify
+meta ["test"]
+fn () {
+  assert(::webhooks/verify-signature(DECISION_SIG, DECISION_BODY, SECRET), "decision vector verifies")
+  assert(::webhooks/verify-signature(EVENT_SIG, EVENT_BODY, SECRET), "event vector verifies")
+  assert(::webhooks/verify-request(request-with(DECISION_SIG, DECISION_BODY), SECRET), "request verifies")
+  assert(
+    ::webhooks/verify-request({headers: {"x-hmac-signature": uppercase(DECISION_SIG)}, body-raw: DECISION_BODY}, SECRET),
+    "case-insensitive header and hex"
+  )
+}
+
+test-bytes-and-utf8-body
+meta ["test"]
+fn () {
+  req {
+    headers: {"x-hmac-signature": DECISION_SIG},
+    body-raw: "ignored-when-bytes-present",
+    body-bytes: Bytes(DECISION_BODY)
+  }
+
+  assert(::webhooks/verify-request(req, SECRET), "body-bytes preferred by raw-body")
+
+  assert(::webhooks/verify-signature(UTF8_SIG, UTF8_BODY, SECRET), "UTF-8 Str body verifies")
+  assert(::webhooks/verify-signature(UTF8_SIG, Bytes(UTF8_BODY), SECRET), "UTF-8 Bytes body verifies")
+}
+
+test-optional-auth-client-verification
+meta ["test"]
+fn () {
+  req request-with(DECISION_SIG, DECISION_BODY)
+  assert(::webhooks/verify-client(API_KEY, API_KEY), "matching client passes")
+  assert(not(::webhooks/verify-client("wrong", API_KEY)), "mismatched client fails")
+  assert(not(::webhooks/verify-client(null, API_KEY)), "missing client fails")
+  assert(not(::webhooks/verify-client(API_KEY, "")), "blank expected client fails closed")
+
+  assert(::webhooks/verify-request(req, SECRET, {api-key: API_KEY}), "signature + X-AUTH-CLIENT pass")
+  assert(not(::webhooks/verify-request(req, SECRET, {api-key: "wrong_key"})), "wrong X-AUTH-CLIENT rejected")
+  assert(not(::webhooks/verify-request(req, SECRET, {api-key: ""})), "blank opts.api-key fails closed")
+  assert(not(::webhooks/verify-request(req, SECRET, {api-key: null})), "null opts.api-key fails closed")
+
+  no-client-req {headers: {"X-HMAC-SIGNATURE": DECISION_SIG}, body-raw: DECISION_BODY}
+  assert(not(::webhooks/verify-request(no-client-req, SECRET, {api-key: API_KEY})), "missing X-AUTH-CLIENT fails when api-key requested")
+
+  // verify-client: true reads veriff.api.key from ctx and fails closed when unset
+  assert(not(::webhooks/verify-request(req, SECRET, {verify-client: true})), "verify-client fails closed when ctx key unset")
+  ::hot::ctx/set({"veriff.api.key": API_KEY})
+  assert(::webhooks/verify-request(req, SECRET, {verify-client: true}), "verify-client matches ctx veriff.api.key")
+  ::hot::ctx/set({"veriff.api.key": null})
+}
+
+test-tamper-wrong-secret-and-missing-headers-fail
+meta ["test"]
+fn () {
+  tampered replace(DECISION_BODY, "approved", "declined")
+  assert(not(::webhooks/verify-request(request-with(DECISION_SIG, tampered), SECRET)), "tampered body fails")
+  assert(not(::webhooks/verify-request(request-with(DECISION_SIG, DECISION_BODY), "wrong_secret")), "wrong secret fails")
+  assert(not(::webhooks/verify-request({headers: {}, body-raw: DECISION_BODY}, SECRET)), "missing signature fails")
+  assert(not(::webhooks/verify-request(request-with("", DECISION_BODY), SECRET)), "empty signature fails")
+  assert(not(::webhooks/verify-request({headers: {"x-signature": DECISION_SIG}, body-raw: DECISION_BODY}, SECRET)), "wrong header name fails")
+  assert(not(::webhooks/verify-request(request-with("not-even-hex", DECISION_BODY), SECRET)), "malformed hex fails")
+}
+
+test-empty-secret-fails-closed
+meta ["test"]
+fn () {
+  assert(not(::webhooks/verify-signature(DECISION_SIG, DECISION_BODY, "")), "empty secret fails closed")
+  assert(not(::webhooks/verify-signature(DECISION_SIG, DECISION_BODY, "   ")), "blank secret fails closed")
+  assert(not(::webhooks/verify-request(request-with(DECISION_SIG, DECISION_BODY), "")), "request fails closed on empty secret")
+}
+
+test-parse-event-and-construct-event
+meta ["test"]
+fn () {
+  // Decision webhook
+  dec ::webhooks/construct-event(request-with(DECISION_SIG, DECISION_BODY), SECRET)
+  assert-eq("decision", dec.kind)
+  assert-eq("90a52754-2009-4810-a0d1-86222c4f693e", dec.session-id)
+  assert-eq("user-42", dec.vendor-data)
+  assert-eq(9001, dec.code)
+  assert-eq("approved", dec.status)
+  assert-eq("approved", dec.outcome)
+  assert-eq("2026-06-08T12:00:00Z", dec.decision-time)
+  assert(dec.decision.approved)
+
+  // Lifecycle event webhook (7002 submitted)
+  ev ::webhooks/construct-event(request-with(EVENT_SIG, EVENT_BODY), SECRET, {api-key: API_KEY})
+  assert-eq("event", ev.kind)
+  assert-eq("90a52754-2009-4810-a0d1-86222c4f693e", ev.session-id)
+  assert-eq("e30122d1-740b-4764-853f-470374a7abf4", ev.attempt-id)
+  assert-eq("selfid", ev.feature)
+  assert-eq(7002, ev.code)
+  assert-eq("submitted", ev.action)
+  assert-eq("submitted", ev.status)
+  assert(is-null(ev.decision))
+
+  // UTF-8 person name preserved
+  utf8 ::webhooks/construct-event(request-with(UTF8_SIG, UTF8_BODY), SECRET)
+  assert-eq("José", utf8.decision.person.firstName)
+  assert-eq("日本", utf8.decision.person.lastName)
+
+  // Full Auto webhook
+  fa ::webhooks/parse-event({
+    status: "success",
+    sessionId: "sess-fa",
+    attemptId: "att-fa",
+    vendorData: "u-9",
+    data: {verification: {decision: "review", code: 9121}}
+  })
+  assert-eq("full_auto", fa.kind)
+  assert-eq("sess-fa", fa.session-id)
+  assert-eq("att-fa", fa.attempt-id)
+  assert-eq("review", fa.outcome)
+  assert(fa.decision.needs-review)
+
+  // Watchlist screening webhook
+  wl ::webhooks/parse-event({
+    sessionId: "sess-wl",
+    vendorData: "u-7",
+    checkType: "initial_result",
+    reviewStatus: "potential_match",
+    totalHits: 2
+  })
+  assert-eq("watchlist_screening", wl.kind)
+  assert-eq("sess-wl", wl.session-id)
+  assert-eq("initial_result", wl.action)
+  assert-eq("potential_match", wl.status)
+
+  // Bad signature, bad client, and invalid JSON return Err
+  assert(is-err(::webhooks/construct-event(request-with("0000", DECISION_BODY), SECRET)))
+  assert(is-err(::webhooks/construct-event(request-with(DECISION_SIG, DECISION_BODY), SECRET, {api-key: "wrong"})))
+  bad-json-sig ::hot::hmac/hmac-sha256(SECRET, "not-json")
+  assert(is-err(::webhooks/construct-event(request-with(bad-json-sig, "not-json"), SECRET)))
+
+  // Garbage to parse-event returns safe unknown
+  garbage ::webhooks/parse-event("not-json")
+  assert-eq("unknown", garbage.kind)
+  assert(is-null(garbage.session-id))
+}
+
+test-dedupe-key
+meta ["test"]
+fn () {
+  dec ::webhooks/parse-event(DECISION_BODY)
+  assert-eq(
+    "decision|90a52754-2009-4810-a0d1-86222c4f693e|9001|approved|2026-06-08T12:00:00Z",
+    ::webhooks/dedupe-key(dec)
+  )
+  assert-eq(
+    ::webhooks/dedupe-key(dec),
+    ::webhooks/dedupe-key(from-json(DECISION_BODY)),
+    "raw payload and normalized event share dedupe-key"
+  )
+
+  submitted ::webhooks/parse-event(EVENT_BODY)
+  assert-eq(
+    "event|90a52754-2009-4810-a0d1-86222c4f693e|e30122d1-740b-4764-853f-470374a7abf4|7002|submitted",
+    ::webhooks/dedupe-key(submitted)
+  )
+
+  started ::webhooks/parse-event({
+    id: "90a52754-2009-4810-a0d1-86222c4f693e",
+    attemptId: "e30122d1-740b-4764-853f-470374a7abf4",
+    feature: "selfid",
+    code: 7001,
+    action: "started"
+  })
+  assert(ne(::webhooks/dedupe-key(started), ::webhooks/dedupe-key(submitted)), "distinct actions yield distinct keys")
+}
+
+test-verify-request-uses-ctx-shared-secret
+meta ["test"]
+fn () {
+  ::hot::ctx/set({"veriff.shared.secret": SECRET})
+  assert(::webhooks/verify-request(request-with(DECISION_SIG, DECISION_BODY)), "1-arity verify-request reads veriff.shared.secret")
+  e ::webhooks/construct-event(request-with(DECISION_SIG, DECISION_BODY))
+  assert-eq("decision", e.kind)
+  assert-eq("approved", e.outcome)
+  ::hot::ctx/set({"veriff.shared.secret": null})
+}

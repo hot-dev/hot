@@ -1,0 +1,750 @@
+::google::bigquery::jobs ns
+meta {
+    doc: """
+    BigQuery SQL queries and jobs: synchronous and paginated GoogleSQL
+    queries (`query`, `query-all`), zero-cost syntax/cost validation
+    (`dry-run`), `get-query-results` for incomplete jobs (`jobComplete:
+    false`) and multi-page result sets, and job listing, inspection and
+    cancellation (`list-jobs`, `list-all-jobs`, `get-job`, `cancel-job`).
+
+    Every function accepts an explicit `project-id` or resolves it from
+    `opts.project-id` / `google.bigquery.project-id`. `useLegacySql`
+    defaults to `false` (GoogleSQL). Pass `queryParameters` built with
+    `::google::bigquery::rows/query-parameter` or
+    `::google::bigquery::rows/positional-parameter` and `parameterMode` is
+    inferred automatically.
+    """
+}
+
+::api ::google::api
+::auth ::google::auth
+::bq ::google::bigquery
+::rows ::google::bigquery::rows
+
+DEFAULT_MAX_POLLS
+meta {no-doc: true}
+30
+
+DEFAULT_MAX_PAGES
+meta {no-doc: true}
+1000
+
+QUERY_RESULTS_LOCAL_KEYS
+meta {no-doc: true}
+["limit", "max-polls", "max-pages"]
+
+// ---------------------------------------------------------------------------
+// Internal helpers
+// ---------------------------------------------------------------------------
+
+opt-of
+meta {no-doc: true}
+fn (opts: Map, camel: Str, kebab: Str): Any {
+  cond {
+    in(camel, keys(opts)) => { get(opts, camel) }
+    in(kebab, keys(opts)) => { get(opts, kebab) }
+    => { null }
+  }
+}
+
+normalize-default-dataset
+meta {no-doc: true}
+fn (value: Any): Map? {
+  cond {
+    is-null(value) => { null }
+    is-map(value) => {
+      ds ::bq/compact({
+        datasetId: or(get(value, "datasetId"), get(value, "dataset-id")),
+        projectId: or(get(value, "projectId"), get(value, "project-id"))
+      })
+      if(is-empty(ds), null, ds)
+    }
+
+    is-str(value) => {
+      trimmed trim(value)
+      cond {
+        is-empty(trimmed) => { null }
+        contains(trimmed, ":") => {
+          parts split(trimmed, ":")
+          {projectId: first(parts), datasetId: join(rest(parts), ":")}
+        }
+
+        contains(trimmed, ".") => {
+          parts split(trimmed, ".")
+          {projectId: first(parts), datasetId: join(rest(parts), ".")}
+        }
+        => { {datasetId: trimmed} }
+      }
+    }
+    => { null }
+  }
+}
+
+infer-parameter-mode
+meta {no-doc: true}
+fn (params: Vec?, explicit: Any): Str? {
+  cond {
+    not(::auth/is-blank-value(explicit)) => {
+      mode uppercase(trim(Str(explicit)))
+      if(or(eq(mode, "NAMED"), eq(mode, "POSITIONAL")),
+        mode,
+        err(`google-bigquery: parameterMode must be "NAMED" or "POSITIONAL", got ${to-json(explicit)}`))
+    }
+
+    or(is-null(params), is-empty(or(params, []))) => { null }
+
+    => {
+      items or(params, [])
+      named-count length(filter(items, (p) { and(is-map(p), not(::auth/is-blank-value(get(p, "name")))) }))
+      cond {
+        eq(named-count, length(items)) => { "NAMED" }
+        eq(named-count, 0) => { "POSITIONAL" }
+        => { err("google-bigquery: cannot mix named and positional queryParameters in the same query") }
+      }
+    }
+  }
+}
+
+format-max-bytes
+meta {no-doc: true}
+fn (value: Any): Str? {
+  cond {
+    is-null(value) => { null }
+    is-int(value) => { Str(value) }
+    is-str(value) => {
+      trimmed trim(value)
+      if(is-empty(trimmed), null, trimmed)
+    }
+    => { Str(value) }
+  }
+}
+
+non-blank-token
+meta {no-doc: true}
+fn (token: Any): Str? {
+  if(::auth/is-blank-value(token), null, Str(token))
+}
+
+// ---------------------------------------------------------------------------
+// Pure request & parameter builders
+// ---------------------------------------------------------------------------
+
+build-query-body
+meta {
+    doc: """
+    Build a BigQuery `QueryRequest` JSON body for `POST
+    /projects/{projectId}/queries` (pure). Sets `useLegacySql: false` by
+    default, infers `parameterMode` (`"NAMED"` or `"POSITIONAL"`) when
+    `queryParameters` are passed, converts integer `maximumBytesBilled` to
+    string, accepts string or Map `defaultDataset`, and drops all null
+    fields recursively.
+
+    Options in `opts` (camelCase or kebab-case): `useLegacySql`,
+    `parameterMode`, `queryParameters` (or `params`), `defaultDataset`,
+    `location`, `maxResults`, `timeoutMs`, `dryRun`, `maximumBytesBilled`,
+    `useQueryCache`, `preserveNulls`, `labels`, `requestId`,
+    `formatOptions`, `jobCreationMode`, `connectionProperties`,
+    `createSession`, `continuous`.
+
+    **Example**
+
+    ```hot
+    ::google::bigquery::jobs/build-query-body("SELECT @x AS x", {
+      queryParameters: [::google::bigquery::rows/query-parameter("x", "INT64", 7)],
+      location: "US",
+      maximumBytesBilled: 10000000
+    })
+    // {query: "SELECT @x AS x", useLegacySql: false, parameterMode: "NAMED", queryParameters: [...], location: "US", maximumBytesBilled: "10000000"}
+    ```
+    """
+}
+fn
+(sql: Str): Map {
+  build-query-body(sql, {})
+},
+(sql: Str, opts: Map): Map {
+  cond {
+    ::auth/is-blank-value(sql) => { err("google-bigquery: SQL query must not be blank") }
+    => {
+      raw-params or(opt-of(opts, "queryParameters", "query-parameters"), get(opts, "params"))
+      has-params and(is-vec(raw-params), not(is-empty(raw-params)))
+      mode infer-parameter-mode(if(has-params, raw-params, null), opt-of(opts, "parameterMode", "parameter-mode"))
+      cond {
+        is-err(mode) => { mode }
+        => {
+          legacy-raw opt-of(opts, "useLegacySql", "use-legacy-sql")
+          use-legacy if(is-null(legacy-raw), false, Bool(legacy-raw))
+          ::bq/compact({
+            query: sql,
+            useLegacySql: use-legacy,
+            parameterMode: mode,
+            queryParameters: if(has-params, raw-params, null),
+            defaultDataset: normalize-default-dataset(opt-of(opts, "defaultDataset", "default-dataset")),
+            location: get(opts, "location"),
+            maxResults: opt-of(opts, "maxResults", "max-results"),
+            timeoutMs: opt-of(opts, "timeoutMs", "timeout-ms"),
+            dryRun: opt-of(opts, "dryRun", "dry-run"),
+            maximumBytesBilled: format-max-bytes(opt-of(opts, "maximumBytesBilled", "maximum-bytes-billed")),
+            useQueryCache: opt-of(opts, "useQueryCache", "use-query-cache"),
+            preserveNulls: opt-of(opts, "preserveNulls", "preserve-nulls"),
+            labels: get(opts, "labels"),
+            requestId: opt-of(opts, "requestId", "request-id"),
+            formatOptions: opt-of(opts, "formatOptions", "format-options"),
+            jobCreationMode: opt-of(opts, "jobCreationMode", "job-creation-mode"),
+            connectionProperties: opt-of(opts, "connectionProperties", "connection-properties"),
+            createSession: opt-of(opts, "createSession", "create-session"),
+            continuous: get(opts, "continuous")
+          })
+        }
+      }
+    }
+  }
+}
+
+query-results-params
+meta {
+    doc: """
+    Query parameters for `get-query-results` (pure): `pageToken`,
+    `maxResults`, `location`, `startIndex`, `timeoutMs`,
+    `formatOptions.useInt64Timestamp`, `fields`, stripping credentials and
+    local pagination keys.
+
+    **Example**
+
+    ```hot
+    ::google::bigquery::jobs/query-results-params({pageToken: "p2", location: "US", maxResults: 500, token: "ya29.x"})
+    // {pageToken: "p2", location: "US", maxResults: 500}
+    ```
+    """
+}
+fn (opts: Map): Map {
+  ::bq/query-params({}, opts, QUERY_RESULTS_LOCAL_KEYS)
+}
+
+list-jobs-params
+meta {
+    doc: """
+    Query parameters for `list-jobs` (pure): `allUsers`, `maxResults`,
+    `minCreationTime`, `maxCreationTime`, `pageToken`, `projection`,
+    `stateFilter` (Str or Vec), `parentJobId`, `fields`, stripping
+    credentials and package keys.
+
+    **Example**
+
+    ```hot
+    ::google::bigquery::jobs/list-jobs-params({stateFilter: ["pending", "running"], maxResults: 20, token: "ya29.x"})
+    // {stateFilter: ["pending", "running"], maxResults: 20}
+    ```
+    """
+}
+fn (opts: Map): Map {
+  ::bq/query-params({}, opts)
+}
+
+// ---------------------------------------------------------------------------
+// Pure pagination & incomplete-job collector
+// ---------------------------------------------------------------------------
+
+extract-job-id
+meta {no-doc: true}
+fn (response: Map): Str? {
+  ref get(response, "jobReference")
+  if(is-map(ref), get(ref, "jobId"), null)
+}
+
+poll-until-complete
+meta {no-doc: true}
+fn (current: Map, fetch-next: Fn, max-polls: Int, poll-count: Int): Map {
+  cond {
+    eq(get(current, "jobComplete"), true) => { current }
+    gte(poll-count, max-polls) => {
+      jid or(extract-job-id(current), "unknown")
+      err(`google-bigquery: query job ${jid} did not complete within ${max-polls} poll(s); call get-query-results to resume`)
+    }
+    => {
+      next-resp fetch-next(null)
+      cond {
+        is-err(next-resp) => { next-resp }
+        => { poll-until-complete(next-resp, fetch-next, max-polls, add(poll-count, 1)) }
+      }
+    }
+  }
+}
+
+collect-pages-loop
+meta {no-doc: true}
+fn (
+  fetch-next: Fn,
+  schema: Map?,
+  page-token: Str?,
+  acc: Vec,
+  limit: Int?,
+  max-pages: Int,
+  pages: Int
+): Vec {
+  cond {
+    and(is-some(limit), gte(length(acc), or(limit, 0))) => { slice(acc, 0, limit) }
+    is-null(page-token) => { acc }
+    gte(pages, max-pages) => { acc }
+    => {
+      page fetch-next(page-token)
+      cond {
+        is-err(page) => { page }
+        => {
+          eff-schema or(schema, get(page, "schema"))
+          decoded ::rows/decode-rows(eff-schema, get(page, "rows"))
+          all concat(acc, decoded)
+          next-token non-blank-token(get(page, "pageToken"))
+          collect-pages-loop(fetch-next, eff-schema, next-token, all, limit, max-pages, add(pages, 1))
+        }
+      }
+    }
+  }
+}
+
+collect-query-pages
+meta {
+    doc: """
+    Pure collector for `jobs.query` + `jobs.getQueryResults`. Takes the
+    `initial` query response and `fetch-next` (`(page-token: Str?) -> Map`):
+
+    - When `jobComplete` is `false`, polls `fetch-next(null)` up to
+      `opts.max-polls` (default 30) until the job completes.
+    - Once complete, decodes `rows` with `::google::bigquery::rows/decode-rows`
+      and follows `pageToken` via `fetch-next(page-token)` up to
+      `opts.max-pages` (default 1000) or `opts.limit` rows.
+    - Propagates the first `Err` from `fetch-next`.
+
+    Returns `{job-id, total-rows, total-bytes-processed, cache-hit, schema,
+    rows}`.
+
+    **Example**
+
+    ```hot
+    initial {
+      jobReference: {jobId: "job-1"},
+      jobComplete: true,
+      totalRows: "2",
+      totalBytesProcessed: "1024",
+      cacheHit: false,
+      schema: {fields: [{name: "n", type: "INT64"}]},
+      rows: [{f: [{v: "1"}]}],
+      pageToken: "p2"
+    }
+    res ::google::bigquery::jobs/collect-query-pages(initial, (tok) {
+      {jobComplete: true, rows: [{f: [{v: "2"}]}]}
+    })
+    res.rows  // [{n: 1}, {n: 2}]
+    ```
+    """
+}
+fn
+(initial: Map, fetch-next: Fn): Map {
+  collect-query-pages(initial, fetch-next, {})
+},
+(initial: Map, fetch-next: Fn, opts: Map): Map {
+  max-polls max(or(get(opts, "max-polls"), DEFAULT_MAX_POLLS), 0)
+  max-pages max(or(get(opts, "max-pages"), DEFAULT_MAX_PAGES), 1)
+  raw-limit get(opts, "limit")
+  limit if(is-some(raw-limit), max(or(raw-limit, 0), 0), null)
+  completed poll-until-complete(initial, fetch-next, max-polls, 0)
+  cond {
+    is-err(completed) => { completed }
+    => {
+      schema or(get(completed, "schema"), get(initial, "schema"))
+      first-rows ::rows/decode-rows(schema, get(completed, "rows"))
+      first-token non-blank-token(get(completed, "pageToken"))
+      rows collect-pages-loop(fetch-next, schema, first-token, first-rows, limit, max-pages, 1)
+      cond {
+        is-err(rows) => { rows }
+        => {
+          bytes-raw or(get(completed, "totalBytesProcessed"), get(initial, "totalBytesProcessed"))
+          cache-raw if(in("cacheHit", keys(completed)), get(completed, "cacheHit"), get(initial, "cacheHit"))
+          {
+            job-id: or(extract-job-id(completed), extract-job-id(initial)),
+            total-rows: ::bq/parse-int64(get(completed, "totalRows")),
+            total-bytes-processed: ::bq/parse-int64(bytes-raw),
+            cache-hit: eq(cache-raw, true),
+            schema: schema,
+            rows: rows
+          }
+        }
+      }
+    }
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Queries
+// ---------------------------------------------------------------------------
+
+query
+meta {
+    doc: """
+    POST /projects/{projectId}/queries - run a GoogleSQL query synchronously
+    and return BigQuery's raw `QueryResponse` (`jobReference`, `jobComplete`,
+    `schema`, `rows`, `pageToken`, `totalRows`, `totalBytesProcessed`,
+    `cacheHit`, `errors`). Use `query-all` for automatic polling,
+    pagination and typed row decoding.
+
+    `useLegacySql` defaults to `false`. Pass `opts.queryParameters` built
+    with `::google::bigquery::rows/query-parameter` or
+    `positional-parameter`. Scope: `bigquery` (`bigquery.readonly` when
+    `dryRun: true`).
+
+    **Example**
+
+    ```hot
+    resp ::google::bigquery::jobs/query("my-gcp-project", "SELECT @x AS x", {
+      queryParameters: [::google::bigquery::rows/query-parameter("x", "INT64", 42)],
+      location: "US"
+    })
+    resp.jobComplete
+    ```
+    """
+}
+fn
+(sql: Str): Map {
+  query(null, sql, {})
+},
+(sql: Str, opts: Map): Map {
+  query(null, sql, opts)
+},
+(project-id: Str, sql: Str): Map {
+  query(project-id, sql, {})
+},
+(project-id: Str?, sql: Str, opts: Map): Map {
+  proj ::bq/resolve-project(project-id, opts)
+  body build-query-body(sql, opts)
+  cond {
+    is-err(proj) => { proj }
+    is-err(body) => { body }
+    => {
+      url-params filter-vals({fields: get(opts, "fields")}, is-some)
+      full-url ::bq/url(::bq/project-path(proj, "/queries"), url-params, opts)
+      scope if(eq(get(body, "dryRun"), true), ::bq/SCOPE_READONLY, ::bq/SCOPE_FULL)
+      ::bq/json(scope, "POST", full-url, body, opts)
+    }
+  }
+}
+
+dry-run
+meta {
+    doc: """
+    Validate SQL syntax and estimate scanned bytes without running or being
+    billed for the query (`POST /projects/{projectId}/queries` with
+    `dryRun: true`). Returns `{total-bytes-processed, schema, job-complete,
+    raw}`. Scope: `bigquery.readonly`.
+
+    **Example**
+
+    ```hot
+    est ::google::bigquery::jobs/dry-run("my-gcp-project", "SELECT * FROM analytics.orders WHERE created_at >= @since", {
+      queryParameters: [::google::bigquery::rows/query-parameter("since", "DATE", "2026-01-01")]
+    })
+    est.total-bytes-processed
+    ```
+    """
+}
+fn
+(sql: Str): Map {
+  dry-run(null, sql, {})
+},
+(sql: Str, opts: Map): Map {
+  dry-run(null, sql, opts)
+},
+(project-id: Str, sql: Str): Map {
+  dry-run(project-id, sql, {})
+},
+(project-id: Str?, sql: Str, opts: Map): Map {
+  res query(project-id, sql, {...opts, dryRun: true})
+  cond {
+    is-err(res) => { res }
+    => {
+      {
+        total-bytes-processed: ::bq/parse-int64(get(res, "totalBytesProcessed")),
+        schema: get(res, "schema"),
+        job-complete: eq(get(res, "jobComplete"), true),
+        raw: res
+      }
+    }
+  }
+}
+
+get-query-results
+meta {
+    doc: """
+    GET /projects/{projectId}/queries/{jobId} - fetch query results for a
+    job, handling both incomplete jobs (`jobComplete: false` via `timeoutMs`)
+    and subsequent result pages (`pageToken`, `maxResults`, `location`,
+    `startIndex`). Scope: `bigquery.readonly`.
+
+    **Example**
+
+    ```hot
+    page ::google::bigquery::jobs/get-query-results("my-gcp-project", "job_abc123", {
+      location: "US",
+      pageToken: "CAEQAA",
+      maxResults: 500
+    })
+    page.rows
+    ```
+    """
+}
+fn
+(job-id: Str): Map {
+  get-query-results(null, job-id, {})
+},
+(job-id: Str, opts: Map): Map {
+  get-query-results(null, job-id, opts)
+},
+(project-id: Str, job-id: Str): Map {
+  get-query-results(project-id, job-id, {})
+},
+(project-id: Str?, job-id: Str, opts: Map): Map {
+  proj ::bq/resolve-project(project-id, opts)
+  cond {
+    is-err(proj) => { proj }
+    => {
+      full-url ::bq/url(::bq/project-path(proj, `/queries/${::bq/encode-id(job-id)}`), query-results-params(opts), opts)
+      ::bq/json(::bq/SCOPE_READONLY, "GET", full-url, "", opts)
+    }
+  }
+}
+
+follow-up-opts
+meta {no-doc: true}
+fn (opts: Map, job-location: Str?): Map {
+  base {
+    ...::bq/creds(opts),
+    base-url: get(opts, "base-url"),
+    api-root: get(opts, "api-root"),
+    location: or(job-location, get(opts, "location")),
+    maxResults: opt-of(opts, "maxResults", "max-results"),
+    timeoutMs: opt-of(opts, "timeoutMs", "timeout-ms")
+  }
+
+  filter-vals(base, is-some)
+}
+
+query-all
+meta {
+    doc: """
+    Run a GoogleSQL query, poll `get-query-results` if `jobComplete` is
+    `false`, follow `pageToken` across all result pages (or up to
+    `opts.limit` rows), and decode every row into plain Hot Maps using the
+    result schema.
+
+    Returns `{job-id, total-rows, total-bytes-processed, cache-hit, schema,
+    rows}`. Options: all `build-query-body` options plus `limit` (max rows),
+    `max-polls` (default 30), `max-pages` (default 1000), and `google-core`
+    credentials. Scope: `bigquery`.
+
+    **Example**
+
+    ```hot
+    res ::google::bigquery::jobs/query-all("my-gcp-project", "SELECT id, amount FROM analytics.orders WHERE status = @status", {
+      queryParameters: [::google::bigquery::rows/query-parameter("status", "STRING", "paid")],
+      location: "US",
+      limit: 1000
+    })
+    res.rows
+    ```
+    """
+}
+fn
+(sql: Str): Map {
+  query-all(null, sql, {})
+},
+(sql: Str, opts: Map): Map {
+  query-all(null, sql, opts)
+},
+(project-id: Str, sql: Str): Map {
+  query-all(project-id, sql, {})
+},
+(project-id: Str?, sql: Str, opts: Map): Map {
+  proj ::bq/resolve-project(project-id, opts)
+  cond {
+    is-err(proj) => { proj }
+    => {
+      initial query(proj, sql, opts)
+      cond {
+        is-err(initial) => { initial }
+        => {
+          ref or(get(initial, "jobReference"), {})
+          jid get(ref, "jobId")
+          loc get(ref, "location")
+          next-opts follow-up-opts(opts, loc)
+          collect-query-pages(initial, (token) {
+            cond {
+              ::auth/is-blank-value(jid) => {
+                err("google-bigquery: query response did not include jobReference.jobId needed for pagination or polling")
+              }
+              => {
+                req-opts if(is-null(token), next-opts, {...next-opts, pageToken: token})
+                get-query-results(proj, jid, req-opts)
+              }
+            }
+          }, opts)
+        }
+      }
+    }
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Job inspection & cancellation
+// ---------------------------------------------------------------------------
+
+list-jobs
+meta {
+    doc: """
+    GET /projects/{projectId}/jobs - list one page of jobs in a project.
+    Returns `{kind, etag, nextPageToken?, jobs?, unreachable?}`. Options:
+    `allUsers`, `maxResults`, `minCreationTime`, `maxCreationTime`,
+    `pageToken`, `projection` (`"full"` or `"minimal"`), `stateFilter`
+    (`"pending"`, `"running"`, `"done"`, Str or Vec), `parentJobId`,
+    `fields`, credentials. Scope: `bigquery.readonly`.
+
+    **Example**
+
+    ```hot
+    page ::google::bigquery::jobs/list-jobs("my-gcp-project", {stateFilter: "running", maxResults: 20})
+    or(page.jobs, [])
+    ```
+    """
+}
+fn
+(): Map {
+  list-jobs(null, {})
+},
+(project-id: Str): Map {
+  list-jobs(project-id, {})
+},
+(opts: Map): Map {
+  list-jobs(null, opts)
+},
+(project-id: Str?, opts: Map): Map {
+  proj ::bq/resolve-project(project-id, opts)
+  cond {
+    is-err(proj) => { proj }
+    => {
+      full-url ::bq/url(::bq/project-path(proj, "/jobs"), list-jobs-params(opts), opts)
+      ::bq/json(::bq/SCOPE_READONLY, "GET", full-url, "", opts)
+    }
+  }
+}
+
+list-all-jobs
+meta {
+    doc: """
+    Follow `nextPageToken` on `list-jobs` and return every matching job (or
+    at most `limit`). Scope: `bigquery.readonly`.
+
+    **Example**
+
+    ```hot
+    jobs ::google::bigquery::jobs/list-all-jobs("my-gcp-project", {stateFilter: "done"}, 100)
+    map(jobs, %.jobReference.jobId)
+    ```
+    """
+}
+fn
+(): Vec {
+  list-all-jobs(null, {}, null)
+},
+(project-id: Str): Vec {
+  list-all-jobs(project-id, {}, null)
+},
+(opts: Map): Vec {
+  list-all-jobs(null, opts, null)
+},
+(project-id: Str?, opts: Map): Vec {
+  list-all-jobs(project-id, opts, null)
+},
+(project-id: Str?, opts: Map, limit: Int?): Vec {
+  proj ::bq/resolve-project(project-id, opts)
+  cond {
+    is-err(proj) => { proj }
+    => {
+      ::api/collect-pages((token) {
+        page-opts if(is-null(token), delete(opts, "pageToken"), {...opts, pageToken: token})
+        list-jobs(proj, page-opts)
+      }, "jobs", limit)
+    }
+  }
+}
+
+get-job
+meta {
+    doc: """
+    GET /projects/{projectId}/jobs/{jobId} - retrieve full job metadata,
+    configuration, `status` (`state`, `errorResult`, `errors`), and
+    `statistics`. Pass `{location: "..."}` for jobs outside the default
+    location. Scope: `bigquery.readonly`.
+
+    **Example**
+
+    ```hot
+    job ::google::bigquery::jobs/get-job("my-gcp-project", "job_abc123", {location: "US"})
+    job.status.state
+    ```
+    """
+}
+fn
+(job-id: Str): Map {
+  get-job(null, job-id, {})
+},
+(job-id: Str, opts: Map): Map {
+  get-job(null, job-id, opts)
+},
+(project-id: Str, job-id: Str): Map {
+  get-job(project-id, job-id, {})
+},
+(project-id: Str?, job-id: Str, opts: Map): Map {
+  proj ::bq/resolve-project(project-id, opts)
+  cond {
+    is-err(proj) => { proj }
+    => {
+      full-url ::bq/url(::bq/project-path(proj, `/jobs/${::bq/encode-id(job-id)}`), ::bq/query-params({}, opts), opts)
+      ::bq/json(::bq/SCOPE_READONLY, "GET", full-url, "", opts)
+    }
+  }
+}
+
+cancel-job
+meta {
+    doc: """
+    POST /projects/{projectId}/jobs/{jobId}/cancel - request asynchronous
+    cancellation of a running job. Returns `{kind: "bigquery#jobCancelResponse",
+    job}`. Pass `{location: "..."}` if the job runs outside the default
+    location. Scope: `bigquery`.
+
+    **Example**
+
+    ```hot
+    reply ::google::bigquery::jobs/cancel-job("my-gcp-project", "job_abc123", {location: "US"})
+    reply.job.status.state
+    ```
+    """
+}
+fn
+(job-id: Str): Map {
+  cancel-job(null, job-id, {})
+},
+(job-id: Str, opts: Map): Map {
+  cancel-job(null, job-id, opts)
+},
+(project-id: Str, job-id: Str): Map {
+  cancel-job(project-id, job-id, {})
+},
+(project-id: Str?, job-id: Str, opts: Map): Map {
+  proj ::bq/resolve-project(project-id, opts)
+  cond {
+    is-err(proj) => { proj }
+    => {
+      full-url ::bq/url(::bq/project-path(proj, `/jobs/${::bq/encode-id(job-id)}/cancel`), ::bq/query-params({}, opts), opts)
+      ::bq/json(::bq/SCOPE_FULL, "POST", full-url, "", opts)
+    }
+  }
+}

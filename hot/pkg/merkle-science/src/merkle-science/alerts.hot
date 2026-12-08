@@ -1,0 +1,364 @@
+::merkle-science::alerts ns
+meta {
+    doc: """
+    Merkle Science Compass compliance alerts: list, paginate, retrieve, and
+    update alerts (`GET /alerts/`, `GET /alerts/{id}/`, `PATCH /alerts/{id}/`),
+    plus `parse-alert`, `is-alert-open`, and `is-alert-closed` normalizers for
+    automated triage workflows.
+    """
+}
+
+::api ::merkle-science::api
+::screening ::merkle-science::screening
+
+seg ::merkle-science::api/seg
+
+OPEN_STATUSES
+meta {
+    doc: """
+    Normalized lowercase alert statuses representing active, unresolved work.
+
+    **Example**
+
+    ```hot
+    in("open", ::merkle-science::alerts/OPEN_STATUSES)  // true
+    ```
+    """
+}
+["open", "new", "in_progress", "under_review", "pending", "escalated", "reopened"]
+
+CLOSED_STATUSES
+meta {
+    doc: """
+    Normalized lowercase alert statuses representing resolved or closed alerts.
+
+    **Example**
+
+    ```hot
+    in("closed", ::merkle-science::alerts/CLOSED_STATUSES)  // true
+    ```
+    """
+}
+["closed", "resolved", "dismissed", "archived", "false_positive", "true_positive"]
+
+validate-alert-id
+meta {no-doc: true}
+fn (id: Any): Str {
+  cond {
+    is-int(id) => {
+      if(gte(id, 0), Str(id), err("merkle-science: alert id must be a non-blank string or non-negative integer"))
+    }
+
+    is-str(id) => {
+      trimmed trim(id)
+      if(is-empty(trimmed), err("merkle-science: alert id must be a non-blank string or non-negative integer"), trimmed)
+    }
+    => { err("merkle-science: alert id must be a non-blank string or non-negative integer") }
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Pure request builders
+// ---------------------------------------------------------------------------
+
+list-alerts-request
+meta {
+    doc: """
+    Pure request spec for `GET /alerts/`. `params` accepts DRF pagination
+    (`limit`, `offset`, `page`) and alert filters (`status`, `risk_level`,
+    `assignee`, etc.). Null parameters are omitted. Exposed for testing.
+
+    **Example**
+
+    ```hot
+    ::merkle-science::alerts/list-alerts-request({status: "open", limit: 20}).path
+    // "/alerts/"
+    ```
+    """
+}
+fn
+(): Map {
+  list-alerts-request({})
+},
+(params: Map): Map {
+  {method: "GET", path: "/alerts/", query: ::api/compact(untype(params)), body: null}
+}
+
+get-alert-request
+meta {
+    doc: """
+    Pure request spec for `GET /alerts/{id}/`. Exposed for testing.
+
+    **Example**
+
+    ```hot
+    ::merkle-science::alerts/get-alert-request("alt_100").path  // "/alerts/alt_100/"
+    ```
+    """
+}
+fn (id: Str | Int): Map {
+  aid validate-alert-id(id)
+  cond {
+    is-err(aid) => { aid }
+    => { {method: "GET", path: `/alerts/${seg(aid)}/`, query: {}, body: null} }
+  }
+}
+
+update-alert-request
+meta {
+    doc: """
+    Pure request spec for `PATCH /alerts/{id}/` to update alert workflow fields
+    (such as `status`, `assignee`, `comment`, or `resolution`). Compacts null
+    fields and rejects an empty update body. Exposed for testing.
+
+    **Example**
+
+    ```hot
+    spec ::merkle-science::alerts/update-alert-request("alt_100", {status: "under_review", assignee: "analyst_1", note: null})
+    spec.body  // {status: "under_review", assignee: "analyst_1"}
+    ```
+    """
+}
+fn (id: Str | Int, params: Map): Map {
+  aid validate-alert-id(id)
+  body ::api/compact(untype(params))
+  cond {
+    is-err(aid) => { aid }
+    is-empty(keys(body)) => { err("merkle-science: update-alert requires at least one non-null field to update") }
+    => { {method: "PATCH", path: `/alerts/${seg(aid)}/`, query: {}, body: body} }
+  }
+}
+
+// ---------------------------------------------------------------------------
+// API functions
+// ---------------------------------------------------------------------------
+
+list-alerts
+meta {
+    doc: """
+    `GET /alerts/` - List one DRF-paginated page of Merkle Science Compass
+    alerts.
+
+    **Example**
+
+    ```hot
+    page ::merkle-science::alerts/list-alerts({status: "open", limit: 20})
+    map(::merkle-science::api/page-results(page), ::merkle-science::alerts/parse-alert)
+    ```
+    """
+}
+fn
+(): Map {
+  list-alerts({}, {})
+},
+(params: Map): Map {
+  list-alerts(params, {})
+},
+(params: Map, opts: Map): Map {
+  ::api/request(list-alerts-request(params), opts)
+}
+
+list-all-alerts
+meta {
+    doc: """
+    Collect up to `limit` alerts across DRF-paginated pages of `GET /alerts/`.
+
+    **Example**
+
+    ```hot
+    items ::merkle-science::alerts/list-all-alerts({status: "open", limit: 50}, 200)
+    length(items)
+    ```
+    """
+}
+fn
+(limit: Int): Vec {
+  list-all-alerts({}, limit, {})
+},
+(params: Map, limit: Int): Vec {
+  list-all-alerts(params, limit, {})
+},
+(params: Map, limit: Int, opts: Map): Vec {
+  ::api/collect("/alerts/", params, limit, opts)
+}
+
+get-alert
+meta {
+    doc: """
+    `GET /alerts/{id}/` - Retrieve full details of a single alert by `id`.
+
+    **Example**
+
+    ```hot
+    a ::merkle-science::alerts/get-alert("alt_100")
+    ::merkle-science::alerts/parse-alert(a)
+    ```
+    """
+}
+fn
+(id: Str | Int): Map {
+  get-alert(id, {})
+},
+(id: Str | Int, opts: Map): Map {
+  ::api/request(get-alert-request(id), opts)
+}
+
+update-alert
+meta {
+    doc: """
+    `PATCH /alerts/{id}/` - Partially update an alert's status, assignee, or
+    triage fields.
+
+    **Example**
+
+    ```hot
+    ::merkle-science::alerts/update-alert("alt_100", {status: "resolved", assignee: "analyst_1"})
+    ```
+    """
+}
+fn
+(id: Str | Int, params: Map): Map {
+  update-alert(id, params, {})
+},
+(id: Str | Int, params: Map, opts: Map): Map {
+  ::api/request(update-alert-request(id, params), opts)
+}
+
+// ---------------------------------------------------------------------------
+// Alert normalization & predicates
+// ---------------------------------------------------------------------------
+
+normalize-status
+meta {no-doc: true}
+fn (v: Any): Str {
+  if(is-str(v), lowercase(trim(v)) |> replace("-", "_") |> replace(" ", "_"), "")
+}
+
+is-status-closed
+meta {no-doc: true}
+fn (st: Str): Bool {
+  or(in(st, CLOSED_STATUSES), or(starts-with(st, "closed"), starts-with(st, "resolved")))
+}
+
+is-status-open
+meta {no-doc: true}
+fn (st: Str): Bool {
+  and(not(is-empty(st)), not(is-status-closed(st)))
+}
+
+unwrap-alert
+meta {no-doc: true}
+fn (source: Any): Map {
+  cond {
+    not(is-map(source)) => { {} }
+    is-map(get(source, "alert")) => { untype(get(source, "alert")) }
+    and(is-map(get(source, "data")), or(is-some(get(source, "event_type")), is-some(get(source, "event")))) => {
+      untype(get(source, "data"))
+    }
+    => { untype(source) }
+  }
+}
+
+parse-alert
+meta {
+    doc: """
+    Normalize a Merkle Science Compass alert (from `get-alert`, `list-alerts`,
+    or an alert webhook payload) into a flat, deterministic Map: `{id, status,
+    risk-level-code, risk-level, risk-level-verbose, rule-id, rule-name,
+    triggered-rules, entity-type, identifier, currency, assignee,
+    caller-reference, created-at, updated-at, open, closed, is-high-risk, raw}`.
+    Pure.
+
+    **Example**
+
+    ```hot
+    a ::merkle-science::alerts/parse-alert({
+      id: "alt_42",
+      status: "open",
+      risk_level: 3,
+      risk_level_verbose: "High Risk",
+      rule_name: "Sanctions Exposure",
+      identifier: "0x0000000000000000000000000000000000000001",
+      currency: 1
+    })
+    a.open          // true
+    a.is-high-risk  // true
+    ```
+    """
+}
+fn (source: Any): Map {
+  a unwrap-alert(source)
+  status-raw or(get(a, "status"), get(a, "alert_status"))
+  st normalize-status(status-raw)
+  raw-level or(get(a, "risk_level"), or(get(a, "alert_level"), get(a, "risk-level")))
+  verbose or(get(a, "risk_level_verbose"), get(a, "risk-level-verbose"))
+  level ::screening/normalize-risk-level(raw-level, verbose)
+  code cond {
+    and(is-int(raw-level), gte(raw-level, 0), lte(raw-level, 4)) => { raw-level }
+    eq(level, "no_risk") => { 0 }
+    eq(level, "low") => { 1 }
+    eq(level, "medium") => { 2 }
+    eq(level, "high") => { 3 }
+    eq(level, "very_high") => { 4 }
+    => { null }
+  }
+
+  rules-raw or(get(a, "triggered_rules"), get(a, "rules"))
+  rules if(is-vec(rules-raw), rules-raw, [])
+  first-rule if(and(not(is-empty(rules)), is-map(first(rules))), first(rules), {})
+  {
+    id: or(get(a, "id"), get(a, "alert_id")),
+    status: status-raw,
+    risk-level-code: code,
+    risk-level: level,
+    risk-level-verbose: verbose,
+    rule-id: or(get(a, "rule_id"), get(first-rule, "rule_id")),
+    rule-name: or(get(a, "rule_name"), get(first-rule, "rule_name")),
+    triggered-rules: rules,
+    entity-type: or(get(a, "entity_type"), get(a, "type")),
+    identifier: or(get(a, "identifier"), or(get(a, "address"), get(a, "tx_hash"))),
+    currency: get(a, "currency"),
+    assignee: get(a, "assignee"),
+    caller-reference: or(get(a, "caller_reference"), get(a, "caller-reference")),
+    created-at: or(get(a, "created_at"), get(a, "timestamp")),
+    updated-at: or(get(a, "updated_at"), get(a, "modified_at")),
+    open: is-status-open(st),
+    closed: is-status-closed(st),
+    is-high-risk: in(level, ["high", "very_high"]),
+    raw: a
+  }
+}
+
+is-alert-open
+meta {
+    doc: """
+    True when an alert (raw or parsed) is in an open/active status. Pure.
+
+    **Example**
+
+    ```hot
+    ::merkle-science::alerts/is-alert-open({status: "open"})      // true
+    ::merkle-science::alerts/is-alert-open({status: "resolved"})  // false
+    ```
+    """
+}
+fn (alert: Any): Bool {
+  parse-alert(alert).open
+}
+
+is-alert-closed
+meta {
+    doc: """
+    True when an alert (raw or parsed) is in a closed/resolved status. Pure.
+
+    **Example**
+
+    ```hot
+    ::merkle-science::alerts/is-alert-closed({status: "closed"})  // true
+    ::merkle-science::alerts/is-alert-closed({status: "open"})    // false
+    ```
+    """
+}
+fn (alert: Any): Bool {
+  parse-alert(alert).closed
+}

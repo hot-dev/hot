@@ -1,0 +1,425 @@
+::talentlms::users ns
+meta {
+    doc: """
+    TalentLMS REST API v1 Site Info, Rate Limits, and Users (`/siteinfo`,
+    `/ratelimit`, `/users`, `/users/id:{id}`, `/users/email:{email}`,
+    `/users/username:{username}`, `/usersignup`, `/edituser`).
+
+    Every API-calling function accepts an optional trailing `opts` Map
+    (`api-key`, `domain`, `base-url`) resolved by `::talentlms::api/resolve`.
+    Pure `*-request` builders are exported for hermetic testing and inspection.
+    """
+}
+
+::api ::talentlms::api
+
+non-blank
+meta {no-doc: true}
+fn (value: Any): Str? {
+  cond {
+    is-str(value) => {
+      trimmed trim(value)
+      if(is-empty(trimmed), null, trimmed)
+    }
+    => { null }
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Site info & rate limit
+// ---------------------------------------------------------------------------
+
+site-info-request
+meta {
+    doc: """
+    Pure request descriptor `{method, path, query, body}` for `GET /siteinfo`.
+
+    **Example**
+
+    ```hot
+    ::talentlms::users/site-info-request().path  // "/siteinfo"
+    ```
+    """
+}
+fn (): Map {
+  {method: "GET", path: "/siteinfo", query: {}, body: null}
+}
+
+site-info
+meta {
+    doc: """
+    `GET /siteinfo` - Retrieve general TalentLMS portal metadata, active user
+    and course counts, subscription tier, and enabled features.
+
+    **Example**
+
+    ```hot
+    info ::talentlms::users/site-info()
+    info.domain_name
+    ```
+    """
+}
+fn
+(): Map {
+  site-info({})
+},
+(opts: Map): Map {
+  spec site-info-request()
+  ::api/send(spec.method, spec.path, spec.query, spec.body, opts)
+}
+
+rate-limit-request
+meta {
+    doc: """
+    Pure request descriptor `{method, path, query, body}` for `GET /ratelimit`.
+
+    **Example**
+
+    ```hot
+    ::talentlms::users/rate-limit-request().path  // "/ratelimit"
+    ```
+    """
+}
+fn (): Map {
+  {method: "GET", path: "/ratelimit", query: {}, body: null}
+}
+
+rate-limit
+meta {
+    doc: """
+    `GET /ratelimit` - Check current TalentLMS API v1 hourly quota (`limit`,
+    `remaining`, `reset`, `formatted_reset`). Does not count against your
+    hourly quota.
+
+    **Example**
+
+    ```hot
+    rl ::talentlms::users/rate-limit()
+    rl.remaining
+    ```
+    """
+}
+fn
+(): Map {
+  rate-limit({})
+},
+(opts: Map): Map {
+  spec rate-limit-request()
+  ::api/send(spec.method, spec.path, spec.query, spec.body, opts)
+}
+
+// ---------------------------------------------------------------------------
+// Users
+// ---------------------------------------------------------------------------
+
+list-users-request
+meta {
+    doc: """
+    Pure request descriptor `{method, path, query, body}` for `GET /users`.
+
+    **Example**
+
+    ```hot
+    ::talentlms::users/list-users-request().path  // "/users"
+    ```
+    """
+}
+fn (): Map {
+  {method: "GET", path: "/users", query: {}, body: null}
+}
+
+list-users
+meta {
+    doc: """
+    `GET /users` - Retrieve all users in the TalentLMS portal. Returns a `Vec`
+    of user objects.
+
+    **Example**
+
+    ```hot
+    users ::talentlms::users/list-users()
+    length(users)
+    ```
+    """
+}
+fn
+(): Vec {
+  list-users({})
+},
+(opts: Map): Vec {
+  spec list-users-request()
+  ::api/send(spec.method, spec.path, spec.query, spec.body, opts)
+}
+
+get-user-request
+meta {
+    doc: """
+    Pure request descriptor `{method, path, query, body}` for
+    `GET /users/id:{id}`. Safely encodes `id` with `::talentlms::api/path-params`.
+
+    **Example**
+
+    ```hot
+    spec ::talentlms::users/get-user-request(43)
+    spec.path  // "/users/id:43"
+    ```
+    """
+}
+fn (id: Str | Int): Map {
+  uid ::api/require-id(id, "user id")
+  cond {
+    is-err(uid) => { uid }
+    => {
+      seg-params ::api/path-params([["id", uid]])
+      if(is-err(seg-params), seg-params, {method: "GET", path: `/users/${seg-params}`, query: {}, body: null})
+    }
+  }
+}
+
+get-user
+meta {
+    doc: """
+    `GET /users/id:{id}` - Fetch a single TalentLMS user by numeric ID,
+    including enrolled `courses`, `groups`, `branches`, and `certifications`.
+
+    **Example**
+
+    ```hot
+    user ::talentlms::users/get-user(43)
+    user.login
+    ```
+    """
+}
+fn
+(id: Str | Int): Map {
+  get-user(id, {})
+},
+(id: Str | Int, opts: Map): Map {
+  spec get-user-request(id)
+  if(is-err(spec), spec, ::api/send(spec.method, spec.path, spec.query, spec.body, opts))
+}
+
+get-user-by-email-request
+meta {
+    doc: """
+    Pure request descriptor `{method, path, query, body}` for
+    `GET /users/email:{email}`. Percent-encodes the email address safely and
+    rejects blank inputs without echoing PII.
+
+    **Example**
+
+    ```hot
+    spec ::talentlms::users/get-user-by-email-request("ada@example.com")
+    spec.path  // "/users/email:ada%40example.com"
+    ```
+    """
+}
+fn (email: Str): Map {
+  cleaned ::api/require-non-blank(email, "email")
+  cond {
+    is-err(cleaned) => { cleaned }
+    => {
+      seg-params ::api/path-params([["email", cleaned]])
+      if(is-err(seg-params), seg-params, {method: "GET", path: `/users/${seg-params}`, query: {}, body: null})
+    }
+  }
+}
+
+get-user-by-email
+meta {
+    doc: """
+    `GET /users/email:{email}` - Look up a TalentLMS user by email address.
+
+    **Example**
+
+    ```hot
+    user ::talentlms::users/get-user-by-email("ada@example.com")
+    user.id
+    ```
+    """
+}
+fn
+(email: Str): Map {
+  get-user-by-email(email, {})
+},
+(email: Str, opts: Map): Map {
+  spec get-user-by-email-request(email)
+  if(is-err(spec), spec, ::api/send(spec.method, spec.path, spec.query, spec.body, opts))
+}
+
+get-user-by-username-request
+meta {
+    doc: """
+    Pure request descriptor `{method, path, query, body}` for
+    `GET /users/username:{username}`. Percent-encodes the username safely and
+    rejects blank inputs without echoing PII.
+
+    **Example**
+
+    ```hot
+    spec ::talentlms::users/get-user-by-username-request("adalovelace")
+    spec.path  // "/users/username:adalovelace"
+    ```
+    """
+}
+fn (username: Str): Map {
+  cleaned ::api/require-non-blank(username, "username")
+  cond {
+    is-err(cleaned) => { cleaned }
+    => {
+      seg-params ::api/path-params([["username", cleaned]])
+      if(is-err(seg-params), seg-params, {method: "GET", path: `/users/${seg-params}`, query: {}, body: null})
+    }
+  }
+}
+
+get-user-by-username
+meta {
+    doc: """
+    `GET /users/username:{username}` - Look up a TalentLMS user by login
+    username.
+
+    **Example**
+
+    ```hot
+    user ::talentlms::users/get-user-by-username("adalovelace")
+    user.id
+    ```
+    """
+}
+fn
+(username: Str): Map {
+  get-user-by-username(username, {})
+},
+(username: Str, opts: Map): Map {
+  spec get-user-by-username-request(username)
+  if(is-err(spec), spec, ::api/send(spec.method, spec.path, spec.query, spec.body, opts))
+}
+
+create-user-request
+meta {
+    doc: """
+    Pure request descriptor `{method, path, query, body}` for
+    `POST /usersignup`. Compacts `null` fields recursively and verifies
+    TalentLMS's required `first_name`, `last_name`, `email`, and `login` fields
+    without echoing PII values in validation errors. Optional fields include
+    `password`, `user_type`, `bio`, `timezone`, `language`, `restrict_email`,
+    and `custom_field_1`..`custom_field_20`.
+
+    **Example**
+
+    ```hot
+    spec ::talentlms::users/create-user-request({
+      first_name: "Ada",
+      last_name: "Lovelace",
+      email: "ada@example.com",
+      login: "adalovelace",
+      bio: null
+    })
+    spec.method  // "POST"
+    spec.path    // "/usersignup"
+    ```
+    """
+}
+fn (fields: Map): Map {
+  body ::api/compact(untype(or(fields, {})))
+  missing filter([
+    if(is-null(non-blank(get(body, "first_name"))), "first_name", null),
+    if(is-null(non-blank(get(body, "last_name"))), "last_name", null),
+    if(is-null(non-blank(get(body, "email"))), "email", null),
+    if(is-null(non-blank(get(body, "login"))), "login", null)
+  ], is-some)
+
+  cond {
+    not(is-empty(missing)) => {
+      err(`talentlms: create-user requires ${join(missing, ", ")}; nothing was sent`)
+    }
+    => { {method: "POST", path: "/usersignup", query: {}, body: body} }
+  }
+}
+
+create-user
+meta {
+    doc: """
+    `POST /usersignup` - Register a new user in TalentLMS. Requires
+    `first_name`, `last_name`, `email`, and `login` (plus `password` when
+    required by portal settings, and any optional profile or `custom_field_N`
+    fields). `null` fields are omitted before form-encoding.
+
+    **Example**
+
+    ```hot
+    user ::talentlms::users/create-user({
+      first_name: "Ada",
+      last_name: "Lovelace",
+      email: "ada@example.com",
+      login: "adalovelace",
+      password: "ChangeMe123!"
+    })
+    user.id
+    ```
+    """
+}
+fn
+(fields: Map): Map {
+  create-user(fields, {})
+},
+(fields: Map, opts: Map): Map {
+  spec create-user-request(fields)
+  if(is-err(spec), spec, ::api/send(spec.method, spec.path, spec.query, spec.body, opts))
+}
+
+update-user-request
+meta {
+    doc: """
+    Pure request descriptor `{method, path, query, body}` for `POST /edituser`.
+    Validates `user-id`, compacts `null` fields from `changes`, rejects empty
+    update payloads, and includes `user_id` in the form body.
+
+    **Example**
+
+    ```hot
+    spec ::talentlms::users/update-user-request(43, {first_name: "Augusta", bio: null})
+    spec.method  // "POST"
+    spec.path    // "/edituser"
+    spec.body    // {first_name: "Augusta", user_id: "43"}
+    ```
+    """
+}
+fn (user-id: Str | Int, changes: Map): Map {
+  uid ::api/require-id(user-id, "user id")
+  body ::api/compact(untype(or(changes, {})))
+  cond {
+    is-err(uid) => { uid }
+    is-empty(body) => {
+      err("talentlms: update-user requires at least one non-null field; nothing was sent")
+    }
+    => {
+      {method: "POST", path: "/edituser", query: {}, body: {...body, user_id: uid}}
+    }
+  }
+}
+
+update-user
+meta {
+    doc: """
+    `POST /edituser` - Update fields on an existing TalentLMS user (`first_name`,
+    `last_name`, `email`, `login`, `password`, `status`, `user_type`, `bio`,
+    `timezone`, `language`, `custom_field_N`, ...). `null` fields are omitted.
+
+    **Example**
+
+    ```hot
+    updated ::talentlms::users/update-user(43, {first_name: "Augusta", status: "active"})
+    updated.first_name
+    ```
+    """
+}
+fn
+(user-id: Str | Int, changes: Map): Map {
+  update-user(user-id, changes, {})
+},
+(user-id: Str | Int, changes: Map, opts: Map): Map {
+  spec update-user-request(user-id, changes)
+  if(is-err(spec), spec, ::api/send(spec.method, spec.path, spec.query, spec.body, opts))
+}

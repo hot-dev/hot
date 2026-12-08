@@ -1,0 +1,15 @@
+::hot::pkg ns
+
+hot.pkg.veriff {
+  name: "hot.dev/veriff",
+  version: "0.1.0",
+  hot-min-version: "3.0.2",
+  description: "Veriff Station REST API v1 bindings for Hot. Verification sessions (create, update, delete), decision, person, media, attempts, and watchlist screening retrieval, binary media downloads as Bytes, HMAC-SHA256 request signing (raw JSON body on POST/PATCH, session/media ID on GET/DELETE), constant-time X-HMAC-SIGNATURE webhook verification and event normalization, and PII-redacted HttpError handling.",
+  author: "Hot Dev",
+  email: "support@hot.dev",
+  license: "Apache-2.0",
+  tags: ["compliance"],
+  deps: {},
+  src-paths: ["src/"],
+  test-paths: ["test/"]
+}

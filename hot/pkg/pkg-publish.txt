@@ -51,6 +51,7 @@ feed
 mysql
 pg
 redis
+snowflake
 sql
 sql-mysql
 sql-pg
@@ -92,8 +93,10 @@ elevenlabs
 # Business & Fintech
 bamboohr
 cal-com
+moodle
 plaid
 shopify
+talentlms
 openfigi
 
 # Infrastructure & Platform
@@ -106,6 +109,7 @@ openai-compatible
 
 # Google Workspace
 google-core
+google-bigquery
 google-gmail
 google-drive
 google-sheets
@@ -148,7 +152,9 @@ persona
 middesk
 sumsub
 onfido
+veriff
 cipherowl
+merkle-science
 flagright
 seon
 sift

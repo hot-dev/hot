@@ -105,6 +105,7 @@ hot.project.hot-pkg-all.test.paths [
     "./hot/pkg/gemini/test",
     "./hot/pkg/github/test",
     "./hot/pkg/gleif/test",
+    "./hot/pkg/google-bigquery/test",
     "./hot/pkg/google-calendar/test",
     "./hot/pkg/google-core/test",
     "./hot/pkg/google-docs/test",
@@ -126,6 +127,7 @@ hot.project.hot-pkg-all.test.paths [
     "./hot/pkg/libreoffice/test",
     "./hot/pkg/linear/test",
     "./hot/pkg/mcp/test",
+    "./hot/pkg/merkle-science/test",
     "./hot/pkg/microsoft-excel/test",
     "./hot/pkg/microsoft-graph/test",
     "./hot/pkg/microsoft-onedrive/test",
@@ -133,6 +135,7 @@ hot.project.hot-pkg-all.test.paths [
     "./hot/pkg/microsoft-sharepoint/test",
     "./hot/pkg/middesk/test",
     "./hot/pkg/modern-treasury/test",
+    "./hot/pkg/moodle/test",
     "./hot/pkg/mysql/test",
     "./hot/pkg/notabene/test",
     "./hot/pkg/notion/test",
@@ -171,6 +174,7 @@ hot.project.hot-pkg-all.test.paths [
     "./hot/pkg/sift/test",
     "./hot/pkg/slack-admin/test",
     "./hot/pkg/slack/test",
+    "./hot/pkg/snowflake/test",
     "./hot/pkg/sox/test",
     "./hot/pkg/ssh/test",
     "./hot/pkg/sql-mysql/test",
@@ -180,6 +184,7 @@ hot.project.hot-pkg-all.test.paths [
     "./hot/pkg/sumsub/test",
     "./hot/pkg/supabase-admin/test",
     "./hot/pkg/supabase/test",
+    "./hot/pkg/talentlms/test",
     "./hot/pkg/tavily/test",
     "./hot/pkg/telegram/test",
     "./hot/pkg/tesseract/test",
@@ -187,6 +192,7 @@ hot.project.hot-pkg-all.test.paths [
     "./hot/pkg/uk-sanctions/test",
     "./hot/pkg/un-sanctions/test",
     "./hot/pkg/vanta/test",
+    "./hot/pkg/veriff/test",
     "./hot/pkg/whatsapp/test",
     "./hot/pkg/whisper/test",
     "./hot/pkg/xai/test",
@@ -248,6 +254,7 @@ hot.project.hot-pkg-all.deps {
     "hot.dev/gemini": { "local": "./hot/pkg/gemini" },
     "hot.dev/github": { "local": "./hot/pkg/github" },
     "hot.dev/gleif": { "local": "./hot/pkg/gleif" },
+    "hot.dev/google-bigquery": { "local": "./hot/pkg/google-bigquery" },
     "hot.dev/google-calendar": { "local": "./hot/pkg/google-calendar" },
     "hot.dev/google-core": { "local": "./hot/pkg/google-core" },
     "hot.dev/google-docs": { "local": "./hot/pkg/google-docs" },
@@ -268,6 +275,7 @@ hot.project.hot-pkg-all.deps {
     "hot.dev/libreoffice": { "local": "./hot/pkg/libreoffice" },
     "hot.dev/linear": { "local": "./hot/pkg/linear" },
     "hot.dev/mcp": { "local": "./hot/pkg/mcp" },
+    "hot.dev/merkle-science": { "local": "./hot/pkg/merkle-science" },
     "hot.dev/microsoft-excel": { "local": "./hot/pkg/microsoft-excel" },
     "hot.dev/microsoft-graph": { "local": "./hot/pkg/microsoft-graph" },
     "hot.dev/microsoft-onedrive": { "local": "./hot/pkg/microsoft-onedrive" },
@@ -275,6 +283,7 @@ hot.project.hot-pkg-all.deps {
     "hot.dev/microsoft-sharepoint": { "local": "./hot/pkg/microsoft-sharepoint" },
     "hot.dev/middesk": { "local": "./hot/pkg/middesk" },
     "hot.dev/modern-treasury": { "local": "./hot/pkg/modern-treasury" },
+    "hot.dev/moodle": { "local": "./hot/pkg/moodle" },
     "hot.dev/mysql": { "local": "./hot/pkg/mysql" },
     "hot.dev/notabene": { "local": "./hot/pkg/notabene" },
     "hot.dev/notion": { "local": "./hot/pkg/notion" },
@@ -313,6 +322,7 @@ hot.project.hot-pkg-all.deps {
     "hot.dev/sift": { "local": "./hot/pkg/sift" },
     "hot.dev/slack": { "local": "./hot/pkg/slack" },
     "hot.dev/slack-admin": { "local": "./hot/pkg/slack-admin" },
+    "hot.dev/snowflake": { "local": "./hot/pkg/snowflake" },
     "hot.dev/sox": { "local": "./hot/pkg/sox" },
     "hot.dev/ssh": { "local": "./hot/pkg/ssh" },
     "hot.dev/sql": { "local": "./hot/pkg/sql" },
@@ -323,6 +333,7 @@ hot.project.hot-pkg-all.deps {
     "hot.dev/sumsub": { "local": "./hot/pkg/sumsub" },
     "hot.dev/supabase": { "local": "./hot/pkg/supabase" },
     "hot.dev/supabase-admin": { "local": "./hot/pkg/supabase-admin" },
+    "hot.dev/talentlms": { "local": "./hot/pkg/talentlms" },
     "hot.dev/tavily": { "local": "./hot/pkg/tavily" },
     "hot.dev/telegram": { "local": "./hot/pkg/telegram" },
     "hot.dev/tesseract": { "local": "./hot/pkg/tesseract" },
@@ -330,6 +341,7 @@ hot.project.hot-pkg-all.deps {
     "hot.dev/uk-sanctions": { "local": "./hot/pkg/uk-sanctions" },
     "hot.dev/un-sanctions": { "local": "./hot/pkg/un-sanctions" },
     "hot.dev/vanta": { "local": "./hot/pkg/vanta" },
+    "hot.dev/veriff": { "local": "./hot/pkg/veriff" },
     "hot.dev/whatsapp": { "local": "./hot/pkg/whatsapp" },
     "hot.dev/whisper": { "local": "./hot/pkg/whisper" },
     "hot.dev/xai": { "local": "./hot/pkg/xai" },
@@ -1159,6 +1171,7 @@ hot.project.pkg-test-linear.deps {}
 // google-* unit tests (SA claims, MIME + multipart builders — hermetic)
 hot.project.pkg-test-google.src.paths [
     "./hot/pkg/google-core/src",
+    "./hot/pkg/google-bigquery/src",
     "./hot/pkg/google-gmail/src",
     "./hot/pkg/google-drive/src",
     "./hot/pkg/google-sheets/src",
@@ -1167,6 +1180,7 @@ hot.project.pkg-test-google.src.paths [
     "./hot/pkg/google-calendar/src"
 ]
 hot.project.pkg-test-google.test.paths [
+    "./hot/pkg/google-bigquery/test",
     "./hot/pkg/google-calendar/test",
     "./hot/pkg/google-core/test",
     "./hot/pkg/google-docs/test",
@@ -2128,3 +2142,89 @@ hot.project.pkg-integration-onfido.src.paths ["./hot/pkg/onfido/src"]
 hot.project.pkg-integration-onfido.test.paths ["./hot/pkg/onfido/integration-test"]
 hot.project.pkg-integration-onfido.test.capture true
 hot.project.pkg-integration-onfido.deps {}
+
+// Veriff unit tests (hermetic)
+hot.project.pkg-test-veriff.src.paths ["./hot/pkg/veriff/src"]
+hot.project.pkg-test-veriff.test.paths ["./hot/pkg/veriff/test"]
+hot.project.pkg-test-veriff.test.capture true
+hot.project.pkg-test-veriff.deps {}
+
+// Veriff integration tests (live; read-only)
+hot.project.pkg-integration-veriff.src.paths ["./hot/pkg/veriff/src"]
+hot.project.pkg-integration-veriff.test.paths ["./hot/pkg/veriff/integration-test"]
+hot.project.pkg-integration-veriff.test.capture true
+hot.project.pkg-integration-veriff.deps {}
+
+// Merkle Science unit tests (hermetic)
+hot.project.pkg-test-merkle-science.src.paths ["./hot/pkg/merkle-science/src"]
+hot.project.pkg-test-merkle-science.test.paths ["./hot/pkg/merkle-science/test"]
+hot.project.pkg-test-merkle-science.test.capture true
+hot.project.pkg-test-merkle-science.deps {}
+
+// Merkle Science integration tests (live; read-only)
+hot.project.pkg-integration-merkle-science.src.paths ["./hot/pkg/merkle-science/src"]
+hot.project.pkg-integration-merkle-science.test.paths ["./hot/pkg/merkle-science/integration-test"]
+hot.project.pkg-integration-merkle-science.test.capture true
+hot.project.pkg-integration-merkle-science.deps {}
+
+// TalentLMS unit tests (hermetic)
+hot.project.pkg-test-talentlms.src.paths ["./hot/pkg/talentlms/src"]
+hot.project.pkg-test-talentlms.test.paths ["./hot/pkg/talentlms/test"]
+hot.project.pkg-test-talentlms.test.capture true
+hot.project.pkg-test-talentlms.deps {}
+
+// TalentLMS integration tests (live; read-only)
+hot.project.pkg-integration-talentlms.src.paths ["./hot/pkg/talentlms/src"]
+hot.project.pkg-integration-talentlms.test.paths ["./hot/pkg/talentlms/integration-test"]
+hot.project.pkg-integration-talentlms.test.capture true
+hot.project.pkg-integration-talentlms.deps {}
+
+// Moodle unit tests (hermetic)
+hot.project.pkg-test-moodle.src.paths ["./hot/pkg/moodle/src"]
+hot.project.pkg-test-moodle.test.paths ["./hot/pkg/moodle/test"]
+hot.project.pkg-test-moodle.test.capture true
+hot.project.pkg-test-moodle.deps {}
+
+// Moodle integration tests (live; read-only)
+hot.project.pkg-integration-moodle.src.paths ["./hot/pkg/moodle/src"]
+hot.project.pkg-integration-moodle.test.paths ["./hot/pkg/moodle/integration-test"]
+hot.project.pkg-integration-moodle.test.capture true
+hot.project.pkg-integration-moodle.deps {}
+
+// Google BigQuery unit tests (hermetic)
+hot.project.pkg-test-google-bigquery.src.paths ["./hot/pkg/google-bigquery/src"]
+hot.project.pkg-test-google-bigquery.test.paths ["./hot/pkg/google-bigquery/test"]
+hot.project.pkg-test-google-bigquery.test.capture true
+hot.project.pkg-test-google-bigquery.deps {
+    "hot.dev/google-core": { "local": "./hot/pkg/google-core" },
+    "hot.dev/jwt": { "local": "./hot/pkg/jwt" },
+    "hot.dev/oauth2": { "local": "./hot/pkg/oauth2" }
+}
+
+// Google BigQuery integration tests (live; read-only)
+hot.project.pkg-integration-google-bigquery.src.paths ["./hot/pkg/google-bigquery/src"]
+hot.project.pkg-integration-google-bigquery.test.paths ["./hot/pkg/google-bigquery/integration-test"]
+hot.project.pkg-integration-google-bigquery.test.capture true
+hot.project.pkg-integration-google-bigquery.deps {
+    "hot.dev/google-core": { "local": "./hot/pkg/google-core" },
+    "hot.dev/jwt": { "local": "./hot/pkg/jwt" },
+    "hot.dev/oauth2": { "local": "./hot/pkg/oauth2" }
+}
+
+// Snowflake unit tests (hermetic)
+hot.project.pkg-test-snowflake.src.paths ["./hot/pkg/snowflake/src"]
+hot.project.pkg-test-snowflake.test.paths ["./hot/pkg/snowflake/test"]
+hot.project.pkg-test-snowflake.test.capture true
+hot.project.pkg-test-snowflake.deps {
+    "hot.dev/jwt": { "local": "./hot/pkg/jwt" },
+    "hot.dev/oauth2": { "local": "./hot/pkg/oauth2" }
+}
+
+// Snowflake integration tests (live; read-only)
+hot.project.pkg-integration-snowflake.src.paths ["./hot/pkg/snowflake/src"]
+hot.project.pkg-integration-snowflake.test.paths ["./hot/pkg/snowflake/integration-test"]
+hot.project.pkg-integration-snowflake.test.capture true
+hot.project.pkg-integration-snowflake.deps {
+    "hot.dev/jwt": { "local": "./hot/pkg/jwt" },
+    "hot.dev/oauth2": { "local": "./hot/pkg/oauth2" }
+}

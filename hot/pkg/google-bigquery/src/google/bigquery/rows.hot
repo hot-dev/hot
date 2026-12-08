@@ -1,0 +1,542 @@
+::google::bigquery::rows ns
+meta {
+    doc: """
+    Pure BigQuery row/schema decoding and safe parameterized SQL builders.
+
+    BigQuery's REST API v2 returns query and table rows as
+    `{rows: [{f: [{v: ...}, ...]}]}` where scalars arrive as JSON strings,
+    arrays (`mode: "REPEATED"`) arrive as `[{v: ...}]`, and nested
+    `RECORD`/`STRUCT` values arrive as `{f: [{v: ...}]}`. This namespace
+    decodes them into plain Hot Maps using the response's `schema.fields`:
+
+    - `STRING`, `DATE`, `DATETIME`, `TIME`, `BYTES`, `GEOGRAPHY`, `INTERVAL` -> `Str`
+    - `BOOL` / `BOOLEAN` -> `Bool`
+    - `INT64` / `INTEGER` -> `Int`
+    - `FLOAT64` / `FLOAT` -> `Dec` (IEEE specials `"NaN"`, `"Infinity"`, `"-Infinity"` stay `Str`)
+    - `NUMERIC` / `BIGNUMERIC` -> `Dec` (arbitrary precision preserved)
+    - `TIMESTAMP` -> RFC 3339 UTC `Str` (e.g. `"2023-11-14T22:13:20.123456Z"`, converting BigQuery's default epoch-seconds notation; ISO-8601 strings pass through)
+    - `JSON` -> parsed Hot value via `from-json`
+    - `RECORD` / `STRUCT` -> nested Hot `Map` (recursively decoded)
+    - `REPEATED` mode -> Hot `Vec` (recursively decoded; null/empty becomes `[]`)
+
+    Use `query-parameter` (for `@name` parameters) and `positional-parameter`
+    (for `?` parameters) to bind user input safely without SQL string
+    interpolation.
+    """
+}
+
+::re ::hot::regex
+::time ::hot::time
+
+EPOCH
+meta {no-doc: true}
+::time/PlainDateTime(1970, 1, 1, 0, 0, 0)
+
+MIN_TIMESTAMP_SECONDS
+meta {no-doc: true}
+Dec("-62135596800")
+
+MAX_TIMESTAMP_SECONDS
+meta {no-doc: true}
+Dec("253402300799.999999")
+
+// ---------------------------------------------------------------------------
+// Internal scalar decoders
+// ---------------------------------------------------------------------------
+
+decode-bool
+meta {no-doc: true}
+fn (raw: Any): Any {
+  cond {
+    is-bool(raw) => { raw }
+    is-str(raw) => {
+      s lowercase(trim(raw))
+      cond {
+        eq(s, "true") => { true }
+        eq(s, "false") => { false }
+        => { raw }
+      }
+    }
+    => { Bool(raw) }
+  }
+}
+
+decode-int
+meta {no-doc: true}
+fn (raw: Any): Any {
+  cond {
+    is-int(raw) => { raw }
+    is-str(raw) => {
+      parsed Int(trim(raw))
+      if(is-err(parsed), raw, parsed)
+    }
+
+    is-dec(raw) => { Int(raw) }
+    => { raw }
+  }
+}
+
+decode-dec
+meta {no-doc: true}
+fn (raw: Any): Any {
+  cond {
+    is-dec(raw) => { raw }
+    is-int(raw) => { Dec(raw) }
+    is-str(raw) => {
+      parsed Dec(trim(raw))
+      if(is-err(parsed), raw, parsed)
+    }
+    => { raw }
+  }
+}
+
+decode-json
+meta {no-doc: true}
+fn (raw: Any): Any {
+  cond {
+    is-str(raw) => {
+      parsed from-json(raw)
+      if(is-err(parsed), raw, parsed)
+    }
+    => { raw }
+  }
+}
+
+format-epoch-seconds
+meta {no-doc: true}
+fn (sec: Dec): Str {
+  whole Int(floor(sec))
+  frac sub(sec, Dec(whole))
+  raw-micros Int(round(mul(frac, 1000000)))
+  carry gte(raw-micros, 1000000)
+  adj-secs if(carry, add(whole, 1), whole)
+  micros if(carry, 0, raw-micros)
+  dt Str(::time/add(EPOCH, ::time/seconds(adj-secs)))
+  cond {
+    eq(micros, 0) => { `${dt}Z` }
+    => {
+      padded pad-start(Str(micros), 6, "0")
+      trimmed ::re/replace(padded, "0+$", "")
+      `${dt}.${trimmed}Z`
+    }
+  }
+}
+
+decode-timestamp
+meta {no-doc: true}
+fn (raw: Any): Any {
+  cond {
+    is-str(raw) => {
+      s trim(raw)
+      parsed Dec(s)
+      cond {
+        is-err(parsed) => { raw }
+        between(parsed, MIN_TIMESTAMP_SECONDS, MAX_TIMESTAMP_SECONDS) => { format-epoch-seconds(parsed) }
+        => { raw }
+      }
+    }
+
+    or(is-int(raw), is-dec(raw)) => {
+      sec Dec(raw)
+      if(between(sec, MIN_TIMESTAMP_SECONDS, MAX_TIMESTAMP_SECONDS), format-epoch-seconds(sec), Str(raw))
+    }
+    => { raw }
+  }
+}
+
+unwrap-repeated-element
+meta {no-doc: true}
+fn (elem: Any): Any {
+  if(and(is-map(elem), in("v", keys(elem))), get(elem, "v"), elem)
+}
+
+// ---------------------------------------------------------------------------
+// Public row & value decoders
+// ---------------------------------------------------------------------------
+
+decode-value
+meta {
+    doc: """
+    Decode a single BigQuery `TableCell.v` value using its `TableFieldSchema`
+    descriptor (`{name, type, mode?, fields?}`). Handles `REPEATED` arrays,
+    nested `RECORD`/`STRUCT` maps, `INT64`/`INTEGER`, `FLOAT64`/`FLOAT`,
+    `NUMERIC`/`BIGNUMERIC` (preserved as `Dec`), `BOOL`/`BOOLEAN`,
+    `TIMESTAMP`, `DATE`, `DATETIME`, `TIME`, `JSON`, `STRING`, and `null`.
+
+    **Example**
+
+    ```hot
+    ::google::bigquery::rows/decode-value({name: "count", type: "INT64"}, "42")  // 42
+    ::google::bigquery::rows/decode-value({name: "price", type: "NUMERIC"}, "19.9900")  // 19.9900
+    ::google::bigquery::rows/decode-value({name: "tags", type: "STRING", mode: "REPEATED"}, [{v: "a"}, {v: "b"}])
+    // ["a", "b"]
+    ```
+    """
+}
+fn (field: Map, raw: Any): Any {
+  mode uppercase(or(get(field, "mode"), "NULLABLE"))
+  field-type uppercase(or(get(field, "type"), "STRING"))
+  cond {
+    eq(mode, "REPEATED") => {
+      cond {
+        is-null(raw) => { [] }
+        is-vec(raw) => {
+          item-field assoc(field, "mode", "NULLABLE")
+          map(raw, (elem) { decode-value(item-field, unwrap-repeated-element(elem)) })
+        }
+        => { raw }
+      }
+    }
+
+    is-null(raw) => { null }
+
+    or(eq(field-type, "RECORD"), eq(field-type, "STRUCT")) => {
+      cond {
+        and(is-map(raw), is-vec(get(raw, "f"))) => {
+          decode-row(or(get(field, "fields"), []), raw)
+        }
+        => { raw }
+      }
+    }
+
+    or(eq(field-type, "INT64"), eq(field-type, "INTEGER")) => { decode-int(raw) }
+    or(eq(field-type, "FLOAT64"), eq(field-type, "FLOAT")) => { decode-dec(raw) }
+    or(eq(field-type, "NUMERIC"), eq(field-type, "BIGNUMERIC")) => { decode-dec(raw) }
+    or(eq(field-type, "BOOL"), eq(field-type, "BOOLEAN")) => { decode-bool(raw) }
+    eq(field-type, "TIMESTAMP") => { decode-timestamp(raw) }
+    eq(field-type, "JSON") => { decode-json(raw) }
+
+    or(
+      eq(field-type, "STRING"),
+      eq(field-type, "DATE"),
+      eq(field-type, "DATETIME"),
+      eq(field-type, "TIME"),
+      eq(field-type, "BYTES"),
+      eq(field-type, "GEOGRAPHY"),
+      eq(field-type, "INTERVAL")
+    ) => { if(is-str(raw), raw, Str(raw)) }
+
+    => { raw }
+  }
+}
+
+decode-row
+meta {
+    doc: """
+    Decode one BigQuery `TableRow` (`{f: [{v: ...}, ...]}`) against
+    `schema.fields` into a plain Hot Map keyed by each field's `name`.
+
+    **Example**
+
+    ```hot
+    fields [{name: "id", type: "INT64"}, {name: "active", type: "BOOL"}]
+    ::google::bigquery::rows/decode-row(fields, {f: [{v: "7"}, {v: "true"}]})
+    // {id: 7, active: true}
+    ```
+    """
+}
+fn (fields: Vec, row: Map): Map {
+  cells or(get(row, "f"), [])
+  cell-count length(cells)
+  reduce(range(0, length(fields)), (acc, i) {
+    field fields[i]
+    cell if(lt(i, cell-count), cells[i], null)
+    raw if(is-map(cell), get(cell, "v"), null)
+    col-name or(get(field, "name"), `f${i}_`)
+    assoc(acc, col-name, decode-value(field, raw))
+  }, {})
+}
+
+decode-rows
+meta {
+    doc: """
+    Decode a Vec of BigQuery `TableRow` objects using `schema`
+    (`{fields: [...]}`) into a Vec of plain Hot Maps. Returns `[]` when
+    `schema` or `rows` is null or empty.
+
+    **Example**
+
+    ```hot
+    schema {fields: [{name: "city", type: "STRING"}, {name: "pop", type: "INT64"}]}
+    rows [{f: [{v: "Austin"}, {v: "979882"}]}]
+    ::google::bigquery::rows/decode-rows(schema, rows)
+    // [{city: "Austin", pop: 979882}]
+    ```
+    """
+}
+fn (schema: Map?, rows: Vec?): Vec {
+  fields if(is-map(schema), or(get(schema, "fields"), []), [])
+  cond {
+    or(is-empty(fields), is-null(rows), is-empty(or(rows, []))) => { [] }
+    => { map(or(rows, []), (row) { decode-row(fields, row) }) }
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Safe parameterized query builders
+// ---------------------------------------------------------------------------
+
+normalize-param-type-name
+meta {no-doc: true}
+fn (raw: Str): Str {
+  u uppercase(trim(raw))
+  cond {
+    eq(u, "INTEGER") => { "INT64" }
+    eq(u, "FLOAT") => { "FLOAT64" }
+    eq(u, "BOOLEAN") => { "BOOL" }
+    eq(u, "RECORD") => { "STRUCT" }
+    => { u }
+  }
+}
+
+encode-struct-fields
+meta {no-doc: true}
+fn (fields: Vec): Vec {
+  reduce(fields, (acc, f) {
+    cond {
+      is-err(acc) => { acc }
+      not(is-map(f)) => { err("google-bigquery: each structTypes entry must be a Map with name and type") }
+      => {
+        fname get(f, "name")
+        ftype get(f, "type")
+        cond {
+          or(is-null(fname), not(is-str(fname)), is-empty(trim(fname))) => {
+            err("google-bigquery: each structTypes entry requires a non-blank name")
+          }
+
+          is-null(ftype) => {
+            err(`google-bigquery: structTypes field "${fname}" requires a type`)
+          }
+          => {
+            encoded encode-parameter-type(ftype)
+            if(is-err(encoded), encoded, concat(acc, [{name: trim(fname), type: encoded}]))
+          }
+        }
+      }
+    }
+  }, [])
+}
+
+encode-parameter-type
+meta {
+    doc: """
+    Normalize a BigQuery `QueryParameterType` from a string shorthand
+    (`"STRING"`, `"INT64"`, `"NUMERIC"`, `"ARRAY<STRING>"`, ...) or a
+    structured Map (`{type: "ARRAY", arrayType: ...}`, `{type: "STRUCT",
+    structTypes: [...]}`). Legacy aliases (`INTEGER`, `FLOAT`, `BOOLEAN`,
+    `RECORD`) are normalized to GoogleSQL names.
+
+    **Example**
+
+    ```hot
+    ::google::bigquery::rows/encode-parameter-type("int64")  // {type: "INT64"}
+    ::google::bigquery::rows/encode-parameter-type("ARRAY<STRING>")
+    // {type: "ARRAY", arrayType: {type: "STRING"}}
+    ```
+    """
+}
+fn (param-type: Any): Map {
+  cond {
+    is-str(param-type) => {
+      trimmed trim(param-type)
+      upper uppercase(trimmed)
+      cond {
+        is-empty(trimmed) => { err("google-bigquery: parameter type must not be blank") }
+        and(starts-with(upper, "ARRAY<"), ends-with(upper, ">")) => {
+          inner trim(slice(trimmed, 6, sub(length(trimmed), 1)))
+          encoded encode-parameter-type(inner)
+          if(is-err(encoded), encoded, {type: "ARRAY", arrayType: encoded})
+        }
+        => { {type: normalize-param-type-name(trimmed)} }
+      }
+    }
+
+    is-map(param-type) => {
+      raw-type get(param-type, "type")
+      cond {
+        or(is-null(raw-type), not(is-str(raw-type)), is-empty(trim(raw-type))) => {
+          err("google-bigquery: parameter type Map requires a non-blank type field")
+        }
+        => {
+          t normalize-param-type-name(raw-type)
+          cond {
+            eq(t, "ARRAY") => {
+              at or(get(param-type, "arrayType"), get(param-type, "array-type"))
+              cond {
+                is-null(at) => { err("google-bigquery: ARRAY parameter type requires arrayType") }
+                => {
+                  encoded encode-parameter-type(at)
+                  if(is-err(encoded), encoded, {type: "ARRAY", arrayType: encoded})
+                }
+              }
+            }
+
+            eq(t, "STRUCT") => {
+              st or(get(param-type, "structTypes"), get(param-type, "struct-types"))
+              cond {
+                or(is-null(st), not(is-vec(st))) => {
+                  err("google-bigquery: STRUCT parameter type requires structTypes Vec")
+                }
+                => {
+                  encoded encode-struct-fields(st)
+                  if(is-err(encoded), encoded, {type: "STRUCT", structTypes: encoded})
+                }
+              }
+            }
+
+            => { {type: t} }
+          }
+        }
+      }
+    }
+
+    => { err("google-bigquery: parameter type must be a type name Str or QueryParameterType Map") }
+  }
+}
+
+encode-array-values
+meta {no-doc: true}
+fn (elem-type: Map, items: Vec): Vec {
+  reduce(items, (acc, item) {
+    cond {
+      is-err(acc) => { acc }
+      => {
+        encoded encode-parameter-value(elem-type, item)
+        if(is-err(encoded), encoded, concat(acc, [encoded]))
+      }
+    }
+  }, [])
+}
+
+encode-struct-values
+meta {no-doc: true}
+fn (struct-types: Vec, data: Map): Map {
+  reduce(struct-types, (acc, field) {
+    cond {
+      is-err(acc) => { acc }
+      => {
+        fname field.name
+        ftype field.type
+        encoded encode-parameter-value(ftype, get(data, fname))
+        if(is-err(encoded), encoded, assoc(acc, fname, encoded))
+      }
+    }
+  }, {})
+}
+
+encode-parameter-value
+meta {
+    doc: """
+    Encode a Hot value into a BigQuery `QueryParameterValue` matching a
+    normalized `QueryParameterType`. `null` becomes `{}` (BigQuery's JSON
+    representation of SQL `NULL`).
+
+    **Example**
+
+    ```hot
+    ::google::bigquery::rows/encode-parameter-value({type: "INT64"}, 42)  // {value: "42"}
+    ::google::bigquery::rows/encode-parameter-value({type: "STRING"}, null)  // {}
+    ```
+    """
+}
+fn (param-type: Map, value: Any): Map {
+  t param-type.type
+  cond {
+    is-null(value) => { {} }
+
+    eq(t, "ARRAY") => {
+      cond {
+        not(is-vec(value)) => { err("google-bigquery: ARRAY parameter value must be a Vec or null") }
+        => {
+          encoded encode-array-values(param-type.arrayType, value)
+          if(is-err(encoded), encoded, {arrayValues: encoded})
+        }
+      }
+    }
+
+    eq(t, "STRUCT") => {
+      cond {
+        not(is-map(value)) => { err("google-bigquery: STRUCT parameter value must be a Map or null") }
+        => {
+          encoded encode-struct-values(param-type.structTypes, value)
+          if(is-err(encoded), encoded, {structValues: encoded})
+        }
+      }
+    }
+
+    eq(t, "BOOL") => {
+      if(is-bool(value), {value: if(value, "true", "false")}, {value: lowercase(trim(Str(value)))})
+    }
+
+    eq(t, "JSON") => {
+      if(is-str(value), {value: value}, {value: to-json(untype(value))})
+    }
+
+    => { {value: Str(value)} }
+  }
+}
+
+query-parameter
+meta {
+    doc: """
+    Build a named BigQuery `QueryParameter` for GoogleSQL `@name`
+    placeholders. Accepts scalar types (`"STRING"`, `"INT64"`, `"FLOAT64"`,
+    `"NUMERIC"`, `"BIGNUMERIC"`, `"BOOL"`, `"DATE"`, `"DATETIME"`, `"TIME"`,
+    `"TIMESTAMP"`, `"JSON"`, `"BYTES"`), array shorthands like
+    `"ARRAY<STRING>"`, or full `QueryParameterType` Maps (including
+    `STRUCT` and `ARRAY<STRUCT>`). A leading `@` on `name` is stripped.
+
+    **Example**
+
+    ```hot
+    ::google::bigquery::rows/query-parameter("min_total", "NUMERIC", Dec("99.50"))
+    // {name: "min_total", parameterType: {type: "NUMERIC"}, parameterValue: {value: "99.50"}}
+
+    ::google::bigquery::rows/query-parameter("states", "ARRAY<STRING>", ["TX", "CA"])
+    // {name: "states", parameterType: {type: "ARRAY", arrayType: {type: "STRING"}}, parameterValue: {arrayValues: [{value: "TX"}, {value: "CA"}]}}
+    ```
+    """
+}
+fn (name: Str, param-type: Str | Map, value: Any): Map {
+  trimmed trim(name)
+  clean if(starts-with(trimmed, "@"), trim(slice(trimmed, 1)), trimmed)
+  cond {
+    is-empty(clean) => { err("google-bigquery: query parameter name must not be blank") }
+    => {
+      pt encode-parameter-type(param-type)
+      cond {
+        is-err(pt) => { pt }
+        => {
+          pv encode-parameter-value(pt, value)
+          if(is-err(pv), pv, {name: clean, parameterType: pt, parameterValue: pv})
+        }
+      }
+    }
+  }
+}
+
+positional-parameter
+meta {
+    doc: """
+    Build a positional BigQuery `QueryParameter` for GoogleSQL `?`
+    placeholders (same type/value support as `query-parameter`, without a
+    `name` field).
+
+    **Example**
+
+    ```hot
+    ::google::bigquery::rows/positional-parameter("INT64", 100)
+    // {parameterType: {type: "INT64"}, parameterValue: {value: "100"}}
+    ```
+    """
+}
+fn (param-type: Str | Map, value: Any): Map {
+  pt encode-parameter-type(param-type)
+  cond {
+    is-err(pt) => { pt }
+    => {
+      pv encode-parameter-value(pt, value)
+      if(is-err(pv), pv, {parameterType: pt, parameterValue: pv})
+    }
+  }
+}

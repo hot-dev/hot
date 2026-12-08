@@ -1,0 +1,38 @@
+::google::bigquery::integration::ctx ns
+
+::env ::hot::env
+
+// Placeholder settings for the google-bigquery integration suite. Unset
+// environment variables are skipped entirely, so absent credentials behave
+// exactly as if never configured.
+::hot::ctx/set(filter-vals({
+    "google.service.account": ::env/get("GOOGLE_SERVICE_ACCOUNT", ""),
+    "google.impersonate": ::env/get("GOOGLE_IMPERSONATE", ""),
+    "google.access.token": ::env/get("GOOGLE_ACCESS_TOKEN", ""),
+    "google.bigquery.project-id": ::env/get("GOOGLE_BIGQUERY_PROJECT_ID", ""),
+    "google.bigquery.api-root": ::env/get("GOOGLE_BIGQUERY_API_ROOT", "")
+}, (v) { not(is-empty(v)) }))
+
+configured
+meta {
+    doc: """
+    True when `GOOGLE_BIGQUERY_PROJECT_ID` and either `GOOGLE_SERVICE_ACCOUNT`
+    or `GOOGLE_ACCESS_TOKEN` are set.
+    """
+}
+fn (): Bool {
+    has-cred or(
+        is-some(::hot::ctx/get("google.service.account")),
+        is-some(::hot::ctx/get("google.access.token"))
+    )
+    and(has-cred, is-some(::hot::ctx/get("google.bigquery.project-id")))
+}
+
+skip
+meta {
+    doc: """Record a skip and pass."""
+}
+fn (why: Str): Bool {
+    println(`google-bigquery integration: ${why} - skipping`)
+    assert(true, `skipped: ${why}`)
+}

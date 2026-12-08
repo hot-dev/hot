@@ -1,0 +1,1239 @@
+::moodle::api ns
+meta {
+    ctx: {
+        "moodle.token": {required: false},
+        "moodle.base.url": {required: false, secret: false}
+    },
+    doc: """
+    Transport for the Moodle Web Services REST API
+    (`POST {base-url}/webservice/rest/server.php`).
+
+    Sends `wstoken`, `wsfunction`, `moodlewsrestformat=json`, and nested
+    PHP bracket-encoded parameters (`criteria[0][key]=email`,
+    `options[ids][0]=2`) in an `application/x-www-form-urlencoded` POST body so
+    `wstoken` never appears in URLs or HTTP access logs. Encodes booleans as
+    `"1"` / `"0"` to satisfy Moodle's strict `PARAM_BOOL` validation.
+
+    Detects Moodle's HTTP 200 JSON exception payloads
+    (`{exception, errorcode, message, debuginfo}`) as well as non-2xx HTTP
+    responses and non-JSON HTML error pages, returning `Err(HttpError)` with
+    user PII and `wstoken` secrets redacted.
+
+    **No silent retries.** Nothing in this package retries or sleeps. Check
+    `is-retryable` (HTTP 408, 429, 500, 502, 503, 504) and `retry-after`, and
+    let a handler or schedule `retry` policy back off.
+
+    **Per-call credentials.** Every API-calling function accepts an optional
+    trailing `opts` Map (`token`, `base-url`) or `RequestOptions`, resolved by
+    `resolve`: `opts` wins over context variables and is never written to ctx.
+    An explicit blank or null credential in `opts` returns `Err` and never
+    falls back to context. A per-call `base-url` requires a per-call `token`
+    so context tokens are never sent to a custom URL.
+    """
+}
+
+::ctx ::hot::ctx
+::uri ::hot::uri
+::re ::hot::regex
+
+is-ok-response ::hot::http/is-ok-response
+HttpRequest ::hot::http/HttpRequest
+HttpResponse ::hot::http/HttpResponse
+
+USER_AGENT
+meta {
+    doc: """
+    User-Agent header sent on every outgoing Moodle Web Services API request.
+
+    **Example**
+
+    ```hot
+    ::moodle::api/USER_AGENT  // "hot-dev-moodle/0.1.0"
+    ```
+    """
+}
+"hot-dev-moodle/0.1.0"
+
+REST_ENDPOINT_PATH
+meta {
+    doc: """
+    Standard Moodle Web Services REST endpoint path appended to `base-url`.
+
+    **Example**
+
+    ```hot
+    ::moodle::api/REST_ENDPOINT_PATH  // "/webservice/rest/server.php"
+    ```
+    """
+}
+"/webservice/rest/server.php"
+
+MAX_PAGES
+meta {
+    doc: """
+    Safety stop for `collect-pages` so a broken pagination loop cannot run forever.
+
+    **Example**
+
+    ```hot
+    ::moodle::api/MAX_PAGES  // 1000
+    ```
+    """
+}
+1000
+
+RETRYABLE_STATUSES
+meta {
+    doc: """
+    HTTP status codes considered transient and safe to retry by callers:
+    408, 429, 500, 502, 503, and 504. Moodle HTTP 200 JSON exceptions are not
+    retryable.
+
+    **Example**
+
+    ```hot
+    in(429, ::moodle::api/RETRYABLE_STATUSES)  // true
+    ```
+    """
+}
+[408, 429, 500, 502, 503, 504]
+
+// Normalized (lowercase, `-` and `_` stripped) field names redacted from HttpError.
+SENSITIVE_KEYS
+meta {no-doc: true}
+[
+  "wstoken",
+  "token",
+  "secret",
+  "password",
+  "privatekey",
+  "apikey",
+  "authorization",
+  "cookie",
+  "setcookie",
+  "sesskey",
+  "sessionkey",
+  "moodlesession",
+  "email",
+  "emailaddress",
+  "phone",
+  "phone1",
+  "phone2",
+  "phonenumber",
+  "mobilephone",
+  "homephone",
+  "workphone",
+  "address",
+  "lastip",
+  "ip",
+  "ssn",
+  "sin",
+  "tin",
+  "nationalid",
+  "dob",
+  "dateofbirth",
+  "birthdate",
+  "idnumber"
+]
+
+SENSITIVE_HEADERS
+meta {no-doc: true}
+["authorization", "cookie", "set-cookie", "x-api-key", "proxy-authorization"]
+
+RESERVED_PARAMS
+meta {no-doc: true}
+["wstoken", "wsfunction", "moodlewsrestformat"]
+
+// ---------------------------------------------------------------------------
+// Basic helpers
+// ---------------------------------------------------------------------------
+
+non-blank
+meta {no-doc: true}
+fn (value: Any): Str? {
+  if(is-str(value), if(is-empty(trim(value)), null, trim(value)), null)
+}
+
+header
+meta {
+    doc: """
+    Case-insensitive lookup of `name` in an HTTP `headers` Map. Returns the
+    trimmed string value when found, or `null` when absent.
+
+    **Example**
+
+    ```hot
+    ::moodle::api/header({"Retry-After": "15"}, "retry-after")  // "15"
+    ```
+    """
+}
+fn (headers: Map, name: Str): Str? {
+  cond {
+    not(is-map(headers)) => { null }
+    => {
+      target lowercase(trim(name))
+      found find-first(keys(headers), (k) { eq(lowercase(Str(k)), target) })
+      cond {
+        is-null(found) => { null }
+        => {
+          val get(headers, found)
+          if(is-null(val), null, trim(Str(val)))
+        }
+      }
+    }
+  }
+}
+
+parse-int
+meta {
+    doc: """
+    Parse an `Int` from an `Int` or a decimal-digit `Str`; returns `null` for
+    anything else without failing.
+
+    **Example**
+
+    ```hot
+    ::moodle::api/parse-int("42")  // 42
+    ::moodle::api/parse-int("abc")  // null
+    ```
+    """
+}
+fn (value: Any): Int? {
+  cond {
+    is-int(value) => { value }
+    not(is-str(value)) => { null }
+    ::re/is-match(trim(value), "^-?[0-9]{1,15}$") => { Int(trim(value)) }
+    => { null }
+  }
+}
+
+// ---------------------------------------------------------------------------
+// PII & token redaction
+// ---------------------------------------------------------------------------
+
+redact-text
+meta {
+    doc: """
+    Redact secrets and learner PII from free text so `HttpError` messages,
+    `debuginfo`, and headers are safe to log: `wstoken=...` parameters,
+    Bearer/Basic auth values, 32+ character hex Moodle tokens, email addresses,
+    SSNs, and phone numbers are scrubbed while keeping HTTP status codes and
+    Moodle error codes readable.
+
+    **Example**
+
+    ```hot
+    ::moodle::api/redact-text("wstoken=a1b2c3d4e5f60718293a4b5c6d7e8f90 for ada@example.edu")
+    // "wstoken=[redacted] for [redacted-email]"
+    ```
+    """
+}
+fn (msg: Str): Str {
+  msg
+    |> ::re/replace-all("(?i)(wstoken\\s*[=:]\\s*)[^&\\s\"'<>]+", "$1[redacted]")
+    |> ::re/replace-all("(?i)(?:bearer|basic)\\s+[A-Za-z0-9._~+/=-]+", "[redacted]")
+    |> ::re/replace-all("[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\\.[A-Za-z]{2,}", "[redacted-email]")
+    |> ::re/replace-all("(?:\\+?[0-9]{1,3}[\\s.-]?)?\\([0-9]{3}\\)[\\s.-]?[0-9]{3}[\\s.-]?[0-9]{4}", "[redacted]")
+    |> ::re/replace-all("\\b[0-9]{3}-[0-9]{2}-[0-9]{4}\\b", "[redacted]")
+    |> ::re/replace-all("\\b[0-9]{3}[\\s.-][0-9]{3}[\\s.-][0-9]{4}\\b", "[redacted]")
+    |> ::re/replace-all("\\+[0-9][0-9 ./-]{6,}[0-9]", "[redacted]")
+    |> ::re/replace-all("\\b[0-9a-fA-F]{32,}\\b", "[redacted]")
+}
+
+redact-token-in-str
+meta {no-doc: true}
+fn (msg: Str, token: Str?): Str {
+  tok non-blank(token)
+  cond {
+    is-null(tok) => { msg }
+    => {
+      encoded ::uri/encode(tok)
+      first-pass ::re/replace-all(msg, ::re/escape(tok), "[redacted]")
+      if(eq(encoded, tok), first-pass, ::re/replace-all(first-pass, ::re/escape(encoded), "[redacted]"))
+    }
+  }
+}
+
+is-sensitive-key
+meta {
+    doc: """
+    True when `key` matches a Moodle credential or learner PII field name in
+    any casing or punctuation (`wstoken`, `token`, `email`, `phone1`, `phone2`,
+    `address`, `lastip`, `idnumber`, `password`, `sesskey`, ...).
+
+    **Example**
+
+    ```hot
+    ::moodle::api/is-sensitive-key("wstoken")  // true
+    ::moodle::api/is-sensitive-key("phone1")  // true
+    ::moodle::api/is-sensitive-key("errorcode")  // false
+    ```
+    """
+}
+fn (key: Any): Bool {
+  normalized lowercase(Str(key))
+    |> ::re/replace-all("[-_]", "")
+  in(normalized, SENSITIVE_KEYS)
+}
+
+redact
+meta {
+    doc: """
+    Recursively redact credentials and learner PII from a decoded payload.
+    Optionally accepts an active `token` string so any literal or URL-encoded
+    echo of that token is scrubbed even when it does not look like a 32-char
+    hex string.
+
+    **Example**
+
+    ```hot
+    ::moodle::api/redact({errorcode: "invalidtoken", wstoken: "abc", email: "ada@example.edu"})
+    // {errorcode: "invalidtoken", wstoken: "[redacted]", email: "[redacted]"}
+    ```
+    """
+}
+fn
+(value: Any): Any {
+  redact(value, null)
+},
+(value: Any, token: Str?): Any {
+  cond {
+    is-map(value) => {
+      reduce(keys(value), (acc, k) {
+        v get(value, k)
+        assoc(acc, k, if(and(is-sensitive-key(k), is-some(v)), "[redacted]", redact(v, token)))
+      }, {})
+    }
+
+    is-vec(value) => { map(value, (item) { redact(item, token) }) }
+    is-str(value) => { redact-text(redact-token-in-str(value, token)) }
+    => { value }
+  }
+}
+
+redact-headers
+meta {no-doc: true}
+fn (headers: Map, token: Str?): Map {
+  cond {
+    not(is-map(headers)) => { {} }
+    => {
+      reduce(keys(headers), (acc, k) {
+        low lowercase(Str(k))
+        v get(headers, k)
+        safe cond {
+          and(in(low, SENSITIVE_HEADERS), is-some(v)) => { "[redacted]" }
+          is-str(v) => { redact-text(redact-token-in-str(v, token)) }
+          => { v }
+        }
+
+        assoc(acc, k, safe)
+      }, {})
+    }
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Errors & Moodle HTTP 200 exception detection
+// ---------------------------------------------------------------------------
+
+HttpError
+meta {
+    doc: """
+    A failed Moodle Web Services response — either a non-2xx HTTP response, a
+    non-JSON 2xx error page, or Moodle's HTTP 200 JSON exception object
+    (`{exception, errorcode, message, debuginfo}`) — with PII and `wstoken`
+    secrets redacted.
+
+    - `status`: HTTP status code (`200` for Moodle JSON exceptions, or 4xx/5xx)
+    - `exception`: Moodle exception class (e.g. `"invalid_parameter_exception"`),
+      or `null`
+    - `errorcode`: Moodle error code (e.g. `"invalidtoken"`, `"accessexception"`,
+      `"invalidparameter"`), or `null`
+    - `debuginfo`: redacted Moodle `debuginfo` string when present, else `null`
+    - `retry-after`: parsed `Retry-After` delay in seconds, or `null`
+    - `message`: one readable, redacted line
+    - `headers`, `body`: redacted response headers and decoded body
+
+    **Example**
+
+    ```hot
+    resp ::hot::http/HttpResponse({
+      status: 200,
+      headers: {},
+      body: "{\"exception\":\"moodle_exception\",\"errorcode\":\"invalidtoken\",\"message\":\"Invalid token - token not found\"}"
+    })
+    e ::moodle::api/HttpError(resp)
+    e.errorcode  // "invalidtoken"
+    ```
+    """
+}
+type {
+    status: Int,
+    exception: Str?,
+    errorcode: Str?,
+    debuginfo: Str?,
+    headers: Map,
+    body: Any,
+    message: Str,
+    retry-after: Int?
+}
+
+decode-json-body
+meta {no-doc: true}
+fn (body: Any): Map {
+  cond {
+    is-null(body) => { {ok: true, value: null} }
+    is-map(body) => { {ok: true, value: body} }
+    is-vec(body) => { {ok: true, value: body} }
+    is-bool(body) => { {ok: true, value: body} }
+    is-int(body) => { {ok: true, value: body} }
+    is-dec(body) => { {ok: true, value: body} }
+
+    is-bytes(body) => { decode-json-body(Str(body)) }
+
+    is-str(body) => {
+      trimmed trim(body)
+      cond {
+        is-empty(trimmed) => { {ok: true, value: null} }
+        => {
+          parsed from-json(trimmed)
+          if(is-err(parsed), {ok: false, value: body}, {ok: true, value: parsed})
+        }
+      }
+    }
+
+    => { {ok: true, value: body} }
+  }
+}
+
+is-moodle-exception
+meta {
+    doc: """
+    True when a decoded Moodle response body is a Moodle Web Services exception
+    Map carrying a non-blank `exception` or `errorcode` field. Moodle returns
+    these with HTTP status 200.
+
+    **Example**
+
+    ```hot
+    ::moodle::api/is-moodle-exception({exception: "moodle_exception", errorcode: "invalidtoken", message: "Invalid token"})  // true
+    ::moodle::api/is-moodle-exception({sitename: "Academy"})  // false
+    ::moodle::api/is-moodle-exception([{id: 1}])  // false
+    ```
+    """
+}
+fn (body: Any): Bool {
+  and(
+    is-map(body),
+    or(
+      is-some(non-blank(get(body, "exception"))),
+      is-some(non-blank(get(body, "errorcode")))
+    )
+  )
+}
+
+truncate-text
+meta {no-doc: true}
+fn (s: Str, max-len: Int): Str {
+  if(gt(length(s), max-len), `${slice(s, 0, max-len)}...`, s)
+}
+
+extract-error-detail
+meta {no-doc: true}
+fn (body: Any): Str? {
+  cond {
+    is-map(body) => {
+      or(
+        non-blank(get(body, "message")),
+        or(non-blank(get(body, "error")), non-blank(get(body, "exception")))
+      )
+    }
+
+    is-str(body) => {
+      trimmed non-blank(body)
+      if(is-null(trimmed), null, truncate-text(trimmed, 200))
+    }
+
+    => { null }
+  }
+}
+
+error-message
+meta {
+    doc: """
+    Format a readable, redacted one-line error summary for a Moodle HTTP or
+    web service exception failure.
+
+    **Example**
+
+    ```hot
+    ::moodle::api/error-message(200, "invalidtoken", "moodle_exception", "Invalid token - token not found")
+    // "moodle: HTTP 200 [invalidtoken]: Invalid token - token not found"
+    ```
+    """
+}
+fn (status: Int, errorcode: Str?, exception: Str?, detail: Str?): Str {
+  code-tag or(non-blank(errorcode), non-blank(exception))
+  summary or(non-blank(detail), "no error details")
+  clean redact-text(summary)
+  cond {
+    is-some(code-tag) => { `moodle: HTTP ${status} [${code-tag}]: ${clean}` }
+    => { `moodle: HTTP ${status}: ${clean}` }
+  }
+}
+
+http-error
+meta {
+    doc: """
+    Build a redacted `HttpError` from an `HttpResponse`, optionally scrubbing
+    an explicit `token` value from every header, message, `debuginfo`, and body
+    field. Handles both non-2xx HTTP responses and HTTP 200 Moodle exceptions.
+
+    **Example**
+
+    ```hot
+    resp ::hot::http/HttpResponse({
+      status: 200,
+      headers: {},
+      body: {exception: "moodle_exception", errorcode: "invalidtoken", message: "Invalid token my-secret-tok"}
+    })
+    e ::moodle::api/http-error(resp, "my-secret-tok")
+    contains(e.message, "my-secret-tok")  // false
+    ```
+    """
+}
+fn
+(response: HttpResponse): HttpError {
+  http-error(response, null)
+},
+(response: HttpResponse, token: Str?): HttpError {
+  headers or(response.headers, {})
+  decoded decode-json-body(response.body)
+  raw-body decoded.value
+  safe-body redact(raw-body, token)
+  safe-headers redact-headers(headers, token)
+  ra parse-int(header(headers, "retry-after"))
+  exc if(is-map(safe-body), non-blank(get(safe-body, "exception")), null)
+  code if(is-map(safe-body), non-blank(get(safe-body, "errorcode")), null)
+  dbg if(is-map(safe-body), non-blank(get(safe-body, "debuginfo")), null)
+  detail extract-error-detail(safe-body)
+  msg cond {
+    and(is-ok-response(response), not(decoded.ok)) => {
+      `moodle: HTTP ${response.status} [invalid_response]: expected JSON response, got non-JSON body`
+    }
+    => { error-message(response.status, code, exc, detail) }
+  }
+
+  eff-code if(and(is-ok-response(response), not(decoded.ok), is-null(code)), "invalid_response", code)
+  HttpError({
+    status: response.status,
+    exception: exc,
+    errorcode: eff-code,
+    debuginfo: dbg,
+    headers: safe-headers,
+    body: safe-body,
+    message: redact-token-in-str(msg, token),
+    retry-after: if(and(is-some(ra), gte(ra, 0)), ra, null)
+  })
+}
+
+HttpResponse -> HttpError
+meta {
+    doc: """
+    Coerce a failed `HttpResponse` (non-2xx or HTTP 200 Moodle exception) into
+    a redacted `HttpError`.
+
+    **Example**
+
+    ```hot
+    resp ::hot::http/HttpResponse({status: 429, headers: {"Retry-After": "20"}, body: "Too Many Requests"})
+    ::moodle::api/HttpError(resp).retry-after  // 20
+    ```
+    """
+}
+fn (response: HttpResponse): HttpError {
+  http-error(response, null)
+}
+
+plain-error
+meta {no-doc: true}
+fn (error: Result): Any {
+  payload if(is-err(error), err-value(error), error)
+  if(or(is-null(payload), is-str(payload)), payload, untype(payload))
+}
+
+error-status
+meta {
+    doc: """
+    HTTP status code from an `HttpError`, `HttpResponse`, or `Result.Err`
+    wrapping one; returns `null` for transport errors.
+
+    **Example**
+
+    ```hot
+    ::moodle::api/error-status(err({status: 503}))  // 503
+    ::moodle::api/error-status(err("connection refused"))  // null
+    ```
+    """
+}
+fn (error: Result): Int? {
+  payload plain-error(error)
+  if(is-map(payload), get(payload, "status"), null)
+}
+
+error-code
+meta {
+    doc: """
+    Moodle `errorcode` (such as `"invalidtoken"`, `"accessexception"`, or
+    `"invalidparameter"`) from an `HttpError` or `Result.Err`, or `null` when
+    absent.
+
+    **Example**
+
+    ```hot
+    ::moodle::api/error-code(err({status: 200, errorcode: "invalidtoken"}))  // "invalidtoken"
+    ```
+    """
+}
+fn (error: Result): Str? {
+  payload plain-error(error)
+  if(is-map(payload), non-blank(get(payload, "errorcode")), null)
+}
+
+retry-after
+meta {
+    doc: """
+    Extract the `Retry-After` delay in seconds from an `HttpError`,
+    `HttpResponse`, `Result.Err`, or raw header value; returns `null` when
+    absent or non-numeric.
+
+    **Example**
+
+    ```hot
+    ::moodle::api/retry-after(err({status: 429, retry-after: 12}))  // 12
+    ::moodle::api/retry-after("30")  // 30
+    ```
+    """
+}
+fn (error: Result): Int? {
+  payload plain-error(error)
+  parsed cond {
+    is-map(payload) => {
+      direct get(payload, "retry-after")
+      cond {
+        is-some(direct) => { parse-int(direct) }
+        is-map(get(payload, "headers")) => { parse-int(header(get(payload, "headers"), "retry-after")) }
+        => { null }
+      }
+    }
+    => { parse-int(payload) }
+  }
+
+  if(and(is-some(parsed), gte(parsed, 0)), parsed, null)
+}
+
+is-retryable
+meta {
+    doc: """
+    True when a failed Moodle call is transient and worth retrying: HTTP 408,
+    429, 500, 502, 503, or 504. Moodle HTTP 200 application exceptions (such as
+    `invalidtoken` or `invalidparameter`) return `false`.
+
+    **Example**
+
+    ```hot
+    ::moodle::api/is-retryable(err({status: 503}))  // true
+    ::moodle::api/is-retryable(err({status: 200, errorcode: "invalidtoken"}))  // false
+    ```
+    """
+}
+fn (error: Result): Bool {
+  status error-status(error)
+  and(is-some(status), in(status, RETRYABLE_STATUSES))
+}
+
+// ---------------------------------------------------------------------------
+// Auth & configuration resolution
+// ---------------------------------------------------------------------------
+
+RequestOptions
+meta {
+    doc: """
+    Per-call credentials and endpoint options accepted as the optional trailing
+    argument of every API-calling function. A plain Map with the same keys also
+    works.
+
+    - `token`: overrides `moodle.token` for this call (masked in call records)
+    - `base-url`: overrides `moodle.base.url` (e.g. `"https://lms.example.edu"`);
+      requires `token` in the same `opts` so context tokens never leak
+
+    **Example**
+
+    ```hot
+    opts ::moodle::api/RequestOptions({token: "tenant-token", base-url: "https://lms.example.edu"})
+    opts.base-url  // "https://lms.example.edu"
+    ```
+    """
+}
+type {
+    token: Str?,
+    base-url: Str?
+}
+
+normalize-base-url
+meta {
+    doc: """
+    Trim whitespace and trailing slashes from a Moodle site base URL.
+
+    **Example**
+
+    ```hot
+    ::moodle::api/normalize-base-url("  https://lms.example.edu/moodle/// ")
+    // "https://lms.example.edu/moodle"
+    ```
+    """
+}
+fn (url: Str): Str {
+  ::re/replace-all(trim(url), "/+$", "")
+}
+
+endpoint-url
+meta {
+    doc: """
+    Validate a Moodle site `base-url` and resolve it to the REST endpoint
+    `{base-url}/webservice/rest/server.php`. If `base-url` already ends with
+    `/webservice/rest/server.php`, it is returned normalized without
+    duplicating the path. Rejects non-HTTP(S) URLs and URLs containing query
+    strings or fragments so `wstoken` never enters URLs.
+
+    **Example**
+
+    ```hot
+    ::moodle::api/endpoint-url("https://lms.example.edu/")
+    // "https://lms.example.edu/webservice/rest/server.php"
+    ```
+    """
+}
+fn (base-url: Str): Str {
+  cleaned normalize-base-url(base-url)
+  low lowercase(cleaned)
+  cond {
+    not(or(starts-with(low, "https://"), starts-with(low, "http://"))) => {
+      err("moodle: base-url must start with https:// or http://.")
+    }
+
+    or(contains(cleaned, "?"), contains(cleaned, "#")) => {
+      err("moodle: base-url must not include query parameters or fragments; wstoken is sent in the POST body.")
+    }
+
+    not(::re/is-match(low, "^https?://[^/\\s]+")) => {
+      err("moodle: base-url must include a valid host name.")
+    }
+
+    ends-with(low, REST_ENDPOINT_PATH) => { cleaned }
+    => { `${cleaned}${REST_ENDPOINT_PATH}` }
+  }
+}
+
+blank-credential
+meta {
+    doc: """
+    Return the first key in `names` that is present in `opts` with a blank or
+    null value, else `null`. Explicit blank credentials always return `Err`
+    rather than silently falling back to context variables.
+
+    **Example**
+
+    ```hot
+    ::moodle::api/blank-credential({token: "  "}, ["token", "base-url"])  // "token"
+    ::moodle::api/blank-credential({}, ["token", "base-url"])  // null
+    ```
+    """
+}
+fn (opts: Map, names: Vec): Str? {
+  find-first(names, (name) { and(in(name, keys(opts)), is-null(non-blank(get(opts, name)))) })
+}
+
+resolve-from
+meta {
+    doc: """
+    Pure credential and base-URL resolver: merges `options` over `ctx-values`
+    (`moodle.token`, `moodle.base.url`) and returns
+    `{token, base-url, endpoint-url}`.
+
+    Returns `Err` when:
+    - `token` or `base-url` is explicitly present in `options` with a blank or
+      null value (never falls back to context)
+    - `base-url` is set in `options` without `token` in `options` (context
+      tokens are never sent to a per-call URL)
+    - no `token` is configured
+    - no `base-url` is configured, or `base-url` is invalid
+
+    **Example**
+
+    ```hot
+    cfg ::moodle::api/resolve-from({}, {"moodle.token": "tok", "moodle.base.url": "https://lms.example.edu"})
+    cfg.endpoint-url  // "https://lms.example.edu/webservice/rest/server.php"
+    ```
+    """
+}
+fn (options: Map, ctx-values: Map): Map {
+  blank blank-credential(options, ["token", "base-url"])
+  opt-tok non-blank(get(options, "token"))
+  opt-url non-blank(get(options, "base-url"))
+  ctx-tok non-blank(get(ctx-values, "moodle.token"))
+  ctx-url non-blank(get(ctx-values, "moodle.base.url"))
+  tok or(opt-tok, ctx-tok)
+  raw-url or(opt-url, ctx-url)
+
+  cond {
+    is-some(blank) => {
+      err(`moodle: ${blank} is in the call's opts but is blank or null. Pass a value, or leave ${blank} out to use context variables.`)
+    }
+
+    and(is-some(opt-url), is-null(opt-tok)) => {
+      err("moodle: base-url is in the call's opts without token. Pass token with it. Context credentials are never sent to a per-call URL.")
+    }
+
+    is-null(tok) => {
+      err("moodle: moodle.token is not set. Add your Moodle web service token in Context Variables, or pass {token: ...} in the call's opts.")
+    }
+
+    is-null(raw-url) => {
+      err("moodle: moodle.base.url is not set. Add your Moodle site URL (e.g. https://lms.example.edu) in Context Variables, or pass {base-url: ...} in the call's opts.")
+    }
+
+    => {
+      resolved-endpoint endpoint-url(raw-url)
+      cond {
+        is-err(resolved-endpoint) => { resolved-endpoint }
+        => {
+          {
+            token: tok,
+            base-url: normalize-base-url(raw-url),
+            endpoint-url: resolved-endpoint
+          }
+        }
+      }
+    }
+  }
+}
+
+resolve
+meta {
+    ctx: {
+        "moodle.token": {required: false},
+        "moodle.base.url": {required: false, secret: false}
+    },
+    doc: """
+    Resolve `{token, base-url, endpoint-url}` for one call from `options` over
+    context variables (`moodle.token`, `moodle.base.url`). Marks tokens with
+    `::hot::ctx/mark-secret` so call records mask them, and never writes to ctx.
+
+    **Example**
+
+    ```hot
+    creds ::moodle::api/resolve({token: "tenant-tok", base-url: "https://lms.example.edu"})
+    creds.endpoint-url  // "https://lms.example.edu/webservice/rest/server.php"
+    ```
+    """
+}
+fn
+(): Map {
+  resolve({})
+},
+(options: Any): Map {
+  opts if(is-null(options), {}, untype(options))
+  opt-tok non-blank(get(opts, "token"))
+  raw-ctx-tok ::ctx/get("moodle.token")
+  ctx-tok non-blank(raw-ctx-tok)
+  if(is-some(opt-tok), ::ctx/mark-secret(opt-tok))
+  if(is-some(ctx-tok), ::ctx/mark-secret(ctx-tok))
+  resolve-from(opts, {
+    "moodle.token": raw-ctx-tok,
+    "moodle.base.url": ::ctx/get("moodle.base.url")
+  })
+}
+
+// ---------------------------------------------------------------------------
+// Compacting & PHP bracket form encoding
+// ---------------------------------------------------------------------------
+
+compact
+meta {
+    doc: """
+    Recursively drop `null` values from Maps and Vectors so outgoing Moodle
+    parameter payloads never encode unset optional fields. Preserves `false`,
+    `0`, and `""`.
+
+    **Example**
+
+    ```hot
+    ::moodle::api/compact({courseid: 4, suspend: false, timeend: null, ids: [1, null, 2]})
+    // {courseid: 4, suspend: false, ids: [1, 2]}
+    ```
+    """
+}
+fn (value: Any): Any {
+  cond {
+    is-map(value) => {
+      reduce(keys(value), (acc, k) {
+        v get(value, k)
+        if(is-null(v), acc, assoc(acc, k, compact(v)))
+      }, {})
+    }
+
+    is-vec(value) => { map(filter(value, is-some), (item) { compact(item) }) }
+    => { value }
+  }
+}
+
+encode-scalar
+meta {no-doc: true}
+fn (value: Any): Str {
+  cond {
+    is-bool(value) => { if(value, "1", "0") }
+    => { Str(value) }
+  }
+}
+
+flatten-value
+meta {no-doc: true}
+fn (prefix: Str, value: Any): Vec {
+  unwrapped if(or(is-null(value), is-str(value), is-int(value), is-dec(value), is-bool(value)), value, untype(value))
+  cond {
+    is-null(unwrapped) => { [] }
+    is-map(unwrapped) => {
+      mapcat(keys(unwrapped), (k) {
+        child-key if(is-empty(prefix), Str(k), `${prefix}[${Str(k)}]`)
+        flatten-value(child-key, get(unwrapped, k))
+      })
+    }
+
+    is-vec(unwrapped) => {
+      kept filter(unwrapped, is-some)
+      mapcat(range(0, length(kept)), (idx) {
+        child-key `${prefix}[${idx}]`
+        flatten-value(child-key, kept[idx])
+      })
+    }
+
+    => {
+      if(is-empty(prefix), [], [{key: prefix, value: encode-scalar(unwrapped)}])
+    }
+  }
+}
+
+flatten-form-params
+meta {
+    doc: """
+    Flatten a nested Map (with arbitrarily nested Maps and Vectors) into an
+    ordered Vector of `{key, value}` string pairs using Moodle's PHP bracket
+    notation (e.g. `criteria[0][key]`, `options[ids][0]`). Drops `null` values
+    and encodes booleans as `"1"` / `"0"` for Moodle's `PARAM_BOOL`.
+
+    **Example**
+
+    ```hot
+    ::moodle::api/flatten-form-params({options: {ids: [2, 5]}, addsubcategories: false})
+    // [{key: "options[ids][0]", value: "2"}, {key: "options[ids][1]", value: "5"}, {key: "addsubcategories", value: "0"}]
+    ```
+    """
+}
+fn (params: Map): Vec {
+  cleaned compact(untype(or(params, {})))
+  flatten-value("", cleaned)
+}
+
+encode-form
+meta {
+    doc: """
+    Encode a nested Map into an `application/x-www-form-urlencoded` body string
+    using PHP bracket notation (`criteria[0][key]=email&criteria[0][value]=...`,
+    `options[ids][0]=2`, `courseids[0]=4`). Null values and empty containers
+    are omitted, booleans encode as `"1"` / `"0"`, and keys and values are
+    percent-encoded.
+
+    **Example**
+
+    ```hot
+    ::moodle::api/encode-form({courseids: [2, 5], onlyactive: true, skip: null})
+    // "courseids%5B0%5D=2&courseids%5B1%5D=5&onlyactive=1"
+    ```
+    """
+}
+fn (params: Map): Str {
+  pairs flatten-form-params(params)
+  encoded map(pairs, (pair) { `${::uri/encode(pair.key)}=${::uri/encode(pair.value)}` })
+  join(encoded, "&")
+}
+
+// ---------------------------------------------------------------------------
+// Requests, response parsing & escape hatch
+// ---------------------------------------------------------------------------
+
+build-request
+meta {
+    doc: """
+    Build (without sending) a `POST` `HttpRequest` for a Moodle Web Services
+    REST call. Sends `wstoken`, `wsfunction`, `moodlewsrestformat=json`, and
+    PHP bracket-encoded `params` in an `application/x-www-form-urlencoded` POST
+    body so `wstoken` never appears in the request URL.
+
+    **Example**
+
+    ```hot
+    req ::moodle::api/build-request(
+      "https://lms.example.edu/webservice/rest/server.php",
+      "test-token",
+      "core_course_get_courses",
+      {options: {ids: [2]}}
+    )
+    req.method  // "POST"
+    contains(req.url, "test-token")  // false
+    ```
+    """
+}
+fn (endpoint: Str, token: Str, wsfunction: Str, params: Map): HttpRequest {
+  fn-name non-blank(wsfunction)
+  tok non-blank(token)
+  cond {
+    is-null(fn-name) => {
+      err("moodle: wsfunction is required and cannot be blank; nothing was sent")
+    }
+
+    is-null(tok) => {
+      err("moodle: token is required and cannot be blank; nothing was sent")
+    }
+
+    => {
+      extra filter-keys(compact(untype(or(params, {}))), (k) { not(in(Str(k), RESERVED_PARAMS)) })
+      payload {
+        wstoken: tok,
+        wsfunction: fn-name,
+        moodlewsrestformat: "json",
+        ...extra
+      }
+
+      HttpRequest({
+        method: "POST",
+        url: endpoint,
+        headers: {
+          Accept: "application/json",
+          Content-Type: "application/x-www-form-urlencoded",
+          User-Agent: USER_AGENT
+        },
+        body: encode-form(payload)
+      })
+    }
+  }
+}
+
+parse-response
+meta {
+    doc: """
+    Decode a Moodle `HttpResponse`, returning the parsed JSON value on success
+    (including `null` for void functions like `enrol_manual_enrol_users`), or
+    `Err(HttpError)` for non-2xx status codes, non-JSON 2xx error pages, and
+    Moodle HTTP 200 `{exception, errorcode, message}` payloads. Optionally
+    accepts `token` to guarantee literal scrubbing from any error.
+
+    **Example**
+
+    ```hot
+    ok-resp ::hot::http/HttpResponse({status: 200, headers: {}, body: "{\"sitename\":\"Academy\"}"})
+    ::moodle::api/parse-response(ok-resp)  // {sitename: "Academy"}
+
+    exc-resp ::hot::http/HttpResponse({status: 200, headers: {}, body: "{\"exception\":\"moodle_exception\",\"errorcode\":\"invalidtoken\",\"message\":\"Invalid token\"}"})
+    is-err(::moodle::api/parse-response(exc-resp))  // true
+    ```
+    """
+}
+fn
+(response: HttpResponse): Any {
+  parse-response(response, null)
+},
+(response: HttpResponse, token: Str?): Any {
+  cond {
+    not(is-ok-response(response)) => { err(http-error(response, token)) }
+    => {
+      decoded decode-json-body(response.body)
+      cond {
+        not(decoded.ok) => { err(http-error(response, token)) }
+        is-moodle-exception(decoded.value) => { err(http-error(response, token)) }
+        => { decoded.value }
+      }
+    }
+  }
+}
+
+send-raw
+meta {
+    doc: """
+    Send one Moodle Web Services REST request and return the full `HttpResponse`
+    when it succeeds (2xx valid JSON without a Moodle exception), `Err(HttpError)`
+    for HTTP errors or Moodle HTTP 200 exceptions, or the transport `Err`.
+
+    **Example**
+
+    ```hot
+    resp ::moodle::api/send-raw("core_webservice_get_site_info", {}, {})
+    if(is-err(resp), ::moodle::api/error-code(resp), resp.status)
+    ```
+    """
+}
+fn (wsfunction: Str, params: Map, options: Map): HttpResponse {
+  fn-name non-blank(wsfunction)
+  cond {
+    is-null(fn-name) => {
+      err("moodle: wsfunction is required and cannot be blank; nothing was sent")
+    }
+    => {
+      creds resolve(options)
+      cond {
+        is-err(creds) => { creds }
+        => {
+          req build-request(creds.endpoint-url, creds.token, fn-name, params)
+          cond {
+            is-err(req) => { req }
+            => {
+              response ::hot::http/request(req)
+              cond {
+                is-err(response) => { response }
+                => {
+                  checked parse-response(response, creds.token)
+                  if(is-err(checked), checked, response)
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+}
+
+call
+meta {
+    doc: """
+    Low-level escape hatch for any Moodle Web Services function (`wsfunction`),
+    such as `gradereport_user_get_grade_items`, `core_course_get_contents`, or
+    custom plugin endpoints. Encodes nested `params` with PHP bracket notation
+    in a `POST` form body, checks for Moodle HTTP 200 exceptions, and returns
+    the decoded JSON body.
+
+    **Example**
+
+    ```hot
+    ::moodle::api/call("core_webservice_get_site_info")
+    ::moodle::api/call("core_course_get_contents", {courseid: 4})
+    ```
+    """
+}
+fn
+(wsfunction: Str): Any {
+  call(wsfunction, {}, {})
+},
+(wsfunction: Str, params: Map): Any {
+  call(wsfunction, params, {})
+},
+(wsfunction: Str, params: Map, options: Map): Any {
+  fn-name non-blank(wsfunction)
+  cond {
+    is-null(fn-name) => {
+      err("moodle: wsfunction is required and cannot be blank; nothing was sent")
+    }
+    => {
+      creds resolve(options)
+      cond {
+        is-err(creds) => { creds }
+        => {
+          req build-request(creds.endpoint-url, creds.token, fn-name, params)
+          cond {
+            is-err(req) => { req }
+            => {
+              response ::hot::http/request(req)
+              cond {
+                is-err(response) => { response }
+                => { parse-response(response, creds.token) }
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Offset pagination helper (e.g. core_enrol_get_enrolled_users limitfrom/limitnumber)
+// ---------------------------------------------------------------------------
+
+collect-pages-loop
+meta {no-doc: true}
+fn (fetch: Fn, items-key: Str?, page-size: Int, offset: Int, page-num: Int, limit: Int, acc: Vec): Vec {
+  page fetch(offset, page-size)
+  cond {
+    is-err(page) => { page }
+    => {
+      raw-items cond {
+        is-null(items-key) => { page }
+        is-map(page) => { get(page, items-key) }
+        => { null }
+      }
+
+      items if(is-vec(raw-items), raw-items, [])
+      combined concat(acc, items)
+      cond {
+        gte(length(combined), limit) => { slice(combined, 0, limit) }
+        is-empty(items) => { combined }
+        lt(length(items), page-size) => { combined }
+        gte(page-num, MAX_PAGES) => { combined }
+        => {
+          collect-pages-loop(
+            fetch,
+            items-key,
+            page-size,
+            add(offset, length(items)),
+            add(page-num, 1),
+            limit,
+            combined
+          )
+        }
+      }
+    }
+  }
+}
+
+collect-pages
+meta {
+    doc: """
+    Follow Moodle offset pagination (`limitfrom` / `limitnumber`) over a
+    `fetch(offset, page-size)` function, concatenating results until `limit`
+    items are collected, a page is empty or shorter than `page-size`, or
+    `MAX_PAGES` is reached. Pass `items-key` (4-arity) when each page is a Map
+    wrapping a list under that key, or omit `items-key` (3-arity) when each
+    page is already a top-level Vector (such as `core_enrol_get_enrolled_users`).
+    Returns the first `Err` immediately.
+
+    **Example**
+
+    ```hot
+    ::moodle::api/collect-pages((offset, count) {
+      if(eq(offset, 0), [{id: 1}, {id: 2}], [{id: 3}])
+    }, 2, 10)
+    // [{id: 1}, {id: 2}, {id: 3}]
+    ```
+    """
+}
+fn
+(fetch: Fn, page-size: Int, limit: Int): Vec {
+  collect-pages(fetch, null, page-size, limit)
+},
+(fetch: Fn, items-key: Str?, page-size: Int, limit: Int): Vec {
+  cond {
+    lte(limit, 0) => { [] }
+    lte(page-size, 0) => { err("moodle: page-size must be a positive integer") }
+    => { collect-pages-loop(fetch, items-key, page-size, 0, 1, limit, []) }
+  }
+}

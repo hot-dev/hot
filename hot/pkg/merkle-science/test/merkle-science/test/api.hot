@@ -1,0 +1,367 @@
+::merkle-science::test::api ns
+meta ["test"]
+
+::api ::merkle-science::api
+::ms ::merkle-science
+
+RequestOptions ::merkle-science::api/RequestOptions
+HttpError ::merkle-science::api/HttpError
+HttpResponse ::hot::http/HttpResponse
+
+// ============================================================================
+// Credential and endpoint resolution
+// ============================================================================
+
+CTX {"merkle-science.api.key": "ms_ctx_key"}
+
+test-resolve-from-ctx-and-defaults
+meta ["test"] fn () {
+    r ::api/resolve-from({}, CTX)
+    assert-eq("ms_ctx_key", r.api-key)
+    assert-eq("https://api.merklescience.com/api/v4.2", r.base-url)
+    assert-eq(::api/DEFAULT_BASE_URL, ::ms/BASE_URL)
+
+    via-ctx-base ::api/resolve-from({}, {
+        "merkle-science.api.key": "ms_key",
+        "merkle-science.base.url": "https://api.merklescience.com/api/v3///"
+    })
+    assert-eq("https://api.merklescience.com/api/v3", via-ctx-base.base-url, "trailing slashes are stripped")
+}
+
+test-resolve-from-opts-override-ctx
+meta ["test"] fn () {
+    r ::api/resolve-from({api-key: "ms_tenant_b"}, CTX)
+    assert-eq("ms_tenant_b", r.api-key)
+    assert-eq("https://api.merklescience.com/api/v4.2", r.base-url)
+
+    custom ::api/resolve-from({
+        api-key: "ms_custom",
+        base-url: "https://dedicated.merklescience.internal/api/v4.2/"
+    }, CTX)
+    assert-eq("ms_custom", custom.api-key)
+    assert-eq("https://dedicated.merklescience.internal/api/v4.2", custom.base-url)
+}
+
+test-resolve-from-errors-and-security-guards
+meta ["test"] fn () {
+    missing ::api/resolve-from({}, {})
+    assert(is-err(missing), "missing api-key errs")
+    assert(contains(Str(err-value(missing)), "merkle-science.api.key"))
+
+    blank ::api/resolve-from({api-key: "   "}, CTX)
+    assert(is-err(blank), "blank opts api-key never falls back to ctx")
+    assert(contains(Str(err-value(blank)), "api-key"))
+
+    empty ::api/resolve-from({api-key: ""}, CTX)
+    assert(is-err(empty), "empty opts api-key errs")
+
+    null-key ::api/resolve-from({api-key: null}, CTX)
+    assert(is-err(null-key), "null opts api-key never falls back to ctx")
+
+    leak-guard ::api/resolve-from({base-url: "https://evil.example/api/v4.2"}, CTX)
+    assert(is-err(leak-guard), "per-call base-url without per-call api-key never sends ctx credentials")
+    assert(contains(Str(err-value(leak-guard)), "base-url"))
+    assert(contains(Str(err-value(leak-guard)), "api-key"))
+
+    blank-url ::api/resolve-from({api-key: "ms_k", base-url: "  "}, CTX)
+    assert(is-err(blank-url), "blank per-call base-url errs")
+
+    null-url ::api/resolve-from({api-key: "ms_k", base-url: null}, CTX)
+    assert(is-err(null-url), "null per-call base-url errs")
+}
+
+test-resolve-marks-secret-and-never-writes-ctx
+meta ["test"] fn () {
+    r1 ::api/resolve({api-key: "ms_marked_key"})
+    assert-eq("ms_marked_key", r1.api-key)
+    assert-eq("https://api.merklescience.com/api/v4.2", r1.base-url)
+
+    r2 ::api/resolve(RequestOptions({api-key: "ms_typed_key", base-url: "https://sandbox.example/api/v4.2/"}))
+    assert-eq("ms_typed_key", r2.api-key)
+    assert-eq("https://sandbox.example/api/v4.2", r2.base-url)
+
+    assert(is-null(::hot::ctx/get("merkle-science.api.key")), "resolve never writes to ctx")
+    assert(is-err(::api/resolve({})), "empty ctx errs")
+    assert(is-err(::api/resolve({api-key: ""})), "blank key errs via resolve")
+    assert-eq("ms_ctx_key", ::api/resolve-from(untype(RequestOptions({})), CTX).api-key, "unset typed RequestOptions fields fall back to ctx")
+}
+
+// ============================================================================
+// Bodies, queries, paths, and request building
+// ============================================================================
+
+test-compact-recursive
+meta ["test"] fn () {
+    out ::api/compact({
+        identifier: "0xabc",
+        currency: 0,
+        flag: false,
+        empty: "",
+        caller_reference: null,
+        nested: {keep: "yes", drop: null},
+        list: [{a: 1, b: null}, null, {c: false}]
+    })
+    assert-eq({
+        identifier: "0xabc",
+        currency: 0,
+        flag: false,
+        empty: "",
+        nested: {keep: "yes"},
+        list: [{a: 1}, {c: false}]
+    }, out)
+}
+
+test-query-string-and-seg
+meta ["test"] fn () {
+    assert-eq("", ::api/query-string({}))
+    assert-eq("", ::api/query-string({limit: null}))
+    assert-eq("", ::api/query-string(null))
+    assert-eq("?limit=20&offset=0&tags=sanctions%2Cmixer", ::api/query-string({limit: 20, offset: 0, tags: ["sanctions", "mixer"], status: null}))
+    assert-eq("?active=false", ::api/query-string({active: false}))
+    assert-eq("addr%2F..%2Falerts", ::api/seg("addr/../alerts"))
+    assert-eq("alert%2042", ::api/seg("alert 42"))
+}
+
+test-build-request
+meta ["test"] fn () {
+    post-req ::api/build-request(
+        "post",
+        "https://api.merklescience.com/api/v4.2/addresses/",
+        {identifier: "0x0000000000000000000000000000000000000001", currency: 1, caller_reference: null},
+        "ms_secret_key"
+    )
+    assert-eq("POST", post-req.method)
+    assert-eq("https://api.merklescience.com/api/v4.2/addresses/", post-req.url)
+    assert-eq("ms_secret_key", get(post-req.headers, "X-API-KEY"))
+    assert-eq("application/json", get(post-req.headers, "Accept"))
+    assert-eq("application/json", get(post-req.headers, "Content-Type"))
+    assert-eq(::api/USER_AGENT, get(post-req.headers, "User-Agent"))
+    assert-eq({identifier: "0x0000000000000000000000000000000000000001", currency: 1}, from-json(post-req.body))
+
+    get-req ::api/build-request("get", "https://api.merklescience.com/api/v4.2/currencies/", null, "ms_secret_key")
+    assert-eq("GET", get-req.method)
+    assert-eq("", get-req.body)
+    assert(is-null(get(get-req.headers, "Content-Type")), "no Content-Type when body is empty")
+}
+
+test-send-and-request-without-key-err-without-http
+meta ["test"] fn () {
+    assert(is-err(::api/send("GET", "/currencies/", {}, null, {})), "unset key errs")
+    assert(is-err(::api/call("GET", "/watchlists/")), "call propagates missing credentials")
+    assert(is-err(::ms/call("GET", "/watchlists/")), "root call re-export propagates missing credentials")
+    assert(is-err(::api/request(err("validation failed"))), "request returns validation err without HTTP")
+}
+
+// ============================================================================
+// Errors, redaction, and retryability
+// ============================================================================
+
+test-redaction
+meta ["test"] fn () {
+    assert-eq(
+        "Address [redacted] for [redacted-email]",
+        ::api/redact-text("Address 0x0000000000000000000000000000000000000001 for ada@example.com")
+    )
+    assert-eq(
+        "BTC [redacted] SSN [redacted]",
+        ::api/redact-text("BTC bc1qw508d6qejxtdg4y5r3zarvary0c5xw7kv8f3t4 SSN 123-45-6789")
+    )
+    assert(::api/is-sensitive-key("X-API-KEY"))
+    assert(::api/is-sensitive-key("x-webhook-key"))
+    assert(::api/is-sensitive-key("caller_reference"))
+    assert(::api/is-sensitive-key("email_address"))
+    assert(not(::api/is-sensitive-key("currency")))
+
+    redacted ::api/redact({
+        currency: ["A valid integer is required."],
+        "X-API-KEY": "ms_live_secret",
+        caller_reference: "cust_12345",
+        details: [{email: "jane@acme.com", note: "tx 0x1111111111111111111111111111111111111111111111111111111111111111"}]
+    })
+    assert-eq(["A valid integer is required."], redacted.currency)
+    assert-eq("[redacted]", get(redacted, "X-API-KEY"))
+    assert-eq("[redacted]", redacted.caller_reference)
+    assert-eq("[redacted]", redacted.details[0].email)
+    assert(not(contains(redacted.details[0].note, "11111111")))
+}
+
+test-http-error-drf-formats-and-redaction
+meta ["test"] fn () {
+    drf-fields HttpResponse({
+        status: 400,
+        headers: {"X-Request-Id": "req-drf-1"},
+        body: {
+            currency: ["A valid integer is required."],
+            identifier: ["Invalid address 0x0000000000000000000000000000000000000001 for ada@example.com"],
+            caller_reference: "user_secret_ref"
+        }
+    })
+    e HttpError(drf-fields)
+    assert-eq(400, e.status)
+    assert-eq("req-drf-1", e.request-id)
+    assert(is-null(e.retry-after))
+    assert(contains(e.message, "HTTP 400"))
+    assert(contains(e.message, "currency: A valid integer is required."))
+    assert(not(contains(e.message, "0000000000000000000000000000000000000001")), "address scrubbed from message")
+    assert(not(contains(e.message, "ada@example.com")), "email scrubbed from message")
+    assert-eq("[redacted]", e.body.caller_reference)
+
+    nfe HttpError(HttpResponse({
+        status: 400,
+        headers: {},
+        body: {non_field_errors: ["Duplicate screening entry."]}
+    }))
+    assert-eq("Duplicate screening entry.", nfe.detail)
+    assert(contains(nfe.message, "Duplicate screening entry."))
+}
+
+test-http-error-401-429-and-string-bytes-bodies
+meta ["test"] fn () {
+    throttled HttpError(HttpResponse({
+        status: 429,
+        headers: {"Retry-After": "15", "x-amzn-requestid": "amzn-99"},
+        body: {detail: "Request was throttled."}
+    }))
+    assert-eq(429, throttled.status)
+    assert-eq(15, throttled.retry-after)
+    assert-eq("amzn-99", throttled.request-id)
+    assert-eq(15, ::api/retry-after(throttled))
+    assert-eq(15, ::api/retry-after(err(throttled)))
+    assert(contains(throttled.message, "rate limited"))
+
+    unauth HttpError(HttpResponse({
+        status: 401,
+        headers: {},
+        body: "{\"code\":\"authentication_failed\",\"detail\":\"Invalid API key.\"}"
+    }))
+    assert-eq("authentication_failed", unauth.error-code)
+    assert(contains(unauth.message, "merkle-science.api.key"))
+
+    from-bytes HttpError(HttpResponse({
+        status: 503,
+        headers: {},
+        body: Bytes("{\"detail\":\"Service temporarily unavailable\"}")
+    }))
+    assert-eq(503, from-bytes.status)
+    assert(contains(from-bytes.message, "Service temporarily unavailable"))
+
+    plain HttpError(HttpResponse({status: 502, headers: {}, body: "Bad Gateway"}))
+    assert-eq("Bad Gateway", plain.detail)
+
+    malformed-str HttpError(HttpResponse({status: 500, headers: {}, body: "{not valid json"}))
+    assert-eq("{not valid json", malformed-str.detail)
+
+    malformed-bytes HttpError(HttpResponse({status: 502, headers: {}, body: Bytes("nginx error")}))
+    assert-eq("nginx error", malformed-bytes.detail)
+}
+
+test-is-retryable-and-error-status
+meta ["test"] fn () {
+    for-each([408, 429, 500, 502, 503, 504], (code) {
+        e HttpError(HttpResponse({status: code, headers: {}, body: {}}))
+        assert(::api/is-retryable(e), `${code} should be retryable`)
+        assert(::api/is-retryable(err(e)), `err(${code}) should be retryable`)
+        assert-eq(code, ::api/error-status(err(e)))
+    })
+    for-each([400, 401, 403, 404, 409, 422], (code) {
+        e HttpError(HttpResponse({status: code, headers: {}, body: {}}))
+        assert(not(::api/is-retryable(e)), `${code} should not be retryable`)
+    })
+    assert(not(::api/is-retryable(err("connection refused"))))
+    assert(is-null(::api/error-status(err("connection refused"))))
+    assert(not(::api/is-retryable(null)))
+}
+
+test-unwrap-parse-int-and-header
+meta ["test"] fn () {
+    assert-eq({risk_level: 1}, ::api/unwrap(HttpResponse({status: 200, headers: {}, body: {risk_level: 1}})))
+    assert(is-null(::api/unwrap(HttpResponse({status: 204, headers: {}, body: "  "}))))
+    failed ::api/unwrap(HttpResponse({status: 404, headers: {}, body: {detail: "Not found."}}))
+    assert(is-err(failed))
+    assert-eq(404, ::api/error-status(failed))
+    assert(is-err(::api/unwrap(err("timeout"))))
+
+    assert-eq(42, ::api/parse-int("42"))
+    assert-eq(42, ::api/parse-int(42))
+    assert(is-null(::api/parse-int("Wed, 21 Oct 2026 07:28:00 GMT")))
+    assert(is-null(::api/parse-int(null)))
+    assert-eq("abc", ::api/header({"X-Signature": "abc"}, "x-signature"))
+    assert(is-null(::api/header({}, "x-signature")))
+    assert(is-null(::api/header(null, "x-signature")))
+}
+
+// ============================================================================
+// DRF pagination over fake fetchers
+// ============================================================================
+
+fake-drf-fetch fn (nxt: Str?): Map {
+    cond {
+        is-null(nxt) => {
+            {
+                count: 5,
+                next: "https://api.merklescience.com/api/v4.2/alerts/?limit=2&offset=2",
+                previous: null,
+                results: [{id: "a1"}, {id: "a2"}]
+            }
+        }
+
+        contains(nxt, "offset=2") => {
+            {
+                count: 5,
+                next: "https://api.merklescience.com/api/v4.2/alerts/?limit=2&offset=4",
+                previous: "https://api.merklescience.com/api/v4.2/alerts/?limit=2&offset=0",
+                results: [{id: "a3"}, {id: "a4"}]
+            }
+        }
+        => {
+            {
+                count: 5,
+                next: null,
+                previous: "https://api.merklescience.com/api/v4.2/alerts/?limit=2&offset=2",
+                results: [{id: "a5"}]
+            }
+        }
+    }
+}
+
+test-drf-pagination-helpers
+meta ["test"] fn () {
+    assert-eq([{id: 1}], ::api/page-results({count: 1, next: null, results: [{id: 1}]}))
+    assert-eq([{id: 2}], ::api/page-results([{id: 2}]), "bare Vec accepted")
+    assert-eq([], ::api/page-results(null))
+    assert-eq(42, ::api/page-count({count: 42, results: []}))
+    assert(is-null(::api/page-count({})))
+    assert-eq("https://api.merklescience.com/api/v4.2/alerts/?page=2", ::api/next-page-url({next: "https://api.merklescience.com/api/v4.2/alerts/?page=2"}))
+    assert(is-null(::api/next-page-url({next: null})))
+    assert(is-null(::api/next-page-url({next: "   "})))
+
+    assert-eq("?limit=20&offset=20", ::api/next-query-string("https://api.merklescience.com/api/v4.2/alerts/?limit=20&offset=20"))
+    assert-eq("?page=2&status=open", ::api/next-query-string("http://evil.example/steal?page=2&status=open#top"))
+    assert-eq("", ::api/next-query-string("https://api.merklescience.com/api/v4.2/alerts/"))
+    assert-eq("", ::api/next-query-string(null))
+}
+
+test-collect-pages-drf-limits-cycles-and-errors
+meta ["test"] fn () {
+    all ::api/collect-pages(fake-drf-fetch, 100)
+    assert-eq(["a1", "a2", "a3", "a4", "a5"], map(all, (x) { x.id }))
+
+    capped ::api/collect-pages(fake-drf-fetch, 3)
+    assert-eq(["a1", "a2", "a3"], map(capped, (x) { x.id }))
+
+    assert-eq([], ::api/collect-pages(fake-drf-fetch, 0))
+
+    // Stops on cycle if a broken server echoes the same `next` URL
+    cyclic ::api/collect-pages((nxt) { {count: 99, next: "?page=2", results: [{id: "x"}]} }, 50)
+    assert-eq(2, length(cyclic), "duplicate next URL terminates cleanly")
+
+    // Stops on empty results page even if `next` is non-null
+    empty-stop ::api/collect-pages((nxt) { {count: 10, next: "?page=2", results: []} }, 50)
+    assert-eq([], empty-stop)
+
+    // Propagates errors immediately
+    failed ::api/collect-pages((nxt) {
+        if(is-null(nxt), {count: 10, next: "?page=2", results: [{id: "a1"}]}, err("rate limited"))
+    }, 10)
+    assert(is-err(failed), "first error stops pagination and propagates")
+}

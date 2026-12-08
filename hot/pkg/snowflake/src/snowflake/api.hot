@@ -1,0 +1,787 @@
+::snowflake::api ns
+meta {
+    doc: """
+    HTTP transport, error handling, secret and PII redaction, gzip response
+    decoding, body compacting, query/URL building, and low-level `call`
+    escape hatch for the Snowflake SQL REST API v2 (`/api/v2`).
+
+    **No silent retries.** Nothing in this package retries or sleeps on
+    rate limits or transient errors. Non-2xx responses return
+    `err(HttpError)` with Snowflake's `code`, `sql-state`,
+    `statement-handle`, and `retry-after` fields; check `is-retryable` and
+    delegate backoff to a Hot handler or schedule retry policy (or pass
+    `request-id` + `retry: true` on `POST /api/v2/statements` for
+    idempotent resubmission).
+
+    **Per-call credentials.** Every request function accepts an optional
+    trailing `opts` Map resolved via `::snowflake::auth/session(opts)`.
+    """
+}
+
+::auth ::snowflake::auth
+::bytes ::hot::bytes
+::ctx ::hot::ctx
+::gzip ::hot::gzip
+::http ::hot::http
+::re ::hot::regex
+::uri ::hot::uri
+
+HttpRequest ::hot::http/HttpRequest
+HttpResponse ::hot::http/HttpResponse
+is-ok-response ::hot::http/is-ok-response
+
+// ---------------------------------------------------------------------------
+// Constants
+// ---------------------------------------------------------------------------
+
+API_VERSION
+meta {
+    doc: """Snowflake SQL REST API version targeted by this package: `"v2"`."""
+}
+"v2"
+
+API_PREFIX
+meta {
+    doc: """Snowflake SQL REST API path prefix: `"/api/v2"`."""
+}
+"/api/v2"
+
+RETRYABLE_STATUSES
+meta {
+    doc: """HTTP status codes treated as transient by `is-retryable`: `[408, 429, 500, 502, 503, 504]`."""
+}
+[408, 429, 500, 502, 503, 504]
+
+USER_AGENT
+meta {no-doc: true}
+"hot-dev-snowflake/0.1.0"
+
+// Keys whose values are redacted in HttpError bodies (normalized lowercase without `-` or `_`).
+SENSITIVE_KEYS
+meta {no-doc: true}
+[
+  "authorization",
+  "accesstoken",
+  "refreshtoken",
+  "idtoken",
+  "clientsecret",
+  "privatekey",
+  "passphrase",
+  "password",
+  "passcode",
+  "secret",
+  "token",
+  "pat",
+  "apikey",
+  "assertion",
+  "signature",
+  "ssn",
+  "tin",
+  "dob",
+  "socialsecuritynumber",
+  "dateofbirth",
+  "creditcard",
+  "cardnumber",
+  "awssecretkey",
+  "azuresastoken"
+]
+
+// ---------------------------------------------------------------------------
+// Header & integer helpers
+// ---------------------------------------------------------------------------
+
+parse-int
+meta {
+    doc: """
+    Parse an integer from an `Int` or decimal-digit `Str`; returns `null`
+    for any other input without erroring.
+
+    **Example**
+
+    ```hot
+    ::snowflake::api/parse-int("45")  // 45
+    ::snowflake::api/parse-int("n/a")  // null
+    ```
+    """
+}
+fn (value: Any): Int? {
+  cond {
+    is-int(value) => { value }
+    not(is-str(value)) => { null }
+    ::re/is-match(trim(value), "^-?[0-9]{1,15}$") => { Int(trim(value)) }
+    => { null }
+  }
+}
+
+header
+meta {
+    doc: """
+    Case-insensitive lookup of a single HTTP header from a headers Map.
+    Returns `null` when absent.
+
+    **Example**
+
+    ```hot
+    ::snowflake::api/header({"Content-Encoding": "gzip"}, "content-encoding")  // "gzip"
+    ```
+    """
+}
+fn (headers: Any, name: Str): Any {
+  cond {
+    not(is-map(headers)) => { null }
+    in(name, keys(headers)) => { get(headers, name) }
+    => {
+      target lowercase(name)
+      matched find-first(keys(headers), (k) { eq(lowercase(Str(k)), target) })
+      if(is-some(matched), get(headers, matched), null)
+    }
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Secret & PII redaction
+// ---------------------------------------------------------------------------
+
+redact-text
+meta {
+    doc: """
+    Redact secrets and PII from free-form Snowflake error text: PEM private
+    key blocks, `Bearer` / `Basic` tokens, JWTs, Snowflake PAT strings,
+    inline SQL credential assignments (`PASSWORD='...'`, `SECRET='...'`,
+    `AWS_SECRET_KEY='...'`), email addresses, and SSN-shaped digit patterns.
+
+    **Example**
+
+    ```hot
+    ::snowflake::api/redact-text("Failed for user alice@example.com with Bearer secret-tok")
+    // "Failed for user [redacted-email] with Bearer [redacted]"
+    ```
+    """
+}
+fn (text: Str): Str {
+  text
+    |> ::re/replace-all("-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\\s\\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----", "[redacted-key]")
+    |> ::re/replace-all("(?i)(Bearer|Basic)\\s+[A-Za-z0-9._~+/=:-]+", "$1 [redacted]")
+    |> ::re/replace-all("eyJ[A-Za-z0-9_-]+\\.[A-Za-z0-9_-]+\\.[A-Za-z0-9_-]+", "[redacted-jwt]")
+    |> ::re/replace-all("ver:[0-9]+-[A-Za-z0-9_-]+-[A-Za-z0-9+/=_-]+", "[redacted-token]")
+    |> ::re/replace-all("(?i)(PASSWORD|PASSCODE|SECRET|RSA_PRIVATE_KEY|TOKEN|AWS_SECRET_KEY|AZURE_SAS_TOKEN)\\s*=\\s*'[^']*'", "$1='[redacted]'")
+    |> ::re/replace-all("[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\\.[A-Za-z]{2,}", "[redacted-email]")
+    |> ::re/replace-all("\\b[0-9]{3}-[0-9]{2}-[0-9]{4}\\b", "[redacted]")
+}
+
+is-sensitive-key
+meta {
+    doc: """
+    True when a JSON key name matches a secret or PII attribute in any
+    casing (`access_token`, `private-key`, `password`, `ssn`, etc.).
+
+    **Example**
+
+    ```hot
+    ::snowflake::api/is-sensitive-key("access_token")  // true
+    ::snowflake::api/is-sensitive-key("sqlState")  // false
+    ```
+    """
+}
+fn (key: Any): Bool {
+  normalized lowercase(Str(key)) |> ::re/replace-all("[-_]", "")
+  in(normalized, SENSITIVE_KEYS)
+}
+
+redact
+meta {
+    doc: """
+    Recursively redact secrets and PII from a decoded error payload so
+    `HttpError` values are safe to log.
+
+    **Example**
+
+    ```hot
+    ::snowflake::api/redact({code: "390144", access_token: "secret", message: "bad email a@b.com"})
+    // {code: "390144", access_token: "[redacted]", message: "bad email [redacted-email]"}
+    ```
+    """
+}
+fn (value: Any): Any {
+  cond {
+    is-map(value) => {
+      reduce(keys(value), (acc, k) {
+        v get(value, k)
+        assoc(acc, k, if(and(is-sensitive-key(k), is-some(v)), "[redacted]", redact(v)))
+      }, {})
+    }
+
+    is-vec(value) => { map(value, (item) { redact(item) }) }
+    is-str(value) => { redact-text(value) }
+    => { value }
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Response decoding (including gzip-compressed partitions)
+// ---------------------------------------------------------------------------
+
+parse-json-if-possible
+meta {no-doc: true}
+fn (text: Str): Any {
+  trimmed trim(text)
+  cond {
+    or(starts-with(trimmed, "{"), starts-with(trimmed, "[")) => {
+      parsed from-json(trimmed)
+      if(is-err(parsed), text, parsed)
+    }
+    => { text }
+  }
+}
+
+decode-response-body
+meta {
+    doc: """
+    Decode an `HttpResponse` body, transparently decompressing
+    `Content-Encoding: gzip` payloads (returned by Snowflake on result
+    partitions `>= 1`) and parsing JSON objects or arrays. Returns `null`
+    for HTTP 204 or blank bodies.
+
+    **Example**
+
+    ```hot
+    resp ::hot::http/HttpResponse({status: 200, headers: {}, body: {code: "090001"}})
+    ::snowflake::api/decode-response-body(resp).code  // "090001"
+    ```
+    """
+}
+fn (response: HttpResponse): Any {
+  headers or(response.headers, {})
+  encoding lowercase(Str(or(header(headers, "content-encoding"), "")))
+  raw-bytes cond {
+    is-bytes(response.body-bytes) => { response.body-bytes }
+    is-bytes(response.body) => { response.body }
+    => { null }
+  }
+
+  cond {
+    and(contains(encoding, "gzip"), is-bytes(raw-bytes)) => {
+      gunzipped ::gzip/decode(raw-bytes)
+      cond {
+        is-err(gunzipped) => { gunzipped }
+        => {
+          text ::bytes/to-str(gunzipped)
+          cond {
+            is-err(text) => { text }
+            => { parse-json-if-possible(text) }
+          }
+        }
+      }
+    }
+
+    eq(response.status, 204) => { null }
+    is-some(response.body) => {
+      cond {
+        is-bytes(response.body) => {
+          text ::bytes/to-str(response.body)
+          if(is-err(text), response.body, parse-json-if-possible(text))
+        }
+
+        and(is-str(response.body), is-blank(response.body)) => { null }
+        is-str(response.body) => { parse-json-if-possible(response.body) }
+        => { response.body }
+      }
+    }
+
+    is-bytes(raw-bytes) => {
+      text ::bytes/to-str(raw-bytes)
+      if(is-err(text), raw-bytes, parse-json-if-possible(text))
+    }
+    => { null }
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Typed HttpError & retry classification
+// ---------------------------------------------------------------------------
+
+HttpError
+meta {
+    doc: """
+    A non-2xx Snowflake SQL REST API v2 response.
+
+    - `status`: HTTP status code (e.g. `401`, `408`, `422`, `429`, `503`)
+    - `headers`: response headers Map
+    - `body`: decoded and redacted response body
+    - `message`: one-line redacted error summary
+    - `code`: Snowflake error `code` (e.g. `"001003"`, `"390144"`) or OAuth `error`
+    - `sql-state`: ANSI 5-character `sqlState` (e.g. `"42000"`, `"02000"`), if present
+    - `statement-handle`: Snowflake `statementHandle` UUID, if present
+    - `retry-after`: parsed `Retry-After` delay in seconds, if present
+    """
+}
+type {
+    status: Int,
+    headers: Map,
+    body: Any,
+    message: Str,
+    code: Str?,
+    sql-state: Str?,
+    statement-handle: Str?,
+    retry-after: Int?
+}
+
+non-blank-str
+meta {no-doc: true}
+fn (value: Any): Str? {
+  cond {
+    is-null(value) => { null }
+    is-str(value) => { if(is-blank(value), null, trim(value)) }
+    is-int(value) => { Str(value) }
+    => { null }
+  }
+}
+
+error-code
+meta {
+    doc: """
+    Extract Snowflake's error `code` (or OAuth `error`) from a decoded
+    error body, or `null` when absent.
+
+    **Example**
+
+    ```hot
+    ::snowflake::api/error-code({code: "001003", sqlState: "42000", message: "syntax error"})
+    // "001003"
+    ```
+    """
+}
+fn (body: Any): Str? {
+  cond {
+    not(is-map(body)) => { null }
+    => { or(non-blank-str(get(body, "code")), non-blank-str(get(body, "error"))) }
+  }
+}
+
+error-message
+meta {
+    doc: """
+    Build a concise, single-line redacted error message from an HTTP status
+    and Snowflake error body (`{code, message, sqlState, statementHandle}`
+    or OAuth `{error, error_description}`).
+
+    **Example**
+
+    ```hot
+    ::snowflake::api/error-message(422, {code: "001003", sqlState: "42000", message: "SQL compilation error"})
+    // "snowflake: HTTP 422 [001003/42000]: SQL compilation error"
+    ```
+    """
+}
+fn (status: Int, body: Any): Str {
+  code if(is-map(body), error-code(body), null)
+  sql-state if(is-map(body), non-blank-str(get(body, "sqlState")), null)
+  tag cond {
+    and(is-some(code), is-some(sql-state)) => { ` [${code}/${sql-state}]` }
+    is-some(code) => { ` [${code}]` }
+    is-some(sql-state) => { ` [${sql-state}]` }
+    => { "" }
+  }
+
+  raw-detail cond {
+    is-null(body) => { "" }
+    is-map(body) => {
+      msg or(non-blank-str(get(body, "message")), non-blank-str(get(body, "error_description")))
+      or(msg, "")
+    }
+
+    is-str(body) => {
+      t trim(body)
+      if(gt(length(t), 200), `${slice(t, 0, 200)}...`, t)
+    }
+    => { trim(Str(body)) }
+  }
+
+  single-line ::re/replace-all(raw-detail, "[\\r\\n]+", " ") |> ::re/replace-all("\\s{2,}", " ") |> trim()
+  clean redact-text(single-line)
+  if(is-empty(clean), `snowflake: HTTP ${status}${tag}`, `snowflake: HTTP ${status}${tag}: ${clean}`)
+}
+
+parse-retry-after-header
+meta {no-doc: true}
+fn (headers: Map): Int? {
+  parsed parse-int(header(headers, "retry-after"))
+  if(and(is-some(parsed), gte(parsed, 0)), parsed, null)
+}
+
+HttpResponse -> HttpError
+meta {
+    doc: """Coerce a non-2xx `HttpResponse` into a redacted `HttpError` with `code`, `sql-state`, `statement-handle`, and `retry-after` populated."""
+}
+fn (response: HttpResponse): HttpError {
+  headers or(response.headers, {})
+  raw-decoded decode-response-body(response)
+  decoded redact(if(is-err(raw-decoded), err-message(raw-decoded), raw-decoded))
+  HttpError({
+    status: response.status,
+    headers: headers,
+    body: decoded,
+    message: error-message(response.status, decoded),
+    code: error-code(decoded),
+    sql-state: if(is-map(decoded), non-blank-str(get(decoded, "sqlState")), null),
+    statement-handle: if(is-map(decoded), non-blank-str(get(decoded, "statementHandle")), null),
+    retry-after: parse-retry-after-header(headers)
+  })
+}
+
+plain-error
+meta {no-doc: true}
+fn (error: Result): Any {
+  payload if(is-err(error), err-value(error), error)
+  if(or(is-null(payload), is-str(payload), is-int(payload)), payload, untype(payload))
+}
+
+error-status
+meta {
+    doc: """
+    Extract the HTTP status from an `HttpError`, `HttpResponse`, or
+    `Result.Err` carrying one; returns `null` for non-HTTP errors.
+
+    **Example**
+
+    ```hot
+    ::snowflake::api/error-status(err({status: 429}))  // 429
+    ::snowflake::api/error-status(err("dns failure"))  // null
+    ```
+    """
+}
+fn (error: Result): Int? {
+  payload plain-error(error)
+  if(is-map(payload), parse-int(get(payload, "status")), null)
+}
+
+retry-after
+meta {
+    doc: """
+    Extract the `Retry-After` delay in seconds from an `HttpError`,
+    `HttpResponse`, `Result.Err`, headers Map, or raw numeric string;
+    returns `null` when absent or non-numeric.
+
+    **Example**
+
+    ```hot
+    ::snowflake::api/retry-after(err({status: 429, retry-after: 30}))  // 30
+    ::snowflake::api/retry-after({"Retry-After": "15"})  // 15
+    ```
+    """
+}
+fn (error: Result): Int? {
+  payload plain-error(error)
+  parsed cond {
+    is-map(payload) => {
+      direct get(payload, "retry-after")
+      cond {
+        is-some(direct) => { parse-int(direct) }
+        is-map(get(payload, "headers")) => { parse-int(header(get(payload, "headers"), "retry-after")) }
+        => { parse-int(header(payload, "retry-after")) }
+      }
+    }
+    => { parse-int(payload) }
+  }
+
+  if(and(is-some(parsed), gte(parsed, 0)), parsed, null)
+}
+
+is-retryable
+meta {
+    doc: """
+    True when a failed Snowflake call is transient and worth retrying:
+    HTTP 408, 429, 500, 502, 503, or 504. False for permanent errors (such
+    as 400, 401, 403, 404, 422 SQL errors) and non-HTTP errors.
+
+    **Example**
+
+    ```hot
+    ::snowflake::api/is-retryable(err({status: 503}))  // true
+    ::snowflake::api/is-retryable(err({status: 422}))  // false
+    ```
+    """
+}
+fn (error: Result): Bool {
+  status error-status(error)
+  and(is-some(status), in(status, RETRYABLE_STATUSES))
+}
+
+// ---------------------------------------------------------------------------
+// Bodies, query strings, URLs & request construction
+// ---------------------------------------------------------------------------
+
+compact
+meta {
+    doc: """
+    Recursively drop `null` values from Maps and Vecs while preserving
+    `false`, `0`, and `""`. Used on request bodies so unset optional fields
+    are never serialized as JSON `null`.
+
+    **Example**
+
+    ```hot
+    ::snowflake::api/compact({statement: "SELECT 1", warehouse: null, timeout: 0, parameters: {a: null, b: false}})
+    // {statement: "SELECT 1", timeout: 0, parameters: {b: false}}
+    ```
+    """
+}
+fn (value: Any): Any {
+  cond {
+    is-map(value) => {
+      reduce(keys(value), (acc, k) {
+        v get(value, k)
+        if(is-null(v), acc, assoc(acc, k, compact(v)))
+      }, {})
+    }
+
+    is-vec(value) => { map(filter(value, is-some), (item) { compact(item) }) }
+    => { value }
+  }
+}
+
+query-string
+meta {
+    doc: """
+    Build a percent-encoded query string (`?a=1&b=true`) from `params`,
+    dropping `null` values. Returns `""` when nothing remains.
+
+    **Example**
+
+    ```hot
+    ::snowflake::api/query-string({async: true, partition: 2, requestId: null})
+    // "?async=true&partition=2"
+    ```
+    """
+}
+fn (params: Map): Str {
+  kept filter-vals(untype(params), is-some)
+  pairs map(keys(kept), (k) {
+    v get(kept, k)
+    text if(is-bool(v), if(v, "true", "false"), Str(v))
+    `${::uri/encode(Str(k))}=${::uri/encode(text)}`
+  })
+  if(is-empty(pairs), "", `?${join(pairs, "&")}`)
+}
+
+seg
+meta {
+    doc: """
+    Percent-encode one URL path segment (e.g. a `statementHandle`).
+
+    **Example**
+
+    ```hot
+    ::snowflake::api/seg("019c06a4-0000-df4f/part 1")  // "019c06a4-0000-df4f%2Fpart%201"
+    ```
+    """
+}
+fn (value: Any): Str {
+  ::uri/encode(Str(value))
+}
+
+build-url
+meta {
+    doc: """
+    Resolve a Snowflake API path and optional query Map into an absolute
+    URL. Paths starting with `/api/` or `/oauth/` resolve against
+    `base-url`; shorter relative paths (e.g. `"/statements"`) resolve
+    against `{base-url}/api/v2`.
+
+    **Example**
+
+    ```hot
+    ::snowflake::api/build-url("https://myorg-myacct.snowflakecomputing.com", "/api/v2/statements", {async: true})
+    // "https://myorg-myacct.snowflakecomputing.com/api/v2/statements?async=true"
+    ```
+    """
+}
+fn
+(base-url: Str, path: Str): Str {
+  build-url(base-url, path, {})
+},
+(base-url: Str, path: Str, query: Map): Str {
+  base ::auth/normalize-url(base-url)
+  raw trim(path)
+  resolved cond {
+    or(starts-with(raw, "/api/"), starts-with(raw, "/oauth/")) => { `${base}${raw}` }
+    starts-with(raw, "/") => { `${base}${API_PREFIX}${raw}` }
+    => { `${base}${API_PREFIX}/${raw}` }
+  }
+
+  qs query-string(or(query, {}))
+  cond {
+    is-empty(qs) => { resolved }
+    contains(resolved, "?") => { `${resolved}&${slice(qs, 1)}` }
+    => { `${resolved}${qs}` }
+  }
+}
+
+build-request
+meta {
+    doc: """
+    Build (without sending) an authenticated Snowflake `HttpRequest`. Map
+    and Vec bodies are recursively compacted with `compact` and
+    JSON-encoded by default (pass `{compact: false}` when the caller
+    already compacted the envelope while preserving explicit SQL `NULL`
+    bindings). `auth-hdrs` is the Map from `::snowflake::auth/auth-headers`
+    (or a Map containing `Authorization`). `options` also accepts `accept`,
+    `content-type`, and extra `headers`.
+
+    **Example**
+
+    ```hot
+    hdrs ::snowflake::auth/auth-headers("pat-1", "PROGRAMMATIC_ACCESS_TOKEN")
+    req ::snowflake::api/build-request(
+      "post",
+      "https://myorg-myacct.snowflakecomputing.com/api/v2/statements",
+      {statement: "SELECT 1", warehouse: null},
+      hdrs
+    )
+    req.method  // "POST"
+    from-json(req.body)  // {statement: "SELECT 1"}
+    ```
+    """
+}
+fn
+(method: Str, url: Str, body: Any, auth-hdrs: Map): HttpRequest {
+  build-request(method, url, body, auth-hdrs, {})
+},
+(method: Str, url: Str, body: Any, auth-hdrs: Map, options: Map): HttpRequest {
+  o untype(options)
+  ah untype(auth-hdrs)
+  if(is-some(get(ah, "Authorization")), ::ctx/mark-secret(get(ah, "Authorization")))
+  should-compact ne(get(o, "compact"), false)
+  payload cond {
+    is-null(body) => { null }
+    and(is-map(body), should-compact) => { compact(untype(body)) }
+    is-map(body) => { untype(body) }
+    and(is-vec(body), should-compact) => { compact(body) }
+    => { body }
+  }
+
+  has-body cond {
+    is-null(payload) => { false }
+    is-map(payload) => { not(is-empty(payload)) }
+    is-str(payload) => { not(is-empty(payload)) }
+    => { true }
+  }
+
+  encoded cond {
+    not(has-body) => { "" }
+    is-str(payload) => { payload }
+    => { to-json(payload) }
+  }
+
+  base-headers {
+    ...ah,
+    Accept: or(get(o, "accept"), "application/json"),
+    User-Agent: USER_AGENT
+  }
+
+  with-ct if(has-body, assoc(base-headers, "Content-Type", or(get(o, "content-type"), "application/json")), base-headers)
+  headers {...with-ct, ...or(get(o, "headers"), {})}
+  HttpRequest({
+    method: uppercase(method),
+    url: url,
+    headers: headers,
+    body: encoded
+  })
+}
+
+// ---------------------------------------------------------------------------
+// Transport
+// ---------------------------------------------------------------------------
+
+send-with-session
+meta {no-doc: true}
+fn (method: Str, path: Str, query: Map, body: Any, options: Map, sess: Map): HttpResponse {
+  hdrs ::auth/auth-headers(sess)
+  cond {
+    is-err(hdrs) => { hdrs }
+    => {
+      url build-url(sess.base-url, path, query)
+      ::http/request(build-request(method, url, body, hdrs, options))
+    }
+  }
+}
+
+send-raw
+meta {
+    doc: """
+    Send an authenticated Snowflake SQL REST API v2 request and return the
+    raw `HttpResponse` (at any HTTP status, including HTTP 202 for async
+    statements). Never retries silently.
+
+    **Example**
+
+    ```hot
+    resp ::snowflake::api/send-raw("GET", "/api/v2/statements/handle-1", {}, null, {}, {})
+    resp.status
+    ```
+    """
+}
+fn (method: Str, path: Str, query: Map, body: Any, options: Map, opts: Map): HttpResponse {
+  sess ::auth/session(opts)
+  cond {
+    is-err(sess) => { sess }
+    => { send-with-session(method, path, query, body, options, sess) }
+  }
+}
+
+send
+meta {
+    doc: """
+    Send an authenticated JSON request against Snowflake's REST API v2.
+    Returns the decoded body on 2xx (automatically decompressing gzip
+    responses), or `err(HttpError)` on non-2xx. Never retries silently.
+
+    **Example**
+
+    ```hot
+    res ::snowflake::api/send("POST", "/api/v2/statements", {}, {statement: "SELECT 1"}, {})
+    ```
+    """
+}
+fn
+(method: Str, path: Str, query: Map, body: Any): Any {
+  send(method, path, query, body, {})
+},
+(method: Str, path: Str, query: Map, body: Any, opts: Map): Any {
+  response send-raw(method, path, query, body, {}, opts)
+  cond {
+    is-err(response) => { response }
+    is-ok-response(response) => { decode-response-body(response) }
+    => { err(HttpError(response)) }
+  }
+}
+
+call
+meta {
+    doc: """
+    Low-level escape hatch for any unwrapped Snowflake REST API v2 endpoint
+    (for example `/api/v2/databases`, `/api/v2/warehouses`, or
+    `/api/v2/statements/{handle}`). `params` become the query string for
+    `GET` / `DELETE` and the compacted JSON body for `POST` / `PUT` /
+    `PATCH`.
+
+    **Example**
+
+    ```hot
+    ::snowflake::api/call("GET", "/api/v2/databases")
+    ::snowflake::api/call("POST", "/api/v2/statements", {statement: "SELECT CURRENT_VERSION()"})
+    ```
+    """
+}
+fn
+(method: Str, path: Str): Any {
+  call(method, path, {}, {})
+},
+(method: Str, path: Str, params: Map): Any {
+  call(method, path, params, {})
+},
+(method: Str, path: Str, params: Map, opts: Map): Any {
+  m uppercase(method)
+  in-query or(eq(m, "GET"), eq(m, "DELETE"))
+  send(m, path, if(in-query, params, {}), if(in-query, null, params), opts)
+}

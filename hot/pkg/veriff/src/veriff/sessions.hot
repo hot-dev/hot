@@ -1,0 +1,550 @@
+::veriff::sessions ns
+meta {
+    doc: """
+    Veriff Verification Sessions and Media (Station API v1): create, update,
+    and delete sessions; fetch verification decisions, extracted person data,
+    session media metadata, verification attempts, and AML watchlist screening
+    results; download binary media files as `Bytes`; and normalize Veriff
+    decision codes into structured outcomes via `parse-decision`.
+
+    Every API-calling function signs requests according to Veriff's HMAC-SHA256
+    rules (raw JSON body on `POST`/`PATCH`, `sessionId` on session `GET`/`DELETE`,
+    and `mediaId` on `GET /v1/media/{mediaId}`) and accepts an optional trailing
+    `opts` Map for per-call credentials (`api-key`, `shared-secret`,
+    `base-url`); see `::veriff::api/resolve`.
+    """
+}
+
+::api ::veriff::api
+
+seg ::veriff::api/seg
+parse-int ::veriff::api/parse-int
+
+DECISION_CODES
+meta {
+    doc: """
+    Veriff verification session decision codes mapped to their status names:
+    - `"9001"` -> `"approved"`
+    - `"9102"` -> `"declined"`
+    - `"9103"` -> `"resubmission_requested"`
+    - `"9104"` -> `"expired"` (also covers abandoned sessions)
+    - `"9121"` -> `"review"`
+
+    **Example**
+
+    ```hot
+    get(::veriff::sessions/DECISION_CODES, "9001")  // "approved"
+    get(::veriff::sessions/DECISION_CODES, "9121")  // "review"
+    ```
+    """
+}
+{
+  "9001": "approved",
+  "9102": "declined",
+  "9103": "resubmission_requested",
+  "9104": "expired",
+  "9121": "review"
+}
+
+DECISION_STATUSES
+meta {
+    doc: """
+    Documented Veriff session decision statuses.
+
+    **Example**
+
+    ```hot
+    in("approved", ::veriff::sessions/DECISION_STATUSES)  // true
+    ```
+    """
+}
+["approved", "declined", "resubmission_requested", "expired", "abandoned", "review"]
+
+TERMINAL_OUTCOMES
+meta {no-doc: true}
+["approved", "declined", "expired", "abandoned"]
+
+is-non-blank
+meta {no-doc: true}
+fn (value: Any): Bool {
+  and(is-str(value), not(is-empty(trim(or(value, "")))))
+}
+
+// ---------------------------------------------------------------------------
+// Request body helpers
+// ---------------------------------------------------------------------------
+
+session-body
+meta {
+    doc: """
+    Normalize and compact a `POST /v1/sessions` payload. Accepts either a full
+    `{verification: {...}}` envelope or the inner verification attributes map
+    (`{callback, person, document, address, vendorData, endUserId, lang, ...}`)
+    and drops all `null` fields recursively. Exposed for testing.
+
+    **Example**
+
+    ```hot
+    ::veriff::sessions/session-body({callback: "https://example.com/done", vendorData: "user-42", lang: null})
+    // {verification: {callback: "https://example.com/done", vendorData: "user-42"}}
+    ```
+    """
+}
+fn (params: Map): Map {
+  cleaned ::api/compact(untype(params))
+  cond {
+    is-map(get(cleaned, "verification")) => { cleaned }
+    => { {verification: cleaned} }
+  }
+}
+
+update-session-body
+meta {
+    doc: """
+    Normalize, compact, and validate a `PATCH /v1/sessions/{id}` payload.
+    Accepts `{verification: {status: "submitted"}}` or `{status: "submitted"}`.
+    Returns an `Err` when no fields remain after dropping `null` values.
+    Exposed for testing.
+
+    **Example**
+
+    ```hot
+    ::veriff::sessions/update-session-body({status: "submitted", extra: null})
+    // {verification: {status: "submitted"}}
+    ```
+    """
+}
+fn (params: Map): Map {
+  cleaned ::api/compact(untype(params))
+  cond {
+    is-map(get(cleaned, "verification")) => {
+      cond {
+        is-empty(get(cleaned, "verification")) => {
+          err("veriff: update-session requires at least one non-null field inside verification (for example {status: \"submitted\"})")
+        }
+        => { cleaned }
+      }
+    }
+
+    is-empty(cleaned) => {
+      err("veriff: update-session requires at least one non-null field (for example {status: \"submitted\"})")
+    }
+    => { {verification: cleaned} }
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Session lifecycle (POST, PATCH, DELETE /v1/sessions)
+// ---------------------------------------------------------------------------
+
+create-session
+meta {
+    doc: """
+    `POST /v1/sessions` — Create a new Veriff verification session. Returns
+    `{status: "success", verification: {id, url, vendorData, host, status,
+    sessionToken}}`.
+
+    Pass either the inner verification attributes (`{callback, person,
+    document, address, vendorData, endUserId, ...}`) or a wrapped
+    `{verification: {...}}` Map.
+
+    **Example**
+
+    ```hot
+    session ::veriff::sessions/create-session({
+      callback: "https://example.com/kyc/done",
+      vendorData: "user-42",
+      person: {firstName: "Jane", lastName: "Doe"}
+    })
+    session.verification.url
+    ```
+    """
+}
+fn
+(): Map {
+  create-session({}, {})
+},
+(params: Map): Map {
+  create-session(params, {})
+},
+(params: Map, opts: Map): Map {
+  body session-body(params)
+  ::api/send("POST", "/v1/sessions", {}, body, null, opts)
+}
+
+update-session
+meta {
+    doc: """
+    `PATCH /v1/sessions/{sessionId}` — Update a verification session (for
+    example, setting `{status: "submitted"}` to trigger processing after
+    uploading media). Signs the compacted raw JSON body with
+    `veriff.shared.secret`.
+
+    **Example**
+
+    ```hot
+    ::veriff::sessions/update-session("90a52754-2009-4810-a0d1-86222c4f693e", {status: "submitted"})
+    ```
+    """
+}
+fn
+(session-id: Str, params: Map): Map {
+  update-session(session-id, params, {})
+},
+(session-id: Str, params: Map, opts: Map): Map {
+  cond {
+    not(is-non-blank(session-id)) => { err("veriff: session-id must be a non-blank string") }
+    => {
+      body update-session-body(params)
+      if(is-err(body), body, ::api/send("PATCH", `/v1/sessions/${seg(trim(session-id))}`, {}, body, null, opts))
+    }
+  }
+}
+
+delete-session
+meta {
+    doc: """
+    `DELETE /v1/sessions/{sessionId}` — Delete a verification session (where
+    enabled on the integration, typically testing integrations). Signs
+    `session-id` with `veriff.shared.secret`. Returns `null` on `204 No
+    Content`.
+
+    **Example**
+
+    ```hot
+    ::veriff::sessions/delete-session("90a52754-2009-4810-a0d1-86222c4f693e")
+    ```
+    """
+}
+fn
+(session-id: Str): Any {
+  delete-session(session-id, {})
+},
+(session-id: Str, opts: Map): Any {
+  cond {
+    not(is-non-blank(session-id)) => { err("veriff: session-id must be a non-blank string") }
+    => {
+      sid trim(session-id)
+      ::api/send("DELETE", `/v1/sessions/${seg(sid)}`, {}, null, sid, opts)
+    }
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Session inspection (GET /v1/sessions/{id}/...)
+// ---------------------------------------------------------------------------
+
+get-decision
+meta {
+    doc: """
+    `GET /v1/sessions/{sessionId}/decision` — Retrieve the verification
+    decision and extracted data for a session. Signs `session-id` with
+    `veriff.shared.secret`. Pass the result to `parse-decision` to normalize
+    Veriff decision codes (`9001`, `9102`, `9103`, `9104`, `9121`).
+
+    **Example**
+
+    ```hot
+    raw ::veriff::sessions/get-decision("90a52754-2009-4810-a0d1-86222c4f693e")
+    ::veriff::sessions/parse-decision(raw).outcome
+    ```
+    """
+}
+fn
+(session-id: Str): Map {
+  get-decision(session-id, {})
+},
+(session-id: Str, opts: Map): Map {
+  cond {
+    not(is-non-blank(session-id)) => { err("veriff: session-id must be a non-blank string") }
+    => {
+      sid trim(session-id)
+      ::api/send("GET", `/v1/sessions/${seg(sid)}/decision`, {}, null, sid, opts)
+    }
+  }
+}
+
+get-person
+meta {
+    doc: """
+    `GET /v1/sessions/{sessionId}/person` — Retrieve personal data extracted
+    from the end-user's document during a verification session. Signs
+    `session-id` with `veriff.shared.secret`.
+
+    **Example**
+
+    ```hot
+    res ::veriff::sessions/get-person("90a52754-2009-4810-a0d1-86222c4f693e")
+    res.person
+    ```
+    """
+}
+fn
+(session-id: Str): Map {
+  get-person(session-id, {})
+},
+(session-id: Str, opts: Map): Map {
+  cond {
+    not(is-non-blank(session-id)) => { err("veriff: session-id must be a non-blank string") }
+    => {
+      sid trim(session-id)
+      ::api/send("GET", `/v1/sessions/${seg(sid)}/person`, {}, null, sid, opts)
+    }
+  }
+}
+
+list-media
+meta {
+    doc: """
+    `GET /v1/sessions/{sessionId}/media` — List metadata (IDs, contexts,
+    mimetypes, URLs) for images and videos captured in a session. Signs
+    `session-id` with `veriff.shared.secret`. Download individual files via
+    `download-media(media-id)`.
+
+    **Example**
+
+    ```hot
+    media ::veriff::sessions/list-media("90a52754-2009-4810-a0d1-86222c4f693e")
+    media.images
+    ```
+    """
+}
+fn
+(session-id: Str): Map {
+  list-media(session-id, {})
+},
+(session-id: Str, opts: Map): Map {
+  cond {
+    not(is-non-blank(session-id)) => { err("veriff: session-id must be a non-blank string") }
+    => {
+      sid trim(session-id)
+      ::api/send("GET", `/v1/sessions/${seg(sid)}/media`, {}, null, sid, opts)
+    }
+  }
+}
+
+list-attempts
+meta {
+    doc: """
+    `GET /v1/sessions/{sessionId}/attempts` — List all verification attempts
+    made within a session (`{status, verifications: [...]}`). Signs
+    `session-id` with `veriff.shared.secret`.
+
+    **Example**
+
+    ```hot
+    res ::veriff::sessions/list-attempts("90a52754-2009-4810-a0d1-86222c4f693e")
+    res.verifications
+    ```
+    """
+}
+fn
+(session-id: Str): Map {
+  list-attempts(session-id, {})
+},
+(session-id: Str, opts: Map): Map {
+  cond {
+    not(is-non-blank(session-id)) => { err("veriff: session-id must be a non-blank string") }
+    => {
+      sid trim(session-id)
+      ::api/send("GET", `/v1/sessions/${seg(sid)}/attempts`, {}, null, sid, opts)
+    }
+  }
+}
+
+get-watchlist-screening
+meta {
+    doc: """
+    `GET /v1/sessions/{sessionId}/watchlist-screening` — Retrieve PEP,
+    sanctions, and adverse media screening results for a session. Signs
+    `session-id` with `veriff.shared.secret`.
+
+    **Example**
+
+    ```hot
+    screening ::veriff::sessions/get-watchlist-screening("90a52754-2009-4810-a0d1-86222c4f693e")
+    screening.data.reviewStatus
+    ```
+    """
+}
+fn
+(session-id: Str): Map {
+  get-watchlist-screening(session-id, {})
+},
+(session-id: Str, opts: Map): Map {
+  cond {
+    not(is-non-blank(session-id)) => { err("veriff: session-id must be a non-blank string") }
+    => {
+      sid trim(session-id)
+      ::api/send("GET", `/v1/sessions/${seg(sid)}/watchlist-screening`, {}, null, sid, opts)
+    }
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Media download (GET /v1/media/{mediaId})
+// ---------------------------------------------------------------------------
+
+download-media
+meta {
+    doc: """
+    `GET /v1/media/{mediaId}` — Download a captured image, video, or document
+    file as raw `Bytes`. Signs `media-id` with `veriff.shared.secret`.
+
+    **Example**
+
+    ```hot
+    raw ::veriff::sessions/download-media("d69a07cf-4434-4d36-be6c-d22af7dc01fb")
+    length(raw)
+    ```
+    """
+}
+fn
+(media-id: Str): Bytes {
+  download-media(media-id, {})
+},
+(media-id: Str, opts: Map): Bytes {
+  cond {
+    not(is-non-blank(media-id)) => { err("veriff: media-id must be a non-blank string") }
+    => {
+      mid trim(media-id)
+      ::api/get-bytes(`/v1/media/${seg(mid)}`, mid, "image/*, video/*, application/pdf, application/octet-stream, */*", opts)
+    }
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Decision normalization
+// ---------------------------------------------------------------------------
+
+decision-status
+meta {
+    doc: """
+    Map a Veriff numeric decision code (`9001`, `9102`, `9103`, `9104`, `9121`,
+    as `Int` or `Str`) to its status name (`"approved"`, `"declined"`,
+    `"resubmission_requested"`, `"expired"`, `"review"`), or `null` for an
+    unknown code.
+
+    **Example**
+
+    ```hot
+    ::veriff::sessions/decision-status(9001)  // "approved"
+    ::veriff::sessions/decision-status(9103)  // "resubmission_requested"
+    ::veriff::sessions/decision-status(9999)  // null
+    ```
+    """
+}
+fn (code: Any): Str? {
+  parsed parse-int(code)
+  if(is-some(parsed), get(DECISION_CODES, Str(parsed)), null)
+}
+
+normalize-status
+meta {no-doc: true}
+fn (raw: Any): Str? {
+  if(and(is-str(raw), not(is-empty(trim(raw)))), lowercase(trim(raw)), null)
+}
+
+resolve-outcome
+meta {no-doc: true}
+fn (code: Int?, status: Str?): Str {
+  by-code decision-status(code)
+  cond {
+    and(eq(code, 9104), eq(status, "abandoned")) => { "abandoned" }
+    is-some(by-code) => { by-code }
+    in(status, DECISION_STATUSES) => { status }
+    => { "pending" }
+  }
+}
+
+parse-decision
+meta {
+    doc: """
+    Normalize a Veriff verification decision into a flat Map you can branch on
+    safely: `{session-id, attempt-id, vendor-data, end-user-id, code, status,
+    outcome, approved, terminal, can-resubmit, needs-review, reason,
+    reason-code, decision-time, acceptance-time, risk-score, person, document}`.
+
+    Accepts:
+    - A `GET /v1/sessions/{id}/decision` response or Decision webhook payload
+      (`{status, verification: {...}}`, including `{verification: null}` for
+      sessions still in progress)
+    - A Full Auto webhook payload (`{sessionId, data: {verification: {...}}}`)
+    - An unwrapped `verification` Map directly
+    - A normalized webhook event from `::veriff::webhooks/parse-event`
+
+    `outcome` is `"approved"` (`9001`), `"declined"` (`9102`),
+    `"resubmission_requested"` (`9103`), `"expired"` or `"abandoned"` (`9104`),
+    `"review"` (`9121`), or `"pending"` for anything incomplete or unknown.
+    `approved` is `true` only when `outcome` is `"approved"`.
+
+    **Example**
+
+    ```hot
+    d ::veriff::sessions/parse-decision({
+      status: "success",
+      verification: {id: "sess-1", code: 9001, status: "approved", vendorData: "user-42"}
+    })
+    d.outcome  // "approved"
+    d.approved  // true
+    ```
+    """
+}
+fn (source: Any): Map {
+  root if(is-map(source), source, {})
+  // Unwrap a ::veriff::webhooks/parse-event envelope if given one.
+  env if(and(is-map(get(root, "payload")), is-some(get(root, "kind"))), get(root, "payload"), root)
+  data-obj if(is-map(get(env, "data")), get(env, "data"), null)
+  v cond {
+    is-map(get(env, "verification")) => { get(env, "verification") }
+    and(is-map(data-obj), is-map(get(data-obj, "verification"))) => { get(data-obj, "verification") }
+    or(is-some(get(env, "code")), is-some(get(env, "decision")), is-some(get(env, "decisionTime"))) => { env }
+    => { {} }
+  }
+
+  code parse-int(get(v, "code"))
+  raw-status normalize-status(or(get(v, "decision"), get(v, "status")))
+  outcome resolve-outcome(code, raw-status)
+  status or(raw-status, decision-status(code))
+
+  person-val get(v, "person")
+  doc-val get(v, "document")
+
+  {
+    session-id: or(get(v, "id"), get(env, "sessionId"), get(root, "session-id")),
+    attempt-id: or(get(v, "attemptId"), get(env, "attemptId"), get(root, "attempt-id")),
+    vendor-data: or(get(v, "vendorData"), get(env, "vendorData"), get(root, "vendor-data")),
+    end-user-id: or(get(v, "endUserId"), get(env, "endUserId"), get(root, "end-user-id")),
+    code: code,
+    status: status,
+    outcome: outcome,
+    approved: eq(outcome, "approved"),
+    terminal: in(outcome, TERMINAL_OUTCOMES),
+    can-resubmit: eq(outcome, "resubmission_requested"),
+    needs-review: eq(outcome, "review"),
+    reason: get(v, "reason"),
+    reason-code: parse-int(get(v, "reasonCode")),
+    decision-time: get(v, "decisionTime"),
+    acceptance-time: get(v, "acceptanceTime"),
+    risk-score: or(get(v, "riskScore"), get(v, "decisionScore")),
+    person: if(is-map(person-val), person-val, null),
+    document: if(is-map(doc-val), doc-val, null)
+  }
+}
+
+is-approved
+meta {
+    doc: """
+    True only when a Veriff decision has outcome `"approved"` (code `9001`).
+
+    **Example**
+
+    ```hot
+    ::veriff::sessions/is-approved({verification: {code: 9001, status: "approved"}})  // true
+    ::veriff::sessions/is-approved({verification: {code: 9121, status: "review"}})  // false
+    ```
+    """
+}
+fn (source: Any): Bool {
+  parse-decision(source).approved
+}

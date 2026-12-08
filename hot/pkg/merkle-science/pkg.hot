@@ -1,0 +1,15 @@
+::hot::pkg ns
+
+hot.pkg.merkle-science {
+  name: "hot.dev/merkle-science",
+  version: "0.1.0",
+  hot-min-version: "3.0.2",
+  description: "Merkle Science Compass blockchain risk screening, transaction monitoring, and alert management bindings for Hot. Address and bulk address screening, transaction screening, supported currency lookup, DRF pagination, alert retrieval and status/assignee updates, risk and alert normalizers, HMAC-SHA256 and X-WEBHOOK-KEY webhook verification, and PII/secret-redacted errors.",
+  author: "Hot Dev",
+  email: "support@hot.dev",
+  license: "Apache-2.0",
+  tags: ["compliance"],
+  deps: {},
+  src-paths: ["src/"],
+  test-paths: ["test/"]
+}

@@ -1,0 +1,437 @@
+::veriff::webhooks ns
+meta {
+    ctx: {
+        "veriff.shared.secret": {required: false},
+        "veriff.api.key": {required: false}
+    },
+    doc: """
+    Veriff webhook signature verification and event normalization.
+
+    Veriff signs each webhook delivery with lowercase hex HMAC-SHA256 of the
+    raw HTTP request body keyed with the integration's shared secret
+    (`veriff.shared.secret`), sending the digest in `X-HMAC-SIGNATURE` and the
+    integration's public API key in `X-AUTH-CLIENT`.
+
+    **No signed delivery timestamp.** Veriff does not sign a separate delivery
+    timestamp header and retries failed deliveries (for up to a week if your
+    endpoint does not acknowledge with `200 OK` within 5 seconds). Make
+    handlers idempotent and deduplicate deliveries with `dedupe-key(event)`.
+    """
+}
+
+::ctx ::hot::ctx
+::hmac ::hot::hmac
+::sessions ::veriff::sessions
+
+header ::veriff::api/header
+parse-int ::veriff::api/parse-int
+
+EVENT_CODES
+meta {
+    doc: """
+    Veriff lifecycle event webhook codes mapped to their action names:
+    `"7001"` -> `"started"`, `"7002"` -> `"submitted"`.
+
+    **Example**
+
+    ```hot
+    get(::veriff::webhooks/EVENT_CODES, "7002")  // "submitted"
+    ```
+    """
+}
+{
+  "7001": "started",
+  "7002": "submitted"
+}
+
+// ---------------------------------------------------------------------------
+// Signature and client verification
+// ---------------------------------------------------------------------------
+
+verify-signature
+meta {
+    doc: """
+    Verify an `X-HMAC-SIGNATURE` hex digest against a raw webhook request body
+    using HMAC-SHA256 in constant time. Fails closed on an empty/blank secret
+    or signature and marks the secret via `::hot::ctx/mark-secret`. Exposed for
+    testing; `verify-request` reads the header and raw body from the request.
+
+    **Example**
+
+    ```hot
+    secret "shared-secret"
+    body "{\"id\":\"sess-1\",\"code\":7002,\"action\":\"submitted\"}"
+    sig ::hot::hmac/hmac-sha256(secret, body)
+    ::veriff::webhooks/verify-signature(sig, body, secret)  // true
+    ```
+    """
+}
+fn (signature: Str, raw-body: Str | Bytes, secret: Str): Bool {
+  sig lowercase(trim(signature))
+  cond {
+    // An empty key would make every signature forgeable: fail closed.
+    is-empty(trim(secret)) => { false }
+    is-empty(sig) => { false }
+    => {
+      ::ctx/mark-secret(secret)
+      ::hmac/hmac-verify-hex(secret, raw-body, sig, "sha256")
+    }
+  }
+}
+
+verify-client
+meta {
+    doc: """
+    Verify an `X-AUTH-CLIENT` header value against an expected Veriff API key
+    in constant time using `secure-compare`. Fails closed when either value is
+    null or blank, and marks the expected key via `::hot::ctx/mark-secret`.
+    Exposed for testing.
+
+    **Example**
+
+    ```hot
+    ::veriff::webhooks/verify-client("api-key-1", "api-key-1")  // true
+    ::veriff::webhooks/verify-client("wrong", "api-key-1")  // false
+    ```
+    """
+}
+fn (header-client: Str?, expected-client: Str?): Bool {
+  got if(is-str(header-client), trim(header-client), "")
+  expected if(is-str(expected-client), trim(expected-client), "")
+  cond {
+    is-empty(expected) => { false }
+    is-empty(got) => { false }
+    => {
+      ::ctx/mark-secret(expected)
+      secure-compare(got, expected)
+    }
+  }
+}
+
+verify-request
+meta {
+    ctx: {
+        "veriff.shared.secret": {required: false},
+        "veriff.api.key": {required: false}
+    },
+    doc: """
+    Verify an inbound Veriff webhook request: checks `X-HMAC-SIGNATURE` against
+    `::hot::http/raw-body(request)` in constant time.
+
+    - 1-arity reads `veriff.shared.secret` from context (halting with `fail`
+      when unset).
+    - 2-arity uses an explicit `secret`; an empty or blank secret always
+      returns `false` (fails closed).
+    - 3-arity also accepts `opts`: pass `{api-key: expected-api-key}` to verify
+      the `X-AUTH-CLIENT` header in constant time (a present but blank/null
+      `api-key` fails closed), or `{verify-client: true}` to verify
+      `X-AUTH-CLIENT` against the `veriff.api.key` context variable.
+
+    **Example**
+
+    ```hot
+    veriff-webhook
+    meta {webhook: {service: "veriff", path: "/veriff/webhook"}, secret-headers: ["x-hmac-signature", "x-auth-client"]}
+    fn (request) {
+      cond {
+        not(::veriff::webhooks/verify-request(request)) => {
+          ::hot::http/HttpResponse({status: 401, body: "invalid signature"})
+        }
+        => {
+          event ::veriff::webhooks/parse-event(request)
+          ::hot::http/HttpResponse({status: 200, body: {kind: event.kind, session_id: event.session-id}})
+        }
+      }
+    }
+    ```
+    """
+}
+fn
+(request: Map): Bool {
+  secret or(::ctx/get("veriff.shared.secret"), "")
+  if(is-empty(trim(secret)),
+    fail("veriff.shared.secret is not set. Add your Veriff shared secret in Context Variables to verify webhook requests.")
+  )
+  verify-request(request, secret, {})
+},
+(request: Map, secret: Str): Bool {
+  verify-request(request, secret, {})
+},
+(request: Map, secret: Str, opts: Map): Bool {
+  headers or(get(request, "headers"), {})
+  sig or(header(headers, "x-hmac-signature"), "")
+  sig-ok verify-signature(sig, ::hot::http/raw-body(request), secret)
+  has-api-key in("api-key", keys(opts))
+  check-ctx-client eq(get(opts, "verify-client"), true)
+  cond {
+    not(sig-ok) => { false }
+    has-api-key => { verify-client(header(headers, "x-auth-client"), get(opts, "api-key")) }
+    check-ctx-client => { verify-client(header(headers, "x-auth-client"), ::ctx/get("veriff.api.key")) }
+    => { true }
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Event parsing and deduplication
+// ---------------------------------------------------------------------------
+
+decode-payload
+meta {no-doc: true}
+fn (source: Any): Map {
+  cond {
+    is-map(source) => {
+      cond {
+        or(
+          is-map(get(source, "verification")),
+          is-some(get(source, "sessionId")),
+          is-some(get(source, "action")),
+          is-some(get(source, "reviewStatus")),
+          is-map(get(source, "data"))
+        ) => { source }
+
+        is-map(get(source, "body")) => { decode-payload(get(source, "body")) }
+        is-str(get(source, "body")) => { decode-payload(get(source, "body")) }
+        is-some(get(source, "body-bytes")) => { decode-payload(Str(get(source, "body-bytes"))) }
+        is-some(get(source, "body-raw")) => { decode-payload(get(source, "body-raw")) }
+        => { source }
+      }
+    }
+
+    is-bytes(source) => { decode-payload(Str(source)) }
+
+    is-str(source) => {
+      parsed from-json(source)
+      match parsed {
+        Result.Err => { {} }
+        Map => { decode-payload(parsed) }
+        _ => { {} }
+      }
+    }
+    => { {} }
+  }
+}
+
+classify-kind
+meta {no-doc: true}
+fn (p: Map): Str {
+  data-obj get(p, "data")
+  cond {
+    is-map(get(p, "verification")) => { "decision" }
+    and(is-map(data-obj), is-map(get(data-obj, "verification"))) => { "full_auto" }
+    or(is-some(get(p, "reviewStatus")), is-some(get(p, "checkType")), and(is-map(data-obj), is-some(get(data-obj, "reviewStatus")))) => {
+      "watchlist_screening"
+    }
+
+    or(is-some(get(p, "action")), is-some(get(p, "feature")), is-some(get(EVENT_CODES, Str(or(parse-int(get(p, "code")), ""))))) => {
+      "event"
+    }
+    => { "unknown" }
+  }
+}
+
+parse-event
+meta {
+    doc: """
+    Normalize a Veriff webhook payload (Decision, Full Auto, Lifecycle Event,
+    or Watchlist Screening) into a flat Map with keys `kind`, `session-id`,
+    `attempt-id`, `vendor-data`, `end-user-id`, `feature`, `code`, `action`,
+    `status`, `outcome`, `reason`, `reason-code`, `decision-time`,
+    `acceptance-time`, `decision`, and `payload`.
+
+    Accepts the webhook request Map, decoded JSON Map, or raw JSON `Str` /
+    `Bytes`. Always verify the request first with `verify-request`.
+
+    **Example**
+
+    ```hot
+    event ::veriff::webhooks/parse-event({
+      status: "success",
+      verification: {id: "sess-1", code: 9001, status: "approved", vendorData: "user-42"}
+    })
+    event.kind  // "decision"
+    event.outcome  // "approved"
+    ```
+    """
+}
+fn (source: Any): Map {
+  p decode-payload(source)
+  kind classify-kind(p)
+  cond {
+    or(eq(kind, "decision"), eq(kind, "full_auto")) => {
+      dec ::sessions/parse-decision(p)
+      {
+        kind: kind,
+        session-id: dec.session-id,
+        attempt-id: dec.attempt-id,
+        vendor-data: dec.vendor-data,
+        end-user-id: dec.end-user-id,
+        feature: get(p, "feature"),
+        code: dec.code,
+        action: null,
+        status: dec.status,
+        outcome: dec.outcome,
+        reason: dec.reason,
+        reason-code: dec.reason-code,
+        decision-time: dec.decision-time,
+        acceptance-time: dec.acceptance-time,
+        decision: dec,
+        payload: p
+      }
+    }
+
+    eq(kind, "event") => {
+      code parse-int(get(p, "code"))
+      act or(get(p, "action"), if(is-some(code), get(EVENT_CODES, Str(code)), null))
+      {
+        kind: "event",
+        session-id: or(get(p, "id"), get(p, "sessionId")),
+        attempt-id: get(p, "attemptId"),
+        vendor-data: get(p, "vendorData"),
+        end-user-id: get(p, "endUserId"),
+        feature: get(p, "feature"),
+        code: code,
+        action: act,
+        status: act,
+        outcome: null,
+        reason: null,
+        reason-code: null,
+        decision-time: null,
+        acceptance-time: null,
+        decision: null,
+        payload: p
+      }
+    }
+
+    eq(kind, "watchlist_screening") => {
+      data-obj if(is-map(get(p, "data")), get(p, "data"), {})
+      review-status or(get(p, "reviewStatus"), get(data-obj, "reviewStatus"))
+      {
+        kind: "watchlist_screening",
+        session-id: or(get(p, "sessionId"), get(p, "id")),
+        attempt-id: get(p, "attemptId"),
+        vendor-data: get(p, "vendorData"),
+        end-user-id: get(p, "endUserId"),
+        feature: null,
+        code: parse-int(get(p, "code")),
+        action: get(p, "checkType"),
+        status: review-status,
+        outcome: null,
+        reason: null,
+        reason-code: null,
+        decision-time: or(get(p, "timestamp"), get(p, "createdAt")),
+        acceptance-time: null,
+        decision: null,
+        payload: p
+      }
+    }
+    => {
+      {
+        kind: "unknown",
+        session-id: or(get(p, "sessionId"), get(p, "id")),
+        attempt-id: get(p, "attemptId"),
+        vendor-data: get(p, "vendorData"),
+        end-user-id: get(p, "endUserId"),
+        feature: get(p, "feature"),
+        code: parse-int(get(p, "code")),
+        action: get(p, "action"),
+        status: get(p, "status"),
+        outcome: null,
+        reason: get(p, "reason"),
+        reason-code: parse-int(get(p, "reasonCode")),
+        decision-time: get(p, "decisionTime"),
+        acceptance-time: get(p, "acceptanceTime"),
+        decision: null,
+        payload: p
+      }
+    }
+  }
+}
+
+construct-event
+meta {
+    ctx: {
+        "veriff.shared.secret": {required: false},
+        "veriff.api.key": {required: false}
+    },
+    doc: """
+    Verify a Veriff webhook request (see `verify-request`) and return the
+    normalized event (see `parse-event`), or an `Err` if verification fails or
+    the body is not a valid JSON object.
+
+    **Example**
+
+    ```hot
+    veriff-webhook
+    meta {webhook: {service: "veriff", path: "/veriff/webhook"}, secret-headers: ["x-hmac-signature", "x-auth-client"]}
+    fn (request) {
+      event ::veriff::webhooks/construct-event(request)
+      cond {
+        is-err(event) => { ::hot::http/HttpResponse({status: 401, body: "invalid signature"}) }
+        => { ::hot::http/HttpResponse({status: 200, body: {key: ::veriff::webhooks/dedupe-key(event)}}) }
+      }
+    }
+    ```
+    """
+}
+fn
+(request: Map): Map {
+  secret or(::ctx/get("veriff.shared.secret"), "")
+  if(is-empty(trim(secret)),
+    fail("veriff.shared.secret is not set. Add your Veriff shared secret in Context Variables to verify webhook requests.")
+  )
+  construct-event(request, secret, {})
+},
+(request: Map, secret: Str): Map {
+  construct-event(request, secret, {})
+},
+(request: Map, secret: Str, opts: Map): Map {
+  cond {
+    not(verify-request(request, secret, opts)) => { err("veriff: webhook signature verification failed") }
+    is-map(get(request, "body")) => { parse-event(request.body) }
+    => {
+      raw ::hot::http/raw-body(request)
+      parsed from-json(if(is-bytes(raw), Str(raw), raw))
+      cond {
+        is-err(parsed) => { err("veriff: webhook body is not valid JSON") }
+        not(is-map(parsed)) => { err("veriff: webhook body must be a JSON object") }
+        => { parse-event(parsed) }
+      }
+    }
+  }
+}
+
+dedupe-key
+meta {
+    doc: """
+    Compute a stable, deterministic deduplication key for idempotent handling
+    of Veriff webhook retries: joins `kind`, `session-id`, `attempt-id`,
+    `code`, `action` or `status`, and `decision-time` with `|`. Accepts either
+    a normalized event from `parse-event` or a raw Veriff webhook payload.
+    Pure.
+
+    **Example**
+
+    ```hot
+    ::veriff::webhooks/dedupe-key({
+      kind: "decision",
+      session-id: "sess-123",
+      code: 9001,
+      status: "approved",
+      decision-time: "2026-06-08T12:00:00Z"
+    })
+    // "decision|sess-123|9001|approved|2026-06-08T12:00:00Z"
+    ```
+    """
+}
+fn (event: Map): Str {
+  normalized if(is-some(get(event, "kind")), event, parse-event(event))
+  parts [
+    get(normalized, "kind"),
+    get(normalized, "session-id"),
+    get(normalized, "attempt-id"),
+    get(normalized, "code"),
+    or(get(normalized, "action"), get(normalized, "status")),
+    get(normalized, "decision-time")
+  ]
+  join(map(filter(parts, is-some), (v) { Str(v) }), "|")
+}

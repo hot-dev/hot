@@ -1,0 +1,263 @@
+::veriff::test::sessions ns
+meta ["test"]
+
+::veriff ::veriff
+::sessions ::veriff::sessions
+::webhooks ::veriff::webhooks
+
+// ============================================================================
+// Root constants and decision code mappings
+// ============================================================================
+
+test-root-constants-and-decision-codes
+meta ["test"]
+fn () {
+  assert-eq("https://stationapi.veriff.com", ::veriff/BASE_URL)
+  assert-eq("approved", get(::veriff/DECISION_CODES, "9001"))
+  assert-eq("declined", get(::veriff/DECISION_CODES, "9102"))
+  assert-eq("resubmission_requested", get(::veriff/DECISION_CODES, "9103"))
+  assert-eq("expired", get(::veriff/DECISION_CODES, "9104"))
+  assert-eq("review", get(::veriff/DECISION_CODES, "9121"))
+
+  assert-eq("started", get(::veriff/EVENT_CODES, "7001"))
+  assert-eq("submitted", get(::veriff/EVENT_CODES, "7002"))
+
+  assert(in("approved", ::veriff/DECISION_STATUSES))
+  assert(in("abandoned", ::veriff/DECISION_STATUSES))
+  assert(in("review", ::veriff/DECISION_STATUSES))
+
+  assert-eq("approved", ::sessions/decision-status(9001))
+  assert-eq("approved", ::sessions/decision-status("9001"))
+  assert-eq("declined", ::sessions/decision-status(9102))
+  assert-eq("resubmission_requested", ::sessions/decision-status(9103))
+  assert-eq("expired", ::sessions/decision-status(9104))
+  assert-eq("review", ::sessions/decision-status(9121))
+  assert(is-null(::sessions/decision-status(9999)))
+  assert(is-null(::sessions/decision-status(null)))
+}
+
+// ============================================================================
+// Session request body normalization
+// ============================================================================
+
+test-session-body
+meta ["test"]
+fn () {
+  // Flat verification attributes are wrapped under verification and compacted
+  flat ::sessions/session-body({
+    callback: "https://example.com/kyc/done",
+    vendorData: "user-42",
+    lang: null,
+    person: {firstName: "Jane", lastName: "Doe", middleName: null}
+  })
+  assert-eq({
+    verification: {
+      callback: "https://example.com/kyc/done",
+      vendorData: "user-42",
+      person: {firstName: "Jane", lastName: "Doe"}
+    }
+  }, flat)
+
+  // Already-wrapped verification envelope is preserved and compacted
+  wrapped ::sessions/session-body({
+    verification: {vendorData: "user-42", callback: null}
+  })
+  assert-eq({verification: {vendorData: "user-42"}}, wrapped)
+
+  // Empty map produces minimal {verification: {}}
+  assert-eq({verification: {}}, ::sessions/session-body({}))
+}
+
+test-update-session-body
+meta ["test"]
+fn () {
+  assert-eq(
+    {verification: {status: "submitted"}},
+    ::sessions/update-session-body({status: "submitted", note: null})
+  )
+  assert-eq(
+    {verification: {status: "submitted"}},
+    ::sessions/update-session-body({verification: {status: "submitted", note: null}})
+  )
+  assert(is-err(::sessions/update-session-body({})), "empty patch body errs")
+  assert(is-err(::sessions/update-session-body({status: null})), "all-null patch body errs")
+  assert(is-err(::sessions/update-session-body({verification: {status: null}})), "empty nested verification errs")
+}
+
+// ============================================================================
+// Decision normalization (parse-decision and is-approved)
+// ============================================================================
+
+test-parse-decision-all-codes
+meta ["test"]
+fn () {
+  // 9001 approved
+  approved ::sessions/parse-decision({
+    status: "success",
+    verification: {
+      id: "sess-1",
+      code: 9001,
+      status: "approved",
+      reason: null,
+      reasonCode: null,
+      vendorData: "user-42",
+      endUserId: "eu-1",
+      decisionTime: "2026-06-08T12:00:00Z",
+      acceptanceTime: "2026-06-08T11:55:00Z",
+      riskScore: 0.01,
+      person: {firstName: "Jane", lastName: "Doe"},
+      document: {type: "PASSPORT", country: "EST"}
+    }
+  })
+  assert-eq("sess-1", approved.session-id)
+  assert-eq("user-42", approved.vendor-data)
+  assert-eq("eu-1", approved.end-user-id)
+  assert-eq(9001, approved.code)
+  assert-eq("approved", approved.status)
+  assert-eq("approved", approved.outcome)
+  assert(approved.approved)
+  assert(approved.terminal)
+  assert(not(approved.can-resubmit))
+  assert(not(approved.needs-review))
+  assert-eq("2026-06-08T12:00:00Z", approved.decision-time)
+  assert-eq("2026-06-08T11:55:00Z", approved.acceptance-time)
+  assert-eq(0.01, approved.risk-score)
+  assert-eq("Jane", approved.person.firstName)
+  assert-eq("PASSPORT", approved.document.type)
+  assert(::sessions/is-approved({verification: {code: 9001, status: "approved"}}))
+
+  // 9102 declined
+  declined ::sessions/parse-decision({
+    status: "success",
+    verification: {id: "sess-2", code: 9102, status: "declined", reason: "Suspected tampering", reasonCode: 102}
+  })
+  assert-eq("declined", declined.outcome)
+  assert-eq(9102, declined.code)
+  assert-eq("Suspected tampering", declined.reason)
+  assert-eq(102, declined.reason-code)
+  assert(not(declined.approved))
+  assert(declined.terminal)
+  assert(not(declined.can-resubmit))
+  assert(not(::sessions/is-approved({verification: {code: 9102, status: "declined"}})))
+
+  // 9103 resubmission_requested
+  resubmit ::sessions/parse-decision({
+    status: "success",
+    verification: {id: "sess-3", code: 9103, status: "resubmission_requested", reason: "Blurry photo", reasonCode: 501}
+  })
+  assert-eq("resubmission_requested", resubmit.outcome)
+  assert(not(resubmit.approved))
+  assert(not(resubmit.terminal))
+  assert(resubmit.can-resubmit)
+  assert(not(resubmit.needs-review))
+
+  // 9104 expired vs abandoned
+  expired ::sessions/parse-decision({verification: {id: "sess-4", code: 9104, status: "expired"}})
+  assert-eq("expired", expired.outcome)
+  assert(expired.terminal)
+  assert(not(expired.approved))
+
+  abandoned ::sessions/parse-decision({verification: {id: "sess-5", code: 9104, status: "abandoned"}})
+  assert-eq("abandoned", abandoned.outcome)
+  assert-eq("abandoned", abandoned.status)
+  assert(abandoned.terminal)
+  assert(not(abandoned.approved))
+
+  // 9121 review
+  review ::sessions/parse-decision({verification: {id: "sess-6", code: 9121, status: "review"}})
+  assert-eq("review", review.outcome)
+  assert(not(review.approved))
+  assert(not(review.terminal))
+  assert(review.needs-review)
+}
+
+test-parse-decision-edge-shapes
+meta ["test"]
+fn () {
+  // Pending session where Veriff returns verification: null
+  pending ::sessions/parse-decision({status: "success", verification: null})
+  assert-eq("pending", pending.outcome)
+  assert(is-null(pending.code))
+  assert(not(pending.approved))
+  assert(not(pending.terminal))
+
+  // Full Auto webhook payload shape
+  full-auto ::sessions/parse-decision({
+    status: "success",
+    sessionId: "sess-fa",
+    attemptId: "att-fa",
+    vendorData: "user-99",
+    data: {
+      verification: {
+        decision: "approved",
+        decisionScore: 0.98
+      }
+    }
+  })
+  assert-eq("sess-fa", full-auto.session-id)
+  assert-eq("att-fa", full-auto.attempt-id)
+  assert-eq("user-99", full-auto.vendor-data)
+  assert-eq("approved", full-auto.outcome)
+  assert(full-auto.approved)
+  assert-eq(0.98, full-auto.risk-score)
+
+  // Normalized webhook event from ::veriff::webhooks/parse-event
+  ev ::webhooks/parse-event({
+    status: "success",
+    verification: {id: "sess-ev", code: 9102, status: "declined"}
+  })
+  from-ev ::sessions/parse-decision(ev)
+  assert-eq("sess-ev", from-ev.session-id)
+  assert-eq("declined", from-ev.outcome)
+  assert(not(from-ev.approved))
+
+  // Unwrapped verification object directly
+  unwrapped ::sessions/parse-decision({id: "sess-u", code: 9001})
+  assert-eq("approved", unwrapped.outcome)
+  assert-eq("approved", unwrapped.status)
+
+  // Null / garbage never approves
+  assert-eq("pending", ::sessions/parse-decision(null).outcome)
+  assert(not(::sessions/is-approved(null)))
+  assert(not(::sessions/is-approved({})))
+}
+
+// ============================================================================
+// Wrapper validation and opts forwarding (fail before HTTP)
+// ============================================================================
+
+test-session-wrappers-fail-before-http
+meta ["test"]
+fn () {
+  assert(is-err(::sessions/update-session("", {status: "submitted"})), "blank session-id fails")
+  assert(is-err(::sessions/update-session("sess-1", {})), "empty update payload fails")
+  assert(is-err(::sessions/delete-session("")), "blank session-id fails")
+  assert(is-err(::sessions/get-decision("  ")), "blank session-id fails")
+  assert(is-err(::sessions/get-person("")), "blank session-id fails")
+  assert(is-err(::sessions/list-media("")), "blank session-id fails")
+  assert(is-err(::sessions/list-attempts("")), "blank session-id fails")
+  assert(is-err(::sessions/get-watchlist-screening("")), "blank session-id fails")
+  assert(is-err(::sessions/download-media("")), "blank media-id fails")
+
+  // Trailing per-call opts reach credential resolver cleanly
+  bad-create ::sessions/create-session({vendorData: "u1"}, {api-key: ""})
+  assert(is-err(bad-create))
+  assert(contains(Str(err-value(bad-create)), "api-key"))
+
+  bad-decision ::sessions/get-decision("sess-1", {shared-secret: ""})
+  assert(is-err(bad-decision))
+  assert(contains(Str(err-value(bad-decision)), "shared-secret"))
+
+  bad-media ::sessions/download-media("med-1", {api-key: ""})
+  assert(is-err(bad-media))
+  assert(contains(Str(err-value(bad-media)), "api-key"))
+
+  // Top-level re-exports forward opts too
+  bad-root ::veriff/get-decision("sess-1", {api-key: ""})
+  assert(is-err(bad-root))
+  assert(contains(Str(err-value(bad-root)), "api-key"))
+
+  bad-call ::veriff/call("GET", "/v1/sessions/sess-1/decision", {}, {api-key: ""})
+  assert(is-err(bad-call))
+  assert(contains(Str(err-value(bad-call)), "api-key"))
+}

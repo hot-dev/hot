@@ -1,0 +1,54 @@
+::snowflake::integration ns
+meta ["test"]
+
+// =============================================================================
+// Integration smoke tests (live Snowflake SQL REST API v2, read-only)
+// =============================================================================
+// Configure SNOWFLAKE_ACCOUNT plus ONE auth flow via environment variables:
+//   - SNOWFLAKE_PAT (Programmatic Access Token)
+//   - SNOWFLAKE_OAUTH_TOKEN (OAuth Bearer)
+//   - SNOWFLAKE_OAUTH_CLIENT_ID + SNOWFLAKE_OAUTH_REFRESH_TOKEN (+ optional SNOWFLAKE_OAUTH_CLIENT_SECRET)
+//   - SNOWFLAKE_USER + SNOWFLAKE_PRIVATE_KEY + (SNOWFLAKE_PUBLIC_KEY or SNOWFLAKE_PUBLIC_KEY_FP)
+// Optional defaults: SNOWFLAKE_DATABASE, SNOWFLAKE_SCHEMA, SNOWFLAKE_WAREHOUSE, SNOWFLAKE_ROLE.
+// Without credentials each test records a clean skip and passes.
+
+::ctx ::snowflake::integration::ctx
+::sf ::snowflake
+
+test-parameterized-select-and-type-decoding
+meta ["test"] fn () {
+  cond {
+    not(::ctx/configured()) => { ::ctx/skip("Snowflake credentials are not set") }
+    => {
+      rows ::sf/query(
+        "SELECT ?::NUMBER(10, 0) AS ID, ?::NUMBER(10, 2) AS AMOUNT, ?::BOOLEAN AS ACTIVE, ?::VARCHAR AS LABEL, PARSE_JSON('{\"ok\":true}') AS META, CURRENT_VERSION() AS VERSION",
+        {bindings: [42, 19.95, true, "hot-dev"]}
+      )
+      assert-eq(1, length(rows))
+      row first(rows)
+      assert-eq(42, row.ID)
+      assert-eq(19.95, row.AMOUNT)
+      assert-eq(true, row.ACTIVE)
+      assert-eq("hot-dev", row.LABEL)
+      assert-eq({ok: true}, row.META)
+      assert(and(is-str(row.VERSION), not(is-blank(row.VERSION))), "CURRENT_VERSION() returns non-blank string")
+    }
+  }
+}
+
+test-async-submit-and-status-lookup
+meta ["test"] fn () {
+  cond {
+    not(::ctx/configured()) => { ::ctx/skip("Snowflake credentials are not set") }
+    => {
+      submitted ::sf/execute-async("SELECT 1 AS PING")
+      assert(is-map(submitted), "async submission should return a Map")
+      handle get(submitted, "statementHandle")
+      assert(and(is-str(handle), not(is-blank(handle))), "statementHandle should be non-blank")
+
+      status ::sf/get-statement(handle)
+      assert(is-map(status), "status lookup should return a Map")
+      assert(or(::sf/is-running(status), is-vec(get(status, "data"))), "statement is either still running or returned data")
+    }
+  }
+}

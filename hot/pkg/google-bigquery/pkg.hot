@@ -1,0 +1,17 @@
+::hot::pkg ns
+
+hot.pkg.google-bigquery {
+  name: "hot.dev/google-bigquery",
+  version: "0.1.0",
+  hot-min-version: "3.0.2",
+  description: "Google BigQuery REST API v2 bindings for Hot: parameterized GoogleSQL queries with dry-run cost estimation, job polling and multi-page result collection, typed row decoding (INT64, FLOAT64, NUMERIC/BIGNUMERIC as Dec, BOOL, TIMESTAMP, JSON, nested STRUCT/RECORD, REPEATED arrays), datasets, tables, table data, and jobs management.",
+  author: "Hot Dev",
+  email: "support@hot.dev",
+  license: "Apache-2.0",
+  tags: ["database"],
+  deps: {
+    "hot.dev/google-core": "0.1.2"
+  },
+  src-paths: ["src/"],
+  test-paths: ["test/"]
+}

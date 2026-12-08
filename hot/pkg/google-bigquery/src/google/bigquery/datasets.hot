@@ -1,0 +1,403 @@
+::google::bigquery::datasets ns
+meta {
+    doc: """
+    BigQuery datasets, tables and table rows: list/get datasets, list/get
+    tables (including schema and storage metadata), and read rows directly
+    via `tabledata.list`.
+
+    Every function accepts an explicit `project-id` or resolves it from
+    `opts.project-id` / `google.bigquery.project-id`. All endpoints in this
+    namespace are read-only and request `::google::bigquery/SCOPE_READONLY`
+    by default.
+    """
+}
+
+::api ::google::api
+::bq ::google::bigquery
+::rows ::google::bigquery::rows
+
+TABLE_DATA_LOCAL_KEYS
+meta {no-doc: true}
+["schema"]
+
+// ---------------------------------------------------------------------------
+// Path & query parameter builders (pure)
+// ---------------------------------------------------------------------------
+
+dataset-path
+meta {
+    doc: """
+    Build `/projects/{projectId}/datasets/{datasetId}` (plus optional
+    `suffix`), URL-encoding both IDs.
+
+    **Example**
+
+    ```hot
+    ::google::bigquery::datasets/dataset-path("my-proj", "analytics")
+    // "/projects/my-proj/datasets/analytics"
+    ```
+    """
+}
+fn
+(project-id: Str, dataset-id: Str): Str {
+  `${::bq/project-path(project-id)}/datasets/${::bq/encode-id(dataset-id)}`
+},
+(project-id: Str, dataset-id: Str, suffix: Str): Str {
+  `${::bq/project-path(project-id)}/datasets/${::bq/encode-id(dataset-id)}${suffix}`
+}
+
+table-path
+meta {
+    doc: """
+    Build `/projects/{projectId}/datasets/{datasetId}/tables/{tableId}`
+    (plus optional `suffix`), URL-encoding all IDs.
+
+    **Example**
+
+    ```hot
+    ::google::bigquery::datasets/table-path("my-proj", "analytics", "orders")
+    // "/projects/my-proj/datasets/analytics/tables/orders"
+
+    ::google::bigquery::datasets/table-path("my-proj", "analytics", "orders", "/data")
+    // "/projects/my-proj/datasets/analytics/tables/orders/data"
+    ```
+    """
+}
+fn
+(project-id: Str, dataset-id: Str, table-id: Str): Str {
+  `${dataset-path(project-id, dataset-id)}/tables/${::bq/encode-id(table-id)}`
+},
+(project-id: Str, dataset-id: Str, table-id: Str, suffix: Str): Str {
+  `${dataset-path(project-id, dataset-id)}/tables/${::bq/encode-id(table-id)}${suffix}`
+}
+
+list-datasets-params
+meta {
+    doc: """
+    Query parameters for `list-datasets` (pure): `all`, `filter`,
+    `maxResults`, `pageToken`, `fields`, stripping credentials and local
+    keys.
+
+    **Example**
+
+    ```hot
+    ::google::bigquery::datasets/list-datasets-params({all: true, maxResults: 25, token: "ya29.x"})
+    // {all: true, maxResults: 25}
+    ```
+    """
+}
+fn (opts: Map): Map {
+  ::bq/query-params({}, opts)
+}
+
+table-data-params
+meta {
+    doc: """
+    Query parameters for `list-table-data` (pure): `startIndex`,
+    `maxResults`, `pageToken`, `selectedFields`,
+    `formatOptions.useInt64Timestamp`, `fields`, stripping credentials,
+    package keys, and the local `schema` option.
+
+    **Example**
+
+    ```hot
+    ::google::bigquery::datasets/table-data-params({maxResults: 100, startIndex: "0", schema: {fields: []}})
+    // {maxResults: 100, startIndex: "0"}
+    ```
+    """
+}
+fn (opts: Map): Map {
+  ::bq/query-params({}, opts, TABLE_DATA_LOCAL_KEYS)
+}
+
+// ---------------------------------------------------------------------------
+// Datasets
+// ---------------------------------------------------------------------------
+
+list-datasets
+meta {
+    doc: """
+    GET /projects/{projectId}/datasets - list one page of datasets in a
+    project. Returns `{kind, etag, nextPageToken?, datasets?}`. Options:
+    `all` (include hidden datasets), `filter` (label filter), `maxResults`,
+    `pageToken`, `fields`, plus `google-core` credentials. Scope:
+    `bigquery.readonly`.
+
+    **Example**
+
+    ```hot
+    page ::google::bigquery::datasets/list-datasets("my-gcp-project", {maxResults: 50})
+    or(page.datasets, [])
+    ```
+    """
+}
+fn
+(): Map {
+  list-datasets(null, {})
+},
+(project-id: Str): Map {
+  list-datasets(project-id, {})
+},
+(opts: Map): Map {
+  list-datasets(null, opts)
+},
+(project-id: Str?, opts: Map): Map {
+  proj ::bq/resolve-project(project-id, opts)
+  cond {
+    is-err(proj) => { proj }
+    => {
+      full-url ::bq/url(::bq/project-path(proj, "/datasets"), list-datasets-params(opts), opts)
+      ::bq/json(::bq/SCOPE_READONLY, "GET", full-url, "", opts)
+    }
+  }
+}
+
+list-all-datasets
+meta {
+    doc: """
+    Follow `nextPageToken` on `list-datasets` and return every dataset (or
+    at most `limit`). Takes the same `opts` as `list-datasets`. Scope:
+    `bigquery.readonly`.
+
+    **Example**
+
+    ```hot
+    datasets ::google::bigquery::datasets/list-all-datasets("my-gcp-project", {}, 200)
+    map(datasets, %.datasetReference.datasetId)
+    ```
+    """
+}
+fn
+(): Vec {
+  list-all-datasets(null, {}, null)
+},
+(project-id: Str): Vec {
+  list-all-datasets(project-id, {}, null)
+},
+(opts: Map): Vec {
+  list-all-datasets(null, opts, null)
+},
+(project-id: Str?, opts: Map): Vec {
+  list-all-datasets(project-id, opts, null)
+},
+(project-id: Str?, opts: Map, limit: Int?): Vec {
+  proj ::bq/resolve-project(project-id, opts)
+  cond {
+    is-err(proj) => { proj }
+    => {
+      ::api/collect-pages((token) {
+        page-opts if(is-null(token), delete(opts, "pageToken"), {...opts, pageToken: token})
+        list-datasets(proj, page-opts)
+      }, "datasets", limit)
+    }
+  }
+}
+
+get-dataset
+meta {
+    doc: """
+    GET /projects/{projectId}/datasets/{datasetId} - retrieve dataset
+    metadata (`datasetReference`, `location`, `friendlyName`, `description`,
+    `labels`, `access`, `defaultTableExpirationMs`, ...). Options:
+    `datasetView`, `accessPolicyVersion`, `fields`, credentials. Scope:
+    `bigquery.readonly`.
+
+    **Example**
+
+    ```hot
+    ds ::google::bigquery::datasets/get-dataset("my-gcp-project", "analytics")
+    ds.location
+    ```
+    """
+}
+fn
+(dataset-id: Str): Map {
+  get-dataset(null, dataset-id, {})
+},
+(project-id: Str, dataset-id: Str): Map {
+  get-dataset(project-id, dataset-id, {})
+},
+(dataset-id: Str, opts: Map): Map {
+  get-dataset(null, dataset-id, opts)
+},
+(project-id: Str?, dataset-id: Str, opts: Map): Map {
+  proj ::bq/resolve-project(project-id, opts)
+  cond {
+    is-err(proj) => { proj }
+    => {
+      full-url ::bq/url(dataset-path(proj, dataset-id), ::bq/query-params({}, opts), opts)
+      ::bq/json(::bq/SCOPE_READONLY, "GET", full-url, "", opts)
+    }
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Tables & table data
+// ---------------------------------------------------------------------------
+
+list-tables
+meta {
+    doc: """
+    GET /projects/{projectId}/datasets/{datasetId}/tables - list one page
+    of tables in a dataset. Returns `{kind, etag, nextPageToken?,
+    totalItems, tables?}`. Options: `maxResults`, `pageToken`, `fields`,
+    credentials. Scope: `bigquery.readonly`.
+
+    **Example**
+
+    ```hot
+    page ::google::bigquery::datasets/list-tables("my-gcp-project", "analytics", {maxResults: 50})
+    or(page.tables, [])
+    ```
+    """
+}
+fn
+(dataset-id: Str): Map {
+  list-tables(null, dataset-id, {})
+},
+(project-id: Str, dataset-id: Str): Map {
+  list-tables(project-id, dataset-id, {})
+},
+(dataset-id: Str, opts: Map): Map {
+  list-tables(null, dataset-id, opts)
+},
+(project-id: Str?, dataset-id: Str, opts: Map): Map {
+  proj ::bq/resolve-project(project-id, opts)
+  cond {
+    is-err(proj) => { proj }
+    => {
+      full-url ::bq/url(dataset-path(proj, dataset-id, "/tables"), ::bq/query-params({}, opts), opts)
+      ::bq/json(::bq/SCOPE_READONLY, "GET", full-url, "", opts)
+    }
+  }
+}
+
+list-all-tables
+meta {
+    doc: """
+    Follow `nextPageToken` on `list-tables` and return every table in a
+    dataset (or at most `limit`). Scope: `bigquery.readonly`.
+
+    **Example**
+
+    ```hot
+    tables ::google::bigquery::datasets/list-all-tables("my-gcp-project", "analytics", {}, 500)
+    map(tables, %.tableReference.tableId)
+    ```
+    """
+}
+fn
+(dataset-id: Str): Vec {
+  list-all-tables(null, dataset-id, {}, null)
+},
+(project-id: Str, dataset-id: Str): Vec {
+  list-all-tables(project-id, dataset-id, {}, null)
+},
+(dataset-id: Str, opts: Map): Vec {
+  list-all-tables(null, dataset-id, opts, null)
+},
+(project-id: Str?, dataset-id: Str, opts: Map): Vec {
+  list-all-tables(project-id, dataset-id, opts, null)
+},
+(project-id: Str?, dataset-id: Str, opts: Map, limit: Int?): Vec {
+  proj ::bq/resolve-project(project-id, opts)
+  cond {
+    is-err(proj) => { proj }
+    => {
+      ::api/collect-pages((token) {
+        page-opts if(is-null(token), delete(opts, "pageToken"), {...opts, pageToken: token})
+        list-tables(proj, dataset-id, page-opts)
+      }, "tables", limit)
+    }
+  }
+}
+
+get-table
+meta {
+    doc: """
+    GET /projects/{projectId}/datasets/{datasetId}/tables/{tableId} -
+    retrieve table metadata and `schema.fields` (`numRows`, `numBytes`,
+    `type`, `timePartitioning`, `clustering`, `view`, ...). Options:
+    `selectedFields`, `view` (`"BASIC"`, `"STORAGE_STATS"`, `"FULL"`),
+    `fields`, credentials. Scope: `bigquery.readonly`.
+
+    **Example**
+
+    ```hot
+    tbl ::google::bigquery::datasets/get-table("my-gcp-project", "analytics", "orders")
+    tbl.schema.fields
+    ```
+    """
+}
+fn
+(dataset-id: Str, table-id: Str): Map {
+  get-table(null, dataset-id, table-id, {})
+},
+(project-id: Str, dataset-id: Str, table-id: Str): Map {
+  get-table(project-id, dataset-id, table-id, {})
+},
+(dataset-id: Str, table-id: Str, opts: Map): Map {
+  get-table(null, dataset-id, table-id, opts)
+},
+(project-id: Str?, dataset-id: Str, table-id: Str, opts: Map): Map {
+  proj ::bq/resolve-project(project-id, opts)
+  cond {
+    is-err(proj) => { proj }
+    => {
+      full-url ::bq/url(table-path(proj, dataset-id, table-id), ::bq/query-params({}, opts), opts)
+      ::bq/json(::bq/SCOPE_READONLY, "GET", full-url, "", opts)
+    }
+  }
+}
+
+list-table-data
+meta {
+    doc: """
+    GET /projects/{projectId}/datasets/{datasetId}/tables/{tableId}/data -
+    read rows directly from a table without running a query job. Returns
+    `{kind, etag, totalRows, pageToken?, rows?}`.
+
+    Options: `startIndex`, `maxResults`, `pageToken`, `selectedFields`,
+    `formatOptions.useInt64Timestamp`, `fields`, credentials. Pass
+    `opts.schema` (a BigQuery `TableSchema` from `get-table`) to decode
+    `rows` into plain Hot Maps using `::google::bigquery::rows/decode-rows`.
+    Scope: `bigquery.readonly`.
+
+    **Example**
+
+    ```hot
+    tbl ::google::bigquery::datasets/get-table("my-gcp-project", "analytics", "orders")
+    page ::google::bigquery::datasets/list-table-data("my-gcp-project", "analytics", "orders", {
+      maxResults: 100,
+      schema: tbl.schema
+    })
+    page.rows
+    ```
+    """
+}
+fn
+(dataset-id: Str, table-id: Str): Map {
+  list-table-data(null, dataset-id, table-id, {})
+},
+(project-id: Str, dataset-id: Str, table-id: Str): Map {
+  list-table-data(project-id, dataset-id, table-id, {})
+},
+(dataset-id: Str, table-id: Str, opts: Map): Map {
+  list-table-data(null, dataset-id, table-id, opts)
+},
+(project-id: Str?, dataset-id: Str, table-id: Str, opts: Map): Map {
+  proj ::bq/resolve-project(project-id, opts)
+  cond {
+    is-err(proj) => { proj }
+    => {
+      full-url ::bq/url(table-path(proj, dataset-id, table-id, "/data"), table-data-params(opts), opts)
+      res ::bq/json(::bq/SCOPE_READONLY, "GET", full-url, "", opts)
+      schema get(opts, "schema")
+      cond {
+        is-err(res) => { res }
+        is-map(schema) => { assoc(res, "rows", ::rows/decode-rows(schema, get(res, "rows"))) }
+        => { res }
+      }
+    }
+  }
+}
