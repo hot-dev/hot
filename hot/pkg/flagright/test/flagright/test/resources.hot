@@ -335,6 +335,18 @@ meta ["test"] fn () {
     assert(::cases/is-case-open(raw-case))
     assert(::cases/is-case-closed({caseId: "C-11", caseStatus: "CLOSED"}))
 
+    // Transaction-scoped Management API Case puts transactionIds inside entityDetails.
+    tx-case ::cases/parse-case({
+        caseId: "C-13",
+        caseStatus: "OPEN",
+        priority: "P2",
+        alertIds: ["A-70"],
+        entityDetails: {type: "TRANSACTION", transactionIds: ["tx_10", "tx_11"]}
+    })
+    assert-eq("TRANSACTION", tx-case.subject-type)
+    assert(is-null(tx-case.user-id))
+    assert-eq(["tx_10", "tx_11"], tx-case.transaction-ids)
+
     // Documented CASE_CLOSED webhook payload: data is CaseStatusDetails.
     case-wh ::cases/parse-case({
         id: "evt_2",

@@ -168,6 +168,7 @@ meta ["test"] fn () {
     )
     assert(::api/is-sensitive-key("X-API-KEY"))
     assert(::api/is-sensitive-key("x-webhook-key"))
+    assert(::api/is-sensitive-key("download_url"))
     assert(::api/is-sensitive-key("caller_reference"))
     assert(::api/is-sensitive-key("email_address"))
     assert(not(::api/is-sensitive-key("blockchain")))
@@ -175,11 +176,13 @@ meta ["test"] fn () {
     redacted ::api/redact({
         blockchain: ["A valid integer is required."],
         "X-API-KEY": "ms_live_secret",
+        download_url: "https://example.com/signed-report.pdf?sig=secret",
         caller_reference: "cust_12345",
         details: [{email: "jane@acme.com", note: "tx 0x1111111111111111111111111111111111111111111111111111111111111111"}]
     })
     assert-eq(["A valid integer is required."], redacted.blockchain)
     assert-eq("[redacted]", get(redacted, "X-API-KEY"))
+    assert-eq("[redacted]", redacted.download_url)
     assert-eq("[redacted]", redacted.caller_reference)
     assert-eq("[redacted]", redacted.details[0].email)
     assert(not(contains(redacted.details[0].note, "11111111")))

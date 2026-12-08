@@ -242,7 +242,7 @@ meta {
     **Example**
 
     ```hot
-    ::seon::api/header({"SEON-Signature": "t=1,v1=aa"}, "seon-signature")  // "t=1,v1=aa"
+    ::seon::api/header({"SEON-Signature": "t=1,sig=aa"}, "seon-signature")  // "t=1,sig=aa"
     ::seon::api/header({}, "seon-signature")  // null
     ```
     """
@@ -974,7 +974,7 @@ meta {
     **Example**
 
     ```hot
-    spec {method: "GET", path: "/SeonRestService/ip-api/v1/1.1.1.1", query: {timeout: 3000}}
+    spec {method: "GET", path: "/SeonRestService/ip-api/v1/1.1.1.1", query: {include: ["flags"]}}
     ::seon::api/send-spec(spec, {api-key: "seon_key"})
     ```
     """

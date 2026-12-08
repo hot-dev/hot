@@ -115,6 +115,7 @@ meta {
 [
   "apikey", "xapikey", "xwebhookkey", "webhooksecret", "secret",
   "authorization", "signature", "xsignature", "password", "token",
+  "downloadurl",
   "email", "emailaddress", "phonenumber", "phone",
   "ssn", "tin", "taxid", "passport", "passportnumber", "documentnumber",
   "dob", "dateofbirth", "iban", "accountnumber", "routingnumber",

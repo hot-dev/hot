@@ -26,8 +26,9 @@ meta ["test"] fn () {
 
     assert-eq(0, ::screening/validate-blockchain(0))
     assert-eq(10, ::screening/validate-blockchain(10))
-    assert-eq("1", ::screening/validate-blockchain(" 1 "))
+    assert-eq(1, ::screening/validate-blockchain(" 1 "))
     assert(is-err(::screening/validate-blockchain("ETH")), "symbols are not blockchain codes")
+    assert(is-err(::screening/validate-blockchain("-1")))
     assert(is-err(::screening/validate-blockchain(-1)))
     assert(is-err(::screening/validate-blockchain("   ")))
     assert(is-err(::screening/validate-blockchain(null)))
@@ -69,7 +70,7 @@ meta ["test"] fn () {
     assert-eq({identifier: TX_HASH, blockchain: 1, customer_id: "dep_1", address: ETH_ADDR, type: 1}, tx-spec.body)
 
     plain ::screening/screen-transaction-request(TX_HASH, "0", {show_alerts: true})
-    assert-eq({identifier: TX_HASH, blockchain: "0", show_alerts: true}, plain.body)
+    assert-eq({identifier: TX_HASH, blockchain: 0, show_alerts: true}, plain.body)
 
     // customer_id, address and type go together or not at all
     partial ::screening/screen-transaction-request(TX_HASH, 1, {customer_id: "dep_1", type: 1})

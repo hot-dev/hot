@@ -260,10 +260,10 @@ fn () {
 test-query-string-and-build-url
 meta ["test"]
 fn () {
-  assert-eq("?q=Acme%20Corp&page=0&isActive=false&includeSections=entityRegistration%2CcoreData", ::api/query-string({
+  assert-eq("?q=Acme%20Corp&page=0&exact=false&includeSections=entityRegistration%2CcoreData", ::api/query-string({
     q: "Acme Corp",
     page: 0,
-    isActive: false,
+    exact: false,
     blank: "  ",
     missing: null,
     emptyVec: [null, ""],

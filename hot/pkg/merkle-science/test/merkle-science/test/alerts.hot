@@ -32,7 +32,7 @@ meta ["test"] fn () {
     assert-eq("/addresses/alerts/resolve/", by-id.path)
     assert-eq({id: "43e1cde3-5a75-46b1-b0fd-cce3f1439de7"}, by-id.body)
 
-    by-addr ::alerts/resolve-alerts-request({identifier: "0x0000000000000000000000000000000000000001", blockchain: 1})
+    by-addr ::alerts/resolve-alerts-request({identifier: " 0x0000000000000000000000000000000000000001 ", blockchain: "1"})
     assert-eq({identifier: "0x0000000000000000000000000000000000000001", blockchain: 1}, by-addr.body)
 
     by-customer ::alerts/resolve-alerts-request({customer_id: "user_42", type: 1})
@@ -40,7 +40,23 @@ meta ["test"] fn () {
 
     assert(is-err(::alerts/resolve-alerts-request({})), "empty body would resolve every alert")
     assert(is-err(::alerts/resolve-alerts-request({id: null})), "all-null body rejected")
+    assert(is-err(::alerts/resolve-alerts-request({id: ""})), "blank id rejected")
+    assert(is-err(::alerts/resolve-alerts-request({id: "   "})), "whitespace id rejected")
     assert(is-err(::alerts/resolve-alerts-request({status: "resolved"})), "undocumented fields rejected")
+
+    // Half-specified pairs and invalid values must be rejected before sending
+    assert(is-err(::alerts/resolve-alerts-request({identifier: "0x0000000000000000000000000000000000000001"})), "identifier without blockchain rejected")
+    assert(is-err(::alerts/resolve-alerts-request({blockchain: 1})), "blockchain without identifier rejected")
+    assert(is-err(::alerts/resolve-alerts-request({identifier: "   ", blockchain: 1})), "blank identifier rejected")
+    bad-addr ::alerts/resolve-alerts-request({identifier: "0xbad address", blockchain: 1})
+    assert(is-err(bad-addr), "whitespace in identifier rejected")
+    assert(not(contains(Str(err-value(bad-addr)), "0xbad")), "validation err never echoes address")
+    assert(is-err(::alerts/resolve-alerts-request({identifier: "0x0000000000000000000000000000000000000001", blockchain: -1})), "invalid blockchain rejected")
+    assert(is-err(::alerts/resolve-alerts-request({customer_id: "user_42"})), "customer_id without type rejected")
+    assert(is-err(::alerts/resolve-alerts-request({type: 1})), "type without customer_id rejected")
+    assert(is-err(::alerts/resolve-alerts-request({customer_id: "   ", type: 1})), "blank customer_id rejected")
+    assert(is-err(::alerts/resolve-alerts-request({customer_id: "user_42", type: "  "})), "blank type rejected")
+    assert(is-err(::alerts/resolve-alerts-request({id: "43e1cde3-5a75-46b1-b0fd-cce3f1439de7", blockchain: 1})), "partial pair alongside id rejected")
 }
 
 // ============================================================================

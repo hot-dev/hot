@@ -799,8 +799,8 @@ meta {
     **Example**
 
     ```hot
-    ::sam-gov::api/query-string({q: "Acme", page: 0, isActive: false, ueiSAM: null, stateProvince: "  "})
-    // "?q=Acme&page=0&isActive=false"
+    ::sam-gov::api/query-string({q: "Acme", page: 0, exact: false, ueiSAM: null, stateProvince: "  "})
+    // "?q=Acme&page=0&exact=false"
     ```
     """
 }

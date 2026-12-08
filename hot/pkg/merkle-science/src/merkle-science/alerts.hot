@@ -79,14 +79,28 @@ fn
   {method: "GET", path: "/addresses/alerts/", query: ::api/compact(untype(params)), body: null}
 }
 
+non-blank-str
+meta {no-doc: true}
+fn (v: Any): Str? {
+  cond {
+    is-str(v) => {
+      t trim(v)
+      if(is-empty(t), null, t)
+    }
+    => { null }
+  }
+}
+
 resolve-alerts-request
 meta {
     doc: """
     Pure request spec for `POST /addresses/alerts/resolve/`. `params` takes
     the documented body fields: `id` (one alert), `identifier` with
     `blockchain` (one address), or `customer_id` with `type` (one customer
-    address). Null fields are omitted. An empty body, which Compass reads as
-    "resolve every alert", is refused here. Exposed for testing.
+    address). Null fields are omitted. Refuses empty, blank, unknown, or
+    half-specified selectors (for example `blockchain` without `identifier`,
+    or `type` without `customer_id`), because an unscoped body resolves
+    every alert. Exposed for testing.
 
     **Example**
 
@@ -99,6 +113,19 @@ meta {
 fn (params: Map): Map {
   body ::api/compact(untype(params))
   unknown filter(keys(body), (k) { not(in(Str(k), RESOLVE_FIELDS)) })
+  has-id is-some(get(body, "id"))
+  has-ident is-some(get(body, "identifier"))
+  has-chain is-some(get(body, "blockchain"))
+  has-cust is-some(get(body, "customer_id"))
+  has-type is-some(get(body, "type"))
+
+  id-val if(has-id, non-blank-str(get(body, "id")), null)
+  ident-val if(has-ident, ::screening/validate-identifier(get(body, "identifier"), "address identifier"), null)
+  chain-val if(has-chain, ::screening/validate-blockchain(get(body, "blockchain")), null)
+  cust-val if(has-cust, non-blank-str(get(body, "customer_id")), null)
+  type-val if(has-type, get(body, "type"), null)
+  type-ok or(is-int(type-val), is-some(non-blank-str(type-val)))
+
   cond {
     is-empty(keys(body)) => {
       err("merkle-science: resolve-alerts needs id, identifier + blockchain, or customer_id + type; an empty body would resolve every alert")
@@ -107,7 +134,36 @@ fn (params: Map): Map {
     not(is-empty(unknown)) => {
       err("merkle-science: resolve-alerts accepts only id, identifier, blockchain, customer_id and type")
     }
-    => { {method: "POST", path: "/addresses/alerts/resolve/", query: {}, body: body} }
+
+    and(has-id, is-null(id-val)) => {
+      err("merkle-science: resolve-alerts id must be a non-blank string")
+    }
+
+    not(eq(has-ident, has-chain)) => {
+      err("merkle-science: resolve-alerts requires identifier and blockchain together")
+    }
+
+    and(has-ident, is-err(ident-val)) => { ident-val }
+    and(has-chain, is-err(chain-val)) => { chain-val }
+
+    not(eq(has-cust, has-type)) => {
+      err("merkle-science: resolve-alerts requires customer_id and type together")
+    }
+
+    and(has-cust, is-null(cust-val)) => {
+      err("merkle-science: resolve-alerts customer_id must be a non-blank string")
+    }
+
+    and(has-type, not(type-ok)) => {
+      err("merkle-science: resolve-alerts type must be an integer or non-blank string")
+    }
+    => {
+      b1 if(has-id, assoc(body, "id", id-val), body)
+      b2 if(has-ident, assoc(b1, "identifier", ident-val), b1)
+      b3 if(has-chain, assoc(b2, "blockchain", chain-val), b2)
+      normalized if(has-cust, assoc(b3, "customer_id", cust-val), b3)
+      {method: "POST", path: "/addresses/alerts/resolve/", query: {}, body: normalized}
+    }
   }
 }
 

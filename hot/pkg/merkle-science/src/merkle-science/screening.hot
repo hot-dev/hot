@@ -113,19 +113,19 @@ validate-blockchain
 meta {
     doc: """
     Validate a Merkle Science blockchain code: accepts a non-negative `Int`
-    (e.g. `0` for Bitcoin, `1` for Ethereum) or a `Str` of digits. Returns the
-    normalized value (strings are trimmed) or an `Err`. Exposed for testing.
+    (e.g. `0` for Bitcoin, `1` for Ethereum) or a `Str` of digits, returning
+    the `Int` code or an `Err`. Exposed for testing.
 
     **Example**
 
     ```hot
     ::merkle-science::screening/validate-blockchain(1)       // 1
-    ::merkle-science::screening/validate-blockchain(" 10 ")  // "10"
+    ::merkle-science::screening/validate-blockchain(" 10 ")  // 10
     is-err(::merkle-science::screening/validate-blockchain("ETH"))  // true
     ```
     """
 }
-fn (blockchain: Any): Int | Str {
+fn (blockchain: Any): Int {
   cond {
     is-int(blockchain) => {
       if(gte(blockchain, 0), blockchain, err("merkle-science: blockchain must be a non-negative integer code"))
@@ -133,7 +133,10 @@ fn (blockchain: Any): Int | Str {
 
     is-str(blockchain) => {
       trimmed trim(blockchain)
-      if(::re/is-match(trimmed, "^[0-9]+$"), trimmed, err("merkle-science: blockchain must be a non-negative integer code"))
+      cond {
+        ::re/is-match(trimmed, "^[0-9]{1,15}$") => { Int(trimmed) }
+        => { err("merkle-science: blockchain must be a non-negative integer code") }
+      }
     }
     => { err("merkle-science: blockchain must be a non-negative integer code") }
   }
