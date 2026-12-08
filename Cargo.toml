@@ -72,7 +72,7 @@ hot_task_worker = { path = "crates/hot_task_worker" }
 hot_scheduler = { path = "crates/hot_scheduler" }
 hot_api = { path = "crates/hot_api" }
 rustyline = "19.0"
-serde_json = "1.0.154"
+serde_json = "1.0.157"
 serde = { version = "1.0", features = ["derive", "rc"] }
 postcard = { version = "1.2", default-features = false, features = ["alloc", "use-std"] }
 uuid = "1.29.3"
