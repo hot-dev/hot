@@ -118,7 +118,12 @@ assets ::tickets/list-assets({include: "type_fields", per_page: 50})
 List endpoints (`list-changes`, `list-approvals`, `list-tasks`, `list-notes`, `list-tickets`, `list-conversations`, `list-ticket-approvals`, `list-assets`, `list-problems`, `list-releases`, `list-agents`, `list-requesters`) accept `page` and `per_page` (default `30`, max `100`), unwrap Freshservice's plural JSON envelope (`{"changes": [...]}`, `{"tickets": [...]}`, ...), and return a `Page`:
 
 ```hot
-{items: [...], next-link: "https://acme.freshservice.com/api/v2/changes?page=2&per_page=100", next-page: 2, rate-limit: {total: 400, remaining: 399, used: 1, retry-after: null}}
+page {
+  items: [{id: 101, subject: "Rotate DB cert"}],
+  next-link: "https://acme.freshservice.com/api/v2/changes?page=2&per_page=100",
+  next-page: 2,
+  rate-limit: {total: 400, remaining: 399, used: 1, retry-after: null}
+}
 ```
 
 `list-all-*` helpers follow Freshservice's RFC 5988 `Link: <...>; rel="next"` header via `collect-links`, verifying every pagination link stays on your configured Freshservice origin.

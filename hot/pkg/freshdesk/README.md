@@ -105,7 +105,12 @@ urgent ::tickets/search-tickets("status:2 AND priority:4")
 List endpoints (`list-tickets`, `list-conversations`, `list-contacts`, `list-companies`, `list-agents`) accept `page` and `per_page` (default `30`, max `100`) and return a `Page`:
 
 ```hot
-{items: [...], next-link: "https://acme.freshdesk.com/api/v2/tickets?page=2&per_page=100", next-page: 2, rate-limit: {total: 400, remaining: 399, used: 1, retry-after: null}}
+page {
+  items: [{id: 42, subject: "Billing question"}],
+  next-link: "https://acme.freshdesk.com/api/v2/tickets?page=2&per_page=100",
+  next-page: 2,
+  rate-limit: {total: 400, remaining: 399, used: 1, retry-after: null}
+}
 ```
 
 `list-all-*` helpers follow Freshdesk's RFC 5988 `Link: <...>; rel="next"` header via `collect-links`, verifying every pagination link stays on your configured Freshdesk origin.

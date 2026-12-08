@@ -185,8 +185,19 @@ meta {
 // Top-level re-exports
 // ---------------------------------------------------------------------------
 
-HttpError ::api/HttpError
-RequestOptions ::api/RequestOptions
+HttpError
+meta {
+    doc: """Typed HTTP error returned on non-2xx TalentLMS responses (alias of `::talentlms::api/HttpError`)."""
+}
+
+::api/HttpError
+
+RequestOptions
+meta {
+    doc: """Per-call credential and portal override options (alias of `::talentlms::api/RequestOptions`)."""
+}
+
+::api/RequestOptions
 
 call
 meta {

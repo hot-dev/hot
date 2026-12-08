@@ -53,19 +53,89 @@ meta {
 // Completion & role constants
 // ---------------------------------------------------------------------------
 
-COMPLETION_INCOMPLETE ::moodle::courses/COMPLETION_INCOMPLETE
-COMPLETION_COMPLETE ::moodle::courses/COMPLETION_COMPLETE
-COMPLETION_COMPLETE_PASS ::moodle::courses/COMPLETION_COMPLETE_PASS
-COMPLETION_COMPLETE_FAIL ::moodle::courses/COMPLETION_COMPLETE_FAIL
-COMPLETION_AGGREGATION_ALL ::moodle::courses/COMPLETION_AGGREGATION_ALL
-COMPLETION_AGGREGATION_ANY ::moodle::courses/COMPLETION_AGGREGATION_ANY
+COMPLETION_INCOMPLETE
+meta {
+    doc: """Moodle activity completion state `0` (incomplete; alias of `::moodle::courses/COMPLETION_INCOMPLETE`)."""
+}
 
-ROLE_MANAGER ::moodle::courses/ROLE_MANAGER
-ROLE_COURSE_CREATOR ::moodle::courses/ROLE_COURSE_CREATOR
-ROLE_EDITING_TEACHER ::moodle::courses/ROLE_EDITING_TEACHER
-ROLE_TEACHER ::moodle::courses/ROLE_TEACHER
-ROLE_STUDENT ::moodle::courses/ROLE_STUDENT
-ROLE_GUEST ::moodle::courses/ROLE_GUEST
+::moodle::courses/COMPLETION_INCOMPLETE
+
+COMPLETION_COMPLETE
+meta {
+    doc: """Moodle activity completion state `1` (complete; alias of `::moodle::courses/COMPLETION_COMPLETE`)."""
+}
+
+::moodle::courses/COMPLETION_COMPLETE
+
+COMPLETION_COMPLETE_PASS
+meta {
+    doc: """Moodle activity completion state `2` (complete with passing grade; alias of `::moodle::courses/COMPLETION_COMPLETE_PASS`)."""
+}
+
+::moodle::courses/COMPLETION_COMPLETE_PASS
+
+COMPLETION_COMPLETE_FAIL
+meta {
+    doc: """Moodle activity completion state `3` (complete with failing grade; alias of `::moodle::courses/COMPLETION_COMPLETE_FAIL`)."""
+}
+
+::moodle::courses/COMPLETION_COMPLETE_FAIL
+
+COMPLETION_AGGREGATION_ALL
+meta {
+    doc: """Moodle completion aggregation mode `1` (all criteria required; alias of `::moodle::courses/COMPLETION_AGGREGATION_ALL`)."""
+}
+
+::moodle::courses/COMPLETION_AGGREGATION_ALL
+
+COMPLETION_AGGREGATION_ANY
+meta {
+    doc: """Moodle completion aggregation mode `2` (any criterion satisfies; alias of `::moodle::courses/COMPLETION_AGGREGATION_ANY`)."""
+}
+
+::moodle::courses/COMPLETION_AGGREGATION_ANY
+
+ROLE_MANAGER
+meta {
+    doc: """Default Moodle manager role ID (`1`; alias of `::moodle::courses/ROLE_MANAGER`)."""
+}
+
+::moodle::courses/ROLE_MANAGER
+
+ROLE_COURSE_CREATOR
+meta {
+    doc: """Default Moodle course creator role ID (`2`; alias of `::moodle::courses/ROLE_COURSE_CREATOR`)."""
+}
+
+::moodle::courses/ROLE_COURSE_CREATOR
+
+ROLE_EDITING_TEACHER
+meta {
+    doc: """Default Moodle editing teacher role ID (`3`; alias of `::moodle::courses/ROLE_EDITING_TEACHER`)."""
+}
+
+::moodle::courses/ROLE_EDITING_TEACHER
+
+ROLE_TEACHER
+meta {
+    doc: """Default Moodle non-editing teacher role ID (`4`; alias of `::moodle::courses/ROLE_TEACHER`)."""
+}
+
+::moodle::courses/ROLE_TEACHER
+
+ROLE_STUDENT
+meta {
+    doc: """Default Moodle student role ID (`5`; alias of `::moodle::courses/ROLE_STUDENT`)."""
+}
+
+::moodle::courses/ROLE_STUDENT
+
+ROLE_GUEST
+meta {
+    doc: """Default Moodle guest role ID (`6`; alias of `::moodle::courses/ROLE_GUEST`)."""
+}
+
+::moodle::courses/ROLE_GUEST
 
 // ---------------------------------------------------------------------------
 // Top-level re-exports
