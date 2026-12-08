@@ -1,0 +1,25 @@
+::drata::integration::ctx ns
+
+::env ::hot::env
+
+// Credentials for the drata integration suite. Unset environment variables
+// are omitted so absent credentials behave exactly as if never configured.
+::hot::ctx/set(filter-vals({
+  "drata.api.key": ::env/get("DRATA_API_KEY", ""),
+  "drata.region": ::env/get("DRATA_REGION", ""),
+  "drata.base.url": ::env/get("DRATA_BASE_URL", ""),
+  "drata.workspace.id": ::env/get("DRATA_WORKSPACE_ID", "")
+}, (v) { not(is-empty(v)) }))
+
+configured
+meta {doc: """True when DRATA_API_KEY is set."""}
+fn (): Bool {
+  is-some(::hot::ctx/get("drata.api.key"))
+}
+
+skip
+meta {doc: """Record a skip and pass."""}
+fn (why: Str): Bool {
+  println(`drata integration: ${why} - skipping`)
+  assert(true, `skipped: ${why}`)
+}

@@ -1,0 +1,404 @@
+::jira::webhooks ns
+meta {
+    ctx: {"jira.webhook.secret": {required: false}},
+    doc: """
+    Jira Cloud webhook signature verification (`X-Hub-Signature: sha256=<hex>`),
+    event normalization (`parse-event`), and PII-free deterministic
+    deduplication keys (`dedupe-key`).
+
+    **Signature format.** Jira Cloud signs the raw HTTP request body with
+    HMAC-SHA256 using your webhook secret and sends `X-Hub-Signature:
+    sha256=<hex>`. `verify-request` verifies against
+    `::hot::http/raw-body(request)` in constant time using `::hot::hmac`,
+    masks the secret with `::hot::ctx/mark-secret`, and fails closed on an
+    empty/blank secret or non-`sha256=` prefix.
+
+    **Replay protection.** Jira Cloud does not send a separate timestamp
+    header, but the signed JSON body includes `timestamp` (epoch ms). Pass a
+    positive `tolerance-seconds` to `construct-event` (default `300` when
+    using the 3- or 4-arity overload) or call `is-within-window` to reject
+    replayed deliveries, and deduplicate on `dedupe-key(event)`.
+    """
+}
+
+::api ::atlassian::api
+::auth ::atlassian::auth
+::adf ::atlassian::adf
+::ctx ::hot::ctx
+::hmac ::hot::hmac
+::hash ::hot::hash
+::time ::hot::time
+
+SIGNATURE_HEADER
+meta {
+    doc: """
+    HTTP header carrying Jira Cloud's HMAC-SHA256 webhook signature
+    (`sha256=<hex>`).
+
+    **Example**
+
+    ```hot
+    ::jira::webhooks/SIGNATURE_HEADER  // "x-hub-signature"
+    ```
+    """
+}
+"x-hub-signature"
+
+DEFAULT_TOLERANCE_SECONDS
+meta {
+    doc: """
+    Default replay tolerance window (300 seconds / 5 minutes) when checking
+    the signed payload's `timestamp` with `is-within-window` or
+    `construct-event`.
+
+    **Example**
+
+    ```hot
+    ::jira::webhooks/DEFAULT_TOLERANCE_SECONDS  // 300
+    ```
+    """
+}
+300
+
+// ---------------------------------------------------------------------------
+// Internal helpers
+// ---------------------------------------------------------------------------
+
+non-blank
+meta {no-doc: true}
+fn (value: Any): Str? {
+  if(::auth/is-blank-value(value), null, trim(Str(value)))
+}
+
+extract-sha256-hex
+meta {no-doc: true}
+fn (header: Str): Str? {
+  trimmed trim(header)
+  cond {
+    starts-with(lowercase(trimmed), "sha256=") => {
+      hex lowercase(trim(slice(trimmed, 7, length(trimmed))))
+      if(is-empty(hex), null, hex)
+    }
+    => { null }
+  }
+}
+
+now-ms
+meta {no-doc: true}
+fn (): Int {
+  ::time/epoch-millis(::time/now())
+}
+
+// ---------------------------------------------------------------------------
+// Signature verification & replay window
+// ---------------------------------------------------------------------------
+
+verify-signature
+meta {
+    doc: """
+    Verify a Jira Cloud `X-Hub-Signature` header (`"sha256=<hex>"`) against
+    `raw-body` using constant-time HMAC-SHA256 verification. Fails closed on
+    an empty/blank `secret`, wrong scheme prefix, or empty digest. Marks
+    `secret` with `::hot::ctx/mark-secret`.
+
+    **Example**
+
+    ```hot
+    ::jira::webhooks/verify-signature(
+      "sha256=a4771c39fbe90f317c7824e83ddef3caae9cb3d976c214ace1f2937e133263c9",
+      "Hello World!",
+      "It's a Secret to Everybody"
+    )  // true
+    ```
+    """
+}
+fn (header-value: Str, raw-body: Str | Bytes, secret: Str): Bool {
+  hex extract-sha256-hex(header-value)
+  cond {
+    ::auth/is-blank-value(secret) => { false }
+    is-null(hex) => { false }
+    => {
+      key ::ctx/mark-secret(secret)
+      ::hmac/hmac-verify-hex(key, raw-body, hex, "sha256")
+    }
+  }
+}
+
+verification-failure
+meta {
+    doc: """
+    Return the reason a Jira Cloud webhook request failed signature
+    verification, or `null` when valid. Possible reasons: `"no-secret"`,
+    `"missing-signature"`, `"invalid-signature-format"`, `"bad-signature"`.
+
+    **Example**
+
+    ```hot
+    ::jira::webhooks/verification-failure({headers: {}, body-raw: "{}"}, "")  // "no-secret"
+    ```
+    """
+}
+fn (request: Map, secret: Str?): Str? {
+  headers or(get(request, "headers"), {})
+  sig-header ::api/header-value(headers, SIGNATURE_HEADER)
+  cond {
+    ::auth/is-blank-value(secret) => { "no-secret" }
+    is-null(sig-header) => { "missing-signature" }
+    is-null(extract-sha256-hex(sig-header)) => { "invalid-signature-format" }
+    => {
+      raw ::hot::http/raw-body(request)
+      if(verify-signature(sig-header, raw, Str(secret)), null, "bad-signature")
+    }
+  }
+}
+
+verify-request
+meta {
+    ctx: {"jira.webhook.secret": {required: false}},
+    doc: """
+    Verify an inbound Jira Cloud webhook request by checking
+    `X-Hub-Signature` (`sha256=<hex>`) over `::hot::http/raw-body(request)`
+    in constant time.
+
+    The 1-arity form reads `jira.webhook.secret` from context and fails the
+    run if unset; the 2-arity form takes an explicit `secret` and fails
+    closed (`false`) when `secret` is blank or `null`.
+
+    **Example**
+
+    ```hot
+    jira-webhook
+    meta {webhook: {service: "jira", path: "/jira/webhook"}, secret-headers: ["x-hub-signature"]}
+    fn (request) {
+      if(not(::jira::webhooks/verify-request(request)),
+        ::hot::http/HttpResponse({status: 401, body: "invalid signature"}),
+        ::hot::http/HttpResponse({status: 200, body: {received: true}}))
+    }
+    ```
+    """
+}
+fn
+(request: Map): Bool {
+  secret or(::ctx/get("jira.webhook.secret"), "")
+  if(::auth/is-blank-value(secret),
+    fail("jira.webhook.secret is not set. Add your Jira webhook secret in Context Variables to verify webhook requests.")
+  )
+  verify-request(request, secret)
+},
+(request: Map, secret: Str?): Bool {
+  is-null(verification-failure(request, secret))
+}
+
+is-within-window
+meta {
+    doc: """
+    True when a Jira webhook `timestamp` (epoch milliseconds from the signed
+    body) is within `tolerance-seconds` of `now-ms`. Returns `true` when
+    `tolerance-seconds <= 0` (replay check disabled) and `false` when
+    `timestamp-ms` is missing or stale.
+
+    **Example**
+
+    ```hot
+    ::jira::webhooks/is-within-window(1700000000000, 300, 1700000100000)  // true
+    ::jira::webhooks/is-within-window(1700000000000, 300, 1700000500000)  // false
+    ```
+    """
+}
+fn
+(timestamp-ms: Int?, tolerance-seconds: Int): Bool {
+  is-within-window(timestamp-ms, tolerance-seconds, now-ms())
+},
+(timestamp-ms: Int?, tolerance-seconds: Int, current-ms: Int): Bool {
+  cond {
+    lte(tolerance-seconds, 0) => { true }
+    is-null(timestamp-ms) => { false }
+    => { lte(abs(sub(current-ms, timestamp-ms)), mul(tolerance-seconds, 1000)) }
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Event normalization & deduplication
+// ---------------------------------------------------------------------------
+
+extract-changed-fields
+meta {no-doc: true}
+fn (changelog: Any): Vec {
+  items if(and(is-map(changelog), is-vec(get(changelog, "items"))), get(changelog, "items"), [])
+  names filter(map(filter(items, is-map), (item) {
+    or(non-blank(get(item, "fieldId")), non-blank(get(item, "field")))
+  }), is-some)
+  sort(distinct(names))
+}
+
+parse-event
+meta {
+    doc: """
+    Normalize a decoded Jira Cloud webhook JSON payload into a consistent
+    Map: `{event, issue-event-type, timestamp, issue-id, issue-key,
+    project-key, summary, status, actor-id, actor-name, comment-id,
+    comment-text, changelog-id, changed-fields, issue, comment, changelog,
+    raw}`. Extracts plain text from ADF or string `comment.body` via
+    `::atlassian::adf/to-text`. Pure and safe on partial inputs.
+
+    **Example**
+
+    ```hot
+    ev ::jira::webhooks/parse-event({
+      timestamp: 1697123456789,
+      webhookEvent: "jira:issue_updated",
+      issue_event_type_name: "issue_generic",
+      issue: {id: "10000", key: "ENG-42", fields: {summary: "Ship it", status: {name: "Done"}, project: {key: "ENG"}}},
+      changelog: {id: "10100", items: [{fieldId: "status", field: "status"}]}
+    })
+    ev.issue-key  // "ENG-42"
+    ev.changed-fields  // ["status"]
+    ```
+    """
+}
+fn (body: Any): Map {
+  b if(is-map(body), body, {})
+  issue if(is-map(get(b, "issue")), get(b, "issue"), null)
+  fields if(and(is-map(issue), is-map(get(issue, "fields"))), get(issue, "fields"), {})
+  issue-project if(is-map(get(fields, "project")), get(fields, "project"), null)
+  top-project if(is-map(get(b, "project")), get(b, "project"), null)
+  status-obj if(is-map(get(fields, "status")), get(fields, "status"), null)
+  comment if(is-map(get(b, "comment")), get(b, "comment"), null)
+  comment-author if(and(is-map(comment), is-map(get(comment, "author"))), get(comment, "author"), null)
+  user if(is-map(get(b, "user")), get(b, "user"), comment-author)
+  changelog if(is-map(get(b, "changelog")), get(b, "changelog"), null)
+  {
+    event: non-blank(get(b, "webhookEvent")),
+    issue-event-type: non-blank(get(b, "issue_event_type_name")),
+    timestamp: ::auth/parse-int(get(b, "timestamp")),
+    issue-id: if(is-map(issue), non-blank(get(issue, "id")), null),
+    issue-key: if(is-map(issue), non-blank(get(issue, "key")), null),
+    project-key: or(
+      if(is-map(issue-project), non-blank(get(issue-project, "key")), null),
+      if(is-map(top-project), non-blank(get(top-project, "key")), null)
+    ),
+    summary: non-blank(get(fields, "summary")),
+    status: if(is-map(status-obj), non-blank(get(status-obj, "name")), null),
+    actor-id: if(is-map(user), or(non-blank(get(user, "accountId")), non-blank(get(user, "key"))), null),
+    actor-name: if(is-map(user), non-blank(get(user, "displayName")), null),
+    comment-id: if(is-map(comment), non-blank(get(comment, "id")), null),
+    comment-text: if(is-map(comment), ::adf/to-text(get(comment, "body")), null),
+    changelog-id: if(is-map(changelog), non-blank(get(changelog, "id")), null),
+    changed-fields: extract-changed-fields(changelog),
+    issue: issue,
+    comment: comment,
+    changelog: changelog,
+    raw: b
+  }
+}
+
+dedupe-key
+meta {
+    doc: """
+    Compute a deterministic, PII-free deduplication key (`"jira:<sha256>"`)
+    for a normalized Jira webhook event (from `parse-event`) or a raw Jira
+    webhook payload. Order-independent across `changed-fields` and stable
+    across Jira webhook retries.
+
+    **Example**
+
+    ```hot
+    ev ::jira::webhooks/parse-event({
+      timestamp: 1697123456789,
+      webhookEvent: "jira:issue_updated",
+      issue: {id: "10000", key: "ENG-42"},
+      changelog: {id: "10100", items: [{fieldId: "status"}]}
+    })
+    starts-with(::jira::webhooks/dedupe-key(ev), "jira:")  // true
+    ```
+    """
+}
+fn (event: Map): Str {
+  normalized cond {
+    not(is-map(event)) => { parse-event({}) }
+    and(in("webhookEvent", keys(event)), not(in("event", keys(event)))) => { parse-event(event) }
+    => { event }
+  }
+
+  raw-changed get(normalized, "changed-fields")
+  changed if(is-vec(raw-changed), sort(distinct(map(filter(raw-changed, is-some), (f) { trim(Str(f)) }))), [])
+  canonical join([
+    Str(or(get(normalized, "event"), "")),
+    Str(or(get(normalized, "issue-event-type"), "")),
+    Str(or(get(normalized, "timestamp"), "")),
+    Str(or(get(normalized, "issue-id"), "")),
+    Str(or(get(normalized, "issue-key"), "")),
+    Str(or(get(normalized, "comment-id"), "")),
+    Str(or(get(normalized, "changelog-id"), "")),
+    join(changed, ",")
+  ], "|")
+  `jira:${::hash/sha256(canonical)}`
+}
+
+construct-event
+meta {
+    ctx: {"jira.webhook.secret": {required: false}},
+    doc: """
+    Verify a Jira Cloud webhook request (`X-Hub-Signature` over
+    `::hot::http/raw-body(request)`) and return the normalized event from
+    `parse-event`, or `Err` on signature failure, invalid JSON, or (when
+    `tolerance-seconds > 0`) a stale signed payload `timestamp`.
+
+    **Example**
+
+    ```hot
+    jira-webhook
+    meta {webhook: {service: "jira", path: "/jira/webhook"}, secret-headers: ["x-hub-signature"]}
+    fn (request) {
+      event ::jira::webhooks/construct-event(request)
+      cond {
+        is-err(event) => { ::hot::http/HttpResponse({status: 401, body: "invalid webhook"}) }
+        => { ::hot::http/HttpResponse({status: 200, body: {key: ::jira::webhooks/dedupe-key(event)}}) }
+      }
+    }
+    ```
+    """
+}
+fn
+(request: Map): Map {
+  secret or(::ctx/get("jira.webhook.secret"), "")
+  if(::auth/is-blank-value(secret),
+    fail("jira.webhook.secret is not set. Add your Jira webhook secret in Context Variables to verify webhook requests.")
+  )
+  construct-event(request, secret, 0, now-ms())
+},
+(request: Map, secret: Str?): Map {
+  construct-event(request, secret, 0, now-ms())
+},
+(request: Map, secret: Str?, tolerance-seconds: Int): Map {
+  construct-event(request, secret, tolerance-seconds, now-ms())
+},
+(request: Map, secret: Str?, tolerance-seconds: Int, current-ms: Int): Map {
+  reason verification-failure(request, secret)
+  cond {
+    is-some(reason) => { err(`jira: webhook verification failed (${reason})`) }
+    => {
+      decoded cond {
+        is-map(get(request, "body")) => { get(request, "body") }
+        => {
+          raw ::hot::http/raw-body(request)
+          from-json(if(is-bytes(raw), Str(raw), Str(raw)))
+        }
+      }
+
+      cond {
+        is-err(decoded) => { err("jira: webhook body is not valid JSON") }
+        not(is-map(decoded)) => { err("jira: webhook body must decode to a JSON object") }
+        => {
+          event parse-event(decoded)
+          cond {
+            not(is-within-window(event.timestamp, tolerance-seconds, current-ms)) => {
+              err("jira: webhook timestamp is missing or outside replay window")
+            }
+            => { event }
+          }
+        }
+      }
+    }
+  }
+}

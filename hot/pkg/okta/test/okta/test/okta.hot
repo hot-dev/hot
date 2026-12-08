@@ -1,0 +1,669 @@
+::okta::test ns
+meta ["test"]
+
+::api ::okta::api
+::ctx ::hot::ctx
+::groups ::okta::groups
+::hex ::hot::hex
+::jwt ::jwt
+::logs ::okta::logs
+::okta ::okta
+::users ::okta::users
+
+HttpError ::okta::api/HttpError
+HttpResponse ::hot::http/HttpResponse
+Page ::okta::api/Page
+RequestOptions ::okta::api/RequestOptions
+
+// Throwaway RSA test key (same fixture used by hot.dev/jwt tests; never used anywhere real)
+TEST_RSA_PEM """-----BEGIN PRIVATE KEY-----
+MIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcwggSjAgEAAoIBAQCrYPuXclov+8mi
+QdHLEqzPRBYk680SEdPgKvJYB3ennG7GuR1KXk3i9pvVHqtN+g2sfvSYxd2IZubt
+Z0cfBDG6a8idkH9tZDqfOB48BABntG3Kxkjjm5OUXcLu48VN+TLpl0j1jVr9jy/a
+Zhci+YJNOox+GqZJ7YiDJKXgMrRGMwChPuK0A++p1DJteS2Kv9lGZdYcH6I4CHLR
+xOXuyFYL/3KWWxCWf3xORTXgHCLcTT+gdKm1rnkUAkVE5J7fgWBcT8tvwJ44lZ/U
+mzhbId2El1TmTkjfil+813QxZRJbkPDrDQWJT/9Zh389hcP5jffaLI6fzjXMX27/
+e1yKC/dfAgMBAAECggEADywl/TzEZRTtDBgfEaDEu0RwLQxrp0rI9iktmgNU1OCu
+fAB3UK/nRFpustNx+Uegi0hIF/hrvWY8a2f/1DkKVmwX1djgamTIiqasvCwWHxhK
+huLyhz556W8HN+zi+TbAcUBecLYQu3vZ3p0em9v47PGe7sRZB+WA9vjsVVxLBbkP
+O76TRYU+kQU6gxOCS7bZ2TbIxvCTFzzi4AObeDy493jQe49HJJF31BWfWQnd61aC
+Fe5ipcmfEVuuzqWpNIYfq8f/O/+4EKRrxPNAkF9cWDMLUiUFr6uRrIDHqwjfPtb5
+jVuyfaJpgCrshVIc5KSd38GERzQfGoQMpzgtBNaP9QKBgQDhS/Orc+2wMt9Knx1J
+tee9+GcqT88p3prgI2abKI3bMTegnrkbJUfxjmh6p94JqvFHUQ97nM4qucvaOXXD
+MX8Yf/HvKc4NiNnJRzGvi41I+J5ewK1xKfEJhuCT+iZulTPpTZpZXTs1Wz0WVQa+
+xGmY/RL405kpR57t8aYEF+dHdQKBgQDCu/g545bEVKbtZWjXS5wNzOxkSeD0dr5g
+mkoJUmU5ntv+p7mhTLXAxAHoNUpIR5CLbbwZ6+CpN9JZ4B/UOChrgbgwzWCkaSKD
+h4VhEJEIN/k/VkQ1C5g6NBLVMYiVqOOX3syYaJgm25HsVRDKM2l8oktrXV0zFpzG
+iMTkBmp9AwKBgAJoCUY/ir5jDLeDU5DB/KOuz4tIJvJPil/ygNoPaNR6hhmVGG0N
+zOLrnnoQ6PI5fTJBz2SGnD0glujRzEw1byIX28GuNKE4YPshY4p4dx3cafShIjkf
+NY/gfO2Xsmlj9pX7WjayJDvBqblfVx8agfY8XcOCnxQty6jG9/r7NmExAoGBAKUG
+zNaqI5OgNZKLVSzW+5nKZy6aWVRy6OVO+50owXXyRXdqxmqGaqTAtukFeD0GwN0Y
+EsdY2RwunUnjILYlHUP2O5TIB7VtD32ttH/MnUv8u3JMdiMJ/2ibxrX7c0d5R97l
+RjeGtCKCAwjoEgF5TlT76LRE+/2WlSe+sjSXp1jnAoGAYC+BiprgvwdVfGuWzvcf
+KU1nCqCFUaY4zu6FYeHCss2skbLb2fJf5XcNRc6KxdTwc0iVyxVTtth6YqraCPyG
+vpgguFcjN8C7xIYtsVn/Vl0ehcacqupv7NdBeFbLXR3dalZHhnQyOInT8+b6BGLO
+iv1mq913odV3grjJZoH4zkk=
+-----END PRIVATE KEY-----"""
+
+TEST_RSA_MODULUS_HEX "ab60fb97725a2ffbc9a241d1cb12accf441624ebcd1211d3e02af2580777a79c6ec6b91d4a5e4de2f69bd51eab4dfa0dac7ef498c5dd8866e6ed67471f0431ba6bc89d907f6d643a9f381e3c040067b46dcac648e39b93945dc2eee3c54df932e99748f58d5afd8f2fda661722f9824d3a8c7e1aa649ed888324a5e032b4463300a13ee2b403efa9d4326d792d8abfd94665d61c1fa2380872d1c4e5eec8560bff72965b10967f7c4e4535e01c22dc4d3fa074a9b5ae7914024544e49edf81605c4fcb6fc09e38959fd49b385b21dd849754e64e48df8a5fbcd7743165125b90f0eb0d05894fff59877f3d85c3f98df7da2c8e9fce35cc5f6eff7b5c8a0bf75f"
+
+CTX_SSWS {"okta.domain": "ctx.okta.com", "okta.api.token": "00ctx_ssws_token"}
+CTX_OAUTH {
+  "okta.domain": "ctx.okta.com",
+  "okta.client.id": "0oactx123",
+  "okta.private.key": TEST_RSA_PEM,
+  "okta.key.id": "kid-ctx",
+  "okta.scopes": "okta.users.read okta.logs.read"
+}
+
+BLANK_OPT {api-token: ""}
+
+refused fn (result: Result, key: Str): Bool {
+  and(is-err(result), contains(Str(err-value(result)), key), contains(Str(err-value(result)), "blank or null"))
+}
+
+// ============================================================================
+// Domain, scopes, and credential resolution
+// ============================================================================
+
+test-normalize-domain-and-base-url
+meta ["test"] fn () {
+  assert-eq("https://acme.okta.com", ::api/normalize-domain("acme.okta.com"))
+  assert-eq("https://acme.okta.com", ::api/normalize-domain("acme.okta.com///"))
+  assert-eq("https://acme.okta.com", ::api/normalize-domain("https://acme.okta.com/api/v1/"))
+  assert-eq("http://localhost:8080", ::api/normalize-domain("http://localhost:8080/"))
+  assert-eq("https://proxy.internal/okta", ::api/normalize-base-url("https://proxy.internal/okta/"))
+  assert-eq("https://acme.okta.com", ::api/normalize-base-url("acme.okta.com"))
+}
+
+test-normalize-scopes
+meta ["test"] fn () {
+  assert-eq("okta.users.read okta.logs.read", ::api/normalize-scopes("  okta.users.read   okta.logs.read "))
+  assert-eq("okta.users.read okta.groups.manage", ::api/normalize-scopes(["okta.users.read", " ", "okta.groups.manage"]))
+  assert(is-null(::api/normalize-scopes("")), "blank string yields null")
+  assert(is-null(::api/normalize-scopes([])), "empty vec yields null")
+  assert(is-null(::api/normalize-scopes(null)), "null yields null")
+}
+
+test-resolve-from-ssws-ctx-and-opts
+meta ["test"] fn () {
+  from-ctx ::api/resolve-from({}, CTX_SSWS)
+  assert-eq("ssws", from-ctx.flow)
+  assert-eq("https://ctx.okta.com", from-ctx.base-url)
+  assert-eq("00ctx_ssws_token", from-ctx.api-token)
+  assert-eq("SSWS 00ctx_ssws_token", ::api/auth-header-value(from-ctx))
+
+  from-opts ::api/resolve-from({domain: "tenant-b.okta.com", api-token: "00tenant_b"}, CTX_SSWS)
+  assert-eq("ssws", from-opts.flow)
+  assert-eq("https://tenant-b.okta.com", from-opts.base-url)
+  assert-eq("00tenant_b", from-opts.api-token)
+
+  // Override token only against configured org domain
+  same-org ::api/resolve-from({access-token: "eyJ_per_call"}, CTX_SSWS)
+  assert-eq("access-token", same-org.flow)
+  assert-eq("https://ctx.okta.com", same-org.base-url)
+  assert-eq("eyJ_per_call", same-org.access-token)
+  assert(is-null(same-org.api-token), "context api-token is not mixed into per-call identity")
+  assert-eq("Bearer eyJ_per_call", ::api/auth-header-value(same-org))
+}
+
+test-resolve-from-oauth2-service-app
+meta ["test"] fn () {
+  from-ctx ::api/resolve-from({}, CTX_OAUTH)
+  assert-eq("oauth2", from-ctx.flow)
+  assert-eq("https://ctx.okta.com", from-ctx.base-url)
+  assert-eq("0oactx123", from-ctx.client-id)
+  assert-eq("kid-ctx", from-ctx.key-id)
+  assert-eq("okta.users.read okta.logs.read", from-ctx.scopes)
+
+  from-opts ::api/resolve-from({
+    domain: "corp.okta.com",
+    client-id: "0oacorp",
+    private-key: TEST_RSA_PEM,
+    scopes: ["okta.users.read", "okta.groups.read"]
+  }, CTX_SSWS)
+  assert-eq("oauth2", from-opts.flow)
+  assert-eq("https://corp.okta.com", from-opts.base-url)
+  assert-eq("0oacorp", from-opts.client-id)
+  assert-eq("okta.users.read okta.groups.read", from-opts.scopes)
+  assert(is-null(from-opts.api-token), "context SSWS token is never mixed in")
+}
+
+test-resolve-from-explicit-blank-or-null-never-falls-back
+meta ["test"] fn () {
+  assert(refused(::api/resolve-from({api-token: ""}, CTX_SSWS), "api-token"))
+  assert(refused(::api/resolve-from({api-token: "   "}, CTX_SSWS), "api-token"))
+  assert(refused(::api/resolve-from({api-token: null}, CTX_SSWS), "api-token"))
+  assert(refused(::api/resolve-from({access-token: ""}, CTX_SSWS), "access-token"))
+  assert(refused(::api/resolve-from({client-id: ""}, CTX_OAUTH), "client-id"))
+  assert(refused(::api/resolve-from({private-key: null}, CTX_OAUTH), "private-key"))
+  assert(refused(::api/resolve-from({scopes: []}, CTX_OAUTH), "scopes"))
+  assert(refused(::api/resolve-from({domain: " ", api-token: "00x"}, CTX_SSWS), "domain"))
+  assert(refused(::api/resolve-from({base-url: "", api-token: "00x"}, CTX_SSWS), "base-url"))
+
+  // Unset optional fields on RequestOptions do not trigger blank-key rejection
+  assert-eq("00ctx_ssws_token", ::api/resolve-from(untype(RequestOptions({})), CTX_SSWS).api-token)
+}
+
+test-resolve-from-per-call-url-requires-per-call-credentials
+meta ["test"] fn () {
+  bad-base ::api/resolve-from({base-url: "https://evil.example.com"}, CTX_SSWS)
+  assert(is-err(bad-base), "per-call base-url without credentials errs")
+  assert(contains(Str(err-value(bad-base)), "without a credential"))
+
+  bad-domain ::api/resolve-from({domain: "other.okta.com"}, CTX_SSWS)
+  assert(is-err(bad-domain), "per-call domain without credentials errs")
+  assert(contains(Str(err-value(bad-domain)), "without a credential"))
+
+  ok-pair ::api/resolve-from({base-url: "https://proxy.example.com", api-token: "00p"}, CTX_SSWS)
+  assert-eq("https://proxy.example.com", ok-pair.base-url)
+  assert-eq("00p", ok-pair.api-token)
+}
+
+test-resolve-from-missing-fields-and-invalid-flow
+meta ["test"] fn () {
+  no-creds ::api/resolve-from({}, {"okta.domain": "ctx.okta.com"})
+  assert(is-err(no-creds), "missing credentials errs")
+
+  no-domain ::api/resolve-from({api-token: "00abc"}, {})
+  assert(is-err(no-domain), "missing domain errs")
+  assert(contains(Str(err-value(no-domain)), "okta.domain"))
+
+  missing-scopes ::api/resolve-from({domain: "acme.okta.com", client-id: "0oa1", private-key: TEST_RSA_PEM}, {})
+  assert(is-err(missing-scopes), "oauth2 without scopes errs")
+  assert(contains(Str(err-value(missing-scopes)), "scopes"))
+
+  missing-key ::api/resolve-from({domain: "acme.okta.com", client-id: "0oa1", scopes: "okta.users.read"}, CTX_OAUTH)
+  assert(is-err(missing-key), "per-call oauth2 never steals private-key from context")
+  assert(contains(Str(err-value(missing-key)), "private-key"))
+
+  bad-flow ::api/resolve-from({flow: "basic"}, CTX_SSWS)
+  assert(is-err(bad-flow), "unknown flow errs")
+
+  // Explicit flow override picks OAuth2 even when SSWS token is also in context
+  both-ctx {...CTX_SSWS, ...CTX_OAUTH}
+  assert-eq("ssws", ::api/resolve-from({}, both-ctx).flow, "SSWS wins by default")
+  forced-oauth ::api/resolve-from({flow: "oauth2"}, both-ctx)
+  assert-eq("oauth2", forced-oauth.flow, "explicit flow selects oauth2")
+  assert-eq("0oactx123", forced-oauth.client-id)
+}
+
+test-resolve-never-writes-ctx
+meta ["test"] fn () {
+  resolved ::api/resolve({domain: "tenant.okta.com", api-token: "00marked_tok"})
+  assert-eq("00marked_tok", resolved.api-token)
+  assert-eq("https://tenant.okta.com", resolved.base-url)
+  assert(ne("00marked_tok", ::ctx/get("okta.api.token")), "per-call token is never written to ctx")
+  assert(ne("tenant.okta.com", ::ctx/get("okta.domain")), "per-call domain is never written to ctx")
+}
+
+// ============================================================================
+// OAuth 2.0 private_key_jwt signing and token cache
+// ============================================================================
+
+test-oauth2-client-assertion-and-body
+meta ["test"] fn () {
+  url ::api/token-url("https://acme.okta.com/")
+  assert-eq("https://acme.okta.com/oauth2/v1/token", url)
+
+  claims ::api/build-client-assertion-claims("0oa123", url, 1700000000, "jti-abc")
+  assert-eq("0oa123", claims.iss)
+  assert-eq("0oa123", claims.sub)
+  assert-eq(url, claims.aud)
+  assert-eq(1700000000, claims.iat)
+  assert-eq(1700000300, claims.exp)
+  assert-eq("jti-abc", claims.jti)
+
+  n ::hex/decode(TEST_RSA_MODULUS_HEX)
+  e ::hex/decode("010001")
+
+  // Without kid (uses ::jwt/sign)
+  jwt-no-kid ::api/sign-client-assertion(claims, TEST_RSA_PEM)
+  decoded-no-kid ::jwt/decode(jwt-no-kid)
+  assert-eq("RS256", decoded-no-kid.header.alg)
+  assert(is-null(get(decoded-no-kid.header, "kid")))
+  verified-no-kid ::jwt/verify-rs256(jwt-no-kid, n, e, {now: 1700000010, issuer: "0oa123", audience: url})
+  assert-eq("0oa123", verified-no-kid.sub)
+
+  // With kid (includes kid in JWT header and still verifies via RS256)
+  jwt-with-kid ::api/sign-client-assertion(claims, TEST_RSA_PEM, "kid-prod-1")
+  decoded-with-kid ::jwt/decode(jwt-with-kid)
+  assert-eq("RS256", decoded-with-kid.header.alg)
+  assert-eq("kid-prod-1", decoded-with-kid.header.kid)
+  verified-with-kid ::jwt/verify-rs256(jwt-with-kid, n, e, {now: 1700000010, issuer: "0oa123", audience: url})
+  assert-eq("jti-abc", verified-with-kid.jti)
+
+  body ::api/build-token-request-body(jwt-with-kid, "okta.users.read okta.logs.read")
+  assert-eq("client_credentials", body.grant_type)
+  assert-eq("urn:ietf:params:oauth:client-assertion-type:jwt-bearer", body.client_assertion_type)
+  assert-eq("okta.users.read okta.logs.read", body.scope)
+  assert-eq(jwt-with-kid, body.client_assertion)
+}
+
+test-oauth-cache-and-invalidation
+meta ["test"] fn () {
+  creds-a ::api/resolve-from({domain: "a.okta.com", client-id: "0oaA", private-key: TEST_RSA_PEM, scopes: "okta.users.read"}, {})
+  creds-b ::api/resolve-from({domain: "b.okta.com", client-id: "0oaB", private-key: TEST_RSA_PEM, scopes: "okta.users.read"}, {})
+  fp-a ::api/oauth-fingerprint(creds-a)
+  fp-b ::api/oauth-fingerprint(creds-b)
+  assert-eq(64, length(fp-a))
+  assert(ne(fp-a, fp-b), "distinct orgs have distinct fingerprints")
+  assert(not(contains(fp-a, "BEGIN PRIVATE KEY")), "fingerprint never holds private key")
+
+  assert-eq(4540, ::api/token-expiry({expires_in: 3600}, 1000, 3600))
+  assert-eq(2740, ::api/token-expiry({}, 1000, 1800))
+
+  future add(::jwt/now-seconds(), 600)
+  ::ctx/set-secret(::api/oauth-cache-key(fp-a), {fingerprint: fp-a, expires-at: future, access-token: "tok-a"})
+  ::ctx/set-secret(::api/oauth-cache-key(fp-b), {fingerprint: fp-b, expires-at: future, access-token: "tok-b"})
+  assert-eq("Bearer tok-a", ::api/auth-header-value(creds-a), "reuses cached token without HTTP exchange")
+  assert-eq("Bearer tok-b", ::api/auth-header-value(creds-b), "tenants keep isolated cache slots")
+  assert(is-null(::api/cached-token({fingerprint: fp-a, expires-at: 100, access-token: "old"}, fp-a, 200)), "expired cache entry ignored")
+
+  ::api/invalidate-token({domain: "a.okta.com", client-id: "0oaA", private-key: TEST_RSA_PEM, scopes: "okta.users.read"})
+  assert(is-null(::ctx/get(::api/oauth-cache-key(fp-a))), "invalidated tenant a")
+  assert(is-some(::ctx/get(::api/oauth-cache-key(fp-b))), "tenant b remains cached")
+  ::api/invalidate-token({domain: "b.okta.com", client-id: "0oaB", private-key: TEST_RSA_PEM, scopes: "okta.users.read"})
+}
+
+// ============================================================================
+// Bodies, queries, paths, and request building
+// ============================================================================
+
+test-compact-query-string-and-seg
+meta ["test"] fn () {
+  assert-eq(
+    {profile: {firstName: "Ada", active: false, retries: 0, note: ""}, tags: [{k: "a"}]},
+    ::api/compact({profile: {firstName: "Ada", middleName: null, active: false, retries: 0, note: ""}, extra: null, tags: [{k: "a", v: null}, null]})
+  )
+  assert-eq("", ::api/query-string({}))
+  assert-eq("", ::api/query-string({after: null}))
+  assert-eq("?limit=50&q=ada%20lovelace", ::api/query-string({limit: 50, q: "ada lovelace", after: null}))
+  assert-eq("ada%40acme.com", ::api/seg("ada@acme.com"))
+  assert-eq("u%2F..%2Fgroups", ::api/seg("u/../groups"))
+}
+
+test-api-path-and-build-url-origin-guard
+meta ["test"] fn () {
+  assert-eq("/api/v1/users", ::api/api-path("/users"))
+  assert-eq("/api/v1/users", ::api/api-path("users"))
+  assert-eq("/api/v1/logs", ::api/api-path("/api/v1/logs"))
+  assert-eq("/oauth2/v1/token", ::api/api-path("/oauth2/v1/token"))
+
+  assert-eq("https://acme.okta.com/api/v1/users?limit=10", ::api/build-url("https://acme.okta.com", "/users", {limit: 10}))
+  assert-eq("https://acme.okta.com/api/v1/users?after=00u1", ::api/build-url("https://acme.okta.com", "https://acme.okta.com/api/v1/users?after=00u1", {}))
+  assert(is-err(::api/build-url("https://acme.okta.com", "https://evil.example.com/api/v1/users", {})), "foreign origin URL is rejected")
+}
+
+test-build-request
+meta ["test"] fn () {
+  post-req ::api/build-request(
+    "post",
+    "https://acme.okta.com/api/v1/users",
+    {profile: {firstName: "Ada", middleName: null}},
+    "SSWS 00abc"
+  )
+  assert-eq("POST", post-req.method)
+  assert-eq("SSWS 00abc", post-req.headers.Authorization)
+  assert-eq("application/json", get(post-req.headers, "Content-Type"))
+  assert-eq({profile: {firstName: "Ada"}}, from-json(post-req.body))
+
+  // Empty-body POST (e.g. suspend/deactivate) omits Content-Type to avoid Okta 415
+  lifecycle-req ::api/build-request("POST", "https://acme.okta.com/api/v1/users/00u1/lifecycle/suspend", null, "Bearer tok")
+  assert-eq("", lifecycle-req.body)
+  assert(is-null(get(lifecycle-req.headers, "Content-Type")), "empty body omits Content-Type")
+}
+
+// ============================================================================
+// Errors, PII redaction, retryability, and rate-limit headers
+// ============================================================================
+
+test-okta-http-error-and-redaction
+meta ["test"] fn () {
+  res HttpResponse({
+    status: 400,
+    headers: {"x-okta-request-id": "req_123"},
+    body: {
+      errorCode: "E0000001",
+      errorSummary: "Api validation failed: login ada@acme.com (phone +1-512-555-0199, SSN 123-45-6789)",
+      errorLink: "E0000001",
+      errorId: "oae_trace_123456789",
+      errorCauses: [
+        {errorSummary: "login: User ada@acme.com with SSWS 00secretToken99 already exists"}
+      ],
+      profile: {email: "ada@acme.com", login: "ada@acme.com", mobilePhone: "512-555-0199", firstName: "Ada"}
+    }
+  })
+
+  e HttpError(res)
+  assert-eq(400, e.status)
+  assert-eq("E0000001", e.error-code, "Okta errorCode preserved")
+  assert-eq("E0000001", e.error-link, "Okta errorLink preserved")
+  assert-eq("oae_trace_123456789", e.error-id, "Okta errorId preserved")
+  assert-eq(1, length(e.error-causes))
+  assert(contains(e.message, "E0000001"), "message includes errorCode")
+  assert(contains(e.message, "oae_trace_123456789"), "message includes errorId")
+  assert(not(contains(e.message, "ada@acme.com")), "email redacted from message")
+  assert(not(contains(e.message, "555-0199")), "phone redacted from message")
+  assert(not(contains(e.message, "123-45-6789")), "SSN redacted from message")
+  assert(not(contains(e.message, "00secretToken99")), "SSWS token redacted from message")
+  assert-eq("[redacted]", e.body.profile.email)
+  assert-eq("[redacted]", e.body.profile.login)
+  assert-eq("[redacted]", e.body.profile.mobilePhone)
+  assert-eq("Ada", e.body.profile.firstName)
+}
+
+test-oauth-error-and-jwt-redaction
+meta ["test"] fn () {
+  res HttpResponse({
+    status: 401,
+    headers: {},
+    body: {
+      error: "invalid_client",
+      error_description: "Rejected Bearer eyJhbGciOiJSUzI1NiJ9.eyJzdWIiOiIwIn0.sig12345 for client"
+    }
+  })
+  e HttpError(res)
+  assert-eq(401, e.status)
+  assert-eq("invalid_client", e.error-code)
+  assert(not(contains(e.message, "eyJhbGci")), "JWT redacted from OAuth error message")
+  assert(contains(e.message, "invalid_client"))
+}
+
+test-retryable-and-rate-limit-headers
+meta ["test"] fn () {
+  res-429 HttpResponse({
+    status: 429,
+    headers: {"Retry-After": "12", "X-Rate-Limit-Remaining": "0", "X-Rate-Limit-Reset": "1762689660"},
+    body: {errorCode: "E0000047", errorSummary: "API call exceeded rate limit due to too many requests."}
+  })
+  e HttpError(res-429)
+  assert-eq(12, e.retry-after)
+  assert-eq(12, ::api/retry-after(e))
+  assert-eq(12, ::api/retry-after(err(e)))
+  assert-eq(0, ::api/rate-limit-remaining(res-429.headers))
+  assert-eq(1762689660, ::api/rate-limit-reset(res-429.headers))
+
+  assert(::api/is-retryable(e), "429 is retryable")
+  assert(::api/is-retryable(err(e)), "429 through Err is retryable")
+  assert(::api/is-retryable(err({status: 408})), "408 retryable")
+  assert(::api/is-retryable(err({status: 500})), "500 retryable")
+  assert(::api/is-retryable(err({status: 502})), "502 retryable")
+  assert(::api/is-retryable(err({status: 503})), "503 retryable")
+  assert(::api/is-retryable(err({status: 504})), "504 retryable")
+  assert(not(::api/is-retryable(err({status: 400}))), "400 not retryable")
+  assert(not(::api/is-retryable(err({status: 401}))), "401 not retryable")
+  assert(not(::api/is-retryable(err({status: 403}))), "403 not retryable")
+  assert(not(::api/is-retryable(err({status: 404}))), "404 not retryable")
+  assert(not(::api/is-retryable(err("network timeout"))), "plain transport string is not HTTP retryable")
+
+  // Non-numeric / negative Retry-After yields null
+  assert(is-null(::api/parse-retry-after({"Retry-After": "Wed, 21 Oct 2026 07:28:00 GMT"})))
+  assert(is-null(::api/parse-retry-after({"Retry-After": "-5"})))
+}
+
+test-error-body-variants-and-pem-redaction
+meta ["test"] fn () {
+  // PEM key redaction in free text
+  redacted ::api/redact-text(`failed signing with ${TEST_RSA_PEM} for admin`)
+  assert(not(contains(redacted, "MIIEvQIBADAN")), "PEM key material redacted")
+  assert(contains(redacted, "[redacted-key]"))
+
+  // Bytes JSON body
+  bytes-err HttpError(HttpResponse({
+    status: 400,
+    headers: {},
+    body: Bytes("""{"errorCode":"E0000029","errorSummary":"Invalid paging request."}""")
+  }))
+  assert-eq("E0000029", bytes-err.error-code)
+  assert-eq("Invalid paging request.", bytes-err.error-summary)
+
+  // Plain-text body
+  text-err HttpError(HttpResponse({status: 503, headers: {}, body: "Service temporarily unavailable"}))
+  assert-eq(503, text-err.status)
+  assert-eq("okta: HTTP 503: Service temporarily unavailable", text-err.message)
+  assert(::api/is-retryable(text-err))
+}
+
+// ============================================================================
+// RFC 5988 Link pagination and collect-links
+// ============================================================================
+
+test-parse-next-link-and-origin-check
+meta ["test"] fn () {
+  headers {
+    Link: `<https://acme.okta.com/api/v1/users?limit=200>; rel="self", <https://acme.okta.com/api/v1/users?after=00u1abcd&limit=200>; rel="next"`
+  }
+
+  next ::api/parse-next-link(headers, "https://acme.okta.com")
+  assert-eq("https://acme.okta.com/api/v1/users?after=00u1abcd&limit=200", next)
+  assert-eq("00u1abcd", ::api/extract-after(next))
+
+  // Multi-value header Vec (as Okta emits two separate Link headers on the wire)
+  vec-headers {
+    link: [
+      `<https://acme.okta.com/api/v1/logs?limit=100>; rel="self"`,
+      `<https://acme.okta.com/api/v1/logs?after=1700000_1,2&limit=100>; rel="next"`
+    ]
+  }
+
+  vec-next ::api/parse-next-link(vec-headers, "https://acme.okta.com")
+  assert-eq("https://acme.okta.com/api/v1/logs?after=1700000_1,2&limit=100", vec-next, "handles Vec header and commas inside URL")
+  assert-eq("1700000_1,2", ::api/extract-after(vec-next))
+
+  // Unquoted rel=next
+  assert-eq("https://acme.okta.com/api/v1/users?after=u2", ::api/parse-next-link({link: "<https://acme.okta.com/api/v1/users?after=u2>; rel=next"}))
+
+  // Final page (only rel="self")
+  assert(is-null(::api/parse-next-link({link: `<https://acme.okta.com/api/v1/users>; rel="self"`})), "no next link on final page")
+
+  // Foreign host rejected
+  evil {link: `<https://evil.example.com/api/v1/users?after=1>; rel="next"`}
+  assert(is-err(::api/parse-next-link(evil, "https://acme.okta.com")), "foreign origin Link is rejected")
+}
+
+test-page-from-response
+meta ["test"] fn () {
+  res HttpResponse({
+    status: 200,
+    headers: {link: `<https://acme.okta.com/api/v1/users?after=00u2&limit=2>; rel="next"`},
+    body: [{id: "00u1"}, {id: "00u2"}]
+  })
+  page ::api/page-from-response(res, "https://acme.okta.com")
+  assert-eq(2, length(page.items))
+  assert-eq("00u2", page.after)
+  assert-eq("https://acme.okta.com/api/v1/users?after=00u2&limit=2", page.next-link)
+
+  err-page ::api/page-from-response(HttpResponse({status: 403, headers: {}, body: {errorCode: "E0000006", errorSummary: "Forbidden"}}), "https://acme.okta.com")
+  assert(is-err(err-page))
+  assert-eq("E0000006", err-value(err-page).error-code)
+}
+
+fake-user-pages fn (url: Str): Page {
+  cond {
+    contains(url, "after=p3") => {
+      Page({items: [{id: "u5"}], next-link: null, after: null})
+    }
+
+    contains(url, "after=p2") => {
+      Page({items: [{id: "u3"}, {id: "u4"}], next-link: "https://acme.okta.com/api/v1/users?after=p3", after: "p3"})
+    }
+    => {
+      Page({items: [{id: "u1"}, {id: "u2"}], next-link: "https://acme.okta.com/api/v1/users?after=p2", after: "p2"})
+    }
+  }
+}
+
+test-collect-links
+meta ["test"] fn () {
+  all ::api/collect-links(fake-user-pages, "https://acme.okta.com/api/v1/users", 100)
+  assert-eq(["u1", "u2", "u3", "u4", "u5"], map(all, (u) { u.id }))
+
+  capped ::api/collect-links(fake-user-pages, "https://acme.okta.com/api/v1/users", 3)
+  assert-eq(["u1", "u2", "u3"], map(capped, (u) { u.id }))
+
+  assert-eq([], ::api/collect-links(fake-user-pages, "https://acme.okta.com/api/v1/users", 0))
+
+  // Live-tail polling safety: Okta /api/v1/logs sends rel="next" even when items is []
+  live-tail ::api/collect-links((u) {
+    if(contains(u, "after=tail"),
+      Page({items: [], next-link: "https://acme.okta.com/api/v1/logs?after=tail2", after: "tail2"}),
+      Page({items: [{uuid: "e1"}], next-link: "https://acme.okta.com/api/v1/logs?after=tail", after: "tail"}))
+  }, "https://acme.okta.com/api/v1/logs", 100)
+  assert-eq(["e1"], map(live-tail, (ev) { ev.uuid }), "stops on empty page instead of infinite polling")
+
+  // Loop guard if next-link repeats current URL
+  repeated ::api/collect-links((u) {
+    Page({items: [{id: "1"}], next-link: u, after: null})
+  }, "https://acme.okta.com/api/v1/users", 10)
+  assert-eq(1, length(repeated), "stops when next-link repeats current URL")
+
+  // First Err stops and propagates
+  assert(is-err(::api/collect-links((u) { err("boom") }, "https://acme.okta.com/api/v1/users", 10)))
+}
+
+// ============================================================================
+// Resource request builders (users, groups, logs)
+// ============================================================================
+
+test-users-request-builders
+meta ["test"] fn () {
+  list-req ::users/list-users-request({filter: "status eq \"ACTIVE\"", search: null, q: "ada", limit: 50, after: "  ", ignored: "x"})
+  assert-eq("GET", list-req.method)
+  assert-eq("/users", list-req.path)
+  assert-eq({filter: "status eq \"ACTIVE\"", q: "ada", limit: 50}, list-req.query)
+
+  create-req ::users/create-user-request({
+    profile: {firstName: "Ada", lastName: "Lovelace", email: "ada@acme.com", login: "ada@acme.com", middleName: null},
+    groupIds: ["00g1"],
+    activate: false
+  })
+  assert-eq("POST", create-req.method)
+  assert-eq("/users", create-req.path)
+  assert-eq({activate: false}, create-req.query)
+  assert-eq({profile: {firstName: "Ada", lastName: "Lovelace", email: "ada@acme.com", login: "ada@acme.com"}, groupIds: ["00g1"]}, create-req.body)
+
+  bad-create ::users/create-user-request({credentials: {password: {value: "super-secret-123"}}})
+  assert(is-err(bad-create), "missing profile errs")
+  assert(not(contains(Str(err-value(bad-create)), "super-secret-123")), "error never echoes credentials")
+
+  upd ::users/update-user-request("ada@acme.com", {profile: {title: "Principal", nickName: null}})
+  assert-eq("POST", upd.method)
+  assert-eq("/users/ada%40acme.com", upd.path)
+  assert-eq({profile: {title: "Principal"}}, upd.body)
+  assert(is-err(::users/update-user-request("00u1", {profile: null})), "empty compacted update errs")
+
+  deact ::users/lifecycle-request("00u1", "deactivate", {sendEmail: true})
+  assert-eq("POST", deact.method)
+  assert-eq("/users/00u1/lifecycle/deactivate", deact.path)
+  assert-eq({sendEmail: true}, deact.query)
+  assert(is-null(deact.body))
+}
+
+test-groups-request-builders
+meta ["test"] fn () {
+  list-req ::groups/list-groups-request({q: "Eng", filter: "type eq \"OKTA_GROUP\"", limit: 25, after: ""})
+  assert-eq("GET", list-req.method)
+  assert-eq("/groups", list-req.path)
+  assert-eq({q: "Eng", filter: "type eq \"OKTA_GROUP\"", limit: 25}, list-req.query)
+
+  add-req ::groups/group-user-request("PUT", "00g1", "00u2")
+  assert-eq("PUT", add-req.method)
+  assert-eq("/groups/00g1/users/00u2", add-req.path)
+
+  rm-req ::groups/group-user-request("DELETE", "00g1", "00u2")
+  assert-eq("DELETE", rm-req.method)
+  assert-eq("/groups/00g1/users/00u2", rm-req.path)
+
+  assert(is-err(::groups/group-user-request("PUT", " ", "00u2")))
+  assert(is-err(::groups/group-user-request("PUT", "00g1", "")))
+}
+
+test-logs-request-builders-and-normalizer
+meta ["test"] fn () {
+  req ::logs/list-events-request({
+    since: "2026-06-01T00:00:00Z",
+    until: "2026-06-02T00:00:00Z",
+    filter: "eventType eq \"user.lifecycle.deactivate\"",
+    q: "lovelace",
+    sortOrder: "descending",
+    limit: 250,
+    after: ""
+  })
+  assert-eq("GET", req.method)
+  assert-eq("/logs", req.path)
+  assert-eq("DESCENDING", req.query.sortOrder)
+  assert-eq(250, req.query.limit)
+  assert(is-null(get(req.query, "after")), "blank after dropped")
+
+  assert(is-err(::logs/list-events-request({sortOrder: "RANDOM"})), "invalid sortOrder errs")
+  assert(is-err(::logs/list-events-request({limit: 0})), "limit 0 errs")
+  assert(is-err(::logs/list-events-request({limit: 1001})), "limit > 1000 errs")
+
+  ev ::logs/normalize-event({
+    uuid: "log-uuid-99",
+    published: "2026-06-12T12:00:00.000Z",
+    eventType: "group.user_membership.add",
+    severity: "INFO",
+    displayMessage: "Add user to group membership",
+    actor: {id: "00uadmin", type: "User", alternateId: "admin@acme.com", displayName: "Admin User"},
+    target: [
+      {id: "00u1", type: "User", alternateId: "ada@acme.com", displayName: "Ada Lovelace"},
+      {id: "00g1", type: "UserGroup", alternateId: "unknown", displayName: "Engineering"}
+    ],
+    outcome: {result: "SUCCESS", reason: null}
+  })
+  assert-eq("log-uuid-99", ev.uuid)
+  assert-eq("log-uuid-99", ev.dedupe-key)
+  assert-eq("group.user_membership.add", ev.event-type)
+  assert-eq("admin@acme.com", ev.actor.alternate-id)
+  assert-eq(2, length(ev.targets))
+  assert-eq("Engineering", ev.targets[1].display-name)
+  assert-eq("SUCCESS", ev.outcome.result)
+}
+
+// ============================================================================
+// Every API wrapper passes opts through to resolve (hermetic, zero network)
+// ============================================================================
+
+test-opts-reach-every-wrapper
+meta ["test"] fn () {
+  assert(refused(::api/send("GET", "/users", {}, null, BLANK_OPT), "api-token"))
+  assert(refused(::api/call("GET", "/org", {}, BLANK_OPT), "api-token"))
+  assert(refused(::api/list-page("/users", {}, BLANK_OPT), "api-token"))
+  assert(refused(::api/collect("/users", {}, 10, BLANK_OPT), "api-token"))
+
+  assert(refused(::users/list-users({}, BLANK_OPT), "api-token"))
+  assert(refused(::users/list-all-users({}, 10, BLANK_OPT), "api-token"))
+  assert(refused(::users/list-all-users({}, BLANK_OPT), "api-token"))
+  assert(refused(::users/get-user("00u1", BLANK_OPT), "api-token"))
+  assert(refused(::users/list-user-groups("00u1", {}, BLANK_OPT), "api-token"))
+  assert(refused(::users/list-user-roles("00u1", {}, BLANK_OPT), "api-token"))
+  assert(refused(::users/list-user-apps("00u1", {}, BLANK_OPT), "api-token"))
+  assert(refused(::users/create-user({profile: {firstName: "Ada"}}, BLANK_OPT), "api-token"))
+  assert(refused(::users/create-user({profile: {firstName: "Ada"}}, {activate: false}, BLANK_OPT), "api-token"))
+  assert(refused(::users/update-user("00u1", {profile: {title: "CTO"}}, BLANK_OPT), "api-token"))
+  assert(refused(::users/suspend-user("00u1", BLANK_OPT), "api-token"))
+  assert(refused(::users/unsuspend-user("00u1", BLANK_OPT), "api-token"))
+  assert(refused(::users/deactivate-user("00u1", BLANK_OPT), "api-token"))
+  assert(refused(::users/deactivate-user("00u1", true, BLANK_OPT), "api-token"))
+
+  assert(refused(::groups/list-groups({}, BLANK_OPT), "api-token"))
+  assert(refused(::groups/list-all-groups({}, 10, BLANK_OPT), "api-token"))
+  assert(refused(::groups/get-group("00g1", BLANK_OPT), "api-token"))
+  assert(refused(::groups/list-group-users("00g1", {}, BLANK_OPT), "api-token"))
+  assert(refused(::groups/list-all-group-users("00g1", {}, 10, BLANK_OPT), "api-token"))
+  assert(refused(::groups/list-group-roles("00g1", {}, BLANK_OPT), "api-token"))
+  assert(refused(::groups/add-user-to-group("00g1", "00u1", BLANK_OPT), "api-token"))
+  assert(refused(::groups/remove-user-from-group("00g1", "00u1", BLANK_OPT), "api-token"))
+
+  assert(refused(::logs/list-events({}, BLANK_OPT), "api-token"))
+  assert(refused(::logs/list-all-events({}, 10, BLANK_OPT), "api-token"))
+
+  // Top-level convenience re-exports
+  assert(refused(::okta/call("GET", "/org", {}, BLANK_OPT), "api-token"))
+  assert(refused(::okta/list-users({}, BLANK_OPT), "api-token"))
+  assert(refused(::okta/get-user("00u1", BLANK_OPT), "api-token"))
+  assert(refused(::okta/list-groups({}, BLANK_OPT), "api-token"))
+  assert(refused(::okta/list-events({}, BLANK_OPT), "api-token"))
+}

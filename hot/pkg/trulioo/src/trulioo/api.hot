@@ -1,0 +1,1664 @@
+::trulioo::api ns
+meta {
+    ctx: {
+        "trulioo.client.id": {required: false},
+        "trulioo.client.secret": {required: false},
+        "trulioo.scope": {required: false, secret: false},
+        "trulioo.access.token": {required: false},
+        "trulioo.api.key": {required: false},
+        "trulioo.env": {required: false, secret: false},
+        "trulioo.base.url": {required: false, secret: false},
+        "trulioo.token.url": {required: false, secret: false}
+    },
+    doc: """
+    Transport for the Trulioo Normalized API v3 (`https://api.trulioo.com/v3`):
+    OAuth 2.0 client-credentials token exchange (`POST https://auth-api.trulioo.com/connect/token`,
+    form-urlencoded) with per-run token caching, direct Bearer token auth,
+    `x-trulioo-api-key` auth, multi-region routing (`global`, `us`, `eu`, `ca`,
+    `apac`), recursive JSON body compacting, 0-based page collection, and typed
+    `HttpError` responses with KYC/KYB PII and secret redaction.
+
+    **No retries.** Nothing here retries or waits. A 429 or 5xx comes back as
+    `err(HttpError)`. Check `is-retryable` and `retry-after`, and let a Hot
+    handler or schedule `retry` policy back off.
+
+    **Per-call credentials.** Every API-calling function takes an optional
+    trailing `opts` Map, resolved by `resolve`: `opts` first, then the
+    `trulioo.*` context variables, then the defaults. A credential in `opts`
+    replaces the context identity entirely so credentials never mix across
+    tenants; a blank or null explicit credential or URL option in `opts` is an
+    error, never a fallback to context; a per-call `base-url` or `token-url`
+    requires per-call credentials so context secrets never leak to a custom
+    host. All credentials and minted tokens are masked with
+    `::hot::ctx/mark-secret`.
+    """
+}
+
+::ctx ::hot::ctx
+::hash ::hot::hash
+::oauth2 ::oauth2
+::re ::hot::regex
+::time ::hot::time
+::uri ::hot::uri
+
+is-ok-response ::hot::http/is-ok-response
+HttpRequest ::hot::http/HttpRequest
+HttpResponse ::hot::http/HttpResponse
+
+ENVIRONMENTS
+meta {
+    doc: """
+    Trulioo API v3 base URLs by region (no trailing slash). `global` routes to
+    the lowest-latency stack (excluding Canada); `us`, `eu`, `ca`, and `apac`
+    pin processing to regional data-residency stacks.
+
+    **Example**
+
+    ```hot
+    ::trulioo::api/ENVIRONMENTS.global  // "https://api.trulioo.com/v3"
+    ::trulioo::api/ENVIRONMENTS.eu  // "https://api-eu.trulioo.com/v3"
+    ```
+    """
+}
+{
+  global: "https://api.trulioo.com/v3",
+  us: "https://api-us.trulioo.com/v3",
+  eu: "https://api-eu.trulioo.com/v3",
+  ca: "https://api-ca.trulioo.com/v3",
+  apac: "https://api-apac.trulioo.com/v3"
+}
+
+DEFAULT_ENV
+meta {
+    doc: """Default Trulioo region key (`"global"`)."""
+}
+"global"
+
+BASE_URL
+meta {
+    doc: """Default base URL for the Trulioo Normalized API v3 (`https://api.trulioo.com/v3`)."""
+}
+"https://api.trulioo.com/v3"
+
+TOKEN_URL
+meta {
+    doc: """Default OAuth 2.0 client-credentials token endpoint for Trulioo (`https://auth-api.trulioo.com/connect/token`)."""
+}
+"https://auth-api.trulioo.com/connect/token"
+
+DEFAULT_PAGE_LIMIT
+meta {
+    doc: """Default page size for Trulioo paginated list endpoints (20)."""
+}
+20
+
+MAX_PAGE_LIMIT
+meta {
+    doc: """Maximum page size for Trulioo paginated list endpoints (50)."""
+}
+50
+
+USER_AGENT "hot-dev-trulioo/0.1.0"
+
+// Safety stop for page collection.
+MAX_PAGES 1000
+
+// Default token lifetime (seconds) if a token response omits `expires_in` / `ExpiresIn`.
+DEFAULT_TOKEN_TTL 3600
+
+// Refresh cached tokens this many seconds before expiry.
+TOKEN_EXPIRY_SLACK_SECONDS 60
+
+CACHE_KEY "trulioo.token.cache"
+
+RETRYABLE_STATUSES [408, 429, 500, 502, 503, 504]
+
+// Opts keys that establish a per-call credential identity.
+IDENTITY_OPTS ["access-token", "token", "api-key", "client-id", "client-secret"]
+
+// Opts keys that route requests to a custom host.
+URL_OPTS ["base-url", "token-url"]
+
+// Keys whose values are always masked in `HttpError` bodies, compared after
+// lowercasing and removing `-` and `_`.
+SENSITIVE_KEYS [
+  "accesstoken",
+  "refreshtoken",
+  "idtoken",
+  "clientsecret",
+  "secret",
+  "apikey",
+  "xtruliooapikey",
+  "authorization",
+  "token",
+  "password",
+  "ssn",
+  "socialsecuritynumber",
+  "tin",
+  "ein",
+  "taxid",
+  "nationalid",
+  "nationalids",
+  "passportnumber",
+  "driverlicense",
+  "driverlicensenumber",
+  "documentnumber",
+  "dob",
+  "dateofbirth",
+  "birthdate",
+  "dayofbirth",
+  "monthofbirth",
+  "yearofbirth",
+  "email",
+  "emailaddress",
+  "phone",
+  "phonenumber",
+  "telephone",
+  "mobilenumber",
+  "documentfrontimage",
+  "documentbackimage",
+  "livephoto",
+  "downloadurl",
+  "signedurl"
+]
+
+// ---------------------------------------------------------------------------
+// Redaction
+// ---------------------------------------------------------------------------
+
+redact-text
+meta {
+    doc: """
+    Mask KYC/KYB PII and bearer secrets in free text while preserving short
+    numeric error codes (e.g. `4006`): emails become `[redacted-email]`,
+    Bearer tokens become `Bearer [redacted]`, and dates of birth, SSNs,
+    EIN/TINs, phone numbers, and long digit runs become `[redacted]`. Exposed
+    for testing.
+
+    **Example**
+
+    ```hot
+    ::trulioo::api/redact-text("User jane@acme.com SSN 123-45-6789 DOB 1990-01-31 Bearer tok_abc")
+    // "User [redacted-email] SSN [redacted] DOB [redacted] Bearer [redacted]"
+    ```
+    """
+}
+fn (text: Str): Str {
+  text
+    |> ::re/replace-all("[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\\.[A-Za-z]{2,}", "[redacted-email]")
+    |> ::re/replace-all("(?i)Bearer\\s+[A-Za-z0-9._~+/=-]+", "Bearer [redacted]")
+    |> ::re/replace-all("[0-9]{4}-[0-9]{2}-[0-9]{2}", "[redacted]")
+    |> ::re/replace-all("[0-9]{2}/[0-9]{2}/[0-9]{4}", "[redacted]")
+    |> ::re/replace-all("[0-9]{3}-[0-9]{2}-[0-9]{4}", "[redacted]")
+    |> ::re/replace-all("[0-9]{2}-[0-9]{7}", "[redacted]")
+    |> ::re/replace-all("[0-9][0-9 ./-]{7,}[0-9]", "[redacted]")
+}
+
+is-sensitive-key
+meta {
+    doc: """
+    True for an attribute name in `SENSITIVE_KEYS` in any casing or separator
+    style (`client_secret`, `EmailAddress`, `x-trulioo-api-key`, `DayOfBirth`,
+    `NationalIds`, ...). Exposed for testing.
+
+    **Example**
+
+    ```hot
+    ::trulioo::api/is-sensitive-key("client_secret")  // true
+    ::trulioo::api/is-sensitive-key("EmailAddress")  // true
+    ::trulioo::api/is-sensitive-key("CountryCode")  // false
+    ```
+    """
+}
+fn (key: Any): Bool {
+  normalized lowercase(Str(key)) |> replace("-", "") |> replace("_", "")
+  in(normalized, SENSITIVE_KEYS)
+}
+
+redact
+meta {
+    doc: """
+    Remove secrets and KYC/KYB PII from a decoded error body: values under
+    sensitive keys become `"[redacted]"`, and remaining strings are masked by
+    `redact-text`. Applied to every `HttpError`. Exposed for testing.
+
+    **Example**
+
+    ```hot
+    ::trulioo::api/redact({EmailAddress: "ada@acme.com", client_secret: "s", Message: "SSN 123-45-6789"})
+    // {EmailAddress: "[redacted]", client_secret: "[redacted]", Message: "SSN [redacted]"}
+    ```
+    """
+}
+fn (value: Any): Any {
+  cond {
+    is-map(value) => {
+      reduce(keys(value), (acc, k) {
+        v get(value, k)
+        assoc(acc, k, if(and(is-sensitive-key(k), is-some(v)), "[redacted]", redact(v)))
+      }, {})
+    }
+
+    is-vec(value) => { map(value, (item) { redact(item) }) }
+    is-str(value) => { redact-text(value) }
+    => { value }
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Errors
+// ---------------------------------------------------------------------------
+
+HttpError
+meta {
+    doc: """
+    A non-2xx Trulioo API or OAuth token response.
+
+    - `status`: HTTP status code (400, 401, 403, 404, 422, 429, 5xx)
+    - `headers`: response headers Map
+    - `body`: decoded and PII/secret-redacted response body
+    - `message`: one readable line, e.g. `"trulioo: HTTP 400: 4006: Missing data for required element"`
+    - `error-code`: machine error code when present (e.g. `"4006"`, `"invalid_client"`)
+    - `errors`: normalized redacted list of `{code, message}` entries from `Errors` / `errors`
+    - `retry-after`: parsed `Retry-After` seconds when present, else null
+
+    Sensitive fields (SSNs, TINs, DOBs, emails, phone numbers, IDs, document
+    images, tokens, secrets, API keys) are redacted from `body`, `errors`, and
+    `message`, so an `HttpError` is safe to log.
+
+    **Example**
+
+    ```hot
+    resp ::hot::http/HttpResponse({status: 400, headers: {}, body: {Errors: [{Code: "4006", Message: "Missing data for required element"}]}})
+    e ::trulioo::api/HttpError(resp)
+    e.status  // 400
+    e.error-code  // "4006"
+    ```
+    """
+}
+type {
+    status: Int,
+    headers: Map,
+    body: Any,
+    message: Str,
+    error-code: Str?,
+    errors: Vec,
+    retry-after: Int?
+}
+
+parse-int
+meta {
+    doc: """
+    Parse an `Int` from an `Int` or a decimal-digit `Str`; null for anything
+    else. Never errs on invalid input. Exposed for testing.
+
+    **Example**
+
+    ```hot
+    ::trulioo::api/parse-int("30")  // 30
+    ::trulioo::api/parse-int("soon")  // null
+    ```
+    """
+}
+fn (value: Any): Int? {
+  cond {
+    is-int(value) => { value }
+    not(is-str(value)) => { null }
+    ::re/is-match(trim(value), "^-?[0-9]{1,15}$") => { Int(trim(value)) }
+    => { null }
+  }
+}
+
+header-ci
+meta {no-doc: true}
+fn (headers: Any, name: Str): Any {
+  cond {
+    not(is-map(headers)) => { null }
+    => {
+      wanted lowercase(name)
+      found find-first(keys(headers), (k) { eq(lowercase(Str(k)), wanted) })
+      if(is-null(found), null, get(headers, found))
+    }
+  }
+}
+
+decode-body
+meta {no-doc: true}
+fn (body: Any): Any {
+  cond {
+    is-bytes(body) => {
+      text Str(body)
+      parsed from-json(text)
+      if(is-err(parsed), text, parsed)
+    }
+
+    is-str(body) => {
+      trimmed trim(body)
+      cond {
+        or(starts-with(trimmed, "{"), starts-with(trimmed, "[")) => {
+          parsed from-json(trimmed)
+          if(is-err(parsed), body, parsed)
+        }
+        => { body }
+      }
+    }
+    => { body }
+  }
+}
+
+non-blank
+meta {no-doc: true}
+fn (value: Any): Str? {
+  if(is-str(value), if(is-blank(value), null, trim(value)), null)
+}
+
+stringify-code
+meta {no-doc: true}
+fn (value: Any): Str? {
+  cond {
+    is-str(value) => { non-blank(value) }
+    is-int(value) => { Str(value) }
+    => { null }
+  }
+}
+
+error-entries
+meta {
+    doc: """
+    Extract Trulioo error entries (`Errors` or `errors`) from a decoded error
+    body as a Vec of `{code, message}` maps. Exposed for testing.
+
+    **Example**
+
+    ```hot
+    ::trulioo::api/error-entries({Errors: [{Code: "4006", Message: "Missing data for required element"}]})
+    // [{code: "4006", message: "Missing data for required element"}]
+    ```
+    """
+}
+fn (body: Any): Vec {
+  raw if(is-map(body), or(get(body, "Errors"), get(body, "errors")), null)
+  cond {
+    not(is-vec(raw)) => { [] }
+    => {
+      filter(map(raw, (entry) {
+        cond {
+          is-map(entry) => {
+            code stringify-code(or(get(entry, "Code"), get(entry, "code"), get(entry, "errorCode")))
+            msg non-blank(or(get(entry, "Message"), get(entry, "message"), get(entry, "Detail"), get(entry, "detail")))
+            if(and(is-null(code), is-null(msg)), null, {code: code, message: msg})
+          }
+
+          is-str(entry) => {
+            msg non-blank(entry)
+            if(is-null(msg), null, {code: null, message: msg})
+          }
+          => { null }
+        }
+      }), is-some)
+    }
+  }
+}
+
+error-code
+meta {
+    doc: """
+    Extract a machine error code from a decoded Trulioo or OAuth error body
+    (`Errors[0].Code`, `error`, `Code`, `code`, or `errorCode`), or null when
+    absent. Exposed for testing.
+
+    **Example**
+
+    ```hot
+    ::trulioo::api/error-code({Errors: [{Code: "4006", Message: "Missing data"}]})  // "4006"
+    ::trulioo::api/error-code({error: "invalid_client"})  // "invalid_client"
+    ```
+    """
+}
+fn (body: Any): Str? {
+  cond {
+    not(is-map(body)) => { null }
+    => {
+      entries error-entries(body)
+      first-entry-code if(is-empty(entries), null, first(entries).code)
+      or(
+        first-entry-code,
+        stringify-code(get(body, "error")),
+        stringify-code(get(body, "Code")),
+        stringify-code(get(body, "code")),
+        stringify-code(get(body, "errorCode"))
+      )
+    }
+  }
+}
+
+format-entry
+meta {no-doc: true}
+fn (entry: Map): Str {
+  code get(entry, "code")
+  msg get(entry, "message")
+  cond {
+    and(is-some(code), is-some(msg)) => { `${code}: ${msg}` }
+    is-some(msg) => { msg }
+    is-some(code) => { code }
+    => { "" }
+  }
+}
+
+error-message
+meta {
+    doc: """
+    Format a Trulioo or OAuth error response as one redacted line:
+    `trulioo: HTTP {status}: {detail}`. Handles Trulioo `{Errors: [{Code,
+    Message}]}`, `{Message}` / `{message}` / `{title}`, OAuth `{error,
+    error_description}`, and plain text bodies. Exposed for testing.
+
+    **Example**
+
+    ```hot
+    ::trulioo::api/error-message(400, {Errors: [{Code: "4006", Message: "Missing data for required element"}]})
+    // "trulioo: HTTP 400: 4006: Missing data for required element"
+
+    ::trulioo::api/error-message(401, {error: "invalid_client", error_description: "Client authentication failed"})
+    // "trulioo: HTTP 401: invalid_client: Client authentication failed"
+    ```
+    """
+}
+fn (status: Int, body: Any): Str {
+  detail cond {
+    is-null(body) => { "no error details" }
+    is-map(body) => {
+      entries error-entries(body)
+      formatted filter(map(entries, format-entry), (s) { not(is-blank(s)) })
+      oauth-err non-blank(get(body, "error"))
+      oauth-desc non-blank(get(body, "error_description"))
+      msg non-blank(or(
+        get(body, "Message"),
+        get(body, "message"),
+        get(body, "detail"),
+        get(body, "title"),
+        get(body, "MessageDetail")
+      ))
+      cond {
+        not(is-empty(formatted)) => { join(formatted, "; ") }
+        is-some(oauth-err) => {
+          if(is-some(oauth-desc), `${oauth-err}: ${oauth-desc}`, oauth-err)
+        }
+
+        is-some(msg) => { msg }
+        => { "no error details" }
+      }
+    }
+
+    and(is-str(body), not(is-blank(body))) => {
+      t trim(body)
+      if(gt(length(t), 200), `${slice(t, 0, 200)}...`, t)
+    }
+    => { "no error details" }
+  }
+
+  `trulioo: HTTP ${status}: ${redact-text(detail)}`
+}
+
+plain-error
+meta {no-doc: true}
+fn (value: Result): Any {
+  payload if(is-err(value), err-value(value), value)
+  if(or(is-null(payload), is-str(payload)), payload, untype(payload))
+}
+
+retry-after
+meta {
+    doc: """
+    Parse the `Retry-After` delay in seconds from a headers Map, an
+    `HttpResponse`, an `HttpError`, or a `Result.Err` carrying one. Returns
+    null when absent, negative, or non-numeric.
+
+    **Example**
+
+    ```hot
+    ::trulioo::api/retry-after({"Retry-After": "12"})  // 12
+    ::trulioo::api/retry-after({})  // null
+    ```
+    """
+}
+fn (source: Result): Int? {
+  payload plain-error(source)
+  cond {
+    not(is-map(payload)) => { null }
+    is-int(get(payload, "retry-after")) => {
+      n get(payload, "retry-after")
+      if(gte(n, 0), n, null)
+    }
+
+    is-map(get(payload, "headers")) => {
+      n parse-int(header-ci(get(payload, "headers"), "retry-after"))
+      if(and(is-some(n), gte(n, 0)), n, null)
+    }
+    => {
+      n parse-int(header-ci(payload, "retry-after"))
+      if(and(is-some(n), gte(n, 0)), n, null)
+    }
+  }
+}
+
+HttpResponse -> HttpError
+meta {
+    doc: """Coerce a non-2xx `HttpResponse` into a PII/secret-redacted `HttpError`."""
+}
+fn (response: HttpResponse): HttpError {
+  headers or(response.headers, {})
+  body redact(decode-body(response.body))
+  HttpError({
+    status: response.status,
+    headers: headers,
+    body: body,
+    message: error-message(response.status, body),
+    error-code: error-code(body),
+    errors: error-entries(body),
+    retry-after: retry-after(headers)
+  })
+}
+
+error-status
+meta {
+    doc: """
+    The HTTP status of a failed call (an `HttpError` or `Result.Err` carrying
+    one), or null for transport or validation errors.
+
+    **Example**
+
+    ```hot
+    ::trulioo::api/error-status(err({status: 429}))  // 429
+    ::trulioo::api/error-status(err("connection refused"))  // null
+    ```
+    """
+}
+fn (error: Result): Int? {
+  payload plain-error(error)
+  if(is-map(payload), get(payload, "status"), null)
+}
+
+is-retryable
+meta {
+    doc: """
+    True when a failed call is worth retrying later: HTTP 408, 429, 500, 502,
+    503, or 504.
+
+    **Example**
+
+    ```hot
+    ::trulioo::api/is-retryable(err({status: 429}))  // true
+    ::trulioo::api/is-retryable(err({status: 400}))  // false
+    ```
+    """
+}
+fn (error: Result): Bool {
+  status error-status(error)
+  and(is-some(status), in(status, RETRYABLE_STATUSES))
+}
+
+// ---------------------------------------------------------------------------
+// Credentials, environments, and OAuth 2.0 client-credentials token cache
+// ---------------------------------------------------------------------------
+
+RequestOptions
+meta {
+    doc: """
+    Per-call options, accepted as the optional trailing Map of every
+    API-calling function. A plain Map with the same keys works too.
+
+    - `client-id` + `client-secret`: OAuth 2.0 client credentials
+    - `scope`: optional OAuth scope (defaults to `trulioo.scope`; omitted from token request when unset)
+    - `access-token` (or `token`): pre-minted Trulioo Bearer access token
+    - `api-key`: Trulioo API key sent via `x-trulioo-api-key`
+    - `env`: regional environment (`"global"`, `"us"`, `"eu"`, `"ca"`, `"apac"`)
+    - `base-url`: custom API base URL (requires per-call credentials)
+    - `token-url`: custom OAuth token URL (requires per-call credentials)
+
+    **Example**
+
+    ```hot
+    opts ::trulioo::api/RequestOptions({access-token: ::hot::ctx/get("tenant.trulioo.token"), env: "eu"})
+    ::trulioo::verifications/test-auth(opts)
+    ```
+    """
+}
+type {
+    access-token: Str?,
+    token: Str?,
+    api-key: Str?,
+    client-id: Str?,
+    client-secret: Str?,
+    scope: Str?,
+    env: Str?,
+    base-url: Str?,
+    token-url: Str?
+}
+
+strip-trailing-slashes
+meta {no-doc: true}
+fn (url: Str): Str {
+  cond {
+    ends-with(url, "/") => { strip-trailing-slashes(slice(url, 0, sub(length(url), 1))) }
+    => { url }
+  }
+}
+
+normalize-url
+meta {
+    doc: """
+    Trim a URL, default the scheme to `https://` when missing, and drop
+    trailing slashes. Exposed for testing.
+
+    **Example**
+
+    ```hot
+    ::trulioo::api/normalize-url("https://api-eu.trulioo.com/v3/")
+    // "https://api-eu.trulioo.com/v3"
+    ```
+    """
+}
+fn (url: Str): Str {
+  trimmed trim(url)
+  with-scheme cond {
+    or(starts-with(trimmed, "https://"), starts-with(trimmed, "http://")) => { trimmed }
+    => { `https://${trimmed}` }
+  }
+
+  strip-trailing-slashes(with-scheme)
+}
+
+resolve-env
+meta {
+    doc: """
+    Validate and normalize a Trulioo region name (`"global"`, `"us"`, `"eu"`,
+    `"ca"`, `"apac"`). Defaults to `"global"` when null or omitted; returns an
+    `Err` for unknown names. Exposed for testing.
+
+    **Example**
+
+    ```hot
+    ::trulioo::api/resolve-env("EU")  // "eu"
+    ::trulioo::api/resolve-env(null)  // "global"
+    is-err(::trulioo::api/resolve-env("mars"))  // true
+    ```
+    """
+}
+fn (configured: Str?): Str {
+  cond {
+    is-null(configured) => { DEFAULT_ENV }
+    => {
+      name lowercase(trim(configured))
+      cond {
+        is-empty(name) => { DEFAULT_ENV }
+        in(name, keys(ENVIRONMENTS)) => { name }
+        => {
+          err(`trulioo: env must be one of "global", "us", "eu", "ca", "apac" (got '${configured}')`)
+        }
+      }
+    }
+  }
+}
+
+base-url
+meta {
+    doc: """
+    Return the Trulioo API v3 base URL for a region name (see `ENVIRONMENTS`).
+
+    **Example**
+
+    ```hot
+    ::trulioo::api/base-url("ca")  // "https://api-ca.trulioo.com/v3"
+    ```
+    """
+}
+fn (env: Str): Str {
+  resolved resolve-env(env)
+  if(is-err(resolved), resolved, get(ENVIRONMENTS, resolved))
+}
+
+blank-option
+meta {no-doc: true}
+fn (opts: Map, names: Vec): Str? {
+  find-first(names, (name) { and(in(name, keys(opts)), is-null(non-blank(get(opts, name)))) })
+}
+
+has-identity
+meta {no-doc: true}
+fn (opts: Map): Bool {
+  some(IDENTITY_OPTS, (name) { is-some(non-blank(get(opts, name))) })
+}
+
+mark-credentials
+meta {
+    doc: """
+    Mask any credential values present in `opts` (`access-token`, `token`,
+    `api-key`, `client-id`, `client-secret`) in the run's call records.
+    Returns null.
+
+    **Example**
+
+    ```hot
+    ::trulioo::api/mark-credentials({client-id: "cid", client-secret: ::hot::ctx/get("tenant.trulioo.secret")})
+    ```
+    """
+}
+fn (opts: Map): Any {
+  secrets filter([
+    get(opts, "access-token"),
+    get(opts, "token"),
+    get(opts, "api-key"),
+    get(opts, "client-id"),
+    get(opts, "client-secret")
+  ], is-some)
+  if(not(is-empty(secrets)), ::ctx/mark-secret(secrets))
+  null
+}
+
+resolve-from
+meta {
+    doc: """
+    Pure credential and endpoint resolver: merges `opts` over `ctx-values`
+    (`trulioo.access.token`, `trulioo.api.key`, `trulioo.client.id`,
+    `trulioo.client.secret`, `trulioo.scope`, `trulioo.env`,
+    `trulioo.base.url`, `trulioo.token.url`) and defaults.
+
+    - Any credential, `scope`, `env`, `base-url`, or `token-url` key present in
+      `opts` with a blank or null value returns an `Err` (never falls back to
+      context).
+    - A per-call `base-url` or `token-url` without per-call credentials returns
+      an `Err` so context secrets never leak to a custom host.
+    - Per-call credentials replace the context identity completely (no mixing
+      of `opts.client-id` with `trulioo.client.secret`, and no inheriting a
+      custom `trulioo.base.url` or `trulioo.token.url` from context).
+
+    Exposed for testing; `resolve` feeds it the context.
+
+    **Example**
+
+    ```hot
+    cfg ::trulioo::api/resolve-from({}, {"trulioo.client.id": "cid", "trulioo.client.secret": "sec"})
+    cfg.flow  // "client-credentials"
+    cfg.base-url  // "https://api.trulioo.com/v3"
+    ```
+    """
+}
+fn (opts: Map, ctx-values: Map): Map {
+  checked-keys [...IDENTITY_OPTS, ...URL_OPTS, "scope", "env"]
+  blank blank-option(opts, checked-keys)
+  url-opt find-first(URL_OPTS, (name) { in(name, keys(opts)) })
+  has-id has-identity(opts)
+
+  cond {
+    is-some(blank) => {
+      err(`trulioo: ${blank} is in the call's opts but is blank or null. Pass a non-blank value, or omit ${blank}.`)
+    }
+
+    and(is-some(url-opt), not(has-id)) => {
+      err(`trulioo: ${url-opt} is in the call's opts without per-call credentials. Pass access-token, api-key, or client-id + client-secret with it; context secrets are never sent to a per-call URL.`)
+    }
+
+    has-id => {
+      env resolve-env(non-blank(get(opts, "env")))
+      cond {
+        is-err(env) => { env }
+        => {
+          raw-base non-blank(get(opts, "base-url"))
+          resolved-base if(is-some(raw-base), normalize-url(raw-base), get(ENVIRONMENTS, env))
+          raw-token-url non-blank(get(opts, "token-url"))
+          resolved-token-url if(is-some(raw-token-url), normalize-url(raw-token-url), TOKEN_URL)
+          tok or(non-blank(get(opts, "access-token")), non-blank(get(opts, "token")))
+          key non-blank(get(opts, "api-key"))
+          cid non-blank(get(opts, "client-id"))
+          csec non-blank(get(opts, "client-secret"))
+          scope or(non-blank(get(opts, "scope")), non-blank(get(ctx-values, "trulioo.scope")))
+          cond {
+            is-some(tok) => {
+              {
+                flow: "access-token",
+                access-token: tok,
+                api-key: null,
+                client-id: null,
+                client-secret: null,
+                scope: null,
+                env: env,
+                base-url: resolved-base,
+                token-url: resolved-token-url
+              }
+            }
+
+            is-some(key) => {
+              {
+                flow: "api-key",
+                access-token: null,
+                api-key: key,
+                client-id: null,
+                client-secret: null,
+                scope: null,
+                env: env,
+                base-url: resolved-base,
+                token-url: resolved-token-url
+              }
+            }
+
+            is-null(cid) => { err("trulioo: client-secret was provided in opts without client-id.") }
+            is-null(csec) => { err("trulioo: client-id was provided in opts without client-secret.") }
+            => {
+              {
+                flow: "client-credentials",
+                access-token: null,
+                api-key: null,
+                client-id: cid,
+                client-secret: csec,
+                scope: scope,
+                env: env,
+                base-url: resolved-base,
+                token-url: resolved-token-url
+              }
+            }
+          }
+        }
+      }
+    }
+
+    => {
+      env-opt non-blank(get(opts, "env"))
+      env resolve-env(or(env-opt, non-blank(get(ctx-values, "trulioo.env"))))
+      cond {
+        is-err(env) => { env }
+        => {
+          raw-base if(is-some(env-opt), null, non-blank(get(ctx-values, "trulioo.base.url")))
+          resolved-base if(is-some(raw-base), normalize-url(raw-base), get(ENVIRONMENTS, env))
+          raw-token-url non-blank(get(ctx-values, "trulioo.token.url"))
+          resolved-token-url if(is-some(raw-token-url), normalize-url(raw-token-url), TOKEN_URL)
+          tok non-blank(get(ctx-values, "trulioo.access.token"))
+          key non-blank(get(ctx-values, "trulioo.api.key"))
+          cid non-blank(get(ctx-values, "trulioo.client.id"))
+          csec non-blank(get(ctx-values, "trulioo.client.secret"))
+          scope or(non-blank(get(opts, "scope")), non-blank(get(ctx-values, "trulioo.scope")))
+          cond {
+            is-some(tok) => {
+              {
+                flow: "access-token",
+                access-token: tok,
+                api-key: null,
+                client-id: null,
+                client-secret: null,
+                scope: null,
+                env: env,
+                base-url: resolved-base,
+                token-url: resolved-token-url
+              }
+            }
+
+            and(is-some(cid), is-some(csec)) => {
+              {
+                flow: "client-credentials",
+                access-token: null,
+                api-key: null,
+                client-id: cid,
+                client-secret: csec,
+                scope: scope,
+                env: env,
+                base-url: resolved-base,
+                token-url: resolved-token-url
+              }
+            }
+
+            is-some(cid) => { err("trulioo: trulioo.client.id is set but trulioo.client.secret is missing.") }
+            is-some(csec) => { err("trulioo: trulioo.client.secret is set but trulioo.client.id is missing.") }
+            is-some(key) => {
+              {
+                flow: "api-key",
+                access-token: null,
+                api-key: key,
+                client-id: null,
+                client-secret: null,
+                scope: null,
+                env: env,
+                base-url: resolved-base,
+                token-url: resolved-token-url
+              }
+            }
+            => {
+              err("trulioo: no credentials configured. Set trulioo.client.id and trulioo.client.secret, trulioo.access.token, or trulioo.api.key in Context Variables, or pass them in opts.")
+            }
+          }
+        }
+      }
+    }
+  }
+}
+
+ctx-values
+meta {no-doc: true}
+fn (): Map {
+  tok ::ctx/get("trulioo.access.token")
+  key ::ctx/get("trulioo.api.key")
+  cid ::ctx/get("trulioo.client.id")
+  csec ::ctx/get("trulioo.client.secret")
+  secrets filter([tok, key, cid, csec], is-some)
+  if(not(is-empty(secrets)), ::ctx/mark-secret(secrets))
+  {
+    "trulioo.access.token": tok,
+    "trulioo.api.key": key,
+    "trulioo.client.id": cid,
+    "trulioo.client.secret": csec,
+    "trulioo.scope": ::ctx/get("trulioo.scope"),
+    "trulioo.env": ::ctx/get("trulioo.env"),
+    "trulioo.base.url": ::ctx/get("trulioo.base.url"),
+    "trulioo.token.url": ::ctx/get("trulioo.token.url")
+  }
+}
+
+resolve
+meta {
+    ctx: {
+        "trulioo.client.id": {required: false},
+        "trulioo.client.secret": {required: false},
+        "trulioo.scope": {required: false, secret: false},
+        "trulioo.access.token": {required: false},
+        "trulioo.api.key": {required: false},
+        "trulioo.env": {required: false, secret: false},
+        "trulioo.base.url": {required: false, secret: false},
+        "trulioo.token.url": {required: false, secret: false}
+    },
+    doc: """
+    Resolve credentials and endpoints for one Trulioo call from `opts` over the
+    `trulioo.*` context variables (see `resolve-from`). Marks all credentials
+    with `::hot::ctx/mark-secret` and never writes `opts` into context.
+
+    **Example**
+
+    ```hot
+    creds ::trulioo::api/resolve({access-token: ::hot::ctx/get("tenant.trulioo.token")})
+    creds.base-url  // "https://api.trulioo.com/v3"
+    ```
+    """
+}
+fn
+(): Map {
+  resolve({})
+},
+(options: Any): Map {
+  opts if(is-null(options), {}, untype(options))
+  mark-credentials(opts)
+  resolve-from(opts, ctx-values())
+}
+
+is-configured
+meta {
+    doc: """
+    True when context holds a complete Trulioo credential set
+    (`trulioo.client.id` + `trulioo.client.secret`, `trulioo.access.token`, or
+    `trulioo.api.key`). Useful for gating live smoke tests.
+
+    **Example**
+
+    ```hot
+    if(::trulioo::api/is-configured(), ::trulioo::verifications/test-auth(), null)
+    ```
+    """
+}
+fn (): Bool {
+  is-ok(resolve-from({}, ctx-values()))
+}
+
+token-fingerprint
+meta {
+    doc: """
+    SHA-256 hash of a client-credentials configuration (`token-url`,
+    `client-id`, `client-secret`, `scope`) so cached tokens are isolated per
+    identity and raw secrets never appear in cache keys. Exposed for testing.
+
+    **Example**
+
+    ```hot
+    creds {token-url: "https://auth-api.trulioo.com/connect/token", client-id: "cid", client-secret: "sec", scope: null}
+    length(::trulioo::api/token-fingerprint(creds))  // 64
+    ```
+    """
+}
+fn (creds: Map): Str {
+  parts [
+    Str(or(get(creds, "token-url"), "")),
+    Str(or(get(creds, "client-id"), "")),
+    Str(or(get(creds, "client-secret"), "")),
+    Str(or(get(creds, "scope"), ""))
+  ]
+  ::hash/sha256(join(parts, "\n"))
+}
+
+cache-key
+meta {
+    doc: """
+    The per-run secret context key storing the cached access token for a
+    credentials fingerprint. Exposed for testing.
+
+    **Example**
+
+    ```hot
+    ::trulioo::api/cache-key("abc")  // "trulioo.token.cache.abc"
+    ```
+    """
+}
+fn (fingerprint: Str): Str {
+  `${CACHE_KEY}.${fingerprint}`
+}
+
+token-expiry
+meta {
+    doc: """
+    Compute the epoch-second deadline when a minted token should be refreshed:
+    `now + expires_in - TOKEN_EXPIRY_SLACK_SECONDS` (reading either
+    `expires_in` or Trulioo's `ExpiresIn`, defaulting to 3600). Exposed for
+    testing.
+
+    **Example**
+
+    ```hot
+    ::trulioo::api/token-expiry({ExpiresIn: 3599}, 1000)  // 4539
+    ```
+    """
+}
+fn (tokens: Map, now: Int): Int {
+  raw or(get(tokens, "expires_in"), get(tokens, "ExpiresIn"))
+  lifetime or(parse-int(raw), DEFAULT_TOKEN_TTL)
+  sub(add(now, lifetime), TOKEN_EXPIRY_SLACK_SECONDS)
+}
+
+cached-token
+meta {
+    doc: """
+    Return the cached access token for `fingerprint` at `now` (epoch seconds),
+    or null when missing, mismatched, or expired. Exposed for testing.
+
+    **Example**
+
+    ```hot
+    entry {fingerprint: "fp1", expires-at: 2000, token: "tok_abc"}
+    ::trulioo::api/cached-token(entry, "fp1", 1500)  // "tok_abc"
+    ::trulioo::api/cached-token(entry, "fp1", 2000)  // null
+    ```
+    """
+}
+fn (entry: Any, fingerprint: Str, now: Int): Str? {
+  cond {
+    not(is-map(entry)) => { null }
+    ne(get(entry, "fingerprint"), fingerprint) => { null }
+    not(is-str(get(entry, "token"))) => { null }
+    and(is-int(get(entry, "expires-at")), gte(now, get(entry, "expires-at"))) => { null }
+    => { get(entry, "token") }
+  }
+}
+
+build-token-request
+meta {
+    doc: """
+    Build (without sending) Trulioo's `POST /connect/token` OAuth 2.0
+    client-credentials request (`application/x-www-form-urlencoded`). Uses
+    `::oauth2/build-client-credentials-body` so secrets are masked and optional
+    `scope` is included only when set. Exposed for testing.
+
+    **Example**
+
+    ```hot
+    creds {token-url: "https://auth-api.trulioo.com/connect/token", client-id: "cid", client-secret: "sec", scope: "workflow.studio.api"}
+    req ::trulioo::api/build-token-request(creds)
+    req.method  // "POST"
+    get(req.headers, "Content-Type")  // "application/x-www-form-urlencoded"
+    ```
+    """
+}
+fn (creds: Map): HttpRequest {
+  grant-body ::oauth2/build-client-credentials-body({
+    client-id: creds.client-id,
+    client-secret: creds.client-secret,
+    scope: get(creds, "scope")
+  })
+  HttpRequest({
+    method: "POST",
+    url: creds.token-url,
+    headers: {
+      "Content-Type": "application/x-www-form-urlencoded",
+      Accept: "application/json",
+      "User-Agent": USER_AGENT
+    },
+    body: ::uri/encode-query(grant-body)
+  })
+}
+
+parse-token-response
+meta {
+    doc: """
+    Parse a `POST /connect/token` `HttpResponse` into `{token, expires-at,
+    token-type, scope}` with tokens masked via `::oauth2/mark-tokens` and
+    `::hot::ctx/mark-secret`. Accepts both standard OAuth 2.0 (`access_token`,
+    `expires_in`, `token_type`) and Trulioo PascalCase (`Token`, `ExpiresIn`,
+    `TokenType`) keys. Returns an `Err` carrying `HttpError` on non-2xx.
+    Exposed for testing.
+
+    **Example**
+
+    ```hot
+    resp ::hot::http/HttpResponse({status: 200, headers: {}, body: {Token: "tok_1", ExpiresIn: 3599, TokenType: "bearer"}})
+    minted ::trulioo::api/parse-token-response(resp, 1000)
+    minted.expires-at  // 4539
+    ```
+    """
+}
+fn (response: Result, now: Int): Map {
+  cond {
+    is-err(response) => { response }
+    not(is-ok-response(response)) => { err(HttpError(response)) }
+    => {
+      body ::oauth2/mark-tokens(decode-body(response.body))
+      tok if(is-map(body), or(non-blank(get(body, "access_token")), non-blank(get(body, "Token"))), null)
+      cond {
+        is-null(tok) => { err("trulioo: token endpoint returned 2xx without an access_token or Token") }
+        => {
+          {
+            token: ::ctx/mark-secret(tok),
+            expires-at: token-expiry(body, now),
+            token-type: or(non-blank(get(body, "token_type")), non-blank(get(body, "TokenType")), "Bearer"),
+            scope: or(non-blank(get(body, "scope")), non-blank(get(body, "Scope")))
+          }
+        }
+      }
+    }
+  }
+}
+
+exchange-token
+meta {
+    doc: """
+    Mint a fresh OAuth 2.0 Bearer access token via `POST /connect/token` using
+    client credentials, bypassing the per-run cache.
+
+    **Example**
+
+    ```hot
+    creds ::trulioo::api/resolve({client-id: "cid", client-secret: ::hot::ctx/get("trulioo.client.secret")})
+    minted ::trulioo::api/exchange-token(creds)
+    minted.expires-at
+    ```
+    """
+}
+fn (creds: Map): Map {
+  response ::hot::http/request(build-token-request(creds))
+  parse-token-response(response, ::time/epoch-seconds())
+}
+
+access-token
+meta {
+    doc: """
+    Obtain a Bearer access token for resolved credentials: returns
+    `creds.access-token` directly for access-token auth, or returns the
+    per-run cached client-credentials token (exchanging a new one on cache
+    miss or expiry). Returns an `Err` for `api-key` auth.
+
+    **Example**
+
+    ```hot
+    creds ::trulioo::api/resolve({access-token: "tok_123"})
+    ::trulioo::api/access-token(creds)  // "tok_123"
+    ```
+    """
+}
+fn (creds: Map): Str {
+  flow get(creds, "flow")
+  cond {
+    eq(flow, "access-token") => { ::ctx/mark-secret(creds.access-token) }
+    eq(flow, "api-key") => { err("trulioo: access-token is not used for api-key auth") }
+    => {
+      fp token-fingerprint(creds)
+      key cache-key(fp)
+      hit cached-token(::ctx/get(key), fp, ::time/epoch-seconds())
+      cond {
+        is-some(hit) => { ::ctx/mark-secret(hit) }
+        => {
+          minted exchange-token(creds)
+          cond {
+            is-err(minted) => { minted }
+            => {
+              ::ctx/set-secret(key, {fingerprint: fp, expires-at: minted.expires-at, token: minted.token})
+              minted.token
+            }
+          }
+        }
+      }
+    }
+  }
+}
+
+invalidate
+meta {
+    doc: """
+    Drop the per-run cached OAuth token for the resolved credentials (from
+    context or `opts`) so the next call mints a fresh token. Returns null.
+
+    **Example**
+
+    ```hot
+    ::trulioo::api/invalidate()
+    ::trulioo::api/invalidate({client-id: "cid", client-secret: ::hot::ctx/get("tenant.trulioo.secret")})
+    ```
+    """
+}
+fn
+(): Any {
+  invalidate({})
+},
+(opts: Map): Any {
+  creds resolve(opts)
+  cond {
+    is-err(creds) => { null }
+    ne(get(creds, "flow"), "client-credentials") => { null }
+    => {
+      ::ctx/set-secret(cache-key(token-fingerprint(creds)), null)
+      null
+    }
+  }
+}
+
+auth-headers
+meta {
+    doc: """
+    Build the authentication header Map for a resolved auth flow (`"bearer"`
+    or `"api-key"`). Marks the credential with `::hot::ctx/mark-secret`.
+    Exposed for testing.
+
+    **Example**
+
+    ```hot
+    ::trulioo::api/auth-headers("bearer", "tok_123")  // {Authorization: "Bearer tok_123"}
+    ::trulioo::api/auth-headers("api-key", "key_123")  // {"x-trulioo-api-key": "key_123"}
+    ```
+    """
+}
+fn (mode: Str, secret: Str): Map {
+  ::ctx/mark-secret(secret)
+  cond {
+    eq(mode, "api-key") => { {"x-trulioo-api-key": secret} }
+    => { {Authorization: `Bearer ${secret}`} }
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Bodies, query strings, and path segments
+// ---------------------------------------------------------------------------
+
+compact
+meta {
+    doc: """
+    Recursively drop null values from Maps and Vectors so POST/PUT/PATCH
+    payloads never emit JSON `null` for unset optional fields. `false`, `0`,
+    and `""` are preserved. Exposed for testing.
+
+    **Example**
+
+    ```hot
+    ::trulioo::api/compact({CountryCode: "US", Notes: null, PersonInfo: {FirstGivenName: "Jane", MiddleName: null}, VerboseMode: false})
+    // {CountryCode: "US", PersonInfo: {FirstGivenName: "Jane"}, VerboseMode: false}
+    ```
+    """
+}
+fn (value: Any): Any {
+  cond {
+    is-map(value) => {
+      reduce(keys(value), (acc, k) {
+        v get(value, k)
+        if(is-null(v), acc, assoc(acc, k, compact(v)))
+      }, {})
+    }
+
+    is-vec(value) => { map(filter(value, is-some), (item) { compact(item) }) }
+    => { value }
+  }
+}
+
+query-string
+meta {
+    doc: """
+    Build `?a=1&b=2` from `params`, dropping null values and empty vectors.
+    Non-empty `Vec` values are comma-joined. Returns `""` when nothing remains.
+    Exposed for testing.
+
+    **Example**
+
+    ```hot
+    ::trulioo::api/query-string({page: 0, limit: 20, status: null})
+    // "?page=0&limit=20"
+    ```
+    """
+}
+fn (params: Map): Str {
+  kept filter-vals(untype(params), (v) {
+    cond {
+      is-null(v) => { false }
+      is-vec(v) => { not(is-empty(filter(v, is-some))) }
+      => { true }
+    }
+  })
+  pairs map(keys(kept), (k) {
+    v get(kept, k)
+    text if(is-vec(v), join(map(filter(v, is-some), (x) { Str(x) }), ","), Str(v))
+    `${::uri/encode(Str(k))}=${::uri/encode(text)}`
+  })
+  if(is-empty(pairs), "", `?${join(pairs, "&")}`)
+}
+
+seg
+meta {
+    doc: """
+    Percent-encode one URL path segment (a package ID, country code, or
+    transaction record ID).
+
+    **Example**
+
+    ```hot
+    ::trulioo::api/seg("pkg/1 2")  // "pkg%2F1%202"
+    ```
+    """
+}
+fn (id: Any): Str {
+  ::uri/encode(Str(id))
+}
+
+require-id
+meta {no-doc: true}
+fn (label: Str, id: Str): Str {
+  trimmed trim(id)
+  if(is-empty(trimmed), err(`trulioo: ${label} must be a non-blank string`), trimmed)
+}
+
+require-country-code
+meta {no-doc: true}
+fn (country-code: Str): Str {
+  trimmed uppercase(trim(country-code))
+  cond {
+    is-empty(trimmed) => { err("trulioo: country-code must be a non-blank ISO-2 country code") }
+    not(::re/is-match(trimmed, "^[A-Z]{2}$")) => {
+      err(`trulioo: country-code must be a 2-letter ISO alpha-2 code (got '${country-code}')`)
+    }
+    => { trimmed }
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Requests
+// ---------------------------------------------------------------------------
+
+normalize-path
+meta {no-doc: true}
+fn (path: Str): Str {
+  trimmed trim(path)
+  cond {
+    is-empty(trimmed) => { "" }
+    starts-with(trimmed, "/") => { trimmed }
+    => { `/${trimmed}` }
+  }
+}
+
+build-request
+meta {
+    doc: """
+    Build (without sending) an authenticated Trulioo `HttpRequest`. The
+    4-argument overload defaults to Bearer auth; the 5-argument overload
+    accepts `"bearer"` or `"api-key"` as `auth-mode`. A non-empty Map `body`
+    is compacted with `compact` and JSON-encoded; null or empty bodies omit
+    `Content-Type`. Exposed for testing.
+
+    **Example**
+
+    ```hot
+    req ::trulioo::api/build-request("get", "https://api.trulioo.com/v3/connection/testauthentication", null, "tok_123")
+    req.method  // "GET"
+    req.headers.Authorization  // "Bearer tok_123"
+    ```
+    """
+}
+fn
+(method: Str, url: Str, body: Any, credential: Str): HttpRequest {
+  build-request(method, url, body, "bearer", credential)
+},
+(method: Str, url: Str, body: Any, auth-mode: Str, credential: Str): HttpRequest {
+  payload if(is-map(body), compact(untype(body)), null)
+  has-body and(is-map(payload), not(is-empty(payload)))
+  base {
+    ...auth-headers(auth-mode, credential),
+    Accept: "application/json",
+    "User-Agent": USER_AGENT
+  }
+
+  HttpRequest({
+    method: uppercase(method),
+    url: url,
+    headers: if(has-body, {...base, "Content-Type": "application/json"}, base),
+    body: if(has-body, to-json(payload), "")
+  })
+}
+
+resolve-auth-material
+meta {no-doc: true}
+fn (creds: Map): Map {
+  cond {
+    eq(get(creds, "flow"), "api-key") => { {mode: "api-key", secret: ::ctx/mark-secret(creds.api-key)} }
+    => {
+      tok access-token(creds)
+      if(is-err(tok), tok, {mode: "bearer", secret: tok})
+    }
+  }
+}
+
+response-body
+meta {no-doc: true}
+fn (status: Int, body: Any): Any {
+  cond {
+    eq(status, 204) => { null }
+    and(is-str(body), is-blank(body)) => { null }
+    => { decode-body(body) }
+  }
+}
+
+send
+meta {
+    doc: """
+    Send one authenticated Trulioo API v3 request: `path` is relative to `/v3`
+    (e.g. `"/connection/testauthentication"`), `query` becomes the query
+    string, and a Map `body` becomes the compacted JSON body (`null` sends
+    none). Returns the decoded body on 2xx (null for 204/empty), or an `Err`
+    carrying `HttpError` on non-2xx, or the transport `Err`. Does not retry.
+
+    **Example**
+
+    ```hot
+    resp ::trulioo::api/send("GET", "/connection/testauthentication", {}, null, {})
+    if(is-err(resp), ::trulioo::api/error-status(resp), resp)
+    ```
+    """
+}
+fn (method: Str, path: Str, query: Map, body: Any, opts: Map): Any {
+  creds resolve(opts)
+  cond {
+    is-err(creds) => { creds }
+    => {
+      auth resolve-auth-material(creds)
+      cond {
+        is-err(auth) => { auth }
+        => {
+          url `${creds.base-url}${normalize-path(path)}${query-string(query)}`
+          response ::hot::http/request(build-request(method, url, body, auth.mode, auth.secret))
+          cond {
+            is-err(response) => { response }
+            is-ok-response(response) => { response-body(response.status, response.body) }
+            => { err(HttpError(response)) }
+          }
+        }
+      }
+    }
+  }
+}
+
+send-bytes
+meta {
+    doc: """
+    GET a binary Trulioo endpoint (e.g. `/verifications/documentdownload/{id}/{field}`
+    or `/business/report/{id}`) and return the response body as `Bytes`, or an
+    `Err` carrying `HttpError`. Binary payloads are never copied into errors.
+
+    **Example**
+
+    ```hot
+    doc ::trulioo::api/send-bytes("/verifications/documentdownload/tr_123/DocumentFrontImage", {}, {})
+    if(is-err(doc), ::trulioo::api/error-status(doc), length(doc))
+    ```
+    """
+}
+fn (path: Str, query: Map, opts: Map): Bytes {
+  creds resolve(opts)
+  cond {
+    is-err(creds) => { creds }
+    => {
+      auth resolve-auth-material(creds)
+      cond {
+        is-err(auth) => { auth }
+        => {
+          url `${creds.base-url}${normalize-path(path)}${query-string(query)}`
+          req build-request("GET", url, null, auth.mode, auth.secret)
+          response ::hot::http/request(HttpRequest({
+            ...untype(req),
+            headers: {...req.headers, Accept: "application/octet-stream, application/pdf, */*"}
+          }))
+          cond {
+            is-err(response) => { response }
+            is-ok-response(response) => { or(response.body-bytes, if(is-str(response.body), Bytes(response.body), Bytes(""))) }
+            => { err(HttpError(response)) }
+          }
+        }
+      }
+    }
+  }
+}
+
+call
+meta {
+    doc: """
+    Escape hatch for any Trulioo API endpoint relative to `/v3`. `params`
+    become the query string for `GET` and `DELETE` and the compacted JSON body
+    for `POST`, `PUT`, and `PATCH`.
+
+    **Example**
+
+    ```hot
+    ::trulioo::api/call("GET", "/connection/testauthentication")
+    ::trulioo::api/call("GET", "/configuration/countrycodes/pkg_123")
+    ```
+    """
+}
+fn
+(method: Str, path: Str): Any {
+  call(method, path, {}, {})
+},
+(method: Str, path: Str, params: Map): Any {
+  call(method, path, params, {})
+},
+(method: Str, path: Str, params: Map, opts: Map): Any {
+  m uppercase(method)
+  in-query or(eq(m, "GET"), eq(m, "DELETE"))
+  send(m, path, if(in-query, params, {}), if(in-query, null, params), opts)
+}
+
+// ---------------------------------------------------------------------------
+// Page-based pagination (0-based `page` + `limit`)
+// ---------------------------------------------------------------------------
+
+page-items
+meta {
+    doc: """
+    Extract the item vector from a Trulioo paginated response: accepts a raw
+    `Vec` or a Map holding `items`, `data`, `results`, or `Results`. Returns
+    `[]` when absent. Exposed for testing.
+
+    **Example**
+
+    ```hot
+    ::trulioo::api/page-items({items: [{id: "1"}], hasMore: false})  // [{id: "1"}]
+    ::trulioo::api/page-items([{id: "1"}])  // [{id: "1"}]
+    ```
+    """
+}
+fn (response: Any): Vec {
+  cond {
+    is-vec(response) => { response }
+    is-map(response) => {
+      raw or(get(response, "items"), get(response, "data"), get(response, "results"), get(response, "Results"))
+      if(is-vec(raw), raw, [])
+    }
+    => { [] }
+  }
+}
+
+has-more-pages
+meta {no-doc: true}
+fn (response: Any, item-count: Int, page-size: Int): Bool {
+  explicit if(is-map(response), or(get(response, "hasMore"), get(response, "has_more")), null)
+  cond {
+    is-bool(explicit) => { explicit }
+    eq(item-count, 0) => { false }
+    => { gte(item-count, page-size) }
+  }
+}
+
+walk-pages
+meta {no-doc: true}
+fn (fetch: Fn, page-number: Int, page-size: Int, limit: Int?, pages-seen: Int, acc: Vec): Vec {
+  page fetch(page-number)
+  cond {
+    is-err(page) => { page }
+    => {
+      items page-items(page)
+      combined concat(acc, items)
+      cond {
+        and(is-some(limit), gte(length(combined), limit)) => { slice(combined, 0, limit) }
+        is-empty(items) => { combined }
+        not(has-more-pages(page, length(items), page-size)) => { combined }
+        gte(pages-seen, MAX_PAGES) => { combined }
+        => { walk-pages(fetch, add(page-number, 1), page-size, limit, add(pages-seen, 1), combined) }
+      }
+    }
+  }
+}
+
+collect-pages
+meta {
+    doc: """
+    Walk 0-based paginated Trulioo endpoints (`page=0, 1, 2, ...`) until
+    `limit` items are collected (pass `null` for all), an empty or short page
+    arrives, `hasMore`/`has_more` is false, or `MAX_PAGES` is reached. `fetch`
+    takes the 0-based `page` Int and returns one page; the first `Err` is
+    returned immediately. Exposed for testing and use with `call`.
+
+    **Example**
+
+    ```hot
+    fetch (p) { if(lt(p, 2), {items: [{page: p}], hasMore: lt(p, 1)}, {items: [], hasMore: false}) }
+    ::trulioo::api/collect-pages(fetch, 1, 10)  // [{page: 0}, {page: 1}]
+    ```
+    """
+}
+fn
+(fetch: Fn): Vec {
+  collect-pages(fetch, DEFAULT_PAGE_LIMIT, null)
+},
+(fetch: Fn, page-size: Int): Vec {
+  collect-pages(fetch, page-size, null)
+},
+(fetch: Fn, page-size: Int, limit: Int?): Vec {
+  cond {
+    and(is-some(limit), lte(limit, 0)) => { [] }
+    lte(page-size, 0) => { err("trulioo: page-size must be a positive integer") }
+    => { walk-pages(fetch, 0, page-size, limit, 1, []) }
+  }
+}

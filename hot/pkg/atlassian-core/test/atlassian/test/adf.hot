@@ -1,0 +1,172 @@
+::atlassian::test::adf ns
+meta ["test"]
+
+::adf ::atlassian::adf
+
+test-to-text-primitives-and-passthrough
+meta ["test"] fn () {
+  assert-eq("", ::adf/to-text(null))
+  assert-eq("plain string", ::adf/to-text("plain string"))
+  assert-eq("", ::adf/to-text({version: 1, type: "doc", content: []}))
+}
+
+test-to-text-comprehensive-adf-document
+meta ["test"] fn () {
+  sample {
+    version: 1,
+    type: "doc",
+    content: [
+      {
+        type: "heading",
+        attrs: {level: 1},
+        content: [{type: "text", text: "Release Notes"}]
+      },
+      {
+        type: "paragraph",
+        content: [
+          {type: "text", text: "Hello "},
+          {type: "mention", attrs: {id: "557058:abc", text: "@Ada Lovelace"}},
+          {type: "hardBreak"},
+          {type: "text", text: "See "},
+          {type: "inlineCard", attrs: {url: "https://acme.atlassian.net/browse/ENG-1"}}
+        ]
+      },
+      {
+        type: "bulletList",
+        content: [
+          {
+            type: "listItem",
+            content: [
+              {type: "paragraph", content: [{type: "text", text: "Alpha"}]},
+              {
+                type: "bulletList",
+                content: [
+                  {type: "listItem", content: [{type: "paragraph", content: [{type: "text", text: "Nested"}]}]}
+                ]
+              }
+            ]
+          },
+          {type: "listItem", content: [{type: "paragraph", content: [{type: "text", text: "Beta"}]}]}
+        ]
+      },
+      {
+        type: "orderedList",
+        attrs: {order: 2},
+        content: [
+          {type: "listItem", content: [{type: "paragraph", content: [{type: "text", text: "Second"}]}]},
+          {type: "listItem", content: [{type: "paragraph", content: [{type: "text", text: "Third"}]}]}
+        ]
+      },
+      {
+        type: "codeBlock",
+        attrs: {language: "hot"},
+        content: [{type: "text", text: "x add(1, 2)\nx"}]
+      },
+      {
+        type: "table",
+        content: [
+          {
+            type: "tableRow",
+            content: [
+              {type: "tableHeader", content: [{type: "paragraph", content: [{type: "text", text: "Key"}]}]},
+              {type: "tableHeader", content: [{type: "paragraph", content: [{type: "text", text: "Status"}]}]}
+            ]
+          },
+          {
+            type: "tableRow",
+            content: [
+              {type: "tableCell", content: [{type: "paragraph", content: [{type: "text", text: "ENG-1"}]}]},
+              {type: "tableCell", content: [{type: "paragraph", content: [{type: "text", text: "Done"}]}]}
+            ]
+          }
+        ]
+      }
+    ]
+  }
+
+  expected join([
+    "Release Notes",
+    "Hello @Ada Lovelace\nSee https://acme.atlassian.net/browse/ENG-1",
+    "- Alpha\n  - Nested\n- Beta",
+    "2. Second\n3. Third",
+    "x add(1, 2)\nx",
+    "Key | Status\nENG-1 | Done"
+  ], "\n\n")
+  assert-eq(expected, ::adf/to-text(sample))
+}
+
+test-to-text-extras
+meta ["test"] fn () {
+  extras {
+    version: 1,
+    type: "doc",
+    content: [
+      {type: "panel", attrs: {panelType: "info", title: "Heads up"}, content: [{type: "paragraph", content: [{type: "text", text: "Check logs"}]}]},
+      {type: "rule"},
+      {
+        type: "taskList",
+        content: [
+          {type: "taskItem", attrs: {state: "DONE"}, content: [{type: "text", text: "Ship"}]},
+          {type: "taskItem", attrs: {state: "TODO"}, content: [{type: "text", text: "Verify"}]}
+        ]
+      },
+      {
+        type: "paragraph",
+        content: [
+          {type: "mention", attrs: {id: "acct-9"}},
+          {type: "text", text: " "},
+          {type: "status", attrs: {text: "IN PROGRESS"}},
+          {type: "text", text: " "},
+          {type: "emoji", attrs: {shortName: ":rocket:", text: "🚀"}}
+        ]
+      }
+    ]
+  }
+
+  rendered ::adf/to-text(extras)
+  assert(contains(rendered, "Heads up\n\nCheck logs"))
+  assert(contains(rendered, "---"))
+  assert(contains(rendered, "[x] Ship\n[ ] Verify"))
+  assert(contains(rendered, "@acct-9 IN PROGRESS 🚀"))
+}
+
+test-adf-builders-and-roundtrip
+meta ["test"] fn () {
+  p ::adf/paragraph("Hello")
+  assert-eq({type: "paragraph", content: [{type: "text", text: "Hello"}]}, p)
+
+  empty-p ::adf/paragraph("")
+  assert-eq({type: "paragraph", content: []}, empty-p, "empty paragraph never emits empty text node")
+
+  multiline ::adf/paragraph("Line 1\nLine 2")
+  assert-eq({
+    type: "paragraph",
+    content: [
+      {type: "text", text: "Line 1"},
+      {type: "hardBreak"},
+      {type: "text", text: "Line 2"}
+    ]
+  }, multiline)
+  assert-eq("Line 1\nLine 2", ::adf/to-text(multiline))
+
+  h ::adf/heading(9, "Title")
+  assert-eq(6, h.attrs.level, "heading level clamped to 6")
+
+  code ::adf/code-block("echo hi", "bash")
+  assert-eq({type: "codeBlock", attrs: {language: "bash"}, content: [{type: "text", text: "echo hi"}]}, code)
+  plain-code ::adf/code-block("x")
+  assert(not(in("attrs", keys(plain-code))))
+
+  built ::adf/doc([
+    ::adf/heading(2, "Summary"),
+    ::adf/paragraph([::adf/text("Status: "), ::adf/text("Ready", [{type: "strong"}])]),
+    ::adf/bullet-list(["Item A", "Item B"]),
+    ::adf/ordered-list(["First", "Second"])
+  ])
+  assert-eq(1, built.version)
+  assert-eq("doc", built.type)
+  assert-eq("Summary\n\nStatus: Ready\n\n- Item A\n- Item B\n\n1. First\n2. Second", ::adf/to-text(built))
+
+  rt ::adf/from-text("First paragraph\nwith line break\n\nSecond paragraph")
+  assert-eq("First paragraph\nwith line break\n\nSecond paragraph", ::adf/to-text(rt))
+}

@@ -1,0 +1,93 @@
+::jira::test::projects ns
+meta ["test"]
+
+::projects ::jira::projects
+
+test-project-request-builders
+meta ["test"] fn () {
+  lp0 ::projects/list-projects-request()
+  assert-eq("GET", lp0.method)
+  assert-eq("/rest/api/3/project/search", lp0.path)
+  assert-eq({}, lp0.query)
+
+  lp ::projects/list-projects-request({
+    query: "Platform",
+    status: ["live"],
+    maxResults: 25,
+    startAt: 0,
+    categoryId: null,
+    token: "secret"
+  })
+  assert-eq({query: "Platform", status: ["live"], maxResults: 25, startAt: 0}, lp.query)
+
+  gp ::projects/get-project-request("ENG", {expand: ["description", "lead"], properties: null})
+  assert-eq("GET", gp.method)
+  assert-eq("/rest/api/3/project/ENG", gp.path)
+  assert-eq({expand: ["description", "lead"]}, gp.query)
+
+  gp-int ::projects/get-project-request(10000)
+  assert-eq("/rest/api/3/project/10000", gp-int.path)
+
+  assert(is-err(::projects/get-project-request("  ")))
+}
+
+test-collect-project-pages
+meta ["test"] fn () {
+  pages {
+    "0": {startAt: 0, maxResults: 2, isLast: false, values: [{key: "ENG"}, {key: "OPS"}]},
+    "2": {startAt: 2, maxResults: 2, isLast: true, values: [{key: "SEC"}]}
+  }
+
+  fetch (start) { get(pages, Str(start)) }
+  assert-eq(["ENG", "OPS", "SEC"], map(::projects/collect-project-pages(fetch), %.key))
+  assert-eq(["ENG", "OPS"], map(::projects/collect-project-pages(fetch, 2), %.key))
+  assert-eq([], ::projects/collect-project-pages(fetch, 0))
+
+  failing (start) {
+    if(eq(start, 0), {startAt: 0, maxResults: 1, total: 3, values: [{key: "ENG"}]}, err("atlassian: HTTP 503: down"))
+  }
+
+  res ::projects/collect-project-pages(failing)
+  assert(is-err(res))
+  assert(contains(err-message(res), "down"))
+}
+
+test-statuses-and-issue-types-requests
+meta ["test"] fn () {
+  // Statuses: global vs project-scoped
+  s-global ::projects/list-statuses-request()
+  assert-eq("GET", s-global.method)
+  assert-eq("/rest/api/3/status", s-global.path)
+
+  s-proj ::projects/list-statuses-request("ENG")
+  assert-eq("GET", s-proj.method)
+  assert-eq("/rest/api/3/project/ENG/statuses", s-proj.path)
+
+  s-enc ::projects/list-statuses-request("A/B")
+  assert-eq("/rest/api/3/project/A%2FB/statuses", s-enc.path)
+  assert(is-err(::projects/list-statuses-request("")))
+
+  // Issue types: global vs project-scoped
+  it-global ::projects/list-issue-types-request()
+  assert-eq("GET", it-global.method)
+  assert-eq("/rest/api/3/issuetype", it-global.path)
+  assert-eq({}, it-global.query)
+
+  it-proj ::projects/list-issue-types-request({projectId: 10000, level: 0, token: "t"})
+  assert-eq("GET", it-proj.method)
+  assert-eq("/rest/api/3/issuetype/project", it-proj.path)
+  assert-eq({projectId: 10000, level: 0}, it-proj.query)
+
+  assert(is-err(::projects/list-issue-types-request({projectId: ""})))
+  assert(is-err(::projects/list-issue-types-request({projectId: null})))
+
+  // Blank credential rejected locally before any network call
+  bad ::projects/list-projects({token: ""})
+  assert(is-err(bad))
+  assert(contains(err-message(bad), "token"))
+
+  // Explicit null project option fails cleanly without runtime type error
+  bad-proj ::projects/list-statuses({project: null})
+  assert(is-err(bad-proj))
+  assert(contains(err-message(bad-proj), "project-id-or-key"))
+}

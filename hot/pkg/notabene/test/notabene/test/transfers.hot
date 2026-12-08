@@ -1,0 +1,285 @@
+::notabene::test::transfers ns
+meta ["test"]
+
+// Hermetic unit tests for ::notabene::transfers: no network calls.
+
+::api ::notabene::api
+::nb ::notabene
+::transfers ::notabene::transfers
+
+BLANK {access-token: ""}
+
+SAMPLE_PAYLOAD {
+  transactionRef: "wd-2026-0001",
+  transactionAsset: "ETH",
+  transactionAmount: "1000000000000000000",
+  originatorVASPdid: "did:ethr:0x1111111111111111111111111111111111111111",
+  beneficiaryVASPdid: "did:ethr:0x2222222222222222222222222222222222222222",
+  transactionBlockchainInfo: {
+    origin: "0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    destination: "0xbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+    txHash: null
+  },
+  notes: null
+}
+
+refused fn (result: Result, key: Str): Bool {
+  and(is-err(result), contains(err-message(result), key), contains(err-message(result), "blank or null"))
+}
+
+// ============================================================================
+// Request builders & validation
+// ============================================================================
+
+test-list-transfers-request
+meta ["test"] fn () {
+  spec ::transfers/list-transfers-request({
+    status: ["SENT", "ACK"],
+    fromDate: "2026-01-01T00:00:00Z",
+    toDate: null,
+    page: 0,
+    per_page: 25,
+    order: "createdAt:DESC"
+  }, "did:ethr:0xdefault")
+
+  assert-eq("GET", spec.method)
+  assert-eq("/tx/list", spec.path)
+  assert-eq("did:ethr:0xdefault", spec.query.vaspDID)
+  assert-eq(["SENT", "ACK"], spec.query.status)
+  assert-eq("2026-01-01T00:00:00Z", spec.query.fromDate)
+  assert(not(in("toDate", keys(spec.query))), "null query params dropped")
+  assert(is-null(spec.body))
+
+  qs ::api/query-string(spec.query)
+  assert(contains(qs, "status=SENT%2CACK"))
+  assert(contains(qs, "vaspDID=did%3Aethr%3A0xdefault"))
+
+  // Explicit vaspDID is never overwritten by default
+  explicit ::transfers/list-transfers-request({vaspDID: "did:ethr:0xexplicit"}, "did:ethr:0xdefault")
+  assert-eq("did:ethr:0xexplicit", explicit.query.vaspDID)
+
+  // Validation guards
+  assert(is-err(::transfers/list-transfers-request({page: -1})))
+  assert(is-err(::transfers/list-transfers-request({per_page: 0})))
+  assert(is-err(::transfers/list-transfers-request({resultsPerPage: 0})))
+}
+
+test-get-transfer-request
+meta ["test"] fn () {
+  spec ::transfers/get-transfer-request("7e81cb52-7e32-430c-9130-4c0c59d97640")
+  assert-eq("GET", spec.method)
+  assert-eq("/tx/info", spec.path)
+  assert-eq("7e81cb52-7e32-430c-9130-4c0c59d97640", spec.query.id)
+  assert(is-null(spec.body))
+
+  with-decrypt ::transfers/get-transfer-request("tx-1", {decrypt: true, unused: null})
+  assert-eq({decrypt: true, id: "tx-1"}, with-decrypt.query)
+
+  assert(is-err(::transfers/get-transfer-request("")))
+  assert(is-err(::transfers/get-transfer-request("   ")))
+}
+
+test-validate-and-create-transfer-requests
+meta ["test"] fn () {
+  vspec ::transfers/validate-transfer-request(SAMPLE_PAYLOAD)
+  assert-eq("POST", vspec.method)
+  assert-eq("/tx/validate/full", vspec.path)
+  assert(not(in("notes", keys(vspec.body))), "top-level null dropped")
+  assert(not(in("txHash", keys(vspec.body.transactionBlockchainInfo))), "nested null dropped")
+
+  cspec ::transfers/create-transfer-request(SAMPLE_PAYLOAD)
+  assert-eq("POST", cspec.method)
+  assert-eq("/tx/create", cspec.path)
+  assert-eq("wd-2026-0001", cspec.body.transactionRef)
+  assert(not(in("notes", keys(cspec.body))))
+
+  // Default vasp-did fills originatorVASPdid when omitted
+  no-did {
+    transactionAsset: "USDC",
+    transactionAmount: "500000000",
+    beneficiaryVASPdid: "did:ethr:0x2222"
+  }
+
+  filled ::transfers/create-transfer-request(no-did, "did:ethr:0xctxvasp")
+  assert-eq("did:ethr:0xctxvasp", filled.body.originatorVASPdid)
+
+  // Missing required fields fail without echoing PII
+  no-asset ::transfers/create-transfer-request({
+    transactionAmount: "100",
+    originatorVASPdid: "did:ethr:0x1",
+    originator: {firstName: "SecretAda"}
+  })
+  assert(is-err(no-asset))
+  assert(not(contains(err-message(no-asset), "SecretAda")), "validation error never echoes PII")
+
+  assert(is-err(::transfers/create-transfer-request({transactionAsset: "ETH", originatorVASPdid: "did:ethr:0x1"})))
+  assert(is-err(::transfers/create-transfer-request({transactionAsset: "ETH", transactionAmount: "   ", originatorVASPdid: "did:ethr:0x1"})))
+  assert(is-err(::transfers/create-transfer-request({transactionAsset: "ETH", transactionAmount: "100"})))
+  assert(is-err(::transfers/validate-transfer-request({})))
+}
+
+test-lifecycle-action-requests
+meta ["test"] fn () {
+  approve ::transfers/approve-transfer-request("tx-approve-1")
+  assert-eq("POST", approve.method)
+  assert-eq("/tx/approve", approve.path)
+  assert-eq({id: "tx-approve-1"}, approve.body)
+
+  confirm ::transfers/confirm-transfer-request("tx-confirm-1")
+  assert-eq("POST", confirm.method)
+  assert-eq("/tx/confirm", confirm.path)
+  assert-eq({id: "tx-confirm-1"}, confirm.query)
+  assert(is-null(confirm.body))
+
+  decline-no-reason ::transfers/decline-transfer-request("tx-dec-1")
+  assert-eq("POST", decline-no-reason.method)
+  assert-eq("/tx/decline", decline-no-reason.path)
+  assert-eq({id: "tx-dec-1"}, decline-no-reason.body)
+
+  decline-reason ::transfers/decline-transfer-request("tx-dec-1", "SANCTION_SCREENING")
+  assert-eq({id: "tx-dec-1", reason: "SANCTION_SCREENING"}, decline-reason.body)
+
+  reject ::transfers/reject-transfer-request("tx-rej-1", "BENEFICIARY_ADDRESS")
+  assert-eq("POST", reject.method)
+  assert-eq("/tx/reject", reject.path)
+  assert-eq({id: "tx-rej-1", reason: "BENEFICIARY_ADDRESS"}, reject.body)
+
+  cancel-no-reason ::transfers/cancel-transfer-request("tx-can-1")
+  assert-eq("POST", cancel-no-reason.method)
+  assert-eq("/tx/cancel", cancel-no-reason.path)
+  assert-eq({id: "tx-can-1"}, cancel-no-reason.body)
+
+  cancel-reason ::transfers/cancel-transfer-request("tx-can-1", "CANCELED_BY_INITIATOR")
+  assert-eq({id: "tx-can-1", reason: "CANCELED_BY_INITIATOR"}, cancel-reason.body)
+
+  // Blank IDs & blank explicit reasons fail locally
+  assert(is-err(::transfers/approve-transfer-request("")))
+  assert(is-err(::transfers/confirm-transfer-request("  ")))
+  assert(is-err(::transfers/decline-transfer-request("")))
+  assert(is-err(::transfers/decline-transfer-request("tx-1", "  ")))
+  assert(is-err(::transfers/reject-transfer-request("")))
+  assert(is-err(::transfers/reject-transfer-request("tx-1", "")))
+  assert(is-err(::transfers/cancel-transfer-request(" ")))
+  assert(is-err(::transfers/cancel-transfer-request("tx-1", " ")))
+}
+
+// ============================================================================
+// Response normalization & lifecycle predicates
+// ============================================================================
+
+test-parse-transfer-and-predicates
+meta ["test"] fn () {
+  raw-tx {
+    id: "7e81cb52-7e32-430c-9130-4c0c59d97640",
+    transactionRef: "wd-2026-0001",
+    status: "ACCEPTED",
+    transactionType: "TRAVELRULE",
+    transactionAsset: "ETH",
+    transactionAmount: "1000000000000000000",
+    chargedQuantity: 1,
+    originatorVASPdid: "did:ethr:0x1111",
+    beneficiaryVASPdid: "did:ethr:0x2222",
+    originatorVASPname: "Alpha VASP",
+    beneficiaryVASPname: "Beta VASP",
+    transactionBlockchainInfo: {
+      origin: "0xaaa",
+      destination: "0xbbb",
+      txHash: "0xdeadbeef"
+    },
+    isTest: false,
+    createdAt: "2026-01-01T10:00:00.000Z",
+    updatedAt: "2026-01-01T10:05:00.000Z"
+  }
+
+  parsed ::transfers/parse-transfer(raw-tx)
+  assert-eq("7e81cb52-7e32-430c-9130-4c0c59d97640", parsed.id)
+  assert-eq("wd-2026-0001", parsed.transaction-ref)
+  assert-eq("ACCEPTED", parsed.status)
+  assert-eq("TRAVELRULE", parsed.type)
+  assert-eq("ETH", parsed.asset)
+  assert-eq("1000000000000000000", parsed.amount)
+  assert-eq(1, parsed.charged-quantity)
+  assert-eq("did:ethr:0x1111", parsed.originator-vasp-did)
+  assert-eq("did:ethr:0x2222", parsed.beneficiary-vasp-did)
+  assert-eq("Alpha VASP", parsed.originator-vasp-name)
+  assert-eq("Beta VASP", parsed.beneficiary-vasp-name)
+  assert-eq("0xaaa", parsed.origin-address)
+  assert-eq("0xbbb", parsed.destination-address)
+  assert-eq("0xdeadbeef", parsed.tx-hash)
+  assert-eq(false, parsed.is-test)
+  assert-eq(false, parsed.open)
+  assert-eq(true, parsed.terminal)
+  assert-eq(true, parsed.accepted)
+  assert-eq(false, parsed.halted)
+
+  // Unwraps webhook envelope {payload: {transaction: ...}}
+  wrapped ::transfers/parse-transfer({
+    message: "notification.transactionUpdated",
+    payload: {transaction: {...raw-tx, status: "SENT"}}
+  })
+  assert-eq("SENT", wrapped.status)
+  assert-eq(true, wrapped.open)
+  assert-eq(false, wrapped.terminal)
+
+  // Non-Map input safely returns normalized empty record
+  empty ::transfers/parse-transfer(null)
+  assert(is-null(empty.id))
+  assert-eq({}, empty.raw)
+
+  // Predicates
+  assert(::transfers/is-open({status: "NEW"}))
+  assert(::transfers/is-open({status: "SENT"}))
+  assert(::transfers/is-open({status: "ACK"}))
+  assert(::transfers/is-open({status: "INCOMPLETE"}))
+  assert(not(::transfers/is-open({status: "ACCEPTED"})))
+
+  assert(::transfers/is-accepted({status: "ACCEPTED"}))
+  assert(::transfers/is-terminal({status: "ACCEPTED"}))
+  assert(not(::transfers/is-halted({status: "ACCEPTED"})))
+
+  assert(::transfers/is-halted({status: "DECLINED"}))
+  assert(::transfers/is-halted({status: "REJECTED"}))
+  assert(::transfers/is-halted({status: "CANCELLED"}))
+  assert(::transfers/is-terminal({status: "REJECTED"}))
+  assert(not(::transfers/is-accepted({status: "REJECTED"})))
+}
+
+// ============================================================================
+// Opts reach every transfer function & root re-exports
+// ============================================================================
+
+test-opts-reach-every-transfer-function
+meta ["test"] fn () {
+  assert(refused(::transfers/list-transfers({}, BLANK), "access-token"))
+  assert(refused(::transfers/list-all-transfers({}, 5, BLANK), "access-token"))
+  assert(refused(::transfers/get-transfer("tx-1", BLANK), "access-token"))
+  assert(refused(::transfers/validate-transfer(SAMPLE_PAYLOAD, BLANK), "access-token"))
+  assert(refused(::transfers/create-transfer(SAMPLE_PAYLOAD, BLANK), "access-token"))
+  assert(refused(::transfers/approve-transfer("tx-1", BLANK), "access-token"))
+  assert(refused(::transfers/decline-transfer("tx-1", "OTHER", BLANK), "access-token"))
+  assert(refused(::transfers/reject-transfer("tx-1", "OTHER", BLANK), "access-token"))
+  assert(refused(::transfers/confirm-transfer("tx-1", BLANK), "access-token"))
+  assert(refused(::transfers/cancel-transfer("tx-1", null, BLANK), "access-token"))
+
+  // Top-level convenience re-exports
+  assert(refused(::nb/list-transfers({}, BLANK), "access-token"))
+  assert(refused(::nb/list-all-transfers({}, 5, BLANK), "access-token"))
+  assert(refused(::nb/get-transfer("tx-1", BLANK), "access-token"))
+  assert(refused(::nb/validate-transfer(SAMPLE_PAYLOAD, BLANK), "access-token"))
+  assert(refused(::nb/create-transfer(SAMPLE_PAYLOAD, BLANK), "access-token"))
+  assert(refused(::nb/approve-transfer("tx-1", BLANK), "access-token"))
+  assert(refused(::nb/decline-transfer("tx-1", null, BLANK), "access-token"))
+  assert(refused(::nb/reject-transfer("tx-1", null, BLANK), "access-token"))
+  assert(refused(::nb/confirm-transfer("tx-1", BLANK), "access-token"))
+  assert(refused(::nb/cancel-transfer("tx-1", null, BLANK), "access-token"))
+}
+
+test-blank-ids-err-before-sending
+meta ["test"] fn () {
+  assert(is-err(::transfers/get-transfer("")))
+  assert(is-err(::transfers/approve-transfer(" ")))
+  assert(is-err(::transfers/decline-transfer("")))
+  assert(is-err(::transfers/reject-transfer("  ")))
+  assert(is-err(::transfers/confirm-transfer("")))
+  assert(is-err(::transfers/cancel-transfer("")))
+}

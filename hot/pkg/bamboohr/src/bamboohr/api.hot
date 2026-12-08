@@ -1,0 +1,1087 @@
+::bamboohr::api ns
+meta {
+    ctx: {
+        "bamboohr.api.key": {required: false},
+        "bamboohr.subdomain": {required: false, secret: false},
+        "bamboohr.base.url": {required: false, secret: false}
+    },
+    doc: """
+    Transport for the BambooHR REST API v1 (`https://api.bamboohr.com/api/gateway.php/{subdomain}/v1`).
+
+    Handles HTTP Basic auth (`base64("{api-key}:x")`), `Accept: application/json`,
+    strict `Content-Type: application/json` (BambooHR rejects charset parameters as
+    malformed XML), null-compacted JSON bodies, `X-BambooHR-Error-Message` header
+    extraction, PII redaction in `HttpError`, `Retry-After` parsing, page-number
+    pagination helpers for paginated endpoints, and the `call` escape hatch.
+
+    **No silent retries.** Nothing in this package retries or sleeps. Check
+    `is-retryable` (HTTP 408, 429, 500, 502, 503, 504) and `retry-after`, and let a
+    handler or schedule `retry` policy back off.
+
+    **Per-call credentials.** Every API-calling function accepts an optional
+    trailing `opts` Map (`api-key`, `subdomain`, `base-url`), resolved by `resolve`:
+    `opts` wins over context variables, and nothing from `opts` is written to ctx.
+    An explicit blank or null credential in `opts` returns `Err` and never falls
+    back to context. A per-call `base-url` requires a per-call `api-key` so context
+    secrets are never sent to a custom URL.
+    """
+}
+
+::ctx ::hot::ctx
+::uri ::hot::uri
+::re ::hot::regex
+::b64 ::hot::base64
+
+is-ok-response ::hot::http/is-ok-response
+HttpRequest ::hot::http/HttpRequest
+HttpResponse ::hot::http/HttpResponse
+
+USER_AGENT
+meta {
+    doc: """
+    User-Agent header sent on every outgoing BambooHR API request.
+
+    **Example**
+
+    ```hot
+    ::bamboohr::api/USER_AGENT  // "hot-dev-bamboohr/0.1.0"
+    ```
+    """
+}
+"hot-dev-bamboohr/0.1.0"
+
+GATEWAY_HOST
+meta {
+    doc: """
+    Default BambooHR REST API gateway prefix before `/{subdomain}/v1`.
+
+    **Example**
+
+    ```hot
+    ::bamboohr::api/GATEWAY_HOST  // "https://api.bamboohr.com/api/gateway.php"
+    ```
+    """
+}
+"https://api.bamboohr.com/api/gateway.php"
+
+MAX_PAGES
+meta {
+    doc: """
+    Safety stop for `collect-pages` so a broken pagination loop cannot run forever.
+
+    **Example**
+
+    ```hot
+    ::bamboohr::api/MAX_PAGES  // 1000
+    ```
+    """
+}
+1000
+
+RETRYABLE_STATUSES
+meta {
+    doc: """
+    HTTP status codes considered transient and safe to retry by callers:
+    408, 429, 500, 502, 503, and 504.
+
+    **Example**
+
+    ```hot
+    in(429, ::bamboohr::api/RETRYABLE_STATUSES)  // true
+    ```
+    """
+}
+[408, 429, 500, 502, 503, 504]
+
+// Normalized (lowercase, `-` and `_` stripped) field names redacted from HttpError.
+SENSITIVE_KEYS
+meta {no-doc: true}
+[
+  "ssn",
+  "sin",
+  "tin",
+  "ein",
+  "nin",
+  "socialsecuritynumber",
+  "socialsecurity",
+  "taxid",
+  "nationalid",
+  "passportnumber",
+  "driverslicense",
+  "dob",
+  "dateofbirth",
+  "birthdate",
+  "birthday",
+  "email",
+  "workemail",
+  "homeemail",
+  "personalemail",
+  "emailaddress",
+  "phone",
+  "phonenumber",
+  "homephone",
+  "workphone",
+  "mobilephone",
+  "cellphone",
+  "phoneextension",
+  "workphoneextension",
+  "emergencycontactphone",
+  "salary",
+  "payrate",
+  "rate",
+  "compensation",
+  "annualsalary",
+  "hourlyrate",
+  "wage",
+  "bonus",
+  "commission",
+  "bankaccount",
+  "accountnumber",
+  "routingnumber",
+  "iban",
+  "secret",
+  "privatekey",
+  "apikey",
+  "authorization",
+  "password",
+  "token",
+  "cookie",
+  "setcookie",
+  "xbamboohrsignature"
+]
+
+SENSITIVE_HEADERS
+meta {no-doc: true}
+["authorization", "cookie", "set-cookie", "x-api-key", "x-bamboohr-signature"]
+
+// ---------------------------------------------------------------------------
+// Headers & helpers
+// ---------------------------------------------------------------------------
+
+non-blank
+meta {no-doc: true}
+fn (value: Any): Str? {
+  if(is-str(value), if(is-empty(trim(value)), null, trim(value)), null)
+}
+
+header
+meta {
+    doc: """
+    Case-insensitive lookup of `name` in an HTTP `headers` Map. Returns the
+    trimmed string value when found, or `null` when absent.
+
+    **Example**
+
+    ```hot
+    ::bamboohr::api/header({"X-BambooHR-Error-Message": "Invalid field"}, "x-bamboohr-error-message")
+    // "Invalid field"
+    ```
+    """
+}
+fn (headers: Map, name: Str): Str? {
+  cond {
+    not(is-map(headers)) => { null }
+    => {
+      target lowercase(trim(name))
+      found find-first(keys(headers), (k) { eq(lowercase(Str(k)), target) })
+      cond {
+        is-null(found) => { null }
+        => {
+          val get(headers, found)
+          if(is-null(val), null, trim(Str(val)))
+        }
+      }
+    }
+  }
+}
+
+parse-int
+meta {
+    doc: """
+    Parse an `Int` from an `Int` or a decimal-digit `Str`; returns `null` for
+    anything else without failing.
+
+    **Example**
+
+    ```hot
+    ::bamboohr::api/parse-int("30")  // 30
+    ::bamboohr::api/parse-int("later")  // null
+    ```
+    """
+}
+fn (value: Any): Int? {
+  cond {
+    is-int(value) => { value }
+    not(is-str(value)) => { null }
+    ::re/is-match(trim(value), "^-?[0-9]{1,15}$") => { Int(trim(value)) }
+    => { null }
+  }
+}
+
+// ---------------------------------------------------------------------------
+// PII & secret redaction
+// ---------------------------------------------------------------------------
+
+redact-text
+meta {
+    doc: """
+    Redact potential HR PII in free text so `HttpError` messages and headers
+    are safe to log: emails become `[redacted-email]`, and currency/salary
+    amounts, phone numbers, SSNs, dates of birth, and 4+ character digit runs
+    become `[redacted]`. Three-digit HTTP status codes are preserved.
+
+    **Example**
+
+    ```hot
+    ::bamboohr::api/redact-text("SSN 123-45-6789, jane@acme.com, $120,000.00")
+    // "SSN [redacted], [redacted-email], [redacted]"
+    ```
+    """
+}
+fn (msg: Str): Str {
+  msg
+    |> ::re/replace-all("[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\\.[A-Za-z]{2,}", "[redacted-email]")
+    |> ::re/replace-all("[$€£]\\s*[0-9][0-9,]*(?:\\.[0-9]{1,2})?", "[redacted]")
+    |> ::re/replace-all("(?:\\+?[0-9]{1,3}[\\s.-]?)?\\([0-9]{3}\\)[\\s.-]?[0-9]{3}[\\s.-]?[0-9]{4}", "[redacted]")
+    |> ::re/replace-all("[0-9]{1,3}(?:,[0-9]{3})+(?:\\.[0-9]+)?", "[redacted]")
+    |> ::re/replace-all("\\+?[0-9][0-9 ./-]{2,}[0-9]", "[redacted]")
+}
+
+is-sensitive-key
+meta {
+    doc: """
+    True when `key` matches an HR PII or credential field name in any casing
+    or punctuation (`ssn`, `dateOfBirth`, `work_email`, `mobilePhone`,
+    `payRate`, `salary`, `privateKey`, `api-key`, ...).
+
+    **Example**
+
+    ```hot
+    ::bamboohr::api/is-sensitive-key("dateOfBirth")  // true
+    ::bamboohr::api/is-sensitive-key("pay_rate")  // true
+    ::bamboohr::api/is-sensitive-key("department")  // false
+    ```
+    """
+}
+fn (key: Any): Bool {
+  normalized lowercase(Str(key))
+    |> ::re/replace-all("[-_]", "")
+  in(normalized, SENSITIVE_KEYS)
+}
+
+redact
+meta {
+    doc: """
+    Recursively redact HR PII and secrets from a decoded error payload: values
+    under sensitive keys become `"[redacted]"`, and other strings pass through
+    `redact-text`.
+
+    **Example**
+
+    ```hot
+    ::bamboohr::api/redact({firstName: "Jane", ssn: "123-45-6789", salary: "120000"})
+    // {firstName: "Jane", ssn: "[redacted]", salary: "[redacted]"}
+    ```
+    """
+}
+fn (value: Any): Any {
+  cond {
+    is-map(value) => {
+      reduce(keys(value), (acc, k) {
+        v get(value, k)
+        assoc(acc, k, if(and(is-sensitive-key(k), is-some(v)), "[redacted]", redact(v)))
+      }, {})
+    }
+
+    is-vec(value) => { map(value, (item) { redact(item) }) }
+    is-str(value) => { redact-text(value) }
+    => { value }
+  }
+}
+
+redact-headers
+meta {no-doc: true}
+fn (headers: Map): Map {
+  cond {
+    not(is-map(headers)) => { {} }
+    => {
+      reduce(keys(headers), (acc, k) {
+        low lowercase(Str(k))
+        v get(headers, k)
+        safe cond {
+          and(in(low, SENSITIVE_HEADERS), is-some(v)) => { "[redacted]" }
+          and(eq(low, "x-bamboohr-error-message"), is-str(v)) => { redact-text(v) }
+          => { v }
+        }
+
+        assoc(acc, k, safe)
+      }, {})
+    }
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Errors
+// ---------------------------------------------------------------------------
+
+HttpError
+meta {
+    doc: """
+    A non-2xx BambooHR HTTP response with PII and secrets redacted.
+
+    - `status`: HTTP status code (400, 401, 403, 404, 429, 503, ...)
+    - `error-header`: redacted `X-BambooHR-Error-Message` header when present
+    - `retry-after`: parsed `Retry-After` delay in seconds, or `null`
+    - `message`: one readable line, e.g.
+      `"bamboohr: HTTP 400: Couldn't find jobTitle"`
+    - `headers`, `body`: response headers and decoded body with PII redacted
+
+    **Example**
+
+    ```hot
+    resp ::hot::http/HttpResponse({status: 400, headers: {"x-bamboohr-error-message": "Invalid field"}, body: ""})
+    err-val ::bamboohr::api/HttpError(resp)
+    err-val.message  // "bamboohr: HTTP 400: Invalid field"
+    ```
+    """
+}
+type {
+    status: Int,
+    headers: Map,
+    body: Any,
+    message: Str,
+    error-header: Str?,
+    retry-after: Int?
+}
+
+decode-body
+meta {no-doc: true}
+fn (body: Any): Any {
+  cond {
+    is-bytes(body) => {
+      raw Str(body)
+      trimmed trim(raw)
+      cond {
+        or(starts-with(trimmed, "{"), starts-with(trimmed, "[")) => {
+          parsed from-json(trimmed)
+          if(is-err(parsed), raw, parsed)
+        }
+        => { raw }
+      }
+    }
+
+    is-str(body) => {
+      trimmed trim(body)
+      cond {
+        or(starts-with(trimmed, "{"), starts-with(trimmed, "[")) => {
+          parsed from-json(trimmed)
+          if(is-err(parsed), body, parsed)
+        }
+        => { body }
+      }
+    }
+    => { body }
+  }
+}
+
+extract-body-error
+meta {no-doc: true}
+fn (body: Any): Str? {
+  cond {
+    is-map(body) => {
+      raw-errors get(body, "errors")
+      listed cond {
+        is-vec(raw-errors) => {
+          parts filter(map(raw-errors, (item) {
+            cond {
+              is-str(item) => { non-blank(item) }
+              is-map(item) => { or(non-blank(get(item, "error")), non-blank(get(item, "message"))) }
+              => { null }
+            }
+          }), is-some)
+          if(is-empty(parts), null, join(parts, "; "))
+        }
+        => { null }
+      }
+
+      or(listed, or(non-blank(get(body, "message")), non-blank(get(body, "error"))))
+    }
+
+    is-str(body) => {
+      trimmed non-blank(body)
+      cond {
+        is-null(trimmed) => { null }
+        gt(length(trimmed), 200) => { `${slice(trimmed, 0, 200)}...` }
+        => { trimmed }
+      }
+    }
+
+    => { null }
+  }
+}
+
+error-message
+meta {
+    doc: """
+    Format a readable, PII-redacted error line for an HTTP failure. Prefers
+    BambooHR's `X-BambooHR-Error-Message` header over body details because
+    BambooHR often returns an empty body on 4xx/5xx responses.
+
+    **Example**
+
+    ```hot
+    ::bamboohr::api/error-message(400, "Invalid field", "")
+    // "bamboohr: HTTP 400: Invalid field"
+    ```
+    """
+}
+fn (status: Int, error-header: Str?, body: Any): Str {
+  detail or(non-blank(error-header), or(extract-body-error(body), "no error details"))
+  `bamboohr: HTTP ${status}: ${redact-text(detail)}`
+}
+
+HttpResponse -> HttpError
+meta {
+    doc: """
+    Coerce a non-2xx `HttpResponse` into a PII-redacted `HttpError`, extracting
+    `X-BambooHR-Error-Message` and `Retry-After` case-insensitively.
+
+    **Example**
+
+    ```hot
+    resp ::hot::http/HttpResponse({status: 429, headers: {"Retry-After": "15"}, body: ""})
+    ::bamboohr::api/HttpError(resp).retry-after  // 15
+    ```
+    """
+}
+fn (response: HttpResponse): HttpError {
+  headers or(response.headers, {})
+  raw-err-hdr header(headers, "x-bamboohr-error-message")
+  err-hdr if(is-null(non-blank(raw-err-hdr)), null, redact-text(raw-err-hdr))
+  body redact(decode-body(response.body))
+  safe-headers redact-headers(headers)
+  ra parse-int(header(headers, "retry-after"))
+  HttpError({
+    status: response.status,
+    headers: safe-headers,
+    body: body,
+    message: error-message(response.status, err-hdr, body),
+    error-header: err-hdr,
+    retry-after: if(and(is-some(ra), gte(ra, 0)), ra, null)
+  })
+}
+
+plain-error
+meta {no-doc: true}
+fn (error: Result): Any {
+  payload if(is-err(error), err-value(error), error)
+  if(or(is-null(payload), is-str(payload)), payload, untype(payload))
+}
+
+error-status
+meta {
+    doc: """
+    HTTP status code from an `HttpError`, `HttpResponse`, or `Result.Err`
+    wrapping one; returns `null` for transport errors.
+
+    **Example**
+
+    ```hot
+    ::bamboohr::api/error-status(err({status: 429}))  // 429
+    ::bamboohr::api/error-status(err("connection refused"))  // null
+    ```
+    """
+}
+fn (error: Result): Int? {
+  payload plain-error(error)
+  if(is-map(payload), get(payload, "status"), null)
+}
+
+retry-after
+meta {
+    doc: """
+    Extract the `Retry-After` delay in seconds from an `HttpError`,
+    `HttpResponse`, `Result.Err`, or raw header value; returns `null` when
+    absent or non-numeric.
+
+    **Example**
+
+    ```hot
+    ::bamboohr::api/retry-after(err({status: 429, retry-after: 12}))  // 12
+    ::bamboohr::api/retry-after("30")  // 30
+    ```
+    """
+}
+fn (error: Result): Int? {
+  payload plain-error(error)
+  parsed cond {
+    is-map(payload) => {
+      direct get(payload, "retry-after")
+      cond {
+        is-some(direct) => { parse-int(direct) }
+        is-map(get(payload, "headers")) => { parse-int(header(get(payload, "headers"), "retry-after")) }
+        => { null }
+      }
+    }
+    => { parse-int(payload) }
+  }
+
+  if(and(is-some(parsed), gte(parsed, 0)), parsed, null)
+}
+
+is-retryable
+meta {
+    doc: """
+    True when a failed BambooHR call is transient and worth retrying: HTTP 408,
+    429, 500, 502, 503, or 504.
+
+    **Example**
+
+    ```hot
+    ::bamboohr::api/is-retryable(err({status: 429}))  // true
+    ::bamboohr::api/is-retryable(err({status: 400}))  // false
+    ```
+    """
+}
+fn (error: Result): Bool {
+  status error-status(error)
+  and(is-some(status), in(status, RETRYABLE_STATUSES))
+}
+
+// ---------------------------------------------------------------------------
+// Auth & configuration resolution
+// ---------------------------------------------------------------------------
+
+RequestOptions
+meta {
+    doc: """
+    Per-call credentials and endpoint options accepted as the optional trailing
+    argument of every API-calling function. A plain Map with the same keys also
+    works.
+
+    - `api-key`: overrides `bamboohr.api.key` for this call (masked in call records)
+    - `subdomain`: overrides `bamboohr.subdomain` (e.g. `"acme"` for `acme.bamboohr.com`)
+    - `base-url`: overrides `bamboohr.base.url` for a proxy or custom gateway;
+      requires `api-key` in the same `opts` so context secrets never leak
+
+    **Example**
+
+    ```hot
+    opts ::bamboohr::api/RequestOptions({api-key: "tenant-key", subdomain: "acme"})
+    opts.subdomain  // "acme"
+    ```
+    """
+}
+type {
+    api-key: Str?,
+    subdomain: Str?,
+    base-url: Str?
+}
+
+normalize-base-url
+meta {
+    doc: """
+    Trim whitespace and trailing slashes from a base URL.
+
+    **Example**
+
+    ```hot
+    ::bamboohr::api/normalize-base-url("https://api.bamboohr.com/api/gateway.php/acme/v1/")
+    // "https://api.bamboohr.com/api/gateway.php/acme/v1"
+    ```
+    """
+}
+fn (url: Str): Str {
+  ::re/replace-all(trim(url), "/+$", "")
+}
+
+default-base-url
+meta {
+    doc: """
+    Build the BambooHR REST API v1 base URL for a company `subdomain`
+    (`https://api.bamboohr.com/api/gateway.php/{subdomain}/v1`). Returns `Err`
+    when `subdomain` contains invalid characters such as dots or slashes.
+
+    **Example**
+
+    ```hot
+    ::bamboohr::api/default-base-url("acme")
+    // "https://api.bamboohr.com/api/gateway.php/acme/v1"
+    ```
+    """
+}
+fn (subdomain: Str): Str {
+  sub-val trim(subdomain)
+  cond {
+    not(::re/is-match(sub-val, "^[A-Za-z0-9][A-Za-z0-9_-]*$")) => {
+      err(`bamboohr: invalid subdomain '${subdomain}'. Pass only the company subdomain (e.g. "acme" for acme.bamboohr.com).`)
+    }
+    => { `${GATEWAY_HOST}/${sub-val}/v1` }
+  }
+}
+
+resolve-url-template
+meta {no-doc: true}
+fn (raw-url: Str, subdomain: Str?): Str {
+  cleaned normalize-base-url(raw-url)
+  low lowercase(cleaned)
+  cond {
+    not(or(starts-with(low, "https://"), starts-with(low, "http://"))) => {
+      err("bamboohr: base-url must start with https:// or http://.")
+    }
+
+    contains(cleaned, "{subdomain}") => {
+      cond {
+        is-null(subdomain) => {
+          err("bamboohr: base-url contains {subdomain} but no subdomain is configured. Set bamboohr.subdomain or pass {subdomain: ...} in opts.")
+        }
+        => {
+          validated default-base-url(subdomain)
+          if(is-err(validated), validated, ::re/replace-all(cleaned, "\\{subdomain\\}", trim(subdomain)))
+        }
+      }
+    }
+
+    => { cleaned }
+  }
+}
+
+auth-header
+meta {
+    doc: """
+    BambooHR HTTP Basic auth header: the API key as the username and `"x"` as
+    the password (`Basic base64("{api-key}:x")`).
+
+    **Example**
+
+    ```hot
+    ::bamboohr::api/auth-header("test-api-key")  // "Basic dGVzdC1hcGkta2V5Ong="
+    ```
+    """
+}
+fn (api-key: Str): Str {
+  credentials `${api-key}:x`
+  `Basic ${::b64/encode(Bytes(credentials))}`
+}
+
+blank-credential
+meta {
+    doc: """
+    Return the first key in `names` that is present in `opts` with a blank or
+    null value, else `null`. Explicit blank credentials always return `Err`
+    rather than silently falling back to context variables.
+
+    **Example**
+
+    ```hot
+    ::bamboohr::api/blank-credential({api-key: "  "}, ["api-key", "subdomain"])  // "api-key"
+    ::bamboohr::api/blank-credential({}, ["api-key", "subdomain"])  // null
+    ```
+    """
+}
+fn (opts: Map, names: Vec): Str? {
+  find-first(names, (name) { and(in(name, keys(opts)), is-null(non-blank(get(opts, name)))) })
+}
+
+resolve-from
+meta {
+    doc: """
+    Pure credential and base-URL resolver: merges `options` over `ctx-values`
+    (`bamboohr.api.key`, `bamboohr.subdomain`, `bamboohr.base.url`) and returns
+    `{api-key, subdomain, base-url}`.
+
+    Returns `Err` when:
+    - `api-key`, `subdomain`, or `base-url` is explicitly present in `options`
+      with a blank or null value (never falls back to context)
+    - `base-url` is set in `options` without `api-key` in `options` (context
+      credentials are never sent to a per-call URL)
+    - no API key is configured
+    - no `subdomain` or `base-url` is configured, or `subdomain` is invalid
+
+    **Example**
+
+    ```hot
+    ::bamboohr::api/resolve-from({}, {"bamboohr.api.key": "k", "bamboohr.subdomain": "acme"}).base-url
+    // "https://api.bamboohr.com/api/gateway.php/acme/v1"
+    ```
+    """
+}
+fn (options: Map, ctx-values: Map): Map {
+  blank blank-credential(options, ["api-key", "subdomain", "base-url"])
+  opt-key non-blank(get(options, "api-key"))
+  opt-sub non-blank(get(options, "subdomain"))
+  opt-url non-blank(get(options, "base-url"))
+  ctx-key non-blank(get(ctx-values, "bamboohr.api.key"))
+  ctx-sub non-blank(get(ctx-values, "bamboohr.subdomain"))
+  ctx-url non-blank(get(ctx-values, "bamboohr.base.url"))
+  api-key or(opt-key, ctx-key)
+  subdomain or(opt-sub, ctx-sub)
+
+  cond {
+    is-some(blank) => {
+      err(`bamboohr: ${blank} is in the call's opts but is blank or null. Pass a value, or leave ${blank} out to use context variables.`)
+    }
+
+    and(is-some(opt-url), is-null(opt-key)) => {
+      err("bamboohr: base-url is in the call's opts without api-key. Pass api-key with it. Context credentials are never sent to a per-call URL.")
+    }
+
+    is-null(api-key) => {
+      err("bamboohr: bamboohr.api.key is not set. Add your BambooHR API key in Context Variables, or pass {api-key: ...} in the call's opts.")
+    }
+
+    => {
+      resolved-url cond {
+        is-some(opt-url) => { resolve-url-template(opt-url, subdomain) }
+        is-some(opt-sub) => { default-base-url(opt-sub) }
+        is-some(ctx-url) => { resolve-url-template(ctx-url, subdomain) }
+        is-some(ctx-sub) => { default-base-url(ctx-sub) }
+        => {
+          err("bamboohr: bamboohr.subdomain is not set. Add your BambooHR company subdomain in Context Variables, or pass {subdomain: ...} in the call's opts.")
+        }
+      }
+
+      cond {
+        is-err(resolved-url) => { resolved-url }
+        => { {api-key: api-key, subdomain: subdomain, base-url: resolved-url} }
+      }
+    }
+  }
+}
+
+resolve
+meta {
+    ctx: {
+        "bamboohr.api.key": {required: false},
+        "bamboohr.subdomain": {required: false, secret: false},
+        "bamboohr.base.url": {required: false, secret: false}
+    },
+    doc: """
+    Resolve `{api-key, subdomain, base-url}` for one call from `options` over
+    the context variables (see `resolve-from`). Marks credentials with
+    `::hot::ctx/mark-secret` so call records mask them, and never writes to ctx.
+
+    **Example**
+
+    ```hot
+    creds ::bamboohr::api/resolve({api-key: "tenant-key", subdomain: "acme"})
+    creds.base-url  // "https://api.bamboohr.com/api/gateway.php/acme/v1"
+    ```
+    """
+}
+fn
+(): Map {
+  resolve({})
+},
+(options: Any): Map {
+  opts if(is-null(options), {}, untype(options))
+  opt-key non-blank(get(opts, "api-key"))
+  raw-ctx-key ::ctx/get("bamboohr.api.key")
+  ctx-key non-blank(raw-ctx-key)
+  if(is-some(opt-key), ::ctx/mark-secret(opt-key))
+  if(is-some(ctx-key), ::ctx/mark-secret(ctx-key))
+  resolve-from(opts, {
+    "bamboohr.api.key": raw-ctx-key,
+    "bamboohr.subdomain": ::ctx/get("bamboohr.subdomain"),
+    "bamboohr.base.url": ::ctx/get("bamboohr.base.url")
+  })
+}
+
+// ---------------------------------------------------------------------------
+// Bodies, query strings & paths
+// ---------------------------------------------------------------------------
+
+compact
+meta {
+    doc: """
+    Recursively drop `null` values from Maps and Vectors so POST/PUT bodies
+    never send JSON `null` for unset optional fields. Preserves `false`, `0`,
+    and `""`.
+
+    **Example**
+
+    ```hot
+    ::bamboohr::api/compact({firstName: "Jane", middleName: null, active: false, tags: ["eng", null]})
+    // {firstName: "Jane", active: false, tags: ["eng"]}
+    ```
+    """
+}
+fn (value: Any): Any {
+  cond {
+    is-map(value) => {
+      reduce(keys(value), (acc, k) {
+        v get(value, k)
+        if(is-null(v), acc, assoc(acc, k, compact(v)))
+      }, {})
+    }
+
+    is-vec(value) => { map(filter(value, is-some), (item) { compact(item) }) }
+    => { value }
+  }
+}
+
+query-string
+meta {
+    doc: """
+    Build a percent-encoded query string (`?a=1&b=2`) from `params`, dropping
+    null values. Vector values are comma-joined (BambooHR's `fields=a,b` style).
+    Returns `""` when no parameters remain.
+
+    **Example**
+
+    ```hot
+    ::bamboohr::api/query-string({fields: ["firstName", "lastName"], onlyCurrent: true, extra: null})
+    // "?fields=firstName%2ClastName&onlyCurrent=true"
+    ```
+    """
+}
+fn (params: Map): Str {
+  kept filter-vals(untype(params), is-some)
+  pairs map(keys(kept), (k) {
+    v get(kept, k)
+    str-val if(is-vec(v), join(map(v, (x) { Str(x) }), ","), Str(v))
+    `${::uri/encode(Str(k))}=${::uri/encode(str-val)}`
+  })
+  if(is-empty(pairs), "", `?${join(pairs, "&")}`)
+}
+
+seg
+meta {
+    doc: """
+    Percent-encode one URL path segment (such as an employee id, table name, or
+    webhook id) to prevent path traversal or injection.
+
+    **Example**
+
+    ```hot
+    ::bamboohr::api/seg("job info/1")  // "job%20info%2F1"
+    ```
+    """
+}
+fn (id: Any): Str {
+  ::uri/encode(Str(id))
+}
+
+// ---------------------------------------------------------------------------
+// Requests & escape hatch
+// ---------------------------------------------------------------------------
+
+build-request
+meta {
+    doc: """
+    Build (without sending) an `HttpRequest` for a BambooHR API call. Sets
+    Basic auth (`{api-key}:x`), `Accept: application/json`, and `User-Agent`.
+    When `body` is a non-empty Map, compacts null fields, JSON-encodes it, and
+    sets exact `Content-Type: application/json`.
+
+    **Example**
+
+    ```hot
+    req ::bamboohr::api/build-request("get", "https://api.bamboohr.com/api/gateway.php/acme/v1/employees/directory", null, "test-api-key")
+    req.method  // "GET"
+    req.headers.Authorization  // "Basic dGVzdC1hcGkta2V5Ong="
+    ```
+    """
+}
+fn (method: Str, url: Str, body: Any, api-key: Str): HttpRequest {
+  payload if(is-map(body), compact(untype(body)), null)
+  has-body and(is-map(payload), not(is-empty(payload)))
+  base {Authorization: auth-header(api-key), Accept: "application/json", User-Agent: USER_AGENT}
+  HttpRequest({
+    method: uppercase(method),
+    url: url,
+    headers: if(has-body, {...base, Content-Type: "application/json"}, base),
+    body: if(has-body, to-json(payload), "")
+  })
+}
+
+response-body
+meta {no-doc: true}
+fn (body: Any): Any {
+  cond {
+    and(is-str(body), is-empty(trim(or(body, "")))) => { null }
+    => { decode-body(body) }
+  }
+}
+
+send-raw
+meta {
+    doc: """
+    Send one BambooHR request and return the full `HttpResponse` on 2xx (useful
+    when response headers such as `Location` are needed), or `Err(HttpError)`
+    for non-2xx, or the transport `Err`.
+
+    **Example**
+
+    ```hot
+    resp ::bamboohr::api/send-raw("GET", "/employees/directory", {}, null, {})
+    if(is-err(resp), ::bamboohr::api/error-status(resp), resp.status)
+    ```
+    """
+}
+fn (method: Str, path: Str, query: Map, body: Any, options: Map): HttpResponse {
+  creds resolve(options)
+  cond {
+    is-err(creds) => { creds }
+    => {
+      url `${creds.base-url}${path}${query-string(query)}`
+      response ::hot::http/request(build-request(method, url, body, creds.api-key))
+      cond {
+        is-err(response) => { response }
+        is-ok-response(response) => { response }
+        => { err(HttpError(response)) }
+      }
+    }
+  }
+}
+
+send
+meta {
+    doc: """
+    Send one BambooHR request relative to `/v1`, returning the decoded JSON body
+    on 2xx (`null` when empty), `Err(HttpError)` on non-2xx, or the transport
+    `Err`.
+
+    **Example**
+
+    ```hot
+    dir ::bamboohr::api/send("GET", "/employees/directory", {}, null, {})
+    if(is-err(dir), ::bamboohr::api/error-status(dir), length(dir.employees))
+    ```
+    """
+}
+fn (method: Str, path: Str, query: Map, body: Any, options: Map): Any {
+  response send-raw(method, path, query, body, options)
+  cond {
+    is-err(response) => { response }
+    => { response-body(response.body) }
+  }
+}
+
+call
+meta {
+    doc: """
+    Low-level escape hatch for any BambooHR endpoint path relative to `/v1`
+    (such as `/meta/fields`, `/meta/tables`, `/time_off/requests`, or
+    `/datasets/{name}`). For `GET` and `DELETE`, `params` become the query
+    string; for `POST`, `PUT`, and `PATCH`, `params` become the compacted JSON
+    body.
+
+    **Example**
+
+    ```hot
+    ::bamboohr::api/call("GET", "/meta/fields")
+    ::bamboohr::api/call("GET", "/time_off/requests", {start: "2026-01-01", end: "2026-01-31"})
+    ```
+    """
+}
+fn
+(method: Str, path: Str): Any {
+  call(method, path, {}, {})
+},
+(method: Str, path: Str, params: Map): Any {
+  call(method, path, params, {})
+},
+(method: Str, path: Str, params: Map, options: Map): Any {
+  m uppercase(method)
+  in-query or(eq(m, "GET"), eq(m, "DELETE"))
+  send(m, path, if(in-query, params, {}), if(in-query, null, params), options)
+}
+
+// ---------------------------------------------------------------------------
+// Pagination helpers (for paginated BambooHR endpoints such as /datasets)
+// ---------------------------------------------------------------------------
+
+next-page
+meta {
+    doc: """
+    Return the next 1-based page number when a BambooHR paginated response
+    signals more pages (`pagination.next_page`, `pagination.current_page <
+    pagination.total_pages`, `links.next`, or `meta.currentPage <
+    meta.totalPages`), else `null`.
+
+    **Example**
+
+    ```hot
+    ::bamboohr::api/next-page({pagination: {current_page: 1, total_pages: 3}}, 1)  // 2
+    ::bamboohr::api/next-page({pagination: {current_page: 3, total_pages: 3}}, 3)  // null
+    ```
+    """
+}
+fn (response: Any, current: Int): Int? {
+  cond {
+    not(is-map(response)) => { null }
+    => {
+      pg get(response, "pagination")
+      meta-obj get(response, "meta")
+      links get(response, "links")
+      has-more cond {
+        is-map(pg) => {
+          cur parse-int(get(pg, "current_page"))
+          tot parse-int(get(pg, "total_pages"))
+          or(
+            is-some(non-blank(get(pg, "next_page"))),
+            and(is-some(cur), is-some(tot), lt(cur, tot))
+          )
+        }
+
+        is-map(links) => { is-some(non-blank(get(links, "next"))) }
+
+        is-map(meta-obj) => {
+          cur parse-int(get(meta-obj, "currentPage"))
+          tot parse-int(get(meta-obj, "totalPages"))
+          and(is-some(cur), is-some(tot), lt(cur, tot))
+        }
+
+        => { false }
+      }
+
+      if(has-more, add(current, 1), null)
+    }
+  }
+}
+
+collect-pages
+meta {
+    doc: """
+    Follow page numbers over a `fetch(page-number)` function, concatenating
+    each page's `items-key` vector (e.g. `"data"` or `"employees"`) until
+    `limit` items are collected, `next-page` returns `null`, a page is empty,
+    or `MAX_PAGES` is reached. Returns the first `Err` immediately.
+
+    **Example**
+
+    ```hot
+    ::bamboohr::api/collect-pages((n) { {data: [n], pagination: {current_page: n, total_pages: 3}} }, "data", 10)
+    // [1, 2, 3]
+    ```
+    """
+}
+fn
+(fetch: Fn, items-key: Str, limit: Int): Vec {
+  if(lte(limit, 0), [], collect-pages(fetch, items-key, 1, limit, []))
+},
+(fetch: Fn, items-key: Str, page-number: Int, limit: Int, acc: Vec): Vec {
+  cond {
+    lte(limit, 0) => { [] }
+    => {
+      page fetch(page-number)
+      cond {
+        is-err(page) => { page }
+        => {
+          raw-items if(is-map(page), get(page, items-key), null)
+          items if(is-vec(raw-items), raw-items, [])
+          combined concat(acc, items)
+          next-pg next-page(page, page-number)
+          cond {
+            gte(length(combined), limit) => { slice(combined, 0, limit) }
+            is-empty(items) => { combined }
+            is-null(next-pg) => { combined }
+            gte(page-number, MAX_PAGES) => { combined }
+            => { collect-pages(fetch, items-key, next-pg, limit, combined) }
+          }
+        }
+      }
+    }
+  }
+}

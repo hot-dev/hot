@@ -1,0 +1,15 @@
+::hot::pkg ns
+
+hot.pkg.bamboohr {
+  name: "hot.dev/bamboohr",
+  version: "0.1.0",
+  hot-min-version: "3.0.2",
+  description: "BambooHR REST API v1 bindings for Hot. Employee directory, employee lookup and updates, incremental change tracking, historical tabular data (jobInfo, employmentStatus, compensation), saved and custom JSON reports, webhook CRUD, X-BambooHR-Signature HMAC-SHA256 verification with replay-window enforcement, PII-redacted HttpError handling, and a raw API escape hatch.",
+  author: "Hot Dev",
+  email: "support@hot.dev",
+  license: "Apache-2.0",
+  tags: ["apps"],
+  deps: {},
+  src-paths: ["src/"],
+  test-paths: ["test/"]
+}

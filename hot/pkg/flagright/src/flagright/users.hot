@@ -1,0 +1,650 @@
+::flagright::users ns
+meta {
+    doc: """
+    Flagright FRAML API consumer (KYC) and business (KYB) user management:
+    create and retrieve consumer users (`POST /consumer/users`,
+    `GET /consumer/users/{userId}`), create and retrieve business users
+    (`POST /business/users`, `GET /business/users/{userId}`), push and retrieve
+    user lifecycle events (`POST /events/consumer/user`,
+    `GET /events/consumer/user/{eventId}`, `POST /events/business/user`,
+    `GET /events/business/user/{eventId}`), and paginate user batches
+    (`GET /batch/consumer/users/{batchId}`,
+    `GET /batch/business/users/{batchId}`).
+
+    User records carry sensitive KYC/KYB PII (names, dates of birth, tax IDs,
+    passports, addresses). Validation errors never echo field values, and
+    `HttpError` responses are automatically redacted.
+    """
+}
+
+::api ::flagright::api
+
+seg ::flagright::api/seg
+
+non-blank-str
+meta {no-doc: true}
+fn (v: Any): Bool {
+  and(is-str(v), not(is-empty(trim(or(v, "")))))
+}
+
+is-number
+meta {no-doc: true}
+fn (v: Any): Bool {
+  or(is-int(v), is-dec(v))
+}
+
+// ---------------------------------------------------------------------------
+// Validation and pure request builders
+// ---------------------------------------------------------------------------
+
+validate-user
+meta {
+    doc: """
+    Validate required fields for `POST /consumer/users` and `POST /business/users`
+    (`userId` and `createdTimestamp` in Unix ms) and compact away null optional
+    fields. Returns the compacted Map, or an Err naming missing fields (never
+    echoing submitted PII). Exposed for testing.
+
+    **Example**
+
+    ```hot
+    ::flagright::users/validate-user({userId: "u_1", createdTimestamp: 1700000000000, tags: null})
+    // {userId: "u_1", createdTimestamp: 1700000000000}
+    ```
+    """
+}
+fn (user: Map): Map {
+  body ::api/compact(untype(user))
+  missing filter([
+    if(non-blank-str(get(body, "userId")), null, "userId"),
+    if(is-number(get(body, "createdTimestamp")), null, "createdTimestamp")
+  ], is-some)
+  if(is-empty(missing), body, err(`flagright: user requires ${join(missing, ", ")}; nothing was sent`))
+}
+
+validate-user-event
+meta {
+    doc: """
+    Validate required fields for `POST /events/consumer/user` and
+    `POST /events/business/user` (`userId` and `timestamp` in Unix ms) and
+    compact away null optional fields. Exposed for testing.
+
+    **Example**
+
+    ```hot
+    ::flagright::users/validate-user-event({userId: "u_1", timestamp: 1700000005000, reason: null})
+    // {userId: "u_1", timestamp: 1700000005000}
+    ```
+    """
+}
+fn (event: Map): Map {
+  body ::api/compact(untype(event))
+  missing filter([
+    if(non-blank-str(get(body, "userId")), null, "userId"),
+    if(is-number(get(body, "timestamp")), null, "timestamp")
+  ], is-some)
+  if(is-empty(missing), body, err(`flagright: user event requires ${join(missing, ", ")}; nothing was sent`))
+}
+
+create-consumer-user-request
+meta {
+    doc: """
+    Pure request spec for `POST /consumer/users`. Optional `params` include
+    `lockKycRiskLevel`, `lockCraRiskLevel`, and `validateUserId`. Exposed for
+    testing.
+
+    **Example**
+
+    ```hot
+    spec ::flagright::users/create-consumer-user-request(
+      {userId: "u_1", createdTimestamp: 1700000000000},
+      {lockKycRiskLevel: true}
+    )
+    spec.path  // "/consumer/users"
+    ```
+    """
+}
+fn
+(user: Map): Map {
+  create-consumer-user-request(user, {})
+},
+(user: Map, params: Map): Map {
+  body validate-user(user)
+  cond {
+    is-err(body) => { body }
+    => { {method: "POST", path: "/consumer/users", query: ::api/compact(untype(params)), body: body} }
+  }
+}
+
+get-consumer-user-request
+meta {
+    doc: """
+    Pure request spec for `GET /consumer/users/{userId}`. Exposed for testing.
+
+    **Example**
+
+    ```hot
+    ::flagright::users/get-consumer-user-request("u 1").path  // "/consumer/users/u%201"
+    ```
+    """
+}
+fn (user-id: Str): Map {
+  cond {
+    not(non-blank-str(user-id)) => { err("flagright: user-id must be a non-blank string") }
+    => { {method: "GET", path: `/consumer/users/${seg(user-id)}`, query: {}, body: null} }
+  }
+}
+
+create-consumer-user-event-request
+meta {
+    doc: """
+    Pure request spec for `POST /events/consumer/user`. Optional `params`
+    include `allowUserTypeConversion`, `lockKycRiskLevel`, and
+    `lockCraRiskLevel`. Exposed for testing.
+
+    **Example**
+
+    ```hot
+    ::flagright::users/create-consumer-user-event-request({userId: "u_1", timestamp: 1700000005000}).path
+    // "/events/consumer/user"
+    ```
+    """
+}
+fn
+(event: Map): Map {
+  create-consumer-user-event-request(event, {})
+},
+(event: Map, params: Map): Map {
+  body validate-user-event(event)
+  cond {
+    is-err(body) => { body }
+    => { {method: "POST", path: "/events/consumer/user", query: ::api/compact(untype(params)), body: body} }
+  }
+}
+
+get-consumer-user-event-request
+meta {
+    doc: """
+    Pure request spec for `GET /events/consumer/user/{eventId}`. Exposed for
+    testing.
+
+    **Example**
+
+    ```hot
+    ::flagright::users/get-consumer-user-event-request("evt_1").path  // "/events/consumer/user/evt_1"
+    ```
+    """
+}
+fn (event-id: Str): Map {
+  cond {
+    not(non-blank-str(event-id)) => { err("flagright: event-id must be a non-blank string") }
+    => { {method: "GET", path: `/events/consumer/user/${seg(event-id)}`, query: {}, body: null} }
+  }
+}
+
+list-batch-consumer-users-request
+meta {
+    doc: """
+    Pure request spec for `GET /batch/consumer/users/{batchId}`. Exposed for
+    testing.
+
+    **Example**
+
+    ```hot
+    ::flagright::users/list-batch-consumer-users-request("b_1", {page: 1, pageSize: 50}).path
+    // "/batch/consumer/users/b_1"
+    ```
+    """
+}
+fn
+(batch-id: Str): Map {
+  list-batch-consumer-users-request(batch-id, {})
+},
+(batch-id: Str, params: Map): Map {
+  cond {
+    not(non-blank-str(batch-id)) => { err("flagright: batch-id must be a non-blank string") }
+    => { {method: "GET", path: `/batch/consumer/users/${seg(batch-id)}`, query: ::api/compact(untype(params)), body: null} }
+  }
+}
+
+create-business-user-request
+meta {
+    doc: """
+    Pure request spec for `POST /business/users`. Optional `params` include
+    `lockKycRiskLevel`, `lockCraRiskLevel`, and `validateUserId`. Exposed for
+    testing.
+
+    **Example**
+
+    ```hot
+    ::flagright::users/create-business-user-request({userId: "biz_1", createdTimestamp: 1700000000000}).path
+    // "/business/users"
+    ```
+    """
+}
+fn
+(user: Map): Map {
+  create-business-user-request(user, {})
+},
+(user: Map, params: Map): Map {
+  body validate-user(user)
+  cond {
+    is-err(body) => { body }
+    => { {method: "POST", path: "/business/users", query: ::api/compact(untype(params)), body: body} }
+  }
+}
+
+get-business-user-request
+meta {
+    doc: """
+    Pure request spec for `GET /business/users/{userId}`. Exposed for testing.
+
+    **Example**
+
+    ```hot
+    ::flagright::users/get-business-user-request("biz_1").path  // "/business/users/biz_1"
+    ```
+    """
+}
+fn (user-id: Str): Map {
+  cond {
+    not(non-blank-str(user-id)) => { err("flagright: user-id must be a non-blank string") }
+    => { {method: "GET", path: `/business/users/${seg(user-id)}`, query: {}, body: null} }
+  }
+}
+
+create-business-user-event-request
+meta {
+    doc: """
+    Pure request spec for `POST /events/business/user`. Optional `params`
+    include `allowUserTypeConversion`, `lockKycRiskLevel`, and
+    `lockCraRiskLevel`. Exposed for testing.
+
+    **Example**
+
+    ```hot
+    ::flagright::users/create-business-user-event-request({userId: "biz_1", timestamp: 1700000005000}).path
+    // "/events/business/user"
+    ```
+    """
+}
+fn
+(event: Map): Map {
+  create-business-user-event-request(event, {})
+},
+(event: Map, params: Map): Map {
+  body validate-user-event(event)
+  cond {
+    is-err(body) => { body }
+    => { {method: "POST", path: "/events/business/user", query: ::api/compact(untype(params)), body: body} }
+  }
+}
+
+get-business-user-event-request
+meta {
+    doc: """
+    Pure request spec for `GET /events/business/user/{eventId}`. Exposed for
+    testing.
+
+    **Example**
+
+    ```hot
+    ::flagright::users/get-business-user-event-request("evt_biz_1").path
+    // "/events/business/user/evt_biz_1"
+    ```
+    """
+}
+fn (event-id: Str): Map {
+  cond {
+    not(non-blank-str(event-id)) => { err("flagright: event-id must be a non-blank string") }
+    => { {method: "GET", path: `/events/business/user/${seg(event-id)}`, query: {}, body: null} }
+  }
+}
+
+list-batch-business-users-request
+meta {
+    doc: """
+    Pure request spec for `GET /batch/business/users/{batchId}`. Exposed for
+    testing.
+
+    **Example**
+
+    ```hot
+    ::flagright::users/list-batch-business-users-request("b_biz_1", {page: 1}).path
+    // "/batch/business/users/b_biz_1"
+    ```
+    """
+}
+fn
+(batch-id: Str): Map {
+  list-batch-business-users-request(batch-id, {})
+},
+(batch-id: Str, params: Map): Map {
+  cond {
+    not(non-blank-str(batch-id)) => { err("flagright: batch-id must be a non-blank string") }
+    => { {method: "GET", path: `/batch/business/users/${seg(batch-id)}`, query: ::api/compact(untype(params)), body: null} }
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Consumer User API functions
+// ---------------------------------------------------------------------------
+
+create-consumer-user
+meta {
+    doc: """
+    `POST /consumer/users` - Register or update a consumer (individual) user
+    profile and KYC attributes. Required fields: `userId` and `createdTimestamp`
+    (Unix ms). Optional query `params`: `lockKycRiskLevel`, `lockCraRiskLevel`,
+    `validateUserId`.
+
+    **Example**
+
+    ```hot
+    ::flagright::users/create-consumer-user({
+      userId: "user_123",
+      createdTimestamp: 1700000000000,
+      userDetails: {name: {firstName: "Ada", lastName: "Lovelace"}, countryOfResidence: "GB"}
+    })
+    ```
+    """
+}
+fn
+(user: Map): Map {
+  create-consumer-user(user, {}, {})
+},
+(user: Map, params: Map): Map {
+  create-consumer-user(user, params, {})
+},
+(user: Map, params: Map, opts: Map): Map {
+  ::api/request(create-consumer-user-request(user, params), opts)
+}
+
+get-consumer-user
+meta {
+    doc: """
+    `GET /consumer/users/{userId}` - Retrieve a consumer user profile and risk
+    attributes by `userId`.
+
+    **Example**
+
+    ```hot
+    user ::flagright::users/get-consumer-user("user_123")
+    user.userId
+    ```
+    """
+}
+fn
+(user-id: Str): Map {
+  get-consumer-user(user-id, {})
+},
+(user-id: Str, opts: Map): Map {
+  ::api/request(get-consumer-user-request(user-id), opts)
+}
+
+create-consumer-user-event
+meta {
+    doc: """
+    `POST /events/consumer/user` - Push a lifecycle or KYC attribute update
+    event for an existing consumer user. Required fields: `userId`, `timestamp`
+    (Unix ms). Optional query `params`: `allowUserTypeConversion`,
+    `lockKycRiskLevel`, `lockCraRiskLevel`.
+
+    **Example**
+
+    ```hot
+    ::flagright::users/create-consumer-user-event({
+      userId: "user_123",
+      timestamp: 1700000005000,
+      eventId: "evt_kyc_1",
+      updatedConsumerUserAttributes: {kycStatusDetails: {status: "SUCCESSFUL"}}
+    })
+    ```
+    """
+}
+fn
+(event: Map): Map {
+  create-consumer-user-event(event, {}, {})
+},
+(event: Map, params: Map): Map {
+  create-consumer-user-event(event, params, {})
+},
+(event: Map, params: Map, opts: Map): Map {
+  ::api/request(create-consumer-user-event-request(event, params), opts)
+}
+
+get-consumer-user-event
+meta {
+    doc: """
+    `GET /events/consumer/user/{eventId}` - Retrieve a consumer user event by
+    `eventId`.
+
+    **Example**
+
+    ```hot
+    evt ::flagright::users/get-consumer-user-event("evt_kyc_1")
+    evt.userId
+    ```
+    """
+}
+fn
+(event-id: Str): Map {
+  get-consumer-user-event(event-id, {})
+},
+(event-id: Str, opts: Map): Map {
+  ::api/request(get-consumer-user-event-request(event-id), opts)
+}
+
+list-batch-consumer-users
+meta {
+    doc: """
+    `GET /batch/consumer/users/{batchId}` - Retrieve one page of consumer users
+    from a batch (`params`: `page` >= 1, `pageSize` 1..100).
+
+    **Example**
+
+    ```hot
+    page ::flagright::users/list-batch-consumer-users("batch_c_1", {page: 1, pageSize: 50})
+    page.totalCount
+    ```
+    """
+}
+fn
+(batch-id: Str): Map {
+  list-batch-consumer-users(batch-id, {}, {})
+},
+(batch-id: Str, params: Map): Map {
+  list-batch-consumer-users(batch-id, params, {})
+},
+(batch-id: Str, params: Map, opts: Map): Map {
+  ::api/request(list-batch-consumer-users-request(batch-id, params), opts)
+}
+
+collect-batch-consumer-users
+meta {
+    doc: """
+    Collect up to `limit` consumer users across pages of
+    `GET /batch/consumer/users/{batchId}`.
+
+    **Example**
+
+    ```hot
+    users ::flagright::users/collect-batch-consumer-users("batch_c_1", {pageSize: 100}, 500)
+    length(users)
+    ```
+    """
+}
+fn
+(batch-id: Str, limit: Int): Vec {
+  collect-batch-consumer-users(batch-id, {}, limit, {})
+},
+(batch-id: Str, params: Map, limit: Int): Vec {
+  collect-batch-consumer-users(batch-id, params, limit, {})
+},
+(batch-id: Str, params: Map, limit: Int, opts: Map): Vec {
+  cond {
+    not(non-blank-str(batch-id)) => { err("flagright: batch-id must be a non-blank string") }
+    => { ::api/collect(`/batch/consumer/users/${seg(batch-id)}`, params, limit, "consumerUsers", opts) }
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Business User API functions
+// ---------------------------------------------------------------------------
+
+create-business-user
+meta {
+    doc: """
+    `POST /business/users` - Register or update a business (B2B / corporate)
+    user profile and KYB attributes. Required fields: `userId` and
+    `createdTimestamp` (Unix ms). Optional query `params`: `lockKycRiskLevel`,
+    `lockCraRiskLevel`, `validateUserId`.
+
+    **Example**
+
+    ```hot
+    ::flagright::users/create-business-user({
+      userId: "biz_42",
+      createdTimestamp: 1700000000000,
+      legalEntity: {companyGeneralDetails: {legalName: "Acme Robotics LLC"}}
+    })
+    ```
+    """
+}
+fn
+(user: Map): Map {
+  create-business-user(user, {}, {})
+},
+(user: Map, params: Map): Map {
+  create-business-user(user, params, {})
+},
+(user: Map, params: Map, opts: Map): Map {
+  ::api/request(create-business-user-request(user, params), opts)
+}
+
+get-business-user
+meta {
+    doc: """
+    `GET /business/users/{userId}` - Retrieve a business user profile and risk
+    attributes by `userId`.
+
+    **Example**
+
+    ```hot
+    biz ::flagright::users/get-business-user("biz_42")
+    biz.userId
+    ```
+    """
+}
+fn
+(user-id: Str): Map {
+  get-business-user(user-id, {})
+},
+(user-id: Str, opts: Map): Map {
+  ::api/request(get-business-user-request(user-id), opts)
+}
+
+create-business-user-event
+meta {
+    doc: """
+    `POST /events/business/user` - Push a lifecycle or KYB attribute update
+    event for an existing business user. Required fields: `userId`, `timestamp`
+    (Unix ms).
+
+    **Example**
+
+    ```hot
+    ::flagright::users/create-business-user-event({
+      userId: "biz_42",
+      timestamp: 1700000005000,
+      eventId: "evt_kyb_1",
+      updatedBusinessUserAttributes: {userStateDetails: {state: "ACTIVE"}}
+    })
+    ```
+    """
+}
+fn
+(event: Map): Map {
+  create-business-user-event(event, {}, {})
+},
+(event: Map, params: Map): Map {
+  create-business-user-event(event, params, {})
+},
+(event: Map, params: Map, opts: Map): Map {
+  ::api/request(create-business-user-event-request(event, params), opts)
+}
+
+get-business-user-event
+meta {
+    doc: """
+    `GET /events/business/user/{eventId}` - Retrieve a business user event by
+    `eventId`.
+
+    **Example**
+
+    ```hot
+    evt ::flagright::users/get-business-user-event("evt_kyb_1")
+    evt.userId
+    ```
+    """
+}
+fn
+(event-id: Str): Map {
+  get-business-user-event(event-id, {})
+},
+(event-id: Str, opts: Map): Map {
+  ::api/request(get-business-user-event-request(event-id), opts)
+}
+
+list-batch-business-users
+meta {
+    doc: """
+    `GET /batch/business/users/{batchId}` - Retrieve one page of business users
+    from a batch (`params`: `page` >= 1, `pageSize` 1..100).
+
+    **Example**
+
+    ```hot
+    page ::flagright::users/list-batch-business-users("batch_b_1", {page: 1, pageSize: 50})
+    page.totalCount
+    ```
+    """
+}
+fn
+(batch-id: Str): Map {
+  list-batch-business-users(batch-id, {}, {})
+},
+(batch-id: Str, params: Map): Map {
+  list-batch-business-users(batch-id, params, {})
+},
+(batch-id: Str, params: Map, opts: Map): Map {
+  ::api/request(list-batch-business-users-request(batch-id, params), opts)
+}
+
+collect-batch-business-users
+meta {
+    doc: """
+    Collect up to `limit` business users across pages of
+    `GET /batch/business/users/{batchId}`.
+
+    **Example**
+
+    ```hot
+    users ::flagright::users/collect-batch-business-users("batch_b_1", {pageSize: 100}, 500)
+    length(users)
+    ```
+    """
+}
+fn
+(batch-id: Str, limit: Int): Vec {
+  collect-batch-business-users(batch-id, {}, limit, {})
+},
+(batch-id: Str, params: Map, limit: Int): Vec {
+  collect-batch-business-users(batch-id, params, limit, {})
+},
+(batch-id: Str, params: Map, limit: Int, opts: Map): Vec {
+  cond {
+    not(non-blank-str(batch-id)) => { err("flagright: batch-id must be a non-blank string") }
+    => { ::api/collect(`/batch/business/users/${seg(batch-id)}`, params, limit, "businessUsers", opts) }
+  }
+}

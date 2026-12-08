@@ -1,0 +1,341 @@
+::seon ns
+meta {
+    doc: """
+    SEON fraud prevention, digital footprint intelligence, and AML
+    compliance bindings for Hot.
+
+    - `::seon::fraud`: Fraud API v2 scoring (`score`, `parse-result`,
+      `is-approved`, `is-declined`, `needs-review`), Label API v2 outcome
+      feedback (`label-transactions`, `label-all-transactions`), Lists API
+      (`set-state-field`), and Standalone AML API v1 (`screen-aml`,
+      `screen-aml-entity`)
+    - `::seon::intelligence`: standalone Email (`check-email-v3`), Phone
+      (`check-phone-v2`), and IP (`check-ip`) enrichment; `check-email`
+      (Email API v2.2) and `check-phone` (Phone API v1.4) call versions SEON
+      lists as deprecated
+    - `::seon::webhooks`: `SEON-Signature` HMAC-SHA256 verification with
+      timestamp replay protection, `construct-event`, `parse-event`, and
+      `dedupe-key`
+    - `::seon::api`: transport, regional host and credential resolution,
+      PII-redacted `HttpError` (handling both non-2xx and HTTP 200
+      `{success: false}` responses), and the `call` escape hatch
+
+    **Setup**: context variables
+    - `seon.api.key`: your SEON license key (`X-API-KEY` header)
+    - `seon.region`: optional processing region (`"eu"` default, `"us"`,
+      `"me"`, or `"apac"`)
+    - `seon.base.url`: optional base URL override
+    - `seon.webhook.secret`: webhook signing secret for
+      `::seon::webhooks/verify-request`
+
+    **Quick start**
+
+    ```hot
+    // Score a transaction with Fraud API v2
+    raw ::seon/score({
+      action_type: "purchase",
+      transaction_id: "ord_1001",
+      email: "buyer@example.com",
+      ip: "203.0.113.10",
+      config: {ip_api: true, email_api: true}
+    })
+    decision ::seon/parse-result(raw)
+    decision.state        // "APPROVE" | "REVIEW" | "DECLINE"
+    decision.fraud-score  // 0..100
+    ```
+    """
+}
+
+::api ::seon::api
+::fraud ::seon::fraud
+::intelligence ::seon::intelligence
+::webhooks ::seon::webhooks
+
+REGIONS
+meta {
+    doc: """
+    Official SEON processing region base URLs (`eu`, `us`, `me`, `apac`).
+
+    **Example**
+
+    ```hot
+    ::seon/REGIONS.us  // "https://api.us-east-1-main.seon.io"
+    ::seon/REGIONS.eu  // "https://api.seon.io"
+    ```
+    """
+}
+
+::api/REGIONS
+
+DEFAULT_REGION
+meta {
+    doc: """
+    Default SEON processing region (`"eu"`).
+
+    **Example**
+
+    ```hot
+    ::seon/DEFAULT_REGION  // "eu"
+    ```
+    """
+}
+
+::api/DEFAULT_REGION
+
+DEFAULT_BASE_URL
+meta {
+    doc: """
+    Default SEON API base URL (`"https://api.seon.io"`).
+
+    **Example**
+
+    ```hot
+    ::seon/DEFAULT_BASE_URL  // "https://api.seon.io"
+    ```
+    """
+}
+
+::api/DEFAULT_BASE_URL
+
+STATE_APPROVE
+meta {
+    doc: """
+    Fraud API v2 decision state `"APPROVE"`.
+
+    **Example**
+
+    ```hot
+    ::seon/STATE_APPROVE  // "APPROVE"
+    ```
+    """
+}
+
+::fraud/STATE_APPROVE
+
+STATE_REVIEW
+meta {
+    doc: """
+    Fraud API v2 decision state `"REVIEW"`.
+
+    **Example**
+
+    ```hot
+    ::seon/STATE_REVIEW  // "REVIEW"
+    ```
+    """
+}
+
+::fraud/STATE_REVIEW
+
+STATE_DECLINE
+meta {
+    doc: """
+    Fraud API v2 decision state `"DECLINE"`.
+
+    **Example**
+
+    ```hot
+    ::seon/STATE_DECLINE  // "DECLINE"
+    ```
+    """
+}
+
+::fraud/STATE_DECLINE
+
+STATES
+meta {
+    doc: """
+    Standard Fraud API v2 decision states: `["APPROVE", "REVIEW", "DECLINE"]`.
+
+    **Example**
+
+    ```hot
+    in("APPROVE", ::seon/STATES)  // true
+    ```
+    """
+}
+
+::fraud/STATES
+
+score
+meta {
+    doc: """
+    Re-export of `::seon::fraud/score`: score a transaction via Fraud API v2.
+
+    **Example**
+
+    ```hot
+    res ::seon/score({action_type: "login", ip: "203.0.113.10", email: "user@example.com"})
+    res.state
+    ```
+    """
+}
+
+::fraud/score
+
+parse-result
+meta {
+    doc: """
+    Re-export of `::seon::fraud/parse-result`: extract `{id, seon-id, state,
+    fraud-score, version, applied-rules, calculation-time}` from a Fraud
+    API v2 response.
+
+    **Example**
+
+    ```hot
+    ::seon/parse-result({id: "txn_1", state: "APPROVE", fraud_score: 0.5}).state  // "APPROVE"
+    ```
+    """
+}
+
+::fraud/parse-result
+
+label-transactions
+meta {
+    doc: """
+    Re-export of `::seon::fraud/label-transactions`: send outcome labels for
+    up to 50 transactions via Label API v2.
+
+    **Example**
+
+    ```hot
+    ::seon/label-transactions([{transaction_id: "txn_1", label: "fraud_detection_fraud"}])
+    ```
+    """
+}
+
+::fraud/label-transactions
+
+screen-aml
+meta {
+    doc: """
+    Re-export of `::seon::fraud/screen-aml`: screen an individual with
+    SEON's Standalone AML API v1.
+
+    **Example**
+
+    ```hot
+    ::seon/screen-aml({user_fullname: "Jane Doe", user_country: "US"})
+    ```
+    """
+}
+
+::fraud/screen-aml
+
+check-email
+meta {
+    doc: """
+    Re-export of `::seon::intelligence/check-email`: enrich an email
+    address via Email API v2.2.
+
+    **Deprecated:** SEON lists Email API v2.2 as deprecated. Use
+    `::seon::intelligence/check-email-v3` instead.
+
+    **Example**
+
+    ```hot
+    ::seon/check-email("user@example.com", {include: ["flags"]})
+    ```
+    """
+}
+
+::intelligence/check-email
+
+check-phone
+meta {
+    doc: """
+    Re-export of `::seon::intelligence/check-phone`: enrich a phone number
+    via Phone API v1.4.
+
+    **Deprecated:** SEON lists Phone API v1.4 as deprecated. Use
+    `::seon::intelligence/check-phone-v2` instead.
+
+    **Example**
+
+    ```hot
+    ::seon/check-phone("+12025550142", {include: ["hlr_details"]})
+    ```
+    """
+}
+
+::intelligence/check-phone
+
+check-ip
+meta {
+    doc: """
+    Re-export of `::seon::intelligence/check-ip`: enrich an IP address via
+    IP API v1.
+
+    **Example**
+
+    ```hot
+    ::seon/check-ip("1.1.1.1", {include: ["flags"]})
+    ```
+    """
+}
+
+::intelligence/check-ip
+
+verify-request
+meta {
+    doc: """
+    Re-export of `::seon::webhooks/verify-request`: verify an inbound SEON
+    webhook signature and replay window.
+
+    **Example**
+
+    ```hot
+    ::seon/verify-request(request)
+    ```
+    """
+}
+
+::webhooks/verify-request
+
+parse-event
+meta {
+    doc: """
+    Re-export of `::seon::webhooks/parse-event`: normalize a SEON webhook
+    request or payload.
+
+    **Example**
+
+    ```hot
+    ::seon/parse-event({event: "ping"}).is-ping  // true
+    ```
+    """
+}
+
+::webhooks/parse-event
+
+dedupe-key
+meta {
+    doc: """
+    Re-export of `::seon::webhooks/dedupe-key`: build a stable idempotency
+    key for a parsed webhook event.
+
+    **Example**
+
+    ```hot
+    ::seon/dedupe-key({event: "idv:session_finished", request-id: "req_1"})  // "idv:session_finished|req_1"
+    ```
+    """
+}
+
+::webhooks/dedupe-key
+
+call
+meta {
+    doc: """
+    Re-export of `::seon::api/call`: low-level escape hatch for any SEON
+    REST API endpoint.
+
+    **Example**
+
+    ```hot
+    ::seon/call("GET", "/SeonRestService/ip-api/v1/1.1.1.1", {include: ["flags"]})
+    ```
+    """
+}
+
+::api/call

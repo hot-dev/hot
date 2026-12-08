@@ -1,0 +1,15 @@
+::hot::pkg ns
+
+hot.pkg.drata {
+  name: "hot.dev/drata",
+  version: "0.1.0",
+  hot-min-version: "3.0.2",
+  description: "Drata Public API v2 bindings for Hot. Controls, mapped requirements, evidence library, monitoring tests and remediation tickets, third-party vendors (documents, security reviews, questionnaires), personnel directory and search, workspaces, US/EU/APAC regional hosts, Bearer auth with per-call credentials, PII-redacted HttpError coercion, and cursor and page pagination.",
+  author: "Hot Dev",
+  email: "support@hot.dev",
+  license: "Apache-2.0",
+  tags: ["compliance"],
+  deps: {},
+  src-paths: ["src/"],
+  test-paths: ["test/"]
+}

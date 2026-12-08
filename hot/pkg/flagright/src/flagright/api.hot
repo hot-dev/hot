@@ -1,0 +1,1301 @@
+::flagright::api ns
+meta {
+    ctx: {
+        "flagright.api.key": {required: false},
+        "flagright.region": {required: false, secret: false},
+        "flagright.env": {required: false, secret: false},
+        "flagright.base.url": {required: false, secret: false}
+    },
+    doc: """
+    Transport for the Flagright Public REST API (FRAML and Management APIs):
+    regional host selection, `x-api-key` authentication, compacted JSON bodies
+    that omit unset optional fields, page-number pagination (`page`,
+    `pageSize`) for batch endpoints, cursor pagination (`start`, `next`) for
+    the case list, and PII-redacted `HttpError` responses.
+
+    **No retries.** Nothing in this package retries or waits. A 429 or 5xx
+    response comes back as `err(HttpError)`. Check `is-retryable` (408, 429,
+    500, 502, 503, 504) and let a handler or schedule `retry` policy back off.
+
+    **Per-call credentials.** Every API-calling function accepts an optional
+    trailing `opts` Map (or `RequestOptions`), resolved by `resolve`: `opts`
+    first, then context variables (`flagright.api.key`, `flagright.region` /
+    `flagright.env`, `flagright.base.url`), then defaults (`sandbox`). Nothing
+    from `opts` is written to context, so one run can serve many tenants and
+    parallel flows never share credentials. Every resolved credential is masked
+    in call records with `::hot::ctx/mark-secret`. An `api-key` present in
+    `opts` but blank or null is an Err, never a fallback to context. A per-call
+    `base-url` requires `api-key` in the same `opts` so context secrets are
+    never sent to a custom URL.
+    """
+}
+
+::ctx ::hot::ctx
+::uri ::hot::uri
+::re ::hot::regex
+::http ::hot::http
+
+is-ok-response ::hot::http/is-ok-response
+HttpRequest ::hot::http/HttpRequest
+HttpResponse ::hot::http/HttpResponse
+
+USER_AGENT
+meta {
+    doc: """
+    `User-Agent` header sent on every Flagright request.
+
+    **Example**
+
+    ```hot
+    ::flagright::api/USER_AGENT  // "hot-dev-flagright/0.1.0"
+    ```
+    """
+}
+"hot-dev-flagright/0.1.0"
+
+REGIONS
+meta {
+    doc: """
+    Flagright API base URLs by region / environment (no trailing slash).
+    Use `"sandbox"` (the eu-1 sandbox) or `"sandbox-asia-1"` (the asia-1
+    sandbox) for sandbox testing, or your tenant's production region
+    (`"us-1"`, `"eu-1"`, `"eu-2"`, `"asia-1"`, `"asia-2"`, `"asia-3"`,
+    `"au-1"`, `"me-1"`).
+
+    **Example**
+
+    ```hot
+    get(::flagright::api/REGIONS, "sandbox")         // "https://sandbox.api.flagright.com"
+    get(::flagright::api/REGIONS, "sandbox-asia-1")  // "https://sandbox-asia-1.api.flagright.com"
+    get(::flagright::api/REGIONS, "eu-1")     // "https://eu-1.api.flagright.com"
+    ```
+    """
+}
+{
+  sandbox: "https://sandbox.api.flagright.com",
+  "sandbox-asia-1": "https://sandbox-asia-1.api.flagright.com",
+  "us-1": "https://us-1.api.flagright.com",
+  "eu-1": "https://eu-1.api.flagright.com",
+  "eu-2": "https://eu-2.api.flagright.com",
+  "asia-1": "https://asia-1.api.flagright.com",
+  "asia-2": "https://asia-2.api.flagright.com",
+  "asia-3": "https://asia-3.api.flagright.com",
+  "au-1": "https://au-1.api.flagright.com",
+  "me-1": "https://me-1.api.flagright.com"
+}
+
+ENVIRONMENTS
+meta {
+    doc: """
+    Alias for `REGIONS`: Flagright API base URLs keyed by environment/region name.
+
+    **Example**
+
+    ```hot
+    get(::flagright::api/ENVIRONMENTS, "us-1")  // "https://us-1.api.flagright.com"
+    ```
+    """
+}
+
+REGIONS
+
+DEFAULT_REGION
+meta {
+    doc: """
+    Default Flagright region when neither `opts` nor context specifies one (`"sandbox"`).
+
+    **Example**
+
+    ```hot
+    ::flagright::api/DEFAULT_REGION  // "sandbox"
+    ```
+    """
+}
+"sandbox"
+
+DEFAULT_PAGE_SIZE
+meta {
+    doc: """
+    Default page size used by Flagright batch retrieval and pagination helpers (`20`).
+
+    **Example**
+
+    ```hot
+    ::flagright::api/DEFAULT_PAGE_SIZE  // 20
+    ```
+    """
+}
+20
+
+MAX_BATCH_PAGE_SIZE
+meta {
+    doc: """
+    Maximum `pageSize` accepted by Flagright FRAML batch retrieval endpoints (`100`).
+
+    **Example**
+
+    ```hot
+    ::flagright::api/MAX_BATCH_PAGE_SIZE  // 100
+    ```
+    """
+}
+100
+
+MAX_PAGES
+meta {
+    doc: """
+    Safety ceiling on pages fetched in a single `collect-pages` traversal (`1000`).
+
+    **Example**
+
+    ```hot
+    ::flagright::api/MAX_PAGES  // 1000
+    ```
+    """
+}
+1000
+
+RETRYABLE_STATUSES
+meta {
+    doc: """
+    HTTP status codes that are transient and safe for a caller or handler
+    retry policy to retry: 408, 429, 500, 502, 503, and 504.
+
+    **Example**
+
+    ```hot
+    in(429, ::flagright::api/RETRYABLE_STATUSES)  // true
+    ```
+    """
+}
+[408, 429, 500, 502, 503, 504]
+
+// Normalized keys (lowercase, no `-` or `_`) whose values are always redacted
+// in `HttpError` bodies so KYC/KYB PII, payment details, and credentials never
+// leak into logs or traces.
+SENSITIVE_KEYS
+meta {
+    doc: """
+    Normalized attribute names (lowercase, `-` and `_` stripped) whose values
+    are replaced with `"[redacted]"` inside `HttpError` bodies.
+
+    **Example**
+
+    ```hot
+    in("ssn", ::flagright::api/SENSITIVE_KEYS)  // true
+    ```
+    """
+}
+[
+  "tin", "ssn", "dob", "dateofbirth", "birthdate", "taxid", "taxidentifier",
+  "passport", "passportnumber", "documentnumber", "idnumber",
+  "iban", "accountnumber", "routingnumber", "bic", "swiftcode",
+  "cardnumber", "pan", "cvv", "cardlast4digits", "walletaddress",
+  "phonenumber", "contactnumber", "email", "emailid",
+  "secret", "apikey", "xapikey", "authorization",
+  "signature", "xflagrightsignature", "password", "token"
+]
+
+// ---------------------------------------------------------------------------
+// Redaction
+// ---------------------------------------------------------------------------
+
+redact-text
+meta {
+    doc: """
+    Mask potential PII in free text: email addresses become `[redacted-email]`
+    and runs of four or more digits (allowing spaces, dots, slashes, and dashes
+    inside, covering SSNs, TINs, dates of birth, phone numbers, card numbers,
+    and account numbers) become `[redacted]`. Exposed for testing.
+
+    **Example**
+
+    ```hot
+    ::flagright::api/redact-text("Invalid SSN 123-45-6789 for ada@example.com")
+    // "Invalid SSN [redacted] for [redacted-email]"
+    ```
+    """
+}
+fn (text: Str): Str {
+  text
+    |> ::re/replace-all("[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\\.[A-Za-z]{2,}", "[redacted-email]")
+    |> ::re/replace-all("[0-9][0-9 ./-]{2,}[0-9]", "[redacted]")
+}
+
+is-sensitive-key
+meta {
+    doc: """
+    True when `key` matches an entry in `SENSITIVE_KEYS` after lowercasing and
+    stripping `-` and `_`. Exposed for testing.
+
+    **Example**
+
+    ```hot
+    ::flagright::api/is-sensitive-key("x-api-key")    // true
+    ::flagright::api/is-sensitive-key("dateOfBirth")  // true
+    ::flagright::api/is-sensitive-key("transactionId")  // false
+    ```
+    """
+}
+fn (key: Any): Bool {
+  normalized lowercase(Str(key)) |> replace("-", "") |> replace("_", "")
+  in(normalized, SENSITIVE_KEYS)
+}
+
+redact
+meta {
+    doc: """
+    Recursively remove PII and secrets from a decoded error payload: values
+    under sensitive keys become `"[redacted]"`, and all other strings are
+    masked with `redact-text`. Applied to every `HttpError`. Exposed for testing.
+
+    **Example**
+
+    ```hot
+    ::flagright::api/redact({userId: "u_1", ssn: "123-45-6789", detail: "call 512-555-0199"})
+    // {userId: "u_1", ssn: "[redacted]", detail: "call [redacted]"}
+    ```
+    """
+}
+fn (value: Any): Any {
+  cond {
+    is-map(value) => {
+      reduce(keys(value), (acc, k) {
+        v get(value, k)
+        assoc(acc, k, if(and(is-sensitive-key(k), is-some(v)), "[redacted]", redact(v)))
+      }, {})
+    }
+
+    is-vec(value) => { map(value, (item) { redact(item) }) }
+    is-str(value) => { redact-text(value) }
+    => { value }
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Errors
+// ---------------------------------------------------------------------------
+
+HttpError
+meta {
+    doc: """
+    A non-2xx Flagright API response.
+
+    - `status`: HTTP status code (`400`, `401`, `403`, `404`, `429`, `5xx`, ...)
+    - `headers`: response headers Map
+    - `body`: decoded response body with PII and secrets redacted
+    - `message`: one readable redacted summary line (safe to log)
+    - `error-code`: Flagright `errorCode` / `error` / `code` string when present
+    - `validation-error`: redacted `validationError` detail when present
+    - `request-id`: `x-request-id` / `x-amzn-requestid` / body `requestId` when present
+    - `retry-after`: parsed integer seconds from `Retry-After`, else null
+
+    **Example**
+
+    ```hot
+    e ::flagright::api/HttpError(::hot::http/HttpResponse({
+      status: 429,
+      headers: {"retry-after": "5"},
+      body: {errorCode: "TOO_MANY_REQUESTS", message: "Rate limit exceeded"}
+    }))
+    e.status       // 429
+    e.retry-after  // 5
+    ```
+    """
+}
+type {
+    status: Int,
+    headers: Map,
+    body: Any,
+    message: Str,
+    error-code: Str?,
+    validation-error: Str?,
+    request-id: Str?,
+    retry-after: Int?
+}
+
+parse-int
+meta {
+    doc: """
+    Parse an `Int` from an `Int` or decimal-digit `Str`; returns `null` for
+    anything else without throwing. Exposed for testing.
+
+    **Example**
+
+    ```hot
+    ::flagright::api/parse-int("30")   // 30
+    ::flagright::api/parse-int("abc")  // null
+    ```
+    """
+}
+fn (value: Any): Int? {
+  cond {
+    is-int(value) => { value }
+    not(is-str(value)) => { null }
+    ::re/is-match(trim(value), "^-?[0-9]{1,15}$") => { Int(trim(value)) }
+    => { null }
+  }
+}
+
+header
+meta {
+    doc: """
+    Case-insensitive header lookup on a headers Map. Returns `null` when absent.
+    Exposed for testing.
+
+    **Example**
+
+    ```hot
+    ::flagright::api/header({"Retry-After": "12"}, "retry-after")  // "12"
+    ::flagright::api/header({}, "retry-after")  // null
+    ```
+    """
+}
+fn (headers: Any, name: Str): Str? {
+  hs if(is-map(headers), headers, {})
+  wanted lowercase(name)
+  direct get(hs, wanted)
+  cond {
+    is-some(direct) => { Str(direct) }
+    => {
+      matches filter(keys(hs), (k) { eq(lowercase(Str(k)), wanted) })
+      if(is-empty(matches), null, Str(get(hs, first(matches))))
+    }
+  }
+}
+
+decode-body
+meta {no-doc: true}
+fn (body: Any): Any {
+  cond {
+    is-bytes(body) => {
+      text Str(body)
+      parsed from-json(text)
+      if(is-err(parsed), text, parsed)
+    }
+
+    is-str(body) => {
+      trimmed trim(body)
+      cond {
+        or(starts-with(trimmed, "{"), starts-with(trimmed, "[")) => {
+          parsed from-json(trimmed)
+          if(is-err(parsed), body, parsed)
+        }
+        => { body }
+      }
+    }
+    => { body }
+  }
+}
+
+body-str
+meta {no-doc: true}
+fn (body: Any, key: Str): Str? {
+  v if(is-map(body), get(body, key), null)
+  cond {
+    is-str(v) => { if(is-empty(trim(v)), null, trim(v)) }
+    is-int(v) => { Str(v) }
+    => { null }
+  }
+}
+
+extract-error-code
+meta {no-doc: true}
+fn (body: Any): Str? {
+  or(body-str(body, "errorCode"), or(body-str(body, "error"), body-str(body, "code")))
+}
+
+extract-validation-error
+meta {no-doc: true}
+fn (body: Any): Str? {
+  v if(is-map(body), get(body, "validationError"), null)
+  cond {
+    is-str(v) => { if(is-empty(trim(v)), null, trim(v)) }
+    is-map(v) => { to-json(v) }
+    is-vec(v) => { to-json(v) }
+    => { null }
+  }
+}
+
+error-message
+meta {
+    doc: """
+    Build a concise, redacted one-line error message from an HTTP status and
+    decoded (redacted) body, with actionable hints for 401 and 429 responses.
+    Exposed for testing.
+
+    **Example**
+
+    ```hot
+    ::flagright::api/error-message(400, {errorCode: "BadRequestError", message: "Invalid payload"})
+    // "flagright: HTTP 400 (BadRequestError): Invalid payload"
+    ```
+    """
+}
+fn (status: Int, body: Any): Str {
+  code extract-error-code(body)
+  code-part if(is-some(code), ` (${code})`, "")
+  detail cond {
+    is-map(body) => {
+      msg or(body-str(body, "message"), body-str(body, "detail"))
+      val extract-validation-error(body)
+      cond {
+        and(is-some(msg), is-some(val)) => { `${msg}: ${val}` }
+        is-some(msg) => { msg }
+        is-some(val) => { val }
+        => { null }
+      }
+    }
+
+    and(is-str(body), not(is-empty(trim(or(body, ""))))) => {
+      t trim(body)
+      if(gt(length(t), 200), `${slice(t, 0, 200)}...`, t)
+    }
+    => { null }
+  }
+
+  hint cond {
+    eq(status, 401) => { "check flagright.api.key and that it matches the configured region" }
+    eq(status, 429) => { "rate limited" }
+    => { null }
+  }
+
+  summary cond {
+    and(is-some(detail), is-some(hint)) => { `${detail} (${hint})` }
+    is-some(detail) => { detail }
+    is-some(hint) => { hint }
+    => { "no error details" }
+  }
+
+  `flagright: HTTP ${status}${code-part}: ${redact-text(summary)}`
+}
+
+HttpResponse -> HttpError
+meta {
+    doc: """
+    Build an `HttpError` from a non-2xx `HttpResponse`: decodes and redacts
+    the body, lifts `errorCode`, `validationError`, request id, and
+    `Retry-After`.
+
+    **Example**
+
+    ```hot
+    resp ::hot::http/HttpResponse({status: 404, headers: {}, body: {message: "Transaction not found"}})
+    ::flagright::api/HttpError(resp).status  // 404
+    ```
+    """
+}
+fn (response: HttpResponse): HttpError {
+  headers or(response.headers, {})
+  body redact(decode-body(response.body))
+  req-id or(
+    header(headers, "x-request-id"),
+    or(header(headers, "x-amzn-requestid"), body-str(body, "requestId"))
+  )
+  HttpError({
+    status: response.status,
+    headers: headers,
+    body: body,
+    message: error-message(response.status, body),
+    error-code: extract-error-code(body),
+    validation-error: extract-validation-error(body),
+    request-id: req-id,
+    retry-after: parse-int(header(headers, "retry-after"))
+  })
+}
+
+plain-error
+meta {no-doc: true}
+fn (error: Result): Any {
+  payload if(is-err(error), err-value(error), error)
+  if(or(is-null(payload), is-str(payload)), payload, untype(payload))
+}
+
+error-status
+meta {
+    doc: """
+    The HTTP status of a failed call (an `HttpError`, a `Result.Err` holding
+    one, or a Map with `status`), or `null` for transport errors.
+
+    **Example**
+
+    ```hot
+    ::flagright::api/error-status(err({status: 429}))  // 429
+    ::flagright::api/error-status(err("connection reset"))  // null
+    ```
+    """
+}
+fn (error: Result): Int? {
+  payload plain-error(error)
+  if(is-map(payload), parse-int(get(payload, "status")), null)
+}
+
+retry-after
+meta {
+    doc: """
+    The `retry-after` seconds from a failed call (`HttpError`, `Result.Err`,
+    or headers Map), or `null` when absent.
+
+    **Example**
+
+    ```hot
+    ::flagright::api/retry-after(err({status: 429, retry-after: 10}))  // 10
+    ::flagright::api/retry-after(err({status: 500}))  // null
+    ```
+    """
+}
+fn (error: Result): Int? {
+  payload plain-error(error)
+  cond {
+    not(is-map(payload)) => { null }
+    is-some(get(payload, "retry-after")) => { parse-int(get(payload, "retry-after")) }
+    is-map(get(payload, "headers")) => { parse-int(header(get(payload, "headers"), "retry-after")) }
+    => { null }
+  }
+}
+
+is-retryable
+meta {
+    doc: """
+    True when a failed call has a transient HTTP status worth retrying via a
+    caller or handler retry policy: 408, 429, 500, 502, 503, or 504.
+
+    **Example**
+
+    ```hot
+    ::flagright::api/is-retryable(err({status: 429}))  // true
+    ::flagright::api/is-retryable(err({status: 400}))  // false
+    ```
+    """
+}
+fn (error: Result): Bool {
+  status error-status(error)
+  and(is-some(status), in(status, RETRYABLE_STATUSES))
+}
+
+// ---------------------------------------------------------------------------
+// Credentials and region resolution
+// ---------------------------------------------------------------------------
+
+RequestOptions
+meta {
+    doc: """
+    Per-request options accepted as the optional trailing argument of every
+    API-calling function. A plain Map with the same keys works too.
+
+    - `api-key`: overrides `flagright.api.key` for this call (masked in call
+      records; blank or null is an Err, never a fallback to context)
+    - `region`: overrides `flagright.region` (e.g. `"sandbox"`, `"us-1"`, `"eu-1"`)
+    - `env`: alias for `region` (overrides `flagright.env`)
+    - `base-url`: custom base URL for this call; requires `api-key` in the same
+      `opts` so context credentials are never sent to a custom URL
+
+    **Example**
+
+    ```hot
+    ::flagright::api/RequestOptions({api-key: "fr_key", region: "eu-1"})
+    ```
+    """
+}
+type {
+    api-key: Str?,
+    region: Str?,
+    env: Str?,
+    base-url: Str?
+}
+
+non-blank
+meta {no-doc: true}
+fn (value: Any): Str? {
+  if(is-str(value), if(is-empty(trim(value)), null, trim(value)), null)
+}
+
+strip-trailing-slash
+meta {no-doc: true}
+fn (url: Str): Str {
+  trimmed trim(url)
+  cond {
+    and(gt(length(trimmed), 1), ends-with(trimmed, "/")) => {
+      strip-trailing-slash(slice(trimmed, 0, sub(length(trimmed), 1)))
+    }
+    => { trimmed }
+  }
+}
+
+region-url
+meta {
+    doc: """
+    Look up the Flagright base URL for a region/environment name (case-insensitive).
+    Returns an Err for unknown region names. Exposed for testing.
+
+    **Example**
+
+    ```hot
+    ::flagright::api/region-url("sandbox")  // "https://sandbox.api.flagright.com"
+    ::flagright::api/region-url("EU-1")     // "https://eu-1.api.flagright.com"
+    ```
+    """
+}
+fn (region: Str): Str {
+  name lowercase(trim(region))
+  url get(REGIONS, name)
+  if(is-some(url), url, err(`flagright: unknown region '${region}'. Expected one of: ${join(keys(REGIONS), ", ")}`))
+}
+
+resolve-region-name
+meta {no-doc: true}
+fn (region-val: Str?, env-val: Str?, source: Str): Str? {
+  r if(is-some(region-val), lowercase(trim(region-val)), null)
+  e if(is-some(env-val), lowercase(trim(env-val)), null)
+  cond {
+    and(is-some(r), is-some(e), ne(r, e)) => {
+      err(`flagright: ${source} specifies conflicting region '${region-val}' and env '${env-val}'`)
+    }
+
+    is-some(r) => { r }
+    is-some(e) => { e }
+    => { null }
+  }
+}
+
+resolve-from
+meta {
+    doc: """
+    Pure credential and endpoint resolver: merges `opts` over `ctx-values`
+    (`flagright.api.key`, `flagright.region`, `flagright.env`,
+    `flagright.base.url`) and defaults (`sandbox`).
+
+    Rules:
+    - `opts.api-key` wins over context; if `"api-key"` is present in `opts`
+      but blank or null, returns `Err` (never falls back to context).
+    - `opts.base-url` requires `opts.api-key` in the same `opts` so context
+      secrets are never sent to a custom URL.
+    - Precedence for URL: `opts.base-url` > `opts.region`/`opts.env` >
+      `ctx["flagright.base.url"]` > `ctx["flagright.region"]`/`ctx["flagright.env"]` >
+      `sandbox`.
+    - Returns `{api-key, region, base-url}` or `Err`. Never writes to context.
+
+    **Example**
+
+    ```hot
+    creds ::flagright::api/resolve-from({region: "eu-1"}, {"flagright.api.key": "k_test"})
+    creds.base-url  // "https://eu-1.api.flagright.com"
+    ```
+    """
+}
+fn (options: Map, ctx-values: Map): Map {
+  opts-has-key in("api-key", keys(options))
+  opts-key non-blank(get(options, "api-key"))
+  ctx-key non-blank(get(ctx-values, "flagright.api.key"))
+  key or(opts-key, ctx-key)
+
+  opts-has-base-url in("base-url", keys(options))
+  opts-base-url non-blank(get(options, "base-url"))
+  ctx-base-url non-blank(get(ctx-values, "flagright.base.url"))
+
+  opts-region resolve-region-name(non-blank(get(options, "region")), non-blank(get(options, "env")), "opts")
+  ctx-region resolve-region-name(non-blank(get(ctx-values, "flagright.region")), non-blank(get(ctx-values, "flagright.env")), "context")
+
+  cond {
+    and(opts-has-key, is-null(opts-key)) => {
+      err("flagright: api-key is in the call's opts but is blank or null. Pass a value, or leave api-key out to use flagright.api.key.")
+    }
+
+    and(opts-has-base-url, is-null(opts-base-url)) => {
+      err("flagright: base-url is in the call's opts but is blank or null. Pass a valid URL, or leave base-url out.")
+    }
+
+    and(is-some(opts-base-url), is-null(opts-key)) => {
+      err("flagright: base-url is in the call's opts without api-key. Pass api-key with it; context credentials are never sent to a per-call URL.")
+    }
+
+    is-err(opts-region) => { opts-region }
+    is-err(ctx-region) => { ctx-region }
+    is-null(key) => {
+      err("flagright: flagright.api.key is not set. Add your Flagright API key in Context Variables, or pass {api-key: ...} in opts.")
+    }
+    => {
+      chosen-region or(opts-region, or(ctx-region, DEFAULT_REGION))
+      cond {
+        is-some(opts-base-url) => {
+          {api-key: key, region: or(opts-region, "custom"), base-url: strip-trailing-slash(opts-base-url)}
+        }
+
+        is-some(opts-region) => {
+          url region-url(opts-region)
+          if(is-err(url), url, {api-key: key, region: opts-region, base-url: url})
+        }
+
+        is-some(ctx-base-url) => {
+          {api-key: key, region: or(ctx-region, "custom"), base-url: strip-trailing-slash(ctx-base-url)}
+        }
+        => {
+          url region-url(chosen-region)
+          if(is-err(url), url, {api-key: key, region: chosen-region, base-url: url})
+        }
+      }
+    }
+  }
+}
+
+resolve
+meta {
+    ctx: {
+        "flagright.api.key": {required: false},
+        "flagright.region": {required: false, secret: false},
+        "flagright.env": {required: false, secret: false},
+        "flagright.base.url": {required: false, secret: false}
+    },
+    doc: """
+    Resolve credentials and base URL for one call from `opts` over context
+    variables (see `resolve-from`). Marks every resolved API key as secret via
+    `::hot::ctx/mark-secret` and never writes to context.
+
+    **Example**
+
+    ```hot
+    creds ::flagright::api/resolve({api-key: "k_tenant_b", region: "us-1"})
+    creds.base-url  // "https://us-1.api.flagright.com"
+    ```
+    """
+}
+fn
+(): Map {
+  resolve({})
+},
+(options: Any): Map {
+  opts if(is-null(options), {}, untype(options))
+  opts-key non-blank(get(opts, "api-key"))
+  if(is-some(opts-key), ::ctx/mark-secret(opts-key))
+  ctx-key ::ctx/get("flagright.api.key")
+  if(and(is-str(ctx-key), not(is-empty(trim(ctx-key)))), ::ctx/mark-secret(trim(ctx-key)))
+  resolve-from(opts, {
+    "flagright.api.key": ctx-key,
+    "flagright.region": ::ctx/get("flagright.region"),
+    "flagright.env": ::ctx/get("flagright.env"),
+    "flagright.base.url": ::ctx/get("flagright.base.url")
+  })
+}
+
+// ---------------------------------------------------------------------------
+// Bodies, queries, and paths
+// ---------------------------------------------------------------------------
+
+compact
+meta {
+    doc: """
+    Recursively drop null-valued keys from maps and null elements from vectors
+    so POST/PATCH bodies never send JSON `null` for unset optional fields.
+    `false`, `0`, and `""` are kept. Exposed for testing.
+
+    **Example**
+
+    ```hot
+    ::flagright::api/compact({transactionId: "tx_1", tag: null, meta: {a: false, b: null}})
+    // {transactionId: "tx_1", meta: {a: false}}
+    ```
+    """
+}
+fn (value: Any): Any {
+  cond {
+    is-map(value) => {
+      reduce(keys(value), (acc, k) {
+        v get(value, k)
+        if(is-null(v), acc, assoc(acc, k, compact(v)))
+      }, {})
+    }
+
+    is-vec(value) => { map(filter(value, is-some), (item) { compact(item) }) }
+    => { value }
+  }
+}
+
+query-string
+meta {
+    doc: """
+    Encode non-null `params` entries as `?k=v&...` (URL-encoded, Vec values
+    comma-joined). Returns `""` when nothing remains. Exposed for testing.
+
+    **Example**
+
+    ```hot
+    ::flagright::api/query-string({validateOriginUserId: true, page: null})
+    // "?validateOriginUserId=true"
+    ```
+    """
+}
+fn (params: Any): Str {
+  m if(is-null(params), {}, untype(params))
+  kept filter-vals(m, is-some)
+  pairs map(keys(kept), (k) {
+    v get(kept, k)
+    text if(is-vec(v), join(map(v, (x) { Str(x) }), ","), Str(v))
+    `${::uri/encode(Str(k))}=${::uri/encode(text)}`
+  })
+  if(is-empty(pairs), "", `?${join(pairs, "&")}`)
+}
+
+seg
+meta {
+    doc: """
+    Percent-encode one URL path segment (a transaction id, user id, event id,
+    batch id, case id, or alert id).
+
+    **Example**
+
+    ```hot
+    ::flagright::api/seg("tx/42")  // "tx%2F42"
+    ```
+    """
+}
+fn (id: Any): Str {
+  ::uri/encode(Str(id))
+}
+
+// ---------------------------------------------------------------------------
+// Requests
+// ---------------------------------------------------------------------------
+
+build-request
+meta {
+    doc: """
+    Build (without sending) the `HttpRequest` for a Flagright API call with
+    `x-api-key` authentication. A Map or Vec `body` is compacted and JSON-encoded;
+    `null` or empty `""` sends no body. Exposed for testing.
+
+    **Example**
+
+    ```hot
+    req ::flagright::api/build-request("post", "https://sandbox.api.flagright.com/transactions", {transactionId: "tx_1", note: null}, "k_test")
+    req.method  // "POST"
+    get(req.headers, "x-api-key")  // "k_test"
+    ```
+    """
+}
+fn (method: Str, url: Str, body: Any, api-key: Str): HttpRequest {
+  encoded cond {
+    is-null(body) => { "" }
+    is-str(body) => { body }
+    is-map(body) => { to-json(compact(untype(body))) }
+    is-vec(body) => { to-json(compact(body)) }
+    => { "" }
+  }
+
+  has-body not(is-empty(encoded))
+  base {
+    "x-api-key": api-key,
+    Accept: "application/json",
+    "User-Agent": USER_AGENT
+  }
+
+  HttpRequest({
+    method: uppercase(method),
+    url: url,
+    headers: if(has-body, {...base, "Content-Type": "application/json"}, base),
+    body: encoded
+  })
+}
+
+response-body
+meta {no-doc: true}
+fn (body: Any): Any {
+  cond {
+    and(is-str(body), is-empty(trim(or(body, "")))) => { null }
+    => { body }
+  }
+}
+
+unwrap
+meta {
+    doc: """
+    Unwrap a Flagright `HttpResponse` (or transport `Err`): returns the decoded
+    body on 2xx (`null` when empty), passes transport `Err` through, and wraps
+    non-2xx responses in `err(HttpError)`. Exposed for testing.
+
+    **Example**
+
+    ```hot
+    ::flagright::api/unwrap(::hot::http/HttpResponse({status: 200, headers: {}, body: {status: "ALLOW"}}))
+    // {status: "ALLOW"}
+    ```
+    """
+}
+fn (response: Result): Any {
+  cond {
+    is-err(response) => { response }
+    is-ok-response(response) => { response-body(response.body) }
+    => { err(HttpError(response)) }
+  }
+}
+
+send
+meta {
+    doc: """
+    Send one Flagright API request: `path` starts with `/` (e.g. `"/transactions"`
+    or `"/management/cases"`), `query` becomes the query string, `body` becomes
+    compacted JSON (`null` sends none), and `opts` resolves credentials and
+    region (see `resolve`). Returns decoded JSON on 2xx, or `err(HttpError)`
+    on non-2xx.
+
+    **Example**
+
+    ```hot
+    txn ::flagright::api/send("GET", "/transactions/tx_123", {}, null, {})
+    if(is-err(txn), ::flagright::api/error-status(txn), txn.transactionId)
+    ```
+    """
+}
+fn
+(method: Str, path: Str, query: Map, body: Any): Any {
+  send(method, path, query, body, {})
+},
+(method: Str, path: Str, query: Map, body: Any, opts: Map): Any {
+  creds resolve(opts)
+  cond {
+    is-err(creds) => { creds }
+    => {
+      url `${creds.base-url}${path}${query-string(query)}`
+      unwrap(::http/request(build-request(method, url, body, creds.api-key)))
+    }
+  }
+}
+
+request
+meta {
+    doc: """
+    Execute a pure request spec `{method, path, query?, body?}` (as returned by
+    the `*-request` builders). If `spec` is an `Err` (for instance from input
+    validation), it is returned as-is without sending an HTTP request.
+
+    **Example**
+
+    ```hot
+    spec ::flagright::transactions/get-transaction-request("tx_123")
+    ::flagright::api/request(spec)
+    ```
+    """
+}
+fn
+(spec: Result): Any {
+  request(spec, {})
+},
+(spec: Result, opts: Map): Any {
+  cond {
+    is-err(spec) => { spec }
+    => {
+      send(
+        spec.method,
+        spec.path,
+        or(get(spec, "query"), {}),
+        get(spec, "body"),
+        opts
+      )
+    }
+  }
+}
+
+call
+meta {
+    doc: """
+    Low-level escape hatch for any Flagright FRAML or Management API endpoint.
+    `path` starts with `/` (e.g. `"/transactions/tx_1"` or `"/management/cases"`).
+    `params` become query parameters for `GET` and `DELETE` and the compacted
+    JSON body for other methods.
+
+    **Example**
+
+    ```hot
+    ::flagright::api/call("GET", "/management/cases", {pageSize: 20})
+    ::flagright::api/call("POST", "/events/transaction", {transactionId: "tx_1", transactionState: "SUCCESSFUL", timestamp: 1700000000000})
+    ```
+    """
+}
+fn
+(method: Str, path: Str): Any {
+  call(method, path, {}, {})
+},
+(method: Str, path: Str, params: Map): Any {
+  call(method, path, params, {})
+},
+(method: Str, path: Str, params: Map, opts: Map): Any {
+  m uppercase(method)
+  in-query or(eq(m, "GET"), eq(m, "DELETE"))
+  send(m, path, if(in-query, params, {}), if(in-query, null, params), opts)
+}
+
+// ---------------------------------------------------------------------------
+// Pagination
+//
+// FRAML batch retrieval endpoints (`GET /batch/.../{batchId}`) are numbered:
+// `page` + `pageSize` in, `{<items-key>: [...], totalCount}` out. The
+// Management API case list (`GET /management/cases`) is cursor based: `start`
+// + `pageSize` in, `{items, next, hasNext, prev, hasPrev, count, last}` out.
+// ---------------------------------------------------------------------------
+
+page-items
+meta {
+    doc: """
+    Extract the item vector from a paginated Flagright response under
+    `items-key` (e.g. `"transactions"`, `"consumerUsers"`, `"businessUsers"`,
+    `"transactionEvents"`, or `"items"` on Management API lists), or `[]` when
+    absent. Exposed for testing.
+
+    **Example**
+
+    ```hot
+    ::flagright::api/page-items({transactions: [{transactionId: "t1"}], totalCount: 1}, "transactions")
+    // [{transactionId: "t1"}]
+    ```
+    """
+}
+fn (response: Any, items-key: Str): Vec {
+  cond {
+    not(is-map(response)) => { [] }
+    is-vec(get(response, items-key)) => { get(response, items-key) }
+    => { [] }
+  }
+}
+
+page-total
+meta {
+    doc: """
+    Read `totalCount` from a FRAML batch retrieval response, or `null` when
+    absent. Exposed for testing.
+
+    **Example**
+
+    ```hot
+    ::flagright::api/page-total({transactions: [], totalCount: 42})  // 42
+    ```
+    """
+}
+fn (response: Any): Int? {
+  cond {
+    not(is-map(response)) => { null }
+    is-some(get(response, "totalCount")) => { parse-int(get(response, "totalCount")) }
+    => { null }
+  }
+}
+
+next-page
+meta {
+    doc: """
+    Compute the next 1-based page number of a FRAML batch retrieval endpoint
+    after fetching `current` at `page-size`, or `null` when the last page was
+    reached (empty page, `totalCount` satisfied, or a short page when no total
+    is present). Exposed for testing.
+
+    **Example**
+
+    ```hot
+    ::flagright::api/next-page({transactions: [1, 2], totalCount: 5}, 1, 2, "transactions")  // 2
+    ::flagright::api/next-page({transactions: [5], totalCount: 5}, 3, 2, "transactions")     // null
+    ```
+    """
+}
+fn (response: Any, current: Int, page-size: Int, items-key: Str): Int? {
+  items page-items(response, items-key)
+  count length(items)
+  total page-total(response)
+  fetched add(mul(sub(current, 1), page-size), count)
+  cond {
+    eq(count, 0) => { null }
+    and(is-some(total), gte(fetched, total)) => { null }
+    and(is-null(total), lt(count, page-size)) => { null }
+    => { add(current, 1) }
+  }
+}
+
+next-cursor
+meta {
+    doc: """
+    Read the cursor for the next page of a cursor-paginated Management API list
+    (`GET /management/cases`): the `next` string, or `null` when `hasNext` is
+    `false` or `next` is missing or blank. Pass it back as the `start` query
+    parameter. Exposed for testing.
+
+    **Example**
+
+    ```hot
+    ::flagright::api/next-cursor({items: [], next: "c2", hasNext: true})   // "c2"
+    ::flagright::api/next-cursor({items: [], next: "c2", hasNext: false})  // null
+    ```
+    """
+}
+fn (response: Any): Str? {
+  cond {
+    not(is-map(response)) => { null }
+    eq(get(response, "hasNext"), false) => { null }
+    => { non-blank(get(response, "next")) }
+  }
+}
+
+list-page
+meta {
+    doc: """
+    GET one page of a Flagright list or batch retrieval endpoint. Batch
+    endpoints take `page` (1-based) and `pageSize`; the Management API case
+    list takes a `start` cursor and `pageSize`. Other `params` are passed as
+    endpoint filters.
+
+    **Example**
+
+    ```hot
+    ::flagright::api/list-page("/batch/transactions/batch_1", {page: 1, pageSize: 20})
+    ::flagright::api/list-page("/management/cases", {pageSize: 20})
+    ```
+    """
+}
+fn
+(path: Str, params: Map): Any {
+  list-page(path, params, {})
+},
+(path: Str, params: Map, opts: Map): Any {
+  send("GET", path, params, null, opts)
+}
+
+collect-pages
+meta {
+    doc: """
+    Traverse 1-based pages of a FRAML batch retrieval endpoint using
+    `fetch(page, page-size)`, concatenating items from `items-key` until
+    `limit` items are collected, the last page is reached, `MAX_PAGES` is hit,
+    or `fetch` returns an `Err` (propagated immediately). Exposed for testing;
+    `collect` wraps it.
+
+    **Example**
+
+    ```hot
+    ::flagright::api/collect-pages((p, s) { {transactions: [p], totalCount: 3} }, 1, 1, 10, "transactions", [])
+    // [1, 2, 3]
+    ```
+    """
+}
+fn (fetch: Fn, page: Int, page-size: Int, limit: Int, items-key: Str, acc: Vec): Vec {
+  cond {
+    lte(limit, 0) => { [] }
+    gte(length(acc), limit) => { slice(acc, 0, limit) }
+    gt(page, MAX_PAGES) => { acc }
+    => {
+      resp fetch(page, page-size)
+      cond {
+        is-err(resp) => { resp }
+        => {
+          items page-items(resp, items-key)
+          combined concat(acc, items)
+          nxt next-page(resp, page, page-size, items-key)
+          cond {
+            gte(length(combined), limit) => { slice(combined, 0, limit) }
+            is-null(nxt) => { combined }
+            => { collect-pages(fetch, nxt, page-size, limit, items-key, combined) }
+          }
+        }
+      }
+    }
+  }
+}
+
+collect
+meta {
+    doc: """
+    Collect up to `limit` items across numbered pages (`page` + `pageSize`) of
+    a FRAML batch retrieval endpoint (`GET path`), reading items from
+    `items-key` (`"transactions"`, `"transactionEvents"`, `"consumerUsers"`,
+    `"businessUsers"`). For the cursor-paginated case list use
+    `collect-cursor`.
+
+    **Example**
+
+    ```hot
+    txns ::flagright::api/collect("/batch/transactions/batch_1", {pageSize: 50}, 200, "transactions")
+    length(txns)
+    ```
+    """
+}
+fn
+(path: Str, params: Map, limit: Int, items-key: Str): Vec {
+  collect(path, params, limit, items-key, {})
+},
+(path: Str, params: Map, limit: Int, items-key: Str, opts: Map): Vec {
+  raw-size parse-int(get(params, "pageSize"))
+  page-size if(and(is-some(raw-size), gt(raw-size, 0)), raw-size, DEFAULT_PAGE_SIZE)
+  start-page or(parse-int(get(params, "page")), 1)
+  fetch (p, size) { list-page(path, {...untype(params), page: p, pageSize: size}, opts) }
+  collect-pages(fetch, start-page, page-size, limit, items-key, [])
+}
+
+collect-cursor-pages
+meta {
+    doc: """
+    Follow `next` cursors of a cursor-paginated Management API list using
+    `fetch(start, page-size)` (`start` is `null` for the first page),
+    concatenating items from `items-key` until `limit` items are collected,
+    `next-cursor` returns `null`, a page comes back empty, the cursor repeats,
+    `pages` reaches `MAX_PAGES`, or `fetch` returns an `Err` (propagated
+    immediately). Exposed for testing; `collect-cursor` wraps it.
+
+    **Example**
+
+    ```hot
+    fetch (start, size) {
+      if(is-null(start), {items: [1, 2], next: "c2", hasNext: true}, {items: [3], hasNext: false})
+    }
+    ::flagright::api/collect-cursor-pages(fetch, null, 2, 10, "items", [], 0)
+    // [1, 2, 3]
+    ```
+    """
+}
+fn (fetch: Fn, start: Str?, page-size: Int, limit: Int, items-key: Str, acc: Vec, pages: Int): Vec {
+  cond {
+    lte(limit, 0) => { [] }
+    gte(length(acc), limit) => { slice(acc, 0, limit) }
+    gte(pages, MAX_PAGES) => { acc }
+    => {
+      resp fetch(start, page-size)
+      cond {
+        is-err(resp) => { resp }
+        => {
+          items page-items(resp, items-key)
+          combined concat(acc, items)
+          nxt next-cursor(resp)
+          cond {
+            gte(length(combined), limit) => { slice(combined, 0, limit) }
+            is-empty(items) => { combined }
+            is-null(nxt) => { combined }
+            eq(nxt, start) => { combined }
+            => { collect-cursor-pages(fetch, nxt, page-size, limit, items-key, combined, add(pages, 1)) }
+          }
+        }
+      }
+    }
+  }
+}
+
+collect-cursor
+meta {
+    doc: """
+    Collect up to `limit` items across a cursor-paginated Management API list
+    (`GET path`, e.g. `/management/cases`): sends `pageSize` and, after the
+    first page, `start` set to the previous response's `next`, reading items
+    from `items-key` (`"items"`). A `start` in `params` resumes from that
+    cursor.
+
+    **Example**
+
+    ```hot
+    cases ::flagright::api/collect-cursor("/management/cases", {pageSize: 50}, 200, "items")
+    length(cases)
+    ```
+    """
+}
+fn
+(path: Str, params: Map, limit: Int, items-key: Str): Vec {
+  collect-cursor(path, params, limit, items-key, {})
+},
+(path: Str, params: Map, limit: Int, items-key: Str, opts: Map): Vec {
+  raw-size parse-int(get(params, "pageSize"))
+  page-size if(and(is-some(raw-size), gt(raw-size, 0)), raw-size, DEFAULT_PAGE_SIZE)
+  first-start non-blank(get(params, "start"))
+  fetch (cursor, size) { list-page(path, compact({...untype(params), start: cursor, pageSize: size}), opts) }
+  collect-cursor-pages(fetch, first-start, page-size, limit, items-key, [], 0)
+}

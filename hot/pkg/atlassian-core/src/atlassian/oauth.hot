@@ -1,0 +1,310 @@
+::atlassian::oauth ns
+meta {
+    doc: """
+    Atlassian Cloud OAuth 2.0 (3LO) consent, token exchange, refresh, and
+    accessible-resources helpers built on `hot.dev/oauth2`.
+
+    **Flow**
+
+    1. Redirect the user to `authorize-url(...)` (`audience=api.atlassian.com`,
+       `prompt=consent`, and `offline_access` are included by default so
+       Atlassian issues a refresh token).
+    2. In your callback handler, call `exchange-code(...)` to trade `?code=`
+       for `access_token` and `refresh_token`.
+    3. Call `accessible-resources(tokens.access_token)` to discover the
+       user's authorized Atlassian Cloud sites and their `id` (`cloud-id`).
+    4. Persist `refresh_token` and `cloud-id` per user. Atlassian rotates
+       refresh tokens on every refresh, so always save the new
+       `refresh_token` returned by `refresh-token(...)` or
+       `::atlassian::auth/latest-refresh-token(opts)`.
+    """
+}
+
+::auth ::atlassian::auth
+::ctx ::hot::ctx
+::http ::hot::http
+::oauth2 ::oauth2
+
+pkce-verifier
+meta {
+    doc: """
+    Generate a high-entropy PKCE code verifier (43-character base64url
+    string of 32 random bytes, marked as a secret).
+
+    **Example**
+
+    ```hot
+    length(::atlassian::oauth/pkce-verifier())  // 43
+    ```
+    """
+}
+
+::oauth2/pkce-verifier
+
+pkce-challenge
+meta {
+    doc: """
+    Compute the S256 PKCE code challenge (`BASE64URL(SHA256(verifier))`) for
+    a PKCE code verifier.
+
+    **Example**
+
+    ```hot
+    ::atlassian::oauth/pkce-challenge("dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk")
+    // "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM"
+    ```
+    """
+}
+
+::oauth2/pkce-challenge
+
+authorize-scopes
+meta {
+    doc: """
+    Format the `scope` parameter for `authorize-url`: deduplicates `scopes`
+    and appends `offline_access` when `offline` is `true` so Atlassian
+    issues a refresh token.
+
+    **Example**
+
+    ```hot
+    ::atlassian::oauth/authorize-scopes(["read:jira-work", "read:jira-user"], true)
+    // "read:jira-work read:jira-user offline_access"
+
+    ::atlassian::oauth/authorize-scopes("read:jira-work", false)
+    // "read:jira-work"
+    ```
+    """
+}
+fn (scopes: Str | Vec, offline: Bool): Str {
+  base ::auth/normalize-scopes(scopes)
+  all if(and(offline, not(in("offline_access", base))), concat(base, ["offline_access"]), base)
+  join(all, " ")
+}
+
+build-authorize-params
+meta {
+    doc: """
+    Build Atlassian-specific authorization query parameters and optional
+    PKCE challenge for `authorize-url` (pure).
+
+    Options (all optional):
+    - `audience` - defaults to `"api.atlassian.com"`
+    - `prompt` - defaults to `"consent"` (pass `prompt: null` to omit)
+    - `code-verifier` - PKCE verifier whose S256 challenge is sent
+    - `code-challenge` - precomputed S256 challenge (instead of `code-verifier`)
+    - `extra` - Map of additional query parameters merged last
+
+    **Example**
+
+    ```hot
+    built ::atlassian::oauth/build-authorize-params({})
+    built.params  // {audience: "api.atlassian.com", prompt: "consent"}
+    built.code-challenge  // null
+    ```
+    """
+}
+fn (opts: Map): Map {
+  verifier get(opts, "code-verifier")
+  challenge or(get(opts, "code-challenge"), if(::auth/is-blank-value(verifier), null, pkce-challenge(verifier)))
+  prompt if(in("prompt", keys(opts)), get(opts, "prompt"), "consent")
+  audience or(get(opts, "audience"), ::atlassian/AUDIENCE)
+  {
+    params: filter-vals({
+      audience: audience,
+      prompt: prompt,
+      ...or(get(opts, "extra"), {})
+    }, is-some),
+    code-challenge: challenge
+  }
+}
+
+authorize-url
+meta {
+    doc: """
+    Build the Atlassian Cloud OAuth 2.0 (3LO) consent URL
+    (`https://auth.atlassian.com/authorize`) with
+    `audience=api.atlassian.com`, `response_type=code`, `prompt=consent`,
+    and `offline_access` (unless `opts.offline` is `false`).
+
+    **Example**
+
+    ```hot
+    url ::atlassian::oauth/authorize-url(
+      "my-client-id",
+      "https://app.example.com/oauth/atlassian",
+      ["read:jira-work", "read:confluence-content.all"],
+      "csrf-state-123"
+    )
+    ```
+    """
+}
+fn
+(client-id: Str, redirect-uri: Str, scopes: Str | Vec, state: Str): Str {
+  authorize-url(client-id, redirect-uri, scopes, state, {})
+},
+(client-id: Str, redirect-uri: Str, scopes: Str | Vec, state: Str, opts: Map): Str {
+  built build-authorize-params(opts)
+  scope-str authorize-scopes(scopes, ne(get(opts, "offline"), false))
+  ::oauth2/authorize-url(filter-vals({
+    authorize-url: ::atlassian/AUTH_URL,
+    client-id: client-id,
+    redirect-uri: redirect-uri,
+    scope: if(::auth/is-blank-value(scope-str), null, scope-str),
+    state: if(::auth/is-blank-value(state), null, state),
+    code-challenge: get(built, "code-challenge"),
+    extra: built.params
+  }, is-some))
+}
+
+exchange-code
+meta {
+    doc: """
+    Exchange an OAuth 2.0 authorization `code` for tokens at
+    `https://auth.atlassian.com/oauth/token`. Returns Atlassian's token
+    response (`access_token`, `expires_in`, `refresh_token`, `scope`,
+    `token_type`) or `Err(::atlassian::auth/TokenError)`. Pass
+    `{code-verifier: ...}` in `opts` when PKCE was used. All secrets and
+    returned tokens are masked via `::hot::ctx/mark-secret`.
+
+    **Example**
+
+    ```hot
+    tokens ::atlassian::oauth/exchange-code(
+      ::hot::ctx/get("atlassian.client.id"),
+      ::hot::ctx/get("atlassian.client.secret"),
+      "auth-code-from-callback",
+      "https://app.example.com/oauth/atlassian"
+    )
+    tokens.expires_in
+    ```
+    """
+}
+fn
+(client-id: Str, client-secret: Str, code: Str, redirect-uri: Str): Map {
+  exchange-code(client-id, client-secret, code, redirect-uri, {})
+},
+(client-id: Str, client-secret: Str, code: Str, redirect-uri: Str, opts: Map): Map {
+  ::auth/mark-fields({client-secret: client-secret}, ["client-secret"])
+  ::ctx/mark-secret(code)
+  verifier get(opts, "code-verifier")
+  if(not(::auth/is-blank-value(verifier)), ::ctx/mark-secret(verifier))
+  tokens ::oauth2/exchange-code(::atlassian/TOKEN_URL, filter-vals({
+    client-id: client-id,
+    client-secret: client-secret,
+    code: code,
+    redirect-uri: redirect-uri,
+    code-verifier: if(::auth/is-blank-value(verifier), null, verifier)
+  }, is-some))
+  if(is-err(tokens), err(::auth/token-error("atlassian: token exchange failed", err-value(tokens))), ::auth/mark-token-response(tokens))
+}
+
+refresh-token
+meta {
+    doc: """
+    Exchange a refresh token for a fresh access token (and a newly rotated
+    `refresh_token`) at `https://auth.atlassian.com/oauth/token` (no cache).
+    Returns Atlassian's token response or `Err(::atlassian::auth/TokenError)`.
+    Always persist the returned `refresh_token` because Atlassian invalidates
+    the previous refresh token upon rotation.
+
+    **Example**
+
+    ```hot
+    tokens ::atlassian::oauth/refresh-token(
+      ::hot::ctx/get("atlassian.client.id"),
+      ::hot::ctx/get("atlassian.client.secret"),
+      ::hot::ctx/get("atlassian.oauth.refresh-token")
+    )
+    tokens.expires_in
+    ```
+    """
+}
+fn (client-id: Str, client-secret: Str, token: Str): Map {
+  ::auth/refresh-token-grant(client-id, client-secret, token)
+}
+
+accessible-resources
+meta {
+    doc: """
+    Fetch the Atlassian Cloud sites (`[{id, url, name, scopes, avatarUrl}]`)
+    accessible to `access-token` from
+    `GET https://api.atlassian.com/oauth/token/accessible-resources`.
+    Use each entry's `id` as `cloud-id` (`atlassian.cloud.id`) for Jira and
+    Confluence OAuth API calls. Marks `access-token` as a secret.
+
+    **Example**
+
+    ```hot
+    sites ::atlassian::oauth/accessible-resources(::hot::ctx/get("atlassian.access.token"))
+    first(sites).id
+    ```
+    """
+}
+fn (access-token: Str): Vec {
+  cond {
+    ::auth/is-blank-value(access-token) => {
+      err(::auth/token-error("atlassian: accessible-resources requires a non-blank access-token"))
+    }
+    => {
+      ::ctx/mark-secret(access-token)
+      auth-header ::ctx/mark-secret(`Bearer ${trim(access-token)}`)
+      response ::http/request(::http/HttpRequest({
+        method: "GET",
+        url: ::atlassian/ACCESSIBLE_RESOURCES_URL,
+        headers: {Authorization: auth-header, Accept: "application/json"},
+        body: ""
+      }))
+      cond {
+        is-err(response) => {
+          err(::auth/token-error("atlassian: accessible-resources request failed", err-value(response)))
+        }
+
+        ::http/is-ok-response(response) => {
+          if(is-vec(response.body), response.body, [])
+        }
+
+        => {
+          err(::auth/token-error("atlassian: accessible-resources request failed", {status: response.status, body: response.body}))
+        }
+      }
+    }
+  }
+}
+
+granted-scopes
+meta {
+    doc: """
+    Return the scopes granted in an Atlassian token response (`scope` split
+    on spaces, deduplicated).
+
+    **Example**
+
+    ```hot
+    ::atlassian::oauth/granted-scopes({scope: "read:jira-work offline_access"})
+    // ["read:jira-work", "offline_access"]
+    ```
+    """
+}
+fn (tokens: Map): Vec {
+  ::auth/normalize-scopes(or(get(tokens, "scope"), ""))
+}
+
+missing-scopes
+meta {
+    doc: """
+    Return the scopes from `required` (Vec or space/comma-separated Str)
+    that are absent from a token response's `scope` field.
+
+    **Example**
+
+    ```hot
+    ::atlassian::oauth/missing-scopes({scope: "read:jira-work"}, ["read:jira-work", "write:jira-work"])
+    // ["write:jira-work"]
+    ```
+    """
+}
+fn (tokens: Map, required: Str | Vec): Vec {
+  granted granted-scopes(tokens)
+  filter(::auth/normalize-scopes(required), (s) { not(in(s, granted)) })
+}

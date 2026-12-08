@@ -1,0 +1,32 @@
+::notabene::integration::ctx ns
+
+::env ::hot::env
+
+// Credentials for the notabene integration suite. Unset environment variables
+// are skipped entirely so absent credentials behave exactly as if never
+// configured.
+::hot::ctx/set(filter-vals({
+  "notabene.access.token": ::env/get("NOTABENE_ACCESS_TOKEN", ""),
+  "notabene.client.id": ::env/get("NOTABENE_CLIENT_ID", ""),
+  "notabene.client.secret": ::env/get("NOTABENE_CLIENT_SECRET", ""),
+  "notabene.env": ::env/get("NOTABENE_ENV", ""),
+  "notabene.vasp.did": ::env/get("NOTABENE_VASP_DID", ""),
+  "notabene.base.url": ::env/get("NOTABENE_BASE_URL", ""),
+  "notabene.token.url": ::env/get("NOTABENE_TOKEN_URL", ""),
+  "notabene.audience": ::env/get("NOTABENE_AUDIENCE", "")
+}, (v) { not(is-empty(v)) }))
+
+configured
+meta {
+    doc: """True when NOTABENE_ACCESS_TOKEN or NOTABENE_CLIENT_ID + NOTABENE_CLIENT_SECRET are set."""
+}
+fn (): Bool {
+  ::notabene::api/is-configured()
+}
+
+skip
+meta {doc: """Record a skip and pass."""}
+fn (why: Str): Bool {
+  println(`notabene integration: ${why} - skipping`)
+  assert(true, `skipped: ${why}`)
+}

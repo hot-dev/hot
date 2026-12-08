@@ -1,0 +1,1143 @@
+::sam-gov::api ns
+meta {
+    ctx: {
+        "sam-gov.api-key": {required: false},
+        "sam-gov.base-url": {required: false, secret: false}
+    },
+    doc: """
+    Transport for GSA's SAM.gov Public APIs: settings resolution (per-call
+    `opts` over context variables over defaults), URL and error redaction
+    (so `api_key`, SSNs, TINs, EINs, and emails never leak into `HttpError`),
+    typed `HttpError` with `HttpResponse -> HttpError` coercion, JSON
+    requests, an authenticated `call` escape hatch, and 0-indexed page
+    collection over `page`, `size`, and `totalRecords`.
+
+    | opts key | Context variable | Default |
+    |---|---|---|
+    | `api-key` | `sam-gov.api-key` | none: calls fail without it |
+    | `base-url` | `sam-gov.base-url` | `https://api.sam.gov` |
+
+    **Per-call credentials.** Every resolved `api-key` is passed to
+    `::hot::ctx/mark-secret` so call records mask it, and nothing from `opts`
+    is written to context. An `api-key` present in `opts` but blank or null
+    returns an `Err` and never falls back to context. A per-call `base-url`
+    requires an `api-key` in the same `opts` so context credentials are never
+    sent to a custom URL.
+
+    **No silent retries.** Nothing here retries or sleeps. Check
+    `is-retryable` on an `Err` and use a handler or schedule `retry` policy.
+    """
+}
+
+::ctx ::hot::ctx
+::uri ::hot::uri
+::re ::hot::regex
+
+is-ok-response ::hot::http/is-ok-response
+HttpRequest ::hot::http/HttpRequest
+HttpResponse ::hot::http/HttpResponse
+
+SOURCE
+meta {
+    doc: """
+    Source identifier attached to every `HttpError` from this package (`"sam-gov"`).
+
+    **Example**
+
+    ```hot
+    ::sam-gov::api/SOURCE  // "sam-gov"
+    ```
+    """
+}
+"sam-gov"
+
+BASE_URL
+meta {
+    doc: """
+    Default production SAM.gov API root (`"https://api.sam.gov"`).
+
+    **Example**
+
+    ```hot
+    ::sam-gov::api/BASE_URL  // "https://api.sam.gov"
+    ```
+    """
+}
+"https://api.sam.gov"
+
+ALPHA_BASE_URL
+meta {
+    doc: """
+    GSA SAM.gov alpha/sandbox API root (`"https://api-alpha.sam.gov"`).
+
+    **Example**
+
+    ```hot
+    ::sam-gov::api/ALPHA_BASE_URL  // "https://api-alpha.sam.gov"
+    ```
+    """
+}
+"https://api-alpha.sam.gov"
+
+PACKAGE_AGENT
+meta {no-doc: true}
+"hot-dev-sam-gov-pkg/0.1 (+https://hot.dev)"
+
+RETRYABLE_STATUSES
+meta {
+    doc: """
+    HTTP status codes safe to retry with backoff (`[408, 429, 500, 502, 503, 504]`).
+
+    **Example**
+
+    ```hot
+    in(429, ::sam-gov::api/RETRYABLE_STATUSES)  // true
+    ```
+    """
+}
+[408, 429, 500, 502, 503, 504]
+
+DEFAULT_PAGE_SIZE
+meta {
+    doc: """
+    Default page size for SAM.gov synchronous search endpoints (`10`).
+
+    **Example**
+
+    ```hot
+    ::sam-gov::api/DEFAULT_PAGE_SIZE  // 10
+    ```
+    """
+}
+10
+
+MAX_PAGE_SIZE
+meta {
+    doc: """
+    Maximum page size allowed by SAM.gov synchronous Exclusions and Entity Information endpoints (`10`).
+
+    **Example**
+
+    ```hot
+    ::sam-gov::api/MAX_PAGE_SIZE  // 10
+    ```
+    """
+}
+10
+
+MAX_SYNC_RECORDS
+meta {
+    doc: """
+    Maximum total records reachable synchronously per query on SAM.gov (`10000`).
+
+    **Example**
+
+    ```hot
+    ::sam-gov::api/MAX_SYNC_RECORDS  // 10000
+    ```
+    """
+}
+10000
+
+MAX_PAGES
+meta {
+    doc: """
+    Hard page ceiling for `collect-pages` (`1000`, matching `MAX_SYNC_RECORDS / MAX_PAGE_SIZE`).
+
+    **Example**
+
+    ```hot
+    ::sam-gov::api/MAX_PAGES  // 1000
+    ```
+    """
+}
+1000
+
+SENSITIVE_KEYS
+meta {no-doc: true}
+[
+  "apikey",
+  "xapikey",
+  "authorization",
+  "ssn",
+  "tin",
+  "ein",
+  "ssnortinorein",
+  "socialsecuritynumber",
+  "taxpayerid",
+  "taxidentificationnumber",
+  "bankaccount",
+  "accountnumber",
+  "routingnumber",
+  "eft",
+  "secret",
+  "password",
+  "token",
+  "cookie",
+  "setcookie"
+]
+
+SENSITIVE_HEADER_KEYS
+meta {no-doc: true}
+["x-api-key", "authorization", "cookie", "set-cookie"]
+
+// ---------------------------------------------------------------------------
+// Settings and per-call credentials
+// ---------------------------------------------------------------------------
+
+given
+meta {
+    doc: """
+    True for a non-null value that is not a blank string. `false` and `0` are
+    considered given.
+
+    **Example**
+
+    ```hot
+    ::sam-gov::api/given("abc")  // true
+    ::sam-gov::api/given(0)      // true
+    ::sam-gov::api/given(false)  // true
+    ::sam-gov::api/given("  ")   // false
+    ::sam-gov::api/given(null)   // false
+    ```
+    """
+}
+fn (v: Any): Bool {
+  match v {
+    Null => { false }
+    Str => { not(is-empty(trim(v))) }
+    _ => { true }
+  }
+}
+
+non-blank
+meta {no-doc: true}
+fn (v: Any): Str? {
+  if(is-str(v), if(is-empty(trim(v)), null, trim(v)), null)
+}
+
+strip-slash
+meta {no-doc: true}
+fn (url: Str): Str {
+  ::re/replace-all(url, "/+$", "")
+}
+
+resolve-from
+meta {
+    doc: """
+    Pure settings resolver for one call: `{api-key, base-url}` from `opts`
+    first, then `ctx-values`, then defaults.
+
+    Returns an `Err` when:
+    - `api-key` is present in `opts` but blank or null (never falls back to context)
+    - `base-url` is present in `opts` without a non-blank `api-key` in `opts`
+      (so context secrets never leak to a per-call URL)
+    - neither `opts` nor `ctx-values` supplies an API key
+
+    **Example**
+
+    ```hot
+    cfg ::sam-gov::api/resolve-from({}, {"sam-gov.api-key": "k-ctx"})
+    cfg.base-url  // "https://api.sam.gov"
+
+    is-err(::sam-gov::api/resolve-from({api-key: ""}, {"sam-gov.api-key": "k-ctx"}))  // true
+    ```
+    """
+}
+fn (opts: Map, ctx-values: Map): Map {
+  opts-key non-blank(get(opts, "api-key"))
+  opts-url non-blank(get(opts, "base-url"))
+  ctx-key non-blank(get(ctx-values, "sam-gov.api-key"))
+  ctx-url non-blank(get(ctx-values, "sam-gov.base-url"))
+  api-key or(opts-key, ctx-key)
+  cond {
+    and(in("api-key", keys(opts)), is-null(opts-key)) => {
+      err("sam-gov: api-key is in the call's opts but is blank or null. Pass a value, or leave api-key out to use sam-gov.api-key.")
+    }
+
+    and(is-some(opts-url), is-null(opts-key)) => {
+      err("sam-gov: base-url is in the call's opts without api-key. Pass api-key with it. Context credentials are never sent to a per-call URL.")
+    }
+
+    is-null(api-key) => {
+      err("sam-gov: sam-gov.api-key is not set. Add your SAM.gov API key in Context Variables, or pass {api-key: ...} in opts.")
+    }
+    => {
+      {
+        api-key: api-key,
+        base-url: strip-slash(or(opts-url, ctx-url, BASE_URL))
+      }
+    }
+  }
+}
+
+resolve
+meta {
+    ctx: {
+        "sam-gov.api-key": {required: false},
+        "sam-gov.base-url": {required: false, secret: false}
+    },
+    doc: """
+    Resolve `{api-key, base-url}` for one call from `opts` over context
+    variables over defaults (see `resolve-from`). Calls
+    `::hot::ctx/mark-secret` on every resolved credential and never writes
+    to context.
+
+    **Example**
+
+    ```hot
+    cfg ::sam-gov::api/resolve({api-key: ::hot::ctx/get("tenant.sam-gov.api-key")})
+    cfg.base-url
+    ```
+    """
+}
+fn
+(): Map {
+  resolve({})
+},
+(opts: Map): Map {
+  opts-key non-blank(get(opts, "api-key"))
+  if(is-some(opts-key), ::ctx/mark-secret(opts-key))
+  resolved resolve-from(opts, {
+    "sam-gov.api-key": ::ctx/get("sam-gov.api-key"),
+    "sam-gov.base-url": ::ctx/get("sam-gov.base-url")
+  })
+  cond {
+    is-err(resolved) => { resolved }
+    => { {...resolved, api-key: ::ctx/mark-secret(resolved.api-key)} }
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Redaction
+// ---------------------------------------------------------------------------
+
+redact-secret
+meta {no-doc: true}
+fn (s: Str, secret: Str?): Str {
+  cond {
+    not(given(secret)) => { s }
+    => {
+      encoded ::uri/encode(secret)
+      step1 ::re/replace-all(s, ::re/escape(secret), "[redacted]")
+      if(ne(encoded, secret), ::re/replace-all(step1, ::re/escape(encoded), "[redacted]"), step1)
+    }
+  }
+}
+
+redact-url
+meta {
+    doc: """
+    Redact `api_key` (and any SSN/TIN/EIN query parameters) from a URL string
+    while preserving the rest of the URL (pure).
+
+    **Example**
+
+    ```hot
+    ::sam-gov::api/redact-url("https://api.sam.gov/entity-information/v4/exclusions?api_key=SECRET123&size=10")
+    // "https://api.sam.gov/entity-information/v4/exclusions?api_key=[redacted]&size=10"
+    ```
+    """
+}
+fn (url: Str): Str {
+  ::re/replace-all(url, "(?i)([?&](?:api[_-]?key|ssnortinorein|ssn|tin|ein)=)[^&#]*", "${1}[redacted]")
+}
+
+redact-text
+meta {
+    doc: """
+    Redact credentials and compliance PII from free text: `api_key=...`
+    values, Bearer tokens, email addresses, SSNs (`NNN-NN-NNNN`), EINs
+    (`NN-NNNNNNN`), and 9-digit tax identifiers (pure).
+
+    **Example**
+
+    ```hot
+    ::sam-gov::api/redact-text("Bad api_key=SECRET123 for SSN 123-45-6789 (user@agency.gov)")
+    // "Bad api_key=[redacted] for SSN [redacted] ([redacted-email])"
+    ```
+    """
+}
+fn (s: Str): Str {
+  s
+    |> ::re/replace-all("(?i)(api[_-]?key=)[^&\\s\"'<>#]+", "${1}[redacted]")
+    |> ::re/replace-all("(?i)(ssnortinorein=)[^&\\s\"'<>#]+", "${1}[redacted]")
+    |> ::re/replace-all("(?i)(bearer\\s+)\\S+", "${1}[redacted]")
+    |> ::re/replace-all("[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\\.[A-Za-z]{2,}", "[redacted-email]")
+    |> ::re/replace-all("\\b\\d{3}-\\d{2}-\\d{4}\\b", "[redacted]")
+    |> ::re/replace-all("\\b\\d{2}-\\d{7}\\b", "[redacted]")
+    |> ::re/replace-all("\\b\\d{9}\\b", "[redacted]")
+}
+
+is-sensitive-key
+meta {no-doc: true}
+fn (k: Any): Bool {
+  normalized ::re/replace-all(lowercase(Str(k)), "[-_]", "")
+  in(normalized, SENSITIVE_KEYS)
+}
+
+redact-value-with-secret
+meta {no-doc: true}
+fn (value: Any, secret: Str?): Any {
+  cond {
+    is-map(value) => {
+      reduce(keys(value), (acc, k) {
+        v get(value, k)
+        assoc(acc, k, if(and(is-sensitive-key(k), is-some(v)), "[redacted]", redact-value-with-secret(v, secret)))
+      }, {})
+    }
+
+    is-vec(value) => { map(value, (item) { redact-value-with-secret(item, secret) }) }
+    is-str(value) => { redact-secret(redact-text(value), secret) }
+    => { value }
+  }
+}
+
+redact
+meta {
+    doc: """
+    Recursively redact secrets and PII from a decoded value (Maps, Vecs, and
+    Strings). Sensitive keys such as `api_key`, `ssn`, `tin`, `ein`, and
+    `authorization` become `"[redacted]"`, and strings are cleaned with
+    `redact-text`.
+
+    **Example**
+
+    ```hot
+    ::sam-gov::api/redact({api_key: "SECRET123", ssn: "123-45-6789", status: "ok"})
+    // {api_key: "[redacted]", ssn: "[redacted]", status: "ok"}
+    ```
+    """
+}
+fn (value: Any): Any {
+  redact-value-with-secret(value, null)
+}
+
+redact-headers
+meta {
+    doc: """
+    Redact sensitive HTTP headers (`Authorization`, `X-Api-Key`, `Cookie`,
+    `Set-Cookie`) and any `api_key=` tokens in header values (pure).
+
+    **Example**
+
+    ```hot
+    ::sam-gov::api/redact-headers({"x-api-key": "SECRET123", "retry-after": "60"})
+    // {"x-api-key": "[redacted]", "retry-after": "60"}
+    ```
+    """
+}
+fn (headers: Map): Map {
+  redact-headers-with-secret(headers, null)
+}
+
+redact-headers-with-secret
+meta {no-doc: true}
+fn (headers: Map, secret: Str?): Map {
+  reduce(keys(headers), (acc, k) {
+    v get(headers, k)
+    cond {
+      and(in(lowercase(Str(k)), SENSITIVE_HEADER_KEYS), is-some(v)) => { assoc(acc, k, "[redacted]") }
+      is-str(v) => { assoc(acc, k, redact-secret(redact-text(v), secret)) }
+      => { assoc(acc, k, v) }
+    }
+  }, {})
+}
+
+// ---------------------------------------------------------------------------
+// Errors
+// ---------------------------------------------------------------------------
+
+HttpError
+meta {
+    doc: """
+    A failed SAM.gov API response.
+
+    - `source`: `"sam-gov"`
+    - `status`: HTTP status code (or `200` when a 2xx body was not valid JSON)
+    - `url`: requested URL with `api_key` and sensitive query parameters redacted
+    - `headers`: response headers with auth headers redacted
+    - `body`: decoded and redacted error payload
+    - `code`: SAM.gov or `api.data.gov` error code when present
+    - `retry-after`: parsed `Retry-After` seconds when present
+    - `message`: one-line redacted summary that never includes credentials
+
+    **Example**
+
+    ```hot
+    resp ::hot::http/HttpResponse({status: 429, headers: {"retry-after": "60"}, body: {error: {code: "OVER_RATE_LIMIT"}}})
+    e ::sam-gov::api/HttpError(resp)
+    e.status       // 429
+    e.retry-after  // 60
+    ```
+    """
+}
+type {
+    source: Str,
+    status: Int,
+    url: Str,
+    headers: Map,
+    body: Any,
+    code: Str?,
+    retry-after: Int?,
+    message: Str
+}
+
+parse-raw-body
+meta {no-doc: true}
+fn (body: Any): Any {
+  cond {
+    is-bytes(body) => {
+      s Str(body)
+      trimmed trim(s)
+      cond {
+        or(starts-with(trimmed, "{"), starts-with(trimmed, "[")) => {
+          parsed from-json(trimmed)
+          if(is-err(parsed), s, parsed)
+        }
+        => { s }
+      }
+    }
+
+    is-str(body) => {
+      trimmed trim(body)
+      cond {
+        or(starts-with(trimmed, "{"), starts-with(trimmed, "[")) => {
+          parsed from-json(trimmed)
+          if(is-err(parsed), body, parsed)
+        }
+        => { body }
+      }
+    }
+    => { body }
+  }
+}
+
+body-code
+meta {no-doc: true}
+fn (body: Any): Str? {
+  cond {
+    not(is-map(body)) => { null }
+    => {
+      e get(body, "error")
+      first-err if(and(is-vec(get(body, "errors")), not(is-empty(get(body, "errors")))), first(get(body, "errors")), null)
+      raw or(
+        if(is-map(e), get(e, "code"), null),
+        get(body, "code"),
+        if(is-map(first-err), get(first-err, "code"), null)
+      )
+      if(given(raw), Str(raw), null)
+    }
+  }
+}
+
+body-detail
+meta {no-doc: true}
+fn (body: Any): Str? {
+  cond {
+    is-str(body) => {
+      trimmed trim(body)
+      cond {
+        is-empty(trimmed) => { null }
+        gt(length(trimmed), 200) => { `${slice(trimmed, 0, 200)}…` }
+        => { trimmed }
+      }
+    }
+
+    is-map(body) => {
+      e get(body, "error")
+      first-err if(and(is-vec(get(body, "errors")), not(is-empty(get(body, "errors")))), first(get(body, "errors")), null)
+      raw or(
+        if(is-map(e), or(get(e, "message"), get(e, "code")), if(is-str(e), e, null)),
+        if(is-map(first-err), or(get(first-err, "detail"), get(first-err, "message"), get(first-err, "title")), null),
+        get(body, "message"),
+        get(body, "errorMessage"),
+        get(body, "description"),
+        get(body, "code")
+      )
+      if(given(raw), Str(raw), null)
+    }
+    => { null }
+  }
+}
+
+retry-after
+meta {
+    doc: """
+    Parse integer seconds from a response's `Retry-After` header
+    (case-insensitive), or `null` when absent or non-numeric (pure).
+
+    **Example**
+
+    ```hot
+    ::sam-gov::api/retry-after({"Retry-After": "120"})  // 120
+    ::sam-gov::api/retry-after({"retry-after": "60"})   // 60
+    ::sam-gov::api/retry-after({})                      // null
+    ```
+    """
+}
+fn (headers: Map): Int? {
+  matching find-first(keys(headers), (k) { eq(lowercase(Str(k)), "retry-after") })
+  raw if(is-some(matching), get(headers, matching), null)
+  cond {
+    is-int(raw) => { if(gte(raw, 0), raw, null) }
+    not(is-str(raw)) => { null }
+    ::re/is-match(trim(raw), "^\\d+$") => { Int(trim(raw)) }
+    => { null }
+  }
+}
+
+build-http-error
+meta {no-doc: true}
+fn (response: HttpResponse, url: Str, secret: Str?): HttpError {
+  raw-headers or(response.headers, {})
+  safe-headers redact-headers-with-secret(raw-headers, secret)
+  safe-body redact-value-with-secret(parse-raw-body(response.body), secret)
+  safe-url redact-secret(redact-url(url), secret)
+  detail body-detail(safe-body)
+  code body-code(safe-body)
+  summary cond {
+    is-some(detail) => { `${SOURCE}: HTTP ${response.status}: ${detail}` }
+    given(safe-url) => { `${SOURCE}: HTTP ${response.status} for ${safe-url}` }
+    => { `${SOURCE}: HTTP ${response.status}` }
+  }
+
+  HttpError({
+    source: SOURCE,
+    status: response.status,
+    url: safe-url,
+    headers: safe-headers,
+    body: safe-body,
+    code: code,
+    retry-after: retry-after(raw-headers),
+    message: redact-secret(redact-text(summary), secret)
+  })
+}
+
+HttpResponse -> HttpError
+meta {
+    doc: """
+    Coerce a non-2xx `HttpResponse` into a redacted `HttpError`.
+
+    **Example**
+
+    ```hot
+    resp ::hot::http/HttpResponse({status: 403, headers: {}, body: {error: {code: "API_KEY_INVALID", message: "Invalid key"}}})
+    e ::sam-gov::api/HttpError(resp)
+    e.code  // "API_KEY_INVALID"
+    ```
+    """
+}
+fn (response: HttpResponse): HttpError {
+  build-http-error(response, "", null)
+}
+
+http-error
+meta {
+    doc: """
+    Build a redacted `HttpError` from a non-2xx `HttpResponse` and requested
+    URL (with optional literal `secret` to scrub). Any `api_key` query
+    parameter is always redacted from `url` and `message`.
+
+    **Example**
+
+    ```hot
+    resp ::hot::http/HttpResponse({status: 429, headers: {"retry-after": "60"}, body: {error: {code: "OVER_RATE_LIMIT"}}})
+    e ::sam-gov::api/http-error(resp, "https://api.sam.gov/entity-information/v4/exclusions?api_key=SECRET&size=10")
+    e.url          // "https://api.sam.gov/entity-information/v4/exclusions?api_key=[redacted]&size=10"
+    e.retry-after  // 60
+    ```
+    """
+}
+fn
+(response: HttpResponse, url: Str): HttpError {
+  build-http-error(response, url, null)
+},
+(response: HttpResponse, url: Str, secret: Str?): HttpError {
+  build-http-error(response, url, secret)
+}
+
+not-json-error
+meta {
+    doc: """
+    Build a redacted `HttpError` for a 2xx response whose body is not valid
+    JSON (such as a GSA maintenance page), preventing callers from treating it
+    as an empty result set.
+
+    **Example**
+
+    ```hot
+    resp ::hot::http/HttpResponse({status: 200, headers: {}, body: "<html>Maintenance</html>"})
+    e ::sam-gov::api/not-json-error(resp, "https://api.sam.gov/entity-information/v4/exclusions?api_key=SECRET")
+    e.status  // 200
+    e.code    // "NOT_JSON"
+    ```
+    """
+}
+fn
+(response: HttpResponse, url: Str): HttpError {
+  not-json-error(response, url, null)
+},
+(response: HttpResponse, url: Str, secret: Str?): HttpError {
+  safe-url redact-secret(redact-url(url), secret)
+  HttpError({
+    source: SOURCE,
+    status: response.status,
+    url: safe-url,
+    headers: redact-headers-with-secret(or(response.headers, {}), secret),
+    body: null,
+    code: "NOT_JSON",
+    retry-after: null,
+    message: `${SOURCE}: expected JSON from ${safe-url}, got something else (usually an HTML page)`
+  })
+}
+
+plain-error
+meta {no-doc: true}
+fn (error: Result): Any {
+  payload if(is-err(error), err-value(error), error)
+  if(or(is-null(payload), is-str(payload)), payload, untype(payload))
+}
+
+error-status
+meta {
+    doc: """
+    Extract the HTTP status from an `HttpError`, a `Result.Err` carrying one,
+    or a plain Map; returns `null` for transport errors.
+
+    **Example**
+
+    ```hot
+    ::sam-gov::api/error-status(err({status: 429}))           // 429
+    ::sam-gov::api/error-status(err("connection refused"))    // null
+    ```
+    """
+}
+fn (error: Result): Int? {
+  payload plain-error(error)
+  if(is-map(payload), get(payload, "status"), null)
+}
+
+is-retryable
+meta {
+    doc: """
+    True when `error` is an `HttpError` (or `Result.Err` carrying one) with a
+    retryable HTTP status (`408`, `429`, `500`, `502`, `503`, `504`).
+
+    **Example**
+
+    ```hot
+    ::sam-gov::api/is-retryable(err({status: 429}))  // true
+    ::sam-gov::api/is-retryable(err({status: 400}))  // false
+    ```
+    """
+}
+fn (error: Result): Bool {
+  status error-status(error)
+  and(is-some(status), in(status, RETRYABLE_STATUSES))
+}
+
+is-not-found
+meta {
+    doc: """
+    True when `error` is an `HttpError` (or `Result.Err` carrying one) with
+    HTTP status `404`.
+
+    **Example**
+
+    ```hot
+    ::sam-gov::api/is-not-found(err({status: 404}))  // true
+    ::sam-gov::api/is-not-found(err({status: 500}))  // false
+    ```
+    """
+}
+fn (error: Result): Bool {
+  eq(error-status(error), 404)
+}
+
+// ---------------------------------------------------------------------------
+// Bodies, URLs, and query strings
+// ---------------------------------------------------------------------------
+
+compact
+meta {
+    doc: """
+    Recursively drop `null` values from Maps and Vecs so POST/PATCH request
+    bodies never serialize JSON `null` for unset optional fields. Preserves
+    `false`, `0`, and `""` (pure).
+
+    **Example**
+
+    ```hot
+    ::sam-gov::api/compact({a: 1, b: null, nested: {x: null, y: false}, items: [null, {k: null, v: 0}]})
+    // {a: 1, nested: {y: false}, items: [{v: 0}]}
+    ```
+    """
+}
+fn (value: Any): Any {
+  cond {
+    is-map(value) => {
+      reduce(keys(value), (acc, k) {
+        v get(value, k)
+        if(is-null(v), acc, assoc(acc, k, compact(v)))
+      }, {})
+    }
+
+    is-vec(value) => { map(filter(value, is-some), (item) { compact(item) }) }
+    => { value }
+  }
+}
+
+query-string
+meta {
+    doc: """
+    Build a `?a=1&b=2` query string from a Map, dropping `null`, blank
+    strings, and empty Vecs while keeping `0` and `false`. Vec values are
+    comma-joined (for parameters such as `includeSections`). Returns `""`
+    when nothing remains (pure).
+
+    **Example**
+
+    ```hot
+    ::sam-gov::api/query-string({q: "Acme", page: 0, exact: false, ueiSAM: null, stateProvince: "  "})
+    // "?q=Acme&page=0&exact=false"
+    ```
+    """
+}
+fn (params: Map): Str {
+  pairs reduce(keys(untype(params)), (acc, k) {
+    v get(params, k)
+    cond {
+      not(given(v)) => { acc }
+      is-vec(v) => {
+        cleaned filter(v, given)
+        if(
+          is-empty(cleaned),
+          acc,
+          concat(acc, [`${::uri/encode(Str(k))}=${::uri/encode(join(map(cleaned, (item) { Str(item) }), ","))}`])
+        )
+      }
+      => { concat(acc, [`${::uri/encode(Str(k))}=${::uri/encode(Str(v))}`]) }
+    }
+  }, [])
+  if(is-empty(pairs), "", `?${join(pairs, "&")}`)
+}
+
+path-segment
+meta {
+    doc: """
+    Percent-encode one URL path segment (pure).
+
+    **Example**
+
+    ```hot
+    ::sam-gov::api/path-segment("a/b c")  // "a%2Fb%20c"
+    ```
+    """
+}
+fn (value: Any): Str {
+  ::uri/encode(Str(value))
+}
+
+build-url
+meta {
+    doc: """
+    Build a SAM.gov request URL from `base-url`, `path`, query `params`, and
+    `api-key`. Any `api_key` passed inside `params` is replaced by `api-key`
+    so credentials always come from `resolve` (pure).
+
+    **Example**
+
+    ```hot
+    ::sam-gov::api/build-url("https://api.sam.gov/", "/entity-information/v4/exclusions", {size: 10}, "k-1")
+    // "https://api.sam.gov/entity-information/v4/exclusions?api_key=k-1&size=10"
+    ```
+    """
+}
+fn (base-url: Str, path: Str, params: Map, api-key: Str): Str {
+  clean-base strip-slash(base-url)
+  clean-path cond {
+    is-empty(path) => { "" }
+    starts-with(path, "/") => { path }
+    => { `/${path}` }
+  }
+
+  without-key filter-keys(params, (k) { ne(lowercase(Str(k)), "api_key") })
+  `${clean-base}${clean-path}${query-string({api_key: api-key, ...without-key})}`
+}
+
+// ---------------------------------------------------------------------------
+// Requests and decoding
+// ---------------------------------------------------------------------------
+
+decode-body
+meta {
+    doc: """
+    Decode a 2xx `HttpResponse` JSON body into a `Map` or `Vec`, or return an
+    `Err` carrying `HttpError` (`code: "NOT_JSON"`) when the body is not
+    JSON (such as an HTML maintenance page) (pure).
+
+    **Example**
+
+    ```hot
+    url "https://api.sam.gov/entity-information/v4/exclusions"
+    ok-resp ::hot::http/HttpResponse({status: 200, headers: {}, body: "{\"totalRecords\": 0, \"excludedEntity\": []}"})
+    ::sam-gov::api/decode-body(ok-resp, url)  // {totalRecords: 0, excludedEntity: []}
+    ```
+    """
+}
+fn
+(response: HttpResponse, url: Str): Any {
+  decode-body(response, url, null)
+},
+(response: HttpResponse, url: Str, secret: Str?): Any {
+  body response.body
+  raw-str cond {
+    is-bytes(body) => { Str(body) }
+    is-str(body) => { body }
+    => { null }
+  }
+
+  parsed cond {
+    is-some(raw-str) => {
+      trimmed trim(raw-str)
+      if(or(starts-with(trimmed, "{"), starts-with(trimmed, "[")), from-json(trimmed), err("not-json"))
+    }
+    => { body }
+  }
+
+  cond {
+    is-err(parsed) => { err(not-json-error(response, url, secret)) }
+    or(is-map(parsed), is-vec(parsed)) => { parsed }
+    => { err(not-json-error(response, url, secret)) }
+  }
+}
+
+scrub-transport-err
+meta {no-doc: true}
+fn (failed: Result, secret: Str?): Result {
+  payload err-value(failed)
+  if(is-str(payload), err(redact-secret(redact-text(payload), secret)), failed)
+}
+
+send-http
+meta {no-doc: true}
+fn (method: Str, url: Str, headers: Map, body: Any, secret: Str?): HttpResponse {
+  payload if(is-map(body), compact(untype(body)), null)
+  has-body and(is-map(payload), not(is-empty(payload)))
+  base-headers {User-Agent: PACKAGE_AGENT, ...headers}
+  req-headers if(has-body, {Content-Type: "application/json", ...base-headers}, base-headers)
+  req-body cond {
+    has-body => { to-json(payload) }
+    is-str(body) => { body }
+    => { "" }
+  }
+
+  response ::hot::http/request(HttpRequest({
+    method: uppercase(method),
+    url: url,
+    headers: req-headers,
+    body: req-body
+  }))
+  cond {
+    is-err(response) => { scrub-transport-err(response, secret) }
+    is-ok-response(response) => { response }
+    => { err(http-error(response, url, secret)) }
+  }
+}
+
+request
+meta {
+    doc: """
+    Send an HTTP request to a SAM.gov URL, returning `HttpResponse` on 2xx or
+    an `Err` carrying a redacted `HttpError`. When `body` is a non-empty Map,
+    it is compacted with `compact` and JSON-encoded.
+
+    **Example**
+
+    ```hot
+    resp ::sam-gov::api/request("GET", "https://api.sam.gov/entity-information/v4/exclusions?api_key=YOUR_KEY&size=1", {Accept: "application/json"})
+    resp.status
+    ```
+    """
+}
+fn
+(method: Str, url: Str, headers: Map): HttpResponse {
+  send-http(method, url, headers, null, null)
+},
+(method: Str, url: Str, headers: Map, body: Any): HttpResponse {
+  send-http(method, url, headers, body, null)
+}
+
+get-json
+meta {
+    doc: """
+    GET a SAM.gov JSON URL and return the decoded `Map` or `Vec`, or an `Err`
+    carrying a redacted `HttpError`.
+
+    **Example**
+
+    ```hot
+    page ::sam-gov::api/get-json("https://api.sam.gov/entity-information/v4/exclusions?api_key=YOUR_KEY&size=1", {})
+    page.totalRecords
+    ```
+    """
+}
+fn
+(url: Str): Any {
+  get-json(url, {})
+},
+(url: Str, headers: Map): Any {
+  response send-http("GET", url, {Accept: "application/json", ...headers}, null, null)
+  if(is-err(response), response, decode-body(response, url, null))
+}
+
+call
+meta {
+    doc: """
+    Authenticated escape hatch for any SAM.gov endpoint not directly wrapped
+    by `::sam-gov` (for example `/entity-information/v3/entities` or
+    `/opportunities/v2/search`). Resolves credentials via `resolve(opts)`,
+    attaches `api_key` in the query string, sends `params` as query params
+    for GET/DELETE or a compacted JSON body otherwise, and decodes the JSON
+    response with full API-key and PII redaction on errors.
+
+    **Example**
+
+    ```hot
+    page ::sam-gov::api/call("GET", "/entity-information/v3/entities", {ueiSAM: "ZQGGHJH74DW7", size: 1})
+    page.totalRecords
+    ```
+    """
+}
+fn
+(method: Str, path: Str): Any {
+  call(method, path, {}, {})
+},
+(method: Str, path: Str, params: Map): Any {
+  call(method, path, params, {})
+},
+(method: Str, path: Str, params: Map, opts: Map): Any {
+  cfg resolve(opts)
+  cond {
+    is-err(cfg) => { cfg }
+    => {
+      m uppercase(method)
+      in-query or(eq(m, "GET"), eq(m, "DELETE"))
+      url build-url(cfg.base-url, path, if(in-query, params, {}), cfg.api-key)
+      body if(in-query, null, params)
+      response send-http(m, url, {Accept: "application/json"}, body, cfg.api-key)
+      if(is-err(response), response, decode-body(response, url, cfg.api-key))
+    }
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Pagination
+// ---------------------------------------------------------------------------
+
+has-next-link
+meta {no-doc: true}
+fn (links: Any): Bool {
+  cond {
+    is-map(links) => { given(get(links, "nextLink")) }
+    is-vec(links) => {
+      some(links, (item) {
+        and(is-map(item), eq(lowercase(Str(or(get(item, "rel"), ""))), "next"), given(get(item, "href")))
+      })
+    }
+    => { false }
+  }
+}
+
+next-page
+meta {
+    doc: """
+    Compute the next 0-indexed page number from a SAM.gov list response, or
+    `null` when all `totalRecords` have been fetched or the 10,000-record
+    synchronous cap has been reached (pure).
+
+    **Example**
+
+    ```hot
+    ::sam-gov::api/next-page({totalRecords: 25, excludedEntity: []}, 0, 10)  // 1
+    ::sam-gov::api/next-page({totalRecords: 20, excludedEntity: []}, 1, 10)  // null
+    ```
+    """
+}
+fn (response: Any, current-page: Int, page-size: Int): Int? {
+  p if(is-map(response), response, {})
+  size max(1, min(MAX_PAGE_SIZE, page-size))
+  nxt add(current-page, 1)
+  next-offset mul(nxt, size)
+  total get(p, "totalRecords")
+  cond {
+    gte(next-offset, MAX_SYNC_RECORDS) => { null }
+    gte(nxt, MAX_PAGES) => { null }
+    is-int(total) => { if(lt(next-offset, total), nxt, null) }
+    has-next-link(get(p, "links")) => { nxt }
+    => { null }
+  }
+}
+
+walk-pages
+meta {no-doc: true}
+fn (fetch: Fn, items-key: Str, page: Int, size: Int, limit: Int, acc: Vec): Any {
+  res fetch(page, size)
+  cond {
+    is-err(res) => { res }
+    => {
+      raw-rows if(is-map(res), get(res, items-key), null)
+      rows if(is-vec(raw-rows), raw-rows, [])
+      combined concat(acc, rows)
+      total if(is-map(res), get(res, "totalRecords"), null)
+      nxt add(page, 1)
+      next-offset mul(nxt, size)
+      cond {
+        gte(length(combined), limit) => { slice(combined, 0, limit) }
+        is-empty(rows) => { combined }
+        and(is-int(total), gte(length(combined), total)) => { combined }
+        and(is-int(total), gte(next-offset, total)) => { combined }
+        gte(next-offset, MAX_SYNC_RECORDS) => { combined }
+        gte(nxt, MAX_PAGES) => { combined }
+        => { walk-pages(fetch, items-key, nxt, size, limit, combined) }
+      }
+    }
+  }
+}
+
+collect-pages
+meta {
+    doc: """
+    Follow 0-indexed SAM.gov pages (`page`, `size`) until `limit` records,
+    `totalRecords`, an empty page, or the 10,000-record synchronous cap is
+    reached. `fetch` takes `(page, size)` and returns one decoded response
+    Map (or `Err`); `items-key` is `"excludedEntity"` for Exclusions or
+    `"entityData"` for Entity Information. The first `Err` stops paging and
+    is returned.
+
+    **Example**
+
+    ```hot
+    pages [
+      {totalRecords: 3, excludedEntity: [{id: 1}, {id: 2}]},
+      {totalRecords: 3, excludedEntity: [{id: 3}]}
+    ]
+    rows ::sam-gov::api/collect-pages((p, s) { get(pages, p, {totalRecords: 3, excludedEntity: []}) }, "excludedEntity", 10, 2)
+    length(rows)  // 3
+    ```
+    """
+}
+fn
+(fetch: Fn, items-key: Str, limit: Int): Vec {
+  collect-pages(fetch, items-key, limit, DEFAULT_PAGE_SIZE)
+},
+(fetch: Fn, items-key: Str, limit: Int, page-size: Int): Vec {
+  cond {
+    lte(limit, 0) => { [] }
+    => {
+      size max(1, min(MAX_PAGE_SIZE, min(page-size, limit)))
+      walk-pages(fetch, items-key, 0, size, limit, [])
+    }
+  }
+}

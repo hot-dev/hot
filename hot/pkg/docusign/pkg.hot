@@ -1,0 +1,18 @@
+::hot::pkg ns
+
+hot.pkg.docusign {
+  name: "hot.dev/docusign",
+  version: "0.1.0",
+  hot-min-version: "3.0.2",
+  description: "DocuSign eSignature REST API v2.1 bindings for Hot: JWT Grant, OAuth 2.0 Authorization Code and Refresh Token auth with userinfo account discovery, envelopes, documents and raw PDF downloads (combined and Certificate of Completion), recipients, audit events, templates, and Connect HMAC-SHA256 webhook verification.",
+  author: "Hot Dev",
+  email: "support@hot.dev",
+  license: "Apache-2.0",
+  tags: ["documents"],
+  deps: {
+    "hot.dev/jwt": "0.2.2",
+    "hot.dev/oauth2": "0.2.2"
+  },
+  src-paths: ["src/"],
+  test-paths: ["test/"]
+}

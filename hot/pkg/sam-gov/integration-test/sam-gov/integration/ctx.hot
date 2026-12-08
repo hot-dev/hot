@@ -1,0 +1,24 @@
+::sam-gov::integration::ctx ns
+
+::env ::hot::env
+
+// Placeholder settings for the sam-gov integration suite. Unset
+// environment variables are skipped entirely, so absent credentials behave
+// exactly as if never configured.
+::hot::ctx/set(filter-vals({
+    "sam-gov.api-key": ::env/get("SAM_GOV_API_KEY", ""),
+    "sam-gov.base-url": ::env/get("SAM_GOV_BASE_URL", ""),
+}, (v) { not(is-empty(v)) }))
+
+configured
+meta {doc: """True when SAM_GOV_API_KEY is set."""}
+fn (): Bool {
+    is-some(::hot::ctx/get("sam-gov.api-key"))
+}
+
+skip
+meta {doc: """Record a skip and pass."""}
+fn (why: Str): Bool {
+    println(`sam-gov integration: ${why} - skipping`)
+    assert(true, `skipped: ${why}`)
+}

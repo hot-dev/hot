@@ -1,0 +1,395 @@
+::oig-leie::test::parsers ns
+meta ["test"]
+
+::fx ::oig-leie::test::fixtures
+::leie ::oig-leie
+::http ::oig-leie::http
+
+// ============================================================================
+// CSV parsing
+// ============================================================================
+
+test-parse-csv-quoted-commas-and-doubled-quotes
+meta ["test"]
+fn () {
+  rows ::leie/parse-csv("\"SMITH, JR.\",\"JOHN\",\"\"\"DOC\"\"\"\r\n\"\",\"ACME, INC.\",plain\r\n", 3)
+  assert-eq([["SMITH, JR.", "JOHN", "\"DOC\""], [null, "ACME, INC.", "plain"]], rows)
+}
+
+test-parse-csv-strips-header-and-blank-lines
+meta ["test"]
+fn () {
+  rows ::leie/parse-csv(::fx/LEIE_MULTI)
+  assert-eq(4, length(rows), "header row and blank line are dropped")
+  assert-eq("DOE", rows[0][0])
+  assert-eq("PHYSICIAN (MD, DO)", rows[0][4], "quoted comma preserved")
+  assert-eq("SMITH, JR.", rows[1][0], "quoted comma in last name preserved")
+  assert-eq("200 MAIN ST, STE 400", rows[1][9], "quoted comma in address preserved")
+  assert-eq("ACME \"HEALTH\" SERVICES, LLC", rows[2][3], "doubled quotes unescaped")
+}
+
+test-parse-csv-strips-quoted-header-and-bom
+meta ["test"]
+fn () {
+  bom Str(Bytes([239, 187, 191]))
+  rows ::leie/parse-csv(`${bom}${::fx/QUOTED_HEADER}`)
+  assert-eq(1, length(rows), "BOM + quoted header stripped cleanly")
+  assert-eq("NORTHSTAR LABS, INC.", rows[0][3])
+}
+
+test-parse-csv-without-header-keeps-data-row
+meta ["test"]
+fn () {
+  no-header "DOE,JANE,,,NURSING,NURSE,,0000000000,19700101,1 MAIN,BOSTON,MA,02115,1128b4,20220101,00000000,00000000,\n"
+  rows ::leie/parse-csv(no-header)
+  assert-eq(1, length(rows))
+  assert-eq("DOE", rows[0][0])
+}
+
+test-row-pattern-matches-exact-column-count
+meta ["test"]
+fn () {
+  pat ::leie/row-pattern(2)
+  assert(::hot::regex/is-match("\"A, B\",C", pat))
+  assert(not(::hot::regex/is-match("A,B,C", pat)), "rejects extra unquoted column")
+}
+
+// ============================================================================
+// Date & NPI normalization
+// ============================================================================
+
+test-parse-date-formats-and-sentinels
+meta ["test"]
+fn () {
+  assert-eq("1956-08-19", ::leie/parse-date("19560819"))
+  assert-eq("2024-01-01", ::leie/parse-date(" 20240101 "))
+  assert-eq("1956-08-19", ::leie/parse-date("1956-08-19"))
+  assert-eq(null, ::leie/parse-date("00000000"), "sentinel eight zeros")
+  assert-eq(null, ::leie/parse-date("0"), "sentinel zero")
+  assert-eq(null, ::leie/parse-date(""))
+  assert-eq(null, ::leie/parse-date("   "))
+  assert-eq(null, ::leie/parse-date(null))
+  assert-eq(null, ::leie/parse-date("20241301"), "invalid month 13")
+  assert-eq(null, ::leie/parse-date("20240010"), "invalid month 00")
+  assert-eq(null, ::leie/parse-date("20240230"), "invalid Feb 30")
+  assert-eq(null, ::leie/parse-date("20240431"), "invalid Apr 31")
+  assert-eq(null, ::leie/parse-date("17000101"), "out-of-range year")
+  assert-eq(null, ::leie/parse-date("not-a-date"))
+}
+
+test-normalize-npi
+meta ["test"]
+fn () {
+  assert-eq("1234567893", ::leie/normalize-npi("1234567893"))
+  assert-eq("1234567893", ::leie/normalize-npi(" 1234567893 "))
+  assert-eq(null, ::leie/normalize-npi("0000000000"), "10-zero placeholder becomes null")
+  assert-eq(null, ::leie/normalize-npi("0"))
+  assert-eq(null, ::leie/normalize-npi(""))
+  assert-eq(null, ::leie/normalize-npi("   "))
+  assert-eq(null, ::leie/normalize-npi(null))
+}
+
+// ============================================================================
+// Entry parsing: individuals, entities, DBA, waivers, reinstatements
+// ============================================================================
+
+test-parse-individual-and-entity-entries
+meta ["test"]
+fn () {
+  entries ::leie/parse(::fx/LEIE_MULTI)
+  assert-eq(4, length(entries))
+
+  // 1. Individual with NPI, UPIN, middle name, leading-zero ZIP
+  jane untype(entries[0])
+  assert-eq("oig-leie", jane.source)
+  assert-eq("individual", jane.kind)
+  assert-eq("DOE, JANE M", jane.name)
+  assert-eq("DOE", jane.last-name)
+  assert-eq("JANE", jane.first-name)
+  assert-eq("M", jane.middle-name)
+  assert-eq(null, jane.business-name)
+  assert-eq("PHYSICIAN (MD, DO)", jane.general)
+  assert-eq("FAMILY PRACTICE", jane.specialty)
+  assert-eq("A12345", jane.upin)
+  assert-eq("1234567893", jane.npi)
+  assert-eq("1965-03-15", jane.dob)
+  assert-eq("100 BEACON ST", jane.address)
+  assert-eq("BOSTON", jane.city)
+  assert-eq("MA", jane.state)
+  assert-eq("02115", jane.zip, "leading zero in ZIP preserved")
+  assert-eq("1128a1", jane.excl-type)
+  assert-eq("2020-05-20", jane.excl-date)
+  assert-eq(null, jane.rein-date)
+  assert-eq(null, jane.waiver-date)
+  assert-eq(null, jane.waiver-state)
+
+  // 2. Individual with 0000000000 NPI, all-zero UPIN, quoted comma, waiver
+  john untype(entries[1])
+  assert-eq("individual", john.kind)
+  assert-eq("SMITH, JR., JOHN", john.name)
+  assert-eq(null, john.middle-name)
+  assert-eq(null, john.upin, "all-zero UPIN becomes null")
+  assert-eq(null, john.npi, "0000000000 NPI becomes null")
+  assert-eq("1978-11-04", john.dob)
+  assert-eq("200 MAIN ST, STE 400", john.address)
+  assert-eq("1128b4", john.excl-type)
+  assert-eq("2021-08-19", john.excl-date)
+  assert-eq("2022-07-01", john.waiver-date)
+  assert-eq("CA", john.waiver-state)
+
+  // 3. Entity with doubled quotes + comma in BUSNAME, no DOB
+  acme untype(entries[2])
+  assert-eq("entity", acme.kind)
+  assert-eq("ACME \"HEALTH\" SERVICES, LLC", acme.name)
+  assert-eq(null, acme.last-name)
+  assert-eq(null, acme.first-name)
+  assert-eq("ACME \"HEALTH\" SERVICES, LLC", acme.business-name)
+  assert-eq("1987654325", acme.npi)
+  assert-eq(null, acme.dob)
+  assert-eq("1128a3", acme.excl-type)
+  assert-eq("2023-02-20", acme.excl-date)
+
+  // 4. Individual with DBA business-name preserved
+  carlos untype(entries[3])
+  assert-eq("individual", carlos.kind)
+  assert-eq("RIVERA, CARLOS", carlos.name)
+  assert-eq("RIVERA CLINIC DBA", carlos.business-name)
+  assert-eq(null, carlos.npi)
+}
+
+test-parse-reinstatement-entry
+meta ["test"]
+fn () {
+  entries ::leie/parse(::fx/REIN_SAMPLE)
+  assert-eq(1, length(entries))
+  adams untype(first(entries))
+  assert-eq("ADAMS, ALEX R", adams.name)
+  assert-eq("1128b14", adams.excl-type)
+  assert-eq("2018-09-20", adams.excl-date)
+  assert-eq("2026-03-01", adams.rein-date)
+}
+
+test-parse-row-edge-cases
+meta ["test"]
+fn () {
+  assert-eq(null, ::leie/parse-row(["too", "short"]))
+  nameless [null, null, null, null, "GEN", "SPEC", null, "0000000000", null, null, null, null, null, "1128a1", "20240101", "00000000", "00000000", null]
+  assert-eq(null, ::leie/parse-row(nameless), "nameless row is skipped")
+  last-only ["MONONYM", null, null, null, null, null, null, "0000000000", null, null, null, null, null, "1128a1", "20240101", "00000000", "00000000", null]
+  e untype(::leie/parse-row(last-only))
+  assert-eq("individual", e.kind)
+  assert-eq("MONONYM", e.name)
+
+  first-only [null, "CHER", null, null, null, null, null, "0000000000", null, null, null, null, null, "1128a1", "20240101", "00000000", "00000000", null]
+  f untype(::leie/parse-row(first-only))
+  assert-eq("individual", f.kind)
+  assert-eq("CHER", f.name)
+
+  assert-eq([], ::leie/parse("<html><body>not csv</body></html>"))
+  assert-eq([], ::leie/parse(""))
+}
+
+// ============================================================================
+// Exclusion authority codes
+// ============================================================================
+
+test-exclusion-types-lookup
+meta ["test"]
+fn () {
+  assert-eq("oig-leie", ::leie/SOURCE)
+  assert-eq("https://oig.hhs.gov/exclusions/downloadables", ::leie/BASE_URL)
+  assert-eq("UPDATED.csv", ::leie/UPDATED_FILE)
+  assert-eq("https://exclusions.oig.hhs.gov/", ::leie/SEARCH_URL)
+  assert(not(is-empty(::leie/LIST_NAME)))
+  assert-eq(18, length(::leie/COLUMNS))
+  assert-eq(["add", "rein"], ::leie/SUPPLEMENT_KINDS)
+  assert(contains(::leie/describe-exclusion-type("1128a1"), "program-related crimes"))
+  assert(contains(::leie/describe-exclusion-type("1128a2"), "patient abuse"))
+  assert(contains(::leie/describe-exclusion-type("1128a3"), "health care fraud"))
+  assert(contains(::leie/describe-exclusion-type("1128a4"), "controlled substance"))
+  assert(contains(::leie/describe-exclusion-type("1128b1"), "Misdemeanor conviction"))
+  assert(contains(::leie/describe-exclusion-type("1128b2"), "obstruction"))
+  assert(contains(::leie/describe-exclusion-type("1128b3"), "controlled substance"))
+  assert(contains(::leie/describe-exclusion-type("1128b4"), "License revocation"))
+  assert(contains(::leie/describe-exclusion-type("1128b5"), "federal or state health care program"))
+  assert(contains(::leie/describe-exclusion-type("1128b6"), "excessive charges"))
+  assert(contains(::leie/describe-exclusion-type("1128b7"), "kickbacks"))
+  assert(contains(::leie/describe-exclusion-type("1128b8"), "controlled by a sanctioned individual"))
+  assert(contains(::leie/describe-exclusion-type("1128b9"), "disclose required information"))
+  assert(contains(::leie/describe-exclusion-type("1128b10"), "subcontractors"))
+  assert(contains(::leie/describe-exclusion-type("1128b11"), "payment information"))
+  assert(contains(::leie/describe-exclusion-type("1128b12"), "immediate access"))
+  assert(contains(::leie/describe-exclusion-type("1128b13"), "corrective action"))
+  assert(contains(::leie/describe-exclusion-type("1128b14"), "health education loan"))
+  assert(contains(::leie/describe-exclusion-type("1128b15"), "controlling a sanctioned entity"))
+  assert(contains(::leie/describe-exclusion-type("1128b16"), "false statements"))
+  assert(contains(::leie/describe-exclusion-type("1128c3Gi"), "10-year"))
+  assert(contains(::leie/describe-exclusion-type("1128c3Gii"), "permanent"))
+  assert(contains(::leie/describe-exclusion-type("1128Aa"), "Civil monetary"))
+  assert(contains(::leie/describe-exclusion-type("1156"), "QIO"))
+  assert(contains(::leie/describe-exclusion-type("1160"), "Section 1156"))
+  assert(contains(::leie/describe-exclusion-type("BRCH SA"), "settlement agreement"))
+  assert(contains(::leie/describe-exclusion-type("BRCH IA"), "integrity agreement"))
+  assert(contains(::leie/describe-exclusion-type("BRCH CIA"), "corporate integrity agreement"))
+  assert(contains(::leie/describe-exclusion-type(" 1128a1 "), "program-related"))
+  assert-eq(null, ::leie/describe-exclusion-type("9999z9"))
+  assert-eq(null, ::leie/describe-exclusion-type(""))
+  assert-eq(null, ::leie/describe-exclusion-type(null))
+}
+
+// ============================================================================
+// URLs & validation
+// ============================================================================
+
+test-download-and-supplement-urls
+meta ["test"]
+fn () {
+  assert-eq("https://oig.hhs.gov/exclusions/downloadables/UPDATED.csv", ::leie/download-url())
+  assert-eq("https://mirror.example/oig/UPDATED.csv", ::leie/download-url({base-url: "https://mirror.example/oig/"}))
+
+  assert-eq("https://oig.hhs.gov/exclusions/downloadables/2603EXCL.csv", ::leie/supplement-url(2026, 3, "add"))
+  assert-eq("https://oig.hhs.gov/exclusions/downloadables/2603EXCL.csv", ::leie/supplement-url(2026, 3, "excl"))
+  assert-eq("https://oig.hhs.gov/exclusions/downloadables/2611REIN.csv", ::leie/supplement-url(2026, 11, "rein"))
+  assert-eq("https://oig.hhs.gov/exclusions/downloadables/0501EXCL.csv", ::leie/supplement-url(2005, 1, "ADD"))
+  assert-eq("https://mirror.example/oig/2512REIN.csv", ::leie/supplement-url(2025, 12, "rein", {base-url: "https://mirror.example/oig/"}))
+
+  assert(is-err(::leie/supplement-url(1999, 1, "add")), "year before 2000 rejected")
+  assert(is-err(::leie/supplement-url(2100, 1, "add")), "year after 2099 rejected")
+  assert(is-err(::leie/supplement-url(2026, 0, "add")), "month 0 rejected")
+  assert(is-err(::leie/supplement-url(2026, 13, "add")), "month 13 rejected")
+  bad-kind ::leie/supplement-url(2026, 3, "delete")
+  assert(is-err(bad-kind), "unknown kind rejected")
+  assert(contains(err-message(bad-kind), "\"add\" or \"rein\""))
+}
+
+// ============================================================================
+// Versioning & fetch orchestration (hermetic fake fetchers)
+// ============================================================================
+
+test-require-entries-and-version-of
+meta ["test"]
+fn () {
+  assert-eq(["x"], ::leie/require-entries(["x"]))
+  empty-err ::leie/require-entries([])
+  assert(is-err(empty-err))
+  assert(contains(err-message(empty-err), "no records"))
+
+  assert-eq("\"e1\"", ::leie/version-of({etag: "\"e1\"", last-modified: "Tue, 10 Mar 2026 12:00:00 GMT"}))
+  assert-eq("Tue, 10 Mar 2026 12:00:00 GMT", ::leie/version-of({etag: null, last-modified: "Tue, 10 Mar 2026 12:00:00 GMT"}))
+  assert-eq(null, ::leie/version-of({etag: null, last-modified: null}))
+}
+
+test-fetch-with-skips-download-when-unchanged
+meta ["test"]
+fn () {
+  head-fn (url) {
+    assert-eq("https://oig.hhs.gov/exclusions/downloadables/UPDATED.csv", url)
+    {etag: "\"v-march\"", last-modified: "Tue, 10 Mar 2026 12:00:00 GMT", content-length: 1000, accept-ranges: "bytes"}
+  }
+
+  get-fn (url) { err("should never be called when unchanged") }
+
+  out ::leie/fetch-with(head-fn, get-fn, "\"v-march\"", {})
+  assert-eq("oig-leie", out.source)
+  assert-eq("\"v-march\"", out.version)
+  assert-eq(true, out.unchanged)
+  assert-eq(null, out.entries)
+  assert-eq("\"v-march\"", out.etag)
+  assert-eq("Tue, 10 Mar 2026 12:00:00 GMT", out.last-modified)
+
+  // Unchanged via Last-Modified when ETag is absent
+  lm-head (url) { {etag: null, last-modified: "Tue, 10 Mar 2026 12:00:00 GMT"} }
+  lm-out ::leie/fetch-with(lm-head, get-fn, "Tue, 10 Mar 2026 12:00:00 GMT", {})
+  assert-eq(true, lm-out.unchanged)
+  assert-eq("Tue, 10 Mar 2026 12:00:00 GMT", lm-out.version)
+  assert-eq(null, lm-out.etag)
+}
+
+test-fetch-with-downloads-and-parses-when-changed
+meta ["test"]
+fn () {
+  head-fn (url) {
+    assert-eq("https://mirror.example/leie/UPDATED.csv", url)
+    {etag: "\"v-new\"", last-modified: "Fri, 10 Apr 2026 12:00:00 GMT"}
+  }
+
+  get-fn (url) {
+    assert-eq("https://mirror.example/leie/UPDATED.csv", url)
+    {text: ::fx/LEIE_MULTI, etag: "\"v-new\"", last-modified: "Fri, 10 Apr 2026 12:00:00 GMT"}
+  }
+
+  out ::leie/fetch-with(head-fn, get-fn, "\"v-old\"", {base-url: "https://mirror.example/leie/"})
+  assert-eq("oig-leie", out.source)
+  assert-eq(false, out.unchanged)
+  assert-eq("\"v-new\"", out.version)
+  assert-eq("\"v-new\"", out.etag)
+  assert-eq("Fri, 10 Apr 2026 12:00:00 GMT", out.last-modified)
+  assert-eq(4, length(out.entries))
+  assert-eq("DOE, JANE M", first(out.entries).name)
+}
+
+test-fetch-with-handles-head-error-and-sha-fallback
+meta ["test"]
+fn () {
+  head-fn (url) { err(::http/http-error(::hot::http/HttpResponse({status: 405, headers: {}, body: "no head"}), url)) }
+  get-fn (url) { {text: ::fx/LEIE_MULTI, etag: null, last-modified: null} }
+
+  out ::leie/fetch-with(head-fn, get-fn, null, {})
+  assert-eq(false, out.unchanged)
+  assert-eq(4, length(out.entries))
+  assert-eq(16, length(out.version), "falls back to 16-char SHA-256 prefix when headers absent")
+  assert-eq(null, out.etag)
+  assert-eq(null, out.last-modified)
+}
+
+test-fetch-with-propagates-get-error-and-rejects-html
+meta ["test"]
+fn () {
+  head-fn (url) { {etag: null, last-modified: null} }
+  fail-get (url) { err(::http/http-error(::hot::http/HttpResponse({status: 503, headers: {retry-after: "15"}, body: "maintenance"}), url)) }
+  out-err ::leie/fetch-with(head-fn, fail-get, null, {})
+  assert(is-err(out-err))
+  assert(::http/is-retryable(out-err))
+
+  html-get (url) { {text: "<html><body>Temporarily unavailable</body></html>", etag: null, last-modified: null} }
+  out-html ::leie/fetch-with(head-fn, html-get, null, {})
+  assert(is-err(out-html), "HTML maintenance page must not pass as an empty list")
+  assert(contains(err-message(out-html), "no records"))
+}
+
+test-fetch-supplement-with
+meta ["test"]
+fn () {
+  get-rein (url) {
+    assert-eq("https://oig.hhs.gov/exclusions/downloadables/2603REIN.csv", url)
+    {text: ::fx/REIN_SAMPLE, etag: "\"r1\"", last-modified: "Tue, 10 Mar 2026 12:00:00 GMT"}
+  }
+
+  out ::leie/fetch-supplement-with(get-rein, 2026, 3, "rein", {})
+  assert-eq("oig-leie", out.source)
+  assert-eq("rein", out.kind)
+  assert-eq(2026, out.year)
+  assert-eq(3, out.month)
+  assert-eq("\"r1\"", out.version)
+  assert-eq(1, length(out.entries))
+  assert-eq("2026-03-01", first(out.entries).rein-date)
+
+  // Valid header-only supplement (0 records) succeeds
+  empty-valid ::leie/fetch-supplement-with((u) { {text: ::fx/HEADER_ONLY, etag: null, last-modified: null} }, 2026, 3, "add", {})
+  assert-eq("add", empty-valid.kind)
+  assert-eq([], empty-valid.entries)
+
+  // Non-CSV HTML response fails
+  html-err ::leie/fetch-supplement-with((u) { {text: "<html>404</html>", etag: null, last-modified: null} }, 2026, 3, "add", {})
+  assert(is-err(html-err))
+
+  // Validation error short-circuits before calling get-fn
+  bad ::leie/fetch-supplement-with((u) { err("should not call") }, 2026, 13, "add", {})
+  assert(is-err(bad))
+  assert(contains(err-message(bad), "month must be between 1 and 12"))
+
+  // HTTP error propagates cleanly
+  http-fail ::leie/fetch-supplement-with((u) { err(::http/http-error(::hot::http/HttpResponse({status: 404, headers: {}, body: "not found"}), u)) }, 2024, 1, "rein", {})
+  assert(is-err(http-fail))
+  assert(not(::http/is-retryable(http-fail)))
+}

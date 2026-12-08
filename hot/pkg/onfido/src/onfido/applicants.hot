@@ -1,0 +1,283 @@
+::onfido::applicants ns
+meta {
+    doc: """
+    Onfido Applicants and SDK Tokens (API v3.6): create, retrieve, update, list,
+    paginate, and delete applicants, and mint client-side SDK tokens scoped to
+    an applicant.
+
+    Every API-calling function accepts an optional trailing `opts` Map for
+    per-call credentials (`api-token`, `region`, `base-url`); see
+    `::onfido::api/resolve`.
+    """
+}
+
+::api ::onfido::api
+
+seg ::onfido::api/seg
+
+// Default maximum applicants collected by `list-all-applicants`.
+DEFAULT_MAX_APPLICANTS
+meta {no-doc: true}
+1000
+
+is-non-blank
+meta {no-doc: true}
+fn (value: Any): Bool {
+  and(is-str(value), not(is-empty(trim(or(value, "")))))
+}
+
+validate-applicant
+meta {
+    doc: """
+    Compact an applicant creation payload and verify that `first_name` and
+    `last_name` are non-blank strings (required by `POST /applicants`). Errors
+    never echo submitted PII. Exposed for testing.
+
+    **Example**
+
+    ```hot
+    ::onfido::applicants/validate-applicant({first_name: "Jane", last_name: "Doe", email: null})
+    // {first_name: "Jane", last_name: "Doe"}
+    ```
+    """
+}
+fn (params: Map): Map {
+  body ::api/compact(untype(params))
+  cond {
+    not(is-non-blank(get(body, "first_name"))) => {
+      err("onfido: first_name is required and must be a non-blank string")
+    }
+
+    not(is-non-blank(get(body, "last_name"))) => {
+      err("onfido: last_name is required and must be a non-blank string")
+    }
+    => { body }
+  }
+}
+
+create-applicant
+meta {
+    doc: """
+    `POST /applicants` — Create a new applicant. Requires `first_name` and
+    `last_name`; optional fields include `email`, `dob` (`YYYY-MM-DD`),
+    `phone_number`, `address`, `id_numbers`, `location`, and `consents`.
+    Unset (`null`) fields are omitted from the JSON body.
+
+    **Example**
+
+    ```hot
+    applicant ::onfido::applicants/create-applicant({
+      first_name: "Jane",
+      last_name: "Doe",
+      email: "jane@example.com",
+      dob: "1990-01-31"
+    })
+    applicant.id
+    ```
+    """
+}
+fn
+(params: Map): Map {
+  create-applicant(params, {})
+},
+(params: Map, opts: Map): Map {
+  body validate-applicant(params)
+  if(is-err(body), body, ::api/send("POST", "/applicants", {}, body, opts))
+}
+
+get-applicant
+meta {
+    doc: """
+    `GET /applicants/{applicant_id}` — Retrieve a single applicant by ID.
+
+    **Example**
+
+    ```hot
+    applicant ::onfido::applicants/get-applicant("1030303-123123-123123")
+    applicant.first_name
+    ```
+    """
+}
+fn
+(applicant-id: Str): Map {
+  get-applicant(applicant-id, {})
+},
+(applicant-id: Str, opts: Map): Map {
+  cond {
+    not(is-non-blank(applicant-id)) => { err("onfido: applicant-id must be a non-blank string") }
+    => { ::api/send("GET", `/applicants/${seg(applicant-id)}`, {}, null, opts) }
+  }
+}
+
+update-applicant
+meta {
+    doc: """
+    `PUT /applicants/{applicant_id}` — Update an applicant's fields
+    (`first_name`, `last_name`, `email`, `dob`, `phone_number`, `address`,
+    `id_numbers`, `location`, `consents`). Unset (`null`) fields are omitted.
+
+    **Example**
+
+    ```hot
+    updated ::onfido::applicants/update-applicant("1030303-123123-123123", {
+      first_name: "Janet",
+      last_name: "Doe"
+    })
+    updated.first_name
+    ```
+    """
+}
+fn
+(applicant-id: Str, params: Map): Map {
+  update-applicant(applicant-id, params, {})
+},
+(applicant-id: Str, params: Map, opts: Map): Map {
+  body ::api/compact(untype(params))
+  cond {
+    not(is-non-blank(applicant-id)) => { err("onfido: applicant-id must be a non-blank string") }
+    => { ::api/send("PUT", `/applicants/${seg(applicant-id)}`, {}, body, opts) }
+  }
+}
+
+list-applicants
+meta {
+    doc: """
+    `GET /applicants` — Retrieve one page of applicants. Supported `params`:
+    `page` (1-indexed), `per_page`, and `include_deleted` (`true`/`false`).
+    Returns `{applicants, next-link, total-count}` where `next-link` comes from
+    the validated RFC 5988 `Link` response header and `total-count` from
+    `X-Total-Count`.
+
+    **Example**
+
+    ```hot
+    page ::onfido::applicants/list-applicants({page: 1, per_page: 20, include_deleted: false})
+    map(page.applicants, (a) { a.id })
+    ```
+    """
+}
+fn
+(): Map {
+  list-applicants({}, {})
+},
+(params: Map): Map {
+  list-applicants(params, {})
+},
+(params: Map, opts: Map): Map {
+  page ::api/list-page("/applicants", params, "applicants", opts)
+  cond {
+    is-err(page) => { page }
+    => {
+      {
+        applicants: page.items,
+        next-link: page.next-link,
+        total-count: page.total-count
+      }
+    }
+  }
+}
+
+list-all-applicants
+meta {
+    doc: """
+    `GET /applicants` — Collect up to `limit` applicants (default `1000`) by
+    following RFC 5988 `Link: rel="next"` headers across pages. Supported
+    `params`: `page`, `per_page`, `include_deleted`.
+
+    **Example**
+
+    ```hot
+    applicants ::onfido::applicants/list-all-applicants({per_page: 50}, 200)
+    length(applicants)
+    ```
+    """
+}
+fn
+(): Vec {
+  list-all-applicants({}, DEFAULT_MAX_APPLICANTS, {})
+},
+(params: Map): Vec {
+  list-all-applicants(params, DEFAULT_MAX_APPLICANTS, {})
+},
+(params: Map, limit: Int): Vec {
+  list-all-applicants(params, limit, {})
+},
+(params: Map, limit: Int, opts: Map): Vec {
+  ::api/collect("/applicants", params, "applicants", limit, opts)
+}
+
+delete-applicant
+meta {
+    doc: """
+    `DELETE /applicants/{applicant_id}` — Schedule an applicant for deletion.
+    Returns `null` on `204 No Content`.
+
+    **Example**
+
+    ```hot
+    ::onfido::applicants/delete-applicant("1030303-123123-123123")
+    ```
+    """
+}
+fn
+(applicant-id: Str): Any {
+  delete-applicant(applicant-id, {})
+},
+(applicant-id: Str, opts: Map): Any {
+  cond {
+    not(is-non-blank(applicant-id)) => { err("onfido: applicant-id must be a non-blank string") }
+    => { ::api/send("DELETE", `/applicants/${seg(applicant-id)}`, {}, null, opts) }
+  }
+}
+
+sdk-token-body
+meta {
+    doc: """
+    Build and validate the JSON request body for `POST /sdk_token` from
+    `applicant-id` and optional `params` (`referrer`, `application_id`,
+    `cross_device_url`). Exposed for testing.
+
+    **Example**
+
+    ```hot
+    ::onfido::applicants/sdk-token-body("app-123", {referrer: "https://*.example.com/*", application_id: null})
+    // {applicant_id: "app-123", referrer: "https://*.example.com/*"}
+    ```
+    """
+}
+fn (applicant-id: Str, params: Map): Map {
+  cond {
+    not(is-non-blank(applicant-id)) => { err("onfido: applicant-id must be a non-blank string") }
+    => { ::api/compact({...untype(params), applicant_id: trim(applicant-id)}) }
+  }
+}
+
+create-sdk-token
+meta {
+    doc: """
+    `POST /sdk_token` — Generate a short-lived JWT SDK token (`{token}`) to
+    initialize the Onfido Web, iOS, or Android SDK for an applicant. Pass
+    `referrer` (e.g. `"https://*.example.com/*"`) for Web SDK or
+    `application_id` (bundle ID / package name) for Mobile SDKs in `params`.
+
+    **Example**
+
+    ```hot
+    res ::onfido::applicants/create-sdk-token("1030303-123123-123123", {
+      referrer: "https://*.example.com/*"
+    })
+    res.token
+    ```
+    """
+}
+fn
+(applicant-id: Str): Map {
+  create-sdk-token(applicant-id, {}, {})
+},
+(applicant-id: Str, params: Map): Map {
+  create-sdk-token(applicant-id, params, {})
+},
+(applicant-id: Str, params: Map, opts: Map): Map {
+  body sdk-token-body(applicant-id, params)
+  if(is-err(body), body, ::api/send("POST", "/sdk_token", {}, body, opts))
+}

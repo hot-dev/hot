@@ -1,0 +1,60 @@
+::oig-leie::integration ns
+meta ["test"]
+
+// =============================================================================
+// Integration smoke tests (live, read-only, no key required)
+// =============================================================================
+// OIG_LEIE_LIVE=1 checks HEAD metadata and unchanged short-circuit against the
+// public HHS OIG LEIE endpoint. Add OIG_LEIE_FETCH_FULL=1 to also download and
+// parse the full ~16 MB UPDATED.csv.
+// Run with: OIG_LEIE_LIVE=1 hot test -p pkg-integration-oig-leie
+
+::ctx ::oig-leie::integration::ctx
+::leie ::oig-leie
+::http ::oig-leie::http
+
+test-oig-leie-head-and-unchanged-check
+meta ["test"]
+fn () {
+  cond {
+    not(::ctx/live()) => { ::ctx/skip("OIG_LEIE_LIVE is not 1") }
+    => {
+      info ::http/head(::leie/download-url())
+      ver ::leie/current-version()
+      assert(is-some(ver), "HEAD returned an ETag or Last-Modified version")
+      assert-eq(::leie/version-of(info), ver)
+
+      // Passing the current version skips the ~16 MB download cleanly.
+      again ::leie/fetch(ver)
+      assert(again.unchanged, "matching version skips download")
+      assert-eq(null, again.entries)
+      assert-eq("oig-leie", again.source)
+    }
+  }
+}
+
+test-oig-leie-full-download-and-parse
+meta ["test"]
+fn () {
+  cond {
+    not(::ctx/fetch-full()) => { ::ctx/skip("OIG_LEIE_FETCH_FULL is not 1") }
+    => {
+      out ::leie/fetch()
+      assert(not(out.unchanged), "fetch without known version downloads the list")
+      assert(gt(length(out.entries), 10000), "active LEIE contains tens of thousands of records")
+      assert-eq("oig-leie", out.source)
+      assert(is-some(out.version), "fetch returns a version token")
+
+      sample first(out.entries)
+      assert(not(is-empty(sample.name)), "entries have normalized names")
+      assert(some(out.entries, (e) { eq(e.kind, "individual") }), "contains individual records")
+      assert(some(out.entries, (e) { eq(e.kind, "entity") }), "contains entity records")
+      assert(some(out.entries, (e) { is-some(e.npi) }), "preserves real NPIs")
+      assert(some(out.entries, (e) { is-null(e.npi) }), "normalizes 0000000000 NPIs to null")
+
+      again ::leie/fetch(out.version)
+      assert(again.unchanged, "re-fetching with the held version skips download")
+      assert-eq(null, again.entries)
+    }
+  }
+}

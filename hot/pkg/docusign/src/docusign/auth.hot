@@ -1,0 +1,1473 @@
+::docusign::auth ns
+meta {
+    doc: """
+    DocuSign OAuth 2.0 and JWT Grant authentication, `userinfo` account
+    discovery, and per-run session caching.
+
+    **Auth flows**: the first flow whose credentials are present wins, in
+    this order (or force one with `docusign.auth-flow` / `opts.flow`):
+
+    | Flow | Required context | Auth endpoint |
+    |---|---|---|
+    | `access-token` | `docusign.access-token` (+ `docusign.account-id`, `docusign.base-uri` or discovered via `/oauth/userinfo`) | none (or `/oauth/userinfo` if account is unset) |
+    | `refresh-token` | `docusign.integration-key`, `docusign.refresh-token` (+ `docusign.client-secret` for confidential apps) | `/oauth/token` |
+    | `jwt-bearer` | `docusign.integration-key`, `docusign.user-id`, `docusign.private-key` (PEM RSA key) | `/oauth/token` |
+
+    **Environments**: `docusign.env` defaults to `"demo"` (`account-d.docusign.com`,
+    default REST host `https://demo.docusign.net`). Set `"production"` for
+    `account.docusign.com`; production accounts live on regional shards
+    (e.g. `https://na2.docusign.net`, `https://eu.docusign.net`) discovered
+    automatically via `GET /oauth/userinfo` when `docusign.base-uri` is unset.
+
+    **Per-call credentials**: every API-calling function accepts a trailing
+    `opts` Map resolved by `resolve-from` / `resolve`. Per-call credentials
+    replace the context identity completely, blank/null explicit credentials
+    return `Err` (never falling back to context), per-call `base-url` /
+    `base-uri` / `auth-url` requires per-call credentials so context secrets
+    never leak to a custom host, and every credential is masked with
+    `::hot::ctx/mark-secret`.
+    """
+}
+
+::b64 ::hot::base64
+::ctx ::hot::ctx
+::hash ::hot::hash
+::http ::hot::http
+::jwt ::jwt
+::oauth2 ::oauth2
+::uri ::hot::uri
+
+HttpRequest ::hot::http/HttpRequest
+is-ok-response ::hot::http/is-ok-response
+
+ENVIRONMENTS
+meta {
+    doc: """
+    DocuSign auth hosts and default REST base URIs by environment (`demo`
+    or `production`).
+
+    **Example**
+
+    ```hot
+    envs ::docusign::auth/ENVIRONMENTS
+    envs.demo.auth-host  // "account-d.docusign.com"
+    envs.production.auth-host  // "account.docusign.com"
+    ```
+    """
+}
+{
+  demo: {
+    auth-host: "account-d.docusign.com",
+    auth-url: "https://account-d.docusign.com",
+    base-uri: "https://demo.docusign.net"
+  },
+  production: {
+    auth-host: "account.docusign.com",
+    auth-url: "https://account.docusign.com",
+    base-uri: "https://www.docusign.net"
+  }
+}
+
+DEFAULT_ENV
+meta {
+    doc: """Default DocuSign environment when `docusign.env` is unset: `"demo"`."""
+}
+"demo"
+
+DEFAULT_JWT_SCOPE
+meta {
+    doc: """Default OAuth scopes for DocuSign JWT Grant assertions: `"signature impersonation"`."""
+}
+"signature impersonation"
+
+DEFAULT_OAUTH_SCOPE
+meta {
+    doc: """Default OAuth scope for Authorization Code Grant URLs: `"signature"`."""
+}
+"signature"
+
+DEFAULT_JWT_LIFETIME_SECONDS
+meta {
+    doc: """Default lifetime in seconds for signed JWT Grant assertions (1 hour)."""
+}
+3600
+
+DEFAULT_SESSION_TTL
+meta {
+    doc: """Fallback session cache lifetime in seconds when `/oauth/token` omits `expires_in`."""
+}
+3300
+
+FLOWS
+meta {
+    doc: """Supported authentication flow names: `["access-token", "refresh-token", "jwt-bearer"]`."""
+}
+["access-token", "refresh-token", "jwt-bearer"]
+
+CACHE_KEY
+meta {no-doc: true}
+"docusign.session.cache"
+
+USER_AGENT
+meta {no-doc: true}
+"hot-dev-docusign/0.1.0"
+
+// Keys that define a per-call identity. Presence of any replaces context identity.
+IDENTITY_OPTS
+meta {no-doc: true}
+["token", "access-token", "refresh-token", "integration-key", "client-id", "client-secret", "user-id", "private-key"]
+
+// Keys that redirect network calls to another host; require per-call credentials.
+URL_OPTS
+meta {no-doc: true}
+["base-url", "base-uri", "auth-url"]
+
+// Non-URL keys that must never be explicitly passed as blank or null.
+STRICT_OPTS
+meta {no-doc: true}
+["account-id", "env", "flow"]
+
+TOKEN_FIELDS
+meta {no-doc: true}
+["access_token", "refresh_token", "id_token"]
+
+// ---------------------------------------------------------------------------
+// Pure helpers
+// ---------------------------------------------------------------------------
+
+is-blank-value
+meta {no-doc: true}
+fn (value: Any): Bool {
+  or(is-null(value), and(is-str(value), is-blank(value)))
+}
+
+non-blank
+meta {no-doc: true}
+fn (value: Any): Str? {
+  if(and(is-str(value), not(is-blank(value))), trim(value), null)
+}
+
+is-truthy
+meta {
+    doc: """
+    True for boolean `true` and strings `"true"`, `"1"`, `"yes"` (any
+    case). DocuSign's `/oauth/userinfo` returns `is_default` as either a
+    boolean or string `"true"`.
+
+    **Example**
+
+    ```hot
+    ::docusign::auth/is-truthy("true")  // true
+    ::docusign::auth/is-truthy(false)  // false
+    ```
+    """
+}
+fn (value: Any): Bool {
+  cond {
+    is-null(value) => { false }
+    is-bool(value) => { value }
+    => { in(lowercase(trim(Str(value))), ["true", "1", "yes"]) }
+  }
+}
+
+strip-trailing-slashes
+meta {no-doc: true}
+fn (url: Str): Str {
+  cond {
+    ends-with(url, "/") => { strip-trailing-slashes(slice(url, 0, sub(length(url), 1))) }
+    => { url }
+  }
+}
+
+normalize-url
+meta {
+    doc: """
+    Trim a host URL, default the scheme to `https://`, and drop trailing
+    slashes.
+
+    **Example**
+
+    ```hot
+    ::docusign::auth/normalize-url("demo.docusign.net/")  // "https://demo.docusign.net"
+    ```
+    """
+}
+fn (url: Str): Str {
+  trimmed trim(url)
+  with-scheme cond {
+    or(starts-with(trimmed, "https://"), starts-with(trimmed, "http://")) => { trimmed }
+    => { `https://${trimmed}` }
+  }
+
+  strip-trailing-slashes(with-scheme)
+}
+
+normalize-base-uri
+meta {
+    doc: """
+    Normalize a DocuSign account `base_uri`: ensures a scheme, drops
+    trailing slashes, and strips a trailing `/restapi` or `/restapi/v2.1`
+    suffix if provided.
+
+    **Example**
+
+    ```hot
+    ::docusign::auth/normalize-base-uri("https://demo.docusign.net/restapi/")  // "https://demo.docusign.net"
+    ::docusign::auth/normalize-base-uri("https://na2.docusign.net")  // "https://na2.docusign.net"
+    ```
+    """
+}
+fn (url: Str): Str {
+  clean normalize-url(url)
+  cond {
+    ends-with(clean, "/restapi/v2.1") => { slice(clean, 0, sub(length(clean), 13)) }
+    ends-with(clean, "/restapi") => { slice(clean, 0, sub(length(clean), 8)) }
+    => { clean }
+  }
+}
+
+normalize-env
+meta {
+    doc: """
+    Normalize a DocuSign environment name to `"demo"` or `"production"`
+    (accepts `"sandbox"` as an alias for `"demo"`). Blank or null defaults
+    to `"demo"`; unknown names return an `Err`.
+
+    **Example**
+
+    ```hot
+    ::docusign::auth/normalize-env("sandbox")  // "demo"
+    ::docusign::auth/normalize-env("production")  // "production"
+    ```
+    """
+}
+fn (value: Any): Str {
+  cond {
+    is-blank-value(value) => { DEFAULT_ENV }
+    => {
+      name lowercase(trim(Str(value)))
+      cond {
+        or(eq(name, "demo"), eq(name, "sandbox")) => { "demo" }
+        eq(name, "production") => { "production" }
+        => { err(`docusign: unknown environment '${value}' (use "demo" or "production")`) }
+      }
+    }
+  }
+}
+
+auth-host
+meta {
+    doc: """
+    DocuSign authentication server hostname for `env` (used as the JWT
+    `aud` claim, with no scheme): `"account-d.docusign.com"` for demo or
+    `"account.docusign.com"` for production.
+
+    **Example**
+
+    ```hot
+    ::docusign::auth/auth-host("demo")  // "account-d.docusign.com"
+    ::docusign::auth/auth-host("production")  // "account.docusign.com"
+    ```
+    """
+}
+fn (env: Any): Str {
+  normalized normalize-env(env)
+  cond {
+    is-err(normalized) => { normalized }
+    => { get(get(ENVIRONMENTS, normalized), "auth-host") }
+  }
+}
+
+auth-url
+meta {
+    doc: """
+    DocuSign authentication server base URL for `env`:
+    `"https://account-d.docusign.com"` for demo or
+    `"https://account.docusign.com"` for production.
+
+    **Example**
+
+    ```hot
+    ::docusign::auth/auth-url("demo")  // "https://account-d.docusign.com"
+    ::docusign::auth/auth-url("production")  // "https://account.docusign.com"
+    ```
+    """
+}
+fn (env: Any): Str {
+  normalized normalize-env(env)
+  cond {
+    is-err(normalized) => { normalized }
+    => { get(get(ENVIRONMENTS, normalized), "auth-url") }
+  }
+}
+
+default-base-uri
+meta {
+    doc: """
+    Default REST `base_uri` for `env`: `"https://demo.docusign.net"` for
+    demo or `"https://www.docusign.net"` for production.
+
+    **Example**
+
+    ```hot
+    ::docusign::auth/default-base-uri("demo")  // "https://demo.docusign.net"
+    ```
+    """
+}
+fn (env: Any): Str {
+  normalized normalize-env(env)
+  cond {
+    is-err(normalized) => { normalized }
+    => { get(get(ENVIRONMENTS, normalized), "base-uri") }
+  }
+}
+
+host-from-url
+meta {no-doc: true}
+fn (url: Str): Str {
+  parsed ::uri/parse(normalize-url(url))
+  cond {
+    is-err(parsed) => { url }
+    is-some(get(parsed, "host")) => { get(parsed, "host") }
+    => { url }
+  }
+}
+
+basic-auth-header
+meta {
+    doc: """
+    Build DocuSign's HTTP Basic authorization header for confidential OAuth
+    token requests: `Basic base64("{integration-key}:{client-secret}")`.
+    Marks `client-secret` as a secret in call records.
+
+    **Example**
+
+    ```hot
+    ::docusign::auth/basic-auth-header("ik-123", "sec-456")
+    // "Basic aWstMTIzOnNlYy00NTY="
+    ```
+    """
+}
+fn (integration-key: Str, client-secret: Str): Str {
+  ::ctx/mark-secret(client-secret)
+  creds ::ctx/mark-secret(`${integration-key}:${client-secret}`)
+  `Basic ${::b64/encode(Bytes(creds))}`
+}
+
+// ---------------------------------------------------------------------------
+// Context & credential resolution
+// ---------------------------------------------------------------------------
+
+config
+meta {
+    ctx: {
+        "docusign.access-token": {required: false},
+        "docusign.refresh-token": {required: false},
+        "docusign.integration-key": {required: false, secret: false},
+        "docusign.client-secret": {required: false},
+        "docusign.user-id": {required: false, secret: false},
+        "docusign.private-key": {required: false},
+        "docusign.account-id": {required: false, secret: false},
+        "docusign.base-uri": {required: false, secret: false},
+        "docusign.env": {required: false, secret: false},
+        "docusign.auth-flow": {required: false, secret: false},
+        "docusign.scope": {required: false, secret: false},
+        "docusign.session-ttl": {required: false, secret: false}
+    },
+    doc: """
+    Read DocuSign auth settings from Context Variables into a Map keyed by
+    context variable name (`"docusign.*"`).
+
+    **Example**
+
+    ```hot
+    cfg ::docusign::auth/config()
+    get(cfg, "docusign.env")
+    ```
+    """
+}
+fn (): Map {
+  {
+    "docusign.access-token": ::ctx/get("docusign.access-token"),
+    "docusign.refresh-token": ::ctx/get("docusign.refresh-token"),
+    "docusign.integration-key": ::ctx/get("docusign.integration-key"),
+    "docusign.client-secret": ::ctx/get("docusign.client-secret"),
+    "docusign.user-id": ::ctx/get("docusign.user-id"),
+    "docusign.private-key": ::ctx/get("docusign.private-key"),
+    "docusign.account-id": ::ctx/get("docusign.account-id"),
+    "docusign.base-uri": ::ctx/get("docusign.base-uri"),
+    "docusign.env": ::ctx/get("docusign.env"),
+    "docusign.auth-flow": ::ctx/get("docusign.auth-flow"),
+    "docusign.scope": ::ctx/get("docusign.scope"),
+    "docusign.session-ttl": ::ctx/get("docusign.session-ttl")
+  }
+}
+
+ctx-field
+meta {no-doc: true}
+fn (ctx-values: Map, ctx-key: Str, short-key: Str): Any {
+  if(in(ctx-key, keys(ctx-values)), get(ctx-values, ctx-key), get(ctx-values, short-key))
+}
+
+blank-option
+meta {no-doc: true}
+fn (opts: Map, names: Vec): Str? {
+  find-first(names, (name) { and(in(name, keys(opts)), is-blank-value(get(opts, name))) })
+}
+
+has-identity
+meta {
+    doc: """
+    True when `opts` carries per-call credentials of its own.
+
+    **Example**
+
+    ```hot
+    ::docusign::auth/has-identity({access-token: "tok"})  // true
+    ::docusign::auth/has-identity({env: "production"})  // false
+    ```
+    """
+}
+fn (opts: Map): Bool {
+  some(IDENTITY_OPTS, (name) { not(is-blank-value(get(opts, name))) })
+}
+
+mark-credentials
+meta {
+    doc: """
+    Mask every secret credential in `opts` in this run's call records via
+    `::hot::ctx/mark-secret`. Called before resolving or sending any
+    per-call credentials. Returns `null`.
+
+    **Example**
+
+    ```hot
+    ::docusign::auth/mark-credentials({access-token: "tok-123"})
+    ```
+    """
+}
+fn (opts: Map): Any {
+  ::ctx/mark-secret([
+    get(opts, "token"),
+    get(opts, "access-token"),
+    get(opts, "refresh-token"),
+    get(opts, "client-secret"),
+    get(opts, "private-key"),
+    get(opts, "code"),
+    get(opts, "code-verifier")
+  ])
+  null
+}
+
+select-flow
+meta {
+    doc: """
+    Choose the auth flow for a normalized credential Map: an explicit
+    `flow` wins, else the first present among `access-token`,
+    `refresh-token`, `jwt-bearer` (`private-key`). Returns `null` if none
+    is configured, or `Err` for an unknown explicit flow.
+
+    **Example**
+
+    ```hot
+    ::docusign::auth/select-flow({access-token: "tok"})  // "access-token"
+    ::docusign::auth/select-flow({private-key: "pem"})  // "jwt-bearer"
+    ::docusign::auth/select-flow({})  // null
+    ```
+    """
+}
+fn (cfg: Map): Any {
+  explicit get(cfg, "flow")
+  cond {
+    not(is-blank-value(explicit)) => {
+      cond {
+        in(explicit, FLOWS) => { explicit }
+        => { err(`docusign: unknown auth flow '${explicit}' (use ${join(FLOWS, ", ")})`) }
+      }
+    }
+
+    not(is-blank-value(get(cfg, "access-token"))) => { "access-token" }
+    not(is-blank-value(get(cfg, "refresh-token"))) => { "refresh-token" }
+    not(is-blank-value(get(cfg, "private-key"))) => { "jwt-bearer" }
+    => { null }
+  }
+}
+
+missing-for-flow
+meta {
+    doc: """
+    List the missing required field names for `flow` given a config Map.
+    When `from-opts` is true, returns `opts` key names; otherwise returns
+    `docusign.*` context variable names. Empty when complete.
+
+    **Example**
+
+    ```hot
+    ::docusign::auth/missing-for-flow("jwt-bearer", {integration-key: "ik"}, true)
+    // ["user-id", "private-key"]
+    ```
+    """
+}
+fn
+(flow: Str, cfg: Map): Vec {
+  missing-for-flow(flow, cfg, false)
+},
+(flow: Str, cfg: Map, from-opts: Bool): Vec {
+  required cond {
+    and(eq(flow, "access-token"), from-opts) => { {"access-token": "access-token"} }
+    eq(flow, "access-token") => { {"access-token": "docusign.access-token"} }
+    and(eq(flow, "refresh-token"), from-opts) => { {"integration-key": "integration-key", "refresh-token": "refresh-token"} }
+    eq(flow, "refresh-token") => { {"integration-key": "docusign.integration-key", "refresh-token": "docusign.refresh-token"} }
+    from-opts => { {"integration-key": "integration-key", "user-id": "user-id", "private-key": "private-key"} }
+    => { {"integration-key": "docusign.integration-key", "user-id": "docusign.user-id", "private-key": "docusign.private-key"} }
+  }
+
+  vals(filter-keys(required, (k) { is-blank-value(get(cfg, k)) }))
+}
+
+resolve-from
+meta {
+    doc: """
+    Pure credential and configuration resolver: merges per-call `opts` over
+    `ctx-values` (a Map of `"docusign.*"` context variables or short keys).
+
+    Security guarantees:
+    - Any explicit credential, URL, `account-id`, `env`, or `flow` in `opts`
+      that is blank or null returns `Err` (never falls back to context).
+    - Per-call `base-url`, `base-uri`, or `auth-url` requires per-call
+      credentials in the same `opts` so context secrets are never sent to a
+      custom host.
+    - When `opts` supplies credentials, the entire identity comes from
+      `opts` (never mixed with context tokens, keys, or `account-id`).
+
+    **Example**
+
+    ```hot
+    resolved ::docusign::auth/resolve-from(
+      {access-token: "tok", account-id: "acct-1"},
+      {"docusign.env": "demo"}
+    )
+    resolved.flow  // "access-token"
+    resolved.base-uri  // "https://demo.docusign.net"
+    ```
+    """
+}
+fn (opts: Map, ctx-values: Map): Map {
+  o untype(opts)
+  c untype(ctx-values)
+  blank blank-option(o, [...IDENTITY_OPTS, ...URL_OPTS, ...STRICT_OPTS])
+  url-key find-first(URL_OPTS, (name) { in(name, keys(o)) })
+  per-call has-identity(o)
+  raw-env if(in("env", keys(o)), get(o, "env"), ctx-field(c, "docusign.env", "env"))
+  env normalize-env(raw-env)
+  cond {
+    is-some(blank) => {
+      err(`docusign: ${blank} is in the call's opts but is blank or null. Pass a value, or leave ${blank} out.`)
+    }
+
+    and(is-some(url-key), not(per-call)) => {
+      err(`docusign: ${url-key} is in the call's opts without a credential. Pass access-token, refresh-token, or private-key with it. Context credentials are never sent to a per-call URL.`)
+    }
+
+    is-err(env) => { env }
+    => {
+      raw-scope if(in("scope", keys(o)), get(o, "scope"), ctx-field(c, "docusign.scope", "scope"))
+      raw-ttl if(in("ttl", keys(o)), get(o, "ttl"), ctx-field(c, "docusign.session-ttl", "ttl"))
+      raw-auth-url non-blank(get(o, "auth-url"))
+      resolved-auth-url if(is-some(raw-auth-url), normalize-url(raw-auth-url), auth-url(env))
+      resolved-auth-host if(is-some(raw-auth-url), host-from-url(raw-auth-url), auth-host(env))
+
+      raw-base-uri cond {
+        per-call => { or(non-blank(get(o, "base-uri")), non-blank(get(o, "base-url"))) }
+        => { non-blank(ctx-field(c, "docusign.base-uri", "base-uri")) }
+      }
+
+      effective-base-uri cond {
+        is-some(raw-base-uri) => { normalize-base-uri(raw-base-uri) }
+        eq(env, "demo") => { default-base-uri("demo") }
+        => { null }
+      }
+
+      identity cond {
+        per-call => {
+          {
+            access-token: or(non-blank(get(o, "token")), non-blank(get(o, "access-token"))),
+            refresh-token: non-blank(get(o, "refresh-token")),
+            integration-key: or(non-blank(get(o, "integration-key")), non-blank(get(o, "client-id"))),
+            client-secret: non-blank(get(o, "client-secret")),
+            user-id: non-blank(get(o, "user-id")),
+            private-key: non-blank(get(o, "private-key")),
+            account-id: non-blank(get(o, "account-id")),
+            flow: if(is-some(non-blank(get(o, "token"))), "access-token", non-blank(get(o, "flow")))
+          }
+        }
+        => {
+          {
+            access-token: non-blank(ctx-field(c, "docusign.access-token", "access-token")),
+            refresh-token: non-blank(ctx-field(c, "docusign.refresh-token", "refresh-token")),
+            integration-key: non-blank(ctx-field(c, "docusign.integration-key", "integration-key")),
+            client-secret: non-blank(ctx-field(c, "docusign.client-secret", "client-secret")),
+            user-id: non-blank(ctx-field(c, "docusign.user-id", "user-id")),
+            private-key: non-blank(ctx-field(c, "docusign.private-key", "private-key")),
+            account-id: or(non-blank(get(o, "account-id")), non-blank(ctx-field(c, "docusign.account-id", "account-id"))),
+            flow: or(non-blank(get(o, "flow")), non-blank(ctx-field(c, "docusign.auth-flow", "flow")))
+          }
+        }
+      }
+
+      flow select-flow(identity)
+      missing if(or(is-err(flow), is-null(flow)), [], missing-for-flow(flow, identity, per-call))
+      cond {
+        is-err(flow) => { flow }
+        and(is-null(flow), per-call) => {
+          err("docusign: the call's opts have no complete credential. Pass access-token, refresh-token + integration-key, or private-key + integration-key + user-id.")
+        }
+
+        is-null(flow) => {
+          err("docusign: no credentials configured. Set docusign.access-token, docusign.refresh-token + docusign.integration-key, or docusign.integration-key + docusign.user-id + docusign.private-key in Context Variables, or pass them in opts.")
+        }
+
+        not(is-empty(missing)) => {
+          where-msg if(per-call, " in the call's opts", " in Context Variables")
+          err(`docusign: the ${flow} flow is missing ${join(missing, ", ")}${where-msg}.`)
+        }
+        => {
+          {
+            ...identity,
+            flow: flow,
+            env: env,
+            auth-url: resolved-auth-url,
+            auth-host: resolved-auth-host,
+            base-uri: effective-base-uri,
+            scope: or(non-blank(raw-scope), DEFAULT_JWT_SCOPE),
+            ttl: if(is-blank-value(raw-ttl), DEFAULT_SESSION_TTL, Int(raw-ttl)),
+            per-call: per-call
+          }
+        }
+      }
+    }
+  }
+}
+
+resolve
+meta {
+    doc: """
+    Resolve DocuSign credentials for one call from `opts` over Context
+    Variables (see `resolve-from`). Marks all credentials in `opts` and
+    context as secrets via `::hot::ctx/mark-secret` and never writes to
+    context.
+
+    **Example**
+
+    ```hot
+    creds ::docusign::auth/resolve({access-token: "tok", account-id: "acct-1"})
+    creds.base-uri  // "https://demo.docusign.net"
+    ```
+    """
+}
+fn
+(): Map {
+  resolve({})
+},
+(opts: Map): Map {
+  o untype(opts)
+  mark-credentials(o)
+  cfg config()
+  ::ctx/mark-secret([
+    get(cfg, "docusign.access-token"),
+    get(cfg, "docusign.refresh-token"),
+    get(cfg, "docusign.client-secret"),
+    get(cfg, "docusign.private-key")
+  ])
+  resolve-from(o, cfg)
+}
+
+is-configured
+meta {
+    doc: """
+    True when Context Variables hold a complete credential set for at least
+    one DocuSign auth flow. Used by integration tests to skip cleanly when
+    credentials are absent.
+
+    **Example**
+
+    ```hot
+    if(::docusign::auth/is-configured(), ::docusign::envelopes/list-templates(), null)
+    ```
+    """
+}
+fn (): Bool {
+  not(is-err(resolve-from({}, config())))
+}
+
+// ---------------------------------------------------------------------------
+// JWT Grant (RFC 7523 / RS256)
+// ---------------------------------------------------------------------------
+
+build-jwt-claims
+meta {
+    doc: """
+    Build the DocuSign JWT Grant claim set: `iss` = Integration Key,
+    `sub` = User ID (GUID), `aud` = auth host (`account-d.docusign.com` or
+    `account.docusign.com`, without scheme), `iat`, `exp`, and `scope`
+    (default `"signature impersonation"`).
+
+    **Example**
+
+    ```hot
+    claims ::docusign::auth/build-jwt-claims("ik-123", "usr-456", {env: "demo", now: 1700000000})
+    claims.aud  // "account-d.docusign.com"
+    claims.scope  // "signature impersonation"
+    ```
+    """
+}
+fn
+(integration-key: Str, user-id: Str): Map {
+  build-jwt-claims(integration-key, user-id, {})
+},
+(integration-key: Str, user-id: Str, opts: Map): Map {
+  o untype(opts)
+  raw-auth-url non-blank(get(o, "auth-url"))
+  aud cond {
+    is-some(non-blank(get(o, "aud"))) => { non-blank(get(o, "aud")) }
+    is-some(raw-auth-url) => { host-from-url(raw-auth-url) }
+    => { auth-host(get(o, "env")) }
+  }
+
+  cond {
+    is-err(aud) => { aud }
+    => {
+      now or(get(o, "now"), ::jwt/now-seconds())
+      lifetime or(get(o, "expires-in"), DEFAULT_JWT_LIFETIME_SECONDS)
+      scope or(non-blank(get(o, "scope")), DEFAULT_JWT_SCOPE)
+      {
+        iss: trim(integration-key),
+        sub: trim(user-id),
+        aud: aud,
+        iat: now,
+        exp: add(now, lifetime),
+        scope: scope
+      }
+    }
+  }
+}
+
+build-jwt-assertion
+meta {
+    doc: """
+    Build and sign an `RS256` JWT Grant assertion for DocuSign using the
+    Integration Key (`iss`), User ID (`sub`), and RSA PEM `private-key`.
+    Optional `opts`: `env` (`"demo"` or `"production"`), `scope` (default
+    `"signature impersonation"`), `expires-in` (default 3600), `now`,
+    `auth-url`. Marks `private-key` and the signed assertion as secrets.
+
+    **Example**
+
+    ```hot
+    pem ::hot::ctx/get("docusign.private-key")
+    assertion ::docusign::auth/build-jwt-assertion("ik-123", "usr-456", pem, {env: "demo"})
+    ```
+    """
+}
+fn
+(integration-key: Str, user-id: Str, private-key: Str): Str {
+  build-jwt-assertion(integration-key, user-id, private-key, {})
+},
+(integration-key: Str, user-id: Str, private-key: Str, opts: Map): Str {
+  ::ctx/mark-secret(private-key)
+  cond {
+    is-blank-value(integration-key) => { err("docusign: integration-key is required to build a JWT assertion") }
+    is-blank-value(user-id) => { err("docusign: user-id is required to build a JWT assertion") }
+    is-blank-value(private-key) => { err("docusign: private-key is required to build a JWT assertion") }
+    => {
+      claims build-jwt-claims(integration-key, user-id, opts)
+      cond {
+        is-err(claims) => { claims }
+        => {
+          signed ::jwt/sign(claims, private-key, "RS256")
+          match signed {
+            Result.Err => { signed }
+            _ => { ::ctx/mark-secret(signed) }
+          }
+        }
+      }
+    }
+  }
+}
+
+jwt-token
+meta {
+    doc: """
+    POST `/oauth/token` with `grant_type=urn:ietf:params:oauth:grant-type:jwt-bearer`
+    to exchange an `RS256` JWT Grant assertion for a DocuSign access token.
+    Returns `{access_token, token_type, expires_in}` (tokens masked) or an
+    `Err`. Requires prior user or admin consent for `signature impersonation`.
+
+    **Example**
+
+    ```hot
+    pem ::hot::ctx/get("docusign.private-key")
+    tok ::docusign::auth/jwt-token("ik-123", "usr-456", pem, {env: "demo"})
+    tok.access_token
+    ```
+    """
+}
+fn
+(integration-key: Str, user-id: Str, private-key: Str): Map {
+  jwt-token(integration-key, user-id, private-key, {})
+},
+(integration-key: Str, user-id: Str, private-key: Str, opts: Map): Map {
+  o untype(opts)
+  ::ctx/mark-secret(private-key)
+  raw-auth-url non-blank(get(o, "auth-url"))
+  base-auth if(is-some(raw-auth-url), normalize-url(raw-auth-url), auth-url(get(o, "env")))
+  cond {
+    is-err(base-auth) => { base-auth }
+    => {
+      assertion build-jwt-assertion(integration-key, user-id, private-key, o)
+      match assertion {
+        Result.Err => { assertion }
+        _ => { ::oauth2/jwt-bearer(`${base-auth}/oauth/token`, assertion) }
+      }
+    }
+  }
+}
+
+// ---------------------------------------------------------------------------
+// OAuth 2.0 Authorization Code Grant & Refresh Token
+// ---------------------------------------------------------------------------
+
+oauth-authorize-url
+meta {
+    doc: """
+    Build a DocuSign OAuth 2.0 Authorization Code Grant redirect URL
+    (`/oauth/auth`). Required fields in `params`: `integration-key` (or
+    `client-id`) and `redirect-uri`. Optional: `env` (`"demo"` or
+    `"production"`), `auth-url`, `scope` (default `"signature"`), `state`,
+    `code-challenge` (PKCE S256), `prompt` (e.g. `"login"`), `extra`.
+
+    **Example**
+
+    ```hot
+    ::docusign::auth/oauth-authorize-url({
+      integration-key: "ik-123",
+      redirect-uri: "https://myapp.example.com/callback",
+      scope: "signature extended",
+      state: "csrf-1"
+    })
+    ```
+    """
+}
+fn (params: Map): Str {
+  p untype(params)
+  ik or(non-blank(get(p, "integration-key")), non-blank(get(p, "client-id")))
+  redirect-uri non-blank(get(p, "redirect-uri"))
+  raw-auth-url non-blank(get(p, "auth-url"))
+  base-auth if(is-some(raw-auth-url), normalize-url(raw-auth-url), auth-url(get(p, "env")))
+  cond {
+    is-err(base-auth) => { base-auth }
+    is-null(ik) => { err("docusign: integration-key is required to build an authorization URL") }
+    is-null(redirect-uri) => { err("docusign: redirect-uri is required to build an authorization URL") }
+    => {
+      prompt non-blank(get(p, "prompt"))
+      extra-base or(get(p, "extra"), {})
+      extra if(is-some(prompt), assoc(extra-base, "prompt", prompt), extra-base)
+      ::oauth2/authorize-url(filter-vals({
+        authorize-url: `${base-auth}/oauth/auth`,
+        client-id: ik,
+        redirect-uri: redirect-uri,
+        scope: or(non-blank(get(p, "scope")), DEFAULT_OAUTH_SCOPE),
+        state: non-blank(get(p, "state")),
+        code-challenge: non-blank(get(p, "code-challenge")),
+        extra: if(is-empty(extra), null, extra)
+      }, is-some))
+    }
+  }
+}
+
+build-token-request
+meta {no-doc: true}
+fn (token-url: Str, form: Map, integration-key: Str, client-secret: Str?): HttpRequest {
+  base-headers {
+    Content-Type: "application/x-www-form-urlencoded",
+    Accept: "application/json",
+    User-Agent: USER_AGENT
+  }
+
+  headers if(is-some(client-secret), assoc(base-headers, "Authorization", basic-auth-header(integration-key, client-secret)), base-headers)
+  body-map if(is-some(client-secret), form, assoc(form, "client_id", integration-key))
+  HttpRequest({
+    method: "POST",
+    url: token-url,
+    headers: headers,
+    body: ::uri/encode-query(filter-vals(body-map, is-some))
+  })
+}
+
+build-exchange-request
+meta {
+    doc: """
+    Build (without sending) the `POST /oauth/token` `HttpRequest` for
+    exchanging an authorization code. Confidential apps (`client-secret`
+    set) authenticate with HTTP Basic `base64(integration-key:client-secret)`;
+    public PKCE apps omit `client-secret` and send `client_id` +
+    `code_verifier` in the form body.
+
+    **Example**
+
+    ```hot
+    req ::docusign::auth/build-exchange-request({
+      integration-key: "ik-123",
+      client-secret: "sec-456",
+      code: "auth-code-1"
+    })
+    req.url  // "https://account-d.docusign.com/oauth/token"
+    ```
+    """
+}
+fn (params: Map): HttpRequest {
+  p untype(params)
+  mark-credentials(p)
+  ik or(non-blank(get(p, "integration-key")), non-blank(get(p, "client-id")))
+  code non-blank(get(p, "code"))
+  secret non-blank(get(p, "client-secret"))
+  verifier non-blank(get(p, "code-verifier"))
+  redirect-uri non-blank(get(p, "redirect-uri"))
+  raw-auth-url non-blank(get(p, "auth-url"))
+  base-auth if(is-some(raw-auth-url), normalize-url(raw-auth-url), auth-url(get(p, "env")))
+  cond {
+    is-err(base-auth) => { base-auth }
+    is-null(ik) => { err("docusign: integration-key is required to exchange an authorization code") }
+    is-null(code) => { err("docusign: code is required to exchange an authorization code") }
+    => {
+      form {
+        grant_type: "authorization_code",
+        code: code,
+        redirect_uri: redirect-uri,
+        code_verifier: verifier
+      }
+
+      build-token-request(`${base-auth}/oauth/token`, form, ik, secret)
+    }
+  }
+}
+
+exchange-code
+meta {
+    doc: """
+    POST `/oauth/token` - Exchange a DocuSign OAuth 2.0 authorization code
+    for `{access_token, token_type, refresh_token, expires_in}`. Uses Basic
+    auth when `client-secret` is provided, or public PKCE form auth when
+    `client-secret` is omitted. Tokens are masked in call records.
+
+    **Example**
+
+    ```hot
+    tokens ::docusign::auth/exchange-code({
+      integration-key: "ik-123",
+      client-secret: ::hot::ctx/get("docusign.client-secret"),
+      code: "eyJ...",
+      env: "demo"
+    })
+    tokens.access_token
+    ```
+    """
+}
+fn (params: Map): Map {
+  req build-exchange-request(params)
+  cond {
+    is-err(req) => { req }
+    => { ::oauth2/token-result(::http/request(req)) }
+  }
+}
+
+build-refresh-request
+meta {
+    doc: """
+    Build (without sending) the `POST /oauth/token` `HttpRequest` for
+    refreshing an access token. Confidential apps (`client-secret` set)
+    use HTTP Basic `base64(integration-key:client-secret)`; public apps
+    send `client_id` in the form body.
+
+    **Example**
+
+    ```hot
+    req ::docusign::auth/build-refresh-request({
+      integration-key: "ik-123",
+      client-secret: "sec-456",
+      refresh-token: "rt-789"
+    })
+    req.url  // "https://account-d.docusign.com/oauth/token"
+    ```
+    """
+}
+fn (params: Map): HttpRequest {
+  p untype(params)
+  mark-credentials(p)
+  ik or(non-blank(get(p, "integration-key")), non-blank(get(p, "client-id")))
+  rt non-blank(get(p, "refresh-token"))
+  secret non-blank(get(p, "client-secret"))
+  raw-auth-url non-blank(get(p, "auth-url"))
+  base-auth if(is-some(raw-auth-url), normalize-url(raw-auth-url), auth-url(get(p, "env")))
+  cond {
+    is-err(base-auth) => { base-auth }
+    is-null(ik) => { err("docusign: integration-key is required to refresh a token") }
+    is-null(rt) => { err("docusign: refresh-token is required to refresh a token") }
+    => {
+      form {
+        grant_type: "refresh_token",
+        refresh_token: rt,
+        scope: non-blank(get(p, "scope"))
+      }
+
+      build-token-request(`${base-auth}/oauth/token`, form, ik, secret)
+    }
+  }
+}
+
+refresh-token
+meta {
+    doc: """
+    POST `/oauth/token` - Refresh a DocuSign OAuth 2.0 access token using a
+    `refresh-token`. Returns `{access_token, token_type, refresh_token,
+    expires_in}` (masked) or an `Err`.
+
+    **Example**
+
+    ```hot
+    tokens ::docusign::auth/refresh-token({
+      integration-key: "ik-123",
+      client-secret: ::hot::ctx/get("docusign.client-secret"),
+      refresh-token: ::hot::ctx/get("docusign.refresh-token"),
+      env: "demo"
+    })
+    tokens.access_token
+    ```
+    """
+}
+fn (params: Map): Map {
+  req build-refresh-request(params)
+  cond {
+    is-err(req) => { req }
+    => { ::oauth2/token-result(::http/request(req)) }
+  }
+}
+
+// ---------------------------------------------------------------------------
+// UserInfo & account discovery
+// ---------------------------------------------------------------------------
+
+build-userinfo-request
+meta {
+    doc: """
+    Build (without sending) the `GET /oauth/userinfo` `HttpRequest`.
+
+    **Example**
+
+    ```hot
+    req ::docusign::auth/build-userinfo-request("tok-1", {env: "production"})
+    req.url  // "https://account.docusign.com/oauth/userinfo"
+    ```
+    """
+}
+fn
+(access-token: Str): HttpRequest {
+  build-userinfo-request(access-token, {})
+},
+(access-token: Str, opts: Map): HttpRequest {
+  ::ctx/mark-secret(access-token)
+  o untype(opts)
+  raw-auth-url non-blank(get(o, "auth-url"))
+  base-auth if(is-some(raw-auth-url), normalize-url(raw-auth-url), auth-url(get(o, "env")))
+  cond {
+    is-blank-value(access-token) => { err("docusign: access-token is required for userinfo") }
+    is-err(base-auth) => { base-auth }
+    => {
+      HttpRequest({
+        method: "GET",
+        url: `${base-auth}/oauth/userinfo`,
+        headers: {
+          Authorization: `Bearer ${trim(access-token)}`,
+          Accept: "application/json",
+          User-Agent: USER_AGENT
+        },
+        body: ""
+      })
+    }
+  }
+}
+
+userinfo
+meta {
+    doc: """
+    GET `/oauth/userinfo` - Retrieve the authenticated user's profile and
+    DocuSign accounts (`accounts[].{account_id, base_uri, is_default,
+    account_name}`). Pass `{env: "production"}` for production accounts.
+
+    **Example**
+
+    ```hot
+    info ::docusign::auth/userinfo(access-token, {env: "demo"})
+    acct ::docusign::auth/default-account(info)
+    acct.base-uri
+    ```
+    """
+}
+fn
+(access-token: Str): Map {
+  userinfo(access-token, {})
+},
+(access-token: Str, opts: Map): Map {
+  req build-userinfo-request(access-token, opts)
+  cond {
+    is-err(req) => { req }
+    => {
+      response ::http/request(req)
+      cond {
+        is-err(response) => { response }
+        is-ok-response(response) => { response.body }
+        => { err({status: response.status, body: response.body}) }
+      }
+    }
+  }
+}
+
+normalize-account
+meta {no-doc: true}
+fn (account: Map): Map {
+  raw-uri non-blank(get(account, "base_uri"))
+  uri if(is-some(raw-uri), normalize-base-uri(raw-uri), null)
+  {
+    ...account,
+    account-id: get(account, "account_id"),
+    account-name: get(account, "account_name"),
+    base-uri: uri,
+    is-default: is-truthy(get(account, "is_default"))
+  }
+}
+
+default-account
+meta {
+    doc: """
+    Pick the DocuSign account from a `/oauth/userinfo` payload (or a `Vec`
+    of account maps). When `account-id` is given (2-arity), selects that
+    exact account; otherwise selects the account with truthy `is_default`
+    (handling both boolean `true` and string `"true"`), falling back to the
+    first account. Returns a Map with normalized `account-id`, `base-uri`,
+    `account-name`, and `is-default` alongside the raw fields, or an `Err`.
+
+    **Example**
+
+    ```hot
+    acct ::docusign::auth/default-account({
+      accounts: [
+        {account_id: "a1", base_uri: "https://demo.docusign.net", is_default: "false"},
+        {account_id: "a2", base_uri: "https://na2.docusign.net", is_default: true}
+      ]
+    })
+    acct.account-id  // "a2"
+    acct.base-uri  // "https://na2.docusign.net"
+    ```
+    """
+}
+fn
+(info: Any): Map {
+  default-account(info, null)
+},
+(info: Any, account-id: Str?): Map {
+  accounts cond {
+    is-vec(info) => { info }
+    and(is-map(info), is-vec(get(info, "accounts"))) => { get(info, "accounts") }
+    => { [] }
+  }
+
+  valid filter(accounts, is-map)
+  target non-blank(account-id)
+  cond {
+    is-empty(valid) => { err("docusign: userinfo returned no accounts") }
+    is-some(target) => {
+      found find-first(valid, (a) { eq(get(a, "account_id"), target) })
+      if(is-some(found), normalize-account(found), err(`docusign: account '${target}' not found in userinfo accounts`))
+    }
+    => {
+      chosen or(find-first(valid, (a) { is-truthy(get(a, "is_default")) }), first(valid))
+      normalize-account(chosen)
+    }
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Session caching & acquisition
+// ---------------------------------------------------------------------------
+
+session-expiry
+meta {
+    doc: """
+    Compute session expiry epoch seconds from a token response's
+    `expires_in` (or `ttl`), subtracting 30 seconds of skew margin.
+
+    **Example**
+
+    ```hot
+    ::docusign::auth/session-expiry({expires_in: 3600}, 1000, 3300)  // 4570
+    ```
+    """
+}
+fn (tokens: Map, now: Int, ttl: Int): Int {
+  expires-in get(tokens, "expires_in")
+  lifetime cond {
+    is-int(expires-in) => { expires-in }
+    and(is-str(expires-in), not(is-blank(expires-in))) => { Int(trim(expires-in)) }
+    => { ttl }
+  }
+
+  sub(add(now, lifetime), 30)
+}
+
+fingerprint
+meta {
+    doc: """
+    SHA-256 fingerprint of a resolved auth config so cached sessions are
+    strictly isolated per credential set and never embed raw secrets.
+
+    **Example**
+
+    ```hot
+    length(::docusign::auth/fingerprint({flow: "jwt-bearer", env: "demo", integration-key: "ik"}))  // 64
+    ```
+    """
+}
+fn (cfg: Map): Str {
+  parts map([
+    "flow",
+    "env",
+    "auth-url",
+    "base-uri",
+    "account-id",
+    "integration-key",
+    "client-secret",
+    "user-id",
+    "private-key",
+    "refresh-token",
+    "scope"
+  ], (k) { Str(or(get(cfg, k), "")) })
+  ::hash/sha256(join(parts, "\n"))
+}
+
+cache-key
+meta {
+    doc: """
+    The context key used to store a cached session for a credentials
+    fingerprint.
+
+    **Example**
+
+    ```hot
+    ::docusign::auth/cache-key("abc")  // "docusign.session.cache.abc"
+    ```
+    """
+}
+fn (fp: Str): Str {
+  `${CACHE_KEY}.${fp}`
+}
+
+cached-session
+meta {
+    doc: """
+    Return the cached session for `fp` when present and not expired at
+    `now` (epoch seconds), else `null`.
+
+    **Example**
+
+    ```hot
+    cache {fingerprint: "abc", expires-at: 2000, session: {token: "t"}}
+    ::docusign::auth/cached-session(cache, "abc", 1000).token  // "t"
+    ::docusign::auth/cached-session(cache, "abc", 3000)  // null
+    ```
+    """
+}
+fn (cache: Any, fp: Str, now: Int): Any {
+  cond {
+    not(is-map(cache)) => { null }
+    ne(get(cache, "fingerprint"), fp) => { null }
+    and(is-some(get(cache, "expires-at")), gte(now, get(cache, "expires-at"))) => { null }
+    => { get(cache, "session") }
+  }
+}
+
+resolve-account
+meta {no-doc: true}
+fn (token: Str, cfg: Map): Map {
+  has-account is-some(get(cfg, "account-id"))
+  has-uri is-some(get(cfg, "base-uri"))
+  cond {
+    and(has-account, has-uri) => {
+      {account-id: cfg.account-id, base-uri: cfg.base-uri}
+    }
+    => {
+      info userinfo(token, {env: cfg.env, auth-url: cfg.auth-url})
+      cond {
+        is-err(info) => { info }
+        => {
+          acct default-account(info, get(cfg, "account-id"))
+          cond {
+            is-err(acct) => { acct }
+            is-blank-value(get(acct, "account-id")) => { err("docusign: userinfo account is missing account_id") }
+            is-blank-value(get(acct, "base-uri")) => { err("docusign: userinfo account is missing base_uri") }
+            => {
+              {
+                account-id: acct.account-id,
+                base-uri: or(get(cfg, "base-uri"), acct.base-uri)
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+}
+
+mint-session
+meta {no-doc: true}
+fn (cfg: Map): Map {
+  flow cfg.flow
+  cond {
+    eq(flow, "access-token") => {
+      token ::ctx/mark-secret(cfg.access-token)
+      acct resolve-account(token, cfg)
+      cond {
+        is-err(acct) => { acct }
+        => {
+          {
+            token: token,
+            account-id: acct.account-id,
+            base-uri: acct.base-uri,
+            flow: flow,
+            env: cfg.env,
+            expires-at: null
+          }
+        }
+      }
+    }
+    => {
+      tokens cond {
+        eq(flow, "refresh-token") => {
+          refresh-token(filter-vals({
+            integration-key: cfg.integration-key,
+            client-secret: get(cfg, "client-secret"),
+            refresh-token: cfg.refresh-token,
+            env: cfg.env,
+            auth-url: cfg.auth-url
+          }, is-some))
+        }
+        => {
+          jwt-token(cfg.integration-key, cfg.user-id, cfg.private-key, {
+            env: cfg.env,
+            auth-url: cfg.auth-url,
+            scope: cfg.scope
+          })
+        }
+      }
+
+      cond {
+        is-err(tokens) => { tokens }
+        is-blank-value(get(tokens, "access_token")) => { err("docusign: token endpoint response missing access_token") }
+        => {
+          token ::ctx/mark-secret(tokens.access_token)
+          acct resolve-account(token, cfg)
+          cond {
+            is-err(acct) => { acct }
+            => {
+              {
+                token: token,
+                account-id: acct.account-id,
+                base-uri: acct.base-uri,
+                flow: flow,
+                env: cfg.env,
+                expires-at: session-expiry(tokens, ::jwt/now-seconds(), cfg.ttl)
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+}
+
+session
+meta {
+    doc: """
+    Acquire a ready-to-use DocuSign session `{token, account-id, base-uri,
+    flow, env, expires-at}` from `opts` over Context Variables. Reuses a
+    cached per-run session for `jwt-bearer` and `refresh-token` flows when
+    still valid; for `access-token` with `account-id` and `base-uri` set
+    (or `demo` default), performs no network requests.
+
+    **Example**
+
+    ```hot
+    s ::docusign::auth/session({
+      access-token: "tok-123",
+      account-id: "acct-456"
+    })
+    s.base-uri  // "https://demo.docusign.net"
+    ```
+    """
+}
+fn
+(): Map {
+  session({})
+},
+(opts: Map): Map {
+  cfg resolve(opts)
+  cond {
+    is-err(cfg) => { cfg }
+    eq(cfg.flow, "access-token") => { mint-session(cfg) }
+    => {
+      fp fingerprint(cfg)
+      hit cached-session(::ctx/get(cache-key(fp)), fp, ::jwt/now-seconds())
+      cond {
+        is-some(hit) => { hit }
+        => {
+          fresh mint-session(cfg)
+          cond {
+            is-err(fresh) => { fresh }
+            => {
+              ::ctx/set-secret(cache-key(fp), {fingerprint: fp, expires-at: fresh.expires-at, session: fresh})
+              fresh
+            }
+          }
+        }
+      }
+    }
+  }
+}
+
+invalidate
+meta {
+    doc: """
+    Clear the cached DocuSign session for the resolved credentials so the
+    next call mints a fresh token.
+
+    **Example**
+
+    ```hot
+    ::docusign::auth/invalidate()
+    ```
+    """
+}
+fn
+(): Any {
+  invalidate({})
+},
+(opts: Map): Any {
+  cfg resolve(opts)
+  cond {
+    is-err(cfg) => { null }
+    eq(cfg.flow, "access-token") => { null }
+    => {
+      ::ctx/set-secret(cache-key(fingerprint(cfg)), null)
+      null
+    }
+  }
+}

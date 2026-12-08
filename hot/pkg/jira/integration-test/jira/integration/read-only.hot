@@ -1,0 +1,77 @@
+::jira::integration::read-only ns
+meta ["test"]
+
+// =============================================================================
+// Integration smoke tests (live Jira Cloud & JSM, strictly read-only)
+// =============================================================================
+// Configure one of the credential sets listed in ::jira::integration::ctx.
+// When no credentials are set in the environment, each test records a clean
+// skip and passes.
+
+::ctx ::jira::integration::ctx
+::jira ::jira
+::issues ::jira::issues
+::projects ::jira::projects
+::sd ::jira::service-desk
+
+test-jira-myself-projects-and-metadata
+meta ["test"] fn () {
+  cond {
+    not(::ctx/configured()) => {
+      ::ctx/skip("Atlassian credentials are not set (ATLASSIAN_EMAIL + ATLASSIAN_API_TOKEN + ATLASSIAN_SITE, or OAuth env vars)")
+    }
+    => {
+      me ::jira/myself()
+      assert(not(is-err(me)), `GET /rest/api/3/myself should succeed: ${if-err(me, err-message)}`)
+      assert(is-some(get(me, "accountId")), "Jira /myself response should include accountId")
+
+      proj-page ::projects/list-projects({maxResults: 5})
+      assert(not(is-err(proj-page)), `GET /rest/api/3/project/search should succeed: ${if-err(proj-page, err-message)}`)
+      assert(is-vec(get(proj-page, "values")), "project search should return values Vec")
+
+      statuses ::projects/list-statuses()
+      assert(not(is-err(statuses)), `GET /rest/api/3/status should succeed: ${if-err(statuses, err-message)}`)
+      assert(is-vec(statuses), "list-statuses returns a Vec")
+
+      issue-types ::projects/list-issue-types()
+      assert(not(is-err(issue-types)), `GET /rest/api/3/issuetype should succeed: ${if-err(issue-types, err-message)}`)
+      assert(is-vec(issue-types), "list-issue-types returns a Vec")
+    }
+  }
+}
+
+test-jira-enhanced-jql-search
+meta ["test"] fn () {
+  cond {
+    not(::ctx/configured()) => {
+      ::ctx/skip("Atlassian credentials are not set")
+    }
+    => {
+      page ::issues/search-jql("created >= -365d ORDER BY updated DESC", {
+        fields: ["summary", "status", "description"],
+        maxResults: 3
+      })
+      assert(not(is-err(page)), `POST /rest/api/3/search/jql should succeed: ${if-err(page, err-message)}`)
+      assert(is-vec(get(page, "issues")), "search-jql should return issues Vec")
+    }
+  }
+}
+
+test-jsm-service-desks-when-enabled
+meta ["test"] fn () {
+  cond {
+    not(::ctx/configured()) => {
+      ::ctx/skip("Atlassian credentials are not set")
+    }
+
+    not(::ctx/jsm-enabled()) => {
+      ::ctx/skip("JIRA_INTEGRATION_JSM is not enabled")
+    }
+
+    => {
+      desks ::sd/list-service-desks({limit: 5})
+      assert(not(is-err(desks)), `GET /rest/servicedeskapi/servicedesk should succeed: ${if-err(desks, err-message)}`)
+      assert(is-vec(get(desks, "values")), "list-service-desks should return values Vec")
+    }
+  }
+}

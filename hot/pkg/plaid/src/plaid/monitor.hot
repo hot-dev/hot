@@ -1,0 +1,1210 @@
+::plaid::monitor ns
+meta {
+    doc: """
+    Plaid Monitor / Watchlist Screening (`/watchlist_screening/*`):
+    individual and entity AML, sanctions, PEP, and adverse-media
+    screening, ongoing monitoring, hit inspection, compliance reviews, and
+    audit history.
+
+    Note Plaid's distinct identifiers: individual endpoints use
+    `watchlist_program_id` (`prg_...`) and `watchlist_screening_id`
+    (`scr_...`), while entity endpoints use `entity_watchlist_program_id`
+    (`entprg_...`) and `entity_watchlist_screening_id` (`entscr_...`).
+    List endpoints paginate via `next_cursor`; each list endpoint has a
+    `list-all-*` helper powered by
+    `::plaid::identity-verification/collect-cursor`.
+
+    Webhooks (`SCREENING: STATUS_UPDATED` with `screening_id`, and
+    `ENTITY_SCREENING: STATUS_UPDATED` with `entity_screening_id`) are
+    verified with `::plaid::webhooks/verify-webhook`. Screening payloads
+    carry PII: never log responses, and always use an opaque
+    `client_user_id`.
+    """
+}
+
+::api ::plaid::api
+::idv ::plaid::identity-verification
+
+// ---------------------------------------------------------------------------
+// Internal helpers
+// ---------------------------------------------------------------------------
+
+clean-cursor
+meta {no-doc: true}
+fn (cursor: Any): Str? {
+  if(and(is-str(cursor), not(is-empty(cursor))), cursor, null)
+}
+
+non-empty-map
+meta {no-doc: true}
+fn (value: Any): Map? {
+  cond {
+    not(is-map(value)) => { null }
+    => {
+      compacted ::api/compact(value)
+      if(is-empty(compacted), null, compacted)
+    }
+  }
+}
+
+collect-list
+meta {no-doc: true}
+fn (fetch: Fn, items-key: Str, params: Map): Map {
+  res ::idv/collect-cursor(fetch, items-key, params)
+  cond {
+    is-err(res) => { res }
+    => {
+      assoc({next_cursor: res.next_cursor, has_more: res.has_more, pages: res.pages}, items-key, res.items)
+    }
+  }
+}
+
+// ===========================================================================
+// Individual Watchlist Screening (/watchlist_screening/individual/*)
+// ===========================================================================
+
+create-individual-body
+meta {
+    doc: """
+    Build the `/watchlist_screening/individual/create` request body
+    (without credentials). `program-id` is `watchlist_program_id`
+    (`prg_...`) and `legal-name` is the individual's full legal name.
+    Options: `client_user_id`, `user_id`, plus optional search terms
+    `date_of_birth` (`YYYY-MM-DD`), `document_number`, and `country`
+    (ISO-3166-1 alpha-2), either flat in `options` or nested under
+    `options.search_terms`. Unset/null fields are omitted. Exposed for
+    testing.
+
+    **Example**
+
+    ```hot
+    body ::plaid::monitor/create-individual-body("prg_123", "Jane Doe", {
+      client_user_id: "user-42",
+      date_of_birth: "1990-01-01",
+      country: "US"
+    })
+    body.search_terms.legal_name  // "Jane Doe"
+    ```
+    """
+}
+fn
+(program-id: Str, legal-name: Str): Map {
+  create-individual-body(program-id, legal-name, {})
+},
+(program-id: Str, legal-name: Str, options: Map): Map {
+  extra-terms or(get(options, "search_terms"), {})
+  search-terms ::api/compact({
+    ...extra-terms,
+    date_of_birth: or(get(extra-terms, "date_of_birth"), get(options, "date_of_birth")),
+    document_number: or(get(extra-terms, "document_number"), get(options, "document_number")),
+    country: or(get(extra-terms, "country"), get(options, "country")),
+    watchlist_program_id: program-id,
+    legal_name: legal-name
+  })
+  ::api/compact({
+    search_terms: search-terms,
+    client_user_id: get(options, "client_user_id"),
+    user_id: get(options, "user_id")
+  })
+}
+
+create-individual
+meta {
+    doc: """
+    POST /watchlist_screening/individual/create: screen an individual
+    against `program-id` (`watchlist_program_id`). Pass `options` as in
+    `create-individual-body` (`client_user_id`, `date_of_birth`,
+    `document_number`, `country`, `user_id`). Returns the screening object
+    (`{id, search_terms, assignee, status, client_user_id, audit_trail,
+    request_id}`). PII: never log the response.
+
+    **Example**
+
+    ```hot
+    scr ::plaid::monitor/create-individual("prg_123", "Jane Doe", {
+      client_user_id: "user-42",
+      date_of_birth: "1990-01-01",
+      country: "US"
+    })
+    scr.status
+    ```
+    """
+}
+fn
+(program-id: Str, legal-name: Str): Map {
+  create-individual(program-id, legal-name, {})
+},
+(program-id: Str, legal-name: Str, options: Map): Map {
+  create-individual(program-id, legal-name, options, {})
+},
+(program-id: Str, legal-name: Str, options: Map, opts: Map): Map {
+  ::api/post("/watchlist_screening/individual/create", create-individual-body(program-id, legal-name, options), opts)
+}
+
+get-individual-body
+meta {
+    doc: """
+    Build the `/watchlist_screening/individual/get` request body (without
+    credentials). Exposed for testing.
+
+    **Example**
+
+    ```hot
+    ::plaid::monitor/get-individual-body("scr_52xR9LKo77r1Np")
+    // {watchlist_screening_id: "scr_52xR9LKo77r1Np"}
+    ```
+    """
+}
+fn (screening-id: Str): Map {
+  {watchlist_screening_id: screening-id}
+}
+
+get-individual
+meta {
+    doc: """
+    POST /watchlist_screening/individual/get: fetch an individual
+    watchlist screening by `screening-id` (`scr_...`). Returns the
+    screening object (`{id, search_terms, assignee, status,
+    client_user_id, audit_trail, request_id}`). PII: never log the
+    response.
+
+    **Example**
+
+    ```hot
+    scr ::plaid::monitor/get-individual("scr_52xR9LKo77r1Np")
+    scr.status
+    ```
+    """
+}
+fn
+(screening-id: Str): Map {
+  get-individual(screening-id, {})
+},
+(screening-id: Str, opts: Map): Map {
+  ::api/post("/watchlist_screening/individual/get", get-individual-body(screening-id), opts)
+}
+
+list-individuals-body
+meta {
+    doc: """
+    Build the `/watchlist_screening/individual/list` request body (without
+    credentials). `program-id` is `watchlist_program_id`. Params:
+    `client_user_id`, `user_id`, `status` (`"pending_review"`,
+    `"cleared"`, `"rejected"`), `assignee`, `cursor` (omitted when null or
+    empty). Exposed for testing.
+
+    **Example**
+
+    ```hot
+    ::plaid::monitor/list-individuals-body("prg_123", {status: "pending_review", cursor: ""})
+    // {watchlist_program_id: "prg_123", status: "pending_review"}
+    ```
+    """
+}
+fn
+(program-id: Str): Map {
+  list-individuals-body(program-id, {})
+},
+(program-id: Str, params: Map): Map {
+  ::api/compact({
+    watchlist_program_id: program-id,
+    client_user_id: get(params, "client_user_id"),
+    user_id: get(params, "user_id"),
+    status: get(params, "status"),
+    assignee: get(params, "assignee"),
+    cursor: clean-cursor(get(params, "cursor"))
+  })
+}
+
+list-individuals
+meta {
+    doc: """
+    POST /watchlist_screening/individual/list: one page of individual
+    screenings for `program-id`. Params: `client_user_id`, `user_id`,
+    `status`, `assignee`, `cursor`. Returns `{watchlist_screenings,
+    next_cursor, request_id}`. Use `list-all-individuals` to follow
+    `next_cursor` across pages.
+
+    **Example**
+
+    ```hot
+    page ::plaid::monitor/list-individuals("prg_123", {status: "pending_review"})
+    page.watchlist_screenings
+    ```
+    """
+}
+fn
+(program-id: Str): Map {
+  list-individuals(program-id, {})
+},
+(program-id: Str, params: Map): Map {
+  list-individuals(program-id, params, {})
+},
+(program-id: Str, params: Map, opts: Map): Map {
+  ::api/post("/watchlist_screening/individual/list", list-individuals-body(program-id, params), opts)
+}
+
+list-all-individuals
+meta {
+    doc: """
+    Fetch all pages of `/watchlist_screening/individual/list` by following
+    `next_cursor`. Params as in `list-individuals`, plus `max-pages`
+    (default 100). Returns `{watchlist_screenings, next_cursor, has_more,
+    pages}`.
+
+    **Example**
+
+    ```hot
+    out ::plaid::monitor/list-all-individuals("prg_123", {status: "pending_review", max-pages: 10})
+    out.watchlist_screenings
+    ```
+    """
+}
+fn
+(program-id: Str): Map {
+  list-all-individuals(program-id, {})
+},
+(program-id: Str, params: Map): Map {
+  list-all-individuals(program-id, params, {})
+},
+(program-id: Str, params: Map, opts: Map): Map {
+  base-params filter-keys(params, (k) { ne(k, "max-pages") })
+  collect-list(
+    (c) { list-individuals(program-id, {...base-params, cursor: c}, opts) },
+    "watchlist_screenings",
+    params
+  )
+}
+
+update-individual-body
+meta {
+    doc: """
+    Build the `/watchlist_screening/individual/update` request body
+    (without credentials). `updates` accepts `search_terms` (Map),
+    `assignee` (Str), `status` (`"pending_review"`, `"cleared"`,
+    `"rejected"`), `client_user_id` (Str), and `reset_fields` (Vec of
+    field names to clear to null, e.g. `["assignee"]`). Unset/null fields
+    and empty `search_terms` maps are omitted. Exposed for testing.
+
+    **Example**
+
+    ```hot
+    ::plaid::monitor/update-individual-body("scr_123", {status: "cleared", reset_fields: ["assignee"]})
+    // {watchlist_screening_id: "scr_123", status: "cleared", reset_fields: ["assignee"]}
+    ```
+    """
+}
+fn (screening-id: Str, updates: Map): Map {
+  ::api/compact({
+    ...updates,
+    watchlist_screening_id: screening-id,
+    search_terms: non-empty-map(get(updates, "search_terms"))
+  })
+}
+
+update-individual
+meta {
+    doc: """
+    POST /watchlist_screening/individual/update: modify an individual
+    watchlist screening's `search_terms`, `assignee`, `status`,
+    `client_user_id`, or `reset_fields`. Returns the updated screening
+    object.
+
+    **Example**
+
+    ```hot
+    updated ::plaid::monitor/update-individual("scr_123", {status: "cleared", reset_fields: ["assignee"]})
+    updated.status
+    ```
+    """
+}
+fn
+(screening-id: Str, updates: Map): Map {
+  update-individual(screening-id, updates, {})
+},
+(screening-id: Str, updates: Map, opts: Map): Map {
+  ::api/post("/watchlist_screening/individual/update", update-individual-body(screening-id, updates), opts)
+}
+
+list-individual-hits-body
+meta {
+    doc: """
+    Build the `/watchlist_screening/individual/hit/list` request body
+    (without credentials). Params: `cursor` (omitted when null or empty).
+    Exposed for testing.
+
+    **Example**
+
+    ```hot
+    ::plaid::monitor/list-individual-hits-body("scr_123", {cursor: "c1"})
+    // {watchlist_screening_id: "scr_123", cursor: "c1"}
+    ```
+    """
+}
+fn
+(screening-id: Str): Map {
+  list-individual-hits-body(screening-id, {})
+},
+(screening-id: Str, params: Map): Map {
+  ::api/compact({
+    watchlist_screening_id: screening-id,
+    cursor: clean-cursor(get(params, "cursor"))
+  })
+}
+
+list-individual-hits
+meta {
+    doc: """
+    POST /watchlist_screening/individual/hit/list: one page of potential
+    watchlist hits for an individual screening. Params: `cursor`. Returns
+    `{watchlist_screening_hits, next_cursor, request_id}`.
+
+    **Example**
+
+    ```hot
+    page ::plaid::monitor/list-individual-hits("scr_123")
+    page.watchlist_screening_hits
+    ```
+    """
+}
+fn
+(screening-id: Str): Map {
+  list-individual-hits(screening-id, {})
+},
+(screening-id: Str, params: Map): Map {
+  list-individual-hits(screening-id, params, {})
+},
+(screening-id: Str, params: Map, opts: Map): Map {
+  ::api/post("/watchlist_screening/individual/hit/list", list-individual-hits-body(screening-id, params), opts)
+}
+
+list-all-individual-hits
+meta {
+    doc: """
+    Fetch all pages of `/watchlist_screening/individual/hit/list` by
+    following `next_cursor`. Params: `cursor`, `max-pages` (default 100).
+    Returns `{watchlist_screening_hits, next_cursor, has_more, pages}`.
+
+    **Example**
+
+    ```hot
+    out ::plaid::monitor/list-all-individual-hits("scr_123")
+    out.watchlist_screening_hits
+    ```
+    """
+}
+fn
+(screening-id: Str): Map {
+  list-all-individual-hits(screening-id, {})
+},
+(screening-id: Str, params: Map): Map {
+  list-all-individual-hits(screening-id, params, {})
+},
+(screening-id: Str, params: Map, opts: Map): Map {
+  collect-list(
+    (c) { list-individual-hits(screening-id, {cursor: c}, opts) },
+    "watchlist_screening_hits",
+    params
+  )
+}
+
+list-individual-reviews-body
+meta {
+    doc: """
+    Build the `/watchlist_screening/individual/review/list` request body
+    (without credentials). Params: `cursor` (omitted when null or empty).
+    Exposed for testing.
+
+    **Example**
+
+    ```hot
+    ::plaid::monitor/list-individual-reviews-body("scr_123")
+    // {watchlist_screening_id: "scr_123"}
+    ```
+    """
+}
+fn
+(screening-id: Str): Map {
+  list-individual-reviews-body(screening-id, {})
+},
+(screening-id: Str, params: Map): Map {
+  ::api/compact({
+    watchlist_screening_id: screening-id,
+    cursor: clean-cursor(get(params, "cursor"))
+  })
+}
+
+list-individual-reviews
+meta {
+    doc: """
+    POST /watchlist_screening/individual/review/list: one page of
+    compliance reviews for an individual screening. Params: `cursor`.
+    Returns `{watchlist_screening_reviews, next_cursor, request_id}`.
+
+    **Example**
+
+    ```hot
+    page ::plaid::monitor/list-individual-reviews("scr_123")
+    page.watchlist_screening_reviews
+    ```
+    """
+}
+fn
+(screening-id: Str): Map {
+  list-individual-reviews(screening-id, {})
+},
+(screening-id: Str, params: Map): Map {
+  list-individual-reviews(screening-id, params, {})
+},
+(screening-id: Str, params: Map, opts: Map): Map {
+  ::api/post("/watchlist_screening/individual/review/list", list-individual-reviews-body(screening-id, params), opts)
+}
+
+list-all-individual-reviews
+meta {
+    doc: """
+    Fetch all pages of `/watchlist_screening/individual/review/list` by
+    following `next_cursor`. Params: `cursor`, `max-pages` (default 100).
+    Returns `{watchlist_screening_reviews, next_cursor, has_more, pages}`.
+
+    **Example**
+
+    ```hot
+    out ::plaid::monitor/list-all-individual-reviews("scr_123")
+    out.watchlist_screening_reviews
+    ```
+    """
+}
+fn
+(screening-id: Str): Map {
+  list-all-individual-reviews(screening-id, {})
+},
+(screening-id: Str, params: Map): Map {
+  list-all-individual-reviews(screening-id, params, {})
+},
+(screening-id: Str, params: Map, opts: Map): Map {
+  collect-list(
+    (c) { list-individual-reviews(screening-id, {cursor: c}, opts) },
+    "watchlist_screening_reviews",
+    params
+  )
+}
+
+create-individual-review-body
+meta {
+    doc: """
+    Build the `/watchlist_screening/individual/review/create` request body
+    (without credentials). `confirmed-hits` and `dismissed-hits` are
+    vectors of hit IDs (`scrhit_...`) and are always sent (even when
+    empty). `comment` is optional and omitted when null. Exposed for
+    testing.
+
+    **Example**
+
+    ```hot
+    ::plaid::monitor/create-individual-review-body("scr_123", [], ["scrhit_1"], "DOB mismatch")
+    // {watchlist_screening_id: "scr_123", confirmed_hits: [], dismissed_hits: ["scrhit_1"], comment: "DOB mismatch"}
+    ```
+    """
+}
+fn
+(screening-id: Str, confirmed-hits: Vec<Str>, dismissed-hits: Vec<Str>): Map {
+  create-individual-review-body(screening-id, confirmed-hits, dismissed-hits, null)
+},
+(screening-id: Str, confirmed-hits: Vec<Str>, dismissed-hits: Vec<Str>, comment: Str?): Map {
+  ::api/compact({
+    watchlist_screening_id: screening-id,
+    confirmed_hits: confirmed-hits,
+    dismissed_hits: dismissed-hits,
+    comment: comment
+  })
+}
+
+create-individual-review
+meta {
+    doc: """
+    POST /watchlist_screening/individual/review/create: record a
+    compliance review confirming and/or dismissing hit IDs on an
+    individual screening. Confirmed hits are locked by Plaid. Pass an
+    optional `comment` documenting the rationale. Returns the created
+    review object.
+
+    **Example**
+
+    ```hot
+    review ::plaid::monitor/create-individual-review("scr_123", [], ["scrhit_1"], "Verified DOB mismatch")
+    review.id
+    ```
+    """
+}
+fn
+(screening-id: Str, confirmed-hits: Vec<Str>, dismissed-hits: Vec<Str>): Map {
+  create-individual-review(screening-id, confirmed-hits, dismissed-hits, null)
+},
+(screening-id: Str, confirmed-hits: Vec<Str>, dismissed-hits: Vec<Str>, comment: Str?): Map {
+  create-individual-review(screening-id, confirmed-hits, dismissed-hits, comment, {})
+},
+(screening-id: Str, confirmed-hits: Vec<Str>, dismissed-hits: Vec<Str>, comment: Str?, opts: Map): Map {
+  ::api/post(
+    "/watchlist_screening/individual/review/create",
+    create-individual-review-body(screening-id, confirmed-hits, dismissed-hits, comment),
+    opts
+  )
+}
+
+list-individual-history-body
+meta {
+    doc: """
+    Build the `/watchlist_screening/individual/history/list` request body
+    (without credentials). Params: `cursor` (omitted when null or empty).
+    Exposed for testing.
+
+    **Example**
+
+    ```hot
+    ::plaid::monitor/list-individual-history-body("scr_123")
+    // {watchlist_screening_id: "scr_123"}
+    ```
+    """
+}
+fn
+(screening-id: Str): Map {
+  list-individual-history-body(screening-id, {})
+},
+(screening-id: Str, params: Map): Map {
+  ::api/compact({
+    watchlist_screening_id: screening-id,
+    cursor: clean-cursor(get(params, "cursor"))
+  })
+}
+
+list-individual-history
+meta {
+    doc: """
+    POST /watchlist_screening/individual/history/list: one page of audit
+    history entries for an individual screening (reverse-chronological).
+    Params: `cursor`. Returns `{watchlist_screenings, next_cursor,
+    request_id}`.
+
+    **Example**
+
+    ```hot
+    page ::plaid::monitor/list-individual-history("scr_123")
+    page.watchlist_screenings
+    ```
+    """
+}
+fn
+(screening-id: Str): Map {
+  list-individual-history(screening-id, {})
+},
+(screening-id: Str, params: Map): Map {
+  list-individual-history(screening-id, params, {})
+},
+(screening-id: Str, params: Map, opts: Map): Map {
+  ::api/post("/watchlist_screening/individual/history/list", list-individual-history-body(screening-id, params), opts)
+}
+
+list-all-individual-history
+meta {
+    doc: """
+    Fetch all pages of `/watchlist_screening/individual/history/list` by
+    following `next_cursor`. Params: `cursor`, `max-pages` (default 100).
+    Returns `{watchlist_screenings, next_cursor, has_more, pages}`.
+
+    **Example**
+
+    ```hot
+    out ::plaid::monitor/list-all-individual-history("scr_123")
+    out.watchlist_screenings
+    ```
+    """
+}
+fn
+(screening-id: Str): Map {
+  list-all-individual-history(screening-id, {})
+},
+(screening-id: Str, params: Map): Map {
+  list-all-individual-history(screening-id, params, {})
+},
+(screening-id: Str, params: Map, opts: Map): Map {
+  collect-list(
+    (c) { list-individual-history(screening-id, {cursor: c}, opts) },
+    "watchlist_screenings",
+    params
+  )
+}
+
+// ===========================================================================
+// Entity Watchlist Screening (/watchlist_screening/entity/*)
+// ===========================================================================
+
+create-entity-body
+meta {
+    doc: """
+    Build the `/watchlist_screening/entity/create` request body (without
+    credentials). `program-id` is `entity_watchlist_program_id`
+    (`entprg_...`) and `legal-name` is the organization's legal name.
+    Options: `client_user_id`, `user_id`, plus optional search terms
+    `document_number`, `email_address`, `country` (ISO-3166-1 alpha-2),
+    `phone_number` (E.164), and `url`, either flat in `options` or nested
+    under `options.search_terms`. Unset/null fields are omitted. Exposed
+    for testing.
+
+    **Example**
+
+    ```hot
+    body ::plaid::monitor/create-entity-body("entprg_123", "Acme Corp LLC", {
+      client_user_id: "org-42",
+      country: "US",
+      url: "https://acme.example.com"
+    })
+    body.search_terms.entity_watchlist_program_id  // "entprg_123"
+    ```
+    """
+}
+fn
+(program-id: Str, legal-name: Str): Map {
+  create-entity-body(program-id, legal-name, {})
+},
+(program-id: Str, legal-name: Str, options: Map): Map {
+  extra-terms or(get(options, "search_terms"), {})
+  search-terms ::api/compact({
+    ...extra-terms,
+    document_number: or(get(extra-terms, "document_number"), get(options, "document_number")),
+    email_address: or(get(extra-terms, "email_address"), get(options, "email_address")),
+    country: or(get(extra-terms, "country"), get(options, "country")),
+    phone_number: or(get(extra-terms, "phone_number"), get(options, "phone_number")),
+    url: or(get(extra-terms, "url"), get(options, "url")),
+    entity_watchlist_program_id: program-id,
+    legal_name: legal-name
+  })
+  ::api/compact({
+    search_terms: search-terms,
+    client_user_id: get(options, "client_user_id"),
+    user_id: get(options, "user_id")
+  })
+}
+
+create-entity
+meta {
+    doc: """
+    POST /watchlist_screening/entity/create: screen a business entity
+    against `program-id` (`entity_watchlist_program_id`). Pass `options`
+    as in `create-entity-body` (`client_user_id`, `document_number`,
+    `email_address`, `country`, `phone_number`, `url`, `user_id`). Returns
+    the entity screening object (`{id, search_terms, assignee, status,
+    client_user_id, audit_trail, request_id}`).
+
+    **Example**
+
+    ```hot
+    scr ::plaid::monitor/create-entity("entprg_123", "Acme Corp LLC", {
+      client_user_id: "org-42",
+      country: "US"
+    })
+    scr.status
+    ```
+    """
+}
+fn
+(program-id: Str, legal-name: Str): Map {
+  create-entity(program-id, legal-name, {})
+},
+(program-id: Str, legal-name: Str, options: Map): Map {
+  create-entity(program-id, legal-name, options, {})
+},
+(program-id: Str, legal-name: Str, options: Map, opts: Map): Map {
+  ::api/post("/watchlist_screening/entity/create", create-entity-body(program-id, legal-name, options), opts)
+}
+
+get-entity-body
+meta {
+    doc: """
+    Build the `/watchlist_screening/entity/get` request body (without
+    credentials). Exposed for testing.
+
+    **Example**
+
+    ```hot
+    ::plaid::monitor/get-entity-body("entscr_52xR9LKo77r1Np")
+    // {entity_watchlist_screening_id: "entscr_52xR9LKo77r1Np"}
+    ```
+    """
+}
+fn (screening-id: Str): Map {
+  {entity_watchlist_screening_id: screening-id}
+}
+
+get-entity
+meta {
+    doc: """
+    POST /watchlist_screening/entity/get: fetch an entity watchlist
+    screening by `screening-id` (`entscr_...`). Returns the entity
+    screening object.
+
+    **Example**
+
+    ```hot
+    scr ::plaid::monitor/get-entity("entscr_52xR9LKo77r1Np")
+    scr.status
+    ```
+    """
+}
+fn
+(screening-id: Str): Map {
+  get-entity(screening-id, {})
+},
+(screening-id: Str, opts: Map): Map {
+  ::api/post("/watchlist_screening/entity/get", get-entity-body(screening-id), opts)
+}
+
+list-entities-body
+meta {
+    doc: """
+    Build the `/watchlist_screening/entity/list` request body (without
+    credentials). `program-id` is `entity_watchlist_program_id`. Params:
+    `client_user_id`, `user_id`, `status` (`"pending_review"`,
+    `"cleared"`, `"rejected"`), `assignee`, `cursor` (omitted when null or
+    empty). Exposed for testing.
+
+    **Example**
+
+    ```hot
+    ::plaid::monitor/list-entities-body("entprg_123", {status: "pending_review"})
+    // {entity_watchlist_program_id: "entprg_123", status: "pending_review"}
+    ```
+    """
+}
+fn
+(program-id: Str): Map {
+  list-entities-body(program-id, {})
+},
+(program-id: Str, params: Map): Map {
+  ::api/compact({
+    entity_watchlist_program_id: program-id,
+    client_user_id: get(params, "client_user_id"),
+    user_id: get(params, "user_id"),
+    status: get(params, "status"),
+    assignee: get(params, "assignee"),
+    cursor: clean-cursor(get(params, "cursor"))
+  })
+}
+
+list-entities
+meta {
+    doc: """
+    POST /watchlist_screening/entity/list: one page of entity screenings
+    for `program-id`. Params: `client_user_id`, `user_id`, `status`,
+    `assignee`, `cursor`. Returns `{entity_watchlist_screenings,
+    next_cursor, request_id}`. Use `list-all-entities` to follow
+    `next_cursor` across pages.
+
+    **Example**
+
+    ```hot
+    page ::plaid::monitor/list-entities("entprg_123", {status: "pending_review"})
+    page.entity_watchlist_screenings
+    ```
+    """
+}
+fn
+(program-id: Str): Map {
+  list-entities(program-id, {})
+},
+(program-id: Str, params: Map): Map {
+  list-entities(program-id, params, {})
+},
+(program-id: Str, params: Map, opts: Map): Map {
+  ::api/post("/watchlist_screening/entity/list", list-entities-body(program-id, params), opts)
+}
+
+list-all-entities
+meta {
+    doc: """
+    Fetch all pages of `/watchlist_screening/entity/list` by following
+    `next_cursor`. Params as in `list-entities`, plus `max-pages` (default
+    100). Returns `{entity_watchlist_screenings, next_cursor, has_more,
+    pages}`.
+
+    **Example**
+
+    ```hot
+    out ::plaid::monitor/list-all-entities("entprg_123", {max-pages: 10})
+    out.entity_watchlist_screenings
+    ```
+    """
+}
+fn
+(program-id: Str): Map {
+  list-all-entities(program-id, {})
+},
+(program-id: Str, params: Map): Map {
+  list-all-entities(program-id, params, {})
+},
+(program-id: Str, params: Map, opts: Map): Map {
+  base-params filter-keys(params, (k) { ne(k, "max-pages") })
+  collect-list(
+    (c) { list-entities(program-id, {...base-params, cursor: c}, opts) },
+    "entity_watchlist_screenings",
+    params
+  )
+}
+
+update-entity-body
+meta {
+    doc: """
+    Build the `/watchlist_screening/entity/update` request body (without
+    credentials). `updates` accepts `search_terms` (Map), `assignee`
+    (Str), `status` (`"pending_review"`, `"cleared"`, `"rejected"`),
+    `client_user_id` (Str), and `reset_fields` (Vec of field names to
+    clear to null, e.g. `["assignee"]`). Unset/null fields and empty
+    `search_terms` maps are omitted. Exposed for testing.
+
+    **Example**
+
+    ```hot
+    ::plaid::monitor/update-entity-body("entscr_123", {status: "cleared", assignee: "usr_1"})
+    // {entity_watchlist_screening_id: "entscr_123", status: "cleared", assignee: "usr_1"}
+    ```
+    """
+}
+fn (screening-id: Str, updates: Map): Map {
+  ::api/compact({
+    ...updates,
+    entity_watchlist_screening_id: screening-id,
+    search_terms: non-empty-map(get(updates, "search_terms"))
+  })
+}
+
+update-entity
+meta {
+    doc: """
+    POST /watchlist_screening/entity/update: modify an entity watchlist
+    screening's `search_terms`, `assignee`, `status`, `client_user_id`, or
+    `reset_fields`. Returns the updated entity screening object.
+
+    **Example**
+
+    ```hot
+    updated ::plaid::monitor/update-entity("entscr_123", {status: "cleared"})
+    updated.status
+    ```
+    """
+}
+fn
+(screening-id: Str, updates: Map): Map {
+  update-entity(screening-id, updates, {})
+},
+(screening-id: Str, updates: Map, opts: Map): Map {
+  ::api/post("/watchlist_screening/entity/update", update-entity-body(screening-id, updates), opts)
+}
+
+list-entity-hits-body
+meta {
+    doc: """
+    Build the `/watchlist_screening/entity/hit/list` request body (without
+    credentials). Params: `cursor` (omitted when null or empty). Exposed
+    for testing.
+
+    **Example**
+
+    ```hot
+    ::plaid::monitor/list-entity-hits-body("entscr_123", {cursor: "c1"})
+    // {entity_watchlist_screening_id: "entscr_123", cursor: "c1"}
+    ```
+    """
+}
+fn
+(screening-id: Str): Map {
+  list-entity-hits-body(screening-id, {})
+},
+(screening-id: Str, params: Map): Map {
+  ::api/compact({
+    entity_watchlist_screening_id: screening-id,
+    cursor: clean-cursor(get(params, "cursor"))
+  })
+}
+
+list-entity-hits
+meta {
+    doc: """
+    POST /watchlist_screening/entity/hit/list: one page of potential
+    watchlist hits for an entity screening. Params: `cursor`. Returns
+    `{entity_watchlist_screening_hits, next_cursor, request_id}`.
+
+    **Example**
+
+    ```hot
+    page ::plaid::monitor/list-entity-hits("entscr_123")
+    page.entity_watchlist_screening_hits
+    ```
+    """
+}
+fn
+(screening-id: Str): Map {
+  list-entity-hits(screening-id, {})
+},
+(screening-id: Str, params: Map): Map {
+  list-entity-hits(screening-id, params, {})
+},
+(screening-id: Str, params: Map, opts: Map): Map {
+  ::api/post("/watchlist_screening/entity/hit/list", list-entity-hits-body(screening-id, params), opts)
+}
+
+list-all-entity-hits
+meta {
+    doc: """
+    Fetch all pages of `/watchlist_screening/entity/hit/list` by following
+    `next_cursor`. Params: `cursor`, `max-pages` (default 100). Returns
+    `{entity_watchlist_screening_hits, next_cursor, has_more, pages}`.
+
+    **Example**
+
+    ```hot
+    out ::plaid::monitor/list-all-entity-hits("entscr_123")
+    out.entity_watchlist_screening_hits
+    ```
+    """
+}
+fn
+(screening-id: Str): Map {
+  list-all-entity-hits(screening-id, {})
+},
+(screening-id: Str, params: Map): Map {
+  list-all-entity-hits(screening-id, params, {})
+},
+(screening-id: Str, params: Map, opts: Map): Map {
+  collect-list(
+    (c) { list-entity-hits(screening-id, {cursor: c}, opts) },
+    "entity_watchlist_screening_hits",
+    params
+  )
+}
+
+list-entity-reviews-body
+meta {
+    doc: """
+    Build the `/watchlist_screening/entity/review/list` request body
+    (without credentials). Params: `cursor` (omitted when null or empty).
+    Exposed for testing.
+
+    **Example**
+
+    ```hot
+    ::plaid::monitor/list-entity-reviews-body("entscr_123")
+    // {entity_watchlist_screening_id: "entscr_123"}
+    ```
+    """
+}
+fn
+(screening-id: Str): Map {
+  list-entity-reviews-body(screening-id, {})
+},
+(screening-id: Str, params: Map): Map {
+  ::api/compact({
+    entity_watchlist_screening_id: screening-id,
+    cursor: clean-cursor(get(params, "cursor"))
+  })
+}
+
+list-entity-reviews
+meta {
+    doc: """
+    POST /watchlist_screening/entity/review/list: one page of compliance
+    reviews for an entity screening. Params: `cursor`. Returns
+    `{entity_watchlist_screening_reviews, next_cursor, request_id}`.
+
+    **Example**
+
+    ```hot
+    page ::plaid::monitor/list-entity-reviews("entscr_123")
+    page.entity_watchlist_screening_reviews
+    ```
+    """
+}
+fn
+(screening-id: Str): Map {
+  list-entity-reviews(screening-id, {})
+},
+(screening-id: Str, params: Map): Map {
+  list-entity-reviews(screening-id, params, {})
+},
+(screening-id: Str, params: Map, opts: Map): Map {
+  ::api/post("/watchlist_screening/entity/review/list", list-entity-reviews-body(screening-id, params), opts)
+}
+
+list-all-entity-reviews
+meta {
+    doc: """
+    Fetch all pages of `/watchlist_screening/entity/review/list` by
+    following `next_cursor`. Params: `cursor`, `max-pages` (default 100).
+    Returns `{entity_watchlist_screening_reviews, next_cursor, has_more,
+    pages}`.
+
+    **Example**
+
+    ```hot
+    out ::plaid::monitor/list-all-entity-reviews("entscr_123")
+    out.entity_watchlist_screening_reviews
+    ```
+    """
+}
+fn
+(screening-id: Str): Map {
+  list-all-entity-reviews(screening-id, {})
+},
+(screening-id: Str, params: Map): Map {
+  list-all-entity-reviews(screening-id, params, {})
+},
+(screening-id: Str, params: Map, opts: Map): Map {
+  collect-list(
+    (c) { list-entity-reviews(screening-id, {cursor: c}, opts) },
+    "entity_watchlist_screening_reviews",
+    params
+  )
+}
+
+create-entity-review-body
+meta {
+    doc: """
+    Build the `/watchlist_screening/entity/review/create` request body
+    (without credentials). `confirmed-hits` and `dismissed-hits` are
+    vectors of entity hit IDs (`enthit_...`) and are always sent (even
+    when empty). `comment` is optional and omitted when null. Exposed for
+    testing.
+
+    **Example**
+
+    ```hot
+    ::plaid::monitor/create-entity-review-body("entscr_123", [], ["enthit_1"], "Different jurisdiction")
+    // {entity_watchlist_screening_id: "entscr_123", confirmed_hits: [], dismissed_hits: ["enthit_1"], comment: "Different jurisdiction"}
+    ```
+    """
+}
+fn
+(screening-id: Str, confirmed-hits: Vec<Str>, dismissed-hits: Vec<Str>): Map {
+  create-entity-review-body(screening-id, confirmed-hits, dismissed-hits, null)
+},
+(screening-id: Str, confirmed-hits: Vec<Str>, dismissed-hits: Vec<Str>, comment: Str?): Map {
+  ::api/compact({
+    entity_watchlist_screening_id: screening-id,
+    confirmed_hits: confirmed-hits,
+    dismissed_hits: dismissed-hits,
+    comment: comment
+  })
+}
+
+create-entity-review
+meta {
+    doc: """
+    POST /watchlist_screening/entity/review/create: record a compliance
+    review confirming and/or dismissing hit IDs on an entity screening.
+    Confirmed hits are locked by Plaid. Pass an optional `comment`
+    documenting the rationale. Returns the created entity review object.
+
+    **Example**
+
+    ```hot
+    review ::plaid::monitor/create-entity-review("entscr_123", [], ["enthit_1"], "Different jurisdiction")
+    review.id
+    ```
+    """
+}
+fn
+(screening-id: Str, confirmed-hits: Vec<Str>, dismissed-hits: Vec<Str>): Map {
+  create-entity-review(screening-id, confirmed-hits, dismissed-hits, null)
+},
+(screening-id: Str, confirmed-hits: Vec<Str>, dismissed-hits: Vec<Str>, comment: Str?): Map {
+  create-entity-review(screening-id, confirmed-hits, dismissed-hits, comment, {})
+},
+(screening-id: Str, confirmed-hits: Vec<Str>, dismissed-hits: Vec<Str>, comment: Str?, opts: Map): Map {
+  ::api/post(
+    "/watchlist_screening/entity/review/create",
+    create-entity-review-body(screening-id, confirmed-hits, dismissed-hits, comment),
+    opts
+  )
+}
+
+list-entity-history-body
+meta {
+    doc: """
+    Build the `/watchlist_screening/entity/history/list` request body
+    (without credentials). Params: `cursor` (omitted when null or empty).
+    Exposed for testing.
+
+    **Example**
+
+    ```hot
+    ::plaid::monitor/list-entity-history-body("entscr_123")
+    // {entity_watchlist_screening_id: "entscr_123"}
+    ```
+    """
+}
+fn
+(screening-id: Str): Map {
+  list-entity-history-body(screening-id, {})
+},
+(screening-id: Str, params: Map): Map {
+  ::api/compact({
+    entity_watchlist_screening_id: screening-id,
+    cursor: clean-cursor(get(params, "cursor"))
+  })
+}
+
+list-entity-history
+meta {
+    doc: """
+    POST /watchlist_screening/entity/history/list: one page of audit
+    history entries for an entity screening (reverse-chronological).
+    Params: `cursor`. Returns `{entity_watchlist_screenings, next_cursor,
+    request_id}`.
+
+    **Example**
+
+    ```hot
+    page ::plaid::monitor/list-entity-history("entscr_123")
+    page.entity_watchlist_screenings
+    ```
+    """
+}
+fn
+(screening-id: Str): Map {
+  list-entity-history(screening-id, {})
+},
+(screening-id: Str, params: Map): Map {
+  list-entity-history(screening-id, params, {})
+},
+(screening-id: Str, params: Map, opts: Map): Map {
+  ::api/post("/watchlist_screening/entity/history/list", list-entity-history-body(screening-id, params), opts)
+}
+
+list-all-entity-history
+meta {
+    doc: """
+    Fetch all pages of `/watchlist_screening/entity/history/list` by
+    following `next_cursor`. Params: `cursor`, `max-pages` (default 100).
+    Returns `{entity_watchlist_screenings, next_cursor, has_more, pages}`.
+
+    **Example**
+
+    ```hot
+    out ::plaid::monitor/list-all-entity-history("entscr_123")
+    out.entity_watchlist_screenings
+    ```
+    """
+}
+fn
+(screening-id: Str): Map {
+  list-all-entity-history(screening-id, {})
+},
+(screening-id: Str, params: Map): Map {
+  list-all-entity-history(screening-id, params, {})
+},
+(screening-id: Str, params: Map, opts: Map): Map {
+  collect-list(
+    (c) { list-entity-history(screening-id, {cursor: c}, opts) },
+    "entity_watchlist_screenings",
+    params
+  )
+}

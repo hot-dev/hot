@@ -1,0 +1,39 @@
+::merkle-science::integration ns
+meta ["test"]
+
+// =============================================================================
+// Integration smoke tests (live Merkle Science Compass, read-only)
+// =============================================================================
+// Requires MERKLE_SCIENCE_API_KEY; MERKLE_SCIENCE_BASE_URL is optional
+// (defaults to https://api.merklescience.com/api/v4.2).
+// Every test only reads; nothing is created or modified. Without credentials
+// each test records a skip and passes.
+// Run with: hot test -p pkg-integration-merkle-science
+
+::ctx ::merkle-science::integration::ctx
+
+test-list-blockchains
+meta ["test"] fn () {
+    cond {
+        not(::ctx/configured()) => { ::ctx/skip("MERKLE_SCIENCE_API_KEY is not set") }
+        => {
+            out ::merkle-science::screening/list-blockchains()
+            assert(not(is-err(out)), "list-blockchains succeeds with a valid API key")
+            items ::merkle-science::api/page-results(out)
+            assert(or(is-map(out), is-vec(out)), "list-blockchains returns a map or list")
+            assert(gte(length(items), 0), "page-results extracts a list")
+        }
+    }
+}
+
+test-list-alerts-read-only
+meta ["test"] fn () {
+    cond {
+        not(::ctx/configured()) => { ::ctx/skip("MERKLE_SCIENCE_API_KEY is not set") }
+        => {
+            out ::merkle-science::alerts/list-alerts({limit: 5})
+            assert(not(is-err(out)), "list-alerts succeeds with a valid API key")
+            assert(is-map(out), "list-alerts returns a DRF page map")
+        }
+    }
+}

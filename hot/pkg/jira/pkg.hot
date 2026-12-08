@@ -1,0 +1,17 @@
+::hot::pkg ns
+
+hot.pkg.jira {
+  name: "hot.dev/jira",
+  version: "0.1.0",
+  hot-min-version: "3.0.2",
+  description: "Jira Cloud Platform REST API v3 and Jira Service Management REST API for Hot: enhanced JQL search (nextPageToken), issue CRUD, workflow transitions, ADF comments and description extraction, attachments, projects, statuses, issue types, JSM service desks, customer requests, change-request approvals, and HMAC-SHA256 webhook verification.",
+  author: "Hot Dev",
+  email: "support@hot.dev",
+  license: "Apache-2.0",
+  tags: ["apps"],
+  deps: {
+    "hot.dev/atlassian-core": "0.1.0"
+  },
+  src-paths: ["src/"],
+  test-paths: ["test/"]
+}

@@ -1,0 +1,44 @@
+::atlassian::integration::read-only ns
+meta ["test"]
+
+// =============================================================================
+// Integration smoke tests (live Atlassian Cloud, strictly read-only)
+// =============================================================================
+// Configure one of the credential sets listed in ::atlassian::integration::ctx.
+// When no credentials are set in the environment, each test records a clean
+// skip and passes.
+
+::ctx ::atlassian::integration::ctx
+::auth ::atlassian::auth
+::api ::atlassian::api
+::oauth ::atlassian::oauth
+
+test-jira-myself
+meta ["test"] fn () {
+  cond {
+    not(::ctx/configured()) => {
+      ::ctx/skip("Atlassian credentials are not set (ATLASSIAN_EMAIL + ATLASSIAN_API_TOKEN + ATLASSIAN_SITE, or OAuth env vars)")
+    }
+    => {
+      creds ::auth/resolve()
+      assert(not(is-err(creds)), `credentials should resolve: ${if-err(creds, err-message)}`)
+      me ::api/get-json("jira", "/rest/api/3/myself")
+      assert(not(is-err(me)), `GET /rest/api/3/myself should succeed: ${if-err(me, err-message)}`)
+      assert(is-some(get(me, "accountId")), "Jira /myself response should include accountId")
+    }
+  }
+}
+
+test-accessible-resources-when-oauth
+meta ["test"] fn () {
+  cond {
+    not(::ctx/has-oauth-token()) => {
+      ::ctx/skip("ATLASSIAN_ACCESS_TOKEN is not set")
+    }
+    => {
+      sites ::oauth/accessible-resources(::hot::ctx/get("atlassian.access.token"))
+      assert(not(is-err(sites)), `accessible-resources should succeed: ${if-err(sites, err-message)}`)
+      assert(is-vec(sites), "accessible-resources returns a Vec of sites")
+    }
+  }
+}

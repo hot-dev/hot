@@ -1,0 +1,1030 @@
+::seon::api ns
+meta {
+    ctx: {
+        "seon.api.key": {required: false},
+        "seon.region": {required: false, secret: false},
+        "seon.base.url": {required: false, secret: false}
+    },
+    doc: """
+    Transport for the SEON REST API: `X-API-KEY` authentication, regional
+    host selection (`eu`, `us`, `me`, `apac`), recursive `null`-compacting
+    JSON bodies, query-string and path-segment encoding, `HttpError`
+    extraction for both non-2xx statuses and HTTP 200 `{success: false}`
+    envelopes, and PII redaction across error bodies and messages.
+
+    **No retries.** Nothing in this package retries or sleeps. Check
+    `is-retryable` (HTTP 408, 429, 500, 502, 503, 504 or SEON error code
+    `"3001"`) and `retry-after`, and let a Hot handler or schedule retry
+    policy back off.
+
+    **Per-call credentials.** Every API-calling function accepts an optional
+    trailing `opts` Map (`api-key`, `region`, `base-url`), resolved by
+    `resolve`: `opts` first, then context, then defaults. Nothing from `opts`
+    is written to context, so one run can serve multiple SEON accounts in
+    parallel. An explicit `api-key` in `opts` that is blank or null returns
+    an `Err` and never falls back to context. A per-call `base-url` requires
+    a per-call `api-key` so context secrets are never sent to a custom URL.
+    """
+}
+
+::ctx ::hot::ctx
+::uri ::hot::uri
+::re ::hot::regex
+
+is-ok-response ::hot::http/is-ok-response
+HttpRequest ::hot::http/HttpRequest
+HttpResponse ::hot::http/HttpResponse
+
+USER_AGENT
+meta {no-doc: true}
+"hot-dev-seon/0.1.0"
+
+REGIONS
+meta {
+    doc: """
+    Official SEON API base URLs by processing region (no trailing slash).
+    Choose the region matching your SEON environment: `eu` (default), `us`,
+    `me` (Middle East), or `apac` (Asia-Pacific).
+
+    **Example**
+
+    ```hot
+    ::seon::api/REGIONS.eu  // "https://api.seon.io"
+    ::seon::api/REGIONS.us  // "https://api.us-east-1-main.seon.io"
+    ```
+    """
+}
+{
+  eu: "https://api.seon.io",
+  us: "https://api.us-east-1-main.seon.io",
+  me: "https://api.me-central-1-main.seon.io",
+  apac: "https://api.ap-southeast-1-main.seon.io"
+}
+
+DEFAULT_REGION
+meta {
+    doc: """
+    The default SEON processing region (`"eu"`, `https://api.seon.io`) used
+    when neither `region` nor `base-url` is configured.
+
+    **Example**
+
+    ```hot
+    ::seon::api/DEFAULT_REGION  // "eu"
+    ```
+    """
+}
+"eu"
+
+DEFAULT_BASE_URL
+meta {
+    doc: """
+    The default SEON API base URL (`https://api.seon.io`).
+
+    **Example**
+
+    ```hot
+    ::seon::api/DEFAULT_BASE_URL  // "https://api.seon.io"
+    ```
+    """
+}
+"https://api.seon.io"
+
+RETRYABLE_STATUSES
+meta {
+    doc: """
+    HTTP status codes that are transient and safe for a caller or handler
+    retry policy to retry: 408, 429, 500, 502, 503, and 504.
+
+    **Example**
+
+    ```hot
+    in(429, ::seon::api/RETRYABLE_STATUSES)  // true
+    ```
+    """
+}
+[408, 429, 500, 502, 503, 504]
+
+RETRYABLE_ERROR_CODES
+meta {
+    doc: """
+    SEON application error codes that indicate a transient condition safe to
+    retry even when wrapped in an HTTP 200 `{success: false}` response
+    (`"3001"` for rate-limit exceeded).
+
+    **Example**
+
+    ```hot
+    in("3001", ::seon::api/RETRYABLE_ERROR_CODES)  // true
+    ```
+    """
+}
+["3001"]
+
+// Keys whose values are redacted in `HttpError` bodies and headers, matched
+// after lowercasing and stripping `-` and `_`.
+SENSITIVE_KEYS
+meta {no-doc: true}
+[
+  "apikey", "xapikey", "licensekey", "authorization", "secret",
+  "webhooksecret", "token", "password", "passwordhash", "email",
+  "emailaddress", "phone", "phonenumber", "userphone", "ip", "ipaddress",
+  "clientip", "cardhash", "cardbin", "cardlast", "cardnumber", "cardexpire",
+  "iban", "accountnumber", "routingnumber", "cvv", "ssn", "tin", "dob",
+  "userdob", "dateofbirth", "birthdate", "socialsecuritynumber", "passport",
+  "nationalid", "driverslicense", "taxid"
+]
+
+// ---------------------------------------------------------------------------
+// PII redaction
+// ---------------------------------------------------------------------------
+
+is-sensitive-key
+meta {
+    doc: """
+    True when an attribute or header name matches a sensitive credential or
+    PII key (`email`, `phone_number`, `ip`, `card_hash`, `ssn`, `user_dob`,
+    `X-API-KEY`, etc.) regardless of casing or `-`/`_` separators.
+
+    **Example**
+
+    ```hot
+    ::seon::api/is-sensitive-key("card_hash")  // true
+    ::seon::api/is-sensitive-key("X-API-KEY")  // true
+    ::seon::api/is-sensitive-key("state")      // false
+    ```
+    """
+}
+fn (key: Any): Bool {
+  normalized lowercase(Str(key)) |> ::re/replace-all("[-_]", "")
+  in(normalized, SENSITIVE_KEYS)
+}
+
+redact-text
+meta {
+    doc: """
+    Mask PII and hashes in free-form error text: email addresses become
+    `[redacted-email]`, IPv4 and IPv6 addresses become `[redacted-ip]`,
+    32-128 character hex hashes (such as card hashes) become
+    `[redacted-hash]`, and dates of birth, SSNs, phone numbers, and long
+    digit runs become `[redacted]`. Four-digit SEON error codes and
+    three-digit HTTP status codes are preserved.
+
+    **Example**
+
+    ```hot
+    ::seon::api/redact-text("Invalid email user@example.com from 203.0.113.5")
+    // "Invalid email [redacted-email] from [redacted-ip]"
+    ```
+    """
+}
+fn (text: Str): Str {
+  text
+    |> ::re/replace-all("[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\\.[A-Za-z]{2,}", "[redacted-email]")
+    |> ::re/replace-all("\\b(?:[0-9]{1,3}\\.){3}[0-9]{1,3}\\b", "[redacted-ip]")
+    |> ::re/replace-all("(?i)(?:\\b(?:[0-9a-f]{1,4}:){3,7}[0-9a-f]{1,4}\\b|\\b(?:[0-9a-f]{1,4}:){1,6}:[0-9a-f]{1,4}(?::[0-9a-f]{1,4})*\\b|\\b(?:[0-9a-f]{1,4}:){1,6}:\\B|(?:^|\\s)::[0-9a-f]{1,4}\\b)", "[redacted-ip]")
+    |> ::re/replace-all("\\b[0-9a-fA-F]{32,128}\\b", "[redacted-hash]")
+    |> ::re/replace-all("\\b(?:19|20)[0-9]{2}[-/.][0-1]?[0-9][-/.][0-3]?[0-9]\\b", "[redacted]")
+    |> ::re/replace-all("\\b[0-1]?[0-9][-/.][0-3]?[0-9][-/.](?:19|20)[0-9]{2}\\b", "[redacted]")
+    |> ::re/replace-all("(?:\\+|\\()?[0-9][0-9 ()/.-]{4,}[0-9]", "[redacted]")
+}
+
+redact
+meta {
+    doc: """
+    Recursively remove PII and secrets from a decoded error payload: values
+    under sensitive keys become `"[redacted]"` and other strings are passed
+    through `redact-text`. Applied automatically to every `HttpError`.
+
+    **Example**
+
+    ```hot
+    ::seon::api/redact({email: "a@b.com", ip: "198.51.100.1", card_hash: "abc", note: "DOB 1990-01-31"})
+    // {email: "[redacted]", ip: "[redacted]", card_hash: "[redacted]", note: "DOB [redacted]"}
+    ```
+    """
+}
+fn (value: Any): Any {
+  cond {
+    is-map(value) => {
+      reduce(keys(value), (acc, k) {
+        v get(value, k)
+        assoc(acc, k, if(and(is-sensitive-key(k), is-some(v)), "[redacted]", redact(v)))
+      }, {})
+    }
+
+    is-vec(value) => { map(value, (item) { redact(item) }) }
+    is-str(value) => { redact-text(value) }
+    => { value }
+  }
+}
+
+redact-headers
+meta {no-doc: true}
+fn (headers: Any): Map {
+  hs if(is-map(headers), headers, {})
+  reduce(keys(hs), (acc, k) {
+    v get(hs, k)
+    assoc(acc, k, if(and(is-sensitive-key(k), is-some(v)), "[redacted]", v))
+  }, {})
+}
+
+// ---------------------------------------------------------------------------
+// Headers, numbers, and body decoding
+// ---------------------------------------------------------------------------
+
+header
+meta {
+    doc: """
+    Look up a header value by name, case-insensitively. Returns null when
+    absent or when `headers` is not a Map.
+
+    **Example**
+
+    ```hot
+    ::seon::api/header({"SEON-Signature": "t=1,sig=aa"}, "seon-signature")  // "t=1,sig=aa"
+    ::seon::api/header({}, "seon-signature")  // null
+    ```
+    """
+}
+fn (headers: Any, name: Str): Str? {
+  hs if(is-map(headers), headers, {})
+  wanted lowercase(name)
+  direct get(hs, wanted)
+  cond {
+    is-some(direct) => { Str(direct) }
+    => {
+      matches filter(keys(hs), (k) { eq(lowercase(Str(k)), wanted) })
+      if(is-empty(matches), null, Str(get(hs, first(matches))))
+    }
+  }
+}
+
+parse-int
+meta {
+    doc: """
+    Parse an Int from an Int or a base-10 numeric Str; returns null for
+    anything else without producing an Err.
+
+    **Example**
+
+    ```hot
+    ::seon::api/parse-int("42")    // 42
+    ::seon::api/parse-int("soon")  // null
+    ```
+    """
+}
+fn (value: Any): Int? {
+  cond {
+    is-int(value) => { value }
+    not(is-str(value)) => { null }
+    ::re/is-match(trim(value), "^-?[0-9]{1,15}$") => { Int(trim(value)) }
+    => { null }
+  }
+}
+
+parse-retry-after
+meta {
+    doc: """
+    Parse a `Retry-After` header value into non-negative whole seconds, or
+    null when absent, negative, or an HTTP-date. Never errs.
+
+    **Example**
+
+    ```hot
+    ::seon::api/parse-retry-after("15")  // 15
+    ::seon::api/parse-retry-after("Wed, 21 Oct 2026 07:28:00 GMT")  // null
+    ```
+    """
+}
+fn (value: Any): Int? {
+  n parse-int(value)
+  if(and(is-some(n), gte(n, 0)), n, null)
+}
+
+decode-body
+meta {no-doc: true}
+fn (body: Any): Any {
+  cond {
+    is-bytes(body) => {
+      parsed from-json(Str(body))
+      if(is-err(parsed), Str(body), parsed)
+    }
+
+    is-str(body) => {
+      trimmed trim(body)
+      cond {
+        or(starts-with(trimmed, "{"), starts-with(trimmed, "[")) => {
+          parsed from-json(trimmed)
+          if(is-err(parsed), body, parsed)
+        }
+        => { body }
+      }
+    }
+    => { body }
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Errors
+// ---------------------------------------------------------------------------
+
+HttpError
+meta {
+    doc: """
+    A failed SEON response — either a non-2xx HTTP response or an HTTP 200
+    response whose JSON envelope contains `success: false`.
+
+    - `status`: HTTP status code (`200` when SEON returns an application
+      error inside a 200 envelope)
+    - `headers`: response headers with sensitive keys redacted
+    - `body`: decoded response body with PII and secrets redacted
+    - `message`: one-line human-readable summary (redacted)
+    - `error-code`: SEON's error code as a `Str` (e.g. `"1009"`, `"2002"`,
+      `"3001"`), or null when absent
+    - `error-message`: SEON's `error.message` (redacted), or null
+    - `retry-after`: parsed seconds from `Retry-After`, or null
+
+    **Example**
+
+    ```hot
+    resp ::hot::http/HttpResponse({
+      status: 200,
+      headers: {},
+      body: {success: false, error: {code: "2002", message: "Invalid license key"}}
+    })
+    e ::seon::api/HttpError(resp)
+    e.error-code  // "2002"
+    ```
+    """
+}
+type {
+    status: Int,
+    headers: Map,
+    body: Any,
+    message: Str,
+    error-code: Str?,
+    error-message: Str?,
+    retry-after: Int?
+}
+
+extract-error-code
+meta {no-doc: true}
+fn (body: Any): Str? {
+  raw cond {
+    not(is-map(body)) => { null }
+    is-map(get(body, "error")) => { get(get(body, "error"), "code") }
+    => { get(body, "code") }
+  }
+
+  cond {
+    is-null(raw) => { null }
+    is-int(raw) => { Str(raw) }
+    is-str(raw) => { if(is-empty(trim(raw)), null, trim(raw)) }
+    => { null }
+  }
+}
+
+extract-error-text
+meta {no-doc: true}
+fn (body: Any): Str? {
+  err-obj if(is-map(body), get(body, "error"), null)
+  raw cond {
+    and(is-map(err-obj), is-str(get(err-obj, "message"))) => { get(err-obj, "message") }
+    is-str(err-obj) => { err-obj }
+    and(is-map(body), is-str(get(body, "message"))) => { get(body, "message") }
+    => { null }
+  }
+
+  if(and(is-str(raw), not(is-empty(trim(raw)))), trim(raw), null)
+}
+
+error-message
+meta {
+    doc: """
+    Build a concise, PII-redacted one-line summary for a SEON error from its
+    HTTP status, SEON error code, and body.
+
+    **Example**
+
+    ```hot
+    ::seon::api/error-message(401, "2002", {success: false, error: {code: "2002", message: "Invalid license key."}})
+    // "seon: HTTP 401 (code 2002): Invalid license key."
+    ```
+    """
+}
+fn (status: Int, code: Str?, body: Any): Str {
+  code-part if(is-some(code), ` (code ${code})`, "")
+  detail extract-error-text(body)
+  text cond {
+    is-some(detail) => { redact-text(detail) }
+    and(is-str(body), not(is-empty(trim(or(body, ""))))) => {
+      t redact-text(trim(body))
+      if(gt(length(t), 200), `${slice(t, 0, 200)}...`, t)
+    }
+    => { "request failed" }
+  }
+  `seon: HTTP ${status}${code-part}: ${text}`
+}
+
+HttpResponse -> HttpError
+meta {
+    doc: """
+    Build an `HttpError` from a failed SEON `HttpResponse` (non-2xx or HTTP
+    200 with `success: false`): decodes and redacts the body, lifts SEON's
+    `error.code` and `error.message`, and parses `Retry-After`.
+
+    **Example**
+
+    ```hot
+    e ::seon::api/HttpError(::hot::http/HttpResponse({status: 429, headers: {"retry-after": "5"}, body: {success: false, error: {code: "3001", message: "Too Many Requests."}}}))
+    e.retry-after  // 5
+    ```
+    """
+}
+fn (response: HttpResponse): HttpError {
+  headers redact-headers(response.headers)
+  decoded decode-body(response.body)
+  code extract-error-code(decoded)
+  redacted-body redact(decoded)
+  detail extract-error-text(redacted-body)
+  HttpError({
+    status: response.status,
+    headers: headers,
+    body: redacted-body,
+    message: error-message(response.status, code, redacted-body),
+    error-code: code,
+    error-message: if(is-some(detail), redact-text(detail), null),
+    retry-after: parse-retry-after(header(headers, "retry-after"))
+  })
+}
+
+plain-error
+meta {no-doc: true}
+fn (error: Result): Any {
+  payload if(is-err(error), err-value(error), error)
+  if(or(is-null(payload), is-str(payload)), payload, untype(payload))
+}
+
+error-status
+meta {
+    doc: """
+    Extract the HTTP status code from an `HttpError` (or a `Result.Err`
+    holding one), or null for non-HTTP transport errors.
+
+    **Example**
+
+    ```hot
+    ::seon::api/error-status(err({status: 429}))  // 429
+    ::seon::api/error-status(err("connection refused"))  // null
+    ```
+    """
+}
+fn (error: Result): Int? {
+  payload plain-error(error)
+  if(is-map(payload), parse-int(get(payload, "status")), null)
+}
+
+error-code
+meta {
+    doc: """
+    Extract SEON's string error code (e.g. `"2002"`, `"3001"`) from an
+    `HttpError` or `Result.Err` holding one, or null when absent.
+
+    **Example**
+
+    ```hot
+    ::seon::api/error-code(err({status: 200, error-code: "1009"}))  // "1009"
+    ```
+    """
+}
+fn (error: Result): Str? {
+  payload plain-error(error)
+  code if(is-map(payload), get(payload, "error-code"), null)
+  if(is-str(code), code, null)
+}
+
+retry-after
+meta {
+    doc: """
+    Extract the retry delay in seconds from an `HttpError`, a `Result.Err`
+    holding one, an `HttpResponse`, or a headers Map. Returns null when
+    absent or non-numeric.
+
+    **Example**
+
+    ```hot
+    ::seon::api/retry-after(err({status: 429, retry-after: 12}))  // 12
+    ::seon::api/retry-after({"Retry-After": "30"})                // 30
+    ```
+    """
+}
+fn (source: Result): Int? {
+  payload plain-error(source)
+  cond {
+    not(is-map(payload)) => { null }
+    is-some(get(payload, "retry-after")) => { parse-retry-after(get(payload, "retry-after")) }
+    is-map(get(payload, "headers")) => { parse-retry-after(header(get(payload, "headers"), "retry-after")) }
+    => { parse-retry-after(header(payload, "retry-after")) }
+  }
+}
+
+is-retryable
+meta {
+    doc: """
+    True when a failed SEON call is transient and safe to retry: HTTP 408,
+    429, 500, 502, 503, or 504, or SEON error code `"3001"` (rate limit
+    exceeded) even inside an HTTP 200 `{success: false}` envelope. Accepts
+    an `HttpError`, a Map, or a `Result.Err`.
+
+    **Example**
+
+    ```hot
+    ::seon::api/is-retryable(err({status: 429}))  // true
+    ::seon::api/is-retryable(err({status: 200, error-code: "3001"}))  // true
+    ::seon::api/is-retryable(err({status: 400, error-code: "1009"}))  // false
+    ```
+    """
+}
+fn (error: Result): Bool {
+  status error-status(error)
+  code error-code(error)
+  or(
+    and(is-some(status), in(status, RETRYABLE_STATUSES)),
+    and(is-some(code), in(code, RETRYABLE_ERROR_CODES))
+  )
+}
+
+// ---------------------------------------------------------------------------
+// Credentials and regional host resolution
+// ---------------------------------------------------------------------------
+
+RequestOptions
+meta {
+    doc: """
+    Per-call options accepted as the optional trailing argument of every
+    API-calling function. A plain Map with the same keys also works.
+
+    - `api-key`: overrides `seon.api.key` for this call only (masked in call
+      records). Blank or null is an error, never a fallback to context.
+    - `region`: overrides `seon.region` (`"eu"`, `"us"`, `"me"`, or `"apac"`).
+    - `base-url`: overrides the API host for this call only. Requires
+      `api-key` in the same `opts` so context secrets never leak to a custom
+      URL.
+
+    **Example**
+
+    ```hot
+    opts ::seon::api/RequestOptions({api-key: "seon_key", region: "us"})
+    opts.region  // "us"
+    ```
+    """
+}
+type {
+    api-key: Str?,
+    region: Str?,
+    base-url: Str?
+}
+
+non-blank
+meta {no-doc: true}
+fn (value: Any): Str? {
+  if(is-str(value), if(is-empty(trim(value)), null, trim(value)), null)
+}
+
+strip-trailing-slash
+meta {no-doc: true}
+fn (url: Str): Str {
+  ::re/replace-all(trim(url), "/+$", "")
+}
+
+base-url-for-region
+meta {
+    doc: """
+    Resolve a SEON region name (`"eu"`, `"us"`, `"me"`, `"apac"`,
+    case-insensitive) to its official base URL, or return an Err naming the
+    supported regions.
+
+    **Example**
+
+    ```hot
+    ::seon::api/base-url-for-region("us")   // "https://api.us-east-1-main.seon.io"
+    ::seon::api/base-url-for-region("EU")   // "https://api.seon.io"
+    is-err(::seon::api/base-url-for-region("mars"))  // true
+    ```
+    """
+}
+fn (region: Str): Str {
+  normalized lowercase(trim(region))
+  url get(REGIONS, normalized)
+  cond {
+    is-some(url) => { url }
+    => { err(`seon: unknown region "${region}"; supported regions are ${join(keys(REGIONS), ", ")}`) }
+  }
+}
+
+resolve-from
+meta {
+    doc: """
+    Pure credential and endpoint resolver: merges per-call `options`
+    (`api-key`, `region`, `base-url`) over `ctx-values` (`seon.api.key`,
+    `seon.region`, `seon.base.url`) and defaults. Returns
+    `{api-key, region, base-url}` or an `Err`.
+
+    Rules enforced:
+    - Explicit `api-key` in `options` that is blank or null returns an `Err`
+      and never falls back to context.
+    - Explicit `base-url` in `options` requires `api-key` in the same
+      `options`, so context secrets are never sent to a custom URL.
+    - Explicit `region` or `base-url` in `options` that is blank or null
+      returns an `Err`.
+    - Unknown `region` values return an `Err`.
+
+    **Example**
+
+    ```hot
+    creds ::seon::api/resolve-from({region: "us"}, {"seon.api.key": "k_test"})
+    creds.base-url  // "https://api.us-east-1-main.seon.io"
+    is-err(::seon::api/resolve-from({}, {}))  // true
+    ```
+    """
+}
+fn (options: Map, ctx-values: Map): Map {
+  opts-keys keys(options)
+  has-opt-key in("api-key", opts-keys)
+  has-opt-region in("region", opts-keys)
+  has-opt-url in("base-url", opts-keys)
+  opt-key non-blank(get(options, "api-key"))
+  opt-region non-blank(get(options, "region"))
+  opt-url non-blank(get(options, "base-url"))
+  ctx-key non-blank(get(ctx-values, "seon.api.key"))
+  ctx-region non-blank(get(ctx-values, "seon.region"))
+  ctx-url non-blank(get(ctx-values, "seon.base.url"))
+  api-key or(opt-key, ctx-key)
+
+  cond {
+    and(has-opt-key, is-null(opt-key)) => {
+      err("seon: api-key is in the call's opts but is blank or null. Pass a value, or leave api-key out to use seon.api.key.")
+    }
+
+    and(has-opt-url, is-null(opt-url)) => {
+      err("seon: base-url is in the call's opts but is blank or null. Pass a URL, or leave base-url out to use region or seon.base.url.")
+    }
+
+    and(has-opt-region, is-null(opt-region)) => {
+      err("seon: region is in the call's opts but is blank or null. Pass one of eu, us, me, apac, or leave region out.")
+    }
+
+    and(is-some(opt-url), is-null(opt-key)) => {
+      err("seon: base-url is in the call's opts without api-key. Pass api-key with it. Context credentials are never sent to a per-call URL.")
+    }
+
+    is-null(api-key) => {
+      err("seon: seon.api.key is not set. Add your SEON license key in Context Variables, or pass {api-key: ...} in the call's opts.")
+    }
+
+    is-some(opt-url) => {
+      {api-key: api-key, region: null, base-url: strip-trailing-slash(opt-url)}
+    }
+
+    is-some(opt-region) => {
+      url base-url-for-region(opt-region)
+      if(is-err(url), url, {api-key: api-key, region: lowercase(opt-region), base-url: url})
+    }
+
+    is-some(ctx-url) => {
+      {api-key: api-key, region: if(is-some(ctx-region), lowercase(ctx-region), null), base-url: strip-trailing-slash(ctx-url)}
+    }
+
+    is-some(ctx-region) => {
+      url base-url-for-region(ctx-region)
+      if(is-err(url), url, {api-key: api-key, region: lowercase(ctx-region), base-url: url})
+    }
+
+    => {
+      {api-key: api-key, region: DEFAULT_REGION, base-url: DEFAULT_BASE_URL}
+    }
+  }
+}
+
+resolve
+meta {
+    ctx: {
+        "seon.api.key": {required: false},
+        "seon.region": {required: false, secret: false},
+        "seon.base.url": {required: false, secret: false}
+    },
+    doc: """
+    Resolve credentials and host settings for one call from `opts` (a Map or
+    `RequestOptions`) over context variables (`seon.api.key`, `seon.region`,
+    `seon.base.url`). Every API key is marked secret via
+    `::hot::ctx/mark-secret`, and nothing is ever written back to context.
+
+    **Example**
+
+    ```hot
+    creds ::seon::api/resolve({api-key: "seon_key", region: "us"})
+    creds.base-url  // "https://api.us-east-1-main.seon.io"
+    ```
+    """
+}
+fn
+(): Map {
+  resolve({})
+},
+(options: Any): Map {
+  opts if(is-null(options), {}, untype(options))
+  opt-key non-blank(get(opts, "api-key"))
+  ctx-key non-blank(::ctx/get("seon.api.key"))
+  if(is-some(opt-key), ::ctx/mark-secret(opt-key))
+  if(is-some(ctx-key), ::ctx/mark-secret(ctx-key))
+  resolve-from(opts, {
+    "seon.api.key": ::ctx/get("seon.api.key"),
+    "seon.region": ::ctx/get("seon.region"),
+    "seon.base.url": ::ctx/get("seon.base.url")
+  })
+}
+
+// ---------------------------------------------------------------------------
+// Bodies, queries, and path segments
+// ---------------------------------------------------------------------------
+
+compact
+meta {
+    doc: """
+    Drop null-valued entries recursively through Maps and Maps inside Vecs,
+    so POST and PUT requests omit unset optional fields instead of sending
+    JSON `null`. `false`, `0`, `""`, and empty maps `{}` are preserved.
+
+    **Example**
+
+    ```hot
+    ::seon::api/compact({email: "a@b.com", phone_number: null, config: {ip_api: true, aml_api: null}})
+    // {email: "a@b.com", config: {ip_api: true}}
+    ```
+    """
+}
+fn (value: Any): Any {
+  cond {
+    is-map(value) => {
+      reduce(keys(value), (acc, k) {
+        v get(value, k)
+        if(is-null(v), acc, assoc(acc, k, compact(v)))
+      }, {})
+    }
+
+    is-vec(value) => { map(filter(value, is-some), (item) { compact(item) }) }
+    => { value }
+  }
+}
+
+query-string
+meta {
+    doc: """
+    Build a `?a=1&b=2` query string from `params`, omitting null values. Vec
+    values are comma-joined (matching SEON's `include=history,flags,id`
+    convention). Returns `""` when no non-null parameters remain.
+
+    **Example**
+
+    ```hot
+    ::seon::api/query-string({include: ["history", "flags"], timeout: 3000, exclude: null})
+    // "?include=history%2Cflags&timeout=3000"
+
+    ::seon::api/query-string({})  // ""
+    ```
+    """
+}
+fn (params: Map): Str {
+  kept filter-vals(untype(params), is-some)
+  pairs map(keys(kept), (k) {
+    v get(kept, k)
+    text if(is-vec(v), join(map(v, (x) { Str(x) }), ","), Str(v))
+    `${::uri/encode(Str(k))}=${::uri/encode(text)}`
+  })
+  if(is-empty(pairs), "", `?${join(pairs, "&")}`)
+}
+
+seg
+meta {
+    doc: """
+    Percent-encode a single URI path segment (such as an email address,
+    phone number, or IPv6 address).
+
+    **Example**
+
+    ```hot
+    ::seon::api/seg("user@example.com")  // "user%40example.com"
+    ::seon::api/seg("+1234567890")       // "%2B1234567890"
+    ```
+    """
+}
+fn (value: Any): Str {
+  ::uri/encode(Str(value))
+}
+
+// ---------------------------------------------------------------------------
+// Requests and response unwrapping
+// ---------------------------------------------------------------------------
+
+build-request
+meta {
+    doc: """
+    Construct (without sending) an `HttpRequest` authenticated with
+    `X-API-KEY`. Map and Vec bodies are compacted with `compact` and
+    JSON-encoded with `Content-Type: application/json`; Str and Bytes bodies
+    are passed through; null or empty bodies omit `Content-Type`.
+
+    **Example**
+
+    ```hot
+    req ::seon::api/build-request("post", "https://api.seon.io/SeonRestService/fraud-api/v2/", {ip: "1.1.1.1", email: null}, "k_test")
+    req.method               // "POST"
+    req.headers.X-API-KEY    // "k_test"
+    from-json(req.body)      // {ip: "1.1.1.1"}
+    ```
+    """
+}
+fn (method: Str, url: Str, body: Any, api-key: Str): HttpRequest {
+  is-structured or(is-map(body), is-vec(body))
+  compacted if(is-structured, compact(untype(body)), null)
+  has-structured and(is-structured, not(is-empty(compacted)))
+  has-raw-text and(is-str(body), not(is-empty(body)))
+  has-raw-bytes and(is-bytes(body), gt(length(body), 0))
+  payload cond {
+    has-structured => { to-json(compacted) }
+    has-raw-text => { body }
+    has-raw-bytes => { body }
+    => { "" }
+  }
+
+  base {
+    X-API-KEY: api-key,
+    Accept: "application/json",
+    User-Agent: USER_AGENT
+  }
+
+  headers if(or(has-structured, has-raw-text), {...base, Content-Type: "application/json"}, base)
+  HttpRequest({
+    method: uppercase(method),
+    url: url,
+    headers: headers,
+    body: payload
+  })
+}
+
+unwrap
+meta {
+    doc: """
+    Unwrap a SEON `HttpResponse` (or transport `Result.Err`):
+    - transport errors pass through unchanged;
+    - non-2xx responses become `err(HttpError)`;
+    - HTTP 200 responses with `{success: false, ...}` also become
+      `err(HttpError)` with PII redacted;
+    - 2xx responses with `{success: true, ...}` (or other JSON/text) return
+      the decoded body (or null when empty).
+
+    **Example**
+
+    ```hot
+    ok-resp ::hot::http/HttpResponse({status: 200, headers: {}, body: {success: true, data: {state: "APPROVE"}}})
+    ::seon::api/unwrap(ok-resp).data.state  // "APPROVE"
+
+    bad-resp ::hot::http/HttpResponse({status: 200, headers: {}, body: {success: false, error: {code: "1009", message: "Invalid email"}}})
+    is-err(::seon::api/unwrap(bad-resp))  // true
+    ```
+    """
+}
+fn (response: Result): Any {
+  cond {
+    is-err(response) => { response }
+    not(is-ok-response(response)) => { err(HttpError(response)) }
+    => {
+      decoded decode-body(response.body)
+      cond {
+        and(is-map(decoded), eq(get(decoded, "success"), false)) => { err(HttpError(response)) }
+        and(is-str(decoded), is-empty(trim(decoded))) => { null }
+        => { decoded }
+      }
+    }
+  }
+}
+
+unwrap-data
+meta {
+    doc: """
+    Extract the `data` object from a successful SEON `{success: true, data}`
+    envelope. Errors pass through unchanged; non-envelope bodies return as
+    is.
+
+    **Example**
+
+    ```hot
+    ::seon::api/unwrap-data({success: true, error: {}, data: {state: "APPROVE"}})
+    // {state: "APPROVE"}
+    ```
+    """
+}
+fn (body: Result): Any {
+  cond {
+    is-err(body) => { body }
+    and(is-map(body), is-some(get(body, "data"))) => { get(body, "data") }
+    => { body }
+  }
+}
+
+send
+meta {
+    doc: """
+    Send one authenticated SEON request and unwrap the response (converting
+    both non-2xx statuses and HTTP 200 `{success: false}` bodies into
+    `err(HttpError)`). `path` begins with `/SeonRestService/...`.
+
+    **Example**
+
+    ```hot
+    res ::seon::api/send("GET", "/SeonRestService/ip-api/v1/1.1.1.1", {include: ["flags"]}, null, {})
+    if(is-err(res), ::seon::api/error-code(res), res.data.country)
+    ```
+    """
+}
+fn
+(method: Str, path: Str, query: Map, body: Any): Any {
+  send(method, path, query, body, {})
+},
+(method: Str, path: Str, query: Map, body: Any, opts: Map): Any {
+  creds resolve(opts)
+  cond {
+    is-err(creds) => { creds }
+    => {
+      url `${creds.base-url}${path}${query-string(query)}`
+      unwrap(::hot::http/request(build-request(method, url, body, creds.api-key)))
+    }
+  }
+}
+
+send-spec
+meta {
+    doc: """
+    Execute a pure request spec `{method, path, query?, body?}` (as produced
+    by `*-request` builders) through `send`. A spec that is already an `Err`
+    (validation failure) is returned immediately without making an HTTP
+    request.
+
+    **Example**
+
+    ```hot
+    spec {method: "GET", path: "/SeonRestService/ip-api/v1/1.1.1.1", query: {include: ["flags"]}}
+    ::seon::api/send-spec(spec, {api-key: "seon_key"})
+    ```
+    """
+}
+fn
+(spec: Result): Any {
+  send-spec(spec, {})
+},
+(spec: Result, opts: Map): Any {
+  cond {
+    is-err(spec) => { spec }
+    => {
+      send(
+        spec.method,
+        spec.path,
+        or(get(spec, "query"), {}),
+        get(spec, "body"),
+        opts
+      )
+    }
+  }
+}
+
+call
+meta {
+    doc: """
+    Low-level escape hatch for any SEON REST endpoint not wrapped by a typed
+    module. `path` is relative to the regional base URL (e.g.
+    `"/SeonRestService/fraud-api/v2/"`). For `GET` and `DELETE`, `params`
+    become the query string; for `POST`, `PUT`, and `PATCH`, `params` become
+    the compacted JSON body. Returns the decoded SEON envelope on success or
+    `err(HttpError)` on non-2xx / `success: false`.
+
+    **Example**
+
+    ```hot
+    ::seon::api/call("GET", "/SeonRestService/ip-api/v1/1.1.1.1", {include: ["flags"]})
+    ::seon::api/call("POST", "/SeonRestService/fraud-api/v2/", {ip: "1.1.1.1", action_type: "login"})
+    ```
+    """
+}
+fn
+(method: Str, path: Str): Any {
+  call(method, path, {}, {})
+},
+(method: Str, path: Str, params: Map): Any {
+  call(method, path, params, {})
+},
+(method: Str, path: Str, params: Map, opts: Map): Any {
+  m uppercase(method)
+  in-query or(eq(m, "GET"), eq(m, "DELETE"))
+  send(m, path, if(in-query, params, {}), if(in-query, null, params), opts)
+}

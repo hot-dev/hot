@@ -1,0 +1,183 @@
+::sift::test::webhooks ns
+meta ["test"]
+
+::webhooks ::sift::webhooks
+
+// Vectors computed independently with Python's hmac module.
+SECRET "sift_wh_sig_key_123"
+
+DECISION_BODY """{"entity":{"type":"user","id":"soju12345"},"decision":{"id":"block_user_payment_abuse"},"time":1700000000000}"""
+DECISION_SHA256 "sha256=33292f360659e9b8852b46406a4e7f16491de8cc7fbbfa8d88ad23afac0e311e"
+DECISION_SHA1 "sha1=eff354e220b0b8f0d51f97bae6801d67fc9723d9"
+
+ACTION_BODY """{"id":"evt_99","action":{"id":"hold_order"},"entity":{"type":"order","id":"ord_42"},"time":1700000005000,"triggers":[{"type":"formula","source":"formula_service"}]}"""
+ACTION_SHA256 "sha256=3837ebf76b4e2f493f19e9bfc57f09dfa3fdaf4095f33e425c7bfccea455ad15"
+ACTION_SHA1 "sha1=9a4b5b0c0f266026054ec208a7ada8aa3c196afc"
+
+UTF8_BODY """{"entity":{"type":"user","id":"José 日本"},"decision":{"id":"watch"},"time":1700000000000}"""
+UTF8_SHA256 "sha256=52117c3527b4cbcfe46a641b4463feb2dd23d18a5e4b7178daa1073a7114e91c"
+
+EMPTY_SECRET_SHA256 "sha256=81588592f2465f2068da6112a0cb2572d0e51aa52d1b3e34712736da3deb159c"
+
+request-with fn (body: Str, sig: Str?): Map {
+  headers filter-vals({"x-sift-science-signature": sig}, is-some)
+  {method: "POST", url: "/sift/webhook", headers: headers, body-raw: body}
+}
+
+// ============================================================================
+// Signature parsing & verification
+// ============================================================================
+
+test-parse-signature
+meta ["test"] fn () {
+  assert-eq({algorithm: "sha256", digest: "abcdef"}, ::webhooks/parse-signature("sha256=ABCDEF"))
+  assert-eq({algorithm: "sha1", digest: "012345"}, ::webhooks/parse-signature(" SHA1=012345 "))
+  assert(is-null(::webhooks/parse-signature("md5=abcdef")), "unsupported algorithm rejected")
+  assert(is-null(::webhooks/parse-signature("sha256=")), "empty digest rejected")
+  assert(is-null(::webhooks/parse-signature("not-prefixed")), "missing prefix rejected")
+  assert(is-null(::webhooks/parse-signature(null)))
+}
+
+test-verify-valid-sha256-and-sha1
+meta ["test"] fn () {
+  assert(::webhooks/verify-request(request-with(DECISION_BODY, DECISION_SHA256), SECRET))
+  assert(::webhooks/verify-request(request-with(DECISION_BODY, DECISION_SHA1), SECRET), "legacy sha1 accepted by default")
+  assert(::webhooks/verify-request(request-with(ACTION_BODY, ACTION_SHA256), SECRET))
+  assert(::webhooks/verify-request(request-with(ACTION_BODY, ACTION_SHA1), SECRET))
+  assert(::webhooks/verify-request(request-with(DECISION_BODY, uppercase(DECISION_SHA256)), SECRET), "uppercase header value accepted")
+
+  mixed-case {method: "POST", url: "/h", headers: {"X-Sift-Science-Signature": DECISION_SHA256}, body-raw: DECISION_BODY}
+  assert(::webhooks/verify-request(mixed-case, SECRET), "case-insensitive header lookup")
+}
+
+test-verify-tampered-and-wrong-secret
+meta ["test"] fn () {
+  tampered replace(DECISION_BODY, "soju12345", "other9999")
+  assert(not(::webhooks/verify-request(request-with(tampered, DECISION_SHA256), SECRET)), "tampered body rejected")
+  assert(not(::webhooks/verify-request(request-with(DECISION_BODY, replace(DECISION_SHA256, "3329", "3328")), SECRET)), "tampered digest rejected")
+  assert(not(::webhooks/verify-request(request-with(DECISION_BODY, DECISION_SHA256), "wrong-secret")), "wrong secret rejected")
+  assert(not(::webhooks/verify-request(request-with(DECISION_BODY, "sha256=zz-not-hex"), SECRET)), "garbage hex rejected")
+}
+
+test-verify-missing-empty-and-algorithm-restriction
+meta ["test"] fn () {
+  assert(not(::webhooks/verify-request(request-with(DECISION_BODY, null), SECRET)), "missing signature rejected")
+  assert(not(::webhooks/verify-request(request-with(DECISION_BODY, ""), SECRET)), "empty signature rejected")
+  assert(not(::webhooks/verify-request({method: "POST", url: "/h"}, SECRET)), "no headers rejected")
+  assert(not(::webhooks/verify-request(request-with(DECISION_BODY, EMPTY_SECRET_SHA256), "")), "empty secret fails closed")
+  assert(not(::webhooks/verify-request(request-with(DECISION_BODY, EMPTY_SECRET_SHA256), "   ")), "whitespace secret fails closed")
+
+  strict {algorithms: ["sha256"]}
+  assert(not(::webhooks/verify-request(request-with(DECISION_BODY, DECISION_SHA1), SECRET, strict)), "sha1 rejected when only sha256 allowed")
+  assert(::webhooks/verify-request(request-with(DECISION_BODY, DECISION_SHA256), SECRET, strict))
+}
+
+test-verify-non-ascii-and-raw-bytes
+meta ["test"] fn () {
+  assert(::webhooks/verify-signature(SECRET, UTF8_BODY, UTF8_SHA256), "UTF-8 Str body")
+  assert(::webhooks/verify-signature(SECRET, Bytes(UTF8_BODY), UTF8_SHA256), "UTF-8 Bytes body")
+
+  raw ::hot::hex/decode("7b2274696d65223a312c2278223a22a0ff227d")
+  req {
+    method: "POST",
+    url: "/h",
+    headers: {"x-sift-science-signature": "sha256=66f06f0313529a807257402f5a04ac9b10fe6833bdc5f0d90b987d40c4a17a68"},
+    body-raw: "lossy",
+    body-bytes: raw
+  }
+
+  assert(::webhooks/verify-request(req, SECRET), "raw body-bytes are preferred over lossy body-raw")
+}
+
+test-verify-replay-window
+meta ["test"] fn () {
+  // DECISION_BODY time is 1700000000000
+  assert(
+    ::webhooks/verify-request(
+      request-with(DECISION_BODY, DECISION_SHA256),
+      SECRET,
+      {max-age-seconds: 300, now-ms: 1700000120000}
+    ),
+    "2 minutes old within 5 minute window passes"
+  )
+  assert(
+    not(::webhooks/verify-request(
+      request-with(DECISION_BODY, DECISION_SHA256),
+      SECRET,
+      {max-age-seconds: 300, now-ms: 1700000400000}
+    )),
+    "stale replay beyond 5 minute window rejected"
+  )
+  assert(
+    not(::webhooks/verify-request(
+      request-with(DECISION_BODY, DECISION_SHA256),
+      SECRET,
+      {tolerance-ms: 60000, now-ms: 1699999900000}
+    )),
+    "future timestamp outside tolerance rejected"
+  )
+
+  no-time """{"entity":{"type":"user","id":"u1"},"decision":{"id":"block"}}"""
+  no-time-sig `sha256=${::hot::hmac/hmac-sha256(SECRET, no-time)}`
+  assert(
+    not(::webhooks/verify-request(
+      request-with(no-time, no-time-sig),
+      SECRET,
+      {max-age-seconds: 300, now-ms: 1700000000000}
+    )),
+    "missing payload time fails closed when replay window is configured"
+  )
+}
+
+// ============================================================================
+// Event parsing, construct-event & dedupe-key
+// ============================================================================
+
+test-parse-decision-and-action-events
+meta ["test"] fn () {
+  dec ::webhooks/parse-event(request-with(DECISION_BODY, DECISION_SHA256))
+  assert-eq("decision", dec.kind)
+  assert(is-null(dec.id))
+  assert-eq("user", dec.entity-type)
+  assert-eq("soju12345", dec.entity-id)
+  assert-eq("block_user_payment_abuse", dec.decision-id)
+  assert(is-null(dec.action-id))
+  assert-eq(1700000000000, dec.time)
+  assert-eq([], dec.triggers)
+  assert-eq("decision|user|soju12345|block_user_payment_abuse|1700000000000", ::webhooks/dedupe-key(dec))
+
+  act ::webhooks/parse-event(ACTION_BODY)
+  assert-eq("action", act.kind)
+  assert-eq("evt_99", act.id)
+  assert-eq("order", act.entity-type)
+  assert-eq("ord_42", act.entity-id)
+  assert-eq("hold_order", act.decision-id)
+  assert-eq("hold_order", act.action-id)
+  assert-eq(1700000005000, act.time)
+  assert-eq(1, length(act.triggers))
+  assert-eq("action|evt_99|order|ord_42|hold_order|1700000005000", ::webhooks/dedupe-key(act))
+
+  // dedupe-key also works on raw payload Maps directly
+  assert-eq(
+    "decision|user|soju12345|block_user_payment_abuse|1700000000000",
+    ::webhooks/dedupe-key(from-json(DECISION_BODY))
+  )
+
+  bad ::webhooks/parse-event("not json")
+  assert(is-null(bad.kind))
+  assert-eq({}, bad.payload)
+}
+
+test-construct-event
+meta ["test"] fn () {
+  ev ::webhooks/construct-event(request-with(DECISION_BODY, DECISION_SHA256), SECRET)
+  assert-eq("decision", ev.kind)
+  assert-eq("soju12345", ev.entity-id)
+  assert-eq("block_user_payment_abuse", ev.decision-id)
+
+  assert(is-err(::webhooks/construct-event(request-with(DECISION_BODY, "sha256=00"), SECRET)), "bad signature errs")
+
+  non-json "hello"
+  non-json-sig `sha256=${::hot::hmac/hmac-sha256(SECRET, non-json)}`
+  assert(is-err(::webhooks/construct-event(request-with(non-json, non-json-sig), SECRET)), "non-JSON body errs")
+}

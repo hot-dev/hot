@@ -1,0 +1,15 @@
+::hot::pkg ns
+
+hot.pkg.freshservice {
+  name: "hot.dev/freshservice",
+  version: "0.1.0",
+  hot-min-version: "3.0.2",
+  description: "Freshservice REST API v2 bindings for Hot. Change management (changes, CAB approvals with normalized approval parsing, tasks, and notes), tickets and service requests (CRUD, conversations, approvals), assets, problems, releases, agents, and requesters. HTTP Basic API-key auth, per-call credentials, RFC 5988 Link pagination, and PII-redacted errors.",
+  author: "Hot Dev",
+  email: "support@hot.dev",
+  license: "Apache-2.0",
+  tags: ["apps"],
+  deps: {},
+  src-paths: ["src/"],
+  test-paths: ["test/"]
+}

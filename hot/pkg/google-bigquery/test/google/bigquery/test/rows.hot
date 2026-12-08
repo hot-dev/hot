@@ -1,0 +1,306 @@
+::google::bigquery::test::rows ns
+meta ["test"]
+
+::rows ::google::bigquery::rows
+
+// ---------------------------------------------------------------------------
+// Scalar decoding
+// ---------------------------------------------------------------------------
+
+test-decode-scalars
+meta ["test"] fn () {
+    assert-eq("hello", ::rows/decode-value({name: "s", type: "STRING"}, "hello"))
+    assert-eq(true, ::rows/decode-value({name: "b1", type: "BOOL"}, "true"))
+    assert-eq(false, ::rows/decode-value({name: "b2", type: "BOOLEAN"}, "false"))
+    assert-eq(true, ::rows/decode-value({name: "b3", type: "BOOL"}, "TRUE"))
+    assert-eq(false, ::rows/decode-value({name: "b4", type: "BOOL"}, false))
+
+    // Full 64-bit INT64 / INTEGER
+    assert-eq(42, ::rows/decode-value({name: "i1", type: "INT64"}, "42"))
+    assert-eq(-99, ::rows/decode-value({name: "i2", type: "INTEGER"}, "-99"))
+    assert-eq(9007199254740993, ::rows/decode-value({name: "i3", type: "INT64"}, "9007199254740993"), "preserves integers above 2^53")
+    assert-eq(9223372036854775807, ::rows/decode-value({name: "i4", type: "INT64"}, "9223372036854775807"))
+    assert-eq(-9223372036854775808, ::rows/decode-value({name: "i5", type: "INT64"}, "-9223372036854775808"))
+    assert-eq("not-an-int", ::rows/decode-value({name: "i6", type: "INT64"}, "not-an-int"), "unparseable falls back safely")
+
+    // FLOAT64 / FLOAT including IEEE specials
+    f1 ::rows/decode-value({name: "f1", type: "FLOAT64"}, "3.14159")
+    assert(is-dec(f1))
+    assert-eq(Dec("3.14159"), f1)
+    assert-eq(Dec("0.0015"), ::rows/decode-value({name: "f2", type: "FLOAT"}, "1.5E-3"))
+    assert-eq("NaN", ::rows/decode-value({name: "f3", type: "FLOAT64"}, "NaN"))
+    assert-eq("Infinity", ::rows/decode-value({name: "f4", type: "FLOAT64"}, "Infinity"))
+    assert-eq("-Infinity", ::rows/decode-value({name: "f5", type: "FLOAT64"}, "-Infinity"))
+
+    // NUMERIC / BIGNUMERIC preserved as Dec with exact arbitrary precision
+    n1 ::rows/decode-value({name: "n1", type: "NUMERIC"}, "12345678901234567890.123456789")
+    assert(is-dec(n1), "NUMERIC decodes to Dec")
+    assert-eq(Dec("12345678901234567890.123456789"), n1)
+    bn ::rows/decode-value({name: "bn", type: "BIGNUMERIC"}, "99999999999999999999999999999999999999.999999999")
+    assert(is-dec(bn), "BIGNUMERIC decodes to Dec")
+    assert-eq(Dec("99999999999999999999999999999999999999.999999999"), bn)
+    neg-bn ::rows/decode-value({name: "neg_bn", type: "BIGNUMERIC"}, "-123456789012345678901234567890.000000001")
+    assert(is-dec(neg-bn))
+    assert-eq(Dec("-123456789012345678901234567890.000000001"), neg-bn)
+
+    // Temporal strings and bytes/geography
+    assert-eq("2026-04-15", ::rows/decode-value({name: "d", type: "DATE"}, "2026-04-15"))
+    assert-eq("2026-04-15T12:34:56.789012", ::rows/decode-value({name: "dt", type: "DATETIME"}, "2026-04-15T12:34:56.789012"))
+    assert-eq("12:34:56.789012", ::rows/decode-value({name: "t", type: "TIME"}, "12:34:56.789012"))
+    assert-eq("SGVsbG8=", ::rows/decode-value({name: "bin", type: "BYTES"}, "SGVsbG8="))
+    assert-eq("POINT(-97.7431 30.2672)", ::rows/decode-value({name: "geo", type: "GEOGRAPHY"}, "POINT(-97.7431 30.2672)"))
+}
+
+test-decode-timestamps
+meta ["test"] fn () {
+    ts {name: "ts", type: "TIMESTAMP"}
+    assert-eq("2023-11-14T22:13:20Z", ::rows/decode-value(ts, "1700000000"))
+    assert-eq("2023-11-14T22:13:20.123456Z", ::rows/decode-value(ts, "1.700000000123456E9"), "scientific notation epoch seconds")
+    assert-eq("2014-08-19T12:41:35.22Z", ::rows/decode-value(ts, "1408452095.22"))
+    assert-eq("1970-01-01T00:00:00Z", ::rows/decode-value(ts, "0"))
+    assert-eq("1969-12-31T23:59:59.75Z", ::rows/decode-value(ts, "-0.25"), "negative fractional epoch seconds")
+    assert-eq("2023-11-14T22:13:21Z", ::rows/decode-value(ts, "1700000000.9999999"), "microsecond rounding carry")
+    assert-eq("2023-11-14T22:13:20.123456Z", ::rows/decode-value(ts, "2023-11-14T22:13:20.123456Z"), "already ISO-8601 passes through")
+    assert-eq("1700000000123456", ::rows/decode-value(ts, "1700000000123456"), "int64 microseconds outside seconds range stay intact")
+}
+
+test-decode-json-and-nulls
+meta ["test"] fn () {
+    jf {name: "payload", type: "JSON"}
+    assert-eq({a: 1, b: [true, null]}, ::rows/decode-value(jf, """{"a":1,"b":[true,null]}"""))
+    assert-eq("plain", ::rows/decode-value(jf, "\"plain\""))
+    assert-eq("{bad", ::rows/decode-value(jf, "{bad"), "malformed JSON falls back to raw string")
+
+    // Nulls stay null across scalar, JSON, and RECORD types
+    assert(is-null(::rows/decode-value({name: "s", type: "STRING"}, null)))
+    assert(is-null(::rows/decode-value({name: "n", type: "INT64"}, null)))
+    assert(is-null(::rows/decode-value({name: "b", type: "BOOL"}, null)))
+    assert(is-null(::rows/decode-value({name: "d", type: "NUMERIC"}, null)))
+    assert(is-null(::rows/decode-value({name: "j", type: "JSON"}, null)))
+    assert(is-null(::rows/decode-value({name: "r", type: "RECORD", fields: [{name: "k", type: "STRING"}]}, null)))
+}
+
+// ---------------------------------------------------------------------------
+// REPEATED and nested STRUCT / RECORD decoding
+// ---------------------------------------------------------------------------
+
+test-decode-repeated-scalars
+meta ["test"] fn () {
+    tags-field {name: "tags", type: "STRING", mode: "REPEATED"}
+    assert-eq(["alpha", "beta"], ::rows/decode-value(tags-field, [{v: "alpha"}, {v: "beta"}]))
+    assert-eq([], ::rows/decode-value(tags-field, []))
+    assert-eq([], ::rows/decode-value(tags-field, null), "null REPEATED decodes to empty Vec")
+
+    nums-field {name: "scores", type: "INT64", mode: "REPEATED"}
+    assert-eq([10, 20, 30], ::rows/decode-value(nums-field, [{v: "10"}, {v: "20"}, {v: "30"}]))
+
+    decs-field {name: "amounts", type: "NUMERIC", mode: "REPEATED"}
+    assert-eq([Dec("1.25"), Dec("2.50")], ::rows/decode-value(decs-field, [{v: "1.25"}, {v: "2.50"}]))
+}
+
+test-decode-nested-struct-and-repeated-records
+meta ["test"] fn () {
+    schema {
+        fields: [
+            {name: "order_id", type: "INT64", mode: "REQUIRED"},
+            {name: "paid", type: "BOOL", mode: "NULLABLE"},
+            {name: "total", type: "NUMERIC", mode: "NULLABLE"},
+            {
+                name: "customer",
+                type: "RECORD",
+                mode: "NULLABLE",
+                fields: [
+                    {name: "name", type: "STRING"},
+                    {
+                        name: "address",
+                        type: "STRUCT",
+                        fields: [
+                            {name: "city", type: "STRING"},
+                            {name: "zip", type: "STRING"}
+                        ]
+                    }
+                ]
+            },
+            {
+                name: "items",
+                type: "RECORD",
+                mode: "REPEATED",
+                fields: [
+                    {name: "sku", type: "STRING"},
+                    {name: "qty", type: "INT64"},
+                    {name: "price", type: "NUMERIC"},
+                    {name: "tags", type: "STRING", mode: "REPEATED"}
+                ]
+            },
+            {name: "meta", type: "JSON", mode: "NULLABLE"}
+        ]
+    }
+
+    rows [
+        {
+            f: [
+                {v: "1001"},
+                {v: "true"},
+                {v: "149.95"},
+                {
+                    v: {
+                        f: [
+                            {v: "Ada Lovelace"},
+                            {v: {f: [{v: "London"}, {v: null}]}}
+                        ]
+                    }
+                },
+                {
+                    v: [
+                        {v: {f: [{v: "SKU-1"}, {v: "2"}, {v: "49.95"}, {v: [{v: "featured"}, {v: "sale"}]}]}},
+                        {v: {f: [{v: "SKU-2"}, {v: "1"}, {v: "50.05"}, {v: []}]}}
+                    ]
+                },
+                {v: """{"source":"web","retries":0}"""}
+            ]
+        },
+        {
+            f: [
+                {v: "1002"},
+                {v: null},
+                {v: null},
+                {v: null},
+                {v: []},
+                {v: null}
+            ]
+        }
+    ]
+
+    decoded ::rows/decode-rows(schema, rows)
+    assert-eq(2, length(decoded))
+
+    r0 decoded[0]
+    assert-eq(1001, r0.order_id)
+    assert-eq(true, r0.paid)
+    assert-eq(Dec("149.95"), r0.total)
+    assert-eq({name: "Ada Lovelace", address: {city: "London", zip: null}}, r0.customer)
+    assert-eq([
+        {sku: "SKU-1", qty: 2, price: Dec("49.95"), tags: ["featured", "sale"]},
+        {sku: "SKU-2", qty: 1, price: Dec("50.05"), tags: []}
+    ], r0.items)
+    assert-eq({source: "web", retries: 0}, r0.meta)
+
+    r1 decoded[1]
+    assert-eq(1002, r1.order_id)
+    assert(is-null(r1.paid))
+    assert(is-null(r1.total))
+    assert(is-null(r1.customer))
+    assert-eq([], r1.items)
+    assert(is-null(r1.meta))
+}
+
+test-decode-rows-edge-cases
+meta ["test"] fn () {
+    assert-eq([], ::rows/decode-rows(null, [{f: [{v: "1"}]}]))
+    assert-eq([], ::rows/decode-rows({fields: [{name: "a", type: "INT64"}]}, null))
+    assert-eq([], ::rows/decode-rows({fields: [{name: "a", type: "INT64"}]}, []))
+
+    // Short row and unnamed column
+    row ::rows/decode-row([{type: "INT64"}, {name: "b", type: "STRING"}], {f: [{v: "7"}]})
+    assert-eq({f0_: 7, b: null}, row)
+}
+
+// ---------------------------------------------------------------------------
+// Parameterized SQL builders
+// ---------------------------------------------------------------------------
+
+test-named-and-positional-scalar-parameters
+meta ["test"] fn () {
+    p1 ::rows/query-parameter("status", "STRING", "active")
+    assert-eq({name: "status", parameterType: {type: "STRING"}, parameterValue: {value: "active"}}, p1)
+
+    // Leading @ is stripped and legacy type names normalize
+    p2 ::rows/query-parameter("@min_age", "integer", 21)
+    assert-eq({name: "min_age", parameterType: {type: "INT64"}, parameterValue: {value: "21"}}, p2)
+
+    p3 ::rows/query-parameter("ok", "boolean", true)
+    assert-eq({name: "ok", parameterType: {type: "BOOL"}, parameterValue: {value: "true"}}, p3)
+
+    p4 ::rows/query-parameter("amount", "NUMERIC", Dec("123.4500"))
+    assert-eq({name: "amount", parameterType: {type: "NUMERIC"}, parameterValue: {value: "123.4500"}}, p4)
+
+    p5 ::rows/query-parameter("doc", "JSON", {k: "v"})
+    assert-eq({name: "doc", parameterType: {type: "JSON"}, parameterValue: {value: """{"k":"v"}"""}}, p5)
+
+    // SQL NULL uses empty object {} (no JSON null)
+    p-null ::rows/query-parameter("note", "STRING", null)
+    assert-eq({name: "note", parameterType: {type: "STRING"}, parameterValue: {}}, p-null)
+
+    // Positional omits name
+    pos ::rows/positional-parameter("FLOAT", 3.5)
+    assert-eq({parameterType: {type: "FLOAT64"}, parameterValue: {value: "3.5"}}, pos)
+    assert(not(in("name", keys(pos))))
+}
+
+test-array-and-struct-parameters
+meta ["test"] fn () {
+    arr ::rows/query-parameter("ids", "ARRAY<INT64>", [10, 20, 30])
+    assert-eq({
+        name: "ids",
+        parameterType: {type: "ARRAY", arrayType: {type: "INT64"}},
+        parameterValue: {arrayValues: [{value: "10"}, {value: "20"}, {value: "30"}]}
+    }, arr)
+
+    struct-type {
+        type: "STRUCT",
+        structTypes: [
+            {name: "name", type: "STRING"},
+            {name: "age", type: "INT64"},
+            {name: "tags", type: "ARRAY<STRING>"}
+        ]
+    }
+
+    arr-struct ::rows/query-parameter("users", {type: "ARRAY", arrayType: struct-type}, [
+        {name: "Alice", age: 30, tags: ["admin", "dev"]},
+        {name: "Bob", age: null, tags: []}
+    ])
+    assert-eq({
+        name: "users",
+        parameterType: {
+            type: "ARRAY",
+            arrayType: {
+                type: "STRUCT",
+                structTypes: [
+                    {name: "name", type: {type: "STRING"}},
+                    {name: "age", type: {type: "INT64"}},
+                    {name: "tags", type: {type: "ARRAY", arrayType: {type: "STRING"}}}
+                ]
+            }
+        },
+        parameterValue: {
+            arrayValues: [
+                {
+                    structValues: {
+                        name: {value: "Alice"},
+                        age: {value: "30"},
+                        tags: {arrayValues: [{value: "admin"}, {value: "dev"}]}
+                    }
+                },
+                {
+                    structValues: {
+                        name: {value: "Bob"},
+                        age: {},
+                        tags: {arrayValues: []}
+                    }
+                }
+            ]
+        }
+    }, arr-struct)
+}
+
+test-parameter-validation-errors
+meta ["test"] fn () {
+    assert(is-err(::rows/query-parameter("", "STRING", "x")))
+    assert(is-err(::rows/query-parameter("@", "STRING", "x")))
+    assert(is-err(::rows/query-parameter("x", "  ", "v")))
+    assert(is-err(::rows/query-parameter("x", {type: "ARRAY"}, [1])))
+    assert(is-err(::rows/query-parameter("x", {type: "STRUCT"}, {a: 1})))
+    assert(is-err(::rows/query-parameter("x", "ARRAY<INT64>", "not-a-vec")))
+    assert(is-err(::rows/query-parameter("x", {type: "STRUCT", structTypes: [{name: "a", type: "STRING"}]}, "not-a-map")))
+    assert(is-err(::rows/positional-parameter("", "x")))
+}

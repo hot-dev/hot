@@ -1,0 +1,220 @@
+::alloy::test::webhooks ns
+meta ["test"]
+
+::webhooks ::alloy::webhooks
+
+// Vectors generated independently with Python's hmac + hashlib + base64 modules:
+//   d = hmac.new(b"alloy_whsec_test_secret", body.encode("utf-8"), hashlib.sha256).digest()
+//   base64.b64encode(d).decode()  /  d.hex()
+SECRET "alloy_whsec_test_secret"
+
+EVAL_TS 1749218054258
+EVAL_BODY """{"request_token":"480aae3a-a850-4276-b3a2-e8698988e016","timestamp":1749218054258,"type":"create:evaluations:run_create","description":"Notify on Creating an Evaluation Manually","data":{"evaluation_token":"L-XFB1N2mw5aSzkQ89W39d","application_token":"1hEl73OxaY7cGX1B2pcsOUj8XuVit3Mf","entity_token":"P-Vc8WGJJ9Dgqu3Kk73OlX","external_entity_id":"ext-12345","status_code":201,"evaluation_status":"complete","outcome":"approved","outcome_reasons":[]}}"""
+EVAL_B64 "GYmgpfT1yoGaqGb7y5NCV14hbuosCqsltmKGunFuIyY="
+EVAL_HEX "1989a0a5f4f5ca819aa866fbcb9342575e216eea2c0aab25b66286ba716e2326"
+
+UTF8_TS 1749218100000
+UTF8_BODY """{"request_token":"req-utf8-99","timestamp":1749218100000,"type":"update:journeyapplications:live","data":{"journey_token":"J-kyb001","journey_application_token":"JA-app001","entity_token":"B-biz001","status":"completed","complete_outcome":"Approved","note":"José 日本"}}"""
+UTF8_B64 "Wuuc9ng8pnkKvlxlAWXlIpvQxqg7HN7O4v1AsJSnhP8="
+UTF8_HEX "5aeb9cf6783ca6790abe5c650165e5229bd0c6a83b1cdecee2fd40b094a784ff"
+
+request-with fn (header-name: Str, sig: Str, body: Str): Map {
+  {headers: assoc({}, header-name, sig), body-raw: body}
+}
+
+test-python-vectors-base64-and-hex-verify
+meta ["test"]
+fn () {
+  // Alloy's documented Base64 HMAC-SHA256 digest in Authorization header
+  assert(::webhooks/verify-signature(EVAL_B64, EVAL_BODY, SECRET), "independent Base64 HMAC-SHA256 verifies")
+  assert(::webhooks/verify-signature(EVAL_HEX, EVAL_BODY, SECRET), "independent Hex HMAC-SHA256 verifies")
+  assert(::webhooks/verify-signature(uppercase(EVAL_HEX), EVAL_BODY, SECRET), "uppercase Hex HMAC-SHA256 verifies")
+
+  assert(::webhooks/verify-request(request-with("Authorization", EVAL_B64, EVAL_BODY), SECRET, 300, EVAL_TS))
+  assert(::webhooks/verify-request(request-with("authorization", EVAL_B64, EVAL_BODY), SECRET, 300, EVAL_TS))
+  assert(::webhooks/verify-request(request-with("Alloy-Signature", EVAL_B64, EVAL_BODY), SECRET, 300, EVAL_TS))
+  assert(::webhooks/verify-request(request-with("X-Alloy-Signature", EVAL_HEX, EVAL_BODY), SECRET, 300, EVAL_TS))
+}
+
+test-extract-signature-ignores-basic-and-bearer
+meta ["test"]
+fn () {
+  assert-eq(EVAL_B64, ::webhooks/extract-signature({Authorization: EVAL_B64}))
+  assert-eq(EVAL_HEX, ::webhooks/extract-signature({"X-Alloy-Signature": EVAL_HEX, Authorization: "Basic d2Y6c2Vj"}))
+  assert-eq("sig1", ::webhooks/extract-signature({"Alloy-Signature": "sig1", "X-Alloy-Signature": "sig2"}))
+  assert(is-null(::webhooks/extract-signature({Authorization: "Basic d2Y6c2Vj"})), "Basic auth is not an HMAC signature")
+  assert(is-null(::webhooks/extract-signature({Authorization: "Bearer tok123"})), "Bearer auth is not an HMAC signature")
+  assert(is-null(::webhooks/extract-signature({})))
+}
+
+test-bytes-and-utf8-body
+meta ["test"]
+fn () {
+  req {headers: {authorization: EVAL_B64}, body-raw: "ignored-when-bytes-present", body-bytes: Bytes(EVAL_BODY)}
+  assert(::webhooks/verify-request(req, SECRET, 300, EVAL_TS), "body-bytes take precedence in raw-body")
+
+  assert(::webhooks/verify-signature(UTF8_B64, UTF8_BODY, SECRET), "UTF-8 Str verifies with Base64")
+  assert(::webhooks/verify-signature(UTF8_B64, Bytes(UTF8_BODY), SECRET), "UTF-8 Bytes verifies with Base64")
+  assert(::webhooks/verify-signature(UTF8_HEX, UTF8_BODY, SECRET), "UTF-8 Str verifies with Hex")
+  assert(::webhooks/verify-signature(UTF8_HEX, Bytes(UTF8_BODY), SECRET), "UTF-8 Bytes verifies with Hex")
+}
+
+test-tamper-wrong-secret-and-missing-headers-fail
+meta ["test"]
+fn () {
+  tampered replace(EVAL_BODY, "approved", "denied")
+  assert-eq("bad-signature", ::webhooks/verification-failure(request-with("Authorization", EVAL_B64, tampered), SECRET, 300, EVAL_TS))
+  assert(not(::webhooks/verify-request(request-with("Authorization", EVAL_B64, tampered), SECRET, 300, EVAL_TS)))
+
+  assert-eq("bad-signature", ::webhooks/verification-failure(request-with("Authorization", EVAL_B64, EVAL_BODY), "wrong_secret", 300, EVAL_TS))
+  assert-eq("missing-signature", ::webhooks/verification-failure({headers: {}, body-raw: EVAL_BODY}, SECRET, 300, EVAL_TS))
+  assert-eq("missing-signature", ::webhooks/verification-failure(request-with("Authorization", "", EVAL_BODY), SECRET, 300, EVAL_TS))
+  assert-eq("missing-signature", ::webhooks/verification-failure(request-with("Authorization", "Basic d2Y6c2Vj", EVAL_BODY), SECRET, 300, EVAL_TS))
+  assert-eq("missing-signature", ::webhooks/verification-failure(request-with("X-Other-Header", EVAL_B64, EVAL_BODY), SECRET, 300, EVAL_TS))
+  assert-eq("bad-signature", ::webhooks/verification-failure(request-with("Authorization", "not-valid!!!", EVAL_BODY), SECRET, 300, EVAL_TS))
+}
+
+test-empty-secret-fails-closed
+meta ["test"]
+fn () {
+  assert(not(::webhooks/verify-signature(EVAL_B64, EVAL_BODY, "")), "empty secret fails closed")
+  assert(not(::webhooks/verify-signature(EVAL_B64, EVAL_BODY, "   ")), "blank secret fails closed")
+  assert-eq("no-secret", ::webhooks/verification-failure(request-with("Authorization", EVAL_B64, EVAL_BODY), "", 300, EVAL_TS))
+  assert-eq("no-secret", ::webhooks/verification-failure(request-with("Authorization", EVAL_B64, EVAL_BODY), null, 300, EVAL_TS))
+  assert(not(::webhooks/verify-request(request-with("Authorization", EVAL_B64, EVAL_BODY), "", 300, EVAL_TS)))
+}
+
+test-timestamp-parsing-and-replay-window
+meta ["test"]
+fn () {
+  assert-eq(1749218054258, ::webhooks/parse-timestamp-ms(1749218054258))
+  assert-eq(1749218054258, ::webhooks/parse-timestamp-ms("1749218054258"))
+  assert-eq(1749218054000, ::webhooks/parse-timestamp-ms(1749218054))
+  assert-eq(1749218054000, ::webhooks/parse-timestamp-ms("1749218054"))
+  assert-eq(1780326120000, ::webhooks/parse-timestamp-ms("2026-06-01T15:02:00Z"))
+  assert(is-null(::webhooks/parse-timestamp-ms(0)))
+  assert(is-null(::webhooks/parse-timestamp-ms(-5)))
+  assert(is-null(::webhooks/parse-timestamp-ms("not-a-timestamp")))
+
+  req request-with("Authorization", EVAL_B64, EVAL_BODY)
+  // Within 300s window passes (exact boundary included)
+  assert(is-null(::webhooks/verification-failure(req, SECRET, 300, add(EVAL_TS, 300000))))
+  assert(is-null(::webhooks/verification-failure(req, SECRET, 300, sub(EVAL_TS, 300000))))
+
+  // 301s past or 301s future fails with "stale"
+  assert-eq("stale", ::webhooks/verification-failure(req, SECRET, 300, add(EVAL_TS, 301000)))
+  assert-eq("stale", ::webhooks/verification-failure(req, SECRET, 300, sub(EVAL_TS, 301000)))
+  assert(not(::webhooks/verify-request(req, SECRET, 300, add(EVAL_TS, 600000))))
+
+  // tolerance <= 0 disables age check for fixture replay
+  assert(::webhooks/verify-request(req, SECRET, 0, add(EVAL_TS, 999999999)))
+
+  // Signed malformed timestamp fails with "bad-timestamp"
+  bad-ts-body """{"type":"evaluation_outcome_change","timestamp":"not-a-date","data":{"evaluation_token":"S-1"}}"""
+  bad-ts-sig ::hot::base64/encode(::hot::hmac/hmac-sha256-bytes(SECRET, bad-ts-body))
+  assert-eq("bad-timestamp", ::webhooks/verification-failure(request-with("Authorization", bad-ts-sig, bad-ts-body), SECRET, 300, EVAL_TS))
+
+  // Signed payload without timestamp still passes signature check
+  no-ts-body """{"type":"entity_review_created","data":{"entity_token":"P-1","review_token":"r-1","status":"pending"}}"""
+  no-ts-sig ::hot::base64/encode(::hot::hmac/hmac-sha256-bytes(SECRET, no-ts-body))
+  assert(::webhooks/verify-request(request-with("Authorization", no-ts-sig, no-ts-body), SECRET, 300, EVAL_TS))
+}
+
+test-parse-event-and-construct-event
+meta ["test"]
+fn () {
+  ev ::webhooks/construct-event(request-with("Authorization", EVAL_B64, EVAL_BODY), SECRET, 300, EVAL_TS)
+  assert-eq("480aae3a-a850-4276-b3a2-e8698988e016", ev.request-token)
+  assert-eq("create:evaluations:run_create", ev.type)
+  assert-eq("Notify on Creating an Evaluation Manually", ev.description)
+  assert-eq(EVAL_TS, ev.timestamp)
+  assert-eq("L-XFB1N2mw5aSzkQ89W39d", ev.evaluation-token)
+  assert-eq("1hEl73OxaY7cGX1B2pcsOUj8XuVit3Mf", ev.application-token)
+  assert-eq("P-Vc8WGJJ9Dgqu3Kk73OlX", ev.entity-token)
+  assert-eq("ext-12345", ev.external-entity-id)
+  assert-eq("complete", ev.status)
+  assert-eq("approved", ev.outcome)
+  assert-eq([], ev.outcome-reasons)
+
+  // Journey UTF-8 event
+  journey-ev ::webhooks/construct-event(request-with("X-Alloy-Signature", UTF8_B64, UTF8_BODY), SECRET, 300, UTF8_TS)
+  assert-eq("update:journeyapplications:live", journey-ev.type)
+  assert-eq("J-kyb001", journey-ev.journey-token)
+  assert-eq("JA-app001", journey-ev.journey-application-token)
+  assert-eq("B-biz001", journey-ev.entity-token)
+  assert-eq("completed", journey-ev.status)
+  assert-eq("Approved", journey-ev.complete-outcome)
+  assert-eq("José 日本", journey-ev.data.note)
+
+  // Review event
+  review-ev ::webhooks/parse-event({
+    type: "entity_review_created",
+    timestamp: 1749218200000,
+    data: {entity_token: "P-9", review_token: "r-77", status: "approved"}
+  })
+  assert-eq("entity_review_created", review-ev.type)
+  assert-eq("P-9", review-ev.entity-token)
+  assert-eq("r-77", review-ev.review-token)
+  assert-eq("approved", review-ev.status)
+
+  // Stale replay and bad signature return descriptive Err
+  stale-err ::webhooks/construct-event(request-with("Authorization", EVAL_B64, EVAL_BODY), SECRET, 300, add(EVAL_TS, 500000))
+  assert(is-err(stale-err))
+  assert(contains(Str(err-value(stale-err)), "stale"))
+
+  bad-sig-err ::webhooks/construct-event(request-with("Authorization", "AAAA", EVAL_BODY), SECRET, 300, EVAL_TS)
+  assert(is-err(bad-sig-err))
+  assert(contains(Str(err-value(bad-sig-err)), "bad-signature"))
+
+  // Signed non-JSON body returns Err
+  not-json-sig ::hot::base64/encode(::hot::hmac/hmac-sha256-bytes(SECRET, "not-json"))
+  assert(is-err(::webhooks/construct-event(request-with("Authorization", not-json-sig, "not-json"), SECRET, 0, EVAL_TS)))
+
+  // Garbage into parse-event returns safe nulls
+  garbage ::webhooks/parse-event("not-json")
+  assert(is-null(garbage.type))
+  assert(is-null(garbage.evaluation-token))
+}
+
+test-dedupe-key
+meta ["test"]
+fn () {
+  ev ::webhooks/parse-event(EVAL_BODY)
+  assert-eq("create:evaluations:run_create|480aae3a-a850-4276-b3a2-e8698988e016", ::webhooks/dedupe-key(ev))
+  assert-eq(::webhooks/dedupe-key(ev), ::webhooks/dedupe-key(from-json(EVAL_BODY)), "raw and parsed share dedupe key")
+
+  // Event without request_token hashes stably over resource tokens + status + outcome + timestamp
+  no-req ::webhooks/parse-event({
+    type: "evaluation_outcome_change",
+    timestamp: 1749218054258,
+    data: {evaluation_token: "L-1", entity_token: "P-1", evaluation_status: "complete", outcome: "approved"}
+  })
+  assert-eq("evaluation_outcome_change|L-1|P-1|complete|approved|1749218054258", ::webhooks/dedupe-key(no-req))
+
+  denied ::webhooks/parse-event({
+    type: "evaluation_outcome_change",
+    timestamp: 1749218054258,
+    data: {evaluation_token: "L-1", entity_token: "P-1", evaluation_status: "complete", outcome: "denied"}
+  })
+  assert(ne(::webhooks/dedupe-key(no-req), ::webhooks/dedupe-key(denied)), "distinct outcomes produce distinct keys")
+}
+
+test-verify-request-uses-ctx-webhook-secret
+meta ["test"]
+fn () {
+  now-ms ::hot::time/epoch-millis(::hot::time/now())
+  fresh-body to-json({
+    request_token: "req-ctx-live-1",
+    timestamp: now-ms,
+    type: "evaluation_outcome_change",
+    data: {evaluation_token: "S-live1", entity_token: "P-live1", outcome: "Approved"}
+  })
+  fresh-sig ::hot::base64/encode(::hot::hmac/hmac-sha256-bytes(SECRET, fresh-body))
+
+  ::hot::ctx/set({"alloy.webhook.secret": SECRET})
+  assert(::webhooks/verify-request(request-with("Authorization", fresh-sig, fresh-body)), "1-arity verify-request reads alloy.webhook.secret")
+  ev ::webhooks/construct-event(request-with("Authorization", fresh-sig, fresh-body))
+  assert-eq("evaluation_outcome_change", ev.type)
+  assert-eq("S-live1", ev.evaluation-token)
+  ::hot::ctx/set({"alloy.webhook.secret": null})
+}

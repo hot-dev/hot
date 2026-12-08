@@ -7,8 +7,11 @@ meta {
     Covers applicants (create, fetch by id or `externalUserId`, review
     status, level changes, ID document upload, reset, request a check,
     tags, notes), WebSDK access tokens and verification links, company
-    applicants and their beneficiaries, transaction monitoring and
-    Travel Rule submissions, webhook digest verification, and a helper
+    applicants and their beneficiaries, transaction monitoring (KYT),
+    Travel Rule (`::sumsub::travel-rule`: VASP directory, transfer
+    submission and search, wallet ownership confirmation/rejection,
+    on-chain hash and wallet updates, cancellation, Travel Rule WebSDK,
+    and Wallet Address Book), webhook digest verification, and a helper
     that turns a review into approved / declined / pending.
 
     **Setup**: context variables

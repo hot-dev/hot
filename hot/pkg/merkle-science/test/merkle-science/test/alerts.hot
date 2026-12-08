@@ -1,0 +1,133 @@
+::merkle-science::test::alerts ns
+meta ["test"]
+
+::alerts ::merkle-science::alerts
+::ms ::merkle-science
+
+// ============================================================================
+// Request builders
+// ============================================================================
+
+test-alert-request-builders
+meta ["test"] fn () {
+    list-spec ::alerts/list-alerts-request({status: [2772, 2773], level: [4, 5], identifier: null})
+    assert-eq("GET", list-spec.method)
+    assert-eq("/addresses/alerts/", list-spec.path)
+    assert-eq({status: [2772, 2773], level: [4, 5]}, list-spec.query)
+    assert-eq("?status=2772%2C2773&level=4%2C5", ::merkle-science::api/query-string(list-spec.query))
+    assert(is-null(list-spec.body))
+
+    default-list ::alerts/list-alerts-request()
+    assert-eq({}, default-list.query)
+
+    statuses ::alerts/list-alert-statuses-request()
+    assert-eq("GET", statuses.method)
+    assert-eq("/alert-statuses/", statuses.path)
+}
+
+test-resolve-alerts-request
+meta ["test"] fn () {
+    by-id ::alerts/resolve-alerts-request({id: "43e1cde3-5a75-46b1-b0fd-cce3f1439de7", type: null})
+    assert-eq("POST", by-id.method)
+    assert-eq("/addresses/alerts/resolve/", by-id.path)
+    assert-eq({id: "43e1cde3-5a75-46b1-b0fd-cce3f1439de7"}, by-id.body)
+
+    by-addr ::alerts/resolve-alerts-request({identifier: " 0x0000000000000000000000000000000000000001 ", blockchain: "1"})
+    assert-eq({identifier: "0x0000000000000000000000000000000000000001", blockchain: 1}, by-addr.body)
+
+    by-customer ::alerts/resolve-alerts-request({customer_id: "user_42", type: 1})
+    assert-eq({customer_id: "user_42", type: 1}, by-customer.body)
+
+    assert(is-err(::alerts/resolve-alerts-request({})), "empty body would resolve every alert")
+    assert(is-err(::alerts/resolve-alerts-request({id: null})), "all-null body rejected")
+    assert(is-err(::alerts/resolve-alerts-request({id: ""})), "blank id rejected")
+    assert(is-err(::alerts/resolve-alerts-request({id: "   "})), "whitespace id rejected")
+    assert(is-err(::alerts/resolve-alerts-request({status: "resolved"})), "undocumented fields rejected")
+
+    // Half-specified pairs and invalid values must be rejected before sending
+    assert(is-err(::alerts/resolve-alerts-request({identifier: "0x0000000000000000000000000000000000000001"})), "identifier without blockchain rejected")
+    assert(is-err(::alerts/resolve-alerts-request({blockchain: 1})), "blockchain without identifier rejected")
+    assert(is-err(::alerts/resolve-alerts-request({identifier: "   ", blockchain: 1})), "blank identifier rejected")
+    bad-addr ::alerts/resolve-alerts-request({identifier: "0xbad address", blockchain: 1})
+    assert(is-err(bad-addr), "whitespace in identifier rejected")
+    assert(not(contains(Str(err-value(bad-addr)), "0xbad")), "validation err never echoes address")
+    assert(is-err(::alerts/resolve-alerts-request({identifier: "0x0000000000000000000000000000000000000001", blockchain: -1})), "invalid blockchain rejected")
+    assert(is-err(::alerts/resolve-alerts-request({customer_id: "user_42"})), "customer_id without type rejected")
+    assert(is-err(::alerts/resolve-alerts-request({type: 1})), "type without customer_id rejected")
+    assert(is-err(::alerts/resolve-alerts-request({customer_id: "   ", type: 1})), "blank customer_id rejected")
+    assert(is-err(::alerts/resolve-alerts-request({customer_id: "user_42", type: "  "})), "blank type rejected")
+    assert(is-err(::alerts/resolve-alerts-request({id: "43e1cde3-5a75-46b1-b0fd-cce3f1439de7", blockchain: 1})), "partial pair alongside id rejected")
+}
+
+// ============================================================================
+// Alert parsing and status predicates
+// ============================================================================
+
+test-parse-alert-documented-shape
+meta ["test"] fn () {
+    // Shape of a GET /addresses/alerts/ result item
+    direct ::alerts/parse-alert({
+        id: "43e1cde3-5a75-46b1-b0fd-cce3f1439de7",
+        level: 5,
+        level_verbose: "Critical",
+        status: 2774,
+        status_verbose: "Escalated",
+        customer_id: null,
+        rule_triggered: "Sanctions",
+        policy_category: 1,
+        policy_category_verbose: "Source of Funds",
+        risk_types: [2],
+        risk_type_verboses: ["Outgoing"],
+        description: ["This address has directly sent payments to the actor with type Sanctions"],
+        identifier: "rh6WxFDw25aJoKhMyH9YhzEX6w5Af4J8cT",
+        blockchain: 4,
+        type: null,
+        action: "block"
+    })
+    assert-eq("43e1cde3-5a75-46b1-b0fd-cce3f1439de7", direct.id)
+    assert-eq(2774, direct.status)
+    assert-eq("Escalated", direct.status-verbose)
+    assert-eq(5, direct.level-code)
+    assert-eq("critical", direct.risk-level)
+    assert-eq("Sanctions", direct.rule-triggered)
+    assert-eq("Source of Funds", direct.policy-category)
+    assert-eq(["Outgoing"], direct.risk-types)
+    assert-eq(4, direct.blockchain)
+    assert-eq("block", direct.action)
+    assert(direct.open)
+    assert(not(direct.closed))
+    assert(direct.is-high-risk)
+    assert-eq(direct, ::ms/parse-alert(direct.raw))
+
+    // Unwraps a webhook envelope with event_type + data
+    wrapped ::alerts/parse-alert({
+        event_type: "alert",
+        data: {id: "a_88", status: 1, status_verbose: "Resolved", level: 1, level_verbose: "Info", identifier: "0xdeadbeef", blockchain: 1}
+    })
+    assert-eq("a_88", wrapped.id)
+    assert-eq("info", wrapped.risk-level)
+    assert-eq(1, wrapped.level-code)
+    assert-eq("0xdeadbeef", wrapped.identifier)
+    assert(not(wrapped.open))
+    assert(wrapped.closed)
+    assert(not(wrapped.is-high-risk))
+}
+
+test-alert-status-predicates
+meta ["test"] fn () {
+    assert(::alerts/is-alert-open({status: 2772, status_verbose: "Open"}))
+    assert(::alerts/is-alert-open({status: 2773, status_verbose: "In Review"}))
+    assert(::alerts/is-alert-open({status: 2774, status_verbose: "Escalated"}))
+    assert(not(::alerts/is-alert-open({status: 2776, status_verbose: "Resolved"})))
+    assert(not(::alerts/is-alert-open({status: 2772})), "a bare status id has no name to judge")
+    assert(not(::alerts/is-alert-open({})))
+
+    assert(::alerts/is-alert-closed({status: 2776, status_verbose: "Resolved"}))
+    assert(::alerts/is-alert-closed({status: 2775, status_verbose: "No Action Required"}))
+    assert(not(::alerts/is-alert-closed({status: 2772, status_verbose: "Open"})))
+
+    inactive ::alerts/parse-alert({status: 2777, status_verbose: "Inactive"})
+    assert(not(inactive.open))
+    assert(not(inactive.closed))
+    assert(::alerts/is-alert-open(::alerts/parse-alert({status_verbose: "Open"})), "parsed alerts work too")
+}

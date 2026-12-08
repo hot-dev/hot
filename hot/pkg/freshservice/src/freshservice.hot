@@ -1,0 +1,801 @@
+::freshservice ns
+meta {
+    doc: """
+    Freshservice REST API v2 bindings for Hot (`https://{domain}.freshservice.com/api/v2/...`).
+
+    - `::freshservice::changes` — ITIL Change Management: list, read, create,
+      update, and delete changes; list, request, inspect, and normalize CAB
+      approvals (`parse-approval`); list change tasks and notes
+    - `::freshservice::tickets` — Tickets & Service Requests (list, CRUD,
+      conversations, ticket approvals), CMDB assets, ITIL problems & releases,
+      agents, and requesters
+    - `::freshservice::api` — credential resolution, HTTP Basic auth,
+      PII-redacted `HttpError` with `Retry-After` and rate-limit headers,
+      RFC 5988 `Link` pagination, and the `call` escape hatch
+
+    **Setup**: set context variables (or pass per-call `{domain, api-key}` /
+    `{base-url, api-key}` in any function's trailing `opts` Map):
+    - `freshservice.domain`: your Freshservice subdomain (e.g. `"acme"` or
+      `"acme.freshservice.com"`)
+    - `freshservice.api.key`: your Freshservice API key (Profile Settings ->
+      API Key), sent as `Authorization: Basic base64("{api-key}:X")`
+    - `freshservice.base.url`: optional explicit base URL override (for custom
+      domains, regional hosts, or local test servers)
+
+    **Quick start**
+
+    ```hot
+    ::fs ::freshservice
+    ::changes ::freshservice::changes
+
+    change ::changes/create-change({
+      subject: "Upgrade production PostgreSQL to 16.5",
+      description: "<p>Apply minor security release during maintenance window.</p>",
+      status: ::fs/CHANGE_STATUS_AWAITING_APPROVAL,
+      priority: ::fs/PRIORITY_MEDIUM,
+      impact: ::fs/IMPACT_MEDIUM,
+      risk: ::fs/RISK_LOW,
+      change_type: ::fs/CHANGE_TYPE_STANDARD,
+      planned_start_date: "2026-06-10T18:00:00Z",
+      planned_end_date: "2026-06-10T20:00:00Z"
+    })
+    ::changes/request-approval(change.id, {
+      approver_id: 45000123456,
+      approval_type: ::fs/APPROVAL_TYPE_EVERYONE
+    })
+    approvals map(::changes/list-approvals(change.id).items, ::changes/parse-approval)
+    ```
+    """
+}
+
+::api ::freshservice::api
+::changes ::freshservice::changes
+::tickets ::freshservice::tickets
+
+// ---------------------------------------------------------------------------
+// Change status codes (Freshservice REST API v2 defaults)
+// ---------------------------------------------------------------------------
+
+CHANGE_STATUS_OPEN
+meta {
+    doc: """Freshservice change status code for Open (`1`)."""
+}
+1
+
+CHANGE_STATUS_PLANNING
+meta {
+    doc: """Freshservice change status code for Planning (`2`)."""
+}
+2
+
+CHANGE_STATUS_AWAITING_APPROVAL
+meta {
+    doc: """Freshservice change status code for Awaiting Approval (`3`)."""
+}
+3
+
+CHANGE_STATUS_PENDING_RELEASE
+meta {
+    doc: """Freshservice change status code for Pending Release (`4`)."""
+}
+4
+
+CHANGE_STATUS_PENDING_REVIEW
+meta {
+    doc: """Freshservice change status code for Pending Review (`5`)."""
+}
+5
+
+CHANGE_STATUS_CLOSED
+meta {
+    doc: """Freshservice change status code for Closed (`6`)."""
+}
+6
+
+CHANGE_STATUSES
+meta {
+    doc: """Map of default Freshservice change status names to numeric API codes (`{open: 1, planning: 2, awaiting_approval: 3, pending_release: 4, pending_review: 5, closed: 6}`)."""
+}
+{open: 1, planning: 2, awaiting_approval: 3, pending_release: 4, pending_review: 5, closed: 6}
+
+// ---------------------------------------------------------------------------
+// Priority, impact, risk, and change type codes
+// ---------------------------------------------------------------------------
+
+PRIORITY_LOW
+meta {
+    doc: """Freshservice priority code for Low (`1`)."""
+}
+1
+
+PRIORITY_MEDIUM
+meta {
+    doc: """Freshservice priority code for Medium (`2`)."""
+}
+2
+
+PRIORITY_HIGH
+meta {
+    doc: """Freshservice priority code for High (`3`)."""
+}
+3
+
+PRIORITY_URGENT
+meta {
+    doc: """Freshservice priority code for Urgent (`4`)."""
+}
+4
+
+PRIORITIES
+meta {
+    doc: """Map of Freshservice priority names to numeric API codes (`{low: 1, medium: 2, high: 3, urgent: 4}`)."""
+}
+{low: 1, medium: 2, high: 3, urgent: 4}
+
+IMPACT_LOW
+meta {
+    doc: """Freshservice impact code for Low (`1`)."""
+}
+1
+
+IMPACT_MEDIUM
+meta {
+    doc: """Freshservice impact code for Medium (`2`)."""
+}
+2
+
+IMPACT_HIGH
+meta {
+    doc: """Freshservice impact code for High (`3`)."""
+}
+3
+
+IMPACTS
+meta {
+    doc: """Map of Freshservice impact names to numeric API codes (`{low: 1, medium: 2, high: 3}`)."""
+}
+{low: 1, medium: 2, high: 3}
+
+RISK_LOW
+meta {
+    doc: """Freshservice change risk code for Low (`1`)."""
+}
+1
+
+RISK_MEDIUM
+meta {
+    doc: """Freshservice change risk code for Medium (`2`)."""
+}
+2
+
+RISK_HIGH
+meta {
+    doc: """Freshservice change risk code for High (`3`)."""
+}
+3
+
+RISK_VERY_HIGH
+meta {
+    doc: """Freshservice change risk code for Very High (`4`)."""
+}
+4
+
+RISKS
+meta {
+    doc: """Map of Freshservice change risk names to numeric API codes (`{low: 1, medium: 2, high: 3, very_high: 4}`)."""
+}
+{low: 1, medium: 2, high: 3, very_high: 4}
+
+CHANGE_TYPE_MINOR
+meta {
+    doc: """Freshservice change type code for Minor (`1`)."""
+}
+1
+
+CHANGE_TYPE_STANDARD
+meta {
+    doc: """Freshservice change type code for Standard (`2`)."""
+}
+2
+
+CHANGE_TYPE_MAJOR
+meta {
+    doc: """Freshservice change type code for Major (`3`)."""
+}
+3
+
+CHANGE_TYPE_EMERGENCY
+meta {
+    doc: """Freshservice change type code for Emergency (`4`)."""
+}
+4
+
+CHANGE_TYPES
+meta {
+    doc: """Map of Freshservice change type names to numeric API codes (`{minor: 1, standard: 2, major: 3, emergency: 4}`)."""
+}
+{minor: 1, standard: 2, major: 3, emergency: 4}
+
+// ---------------------------------------------------------------------------
+// Approval status & voting type codes
+// ---------------------------------------------------------------------------
+
+APPROVAL_REQUESTED
+meta {
+    doc: """Freshservice approval status code for Requested / Pending (`0`)."""
+}
+0
+
+APPROVAL_APPROVED
+meta {
+    doc: """Freshservice approval status code for Approved (`1`)."""
+}
+1
+
+APPROVAL_REJECTED
+meta {
+    doc: """Freshservice approval status code for Rejected (`2`)."""
+}
+2
+
+APPROVAL_CANCELLED
+meta {
+    doc: """Freshservice approval status code for Cancelled (`3`)."""
+}
+3
+
+APPROVAL_NOT_REQUESTED
+meta {
+    doc: """Freshservice approval status code for Not Requested (`4`)."""
+}
+4
+
+APPROVAL_STATUSES
+meta {
+    doc: """Map of Freshservice approval status names to numeric API codes (`{requested: 0, approved: 1, rejected: 2, cancelled: 3, not_requested: 4}`)."""
+}
+{requested: 0, approved: 1, rejected: 2, cancelled: 3, not_requested: 4}
+
+APPROVAL_TYPE_EVERYONE
+meta {
+    doc: """Freshservice approval voting rule code for Everyone must approve (`1`)."""
+}
+1
+
+APPROVAL_TYPE_ANYONE
+meta {
+    doc: """Freshservice approval voting rule code for Anyone can approve (`2`)."""
+}
+2
+
+APPROVAL_TYPE_MAJORITY
+meta {
+    doc: """Freshservice approval voting rule code for Majority must approve (`3`)."""
+}
+3
+
+APPROVAL_TYPE_FIRST_RESPONDER
+meta {
+    doc: """Freshservice approval voting rule code for First Responder decides (`4`)."""
+}
+4
+
+APPROVAL_TYPES
+meta {
+    doc: """Map of Freshservice approval voting rule names to numeric API codes (`{everyone: 1, anyone: 2, majority: 3, first_responder: 4}`)."""
+}
+{everyone: 1, anyone: 2, majority: 3, first_responder: 4}
+
+// ---------------------------------------------------------------------------
+// Ticket status & urgency codes
+// ---------------------------------------------------------------------------
+
+TICKET_STATUS_OPEN
+meta {
+    doc: """Freshservice ticket status code for Open (`2`)."""
+}
+2
+
+TICKET_STATUS_PENDING
+meta {
+    doc: """Freshservice ticket status code for Pending (`3`)."""
+}
+3
+
+TICKET_STATUS_RESOLVED
+meta {
+    doc: """Freshservice ticket status code for Resolved (`4`)."""
+}
+4
+
+TICKET_STATUS_CLOSED
+meta {
+    doc: """Freshservice ticket status code for Closed (`5`)."""
+}
+5
+
+TICKET_STATUSES
+meta {
+    doc: """Map of default Freshservice ticket status names to numeric API codes (`{open: 2, pending: 3, resolved: 4, closed: 5}`)."""
+}
+{open: 2, pending: 3, resolved: 4, closed: 5}
+
+URGENCY_LOW
+meta {
+    doc: """Freshservice ticket urgency code for Low (`1`)."""
+}
+1
+
+URGENCY_MEDIUM
+meta {
+    doc: """Freshservice ticket urgency code for Medium (`2`)."""
+}
+2
+
+URGENCY_HIGH
+meta {
+    doc: """Freshservice ticket urgency code for High (`3`)."""
+}
+3
+
+URGENCIES
+meta {
+    doc: """Map of Freshservice ticket urgency names to numeric API codes (`{low: 1, medium: 2, high: 3}`)."""
+}
+{low: 1, medium: 2, high: 3}
+
+// ---------------------------------------------------------------------------
+// API constants
+// ---------------------------------------------------------------------------
+
+API_PREFIX
+meta {
+    doc: """Freshservice REST API v2 path prefix (`"/api/v2"`)."""
+}
+
+::api/API_PREFIX
+
+DEFAULT_PER_PAGE
+meta {
+    doc: """Freshservice default page size for list endpoints (`30`)."""
+}
+
+::api/DEFAULT_PER_PAGE
+
+MAX_PER_PAGE
+meta {
+    doc: """Freshservice maximum page size for list endpoints (`100`)."""
+}
+
+::api/MAX_PER_PAGE
+
+DEFAULT_MAX_ITEMS
+meta {
+    doc: """Default maximum items collected by `list-all-*` helpers (`1000`)."""
+}
+
+::api/DEFAULT_MAX_ITEMS
+
+// ---------------------------------------------------------------------------
+// Top-level re-exports
+// ---------------------------------------------------------------------------
+
+call
+meta {
+    doc: """
+    Escape hatch for any Freshservice REST API v2 endpoint (alias of `::freshservice::api/call`).
+
+    **Example**
+
+    ```hot
+    ::freshservice/call("GET", "/departments")
+    ```
+    """
+}
+
+::api/call
+
+list-changes
+meta {
+    doc: """
+    Fetch one page of Freshservice changes (alias of `::freshservice::changes/list-changes`).
+
+    **Example**
+
+    ```hot
+    ::freshservice/list-changes({per_page: 50})
+    ```
+    """
+}
+
+::changes/list-changes
+
+list-all-changes
+meta {
+    doc: """
+    Collect up to `limit` Freshservice changes across Link pages (alias of `::freshservice::changes/list-all-changes`).
+
+    **Example**
+
+    ```hot
+    ::freshservice/list-all-changes(200, {updated_since: "2026-01-01T00:00:00Z"})
+    ```
+    """
+}
+
+::changes/list-all-changes
+
+get-change
+meta {
+    doc: """
+    Fetch a single change by ID (alias of `::freshservice::changes/get-change`).
+
+    **Example**
+
+    ```hot
+    ::freshservice/get-change(42)
+    ```
+    """
+}
+
+::changes/get-change
+
+create-change
+meta {
+    doc: """
+    Create a new Freshservice change request (alias of `::freshservice::changes/create-change`).
+
+    **Example**
+
+    ```hot
+    ::freshservice/create-change({subject: "Upgrade DB", description: "<p>Patch 16.5</p>"})
+    ```
+    """
+}
+
+::changes/create-change
+
+update-change
+meta {
+    doc: """
+    Update a Freshservice change by ID (alias of `::freshservice::changes/update-change`).
+
+    **Example**
+
+    ```hot
+    ::freshservice/update-change(42, {status: ::freshservice/CHANGE_STATUS_PENDING_RELEASE})
+    ```
+    """
+}
+
+::changes/update-change
+
+delete-change
+meta {
+    doc: """
+    Delete a Freshservice change by ID (alias of `::freshservice::changes/delete-change`).
+
+    **Example**
+
+    ```hot
+    ::freshservice/delete-change(42)
+    ```
+    """
+}
+
+::changes/delete-change
+
+list-approvals
+meta {
+    doc: """
+    Fetch one page of approvals for a change (alias of `::freshservice::changes/list-approvals`).
+
+    **Example**
+
+    ```hot
+    ::freshservice/list-approvals(42)
+    ```
+    """
+}
+
+::changes/list-approvals
+
+list-all-approvals
+meta {
+    doc: """
+    Collect up to `limit` approvals for a change across Link pages (alias of `::freshservice::changes/list-all-approvals`).
+
+    **Example**
+
+    ```hot
+    ::freshservice/list-all-approvals(42, 100)
+    ```
+    """
+}
+
+::changes/list-all-approvals
+
+request-approval
+meta {
+    doc: """
+    Request an approval on a change (alias of `::freshservice::changes/request-approval`).
+
+    **Example**
+
+    ```hot
+    ::freshservice/request-approval(42, {approver_id: 45000123456, approval_type: ::freshservice/APPROVAL_TYPE_EVERYONE})
+    ```
+    """
+}
+
+::changes/request-approval
+
+get-approval
+meta {
+    doc: """
+    Fetch a single approval record on a change (alias of `::freshservice::changes/get-approval`).
+
+    **Example**
+
+    ```hot
+    ::freshservice/get-approval(42, 7163764235)
+    ```
+    """
+}
+
+::changes/get-approval
+
+list-tasks
+meta {
+    doc: """
+    Fetch one page of tasks for a change (alias of `::freshservice::changes/list-tasks`).
+
+    **Example**
+
+    ```hot
+    ::freshservice/list-tasks(42)
+    ```
+    """
+}
+
+::changes/list-tasks
+
+list-notes
+meta {
+    doc: """
+    Fetch one page of notes for a change (alias of `::freshservice::changes/list-notes`).
+
+    **Example**
+
+    ```hot
+    ::freshservice/list-notes(42)
+    ```
+    """
+}
+
+::changes/list-notes
+
+parse-approval
+meta {
+    doc: """
+    Normalize a Freshservice approval payload into an `Approval` record (alias of `::freshservice::changes/parse-approval`).
+
+    **Example**
+
+    ```hot
+    ::freshservice/parse-approval({id: 1, approval_status: {id: 1, name: "approved"}})
+    ```
+    """
+}
+
+::changes/parse-approval
+
+list-tickets
+meta {
+    doc: """
+    Fetch one page of Freshservice tickets (alias of `::freshservice::tickets/list-tickets`).
+
+    **Example**
+
+    ```hot
+    ::freshservice/list-tickets({per_page: 50})
+    ```
+    """
+}
+
+::tickets/list-tickets
+
+list-all-tickets
+meta {
+    doc: """
+    Collect up to `limit` Freshservice tickets across Link pages (alias of `::freshservice::tickets/list-all-tickets`).
+
+    **Example**
+
+    ```hot
+    ::freshservice/list-all-tickets(200, {updated_since: "2026-01-01T00:00:00Z"})
+    ```
+    """
+}
+
+::tickets/list-all-tickets
+
+get-ticket
+meta {
+    doc: """
+    Fetch a single ticket by ID (alias of `::freshservice::tickets/get-ticket`).
+
+    **Example**
+
+    ```hot
+    ::freshservice/get-ticket(1234, {include: ["requester", "stats"]})
+    ```
+    """
+}
+
+::tickets/get-ticket
+
+create-ticket
+meta {
+    doc: """
+    Create a new Freshservice ticket or service request (alias of `::freshservice::tickets/create-ticket`).
+
+    **Example**
+
+    ```hot
+    ::freshservice/create-ticket({email: "ada@acme.com", subject: "VPN issue", description: "<p>Cannot connect.</p>"})
+    ```
+    """
+}
+
+::tickets/create-ticket
+
+update-ticket
+meta {
+    doc: """
+    Update a Freshservice ticket by ID (alias of `::freshservice::tickets/update-ticket`).
+
+    **Example**
+
+    ```hot
+    ::freshservice/update-ticket(1234, {status: ::freshservice/TICKET_STATUS_RESOLVED})
+    ```
+    """
+}
+
+::tickets/update-ticket
+
+list-conversations
+meta {
+    doc: """
+    Fetch one page of conversations for a ticket (alias of `::freshservice::tickets/list-conversations`).
+
+    **Example**
+
+    ```hot
+    ::freshservice/list-conversations(1234)
+    ```
+    """
+}
+
+::tickets/list-conversations
+
+list-all-conversations
+meta {
+    doc: """
+    Collect up to `limit` conversations for a ticket across Link pages (alias of `::freshservice::tickets/list-all-conversations`).
+
+    **Example**
+
+    ```hot
+    ::freshservice/list-all-conversations(1234, 200)
+    ```
+    """
+}
+
+::tickets/list-all-conversations
+
+list-ticket-approvals
+meta {
+    doc: """
+    Fetch one page of approvals for a ticket (alias of `::freshservice::tickets/list-ticket-approvals`).
+
+    **Example**
+
+    ```hot
+    ::freshservice/list-ticket-approvals(1234)
+    ```
+    """
+}
+
+::tickets/list-ticket-approvals
+
+list-assets
+meta {
+    doc: """
+    Fetch one page of CMDB assets (alias of `::freshservice::tickets/list-assets`).
+
+    **Example**
+
+    ```hot
+    ::freshservice/list-assets({include: "type_fields", per_page: 50})
+    ```
+    """
+}
+
+::tickets/list-assets
+
+list-all-assets
+meta {
+    doc: """
+    Collect up to `limit` CMDB assets across Link pages (alias of `::freshservice::tickets/list-all-assets`).
+
+    **Example**
+
+    ```hot
+    ::freshservice/list-all-assets(200)
+    ```
+    """
+}
+
+::tickets/list-all-assets
+
+list-problems
+meta {
+    doc: """
+    Fetch one page of ITIL problems (alias of `::freshservice::tickets/list-problems`).
+
+    **Example**
+
+    ```hot
+    ::freshservice/list-problems({per_page: 50})
+    ```
+    """
+}
+
+::tickets/list-problems
+
+list-releases
+meta {
+    doc: """
+    Fetch one page of ITIL releases (alias of `::freshservice::tickets/list-releases`).
+
+    **Example**
+
+    ```hot
+    ::freshservice/list-releases({per_page: 50})
+    ```
+    """
+}
+
+::tickets/list-releases
+
+list-agents
+meta {
+    doc: """
+    Fetch one page of Freshservice agents (alias of `::freshservice::tickets/list-agents`).
+
+    **Example**
+
+    ```hot
+    ::freshservice/list-agents({active: true})
+    ```
+    """
+}
+
+::tickets/list-agents
+
+list-requesters
+meta {
+    doc: """
+    Fetch one page of Freshservice requesters (alias of `::freshservice::tickets/list-requesters`).
+
+    **Example**
+
+    ```hot
+    ::freshservice/list-requesters({email: "ada@acme.com"})
+    ```
+    """
+}
+
+::tickets/list-requesters

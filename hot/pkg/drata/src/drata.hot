@@ -1,0 +1,145 @@
+::drata ns
+meta {
+    doc: """
+    Drata Public API v2 bindings for Hot: continuous compliance monitoring,
+    controls, evidence library, third-party vendor risk management (TPRM),
+    personnel compliance, and workspaces.
+
+    - `::drata::controls` lists and inspects workspace controls, mapped
+      requirements, mapped external evidence IDs, mapped monitoring test IDs,
+      evidence library items, monitoring tests (monitors), and remediation
+      tickets
+    - `::drata::vendors` lists and inspects third-party vendors, vendor
+      documents, vendor security reviews, and vendor questionnaires
+    - `::drata::personnel` lists, searches, and inspects personnel compliance
+      records and lists account workspaces
+    - `::drata::api` holds Bearer authentication, US/EU/APAC regional routing,
+      per-call credential resolution, PII-redacted `HttpError` coercion, cursor
+      and page-number pagination, and the `call` escape hatch
+
+    **Setup**: context variables
+    - `drata.api.key`: a Drata API key generated under Settings > API Keys
+      (with scopes matching the endpoints you call), or an OAuth 2.0 Bearer
+      token
+    - `drata.region`: optional, `"us"` (default), `"eu"`, or `"apac"`
+    - `drata.base.url`: optional custom API base URL override
+    - `drata.workspace.id`: optional default workspace ID for workspace-scoped
+      endpoints (defaults to `1`)
+
+    **Quick start**
+
+    ```hot
+    workspaces ::drata/list-workspaces()
+    controls ::drata/list-all-controls({size: 50}, 200)
+    monitors ::drata/list-monitors({size: 50})
+    vendors ::drata/list-vendors({page: 1, limit: 50})
+    personnel ::drata/list-personnel({size: 50, "expand[]": ["complianceChecks"]})
+    ```
+    """
+}
+
+// ---------------------------------------------------------------------------
+// Constants
+// ---------------------------------------------------------------------------
+
+REGIONS
+meta {
+    doc: """
+    Drata Public API v2 base URLs by region (no trailing slash).
+
+    **Example**
+
+    ```hot
+    ::drata/REGIONS.us    // "https://public-api.drata.com/public/v2"
+    ::drata/REGIONS.eu    // "https://public-api.eu.drata.com/public/v2"
+    ::drata/REGIONS.apac  // "https://public-api.apac.drata.com/public/v2"
+    ```
+    """
+}
+
+::drata::api/REGIONS
+
+DEFAULT_REGION
+meta {
+    doc: """
+    Default Drata region (`"us"`).
+
+    **Example**
+
+    ```hot
+    ::drata/DEFAULT_REGION  // "us"
+    ```
+    """
+}
+
+::drata::api/DEFAULT_REGION
+
+DEFAULT_WORKSPACE_ID
+meta {
+    doc: """
+    Default Drata workspace ID (`1`).
+
+    **Example**
+
+    ```hot
+    ::drata/DEFAULT_WORKSPACE_ID  // 1
+    ```
+    """
+}
+
+::drata::api/DEFAULT_WORKSPACE_ID
+
+DEFAULT_PAGE_SIZE
+meta {
+    doc: """
+    Default page size (`50`) for collection helpers.
+
+    **Example**
+
+    ```hot
+    ::drata/DEFAULT_PAGE_SIZE  // 50
+    ```
+    """
+}
+
+::drata::api/DEFAULT_PAGE_SIZE
+
+// ---------------------------------------------------------------------------
+// Top-level re-exports
+// ---------------------------------------------------------------------------
+
+HttpError ::drata::api/HttpError
+RequestOptions ::drata::api/RequestOptions
+call ::drata::api/call
+error-status ::drata::api/error-status
+is-retryable ::drata::api/is-retryable
+retry-after ::drata::api/retry-after
+
+list-controls ::drata::controls/list-controls
+list-all-controls ::drata::controls/list-all-controls
+get-control ::drata::controls/get-control
+list-control-requirements ::drata::controls/list-control-requirements
+list-control-evidence ::drata::controls/list-control-evidence
+list-control-monitors ::drata::controls/list-control-monitors
+list-evidence ::drata::controls/list-evidence
+list-all-evidence ::drata::controls/list-all-evidence
+get-evidence ::drata::controls/get-evidence
+list-monitors ::drata::controls/list-monitors
+list-all-monitors ::drata::controls/list-all-monitors
+get-monitor ::drata::controls/get-monitor
+list-monitor-tickets ::drata::controls/list-monitor-tickets
+
+list-vendors ::drata::vendors/list-vendors
+list-all-vendors ::drata::vendors/list-all-vendors
+get-vendor ::drata::vendors/get-vendor
+list-vendor-documents ::drata::vendors/list-vendor-documents
+list-vendor-reviews ::drata::vendors/list-vendor-reviews
+list-vendor-questionnaires ::drata::vendors/list-vendor-questionnaires
+
+list-personnel ::drata::personnel/list-personnel
+list-all-personnel ::drata::personnel/list-all-personnel
+get-personnel ::drata::personnel/get-personnel
+search-personnel ::drata::personnel/search-personnel
+search-workspace-personnel ::drata::personnel/search-workspace-personnel
+list-workspaces ::drata::personnel/list-workspaces
+list-all-workspaces ::drata::personnel/list-all-workspaces

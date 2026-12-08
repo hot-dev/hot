@@ -1,0 +1,212 @@
+::jira::test::webhooks ns
+meta ["test"]
+
+::wh ::jira::webhooks
+::hmac ::hot::hmac
+::adf ::atlassian::adf
+
+TEST_SECRET "jira_whsec_test_secret_123"
+
+SAMPLE_ISSUE_EVENT {
+  timestamp: 1700000000000,
+  webhookEvent: "jira:issue_updated",
+  issue_event_type_name: "issue_generic",
+  user: {
+    accountId: "557058:ada-1",
+    displayName: "Ada Lovelace",
+    emailAddress: "ada@example.com"
+  },
+  issue: {
+    id: "10001",
+    key: "ENG-42",
+    fields: {
+      summary: "Migrate JQL search",
+      status: {name: "In Progress"},
+      project: {key: "ENG"}
+    }
+  },
+  changelog: {
+    id: "20001",
+    items: [
+      {field: "status", fieldId: "status", fromString: "To Do", toString: "In Progress"},
+      {field: "assignee", fieldId: "assignee", fromString: null, toString: "Ada Lovelace"}
+    ]
+  }
+}
+
+signed-request
+meta {no-doc: true}
+fn (raw-body: Str, secret: Str): Map {
+  sig `sha256=${::hmac/hmac-sha256(secret, raw-body)}`
+  {
+    headers: {"X-Hub-Signature": sig},
+    body-raw: raw-body
+  }
+}
+
+test-official-atlassian-test-vector
+meta ["test"] fn () {
+  // Official Jira Cloud webhook HMAC-SHA256 test vector
+  secret "It's a Secret to Everybody"
+  body "Hello World!"
+  header "sha256=a4771c39fbe90f317c7824e83ddef3caae9cb3d976c214ace1f2937e133263c9"
+
+  assert(::wh/verify-signature(header, body, secret))
+  assert(::wh/verify-request({headers: {"X-Hub-Signature": header}, body-raw: body}, secret))
+  assert(::wh/verify-request({headers: {"x-hub-signature": uppercase(header)}, body-bytes: Bytes(body)}, secret))
+  assert(is-null(::wh/verification-failure({headers: {"X-Hub-Signature": header}, body-raw: body}, secret)))
+}
+
+test-signature-verification-tamper-and-fail-closed
+meta ["test"] fn () {
+  raw to-json(SAMPLE_ISSUE_EVENT)
+  req signed-request(raw, TEST_SECRET)
+  assert(::wh/verify-request(req, TEST_SECRET))
+  assert(is-null(::wh/verification-failure(req, TEST_SECRET)))
+
+  // Tampered body rejected
+  tampered assoc(req, "body-raw", `${raw} `)
+  assert(not(::wh/verify-request(tampered, TEST_SECRET)))
+  assert-eq("bad-signature", ::wh/verification-failure(tampered, TEST_SECRET))
+
+  // Wrong secret rejected
+  assert(not(::wh/verify-request(req, "wrong-secret")))
+  assert-eq("bad-signature", ::wh/verification-failure(req, "wrong-secret"))
+
+  // Wrong scheme prefix or bare hex rejected (no sha1 downgrade)
+  bad-prefix {headers: {"X-Hub-Signature": `sha1=${::hmac/hmac-sha256(TEST_SECRET, raw)}`}, body-raw: raw}
+  assert(not(::wh/verify-request(bad-prefix, TEST_SECRET)))
+  assert-eq("invalid-signature-format", ::wh/verification-failure(bad-prefix, TEST_SECRET))
+
+  bare-hex {headers: {"X-Hub-Signature": ::hmac/hmac-sha256(TEST_SECRET, raw)}, body-raw: raw}
+  assert(not(::wh/verify-request(bare-hex, TEST_SECRET)))
+  assert-eq("invalid-signature-format", ::wh/verification-failure(bare-hex, TEST_SECRET))
+
+  empty-digest {headers: {"X-Hub-Signature": "sha256="}, body-raw: raw}
+  assert(not(::wh/verify-request(empty-digest, TEST_SECRET)))
+  assert-eq("invalid-signature-format", ::wh/verification-failure(empty-digest, TEST_SECRET))
+
+  // Missing signature header rejected
+  no-sig {headers: {}, body-raw: raw}
+  assert(not(::wh/verify-request(no-sig, TEST_SECRET)))
+  assert-eq("missing-signature", ::wh/verification-failure(no-sig, TEST_SECRET))
+
+  // Empty, whitespace, or null secret fails closed
+  assert(not(::wh/verify-request(req, "")))
+  assert(not(::wh/verify-request(req, "   ")))
+  assert(not(::wh/verify-request(req, null)))
+  assert-eq("no-secret", ::wh/verification-failure(req, ""))
+  assert-eq("no-secret", ::wh/verification-failure(req, null))
+  assert(not(::wh/verify-signature(`sha256=${::hmac/hmac-sha256("", raw)}`, raw, "")))
+}
+
+test-parse-event-and-dedupe-key
+meta ["test"] fn () {
+  ev ::wh/parse-event(SAMPLE_ISSUE_EVENT)
+  assert-eq("jira:issue_updated", ev.event)
+  assert-eq("issue_generic", get(ev, "issue-event-type"))
+  assert-eq(1700000000000, ev.timestamp)
+  assert-eq("10001", get(ev, "issue-id"))
+  assert-eq("ENG-42", get(ev, "issue-key"))
+  assert-eq("ENG", get(ev, "project-key"))
+  assert-eq("Migrate JQL search", ev.summary)
+  assert-eq("In Progress", ev.status)
+  assert-eq("557058:ada-1", get(ev, "actor-id"))
+  assert-eq("Ada Lovelace", get(ev, "actor-name"))
+  assert-eq("20001", get(ev, "changelog-id"))
+  assert-eq(["assignee", "status"], get(ev, "changed-fields"))
+  assert(is-null(get(ev, "comment-id")))
+  assert(is-null(get(ev, "comment-text")))
+
+  // Comment event with ADF body extracts plain text
+  comment-ev ::wh/parse-event({
+    timestamp: 1700000005000,
+    webhookEvent: "comment_created",
+    issue: {id: "10001", key: "ENG-42", fields: {project: {key: "ENG"}}},
+    comment: {
+      id: "9001",
+      author: {accountId: "557058:grace-2", displayName: "Grace Hopper"},
+      body: ::adf/from-text("Shipped to prod!")
+    }
+  })
+  assert-eq("comment_created", comment-ev.event)
+  assert-eq("9001", get(comment-ev, "comment-id"))
+  assert-eq("Shipped to prod!", get(comment-ev, "comment-text"))
+  assert-eq("557058:grace-2", get(comment-ev, "actor-id"))
+
+  // Dedupe key is deterministic, order-independent, works on normalized & raw, and PII-free
+  k1 ::wh/dedupe-key(ev)
+  k2 ::wh/dedupe-key(SAMPLE_ISSUE_EVENT)
+  assert(starts-with(k1, "jira:"))
+  assert-eq(k1, k2)
+  assert(not(contains(k1, "ada@example.com")))
+  assert(not(contains(k1, "Ada")))
+
+  reordered assoc(SAMPLE_ISSUE_EVENT, "changelog", {
+    id: "20001",
+    items: [
+      {field: "assignee", fieldId: "assignee"},
+      {field: "status", fieldId: "status"}
+    ]
+  })
+  assert-eq(k1, ::wh/dedupe-key(::wh/parse-event(reordered)), "order-independent across changed fields")
+
+  later assoc(SAMPLE_ISSUE_EVENT, "timestamp", 1700000001000)
+  assert(ne(k1, ::wh/dedupe-key(::wh/parse-event(later))), "different timestamp produces distinct key")
+
+  // Safe on null / partial input
+  empty ::wh/parse-event(null)
+  assert(is-null(empty.event))
+  assert-eq([], get(empty, "changed-fields"))
+}
+
+test-construct-event-and-replay-window
+meta ["test"] fn () {
+  raw to-json(SAMPLE_ISSUE_EVENT)
+  req signed-request(raw, TEST_SECRET)
+
+  // Valid without replay check
+  ev ::wh/construct-event(req, TEST_SECRET)
+  assert(not(is-err(ev)))
+  assert-eq("ENG-42", get(ev, "issue-key"))
+
+  // Within 300s replay window (60s later)
+  fresh ::wh/construct-event(req, TEST_SECRET, 300, 1700000060000)
+  assert(not(is-err(fresh)))
+  assert-eq("ENG-42", get(fresh, "issue-key"))
+  assert(::wh/is-within-window(1700000000000, 300, 1700000060000))
+
+  // Stale timestamp rejected (301s later)
+  stale ::wh/construct-event(req, TEST_SECRET, 300, 1700000301000)
+  assert(is-err(stale))
+  assert(contains(err-message(stale), "replay window"))
+  assert(not(::wh/is-within-window(1700000000000, 300, 1700000301000)))
+
+  // Future skewed timestamp rejected
+  assert(not(::wh/is-within-window(1700000500000, 300, 1700000000000)))
+
+  // Missing timestamp rejected when replay window enabled
+  no-ts-raw to-json({webhookEvent: "jira:issue_created", issue: {id: "1", key: "ENG-1"}})
+  no-ts-req signed-request(no-ts-raw, TEST_SECRET)
+  assert(is-err(::wh/construct-event(no-ts-req, TEST_SECRET, 300, 1700000000000)))
+  assert(not(is-err(::wh/construct-event(no-ts-req, TEST_SECRET, 0, 1700000000000))))
+
+  // Bad signature rejected before JSON parse
+  bad-sig ::wh/construct-event({headers: {"X-Hub-Signature": "sha256=deadbeef"}, body-raw: raw}, TEST_SECRET)
+  assert(is-err(bad-sig))
+  assert(contains(err-message(bad-sig), "bad-signature"))
+
+  // Valid signature over non-JSON returns clean Err
+  non-json signed-request("not json", TEST_SECRET)
+  bad-json ::wh/construct-event(non-json, TEST_SECRET)
+  assert(is-err(bad-json))
+  assert(contains(err-message(bad-json), "JSON"))
+
+  // Context secret 1-arity verify-request and construct-event
+  ::hot::ctx/set-secret("jira.webhook.secret", TEST_SECRET)
+  assert(::wh/verify-request(req))
+  ctx-ev ::wh/construct-event(req)
+  assert(not(is-err(ctx-ev)))
+  assert-eq("ENG-42", get(ctx-ev, "issue-key"))
+  ::hot::ctx/set-secret("jira.webhook.secret", null)
+}

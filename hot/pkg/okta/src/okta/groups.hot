@@ -1,0 +1,362 @@
+::okta::groups ns
+meta {
+    doc: """
+    Okta Groups API (`/api/v1/groups`): list and search groups, inspect group
+    details, members, and assigned admin roles, and add or remove users from
+    groups.
+
+    Every API-calling function takes an optional trailing `opts` Map for
+    per-call credentials (see `::okta::api/resolve`).
+    """
+}
+
+::api ::okta::api
+
+Page ::okta::api/Page
+seg ::okta::api/seg
+
+LIST_QUERY_KEYS
+meta {no-doc: true}
+["filter", "search", "q", "limit", "after", "expand", "sortBy", "sortOrder"]
+
+non-blank
+meta {no-doc: true}
+fn (value: Any): Str? {
+  cond {
+    is-str(value) => {
+      trimmed trim(value)
+      if(is-empty(trimmed), null, trimmed)
+    }
+    => { null }
+  }
+}
+
+clean-after
+meta {no-doc: true}
+fn (params: Map): Map {
+  after get(params, "after")
+  cond {
+    and(in("after", keys(params)), is-null(non-blank(after))) => { delete(params, "after") }
+    => { params }
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Pure request builders (exposed for testing)
+// ---------------------------------------------------------------------------
+
+list-groups-query
+meta {
+    doc: """
+    Extract valid `GET /api/v1/groups` query parameters (`filter`, `search`,
+    `q`, `limit`, `after`, `expand`, `sortBy`, `sortOrder`), dropping null
+    values and blank `after` cursors. Exposed for testing.
+
+    **Example**
+
+    ```hot
+    ::okta::groups/list-groups-query({q: "Engineering", limit: 50, after: ""})
+    // {q: "Engineering", limit: 50}
+    ```
+    """
+}
+fn (params: Map): Map {
+  p untype(params)
+  picked filter-keys(p, (k) { in(Str(k), LIST_QUERY_KEYS) })
+  clean-after(filter-vals(picked, is-some))
+}
+
+list-groups-request
+meta {
+    doc: """
+    Pure request descriptor `{method, path, query, body}` for listing groups.
+    Exposed for testing.
+
+    **Example**
+
+    ```hot
+    req ::okta::groups/list-groups-request({search: "profile.name sw \"Eng\""})
+    req.path  // "/groups"
+    ```
+    """
+}
+fn (params: Map): Map {
+  {
+    method: "GET",
+    path: "/groups",
+    query: list-groups-query(params),
+    body: null
+  }
+}
+
+group-user-request
+meta {
+    doc: """
+    Pure request descriptor `{method, path, query, body}` for group membership
+    operations (`PUT` to add, `DELETE` to remove). Exposed for testing.
+
+    **Example**
+
+    ```hot
+    req ::okta::groups/group-user-request("PUT", "00g123", "00u456")
+    req.method  // "PUT"
+    req.path    // "/groups/00g123/users/00u456"
+    ```
+    """
+}
+fn (method: Str, group-id: Str, user-id: Str): Map {
+  gid non-blank(group-id)
+  uid non-blank(user-id)
+  cond {
+    is-null(gid) => { err("okta: group-id must be non-blank; nothing was sent") }
+    is-null(uid) => { err("okta: user-id must be non-blank; nothing was sent") }
+    => {
+      {
+        method: uppercase(method),
+        path: `/groups/${seg(gid)}/users/${seg(uid)}`,
+        query: {},
+        body: null
+      }
+    }
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Read and list operations
+// ---------------------------------------------------------------------------
+
+list-groups
+meta {
+    doc: """
+    GET /api/v1/groups - List one page of groups.
+
+    `params` supports `filter`, `search`, `q`, `limit`, `after`, `expand`,
+    `sortBy`, and `sortOrder`. Returns a `Page` (`{items, next-link, after}`).
+
+    **Example**
+
+    ```hot
+    page ::okta::groups/list-groups({q: "Engineering", limit: 50})
+    map(page.items, %.profile.name)
+    ```
+    """
+}
+fn
+(): Page {
+  list-groups({}, {})
+},
+(params: Map): Page {
+  list-groups(params, {})
+},
+(params: Map, opts: Map): Page {
+  req list-groups-request(params)
+  ::api/list-page(req.path, req.query, opts)
+}
+
+list-all-groups
+meta {
+    doc: """
+    Follow RFC 5988 `Link: rel="next"` headers on `GET /api/v1/groups` and
+    return up to `max` groups (default `::okta::api/DEFAULT_MAX_ITEMS`).
+
+    **Example**
+
+    ```hot
+    groups ::okta::groups/list-all-groups({filter: "type eq \"OKTA_GROUP\""}, 500)
+    length(groups)
+    ```
+    """
+}
+fn
+(): Vec {
+  list-all-groups({}, ::api/DEFAULT_MAX_ITEMS, {})
+},
+(params: Map): Vec {
+  list-all-groups(params, ::api/DEFAULT_MAX_ITEMS, {})
+},
+(params: Map, max: Int): Vec {
+  list-all-groups(params, max, {})
+},
+(params: Map, opts: Map): Vec {
+  list-all-groups(params, ::api/DEFAULT_MAX_ITEMS, opts)
+},
+(params: Map, max: Int, opts: Map): Vec {
+  req list-groups-request(params)
+  ::api/collect(req.path, req.query, max, opts)
+}
+
+get-group
+meta {
+    doc: """
+    GET /api/v1/groups/{groupId} - Retrieve one group by ID.
+
+    **Example**
+
+    ```hot
+    group ::okta::groups/get-group("00g1234567890abcdef")
+    group.profile.name
+    ```
+    """
+}
+fn
+(group-id: Str): Map {
+  get-group(group-id, {})
+},
+(group-id: Str, opts: Map): Map {
+  gid non-blank(group-id)
+  cond {
+    is-null(gid) => { err("okta: get-group requires a non-blank group-id; nothing was sent") }
+    => { ::api/send("GET", `/groups/${seg(gid)}`, {}, null, opts) }
+  }
+}
+
+list-group-users
+meta {
+    doc: """
+    GET /api/v1/groups/{groupId}/users - List one page of users who are members
+    of a group. `params` supports `limit` and `after`. Returns a `Page`.
+
+    **Example**
+
+    ```hot
+    page ::okta::groups/list-group-users("00g1234567890abcdef", {limit: 100})
+    map(page.items, %.profile.login)
+    ```
+    """
+}
+fn
+(group-id: Str): Page {
+  list-group-users(group-id, {}, {})
+},
+(group-id: Str, params: Map): Page {
+  list-group-users(group-id, params, {})
+},
+(group-id: Str, params: Map, opts: Map): Page {
+  gid non-blank(group-id)
+  cond {
+    is-null(gid) => { err("okta: list-group-users requires a non-blank group-id; nothing was sent") }
+    => {
+      query clean-after(filter-vals(filter-keys(untype(params), (k) { in(Str(k), ["limit", "after"]) }), is-some))
+      ::api/list-page(`/groups/${seg(gid)}/users`, query, opts)
+    }
+  }
+}
+
+list-all-group-users
+meta {
+    doc: """
+    Follow RFC 5988 `Link: rel="next"` headers on
+    `GET /api/v1/groups/{groupId}/users` and return up to `max` member users
+    (default `::okta::api/DEFAULT_MAX_ITEMS`).
+
+    **Example**
+
+    ```hot
+    members ::okta::groups/list-all-group-users("00g1234567890abcdef", {}, 500)
+    length(members)
+    ```
+    """
+}
+fn
+(group-id: Str): Vec {
+  list-all-group-users(group-id, {}, ::api/DEFAULT_MAX_ITEMS, {})
+},
+(group-id: Str, params: Map): Vec {
+  list-all-group-users(group-id, params, ::api/DEFAULT_MAX_ITEMS, {})
+},
+(group-id: Str, params: Map, max: Int): Vec {
+  list-all-group-users(group-id, params, max, {})
+},
+(group-id: Str, params: Map, opts: Map): Vec {
+  list-all-group-users(group-id, params, ::api/DEFAULT_MAX_ITEMS, opts)
+},
+(group-id: Str, params: Map, max: Int, opts: Map): Vec {
+  gid non-blank(group-id)
+  cond {
+    is-null(gid) => { err("okta: list-all-group-users requires a non-blank group-id; nothing was sent") }
+    => {
+      query clean-after(filter-vals(filter-keys(untype(params), (k) { in(Str(k), ["limit", "after"]) }), is-some))
+      ::api/collect(`/groups/${seg(gid)}/users`, query, max, opts)
+    }
+  }
+}
+
+list-group-roles
+meta {
+    doc: """
+    GET /api/v1/groups/{groupId}/roles - List administrator roles assigned to a
+    group. `params` supports `expand` (e.g. `{expand: "targets/groups"}`).
+
+    **Example**
+
+    ```hot
+    roles ::okta::groups/list-group-roles("00g1234567890abcdef")
+    map(roles, %.type)
+    ```
+    """
+}
+fn
+(group-id: Str): Vec {
+  list-group-roles(group-id, {}, {})
+},
+(group-id: Str, params: Map): Vec {
+  list-group-roles(group-id, params, {})
+},
+(group-id: Str, params: Map, opts: Map): Vec {
+  gid non-blank(group-id)
+  cond {
+    is-null(gid) => { err("okta: list-group-roles requires a non-blank group-id; nothing was sent") }
+    => {
+      query filter-vals(untype(params), is-some)
+      ::api/send("GET", `/groups/${seg(gid)}/roles`, query, null, opts)
+    }
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Group membership mutations
+// ---------------------------------------------------------------------------
+
+add-user-to-group
+meta {
+    doc: """
+    PUT /api/v1/groups/{groupId}/users/{userId} - Add a user to a group. Okta
+    returns HTTP `204 No Content`, which resolves to `null`.
+
+    **Example**
+
+    ```hot
+    ::okta::groups/add-user-to-group("00g1234567890abcdef", "00u1234567890abcdef")
+    ```
+    """
+}
+fn
+(group-id: Str, user-id: Str): Any {
+  add-user-to-group(group-id, user-id, {})
+},
+(group-id: Str, user-id: Str, opts: Map): Any {
+  req group-user-request("PUT", group-id, user-id)
+  if(is-err(req), req, ::api/send(req.method, req.path, req.query, req.body, opts))
+}
+
+remove-user-from-group
+meta {
+    doc: """
+    DELETE /api/v1/groups/{groupId}/users/{userId} - Remove a user from a group.
+    Okta returns HTTP `204 No Content`, which resolves to `null`.
+
+    **Example**
+
+    ```hot
+    ::okta::groups/remove-user-from-group("00g1234567890abcdef", "00u1234567890abcdef")
+    ```
+    """
+}
+fn
+(group-id: Str, user-id: Str): Any {
+  remove-user-from-group(group-id, user-id, {})
+},
+(group-id: Str, user-id: Str, opts: Map): Any {
+  req group-user-request("DELETE", group-id, user-id)
+  if(is-err(req), req, ::api/send(req.method, req.path, req.query, req.body, opts))
+}

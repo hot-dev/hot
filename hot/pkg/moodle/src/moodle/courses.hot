@@ -1,0 +1,1315 @@
+::moodle::courses ns
+meta {
+    doc: """
+    Moodle site metadata, courses, course categories, enrolments, and course /
+    activity completion tracking with normalized training-record parsing.
+
+    Covers:
+    - Site: `core_webservice_get_site_info` (`site-info`)
+    - Courses & categories: `core_course_get_courses` (`list-courses`),
+      `core_course_get_courses_by_field` (`get-courses-by-field`),
+      `core_course_get_categories` (`list-categories`)
+    - Enrolments: `core_enrol_get_enrolled_users` (`list-enrolled-users`),
+      `core_enrol_get_users_courses` (`list-user-courses`),
+      `enrol_manual_enrol_users` (`enrol-users`)
+    - Completion: `core_completion_get_course_completion_status`
+      (`get-course-completion`),
+      `core_completion_get_activities_completion_status`
+      (`get-activities-completion`), and `parse-completion`
+
+    Every API-calling function accepts an optional trailing `opts` Map
+    (`token`, `base-url`) resolved by `::moodle::api/resolve`. Pure
+    `*-request` builders are exported for hermetic testing and inspection.
+    """
+}
+
+::api ::moodle::api
+
+// ---------------------------------------------------------------------------
+// Constants
+// ---------------------------------------------------------------------------
+
+COURSE_FIELDS
+meta {
+    doc: """
+    Valid `field` names accepted by `core_course_get_courses_by_field`.
+
+    **Example**
+
+    ```hot
+    in("shortname", ::moodle::courses/COURSE_FIELDS)  // true
+    ```
+    """
+}
+["id", "ids", "shortname", "idnumber", "category", "sectionid"]
+
+CATEGORY_CRITERIA_KEYS
+meta {
+    doc: """
+    Standard `criteria` keys accepted by `core_course_get_categories`.
+
+    **Example**
+
+    ```hot
+    in("parent", ::moodle::courses/CATEGORY_CRITERIA_KEYS)  // true
+    ```
+    """
+}
+["id", "ids", "name", "parent", "idnumber", "visible", "theme"]
+
+ENROLLED_USER_OPTION_KEYS
+meta {
+    doc: """
+    Option names supported by `core_enrol_get_enrolled_users` inside its
+    `options` array (`options[i][name]` / `options[i][value]`).
+
+    **Example**
+
+    ```hot
+    in("onlyactive", ::moodle::courses/ENROLLED_USER_OPTION_KEYS)  // true
+    ```
+    """
+}
+[
+  "withcapability",
+  "groupid",
+  "onlyactive",
+  "userfields",
+  "limitfrom",
+  "limitnumber",
+  "sortby",
+  "sortdirection"
+]
+
+COMPLETION_INCOMPLETE
+meta {
+    doc: """
+    Moodle activity completion state `0` (`COMPLETION_INCOMPLETE`): activity
+    has not been completed.
+
+    **Example**
+
+    ```hot
+    ::moodle::courses/COMPLETION_INCOMPLETE  // 0
+    ```
+    """
+}
+0
+
+COMPLETION_COMPLETE
+meta {
+    doc: """
+    Moodle activity completion state `1` (`COMPLETION_COMPLETE`): activity is
+    complete.
+
+    **Example**
+
+    ```hot
+    ::moodle::courses/COMPLETION_COMPLETE  // 1
+    ```
+    """
+}
+1
+
+COMPLETION_COMPLETE_PASS
+meta {
+    doc: """
+    Moodle activity completion state `2` (`COMPLETION_COMPLETE_PASS`): activity
+    is complete with a passing grade.
+
+    **Example**
+
+    ```hot
+    ::moodle::courses/COMPLETION_COMPLETE_PASS  // 2
+    ```
+    """
+}
+2
+
+COMPLETION_COMPLETE_FAIL
+meta {
+    doc: """
+    Moodle activity completion state `3` (`COMPLETION_COMPLETE_FAIL`): activity
+    is complete with a failing grade.
+
+    **Example**
+
+    ```hot
+    ::moodle::courses/COMPLETION_COMPLETE_FAIL  // 3
+    ```
+    """
+}
+3
+
+COMPLETION_AGGREGATION_ALL
+meta {
+    doc: """
+    Moodle course completion aggregation `1` (`COMPLETION_AGGREGATION_ALL`):
+    all course completion criteria must be satisfied.
+
+    **Example**
+
+    ```hot
+    ::moodle::courses/COMPLETION_AGGREGATION_ALL  // 1
+    ```
+    """
+}
+1
+
+COMPLETION_AGGREGATION_ANY
+meta {
+    doc: """
+    Moodle course completion aggregation `2` (`COMPLETION_AGGREGATION_ANY`):
+    any single course completion criterion satisfies completion.
+
+    **Example**
+
+    ```hot
+    ::moodle::courses/COMPLETION_AGGREGATION_ANY  // 2
+    ```
+    """
+}
+2
+
+ROLE_MANAGER
+meta {
+    doc: """
+    Default Moodle `roleid` for Manager (`1`). Sites may customize role IDs.
+
+    **Example**
+
+    ```hot
+    ::moodle::courses/ROLE_MANAGER  // 1
+    ```
+    """
+}
+1
+
+ROLE_COURSE_CREATOR
+meta {
+    doc: """
+    Default Moodle `roleid` for Course Creator (`2`). Sites may customize role IDs.
+
+    **Example**
+
+    ```hot
+    ::moodle::courses/ROLE_COURSE_CREATOR  // 2
+    ```
+    """
+}
+2
+
+ROLE_EDITING_TEACHER
+meta {
+    doc: """
+    Default Moodle `roleid` for Editing Teacher (`3`). Sites may customize role IDs.
+
+    **Example**
+
+    ```hot
+    ::moodle::courses/ROLE_EDITING_TEACHER  // 3
+    ```
+    """
+}
+3
+
+ROLE_TEACHER
+meta {
+    doc: """
+    Default Moodle `roleid` for Non-editing Teacher (`4`). Sites may customize role IDs.
+
+    **Example**
+
+    ```hot
+    ::moodle::courses/ROLE_TEACHER  // 4
+    ```
+    """
+}
+4
+
+ROLE_STUDENT
+meta {
+    doc: """
+    Default Moodle `roleid` for Student (`5`). Sites may customize role IDs.
+
+    **Example**
+
+    ```hot
+    ::moodle::courses/ROLE_STUDENT  // 5
+    ```
+    """
+}
+5
+
+ROLE_GUEST
+meta {
+    doc: """
+    Default Moodle `roleid` for Guest (`6`). Sites may customize role IDs.
+
+    **Example**
+
+    ```hot
+    ::moodle::courses/ROLE_GUEST  // 6
+    ```
+    """
+}
+6
+
+// ---------------------------------------------------------------------------
+// Internal helpers
+// ---------------------------------------------------------------------------
+
+non-blank
+meta {no-doc: true}
+fn (value: Any): Str? {
+  if(is-str(value), if(is-empty(trim(value)), null, trim(value)), null)
+}
+
+require-positive-int
+meta {no-doc: true}
+fn (value: Any, label: Str): Int {
+  parsed ::api/parse-int(value)
+  cond {
+    and(is-some(parsed), gt(parsed, 0)) => { parsed }
+    => { err(`moodle: ${label} must be a positive integer; nothing was sent`) }
+  }
+}
+
+require-non-neg-int
+meta {no-doc: true}
+fn (value: Any, label: Str): Int {
+  parsed ::api/parse-int(value)
+  cond {
+    and(is-some(parsed), gte(parsed, 0)) => { parsed }
+    => { err(`moodle: ${label} must be a non-negative integer; nothing was sent`) }
+  }
+}
+
+collect-positive-ints
+meta {no-doc: true}
+fn (items: Vec, idx: Int, label: Str, acc: Vec): Vec {
+  cond {
+    gte(idx, length(items)) => { acc }
+    => {
+      parsed require-positive-int(items[idx], label)
+      cond {
+        is-err(parsed) => { parsed }
+        => { collect-positive-ints(items, add(idx, 1), label, concat(acc, [parsed])) }
+      }
+    }
+  }
+}
+
+normalize-positive-int-list
+meta {no-doc: true}
+fn (values: Vec, label: Str): Vec {
+  kept filter(values, is-some)
+  collect-positive-ints(kept, 0, label, [])
+}
+
+split-params-and-opts
+meta {no-doc: true}
+fn (mixed: Any, param-keys: Vec): Map {
+  m if(is-null(mixed), {}, untype(mixed))
+  params filter-keys(m, (k) { in(Str(k), param-keys) })
+  opts filter-keys(m, (k) { not(in(Str(k), param-keys)) })
+  {params: params, opts: opts}
+}
+
+collect-kv-entries
+meta {no-doc: true}
+fn (items: Vec, idx: Int, key-field: Str, val-field: Str, label: Str, acc: Vec): Vec {
+  cond {
+    gte(idx, length(items)) => { acc }
+    => {
+      raw items[idx]
+      entry if(or(is-null(raw), is-str(raw), is-int(raw)), raw, untype(raw))
+      cond {
+        not(is-map(entry)) => {
+          err(`moodle: ${label}[${idx}] must be a Map with ${key-field} and ${val-field}; nothing was sent`)
+        }
+        => {
+          k non-blank(get(entry, key-field))
+          v get(entry, val-field)
+          cond {
+            is-null(k) => {
+              err(`moodle: ${label}[${idx}].${key-field} is required and cannot be blank; nothing was sent`)
+            }
+
+            is-null(v) => {
+              err(`moodle: ${label}[${idx}].${val-field} is required; nothing was sent`)
+            }
+
+            => {
+              formatted if(is-vec(v), join(map(filter(v, is-some), (x) { Str(x) }), ","), v)
+              pair assoc(assoc({}, key-field, k), val-field, formatted)
+              collect-kv-entries(items, add(idx, 1), key-field, val-field, label, concat(acc, [pair]))
+            }
+          }
+        }
+      }
+    }
+  }
+}
+
+normalize-kv-list
+meta {no-doc: true}
+fn (input: Any, key-field: Str, val-field: Str, label: Str): Vec {
+  cond {
+    is-null(input) => { [] }
+    is-vec(input) => {
+      kept filter(input, is-some)
+      collect-kv-entries(kept, 0, key-field, val-field, label, [])
+    }
+
+    is-map(input) => {
+      cleaned ::api/compact(untype(input))
+      map(keys(cleaned), (k) {
+        v get(cleaned, k)
+        formatted if(is-vec(v), join(map(v, (x) { Str(x) }), ","), v)
+        assoc(assoc({}, key-field, Str(k)), val-field, formatted)
+      })
+    }
+
+    => { err(`moodle: ${label} must be a Map or Vector of {${key-field}, ${val-field}} entries; nothing was sent`) }
+  }
+}
+
+normalize-enrolment
+meta {no-doc: true}
+fn (raw: Any, idx: Int): Map {
+  entry if(or(is-null(raw), is-str(raw), is-int(raw)), raw, untype(raw))
+  cond {
+    not(is-map(entry)) => {
+      err(`moodle: enrolments[${idx}] must be a Map with roleid, userid, and courseid; nothing was sent`)
+    }
+    => {
+      role-id require-positive-int(get(entry, "roleid"), `enrolments[${idx}].roleid`)
+      user-id require-positive-int(get(entry, "userid"), `enrolments[${idx}].userid`)
+      course-id require-positive-int(get(entry, "courseid"), `enrolments[${idx}].courseid`)
+      raw-start get(entry, "timestart")
+      raw-end get(entry, "timeend")
+      raw-suspend get(entry, "suspend")
+      ts-start if(is-null(raw-start), null, require-non-neg-int(raw-start, `enrolments[${idx}].timestart`))
+      ts-end if(is-null(raw-end), null, require-non-neg-int(raw-end, `enrolments[${idx}].timeend`))
+      susp cond {
+        is-null(raw-suspend) => { null }
+        is-bool(raw-suspend) => { if(raw-suspend, 1, 0) }
+        => {
+          p ::api/parse-int(raw-suspend)
+          if(and(is-some(p), or(eq(p, 0), eq(p, 1))), p, err(`moodle: enrolments[${idx}].suspend must be a Bool, 0, or 1; nothing was sent`))
+        }
+      }
+
+      cond {
+        is-err(role-id) => { role-id }
+        is-err(user-id) => { user-id }
+        is-err(course-id) => { course-id }
+        is-err(ts-start) => { ts-start }
+        is-err(ts-end) => { ts-end }
+        is-err(susp) => { susp }
+        => {
+          ::api/compact({
+            roleid: role-id,
+            userid: user-id,
+            courseid: course-id,
+            timestart: ts-start,
+            timeend: ts-end,
+            suspend: susp
+          })
+        }
+      }
+    }
+  }
+}
+
+collect-enrolments
+meta {no-doc: true}
+fn (items: Vec, idx: Int, acc: Vec): Vec {
+  cond {
+    gte(idx, length(items)) => { acc }
+    => {
+      norm normalize-enrolment(items[idx], idx)
+      cond {
+        is-err(norm) => { norm }
+        => { collect-enrolments(items, add(idx, 1), concat(acc, [norm])) }
+      }
+    }
+  }
+}
+
+positive-timestamp
+meta {no-doc: true}
+fn (value: Any): Int? {
+  parsed ::api/parse-int(value)
+  if(and(is-some(parsed), gt(parsed, 0)), parsed, null)
+}
+
+max-timestamp
+meta {no-doc: true}
+fn (timestamps: Vec): Int? {
+  valid filter(map(timestamps, (t) { positive-timestamp(t) }), is-some)
+  cond {
+    is-empty(valid) => { null }
+    => {
+      reduce(rest(valid), (best, cur) { if(gt(cur, best), cur, best) }, first(valid))
+    }
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Site info (core_webservice_get_site_info)
+// ---------------------------------------------------------------------------
+
+site-info-request
+meta {
+    doc: """
+    Pure request spec for `core_webservice_get_site_info`.
+
+    **Example**
+
+    ```hot
+    ::moodle::courses/site-info-request().wsfunction  // "core_webservice_get_site_info"
+    ```
+    """
+}
+fn (): Map {
+  {wsfunction: "core_webservice_get_site_info", params: {}}
+}
+
+site-info
+meta {
+    doc: """
+    `core_webservice_get_site_info` - Return metadata for the Moodle site and
+    authenticated web service user (`sitename`, `siteurl`, `release`, `version`,
+    `userid`, `username`, `fullname`, and enabled `functions`).
+
+    **Example**
+
+    ```hot
+    info ::moodle::courses/site-info()
+    info.sitename
+    ```
+    """
+}
+fn
+(): Map {
+  site-info({})
+},
+(opts: Map): Map {
+  spec site-info-request()
+  ::api/call(spec.wsfunction, spec.params, opts)
+}
+
+// ---------------------------------------------------------------------------
+// Courses (core_course_get_courses, core_course_get_courses_by_field)
+// ---------------------------------------------------------------------------
+
+list-courses-request
+meta {
+    doc: """
+    Pure request spec for `core_course_get_courses`. Pass a `Vec` of course IDs
+    to filter via `options[ids][0]=...`, or omit / pass `[]` to fetch all
+    accessible courses.
+
+    **Example**
+
+    ```hot
+    spec ::moodle::courses/list-courses-request([2, 5])
+    spec.params  // {options: {ids: [2, 5]}}
+    ```
+    """
+}
+fn
+(): Map {
+  list-courses-request([])
+},
+(course-ids: Vec): Map {
+  ids normalize-positive-int-list(course-ids, "course id")
+  cond {
+    is-err(ids) => { ids }
+    is-empty(ids) => { {wsfunction: "core_course_get_courses", params: {}} }
+    => { {wsfunction: "core_course_get_courses", params: {options: {ids: ids}}} }
+  }
+}
+
+list-courses
+meta {
+    doc: """
+    `core_course_get_courses` - Return all accessible courses, or filter to a
+    specific list of `course-ids` (encoded as `options[ids][0]=...`).
+
+    **Example**
+
+    ```hot
+    all-courses ::moodle::courses/list-courses()
+    subset ::moodle::courses/list-courses([2, 5])
+    ```
+    """
+}
+fn
+(): Vec {
+  list-courses([], {})
+},
+(course-ids: Vec): Vec {
+  list-courses(course-ids, {})
+},
+(opts: Map): Vec {
+  list-courses([], opts)
+},
+(course-ids: Vec, opts: Map): Vec {
+  spec list-courses-request(course-ids)
+  if(is-err(spec), spec, ::api/call(spec.wsfunction, spec.params, opts))
+}
+
+get-courses-by-field-request
+meta {
+    doc: """
+    Pure request spec for `core_course_get_courses_by_field`. Valid `field`
+    values are `"id"`, `"ids"`, `"shortname"`, `"idnumber"`, `"category"`, and
+    `"sectionid"`. When `value` is a `Vec` (e.g. for `"ids"`), entries are
+    comma-joined. Call with 0 arguments to fetch all courses.
+
+    **Example**
+
+    ```hot
+    spec ::moodle::courses/get-courses-by-field-request("shortname", "SEC-101")
+    spec.params  // {field: "shortname", value: "SEC-101"}
+    ```
+    """
+}
+fn
+(): Map {
+  {wsfunction: "core_course_get_courses_by_field", params: {}}
+},
+(field: Str, value: Str | Int | Vec): Map {
+  f non-blank(field)
+  raw-val cond {
+    is-vec(value) => {
+      parts filter(map(value, (x) { if(is-null(x), null, non-blank(Str(x))) }), is-some)
+      if(is-empty(parts), null, join(parts, ","))
+    }
+    => { non-blank(Str(value)) }
+  }
+
+  cond {
+    is-null(f) => {
+      err("moodle: get-courses-by-field field is required and cannot be blank; nothing was sent")
+    }
+
+    not(in(f, COURSE_FIELDS)) => {
+      err(`moodle: get-courses-by-field field must be one of ${join(COURSE_FIELDS, ", ")} (got '${f}'); nothing was sent`)
+    }
+
+    is-null(raw-val) => {
+      err("moodle: get-courses-by-field value is required and cannot be blank; nothing was sent")
+    }
+
+    => {
+      {wsfunction: "core_course_get_courses_by_field", params: {field: f, value: raw-val}}
+    }
+  }
+}
+
+get-courses-by-field
+meta {
+    doc: """
+    `core_course_get_courses_by_field` - Fetch courses matching a specific
+    `field` (`"id"`, `"ids"`, `"shortname"`, `"idnumber"`, `"category"`,
+    `"sectionid"`) and `value`, or all courses when called with no filter.
+    Returns `{courses, warnings}`.
+
+    **Example**
+
+    ```hot
+    res ::moodle::courses/get-courses-by-field("shortname", "SEC-101")
+    res.courses
+    ```
+    """
+}
+fn
+(): Map {
+  ::api/call("core_course_get_courses_by_field", {}, {})
+},
+(opts: Map): Map {
+  ::api/call("core_course_get_courses_by_field", {}, opts)
+},
+(field: Str, value: Str | Int | Vec): Map {
+  get-courses-by-field(field, value, {})
+},
+(field: Str, value: Str | Int | Vec, opts: Map): Map {
+  spec get-courses-by-field-request(field, value)
+  if(is-err(spec), spec, ::api/call(spec.wsfunction, spec.params, opts))
+}
+
+// ---------------------------------------------------------------------------
+// Categories (core_course_get_categories)
+// ---------------------------------------------------------------------------
+
+list-categories-request
+meta {
+    doc: """
+    Pure request spec for `core_course_get_categories`. `criteria` may be a
+    `Vec` of `{key, value}` Maps or a plain Map (e.g. `{parent: 0, visible: 1}`).
+    Optional `add-subcategories` (`Bool?`) encodes as `1` or `0`.
+
+    **Example**
+
+    ```hot
+    spec ::moodle::courses/list-categories-request({parent: 0}, false)
+    spec.params  // {criteria: [{key: "parent", value: 0}], addsubcategories: false}
+    ```
+    """
+}
+fn
+(): Map {
+  list-categories-request([], null)
+},
+(criteria: Vec | Map): Map {
+  list-categories-request(criteria, null)
+},
+(criteria: Vec | Map, add-subcategories: Bool?): Map {
+  rows normalize-kv-list(criteria, "key", "value", "criteria")
+  cond {
+    is-err(rows) => { rows }
+    => {
+      params ::api/compact({
+        criteria: if(is-empty(rows), null, rows),
+        addsubcategories: add-subcategories
+      })
+      {wsfunction: "core_course_get_categories", params: params}
+    }
+  }
+}
+
+list-categories
+meta {
+    doc: """
+    `core_course_get_categories` - List course categories, optionally filtered
+    by `criteria` (a `Vec` of `{key, value}` Maps or a Map like `{parent: 0}`)
+    and `addsubcategories` (`Bool`).
+
+    **Example**
+
+    ```hot
+    cats ::moodle::courses/list-categories()
+    top ::moodle::courses/list-categories([{key: "parent", value: "0"}])
+    ```
+    """
+}
+fn
+(): Vec {
+  list-categories([], null, {})
+},
+(criteria: Vec): Vec {
+  list-categories(criteria, null, {})
+},
+(opts: Map): Vec {
+  parts split-params-and-opts(opts, ["criteria", "addsubcategories"])
+  crit or(get(parts.params, "criteria"), [])
+  add-sub get(parts.params, "addsubcategories")
+  list-categories(crit, add-sub, parts.opts)
+},
+(criteria: Vec, opts: Map): Vec {
+  parts split-params-and-opts(opts, ["addsubcategories"])
+  list-categories(criteria, get(parts.params, "addsubcategories"), parts.opts)
+},
+(criteria: Vec | Map, add-subcategories: Bool?, opts: Map): Vec {
+  spec list-categories-request(criteria, add-subcategories)
+  if(is-err(spec), spec, ::api/call(spec.wsfunction, spec.params, opts))
+}
+
+// ---------------------------------------------------------------------------
+// Enrolments (core_enrol_get_enrolled_users, core_enrol_get_users_courses,
+//             enrol_manual_enrol_users)
+// ---------------------------------------------------------------------------
+
+list-enrolled-users-request
+meta {
+    doc: """
+    Pure request spec for `core_enrol_get_enrolled_users`. `options` may be a
+    `Vec` of `{name, value}` Maps (Moodle native format) or a flat Map of
+    option keys (`withcapability`, `groupid`, `onlyactive`, `userfields`,
+    `limitfrom`, `limitnumber`, `sortby`, `sortdirection`). Vector values such
+    as `userfields: ["id", "email"]` are comma-joined.
+
+    **Example**
+
+    ```hot
+    spec ::moodle::courses/list-enrolled-users-request(5, {onlyactive: true, limitfrom: 0, limitnumber: 50})
+    spec.params.courseid  // 5
+    ```
+    """
+}
+fn
+(course-id: Int | Str): Map {
+  list-enrolled-users-request(course-id, {})
+},
+(course-id: Int | Str, options: Map | Vec): Map {
+  cid require-positive-int(course-id, "courseid")
+  opt-rows normalize-kv-list(options, "name", "value", "options")
+  cond {
+    is-err(cid) => { cid }
+    is-err(opt-rows) => { opt-rows }
+    => {
+      params ::api/compact({
+        courseid: cid,
+        options: if(is-empty(opt-rows), null, opt-rows)
+      })
+      {wsfunction: "core_enrol_get_enrolled_users", params: params}
+    }
+  }
+}
+
+list-enrolled-users
+meta {
+    doc: """
+    `core_enrol_get_enrolled_users` - List users enrolled in `course-id`.
+    Pass optional Moodle `options` as a Map (e.g.
+    `{onlyactive: true, limitfrom: 0, limitnumber: 100}`) or a `Vec` of
+    `{name, value}` Maps. Combine `limitfrom` and `limitnumber` with
+    `::moodle::api/collect-pages` to paginate large courses.
+
+    **Example**
+
+    ```hot
+    learners ::moodle::courses/list-enrolled-users(5, {onlyactive: true})
+    length(learners)
+    ```
+    """
+}
+fn
+(course-id: Int | Str): Vec {
+  list-enrolled-users(course-id, {}, {})
+},
+(course-id: Int | Str, options: Vec): Vec {
+  list-enrolled-users(course-id, options, {})
+},
+(course-id: Int | Str, opts: Map): Vec {
+  parts split-params-and-opts(opts, ENROLLED_USER_OPTION_KEYS)
+  list-enrolled-users(course-id, parts.params, parts.opts)
+},
+(course-id: Int | Str, options: Map | Vec, opts: Map): Vec {
+  spec list-enrolled-users-request(course-id, options)
+  if(is-err(spec), spec, ::api/call(spec.wsfunction, spec.params, opts))
+}
+
+list-user-courses-request
+meta {
+    doc: """
+    Pure request spec for `core_enrol_get_users_courses`. Optional
+    `return-user-count` (`Bool?`) controls whether Moodle includes
+    `enrolledusercount` per course (`false` avoids extra server work).
+
+    **Example**
+
+    ```hot
+    spec ::moodle::courses/list-user-courses-request(42, false)
+    spec.params  // {userid: 42, returnusercount: false}
+    ```
+    """
+}
+fn
+(user-id: Int | Str): Map {
+  list-user-courses-request(user-id, null)
+},
+(user-id: Int | Str, return-user-count: Bool?): Map {
+  uid require-positive-int(user-id, "userid")
+  cond {
+    is-err(uid) => { uid }
+    => {
+      params ::api/compact({userid: uid, returnusercount: return-user-count})
+      {wsfunction: "core_enrol_get_users_courses", params: params}
+    }
+  }
+}
+
+list-user-courses
+meta {
+    doc: """
+    `core_enrol_get_users_courses` - Return the list of courses in which
+    `user-id` is enrolled. Pass `{returnusercount: false}` to skip counting
+    enrolled users per course.
+
+    **Example**
+
+    ```hot
+    courses ::moodle::courses/list-user-courses(42, {returnusercount: false})
+    length(courses)
+    ```
+    """
+}
+fn
+(user-id: Int | Str): Vec {
+  list-user-courses(user-id, null, {})
+},
+(user-id: Int | Str, opts: Map): Vec {
+  parts split-params-and-opts(opts, ["returnusercount"])
+  list-user-courses(user-id, get(parts.params, "returnusercount"), parts.opts)
+},
+(user-id: Int | Str, return-user-count: Bool?, opts: Map): Vec {
+  spec list-user-courses-request(user-id, return-user-count)
+  if(is-err(spec), spec, ::api/call(spec.wsfunction, spec.params, opts))
+}
+
+enrol-users-request
+meta {
+    doc: """
+    Pure request spec for `enrol_manual_enrol_users`. Each entry in
+    `enrolments` requires positive integer `roleid`, `userid`, and `courseid`,
+    and optionally accepts `timestart` (Unix seconds), `timeend` (Unix
+    seconds), and `suspend` (`Bool`, `0`, or `1`). Null optional fields are
+    dropped before encoding.
+
+    **Example**
+
+    ```hot
+    spec ::moodle::courses/enrol-users-request([{roleid: 5, userid: 42, courseid: 7, timeend: null}])
+    spec.params.enrolments  // [{roleid: 5, userid: 42, courseid: 7}]
+    ```
+    """
+}
+fn (enrolments: Vec): Map {
+  kept filter(enrolments, is-some)
+  cond {
+    is-empty(kept) => {
+      err("moodle: enrol-users requires at least one enrolment entry; nothing was sent")
+    }
+    => {
+      rows collect-enrolments(kept, 0, [])
+      cond {
+        is-err(rows) => { rows }
+        => { {wsfunction: "enrol_manual_enrol_users", params: {enrolments: rows}} }
+      }
+    }
+  }
+}
+
+enrol-users
+meta {
+    doc: """
+    `enrol_manual_enrol_users` - Manually enrol one or more users into courses.
+    Each enrolment requires `roleid`, `userid`, and `courseid`, with optional
+    `timestart`, `timeend`, and `suspend`. Moodle returns `null` on success;
+    this function returns `{ok: true, enrolled}` once accepted.
+
+    **Example**
+
+    ```hot
+    ::moodle::courses/enrol-users([
+      {roleid: ::moodle::courses/ROLE_STUDENT, userid: 42, courseid: 7}
+    ])
+    ```
+    """
+}
+fn
+(enrolments: Vec): Map {
+  enrol-users(enrolments, {})
+},
+(enrolments: Vec, opts: Map): Map {
+  spec enrol-users-request(enrolments)
+  cond {
+    is-err(spec) => { spec }
+    => {
+      res ::api/call(spec.wsfunction, spec.params, opts)
+      cond {
+        is-err(res) => { res }
+        is-map(res) => { {ok: true, enrolled: length(spec.params.enrolments), ...res} }
+        => { {ok: true, enrolled: length(spec.params.enrolments)} }
+      }
+    }
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Completion (core_completion_get_course_completion_status,
+//             core_completion_get_activities_completion_status,
+//             parse-completion)
+// ---------------------------------------------------------------------------
+
+get-course-completion-request
+meta {
+    doc: """
+    Pure request spec for `core_completion_get_course_completion_status`.
+
+    **Example**
+
+    ```hot
+    spec ::moodle::courses/get-course-completion-request(12, 34)
+    spec.params  // {courseid: 12, userid: 34}
+    ```
+    """
+}
+fn (course-id: Int | Str, user-id: Int | Str): Map {
+  cid require-positive-int(course-id, "courseid")
+  uid require-positive-int(user-id, "userid")
+  cond {
+    is-err(cid) => { cid }
+    is-err(uid) => { uid }
+    => { {wsfunction: "core_completion_get_course_completion_status", params: {courseid: cid, userid: uid}} }
+  }
+}
+
+get-course-completion
+meta {
+    doc: """
+    `core_completion_get_course_completion_status` - Fetch overall course
+    completion status (`{completionstatus: {completed, aggregation, completions},
+    warnings}`) for `user-id` in `course-id`. Requires site- and course-level
+    completion tracking to be enabled. Use `parse-completion` to normalize the
+    response into a training record summary.
+
+    **Example**
+
+    ```hot
+    raw ::moodle::courses/get-course-completion(12, 34)
+    ::moodle::courses/parse-completion(raw)
+    ```
+    """
+}
+fn
+(course-id: Int | Str, user-id: Int | Str): Map {
+  get-course-completion(course-id, user-id, {})
+},
+(course-id: Int | Str, user-id: Int | Str, opts: Map): Map {
+  spec get-course-completion-request(course-id, user-id)
+  if(is-err(spec), spec, ::api/call(spec.wsfunction, spec.params, opts))
+}
+
+get-activities-completion-request
+meta {
+    doc: """
+    Pure request spec for `core_completion_get_activities_completion_status`.
+
+    **Example**
+
+    ```hot
+    spec ::moodle::courses/get-activities-completion-request(12, 34)
+    spec.params  // {courseid: 12, userid: 34}
+    ```
+    """
+}
+fn (course-id: Int | Str, user-id: Int | Str): Map {
+  cid require-positive-int(course-id, "courseid")
+  uid require-positive-int(user-id, "userid")
+  cond {
+    is-err(cid) => { cid }
+    is-err(uid) => { uid }
+    => { {wsfunction: "core_completion_get_activities_completion_status", params: {courseid: cid, userid: uid}} }
+  }
+}
+
+get-activities-completion
+meta {
+    doc: """
+    `core_completion_get_activities_completion_status` - Fetch per-activity
+    completion statuses (`{statuses: [{cmid, modname, instance, state,
+    timecompleted, tracking, overrideby, valueused}], warnings}`) for `user-id`
+    in `course-id`. Pass the result to `parse-completion` alone or alongside
+    `get-course-completion`.
+
+    **Example**
+
+    ```hot
+    acts ::moodle::courses/get-activities-completion(12, 34)
+    ::moodle::courses/parse-completion(acts)
+    ```
+    """
+}
+fn
+(course-id: Int | Str, user-id: Int | Str): Map {
+  get-activities-completion(course-id, user-id, {})
+},
+(course-id: Int | Str, user-id: Int | Str, opts: Map): Map {
+  spec get-activities-completion-request(course-id, user-id)
+  if(is-err(spec), spec, ::api/call(spec.wsfunction, spec.params, opts))
+}
+
+activity-state-label
+meta {
+    doc: """
+    Map a Moodle activity completion integer `state` (`0`..`3`) to a readable
+    label: `"incomplete"`, `"complete"`, `"complete_pass"`, `"complete_fail"`,
+    or `"unknown"`.
+
+    **Example**
+
+    ```hot
+    ::moodle::courses/activity-state-label(2)  // "complete_pass"
+    ::moodle::courses/activity-state-label(0)  // "incomplete"
+    ```
+    """
+}
+fn (state: Any): Str {
+  parsed ::api/parse-int(state)
+  cond {
+    eq(parsed, COMPLETION_INCOMPLETE) => { "incomplete" }
+    eq(parsed, COMPLETION_COMPLETE) => { "complete" }
+    eq(parsed, COMPLETION_COMPLETE_PASS) => { "complete_pass" }
+    eq(parsed, COMPLETION_COMPLETE_FAIL) => { "complete_fail" }
+    => { "unknown" }
+  }
+}
+
+aggregation-label
+meta {
+    doc: """
+    Map a Moodle course completion `aggregation` integer (`1` = ALL, `2` = ANY)
+    to `"all"`, `"any"`, or `"unknown"`.
+
+    **Example**
+
+    ```hot
+    ::moodle::courses/aggregation-label(1)  // "all"
+    ::moodle::courses/aggregation-label(2)  // "any"
+    ```
+    """
+}
+fn (aggregation: Any): Str {
+  parsed ::api/parse-int(aggregation)
+  cond {
+    eq(parsed, COMPLETION_AGGREGATION_ALL) => { "all" }
+    eq(parsed, COMPLETION_AGGREGATION_ANY) => { "any" }
+    => { "unknown" }
+  }
+}
+
+normalize-criterion
+meta {no-doc: true}
+fn (item: Map): Map {
+  done Bool(get(item, "complete"))
+  {
+    type: get(item, "type"),
+    title: get(item, "title"),
+    status: get(item, "status"),
+    complete: done,
+    timecompleted: positive-timestamp(get(item, "timecompleted")),
+    details: get(item, "details")
+  }
+}
+
+normalize-activity
+meta {no-doc: true}
+fn (item: Map): Map {
+  st ::api/parse-int(get(item, "state"))
+  complete or(eq(st, COMPLETION_COMPLETE), eq(st, COMPLETION_COMPLETE_PASS))
+  {
+    cmid: get(item, "cmid"),
+    modname: get(item, "modname"),
+    instance: get(item, "instance"),
+    state: st,
+    state-label: activity-state-label(st),
+    complete: complete,
+    passed: eq(st, COMPLETION_COMPLETE_PASS),
+    failed: eq(st, COMPLETION_COMPLETE_FAIL),
+    timecompleted: positive-timestamp(get(item, "timecompleted")),
+    tracking: get(item, "tracking"),
+    overrideby: get(item, "overrideby")
+  }
+}
+
+parse-course-part
+meta {no-doc: true}
+fn (response: Any): Map {
+  cond {
+    not(is-map(response)) => {
+      {
+        present: false,
+        completed: false,
+        aggregation: "unknown",
+        completed-at: null,
+        criteria-total: 0,
+        criteria-completed: 0,
+        criteria: [],
+        warnings: []
+      }
+    }
+    => {
+      cs-raw get(response, "completionstatus")
+      cs cond {
+        is-map(cs-raw) => { cs-raw }
+        or(in("completed", keys(response)), in("completions", keys(response))) => { response }
+        => { null }
+      }
+
+      raw-warnings get(response, "warnings")
+      warnings if(is-vec(raw-warnings), raw-warnings, [])
+      cond {
+        is-null(cs) => {
+          {
+            present: false,
+            completed: false,
+            aggregation: "unknown",
+            completed-at: null,
+            criteria-total: 0,
+            criteria-completed: 0,
+            criteria: [],
+            warnings: warnings
+          }
+        }
+        => {
+          raw-items get(cs, "completions")
+          items if(is-vec(raw-items), map(filter(raw-items, is-map), (c) { normalize-criterion(c) }), [])
+          done-items filter(items, (c) { c.complete })
+          is-done Bool(get(cs, "completed"))
+          ts-list map(done-items, (c) { c.timecompleted })
+          {
+            present: true,
+            completed: is-done,
+            aggregation: aggregation-label(get(cs, "aggregation")),
+            completed-at: if(is-done, max-timestamp(ts-list), null),
+            criteria-total: length(items),
+            criteria-completed: length(done-items),
+            criteria: items,
+            warnings: warnings
+          }
+        }
+      }
+    }
+  }
+}
+
+parse-activities-part
+meta {no-doc: true}
+fn (response: Any): Map {
+  cond {
+    not(is-map(response)) => {
+      {
+        present: false,
+        activities-total: 0,
+        activities-completed: 0,
+        activities-failed: 0,
+        completed-at: null,
+        activities: [],
+        warnings: []
+      }
+    }
+    => {
+      raw-statuses get(response, "statuses")
+      raw-warnings get(response, "warnings")
+      warnings if(is-vec(raw-warnings), raw-warnings, [])
+      cond {
+        not(is-vec(raw-statuses)) => {
+          {
+            present: false,
+            activities-total: 0,
+            activities-completed: 0,
+            activities-failed: 0,
+            completed-at: null,
+            activities: [],
+            warnings: warnings
+          }
+        }
+        => {
+          items map(filter(raw-statuses, is-map), (a) { normalize-activity(a) })
+          done-items filter(items, (a) { a.complete })
+          failed-items filter(items, (a) { a.failed })
+          ts-list map(done-items, (a) { a.timecompleted })
+          {
+            present: true,
+            activities-total: length(items),
+            activities-completed: length(done-items),
+            activities-failed: length(failed-items),
+            completed-at: max-timestamp(ts-list),
+            activities: items,
+            warnings: warnings
+          }
+        }
+      }
+    }
+  }
+}
+
+parse-completion
+meta {
+    doc: """
+    Normalize Moodle completion responses into a consistent training-record
+    summary Map:
+    `{completed, status, aggregation, completed-at, progress-pct,
+    criteria-total, criteria-completed, criteria, activities-total,
+    activities-completed, activities-failed, activities, warnings}`.
+
+    Accepts either:
+    - 1 argument: a `get-course-completion` response OR a
+      `get-activities-completion` response
+    - 2 arguments: `(course-completion, activities-completion)` combined into
+      one unified training record
+
+    Normalizes Moodle's `timecompleted: 0` to `null` and maps activity states
+    `0`..`3` to `"incomplete"`, `"complete"`, `"complete_pass"`, and
+    `"complete_fail"`. `status` is one of `"completed"`, `"failed"`,
+    `"in_progress"`, or `"not_started"`.
+
+    **Example**
+
+    ```hot
+    rec ::moodle::courses/parse-completion({
+      completionstatus: {
+        completed: true,
+        aggregation: 1,
+        completions: [{type: 4, title: "Quiz", status: "Yes", complete: true, timecompleted: 1700000500}]
+      },
+      warnings: []
+    })
+    rec.status  // "completed"
+    rec.completed-at  // 1700000500
+    ```
+    """
+}
+fn
+(response: Any): Map {
+  has-acts and(is-map(response), is-vec(get(response, "statuses")))
+  has-course and(is-map(response), or(is-map(get(response, "completionstatus")), in("completed", keys(response))))
+  cond {
+    and(has-course, has-acts) => { parse-completion(response, response) }
+    has-acts => { parse-completion(null, response) }
+    => { parse-completion(response, null) }
+  }
+},
+(course-completion: Any, activities-completion: Any): Map {
+  c parse-course-part(course-completion)
+  a parse-activities-part(activities-completion)
+  all-acts-done and(a.present, gt(a.activities-total, 0), eq(a.activities-completed, a.activities-total))
+  completed if(c.present, c.completed, all-acts-done)
+
+  completed-at cond {
+    not(completed) => { null }
+    => { max-timestamp([c.completed-at, a.completed-at]) }
+  }
+
+  progress-pct cond {
+    completed => { 100 }
+    gt(a.activities-total, 0) => { round(div(mul(a.activities-completed, 100), a.activities-total)) }
+    gt(c.criteria-total, 0) => { round(div(mul(c.criteria-completed, 100), c.criteria-total)) }
+    => { 0 }
+  }
+
+  status cond {
+    completed => { "completed" }
+    and(gt(a.activities-failed, 0), eq(add(a.activities-completed, a.activities-failed), a.activities-total)) => { "failed" }
+    or(gt(a.activities-completed, 0), gt(a.activities-failed, 0), gt(c.criteria-completed, 0)) => { "in_progress" }
+    => { "not_started" }
+  }
+
+  warnings cond {
+    and(is-some(course-completion), is-some(activities-completion)) => { concat(c.warnings, a.warnings) }
+    is-some(course-completion) => { c.warnings }
+    => { a.warnings }
+  }
+
+  {
+    completed: completed,
+    status: status,
+    aggregation: c.aggregation,
+    completed-at: completed-at,
+    progress-pct: progress-pct,
+    criteria-total: c.criteria-total,
+    criteria-completed: c.criteria-completed,
+    criteria: c.criteria,
+    activities-total: a.activities-total,
+    activities-completed: a.activities-completed,
+    activities-failed: a.activities-failed,
+    activities: a.activities,
+    warnings: warnings
+  }
+}

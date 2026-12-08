@@ -1,0 +1,471 @@
+::seon::webhooks ns
+meta {
+    ctx: {"seon.webhook.secret": {required: false}},
+    doc: """
+    SEON webhook signature verification, event parsing, and idempotency key
+    generation.
+
+    SEON signs webhook deliveries with HMAC-SHA256 using your webhook
+    signing secret and sends it in the `SEON-Signature` header, a
+    comma-separated list of `key=value` entries that includes the timestamp
+    (`t=<unix_seconds>`), a key ID, and one or more `sig=<hex_hmac_sha256>`
+    signatures. The signed string is `${t}.${raw_body}` over
+    `::hot::http/raw-body(request)`, and the signature is lowercase hex.
+    Several `sig=` entries may appear during key rotation; any matching
+    signature verifies, and each is compared in constant time.
+
+    Because the timestamp is signed, `verify-request` also enforces a
+    replay window (300 seconds by default; pass `0` to disable timestamp
+    checking). Unlike SEON's sample verifier, which only rejects old
+    timestamps, the window applies in both directions: a timestamp more
+    than the tolerance in the future is rejected too, as a replay guard.
+
+    Unsigned deliveries are rejected by design. SEON sends deliveries
+    unsigned when no signing key is set up for the webhook; set up a
+    signing key in SEON and store it in `seon.webhook.secret`, or these
+    functions accept nothing. Deliveries also include a unique `Request-Id` header for
+    idempotency — pass the parsed event to `dedupe-key` to ignore retries.
+    When registering a webhook URL, SEON sends a signed `{"event": "ping"}`
+    validation request that must receive HTTP 200.
+    """
+}
+
+::api ::seon::api
+
+::ctx ::hot::ctx
+::hmac ::hot::hmac
+::time ::hot::time
+::re ::hot::regex
+
+SIGNATURE_HEADER
+meta {
+    doc: """
+    The HTTP header carrying SEON's webhook signature (`"SEON-Signature"`).
+
+    **Example**
+
+    ```hot
+    ::seon::webhooks/SIGNATURE_HEADER  // "SEON-Signature"
+    ```
+    """
+}
+"SEON-Signature"
+
+REQUEST_ID_HEADER
+meta {
+    doc: """
+    The HTTP header carrying SEON's unique per-delivery identifier
+    (`"Request-Id"`), recommended for webhook idempotency.
+
+    **Example**
+
+    ```hot
+    ::seon::webhooks/REQUEST_ID_HEADER  // "Request-Id"
+    ```
+    """
+}
+"Request-Id"
+
+SCHEMA_VERSION_HEADER
+meta {
+    doc: """
+    The HTTP header carrying SEON's webhook schema version
+    (`"Webhook-Schema-Version"`, e.g. `"v1"`).
+
+    **Example**
+
+    ```hot
+    ::seon::webhooks/SCHEMA_VERSION_HEADER  // "Webhook-Schema-Version"
+    ```
+    """
+}
+"Webhook-Schema-Version"
+
+DEFAULT_TOLERANCE_SECONDS
+meta {
+    doc: """
+    Default replay tolerance window in seconds (300 seconds / 5 minutes)
+    enforced against the signed `t=` timestamp in `SEON-Signature`.
+
+    **Example**
+
+    ```hot
+    ::seon::webhooks/DEFAULT_TOLERANCE_SECONDS  // 300
+    ```
+    """
+}
+300
+
+// ---------------------------------------------------------------------------
+// Signature parsing and verification
+// ---------------------------------------------------------------------------
+
+parse-signature-header
+meta {
+    doc: """
+    Parse a `SEON-Signature` header into `{t: Str, sigs: Vec<Str>, parts: Map}`,
+    following SEON's reference verifier: the header is split on `,`, every
+    `sig` entry is collected as a candidate signature (several appear during
+    key rotation), and every other `key=value` entry, such as `t` and the
+    key ID, is kept in `parts` (keys lowercased). `t` is the timestamp entry,
+    or `""` when absent.
+
+    **Example**
+
+    ```hot
+    p ::seon::webhooks/parse-signature-header("t=1735689600,sig=aa,sig=bb")
+    p.t      // "1735689600"
+    p.sigs   // ["aa", "bb"]
+    p.parts  // {t: "1735689600"}
+    ```
+    """
+}
+fn (header-value: Str): Map {
+  tokens filter(split(trim(header-value), ","), (p) { not(is-empty(trim(p))) })
+  reduce(tokens, (acc, token) {
+    kv split(trim(token), "=")
+    k if(gt(length(kv), 0), lowercase(trim(kv[0])), "")
+    v if(gte(length(kv), 2), trim(join(rest(kv), "=")), "")
+    cond {
+      or(is-empty(k), is-empty(v)) => { acc }
+      // `sig` is SEON's documented signature entry; `v1` is also accepted.
+      or(eq(k, "sig"), eq(k, "v1")) => { {...acc, sigs: concat(acc.sigs, [v])} }
+      eq(k, "t") => { {...acc, t: v, parts: assoc(acc.parts, k, v)} }
+      => { {...acc, parts: assoc(acc.parts, k, v)} }
+    }
+  }, {t: "", sigs: [], parts: {}})
+}
+
+signed-payload
+meta {no-doc: true}
+fn (timestamp: Str, raw-body: Str | Bytes): Str | Bytes {
+  if(is-bytes(raw-body), concat(Bytes(`${timestamp}.`), raw-body), `${timestamp}.${raw-body}`)
+}
+
+sign-payload
+meta {
+    doc: """
+    Compute the lowercase hex HMAC-SHA256 `sig` signature for `${t}.${raw_body}`
+    keyed with `secret`. The secret is marked via `::hot::ctx/mark-secret`.
+    Useful for generating test vectors.
+
+    **Example**
+
+    ```hot
+    ::seon::webhooks/sign-payload("whsec_test", 1735689600, "{\"event\":\"ping\"}")
+    ```
+    """
+}
+fn (secret: Str, timestamp: Int | Str, raw-body: Str | Bytes): Str {
+  ::ctx/mark-secret(secret)
+  ::hmac/hmac-sha256(secret, signed-payload(Str(timestamp), raw-body))
+}
+
+timestamp-within
+meta {no-doc: true}
+fn (timestamp: Int, now: Int, tolerance-seconds: Int): Bool {
+  and(lte(sub(now, timestamp), tolerance-seconds), lte(sub(timestamp, now), tolerance-seconds))
+}
+
+verify-signature-at
+meta {
+    doc: """
+    Verify a `SEON-Signature` header value against a raw body and secret at
+    an explicit Unix timestamp `now` (seconds), enforcing a replay window of
+    `tolerance-seconds` (`0` disables the timestamp check; negative values
+    always fail). The window is two-sided: unlike SEON's sample verifier,
+    which only rejects old timestamps, a timestamp more than
+    `tolerance-seconds` ahead of `now` is also rejected. Fails closed on
+    an empty secret, missing or non-numeric timestamp, or missing `sig`
+    signature. Every `sig` candidate is compared in constant time. Exposed for deterministic testing; use
+    `verify-request` in webhook handlers.
+
+    **Example**
+
+    ```hot
+    body "{\"event\":\"ping\"}"
+    sig ::seon::webhooks/sign-payload("whsec_test", 1735689600, body)
+    header `t=1735689600,sig=${sig}`
+    ::seon::webhooks/verify-signature-at(header, body, "whsec_test", 300, 1735689700)  // true
+    ::seon::webhooks/verify-signature-at(header, body, "whsec_test", 300, 1735699999)  // false
+    ```
+    """
+}
+fn (header-value: Str, raw-body: Str | Bytes, secret: Str, tolerance-seconds: Int, now: Int): Bool {
+  cond {
+    // An empty secret would make every signature forgeable: fail closed.
+    is-empty(secret) => { false }
+    is-empty(trim(header-value)) => { false }
+    lt(tolerance-seconds, 0) => { false }
+    => {
+      ::ctx/mark-secret(secret)
+      parsed parse-signature-header(header-value)
+      cond {
+        is-empty(parsed.sigs) => { false }
+        not(::re/is-match(parsed.t, "^[0-9]{1,15}$")) => { false }
+        => {
+          expected ::hmac/hmac-sha256(secret, signed-payload(parsed.t, raw-body))
+          // Compare every candidate (no short-circuit), each in constant time.
+          matches map(parsed.sigs, (candidate) { secure-compare(expected, lowercase(candidate)) })
+          valid in(true, matches)
+          cond {
+            not(valid) => { false }
+            // Replay check runs only after the signature authenticates the timestamp.
+            eq(tolerance-seconds, 0) => { true }
+            => { timestamp-within(Int(parsed.t), now, tolerance-seconds) }
+          }
+        }
+      }
+    }
+  }
+}
+
+verify-signature
+meta {
+    doc: """
+    Verify a `SEON-Signature` header value against a raw body and secret at
+    the current wall-clock time (default replay tolerance 300 seconds; pass
+    `0` to disable the timestamp check). Fails closed on an empty secret.
+
+    **Example**
+
+    ```hot
+    ::seon::webhooks/verify-signature(header, raw-body, secret, 300)
+    ```
+    """
+}
+fn
+(header-value: Str, raw-body: Str | Bytes, secret: Str): Bool {
+  verify-signature-at(header-value, raw-body, secret, DEFAULT_TOLERANCE_SECONDS, ::time/epoch-seconds())
+},
+(header-value: Str, raw-body: Str | Bytes, secret: Str, tolerance-seconds: Int): Bool {
+  verify-signature-at(header-value, raw-body, secret, tolerance-seconds, ::time/epoch-seconds())
+}
+
+verify-request
+meta {
+    ctx: {"seon.webhook.secret": {required: false}},
+    doc: """
+    Verify an inbound SEON webhook request against `::hot::http/raw-body(request)`
+    and the `SEON-Signature` header (matched case-insensitively).
+
+    Uses `seon.webhook.secret` by default and halts with `fail` when it is
+    unset; or accepts an explicit secret (an empty explicit secret fails
+    closed and returns `false`). A request with no `SEON-Signature` header
+    returns `false`: SEON sends deliveries unsigned when no signing key is
+    set up for the webhook, and this package rejects them by design, so a
+    signing key must be configured in SEON for this handler to accept
+    anything.
+
+    Default timestamp replay window is 300 seconds (`0` disables replay
+    checking). Unlike SEON's sample verifier, which only rejects old
+    timestamps, a timestamp more than the tolerance in the future is also
+    rejected.
+
+    **Example**
+
+    ```hot
+    seon-webhook
+    meta {webhook: {service: "seon", path: "/seon/webhook"}, secret-headers: ["seon-signature"]}
+    fn (request) {
+      cond {
+        not(::seon::webhooks/verify-request(request)) => {
+          ::hot::http/HttpResponse({status: 403, body: {ok: false, error: "invalid signature"}})
+        }
+        => {
+          event ::seon::webhooks/parse-event(request)
+          ::hot::http/HttpResponse({status: 200, body: {ok: true, event: event.event}})
+        }
+      }
+    }
+    ```
+    """
+}
+fn
+(request: Map): Bool {
+  secret or(::ctx/get("seon.webhook.secret"), "")
+  if(is-empty(secret),
+    fail("seon.webhook.secret is not set. Add your SEON webhook signing secret in Context Variables to verify webhook requests.")
+  )
+  verify-request(request, secret)
+},
+(request: Map, secret: Str): Bool {
+  verify-request(request, secret, DEFAULT_TOLERANCE_SECONDS)
+},
+(request: Map, secret: Str, tolerance-seconds: Int): Bool {
+  headers or(get(request, "headers"), {})
+  sig or(::api/header(headers, SIGNATURE_HEADER), "")
+  verify-signature(sig, ::hot::http/raw-body(request), secret, tolerance-seconds)
+}
+
+// ---------------------------------------------------------------------------
+// Event parsing and deduplication
+// ---------------------------------------------------------------------------
+
+payload-of
+meta {no-doc: true}
+fn (source: Any): Map {
+  cond {
+    is-map(source) => {
+      body get(source, "body")
+      cond {
+        is-some(get(source, "event")) => { source }
+        is-map(body) => { body }
+        is-str(body) => { payload-of(body) }
+        is-bytes(get(source, "body-bytes")) => { payload-of(Str(get(source, "body-bytes"))) }
+        is-str(get(source, "body-raw")) => { payload-of(get(source, "body-raw")) }
+        => { source }
+      }
+    }
+
+    is-bytes(source) => { payload-of(Str(source)) }
+
+    is-str(source) => {
+      parsed from-json(source)
+      match parsed {
+        Result.Err => { {} }
+        Map => { parsed }
+        _ => { {} }
+      }
+    }
+    => { {} }
+  }
+}
+
+parse-event
+meta {
+    doc: """
+    Normalize a SEON webhook delivery (an inbound request Map, a decoded
+    JSON Map, or raw JSON Str/Bytes) into a flat Map:
+
+    - `event`: event name (e.g. `"ping"`, `"idv:session_finished"`,
+      `"transaction/processed"`)
+    - `request-id`: the `Request-Id` delivery header when parsed from a
+      request (else null)
+    - `schema-version`: the `Webhook-Schema-Version` header when present
+    - `timestamp`: event timestamp from the payload
+    - `transaction-id`, `session-id`, `execution-id`: primary resource ids
+    - `state`: decision or session state/status when present
+    - `is-ping`: true for SEON's URL validation `"ping"` event
+    - `data`: the nested `data` object (or `{}`)
+    - `payload`: the full decoded JSON payload
+
+    Always call `verify-request` (or `construct-event`) before trusting an
+    event.
+
+    **Example**
+
+    ```hot
+    e ::seon::webhooks/parse-event({
+      headers: {"Request-Id": "req_123", "Webhook-Schema-Version": "v1"},
+      body: {event: "idv:session_finished", session_id: "sess_9", data: {status: "APPROVED"}}
+    })
+    e.event       // "idv:session_finished"
+    e.request-id  // "req_123"
+    e.state       // "APPROVED"
+    ```
+    """
+}
+fn (source: Any): Map {
+  headers if(and(is-map(source), is-map(get(source, "headers"))), get(source, "headers"), {})
+  p payload-of(source)
+  raw-data get(p, "data")
+  data if(is-map(raw-data), raw-data, {})
+  {
+    event: get(p, "event"),
+    request-id: ::api/header(headers, REQUEST_ID_HEADER),
+    schema-version: ::api/header(headers, SCHEMA_VERSION_HEADER),
+    timestamp: or(get(p, "timestamp"), get(data, "timestamp")),
+    transaction-id: or(get(p, "transaction_id"), or(get(data, "transaction_id"), get(data, "id"))),
+    session-id: or(get(p, "session_id"), get(data, "session_id")),
+    execution-id: or(get(p, "execution_id"), get(data, "execution_id")),
+    state: or(get(p, "state"), or(get(data, "state"), or(get(p, "status"), get(data, "status")))),
+    is-ping: eq(get(p, "event"), "ping"),
+    data: data,
+    payload: p
+  }
+}
+
+construct-event
+meta {
+    ctx: {"seon.webhook.secret": {required: false}},
+    doc: """
+    Verify a SEON webhook request (see `verify-request`) and return its
+    normalized event (see `parse-event`), or an `Err` when the signature is
+    invalid, stale, or the body is not valid JSON.
+
+    **Example**
+
+    ```hot
+    seon-webhook
+    meta {webhook: {service: "seon", path: "/seon/webhook"}, secret-headers: ["seon-signature"]}
+    fn (request) {
+      event ::seon::webhooks/construct-event(request)
+      cond {
+        is-err(event) => { ::hot::http/HttpResponse({status: 403, body: {ok: false}}) }
+        event.is-ping => { ::hot::http/HttpResponse({status: 200, body: {ok: true, event: "pong"}}) }
+        => { ::hot::http/HttpResponse({status: 200, body: {ok: true}}) }
+      }
+    }
+    ```
+    """
+}
+fn
+(request: Map): Map {
+  secret or(::ctx/get("seon.webhook.secret"), "")
+  if(is-empty(secret),
+    fail("seon.webhook.secret is not set. Add your SEON webhook signing secret in Context Variables to verify webhook requests.")
+  )
+  construct-event(request, secret, DEFAULT_TOLERANCE_SECONDS)
+},
+(request: Map, secret: Str): Map {
+  construct-event(request, secret, DEFAULT_TOLERANCE_SECONDS)
+},
+(request: Map, secret: Str, tolerance-seconds: Int): Map {
+  cond {
+    not(verify-request(request, secret, tolerance-seconds)) => {
+      err("seon: webhook signature verification failed")
+    }
+
+    is-map(get(request, "body")) => { parse-event(request) }
+    => {
+      raw ::hot::http/raw-body(request)
+      parsed from-json(if(is-bytes(raw), Str(raw), raw))
+      cond {
+        or(is-err(parsed), not(is-map(parsed))) => { err("seon: webhook body is not a JSON object") }
+        => { parse-event({...request, body: parsed}) }
+      }
+    }
+  }
+}
+
+dedupe-key
+meta {
+    doc: """
+    Compute a stable, deterministic idempotency key for a parsed SEON
+    webhook event. Prefers SEON's unique `request-id` (`Request-Id` header)
+    when present; otherwise joins non-null `[event, resource-id, state,
+    timestamp]` with `"|"`. Pure.
+
+    **Example**
+
+    ```hot
+    ::seon::webhooks/dedupe-key({event: "idv:session_finished", request-id: "req_123"})
+    // "idv:session_finished|req_123"
+
+    ::seon::webhooks/dedupe-key({event: "transaction/processed", transaction-id: "txn_1", state: "APPROVE", timestamp: "2026-12-01T00:00:00Z"})
+    // "transaction/processed|txn_1|APPROVE|2026-12-01T00:00:00Z"
+    ```
+    """
+}
+fn (event: Map): Str {
+  ev get(event, "event")
+  req-id get(event, "request-id")
+  resource-id or(get(event, "transaction-id"), or(get(event, "session-id"), get(event, "execution-id")))
+  parts cond {
+    and(is-str(req-id), not(is-empty(trim(req-id)))) => { [ev, trim(req-id)] }
+    => { [ev, resource-id, get(event, "state"), get(event, "timestamp")] }
+  }
+
+  join(map(filter(parts, (v) { and(is-some(v), not(is-empty(trim(Str(v))))) }), (v) { trim(Str(v)) }), "|")
+}

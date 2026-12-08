@@ -1,0 +1,115 @@
+::seon::test::intelligence ns
+meta ["test"]
+
+::api ::seon::api
+::intel ::seon::intelligence
+
+// ============================================================================
+// GET Email v2.2, Phone v1.4 (deprecated by SEON), IP v1 request builders
+// ============================================================================
+
+test-check-email-request
+meta ["test"] fn () {
+  spec ::intel/check-email-request("ada+vip@example.com", {
+    include: ["history", "flags", "id"],
+    flags_timeframe_days: 10,
+    timeout: 3000,
+    exclude: null
+  })
+  assert-eq("GET", spec.method)
+  assert-eq("/SeonRestService/email-api/v2.2/ada%2Bvip%40example.com", spec.path)
+  assert-eq({include: ["history", "flags", "id"], flags_timeframe_days: 10, timeout: 3000}, spec.query)
+
+  full-url `https://api.seon.io${spec.path}${::api/query-string(spec.query)}`
+  req ::api/build-request(spec.method, full-url, null, "k_test")
+  assert-eq("GET", req.method)
+  assert-eq("k_test", get(req.headers, "X-API-KEY"))
+  assert(contains(req.url, "include=history%2Cflags%2Cid"))
+  assert(contains(req.url, "timeout=3000"))
+
+  bare ::intel/check-email-request("  user@example.com  ")
+  assert-eq("/SeonRestService/email-api/v2.2/user%40example.com", bare.path)
+  assert-eq({}, bare.query)
+
+  assert(is-err(::intel/check-email-request("   ")), "blank email errs")
+}
+
+test-check-phone-request
+meta ["test"] fn () {
+  spec ::intel/check-phone-request("+12025550142", {
+    include: ["cnam_lookup", "hlr_details", "history", "flags"],
+    exclude: ["photo", "last_seen"],
+    timeout: 3000,
+    flags_timeframe_days: null
+  })
+  assert-eq("GET", spec.method)
+  assert-eq("/SeonRestService/phone-api/v1.4/%2B12025550142", spec.path)
+  assert-eq({
+    include: ["cnam_lookup", "hlr_details", "history", "flags"],
+    exclude: ["photo", "last_seen"],
+    timeout: 3000
+  }, spec.query)
+
+  assert(is-err(::intel/check-phone-request("")), "empty phone errs")
+}
+
+test-check-ip-request
+meta ["test"] fn () {
+  ipv4 ::intel/check-ip-request("1.1.1.1", {include: ["history", "flags"], flags_timeframe_days: 30})
+  assert-eq("GET", ipv4.method)
+  assert-eq("/SeonRestService/ip-api/v1/1.1.1.1", ipv4.path)
+  assert-eq({include: ["history", "flags"], flags_timeframe_days: 30}, ipv4.query)
+
+  ipv6 ::intel/check-ip-request("2001:db8::1")
+  assert-eq("/SeonRestService/ip-api/v1/2001%3Adb8%3A%3A1", ipv6.path)
+  assert-eq({}, ipv6.query)
+
+  assert(is-err(::intel/check-ip-request("  ")), "blank IP errs")
+}
+
+// ============================================================================
+// POST Email v3 & Phone v2 request builders
+// ============================================================================
+
+test-check-email-v3-request
+meta ["test"] fn () {
+  bare ::intel/check-email-v3-request("user@example.com")
+  assert-eq("POST", bare.method)
+  assert-eq("/SeonRestService/email-api/v3", bare.path)
+  assert-eq({email: "user@example.com"}, bare.body, "empty config omitted")
+
+  with-cfg ::intel/check-email-v3-request("user@example.com", {timeout: 5000, flags_timeframe_days: 365, priority_sites: null})
+  assert-eq({email: "user@example.com", config: {timeout: 5000, flags_timeframe_days: 365}}, with-cfg.body)
+
+  assert(is-err(::intel/check-email-v3-request("")), "empty email errs")
+}
+
+test-check-phone-v2-request
+meta ["test"] fn () {
+  bare ::intel/check-phone-v2-request("+12025550142")
+  assert-eq("POST", bare.method)
+  assert-eq("/SeonRestService/phone-api/v2", bare.path)
+  assert-eq({phone: "+12025550142"}, bare.body, "empty config omitted")
+
+  with-cfg ::intel/check-phone-v2-request("+12025550142", {timeout: 4000, unused: null})
+  assert-eq({phone: "+12025550142", config: {timeout: 4000}}, with-cfg.body)
+
+  assert(is-err(::intel/check-phone-v2-request("  ")), "blank phone errs")
+}
+
+// ============================================================================
+// Wrappers validate inputs & credentials before making HTTP calls
+// ============================================================================
+
+test-wrappers-validate-before-network
+meta ["test"] fn () {
+  assert(is-err(::intel/check-email("", {}, {api-key: "unused"})))
+  assert(is-err(::intel/check-phone(" ", {}, {api-key: "unused"})))
+  assert(is-err(::intel/check-ip("", {}, {api-key: "unused"})))
+  assert(is-err(::intel/check-email-v3("", {}, {api-key: "unused"})))
+  assert(is-err(::intel/check-phone-v2("", {}, {api-key: "unused"})))
+
+  bad-key ::intel/check-ip("1.1.1.1", {}, {api-key: ""})
+  assert(is-err(bad-key))
+  assert(contains(err-value(bad-key), "api-key"))
+}

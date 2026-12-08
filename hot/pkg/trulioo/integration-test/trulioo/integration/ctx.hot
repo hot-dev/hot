@@ -1,0 +1,40 @@
+::trulioo::integration::ctx ns
+
+::env ::hot::env
+
+// Credentials for the trulioo integration suite. Unset environment variables
+// are skipped entirely so absent credentials behave exactly as if never
+// configured.
+::hot::ctx/set(filter-vals({
+    "trulioo.client.id": ::env/get("TRULIOO_CLIENT_ID", ""),
+    "trulioo.client.secret": ::env/get("TRULIOO_CLIENT_SECRET", ""),
+    "trulioo.scope": ::env/get("TRULIOO_SCOPE", ""),
+    "trulioo.access.token": ::env/get("TRULIOO_ACCESS_TOKEN", ""),
+    "trulioo.api.key": ::env/get("TRULIOO_API_KEY", ""),
+    "trulioo.env": ::env/get("TRULIOO_ENV", ""),
+    "trulioo.base.url": ::env/get("TRULIOO_BASE_URL", ""),
+    "trulioo.token.url": ::env/get("TRULIOO_TOKEN_URL", ""),
+}, (v) { not(is-empty(v)) }))
+
+package-id
+meta {
+    doc: """Optional TRULIOO_PACKAGE_ID used by configuration smoke tests, or empty string when unset."""
+}
+fn (): Str {
+    ::env/get("TRULIOO_PACKAGE_ID", "")
+}
+
+configured
+meta {
+    doc: """True when Trulioo OAuth client credentials, access token, or API key are set."""
+}
+fn (): Bool {
+    ::trulioo::api/is-configured()
+}
+
+skip
+meta {doc: """Record a skip and pass."""}
+fn (why: Str): Bool {
+    println(`trulioo integration: ${why} - skipping`)
+    assert(true, `skipped: ${why}`)
+}

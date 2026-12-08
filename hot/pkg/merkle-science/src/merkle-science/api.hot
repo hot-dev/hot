@@ -1,0 +1,1093 @@
+::merkle-science::api ns
+meta {
+    ctx: {
+        "merkle-science.api.key": {required: false},
+        "merkle-science.base.url": {required: false, secret: false}
+    },
+    doc: """
+    Transport for the Merkle Science Compass REST API: `X-API-KEY`
+    authentication, compacted JSON bodies that omit unset optional fields,
+    DRF-style pagination (`count` / `next` / `previous` / `results`),
+    PII- and secret-redacted `HttpError` responses, and the low-level `call`
+    escape hatch.
+
+    **No retries.** Nothing in this package retries or sleeps. A 429 or 5xx
+    response comes back as `err(HttpError)`. Check `is-retryable` (408, 429,
+    500, 502, 503, 504) and let a Hot handler or schedule `retry` policy back
+    off.
+
+    **Per-call credentials.** Every API-calling function accepts an optional
+    trailing `opts` Map (or `RequestOptions`), resolved by `resolve`: `opts`
+    first, then context variables (`merkle-science.api.key`,
+    `merkle-science.base.url`), then defaults (`DEFAULT_BASE_URL`). Nothing
+    from `opts` is written to context, so one run can serve many tenants and
+    parallel flows never share credentials. Every resolved credential is masked
+    in call records with `::hot::ctx/mark-secret`. An `api-key` present in
+    `opts` but blank or null is an Err, never a fallback to context. A per-call
+    `base-url` requires `api-key` in the same `opts` so context secrets are
+    never sent to a custom URL.
+    """
+}
+
+::ctx ::hot::ctx
+::uri ::hot::uri
+::re ::hot::regex
+::http ::hot::http
+
+is-ok-response ::hot::http/is-ok-response
+HttpRequest ::hot::http/HttpRequest
+HttpResponse ::hot::http/HttpResponse
+
+USER_AGENT
+meta {
+    doc: """
+    `User-Agent` header sent on every Merkle Science Compass request.
+
+    **Example**
+
+    ```hot
+    ::merkle-science::api/USER_AGENT  // "hot-dev-merkle-science/0.1.0"
+    ```
+    """
+}
+"hot-dev-merkle-science/0.1.0"
+
+DEFAULT_BASE_URL
+meta {
+    doc: """
+    Default Merkle Science Compass REST API base URL (no trailing slash).
+    Override with `merkle-science.base.url` or per-call `opts.base-url` for
+    dedicated tenant instances, sandbox environments, or other API versions
+    (such as `/api/v3` or `/api/v4.1`).
+
+    **Example**
+
+    ```hot
+    ::merkle-science::api/DEFAULT_BASE_URL  // "https://api.merklescience.com/api/v4.2"
+    ```
+    """
+}
+"https://api.merklescience.com/api/v4.2"
+
+MAX_PAGES
+meta {
+    doc: """
+    Safety ceiling on pages fetched in a single `collect-pages` traversal (`1000`).
+
+    **Example**
+
+    ```hot
+    ::merkle-science::api/MAX_PAGES  // 1000
+    ```
+    """
+}
+1000
+
+RETRYABLE_STATUSES
+meta {
+    doc: """
+    HTTP status codes that are transient and safe for a caller or handler
+    retry policy to retry: 408, 429, 500, 502, 503, and 504.
+
+    **Example**
+
+    ```hot
+    in(429, ::merkle-science::api/RETRYABLE_STATUSES)  // true
+    ```
+    """
+}
+[408, 429, 500, 502, 503, 504]
+
+SENSITIVE_KEYS
+meta {
+    doc: """
+    Normalized attribute names (lowercase, `-` and `_` stripped) whose values
+    are replaced with `"[redacted]"` inside `HttpError` bodies so credentials,
+    caller references, and PII never leak into logs or traces.
+
+    **Example**
+
+    ```hot
+    in("xapikey", ::merkle-science::api/SENSITIVE_KEYS)  // true
+    ```
+    """
+}
+[
+  "apikey", "xapikey", "xwebhookkey", "webhooksecret", "secret",
+  "authorization", "signature", "xsignature", "password", "token",
+  "downloadurl",
+  "email", "emailaddress", "phonenumber", "phone",
+  "ssn", "tin", "taxid", "passport", "passportnumber", "documentnumber",
+  "dob", "dateofbirth", "iban", "accountnumber", "routingnumber",
+  "callerreference"
+]
+
+// ---------------------------------------------------------------------------
+// Redaction
+// ---------------------------------------------------------------------------
+
+redact-text
+meta {
+    doc: """
+    Mask potential PII and blockchain addresses/hashes in free text: emails
+    become `[redacted-email]`, EVM/hex addresses and tx hashes (`0x` + 40-64
+    hex chars), Bech32 Bitcoin addresses (`bc1...`), and runs of four or more
+    digits (covering SSNs, TINs, dates of birth, phone and account numbers)
+    become `[redacted]`. Exposed for testing.
+
+    **Example**
+
+    ```hot
+    ::merkle-science::api/redact-text("Bad address 0x0000000000000000000000000000000000000001 for ada@example.com")
+    // "Bad address [redacted] for [redacted-email]"
+    ```
+    """
+}
+fn (text: Str): Str {
+  text
+    |> ::re/replace-all("[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\\.[A-Za-z]{2,}", "[redacted-email]")
+    |> ::re/replace-all("0x[0-9a-fA-F]{40,64}", "[redacted]")
+    |> ::re/replace-all("\\bbc1[a-zA-Z0-9]{25,62}\\b", "[redacted]")
+    |> ::re/replace-all("[0-9][0-9 ./-]{2,}[0-9]", "[redacted]")
+}
+
+is-sensitive-key
+meta {
+    doc: """
+    True when `key` matches an entry in `SENSITIVE_KEYS` after lowercasing and
+    stripping `-` and `_`. Exposed for testing.
+
+    **Example**
+
+    ```hot
+    ::merkle-science::api/is-sensitive-key("X-API-KEY")         // true
+    ::merkle-science::api/is-sensitive-key("caller_reference")  // true
+    ::merkle-science::api/is-sensitive-key("blockchain")        // false
+    ```
+    """
+}
+fn (key: Any): Bool {
+  normalized lowercase(Str(key)) |> replace("-", "") |> replace("_", "")
+  in(normalized, SENSITIVE_KEYS)
+}
+
+redact
+meta {
+    doc: """
+    Recursively remove PII, secrets, and embedded wallet addresses from a
+    decoded error payload: values under sensitive keys become `"[redacted]"`,
+    and all other strings are masked with `redact-text`. Applied to every
+    `HttpError`. Exposed for testing.
+
+    **Example**
+
+    ```hot
+    ::merkle-science::api/redact({blockchain: ["Invalid"], "X-API-KEY": "ms_secret", caller_reference: "user_9"})
+    // {blockchain: ["Invalid"], "X-API-KEY": "[redacted]", caller_reference: "[redacted]"}
+    ```
+    """
+}
+fn (value: Any): Any {
+  cond {
+    is-map(value) => {
+      reduce(keys(value), (acc, k) {
+        v get(value, k)
+        assoc(acc, k, if(and(is-sensitive-key(k), is-some(v)), "[redacted]", redact(v)))
+      }, {})
+    }
+
+    is-vec(value) => { map(value, (item) { redact(item) }) }
+    is-str(value) => { redact-text(value) }
+    => { value }
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Errors
+// ---------------------------------------------------------------------------
+
+HttpError
+meta {
+    doc: """
+    A non-2xx Merkle Science Compass API response.
+
+    - `status`: HTTP status code (`400`, `401`, `403`, `404`, `429`, `5xx`, ...)
+    - `headers`: response headers Map
+    - `body`: decoded response body with PII, secrets, and addresses redacted
+    - `message`: one readable redacted summary line (safe to log)
+    - `error-code`: vendor `code` / `error_code` / `error` string when present
+    - `detail`: concise redacted DRF `detail`, `message`, or field-error text
+    - `request-id`: `x-request-id` / `x-amzn-requestid` / body `request_id` when present
+    - `retry-after`: parsed integer seconds from `Retry-After`, else null
+
+    **Example**
+
+    ```hot
+    e ::merkle-science::api/HttpError(::hot::http/HttpResponse({
+      status: 429,
+      headers: {"retry-after": "10"},
+      body: {detail: "Request was throttled."}
+    }))
+    e.status       // 429
+    e.retry-after  // 10
+    ```
+    """
+}
+type {
+    status: Int,
+    headers: Map,
+    body: Any,
+    message: Str,
+    error-code: Str?,
+    detail: Str?,
+    request-id: Str?,
+    retry-after: Int?
+}
+
+parse-int
+meta {
+    doc: """
+    Parse an `Int` from an `Int` or decimal-digit `Str`; returns `null` for
+    anything else without throwing. Exposed for testing.
+
+    **Example**
+
+    ```hot
+    ::merkle-science::api/parse-int("30")   // 30
+    ::merkle-science::api/parse-int("abc")  // null
+    ```
+    """
+}
+fn (value: Any): Int? {
+  cond {
+    is-int(value) => { value }
+    not(is-str(value)) => { null }
+    ::re/is-match(trim(value), "^-?[0-9]{1,15}$") => { Int(trim(value)) }
+    => { null }
+  }
+}
+
+header
+meta {
+    doc: """
+    Case-insensitive header lookup on a headers Map. Returns `null` when absent.
+    Exposed for testing.
+
+    **Example**
+
+    ```hot
+    ::merkle-science::api/header({"Retry-After": "12"}, "retry-after")  // "12"
+    ::merkle-science::api/header({}, "retry-after")  // null
+    ```
+    """
+}
+fn (headers: Any, name: Str): Str? {
+  hs if(is-map(headers), headers, {})
+  wanted lowercase(name)
+  direct get(hs, wanted)
+  cond {
+    is-some(direct) => { Str(direct) }
+    => {
+      matches filter(keys(hs), (k) { eq(lowercase(Str(k)), wanted) })
+      if(is-empty(matches), null, Str(get(hs, first(matches))))
+    }
+  }
+}
+
+decode-body
+meta {no-doc: true}
+fn (body: Any): Any {
+  cond {
+    is-bytes(body) => {
+      text Str(body)
+      parsed from-json(text)
+      if(is-err(parsed), text, parsed)
+    }
+
+    is-str(body) => {
+      trimmed trim(body)
+      cond {
+        or(starts-with(trimmed, "{"), starts-with(trimmed, "[")) => {
+          parsed from-json(trimmed)
+          if(is-err(parsed), body, parsed)
+        }
+        => { body }
+      }
+    }
+    => { body }
+  }
+}
+
+body-str
+meta {no-doc: true}
+fn (body: Any, key: Str): Str? {
+  v if(is-map(body), get(body, key), null)
+  cond {
+    is-str(v) => { if(is-empty(trim(v)), null, trim(v)) }
+    is-int(v) => { Str(v) }
+    => { null }
+  }
+}
+
+extract-error-code
+meta {no-doc: true}
+fn (body: Any): Str? {
+  or(body-str(body, "error_code"), or(body-str(body, "code"), body-str(body, "error")))
+}
+
+format-drf-value
+meta {no-doc: true}
+fn (v: Any): Str? {
+  cond {
+    is-str(v) => { if(is-empty(trim(v)), null, trim(v)) }
+    is-vec(v) => {
+      strs filter(map(v, (item) {
+        cond {
+          is-str(item) => { if(is-empty(trim(item)), null, trim(item)) }
+          is-map(item) => { to-json(item) }
+          is-some(item) => { Str(item) }
+          => { null }
+        }
+      }), is-some)
+      if(is-empty(strs), null, join(strs, ", "))
+    }
+
+    is-map(v) => { to-json(v) }
+    => { null }
+  }
+}
+
+extract-detail
+meta {no-doc: true}
+fn (body: Any): Str? {
+  cond {
+    is-map(body) => {
+      direct or(
+        body-str(body, "detail"),
+        or(body-str(body, "message"), format-drf-value(get(body, "non_field_errors")))
+      )
+      cond {
+        is-some(direct) => { direct }
+        => {
+          meta-keys ["code", "error", "error_code", "request_id", "requestId"]
+          field-keys filter(keys(body), (k) { not(in(Str(k), meta-keys)) })
+          parts filter(map(field-keys, (k) {
+            formatted format-drf-value(get(body, k))
+            if(is-some(formatted), `${k}: ${formatted}`, null)
+          }), is-some)
+          if(is-empty(parts), null, join(parts, "; "))
+        }
+      }
+    }
+
+    and(is-str(body), not(is-empty(trim(or(body, ""))))) => {
+      t trim(body)
+      if(gt(length(t), 200), `${slice(t, 0, 200)}...`, t)
+    }
+    => { null }
+  }
+}
+
+error-message
+meta {
+    doc: """
+    Build a concise, redacted one-line error message from an HTTP status and
+    decoded (redacted) body, with actionable hints for 401 and 429 responses.
+    Exposed for testing.
+
+    **Example**
+
+    ```hot
+    ::merkle-science::api/error-message(400, {blockchain: ["A valid integer is required."]})
+    // "merkle-science: HTTP 400: blockchain: A valid integer is required."
+    ```
+    """
+}
+fn (status: Int, body: Any): Str {
+  code extract-error-code(body)
+  code-part if(is-some(code), ` (${code})`, "")
+  detail extract-detail(body)
+
+  hint cond {
+    eq(status, 401) => { "check merkle-science.api.key" }
+    eq(status, 429) => { "rate limited" }
+    => { null }
+  }
+
+  summary cond {
+    and(is-some(detail), is-some(hint)) => { `${detail} (${hint})` }
+    is-some(detail) => { detail }
+    is-some(hint) => { hint }
+    => { "no error details" }
+  }
+
+  `merkle-science: HTTP ${status}${code-part}: ${redact-text(summary)}`
+}
+
+HttpResponse -> HttpError
+meta {
+    doc: """
+    Build an `HttpError` from a non-2xx `HttpResponse`: decodes and redacts
+    the body, lifts DRF `detail` / field errors, error code, request id, and
+    `Retry-After`.
+
+    **Example**
+
+    ```hot
+    resp ::hot::http/HttpResponse({status: 404, headers: {}, body: {detail: "Not found."}})
+    ::merkle-science::api/HttpError(resp).status  // 404
+    ```
+    """
+}
+fn (response: HttpResponse): HttpError {
+  headers or(response.headers, {})
+  body redact(decode-body(response.body))
+  req-id or(
+    header(headers, "x-request-id"),
+    or(header(headers, "x-amzn-requestid"), or(body-str(body, "request_id"), body-str(body, "requestId")))
+  )
+  HttpError({
+    status: response.status,
+    headers: headers,
+    body: body,
+    message: error-message(response.status, body),
+    error-code: extract-error-code(body),
+    detail: extract-detail(body),
+    request-id: req-id,
+    retry-after: parse-int(header(headers, "retry-after"))
+  })
+}
+
+plain-error
+meta {no-doc: true}
+fn (error: Result): Any {
+  payload if(is-err(error), err-value(error), error)
+  if(or(is-null(payload), is-str(payload)), payload, untype(payload))
+}
+
+error-status
+meta {
+    doc: """
+    The HTTP status of a failed call (an `HttpError`, a `Result.Err` holding
+    one, or a Map with `status`), or `null` for transport errors.
+
+    **Example**
+
+    ```hot
+    ::merkle-science::api/error-status(err({status: 429}))  // 429
+    ::merkle-science::api/error-status(err("connection reset"))  // null
+    ```
+    """
+}
+fn (error: Result): Int? {
+  payload plain-error(error)
+  if(is-map(payload), parse-int(get(payload, "status")), null)
+}
+
+retry-after
+meta {
+    doc: """
+    The `retry-after` seconds from a failed call (`HttpError`, `Result.Err`,
+    or headers Map), or `null` when absent.
+
+    **Example**
+
+    ```hot
+    ::merkle-science::api/retry-after(err({status: 429, retry-after: 10}))  // 10
+    ::merkle-science::api/retry-after(err({status: 500}))  // null
+    ```
+    """
+}
+fn (error: Result): Int? {
+  payload plain-error(error)
+  cond {
+    not(is-map(payload)) => { null }
+    is-some(get(payload, "retry-after")) => { parse-int(get(payload, "retry-after")) }
+    is-map(get(payload, "headers")) => { parse-int(header(get(payload, "headers"), "retry-after")) }
+    => { null }
+  }
+}
+
+is-retryable
+meta {
+    doc: """
+    True when a failed call has a transient HTTP status worth retrying via a
+    caller or handler retry policy: 408, 429, 500, 502, 503, or 504.
+
+    **Example**
+
+    ```hot
+    ::merkle-science::api/is-retryable(err({status: 429}))  // true
+    ::merkle-science::api/is-retryable(err({status: 400}))  // false
+    ```
+    """
+}
+fn (error: Result): Bool {
+  status error-status(error)
+  and(is-some(status), in(status, RETRYABLE_STATUSES))
+}
+
+// ---------------------------------------------------------------------------
+// Credentials and endpoint resolution
+// ---------------------------------------------------------------------------
+
+RequestOptions
+meta {
+    doc: """
+    Per-request options accepted as the optional trailing argument of every
+    API-calling function. A plain Map with the same keys works too.
+
+    - `api-key`: overrides `merkle-science.api.key` for this call (masked in
+      call records; blank or null is an Err, never a fallback to context)
+    - `base-url`: custom base URL for this call; requires `api-key` in the same
+      `opts` so context credentials are never sent to a custom URL
+
+    **Example**
+
+    ```hot
+    ::merkle-science::api/RequestOptions({api-key: "ms_key", base-url: "https://api.merklescience.com/api/v4.2"})
+    ```
+    """
+}
+type {
+    api-key: Str?,
+    base-url: Str?
+}
+
+non-blank
+meta {no-doc: true}
+fn (value: Any): Str? {
+  if(is-str(value), if(is-empty(trim(value)), null, trim(value)), null)
+}
+
+strip-trailing-slash
+meta {no-doc: true}
+fn (url: Str): Str {
+  trimmed trim(url)
+  cond {
+    and(gt(length(trimmed), 1), ends-with(trimmed, "/")) => {
+      strip-trailing-slash(slice(trimmed, 0, sub(length(trimmed), 1)))
+    }
+    => { trimmed }
+  }
+}
+
+resolve-from
+meta {
+    doc: """
+    Pure credential and endpoint resolver: merges `opts` over `ctx-values`
+    (`merkle-science.api.key`, `merkle-science.base.url`) and defaults
+    (`DEFAULT_BASE_URL`).
+
+    Rules:
+    - `opts.api-key` wins over context; if `"api-key"` is present in `opts`
+      but blank or null, returns `Err` (never falls back to context).
+    - `opts.base-url` requires `opts.api-key` in the same `opts` so context
+      secrets are never sent to a custom URL.
+    - Trailing slashes on `base-url` are stripped.
+    - Returns `{api-key, base-url}` or `Err`. Never writes to context.
+
+    **Example**
+
+    ```hot
+    creds ::merkle-science::api/resolve-from({}, {"merkle-science.api.key": "ms_test"})
+    creds.base-url  // "https://api.merklescience.com/api/v4.2"
+    ```
+    """
+}
+fn (options: Map, ctx-values: Map): Map {
+  opts-has-key in("api-key", keys(options))
+  opts-key non-blank(get(options, "api-key"))
+  ctx-key non-blank(get(ctx-values, "merkle-science.api.key"))
+  key or(opts-key, ctx-key)
+
+  opts-has-base-url in("base-url", keys(options))
+  opts-base-url non-blank(get(options, "base-url"))
+  ctx-base-url non-blank(get(ctx-values, "merkle-science.base.url"))
+
+  cond {
+    and(opts-has-key, is-null(opts-key)) => {
+      err("merkle-science: api-key is in the call's opts but is blank or null. Pass a value, or leave api-key out to use merkle-science.api.key.")
+    }
+
+    and(opts-has-base-url, is-null(opts-base-url)) => {
+      err("merkle-science: base-url is in the call's opts but is blank or null. Pass a valid URL, or leave base-url out.")
+    }
+
+    and(is-some(opts-base-url), is-null(opts-key)) => {
+      err("merkle-science: base-url is in the call's opts without api-key. Pass api-key with it; context credentials are never sent to a per-call URL.")
+    }
+
+    is-null(key) => {
+      err("merkle-science: merkle-science.api.key is not set. Add your Merkle Science API key in Context Variables, or pass {api-key: ...} in opts.")
+    }
+    => {
+      chosen-base or(opts-base-url, or(ctx-base-url, DEFAULT_BASE_URL))
+      {api-key: key, base-url: strip-trailing-slash(chosen-base)}
+    }
+  }
+}
+
+resolve
+meta {
+    ctx: {
+        "merkle-science.api.key": {required: false},
+        "merkle-science.base.url": {required: false, secret: false}
+    },
+    doc: """
+    Resolve credentials and base URL for one call from `opts` over context
+    variables (see `resolve-from`). Marks every resolved API key as secret via
+    `::hot::ctx/mark-secret` and never writes to context.
+
+    **Example**
+
+    ```hot
+    creds ::merkle-science::api/resolve({api-key: "ms_tenant_b"})
+    creds.base-url  // "https://api.merklescience.com/api/v4.2"
+    ```
+    """
+}
+fn
+(): Map {
+  resolve({})
+},
+(options: Any): Map {
+  opts if(is-null(options), {}, untype(options))
+  opts-key non-blank(get(opts, "api-key"))
+  if(is-some(opts-key), ::ctx/mark-secret(opts-key))
+  ctx-key ::ctx/get("merkle-science.api.key")
+  if(and(is-str(ctx-key), not(is-empty(trim(ctx-key)))), ::ctx/mark-secret(trim(ctx-key)))
+  resolve-from(opts, {
+    "merkle-science.api.key": ctx-key,
+    "merkle-science.base.url": ::ctx/get("merkle-science.base.url")
+  })
+}
+
+// ---------------------------------------------------------------------------
+// Bodies, queries, and paths
+// ---------------------------------------------------------------------------
+
+compact
+meta {
+    doc: """
+    Recursively drop null-valued keys from maps and null elements from vectors
+    so POST/PATCH bodies never send JSON `null` for unset optional fields.
+    `false`, `0`, and `""` are kept. Exposed for testing.
+
+    **Example**
+
+    ```hot
+    ::merkle-science::api/compact({identifier: "0x1", blockchain: 0, customer_id: null})
+    // {identifier: "0x1", blockchain: 0}
+    ```
+    """
+}
+fn (value: Any): Any {
+  cond {
+    is-map(value) => {
+      reduce(keys(value), (acc, k) {
+        v get(value, k)
+        if(is-null(v), acc, assoc(acc, k, compact(v)))
+      }, {})
+    }
+
+    is-vec(value) => { map(filter(value, is-some), (item) { compact(item) }) }
+    => { value }
+  }
+}
+
+query-string
+meta {
+    doc: """
+    Encode non-null `params` entries as `?k=v&...` (URL-encoded, Vec values
+    comma-joined). Returns `""` when nothing remains. Exposed for testing.
+
+    **Example**
+
+    ```hot
+    ::merkle-science::api/query-string({limit: 20, offset: 0, status: null})
+    // "?limit=20&offset=0"
+    ```
+    """
+}
+fn (params: Any): Str {
+  m if(is-null(params), {}, untype(params))
+  kept filter-vals(m, is-some)
+  pairs map(keys(kept), (k) {
+    v get(kept, k)
+    text if(is-vec(v), join(map(v, (x) { Str(x) }), ","), Str(v))
+    `${::uri/encode(Str(k))}=${::uri/encode(text)}`
+  })
+  if(is-empty(pairs), "", `?${join(pairs, "&")}`)
+}
+
+seg
+meta {
+    doc: """
+    Percent-encode one URL path segment (an address id, transaction id, or
+    alert id).
+
+    **Example**
+
+    ```hot
+    ::merkle-science::api/seg("alert/42")  // "alert%2F42"
+    ```
+    """
+}
+fn (id: Any): Str {
+  ::uri/encode(Str(id))
+}
+
+// ---------------------------------------------------------------------------
+// Requests
+// ---------------------------------------------------------------------------
+
+build-request
+meta {
+    doc: """
+    Build (without sending) the `HttpRequest` for a Merkle Science Compass API
+    call with `X-API-KEY` authentication. A Map or Vec `body` is compacted and
+    JSON-encoded; `null` or empty `""` sends no body. Exposed for testing.
+
+    **Example**
+
+    ```hot
+    req ::merkle-science::api/build-request("post", "https://api.merklescience.com/api/v4.2/addresses/", {identifier: "0xabc", blockchain: 1, customer_id: null}, "ms_test")
+    req.method  // "POST"
+    get(req.headers, "X-API-KEY")  // "ms_test"
+    ```
+    """
+}
+fn (method: Str, url: Str, body: Any, api-key: Str): HttpRequest {
+  encoded cond {
+    is-null(body) => { "" }
+    is-str(body) => { body }
+    is-map(body) => { to-json(compact(untype(body))) }
+    is-vec(body) => { to-json(compact(body)) }
+    => { "" }
+  }
+
+  has-body not(is-empty(encoded))
+  base {
+    "X-API-KEY": api-key,
+    Accept: "application/json",
+    "User-Agent": USER_AGENT
+  }
+
+  HttpRequest({
+    method: uppercase(method),
+    url: url,
+    headers: if(has-body, {...base, "Content-Type": "application/json"}, base),
+    body: encoded
+  })
+}
+
+response-body
+meta {no-doc: true}
+fn (body: Any): Any {
+  cond {
+    and(is-str(body), is-empty(trim(or(body, "")))) => { null }
+    => { body }
+  }
+}
+
+unwrap
+meta {
+    doc: """
+    Unwrap a Merkle Science `HttpResponse` (or transport `Err`): returns the
+    decoded body on 2xx (`null` when empty), passes transport `Err` through,
+    and wraps non-2xx responses in `err(HttpError)`. Exposed for testing.
+
+    **Example**
+
+    ```hot
+    ::merkle-science::api/unwrap(::hot::http/HttpResponse({status: 200, headers: {}, body: {risk_level: 1}}))
+    // {risk_level: 1}
+    ```
+    """
+}
+fn (response: Result): Any {
+  cond {
+    is-err(response) => { response }
+    is-ok-response(response) => { response-body(response.body) }
+    => { err(HttpError(response)) }
+  }
+}
+
+send-with-raw-query
+meta {no-doc: true}
+fn (method: Str, path: Str, raw-query: Str, body: Any, opts: Map): Any {
+  creds resolve(opts)
+  cond {
+    is-err(creds) => { creds }
+    => {
+      url `${creds.base-url}${path}${raw-query}`
+      unwrap(::http/request(build-request(method, url, body, creds.api-key)))
+    }
+  }
+}
+
+send
+meta {
+    doc: """
+    Send one Merkle Science Compass API request: `path` starts with `/` (e.g.
+    `"/addresses/"` or `"/addresses/alerts/"`), `query` becomes the query string, `body`
+    becomes compacted JSON (`null` sends none), and `opts` resolves credentials
+    and base URL (see `resolve`). Returns decoded JSON on 2xx, or
+    `err(HttpError)` on non-2xx.
+
+    **Example**
+
+    ```hot
+    res ::merkle-science::api/send("GET", "/blockchains/", {}, null, {})
+    if(is-err(res), ::merkle-science::api/error-status(res), res)
+    ```
+    """
+}
+fn
+(method: Str, path: Str, query: Map, body: Any): Any {
+  send(method, path, query, body, {})
+},
+(method: Str, path: Str, query: Map, body: Any, opts: Map): Any {
+  send-with-raw-query(method, path, query-string(query), body, opts)
+}
+
+request
+meta {
+    doc: """
+    Execute a pure request spec `{method, path, query?, body?}` (as returned by
+    the `*-request` builders). If `spec` is an `Err` (for instance from input
+    validation), it is returned as-is without sending an HTTP request.
+
+    **Example**
+
+    ```hot
+    spec ::merkle-science::screening/list-blockchains-request()
+    ::merkle-science::api/request(spec)
+    ```
+    """
+}
+fn
+(spec: Result): Any {
+  request(spec, {})
+},
+(spec: Result, opts: Map): Any {
+  cond {
+    is-err(spec) => { spec }
+    => {
+      send(
+        spec.method,
+        spec.path,
+        or(get(spec, "query"), {}),
+        get(spec, "body"),
+        opts
+      )
+    }
+  }
+}
+
+call
+meta {
+    doc: """
+    Low-level escape hatch for any Merkle Science Compass REST API endpoint.
+    `path` starts with `/` (e.g. `"/alert-statuses/"` or
+    `"/addresses/archive/"`). `params` become query parameters for `GET` and
+    `DELETE` and the compacted JSON body for other methods (`POST`, `PUT`,
+    `PATCH`).
+
+    **Example**
+
+    ```hot
+    ::merkle-science::api/call("GET", "/alert-statuses/", {})
+    ::merkle-science::api/call("POST", "/addresses/archive/", {identifier: "0x0000000000000000000000000000000000000001", blockchain: 1})
+    ```
+    """
+}
+fn
+(method: Str, path: Str): Any {
+  call(method, path, {}, {})
+},
+(method: Str, path: Str, params: Map): Any {
+  call(method, path, params, {})
+},
+(method: Str, path: Str, params: Map, opts: Map): Any {
+  m uppercase(method)
+  in-query or(eq(m, "GET"), eq(m, "DELETE"))
+  send(m, path, if(in-query, params, {}), if(in-query, null, params), opts)
+}
+
+// ---------------------------------------------------------------------------
+// DRF pagination (count / next / previous / results)
+// ---------------------------------------------------------------------------
+
+page-results
+meta {
+    doc: """
+    Extract the `results` Vec from a DRF-paginated Merkle Science response
+    (also accepting a bare Vec when an endpoint returns an unpaginated list),
+    or `[]` when absent. Exposed for testing.
+
+    **Example**
+
+    ```hot
+    ::merkle-science::api/page-results({count: 1, next: null, results: [{id: 1}]})
+    // [{id: 1}]
+    ```
+    """
+}
+fn (response: Any): Vec {
+  cond {
+    is-vec(response) => { response }
+    not(is-map(response)) => { [] }
+    is-vec(get(response, "results")) => { get(response, "results") }
+    => { [] }
+  }
+}
+
+page-count
+meta {
+    doc: """
+    Read the total record `count` from a DRF-paginated Merkle Science response,
+    or `null` when absent. Exposed for testing.
+
+    **Example**
+
+    ```hot
+    ::merkle-science::api/page-count({count: 42, next: null, results: []})  // 42
+    ```
+    """
+}
+fn (response: Any): Int? {
+  if(is-map(response), parse-int(get(response, "count")), null)
+}
+
+next-page-url
+meta {
+    doc: """
+    Read the non-blank `next` URL string from a DRF-paginated Merkle Science
+    response, or `null` when on the final page. Exposed for testing.
+
+    **Example**
+
+    ```hot
+    ::merkle-science::api/next-page-url({next: "https://api.merklescience.com/api/v4.2/addresses/alerts/?limit=20&offset=20", results: []})
+    // "https://api.merklescience.com/api/v4.2/addresses/alerts/?limit=20&offset=20"
+    ::merkle-science::api/next-page-url({next: null, results: []})  // null
+    ```
+    """
+}
+fn (response: Any): Str? {
+  if(is-map(response), non-blank(get(response, "next")), null)
+}
+
+next-query-string
+meta {
+    doc: """
+    Extract the `?query` suffix from a DRF `next` URL (stripping scheme, host,
+    path, and fragment) so pagination requests stay pinned to the caller's
+    configured `base-url` and path and never send `X-API-KEY` to another host.
+    Returns `""` when no query string is present. Exposed for testing.
+
+    **Example**
+
+    ```hot
+    ::merkle-science::api/next-query-string("https://api.merklescience.com/api/v4.2/addresses/alerts/?limit=20&offset=20")
+    // "?limit=20&offset=20"
+    ```
+    """
+}
+fn (next-url: Any): Str {
+  s non-blank(next-url)
+  cond {
+    is-null(s) => { "" }
+    not(contains(s, "?")) => { "" }
+    => {
+      after-q rest(split(s, "?"))
+      joined join(after-q, "?")
+      without-frag first(split(joined, "#"))
+      if(is-empty(without-frag), "", `?${without-frag}`)
+    }
+  }
+}
+
+collect-pages
+meta {
+    doc: """
+    Follow DRF `next` links using `fetch(next-url)` (called with `null` for the
+    first page, then each page's `next` URL string), concatenating `results`
+    until `limit` items are collected, `next` is `null`, a page returns zero
+    items, a duplicate `next` URL is detected, `MAX_PAGES` is reached, or
+    `fetch` returns an `Err` (propagated immediately). Exposed for testing.
+
+    **Example**
+
+    ```hot
+    fetch (nxt) { if(is-null(nxt), {count: 3, next: "?page=2", results: [1, 2]}, {count: 3, next: null, results: [3]}) }
+    ::merkle-science::api/collect-pages(fetch, 10)  // [1, 2, 3]
+    ```
+    """
+}
+fn
+(fetch: Fn, limit: Int): Vec {
+  collect-pages(fetch, null, limit, 1, [])
+},
+(fetch: Fn, next-url: Str?, limit: Int, page-num: Int, acc: Vec): Vec {
+  cond {
+    lte(limit, 0) => { [] }
+    gte(length(acc), limit) => { slice(acc, 0, limit) }
+    gt(page-num, MAX_PAGES) => { acc }
+    => {
+      resp fetch(next-url)
+      cond {
+        is-err(resp) => { resp }
+        => {
+          items page-results(resp)
+          combined concat(acc, items)
+          nxt next-page-url(resp)
+          repeated and(is-some(next-url), is-some(nxt), eq(nxt, next-url))
+          cond {
+            gte(length(combined), limit) => { slice(combined, 0, limit) }
+            eq(length(items), 0) => { combined }
+            is-null(nxt) => { combined }
+            repeated => { combined }
+            => { collect-pages(fetch, nxt, limit, add(page-num, 1), combined) }
+          }
+        }
+      }
+    }
+  }
+}
+
+collect
+meta {
+    doc: """
+    Collect up to `limit` items across DRF-paginated pages of `GET path`. The
+    first request uses `params`; subsequent requests extract the query string
+    from `next` and stay pinned to `path` on your configured `base-url`.
+
+    **Example**
+
+    ```hot
+    alerts ::merkle-science::api/collect("/addresses/alerts/", {limit: 50}, 200)
+    length(alerts)
+    ```
+    """
+}
+fn
+(path: Str, params: Map, limit: Int): Vec {
+  collect(path, params, limit, {})
+},
+(path: Str, params: Map, limit: Int, opts: Map): Vec {
+  initial-q query-string(params)
+  fetch (nxt) {
+    cond {
+      is-null(nxt) => { send-with-raw-query("GET", path, initial-q, null, opts) }
+      => {
+        q next-query-string(nxt)
+        if(is-empty(q), {results: [], next: null}, send-with-raw-query("GET", path, q, null, opts))
+      }
+    }
+  }
+
+  collect-pages(fetch, null, limit, 1, [])
+}

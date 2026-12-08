@@ -1,0 +1,402 @@
+::flagright::test::api ns
+meta ["test"]
+
+::api ::flagright::api
+
+RequestOptions ::flagright::api/RequestOptions
+HttpError ::flagright::api/HttpError
+HttpResponse ::hot::http/HttpResponse
+
+// ============================================================================
+// Regions and base URLs
+// ============================================================================
+
+test-regions-and-region-url
+meta ["test"] fn () {
+    assert-eq("https://sandbox.api.flagright.com", ::api/region-url("sandbox"))
+    assert-eq("https://sandbox-asia-1.api.flagright.com", ::api/region-url("sandbox-asia-1"))
+    assert-eq("https://us-1.api.flagright.com", ::api/region-url("us-1"))
+    assert-eq("https://eu-1.api.flagright.com", ::api/region-url(" EU-1 "))
+    assert-eq("https://eu-2.api.flagright.com", ::api/region-url("eu-2"))
+    assert-eq("https://asia-1.api.flagright.com", ::api/region-url("asia-1"))
+    assert-eq("https://asia-2.api.flagright.com", ::api/region-url("asia-2"))
+    assert-eq("https://asia-3.api.flagright.com", ::api/region-url("asia-3"))
+    assert-eq("https://au-1.api.flagright.com", ::api/region-url("au-1"))
+    assert-eq("https://me-1.api.flagright.com", ::api/region-url("me-1"))
+    assert-eq(::api/REGIONS, ::api/ENVIRONMENTS)
+    assert(is-err(::api/region-url("mars-1")), "unknown region errs")
+}
+
+// ============================================================================
+// Credential and endpoint resolution
+// ============================================================================
+
+CTX {"flagright.api.key": "fr_ctx_key", "flagright.region": "eu-1"}
+
+test-resolve-from-ctx-and-defaults
+meta ["test"] fn () {
+    r ::api/resolve-from({}, CTX)
+    assert-eq("fr_ctx_key", r.api-key)
+    assert-eq("eu-1", r.region)
+    assert-eq("https://eu-1.api.flagright.com", r.base-url)
+
+    defaulted ::api/resolve-from({}, {"flagright.api.key": "fr_only_key"})
+    assert-eq("sandbox", defaulted.region)
+    assert-eq("https://sandbox.api.flagright.com", defaulted.base-url)
+
+    via-env ::api/resolve-from({}, {"flagright.api.key": "fr_env_key", "flagright.env": "us-1"})
+    assert-eq("us-1", via-env.region)
+    assert-eq("https://us-1.api.flagright.com", via-env.base-url)
+
+    via-ctx-base ::api/resolve-from({}, {"flagright.api.key": "fr_key", "flagright.base.url": "https://custom.flagright.internal/"})
+    assert-eq("https://custom.flagright.internal", via-ctx-base.base-url, "trailing slash is stripped")
+}
+
+test-resolve-from-opts-override-ctx
+meta ["test"] fn () {
+    r ::api/resolve-from({api-key: "fr_tenant_b", region: "asia-1"}, CTX)
+    assert-eq("fr_tenant_b", r.api-key)
+    assert-eq("asia-1", r.region)
+    assert-eq("https://asia-1.api.flagright.com", r.base-url)
+
+    env-opt ::api/resolve-from({env: "eu-2"}, CTX)
+    assert-eq("fr_ctx_key", env-opt.api-key)
+    assert-eq("eu-2", env-opt.region)
+    assert-eq("https://eu-2.api.flagright.com", env-opt.base-url)
+
+    // opts.region overrides ctx flagright.base.url
+    over-ctx-url ::api/resolve-from({region: "us-1"}, {"flagright.api.key": "fr_key", "flagright.base.url": "https://proxy.example"})
+    assert-eq("https://us-1.api.flagright.com", over-ctx-url.base-url)
+
+    // opts.base-url with opts.api-key succeeds and trims trailing slashes
+    custom ::api/resolve-from({api-key: "fr_custom", base-url: "https://proxy.example///"}, CTX)
+    assert-eq("fr_custom", custom.api-key)
+    assert-eq("https://proxy.example", custom.base-url)
+}
+
+test-resolve-from-errors-and-security-guards
+meta ["test"] fn () {
+    missing ::api/resolve-from({}, {})
+    assert(is-err(missing), "missing api-key errs")
+    assert(contains(Str(err-value(missing)), "flagright.api.key"))
+
+    blank ::api/resolve-from({api-key: "   "}, CTX)
+    assert(is-err(blank), "blank opts api-key never falls back to ctx")
+    assert(contains(Str(err-value(blank)), "api-key"))
+
+    empty ::api/resolve-from({api-key: ""}, CTX)
+    assert(is-err(empty), "empty opts api-key errs")
+
+    null-key ::api/resolve-from({api-key: null}, CTX)
+    assert(is-err(null-key), "null opts api-key never falls back to ctx")
+
+    leak-guard ::api/resolve-from({base-url: "https://evil.example"}, CTX)
+    assert(is-err(leak-guard), "per-call base-url without per-call api-key never sends ctx credentials")
+    assert(contains(Str(err-value(leak-guard)), "base-url"))
+    assert(contains(Str(err-value(leak-guard)), "api-key"))
+
+    blank-url ::api/resolve-from({api-key: "fr_k", base-url: "  "}, CTX)
+    assert(is-err(blank-url), "blank per-call base-url errs")
+
+    conflict-opts ::api/resolve-from({region: "us-1", env: "eu-1"}, CTX)
+    assert(is-err(conflict-opts), "conflicting opts region and env err")
+
+    conflict-ctx ::api/resolve-from({}, {"flagright.api.key": "k", "flagright.region": "us-1", "flagright.env": "eu-1"})
+    assert(is-err(conflict-ctx), "conflicting ctx region and env err")
+
+    unknown-region ::api/resolve-from({region: "invalid-1"}, CTX)
+    assert(is-err(unknown-region), "unknown region errs")
+}
+
+test-resolve-marks-secret-and-never-writes-ctx
+meta ["test"] fn () {
+    r1 ::api/resolve({api-key: "fr_marked_key", region: "us-1"})
+    assert-eq("fr_marked_key", r1.api-key)
+    assert-eq("https://us-1.api.flagright.com", r1.base-url)
+
+    r2 ::api/resolve(RequestOptions({api-key: "fr_typed_key", env: "eu-1"}))
+    assert-eq("fr_typed_key", r2.api-key)
+    assert-eq("https://eu-1.api.flagright.com", r2.base-url)
+
+    assert(is-null(::hot::ctx/get("flagright.api.key")), "resolve never writes to ctx")
+    assert(is-err(::api/resolve({})), "empty ctx errs")
+    assert(is-err(::api/resolve({api-key: ""})), "blank key errs via resolve")
+    assert-eq("fr_ctx_key", ::api/resolve-from(untype(RequestOptions({})), CTX).api-key, "unset typed RequestOptions fields fall back to ctx")
+    assert-eq("https://us-1.api.flagright.com", ::api/resolve-from(untype(RequestOptions({region: "us-1"})), CTX).base-url, "typed RequestOptions overrides region using ctx key")
+}
+
+// ============================================================================
+// Bodies, queries, paths, and request building
+// ============================================================================
+
+test-compact-recursive
+meta ["test"] fn () {
+    out ::api/compact({
+        transactionId: "tx_1",
+        zero: 0,
+        flag: false,
+        empty: "",
+        unset: null,
+        nested: {keep: "yes", drop: null},
+        list: [{a: 1, b: null}, null, {c: false}]
+    })
+    assert-eq({
+        transactionId: "tx_1",
+        zero: 0,
+        flag: false,
+        empty: "",
+        nested: {keep: "yes"},
+        list: [{a: 1}, {c: false}]
+    }, out)
+}
+
+test-query-string-and-seg
+meta ["test"] fn () {
+    assert-eq("", ::api/query-string({}))
+    assert-eq("", ::api/query-string({page: null}))
+    assert-eq("", ::api/query-string(null))
+    assert-eq("?page=1&pageSize=50&tags=aml%2Cvip", ::api/query-string({page: 1, pageSize: 50, tags: ["aml", "vip"], status: null}))
+    assert-eq("?validateOriginUserId=false", ::api/query-string({validateOriginUserId: false}))
+    assert-eq("tx%2F..%2Fcases", ::api/seg("tx/../cases"))
+    assert-eq("user%2042", ::api/seg("user 42"))
+}
+
+test-build-request
+meta ["test"] fn () {
+    post-req ::api/build-request("post", "https://sandbox.api.flagright.com/transactions", {transactionId: "tx_1", note: null}, "fr_secret_key")
+    assert-eq("POST", post-req.method)
+    assert-eq("https://sandbox.api.flagright.com/transactions", post-req.url)
+    assert-eq("fr_secret_key", get(post-req.headers, "x-api-key"))
+    assert-eq("application/json", get(post-req.headers, "Accept"))
+    assert-eq("application/json", get(post-req.headers, "Content-Type"))
+    assert-eq(::api/USER_AGENT, get(post-req.headers, "User-Agent"))
+    assert-eq({transactionId: "tx_1"}, from-json(post-req.body))
+
+    get-req ::api/build-request("get", "https://sandbox.api.flagright.com/transactions/tx_1", null, "fr_secret_key")
+    assert-eq("GET", get-req.method)
+    assert-eq("", get-req.body)
+    assert(is-null(get(get-req.headers, "Content-Type")), "no Content-Type when body is empty")
+}
+
+test-send-without-key-errs-without-http
+meta ["test"] fn () {
+    assert(is-err(::api/send("GET", "/transactions/tx_1", {}, null, {})), "unset key errs")
+    assert(is-err(::api/call("GET", "/management/cases")), "call propagates missing credentials")
+}
+
+// ============================================================================
+// Errors, redaction, and retryability
+// ============================================================================
+
+test-redaction
+meta ["test"] fn () {
+    assert-eq("SSN [redacted] email [redacted-email]", ::api/redact-text("SSN 123-45-6789 email ada@example.com"))
+    assert-eq("DOB [redacted] phone [redacted]", ::api/redact-text("DOB 1990-01-31 phone 512 555 0199"))
+    assert(::api/is-sensitive-key("x-api-key"))
+    assert(::api/is-sensitive-key("dateOfBirth"))
+    assert(::api/is-sensitive-key("account_number"))
+    assert(::api/is-sensitive-key("IBAN"))
+    assert(not(::api/is-sensitive-key("transactionId")))
+
+    redacted ::api/redact({
+        userId: "u_1",
+        ssn: "123-45-6789",
+        iban: "DE89370400440532013000",
+        "x-api-key": "fr_live_abc",
+        details: [{dob: "1985-05-12", note: "Contact jane@acme.com or 415-555-0100"}]
+    })
+    assert-eq("u_1", redacted.userId)
+    assert-eq("[redacted]", redacted.ssn)
+    assert-eq("[redacted]", redacted.iban)
+    assert-eq("[redacted]", get(redacted, "x-api-key"))
+    assert-eq("[redacted]", redacted.details[0].dob)
+    assert(not(contains(redacted.details[0].note, "jane@acme.com")))
+    assert(not(contains(redacted.details[0].note, "555")))
+}
+
+test-http-error-parsing-and-redaction
+meta ["test"] fn () {
+    resp HttpResponse({
+        status: 400,
+        headers: {"X-Request-Id": "req-abc-123"},
+        body: {
+            errorCode: "BadRequestError",
+            message: "Invalid SSN 123-45-6789 for user ada@example.com",
+            validationError: "userDetails.dateOfBirth must be valid (1990-01-31)",
+            taxId: "98-7654321"
+        }
+    })
+    e HttpError(resp)
+    assert-eq(400, e.status)
+    assert-eq("BadRequestError", e.error-code)
+    assert-eq("req-abc-123", e.request-id)
+    assert(is-null(e.retry-after))
+    assert(contains(e.message, "HTTP 400"))
+    assert(contains(e.message, "BadRequestError"))
+    assert(not(contains(e.message, "6789")), "SSN digits redacted from message")
+    assert(not(contains(e.message, "ada@example.com")), "email redacted from message")
+    assert(not(contains(e.message, "1990")), "DOB redacted from message")
+    assert-eq("[redacted]", e.body.taxId)
+}
+
+test-http-error-429-retry-after-and-text-body
+meta ["test"] fn () {
+    resp HttpResponse({
+        status: 429,
+        headers: {"Retry-After": "15", "x-amzn-requestid": "amzn-99"},
+        body: "Too Many Requests"
+    })
+    e HttpError(resp)
+    assert-eq(429, e.status)
+    assert-eq(15, e.retry-after)
+    assert-eq("amzn-99", e.request-id)
+    assert-eq(15, ::api/retry-after(e))
+    assert-eq(15, ::api/retry-after(err(e)))
+    assert(contains(e.message, "HTTP 429"))
+    assert(contains(e.message, "rate limited"))
+}
+
+test-http-error-json-string-and-bytes-body
+meta ["test"] fn () {
+    from-str HttpError(HttpResponse({status: 401, headers: {}, body: "{\"errorCode\":\"UNAUTHORIZED\",\"message\":\"Invalid API key\"}"}))
+    assert-eq("UNAUTHORIZED", from-str.error-code)
+    assert(contains(from-str.message, "flagright.api.key"))
+
+    from-bytes HttpError(HttpResponse({status: 503, headers: {}, body: Bytes("{\"message\":\"Service unavailable\"}")}))
+    assert-eq(503, from-bytes.status)
+    assert(contains(from-bytes.message, "Service unavailable"))
+}
+
+test-is-retryable-and-error-status
+meta ["test"] fn () {
+    for-each([408, 429, 500, 502, 503, 504], (code) {
+        e HttpError(HttpResponse({status: code, headers: {}, body: {}}))
+        assert(::api/is-retryable(e), `${code} should be retryable`)
+        assert(::api/is-retryable(err(e)), `err(${code}) should be retryable`)
+        assert-eq(code, ::api/error-status(err(e)))
+    })
+    for-each([400, 401, 403, 404, 409, 422], (code) {
+        e HttpError(HttpResponse({status: code, headers: {}, body: {}}))
+        assert(not(::api/is-retryable(e)), `${code} should not be retryable`)
+    })
+    assert(not(::api/is-retryable(err("connection refused"))))
+    assert(is-null(::api/error-status(err("connection refused"))))
+    assert(not(::api/is-retryable(null)))
+}
+
+test-unwrap
+meta ["test"] fn () {
+    assert-eq({status: "ALLOW"}, ::api/unwrap(HttpResponse({status: 200, headers: {}, body: {status: "ALLOW"}})))
+    assert(is-null(::api/unwrap(HttpResponse({status: 204, headers: {}, body: "  "}))))
+    failed ::api/unwrap(HttpResponse({status: 404, headers: {}, body: {message: "Not found"}}))
+    assert(is-err(failed))
+    assert-eq(404, ::api/error-status(failed))
+    assert(is-err(::api/unwrap(err("timeout"))))
+}
+
+test-parse-int-and-header
+meta ["test"] fn () {
+    assert-eq(42, ::api/parse-int("42"))
+    assert-eq(42, ::api/parse-int(42))
+    assert(is-null(::api/parse-int("Wed, 21 Oct 2026 07:28:00 GMT")))
+    assert(is-null(::api/parse-int(null)))
+    assert-eq("abc", ::api/header({"X-Flagright-Signature": "abc"}, "x-flagright-signature"))
+    assert(is-null(::api/header({}, "x-flagright-signature")))
+    assert(is-null(::api/header(null, "x-flagright-signature")))
+}
+
+// ============================================================================
+// Pagination over fake fetchers
+// ============================================================================
+
+BATCH_PAGES [
+    [{transactionId: "t1"}, {transactionId: "t2"}],
+    [{transactionId: "t3"}, {transactionId: "t4"}],
+    [{transactionId: "t5"}]
+]
+
+fake-batch-fetch fn (p: Int, size: Int): Map {
+    idx sub(p, 1)
+    {
+        transactions: if(lt(idx, length(BATCH_PAGES)), BATCH_PAGES[idx], []),
+        totalCount: 5
+    }
+}
+
+// Models the documented `GET /management/cases` response: cursor `start` in,
+// `{items, next, hasNext, prev, hasPrev, count, pageSize, last}` out.
+fake-cases-fetch fn (start: Str?, size: Int): Map {
+    cond {
+        is-null(start) => { {items: [{caseId: "C-1"}, {caseId: "C-2"}], next: "cur_2", hasNext: true, hasPrev: false, count: 3, pageSize: size, last: "cur_2"} }
+        eq(start, "cur_2") => { {items: [{caseId: "C-3"}], prev: "cur_1", hasNext: false, hasPrev: true, count: 3, pageSize: size, last: "cur_2"} }
+        => { {items: [], hasNext: false, count: 3, pageSize: size} }
+    }
+}
+
+fake-no-total-fetch fn (p: Int, size: Int): Map {
+    cond {
+        eq(p, 1) => { {transactions: [{id: "a"}, {id: "b"}]} }
+        eq(p, 2) => { {transactions: [{id: "c"}]} }
+        => { {transactions: []} }
+    }
+}
+
+test-pagination-helpers
+meta ["test"] fn () {
+    assert-eq([{transactionId: "t1"}], ::api/page-items({transactions: [{transactionId: "t1"}], totalCount: 1}, "transactions"))
+    assert-eq([{caseId: "C-1"}], ::api/page-items({items: [{caseId: "C-1"}], hasNext: false}, "items"))
+    assert-eq([], ::api/page-items({data: [{caseId: "C-1"}]}, "items"))
+    assert-eq([], ::api/page-items(null, "items"))
+    assert-eq(42, ::api/page-total({totalCount: 42}))
+    assert(is-null(::api/page-total({})))
+
+    assert-eq("cur_2", ::api/next-cursor({items: [1], next: "cur_2", hasNext: true}))
+    assert-eq("cur_2", ::api/next-cursor({items: [1], next: "cur_2"}))
+    assert(is-null(::api/next-cursor({items: [1], next: "cur_2", hasNext: false})), "hasNext false stops")
+    assert(is-null(::api/next-cursor({items: [1], hasNext: true})), "missing next stops")
+    assert(is-null(::api/next-cursor({items: [1], next: " ", hasNext: true})), "blank next stops")
+
+    assert-eq(2, ::api/next-page({transactions: [1, 2], totalCount: 5}, 1, 2, "transactions"))
+    assert-eq(3, ::api/next-page({transactions: [3, 4], totalCount: 5}, 2, 2, "transactions"))
+    assert(is-null(::api/next-page({transactions: [5], totalCount: 5}, 3, 2, "transactions")), "last page stops")
+    assert(is-null(::api/next-page({transactions: [], totalCount: 5}, 4, 2, "transactions")), "empty page stops")
+    assert(is-null(::api/next-page({transactions: [1]}, 1, 2, "transactions")), "short page without total stops")
+}
+
+test-collect-pages-batch-cases-and-errors
+meta ["test"] fn () {
+    all-txns ::api/collect-pages(fake-batch-fetch, 1, 2, 100, "transactions", [])
+    assert-eq(["t1", "t2", "t3", "t4", "t5"], map(all-txns, (t) { t.transactionId }))
+
+    capped ::api/collect-pages(fake-batch-fetch, 1, 2, 3, "transactions", [])
+    assert-eq(["t1", "t2", "t3"], map(capped, (t) { t.transactionId }))
+
+    assert-eq([], ::api/collect-pages(fake-batch-fetch, 1, 2, 0, "transactions", []))
+
+    no-total ::api/collect-pages(fake-no-total-fetch, 1, 2, 50, "transactions", [])
+    assert-eq(["a", "b", "c"], map(no-total, (x) { x.id }))
+
+    failed ::api/collect-pages((p, s) { if(eq(p, 2), err("rate limited"), {transactions: [{id: "a"}], totalCount: 5}) }, 1, 1, 10, "transactions", [])
+    assert(is-err(failed), "first error stops pagination and propagates")
+}
+
+test-collect-cursor-pages-follows-next
+meta ["test"] fn () {
+    all-cases ::api/collect-cursor-pages(fake-cases-fetch, null, 2, 50, "items", [], 0)
+    assert-eq(["C-1", "C-2", "C-3"], map(all-cases, (c) { c.caseId }))
+
+    capped ::api/collect-cursor-pages(fake-cases-fetch, null, 2, 1, "items", [], 0)
+    assert-eq(["C-1"], map(capped, (c) { c.caseId }))
+
+    resumed ::api/collect-cursor-pages(fake-cases-fetch, "cur_2", 2, 50, "items", [], 0)
+    assert-eq(["C-3"], map(resumed, (c) { c.caseId }))
+
+    assert-eq([], ::api/collect-cursor-pages(fake-cases-fetch, null, 2, 0, "items", [], 0))
+
+    // A cursor that never changes must not loop.
+    stuck ::api/collect-cursor-pages((start, size) { {items: [{id: "x"}], next: "same", hasNext: true} }, "same", 1, 50, "items", [], 0)
+    assert-eq(1, length(stuck))
+
+    failed ::api/collect-cursor-pages((start, size) { if(is-null(start), {items: [{id: "a"}], next: "c2", hasNext: true}, err("rate limited")) }, null, 1, 10, "items", [], 0)
+    assert(is-err(failed), "first error stops cursor pagination and propagates")
+}

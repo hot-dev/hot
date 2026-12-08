@@ -1,0 +1,489 @@
+::freshdesk ns
+meta {
+    doc: """
+    Freshdesk REST API v2 bindings for Hot (`https://{domain}.freshdesk.com/api/v2/...`).
+
+    - `::freshdesk::tickets` — list tickets with RFC 5988 `Link` pagination,
+      search tickets with Freshdesk query syntax, CRUD tickets, list
+      conversations, send replies and internal/public notes, and list ticket
+      fields
+    - `::freshdesk::contacts` — list, read, create, and update contacts; list
+      and read companies; list agents
+    - `::freshdesk::api` — credential resolution, HTTP Basic auth, PII-redacted
+      `HttpError` with `Retry-After` and `X-Ratelimit-*` headers, RFC 5988
+      `Link` pagination, and the `call` escape hatch
+
+    **Setup**: set context variables (or pass per-call `{domain, api-key}` /
+    `{base-url, api-key}` in any function's trailing `opts` Map):
+    - `freshdesk.domain`: your Freshdesk subdomain (e.g. `"acme"` or
+      `"acme.freshdesk.com"`)
+    - `freshdesk.api.key`: your Freshdesk API key (Profile Settings → API Key),
+      sent as `Authorization: Basic base64("{api-key}:X")`
+    - `freshdesk.base.url`: optional explicit base URL override (for custom
+      domains or test servers)
+
+    **Quick start**
+
+    ```hot
+    ::tickets ::freshdesk::tickets
+
+    open ::tickets/search-tickets("status:2 AND priority:4")
+
+    ticket ::tickets/create-ticket({
+      email: "ada@example.com",
+      subject: "Login page down",
+      description: "<p>Customers report 500s on /login.</p>",
+      status: ::freshdesk/STATUS_OPEN,
+      priority: ::freshdesk/PRIORITY_URGENT
+    })
+    ::tickets/add-note(ticket.id, "Rolled back deploy; monitoring error rates.")
+    ::tickets/reply-ticket(ticket.id, "<p>We have resolved the login issue.</p>")
+    ```
+    """
+}
+
+::api ::freshdesk::api
+::contacts ::freshdesk::contacts
+::tickets ::freshdesk::tickets
+
+// ---------------------------------------------------------------------------
+// Ticket status codes (Freshdesk REST API v2 defaults)
+// ---------------------------------------------------------------------------
+
+STATUS_OPEN
+meta {
+    doc: """Freshdesk ticket status code for Open (`2`)."""
+}
+2
+
+STATUS_PENDING
+meta {
+    doc: """Freshdesk ticket status code for Pending (`3`)."""
+}
+3
+
+STATUS_RESOLVED
+meta {
+    doc: """Freshdesk ticket status code for Resolved (`4`)."""
+}
+4
+
+STATUS_CLOSED
+meta {
+    doc: """Freshdesk ticket status code for Closed (`5`)."""
+}
+5
+
+STATUSES
+meta {
+    doc: """Map of default Freshdesk ticket status names to their numeric API codes (`{open: 2, pending: 3, resolved: 4, closed: 5}`)."""
+}
+{open: 2, pending: 3, resolved: 4, closed: 5}
+
+// ---------------------------------------------------------------------------
+// Ticket priority codes
+// ---------------------------------------------------------------------------
+
+PRIORITY_LOW
+meta {
+    doc: """Freshdesk ticket priority code for Low (`1`)."""
+}
+1
+
+PRIORITY_MEDIUM
+meta {
+    doc: """Freshdesk ticket priority code for Medium (`2`)."""
+}
+2
+
+PRIORITY_HIGH
+meta {
+    doc: """Freshdesk ticket priority code for High (`3`)."""
+}
+3
+
+PRIORITY_URGENT
+meta {
+    doc: """Freshdesk ticket priority code for Urgent (`4`)."""
+}
+4
+
+PRIORITIES
+meta {
+    doc: """Map of Freshdesk ticket priority names to their numeric API codes (`{low: 1, medium: 2, high: 3, urgent: 4}`)."""
+}
+{low: 1, medium: 2, high: 3, urgent: 4}
+
+// ---------------------------------------------------------------------------
+// Ticket source codes (Freshdesk REST API v2)
+// ---------------------------------------------------------------------------
+
+SOURCE_EMAIL
+meta {
+    doc: """Freshdesk ticket source code for Email (`1`)."""
+}
+1
+
+SOURCE_PORTAL
+meta {
+    doc: """Freshdesk ticket source code for Portal (`2`, Freshdesk default)."""
+}
+2
+
+SOURCE_PHONE
+meta {
+    doc: """Freshdesk ticket source code for Phone (`3`)."""
+}
+3
+
+SOURCE_CHAT
+meta {
+    doc: """Freshdesk ticket source code for Chat (`7`)."""
+}
+7
+
+SOURCE_FEEDBACK_WIDGET
+meta {
+    doc: """Freshdesk ticket source code for Feedback Widget (`9`)."""
+}
+9
+
+SOURCE_OUTBOUND_EMAIL
+meta {
+    doc: """Freshdesk ticket source code for Outbound Email (`10`)."""
+}
+10
+
+SOURCES
+meta {
+    doc: """Map of Freshdesk ticket source channel names to their numeric API codes (`{email: 1, portal: 2, phone: 3, chat: 7, feedback_widget: 9, outbound_email: 10}`)."""
+}
+{email: 1, portal: 2, phone: 3, chat: 7, feedback_widget: 9, outbound_email: 10}
+
+// ---------------------------------------------------------------------------
+// API constants
+// ---------------------------------------------------------------------------
+
+API_PREFIX
+meta {
+    doc: """Freshdesk REST API v2 path prefix (`"/api/v2"`)."""
+}
+
+::api/API_PREFIX
+
+DEFAULT_PER_PAGE
+meta {
+    doc: """Freshdesk default page size for list endpoints (`30`)."""
+}
+
+::api/DEFAULT_PER_PAGE
+
+MAX_PER_PAGE
+meta {
+    doc: """Freshdesk maximum page size for list endpoints (`100`)."""
+}
+
+::api/MAX_PER_PAGE
+
+MAX_SEARCH_PAGE
+meta {
+    doc: """Freshdesk maximum page number for ticket search (`10`, capping search at 300 tickets)."""
+}
+
+::api/MAX_SEARCH_PAGE
+
+DEFAULT_MAX_ITEMS
+meta {
+    doc: """Default maximum items collected by `list-all-*` helpers (`1000`)."""
+}
+
+::api/DEFAULT_MAX_ITEMS
+
+// ---------------------------------------------------------------------------
+// Top-level re-exports
+// ---------------------------------------------------------------------------
+
+call
+meta {
+    doc: """
+    Escape hatch for any Freshdesk REST API v2 endpoint (alias of `::freshdesk::api/call`).
+
+    **Example**
+
+    ```hot
+    ::freshdesk/call("GET", "/groups")
+    ```
+    """
+}
+
+::api/call
+
+list-tickets
+meta {
+    doc: """
+    Fetch one page of Freshdesk tickets (alias of `::freshdesk::tickets/list-tickets`).
+
+    **Example**
+
+    ```hot
+    ::freshdesk/list-tickets({per_page: 50})
+    ```
+    """
+}
+
+::tickets/list-tickets
+
+list-all-tickets
+meta {
+    doc: """
+    Collect up to `limit` Freshdesk tickets across Link pages (alias of `::freshdesk::tickets/list-all-tickets`).
+
+    **Example**
+
+    ```hot
+    ::freshdesk/list-all-tickets(200, {updated_since: "2026-01-01T00:00:00Z"})
+    ```
+    """
+}
+
+::tickets/list-all-tickets
+
+search-tickets
+meta {
+    doc: """
+    Search Freshdesk tickets using query syntax (alias of `::freshdesk::tickets/search-tickets`).
+
+    **Example**
+
+    ```hot
+    ::freshdesk/search-tickets("status:2 AND priority:4")
+    ```
+    """
+}
+
+::tickets/search-tickets
+
+get-ticket
+meta {
+    doc: """
+    Fetch a single ticket by ID (alias of `::freshdesk::tickets/get-ticket`).
+
+    **Example**
+
+    ```hot
+    ::freshdesk/get-ticket(42, {include: ["requester", "stats"]})
+    ```
+    """
+}
+
+::tickets/get-ticket
+
+create-ticket
+meta {
+    doc: """
+    Create a new Freshdesk ticket (alias of `::freshdesk::tickets/create-ticket`).
+
+    **Example**
+
+    ```hot
+    ::freshdesk/create-ticket({email: "ada@example.com", subject: "Help", description: "<p>Need help</p>"})
+    ```
+    """
+}
+
+::tickets/create-ticket
+
+update-ticket
+meta {
+    doc: """
+    Update a Freshdesk ticket by ID (alias of `::freshdesk::tickets/update-ticket`).
+
+    **Example**
+
+    ```hot
+    ::freshdesk/update-ticket(42, {status: ::freshdesk/STATUS_PENDING})
+    ```
+    """
+}
+
+::tickets/update-ticket
+
+delete-ticket
+meta {
+    doc: """
+    Delete a Freshdesk ticket by ID (alias of `::freshdesk::tickets/delete-ticket`).
+
+    **Example**
+
+    ```hot
+    ::freshdesk/delete-ticket(42)
+    ```
+    """
+}
+
+::tickets/delete-ticket
+
+list-conversations
+meta {
+    doc: """
+    Fetch one page of conversations for a ticket (alias of `::freshdesk::tickets/list-conversations`).
+
+    **Example**
+
+    ```hot
+    ::freshdesk/list-conversations(42)
+    ```
+    """
+}
+
+::tickets/list-conversations
+
+reply-ticket
+meta {
+    doc: """
+    Send a public reply on a ticket (alias of `::freshdesk::tickets/reply-ticket`).
+
+    **Example**
+
+    ```hot
+    ::freshdesk/reply-ticket(42, "<p>Thanks for reaching out.</p>")
+    ```
+    """
+}
+
+::tickets/reply-ticket
+
+add-note
+meta {
+    doc: """
+    Add a private (default) or public note to a ticket (alias of `::freshdesk::tickets/add-note`).
+
+    **Example**
+
+    ```hot
+    ::freshdesk/add-note(42, "Escalated to Tier 2.")
+    ```
+    """
+}
+
+::tickets/add-note
+
+list-ticket-fields
+meta {
+    doc: """
+    List system and custom ticket fields (alias of `::freshdesk::tickets/list-ticket-fields`).
+
+    **Example**
+
+    ```hot
+    ::freshdesk/list-ticket-fields()
+    ```
+    """
+}
+
+::tickets/list-ticket-fields
+
+list-contacts
+meta {
+    doc: """
+    Fetch one page of contacts (alias of `::freshdesk::contacts/list-contacts`).
+
+    **Example**
+
+    ```hot
+    ::freshdesk/list-contacts({per_page: 50})
+    ```
+    """
+}
+
+::contacts/list-contacts
+
+get-contact
+meta {
+    doc: """
+    Fetch a single contact by ID (alias of `::freshdesk::contacts/get-contact`).
+
+    **Example**
+
+    ```hot
+    ::freshdesk/get-contact(1001)
+    ```
+    """
+}
+
+::contacts/get-contact
+
+create-contact
+meta {
+    doc: """
+    Create a new Freshdesk contact (alias of `::freshdesk::contacts/create-contact`).
+
+    **Example**
+
+    ```hot
+    ::freshdesk/create-contact({name: "Ada Lovelace", email: "ada@example.com"})
+    ```
+    """
+}
+
+::contacts/create-contact
+
+update-contact
+meta {
+    doc: """
+    Update a Freshdesk contact by ID (alias of `::freshdesk::contacts/update-contact`).
+
+    **Example**
+
+    ```hot
+    ::freshdesk/update-contact(1001, {job_title: "CTO"})
+    ```
+    """
+}
+
+::contacts/update-contact
+
+list-companies
+meta {
+    doc: """
+    Fetch one page of companies (alias of `::freshdesk::contacts/list-companies`).
+
+    **Example**
+
+    ```hot
+    ::freshdesk/list-companies({per_page: 50})
+    ```
+    """
+}
+
+::contacts/list-companies
+
+get-company
+meta {
+    doc: """
+    Fetch a single company by ID (alias of `::freshdesk::contacts/get-company`).
+
+    **Example**
+
+    ```hot
+    ::freshdesk/get-company(9001)
+    ```
+    """
+}
+
+::contacts/get-company
+
+list-agents
+meta {
+    doc: """
+    Fetch one page of agents (alias of `::freshdesk::contacts/list-agents`).
+
+    **Example**
+
+    ```hot
+    ::freshdesk/list-agents({state: "fulltime"})
+    ```
+    """
+}
+
+::contacts/list-agents

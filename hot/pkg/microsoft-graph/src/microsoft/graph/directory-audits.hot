@@ -1,0 +1,351 @@
+::microsoft::graph::directory-audits ns
+meta {
+    doc: """
+    Microsoft Entra ID directory audit logs (`/auditLogs/directoryAudits`):
+    list and filter audit events (user/group/role lifecycle changes, app
+    changes, provisioning), fetch a single audit event by id, and
+    normalize raw `directoryAudit` records with `summarize-audit`.
+
+    **Permissions** (application or delegated; delegated users also need a
+    supported Entra role such as Reports Reader or Security Reader):
+
+    - `list-audits`, `list-audits-since`: `AuditLog.Read.All` (least
+      privilege) or `Directory.Read.All`
+    - `get-audit`: `AuditLog.Read.All` and `Directory.Read.All`, both
+    """
+}
+
+::api ::microsoft::graph::api
+::auth ::microsoft::graph::auth
+
+AUDIT_LOCAL_KEYS
+meta {no-doc: true}
+["category", "activity", "activity-display-name", "result", "until"]
+
+odata-quote
+meta {no-doc: true}
+fn (value: Str): Str {
+  `'${replace(value, "'", "''")}'`
+}
+
+// ---------------------------------------------------------------------------
+// Paths and OData filters (pure)
+// ---------------------------------------------------------------------------
+
+audit-path
+meta {
+    doc: """
+    The Graph path for a single directory audit log entry:
+    `/auditLogs/directoryAudits/{encoded}` (pure).
+
+    **Example**
+
+    ```hot
+    ::microsoft::graph::directory-audits/audit-path("Directory_abc-123")  // "/auditLogs/directoryAudits/Directory_abc-123"
+    ```
+    """
+}
+fn (id: Str): Str {
+  `/auditLogs/directoryAudits/${::api/encode-segment(id)}`
+}
+
+audits-filter
+meta {
+    doc: """
+    Build an OData `$filter` expression for `GET /auditLogs/directoryAudits`
+    (pure). Combines non-blank clauses with ` and `:
+
+    - `since-iso` -> `activityDateTime ge {since-iso}` (unquoted OData DateTimeOffset)
+    - `opts.until` -> `activityDateTime le {until}`
+    - `opts.category` -> `category eq '{category}'` (e.g. `"UserManagement"`, `"GroupManagement"`, `"RoleManagement"`)
+    - `opts.activity` (or `opts.activity-display-name`) -> `activityDisplayName eq '{activity}'`
+    - `opts.result` -> `result eq '{result}'` (e.g. `"success"`, `"failure"`, `"timeout"`)
+    - `opts.filter` (or `opts.$filter`) -> combined as an additional clause
+
+    Single quotes in string values are escaped as `''` per OData v4.
+    Returns null when no filter clauses are present.
+
+    **Example**
+
+    ```hot
+    ::microsoft::graph::directory-audits/audits-filter("2026-06-01T00:00:00Z", {category: "UserManagement", result: "success"})
+    // "activityDateTime ge 2026-06-01T00:00:00Z and category eq 'UserManagement' and result eq 'success'"
+    ```
+    """
+}
+fn
+(since-iso: Str?): Str? {
+  audits-filter(since-iso, {})
+},
+(since-iso: Str?, opts: Map): Str? {
+  since-clause if(::auth/is-blank-value(since-iso), null, `activityDateTime ge ${trim(Str(since-iso))}`)
+  until get(opts, "until")
+  until-clause if(::auth/is-blank-value(until), null, `activityDateTime le ${trim(Str(until))}`)
+  category get(opts, "category")
+  category-clause if(::auth/is-blank-value(category), null, `category eq ${odata-quote(trim(Str(category)))}`)
+  activity or(get(opts, "activity"), get(opts, "activity-display-name"))
+  activity-clause if(::auth/is-blank-value(activity), null, `activityDisplayName eq ${odata-quote(trim(Str(activity)))}`)
+  result get(opts, "result")
+  result-clause if(::auth/is-blank-value(result), null, `result eq ${odata-quote(trim(Str(result)))}`)
+  extra or(get(opts, "filter"), get(opts, "$filter"))
+  extra-clause if(::auth/is-blank-value(extra), null, trim(Str(extra)))
+  structured filter([since-clause, until-clause, category-clause, activity-clause, result-clause], is-some)
+  clauses cond {
+    is-null(extra-clause) => { structured }
+    is-empty(structured) => { [extra-clause] }
+    => { concat(structured, [`(${extra-clause})`]) }
+  }
+
+  if(is-empty(clauses), null, join(clauses, " and "))
+}
+
+build-audits-query
+meta {
+    doc: """
+    Build the OData and credential options Map passed to
+    `::microsoft::graph::api/collect-pages` for `list-audits` and
+    `list-audits-since` (pure). Merges `since-iso` and local filter
+    shorthands (`category`, `activity`, `activity-display-name`,
+    `result`, `until`) into `filter`, strips those local keys, preserves
+    per-call credential keys, and defaults `top` to 999 when neither
+    `top` nor `$top` is present.
+
+    **Example**
+
+    ```hot
+    ::microsoft::graph::directory-audits/build-audits-query("2026-06-01T00:00:00Z", {category: "UserManagement", top: 50})
+    // {top: 50, filter: "activityDateTime ge 2026-06-01T00:00:00Z and category eq 'UserManagement'"}
+    ```
+    """
+}
+fn (since-iso: Str?, opts: Map): Map {
+  combined audits-filter(since-iso, opts)
+  stripped filter-keys(opts, (k) { and(not(in(k, AUDIT_LOCAL_KEYS)), ne(k, "filter"), ne(k, "$filter")) })
+  with-top if(or(in("top", keys(stripped)), in("$top", keys(stripped))), stripped, {top: 999, ...stripped})
+  if(is-some(combined), assoc(with-top, "filter", combined), with-top)
+}
+
+// ---------------------------------------------------------------------------
+// API calls
+// ---------------------------------------------------------------------------
+
+list-audits
+meta {
+    doc: """
+    GET /auditLogs/directoryAudits - list Entra ID directory audit events
+    (following `@odata.nextLink`), or at most `limit` items. `opts` takes
+    OData options (`filter`, `orderby`, `top`), filter shorthands
+    (`category`, `activity`, `result`, `until`), and per-call credentials.
+
+    **Example**
+
+    ```hot
+    events ::microsoft::graph::directory-audits/list-audits({category: "UserManagement", top: 100}, 200)
+    map(events, ::microsoft::graph::directory-audits/summarize-audit)
+    ```
+    """
+}
+fn
+(): Vec {
+  list-audits({}, null)
+},
+(opts: Map): Vec {
+  list-audits(opts, null)
+},
+(opts: Map, limit: Int?): Vec {
+  ::api/collect-pages("/auditLogs/directoryAudits", build-audits-query(null, opts), limit)
+}
+
+list-audits-since
+meta {
+    doc: """
+    GET /auditLogs/directoryAudits - list directory audit events with
+    `activityDateTime ge {since-iso}` (following `@odata.nextLink`), or at
+    most `limit` items. `since-iso` is a UTC ISO-8601 timestamp (for
+    example `"2026-06-01T00:00:00Z"`). `opts` takes optional filter
+    shorthands (`category`, `activity`, `result`, `until`), OData options
+    (`orderby`, `top`, `filter`), and per-call credentials.
+
+    **Example**
+
+    ```hot
+    recent ::microsoft::graph::directory-audits/list-audits-since("2026-06-01T00:00:00Z", {category: "UserManagement", result: "success"}, 500)
+    length(recent)
+    ```
+    """
+}
+fn
+(since-iso: Str): Vec {
+  list-audits-since(since-iso, {}, null)
+},
+(since-iso: Str, opts: Map): Vec {
+  list-audits-since(since-iso, opts, null)
+},
+(since-iso: Str, opts: Map, limit: Int?): Vec {
+  ::api/collect-pages("/auditLogs/directoryAudits", build-audits-query(since-iso, opts), limit)
+}
+
+get-audit
+meta {
+    doc: """
+    GET /auditLogs/directoryAudits/{id} - fetch a single directory audit
+    event by id. Requires both `AuditLog.Read.All` and
+    `Directory.Read.All` (one alone is not enough, unlike the list calls).
+    Note that Graph does not support OData query parameters on this
+    endpoint; `opts` carries per-call credentials and transport settings.
+
+    **Example**
+
+    ```hot
+    event ::microsoft::graph::directory-audits/get-audit("Directory_abc-123")
+    ::microsoft::graph::directory-audits/summarize-audit(event)
+    ```
+    """
+}
+fn
+(id: Str): Map {
+  get-audit(id, {})
+},
+(id: Str, opts: Map): Map {
+  ::api/json("GET", audit-path(id), ::api/credential-opts(opts))
+}
+
+// ---------------------------------------------------------------------------
+// Normalization (pure)
+// ---------------------------------------------------------------------------
+
+summarize-initiator
+meta {no-doc: true}
+fn (initiated-by: Any): Map? {
+  cond {
+    not(is-map(initiated-by)) => { null }
+    => {
+      user get(initiated-by, "user")
+      app get(initiated-by, "app")
+      cond {
+        is-map(user) => {
+          {
+            kind: "user",
+            id: get(user, "id"),
+            display-name: get(user, "displayName"),
+            upn: get(user, "userPrincipalName"),
+            ip-address: get(user, "ipAddress")
+          }
+        }
+
+        is-map(app) => {
+          {
+            kind: "app",
+            id: or(get(app, "servicePrincipalId"), get(app, "appId")),
+            app-id: get(app, "appId"),
+            service-principal-id: get(app, "servicePrincipalId"),
+            display-name: get(app, "displayName")
+          }
+        }
+        => { null }
+      }
+    }
+  }
+}
+
+summarize-target
+meta {no-doc: true}
+fn (target: Map): Map {
+  {
+    id: get(target, "id"),
+    type: get(target, "type"),
+    display-name: get(target, "displayName"),
+    upn: get(target, "userPrincipalName"),
+    group-type: get(target, "groupType")
+  }
+}
+
+summarize-modified-property
+meta {no-doc: true}
+fn (prop: Map, target-id: Any, target-type: Any): Map {
+  {
+    target-id: target-id,
+    target-type: target-type,
+    name: get(prop, "displayName"),
+    old-value: get(prop, "oldValue"),
+    new-value: get(prop, "newValue")
+  }
+}
+
+extract-modified-properties
+meta {no-doc: true}
+fn (entry: Map, raw-targets: Vec): Vec {
+  from-targets mapcat(raw-targets, (t) {
+    props get(t, "modifiedProperties")
+    list if(is-vec(props), filter(props, is-map), [])
+    map(list, (p) { summarize-modified-property(p, get(t, "id"), get(t, "type")) })
+  })
+  top-props get(entry, "modifiedProperties")
+  from-top if(
+    is-vec(top-props),
+    map(filter(top-props, is-map), (p) { summarize-modified-property(p, null, null) }),
+    []
+  )
+  concat(from-targets, from-top)
+}
+
+summarize-audit
+meta {
+    doc: """
+    Normalize a raw Microsoft Graph `directoryAudit` Map into a flat,
+    consistent summary Map (pure):
+
+    - `id` - audit event id
+    - `activity-date-time` - UTC timestamp (`activityDateTime`)
+    - `category` - category (e.g. `"UserManagement"`, `"GroupManagement"`, `"RoleManagement"`)
+    - `activity` - `activityDisplayName` (e.g. `"Update user"`, `"Add member to group"`)
+    - `result` - `"success"`, `"failure"`, `"timeout"`, ...
+    - `operation-type` - `operationType` (e.g. `"Add"`, `"Update"`, `"Delete"`)
+    - `initiated-by` - `{kind: "user", id, display-name, upn, ip-address}`,
+      `{kind: "app", id, app-id, service-principal-id, display-name}`, or null
+    - `targets` - Vec of `{id, type, display-name, upn, group-type}`
+    - `modified-properties` - flattened Vec of
+      `{target-id, target-type, name, old-value, new-value}` from
+      `targetResources[].modifiedProperties` (and any top-level
+      `modifiedProperties`)
+
+    **Example**
+
+    ```hot
+    summary ::microsoft::graph::directory-audits/summarize-audit({
+      id: "Directory_1",
+      activityDateTime: "2026-06-07T21:20:02Z",
+      category: "UserManagement",
+      activityDisplayName: "Update user",
+      result: "success",
+      operationType: "Update",
+      initiatedBy: {user: {id: "admin-1", displayName: "Admin", userPrincipalName: "admin@contoso.com"}},
+      targetResources: [{
+        id: "user-1",
+        type: "User",
+        displayName: "Alex",
+        userPrincipalName: "alex@contoso.com",
+        modifiedProperties: [{displayName: "AccountEnabled", oldValue: "[true]", newValue: "[false]"}]
+      }]
+    })
+    summary.activity  // "Update user"
+    summary.initiated-by.kind  // "user"
+    first(summary.modified-properties).name  // "AccountEnabled"
+    ```
+    """
+}
+fn (entry: Map): Map {
+  raw-targets-val get(entry, "targetResources")
+  raw-targets if(is-vec(raw-targets-val), filter(raw-targets-val, is-map), [])
+  {
+    id: get(entry, "id"),
+    activity-date-time: get(entry, "activityDateTime"),
+    category: get(entry, "category"),
+    activity: get(entry, "activityDisplayName"),
+    result: get(entry, "result"),
+    operation-type: get(entry, "operationType"),
+    initiated-by: summarize-initiator(get(entry, "initiatedBy")),
+    targets: map(raw-targets, summarize-target),
+    modified-properties: extract-modified-properties(entry, raw-targets)
+  }
+}

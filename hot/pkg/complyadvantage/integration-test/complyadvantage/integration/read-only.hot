@@ -1,0 +1,41 @@
+::complyadvantage::integration ns
+meta ["test"]
+
+// =============================================================================
+// Integration smoke tests (live ComplyAdvantage Classic & Mesh, read-only)
+// =============================================================================
+// Classic tests require COMPLYADVANTAGE_API_KEY (COMPLYADVANTAGE_REGION /
+// COMPLYADVANTAGE_BASE_URL optional).
+// Mesh tests require COMPLYADVANTAGE_MESH_TOKEN, OR v3
+// COMPLYADVANTAGE_MESH_ACCESS_KEY + COMPLYADVANTAGE_MESH_SECRET, OR v2
+// COMPLYADVANTAGE_MESH_USERNAME + COMPLYADVANTAGE_MESH_PASSWORD +
+// COMPLYADVANTAGE_MESH_REALM.
+// Every test only reads; nothing is created or modified. Without credentials
+// each test records a skip and passes.
+// Run with: hot test -p pkg-integration-complyadvantage
+
+::ctx ::complyadvantage::integration::ctx
+
+test-classic-list-searches
+meta ["test"] fn () {
+  cond {
+    not(::ctx/classic-configured()) => { ::ctx/skip("COMPLYADVANTAGE_API_KEY is not set") }
+    => {
+      out ::complyadvantage::searches/list-searches({page: 1, per_page: 5})
+      assert(not(is-err(out)), "list-searches succeeds against Classic API")
+      assert(is-map(out), "list-searches returns a response object")
+    }
+  }
+}
+
+test-mesh-list-cases
+meta ["test"] fn () {
+  cond {
+    not(::ctx/mesh-configured()) => { ::ctx/skip("Mesh credentials are not set") }
+    => {
+      out ::complyadvantage::mesh/list-cases({page_number: 1, page_size: 5})
+      assert(not(is-err(out)), "list-cases succeeds against Mesh API")
+      assert(is-map(out), "list-cases returns a response object")
+    }
+  }
+}

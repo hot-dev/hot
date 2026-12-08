@@ -1,0 +1,862 @@
+::confluence ns
+meta {
+    doc: """
+    Confluence Cloud REST API v2 and CQL search (v1) bindings for Hot built
+    on `hot.dev/atlassian-core`: spaces, pages (CRUD, versions, labels,
+    attachments, footer and inline comments), ADF and storage XHTML
+    plain-text extraction, CQL search and query builder, cursor pagination,
+    and a low-level `call` escape hatch.
+
+    **Authentication** is inherited from `hot.dev/atlassian-core` and
+    checked in order:
+
+    1. **OAuth 2.0 (3LO) access token**: `atlassian.access.token` + `atlassian.cloud.id`
+    2. **OAuth 2.0 (3LO) refresh token**: `atlassian.oauth.refresh-token` + `atlassian.client.id` + `atlassian.client.secret` + `atlassian.cloud.id`
+    3. **Basic auth (API token)**: `atlassian.email` + `atlassian.api.token` + `atlassian.site`
+
+    Every API-calling function accepts an optional trailing `opts` Map
+    (`token`, `refresh-token`, `client-id`, `client-secret`, `cloud-id`,
+    `email`, `api-token`, `site`, `base-url`, `headers`) overriding context
+    for that call. Explicit blank/null credentials in `opts` return `Err`
+    and never fall back to context; per-call `base-url` or `site` requires
+    per-call credentials. All secrets are masked with
+    `::hot::ctx/mark-secret`.
+
+    **Path prefix handling.** Confluence Cloud serves REST API v2 at
+    `/wiki/api/v2/...` and v1 CQL search at `/wiki/rest/api/search` under
+    both direct site URLs (`https://{site}`) and the Atlassian OAuth 2.0
+    (3LO) gateway (`https://api.atlassian.com/ex/confluence/{cloudId}`).
+    `wiki-path` adds `/wiki` automatically and avoids `/wiki/wiki/...` when
+    a custom `base-url` already ends with `/wiki`.
+
+    **Namespaces**
+
+    - `::confluence` - path normalization, `call` / `send` escape hatches, error/retry re-exports, top-level shortcuts
+    - `::confluence::spaces` - `list-spaces`, `list-all-spaces`, `get-space`, `find-space-by-key`, `list-space-pages`, `list-all-space-pages`
+    - `::confluence::pages` - `list-pages`, `list-all-pages`, `get-page`, `create-page`, `update-page`, `delete-page`, `list-versions`, `list-all-versions`, `get-version`, `list-labels`, `list-all-labels`, `list-attachments`, `list-all-attachments`, `get-attachment`, `download-attachment`, `list-footer-comments`, `list-all-footer-comments`, `create-footer-comment`, `list-inline-comments`, `list-all-inline-comments`, `create-inline-comment`, `page-text`
+    - `::confluence::search` - `search-cql`, `search-all-cql`, `build-cql`
+
+    **Quick start**
+
+    ```hot
+    ::spaces ::confluence::spaces
+    ::pages ::confluence::pages
+    ::search ::confluence::search
+
+    spaces ::spaces/list-all-spaces({type: "global"}, 25)
+    page ::pages/get-page("123456", {"body-format": "atlas_doc_format"})
+    text ::pages/page-text(page)
+
+    cql ::search/build-cql({space: "ENG", type: "page", text: "onboarding"})
+    hits ::search/search-all-cql(cql, {limit: 25}, 50)
+    ```
+    """
+}
+
+::api ::atlassian::api
+::auth ::atlassian::auth
+
+HttpResponse ::hot::http/HttpResponse
+
+PRODUCT
+meta {
+    doc: """
+    Atlassian Cloud product identifier passed to `::atlassian::api` and
+    `::atlassian::auth/product-base-url`.
+
+    **Example**
+
+    ```hot
+    ::confluence/PRODUCT  // "confluence"
+    ```
+    """
+}
+"confluence"
+
+V2_PREFIX
+meta {
+    doc: """
+    Canonical Confluence Cloud REST API v2 path prefix (used on both Basic
+    auth sites and the OAuth 2.0 3LO gateway).
+
+    **Example**
+
+    ```hot
+    ::confluence/V2_PREFIX  // "/wiki/api/v2"
+    ```
+    """
+}
+"/wiki/api/v2"
+
+V1_PREFIX
+meta {
+    doc: """
+    Canonical Confluence Cloud REST API v1 path prefix (used for CQL search
+    `/wiki/rest/api/search` on both Basic auth sites and the OAuth 2.0 3LO
+    gateway).
+
+    **Example**
+
+    ```hot
+    ::confluence/V1_PREFIX  // "/wiki/rest/api"
+    ```
+    """
+}
+"/wiki/rest/api"
+
+// ---------------------------------------------------------------------------
+// Re-exports from atlassian-core (errors, retries, body compacting)
+// ---------------------------------------------------------------------------
+
+HttpError
+meta {
+    doc: """
+    Typed non-2xx HTTP error from `::atlassian::api/HttpError`. Parses
+    Confluence v2 `{errors: [{status, code, title, detail}]}` and v1
+    `{message}` bodies, redacts echoed credentials, and populates
+    `retry-after`.
+
+    **Example**
+
+    ```hot
+    e ::confluence/HttpError(::hot::http/HttpResponse({
+      status: 404,
+      headers: {},
+      body: {errors: [{status: 404, code: "NOT_FOUND", title: "Not Found", detail: "Page missing"}]}
+    }))
+    e.code  // "NOT_FOUND"
+    ```
+    """
+}
+
+::atlassian::api/HttpError
+
+is-retryable
+meta {
+    doc: """
+    True when a failed Confluence call is transient (HTTP 408, 429, 500,
+    502, 503, 504, or a transport connection error) and safe to reschedule
+    with backoff. Re-exported from `::atlassian::api/is-retryable`.
+
+    **Example**
+
+    ```hot
+    rate err(::confluence/HttpError(::hot::http/HttpResponse({status: 429, headers: {"Retry-After": "10"}, body: ""})))
+    ::confluence/is-retryable(rate)  // true
+    ```
+    """
+}
+
+::atlassian::api/is-retryable
+
+retry-after
+meta {
+    doc: """
+    Parse the `Retry-After` response header as non-negative whole seconds,
+    or `null` when absent or formatted as an HTTP date. Re-exported from
+    `::atlassian::api/retry-after`.
+
+    **Example**
+
+    ```hot
+    ::confluence/retry-after({"Retry-After": "30"})  // 30
+    ```
+    """
+}
+
+::atlassian::api/retry-after
+
+compact
+meta {
+    doc: """
+    Recursively drop `null` values from Maps and Vectors so POST/PUT bodies
+    never send JSON `null` for unset optional fields. Preserves `false`,
+    `0`, `""`, and `{}`. Re-exported from `::atlassian::api/compact`.
+
+    **Example**
+
+    ```hot
+    ::confluence/compact({title: "Spec", parentId: null, body: {value: "<p>Hi</p>", extra: null}})
+    // {title: "Spec", body: {value: "<p>Hi</p>"}}
+    ```
+    """
+}
+
+::atlassian::api/compact
+
+// ---------------------------------------------------------------------------
+// Path normalization & URL building (pure)
+// ---------------------------------------------------------------------------
+
+trim-trailing-slashes
+meta {no-doc: true}
+fn (s: Str): Str {
+  t trim(s)
+  if(ends-with(t, "/"), trim-trailing-slashes(slice(t, 0, sub(length(t), 1))), t)
+}
+
+is-full-url
+meta {no-doc: true}
+fn (path: Str): Bool {
+  lower lowercase(trim(path))
+  or(starts-with(lower, "https://"), starts-with(lower, "http://"))
+}
+
+base-ends-with-wiki
+meta {no-doc: true}
+fn (base-url: Str?): Bool {
+  cond {
+    ::auth/is-blank-value(base-url) => { false }
+    => { ends-with(lowercase(trim-trailing-slashes(Str(base-url))), "/wiki") }
+  }
+}
+
+strip-leading-wiki
+meta {no-doc: true}
+fn (path: Str): Str {
+  cond {
+    eq(path, "/wiki") => { "" }
+    starts-with(path, "/wiki/") => { slice(path, 5, length(path)) }
+    => { path }
+  }
+}
+
+wiki-path
+meta {
+    doc: """
+    Normalize a Confluence Cloud REST path so it carries the required `/wiki`
+    context prefix for both Basic auth (`https://{site}`) and OAuth 2.0 3LO
+    (`https://api.atlassian.com/ex/confluence/{cloudId}`), without
+    double-prefixing `/wiki/wiki/...` when `path` already starts with `/wiki`
+    or when a custom `base-url` already ends with `/wiki`. Full `http(s)://`
+    URLs pass through unchanged.
+
+    **Example**
+
+    ```hot
+    ::confluence/wiki-path("/api/v2/pages")  // "/wiki/api/v2/pages"
+    ::confluence/wiki-path("/wiki/api/v2/pages")  // "/wiki/api/v2/pages"
+    ::confluence/wiki-path("/rest/api/search")  // "/wiki/rest/api/search"
+    ::confluence/wiki-path("/wiki/api/v2/pages", "https://proxy.example.com/wiki")  // "/api/v2/pages"
+    ```
+    """
+}
+fn
+(path: Str): Str {
+  wiki-path(path, null)
+},
+(path: Str, base-url: Str?): Str {
+  raw trim(path)
+  cond {
+    is-full-url(raw) => { raw }
+    => {
+      leading if(starts-with(raw, "/"), raw, `/${raw}`)
+      canonical cond {
+        eq(leading, "/") => { "/wiki" }
+        eq(leading, "/wiki") => { "/wiki" }
+        starts-with(leading, "/wiki/") => { leading }
+        => { `/wiki${leading}` }
+      }
+
+      if(base-ends-with-wiki(base-url), strip-leading-wiki(canonical), canonical)
+    }
+  }
+}
+
+v2-path
+meta {
+    doc: """
+    Build a canonical Confluence Cloud REST API v2 path (`/wiki/api/v2/...`)
+    from a v2 sub-path, avoiding duplicate prefixes if `/api/v2` or
+    `/wiki/api/v2` is already present.
+
+    **Example**
+
+    ```hot
+    ::confluence/v2-path("/spaces")  // "/wiki/api/v2/spaces"
+    ::confluence/v2-path("pages/123")  // "/wiki/api/v2/pages/123"
+    ::confluence/v2-path("/api/v2/spaces")  // "/wiki/api/v2/spaces"
+    ```
+    """
+}
+fn (subpath: Str): Str {
+  raw trim(subpath)
+  leading if(starts-with(raw, "/"), raw, `/${raw}`)
+  cond {
+    or(eq(leading, V2_PREFIX), starts-with(leading, `${V2_PREFIX}/`)) => { leading }
+    or(eq(leading, "/api/v2"), starts-with(leading, "/api/v2/")) => { `/wiki${leading}` }
+    eq(leading, "/") => { V2_PREFIX }
+    => { `${V2_PREFIX}${leading}` }
+  }
+}
+
+v1-path
+meta {
+    doc: """
+    Build a canonical Confluence Cloud REST API v1 path (`/wiki/rest/api/...`)
+    from a v1 sub-path, avoiding duplicate prefixes if `/rest/api` or
+    `/wiki/rest/api` is already present.
+
+    **Example**
+
+    ```hot
+    ::confluence/v1-path("/search")  // "/wiki/rest/api/search"
+    ::confluence/v1-path("search")  // "/wiki/rest/api/search"
+    ::confluence/v1-path("/rest/api/search")  // "/wiki/rest/api/search"
+    ```
+    """
+}
+fn (subpath: Str): Str {
+  raw trim(subpath)
+  leading if(starts-with(raw, "/"), raw, `/${raw}`)
+  cond {
+    or(eq(leading, V1_PREFIX), starts-with(leading, `${V1_PREFIX}/`)) => { leading }
+    or(eq(leading, "/rest/api"), starts-with(leading, "/rest/api/")) => { `/wiki${leading}` }
+    eq(leading, "/") => { V1_PREFIX }
+    => { `${V1_PREFIX}${leading}` }
+  }
+}
+
+resolve-path
+meta {
+    doc: """
+    Resolve a Confluence REST `path` against resolved Atlassian `creds`
+    (pure). Ensures `/wiki/...` is present for Basic (`https://{site}`) and
+    OAuth 2.0 3LO (`https://api.atlassian.com/ex/confluence/{cloudId}`),
+    and avoids doubling `/wiki` when a custom `base-url` already ends with
+    `/wiki`.
+
+    **Example**
+
+    ```hot
+    oauth ::atlassian::auth/credentials-from({token: "eyJ...", cloud-id: "c1"})
+    ::confluence/resolve-path(oauth, "/api/v2/pages")  // "/wiki/api/v2/pages"
+
+    proxy ::atlassian::auth/credentials-from({token: "eyJ...", base-url: "https://proxy.example.com/wiki"})
+    ::confluence/resolve-path(proxy, "/wiki/api/v2/pages")  // "/api/v2/pages"
+    ```
+    """
+}
+fn (creds: Map, path: Str): Str {
+  base ::auth/product-base-url(creds, PRODUCT)
+  if(is-err(base), base, wiki-path(path, base))
+}
+
+request-url
+meta {
+    doc: """
+    Compute the full request URL for resolved Atlassian `creds`, a
+    Confluence `path`, and optional `query` parameters (pure). Useful for
+    inspection and testing Basic vs OAuth 2.0 3LO routing.
+
+    **Example**
+
+    ```hot
+    basic ::atlassian::auth/credentials-from({email: "ada@example.com", api-token: "tok", site: "acme"})
+    ::confluence/request-url(basic, "/api/v2/spaces", {limit: 25})
+    // "https://acme.atlassian.net/wiki/api/v2/spaces?limit=25"
+
+    oauth ::atlassian::auth/credentials-from({token: "eyJ...", cloud-id: "cloud-1"})
+    ::confluence/request-url(oauth, "/rest/api/search", {cql: "type=page"})
+    // "https://api.atlassian.com/ex/confluence/cloud-1/wiki/rest/api/search?cql=type%3Dpage"
+    ```
+    """
+}
+fn
+(creds: Map, path: Str): Str {
+  request-url(creds, path, {})
+},
+(creds: Map, path: Str, query: Map): Str {
+  base ::auth/product-base-url(creds, PRODUCT)
+  cond {
+    is-err(base) => { base }
+    => {
+      resolved wiki-path(path, base)
+      joined if(is-full-url(resolved), resolved, `${base}${resolved}`)
+      ::api/with-query(joined, query)
+    }
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Parameter and credential-option splitting (pure)
+// ---------------------------------------------------------------------------
+
+query-params
+meta {
+    doc: """
+    Extract non-null Confluence API query parameters from `params` (and
+    optional `opts`), stripping `atlassian-core` credential and transport
+    keys (`::atlassian::auth/CREDENTIAL_KEYS`).
+
+    **Example**
+
+    ```hot
+    ::confluence/query-params({limit: 25, cursor: null, token: "eyJ..."})
+    // {limit: 25}
+    ```
+    """
+}
+fn
+(params: Map): Map {
+  query-params(params, {})
+},
+(params: Map, opts: Map): Map {
+  merged {...::api/api-params(params), ...::api/api-params(opts)}
+  filter-vals(merged, is-some)
+}
+
+cred-opts
+meta {
+    doc: """
+    Extract `atlassian-core` credential and transport keys
+    (`::atlassian::auth/CREDENTIAL_KEYS`) from `params` and `opts` (with
+    `opts` winning on overlap), preserving explicit blank or `null` values
+    so `::atlassian::auth/resolve` rejects them instead of falling back to
+    context.
+
+    **Example**
+
+    ```hot
+    ::confluence/cred-opts({limit: 25}, {token: "eyJ...", cloud-id: "c1"})
+    // {token: "eyJ...", cloud-id: "c1"}
+    ```
+    """
+}
+fn
+(opts: Map): Map {
+  ::api/credential-opts(opts)
+},
+(params: Map, opts: Map): Map {
+  {...::api/credential-opts(params), ...::api/credential-opts(opts)}
+}
+
+next-page-request
+meta {
+    doc: """
+    Build `{path, query}` for one page of cursor-paginated Confluence
+    results (pure). Handles the initial page (`cursor: null`), opaque
+    Confluence v2/v1 cursors (`cursor: "eyJ..."`), and raw next-page URLs
+    returned in `_links.next` (such as v1 search links without a `cursor`
+    query parameter).
+
+    **Example**
+
+    ```hot
+    ::confluence/next-page-request("/wiki/api/v2/spaces", {limit: 50}, null)
+    // {path: "/wiki/api/v2/spaces", query: {limit: 50}}
+
+    ::confluence/next-page-request("/wiki/api/v2/spaces", {limit: 50}, "c2")
+    // {path: "/wiki/api/v2/spaces", query: {limit: 50, cursor: "c2"}}
+
+    ::confluence/next-page-request("/wiki/rest/api/search", {cql: "type=page"}, "/rest/api/search?cql=type%3Dpage&start=25")
+    // {path: "/wiki/rest/api/search?cql=type%3Dpage&start=25", query: {}}
+    ```
+    """
+}
+fn (path: Str, base-query: Map, cursor: Str?): Map {
+  cond {
+    ::auth/is-blank-value(cursor) => { {path: path, query: base-query} }
+    or(starts-with(Str(cursor), "/"), is-full-url(Str(cursor))) => {
+      {path: wiki-path(Str(cursor)), query: {}}
+    }
+    => { {path: path, query: {...base-query, cursor: Str(cursor)}} }
+  }
+}
+
+page-limit-query
+meta {no-doc: true}
+fn (query: Map, max-results: Int?, default-limit: Int, max-limit: Int): Map {
+  cond {
+    in("limit", keys(query)) => { query }
+    is-some(max-results) => { assoc(query, "limit", min(max(or(max-results, 1), 1), max-limit)) }
+    => { assoc(query, "limit", default-limit) }
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Authenticated transport & low-level escape hatch
+// ---------------------------------------------------------------------------
+
+send
+meta {
+    doc: """
+    Send one authenticated request to Confluence Cloud and return the raw
+    `HttpResponse` (non-2xx included), or `Err` on credential or transport
+    failure. Automatically normalizes `/wiki` path prefixes for Basic auth,
+    OAuth 2.0 3LO, and `/wiki`-suffixed custom `base-url`s. Never silently
+    retries.
+
+    **Example**
+
+    ```hot
+    res ::confluence/send("GET", "/api/v2/spaces", {limit: 10}, null, {})
+    res.status
+    ```
+    """
+}
+fn
+(method: Str, path: Str, query: Map, body: Any): HttpResponse {
+  send(method, path, query, body, {})
+},
+(method: Str, path: Str, query: Map, body: Any, opts: Map): HttpResponse {
+  c-opts cred-opts(opts)
+  creds ::auth/resolve(c-opts)
+  cond {
+    is-err(creds) => { creds }
+    => {
+      resolved resolve-path(creds, path)
+      cond {
+        is-err(resolved) => { resolved }
+        => { ::api/send(PRODUCT, method, resolved, query, body, c-opts) }
+      }
+    }
+  }
+}
+
+call
+meta {
+    doc: """
+    Low-level escape hatch for any Confluence Cloud REST API v2 or v1
+    endpoint: normalizes the `/wiki` prefix, sends an authenticated request,
+    and returns the decoded JSON body (`null` on empty 204) or
+    `Err(HttpError)`. Map/Vec bodies are recursively compacted to drop
+    `null` values. Never silently retries.
+
+    **Example**
+
+    ```hot
+    spaces ::confluence/call("GET", "/api/v2/spaces", {limit: 10}, null, {})
+    blogposts ::confluence/call("GET", "/wiki/api/v2/blogposts")
+    ```
+    """
+}
+fn
+(method: Str, path: Str): Any {
+  call(method, path, {}, null, {})
+},
+(method: Str, path: Str, opts: Map): Any {
+  call(method, path, {}, null, opts)
+},
+(method: Str, path: Str, query: Map, body: Any): Any {
+  call(method, path, query, body, {})
+},
+(method: Str, path: Str, query: Map, body: Any, opts: Map): Any {
+  ::api/unwrap(send(method, path, query, body, opts))
+}
+
+get-json
+meta {
+    doc: """
+    Send an authenticated `GET` request to Confluence Cloud and return the
+    decoded JSON body (or `Err(HttpError)`). Separates query parameters from
+    credential keys in `params` and `opts`.
+
+    **Example**
+
+    ```hot
+    ::confluence/get-json("/api/v2/spaces", {limit: 25})
+    ```
+    """
+}
+fn
+(path: Str): Any {
+  get-json(path, {}, {})
+},
+(path: Str, params: Map): Any {
+  get-json(path, params, {})
+},
+(path: Str, params: Map, opts: Map): Any {
+  call("GET", path, query-params(params, opts), null, cred-opts(params, opts))
+}
+
+post-json
+meta {
+    doc: """
+    Send an authenticated `POST` request with a compacted JSON body to
+    Confluence Cloud and return the decoded JSON body (or `Err(HttpError)`).
+
+    **Example**
+
+    ```hot
+    ::confluence/post-json("/api/v2/footer-comments", {
+      pageId: "123456",
+      body: {representation: "storage", value: "<p>Looks good.</p>"}
+    })
+    ```
+    """
+}
+fn
+(path: Str, body: Any): Any {
+  post-json(path, {}, body, {})
+},
+(path: Str, body: Any, opts: Map): Any {
+  post-json(path, query-params({}, opts), body, cred-opts(opts))
+},
+(path: Str, query: Map, body: Any, opts: Map): Any {
+  call("POST", path, query-params(query, opts), body, cred-opts(query, opts))
+}
+
+put-json
+meta {
+    doc: """
+    Send an authenticated `PUT` request with a compacted JSON body to
+    Confluence Cloud and return the decoded JSON body (or `Err(HttpError)`).
+
+    **Example**
+
+    ```hot
+    ::confluence/put-json("/api/v2/pages/123456", {
+      id: "123456",
+      status: "current",
+      title: "Updated title",
+      body: {representation: "storage", value: "<p>Updated.</p>"},
+      version: {number: 2}
+    })
+    ```
+    """
+}
+fn
+(path: Str, body: Any): Any {
+  put-json(path, {}, body, {})
+},
+(path: Str, body: Any, opts: Map): Any {
+  put-json(path, query-params({}, opts), body, cred-opts(opts))
+},
+(path: Str, query: Map, body: Any, opts: Map): Any {
+  call("PUT", path, query-params(query, opts), body, cred-opts(query, opts))
+}
+
+delete-json
+meta {
+    doc: """
+    Send an authenticated `DELETE` request to Confluence Cloud and return
+    the decoded JSON body (`null` on 204, or `Err(HttpError)`).
+
+    **Example**
+
+    ```hot
+    ::confluence/delete-json("/api/v2/pages/123456", {purge: true})
+    ```
+    """
+}
+fn
+(path: Str): Any {
+  delete-json(path, {}, {})
+},
+(path: Str, params: Map): Any {
+  delete-json(path, params, {})
+},
+(path: Str, params: Map, opts: Map): Any {
+  call("DELETE", path, query-params(params, opts), null, cred-opts(params, opts))
+}
+
+get-bytes
+meta {
+    doc: """
+    Send an authenticated `GET` request to Confluence Cloud for a binary
+    endpoint (such as an attachment `downloadLink`) and return raw `Bytes`,
+    or `Err(HttpError)`.
+
+    **Example**
+
+    ```hot
+    data ::confluence/get-bytes("/download/attachments/123456/spec.pdf")
+    ```
+    """
+}
+fn
+(path: Str): Bytes {
+  get-bytes(path, {}, {})
+},
+(path: Str, params: Map): Bytes {
+  get-bytes(path, params, {})
+},
+(path: Str, params: Map, opts: Map): Bytes {
+  c-opts cred-opts(params, opts)
+  creds ::auth/resolve(c-opts)
+  cond {
+    is-err(creds) => { creds }
+    => {
+      resolved resolve-path(creds, path)
+      cond {
+        is-err(resolved) => { resolved }
+        => { ::api/get-bytes(PRODUCT, resolved, query-params(params, opts), c-opts) }
+      }
+    }
+  }
+}
+
+paginate-cursor
+meta {no-doc: true}
+fn (path: Str, params: Map, max-results: Int?, default-limit: Int, max-limit: Int, opts: Map): Vec {
+  base-q page-limit-query(query-params(params, opts), max-results, default-limit, max-limit)
+  c-opts cred-opts(params, opts)
+  ::api/collect-cursor((cursor) {
+    step next-page-request(path, base-q, cursor)
+    call("GET", step.path, step.query, null, c-opts)
+  }, "results", max-results)
+}
+
+// ---------------------------------------------------------------------------
+// Top-level shortcuts to the most used functions
+// ---------------------------------------------------------------------------
+
+list-spaces
+meta {
+    doc: """
+    Shortcut for `::confluence::spaces/list-spaces`.
+
+    **Example**
+
+    ```hot
+    ::confluence/list-spaces({type: "global", limit: 25})
+    ```
+    """
+}
+
+::confluence::spaces/list-spaces
+
+get-space
+meta {
+    doc: """
+    Shortcut for `::confluence::spaces/get-space`.
+
+    **Example**
+
+    ```hot
+    ::confluence/get-space("9867790169")
+    ```
+    """
+}
+
+::confluence::spaces/get-space
+
+list-pages
+meta {
+    doc: """
+    Shortcut for `::confluence::pages/list-pages`.
+
+    **Example**
+
+    ```hot
+    ::confluence/list-pages({"space-id": ["9867790169"], limit: 25})
+    ```
+    """
+}
+
+::confluence::pages/list-pages
+
+get-page
+meta {
+    doc: """
+    Shortcut for `::confluence::pages/get-page`.
+
+    **Example**
+
+    ```hot
+    ::confluence/get-page("123456", {"body-format": "atlas_doc_format"})
+    ```
+    """
+}
+
+::confluence::pages/get-page
+
+create-page
+meta {
+    doc: """
+    Shortcut for `::confluence::pages/create-page`.
+
+    **Example**
+
+    ```hot
+    ::confluence/create-page({
+      spaceId: "9867790169",
+      title: "Architecture",
+      body: ::atlassian::adf/doc([::atlassian::adf/paragraph("Initial draft.")])
+    })
+    ```
+    """
+}
+
+::confluence::pages/create-page
+
+update-page
+meta {
+    doc: """
+    Shortcut for `::confluence::pages/update-page`.
+
+    **Example**
+
+    ```hot
+    ::confluence/update-page("123456", {
+      title: "Architecture v2",
+      body: ::atlassian::adf/doc([::atlassian::adf/paragraph("Revised.")]),
+      version: {number: 2, message: "Revised draft"}
+    })
+    ```
+    """
+}
+
+::confluence::pages/update-page
+
+delete-page
+meta {
+    doc: """
+    Shortcut for `::confluence::pages/delete-page`.
+
+    **Example**
+
+    ```hot
+    ::confluence/delete-page("123456")
+    ```
+    """
+}
+
+::confluence::pages/delete-page
+
+page-text
+meta {
+    doc: """
+    Shortcut for `::confluence::pages/page-text`.
+
+    **Example**
+
+    ```hot
+    ::confluence/page-text({body: {storage: {value: "<p>Hello <b>world</b></p>"}}})  // "Hello world"
+    ```
+    """
+}
+
+::confluence::pages/page-text
+
+search-cql
+meta {
+    doc: """
+    Shortcut for `::confluence::search/search-cql`.
+
+    **Example**
+
+    ```hot
+    ::confluence/search-cql("type = page AND space = \"ENG\"", {limit: 25})
+    ```
+    """
+}
+
+::confluence::search/search-cql
+
+build-cql
+meta {
+    doc: """
+    Shortcut for `::confluence::search/build-cql`.
+
+    **Example**
+
+    ```hot
+    ::confluence/build-cql({space: "ENG", type: "page", text: "runbook"})
+    // "space = \"ENG\" AND type = \"page\" AND text ~ \"runbook\""
+    ```
+    """
+}
+
+::confluence::search/build-cql

@@ -1,0 +1,441 @@
+::onfido ns
+meta {
+    doc: """
+    Onfido (Entrust Identity Verification) REST API v3.6 bindings for Hot:
+    applicants, SDK tokens, checks and reports, Studio workflow runs and tasks,
+    document and live photo downloads as `Bytes`, RFC 5988 `Link` pagination,
+    `X-SHA2-Signature` webhook verification, and PII-redacted `HttpError`
+    handling.
+
+    - `::onfido::applicants` — create, fetch, update, list/paginate, and delete
+      applicants, and mint client-side SDK tokens (`POST /sdk_token`)
+    - `::onfido::checks` — create, inspect, list, resume, and download PDF
+      checks; inspect, list, resume, and cancel reports; list and download
+      documents and live photos as `Bytes`
+    - `::onfido::workflows` — create, inspect, and list Onfido Studio workflow
+      runs, list/fetch tasks, and download signed evidence summary PDFs or
+      evidence folder archives as `Bytes`
+    - `::onfido::webhooks` — verify `X-SHA2-Signature` in constant time over
+      raw request bodies, normalize event envelopes, and compute `dedupe-key`
+    - `::onfido::api` — regional credential resolution (`eu`, `us`, `ca`),
+      `Token token=...` auth, PII-redacted `HttpError`, `is-retryable`,
+      `retry-after`, `Link` pagination, and the `call` escape hatch
+
+    **Setup**: context variables (or pass per-call `opts` on any call):
+    - `onfido.api.token`: API token (`api_sandbox.*` / `api_live.*` for EU,
+      `api_sandbox_us.*` / `api_live_us.*` for US, `api_sandbox_ca.*` /
+      `api_live_ca.*` for CA)
+    - `onfido.region`: optional `"eu"`, `"us"`, or `"ca"` (inferred from token
+      prefix when recognized; defaults to `"eu"`)
+    - `onfido.base.url`: optional custom base URL override (no trailing slash)
+    - `onfido.webhook.token`: webhook secret token for `X-SHA2-Signature`
+
+    **Quick start**
+
+    ```hot
+    ::applicants ::onfido::applicants
+    ::workflows ::onfido::workflows
+
+    applicant ::applicants/create-applicant({
+      first_name: "Jane",
+      last_name: "Doe",
+      email: "jane@example.com"
+    })
+    run ::workflows/create-workflow-run({
+      workflow_id: "e8c921eb-0495-44fe-b655-bcdcaffdafe5",
+      applicant_id: applicant.id
+    })
+    run.sdk_token
+    ```
+    """
+}
+
+::api ::onfido::api
+::applicants ::onfido::applicants
+::checks ::onfido::checks
+::webhooks ::onfido::webhooks
+::workflows ::onfido::workflows
+
+// ---------------------------------------------------------------------------
+// Regions and defaults
+// ---------------------------------------------------------------------------
+
+REGIONS
+meta {
+    doc: """
+    Onfido API v3.6 regional base URLs (`eu`, `us`, `ca`). Alias of
+    `::onfido::api/REGIONS`.
+
+    **Example**
+
+    ```hot
+    get(::onfido/REGIONS, "us")  // "https://api.us.onfido.com/v3.6"
+    ```
+    """
+}
+
+::api/REGIONS
+
+DEFAULT_REGION
+meta {
+    doc: """
+    Default Onfido API region (`"eu"`). Alias of `::onfido::api/DEFAULT_REGION`.
+
+    **Example**
+
+    ```hot
+    ::onfido/DEFAULT_REGION  // "eu"
+    ```
+    """
+}
+
+::api/DEFAULT_REGION
+
+DEFAULT_PER_PAGE
+meta {
+    doc: """
+    Default page size (`20`) for Onfido paginated list calls. Alias of
+    `::onfido::api/DEFAULT_PER_PAGE`.
+
+    **Example**
+
+    ```hot
+    ::onfido/DEFAULT_PER_PAGE  // 20
+    ```
+    """
+}
+
+::api/DEFAULT_PER_PAGE
+
+// ---------------------------------------------------------------------------
+// Check, report, and workflow run status/result constants
+// ---------------------------------------------------------------------------
+
+CHECK_STATUSES
+meta {
+    doc: """
+    Documented Onfido check lifecycle statuses.
+
+    **Example**
+
+    ```hot
+    in("complete", ::onfido/CHECK_STATUSES)  // true
+    ```
+    """
+}
+["in_progress", "awaiting_applicant", "complete", "withdrawn", "paused", "reopened"]
+
+CHECK_RESULTS
+meta {
+    doc: """
+    Documented Onfido check outcome results (`"clear"` or `"consider"`).
+
+    **Example**
+
+    ```hot
+    in("clear", ::onfido/CHECK_RESULTS)  // true
+    ```
+    """
+}
+["clear", "consider"]
+
+REPORT_STATUSES
+meta {
+    doc: """
+    Documented Onfido report lifecycle statuses.
+
+    **Example**
+
+    ```hot
+    in("complete", ::onfido/REPORT_STATUSES)  // true
+    ```
+    """
+}
+["awaiting_data", "awaiting_approval", "complete", "withdrawn", "paused", "cancelled"]
+
+REPORT_RESULTS
+meta {
+    doc: """
+    Documented Onfido report outcome results (`"clear"`, `"consider"`, or
+    `"unidentified"`).
+
+    **Example**
+
+    ```hot
+    in("consider", ::onfido/REPORT_RESULTS)  // true
+    ```
+    """
+}
+["clear", "consider", "unidentified"]
+
+REPORT_SUB_RESULTS
+meta {
+    doc: """
+    Documented Onfido document report sub-results (`"clear"`, `"rejected"`,
+    `"suspected"`, or `"caution"`).
+
+    **Example**
+
+    ```hot
+    in("caution", ::onfido/REPORT_SUB_RESULTS)  // true
+    ```
+    """
+}
+["clear", "rejected", "suspected", "caution"]
+
+WORKFLOW_RUN_STATUSES
+meta {
+    doc: """
+    Documented Onfido Studio workflow run statuses.
+
+    **Example**
+
+    ```hot
+    in("approved", ::onfido/WORKFLOW_RUN_STATUSES)  // true
+    ```
+    """
+}
+["awaiting_input", "processing", "approved", "declined", "review", "abandoned", "error"]
+
+// ---------------------------------------------------------------------------
+// Convenience top-level re-exports
+// ---------------------------------------------------------------------------
+
+call
+meta {
+    doc: """
+    Escape hatch for any Onfido API v3.6 endpoint (alias of `::onfido::api/call`).
+
+    **Example**
+
+    ```hot
+    ::onfido/call("GET", "/webhooks")
+    ```
+    """
+}
+
+::api/call
+
+create-applicant
+meta {
+    doc: """
+    Create an applicant via `POST /applicants` (alias of
+    `::onfido::applicants/create-applicant`).
+
+    **Example**
+
+    ```hot
+    ::onfido/create-applicant({first_name: "Jane", last_name: "Doe"})
+    ```
+    """
+}
+
+::applicants/create-applicant
+
+get-applicant
+meta {
+    doc: """
+    Fetch an applicant via `GET /applicants/{id}` (alias of
+    `::onfido::applicants/get-applicant`).
+
+    **Example**
+
+    ```hot
+    ::onfido/get-applicant("1030303-123123-123123")
+    ```
+    """
+}
+
+::applicants/get-applicant
+
+list-applicants
+meta {
+    doc: """
+    List one page of applicants via `GET /applicants` (alias of
+    `::onfido::applicants/list-applicants`).
+
+    **Example**
+
+    ```hot
+    ::onfido/list-applicants({page: 1, per_page: 20})
+    ```
+    """
+}
+
+::applicants/list-applicants
+
+create-sdk-token
+meta {
+    doc: """
+    Mint a client SDK token via `POST /sdk_token` (alias of
+    `::onfido::applicants/create-sdk-token`).
+
+    **Example**
+
+    ```hot
+    ::onfido/create-sdk-token("1030303-123123-123123", {referrer: "https://*.example.com/*"})
+    ```
+    """
+}
+
+::applicants/create-sdk-token
+
+create-check
+meta {
+    doc: """
+    Create a verification check via `POST /checks` (alias of
+    `::onfido::checks/create-check`).
+
+    **Example**
+
+    ```hot
+    ::onfido/create-check({applicant_id: "app-1", report_names: ["document"]})
+    ```
+    """
+}
+
+::checks/create-check
+
+get-check
+meta {
+    doc: """
+    Fetch a verification check via `GET /checks/{id}` (alias of
+    `::onfido::checks/get-check`).
+
+    **Example**
+
+    ```hot
+    ::onfido/get-check("chk-123")
+    ```
+    """
+}
+
+::checks/get-check
+
+download-check
+meta {
+    doc: """
+    Download a check summary PDF as `Bytes` (alias of
+    `::onfido::checks/download-check`).
+
+    **Example**
+
+    ```hot
+    ::onfido/download-check("chk-123")
+    ```
+    """
+}
+
+::checks/download-check
+
+get-report
+meta {
+    doc: """
+    Fetch an individual report via `GET /reports/{id}` (alias of
+    `::onfido::checks/get-report`).
+
+    **Example**
+
+    ```hot
+    ::onfido/get-report("rep-123")
+    ```
+    """
+}
+
+::checks/get-report
+
+create-workflow-run
+meta {
+    doc: """
+    Start an Onfido Studio workflow run via `POST /workflow_runs` (alias of
+    `::onfido::workflows/create-workflow-run`).
+
+    **Example**
+
+    ```hot
+    ::onfido/create-workflow-run({workflow_id: "wf-1", applicant_id: "app-1"})
+    ```
+    """
+}
+
+::workflows/create-workflow-run
+
+get-workflow-run
+meta {
+    doc: """
+    Fetch an Onfido Studio workflow run via `GET /workflow_runs/{id}` (alias of
+    `::onfido::workflows/get-workflow-run`).
+
+    **Example**
+
+    ```hot
+    ::onfido/get-workflow-run("wfr-123")
+    ```
+    """
+}
+
+::workflows/get-workflow-run
+
+download-evidence
+meta {
+    doc: """
+    Download a workflow run's signed evidence summary PDF as `Bytes` (alias of
+    `::onfido::workflows/download-evidence`).
+
+    **Example**
+
+    ```hot
+    ::onfido/download-evidence("wfr-123")
+    ```
+    """
+}
+
+::workflows/download-evidence
+
+verify-request
+meta {
+    doc: """
+    Verify an inbound Onfido webhook request's `X-SHA2-Signature` header (alias
+    of `::onfido::webhooks/verify-request`).
+
+    **Example**
+
+    ```hot
+    ::onfido/verify-request(request)
+    ```
+    """
+}
+
+::webhooks/verify-request
+
+parse-event
+meta {
+    doc: """
+    Normalize an Onfido webhook payload into a flat event Map (alias of
+    `::onfido::webhooks/parse-event`).
+
+    **Example**
+
+    ```hot
+    ::onfido/parse-event({payload: {resource_type: "check", action: "check.completed", object: {id: "chk-1"}}})
+    ```
+    """
+}
+
+::webhooks/parse-event
+
+dedupe-key
+meta {
+    doc: """
+    Compute a deterministic deduplication key for an Onfido webhook event
+    (alias of `::onfido::webhooks/dedupe-key`).
+
+    **Example**
+
+    ```hot
+    ::onfido/dedupe-key({resource-type: "check", action: "check.completed", object-id: "chk-1", status: "complete"})
+    ```
+    """
+}
+
+::webhooks/dedupe-key

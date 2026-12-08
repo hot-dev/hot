@@ -1,0 +1,427 @@
+::moodle::users ns
+meta {
+    doc: """
+    Moodle users and cohorts web service functions:
+    - `core_user_get_users` (`get-users`)
+    - `core_user_get_users_by_field` (`get-users-by-field`)
+    - `core_cohort_get_cohorts` (`list-cohorts`)
+    - `core_cohort_get_cohort_members` (`get-cohort-members`)
+
+    Every API-calling function accepts an optional trailing `opts` Map
+    (`token`, `base-url`) resolved by `::moodle::api/resolve`. Pure
+    `*-request` builders and response normalizers are exported for hermetic
+    testing.
+    """
+}
+
+::api ::moodle::api
+
+// ---------------------------------------------------------------------------
+// Constants
+// ---------------------------------------------------------------------------
+
+USER_CRITERIA_KEYS
+meta {
+    doc: """
+    Standard `criteria` search keys accepted by `core_user_get_users`. Values
+    support SQL `%` wildcards (e.g. `{key: "email", value: "%@example.edu"}`).
+
+    **Example**
+
+    ```hot
+    in("email", ::moodle::users/USER_CRITERIA_KEYS)  // true
+    ```
+    """
+}
+["id", "lastname", "firstname", "idnumber", "username", "email", "auth"]
+
+USER_LOOKUP_FIELDS
+meta {
+    doc: """
+    Valid `field` names accepted by `core_user_get_users_by_field`.
+
+    **Example**
+
+    ```hot
+    in("email", ::moodle::users/USER_LOOKUP_FIELDS)  // true
+    ```
+    """
+}
+["id", "idnumber", "username", "email"]
+
+// ---------------------------------------------------------------------------
+// Internal helpers
+// ---------------------------------------------------------------------------
+
+non-blank
+meta {no-doc: true}
+fn (value: Any): Str? {
+  if(is-str(value), if(is-empty(trim(value)), null, trim(value)), null)
+}
+
+require-positive-int
+meta {no-doc: true}
+fn (value: Any, label: Str): Int {
+  parsed ::api/parse-int(value)
+  cond {
+    and(is-some(parsed), gt(parsed, 0)) => { parsed }
+    => { err(`moodle: ${label} must be a positive integer; nothing was sent`) }
+  }
+}
+
+collect-positive-ints
+meta {no-doc: true}
+fn (items: Vec, idx: Int, label: Str, acc: Vec): Vec {
+  cond {
+    gte(idx, length(items)) => { acc }
+    => {
+      parsed require-positive-int(items[idx], label)
+      cond {
+        is-err(parsed) => { parsed }
+        => { collect-positive-ints(items, add(idx, 1), label, concat(acc, [parsed])) }
+      }
+    }
+  }
+}
+
+collect-criteria
+meta {no-doc: true}
+fn (items: Vec, idx: Int, acc: Vec): Vec {
+  cond {
+    gte(idx, length(items)) => { acc }
+    => {
+      raw items[idx]
+      entry if(or(is-null(raw), is-str(raw), is-int(raw)), raw, untype(raw))
+      cond {
+        not(is-map(entry)) => {
+          err(`moodle: criteria[${idx}] must be a Map with key and value; nothing was sent`)
+        }
+        => {
+          k non-blank(get(entry, "key"))
+          v get(entry, "value")
+          cond {
+            is-null(k) => {
+              err(`moodle: criteria[${idx}].key is required and cannot be blank; nothing was sent`)
+            }
+
+            is-null(v) => {
+              err(`moodle: criteria[${idx}].value is required; nothing was sent`)
+            }
+
+            => {
+              collect-criteria(items, add(idx, 1), concat(acc, [{key: k, value: Str(v)}]))
+            }
+          }
+        }
+      }
+    }
+  }
+}
+
+normalize-criteria
+meta {no-doc: true}
+fn (criteria: Any): Vec {
+  cond {
+    is-vec(criteria) => {
+      kept filter(criteria, is-some)
+      collect-criteria(kept, 0, [])
+    }
+
+    is-map(criteria) => {
+      cleaned ::api/compact(untype(criteria))
+      map(keys(cleaned), (k) { {key: Str(k), value: Str(get(cleaned, k))} })
+    }
+
+    => { err("moodle: get-users criteria must be a Map or Vector of {key, value} entries; nothing was sent") }
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Users (core_user_get_users, core_user_get_users_by_field)
+// ---------------------------------------------------------------------------
+
+get-users-request
+meta {
+    doc: """
+    Pure request spec for `core_user_get_users`. `criteria` may be a non-empty
+    `Vec` of `{key, value}` Maps (Moodle native format) or a Map such as
+    `{email: "%@example.edu"}`. Never echoes learner PII in validation errors.
+
+    **Example**
+
+    ```hot
+    spec ::moodle::users/get-users-request({email: "%@example.edu"})
+    spec.params  // {criteria: [{key: "email", value: "%@example.edu"}]}
+    ```
+    """
+}
+fn (criteria: Vec | Map): Map {
+  rows normalize-criteria(criteria)
+  cond {
+    is-err(rows) => { rows }
+    is-empty(rows) => {
+      err("moodle: get-users requires at least one search criterion (e.g. {email: \"%\"}); nothing was sent")
+    }
+    => { {wsfunction: "core_user_get_users", params: {criteria: rows}} }
+  }
+}
+
+get-users
+meta {
+    doc: """
+    `core_user_get_users` - Search for Moodle users matching `criteria` (a
+    `Vec` of `{key, value}` Maps or a flat Map such as
+    `{email: "%@example.edu"}`). Returns `{users, warnings}`.
+
+    **Example**
+
+    ```hot
+    res ::moodle::users/get-users({email: "%@example.edu"})
+    res.users
+    ```
+    """
+}
+fn
+(criteria: Vec | Map): Map {
+  get-users(criteria, {})
+},
+(criteria: Vec | Map, opts: Map): Map {
+  spec get-users-request(criteria)
+  if(is-err(spec), spec, ::api/call(spec.wsfunction, spec.params, opts))
+}
+
+get-users-by-field-request
+meta {
+    doc: """
+    Pure request spec for `core_user_get_users_by_field`. `field` must be one
+    of `"id"`, `"idnumber"`, `"username"`, or `"email"`, and `values` must be a
+    non-empty `Vec` of lookup values (nulls are dropped). Never echoes learner
+    PII in validation errors.
+
+    **Example**
+
+    ```hot
+    spec ::moodle::users/get-users-by-field-request("email", ["ada@example.edu", "grace@example.edu"])
+    spec.params  // {field: "email", values: ["ada@example.edu", "grace@example.edu"]}
+    ```
+    """
+}
+fn (field: Str, values: Vec): Map {
+  f non-blank(field)
+  kept filter(map(filter(values, is-some), (v) { non-blank(Str(v)) }), is-some)
+  cond {
+    is-null(f) => {
+      err("moodle: get-users-by-field field is required and cannot be blank; nothing was sent")
+    }
+
+    not(in(f, USER_LOOKUP_FIELDS)) => {
+      err(`moodle: get-users-by-field field must be one of ${join(USER_LOOKUP_FIELDS, ", ")} (got '${f}'); nothing was sent`)
+    }
+
+    is-empty(kept) => {
+      err("moodle: get-users-by-field requires at least one non-blank lookup value; nothing was sent")
+    }
+
+    => { {wsfunction: "core_user_get_users_by_field", params: {field: f, values: kept}} }
+  }
+}
+
+get-users-by-field
+meta {
+    doc: """
+    `core_user_get_users_by_field` - Fetch user records by exact `field`
+    (`"id"`, `"idnumber"`, `"username"`, or `"email"`) for a list of `values`.
+    Returns a flat `Vec` of user Maps.
+
+    **Example**
+
+    ```hot
+    users ::moodle::users/get-users-by-field("id", [2, 5])
+    length(users)
+    ```
+    """
+}
+fn
+(field: Str, values: Vec): Vec {
+  get-users-by-field(field, values, {})
+},
+(field: Str, values: Vec, opts: Map): Vec {
+  spec get-users-by-field-request(field, values)
+  if(is-err(spec), spec, ::api/call(spec.wsfunction, spec.params, opts))
+}
+
+// ---------------------------------------------------------------------------
+// Cohorts (core_cohort_get_cohorts, core_cohort_get_cohort_members)
+// ---------------------------------------------------------------------------
+
+list-cohorts-request
+meta {
+    doc: """
+    Pure request spec for `core_cohort_get_cohorts`. Pass a `Vec` of cohort IDs
+    to fetch specific cohorts, or omit / pass `[]` to request all accessible
+    cohorts.
+
+    **Example**
+
+    ```hot
+    spec ::moodle::users/list-cohorts-request([1, 4])
+    spec.params  // {cohortids: [1, 4]}
+    ```
+    """
+}
+fn
+(): Map {
+  list-cohorts-request([])
+},
+(cohort-ids: Vec): Map {
+  kept filter(cohort-ids, is-some)
+  ids collect-positive-ints(kept, 0, "cohortid", [])
+  cond {
+    is-err(ids) => { ids }
+    is-empty(ids) => { {wsfunction: "core_cohort_get_cohorts", params: {}} }
+    => { {wsfunction: "core_cohort_get_cohorts", params: {cohortids: ids}} }
+  }
+}
+
+list-cohorts
+meta {
+    doc: """
+    `core_cohort_get_cohorts` - Fetch cohort metadata records, either for
+    specific `cohort-ids` or all accessible cohorts when omitted. Requires
+    `moodle/cohort:view` or `moodle/cohort:manage` capability.
+
+    **Example**
+
+    ```hot
+    all-cohorts ::moodle::users/list-cohorts()
+    subset ::moodle::users/list-cohorts([1, 4])
+    ```
+    """
+}
+fn
+(): Vec {
+  list-cohorts([], {})
+},
+(cohort-ids: Vec): Vec {
+  list-cohorts(cohort-ids, {})
+},
+(opts: Map): Vec {
+  list-cohorts([], opts)
+},
+(cohort-ids: Vec, opts: Map): Vec {
+  spec list-cohorts-request(cohort-ids)
+  if(is-err(spec), spec, ::api/call(spec.wsfunction, spec.params, opts))
+}
+
+get-cohort-members-request
+meta {
+    doc: """
+    Pure request spec for `core_cohort_get_cohort_members`. Requires a
+    non-empty `Vec` of positive cohort IDs.
+
+    **Example**
+
+    ```hot
+    spec ::moodle::users/get-cohort-members-request([1, 4])
+    spec.params  // {cohortids: [1, 4]}
+    ```
+    """
+}
+fn (cohort-ids: Vec): Map {
+  kept filter(cohort-ids, is-some)
+  cond {
+    is-empty(kept) => {
+      err("moodle: get-cohort-members requires at least one cohort id; nothing was sent")
+    }
+    => {
+      ids collect-positive-ints(kept, 0, "cohortid", [])
+      cond {
+        is-err(ids) => { ids }
+        => { {wsfunction: "core_cohort_get_cohort_members", params: {cohortids: ids}} }
+      }
+    }
+  }
+}
+
+get-cohort-members
+meta {
+    doc: """
+    `core_cohort_get_cohort_members` - Fetch member user IDs for one or more
+    `cohort-ids`. Returns a `Vec` of `{cohortid, userids}` Maps. Pass the
+    flattened IDs from `flatten-cohort-user-ids` into
+    `get-users-by-field("id", ids)` to hydrate full user profiles.
+
+    **Example**
+
+    ```hot
+    members ::moodle::users/get-cohort-members([1])
+    ids ::moodle::users/flatten-cohort-user-ids(members)
+    ```
+    """
+}
+fn
+(cohort-ids: Vec): Vec {
+  get-cohort-members(cohort-ids, {})
+},
+(cohort-ids: Vec, opts: Map): Vec {
+  spec get-cohort-members-request(cohort-ids)
+  if(is-err(spec), spec, ::api/call(spec.wsfunction, spec.params, opts))
+}
+
+// ---------------------------------------------------------------------------
+// Response helpers
+// ---------------------------------------------------------------------------
+
+extract-users
+meta {
+    doc: """
+    Extract a `Vec` of user Maps from either a `core_user_get_users` response
+    (`{users: [...]}`) or a `core_user_get_users_by_field` response (`[...]`),
+    returning `[]` otherwise.
+
+    **Example**
+
+    ```hot
+    ::moodle::users/extract-users({users: [{id: 2, username: "ada"}], warnings: []})
+    // [{id: 2, username: "ada"}]
+    ```
+    """
+}
+fn (response: Any): Vec {
+  cond {
+    is-vec(response) => { filter(response, is-map) }
+    is-map(response) => {
+      rows get(response, "users")
+      if(is-vec(rows), filter(rows, is-map), [])
+    }
+    => { [] }
+  }
+}
+
+flatten-cohort-user-ids
+meta {
+    doc: """
+    Flatten, deduplicate, and sort all user IDs returned by
+    `get-cohort-members` (`[{cohortid, userids: [...]}]`) into a single `Vec`
+    of user IDs suitable for `get-users-by-field("id", ids)`.
+
+    **Example**
+
+    ```hot
+    ::moodle::users/flatten-cohort-user-ids([{cohortid: 1, userids: [12, 5]}, {cohortid: 2, userids: [5, 8]}])
+    // [5, 8, 12]
+    ```
+    """
+}
+fn (response: Any): Vec {
+  cond {
+    not(is-vec(response)) => { [] }
+    => {
+      all-ids mapcat(filter(response, is-map), (entry) {
+        uids get(entry, "userids")
+        if(is-vec(uids), filter(uids, is-some), [])
+      })
+      sort(distinct(all-ids))
+    }
+  }
+}

@@ -1,0 +1,15 @@
+::hot::pkg ns
+
+hot.pkg.onfido {
+  name: "hot.dev/onfido",
+  version: "0.1.0",
+  hot-min-version: "3.0.2",
+  description: "Onfido (Entrust Identity Verification) API v3.6 bindings for Hot. Applicants, SDK tokens, checks, reports, Studio workflow runs and tasks, documents and live photos as Bytes, RFC 5988 Link pagination, X-SHA2-Signature webhook verification, and PII-redacted HttpError handling.",
+  author: "Hot Dev",
+  email: "support@hot.dev",
+  license: "Apache-2.0",
+  tags: ["compliance"],
+  deps: {},
+  src-paths: ["src/"],
+  test-paths: ["test/"]
+}

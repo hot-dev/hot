@@ -1,0 +1,430 @@
+::okta::hooks ns
+meta {
+    doc: """
+    Okta Event Hooks: one-time endpoint ownership verification
+    (`X-Okta-Verification-Challenge`), constant-time authorization header
+    verification, and event batch normalization (`data.events`) with
+    deterministic `dedupe-key` extraction.
+
+    Okta Event Hooks communicate in two phases:
+    1. **One-time verification (`GET`)**: Okta sends
+       `X-Okta-Verification-Challenge: <challenge>` and expects HTTP `200` with
+       JSON `{"verification": "<challenge>"}`. Return
+       `verification-response(request)`.
+    2. **Event delivery (`POST`)**: Okta sends your configured authorization
+       secret in `Authorization` (or a custom header) along with a CloudEvents
+       envelope whose `data.events` array contains standard Okta System Log
+       event objects. Verify with `verify-authorization`, then normalize with
+       `parse-events` (or do both via `construct-events`).
+
+    **Replay and retry note.** Okta Event Hooks authenticate with a static
+    shared header rather than a signed timestamp, and Okta may retry failed
+    deliveries. Always record each event's `dedupe-key` (`uuid`) in a persistent
+    store and ignore repeats.
+    """
+}
+
+::ctx ::hot::ctx
+::http ::hot::http
+
+HttpResponse ::hot::http/HttpResponse
+
+VERIFICATION_HEADER
+meta {
+    doc: """Header name sent by Okta during one-time Event Hook GET verification."""
+}
+"x-okta-verification-challenge"
+
+DEFAULT_AUTH_HEADER
+meta {
+    doc: """Default HTTP header carrying the shared secret configured on an Okta Event Hook."""
+}
+"authorization"
+
+non-blank
+meta {no-doc: true}
+fn (value: Any): Str? {
+  cond {
+    is-str(value) => {
+      trimmed trim(value)
+      if(is-empty(trimmed), null, trimmed)
+    }
+    => { null }
+  }
+}
+
+header-get
+meta {no-doc: true}
+fn (request: Any, name: Str): Str? {
+  req if(is-null(request), {}, untype(request))
+  headers if(is-map(req), get(req, "headers"), null)
+  cond {
+    not(is-map(headers)) => { null }
+    => {
+      target lowercase(name)
+      matched find-first(keys(headers), (k) { eq(lowercase(Str(k)), target) })
+      if(is-some(matched), non-blank(Str(get(headers, matched))), null)
+    }
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Phase 1: One-time GET verification
+// ---------------------------------------------------------------------------
+
+verification-challenge
+meta {
+    doc: """
+    Extract the `X-Okta-Verification-Challenge` header value (case-insensitive)
+    from an inbound Event Hook request, or null when absent or blank.
+
+    **Example**
+
+    ```hot
+    ::okta::hooks/verification-challenge({headers: {"X-Okta-Verification-Challenge": "abc123"}})
+    // "abc123"
+    ```
+    """
+}
+fn (request: Any): Str? {
+  header-get(request, VERIFICATION_HEADER)
+}
+
+verification-response
+meta {
+    doc: """
+    Build the `HttpResponse` for Okta's one-time Event Hook `GET` verification
+    handshake: reads `X-Okta-Verification-Challenge` and returns HTTP `200` with
+    `{"verification": "<challenge>"}`, or HTTP `400` when the header is missing
+    or blank.
+
+    **Example**
+
+    ```hot
+    res ::okta::hooks/verification-response({
+      method: "GET",
+      headers: {"X-Okta-Verification-Challenge": "ch_12345"}
+    })
+    res.status  // 200
+    res.body    // {verification: "ch_12345"}
+    ```
+    """
+}
+fn (request: Any): HttpResponse {
+  challenge verification-challenge(request)
+  cond {
+    is-null(challenge) => {
+      HttpResponse({
+        status: 400,
+        headers: {"Content-Type": "application/json"},
+        body: {error: "Missing X-Okta-Verification-Challenge header"}
+      })
+    }
+    => {
+      HttpResponse({
+        status: 200,
+        headers: {"Content-Type": "application/json"},
+        body: {verification: challenge}
+      })
+    }
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Phase 2: Authorization header verification
+// ---------------------------------------------------------------------------
+
+verify-authorization
+meta {
+    ctx: {"okta.hook.secret": {required: false}},
+    doc: """
+    Verify an inbound Okta Event Hook's shared authorization header using
+    constant-time comparison (`secure-compare`). Fails closed on an empty or
+    blank expected secret or a missing header.
+
+    - 1-arity reads `okta.hook.secret` from context (failing when unset) and
+      checks the `Authorization` header.
+    - 2-arity compares the `Authorization` header against `expected`.
+    - 3-arity compares a custom `header-name` (case-insensitive) against
+      `expected`.
+
+    Marks `expected` with `::hot::ctx/mark-secret`.
+
+    **Example**
+
+    ```hot
+    req {headers: {Authorization: "my-hook-secret"}}
+    ::okta::hooks/verify-authorization(req, "my-hook-secret")  // true
+    ::okta::hooks/verify-authorization(req, "wrong")           // false
+    ::okta::hooks/verify-authorization(req, "")                // false
+    ```
+    """
+}
+fn
+(request: Any): Bool {
+  secret or(::ctx/get("okta.hook.secret"), "")
+  if(is-empty(trim(secret)),
+    fail("okta.hook.secret is not set. Add the Event Hook authorization secret in Context Variables to verify requests.")
+  )
+  verify-authorization(request, secret, DEFAULT_AUTH_HEADER)
+},
+(request: Any, expected: Str): Bool {
+  verify-authorization(request, expected, DEFAULT_AUTH_HEADER)
+},
+(request: Any, expected: Str, header-name: Str): Bool {
+  exp non-blank(expected)
+  hdr non-blank(header-name)
+  cond {
+    is-null(exp) => { false }
+    is-null(hdr) => { false }
+    => {
+      ::ctx/mark-secret(exp)
+      received header-get(request, hdr)
+      cond {
+        is-null(received) => { false }
+        => { secure-compare(received, exp) }
+      }
+    }
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Event normalization and deduplication
+// ---------------------------------------------------------------------------
+
+dedupe-key
+meta {
+    doc: """
+    Stable deduplication key for an Okta Event Hook or System Log event: uses
+    `dedupe-key` or `uuid` (Okta's globally unique event UUID), else `id`, else
+    null. Store processed keys so retried or replayed deliveries are ignored.
+
+    **Example**
+
+    ```hot
+    ::okta::hooks/dedupe-key({uuid: "log-uuid-001", eventType: "user.lifecycle.deactivate"})
+    // "log-uuid-001"
+    ```
+    """
+}
+fn (event: Any): Str? {
+  cond {
+    not(is-map(event)) => { null }
+    => {
+      or(
+        non-blank(get(event, "dedupe-key")),
+        non-blank(get(event, "uuid")),
+        non-blank(get(event, "id"))
+      )
+    }
+  }
+}
+
+normalize-actor
+meta {no-doc: true}
+fn (actor: Any): Map? {
+  cond {
+    not(is-map(actor)) => { null }
+    => {
+      {
+        id: get(actor, "id"),
+        type: get(actor, "type"),
+        alternate-id: get(actor, "alternateId"),
+        display-name: get(actor, "displayName")
+      }
+    }
+  }
+}
+
+parse-event
+meta {
+    doc: """
+    Normalize a single Okta Event Hook `LogEvent` into a uniform Map with
+    `uuid`, `dedupe-key`, `published`, `event-type`, `severity`,
+    `display-message`, `actor`, `targets`, `outcome`, `delivery-id`,
+    `delivery-time`, and `raw`. When `uuid` is absent, falls back to
+    `${envelope.eventId}:${index}` if an envelope `eventId` is present.
+
+    **Example**
+
+    ```hot
+    ev ::okta::hooks/parse-event({
+      uuid: "evt-uuid-1",
+      published: "2026-06-12T12:34:56.000Z",
+      eventType: "user.lifecycle.suspend",
+      severity: "INFO",
+      displayMessage: "Suspend Okta user",
+      actor: {id: "00uadmin", type: "User", alternateId: "admin@acme.com", displayName: "Admin"},
+      target: [{id: "00u1", type: "User", alternateId: "ada@acme.com", displayName: "Ada"}],
+      outcome: {result: "SUCCESS"}
+    })
+    ev.dedupe-key  // "evt-uuid-1"
+    ev.event-type  // "user.lifecycle.suspend"
+    ```
+    """
+}
+fn
+(raw: Any): Map {
+  parse-event(raw, {}, 0)
+},
+(raw: Any, envelope: Map, index: Int): Map {
+  e if(is-map(raw), raw, {})
+  env if(is-map(envelope), envelope, {})
+  uuid non-blank(get(e, "uuid"))
+  delivery-id non-blank(get(env, "eventId"))
+  key cond {
+    is-some(uuid) => { uuid }
+    is-some(delivery-id) => { `${delivery-id}:${index}` }
+    => { non-blank(get(e, "id")) }
+  }
+
+  raw-targets get(e, "target")
+  targets if(is-vec(raw-targets), map(filter(raw-targets, is-map), normalize-actor), [])
+  raw-outcome get(e, "outcome")
+  outcome cond {
+    is-map(raw-outcome) => { {result: get(raw-outcome, "result"), reason: get(raw-outcome, "reason")} }
+    => { null }
+  }
+
+  {
+    uuid: uuid,
+    dedupe-key: key,
+    published: get(e, "published"),
+    event-type: get(e, "eventType"),
+    severity: get(e, "severity"),
+    display-message: get(e, "displayMessage"),
+    actor: normalize-actor(get(e, "actor")),
+    targets: targets,
+    outcome: outcome,
+    delivery-id: delivery-id,
+    delivery-time: get(env, "eventTime"),
+    raw: e
+  }
+}
+
+decode-hook-payload
+meta {no-doc: true}
+fn (input: Any): Map {
+  cond {
+    is-null(input) => { err("okta: event hook payload is null") }
+    is-str(input) => {
+      parsed from-json(input)
+      if(is-err(parsed), err("okta: event hook body is not valid JSON"), parsed)
+    }
+
+    is-bytes(input) => {
+      parsed from-json(Str(input))
+      if(is-err(parsed), err("okta: event hook body is not valid JSON"), parsed)
+    }
+    => {
+      m untype(input)
+      cond {
+        not(is-map(m)) => { err("okta: event hook input must be a request Map or JSON payload") }
+        // Already a decoded Okta Event Hook CloudEvents payload
+        is-map(get(m, "data")) => { m }
+        // Inbound HTTP request: prefer ::hot::http/raw-body when raw bytes/string present
+        or(is-some(get(m, "body-bytes")), is-some(get(m, "body-raw"))) => {
+          raw ::http/raw-body(m)
+          text if(is-bytes(raw), Str(raw), Str(raw))
+          parsed from-json(text)
+          if(is-err(parsed), err("okta: event hook body is not valid JSON"), parsed)
+        }
+
+        is-map(get(m, "body")) => { get(m, "body") }
+        is-str(get(m, "body")) => {
+          parsed from-json(get(m, "body"))
+          if(is-err(parsed), err("okta: event hook body is not valid JSON"), parsed)
+        }
+        => { err("okta: event hook request has no JSON body") }
+      }
+    }
+  }
+}
+
+parse-events
+meta {
+    doc: """
+    Parse an Okta Event Hook delivery (an inbound `HttpRequest` / request Map,
+    raw JSON string/bytes, or decoded payload Map) and normalize every event in
+    `data.events` via `parse-event`, attaching `dedupe-key`, `delivery-id`, and
+    `delivery-time`. Prefers `::hot::http/raw-body(request)` when present.
+
+    Returns an `Err` if the body is not valid JSON or is missing the
+    `data.events` array.
+
+    **Example**
+
+    ```hot
+    events ::okta::hooks/parse-events({
+      body-raw: "{\"eventId\":\"evh_1\",\"eventTime\":\"2026-06-12T12:00:00Z\",\"data\":{\"events\":[{\"uuid\":\"u1\",\"eventType\":\"user.lifecycle.create\"}]}}"
+    })
+    first(events).dedupe-key  // "u1"
+    first(events).event-type  // "user.lifecycle.create"
+    ```
+    """
+}
+fn (request-or-payload: Any): Vec {
+  payload decode-hook-payload(request-or-payload)
+  cond {
+    is-err(payload) => { payload }
+    not(is-map(payload)) => { err("okta: event hook payload must be a JSON object") }
+    => {
+      data get(payload, "data")
+      events if(is-map(data), get(data, "events"), null)
+      cond {
+        not(is-vec(events)) => { err("okta: event hook payload is missing data.events array") }
+        => {
+          map-indexed(events, (idx, ev) { parse-event(ev, payload, idx) })
+        }
+      }
+    }
+  }
+}
+
+construct-events
+meta {
+    ctx: {"okta.hook.secret": {required: false}},
+    doc: """
+    Verify an inbound Okta Event Hook request's authorization header (see
+    `verify-authorization`) and return the normalized events from
+    `parse-events`, or an `Err` if verification or JSON parsing fails.
+
+    **Example**
+
+    ```hot
+    okta-event-hook
+    meta {webhook: {service: "okta", path: "/okta/events"}, secret-headers: ["authorization"]}
+    fn (request) {
+      cond {
+        eq(uppercase(request.method), "GET") => { ::okta::hooks/verification-response(request) }
+        => {
+          events ::okta::hooks/construct-events(request)
+          cond {
+            is-err(events) => { ::hot::http/HttpResponse({status: 401, body: "unauthorized"}) }
+            => { ::hot::http/HttpResponse({status: 200, body: {received: length(events)}}) }
+          }
+        }
+      }
+    }
+    ```
+    """
+}
+fn
+(request: Any): Vec {
+  secret or(::ctx/get("okta.hook.secret"), "")
+  if(is-empty(trim(secret)),
+    fail("okta.hook.secret is not set. Add the Event Hook authorization secret in Context Variables to verify requests.")
+  )
+  construct-events(request, secret, DEFAULT_AUTH_HEADER)
+},
+(request: Any, expected: Str): Vec {
+  construct-events(request, expected, DEFAULT_AUTH_HEADER)
+},
+(request: Any, expected: Str, header-name: Str): Vec {
+  cond {
+    not(verify-authorization(request, expected, header-name)) => {
+      err("okta: event hook authorization verification failed")
+    }
+    => { parse-events(request) }
+  }
+}

@@ -1,0 +1,521 @@
+::elliptic::test::api ns
+meta ["test"]
+
+::api ::elliptic::api
+::el ::elliptic
+
+RequestOptions ::elliptic::api/RequestOptions
+HttpError ::elliptic::api/HttpError
+HttpResponse ::hot::http/HttpResponse
+
+// Independently computed with Python's base64 + hmac + hashlib.sha256 modules:
+// SECRET_B64 = base64("elliptic-test-secret-key-32bytes")
+API_KEY "el_test_key_001"
+SECRET_B64 "ZWxsaXB0aWMtdGVzdC1zZWNyZXQta2V5LTMyYnl0ZXM="
+TS_MS 1700000000000
+
+CTX {
+    "elliptic.api.key": API_KEY,
+    "elliptic.api.secret": SECRET_B64
+}
+
+// ============================================================================
+// Elliptic exact Base64 HMAC-SHA256 signing
+// ============================================================================
+
+test-string-to-sign-get-and-lowercase-path
+meta ["test"] fn () {
+    assert-eq(
+        "1700000000000GET/v2/analyses?page=1&per_page=20{}",
+        ::api/string-to-sign(TS_MS, "get", "/v2/Analyses?Page=1&Per_Page=20", ""),
+        "GET empty body signs '{}' and lowercases path+query"
+    )
+    assert-eq(
+        "1700000000000GET/v2/wallet/abc-123{}",
+        ::api/string-to-sign(TS_MS, "GET", "/v2/Wallet/ABC-123", null),
+        "null body signs '{}' and lowercases path"
+    )
+    assert-eq(
+        "1700000000000GET/v2/wallet/abc-123{}",
+        ::api/string-to-sign(TS_MS, "get", "/v2/Wallet/ABC-123"),
+        "3-arg string-to-sign defaults payload to '{}'"
+    )
+}
+
+test-sign-get-vectors-match-python
+meta ["test"] fn () {
+    // V1: GET /v2/Analyses?Page=1&Per_Page=20 with empty/null body -> signs "{}"
+    expected-v1 "gaNdJMsfWGKZJu3mKyGgZEsMHFlKxUaWSZ6+JQ3FvLo="
+    assert-eq(
+        expected-v1,
+        ::api/sign(SECRET_B64, TS_MS, "GET", "/v2/Analyses?Page=1&Per_Page=20", "")
+    )
+    assert-eq(
+        expected-v1,
+        ::api/sign(SECRET_B64, TS_MS, "get", "/v2/analyses?page=1&per_page=20", null),
+        "lowercase method, lowercase path, and null body sign identically"
+    )
+
+    // V2: GET /v2/Wallet/ABC-123 with null body
+    expected-v2 "Y9QxKhUJGQWVgEgnijLGraz9+rBLGwHn/tAD/JoQ4UA="
+    assert-eq(
+        expected-v2,
+        ::api/sign(SECRET_B64, TS_MS, "get", "/v2/Wallet/ABC-123", null)
+    )
+    assert(
+        ne(expected-v1, expected-v2),
+        "distinct paths produce distinct signatures"
+    )
+}
+
+test-sign-post-vectors-match-python
+meta ["test"] fn () {
+    // V3: POST /v2/wallet/synchronous with compact JSON body
+    body3 """{"subject":{"asset":"holistic","blockchain":"holistic","hash":"0x9b322e68bee8f7d6c1c4d32083e9fe159a36aab1","type":"address"},"type":"wallet_exposure"}"""
+    assert-eq(
+        "f/NPWS5pWGnS7SAovJ6IIpRoDhtsm5JQkdZyMWSUnkE=",
+        ::api/sign(SECRET_B64, TS_MS, "POST", "/v2/wallet/synchronous", body3)
+    )
+
+    // V4: POST /v2/analyses/synchronous with UTF-8 non-ASCII body
+    body4 """{"customer_reference":"José 日本","type":"source_of_funds"}"""
+    assert-eq(
+        "XOG5Dc29/HxuMIwFLsWVK6imLV0SlnVCfjuKBYSRGiM=",
+        ::api/sign(SECRET_B64, TS_MS, "POST", "/v2/analyses/synchronous", body4)
+    )
+}
+
+test-sign-decodes-base64-secret-and-rejects-invalid-base64
+meta ["test"] fn () {
+    // Raw ASCII HMAC of SECRET_B64 differs from Base64-decoded HMAC
+    msg ::api/string-to-sign(TS_MS, "GET", "/v2/Wallet/ABC-123", "")
+    raw-ascii-sig ::hot::base64/encode(::hot::hmac/hmac-sha256-bytes(SECRET_B64, msg))
+    elliptic-sig ::api/sign(SECRET_B64, TS_MS, "GET", "/v2/Wallet/ABC-123", "")
+    assert(ne(raw-ascii-sig, elliptic-sig), "Elliptic HMAC uses Base64-decoded secret bytes, not raw ASCII")
+
+    bad-secret "!!!not-valid-base64-secret!!!"
+    bad ::api/sign(bad-secret, TS_MS, "GET", "/v2/analyses", "")
+    assert(is-err(bad), "invalid Base64 secret returns Err")
+    assert(not(contains(Str(err-value(bad)), bad-secret)), "error never echoes secret")
+    assert(is-err(::api/auth-headers(API_KEY, bad-secret, TS_MS, "GET", "/v2/analyses", "")))
+}
+
+test-auth-headers-and-build-request
+meta ["test"] fn () {
+    creds {api-key: API_KEY, api-secret: SECRET_B64, base-url: "https://aml-api.elliptic.co"}
+
+    h ::api/auth-headers(API_KEY, SECRET_B64, TS_MS, "GET", "/v2/Wallet/ABC-123", "")
+    assert-eq(API_KEY, get(h, "x-access-key"))
+    assert-eq("1700000000000", get(h, "x-access-timestamp"), "timestamp is epoch milliseconds string")
+    assert-eq("Y9QxKhUJGQWVgEgnijLGraz9+rBLGwHn/tAD/JoQ4UA=", get(h, "x-access-sign"))
+
+    // GET request sends empty wire body (no Content-Type) while signing "{}" and lowercasing path+query
+    get-req ::api/build-request("get", "/v2/Analyses", {Page: 1, Per_Page: 20, unset: null}, null, creds, TS_MS)
+    assert-eq("GET", get-req.method)
+    assert-eq("https://aml-api.elliptic.co/v2/Analyses?Page=1&Per_Page=20", get-req.url, "wire URL keeps exact casing")
+    assert-eq("", get-req.body, "GET wire body is empty")
+    assert(is-null(get(get-req.headers, "Content-Type")), "GET omits Content-Type")
+    assert-eq("application/json", get(get-req.headers, "Accept"))
+    assert-eq(::api/USER_AGENT, get(get-req.headers, "User-Agent"))
+    assert-eq("gaNdJMsfWGKZJu3mKyGgZEsMHFlKxUaWSZ6+JQ3FvLo=", get(get-req.headers, "x-access-sign"), "GET signs lowercase path+query + '{}'")
+
+    // POST request compacts body, sets Content-Type, and signs exact wire payload
+    post-req ::api/build-request("post", "/v2/wallet/synchronous", {type: "wallet_exposure", customer_reference: null}, creds, TS_MS)
+    assert-eq("POST", post-req.method)
+    assert-eq("https://aml-api.elliptic.co/v2/wallet/synchronous", post-req.url)
+    assert-eq("application/json", get(post-req.headers, "Content-Type"))
+    assert-eq("{\"type\":\"wallet_exposure\"}", post-req.body)
+    assert-eq(
+        ::api/sign(SECRET_B64, TS_MS, "POST", "/v2/wallet/synchronous", post-req.body),
+        get(post-req.headers, "x-access-sign"),
+        "POST signature matches exact wire body"
+    )
+
+    // Invalid base64 secret errors in build-request
+    bad-req ::api/build-request("GET", "/v2/analyses", null, {api-key: API_KEY, api-secret: "not!base64!"}, TS_MS)
+    assert(is-err(bad-req))
+
+    // Path that already carries a query string joins extra query params with &
+    joined-req ::api/build-request("GET", "/v2/Analyses?Page=1", {Per_Page: 20}, null, creds, TS_MS)
+    assert-eq("https://aml-api.elliptic.co/v2/Analyses?Page=1&Per_Page=20", joined-req.url)
+    assert-eq("gaNdJMsfWGKZJu3mKyGgZEsMHFlKxUaWSZ6+JQ3FvLo=", get(joined-req.headers, "x-access-sign"))
+}
+
+// ============================================================================
+// Credential and endpoint resolution (per-call isolation)
+// ============================================================================
+
+test-resolve-from-ctx-and-defaults
+meta ["test"] fn () {
+    r ::api/resolve-from({}, CTX)
+    assert-eq(API_KEY, r.api-key)
+    assert-eq(SECRET_B64, r.api-secret)
+    assert-eq("https://aml-api.elliptic.co", r.base-url)
+    assert-eq(::api/DEFAULT_BASE_URL, ::el/BASE_URL)
+
+    via-ctx-base ::api/resolve-from({}, {
+        "elliptic.api.key": API_KEY,
+        "elliptic.api.secret": SECRET_B64,
+        "elliptic.base.url": "https://sandbox.elliptic.internal///"
+    })
+    assert-eq("https://sandbox.elliptic.internal", via-ctx-base.base-url, "trailing slashes are stripped")
+}
+
+test-resolve-from-opts-override-ctx
+meta ["test"] fn () {
+    tenant-secret "dGVuYW50LXNlY3JldC1rZXk="
+    r ::api/resolve-from({api-key: "el_tenant_b", api-secret: tenant-secret}, CTX)
+    assert-eq("el_tenant_b", r.api-key)
+    assert-eq(tenant-secret, r.api-secret)
+    assert-eq("https://aml-api.elliptic.co", r.base-url)
+
+    custom ::api/resolve-from({
+        api-key: "el_custom",
+        api-secret: tenant-secret,
+        base-url: "https://proxy.example.com/"
+    }, CTX)
+    assert-eq("el_custom", custom.api-key)
+    assert-eq(tenant-secret, custom.api-secret)
+    assert-eq("https://proxy.example.com", custom.base-url)
+}
+
+test-resolve-from-errors-and-security-guards
+meta ["test"] fn () {
+    missing ::api/resolve-from({}, {})
+    assert(is-err(missing), "missing credentials err")
+    assert(contains(Str(err-value(missing)), "elliptic.api.key"))
+
+    missing-secret ::api/resolve-from({}, {"elliptic.api.key": API_KEY})
+    assert(is-err(missing-secret), "missing ctx secret errs")
+
+    // Blank / null explicit credentials never fall back to context
+    blank-key ::api/resolve-from({api-key: "   ", api-secret: SECRET_B64}, CTX)
+    assert(is-err(blank-key), "blank opts api-key never falls back to ctx")
+    assert(contains(Str(err-value(blank-key)), "api-key"))
+
+    null-key ::api/resolve-from({api-key: null, api-secret: SECRET_B64}, CTX)
+    assert(is-err(null-key), "null opts api-key never falls back to ctx")
+
+    blank-secret ::api/resolve-from({api-key: API_KEY, api-secret: ""}, CTX)
+    assert(is-err(blank-secret), "empty opts api-secret never falls back to ctx")
+    assert(contains(Str(err-value(blank-secret)), "api-secret"))
+
+    null-secret ::api/resolve-from({api-key: API_KEY, api-secret: null}, CTX)
+    assert(is-err(null-secret), "null opts api-secret never falls back to ctx")
+
+    // Partial credential pair in opts never mixes with context
+    only-key ::api/resolve-from({api-key: "el_tenant"}, CTX)
+    assert(is-err(only-key), "opts api-key alone errs instead of pairing with ctx secret")
+    assert(contains(Str(err-value(only-key)), "api-secret"))
+
+    only-secret ::api/resolve-from({api-secret: SECRET_B64}, CTX)
+    assert(is-err(only-secret), "opts api-secret alone errs instead of pairing with ctx key")
+    assert(contains(Str(err-value(only-secret)), "api-key"))
+
+    // Per-call base-url requires per-call credential pair
+    leak-guard ::api/resolve-from({base-url: "https://evil.example"}, CTX)
+    assert(is-err(leak-guard), "per-call base-url without per-call credentials never sends ctx secrets")
+    assert(contains(Str(err-value(leak-guard)), "base-url"))
+    assert(contains(Str(err-value(leak-guard)), "api-key"))
+    assert(contains(Str(err-value(leak-guard)), "api-secret"))
+
+    blank-url ::api/resolve-from({api-key: API_KEY, api-secret: SECRET_B64, base-url: "  "}, CTX)
+    assert(is-err(blank-url), "blank per-call base-url errs")
+
+    null-url ::api/resolve-from({api-key: API_KEY, api-secret: SECRET_B64, base-url: null}, CTX)
+    assert(is-err(null-url), "null per-call base-url errs")
+}
+
+test-resolve-marks-secret-and-never-writes-ctx
+meta ["test"] fn () {
+    r1 ::api/resolve({api-key: "el_marked_key", api-secret: SECRET_B64})
+    assert-eq("el_marked_key", r1.api-key)
+    assert-eq(SECRET_B64, r1.api-secret)
+    assert-eq("https://aml-api.elliptic.co", r1.base-url)
+
+    r2 ::api/resolve(RequestOptions({
+        api-key: "el_typed_key",
+        api-secret: SECRET_B64,
+        base-url: "https://sandbox.example/"
+    }))
+    assert-eq("el_typed_key", r2.api-key)
+    assert-eq("https://sandbox.example", r2.base-url)
+
+    assert(is-null(::hot::ctx/get("elliptic.api.key")), "resolve never writes api key to ctx")
+    assert(is-null(::hot::ctx/get("elliptic.api.secret")), "resolve never writes api secret to ctx")
+    assert(is-err(::api/resolve({})), "empty ctx errs")
+    assert(is-err(::api/resolve({api-key: ""})), "blank key errs via resolve")
+    assert-eq(API_KEY, ::api/resolve-from(untype(RequestOptions({})), CTX).api-key, "unset typed RequestOptions fields fall back to ctx")
+}
+
+test-resolve-live-ctx-override-without-mutation
+meta ["test"] fn () {
+    ::hot::ctx/set({
+        "elliptic.api.key": "ctx-key",
+        "elliptic.api.secret": SECRET_B64,
+        "elliptic.base.url": "https://ctx.elliptic.example/"
+    })
+    from-ctx ::api/resolve({})
+    assert-eq("ctx-key", from-ctx.api-key)
+    assert-eq(SECRET_B64, from-ctx.api-secret)
+    assert-eq("https://ctx.elliptic.example", from-ctx.base-url)
+
+    tenant-secret "dGVuYW50LXNlY3JldC1rZXk="
+    from-opts ::api/resolve({
+        api-key: "tenant-key",
+        api-secret: tenant-secret,
+        base-url: "https://tenant.elliptic.example/"
+    })
+    assert-eq("tenant-key", from-opts.api-key)
+    assert-eq(tenant-secret, from-opts.api-secret)
+    assert-eq("https://tenant.elliptic.example", from-opts.base-url)
+
+    assert(is-err(::api/resolve({api-key: "tenant-key"})), "partial opts never pairs with ctx secret")
+    assert(is-err(::api/resolve({base-url: "https://other.example"})), "per-call base-url never uses ctx creds")
+    assert-eq("ctx-key", ::hot::ctx/get("elliptic.api.key"), "resolve never writes ctx")
+    assert-eq(SECRET_B64, ::hot::ctx/get("elliptic.api.secret"))
+    ::hot::ctx/set({"elliptic.api.key": null, "elliptic.api.secret": null, "elliptic.base.url": null})
+}
+
+// ============================================================================
+// Bodies, queries, paths, and escape hatch
+// ============================================================================
+
+test-compact-encode-query-and-seg
+meta ["test"] fn () {
+    out ::api/compact({
+        type: "wallet_exposure",
+        count: 0,
+        flag: false,
+        empty: "",
+        customer_reference: null,
+        subject: {hash: "0x1", blockchain: null},
+        list: [{a: 1, b: null}, null, {c: false}]
+    })
+    assert-eq({
+        type: "wallet_exposure",
+        count: 0,
+        flag: false,
+        empty: "",
+        subject: {hash: "0x1"},
+        list: [{a: 1}, {c: false}]
+    }, out)
+
+    assert-eq("", ::api/encode-body(null))
+    assert-eq("", ::api/encode-body(""))
+    assert-eq("[{\"a\":1}]", ::api/encode-body([{a: 1, b: null}]))
+
+    assert-eq("", ::api/query-string({}))
+    assert-eq("", ::api/query-string({page: null}))
+    assert-eq("", ::api/query-string(null))
+    assert-eq(
+        "?page=1&per_page=20&expand=contributions%2Ccluster",
+        ::api/query-string({page: 1, per_page: 20, expand: ["contributions", "cluster"], asset: null})
+    )
+    assert-eq("id%2F..%2Fwallet", ::api/seg("id/../wallet"))
+    assert-eq("cust%2042", ::api/seg("cust 42"))
+}
+
+test-send-request-and-call-fail-fast-without-http
+meta ["test"] fn () {
+    assert(is-err(::api/send("GET", "/v2/analyses", {}, null, {})), "unset creds err")
+    assert(is-err(::api/call("GET", "/v2/wallet/count")), "call propagates missing credentials")
+    assert(is-err(::el/call("POST", "/v2/customers/investigator", {customer_ids: ["c_1"], investigator_id: "u_1"})), "root call propagates missing credentials")
+    assert(is-err(::api/request(err("validation failed"))), "request propagates validation err without HTTP")
+}
+
+// ============================================================================
+// Errors, redaction, rate limits, and retryability
+// ============================================================================
+
+test-redaction
+meta ["test"] fn () {
+    assert-eq(
+        "Invalid address [redacted] for [redacted-email]",
+        ::api/redact-text("Invalid address 0x0000000000000000000000000000000000000001 for ada@example.com")
+    )
+    assert-eq(
+        "Bech32 [redacted] Legacy [redacted] SSN [redacted]",
+        ::api/redact-text("Bech32 bc1qw508d6qejxtdg4y5r3zarvary0c5xw7kv8f3t4 Legacy 1A1zP1eP5QGefi2DMPTfTL5SLmv7DivfNa SSN 123-45-6789")
+    )
+    assert(::api/is-sensitive-key("x-access-key"))
+    assert(::api/is-sensitive-key("X-Access-Sign"))
+    assert(::api/is-sensitive-key("customer_reference"))
+    assert(::api/is-sensitive-key("email_address"))
+    assert(not(::api/is-sensitive-key("asset")))
+    assert(not(::api/is-sensitive-key("name")))
+
+    redacted ::api/redact({
+        name: "InvalidRequest",
+        "x-access-sign": "secret-sig",
+        customer_reference: "cust_99999",
+        errors: [{
+            name: "BadAddress",
+            message: "Address 0x9b322e68bee8f7d6c1c4d32083e9fe159a36aab1 rejected for jane@acme.com",
+            email: "jane@acme.com"
+        }]
+    })
+    assert-eq("InvalidRequest", redacted.name)
+    assert-eq("[redacted]", get(redacted, "x-access-sign"))
+    assert-eq("[redacted]", redacted.customer_reference)
+    assert-eq("[redacted]", redacted.errors[0].email)
+    assert(not(contains(redacted.errors[0].message, "9b322e68")))
+    assert(not(contains(redacted.errors[0].message, "jane@acme.com")))
+}
+
+test-http-error-elliptic-formats-and-headers
+meta ["test"] fn () {
+    bad-req HttpResponse({
+        status: 400,
+        headers: {"X-Request-Id": "req-el-1"},
+        body: {
+            errors: [{
+                name: "InvalidRequest",
+                message: "Invalid hash 0x9b322e68bee8f7d6c1c4d32083e9fe159a36aab1 for ada@example.com"
+            }],
+            customer_reference: "secret_cust_ref"
+        }
+    })
+    e HttpError(bad-req)
+    assert-eq(400, e.status)
+    assert-eq("InvalidRequest", e.error-name)
+    assert-eq("req-el-1", e.request-id)
+    assert(is-null(e.retry-after))
+    assert(contains(e.message, "HTTP 400"))
+    assert(contains(e.message, "InvalidRequest"))
+    assert(not(contains(e.message, "9b322e68")), "address scrubbed from message")
+    assert(not(contains(e.message, "ada@example.com")), "email scrubbed from message")
+    assert-eq("[redacted]", e.body.customer_reference)
+
+    // 429 with Retry-After and X-RateLimit-* headers
+    throttled HttpError(HttpResponse({
+        status: 429,
+        headers: {
+            "Retry-After": "12",
+            "X-RateLimit-Remaining": "0",
+            "X-RateLimit-Reset": "1700000060",
+            "x-amzn-requestid": "amzn-77"
+        },
+        body: {errors: [{name: "RateLimitExceeded", message: "Rate limit exceeded"}]}
+    }))
+    assert-eq(429, throttled.status)
+    assert-eq(12, throttled.retry-after)
+    assert-eq(0, throttled.rate-limit-remaining)
+    assert-eq(1700000060, throttled.rate-limit-reset)
+    assert-eq("amzn-77", throttled.request-id)
+    assert-eq(12, ::api/retry-after(throttled))
+    assert-eq(12, ::api/retry-after(err(throttled)))
+    assert(contains(throttled.message, "rate limited"))
+
+    // 401 JSON-in-Str body
+    unauth HttpError(HttpResponse({
+        status: 401,
+        headers: {},
+        body: "{\"name\":\"Unauthorized\",\"message\":\"Invalid signature\"}"
+    }))
+    assert-eq("Unauthorized", unauth.error-name)
+    assert(contains(unauth.message, "elliptic.api.key"))
+
+    // 503 JSON-in-Bytes body
+    from-bytes HttpError(HttpResponse({
+        status: 503,
+        headers: {},
+        body: Bytes("{\"errors\":[\"Service temporarily unavailable\"]}")
+    }))
+    assert-eq(503, from-bytes.status)
+    assert(contains(from-bytes.message, "Service temporarily unavailable"))
+
+    // 502 plain text body
+    plain HttpError(HttpResponse({status: 502, headers: {}, body: "Bad Gateway"}))
+    assert-eq("Bad Gateway", plain.detail)
+    assert(contains(plain.message, "Bad Gateway"))
+}
+
+test-retryability-unwrap-and-helpers
+meta ["test"] fn () {
+    for-each([408, 429, 500, 502, 503, 504], (code) {
+        e HttpError(HttpResponse({status: code, headers: {}, body: {}}))
+        assert(::api/is-retryable(e), `${code} should be retryable`)
+        assert(::api/is-retryable(err(e)), `Err(${code}) should be retryable`)
+    })
+    for-each([400, 401, 403, 404, 409, 422], (code) {
+        e HttpError(HttpResponse({status: code, headers: {}, body: {}}))
+        assert(not(::api/is-retryable(e)), `${code} should not be retryable`)
+    })
+    assert(not(::api/is-retryable(null)))
+    assert(not(::api/is-retryable(err("connection reset"))))
+    assert-eq(429, ::api/error-status(err({status: 429})))
+    assert(is-null(::api/error-status(err("timeout"))))
+    assert-eq(7, ::api/retry-after({headers: {"Retry-After": "7"}}))
+    assert(is-null(::api/parse-int("Wed, 21 Oct 2015 07:28:00 GMT")))
+
+    // unwrap
+    assert-eq({id: "a_1"}, ::api/unwrap(HttpResponse({status: 200, headers: {}, body: {id: "a_1"}})))
+    assert(is-null(::api/unwrap(HttpResponse({status: 204, headers: {}, body: ""}))))
+    assert(is-err(::api/unwrap(err("dns failure"))))
+    err-res ::api/unwrap(HttpResponse({status: 404, headers: {}, body: {errors: [{name: "NotFound", message: "Missing"}]}}))
+    assert(is-err(err-res))
+    assert-eq(404, ::api/error-status(err-res))
+}
+
+// ============================================================================
+// Page-based pagination over fake fetchers
+// ============================================================================
+
+test-page-items-meta-and-next-page
+meta ["test"] fn () {
+    p1 {page: 1, per_page: 2, total_pages: 3, total_items: 5, items: [{id: "1"}, {id: "2"}]}
+    assert-eq([{id: "1"}, {id: "2"}], ::api/page-items(p1))
+    assert-eq({page: 1, per-page: 2, total-pages: 3, total-items: 5}, ::api/page-meta(p1))
+    assert-eq(2, ::api/next-page(p1, 1, 2))
+
+    // Final page via total_pages
+    p3 {page: 3, per_page: 2, total_pages: 3, total_items: 5, items: [{id: "5"}]}
+    assert(is-null(::api/next-page(p3, 3, 2)), "stops at total_pages")
+
+    // Final page via total_items only
+    assert(is-null(::api/next-page({total_items: 4, items: [3, 4]}, 2, 2)), "stops at total_items")
+
+    // Bare list & fallback keys
+    assert-eq([1, 2], ::api/page-items([1, 2]))
+    assert-eq([3], ::api/page-items({data: [3]}))
+    assert-eq([4], ::api/page-items({results: [4]}))
+    assert-eq([], ::api/page-items(null))
+
+    // Without totals: full page continues, short page stops, empty stops
+    assert-eq(2, ::api/next-page({items: [1, 2]}, 1, 2))
+    assert(is-null(::api/next-page({items: [3]}, 2, 2)))
+    assert(is-null(::api/next-page({items: []}, 1, 2)))
+}
+
+FAKE_PAGES [
+    {page: 1, per_page: 2, total_pages: 3, total_items: 5, items: [{id: "a1"}, {id: "a2"}]},
+    {page: 2, per_page: 2, total_pages: 3, total_items: 5, items: [{id: "a3"}, {id: "a4"}]},
+    {page: 3, per_page: 2, total_pages: 3, total_items: 5, items: [{id: "a5"}]}
+]
+
+fake-fetch fn (page: Int, per-page: Int): Map {
+    idx sub(page, 1)
+    if(and(gte(idx, 0), lt(idx, length(FAKE_PAGES))), FAKE_PAGES[idx], {page: page, per_page: per-page, total_pages: 3, total_items: 5, items: []})
+}
+
+test-collect-pages-over-fake-fetcher
+meta ["test"] fn () {
+    all ::api/collect-pages(fake-fetch, 1, 2, 100)
+    assert-eq(5, length(all))
+    assert-eq(["a1", "a2", "a3", "a4", "a5"], map(all, (x) { x.id }))
+
+    capped ::api/collect-pages(fake-fetch, 1, 2, 3)
+    assert-eq(["a1", "a2", "a3"], map(capped, (x) { x.id }), "limit caps results")
+
+    assert-eq([], ::api/collect-pages(fake-fetch, 1, 2, 0), "limit <= 0 returns empty vec")
+
+    // Error on page 2 propagates immediately
+    failing-fetch (p, sz) {
+        if(eq(p, 1), {page: 1, per_page: sz, total_pages: 2, items: [{id: "ok"}]}, err({status: 500}))
+    }
+
+    failed ::api/collect-pages(failing-fetch, 1, 1, 10)
+    assert(is-err(failed), "fetch error propagates immediately")
+    assert-eq(500, ::api/error-status(failed))
+}

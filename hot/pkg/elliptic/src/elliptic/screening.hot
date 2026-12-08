@@ -1,0 +1,1193 @@
+::elliptic::screening ns
+meta {
+    doc: """
+    Elliptic AML API v2 wallet exposure screening, transaction screening,
+    holistic multi-asset screening, customer lookup, and analysis risk
+    normalization.
+
+    - Wallet Screening: `POST /v2/wallet/synchronous`, `POST /v2/wallet`
+      (async batch, up to 100 items), `GET /v2/wallet/{id}`, `GET /v2/wallet`
+    - Transaction Screening: `POST /v2/analyses/synchronous`,
+      `POST /v2/analyses` (async batch, up to 100 items),
+      `GET /v2/analyses/{id}`, `GET /v2/analyses`
+    - Customers: `GET /v2/customers`, `GET /v2/customers/{id}`
+      (customers are created automatically via `customer_reference` when
+      submitting wallet or transaction screenings)
+    - Analysis Normalizer: `parse-analysis`, `is-high-risk`
+
+    **Holistic screening.** Pass `asset: "holistic"` (the default for wallet
+    screening) to run cross-chain holistic screening (`subject.asset: "holistic"`,
+    `subject.blockchain: "holistic"`), or pass a specific asset/blockchain pair
+    such as `"BTC"` with `{blockchain: "bitcoin"}`.
+    """
+}
+
+::api ::elliptic::api
+::re ::hot::regex
+
+seg ::elliptic::api/seg
+
+SUBJECT_TYPES
+meta {
+    doc: """
+    Elliptic `subject.type` values (`ADDRESS: "address"`,
+    `TRANSACTION: "transaction"`).
+
+    **Example**
+
+    ```hot
+    ::elliptic::screening/SUBJECT_TYPES.ADDRESS  // "address"
+    ```
+    """
+}
+{
+  ADDRESS: "address",
+  TRANSACTION: "transaction"
+}
+
+ANALYSIS_TYPES
+meta {
+    doc: """
+    Elliptic analysis `type` values: `WALLET_EXPOSURE` (`"wallet_exposure"`),
+    `SOURCE_OF_FUNDS` (`"source_of_funds"`, deposits), and
+    `DESTINATION_OF_FUNDS` (`"destination_of_funds"`, withdrawals).
+
+    **Example**
+
+    ```hot
+    ::elliptic::screening/ANALYSIS_TYPES.SOURCE_OF_FUNDS  // "source_of_funds"
+    ```
+    """
+}
+{
+  WALLET_EXPOSURE: "wallet_exposure",
+  SOURCE_OF_FUNDS: "source_of_funds",
+  DESTINATION_OF_FUNDS: "destination_of_funds"
+}
+
+OUTPUT_TYPES
+meta {
+    doc: """
+    Elliptic transaction `subject.output_type` values (`ADDRESS: "address"`,
+    `OUTPUT_INDEX: "output_index"`).
+
+    **Example**
+
+    ```hot
+    ::elliptic::screening/OUTPUT_TYPES.ADDRESS  // "address"
+    ```
+    """
+}
+{
+  ADDRESS: "address",
+  OUTPUT_INDEX: "output_index"
+}
+
+ASSETS
+meta {
+    doc: """
+    Common Elliptic `subject.asset` values, including `"holistic"` for
+    cross-chain holistic screening.
+
+    **Example**
+
+    ```hot
+    ::elliptic::screening/ASSETS.HOLISTIC  // "holistic"
+    ::elliptic::screening/ASSETS.BTC       // "BTC"
+    ```
+    """
+}
+{
+  HOLISTIC: "holistic",
+  BTC: "BTC",
+  ETH: "ETH",
+  USDT: "USDT",
+  USDC: "USDC",
+  LTC: "LTC",
+  BCH: "BCH",
+  XRP: "XRP",
+  SOL: "SOL",
+  TRX: "TRX",
+  MATIC: "MATIC"
+}
+
+BLOCKCHAINS
+meta {
+    doc: """
+    Common Elliptic `subject.blockchain` identifiers, including `"holistic"`
+    for cross-chain holistic screening.
+
+    **Example**
+
+    ```hot
+    ::elliptic::screening/BLOCKCHAINS.ETHEREUM  // "ethereum"
+    ```
+    """
+}
+{
+  HOLISTIC: "holistic",
+  BITCOIN: "bitcoin",
+  ETHEREUM: "ethereum",
+  LITECOIN: "litecoin",
+  BITCOIN_CASH: "bitcoin_cash",
+  RIPPLE: "ripple",
+  SOLANA: "solana",
+  TRON: "tron",
+  POLYGON: "polygon"
+}
+
+PROCESS_STATUSES
+meta {
+    doc: """
+    Elliptic analysis `process_status` values (`RUNNING: "running"`,
+    `COMPLETE: "complete"`, `ERROR: "error"`).
+
+    **Example**
+
+    ```hot
+    ::elliptic::screening/PROCESS_STATUSES.COMPLETE  // "complete"
+    ```
+    """
+}
+{
+  RUNNING: "running",
+  COMPLETE: "complete",
+  ERROR: "error"
+}
+
+MAX_BATCH_SIZE
+meta {
+    doc: """
+    Maximum number of screening entries accepted per async batch call to
+    `POST /v2/wallet` or `POST /v2/analyses` (`100`).
+
+    **Example**
+
+    ```hot
+    ::elliptic::screening/MAX_BATCH_SIZE  // 100
+    ```
+    """
+}
+100
+
+// ---------------------------------------------------------------------------
+// Input validation & payload builders (never echo submitted hashes or PII)
+// ---------------------------------------------------------------------------
+
+validate-hash
+meta {no-doc: true}
+fn (value: Any, label: Str): Str {
+  cond {
+    not(is-str(value)) => { err(`elliptic: ${label} must be a non-blank string`) }
+    => {
+      trimmed trim(value)
+      cond {
+        is-empty(trimmed) => { err(`elliptic: ${label} must be a non-blank string`) }
+        ::re/is-match(trimmed, "\\s") => { err(`elliptic: ${label} cannot contain whitespace`) }
+        => { trimmed }
+      }
+    }
+  }
+}
+
+validate-non-blank
+meta {no-doc: true}
+fn (value: Any, label: Str): Str {
+  cond {
+    not(is-str(value)) => { err(`elliptic: ${label} must be a non-blank string`) }
+    => {
+      trimmed trim(value)
+      if(is-empty(trimmed), err(`elliptic: ${label} must be a non-blank string`), trimmed)
+    }
+  }
+}
+
+validate-tx-type
+meta {no-doc: true}
+fn (analysis-type: Any): Str {
+  t validate-non-blank(analysis-type, "analysis type")
+  cond {
+    is-err(t) => { t }
+    in(t, [ANALYSIS_TYPES.SOURCE_OF_FUNDS, ANALYSIS_TYPES.DESTINATION_OF_FUNDS]) => { t }
+    => { err("elliptic: transaction analysis type must be \"source_of_funds\" or \"destination_of_funds\"") }
+  }
+}
+
+omit-keys
+meta {no-doc: true}
+fn (m: Map, drop: Vec): Map {
+  filter-keys(m, (k) { not(in(Str(k), drop)) })
+}
+
+build-wallet-payload
+meta {no-doc: true}
+fn (hash: Any, asset: Any, params: Map): Map {
+  h validate-hash(hash, "wallet address hash")
+  a if(is-err(h), h, validate-non-blank(asset, "asset"))
+  cond {
+    is-err(a) => { a }
+    => {
+      p untype(params)
+      extra-subject if(is-map(get(p, "subject")), untype(get(p, "subject")), {})
+      is-holistic eq(lowercase(a), ASSETS.HOLISTIC)
+      blockchain or(
+        get(p, "blockchain"),
+        or(get(extra-subject, "blockchain"), if(is-holistic, BLOCKCHAINS.HOLISTIC, null))
+      )
+      subject ::api/compact({
+        ...extra-subject,
+        asset: a,
+        blockchain: blockchain,
+        type: SUBJECT_TYPES.ADDRESS,
+        hash: h
+      })
+      top omit-keys(p, ["blockchain", "subject", "hash", "asset"])
+      ::api/compact({
+        ...top,
+        subject: subject,
+        type: or(get(p, "type"), ANALYSIS_TYPES.WALLET_EXPOSURE)
+      })
+    }
+  }
+}
+
+normalize-wallet-batch-entry
+meta {no-doc: true}
+fn (entry: Any): Map {
+  cond {
+    not(is-map(entry)) => { err("elliptic: each wallet batch entry must be a Map") }
+    => {
+      m untype(entry)
+      subj get(m, "subject")
+      cond {
+        is-map(subj) => {
+          s untype(subj)
+          h get(s, "hash")
+          a or(get(s, "asset"), or(get(m, "asset"), ASSETS.HOLISTIC))
+          build-wallet-payload(h, a, {...omit-keys(m, ["subject"]), subject: s})
+        }
+        => {
+          h get(m, "hash")
+          a or(get(m, "asset"), ASSETS.HOLISTIC)
+          build-wallet-payload(h, a, m)
+        }
+      }
+    }
+  }
+}
+
+build-transaction-payload
+meta {no-doc: true}
+fn (hash: Any, asset: Any, analysis-type: Any, params: Map): Map {
+  h validate-hash(hash, "transaction hash")
+  a if(is-err(h), h, validate-non-blank(asset, "asset"))
+  t if(is-err(a), a, validate-tx-type(analysis-type))
+  cond {
+    is-err(t) => { t }
+    => {
+      p untype(params)
+      extra-subject if(is-map(get(p, "subject")), untype(get(p, "subject")), {})
+      is-holistic eq(lowercase(a), ASSETS.HOLISTIC)
+      blockchain or(
+        get(p, "blockchain"),
+        or(get(extra-subject, "blockchain"), if(is-holistic, BLOCKCHAINS.HOLISTIC, null))
+      )
+      output-address or(get(p, "output_address"), get(extra-subject, "output_address"))
+      output-type or(
+        get(p, "output_type"),
+        or(get(extra-subject, "output_type"), if(is-some(output-address), OUTPUT_TYPES.ADDRESS, null))
+      )
+      output-indices or(get(p, "output_indices"), get(extra-subject, "output_indices"))
+      log-index or(get(p, "log_index"), get(extra-subject, "log_index"))
+      subject ::api/compact({
+        ...extra-subject,
+        asset: a,
+        blockchain: blockchain,
+        type: SUBJECT_TYPES.TRANSACTION,
+        hash: h,
+        output_type: output-type,
+        output_address: output-address,
+        output_indices: output-indices,
+        log_index: log-index
+      })
+      top omit-keys(p, ["blockchain", "output_type", "output_address", "output_indices", "log_index", "subject", "hash", "asset", "type"])
+      ::api/compact({
+        ...top,
+        subject: subject,
+        type: t
+      })
+    }
+  }
+}
+
+normalize-transaction-batch-entry
+meta {no-doc: true}
+fn (entry: Any): Map {
+  cond {
+    not(is-map(entry)) => { err("elliptic: each transaction batch entry must be a Map") }
+    => {
+      m untype(entry)
+      subj get(m, "subject")
+      t get(m, "type")
+      cond {
+        is-map(subj) => {
+          s untype(subj)
+          h get(s, "hash")
+          a or(get(s, "asset"), or(get(m, "asset"), ASSETS.HOLISTIC))
+          build-transaction-payload(h, a, t, {...omit-keys(m, ["subject"]), subject: s})
+        }
+        => {
+          h get(m, "hash")
+          a or(get(m, "asset"), ASSETS.HOLISTIC)
+          build-transaction-payload(h, a, t, m)
+        }
+      }
+    }
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Pure request builders — Wallet Screening
+// ---------------------------------------------------------------------------
+
+screen-wallet-request
+meta {
+    doc: """
+    Pure request spec for `POST /v2/wallet/synchronous`. Defaults `asset` to
+    `"holistic"` (auto-setting `subject.blockchain: "holistic"`). Accepts
+    optional `params` (`blockchain`, `customer_reference`, etc.). Null
+    optionals are omitted. Exposed for testing.
+
+    **Example**
+
+    ```hot
+    spec ::elliptic::screening/screen-wallet-request("0x9b322e68bee8f7d6c1c4d32083e9fe159a36aab1", "holistic", {customer_reference: "cust_1"})
+    spec.path  // "/v2/wallet/synchronous"
+    ```
+    """
+}
+fn
+(hash: Str): Map {
+  screen-wallet-request(hash, ASSETS.HOLISTIC, {})
+},
+(hash: Str, asset: Str): Map {
+  screen-wallet-request(hash, asset, {})
+},
+(hash: Str, asset: Str, params: Map): Map {
+  body build-wallet-payload(hash, asset, params)
+  cond {
+    is-err(body) => { body }
+    => { {method: "POST", path: "/v2/wallet/synchronous", query: {}, body: body} }
+  }
+}
+
+screen-wallet-async-request
+meta {
+    doc: """
+    Pure request spec for `POST /v2/wallet` (asynchronous wallet screening
+    batch, 1 to 100 entries). Pass either a single `(hash, asset?, params?)`
+    or a `Vec` of entry Maps (`{hash, asset?, blockchain?, customer_reference?}`
+    or `{subject: {...}, type?, customer_reference?}`). Exposed for testing.
+
+    **Example**
+
+    ```hot
+    spec ::elliptic::screening/screen-wallet-async-request("0x9b322e68bee8f7d6c1c4d32083e9fe159a36aab1")
+    spec.path  // "/v2/wallet"
+    ```
+    """
+}
+fn
+(items: Vec): Map {
+  cond {
+    is-empty(items) => { err("elliptic: async wallet screening requires at least one entry") }
+    gt(length(items), MAX_BATCH_SIZE) => { err("elliptic: async wallet screening supports at most 100 entries per batch") }
+    => {
+      bad filter(items, (e) { is-err(normalize-wallet-batch-entry(e)) })
+      cond {
+        not(is-empty(bad)) => { normalize-wallet-batch-entry(first(bad)) }
+        => {
+          {
+            method: "POST",
+            path: "/v2/wallet",
+            query: {},
+            body: map(items, (e) { normalize-wallet-batch-entry(e) })
+          }
+        }
+      }
+    }
+  }
+},
+(hash: Str): Map {
+  screen-wallet-async-request(hash, ASSETS.HOLISTIC, {})
+},
+(hash: Str, asset: Str): Map {
+  screen-wallet-async-request(hash, asset, {})
+},
+(hash: Str, asset: Str, params: Map): Map {
+  body build-wallet-payload(hash, asset, params)
+  cond {
+    is-err(body) => { body }
+    => { {method: "POST", path: "/v2/wallet", query: {}, body: [body]} }
+  }
+}
+
+get-wallet-analysis-request
+meta {
+    doc: """
+    Pure request spec for `GET /v2/wallet/{id}`. Optional `params` accepts
+    query parameters such as `expand`. Exposed for testing.
+
+    **Example**
+
+    ```hot
+    ::elliptic::screening/get-wallet-analysis-request("wal_123").path  // "/v2/wallet/wal_123"
+    ```
+    """
+}
+fn
+(id: Str): Map {
+  get-wallet-analysis-request(id, {})
+},
+(id: Str, params: Map): Map {
+  aid validate-non-blank(id, "wallet analysis id")
+  cond {
+    is-err(aid) => { aid }
+    => { {method: "GET", path: `/v2/wallet/${seg(aid)}`, query: ::api/compact(untype(params)), body: null} }
+  }
+}
+
+list-wallet-analyses-request
+meta {
+    doc: """
+    Pure request spec for `GET /v2/wallet`. `params` accepts pagination
+    (`page`, `per_page`) and Elliptic filter parameters (`process_status`,
+    `asset`, `risk_rules`, `customer_id`, `customer_reference`,
+    `screening_source`, `sort`, etc.). Exposed for testing.
+
+    **Example**
+
+    ```hot
+    ::elliptic::screening/list-wallet-analyses-request({page: 1, per_page: 20}).path  // "/v2/wallet"
+    ```
+    """
+}
+fn
+(): Map {
+  list-wallet-analyses-request({})
+},
+(params: Map): Map {
+  {method: "GET", path: "/v2/wallet", query: ::api/compact(untype(params)), body: null}
+}
+
+// ---------------------------------------------------------------------------
+// Pure request builders — Transaction Screening
+// ---------------------------------------------------------------------------
+
+screen-transaction-request
+meta {
+    doc: """
+    Pure request spec for `POST /v2/analyses/synchronous`. `analysis-type`
+    must be `"source_of_funds"` (deposit) or `"destination_of_funds"`
+    (withdrawal). `params` accepts `blockchain`, `output_type`,
+    `output_address`, `output_indices`, `log_index`, `customer_reference`,
+    etc. Null optionals are omitted. Exposed for testing.
+
+    **Example**
+
+    ```hot
+    spec ::elliptic::screening/screen-transaction-request(
+      "9f13c7a05e8b426d1a7fd3902c645be81730af59dc26e04b8f7215ca3d9e6b08",
+      "BTC",
+      "source_of_funds",
+      {blockchain: "bitcoin", output_address: "bc1q7k2m4xv9pd83raeyu5twgh06zqsncl1fj4dm82", customer_reference: "cust_1"}
+    )
+    spec.path  // "/v2/analyses/synchronous"
+    ```
+    """
+}
+fn
+(hash: Str, asset: Str, analysis-type: Str): Map {
+  screen-transaction-request(hash, asset, analysis-type, {})
+},
+(hash: Str, asset: Str, analysis-type: Str, params: Map): Map {
+  body build-transaction-payload(hash, asset, analysis-type, params)
+  cond {
+    is-err(body) => { body }
+    => { {method: "POST", path: "/v2/analyses/synchronous", query: {}, body: body} }
+  }
+}
+
+screen-transaction-async-request
+meta {
+    doc: """
+    Pure request spec for `POST /v2/analyses` (asynchronous transaction
+    screening batch, 1 to 100 entries). Pass either a single
+    `(hash, asset, analysis-type, params?)` or a `Vec` of entry Maps. Exposed
+    for testing.
+
+    **Example**
+
+    ```hot
+    spec ::elliptic::screening/screen-transaction-async-request("0xabc123", "holistic", "source_of_funds", {customer_reference: "cust_1"})
+    spec.path  // "/v2/analyses"
+    ```
+    """
+}
+fn
+(items: Vec): Map {
+  cond {
+    is-empty(items) => { err("elliptic: async transaction screening requires at least one entry") }
+    gt(length(items), MAX_BATCH_SIZE) => { err("elliptic: async transaction screening supports at most 100 entries per batch") }
+    => {
+      bad filter(items, (e) { is-err(normalize-transaction-batch-entry(e)) })
+      cond {
+        not(is-empty(bad)) => { normalize-transaction-batch-entry(first(bad)) }
+        => {
+          {
+            method: "POST",
+            path: "/v2/analyses",
+            query: {},
+            body: map(items, (e) { normalize-transaction-batch-entry(e) })
+          }
+        }
+      }
+    }
+  }
+},
+(hash: Str, asset: Str, analysis-type: Str): Map {
+  screen-transaction-async-request(hash, asset, analysis-type, {})
+},
+(hash: Str, asset: Str, analysis-type: Str, params: Map): Map {
+  body build-transaction-payload(hash, asset, analysis-type, params)
+  cond {
+    is-err(body) => { body }
+    => { {method: "POST", path: "/v2/analyses", query: {}, body: [body]} }
+  }
+}
+
+get-analysis-request
+meta {
+    doc: """
+    Pure request spec for `GET /v2/analyses/{id}`. Optional `params` accepts
+    query parameters such as `expand`. Exposed for testing.
+
+    **Example**
+
+    ```hot
+    ::elliptic::screening/get-analysis-request("an_123").path  // "/v2/analyses/an_123"
+    ```
+    """
+}
+fn
+(id: Str): Map {
+  get-analysis-request(id, {})
+},
+(id: Str, params: Map): Map {
+  aid validate-non-blank(id, "analysis id")
+  cond {
+    is-err(aid) => { aid }
+    => { {method: "GET", path: `/v2/analyses/${seg(aid)}`, query: ::api/compact(untype(params)), body: null} }
+  }
+}
+
+list-analyses-request
+meta {
+    doc: """
+    Pure request spec for `GET /v2/analyses`. `params` accepts pagination
+    (`page`, `per_page`), `sort`, `subject_type`, `expand`, `asset`,
+    `process_status`, `workflow_status`, `customer_reference`, etc. Exposed
+    for testing.
+
+    **Example**
+
+    ```hot
+    ::elliptic::screening/list-analyses-request({page: 1, per_page: 20, subject_type: "transaction"}).path
+    // "/v2/analyses"
+    ```
+    """
+}
+fn
+(): Map {
+  list-analyses-request({})
+},
+(params: Map): Map {
+  {method: "GET", path: "/v2/analyses", query: ::api/compact(untype(params)), body: null}
+}
+
+// ---------------------------------------------------------------------------
+// Pure request builders — Customers
+// ---------------------------------------------------------------------------
+
+list-customers-request
+meta {
+    doc: """
+    Pure request spec for `GET /v2/customers`. `params` accepts pagination
+    (`page`, `per_page`) and customer filter parameters. Exposed for testing.
+
+    **Example**
+
+    ```hot
+    ::elliptic::screening/list-customers-request({page: 1, per_page: 20}).path  // "/v2/customers"
+    ```
+    """
+}
+fn
+(): Map {
+  list-customers-request({})
+},
+(params: Map): Map {
+  {method: "GET", path: "/v2/customers", query: ::api/compact(untype(params)), body: null}
+}
+
+get-customer-request
+meta {
+    doc: """
+    Pure request spec for `GET /v2/customers/{id}`. Optional `params` accepts
+    query parameters such as `isMc`. Exposed for testing.
+
+    **Example**
+
+    ```hot
+    ::elliptic::screening/get-customer-request("cust-uuid-1").path  // "/v2/customers/cust-uuid-1"
+    ```
+    """
+}
+fn
+(id: Str): Map {
+  get-customer-request(id, {})
+},
+(id: Str, params: Map): Map {
+  cid validate-non-blank(id, "customer id")
+  cond {
+    is-err(cid) => { cid }
+    => { {method: "GET", path: `/v2/customers/${seg(cid)}`, query: ::api/compact(untype(params)), body: null} }
+  }
+}
+
+// ---------------------------------------------------------------------------
+// API functions — Wallet Screening
+// ---------------------------------------------------------------------------
+
+screen-wallet
+meta {
+    doc: """
+    `POST /v2/wallet/synchronous` - Run a synchronous wallet exposure
+    screening for an address. Defaults `asset` to `"holistic"` (cross-chain
+    holistic screening). Pass optional `params` (`blockchain`,
+    `customer_reference`, etc.) and trailing per-call `opts`.
+
+    **Example**
+
+    ```hot
+    res ::elliptic::screening/screen-wallet(
+      "0x9b322e68bee8f7d6c1c4d32083e9fe159a36aab1",
+      "holistic",
+      {customer_reference: "cust_42"}
+    )
+    ::elliptic::screening/parse-analysis(res)
+    ```
+    """
+}
+fn
+(hash: Str): Map {
+  screen-wallet(hash, ASSETS.HOLISTIC, {}, {})
+},
+(hash: Str, asset: Str): Map {
+  screen-wallet(hash, asset, {}, {})
+},
+(hash: Str, asset: Str, params: Map): Map {
+  screen-wallet(hash, asset, params, {})
+},
+(hash: Str, asset: Str, params: Map, opts: Map): Map {
+  ::api/request(screen-wallet-request(hash, asset, params), opts)
+}
+
+screen-wallet-async
+meta {
+    doc: """
+    `POST /v2/wallet` - Submit one wallet address or a batch `Vec` (up to 100
+    items) for asynchronous wallet exposure screening. Returns the created
+    analysis stub(s) with IDs to poll via `get-wallet-analysis`.
+
+    **Example**
+
+    ```hot
+    ::elliptic::screening/screen-wallet-async([
+      {hash: "0x9b322e68bee8f7d6c1c4d32083e9fe159a36aab1", asset: "holistic", customer_reference: "cust_1"}
+    ])
+    ```
+    """
+}
+fn
+(items: Vec): Any {
+  screen-wallet-async(items, {})
+},
+(items: Vec, opts: Map): Any {
+  ::api/request(screen-wallet-async-request(items), opts)
+},
+(hash: Str): Any {
+  screen-wallet-async(hash, ASSETS.HOLISTIC, {}, {})
+},
+(hash: Str, asset: Str): Any {
+  screen-wallet-async(hash, asset, {}, {})
+},
+(hash: Str, asset: Str, params: Map): Any {
+  screen-wallet-async(hash, asset, params, {})
+},
+(hash: Str, asset: Str, params: Map, opts: Map): Any {
+  ::api/request(screen-wallet-async-request(hash, asset, params), opts)
+}
+
+get-wallet-analysis
+meta {
+    doc: """
+    `GET /v2/wallet/{id}` - Retrieve a wallet analysis by its Elliptic UUID.
+    Pass `(id)`, `(id, opts)`, or `(id, params, opts)` when supplying query
+    parameters such as `{expand: ["contributions"]}`.
+
+    **Example**
+
+    ```hot
+    wal ::elliptic::screening/get-wallet-analysis("wal_123")
+    ::elliptic::screening/parse-analysis(wal)
+    ```
+    """
+}
+fn
+(id: Str): Map {
+  get-wallet-analysis(id, {}, {})
+},
+(id: Str, opts: Map): Map {
+  get-wallet-analysis(id, {}, opts)
+},
+(id: Str, params: Map, opts: Map): Map {
+  ::api/request(get-wallet-analysis-request(id, params), opts)
+}
+
+list-wallet-analyses
+meta {
+    doc: """
+    `GET /v2/wallet` - Fetch one paginated page of wallet analyses.
+
+    **Example**
+
+    ```hot
+    page ::elliptic::screening/list-wallet-analyses({page: 1, per_page: 20})
+    ::elliptic::api/page-items(page)
+    ```
+    """
+}
+fn
+(): Any {
+  list-wallet-analyses({}, {})
+},
+(params: Map): Any {
+  list-wallet-analyses(params, {})
+},
+(params: Map, opts: Map): Any {
+  ::api/request(list-wallet-analyses-request(params), opts)
+}
+
+list-all-wallet-analyses
+meta {
+    doc: """
+    Collect up to `limit` wallet analyses across pages of `GET /v2/wallet`.
+
+    **Example**
+
+    ```hot
+    rows ::elliptic::screening/list-all-wallet-analyses({per_page: 50}, 200)
+    length(rows)
+    ```
+    """
+}
+fn
+(limit: Int): Vec {
+  list-all-wallet-analyses({}, limit, {})
+},
+(params: Map, limit: Int): Vec {
+  list-all-wallet-analyses(params, limit, {})
+},
+(params: Map, limit: Int, opts: Map): Vec {
+  ::api/collect("/v2/wallet", params, limit, opts)
+}
+
+// ---------------------------------------------------------------------------
+// API functions — Transaction Screening
+// ---------------------------------------------------------------------------
+
+screen-transaction
+meta {
+    doc: """
+    `POST /v2/analyses/synchronous` - Run a synchronous transaction risk
+    screening (`"source_of_funds"` or `"destination_of_funds"`). Pass
+    `asset: "holistic"` for cross-asset holistic screening or a specific asset
+    such as `"BTC"` / `"ETH"`.
+
+    **Example**
+
+    ```hot
+    res ::elliptic::screening/screen-transaction(
+      "9f13c7a05e8b426d1a7fd3902c645be81730af59dc26e04b8f7215ca3d9e6b08",
+      "BTC",
+      "source_of_funds",
+      {blockchain: "bitcoin", output_address: "bc1q7k2m4xv9pd83raeyu5twgh06zqsncl1fj4dm82", customer_reference: "cust_42"}
+    )
+    ::elliptic::screening/parse-analysis(res)
+    ```
+    """
+}
+fn
+(hash: Str, asset: Str, analysis-type: Str): Map {
+  screen-transaction(hash, asset, analysis-type, {}, {})
+},
+(hash: Str, asset: Str, analysis-type: Str, params: Map): Map {
+  screen-transaction(hash, asset, analysis-type, params, {})
+},
+(hash: Str, asset: Str, analysis-type: Str, params: Map, opts: Map): Map {
+  ::api/request(screen-transaction-request(hash, asset, analysis-type, params), opts)
+}
+
+screen-transaction-async
+meta {
+    doc: """
+    `POST /v2/analyses` - Submit one transaction or a batch `Vec` (up to 100
+    items) for asynchronous transaction screening. Poll the returned IDs with
+    `get-analysis`.
+
+    **Example**
+
+    ```hot
+    ::elliptic::screening/screen-transaction-async([
+      {hash: "0xabc123", asset: "holistic", type: "source_of_funds", customer_reference: "cust_1"}
+    ])
+    ```
+    """
+}
+fn
+(items: Vec): Any {
+  screen-transaction-async(items, {})
+},
+(items: Vec, opts: Map): Any {
+  ::api/request(screen-transaction-async-request(items), opts)
+},
+(hash: Str, asset: Str, analysis-type: Str): Any {
+  screen-transaction-async(hash, asset, analysis-type, {}, {})
+},
+(hash: Str, asset: Str, analysis-type: Str, params: Map): Any {
+  screen-transaction-async(hash, asset, analysis-type, params, {})
+},
+(hash: Str, asset: Str, analysis-type: Str, params: Map, opts: Map): Any {
+  ::api/request(screen-transaction-async-request(hash, asset, analysis-type, params), opts)
+}
+
+get-analysis
+meta {
+    doc: """
+    `GET /v2/analyses/{id}` - Retrieve a transaction analysis by its Elliptic
+    UUID. Pass `(id)`, `(id, opts)`, or `(id, params, opts)` when supplying
+    query parameters such as `{expand: ["contributions"]}`.
+
+    **Example**
+
+    ```hot
+    an ::elliptic::screening/get-analysis("an_123")
+    ::elliptic::screening/parse-analysis(an)
+    ```
+    """
+}
+fn
+(id: Str): Map {
+  get-analysis(id, {}, {})
+},
+(id: Str, opts: Map): Map {
+  get-analysis(id, {}, opts)
+},
+(id: Str, params: Map, opts: Map): Map {
+  ::api/request(get-analysis-request(id, params), opts)
+}
+
+list-analyses
+meta {
+    doc: """
+    `GET /v2/analyses` - Fetch one paginated page of analyses matching filter
+    and sort `params`.
+
+    **Example**
+
+    ```hot
+    page ::elliptic::screening/list-analyses({page: 1, per_page: 20, sort: "-created_at"})
+    ::elliptic::api/page-items(page)
+    ```
+    """
+}
+fn
+(): Any {
+  list-analyses({}, {})
+},
+(params: Map): Any {
+  list-analyses(params, {})
+},
+(params: Map, opts: Map): Any {
+  ::api/request(list-analyses-request(params), opts)
+}
+
+list-all-analyses
+meta {
+    doc: """
+    Collect up to `limit` analyses across pages of `GET /v2/analyses`.
+
+    **Example**
+
+    ```hot
+    rows ::elliptic::screening/list-all-analyses({per_page: 50}, 200)
+    length(rows)
+    ```
+    """
+}
+fn
+(limit: Int): Vec {
+  list-all-analyses({}, limit, {})
+},
+(params: Map, limit: Int): Vec {
+  list-all-analyses(params, limit, {})
+},
+(params: Map, limit: Int, opts: Map): Vec {
+  ::api/collect("/v2/analyses", params, limit, opts)
+}
+
+// ---------------------------------------------------------------------------
+// API functions — Customers
+// ---------------------------------------------------------------------------
+
+CUSTOMERS_MAX_PER_PAGE
+meta {
+    doc: """
+    Largest `per_page` that `GET /v2/customers` accepts (`100`). The wallet
+    and analysis lists allow more.
+
+    **Example**
+
+    ```hot
+    ::elliptic::screening/CUSTOMERS_MAX_PER_PAGE  // 100
+    ```
+    """
+}
+100
+
+cap-customers-per-page
+meta {
+    doc: """
+    Lower `params.per_page` to `CUSTOMERS_MAX_PER_PAGE` when it is larger,
+    and leave every other parameter as it is. Exposed for testing;
+    `list-all-customers` applies it.
+
+    **Example**
+
+    ```hot
+    ::elliptic::screening/cap-customers-per-page({per_page: 200})  // {per_page: 100}
+    ```
+    """
+}
+fn (params: Map): Map {
+  clean untype(params)
+  requested ::api/parse-int(get(clean, "per_page"))
+  cond {
+    is-null(requested) => { clean }
+    gt(requested, CUSTOMERS_MAX_PER_PAGE) => { {...clean, per_page: CUSTOMERS_MAX_PER_PAGE} }
+    => { clean }
+  }
+}
+
+list-customers
+meta {
+    doc: """
+    `GET /v2/customers` - Fetch one paginated page of Elliptic customer
+    records. `per_page` is 1..100 (default 20) on this endpoint.
+
+    **Example**
+
+    ```hot
+    page ::elliptic::screening/list-customers({page: 1, per_page: 20})
+    ::elliptic::api/page-items(page)
+    ```
+    """
+}
+fn
+(): Any {
+  list-customers({}, {})
+},
+(params: Map): Any {
+  list-customers(params, {})
+},
+(params: Map, opts: Map): Any {
+  ::api/request(list-customers-request(params), opts)
+}
+
+list-all-customers
+meta {
+    doc: """
+    Collect up to `limit` customer records across pages of `GET /v2/customers`.
+    A `per_page` above 100 is lowered to 100, the most this endpoint accepts.
+
+    **Example**
+
+    ```hot
+    customers ::elliptic::screening/list-all-customers({per_page: 50}, 200)
+    length(customers)
+    ```
+    """
+}
+fn
+(limit: Int): Vec {
+  list-all-customers({}, limit, {})
+},
+(params: Map, limit: Int): Vec {
+  list-all-customers(params, limit, {})
+},
+(params: Map, limit: Int, opts: Map): Vec {
+  ::api/collect("/v2/customers", cap-customers-per-page(params), limit, opts)
+}
+
+get-customer
+meta {
+    doc: """
+    `GET /v2/customers/{id}` - Retrieve a single customer record by its
+    Elliptic UUID. Pass `(id)`, `(id, opts)`, or `(id, params, opts)` when
+    supplying query parameters such as `{isMc: true}`.
+
+    **Example**
+
+    ```hot
+    ::elliptic::screening/get-customer("cust-uuid-1")
+    ```
+    """
+}
+fn
+(id: Str): Map {
+  get-customer(id, {}, {})
+},
+(id: Str, opts: Map): Map {
+  get-customer(id, {}, opts)
+},
+(id: Str, params: Map, opts: Map): Map {
+  ::api/request(get-customer-request(id, params), opts)
+}
+
+// ---------------------------------------------------------------------------
+// Response normalizer & risk helpers
+// ---------------------------------------------------------------------------
+
+number-or-null
+meta {no-doc: true}
+fn (v: Any): Any {
+  cond {
+    or(is-int(v), is-dec(v)) => { v }
+    and(is-str(v), ::re/is-match(trim(Str(v)), "^-?[0-9]{1,18}(\\.[0-9]+)?$")) => { from-json(trim(Str(v))) }
+    => { null }
+  }
+}
+
+extract-evaluated-rules
+meta {no-doc: true}
+fn (r: Map): Vec {
+  direct or(get(r, "evaluated_rules"), get(r, "evaluated-rules"))
+  detail or(get(r, "evaluation_detail"), get(r, "evaluation-detail"))
+  cond {
+    is-vec(direct) => { direct }
+    is-vec(detail) => { detail }
+    is-map(detail) => {
+      src get(detail, "source")
+      dst get(detail, "destination")
+      src-vec if(is-vec(src), src, [])
+      dst-vec if(is-vec(dst), dst, [])
+      concat(src-vec, dst-vec)
+    }
+    => { [] }
+  }
+}
+
+parse-analysis
+meta {
+    doc: """
+    Normalize an Elliptic wallet or transaction analysis response into a
+    deterministic Map extracting `{id, type, subject, customer, risk-score,
+    risk-score-detail, evaluated-rules, cluster-entities, contributions,
+    blockchain-info, process-status, workflow-status, analysed-at, created-at,
+    is-high-risk, raw}`.
+
+    Handles both `evaluated_rules` (Vec) and `evaluation_detail` (Vec or
+    `{source, destination}` Map). Pure.
+
+    **Example**
+
+    ```hot
+    parsed ::elliptic::screening/parse-analysis({
+      id: "an_1",
+      type: "wallet_exposure",
+      risk_score: 8.5,
+      evaluation_detail: {source: [{rule_id: "r1", rule_name: "Sanctions"}], destination: []},
+      cluster_entities: [{name: "Example Exchange", category: "Exchange"}],
+      contributions: {source: [], destination: []},
+      blockchain_info: {address: {has_sent: true}}
+    })
+    parsed.risk-score     // 8.5
+    parsed.is-high-risk   // true
+    ```
+    """
+}
+fn (response: Any): Map {
+  r if(is-map(response), untype(response), {})
+  score number-or-null(or(get(r, "risk_score"), get(r, "risk-score")))
+  rules extract-evaluated-rules(r)
+  entities-raw or(get(r, "cluster_entities"), get(r, "cluster-entities"))
+  entities if(is-vec(entities-raw), entities-raw, [])
+  contribs get(r, "contributions")
+  bc-raw or(get(r, "blockchain_info"), get(r, "blockchain-info"))
+  bc-info if(is-map(bc-raw), bc-raw, {})
+  score-detail or(get(r, "risk_score_detail"), get(r, "risk-score-detail"))
+  {
+    id: get(r, "id"),
+    type: get(r, "type"),
+    subject: get(r, "subject"),
+    customer: get(r, "customer"),
+    risk-score: score,
+    risk-score-detail: if(is-map(score-detail), score-detail, null),
+    evaluated-rules: rules,
+    cluster-entities: entities,
+    contributions: contribs,
+    blockchain-info: bc-info,
+    process-status: or(get(r, "process_status"), get(r, "process-status")),
+    workflow-status: or(get(r, "workflow_status"), get(r, "workflow-status")),
+    analysed-at: or(get(r, "analysed_at"), get(r, "analysed-at")),
+    created-at: or(get(r, "created_at"), get(r, "created-at")),
+    is-high-risk: and(is-some(score), gte(score, 7)),
+    raw: r
+  }
+}
+
+is-high-risk
+meta {
+    doc: """
+    True when an Elliptic analysis (raw or parsed) has a numeric `risk_score`
+    greater than or equal to `threshold` (default `7` on Elliptic's 0-10
+    scale). Pure.
+
+    **Example**
+
+    ```hot
+    ::elliptic::screening/is-high-risk({risk_score: 8.2})     // true
+    ::elliptic::screening/is-high-risk({risk_score: 5.0}, 4)  // true
+    ::elliptic::screening/is-high-risk({risk_score: null})    // false
+    ```
+    """
+}
+fn
+(analysis: Any): Bool {
+  is-high-risk(analysis, 7)
+},
+(analysis: Any, threshold: Int | Dec): Bool {
+  score parse-analysis(analysis).risk-score
+  and(is-some(score), gte(score, threshold))
+}

@@ -1,0 +1,15 @@
+::hot::pkg ns
+
+hot.pkg.talentlms {
+  name: "hot.dev/talentlms",
+  version: "0.1.0",
+  hot-min-version: "3.0.2",
+  description: "TalentLMS REST API v1 bindings for Hot. Site info, rate limits, users (list, lookup by id/email/username, signup, edit), courses (list, detail, user completion status, enroll, unenroll), groups, branches, categories, timeline events, test and survey answers, and completion normalization. HTTP Basic API-key auth ({api-key}:), per-call credentials, and PII-redacted errors.",
+  author: "Hot Dev",
+  email: "support@hot.dev",
+  license: "Apache-2.0",
+  tags: ["apps"],
+  deps: {},
+  src-paths: ["src/"],
+  test-paths: ["test/"]
+}

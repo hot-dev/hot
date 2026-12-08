@@ -1,0 +1,702 @@
+::dnb::entities ns
+meta {
+    doc: """
+    Dun & Bradstreet Direct+ entity workflows:
+
+    - Identity Resolution (`cleanse-match` -> `GET /v1/match/cleanseMatch`) and
+      normalized candidate parsing (`parse-match-candidate`, `parse-match-candidates`)
+    - Data Blocks enrichment (`get-data-blocks` -> `GET /v1/data/duns/{duns}`)
+      for KYB company profiles, corporate hierarchy, principals, financials, and
+      ownership insights
+    - Ultimate Beneficial Ownership (`get-beneficial-ownership` ->
+      `GET /v1/beneficialownership`)
+    - Criteria search (`search-criteria` / `search-all-criteria` ->
+      `POST /v1/search/criteria`) with page-number pagination and candidate parsing
+    - Monitoring (`list-monitoring-registrations` -> `GET /v1/monitoring/registrations`,
+      `get-monitoring-notifications` -> `GET /v1/monitoring/registrations/{reference}/notifications`)
+    - D-U-N-S validation and normalization (`normalize-duns`)
+
+    Every API-calling function accepts an optional trailing `opts` Map for
+    per-call credentials (see `::dnb::api/resolve`).
+    """
+}
+
+::api ::dnb::api
+::re ::hot::regex
+
+seg ::dnb::api/seg
+require-id ::dnb::api/require-id
+
+DEFAULT_UBO_PRODUCT_ID
+meta {no-doc: true}
+"cmpbol"
+
+DEFAULT_UBO_VERSION_ID
+meta {no-doc: true}
+"v1"
+
+// ---------------------------------------------------------------------------
+// D-U-N-S normalization
+// ---------------------------------------------------------------------------
+
+normalize-duns
+meta {
+    doc: """
+    Validate and normalize a 9-digit Dun & Bradstreet D-U-N-S Number by
+    trimming whitespace and stripping hyphens/spaces (e.g. `"80-473-5132"` ->
+    `"804735132"`). Returns an `Err` without echoing the input if the result
+    is not exactly 9 ASCII digits.
+
+    **Example**
+
+    ```hot
+    ::dnb::entities/normalize-duns("80-473-5132")  // "804735132"
+    ::dnb::entities/normalize-duns(" 804735132 ")  // "804735132"
+    is-err(::dnb::entities/normalize-duns("12345"))  // true
+    ```
+    """
+}
+fn (duns: Str): Str {
+  digits ::re/replace-all(trim(duns), "[\\s-]+", "")
+  cond {
+    ::re/is-match(digits, "^[0-9]{9}$") => { digits }
+    => { err("dnb: duns must be a 9-digit D-U-N-S number (e.g. \"804735132\" or \"80-473-5132\")") }
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Shared response extraction helpers
+// ---------------------------------------------------------------------------
+
+non-blank-str
+meta {no-doc: true}
+fn (value: Any): Str? {
+  if(is-str(value), if(is-blank(value), null, trim(value)), null)
+}
+
+nested-name
+meta {no-doc: true}
+fn (value: Any): Str? {
+  cond {
+    is-str(value) => { non-blank-str(value) }
+    is-map(value) => { or(non-blank-str(get(value, "abbreviatedName")), non-blank-str(get(value, "name")), non-blank-str(get(value, "description"))) }
+    => { null }
+  }
+}
+
+extract-address
+meta {no-doc: true}
+fn (addr: Any): Map {
+  cond {
+    not(is-map(addr)) => {
+      {
+        line1: null,
+        line2: null,
+        locality: null,
+        region: null,
+        postal-code: null,
+        country: null
+      }
+    }
+
+    => {
+      street get(addr, "streetAddress")
+      country get(addr, "addressCountry")
+      {
+        line1: if(is-map(street), non-blank-str(get(street, "line1")), non-blank-str(get(addr, "streetAddressLine1"))),
+        line2: if(is-map(street), non-blank-str(get(street, "line2")), non-blank-str(get(addr, "streetAddressLine2"))),
+        locality: nested-name(get(addr, "addressLocality")),
+        region: nested-name(get(addr, "addressRegion")),
+        postal-code: non-blank-str(get(addr, "postalCode")),
+        country: cond {
+          is-map(country) => { or(non-blank-str(get(country, "isoAlpha2Code")), non-blank-str(get(country, "name"))) }
+          => { non-blank-str(country) }
+        }
+      }
+    }
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Identity Resolution / Cleanse & Match (`GET /v1/match/cleanseMatch`)
+// ---------------------------------------------------------------------------
+
+build-cleanse-match-params
+meta {
+    doc: """
+    Validate and compact query parameters for `GET /v1/match/cleanseMatch`.
+    Requires at least one non-null criterion, and normalizes `duns` when
+    provided. Exposed for testing.
+
+    **Example**
+
+    ```hot
+    ::dnb::entities/build-cleanse-match-params({name: "Acme Corp", duns: "80-473-5132", postalCode: null})
+    // {name: "Acme Corp", duns: "804735132"}
+    ```
+    """
+}
+fn (params: Map): Map {
+  clean ::api/compact(untype(params))
+  cond {
+    is-empty(clean) => {
+      err("dnb: cleanse-match requires at least one matching criterion (e.g. name, countryISOAlpha2Code, duns, registrationNumber, or address fields)")
+    }
+
+    in("duns", keys(clean)) => {
+      raw-duns get(clean, "duns")
+      cond {
+        not(is-str(raw-duns)) => { err("dnb: duns must be a 9-digit D-U-N-S string") }
+        => {
+          normalized normalize-duns(raw-duns)
+          if(is-err(normalized), normalized, assoc(clean, "duns", normalized))
+        }
+      }
+    }
+
+    => { clean }
+  }
+}
+
+cleanse-match
+meta {
+    doc: """
+    GET /v1/match/cleanseMatch - Resolve a company name, address, D-U-N-S, or
+    registration number against the Dun & Bradstreet database.
+
+    Common `params`:
+    - `name`: primary business name
+    - `countryISOAlpha2Code`: 2-letter ISO country code (e.g. `"US"`, `"GB"`)
+    - `streetAddressLine1`, `streetAddressLine2`, `addressLocality`, `addressRegion`, `postalCode`
+    - `duns`: 9-digit D-U-N-S number (hyphens stripped and validated automatically)
+    - `registrationNumber`, `telephoneNumber`, `url`, `email`
+    - `candidateMaximumQuantity`: maximum candidates to return
+    - `confidenceLowerLevelThresholdValue`: minimum confidence code (1 to 10)
+    - `exclusionCriteria`, `customerReference`, `inLanguage`
+
+    Normalize `matchCandidates` from the response with `parse-match-candidates`
+    or `parse-match-candidate`.
+
+    **Example**
+
+    ```hot
+    res ::dnb::entities/cleanse-match({
+      name: "Dun & Bradstreet",
+      countryISOAlpha2Code: "US",
+      candidateMaximumQuantity: 5,
+      confidenceLowerLevelThresholdValue: 7
+    })
+    ::dnb::entities/parse-match-candidates(res)
+    ```
+    """
+}
+fn
+(params: Map): Map {
+  cleanse-match(params, {})
+},
+(params: Map, opts: Map): Map {
+  query build-cleanse-match-params(params)
+  if(is-err(query), query, ::api/send("GET", "/v1/match/cleanseMatch", query, null, opts))
+}
+
+parse-match-candidate
+meta {
+    doc: """
+    Normalize one entry from a `cleanseMatch` response's `matchCandidates`
+    array into a flat, predictable Map with `duns`, `primary-name`,
+    `confidence-code`, `match-grade`, `name-match-score`, `display-sequence`,
+    `operating-status`, `is-out-of-business`, `address`, and `raw`.
+
+    **Example**
+
+    ```hot
+    ::dnb::entities/parse-match-candidate({
+      displaySequence: 1,
+      organization: {duns: "804735132", primaryName: "Acme Corp"},
+      matchQualityInformation: {confidenceCode: 9, matchGrade: "AAAAAAAAA", nameMatchScore: 100}
+    })
+    ```
+    """
+}
+fn (candidate: Any): Map {
+  cond {
+    not(is-map(candidate)) => {
+      {
+        duns: null,
+        primary-name: null,
+        confidence-code: null,
+        match-grade: null,
+        name-match-score: null,
+        display-sequence: null,
+        operating-status: null,
+        is-out-of-business: null,
+        address: extract-address(null),
+        raw: candidate
+      }
+    }
+
+    => {
+      org if(is-map(get(candidate, "organization")), get(candidate, "organization"), {})
+      mqi if(is-map(get(candidate, "matchQualityInformation")), get(candidate, "matchQualityInformation"), {})
+      ctrl if(is-map(get(org, "dunsControlStatus")), get(org, "dunsControlStatus"), {})
+      addr or(get(org, "primaryAddress"), get(candidate, "primaryAddress"))
+      {
+        duns: or(non-blank-str(get(org, "duns")), non-blank-str(get(candidate, "duns"))),
+        primary-name: or(
+          non-blank-str(get(org, "primaryName")),
+          non-blank-str(get(org, "registeredName")),
+          non-blank-str(get(candidate, "organizationName")),
+          non-blank-str(get(candidate, "primaryName"))
+        ),
+        confidence-code: ::api/parse-int(get(mqi, "confidenceCode")),
+        match-grade: non-blank-str(get(mqi, "matchGrade")),
+        name-match-score: get(mqi, "nameMatchScore"),
+        display-sequence: ::api/parse-int(get(candidate, "displaySequence")),
+        operating-status: nested-name(get(ctrl, "operatingStatus")),
+        is-out-of-business: if(is-bool(get(ctrl, "isOutOfBusiness")), get(ctrl, "isOutOfBusiness"), null),
+        address: extract-address(addr),
+        raw: candidate
+      }
+    }
+  }
+}
+
+parse-match-candidates
+meta {
+    doc: """
+    Extract and normalize every candidate in `response.matchCandidates` using
+    `parse-match-candidate`. Returns `[]` when no candidates are present.
+
+    **Example**
+
+    ```hot
+    ::dnb::entities/parse-match-candidates({matchCandidates: [{organization: {duns: "804735132", primaryName: "Acme"}}]})
+    ```
+    """
+}
+fn (response: Any): Vec {
+  raw if(is-map(response), get(response, "matchCandidates"), null)
+  if(is-vec(raw), map(raw, (c) { parse-match-candidate(c) }), [])
+}
+
+// ---------------------------------------------------------------------------
+// Data Blocks (`GET /v1/data/duns/{duns}`)
+// ---------------------------------------------------------------------------
+
+build-data-blocks-params
+meta {
+    doc: """
+    Validate and compact query parameters for `GET /v1/data/duns/{duns}`.
+    Requires non-empty `blockIDs` (a comma-separated `Str` or `Vec<Str>`) or
+    `productId`. Exposed for testing.
+
+    **Example**
+
+    ```hot
+    ::dnb::entities/build-data-blocks-params({
+      blockIDs: ["companyinfo_L2_v1", "hierarchyconnections_L1_v1"],
+      orderReason: "6332",
+      tradeUp: null
+    })
+    // {blockIDs: ["companyinfo_L2_v1", "hierarchyconnections_L1_v1"], orderReason: "6332"}
+    ```
+    """
+}
+fn (params: Map): Map {
+  clean ::api/compact(untype(params))
+  raw-blocks get(clean, "blockIDs")
+  product-id non-blank-str(get(clean, "productId"))
+  cond {
+    is-vec(raw-blocks) => {
+      trimmed filter(map(raw-blocks, (b) { non-blank-str(b) }), is-some)
+      cond {
+        is-empty(trimmed) => { err("dnb: blockIDs must contain at least one non-blank Data Block ID") }
+        => { assoc(clean, "blockIDs", trimmed) }
+      }
+    }
+
+    is-str(raw-blocks) => {
+      cond {
+        is-blank(raw-blocks) => { err("dnb: blockIDs must be a non-blank Data Block ID string or Vec") }
+        => { assoc(clean, "blockIDs", trim(raw-blocks)) }
+      }
+    }
+
+    is-some(product-id) => { assoc(clean, "productId", product-id) }
+    => { err("dnb: get-data-blocks requires blockIDs (e.g. [\"companyinfo_L2_v1\"]) or productId") }
+  }
+}
+
+get-data-blocks
+meta {
+    doc: """
+    GET /v1/data/duns/{duns} - Retrieve Dun & Bradstreet Direct+ Data Blocks
+    for a company (firmographics, corporate hierarchy, principals, financials,
+    ownership insights, compliance data).
+
+    Accepts either a `blockIDs` `Str`/`Vec` shorthand or a `params` Map with:
+    - `blockIDs`: Data Block ID `Str` or `Vec<Str>` (e.g.
+      `[::dnb/DATA_BLOCKS.company-info, ::dnb/DATA_BLOCKS.hierarchy]`)
+    - `orderReason`: D&B compliance/order reason code (e.g. `"6332"`)
+    - `tradeUp`: optional roll-up (e.g. `"hq"`)
+    - `customerReference`: optional audit reference string
+
+    `duns` is normalized via `normalize-duns` before sending.
+
+    **Example**
+
+    ```hot
+    ::dnb::entities/get-data-blocks("80-473-5132", [
+      ::dnb/DATA_BLOCKS.company-info,
+      ::dnb/DATA_BLOCKS.hierarchy
+    ])
+
+    ::dnb::entities/get-data-blocks("804735132", {
+      blockIDs: [::dnb/DATA_BLOCKS.company-info, ::dnb/DATA_BLOCKS.ownership-insight],
+      orderReason: "6332",
+      tradeUp: "hq",
+      customerReference: "kyb-onboarding-42"
+    })
+    ```
+    """
+}
+fn
+(duns: Str, block-ids: Str): Map {
+  get-data-blocks(duns, {blockIDs: block-ids}, {})
+},
+(duns: Str, block-ids: Vec): Map {
+  get-data-blocks(duns, {blockIDs: block-ids}, {})
+},
+(duns: Str, params: Map): Map {
+  get-data-blocks(duns, params, {})
+},
+(duns: Str, params: Map, opts: Map): Map {
+  clean-duns normalize-duns(duns)
+  cond {
+    is-err(clean-duns) => { clean-duns }
+    => {
+      query build-data-blocks-params(params)
+      if(is-err(query), query, ::api/send("GET", `/v1/data/duns/${seg(clean-duns)}`, query, null, opts))
+    }
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Beneficial Ownership / UBO (`GET /v1/beneficialownership`)
+// ---------------------------------------------------------------------------
+
+build-beneficial-ownership-params
+meta {
+    doc: """
+    Validate and build query parameters for `GET /v1/beneficialownership`.
+    Normalizes `duns`, defaults `productId` to `"cmpbol"` (Company Beneficial
+    Ownership List; pass `"cmpbos"` for Structure) and `versionId` to `"v1"`,
+    and checks that `ownershipPercentage` (when provided) is between 0 and 100.
+    Exposed for testing.
+
+    **Example**
+
+    ```hot
+    ::dnb::entities/build-beneficial-ownership-params("80-473-5132", {ownershipPercentage: 25})
+    // {duns: "804735132", productId: "cmpbol", versionId: "v1", ownershipPercentage: 25}
+    ```
+    """
+}
+fn (duns: Str, params: Map): Map {
+  clean-duns normalize-duns(duns)
+  cond {
+    is-err(clean-duns) => { clean-duns }
+    => {
+      clean ::api/compact(untype(params))
+      pct get(clean, "ownershipPercentage")
+      bad-pct and(is-some(pct), or(not(or(is-int(pct), is-dec(pct))), lt(pct, 0), gt(pct, 100)))
+      cond {
+        bad-pct => { err("dnb: ownershipPercentage must be a number between 0 and 100") }
+        => {
+          {
+            productId: DEFAULT_UBO_PRODUCT_ID,
+            versionId: DEFAULT_UBO_VERSION_ID,
+            ...clean,
+            duns: clean-duns
+          }
+        }
+      }
+    }
+  }
+}
+
+get-beneficial-ownership
+meta {
+    doc: """
+    GET /v1/beneficialownership - Retrieve Ultimate Beneficial Ownership (UBO)
+    data for a 9-digit D-U-N-S number.
+
+    `params` (all optional):
+    - `productId`: `"cmpbol"` (Beneficial Ownership List, default) or `"cmpbos"`
+      (Beneficial Ownership Structure)
+    - `versionId`: product version (default `"v1"`)
+    - `ownershipPercentage`: minimum ownership threshold (0 to 100, e.g. `25`)
+    - `tradeUp`: optional `"hq"`
+    - `customerReference`: optional audit reference
+
+    If your Direct+ contract licenses Ownership Insight via Data Blocks instead
+    of `/v1/beneficialownership`, call `get-data-blocks(duns, [::dnb/DATA_BLOCKS.ownership-insight])`.
+
+    **Example**
+
+    ```hot
+    ubo ::dnb::entities/get-beneficial-ownership("804735132", {
+      productId: "cmpbol",
+      ownershipPercentage: 25
+    })
+    ubo
+    ```
+    """
+}
+fn
+(duns: Str): Map {
+  get-beneficial-ownership(duns, {}, {})
+},
+(duns: Str, params: Map): Map {
+  get-beneficial-ownership(duns, params, {})
+},
+(duns: Str, params: Map, opts: Map): Map {
+  query build-beneficial-ownership-params(duns, params)
+  if(is-err(query), query, ::api/send("GET", "/v1/beneficialownership", query, null, opts))
+}
+
+// ---------------------------------------------------------------------------
+// Criteria Search (`POST /v1/search/criteria`)
+// ---------------------------------------------------------------------------
+
+build-search-criteria-body
+meta {
+    doc: """
+    Validate and compact a JSON request body for `POST /v1/search/criteria`.
+    Requires at least one criterion and validates `pageSize` (1..50) and
+    `pageNumber` (>= 1) when provided. Exposed for testing.
+
+    **Example**
+
+    ```hot
+    ::dnb::entities/build-search-criteria-body({searchTerm: "Acme", countryISOAlpha2Code: "US", postalCode: null})
+    // {searchTerm: "Acme", countryISOAlpha2Code: "US"}
+    ```
+    """
+}
+fn (params: Map): Map {
+  clean ::api/compact(untype(params))
+  page-size get(clean, "pageSize")
+  page-num get(clean, "pageNumber")
+  cond {
+    is-empty(clean) => {
+      err("dnb: search-criteria requires at least one search filter (e.g. searchTerm or countryISOAlpha2Code)")
+    }
+
+    and(is-some(page-size), or(not(is-int(page-size)), lt(page-size, 1), gt(page-size, ::api/DEFAULT_PAGE_SIZE))) => {
+      err("dnb: pageSize must be an integer between 1 and 50")
+    }
+
+    and(is-some(page-num), or(not(is-int(page-num)), lt(page-num, 1))) => {
+      err("dnb: pageNumber must be an integer >= 1")
+    }
+
+    => { clean }
+  }
+}
+
+search-criteria
+meta {
+    doc: """
+    POST /v1/search/criteria - Search Dun & Bradstreet entities by keyword,
+    country, location, industry, or size criteria. Returns one page envelope
+    with `candidatesReturnedQuantity`, `candidatesMatchedQuantity`, and
+    `searchCandidates`.
+
+    Common `params`:
+    - `searchTerm`: company name or keyword
+    - `countryISOAlpha2Code`: 2-letter ISO country code (e.g. `"US"`)
+    - `pageSize`: results per page (1 to 50)
+    - `pageNumber`: 1-based page number
+    - Additional Direct+ criteria fields (e.g. `addressLocality`,
+      `addressRegion`, `postalCode`, `usSicV4`, `isOutOfBusiness`) are passed
+      through after dropping nulls.
+
+    **Example**
+
+    ```hot
+    page ::dnb::entities/search-criteria({
+      searchTerm: "Acme",
+      countryISOAlpha2Code: "US",
+      pageSize: 10,
+      pageNumber: 1
+    })
+    ::dnb::api/search-candidates(page)
+    ```
+    """
+}
+fn
+(params: Map): Map {
+  search-criteria(params, {})
+},
+(params: Map, opts: Map): Map {
+  body build-search-criteria-body(params)
+  if(is-err(body), body, ::api/send("POST", "/v1/search/criteria", {}, body, opts))
+}
+
+search-all-criteria
+meta {
+    doc: """
+    Collect search candidates across pages of `POST /v1/search/criteria` up to
+    `limit` (pass `null` for all matched pages up to `MAX_PAGES`). `params`
+    takes the same criteria as `search-criteria`, plus optional starting
+    `pageNumber` (default 1) and `pageSize` (default `min(limit, 50)` or 50).
+
+    **Example**
+
+    ```hot
+    candidates ::dnb::entities/search-all-criteria({searchTerm: "Acme", countryISOAlpha2Code: "US"}, 100)
+    map(candidates, (c) { ::dnb::entities/parse-search-candidate(c).duns })
+    ```
+    """
+}
+fn
+(params: Map): Vec {
+  search-all-criteria(params, null, {})
+},
+(params: Map, limit: Int?): Vec {
+  search-all-criteria(params, limit, {})
+},
+(params: Map, limit: Int?, opts: Map): Vec {
+  cond {
+    and(is-some(limit), lte(limit, 0)) => { [] }
+    => {
+      validated build-search-criteria-body(params)
+      cond {
+        is-err(validated) => { validated }
+        => {
+          explicit-size get(validated, "pageSize")
+          page-size cond {
+            is-int(explicit-size) => { explicit-size }
+            is-some(limit) => { max(1, min(limit, ::api/DEFAULT_PAGE_SIZE)) }
+            => { ::api/DEFAULT_PAGE_SIZE }
+          }
+
+          start-page or(get(validated, "pageNumber"), 1)
+          ::api/collect-search-pages((page-num) {
+            search-criteria({...validated, pageSize: page-size, pageNumber: page-num}, opts)
+          }, page-size, start-page, limit)
+        }
+      }
+    }
+  }
+}
+
+parse-search-candidate
+meta {
+    doc: """
+    Normalize one entry from `POST /v1/search/criteria`'s `searchCandidates`
+    array into `{duns, primary-name, display-sequence, operating-status,
+    is-out-of-business, address, raw}`.
+
+    **Example**
+
+    ```hot
+    ::dnb::entities/parse-search-candidate({
+      displaySequence: 1,
+      organization: {duns: "804735132", primaryName: "Acme Corporation"}
+    })
+    ```
+    """
+}
+fn (candidate: Any): Map {
+  cond {
+    not(is-map(candidate)) => {
+      {
+        duns: null,
+        primary-name: null,
+        display-sequence: null,
+        operating-status: null,
+        is-out-of-business: null,
+        address: extract-address(null),
+        raw: candidate
+      }
+    }
+
+    => {
+      org if(is-map(get(candidate, "organization")), get(candidate, "organization"), {})
+      ctrl if(is-map(get(org, "dunsControlStatus")), get(org, "dunsControlStatus"), {})
+      addr or(get(org, "primaryAddress"), get(candidate, "primaryAddress"))
+      {
+        duns: or(non-blank-str(get(org, "duns")), non-blank-str(get(candidate, "duns"))),
+        primary-name: or(
+          non-blank-str(get(org, "primaryName")),
+          non-blank-str(get(org, "registeredName")),
+          non-blank-str(get(candidate, "primaryName"))
+        ),
+        display-sequence: ::api/parse-int(get(candidate, "displaySequence")),
+        operating-status: nested-name(get(ctrl, "operatingStatus")),
+        is-out-of-business: if(is-bool(get(ctrl, "isOutOfBusiness")), get(ctrl, "isOutOfBusiness"), null),
+        address: extract-address(addr),
+        raw: candidate
+      }
+    }
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Monitoring (`GET /v1/monitoring/registrations`)
+// ---------------------------------------------------------------------------
+
+list-monitoring-registrations
+meta {
+    doc: """
+    GET /v1/monitoring/registrations - List Direct+ monitoring registrations
+    configured on the subscriber account.
+
+    **Example**
+
+    ```hot
+    regs ::dnb::entities/list-monitoring-registrations()
+    regs.registrations
+    ```
+    """
+}
+fn
+(): Map {
+  list-monitoring-registrations({}, {})
+},
+(params: Map): Map {
+  list-monitoring-registrations(params, {})
+},
+(params: Map, opts: Map): Map {
+  ::api/send("GET", "/v1/monitoring/registrations", params, null, opts)
+}
+
+get-monitoring-notifications
+meta {
+    doc: """
+    GET /v1/monitoring/registrations/{registrationReference}/notifications -
+    Pull pending change notifications for a Direct+ monitoring registration.
+
+    `params` (optional): e.g. `{maximumQuantity: 100}`.
+
+    **Example**
+
+    ```hot
+    notices ::dnb::entities/get-monitoring-notifications("kyb-portfolio-1", {maximumQuantity: 100})
+    notices
+    ```
+    """
+}
+fn
+(reference: Str): Map {
+  get-monitoring-notifications(reference, {}, {})
+},
+(reference: Str, params: Map): Map {
+  get-monitoring-notifications(reference, params, {})
+},
+(reference: Str, params: Map, opts: Map): Map {
+  ref require-id("registration-reference", reference)
+  if(is-err(ref), ref, ::api/send("GET", `/v1/monitoring/registrations/${seg(ref)}/notifications`, params, null, opts))
+}

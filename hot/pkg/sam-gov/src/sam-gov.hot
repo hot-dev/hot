@@ -1,0 +1,790 @@
+::sam-gov ns
+meta {
+    ctx: {
+        "sam-gov.api-key": {required: false},
+        "sam-gov.base-url": {required: false, secret: false}
+    },
+    doc: """
+    The GSA SAM.gov Public APIs (`https://api.sam.gov`):
+    - **Exclusions API v4** (`/entity-information/v4/exclusions`): federal
+      debarments, suspensions, FASCSA orders, and restricted parties.
+    - **Entity Information API v4** (`/entity-information/v4/entities`):
+      registered federal contractors, vendors, and grantees by UEI, CAGE code,
+      or legal business name.
+
+    **Auth**: a free public SAM.gov API key sent via the `api_key` query
+    parameter (and redacted from all errors and returned `links`). Set
+    `sam-gov.api-key` in Context Variables or pass `{api-key: ...}` in `opts`.
+
+    **Paging**: synchronous queries use 0-indexed `page` and `size` (1 to 10),
+    capped at 10,000 total records per query. Use `search-exclusions` /
+    `search-entities` for one page or `all-exclusions` / `all-entities` to
+    collect multiple pages.
+    """
+}
+
+::api ::sam-gov::api
+
+EXCLUSIONS_PATH
+meta {
+    doc: """
+    Endpoint path for SAM.gov Exclusions API v4 (`"/entity-information/v4/exclusions"`).
+
+    **Example**
+
+    ```hot
+    ::sam-gov/EXCLUSIONS_PATH  // "/entity-information/v4/exclusions"
+    ```
+    """
+}
+"/entity-information/v4/exclusions"
+
+ENTITIES_PATH
+meta {
+    doc: """
+    Endpoint path for SAM.gov Entity Information API v4 (`"/entity-information/v4/entities"`).
+
+    **Example**
+
+    ```hot
+    ::sam-gov/ENTITIES_PATH  // "/entity-information/v4/entities"
+    ```
+    """
+}
+"/entity-information/v4/entities"
+
+// ---------------------------------------------------------------------------
+// Normalized types
+// ---------------------------------------------------------------------------
+
+Exclusion
+meta {
+    doc: """
+    A normalized SAM.gov Exclusions API v4 record (one item of the
+    response's `excludedEntity` list).
+
+    - `name`: excluded entity name (`entityName`, or `name` in older
+      responses), else the joined individual name parts
+    - `first-name`, `middle-name`, `last-name`: individual name parts when present
+    - `classification`: `"Firm"`, `"Individual"`, `"Vessel"`, or `"Special Entity Designation"`
+    - `exclusion-type`: legal effect (e.g. `"Ineligible (Proceedings Completed)"`)
+    - `exclusion-program`: program scope (e.g. `"Procurement"`, `"NonProcurement"`, `"Reciprocal"`)
+    - `excluding-agency-code`, `excluding-agency-name`: issuing federal agency
+    - `uei`, `cage-code`, `npi`: entity and provider identifiers
+    - `active`, `record-status`: from `exclusionActions.listOfActions[0].recordStatus`
+    - `active-date`, `termination-date`, `create-date`, `update-date`: key dates
+      (`activateDate`, `terminationDate`, `createDate`, `updateDate`)
+    - `fascsa-order`: `exclusionOtherInformation.isFASCSAOrder` (`"Yes"` -> `true`, `"No"` -> `false`)
+    - `address`, `city`, `state-province`, `postal-code`, `country`: from
+      `exclusionPrimaryAddress`
+    - `secondary-addresses`: formatted `exclusionSecondaryAddress` entries
+    - `comments`: `exclusionOtherInformation.additionalComments`
+    - `raw`: original unparsed API record
+
+    **Example**
+
+    ```hot
+    rec ::sam-gov/parse-exclusion({
+      exclusionIdentification: {entityName: "ACME CORP", ueiSAM: "ZQGGHJH74DW7"},
+      exclusionDetails: {classificationType: "Firm", excludingAgencyCode: "DOD"}
+    })
+    rec.name  // "ACME CORP"
+    ```
+    """
+}
+type {
+    name: Str?,
+    first-name: Str?,
+    middle-name: Str?,
+    last-name: Str?,
+    classification: Str?,
+    exclusion-type: Str?,
+    exclusion-program: Str?,
+    excluding-agency-code: Str?,
+    excluding-agency-name: Str?,
+    uei: Str?,
+    cage-code: Str?,
+    npi: Str?,
+    active: Bool?,
+    record-status: Str?,
+    active-date: Str?,
+    termination-date: Str?,
+    create-date: Str?,
+    update-date: Str?,
+    fascsa-order: Bool?,
+    address: Str?,
+    city: Str?,
+    state-province: Str?,
+    postal-code: Str?,
+    country: Str?,
+    secondary-addresses: Vec<Str>,
+    comments: Str?,
+    raw: Map
+}
+
+Entity
+meta {
+    doc: """
+    A normalized SAM.gov Entity Information API record.
+
+    - `uei`: 12-character SAM Unique Entity Identifier (`ueiSAM`)
+    - `cage-code`: 5-character CAGE or NCAGE code
+    - `legal-business-name`, `dba-name`: official and DBA names
+    - `registration-status`, `purpose-of-registration`: registration state and purpose
+    - `registration-date`, `activation-date`, `expiration-date`, `last-update-date`: lifecycle dates
+    - `has-exclusion`: parsed from `exclusionStatusFlag` (`"Y"` -> `true`, `"N"` -> `false`)
+    - `entity-structure`, `entity-type`, `entity-url`: organization profile
+    - `primary-naics`, `naics-codes`, `business-types`: industry and business classifications
+    - `physical-address`, `city`, `state-province`, `postal-code`, `country`: physical location
+    - `mailing-address`: formatted mailing address
+    - `raw`: original unparsed API record
+
+    **Example**
+
+    ```hot
+    ent ::sam-gov/parse-entity({
+      entityRegistration: {ueiSAM: "ZQGGHJH74DW7", legalBusinessName: "ACME SOLUTIONS LLC", registrationStatus: "Active"}
+    })
+    ent.uei  // "ZQGGHJH74DW7"
+    ```
+    """
+}
+type {
+    uei: Str?,
+    cage-code: Str?,
+    legal-business-name: Str?,
+    dba-name: Str?,
+    registration-status: Str?,
+    purpose-of-registration: Str?,
+    registration-date: Str?,
+    activation-date: Str?,
+    expiration-date: Str?,
+    last-update-date: Str?,
+    has-exclusion: Bool?,
+    entity-structure: Str?,
+    entity-type: Str?,
+    entity-url: Str?,
+    primary-naics: Str?,
+    naics-codes: Vec<Str>,
+    business-types: Vec<Str>,
+    physical-address: Str?,
+    city: Str?,
+    state-province: Str?,
+    postal-code: Str?,
+    country: Str?,
+    mailing-address: Str?,
+    raw: Map
+}
+
+// ---------------------------------------------------------------------------
+// Internal normalization helpers
+// ---------------------------------------------------------------------------
+
+str-val
+meta {no-doc: true}
+fn (v: Any): Str? {
+  cond {
+    is-null(v) => { null }
+    is-str(v) => { if(is-empty(trim(v)), null, trim(v)) }
+    => { Str(v) }
+  }
+}
+
+bool-flag
+meta {no-doc: true}
+fn (v: Any): Bool? {
+  cond {
+    is-bool(v) => { v }
+    is-str(v) => {
+      s lowercase(trim(v))
+      cond {
+        or(eq(s, "true"), eq(s, "y"), eq(s, "yes"), eq(s, "active"), eq(s, "1")) => { true }
+        or(eq(s, "false"), eq(s, "n"), eq(s, "no"), eq(s, "inactive"), eq(s, "terminated"), eq(s, "0")) => { false }
+        => { null }
+      }
+    }
+    => { null }
+  }
+}
+
+first-some
+meta {no-doc: true}
+fn (values: Vec): Any {
+  find-first(values, is-some)
+}
+
+map-or-empty
+meta {no-doc: true}
+fn (v: Any): Map {
+  if(is-map(v), v, {})
+}
+
+format-postal
+meta {no-doc: true}
+fn (addr: Map): Str? {
+  zip str-val(or(get(addr, "zipCode"), get(addr, "postalCode")))
+  plus4 str-val(get(addr, "zipCodePlus4"))
+  cond {
+    is-null(zip) => { null }
+    is-some(plus4) => { `${zip}-${plus4}` }
+    => { zip }
+  }
+}
+
+format-address
+meta {no-doc: true}
+fn (addr: Map): Str? {
+  line1 str-val(get(addr, "addressLine1"))
+  line2 str-val(get(addr, "addressLine2"))
+  city str-val(get(addr, "city"))
+  state str-val(or(get(addr, "stateOrProvinceCode"), get(addr, "stateProvince")))
+  postal format-postal(addr)
+  country str-val(or(get(addr, "countryCode"), get(addr, "country")))
+  state-zip join(filter([state, postal], is-some), " ")
+  parts filter([line1, line2, city, if(is-empty(state-zip), null, state-zip), country], is-some)
+  if(is-empty(parts), null, join(parts, ", "))
+}
+
+primary-action
+meta {no-doc: true}
+fn (actions-field: Any): Map {
+  listed if(is-map(actions-field), get(actions-field, "listOfActions"), null)
+  if(and(is-vec(listed), not(is-empty(listed))), map-or-empty(first(listed)), {})
+}
+
+redact-links
+meta {no-doc: true}
+fn (links: Any): Any {
+  cond {
+    is-map(links) => {
+      reduce(keys(links), (acc, k) {
+        v get(links, k)
+        assoc(acc, k, redact-links(v))
+      }, {})
+    }
+
+    is-vec(links) => { map(links, redact-links) }
+    is-str(links) => { ::api/redact-url(links) }
+    => { links }
+  }
+}
+
+scrub-page
+meta {no-doc: true}
+fn (page: Map): Map {
+  if(in("links", keys(page)), assoc(page, "links", redact-links(get(page, "links"))), page)
+}
+
+// ---------------------------------------------------------------------------
+// Parsers
+// ---------------------------------------------------------------------------
+
+parse-exclusion
+meta {
+    doc: """
+    Normalize one raw SAM.gov Exclusions API v4 record (an item of the
+    response's `excludedEntity` list) into an `Exclusion` struct (pure).
+    Reads the documented v4 sections `exclusionIdentification`,
+    `exclusionDetails`, `exclusionActions.listOfActions`,
+    `exclusionPrimaryAddress` (`exclusionAddress` in older responses),
+    `exclusionSecondaryAddress`, and `exclusionOtherInformation`.
+
+    **Example**
+
+    ```hot
+    ex ::sam-gov/parse-exclusion({
+      exclusionIdentification: {firstName: "JANE", lastName: "DOE", ueiSAM: null},
+      exclusionDetails: {classificationType: "Individual", excludingAgencyCode: "HHS", exclusionType: "Ineligible (Proceedings Completed)"},
+      exclusionOtherInformation: {isFASCSAOrder: "No"}
+    })
+    ex.name            // "JANE DOE"
+    ex.classification  // "Individual"
+    ex.fascsa-order    // false
+    ```
+    """
+}
+fn (record: Map): Exclusion {
+  ident map-or-empty(get(record, "exclusionIdentification"))
+  details map-or-empty(get(record, "exclusionDetails"))
+  action primary-action(get(record, "exclusionActions"))
+  addr map-or-empty(or(get(record, "exclusionPrimaryAddress"), get(record, "exclusionAddress")))
+  raw-secondary get(record, "exclusionSecondaryAddress")
+  other map-or-empty(get(record, "exclusionOtherInformation"))
+
+  prefix str-val(get(ident, "prefix"))
+  first-name str-val(get(ident, "firstName"))
+  middle-name str-val(get(ident, "middleName"))
+  last-name str-val(get(ident, "lastName"))
+  suffix str-val(get(ident, "suffix"))
+  explicit-name str-val(or(get(ident, "entityName"), get(ident, "name")))
+  joined-person join(filter([prefix, first-name, middle-name, last-name, suffix], is-some), " ")
+  display-name or(explicit-name, if(is-empty(joined-person), null, joined-person))
+
+  record-status str-val(get(action, "recordStatus"))
+  secondary-addresses cond {
+    is-vec(raw-secondary) => { filter(map(filter(raw-secondary, is-map), format-address), is-some) }
+    => { [] }
+  }
+
+  Exclusion({
+    name: display-name,
+    first-name: first-name,
+    middle-name: middle-name,
+    last-name: last-name,
+    classification: str-val(get(details, "classificationType")),
+    exclusion-type: str-val(get(details, "exclusionType")),
+    exclusion-program: str-val(get(details, "exclusionProgram")),
+    excluding-agency-code: str-val(get(details, "excludingAgencyCode")),
+    excluding-agency-name: str-val(get(details, "excludingAgencyName")),
+    uei: str-val(get(ident, "ueiSAM")),
+    cage-code: str-val(get(ident, "cageCode")),
+    npi: str-val(get(ident, "npi")),
+    active: bool-flag(record-status),
+    record-status: record-status,
+    active-date: str-val(get(action, "activateDate")),
+    termination-date: str-val(get(action, "terminationDate")),
+    create-date: str-val(get(action, "createDate")),
+    update-date: str-val(get(action, "updateDate")),
+    fascsa-order: bool-flag(get(other, "isFASCSAOrder")),
+    address: format-address(addr),
+    city: str-val(get(addr, "city")),
+    state-province: str-val(get(addr, "stateOrProvinceCode")),
+    postal-code: format-postal(addr),
+    country: str-val(get(addr, "countryCode")),
+    secondary-addresses: secondary-addresses,
+    comments: str-val(get(other, "additionalComments")),
+    raw: record
+  })
+}
+
+parse-entity
+meta {
+    doc: """
+    Normalize one raw SAM.gov Entity Information API JSON item (from
+    `entityData`) into an `Entity` struct (pure).
+
+    **Example**
+
+    ```hot
+    ent ::sam-gov/parse-entity({
+      entityRegistration: {
+        ueiSAM: "ZQGGHJH74DW7",
+        cageCode: "5A000",
+        legalBusinessName: "ACME FEDERAL SOLUTIONS LLC",
+        registrationStatus: "Active",
+        exclusionStatusFlag: "N"
+      }
+    })
+    ent.legal-business-name  // "ACME FEDERAL SOLUTIONS LLC"
+    ent.has-exclusion        // false
+    ```
+    """
+}
+fn (record: Map): Entity {
+  reg map-or-empty(get(record, "entityRegistration"))
+  core map-or-empty(get(record, "coreData"))
+  entity-info map-or-empty(get(core, "entityInformation"))
+  gen-info map-or-empty(get(core, "generalInformation"))
+  phys map-or-empty(get(core, "physicalAddress"))
+  mail map-or-empty(get(core, "mailingAddress"))
+  biz-types-block map-or-empty(get(core, "businessTypes"))
+  assertions map-or-empty(get(record, "assertions"))
+  goods map-or-empty(get(assertions, "goodsAndServices"))
+
+  raw-naics get(goods, "naicsList")
+  naics-codes cond {
+    is-vec(raw-naics) => {
+      distinct(filter(map(raw-naics, (item) {
+        if(is-map(item), str-val(get(item, "naicsCode")), str-val(item))
+      }), is-some))
+    }
+    => { [] }
+  }
+
+  raw-biz-types get(biz-types-block, "businessTypeList")
+  business-types cond {
+    is-vec(raw-biz-types) => {
+      distinct(filter(map(raw-biz-types, (item) {
+        if(is-map(item), str-val(or(get(item, "businessTypeDesc"), get(item, "businessTypeCode"))), str-val(item))
+      }), is-some))
+    }
+    => { [] }
+  }
+
+  Entity({
+    uei: str-val(or(get(reg, "ueiSAM"), get(record, "ueiSAM"))),
+    cage-code: str-val(or(get(reg, "cageCode"), get(reg, "ncageCode"), get(record, "cageCode"))),
+    legal-business-name: str-val(or(
+      get(reg, "legalBusinessName"),
+      get-in(core, ["businessInformation", "legalBusinessName"]),
+      get(record, "legalBusinessName")
+    )),
+    dba-name: str-val(or(get(reg, "dbaName"), get(record, "dbaName"))),
+    registration-status: str-val(or(get(reg, "registrationStatus"), get(record, "registrationStatus"))),
+    purpose-of-registration: str-val(or(
+      get(reg, "purposeOfRegistrationDesc"),
+      get(reg, "purposeOfRegistrationCode")
+    )),
+    registration-date: str-val(get(reg, "registrationDate")),
+    activation-date: str-val(get(reg, "activationDate")),
+    expiration-date: str-val(or(get(reg, "registrationExpirationDate"), get(reg, "expirationDate"))),
+    last-update-date: str-val(get(reg, "lastUpdateDate")),
+    has-exclusion: bool-flag(get(reg, "exclusionStatusFlag")),
+    entity-structure: str-val(or(get(gen-info, "entityStructureDesc"), get(gen-info, "entityStructureCode"))),
+    entity-type: str-val(or(get(gen-info, "entityTypeDesc"), get(gen-info, "entityTypeCode"))),
+    entity-url: str-val(get(entity-info, "entityURL")),
+    primary-naics: str-val(or(get(goods, "primaryNaics"), first(naics-codes))),
+    naics-codes: naics-codes,
+    business-types: business-types,
+    physical-address: format-address(phys),
+    city: str-val(get(phys, "city")),
+    state-province: str-val(or(get(phys, "stateOrProvinceCode"), get(phys, "stateProvince"))),
+    postal-code: format-postal(phys),
+    country: str-val(or(get(phys, "countryCode"), get(phys, "country"))),
+    mailing-address: format-address(mail),
+    raw: record
+  })
+}
+
+// ---------------------------------------------------------------------------
+// Query parameter builders
+// ---------------------------------------------------------------------------
+
+EXCLUSION_ALIASES
+meta {no-doc: true}
+{
+  "excluding-agency-code": "excludingAgencyCode",
+  "exclusion-type": "exclusionType",
+  "exclusion-name": "exclusionName",
+  "uei": "ueiSAM",
+  "uei-sam": "ueiSAM",
+  "cage-code": "cageCode",
+  "exclusion-program": "exclusionProgram",
+  "excluding-agency-name": "excludingAgencyName",
+  "state-province": "stateProvince",
+  "zip-code": "zipCode",
+  "record-status": "recordStatus",
+  "fascsa-order": "fascsaOrder",
+  "update-date": "updateDate",
+  "include-sections": "includeSections",
+  "page-size": "size"
+}
+
+ENTITY_ALIASES
+meta {no-doc: true}
+{
+  "uei": "ueiSAM",
+  "uei-sam": "ueiSAM",
+  "cage-code": "cageCode",
+  "legal-business-name": "legalBusinessName",
+  "dba-name": "dbaName",
+  "registration-status": "registrationStatus",
+  "sam-registered": "samRegistered",
+  "primary-naics": "primaryNaics",
+  "state-code": "physicalAddressProvinceOrStateCode",
+  "country-code": "physicalAddressCountryCode",
+  "include-sections": "includeSections",
+  "page-size": "size"
+}
+
+normalize-params
+meta {no-doc: true}
+fn (params: Map, aliases: Map): Map {
+  reduce(keys(untype(params)), (acc, k) {
+    k-str Str(k)
+    k-low lowercase(k-str)
+    v get(params, k)
+    cond {
+      or(eq(k-low, "api_key"), eq(k-low, "api-key")) => { acc }
+      not(::api/given(v)) => { acc }
+      => {
+        canonical or(get(aliases, k-str), k-str)
+        val cond {
+          eq(canonical, "size") => { if(is-int(v), max(1, min(::api/MAX_PAGE_SIZE, v)), v) }
+          eq(canonical, "page") => { if(is-int(v), max(0, v), v) }
+          => { v }
+        }
+
+        assoc(acc, canonical, val)
+      }
+    }
+  }, {})
+}
+
+exclusions-params
+meta {
+    doc: """
+    Normalize query parameters for the SAM.gov Exclusions API v4 (pure).
+    Passes SAM.gov parameters through unchanged (for example `q`,
+    `classification`, `exclusionName`, `exclusionType`, `exclusionProgram`,
+    `excludingAgencyCode`, `ueiSAM`, `cageCode`, `npi`, `stateProvince`,
+    `country`, `zipCode`, `recordStatus`, `fascsaOrder`, `updateDate`,
+    `includeSections`, `page`, `size`) and maps kebab-case aliases such as
+    `uei`, `cage-code`, `exclusion-name`, `record-status`, `fascsa-order`,
+    and `page-size`. Clamps `size` to `1..10`, drops null/blank values, and
+    strips any `api_key`. SAM.gov returns only active exclusion records, and
+    `recordStatus` accepts only `"Active"`.
+
+    **Example**
+
+    ```hot
+    ::sam-gov/exclusions-params({q: "Acme", fascsa-order: "Yes", page-size: 50, page: 0})
+    // {q: "Acme", fascsaOrder: "Yes", size: 10, page: 0}
+    ```
+    """
+}
+fn (params: Map): Map {
+  normalize-params(params, EXCLUSION_ALIASES)
+}
+
+entities-params
+meta {
+    doc: """
+    Normalize query parameters for the SAM.gov Entity Information API v4
+    (pure). Supports exact SAM.gov parameters (`ueiSAM`, `cageCode`,
+    `legalBusinessName`, `registrationStatus`, `samRegistered`,
+    `primaryNaics`, `physicalAddressProvinceOrStateCode`,
+    `physicalAddressCountryCode`, `includeSections`, `q`, `page`, `size`) plus
+    kebab-case aliases such as `uei`, `cage-code`, `legal-business-name`,
+    `state-code`, `country-code`, and `page-size`. Clamps `size` to `1..10`, drops null/blank values, and
+    strips any `api_key`.
+
+    **Example**
+
+    ```hot
+    ::sam-gov/entities-params({uei: "ZQGGHJH74DW7", registration-status: "A", page-size: 25})
+    // {ueiSAM: "ZQGGHJH74DW7", registrationStatus: "A", size: 10}
+    ```
+    """
+}
+fn (params: Map): Map {
+  normalize-params(params, ENTITY_ALIASES)
+}
+
+// ---------------------------------------------------------------------------
+// Exclusions API v4
+// ---------------------------------------------------------------------------
+
+EXCLUSIONS_ITEMS_KEY
+meta {no-doc: true}
+"excludedEntity"
+
+exclusions-page
+meta {no-doc: true}
+fn (res: Any): Map {
+  clean scrub-page(if(is-map(res), res, {}))
+  raw-items get(clean, EXCLUSIONS_ITEMS_KEY)
+  items if(is-vec(raw-items), map(filter(raw-items, is-map), parse-exclusion), [])
+  raw-total get(clean, "totalRecords")
+  {
+    total-records: if(is-int(raw-total), raw-total, length(items)),
+    results: items,
+    links: get(clean, "links"),
+    raw: clean
+  }
+}
+
+search-exclusions
+meta {
+    doc: """
+    Search one page of SAM.gov Exclusions API v4 (`/entity-information/v4/exclusions`).
+    Returns `{total-records, results, links, raw}` where `results` is a
+    `Vec<Exclusion>` and any `api_key` in `links` is redacted.
+
+    Reads the documented v4 response `{totalRecords, excludedEntity, links}`.
+
+    Common `params`: `q`, `classification`, `exclusionName`,
+    `excludingAgencyCode`, `exclusionType`, `exclusionProgram`, `ueiSAM`,
+    `cageCode`, `npi`, `stateProvince`, `country`, `fascsaOrder`,
+    `updateDate`, `includeSections`, `page` (0-indexed, 0 to 999), `size`
+    (1 to 10).
+
+    **Example**
+
+    ```hot
+    page ::sam-gov/search-exclusions({q: "Acme", classification: "Firm", size: 5})
+    page.total-records
+    map(page.results, (r) { r.name })
+    ```
+    """
+}
+fn
+(): Map {
+  search-exclusions({}, {})
+},
+(params: Map): Map {
+  search-exclusions(params, {})
+},
+(params: Map, opts: Map): Map {
+  res ::api/call("GET", EXCLUSIONS_PATH, exclusions-params(params), opts)
+  cond {
+    is-err(res) => { res }
+    => {
+      exclusions-page(res)
+    }
+  }
+}
+
+all-exclusions
+meta {
+    doc: """
+    Paginate through SAM.gov Exclusions API v4 and return up to `limit`
+    normalized `Exclusion` records (capped at the 10,000-record synchronous
+    ceiling). Validates credentials upfront and returns the first `Err`
+    encountered.
+
+    **Example**
+
+    ```hot
+    rows ::sam-gov/all-exclusions({classification: "Firm", fascsaOrder: "Yes"}, 25)
+    length(rows)
+    ```
+    """
+}
+fn
+(params: Map, limit: Int): Vec<Exclusion> {
+  all-exclusions(params, limit, {})
+},
+(params: Map, limit: Int, opts: Map): Vec<Exclusion> {
+  cfg ::api/resolve(opts)
+  cond {
+    is-err(cfg) => { cfg }
+    => {
+      base exclusions-params(params)
+      page-size or(get(base, "size"), ::api/DEFAULT_PAGE_SIZE)
+      rows ::api/collect-pages(
+        (page, size) { ::api/call("GET", EXCLUSIONS_PATH, {...base, page: page, size: size}, opts) },
+        EXCLUSIONS_ITEMS_KEY,
+        limit,
+        page-size
+      )
+      if(is-err(rows), rows, map(filter(rows, is-map), parse-exclusion))
+    }
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Entity Information API v4
+// ---------------------------------------------------------------------------
+
+search-entities
+meta {
+    doc: """
+    Search one page of SAM.gov Entity Information API v4
+    (`/entity-information/v4/entities`). Returns
+    `{total-records, entities, links, raw}` where `entities` is a
+    `Vec<Entity>` and any `api_key` in `links` is redacted.
+
+    Common `params`: `ueiSAM`, `cageCode`, `legalBusinessName`,
+    `registrationStatus`, `samRegistered`, `primaryNaics`,
+    `physicalAddressProvinceOrStateCode`, `physicalAddressCountryCode`,
+    `includeSections`, `q`, `page` (0-indexed), `size` (1 to 10).
+
+    **Example**
+
+    ```hot
+    page ::sam-gov/search-entities({legalBusinessName: "ACME", registrationStatus: "A", size: 5})
+    page.total-records
+    map(page.entities, (e) { e.uei })
+    ```
+    """
+}
+fn
+(): Map {
+  search-entities({}, {})
+},
+(params: Map): Map {
+  search-entities(params, {})
+},
+(params: Map, opts: Map): Map {
+  res ::api/call("GET", ENTITIES_PATH, entities-params(params), opts)
+  cond {
+    is-err(res) => { res }
+    => {
+      clean scrub-page(if(is-map(res), res, {}))
+      raw-items get(clean, "entityData")
+      items if(is-vec(raw-items), map(filter(raw-items, is-map), parse-entity), [])
+      raw-total get(clean, "totalRecords")
+      {
+        total-records: if(is-int(raw-total), raw-total, length(items)),
+        entities: items,
+        links: get(clean, "links"),
+        raw: clean
+      }
+    }
+  }
+}
+
+all-entities
+meta {
+    doc: """
+    Paginate through SAM.gov Entity Information API v4 and return up to
+    `limit` normalized `Entity` records (capped at the 10,000-record
+    synchronous ceiling). Validates credentials upfront and returns the first
+    `Err` encountered.
+
+    **Example**
+
+    ```hot
+    rows ::sam-gov/all-entities({registrationStatus: "A", primaryNaics: "541512"}, 25)
+    length(rows)
+    ```
+    """
+}
+fn
+(params: Map, limit: Int): Vec<Entity> {
+  all-entities(params, limit, {})
+},
+(params: Map, limit: Int, opts: Map): Vec<Entity> {
+  cfg ::api/resolve(opts)
+  cond {
+    is-err(cfg) => { cfg }
+    => {
+      base entities-params(params)
+      page-size or(get(base, "size"), ::api/DEFAULT_PAGE_SIZE)
+      rows ::api/collect-pages(
+        (page, size) { ::api/call("GET", ENTITIES_PATH, {...base, page: page, size: size}, opts) },
+        "entityData",
+        limit,
+        page-size
+      )
+      if(is-err(rows), rows, map(filter(rows, is-map), parse-entity))
+    }
+  }
+}
+
+get-entity-by-uei
+meta {
+    doc: """
+    Look up a single SAM.gov entity by its Unique Entity Identifier (`ueiSAM`).
+    Returns the normalized `Entity`, `null` when no entity matches, or an `Err`
+    when `uei` is blank or the request fails. Pass `includeSections` (or
+    `include-sections`) in `opts` to narrow the returned sections.
+
+    **Example**
+
+    ```hot
+    entity ::sam-gov/get-entity-by-uei("ZQGGHJH74DW7")
+    if(is-some(entity), entity.legal-business-name, "Not found")
+    ```
+    """
+}
+fn
+(uei: Str): Entity? {
+  get-entity-by-uei(uei, {})
+},
+(uei: Str, opts: Map): Entity? {
+  cond {
+    not(::api/given(uei)) => { err("sam-gov: get-entity-by-uei needs a non-blank UEI") }
+    => {
+      sections or(get(opts, "includeSections"), get(opts, "include-sections"))
+      params {ueiSAM: uppercase(trim(uei)), size: 1, includeSections: sections}
+      page search-entities(params, opts)
+      cond {
+        is-err(page) => { page }
+        is-empty(page.entities) => { null }
+        => { first(page.entities) }
+      }
+    }
+  }
+}

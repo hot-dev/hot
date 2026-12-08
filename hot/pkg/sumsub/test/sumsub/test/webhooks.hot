@@ -144,7 +144,41 @@ meta ["test"] fn () {
     assert(not(::webhooks/is-final-review(pending)))
     kyt ::webhooks/parse-event({type: "applicantKytOnHold", kytTxnId: "t1", kytDataTxnId: "wd-1001", kytTxnType: "finance", reviewStatus: "onHold"})
     assert(::webhooks/is-kyt-event(kyt))
+    assert(not(::webhooks/is-travel-rule-event(kyt)), "finance KYT event is not a Travel Rule event")
     assert-eq("wd-1001", kyt.kyt-data-txn-id)
+}
+
+test-travel-rule-webhook-events
+meta ["test"] fn () {
+    created ::webhooks/parse-event({
+        type: "applicantKytTxnCreated",
+        kytTxnId: "tr-id-1",
+        kytDataTxnId: "tr-1001",
+        kytTxnType: "travelRule",
+        correlationId: "corr-1",
+        createdAtMs: "2026-11-01 12:00:00.000"
+    })
+    assert(::webhooks/is-kyt-event(created))
+    assert(::webhooks/is-travel-rule-event(created), "kytTxnType=travelRule matches even before travelRuleStatus is assigned")
+    assert-eq("applicantKytTxnCreated|tr-id-1|corr-1|2026-11-01 12:00:00.000", ::webhooks/dedupe-key(created))
+
+    changed ::webhooks/parse-event({
+        type: "applicantKytTxnDataChanged",
+        kytTxnId: "tr-id-1",
+        kytTxnType: "travelRule",
+        travelRuleStatus: "awaitingOnChainTransfer"
+    })
+    assert(::webhooks/is-travel-rule-event(changed))
+    assert-eq("awaitingOnChainTransfer", changed.travel-rule-status)
+
+    // Raw payload also works.
+    assert(::webhooks/is-travel-rule-event({type: "applicantKytTxnApproved", kytTxnType: "travelRule"}))
+    assert(::webhooks/is-travel-rule-event({type: "applicantKytTxnDataChanged", travelRuleStatus: "cancelled"}))
+
+    // Non-Travel-Rule events never match.
+    assert(not(::webhooks/is-travel-rule-event({type: "applicantReviewed", kyt-txn-type: "travelRule"})))
+    assert(not(::webhooks/is-travel-rule-event({type: "amlCaseOnHold", kyt-txn-type: "travelRule"})))
+    assert(not(::webhooks/is-travel-rule-event({type: "applicantKytTxnApproved", kyt-txn-type: "finance"})))
 }
 
 test-parse-event-garbage

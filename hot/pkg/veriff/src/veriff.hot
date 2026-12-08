@@ -1,0 +1,368 @@
+::veriff ns
+meta {
+    doc: """
+    Veriff Station REST API v1 bindings for Hot: verification session lifecycle
+    (`POST`/`PATCH`/`DELETE /v1/sessions`), decision, person, media, attempts,
+    and AML watchlist screening retrieval, binary media downloads as `Bytes`,
+    HMAC-SHA256 request signing (`X-AUTH-CLIENT` + `X-HMAC-SIGNATURE`),
+    constant-time webhook verification and event normalization, and
+    PII-redacted `HttpError` handling.
+
+    - `::veriff::sessions` — create, update, and delete sessions; fetch
+      decisions, person data, media metadata, attempts, and watchlist
+      screening; download media as `Bytes`; normalize decision codes via
+      `parse-decision`
+    - `::veriff::webhooks` — verify `X-HMAC-SIGNATURE` in constant time over
+      raw request bodies (with optional `X-AUTH-CLIENT` check), normalize
+      Decision / Full Auto / Event / Watchlist webhooks, and compute
+      `dedupe-key`
+    - `::veriff::api` — credential resolution (`veriff.api.key`,
+      `veriff.shared.secret`, optional `veriff.base.url`), `sign` and
+      `auth-headers`, PII-redacted `HttpError`, `is-retryable`, `retry-after`,
+      `compact`, `seg`, and the `call` escape hatch
+
+    **Setup**: context variables (or pass per-call `opts` on any call):
+    - `veriff.api.key`: integration public API key (`X-AUTH-CLIENT`)
+    - `veriff.shared.secret`: integration shared secret key (HMAC-SHA256
+      request signing and webhook verification)
+    - `veriff.base.url`: optional custom/regional base URL from the Veriff
+      Customer Portal (defaults to `"https://stationapi.veriff.com"`)
+
+    **Quick start**
+
+    ```hot
+    ::sessions ::veriff::sessions
+
+    session ::sessions/create-session({
+      callback: "https://example.com/kyc/done",
+      vendorData: "user-42",
+      person: {firstName: "Jane", lastName: "Doe"}
+    })
+    session.verification.url
+
+    // Later, fetch and normalize the decision
+    outcome ::sessions/parse-decision(::sessions/get-decision(session.verification.id))
+    outcome.approved
+    ```
+    """
+}
+
+::api ::veriff::api
+::sessions ::veriff::sessions
+::webhooks ::veriff::webhooks
+
+// ---------------------------------------------------------------------------
+// Constants
+// ---------------------------------------------------------------------------
+
+BASE_URL
+meta {
+    doc: """
+    Default Veriff Station REST API base URL (`"https://stationapi.veriff.com"`).
+    Alias of `::veriff::api/BASE_URL`.
+
+    **Example**
+
+    ```hot
+    ::veriff/BASE_URL  // "https://stationapi.veriff.com"
+    ```
+    """
+}
+
+::api/BASE_URL
+
+DECISION_CODES
+meta {
+    doc: """
+    Veriff verification session decision codes mapped to their status names
+    (`9001` approved, `9102` declined, `9103` resubmission_requested, `9104`
+    expired/abandoned, `9121` review). Alias of
+    `::veriff::sessions/DECISION_CODES`.
+
+    **Example**
+
+    ```hot
+    get(::veriff/DECISION_CODES, "9001")  // "approved"
+    get(::veriff/DECISION_CODES, "9102")  // "declined"
+    ```
+    """
+}
+
+::sessions/DECISION_CODES
+
+DECISION_STATUSES
+meta {
+    doc: """
+    Documented Veriff session decision statuses. Alias of
+    `::veriff::sessions/DECISION_STATUSES`.
+
+    **Example**
+
+    ```hot
+    in("approved", ::veriff/DECISION_STATUSES)  // true
+    ```
+    """
+}
+
+::sessions/DECISION_STATUSES
+
+EVENT_CODES
+meta {
+    doc: """
+    Veriff lifecycle event webhook codes (`7001` started, `7002` submitted).
+    Alias of `::veriff::webhooks/EVENT_CODES`.
+
+    **Example**
+
+    ```hot
+    get(::veriff/EVENT_CODES, "7001")  // "started"
+    ```
+    """
+}
+
+::webhooks/EVENT_CODES
+
+// ---------------------------------------------------------------------------
+// Convenience top-level re-exports
+// ---------------------------------------------------------------------------
+
+call
+meta {
+    doc: """
+    Escape hatch for any Veriff Station REST API v1 endpoint (alias of
+    `::veriff::api/call`).
+
+    **Example**
+
+    ```hot
+    ::veriff/call("GET", "/v1/attempts/att-123/media")
+    ```
+    """
+}
+
+::api/call
+
+create-session
+meta {
+    doc: """
+    Create a verification session via `POST /v1/sessions` (alias of
+    `::veriff::sessions/create-session`).
+
+    **Example**
+
+    ```hot
+    ::veriff/create-session({callback: "https://example.com/done", vendorData: "user-42"})
+    ```
+    """
+}
+
+::sessions/create-session
+
+update-session
+meta {
+    doc: """
+    Update a verification session via `PATCH /v1/sessions/{id}` (alias of
+    `::veriff::sessions/update-session`).
+
+    **Example**
+
+    ```hot
+    ::veriff/update-session("sess-123", {status: "submitted"})
+    ```
+    """
+}
+
+::sessions/update-session
+
+delete-session
+meta {
+    doc: """
+    Delete a verification session via `DELETE /v1/sessions/{id}` (alias of
+    `::veriff::sessions/delete-session`).
+
+    **Example**
+
+    ```hot
+    ::veriff/delete-session("sess-123")
+    ```
+    """
+}
+
+::sessions/delete-session
+
+get-decision
+meta {
+    doc: """
+    Fetch a session's verification decision via `GET /v1/sessions/{id}/decision`
+    (alias of `::veriff::sessions/get-decision`).
+
+    **Example**
+
+    ```hot
+    ::veriff/get-decision("sess-123")
+    ```
+    """
+}
+
+::sessions/get-decision
+
+get-person
+meta {
+    doc: """
+    Fetch extracted person details via `GET /v1/sessions/{id}/person` (alias of
+    `::veriff::sessions/get-person`).
+
+    **Example**
+
+    ```hot
+    ::veriff/get-person("sess-123")
+    ```
+    """
+}
+
+::sessions/get-person
+
+list-media
+meta {
+    doc: """
+    List session media metadata via `GET /v1/sessions/{id}/media` (alias of
+    `::veriff::sessions/list-media`).
+
+    **Example**
+
+    ```hot
+    ::veriff/list-media("sess-123")
+    ```
+    """
+}
+
+::sessions/list-media
+
+list-attempts
+meta {
+    doc: """
+    List verification attempts via `GET /v1/sessions/{id}/attempts` (alias of
+    `::veriff::sessions/list-attempts`).
+
+    **Example**
+
+    ```hot
+    ::veriff/list-attempts("sess-123")
+    ```
+    """
+}
+
+::sessions/list-attempts
+
+get-watchlist-screening
+meta {
+    doc: """
+    Fetch AML/PEP watchlist screening results via
+    `GET /v1/sessions/{id}/watchlist-screening` (alias of
+    `::veriff::sessions/get-watchlist-screening`).
+
+    **Example**
+
+    ```hot
+    ::veriff/get-watchlist-screening("sess-123")
+    ```
+    """
+}
+
+::sessions/get-watchlist-screening
+
+download-media
+meta {
+    doc: """
+    Download a media file as `Bytes` via `GET /v1/media/{mediaId}` (alias of
+    `::veriff::sessions/download-media`).
+
+    **Example**
+
+    ```hot
+    ::veriff/download-media("med-123")
+    ```
+    """
+}
+
+::sessions/download-media
+
+parse-decision
+meta {
+    doc: """
+    Normalize a Veriff verification decision into a flat outcome Map (alias of
+    `::veriff::sessions/parse-decision`).
+
+    **Example**
+
+    ```hot
+    ::veriff/parse-decision({verification: {id: "sess-1", code: 9001, status: "approved"}})
+    ```
+    """
+}
+
+::sessions/parse-decision
+
+verify-request
+meta {
+    doc: """
+    Verify an inbound Veriff webhook request's `X-HMAC-SIGNATURE` header (alias
+    of `::veriff::webhooks/verify-request`).
+
+    **Example**
+
+    ```hot
+    ::veriff/verify-request(request)
+    ```
+    """
+}
+
+::webhooks/verify-request
+
+construct-event
+meta {
+    doc: """
+    Verify an inbound Veriff webhook request and return the normalized event
+    (alias of `::veriff::webhooks/construct-event`).
+
+    **Example**
+
+    ```hot
+    ::veriff/construct-event(request)
+    ```
+    """
+}
+
+::webhooks/construct-event
+
+parse-event
+meta {
+    doc: """
+    Normalize a Veriff webhook payload into a flat event Map (alias of
+    `::veriff::webhooks/parse-event`).
+
+    **Example**
+
+    ```hot
+    ::veriff/parse-event({id: "sess-1", code: 7002, action: "submitted"})
+    ```
+    """
+}
+
+::webhooks/parse-event
+
+dedupe-key
+meta {
+    doc: """
+    Compute a deterministic deduplication key for a Veriff webhook event (alias
+    of `::veriff::webhooks/dedupe-key`).
+
+    **Example**
+
+    ```hot
+    ::veriff/dedupe-key({kind: "decision", session-id: "sess-1", code: 9001, status: "approved"})
+    ```
+    """
+}
+
+::webhooks/dedupe-key

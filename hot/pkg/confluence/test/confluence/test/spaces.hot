@@ -1,0 +1,104 @@
+::confluence::test::spaces ns
+meta ["test"]
+
+// Hermetic tests for ::confluence::spaces.
+
+::api ::atlassian::api
+::conf ::confluence
+::spaces ::confluence::spaces
+HttpResponse ::hot::http/HttpResponse
+
+test-space-paths
+meta ["test"] fn () {
+  assert-eq("/wiki/api/v2/spaces/9867790169", ::spaces/space-path("9867790169"))
+  assert-eq("/wiki/api/v2/spaces/42", ::spaces/space-path(42))
+  assert-eq("/wiki/api/v2/spaces/a%2Fb", ::spaces/space-path("a/b"))
+  assert-eq("/wiki/api/v2/spaces/9867790169/pages", ::spaces/space-pages-path("9867790169"))
+  assert-eq("/wiki/api/v2/spaces/42/pages", ::spaces/space-pages-path(42))
+}
+
+test-space-input-validation-and-auth-errors
+meta ["test"] fn () {
+  assert(is-err(::spaces/get-space("")))
+  assert(is-err(::spaces/get-space("   ")))
+  assert(is-err(::spaces/list-space-pages("")))
+  assert(is-err(::spaces/list-all-space-pages("   ")))
+  assert(is-err(::spaces/find-space-by-key("")))
+  assert(is-err(::spaces/find-space-by-key("   ")))
+
+  // Blank explicit credential in opts rejects immediately before network
+  e1 ::spaces/list-spaces({type: "global"}, {token: ""})
+  assert(is-err(e1))
+  assert(contains(err-message(e1), "token"))
+
+  e2 ::spaces/get-space("9867790169", {}, {api-token: null})
+  assert(is-err(e2))
+  assert(contains(err-message(e2), "api-token"))
+
+  e3 ::spaces/list-space-pages("9867790169", {limit: 10}, {base-url: "https://evil.example"})
+  assert(is-err(e3))
+  assert(contains(err-message(e3), "base-url"))
+
+  e4 ::spaces/find-space-by-key("ENG", {token: ""})
+  assert(is-err(e4))
+  assert(contains(err-message(e4), "token"))
+
+  // Zero max-results returns empty Vec without making network calls
+  assert-eq([], ::spaces/list-all-spaces({}, 0))
+  assert-eq([], ::spaces/list-all-space-pages("9867790169", {}, 0))
+}
+
+test-space-cursor-pagination-over-fake-fetcher
+meta ["test"] fn () {
+  // Multi-page _links.next pagination
+  space-pages {
+    "": {
+      results: [{id: "1", key: "ENG", name: "Engineering"}, {id: "2", key: "OPS", name: "Operations"}],
+      _links: {next: "/wiki/api/v2/spaces?limit=2&cursor=eyJpZCI6Mn0%3D"}
+    },
+    "eyJpZCI6Mn0=": {
+      results: [{id: "3", key: "SEC", name: "Security"}],
+      _links: {}
+    }
+  }
+
+  fetch-spaces (cursor) {
+    step ::conf/next-page-request("/wiki/api/v2/spaces", {limit: 2}, cursor)
+    assert-eq("/wiki/api/v2/spaces", step.path)
+    get(space-pages, or(get(step.query, "cursor"), ""))
+  }
+
+  all ::api/collect-cursor(fetch-spaces, "results")
+  assert-eq(["ENG", "OPS", "SEC"], map(all, %.key))
+
+  capped ::api/collect-cursor(fetch-spaces, "results", 2)
+  assert-eq(["ENG", "OPS"], map(capped, %.key))
+
+  assert-eq([], ::api/collect-cursor(fetch-spaces, "results", 0))
+
+  // Link header pagination over HttpResponse
+  link-pages {
+    "": HttpResponse({
+      status: 200,
+      headers: {Link: "<https://acme.atlassian.net/wiki/api/v2/spaces/1/pages?cursor=p2>; rel=\"next\""},
+      body: {results: [{id: "10", title: "Home"}]}
+    }),
+    "p2": HttpResponse({
+      status: 200,
+      headers: {},
+      body: {results: [{id: "11", title: "Runbook"}]}
+    })
+  }
+
+  all-pages ::api/collect-cursor((cursor) { get(link-pages, or(cursor, "")) }, "results")
+  assert-eq(["Home", "Runbook"], map(all-pages, %.title))
+
+  // Error on second page propagates immediately
+  failing (cursor) {
+    if(is-null(cursor), {results: [{id: "1"}], _links: {next: "/wiki/api/v2/spaces?cursor=bad"}}, err("atlassian: HTTP 503: unavailable"))
+  }
+
+  failed ::api/collect-cursor(failing, "results")
+  assert(is-err(failed))
+  assert(contains(err-message(failed), "unavailable"))
+}

@@ -1,0 +1,726 @@
+::jumio::webhooks ns
+meta {
+    ctx: {
+        "jumio.callback.token": {required: false},
+        "jumio.webhook.secret": {required: false},
+        "jumio.region": {required: false, secret: false}
+    },
+    doc: """
+    Jumio callback verification, event normalization, and deduplication.
+
+    **How Jumio secures callbacks.** According to Jumio's Callback Integration
+    documentation (`documentation.jumio.ai`), Jumio sends JSON `POST` callbacks
+    containing `callbackSentAt`, `userReference`, `account`, and
+    `workflowExecution`, and does **not** attach a native HMAC signature header.
+    Instead, Jumio's documented verification model is:
+
+    1. **Regional source IP allowlisting** against Jumio's official callback
+       egress IPs (`CALLBACK_IPS` for `us` / `callback.amer-1.jumio.ai`, `eu` /
+       `callback.emea-1.jumio.ai`, and `sg` / `callback.apac-1.jumio.ai`).
+    2. **Defense-in-depth shared callback token** embedded in your per-request
+       `callbackUrl` (e.g. `?token=<secret>`) or passed via a reverse proxy
+       header (`X-Jumio-Callback-Token` or `Authorization: Bearer <secret>`),
+       compared in constant time via `secure-compare`.
+    3. **Optional HMAC-SHA256 verification** (`verify-hmac`) over
+       `::hot::http/raw-body(request)` for deployments where an API gateway or
+       callback relay signs forwarded deliveries.
+    4. **Timestamp freshness & retrieval origin validation**: enforce a replay
+       window on `callbackSentAt` (default 300 seconds) and verify that
+       `workflowExecution.href` points to an official Jumio Retrieval host.
+    5. **Authoritative retrieval**: treat callbacks as notifications only —
+       acknowledge with `200 OK` and fetch decisions from the authenticated
+       Retrieval API (`::jumio::accounts/get-workflow-execution`).
+
+    `verify-request` **fails closed**: at least one verification control
+    (`token`, `secret`, `check-ip: true`, or `allowed-ips`) must be configured
+    and pass, empty/blank secrets always reject, and expired or malformed
+    `callbackSentAt` timestamps are rejected.
+    """
+}
+
+::api ::jumio::api
+::ctx ::hot::ctx
+::hash ::hot::hash
+::hmac ::hot::hmac
+::re ::hot::regex
+::time ::hot::time
+::uri ::hot::uri
+
+header ::jumio::api/header
+
+DEFAULT_TOLERANCE_SECONDS
+meta {
+    doc: """
+    Default replay-protection window for `callbackSentAt` (300 seconds in
+    either direction).
+
+    **Example**
+
+    ```hot
+    ::jumio::webhooks/DEFAULT_TOLERANCE_SECONDS  // 300
+    ```
+    """
+}
+300
+
+CALLBACK_HOSTS
+meta {
+    doc: """
+    Jumio's documented callback egress hostnames by data center region.
+
+    **Example**
+
+    ```hot
+    get(::jumio::webhooks/CALLBACK_HOSTS, "us")  // "callback.amer-1.jumio.ai"
+    ```
+    """
+}
+{
+  us: "callback.amer-1.jumio.ai",
+  eu: "callback.emea-1.jumio.ai",
+  sg: "callback.apac-1.jumio.ai"
+}
+
+CALLBACK_IPS
+meta {
+    doc: """
+    Jumio's documented callback egress IPv4 allowlists by data center region
+    (`us` / `amer-1`, `eu` / `emea-1`, `sg` / `apac-1`).
+
+    **Example**
+
+    ```hot
+    in("34.202.241.227", get(::jumio::webhooks/CALLBACK_IPS, "us"))  // true
+    ```
+    """
+}
+{
+  us: [
+    "34.202.241.227",
+    "34.226.103.119",
+    "34.226.254.127",
+    "52.8.136.236",
+    "54.177.61.57",
+    "54.183.15.212"
+  ],
+  eu: [
+    "34.253.41.236",
+    "35.157.27.193",
+    "52.48.0.25",
+    "52.57.194.92",
+    "52.58.113.86",
+    "52.209.180.134"
+  ],
+  sg: [
+    "3.0.109.121",
+    "52.76.184.73",
+    "52.77.102.92",
+    "13.238.100.17",
+    "13.238.203.238",
+    "52.64.132.26"
+  ]
+}
+
+ALL_CALLBACK_IPS
+meta {no-doc: true}
+concat(CALLBACK_IPS.us, CALLBACK_IPS.eu, CALLBACK_IPS.sg)
+
+DEFAULT_SIGNATURE_HEADER
+meta {no-doc: true}
+"x-jumio-signature"
+
+non-blank
+meta {no-doc: true}
+fn (value: Any): Str? {
+  if(is-str(value), if(is-blank(value), null, trim(value)), null)
+}
+
+// ---------------------------------------------------------------------------
+// IP allowlist, callback token, HMAC-SHA256, timestamp, and URL checks
+// ---------------------------------------------------------------------------
+
+is-allowed-ip
+meta {
+    doc: """
+    True when `ip` is in Jumio's official `CALLBACK_IPS` allowlist (for a
+    specific region `"us"`, `"eu"`, or `"sg"`, or across all three regions when
+    `region` is omitted or `null`). Fails closed on blank IPs or unknown
+    regions. Exposed for testing.
+
+    **Example**
+
+    ```hot
+    ::jumio::webhooks/is-allowed-ip("34.202.241.227", "us")  // true
+    ::jumio::webhooks/is-allowed-ip("34.202.241.227", "eu")  // false
+    ::jumio::webhooks/is-allowed-ip("203.0.113.10")  // false
+    ```
+    """
+}
+fn
+(ip: Str): Bool {
+  is-allowed-ip(ip, null)
+},
+(ip: Str, region: Str?): Bool {
+  cleaned non-blank(ip)
+  cond {
+    is-null(cleaned) => { false }
+    is-null(region) => { in(cleaned, ALL_CALLBACK_IPS) }
+    => {
+      canonical ::api/resolve-region(region)
+      cond {
+        is-err(canonical) => { false }
+        => { in(cleaned, get(CALLBACK_IPS, canonical)) }
+      }
+    }
+  }
+}
+
+client-ip
+meta {
+    doc: """
+    The caller IP of an inbound request Map: `remote-ip` when the caller
+    set it, else `ip`, which Hot resolves for every webhook request (returns
+    `null` when neither is present). Request headers such as
+    `X-Forwarded-For`, `X-Real-IP` and `CF-Connecting-IP` are never read
+    here: any sender can set them. Behind a load balancer or CDN, configure
+    `network.client-ip.trusted-proxy` and `trusted-proxies` so `ip` is taken
+    from a validated forwarding chain; without that, an IP check is only as
+    strong as the forwarding header the server accepts.
+
+    **Example**
+
+    ```hot
+    ::jumio::webhooks/client-ip({ip: "34.202.241.227", headers: {"X-Forwarded-For": "203.0.113.9"}})
+    // "34.202.241.227"
+    ```
+    """
+}
+fn (request: Map): Str? {
+  or(non-blank(get(request, "remote-ip")), non-blank(get(request, "ip")))
+}
+
+extract-request-token
+meta {no-doc: true}
+fn (request: Map): Str? {
+  hs or(get(request, "headers"), {})
+  query get(request, "query")
+  from-query-map if(is-map(query), non-blank(get(query, "token")), null)
+  url-str non-blank(get(request, "url"))
+  parsed-url if(is-some(url-str), ::uri/parse(url-str), null)
+  url-query if(and(is-some(parsed-url), not(is-err(parsed-url))), get(parsed-url, "query"), null)
+  decoded-query if(is-some(non-blank(url-query)), ::uri/decode-query(url-query), {})
+  from-url if(is-map(decoded-query), non-blank(get(decoded-query, "token")), null)
+  from-header non-blank(header(hs, "x-jumio-callback-token"))
+  auth-hdr non-blank(header(hs, "authorization"))
+  from-bearer cond {
+    and(is-some(auth-hdr), ::re/is-match(auth-hdr, "(?i)^Bearer\\s+.+$")) => {
+      non-blank(::re/replace(auth-hdr, "(?i)^Bearer\\s+", ""))
+    }
+    => { null }
+  }
+
+  or(from-header, from-bearer, from-query-map, from-url)
+}
+
+verify-callback-token
+meta {
+    doc: """
+    Verify a shared callback token in constant time using `secure-compare`.
+    Fails closed when either `provided` or `secret` is blank or `null`, and
+    masks `secret` via `::hot::ctx/mark-secret`. Exposed for testing.
+
+    **Example**
+
+    ```hot
+    ::jumio::webhooks/verify-callback-token("tok_secret_123", "tok_secret_123")  // true
+    ::jumio::webhooks/verify-callback-token("wrong", "tok_secret_123")  // false
+    ::jumio::webhooks/verify-callback-token("anything", "")  // false
+    ```
+    """
+}
+fn (provided: Any, secret: Str): Bool {
+  sec non-blank(secret)
+  cand non-blank(provided)
+  cond {
+    or(is-null(sec), is-null(cand)) => { false }
+    => {
+      ::ctx/mark-secret([sec, cand])
+      secure-compare(sec, cand)
+    }
+  }
+}
+
+verify-hmac
+meta {
+    doc: """
+    Verify an HMAC-SHA256 hex signature (optionally prefixed with `sha256=`)
+    against `raw-body` in constant time using `::hot::hmac/hmac-verify-hex`.
+    Fails closed on an empty/blank secret or signature and masks `secret` with
+    `::hot::ctx/mark-secret`. Intended for deployments where a gateway or proxy
+    signs forwarded Jumio callbacks. Exposed for testing.
+
+    **Example**
+
+    ```hot
+    body "{\"account\":{\"id\":\"acc-1\"}}"
+    sig ::hot::hmac/hmac-sha256("relay_secret", body)
+    ::jumio::webhooks/verify-hmac(sig, body, "relay_secret")  // true
+    ```
+    """
+}
+fn (signature: Str, raw-body: Str | Bytes, secret: Str): Bool {
+  sec non-blank(secret)
+  raw-sig non-blank(signature)
+  cleaned if(
+    is-some(raw-sig),
+    if(starts-with(lowercase(raw-sig), "sha256="), slice(lowercase(raw-sig), 7, length(raw-sig)), lowercase(raw-sig)),
+    ""
+  )
+  cond {
+    is-null(sec) => { false }
+    is-empty(cleaned) => { false }
+    => {
+      ::ctx/mark-secret(sec)
+      ::hmac/hmac-verify-hex(sec, raw-body, cleaned, "sha256")
+    }
+  }
+}
+
+parse-callback-timestamp
+meta {
+    doc: """
+    Parse Jumio's RFC 3339 `callbackSentAt` timestamp (e.g.
+    `"2026-06-08T12:00:00.776Z"`) into Unix epoch seconds, or `null` when
+    missing or malformed. Exposed for testing.
+
+    **Example**
+
+    ```hot
+    ::jumio::webhooks/parse-callback-timestamp("2026-06-08T12:00:00.000Z")
+    // 1780920000
+    ```
+    """
+}
+fn (callback-sent-at: Any): Int? {
+  raw non-blank(callback-sent-at)
+  cond {
+    is-null(raw) => { null }
+    not(::re/is-match(raw, "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(\\.[0-9]{1,9})?(Z|[+-][0-9]{2}:[0-9]{2})$")) => { null }
+    => {
+      inst ::time/Instant(raw)
+      if(is-err(inst), null, floor(div(::time/epoch-millis(inst), 1000)))
+    }
+  }
+}
+
+is-fresh
+meta {
+    doc: """
+    True when `callbackSentAt` parses as an RFC 3339 timestamp within
+    `tolerance-seconds` of `now` (Unix epoch seconds) in either direction.
+    Fails closed when `tolerance-seconds <= 0` or the timestamp is missing or
+    invalid. Exposed for testing.
+
+    **Example**
+
+    ```hot
+    ::jumio::webhooks/is-fresh("2026-06-08T12:00:00Z", 300, 1780920100)  // true
+    ::jumio::webhooks/is-fresh("2026-06-08T12:00:00Z", 300, 1780920500)  // false
+    ```
+    """
+}
+fn (callback-sent-at: Any, tolerance-seconds: Int, now: Int): Bool {
+  ts parse-callback-timestamp(callback-sent-at)
+  cond {
+    lte(tolerance-seconds, 0) => { false }
+    is-null(ts) => { false }
+    => { and(lte(sub(now, ts), tolerance-seconds), lte(sub(ts, now), tolerance-seconds)) }
+  }
+}
+
+url-origin
+meta {no-doc: true}
+fn (url: Str): Str? {
+  parsed ::uri/parse(url)
+  cond {
+    is-err(parsed) => { null }
+    => {
+      scheme get(parsed, "scheme")
+      host get(parsed, "host")
+      port get(parsed, "port")
+      cond {
+        or(is-null(scheme), is-null(host)) => { null }
+        is-some(port) => { `${lowercase(scheme)}://${lowercase(host)}:${port}` }
+        => { `${lowercase(scheme)}://${lowercase(host)}` }
+      }
+    }
+  }
+}
+
+is-jumio-retrieval-url
+meta {
+    doc: """
+    True when `href` is an HTTPS URL targeting Jumio's official Retrieval API
+    host for `region` (`"us"`, `"eu"`, `"sg"`), or any of the three regional
+    Retrieval hosts when `region` is omitted or `null`. Helps prevent SSRF if
+    a handler inspects `workflowExecution.href`. Exposed for testing.
+
+    **Example**
+
+    ```hot
+    ::jumio::webhooks/is-jumio-retrieval-url("https://retrieval.amer-1.jumio.ai/api/v1/accounts/acc-1/workflow-executions/wf-1", "us")
+    // true
+
+    ::jumio::webhooks/is-jumio-retrieval-url("https://evil.example.com/api/v1/accounts/acc-1", "us")
+    // false
+    ```
+    """
+}
+fn
+(href: Any): Bool {
+  is-jumio-retrieval-url(href, null)
+},
+(href: Any, region: Str?): Bool {
+  raw non-blank(href)
+  regions ::api/REGIONS
+  cond {
+    is-null(raw) => { false }
+    => {
+      origin url-origin(raw)
+      allowed cond {
+        is-null(region) => { [regions.us.retrieval, regions.eu.retrieval, regions.sg.retrieval] }
+        => {
+          canonical ::api/resolve-region(region)
+          if(is-err(canonical), [], [get(regions, canonical).retrieval])
+        }
+      }
+
+      and(is-some(origin), in(origin, allowed))
+    }
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Event parsing, request verification, and deduplication
+// ---------------------------------------------------------------------------
+
+decode-raw-body
+meta {no-doc: true}
+fn (request: Map): Any {
+  raw ::hot::http/raw-body(request)
+  text if(is-bytes(raw), Str(raw), raw)
+  cond {
+    and(is-str(text), not(is-blank(text))) => {
+      parsed from-json(text)
+      if(is-err(parsed), null, if(is-map(parsed), parsed, null))
+    }
+
+    is-map(get(request, "body")) => { get(request, "body") }
+    => { null }
+  }
+}
+
+decode-source
+meta {no-doc: true}
+fn (source: Any): Map {
+  cond {
+    is-map(source) => {
+      cond {
+        or(is-map(get(source, "workflowExecution")), is-map(get(source, "account")), is-some(get(source, "callbackSentAt"))) => { source }
+        is-some(get(source, "body-bytes")) => { decode-source(Str(get(source, "body-bytes"))) }
+        is-some(get(source, "body-raw")) => { decode-source(get(source, "body-raw")) }
+        is-map(get(source, "body")) => { decode-source(get(source, "body")) }
+        is-str(get(source, "body")) => { decode-source(get(source, "body")) }
+        => { source }
+      }
+    }
+
+    is-bytes(source) => { decode-source(Str(source)) }
+
+    is-str(source) => {
+      parsed from-json(source)
+      match parsed {
+        Result.Err => { {} }
+        Map => { decode-source(parsed) }
+        _ => { {} }
+      }
+    }
+    => { {} }
+  }
+}
+
+parse-event
+meta {
+    doc: """
+    Normalize a Jumio callback payload (`{callbackSentAt, userReference,
+    account: {id, href}, workflowExecution: {id, href, definitionKey, status}}`)
+    into a flat Map:
+
+    - `account-id`, `account-href`
+    - `workflow-execution-id`, `workflow-execution-href`
+    - `definition-key` (stringified when present)
+    - `status` (e.g. `"PROCESSED"`, `"ACQUIRED"`, `"SESSION_EXPIRED"`)
+    - `user-reference`
+    - `callback-sent-at`
+    - `raw` (original parsed payload Map)
+
+    Accepts a webhook request Map, decoded JSON Map, `Bytes`, or raw JSON `Str`.
+    Always verify the request with `verify-request` or `construct-event` before
+    acting on the payload.
+
+    **Example**
+
+    ```hot
+    ev ::jumio::webhooks/parse-event({
+      callbackSentAt: "2026-06-08T12:00:00.000Z",
+      userReference: "user-42",
+      account: {id: "acc-1"},
+      workflowExecution: {id: "wf-1", definitionKey: "10011", status: "PROCESSED"}
+    })
+    ev.account-id  // "acc-1"
+    ev.status  // "PROCESSED"
+    ```
+    """
+}
+fn (source: Any): Map {
+  raw decode-source(source)
+  acct if(is-map(get(raw, "account")), get(raw, "account"), {})
+  wfe if(is-map(get(raw, "workflowExecution")), get(raw, "workflowExecution"), {})
+  raw-def-key get(wfe, "definitionKey")
+  {
+    account-id: non-blank(get(acct, "id")),
+    account-href: non-blank(get(acct, "href")),
+    workflow-execution-id: non-blank(get(wfe, "id")),
+    workflow-execution-href: non-blank(get(wfe, "href")),
+    definition-key: if(is-some(raw-def-key), Str(raw-def-key), null),
+    status: non-blank(get(wfe, "status")),
+    user-reference: non-blank(get(raw, "userReference")),
+    callback-sent-at: non-blank(get(raw, "callbackSentAt")),
+    raw: raw
+  }
+}
+
+verify-request
+meta {
+    ctx: {
+        "jumio.callback.token": {required: false},
+        "jumio.webhook.secret": {required: false},
+        "jumio.region": {required: false, secret: false}
+    },
+    doc: """
+    Verify an inbound Jumio callback request. Always reads the raw body via
+    `::hot::http/raw-body(request)` and **fails closed** unless:
+
+    1. At least one authentication control is configured and passes:
+       - `token` (or `jumio.callback.token`): constant-time match against
+         `X-Jumio-Callback-Token`, `Authorization: Bearer ...`, or `?token=...`
+       - `secret` (or `jumio.webhook.secret`): constant-time HMAC-SHA256 of
+         `::hot::http/raw-body(request)` against `signature-header` (default
+         `X-Jumio-Signature`)
+       - `check-ip: true` (or explicit `allowed-ips` Vec): caller IP matches
+         Jumio's `CALLBACK_IPS` (for `region`, or any region when unset) or
+         `allowed-ips`. The caller IP is `opts.remote-ip`, else the request's
+         `remote-ip` or `ip` (see `client-ip`); forwarding headers on the
+         request are never trusted, and a request with no resolved IP fails
+    2. The raw JSON payload contains non-blank `account.id` and
+       `workflowExecution.id`.
+    3. `callbackSentAt` is within `tolerance-seconds` (default `300`; `<= 0`
+       rejects) of `now` (default `::hot::time/epoch-seconds()`).
+    4. If `workflowExecution.href` is present, its origin matches an official
+       Jumio Retrieval host (for `region` when specified, unless
+       `skip-href-check: true`).
+
+    Passing a blank/null `token` or `secret` in `opts` returns `false` (fails
+    closed). The 1-arity overload reads `jumio.callback.token`,
+    `jumio.webhook.secret`, and `jumio.region` from context.
+
+    **Example**
+
+    ```hot
+    jumio-callback
+    meta {webhook: {service: "jumio", path: "/jumio/callback"}, secret-headers: ["authorization", "x-jumio-callback-token", "x-jumio-signature"]}
+    fn (request) {
+      cond {
+        not(::jumio::webhooks/verify-request(request)) => {
+          ::hot::http/HttpResponse({status: 401, body: "unauthorized"})
+        }
+        => {
+          ev ::jumio::webhooks/parse-event(request)
+          ::hot::http/HttpResponse({status: 200, body: {received: true, id: ev.workflow-execution-id}})
+        }
+      }
+    }
+    ```
+    """
+}
+fn
+(request: Map): Bool {
+  ctx-opts filter-vals({
+    token: non-blank(::ctx/get("jumio.callback.token")),
+    secret: non-blank(::ctx/get("jumio.webhook.secret")),
+    region: non-blank(::ctx/get("jumio.region"))
+  }, is-some)
+  verify-request(request, ctx-opts)
+},
+(request: Map, opts: Map): Bool {
+  opt-keys keys(opts)
+  has-token in("token", opt-keys)
+  has-secret in("secret", opt-keys)
+  has-allowed-ips in("allowed-ips", opt-keys)
+  check-ip eq(get(opts, "check-ip"), true)
+
+  token-val non-blank(get(opts, "token"))
+  secret-val non-blank(get(opts, "secret"))
+  allowed-ips get(opts, "allowed-ips")
+  region non-blank(get(opts, "region"))
+  sig-header or(non-blank(get(opts, "signature-header")), DEFAULT_SIGNATURE_HEADER)
+  tolerance if(in("tolerance-seconds", opt-keys), get(opts, "tolerance-seconds"), DEFAULT_TOLERANCE_SECONDS)
+  now if(is-int(get(opts, "now")), get(opts, "now"), ::time/epoch-seconds())
+  skip-href eq(get(opts, "skip-href-check"), true)
+
+  // Fail closed on explicit blank/null credentials or missing auth controls.
+  bad-token-opt and(has-token, is-null(token-val))
+  bad-secret-opt and(has-secret, is-null(secret-val))
+  bad-ips-opt and(has-allowed-ips, or(not(is-vec(allowed-ips)), is-empty(allowed-ips)))
+  has-any-control or(is-some(token-val), is-some(secret-val), check-ip, has-allowed-ips)
+
+  cond {
+    or(bad-token-opt, bad-secret-opt, bad-ips-opt) => { false }
+    not(has-any-control) => { false }
+    not(is-int(tolerance)) => { false }
+    lte(tolerance, 0) => { false }
+    => {
+      hs or(get(request, "headers"), {})
+      raw-body ::hot::http/raw-body(request)
+
+      token-ok if(
+        is-some(token-val),
+        verify-callback-token(extract-request-token(request), token-val),
+        true
+      )
+
+      hmac-ok if(
+        is-some(secret-val),
+        verify-hmac(or(header(hs, sig-header), ""), raw-body, secret-val),
+        true
+      )
+
+      caller-ip or(non-blank(get(opts, "remote-ip")), client-ip(request))
+      ip-ok cond {
+        has-allowed-ips => { and(is-some(caller-ip), in(caller-ip, allowed-ips)) }
+        check-ip => { and(is-some(caller-ip), is-allowed-ip(caller-ip, region)) }
+        => { true }
+      }
+
+      payload decode-raw-body(request)
+      cond {
+        or(not(token-ok), not(hmac-ok), not(ip-ok)) => { false }
+        not(is-map(payload)) => { false }
+        => {
+          ev parse-event(payload)
+          href-ok cond {
+            skip-href => { true }
+            is-null(ev.workflow-execution-href) => { true }
+            => { is-jumio-retrieval-url(ev.workflow-execution-href, region) }
+          }
+
+          and(
+            is-some(ev.account-id),
+            is-some(ev.workflow-execution-id),
+            is-fresh(ev.callback-sent-at, tolerance, now),
+            href-ok
+          )
+        }
+      }
+    }
+  }
+}
+
+construct-event
+meta {
+    ctx: {
+        "jumio.callback.token": {required: false},
+        "jumio.webhook.secret": {required: false},
+        "jumio.region": {required: false, secret: false}
+    },
+    doc: """
+    Verify an inbound Jumio callback request (see `verify-request`) and return
+    the normalized event from `parse-event`, or an `Err` if verification fails
+    or the raw body is not a valid Jumio callback JSON object.
+
+    **Example**
+
+    ```hot
+    jumio-callback
+    meta {webhook: {service: "jumio", path: "/jumio/callback"}, secret-headers: ["authorization", "x-jumio-callback-token", "x-jumio-signature"]}
+    fn (request) {
+      ev ::jumio::webhooks/construct-event(request)
+      cond {
+        is-err(ev) => { ::hot::http/HttpResponse({status: 401, body: "unauthorized"}) }
+        => {
+          key ::jumio::webhooks/dedupe-key(ev)
+          ::hot::http/HttpResponse({status: 200, body: {key: key, status: ev.status}})
+        }
+      }
+    }
+    ```
+    """
+}
+fn
+(request: Map): Map {
+  ctx-opts filter-vals({
+    token: non-blank(::ctx/get("jumio.callback.token")),
+    secret: non-blank(::ctx/get("jumio.webhook.secret")),
+    region: non-blank(::ctx/get("jumio.region"))
+  }, is-some)
+  construct-event(request, ctx-opts)
+},
+(request: Map, opts: Map): Map {
+  cond {
+    not(verify-request(request, opts)) => { err("jumio: callback verification failed") }
+    => {
+      payload decode-raw-body(request)
+      if(is-map(payload), parse-event(payload), err("jumio: callback body is not valid JSON"))
+    }
+  }
+}
+
+dedupe-key
+meta {
+    doc: """
+    Compute a stable, deterministic deduplication key for idempotent handling
+    of Jumio callback retries: `jumio:{account-id}:{workflow-execution-id}:{status}`
+    (omitting absent segments), falling back to `jumio:sha256:{digest}` when no
+    workflow execution ID is present. Accepts either a normalized event from
+    `parse-event` or a raw Jumio callback payload. Pure.
+
+    **Example**
+
+    ```hot
+    ::jumio::webhooks/dedupe-key({
+      account-id: "acc-1",
+      workflow-execution-id: "wf-2",
+      status: "PROCESSED"
+    })
+    // "jumio:acc-1:wf-2:PROCESSED"
+    ```
+    """
+}
+fn (event: Any): Str {
+  normalized cond {
+    and(is-map(event), is-some(get(event, "workflow-execution-id"))) => { event }
+    is-map(event) => { parse-event(event) }
+    => { {} }
+  }
+
+  wf-id non-blank(get(normalized, "workflow-execution-id"))
+  acc-id non-blank(get(normalized, "account-id"))
+  status non-blank(get(normalized, "status"))
+  cond {
+    is-some(wf-id) => {
+      parts filter(["jumio", acc-id, wf-id, status], is-some)
+      join(parts, ":")
+    }
+    => { `jumio:sha256:${::hash/sha256(to-json(event))}` }
+  }
+}

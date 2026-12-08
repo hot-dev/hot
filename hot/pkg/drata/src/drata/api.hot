@@ -1,0 +1,1326 @@
+::drata::api ns
+meta {
+    ctx: {
+        "drata.api.key": {required: false},
+        "drata.region": {required: false, secret: false},
+        "drata.base.url": {required: false, secret: false},
+        "drata.workspace.id": {required: false, secret: false}
+    },
+    doc: """
+    Transport for the Drata Public API v2: US/EU/APAC regional host selection,
+    optional custom base URL override, Bearer token auth, JSON body compacting,
+    PII-redacted `HttpError` coercion, cursor and page-number pagination, and
+    the `call` escape hatch.
+
+    **No retries.** Nothing here retries or sleeps. Drata enforces a rate limit
+    of 500 requests per minute per unique source IP; a 429 comes back as
+    `err(HttpError)`. Check `is-retryable` and `retry-after` and let a Hot
+    handler or schedule `retry` policy back off.
+
+    **Per-call credentials.** Every API-calling function accepts an optional
+    trailing `opts` Map (or `RequestOptions`), resolved by `resolve`: `opts`
+    first, then context variables, then defaults. Nothing from `opts` is
+    written to ctx, so one run can serve many Drata tenants safely, and
+    per-call keys are masked via `::hot::ctx/mark-secret`. An `api-key` present
+    in `opts` but blank or null is always an error (never a fallback to
+    context), and a per-call `base-url` requires a per-call `api-key` so
+    context secrets never leak to a custom URL.
+    """
+}
+
+::ctx ::hot::ctx
+::uri ::hot::uri
+::re ::hot::regex
+
+is-ok-response ::hot::http/is-ok-response
+HttpRequest ::hot::http/HttpRequest
+HttpResponse ::hot::http/HttpResponse
+
+REGIONS
+meta {
+    doc: """
+    Drata Public API v2 base URLs by region (no trailing slash).
+
+    **Example**
+
+    ```hot
+    ::drata::api/REGIONS.us    // "https://public-api.drata.com/public/v2"
+    ::drata::api/REGIONS.eu    // "https://public-api.eu.drata.com/public/v2"
+    ::drata::api/REGIONS.apac  // "https://public-api.apac.drata.com/public/v2"
+    ```
+    """
+}
+{
+  us: "https://public-api.drata.com/public/v2",
+  eu: "https://public-api.eu.drata.com/public/v2",
+  apac: "https://public-api.apac.drata.com/public/v2"
+}
+
+DEFAULT_REGION
+meta {
+    doc: """
+    Default Drata API region (`"us"`).
+
+    **Example**
+
+    ```hot
+    ::drata::api/DEFAULT_REGION  // "us"
+    ```
+    """
+}
+"us"
+
+DEFAULT_WORKSPACE_ID
+meta {
+    doc: """
+    Default Drata workspace ID (`1`). Accounts without Multiple Product Support
+    use workspace `1`; multi-workspace accounts can discover IDs via
+    `::drata::personnel/list-workspaces` and configure `drata.workspace.id` or
+    pass `{workspace-id: ...}` in `opts`.
+
+    **Example**
+
+    ```hot
+    ::drata::api/DEFAULT_WORKSPACE_ID  // 1
+    ```
+    """
+}
+1
+
+DEFAULT_PAGE_SIZE
+meta {
+    doc: """
+    Default page size (`50`) for collection helpers. Matches Drata v2's default
+    cursor `size` and the maximum `limit` on page-numbered endpoints such as
+    `GET /vendors`.
+
+    **Example**
+
+    ```hot
+    ::drata::api/DEFAULT_PAGE_SIZE  // 50
+    ```
+    """
+}
+50
+
+USER_AGENT
+meta {no-doc: true}
+"hot-dev-drata/0.1.0"
+
+MAX_PAGES
+meta {no-doc: true}
+1000
+
+RETRYABLE_STATUSES
+meta {no-doc: true}
+[408, 429, 500, 502, 503, 504]
+
+SENSITIVE_KEYS
+meta {no-doc: true}
+[
+  "apikey",
+  "authorization",
+  "token",
+  "accesstoken",
+  "refreshtoken",
+  "secret",
+  "password",
+  "ssn",
+  "socialsecuritynumber",
+  "dob",
+  "dateofbirth",
+  "birthdate",
+  "email",
+  "workemail",
+  "personalemail",
+  "phone",
+  "phonenumber",
+  "fileurl",
+  "downloadurl",
+  "signedurl",
+  "presignedurl"
+]
+
+// ---------------------------------------------------------------------------
+// Redaction
+// ---------------------------------------------------------------------------
+
+redact-text
+meta {
+    doc: """
+    Mask potential PII and secrets in free text: email addresses become
+    `[redacted-email]`, Bearer tokens become `Bearer [redacted]`, and runs of
+    four or more digits (allowing spaces, dots, slashes and dashes inside, such
+    as SSNs, phone numbers and birth dates) become `[redacted]`. Exposed for
+    testing.
+
+    **Example**
+
+    ```hot
+    ::drata::api/redact-text("User jane@acme.com SSN 123-45-6789")
+    // "User [redacted-email] SSN [redacted]"
+    ```
+    """
+}
+fn (text: Str): Str {
+  text
+    |> ::re/replace-all("[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\\.[A-Za-z]{2,}", "[redacted-email]")
+    |> ::re/replace-all("Bearer\\s+[A-Za-z0-9._~+/=-]+", "Bearer [redacted]")
+    |> ::re/replace-all("[0-9][0-9 ./-]{2,}[0-9]", "[redacted]")
+}
+
+is-sensitive-key
+meta {
+    doc: """
+    True when an attribute name matches `SENSITIVE_KEYS` in any casing or
+    separator style (`email`, `work_email`, `downloadUrl`, `api-key`, `ssn`,
+    ...). Exposed for testing.
+
+    **Example**
+
+    ```hot
+    ::drata::api/is-sensitive-key("Download-URL")  // true
+    ::drata::api/is-sensitive-key("controlCode")   // false
+    ```
+    """
+}
+fn (key: Any): Bool {
+  normalized ::re/replace-all(lowercase(Str(key)), "[-_]", "")
+  in(normalized, SENSITIVE_KEYS)
+}
+
+redact
+meta {
+    doc: """
+    Recursively remove PII and secrets from a decoded response body: values
+    under sensitive keys become `"[redacted]"` and other strings are passed
+    through `redact-text`. Applied to every `HttpError`. Exposed for testing.
+
+    **Example**
+
+    ```hot
+    ::drata::api/redact({name: "Control", email: "jane@acme.com", note: "call 512-555-0100"})
+    // {name: "Control", email: "[redacted]", note: "call [redacted]"}
+    ```
+    """
+}
+fn (value: Any): Any {
+  cond {
+    is-map(value) => {
+      reduce(keys(value), (acc, k) {
+        v get(value, k)
+        assoc(acc, k, if(and(is-sensitive-key(k), is-some(v)), "[redacted]", redact(v)))
+      }, {})
+    }
+
+    is-vec(value) => { map(value, (item) { redact(item) }) }
+    is-str(value) => { redact-text(value) }
+    => { value }
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Errors
+// ---------------------------------------------------------------------------
+
+HttpError
+meta {
+    doc: """
+    A non-2xx Drata Public API v2 response.
+
+    - `status`: the HTTP status (400 validation, 401/403 auth or missing scope,
+      404 not found, 429 rate limit at 500 req/min per IP, 5xx)
+    - `code`: Drata's internal error code as a string when present, else null
+    - `error`: Drata's `error` or `name` field (e.g. `"Bad Request"`,
+      `"NotFoundException"`), else null
+    - `messages`: redacted list of detail strings from Drata's `message` field
+      (which may be a string or an array of validation strings)
+    - `retry-after`: parsed `Retry-After` header in seconds, else null
+    - `message`: one readable, PII-redacted line, e.g.
+      `"drata: HTTP 400 (Bad Request): size must not be greater than 500"`
+    - `headers`, `body`: the response, with `body` PII-redacted
+
+    Emails, Bearer tokens, sensitive fields (`email`, `ssn`, `dob`,
+    `downloadUrl`, etc.) and long digit runs are redacted from `body`,
+    `messages` and `message`, so an `HttpError` is safe to log.
+
+    **Example**
+
+    ```hot
+    e ::drata::api/HttpError(::hot::http/HttpResponse({status: 404, headers: {}, body: {statusCode: 404, name: "NotFoundException", message: "Control not found"}}))
+    e.status  // 404
+    ```
+    """
+}
+type {
+    status: Int,
+    headers: Map,
+    body: Any,
+    message: Str,
+    code: Str?,
+    error: Str?,
+    messages: Vec,
+    retry-after: Int?
+}
+
+parse-int
+meta {
+    doc: """
+    Parse an `Int` from an `Int` or a decimal-digit `Str`; null for anything
+    else. Never errs on invalid input. Exposed for testing.
+
+    **Example**
+
+    ```hot
+    ::drata::api/parse-int("42")    // 42
+    ::drata::api/parse-int("soon")  // null
+    ```
+    """
+}
+fn (value: Any): Int? {
+  cond {
+    is-int(value) => { value }
+    not(is-str(value)) => { null }
+    ::re/is-match(trim(value), "^-?[0-9]{1,15}$") => { Int(trim(value)) }
+    => { null }
+  }
+}
+
+parse-positive-int
+meta {no-doc: true}
+fn (value: Any): Int? {
+  parsed parse-int(value)
+  if(and(is-some(parsed), gt(parsed, 0)), parsed, null)
+}
+
+header-get
+meta {no-doc: true}
+fn (headers: Map, name: Str): Any {
+  target lowercase(name)
+  hit find-first(keys(headers), (k) { eq(lowercase(Str(k)), target) })
+  if(is-some(hit), get(headers, hit), null)
+}
+
+decode-body
+meta {no-doc: true}
+fn (body: Any): Any {
+  cond {
+    is-bytes(body) => {
+      parsed from-json(Str(body))
+      if(is-err(parsed), Str(body), parsed)
+    }
+
+    is-str(body) => {
+      trimmed trim(body)
+      cond {
+        or(starts-with(trimmed, "{"), starts-with(trimmed, "[")) => {
+          parsed from-json(trimmed)
+          if(is-err(parsed), body, parsed)
+        }
+        => { body }
+      }
+    }
+    => { body }
+  }
+}
+
+error-messages
+meta {
+    doc: """
+    Extract Drata's `message` detail(s) from a decoded error body as a `Vec`
+    of non-blank strings. Handles both `message: "..."` (standard Drata v2
+    exceptions) and `message: ["...", "..."]` (validation errors). Exposed for
+    testing.
+
+    **Example**
+
+    ```hot
+    ::drata::api/error-messages({statusCode: 400, message: ["size must be a positive number"]})
+    // ["size must be a positive number"]
+    ```
+    """
+}
+fn (body: Any): Vec {
+  raw if(is-map(body), get(body, "message"), null)
+  cond {
+    is-vec(raw) => {
+      filter(map(raw, (item) { if(is-str(item), trim(item), "") }), (s) { not(is-empty(s)) })
+    }
+
+    and(is-str(raw), not(is-empty(trim(raw)))) => { [trim(raw)] }
+    => { [] }
+  }
+}
+
+error-label
+meta {no-doc: true}
+fn (body: Any): Str? {
+  cond {
+    not(is-map(body)) => { null }
+    => {
+      lbl or(non-blank(get(body, "error")), non-blank(get(body, "name")))
+      if(is-some(lbl), redact-text(lbl), null)
+    }
+  }
+}
+
+error-code
+meta {no-doc: true}
+fn (body: Any): Str? {
+  raw if(is-map(body), get(body, "code"), null)
+  cond {
+    is-int(raw) => { Str(raw) }
+    is-str(raw) => { non-blank(raw) }
+    => { null }
+  }
+}
+
+error-message
+meta {
+    doc: """
+    Format a readable, PII-redacted error summary line for a non-2xx Drata
+    response: `drata: HTTP {status} ({error}): {details}`. Exposed for testing.
+
+    **Example**
+
+    ```hot
+    ::drata::api/error-message(400, {error: "Bad Request", message: ["size must not be greater than 500"]})
+    // "drata: HTTP 400 (Bad Request): size must not be greater than 500"
+    ```
+    """
+}
+fn (status: Int, body: Any): Str {
+  msgs error-messages(body)
+  label error-label(body)
+  details cond {
+    not(is-empty(msgs)) => { join(msgs, "; ") }
+    and(is-str(body), not(is-empty(trim(or(body, ""))))) => {
+      t trim(body)
+      if(gt(length(t), 200), `${slice(t, 0, 200)}...`, t)
+    }
+    => { "no error details" }
+  }
+
+  prefix if(is-some(label), `drata: HTTP ${status} (${label})`, `drata: HTTP ${status}`)
+  `${prefix}: ${redact-text(details)}`
+}
+
+HttpResponse -> HttpError
+meta {
+    doc: """
+    Coerce a non-2xx `HttpResponse` into a PII-redacted `HttpError`, decoding
+    the JSON body, extracting Drata's `code`, `error`/`name` and `message`
+    entries, and parsing `Retry-After`.
+
+    **Example**
+
+    ```hot
+    e ::drata::api/HttpError(::hot::http/HttpResponse({status: 429, headers: {"Retry-After": "12"}, body: "Too Many Requests"}))
+    e.retry-after  // 12
+    ```
+    """
+}
+fn (response: HttpResponse): HttpError {
+  headers or(response.headers, {})
+  decoded decode-body(response.body)
+  redacted redact(decoded)
+  HttpError({
+    status: response.status,
+    headers: headers,
+    body: redacted,
+    message: error-message(response.status, redacted),
+    code: error-code(decoded),
+    error: error-label(redacted),
+    messages: error-messages(redacted),
+    retry-after: parse-int(header-get(headers, "retry-after"))
+  })
+}
+
+plain-error
+meta {no-doc: true}
+fn (error-val: Result): Any {
+  payload if(is-err(error-val), err-value(error-val), error-val)
+  if(or(is-null(payload), is-str(payload)), payload, untype(payload))
+}
+
+error-status
+meta {
+    doc: """
+    Return the HTTP status of a failed call (an `HttpError` or a `Result.Err`
+    holding one), or null for transport or validation errors.
+
+    **Example**
+
+    ```hot
+    ::drata::api/error-status(err({status: 404}))              // 404
+    ::drata::api/error-status(err("connection refused"))       // null
+    ```
+    """
+}
+fn (error-val: Result): Int? {
+  payload plain-error(error-val)
+  if(is-map(payload), parse-int(get(payload, "status")), null)
+}
+
+retry-after
+meta {
+    doc: """
+    Return the `Retry-After` delay in seconds from a failed call (`HttpError`
+    or `Result.Err` carrying one), or null when absent.
+
+    **Example**
+
+    ```hot
+    ::drata::api/retry-after(err({status: 429, retry-after: 15}))  // 15
+    ::drata::api/retry-after(err({status: 500}))                   // null
+    ```
+    """
+}
+fn (error-val: Result): Int? {
+  payload plain-error(error-val)
+  cond {
+    not(is-map(payload)) => { null }
+    => {
+      direct parse-int(get(payload, "retry-after"))
+      headers get(payload, "headers")
+      or(direct, if(is-map(headers), parse-int(header-get(headers, "retry-after")), null))
+    }
+  }
+}
+
+is-retryable
+meta {
+    doc: """
+    True when a failed call is worth retrying later: HTTP 408, 429, 500, 502,
+    503, or 504.
+
+    **Example**
+
+    ```hot
+    ::drata::api/is-retryable(err({status: 429}))  // true
+    ::drata::api/is-retryable(err({status: 400}))  // false
+    ```
+    """
+}
+fn (error-val: Result): Bool {
+  status error-status(error-val)
+  and(is-some(status), in(status, RETRYABLE_STATUSES))
+}
+
+// ---------------------------------------------------------------------------
+// Region, base URL, workspace and auth resolution
+// ---------------------------------------------------------------------------
+
+RequestOptions
+meta {
+    doc: """
+    Per-request options, the optional last argument of every function that
+    calls the Drata API. A plain Map with the same keys works too.
+
+    - `api-key`: overrides `drata.api.key` for this call. Masked in call
+      records. Blank or null is an error, never a fallback to context.
+    - `region`: overrides `drata.region` (`"us"`, `"eu"`, or `"apac"`).
+    - `base-url`: overrides the resolved regional base URL (e.g. for a proxy).
+      Requires `api-key` in the same options so `drata.api.key` from context is
+      never sent to a per-call URL.
+    - `workspace-id`: overrides `drata.workspace.id` for workspace-scoped
+      endpoints (controls, evidence, monitoring tests, workspace personnel
+      search). Defaults to `1`.
+
+    **Example**
+
+    ```hot
+    opts ::drata::api/RequestOptions({api-key: ::hot::ctx/get("tenant.drata.api.key"), region: "eu", workspace-id: 2})
+    ```
+    """
+}
+type {
+    api-key: Str?,
+    region: Str?,
+    base-url: Str?,
+    workspace-id: Int?
+}
+
+non-blank
+meta {no-doc: true}
+fn (value: Any): Str? {
+  if(is-str(value), if(is-empty(trim(value)), null, trim(value)), null)
+}
+
+blank-credential
+meta {no-doc: true}
+fn (opts: Map, names: Vec): Str? {
+  find-first(names, (name) { and(in(name, keys(opts)), is-null(non-blank(get(opts, name)))) })
+}
+
+normalize-base-url
+meta {no-doc: true}
+fn (url: Str): Str {
+  ::re/replace-all(trim(url), "/+$", "")
+}
+
+is-valid-http-url
+meta {no-doc: true}
+fn (url: Str): Bool {
+  or(starts-with(url, "https://"), starts-with(url, "http://"))
+}
+
+resolve-region
+meta {
+    doc: """
+    Normalize and validate a Drata region (`"us"`, `"eu"`, or `"apac"`,
+    case-insensitive). Defaults to `"us"` when null or blank; returns an Err
+    for any unknown region. Exposed for testing.
+
+    **Example**
+
+    ```hot
+    ::drata::api/resolve-region(null)    // "us"
+    ::drata::api/resolve-region(" EU ")  // "eu"
+    is-err(::drata::api/resolve-region("uk"))  // true
+    ```
+    """
+}
+fn (configured: Str?): Str {
+  name if(is-some(configured), lowercase(trim(configured)), "")
+  cond {
+    is-empty(name) => { DEFAULT_REGION }
+    in(name, ["us", "eu", "apac"]) => { name }
+    => { err(`drata: drata.region must be "us", "eu", or "apac" (got '${configured}')`) }
+  }
+}
+
+base-url
+meta {
+    doc: """
+    Return the Drata Public API v2 base URL for a region (`"us"`, `"eu"`, or
+    `"apac"`). Returns an Err for an unknown region.
+
+    **Example**
+
+    ```hot
+    ::drata::api/base-url("us")    // "https://public-api.drata.com/public/v2"
+    ::drata::api/base-url("eu")    // "https://public-api.eu.drata.com/public/v2"
+    ::drata::api/base-url("apac")  // "https://public-api.apac.drata.com/public/v2"
+    ```
+    """
+}
+fn (region: Str): Str {
+  resolved resolve-region(region)
+  if(is-err(resolved), resolved, get(REGIONS, resolved))
+}
+
+auth-header
+meta {
+    doc: """
+    Build Drata's HTTP Bearer authorization header (`Bearer {api-key}`).
+    Exposed for testing.
+
+    **Example**
+
+    ```hot
+    ::drata::api/auth-header("drata_key_123")  // "Bearer drata_key_123"
+    ```
+    """
+}
+fn (api-key: Str): Str {
+  `Bearer ${api-key}`
+}
+
+resolve-workspace-id
+meta {no-doc: true}
+fn (opts: Map, ctx-values: Map): Int {
+  has-opt in("workspace-id", keys(opts))
+  opt-raw if(has-opt, get(opts, "workspace-id"), null)
+  ctx-raw get(ctx-values, "drata.workspace.id")
+  cond {
+    and(has-opt, is-some(opt-raw)) => {
+      parsed parse-positive-int(opt-raw)
+      if(is-some(parsed), parsed, err(`drata: workspace-id must be a positive integer (got '${opt-raw}')`))
+    }
+
+    and(is-some(ctx-raw), not(and(is-str(ctx-raw), is-empty(trim(ctx-raw))))) => {
+      parsed parse-positive-int(ctx-raw)
+      if(is-some(parsed), parsed, err(`drata: drata.workspace.id must be a positive integer (got '${ctx-raw}')`))
+    }
+
+    => { DEFAULT_WORKSPACE_ID }
+  }
+}
+
+resolve-from
+meta {
+    doc: """
+    Pure credential and endpoint resolver: returns `{api-key, region, base-url,
+    workspace-id}` from `opts` first, then `ctx-values`, then defaults.
+
+    Errors when:
+    - `api-key` is present in `opts` but blank or null (never falls back to
+      context)
+    - `base-url` is present in `opts` without a per-call `api-key` (context
+      secrets are never sent to a per-call URL)
+    - no API key is configured in `opts` or `ctx-values`
+    - `region` is not `"us"`, `"eu"`, or `"apac"`
+    - a custom `base-url` does not start with `https://` or `http://`
+    - `workspace-id` is set to a non-positive or non-integer value
+
+    Exposed for testing; `resolve` feeds it the runtime context.
+
+    **Example**
+
+    ```hot
+    ::drata::api/resolve-from({region: "eu"}, {"drata.api.key": "k"}).base-url
+    // "https://public-api.eu.drata.com/public/v2"
+
+    is-err(::drata::api/resolve-from({base-url: "https://proxy.example"}, {"drata.api.key": "k"}))
+    // true
+    ```
+    """
+}
+fn (opts: Map, ctx-values: Map): Map {
+  blank blank-credential(opts, ["api-key"])
+  opt-key non-blank(get(opts, "api-key"))
+  ctx-key non-blank(get(ctx-values, "drata.api.key"))
+  key or(opt-key, ctx-key)
+  opt-region non-blank(get(opts, "region"))
+  ctx-region non-blank(get(ctx-values, "drata.region"))
+  opt-base-url non-blank(get(opts, "base-url"))
+  ctx-base-url non-blank(get(ctx-values, "drata.base.url"))
+
+  cond {
+    is-some(blank) => {
+      err(`drata: ${blank} is in the call's opts but is blank or null. Pass a value, or leave ${blank} out to use drata.api.key.`)
+    }
+
+    and(is-some(opt-base-url), is-null(opt-key)) => {
+      err("drata: base-url is in the call's opts without api-key. Pass api-key with it. Context credentials are never sent to a per-call URL.")
+    }
+
+    is-null(key) => {
+      err("drata: drata.api.key is not set. Add your Drata API key in Context Variables, or pass {api-key: ...} in the call's opts.")
+    }
+
+    => {
+      region resolve-region(or(opt-region, ctx-region))
+      ws-id resolve-workspace-id(opts, ctx-values)
+      cond {
+        is-err(region) => { region }
+        is-err(ws-id) => { ws-id }
+        => {
+          raw-url cond {
+            is-some(opt-base-url) => { normalize-base-url(opt-base-url) }
+            is-some(opt-region) => { get(REGIONS, region) }
+            is-some(ctx-base-url) => { normalize-base-url(ctx-base-url) }
+            => { get(REGIONS, region) }
+          }
+
+          cond {
+            not(is-valid-http-url(raw-url)) => {
+              err(`drata: base-url must start with https:// or http:// (got '${raw-url}')`)
+            }
+            => { {api-key: key, region: region, base-url: raw-url, workspace-id: ws-id} }
+          }
+        }
+      }
+    }
+  }
+}
+
+resolve
+meta {
+    ctx: {
+        "drata.api.key": {required: false},
+        "drata.region": {required: false, secret: false},
+        "drata.base.url": {required: false, secret: false},
+        "drata.workspace.id": {required: false, secret: false}
+    },
+    doc: """
+    Resolve `{api-key, region, base-url, workspace-id}` for one call: `opts`
+    (a Map or `RequestOptions`) overrides context variables (see
+    `resolve-from`). Marks credentials via `::hot::ctx/mark-secret` so they are
+    masked in call records, and never writes anything to ctx.
+
+    **Example**
+
+    ```hot
+    creds ::drata::api/resolve({api-key: "tenant-key", region: "eu"})
+    creds.base-url  // "https://public-api.eu.drata.com/public/v2"
+    ```
+    """
+}
+fn
+(): Map {
+  resolve({})
+},
+(options: Any): Map {
+  opts if(is-null(options), {}, untype(options))
+  opt-key non-blank(get(opts, "api-key"))
+  ctx-key non-blank(::ctx/get("drata.api.key"))
+  if(is-some(opt-key), ::ctx/mark-secret(opt-key), null)
+  if(is-some(ctx-key), ::ctx/mark-secret(ctx-key), null)
+  resolve-from(opts, {
+    "drata.api.key": ::ctx/get("drata.api.key"),
+    "drata.region": ::ctx/get("drata.region"),
+    "drata.base.url": ::ctx/get("drata.base.url"),
+    "drata.workspace.id": ::ctx/get("drata.workspace.id")
+  })
+}
+
+// ---------------------------------------------------------------------------
+// Bodies, query strings and path segments
+// ---------------------------------------------------------------------------
+
+compact
+meta {
+    doc: """
+    Drop null values recursively through maps and vectors. `false`, `0` and
+    `""` are preserved so POST/PUT/PATCH bodies never send JSON `null` for
+    unset optional fields. Exposed for testing.
+
+    **Example**
+
+    ```hot
+    ::drata::api/compact({name: "CC1.1", notes: null, tags: [{k: "a", v: null}, null]})
+    // {name: "CC1.1", tags: [{k: "a"}]}
+    ```
+    """
+}
+fn (value: Any): Any {
+  cond {
+    is-map(value) => {
+      reduce(keys(value), (acc, k) {
+        v get(value, k)
+        if(is-null(v), acc, assoc(acc, k, compact(v)))
+      }, {})
+    }
+
+    is-vec(value) => { map(filter(value, is-some), (item) { compact(item) }) }
+    => { value }
+  }
+}
+
+query-string
+meta {
+    doc: """
+    Encode a `Map` of query parameters into `?a=1&b=2`, dropping null values.
+    `Vec` values are encoded as repeated parameters (Drata's `expand[]=controls`
+    and `ownerIds[]=1&ownerIds[]=2` style), dropping null elements and omitting
+    empty vectors. Returns `""` when nothing remains. Exposed for testing.
+
+    **Example**
+
+    ```hot
+    ::drata::api/query-string({size: 50, "expand[]": ["controls", "artifacts"], cursor: null})
+    // "?size=50&expand%5B%5D=controls&expand%5B%5D=artifacts"
+    ```
+    """
+}
+fn (params: Map): Str {
+  kept filter-vals(untype(params), is-some)
+  pairs mapcat(keys(kept), (k) {
+    v get(kept, k)
+    ek ::uri/encode(Str(k))
+    cond {
+      is-vec(v) => {
+        map(filter(v, is-some), (item) { `${ek}=${::uri/encode(Str(item))}` })
+      }
+      => { [`${ek}=${::uri/encode(Str(v))}`] }
+    }
+  })
+  if(is-empty(pairs), "", `?${join(pairs, "&")}`)
+}
+
+seg
+meta {
+    doc: """
+    Percent-encode one URL path segment (such as a workspace, control, monitor,
+    vendor, or personnel ID).
+
+    **Example**
+
+    ```hot
+    ::drata::api/seg("ctrl/1")  // "ctrl%2F1"
+    ```
+    """
+}
+fn (id: Any): Str {
+  ::uri/encode(Str(id))
+}
+
+normalize-path
+meta {no-doc: true}
+fn (path: Str): Str {
+  trimmed trim(path)
+  cond {
+    is-empty(trimmed) => { "" }
+    starts-with(trimmed, "/") => { trimmed }
+    => { `/${trimmed}` }
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Requests and escape hatch
+// ---------------------------------------------------------------------------
+
+build-request
+meta {
+    doc: """
+    Build (without sending) the `HttpRequest` for a Drata Public API v2 call.
+    A non-empty `Map` or `Vec` body is compacted and JSON-encoded with
+    `Content-Type: application/json`; otherwise no body or `Content-Type` is
+    sent. Exposed for testing.
+
+    **Example**
+
+    ```hot
+    req ::drata::api/build-request("get", "https://public-api.drata.com/public/v2/workspaces", null, "drata_key")
+    req.method                 // "GET"
+    req.headers.Authorization  // "Bearer drata_key"
+    ```
+    """
+}
+fn (method: Str, url: Str, body: Any, api-key: Str): HttpRequest {
+  payload cond {
+    is-map(body) => { compact(untype(body)) }
+    is-vec(body) => { compact(body) }
+    => { null }
+  }
+
+  has-body cond {
+    is-map(payload) => { not(is-empty(payload)) }
+    is-vec(payload) => { not(is-empty(payload)) }
+    => { false }
+  }
+
+  base {Authorization: auth-header(api-key), Accept: "application/json", User-Agent: USER_AGENT}
+  HttpRequest({
+    method: uppercase(method),
+    url: url,
+    headers: if(has-body, {...base, Content-Type: "application/json"}, base),
+    body: if(has-body, to-json(payload), "")
+  })
+}
+
+response-body
+meta {no-doc: true}
+fn (body: Any): Any {
+  cond {
+    and(is-str(body), is-empty(trim(or(body, "")))) => { null }
+    => { body }
+  }
+}
+
+send-with-creds
+meta {no-doc: true}
+fn (method: Str, path: Str, query: Map, body: Any, creds: Map): Any {
+  url `${creds.base-url}${normalize-path(path)}${query-string(query)}`
+  response ::hot::http/request(build-request(method, url, body, creds.api-key))
+  cond {
+    is-err(response) => { response }
+    is-ok-response(response) => { response-body(response.body) }
+    => { err(HttpError(response)) }
+  }
+}
+
+send
+meta {
+    doc: """
+    Send one Drata Public API v2 request: `path` is relative to `/public/v2`,
+    `query` becomes the query string, and a Map/Vec `body` becomes the
+    compacted JSON body (`null` sends no body). Returns the decoded body on
+    2xx, or an Err carrying `HttpError` (for non-2xx) or the transport error.
+
+    **Example**
+
+    ```hot
+    ws ::drata::api/send("GET", "/workspaces", {}, null, {})
+    if(is-err(ws), ::drata::api/error-status(ws), ws)
+    ```
+    """
+}
+fn (method: Str, path: Str, query: Map, body: Any, options: Map): Any {
+  creds resolve(options)
+  cond {
+    is-err(creds) => { creds }
+    => { send-with-creds(method, path, query, body, creds) }
+  }
+}
+
+workspace-send
+meta {
+    doc: """
+    Send one workspace-scoped Drata v2 request against
+    `/workspaces/{workspaceId}{suffix}`, resolving `workspace-id` from
+    `options` (`workspace-id`), `drata.workspace.id`, or `1`.
+
+    **Example**
+
+    ```hot
+    ctrl ::drata::api/workspace-send("GET", "/controls/42", {}, null, {workspace-id: 1})
+    ```
+    """
+}
+fn (method: Str, suffix: Str, query: Map, body: Any, options: Map): Any {
+  creds resolve(options)
+  cond {
+    is-err(creds) => { creds }
+    => { send-with-creds(method, `/workspaces/${seg(creds.workspace-id)}${normalize-path(suffix)}`, query, body, creds) }
+  }
+}
+
+call
+meta {
+    doc: """
+    Call any Drata Public API v2 endpoint by path (relative to `/public/v2`)
+    and return the decoded JSON, or an Err carrying `HttpError`. `params`
+    become the query string for `GET` and `DELETE` and the compacted JSON body
+    for `POST`, `PUT`, and `PATCH`. The escape hatch for endpoints without a
+    dedicated wrapper.
+
+    **Example**
+
+    ```hot
+    ::drata::api/call("GET", "/workspaces")
+    ::drata::api/call("GET", "/workspaces/1/frameworks", {size: 50})
+    ```
+    """
+}
+fn
+(method: Str, path: Str): Any {
+  call(method, path, {}, {})
+},
+(method: Str, path: Str, params: Map): Any {
+  call(method, path, params, {})
+},
+(method: Str, path: Str, params: Map, options: Map): Any {
+  m uppercase(method)
+  in-query or(eq(m, "GET"), eq(m, "DELETE"))
+  send(m, path, if(in-query, params, {}), if(in-query, null, params), options)
+}
+
+// ---------------------------------------------------------------------------
+// Pagination (page/limit/total and cursor/size)
+// ---------------------------------------------------------------------------
+
+page-items
+meta {no-doc: true}
+fn (response: Any): Vec {
+  cond {
+    not(is-map(response)) => { [] }
+    is-vec(get(response, "data")) => { get(response, "data") }
+    is-vec(get(response, "workspaces")) => { get(response, "workspaces") }
+    => { [] }
+  }
+}
+
+next-page
+meta {
+    doc: """
+    Return the next 1-indexed page number from a Drata page-numbered response
+    (`{data, page, limit, total}`), or null when no further pages remain.
+    Returns null on an empty `data` array to prevent infinite loops. Exposed
+    for testing.
+
+    **Example**
+
+    ```hot
+    ::drata::api/next-page({data: [{id: 1}], page: 1, limit: 1, total: 3}, 1)  // 2
+    ::drata::api/next-page({data: [{id: 3}], page: 3, limit: 1, total: 3}, 3)  // null
+    ```
+    """
+}
+fn
+(response: Any, current: Int): Int? {
+  next-page(response, current, 0)
+},
+(response: Any, current: Int, page-limit: Int): Int? {
+  items page-items(response)
+  cond {
+    or(not(is-map(response)), is-empty(items)) => { null }
+    => {
+      page or(parse-int(get(response, "page")), current)
+      lim or(parse-int(get(response, "limit")), if(gt(page-limit, 0), page-limit, length(items)))
+      total parse-int(get(response, "total"))
+      cond {
+        and(is-some(total), gt(lim, 0), lt(mul(page, lim), total)) => { add(page, 1) }
+        => { null }
+      }
+    }
+  }
+}
+
+next-cursor
+meta {
+    doc: """
+    Extract the next pagination cursor from a Drata v2 cursor response
+    (`{data, pagination: {cursor}}` or `{nextCursor}`), returning null when no
+    cursor remains. Exposed for testing.
+
+    **Example**
+
+    ```hot
+    ::drata::api/next-cursor({data: [{id: 1}], pagination: {cursor: "abc"}})  // "abc"
+    ::drata::api/next-cursor({data: [{id: 1}], pagination: {cursor: null}})   // null
+    ```
+    """
+}
+fn (response: Any): Str? {
+  cond {
+    not(is-map(response)) => { null }
+    => {
+      pag get(response, "pagination")
+      from-pag if(is-map(pag), non-blank(get(pag, "cursor")), null)
+      or(from-pag, non-blank(get(response, "nextCursor")))
+    }
+  }
+}
+
+list-page
+meta {
+    doc: """
+    GET one page of a Drata list endpoint with `params` as query parameters.
+
+    **Example**
+
+    ```hot
+    page ::drata::api/list-page("/vendors", {page: 1, limit: 20})
+    ```
+    """
+}
+fn
+(path: Str, params: Map): Any {
+  list-page(path, params, {})
+},
+(path: Str, params: Map, options: Map): Any {
+  send("GET", path, params, null, options)
+}
+
+collect-pages
+meta {
+    doc: """
+    Follow 1-indexed page numbers over `{data, page, limit, total}` responses,
+    concatenating each page's items until `max-items`, the final page, an empty
+    page, or `MAX_PAGES`. `fetch` takes a page number (`Int`) and returns one
+    response Map; the first Err is returned immediately. Exposed for testing.
+
+    **Example**
+
+    ```hot
+    ::drata::api/collect-pages((n) { {data: [n], page: n, limit: 1, total: 3} }, 1, 10, [])
+    // [1, 2, 3]
+    ```
+    """
+}
+fn (fetch: Fn, page-number: Int, max-items: Int, acc: Vec): Vec {
+  cond {
+    lte(max-items, 0) => { [] }
+    => {
+      page fetch(page-number)
+      cond {
+        is-err(page) => { page }
+        => {
+          items page-items(page)
+          combined concat(acc, items)
+          next next-page(page, page-number)
+          cond {
+            gte(length(combined), max-items) => { slice(combined, 0, max-items) }
+            is-empty(items) => { combined }
+            is-null(next) => { combined }
+            gte(page-number, MAX_PAGES) => { combined }
+            => { collect-pages(fetch, next, max-items, combined) }
+          }
+        }
+      }
+    }
+  }
+}
+
+collect-cursor-loop
+meta {no-doc: true}
+fn (fetch: Fn, cursor: Str?, max-items: Int, acc: Vec, pages: Int): Vec {
+  page fetch(cursor)
+  cond {
+    is-err(page) => { page }
+    => {
+      items page-items(page)
+      combined concat(acc, items)
+      next next-cursor(page)
+      cond {
+        gte(length(combined), max-items) => { slice(combined, 0, max-items) }
+        is-empty(items) => { combined }
+        is-null(next) => { combined }
+        eq(next, cursor) => { combined }
+        gte(pages, MAX_PAGES) => { combined }
+        => { collect-cursor-loop(fetch, next, max-items, combined, add(pages, 1)) }
+      }
+    }
+  }
+}
+
+collect-cursor
+meta {
+    doc: """
+    Follow `pagination.cursor` tokens over Drata v2 cursor-paginated responses,
+    concatenating each page's items until `max-items`, a null cursor, a
+    repeated cursor, an empty page, or `MAX_PAGES`. `fetch` takes the cursor
+    (`Str?`, `null` for the first page) and returns one response Map; the first
+    Err is returned immediately. Exposed for testing.
+
+    **Example**
+
+    ```hot
+    ::drata::api/collect-cursor((c) {
+      if(is-null(c), {data: ["a"], pagination: {cursor: "p2"}}, {data: ["b"], pagination: {cursor: null}})
+    }, null, 10, [])
+    // ["a", "b"]
+    ```
+    """
+}
+fn (fetch: Fn, cursor: Str?, max-items: Int, acc: Vec): Vec {
+  cond {
+    lte(max-items, 0) => { [] }
+    => { collect-cursor-loop(fetch, cursor, max-items, acc, 1) }
+  }
+}
+
+collect
+meta {
+    doc: """
+    Collect up to `max-items` records from a page-numbered Drata endpoint
+    (`page` and `limit`, response `{data, page, limit, total}`), transparently
+    continuing with cursor pagination if the response returns
+    `pagination.cursor`.
+
+    **Example**
+
+    ```hot
+    vendors ::drata::api/collect("/vendors", {limit: 50}, 200)
+    ```
+    """
+}
+fn
+(path: Str, params: Map, max-items: Int): Vec {
+  collect(path, params, max-items, {})
+},
+(path: Str, params: Map, max-items: Int, options: Map): Vec {
+  cond {
+    lte(max-items, 0) => { [] }
+    => {
+      clean untype(params)
+      start-page or(parse-positive-int(get(clean, "page")), 1)
+      page-limit or(parse-positive-int(get(clean, "limit")), DEFAULT_PAGE_SIZE)
+      first-page list-page(path, {...clean, page: start-page, limit: page-limit}, options)
+      cond {
+        is-err(first-page) => { first-page }
+        => {
+          items page-items(first-page)
+          c next-cursor(first-page)
+          nxt next-page(first-page, start-page, page-limit)
+          cond {
+            gte(length(items), max-items) => { slice(items, 0, max-items) }
+            is-empty(items) => { items }
+            is-some(c) => {
+              collect-cursor-loop((cur) {
+                list-page(path, assoc(delete(clean, "page"), "cursor", cur), options)
+              }, c, max-items, items, 2)
+            }
+
+            is-some(nxt) => {
+              collect-pages((n) {
+                list-page(path, {...clean, page: n, limit: page-limit}, options)
+              }, nxt, max-items, items)
+            }
+            => { items }
+          }
+        }
+      }
+    }
+  }
+}
+
+collect-all
+meta {
+    doc: """
+    Collect up to `max-items` records from a Drata Public API v2 endpoint using
+    cursor pagination (`cursor` and `size`, response `{data, pagination:
+    {cursor}}`), automatically falling back to page-number pagination if the
+    endpoint returns `{data, page, limit, total}`.
+
+    **Example**
+
+    ```hot
+    people ::drata::api/collect-all("/personnel", {size: 50}, 200)
+    ```
+    """
+}
+fn
+(path: Str, params: Map, max-items: Int): Vec {
+  collect-all(path, params, max-items, {})
+},
+(path: Str, params: Map, max-items: Int, options: Map): Vec {
+  cond {
+    lte(max-items, 0) => { [] }
+    => {
+      clean untype(params)
+      start-cursor non-blank(get(clean, "cursor"))
+      base delete(clean, "cursor")
+      page-size or(parse-positive-int(get(base, "size")), parse-positive-int(get(base, "limit")), DEFAULT_PAGE_SIZE)
+      has-page is-some(parse-positive-int(get(base, "page")))
+      first-query if(has-page, {...base, limit: page-size}, {...delete(base, "limit"), size: page-size})
+      req-query if(is-some(start-cursor), assoc(first-query, "cursor", start-cursor), first-query)
+      first-page list-page(path, req-query, options)
+      cond {
+        is-err(first-page) => { first-page }
+        => {
+          items page-items(first-page)
+          c next-cursor(first-page)
+          start-page or(parse-positive-int(get(base, "page")), 1)
+          nxt next-page(first-page, start-page, page-size)
+          cond {
+            gte(length(items), max-items) => { slice(items, 0, max-items) }
+            is-empty(items) => { items }
+            and(is-some(c), ne(c, start-cursor)) => {
+              collect-cursor-loop((cur) {
+                list-page(path, assoc(first-query, "cursor", cur), options)
+              }, c, max-items, items, 2)
+            }
+
+            is-some(nxt) => {
+              collect-pages((n) {
+                list-page(path, {...delete(base, "size"), page: n, limit: page-size}, options)
+              }, nxt, max-items, items)
+            }
+            => { items }
+          }
+        }
+      }
+    }
+  }
+}
+
+workspace-collect
+meta {
+    doc: """
+    Collect up to `max-items` records from a workspace-scoped Drata v2 endpoint
+    (`/workspaces/{workspaceId}{suffix}`), resolving `workspace-id` from
+    `options`, `drata.workspace.id`, or `1`.
+
+    **Example**
+
+    ```hot
+    controls ::drata::api/workspace-collect("/controls", {size: 50}, 200, {workspace-id: 1})
+    ```
+    """
+}
+fn (suffix: Str, params: Map, max-items: Int, options: Map): Vec {
+  cond {
+    lte(max-items, 0) => { [] }
+    => {
+      creds resolve(options)
+      cond {
+        is-err(creds) => { creds }
+        => { collect-all(`/workspaces/${seg(creds.workspace-id)}${normalize-path(suffix)}`, params, max-items, options) }
+      }
+    }
+  }
+}

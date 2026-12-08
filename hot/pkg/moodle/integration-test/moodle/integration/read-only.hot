@@ -1,0 +1,49 @@
+::moodle::integration ns
+meta ["test"]
+
+// =============================================================================
+// Integration smoke tests (live Moodle, read-only)
+// =============================================================================
+// Requires env vars: MOODLE_TOKEN and MOODLE_BASE_URL (e.g. https://lms.example.edu).
+// Every test only reads; when credentials are unset each test records a skip
+// and passes.
+
+::ctx ::moodle::integration::ctx
+::lms ::moodle
+
+test-site-info
+meta ["test"] fn () {
+    cond {
+        not(::ctx/configured()) => { ::ctx/skip("MOODLE_TOKEN / MOODLE_BASE_URL not set") }
+        => {
+            info ::lms/site-info()
+            assert(is-map(info), "site-info returns a map")
+            assert(is-str(info.sitename), "site-info includes sitename")
+        }
+    }
+}
+
+test-list-courses-and-categories
+meta ["test"] fn () {
+    cond {
+        not(::ctx/configured()) => { ::ctx/skip("MOODLE_TOKEN / MOODLE_BASE_URL not set") }
+        => {
+            courses ::lms/list-courses()
+            assert(is-vec(courses), "list-courses returns a vector")
+
+            cats ::lms/list-categories()
+            assert(is-vec(cats), "list-categories returns a vector")
+        }
+    }
+}
+
+test-list-cohorts
+meta ["test"] fn () {
+    cond {
+        not(::ctx/configured()) => { ::ctx/skip("MOODLE_TOKEN / MOODLE_BASE_URL not set") }
+        => {
+            cohorts ::lms/list-cohorts()
+            assert(is-vec(cohorts), "list-cohorts returns a vector")
+        }
+    }
+}

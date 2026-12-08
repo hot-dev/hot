@@ -1,0 +1,1209 @@
+::sift::api ns
+meta {
+    ctx: {
+        "sift.api.key": {required: false},
+        "sift.account.id": {required: false, secret: false},
+        "sift.base.url": {required: false, secret: false}
+    },
+    doc: """
+    Transport for the Sift REST API (`https://api.sift.com`).
+
+    Supports all Sift authentication modes:
+    - **v205 body auth** (`"body"`): injects `"$api_key"` into the JSON body
+      (Events API `POST /v205/events` and Labels API `POST /v205/users/{userId}/labels`).
+    - **v205 query auth** (`"query"`): appends `api_key` to the query string
+      (Score API `GET /v205/score/{userId}`, `GET /v205/users/{userId}/score`,
+      and Labels API `DELETE /v205/users/{userId}/labels`).
+    - **v3 / Rescore Basic auth** (`"basic"`): sends HTTP Basic auth
+      (`Authorization: Basic base64("{api-key}:")`) for Decisions API v3,
+      Workflows API v3, and Score rescore (`POST /v205/users/{userId}/score`).
+
+    **Errors and redaction.** Both non-2xx HTTP responses and v205 HTTP 200
+    responses with a non-zero Sift `status` code become `Err(HttpError)`.
+    API keys (`$api_key`, `api_key=...`, Basic/Bearer tokens), echoed `request`
+    bodies, emails, and PII digit runs are redacted from `HttpError` bodies,
+    headers, messages, and transport errors.
+
+    **No silent retries.** Nothing in this package retries or sleeps. Check
+    `is-retryable` (HTTP 408, 429, 500, 502, 503, 504 or transient Sift v205
+    status codes `-3`, `-4`, `60`) and `retry-after`, and let a handler or
+    schedule retry policy back off.
+
+    **Per-call credentials.** Every API-calling function accepts an optional
+    trailing `opts` Map (`api-key`, `account-id`, `base-url`), resolved by
+    `resolve`: `opts` wins over context variables, and nothing is written to
+    ctx. A blank or null explicit credential in `opts` returns `Err` and never
+    falls back to context. A per-call `base-url` requires a per-call `api-key`
+    so context secrets are never sent to a custom URL.
+    """
+}
+
+::ctx ::hot::ctx
+::uri ::hot::uri
+::re ::hot::regex
+::b64 ::hot::base64
+
+is-ok-response ::hot::http/is-ok-response
+HttpRequest ::hot::http/HttpRequest
+HttpResponse ::hot::http/HttpResponse
+
+BASE_URL
+meta {
+    doc: """
+    Default Sift REST API base URL (no trailing slash).
+
+    **Example**
+
+    ```hot
+    ::sift::api/BASE_URL  // "https://api.sift.com"
+    ```
+    """
+}
+"https://api.sift.com"
+
+USER_AGENT
+meta {
+    doc: """
+    User-Agent header sent on every outgoing Sift API request.
+
+    **Example**
+
+    ```hot
+    ::sift::api/USER_AGENT  // "hot-dev-sift/0.1.0"
+    ```
+    """
+}
+"hot-dev-sift/0.1.0"
+
+MAX_PAGES
+meta {
+    doc: """
+    Safety limit on page fetches for `collect-pages` so a misbehaving pagination
+    loop cannot run unbounded.
+
+    **Example**
+
+    ```hot
+    ::sift::api/MAX_PAGES  // 1000
+    ```
+    """
+}
+1000
+
+RETRYABLE_STATUSES
+meta {
+    doc: """
+    HTTP status codes considered transient and safe for a caller or handler
+    retry policy to retry: 408, 429, 500, 502, 503, and 504.
+
+    **Example**
+
+    ```hot
+    in(429, ::sift::api/RETRYABLE_STATUSES)  // true
+    ```
+    """
+}
+[408, 429, 500, 502, 503, 504]
+
+RETRYABLE_SIFT_STATUSES
+meta {
+    doc: """
+    Sift v205 application-level `status` codes that indicate a transient server
+    or rate-limit condition: `-3` (timeout), `-4` (service unavailable), and
+    `60` (rate limited).
+
+    **Example**
+
+    ```hot
+    in(60, ::sift::api/RETRYABLE_SIFT_STATUSES)  // true
+    ```
+    """
+}
+[-3, -4, 60]
+
+// Normalized (lowercase with `$`, `-`, `_` stripped) field names redacted from HttpError.
+SENSITIVE_KEYS
+meta {no-doc: true}
+[
+  "apikey",
+  "secret",
+  "password",
+  "passwordhash",
+  "token",
+  "authorization",
+  "cookie",
+  "setcookie",
+  "xsiftsciencesignature",
+  "request",
+  "useremail",
+  "email",
+  "emailaddress",
+  "phone",
+  "phonenumber",
+  "billingaddress",
+  "shippingaddress",
+  "address",
+  "address1",
+  "address2",
+  "ssn",
+  "socialsecuritynumber",
+  "tin",
+  "dob",
+  "dateofbirth",
+  "birthdate",
+  "cardnumber",
+  "cardbin",
+  "cardlast4",
+  "cvv",
+  "securitycode",
+  "accountnumber",
+  "routingnumber",
+  "bankaccount",
+  "iban",
+  "ip",
+  "ipaddress"
+]
+
+SENSITIVE_HEADERS
+meta {no-doc: true}
+["authorization", "cookie", "set-cookie", "x-api-key", "x-sift-science-signature"]
+
+// ---------------------------------------------------------------------------
+// Basic helpers
+// ---------------------------------------------------------------------------
+
+non-blank
+meta {no-doc: true}
+fn (value: Any): Str? {
+  if(is-str(value), if(is-empty(trim(value)), null, trim(value)), null)
+}
+
+strip-trailing-slashes
+meta {no-doc: true}
+fn (url: Str): Str {
+  ::re/replace(trim(url), "/+$", "")
+}
+
+header
+meta {
+    doc: """
+    Case-insensitive lookup of `name` in an HTTP `headers` Map. Returns the
+    trimmed string value when present, or `null` when absent.
+
+    **Example**
+
+    ```hot
+    ::sift::api/header({"Retry-After": "12"}, "retry-after")  // "12"
+    ::sift::api/header({}, "retry-after")  // null
+    ```
+    """
+}
+fn (headers: Any, name: Str): Str? {
+  cond {
+    not(is-map(headers)) => { null }
+    => {
+      target lowercase(trim(name))
+      found find-first(keys(headers), (k) { eq(lowercase(Str(k)), target) })
+      cond {
+        is-null(found) => { null }
+        => {
+          val get(headers, found)
+          if(is-null(val), null, trim(Str(val)))
+        }
+      }
+    }
+  }
+}
+
+parse-int
+meta {
+    doc: """
+    Parse an `Int` from an `Int` or decimal-digit `Str`; returns `null` for
+    anything else without failing.
+
+    **Example**
+
+    ```hot
+    ::sift::api/parse-int("42")  // 42
+    ::sift::api/parse-int("soon")  // null
+    ```
+    """
+}
+fn (value: Any): Int? {
+  cond {
+    is-int(value) => { value }
+    not(is-str(value)) => { null }
+    ::re/is-match(trim(value), "^-?[0-9]{1,15}$") => { Int(trim(value)) }
+    => { null }
+  }
+}
+
+// ---------------------------------------------------------------------------
+// PII & secret redaction
+// ---------------------------------------------------------------------------
+
+redact-url
+meta {
+    doc: """
+    Redact `api_key` (or `$api_key`) query parameters from a URL string so
+    v205 query-authenticated endpoints never leak credentials in logs or errors.
+
+    **Example**
+
+    ```hot
+    ::sift::api/redact-url("https://api.sift.com/v205/score/u1?api_key=secret123&abuse_types=payment_abuse")
+    // "https://api.sift.com/v205/score/u1?api_key=[redacted]&abuse_types=payment_abuse"
+    ```
+    """
+}
+fn (url: Str): Str {
+  ::re/replace-all(url, "(?:\\$)?api_key=[^&\\s\"'<>]+", "api_key=[redacted]")
+}
+
+redact-text
+meta {
+    doc: """
+    Mask Sift API keys (`api_key=...`, `"$api_key":"..."`), Basic/Bearer
+    authorization tokens, email addresses, and long digit runs (cards, phones,
+    SSNs, birth dates) in free text so `HttpError` messages and transport
+    errors are safe to log. Preserves 2- and 3-digit status codes.
+
+    **Example**
+
+    ```hot
+    ::sift::api/redact-text("Bad key api_key=sk_live_99 for jane@acme.com")
+    // "Bad key api_key=[redacted] for [redacted-email]"
+    ```
+    """
+}
+fn (msg: Str): Str {
+  msg
+    |> ::re/replace-all("(?:\\$)?api_key=[^&\\s\"'<>]+", "api_key=[redacted]")
+    |> ::re/replace-all("\"(?:\\$)?api_key\"\\s*:\\s*\"[^\"]*\"", "\"api_key\":\"[redacted]\"")
+    |> ::re/replace-all("(?i)(?:Basic|Bearer)\\s+[A-Za-z0-9+/=._-]+", "[redacted-auth]")
+    |> ::re/replace-all("[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\\.[A-Za-z]{2,}", "[redacted-email]")
+    |> ::re/replace-all("\\+?[0-9][0-9 ./-]{2,}[0-9]", "[redacted]")
+}
+
+is-sensitive-key
+meta {
+    doc: """
+    True when `key` names a Sift credential, echoed `request` payload, or PII
+    field in any casing or punctuation (`$api_key`, `api_key`, `$user_email`,
+    `$billing_address`, `ssn`, `request`, ...).
+
+    **Example**
+
+    ```hot
+    ::sift::api/is-sensitive-key("$api_key")  // true
+    ::sift::api/is-sensitive-key("$user_email")  // true
+    ::sift::api/is-sensitive-key("error_message")  // false
+    ```
+    """
+}
+fn (key: Any): Bool {
+  normalized lowercase(Str(key))
+    |> ::re/replace-all("[\\$\\-_]", "")
+  in(normalized, SENSITIVE_KEYS)
+}
+
+redact
+meta {
+    doc: """
+    Recursively redact credentials, echoed request bodies, and PII from a
+    decoded error payload: values under sensitive keys become `"[redacted]"`,
+    and other strings pass through `redact-text`.
+
+    **Example**
+
+    ```hot
+    ::sift::api/redact({status: 51, error_message: "Invalid API key", "$api_key": "secret", request: "{\"$api_key\":\"secret\"}"})
+    // {status: 51, error_message: "Invalid API key", "$api_key": "[redacted]", request: "[redacted]"}
+    ```
+    """
+}
+fn (value: Any): Any {
+  cond {
+    is-map(value) => {
+      reduce(keys(value), (acc, k) {
+        v get(value, k)
+        assoc(acc, k, if(and(is-sensitive-key(k), is-some(v)), "[redacted]", redact(v)))
+      }, {})
+    }
+
+    is-vec(value) => { map(value, (item) { redact(item) }) }
+    is-str(value) => { redact-text(value) }
+    => { value }
+  }
+}
+
+redact-headers
+meta {no-doc: true}
+fn (headers: Any): Map {
+  cond {
+    not(is-map(headers)) => { {} }
+    => {
+      reduce(keys(headers), (acc, k) {
+        low lowercase(Str(k))
+        v get(headers, k)
+        safe if(and(in(low, SENSITIVE_HEADERS), is-some(v)), "[redacted]", v)
+        assoc(acc, k, safe)
+      }, {})
+    }
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Errors
+// ---------------------------------------------------------------------------
+
+HttpError
+meta {
+    doc: """
+    A failed Sift API response (either a non-2xx HTTP status or a v205 response
+    carrying a non-zero Sift `status` code), with API keys, echoed request
+    payloads, and PII redacted.
+
+    - `status`: HTTP status code (e.g. 200 for v205 app-level error, 400, 401, 404, 429, 500)
+    - `sift-status`: Sift v205 non-zero integer status code (`51`, `60`, `-3`, ...), or `null`
+    - `error-code`: Sift v3 `error` identifier (e.g. `"invalid_request"`, `"not_found"`), or `null`
+    - `description`: redacted `error_message` (v205) or `description` (v3), or `null`
+    - `headers`, `body`: redacted response headers and decoded body
+    - `message`: concise one-line summary safe to log
+    - `retry-after`: parsed `Retry-After` delay in seconds, or `null`
+
+    **Example**
+
+    ```hot
+    resp ::hot::http/HttpResponse({status: 400, headers: {}, body: {status: 51, error_message: "Invalid API key"}})
+    e ::sift::api/HttpError(resp)
+    e.sift-status  // 51
+    e.message  // "sift: HTTP 400 (status 51): Invalid API key"
+    ```
+    """
+}
+type {
+    status: Int,
+    sift-status: Int?,
+    error-code: Str?,
+    description: Str?,
+    headers: Map,
+    body: Any,
+    message: Str,
+    retry-after: Int?
+}
+
+decode-body
+meta {no-doc: true}
+fn (body: Any): Any {
+  cond {
+    is-bytes(body) => {
+      raw Str(body)
+      trimmed trim(raw)
+      cond {
+        or(starts-with(trimmed, "{"), starts-with(trimmed, "[")) => {
+          parsed from-json(trimmed)
+          if(is-err(parsed), raw, parsed)
+        }
+        => { raw }
+      }
+    }
+
+    is-str(body) => {
+      trimmed trim(body)
+      cond {
+        or(starts-with(trimmed, "{"), starts-with(trimmed, "[")) => {
+          parsed from-json(trimmed)
+          if(is-err(parsed), body, parsed)
+        }
+        => { body }
+      }
+    }
+    => { body }
+  }
+}
+
+sift-status-code
+meta {
+    doc: """
+    Extract Sift's v205 integer `status` field from a decoded response body,
+    or `null` when absent or not an integer.
+
+    **Example**
+
+    ```hot
+    ::sift::api/sift-status-code({status: 0, error_message: "OK"})  // 0
+    ::sift::api/sift-status-code({status: 51, error_message: "Invalid API key"})  // 51
+    ::sift::api/sift-status-code({error: "not_found"})  // null
+    ```
+    """
+}
+fn (body: Any): Int? {
+  raw if(is-map(body), get(body, "status"), null)
+  if(is-int(raw), raw, null)
+}
+
+is-sift-error-body
+meta {
+    doc: """
+    True when `body` is a Sift v205 response object carrying a non-zero integer
+    `status` code (which Sift can return even with HTTP 200).
+
+    **Example**
+
+    ```hot
+    ::sift::api/is-sift-error-body({status: 0, error_message: "OK"})  // false
+    ::sift::api/is-sift-error-body({status: 51, error_message: "Invalid API key"})  // true
+    ```
+    """
+}
+fn (body: Any): Bool {
+  code sift-status-code(body)
+  and(is-some(code), ne(code, 0))
+}
+
+extract-error-description
+meta {no-doc: true}
+fn (body: Any): Str? {
+  cond {
+    is-map(body) => {
+      or(
+        non-blank(get(body, "error_message")),
+        or(non-blank(get(body, "description")), non-blank(get(body, "message")))
+      )
+    }
+
+    is-str(body) => {
+      trimmed non-blank(body)
+      cond {
+        is-null(trimmed) => { null }
+        gt(length(trimmed), 200) => { `${slice(trimmed, 0, 200)}...` }
+        => { trimmed }
+      }
+    }
+
+    => { null }
+  }
+}
+
+error-message
+meta {
+    doc: """
+    Format a concise, redacted one-line message for a Sift API error from HTTP
+    `status`, optional v205 `sift-status`, optional v3 `error-code`, and
+    optional `description`.
+
+    **Example**
+
+    ```hot
+    ::sift::api/error-message(400, 51, null, "Invalid API key")
+    // "sift: HTTP 400 (status 51): Invalid API key"
+
+    ::sift::api/error-message(404, null, "not_found", "Decision does not exist")
+    // "sift: HTTP 404 (not_found): Decision does not exist"
+    ```
+    """
+}
+fn (status: Int, sift-status: Int?, error-code: Str?, description: Str?): Str {
+  tag cond {
+    and(is-some(sift-status), is-some(error-code)) => { ` (status ${sift-status}, ${error-code})` }
+    is-some(sift-status) => { ` (status ${sift-status})` }
+    is-some(error-code) => { ` (${error-code})` }
+    => { "" }
+  }
+
+  detail if(is-some(non-blank(description)), redact-text(trim(description)), "no error details")
+  `sift: HTTP ${status}${tag}: ${detail}`
+}
+
+HttpResponse -> HttpError
+meta {
+    doc: """
+    Coerce a failed Sift `HttpResponse` (non-2xx or v205 non-zero `status`)
+    into a redacted `HttpError`.
+
+    **Example**
+
+    ```hot
+    resp ::hot::http/HttpResponse({status: 404, headers: {}, body: {error: "not_found", description: "Decision not found"}})
+    e ::sift::api/HttpError(resp)
+    e.error-code  // "not_found"
+    ```
+    """
+}
+fn (response: HttpResponse): HttpError {
+  headers or(response.headers, {})
+  decoded decode-body(response.body)
+  raw-sift-status sift-status-code(decoded)
+  app-status if(and(is-some(raw-sift-status), ne(raw-sift-status, 0)), raw-sift-status, null)
+  raw-code if(is-map(decoded), non-blank(get(decoded, "error")), null)
+  safe-code if(is-some(raw-code), redact-text(raw-code), null)
+  raw-desc extract-error-description(decoded)
+  safe-desc if(is-some(raw-desc), redact-text(raw-desc), null)
+  safe-body redact(decoded)
+  safe-headers redact-headers(headers)
+  ra parse-int(header(headers, "retry-after"))
+  HttpError({
+    status: response.status,
+    sift-status: app-status,
+    error-code: safe-code,
+    description: safe-desc,
+    headers: safe-headers,
+    body: safe-body,
+    message: error-message(response.status, app-status, safe-code, safe-desc),
+    retry-after: if(and(is-some(ra), gte(ra, 0)), ra, null)
+  })
+}
+
+plain-map
+meta {no-doc: true}
+fn (value: Any): Map {
+  cond {
+    not(is-map(value)) => { {} }
+    => { reduce(keys(value), (acc, k) { assoc(acc, k, get(value, k)) }, {}) }
+  }
+}
+
+plain-error
+meta {no-doc: true}
+fn (error: Result): Any {
+  payload if(is-err(error), err-value(error), error)
+  if(is-map(payload), plain-map(payload), payload)
+}
+
+error-status
+meta {
+    doc: """
+    HTTP status code from an `HttpError`, `HttpResponse`, or `Result.Err`
+    wrapping one; returns `null` for transport errors.
+
+    **Example**
+
+    ```hot
+    ::sift::api/error-status(err({status: 429}))  // 429
+    ::sift::api/error-status(err("connection refused"))  // null
+    ```
+    """
+}
+fn (error: Result): Int? {
+  payload plain-error(error)
+  if(is-map(payload), get(payload, "status"), null)
+}
+
+sift-status
+meta {
+    doc: """
+    Sift v205 application-level `sift-status` code from an `HttpError` or
+    `Result.Err` wrapping one; returns `null` when absent.
+
+    **Example**
+
+    ```hot
+    ::sift::api/sift-status(err({status: 400, sift-status: 60}))  // 60
+    ::sift::api/sift-status(err({status: 404}))  // null
+    ```
+    """
+}
+fn (error: Result): Int? {
+  payload plain-error(error)
+  if(is-map(payload), get(payload, "sift-status"), null)
+}
+
+retry-after
+meta {
+    doc: """
+    Extract the `Retry-After` delay in seconds from an `HttpError`,
+    `HttpResponse`, `Result.Err`, or raw header value; returns `null` when
+    absent or non-numeric.
+
+    **Example**
+
+    ```hot
+    ::sift::api/retry-after(err({status: 429, retry-after: 15}))  // 15
+    ::sift::api/retry-after("30")  // 30
+    ```
+    """
+}
+fn (error: Result): Int? {
+  payload plain-error(error)
+  parsed cond {
+    is-map(payload) => {
+      direct get(payload, "retry-after")
+      cond {
+        is-some(direct) => { parse-int(direct) }
+        is-map(get(payload, "headers")) => { parse-int(header(get(payload, "headers"), "retry-after")) }
+        => { null }
+      }
+    }
+    => { parse-int(payload) }
+  }
+
+  if(and(is-some(parsed), gte(parsed, 0)), parsed, null)
+}
+
+is-retryable
+meta {
+    doc: """
+    True when a failed Sift call is transient and worth retrying: HTTP status in
+    `RETRYABLE_STATUSES` (408, 429, 500, 502, 503, 504) or Sift v205 status in
+    `RETRYABLE_SIFT_STATUSES` (-3 timeout, -4 unavailable, 60 rate limited).
+
+    **Example**
+
+    ```hot
+    ::sift::api/is-retryable(err({status: 429}))  // true
+    ::sift::api/is-retryable(err({status: 400, sift-status: 60}))  // true
+    ::sift::api/is-retryable(err({status: 400, sift-status: 51}))  // false
+    ```
+    """
+}
+fn (error: Result): Bool {
+  http-code error-status(error)
+  app-code sift-status(error)
+  or(
+    and(is-some(http-code), in(http-code, RETRYABLE_STATUSES)),
+    and(is-some(app-code), in(app-code, RETRYABLE_SIFT_STATUSES))
+  )
+}
+
+// ---------------------------------------------------------------------------
+// Auth & credential resolution
+// ---------------------------------------------------------------------------
+
+RequestOptions
+meta {
+    doc: """
+    Per-request options accepted as the optional last argument of every
+    API-calling function. A plain Map with the same keys works too.
+
+    - `api-key`: overrides `sift.api.key` for this call (masked in call records;
+      blank or null returns `Err`, never falls back to context).
+    - `account-id`: overrides `sift.account.id` for this call (required for
+      Decisions v3 and Workflows v3 endpoints; blank or null returns `Err`).
+    - `base-url`: overrides `sift.base.url` for this call (requires `api-key`
+      in the same `opts` so context secrets are never sent to a custom URL).
+
+    **Example**
+
+    ```hot
+    opts ::sift::api/RequestOptions({api-key: "my-key", account-id: "acct-1"})
+    opts.account-id  // "acct-1"
+    ```
+    """
+}
+type {
+    api-key: Str?,
+    account-id: Str?,
+    base-url: Str?
+}
+
+auth-header
+meta {
+    doc: """
+    HTTP Basic Authorization header for Sift v3 APIs and Rescore:
+    `Basic base64("{api-key}:")` (API key as username, empty password).
+
+    **Example**
+
+    ```hot
+    ::sift::api/auth-header("test_key")  // "Basic dGVzdF9rZXk6"
+    ```
+    """
+}
+fn (api-key: Str): Str {
+  pair `${api-key}:`
+  `Basic ${::b64/encode(Bytes(pair))}`
+}
+
+resolve-from
+meta {
+    doc: """
+    Pure credential resolver: resolves `{api-key, account-id, base-url}` from
+    `options` first, then `ctx-values`, then defaults (`BASE_URL`).
+
+    - A blank or null explicit `api-key`, `account-id`, or `base-url` in
+      `options` returns `Err` naming the key and never falls back to context.
+    - A per-call `base-url` in `options` requires `api-key` in the same
+      `options` so context secrets are never sent to a custom URL.
+    - Missing `api-key` in both `options` and `ctx-values` returns `Err`.
+    - `account-id` is optional here (v205 endpoints do not need it); v3
+      endpoints enforce it via `require-account-id`.
+
+    **Example**
+
+    ```hot
+    creds ::sift::api/resolve-from({}, {"sift.api.key": "k1", "sift.account.id": "a1"})
+    creds.base-url  // "https://api.sift.com"
+    is-err(::sift::api/resolve-from({}, {}))  // true
+    ```
+    """
+}
+fn (options: Map, ctx-values: Map): Map {
+  opts plain-map(options)
+  opt-keys keys(opts)
+  opt-key non-blank(get(opts, "api-key"))
+  opt-acct non-blank(get(opts, "account-id"))
+  opt-url non-blank(get(opts, "base-url"))
+
+  ctx-key non-blank(get(ctx-values, "sift.api.key"))
+  ctx-acct non-blank(get(ctx-values, "sift.account.id"))
+  ctx-url non-blank(get(ctx-values, "sift.base.url"))
+
+  resolved-key or(opt-key, ctx-key)
+  resolved-acct or(opt-acct, ctx-acct)
+  raw-url or(opt-url, or(ctx-url, BASE_URL))
+
+  cond {
+    and(in("api-key", opt-keys), is-null(opt-key)) => {
+      err("sift: api-key is in the call's opts but is blank or null. Pass a value, or leave api-key out to use sift.api.key.")
+    }
+
+    and(in("account-id", opt-keys), is-null(opt-acct)) => {
+      err("sift: account-id is in the call's opts but is blank or null. Pass a value, or leave account-id out to use sift.account.id.")
+    }
+
+    and(in("base-url", opt-keys), is-null(opt-url)) => {
+      err("sift: base-url is in the call's opts but is blank or null. Pass a URL, or leave base-url out to use sift.base.url.")
+    }
+
+    and(is-some(opt-url), is-null(opt-key)) => {
+      err("sift: base-url is in the call's opts without api-key. Pass api-key with it; context credentials are never sent to a per-call URL.")
+    }
+
+    is-null(resolved-key) => {
+      err("sift: sift.api.key is not set. Add your Sift REST API key in Context Variables, or pass {api-key: ...} in the call's opts.")
+    }
+    => {
+      {
+        api-key: resolved-key,
+        account-id: resolved-acct,
+        base-url: strip-trailing-slashes(raw-url)
+      }
+    }
+  }
+}
+
+resolve
+meta {
+    ctx: {
+        "sift.api.key": {required: false},
+        "sift.account.id": {required: false, secret: false},
+        "sift.base.url": {required: false, secret: false}
+    },
+    doc: """
+    Resolve Sift credentials for one call (`opts` over context variables, never
+    writing to ctx). Marks resolved credentials with `::hot::ctx/mark-secret`.
+
+    **Example**
+
+    ```hot
+    creds ::sift::api/resolve({api-key: "tenant-key", account-id: "acct-1"})
+    creds.base-url  // "https://api.sift.com"
+    ```
+    """
+}
+fn
+(): Map {
+  resolve({})
+},
+(options: Any): Map {
+  opts if(is-null(options), {}, plain-map(options))
+  opt-key non-blank(get(opts, "api-key"))
+  if(is-some(opt-key), ::ctx/mark-secret(opt-key))
+  resolved resolve-from(opts, {
+    "sift.api.key": ::ctx/get("sift.api.key"),
+    "sift.account.id": ::ctx/get("sift.account.id"),
+    "sift.base.url": ::ctx/get("sift.base.url")
+  })
+  cond {
+    is-err(resolved) => { resolved }
+    => {
+      ::ctx/mark-secret(resolved.api-key)
+      resolved
+    }
+  }
+}
+
+require-account-id
+meta {
+    doc: """
+    Return `creds.account-id` when present, or an `Err` explaining how to set
+    `sift.account.id` (or pass `opts.account-id`). Used by Decisions v3 and
+    Workflows v3 endpoints.
+
+    **Example**
+
+    ```hot
+    ::sift::api/require-account-id({account-id: "acct-1"})  // "acct-1"
+    is-err(::sift::api/require-account-id({account-id: null}))  // true
+    ```
+    """
+}
+fn (creds: Map): Str {
+  acct non-blank(get(creds, "account-id"))
+  if(is-some(acct),
+    acct,
+    err("sift: sift.account.id is not set. Add your Sift Account ID in Context Variables, or pass {account-id: ...} in the call's opts."))
+}
+
+// ---------------------------------------------------------------------------
+// Bodies, queries, and paths
+// ---------------------------------------------------------------------------
+
+compact
+meta {
+    doc: """
+    Recursively drop `null`-valued keys from Maps (and Maps nested inside Vecs)
+    so POST/PATCH payloads never send JSON `null` for unset optional fields.
+    Preserves `false`, `0`, `""`, and empty maps `{}`.
+
+    **Example**
+
+    ```hot
+    ::sift::api/compact({a: false, b: null, c: {d: null, e: 0}, f: [{g: null, h: 1}]})
+    // {a: false, c: {e: 0}, f: [{h: 1}]}
+    ```
+    """
+}
+fn (value: Any): Any {
+  cond {
+    is-map(value) => {
+      reduce(keys(value), (acc, k) {
+        v get(value, k)
+        if(is-null(v), acc, assoc(acc, k, compact(v)))
+      }, {})
+    }
+
+    is-vec(value) => { map(filter(value, is-some), (item) { compact(item) }) }
+    => { value }
+  }
+}
+
+query-string
+meta {
+    doc: """
+    Build a `?k=v&...` query string from non-null entries of `params`, percent-
+    encoding keys and values. `Vec` values are comma-joined (matching Sift's
+    `abuse_types=payment_abuse,account_abuse` format). Returns `""` when empty.
+
+    **Example**
+
+    ```hot
+    ::sift::api/query-string({abuse_types: ["payment_abuse", "account_abuse"], fields: null})
+    // "?abuse_types=payment_abuse%2Caccount_abuse"
+    ```
+    """
+}
+fn (params: Map): Str {
+  kept filter-vals(plain-map(params), is-some)
+  pairs map(keys(kept), (k) {
+    v get(kept, k)
+    encoded-val if(is-vec(v), join(map(v, (x) { Str(x) }), ","), Str(v))
+    `${::uri/encode(Str(k))}=${::uri/encode(encoded-val)}`
+  })
+  if(is-empty(pairs), "", `?${join(pairs, "&")}`)
+}
+
+seg
+meta {
+    doc: """
+    Percent-encode one URL path segment (such as a `user_id`, `account_id`,
+    `order_id`, or `run_id`).
+
+    **Example**
+
+    ```hot
+    ::sift::api/seg("user/42@example.com")  // "user%2F42%40example.com"
+    ```
+    """
+}
+fn (value: Any): Str {
+  ::uri/encode(Str(value))
+}
+
+// ---------------------------------------------------------------------------
+// Requests & transport
+// ---------------------------------------------------------------------------
+
+infer-auth-mode
+meta {
+    doc: """
+    Infer Sift's authentication placement (`"basic"`, `"body"`, or `"query"`)
+    from an HTTP method and API path.
+
+    - `/v3/...` -> `"basic"`
+    - `POST /v205/events` or `POST .../labels` -> `"body"` (`$api_key` in JSON)
+    - `POST .../score` -> `"basic"` (Rescore)
+    - `GET` or `DELETE` on `/v205/...` -> `"query"` (`api_key` query param)
+
+    **Example**
+
+    ```hot
+    ::sift::api/infer-auth-mode("POST", "/v205/events")  // "body"
+    ::sift::api/infer-auth-mode("GET", "/v205/score/u1")  // "query"
+    ::sift::api/infer-auth-mode("GET", "/v3/accounts/a1/decisions")  // "basic"
+    ```
+    """
+}
+fn (method: Str, path: Str): Str {
+  verb uppercase(trim(method))
+  cond {
+    starts-with(path, "/v3/") => { "basic" }
+    and(eq(verb, "POST"), or(starts-with(path, "/v205/events"), contains(path, "/labels"))) => { "body" }
+    and(eq(verb, "POST"), contains(path, "/score")) => { "basic" }
+    or(eq(verb, "GET"), eq(verb, "DELETE")) => { "query" }
+    => { "basic" }
+  }
+}
+
+build-request
+meta {
+    doc: """
+    Build (without sending) an `HttpRequest` for a Sift API call using resolved
+    `creds` (`{api-key, base-url}`) and `auth-mode` (`"basic"`, `"body"`, or
+    `"query"`). Compacts null values out of JSON bodies.
+
+    **Example**
+
+    ```hot
+    req ::sift::api/build-request(
+      "POST", "/v205/events", {return_score: true},
+      {"$type": "$login", "$user_id": "u1", "$ip": null},
+      {api-key: "k1", base-url: "https://api.sift.com"}, "body"
+    )
+    req.url  // "https://api.sift.com/v205/events?return_score=true"
+    ```
+    """
+}
+fn (method: Str, path: Str, query: Map, body: Any, creds: Map, auth-mode: Str): HttpRequest {
+  verb uppercase(trim(method))
+  host strip-trailing-slashes(or(get(creds, "base-url"), BASE_URL))
+  api-key creds.api-key
+  raw-query if(is-map(query), plain-map(query), {})
+  effective-query if(eq(auth-mode, "query"), assoc(raw-query, "api_key", api-key), raw-query)
+  url `${host}${path}${query-string(effective-query)}`
+
+  payload cond {
+    eq(auth-mode, "body") => {
+      base-body if(is-map(body), plain-map(body), {})
+      compact(assoc(base-body, "$api_key", api-key))
+    }
+
+    is-map(body) => { compact(plain-map(body)) }
+    => { null }
+  }
+
+  has-body and(is-map(payload), not(is-empty(payload)))
+  base-headers {
+    Accept: "application/json",
+    User-Agent: USER_AGENT
+  }
+
+  with-auth if(eq(auth-mode, "basic"), assoc(base-headers, "Authorization", auth-header(api-key)), base-headers)
+  headers if(has-body, assoc(with-auth, "Content-Type", "application/json"), with-auth)
+
+  HttpRequest({
+    method: verb,
+    url: url,
+    headers: headers,
+    body: if(has-body, to-json(payload), "")
+  })
+}
+
+response-body
+meta {no-doc: true}
+fn (body: Any): Any {
+  cond {
+    and(is-str(body), is-empty(trim(body))) => { null }
+    => { body }
+  }
+}
+
+unwrap
+meta {
+    doc: """
+    Unwrap a Sift `HttpResponse` (or transport `Result.Err`):
+    - Transport `Err` passes through with any `api_key=...` or PII redacted.
+    - Non-2xx HTTP responses become `Err(HttpError)` (redacted).
+    - 2xx responses whose JSON body has a non-zero v205 integer `status` also
+      become `Err(HttpError)` (redacted).
+    - Otherwise returns the decoded body (`null` for empty / 204 responses).
+
+    **Example**
+
+    ```hot
+    ::sift::api/unwrap(::hot::http/HttpResponse({status: 200, headers: {}, body: {status: 0, error_message: "OK"}}))
+    // {status: 0, error_message: "OK"}
+
+    is-err(::sift::api/unwrap(::hot::http/HttpResponse({status: 200, headers: {}, body: {status: 51, error_message: "Invalid API key"}})))
+    // true
+    ```
+    """
+}
+fn (response: Result): Any {
+  cond {
+    is-err(response) => {
+      raw-err err-value(response)
+      if(is-str(raw-err), err(redact-text(raw-err)), response)
+    }
+
+    not(is-ok-response(response)) => { err(HttpError(response)) }
+    => {
+      decoded response-body(decode-body(response.body))
+      if(is-sift-error-body(decoded), err(HttpError(response)), decoded)
+    }
+  }
+}
+
+send
+meta {
+    doc: """
+    Send one Sift API request and unwrap the response (no silent retries).
+    `auth-mode` is `"basic"`, `"body"`, or `"query"`. Returns the decoded JSON
+    body (`null` on 204), or `Err(HttpError)` / redacted transport `Err`.
+
+    **Example**
+
+    ```hot
+    ::sift::api/send("GET", "/v205/score/u1", {abuse_types: "payment_abuse"}, null, "query", {})
+    ```
+    """
+}
+fn
+(method: Str, path: Str, query: Map, body: Any, auth-mode: Str): Any {
+  send(method, path, query, body, auth-mode, {})
+},
+(method: Str, path: Str, query: Map, body: Any, auth-mode: Str, opts: Map): Any {
+  creds resolve(opts)
+  cond {
+    is-err(creds) => { creds }
+    => {
+      req build-request(method, path, query, body, creds, auth-mode)
+      unwrap(::hot::http/request(req))
+    }
+  }
+}
+
+call
+meta {
+    doc: """
+    Escape hatch for any Sift endpoint not covered by a typed helper.
+    `path` starts with `/v205/...` or `/v3/...`. `params` become the query
+    string for `GET`/`DELETE` and the JSON body otherwise. Pass optional
+    `opts.query` for query parameters on `POST` calls, `opts.auth-mode`
+    (`"basic"`, `"body"`, or `"query"`) to override inferred auth placement,
+    and per-call credentials (`api-key`, `account-id`, `base-url`).
+
+    **Example**
+
+    ```hot
+    ::sift::api/call("GET", "/v205/score/user_1", {abuse_types: "payment_abuse"})
+    ::sift::api/call("POST", "/v205/events", {"$type": "$login", "$user_id": "user_1"}, {query: {return_score: true}})
+    ```
+    """
+}
+fn
+(method: Str, path: Str): Any {
+  call(method, path, {}, {})
+},
+(method: Str, path: Str, params: Map): Any {
+  call(method, path, params, {})
+},
+(method: Str, path: Str, params: Map, opts: Map): Any {
+  verb uppercase(trim(method))
+  opts-map if(is-map(opts), plain-map(opts), {})
+  mode or(non-blank(get(opts-map, "auth-mode")), infer-auth-mode(verb, path))
+  extra-query if(is-map(get(opts-map, "query")), plain-map(get(opts-map, "query")), {})
+  in-query or(eq(verb, "GET"), eq(verb, "DELETE"))
+  query-params if(in-query, {...plain-map(params), ...extra-query}, extra-query)
+  body-params if(in-query, null, params)
+  send(verb, path, query-params, body-params, mode, opts-map)
+}
+
+// ---------------------------------------------------------------------------
+// Pagination (Sift v3 `from` / `has_more` / `next_ref` / `data`)
+// ---------------------------------------------------------------------------
+
+next-from
+meta {
+    doc: """
+    Compute the `from` offset for the next page of a Sift v3 paginated response
+    (`{data, has_more, next_ref}`), or `null` when `has_more` is not `true` or
+    the page's `data` is empty. Uses `from` parsed from `next_ref` when
+    available, falling back to `current-from + length(data)`.
+
+    **Example**
+
+    ```hot
+    ::sift::api/next-from({data: [{id: "d1"}, {id: "d2"}], has_more: true}, 0)  // 2
+    ::sift::api/next-from({data: [{id: "d3"}], has_more: false}, 2)  // null
+    ```
+    """
+}
+fn (page: Any, current-from: Int): Int? {
+  more if(is-map(page), get(page, "has_more"), null)
+  rows if(and(is-map(page), is-vec(get(page, "data"))), get(page, "data"), [])
+  ref if(is-map(page), non-blank(get(page, "next_ref")), null)
+  cond {
+    ne(more, true) => { null }
+    is-empty(rows) => { null }
+    => {
+      from-ref cond {
+        is-some(ref) => {
+          cap ::re/capture(ref, "(?:[?&])from=([0-9]+)")
+          if(and(is-map(cap), is-vec(get(cap, "groups")), not(is-empty(get(cap, "groups")))),
+            parse-int(first(get(cap, "groups"))),
+            null)
+        }
+        => { null }
+      }
+
+      or(from-ref, add(current-from, length(rows)))
+    }
+  }
+}
+
+collect-pages-loop
+meta {no-doc: true}
+fn (fetch: Fn, start-from: Int, limit: Int, acc: Vec, remaining: Int): Vec {
+  page fetch(start-from)
+  cond {
+    is-err(page) => { page }
+    => {
+      rows if(and(is-map(page), is-vec(get(page, "data"))), get(page, "data"), [])
+      combined concat(acc, rows)
+      next-pos next-from(page, start-from)
+      cond {
+        gte(length(combined), limit) => { slice(combined, 0, limit) }
+        is-null(next-pos) => { combined }
+        lte(remaining, 1) => { combined }
+        => { collect-pages-loop(fetch, next-pos, limit, combined, sub(remaining, 1)) }
+      }
+    }
+  }
+}
+
+collect-pages
+meta {
+    doc: """
+    Follow Sift v3 `from`/`has_more` pages via `fetch(from-offset)`, collecting
+    each page's `data` items until `limit` items are collected, `has_more` is
+    false, a page is empty, `MAX_PAGES` is reached, or `fetch` returns an `Err`
+    (which is returned immediately).
+
+    **Example**
+
+    ```hot
+    fetcher (offset) {
+      if(eq(offset, 0), {data: ["a", "b"], has_more: true}, {data: ["c"], has_more: false})
+    }
+    ::sift::api/collect-pages(fetcher, 0, 10, [])  // ["a", "b", "c"]
+    ```
+    """
+}
+fn (fetch: Fn, start-from: Int, limit: Int, acc: Vec): Vec {
+  cond {
+    lte(limit, 0) => { [] }
+    => { collect-pages-loop(fetch, start-from, limit, acc, MAX_PAGES) }
+  }
+}

@@ -1,0 +1,343 @@
+::microsoft::outlook::subscriptions ns
+meta {
+    doc: """
+    Microsoft Graph change-notification subscriptions for Outlook mail
+    (`{mailbox}/messages` and `{mailbox}/mailFolders/{folder}/messages`),
+    integrating with `::microsoft::graph::subscriptions`.
+
+    **Lifetimes.** Outlook mail subscriptions last at most **10,080 minutes**
+    (7 days) for basic notifications, or **1,440 minutes** (24 hours) when
+    `includeResourceData: true`. Graph never renews subscriptions
+    automatically — renew on a Hot schedule with `renew-messages-subscription`.
+
+    **Webhook flow.** Answer Graph's `?validationToken=...` handshake with
+    `validation-response(request)`, verify every notification's `clientState`
+    in constant time with `verify-notifications(request)` (failing closed
+    when secret is blank), reply `202 Accepted` within 3 seconds using
+    `accepted()`, and normalize/deduplicate events with `parse-event` and
+    `dedupe-key`.
+
+    **Permissions.** `Mail.Read` (or `Mail.ReadBasic` / `Mail.ReadWrite`).
+    """
+}
+
+::ol ::microsoft::outlook
+::api ::microsoft::graph::api
+::auth ::microsoft::graph::auth
+::subs ::microsoft::graph::subscriptions
+
+SUBSCRIPTION_OUTLOOK_KEYS
+meta {no-doc: true}
+["user", "folder", "folder-id", "change-type"]
+
+DEFAULT_CHANGE_TYPE
+meta {
+    doc: """
+    Default change type subscribed by `subscribe-messages` (`"created"`).
+
+    **Example**
+
+    ```hot
+    ::microsoft::outlook::subscriptions/DEFAULT_CHANGE_TYPE  // "created"
+    ```
+    """
+}
+"created"
+
+MAX_EXPIRATION_MINUTES
+meta {
+    doc: """
+    Maximum subscription lifetime in minutes for Outlook mail basic change
+    notifications (`10080` = 7 days).
+
+    **Example**
+
+    ```hot
+    ::microsoft::outlook::subscriptions/MAX_EXPIRATION_MINUTES  // 10080
+    ```
+    """
+}
+10080
+
+MAX_RICH_EXPIRATION_MINUTES
+meta {
+    doc: """
+    Maximum subscription lifetime in minutes for Outlook mail notifications
+    with `includeResourceData: true` (`1440` = 24 hours).
+
+    **Example**
+
+    ```hot
+    ::microsoft::outlook::subscriptions/MAX_RICH_EXPIRATION_MINUTES  // 1440
+    ```
+    """
+}
+1440
+
+// ---------------------------------------------------------------------------
+// Resource path helpers (pure)
+// ---------------------------------------------------------------------------
+
+messages-resource
+meta {
+    doc: """
+    Microsoft Graph subscription resource path for all messages in a mailbox
+    (pure): `"me/messages"` or `"users/{encoded}/messages"`. Leading slashes
+    are stripped to match Graph's canonical subscription resource format.
+
+    **Example**
+
+    ```hot
+    ::microsoft::outlook::subscriptions/messages-resource({})  // "me/messages"
+    ::microsoft::outlook::subscriptions/messages-resource({user: "alex@contoso.com"})  // "users/alex%40contoso.com/messages"
+    ```
+    """
+}
+fn
+(): Str {
+  messages-resource({})
+},
+(opts: Map): Str {
+  ::subs/strip-slashes(`${::ol/mailbox-base(opts)}/messages`)
+}
+
+folder-messages-resource
+meta {
+    doc: """
+    Microsoft Graph subscription resource path for messages in a specific mail
+    folder (pure): `"me/mailFolders/{folder}/messages"` or
+    `"users/{encoded}/mailFolders/{folder}/messages"`. Accepts well-known
+    folder names (`"inbox"`, `"sentitems"`, ...) or folder ids. Returns an
+    `Err` when `folder-id` is blank.
+
+    **Example**
+
+    ```hot
+    ::microsoft::outlook::subscriptions/folder-messages-resource("inbox", {})  // "me/mailFolders/inbox/messages"
+    ::microsoft::outlook::subscriptions/folder-messages-resource("inbox", {user: "alex@contoso.com"})  // "users/alex%40contoso.com/mailFolders/inbox/messages"
+    ```
+    """
+}
+fn
+(folder-id: Str): Str {
+  folder-messages-resource(folder-id, {})
+},
+(folder-id: Str, opts: Map): Str {
+  cond {
+    ::auth/is-blank-value(folder-id) => { err("microsoft-outlook: folder-id cannot be blank") }
+    => { ::subs/strip-slashes(`${::ol/mailbox-base(opts)}/mailFolders/${::api/encode-segment(trim(folder-id))}/messages`) }
+  }
+}
+
+subscription-resource
+meta {
+    doc: """
+    Resolve the Outlook subscription resource from `opts` (pure): uses
+    `folder-messages-resource` when `opts.folder` or `opts.folder-id` is set,
+    otherwise `messages-resource`.
+
+    **Example**
+
+    ```hot
+    ::microsoft::outlook::subscriptions/subscription-resource({})  // "me/messages"
+    ::microsoft::outlook::subscriptions/subscription-resource({folder: "inbox"})  // "me/mailFolders/inbox/messages"
+    ```
+    """
+}
+fn (opts: Map): Str {
+  folder ::ol/first-some(get(opts, "folder"), get(opts, "folder-id"))
+  if(::auth/is-blank-value(folder), messages-resource(opts), folder-messages-resource(Str(folder), opts))
+}
+
+forward-sub-opts
+meta {no-doc: true}
+fn (opts: Map): Map {
+  filter-keys(opts, (k) { not(in(k, SUBSCRIPTION_OUTLOOK_KEYS)) })
+}
+
+// ---------------------------------------------------------------------------
+// Subscription management (delegates to ::microsoft::graph::subscriptions)
+// ---------------------------------------------------------------------------
+
+subscribe-messages
+meta {
+    doc: """
+    POST `/subscriptions` - subscribe `notification-url` (must be `https://`)
+    to Outlook message changes, delegating to
+    `::microsoft::graph::subscriptions/create-subscription`.
+
+    Targets `me/messages` (or `users/{user}/messages`) by default, or
+    `{mailbox}/mailFolders/{folder}/messages` when `opts.folder` /
+    `opts.folder-id` is set. `change-type` defaults to `"created"` (or
+    `opts.change-type`; accepts `"created"`, `"created,updated,deleted"`, or
+    a Vec). `opts` also accepts `client-state`, `lifecycle-url`,
+    `expires-in-minutes`, `expiration`, `includeResourceData`, and per-call
+    credentials.
+
+    **Example**
+
+    ```hot
+    sub ::microsoft::outlook::subscriptions/subscribe-messages(
+      "https://api.example.com/outlook/hook",
+      ["created", "updated"],
+      {
+        folder: "inbox",
+        client-state: ::hot::ctx/get("microsoft.graph.client-state"),
+        lifecycle-url: "https://api.example.com/outlook/lifecycle"
+      }
+    )
+    sub.id
+    ```
+    """
+}
+fn
+(notification-url: Str): Map {
+  subscribe-messages(notification-url, DEFAULT_CHANGE_TYPE, {})
+},
+(notification-url: Str, opts: Map): Map {
+  ct or(get(opts, "change-type"), DEFAULT_CHANGE_TYPE)
+  subscribe-messages(notification-url, ct, opts)
+},
+(notification-url: Str, change-type: Str | Vec, opts: Map): Map {
+  resource subscription-resource(opts)
+  cond {
+    is-err(resource) => { resource }
+    => { ::subs/create-subscription(resource, change-type, notification-url, forward-sub-opts(opts)) }
+  }
+}
+
+renew-messages-subscription
+meta {
+    doc: """
+    PATCH `/subscriptions/{subscription-id}` - renew an Outlook messages
+    subscription to the Outlook maximum lifetime (10,080 minutes minus a
+    60-minute margin) or `opts.expires-in-minutes` / `opts.expiration`.
+    Delegates to `::microsoft::graph::subscriptions/renew-subscription`.
+
+    **Example**
+
+    ```hot
+    ::microsoft::outlook::subscriptions/renew-messages-subscription("sub-123", {folder: "inbox"})
+    ```
+    """
+}
+fn
+(subscription-id: Str): Map {
+  renew-messages-subscription(subscription-id, {})
+},
+(subscription-id: Str, opts: Map): Map {
+  resource subscription-resource(opts)
+  cond {
+    ::auth/is-blank-value(subscription-id) => { err("microsoft-outlook: subscription-id cannot be blank") }
+    is-err(resource) => { resource }
+    => { ::subs/renew-subscription(subscription-id, resource, forward-sub-opts(opts)) }
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Webhook event normalization & deduplication (pure)
+// ---------------------------------------------------------------------------
+
+extract-message-id
+meta {no-doc: true}
+fn (resource-data: Map?, resource: Str?): Str? {
+  from-data if(is-map(resource-data), get(resource-data, "id"), null)
+  cond {
+    not(::auth/is-blank-value(from-data)) => { Str(from-data) }
+    ::auth/is-blank-value(resource) => { null }
+    => {
+      m ::hot::regex/capture(Str(resource), "(?i)/messages/([^/?#]+)$")
+      if(is-map(m), first(m.groups), null)
+    }
+  }
+}
+
+dedupe-key
+meta {
+    doc: """
+    Deterministic deduplication key for a Graph Outlook webhook notification
+    (accepts a `::microsoft::graph::subscriptions/Notification` or a raw
+    notification Map) (pure).
+
+    - Lifecycle events: `"lifecycle:{subscription-id}:{lifecycle-event}:{subscription-expiration}"`
+    - Change events: `"change:{subscription-id}:{change-type}:{message-id-or-resource}"`
+
+    **Example**
+
+    ```hot
+    note ::microsoft::graph::subscriptions/to-notification({
+      subscriptionId: "sub-1",
+      changeType: "created",
+      resource: "Users/u1/Messages/msg-9",
+      resourceData: {id: "msg-9"}
+    })
+    ::microsoft::outlook::subscriptions/dedupe-key(note)  // "change:sub-1:created:msg-9"
+    ```
+    """
+}
+fn (notification: Map): Str {
+  n if(is-type(notification, ::subs/Notification), notification, ::subs/to-notification(notification))
+  sub-id or(n.subscription-id, "")
+  cond {
+    n.is-lifecycle => { `lifecycle:${sub-id}:${or(n.lifecycle-event, "")}:${or(n.subscription-expiration, "")}` }
+    => {
+      target or(extract-message-id(n.resource-data, n.resource), n.resource, "")
+      `change:${sub-id}:${or(n.change-type, "")}:${target}`
+    }
+  }
+}
+
+parse-event
+meta {
+    doc: """
+    Normalize a verified Graph Outlook notification (a
+    `::microsoft::graph::subscriptions/Notification` or raw notification Map)
+    into `{kind, subscription-id, tenant-id, change-type, lifecycle-event,
+    resource, message-id, dedupe-key, raw}` (pure).
+
+    **Example**
+
+    ```hot
+    ev ::microsoft::outlook::subscriptions/parse-event({
+      subscriptionId: "sub-1",
+      tenantId: "t-1",
+      changeType: "created",
+      resource: "Users/u1/Messages/msg-9",
+      resourceData: {id: "msg-9"}
+    })
+    ev.kind  // "change"
+    ev.message-id  // "msg-9"
+    ev.dedupe-key  // "change:sub-1:created:msg-9"
+    ```
+    """
+}
+fn (notification: Map): Map {
+  n if(is-type(notification, ::subs/Notification), notification, ::subs/to-notification(notification))
+  {
+    kind: if(n.is-lifecycle, "lifecycle", "change"),
+    subscription-id: n.subscription-id,
+    tenant-id: n.tenant-id,
+    change-type: n.change-type,
+    lifecycle-event: n.lifecycle-event,
+    resource: n.resource,
+    message-id: extract-message-id(n.resource-data, n.resource),
+    dedupe-key: dedupe-key(n),
+    raw: n.raw
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Re-exported webhook & subscription helpers from microsoft-graph
+// ---------------------------------------------------------------------------
+
+validation-response ::microsoft::graph::subscriptions/validation-response
+accepted ::microsoft::graph::subscriptions/accepted
+parse-notifications ::microsoft::graph::subscriptions/parse-notifications
+verify-notifications ::microsoft::graph::subscriptions/verify-notifications
+lifecycle-notifications ::microsoft::graph::subscriptions/lifecycle-notifications
+change-notifications ::microsoft::graph::subscriptions/change-notifications
+needs-reauthorization ::microsoft::graph::subscriptions/needs-reauthorization
+needs-resync ::microsoft::graph::subscriptions/needs-resync
+get-subscription ::microsoft::graph::subscriptions/get-subscription
+list-subscriptions ::microsoft::graph::subscriptions/list-subscriptions
+delete-subscription ::microsoft::graph::subscriptions/delete-subscription

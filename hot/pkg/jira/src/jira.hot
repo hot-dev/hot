@@ -1,0 +1,482 @@
+::jira ns
+meta {
+    doc: """
+    Jira Cloud Platform REST API v3 and Jira Service Management (JSM) REST API
+    for Hot, built on `hot.dev/atlassian-core`.
+
+    **Credentials** are resolved by `::atlassian::auth` from Context Variables
+    (checked in order) or per-call `opts`:
+
+    1. `atlassian.access.token` + `atlassian.cloud.id` (OAuth 2.0 3LO bearer token)
+    2. `atlassian.oauth.refresh-token` + `atlassian.client.id` + `atlassian.client.secret` + `atlassian.cloud.id` (OAuth 2.0 3LO refresh token with per-run caching & rotation tracking)
+    3. `atlassian.email` + `atlassian.api.token` + `atlassian.site` (Basic auth against `https://{site}`)
+
+    Every API-calling function accepts an optional trailing `opts` Map for
+    per-call credentials (`token`, `refresh-token`, `client-id`,
+    `client-secret`, `cloud-id`, `email`, `api-token`, `site`, `base-url`,
+    `headers`). Blank explicit credentials never fall back to context,
+    per-call `base-url` / `site` requires per-call credentials, and all
+    secrets are marked with `::hot::ctx/mark-secret`.
+
+    **Errors & retries.** Non-2xx responses return `Err(::atlassian::api/HttpError)`
+    with parsed Jira `error-messages`, `field-errors`, and `retry-after`. This
+    package never silently retries; inspect failures with `is-retryable` and
+    configure Hot run-level `retry` policies for backoff.
+
+    **Namespaces**
+
+    - `::jira::issues` - enhanced JQL search (`POST /rest/api/3/search/jql`),
+      issue CRUD, workflow transitions, ADF comments, attachments, and
+      `extract-description`
+    - `::jira::projects` - projects (`GET /rest/api/3/project/search`),
+      statuses, and issue types
+    - `::jira::service-desk` - JSM service desks, request types, customer
+      requests, change-request approvals (`list-approvals`, `answer-approval`,
+      `parse-approval`), and public/internal request comments
+    - `::jira::webhooks` - `X-Hub-Signature` (`sha256=<hex>`) HMAC-SHA256
+      verification over `::hot::http/raw-body`, `parse-event`, `dedupe-key`,
+      and `construct-event`
+    """
+}
+
+::api ::atlassian::api
+::issues ::jira::issues
+::projects ::jira::projects
+::service-desk ::jira::service-desk
+::webhooks ::jira::webhooks
+
+PRODUCT
+meta {
+    doc: """
+    Atlassian Cloud product identifier used when constructing OAuth gateway
+    base URLs (`https://api.atlassian.com/ex/jira/{cloudId}`).
+
+    **Example**
+
+    ```hot
+    ::jira/PRODUCT  // "jira"
+    ```
+    """
+}
+"jira"
+
+API_PREFIX
+meta {
+    doc: """
+    Base path prefix for Jira Cloud Platform REST API v3 endpoints.
+
+    **Example**
+
+    ```hot
+    ::jira/API_PREFIX  // "/rest/api/3"
+    ```
+    """
+}
+"/rest/api/3"
+
+SERVICEDESK_PREFIX
+meta {
+    doc: """
+    Base path prefix for Jira Service Management Cloud REST API endpoints.
+
+    **Example**
+
+    ```hot
+    ::jira/SERVICEDESK_PREFIX  // "/rest/servicedeskapi"
+    ```
+    """
+}
+"/rest/servicedeskapi"
+
+// ---------------------------------------------------------------------------
+// Escape hatch & current user
+// ---------------------------------------------------------------------------
+
+call
+meta {
+    doc: """
+    Low-level escape hatch for any Jira Cloud or Jira Service Management REST
+    endpoint not directly wrapped by this package. Sends an authenticated
+    request via `::atlassian::api/request("jira", ...)`, recursively compacts
+    `null` values from JSON bodies, and returns decoded JSON (`null` on HTTP
+    204) or `Err(::atlassian::api/HttpError)`.
+
+    **Example**
+
+    ```hot
+    me ::jira/call("GET", "/rest/api/3/myself")
+    boards ::jira/call("GET", "/rest/agile/1.0/board", {maxResults: 25}, null, {})
+    ```
+    """
+}
+fn
+(method: Str, path: Str): Any {
+  call(method, path, {}, null, {})
+},
+(method: Str, path: Str, opts: Map): Any {
+  call(method, path, {}, null, opts)
+},
+(method: Str, path: Str, query: Map, body: Any): Any {
+  call(method, path, query, body, {})
+},
+(method: Str, path: Str, query: Map, body: Any, opts: Map): Any {
+  ::api/request(PRODUCT, method, path, query, body, opts)
+}
+
+myself
+meta {
+    doc: """
+    `GET /rest/api/3/myself` - Return the authenticated Jira Cloud user's
+    profile (`accountId`, `displayName`, `emailAddress`, `active`, etc.).
+
+    **Example**
+
+    ```hot
+    me ::jira/myself()
+    me.accountId
+    ```
+    """
+}
+fn
+(): Map {
+  myself({})
+},
+(opts: Map): Map {
+  call("GET", `${API_PREFIX}/myself`, {}, null, ::api/credential-opts(opts))
+}
+
+// ---------------------------------------------------------------------------
+// Core & top-level convenience re-exports
+// ---------------------------------------------------------------------------
+
+HttpError
+meta {
+    doc: """
+    Structured HTTP error type re-exported from `::atlassian::api/HttpError`.
+
+    **Example**
+
+    ```hot
+    e ::jira/HttpError(::hot::http/HttpResponse({status: 404, headers: {}, body: {errorMessages: ["Issue does not exist"]}}))
+    e.status  // 404
+    ```
+    """
+}
+
+::api/HttpError
+
+is-retryable
+meta {
+    doc: """
+    True for transient Jira errors (HTTP 408, 429, 500, 502, 503, 504, or
+    connection failures), re-exported from `::atlassian::api/is-retryable`.
+
+    **Example**
+
+    ```hot
+    e err(::jira/HttpError(::hot::http/HttpResponse({status: 429, headers: {"retry-after": "10"}, body: ""})))
+    ::jira/is-retryable(e)  // true
+    ```
+    """
+}
+
+::api/is-retryable
+
+compact
+meta {
+    doc: """
+    Recursively drop `null` values from Maps and Vectors, re-exported from
+    `::atlassian::api/compact`.
+
+    **Example**
+
+    ```hot
+    ::jira/compact({summary: "Bug", priority: null})  // {summary: "Bug"}
+    ```
+    """
+}
+
+::api/compact
+
+search-jql
+meta {
+    doc: """
+    Run one page of enhanced JQL search (`POST /rest/api/3/search/jql`).
+    Convenience re-export of `::jira::issues/search-jql`.
+
+    **Example**
+
+    ```hot
+    page ::jira/search-jql("project = ENG ORDER BY updated DESC", {fields: ["summary", "status"], maxResults: 25})
+    page.issues
+    ```
+    """
+}
+
+::issues/search-jql
+
+search-all
+meta {
+    doc: """
+    Collect issues across all `nextPageToken` pages of
+    `POST /rest/api/3/search/jql`. Convenience re-export of
+    `::jira::issues/search-all`.
+
+    **Example**
+
+    ```hot
+    issues ::jira/search-all("project = ENG", {fields: ["summary", "status"]}, 100)
+    ```
+    """
+}
+
+::issues/search-all
+
+get-issue
+meta {
+    doc: """
+    Fetch a single Jira issue (`GET /rest/api/3/issue/{issueIdOrKey}`).
+    Convenience re-export of `::jira::issues/get-issue`.
+
+    **Example**
+
+    ```hot
+    issue ::jira/get-issue("ENG-42")
+    issue.fields.summary
+    ```
+    """
+}
+
+::issues/get-issue
+
+create-issue
+meta {
+    doc: """
+    Create a Jira issue (`POST /rest/api/3/issue`). Convenience re-export of
+    `::jira::issues/create-issue`.
+
+    **Example**
+
+    ```hot
+    created ::jira/create-issue({fields: {project: {key: "ENG"}, issuetype: {name: "Task"}, summary: "Ship integration"}})
+    created.key
+    ```
+    """
+}
+
+::issues/create-issue
+
+update-issue
+meta {
+    doc: """
+    Update a Jira issue (`PUT /rest/api/3/issue/{issueIdOrKey}`).
+    Convenience re-export of `::jira::issues/update-issue`.
+
+    **Example**
+
+    ```hot
+    ::jira/update-issue("ENG-42", {fields: {summary: "Updated summary"}})
+    ```
+    """
+}
+
+::issues/update-issue
+
+delete-issue
+meta {
+    doc: """
+    Delete a Jira issue (`DELETE /rest/api/3/issue/{issueIdOrKey}`).
+    Convenience re-export of `::jira::issues/delete-issue`.
+
+    **Example**
+
+    ```hot
+    ::jira/delete-issue("ENG-42")
+    ```
+    """
+}
+
+::issues/delete-issue
+
+transition-issue
+meta {
+    doc: """
+    Transition a Jira issue (`POST /rest/api/3/issue/{issueIdOrKey}/transitions`).
+    Convenience re-export of `::jira::issues/transition-issue`.
+
+    **Example**
+
+    ```hot
+    ::jira/transition-issue("ENG-42", "31")
+    ```
+    """
+}
+
+::issues/transition-issue
+
+add-comment
+meta {
+    doc: """
+    Add an ADF comment to a Jira issue (`POST /rest/api/3/issue/{issueIdOrKey}/comment`).
+    Convenience re-export of `::jira::issues/add-comment`.
+
+    **Example**
+
+    ```hot
+    ::jira/add-comment("ENG-42", "Verified in production.")
+    ```
+    """
+}
+
+::issues/add-comment
+
+extract-description
+meta {
+    doc: """
+    Extract plain text from a Jira issue's ADF `fields.description`.
+    Convenience re-export of `::jira::issues/extract-description`.
+
+    **Example**
+
+    ```hot
+    ::jira/extract-description({fields: {description: ::atlassian::adf/from-text("Hello")}})  // "Hello"
+    ```
+    """
+}
+
+::issues/extract-description
+
+list-projects
+meta {
+    doc: """
+    List one page of Jira projects (`GET /rest/api/3/project/search`).
+    Convenience re-export of `::jira::projects/list-projects`.
+
+    **Example**
+
+    ```hot
+    page ::jira/list-projects({maxResults: 50})
+    page.values
+    ```
+    """
+}
+
+::projects/list-projects
+
+get-project
+meta {
+    doc: """
+    Fetch a single Jira project (`GET /rest/api/3/project/{projectIdOrKey}`).
+    Convenience re-export of `::jira::projects/get-project`.
+
+    **Example**
+
+    ```hot
+    project ::jira/get-project("ENG")
+    project.name
+    ```
+    """
+}
+
+::projects/get-project
+
+list-requests
+meta {
+    doc: """
+    List one page of JSM customer requests (`GET /rest/servicedeskapi/request`).
+    Convenience re-export of `::jira::service-desk/list-requests`.
+
+    **Example**
+
+    ```hot
+    pending ::jira/list-requests({approvalStatus: "MY_PENDING_APPROVAL"})
+    pending.values
+    ```
+    """
+}
+
+::service-desk/list-requests
+
+get-request
+meta {
+    doc: """
+    Fetch a JSM customer request (`GET /rest/servicedeskapi/request/{issueIdOrKey}`).
+    Convenience re-export of `::jira::service-desk/get-request`.
+
+    **Example**
+
+    ```hot
+    req ::jira/get-request("CHG-42")
+    req.currentStatus.status
+    ```
+    """
+}
+
+::service-desk/get-request
+
+create-request
+meta {
+    doc: """
+    Create a JSM customer or change request (`POST /rest/servicedeskapi/request`).
+    Convenience re-export of `::jira::service-desk/create-request`.
+
+    **Example**
+
+    ```hot
+    created ::jira/create-request({serviceDeskId: "1", requestTypeId: "10", requestFieldValues: {summary: "Deploy v2"}})
+    created.issueKey
+    ```
+    """
+}
+
+::service-desk/create-request
+
+list-approvals
+meta {
+    doc: """
+    List approvals on a JSM request (`GET /rest/servicedeskapi/request/{issueIdOrKey}/approval`).
+    Convenience re-export of `::jira::service-desk/list-approvals`.
+
+    **Example**
+
+    ```hot
+    approvals ::jira/list-approvals("CHG-42")
+    approvals.values
+    ```
+    """
+}
+
+::service-desk/list-approvals
+
+answer-approval
+meta {
+    doc: """
+    Approve or decline a JSM approval (`POST /rest/servicedeskapi/request/{issueIdOrKey}/approval/{approvalId}`).
+    Convenience re-export of `::jira::service-desk/answer-approval`.
+
+    **Example**
+
+    ```hot
+    ::jira/answer-approval("CHG-42", "5", "approve")
+    ```
+    """
+}
+
+::service-desk/answer-approval
+
+verify-request
+meta {
+    doc: """
+    Verify an inbound Jira Cloud webhook's `X-Hub-Signature` (`sha256=<hex>`)
+    over `::hot::http/raw-body(request)`. Convenience re-export of
+    `::jira::webhooks/verify-request`.
+
+    **Example**
+
+    ```hot
+    ::jira/verify-request(request)
+    ```
+    """
+}
+
+::webhooks/verify-request

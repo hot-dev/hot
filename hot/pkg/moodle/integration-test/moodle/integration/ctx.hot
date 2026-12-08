@@ -1,0 +1,26 @@
+::moodle::integration::ctx ns
+
+::env ::hot::env
+
+// Credentials for the Moodle read-only integration suite. Unset environment
+// variables are skipped so absent credentials behave as if never configured.
+::hot::ctx/set(filter-vals({
+    "moodle.token": ::env/get("MOODLE_TOKEN", ""),
+    "moodle.base.url": ::env/get("MOODLE_BASE_URL", "")
+}, (v) { not(is-empty(v)) }))
+
+configured
+meta {doc: """True when both MOODLE_TOKEN and MOODLE_BASE_URL are set."""}
+fn (): Bool {
+    and(
+        is-some(::hot::ctx/get("moodle.token")),
+        is-some(::hot::ctx/get("moodle.base.url"))
+    )
+}
+
+skip
+meta {doc: """Record a skip and pass."""}
+fn (why: Str): Bool {
+    println(`moodle integration: ${why} - skipping`)
+    assert(true, `skipped: ${why}`)
+}

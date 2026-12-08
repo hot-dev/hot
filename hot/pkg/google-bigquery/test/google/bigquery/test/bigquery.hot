@@ -1,0 +1,462 @@
+::google::bigquery::test::bigquery ns
+meta ["test"]
+
+// Hermetic unit tests: never set google.* context variables and make no live
+// network requests.
+
+::api ::google::api
+::bq ::google::bigquery
+::datasets ::google::bigquery::datasets
+::jobs ::google::bigquery::jobs
+::rows ::google::bigquery::rows
+
+// ---------------------------------------------------------------------------
+// Constants, project resolution & custom base-url safety
+// ---------------------------------------------------------------------------
+
+test-constants
+meta ["test"] fn () {
+    assert-eq("https://bigquery.googleapis.com", ::bq/API_ROOT)
+    assert-eq("https://bigquery.googleapis.com/bigquery/v2", ::bq/BASE_URL)
+    assert-eq("https://www.googleapis.com/auth/bigquery.readonly", ::bq/SCOPE_READONLY)
+    assert-eq("https://www.googleapis.com/auth/bigquery", ::bq/SCOPE_FULL)
+}
+
+test-project-resolution
+meta ["test"] fn () {
+    assert-eq("arg-proj", ::bq/resolve-project-from("arg-proj", {project-id: "opt-proj"}, "ctx-proj"))
+    assert-eq("opt-proj", ::bq/resolve-project-from(null, {project-id: "opt-proj"}, "ctx-proj"))
+    assert-eq("ctx-proj", ::bq/resolve-project-from(null, {}, "ctx-proj"))
+    assert-eq("trimmed", ::bq/resolve-project-from(" trimmed ", {}, null))
+
+    // Explicit blank project-id never falls back to context
+    blank-arg ::bq/resolve-project-from("   ", {}, "ctx-proj")
+    assert(is-err(blank-arg))
+    assert(contains(err-message(blank-arg), "must not be blank"))
+
+    blank-opt ::bq/resolve-project-from(null, {project-id: ""}, "ctx-proj")
+    assert(is-err(blank-opt))
+    assert(contains(err-message(blank-opt), "project-id in opts"))
+
+    null-opt ::bq/resolve-project-from(null, {project-id: null}, "ctx-proj")
+    assert(is-err(null-opt))
+
+    missing ::bq/resolve-project-from(null, {}, null)
+    assert(is-err(missing))
+    assert(contains(err-message(missing), "no project-id configured"))
+
+    assert-eq("direct-proj", ::bq/resolve-project("direct-proj", {}))
+    assert-eq("opt-only", ::bq/resolve-project({project-id: "opt-only"}))
+    assert(is-err(::bq/resolve-project()))
+}
+
+test-base-url-resolution-and-secret-guard
+meta ["test"] fn () {
+    assert-eq("https://bigquery.googleapis.com/bigquery/v2", ::bq/resolve-base-url-from({}, null))
+    assert-eq("https://emu.internal/bigquery/v2", ::bq/resolve-base-url-from({}, "https://emu.internal/"))
+    assert-eq("https://proxy.example.com/bigquery/v2",
+        ::bq/resolve-base-url-from({base-url: "https://proxy.example.com/bigquery/v2/", token: "ya29.test"}, null))
+    assert-eq("https://proxy.example.com/bigquery/v2",
+        ::bq/resolve-base-url-from({api-root: "https://proxy.example.com/", token: "ya29.test"}, null))
+
+    // Per-call base-url/api-root WITHOUT per-call credentials MUST fail closed
+    no-creds ::bq/resolve-base-url-from({base-url: "https://evil.example.com/bigquery/v2"}, null)
+    assert(is-err(no-creds), "per-call base-url requires per-call credentials")
+    assert(contains(err-message(no-creds), "per-call credentials"))
+
+    no-creds-root ::bq/resolve-base-url-from({api-root: "https://evil.example.com"}, null)
+    assert(is-err(no-creds-root))
+
+    // Blank/null base-url returns Err
+    assert(is-err(::bq/resolve-base-url-from({base-url: "", token: "ya29.test"}, null)))
+    assert(is-err(::bq/resolve-base-url-from({base-url: null, token: "ya29.test"}, null)))
+}
+
+// ---------------------------------------------------------------------------
+// URLs, paths, compacting, query params and int64 parsing
+// ---------------------------------------------------------------------------
+
+test-urls-and-paths
+meta ["test"] fn () {
+    assert-eq("/projects/my-proj", ::bq/project-path("my-proj"))
+    assert-eq("/projects/my%3Aproj/queries", ::bq/project-path("my:proj", "/queries"))
+    assert-eq("/projects/my-proj/datasets/sales", ::datasets/dataset-path("my-proj", "sales"))
+    assert-eq("/projects/my-proj/datasets/sales/tables/orders", ::datasets/table-path("my-proj", "sales", "orders"))
+    assert-eq("/projects/my-proj/datasets/sales/tables/orders/data", ::datasets/table-path("my-proj", "sales", "orders", "/data"))
+
+    assert-eq("https://bigquery.googleapis.com/bigquery/v2/projects/p/jobs?maxResults=10&stateFilter=pending&stateFilter=running",
+        ::bq/url("/projects/p/jobs", {maxResults: 10, stateFilter: ["pending", "running"]}))
+
+    // Custom base-url in opts flows through url()
+    assert-eq("https://proxy.example.com/bigquery/v2/projects/p/datasets",
+        ::bq/url("/projects/p/datasets", {}, {base-url: "https://proxy.example.com/bigquery/v2", token: "ya29.t"}))
+
+    // Unsafe base-url fails in url()
+    assert(is-err(::bq/url("/projects/p/datasets", {}, {base-url: "https://proxy.example.com/bigquery/v2"})))
+}
+
+test-recursive-compact
+meta ["test"] fn () {
+    compacted ::bq/compact({
+        query: "SELECT 1",
+        useLegacySql: false,
+        maxResults: 0,
+        note: "",
+        location: null,
+        nested: {
+            datasetId: "ds",
+            projectId: null,
+            emptyMap: {},
+            deeper: {keep: 1, drop: null}
+        },
+        items: [{a: 1, b: null}, {c: false, d: null}]
+    })
+    assert-eq({
+        query: "SELECT 1",
+        useLegacySql: false,
+        maxResults: 0,
+        note: "",
+        nested: {
+            datasetId: "ds",
+            emptyMap: {},
+            deeper: {keep: 1}
+        },
+        items: [{a: 1}, {c: false}]
+    }, compacted)
+}
+
+test-query-params-and-parse-int64
+meta ["test"] fn () {
+    assert-eq({maxResults: 25, all: true},
+        ::datasets/list-datasets-params({maxResults: 25, all: true, token: "ya29.x", project-id: "p", base-url: "https://x"}))
+    assert-eq({maxResults: 100, startIndex: "5"},
+        ::datasets/table-data-params({maxResults: 100, startIndex: "5", schema: {fields: []}, retry: false}))
+    assert-eq({pageToken: "p2", location: "EU"},
+        ::jobs/query-results-params({pageToken: "p2", location: "EU", limit: 10, max-polls: 5, max-pages: 2, token: "t"}))
+    assert-eq({stateFilter: ["running", "pending"], allUsers: true},
+        ::jobs/list-jobs-params({stateFilter: ["running", "pending"], allUsers: true, scopes: "bigquery.readonly"}))
+
+    assert-eq(9007199254740993, ::bq/parse-int64("9007199254740993"))
+    assert-eq(-9223372036854775808, ::bq/parse-int64("-9223372036854775808"))
+    assert-eq(0, ::bq/parse-int64(0))
+    assert(is-null(::bq/parse-int64(null)))
+    assert(is-null(::bq/parse-int64("")))
+    assert(is-null(::bq/parse-int64("12.34")))
+    assert(is-null(::bq/parse-int64("99999999999999999999999999")))
+}
+
+// ---------------------------------------------------------------------------
+// Error parsing, retryability & secret redaction
+// ---------------------------------------------------------------------------
+
+test-errors-retryability-and-redaction
+meta ["test"] fn () {
+    bq-400 {
+        error: {
+            code: 400,
+            message: "Unrecognized name: @bad_param",
+            status: "INVALID_ARGUMENT",
+            errors: [{domain: "global", reason: "invalidQuery", location: "query", message: "Unrecognized name: @bad_param"}]
+        }
+    }
+
+    e400 ::bq/HttpError(::hot::http/HttpResponse({status: 400, headers: {}, body: bq-400}))
+    assert-eq(400, e400.status)
+    assert-eq("invalidQuery", e400.reason)
+    assert(::bq/has-reason(err(e400), "invalidQuery"))
+    assert(not(::bq/is-retryable(err(e400))), "400 invalidQuery is permanent")
+
+    e429 ::bq/HttpError(::hot::http/HttpResponse({status: 429, headers: {"retry-after": "12"}, body: {error: {code: 429, message: "Too Many Requests", errors: [{reason: "rateLimitExceeded"}]}}}))
+    assert-eq(12, e429.retry-after)
+    assert-eq(12, ::bq/retry-after-seconds(e429.headers))
+    assert(::bq/is-retryable(err(e429)))
+
+    map([408, 429, 500, 502, 503, 504], (code) {
+        assert(::bq/is-retryable(err(::bq/HttpError(::hot::http/HttpResponse({status: code, headers: {}, body: ""})))), `HTTP ${code} is retryable`)
+    })
+    map([400, 401, 404], (code) {
+        assert(not(::bq/is-retryable(err(::bq/HttpError(::hot::http/HttpResponse({status: code, headers: {}, body: ""}))))), `HTTP ${code} is not retryable`)
+    })
+
+    // Secret redaction
+    assert-eq("Authorization: Bearer [REDACTED] failed",
+        ::bq/redact-error("Authorization: Bearer ya29.a0AfH6SM_secret-123 failed"))
+    assert-eq("GET https://bigquery.googleapis.com?key=[REDACTED]&foo=1",
+        ::bq/redact-error("GET https://bigquery.googleapis.com?key=AIzaSyAbCdEfGhIjKlMnOpQrSt&foo=1"))
+    assert-eq("leaked [REDACTED_API_KEY] here",
+        ::bq/redact-error("leaked AIzaSyAbCdEfGhIjKlMnOpQrSt123 here"))
+    assert-eq("invalid token [REDACTED_TOKEN]",
+        ::bq/redact-error("invalid token ya29.a0AfH6SM_secret-123"))
+    assert-eq("""{"private_key":"[REDACTED]","client_email":"svc@p.iam"}""",
+        ::bq/redact-error("""{"private_key":"secret-pem-body","client_email":"svc@p.iam"}"""))
+    assert-eq("key: [REDACTED_PRIVATE_KEY] end",
+        ::bq/redact-error("key: -----BEGIN PRIVATE KEY-----\nMIIEvQIBADANBg\n-----END PRIVATE KEY----- end"))
+}
+
+// ---------------------------------------------------------------------------
+// Query body building
+// ---------------------------------------------------------------------------
+
+test-build-query-body
+meta ["test"] fn () {
+    minimal ::jobs/build-query-body("SELECT 1")
+    assert-eq({query: "SELECT 1", useLegacySql: false}, minimal, "defaults to GoogleSQL and omits unset fields")
+
+    named ::jobs/build-query-body("SELECT * FROM t WHERE s = @s", {
+        queryParameters: [::rows/query-parameter("s", "STRING", "ok")],
+        defaultDataset: "analytics",
+        location: "US",
+        maxResults: 500,
+        timeoutMs: 15000,
+        dryRun: false,
+        maximumBytesBilled: 50000000,
+        useQueryCache: true
+    })
+    assert-eq("NAMED", named.parameterMode)
+    assert-eq({datasetId: "analytics"}, named.defaultDataset)
+    assert-eq("50000000", named.maximumBytesBilled)
+    assert-eq(500, named.maxResults)
+    assert-eq(15000, named.timeoutMs)
+    assert-eq(false, named.dryRun)
+    assert-eq(true, named.useQueryCache)
+    assert-eq("US", named.location)
+
+    positional ::jobs/build-query-body("SELECT ? + ?", {
+        queryParameters: [
+            ::rows/positional-parameter("INT64", 1),
+            ::rows/positional-parameter("INT64", 2)
+        ],
+        default-dataset: "other-proj.raw_data",
+        maximum-bytes-billed: "1048576"
+    })
+    assert-eq("POSITIONAL", positional.parameterMode)
+    assert-eq({projectId: "other-proj", datasetId: "raw_data"}, positional.defaultDataset)
+    assert-eq("1048576", positional.maximumBytesBilled)
+
+    colon-ds ::jobs/build-query-body("SELECT 1", {defaultDataset: "proj-a:ds_b"})
+    assert-eq({projectId: "proj-a", datasetId: "ds_b"}, colon-ds.defaultDataset)
+
+    map-ds ::jobs/build-query-body("SELECT 1", {defaultDataset: {dataset-id: "ds_c", project-id: null}})
+    assert-eq({datasetId: "ds_c"}, map-ds.defaultDataset)
+
+    // Validation failures
+    assert(is-err(::jobs/build-query-body("   ", {})))
+    assert(is-err(::jobs/build-query-body("SELECT @a, ?", {
+        queryParameters: [
+            ::rows/query-parameter("a", "INT64", 1),
+            ::rows/positional-parameter("INT64", 2)
+        ]
+    })), "mixed named and positional params rejected")
+    assert(is-err(::jobs/build-query-body("SELECT 1", {parameterMode: "INVALID"})))
+}
+
+// ---------------------------------------------------------------------------
+// Pagination & incomplete job polling via collect-query-pages
+// ---------------------------------------------------------------------------
+
+SCHEMA_SIMPLE {
+    fields: [
+        {name: "id", type: "INT64"},
+        {name: "amount", type: "NUMERIC"}
+    ]
+}
+
+test-collect-query-pages-single-page
+meta ["test"] fn () {
+    initial {
+        jobReference: {projectId: "p", jobId: "job-single", location: "US"},
+        jobComplete: true,
+        totalRows: "2",
+        totalBytesProcessed: "4096",
+        cacheHit: true,
+        schema: SCHEMA_SIMPLE,
+        rows: [
+            {f: [{v: "1"}, {v: "10.50"}]},
+            {f: [{v: "2"}, {v: "25.00"}]}
+        ]
+    }
+
+    res ::jobs/collect-query-pages(initial, (tok) { err("should not fetch when already complete with no pageToken") })
+    assert-eq("job-single", res.job-id)
+    assert-eq(2, res.total-rows)
+    assert-eq(4096, res.total-bytes-processed)
+    assert-eq(true, res.cache-hit)
+    assert-eq(SCHEMA_SIMPLE, res.schema)
+    assert-eq([{id: 1, amount: Dec("10.50")}, {id: 2, amount: Dec("25.00")}], res.rows)
+}
+
+test-collect-query-pages-multi-page-and-limit
+meta ["test"] fn () {
+    initial {
+        jobReference: {jobId: "job-paged"},
+        jobComplete: true,
+        totalRows: "5",
+        totalBytesProcessed: "100000",
+        cacheHit: false,
+        schema: SCHEMA_SIMPLE,
+        rows: [
+            {f: [{v: "1"}, {v: "1.00"}]},
+            {f: [{v: "2"}, {v: "2.00"}]}
+        ],
+        pageToken: "p2"
+    }
+
+    pages {
+        "p2": {
+            jobComplete: true,
+            rows: [
+                {f: [{v: "3"}, {v: "3.00"}]},
+                {f: [{v: "4"}, {v: "4.00"}]}
+            ],
+            pageToken: "p3"
+        },
+        "p3": {
+            jobComplete: true,
+            rows: [{f: [{v: "5"}, {v: "5.00"}]}],
+            pageToken: ""
+        }
+    }
+
+    fetcher (tok) { get(pages, tok) }
+
+    all ::jobs/collect-query-pages(initial, fetcher)
+    assert-eq(5, length(all.rows))
+    assert-eq([1, 2, 3, 4, 5], map(all.rows, %.id))
+    assert-eq(Dec("5.00"), last(all.rows).amount)
+    assert-eq(5, all.total-rows)
+    assert-eq(100000, all.total-bytes-processed)
+    assert-eq(false, all.cache-hit)
+
+    // Limit stops early and trims
+    limited ::jobs/collect-query-pages(initial, fetcher, {limit: 3})
+    assert-eq([1, 2, 3], map(limited.rows, %.id))
+
+    // Limit smaller than first page never calls fetcher
+    tiny ::jobs/collect-query-pages(initial, (tok) { err("should not paginate past limit") }, {limit: 1})
+    assert-eq([{id: 1, amount: Dec("1.00")}], tiny.rows)
+
+    // max-pages caps total pages fetched
+    capped ::jobs/collect-query-pages(initial, fetcher, {max-pages: 2})
+    assert-eq([1, 2, 3, 4], map(capped.rows, %.id))
+
+    // Zero/negative limit and zero-row result sets
+    zero ::jobs/collect-query-pages(initial, (tok) { err("should not paginate for limit 0") }, {limit: 0})
+    assert-eq([], zero.rows)
+    neg ::jobs/collect-query-pages(initial, (tok) { err("should not paginate for negative limit") }, {limit: -3})
+    assert-eq([], neg.rows)
+    empty-res ::jobs/collect-query-pages({
+        jobReference: {jobId: "job-empty"},
+        jobComplete: true,
+        totalRows: "0",
+        totalBytesProcessed: "0",
+        cacheHit: false,
+        schema: SCHEMA_SIMPLE
+    }, (tok) { err("should not fetch") })
+    assert-eq([], empty-res.rows)
+    assert-eq(0, empty-res.total-rows)
+}
+
+test-collect-query-pages-incomplete-job-polling
+meta ["test"] fn () {
+    // Initial response has jobComplete: false (no schema or rows yet)
+    initial {
+        jobReference: {projectId: "p", jobId: "job-slow", location: "EU"},
+        jobComplete: false
+    }
+
+    // Track poll count cleanly via closure state? Pure Hot uses deterministic
+    // token transition: poll 1 returns jobComplete: true with pageToken "p2",
+    // then page "p2" returns the remaining rows.
+    fetch (tok) {
+        cond {
+            is-null(tok) => {
+                {
+                    jobReference: {projectId: "p", jobId: "job-slow", location: "EU"},
+                    jobComplete: true,
+                    totalRows: "2",
+                    totalBytesProcessed: "8192",
+                    cacheHit: false,
+                    schema: SCHEMA_SIMPLE,
+                    rows: [{f: [{v: "10"}, {v: "99.99"}]}],
+                    pageToken: "p2"
+                }
+            }
+
+            eq(tok, "p2") => {
+                {
+                    jobComplete: true,
+                    rows: [{f: [{v: "11"}, {v: "0.01"}]}]
+                }
+            }
+            => { err(`unexpected token: ${tok}`) }
+        }
+    }
+
+    res ::jobs/collect-query-pages(initial, fetch)
+    assert-eq("job-slow", res.job-id)
+    assert-eq(2, res.total-rows)
+    assert-eq(8192, res.total-bytes-processed)
+    assert-eq([{id: 10, amount: Dec("99.99")}, {id: 11, amount: Dec("0.01")}], res.rows)
+
+    // Polling exhaustion returns Err naming the job ID
+    never-done ::jobs/collect-query-pages(initial, (tok) { {jobReference: {jobId: "job-slow"}, jobComplete: false} }, {max-polls: 2})
+    assert(is-err(never-done))
+    assert(contains(err-message(never-done), "job-slow"))
+    assert(contains(err-message(never-done), "did not complete"))
+
+    // Error propagation during polling and pagination
+    poll-err ::jobs/collect-query-pages(initial, (tok) { err("google: HTTP 503: backend down") })
+    assert(is-err(poll-err))
+    assert(contains(err-message(poll-err), "backend down"))
+
+    page-err ::jobs/collect-query-pages({
+        jobReference: {jobId: "job-err"},
+        jobComplete: true,
+        schema: SCHEMA_SIMPLE,
+        rows: [{f: [{v: "1"}, {v: "1.00"}]}],
+        pageToken: "p2"
+    }, (tok) { err("google: HTTP 500: transient") })
+    assert(is-err(page-err))
+    assert(contains(err-message(page-err), "transient"))
+}
+
+// ---------------------------------------------------------------------------
+// API functions surface missing project / auth / unsafe base-url errors
+// ---------------------------------------------------------------------------
+
+test-api-calls-surface-auth-and-config-errors
+meta ["test"] fn () {
+    // Missing project-id fails before any network call
+    assert(contains(err-message(::datasets/list-datasets()), "no project-id"))
+    assert(contains(err-message(::jobs/query("SELECT 1")), "no project-id"))
+
+    // Missing credentials with explicit project-id surfaces google-core auth error
+    assert(contains(err-message(::datasets/list-datasets("my-proj")), "no credentials"))
+    assert(contains(err-message(::datasets/get-dataset("my-proj", "ds")), "no credentials"))
+    assert(contains(err-message(::datasets/list-tables("my-proj", "ds")), "no credentials"))
+    assert(contains(err-message(::datasets/get-table("my-proj", "ds", "tbl")), "no credentials"))
+    assert(contains(err-message(::datasets/list-table-data("my-proj", "ds", "tbl")), "no credentials"))
+    assert(contains(err-message(::jobs/query("my-proj", "SELECT 1")), "no credentials"))
+    assert(contains(err-message(::jobs/query-all("my-proj", "SELECT 1")), "no credentials"))
+    assert(contains(err-message(::jobs/dry-run("my-proj", "SELECT 1")), "no credentials"))
+    assert(contains(err-message(::jobs/get-query-results("my-proj", "job-1")), "no credentials"))
+    assert(contains(err-message(::jobs/list-jobs("my-proj")), "no credentials"))
+    assert(contains(err-message(::jobs/get-job("my-proj", "job-1")), "no credentials"))
+    assert(contains(err-message(::jobs/cancel-job("my-proj", "job-1")), "no credentials"))
+    assert(contains(err-message(::bq/call("GET", "/projects/my-proj/datasets")), "no credentials"))
+    assert(contains(err-message(::bq/request("GET", "/projects/my-proj/datasets")), "no credentials"))
+
+    // Blank explicit credential in opts rejects with key name
+    blank-tok ::jobs/query("my-proj", "SELECT 1", {token: ""})
+    assert(is-err(blank-tok))
+    assert(contains(err-message(blank-tok), "token"))
+
+    // Per-call base-url without per-call credentials fails closed
+    unsafe ::datasets/list-datasets("my-proj", {base-url: "https://evil.example.com/bigquery/v2"})
+    assert(is-err(unsafe))
+    assert(contains(err-message(unsafe), "per-call credentials"))
+
+    unsafe-call ::bq/call("GET", "/projects/my-proj/datasets", "", {base-url: "https://evil.example.com/bigquery/v2"})
+    assert(is-err(unsafe-call))
+    assert(contains(err-message(unsafe-call), "per-call credentials"))
+}

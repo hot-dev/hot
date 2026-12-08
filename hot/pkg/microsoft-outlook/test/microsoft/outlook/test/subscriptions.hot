@@ -1,0 +1,137 @@
+::microsoft::outlook::test::subscriptions ns
+meta ["test"]
+
+// Hermetic unit tests for ::microsoft::outlook::subscriptions: resource path
+// builders, Graph lifetime classification, webhook validation handshake,
+// constant-time clientState verification (including raw-body & tamper/blank
+// secret rejection), event normalization, dedupe-key, and API guards.
+
+::subs ::microsoft::outlook::subscriptions
+::gsub ::microsoft::graph::subscriptions
+
+test-resource-helpers-and-lifetimes
+meta ["test"] fn () {
+    assert-eq("created", ::subs/DEFAULT_CHANGE_TYPE)
+    assert-eq(10080, ::subs/MAX_EXPIRATION_MINUTES)
+    assert-eq(1440, ::subs/MAX_RICH_EXPIRATION_MINUTES)
+
+    assert-eq("me/messages", ::subs/messages-resource())
+    assert-eq("me/messages", ::subs/messages-resource({}))
+    assert-eq("users/alex%40contoso.com/messages", ::subs/messages-resource({user: "alex@contoso.com"}))
+
+    assert-eq("me/mailFolders/inbox/messages", ::subs/folder-messages-resource("inbox"))
+    assert-eq(
+        "users/alex%40contoso.com/mailFolders/inbox/messages",
+        ::subs/folder-messages-resource("inbox", {user: "alex@contoso.com"})
+    )
+    assert-eq("me/mailFolders/AAMk%2F1/messages", ::subs/folder-messages-resource("AAMk/1"))
+    assert(is-err(::subs/folder-messages-resource("  ")))
+
+    assert-eq("me/messages", ::subs/subscription-resource({}))
+    assert-eq("me/mailFolders/inbox/messages", ::subs/subscription-resource({folder: "inbox"}))
+    assert-eq("users/u1/mailFolders/sentitems/messages", ::subs/subscription-resource({user: "u1", folder-id: "sentitems"}))
+
+    // Verify Graph subscription lifetime classifier recognizes Outlook resources
+    assert-eq("outlook", ::gsub/resource-kind(::subs/messages-resource({})))
+    assert-eq("outlook", ::gsub/resource-kind(::subs/folder-messages-resource("inbox", {})))
+    assert-eq(10080, ::gsub/max-expiration-minutes(::subs/messages-resource({})))
+    assert-eq(1440, ::gsub/max-expiration-minutes(::subs/folder-messages-resource("inbox", {}), true))
+}
+
+test-webhook-handshake-and-verification
+meta ["test"] fn () {
+    // Validation handshake
+    handshake ::subs/validation-response({
+        method: "POST",
+        url: "/outlook/hook?validationToken=Validation%3A%20OK",
+        query: {validationToken: "Validation: OK"},
+        headers: {}
+    })
+    assert-eq(200, handshake.status)
+    assert-eq("Validation: OK", handshake.body)
+    assert-eq(202, ::subs/accepted().status)
+
+    // Raw-body notification verification (constant-time clientState)
+    raw-req {
+        method: "POST",
+        url: "/outlook/hook",
+        headers: {"content-type": "application/json"},
+        body-raw: "{\"value\":[{\"subscriptionId\":\"sub-1\",\"tenantId\":\"t-1\",\"changeType\":\"created\",\"resource\":\"Users/u1/Messages/msg-9\",\"resourceData\":{\"id\":\"msg-9\"},\"clientState\":\"my-secret-state\"}]}"
+    }
+
+    verified ::subs/verify-notifications(raw-req, "my-secret-state")
+    assert-eq(1, length(verified))
+    assert-eq("sub-1", first(verified).subscription-id)
+
+    // Tampered clientState rejected
+    tampered ::subs/verify-notifications(raw-req, "wrong-secret")
+    assert(is-err(tampered))
+    assert(contains(err-message(tampered), "clientState"))
+
+    // Blank expected secret fails closed
+    assert(is-err(::subs/verify-notifications(raw-req, "")))
+    assert(is-err(::subs/verify-notifications(raw-req, "   ")))
+
+    // Malformed body rejected
+    assert(is-err(::subs/verify-notifications({method: "POST", url: "/outlook/hook", headers: {}, body-raw: "not-json"}, "my-secret-state")))
+}
+
+test-parse-event-and-dedupe-key
+meta ["test"] fn () {
+    // Change notification with resourceData.id
+    change-ev ::subs/parse-event({
+        subscriptionId: "sub-1",
+        tenantId: "t-1",
+        changeType: "created",
+        resource: "Users/u1/Messages/msg-9",
+        resourceData: {id: "msg-9"}
+    })
+    assert-eq("change", change-ev.kind)
+    assert-eq("sub-1", change-ev.subscription-id)
+    assert-eq("t-1", change-ev.tenant-id)
+    assert-eq("created", change-ev.change-type)
+    assert(is-null(change-ev.lifecycle-event))
+    assert-eq("msg-9", change-ev.message-id)
+    assert-eq("change:sub-1:created:msg-9", change-ev.dedupe-key)
+
+    // Change notification without resourceData extracts message-id from resource path
+    from-path ::subs/parse-event({
+        subscriptionId: "sub-2",
+        changeType: "updated",
+        resource: "Users/u1/MailFolders/inbox/Messages/AAMk-77"
+    })
+    assert-eq("AAMk-77", from-path.message-id)
+    assert-eq("change:sub-2:updated:AAMk-77", from-path.dedupe-key)
+
+    // Lifecycle notification
+    life-ev ::subs/parse-event({
+        subscriptionId: "sub-1",
+        subscriptionExpirationDateTime: "2026-12-10T00:00:00Z",
+        lifecycleEvent: "missed"
+    })
+    assert-eq("lifecycle", life-ev.kind)
+    assert-eq("missed", life-ev.lifecycle-event)
+    assert(is-null(life-ev.message-id))
+    assert-eq("lifecycle:sub-1:missed:2026-12-10T00:00:00Z", life-ev.dedupe-key)
+
+    // Works with ::microsoft::graph::subscriptions/Notification directly
+    note ::gsub/to-notification({subscriptionId: "sub-3", changeType: "deleted", resourceData: {id: "m-del"}})
+    assert-eq("change:sub-3:deleted:m-del", ::subs/dedupe-key(note))
+}
+
+test-subscription-api-guards
+meta ["test"] fn () {
+    // Rejects insecure http:// URL before making any network call
+    assert(is-err(::subs/subscribe-messages("http://insecure.example.com/hook", {token: "t"})))
+
+    // Rejects client-state > 128 characters
+    too-long join(map(range(0, 129), (i) { "x" }), "")
+    assert(is-err(::subs/subscribe-messages("https://api.example.com/hook", {client-state: too-long, token: "t"})))
+
+    // Blank explicit credentials fail closed
+    assert(contains(err-message(::subs/subscribe-messages("https://api.example.com/hook", {token: ""})), "token"))
+    assert(contains(err-message(::subs/renew-messages-subscription("sub-1", {token: ""})), "token"))
+
+    // Blank subscription id rejected
+    assert(is-err(::subs/renew-messages-subscription(" ", {token: "t"})))
+}

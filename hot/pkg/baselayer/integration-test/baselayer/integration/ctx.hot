@@ -1,0 +1,24 @@
+::baselayer::integration::ctx ns
+
+::env ::hot::env
+
+// Placeholder settings for the baselayer integration suite. Unset environment
+// variables are skipped entirely, so absent credentials behave exactly as if
+// never configured. Use a Sandbox API key from the Baselayer Console.
+::hot::ctx/set(filter-vals({
+    "baselayer.api.key": ::env/get("BASELAYER_API_KEY", ""),
+    "baselayer.base.url": ::env/get("BASELAYER_BASE_URL", "")
+}, (v) { not(is-empty(v)) }))
+
+configured
+meta {doc: """True when BASELAYER_API_KEY is set."""}
+fn (): Bool {
+    is-some(::hot::ctx/get("baselayer.api.key"))
+}
+
+skip
+meta {doc: """Record a skip and pass."""}
+fn (why: Str): Bool {
+    println(`baselayer integration: ${why} - skipping`)
+    assert(true, `skipped: ${why}`)
+}

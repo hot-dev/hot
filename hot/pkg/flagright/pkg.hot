@@ -1,0 +1,15 @@
+::hot::pkg ns
+
+hot.pkg.flagright {
+  name: "hot.dev/flagright",
+  version: "0.1.0",
+  hot-min-version: "3.0.2",
+  description: "Flagright AML, transaction monitoring, fraud prevention, and case management bindings for Hot. Real-time transaction verification and events, consumer (KYC) and business (KYB) users and events, batch retrieval with page pagination, Management API cases, alerts, hits and comments, rule-hit normalizers, X-Flagright-Signature HMAC-SHA256 webhook verification with secret rotation support, and PII-redacted errors.",
+  author: "Hot Dev",
+  email: "support@hot.dev",
+  license: "Apache-2.0",
+  tags: ["compliance"],
+  deps: {},
+  src-paths: ["src/"],
+  test-paths: ["test/"]
+}

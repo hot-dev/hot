@@ -51,6 +51,7 @@ feed
 mysql
 pg
 redis
+snowflake
 sql
 sql-mysql
 sql-pg
@@ -61,11 +62,16 @@ jwt
 oauth2
 
 # Developer Workflow
+atlassian-core
+confluence
 github
+jira
 linear
 
 # CRM
 attio
+freshdesk
+freshservice
 hubspot
 intercom
 salesforce
@@ -86,13 +92,17 @@ deepgram
 elevenlabs
 
 # Business & Fintech
+bamboohr
 cal-com
+moodle
 plaid
 shopify
+talentlms
 openfigi
 
 # Infrastructure & Platform
 cloudflare
+okta
 sentry
 
 # Model Routers
@@ -100,6 +110,7 @@ openai-compatible
 
 # Google Workspace
 google-core
+google-bigquery
 google-gmail
 google-drive
 google-sheets
@@ -130,8 +141,10 @@ whisper
 # Documents & File Storage
 microsoft-graph
 microsoft-onedrive
+microsoft-outlook
 microsoft-sharepoint
 microsoft-excel
+docusign
 dropbox
 box
 
@@ -139,8 +152,25 @@ box
 persona
 middesk
 sumsub
+alloy
+baselayer
+complyadvantage
+dnb
+elliptic
+jumio
+onfido
+trulioo
+veriff
 cipherowl
+merkle-science
+flagright
+seon
+sift
+notabene
+vanta
+drata
 ofac
+oig-leie
 uk-sanctions
 eu-sanctions
 un-sanctions
@@ -155,6 +185,7 @@ ecfr
 federal-register
 congress-gov
 regulations-gov
+sam-gov
 legiscan
 cfpb-complaints
 fdic-bankfind

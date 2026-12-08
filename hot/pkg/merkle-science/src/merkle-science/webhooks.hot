@@ -1,0 +1,632 @@
+::merkle-science::webhooks ns
+meta {
+    ctx: {"merkle-science.webhook.secret": {required: false}},
+    doc: """
+    Merkle Science Compass webhook verification, replay-window enforcement,
+    event normalization, and idempotency deduplication keys.
+
+    **Two verification modes (fail closed, constant time):**
+    1. **Shared webhook key (`X-WEBHOOK-KEY`, default)**: Compass sends the
+       webhook key you configured in its `X-WEBHOOK-KEY` header. This is the
+       only verification the Merkle Science docs describe. Comparison runs in
+       constant time via domain-separated HMAC-SHA256.
+    2. **HMAC-SHA256 signature (opt-in, `{mode: "hmac"}`)**: verifies
+       `X-Signature` (configurable via `options.signature-header`) against
+       `::hot::http/raw-body(request)` using `::hot::hmac/hmac-verify-hex`.
+       The Merkle Science docs do not describe a signature header or HMAC;
+       use this mode only if your Compass deployment is known to send one.
+       The modes never fall back to each other.
+
+    **Replay protection (opt-in).** No timestamp is checked unless you pass
+    `{max-age-seconds: 300}` to `verify-request` or `construct-event`. In the
+    default mode the window applies only to the documented payload
+    `timestamp`. Only the opt-in HMAC mode reads `X-Timestamp` /
+    `X-Signature-Timestamp` headers and `created_at` / `updated_at`, which the
+    vendor docs do not describe. Compass replays `timestamp` verbatim across
+    retries, so a short window can reject genuine retried deliveries. Always
+    deduplicate deliveries with `dedupe-key`.
+    """
+}
+
+::ctx ::hot::ctx
+::hmac ::hot::hmac
+::time ::hot::time
+::screening ::merkle-science::screening
+
+header ::merkle-science::api/header
+parse-int ::merkle-science::api/parse-int
+
+DEFAULT_SIGNATURE_HEADER
+meta {
+    doc: """
+    Default header for the opt-in HMAC-SHA256 mode (`"x-signature"`). The
+    Merkle Science docs do not describe a signature header.
+
+    **Example**
+
+    ```hot
+    ::merkle-science::webhooks/DEFAULT_SIGNATURE_HEADER  // "x-signature"
+    ```
+    """
+}
+"x-signature"
+
+WEBHOOK_KEY_HEADER
+meta {
+    doc: """
+    Header that carries your configured Merkle Science Compass webhook key
+    (`"x-webhook-key"`); checked by the default verification mode.
+
+    **Example**
+
+    ```hot
+    ::merkle-science::webhooks/WEBHOOK_KEY_HEADER  // "x-webhook-key"
+    ```
+    """
+}
+"x-webhook-key"
+
+DEFAULT_FUTURE_SKEW_SECONDS
+meta {
+    doc: """
+    Default allowed forward clock skew in seconds (`60`) when enforcing a
+    webhook replay window with `max-age-seconds`.
+
+    **Example**
+
+    ```hot
+    ::merkle-science::webhooks/DEFAULT_FUTURE_SKEW_SECONDS  // 60
+    ```
+    """
+}
+60
+
+WEBHOOK_KEY_DOMAIN
+meta {no-doc: true}
+"hot.dev/merkle-science:webhook-key:v1"
+
+// ---------------------------------------------------------------------------
+// Signature & shared-key verification
+// ---------------------------------------------------------------------------
+
+strip-sha256-prefix
+meta {no-doc: true}
+fn (sig: Str): Str {
+  t trim(sig)
+  if(starts-with(lowercase(t), "sha256="), slice(t, 7, length(t)), t)
+}
+
+split-signatures
+meta {no-doc: true}
+fn (signature-header: Str): Vec<Str> {
+  filter(map(split(signature-header, ","), (part) { strip-sha256-prefix(part) }), (s) { not(is-empty(s)) })
+}
+
+verify-signature
+meta {
+    doc: """
+    Verify an HMAC-SHA256 signature header against a raw webhook body in
+    constant time using `::hot::hmac/hmac-verify-hex`, for the opt-in
+    `{mode: "hmac"}` of `verify-request`. The Merkle Science docs do not
+    describe webhook signatures; the default mode checks `X-WEBHOOK-KEY`. Supports optional
+    `sha256=` prefixes and comma-separated signatures during secret rotation
+    (evaluating every candidate so timing never leaks which slot matched).
+    Fails closed on an empty secret or empty signature, and masks `secret` via
+    `::hot::ctx/mark-secret`. Exposed for testing.
+
+    **Example**
+
+    ```hot
+    body "{\"event_type\":\"report:address.generated\"}"
+    sig ::hot::hmac/hmac-sha256("ms_whsec_test", body)
+    ::merkle-science::webhooks/verify-signature(sig, body, "ms_whsec_test")  // true
+    ```
+    """
+}
+fn (signature: Str, raw-body: Str | Bytes, secret: Str): Bool {
+  candidates split-signatures(signature)
+  cond {
+    is-empty(secret) => { false }
+    is-empty(candidates) => { false }
+    => {
+      ::ctx/mark-secret(secret)
+      reduce(candidates, (matched, candidate) {
+        ok-candidate ::hmac/hmac-verify-hex(secret, raw-body, candidate, "sha256")
+        or(matched, ok-candidate)
+      }, false)
+    }
+  }
+}
+
+constant-time-secret-eq
+meta {no-doc: true}
+fn (provided: Str, expected: Str): Bool {
+  cond {
+    or(is-empty(provided), is-empty(expected)) => { false }
+    => {
+      ::ctx/mark-secret(expected)
+      ::ctx/mark-secret(provided)
+      expected-mac ::hmac/hmac-sha256(WEBHOOK_KEY_DOMAIN, expected)
+      ::hmac/hmac-verify-hex(WEBHOOK_KEY_DOMAIN, provided, expected-mac, "sha256")
+    }
+  }
+}
+
+verify-webhook-key
+meta {
+    ctx: {"merkle-science.webhook.secret": {required: false}},
+    doc: """
+    Verify that a Merkle Science Compass webhook carries your configured
+    webhook key in the `X-WEBHOOK-KEY` header (case-insensitive), in constant
+    time. This is the default mode of `verify-request`. Uses
+    `merkle-science.webhook.secret` by default (halting if unset), or an
+    explicit `secret`; an empty secret or missing header fails closed (`false`).
+
+    **Example**
+
+    ```hot
+    req {headers: {"X-WEBHOOK-KEY": "ms_whsec_test"}, body-raw: "{}"}
+    ::merkle-science::webhooks/verify-webhook-key(req, "ms_whsec_test")  // true
+    ```
+    """
+}
+fn
+(request: Map): Bool {
+  secret or(::ctx/get("merkle-science.webhook.secret"), "")
+  if(is-empty(secret),
+    fail("merkle-science.webhook.secret is not set. Add your Merkle Science webhook secret in Context Variables to verify webhook requests.")
+  )
+  verify-webhook-key(request, secret)
+},
+(request: Map, secret: Str): Bool {
+  headers or(get(request, "headers"), {})
+  provided or(header(headers, WEBHOOK_KEY_HEADER), "")
+  constant-time-secret-eq(provided, secret)
+}
+
+// ---------------------------------------------------------------------------
+// Timestamp parsing & replay-window enforcement
+// ---------------------------------------------------------------------------
+
+parse-timestamp-ms
+meta {
+    doc: """
+    Parse a webhook timestamp into Unix epoch milliseconds from Unix seconds,
+    Unix milliseconds, a numeric string of either, or an RFC 3339 ISO-8601
+    string. Returns `null` when absent or invalid without throwing. Exposed for
+    testing.
+
+    **Example**
+
+    ```hot
+    ::merkle-science::webhooks/parse-timestamp-ms(1700000000)                // 1700000000000
+    ::merkle-science::webhooks/parse-timestamp-ms("2026-06-07T23:15:56Z")    // 1780874156000
+    ```
+    """
+}
+fn (value: Any): Int? {
+  as-int parse-int(value)
+  cond {
+    is-some(as-int) => {
+      cond {
+        lte(as-int, 0) => { null }
+        gte(as-int, 1000000000000) => { as-int }
+        => { mul(as-int, 1000) }
+      }
+    }
+
+    and(is-str(value), not(is-empty(trim(value)))) => {
+      inst ::time/Instant(trim(value))
+      match inst {
+        Result.Err => { null }
+        _ => { ::time/epoch-millis(inst) }
+      }
+    }
+    => { null }
+  }
+}
+
+is-fresh-timestamp
+meta {
+    doc: """
+    Check whether a webhook timestamp (Unix seconds, Unix ms, or RFC 3339
+    string) falls within `max-age-seconds` of `now-ms`, allowing up to
+    `future-skew-seconds` of forward clock drift (default `60`). Fails closed
+    on missing/invalid timestamps or non-positive `max-age-seconds`. Exposed
+    for testing.
+
+    **Example**
+
+    ```hot
+    ::merkle-science::webhooks/is-fresh-timestamp(1700000000, 300, 1700000100000)  // true
+    ::merkle-science::webhooks/is-fresh-timestamp(1700000000, 300, 1700000500000)  // false
+    ```
+    """
+}
+fn
+(timestamp: Any, max-age-seconds: Int, now-ms: Int): Bool {
+  is-fresh-timestamp(timestamp, max-age-seconds, now-ms, DEFAULT_FUTURE_SKEW_SECONDS)
+},
+(timestamp: Any, max-age-seconds: Int, now-ms: Int, future-skew-seconds: Int): Bool {
+  ts-ms parse-timestamp-ms(timestamp)
+  cond {
+    is-null(ts-ms) => { false }
+    lte(max-age-seconds, 0) => { false }
+    lt(future-skew-seconds, 0) => { false }
+    => {
+      age-ms sub(now-ms, ts-ms)
+      max-age-ms mul(max-age-seconds, 1000)
+      max-future-ms mul(future-skew-seconds, 1000)
+      and(lte(age-ms, max-age-ms), gte(age-ms, mul(-1, max-future-ms)))
+    }
+  }
+}
+
+parse-raw-json
+meta {no-doc: true}
+fn (raw: Str | Bytes): Any {
+  text if(is-bytes(raw), Str(raw), raw)
+  from-json(text)
+}
+
+extract-request-timestamp
+meta {no-doc: true}
+fn (headers: Map, parsed: Any, mode: Str): Any {
+  cond {
+    eq(mode, "hmac") => {
+      // Not in the vendor docs: header timestamps and created_at/updated_at
+      // are read only in the opt-in HMAC mode.
+      from-header or(header(headers, "x-timestamp"), header(headers, "x-signature-timestamp"))
+      cond {
+        is-some(from-header) => { from-header }
+        is-map(parsed) => {
+          or(get(parsed, "timestamp"), or(get(parsed, "created_at"), get(parsed, "updated_at")))
+        }
+        => { null }
+      }
+    }
+
+    is-map(parsed) => { get(parsed, "timestamp") }
+    => { null }
+  }
+}
+
+verify-request
+meta {
+    ctx: {"merkle-science.webhook.secret": {required: false}},
+    doc: """
+    Verify an inbound Merkle Science Compass webhook request. By default it
+    checks the `X-WEBHOOK-KEY` header (case-insensitive) against the webhook
+    key in constant time, as the Merkle Science docs describe. Uses
+    `merkle-science.webhook.secret` by default (halting if unset), or an
+    explicit `secret`; an empty explicit secret fails closed (`false`).
+
+    Optional `options`:
+    - `mode`: `"webhook-key"` (default) or `"hmac"`. `"hmac"` checks an
+      HMAC-SHA256 of `::hot::http/raw-body` in `X-Signature`; the Merkle
+      Science docs do not describe it. Modes never fall back to each other.
+    - `signature-header`: custom header name for `"hmac"` mode (default
+      `"x-signature"`)
+    - `max-age-seconds`: opt-in replay window; without it no timestamp is
+      checked. In the default mode it reads only the documented payload
+      `timestamp` and fails closed if that is missing or stale. Compass
+      replays `timestamp` verbatim across retries, so keep the window wider
+      than your retry policy. In `"hmac"` mode it prefers `X-Timestamp` /
+      `X-Signature-Timestamp` headers, then payload `timestamp` /
+      `created_at` / `updated_at`; the vendor docs do not describe these
+      headers.
+    - `now-ms`: override current epoch milliseconds (for deterministic tests)
+    - `future-skew-seconds`: allowed forward clock skew (default `60`)
+
+    **Example**
+
+    ```hot
+    merkle-webhook
+    meta {webhook: {service: "merkle-science", path: "/merkle-science/webhook"}, secret-headers: ["x-webhook-key"]}
+    fn (request) {
+      if(not(::merkle-science::webhooks/verify-request(request)),
+        ::hot::http/HttpResponse({status: 401, body: "invalid webhook key"}),
+        ::hot::http/HttpResponse({status: 200, body: {received: true}}))
+    }
+    ```
+    """
+}
+fn
+(request: Map): Bool {
+  secret or(::ctx/get("merkle-science.webhook.secret"), "")
+  if(is-empty(secret),
+    fail("merkle-science.webhook.secret is not set. Add your Merkle Science webhook secret in Context Variables to verify webhook requests.")
+  )
+  verify-request(request, secret, {})
+},
+(request: Map, secret: Str): Bool {
+  verify-request(request, secret, {})
+},
+(request: Map, secret: Str, options: Map): Bool {
+  headers or(get(request, "headers"), {})
+  mode lowercase(trim(Str(or(get(options, "mode"), "webhook-key"))))
+  raw ::hot::http/raw-body(request)
+  auth-ok cond {
+    eq(mode, "hmac") => {
+      sig-hdr or(get(options, "signature-header"), DEFAULT_SIGNATURE_HEADER)
+      sig or(header(headers, Str(sig-hdr)), "")
+      verify-signature(sig, raw, secret)
+    }
+
+    eq(mode, "webhook-key") => { verify-webhook-key(request, secret) }
+    => { false }
+  }
+
+  max-age get(options, "max-age-seconds")
+  cond {
+    not(auth-ok) => { false }
+    is-null(max-age) => { true }
+    not(is-int(max-age)) => { false }
+    => {
+      parsed parse-raw-json(raw)
+      ts extract-request-timestamp(headers, if(is-err(parsed), null, parsed), mode)
+      now-ms or(parse-int(get(options, "now-ms")), ::time/epoch-millis(::time/now()))
+      skew or(parse-int(get(options, "future-skew-seconds")), DEFAULT_FUTURE_SKEW_SECONDS)
+      is-fresh-timestamp(ts, max-age, now-ms, skew)
+    }
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Event parsing, deduplication, and predicates
+// ---------------------------------------------------------------------------
+
+payload-of
+meta {
+    doc: """
+    Extract the decoded JSON object payload from a webhook request Map, a
+    payload Map, a JSON string, or raw Bytes. Returns `{}` for non-JSON or
+    non-object inputs. Exposed for testing.
+
+    **Example**
+
+    ```hot
+    ::merkle-science::webhooks/payload-of("{\"event_type\":\"report:address.generated\",\"version\":\"2\"}")
+    // {event_type: "report:address.generated", version: "2"}
+    ```
+    """
+}
+fn (source: Any): Map {
+  cond {
+    is-map(source) => {
+      body get(source, "body")
+      cond {
+        or(is-some(get(source, "event_type")), or(is-some(get(source, "alert_id")), is-some(get(source, "risk_level")))) => {
+          untype(source)
+        }
+
+        is-map(body) => { untype(body) }
+        is-str(body) => { payload-of(body) }
+        is-some(get(source, "body-raw")) => { payload-of(get(source, "body-raw")) }
+        is-bytes(get(source, "body-bytes")) => { payload-of(Str(get(source, "body-bytes"))) }
+        => { untype(source) }
+      }
+    }
+
+    is-str(source) => {
+      parsed from-json(source)
+      match parsed {
+        Result.Err => { {} }
+        Map => { parsed }
+        _ => { {} }
+      }
+    }
+
+    is-bytes(source) => { payload-of(Str(source)) }
+    => { {} }
+  }
+}
+
+parse-event
+meta {
+    doc: """
+    Normalize a Merkle Science Compass webhook payload (from a request Map,
+    decoded Map, JSON Str, or Bytes) into a flat Map.
+
+    **Documented fields** (report-download completion events,
+    `report:{address|transaction|customer}.generated`): `event-type`
+    (`event_type`), `version`, `timestamp`, `request-id`
+    (`data.request_id`), `status` (`data.status`: `"completed"` or
+    `"failed"`), `download-url` (`data.download_url`, a signed URL valid for
+    7 days, masked with `::hot::ctx/mark-secret`), `message`
+    (`data.message`).
+
+    **Best-effort fields** (Merkle Science does not document alert event
+    payloads): `id`, `alert-id`, `entity-type`, `identifier`, `blockchain`,
+    `risk-level`, `risk-level-verbose`, `customer-id`, `triggered-rules`.
+    Also returned: `data` and the whole `payload`. Always verify the request
+    first.
+
+    **Example**
+
+    ```hot
+    ev ::merkle-science::webhooks/parse-event({
+      event_type: "report:address.generated",
+      version: "2",
+      timestamp: "2026-06-23T10:16:42+00:00",
+      data: {request_id: "11111111-1111-1111-1111-111111111111", status: "completed"}
+    })
+    ev.event-type  // "report:address.generated"
+    ev.status      // "completed"
+    ```
+    """
+}
+fn (source: Any): Map {
+  p payload-of(source)
+  data if(is-map(get(p, "data")), untype(get(p, "data")),
+    if(is-map(get(p, "alert")), untype(get(p, "alert")), {}))
+  raw-level or(
+    get(data, "risk_level"),
+    or(get(p, "risk_level"), or(get(data, "level"), get(p, "level")))
+  )
+  verbose or(
+    get(data, "risk_level_verbose"),
+    or(get(p, "risk_level_verbose"), or(get(data, "level_verbose"), get(p, "level_verbose")))
+  )
+  download-url get(data, "download_url")
+  if(and(is-str(download-url), not(is-empty(download-url))), ::ctx/mark-secret(download-url))
+  rules-raw or(get(data, "triggered_rules"), get(p, "triggered_rules"))
+  rules if(is-vec(rules-raw), rules-raw, [])
+  {
+    id: or(get(p, "id"), get(p, "event_id")),
+    event-type: or(get(p, "event_type"), or(get(p, "event"), get(p, "type"))),
+    version: get(p, "version"),
+    timestamp: or(get(p, "timestamp"), or(get(p, "created_at"), or(get(data, "timestamp"), get(data, "created_at")))),
+    alert-id: or(get(p, "alert_id"), or(get(data, "alert_id"), get(data, "id"))),
+    request-id: get(data, "request_id"),
+    download-url: download-url,
+    message: get(data, "message"),
+    entity-type: or(get(data, "entity_type"), get(p, "entity_type")),
+    identifier: or(
+      get(data, "identifier"),
+      or(get(data, "address"), or(get(data, "tx_hash"), or(get(p, "identifier"), or(get(p, "address"), get(p, "tx_hash")))))
+    ),
+    blockchain: or(get(data, "blockchain"), get(p, "blockchain")),
+    risk-level: ::screening/normalize-risk-level(raw-level, verbose),
+    risk-level-verbose: verbose,
+    status: or(get(data, "status"), get(p, "status")),
+    customer-id: or(get(data, "customer_id"), get(p, "customer_id")),
+    triggered-rules: rules,
+    data: data,
+    payload: p
+  }
+}
+
+construct-event
+meta {
+    ctx: {"merkle-science.webhook.secret": {required: false}},
+    doc: """
+    Verify a Merkle Science Compass webhook request (see `verify-request`) and
+    return the normalized event (see `parse-event`), or an `Err` if
+    verification or JSON parsing fails.
+
+    **Example**
+
+    ```hot
+    merkle-webhook
+    meta {webhook: {service: "merkle-science", path: "/merkle-science/webhook"}, secret-headers: ["x-webhook-key"]}
+    fn (request) {
+      event ::merkle-science::webhooks/construct-event(request)
+      cond {
+        is-err(event) => { ::hot::http/HttpResponse({status: 401, body: "invalid webhook key"}) }
+        => { ::hot::http/HttpResponse({status: 200, body: {key: ::merkle-science::webhooks/dedupe-key(event)}}) }
+      }
+    }
+    ```
+    """
+}
+fn
+(request: Map): Map {
+  secret or(::ctx/get("merkle-science.webhook.secret"), "")
+  if(is-empty(secret),
+    fail("merkle-science.webhook.secret is not set. Add your Merkle Science webhook secret in Context Variables to verify webhook requests.")
+  )
+  construct-event(request, secret, {})
+},
+(request: Map, secret: Str): Map {
+  construct-event(request, secret, {})
+},
+(request: Map, secret: Str, options: Map): Map {
+  cond {
+    not(verify-request(request, secret, options)) => { err("merkle-science: webhook verification failed") }
+    => {
+      raw ::hot::http/raw-body(request)
+      parsed parse-raw-json(raw)
+      cond {
+        is-err(parsed) => { err("merkle-science: webhook body is not a JSON object") }
+        not(is-map(parsed)) => { err("merkle-science: webhook body is not a JSON object") }
+        => { parse-event(parsed) }
+      }
+    }
+  }
+}
+
+dedupe-key
+meta {
+    doc: """
+    Deterministic deduplication key for idempotent handling of Merkle Science
+    webhook deliveries. Uses `{event-type}|{id}` when the event `id` is
+    present, `{event-type}|{alert-id}|{timestamp}` when `alert-id` is present,
+    `{event-type}|{request-id}` for report-download events, or falls back to
+    `{event-type}|{identifier}|{blockchain}|{timestamp}`. Pure.
+
+    **Example**
+
+    ```hot
+    ::merkle-science::webhooks/dedupe-key({id: "evt_99", event-type: "alert.created"})
+    // "alert.created|evt_99"
+    ```
+    """
+}
+fn (event: Map): Str {
+  ev-type or(get(event, "event-type"), or(get(event, "event_type"), get(event, "type")))
+  ev-id or(get(event, "id"), get(event, "event_id"))
+  alert-id or(get(event, "alert-id"), get(event, "alert_id"))
+  request-id or(get(event, "request-id"), get-in(event, ["data", "request_id"]))
+  ts or(get(event, "timestamp"), get(event, "created_at"))
+  cond {
+    is-some(ev-id) => {
+      parts filter([ev-type, ev-id], is-some)
+      join(map(parts, (v) { Str(v) }), "|")
+    }
+
+    is-some(alert-id) => {
+      parts filter([ev-type, alert-id, ts], is-some)
+      join(map(parts, (v) { Str(v) }), "|")
+    }
+
+    is-some(request-id) => {
+      parts filter([ev-type, request-id], is-some)
+      join(map(parts, (v) { Str(v) }), "|")
+    }
+    => {
+      parts filter([ev-type, get(event, "identifier"), get(event, "blockchain"), ts], is-some)
+      join(map(parts, (v) { Str(v) }), "|")
+    }
+  }
+}
+
+is-alert-event
+meta {
+    doc: """
+    True when a normalized or raw webhook event represents an alert
+    notification (its `event-type` mentions `"alert"` or it carries an
+    `alert-id` / `triggered-rules`). Pure.
+
+    **Example**
+
+    ```hot
+    ::merkle-science::webhooks/is-alert-event({event-type: "alert.created", alert-id: "alt_1"})  // true
+    ```
+    """
+}
+fn (event: Any): Bool {
+  ev if(and(is-map(event), is-some(get(event, "event-type"))), event, parse-event(event))
+  t lowercase(trim(Str(or(get(ev, "event-type"), ""))))
+  rules or(get(ev, "triggered-rules"), [])
+  or(contains(t, "alert"), or(is-some(get(ev, "alert-id")), not(is-empty(rules))))
+}
+
+is-high-risk-event
+meta {
+    doc: """
+    True when a normalized or raw webhook event carries a `"high"` or
+    `"critical"` normalized risk level. Pure.
+
+    **Example**
+
+    ```hot
+    ::merkle-science::webhooks/is-high-risk-event({risk-level: "high"})  // true
+    ::merkle-science::webhooks/is-high-risk-event({risk-level: "low"})   // false
+    ```
+    """
+}
+fn (event: Any): Bool {
+  ev if(and(is-map(event), is-some(get(event, "risk-level"))), event, parse-event(event))
+  in(get(ev, "risk-level"), ["high", "critical"])
+}

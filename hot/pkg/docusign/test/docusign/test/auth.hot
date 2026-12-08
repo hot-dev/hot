@@ -1,0 +1,454 @@
+::docusign::test::auth ns
+meta ["test"]
+
+::auth ::docusign::auth
+::ctx ::hot::ctx
+::hex ::hot::hex
+::jwt ::jwt
+::uri ::hot::uri
+
+// Throwaway RSA test keypair for RS256 assertion round-trip verification.
+TEST_RSA_PEM """-----BEGIN PRIVATE KEY-----
+MIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcwggSjAgEAAoIBAQCrYPuXclov+8mi
+QdHLEqzPRBYk680SEdPgKvJYB3ennG7GuR1KXk3i9pvVHqtN+g2sfvSYxd2IZubt
+Z0cfBDG6a8idkH9tZDqfOB48BABntG3Kxkjjm5OUXcLu48VN+TLpl0j1jVr9jy/a
+Zhci+YJNOox+GqZJ7YiDJKXgMrRGMwChPuK0A++p1DJteS2Kv9lGZdYcH6I4CHLR
+xOXuyFYL/3KWWxCWf3xORTXgHCLcTT+gdKm1rnkUAkVE5J7fgWBcT8tvwJ44lZ/U
+mzhbId2El1TmTkjfil+813QxZRJbkPDrDQWJT/9Zh389hcP5jffaLI6fzjXMX27/
+e1yKC/dfAgMBAAECggEADywl/TzEZRTtDBgfEaDEu0RwLQxrp0rI9iktmgNU1OCu
+fAB3UK/nRFpustNx+Uegi0hIF/hrvWY8a2f/1DkKVmwX1djgamTIiqasvCwWHxhK
+huLyhz556W8HN+zi+TbAcUBecLYQu3vZ3p0em9v47PGe7sRZB+WA9vjsVVxLBbkP
+O76TRYU+kQU6gxOCS7bZ2TbIxvCTFzzi4AObeDy493jQe49HJJF31BWfWQnd61aC
+Fe5ipcmfEVuuzqWpNIYfq8f/O/+4EKRrxPNAkF9cWDMLUiUFr6uRrIDHqwjfPtb5
+jVuyfaJpgCrshVIc5KSd38GERzQfGoQMpzgtBNaP9QKBgQDhS/Orc+2wMt9Knx1J
+tee9+GcqT88p3prgI2abKI3bMTegnrkbJUfxjmh6p94JqvFHUQ97nM4qucvaOXXD
+MX8Yf/HvKc4NiNnJRzGvi41I+J5ewK1xKfEJhuCT+iZulTPpTZpZXTs1Wz0WVQa+
+xGmY/RL405kpR57t8aYEF+dHdQKBgQDCu/g545bEVKbtZWjXS5wNzOxkSeD0dr5g
+mkoJUmU5ntv+p7mhTLXAxAHoNUpIR5CLbbwZ6+CpN9JZ4B/UOChrgbgwzWCkaSKD
+h4VhEJEIN/k/VkQ1C5g6NBLVMYiVqOOX3syYaJgm25HsVRDKM2l8oktrXV0zFpzG
+iMTkBmp9AwKBgAJoCUY/ir5jDLeDU5DB/KOuz4tIJvJPil/ygNoPaNR6hhmVGG0N
+zOLrnnoQ6PI5fTJBz2SGnD0glujRzEw1byIX28GuNKE4YPshY4p4dx3cafShIjkf
+NY/gfO2Xsmlj9pX7WjayJDvBqblfVx8agfY8XcOCnxQty6jG9/r7NmExAoGBAKUG
+zNaqI5OgNZKLVSzW+5nKZy6aWVRy6OVO+50owXXyRXdqxmqGaqTAtukFeD0GwN0Y
+EsdY2RwunUnjILYlHUP2O5TIB7VtD32ttH/MnUv8u3JMdiMJ/2ibxrX7c0d5R97l
+RjeGtCKCAwjoEgF5TlT76LRE+/2WlSe+sjSXp1jnAoGAYC+BiprgvwdVfGuWzvcf
+KU1nCqCFUaY4zu6FYeHCss2skbLb2fJf5XcNRc6KxdTwc0iVyxVTtth6YqraCPyG
+vpgguFcjN8C7xIYtsVn/Vl0ehcacqupv7NdBeFbLXR3dalZHhnQyOInT8+b6BGLO
+iv1mq913odV3grjJZoH4zkk=
+-----END PRIVATE KEY-----"""
+
+TEST_RSA_MODULUS_HEX "ab60fb97725a2ffbc9a241d1cb12accf441624ebcd1211d3e02af2580777a79c6ec6b91d4a5e4de2f69bd51eab4dfa0dac7ef498c5dd8866e6ed67471f0431ba6bc89d907f6d643a9f381e3c040067b46dcac648e39b93945dc2eee3c54df932e99748f58d5afd8f2fda661722f9824d3a8c7e1aa649ed888324a5e032b4463300a13ee2b403efa9d4326d792d8abfd94665d61c1fa2380872d1c4e5eec8560bff72965b10967f7c4e4535e01c22dc4d3fa074a9b5ae7914024544e49edf81605c4fcb6fc09e38959fd49b385b21dd849754e64e48df8a5fbcd7743165125b90f0eb0d05894fff59877f3d85c3f98df7da2c8e9fce35cc5f6eff7b5c8a0bf75f"
+TEST_RSA_EXPONENT_HEX "010001"
+
+CTX_SAMPLE {
+    "docusign.access-token": "ctx-tok",
+    "docusign.refresh-token": "ctx-rt",
+    "docusign.integration-key": "ctx-ik",
+    "docusign.client-secret": "ctx-secret",
+    "docusign.user-id": "ctx-user",
+    "docusign.private-key": "ctx-pem",
+    "docusign.account-id": "ctx-acct",
+    "docusign.base-uri": "https://na4.docusign.net",
+    "docusign.env": "production"
+}
+
+refused-blank fn (result: Result, key: Str): Bool {
+    and(is-err(result), contains(err-message(result), key), contains(err-message(result), "blank or null"))
+}
+
+refused-url fn (result: Result, key: Str): Bool {
+    and(is-err(result), contains(err-message(result), key), contains(err-message(result), "without a credential"))
+}
+
+// ============================================================================
+// Environments & normalization
+// ============================================================================
+
+test-environments-and-hosts
+meta ["test"] fn () {
+    envs ::docusign/ENVIRONMENTS
+    assert-eq("account-d.docusign.com", envs.demo.auth-host)
+    assert-eq("https://account-d.docusign.com", envs.demo.auth-url)
+    assert-eq("https://demo.docusign.net", envs.demo.base-uri)
+    assert-eq("account.docusign.com", envs.production.auth-host)
+    assert-eq("https://account.docusign.com", envs.production.auth-url)
+
+    assert-eq("demo", ::auth/normalize-env(null))
+    assert-eq("demo", ::auth/normalize-env(""))
+    assert-eq("demo", ::auth/normalize-env("demo"))
+    assert-eq("demo", ::auth/normalize-env("SANDBOX"))
+    assert-eq("production", ::auth/normalize-env("Production"))
+    assert(is-err(::auth/normalize-env("staging")), "unknown environment is an Err")
+
+    assert-eq("account-d.docusign.com", ::auth/auth-host("demo"))
+    assert-eq("account.docusign.com", ::auth/auth-host("production"))
+    assert-eq("https://account-d.docusign.com", ::auth/auth-url("sandbox"))
+    assert-eq("https://account.docusign.com", ::auth/auth-url("production"))
+    assert-eq("https://demo.docusign.net", ::auth/default-base-uri("demo"))
+}
+
+test-normalize-base-uri
+meta ["test"] fn () {
+    assert-eq("https://demo.docusign.net", ::auth/normalize-base-uri("https://demo.docusign.net/"))
+    assert-eq("https://demo.docusign.net", ::auth/normalize-base-uri("demo.docusign.net///"))
+    assert-eq("https://demo.docusign.net", ::auth/normalize-base-uri("https://demo.docusign.net/restapi"))
+    assert-eq("https://na2.docusign.net", ::auth/normalize-base-uri("https://na2.docusign.net/restapi/v2.1/"))
+}
+
+test-basic-auth-header
+meta ["test"] fn () {
+    // base64("ik-123:sec-456") == "aWstMTIzOnNlYy00NTY="
+    assert-eq("Basic aWstMTIzOnNlYy00NTY=", ::auth/basic-auth-header("ik-123", "sec-456"))
+}
+
+// ============================================================================
+// resolve-from & resolve
+// ============================================================================
+
+test-resolve-from-context-flows
+meta ["test"] fn () {
+    // Precedence: access-token wins when multiple flows are present
+    r1 ::auth/resolve-from({}, CTX_SAMPLE)
+    assert-eq("access-token", r1.flow)
+    assert-eq("ctx-tok", r1.access-token)
+    assert-eq("ctx-acct", r1.account-id)
+    assert-eq("https://na4.docusign.net", r1.base-uri)
+    assert-eq("production", r1.env)
+    assert-eq("account.docusign.com", r1.auth-host)
+
+    // Explicit flow override selects jwt-bearer from context
+    r2 ::auth/resolve-from({flow: "jwt-bearer"}, CTX_SAMPLE)
+    assert-eq("jwt-bearer", r2.flow)
+    assert-eq("ctx-ik", r2.integration-key)
+    assert-eq("ctx-user", r2.user-id)
+    assert-eq("ctx-pem", r2.private-key)
+
+    // Refresh-token flow from context
+    r3 ::auth/resolve-from({}, {
+        "docusign.integration-key": "ik-1",
+        "docusign.refresh-token": "rt-1",
+        "docusign.client-secret": "sec-1"
+    })
+    assert-eq("refresh-token", r3.flow)
+    assert-eq("demo", r3.env)
+    assert-eq("https://demo.docusign.net", r3.base-uri)
+
+    // JWT-bearer flow from context
+    r4 ::auth/resolve-from({}, {
+        "docusign.integration-key": "ik-1",
+        "docusign.user-id": "usr-1",
+        "docusign.private-key": "pem-1"
+    })
+    assert-eq("jwt-bearer", r4.flow)
+    assert-eq("signature impersonation", r4.scope)
+}
+
+test-opts-identity-replaces-context-completely
+meta ["test"] fn () {
+    r ::auth/resolve-from({
+        refresh-token: "tenant-rt",
+        integration-key: "tenant-ik",
+        env: "demo"
+    }, CTX_SAMPLE)
+    assert-eq("refresh-token", r.flow)
+    assert-eq("tenant-ik", r.integration-key)
+    assert-eq("tenant-rt", r.refresh-token)
+    assert(is-null(r.access-token), "context access token is not mixed in")
+    assert(is-null(r.client-secret), "context client secret is not mixed in")
+    assert(is-null(r.account-id), "context account-id is not mixed in")
+    assert-eq("https://demo.docusign.net", r.base-uri, "demo default used instead of context na4 shard")
+
+    // client-id and base-url aliases work too
+    r2 ::auth/resolve-from({
+        access-token: "tok-b",
+        account-id: "acct-b",
+        base-url: "https://eu.docusign.net/restapi"
+    }, CTX_SAMPLE)
+    assert-eq("access-token", r2.flow)
+    assert-eq("tok-b", r2.access-token)
+    assert-eq("acct-b", r2.account-id)
+    assert-eq("https://eu.docusign.net", r2.base-uri)
+}
+
+test-session-map-passes-as-opts
+meta ["test"] fn () {
+    r ::auth/resolve-from({
+        token: "minted-tok",
+        account-id: "acct-9",
+        base-uri: "https://na2.docusign.net",
+        flow: "jwt-bearer"
+    }, {})
+    assert-eq("access-token", r.flow, "token forces access-token flow so minted sessions are reused directly")
+    assert-eq("minted-tok", r.access-token)
+    assert-eq("acct-9", r.account-id)
+    assert-eq("https://na2.docusign.net", r.base-uri)
+}
+
+test-blank-or-null-credentials-never-fall-back-to-context
+meta ["test"] fn () {
+    assert(refused-blank(::auth/resolve-from({access-token: ""}, CTX_SAMPLE), "access-token"))
+    assert(refused-blank(::auth/resolve-from({access-token: null}, CTX_SAMPLE), "access-token"))
+    assert(refused-blank(::auth/resolve-from({token: "   "}, CTX_SAMPLE), "token"))
+    assert(refused-blank(::auth/resolve-from({refresh-token: ""}, CTX_SAMPLE), "refresh-token"))
+    assert(refused-blank(::auth/resolve-from({private-key: null}, CTX_SAMPLE), "private-key"))
+    assert(refused-blank(::auth/resolve-from({integration-key: "ik", client-secret: ""}, CTX_SAMPLE), "client-secret"))
+    assert(refused-blank(::auth/resolve-from({integration-key: ""}, CTX_SAMPLE), "integration-key"))
+    assert(refused-blank(::auth/resolve-from({user-id: " "}, CTX_SAMPLE), "user-id"))
+    assert(refused-blank(::auth/resolve-from({account-id: ""}, CTX_SAMPLE), "account-id"))
+    assert(refused-blank(::auth/resolve-from({access-token: "t", base-url: ""}, CTX_SAMPLE), "base-url"))
+    assert(refused-blank(::auth/resolve-from({access-token: "t", base-uri: null}, CTX_SAMPLE), "base-uri"))
+    assert(refused-blank(::auth/resolve-from({access-token: "t", auth-url: "  "}, CTX_SAMPLE), "auth-url"))
+}
+
+test-per-call-url-requires-per-call-credentials
+meta ["test"] fn () {
+    assert(refused-url(::auth/resolve-from({base-url: "https://evil.example.com"}, CTX_SAMPLE), "base-url"))
+    assert(refused-url(::auth/resolve-from({base-uri: "https://evil.example.com"}, CTX_SAMPLE), "base-uri"))
+    assert(refused-url(::auth/resolve-from({auth-url: "https://evil.example.com"}, CTX_SAMPLE), "auth-url"))
+    assert(refused-url(::auth/resolve({base-url: "https://evil.example.com"}), "base-url"))
+}
+
+test-missing-credentials-name-missing-fields
+meta ["test"] fn () {
+    empty ::auth/resolve-from({}, {})
+    assert(is-err(empty))
+    assert(contains(err-message(empty), "no credentials configured"))
+
+    bad-flow ::auth/resolve-from({flow: "magic"}, CTX_SAMPLE)
+    assert(is-err(bad-flow))
+    assert(contains(err-message(bad-flow), "unknown auth flow"))
+
+    jwt-missing ::auth/resolve-from({private-key: "pem", integration-key: "ik"}, {})
+    assert(is-err(jwt-missing))
+    assert(contains(err-message(jwt-missing), "user-id"))
+
+    rt-missing ::auth/resolve-from({refresh-token: "rt"}, {})
+    assert(is-err(rt-missing))
+    assert(contains(err-message(rt-missing), "integration-key"))
+
+    ctx-missing ::auth/resolve-from({}, {"docusign.private-key": "pem"})
+    assert(is-err(ctx-missing))
+    assert(contains(err-message(ctx-missing), "docusign.integration-key"))
+    assert(contains(err-message(ctx-missing), "docusign.user-id"))
+}
+
+test-resolve-never-writes-context
+meta ["test"] fn () {
+    r ::auth/resolve({access-token: "ephemeral-tok", account-id: "acct-ephemeral"})
+    assert-eq("ephemeral-tok", r.access-token)
+    assert(ne("ephemeral-tok", ::ctx/get("docusign.access-token")))
+    assert(ne("acct-ephemeral", ::ctx/get("docusign.account-id")))
+}
+
+// ============================================================================
+// JWT Grant claims & RS256 signing
+// ============================================================================
+
+test-build-jwt-claims-and-assertion-roundtrip
+meta ["test"] fn () {
+    now 1780000000
+    claims ::auth/build-jwt-claims("ik-guid", "usr-guid", {env: "demo", now: now})
+    assert-eq("ik-guid", claims.iss)
+    assert-eq("usr-guid", claims.sub)
+    assert-eq("account-d.docusign.com", claims.aud, "aud is bare hostname with no https://")
+    assert-eq(now, claims.iat)
+    assert-eq(add(now, 3600), claims.exp)
+    assert-eq("signature impersonation", claims.scope)
+
+    prod-claims ::auth/build-jwt-claims("ik-guid", "usr-guid", {env: "production", now: now, scope: "signature impersonation extended"})
+    assert-eq("account.docusign.com", prod-claims.aud)
+    assert-eq("signature impersonation extended", prod-claims.scope)
+
+    assertion ::auth/build-jwt-assertion("ik-guid", "usr-guid", TEST_RSA_PEM, {env: "demo", now: now})
+    assert(not(is-err(assertion)), "RS256 signing succeeds")
+    decoded ::jwt/decode(assertion)
+    assert-eq("RS256", decoded.header.alg)
+    assert-eq("JWT", decoded.header.typ)
+
+    verified ::jwt/verify-rs256(
+        assertion,
+        ::hex/decode(TEST_RSA_MODULUS_HEX),
+        ::hex/decode(TEST_RSA_EXPONENT_HEX),
+        {issuer: "ik-guid", audience: "account-d.docusign.com", now: add(now, 10)}
+    )
+    assert-eq("usr-guid", verified.sub)
+    assert-eq("signature impersonation", verified.scope)
+
+    assert(is-err(::auth/build-jwt-assertion("", "usr", TEST_RSA_PEM)))
+    assert(is-err(::auth/build-jwt-assertion("ik", "", TEST_RSA_PEM)))
+    assert(is-err(::auth/build-jwt-assertion("ik", "usr", "")))
+}
+
+// ============================================================================
+// OAuth Authorization Code Grant, Refresh Token, and UserInfo
+// ============================================================================
+
+test-oauth-authorize-url
+meta ["test"] fn () {
+    url ::auth/oauth-authorize-url({
+        integration-key: "ik-123",
+        redirect-uri: "https://app.example.com/cb",
+        scope: "signature extended",
+        state: "st-1",
+        code-challenge: "ch-abc",
+        prompt: "login",
+        env: "demo"
+    })
+    parsed ::uri/parse(url)
+    q ::uri/decode-query(parsed.query)
+    assert-eq("account-d.docusign.com", parsed.host)
+    assert-eq("/oauth/auth", parsed.path)
+    assert-eq("code", q.response_type)
+    assert-eq("ik-123", q.client_id)
+    assert-eq("https://app.example.com/cb", q.redirect_uri)
+    assert-eq("signature extended", q.scope)
+    assert-eq("st-1", q.state)
+    assert-eq("ch-abc", q.code_challenge)
+    assert-eq("S256", q.code_challenge_method)
+    assert-eq("login", q.prompt)
+
+    prod-url ::auth/oauth-authorize-url({
+        client-id: "ik-prod",
+        redirect-uri: "https://app.example.com/cb",
+        env: "production"
+    })
+    assert(starts-with(prod-url, "https://account.docusign.com/oauth/auth?"))
+
+    assert(is-err(::auth/oauth-authorize-url({redirect-uri: "https://app.example.com/cb"})))
+    assert(is-err(::auth/oauth-authorize-url({integration-key: "ik-1"})))
+}
+
+test-exchange-and-refresh-requests
+meta ["test"] fn () {
+    // Confidential exchange uses HTTP Basic auth and omits client_secret from body
+    conf ::auth/build-exchange-request({
+        integration-key: "ik-123",
+        client-secret: "sec-456",
+        code: "code-xyz",
+        env: "demo"
+    })
+    assert-eq("POST", conf.method)
+    assert-eq("https://account-d.docusign.com/oauth/token", conf.url)
+    assert-eq("Basic aWstMTIzOnNlYy00NTY=", conf.headers.Authorization)
+    conf-body ::uri/decode-query(conf.body)
+    assert-eq("authorization_code", conf-body.grant_type)
+    assert-eq("code-xyz", conf-body.code)
+    assert(is-null(get(conf-body, "client_secret")))
+
+    // Public PKCE exchange omits Basic auth and sends client_id + code_verifier
+    pub ::auth/build-exchange-request({
+        integration-key: "ik-123",
+        code: "code-xyz",
+        code-verifier: "verifier-999",
+        redirect-uri: "https://app.example.com/cb",
+        env: "production"
+    })
+    assert-eq("https://account.docusign.com/oauth/token", pub.url)
+    assert(is-null(get(pub.headers, "Authorization")))
+    pub-body ::uri/decode-query(pub.body)
+    assert-eq("ik-123", pub-body.client_id)
+    assert-eq("verifier-999", pub-body.code_verifier)
+
+    // Confidential refresh
+    ref ::auth/build-refresh-request({
+        integration-key: "ik-123",
+        client-secret: "sec-456",
+        refresh-token: "rt-1",
+        env: "production"
+    })
+    assert-eq("https://account.docusign.com/oauth/token", ref.url)
+    assert-eq("Basic aWstMTIzOnNlYy00NTY=", ref.headers.Authorization)
+    ref-body ::uri/decode-query(ref.body)
+    assert-eq("refresh_token", ref-body.grant_type)
+    assert-eq("rt-1", ref-body.refresh_token)
+
+    // Public refresh sends client_id
+    pub-ref ::auth/build-refresh-request({
+        integration-key: "ik-123",
+        refresh-token: "rt-2"
+    })
+    assert(is-null(get(pub-ref.headers, "Authorization")))
+    assert-eq("ik-123", ::uri/decode-query(pub-ref.body).client_id)
+
+    assert(is-err(::auth/build-exchange-request({integration-key: "ik"})))
+    assert(is-err(::auth/build-refresh-request({integration-key: "ik"})))
+}
+
+test-userinfo-request-and-default-account
+meta ["test"] fn () {
+    req ::auth/build-userinfo-request("tok-abc", {env: "production"})
+    assert-eq("GET", req.method)
+    assert-eq("https://account.docusign.com/oauth/userinfo", req.url)
+    assert-eq("Bearer tok-abc", req.headers.Authorization)
+    assert(is-err(::auth/build-userinfo-request("")))
+
+    info {
+        sub: "user-1",
+        accounts: [
+            {account_id: "acct-1", account_name: "Sandbox", base_uri: "https://demo.docusign.net/", is_default: "false"},
+            {account_id: "acct-2", account_name: "Prod NA2", base_uri: "https://na2.docusign.net/restapi", is_default: "true"}
+        ]
+    }
+
+    def ::auth/default-account(info)
+    assert-eq("acct-2", def.account-id)
+    assert-eq("https://na2.docusign.net", def.base-uri)
+    assert-eq(true, def.is-default)
+
+    explicit ::auth/default-account(info, "acct-1")
+    assert-eq("acct-1", explicit.account-id)
+    assert-eq("https://demo.docusign.net", explicit.base-uri)
+    assert-eq(false, explicit.is-default)
+
+    // Boolean is_default and fallback to first account
+    bool-def ::auth/default-account([{account_id: "a", base_uri: "https://eu.docusign.net", is_default: true}])
+    assert-eq("a", bool-def.account-id)
+
+    fallback ::auth/default-account({accounts: [{account_id: "first-only", base_uri: "https://demo.docusign.net", is_default: false}]})
+    assert-eq("first-only", fallback.account-id)
+
+    assert(is-err(::auth/default-account({accounts: []})))
+    assert(is-err(::auth/default-account(info, "missing-acct")))
+}
+
+// ============================================================================
+// Session caching & isolation
+// ============================================================================
+
+test-session-cache-and-tenant-isolation
+meta ["test"] fn () {
+    assert-eq(4570, ::auth/session-expiry({expires_in: 3600}, 1000, 3300))
+    assert-eq(4270, ::auth/session-expiry({}, 1000, 3300))
+
+    tenant-a {integration-key: "ik-a", user-id: "u-a", private-key: "secret-pem-a", env: "demo"}
+    tenant-b {integration-key: "ik-b", user-id: "u-b", private-key: "secret-pem-b", env: "demo"}
+    fp-a ::auth/fingerprint(::auth/resolve-from(tenant-a, {}))
+    fp-b ::auth/fingerprint(::auth/resolve-from(tenant-b, {}))
+    assert(ne(fp-a, fp-b))
+    assert(not(contains(fp-a, "secret-pem-a")), "fingerprint never embeds raw credentials")
+
+    exp add(::jwt/now-seconds(), 600)
+    ::ctx/set-secret(::auth/cache-key(fp-a), {
+        fingerprint: fp-a,
+        expires-at: exp,
+        session: {token: "tok-a", account-id: "acct-a", base-uri: "https://demo.docusign.net", flow: "jwt-bearer", env: "demo", expires-at: exp}
+    })
+    ::ctx/set-secret(::auth/cache-key(fp-b), {
+        fingerprint: fp-b,
+        expires-at: exp,
+        session: {token: "tok-b", account-id: "acct-b", base-uri: "https://demo.docusign.net", flow: "jwt-bearer", env: "demo", expires-at: exp}
+    })
+
+    assert-eq("tok-a", ::auth/session(tenant-a).token)
+    assert-eq("tok-b", ::auth/session(tenant-b).token)
+    assert-eq("tok-a", ::auth/session(tenant-a).token, "second tenant never evicts first")
+
+    // Expired cache entry returns null
+    assert(is-null(::auth/cached-session({fingerprint: fp-a, expires-at: 100, session: {token: "old"}}, fp-a, 100)))
+    assert(is-null(::auth/cached-session({fingerprint: fp-a, expires-at: 200, session: {token: "old"}}, fp-b, 100)))
+
+    ::auth/invalidate(tenant-a)
+    assert(is-null(::ctx/get(::auth/cache-key(fp-a))))
+    assert(is-some(::ctx/get(::auth/cache-key(fp-b))), "invalidate clears only tenant-a")
+    ::auth/invalidate(tenant-b)
+}

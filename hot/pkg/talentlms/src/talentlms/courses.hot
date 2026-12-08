@@ -1,0 +1,1053 @@
+::talentlms::courses ns
+meta {
+    doc: """
+    TalentLMS REST API v1 Courses, Enrollments, Completion Status, Groups,
+    Branches, Categories, Timeline, and Test/Survey Answers.
+
+    - Courses & enrollments: `list-courses`, `get-course`,
+      `get-user-course-status`, `enroll-user`, `unenroll-user`,
+      `parse-completion`
+    - Groups: `list-groups`, `get-group`, `add-user-to-group`
+    - Branches & categories: `list-branches`, `get-branch`, `list-categories`,
+      `get-category`
+    - Audit timeline & assessments: `get-timeline`, `get-test-answers`,
+      `get-survey-answers`
+
+    Every API-calling function accepts an optional trailing `opts` Map
+    (`api-key`, `domain`, `base-url`) resolved by `::talentlms::api/resolve`.
+    Pure `*-request` builders are exported for hermetic testing and inspection.
+    """
+}
+
+::api ::talentlms::api
+::re ::hot::regex
+
+// ---------------------------------------------------------------------------
+// Completion status & role constants
+// ---------------------------------------------------------------------------
+
+STATUS_COMPLETED
+meta {
+    doc: """
+    Normalized completion status for a completed course (`"completed"`).
+
+    **Example**
+
+    ```hot
+    ::talentlms::courses/STATUS_COMPLETED  // "completed"
+    ```
+    """
+}
+"completed"
+
+STATUS_INCOMPLETE
+meta {
+    doc: """
+    Normalized completion status for an in-progress / incomplete course (`"incomplete"`).
+
+    **Example**
+
+    ```hot
+    ::talentlms::courses/STATUS_INCOMPLETE  // "incomplete"
+    ```
+    """
+}
+"incomplete"
+
+STATUS_NOT_ATTEMPTED
+meta {
+    doc: """
+    Normalized completion status for an enrolled but unstarted course (`"not_attempted"`).
+
+    **Example**
+
+    ```hot
+    ::talentlms::courses/STATUS_NOT_ATTEMPTED  // "not_attempted"
+    ```
+    """
+}
+"not_attempted"
+
+STATUS_PASSED
+meta {
+    doc: """
+    Normalized completion status for a passed course (`"passed"`).
+
+    **Example**
+
+    ```hot
+    ::talentlms::courses/STATUS_PASSED  // "passed"
+    ```
+    """
+}
+"passed"
+
+STATUS_FAILED
+meta {
+    doc: """
+    Normalized completion status for a failed course (`"failed"`).
+
+    **Example**
+
+    ```hot
+    ::talentlms::courses/STATUS_FAILED  // "failed"
+    ```
+    """
+}
+"failed"
+
+COMPLETION_STATUSES
+meta {
+    doc: """
+    Map of canonical TalentLMS completion statuses keyed by kebab-case symbol.
+
+    **Example**
+
+    ```hot
+    ::talentlms::courses/COMPLETION_STATUSES.not-attempted  // "not_attempted"
+    ```
+    """
+}
+{
+  completed: STATUS_COMPLETED,
+  incomplete: STATUS_INCOMPLETE,
+  not-attempted: STATUS_NOT_ATTEMPTED,
+  passed: STATUS_PASSED,
+  failed: STATUS_FAILED
+}
+
+ROLE_LEARNER
+meta {
+    doc: """
+    TalentLMS course enrollment role for learners (`"learner"`, API default).
+
+    **Example**
+
+    ```hot
+    ::talentlms::courses/ROLE_LEARNER  // "learner"
+    ```
+    """
+}
+"learner"
+
+ROLE_INSTRUCTOR
+meta {
+    doc: """
+    TalentLMS course enrollment role for instructors (`"instructor"`).
+
+    **Example**
+
+    ```hot
+    ::talentlms::courses/ROLE_INSTRUCTOR  // "instructor"
+    ```
+    """
+}
+"instructor"
+
+ENROLLMENT_ROLES
+meta {
+    doc: """
+    Valid TalentLMS `role` values accepted by `enroll-user` (`POST /addusertocourse`).
+
+    **Example**
+
+    ```hot
+    in("learner", ::talentlms::courses/ENROLLMENT_ROLES)  // true
+    ```
+    """
+}
+[ROLE_LEARNER, ROLE_INSTRUCTOR]
+
+non-blank
+meta {no-doc: true}
+fn (value: Any): Str? {
+  cond {
+    is-str(value) => {
+      trimmed trim(value)
+      if(is-empty(trimmed), null, trimmed)
+    }
+    => { null }
+  }
+}
+
+non-blank-id
+meta {no-doc: true}
+fn (value: Any): Str? {
+  cond {
+    is-int(value) => { Str(value) }
+    is-str(value) => { non-blank(value) }
+    => { null }
+  }
+}
+
+parse-percentage
+meta {no-doc: true}
+fn (value: Any): Int? {
+  cond {
+    is-int(value) => { value }
+    is-dec(value) => { Int(first(split(Str(value), "."))) }
+    not(is-str(value)) => { null }
+    => {
+      cleaned ::re/replace-all(trim(value), "%$", "") |> trim()
+      cond {
+        ::re/is-match(cleaned, "^[0-9]{1,3}(?:\\.[0-9]+)?$") => { Int(first(split(cleaned, "."))) }
+        => { null }
+      }
+    }
+  }
+}
+
+parse-score
+meta {no-doc: true}
+fn (value: Any): Any {
+  cond {
+    or(is-int(value), is-dec(value)) => { value }
+    not(is-str(value)) => { null }
+    => {
+      cleaned ::re/replace-all(trim(value), "%$", "") |> trim()
+      cond {
+        ::re/is-match(cleaned, "^-?[0-9]{1,9}$") => { Int(cleaned) }
+        ::re/is-match(cleaned, "^-?[0-9]{1,9}\\.[0-9]+$") => { Dec(cleaned) }
+        => { null }
+      }
+    }
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Courses
+// ---------------------------------------------------------------------------
+
+list-courses-request
+meta {
+    doc: """
+    Pure request descriptor `{method, path, query, body}` for `GET /courses`.
+
+    **Example**
+
+    ```hot
+    ::talentlms::courses/list-courses-request().path  // "/courses"
+    ```
+    """
+}
+fn (): Map {
+  {method: "GET", path: "/courses", query: {}, body: null}
+}
+
+list-courses
+meta {
+    doc: """
+    `GET /courses` - Retrieve all courses in the TalentLMS portal. Returns a
+    `Vec` of course objects.
+
+    **Example**
+
+    ```hot
+    courses ::talentlms::courses/list-courses()
+    length(courses)
+    ```
+    """
+}
+fn
+(): Vec {
+  list-courses({})
+},
+(opts: Map): Vec {
+  spec list-courses-request()
+  ::api/send(spec.method, spec.path, spec.query, spec.body, opts)
+}
+
+get-course-request
+meta {
+    doc: """
+    Pure request descriptor `{method, path, query, body}` for
+    `GET /courses/id:{id}`.
+
+    **Example**
+
+    ```hot
+    spec ::talentlms::courses/get-course-request(7)
+    spec.path  // "/courses/id:7"
+    ```
+    """
+}
+fn (id: Str | Int): Map {
+  cid ::api/require-id(id, "course id")
+  cond {
+    is-err(cid) => { cid }
+    => {
+      seg-params ::api/path-params([["id", cid]])
+      if(is-err(seg-params), seg-params, {method: "GET", path: `/courses/${seg-params}`, query: {}, body: null})
+    }
+  }
+}
+
+get-course
+meta {
+    doc: """
+    `GET /courses/id:{id}` - Fetch detailed metadata for one course, including
+    enrolled users, units, and rules.
+
+    **Example**
+
+    ```hot
+    course ::talentlms::courses/get-course(7)
+    course.name
+    ```
+    """
+}
+fn
+(id: Str | Int): Map {
+  get-course(id, {})
+},
+(id: Str | Int, opts: Map): Map {
+  spec get-course-request(id)
+  if(is-err(spec), spec, ::api/send(spec.method, spec.path, spec.query, spec.body, opts))
+}
+
+get-user-course-status-request
+meta {
+    doc: """
+    Pure request descriptor `{method, path, query, body}` for
+    `GET /getuserstatusincourse/course_id:{course-id},user_id:{user-id}`.
+
+    **Example**
+
+    ```hot
+    spec ::talentlms::courses/get-user-course-status-request(43, 7)
+    spec.path  // "/getuserstatusincourse/course_id:7,user_id:43"
+    ```
+    """
+}
+fn (user-id: Str | Int, course-id: Str | Int): Map {
+  uid ::api/require-id(user-id, "user id")
+  cid ::api/require-id(course-id, "course id")
+  cond {
+    is-err(uid) => { uid }
+    is-err(cid) => { cid }
+    => {
+      seg-params ::api/path-params([["course_id", cid], ["user_id", uid]])
+      if(is-err(seg-params), seg-params, {method: "GET", path: `/getuserstatusincourse/${seg-params}`, query: {}, body: null})
+    }
+  }
+}
+
+get-user-course-status
+meta {
+    doc: """
+    `GET /getuserstatusincourse/course_id:{course-id},user_id:{user-id}` -
+    Fetch a user's progress, completion status, percentage, score, time spent,
+    and unit-level tracking within a course. Pass the result to
+    `parse-completion` for a uniform completion record.
+
+    **Example**
+
+    ```hot
+    raw ::talentlms::courses/get-user-course-status(43, 7)
+    status ::talentlms::courses/parse-completion(raw)
+    status.completed
+    ```
+    """
+}
+fn
+(user-id: Str | Int, course-id: Str | Int): Map {
+  get-user-course-status(user-id, course-id, {})
+},
+(user-id: Str | Int, course-id: Str | Int, opts: Map): Map {
+  spec get-user-course-status-request(user-id, course-id)
+  if(is-err(spec), spec, ::api/send(spec.method, spec.path, spec.query, spec.body, opts))
+}
+
+enroll-user-request
+meta {
+    doc: """
+    Pure request descriptor `{method, path, query, body}` for
+    `POST /addusertocourse`. Optional `params` supports `role` (`"learner"` or
+    `"instructor"`, defaults to TalentLMS's `"learner"` when omitted).
+
+    **Example**
+
+    ```hot
+    spec ::talentlms::courses/enroll-user-request(43, 7, {role: "learner"})
+    spec.method  // "POST"
+    spec.path    // "/addusertocourse"
+    spec.body    // {course_id: "7", role: "learner", user_id: "43"}
+    ```
+    """
+}
+fn
+(user-id: Str | Int, course-id: Str | Int): Map {
+  enroll-user-request(user-id, course-id, {})
+},
+(user-id: Str | Int, course-id: Str | Int, params: Map): Map {
+  uid ::api/require-id(user-id, "user id")
+  cid ::api/require-id(course-id, "course id")
+  extra ::api/compact(untype(or(params, {})))
+  raw-role get(extra, "role")
+  role if(is-null(raw-role), null, lowercase(trim(Str(raw-role))))
+  cond {
+    is-err(uid) => { uid }
+    is-err(cid) => { cid }
+    and(is-some(role), not(in(role, ENROLLMENT_ROLES))) => {
+      err(`talentlms: enroll-user role must be learner or instructor (got '${raw-role}'); nothing was sent`)
+    }
+    => {
+      with-role if(is-some(role), assoc(extra, "role", role), extra)
+      body {...with-role, user_id: uid, course_id: cid}
+      {method: "POST", path: "/addusertocourse", query: {}, body: body}
+    }
+  }
+}
+
+enroll-user
+meta {
+    doc: """
+    `POST /addusertocourse` - Enroll a user into a course. Pass `{role:
+    "instructor"}` in `params` (or 3-arity Map) to enroll as instructor instead
+    of the default `"learner"`.
+
+    **Example**
+
+    ```hot
+    ::talentlms::courses/enroll-user(43, 7)
+    ::talentlms::courses/enroll-user(43, 7, {role: ::talentlms::courses/ROLE_INSTRUCTOR})
+    ```
+    """
+}
+fn
+(user-id: Str | Int, course-id: Str | Int): Any {
+  enroll-user(user-id, course-id, {}, {})
+},
+(user-id: Str | Int, course-id: Str | Int, params-or-opts: Map): Any {
+  parts ::api/split-opts(params-or-opts)
+  enroll-user(user-id, course-id, parts.params, parts.opts)
+},
+(user-id: Str | Int, course-id: Str | Int, params: Map, opts: Map): Any {
+  spec enroll-user-request(user-id, course-id, params)
+  if(is-err(spec), spec, ::api/send(spec.method, spec.path, spec.query, spec.body, opts))
+}
+
+unenroll-user-request
+meta {
+    doc: """
+    Pure request descriptor `{method, path, query, body}` for
+    `POST /removeuserfromcourse`.
+
+    **Example**
+
+    ```hot
+    spec ::talentlms::courses/unenroll-user-request(43, 7)
+    spec.method  // "POST"
+    spec.path    // "/removeuserfromcourse"
+    spec.body    // {course_id: "7", user_id: "43"}
+    ```
+    """
+}
+fn (user-id: Str | Int, course-id: Str | Int): Map {
+  uid ::api/require-id(user-id, "user id")
+  cid ::api/require-id(course-id, "course id")
+  cond {
+    is-err(uid) => { uid }
+    is-err(cid) => { cid }
+    => { {method: "POST", path: "/removeuserfromcourse", query: {}, body: {user_id: uid, course_id: cid}} }
+  }
+}
+
+unenroll-user
+meta {
+    doc: """
+    `POST /removeuserfromcourse` - Unenroll a user from a course.
+
+    **Example**
+
+    ```hot
+    ::talentlms::courses/unenroll-user(43, 7)
+    ```
+    """
+}
+fn
+(user-id: Str | Int, course-id: Str | Int): Any {
+  unenroll-user(user-id, course-id, {})
+},
+(user-id: Str | Int, course-id: Str | Int, opts: Map): Any {
+  spec unenroll-user-request(user-id, course-id)
+  if(is-err(spec), spec, ::api/send(spec.method, spec.path, spec.query, spec.body, opts))
+}
+
+// ---------------------------------------------------------------------------
+// Groups
+// ---------------------------------------------------------------------------
+
+list-groups-request
+meta {
+    doc: """
+    Pure request descriptor `{method, path, query, body}` for `GET /groups`.
+
+    **Example**
+
+    ```hot
+    ::talentlms::courses/list-groups-request().path  // "/groups"
+    ```
+    """
+}
+fn (): Map {
+  {method: "GET", path: "/groups", query: {}, body: null}
+}
+
+list-groups
+meta {
+    doc: """
+    `GET /groups` - Retrieve all user groups in the TalentLMS portal. Returns a
+    `Vec` of group objects (including each group's `id`, `name`, and `key`).
+
+    **Example**
+
+    ```hot
+    groups ::talentlms::courses/list-groups()
+    length(groups)
+    ```
+    """
+}
+fn
+(): Vec {
+  list-groups({})
+},
+(opts: Map): Vec {
+  spec list-groups-request()
+  ::api/send(spec.method, spec.path, spec.query, spec.body, opts)
+}
+
+get-group-request
+meta {
+    doc: """
+    Pure request descriptor `{method, path, query, body}` for
+    `GET /groups/id:{id}`.
+
+    **Example**
+
+    ```hot
+    spec ::talentlms::courses/get-group-request(12)
+    spec.path  // "/groups/id:12"
+    ```
+    """
+}
+fn (id: Str | Int): Map {
+  gid ::api/require-id(id, "group id")
+  cond {
+    is-err(gid) => { gid }
+    => {
+      seg-params ::api/path-params([["id", gid]])
+      if(is-err(seg-params), seg-params, {method: "GET", path: `/groups/${seg-params}`, query: {}, body: null})
+    }
+  }
+}
+
+get-group
+meta {
+    doc: """
+    `GET /groups/id:{id}` - Fetch detailed metadata for one group, including
+    its `key`, members (`users`), and assigned `courses`.
+
+    **Example**
+
+    ```hot
+    group ::talentlms::courses/get-group(12)
+    group.key
+    ```
+    """
+}
+fn
+(id: Str | Int): Map {
+  get-group(id, {})
+},
+(id: Str | Int, opts: Map): Map {
+  spec get-group-request(id)
+  if(is-err(spec), spec, ::api/send(spec.method, spec.path, spec.query, spec.body, opts))
+}
+
+add-user-to-group-request
+meta {
+    doc: """
+    Pure request descriptor `{method, path, query, body}` for
+    `POST /addusertogroup`. TalentLMS identifies target groups by `group_key`
+    (the `key` field returned by `list-groups` / `get-group`).
+
+    **Example**
+
+    ```hot
+    spec ::talentlms::courses/add-user-to-group-request(43, "onboarding-2026")
+    spec.method  // "POST"
+    spec.path    // "/addusertogroup"
+    spec.body    // {group_key: "onboarding-2026", user_id: "43"}
+    ```
+    """
+}
+fn (user-id: Str | Int, group-key: Str): Map {
+  uid ::api/require-id(user-id, "user id")
+  gkey ::api/require-non-blank(group-key, "group key")
+  cond {
+    is-err(uid) => { uid }
+    is-err(gkey) => { gkey }
+    => { {method: "POST", path: "/addusertogroup", query: {}, body: {user_id: uid, group_key: gkey}} }
+  }
+}
+
+add-user-to-group
+meta {
+    doc: """
+    `POST /addusertogroup` - Add a user to a TalentLMS group using the group's
+    `group_key` (enrolling them in any auto-assigned group courses).
+
+    **Example**
+
+    ```hot
+    ::talentlms::courses/add-user-to-group(43, "onboarding-2026")
+    ```
+    """
+}
+fn
+(user-id: Str | Int, group-key: Str): Any {
+  add-user-to-group(user-id, group-key, {})
+},
+(user-id: Str | Int, group-key: Str, opts: Map): Any {
+  spec add-user-to-group-request(user-id, group-key)
+  if(is-err(spec), spec, ::api/send(spec.method, spec.path, spec.query, spec.body, opts))
+}
+
+// ---------------------------------------------------------------------------
+// Branches & categories
+// ---------------------------------------------------------------------------
+
+list-branches-request
+meta {
+    doc: """
+    Pure request descriptor `{method, path, query, body}` for `GET /branches`.
+
+    **Example**
+
+    ```hot
+    ::talentlms::courses/list-branches-request().path  // "/branches"
+    ```
+    """
+}
+fn (): Map {
+  {method: "GET", path: "/branches", query: {}, body: null}
+}
+
+list-branches
+meta {
+    doc: """
+    `GET /branches` - Retrieve all organizational branches (sub-portals) in
+    TalentLMS. Returns a `Vec` of branch objects.
+
+    **Example**
+
+    ```hot
+    branches ::talentlms::courses/list-branches()
+    length(branches)
+    ```
+    """
+}
+fn
+(): Vec {
+  list-branches({})
+},
+(opts: Map): Vec {
+  spec list-branches-request()
+  ::api/send(spec.method, spec.path, spec.query, spec.body, opts)
+}
+
+get-branch-request
+meta {
+    doc: """
+    Pure request descriptor `{method, path, query, body}` for
+    `GET /branches/id:{id}`.
+
+    **Example**
+
+    ```hot
+    spec ::talentlms::courses/get-branch-request(3)
+    spec.path  // "/branches/id:3"
+    ```
+    """
+}
+fn (id: Str | Int): Map {
+  bid ::api/require-id(id, "branch id")
+  cond {
+    is-err(bid) => { bid }
+    => {
+      seg-params ::api/path-params([["id", bid]])
+      if(is-err(seg-params), seg-params, {method: "GET", path: `/branches/${seg-params}`, query: {}, body: null})
+    }
+  }
+}
+
+get-branch
+meta {
+    doc: """
+    `GET /branches/id:{id}` - Fetch detailed metadata for one branch, including
+    its users, courses, and branding configuration.
+
+    **Example**
+
+    ```hot
+    branch ::talentlms::courses/get-branch(3)
+    branch.name
+    ```
+    """
+}
+fn
+(id: Str | Int): Map {
+  get-branch(id, {})
+},
+(id: Str | Int, opts: Map): Map {
+  spec get-branch-request(id)
+  if(is-err(spec), spec, ::api/send(spec.method, spec.path, spec.query, spec.body, opts))
+}
+
+list-categories-request
+meta {
+    doc: """
+    Pure request descriptor `{method, path, query, body}` for `GET /categories`.
+
+    **Example**
+
+    ```hot
+    ::talentlms::courses/list-categories-request().path  // "/categories"
+    ```
+    """
+}
+fn (): Map {
+  {method: "GET", path: "/categories", query: {}, body: null}
+}
+
+list-categories
+meta {
+    doc: """
+    `GET /categories` - Retrieve all course categories in the TalentLMS portal.
+    Returns a `Vec` of category objects.
+
+    **Example**
+
+    ```hot
+    categories ::talentlms::courses/list-categories()
+    length(categories)
+    ```
+    """
+}
+fn
+(): Vec {
+  list-categories({})
+},
+(opts: Map): Vec {
+  spec list-categories-request()
+  ::api/send(spec.method, spec.path, spec.query, spec.body, opts)
+}
+
+get-category-request
+meta {
+    doc: """
+    Pure request descriptor `{method, path, query, body}` for
+    `GET /categories/id:{id}`.
+
+    **Example**
+
+    ```hot
+    spec ::talentlms::courses/get-category-request(5)
+    spec.path  // "/categories/id:5"
+    ```
+    """
+}
+fn (id: Str | Int): Map {
+  cat-id ::api/require-id(id, "category id")
+  cond {
+    is-err(cat-id) => { cat-id }
+    => {
+      seg-params ::api/path-params([["id", cat-id]])
+      if(is-err(seg-params), seg-params, {method: "GET", path: `/categories/${seg-params}`, query: {}, body: null})
+    }
+  }
+}
+
+get-category
+meta {
+    doc: """
+    `GET /categories/id:{id}` - Fetch a single course category by ID.
+
+    **Example**
+
+    ```hot
+    cat ::talentlms::courses/get-category(5)
+    cat.name
+    ```
+    """
+}
+fn
+(id: Str | Int): Map {
+  get-category(id, {})
+},
+(id: Str | Int, opts: Map): Map {
+  spec get-category-request(id)
+  if(is-err(spec), spec, ::api/send(spec.method, spec.path, spec.query, spec.body, opts))
+}
+
+// ---------------------------------------------------------------------------
+// Timeline & assessment answers
+// ---------------------------------------------------------------------------
+
+get-timeline-request
+meta {
+    doc: """
+    Pure request descriptor `{method, path, query, body}` for
+    `GET /gettimeline` (or `GET /gettimeline/{k:v,...}` when filter parameters
+    such as `event_type`, `user_id`, `course_id`, `branch_id`, `group_id`,
+    `unit_id`, `from`, or `to` are supplied). `null` filter values are omitted.
+
+    **Example**
+
+    ```hot
+    spec ::talentlms::courses/get-timeline-request({event_type: "user_signin", user_id: 43, course_id: null})
+    spec.path  // "/gettimeline/event_type:user_signin,user_id:43"
+    ```
+    """
+}
+fn
+(): Map {
+  get-timeline-request({})
+},
+(params: Map): Map {
+  cleaned ::api/compact(untype(or(params, {})))
+  cond {
+    is-empty(cleaned) => { {method: "GET", path: "/gettimeline", query: {}, body: null} }
+    => {
+      seg-params ::api/path-params(cleaned)
+      if(is-err(seg-params), seg-params, {method: "GET", path: `/gettimeline/${seg-params}`, query: {}, body: null})
+    }
+  }
+}
+
+get-timeline
+meta {
+    doc: """
+    `GET /gettimeline` - Retrieve chronological TalentLMS portal audit and
+    activity events. Optional `params` filters include `event_type`, `user_id`,
+    `course_id`, `branch_id`, `group_id`, `unit_id`, `from`, and `to`, encoded
+    into TalentLMS's comma-separated `key:value` path segment.
+
+    **Example**
+
+    ```hot
+    events ::talentlms::courses/get-timeline({event_type: "course_completion", course_id: 7})
+    length(events)
+    ```
+    """
+}
+fn
+(): Vec {
+  get-timeline({}, {})
+},
+(params-or-opts: Map): Vec {
+  parts ::api/split-opts(params-or-opts)
+  get-timeline(parts.params, parts.opts)
+},
+(params: Map, opts: Map): Vec {
+  spec get-timeline-request(params)
+  if(is-err(spec), spec, ::api/send(spec.method, spec.path, spec.query, spec.body, opts))
+}
+
+get-test-answers-request
+meta {
+    doc: """
+    Pure request descriptor `{method, path, query, body}` for
+    `GET /gettestanswers/test_id:{test-id},user_id:{user-id}`.
+
+    **Example**
+
+    ```hot
+    spec ::talentlms::courses/get-test-answers-request(9, 43)
+    spec.path  // "/gettestanswers/test_id:9,user_id:43"
+    ```
+    """
+}
+fn (test-id: Str | Int, user-id: Str | Int): Map {
+  tid ::api/require-id(test-id, "test id")
+  uid ::api/require-id(user-id, "user id")
+  cond {
+    is-err(tid) => { tid }
+    is-err(uid) => { uid }
+    => {
+      seg-params ::api/path-params([["test_id", tid], ["user_id", uid]])
+      if(is-err(seg-params), seg-params, {method: "GET", path: `/gettestanswers/${seg-params}`, query: {}, body: null})
+    }
+  }
+}
+
+get-test-answers
+meta {
+    doc: """
+    `GET /gettestanswers/test_id:{test-id},user_id:{user-id}` - Retrieve a
+    user's submitted answers and score details for a specific course test unit.
+
+    **Example**
+
+    ```hot
+    answers ::talentlms::courses/get-test-answers(9, 43)
+    answers.score
+    ```
+    """
+}
+fn
+(test-id: Str | Int, user-id: Str | Int): Map {
+  get-test-answers(test-id, user-id, {})
+},
+(test-id: Str | Int, user-id: Str | Int, opts: Map): Map {
+  spec get-test-answers-request(test-id, user-id)
+  if(is-err(spec), spec, ::api/send(spec.method, spec.path, spec.query, spec.body, opts))
+}
+
+get-survey-answers-request
+meta {
+    doc: """
+    Pure request descriptor `{method, path, query, body}` for
+    `GET /getsurveyanswers/survey_id:{survey-id},user_id:{user-id}`.
+
+    **Example**
+
+    ```hot
+    spec ::talentlms::courses/get-survey-answers-request(14, 43)
+    spec.path  // "/getsurveyanswers/survey_id:14,user_id:43"
+    ```
+    """
+}
+fn (survey-id: Str | Int, user-id: Str | Int): Map {
+  sid ::api/require-id(survey-id, "survey id")
+  uid ::api/require-id(user-id, "user id")
+  cond {
+    is-err(sid) => { sid }
+    is-err(uid) => { uid }
+    => {
+      seg-params ::api/path-params([["survey_id", sid], ["user_id", uid]])
+      if(is-err(seg-params), seg-params, {method: "GET", path: `/getsurveyanswers/${seg-params}`, query: {}, body: null})
+    }
+  }
+}
+
+get-survey-answers
+meta {
+    doc: """
+    `GET /getsurveyanswers/survey_id:{survey-id},user_id:{user-id}` - Retrieve a
+    user's submitted responses for a specific course survey unit.
+
+    **Example**
+
+    ```hot
+    responses ::talentlms::courses/get-survey-answers(14, 43)
+    responses
+    ```
+    """
+}
+fn
+(survey-id: Str | Int, user-id: Str | Int): Map {
+  get-survey-answers(survey-id, user-id, {})
+},
+(survey-id: Str | Int, user-id: Str | Int, opts: Map): Map {
+  spec get-survey-answers-request(survey-id, user-id)
+  if(is-err(spec), spec, ::api/send(spec.method, spec.path, spec.query, spec.body, opts))
+}
+
+// ---------------------------------------------------------------------------
+// Completion status normalizer
+// ---------------------------------------------------------------------------
+
+normalize-completion-status
+meta {
+    doc: """
+    Normalize raw TalentLMS completion status text (`"Completed"`,
+    `"Incomplete"`, `"Not attempted"`, `"Not started"`, `"Passed"`, `"Failed"`,
+    or blank/`null` for unlaunched enrollments) into canonical snake_case
+    values (`"completed"`, `"incomplete"`, `"not_attempted"`, `"passed"`,
+    `"failed"`).
+
+    **Example**
+
+    ```hot
+    ::talentlms::courses/normalize-completion-status("Not attempted")  // "not_attempted"
+    ::talentlms::courses/normalize-completion-status("Completed")      // "completed"
+    ::talentlms::courses/normalize-completion-status("")               // "not_attempted"
+    ```
+    """
+}
+fn (raw: Any): Str {
+  cleaned non-blank(raw)
+  cond {
+    is-null(cleaned) => { STATUS_NOT_ATTEMPTED }
+    => {
+      key lowercase(cleaned)
+        |> ::re/replace-all("[\\s-]+", "_")
+      cond {
+        or(eq(key, "completed"), eq(key, "complete")) => { STATUS_COMPLETED }
+        or(eq(key, "incomplete"), eq(key, "in_progress")) => { STATUS_INCOMPLETE }
+        or(eq(key, "not_attempted"), eq(key, "not_started"), eq(key, "unattempted")) => { STATUS_NOT_ATTEMPTED }
+        eq(key, "passed") => { STATUS_PASSED }
+        eq(key, "failed") => { STATUS_FAILED }
+        => { key }
+      }
+    }
+  }
+}
+
+parse-completion
+meta {
+    doc: """
+    Normalize a raw TalentLMS course status payload (from
+    `get-user-course-status` or an entry in a user's `courses` array from
+    `get-user`) into a consistent kebab-case Map with canonical `status`,
+    boolean `completed`, integer `percentage`, integer Unix timestamps,
+    `total-time-seconds`, `score`, and `units`.
+
+    **Example**
+
+    ```hot
+    parsed ::talentlms::courses/parse-completion({
+      user_id: "43",
+      course_id: "7",
+      role: "Learner",
+      completion_status: "Completed",
+      completion_percentage: "100",
+      completed_on: "15/01/2026, 11:20:00",
+      completed_on_timestamp: "1757935200",
+      total_time_seconds: "213"
+    })
+    parsed.status      // "completed"
+    parsed.completed   // true
+    parsed.percentage  // 100
+    ```
+    """
+}
+fn (raw: Any): Map {
+  m if(is-map(raw), untype(raw), {})
+  raw-status or(non-blank(get(m, "completion_status")), non-blank(get(m, "status")))
+  status normalize-completion-status(raw-status)
+  raw-role non-blank(get(m, "role"))
+  raw-units get(m, "units")
+  {
+    user-id: non-blank-id(get(m, "user_id")),
+    course-id: or(non-blank-id(get(m, "course_id")), non-blank-id(get(m, "id"))),
+    course-name: or(non-blank(get(m, "name")), non-blank(get(m, "course_name"))),
+    role: if(is-some(raw-role), lowercase(raw-role), null),
+    status: status,
+    raw-status: raw-status,
+    completed: or(eq(status, STATUS_COMPLETED), eq(status, STATUS_PASSED)),
+    percentage: parse-percentage(get(m, "completion_percentage")),
+    enrolled-on: non-blank(get(m, "enrolled_on")),
+    enrolled-on-timestamp: ::api/parse-int(get(m, "enrolled_on_timestamp")),
+    completed-on: non-blank(get(m, "completed_on")),
+    completed-on-timestamp: ::api/parse-int(get(m, "completed_on_timestamp")),
+    expired-on: non-blank(get(m, "expired_on")),
+    expired-on-timestamp: ::api/parse-int(get(m, "expired_on_timestamp")),
+    total-time-seconds: ::api/parse-int(get(m, "total_time_seconds")),
+    total-time: or(non-blank(get(m, "total_time")), non-blank(get(m, "time_spent"))),
+    score: parse-score(get(m, "score")),
+    units: if(is-vec(raw-units), raw-units, [])
+  }
+}

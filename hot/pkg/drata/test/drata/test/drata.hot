@@ -1,0 +1,476 @@
+::drata::test ns
+meta ["test"]
+
+::drata ::drata
+::api ::drata::api
+::controls ::drata::controls
+::vendors ::drata::vendors
+::personnel ::drata::personnel
+
+RequestOptions ::drata::api/RequestOptions
+HttpError ::drata::api/HttpError
+HttpResponse ::hot::http/HttpResponse
+
+// ============================================================================
+// Regions, auth header, and credential resolution
+// ============================================================================
+
+CTX {
+  "drata.api.key": "drata_ctx_key",
+  "drata.region": "us"
+}
+
+test-regions-and-base-url
+meta ["test"] fn () {
+    assert-eq("https://public-api.drata.com/public/v2", ::drata/REGIONS.us)
+    assert-eq("https://public-api.eu.drata.com/public/v2", ::drata/REGIONS.eu)
+    assert-eq("https://public-api.apac.drata.com/public/v2", ::drata/REGIONS.apac)
+    assert-eq("us", ::drata/DEFAULT_REGION)
+    assert-eq(1, ::drata/DEFAULT_WORKSPACE_ID)
+    assert-eq(50, ::drata/DEFAULT_PAGE_SIZE)
+
+    assert-eq("https://public-api.drata.com/public/v2", ::api/base-url("us"))
+    assert-eq("https://public-api.eu.drata.com/public/v2", ::api/base-url(" EU "))
+    assert-eq("https://public-api.apac.drata.com/public/v2", ::api/base-url("APAC"))
+    assert(is-err(::api/base-url("uk")), "unknown region errs")
+}
+
+test-resolve-region
+meta ["test"] fn () {
+    assert-eq("us", ::api/resolve-region(null))
+    assert-eq("us", ::api/resolve-region("  "))
+    assert-eq("eu", ::api/resolve-region("eu"))
+    assert-eq("apac", ::api/resolve-region(" APAC "))
+    bad ::api/resolve-region("mars")
+    assert(is-err(bad), "invalid region errs")
+    assert(contains(Str(err-value(bad)), "drata.region"), "error names drata.region")
+}
+
+test-auth-header
+meta ["test"] fn () {
+    assert-eq("Bearer drata_secret_123", ::api/auth-header("drata_secret_123"))
+}
+
+test-resolve-opts-override-ctx
+meta ["test"] fn () {
+    from-ctx ::api/resolve-from({}, CTX)
+    assert-eq({
+      api-key: "drata_ctx_key",
+      region: "us",
+      base-url: "https://public-api.drata.com/public/v2",
+      workspace-id: 1
+    }, from-ctx)
+
+    override ::api/resolve-from({api-key: "drata_eu_key", region: "eu", workspace-id: 3}, CTX)
+    assert-eq({
+      api-key: "drata_eu_key",
+      region: "eu",
+      base-url: "https://public-api.eu.drata.com/public/v2",
+      workspace-id: 3
+    }, override)
+
+    ctx-with-url {
+      "drata.api.key": "drata_ctx_key",
+      "drata.base.url": "https://gw.example.com/drata///",
+      "drata.workspace.id": "7"
+    }
+
+    via-ctx-url ::api/resolve-from({}, ctx-with-url)
+    assert-eq("https://gw.example.com/drata", via-ctx-url.base-url)
+    assert-eq(7, via-ctx-url.workspace-id)
+
+    // Explicit per-call region overrides ctx drata.base.url
+    region-override ::api/resolve-from({region: "apac"}, ctx-with-url)
+    assert-eq("https://public-api.apac.drata.com/public/v2", region-override.base-url)
+}
+
+test-resolve-per-call-base-url-requires-per-call-key
+meta ["test"] fn () {
+    blocked ::api/resolve-from({base-url: "https://evil.example.com/v2"}, CTX)
+    assert(is-err(blocked), "per-call base-url without per-call api-key is refused")
+    assert(contains(Str(err-value(blocked)), "base-url"), "error mentions base-url")
+
+    allowed ::api/resolve-from({api-key: "custom_key", base-url: "https://proxy.example.com/public/v2/"}, CTX)
+    assert-eq("custom_key", allowed.api-key)
+    assert-eq("https://proxy.example.com/public/v2", allowed.base-url)
+
+    bad-scheme ::api/resolve-from({api-key: "custom_key", base-url: "ftp://proxy.example.com"}, {})
+    assert(is-err(bad-scheme), "non-http(s) base-url is rejected")
+}
+
+test-resolve-blank-and-missing-credentials
+meta ["test"] fn () {
+    missing ::api/resolve-from({}, {})
+    assert(is-err(missing), "missing api key errs")
+    assert(contains(Str(err-value(missing)), "drata.api.key"), "error names drata.api.key")
+
+    blank ::api/resolve-from({api-key: "   "}, CTX)
+    assert(is-err(blank), "blank api-key never falls back to context")
+    assert(contains(Str(err-value(blank)), "api-key"), "error names api-key")
+
+    assert(is-err(::api/resolve-from({api-key: ""}, CTX)), "empty string api-key errs")
+    assert(is-err(::api/resolve-from({api-key: null}, CTX)), "null api-key errs")
+    assert(is-err(::api/resolve({api-key: ""})), "blank key errs through resolve")
+
+    // Unset fields on typed RequestOptions fall back to context cleanly
+    typed ::api/resolve-from(untype(RequestOptions({})), CTX)
+    assert-eq("drata_ctx_key", typed.api-key)
+    assert-eq(1, typed.workspace-id)
+}
+
+test-resolve-workspace-id-validation
+meta ["test"] fn () {
+    assert(is-err(::api/resolve-from({workspace-id: 0}, CTX)), "zero workspace-id errs")
+    assert(is-err(::api/resolve-from({workspace-id: -2}, CTX)), "negative workspace-id errs")
+    assert(is-err(::api/resolve-from({workspace-id: "abc"}, CTX)), "non-numeric workspace-id errs")
+    assert(is-err(::api/resolve-from({}, {"drata.api.key": "k", "drata.workspace.id": "0"})), "invalid ctx workspace-id errs")
+    assert-eq(4, ::api/resolve-from({workspace-id: "4"}, CTX).workspace-id)
+}
+
+test-resolve-never-writes-ctx
+meta ["test"] fn () {
+    plain ::api/resolve({api-key: "tenant_a_key", region: "eu"})
+    assert-eq("tenant_a_key", plain.api-key)
+    assert-eq("https://public-api.eu.drata.com/public/v2", plain.base-url)
+
+    typed ::api/resolve(RequestOptions({api-key: "tenant_b_key", workspace-id: 5}))
+    assert-eq("tenant_b_key", typed.api-key)
+    assert-eq(5, typed.workspace-id)
+
+    assert(is-null(::hot::ctx/get("drata.api.key")), "per-call keys are never written to ctx")
+    assert(is-null(::hot::ctx/get("drata.region")), "per-call region is never written to ctx")
+}
+
+test-wrappers-propagate-credential-errors-without-sending
+meta ["test"] fn () {
+    e1 ::controls/list-controls({}, {api-key: ""})
+    assert(is-err(e1), "list-controls fails fast on blank key")
+    assert(contains(Str(err-value(e1)), "api-key"))
+
+    e2 ::controls/get-control(42, {api-key: null})
+    assert(is-err(e2), "get-control fails fast on null key")
+
+    e3 ::controls/list-control-evidence(42, {api-key: ""})
+    assert(is-err(e3), "list-control-evidence fails fast on blank key")
+
+    e4 ::controls/list-control-monitors(42, {api-key: ""})
+    assert(is-err(e4), "list-control-monitors fails fast on blank key")
+
+    e5 ::controls/list-monitors({}, {api-key: ""})
+    assert(is-err(e5), "list-monitors fails fast on blank key")
+
+    e6 ::vendors/get-vendor(17, {api-key: ""})
+    assert(is-err(e6), "get-vendor fails fast on blank key")
+
+    e7 ::vendors/list-vendor-documents(17, {}, {api-key: ""})
+    assert(is-err(e7), "list-vendor-documents fails fast on blank key")
+
+    e8 ::vendors/list-vendor-reviews(17, {}, {api-key: ""})
+    assert(is-err(e8), "list-vendor-reviews fails fast on blank key")
+
+    e9 ::personnel/get-personnel(105, {api-key: ""})
+    assert(is-err(e9), "get-personnel fails fast on blank key")
+
+    e10 ::personnel/list-workspaces({}, {api-key: ""})
+    assert(is-err(e10), "list-workspaces fails fast on blank key")
+
+    e11 ::api/call("GET", "/workspaces", {}, {api-key: ""})
+    assert(is-err(e11), "call escape hatch fails fast on blank key")
+
+    e12 ::api/call("POST", "/workspaces/1/controls", {name: "CC1"}, {base-url: "https://proxy.example"})
+    assert(is-err(e12), "call rejects per-call base-url without per-call api-key")
+}
+
+// ============================================================================
+// Bodies, query strings, path segments, and request building
+// ============================================================================
+
+test-compact
+meta ["test"] fn () {
+    out ::api/compact({
+      name: "Access Control",
+      active: false,
+      count: 0,
+      empty: "",
+      dropped: null,
+      nested: {keep: 1, drop: null},
+      items: [{a: 1, b: null}, null, {c: false}]
+    })
+    assert-eq({
+      name: "Access Control",
+      active: false,
+      count: 0,
+      empty: "",
+      nested: {keep: 1},
+      items: [{a: 1}, {c: false}]
+    }, out)
+}
+
+test-query-string
+meta ["test"] fn () {
+    assert-eq("", ::api/query-string({}))
+    assert-eq("", ::api/query-string({cursor: null, empty: []}))
+    assert-eq(
+      "?size=50&expand%5B%5D=controls&expand%5B%5D=artifacts",
+      ::api/query-string({size: 50, "expand[]": ["controls", null, "artifacts"], cursor: null})
+    )
+    assert-eq("?q=soc%202&page=2", ::api/query-string({q: "soc 2", page: 2}))
+}
+
+test-seg
+meta ["test"] fn () {
+    assert-eq("42", ::api/seg(42))
+    assert-eq("ctrl%2F..%2Fadmin", ::api/seg("ctrl/../admin"))
+    assert-eq("id%20with%20spaces", ::api/seg("id with spaces"))
+}
+
+test-build-request
+meta ["test"] fn () {
+    get-req ::api/build-request("get", "https://public-api.drata.com/public/v2/workspaces", null, "drata_k1")
+    assert-eq("GET", get-req.method)
+    assert-eq("https://public-api.drata.com/public/v2/workspaces", get-req.url)
+    assert-eq("Bearer drata_k1", get-req.headers.Authorization)
+    assert-eq("application/json", get-req.headers.Accept)
+    assert(is-null(get(get-req.headers, "Content-Type")), "GET with no body omits Content-Type")
+    assert-eq("", get-req.body)
+
+    post-req ::api/build-request("post", "https://public-api.drata.com/public/v2/workspaces/1/controls", {name: "CC1.1", description: null, active: true}, "drata_k1")
+    assert-eq("POST", post-req.method)
+    assert-eq("application/json", get(post-req.headers, "Content-Type"))
+    assert-eq({name: "CC1.1", active: true}, from-json(post-req.body))
+
+    null-only ::api/build-request("patch", "https://public-api.drata.com/public/v2/x", {a: null}, "drata_k1")
+    assert-eq("", null-only.body)
+    assert(is-null(get(null-only.headers, "Content-Type")), "all-null map compacts to empty body without Content-Type")
+}
+
+// ============================================================================
+// Errors, retryability, and PII redaction
+// ============================================================================
+
+test-http-error-validation-array
+meta ["test"] fn () {
+    resp HttpResponse({
+      status: 400,
+      headers: {},
+      body: {
+        statusCode: 400,
+        error: "Bad Request",
+        message: ["size must not be greater than 500", "size must be a positive number"]
+      }
+    })
+    e HttpError(resp)
+    assert-eq(400, e.status)
+    assert-eq("Bad Request", e.error)
+    assert-eq(["size must not be greater than 500", "size must be a positive number"], e.messages)
+    assert-eq("drata: HTTP 400 (Bad Request): size must not be greater than 500; size must be a positive number", e.message)
+    assert(is-null(e.retry-after), "no Retry-After header")
+    assert(not(::api/is-retryable(e)), "400 is not retryable")
+}
+
+test-http-error-v2-exception-dto
+meta ["test"] fn () {
+    resp HttpResponse({
+      status: 404,
+      headers: {},
+      body: to-json({
+        statusCode: 404,
+        name: "NotFoundException",
+        code: 1001,
+        message: "Control not found"
+      })
+    })
+    e HttpError(resp)
+    assert-eq(404, e.status)
+    assert-eq("NotFoundException", e.error)
+    assert-eq("1001", e.code)
+    assert-eq(["Control not found"], e.messages)
+    assert-eq("drata: HTTP 404 (NotFoundException): Control not found", e.message)
+    assert-eq(404, ::drata/error-status(err(e)))
+    assert(not(::drata/is-retryable(err(e))), "404 is not retryable")
+
+    bytes-err HttpError(HttpResponse({
+      status: 503,
+      headers: {"retry-after": "5"},
+      body: Bytes("{\"statusCode\":503,\"error\":\"Service Unavailable\",\"message\":\"Try again\"}")
+    }))
+    assert-eq(503, bytes-err.status)
+    assert-eq(5, bytes-err.retry-after)
+    assert-eq("drata: HTTP 503 (Service Unavailable): Try again", bytes-err.message)
+    assert(::api/is-retryable(bytes-err), "503 from bytes body is retryable")
+}
+
+test-http-error-retryable-and-retry-after
+meta ["test"] fn () {
+    resp HttpResponse({status: 429, headers: {"Retry-After": "18"}, body: "Too Many Requests"})
+    e HttpError(resp)
+    assert-eq(429, e.status)
+    assert-eq(18, e.retry-after)
+    assert-eq("drata: HTTP 429: Too Many Requests", e.message)
+    assert-eq(18, ::drata/retry-after(e))
+    assert-eq(18, ::drata/retry-after(err(e)))
+    assert(::drata/is-retryable(e), "429 is retryable")
+    assert(::drata/is-retryable(err(e)), "429 through Result.Err is retryable")
+    assert(::api/is-retryable(err({status: 408})), "408 is retryable")
+    assert(::api/is-retryable(err({status: 500})), "500 is retryable")
+    assert(::api/is-retryable(err({status: 502})), "502 is retryable")
+    assert(::api/is-retryable(err({status: 503})), "503 is retryable")
+    assert(::api/is-retryable(err({status: 504})), "504 is retryable")
+    assert(not(::api/is-retryable(err({status: 401}))), "401 is not retryable")
+    assert(not(::api/is-retryable(err({status: 403}))), "403 is not retryable")
+    assert(not(::api/is-retryable(err("socket timeout"))), "non-HTTP string error is not retryable")
+    assert(is-null(::api/error-status(err("socket timeout"))), "non-HTTP error has null status")
+}
+
+test-http-error-redacts-pii-and-secrets
+meta ["test"] fn () {
+    resp HttpResponse({
+      status: 422,
+      headers: {},
+      body: {
+        statusCode: 422,
+        error: "Unprocessable Entity",
+        message: "Personnel alice@acme.com with SSN 123-45-6789 failed using Bearer tok_secret_abc999",
+        personnel: {
+          name: "Alice Smith",
+          work_email: "alice@acme.com",
+          ssn: "123-45-6789",
+          dob: "1988-05-14",
+          downloadUrl: "https://s3.example.com/doc?sig=secret"
+        }
+      }
+    })
+    e HttpError(resp)
+    assert(not(contains(e.message, "alice@acme.com")), "email redacted from message")
+    assert(not(contains(e.message, "123-45-6789")), "SSN redacted from message")
+    assert(not(contains(e.message, "tok_secret_abc999")), "Bearer token redacted from message")
+    assert(contains(e.message, "[redacted-email]"), "email marker present")
+    assert(contains(e.message, "Bearer [redacted]"), "bearer marker present")
+    assert-eq("Alice Smith", e.body.personnel.name)
+    assert-eq("[redacted]", e.body.personnel.work_email)
+    assert-eq("[redacted]", e.body.personnel.ssn)
+    assert-eq("[redacted]", e.body.personnel.dob)
+    assert-eq("[redacted]", e.body.personnel.downloadUrl)
+}
+
+test-redaction-and-parse-int-helpers
+meta ["test"] fn () {
+    assert(::api/is-sensitive-key("api-key"), "api-key is sensitive")
+    assert(::api/is-sensitive-key("Download_URL"), "Download_URL is sensitive")
+    assert(::api/is-sensitive-key("work-email"), "work-email is sensitive")
+    assert(not(::api/is-sensitive-key("controlCode")), "controlCode is safe")
+    assert-eq("Contact [redacted-email] at [redacted]", ::api/redact-text("Contact sec@acme.com at 512-555-0199"))
+    assert-eq(42, ::api/parse-int("42"))
+    assert-eq(7, ::api/parse-int(7))
+    assert(is-null(::api/parse-int("Wed, 21 Oct 2026 07:28:00 GMT")), "HTTP date returns null")
+}
+
+// ============================================================================
+// Pagination (page/limit/total and cursor/size)
+// ============================================================================
+
+test-next-page
+meta ["test"] fn () {
+    assert-eq(2, ::api/next-page({data: [{id: 1}, {id: 2}], page: 1, limit: 2, total: 5}, 1))
+    assert-eq(3, ::api/next-page({data: [{id: 3}, {id: 4}], page: 2, limit: 2, total: 5}, 2))
+    assert(is-null(::api/next-page({data: [{id: 5}], page: 3, limit: 2, total: 5}, 3)), "final partial page stops")
+    assert(is-null(::api/next-page({data: [{id: 1}, {id: 2}], page: 1, limit: 2, total: 2}, 1)), "exact boundary stops")
+    assert(is-null(::api/next-page({data: [], page: 1, limit: 2, total: 5}, 1)), "empty data stops even if total > 0")
+    assert(is-null(::api/next-page({data: [{id: 1}]}, 1)), "missing total returns null")
+}
+
+fake-paged fn (n: Int): Map {
+    cond {
+      eq(n, 1) => { {data: [{id: 1}, {id: 2}], page: 1, limit: 2, total: 5} }
+      eq(n, 2) => { {data: [{id: 3}, {id: 4}], page: 2, limit: 2, total: 5} }
+      => { {data: [{id: 5}], page: 3, limit: 2, total: 5} }
+    }
+}
+
+test-collect-pages
+meta ["test"] fn () {
+    assert-eq([1, 2, 3, 4, 5], map(::api/collect-pages(fake-paged, 1, 100, []), (x) { x.id }))
+    assert-eq([1, 2, 3], map(::api/collect-pages(fake-paged, 1, 3, []), (x) { x.id }))
+    assert-eq([], ::api/collect-pages((n) { err("should not run") }, 1, 0, []))
+    assert(is-err(::api/collect-pages((n) { if(eq(n, 2), err("page 2 failed"), {data: [{id: 1}], page: 1, limit: 1, total: 2}) }, 1, 10, [])), "propagates page error")
+}
+
+test-next-cursor
+meta ["test"] fn () {
+    assert-eq("cur_2", ::api/next-cursor({data: [{id: 1}], pagination: {cursor: "cur_2", totalCount: 5}}))
+    assert(is-null(::api/next-cursor({data: [{id: 1}], pagination: {cursor: null}})), "null cursor")
+    assert(is-null(::api/next-cursor({data: [{id: 1}], pagination: {cursor: "  "}})), "blank cursor")
+    assert-eq("cur_alt", ::api/next-cursor({data: [{id: 1}], nextCursor: "cur_alt"}))
+}
+
+fake-cursor fn (cursor: Str?): Map {
+    cond {
+      is-null(cursor) => { {data: [{id: "a"}, {id: "b"}], pagination: {cursor: "c2", totalCount: 5}} }
+      eq(cursor, "c2") => { {data: [{id: "c"}, {id: "d"}], pagination: {cursor: "c3"}} }
+      => { {data: [{id: "e"}], pagination: {cursor: null}} }
+    }
+}
+
+test-collect-cursor
+meta ["test"] fn () {
+    assert-eq(["a", "b", "c", "d", "e"], map(::api/collect-cursor(fake-cursor, null, 100, []), (x) { x.id }))
+    assert-eq(["a", "b", "c"], map(::api/collect-cursor(fake-cursor, null, 3, []), (x) { x.id }))
+    assert-eq([], ::api/collect-cursor((c) { err("should not run") }, null, 0, []))
+
+    // Workspaces envelope support (`workspaces` instead of `data`)
+    ws-items ::api/collect-cursor((c) { {workspaces: [{id: 1, name: "Default"}], pagination: {cursor: null}} }, null, 10, [])
+    assert-eq([1], map(ws-items, (w) { w.id }))
+
+    // Cycle guard stops if server repeats the same cursor
+    looped ::api/collect-cursor((c) { {data: [{id: "x"}], pagination: {cursor: "stuck"}} }, "stuck", 100, [])
+    assert-eq(["x"], map(looped, (x) { x.id }))
+
+    // First Err is returned immediately
+    assert(is-err(::api/collect-cursor((c) { if(eq(c, "c2"), err("boom"), {data: [{id: "a"}], pagination: {cursor: "c2"}}) }, null, 10, [])), "propagates cursor error")
+
+    // Zero max-items on collect helpers returns [] without calling the API
+    assert-eq([], ::api/collect("/vendors", {}, 0, {}))
+    assert-eq([], ::api/collect-all("/personnel", {}, 0, {}))
+    assert-eq([], ::controls/list-all-controls({}, 0, {}))
+    assert-eq([], ::vendors/list-all-vendors({}, 0, {}))
+    assert-eq([], ::personnel/list-all-personnel({}, 0, {}))
+}
+
+// ============================================================================
+// Response normalization helpers
+// ============================================================================
+
+test-extract-control-evidence
+meta ["test"] fn () {
+    nested ::controls/extract-control-evidence({
+      id: 42,
+      code: "CC1.1",
+      evidenceIds: {validExternalEvidenceIds: [10, 11], invalidExternalEvidenceIds: [12]}
+    })
+    assert-eq(42, nested.control-id)
+    assert-eq([10, 11], nested.valid-evidence-ids)
+    assert-eq([12], nested.invalid-evidence-ids)
+    assert-eq([10, 11, 12], nested.evidence-ids)
+
+    flat ::controls/extract-control-evidence({
+      id: 43,
+      validExternalEvidenceIds: [20],
+      invalidExternalEvidenceIds: []
+    })
+    assert-eq([20], flat.valid-evidence-ids)
+    assert-eq([], flat.invalid-evidence-ids)
+    assert-eq([20], flat.evidence-ids)
+
+    empty ::controls/extract-control-evidence({id: 44})
+    assert-eq([], empty.evidence-ids)
+}
+
+test-extract-control-monitors
+meta ["test"] fn () {
+    mapped ::controls/extract-control-monitors({id: 42, code: "CC1.1", testIds: [101, 102]})
+    assert-eq(42, mapped.control-id)
+    assert-eq([101, 102], mapped.test-ids)
+
+    empty ::controls/extract-control-monitors({id: 43})
+    assert-eq([], empty.test-ids)
+}

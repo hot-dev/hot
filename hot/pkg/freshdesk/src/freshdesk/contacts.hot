@@ -1,0 +1,521 @@
+::freshdesk::contacts ns
+meta {
+    doc: """
+    Freshdesk Contacts, Companies, and Agents (`/api/v2/contacts`,
+    `/api/v2/companies`, `/api/v2/agents`).
+
+    - List, fetch, create, and update contacts (`list-contacts`,
+      `list-all-contacts`, `get-contact`, `create-contact`, `update-contact`)
+    - List and fetch companies (`list-companies`, `list-all-companies`,
+      `get-company`)
+    - List agents (`list-agents`, `list-all-agents`)
+    - Pure `*-request` builders for hermetic testing and inspection
+
+    Every API-calling function accepts an optional trailing `opts` Map for
+    per-call credentials (see `::freshdesk::api/resolve`).
+    """
+}
+
+::api ::freshdesk::api
+
+Page ::freshdesk::api/Page
+seg ::freshdesk::api/seg
+
+CONTACT_ID_FIELDS
+meta {no-doc: true}
+["email", "phone", "mobile", "twitter_id", "unique_external_id"]
+
+non-blank
+meta {no-doc: true}
+fn (value: Any): Str? {
+  cond {
+    is-str(value) => {
+      trimmed trim(value)
+      if(is-empty(trimmed), null, trimmed)
+    }
+    => { null }
+  }
+}
+
+has-identifier
+meta {no-doc: true}
+fn (body: Map, field-names: Vec): Bool {
+  some(field-names, (k) {
+    v get(body, k)
+    cond {
+      is-int(v) => { gt(v, 0) }
+      is-str(v) => { not(is-empty(trim(v))) }
+      => { false }
+    }
+  })
+}
+
+// ---------------------------------------------------------------------------
+// Contacts
+// ---------------------------------------------------------------------------
+
+list-contacts-request
+meta {
+    doc: """
+    Pure request descriptor `{method, path, query, body}` for `GET /contacts`.
+    `params` supports `email`, `mobile`, `phone`, `company_id`, `state`
+    (`blocked`, `deleted`, `unverified`, `verified`), `_updated_since` /
+    `updated_since`, `page` (`>= 1`), and `per_page` (`1`..`100`). Exposed for
+    testing.
+
+    **Example**
+
+    ```hot
+    req ::freshdesk::contacts/list-contacts-request({company_id: 9001, per_page: 50, state: null})
+    req.path   // "/contacts"
+    req.query  // {company_id: 9001, per_page: 50}
+    ```
+    """
+}
+fn
+(): Map {
+  list-contacts-request({})
+},
+(params: Map): Map {
+  validated ::api/validate-list-params(params)
+  if(is-err(validated), validated, {method: "GET", path: "/contacts", query: validated, body: null})
+}
+
+list-contacts
+meta {
+    doc: """
+    `GET /contacts` - Fetch one page of contacts as a `Page` (`{items,
+    next-link, next-page, rate-limit}`). `params` supports `email`, `mobile`,
+    `phone`, `company_id`, `state`, `_updated_since`, `page`, and `per_page`
+    (max 100).
+
+    **Example**
+
+    ```hot
+    page ::freshdesk::contacts/list-contacts({email: "ada@example.com"})
+    map(page.items, %.id)
+    ```
+    """
+}
+fn
+(): Page {
+  list-contacts({}, {})
+},
+(params-or-opts: Map): Page {
+  parts ::api/split-opts(params-or-opts)
+  list-contacts(parts.params, parts.opts)
+},
+(params: Map, opts: Map): Page {
+  spec list-contacts-request(params)
+  if(is-err(spec), spec, ::api/list-page(spec.path, spec.query, opts))
+}
+
+list-all-contacts
+meta {
+    doc: """
+    Collect up to `limit` contacts across RFC 5988 `Link: rel="next"` pages.
+    Returns a Vec of contact objects.
+
+    **Example**
+
+    ```hot
+    contacts ::freshdesk::contacts/list-all-contacts(200, {company_id: 9001})
+    length(contacts)
+    ```
+    """
+}
+fn
+(limit: Int): Vec {
+  list-all-contacts(limit, {}, {})
+},
+(limit: Int, params-or-opts: Map): Vec {
+  parts ::api/split-opts(params-or-opts)
+  list-all-contacts(limit, parts.params, parts.opts)
+},
+(limit: Int, params: Map, opts: Map): Vec {
+  spec list-contacts-request(params)
+  if(is-err(spec), spec, ::api/collect(spec.path, spec.query, limit, opts))
+}
+
+get-contact-request
+meta {
+    doc: """
+    Pure request descriptor `{method, path, query, body}` for
+    `GET /contacts/{id}`. `params` supports optional `include` (e.g.
+    `{include: "company"}`). Exposed for testing.
+
+    **Example**
+
+    ```hot
+    req ::freshdesk::contacts/get-contact-request(1001, {include: "company"})
+    req.path   // "/contacts/1001"
+    req.query  // {include: "company"}
+    ```
+    """
+}
+fn
+(id: Any): Map {
+  get-contact-request(id, {})
+},
+(id: Any, params: Map): Map {
+  cid ::api/require-id(id, "contact id")
+  if(is-err(cid), cid, {method: "GET", path: `/contacts/${seg(cid)}`, query: ::api/compact(untype(or(params, {}))), body: null})
+}
+
+get-contact
+meta {
+    doc: """
+    `GET /contacts/{id}` - Fetch a single contact by ID. Pass
+    `{include: "company"}` in `params` to embed associated company details.
+
+    **Example**
+
+    ```hot
+    contact ::freshdesk::contacts/get-contact(1001)
+    contact.name
+    ```
+    """
+}
+fn
+(id: Any): Map {
+  get-contact(id, {}, {})
+},
+(id: Any, params-or-opts: Map): Map {
+  parts ::api/split-opts(params-or-opts)
+  get-contact(id, parts.params, parts.opts)
+},
+(id: Any, params: Map, opts: Map): Map {
+  spec get-contact-request(id, params)
+  if(is-err(spec), spec, ::api/send(spec.method, spec.path, spec.query, spec.body, opts))
+}
+
+create-contact-request
+meta {
+    doc: """
+    Pure request descriptor `{method, path, query, body}` for `POST /contacts`.
+    Compacts `fields` recursively to omit null optionals and validates that
+    `name` and at least one contact identifier (`email`, `phone`, `mobile`,
+    `twitter_id`, or `unique_external_id`) are present without echoing PII.
+    Exposed for testing.
+
+    **Example**
+
+    ```hot
+    req ::freshdesk::contacts/create-contact-request({
+      name: "Ada Lovelace",
+      email: "ada@example.com",
+      phone: null
+    })
+    req.method  // "POST"
+    req.body    // {name: "Ada Lovelace", email: "ada@example.com"}
+    ```
+    """
+}
+fn (fields: Map): Map {
+  body ::api/compact(untype(or(fields, {})))
+  has-name is-some(non-blank(get(body, "name")))
+  has-id has-identifier(body, CONTACT_ID_FIELDS)
+  missing filter([
+    if(has-name, null, "name"),
+    if(has-id, null, "contact identifier (email, phone, mobile, twitter_id, or unique_external_id)")
+  ], is-some)
+
+  cond {
+    not(is-empty(missing)) => {
+      err(`freshdesk: create-contact requires ${join(missing, " and ")}; nothing was sent`)
+    }
+    => { {method: "POST", path: "/contacts", query: {}, body: body} }
+  }
+}
+
+create-contact
+meta {
+    doc: """
+    `POST /contacts` - Create a new Freshdesk contact. `fields` requires `name`
+    and at least one of `email`, `phone`, `mobile`, `twitter_id`, or
+    `unique_external_id`. Optional fields include `company_id`, `job_title`,
+    `description`, `address`, `language`, `time_zone`, `tags`, `other_emails`,
+    `view_all_tickets`, and `custom_fields`. Null fields are omitted.
+
+    **Example**
+
+    ```hot
+    contact ::freshdesk::contacts/create-contact({
+      name: "Ada Lovelace",
+      email: "ada@example.com",
+      job_title: "CTO"
+    })
+    contact.id
+    ```
+    """
+}
+fn
+(fields: Map): Map {
+  create-contact(fields, {})
+},
+(fields: Map, opts: Map): Map {
+  spec create-contact-request(fields)
+  if(is-err(spec), spec, ::api/send(spec.method, spec.path, spec.query, spec.body, opts))
+}
+
+update-contact-request
+meta {
+    doc: """
+    Pure request descriptor `{method, path, query, body}` for
+    `PUT /contacts/{id}`. Recursively compacts `changes` to omit null fields
+    and rejects empty payloads. Exposed for testing.
+
+    **Example**
+
+    ```hot
+    req ::freshdesk::contacts/update-contact-request(1001, {job_title: "VP Engineering", phone: null})
+    req.method  // "PUT"
+    req.path    // "/contacts/1001"
+    req.body    // {job_title: "VP Engineering"}
+    ```
+    """
+}
+fn (id: Any, changes: Map): Map {
+  cid ::api/require-id(id, "contact id")
+  body ::api/compact(untype(or(changes, {})))
+  cond {
+    is-err(cid) => { cid }
+    is-empty(body) => { err("freshdesk: update-contact requires at least one non-null field; nothing was sent") }
+    => { {method: "PUT", path: `/contacts/${seg(cid)}`, query: {}, body: body} }
+  }
+}
+
+update-contact
+meta {
+    doc: """
+    `PUT /contacts/{id}` - Update fields on an existing contact (`name`,
+    `email`, `phone`, `mobile`, `company_id`, `job_title`, `tags`,
+    `custom_fields`, ...). Null fields are omitted.
+
+    **Example**
+
+    ```hot
+    updated ::freshdesk::contacts/update-contact(1001, {job_title: "VP Engineering"})
+    updated.job_title
+    ```
+    """
+}
+fn
+(id: Any, changes: Map): Map {
+  update-contact(id, changes, {})
+},
+(id: Any, changes: Map, opts: Map): Map {
+  spec update-contact-request(id, changes)
+  if(is-err(spec), spec, ::api/send(spec.method, spec.path, spec.query, spec.body, opts))
+}
+
+// ---------------------------------------------------------------------------
+// Companies
+// ---------------------------------------------------------------------------
+
+list-companies-request
+meta {
+    doc: """
+    Pure request descriptor `{method, path, query, body}` for `GET /companies`.
+    `params` supports `page` (`>= 1`) and `per_page` (`1`..`100`). Exposed for
+    testing.
+
+    **Example**
+
+    ```hot
+    req ::freshdesk::contacts/list-companies-request({per_page: 50})
+    req.path   // "/companies"
+    req.query  // {per_page: 50}
+    ```
+    """
+}
+fn
+(): Map {
+  list-companies-request({})
+},
+(params: Map): Map {
+  validated ::api/validate-list-params(params)
+  if(is-err(validated), validated, {method: "GET", path: "/companies", query: validated, body: null})
+}
+
+list-companies
+meta {
+    doc: """
+    `GET /companies` - Fetch one page of companies as a `Page` (`{items,
+    next-link, next-page, rate-limit}`). `params` supports `page` and
+    `per_page` (max 100).
+
+    **Example**
+
+    ```hot
+    page ::freshdesk::contacts/list-companies({per_page: 50})
+    map(page.items, %.name)
+    ```
+    """
+}
+fn
+(): Page {
+  list-companies({}, {})
+},
+(params-or-opts: Map): Page {
+  parts ::api/split-opts(params-or-opts)
+  list-companies(parts.params, parts.opts)
+},
+(params: Map, opts: Map): Page {
+  spec list-companies-request(params)
+  if(is-err(spec), spec, ::api/list-page(spec.path, spec.query, opts))
+}
+
+list-all-companies
+meta {
+    doc: """
+    Collect up to `limit` companies across RFC 5988 `Link: rel="next"` pages.
+    Returns a Vec of company objects.
+
+    **Example**
+
+    ```hot
+    companies ::freshdesk::contacts/list-all-companies(200)
+    map(companies, %.name)
+    ```
+    """
+}
+fn
+(limit: Int): Vec {
+  list-all-companies(limit, {}, {})
+},
+(limit: Int, params-or-opts: Map): Vec {
+  parts ::api/split-opts(params-or-opts)
+  list-all-companies(limit, parts.params, parts.opts)
+},
+(limit: Int, params: Map, opts: Map): Vec {
+  spec list-companies-request(params)
+  if(is-err(spec), spec, ::api/collect(spec.path, spec.query, limit, opts))
+}
+
+get-company-request
+meta {
+    doc: """
+    Pure request descriptor `{method, path, query, body}` for
+    `GET /companies/{id}`. Exposed for testing.
+
+    **Example**
+
+    ```hot
+    req ::freshdesk::contacts/get-company-request(9001)
+    req.path  // "/companies/9001"
+    ```
+    """
+}
+fn (id: Any): Map {
+  cid ::api/require-id(id, "company id")
+  if(is-err(cid), cid, {method: "GET", path: `/companies/${seg(cid)}`, query: {}, body: null})
+}
+
+get-company
+meta {
+    doc: """
+    `GET /companies/{id}` - Fetch a single company by ID.
+
+    **Example**
+
+    ```hot
+    company ::freshdesk::contacts/get-company(9001)
+    company.name
+    ```
+    """
+}
+fn
+(id: Any): Map {
+  get-company(id, {})
+},
+(id: Any, opts: Map): Map {
+  spec get-company-request(id)
+  if(is-err(spec), spec, ::api/send(spec.method, spec.path, spec.query, spec.body, opts))
+}
+
+// ---------------------------------------------------------------------------
+// Agents
+// ---------------------------------------------------------------------------
+
+list-agents-request
+meta {
+    doc: """
+    Pure request descriptor `{method, path, query, body}` for `GET /agents`.
+    `params` supports `email`, `mobile`, `phone`, `state` (`fulltime`,
+    `occasional`), `page` (`>= 1`), and `per_page` (`1`..`100`). Exposed for
+    testing.
+
+    **Example**
+
+    ```hot
+    req ::freshdesk::contacts/list-agents-request({state: "fulltime", per_page: 50})
+    req.path   // "/agents"
+    req.query  // {state: "fulltime", per_page: 50}
+    ```
+    """
+}
+fn
+(): Map {
+  list-agents-request({})
+},
+(params: Map): Map {
+  validated ::api/validate-list-params(params)
+  if(is-err(validated), validated, {method: "GET", path: "/agents", query: validated, body: null})
+}
+
+list-agents
+meta {
+    doc: """
+    `GET /agents` - Fetch one page of Freshdesk agents as a `Page` (`{items,
+    next-link, next-page, rate-limit}`). `params` supports `email`, `mobile`,
+    `phone`, `state` (`fulltime`, `occasional`), `page`, and `per_page`
+    (max 100).
+
+    **Example**
+
+    ```hot
+    page ::freshdesk::contacts/list-agents({state: "fulltime"})
+    map(page.items, %.id)
+    ```
+    """
+}
+fn
+(): Page {
+  list-agents({}, {})
+},
+(params-or-opts: Map): Page {
+  parts ::api/split-opts(params-or-opts)
+  list-agents(parts.params, parts.opts)
+},
+(params: Map, opts: Map): Page {
+  spec list-agents-request(params)
+  if(is-err(spec), spec, ::api/list-page(spec.path, spec.query, opts))
+}
+
+list-all-agents
+meta {
+    doc: """
+    Collect up to `limit` agents across RFC 5988 `Link: rel="next"` pages.
+    Returns a Vec of agent objects.
+
+    **Example**
+
+    ```hot
+    agents ::freshdesk::contacts/list-all-agents(200, {state: "fulltime"})
+    length(agents)
+    ```
+    """
+}
+fn
+(limit: Int): Vec {
+  list-all-agents(limit, {}, {})
+},
+(limit: Int, params-or-opts: Map): Vec {
+  parts ::api/split-opts(params-or-opts)
+  list-all-agents(limit, parts.params, parts.opts)
+},
+(limit: Int, params: Map, opts: Map): Vec {
+  spec list-agents-request(params)
+  if(is-err(spec), spec, ::api/collect(spec.path, spec.query, limit, opts))
+}

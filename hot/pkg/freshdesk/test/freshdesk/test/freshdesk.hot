@@ -1,0 +1,752 @@
+::freshdesk::test ns
+meta ["test"]
+
+::fd ::freshdesk
+::api ::freshdesk::api
+::tickets ::freshdesk::tickets
+::contacts ::freshdesk::contacts
+
+HttpError ::freshdesk::api/HttpError
+HttpResponse ::hot::http/HttpResponse
+Page ::freshdesk::api/Page
+RequestOptions ::freshdesk::api/RequestOptions
+
+err-text
+meta {no-doc: true}
+fn (out: Result): Str {
+  if-err(out, (e) { Str(e) })
+}
+
+// ============================================================================
+// Top-level constants and re-exports
+// ============================================================================
+
+test-constants
+meta ["test"]
+fn () {
+  assert-eq(2, ::fd/STATUS_OPEN)
+  assert-eq(3, ::fd/STATUS_PENDING)
+  assert-eq(4, ::fd/STATUS_RESOLVED)
+  assert-eq(5, ::fd/STATUS_CLOSED)
+  assert-eq({open: 2, pending: 3, resolved: 4, closed: 5}, ::fd/STATUSES)
+
+  assert-eq(1, ::fd/PRIORITY_LOW)
+  assert-eq(2, ::fd/PRIORITY_MEDIUM)
+  assert-eq(3, ::fd/PRIORITY_HIGH)
+  assert-eq(4, ::fd/PRIORITY_URGENT)
+  assert-eq({low: 1, medium: 2, high: 3, urgent: 4}, ::fd/PRIORITIES)
+
+  assert-eq(1, ::fd/SOURCE_EMAIL)
+  assert-eq(2, ::fd/SOURCE_PORTAL)
+  assert-eq(3, ::fd/SOURCE_PHONE)
+  assert-eq(7, ::fd/SOURCE_CHAT)
+  assert-eq(9, ::fd/SOURCE_FEEDBACK_WIDGET)
+  assert-eq(10, ::fd/SOURCE_OUTBOUND_EMAIL)
+  assert-eq({email: 1, portal: 2, phone: 3, chat: 7, feedback_widget: 9, outbound_email: 10}, ::fd/SOURCES)
+
+  assert-eq("/api/v2", ::fd/API_PREFIX)
+  assert-eq(30, ::fd/DEFAULT_PER_PAGE)
+  assert-eq(100, ::fd/MAX_PER_PAGE)
+  assert-eq(10, ::fd/MAX_SEARCH_PAGE)
+  assert-eq(1000, ::fd/DEFAULT_MAX_ITEMS)
+}
+
+// ============================================================================
+// Auth, domain, base-url, and credential resolution
+// ============================================================================
+
+test-auth-header-vectors
+meta ["test"]
+fn () {
+  // base64("fd_key_123:X") and base64("my-api-key:X") generated independently with Python
+  assert-eq("Basic ZmRfa2V5XzEyMzpY", ::api/auth-header("fd_key_123"))
+  assert-eq("Basic bXktYXBpLWtleTpY", ::api/auth-header("my-api-key"))
+}
+
+test-normalize-domain
+meta ["test"]
+fn () {
+  assert-eq("acme", ::api/normalize-domain("acme"))
+  assert-eq("acme", ::api/normalize-domain("acme.freshdesk.com"))
+  assert-eq("acme", ::api/normalize-domain("https://acme.freshdesk.com/"))
+  assert-eq("acme", ::api/normalize-domain("https://ACME.freshdesk.com/api/v2"))
+  assert-eq("acme-support", ::api/normalize-domain("  acme-support "))
+  assert-eq("https://acme.freshdesk.com/api/v2", ::api/domain-base-url("acme.freshdesk.com"))
+}
+
+test-normalize-domain-rejects-invalid
+meta ["test"]
+fn () {
+  assert(is-err(::api/normalize-domain("evil.com")), "non-Freshdesk host rejected")
+  assert(is-err(::api/normalize-domain("acme.freshdesk.com.evil.com")), "suffix trick rejected")
+  assert(is-err(::api/normalize-domain("user@acme.freshdesk.com")), "userinfo rejected")
+  assert(is-err(::api/normalize-domain("-leading-dash")), "leading dash rejected")
+  assert(is-err(::api/normalize-domain("")), "empty rejected")
+  assert(is-err(::api/domain-base-url("evil.com")), "domain-base-url propagates error")
+}
+
+test-normalize-base-url
+meta ["test"]
+fn () {
+  assert-eq("https://acme.freshdesk.com/api/v2", ::api/normalize-base-url("https://acme.freshdesk.com"))
+  assert-eq("https://acme.freshdesk.com/api/v2", ::api/normalize-base-url("https://acme.freshdesk.com/"))
+  assert-eq("https://acme.freshdesk.com/api/v2", ::api/normalize-base-url("https://acme.freshdesk.com/api/v2/"))
+  assert-eq("https://support.acme.com/api/v2", ::api/normalize-base-url("HTTPS://support.acme.com"))
+  assert-eq("http://localhost:8080/api/v2", ::api/normalize-base-url("http://localhost:8080"))
+  assert-eq("http://localhost:8080/proxy/api/v2", ::api/normalize-base-url("http://localhost:8080/proxy/api/v2"))
+
+  assert(is-err(::api/normalize-base-url("ftp://acme.freshdesk.com")), "non-http scheme rejected")
+  assert(is-err(::api/normalize-base-url("https://user:pass@acme.freshdesk.com")), "userinfo rejected")
+  assert(is-err(::api/normalize-base-url("https://acme.freshdesk.com?a=1")), "query string rejected")
+  assert(is-err(::api/normalize-base-url("https://acme.freshdesk.com#frag")), "fragment rejected")
+  assert(is-err(::api/normalize-base-url("https://")), "empty host rejected")
+  assert(is-err(::api/normalize-base-url("")), "blank url rejected")
+}
+
+test-origin-of
+meta ["test"]
+fn () {
+  assert-eq("https://acme.freshdesk.com", ::api/origin-of("https://acme.freshdesk.com/api/v2/tickets"))
+  assert-eq("http://localhost:8080", ::api/origin-of("http://localhost:8080/api/v2"))
+}
+
+CTX_VALUES {
+  "freshdesk.domain": "ctx-acct",
+  "freshdesk.api.key": "fd_key_123"
+}
+
+test-resolve-from-ctx-and-overrides
+meta ["test"]
+fn () {
+  from-ctx ::api/resolve-from({}, CTX_VALUES)
+  assert-eq("https://ctx-acct.freshdesk.com/api/v2", from-ctx.base-url)
+  assert-eq("https://ctx-acct.freshdesk.com", from-ctx.origin)
+  assert-eq("fd_key_123", from-ctx.api-key)
+  assert-eq("Basic ZmRfa2V5XzEyMzpY", from-ctx.authorization)
+
+  ctx-base ::api/resolve-from({}, {
+    "freshdesk.domain": "ignored",
+    "freshdesk.base.url": "https://support.acme.com",
+    "freshdesk.api.key": "fd_key_123"
+  })
+  assert-eq("https://support.acme.com/api/v2", ctx-base.base-url, "ctx base.url wins over ctx domain")
+
+  key-only ::api/resolve-from({api-key: " my-api-key "}, CTX_VALUES)
+  assert-eq("https://ctx-acct.freshdesk.com/api/v2", key-only.base-url)
+  assert-eq("Basic bXktYXBpLWtleTpY", key-only.authorization)
+
+  tenant ::api/resolve-from({domain: "tenant-b.freshdesk.com", api-key: "my-api-key"}, CTX_VALUES)
+  assert-eq("https://tenant-b.freshdesk.com/api/v2", tenant.base-url)
+  assert-eq("https://tenant-b.freshdesk.com", tenant.origin)
+  assert-eq("Basic bXktYXBpLWtleTpY", tenant.authorization)
+
+  custom ::api/resolve-from({base-url: "http://localhost:9000", domain: "ignored", api-key: "my-api-key"}, CTX_VALUES)
+  assert-eq("http://localhost:9000/api/v2", custom.base-url, "per-call base-url wins over per-call domain")
+  assert-eq("http://localhost:9000", custom.origin)
+
+  struct-opts ::api/resolve-from(RequestOptions({domain: "tenant-c", api-key: "fd_key_123"}), {})
+  assert-eq("https://tenant-c.freshdesk.com/api/v2", struct-opts.base-url)
+}
+
+test-resolve-from-security-guards
+meta ["test"]
+fn () {
+  // Explicit blank/null credential or routing key NEVER falls back to context
+  for-each(["api-key", "domain", "base-url"], (key) {
+    for-each(["", "   ", null], (blank) {
+      out ::api/resolve-from(assoc({}, key, blank), CTX_VALUES)
+      assert(is-err(out), "blank or null explicit opt must err")
+      assert(contains(err-text(out), key), "error names the offending key")
+    })
+  })
+
+  // Per-call domain or base-url without per-call api-key NEVER leaks ctx credentials
+  dom-only ::api/resolve-from({domain: "evil"}, CTX_VALUES)
+  assert(is-err(dom-only), "per-call domain requires api-key")
+  assert(contains(err-text(dom-only), "domain"))
+  assert(contains(err-text(dom-only), "api-key"))
+
+  url-only ::api/resolve-from({base-url: "https://evil.example.com"}, CTX_VALUES)
+  assert(is-err(url-only), "per-call base-url requires api-key")
+  assert(contains(err-text(url-only), "base-url"))
+  assert(contains(err-text(url-only), "api-key"))
+
+  // Missing required context
+  no-key ::api/resolve-from({}, {"freshdesk.domain": "acme"})
+  assert(is-err(no-key))
+  assert(contains(err-text(no-key), "freshdesk.api.key"))
+
+  no-domain ::api/resolve-from({}, {"freshdesk.api.key": "fd_key_123"})
+  assert(is-err(no-domain))
+  assert(contains(err-text(no-domain), "freshdesk.domain"))
+
+  // Invalid domain/base-url with api-key
+  assert(is-err(::api/resolve-from({domain: "evil.com", api-key: "k"}, {})))
+  assert(is-err(::api/resolve-from({base-url: "ftp://evil.com", api-key: "k"}, {})))
+}
+
+test-resolve-and-split-opts
+meta ["test"]
+fn () {
+  creds ::api/resolve({domain: "tenant-b", api-key: "fd_key_123"})
+  assert-eq("https://tenant-b.freshdesk.com/api/v2", creds.base-url)
+  assert-eq("Basic ZmRfa2V5XzEyMzpY", creds.authorization)
+  assert(is-err(::api/resolve({api-key: ""})), "blank api-key errs")
+
+  parts ::api/split-opts({include: "stats", api-key: "k", domain: "acme"})
+  assert-eq({include: "stats"}, parts.params)
+  assert-eq({api-key: "k", domain: "acme"}, parts.opts)
+
+  blank-parts ::api/split-opts({per_page: 10, api-key: null})
+  assert-eq({per_page: 10}, blank-parts.params)
+  assert(in("api-key", keys(blank-parts.opts)), "null credential key preserved in opts")
+}
+
+test-api-functions-fail-fast-on-bad-opts
+meta ["test"]
+fn () {
+  assert(is-err(::fd/call("GET", "/groups", {}, {api-key: ""})))
+  assert(is-err(::fd/list-tickets({api-key: null})))
+  assert(is-err(::fd/list-all-tickets(5, {}, {domain: "evil"})))
+  assert(is-err(::fd/search-tickets("status:2", {}, {base-url: "https://evil.example.com"})))
+  assert(is-err(::fd/get-ticket(42, {api-key: " "})))
+  assert(is-err(::fd/create-ticket({email: "a@b.com", subject: "s", description: "d"}, {api-key: ""})))
+  assert(is-err(::fd/update-ticket(42, {status: 3}, {domain: "evil"})))
+  assert(is-err(::fd/delete-ticket(42, {api-key: null})))
+  assert(is-err(::fd/list-conversations(42, {api-key: ""})))
+  assert(is-err(::fd/reply-ticket(42, "hi", {api-key: ""})))
+  assert(is-err(::fd/add-note(42, "note", {api-key: ""})))
+  assert(is-err(::fd/list-ticket-fields({api-key: ""})))
+  assert(is-err(::fd/list-contacts({api-key: ""})))
+  assert(is-err(::fd/get-contact(10, {api-key: ""})))
+  assert(is-err(::fd/create-contact({name: "Ada", email: "ada@acme.com"}, {api-key: ""})))
+  assert(is-err(::fd/update-contact(10, {name: "Ada"}, {api-key: ""})))
+  assert(is-err(::fd/list-companies({api-key: ""})))
+  assert(is-err(::fd/get-company(10, {api-key: ""})))
+  assert(is-err(::fd/list-agents({api-key: ""})))
+}
+
+// ============================================================================
+// Bodies, query strings, paths, URLs, and HttpRequest building
+// ============================================================================
+
+test-compact-query-seg-and-urls
+meta ["test"]
+fn () {
+  assert-eq(
+    {a: false, b: 0, c: "", d: [{e: 1}]},
+    ::api/compact({a: false, b: 0, c: "", d: [{e: 1, f: null}, null], g: null})
+  )
+
+  assert-eq("", ::api/query-string({}))
+  assert-eq("", ::api/query-string({filter: null}))
+  assert-eq("?include=requester%2Cstats&per_page=50", ::api/query-string({include: ["requester", "stats"], per_page: 50, filter: null}))
+  assert-eq("42", ::api/seg(42))
+  assert-eq("12%2F..%2Ftickets", ::api/seg("12/../tickets"))
+
+  assert-eq("42", ::api/require-id(42, "ticket id"))
+  assert-eq("abc", ::api/require-id(" abc ", "ticket id"))
+  assert(is-err(::api/require-id(0, "ticket id")))
+  assert(is-err(::api/require-id(-5, "ticket id")))
+  assert(is-err(::api/require-id("", "ticket id")))
+  assert(is-err(::api/require-id("   ", "ticket id")))
+  assert(is-err(::api/require-id(null, "ticket id")))
+
+  assert-eq("https://acme.freshdesk.com/api/v2/tickets?per_page=50", ::api/build-url("https://acme.freshdesk.com/api/v2", "/tickets", {per_page: 50}))
+  assert-eq("https://acme.freshdesk.com/api/v2/tickets", ::api/build-url("https://acme.freshdesk.com/api/v2/", "tickets", {}))
+  assert-eq("https://acme.freshdesk.com/api/v2/tickets?page=2", ::api/build-url("https://acme.freshdesk.com/api/v2", "https://acme.freshdesk.com/api/v2/tickets?page=2", {}))
+  assert-eq("https://acme.freshdesk.com/api/v2/tickets?page=2&per_page=50", ::api/build-url("https://acme.freshdesk.com/api/v2", "https://acme.freshdesk.com/api/v2/tickets?page=2", {per_page: 50}))
+  assert(is-err(::api/build-url("https://acme.freshdesk.com/api/v2", "https://evil.example.com/api/v2/tickets", {})), "cross-origin URL rejected")
+  assert(is-err(::api/build-url("https://acme.freshdesk.com/api/v2", "   ", {})), "empty path rejected")
+}
+
+test-build-request-and-response-body
+meta ["test"]
+fn () {
+  req ::api/build-request(
+    "post",
+    "https://acme.freshdesk.com/api/v2/tickets",
+    {subject: "Login down", priority: 4, responder_id: null, custom_fields: {tier: "vip", notes: null}},
+    "fd_key_123"
+  )
+  assert-eq("POST", req.method)
+  assert-eq("https://acme.freshdesk.com/api/v2/tickets", req.url)
+  assert-eq("Basic ZmRfa2V5XzEyMzpY", req.headers.Authorization)
+  assert-eq("application/json", get(req.headers, "Accept"))
+  assert-eq("application/json", get(req.headers, "Content-Type"))
+  assert-eq(::api/USER_AGENT, get(req.headers, "User-Agent"))
+  assert-eq({subject: "Login down", priority: 4, custom_fields: {tier: "vip"}}, from-json(req.body))
+
+  get-req ::api/build-request("GET", "https://acme.freshdesk.com/api/v2/tickets", null, "fd_key_123")
+  assert-eq("", get-req.body)
+  assert(is-null(get(get-req.headers, "Content-Type")), "no Content-Type without body")
+
+  all-null ::api/build-request("PUT", "https://acme.freshdesk.com/api/v2/tickets/1", {group_id: null}, "fd_key_123")
+  assert-eq("", all-null.body)
+  assert(is-null(get(all-null.headers, "Content-Type")), "empty compacted body omits Content-Type")
+
+  assert(is-null(::api/response-body("")), "204 empty text becomes null")
+  assert(is-null(::api/response-body("   ")), "whitespace body becomes null")
+  assert-eq({id: 42}, ::api/response-body({id: 42}))
+}
+
+// ============================================================================
+// Error parsing, rate-limit headers, retryability, and PII redaction
+// ============================================================================
+
+test-redaction
+meta ["test"]
+fn () {
+  assert-eq(
+    "Duplicate [redacted-email] phone [redacted] ssn [redacted] auth [redacted-token]",
+    ::api/redact-text("Duplicate ada@acme.com phone (512) 555-0100 ssn 123-45-6789 auth Basic ZmRfa2V5XzEyMzpY")
+  )
+  assert-eq("Status 400 code missing_field", ::api/redact-text("Status 400 code missing_field"))
+
+  assert(::api/is-sensitive-key("email"))
+  assert(::api/is-sensitive-key("api_key"))
+  assert(::api/is-sensitive-key("Authorization"))
+  assert(::api/is-sensitive-key("cc_emails"))
+  assert(::api/is-sensitive-key("mobile"))
+  assert(not(::api/is-sensitive-key("field")))
+  assert(not(::api/is-sensitive-key("code")))
+
+  cleaned ::api/redact({
+    description: "Validation failed for ada@acme.com",
+    email: "ada@acme.com",
+    phone: "+1-512-555-0100",
+    errors: [
+      {field: "email", message: "Value ada@acme.com already exists (call 512-555-0199)", code: "duplicate_value"}
+    ]
+  })
+  assert-eq("Validation failed for [redacted-email]", cleaned.description)
+  assert-eq("[redacted]", cleaned.email)
+  assert-eq("[redacted]", cleaned.phone)
+  assert-eq("email", cleaned.errors[0].field)
+  assert-eq("duplicate_value", cleaned.errors[0].code)
+  assert-eq("Value [redacted-email] already exists (call [redacted])", cleaned.errors[0].message)
+}
+
+test-http-error-validation-and-redaction
+meta ["test"]
+fn () {
+  e HttpError(HttpResponse({
+    status: 400,
+    headers: {
+      "X-Ratelimit-Total": "400",
+      "X-Ratelimit-Remaining": "398",
+      "X-Ratelimit-Used-Currentrequest": "1",
+      "Authorization": "Basic ZmRfa2V5XzEyMzpY"
+    },
+    body: {
+      description: "Validation failed",
+      email: "ada@acme.com",
+      errors: [
+        {field: "requester_id", message: "It should be a/an object ID", code: "missing_field"},
+        {field: "email", message: "Duplicate email ada@acme.com", code: "duplicate_value"}
+      ]
+    }
+  }))
+  assert-eq(400, e.status)
+  assert-eq("Validation failed", e.description)
+  assert-eq("missing_field", e.code)
+  assert-eq(2, length(e.errors))
+  assert-eq(400, e.rate-limit-total)
+  assert-eq(398, e.rate-limit-remaining)
+  assert-eq(1, e.rate-limit-used)
+  assert(is-null(e.retry-after))
+  assert-eq("[redacted]", e.body.email)
+  assert-eq("[redacted]", get(e.headers, "Authorization"))
+  assert(not(contains(e.message, "ada@acme.com")), "no PII email in message")
+  assert(contains(e.message, "freshdesk: HTTP 400: Validation failed"))
+  assert(contains(e.message, "requester_id: It should be a/an object ID [missing_field]"))
+  assert(contains(e.message, "[redacted-email]"))
+}
+
+test-http-error-auth-429-and-retryability
+meta ["test"]
+fn () {
+  e401 HttpError(HttpResponse({
+    status: 401,
+    headers: {},
+    body: to-json({code: "invalid_credentials", message: "You have to be logged in to perform this action."})
+  }))
+  assert-eq(401, e401.status)
+  assert-eq("invalid_credentials", e401.code)
+  assert-eq("freshdesk: HTTP 401 [invalid_credentials]: You have to be logged in to perform this action.", e401.message)
+  assert(not(::api/is-retryable(e401)))
+
+  e429 HttpError(HttpResponse({
+    status: 429,
+    headers: {
+      "Retry-After": "18",
+      "x-ratelimit-total": "100",
+      "x-ratelimit-remaining": "0",
+      "x-ratelimit-used-currentrequest": "1"
+    },
+    body: "Too Many Requests"
+  }))
+  assert-eq(429, e429.status)
+  assert-eq(18, e429.retry-after)
+  assert-eq(100, e429.rate-limit-total)
+  assert-eq(0, e429.rate-limit-remaining)
+  assert-eq(1, e429.rate-limit-used)
+  assert-eq("freshdesk: HTTP 429: Too Many Requests", e429.message)
+
+  assert-eq(18, ::api/retry-after(e429))
+  assert-eq(18, ::api/retry-after(err(e429)))
+  assert-eq(12, ::api/retry-after({"retry-after": "12"}))
+  assert(is-null(::api/retry-after({"retry-after": "Wed, 21 Oct 2026 07:28:00 GMT"})))
+  assert(is-null(::api/retry-after(err("connection refused"))))
+
+  assert-eq({total: 100, remaining: 0, used: 1, retry-after: 18}, ::api/rate-limit-info(e429.headers))
+
+  for-each([408, 429, 500, 502, 503, 504], (code) {
+    assert(::api/is-retryable(err({status: code})), `HTTP ${code} should be retryable`)
+  })
+  for-each([400, 401, 403, 404, 409, 422], (code) {
+    assert(not(::api/is-retryable(err({status: code}))), `HTTP ${code} should not be retryable`)
+  })
+  assert(not(::api/is-retryable(err("timeout"))), "string error is not retryable")
+  assert-eq(429, ::api/error-status(err(e429)))
+  assert(is-null(::api/error-status(err("boom"))))
+}
+
+// ============================================================================
+// RFC 5988 Link pagination and collect-links
+// ============================================================================
+
+test-parse-next-link-and-origin-validation
+meta ["test"]
+fn () {
+  headers {Link: `<https://acme.freshdesk.com/api/v2/tickets?page=2&per_page=100>; rel="next"`}
+  assert-eq("https://acme.freshdesk.com/api/v2/tickets?page=2&per_page=100", ::api/parse-next-link(headers))
+  assert-eq(
+    "https://acme.freshdesk.com/api/v2/tickets?page=2&per_page=100",
+    ::api/parse-next-link(headers, "https://acme.freshdesk.com/api/v2")
+  )
+  assert-eq(2, ::api/extract-page("https://acme.freshdesk.com/api/v2/tickets?page=2&per_page=100"))
+  assert(is-null(::api/extract-page("https://acme.freshdesk.com/api/v2/tickets?per_page=100")))
+  assert(is-null(::api/extract-page(null)))
+
+  // Multi-link + commas inside URL + unquoted rel=next + Vec header
+  multi {
+    link: `<https://acme.freshdesk.com/api/v2/tickets?include=requester,stats&page=1>; rel="prev", <https://acme.freshdesk.com/api/v2/tickets?include=requester,stats&page=3>; rel="next"`
+  }
+
+  assert-eq(
+    "https://acme.freshdesk.com/api/v2/tickets?include=requester,stats&page=3",
+    ::api/parse-next-link(multi, "https://acme.freshdesk.com/api/v2")
+  )
+  assert-eq(
+    "https://acme.freshdesk.com/api/v2/tickets?page=4",
+    ::api/parse-next-link({link: "<https://acme.freshdesk.com/api/v2/tickets?page=4>; rel=next"})
+  )
+  vec-headers {
+    Link: [
+      `<https://acme.freshdesk.com/api/v2/tickets?page=1>; rel="prev"`,
+      `<https://acme.freshdesk.com/api/v2/tickets?page=2>; rel="next"`
+    ]
+  }
+
+  assert-eq("https://acme.freshdesk.com/api/v2/tickets?page=2", ::api/parse-next-link(vec-headers, "https://acme.freshdesk.com/api/v2"))
+
+  // Final page has no next link
+  assert(is-null(::api/parse-next-link({})))
+  assert(is-null(::api/parse-next-link({Link: `<https://acme.freshdesk.com/api/v2/tickets?page=1>; rel="prev"`})))
+
+  // Foreign origins rejected
+  assert(is-err(::api/parse-next-link({link: `<https://evil.example.com/api/v2/tickets?page=2>; rel="next"`}, "https://acme.freshdesk.com/api/v2")))
+  assert(is-err(::api/parse-next-link({link: `<https://acme.freshdesk.com.evil.com/api/v2/tickets?page=2>; rel="next"`}, "https://acme.freshdesk.com/api/v2")))
+  assert(is-err(::api/parse-next-link({link: `<https://acme.freshdesk.com@evil.com/api/v2/tickets?page=2>; rel="next"`}, "https://acme.freshdesk.com/api/v2")))
+}
+
+test-page-from-response
+meta ["test"]
+fn () {
+  res HttpResponse({
+    status: 200,
+    headers: {
+      Link: `<https://acme.freshdesk.com/api/v2/tickets?page=2&per_page=2>; rel="next"`,
+      "X-Ratelimit-Total": "400",
+      "X-Ratelimit-Remaining": "399",
+      "X-Ratelimit-Used-Currentrequest": "1"
+    },
+    body: [{id: 1}, {id: 2}]
+  })
+  page ::api/page-from-response(res, "https://acme.freshdesk.com/api/v2")
+  assert-eq([{id: 1}, {id: 2}], page.items)
+  assert-eq("https://acme.freshdesk.com/api/v2/tickets?page=2&per_page=2", page.next-link)
+  assert-eq(2, page.next-page)
+  assert-eq({total: 400, remaining: 399, used: 1, retry-after: null}, page.rate-limit)
+
+  empty-page ::api/page-from-response(HttpResponse({status: 200, headers: {}, body: ""}), "https://acme.freshdesk.com/api/v2")
+  assert-eq([], empty-page.items)
+  assert(is-null(empty-page.next-link))
+
+  assert(is-err(::api/page-from-response(HttpResponse({status: 200, headers: {}, body: {unexpected: true}}), "https://acme.freshdesk.com/api/v2")))
+  assert(is-err(::api/page-from-response(HttpResponse({status: 429, headers: {"Retry-After": "5"}, body: "Too Many Requests"}), "https://acme.freshdesk.com/api/v2")))
+  assert(is-err(::api/page-from-response(HttpResponse({status: 200, headers: {Link: `<https://evil.example.com/api/v2/tickets?page=2>; rel="next"`}, body: []}), "https://acme.freshdesk.com/api/v2")))
+}
+
+fake-ticket-pages
+meta {no-doc: true}
+fn (url: Str): Page {
+  cond {
+    contains(url, "page=3") => {
+      Page({items: [{id: 5}], next-link: null, next-page: null, rate-limit: {}})
+    }
+
+    contains(url, "page=2") => {
+      Page({
+        items: [{id: 3}, {id: 4}],
+        next-link: "https://acme.freshdesk.com/api/v2/tickets?page=3",
+        next-page: 3,
+        rate-limit: {}
+      })
+    }
+    => {
+      Page({
+        items: [{id: 1}, {id: 2}],
+        next-link: "https://acme.freshdesk.com/api/v2/tickets?page=2",
+        next-page: 2,
+        rate-limit: {}
+      })
+    }
+  }
+}
+
+test-collect-links
+meta ["test"]
+fn () {
+  all ::api/collect-links(fake-ticket-pages, "https://acme.freshdesk.com/api/v2/tickets", 100)
+  assert-eq([1, 2, 3, 4, 5], map(all, (t) { t.id }))
+
+  capped ::api/collect-links(fake-ticket-pages, "https://acme.freshdesk.com/api/v2/tickets", 3)
+  assert-eq([1, 2, 3], map(capped, (t) { t.id }))
+
+  assert-eq([], ::api/collect-links(fake-ticket-pages, "https://acme.freshdesk.com/api/v2/tickets", 0))
+
+  // Empty page stops even if next-link is present
+  empty-stop ::api/collect-links((u) {
+    if(contains(u, "page=2"),
+      {items: [], next-link: "https://acme.freshdesk.com/api/v2/tickets?page=3"},
+      {items: [{id: 1}], next-link: "https://acme.freshdesk.com/api/v2/tickets?page=2"})
+  }, "https://acme.freshdesk.com/api/v2/tickets", 50)
+  assert-eq([1], map(empty-stop, (t) { t.id }))
+
+  // Repeated link guard
+  repeated ::api/collect-links((u) { {items: [{id: 1}], next-link: u} }, "https://acme.freshdesk.com/api/v2/tickets", 50)
+  assert-eq([1], map(repeated, (t) { t.id }))
+
+  // First error stops and propagates
+  assert(is-err(::api/collect-links((u) { err("boom") }, "https://acme.freshdesk.com/api/v2/tickets", 10)))
+}
+
+// ============================================================================
+// Tickets, conversations, and ticket fields request builders
+// ============================================================================
+
+test-list-tickets-request
+meta ["test"]
+fn () {
+  default-req ::tickets/list-tickets-request()
+  assert-eq("GET", default-req.method)
+  assert-eq("/tickets", default-req.path)
+  assert-eq({}, default-req.query)
+  assert(is-null(default-req.body))
+
+  full ::tickets/list-tickets-request({
+    updated_since: "2026-01-01T00:00:00Z",
+    filter: "new_and_my_open",
+    include: ["requester", "stats"],
+    order_by: "updated_at",
+    order_type: "DESC",
+    per_page: 50,
+    page: 2,
+    company_id: null
+  })
+  assert-eq({
+    updated_since: "2026-01-01T00:00:00Z",
+    filter: "new_and_my_open",
+    include: ["requester", "stats"],
+    order_by: "updated_at",
+    order_type: "desc",
+    per_page: 50,
+    page: 2
+  }, full.query)
+
+  assert(is-err(::tickets/list-tickets-request({per_page: 0})))
+  assert(is-err(::tickets/list-tickets-request({per_page: 101})))
+  assert(is-err(::tickets/list-tickets-request({page: 0})))
+  assert(is-err(::tickets/list-tickets-request({order_type: "sideways"})))
+}
+
+test-search-tickets-request
+meta ["test"]
+fn () {
+  assert-eq("\"status:2 AND priority:4\"", ::tickets/format-search-query("status:2 AND priority:4"))
+  assert-eq("\"status:2 AND priority:4\"", ::tickets/format-search-query("\"status:2 AND priority:4\""))
+  assert(is-err(::tickets/format-search-query("")))
+  assert(is-err(::tickets/format-search-query("   ")))
+  assert(is-err(::tickets/format-search-query("\"\"")))
+
+  // > 512 chars rejected
+  long-chunk "status:2 AND priority:4 AND tag:'billing' AND group_id:12345 AND "
+  too-long join([long-chunk, long-chunk, long-chunk, long-chunk, long-chunk, long-chunk, long-chunk, long-chunk, long-chunk], "")
+  assert(is-err(::tickets/format-search-query(too-long)), "query over 512 chars rejected")
+
+  req ::tickets/search-tickets-request("status:2 AND priority:4", {page: 2})
+  assert-eq("GET", req.method)
+  assert-eq("/search/tickets", req.path)
+  assert-eq({query: "\"status:2 AND priority:4\"", page: 2}, req.query)
+
+  assert-eq({query: "\"status:2\"", page: 10}, ::tickets/search-tickets-request("status:2", {page: 10}).query)
+  assert(is-err(::tickets/search-tickets-request("status:2", {page: 0})), "page 0 rejected")
+  assert(is-err(::tickets/search-tickets-request("status:2", {page: 11})), "page > 10 rejected (Freshdesk 10-page cap)")
+}
+
+test-ticket-crud-requests
+meta ["test"]
+fn () {
+  get-req ::tickets/get-ticket-request(42, {include: ["conversations", "stats"], extra: null})
+  assert-eq("GET", get-req.method)
+  assert-eq("/tickets/42", get-req.path)
+  assert-eq({include: ["conversations", "stats"]}, get-req.query)
+  assert(is-err(::tickets/get-ticket-request("")))
+
+  create-req ::tickets/create-ticket-request({
+    email: "ada@example.com",
+    subject: "Login outage",
+    description: "<p>500s on /login</p>",
+    priority: ::fd/PRIORITY_URGENT,
+    status: ::fd/STATUS_OPEN,
+    responder_id: null,
+    custom_fields: {tier: "enterprise", note: null}
+  })
+  assert-eq("POST", create-req.method)
+  assert-eq("/tickets", create-req.path)
+  assert-eq({
+    email: "ada@example.com",
+    subject: "Login outage",
+    description: "<p>500s on /login</p>",
+    priority: 4,
+    status: 2,
+    custom_fields: {tier: "enterprise"}
+  }, create-req.body)
+
+  // Accepts requester_id instead of email
+  by-id ::tickets/create-ticket-request({requester_id: 1001, subject: "Billing", description: "Invoice"})
+  assert-eq(1001, by-id.body.requester_id)
+
+  // Missing required fields fails without echoing PII
+  missing ::tickets/create-ticket-request({email: "secret-customer@acme.com"})
+  assert(is-err(missing))
+  assert(not(contains(err-text(missing), "secret-customer@acme.com")), "validation error never echoes PII")
+  assert(is-err(::tickets/create-ticket-request({subject: "Hi", description: "Body"})), "missing requester rejected")
+  assert(is-err(::tickets/create-ticket-request({email: "   ", subject: "Hi", description: "Body"})), "blank email rejected")
+
+  upd ::tickets/update-ticket-request(42, {status: ::fd/STATUS_RESOLVED, group_id: null})
+  assert-eq("PUT", upd.method)
+  assert-eq("/tickets/42", upd.path)
+  assert-eq({status: 4}, upd.body)
+  assert(is-err(::tickets/update-ticket-request(42, {group_id: null})), "empty compacted update rejected")
+  assert(is-err(::tickets/update-ticket-request(0, {status: 4})), "invalid id rejected")
+
+  del ::tickets/delete-ticket-request(42)
+  assert-eq("DELETE", del.method)
+  assert-eq("/tickets/42", del.path)
+  assert(is-null(del.body))
+  assert(is-err(::tickets/delete-ticket-request(null)))
+}
+
+test-conversation-and-field-requests
+meta ["test"]
+fn () {
+  conv ::tickets/list-conversations-request(42, {page: 1, per_page: 50})
+  assert-eq("GET", conv.method)
+  assert-eq("/tickets/42/conversations", conv.path)
+  assert-eq({page: 1, per_page: 50}, conv.query)
+  assert(is-err(::tickets/list-conversations-request(42, {per_page: 200})))
+  assert(is-err(::tickets/list-conversations-request("", {})))
+
+  rep ::tickets/reply-ticket-request(42, "<p>Fixed.</p>", {cc_emails: ["lead@acme.com"], bcc_emails: null})
+  assert-eq("POST", rep.method)
+  assert-eq("/tickets/42/reply", rep.path)
+  assert-eq({cc_emails: ["lead@acme.com"], body: "<p>Fixed.</p>"}, rep.body)
+  assert(is-err(::tickets/reply-ticket-request(42, "   ", {})), "blank reply rejected")
+
+  // Notes default to private: true, even when private is null or omitted
+  priv-default ::tickets/add-note-request(42, "Internal check")
+  assert-eq("POST", priv-default.method)
+  assert-eq("/tickets/42/notes", priv-default.path)
+  assert-eq({body: "Internal check", private: true}, priv-default.body)
+
+  priv-null ::tickets/add-note-request(42, "Internal check", {private: null, notify_emails: ["oncall@acme.com"]})
+  assert-eq(true, priv-null.body.private)
+  assert-eq(["oncall@acme.com"], priv-null.body.notify_emails)
+
+  pub-note ::tickets/add-note-request(42, "Customer-visible update", {private: false})
+  assert-eq({body: "Customer-visible update", private: false}, pub-note.body)
+
+  assert(is-err(::tickets/add-note-request(42, "", {})), "blank note rejected")
+  assert(is-err(::tickets/add-note-request(42, "Note", {private: "yes"})), "non-bool private rejected")
+
+  fields ::tickets/list-ticket-fields-request({type: "custom_dropdown", unused: null})
+  assert-eq("GET", fields.method)
+  assert-eq("/ticket_fields", fields.path)
+  assert-eq({type: "custom_dropdown"}, fields.query)
+}
+
+// ============================================================================
+// Contacts, companies, and agents request builders
+// ============================================================================
+
+test-contacts-companies-and-agents-requests
+meta ["test"]
+fn () {
+  lc ::contacts/list-contacts-request({email: "ada@acme.com", per_page: 25, state: null})
+  assert-eq("GET", lc.method)
+  assert-eq("/contacts", lc.path)
+  assert-eq({email: "ada@acme.com", per_page: 25}, lc.query)
+  assert(is-err(::contacts/list-contacts-request({per_page: 101})))
+
+  gc ::contacts/get-contact-request(1001, {include: "company"})
+  assert-eq("GET", gc.method)
+  assert-eq("/contacts/1001", gc.path)
+  assert-eq({include: "company"}, gc.query)
+  assert(is-err(::contacts/get-contact-request(0)))
+
+  cc ::contacts/create-contact-request({name: "Ada Lovelace", email: "ada@acme.com", phone: null, tags: ["vip", null]})
+  assert-eq("POST", cc.method)
+  assert-eq("/contacts", cc.path)
+  assert-eq({name: "Ada Lovelace", email: "ada@acme.com", tags: ["vip"]}, cc.body)
+
+  missing-contact ::contacts/create-contact-request({email: "hidden@acme.com"})
+  assert(is-err(missing-contact))
+  assert(not(contains(err-text(missing-contact), "hidden@acme.com")), "create-contact validation never echoes PII")
+  assert(is-err(::contacts/create-contact-request({name: "Ada"})), "missing contact identifier rejected")
+
+  uc ::contacts/update-contact-request(1001, {job_title: "CTO", mobile: null})
+  assert-eq("PUT", uc.method)
+  assert-eq("/contacts/1001", uc.path)
+  assert-eq({job_title: "CTO"}, uc.body)
+  assert(is-err(::contacts/update-contact-request(1001, {mobile: null})))
+
+  lco ::contacts/list-companies-request({page: 2, per_page: 50})
+  assert-eq("GET", lco.method)
+  assert-eq("/companies", lco.path)
+  assert-eq({page: 2, per_page: 50}, lco.query)
+  assert(is-err(::contacts/list-companies-request({page: 0})))
+
+  gco ::contacts/get-company-request(9001)
+  assert-eq("GET", gco.method)
+  assert-eq("/companies/9001", gco.path)
+  assert(is-err(::contacts/get-company-request("")))
+
+  la ::contacts/list-agents-request({state: "fulltime", per_page: 100})
+  assert-eq("GET", la.method)
+  assert-eq("/agents", la.path)
+  assert-eq({state: "fulltime", per_page: 100}, la.query)
+  assert(is-err(::contacts/list-agents-request({per_page: 101})))
+}

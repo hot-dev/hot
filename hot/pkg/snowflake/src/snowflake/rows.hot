@@ -1,0 +1,475 @@
+::snowflake::rows ns
+meta {
+    doc: """
+    Snowflake SQL REST API v2 parameter binding builders and typed result
+    row materialization.
+
+    - **Bindings**: `bind-value` and `bindings` convert Hot values into
+      Snowflake's `{"1": {type, value}, ...}` map for safe `?`
+      parameterized SQL queries without string interpolation.
+    - **Result decoding**: `decode-cell`, `decode-row`, and `decode-rows`
+      convert Snowflake's JSON string cell values according to
+      `resultSetMetaData.rowType` (`fixed` with `scale == 0` -> `Int`,
+      `fixed` with `scale > 0` -> `Dec`, `real` -> `Dec`, `boolean` ->
+      `Bool`, `variant` / `object` / `array` -> JSON-decoded `Map` / `Vec`,
+      `text` and temporal/binary types -> lossless `Str`, `null` -> `null`).
+    """
+}
+
+::hex ::hot::hex
+::re ::hot::regex
+
+// ---------------------------------------------------------------------------
+// Constants
+// ---------------------------------------------------------------------------
+
+BIND_TYPES
+meta {
+    doc: """
+    Supported Snowflake SQL API v2 binding type names:
+    `FIXED`, `REAL`, `TEXT`, `BOOLEAN`, `DATE`, `TIME`, `TIMESTAMP_LTZ`,
+    `TIMESTAMP_NTZ`, `TIMESTAMP_TZ`, `BINARY`, `VARIANT`, `OBJECT`, `ARRAY`.
+
+    **Example**
+
+    ```hot
+    in("TIMESTAMP_NTZ", ::snowflake::rows/BIND_TYPES)  // true
+    ```
+    """
+}
+[
+  "FIXED",
+  "REAL",
+  "TEXT",
+  "BOOLEAN",
+  "DATE",
+  "TIME",
+  "TIMESTAMP_LTZ",
+  "TIMESTAMP_NTZ",
+  "TIMESTAMP_TZ",
+  "BINARY",
+  "VARIANT",
+  "OBJECT",
+  "ARRAY"
+]
+
+// ---------------------------------------------------------------------------
+// Parameter bindings
+// ---------------------------------------------------------------------------
+
+format-bind-scalar
+meta {no-doc: true}
+fn (value: Any): Str? {
+  cond {
+    is-null(value) => { null }
+    is-bool(value) => { if(value, "true", "false") }
+    is-bytes(value) => { ::hex/encode(value) }
+    or(is-map(value), is-vec(value)) => { to-json(untype(value)) }
+    => { Str(value) }
+  }
+}
+
+is-typed-binding-map
+meta {no-doc: true}
+fn (value: Any): Bool {
+  cond {
+    not(is-map(value)) => { false }
+    => {
+      ks keys(value)
+      t get(value, "type")
+      and(
+        eq(length(ks), 2),
+        in("type", ks),
+        in("value", ks),
+        is-str(t),
+        in(uppercase(trim(t)), BIND_TYPES)
+      )
+    }
+  }
+}
+
+bind-value
+meta {
+    doc: """
+    Convert a single Hot value into a Snowflake SQL API v2 binding object
+    `{type, value}`.
+
+    - 1-arity infers the Snowflake type: `null` -> `{type: "TEXT", value: null}`,
+      `Bool` -> `BOOLEAN`, `Int` -> `FIXED`, `Dec` -> `REAL`, `Str` -> `TEXT`,
+      `Bytes` -> `BINARY` (hex), `Map`/`Vec` -> JSON-encoded `TEXT` (an
+      existing `{type, value}` binding map with a valid Snowflake type passes
+      through normalized).
+    - 2-arity `(bind-type, value)` explicitly targets any Snowflake type in
+      `BIND_TYPES` (such as `"DATE"`, `"TIMESTAMP_NTZ"`, `"VARIANT"`, or
+      `"BINARY"`).
+
+    **Example**
+
+    ```hot
+    ::snowflake::rows/bind-value(42)  // {type: "FIXED", value: "42"}
+    ::snowflake::rows/bind-value(true)  // {type: "BOOLEAN", value: "true"}
+    ::snowflake::rows/bind-value("DATE", "1704067200000")  // {type: "DATE", value: "1704067200000"}
+    ```
+    """
+}
+fn
+(value: Any): Map {
+  cond {
+    is-null(value) => { {type: "TEXT", value: null} }
+    is-bool(value) => { {type: "BOOLEAN", value: if(value, "true", "false")} }
+    is-int(value) => { {type: "FIXED", value: Str(value)} }
+    is-dec(value) => { {type: "REAL", value: Str(value)} }
+    is-str(value) => { {type: "TEXT", value: value} }
+    is-bytes(value) => { {type: "BINARY", value: ::hex/encode(value)} }
+    is-typed-binding-map(value) => {
+      {
+        type: uppercase(trim(get(value, "type"))),
+        value: format-bind-scalar(get(value, "value"))
+      }
+    }
+
+    or(is-map(value), is-vec(value)) => { {type: "TEXT", value: to-json(untype(value))} }
+    => { {type: "TEXT", value: Str(value)} }
+  }
+},
+(bind-type: Str, value: Any): Map {
+  t if(is-str(bind-type), uppercase(trim(bind-type)), "")
+  cond {
+    not(in(t, BIND_TYPES)) => {
+      err(`snowflake: unsupported binding type '${bind-type}' (use ${join(BIND_TYPES, ", ")})`)
+    }
+    => {
+      {
+        type: t,
+        value: format-bind-scalar(value)
+      }
+    }
+  }
+}
+
+bindings-vec-loop
+meta {no-doc: true}
+fn (values: Vec, idx: Int, acc: Map): Map {
+  cond {
+    gte(idx, length(values)) => { acc }
+    => {
+      entry bind-value(get(values, idx))
+      cond {
+        is-err(entry) => { entry }
+        => { bindings-vec-loop(values, add(idx, 1), assoc(acc, Str(add(idx, 1)), entry)) }
+      }
+    }
+  }
+}
+
+bindings-map-loop
+meta {no-doc: true}
+fn (src: Map, ks: Vec, idx: Int, acc: Map): Map {
+  cond {
+    gte(idx, length(ks)) => { acc }
+    => {
+      k get(ks, idx)
+      entry bind-value(get(src, k))
+      cond {
+        is-err(entry) => { entry }
+        => { bindings-map-loop(src, ks, add(idx, 1), assoc(acc, Str(k), entry)) }
+      }
+    }
+  }
+}
+
+bindings
+meta {
+    doc: """
+    Build a Snowflake SQL API v2 `bindings` Map (`{"1": {type, value}, ...}`)
+    from a positional `Vec` of values (1-indexed for `?` placeholders) or a
+    `Map` of explicit keys (`"1"`, `"2"`, or named keys). Passing `null` or
+    an empty collection returns `{}`. Values that are already explicit
+    `{type, value}` binding Maps are preserved verbatim.
+
+    **Example**
+
+    ```hot
+    ::snowflake::rows/bindings(["alice", 42, true, null])
+    // {
+    //   "1": {type: "TEXT", value: "alice"},
+    //   "2": {type: "FIXED", value: "42"},
+    //   "3": {type: "BOOLEAN", value: "true"},
+    //   "4": {type: "TEXT", value: null}
+    // }
+    ```
+    """
+}
+fn (values: Any): Map {
+  cond {
+    is-null(values) => { {} }
+    is-vec(values) => { bindings-vec-loop(values, 0, {}) }
+    is-map(values) => {
+      src untype(values)
+      bindings-map-loop(src, keys(src), 0, {})
+    }
+    => { err("snowflake: bindings must be a Vec or Map") }
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Result metadata & cell / row decoding
+// ---------------------------------------------------------------------------
+
+parse-scale
+meta {no-doc: true}
+fn (col: Map): Int {
+  raw get(col, "scale")
+  cond {
+    is-int(raw) => { raw }
+    and(is-str(raw), ::re/is-match(trim(raw), "^[0-9]{1,6}$")) => { Int(trim(raw)) }
+    => { 0 }
+  }
+}
+
+decode-fixed
+meta {no-doc: true}
+fn (value: Any, scale: Int): Any {
+  cond {
+    gt(scale, 0) => {
+      cond {
+        is-dec(value) => { value }
+        is-int(value) => { Dec(value) }
+        is-str(value) => {
+          parsed Dec(trim(value))
+          if(is-err(parsed), value, parsed)
+        }
+        => { value }
+      }
+    }
+
+    is-int(value) => { value }
+    is-str(value) => {
+      s trim(value)
+      cond {
+        ::re/is-match(s, "^-?[0-9]+$") => {
+          parsed Int(s)
+          if(is-err(parsed), value, parsed)
+        }
+
+        contains(s, ".") => {
+          parsed Dec(s)
+          if(is-err(parsed), value, parsed)
+        }
+        => { value }
+      }
+    }
+    => { value }
+  }
+}
+
+decode-real
+meta {no-doc: true}
+fn (value: Any): Any {
+  cond {
+    is-dec(value) => { value }
+    is-int(value) => { Dec(value) }
+    is-str(value) => {
+      parsed Dec(trim(value))
+      if(is-err(parsed), value, parsed)
+    }
+    => { value }
+  }
+}
+
+decode-boolean
+meta {no-doc: true}
+fn (value: Any): Any {
+  cond {
+    is-bool(value) => { value }
+    => {
+      lower lowercase(trim(Str(value)))
+      cond {
+        in(lower, ["true", "1", "t"]) => { true }
+        in(lower, ["false", "0", "f"]) => { false }
+        => { value }
+      }
+    }
+  }
+}
+
+decode-json-cell
+meta {no-doc: true}
+fn (value: Any): Any {
+  cond {
+    or(is-map(value), is-vec(value)) => { value }
+    is-str(value) => {
+      parsed from-json(value)
+      if(is-err(parsed), value, parsed)
+    }
+    => { value }
+  }
+}
+
+decode-cell
+meta {
+    doc: """
+    Decode one Snowflake SQL API v2 cell value according to its `rowType`
+    column metadata (`{name, type, scale, nullable, ...}`):
+
+    - `null` -> `null`
+    - `fixed` (`scale == 0`) -> `Int` (falls back to original `Str` if a 38-digit value exceeds 64-bit `Int`)
+    - `fixed` (`scale > 0`) -> `Dec`
+    - `real` (`float`, `double`) -> `Dec`
+    - `boolean` -> `Bool` (`"true"`/`"1"` -> `true`, `"false"`/`"0"` -> `false`)
+    - `object` / `array` / `variant` -> JSON-decoded `Map` / `Vec` / scalar
+    - `text`, `date`, `time`, `timestamp_*`, `binary` -> preserved losslessly
+
+    **Example**
+
+    ```hot
+    ::snowflake::rows/decode-cell("42", {name: "ID", type: "fixed", scale: 0})  // 42
+    ::snowflake::rows/decode-cell("19.95", {name: "PRICE", type: "fixed", scale: 2})  // 19.95
+    ::snowflake::rows/decode-cell("true", {name: "ACTIVE", type: "boolean"})  // true
+    ::snowflake::rows/decode-cell("{\"k\":1}", {name: "META", type: "variant"})  // {k: 1}
+    ```
+    """
+}
+fn (value: Any, col: Map): Any {
+  cond {
+    is-null(value) => { null }
+    => {
+      c untype(col)
+      kind lowercase(trim(Str(or(get(c, "type"), "text"))))
+      cond {
+        eq(kind, "fixed") => { decode-fixed(value, parse-scale(c)) }
+        in(kind, ["real", "float", "double"]) => { decode-real(value) }
+        eq(kind, "boolean") => { decode-boolean(value) }
+        in(kind, ["variant", "object", "array"]) => { decode-json-cell(value) }
+        => { value }
+      }
+    }
+  }
+}
+
+row-type
+meta {
+    doc: """
+    Extract the `rowType` column metadata `Vec` from a `rowType` Vec, a
+    `resultSetMetaData` Map, or a full statement response Map. Returns `[]`
+    when absent.
+
+    **Example**
+
+    ```hot
+    ::snowflake::rows/row-type({resultSetMetaData: {rowType: [{name: "ID", type: "fixed"}]}})
+    // [{name: "ID", type: "fixed"}]
+    ```
+    """
+}
+fn (meta-source: Any): Vec {
+  cond {
+    is-vec(meta-source) => { meta-source }
+    not(is-map(meta-source)) => { [] }
+    is-vec(get(meta-source, "rowType")) => { get(meta-source, "rowType") }
+    and(is-map(get(meta-source, "resultSetMetaData")), is-vec(get(get(meta-source, "resultSetMetaData"), "rowType"))) => {
+      get(get(meta-source, "resultSetMetaData"), "rowType")
+    }
+    => { [] }
+  }
+}
+
+partition-count
+meta {
+    doc: """
+    Return the number of result partitions announced by a Snowflake
+    statement response (`length(resultSetMetaData.partitionInfo)`). Returns
+    `1` when `data` is present without `partitionInfo`, or `0` when no
+    result data exists.
+
+    **Example**
+
+    ```hot
+    ::snowflake::rows/partition-count({resultSetMetaData: {partitionInfo: [{rowCount: 10}, {rowCount: 5}]}})
+    // 2
+    ```
+    """
+}
+fn (response: Any): Int {
+  cond {
+    not(is-map(response)) => { 0 }
+    => {
+      meta get(response, "resultSetMetaData")
+      pinfo if(is-map(meta), get(meta, "partitionInfo"), null)
+      cond {
+        is-vec(pinfo) => { length(pinfo) }
+        is-vec(get(response, "data")) => { 1 }
+        => { 0 }
+      }
+    }
+  }
+}
+
+decode-row-loop
+meta {no-doc: true}
+fn (cols: Vec, row: Vec, idx: Int, acc: Map): Map {
+  cond {
+    gte(idx, length(cols)) => { acc }
+    => {
+      col get(cols, idx)
+      col-name if(is-map(col), Str(or(get(col, "name"), `col_${idx}`)), `col_${idx}`)
+      raw if(lt(idx, length(row)), get(row, idx), null)
+      decoded if(is-map(col), decode-cell(raw, col), raw)
+      decode-row-loop(cols, row, add(idx, 1), assoc(acc, col-name, decoded))
+    }
+  }
+}
+
+decode-row
+meta {
+    doc: """
+    Materialize a single Snowflake `data` row `Vec` into a column-keyed
+    `Map` using `row-type` column descriptors (`resultSetMetaData.rowType`).
+
+    **Example**
+
+    ```hot
+    cols [{name: "ID", type: "fixed", scale: 0}, {name: "NAME", type: "text"}]
+    ::snowflake::rows/decode-row(cols, ["7", "Ada"])
+    // {ID: 7, NAME: "Ada"}
+    ```
+    """
+}
+fn (cols: Vec, row: Vec): Map {
+  decode-row-loop(cols, row, 0, {})
+}
+
+decode-rows
+meta {
+    doc: """
+    Materialize Snowflake `data` (`Vec<Vec>`) into a `Vec<Map>` keyed by
+    column name with values converted according to `rowType`.
+
+    - 1-arity accepts a full statement response Map (`{resultSetMetaData, data}`).
+    - 2-arity accepts `(meta, data)` where `meta` is a `resultSetMetaData`
+      Map, a full statement response Map, or a `rowType` `Vec` directly.
+
+    **Example**
+
+    ```hot
+    meta {rowType: [{name: "ID", type: "fixed", scale: 0}, {name: "OK", type: "boolean"}]}
+    ::snowflake::rows/decode-rows(meta, [["1", "true"], ["2", null]])
+    // [{ID: 1, OK: true}, {ID: 2, OK: null}]
+    ```
+    """
+}
+fn
+(response: Map): Vec {
+  decode-rows(get(response, "resultSetMetaData"), get(response, "data"))
+},
+(meta-source: Any, data: Any): Vec {
+  cols row-type(meta-source)
+  cond {
+    or(not(is-vec(data)), is-empty(data)) => { [] }
+    => {
+      map(data, (row) {
+        if(is-vec(row), decode-row(cols, row), {})
+      })
+    }
+  }
+}

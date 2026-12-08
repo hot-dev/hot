@@ -1,0 +1,89 @@
+::vanta ns
+meta {
+    doc: """
+    Vanta Manage API v1 bindings for Hot: compliance controls, automated tests
+    and failing entities, third-party vendors (security reviews, documents,
+    findings), compliance documents and links, people, frameworks,
+    vulnerabilities, and Svix webhook verification.
+
+    **Namespaces**
+    - `::vanta::controls` — controls, mapped tests/documents, automated tests, and test entities
+    - `::vanta::vendors` — vendors, security reviews, vendor documents, and findings
+    - `::vanta::documents` — compliance documents and attached evidence links
+    - `::vanta::people` — employee and contractor compliance records
+    - `::vanta::frameworks` — compliance frameworks and progress summaries
+    - `::vanta::vulnerabilities` — scanner vulnerabilities and SLA tracking
+    - `::vanta::webhooks` — Svix / Standard Webhooks signature verification and event normalization
+    - `::vanta::api` — OAuth 2.0 client-credentials token exchange & per-run cache, cursor pagination, PII-redacted `HttpError`, and the `call` escape hatch
+
+    **Setup**: set ONE auth option in Context Variables, or pass credentials
+    per call via a trailing `opts` Map:
+    - OAuth 2.0 client credentials: `vanta.client.id` + `vanta.client.secret` (optional `vanta.scope`, default `"vanta-api.all:read"`)
+    - Direct Bearer token: `vanta.access.token`
+    - Webhooks (optional): `vanta.webhook.secret` (`whsec_...`)
+
+    **Quick start**
+
+    ```hot
+    ::controls ::vanta::controls
+    ::vendors ::vanta::vendors
+
+    failing ::controls/list-all-tests({statusFilter: "NEEDS_ATTENTION"}, 100)
+    vendors ::vendors/list-vendors({pageSize: 25})
+    ::vanta::api/page-data(vendors)
+    ```
+    """
+}
+
+BASE_URL
+meta {
+    doc: """Default base URL for the Vanta Manage API v1 (`https://api.vanta.com/v1`)."""
+}
+
+::vanta::api/BASE_URL
+
+TOKEN_URL
+meta {
+    doc: """Default OAuth 2.0 token URL for Vanta (`https://api.vanta.com/oauth/token`)."""
+}
+
+::vanta::api/TOKEN_URL
+
+DEFAULT_SCOPE
+meta {
+    doc: """Default OAuth 2.0 scope for Vanta client-credentials auth (`vanta-api.all:read`)."""
+}
+
+::vanta::api/DEFAULT_SCOPE
+
+DEFAULT_PAGE_SIZE
+meta {
+    doc: """Default page size used by `list-all-*` helpers (100)."""
+}
+
+::vanta::api/DEFAULT_PAGE_SIZE
+
+// Top-level convenience re-exports
+call ::vanta::api/call
+
+list-controls ::vanta::controls/list-controls
+list-all-controls ::vanta::controls/list-all-controls
+get-control ::vanta::controls/get-control
+list-tests ::vanta::controls/list-tests
+list-all-tests ::vanta::controls/list-all-tests
+get-test ::vanta::controls/get-test
+
+list-vendors ::vanta::vendors/list-vendors
+list-all-vendors ::vanta::vendors/list-all-vendors
+get-vendor ::vanta::vendors/get-vendor
+
+list-documents ::vanta::documents/list-documents
+list-all-documents ::vanta::documents/list-all-documents
+get-document ::vanta::documents/get-document
+
+list-people ::vanta::people/list-people
+list-all-people ::vanta::people/list-all-people
+get-person ::vanta::people/get-person
+
+list-frameworks ::vanta::frameworks/list-frameworks
+list-vulnerabilities ::vanta::vulnerabilities/list-vulnerabilities

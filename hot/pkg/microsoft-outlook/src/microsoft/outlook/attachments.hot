@@ -1,0 +1,310 @@
+::microsoft::outlook::attachments ns
+meta {
+    doc: """
+    Microsoft Outlook message attachments over Microsoft Graph v1.0: list and
+    inspect attachments on a message, download raw binary attachment content
+    via `/$value` as `Bytes`, decode inline `contentBytes`, and build
+    `#microsoft.graph.fileAttachment` payloads for drafts and `send-mail`.
+
+    **Limits.** Inline `fileAttachment` uploads via `create-draft` or
+    `send-mail` are limited by Microsoft Graph to 3 MB per attachment (see
+    `MAX_SIMPLE_ATTACHMENT_BYTES`); larger files require Graph attachment
+    upload sessions (`/attachments/createUploadSession`).
+
+    **Permissions.** `Mail.Read` or `Mail.ReadWrite` (note `Mail.ReadBasic`
+    cannot read attachment content).
+    """
+}
+
+::ol ::microsoft::outlook
+::api ::microsoft::graph::api
+::auth ::microsoft::graph::auth
+::b64 ::hot::base64
+::http ::hot::http
+
+FILE_ATTACHMENT_ODATA_TYPE
+meta {
+    doc: """
+    OData type tag for Microsoft Graph file attachments
+    (`"#microsoft.graph.fileAttachment"`).
+
+    **Example**
+
+    ```hot
+    ::microsoft::outlook::attachments/FILE_ATTACHMENT_ODATA_TYPE  // "#microsoft.graph.fileAttachment"
+    ```
+    """
+}
+"#microsoft.graph.fileAttachment"
+
+MAX_SIMPLE_ATTACHMENT_BYTES
+meta {
+    doc: """
+    Maximum size (3 MiB = 3,145,728 bytes) for a simple inline
+    `fileAttachment` sent in `send-mail`, `create-draft`, or
+    `POST .../attachments`. Larger attachments require an upload session.
+
+    **Example**
+
+    ```hot
+    ::microsoft::outlook::attachments/MAX_SIMPLE_ATTACHMENT_BYTES  // 3145728
+    ```
+    """
+}
+3145728
+
+// ---------------------------------------------------------------------------
+// Path & attachment builders (pure)
+// ---------------------------------------------------------------------------
+
+attachments-path
+meta {
+    doc: """
+    Graph path for a message's attachments collection:
+    `{mailbox}/messages/{message-id}/attachments` (pure).
+
+    **Example**
+
+    ```hot
+    ::microsoft::outlook::attachments/attachments-path("msg-1", {})  // "/me/messages/msg-1/attachments"
+    ```
+    """
+}
+fn
+(message-id: Str): Str {
+  attachments-path(message-id, {})
+},
+(message-id: Str, opts: Map): Str {
+  `${::ol/mailbox-base(opts)}/messages/${::api/encode-segment(message-id)}/attachments`
+}
+
+attachment-path
+meta {
+    doc: """
+    Graph path for one attachment:
+    `{mailbox}/messages/{message-id}/attachments/{attachment-id}` (pure).
+
+    **Example**
+
+    ```hot
+    ::microsoft::outlook::attachments/attachment-path("msg-1", "att-1", {})  // "/me/messages/msg-1/attachments/att-1"
+    ```
+    """
+}
+fn
+(message-id: Str, attachment-id: Str): Str {
+  attachment-path(message-id, attachment-id, {})
+},
+(message-id: Str, attachment-id: Str, opts: Map): Str {
+  `${attachments-path(message-id, opts)}/${::api/encode-segment(attachment-id)}`
+}
+
+attachment-value-path
+meta {
+    doc: """
+    Graph path for an attachment's raw binary stream:
+    `{mailbox}/messages/{message-id}/attachments/{attachment-id}/$value` (pure).
+
+    **Example**
+
+    ```hot
+    ::microsoft::outlook::attachments/attachment-value-path("msg-1", "att-1", {})  // "/me/messages/msg-1/attachments/att-1/$value"
+    ```
+    """
+}
+fn
+(message-id: Str, attachment-id: Str): Str {
+  attachment-value-path(message-id, attachment-id, {})
+},
+(message-id: Str, attachment-id: Str, opts: Map): Str {
+  `${attachment-path(message-id, attachment-id, opts)}/$value`
+}
+
+file-attachment
+meta {
+    doc: """
+    Build a Microsoft Graph `#microsoft.graph.fileAttachment` Map encoding
+    `content` (`Bytes` or `Str`) as base64 `contentBytes` (pure).
+
+    Optional `content-type` sets `contentType` (e.g. `"application/pdf"`).
+    `opts` supports `is-inline` / `isInline` (Bool, preserved even when
+    `false`) and `content-id` / `contentId` (for `cid:` HTML references).
+    Returns an `Err` when `name` is blank.
+
+    **Example**
+
+    ```hot
+    att ::microsoft::outlook::attachments/file-attachment("hello.txt", Bytes("Hello"), "text/plain")
+    get(att, "@odata.type")  // "#microsoft.graph.fileAttachment"
+    att.contentBytes  // "SGVsbG8="
+    ```
+    """
+}
+fn
+(name: Str, content: Bytes | Str): Map {
+  file-attachment(name, content, null, {})
+},
+(name: Str, content: Bytes | Str, content-type: Str?): Map {
+  file-attachment(name, content, content-type, {})
+},
+(name: Str, content: Bytes | Str, content-type: Str?, opts: Map): Map {
+  cond {
+    ::auth/is-blank-value(name) => { err("microsoft-outlook: attachment name cannot be blank") }
+    => {
+      raw if(is-bytes(content), content, Bytes(content))
+      is-inline ::ol/first-some(get(opts, "is-inline"), get(opts, "isInline"))
+      content-id ::ol/first-some(get(opts, "content-id"), get(opts, "contentId"))
+      ::ol/compact({
+        "@odata.type": FILE_ATTACHMENT_ODATA_TYPE,
+        name: trim(name),
+        contentType: if(::auth/is-blank-value(content-type), null, trim(Str(content-type))),
+        contentBytes: ::b64/encode(raw),
+        isInline: is-inline,
+        contentId: if(::auth/is-blank-value(content-id), null, trim(Str(content-id)))
+      })
+    }
+  }
+}
+
+decode-content-bytes
+meta {
+    doc: """
+    Decode the base64 `contentBytes` property of a `fileAttachment` Map into
+    raw `Bytes`, or return `null` when absent or blank (pure).
+
+    **Example**
+
+    ```hot
+    Str(::microsoft::outlook::attachments/decode-content-bytes({contentBytes: "SGVsbG8="}))  // "Hello"
+    is-null(::microsoft::outlook::attachments/decode-content-bytes({name: "empty.bin"}))  // true
+    ```
+    """
+}
+fn (attachment: Map): Bytes? {
+  encoded get(attachment, "contentBytes")
+  cond {
+    ::auth/is-blank-value(encoded) => { null }
+    => { ::b64/decode(Str(encoded)) }
+  }
+}
+
+extract-attachment-bytes
+meta {
+    doc: """
+    Extract raw `Bytes` from a `/$value` `HttpResponse` (pure): returns
+    `::microsoft::outlook/response-bytes(response)` on 2xx, `Err(HttpError)`
+    on non-2xx, or propagates transport/auth `Err`.
+
+    **Example**
+
+    ```hot
+    resp ::hot::http/HttpResponse({status: 200, headers: {"Content-Type": "application/pdf"}, body: "%PDF", body-bytes: Bytes("%PDF")})
+    Str(::microsoft::outlook::attachments/extract-attachment-bytes(resp))  // "%PDF"
+    ```
+    """
+}
+fn (response: Result): Bytes {
+  cond {
+    is-err(response) => { response }
+    ::http/is-ok-response(response) => { ::ol/response-bytes(response) }
+    => { err(::api/HttpError(response)) }
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Attachment API operations
+// ---------------------------------------------------------------------------
+
+list-attachments
+meta {
+    doc: """
+    GET `{mailbox}/messages/{message-id}/attachments` - list attachments on a
+    message, following `@odata.nextLink`, or at most `limit` items. `opts`
+    takes `user`, OData options (`select`, `filter`, `top`), and per-call
+    credentials.
+
+    **Example**
+
+    ```hot
+    atts ::microsoft::outlook::attachments/list-attachments("AAMkAGI2...", {select: ["id", "name", "contentType", "size"]})
+    map(atts, %.name)
+    ```
+    """
+}
+fn
+(message-id: Str): Vec {
+  list-attachments(message-id, {}, null)
+},
+(message-id: Str, opts: Map): Vec {
+  list-attachments(message-id, opts, null)
+},
+(message-id: Str, opts: Map, limit: Int?): Vec {
+  cond {
+    ::auth/is-blank-value(message-id) => { err("microsoft-outlook: message-id cannot be blank") }
+    => {
+      params ::ol/query-opts({}, opts)
+      ::api/collect-pages(attachments-path(message-id, opts), {...params, ...::ol/request-creds(opts)}, limit)
+    }
+  }
+}
+
+get-attachment
+meta {
+    doc: """
+    GET `{mailbox}/messages/{message-id}/attachments/{attachment-id}` - get
+    attachment metadata (and base64 `contentBytes` for `fileAttachment`s).
+    `opts` takes `user`, OData options (`select`, `expand`), and per-call
+    credentials.
+
+    **Example**
+
+    ```hot
+    att ::microsoft::outlook::attachments/get-attachment("AAMkAGI2...", "AAMkATT...")
+    att.name
+    ```
+    """
+}
+fn
+(message-id: Str, attachment-id: Str): Map {
+  get-attachment(message-id, attachment-id, {})
+},
+(message-id: Str, attachment-id: Str, opts: Map): Map {
+  cond {
+    ::auth/is-blank-value(message-id) => { err("microsoft-outlook: message-id cannot be blank") }
+    ::auth/is-blank-value(attachment-id) => { err("microsoft-outlook: attachment-id cannot be blank") }
+    => {
+      url ::api/with-query(attachment-path(message-id, attachment-id, opts), ::ol/query-opts({}, opts))
+      ::api/json("GET", url, {}, "", ::ol/request-creds(opts))
+    }
+  }
+}
+
+download-attachment
+meta {
+    doc: """
+    GET `{mailbox}/messages/{message-id}/attachments/{attachment-id}/$value`
+    - download the raw binary content of an attachment as `Bytes` (binary
+    safe; bypasses JSON/base64 wrapping). `opts` takes `user` and per-call
+    credentials.
+
+    **Example**
+
+    ```hot
+    bytes ::microsoft::outlook::attachments/download-attachment("AAMkAGI2...", "AAMkATT...")
+    length(bytes)
+    ```
+    """
+}
+fn
+(message-id: Str, attachment-id: Str): Bytes {
+  download-attachment(message-id, attachment-id, {})
+},
+(message-id: Str, attachment-id: Str, opts: Map): Bytes {
+  cond {
+    ::auth/is-blank-value(message-id) => { err("microsoft-outlook: message-id cannot be blank") }
+    ::auth/is-blank-value(attachment-id) => { err("microsoft-outlook: attachment-id cannot be blank") }
+    => {
+      extract-attachment-bytes(::api/request("GET", attachment-value-path(message-id, attachment-id, opts), {}, "", ::ol/request-creds(opts)))
+    }
+  }
+}

@@ -1,0 +1,377 @@
+::jumio ns
+meta {
+    doc: """
+    Jumio Identity Verification (KYX Platform & Retrieval API) bindings for
+    Hot: regional OAuth 2.0 client credentials with HTTP Basic token exchange
+    and per-run caching (`us` / `amer-1`, `eu` / `emea-1`, `sg` / `apac-1`),
+    account creation/updates and GDPR/CCPA PII deletion, workflow execution
+    status and result retrieval, binary credential part downloads as `Bytes`,
+    decision normalization, callback verification and deduplication, and
+    PII-redacted `HttpError` handling.
+
+    **Namespaces**
+    - `::jumio::accounts` — create/update accounts, delete account PII, fetch
+      workflow executions and statuses, download credential parts as `Bytes`,
+      and normalize decisions with `parse-decision`
+    - `::jumio::webhooks` — callback IP allowlist, shared token, optional
+      gateway HMAC-SHA256, `callbackSentAt` replay window, retrieval URL origin
+      validation, `parse-event`, `construct-event`, and `dedupe-key`
+    - `::jumio::api` — regional host resolution, OAuth 2.0 client-credentials
+      token exchange & per-run cache, PII-redacted `HttpError`, `is-retryable`,
+      `retry-after`, `compact`, `seg`, and the `call` escape hatch
+
+    **Setup**: configure ONE auth option in Context Variables (or pass
+    credentials per call via trailing `opts`):
+    - OAuth 2.0 client credentials (recommended): `jumio.client.id` +
+      `jumio.client.secret`
+    - Direct Bearer token: `jumio.access.token`
+    - Region (optional): `jumio.region` (`"us"`, `"eu"`, or `"sg"`, default
+      `"us"`)
+    - Callbacks (optional): `jumio.callback.token` and/or `jumio.webhook.secret`
+
+    **Quick start**
+
+    ```hot
+    ::accounts ::jumio::accounts
+
+    created ::accounts/create-account({
+      customerInternalReference: "order-1001",
+      userReference: "user-42",
+      callbackUrl: "https://myapp.hot.dev/jumio/callback",
+      workflowDefinition: {key: 10011}
+    })
+    // Redirect the user to created.web.href or initialize the SDK with created.sdk.token
+
+    exec ::accounts/get-workflow-execution(created.account.id, created.workflowExecution.id)
+    summary ::accounts/parse-decision(exec)
+    summary.passed
+    ```
+    """
+}
+
+::accounts ::jumio::accounts
+::api ::jumio::api
+::webhooks ::jumio::webhooks
+
+// ---------------------------------------------------------------------------
+// Regions, decision types, workflow statuses, and classifiers
+// ---------------------------------------------------------------------------
+
+REGIONS
+meta {
+    doc: """
+    Jumio regional endpoints (`us`, `eu`, `sg` -> `{auth, account, retrieval}`).
+    Alias of `::jumio::api/REGIONS`.
+
+    **Example**
+
+    ```hot
+    get(::jumio/REGIONS, "us").account  // "https://account.amer-1.jumio.ai"
+    ```
+    """
+}
+
+::api/REGIONS
+
+DEFAULT_REGION
+meta {
+    doc: """
+    Default Jumio region (`"us"`). Alias of `::jumio::api/DEFAULT_REGION`.
+
+    **Example**
+
+    ```hot
+    ::jumio/DEFAULT_REGION  // "us"
+    ```
+    """
+}
+
+::api/DEFAULT_REGION
+
+DECISION_TYPES
+meta {
+    doc: """
+    Documented Jumio overall and capability decision types.
+
+    **Example**
+
+    ```hot
+    in("PASSED", ::jumio/DECISION_TYPES)  // true
+    ```
+    """
+}
+["PASSED", "REJECTED", "WARNING", "NOT_EXECUTED"]
+
+WORKFLOW_STATUSES
+meta {
+    doc: """
+    Documented Jumio workflow execution lifecycle statuses.
+
+    **Example**
+
+    ```hot
+    in("PROCESSED", ::jumio/WORKFLOW_STATUSES)  // true
+    ```
+    """
+}
+["INITIATED", "ACQUISITION_STARTED", "ACQUIRED", "PROCESSED", "SESSION_EXPIRED", "TOKEN_EXPIRED"]
+
+CREDENTIAL_CLASSIFIERS
+meta {
+    doc: """
+    Common Jumio credential part classifiers used with
+    `download-credential-part`.
+
+    **Example**
+
+    ```hot
+    in("FRONT", ::jumio/CREDENTIAL_CLASSIFIERS)  // true
+    ```
+    """
+}
+["FRONT", "BACK", "FACE", "FACE_CROPPED", "FACEMAP", "LIVENESS_1", "LIVENESS_2", "LIVENESS_3", "LIVENESS_4", "LIVENESS_5", "LIVENESS_6"]
+
+CALLBACK_HOSTS
+meta {
+    doc: """
+    Jumio callback egress hostnames by region (`us`, `eu`, `sg`). Alias of
+    `::jumio::webhooks/CALLBACK_HOSTS`.
+
+    **Example**
+
+    ```hot
+    get(::jumio/CALLBACK_HOSTS, "eu")  // "callback.emea-1.jumio.ai"
+    ```
+    """
+}
+
+::webhooks/CALLBACK_HOSTS
+
+CALLBACK_IPS
+meta {
+    doc: """
+    Jumio callback egress IPv4 allowlists by region (`us`, `eu`, `sg`). Alias
+    of `::jumio::webhooks/CALLBACK_IPS`.
+
+    **Example**
+
+    ```hot
+    in("34.202.241.227", get(::jumio/CALLBACK_IPS, "us"))  // true
+    ```
+    """
+}
+
+::webhooks/CALLBACK_IPS
+
+// ---------------------------------------------------------------------------
+// Top-level convenience re-exports
+// ---------------------------------------------------------------------------
+
+call
+meta {
+    doc: """
+    Escape hatch for any Jumio Account or Retrieval API endpoint (alias of
+    `::jumio::api/call`).
+
+    **Example**
+
+    ```hot
+    ::jumio/call("GET", "/api/v1/accounts/acc-1/workflow-executions/wf-1/status")
+    ```
+    """
+}
+
+::api/call
+
+create-account
+meta {
+    doc: """
+    Create a Jumio account and initiate a workflow execution via
+    `POST /api/v1/accounts` (alias of `::jumio::accounts/create-account`).
+
+    **Example**
+
+    ```hot
+    ::jumio/create-account({customerInternalReference: "order-1", workflowDefinition: {key: 10011}})
+    ```
+    """
+}
+
+::accounts/create-account
+
+update-account
+meta {
+    doc: """
+    Update an existing Jumio account and start a new workflow execution via
+    `PUT /api/v1/accounts/{accountId}` (alias of
+    `::jumio::accounts/update-account`).
+
+    **Example**
+
+    ```hot
+    ::jumio/update-account("acc-1", {customerInternalReference: "reverify-1", workflowDefinition: {key: 10015}})
+    ```
+    """
+}
+
+::accounts/update-account
+
+delete-account
+meta {
+    doc: """
+    Delete all PII for an account via `DELETE /api/v1/accounts/{accountId}`
+    (alias of `::jumio::accounts/delete-account`).
+
+    **Example**
+
+    ```hot
+    ::jumio/delete-account("acc-1")
+    ```
+    """
+}
+
+::accounts/delete-account
+
+get-workflow-execution
+meta {
+    doc: """
+    Fetch full workflow execution results via Retrieval API (alias of
+    `::jumio::accounts/get-workflow-execution`).
+
+    **Example**
+
+    ```hot
+    ::jumio/get-workflow-execution("acc-1", "wf-1")
+    ```
+    """
+}
+
+::accounts/get-workflow-execution
+
+get-workflow-status
+meta {
+    doc: """
+    Poll lightweight workflow execution status via Retrieval API (alias of
+    `::jumio::accounts/get-workflow-status`).
+
+    **Example**
+
+    ```hot
+    ::jumio/get-workflow-status("acc-1", "wf-1")
+    ```
+    """
+}
+
+::accounts/get-workflow-status
+
+download-credential-part
+meta {
+    doc: """
+    Download a binary credential part image (`FRONT`, `BACK`, `FACE`, ...) as
+    `Bytes` (alias of `::jumio::accounts/download-credential-part`).
+
+    **Example**
+
+    ```hot
+    ::jumio/download-credential-part("acc-1", "cred-1", "FRONT")
+    ```
+    """
+}
+
+::accounts/download-credential-part
+
+parse-decision
+meta {
+    doc: """
+    Normalize a Jumio workflow execution response into a flat decision summary
+    (alias of `::jumio::accounts/parse-decision`).
+
+    **Example**
+
+    ```hot
+    ::jumio/parse-decision({decision: {type: "PASSED", details: {label: "OK"}}})
+    ```
+    """
+}
+
+::accounts/parse-decision
+
+is-done
+meta {
+    doc: """
+    True when a workflow execution or status response has reached a terminal
+    status (alias of `::jumio::accounts/is-done`).
+
+    **Example**
+
+    ```hot
+    ::jumio/is-done({workflow: {status: "PROCESSED"}})  // true
+    ```
+    """
+}
+
+::accounts/is-done
+
+verify-request
+meta {
+    doc: """
+    Verify an inbound Jumio callback request (alias of
+    `::jumio::webhooks/verify-request`).
+
+    **Example**
+
+    ```hot
+    ::jumio/verify-request(request)
+    ```
+    """
+}
+
+::webhooks/verify-request
+
+construct-event
+meta {
+    doc: """
+    Verify an inbound Jumio callback request and return the normalized event
+    (alias of `::jumio::webhooks/construct-event`).
+
+    **Example**
+
+    ```hot
+    ::jumio/construct-event(request)
+    ```
+    """
+}
+
+::webhooks/construct-event
+
+parse-event
+meta {
+    doc: """
+    Normalize a Jumio callback payload into a flat event Map (alias of
+    `::jumio::webhooks/parse-event`).
+
+    **Example**
+
+    ```hot
+    ::jumio/parse-event({account: {id: "acc-1"}, workflowExecution: {id: "wf-1", status: "PROCESSED"}})
+    ```
+    """
+}
+
+::webhooks/parse-event
+
+dedupe-key
+meta {
+    doc: """
+    Compute a deterministic deduplication key for a Jumio callback event (alias
+    of `::jumio::webhooks/dedupe-key`).
+
+    **Example**
+
+    ```hot
+    ::jumio/dedupe-key({account-id: "acc-1", workflow-execution-id: "wf-1", status: "PROCESSED"})
+    ```
+    """
+}
+
+::webhooks/dedupe-key

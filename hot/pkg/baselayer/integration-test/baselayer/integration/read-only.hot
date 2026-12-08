@@ -1,0 +1,59 @@
+::baselayer::integration ns
+meta ["test"]
+
+// =============================================================================
+// Integration smoke tests (live Baselayer Sandbox, read-only)
+// =============================================================================
+// Requires env: BASELAYER_API_KEY (Sandbox key from Baselayer Console).
+// Optional env: BASELAYER_BASE_URL.
+// Every test only reads; without BASELAYER_API_KEY each test records a skip
+// and passes.
+
+::ctx ::baselayer::integration::ctx
+::searches ::baselayer::searches
+::webhooks ::baselayer::webhooks
+
+test-list-searches
+meta ["test"] fn () {
+    cond {
+        not(::ctx/configured()) => { ::ctx/skip("BASELAYER_API_KEY is not set") }
+        => {
+            page ::searches/list-searches({limit: 2})
+            assert(is-vec(page.items), "list-searches returns an items vector")
+            assert(is-bool(page.has-more), "list-searches returns has-more boolean")
+        }
+    }
+}
+
+test-parse-latest-search
+meta ["test"] fn () {
+    cond {
+        not(::ctx/configured()) => { ::ctx/skip("BASELAYER_API_KEY is not set") }
+        => {
+            page ::searches/list-searches({limit: 1})
+            cond {
+                is-empty(page.items) => { ::ctx/skip("no existing searches in sandbox account") }
+                => {
+                    first-id or(get(first(page.items), "id"), get(first(page.items), "search_id"))
+                    detail ::searches/get-search(first-id)
+                    summary ::searches/parse-search(detail)
+                    assert-eq(first-id, summary.id)
+                    assert(is-bool(summary.done), "done flag is populated")
+                    assert(is-bool(summary.needs-review), "needs-review flag is populated")
+                }
+            }
+        }
+    }
+}
+
+test-list-webhooks
+meta ["test"] fn () {
+    cond {
+        not(::ctx/configured()) => { ::ctx/skip("BASELAYER_API_KEY is not set") }
+        => {
+            hooks ::webhooks/list-webhooks()
+            assert(is-vec(hooks.items), "list-webhooks returns an items vector")
+            assert(is-bool(hooks.done), "list-webhooks returns the done flag")
+        }
+    }
+}

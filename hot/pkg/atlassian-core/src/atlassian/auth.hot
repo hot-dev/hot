@@ -1,0 +1,1072 @@
+::atlassian::auth ns
+meta {
+    doc: """
+    Atlassian Cloud credential resolution, product base URLs, Basic and
+    OAuth 2.0 (3LO) authorization headers, and the per-run token cache with
+    refresh-token rotation. Usually used indirectly through
+    `::atlassian::api`.
+
+    **Credential sources.** Per-call `opts` win over context. Within one
+    source the precedence order is:
+
+    1. **OAuth access token**: `token` + `cloud-id` (`atlassian.access.token` + `atlassian.cloud.id`)
+    2. **OAuth refresh token**: `refresh-token` + `client-id` + `client-secret` + `cloud-id` (`atlassian.oauth.refresh-token`, `atlassian.client.id`, `atlassian.client.secret`, `atlassian.cloud.id`)
+    3. **Basic auth (API token)**: `email` + `api-token` + `site` (`atlassian.email`, `atlassian.api.token`, `atlassian.site`)
+
+    **Per-call safety (`resolve-from`).** Any credential key present in
+    `opts` with a blank or null value returns an `Err` naming the key rather
+    than falling back to context. Passing `base-url` or `site` in `opts`
+    requires per-call credentials in the same `opts` so context secrets
+    never leak to a custom host. When `base-url` is in `opts`, nothing is
+    borrowed from context. Every secret is marked with
+    `::hot::ctx/mark-secret` and nothing from `opts` is written to context.
+
+    **Per-run token cache & refresh-token rotation.** Access tokens minted
+    from a refresh token are cached in execution context (as secrets) until
+    `expires_in` minus 60 seconds. Atlassian rotates refresh tokens on every
+    use; the newest refresh token returned during the run is tracked and
+    readable via `latest-refresh-token` so callers can persist it.
+    """
+}
+
+::ctx ::hot::ctx
+::b64 ::hot::base64
+::hash ::hot::hash
+::re ::hot::regex
+::time ::hot::time
+::uri ::hot::uri
+::oauth2 ::oauth2
+
+CACHE_PREFIX
+meta {no-doc: true}
+"atlassian.token-cache."
+
+ROTATION_PREFIX
+meta {no-doc: true}
+"atlassian.refresh-rotation."
+
+EXPIRY_MARGIN_SECONDS
+meta {
+    doc: """
+    Seconds subtracted from `expires_in` when caching minted OAuth access
+    tokens so they expire before the upstream token does.
+
+    **Example**
+
+    ```hot
+    ::atlassian::auth/EXPIRY_MARGIN_SECONDS  // 60
+    ```
+    """
+}
+60
+
+CREDENTIAL_KEYS
+meta {
+    doc: """
+    Keys in an `opts` Map owned by `atlassian-core` (credentials, host
+    overrides, and per-call request headers) rather than API query
+    parameters.
+
+    **Example**
+
+    ```hot
+    in("token", ::atlassian::auth/CREDENTIAL_KEYS)  // true
+    ```
+    """
+}
+["token", "refresh-token", "client-id", "client-secret", "cloud-id", "email", "api-token", "site", "base-url", "headers"]
+
+PRIMARY_KEYS
+meta {no-doc: true}
+["token", "refresh-token", "email", "api-token"]
+
+BLANK_CHECKED_KEYS
+meta {no-doc: true}
+["token", "refresh-token", "client-id", "client-secret", "cloud-id", "email", "api-token", "site", "base-url"]
+
+HOST_KEYS
+meta {no-doc: true}
+["base-url", "site"]
+
+SECRET_KEYS
+meta {no-doc: true}
+["token", "refresh-token", "client-secret", "api-token"]
+
+TOKEN_RESPONSE_SECRETS
+meta {no-doc: true}
+["access_token", "refresh_token", "id_token"]
+
+TokenError
+meta {
+    doc: """
+    A credential validation or OAuth token-endpoint failure. `message` is
+    always human-readable; `status`, `error-code`, `error-description`, and
+    `body` are populated when the Atlassian token endpoint responded.
+
+    **Example**
+
+    ```hot
+    e ::atlassian::auth/TokenError({message: "atlassian: invalid_grant", status: 400, error-code: "invalid_grant"})
+    e.error-code  // "invalid_grant"
+    ```
+    """
+}
+type {
+    message: Str,
+    status: Int?,
+    error-code: Str?,
+    error-description: Str?,
+    body: Any?
+}
+
+token-error
+meta {
+    doc: """
+    Build a `TokenError`. The 1-arity form wraps a plain message; the
+    2-arity form formats a failed `::oauth2` or HTTP payload (`{status, body}`
+    or a transport error string).
+
+    **Example**
+
+    ```hot
+    ::atlassian::auth/token-error("atlassian: no credentials").message  // "atlassian: no credentials"
+
+    e ::atlassian::auth/token-error("atlassian: token exchange failed", {
+      status: 403,
+      body: {error: "invalid_grant", error_description: "Refresh token is invalid"}
+    })
+    e.error-code  // "invalid_grant"
+    ```
+    """
+}
+fn
+(message: Str): TokenError {
+  TokenError({message: message})
+},
+(prefix: Str, payload: Any): TokenError {
+  body if(is-map(payload), get(payload, "body"), null)
+  status if(is-map(payload), get(payload, "status"), null)
+  code if(is-map(body), get(body, "error"), null)
+  desc if(is-map(body), or(get(body, "error_description"), get(body, "message")), null)
+  detail cond {
+    and(is-some(code), is-some(desc)) => { `${code} (${desc})` }
+    is-some(code) => { Str(code) }
+    is-some(desc) => { Str(desc) }
+    is-str(body) => { if(gt(length(body), 300), `${slice(body, 0, 300)}...`, body) }
+    is-some(status) => { `HTTP ${status}` }
+    => { err-message(payload) }
+  }
+
+  TokenError({
+    message: `${prefix}: ${detail}`,
+    status: status,
+    error-code: if(is-str(code), code, null),
+    error-description: if(is-str(desc), desc, null),
+    body: body
+  })
+}
+
+// ---------------------------------------------------------------------------
+// Small helpers
+// ---------------------------------------------------------------------------
+
+is-blank-value
+meta {
+    doc: """
+    True for `null`, `""`, and whitespace-only strings.
+
+    **Example**
+
+    ```hot
+    ::atlassian::auth/is-blank-value("  ")  // true
+    ::atlassian::auth/is-blank-value(null)  // true
+    ::atlassian::auth/is-blank-value("acme")  // false
+    ```
+    """
+}
+fn (value: Any): Bool {
+  or(is-null(value), and(is-str(value), is-empty(trim(value))))
+}
+
+non-blank
+meta {no-doc: true}
+fn (value: Any): Str? {
+  if(is-str(value), if(is-empty(trim(value)), null, trim(value)), null)
+}
+
+parse-int
+meta {
+    doc: """
+    Parse a decimal integer from an `Int` or numeric `Str` (up to 15 digits,
+    whitespace trimmed), returning `null` for anything else.
+
+    **Example**
+
+    ```hot
+    ::atlassian::auth/parse-int(" 3600 ")  // 3600
+    ::atlassian::auth/parse-int("Wed, 21 Oct 2026 07:28:00 GMT")  // null
+    ```
+    """
+}
+fn (value: Any): Int? {
+  cond {
+    is-int(value) => { value }
+    not(is-str(value)) => { null }
+    => {
+      s trim(value)
+      if(::re/is-match(s, "^-?[0-9]{1,15}$"), Int(s), null)
+    }
+  }
+}
+
+now-ms
+meta {no-doc: true}
+fn (): Int {
+  ::time/epoch-millis(::time/now())
+}
+
+trim-slash
+meta {no-doc: true}
+fn (url: Str): Str {
+  u trim(url)
+  if(ends-with(u, "/"), trim-slash(slice(u, 0, sub(length(u), 1))), u)
+}
+
+pick
+meta {no-doc: true}
+fn (m: Map, ks: Vec): Map {
+  filter-keys(m, (k) { in(k, ks) })
+}
+
+compact-non-blank
+meta {no-doc: true}
+fn (m: Map): Map {
+  filter-vals(m, (v) { not(is-blank-value(v)) })
+}
+
+mark-fields
+meta {
+    doc: """
+    Mark the non-blank values of `names` in `source` as secrets via
+    `::hot::ctx/mark-secret` so call records mask them, and return `source`
+    unchanged.
+
+    **Example**
+
+    ```hot
+    opts {api-token: "secret-token", site: "acme.atlassian.net"}
+    ::atlassian::auth/mark-fields(opts, ["api-token"]).site  // "acme.atlassian.net"
+    ```
+    """
+}
+fn (source: Map, names: Vec): Map {
+  secrets filter-keys(filter-vals(source, (v) { not(is-blank-value(v)) }), (k) { in(k, names) })
+  if(not(is-empty(secrets)), ::ctx/mark-secret(secrets))
+  source
+}
+
+mark-token-response
+meta {
+    doc: """
+    Mark `access_token`, `refresh_token`, and `id_token` in a token response
+    as secrets and return the Map unchanged.
+
+    **Example**
+
+    ```hot
+    res ::atlassian::auth/mark-token-response({access_token: "tok", expires_in: 3600})
+    res.expires_in  // 3600
+    ```
+    """
+}
+fn (tokens: Map): Map {
+  mark-fields(tokens, TOKEN_RESPONSE_SECRETS)
+}
+
+mark-credentials
+meta {
+    doc: """
+    Mark all credential secrets (`token`, `refresh-token`, `client-secret`,
+    `api-token`) in `opts` via `::hot::ctx/mark-secret` and return `opts`
+    unchanged.
+
+    **Example**
+
+    ```hot
+    opts {email: "ada@example.com", api-token: "test-api-token", site: "acme.atlassian.net"}
+    ::atlassian::auth/mark-credentials(opts).site  // "acme.atlassian.net"
+    ```
+    """
+}
+fn (opts: Map): Map {
+  mark-fields(opts, SECRET_KEYS)
+}
+
+// ---------------------------------------------------------------------------
+// Site, URL, and scope normalization
+// ---------------------------------------------------------------------------
+
+normalize-site
+meta {
+    doc: """
+    Normalize an Atlassian Cloud site value to its bare lowercase host.
+    Accepts a bare subdomain (`"acme"` -> `"acme.atlassian.net"`), a full
+    host (`"acme.atlassian.net"` or a custom Atlassian Cloud domain), or a
+    site URL (`"https://acme.atlassian.net/"` or
+    `"https://acme.atlassian.net/wiki"`). Rejects userinfo (`@`),
+    backslashes, queries, fragments, and invalid hostnames.
+
+    **Example**
+
+    ```hot
+    ::atlassian::auth/normalize-site("acme")  // "acme.atlassian.net"
+    ::atlassian::auth/normalize-site("https://Acme.atlassian.net/wiki/")  // "acme.atlassian.net"
+    ```
+    """
+}
+fn (site: Str): Str {
+  raw trim(site)
+  lower lowercase(raw)
+  has-unsafe or(
+    is-empty(raw),
+    contains(raw, "@"),
+    contains(raw, "\\"),
+    contains(raw, "?"),
+    contains(raw, "#"),
+    ::re/is-match(raw, "\\s")
+  )
+  cond {
+    has-unsafe => {
+      err(token-error(`atlassian: invalid site "${site}"; expected a subdomain like "acme" or host like "acme.atlassian.net"`))
+    }
+    => {
+      no-scheme ::re/replace-all(lower, "^https?://", "")
+      no-trailing trim-slash(no-scheme)
+      cleaned if(ends-with(no-trailing, "/wiki"), slice(no-trailing, 0, sub(length(no-trailing), 5)), no-trailing)
+      host trim-slash(cleaned)
+      cond {
+        ::re/is-match(host, "^[a-z0-9](?:[a-z0-9-]*[a-z0-9])?$") => { `${host}.atlassian.net` }
+        ::re/is-match(host, "^[a-z0-9](?:[a-z0-9-]*[a-z0-9])?(?:\\.[a-z0-9](?:[a-z0-9-]*[a-z0-9])?)+$") => { host }
+        => {
+          err(token-error(`atlassian: invalid site "${site}"; expected a subdomain like "acme" or host like "acme.atlassian.net"`))
+        }
+      }
+    }
+  }
+}
+
+normalize-base-url
+meta {
+    doc: """
+    Validate and normalize an explicit `base-url` (for proxies or local
+    tests), stripping trailing slashes. Requires `https://` or `http://`
+    with a clean authority (no userinfo, backslashes, queries, or fragments).
+
+    **Example**
+
+    ```hot
+    ::atlassian::auth/normalize-base-url("https://proxy.example.com/atlassian/")  // "https://proxy.example.com/atlassian"
+    is-err(::atlassian::auth/normalize-base-url("ftp://example.com"))  // true
+    ```
+    """
+}
+fn (url: Str): Str {
+  raw trim-slash(trim(url))
+  has-unsafe or(
+    is-empty(raw),
+    contains(raw, "@"),
+    contains(raw, "\\"),
+    contains(raw, "?"),
+    contains(raw, "#"),
+    ::re/is-match(raw, "\\s")
+  )
+  valid-authority ::re/is-match(lowercase(raw), "^https?://([a-z0-9.-]+|\\[[0-9a-f:.]+\\])(?::[0-9]+)?(?:/.*)?$")
+  cond {
+    or(has-unsafe, not(valid-authority)) => {
+      err(token-error(`atlassian: invalid base-url "${url}"; expected an http(s):// URL without userinfo or query string`))
+    }
+    => { raw }
+  }
+}
+
+normalize-scopes
+meta {
+    doc: """
+    Normalize OAuth scopes to a deduplicated `Vec` of trimmed scope strings.
+    Accepts `null`, a `Vec`, or a space/comma-separated `Str`.
+
+    **Example**
+
+    ```hot
+    ::atlassian::auth/normalize-scopes("read:jira-work, write:jira-work read:jira-work")
+    // ["read:jira-work", "write:jira-work"]
+    ```
+    """
+}
+fn (scopes: Any): Vec {
+  raw cond {
+    is-null(scopes) => { [] }
+    is-vec(scopes) => { scopes }
+    => { split(::re/replace-all(Str(scopes), ",", " "), " ") }
+  }
+
+  distinct(map(filter(raw, (s) { not(is-blank-value(s)) }), (s) { trim(Str(s)) }))
+}
+
+// ---------------------------------------------------------------------------
+// Credential resolution
+// ---------------------------------------------------------------------------
+
+has-primary-credential
+meta {
+    doc: """
+    True when `source` carries any primary Atlassian credential (`token`,
+    `refresh-token`, `email`, or `api-token`).
+
+    **Example**
+
+    ```hot
+    ::atlassian::auth/has-primary-credential({cloud-id: "cid-1"})  // false
+    ::atlassian::auth/has-primary-credential({token: "eyJ..."})  // true
+    ```
+    """
+}
+fn (source: Map): Bool {
+  some(PRIMARY_KEYS, (k) { not(is-blank-value(get(source, k))) })
+}
+
+blank-credential
+meta {
+    doc: """
+    Return the first credential or host key present in `opts` whose value is
+    blank or `null`, else `null`. Present-but-blank keys are always an error
+    and never fall back to context.
+
+    **Example**
+
+    ```hot
+    ::atlassian::auth/blank-credential({token: ""})  // "token"
+    ::atlassian::auth/blank-credential({cloud-id: "cid-1"})  // null
+    ```
+    """
+}
+fn (opts: Map): Str? {
+  find-first(BLANK_CHECKED_KEYS, (k) { and(in(k, keys(opts)), is-blank-value(get(opts, k))) })
+}
+
+host-without-credential
+meta {no-doc: true}
+fn (opts: Map): Str? {
+  find-first(HOST_KEYS, (k) { and(not(is-blank-value(get(opts, k))), not(has-primary-credential(opts))) })
+}
+
+ctx-source
+meta {
+    ctx: {
+        "atlassian.access.token": {required: false},
+        "atlassian.cloud.id": {required: false, secret: false},
+        "atlassian.oauth.refresh-token": {required: false},
+        "atlassian.client.id": {required: false, secret: false},
+        "atlassian.client.secret": {required: false},
+        "atlassian.email": {required: false, secret: false},
+        "atlassian.api.token": {required: false},
+        "atlassian.site": {required: false, secret: false},
+        "atlassian.base.url": {required: false, secret: false}
+    },
+    doc: """
+    Read configured `atlassian.*` context variables into the same Map shape
+    as `opts`, dropping blank values.
+
+    **Example**
+
+    ```hot
+    source ::atlassian::auth/ctx-source()
+    ::atlassian::auth/has-primary-credential(source)
+    ```
+    """
+}
+fn (): Map {
+  compact-non-blank({
+    token: ::ctx/get("atlassian.access.token"),
+    cloud-id: ::ctx/get("atlassian.cloud.id"),
+    refresh-token: ::ctx/get("atlassian.oauth.refresh-token"),
+    client-id: ::ctx/get("atlassian.client.id"),
+    client-secret: ::ctx/get("atlassian.client.secret"),
+    email: ::ctx/get("atlassian.email"),
+    api-token: ::ctx/get("atlassian.api.token"),
+    site: ::ctx/get("atlassian.site"),
+    base-url: ::ctx/get("atlassian.base.url")
+  })
+}
+
+merge-sources
+meta {
+    doc: """
+    Combine per-call `opts` and `ctx` (pure):
+
+    - If `opts` sets `base-url`, return only `opts` (never borrow context secrets for a custom URL).
+    - If `opts` carries `token`, take `token` from `opts` and inherit `cloud-id` from `ctx` if omitted.
+    - If `opts` carries `refresh-token`, inherit `client-id`, `client-secret` (only when `client-id` is omitted or matches `ctx`), and `cloud-id` when omitted.
+    - If `opts` carries `email` or `api-token`, take both strictly from `opts` (never mix per-call and context Basic credentials) and inherit `site` if omitted.
+    - Otherwise use `ctx` with non-blank `opts` layered on top (e.g. per-call `cloud-id` with a context OAuth token).
+
+    **Example**
+
+    ```hot
+    ctx {token: "ctx-tok", cloud-id: "site-a"}
+    ::atlassian::auth/merge-sources({cloud-id: "site-b"}, ctx)  // {token: "ctx-tok", cloud-id: "site-b"}
+    ```
+    """
+}
+fn (opts: Map, ctx: Map): Map {
+  own compact-non-blank(pick(opts, BLANK_CHECKED_KEYS))
+  ctx-clean compact-non-blank(pick(ctx, BLANK_CHECKED_KEYS))
+  cond {
+    not(is-blank-value(get(own, "base-url"))) => { own }
+
+    not(is-blank-value(get(own, "token"))) => {
+      compact-non-blank({
+        token: get(own, "token"),
+        cloud-id: or(get(own, "cloud-id"), get(ctx-clean, "cloud-id"))
+      })
+    }
+
+    not(is-blank-value(get(own, "refresh-token"))) => {
+      same-app or(is-blank-value(get(own, "client-id")), eq(get(own, "client-id"), get(ctx-clean, "client-id")))
+      compact-non-blank({
+        refresh-token: get(own, "refresh-token"),
+        client-id: or(get(own, "client-id"), get(ctx-clean, "client-id")),
+        client-secret: or(get(own, "client-secret"), if(same-app, get(ctx-clean, "client-secret"), null)),
+        cloud-id: or(get(own, "cloud-id"), get(ctx-clean, "cloud-id"))
+      })
+    }
+
+    or(not(is-blank-value(get(own, "email"))), not(is-blank-value(get(own, "api-token")))) => {
+      compact-non-blank({
+        email: get(own, "email"),
+        api-token: get(own, "api-token"),
+        site: or(get(own, "site"), get(ctx-clean, "site"))
+      })
+    }
+
+    => { {...ctx-clean, ...own} }
+  }
+}
+
+credentials-from
+meta {
+    doc: """
+    Convert a normalized credential source Map into resolved credentials
+    (`{kind: "token" | "refresh" | "basic", ...}`). Validates required
+    fields and normalizes `site` / `base-url`. Pure; no network.
+
+    **Example**
+
+    ```hot
+    creds ::atlassian::auth/credentials-from({email: "ada@example.com", api-token: "tok", site: "acme"})
+    creds.kind  // "basic"
+    creds.site  // "acme.atlassian.net"
+    ```
+    """
+}
+fn (source: Map): Map {
+  raw-base get(source, "base-url")
+  base-url if(is-blank-value(raw-base), null, normalize-base-url(Str(raw-base)))
+  token non-blank(get(source, "token"))
+  refresh-tok non-blank(get(source, "refresh-token"))
+  client-id non-blank(get(source, "client-id"))
+  client-secret non-blank(get(source, "client-secret"))
+  cloud-id non-blank(get(source, "cloud-id"))
+  email non-blank(get(source, "email"))
+  api-token non-blank(get(source, "api-token"))
+  raw-site non-blank(get(source, "site"))
+
+  cond {
+    is-err(base-url) => { base-url }
+
+    is-some(token) => {
+      cond {
+        and(is-null(cloud-id), is-null(base-url)) => {
+          err(token-error("atlassian: OAuth access token requires cloud-id. Set atlassian.cloud.id or pass cloud-id in opts."))
+        }
+        => {
+          {
+            kind: "token",
+            token: token,
+            cloud-id: cloud-id,
+            base-url: base-url
+          }
+        }
+      }
+    }
+
+    is-some(refresh-tok) => {
+      cond {
+        is-null(client-id) => {
+          err(token-error("atlassian: refresh-token requires client-id. Set atlassian.client.id or pass client-id in opts."))
+        }
+
+        is-null(client-secret) => {
+          err(token-error("atlassian: refresh-token requires client-secret. Set atlassian.client.secret or pass client-secret in opts."))
+        }
+
+        and(is-null(cloud-id), is-null(base-url)) => {
+          err(token-error("atlassian: refresh-token requires cloud-id. Set atlassian.cloud.id or pass cloud-id in opts."))
+        }
+
+        => {
+          {
+            kind: "refresh",
+            refresh-token: refresh-tok,
+            client-id: client-id,
+            client-secret: client-secret,
+            cloud-id: cloud-id,
+            base-url: base-url
+          }
+        }
+      }
+    }
+
+    or(is-some(email), is-some(api-token)) => {
+      cond {
+        is-null(email) => {
+          err(token-error("atlassian: Basic auth requires both email and api-token (email is missing)."))
+        }
+
+        is-null(api-token) => {
+          err(token-error("atlassian: Basic auth requires both email and api-token (api-token is missing)."))
+        }
+
+        and(is-null(raw-site), is-null(base-url)) => {
+          err(token-error("atlassian: Basic auth requires site. Set atlassian.site (e.g. \"acme.atlassian.net\") or pass site in opts."))
+        }
+
+        => {
+          site if(is-null(raw-site), null, normalize-site(raw-site))
+          cond {
+            is-err(site) => { site }
+            => {
+              {
+                kind: "basic",
+                email: email,
+                api-token: api-token,
+                site: site,
+                base-url: base-url
+              }
+            }
+          }
+        }
+      }
+    }
+
+    => {
+      err(token-error("atlassian: no credentials configured. Set atlassian.access.token + atlassian.cloud.id, atlassian.oauth.refresh-token + atlassian.client.id + atlassian.client.secret + atlassian.cloud.id, or atlassian.email + atlassian.api.token + atlassian.site in Context Variables, or pass credentials in opts."))
+    }
+  }
+}
+
+resolve-from
+meta {
+    doc: """
+    Pure credential resolver: resolves credentials from per-call `opts` first,
+    then `ctx` (a Map in the `opts` key shape; see `ctx-source`).
+
+    Returns `Err(TokenError)` when:
+    - Any credential/host key is present in `opts` with a blank or `null` value (never falls back to `ctx`).
+    - `base-url` or `site` is passed in `opts` without per-call credentials (context secrets never leak to a custom host).
+    - Required companion fields are missing or invalid.
+
+    **Example**
+
+    ```hot
+    ctx {email: "ada@example.com", api-token: "tok", site: "acme.atlassian.net"}
+    creds ::atlassian::auth/resolve-from({}, ctx)
+    creds.kind  // "basic"
+
+    is-err(::atlassian::auth/resolve-from({token: ""}, ctx))  // true
+    is-err(::atlassian::auth/resolve-from({base-url: "https://evil.example"}, ctx))  // true
+    ```
+    """
+}
+fn (opts: Map, ctx: Map): Map {
+  blank blank-credential(opts)
+  host host-without-credential(opts)
+  cond {
+    is-some(blank) => {
+      err(token-error(`atlassian: ${blank} is in the call's opts but is blank or null. Pass a value, or leave ${blank} out to use context credentials.`))
+    }
+
+    is-some(host) => {
+      err(token-error(`atlassian: ${host} is in the call's opts without per-call credentials. Pass token, refresh-token, or email + api-token with it so context secrets never leak to a custom host.`))
+    }
+
+    => { credentials-from(merge-sources(opts, ctx)) }
+  }
+}
+
+resolve
+meta {
+    doc: """
+    Resolve Atlassian credentials for a call from `opts` and execution
+    context (see `resolve-from`). Marks all credential secrets in `opts`
+    via `::hot::ctx/mark-secret` before resolving, and never writes `opts`
+    to context.
+
+    **Example**
+
+    ```hot
+    creds ::atlassian::auth/resolve({token: "eyJ...", cloud-id: "1324a887-45db-1bf4-1e99-ef0ff456d421"})
+    creds.kind  // "token"
+    ```
+    """
+}
+fn
+(): Map {
+  resolve({})
+},
+(opts: Map): Map {
+  mark-credentials(opts)
+  resolve-from(opts, ctx-source())
+}
+
+// ---------------------------------------------------------------------------
+// Product base URLs & authorization headers
+// ---------------------------------------------------------------------------
+
+product-base-url
+meta {
+    doc: """
+    Compute the base URL for resolved credentials and an Atlassian product
+    (`"jira"`, `"confluence"`, etc.):
+
+    - Custom `base-url` (when configured): returned as-is
+    - Basic auth: `https://{site}`
+    - OAuth 2.0 (3LO): `https://api.atlassian.com/ex/{product}/{cloud-id}`
+
+    **Example**
+
+    ```hot
+    basic ::atlassian::auth/credentials-from({email: "ada@example.com", api-token: "tok", site: "acme"})
+    ::atlassian::auth/product-base-url(basic, "jira")  // "https://acme.atlassian.net"
+
+    oauth ::atlassian::auth/credentials-from({token: "eyJ...", cloud-id: "cloud-123"})
+    ::atlassian::auth/product-base-url(oauth, "confluence")  // "https://api.atlassian.com/ex/confluence/cloud-123"
+    ```
+    """
+}
+fn (creds: Map, product: Str): Str {
+  base-url get(creds, "base-url")
+  prod non-blank(product)
+  cond {
+    not(is-blank-value(base-url)) => { Str(base-url) }
+
+    eq(creds.kind, "basic") => {
+      site non-blank(get(creds, "site"))
+      cond {
+        is-null(site) => { err(token-error("atlassian: Basic credentials are missing site")) }
+        => { `https://${site}` }
+      }
+    }
+
+    in(creds.kind, ["token", "refresh"]) => {
+      cloud-id non-blank(get(creds, "cloud-id"))
+      cond {
+        is-null(prod) => { err(token-error("atlassian: product name must not be blank (e.g. \"jira\" or \"confluence\")")) }
+        is-null(cloud-id) => { err(token-error("atlassian: OAuth credentials are missing cloud-id")) }
+        => { `${::atlassian/API_BASE}/ex/${::uri/encode(prod)}/${::uri/encode(cloud-id)}` }
+      }
+    }
+
+    => { err(token-error(`atlassian: unsupported credential kind "${creds.kind}"`)) }
+  }
+}
+
+basic-auth-header
+meta {
+    doc: """
+    Build an Atlassian Cloud Basic `Authorization` header:
+    `Basic base64("{email}:{api-token}")`. Marks both `api-token` and the
+    resulting header value as secrets.
+
+    **Example**
+
+    ```hot
+    ::atlassian::auth/basic-auth-header("ada@example.com", "TOKEN")
+    // "Basic YWRhQGV4YW1wbGUuY29tOlRPS0VO"
+    ```
+    """
+}
+fn (email: Str, api-token: Str): Str {
+  ::ctx/mark-secret(api-token)
+  ::ctx/mark-secret(`Basic ${::b64/encode(Bytes(`${email}:${api-token}`))}`)
+}
+
+// ---------------------------------------------------------------------------
+// Per-run token cache & refresh-token rotation
+// ---------------------------------------------------------------------------
+
+rotation-key
+meta {
+    doc: """
+    Context key tracking the newest rotated refresh token for a resolved
+    `refresh` credential during this run. Never embeds the raw token.
+
+    **Example**
+
+    ```hot
+    creds ::atlassian::auth/credentials-from({refresh-token: "rt", client-id: "cid", client-secret: "sec", cloud-id: "cloud-1"})
+    starts-with(::atlassian::auth/rotation-key(creds), "atlassian.refresh-rotation.")  // true
+    ```
+    """
+}
+fn (creds: Map): Str {
+  identity join(["rotation", creds.client-id, get(creds, "refresh-token")], "|")
+  concat(ROTATION_PREFIX, ::hash/sha256(identity))
+}
+
+token-cache-key
+meta {
+    doc: """
+    Context key under which a minted OAuth access token is cached for this
+    run, or `null` for credentials that are never cached (`basic`, `token`).
+    Never embeds raw secrets.
+
+    **Example**
+
+    ```hot
+    ::atlassian::auth/token-cache-key({kind: "basic"})  // null
+    ::atlassian::auth/token-cache-key({kind: "token"})  // null
+    ```
+    """
+}
+fn (creds: Map): Str? {
+  cond {
+    eq(creds.kind, "refresh") => {
+      identity join(["refresh", creds.client-id, ::hash/sha256(get(creds, "client-secret")), get(creds, "refresh-token")], "|")
+      concat(CACHE_PREFIX, ::hash/sha256(identity))
+    }
+    => { null }
+  }
+}
+
+cache-entry
+meta {
+    doc: """
+    Build a per-run cache entry `{access-token, expires-at}` (epoch ms),
+    subtracting `EXPIRY_MARGIN_SECONDS` (60 s) from `expires_in`.
+
+    **Example**
+
+    ```hot
+    ::atlassian::auth/cache-entry({access_token: "tok", expires_in: 3600}, 1000).expires-at  // 3541000
+    ```
+    """
+}
+fn (tokens: Map, now: Int): Map {
+  expires-in or(parse-int(get(tokens, "expires_in")), 3600)
+  {
+    access-token: get(tokens, "access_token"),
+    expires-at: add(now, mul(max(sub(expires-in, EXPIRY_MARGIN_SECONDS), 0), 1000))
+  }
+}
+
+is-fresh
+meta {
+    doc: """
+    True when a cache entry exists and has not reached its margin-adjusted
+    expiry timestamp.
+
+    **Example**
+
+    ```hot
+    entry {access-token: "tok", expires-at: 5000}
+    ::atlassian::auth/is-fresh(entry, 1000)  // true
+    ::atlassian::auth/is-fresh(entry, 5000)  // false
+    ::atlassian::auth/is-fresh(null, 1000)  // false
+    ```
+    """
+}
+fn (entry: Any, now: Int): Bool {
+  and(is-map(entry), is-some(get(entry, "access-token")), lt(now, or(get(entry, "expires-at"), 0)))
+}
+
+evict-token
+meta {
+    doc: """
+    Drop a cached OAuth access token (for example after a 401 response).
+    No-op returning `false` for a `null` key.
+
+    **Example**
+
+    ```hot
+    ::atlassian::auth/evict-token(null)  // false
+    ```
+    """
+}
+fn (cache-key: Str?): Bool {
+  cond {
+    is-null(cache-key) => { false }
+    => {
+      ::ctx/set-secret(cache-key, null)
+      true
+    }
+  }
+}
+
+refresh-token-grant
+meta {
+    doc: """
+    Exchange a refresh token at `https://auth.atlassian.com/oauth/token`
+    via `::oauth2/refresh`. Masks secrets in both inputs and outputs.
+    Atlassian rotates refresh tokens on every exchange; persist the returned
+    `refresh_token`.
+
+    **Example**
+
+    ```hot
+    tokens ::atlassian::auth/refresh-token-grant(
+      ::hot::ctx/get("atlassian.client.id"),
+      ::hot::ctx/get("atlassian.client.secret"),
+      ::hot::ctx/get("atlassian.oauth.refresh-token")
+    )
+    tokens.expires_in
+    ```
+    """
+}
+fn (client-id: Str, client-secret: Str, refresh-token: Str): Map {
+  mark-fields({client-secret: client-secret, refresh-token: refresh-token}, SECRET_KEYS)
+  tokens ::oauth2/refresh(::atlassian/TOKEN_URL, {
+    client-id: client-id,
+    client-secret: client-secret,
+    refresh-token: refresh-token
+  })
+  if(is-err(tokens), err(token-error("atlassian: token refresh failed", err-value(tokens))), mark-token-response(tokens))
+}
+
+bearer
+meta {
+    doc: """
+    Resolve a bearer access token for OAuth credentials (`token` or
+    `refresh`), using the per-run cache for refresh credentials. Returns
+    `{token, cache-key, cached}` or `Err(TokenError)`.
+
+    **Example**
+
+    ```hot
+    creds ::atlassian::auth/credentials-from({token: "eyJ...", cloud-id: "cloud-1"})
+    ::atlassian::auth/bearer(creds).cached  // false
+    ```
+    """
+}
+fn (creds: Map): Map {
+  cond {
+    eq(creds.kind, "token") => {
+      {token: ::ctx/mark-secret(creds.token), cache-key: null, cached: false}
+    }
+
+    eq(creds.kind, "refresh") => {
+      key token-cache-key(creds)
+      now now-ms()
+      hit ::ctx/get(key)
+      cond {
+        is-fresh(hit, now) => { {token: ::ctx/mark-secret(get(hit, "access-token")), cache-key: key, cached: true} }
+        => {
+          rkey rotation-key(creds)
+          current or(::ctx/get(rkey), get(creds, "refresh-token"))
+          tokens refresh-token-grant(creds.client-id, get(creds, "client-secret"), current)
+          cond {
+            is-err(tokens) => { tokens }
+            => {
+              if(not(is-blank-value(get(tokens, "refresh_token"))), ::ctx/set-secret(rkey, get(tokens, "refresh_token")))
+              ::ctx/set-secret(key, cache-entry(tokens, now))
+              {token: ::ctx/mark-secret(get(tokens, "access_token")), cache-key: key, cached: false}
+            }
+          }
+        }
+      }
+    }
+
+    => { err(token-error(`atlassian: cannot resolve a bearer token for ${creds.kind} credentials`)) }
+  }
+}
+
+latest-refresh-token
+meta {
+    doc: """
+    Return the newest refresh token for the call's OAuth refresh credentials:
+    the rotated `refresh_token` Atlassian returned when it was last redeemed
+    in this run, else the configured one. Returns `null` for non-refresh
+    credentials. Persist this value after any run that refreshed a token.
+
+    **Example**
+
+    ```hot
+    opts {refresh-token: ::hot::ctx/get("atlassian.oauth.refresh-token"), client-id: "cid", client-secret: ::hot::ctx/get("atlassian.client.secret"), cloud-id: "cloud-1"}
+    newest ::atlassian::auth/latest-refresh-token(opts)
+    ```
+    """
+}
+fn
+(): Str? {
+  latest-refresh-token({})
+},
+(opts: Map): Str? {
+  creds resolve(opts)
+  cond {
+    is-err(creds) => { null }
+    ne(creds.kind, "refresh") => { null }
+    => { ::ctx/mark-secret(or(::ctx/get(rotation-key(creds)), get(creds, "refresh-token"))) }
+  }
+}
+
+auth-headers-with-meta
+meta {no-doc: true}
+fn (creds: Map): Map {
+  cond {
+    eq(creds.kind, "basic") => {
+      {
+        headers: {Authorization: basic-auth-header(creds.email, get(creds, "api-token"))},
+        cache-key: null,
+        cached: false
+      }
+    }
+
+    in(creds.kind, ["token", "refresh"]) => {
+      auth bearer(creds)
+      cond {
+        is-err(auth) => { auth }
+        => {
+          {
+            headers: {Authorization: ::ctx/mark-secret(`Bearer ${auth.token}`)},
+            cache-key: get(auth, "cache-key"),
+            cached: auth.cached
+          }
+        }
+      }
+    }
+
+    => { err(token-error(`atlassian: unsupported credential kind "${creds.kind}"`)) }
+  }
+}
+
+auth-headers
+meta {
+    doc: """
+    Build the `Authorization` header Map for resolved credentials:
+    `{Authorization: "Basic ..."}` for API-token credentials, or
+    `{Authorization: "Bearer ..."}` for OAuth credentials (redeeming and
+    caching a refresh token if needed). All secret header values are masked
+    via `::hot::ctx/mark-secret`.
+
+    **Example**
+
+    ```hot
+    creds ::atlassian::auth/credentials-from({token: "eyJ...", cloud-id: "cloud-1"})
+    ::atlassian::auth/auth-headers(creds)  // {Authorization: "Bearer eyJ..."}
+    ```
+    """
+}
+fn (creds: Map): Map {
+  resolved auth-headers-with-meta(creds)
+  if(is-err(resolved), resolved, resolved.headers)
+}

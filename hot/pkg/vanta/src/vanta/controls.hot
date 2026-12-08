@@ -1,0 +1,305 @@
+::vanta::controls ns
+meta {
+    doc: """
+    Vanta controls and automated tests (`/v1/controls` and `/v1/tests`).
+
+    Controls track compliance requirements mapped across frameworks (SOC 2,
+    ISO 27001, HIPAA, etc.), their attached evidence documents, and the
+    automated tests monitoring them. Automated tests evaluate entities
+    (accounts, cloud resources, devices) and surface failing items through
+    `list-test-entities` / `list-all-test-entities`.
+
+    Every function takes an optional trailing `opts` Map for per-call
+    credentials (see `::vanta::api/resolve`).
+    """
+}
+
+::api ::vanta::api
+
+seg ::vanta::api/seg
+require-id ::vanta::api/require-id
+
+// ---------------------------------------------------------------------------
+// Controls
+// ---------------------------------------------------------------------------
+
+list-controls
+meta {
+    doc: """
+    GET /v1/controls - Retrieve one page of controls. Returns Vanta's
+    `{results: {data, pageInfo}}` envelope.
+
+    `params` (all optional):
+    - `pageSize`: items per page (1 to 100, default 10)
+    - `pageCursor`: cursor from `results.pageInfo.endCursor`
+    - `frameworkMatchesAny`: framework ID Str or Vec (comma-joined, e.g. `["soc2", "iso27001"]`)
+
+    **Example**
+
+    ```hot
+    page ::vanta::controls/list-controls({pageSize: 50, frameworkMatchesAny: ["soc2"]})
+    ::vanta::api/page-data(page)
+    ```
+    """
+}
+fn
+(): Map {
+  list-controls({}, {})
+},
+(params: Map): Map {
+  list-controls(params, {})
+},
+(params: Map, opts: Map): Map {
+  ::api/list-page("/controls", params, opts)
+}
+
+list-all-controls
+meta {
+    doc: """
+    Collect controls across all cursor pages of `GET /v1/controls` up to
+    `limit` (pass `null` for all pages up to `MAX_PAGES`). `params` takes the
+    same filters as `list-controls`.
+
+    **Example**
+
+    ```hot
+    controls ::vanta::controls/list-all-controls({frameworkMatchesAny: "soc2"}, 200)
+    map(controls, (c) { c.id })
+    ```
+    """
+}
+fn
+(): Vec {
+  list-all-controls({}, null, {})
+},
+(params: Map): Vec {
+  list-all-controls(params, null, {})
+},
+(params: Map, limit: Int?): Vec {
+  list-all-controls(params, limit, {})
+},
+(params: Map, limit: Int?, opts: Map): Vec {
+  ::api/collect("/controls", params, limit, opts)
+}
+
+get-control
+meta {
+    doc: """
+    GET /v1/controls/{controlId} - Retrieve a single control by ID.
+
+    **Example**
+
+    ```hot
+    control ::vanta::controls/get-control("ctrl_a1b2c3")
+    control.name
+    ```
+    """
+}
+fn
+(control-id: Str): Map {
+  get-control(control-id, {})
+},
+(control-id: Str, opts: Map): Map {
+  id require-id("control-id", control-id)
+  if(is-err(id), id, ::api/send("GET", `/controls/${seg(id)}`, {}, null, opts))
+}
+
+list-control-tests
+meta {
+    doc: """
+    GET /v1/controls/{controlId}/tests - List one page of automated tests
+    mapped to a control. `params`: `pageSize`, `pageCursor`.
+
+    **Example**
+
+    ```hot
+    page ::vanta::controls/list-control-tests("ctrl_a1b2c3", {pageSize: 50})
+    ::vanta::api/page-data(page)
+    ```
+    """
+}
+fn
+(control-id: Str): Map {
+  list-control-tests(control-id, {}, {})
+},
+(control-id: Str, params: Map): Map {
+  list-control-tests(control-id, params, {})
+},
+(control-id: Str, params: Map, opts: Map): Map {
+  id require-id("control-id", control-id)
+  if(is-err(id), id, ::api/list-page(`/controls/${seg(id)}/tests`, params, opts))
+}
+
+list-control-documents
+meta {
+    doc: """
+    GET /v1/controls/{controlId}/documents - List one page of compliance
+    documents mapped to a control. `params`: `pageSize`, `pageCursor`.
+
+    **Example**
+
+    ```hot
+    page ::vanta::controls/list-control-documents("ctrl_a1b2c3", {pageSize: 50})
+    ::vanta::api/page-data(page)
+    ```
+    """
+}
+fn
+(control-id: Str): Map {
+  list-control-documents(control-id, {}, {})
+},
+(control-id: Str, params: Map): Map {
+  list-control-documents(control-id, params, {})
+},
+(control-id: Str, params: Map, opts: Map): Map {
+  id require-id("control-id", control-id)
+  if(is-err(id), id, ::api/list-page(`/controls/${seg(id)}/documents`, params, opts))
+}
+
+// ---------------------------------------------------------------------------
+// Automated tests and test entities
+// ---------------------------------------------------------------------------
+
+list-tests
+meta {
+    doc: """
+    GET /v1/tests - Retrieve one page of automated compliance tests.
+
+    `params` (all optional):
+    - `statusFilter`: `"OK"`, `"NEEDS_ATTENTION"`, `"DEACTIVATED"`, `"IN_PROGRESS"`, `"INVALID"`, `"NOT_APPLICABLE"`
+    - `frameworkFilter`: filter by framework ID
+    - `integrationFilter`: filter by integration ID
+    - `controlFilter`: filter by control ID
+    - `pageSize`: items per page (1 to 100)
+    - `pageCursor`: pagination cursor
+
+    **Example**
+
+    ```hot
+    failing ::vanta::controls/list-tests({statusFilter: "NEEDS_ATTENTION", pageSize: 50})
+    ::vanta::api/page-data(failing)
+    ```
+    """
+}
+fn
+(): Map {
+  list-tests({}, {})
+},
+(params: Map): Map {
+  list-tests(params, {})
+},
+(params: Map, opts: Map): Map {
+  ::api/list-page("/tests", params, opts)
+}
+
+list-all-tests
+meta {
+    doc: """
+    Collect automated tests across all cursor pages of `GET /v1/tests` up to
+    `limit` (pass `null` for all pages up to `MAX_PAGES`). `params` takes the
+    same filters as `list-tests`.
+
+    **Example**
+
+    ```hot
+    failing ::vanta::controls/list-all-tests({statusFilter: "NEEDS_ATTENTION"}, 500)
+    length(failing)
+    ```
+    """
+}
+fn
+(): Vec {
+  list-all-tests({}, null, {})
+},
+(params: Map): Vec {
+  list-all-tests(params, null, {})
+},
+(params: Map, limit: Int?): Vec {
+  list-all-tests(params, limit, {})
+},
+(params: Map, limit: Int?, opts: Map): Vec {
+  ::api/collect("/tests", params, limit, opts)
+}
+
+get-test
+meta {
+    doc: """
+    GET /v1/tests/{testId} - Retrieve a single automated test by ID.
+
+    **Example**
+
+    ```hot
+    test ::vanta::controls/get-test("test_a1b2c3")
+    test.status
+    ```
+    """
+}
+fn
+(test-id: Str): Map {
+  get-test(test-id, {})
+},
+(test-id: Str, opts: Map): Map {
+  id require-id("test-id", test-id)
+  if(is-err(id), id, ::api/send("GET", `/tests/${seg(id)}`, {}, null, opts))
+}
+
+list-test-entities
+meta {
+    doc: """
+    GET /v1/tests/{testId}/entities - Retrieve one page of entities evaluated
+    by a test.
+
+    `params` (all optional):
+    - `entityStatus`: `"FAILING"`, `"DEACTIVATED"`, etc.
+    - `pageSize`: items per page (1 to 100)
+    - `pageCursor`: pagination cursor
+
+    **Example**
+
+    ```hot
+    page ::vanta::controls/list-test-entities("test_a1b2c3", {entityStatus: "FAILING", pageSize: 50})
+    ::vanta::api/page-data(page)
+    ```
+    """
+}
+fn
+(test-id: Str): Map {
+  list-test-entities(test-id, {}, {})
+},
+(test-id: Str, params: Map): Map {
+  list-test-entities(test-id, params, {})
+},
+(test-id: Str, params: Map, opts: Map): Map {
+  id require-id("test-id", test-id)
+  if(is-err(id), id, ::api/list-page(`/tests/${seg(id)}/entities`, params, opts))
+}
+
+list-all-test-entities
+meta {
+    doc: """
+    Collect entities across all cursor pages of `GET /v1/tests/{testId}/entities`
+    up to `limit` (pass `null` for all pages up to `MAX_PAGES`). `params` takes
+    the same filters as `list-test-entities`.
+
+    **Example**
+
+    ```hot
+    entities ::vanta::controls/list-all-test-entities("test_a1b2c3", {entityStatus: "FAILING"}, 200)
+    length(entities)
+    ```
+    """
+}
+fn
+(test-id: Str): Vec {
+  list-all-test-entities(test-id, {}, null, {})
+},
+(test-id: Str, params: Map): Vec {
+  list-all-test-entities(test-id, params, null, {})
+},
+(test-id: Str, params: Map, limit: Int?): Vec {
+  list-all-test-entities(test-id, params, limit, {})
+},
+(test-id: Str, params: Map, limit: Int?, opts: Map): Vec {
+  id require-id("test-id", test-id)
+  if(is-err(id), id, ::api/collect(`/tests/${seg(id)}/entities`, params, limit, opts))
+}

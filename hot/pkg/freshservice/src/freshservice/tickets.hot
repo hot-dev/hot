@@ -1,0 +1,824 @@
+::freshservice::tickets ns
+meta {
+    doc: """
+    Freshservice Tickets, Service Requests, Assets, Problems, Releases, Agents,
+    and Requesters (`/api/v2/tickets`, `/api/v2/assets`, `/api/v2/problems`,
+    `/api/v2/releases`, `/api/v2/agents`, `/api/v2/requesters`).
+
+    - List, read, create, and update tickets & service requests (`list-tickets`,
+      `list-all-tickets`, `get-ticket`, `create-ticket`, `update-ticket`)
+    - Inspect ticket conversations and approvals (`list-conversations`,
+      `list-all-conversations`, `list-ticket-approvals`)
+    - List CMDB assets, ITIL problems & releases, agents, and requesters
+      (`list-assets`, `list-all-assets`, `list-problems`, `list-releases`,
+      `list-agents`, `list-requesters`)
+    - Pure `*-request` builders for hermetic testing and inspection
+
+    Single-resource calls unwrap Freshservice's `{"ticket": ...}` envelope;
+    list calls return a `Page` with unwrapped `items` and RFC 5988 `Link`
+    pagination metadata. Every API-calling function accepts an optional
+    trailing `opts` Map for per-call credentials (see
+    `::freshservice::api/resolve`).
+    """
+}
+
+::api ::freshservice::api
+
+Page ::freshservice::api/Page
+seg ::freshservice::api/seg
+
+ORDER_TYPES
+meta {no-doc: true}
+["asc", "desc"]
+
+REQUESTER_ID_FIELDS
+meta {no-doc: true}
+["requester_id", "email", "phone"]
+
+non-blank
+meta {no-doc: true}
+fn (value: Any): Str? {
+  cond {
+    is-str(value) => {
+      trimmed trim(value)
+      if(is-empty(trimmed), null, trimmed)
+    }
+    => { null }
+  }
+}
+
+has-identifier
+meta {no-doc: true}
+fn (body: Map, field-names: Vec): Bool {
+  some(field-names, (k) {
+    v get(body, k)
+    cond {
+      is-int(v) => { gt(v, 0) }
+      is-str(v) => { not(is-empty(trim(v))) }
+      => { false }
+    }
+  })
+}
+
+// ---------------------------------------------------------------------------
+// Tickets & Service Requests
+// ---------------------------------------------------------------------------
+
+list-tickets-request
+meta {
+    doc: """
+    Pure request descriptor `{method, path, query, body}` for `GET /tickets`.
+    `params` supports `updated_since` (ISO 8601), `workspace_id`, `filter`
+    (`new_and_my_open`, `watching`, `spam`, `deleted`), `include`
+    (`description`, `requester`, `stats`, `problem`, `assets`, `change`,
+    `related_tickets` as a Str or Vec), `requester_id`, `email`, `order_by`
+    (`created_at`, `due_by`, `updated_at`, `status`), `order_type` (`asc` or
+    `desc`), `per_page` (`1`..`100`), and `page` (`>= 1`). Exposed for testing.
+
+    **Example**
+
+    ```hot
+    req ::freshservice::tickets/list-tickets-request({
+      workspace_id: 2,
+      updated_since: "2026-01-01T00:00:00Z",
+      include: ["requester", "stats"],
+      order_type: "desc",
+      per_page: 50
+    })
+    req.path   // "/tickets"
+    req.query  // {workspace_id: 2, updated_since: "2026-01-01T00:00:00Z", include: ["requester", "stats"], order_type: "desc", per_page: 50}
+    ```
+    """
+}
+fn
+(): Map {
+  list-tickets-request({})
+},
+(params: Map): Map {
+  validated ::api/validate-list-params(params)
+  cond {
+    is-err(validated) => { validated }
+    => {
+      raw-order get(validated, "order_type")
+      order-type if(is-null(raw-order), null, lowercase(trim(Str(raw-order))))
+      cond {
+        and(is-some(order-type), not(in(order-type, ORDER_TYPES))) => {
+          err(`freshservice: order_type must be "asc" or "desc" (got '${raw-order}'); nothing was sent`)
+        }
+        => {
+          query if(is-some(order-type), assoc(validated, "order_type", order-type), validated)
+          {method: "GET", path: "/tickets", query: query, body: null}
+        }
+      }
+    }
+  }
+}
+
+list-tickets
+meta {
+    doc: """
+    `GET /tickets` - Fetch one page of tickets / service requests as a `Page`
+    (`{items, next-link, next-page, rate-limit}`). By default Freshservice
+    returns tickets updated in the last 30 days; pass `updated_since` for
+    historical sweeps and `workspace_id` for non-primary workspaces.
+
+    **Example**
+
+    ```hot
+    page ::freshservice::tickets/list-tickets({per_page: 50, include: ["requester", "stats"]})
+    map(page.items, %.subject)
+    ```
+    """
+}
+fn
+(): Page {
+  list-tickets({}, {})
+},
+(params-or-opts: Map): Page {
+  parts ::api/split-opts(params-or-opts)
+  list-tickets(parts.params, parts.opts)
+},
+(params: Map, opts: Map): Page {
+  spec list-tickets-request(params)
+  if(is-err(spec), spec, ::api/list-page(spec.path, "tickets", spec.query, opts))
+}
+
+list-all-tickets
+meta {
+    doc: """
+    Collect up to `limit` tickets across RFC 5988 `Link: rel="next"` pages.
+    Returns a Vec of ticket objects.
+
+    **Example**
+
+    ```hot
+    tickets ::freshservice::tickets/list-all-tickets(250, {updated_since: "2026-01-01T00:00:00Z"})
+    length(tickets)
+    ```
+    """
+}
+fn
+(limit: Int): Vec {
+  list-all-tickets(limit, {}, {})
+},
+(limit: Int, params-or-opts: Map): Vec {
+  parts ::api/split-opts(params-or-opts)
+  list-all-tickets(limit, parts.params, parts.opts)
+},
+(limit: Int, params: Map, opts: Map): Vec {
+  spec list-tickets-request(params)
+  if(is-err(spec), spec, ::api/collect(spec.path, "tickets", spec.query, limit, opts))
+}
+
+get-ticket-request
+meta {
+    doc: """
+    Pure request descriptor `{method, path, query, body}` for
+    `GET /tickets/{id}`. `params` supports `include` (`conversations`,
+    `requester`, `requested_for`, `stats`, `problem`, `assets`, `change`,
+    `related_tickets` as a Str or Vec). Exposed for testing.
+
+    **Example**
+
+    ```hot
+    req ::freshservice::tickets/get-ticket-request(1234, {include: ["conversations", "requester"]})
+    req.path   // "/tickets/1234"
+    req.query  // {include: ["conversations", "requester"]}
+    ```
+    """
+}
+fn
+(id: Any): Map {
+  get-ticket-request(id, {})
+},
+(id: Any, params: Map): Map {
+  tid ::api/require-id(id, "ticket id")
+  if(is-err(tid), tid, {
+    method: "GET",
+    path: `/tickets/${seg(tid)}`,
+    query: ::api/compact(untype(or(params, {}))),
+    body: null
+  })
+}
+
+get-ticket
+meta {
+    doc: """
+    `GET /tickets/{id}` - Fetch a single ticket or service request (unwrapping
+    the `{"ticket": ...}` envelope). Pass `{include: ["conversations",
+    "requester", "stats"]}` in `params` to embed related records.
+
+    **Example**
+
+    ```hot
+    ticket ::freshservice::tickets/get-ticket(1234, {include: ["requester", "stats"]})
+    ticket.subject
+    ```
+    """
+}
+fn
+(id: Any): Map {
+  get-ticket(id, {}, {})
+},
+(id: Any, params-or-opts: Map): Map {
+  parts ::api/split-opts(params-or-opts)
+  get-ticket(id, parts.params, parts.opts)
+},
+(id: Any, params: Map, opts: Map): Map {
+  spec get-ticket-request(id, params)
+  cond {
+    is-err(spec) => { spec }
+    => {
+      res ::api/send(spec.method, spec.path, spec.query, spec.body, opts)
+      if(is-err(res), res, ::api/unwrap-resource(res, "ticket"))
+    }
+  }
+}
+
+create-ticket-request
+meta {
+    doc: """
+    Pure request descriptor `{method, path, query, body}` for `POST /tickets`.
+    Compacts `fields` recursively to omit null optionals and validates that
+    `subject`, `description` (or `description_html`), and at least one
+    requester identifier (`requester_id`, `email`, or `phone`) are present
+    without echoing PII. Exposed for testing.
+
+    **Example**
+
+    ```hot
+    req ::freshservice::tickets/create-ticket-request({
+      email: "ada@acme.com",
+      subject: "VPN outage",
+      description: "<p>Cannot reach corporate VPN.</p>",
+      status: 2,
+      priority: 3,
+      responder_id: null
+    })
+    req.method  // "POST"
+    req.path    // "/tickets"
+    ```
+    """
+}
+fn (fields: Map): Map {
+  body ::api/compact(untype(or(fields, {})))
+  has-subject is-some(non-blank(get(body, "subject")))
+  has-description or(
+    is-some(non-blank(get(body, "description"))),
+    is-some(non-blank(get(body, "description_html")))
+  )
+  has-requester has-identifier(body, REQUESTER_ID_FIELDS)
+  missing filter([
+    if(has-requester, null, "requester identifier (requester_id, email, or phone)"),
+    if(has-subject, null, "subject"),
+    if(has-description, null, "description (or description_html)")
+  ], is-some)
+
+  cond {
+    not(is-empty(missing)) => {
+      err(`freshservice: create-ticket requires ${join(missing, " and ")}; nothing was sent`)
+    }
+    => { {method: "POST", path: "/tickets", query: {}, body: body} }
+  }
+}
+
+create-ticket
+meta {
+    doc: """
+    `POST /tickets` - Create a new incident ticket or service request
+    (unwrapping the `{"ticket": ...}` envelope). `fields` requires `subject`,
+    `description` (or `description_html`), and a requester identifier
+    (`requester_id`, `email`, or `phone`). Optional fields include `status`
+    (`2`..`5`), `priority` (`1`..`4`), `impact` (`1`..`3`), `urgency`
+    (`1`..`3`), `source`, `type`, `responder_id`, `group_id`, `department_id`,
+    `workspace_id`, `category`, `sub_category`, `cc_emails`, `tags`, and
+    `custom_fields`. Null fields are omitted.
+
+    **Example**
+
+    ```hot
+    ticket ::freshservice::tickets/create-ticket({
+      email: "ada@acme.com",
+      subject: "VPN outage",
+      description: "<p>Cannot connect to corporate VPN.</p>",
+      status: ::freshservice/TICKET_STATUS_OPEN,
+      priority: ::freshservice/PRIORITY_HIGH
+    })
+    ticket.id
+    ```
+    """
+}
+fn
+(fields: Map): Map {
+  create-ticket(fields, {})
+},
+(fields: Map, opts: Map): Map {
+  spec create-ticket-request(fields)
+  cond {
+    is-err(spec) => { spec }
+    => {
+      res ::api/send(spec.method, spec.path, spec.query, spec.body, opts)
+      if(is-err(res), res, ::api/unwrap-resource(res, "ticket"))
+    }
+  }
+}
+
+update-ticket-request
+meta {
+    doc: """
+    Pure request descriptor `{method, path, query, body}` for
+    `PUT /tickets/{id}`. Recursively compacts `changes` to drop null values and
+    rejects empty payloads. Exposed for testing.
+
+    **Example**
+
+    ```hot
+    req ::freshservice::tickets/update-ticket-request(1234, {status: 4, priority: 2, group_id: null})
+    req.method  // "PUT"
+    req.path    // "/tickets/1234"
+    req.body    // {status: 4, priority: 2}
+    ```
+    """
+}
+fn (id: Any, changes: Map): Map {
+  tid ::api/require-id(id, "ticket id")
+  body ::api/compact(untype(or(changes, {})))
+  cond {
+    is-err(tid) => { tid }
+    is-empty(body) => { err("freshservice: update-ticket requires at least one non-null field; nothing was sent") }
+    => { {method: "PUT", path: `/tickets/${seg(tid)}`, query: {}, body: body} }
+  }
+}
+
+update-ticket
+meta {
+    doc: """
+    `PUT /tickets/{id}` - Update ticket properties (`status`, `priority`,
+    `impact`, `urgency`, `responder_id`, `group_id`, `department_id`, `tags`,
+    `custom_fields`, ...). Returns the unwrapped ticket Map. Null fields are
+    omitted.
+
+    **Example**
+
+    ```hot
+    updated ::freshservice::tickets/update-ticket(1234, {status: ::freshservice/TICKET_STATUS_RESOLVED})
+    updated.status
+    ```
+    """
+}
+fn
+(id: Any, changes: Map): Map {
+  update-ticket(id, changes, {})
+},
+(id: Any, changes: Map, opts: Map): Map {
+  spec update-ticket-request(id, changes)
+  cond {
+    is-err(spec) => { spec }
+    => {
+      res ::api/send(spec.method, spec.path, spec.query, spec.body, opts)
+      if(is-err(res), res, ::api/unwrap-resource(res, "ticket"))
+    }
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Ticket conversations & approvals
+// ---------------------------------------------------------------------------
+
+list-conversations-request
+meta {
+    doc: """
+    Pure request descriptor `{method, path, query, body}` for
+    `GET /tickets/{id}/conversations`. `params` supports `page` (`>= 1`) and
+    `per_page` (`1`..`100`). Exposed for testing.
+
+    **Example**
+
+    ```hot
+    req ::freshservice::tickets/list-conversations-request(1234, {per_page: 50})
+    req.path   // "/tickets/1234/conversations"
+    req.query  // {per_page: 50}
+    ```
+    """
+}
+fn
+(ticket-id: Any): Map {
+  list-conversations-request(ticket-id, {})
+},
+(ticket-id: Any, params: Map): Map {
+  tid ::api/require-id(ticket-id, "ticket id")
+  validated ::api/validate-list-params(params)
+  cond {
+    is-err(tid) => { tid }
+    is-err(validated) => { validated }
+    => { {method: "GET", path: `/tickets/${seg(tid)}/conversations`, query: validated, body: null} }
+  }
+}
+
+list-conversations
+meta {
+    doc: """
+    `GET /tickets/{id}/conversations` - Fetch one page of a ticket's replies
+    and notes as a `Page` (`{items, next-link, next-page, rate-limit}`).
+
+    **Example**
+
+    ```hot
+    page ::freshservice::tickets/list-conversations(1234, {per_page: 50})
+    map(page.items, %.body_text)
+    ```
+    """
+}
+fn
+(ticket-id: Any): Page {
+  list-conversations(ticket-id, {}, {})
+},
+(ticket-id: Any, params-or-opts: Map): Page {
+  parts ::api/split-opts(params-or-opts)
+  list-conversations(ticket-id, parts.params, parts.opts)
+},
+(ticket-id: Any, params: Map, opts: Map): Page {
+  spec list-conversations-request(ticket-id, params)
+  if(is-err(spec), spec, ::api/list-page(spec.path, "conversations", spec.query, opts))
+}
+
+list-all-conversations
+meta {
+    doc: """
+    Collect up to `limit` conversations on ticket `ticket-id` across RFC 5988
+    `Link: rel="next"` pages. Returns a Vec.
+
+    **Example**
+
+    ```hot
+    thread ::freshservice::tickets/list-all-conversations(1234, 200)
+    length(thread)
+    ```
+    """
+}
+fn
+(ticket-id: Any, limit: Int): Vec {
+  list-all-conversations(ticket-id, limit, {}, {})
+},
+(ticket-id: Any, limit: Int, params-or-opts: Map): Vec {
+  parts ::api/split-opts(params-or-opts)
+  list-all-conversations(ticket-id, limit, parts.params, parts.opts)
+},
+(ticket-id: Any, limit: Int, params: Map, opts: Map): Vec {
+  spec list-conversations-request(ticket-id, params)
+  if(is-err(spec), spec, ::api/collect(spec.path, "conversations", spec.query, limit, opts))
+}
+
+list-ticket-approvals-request
+meta {
+    doc: """
+    Pure request descriptor `{method, path, query, body}` for
+    `GET /tickets/{id}/approvals`. `params` supports `page` (`>= 1`) and
+    `per_page` (`1`..`100`). Exposed for testing.
+
+    **Example**
+
+    ```hot
+    req ::freshservice::tickets/list-ticket-approvals-request(1234)
+    req.path  // "/tickets/1234/approvals"
+    ```
+    """
+}
+fn
+(ticket-id: Any): Map {
+  list-ticket-approvals-request(ticket-id, {})
+},
+(ticket-id: Any, params: Map): Map {
+  tid ::api/require-id(ticket-id, "ticket id")
+  validated ::api/validate-list-params(params)
+  cond {
+    is-err(tid) => { tid }
+    is-err(validated) => { validated }
+    => { {method: "GET", path: `/tickets/${seg(tid)}/approvals`, query: validated, body: null} }
+  }
+}
+
+list-ticket-approvals
+meta {
+    doc: """
+    `GET /tickets/{id}/approvals` - Fetch one page of approval records for a
+    ticket / service request as a `Page` (`{items, next-link, next-page,
+    rate-limit}`). Pass each item to `::freshservice::changes/parse-approval`
+    for normalized approval status fields.
+
+    **Example**
+
+    ```hot
+    page ::freshservice::tickets/list-ticket-approvals(1234)
+    map(page.items, ::freshservice::changes/parse-approval)
+    ```
+    """
+}
+fn
+(ticket-id: Any): Page {
+  list-ticket-approvals(ticket-id, {}, {})
+},
+(ticket-id: Any, params-or-opts: Map): Page {
+  parts ::api/split-opts(params-or-opts)
+  list-ticket-approvals(ticket-id, parts.params, parts.opts)
+},
+(ticket-id: Any, params: Map, opts: Map): Page {
+  spec list-ticket-approvals-request(ticket-id, params)
+  if(is-err(spec), spec, ::api/list-page(spec.path, "approvals", spec.query, opts))
+}
+
+// ---------------------------------------------------------------------------
+// Assets, Problems, Releases, Agents, and Requesters
+// ---------------------------------------------------------------------------
+
+list-assets-request
+meta {
+    doc: """
+    Pure request descriptor `{method, path, query, body}` for `GET /assets`.
+    `params` supports `include` (`type_fields`), `filter`, `query`,
+    `workspace_id`, `trashed`, `page` (`>= 1`), and `per_page` (`1`..`100`).
+    Exposed for testing.
+
+    **Example**
+
+    ```hot
+    req ::freshservice::tickets/list-assets-request({include: "type_fields", per_page: 50})
+    req.path   // "/assets"
+    req.query  // {include: "type_fields", per_page: 50}
+    ```
+    """
+}
+fn
+(): Map {
+  list-assets-request({})
+},
+(params: Map): Map {
+  validated ::api/validate-list-params(params)
+  if(is-err(validated), validated, {method: "GET", path: "/assets", query: validated, body: null})
+}
+
+list-assets
+meta {
+    doc: """
+    `GET /assets` - Fetch one page of CMDB assets as a `Page` (`{items,
+    next-link, next-page, rate-limit}`). `params` supports `include`
+    (`type_fields`), `filter`, `query`, `workspace_id`, `trashed`, `page`, and
+    `per_page` (max 100).
+
+    **Example**
+
+    ```hot
+    page ::freshservice::tickets/list-assets({include: "type_fields", per_page: 50})
+    map(page.items, %.name)
+    ```
+    """
+}
+fn
+(): Page {
+  list-assets({}, {})
+},
+(params-or-opts: Map): Page {
+  parts ::api/split-opts(params-or-opts)
+  list-assets(parts.params, parts.opts)
+},
+(params: Map, opts: Map): Page {
+  spec list-assets-request(params)
+  if(is-err(spec), spec, ::api/list-page(spec.path, "assets", spec.query, opts))
+}
+
+list-all-assets
+meta {
+    doc: """
+    Collect up to `limit` CMDB assets across RFC 5988 `Link: rel="next"` pages.
+    Returns a Vec of asset objects.
+
+    **Example**
+
+    ```hot
+    assets ::freshservice::tickets/list-all-assets(200, {include: "type_fields"})
+    length(assets)
+    ```
+    """
+}
+fn
+(limit: Int): Vec {
+  list-all-assets(limit, {}, {})
+},
+(limit: Int, params-or-opts: Map): Vec {
+  parts ::api/split-opts(params-or-opts)
+  list-all-assets(limit, parts.params, parts.opts)
+},
+(limit: Int, params: Map, opts: Map): Vec {
+  spec list-assets-request(params)
+  if(is-err(spec), spec, ::api/collect(spec.path, "assets", spec.query, limit, opts))
+}
+
+list-problems-request
+meta {
+    doc: """
+    Pure request descriptor `{method, path, query, body}` for `GET /problems`.
+    `params` supports `updated_since`, `workspace_id`, `page` (`>= 1`), and
+    `per_page` (`1`..`100`). Exposed for testing.
+
+    **Example**
+
+    ```hot
+    req ::freshservice::tickets/list-problems-request({per_page: 50})
+    req.path   // "/problems"
+    req.query  // {per_page: 50}
+    ```
+    """
+}
+fn
+(): Map {
+  list-problems-request({})
+},
+(params: Map): Map {
+  validated ::api/validate-list-params(params)
+  if(is-err(validated), validated, {method: "GET", path: "/problems", query: validated, body: null})
+}
+
+list-problems
+meta {
+    doc: """
+    `GET /problems` - Fetch one page of ITIL problem records as a `Page`
+    (`{items, next-link, next-page, rate-limit}`).
+
+    **Example**
+
+    ```hot
+    page ::freshservice::tickets/list-problems({per_page: 50})
+    map(page.items, %.subject)
+    ```
+    """
+}
+fn
+(): Page {
+  list-problems({}, {})
+},
+(params-or-opts: Map): Page {
+  parts ::api/split-opts(params-or-opts)
+  list-problems(parts.params, parts.opts)
+},
+(params: Map, opts: Map): Page {
+  spec list-problems-request(params)
+  if(is-err(spec), spec, ::api/list-page(spec.path, "problems", spec.query, opts))
+}
+
+list-releases-request
+meta {
+    doc: """
+    Pure request descriptor `{method, path, query, body}` for `GET /releases`.
+    `params` supports `updated_since`, `workspace_id`, `page` (`>= 1`), and
+    `per_page` (`1`..`100`). Exposed for testing.
+
+    **Example**
+
+    ```hot
+    req ::freshservice::tickets/list-releases-request({per_page: 50})
+    req.path   // "/releases"
+    req.query  // {per_page: 50}
+    ```
+    """
+}
+fn
+(): Map {
+  list-releases-request({})
+},
+(params: Map): Map {
+  validated ::api/validate-list-params(params)
+  if(is-err(validated), validated, {method: "GET", path: "/releases", query: validated, body: null})
+}
+
+list-releases
+meta {
+    doc: """
+    `GET /releases` - Fetch one page of ITIL release records as a `Page`
+    (`{items, next-link, next-page, rate-limit}`).
+
+    **Example**
+
+    ```hot
+    page ::freshservice::tickets/list-releases({per_page: 50})
+    map(page.items, %.subject)
+    ```
+    """
+}
+fn
+(): Page {
+  list-releases({}, {})
+},
+(params-or-opts: Map): Page {
+  parts ::api/split-opts(params-or-opts)
+  list-releases(parts.params, parts.opts)
+},
+(params: Map, opts: Map): Page {
+  spec list-releases-request(params)
+  if(is-err(spec), spec, ::api/list-page(spec.path, "releases", spec.query, opts))
+}
+
+list-agents-request
+meta {
+    doc: """
+    Pure request descriptor `{method, path, query, body}` for `GET /agents`.
+    `params` supports `email`, `mobile_phone_number`, `work_phone_number`,
+    `active`, `state` (`fulltime`, `occasional`), `query`, `page` (`>= 1`), and
+    `per_page` (`1`..`100`). Exposed for testing.
+
+    **Example**
+
+    ```hot
+    req ::freshservice::tickets/list-agents-request({active: true, per_page: 50})
+    req.path   // "/agents"
+    req.query  // {active: true, per_page: 50}
+    ```
+    """
+}
+fn
+(): Map {
+  list-agents-request({})
+},
+(params: Map): Map {
+  validated ::api/validate-list-params(params)
+  if(is-err(validated), validated, {method: "GET", path: "/agents", query: validated, body: null})
+}
+
+list-agents
+meta {
+    doc: """
+    `GET /agents` - Fetch one page of Freshservice agents as a `Page` (`{items,
+    next-link, next-page, rate-limit}`).
+
+    **Example**
+
+    ```hot
+    page ::freshservice::tickets/list-agents({active: true})
+    map(page.items, %.id)
+    ```
+    """
+}
+fn
+(): Page {
+  list-agents({}, {})
+},
+(params-or-opts: Map): Page {
+  parts ::api/split-opts(params-or-opts)
+  list-agents(parts.params, parts.opts)
+},
+(params: Map, opts: Map): Page {
+  spec list-agents-request(params)
+  if(is-err(spec), spec, ::api/list-page(spec.path, "agents", spec.query, opts))
+}
+
+list-requesters-request
+meta {
+    doc: """
+    Pure request descriptor `{method, path, query, body}` for
+    `GET /requesters`. `params` supports `email`, `mobile_phone_number`,
+    `work_phone_number`, `include_agents`, `query`, `page` (`>= 1`), and
+    `per_page` (`1`..`100`). Exposed for testing.
+
+    **Example**
+
+    ```hot
+    req ::freshservice::tickets/list-requesters-request({email: "ada@acme.com", per_page: 25})
+    req.path   // "/requesters"
+    req.query  // {email: "ada@acme.com", per_page: 25}
+    ```
+    """
+}
+fn
+(): Map {
+  list-requesters-request({})
+},
+(params: Map): Map {
+  validated ::api/validate-list-params(params)
+  if(is-err(validated), validated, {method: "GET", path: "/requesters", query: validated, body: null})
+}
+
+list-requesters
+meta {
+    doc: """
+    `GET /requesters` - Fetch one page of Freshservice requesters as a `Page`
+    (`{items, next-link, next-page, rate-limit}`).
+
+    **Example**
+
+    ```hot
+    page ::freshservice::tickets/list-requesters({email: "ada@acme.com"})
+    map(page.items, %.id)
+    ```
+    """
+}
+fn
+(): Page {
+  list-requesters({}, {})
+},
+(params-or-opts: Map): Page {
+  parts ::api/split-opts(params-or-opts)
+  list-requesters(parts.params, parts.opts)
+},
+(params: Map, opts: Map): Page {
+  spec list-requesters-request(params)
+  if(is-err(spec), spec, ::api/list-page(spec.path, "requesters", spec.query, opts))
+}

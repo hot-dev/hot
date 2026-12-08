@@ -1,0 +1,1378 @@
+::confluence::pages ns
+meta {
+    doc: """
+    Confluence Cloud REST API v2 page, version, label, attachment, footer
+    comment, and inline comment operations, plus pure body builders and
+    plain-text extraction (`page-text`) supporting both `atlas_doc_format`
+    (ADF) and `storage` XHTML bodies.
+
+    **ADF serialization.** Confluence Cloud REST API v2 requires the `value`
+    field of `atlas_doc_format` bodies to be a JSON-encoded string (not a
+    nested JSON object). `format-body`, `create-page`, `update-page`,
+    `create-footer-comment`, and `create-inline-comment` serialize ADF Maps
+    (such as those built with `::atlassian::adf/doc`) automatically.
+    """
+}
+
+::adf ::atlassian::adf
+::api ::atlassian::api
+::auth ::atlassian::auth
+::conf ::confluence
+::re ::hot::regex
+
+DEFAULT_LIMIT
+meta {no-doc: true}
+100
+
+MAX_LIMIT
+meta {no-doc: true}
+250
+
+HTML_REPRESENTATIONS
+meta {no-doc: true}
+["storage", "view", "export_view", "styled_view", "editor", "anonymous_export_view"]
+
+require-id
+meta {no-doc: true}
+fn (label: Str, value: Str | Int): Str {
+  s trim(Str(value))
+  if(is-empty(s), err(`confluence: ${label} must not be blank`), s)
+}
+
+// ---------------------------------------------------------------------------
+// Pure path helpers
+// ---------------------------------------------------------------------------
+
+page-path
+meta {
+    doc: """
+    Canonical Confluence Cloud v2 path for a page: `/wiki/api/v2/pages/{id}`
+    (pure).
+
+    **Example**
+
+    ```hot
+    ::confluence::pages/page-path("123456")  // "/wiki/api/v2/pages/123456"
+    ```
+    """
+}
+fn (page-id: Str | Int): Str {
+  ::conf/v2-path(`/pages/${::api/seg(page-id)}`)
+}
+
+page-versions-path
+meta {
+    doc: """
+    Canonical Confluence Cloud v2 path for a page's versions:
+    `/wiki/api/v2/pages/{id}/versions` (pure).
+
+    **Example**
+
+    ```hot
+    ::confluence::pages/page-versions-path("123456")  // "/wiki/api/v2/pages/123456/versions"
+    ```
+    """
+}
+fn (page-id: Str | Int): Str {
+  `${page-path(page-id)}/versions`
+}
+
+page-version-path
+meta {
+    doc: """
+    Canonical Confluence Cloud v2 path for one page version:
+    `/wiki/api/v2/pages/{id}/versions/{versionNumber}` (pure).
+
+    **Example**
+
+    ```hot
+    ::confluence::pages/page-version-path("123456", 3)  // "/wiki/api/v2/pages/123456/versions/3"
+    ```
+    """
+}
+fn (page-id: Str | Int, version-number: Int): Str {
+  `${page-versions-path(page-id)}/${::api/seg(version-number)}`
+}
+
+page-labels-path
+meta {
+    doc: """
+    Canonical Confluence Cloud v2 path for a page's labels:
+    `/wiki/api/v2/pages/{id}/labels` (pure).
+
+    **Example**
+
+    ```hot
+    ::confluence::pages/page-labels-path("123456")  // "/wiki/api/v2/pages/123456/labels"
+    ```
+    """
+}
+fn (page-id: Str | Int): Str {
+  `${page-path(page-id)}/labels`
+}
+
+page-attachments-path
+meta {
+    doc: """
+    Canonical Confluence Cloud v2 path for a page's attachments:
+    `/wiki/api/v2/pages/{id}/attachments` (pure).
+
+    **Example**
+
+    ```hot
+    ::confluence::pages/page-attachments-path("123456")  // "/wiki/api/v2/pages/123456/attachments"
+    ```
+    """
+}
+fn (page-id: Str | Int): Str {
+  `${page-path(page-id)}/attachments`
+}
+
+attachment-path
+meta {
+    doc: """
+    Canonical Confluence Cloud v2 path for an attachment:
+    `/wiki/api/v2/attachments/{id}` (pure).
+
+    **Example**
+
+    ```hot
+    ::confluence::pages/attachment-path("att62750736")  // "/wiki/api/v2/attachments/att62750736"
+    ```
+    """
+}
+fn (attachment-id: Str): Str {
+  ::conf/v2-path(`/attachments/${::api/seg(attachment-id)}`)
+}
+
+page-footer-comments-path
+meta {
+    doc: """
+    Canonical Confluence Cloud v2 path for a page's footer comments:
+    `/wiki/api/v2/pages/{id}/footer-comments` (pure).
+
+    **Example**
+
+    ```hot
+    ::confluence::pages/page-footer-comments-path("123456")  // "/wiki/api/v2/pages/123456/footer-comments"
+    ```
+    """
+}
+fn (page-id: Str | Int): Str {
+  `${page-path(page-id)}/footer-comments`
+}
+
+page-inline-comments-path
+meta {
+    doc: """
+    Canonical Confluence Cloud v2 path for a page's inline comments:
+    `/wiki/api/v2/pages/{id}/inline-comments` (pure).
+
+    **Example**
+
+    ```hot
+    ::confluence::pages/page-inline-comments-path("123456")  // "/wiki/api/v2/pages/123456/inline-comments"
+    ```
+    """
+}
+fn (page-id: Str | Int): Str {
+  `${page-path(page-id)}/inline-comments`
+}
+
+attachment-download-path
+meta {
+    doc: """
+    Extract and `/wiki`-normalize the download path from a Confluence v2
+    attachment object (`downloadLink` or `_links.download`), or `null` when
+    absent (pure).
+
+    **Example**
+
+    ```hot
+    ::confluence::pages/attachment-download-path({downloadLink: "/download/attachments/123/spec.pdf"})
+    // "/wiki/download/attachments/123/spec.pdf"
+    ```
+    """
+}
+fn (attachment: Map): Str? {
+  links if(is-map(get(attachment, "_links")), get(attachment, "_links"), {})
+  raw or(get(attachment, "downloadLink"), get(links, "download"))
+  if(::auth/is-blank-value(raw), null, ::conf/wiki-path(Str(raw)))
+}
+
+// ---------------------------------------------------------------------------
+// Pure body & request payload builders
+// ---------------------------------------------------------------------------
+
+encode-body-value
+meta {no-doc: true}
+fn (representation: Str, value: Any): Str {
+  cond {
+    is-str(value) => { value }
+    eq(representation, "atlas_doc_format") => { to-json(::api/compact(untype(value))) }
+    or(is-map(value), is-vec(value)) => { to-json(::api/compact(untype(value))) }
+    => { Str(value) }
+  }
+}
+
+format-body
+meta {
+    doc: """
+    Normalize a Confluence v2 `body` write object `{representation, value}`
+    (pure).
+
+    - An ADF document Map (`{version: 1, type: "doc", ...}` from
+      `::atlassian::adf/doc`) is wrapped as
+      `{representation: "atlas_doc_format", value: "<json-string>"}`.
+    - A `{representation, value}` Map whose `value` is a Map is JSON-encoded
+      into a string (as required by Confluence v2 for `atlas_doc_format`).
+    - A plain `Str` defaults to `{representation: "storage", value: str}`.
+    - `null` returns `null`.
+
+    **Example**
+
+    ```hot
+    adf ::atlassian::adf/doc([::atlassian::adf/paragraph("Hello")])
+    body ::confluence::pages/format-body(adf)
+    body.representation  // "atlas_doc_format"
+    is-str(body.value)  // true
+
+    ::confluence::pages/format-body("<p>Hello</p>")
+    // {representation: "storage", value: "<p>Hello</p>"}
+    ```
+    """
+}
+fn
+(body: Any): Map? {
+  cond {
+    is-null(body) => { null }
+    is-str(body) => { {representation: "storage", value: body} }
+    and(is-map(body), is-some(get(body, "representation"))) => {
+      rep Str(get(body, "representation"))
+      val get(body, "value")
+      {representation: rep, value: if(is-null(val), "", encode-body-value(rep, val))}
+    }
+
+    and(is-map(body), eq(get(body, "type"), "doc")) => {
+      {representation: "atlas_doc_format", value: to-json(::api/compact(untype(body)))}
+    }
+
+    is-map(body) => {
+      // Allow nested {atlas_doc_format: {value: ...}} or {storage: {value: ...}} shape from GET responses
+      cond {
+        is-map(get(body, "atlas_doc_format")) => {
+          format-body("atlas_doc_format", get(get(body, "atlas_doc_format"), "value"))
+        }
+
+        is-map(get(body, "storage")) => {
+          format-body("storage", get(get(body, "storage"), "value"))
+        }
+        => {
+          {representation: "atlas_doc_format", value: to-json(::api/compact(untype(body)))}
+        }
+      }
+    }
+    => { {representation: "storage", value: Str(body)} }
+  }
+},
+(representation: Str, value: Any): Map {
+  {representation: representation, value: if(is-null(value), "", encode-body-value(representation, value))}
+}
+
+build-create-page-body
+meta {
+    doc: """
+    Build and compact a Confluence v2 `POST /wiki/api/v2/pages` JSON request
+    body (pure). Accepts official camelCase fields (`spaceId`, `status`,
+    `title`, `parentId`, `body`, `subtype`) as well as `space-id`,
+    `parent-id`, and `representation` conveniences. Defaults `status` to
+    `"current"`, normalizes `body` via `format-body`, and drops all `null`
+    fields.
+
+    **Example**
+
+    ```hot
+    payload ::confluence::pages/build-create-page-body({
+      spaceId: "9867790169",
+      title: "Runbook",
+      parentId: null,
+      body: ::atlassian::adf/doc([::atlassian::adf/paragraph("Step 1")])
+    })
+    payload.spaceId  // "9867790169"
+    payload.status  // "current"
+    payload.body.representation  // "atlas_doc_format"
+    ```
+    """
+}
+fn (payload: Map): Map {
+  raw-space or(get(payload, "spaceId"), get(payload, "space-id"))
+  raw-parent or(get(payload, "parentId"), get(payload, "parent-id"))
+  rep get(payload, "representation")
+  raw-body get(payload, "body")
+  cond {
+    ::auth/is-blank-value(raw-space) => {
+      err("confluence: create-page requires a non-blank spaceId")
+    }
+    => {
+      formatted-body cond {
+        is-null(raw-body) => { null }
+        not(::auth/is-blank-value(rep)) => { format-body(Str(rep), raw-body) }
+        => { format-body(raw-body) }
+      }
+
+      base filter-keys(payload, (k) { not(in(k, ["space-id", "parent-id", "representation", "body"])) })
+      ::api/compact({
+        ...base,
+        spaceId: trim(Str(raw-space)),
+        status: or(get(payload, "status"), "current"),
+        parentId: if(::auth/is-blank-value(raw-parent), null, trim(Str(raw-parent))),
+        body: formatted-body
+      })
+    }
+  }
+}
+
+normalize-version
+meta {no-doc: true}
+fn (payload: Map): Map {
+  raw-ver get(payload, "version")
+  ver-num cond {
+    is-map(raw-ver) => { ::auth/parse-int(get(raw-ver, "number")) }
+    is-some(raw-ver) => { ::auth/parse-int(raw-ver) }
+    => { ::auth/parse-int(get(payload, "version-number")) }
+  }
+
+  ver-msg cond {
+    and(is-map(raw-ver), is-some(get(raw-ver, "message"))) => { get(raw-ver, "message") }
+    => { get(payload, "version-message") }
+  }
+
+  cond {
+    or(is-null(ver-num), lte(or(ver-num, 0), 0)) => {
+      err("confluence: update-page requires version.number (a positive integer incremented from the current page version)")
+    }
+    => {
+      extra if(is-map(raw-ver), raw-ver, {})
+      ::api/compact({...extra, number: ver-num, message: ver-msg})
+    }
+  }
+}
+
+build-update-page-body
+meta {
+    doc: """
+    Build and compact a Confluence v2 `PUT /wiki/api/v2/pages/{id}` JSON
+    request body (pure). Sets `id`, defaults `status` to `"current"`,
+    normalizes `body` via `format-body`, requires a positive `version.number`
+    (accepting `version: {number, message}`, `version: 2`, or
+    `version-number: 2` + `version-message`), and strips all `null` fields.
+
+    **Example**
+
+    ```hot
+    payload ::confluence::pages/build-update-page-body("123456", {
+      title: "Runbook v2",
+      body: "<p>Updated steps</p>",
+      version: {number: 2, message: "Clarified rollback"}
+    })
+    payload.id  // "123456"
+    payload.version.number  // 2
+    ```
+    """
+}
+fn (page-id: Str | Int, payload: Map): Map {
+  id require-id("page-id", page-id)
+  ver normalize-version(payload)
+  raw-title get(payload, "title")
+  rep get(payload, "representation")
+  raw-body get(payload, "body")
+  cond {
+    is-err(id) => { id }
+    is-err(ver) => { ver }
+    ::auth/is-blank-value(raw-title) => { err("confluence: update-page requires a non-blank title") }
+    is-null(raw-body) => { err("confluence: update-page requires body") }
+    => {
+      formatted-body if(not(::auth/is-blank-value(rep)), format-body(Str(rep), raw-body), format-body(raw-body))
+      raw-space or(get(payload, "spaceId"), get(payload, "space-id"))
+      raw-parent or(get(payload, "parentId"), get(payload, "parent-id"))
+      raw-owner or(get(payload, "ownerId"), get(payload, "owner-id"))
+      base filter-keys(payload, (k) {
+        not(in(k, ["space-id", "parent-id", "owner-id", "version", "version-number", "version-message", "representation", "body"]))
+      })
+      ::api/compact({
+        ...base,
+        id: id,
+        status: or(get(payload, "status"), "current"),
+        title: Str(raw-title),
+        spaceId: if(::auth/is-blank-value(raw-space), null, trim(Str(raw-space))),
+        parentId: if(::auth/is-blank-value(raw-parent), null, trim(Str(raw-parent))),
+        ownerId: if(::auth/is-blank-value(raw-owner), null, trim(Str(raw-owner))),
+        body: formatted-body,
+        version: ver
+      })
+    }
+  }
+}
+
+build-footer-comment-body
+meta {
+    doc: """
+    Build and compact a Confluence v2 `POST /wiki/api/v2/footer-comments`
+    JSON request body (pure). Requires `body` and at least one container ID
+    (`pageId`, `blogPostId`, `parentCommentId`, `attachmentId`, or
+    `customContentId`; kebab-case aliases like `page-id` are also accepted).
+
+    **Example**
+
+    ```hot
+    payload ::confluence::pages/build-footer-comment-body({
+      pageId: "123456",
+      body: ::atlassian::adf/doc([::atlassian::adf/paragraph("Approved.")])
+    })
+    payload.pageId  // "123456"
+    payload.body.representation  // "atlas_doc_format"
+    ```
+    """
+}
+fn (payload: Map): Map {
+  page-id or(get(payload, "pageId"), get(payload, "page-id"))
+  blog-id or(get(payload, "blogPostId"), get(payload, "blog-post-id"))
+  parent-id or(get(payload, "parentCommentId"), get(payload, "parent-comment-id"))
+  att-id or(get(payload, "attachmentId"), get(payload, "attachment-id"))
+  custom-id or(get(payload, "customContentId"), get(payload, "custom-content-id"))
+  raw-body get(payload, "body")
+  rep get(payload, "representation")
+  has-target some([page-id, blog-id, parent-id, att-id, custom-id], (v) { not(::auth/is-blank-value(v)) })
+  cond {
+    not(has-target) => {
+      err("confluence: create-footer-comment requires pageId, blogPostId, parentCommentId, attachmentId, or customContentId")
+    }
+
+    is-null(raw-body) => {
+      err("confluence: create-footer-comment requires body")
+    }
+    => {
+      formatted-body if(not(::auth/is-blank-value(rep)), format-body(Str(rep), raw-body), format-body(raw-body))
+      base filter-keys(payload, (k) {
+        not(in(k, ["page-id", "blog-post-id", "parent-comment-id", "attachment-id", "custom-content-id", "representation", "body"]))
+      })
+      ::api/compact({
+        ...base,
+        pageId: if(::auth/is-blank-value(page-id), null, trim(Str(page-id))),
+        blogPostId: if(::auth/is-blank-value(blog-id), null, trim(Str(blog-id))),
+        parentCommentId: if(::auth/is-blank-value(parent-id), null, trim(Str(parent-id))),
+        attachmentId: if(::auth/is-blank-value(att-id), null, trim(Str(att-id))),
+        customContentId: if(::auth/is-blank-value(custom-id), null, trim(Str(custom-id))),
+        body: formatted-body
+      })
+    }
+  }
+}
+
+build-inline-comment-body
+meta {
+    doc: """
+    Build and compact a Confluence v2 `POST /wiki/api/v2/inline-comments`
+    JSON request body (pure). Requires `body` and a target container
+    (`pageId`, `blogPostId`, or `parentCommentId`; kebab-case aliases
+    accepted) plus optional `inlineCommentProperties` (e.g.
+    `{textSelection, textSelectionMatchCount, textSelectionMatchIndex}`).
+
+    **Example**
+
+    ```hot
+    payload ::confluence::pages/build-inline-comment-body({
+      pageId: "123456",
+      body: "<p>Check this number.</p>",
+      inlineCommentProperties: {textSelection: "99.9%", textSelectionMatchCount: 1, textSelectionMatchIndex: 0}
+    })
+    payload.pageId  // "123456"
+    ```
+    """
+}
+fn (payload: Map): Map {
+  page-id or(get(payload, "pageId"), get(payload, "page-id"))
+  blog-id or(get(payload, "blogPostId"), get(payload, "blog-post-id"))
+  parent-id or(get(payload, "parentCommentId"), get(payload, "parent-comment-id"))
+  props or(get(payload, "inlineCommentProperties"), get(payload, "inline-comment-properties"))
+  raw-body get(payload, "body")
+  rep get(payload, "representation")
+  has-target some([page-id, blog-id, parent-id], (v) { not(::auth/is-blank-value(v)) })
+  cond {
+    not(has-target) => {
+      err("confluence: create-inline-comment requires pageId, blogPostId, or parentCommentId")
+    }
+
+    is-null(raw-body) => {
+      err("confluence: create-inline-comment requires body")
+    }
+    => {
+      formatted-body if(not(::auth/is-blank-value(rep)), format-body(Str(rep), raw-body), format-body(raw-body))
+      base filter-keys(payload, (k) {
+        not(in(k, ["page-id", "blog-post-id", "parent-comment-id", "inline-comment-properties", "representation", "body"]))
+      })
+      ::api/compact({
+        ...base,
+        pageId: if(::auth/is-blank-value(page-id), null, trim(Str(page-id))),
+        blogPostId: if(::auth/is-blank-value(blog-id), null, trim(Str(blog-id))),
+        parentCommentId: if(::auth/is-blank-value(parent-id), null, trim(Str(parent-id))),
+        inlineCommentProperties: props,
+        body: formatted-body
+      })
+    }
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Plain-text extraction: ADF & Confluence storage XHTML (pure)
+// ---------------------------------------------------------------------------
+
+decode-entities
+meta {no-doc: true}
+fn (text: Str): Str {
+  text
+  |> ::re/replace-all("(?i)&nbsp;", " ")
+  |> ::re/replace-all("(?i)&lt;", "<")
+  |> ::re/replace-all("(?i)&gt;", ">")
+  |> ::re/replace-all("(?i)&quot;", "\"")
+  |> ::re/replace-all("(?i)(&#39;|&apos;|&#x27;)", "'")
+  |> ::re/replace-all("(?i)&mdash;", "—")
+  |> ::re/replace-all("(?i)&ndash;", "–")
+  |> ::re/replace-all("(?i)&hellip;", "...")
+  |> ::re/replace-all("(?i)&amp;", "&")
+}
+
+clean-line
+meta {no-doc: true}
+fn (line: Str): Str {
+  line
+  |> ::re/replace-all("[ \\t]+", " ")
+  |> trim()
+  |> ::re/replace-all("\\s*\\|\\s*$", "")
+  |> trim()
+}
+
+strip-storage-html
+meta {
+    doc: """
+    Convert Confluence `storage` XHTML (or `view` / `export_view` HTML) to
+    readable plain text (pure): drops `<style>`, `<script>`, HTML comments,
+    and Confluence macro metadata tags (`<ac:parameter>`, `<ac:task-id>`,
+    `<ac:task-status>`), unwraps `<![CDATA[...]]>`, preserves paragraph,
+    heading, list, and table breaks, strips remaining XML/HTML tags, and
+    decodes common entities.
+
+    **Example**
+
+    ```hot
+    ::confluence::pages/strip-storage-html("<h2>Overview</h2><p>Hello &amp; welcome.</p>")
+    // "Overview\n\nHello & welcome."
+    ```
+    """
+}
+fn (html: Str): Str {
+  cond {
+    ::auth/is-blank-value(html) => { "" }
+    => {
+      stripped html
+      |> ::re/replace-all("\r\n", "\n")
+      |> ::re/replace-all("(?is)<!--.*?-->", "")
+      |> ::re/replace-all("(?is)<style\\b[^>]*>.*?</style>", "")
+      |> ::re/replace-all("(?is)<script\\b[^>]*>.*?</script>", "")
+      |> ::re/replace-all("(?is)<ac:parameter\\b[^>]*>.*?</ac:parameter>", "")
+      |> ::re/replace-all("(?is)<ac:task-id\\b[^>]*>.*?</ac:task-id>", "")
+      |> ::re/replace-all("(?is)<ac:task-status\\b[^>]*>.*?</ac:task-status>", "")
+      |> ::re/replace-all("(?is)<!\\[CDATA\\[(.*?)\\]\\]>", "$1")
+      |> ::re/replace-all("(?i)<br\\s*/?>", "\n")
+      |> ::re/replace-all("(?i)<hr\\s*/?>", "\n\n---\n\n")
+      |> ::re/replace-all("(?i)<li\\b[^>]*>\\s*(?:<p\\b[^>]*>)?", "\n- ")
+      |> ::re/replace-all("(?i)(?:</p>)?\\s*</li>", "\n")
+      |> ::re/replace-all("(?i)</t[dh]>", " | ")
+      |> ::re/replace-all("(?i)</tr>", "\n")
+      |> ::re/replace-all("(?i)</(p|div|h[1-6]|blockquote|pre|ul|ol|table|ac:task|ac:rich-text-body|ac:plain-text-body)>", "\n\n")
+      |> ::re/replace-all("<[^>]+>", "")
+      |> decode-entities()
+
+      cleaned join(map(split(stripped, "\n"), clean-line), "\n")
+      trim(::re/replace-all(cleaned, "\n{3,}", "\n\n"))
+    }
+  }
+}
+
+adf-value-to-text
+meta {no-doc: true}
+fn (value: Any): Str {
+  cond {
+    is-null(value) => { "" }
+    is-map(value) => { ::adf/to-text(value) }
+    is-vec(value) => { ::adf/to-text(value) }
+    is-str(value) => {
+      trimmed trim(value)
+      cond {
+        is-empty(trimmed) => { "" }
+        or(starts-with(trimmed, "{"), starts-with(trimmed, "[")) => {
+          parsed from-json(trimmed)
+          if(is-err(parsed), trimmed, ::adf/to-text(parsed))
+        }
+        => { trimmed }
+      }
+    }
+    => { Str(value) }
+  }
+}
+
+extract-html-body
+meta {no-doc: true}
+fn (body: Map): Str? {
+  key find-first(HTML_REPRESENTATIONS, (rep) {
+    entry get(body, rep)
+    and(is-map(entry), is-some(get(entry, "value")))
+  })
+  cond {
+    is-some(key) => { strip-storage-html(Str(get(get(body, key), "value"))) }
+    and(in(get(body, "representation"), HTML_REPRESENTATIONS), is-some(get(body, "value"))) => {
+      strip-storage-html(Str(get(body, "value")))
+    }
+    => { null }
+  }
+}
+
+page-text
+meta {
+    doc: """
+    Extract readable plain text from a Confluence Cloud page or comment
+    object (pure):
+
+    1. If `body.atlas_doc_format` (or a direct ADF doc) is present, parses
+       its JSON-encoded `value` (or uses the Map directly) and renders plain
+       text via `::atlassian::adf/to-text`.
+    2. Otherwise falls back to `body.storage` (or `view` / `export_view` /
+       `styled_view` / `editor`) and strips XHTML/HTML tags via
+       `strip-storage-html`.
+    3. Returns `""` when the page or body is `null` or empty.
+
+    **Example**
+
+    ```hot
+    adf-page {
+      body: {
+        atlas_doc_format: {
+          representation: "atlas_doc_format",
+          value: to-json(::atlassian::adf/doc([::atlassian::adf/paragraph("Hello ADF")]))
+        }
+      }
+    }
+    ::confluence::pages/page-text(adf-page)  // "Hello ADF"
+
+    html-page {body: {storage: {representation: "storage", value: "<p>Hello <b>Storage</b></p>"}}}
+    ::confluence::pages/page-text(html-page)  // "Hello Storage"
+    ```
+    """
+}
+fn (page: Any): Str {
+  cond {
+    is-null(page) => { "" }
+
+    is-str(page) => {
+      trimmed trim(page)
+      cond {
+        is-empty(trimmed) => { "" }
+        starts-with(trimmed, "{") => {
+          parsed from-json(trimmed)
+          if(and(not(is-err(parsed)), is-map(parsed), eq(get(parsed, "type"), "doc")), ::adf/to-text(parsed), trimmed)
+        }
+
+        and(contains(trimmed, "<"), contains(trimmed, ">")) => { strip-storage-html(trimmed) }
+        => { trimmed }
+      }
+    }
+
+    not(is-map(page)) => { "" }
+
+    eq(get(page, "type"), "doc") => { ::adf/to-text(page) }
+
+    => {
+      body if(is-map(get(page, "body")), get(page, "body"), page)
+      adf-entry cond {
+        is-map(get(body, "atlas_doc_format")) => { get(body, "atlas_doc_format") }
+        eq(get(body, "representation"), "atlas_doc_format") => { body }
+        => { null }
+      }
+
+      cond {
+        is-some(adf-entry) => { adf-value-to-text(get(adf-entry, "value")) }
+        => { or(extract-html-body(body), "") }
+      }
+    }
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Pages CRUD
+// ---------------------------------------------------------------------------
+
+list-pages
+meta {
+    doc: """
+    `GET /wiki/api/v2/pages` - Retrieve one page of Confluence pages.
+
+    Common `params`:
+    - `id` - `Vec` of page IDs to batch-fetch
+    - `space-id` - `Vec` of space IDs
+    - `sort` - `"id"`, `"-id"`, `"created-date"`, `"-created-date"`, `"modified-date"`, `"-modified-date"`, `"title"`, `"-title"`
+    - `status` - `Vec` of `"current"`, `"archived"`, `"deleted"`, `"trashed"`
+    - `title` - exact title match
+    - `body-format` - `"storage"` or `"atlas_doc_format"`
+    - `subtype` - `"live"` or `"page"`
+    - `cursor` - opaque pagination cursor
+    - `limit` - page size (1..250)
+
+    **Example**
+
+    ```hot
+    res ::confluence::pages/list-pages({"space-id": ["9867790169"], "body-format": "atlas_doc_format", limit: 25})
+    map(res.results, %.title)
+    ```
+    """
+}
+fn
+(): Map {
+  list-pages({}, {})
+},
+(params: Map): Map {
+  list-pages(params, {})
+},
+(params: Map, opts: Map): Map {
+  ::conf/get-json(::conf/v2-path("/pages"), params, opts)
+}
+
+list-all-pages
+meta {
+    doc: """
+    Cursor-paginate `GET /wiki/api/v2/pages`, collecting all matching pages
+    (or up to `max-results` when non-null).
+
+    **Example**
+
+    ```hot
+    pages ::confluence::pages/list-all-pages({"space-id": ["9867790169"]}, 100)
+    map(pages, %.id)
+    ```
+    """
+}
+fn
+(): Vec {
+  list-all-pages({}, null, {})
+},
+(params: Map): Vec {
+  list-all-pages(params, null, {})
+},
+(params: Map, max-results: Int?): Vec {
+  list-all-pages(params, max-results, {})
+},
+(params: Map, max-results: Int?, opts: Map): Vec {
+  ::conf/paginate-cursor(::conf/v2-path("/pages"), params, max-results, DEFAULT_LIMIT, MAX_LIMIT, opts)
+}
+
+get-page
+meta {
+    doc: """
+    `GET /wiki/api/v2/pages/{id}` - Retrieve a single Confluence page by ID.
+
+    Common `params`:
+    - `body-format` - `"atlas_doc_format"` or `"storage"` (omit for metadata only)
+    - `get-draft` - `Bool`
+    - `version` - `Int` historical version number
+    - `include-labels`, `include-properties`, `include-operations`, `include-likes`, `include-versions`, `include-version`, `include-collaborators` - `Bool`
+
+    **Example**
+
+    ```hot
+    page ::confluence::pages/get-page("123456", {"body-format": "atlas_doc_format"})
+    ::confluence::pages/page-text(page)
+    ```
+    """
+}
+fn
+(page-id: Str | Int): Map {
+  get-page(page-id, {}, {})
+},
+(page-id: Str | Int, params: Map): Map {
+  get-page(page-id, params, {})
+},
+(page-id: Str | Int, params: Map, opts: Map): Map {
+  id require-id("page-id", page-id)
+  if(is-err(id), id, ::conf/get-json(page-path(id), params, opts))
+}
+
+create-page
+meta {
+    doc: """
+    `POST /wiki/api/v2/pages` - Create a new Confluence page.
+
+    Accepts either a payload Map (`{spaceId, title, body, parentId?, status?,
+    subtype?}`) with optional `opts` (query params like `root-level`,
+    `embedded`, `private`, plus per-call credentials), or the positional
+    shorthand `(space-id, title, body, opts?)`.
+
+    ADF document Maps passed in `body` are automatically JSON-stringified as
+    `representation: "atlas_doc_format"`; plain strings default to `storage`.
+
+    **Example**
+
+    ```hot
+    page ::confluence::pages/create-page({
+      spaceId: "9867790169",
+      title: "Incident Runbook",
+      body: ::atlassian::adf/doc([
+        ::atlassian::adf/heading(2, "Triage"),
+        ::atlassian::adf/paragraph("Check service health first.")
+      ])
+    })
+    page.id
+    ```
+    """
+}
+fn
+(payload: Map): Map {
+  create-page(payload, {})
+},
+(payload: Map, opts: Map): Map {
+  built build-create-page-body(payload)
+  if(is-err(built), built, ::conf/post-json(::conf/v2-path("/pages"), built, opts))
+},
+(space-id: Str | Int, title: Str, body: Any): Map {
+  create-page(space-id, title, body, {})
+},
+(space-id: Str | Int, title: Str, body: Any, opts: Map): Map {
+  parent or(get(opts, "parentId"), get(opts, "parent-id"))
+  status or(get(opts, "status"), "current")
+  subtype get(opts, "subtype")
+  rem filter-keys(opts, (k) { not(in(k, ["parentId", "parent-id", "status", "subtype"])) })
+  create-page({
+    spaceId: Str(space-id),
+    title: title,
+    body: body,
+    parentId: parent,
+    status: status,
+    subtype: subtype
+  }, rem)
+}
+
+update-page
+meta {
+    doc: """
+    `PUT /wiki/api/v2/pages/{id}` - Update an existing Confluence page.
+
+    Confluence v2 requires the complete page `title`, `body`, and incremented
+    `version` (`{number: current + 1, message?: "..."}` or integer `version`).
+    ADF Maps in `body` are automatically JSON-stringified as
+    `atlas_doc_format`.
+
+    **Example**
+
+    ```hot
+    updated ::confluence::pages/update-page("123456", {
+      title: "Incident Runbook",
+      body: ::atlassian::adf/doc([::atlassian::adf/paragraph("Updated procedure.")]),
+      version: {number: 2, message: "Refreshed triage checklist"}
+    })
+    updated.version.number
+    ```
+    """
+}
+fn
+(page-id: Str | Int, payload: Map): Map {
+  update-page(page-id, payload, {})
+},
+(page-id: Str | Int, payload: Map, opts: Map): Map {
+  built build-update-page-body(page-id, payload)
+  if(is-err(built), built, ::conf/put-json(page-path(built.id), built, opts))
+}
+
+delete-page
+meta {
+    doc: """
+    `DELETE /wiki/api/v2/pages/{id}` - Move a page to the space trash, or
+    permanently delete a draft (`{draft: true}`) or already-trashed page
+    (`{purge: true}`). Returns `null` on HTTP 204.
+
+    **Example**
+
+    ```hot
+    ::confluence::pages/delete-page("123456")
+    ::confluence::pages/delete-page("123456", {purge: true})
+    ```
+    """
+}
+fn
+(page-id: Str | Int): Any {
+  delete-page(page-id, {}, {})
+},
+(page-id: Str | Int, params: Map): Any {
+  delete-page(page-id, params, {})
+},
+(page-id: Str | Int, params: Map, opts: Map): Any {
+  id require-id("page-id", page-id)
+  if(is-err(id), id, ::conf/delete-json(page-path(id), params, opts))
+}
+
+// ---------------------------------------------------------------------------
+// Page versions
+// ---------------------------------------------------------------------------
+
+list-versions
+meta {
+    doc: """
+    `GET /wiki/api/v2/pages/{id}/versions` - Retrieve one page of version
+    history entries for a page.
+
+    Optional `params`: `body-format`, `sort` (`"modified-date"`,
+    `"-modified-date"`), `cursor`, `limit`.
+
+    **Example**
+
+    ```hot
+    history ::confluence::pages/list-versions("123456", {limit: 10})
+    map(history.results, %.number)
+    ```
+    """
+}
+fn
+(page-id: Str | Int): Map {
+  list-versions(page-id, {}, {})
+},
+(page-id: Str | Int, params: Map): Map {
+  list-versions(page-id, params, {})
+},
+(page-id: Str | Int, params: Map, opts: Map): Map {
+  id require-id("page-id", page-id)
+  if(is-err(id), id, ::conf/get-json(page-versions-path(id), params, opts))
+}
+
+list-all-versions
+meta {
+    doc: """
+    Cursor-paginate `GET /wiki/api/v2/pages/{id}/versions`, collecting all
+    version entries (or up to `max-results` when non-null).
+
+    **Example**
+
+    ```hot
+    versions ::confluence::pages/list-all-versions("123456", {}, 50)
+    length(versions)
+    ```
+    """
+}
+fn
+(page-id: Str | Int): Vec {
+  list-all-versions(page-id, {}, null, {})
+},
+(page-id: Str | Int, params: Map): Vec {
+  list-all-versions(page-id, params, null, {})
+},
+(page-id: Str | Int, params: Map, max-results: Int?): Vec {
+  list-all-versions(page-id, params, max-results, {})
+},
+(page-id: Str | Int, params: Map, max-results: Int?, opts: Map): Vec {
+  id require-id("page-id", page-id)
+  if(is-err(id), id, ::conf/paginate-cursor(page-versions-path(id), params, max-results, DEFAULT_LIMIT, MAX_LIMIT, opts))
+}
+
+get-version
+meta {
+    doc: """
+    `GET /wiki/api/v2/pages/{id}/versions/{versionNumber}` - Retrieve
+    detailed metadata for a specific historical version of a page.
+
+    **Example**
+
+    ```hot
+    v1 ::confluence::pages/get-version("123456", 1)
+    v1.createdAt
+    ```
+    """
+}
+fn
+(page-id: Str | Int, version-number: Int): Map {
+  get-version(page-id, version-number, {})
+},
+(page-id: Str | Int, version-number: Int, opts: Map): Map {
+  id require-id("page-id", page-id)
+  cond {
+    is-err(id) => { id }
+    lte(version-number, 0) => { err("confluence: version-number must be a positive integer") }
+    => { ::conf/get-json(page-version-path(id, version-number), {}, opts) }
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Page labels
+// ---------------------------------------------------------------------------
+
+list-labels
+meta {
+    doc: """
+    `GET /wiki/api/v2/pages/{id}/labels` - Retrieve one page of labels on a
+    page.
+
+    Optional `params`: `prefix` (`"my"`, `"team"`, `"global"`, `"system"`),
+    `sort`, `cursor`, `limit`.
+
+    **Example**
+
+    ```hot
+    res ::confluence::pages/list-labels("123456")
+    map(res.results, %.name)
+    ```
+    """
+}
+fn
+(page-id: Str | Int): Map {
+  list-labels(page-id, {}, {})
+},
+(page-id: Str | Int, params: Map): Map {
+  list-labels(page-id, params, {})
+},
+(page-id: Str | Int, params: Map, opts: Map): Map {
+  id require-id("page-id", page-id)
+  if(is-err(id), id, ::conf/get-json(page-labels-path(id), params, opts))
+}
+
+list-all-labels
+meta {
+    doc: """
+    Cursor-paginate `GET /wiki/api/v2/pages/{id}/labels`, collecting all
+    labels on a page (or up to `max-results` when non-null).
+
+    **Example**
+
+    ```hot
+    labels ::confluence::pages/list-all-labels("123456", {prefix: "global"}, 100)
+    map(labels, %.name)
+    ```
+    """
+}
+fn
+(page-id: Str | Int): Vec {
+  list-all-labels(page-id, {}, null, {})
+},
+(page-id: Str | Int, params: Map): Vec {
+  list-all-labels(page-id, params, null, {})
+},
+(page-id: Str | Int, params: Map, max-results: Int?): Vec {
+  list-all-labels(page-id, params, max-results, {})
+},
+(page-id: Str | Int, params: Map, max-results: Int?, opts: Map): Vec {
+  id require-id("page-id", page-id)
+  if(is-err(id), id, ::conf/paginate-cursor(page-labels-path(id), params, max-results, DEFAULT_LIMIT, MAX_LIMIT, opts))
+}
+
+// ---------------------------------------------------------------------------
+// Page attachments
+// ---------------------------------------------------------------------------
+
+list-attachments
+meta {
+    doc: """
+    `GET /wiki/api/v2/pages/{id}/attachments` - Retrieve one page of
+    attachments on a page.
+
+    Optional `params`: `sort`, `status`, `mediaType`, `filename`, `cursor`,
+    `limit`.
+
+    **Example**
+
+    ```hot
+    res ::confluence::pages/list-attachments("123456", {mediaType: "application/pdf"})
+    map(res.results, %.title)
+    ```
+    """
+}
+fn
+(page-id: Str | Int): Map {
+  list-attachments(page-id, {}, {})
+},
+(page-id: Str | Int, params: Map): Map {
+  list-attachments(page-id, params, {})
+},
+(page-id: Str | Int, params: Map, opts: Map): Map {
+  id require-id("page-id", page-id)
+  if(is-err(id), id, ::conf/get-json(page-attachments-path(id), params, opts))
+}
+
+list-all-attachments
+meta {
+    doc: """
+    Cursor-paginate `GET /wiki/api/v2/pages/{id}/attachments`, collecting all
+    attachments on a page (or up to `max-results` when non-null).
+
+    **Example**
+
+    ```hot
+    files ::confluence::pages/list-all-attachments("123456", {}, 50)
+    map(files, %.title)
+    ```
+    """
+}
+fn
+(page-id: Str | Int): Vec {
+  list-all-attachments(page-id, {}, null, {})
+},
+(page-id: Str | Int, params: Map): Vec {
+  list-all-attachments(page-id, params, null, {})
+},
+(page-id: Str | Int, params: Map, max-results: Int?): Vec {
+  list-all-attachments(page-id, params, max-results, {})
+},
+(page-id: Str | Int, params: Map, max-results: Int?, opts: Map): Vec {
+  id require-id("page-id", page-id)
+  if(is-err(id), id, ::conf/paginate-cursor(page-attachments-path(id), params, max-results, DEFAULT_LIMIT, MAX_LIMIT, opts))
+}
+
+get-attachment
+meta {
+    doc: """
+    `GET /wiki/api/v2/attachments/{id}` - Retrieve metadata for a single
+    attachment (including `title`, `mediaType`, `fileSize`, `downloadLink`).
+
+    **Example**
+
+    ```hot
+    att ::confluence::pages/get-attachment("att62750736")
+    att.mediaType
+    ```
+    """
+}
+fn
+(attachment-id: Str): Map {
+  get-attachment(attachment-id, {}, {})
+},
+(attachment-id: Str, params: Map): Map {
+  get-attachment(attachment-id, params, {})
+},
+(attachment-id: Str, params: Map, opts: Map): Map {
+  id require-id("attachment-id", attachment-id)
+  if(is-err(id), id, ::conf/get-json(attachment-path(id), params, opts))
+}
+
+download-attachment
+meta {
+    doc: """
+    Download the binary content (`Bytes`) of a Confluence attachment. Accepts
+    either a fetched attachment Map (using `downloadLink` / `_links.download`)
+    or an attachment ID string (fetching attachment metadata first).
+
+    **Example**
+
+    ```hot
+    att ::confluence::pages/get-attachment("att62750736")
+    bytes ::confluence::pages/download-attachment(att)
+    length(bytes)
+    ```
+    """
+}
+fn
+(attachment: Str | Map): Bytes {
+  download-attachment(attachment, {})
+},
+(attachment: Str | Map, opts: Map): Bytes {
+  meta-obj if(is-map(attachment), attachment, get-attachment(attachment, {}, opts))
+  cond {
+    is-err(meta-obj) => { meta-obj }
+    => {
+      dl attachment-download-path(meta-obj)
+      cond {
+        is-null(dl) => { err("confluence: attachment metadata does not include a downloadLink") }
+        => { ::conf/get-bytes(dl, {}, opts) }
+      }
+    }
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Footer & inline comments
+// ---------------------------------------------------------------------------
+
+list-footer-comments
+meta {
+    doc: """
+    `GET /wiki/api/v2/pages/{id}/footer-comments` - Retrieve one page of
+    root footer comments on a page.
+
+    Optional `params`: `body-format` (`"storage"` or `"atlas_doc_format"`),
+    `status`, `sort` (`"id"`, `"-id"`, `"created-date"`, `"-created-date"`),
+    `cursor`, `limit`.
+
+    **Example**
+
+    ```hot
+    res ::confluence::pages/list-footer-comments("123456", {"body-format": "atlas_doc_format"})
+    map(res.results, ::confluence::pages/page-text)
+    ```
+    """
+}
+fn
+(page-id: Str | Int): Map {
+  list-footer-comments(page-id, {}, {})
+},
+(page-id: Str | Int, params: Map): Map {
+  list-footer-comments(page-id, params, {})
+},
+(page-id: Str | Int, params: Map, opts: Map): Map {
+  id require-id("page-id", page-id)
+  if(is-err(id), id, ::conf/get-json(page-footer-comments-path(id), params, opts))
+}
+
+list-all-footer-comments
+meta {
+    doc: """
+    Cursor-paginate `GET /wiki/api/v2/pages/{id}/footer-comments`, collecting
+    all root footer comments (or up to `max-results` when non-null).
+
+    **Example**
+
+    ```hot
+    comments ::confluence::pages/list-all-footer-comments("123456", {"body-format": "storage"}, 50)
+    length(comments)
+    ```
+    """
+}
+fn
+(page-id: Str | Int): Vec {
+  list-all-footer-comments(page-id, {}, null, {})
+},
+(page-id: Str | Int, params: Map): Vec {
+  list-all-footer-comments(page-id, params, null, {})
+},
+(page-id: Str | Int, params: Map, max-results: Int?): Vec {
+  list-all-footer-comments(page-id, params, max-results, {})
+},
+(page-id: Str | Int, params: Map, max-results: Int?, opts: Map): Vec {
+  id require-id("page-id", page-id)
+  if(is-err(id), id, ::conf/paginate-cursor(page-footer-comments-path(id), params, max-results, DEFAULT_LIMIT, MAX_LIMIT, opts))
+}
+
+create-footer-comment
+meta {
+    doc: """
+    `POST /wiki/api/v2/footer-comments` - Create a footer comment on a page,
+    blog post, attachment, or as a reply (`parentCommentId`). Accepts either
+    a payload Map (`{pageId, body, ...}`) with optional `opts`, or the
+    shorthand `(page-id, body, opts?)`.
+
+    **Example**
+
+    ```hot
+    comment ::confluence::pages/create-footer-comment("123456", ::atlassian::adf/doc([
+      ::atlassian::adf/paragraph("Reviewed and approved.")
+    ]))
+    comment.id
+    ```
+    """
+}
+fn
+(payload: Map): Map {
+  create-footer-comment(payload, {})
+},
+(payload: Map, opts: Map): Map {
+  built build-footer-comment-body(payload)
+  if(is-err(built), built, ::conf/post-json(::conf/v2-path("/footer-comments"), built, opts))
+},
+(page-id: Str | Int, body: Any): Map {
+  create-footer-comment({pageId: Str(page-id), body: body}, {})
+},
+(page-id: Str | Int, body: Any, opts: Map): Map {
+  create-footer-comment({pageId: Str(page-id), body: body}, opts)
+}
+
+list-inline-comments
+meta {
+    doc: """
+    `GET /wiki/api/v2/pages/{id}/inline-comments` - Retrieve one page of
+    root inline comments on a page.
+
+    Optional `params`: `body-format` (`"storage"` or `"atlas_doc_format"`),
+    `status`, `resolution-status` (`"open"`, `"reopened"`, `"resolved"`,
+    `"dangling"`), `sort`, `cursor`, `limit`.
+
+    **Example**
+
+    ```hot
+    res ::confluence::pages/list-inline-comments("123456", {"body-format": "storage", "resolution-status": ["open"]})
+    length(res.results)
+    ```
+    """
+}
+fn
+(page-id: Str | Int): Map {
+  list-inline-comments(page-id, {}, {})
+},
+(page-id: Str | Int, params: Map): Map {
+  list-inline-comments(page-id, params, {})
+},
+(page-id: Str | Int, params: Map, opts: Map): Map {
+  id require-id("page-id", page-id)
+  if(is-err(id), id, ::conf/get-json(page-inline-comments-path(id), params, opts))
+}
+
+list-all-inline-comments
+meta {
+    doc: """
+    Cursor-paginate `GET /wiki/api/v2/pages/{id}/inline-comments`, collecting
+    all root inline comments (or up to `max-results` when non-null).
+
+    **Example**
+
+    ```hot
+    comments ::confluence::pages/list-all-inline-comments("123456", {"body-format": "storage"}, 50)
+    length(comments)
+    ```
+    """
+}
+fn
+(page-id: Str | Int): Vec {
+  list-all-inline-comments(page-id, {}, null, {})
+},
+(page-id: Str | Int, params: Map): Vec {
+  list-all-inline-comments(page-id, params, null, {})
+},
+(page-id: Str | Int, params: Map, max-results: Int?): Vec {
+  list-all-inline-comments(page-id, params, max-results, {})
+},
+(page-id: Str | Int, params: Map, max-results: Int?, opts: Map): Vec {
+  id require-id("page-id", page-id)
+  if(is-err(id), id, ::conf/paginate-cursor(page-inline-comments-path(id), params, max-results, DEFAULT_LIMIT, MAX_LIMIT, opts))
+}
+
+create-inline-comment
+meta {
+    doc: """
+    `POST /wiki/api/v2/inline-comments` - Create an inline comment anchored
+    to a text selection on a page or blog post (or reply to an existing
+    inline comment via `parentCommentId`).
+
+    **Example**
+
+    ```hot
+    comment ::confluence::pages/create-inline-comment({
+      pageId: "123456",
+      body: "<p>Should this SLA be 99.95%?</p>",
+      inlineCommentProperties: {
+        textSelection: "99.9%",
+        textSelectionMatchCount: 1,
+        textSelectionMatchIndex: 0
+      }
+    })
+    comment.id
+    ```
+    """
+}
+fn
+(payload: Map): Map {
+  create-inline-comment(payload, {})
+},
+(payload: Map, opts: Map): Map {
+  built build-inline-comment-body(payload)
+  if(is-err(built), built, ::conf/post-json(::conf/v2-path("/inline-comments"), built, opts))
+}

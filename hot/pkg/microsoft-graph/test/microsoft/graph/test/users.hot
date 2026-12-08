@@ -1,0 +1,254 @@
+::microsoft::graph::test::users ns
+meta ["test"]
+
+// Hermetic unit tests for ::microsoft::graph::users: lifecycle projections,
+// directory delta parsing and pagination, and membership/group/role paths.
+
+::users ::microsoft::graph::users
+::api ::microsoft::graph::api
+
+test-user-select-constants
+meta ["test"] fn () {
+    // Existing USER_SELECT stays intact
+    assert-eq("id,displayName,userPrincipalName,mail,givenName,surname,jobTitle,preferredLanguage", ::users/USER_SELECT)
+    // USER_LIFECYCLE_SELECT includes base fields and lifecycle properties
+    fields split(::users/USER_LIFECYCLE_SELECT, ",")
+    for-each([
+        "id",
+        "displayName",
+        "userPrincipalName",
+        "mail",
+        "givenName",
+        "surname",
+        "jobTitle",
+        "preferredLanguage",
+        "accountEnabled",
+        "employeeId",
+        "employeeType",
+        "employeeHireDate",
+        "employeeLeaveDateTime",
+        "department",
+        "companyName",
+        "officeLocation",
+        "createdDateTime",
+        "deletedDateTime"
+    ], (field) {
+        assert(in(field, fields), `USER_LIFECYCLE_SELECT should include ${field}`)
+    })
+}
+
+test-directory-paths
+meta ["test"] fn () {
+    assert-eq("/users/alex%40contoso.com", ::users/user-path("alex@contoso.com"))
+    assert-eq("/users/alex%40contoso.com/memberOf", ::users/member-of-path("alex@contoso.com"))
+    assert-eq("/users/guest_contoso.com%23EXT%23%40fabrikam.onmicrosoft.com/memberOf", ::users/member-of-path("guest_contoso.com#EXT#@fabrikam.onmicrosoft.com"))
+    assert-eq("/groups/grp-123", ::users/group-path("grp-123"))
+    assert-eq("/groups/grp%2F123/members", ::users/group-members-path("grp/123"))
+    assert-eq("/directoryRoles/role-123", ::users/directory-role-path("role-123"))
+    assert-eq("/directoryRoles/role%201/members", ::users/role-members-path("role 1"))
+}
+
+test-is-removed
+meta ["test"] fn () {
+    assert(::users/is-removed({id: "u-1", "@removed": {reason: "deleted"}}))
+    assert(::users/is-removed({id: "u-2", "@removed": {reason: "changed"}}))
+    assert(::users/is-removed({id: "u-3", "@odata.removed": {reason: "deleted"}}))
+    assert(not(::users/is-removed({id: "u-4", displayName: "Alex", accountEnabled: true})))
+    assert(not(::users/is-removed({id: "u-5", "@removed": null})))
+}
+
+test-parse-delta-page
+meta ["test"] fn () {
+    raw {
+        value: [
+            {id: "u-1", displayName: "Alex", accountEnabled: true, employeeId: "E001"},
+            {id: "u-2", "@removed": {reason: "deleted"}, deletedDateTime: "2026-06-01T10:00:00Z"},
+            {id: "u-3", displayName: "Sam", department: "Security"},
+            {id: "u-4", "@removed": {reason: "changed"}}
+        ],
+        "@odata.nextLink": "https://graph.microsoft.com/v1.0/users/delta?$skiptoken=p2"
+    }
+
+    parsed ::users/parse-delta-page(raw)
+    assert-eq(["u-1", "u-3"], map(parsed.users, (u) { u.id }))
+    assert-eq(["u-2", "u-4"], map(parsed.removed, (u) { u.id }))
+    assert-eq("https://graph.microsoft.com/v1.0/users/delta?$skiptoken=p2", parsed.next-link)
+    assert(is-null(parsed.delta-link))
+
+    // Final page with @odata.deltaLink and also accepting a ::api/Page directly
+    last-page ::api/to-page({
+        value: [{id: "u-5", accountEnabled: false}],
+        "@odata.deltaLink": "https://graph.microsoft.com/v1.0/users/delta?$deltatoken=d-final"
+    })
+    parsed-last ::users/parse-delta-page(last-page)
+    assert-eq(["u-5"], map(parsed-last.users, (u) { u.id }))
+    assert-eq([], parsed-last.removed)
+    assert(is-null(parsed-last.next-link))
+    assert-eq("https://graph.microsoft.com/v1.0/users/delta?$deltatoken=d-final", parsed-last.delta-link)
+
+    // Empty response
+    empty ::users/parse-delta-page({})
+    assert-eq([], empty.users)
+    assert-eq([], empty.removed)
+    assert(is-null(empty.next-link))
+    assert(is-null(empty.delta-link))
+}
+
+test-delta-users-path
+meta ["test"] fn () {
+    // Initial sync defaults to USER_LIFECYCLE_SELECT
+    initial ::users/delta-users-path(null, {})
+    assert(starts-with(initial, "/users/delta?$select="))
+    assert(contains(initial, "accountEnabled"))
+    assert(contains(initial, "employeeLeaveDateTime"))
+
+    // Custom select overrides default; max-pages and credentials stay out of query
+    custom ::users/delta-users-path(null, {select: ["id", "accountEnabled"], max-pages: 25, token: "secret-tok"})
+    assert-eq("/users/delta?$select=id%2CaccountEnabled", custom)
+
+    // Explicit $select works without duplicate key collision
+    dollar ::users/delta-users-path(null, {"$select": "id,mail"})
+    assert-eq("/users/delta?$select=id%2Cmail", dollar)
+
+    // Explicit select: null requests Graph's default fields without $select
+    no-select ::users/delta-users-path(null, {select: null})
+    assert-eq("/users/delta", no-select)
+
+    // Bare delta token ("latest") appends $deltatoken
+    latest ::users/delta-users-path("latest", {select: "id,accountEnabled"})
+    assert-eq("/users/delta?$deltatoken=latest&$select=id%2CaccountEnabled", latest)
+    from-opt ::users/delta-users-path("", {delta-token: "latest", select: "id"})
+    assert-eq("/users/delta?$deltatoken=latest&$select=id", from-opt)
+
+    // Opaque @odata.deltaLink / relative delta path passes through untouched
+    opaque "https://graph.microsoft.com/v1.0/users/delta?$deltatoken=opaque-123"
+    assert-eq(opaque, ::users/delta-users-path(opaque, {select: "id"}), "opaque deltaLink is never modified")
+    rel "/users/delta?$deltatoken=rel-456"
+    assert-eq(rel, ::users/delta-users-path(rel, {select: "id"}))
+}
+
+test-collect-delta-users-follows-next-link-to-delta-link
+meta ["test"] fn () {
+    pages {
+        start: {
+            value: [
+                {id: "u-1", displayName: "Alex", accountEnabled: true},
+                {id: "u-2", "@removed": {reason: "changed"}}
+            ],
+            "@odata.nextLink": "p2"
+        },
+        p2: {
+            value: [
+                {id: "u-3", displayName: "Blair", employeeType: "Contractor"}
+            ],
+            "@odata.nextLink": "p3"
+        },
+        p3: {
+            value: [
+                {id: "u-4", "@removed": {reason: "deleted"}},
+                {id: "u-5", displayName: "Casey", employeeHireDate: "2026-01-15T00:00:00Z"}
+            ],
+            "@odata.deltaLink": "https://graph.microsoft.com/v1.0/users/delta?$deltatoken=tok-999"
+        }
+    }
+
+    fetch (link) { get(pages, or(link, "start")) }
+    res ::users/collect-delta-users(fetch)
+    assert-eq(["u-1", "u-3", "u-5"], map(res.users, (u) { u.id }))
+    assert-eq(["u-2", "u-4"], map(res.removed, (u) { u.id }))
+    assert-eq("https://graph.microsoft.com/v1.0/users/delta?$deltatoken=tok-999", res.delta-link)
+
+    // Error on a later page propagates
+    failing (link) {
+        if(is-null(link), {value: [{id: "u-1"}], "@odata.nextLink": "boom"}, err("page 2 failed"))
+    }
+
+    failed ::users/collect-delta-users(failing)
+    assert(is-err(failed))
+    assert(contains(err-message(failed), "page 2 failed"))
+
+    // Exceeding max-pages returns an Err instead of truncating silently
+    over ::users/collect-delta-users(fetch, 2)
+    assert(is-err(over))
+    assert(contains(err-message(over), "max-pages"))
+}
+
+test-directory-calls-enforce-credential-and-url-guards
+meta ["test"] fn () {
+    // Blank explicit credentials fail before any network call
+    assert(contains(err-message(::users/delta-users(null, {token: ""})), "token"))
+    assert(contains(err-message(::users/list-member-of("alex@contoso.com", {token: ""})), "token"))
+    assert(contains(err-message(::users/list-groups({token: ""})), "token"))
+    assert(contains(err-message(::users/list-group-members("grp-1", {token: ""})), "token"))
+    assert(contains(err-message(::users/list-directory-roles({token: ""})), "token"))
+    assert(contains(err-message(::users/list-role-members("role-1", {token: ""})), "token"))
+
+    // Untrusted cursor URL is refused before sending any token
+    refused ::users/delta-users("https://evil.example/v1.0/users/delta?$deltatoken=x", {token: "per-call-tok"})
+    assert(is-err(refused))
+    assert(contains(err-message(refused), "https://evil.example"))
+    assert(not(contains(err-message(refused), "per-call-tok")))
+}
+
+test-delta-users-rejects-unsupported-query-options
+meta ["test"] fn () {
+    // Graph's users delta has no $top, $orderby or $expand: Err naming the option
+    for-each(["top", "$top", "orderby", "$orderby", "expand", "$expand"], (k) {
+        res ::users/delta-users-path(null, assoc({select: "id"}, k, if(in(k, ["top", "$top"]), 50, "displayName")))
+        assert(is-err(res), `${k} should be refused`)
+        assert(contains(err-message(res), k), `Err should name ${k}`)
+    })
+
+    // Refused before any credential lookup or request
+    refused ::users/delta-users(null, {top: 100, token: "per-call-tok"})
+    assert(is-err(refused))
+    assert(contains(err-message(refused), "top"))
+    assert(not(contains(err-message(refused), "per-call-tok")))
+
+    // A null value is not a request for the option
+    assert-eq("/users/delta?$select=id", ::users/delta-users-path(null, {select: "id", top: null}))
+
+    // The documented id filter is still forwarded
+    by-id ::users/delta-users-path(null, {select: "id", filter: "id eq 'u-1'"})
+    assert-eq("/users/delta?$filter=id%20eq%20%27u-1%27&$select=id", by-id)
+}
+
+test-with-advanced-query-adds-count-and-consistency-level
+meta ["test"] fn () {
+    // Requested: adds $count=true, which makes the query send ConsistencyLevel: eventual
+    filtered ::users/with-advanced-query({filter: "startswith(displayName,'Sales')"}, true)
+    assert-eq(true, filtered.count)
+    assert-eq({ConsistencyLevel: "eventual"}, ::api/query-headers(filtered))
+    assert(contains(::api/with-query("/users/u-1/memberOf", filtered), "$count=true"))
+
+    // A caller's own count is kept
+    kept ::users/with-advanced-query({filter: "x", "$count": false}, true)
+    assert(is-null(get(kept, "count")))
+    assert-eq(false, get(kept, "$count"))
+
+    // Not requested: unchanged, default consistency
+    plain ::users/with-advanced-query({filter: "groupTypes/any(c:c eq 'Unified')"}, false)
+    assert(is-null(get(plain, "count")))
+    assert-eq({}, ::api/query-headers(plain))
+}
+
+test-group-members-query-is-always-advanced
+meta ["test"] fn () {
+    // Default request: $top=999 plus $count=true and ConsistencyLevel: eventual
+    plain ::users/group-members-query({})
+    assert-eq(999, plain.top)
+    assert-eq(true, plain.count)
+    assert-eq({ConsistencyLevel: "eventual"}, ::api/query-headers(plain))
+    assert-eq("/groups/g-1/members?$count=true&$top=999", ::api/with-query("/groups/g-1/members", plain))
+
+    // Caller's top and select are kept, still advanced
+    sel ::users/group-members-query({select: ["id"], top: 50, token: "t"})
+    assert-eq(50, sel.top)
+    assert-eq(true, sel.count)
+    assert-eq({ConsistencyLevel: "eventual"}, ::api/query-headers(sel))
+
+    // $expand is not supported with advanced queries: no default top, no $count, no header
+    exp ::users/group-members-query({expand: "manager"})
+    assert-eq({expand: "manager"}, exp)
+    assert-eq({}, ::api/query-headers(exp))
+}

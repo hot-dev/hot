@@ -1,0 +1,263 @@
+::plaid::test::identity-verification ns
+meta ["test"]
+
+::api ::plaid::api
+::idv ::plaid::identity-verification
+::webhooks ::plaid::webhooks
+
+HttpResponse ::hot::http/HttpResponse
+
+// ============================================================================
+// Recursive compact, retryability, and Retry-After
+// ============================================================================
+
+test-compact-recursive-drops-nested-nulls
+meta ["test"] fn () {
+    out ::api/compact({
+        template_id: "idvtmp_1",
+        gave_consent: false,
+        user: {
+            email_address: "ada@example.com",
+            phone_number: null,
+            name: {given_name: "Ada", family_name: null},
+            tags: ["kyc", null, "tier1"]
+        },
+        options: {account_ids: null}
+    })
+    assert-eq({
+        template_id: "idvtmp_1",
+        gave_consent: false,
+        user: {
+            email_address: "ada@example.com",
+            name: {given_name: "Ada"},
+            tags: ["kyc", "tier1"]
+        }
+    }, out, "nested nulls and all-null options are stripped")
+    assert(not(contains(to-json(out), "null")), "no JSON nulls anywhere in serialized body")
+}
+
+test-is-retryable-and-retry-after
+meta ["test"] fn () {
+    mk (status, headers) { err(::api/HttpError(HttpResponse({status: status, headers: headers, body: {}}))) }
+
+    assert(::api/is-retryable(mk(408, {})), "408 is retryable")
+    assert(::api/is-retryable(mk(429, {Retry-After: "45"})), "429 is retryable")
+    assert(::api/is-retryable(mk(500, {})), "500 is retryable")
+    assert(::api/is-retryable(mk(502, {})), "502 is retryable")
+    assert(::api/is-retryable(mk(503, {})), "503 is retryable")
+    assert(::api/is-retryable(mk(504, {})), "504 is retryable")
+
+    assert(not(::api/is-retryable(mk(400, {}))), "400 is not retryable")
+    assert(not(::api/is-retryable(mk(401, {}))), "401 is not retryable")
+    assert(not(::api/is-retryable(mk(403, {}))), "403 is not retryable")
+    assert(not(::api/is-retryable(mk(404, {}))), "404 is not retryable")
+    assert(not(::api/is-retryable(mk(422, {}))), "422 is not retryable")
+    assert(not(::api/is-retryable(err("network timeout"))), "non-HTTP errors return false")
+
+    assert-eq(45, ::api/retry-after(mk(429, {Retry-After: "45"})), "parses mixed-case Retry-After")
+    assert-eq(12, ::api/retry-after({retry-after: " 12 "}), "parses trimmed lowercase header map")
+    assert-eq(0, ::api/retry-after({retry-after: "0"}), "0 seconds is valid")
+    assert(is-null(::api/retry-after({retry-after: "-5"})), "negative value rejected")
+    assert(is-null(::api/retry-after({retry-after: "Wed, 21 Oct 2026 07:28:00 GMT"})), "non-numeric date returns null")
+    assert(is-null(::api/retry-after({})), "missing header returns null")
+    assert(is-null(::api/retry-after(err("boom"))), "non-map error returns null")
+}
+
+// ============================================================================
+// Identity Verification body builders
+// ============================================================================
+
+test-create-body-defaults
+meta ["test"] fn () {
+    body ::idv/create-body("idvtmp_123", "user-42")
+    assert-eq({
+        template_id: "idvtmp_123",
+        client_user_id: "user-42",
+        gave_consent: false,
+        is_shareable: false
+    }, body, "safe defaults never implicitly claim consent or shareability")
+    assert(not(in("user", keys(body))))
+    assert(not(in("is_idempotent", keys(body))))
+}
+
+test-create-body-full-options-and-null-compacting
+meta ["test"] fn () {
+    body ::idv/create-body("idvtmp_123", "user-42", {
+        gave_consent: true,
+        is_shareable: true,
+        is_idempotent: true,
+        user: {
+            email_address: "ada@example.com",
+            phone_number: null,
+            date_of_birth: "1990-01-01",
+            name: {given_name: "Ada", family_name: "Lovelace"},
+            address: {street: "100 Main St", street2: null, city: "San Francisco", region: "CA", postal_code: "94105", country: "US"}
+        }
+    })
+    assert-eq("idvtmp_123", body.template_id)
+    assert-eq("user-42", body.client_user_id)
+    assert-eq(true, body.gave_consent)
+    assert-eq(true, body.is_shareable)
+    assert-eq(true, body.is_idempotent)
+    assert-eq("ada@example.com", body.user.email_address)
+    assert(not(in("phone_number", keys(body.user))), "null user field dropped")
+    assert(not(in("street2", keys(body.user.address))), "nested null address field dropped")
+
+    wire ::api/with-credentials(body, "cid", "sec")
+    assert(not(contains(to-json(wire), "null")), "no JSON nulls on the wire")
+}
+
+test-create-body-drops-empty-user-and-preserves-explicit-ids
+meta ["test"] fn () {
+    body ::idv/create-body("idvtmp_real", "user-real", {
+        template_id: "wrong",
+        client_user_id: "wrong",
+        user: {email_address: null}
+    })
+    assert-eq("idvtmp_real", body.template_id, "explicit template_id wins over options")
+    assert-eq("user-real", body.client_user_id, "explicit client_user_id wins over options")
+    assert(not(in("user", keys(body))), "all-null user map is dropped")
+}
+
+test-get-body
+meta ["test"] fn () {
+    assert-eq({identity_verification_id: "idv_52xR9LKo77r1Np"}, ::idv/get-body("idv_52xR9LKo77r1Np"))
+}
+
+test-list-body
+meta ["test"] fn () {
+    assert-eq(
+        {template_id: "idvtmp_1", client_user_id: "user-42"},
+        ::idv/list-body("idvtmp_1", "user-42"),
+        "default list omits cursor"
+    )
+    assert-eq(
+        {template_id: "idvtmp_1", client_user_id: "user-42"},
+        ::idv/list-body("idvtmp_1", "user-42", {cursor: "", max-pages: 5}),
+        "empty cursor and client-only max-pages are omitted"
+    )
+    assert-eq(
+        {template_id: "idvtmp_1", client_user_id: "user-42", cursor: "cur_2"},
+        ::idv/list-body("idvtmp_1", "user-42", {cursor: "cur_2"})
+    )
+    assert-eq(
+        {template_id: "idvtmp_1", user_id: "usr_99"},
+        ::idv/list-body("idvtmp_1", null, {user_id: "usr_99"}),
+        "supports Plaid user_id when client_user_id is null"
+    )
+}
+
+test-retry-body
+meta ["test"] fn () {
+    assert-eq(
+        {template_id: "idvtmp_1", client_user_id: "user-42", strategy: "reset"},
+        ::idv/retry-body("idvtmp_1", "user-42", "reset")
+    )
+
+    custom ::idv/retry-body("idvtmp_1", "user-42", "custom", {
+        steps: {verify_sms: false, kyc_check: false, documentary_verification: true, selfie_check: true},
+        is_shareable: true,
+        user: {email_address: "new@example.com", phone_number: null}
+    })
+    assert-eq("custom", custom.strategy)
+    assert-eq(false, custom.steps.verify_sms, "false booleans inside steps are preserved")
+    assert-eq(true, custom.steps.selfie_check)
+    assert-eq(true, custom.is_shareable)
+    assert-eq({email_address: "new@example.com"}, custom.user)
+
+    empty-nested ::idv/retry-body("idvtmp_1", "user-42", "incomplete", {steps: {}, user: {email_address: null}})
+    assert(not(in("steps", keys(empty-nested))), "empty steps omitted")
+    assert(not(in("user", keys(empty-nested))), "all-null user omitted")
+}
+
+// ============================================================================
+// Cursor pagination (collect-cursor)
+// ============================================================================
+
+fake-idv-pages {
+    start: {identity_verifications: [{id: "idv_1"}, {id: "idv_2"}], next_cursor: "c1"},
+    c1: {identity_verifications: [{id: "idv_3"}], next_cursor: "c2"},
+    c2: {identity_verifications: [{id: "idv_4"}], next_cursor: null}
+}
+
+fake-idv-fetch fn (cursor: Str?): Map {
+    get(fake-idv-pages, or(cursor, "start"))
+}
+
+test-collect-cursor-follows-all-pages
+meta ["test"] fn () {
+    out ::idv/collect-cursor(fake-idv-fetch, "identity_verifications")
+    assert-eq(["idv_1", "idv_2", "idv_3", "idv_4"], map(out.items, %.id))
+    assert(is-null(out.next_cursor))
+    assert-eq(false, out.has_more)
+    assert-eq(3, out.pages)
+}
+
+test-collect-cursor-respects-start-cursor-and-max-pages
+meta ["test"] fn () {
+    resumed ::idv/collect-cursor(fake-idv-fetch, "identity_verifications", {cursor: "c1"})
+    assert-eq(["idv_3", "idv_4"], map(resumed.items, %.id))
+    assert-eq(2, resumed.pages)
+    assert-eq(false, resumed.has_more)
+
+    capped ::idv/collect-cursor(fake-idv-fetch, "identity_verifications", {max-pages: 2})
+    assert-eq(["idv_1", "idv_2", "idv_3"], map(capped.items, %.id))
+    assert-eq("c2", capped.next_cursor, "returns resumable next_cursor when budget hit")
+    assert-eq(true, capped.has_more)
+    assert-eq(2, capped.pages)
+
+    zero ::idv/collect-cursor(fake-idv-fetch, "identity_verifications", {cursor: "c1", max-pages: 0})
+    assert-eq([], zero.items)
+    assert-eq("c1", zero.next_cursor)
+    assert-eq(true, zero.has_more)
+    assert-eq(0, zero.pages)
+}
+
+test-collect-cursor-empty-string-cursor-and-errors
+meta ["test"] fn () {
+    empty-cursor-fetch (c) { {identity_verifications: [{id: "idv_only"}], next_cursor: ""} }
+    done ::idv/collect-cursor(empty-cursor-fetch, "identity_verifications")
+    assert-eq(1, done.pages, "empty string next_cursor terminates cleanly")
+    assert(is-null(done.next_cursor))
+    assert-eq(false, done.has_more)
+
+    failing-fetch (c) {
+        cond {
+            eq(c, "c1") => {
+                err(::api/HttpError(HttpResponse({
+                    status: 429,
+                    headers: {retry-after: "10"},
+                    body: {error_type: "RATE_LIMIT_EXCEEDED", error_code: "IDENTITY_VERIFICATION_LIMIT"}
+                })))
+            }
+            => { fake-idv-fetch(c) }
+        }
+    }
+
+    failed ::idv/collect-cursor(failing-fetch, "identity_verifications")
+    assert(is-err(failed), "mid-pagination error is propagated without silent retries")
+    assert(::api/is-retryable(failed))
+    assert-eq(10, ::api/retry-after(failed))
+}
+
+// ============================================================================
+// Identity Verification webhooks
+// ============================================================================
+
+test-identity-verification-webhook-event
+meta ["test"] fn () {
+    e ::webhooks/event({
+        body: {
+            webhook_type: "IDENTITY_VERIFICATION",
+            webhook_code: "STATUS_UPDATED",
+            identity_verification_id: "idv_52xR9LKo77r1Np",
+            environment: "sandbox"
+        }
+    })
+    assert-eq("IDENTITY_VERIFICATION", e.webhook_type)
+    assert-eq("STATUS_UPDATED", e.webhook_code)
+    assert-eq("idv_52xR9LKo77r1Np", e.identity_verification_id)
+    assert-eq("sandbox", e.environment)
+    assert(is-null(e.item_id))
+    assert(is-null(e.screening_id))
+}

@@ -1,0 +1,1538 @@
+::snowflake::auth ns
+meta {
+    doc: """
+    Snowflake SQL REST API v2 authentication, account identifier
+    normalization, DER SPKI public-key SHA-256 fingerprinting, RS256
+    key-pair JWT signing, OAuth 2.0 (Bearer and refresh token), Programmatic
+    Access Token (PAT) headers, and per-run session caching.
+
+    **Auth flows**: the first flow whose credentials are present wins, in
+    this order (or force one with `snowflake.auth.flow` / `opts.flow`):
+
+    | Flow | `X-Snowflake-Authorization-Token-Type` | Required context |
+    |---|---|---|
+    | `pat` | `PROGRAMMATIC_ACCESS_TOKEN` | `snowflake.account`, `snowflake.pat` |
+    | `oauth` | `OAUTH` | `snowflake.account`, `snowflake.oauth.token` |
+    | `oauth-refresh` | `OAUTH` | `snowflake.account`, `snowflake.oauth.client.id`, `snowflake.oauth.refresh.token` (+ optional `snowflake.oauth.client.secret`) |
+    | `keypair-jwt` | `KEYPAIR_JWT` | `snowflake.account`, `snowflake.user`, `snowflake.private.key`, and either `snowflake.public.key` (SPKI PEM) or `snowflake.public.key.fp` |
+
+    **Per-call credentials**: every API-calling function accepts a trailing
+    `opts` Map resolved by `resolve-from` / `resolve`. Per-call credentials
+    replace the context identity completely, blank/null explicit credentials
+    return `Err` (never falling back to context), per-call `base-url`,
+    `token-url`, or `account` requires per-call credentials so context
+    secrets never leak to a custom host, and every secret is masked with
+    `::hot::ctx/mark-secret`.
+    """
+}
+
+::b64 ::hot::base64
+::ctx ::hot::ctx
+::hash ::hot::hash
+::hex ::hot::hex
+::http ::hot::http
+::jwt ::jwt
+::oauth2 ::oauth2
+::re ::hot::regex
+::uri ::hot::uri
+
+HttpRequest ::hot::http/HttpRequest
+
+// ---------------------------------------------------------------------------
+// Constants
+// ---------------------------------------------------------------------------
+
+TOKEN_TYPES
+meta {
+    doc: """
+    Mapping from auth flow name to Snowflake's
+    `X-Snowflake-Authorization-Token-Type` HTTP header value.
+
+    **Example**
+
+    ```hot
+    ::snowflake::auth/TOKEN_TYPES.pat  // "PROGRAMMATIC_ACCESS_TOKEN"
+    get(::snowflake::auth/TOKEN_TYPES, "keypair-jwt")  // "KEYPAIR_JWT"
+    ```
+    """
+}
+{
+  "keypair-jwt": "KEYPAIR_JWT",
+  "oauth": "OAUTH",
+  "oauth-refresh": "OAUTH",
+  "pat": "PROGRAMMATIC_ACCESS_TOKEN"
+}
+
+VALID_TOKEN_TYPES
+meta {
+    doc: """
+    Supported `X-Snowflake-Authorization-Token-Type` header values:
+    `["KEYPAIR_JWT", "OAUTH", "PROGRAMMATIC_ACCESS_TOKEN"]`.
+
+    **Example**
+
+    ```hot
+    in("KEYPAIR_JWT", ::snowflake::auth/VALID_TOKEN_TYPES)  // true
+    ```
+    """
+}
+["KEYPAIR_JWT", "OAUTH", "PROGRAMMATIC_ACCESS_TOKEN"]
+
+FLOWS
+meta {
+    doc: """
+    Supported authentication flow names in default precedence order:
+    `["pat", "oauth", "oauth-refresh", "keypair-jwt"]`.
+
+    **Example**
+
+    ```hot
+    in("keypair-jwt", ::snowflake::auth/FLOWS)  // true
+    ```
+    """
+}
+["pat", "oauth", "oauth-refresh", "keypair-jwt"]
+
+DEFAULT_JWT_LIFETIME_SECONDS
+meta {
+    doc: """
+    Default RS256 key-pair JWT lifetime in seconds (59 minutes, safely
+    under Snowflake's 1-hour hard cap).
+
+    **Example**
+
+    ```hot
+    ::snowflake::auth/DEFAULT_JWT_LIFETIME_SECONDS  // 3540
+    ```
+    """
+}
+3540
+
+MAX_JWT_LIFETIME_SECONDS
+meta {
+    doc: """
+    Maximum JWT lifetime accepted by Snowflake key-pair authentication
+    (3600 seconds / 1 hour).
+
+    **Example**
+
+    ```hot
+    ::snowflake::auth/MAX_JWT_LIFETIME_SECONDS  // 3600
+    ```
+    """
+}
+3600
+
+DEFAULT_OAUTH_TTL_SECONDS
+meta {
+    doc: """
+    Fallback OAuth session cache TTL in seconds when `/oauth/token-request`
+    omits `expires_in` (540 seconds / 9 minutes; Snowflake OAuth access
+    tokens default to 10 minutes).
+
+    **Example**
+
+    ```hot
+    ::snowflake::auth/DEFAULT_OAUTH_TTL_SECONDS  // 540
+    ```
+    """
+}
+540
+
+EXPIRY_MARGIN_SECONDS
+meta {no-doc: true}
+60
+
+CACHE_KEY
+meta {no-doc: true}
+"snowflake.session.cache"
+
+USER_AGENT
+meta {no-doc: true}
+"hot-dev-snowflake/0.1.0"
+
+// Keys that define a per-call identity. Presence of any replaces context identity.
+IDENTITY_OPTS
+meta {no-doc: true}
+[
+  "pat",
+  "oauth-token",
+  "token",
+  "refresh-token",
+  "client-id",
+  "client-secret",
+  "user",
+  "private-key",
+  "public-key",
+  "public-key-fp"
+]
+
+// Keys that target a custom host or account; require per-call credentials.
+HOST_OPTS
+meta {no-doc: true}
+["base-url", "token-url", "account"]
+
+// Non-host keys that must never be explicitly passed as blank or null.
+STRICT_OPTS
+meta {no-doc: true}
+["flow", "token-type"]
+
+// All option keys recognized as auth / transport config (stripped from statement bodies).
+AUTH_OPT_KEYS
+meta {no-doc: true}
+[
+  "pat",
+  "oauth-token",
+  "token",
+  "token-type",
+  "refresh-token",
+  "client-id",
+  "client-secret",
+  "token-url",
+  "scope",
+  "user",
+  "private-key",
+  "public-key",
+  "public-key-fp",
+  "jwt-lifetime",
+  "account",
+  "base-url",
+  "flow",
+  "auth-method"
+]
+
+// ---------------------------------------------------------------------------
+// Pure string & URL helpers
+// ---------------------------------------------------------------------------
+
+is-blank-value
+meta {no-doc: true}
+fn (value: Any): Bool {
+  or(is-null(value), and(is-str(value), is-blank(value)))
+}
+
+non-blank
+meta {no-doc: true}
+fn (value: Any): Str? {
+  if(and(is-str(value), not(is-blank(value))), trim(value), null)
+}
+
+strip-trailing-slashes
+meta {no-doc: true}
+fn (url: Str): Str {
+  cond {
+    ends-with(url, "/") => { strip-trailing-slashes(slice(url, 0, sub(length(url), 1))) }
+    => { url }
+  }
+}
+
+strip-suffix-ci
+meta {no-doc: true}
+fn (text: Str, suffix: Str): Str {
+  cond {
+    ends-with(lowercase(text), lowercase(suffix)) => {
+      slice(text, 0, sub(length(text), length(suffix)))
+    }
+    => { text }
+  }
+}
+
+extract-account-stem
+meta {no-doc: true}
+fn (raw: Str): Str {
+  trimmed trim(raw)
+  no-scheme cond {
+    starts-with(lowercase(trimmed), "https://") => { slice(trimmed, 8) }
+    starts-with(lowercase(trimmed), "http://") => { slice(trimmed, 7) }
+    => { trimmed }
+  }
+
+  host first(split(first(split(first(split(no-scheme, "/")), "?")), "#"))
+  strip-suffix-ci(trim(host), ".snowflakecomputing.com")
+}
+
+normalize-url
+meta {
+    doc: """
+    Trim a Snowflake base URL, default the scheme to `https://`, and drop
+    trailing slashes.
+
+    **Example**
+
+    ```hot
+    ::snowflake::auth/normalize-url("myorg-myacct.snowflakecomputing.com/")
+    // "https://myorg-myacct.snowflakecomputing.com"
+    ```
+    """
+}
+fn (url: Str): Str {
+  trimmed trim(url)
+  with-scheme cond {
+    or(starts-with(lowercase(trimmed), "https://"), starts-with(lowercase(trimmed), "http://")) => { trimmed }
+    => { `https://${trimmed}` }
+  }
+
+  strip-trailing-slashes(with-scheme)
+}
+
+normalize-account-for-host
+meta {
+    doc: """
+    Normalize a Snowflake account identifier for the REST API hostname
+    (`https://{account}.snowflakecomputing.com`): strips any URL scheme,
+    path, or `.snowflakecomputing.com` suffix, converts to lowercase, and
+    replaces underscores (`_`) with hyphens (`-`) for RFC-compliant DNS
+    hostnames while preserving regional dots (e.g. `xy12345.us-east-2.aws`).
+    Returns an `Err` when blank.
+
+    **Example**
+
+    ```hot
+    ::snowflake::auth/normalize-account-for-host("MYORG-MY_ACCT")  // "myorg-my-acct"
+    ::snowflake::auth/normalize-account-for-host("xy12345.us-east-2.aws")  // "xy12345.us-east-2.aws"
+    ```
+    """
+}
+fn (account: Str): Str {
+  cond {
+    is-blank-value(account) => { err("snowflake: account identifier cannot be blank") }
+    => {
+      stem extract-account-stem(account)
+      cond {
+        is-blank(stem) => { err("snowflake: account identifier cannot be blank") }
+        => { join(split(lowercase(stem), "_"), "-") }
+      }
+    }
+  }
+}
+
+normalize-account-for-jwt
+meta {
+    doc: """
+    Normalize a Snowflake account identifier for key-pair JWT `iss` and
+    `sub` claims: strips any URL scheme, path, `.snowflakecomputing.com`,
+    `.privatelink`, and legacy region/cloud dot suffixes (e.g.
+    `xy12345.us-east-2.aws` -> `XY12345`), replaces underscores (`_`) with
+    hyphens (`-`) to match the normalized hostname, and uppercases the
+    result (`myorg-my_acct` -> `MYORG-MY-ACCT`). A replication identifier
+    (`<locator>-<external-id>.global`) keeps only the account locator, as
+    Snowflake's JWT sample does (`xy12345-ab67890.global` -> `XY12345`).
+    Returns an `Err` when blank.
+
+    **Example**
+
+    ```hot
+    ::snowflake::auth/normalize-account-for-jwt("myorg-my_acct")  // "MYORG-MY-ACCT"
+    ::snowflake::auth/normalize-account-for-jwt("xy12345.us-east-2.aws.snowflakecomputing.com")  // "XY12345"
+    ::snowflake::auth/normalize-account-for-jwt("xy12345-ab67890.global")  // "XY12345"
+    ```
+    """
+}
+fn (account: Str): Str {
+  cond {
+    is-blank-value(account) => { err("snowflake: account identifier cannot be blank") }
+    => {
+      stem extract-account-stem(account)
+        |> strip-suffix-ci(".privatelink")
+      is-global contains(lowercase(stem), ".global")
+      cond {
+        is-blank(stem) => { err("snowflake: account identifier cannot be blank") }
+        => {
+          no-dots if(contains(stem, "."), first(split(stem, ".")), stem)
+          // Replication identifiers are `<locator>-<external-id>.global`; like
+          // Snowflake's sql-api-generate-jwt.py sample, keep only the locator.
+          locator first(split(no-dots, "-"))
+          base if(and(is-global, not(is-blank(locator))), locator, no-dots)
+          cond {
+            is-blank(base) => { err("snowflake: account identifier cannot be blank") }
+            => { uppercase(join(split(base, "_"), "-")) }
+          }
+        }
+      }
+    }
+  }
+}
+
+account-base-url
+meta {
+    doc: """
+    Build the Snowflake SQL REST API base URL for an account identifier:
+    `https://{normalized-host}.snowflakecomputing.com`.
+
+    **Example**
+
+    ```hot
+    ::snowflake::auth/account-base-url("MYORG-MY_ACCT")
+    // "https://myorg-my-acct.snowflakecomputing.com"
+    ```
+    """
+}
+fn (account: Str): Str {
+  host normalize-account-for-host(account)
+  cond {
+    is-err(host) => { host }
+    => { `https://${host}.snowflakecomputing.com` }
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Public key SHA-256 fingerprint derivation (SPKI DER)
+// ---------------------------------------------------------------------------
+
+normalize-public-key-fp
+meta {
+    doc: """
+    Normalize a Snowflake RSA public key fingerprint to the
+    `SHA256:<base64>` form expected in JWT `iss` claims (matching
+    `RSA_PUBLIC_KEY_FP` from `DESCRIBE USER`). Accepts either a value
+    already prefixed with `SHA256:` or the bare base64 digest.
+
+    **Example**
+
+    ```hot
+    ::snowflake::auth/normalize-public-key-fp("SHA256:abc123=")  // "SHA256:abc123="
+    ::snowflake::auth/normalize-public-key-fp("abc123=")  // "SHA256:abc123="
+    ```
+    """
+}
+fn (fp: Str): Str {
+  cond {
+    is-blank-value(fp) => { err("snowflake: public-key-fp cannot be blank") }
+    => {
+      trimmed trim(fp)
+      cond {
+        starts-with(trimmed, "SHA256:") => {
+          rest-part trim(slice(trimmed, 7))
+          if(is-empty(rest-part), err("snowflake: public-key-fp is missing the digest after SHA256:"), `SHA256:${rest-part}`)
+        }
+
+        starts-with(lowercase(trimmed), "sha256:") => {
+          rest-part trim(slice(trimmed, 7))
+          if(is-empty(rest-part), err("snowflake: public-key-fp is missing the digest after SHA256:"), `SHA256:${rest-part}`)
+        }
+        => { `SHA256:${trimmed}` }
+      }
+    }
+  }
+}
+
+public-key-fingerprint
+meta {
+    doc: """
+    Compute Snowflake's `SHA256:<base64>` fingerprint from an X.509 SPKI
+    public key in PEM format (`-----BEGIN PUBLIC KEY-----`) or raw base64
+    DER SPKI string (the value stored in `ALTER USER ... SET RSA_PUBLIC_KEY`).
+    Equivalent to `openssl pkey -pubin -outform DER | openssl dgst -sha256 -binary | openssl enc -base64`.
+
+    Rejects private keys and PKCS#1 (`BEGIN RSA PUBLIC KEY`) keys with an
+    `Err`.
+
+    **Example**
+
+    ```hot
+    fp ::snowflake::auth/public-key-fingerprint(public-key-pem)
+    starts-with(fp, "SHA256:")  // true
+    ```
+    """
+}
+fn (pem: Str): Str {
+  cond {
+    is-blank-value(pem) => { err("snowflake: public key PEM cannot be blank") }
+    contains(pem, "PRIVATE KEY") => {
+      err("snowflake: expected an X.509 SPKI public key (BEGIN PUBLIC KEY), not a private key")
+    }
+
+    contains(pem, "BEGIN RSA PUBLIC KEY") => {
+      err("snowflake: expected an X.509 SPKI public key (BEGIN PUBLIC KEY), not PKCS#1 RSA PUBLIC KEY")
+    }
+    => {
+      stripped pem
+        |> ::re/replace-all("-----BEGIN PUBLIC KEY-----", "")
+        |> ::re/replace-all("-----END PUBLIC KEY-----", "")
+        |> ::re/replace-all("\\s+", "")
+      cond {
+        is-empty(stripped) => { err("snowflake: public key PEM has no base64 body") }
+        => {
+          der ::b64/decode(stripped)
+          cond {
+            is-err(der) => { err("snowflake: public key PEM is not valid base64") }
+            eq(length(der), 0) => { err("snowflake: public key DER is empty") }
+            => {
+              digest-bytes ::hex/decode(::hash/sha256(der))
+              `SHA256:${::b64/encode(digest-bytes)}`
+            }
+          }
+        }
+      }
+    }
+  }
+}
+
+resolve-fingerprint
+meta {no-doc: true}
+fn (public-key: Str?, public-key-fp: Str?): Str {
+  cond {
+    not(is-blank-value(public-key-fp)) => { normalize-public-key-fp(public-key-fp) }
+    not(is-blank-value(public-key)) => { public-key-fingerprint(public-key) }
+    => { err("snowflake: either public-key (SPKI PEM) or public-key-fp (SHA256:...) is required for keypair-jwt") }
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Context & credential resolution
+// ---------------------------------------------------------------------------
+
+config
+meta {
+    ctx: {
+        "snowflake.account": {required: false, secret: false},
+        "snowflake.base.url": {required: false, secret: false},
+        "snowflake.auth.flow": {required: false, secret: false},
+        "snowflake.pat": {required: false},
+        "snowflake.oauth.token": {required: false},
+        "snowflake.oauth.refresh.token": {required: false},
+        "snowflake.oauth.client.id": {required: false, secret: false},
+        "snowflake.oauth.client.secret": {required: false},
+        "snowflake.oauth.token.url": {required: false, secret: false},
+        "snowflake.user": {required: false, secret: false},
+        "snowflake.private.key": {required: false},
+        "snowflake.public.key": {required: false, secret: false},
+        "snowflake.public.key.fp": {required: false, secret: false},
+        "snowflake.database": {required: false, secret: false},
+        "snowflake.schema": {required: false, secret: false},
+        "snowflake.warehouse": {required: false, secret: false},
+        "snowflake.role": {required: false, secret: false}
+    },
+    doc: """
+    Read Snowflake auth and default execution settings from Context
+    Variables into a Map keyed by context variable name (`"snowflake.*"`).
+
+    **Example**
+
+    ```hot
+    cfg ::snowflake::auth/config()
+    get(cfg, "snowflake.account")
+    ```
+    """
+}
+fn (): Map {
+  {
+    "snowflake.account": ::ctx/get("snowflake.account"),
+    "snowflake.base.url": ::ctx/get("snowflake.base.url"),
+    "snowflake.auth.flow": ::ctx/get("snowflake.auth.flow"),
+    "snowflake.pat": ::ctx/get("snowflake.pat"),
+    "snowflake.oauth.token": ::ctx/get("snowflake.oauth.token"),
+    "snowflake.oauth.refresh.token": ::ctx/get("snowflake.oauth.refresh.token"),
+    "snowflake.oauth.client.id": ::ctx/get("snowflake.oauth.client.id"),
+    "snowflake.oauth.client.secret": ::ctx/get("snowflake.oauth.client.secret"),
+    "snowflake.oauth.token.url": ::ctx/get("snowflake.oauth.token.url"),
+    "snowflake.user": ::ctx/get("snowflake.user"),
+    "snowflake.private.key": ::ctx/get("snowflake.private.key"),
+    "snowflake.public.key": ::ctx/get("snowflake.public.key"),
+    "snowflake.public.key.fp": ::ctx/get("snowflake.public.key.fp"),
+    "snowflake.database": ::ctx/get("snowflake.database"),
+    "snowflake.schema": ::ctx/get("snowflake.schema"),
+    "snowflake.warehouse": ::ctx/get("snowflake.warehouse"),
+    "snowflake.role": ::ctx/get("snowflake.role")
+  }
+}
+
+ctx-field
+meta {no-doc: true}
+fn (ctx-values: Map, ctx-key: Str, short-key: Str): Any {
+  if(in(ctx-key, keys(ctx-values)), get(ctx-values, ctx-key), get(ctx-values, short-key))
+}
+
+blank-option
+meta {no-doc: true}
+fn (opts: Map, names: Vec): Str? {
+  find-first(names, (name) { and(in(name, keys(opts)), is-blank-value(get(opts, name))) })
+}
+
+has-identity
+meta {
+    doc: """
+    True when `opts` carries per-call credentials of its own (`pat`,
+    `oauth-token`, `token`, `refresh-token`, `client-id`, `client-secret`,
+    `user`, `private-key`, `public-key`, or `public-key-fp`).
+
+    **Example**
+
+    ```hot
+    ::snowflake::auth/has-identity({pat: "ver:1-..."})  // true
+    ::snowflake::auth/has-identity({warehouse: "COMPUTE_WH"})  // false
+    ```
+    """
+}
+fn (opts: Map): Bool {
+  some(IDENTITY_OPTS, (name) { not(is-blank-value(get(opts, name))) })
+}
+
+auth-opts
+meta {
+    doc: """
+    Keep only auth and transport option keys from `opts` so follow-up
+    partition requests forward per-call credentials without leaking
+    statement-specific options such as `request-id` or `bindings`.
+
+    **Example**
+
+    ```hot
+    ::snowflake::auth/auth-opts({pat: "p1", account: "a1", warehouse: "WH", request-id: "uuid"})
+    // {pat: "p1", account: "a1"}
+    ```
+    """
+}
+fn (opts: Map): Map {
+  filter-keys(untype(opts), (k) { in(k, AUTH_OPT_KEYS) })
+}
+
+mark-credentials
+meta {
+    doc: """
+    Mask every secret credential in `opts` in this run's call records via
+    `::hot::ctx/mark-secret`. Called before resolving or sending any
+    per-call credentials. Returns `null`.
+
+    **Example**
+
+    ```hot
+    ::snowflake::auth/mark-credentials({pat: "ver:1-secret"})
+    ```
+    """
+}
+fn (opts: Map): Any {
+  ::ctx/mark-secret([
+    get(opts, "pat"),
+    get(opts, "oauth-token"),
+    get(opts, "token"),
+    get(opts, "refresh-token"),
+    get(opts, "client-secret"),
+    get(opts, "private-key")
+  ])
+  null
+}
+
+select-flow
+meta {
+    doc: """
+    Choose the auth flow for a normalized credential Map: an explicit
+    `flow` wins, else a pre-minted `token` maps to its `token-type` (or
+    `oauth`), else the first present among `pat`, `oauth-token`,
+    `refresh-token`, `private-key`. Returns `null` if none is configured,
+    or `Err` for an unknown explicit flow.
+
+    **Example**
+
+    ```hot
+    ::snowflake::auth/select-flow({pat: "ver:1-abc"})  // "pat"
+    ::snowflake::auth/select-flow({private-key: "pem"})  // "keypair-jwt"
+    ::snowflake::auth/select-flow({})  // null
+    ```
+    """
+}
+fn (cfg: Map): Any {
+  explicit get(cfg, "flow")
+  cond {
+    not(is-blank-value(explicit)) => {
+      cond {
+        in(explicit, FLOWS) => { explicit }
+        => { err(`snowflake: unknown auth flow '${explicit}' (use ${join(FLOWS, ", ")})`) }
+      }
+    }
+
+    not(is-blank-value(get(cfg, "token"))) => { "token" }
+    not(is-blank-value(get(cfg, "pat"))) => { "pat" }
+    not(is-blank-value(get(cfg, "oauth-token"))) => { "oauth" }
+    not(is-blank-value(get(cfg, "refresh-token"))) => { "oauth-refresh" }
+    not(is-blank-value(get(cfg, "private-key"))) => { "keypair-jwt" }
+    => { null }
+  }
+}
+
+missing-for-flow
+meta {
+    doc: """
+    List missing required field names for `flow` given a config Map. When
+    `from-opts` is true, returns `opts` key names; otherwise returns
+    `snowflake.*` context variable names. Empty when complete.
+
+    **Example**
+
+    ```hot
+    ::snowflake::auth/missing-for-flow("keypair-jwt", {account: "org-acct", user: "SVC"}, true)
+    // ["private-key", "public-key (or public-key-fp)"]
+    ```
+    """
+}
+fn
+(flow: Str, cfg: Map): Vec {
+  missing-for-flow(flow, cfg, false)
+},
+(flow: Str, cfg: Map, from-opts: Bool): Vec {
+  has-host or(not(is-blank-value(get(cfg, "account"))), not(is-blank-value(get(cfg, "base-url"))))
+  host-missing cond {
+    eq(flow, "keypair-jwt") => {
+      if(is-blank-value(get(cfg, "account")), [if(from-opts, "account", "snowflake.account")], [])
+    }
+
+    has-host => { [] }
+    => { [if(from-opts, "account (or base-url)", "snowflake.account")] }
+  }
+
+  required cond {
+    eq(flow, "token") => { {"token": "token"} }
+    and(eq(flow, "pat"), from-opts) => { {"pat": "pat"} }
+    eq(flow, "pat") => { {"pat": "snowflake.pat"} }
+    and(eq(flow, "oauth"), from-opts) => { {"oauth-token": "oauth-token"} }
+    eq(flow, "oauth") => { {"oauth-token": "snowflake.oauth.token"} }
+    and(eq(flow, "oauth-refresh"), from-opts) => {
+      {"client-id": "client-id", "refresh-token": "refresh-token"}
+    }
+
+    eq(flow, "oauth-refresh") => {
+      {"client-id": "snowflake.oauth.client.id", "refresh-token": "snowflake.oauth.refresh.token"}
+    }
+
+    from-opts => { {"user": "user", "private-key": "private-key"} }
+    => { {"user": "snowflake.user", "private-key": "snowflake.private.key"} }
+  }
+
+  missing-req vals(filter-keys(required, (k) { is-blank-value(get(cfg, k)) }))
+  missing-pub cond {
+    ne(flow, "keypair-jwt") => { [] }
+    and(is-blank-value(get(cfg, "public-key")), is-blank-value(get(cfg, "public-key-fp"))) => {
+      [if(from-opts, "public-key (or public-key-fp)", "snowflake.public.key (or snowflake.public.key.fp)")]
+    }
+    => { [] }
+  }
+
+  concat(host-missing, missing-req, missing-pub)
+}
+
+resolve-token-type
+meta {no-doc: true}
+fn (flow: Str, explicit-type: Str?): Str {
+  cond {
+    is-some(explicit-type) => {
+      upper uppercase(explicit-type)
+      if(in(upper, VALID_TOKEN_TYPES), upper, err(`snowflake: unknown token-type '${explicit-type}' (use ${join(VALID_TOKEN_TYPES, ", ")})`))
+    }
+
+    eq(flow, "token") => { "OAUTH" }
+    => { get(TOKEN_TYPES, flow) }
+  }
+}
+
+resolve-from
+meta {
+    doc: """
+    Pure credential and configuration resolver: merges per-call `opts` over
+    `ctx-values` (a Map of `"snowflake.*"` context variables or short keys).
+
+    Security guarantees:
+    - Any explicit credential, host (`base-url`, `token-url`, `account`),
+      `flow`, or `token-type` in `opts` that is blank or null returns `Err`
+      (never falls back to context).
+    - Per-call `base-url`, `token-url`, or `account` requires per-call
+      credentials in the same `opts` so context secrets are never sent to a
+      custom host or different Snowflake account.
+    - When `opts` supplies credentials, the entire credential identity
+      comes from `opts` (never mixed with context tokens, keys, or user).
+
+    **Example**
+
+    ```hot
+    resolved ::snowflake::auth/resolve-from(
+      {account: "MYORG-MY_ACCT", pat: "ver:1-secret"},
+      {}
+    )
+    resolved.flow  // "pat"
+    resolved.base-url  // "https://myorg-my-acct.snowflakecomputing.com"
+    resolved.token-type  // "PROGRAMMATIC_ACCESS_TOKEN"
+    ```
+    """
+}
+fn (opts: Map, ctx-values: Map): Map {
+  o untype(opts)
+  c untype(ctx-values)
+  blank blank-option(o, [...IDENTITY_OPTS, ...HOST_OPTS, ...STRICT_OPTS])
+  host-key find-first(HOST_OPTS, (name) { in(name, keys(o)) })
+  per-call has-identity(o)
+  cond {
+    is-some(blank) => {
+      err(`snowflake: ${blank} is in the call's opts but is blank or null. Pass a value, or leave ${blank} out.`)
+    }
+
+    and(is-some(host-key), not(per-call)) => {
+      err(`snowflake: ${host-key} is in the call's opts without a credential. Pass pat, oauth-token, refresh-token, or private-key with it. Context credentials are never sent to a per-call host.`)
+    }
+    => {
+      account cond {
+        per-call => { or(non-blank(get(o, "account")), if(is-some(non-blank(get(o, "base-url"))), null, non-blank(ctx-field(c, "snowflake.account", "account")))) }
+        => { non-blank(ctx-field(c, "snowflake.account", "account")) }
+      }
+
+      raw-base-url cond {
+        per-call => { non-blank(get(o, "base-url")) }
+        => { non-blank(ctx-field(c, "snowflake.base.url", "base-url")) }
+      }
+
+      raw-token-url cond {
+        per-call => { non-blank(get(o, "token-url")) }
+        => { non-blank(ctx-field(c, "snowflake.oauth.token.url", "token-url")) }
+      }
+
+      identity cond {
+        per-call => {
+          {
+            account: account,
+            base-url: raw-base-url,
+            token-url: raw-token-url,
+            pat: non-blank(get(o, "pat")),
+            oauth-token: non-blank(get(o, "oauth-token")),
+            token: non-blank(get(o, "token")),
+            token-type: non-blank(get(o, "token-type")),
+            refresh-token: non-blank(get(o, "refresh-token")),
+            client-id: non-blank(get(o, "client-id")),
+            client-secret: non-blank(get(o, "client-secret")),
+            user: non-blank(get(o, "user")),
+            private-key: non-blank(get(o, "private-key")),
+            public-key: non-blank(get(o, "public-key")),
+            public-key-fp: non-blank(get(o, "public-key-fp")),
+            flow: if(is-some(non-blank(get(o, "token"))), null, non-blank(get(o, "flow")))
+          }
+        }
+        => {
+          {
+            account: account,
+            base-url: raw-base-url,
+            token-url: raw-token-url,
+            pat: non-blank(ctx-field(c, "snowflake.pat", "pat")),
+            oauth-token: non-blank(ctx-field(c, "snowflake.oauth.token", "oauth-token")),
+            token: null,
+            token-type: non-blank(get(o, "token-type")),
+            refresh-token: non-blank(ctx-field(c, "snowflake.oauth.refresh.token", "refresh-token")),
+            client-id: non-blank(ctx-field(c, "snowflake.oauth.client.id", "client-id")),
+            client-secret: non-blank(ctx-field(c, "snowflake.oauth.client.secret", "client-secret")),
+            user: non-blank(ctx-field(c, "snowflake.user", "user")),
+            private-key: non-blank(ctx-field(c, "snowflake.private.key", "private-key")),
+            public-key: non-blank(ctx-field(c, "snowflake.public.key", "public-key")),
+            public-key-fp: non-blank(ctx-field(c, "snowflake.public.key.fp", "public-key-fp")),
+            flow: or(non-blank(get(o, "flow")), non-blank(ctx-field(c, "snowflake.auth.flow", "flow")))
+          }
+        }
+      }
+
+      flow select-flow(identity)
+      missing if(or(is-err(flow), is-null(flow)), [], missing-for-flow(flow, identity, per-call))
+      cond {
+        is-err(flow) => { flow }
+        and(is-null(flow), per-call) => {
+          err("snowflake: the call's opts have no complete credential. Pass pat, oauth-token, refresh-token + client-id, or user + private-key + public-key/public-key-fp.")
+        }
+
+        is-null(flow) => {
+          err("snowflake: no credentials configured. Set snowflake.pat, snowflake.oauth.token, snowflake.oauth.refresh.token + snowflake.oauth.client.id, or snowflake.user + snowflake.private.key + snowflake.public.key in Context Variables, or pass them in opts.")
+        }
+
+        not(is-empty(missing)) => {
+          loc if(per-call, " in the call's opts", " in Context Variables")
+          err(`snowflake: the ${flow} flow is missing ${join(missing, ", ")}${loc}.`)
+        }
+        => {
+          base-url cond {
+            is-some(raw-base-url) => { normalize-url(raw-base-url) }
+            => { account-base-url(account) }
+          }
+
+          token-type resolve-token-type(flow, identity.token-type)
+          jwt-lifetime or(get(o, "jwt-lifetime"), DEFAULT_JWT_LIFETIME_SECONDS)
+          cond {
+            is-err(base-url) => { base-url }
+            is-err(token-type) => { token-type }
+            => {
+              {
+                ...identity,
+                flow: flow,
+                token-type: token-type,
+                base-url: base-url,
+                token-url: if(is-some(raw-token-url), normalize-url(raw-token-url), `${base-url}/oauth/token-request`),
+                scope: non-blank(get(o, "scope")),
+                auth-method: non-blank(get(o, "auth-method")),
+                jwt-lifetime: jwt-lifetime,
+                database: or(non-blank(get(o, "database")), if(per-call, null, non-blank(ctx-field(c, "snowflake.database", "database")))),
+                schema: or(non-blank(get(o, "schema")), if(per-call, null, non-blank(ctx-field(c, "snowflake.schema", "schema")))),
+                warehouse: or(non-blank(get(o, "warehouse")), if(per-call, null, non-blank(ctx-field(c, "snowflake.warehouse", "warehouse")))),
+                role: or(non-blank(get(o, "role")), if(per-call, null, non-blank(ctx-field(c, "snowflake.role", "role")))),
+                per-call: per-call
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+}
+
+resolve
+meta {
+    doc: """
+    Resolve Snowflake credentials and defaults for one call from `opts`
+    over Context Variables (see `resolve-from`). Marks all credentials in
+    `opts` and context as secrets via `::hot::ctx/mark-secret` and never
+    writes to context.
+
+    **Example**
+
+    ```hot
+    creds ::snowflake::auth/resolve({account: "myorg-myacct", pat: "ver:1-secret"})
+    creds.base-url  // "https://myorg-myacct.snowflakecomputing.com"
+    ```
+    """
+}
+fn
+(): Map {
+  resolve({})
+},
+(opts: Map): Map {
+  o untype(opts)
+  mark-credentials(o)
+  cfg config()
+  ::ctx/mark-secret([
+    get(cfg, "snowflake.pat"),
+    get(cfg, "snowflake.oauth.token"),
+    get(cfg, "snowflake.oauth.refresh.token"),
+    get(cfg, "snowflake.oauth.client.secret"),
+    get(cfg, "snowflake.private.key")
+  ])
+  resolve-from(o, cfg)
+}
+
+is-configured
+meta {
+    doc: """
+    True when Context Variables hold a complete credential set for at least
+    one Snowflake auth flow. Used by integration tests to skip cleanly when
+    credentials are absent.
+
+    **Example**
+
+    ```hot
+    if(::snowflake::auth/is-configured(), ::snowflake::statements/query("SELECT 1"), null)
+    ```
+    """
+}
+fn (): Bool {
+  not(is-err(resolve-from({}, config())))
+}
+
+// ---------------------------------------------------------------------------
+// Key-Pair JWT (RS256)
+// ---------------------------------------------------------------------------
+
+build-jwt-claims
+meta {
+    doc: """
+    Build Snowflake key-pair JWT claims (`iss`, `sub`, `iat`, `exp`):
+    - `sub`: `{ACCOUNT_UPPER}.{USER_UPPER}`
+    - `iss`: `{ACCOUNT_UPPER}.{USER_UPPER}.SHA256:{public-key-fp}`
+    - `iat` / `exp`: Unix epoch seconds (default lifetime 3540s, max 3600s)
+
+    `public-key-or-fp` may be an X.509 SPKI PEM (`-----BEGIN PUBLIC KEY-----`),
+    a `SHA256:<base64>` fingerprint, or a bare base64 SHA-256 digest.
+    Optional `opts`: `now` (epoch seconds), `expires-in` (1..3600).
+
+    **Example**
+
+    ```hot
+    claims ::snowflake::auth/build-jwt-claims(
+      "myorg-my_acct",
+      "svc_user",
+      "SHA256:abc123=",
+      {now: 1700000000}
+    )
+    claims.sub  // "MYORG-MY-ACCT.SVC_USER"
+    claims.iss  // "MYORG-MY-ACCT.SVC_USER.SHA256:abc123="
+    ```
+    """
+}
+fn
+(account: Str, user: Str, public-key-or-fp: Str): Map {
+  build-jwt-claims(account, user, public-key-or-fp, {})
+},
+(account: Str, user: Str, public-key-or-fp: Str, opts: Map): Map {
+  o untype(opts)
+  acct normalize-account-for-jwt(account)
+  u non-blank(user)
+  fp cond {
+    is-blank-value(public-key-or-fp) => {
+      err("snowflake: public key PEM or SHA256 fingerprint is required for JWT claims")
+    }
+
+    contains(public-key-or-fp, "BEGIN ") => { public-key-fingerprint(public-key-or-fp) }
+    => { normalize-public-key-fp(public-key-or-fp) }
+  }
+
+  now or(get(o, "now"), ::jwt/now-seconds())
+  lifetime or(get(o, "expires-in"), DEFAULT_JWT_LIFETIME_SECONDS)
+  cond {
+    is-err(acct) => { acct }
+    is-null(u) => { err("snowflake: user is required to build JWT claims") }
+    is-err(fp) => { fp }
+    or(not(is-int(lifetime)), lte(lifetime, 0), gt(lifetime, MAX_JWT_LIFETIME_SECONDS)) => {
+      err(`snowflake: JWT lifetime must be between 1 and ${MAX_JWT_LIFETIME_SECONDS} seconds`)
+    }
+    => {
+      qualified `${acct}.${uppercase(u)}`
+      {
+        iss: `${qualified}.${fp}`,
+        sub: qualified,
+        iat: now,
+        exp: add(now, lifetime)
+      }
+    }
+  }
+}
+
+sign-jwt
+meta {
+    doc: """
+    Build and sign an `RS256` key-pair JWT for Snowflake SQL REST API v2
+    using `account`, `user`, RSA `private-key` (PEM), and `public-key-or-fp`
+    (SPKI PEM or `SHA256:...` fingerprint). Optional `opts`: `now`,
+    `expires-in` (1..3600). Marks `private-key` and the signed token as
+    secrets via `::hot::ctx/mark-secret`.
+
+    **Example**
+
+    ```hot
+    jwt ::snowflake::auth/sign-jwt(
+      "myorg-myacct",
+      "svc_user",
+      ::hot::ctx/get("snowflake.private.key"),
+      ::hot::ctx/get("snowflake.public.key")
+    )
+    ```
+    """
+}
+fn
+(account: Str, user: Str, private-key: Str, public-key-or-fp: Str): Str {
+  sign-jwt(account, user, private-key, public-key-or-fp, {})
+},
+(account: Str, user: Str, private-key: Str, public-key-or-fp: Str, opts: Map): Str {
+  ::ctx/mark-secret(private-key)
+  cond {
+    is-blank-value(private-key) => { err("snowflake: private-key is required to sign a JWT") }
+    => {
+      claims build-jwt-claims(account, user, public-key-or-fp, opts)
+      cond {
+        is-err(claims) => { claims }
+        => {
+          signed ::jwt/sign(claims, private-key, "RS256")
+          match signed {
+            Result.Err => { signed }
+            _ => { ::ctx/mark-secret(signed) }
+          }
+        }
+      }
+    }
+  }
+}
+
+auth-headers
+meta {
+    doc: """
+    Build the Snowflake SQL REST API v2 authentication headers:
+    `Authorization: Bearer <token>` and
+    `X-Snowflake-Authorization-Token-Type: <token-type>`.
+    Accepts either `(token, token-type)` or a resolved session Map
+    `{token, token-type}`. Marks `token` as a secret.
+
+    **Example**
+
+    ```hot
+    ::snowflake::auth/auth-headers("tok-123", "PROGRAMMATIC_ACCESS_TOKEN")
+    // {Authorization: "Bearer tok-123", "X-Snowflake-Authorization-Token-Type": "PROGRAMMATIC_ACCESS_TOKEN"}
+    ```
+    """
+}
+fn
+(session-map: Map): Map {
+  s untype(session-map)
+  auth-headers(or(get(s, "token"), ""), or(get(s, "token-type"), "OAUTH"))
+},
+(token: Str, token-type: Str): Map {
+  ::ctx/mark-secret(token)
+  t non-blank(token)
+  tt resolve-token-type("token", non-blank(token-type))
+  cond {
+    is-null(t) => { err("snowflake: bearer token cannot be blank") }
+    is-err(tt) => { tt }
+    => {
+      {
+        Authorization: `Bearer ${t}`,
+        "X-Snowflake-Authorization-Token-Type": tt
+      }
+    }
+  }
+}
+
+// ---------------------------------------------------------------------------
+// OAuth 2.0 (Snowflake OAuth & External OAuth refresh flow)
+// ---------------------------------------------------------------------------
+
+basic-auth-header
+meta {
+    doc: """
+    Build RFC 6749 HTTP Basic authorization header for Snowflake
+    `/oauth/token-request`: `Basic base64(urlencode(client-id):urlencode(client-secret))`.
+    Marks `client-secret` as a secret in call records.
+
+    **Example**
+
+    ```hot
+    ::snowflake::auth/basic-auth-header("cid", "csec")
+    // "Basic Y2lkOmNzZWM="
+    ```
+    """
+}
+fn (client-id: Str, client-secret: Str): Str {
+  ::ctx/mark-secret(client-secret)
+  encoded ::ctx/mark-secret(`${::uri/encode(client-id)}:${::uri/encode(client-secret)}`)
+  `Basic ${::b64/encode(Bytes(encoded))}`
+}
+
+oauth-authorize-url
+meta {
+    doc: """
+    Build a Snowflake OAuth 2.0 authorization redirect URL
+    (`https://{account}.snowflakecomputing.com/oauth/authorize`). Required
+    in `params`: `account` (or `base-url`), `client-id`, and `redirect-uri`.
+    Optional: `scope` (e.g. `"refresh_token session:role:ANALYST"`),
+    `state`, `code-challenge` (PKCE S256), `extra`.
+
+    **Example**
+
+    ```hot
+    ::snowflake::auth/oauth-authorize-url({
+      account: "myorg-myacct",
+      client-id: "cid-1",
+      redirect-uri: "https://app.example.com/cb",
+      scope: "refresh_token"
+    })
+    ```
+    """
+}
+fn (params: Map): Str {
+  p untype(params)
+  cid non-blank(get(p, "client-id"))
+  redirect-uri non-blank(get(p, "redirect-uri"))
+  raw-base non-blank(get(p, "base-url"))
+  acct non-blank(get(p, "account"))
+  base cond {
+    is-some(raw-base) => { normalize-url(raw-base) }
+    is-some(acct) => { account-base-url(acct) }
+    => { err("snowflake: account or base-url is required to build an OAuth authorization URL") }
+  }
+
+  cond {
+    is-err(base) => { base }
+    is-null(cid) => { err("snowflake: client-id is required to build an OAuth authorization URL") }
+    is-null(redirect-uri) => { err("snowflake: redirect-uri is required to build an OAuth authorization URL") }
+    => {
+      ::oauth2/authorize-url(filter-vals({
+        authorize-url: `${base}/oauth/authorize`,
+        client-id: cid,
+        redirect-uri: redirect-uri,
+        scope: non-blank(get(p, "scope")),
+        state: non-blank(get(p, "state")),
+        code-challenge: non-blank(get(p, "code-challenge")),
+        extra: get(p, "extra")
+      }, is-some))
+    }
+  }
+}
+
+build-oauth-refresh-request
+meta {
+    doc: """
+    Build (without sending) the `POST /oauth/token-request` `HttpRequest`
+    for refreshing a Snowflake OAuth access token. Confidential clients
+    (`client-secret` set) use `client_secret_basic` HTTP Basic auth by
+    default (or `client_secret_post` when `auth-method: "post"`); public
+    clients send `client_id` in the form body.
+
+    **Example**
+
+    ```hot
+    req ::snowflake::auth/build-oauth-refresh-request({
+      account: "myorg-myacct",
+      client-id: "cid-1",
+      client-secret: "sec-1",
+      refresh-token: "rt-1"
+    })
+    req.url  // "https://myorg-myacct.snowflakecomputing.com/oauth/token-request"
+    ```
+    """
+}
+fn (params: Map): HttpRequest {
+  p untype(params)
+  mark-credentials(p)
+  cid non-blank(get(p, "client-id"))
+  rt non-blank(get(p, "refresh-token"))
+  secret non-blank(get(p, "client-secret"))
+  raw-token-url non-blank(get(p, "token-url"))
+  raw-base non-blank(get(p, "base-url"))
+  acct non-blank(get(p, "account"))
+  token-url cond {
+    is-some(raw-token-url) => { normalize-url(raw-token-url) }
+    is-some(raw-base) => { `${normalize-url(raw-base)}/oauth/token-request` }
+    is-some(acct) => {
+      b account-base-url(acct)
+      if(is-err(b), b, `${b}/oauth/token-request`)
+    }
+    => { err("snowflake: account, base-url, or token-url is required to refresh an OAuth token") }
+  }
+
+  cond {
+    is-err(token-url) => { token-url }
+    is-null(cid) => { err("snowflake: client-id is required to refresh an OAuth token") }
+    is-null(rt) => { err("snowflake: refresh-token is required to refresh an OAuth token") }
+    => {
+      use-post eq(lowercase(or(non-blank(get(p, "auth-method")), "basic")), "post")
+      use-basic and(is-some(secret), not(use-post))
+      base-headers {
+        Content-Type: "application/x-www-form-urlencoded",
+        Accept: "application/json",
+        User-Agent: USER_AGENT
+      }
+
+      headers if(use-basic, assoc(base-headers, "Authorization", basic-auth-header(cid, secret)), base-headers)
+      body-map cond {
+        use-basic => {
+          filter-vals({
+            grant_type: "refresh_token",
+            refresh_token: rt,
+            scope: non-blank(get(p, "scope"))
+          }, is-some)
+        }
+        => {
+          ::oauth2/build-refresh-body(filter-vals({
+            client-id: cid,
+            client-secret: secret,
+            refresh-token: rt,
+            scope: non-blank(get(p, "scope"))
+          }, is-some))
+        }
+      }
+
+      HttpRequest({
+        method: "POST",
+        url: token-url,
+        headers: headers,
+        body: ::uri/encode-query(body-map)
+      })
+    }
+  }
+}
+
+refresh-oauth-token
+meta {
+    doc: """
+    `POST /oauth/token-request` - Refresh a Snowflake OAuth 2.0 access
+    token using a `refresh-token`. Returns `{access_token, token_type,
+    expires_in, ...}` (tokens masked via `::oauth2/token-result`) or an
+    `Err`.
+
+    **Example**
+
+    ```hot
+    tokens ::snowflake::auth/refresh-oauth-token({
+      account: "myorg-myacct",
+      client-id: ::hot::ctx/get("snowflake.oauth.client.id"),
+      client-secret: ::hot::ctx/get("snowflake.oauth.client.secret"),
+      refresh-token: ::hot::ctx/get("snowflake.oauth.refresh.token")
+    })
+    tokens.access_token
+    ```
+    """
+}
+fn (params: Map): Map {
+  req build-oauth-refresh-request(params)
+  cond {
+    is-err(req) => { req }
+    => { ::oauth2/token-result(::http/request(req)) }
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Per-run session caching & acquisition
+// ---------------------------------------------------------------------------
+
+session-expiry
+meta {
+    doc: """
+    Compute cached session expiry epoch seconds from a token response's
+    `expires_in` (or `default-ttl`), subtracting 60 seconds of clock-skew
+    margin.
+
+    **Example**
+
+    ```hot
+    ::snowflake::auth/session-expiry({expires_in: 600}, 1000, 540)  // 1540
+    ```
+    """
+}
+fn (tokens: Map, now: Int, default-ttl: Int): Int {
+  expires-in get(tokens, "expires_in")
+  lifetime cond {
+    is-int(expires-in) => { expires-in }
+    and(is-str(expires-in), ::re/is-match(trim(expires-in), "^[0-9]{1,12}$")) => { Int(trim(expires-in)) }
+    => { default-ttl }
+  }
+
+  sub(add(now, lifetime), EXPIRY_MARGIN_SECONDS)
+}
+
+fingerprint
+meta {
+    doc: """
+    SHA-256 fingerprint of a resolved auth config so cached JWT and
+    OAuth-refresh sessions are strictly isolated per credential set and
+    never embed raw secrets.
+
+    **Example**
+
+    ```hot
+    length(::snowflake::auth/fingerprint({flow: "keypair-jwt", account: "org-acct", user: "SVC"}))  // 64
+    ```
+    """
+}
+fn (cfg: Map): Str {
+  parts map([
+    "flow",
+    "account",
+    "base-url",
+    "token-url",
+    "user",
+    "private-key",
+    "public-key",
+    "public-key-fp",
+    "client-id",
+    "client-secret",
+    "refresh-token",
+    "scope",
+    "auth-method"
+  ], (k) { Str(or(get(cfg, k), "")) })
+  ::hash/sha256(join(parts, "\n"))
+}
+
+cache-key
+meta {
+    doc: """
+    The context key used to store a cached session for a credentials
+    fingerprint.
+
+    **Example**
+
+    ```hot
+    ::snowflake::auth/cache-key("abc")  // "snowflake.session.cache.abc"
+    ```
+    """
+}
+fn (fp: Str): Str {
+  `${CACHE_KEY}.${fp}`
+}
+
+cached-session
+meta {
+    doc: """
+    Return the cached session for `fp` when present and not expired at
+    `now` (epoch seconds), else `null`.
+
+    **Example**
+
+    ```hot
+    cache {fingerprint: "abc", expires-at: 2000, session: {token: "t"}}
+    ::snowflake::auth/cached-session(cache, "abc", 1000).token  // "t"
+    ::snowflake::auth/cached-session(cache, "abc", 3000)  // null
+    ```
+    """
+}
+fn (cache: Any, fp: Str, now: Int): Any {
+  cond {
+    not(is-map(cache)) => { null }
+    ne(get(cache, "fingerprint"), fp) => { null }
+    and(is-some(get(cache, "expires-at")), gte(now, get(cache, "expires-at"))) => { null }
+    => { get(cache, "session") }
+  }
+}
+
+build-session-record
+meta {no-doc: true}
+fn (cfg: Map, token: Str, expires-at: Int?): Map {
+  {
+    token: ::ctx/mark-secret(token),
+    token-type: cfg.token-type,
+    base-url: cfg.base-url,
+    account: cfg.account,
+    flow: cfg.flow,
+    database: cfg.database,
+    schema: cfg.schema,
+    warehouse: cfg.warehouse,
+    role: cfg.role,
+    expires-at: expires-at
+  }
+}
+
+mint-session
+meta {no-doc: true}
+fn (cfg: Map): Map {
+  flow cfg.flow
+  cond {
+    eq(flow, "token") => { build-session-record(cfg, cfg.token, null) }
+    eq(flow, "pat") => { build-session-record(cfg, cfg.pat, null) }
+    eq(flow, "oauth") => { build-session-record(cfg, cfg.oauth-token, null) }
+    eq(flow, "keypair-jwt") => {
+      fp resolve-fingerprint(get(cfg, "public-key"), get(cfg, "public-key-fp"))
+      cond {
+        is-err(fp) => { fp }
+        => {
+          now ::jwt/now-seconds()
+          signed sign-jwt(cfg.account, cfg.user, cfg.private-key, fp, {
+            now: now,
+            expires-in: cfg.jwt-lifetime
+          })
+          match signed {
+            Result.Err => { signed }
+            _ => {
+              build-session-record(cfg, signed, sub(add(now, cfg.jwt-lifetime), EXPIRY_MARGIN_SECONDS))
+            }
+          }
+        }
+      }
+    }
+
+    eq(flow, "oauth-refresh") => {
+      tokens refresh-oauth-token(filter-vals({
+        account: cfg.account,
+        base-url: cfg.base-url,
+        token-url: cfg.token-url,
+        client-id: cfg.client-id,
+        client-secret: get(cfg, "client-secret"),
+        refresh-token: cfg.refresh-token,
+        scope: get(cfg, "scope"),
+        auth-method: get(cfg, "auth-method")
+      }, is-some))
+      cond {
+        is-err(tokens) => { tokens }
+        is-blank-value(get(tokens, "access_token")) => {
+          err("snowflake: OAuth token endpoint response missing access_token")
+        }
+        => {
+          exp session-expiry(tokens, ::jwt/now-seconds(), DEFAULT_OAUTH_TTL_SECONDS)
+          build-session-record(cfg, tokens.access_token, exp)
+        }
+      }
+    }
+    => { err(`snowflake: unsupported auth flow '${flow}'`) }
+  }
+}
+
+is-cacheable-flow
+meta {no-doc: true}
+fn (flow: Str): Bool {
+  or(eq(flow, "keypair-jwt"), eq(flow, "oauth-refresh"))
+}
+
+session
+meta {
+    doc: """
+    Acquire a ready-to-use Snowflake session `{token, token-type, base-url,
+    account, flow, database, schema, warehouse, role, expires-at}` from
+    `opts` over Context Variables. Reuses a cached per-run session for
+    `keypair-jwt` and `oauth-refresh` when still valid; for `pat` and
+    direct `oauth` tokens, performs zero network or crypto work.
+
+    **Example**
+
+    ```hot
+    s ::snowflake::auth/session({
+      account: "myorg-myacct",
+      pat: "ver:1-secret"
+    })
+    s.token-type  // "PROGRAMMATIC_ACCESS_TOKEN"
+    s.base-url  // "https://myorg-myacct.snowflakecomputing.com"
+    ```
+    """
+}
+fn
+(): Map {
+  session({})
+},
+(opts: Map): Map {
+  cfg resolve(opts)
+  cond {
+    is-err(cfg) => { cfg }
+    not(is-cacheable-flow(cfg.flow)) => { mint-session(cfg) }
+    => {
+      fp fingerprint(cfg)
+      hit cached-session(::ctx/get(cache-key(fp)), fp, ::jwt/now-seconds())
+      cond {
+        is-some(hit) => {
+          {
+            ...hit,
+            database: or(non-blank(get(untype(opts), "database")), hit.database),
+            schema: or(non-blank(get(untype(opts), "schema")), hit.schema),
+            warehouse: or(non-blank(get(untype(opts), "warehouse")), hit.warehouse),
+            role: or(non-blank(get(untype(opts), "role")), hit.role)
+          }
+        }
+        => {
+          fresh mint-session(cfg)
+          cond {
+            is-err(fresh) => { fresh }
+            => {
+              ::ctx/set-secret(cache-key(fp), {
+                fingerprint: fp,
+                expires-at: fresh.expires-at,
+                session: fresh
+              })
+              fresh
+            }
+          }
+        }
+      }
+    }
+  }
+}
+
+invalidate
+meta {
+    doc: """
+    Clear the cached Snowflake session for the resolved credentials so the
+    next call signs a fresh JWT or refreshes the OAuth token.
+
+    **Example**
+
+    ```hot
+    ::snowflake::auth/invalidate()
+    ```
+    """
+}
+fn
+(): Any {
+  invalidate({})
+},
+(opts: Map): Any {
+  cfg resolve(opts)
+  cond {
+    is-err(cfg) => { null }
+    not(is-cacheable-flow(cfg.flow)) => { null }
+    => {
+      ::ctx/set-secret(cache-key(fingerprint(cfg)), null)
+      null
+    }
+  }
+}

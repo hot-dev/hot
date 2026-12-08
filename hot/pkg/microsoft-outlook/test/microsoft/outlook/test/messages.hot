@@ -1,0 +1,373 @@
+::microsoft::outlook::test::messages ns
+meta ["test"]
+
+// Hermetic unit tests for ::microsoft::outlook::messages: paths, recipients,
+// message/send/reply/forward body builders, compacting, parse-message,
+// delta parsing & pagination over fake fetchers, and validation/auth guards.
+
+::msgs ::microsoft::outlook::messages
+::ol ::microsoft::outlook
+::api ::microsoft::graph::api
+
+test-message-paths
+meta ["test"] fn () {
+    assert-eq("/me/messages", ::msgs/messages-path())
+    assert-eq("/me/messages", ::msgs/messages-path({}))
+    assert-eq("/me/mailFolders/inbox/messages", ::msgs/messages-path({folder: "inbox"}))
+    assert-eq("/me/mailFolders/AAMk%2F1/messages", ::msgs/messages-path({folder-id: "AAMk/1"}))
+    assert-eq("/users/alex%40contoso.com/messages", ::msgs/messages-path({user: "alex@contoso.com"}))
+    assert-eq("/users/alex%40contoso.com/mailFolders/sentitems/messages", ::msgs/messages-path({user: "alex@contoso.com", folder: "sentitems"}))
+
+    assert-eq("/me/messages/msg-1", ::msgs/message-path("msg-1"))
+    assert-eq("/me/messages/AAMk%2B1%2F2%3D", ::msgs/message-path("AAMk+1/2="))
+    assert-eq("/users/alex%40contoso.com/messages/msg-1", ::msgs/message-path("msg-1", {user: "alex@contoso.com"}))
+}
+
+test-recipient-builder
+meta ["test"] fn () {
+    assert-eq({emailAddress: {address: "alex@contoso.com"}}, ::msgs/recipient(" alex@contoso.com "))
+    assert-eq(
+        {emailAddress: {address: "alex@contoso.com", name: "Alex Wilber"}},
+        ::msgs/recipient("alex@contoso.com", "Alex Wilber")
+    )
+    assert-eq(
+        {emailAddress: {address: "alex@contoso.com"}},
+        ::msgs/recipient("alex@contoso.com", "  "),
+        "blank name omitted"
+    )
+    assert-eq(
+        {emailAddress: {address: "alex@contoso.com"}},
+        ::msgs/recipient("alex@contoso.com", null)
+    )
+}
+
+test-build-message-body
+meta ["test"] fn () {
+    // Friendly keys with mixed recipient shapes, HTML body, false boolean, custom headers, and nulls
+    built ::msgs/build-message-body({
+        subject: "Q3 Review",
+        to: ["alex@contoso.com", {address: "sam@contoso.com", name: "Sam"}, {emailAddress: {address: "pat@contoso.com", name: "Pat"}}],
+        cc: "lead@contoso.com",
+        bcc: null,
+        reply-to: {email: "reply@contoso.com", name: "Support"},
+        html: "<p>Ready</p>",
+        is-read: false,
+        importance: "high",
+        categories: ["Finance"],
+        headers: {"X-Track": "42"},
+        save-to-sent-items: false
+    })
+
+    assert-eq("Q3 Review", built.subject)
+    assert-eq({contentType: "HTML", content: "<p>Ready</p>"}, built.body)
+    assert-eq(3, length(built.toRecipients))
+    assert-eq("alex@contoso.com", built.toRecipients[0].emailAddress.address)
+    assert-eq("Sam", built.toRecipients[1].emailAddress.name)
+    assert-eq("Pat", built.toRecipients[2].emailAddress.name)
+    assert-eq([{emailAddress: {address: "lead@contoso.com"}}], built.ccRecipients)
+    assert(not(in("bccRecipients", keys(built))), "null bcc omitted")
+    assert(not(in("save-to-sent-items", keys(built))), "envelope key stripped from message")
+    assert-eq([{emailAddress: {address: "reply@contoso.com", name: "Support"}}], built.replyTo)
+    assert-eq(false, built.isRead, "is-read: false preserved")
+    assert-eq("high", built.importance)
+    assert-eq(["Finance"], built.categories)
+    assert-eq([{name: "X-Track", value: "42"}], built.internetMessageHeaders)
+
+    // Plain text shorthand and body-content / body-type
+    text-msg ::msgs/build-message-body({subject: "Plain", text: "Hello world"})
+    assert-eq({contentType: "Text", content: "Hello world"}, text-msg.body)
+
+    custom-body ::msgs/build-message-body({body-content: "<b>Bold</b>", body-type: "html"})
+    assert-eq({contentType: "HTML", content: "<b>Bold</b>"}, custom-body.body)
+
+    str-body ::msgs/build-message-body({body: "Raw text"})
+    assert-eq({contentType: "Text", content: "Raw text"}, str-body.body)
+
+    // Native Graph keys pass through without nulls
+    native ::msgs/build-message-body({
+        subject: "Native",
+        body: {contentType: "text", content: "Body"},
+        isRead: false,
+        flag: {flagStatus: "flagged", completedDateTime: null}
+    })
+    assert-eq({contentType: "Text", content: "Body"}, native.body)
+    assert-eq(false, native.isRead)
+    assert-eq({flagStatus: "flagged"}, native.flag, "nested null inside native Graph field dropped")
+}
+
+test-build-send-mail-body
+meta ["test"] fn () {
+    payload ::msgs/build-send-mail-body(
+        {to: "alex@contoso.com", subject: "Hello", text: "Hi there"},
+        {}
+    )
+    assert-eq("Hello", payload.message.subject)
+    assert(not(in("saveToSentItems", keys(payload))), "unset saveToSentItems omitted")
+
+    no-save ::msgs/build-send-mail-body(
+        {cc: "audit@contoso.com", subject: "Alert", text: "Ping"},
+        {save-to-sent-items: false}
+    )
+    assert-eq(false, no-save.saveToSentItems, "save-to-sent-items: false preserved")
+
+    wrapped ::msgs/build-send-mail-body(
+        {message: {bcc: "hidden@contoso.com", subject: "BCC", html: "<p>Hi</p>"}, saveToSentItems: true},
+        {}
+    )
+    assert-eq(true, wrapped.saveToSentItems)
+    assert-eq("BCC", wrapped.message.subject)
+
+    // Missing all recipients is rejected
+    missing ::msgs/build-send-mail-body({subject: "No one", text: "Hello"}, {})
+    assert(is-err(missing))
+    assert(contains(err-message(missing), "recipient"))
+}
+
+test-build-reply-and-forward-bodies
+meta ["test"] fn () {
+    // Reply with plain string comment
+    assert-eq({comment: "Looks good!"}, ::msgs/build-reply-body("Looks good!"))
+
+    // Reply with HTML message body (no comment)
+    html-reply ::msgs/build-reply-body({html: "<p>Thanks!</p>", cc: "team@contoso.com"})
+    assert-eq({contentType: "HTML", content: "<p>Thanks!</p>"}, html-reply.message.body)
+    assert-eq([{emailAddress: {address: "team@contoso.com"}}], html-reply.message.ccRecipients)
+    assert(not(in("comment", keys(html-reply))))
+
+    // Reply with comment + recipient override (no body) is valid in Graph
+    cc-reply ::msgs/build-reply-body({comment: "Adding Sam", cc: "sam@contoso.com"})
+    assert-eq("Adding Sam", cc-reply.comment)
+    assert-eq([{emailAddress: {address: "sam@contoso.com"}}], cc-reply.message.ccRecipients)
+
+    // Graph rejects BOTH comment AND message body
+    bad-reply ::msgs/build-reply-body({comment: "Hi", html: "<p>Hi</p>"})
+    assert(is-err(bad-reply))
+    assert(contains(err-message(bad-reply), "comment"))
+
+    // Forward with string comment, null comment, and overrides
+    fwd ::msgs/build-forward-body("sam@contoso.com", "FYI")
+    assert-eq("FYI", fwd.comment)
+    assert-eq([{emailAddress: {address: "sam@contoso.com"}}], fwd.toRecipients)
+
+    fwd-no-comment ::msgs/build-forward-body(["a@contoso.com", "b@contoso.com"], null)
+    assert-eq(2, length(fwd-no-comment.toRecipients))
+    assert(not(in("comment", keys(fwd-no-comment))))
+
+    // Forward strips duplicate toRecipients from nested message
+    fwd-nested ::msgs/build-forward-body("sam@contoso.com", {to: "dup@contoso.com", html: "<p>See below</p>"})
+    assert-eq([{emailAddress: {address: "sam@contoso.com"}}], fwd-nested.toRecipients)
+    assert(not(in("toRecipients", keys(fwd-nested.message))))
+    assert-eq("<p>See below</p>", fwd-nested.message.body.content)
+
+    // Forward rejects empty recipients and comment+body conflict
+    assert(is-err(::msgs/build-forward-body([], "FYI")))
+    assert(is-err(::msgs/build-forward-body("sam@contoso.com", {comment: "FYI", text: "Conflict"})))
+}
+
+test-parse-message
+meta ["test"] fn () {
+    raw {
+        id: "AAMkAGI2",
+        conversationId: "AAQkConv1",
+        internetMessageId: "<msg-1@contoso.com>",
+        subject: "Quarterly Report",
+        from: {emailAddress: {name: "Alex Wilber", address: "alex@contoso.com"}},
+        toRecipients: [
+            {emailAddress: {name: "Sam", address: "sam@contoso.com"}},
+            {emailAddress: {address: "ops@contoso.com"}}
+        ],
+        ccRecipients: [
+            {emailAddress: {name: "Lead", address: "lead@contoso.com"}}
+        ],
+        receivedDateTime: "2026-12-01T10:15:00Z",
+        sentDateTime: "2026-12-01T10:14:55Z",
+        isRead: true,
+        hasAttachments: true,
+        body: {contentType: "HTML", content: "<p>Report attached.</p>"},
+        bodyPreview: "Report attached.",
+        parentFolderId: "AAMkFolderInbox"
+    }
+
+    parsed ::msgs/parse-message(raw)
+    assert-eq("AAMkAGI2", parsed.id)
+    assert-eq("AAQkConv1", parsed.conversation-id)
+    assert-eq("<msg-1@contoso.com>", parsed.internet-message-id)
+    assert-eq("Quarterly Report", parsed.subject)
+    assert-eq({name: "Alex Wilber", address: "alex@contoso.com"}, parsed.from)
+    assert-eq(2, length(parsed.to))
+    assert-eq({name: "Sam", address: "sam@contoso.com"}, parsed.to[0])
+    assert-eq({name: null, address: "ops@contoso.com"}, parsed.to[1])
+    assert-eq([{name: "Lead", address: "lead@contoso.com"}], parsed.cc)
+    assert-eq("2026-12-01T10:15:00Z", parsed.received-at)
+    assert-eq("2026-12-01T10:14:55Z", parsed.sent-at)
+    assert-eq(true, parsed.is-read)
+    assert-eq(true, parsed.has-attachments)
+    assert-eq("html", parsed.body-type)
+    assert-eq("<p>Report attached.</p>", parsed.body-content)
+    assert-eq("Report attached.", parsed.body-preview)
+    assert-eq("AAMkFolderInbox", parsed.folder-id)
+
+    // Minimal / partial message defaults cleanly without crashing
+    minimal ::msgs/parse-message({id: "m-min", body: {contentType: "Text", content: "Plain"}})
+    assert-eq("m-min", minimal.id)
+    assert(is-null(minimal.conversation-id))
+    assert(is-null(minimal.from))
+    assert-eq([], minimal.to)
+    assert-eq([], minimal.cc)
+    assert-eq(false, minimal.is-read)
+    assert-eq(false, minimal.has-attachments)
+    assert-eq("text", minimal.body-type)
+    assert-eq("Plain", minimal.body-content)
+
+    // parse-messages maps over Vec
+    list ::msgs/parse-messages([raw, minimal])
+    assert-eq(["AAMkAGI2", "m-min"], map(list, (m) { m.id }))
+}
+
+test-delta-path-and-parse-delta-page
+meta ["test"] fn () {
+    // Default delta path includes MESSAGE_SELECT
+    initial ::msgs/delta-messages-path("inbox", null, {})
+    assert(starts-with(initial, "/me/mailFolders/inbox/messages/delta?$select="))
+    assert(contains(initial, "conversationId"))
+
+    // Custom select, change-type, user, and stripping credentials/local keys
+    custom ::msgs/delta-messages-path("inbox", null, {
+        user: "alex@contoso.com",
+        select: ["id", "subject"],
+        change-type: "created",
+        max-page-size: 50,
+        max-pages: 10,
+        token: "secret-tok"
+    })
+    assert-eq("/users/alex%40contoso.com/mailFolders/inbox/messages/delta?$select=id%2Csubject&changeType=created", custom)
+
+    // Explicit select: null clears default $select
+    no-select ::msgs/delta-messages-path("inbox", null, {select: null})
+    assert-eq("/me/mailFolders/inbox/messages/delta", no-select)
+
+    // Bare delta token appends $deltatoken
+    tok-path ::msgs/delta-messages-path("inbox", "latest", {select: "id"})
+    assert-eq("/me/mailFolders/inbox/messages/delta?$deltatoken=latest&$select=id", tok-path)
+
+    // Opaque @odata.deltaLink / relative link passes through verbatim
+    opaque "https://graph.microsoft.com/v1.0/me/mailFolders/inbox/messages/delta?$deltatoken=xyz"
+    assert-eq(opaque, ::msgs/delta-messages-path("inbox", opaque, {select: "id"}))
+    rel "/me/mailFolders/inbox/messages/delta?$deltatoken=rel"
+    assert-eq(rel, ::msgs/delta-messages-path("inbox", rel, {}))
+
+    // Blank folder-id rejected when cursor is not opaque
+    assert(is-err(::msgs/delta-messages-path("  ", null, {})))
+
+    // is-removed and parse-delta-page
+    assert(::msgs/is-removed({id: "m-1", "@removed": {reason: "deleted"}}))
+    assert(::msgs/is-removed({id: "m-2", "@odata.removed": {reason: "changed"}}))
+    assert(not(::msgs/is-removed({id: "m-3", subject: "Live"})))
+
+    page ::msgs/parse-delta-page({
+        value: [
+            {id: "m-1", subject: "New"},
+            {id: "m-2", "@removed": {reason: "deleted"}},
+            {id: "m-3", subject: "Updated"}
+        ],
+        "@odata.nextLink": "https://graph.microsoft.com/v1.0/me/mailFolders/inbox/messages/delta?$skiptoken=p2"
+    })
+    assert-eq(["m-1", "m-3"], map(page.messages, (m) { m.id }))
+    assert-eq(["m-2"], map(page.removed, (m) { m.id }))
+    assert-eq("https://graph.microsoft.com/v1.0/me/mailFolders/inbox/messages/delta?$skiptoken=p2", page.next-link)
+    assert(is-null(page.delta-link))
+
+    // Also accepts ::api/Page directly
+    final-page ::msgs/parse-delta-page(::api/to-page({
+        value: [{id: "m-4", subject: "Final"}],
+        "@odata.deltaLink": "https://graph.microsoft.com/v1.0/me/mailFolders/inbox/messages/delta?$deltatoken=done"
+    }))
+    assert-eq(["m-4"], map(final-page.messages, (m) { m.id }))
+    assert-eq([], final-page.removed)
+    assert(is-null(final-page.next-link))
+    assert-eq("https://graph.microsoft.com/v1.0/me/mailFolders/inbox/messages/delta?$deltatoken=done", final-page.delta-link)
+}
+
+test-collect-delta-messages-pagination
+meta ["test"] fn () {
+    pages {
+        start: {
+            value: [
+                {id: "m-1", subject: "First"},
+                {id: "m-2", "@removed": {reason: "deleted"}}
+            ],
+            "@odata.nextLink": "p2"
+        },
+        p2: {
+            value: [{id: "m-3", subject: "Second"}],
+            "@odata.nextLink": "p3"
+        },
+        p3: {
+            value: [
+                {id: "m-4", "@removed": {reason: "changed"}},
+                {id: "m-5", subject: "Third"}
+            ],
+            "@odata.deltaLink": "https://graph.microsoft.com/v1.0/me/mailFolders/inbox/messages/delta?$deltatoken=tok-end"
+        }
+    }
+
+    fetch (link) { get(pages, or(link, "start")) }
+    res ::msgs/collect-delta-messages(fetch)
+    assert-eq(["m-1", "m-3", "m-5"], map(res.messages, (m) { m.id }))
+    assert-eq(["m-2", "m-4"], map(res.removed, (m) { m.id }))
+    assert-eq("https://graph.microsoft.com/v1.0/me/mailFolders/inbox/messages/delta?$deltatoken=tok-end", res.delta-link)
+
+    // Mid-pagination error propagates
+    failing (link) {
+        if(is-null(link), {value: [{id: "m-1"}], "@odata.nextLink": "p2"}, err("throttled on p2"))
+    }
+
+    failed ::msgs/collect-delta-messages(failing)
+    assert(is-err(failed))
+    assert(contains(err-message(failed), "throttled on p2"))
+
+    // Exceeding max-pages returns an Err
+    over ::msgs/collect-delta-messages(fetch, 2)
+    assert(is-err(over))
+    assert(contains(err-message(over), "max-pages"))
+}
+
+test-message-api-validation-and-auth-guards
+meta ["test"] fn () {
+    // Search guards: blank query, $search + $filter, $search + $orderby
+    assert(is-err(::msgs/search-messages("  ", {token: "t"})))
+    assert(contains(err-message(::msgs/search-messages("invoice", {filter: "isRead eq false", token: "t"})), "$filter"))
+    assert(contains(err-message(::msgs/search-messages("invoice", {orderby: "receivedDateTime desc", token: "t"})), "$orderby"))
+
+    // Blank id guards
+    assert(is-err(::msgs/get-message(" ", {token: "t"})))
+    assert(is-err(::msgs/update-message("", {is-read: true}, {token: "t"})))
+    assert(is-err(::msgs/delete-message("", {token: "t"})))
+    assert(is-err(::msgs/move-message("", "archive", {token: "t"})))
+    assert(is-err(::msgs/move-message("m-1", " ", {token: "t"})))
+    assert(is-err(::msgs/send-draft("", {token: "t"})))
+    assert(is-err(::msgs/reply("", "ok", {token: "t"})))
+    assert(is-err(::msgs/reply-all("", "ok", {token: "t"})))
+    assert(is-err(::msgs/forward("", "alex@contoso.com", "fyi", {token: "t"})))
+
+    // Blank explicit credentials fail before any network call across all API functions
+    assert(contains(err-message(::msgs/list-messages({token: ""})), "token"))
+    assert(contains(err-message(::msgs/get-message("m-1", {token: ""})), "token"))
+    assert(contains(err-message(::msgs/search-messages("invoice", {token: ""})), "token"))
+    assert(contains(err-message(::msgs/delta-messages("inbox", null, {token: ""})), "token"))
+    assert(contains(err-message(::msgs/create-draft({subject: "Draft"}, {token: ""})), "token"))
+    assert(contains(err-message(::msgs/update-message("m-1", {is-read: true}, {token: ""})), "token"))
+    assert(contains(err-message(::msgs/delete-message("m-1", {token: ""})), "token"))
+    assert(contains(err-message(::msgs/move-message("m-1", "archive", {token: ""})), "token"))
+    assert(contains(err-message(::msgs/send-mail({to: "a@b.com", subject: "Hi", text: "Body"}, {token: ""})), "token"))
+    assert(contains(err-message(::msgs/send-draft("m-1", {token: ""})), "token"))
+    assert(contains(err-message(::msgs/reply("m-1", "ok", {token: ""})), "token"))
+    assert(contains(err-message(::msgs/reply-all("m-1", "ok", {token: ""})), "token"))
+    assert(contains(err-message(::msgs/forward("m-1", "a@b.com", "fyi", {token: ""})), "token"))
+
+    // Untrusted delta cursor host refused without leaking per-call token
+    refused ::msgs/delta-messages("inbox", "https://evil.example/v1.0/me/mailFolders/inbox/messages/delta?$deltatoken=x", {token: "secret-tok-abc"})
+    assert(is-err(refused))
+    assert(contains(err-message(refused), "https://evil.example"))
+    assert(not(contains(err-message(refused), "secret-tok-abc")))
+}

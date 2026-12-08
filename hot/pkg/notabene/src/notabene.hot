@@ -1,0 +1,237 @@
+::notabene ns
+meta {
+    doc: """
+    Notabene Travel Rule API bindings for Hot: transfer validation, creation,
+    listing, lookup, and compliance lifecycle actions (`approve`, `decline`,
+    `reject`, `confirm`, `cancel`), VASP Directory search and lookup, OAuth
+    2.0 client credentials with per-run JWT caching, PII-redacted errors, and
+    Svix webhook verification.
+
+    **Namespaces**
+    - `::notabene::transfers` — Travel Rule transfers (`/tx/list`, `/tx/info`, `/tx/validate/full`, `/tx/create`, `/tx/approve`, `/tx/decline`, `/tx/reject`, `/tx/confirm`, `/tx/cancel`) and `parse-transfer`
+    - `::notabene::vasps` — VASP Directory search (`/tf/simple/vasps`) and profile lookup (`/tf/simple/vasps/{did}`)
+    - `::notabene::webhooks` — Svix / Standard Webhooks signature verification, replay protection, and event normalization
+    - `::notabene::api` — OAuth 2.0 client-credentials token exchange & per-run cache, environment configuration, page pagination, PII-redacted `HttpError`, and the `call` / `send` escape hatches
+
+    **Setup**: set ONE auth option in Context Variables, or pass credentials
+    per call via a trailing `opts` Map:
+    - OAuth 2.0 client credentials: `notabene.client.id` + `notabene.client.secret`
+    - Direct Bearer JWT: `notabene.access.token`
+    - Optional environment & defaults: `notabene.env` (`"production"` default, or `"dev"` / `"sandbox"`), `notabene.vasp.did`
+    - Webhooks (optional): `notabene.webhook.secret` (`whsec_...`)
+
+    **Quick start**
+
+    ```hot
+    ::transfers ::notabene::transfers
+    ::vasps ::notabene::vasps
+
+    vasps ::vasps/search-vasps({q: "HelloCrypto", per_page: 10})
+    txs ::transfers/list-all-transfers({status: "SENT"}, 50)
+    map(txs, (t) { ::transfers/parse-transfer(t) })
+    ```
+    """
+}
+
+ENVIRONMENTS
+meta {
+    doc: """
+    Built-in Notabene environment configurations (`production`, `dev`,
+    `sandbox`) mapping each environment to `{base-url, token-url, audience}`.
+
+    **Example**
+
+    ```hot
+    envs ::notabene/ENVIRONMENTS
+    envs.production.base-url  // "https://api.notabene.id"
+    envs.dev.base-url         // "https://api.notabene.dev"
+    ```
+    """
+}
+
+::notabene::api/ENVIRONMENTS
+
+DEFAULT_ENV
+meta {
+    doc: """
+    Default Notabene environment (`"production"`).
+
+    **Example**
+
+    ```hot
+    ::notabene/DEFAULT_ENV  // "production"
+    ```
+    """
+}
+
+::notabene::api/DEFAULT_ENV
+
+BASE_URL
+meta {
+    doc: """
+    Default production API base URL for Notabene (`https://api.notabene.id`).
+
+    **Example**
+
+    ```hot
+    ::notabene/BASE_URL  // "https://api.notabene.id"
+    ```
+    """
+}
+
+::notabene::api/BASE_URL
+
+TOKEN_URL
+meta {
+    doc: """
+    Default production OAuth 2.0 token URL (`https://auth.notabene.id/oauth/token`).
+
+    **Example**
+
+    ```hot
+    ::notabene/TOKEN_URL  // "https://auth.notabene.id/oauth/token"
+    ```
+    """
+}
+
+::notabene::api/TOKEN_URL
+
+AUDIENCE
+meta {
+    doc: """
+    Default production OAuth 2.0 audience (`https://api.notabene.id`).
+
+    **Example**
+
+    ```hot
+    ::notabene/AUDIENCE  // "https://api.notabene.id"
+    ```
+    """
+}
+
+::notabene::api/AUDIENCE
+
+DEFAULT_PAGE_SIZE
+meta {
+    doc: """
+    Default page size used by `list-all-*` helpers (`50`).
+
+    **Example**
+
+    ```hot
+    ::notabene/DEFAULT_PAGE_SIZE  // 50
+    ```
+    """
+}
+
+::notabene::api/DEFAULT_PAGE_SIZE
+
+TRANSFER_STATUSES
+meta {
+    doc: """
+    Documented Notabene Travel Rule transfer statuses.
+
+    **Example**
+
+    ```hot
+    in("ACCEPTED", ::notabene/TRANSFER_STATUSES)  // true
+    ```
+    """
+}
+
+::notabene::transfers/TRANSFER_STATUSES
+
+OPEN_STATUSES
+meta {
+    doc: """
+    Active Notabene transfer statuses that have not yet reached a terminal state.
+
+    **Example**
+
+    ```hot
+    in("SENT", ::notabene/OPEN_STATUSES)  // true
+    ```
+    """
+}
+
+::notabene::transfers/OPEN_STATUSES
+
+TERMINAL_STATUSES
+meta {
+    doc: """
+    Terminal Notabene transfer statuses.
+
+    **Example**
+
+    ```hot
+    in("ACCEPTED", ::notabene/TERMINAL_STATUSES)  // true
+    ```
+    """
+}
+
+::notabene::transfers/TERMINAL_STATUSES
+
+READY_TO_SETTLE_STATUSES
+meta {
+    doc: """
+    Transfer statuses indicating Travel Rule compliance succeeded (`["ACCEPTED"]`).
+
+    **Example**
+
+    ```hot
+    in("ACCEPTED", ::notabene/READY_TO_SETTLE_STATUSES)  // true
+    ```
+    """
+}
+
+::notabene::transfers/READY_TO_SETTLE_STATUSES
+
+HALTED_STATUSES
+meta {
+    doc: """
+    Terminal halted transfer statuses (`["DECLINED", "REJECTED", "CANCELLED"]`).
+
+    **Example**
+
+    ```hot
+    in("REJECTED", ::notabene/HALTED_STATUSES)  // true
+    ```
+    """
+}
+
+::notabene::transfers/HALTED_STATUSES
+
+REJECT_REASONS
+meta {
+    doc: """
+    Standard Notabene compliance rejection reason codes.
+
+    **Example**
+
+    ```hot
+    in("SANCTION_SCREENING", ::notabene/REJECT_REASONS)  // true
+    ```
+    """
+}
+
+::notabene::transfers/REJECT_REASONS
+
+// Top-level convenience re-exports
+call ::notabene::api/call
+
+list-transfers ::notabene::transfers/list-transfers
+list-all-transfers ::notabene::transfers/list-all-transfers
+get-transfer ::notabene::transfers/get-transfer
+validate-transfer ::notabene::transfers/validate-transfer
+create-transfer ::notabene::transfers/create-transfer
+approve-transfer ::notabene::transfers/approve-transfer
+decline-transfer ::notabene::transfers/decline-transfer
+reject-transfer ::notabene::transfers/reject-transfer
+confirm-transfer ::notabene::transfers/confirm-transfer
+cancel-transfer ::notabene::transfers/cancel-transfer
+parse-transfer ::notabene::transfers/parse-transfer
+
+search-vasps ::notabene::vasps/search-vasps
+list-all-vasps ::notabene::vasps/list-all-vasps
+get-vasp ::notabene::vasps/get-vasp
+parse-vasp ::notabene::vasps/parse-vasp

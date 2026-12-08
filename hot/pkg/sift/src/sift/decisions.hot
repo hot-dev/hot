@@ -1,0 +1,649 @@
+::sift::decisions ns
+meta {
+    doc: """
+    Sift Decisions API v3 and Workflows API v3.
+
+    All v3 endpoints authenticate with HTTP Basic auth (`{api-key}:`) and
+    require an Account ID (`sift.account.id` context variable or
+    `opts.account-id`).
+
+    - `list-decisions` / `collect-decisions`: list configured decisions in the
+      account (`GET /v3/accounts/{accountId}/decisions`) with `from`/`has_more`
+      pagination.
+    - `get-user-decisions` / `apply-decision`: read or apply decisions for a
+      user (`/v3/accounts/{accountId}/users/{userId}/decisions`).
+    - `get-order-decisions` / `apply-order-decision`,
+      `get-session-decisions` / `apply-session-decision`,
+      `get-content-decisions` / `apply-content-decision`: read or apply
+      decisions on orders, sessions, and content.
+    - `get-workflow-run`: inspect an asynchronous workflow run
+      (`GET /v3/accounts/{accountId}/workflows/runs/{runId}`).
+    """
+}
+
+::api ::sift::api
+
+seg ::sift::api/seg
+compact ::sift::api/compact
+
+DECISION_SOURCES
+meta {
+    doc: """
+    Valid `source` values when applying a Sift v3 decision: `"MANUAL_REVIEW"`,
+    `"AUTOMATED_RULE"`, and `"CHARGEBACK"`.
+
+    **Example**
+
+    ```hot
+    in("MANUAL_REVIEW", ::sift::decisions/DECISION_SOURCES)  // true
+    ```
+    """
+}
+["MANUAL_REVIEW", "AUTOMATED_RULE", "CHARGEBACK"]
+
+ENTITY_TYPES
+meta {
+    doc: """
+    Entity types supported by Sift Decisions API v3: `"user"`, `"order"`,
+    `"session"`, and `"content"`.
+
+    **Example**
+
+    ```hot
+    in("order", ::sift::decisions/ENTITY_TYPES)  // true
+    ```
+    """
+}
+["user", "order", "session", "content"]
+
+non-blank
+meta {no-doc: true}
+fn (value: Any): Str? {
+  if(is-str(value), if(is-empty(trim(value)), null, trim(value)), null)
+}
+
+format-abuse-types
+meta {no-doc: true}
+fn (value: Any): Str? {
+  cond {
+    is-vec(value) => {
+      cleaned filter(map(value, (v) { non-blank(v) }), is-some)
+      if(is-empty(cleaned), null, join(cleaned, ","))
+    }
+
+    is-str(value) => { non-blank(value) }
+    => { null }
+  }
+}
+
+plain-map
+meta {no-doc: true}
+fn (value: Any): Map {
+  cond {
+    not(is-map(value)) => { {} }
+    => { reduce(keys(value), (acc, k) { assoc(acc, k, get(value, k)) }, {}) }
+  }
+}
+
+list-query
+meta {no-doc: true}
+fn (params: Map): Map {
+  p if(is-map(params), plain-map(params), {})
+  entity-type non-blank(or(get(p, "entity_type"), get(p, "entity-type")))
+  abuse-types format-abuse-types(or(get(p, "abuse_types"), get(p, "abuse-types")))
+  compact({
+    entity_type: entity-type,
+    abuse_types: abuse-types,
+    from: get(p, "from"),
+    limit: get(p, "limit")
+  })
+}
+
+send-v3
+meta {no-doc: true}
+fn (opts: Map, build-spec: Fn): Any {
+  creds ::api/resolve(opts)
+  cond {
+    is-err(creds) => { creds }
+    => {
+      acct ::api/require-account-id(creds)
+      cond {
+        is-err(acct) => { acct }
+        => {
+          spec build-spec(acct)
+          cond {
+            is-err(spec) => { spec }
+            => {
+              req ::api/build-request(spec.method, spec.path, spec.query, spec.body, creds, "basic")
+              ::api/unwrap(::hot::http/request(req))
+            }
+          }
+        }
+      }
+    }
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Body validation & request builders
+// ---------------------------------------------------------------------------
+
+decision-body
+meta {
+    doc: """
+    Validate and compact the JSON body for applying a Sift v3 decision.
+    Accepts `decision_id` (or `decision-id`), `source` (`"MANUAL_REVIEW"`,
+    `"AUTOMATED_RULE"`, `"CHARGEBACK"`), `analyst` (required when `source` is
+    `"MANUAL_REVIEW"`), `description`, and `time`. Drops null optionals.
+
+    **Example**
+
+    ```hot
+    ::sift::decisions/decision-body({
+      decision-id: "block_user_payment_abuse",
+      source: "MANUAL_REVIEW",
+      analyst: "reviewer@example.com",
+      description: null
+    })
+    // {decision_id: "block_user_payment_abuse", source: "MANUAL_REVIEW", analyst: "reviewer@example.com"}
+    ```
+    """
+}
+fn (params: Map): Map {
+  p plain-map(params)
+  decision-id non-blank(or(get(p, "decision_id"), get(p, "decision-id")))
+  raw-source non-blank(get(p, "source"))
+  source if(is-some(raw-source), uppercase(raw-source), null)
+  analyst non-blank(get(p, "analyst"))
+  description non-blank(get(p, "description"))
+  ts get(p, "time")
+
+  alias-keys ["decision_id", "decision-id", "source", "analyst", "description", "time"]
+  passthrough reduce(keys(p), (acc, k) {
+    if(in(Str(k), alias-keys), acc, assoc(acc, k, get(p, k)))
+  }, {})
+
+  cond {
+    is-null(decision-id) => { err("sift: decision_id is required when applying a decision") }
+    is-null(source) => { err("sift: source is required when applying a decision (MANUAL_REVIEW, AUTOMATED_RULE, or CHARGEBACK)") }
+    and(eq(source, "MANUAL_REVIEW"), is-null(analyst)) => {
+      err("sift: analyst is required when source is MANUAL_REVIEW")
+    }
+    => {
+      compact({
+        ...passthrough,
+        decision_id: decision-id,
+        source: source,
+        analyst: analyst,
+        description: description,
+        time: ts
+      })
+    }
+  }
+}
+
+list-decisions-request
+meta {
+    doc: """
+    Build the request spec for `GET /v3/accounts/{accountId}/decisions` without
+    sending it.
+
+    **Example**
+
+    ```hot
+    spec ::sift::decisions/list-decisions-request("acct-1", {entity-type: "user", abuse-types: ["payment_abuse"], limit: 25})
+    spec.path  // "/v3/accounts/acct-1/decisions"
+    ```
+    """
+}
+fn (account-id: Str, params: Map): Map {
+  acct non-blank(account-id)
+  cond {
+    is-null(acct) => { err("sift: account-id is required and cannot be blank") }
+    => {
+      {
+        method: "GET",
+        path: `/v3/accounts/${seg(acct)}/decisions`,
+        query: list-query(params),
+        body: null,
+        auth-mode: "basic"
+      }
+    }
+  }
+}
+
+get-user-decisions-request
+meta {
+    doc: """
+    Build the request spec for
+    `GET /v3/accounts/{accountId}/users/{userId}/decisions` without sending it.
+
+    **Example**
+
+    ```hot
+    spec ::sift::decisions/get-user-decisions-request("acct-1", "u1")
+    spec.path  // "/v3/accounts/acct-1/users/u1/decisions"
+    ```
+    """
+}
+fn (account-id: Str, user-id: Str): Map {
+  acct non-blank(account-id)
+  uid non-blank(user-id)
+  cond {
+    is-null(acct) => { err("sift: account-id is required and cannot be blank") }
+    is-null(uid) => { err("sift: user-id is required and cannot be blank") }
+    => {
+      {
+        method: "GET",
+        path: `/v3/accounts/${seg(acct)}/users/${seg(uid)}/decisions`,
+        query: {},
+        body: null,
+        auth-mode: "basic"
+      }
+    }
+  }
+}
+
+apply-decision-request
+meta {
+    doc: """
+    Build and validate the request spec for
+    `POST /v3/accounts/{accountId}/users/{userId}/decisions` without sending it.
+
+    **Example**
+
+    ```hot
+    spec ::sift::decisions/apply-decision-request("acct-1", "u1", {decision_id: "block_user", source: "AUTOMATED_RULE"})
+    spec.method  // "POST"
+    spec.path  // "/v3/accounts/acct-1/users/u1/decisions"
+    ```
+    """
+}
+fn (account-id: Str, user-id: Str, params: Map): Map {
+  acct non-blank(account-id)
+  uid non-blank(user-id)
+  body decision-body(params)
+  cond {
+    is-null(acct) => { err("sift: account-id is required and cannot be blank") }
+    is-null(uid) => { err("sift: user-id is required and cannot be blank") }
+    is-err(body) => { body }
+    => {
+      {
+        method: "POST",
+        path: `/v3/accounts/${seg(acct)}/users/${seg(uid)}/decisions`,
+        query: {},
+        body: body,
+        auth-mode: "basic"
+      }
+    }
+  }
+}
+
+entity-decisions-request
+meta {no-doc: true}
+fn (method: Str, account-id: Str, user-id: Str, segment: Str, entity-id: Str, entity-label: Str, params: Any): Map {
+  acct non-blank(account-id)
+  uid non-blank(user-id)
+  eid non-blank(entity-id)
+  body if(eq(method, "POST"), decision-body(params), null)
+  cond {
+    is-null(acct) => { err("sift: account-id is required and cannot be blank") }
+    is-null(uid) => { err("sift: user-id is required and cannot be blank") }
+    is-null(eid) => { err(`sift: ${entity-label} is required and cannot be blank`) }
+    is-err(body) => { body }
+    => {
+      {
+        method: method,
+        path: `/v3/accounts/${seg(acct)}/users/${seg(uid)}/${segment}/${seg(eid)}/decisions`,
+        query: {},
+        body: body,
+        auth-mode: "basic"
+      }
+    }
+  }
+}
+
+get-order-decisions-request
+meta {
+    doc: """
+    Build the request spec for
+    `GET /v3/accounts/{accountId}/users/{userId}/orders/{orderId}/decisions`.
+
+    **Example**
+
+    ```hot
+    spec ::sift::decisions/get-order-decisions-request("acct-1", "u1", "ord-9")
+    spec.path  // "/v3/accounts/acct-1/users/u1/orders/ord-9/decisions"
+    ```
+    """
+}
+fn (account-id: Str, user-id: Str, order-id: Str): Map {
+  entity-decisions-request("GET", account-id, user-id, "orders", order-id, "order-id", null)
+}
+
+apply-order-decision-request
+meta {
+    doc: """
+    Build and validate the request spec for
+    `POST /v3/accounts/{accountId}/users/{userId}/orders/{orderId}/decisions`.
+
+    **Example**
+
+    ```hot
+    spec ::sift::decisions/apply-order-decision-request("acct-1", "u1", "ord-9", {decision_id: "cancel_order", source: "AUTOMATED_RULE"})
+    spec.path  // "/v3/accounts/acct-1/users/u1/orders/ord-9/decisions"
+    ```
+    """
+}
+fn (account-id: Str, user-id: Str, order-id: Str, params: Map): Map {
+  entity-decisions-request("POST", account-id, user-id, "orders", order-id, "order-id", params)
+}
+
+get-workflow-run-request
+meta {
+    doc: """
+    Build the request spec for
+    `GET /v3/accounts/{accountId}/workflows/runs/{runId}` without sending it.
+
+    **Example**
+
+    ```hot
+    spec ::sift::decisions/get-workflow-run-request("acct-1", "run-42")
+    spec.path  // "/v3/accounts/acct-1/workflows/runs/run-42"
+    ```
+    """
+}
+fn (account-id: Str, run-id: Str): Map {
+  acct non-blank(account-id)
+  rid non-blank(run-id)
+  cond {
+    is-null(acct) => { err("sift: account-id is required and cannot be blank") }
+    is-null(rid) => { err("sift: run-id is required and cannot be blank") }
+    => {
+      {
+        method: "GET",
+        path: `/v3/accounts/${seg(acct)}/workflows/runs/${seg(rid)}`,
+        query: {},
+        body: null,
+        auth-mode: "basic"
+      }
+    }
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Decisions API v3 calls
+// ---------------------------------------------------------------------------
+
+list-decisions
+meta {
+    doc: """
+    GET /v3/accounts/{accountId}/decisions - List decisions configured for the
+    Sift account. Optional `params`: `entity_type` (`"user"`, `"order"`,
+    `"session"`, `"content"`), `abuse_types` (`Vec<Str>` or comma-separated
+    `Str`), `from` (offset, default 0), and `limit` (page size, default 100).
+    Returns `{data, has_more, next_ref?}`.
+
+    **Example**
+
+    ```hot
+    page ::sift::decisions/list-decisions({entity_type: "user", limit: 25})
+    map(page.data, (d) { d.id })
+    ```
+    """
+}
+fn
+(): Map {
+  list-decisions({}, {})
+},
+(params: Map): Map {
+  list-decisions(params, {})
+},
+(params: Map, opts: Map): Map {
+  send-v3(opts, (acct) { list-decisions-request(acct, params) })
+}
+
+collect-decisions
+meta {
+    doc: """
+    Paginate `GET /v3/accounts/{accountId}/decisions` across `from`/`has_more`
+    pages, collecting up to `limit` decision objects (default 1000).
+
+    **Example**
+
+    ```hot
+    all-user-decisions ::sift::decisions/collect-decisions({entity_type: "user"}, 200)
+    ```
+    """
+}
+fn
+(): Vec {
+  collect-decisions({}, 1000, {})
+},
+(params: Map): Vec {
+  collect-decisions(params, 1000, {})
+},
+(params: Map, limit: Int): Vec {
+  collect-decisions(params, limit, {})
+},
+(params: Map, limit: Int, opts: Map): Vec {
+  start-from or(get(params, "from"), 0)
+  page-size or(get(params, "limit"), 100)
+  ::api/collect-pages((offset) {
+    list-decisions({...plain-map(params), from: offset, limit: page-size}, opts)
+  }, start-from, limit, [])
+}
+
+get-user-decisions
+meta {
+    doc: """
+    GET /v3/accounts/{accountId}/users/{userId}/decisions - Retrieve the latest
+    applied decisions for a user, keyed by abuse type under `decisions`.
+
+    **Example**
+
+    ```hot
+    status ::sift::decisions/get-user-decisions("billy_jones_301")
+    status.decisions
+    ```
+    """
+}
+fn
+(user-id: Str): Map {
+  get-user-decisions(user-id, {})
+},
+(user-id: Str, opts: Map): Map {
+  send-v3(opts, (acct) { get-user-decisions-request(acct, user-id) })
+}
+
+apply-decision
+meta {
+    doc: """
+    POST /v3/accounts/{accountId}/users/{userId}/decisions - Apply a configured
+    decision to a user. `params` requires `decision_id` (or `decision-id`) and
+    `source` (`"MANUAL_REVIEW"`, `"AUTOMATED_RULE"`, or `"CHARGEBACK"`), plus
+    `analyst` when `source` is `"MANUAL_REVIEW"`. Optional: `description`,
+    `time` (Unix ms for backfill).
+
+    **Example**
+
+    ```hot
+    ::sift::decisions/apply-decision("billy_jones_301", {
+      decision_id: "block_user_payment_abuse",
+      source: "MANUAL_REVIEW",
+      analyst: "analyst@example.com",
+      description: "Confirmed stolen card"
+    })
+    ```
+    """
+}
+fn
+(user-id: Str, params: Map): Map {
+  apply-decision(user-id, params, {})
+},
+(user-id: Str, params: Map, opts: Map): Map {
+  send-v3(opts, (acct) { apply-decision-request(acct, user-id, params) })
+}
+
+get-order-decisions
+meta {
+    doc: """
+    GET /v3/accounts/{accountId}/users/{userId}/orders/{orderId}/decisions -
+    Retrieve the latest applied decisions for a specific order.
+
+    **Example**
+
+    ```hot
+    ::sift::decisions/get-order-decisions("billy_jones_301", "ORDER-28168441")
+    ```
+    """
+}
+fn
+(user-id: Str, order-id: Str): Map {
+  get-order-decisions(user-id, order-id, {})
+},
+(user-id: Str, order-id: Str, opts: Map): Map {
+  send-v3(opts, (acct) { get-order-decisions-request(acct, user-id, order-id) })
+}
+
+apply-order-decision
+meta {
+    doc: """
+    POST /v3/accounts/{accountId}/users/{userId}/orders/{orderId}/decisions -
+    Apply a configured decision to an order.
+
+    **Example**
+
+    ```hot
+    ::sift::decisions/apply-order-decision("billy_jones_301", "ORDER-28168441", {
+      decision_id: "cancel_order_payment_abuse",
+      source: "AUTOMATED_RULE"
+    })
+    ```
+    """
+}
+fn
+(user-id: Str, order-id: Str, params: Map): Map {
+  apply-order-decision(user-id, order-id, params, {})
+},
+(user-id: Str, order-id: Str, params: Map, opts: Map): Map {
+  send-v3(opts, (acct) { apply-order-decision-request(acct, user-id, order-id, params) })
+}
+
+get-session-decisions
+meta {
+    doc: """
+    GET /v3/accounts/{accountId}/users/{userId}/sessions/{sessionId}/decisions -
+    Retrieve the latest applied decisions for a user session.
+
+    **Example**
+
+    ```hot
+    ::sift::decisions/get-session-decisions("billy_jones_301", "sess-123")
+    ```
+    """
+}
+fn
+(user-id: Str, session-id: Str): Map {
+  get-session-decisions(user-id, session-id, {})
+},
+(user-id: Str, session-id: Str, opts: Map): Map {
+  send-v3(opts, (acct) { entity-decisions-request("GET", acct, user-id, "sessions", session-id, "session-id", null) })
+}
+
+apply-session-decision
+meta {
+    doc: """
+    POST /v3/accounts/{accountId}/users/{userId}/sessions/{sessionId}/decisions -
+    Apply a configured decision to a user session (e.g. account takeover).
+
+    **Example**
+
+    ```hot
+    ::sift::decisions/apply-session-decision("billy_jones_301", "sess-123", {
+      decision_id: "session_looks_bad_account_takeover",
+      source: "MANUAL_REVIEW",
+      analyst: "analyst@example.com"
+    })
+    ```
+    """
+}
+fn
+(user-id: Str, session-id: Str, params: Map): Map {
+  apply-session-decision(user-id, session-id, params, {})
+},
+(user-id: Str, session-id: Str, params: Map, opts: Map): Map {
+  send-v3(opts, (acct) { entity-decisions-request("POST", acct, user-id, "sessions", session-id, "session-id", params) })
+}
+
+get-content-decisions
+meta {
+    doc: """
+    GET /v3/accounts/{accountId}/users/{userId}/content/{contentId}/decisions -
+    Retrieve the latest applied decisions for user-generated content.
+
+    **Example**
+
+    ```hot
+    ::sift::decisions/get-content-decisions("billy_jones_301", "listing-99")
+    ```
+    """
+}
+fn
+(user-id: Str, content-id: Str): Map {
+  get-content-decisions(user-id, content-id, {})
+},
+(user-id: Str, content-id: Str, opts: Map): Map {
+  send-v3(opts, (acct) { entity-decisions-request("GET", acct, user-id, "content", content-id, "content-id", null) })
+}
+
+apply-content-decision
+meta {
+    doc: """
+    POST /v3/accounts/{accountId}/users/{userId}/content/{contentId}/decisions -
+    Apply a configured decision to user-generated content.
+
+    **Example**
+
+    ```hot
+    ::sift::decisions/apply-content-decision("billy_jones_301", "listing-99", {
+      decision_id: "remove_content_content_abuse",
+      source: "AUTOMATED_RULE"
+    })
+    ```
+    """
+}
+fn
+(user-id: Str, content-id: Str, params: Map): Map {
+  apply-content-decision(user-id, content-id, params, {})
+},
+(user-id: Str, content-id: Str, params: Map, opts: Map): Map {
+  send-v3(opts, (acct) { entity-decisions-request("POST", acct, user-id, "content", content-id, "content-id", params) })
+}
+
+// ---------------------------------------------------------------------------
+// Workflows API v3
+// ---------------------------------------------------------------------------
+
+get-workflow-run
+meta {
+    doc: """
+    GET /v3/accounts/{accountId}/workflows/runs/{runId} - Retrieve the status,
+    evaluated route, and decision history of a Sift Workflow run (`state`:
+    `"running"`, `"finished"`, or `"failed"`).
+
+    **Example**
+
+    ```hot
+    run ::sift::decisions/get-workflow-run("4zxwibludiaaa")
+    run.state
+    ```
+    """
+}
+fn
+(run-id: Str): Map {
+  get-workflow-run(run-id, {})
+},
+(run-id: Str, opts: Map): Map {
+  send-v3(opts, (acct) { get-workflow-run-request(acct, run-id) })
+}

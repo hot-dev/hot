@@ -1,0 +1,42 @@
+::trulioo::integration ns
+meta ["test"]
+
+// =============================================================================
+// Integration smoke tests (live Trulioo v3 API, strictly read-only)
+// =============================================================================
+// Set TRULIOO_CLIENT_ID + TRULIOO_CLIENT_SECRET (or TRULIOO_ACCESS_TOKEN or
+// TRULIOO_API_KEY), plus optional TRULIOO_SCOPE, TRULIOO_ENV, TRULIOO_PACKAGE_ID.
+// Without credentials each test records a skip and passes.
+// Run with: hot test -p pkg-integration-trulioo
+
+::ctx ::trulioo::integration::ctx
+::verif ::trulioo::verifications
+
+test-connection-authentication
+meta ["test"] fn () {
+    cond {
+        not(::ctx/configured()) => { ::ctx/skip("TRULIOO credentials not set") }
+        => {
+            auth ::verif/test-auth()
+            assert(is-ok(auth), "GET /v3/connection/testauthentication should succeed")
+        }
+    }
+}
+
+test-configuration-country-codes-and-fields
+meta ["test"] fn () {
+    pkg ::ctx/package-id()
+    cond {
+        not(::ctx/configured()) => { ::ctx/skip("TRULIOO credentials not set") }
+        is-empty(pkg) => { ::ctx/skip("TRULIOO_PACKAGE_ID not set") }
+        => {
+            countries ::verif/list-country-codes(pkg)
+            assert(is-vec(countries), "countrycodes should return a vector")
+            assert(not(is-empty(countries)), "package should enable at least one country")
+
+            cc first(countries)
+            fields ::verif/get-fields(pkg, cc)
+            assert(is-map(fields), "get-fields should return a schema map")
+        }
+    }
+}

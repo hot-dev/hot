@@ -1,0 +1,274 @@
+::onfido::webhooks ns
+meta {
+    ctx: {"onfido.webhook.token": {required: false}},
+    doc: """
+    Onfido webhook signature verification and event normalization.
+
+    Onfido signs each delivery with HMAC-SHA256 of the raw HTTP request body
+    keyed by the webhook's secret token (`onfido.webhook.token`), sending the
+    lowercase hex digest in the `X-SHA2-Signature` header.
+
+    **No signed delivery timestamp.** Because `X-SHA2-Signature` covers only
+    the raw body without a separate delivery-timestamp header, and because
+    Onfido retries failed deliveries, webhook handlers should be idempotent
+    and deduplicate events using `dedupe-key(event)`.
+    """
+}
+
+::ctx ::hot::ctx
+::hmac ::hot::hmac
+
+header ::onfido::api/header
+
+// ---------------------------------------------------------------------------
+// Signature verification
+// ---------------------------------------------------------------------------
+
+verify-signature
+meta {
+    doc: """
+    Verify an `X-SHA2-Signature` hex digest against a raw request body using
+    HMAC-SHA256 in constant time. Fails closed on an empty/blank secret or
+    signature and marks the secret via `::hot::ctx/mark-secret`. Exposed for
+    testing; `verify-request` reads the header and raw body from the request.
+
+    **Example**
+
+    ```hot
+    secret "whsec_example"
+    body "{\"payload\":{\"resource_type\":\"check\",\"action\":\"check.completed\"}}"
+    sig ::hot::hmac/hmac-sha256(secret, body)
+    ::onfido::webhooks/verify-signature(sig, body, secret)  // true
+    ```
+    """
+}
+fn (signature: Str, raw-body: Str | Bytes, secret: Str): Bool {
+  sig lowercase(trim(signature))
+  cond {
+    // An empty key would make every signature forgeable: fail closed.
+    is-empty(trim(secret)) => { false }
+    is-empty(sig) => { false }
+    => {
+      ::ctx/mark-secret(secret)
+      ::hmac/hmac-verify-hex(secret, raw-body, sig, "sha256")
+    }
+  }
+}
+
+verify-request
+meta {
+    ctx: {"onfido.webhook.token": {required: false}},
+    doc: """
+    Verify an inbound Onfido webhook request: checks `X-SHA2-Signature`
+    against `::hot::http/raw-body(request)` in constant time. Uses the
+    `onfido.webhook.token` context variable by default (halting with `fail`
+    when unset), or an explicit `secret`; an empty explicit secret always
+    returns `false` (fails closed).
+
+    **Example**
+
+    ```hot
+    onfido-webhook
+    meta {webhook: {service: "onfido", path: "/onfido/webhook"}, secret-headers: ["x-sha2-signature"]}
+    fn (request) {
+      cond {
+        not(::onfido::webhooks/verify-request(request)) => {
+          ::hot::http/HttpResponse({status: 401, body: "invalid signature"})
+        }
+        => {
+          event ::onfido::webhooks/parse-event(request)
+          ::hot::http/HttpResponse({status: 200, body: {action: event.action}})
+        }
+      }
+    }
+    ```
+    """
+}
+fn
+(request: Map): Bool {
+  secret or(::ctx/get("onfido.webhook.token"), "")
+  if(is-empty(trim(secret)),
+    fail("onfido.webhook.token is not set. Add the webhook token from the Onfido Dashboard in Context Variables to verify webhook requests.")
+  )
+  verify-request(request, secret)
+},
+(request: Map, secret: Str): Bool {
+  headers or(get(request, "headers"), {})
+  sig or(header(headers, "x-sha2-signature"), "")
+  verify-signature(sig, ::hot::http/raw-body(request), secret)
+}
+
+// ---------------------------------------------------------------------------
+// Event parsing and deduplication
+// ---------------------------------------------------------------------------
+
+decode-source
+meta {no-doc: true}
+fn (source: Any): Map {
+  cond {
+    is-map(source) => {
+      cond {
+        is-map(get(source, "payload")) => { source }
+        or(is-some(get(source, "resource_type")), is-some(get(source, "action"))) => { {payload: source} }
+        is-map(get(source, "body")) => { decode-source(get(source, "body")) }
+        is-str(get(source, "body")) => { decode-source(get(source, "body")) }
+        is-some(get(source, "body-bytes")) => { decode-source(Str(get(source, "body-bytes"))) }
+        is-some(get(source, "body-raw")) => { decode-source(get(source, "body-raw")) }
+        => { source }
+      }
+    }
+
+    is-bytes(source) => { decode-source(Str(source)) }
+
+    is-str(source) => {
+      parsed from-json(source)
+      match parsed {
+        Result.Err => { {} }
+        Map => { decode-source(parsed) }
+        _ => { {} }
+      }
+    }
+    => { {} }
+  }
+}
+
+parse-event
+meta {
+    doc: """
+    Normalize an Onfido webhook payload (`{payload: {resource_type, action,
+    object: {id, status, completed_at_iso8601, href}, resource?}}`) into a flat
+    Map with keys `resource-type`, `action`, `object-id`, `status`,
+    `completed-at`, `href`, `workflow-run-id`, `object`, `resource`, and
+    `payload`. Accepts the webhook request Map, decoded JSON Map, or raw JSON
+    `Str`. Always verify the request first with `verify-request`.
+
+    **Example**
+
+    ```hot
+    event ::onfido::webhooks/parse-event({
+      payload: {
+        resource_type: "check",
+        action: "check.completed",
+        object: {
+          id: "chk-123",
+          status: "complete",
+          completed_at_iso8601: "2026-06-08T12:00:00Z",
+          href: "https://api.eu.onfido.com/v3.6/checks/chk-123"
+        }
+      }
+    })
+    event.action  // "check.completed"
+    event.object-id  // "chk-123"
+    ```
+    """
+}
+fn (source: Any): Map {
+  envelope decode-source(source)
+  raw-payload get(envelope, "payload")
+  p if(is-map(raw-payload), raw-payload, {})
+  raw-obj get(p, "object")
+  obj if(is-map(raw-obj), raw-obj, {})
+  raw-res get(p, "resource")
+  res if(is-map(raw-res), raw-res, null)
+  res-type get(p, "resource_type")
+  obj-id get(obj, "id")
+  wf-run-id cond {
+    is-some(get(obj, "workflow_run_id")) => { get(obj, "workflow_run_id") }
+    and(is-map(res), is-some(get(res, "workflow_run_id"))) => { get(res, "workflow_run_id") }
+    eq(res-type, "workflow_run") => { obj-id }
+    => { null }
+  }
+  {
+    resource-type: res-type,
+    action: get(p, "action"),
+    object-id: obj-id,
+    status: or(get(obj, "status"), if(is-map(res), get(res, "status"), null)),
+    completed-at: or(get(obj, "completed_at_iso8601"), get(obj, "completed_at")),
+    href: get(obj, "href"),
+    workflow-run-id: wf-run-id,
+    object: obj,
+    resource: res,
+    payload: p
+  }
+}
+
+construct-event
+meta {
+    ctx: {"onfido.webhook.token": {required: false}},
+    doc: """
+    Verify an Onfido webhook request (see `verify-request`) and return the
+    normalized event (see `parse-event`), or an `Err` if signature verification
+    fails or the body is not valid JSON.
+
+    **Example**
+
+    ```hot
+    onfido-webhook
+    meta {webhook: {service: "onfido", path: "/onfido/webhook"}, secret-headers: ["x-sha2-signature"]}
+    fn (request) {
+      event ::onfido::webhooks/construct-event(request)
+      cond {
+        is-err(event) => { ::hot::http/HttpResponse({status: 401, body: "invalid signature"}) }
+        => { ::hot::http/HttpResponse({status: 200, body: {key: ::onfido::webhooks/dedupe-key(event)}}) }
+      }
+    }
+    ```
+    """
+}
+fn
+(request: Map): Map {
+  secret or(::ctx/get("onfido.webhook.token"), "")
+  if(is-empty(trim(secret)),
+    fail("onfido.webhook.token is not set. Add the webhook token from the Onfido Dashboard in Context Variables to verify webhook requests.")
+  )
+  construct-event(request, secret)
+},
+(request: Map, secret: Str): Map {
+  cond {
+    not(verify-request(request, secret)) => { err("onfido: webhook signature verification failed") }
+    is-map(get(request, "body")) => { parse-event(request.body) }
+    => {
+      raw ::hot::http/raw-body(request)
+      parsed from-json(if(is-bytes(raw), Str(raw), raw))
+      cond {
+        is-err(parsed) => { err("onfido: webhook body is not valid JSON") }
+        not(is-map(parsed)) => { err("onfido: webhook body must be a JSON object") }
+        => { parse-event(parsed) }
+      }
+    }
+  }
+}
+
+dedupe-key
+meta {
+    doc: """
+    Compute a stable, deterministic deduplication key for idempotent handling
+    of Onfido webhook retries: joins `resource-type`, `action`, `object-id`,
+    `status`, and `completed-at` with `|`. Accepts either a normalized event
+    from `parse-event` or a raw Onfido webhook payload. Pure.
+
+    **Example**
+
+    ```hot
+    ::onfido::webhooks/dedupe-key({
+      resource-type: "check",
+      action: "check.completed",
+      object-id: "chk-123",
+      status: "complete",
+      completed-at: "2026-06-08T12:00:00Z"
+    })
+    // "check|check.completed|chk-123|complete|2026-06-08T12:00:00Z"
+    ```
+    """
+}
+fn (event: Map): Str {
+  normalized if(is-map(get(event, "payload")), if(is-some(get(event, "object-id")), event, parse-event(event)), event)
+  parts [
+    get(normalized, "resource-type"),
+    get(normalized, "action"),
+    get(normalized, "object-id"),
+    get(normalized, "status"),
+    get(normalized, "completed-at")
+  ]
+  join(map(filter(parts, is-some), (v) { Str(v) }), "|")
+}

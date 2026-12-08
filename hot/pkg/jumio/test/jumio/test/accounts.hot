@@ -1,0 +1,242 @@
+::jumio::test::accounts ns
+meta ["test"]
+
+// Hermetic unit tests for ::jumio::accounts: request validation, path encoding,
+// decision normalization, terminal status checks, and opts forwarding.
+
+::accounts ::jumio::accounts
+::jumio ::jumio
+
+BLANK {access-token: ""}
+
+refused fn (result: Result, key: Str): Bool {
+  and(is-err(result), contains(err-message(result), key), contains(err-message(result), "blank or null"))
+}
+
+// ============================================================================
+// Account request validation & path builders
+// ============================================================================
+
+test-validate-account-request
+meta ["test"]
+fn () {
+  valid ::accounts/validate-account-request({
+    customerInternalReference: "order-1001",
+    userReference: null,
+    callbackUrl: "https://myapp.hot.dev/jumio/callback",
+    web: {successUrl: "https://myapp.hot.dev/ok", errorUrl: null},
+    workflowDefinition: {key: 10011}
+  })
+  assert-eq({
+    customerInternalReference: "order-1001",
+    callbackUrl: "https://myapp.hot.dev/jumio/callback",
+    web: {successUrl: "https://myapp.hot.dev/ok"},
+    workflowDefinition: {key: 10011}
+  }, valid)
+
+  // String workflow definition key is also accepted by Jumio
+  str-key ::accounts/validate-account-request({
+    customerInternalReference: "order-1002",
+    workflowDefinition: {key: "10549"}
+  })
+  assert-eq("10549", str-key.workflowDefinition.key)
+
+  // Missing or blank required fields fail before sending
+  assert(is-err(::accounts/validate-account-request({workflowDefinition: {key: 10011}})), "missing customerInternalReference")
+  assert(is-err(::accounts/validate-account-request({customerInternalReference: "  ", workflowDefinition: {key: 10011}})), "blank customerInternalReference")
+  assert(is-err(::accounts/validate-account-request({customerInternalReference: "ref-1"})), "missing workflowDefinition")
+  assert(is-err(::accounts/validate-account-request({customerInternalReference: "ref-1", workflowDefinition: {}})), "missing workflowDefinition.key")
+  assert(is-err(::accounts/validate-account-request({customerInternalReference: "ref-1", workflowDefinition: {key: " "}})), "blank workflowDefinition.key")
+}
+
+test-path-builders-and-encoding
+meta ["test"]
+fn () {
+  assert-eq(
+    "/api/v1/accounts/acc-1/workflow-executions/wf-2",
+    ::accounts/workflow-execution-path("acc-1", "wf-2")
+  )
+  assert-eq(
+    "/api/v1/accounts/acc%2F1/workflow-executions/wf%202",
+    ::accounts/workflow-execution-path("acc/1", "wf 2")
+  )
+  assert(is-err(::accounts/workflow-execution-path("", "wf-2")))
+  assert(is-err(::accounts/workflow-execution-path("acc-1", "  ")))
+
+  assert-eq(
+    "/api/v1/accounts/acc-1/credentials/cred-1/parts/FRONT",
+    ::accounts/credential-part-path("acc-1", "cred-1", "FRONT")
+  )
+  assert-eq(
+    "/api/v1/accounts/acc-1/credentials/cred%2F1/parts/LIVENESS_1",
+    ::accounts/credential-part-path("acc-1", "cred/1", "LIVENESS_1")
+  )
+  assert(is-err(::accounts/credential-part-path("", "cred-1", "FRONT")))
+  assert(is-err(::accounts/credential-part-path("acc-1", "", "FRONT")))
+  assert(is-err(::accounts/credential-part-path("acc-1", "cred-1", " ")))
+}
+
+// ============================================================================
+// Status checks & decision normalization
+// ============================================================================
+
+test-is-done
+meta ["test"]
+fn () {
+  assert(::accounts/is-done({workflow: {status: "PROCESSED"}}))
+  assert(::accounts/is-done({workflowExecution: {status: "PROCESSED"}}))
+  assert(::accounts/is-done({workflowExecution: {status: "DONE"}}))
+  assert(::accounts/is-done({status: "SESSION_EXPIRED"}))
+  assert(::accounts/is-done({status: "TOKEN_EXPIRED"}))
+
+  assert(not(::accounts/is-done({workflow: {status: "INITIATED"}})))
+  assert(not(::accounts/is-done({workflow: {status: "ACQUISITION_STARTED"}})))
+  assert(not(::accounts/is-done({workflow: {status: "ACQUIRED"}})))
+  assert(not(::accounts/is-done({})))
+}
+
+test-parse-decision-top-level-passed
+meta ["test"]
+fn () {
+  execution {
+    timestamp: "2026-06-08T12:34:56.789Z",
+    account: {id: "acc-111"},
+    workflow: {id: "wf-222", status: "PROCESSED", definitionKey: "10011"},
+    decision: {
+      type: "PASSED",
+      details: {label: "OK"},
+      risk: {score: 12}
+    },
+    capabilities: {
+      usability: [
+        {
+          id: "cap-u1",
+          credentials: [
+            {
+              id: "cred-id-1",
+              category: "ID",
+              href: "https://retrieval.amer-1.jumio.ai/api/v1/accounts/acc-111/credentials/cred-id-1/parts/FRONT"
+            }
+          ],
+          decision: {type: "PASSED", details: {label: "OK"}}
+        }
+      ],
+      extraction: [
+        {
+          id: "cap-e1",
+          credentials: [{id: "cred-id-1", category: "ID"}],
+          decision: {type: "PASSED", details: {label: "OK"}},
+          extractedData: {firstName: "JOHN", lastName: "DOE", dateOfBirth: "1990-01-01"}
+        }
+      ],
+      similarity: [
+        {
+          id: "cap-s1",
+          credentials: [{id: "cred-id-1", category: "ID"}, {id: "cred-selfie-1", category: "FACEMAP"}],
+          decision: {type: "PASSED", details: {label: "MATCH"}}
+        }
+      ]
+    }
+  }
+
+  summary ::accounts/parse-decision(execution)
+  assert-eq("acc-111", summary.account-id)
+  assert-eq("wf-222", summary.workflow-execution-id)
+  assert-eq("PROCESSED", summary.status)
+  assert-eq("PASSED", summary.type)
+  assert-eq("OK", summary.label)
+  assert-eq(12, summary.risk-score)
+  assert(summary.passed)
+  assert(not(summary.rejected))
+  assert(not(summary.warning))
+  assert(not(summary.not-executed))
+  assert-eq([], summary.reasons)
+  assert-eq("MATCH", first(summary.capabilities.similarity).label)
+  assert-eq("cred-id-1", first(first(summary.capabilities.usability).credentials).id)
+  // Raw PII extractedData is never copied into normalized capability entries
+  assert(is-null(get(first(summary.capabilities.extraction), "extractedData")))
+}
+
+test-parse-decision-nested-rejected-and-reasons
+meta ["test"]
+fn () {
+  execution {
+    account: {id: "acc-999"},
+    workflowExecution: {
+      id: "wf-888",
+      status: "PROCESSED",
+      decision: {
+        type: "REJECTED",
+        details: {subDecision: "REJECTED"}
+      },
+      risk: {score: 95},
+      capabilities: {
+        usability: [
+          {id: "u1", decision: {type: "PASSED", details: {label: "OK"}}}
+        ],
+        imageChecks: [
+          {id: "ic1", decision: {type: "REJECTED", details: {label: "FAKE"}}}
+        ],
+        watchlistScreening: [
+          {id: "wl1", decision: {type: "WARNING", details: {label: "ALERT"}}}
+        ],
+        dataChecks: [
+          {id: "dc1", decision: {type: "NOT_EXECUTED", details: {label: "PRECONDITION_NOT_FULFILLED"}}}
+        ]
+      }
+    }
+  }
+
+  summary ::jumio/parse-decision(execution)
+  assert-eq("acc-999", summary.account-id)
+  assert-eq("wf-888", summary.workflow-execution-id)
+  assert-eq("REJECTED", summary.type)
+  assert-eq("REJECTED", summary.label)
+  assert-eq(95, summary.risk-score)
+  assert(summary.rejected)
+  assert(not(summary.passed))
+  assert-eq(3, length(summary.reasons))
+  labels map(summary.reasons, (r) { r.label })
+  assert(in("FAKE", labels))
+  assert(in("ALERT", labels))
+  assert(in("PRECONDITION_NOT_FULFILLED", labels))
+}
+
+// ============================================================================
+// Opts pass-through & blank ID guards across all endpoints and top-level aliases
+// ============================================================================
+
+test-endpoints-pass-opts-and-guard-blank-ids
+meta ["test"]
+fn () {
+  valid-req {customerInternalReference: "order-1", workflowDefinition: {key: 10011}}
+
+  assert(refused(::accounts/create-account(valid-req, BLANK), "access-token"))
+  assert(refused(::jumio/create-account(valid-req, BLANK), "access-token"))
+
+  assert(refused(::accounts/update-account("acc-1", valid-req, BLANK), "access-token"))
+  assert(refused(::jumio/update-account("acc-1", valid-req, BLANK), "access-token"))
+
+  assert(refused(::accounts/delete-account("acc-1", BLANK), "access-token"))
+  assert(refused(::jumio/delete-account("acc-1", BLANK), "access-token"))
+
+  assert(refused(::accounts/get-workflow-execution("acc-1", "wf-1", BLANK), "access-token"))
+  assert(refused(::jumio/get-workflow-execution("acc-1", "wf-1", BLANK), "access-token"))
+
+  assert(refused(::accounts/get-workflow-status("acc-1", "wf-1", BLANK), "access-token"))
+  assert(refused(::jumio/get-workflow-status("acc-1", "wf-1", BLANK), "access-token"))
+
+  assert(refused(::accounts/download-credential-part("acc-1", "cred-1", "FRONT", BLANK), "access-token"))
+  assert(refused(::jumio/download-credential-part("acc-1", "cred-1", "FRONT", BLANK), "access-token"))
+
+  // Blank IDs err before credential resolution or network calls
+  assert(is-err(::accounts/update-account("", valid-req)))
+  assert(is-err(::accounts/delete-account("  ")))
+  assert(is-err(::accounts/get-workflow-execution("", "wf-1")))
+  assert(is-err(::accounts/get-workflow-execution("acc-1", "")))
+  assert(is-err(::accounts/get-workflow-status("", "wf-1")))
+  assert(is-err(::accounts/get-workflow-status("acc-1", " ")))
+  assert(is-err(::accounts/download-credential-part("", "cred-1", "FRONT")))
+  assert(is-err(::accounts/download-credential-part("acc-1", "", "FRONT")))
+  assert(is-err(::accounts/download-credential-part("acc-1", "cred-1", "")))
+}

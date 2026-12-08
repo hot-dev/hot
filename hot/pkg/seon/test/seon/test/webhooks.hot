@@ -1,0 +1,231 @@
+::seon::test::webhooks ns
+meta ["test"]
+
+::webhooks ::seon::webhooks
+
+// Vectors generated independently with Python's hmac module:
+//   hmac.new(secret, f"{ts}.".encode() + body, hashlib.sha256).hexdigest()
+SECRET "seon_whsec_test_key_123"
+SECRET_2 "seon_whsec_rotated_456"
+TS 1735689600
+
+PING_BODY """{"event":"ping","message":"Webhook URL validation check."}"""
+PING_SIG "bf5139db5fa733be74aeb2b37579fdae1ced21bb2c7584c88f60510ea8c488d8"
+
+TXN_BODY """{"event":"transaction/processed","timestamp":"2026-12-01T12:00:00Z","data":{"transaction_id":"txn_9001","state":"REVIEW","fraud_score":62.5}}"""
+TXN_SIG "778d58fb766dac7567bf543467e1c423654464a8109706715ea8e5ff322704be"
+TXN_SIG_KEY2 "c53ac48433a3397c8a0395d70261a8c69028627a6fe952c64886fb422ffbedf5"
+
+UTF8_BODY """{"event":"idv:session_finished","session_id":"sess_1","data":{"name":"José 日本","status":"APPROVED"}}"""
+UTF8_SIG "3a1cd579a30b8b24d1c3c0dfef7bfbce4a7a0542acfab07e3f3bc43555edeb5b"
+
+RAW_BYTES_HEX "7b226576656e74223a22a0ff227d"
+RAW_BYTES_SIG "dc07d1452babd8b09cddb97328ec4af8dbb54f6d1bdb97e2d2d5b29ea4903dab"
+
+// The documented SEON-Signature form: `t` timestamp plus `sig` entries.
+sig-header fn (ts: Int | Str, sig: Str): Str {
+  `t=${ts},sig=${sig}`
+}
+
+// ============================================================================
+// Header parsing and signing
+// ============================================================================
+
+test-parse-signature-header
+meta ["test"] fn () {
+  p ::webhooks/parse-signature-header(`kid=key_1, t=${TS}, sig=${TXN_SIG}, sig=${TXN_SIG_KEY2}, other=foo`)
+  assert-eq("1735689600", p.t)
+  assert-eq([TXN_SIG, TXN_SIG_KEY2], p.sigs)
+  assert-eq({kid: "key_1", t: "1735689600", other: "foo"}, p.parts, "non-sig entries kept as parts")
+
+  // `v1` entries are accepted as signatures alongside `sig`.
+  mixed ::webhooks/parse-signature-header(`t=${TS},sig=${TXN_SIG},v1=${TXN_SIG_KEY2}`)
+  assert-eq([TXN_SIG, TXN_SIG_KEY2], mixed.sigs)
+  assert-eq({t: "1735689600"}, mixed.parts)
+
+  empty ::webhooks/parse-signature-header("malformed")
+  assert-eq("", empty.t)
+  assert-eq([], empty.sigs)
+  assert-eq({}, empty.parts)
+}
+
+test-sign-payload-matches-python-vectors
+meta ["test"] fn () {
+  assert-eq(PING_SIG, ::webhooks/sign-payload(SECRET, TS, PING_BODY))
+  assert-eq(TXN_SIG, ::webhooks/sign-payload(SECRET, TS, TXN_BODY))
+  assert-eq(TXN_SIG_KEY2, ::webhooks/sign-payload(SECRET_2, TS, TXN_BODY))
+  assert-eq(UTF8_SIG, ::webhooks/sign-payload(SECRET, TS, UTF8_BODY))
+  assert-eq(UTF8_SIG, ::webhooks/sign-payload(SECRET, TS, Bytes(UTF8_BODY)))
+  assert-eq(RAW_BYTES_SIG, ::webhooks/sign-payload(SECRET, TS, ::hot::hex/decode(RAW_BYTES_HEX)))
+}
+
+// ============================================================================
+// Signature verification, tamper rejection, and replay protection
+// ============================================================================
+
+test-verify-signature-at-valid-and-window-edges
+meta ["test"] fn () {
+  hdr sig-header(TS, TXN_SIG)
+  assert(::webhooks/verify-signature-at(hdr, TXN_BODY, SECRET, 300, TS), "exact timestamp verifies")
+  assert(::webhooks/verify-signature-at(hdr, TXN_BODY, SECRET, 300, add(TS, 300)), "at upper tolerance boundary")
+  assert(::webhooks/verify-signature-at(hdr, TXN_BODY, SECRET, 300, sub(TS, 300)), "at lower tolerance boundary")
+  assert(::webhooks/verify-signature-at(sig-header(TS, uppercase(TXN_SIG)), TXN_BODY, SECRET, 300, TS), "uppercase hex accepted")
+}
+
+test-verify-signature-at-replay-rejection
+meta ["test"] fn () {
+  hdr sig-header(TS, TXN_SIG)
+  assert(not(::webhooks/verify-signature-at(hdr, TXN_BODY, SECRET, 300, add(TS, 301))), "stale delivery rejected")
+  assert(not(::webhooks/verify-signature-at(hdr, TXN_BODY, SECRET, 300, sub(TS, 301))), "too-far-future delivery rejected")
+  assert(::webhooks/verify-signature-at(hdr, TXN_BODY, SECRET, 0, add(TS, 999999)), "tolerance 0 disables replay window")
+  assert(not(::webhooks/verify-signature-at(hdr, TXN_BODY, SECRET, -1, TS)), "negative tolerance fails closed")
+}
+
+test-verify-signature-at-documented-sig-form
+meta ["test"] fn () {
+  // Header shaped as SEON's reference verifier parses it: t, key ID, sig.
+  assert(::webhooks/verify-signature-at(`t=${TS},kid=key_1,sig=${TXN_SIG}`, TXN_BODY, SECRET, 300, TS), "t,kid,sig verifies")
+  assert(::webhooks/verify-signature-at(`sig=${PING_SIG},t=${TS}`, PING_BODY, SECRET, 300, TS), "entry order does not matter")
+  assert(::webhooks/verify-signature-at(`t=${TS},v1=${TXN_SIG}`, TXN_BODY, SECRET, 300, TS), "v1 entry still accepted")
+  assert(not(::webhooks/verify-signature-at(`t=${TS},kid=${TXN_SIG}`, TXN_BODY, SECRET, 300, TS)), "signature under a non-signature key rejected")
+}
+
+test-verify-signature-at-key-rotation
+meta ["test"] fn () {
+  rotated `t=${TS},kid=key_2,sig=${TXN_SIG},sig=${TXN_SIG_KEY2}`
+  assert(::webhooks/verify-signature-at(rotated, TXN_BODY, SECRET, 300, TS), "old key verifies")
+  assert(::webhooks/verify-signature-at(rotated, TXN_BODY, SECRET_2, 300, TS), "new key verifies")
+  assert(not(::webhooks/verify-signature-at(rotated, TXN_BODY, "wrong_secret", 300, TS)), "unrelated key rejected")
+}
+
+test-verify-signature-at-tamper-and-fail-closed
+meta ["test"] fn () {
+  hdr sig-header(TS, TXN_SIG)
+  tampered-body replace(TXN_BODY, "REVIEW", "APPROVE")
+  assert(not(::webhooks/verify-signature-at(hdr, tampered-body, SECRET, 300, TS)), "tampered body rejected")
+  assert(not(::webhooks/verify-signature-at(sig-header(add(TS, 1), TXN_SIG), TXN_BODY, SECRET, 300, add(TS, 1))), "tampered timestamp rejected")
+  assert(not(::webhooks/verify-signature-at(sig-header(TS, replace(TXN_SIG, "778d", "778e")), TXN_BODY, SECRET, 300, TS)), "tampered signature rejected")
+  assert(not(::webhooks/verify-signature-at(hdr, TXN_BODY, "other_secret", 300, TS)), "wrong secret rejected")
+  assert(not(::webhooks/verify-signature-at("", TXN_BODY, SECRET, 300, TS)), "empty header rejected")
+  assert(not(::webhooks/verify-signature-at(`kid=k1,sig=${TXN_SIG}`, TXN_BODY, SECRET, 300, TS)), "missing timestamp rejected")
+  assert(not(::webhooks/verify-signature-at(`t=abc,sig=${TXN_SIG}`, TXN_BODY, SECRET, 300, TS)), "non-numeric timestamp rejected")
+  assert(not(::webhooks/verify-signature-at(`t=${TS},kid=k1`, TXN_BODY, SECRET, 300, TS)), "missing sig rejected")
+
+  // Empty secret MUST fail closed even if caller passes HMAC computed with "".
+  forged ::hot::hmac/hmac-sha256("", `${TS}.${TXN_BODY}`)
+  assert(not(::webhooks/verify-signature-at(sig-header(TS, forged), TXN_BODY, "", 300, TS)), "empty secret fails closed")
+}
+
+test-verify-request-headers-and-raw-bytes
+meta ["test"] fn () {
+  now ::hot::time/epoch-seconds()
+  live-sig ::webhooks/sign-payload(SECRET, now, PING_BODY)
+  req {
+    headers: {"SEON-Signature": sig-header(now, live-sig), "Request-Id": "req_ping_1"},
+    body-raw: PING_BODY
+  }
+
+  assert(::webhooks/verify-request(req, SECRET), "mixed-case SEON-Signature verifies")
+
+  lower-req {
+    headers: {"seon-signature": sig-header(now, live-sig)},
+    body-raw: PING_BODY
+  }
+
+  assert(::webhooks/verify-request(lower-req, SECRET), "lowercase header verifies")
+
+  // body-bytes takes precedence over lossy body-raw via ::hot::http/raw-body.
+  raw ::hot::hex/decode(RAW_BYTES_HEX)
+  bytes-sig ::webhooks/sign-payload(SECRET, now, raw)
+  bytes-req {
+    headers: {"seon-signature": sig-header(now, bytes-sig)},
+    body-raw: "lossy-fallback",
+    body-bytes: raw
+  }
+
+  assert(::webhooks/verify-request(bytes-req, SECRET), "raw bytes body verified")
+
+  // Replay rejected via verify-request using an old timestamp.
+  stale-req {
+    headers: {"seon-signature": sig-header(TS, PING_SIG)},
+    body-raw: PING_BODY
+  }
+
+  assert(not(::webhooks/verify-request(stale-req, SECRET, 300)), "old vector rejected against current wall clock")
+  assert(::webhooks/verify-request(stale-req, SECRET, 0), "tolerance 0 accepts old vector")
+  assert(not(::webhooks/verify-request(req, "")), "empty explicit secret fails closed")
+
+  // SEON sends unsigned deliveries when no signing key is set up; they are rejected.
+  unsigned-ping {headers: {"Request-Id": "req_ping_2"}, body-raw: PING_BODY}
+  assert(not(::webhooks/verify-request(unsigned-ping, SECRET)), "unsigned delivery rejected")
+  assert(is-err(::webhooks/construct-event(unsigned-ping, SECRET)), "unsigned delivery errs in construct-event")
+}
+
+// ============================================================================
+// construct-event, parse-event, dedupe-key
+// ============================================================================
+
+test-construct-event
+meta ["test"] fn () {
+  now ::hot::time/epoch-seconds()
+  sig ::webhooks/sign-payload(SECRET, now, TXN_BODY)
+  req {
+    headers: {
+      "SEON-Signature": sig-header(now, sig),
+      "Request-Id": "req_abc_123",
+      "Webhook-Schema-Version": "v1"
+    },
+    body-raw: TXN_BODY
+  }
+
+  ev ::webhooks/construct-event(req, SECRET)
+  assert-eq("transaction/processed", ev.event)
+  assert-eq("req_abc_123", ev.request-id)
+  assert-eq("v1", ev.schema-version)
+  assert-eq("txn_9001", ev.transaction-id)
+  assert-eq("REVIEW", ev.state)
+  assert-eq(false, ev.is-ping)
+  assert-eq(62.5, ev.data.fraud_score)
+
+  assert(is-err(::webhooks/construct-event(req, "wrong")), "bad signature errs")
+
+  bad-json-sig ::webhooks/sign-payload(SECRET, now, "not json")
+  bad-json-req {headers: {"seon-signature": sig-header(now, bad-json-sig)}, body-raw: "not json"}
+  assert(is-err(::webhooks/construct-event(bad-json-req, SECRET)), "invalid JSON errs")
+}
+
+test-parse-event-variants-and-dedupe-key
+meta ["test"] fn () {
+  ping ::webhooks/parse-event(PING_BODY)
+  assert-eq("ping", ping.event)
+  assert-eq(true, ping.is-ping)
+
+  idv ::webhooks/parse-event({
+    headers: {"Request-Id": "req_idv_9", "Webhook-Schema-Version": "v1"},
+    body-raw: UTF8_BODY
+  })
+  assert-eq("idv:session_finished", idv.event)
+  assert-eq("sess_1", idv.session-id)
+  assert-eq("APPROVED", idv.state)
+  assert-eq("req_idv_9", idv.request-id)
+  assert-eq("idv:session_finished|req_idv_9", ::webhooks/dedupe-key(idv), "dedupe-key prefers Request-Id")
+
+  orch ::webhooks/parse-event({
+    event: "orchestration/workflow_execution_finished",
+    execution_id: "exec_42",
+    timestamp: "2026-12-01T12:30:00Z",
+    data: {state: "DECLINE"}
+  })
+  assert-eq("exec_42", orch.execution-id)
+  assert-eq("DECLINE", orch.state)
+  assert-eq(
+    "orchestration/workflow_execution_finished|exec_42|DECLINE|2026-12-01T12:30:00Z",
+    ::webhooks/dedupe-key(orch),
+    "dedupe-key falls back cleanly without Request-Id"
+  )
+
+  garbage ::webhooks/parse-event("not json")
+  assert(is-null(garbage.event))
+  assert-eq({}, garbage.payload)
+  assert-eq("", ::webhooks/dedupe-key(garbage))
+}

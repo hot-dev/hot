@@ -1,0 +1,436 @@
+::onfido::checks ns
+meta {
+    doc: """
+    Onfido Checks, Reports, Documents, and Live Photos (API v3.6): create,
+    inspect, resume, and download checks as PDF `Bytes`; retrieve, list,
+    resume, and cancel individual reports; and list or download uploaded
+    identity documents and live photos as `Bytes`.
+
+    Every API-calling function accepts an optional trailing `opts` Map for
+    per-call credentials (`api-token`, `region`, `base-url`); see
+    `::onfido::api/resolve`.
+    """
+}
+
+::api ::onfido::api
+
+seg ::onfido::api/seg
+
+TERMINAL_STATUSES
+meta {no-doc: true}
+["complete", "withdrawn", "cancelled"]
+
+is-non-blank
+meta {no-doc: true}
+fn (value: Any): Bool {
+  and(is-str(value), not(is-empty(trim(or(value, "")))))
+}
+
+// ---------------------------------------------------------------------------
+// Checks
+// ---------------------------------------------------------------------------
+
+validate-check
+meta {
+    doc: """
+    Compact a `POST /checks` payload and verify that `applicant_id` is a
+    non-blank string and `report_names` is a non-empty vector of report names
+    (e.g. `["document", "facial_similarity_photo"]`). Exposed for testing.
+
+    **Example**
+
+    ```hot
+    ::onfido::checks/validate-check({applicant_id: "app-1", report_names: ["document"], tags: null})
+    // {applicant_id: "app-1", report_names: ["document"]}
+    ```
+    """
+}
+fn (params: Map): Map {
+  body ::api/compact(untype(params))
+  reports get(body, "report_names")
+  cond {
+    not(is-non-blank(get(body, "applicant_id"))) => {
+      err("onfido: applicant_id is required and must be a non-blank string")
+    }
+
+    or(not(is-vec(reports)), is-empty(reports)) => {
+      err("onfido: report_names is required and must be a non-empty vector of report names")
+    }
+    => { body }
+  }
+}
+
+create-check
+meta {
+    doc: """
+    `POST /checks` — Create a check for an applicant. Requires `applicant_id`
+    and `report_names` (e.g. `["document", "facial_similarity_photo"]`);
+    optional fields include `document_ids`, `asynchronous`, `tags`,
+    `suppress_form_emails`, `applicant_provides_data`, `webhook_ids`,
+    `redirect_uri`, `sub_result`, `consider`, and `report_configuration`.
+
+    **Example**
+
+    ```hot
+    check ::onfido::checks/create-check({
+      applicant_id: "1030303-123123-123123",
+      report_names: ["document", "facial_similarity_photo"]
+    })
+    check.id
+    ```
+    """
+}
+fn
+(params: Map): Map {
+  create-check(params, {})
+},
+(params: Map, opts: Map): Map {
+  body validate-check(params)
+  if(is-err(body), body, ::api/send("POST", "/checks", {}, body, opts))
+}
+
+get-check
+meta {
+    doc: """
+    `GET /checks/{check_id}` — Retrieve a check by ID.
+
+    **Example**
+
+    ```hot
+    check ::onfido::checks/get-check("chk-123")
+    check.result
+    ```
+    """
+}
+fn
+(check-id: Str): Map {
+  get-check(check-id, {})
+},
+(check-id: Str, opts: Map): Map {
+  cond {
+    not(is-non-blank(check-id)) => { err("onfido: check-id must be a non-blank string") }
+    => { ::api/send("GET", `/checks/${seg(check-id)}`, {}, null, opts) }
+  }
+}
+
+list-checks
+meta {
+    doc: """
+    `GET /checks?applicant_id=...` — List all checks for an applicant
+    (`{checks: [...]}`).
+
+    **Example**
+
+    ```hot
+    res ::onfido::checks/list-checks("1030303-123123-123123")
+    map(res.checks, (c) { c.id })
+    ```
+    """
+}
+fn
+(applicant-id: Str): Map {
+  list-checks(applicant-id, {})
+},
+(applicant-id: Str, opts: Map): Map {
+  cond {
+    not(is-non-blank(applicant-id)) => { err("onfido: applicant-id must be a non-blank string") }
+    => { ::api/send("GET", "/checks", {applicant_id: trim(applicant-id)}, null, opts) }
+  }
+}
+
+resume-check
+meta {
+    doc: """
+    `POST /checks/{check_id}/resume` — Resume a paused check. Returns `null` on
+    `204 No Content`.
+
+    **Example**
+
+    ```hot
+    ::onfido::checks/resume-check("chk-123")
+    ```
+    """
+}
+fn
+(check-id: Str): Any {
+  resume-check(check-id, {})
+},
+(check-id: Str, opts: Map): Any {
+  cond {
+    not(is-non-blank(check-id)) => { err("onfido: check-id must be a non-blank string") }
+    => { ::api/send("POST", `/checks/${seg(check-id)}/resume`, {}, null, opts) }
+  }
+}
+
+download-check
+meta {
+    doc: """
+    `GET /checks/{check_id}/download` — Download a completed check summary PDF
+    as `Bytes`.
+
+    **Example**
+
+    ```hot
+    pdf ::onfido::checks/download-check("chk-123")
+    length(pdf)
+    ```
+    """
+}
+fn
+(check-id: Str): Bytes {
+  download-check(check-id, {})
+},
+(check-id: Str, opts: Map): Bytes {
+  cond {
+    not(is-non-blank(check-id)) => { err("onfido: check-id must be a non-blank string") }
+    => { ::api/get-bytes(`/checks/${seg(check-id)}/download`, "application/pdf, */*", opts) }
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Reports
+// ---------------------------------------------------------------------------
+
+get-report
+meta {
+    doc: """
+    `GET /reports/{report_id}` — Retrieve an individual report by ID.
+
+    **Example**
+
+    ```hot
+    report ::onfido::checks/get-report("rep-123")
+    report.result
+    ```
+    """
+}
+fn
+(report-id: Str): Map {
+  get-report(report-id, {})
+},
+(report-id: Str, opts: Map): Map {
+  cond {
+    not(is-non-blank(report-id)) => { err("onfido: report-id must be a non-blank string") }
+    => { ::api/send("GET", `/reports/${seg(report-id)}`, {}, null, opts) }
+  }
+}
+
+list-reports
+meta {
+    doc: """
+    `GET /reports?check_id=...` — List all reports belonging to a check
+    (`{reports: [...]}`).
+
+    **Example**
+
+    ```hot
+    res ::onfido::checks/list-reports("chk-123")
+    map(res.reports, (r) { r.name })
+    ```
+    """
+}
+fn
+(check-id: Str): Map {
+  list-reports(check-id, {})
+},
+(check-id: Str, opts: Map): Map {
+  cond {
+    not(is-non-blank(check-id)) => { err("onfido: check-id must be a non-blank string") }
+    => { ::api/send("GET", "/reports", {check_id: trim(check-id)}, null, opts) }
+  }
+}
+
+resume-report
+meta {
+    doc: """
+    `POST /reports/{report_id}/resume` — Resume a paused report. Returns `null`
+    on `204 No Content`.
+
+    **Example**
+
+    ```hot
+    ::onfido::checks/resume-report("rep-123")
+    ```
+    """
+}
+fn
+(report-id: Str): Any {
+  resume-report(report-id, {})
+},
+(report-id: Str, opts: Map): Any {
+  cond {
+    not(is-non-blank(report-id)) => { err("onfido: report-id must be a non-blank string") }
+    => { ::api/send("POST", `/reports/${seg(report-id)}/resume`, {}, null, opts) }
+  }
+}
+
+cancel-report
+meta {
+    doc: """
+    `POST /reports/{report_id}/cancel` — Cancel an individual paused report.
+    Returns `null` on `204 No Content`.
+
+    **Example**
+
+    ```hot
+    ::onfido::checks/cancel-report("rep-123")
+    ```
+    """
+}
+fn
+(report-id: Str): Any {
+  cancel-report(report-id, {})
+},
+(report-id: Str, opts: Map): Any {
+  cond {
+    not(is-non-blank(report-id)) => { err("onfido: report-id must be a non-blank string") }
+    => { ::api/send("POST", `/reports/${seg(report-id)}/cancel`, {}, null, opts) }
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Documents and Live Photos
+// ---------------------------------------------------------------------------
+
+list-documents
+meta {
+    doc: """
+    `GET /documents?applicant_id=...` — List all identity documents uploaded
+    for an applicant (`{documents: [...]}`).
+
+    **Example**
+
+    ```hot
+    res ::onfido::checks/list-documents("1030303-123123-123123")
+    map(res.documents, (d) { d.id })
+    ```
+    """
+}
+fn
+(applicant-id: Str): Map {
+  list-documents(applicant-id, {})
+},
+(applicant-id: Str, opts: Map): Map {
+  cond {
+    not(is-non-blank(applicant-id)) => { err("onfido: applicant-id must be a non-blank string") }
+    => { ::api/send("GET", "/documents", {applicant_id: trim(applicant-id)}, null, opts) }
+  }
+}
+
+get-document
+meta {
+    doc: """
+    `GET /documents/{document_id}` — Retrieve metadata for a single identity
+    document.
+
+    **Example**
+
+    ```hot
+    doc ::onfido::checks/get-document("doc-123")
+    doc.file_name
+    ```
+    """
+}
+fn
+(document-id: Str): Map {
+  get-document(document-id, {})
+},
+(document-id: Str, opts: Map): Map {
+  cond {
+    not(is-non-blank(document-id)) => { err("onfido: document-id must be a non-blank string") }
+    => { ::api/send("GET", `/documents/${seg(document-id)}`, {}, null, opts) }
+  }
+}
+
+download-document
+meta {
+    doc: """
+    `GET /documents/{document_id}/download` — Download an identity document
+    file as `Bytes`.
+
+    **Example**
+
+    ```hot
+    raw ::onfido::checks/download-document("doc-123")
+    length(raw)
+    ```
+    """
+}
+fn
+(document-id: Str): Bytes {
+  download-document(document-id, {})
+},
+(document-id: Str, opts: Map): Bytes {
+  cond {
+    not(is-non-blank(document-id)) => { err("onfido: document-id must be a non-blank string") }
+    => { ::api/get-bytes(`/documents/${seg(document-id)}/download`, "application/octet-stream, image/*, application/pdf, */*", opts) }
+  }
+}
+
+list-live-photos
+meta {
+    doc: """
+    `GET /live_photos?applicant_id=...` — List all live photos (selfies)
+    captured for an applicant (`{live_photos: [...]}`).
+
+    **Example**
+
+    ```hot
+    res ::onfido::checks/list-live-photos("1030303-123123-123123")
+    map(res.live_photos, (p) { p.id })
+    ```
+    """
+}
+fn
+(applicant-id: Str): Map {
+  list-live-photos(applicant-id, {})
+},
+(applicant-id: Str, opts: Map): Map {
+  cond {
+    not(is-non-blank(applicant-id)) => { err("onfido: applicant-id must be a non-blank string") }
+    => { ::api/send("GET", "/live_photos", {applicant_id: trim(applicant-id)}, null, opts) }
+  }
+}
+
+download-live-photo
+meta {
+    doc: """
+    `GET /live_photos/{live_photo_id}/download` — Download a live photo image
+    as `Bytes`.
+
+    **Example**
+
+    ```hot
+    img ::onfido::checks/download-live-photo("photo-123")
+    length(img)
+    ```
+    """
+}
+fn
+(live-photo-id: Str): Bytes {
+  download-live-photo(live-photo-id, {})
+},
+(live-photo-id: Str, opts: Map): Bytes {
+  cond {
+    not(is-non-blank(live-photo-id)) => { err("onfido: live-photo-id must be a non-blank string") }
+    => { ::api/get-bytes(`/live_photos/${seg(live-photo-id)}/download`, "image/*, application/octet-stream, */*", opts) }
+  }
+}
+
+is-done
+meta {
+    doc: """
+    True when a check or report has reached a terminal status (`"complete"`,
+    `"withdrawn"`, or `"cancelled"`).
+
+    **Example**
+
+    ```hot
+    ::onfido::checks/is-done({status: "complete", result: "clear"})  // true
+    ::onfido::checks/is-done({status: "in_progress"})  // false
+    ```
+    """
+}
+fn (record: Map): Bool {
+  in(get(record, "status"), TERMINAL_STATUSES)
+}

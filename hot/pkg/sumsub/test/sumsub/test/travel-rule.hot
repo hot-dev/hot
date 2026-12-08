@@ -1,0 +1,550 @@
+::sumsub::test::travel-rule ns
+meta ["test"]
+
+::api ::sumsub::api
+::decisions ::sumsub::decisions
+::tr ::sumsub::travel-rule
+::webhooks ::sumsub::webhooks
+
+SECRET "Hej2ch71kG2kTd1iIUDZFNsO5C1lh5Gq"
+APP_TOKEN "sbx:uY0CgwELmgUAEyl4hNWxLngb.0WSeQeiYny4WEqmAALEAiK2qTC96fBad"
+
+SAMPLE_TRANSFER {
+  txnId: "tr-1001",
+  applicant: {
+    type: "individual",
+    externalUserId: "user-42",
+    firstName: "Ada",
+    lastName: "Lovelace",
+    dob: null,
+    paymentMethod: {type: "crypto", accountId: "0x1111111111111111111111111111111111111111"}
+  },
+  counterparty: {
+    type: "individual",
+    firstName: "Grace",
+    lastName: "Hopper",
+    paymentMethod: {type: "crypto", accountId: "0x7B1e4Afe1659fB2FF41E70c89BC03a92895C76FE", memo: null},
+    institutionInfo: {internalId: "645a5a60294c3b043c84594f"}
+  },
+  info: {direction: "out", amount: 100.5, currencyCode: "USDT", currencyType: "crypto", paymentTxnId: null}
+}
+
+SAMPLE_SDK_TXN {
+  txnId: "wd-1001",
+  applicantWalletAddress: "0x1111111111111111111111111111111111111111",
+  counterpartyWalletAddress: "0x2222222222222222222222222222222222222222",
+  amount: 10,
+  currencyCode: "ETH",
+  cryptoChain: "ETH",
+  direction: "out",
+  paymentTxnId: null
+}
+
+// ============================================================================
+// VASP directory
+// ============================================================================
+
+test-list-vasps-request
+meta ["test"] fn () {
+  bare ::tr/list-vasps-request({})
+  assert-eq("GET", bare.method)
+  assert-eq("/resources/vasps/-", bare.path)
+  assert-eq("", bare.body)
+
+  paged ::tr/list-vasps-request({limit: 100, offset: 200, order: "name", unused: null})
+  assert-eq("GET", paged.method)
+  assert-eq("/resources/vasps/-?limit=100&offset=200&order=name", paged.path)
+}
+
+test-list-vasps-request-validation
+meta ["test"] fn () {
+  assert(is-err(::tr/list-vasps-request({limit: 0})), "zero limit is invalid")
+  assert(is-err(::tr/list-vasps-request({limit: -5})), "negative limit is invalid")
+  assert(is-err(::tr/list-vasps-request({offset: -1})), "negative offset is invalid")
+}
+
+test-get-vasp-request
+meta ["test"] fn () {
+  spec ::tr/get-vasp-request("68501e980dd5de1d3ba00000")
+  assert-eq("GET", spec.method)
+  assert-eq("/resources/api/vasps/68501e980dd5de1d3ba00000/one", spec.path)
+  assert-eq("", spec.body)
+
+  encoded ::tr/get-vasp-request("vasp/with space")
+  assert-eq("/resources/api/vasps/vasp%2Fwith%20space/one", encoded.path)
+
+  assert(is-err(::tr/get-vasp-request("")), "empty vasp-id errs")
+  assert(is-err(::tr/get-vasp-request("   ")), "blank vasp-id errs")
+}
+
+test-vasp-protocols
+meta ["test"] fn () {
+  vasp {
+    id: "68501e980dd5de1d3ba00000",
+    name: "Example Exchange",
+    supportsSnsProtocol: true,
+    supportsGtrProtocol: true,
+    supportsCodeProtocol: false,
+    supportsSygnaProtocol: null,
+    supportsTrpProtocol: true
+  }
+
+  assert-eq(["sns", "gtr", "trp"], ::tr/vasp-protocols(vasp))
+  assert-eq([], ::tr/vasp-protocols({}))
+  assert-eq([], ::tr/vasp-protocols(null))
+}
+
+VASP_PAGES [
+  [{id: "v1", name: "Alpha"}, {id: "v2", name: "Beta"}],
+  [{id: "v3", name: "Gamma"}]
+]
+
+fake-vasp-fetch fn (offset: Int, size: Int): Map {
+  index div(offset, 2)
+  items if(lt(index, length(VASP_PAGES)), VASP_PAGES[index], [])
+  {items: items, totalItems: 3}
+}
+
+test-vasp-offset-pagination
+meta ["test"] fn () {
+  all ::api/collect-offset(fake-vasp-fetch, 0, 2, 100, [])
+  assert-eq(3, length(all))
+  assert-eq("Gamma", all[2].name)
+
+  capped ::api/collect-offset(fake-vasp-fetch, 0, 2, 2, [])
+  assert-eq(2, length(capped))
+  assert-eq("Beta", capped[1].name)
+
+  assert-eq([], ::tr/list-all-vasps(0), "non-positive limit returns empty without calling API")
+  assert-eq([], ::tr/list-all-vasps(-10, {order: "name"}, {app-token: "unused", secret-key: "unused"}))
+}
+
+// ============================================================================
+// Transfer submission, fetch and search
+// ============================================================================
+
+test-validate-transfer-defaults-type-and-compacts
+meta ["test"] fn () {
+  out ::tr/validate-transfer(SAMPLE_TRANSFER)
+  assert-eq("travelRule", out.type, "type defaults to travelRule")
+  assert-eq("tr-1001", out.txnId)
+  assert-eq({direction: "out", amount: 100.5, currencyCode: "USDT", currencyType: "crypto"}, out.info, "null paymentTxnId omitted")
+  assert(not(in("dob", keys(out.applicant))), "nested null fields omitted")
+  assert(not(in("memo", keys(out.counterparty.paymentMethod))), "deep null fields omitted")
+}
+
+test-validate-transfer-errors-never-leak-values
+meta ["test"] fn () {
+  wrong-type ::tr/validate-transfer({...SAMPLE_TRANSFER, type: "finance"})
+  assert(is-err(wrong-type), "non-travelRule type rejected")
+
+  no-txn-id ::tr/validate-transfer(delete(SAMPLE_TRANSFER, "txnId"))
+  assert(is-err(no-txn-id), "txnId required")
+
+  no-applicant ::tr/validate-transfer(delete(SAMPLE_TRANSFER, "applicant"))
+  assert(is-err(no-applicant), "applicant required")
+
+  no-info ::tr/validate-transfer(delete(SAMPLE_TRANSFER, "info"))
+  assert(is-err(no-info), "info required")
+
+  bad-dir ::tr/validate-transfer({...SAMPLE_TRANSFER, info: {...SAMPLE_TRANSFER.info, direction: "sideways"}})
+  assert(is-err(bad-dir), "direction must be in or out")
+  assert(not(contains(err-value(bad-dir), "sideways")), "error never echoes input values")
+
+  no-amount ::tr/validate-transfer({...SAMPLE_TRANSFER, info: {direction: "out", currencyCode: "USDT"}})
+  assert(is-err(no-amount), "amount required")
+
+  no-currency ::tr/validate-transfer({...SAMPLE_TRANSFER, info: {direction: "out", amount: 10, currencyCode: " "}})
+  assert(is-err(no-currency), "currencyCode required")
+}
+
+test-submit-transfer-request
+meta ["test"] fn () {
+  spec ::tr/submit-transfer-request("65f0c1e2a3b4c5d6e7f80912", {
+    txnId: "tr-1001",
+    applicant: {},
+    info: {direction: "out", amount: 50, currencyCode: "USDC", currencyType: "crypto"}
+  })
+  assert-eq("POST", spec.method)
+  assert-eq("/resources/applicants/65f0c1e2a3b4c5d6e7f80912/kyt/txns/-/data", spec.path)
+  assert-eq("travelRule", spec.body.type)
+  assert-eq({}, spec.body.applicant, "empty applicant object preserved")
+
+  assert(is-err(::tr/submit-transfer-request("", SAMPLE_TRANSFER)), "blank applicant-id rejected")
+}
+
+test-submit-transfer-for-user-request
+meta ["test"] fn () {
+  spec ::tr/submit-transfer-for-user-request("basic kyc", SAMPLE_TRANSFER)
+  assert-eq("POST", spec.method)
+  assert-eq("/resources/applicants/-/kyt/txns/-/data?levelName=basic+kyc", spec.path)
+  assert-eq("travelRule", spec.body.type)
+
+  no-level ::tr/submit-transfer-for-user-request(null, SAMPLE_TRANSFER)
+  assert-eq("/resources/applicants/-/kyt/txns/-/data", no-level.path)
+
+  no-ext ::tr/submit-transfer-for-user-request("basic", {...SAMPLE_TRANSFER, applicant: {firstName: "Ada"}})
+  assert(is-err(no-ext), "externalUserId required without applicant id")
+}
+
+test-get-transfer-requests
+meta ["test"] fn () {
+  by-id ::tr/get-transfer-request("65f0c1e2a3b4c5d6e7f81234")
+  assert-eq("GET", by-id.method)
+  assert-eq("/resources/kyt/txns/65f0c1e2a3b4c5d6e7f81234/one", by-id.path)
+
+  by-txn ::tr/get-transfer-by-txn-id-request("tr/1001")
+  assert-eq("GET", by-txn.method)
+  assert-eq("/resources/kyt/txns/-;data.txnId=tr%2F1001/one", by-txn.path)
+
+  assert(is-err(::tr/get-transfer-request("  ")))
+  assert(is-err(::tr/get-transfer-by-txn-id-request("")))
+}
+
+test-search-transfers-request
+meta ["test"] fn () {
+  spec ::tr/search-transfers-request({
+    paymentTxnId: "0x6918fda9c315",
+    applicantWalletAddress: "0x1111",
+    counterpartyWalletAddress: null,
+    amount: 100,
+    currencyCode: "USDT",
+    cryptoChain: "TRX"
+  })
+  assert-eq("POST", spec.method)
+  assert-eq("/resources/api/tr/txns/search", spec.path)
+  assert-eq({paymentTxnId: "0x6918fda9c315", applicantWalletAddress: "0x1111", amount: 100, currencyCode: "USDT", cryptoChain: "TRX"}, spec.body)
+
+  assert(is-err(::tr/search-transfers-request({})), "at least one criterion required")
+  assert(is-err(::tr/search-transfers-request({paymentTxnId: null})), "all-null criteria rejected")
+  assert(is-err(::tr/search-transfers-request({amount: 0, currencyCode: "USDT"})), "amount must be positive")
+  assert(is-err(::tr/search-transfers-request({amount: -10, currencyCode: "USDT"})), "negative amount rejected")
+}
+
+// ============================================================================
+// Ownership confirmation, updates, review and cancellation
+// ============================================================================
+
+test-confirm-ownership-request
+meta ["test"] fn () {
+  bare ::tr/confirm-ownership-request("txn-1", {})
+  assert-eq("POST", bare.method)
+  assert-eq("/resources/kyt/txns/txn-1/ownership/confirmed", bare.path)
+  assert-eq({}, bare.body)
+  assert-eq("{}", ::api/encode-body(bare.body))
+
+  with-id ::tr/confirm-ownership-request("txn-1", {applicantId: "app-1", applicantParticipant: null})
+  assert-eq({applicantId: "app-1"}, with-id.body)
+
+  with-participant ::tr/confirm-ownership-request("txn-1", {
+    applicantParticipant: {externalUserId: "u-1", fullName: "Ada Lovelace", type: "individual", dob: null}
+  })
+  assert-eq({applicantParticipant: {externalUserId: "u-1", fullName: "Ada Lovelace", type: "individual"}}, with-participant.body)
+
+  both ::tr/confirm-ownership-request("txn-1", {applicantId: "app-1", applicantParticipant: {externalUserId: "u-1"}})
+  assert(is-err(both), "applicantId and applicantParticipant are mutually exclusive")
+  assert(is-err(::tr/confirm-ownership-request("", {applicantId: "app-1"})), "blank txn-id rejected")
+  assert(is-err(::tr/confirm-ownership-request("txn-1", {applicantId: "  "})), "blank applicantId rejected")
+  assert(is-err(::tr/confirm-ownership-request("txn-1", {applicantParticipant: {}})), "empty applicantParticipant rejected")
+}
+
+test-reject-ownership-request
+meta ["test"] fn () {
+  spec ::tr/reject-ownership-request("txn-1")
+  assert-eq("POST", spec.method)
+  assert-eq("/resources/kyt/txns/txn-1/ownership/unconfirmed", spec.path)
+  assert-eq("", spec.body)
+  assert(is-err(::tr/reject-ownership-request("")))
+}
+
+test-set-payment-txn-id-and-update-wallet-address
+meta ["test"] fn () {
+  hash-spec ::tr/set-payment-txn-id-request("txn-1", "0xdd6364536f")
+  assert-eq("PATCH", hash-spec.method)
+  assert-eq("/resources/kyt/txns/txn-1/data/info", hash-spec.path)
+  assert-eq({paymentTxnId: "0xdd6364536f"}, hash-spec.body)
+  assert(is-err(::tr/set-payment-txn-id-request("", "0x1")))
+  assert(is-err(::tr/set-payment-txn-id-request("txn-1", "  ")))
+
+  wallet-spec ::tr/update-wallet-address-request("txn-1", "bc1q080rkmk3kj86pxvf5nkxecdrw6nrx3zzy9xl7q")
+  assert-eq("PATCH", wallet-spec.method)
+  assert-eq("/resources/kyt/txns/txn-1/applicantWalletAddress", wallet-spec.path)
+  assert-eq({walletAddress: "bc1q080rkmk3kj86pxvf5nkxecdrw6nrx3zzy9xl7q"}, wallet-spec.body)
+  assert(is-err(::tr/update-wallet-address-request("", "bc1q...")))
+  assert(is-err(::tr/update-wallet-address-request("txn-1", "")))
+}
+
+test-review-and-cancel-transfer-requests
+meta ["test"] fn () {
+  approve ::tr/review-transfer-request("txn-1", "GREEN")
+  assert-eq("POST", approve.method)
+  assert-eq("/resources/kyt/txns/txn-1/review/status/completed", approve.path)
+  assert-eq({reviewAnswer: "GREEN"}, approve.body)
+
+  reject ::tr/review-transfer-request("txn-1", "RED")
+  assert-eq({reviewAnswer: "RED"}, reject.body)
+
+  assert(is-err(::tr/review-transfer-request("txn-1", "YELLOW")))
+  assert(is-err(::tr/review-transfer-request("", "GREEN")))
+
+  cancel ::tr/cancel-transfer-request("txn-1")
+  assert-eq("POST", cancel.method)
+  assert-eq("/resources/api/tr/txn-1/cancel", cancel.path)
+  assert-eq("", cancel.body)
+  assert(is-err(::tr/cancel-transfer-request(" ")))
+}
+
+// ============================================================================
+// Travel Rule SDK
+// ============================================================================
+
+test-init-sdk-request
+meta ["test"] fn () {
+  spec ::tr/init-sdk-request("user-42", SAMPLE_SDK_TXN, {ttlInSecs: 1800, unused: null})
+  assert-eq("POST", spec.method)
+  assert-eq("/resources/tr/sdk/init", spec.path)
+  assert-eq("user-42", spec.body.userId)
+  assert-eq(1800, spec.body.ttlInSecs)
+  assert-eq("wd-1001", spec.body.txnInfo.txnId)
+  assert(not(in("paymentTxnId", keys(spec.body.txnInfo))), "null paymentTxnId dropped")
+  assert(not(in("unused", keys(spec.body))), "null options dropped")
+
+  // Validation errors
+  assert(is-err(::tr/init-sdk-request("", SAMPLE_SDK_TXN, {})))
+  assert(is-err(::tr/init-sdk-request("user-42", delete(SAMPLE_SDK_TXN, "txnId"), {})))
+  assert(is-err(::tr/init-sdk-request("user-42", delete(SAMPLE_SDK_TXN, "applicantWalletAddress"), {})))
+  assert(is-err(::tr/init-sdk-request("user-42", delete(SAMPLE_SDK_TXN, "counterpartyWalletAddress"), {})))
+  assert(is-err(::tr/init-sdk-request("user-42", delete(SAMPLE_SDK_TXN, "amount"), {})))
+  assert(is-err(::tr/init-sdk-request("user-42", delete(SAMPLE_SDK_TXN, "currencyCode"), {})))
+  assert(is-err(::tr/init-sdk-request("user-42", delete(SAMPLE_SDK_TXN, "cryptoChain"), {})))
+  assert(is-err(::tr/init-sdk-request("user-42", {...SAMPLE_SDK_TXN, direction: "invalid"}, {})))
+}
+
+test-mark-sdk-secrets-passes-through
+meta ["test"] fn () {
+  resp {token: "_act-secret-tok", link: "https://in.sumsub.com/websdk/p/secret", ttlInSecs: 1800}
+  assert-eq(resp, ::tr/mark-sdk-secrets(resp))
+  assert-eq("boom", err-value(::tr/mark-sdk-secrets(err("boom"))), "Err passes through")
+}
+
+// ============================================================================
+// Wallet Address Book (WAB)
+// ============================================================================
+
+test-wallet-address-hash-matches-sha256-base64-lowercase
+meta ["test"] fn () {
+  // Independently computed via Python:
+  // base64.b64encode(hashlib.sha256("0x52908400098527886e0f7030069857d2e4169ee7".lower().encode("utf-8")).digest()).decode()
+  expected "0zEZ1ViDxfA5kMwOjbaPL268MLY4p5TpZ190SxTQMzQ="
+  assert-eq(expected, ::tr/wallet-address-hash("0x52908400098527886e0f7030069857d2e4169ee7"))
+  assert-eq(expected, ::tr/wallet-address-hash("0x52908400098527886E0F7030069857D2E4169EE7"), "case-insensitive via lowercase")
+  assert-eq(44, length(expected), "32-byte digest is 44 Base64 chars with padding")
+  assert(is-err(::tr/wallet-address-hash("")), "empty address rejected")
+  assert(is-err(::tr/wallet-address-hash("   ")), "blank address rejected")
+}
+
+test-import-wallet-addresses-request
+meta ["test"] fn () {
+  hash ::tr/wallet-address-hash("0x52908400098527886e0f7030069857d2e4169ee7")
+  spec ::tr/import-wallet-addresses-request([
+    {walletAddress: "0x52908400098527886e0f7030069857d2e4169ee7", chain: "ETH", walletAddressHash: null},
+    {walletAddressHash: hash, chain: "ETH"}
+  ])
+  assert-eq("POST", spec.method)
+  assert-eq("/resources/kyt/walletAddress/import", spec.path)
+  assert-eq([
+    {walletAddress: "0x52908400098527886e0f7030069857d2e4169ee7", chain: "ETH"},
+    {walletAddressHash: hash, chain: "ETH"}
+  ], spec.body)
+
+  assert(is-err(::tr/import-wallet-addresses-request([])), "empty batch rejected")
+  assert(is-err(::tr/import-wallet-addresses-request([{chain: "ETH"}])), "address or hash required")
+  assert(is-err(::tr/import-wallet-addresses-request([{walletAddress: "0x123"}])), "chain required")
+  assert(is-err(::tr/import-wallet-addresses-request(["not-a-map"])), "non-map entry rejected")
+}
+
+test-get-wallet-address-request
+meta ["test"] fn () {
+  spec ::tr/get-wallet-address-request("0x52908400098527886e0f7030069857d2e4169ee7")
+  assert-eq("GET", spec.method)
+  assert-eq("/resources/api/tr/walletAddress?value=0x52908400098527886e0f7030069857d2e4169ee7", spec.path)
+  assert-eq("", spec.body)
+
+  hashed ::tr/get-wallet-address-request("0zEZ1ViDxfA5kMwOjbaPL268MLY4p5TpZ190SxTQMzQ=")
+  assert-eq("/resources/api/tr/walletAddress?value=0zEZ1ViDxfA5kMwOjbaPL268MLY4p5TpZ190SxTQMzQ%3D", hashed.path, "base64 padding encoded")
+
+  assert(is-err(::tr/get-wallet-address-request("")))
+}
+
+// ============================================================================
+// Normalization, lifecycle predicates, signing and validation guardrails
+// ============================================================================
+
+test-parse-transfer-full-response
+meta ["test"] fn () {
+  raw {
+    id: "65f0c1e2a3b4c5d6e7f81234",
+    applicantId: "65f0c1e2a3b4c5d6e7f80912",
+    score: 12,
+    needMasking: false,
+    scoringResult: {action: "score"},
+    review: {reviewStatus: "completed", reviewResult: {reviewAnswer: "GREEN"}},
+    data: {
+      txnId: "tr-1001",
+      type: "travelRule",
+      txnDate: "2026-11-01 12:00:00+0000",
+      info: {
+        direction: "out",
+        amount: 100.5,
+        currencyCode: "USDT",
+        currencyType: "crypto",
+        paymentTxnId: "0xabc",
+        cryptoParams: {cryptoChain: "ETH"}
+      },
+      applicant: {paymentMethod: {type: "crypto", accountId: "0x1111"}},
+      counterparty: {
+        paymentMethod: {type: "crypto", accountId: "0x2222"},
+        institutionInfo: {internalId: "vasp-1", name: "Example VASP"}
+      }
+    },
+    travelRuleInfo: {
+      status: "awaitingOnChainTransfer",
+      protocolName: "sns",
+      counterparty: {
+        institutionInfo: {internalId: "vasp-1", name: "Example VASP"}
+      }
+    }
+  }
+
+  parsed ::tr/parse-transfer(raw)
+  assert-eq("65f0c1e2a3b4c5d6e7f81234", parsed.id)
+  assert-eq("tr-1001", parsed.txn-id)
+  assert-eq("65f0c1e2a3b4c5d6e7f80912", parsed.applicant-id)
+  assert-eq("travelRule", parsed.type)
+  assert-eq("awaitingOnChainTransfer", parsed.status)
+  assert-eq("sns", parsed.protocol)
+  assert-eq("out", parsed.direction)
+  assert-eq(100.5, parsed.amount)
+  assert-eq("USDT", parsed.currency-code)
+  assert-eq("crypto", parsed.currency-type)
+  assert-eq("ETH", parsed.crypto-chain)
+  assert-eq("0xabc", parsed.payment-txn-id)
+  assert-eq("2026-11-01 12:00:00+0000", parsed.txn-date)
+  assert-eq("0x1111", parsed.applicant-wallet)
+  assert-eq("0x2222", parsed.counterparty-wallet)
+  assert-eq("vasp-1", parsed.counterparty-vasp-id)
+  assert-eq("Example VASP", parsed.counterparty-vasp-name)
+  assert-eq("completed", parsed.review-status)
+  assert-eq("GREEN", parsed.review-answer)
+  assert-eq(12, parsed.score)
+  assert-eq("score", parsed.scoring-action)
+  assert-eq(false, parsed.need-masking)
+  assert-eq(true, parsed.open)
+  assert-eq(false, parsed.terminal)
+  assert-eq(true, parsed.ready-for-transfer)
+  assert-eq(false, parsed.failed)
+  assert-eq(raw, parsed.raw)
+  assert(::decisions/is-approved(raw))
+}
+
+test-parse-transfer-search-item-and-null
+meta ["test"] fn () {
+  item {
+    kytTxnId: "65f0c1e2a3b4c5d6e7f89999",
+    applicantId: "app-9",
+    txnId: "dep-9",
+    kytTxnType: "travelRule",
+    travelRuleStatus: "finished",
+    paymentTxnId: "0xdeadbeef",
+    applicantWalletAddress: "0xaaaa",
+    counterpartyWalletAddress: "0xbbbb",
+    amount: 25,
+    currencyCode: "ETH",
+    cryptoChain: "ETH",
+    reviewStatus: "completed",
+    needMasking: true
+  }
+
+  parsed ::tr/parse-transfer(item)
+  assert-eq("65f0c1e2a3b4c5d6e7f89999", parsed.id)
+  assert-eq("dep-9", parsed.txn-id)
+  assert-eq("finished", parsed.status)
+  assert-eq("0xaaaa", parsed.applicant-wallet)
+  assert-eq("0xbbbb", parsed.counterparty-wallet)
+  assert-eq(true, parsed.need-masking)
+  assert-eq(false, parsed.open)
+  assert-eq(true, parsed.terminal)
+  assert-eq(true, parsed.ready-for-transfer)
+  assert-eq(false, parsed.failed)
+
+  empty ::tr/parse-transfer(null)
+  assert(is-null(empty.id))
+  assert(is-null(empty.status))
+  assert-eq(false, empty.ready-for-transfer)
+  assert-eq({}, empty.raw)
+}
+
+test-lifecycle-predicates-across-shapes
+meta ["test"] fn () {
+  // Raw transaction, parsed transfer, and webhook event all work.
+  assert(::tr/is-ready-for-transfer({travelRuleInfo: {status: "awaitingOnChainTransfer"}}))
+  assert(::tr/is-ready-for-transfer({travelRuleInfo: {status: "completed"}}))
+  assert(::tr/is-ready-for-transfer({travelRuleInfo: {status: "finished"}}))
+  assert(not(::tr/is-ready-for-transfer({travelRuleInfo: {status: "awaitingCounterparty"}})))
+
+  webhook-event ::webhooks/parse-event({
+    type: "applicantKytTxnDataChanged",
+    kytTxnId: "txn-99",
+    kytTxnType: "travelRule",
+    travelRuleStatus: "counterpartyMismatchedData"
+  })
+  assert(::webhooks/is-travel-rule-event(webhook-event))
+  assert(::tr/is-terminal(webhook-event))
+  assert(::tr/is-failed(webhook-event))
+  assert(not(::tr/is-ready-for-transfer(webhook-event)))
+
+  parsed ::tr/parse-transfer({travelRuleInfo: {status: "cancelled"}})
+  assert(::tr/is-terminal(parsed))
+  assert(::tr/is-failed(parsed))
+
+  assert(not(::tr/is-terminal({travelRuleInfo: {status: "onHold"}})))
+  assert(::tr/is-terminal({travelRuleInfo: {status: "notApplicable"}}), "a skipped exchange is final")
+  assert(not(::tr/is-failed({travelRuleInfo: {status: "notApplicable"}})), "a skipped exchange is not a failure")
+  assert(not(::tr/is-failed({travelRuleInfo: {status: "finished"}})))
+  assert(not(::tr/is-failed(null)))
+}
+
+test-signed-travel-rule-request
+meta ["test"] fn () {
+  spec ::tr/submit-transfer-request("app-1", {
+    txnId: "tr-1",
+    applicant: {},
+    info: {direction: "out", amount: 10, currencyCode: "ETH", currencyType: "crypto", paymentTxnId: null}
+  })
+  payload ::api/encode-body(spec.body)
+  req ::api/build-request(spec.method, spec.path, payload, null, {}, {app-token: APP_TOKEN, secret-key: SECRET}, 1700000000)
+  assert-eq("POST", req.method)
+  assert-eq("https://api.sumsub.com/resources/applicants/app-1/kyt/txns/-/data", req.url)
+  assert-eq(::api/sign(SECRET, 1700000000, "POST", spec.path, payload), get(req.headers, "X-App-Access-Sig"))
+}
+
+test-invalid-inputs-err-without-network-calls
+meta ["test"] fn () {
+  tenant {app-token: "unused", secret-key: "unused"}
+  assert(is-err(::tr/list-vasps({limit: 0}, tenant)))
+  assert(is-err(::tr/get-vasp("", tenant)))
+  assert(is-err(::tr/submit-transfer("app-1", {txnId: "t1"}, tenant)))
+  assert(is-err(::tr/submit-transfer-for-user("kyc", {txnId: "t1", applicant: {}, info: {direction: "out", amount: 1, currencyCode: "ETH"}}, tenant)))
+  assert(is-err(::tr/get-transfer("", tenant)))
+  assert(is-err(::tr/get-transfer-by-txn-id("", tenant)))
+  assert(is-err(::tr/search-transfers({}, tenant)))
+  assert(is-err(::tr/confirm-ownership("t1", {applicantId: "a", applicantParticipant: {externalUserId: "u"}}, tenant)))
+  assert(is-err(::tr/reject-ownership("", tenant)))
+  assert(is-err(::tr/set-payment-txn-id("t1", "", tenant)))
+  assert(is-err(::tr/update-wallet-address("t1", "", tenant)))
+  assert(is-err(::tr/review-transfer("t1", "MAYBE", tenant)))
+  assert(is-err(::tr/cancel-transfer("", tenant)))
+  assert(is-err(::tr/init-sdk("", SAMPLE_SDK_TXN, {}, tenant)))
+  assert(is-err(::tr/import-wallet-addresses([], tenant)))
+  assert(is-err(::tr/get-wallet-address("", tenant)))
+}

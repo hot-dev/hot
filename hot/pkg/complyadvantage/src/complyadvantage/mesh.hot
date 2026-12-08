@@ -1,0 +1,1277 @@
+::complyadvantage::mesh ns
+meta {
+    doc: """
+    ComplyAdvantage Mesh API (`https://api.mesh.complyadvantage.com`,
+    `Authorization: Bearer {jwt}`):
+
+    - **Authentication**: `mesh-token` (`POST /v3/token` with `access_key` +
+      `secret`, or legacy `POST /v2/token` with `realm` + `username` +
+      `password`)
+    - **Customers & Screening**: `create-customer`
+      (`POST /v2/workflows/sync/create-and-screen`), `create-customer-async`
+      (`POST /v2/workflows/create-and-screen`), `get-customer`
+      (`GET /v2/customers/{customer_identifier}`), `list-customers` /
+      `collect-customers` (`GET /v2/customers`), `update-customer-monitoring`
+      (`PATCH /v2/customers/{customer_identifier}/monitor`)
+    - **Cases**: `list-cases` / `collect-cases` (`GET /v2/cases`), `get-case`
+      (`GET /v2/cases/{case_identifier}`), `update-case`
+      (`POST /v2/cases/{case_identifier}/transition`), `assign-case`
+      (`POST /v2/cases/{case_identifier}/assign`), `create-case-note`
+      (`POST /v2/cases/{case_identifier}/notes`)
+    - **Alerts**: `list-alerts` / `collect-alerts`
+      (`GET /v2/cases/{case_identifier}/alerts`), `get-alert` (finds an alert
+      within a case's alerts), `get-alert-risks`
+      (`GET /v2/alerts/{alert_identifier}/risks`), `transition-alert`
+      (`POST /v2/alerts/{alert_identifier}/transition`),
+      `list-alert-transactions`
+      (`GET /v2/transaction-monitoring/alerts/{alert_identifier}/related-transactions`)
+    - **Transactions**: `create-transaction`
+      (`POST /v3/transactions/process`), `get-transaction`
+      (`GET /v3/transactions/{identifier}`), `list-transactions` /
+      `collect-transactions` (`GET /v3/transactions`), `review-transaction`
+      (`POST /v3/transactions/review?transaction_identifier={identifier}`)
+    - **Normalizers**: `parse-alert`, `parse-case`, `is-alert-open`,
+      `is-alert-closed`, plus `call` for any unwrapped Mesh v2/v3 endpoint
+    """
+}
+
+::api ::complyadvantage::api
+
+seg ::complyadvantage::api/seg
+
+ALERT_STATES
+meta {
+    doc: """
+    Standard ComplyAdvantage Mesh alert workflow states.
+
+    **Example**
+
+    ```hot
+    in("NOT_STARTED", ::complyadvantage::mesh/ALERT_STATES)         // true
+    in("POSITIVE_END_STATE", ::complyadvantage::mesh/ALERT_STATES)  // true
+    ```
+    """
+}
+["NOT_STARTED", "IN_PROGRESS", "POSITIVE_END_STATE", "NEGATIVE_END_STATE"]
+
+OPEN_ALERT_STATES
+meta {
+    doc: """
+    Mesh alert states representing unresolved alerts requiring review.
+
+    **Example**
+
+    ```hot
+    in("IN_PROGRESS", ::complyadvantage::mesh/OPEN_ALERT_STATES)  // true
+    ```
+    """
+}
+["NOT_STARTED", "IN_PROGRESS"]
+
+CLOSED_ALERT_STATES
+meta {
+    doc: """
+    Mesh alert states representing terminal review outcomes.
+
+    **Example**
+
+    ```hot
+    in("NEGATIVE_END_STATE", ::complyadvantage::mesh/CLOSED_ALERT_STATES)  // true
+    ```
+    """
+}
+["POSITIVE_END_STATE", "NEGATIVE_END_STATE"]
+
+non-blank-str
+meta {no-doc: true}
+fn (v: Any): Bool {
+  and(is-str(v), not(is-empty(trim(or(v, "")))))
+}
+
+// ---------------------------------------------------------------------------
+// Pure request builders — Customers & Workflows
+// ---------------------------------------------------------------------------
+
+create-customer-request
+meta {
+    doc: """
+    Pure request spec for `POST /v2/workflows/sync/create-and-screen` — creates
+    a customer in Mesh, computes initial risk score, runs screening, and
+    generates any alerts/cases synchronously. Compacts null fields. Exposed for
+    testing. Mesh also documents `POST /v3/workflows/sync/create-and-screen`
+    with the same request body; it needs the "Access to next-generation data
+    pipeline" account feature, so this package keeps v2.
+
+    **Example**
+
+    ```hot
+    spec ::complyadvantage::mesh/create-customer-request({customer: {external_identifier: "cust_1", person: {first_name: "Ada", last_name: "Lovelace"}}, note: null})
+    spec.path  // "/v2/workflows/sync/create-and-screen"
+    ```
+    """
+}
+fn (params: Map): Map {
+  {method: "POST", path: "/v2/workflows/sync/create-and-screen", query: {}, body: ::api/compact(untype(params))}
+}
+
+create-customer-async-request
+meta {
+    doc: """
+    Pure request spec for `POST /v2/workflows/create-and-screen` (asynchronous
+    create-and-screen workflow). Compacts null fields. Exposed for testing.
+
+    **Example**
+
+    ```hot
+    ::complyadvantage::mesh/create-customer-async-request({customer: {external_identifier: "cust_1"}}).path
+    // "/v2/workflows/create-and-screen"
+    ```
+    """
+}
+fn (params: Map): Map {
+  {method: "POST", path: "/v2/workflows/create-and-screen", query: {}, body: ::api/compact(untype(params))}
+}
+
+get-customer-request
+meta {
+    doc: """
+    Pure request spec for `GET /v2/customers/{customer_identifier}`. Exposed
+    for testing.
+
+    **Example**
+
+    ```hot
+    ::complyadvantage::mesh/get-customer-request("cust-uuid-1").path
+    // "/v2/customers/cust-uuid-1"
+    ```
+    """
+}
+fn (customer-id: Str): Map {
+  cond {
+    not(non-blank-str(customer-id)) => { err("complyadvantage: customer-id must be a non-blank string") }
+    => { {method: "GET", path: `/v2/customers/${seg(customer-id)}`, query: {}, body: null} }
+  }
+}
+
+list-customers-request
+meta {
+    doc: """
+    Pure request spec for `GET /v2/customers` (`page_number`, `page_size`, and
+    Mesh customer filter parameters). Exposed for testing.
+
+    **Example**
+
+    ```hot
+    ::complyadvantage::mesh/list-customers-request({page_number: 1, page_size: 25}).path
+    // "/v2/customers"
+    ```
+    """
+}
+fn
+(): Map {
+  list-customers-request({})
+},
+(params: Map): Map {
+  {method: "GET", path: "/v2/customers", query: ::api/compact(untype(params)), body: null}
+}
+
+update-customer-monitoring-request
+meta {
+    doc: """
+    Pure request spec for `PATCH /v2/customers/{customer_identifier}/monitor`.
+    The body is passed through: Mesh requires `entity_screening` with
+    `enabled` (Bool) and an optional `configuration_identifier` (UUID of a
+    screening monitor configuration). Compacts null fields. Exposed for
+    testing.
+
+    **Example**
+
+    ```hot
+    spec ::complyadvantage::mesh/update-customer-monitoring-request("cust-1", {entity_screening: {enabled: true}})
+    spec.path  // "/v2/customers/cust-1/monitor"
+    spec.body  // {entity_screening: {enabled: true}}
+    ```
+    """
+}
+fn (customer-id: Str, params: Map): Map {
+  cond {
+    not(non-blank-str(customer-id)) => { err("complyadvantage: customer-id must be a non-blank string") }
+    => { {method: "PATCH", path: `/v2/customers/${seg(customer-id)}/monitor`, query: {}, body: ::api/compact(untype(params))} }
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Pure request builders — Cases
+// ---------------------------------------------------------------------------
+
+list-cases-request
+meta {
+    doc: """
+    Pure request spec for `GET /v2/cases` (`page_number`, `page_size`, filters,
+    and sort parameters). Exposed for testing.
+
+    **Example**
+
+    ```hot
+    ::complyadvantage::mesh/list-cases-request({page_number: 1, page_size: 25}).path
+    // "/v2/cases"
+    ```
+    """
+}
+fn
+(): Map {
+  list-cases-request({})
+},
+(params: Map): Map {
+  {method: "GET", path: "/v2/cases", query: ::api/compact(untype(params)), body: null}
+}
+
+get-case-request
+meta {
+    doc: """
+    Pure request spec for `GET /v2/cases/{case_identifier}`. Exposed for
+    testing.
+
+    **Example**
+
+    ```hot
+    ::complyadvantage::mesh/get-case-request("case-uuid-1").path
+    // "/v2/cases/case-uuid-1"
+    ```
+    """
+}
+fn (case-id: Str): Map {
+  cond {
+    not(non-blank-str(case-id)) => { err("complyadvantage: case-id must be a non-blank string") }
+    => { {method: "GET", path: `/v2/cases/${seg(case-id)}`, query: {}, body: null} }
+  }
+}
+
+update-case-request
+meta {
+    doc: """
+    Pure request spec for `POST /v2/cases/{case_identifier}/transition`
+    (Mesh transitions cases to a new `case_stage` with optional `note`).
+    Compacts null fields. Exposed for testing.
+
+    **Example**
+
+    ```hot
+    spec ::complyadvantage::mesh/update-case-request("case-uuid-1", {case_stage: "CLOSED", note: null})
+    spec.method  // "POST"
+    spec.path    // "/v2/cases/case-uuid-1/transition"
+    ```
+    """
+}
+fn (case-id: Str, params: Map): Map {
+  cond {
+    not(non-blank-str(case-id)) => { err("complyadvantage: case-id must be a non-blank string") }
+    => { {method: "POST", path: `/v2/cases/${seg(case-id)}/transition`, query: {}, body: ::api/compact(untype(params))} }
+  }
+}
+
+assign-case-request
+meta {
+    doc: """
+    Pure request spec for `POST /v2/cases/{case_identifier}/assign`. Exposed
+    for testing.
+
+    **Example**
+
+    ```hot
+    ::complyadvantage::mesh/assign-case-request("case-uuid-1", {assignee: "user-uuid-1"}).path
+    // "/v2/cases/case-uuid-1/assign"
+    ```
+    """
+}
+fn (case-id: Str, params: Map): Map {
+  cond {
+    not(non-blank-str(case-id)) => { err("complyadvantage: case-id must be a non-blank string") }
+    => { {method: "POST", path: `/v2/cases/${seg(case-id)}/assign`, query: {}, body: ::api/compact(untype(params))} }
+  }
+}
+
+create-case-note-request
+meta {
+    doc: """
+    Pure request spec for `POST /v2/cases/{case_identifier}/notes`. Exposed for
+    testing.
+
+    **Example**
+
+    ```hot
+    ::complyadvantage::mesh/create-case-note-request("case-uuid-1", {contents: "Verified source of funds"}).path
+    // "/v2/cases/case-uuid-1/notes"
+    ```
+    """
+}
+fn (case-id: Str, params: Map): Map {
+  cond {
+    not(non-blank-str(case-id)) => { err("complyadvantage: case-id must be a non-blank string") }
+    => { {method: "POST", path: `/v2/cases/${seg(case-id)}/notes`, query: {}, body: ::api/compact(untype(params))} }
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Pure request builders — Alerts
+// ---------------------------------------------------------------------------
+
+list-alerts-request
+meta {
+    doc: """
+    Pure request spec for `GET /v2/cases/{case_identifier}/alerts` (in Mesh v2,
+    alerts are listed under their parent case). Exposed for testing.
+
+    **Example**
+
+    ```hot
+    ::complyadvantage::mesh/list-alerts-request("case-uuid-1", {page_number: 1, page_size: 25}).path
+    // "/v2/cases/case-uuid-1/alerts"
+    ```
+    """
+}
+fn
+(case-id: Str): Map {
+  list-alerts-request(case-id, {})
+},
+(case-id: Str, params: Map): Map {
+  cond {
+    not(non-blank-str(case-id)) => { err("complyadvantage: case-id must be a non-blank string") }
+    => { {method: "GET", path: `/v2/cases/${seg(case-id)}/alerts`, query: ::api/compact(untype(params)), body: null} }
+  }
+}
+
+get-alert-risks-request
+meta {
+    doc: """
+    Pure request spec for `GET /v2/alerts/{alert_identifier}/risks`. Exposed
+    for testing.
+
+    **Example**
+
+    ```hot
+    ::complyadvantage::mesh/get-alert-risks-request("alert-uuid-1").path
+    // "/v2/alerts/alert-uuid-1/risks"
+    ```
+    """
+}
+fn
+(alert-id: Str): Map {
+  get-alert-risks-request(alert-id, {})
+},
+(alert-id: Str, params: Map): Map {
+  cond {
+    not(non-blank-str(alert-id)) => { err("complyadvantage: alert-id must be a non-blank string") }
+    => { {method: "GET", path: `/v2/alerts/${seg(alert-id)}/risks`, query: ::api/compact(untype(params)), body: null} }
+  }
+}
+
+transition-alert-request
+meta {
+    doc: """
+    Pure request spec for `POST /v2/alerts/{alert_identifier}/transition`.
+    Compacts null fields. Exposed for testing.
+
+    **Example**
+
+    ```hot
+    ::complyadvantage::mesh/transition-alert-request("alert-uuid-1", {state: "NEGATIVE_END_STATE"}).path
+    // "/v2/alerts/alert-uuid-1/transition"
+    ```
+    """
+}
+fn (alert-id: Str, params: Map): Map {
+  cond {
+    not(non-blank-str(alert-id)) => { err("complyadvantage: alert-id must be a non-blank string") }
+    => { {method: "POST", path: `/v2/alerts/${seg(alert-id)}/transition`, query: {}, body: ::api/compact(untype(params))} }
+  }
+}
+
+list-alert-transactions-request
+meta {
+    doc: """
+    Pure request spec for
+    `GET /v2/transaction-monitoring/alerts/{alert_identifier}/related-transactions`.
+    Exposed for testing.
+
+    **Example**
+
+    ```hot
+    ::complyadvantage::mesh/list-alert-transactions-request("alert-uuid-1", {page_number: 1, page_size: 25}).path
+    // "/v2/transaction-monitoring/alerts/alert-uuid-1/related-transactions"
+    ```
+    """
+}
+fn
+(alert-id: Str): Map {
+  list-alert-transactions-request(alert-id, {})
+},
+(alert-id: Str, params: Map): Map {
+  cond {
+    not(non-blank-str(alert-id)) => { err("complyadvantage: alert-id must be a non-blank string") }
+    => {
+      {
+        method: "GET",
+        path: `/v2/transaction-monitoring/alerts/${seg(alert-id)}/related-transactions`,
+        query: ::api/compact(untype(params)),
+        body: null
+      }
+    }
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Pure request builders — Transactions (Mesh v3)
+// ---------------------------------------------------------------------------
+
+create-transaction-request
+meta {
+    doc: """
+    Pure request spec for `POST /v3/transactions/process` — submit a
+    transaction for Mesh payment screening and transaction monitoring. Compacts
+    null fields. Exposed for testing.
+
+    **Example**
+
+    ```hot
+    spec ::complyadvantage::mesh/create-transaction-request({external_identifier: "tx_1001", type: "WIRE", note: null})
+    spec.path  // "/v3/transactions/process"
+    ```
+    """
+}
+fn (params: Map): Map {
+  {method: "POST", path: "/v3/transactions/process", query: {}, body: ::api/compact(untype(params))}
+}
+
+get-transaction-request
+meta {
+    doc: """
+    Pure request spec for `GET /v3/transactions/{identifier}`. Exposed for
+    testing.
+
+    **Example**
+
+    ```hot
+    ::complyadvantage::mesh/get-transaction-request("tx-uuid-1").path
+    // "/v3/transactions/tx-uuid-1"
+    ```
+    """
+}
+fn (transaction-id: Str): Map {
+  cond {
+    not(non-blank-str(transaction-id)) => { err("complyadvantage: transaction-id must be a non-blank string") }
+    => { {method: "GET", path: `/v3/transactions/${seg(transaction-id)}`, query: {}, body: null} }
+  }
+}
+
+list-transactions-request
+meta {
+    doc: """
+    Pure request spec for `GET /v3/transactions` (`page_number`, `page_size`,
+    and filter parameters). Exposed for testing.
+
+    **Example**
+
+    ```hot
+    ::complyadvantage::mesh/list-transactions-request({page_number: 1, page_size: 25}).path
+    // "/v3/transactions"
+    ```
+    """
+}
+fn
+(): Map {
+  list-transactions-request({})
+},
+(params: Map): Map {
+  {method: "GET", path: "/v3/transactions", query: ::api/compact(untype(params)), body: null}
+}
+
+review-transaction-request
+meta {
+    doc: """
+    Pure request spec for `POST /v3/transactions/review` to release or reject
+    a held transaction. The transaction is addressed by the
+    `transaction_identifier` query parameter; `params` is the body, whose
+    documented field is `review_decision` (`"RELEASE"` or `"REJECT"`).
+    Compacts null fields. Exposed for testing.
+
+    **Example**
+
+    ```hot
+    spec ::complyadvantage::mesh/review-transaction-request("tx-uuid-1", {review_decision: "RELEASE"})
+    spec.path   // "/v3/transactions/review"
+    spec.query  // {transaction_identifier: "tx-uuid-1"}
+    spec.body   // {review_decision: "RELEASE"}
+    ```
+    """
+}
+fn (transaction-id: Str, params: Map): Map {
+  cond {
+    not(non-blank-str(transaction-id)) => { err("complyadvantage: transaction-id must be a non-blank string") }
+    => { {method: "POST", path: "/v3/transactions/review", query: {transaction_identifier: transaction-id}, body: ::api/compact(untype(params))} }
+  }
+}
+
+// ---------------------------------------------------------------------------
+// API functions — Auth, Customers, Cases, Alerts, Transactions
+// ---------------------------------------------------------------------------
+
+mesh-token
+meta {
+    doc: """
+    Obtain a ComplyAdvantage Mesh Bearer JWT (valid 24 hours) using either v3
+    API Credentials (`POST /v3/token` with `access-key` + `secret`) or v2
+    credentials (`POST /v2/token` with `realm` + `username` + `password`) from
+    `opts` or context. Marks the returned `access_token` as secret.
+
+    **Example**
+
+    ```hot
+    tok ::complyadvantage::mesh/mesh-token({realm: "acme", username: "api@acme.com", password: "secret"})
+    ::complyadvantage::mesh/list-cases({page_number: 1, page_size: 25}, {token: tok.access_token})
+    ```
+    """
+}
+fn
+(): Map {
+  ::api/exchange-mesh-token({})
+},
+(opts: Map): Map {
+  ::api/exchange-mesh-token(opts)
+}
+
+create-customer
+meta {
+    doc: """
+    `POST /v2/workflows/sync/create-and-screen` - Synchronously create a
+    customer in Mesh, calculate initial risk score, run screening, and create
+    alerts/cases if matches occur.
+
+    **Example**
+
+    ```hot
+    ::complyadvantage::mesh/create-customer({
+      customer: {
+        external_identifier: "cust_1001",
+        person: {first_name: "Ada", last_name: "Lovelace"}
+      }
+    })
+    ```
+    """
+}
+fn
+(params: Map): Map {
+  create-customer(params, {})
+},
+(params: Map, opts: Map): Map {
+  ::api/request-mesh(create-customer-request(params), opts)
+}
+
+create-customer-async
+meta {
+    doc: """
+    `POST /v2/workflows/create-and-screen` - Asynchronously create and screen a
+    customer in Mesh, returning a `workflow-instance-identifier`.
+
+    **Example**
+
+    ```hot
+    ::complyadvantage::mesh/create-customer-async({
+      customer: {external_identifier: "cust_1001", person: {first_name: "Ada", last_name: "Lovelace"}}
+    })
+    ```
+    """
+}
+fn
+(params: Map): Map {
+  create-customer-async(params, {})
+},
+(params: Map, opts: Map): Map {
+  ::api/request-mesh(create-customer-async-request(params), opts)
+}
+
+get-customer
+meta {
+    doc: """
+    `GET /v2/customers/{customer_identifier}` - Retrieve a Mesh customer record
+    by UUID.
+
+    **Example**
+
+    ```hot
+    ::complyadvantage::mesh/get-customer("87654321-dcba-4321-dcba-987654321fed")
+    ```
+    """
+}
+fn
+(customer-id: Str): Map {
+  get-customer(customer-id, {})
+},
+(customer-id: Str, opts: Map): Map {
+  ::api/request-mesh(get-customer-request(customer-id), opts)
+}
+
+list-customers
+meta {
+    doc: """
+    `GET /v2/customers` - List one page of Mesh customers (`page_number`,
+    `page_size`, and filter parameters).
+
+    **Example**
+
+    ```hot
+    ::complyadvantage::mesh/list-customers({page_number: 1, page_size: 25})
+    ```
+    """
+}
+fn
+(): Map {
+  list-customers({}, {})
+},
+(params: Map): Map {
+  list-customers(params, {})
+},
+(params: Map, opts: Map): Map {
+  ::api/request-mesh(list-customers-request(params), opts)
+}
+
+collect-customers
+meta {
+    doc: """
+    Collect up to `limit` Mesh customers across pages of `GET /v2/customers`.
+
+    **Example**
+
+    ```hot
+    customers ::complyadvantage::mesh/collect-customers({page_size: 50}, 200)
+    length(customers)
+    ```
+    """
+}
+fn
+(limit: Int): Vec {
+  collect-customers({}, limit, {})
+},
+(params: Map, limit: Int): Vec {
+  collect-customers(params, limit, {})
+},
+(params: Map, limit: Int, opts: Map): Vec {
+  ::api/collect-mesh("/v2/customers", params, limit, "customers", opts)
+}
+
+update-customer-monitoring
+meta {
+    doc: """
+    `PATCH /v2/customers/{customer_identifier}/monitor` - Update ongoing
+    monitoring configuration for an existing Mesh customer. `params` is the
+    request body: `entity_screening` (required) with `enabled` (Bool) and an
+    optional `configuration_identifier`.
+
+    **Example**
+
+    ```hot
+    ::complyadvantage::mesh/update-customer-monitoring("87654321-dcba-4321-dcba-987654321fed", {
+      entity_screening: {enabled: true}
+    })
+    ```
+    """
+}
+fn
+(customer-id: Str, params: Map): Map {
+  update-customer-monitoring(customer-id, params, {})
+},
+(customer-id: Str, params: Map, opts: Map): Map {
+  ::api/request-mesh(update-customer-monitoring-request(customer-id, params), opts)
+}
+
+list-cases
+meta {
+    doc: """
+    `GET /v2/cases` - List one page of Mesh compliance cases (`page_number`,
+    `page_size`, filters, and sort parameters).
+
+    **Example**
+
+    ```hot
+    page ::complyadvantage::mesh/list-cases({page_number: 1, page_size: 25})
+    map(or(get(page, "cases"), []), ::complyadvantage::mesh/parse-case)
+    ```
+    """
+}
+fn
+(): Map {
+  list-cases({}, {})
+},
+(params: Map): Map {
+  list-cases(params, {})
+},
+(params: Map, opts: Map): Map {
+  ::api/request-mesh(list-cases-request(params), opts)
+}
+
+collect-cases
+meta {
+    doc: """
+    Collect up to `limit` Mesh compliance cases across pages of `GET /v2/cases`.
+
+    **Example**
+
+    ```hot
+    cases ::complyadvantage::mesh/collect-cases({page_size: 50}, 200)
+    length(cases)
+    ```
+    """
+}
+fn
+(limit: Int): Vec {
+  collect-cases({}, limit, {})
+},
+(params: Map, limit: Int): Vec {
+  collect-cases(params, limit, {})
+},
+(params: Map, limit: Int, opts: Map): Vec {
+  ::api/collect-mesh("/v2/cases", params, limit, "cases", opts)
+}
+
+get-case
+meta {
+    doc: """
+    `GET /v2/cases/{case_identifier}` - Retrieve a single Mesh compliance case
+    by UUID.
+
+    **Example**
+
+    ```hot
+    c ::complyadvantage::mesh/get-case("12345678-abcd-1234-abcd-123456789abc")
+    ::complyadvantage::mesh/parse-case(c)
+    ```
+    """
+}
+fn
+(case-id: Str): Map {
+  get-case(case-id, {})
+},
+(case-id: Str, opts: Map): Map {
+  ::api/request-mesh(get-case-request(case-id), opts)
+}
+
+update-case
+meta {
+    doc: """
+    `POST /v2/cases/{case_identifier}/transition` - Transition a Mesh case to a
+    new workflow stage (`case_stage` and optional `note`).
+
+    **Example**
+
+    ```hot
+    ::complyadvantage::mesh/update-case("12345678-abcd-1234-abcd-123456789abc", {case_stage: "CLOSED", note: "False positive verified"})
+    ```
+    """
+}
+fn
+(case-id: Str, params: Map): Map {
+  update-case(case-id, params, {})
+},
+(case-id: Str, params: Map, opts: Map): Map {
+  ::api/request-mesh(update-case-request(case-id, params), opts)
+}
+
+assign-case
+meta {
+    doc: """
+    `POST /v2/cases/{case_identifier}/assign` - Assign or unassign a Mesh case.
+
+    **Example**
+
+    ```hot
+    ::complyadvantage::mesh/assign-case("12345678-abcd-1234-abcd-123456789abc", {assignee: "analyst-uuid"})
+    ```
+    """
+}
+fn
+(case-id: Str, params: Map): Map {
+  assign-case(case-id, params, {})
+},
+(case-id: Str, params: Map, opts: Map): Map {
+  ::api/request-mesh(assign-case-request(case-id, params), opts)
+}
+
+create-case-note
+meta {
+    doc: """
+    `POST /v2/cases/{case_identifier}/notes` - Add a note to a Mesh case.
+
+    **Example**
+
+    ```hot
+    ::complyadvantage::mesh/create-case-note("12345678-abcd-1234-abcd-123456789abc", {contents: "Reviewed supporting invoice"})
+    ```
+    """
+}
+fn
+(case-id: Str, params: Map): Map {
+  create-case-note(case-id, params, {})
+},
+(case-id: Str, params: Map, opts: Map): Map {
+  ::api/request-mesh(create-case-note-request(case-id, params), opts)
+}
+
+list-alerts
+meta {
+    doc: """
+    `GET /v2/cases/{case_identifier}/alerts` - List one page of alerts scoped
+    under a Mesh compliance case.
+
+    **Example**
+
+    ```hot
+    page ::complyadvantage::mesh/list-alerts("12345678-abcd-1234-abcd-123456789abc", {page_number: 1, page_size: 25})
+    map(or(get(page, "alerts"), []), ::complyadvantage::mesh/parse-alert)
+    ```
+    """
+}
+fn
+(case-id: Str): Map {
+  list-alerts(case-id, {}, {})
+},
+(case-id: Str, params: Map): Map {
+  list-alerts(case-id, params, {})
+},
+(case-id: Str, params: Map, opts: Map): Map {
+  ::api/request-mesh(list-alerts-request(case-id, params), opts)
+}
+
+collect-alerts
+meta {
+    doc: """
+    Collect up to `limit` alerts across pages of
+    `GET /v2/cases/{case_identifier}/alerts`.
+
+    **Example**
+
+    ```hot
+    alerts ::complyadvantage::mesh/collect-alerts("12345678-abcd-1234-abcd-123456789abc", 100)
+    length(alerts)
+    ```
+    """
+}
+fn
+(case-id: Str, limit: Int): Vec {
+  collect-alerts(case-id, {}, limit, {})
+},
+(case-id: Str, params: Map, limit: Int): Vec {
+  collect-alerts(case-id, params, limit, {})
+},
+(case-id: Str, params: Map, limit: Int, opts: Map): Vec {
+  cond {
+    not(non-blank-str(case-id)) => { err("complyadvantage: case-id must be a non-blank string") }
+    => { ::api/collect-mesh(`/v2/cases/${seg(case-id)}/alerts`, params, limit, "alerts", opts) }
+  }
+}
+
+find-alert
+meta {
+    doc: """
+    Find an alert Map by `alert-id` (matching `identifier` or `id`) within a
+    vector of Mesh alerts, returning `null` if absent. Exposed for testing.
+
+    **Example**
+
+    ```hot
+    ::complyadvantage::mesh/find-alert([{identifier: "a-1", title: "Sanctions"}], "a-1")
+    // {identifier: "a-1", title: "Sanctions"}
+    ```
+    """
+}
+fn (alerts: Vec, alert-id: Str): Map? {
+  find-first(alerts, (a) {
+    and(is-map(a), eq(or(get(a, "identifier"), get(a, "id")), alert-id))
+  })
+}
+
+get-alert
+meta {
+    doc: """
+    Retrieve a specific Mesh alert by `case-id` and `alert-id` via
+    `GET /v2/cases/{case_identifier}/alerts` (Mesh v2 scopes alerts under cases
+    rather than exposing a standalone `GET /v2/alerts/{id}` route). Returns
+    `Err` if the alert is not found in the case. For alert risk hits directly
+    by `alert-id`, see `get-alert-risks`.
+
+    **Example**
+
+    ```hot
+    alert ::complyadvantage::mesh/get-alert("case-uuid-1", "alert-uuid-1")
+    ::complyadvantage::mesh/parse-alert(alert)
+    ```
+    """
+}
+fn
+(case-id: Str, alert-id: Str): Map {
+  get-alert(case-id, alert-id, {})
+},
+(case-id: Str, alert-id: Str, opts: Map): Map {
+  cond {
+    not(non-blank-str(case-id)) => { err("complyadvantage: case-id must be a non-blank string") }
+    not(non-blank-str(alert-id)) => { err("complyadvantage: alert-id must be a non-blank string") }
+    => {
+      alerts collect-alerts(case-id, {page_size: 100}, 1000, opts)
+      cond {
+        is-err(alerts) => { alerts }
+        => {
+          found find-alert(alerts, alert-id)
+          if(is-some(found), found, err("complyadvantage: alert not found in case"))
+        }
+      }
+    }
+  }
+}
+
+get-alert-risks
+meta {
+    doc: """
+    `GET /v2/alerts/{alert_identifier}/risks` - Retrieve profile matches and
+    risks associated with a Mesh alert.
+
+    **Example**
+
+    ```hot
+    ::complyadvantage::mesh/get-alert-risks("3fa85f64-5717-4562-b3fc-2c963f66afa6")
+    ```
+    """
+}
+fn
+(alert-id: Str): Map {
+  get-alert-risks(alert-id, {}, {})
+},
+(alert-id: Str, params: Map): Map {
+  get-alert-risks(alert-id, params, {})
+},
+(alert-id: Str, params: Map, opts: Map): Map {
+  ::api/request-mesh(get-alert-risks-request(alert-id, params), opts)
+}
+
+transition-alert
+meta {
+    doc: """
+    `POST /v2/alerts/{alert_identifier}/transition` - Transition a Mesh alert's
+    workflow state (e.g. `IN_PROGRESS`, `POSITIVE_END_STATE`,
+    `NEGATIVE_END_STATE`).
+
+    **Example**
+
+    ```hot
+    ::complyadvantage::mesh/transition-alert("3fa85f64-5717-4562-b3fc-2c963f66afa6", {state: "NEGATIVE_END_STATE"})
+    ```
+    """
+}
+fn
+(alert-id: Str, params: Map): Map {
+  transition-alert(alert-id, params, {})
+},
+(alert-id: Str, params: Map, opts: Map): Map {
+  ::api/request-mesh(transition-alert-request(alert-id, params), opts)
+}
+
+list-alert-transactions
+meta {
+    doc: """
+    `GET /v2/transaction-monitoring/alerts/{alert_identifier}/related-transactions`
+    - Retrieve paginated transactions (alerted and contextual) associated with
+    a Mesh transaction monitoring alert.
+
+    **Example**
+
+    ```hot
+    ::complyadvantage::mesh/list-alert-transactions("3fa85f64-5717-4562-b3fc-2c963f66afa6", {page_number: 1, page_size: 25})
+    ```
+    """
+}
+fn
+(alert-id: Str): Map {
+  list-alert-transactions(alert-id, {}, {})
+},
+(alert-id: Str, params: Map): Map {
+  list-alert-transactions(alert-id, params, {})
+},
+(alert-id: Str, params: Map, opts: Map): Map {
+  ::api/request-mesh(list-alert-transactions-request(alert-id, params), opts)
+}
+
+create-transaction
+meta {
+    doc: """
+    `POST /v3/transactions/process` - Submit a transaction to Mesh for payment
+    screening and transaction monitoring.
+
+    **Example**
+
+    ```hot
+    ::complyadvantage::mesh/create-transaction({
+      external_identifier: "tx_1001",
+      type: "WIRE",
+      monetary_value: {amount: "2500.00", currency: "USD"}
+    })
+    ```
+    """
+}
+fn
+(params: Map): Map {
+  create-transaction(params, {})
+},
+(params: Map, opts: Map): Map {
+  ::api/request-mesh(create-transaction-request(params), opts)
+}
+
+get-transaction
+meta {
+    doc: """
+    `GET /v3/transactions/{identifier}` - Retrieve a Mesh transaction by UUID.
+
+    **Example**
+
+    ```hot
+    ::complyadvantage::mesh/get-transaction("tx-uuid-1")
+    ```
+    """
+}
+fn
+(transaction-id: Str): Map {
+  get-transaction(transaction-id, {})
+},
+(transaction-id: Str, opts: Map): Map {
+  ::api/request-mesh(get-transaction-request(transaction-id), opts)
+}
+
+list-transactions
+meta {
+    doc: """
+    `GET /v3/transactions` - List one page of Mesh transactions (`page_number`,
+    `page_size`, and filter parameters).
+
+    **Example**
+
+    ```hot
+    ::complyadvantage::mesh/list-transactions({page_number: 1, page_size: 25})
+    ```
+    """
+}
+fn
+(): Map {
+  list-transactions({}, {})
+},
+(params: Map): Map {
+  list-transactions(params, {})
+},
+(params: Map, opts: Map): Map {
+  ::api/request-mesh(list-transactions-request(params), opts)
+}
+
+collect-transactions
+meta {
+    doc: """
+    Collect up to `limit` Mesh transactions across pages of
+    `GET /v3/transactions`.
+
+    **Example**
+
+    ```hot
+    txns ::complyadvantage::mesh/collect-transactions({page_size: 50}, 200)
+    length(txns)
+    ```
+    """
+}
+fn
+(limit: Int): Vec {
+  collect-transactions({}, limit, {})
+},
+(params: Map, limit: Int): Vec {
+  collect-transactions(params, limit, {})
+},
+(params: Map, limit: Int, opts: Map): Vec {
+  ::api/collect-mesh("/v3/transactions", params, limit, "transactions", opts)
+}
+
+review-transaction
+meta {
+    doc: """
+    `POST /v3/transactions/review?transaction_identifier={identifier}` -
+    Record a review decision on a held Mesh transaction. `params` is the body:
+    `review_decision` (`"RELEASE"` or `"REJECT"`). Only transactions with
+    `evaluation_outcome` `HOLD` can be reviewed.
+
+    **Example**
+
+    ```hot
+    ::complyadvantage::mesh/review-transaction("tx-uuid-1", {review_decision: "RELEASE"})
+    ```
+    """
+}
+fn
+(transaction-id: Str, params: Map): Map {
+  review-transaction(transaction-id, params, {})
+},
+(transaction-id: Str, params: Map, opts: Map): Map {
+  ::api/request-mesh(review-transaction-request(transaction-id, params), opts)
+}
+
+call
+meta {
+    doc: """
+    Re-export of `::complyadvantage::api/call-mesh` — low-level escape hatch
+    for any ComplyAdvantage Mesh v2 or v3 endpoint.
+
+    **Example**
+
+    ```hot
+    ::complyadvantage::mesh/call("GET", "/v2/alerts/mutes", {page_number: 1, page_size: 25})
+    ```
+    """
+}
+
+::api/call-mesh
+
+// ---------------------------------------------------------------------------
+// Response normalizers and predicates
+// ---------------------------------------------------------------------------
+
+alert-state-upper
+meta {no-doc: true}
+fn (alert: Any): Str {
+  s cond {
+    not(is-map(alert)) => { null }
+    => { or(get(alert, "state"), get(alert, "status")) }
+  }
+
+  if(is-str(s), uppercase(trim(s)), "")
+}
+
+is-alert-open
+meta {
+    doc: """
+    True when a Mesh alert (raw or parsed) is in an open state
+    (`NOT_STARTED`, `IN_PROGRESS`, or `OPEN`).
+
+    **Example**
+
+    ```hot
+    ::complyadvantage::mesh/is-alert-open({state: "NOT_STARTED"})         // true
+    ::complyadvantage::mesh/is-alert-open({state: "NEGATIVE_END_STATE"})  // false
+    ```
+    """
+}
+fn (alert: Any): Bool {
+  in(alert-state-upper(alert), ["NOT_STARTED", "IN_PROGRESS", "OPEN"])
+}
+
+is-alert-closed
+meta {
+    doc: """
+    True when a Mesh alert (raw or parsed) is in a terminal state
+    (`POSITIVE_END_STATE`, `NEGATIVE_END_STATE`, or `CLOSED`).
+
+    **Example**
+
+    ```hot
+    ::complyadvantage::mesh/is-alert-closed({state: "POSITIVE_END_STATE"})  // true
+    ::complyadvantage::mesh/is-alert-closed({state: "NOT_STARTED"})         // false
+    ```
+    """
+}
+fn (alert: Any): Bool {
+  in(alert-state-upper(alert), ["POSITIVE_END_STATE", "NEGATIVE_END_STATE", "CLOSED"])
+}
+
+parse-alert
+meta {
+    doc: """
+    Normalize a ComplyAdvantage Mesh alert object (screening or transaction
+    monitoring) into a flat Map: `{identifier, title, type, state, decision,
+    case-identifier, customer-identifier, risk-count, risks, created-at,
+    updated-at, is-open, is-positive, is-negative, raw}`. Pure.
+
+    **Example**
+
+    ```hot
+    a ::complyadvantage::mesh/parse-alert({
+      identifier: "a-1",
+      title: "High Value Wire Velocity",
+      type: "TRANSACTION_MONITORING",
+      state: "NOT_STARTED",
+      case_identifier: "c-1",
+      risks: [{identifier: "r-1"}]
+    })
+    a.is-open     // true
+    a.risk-count  // 1
+    ```
+    """
+}
+fn (alert: Any): Map {
+  a if(is-map(alert), untype(alert), {})
+  state alert-state-upper(a)
+  risks if(is-vec(get(a, "risks")), get(a, "risks"), [])
+  customer if(is-map(get(a, "customer")), get(a, "customer"), {})
+  {
+    identifier: or(get(a, "identifier"), get(a, "id")),
+    title: get(a, "title"),
+    type: or(get(a, "type"), get(a, "alert_type")),
+    state: if(is-empty(state), null, state),
+    decision: get(a, "decision"),
+    case-identifier: or(get(a, "case_identifier"), get(a, "case-identifier")),
+    customer-identifier: or(get(a, "customer_identifier"), or(get(a, "customer-identifier"), get(customer, "identifier"))),
+    risk-count: or(get(a, "risk_count"), length(risks)),
+    risks: risks,
+    created-at: or(get(a, "created_at"), get(a, "created-at")),
+    updated-at: or(get(a, "updated_at"), get(a, "updated-at")),
+    is-open: is-alert-open(a),
+    is-positive: eq(state, "POSITIVE_END_STATE"),
+    is-negative: eq(state, "NEGATIVE_END_STATE"),
+    raw: a
+  }
+}
+
+parse-case
+meta {
+    doc: """
+    Normalize a ComplyAdvantage Mesh case object into a flat Map:
+    `{identifier, case-type, stage, stage-type, decision-type, assignee,
+    customer-identifier, external-identifier, created-at, updated-at, raw}`.
+    Pure.
+
+    **Example**
+
+    ```hot
+    c ::complyadvantage::mesh/parse-case({
+      identifier: "c-1",
+      case_type: "CUSTOMER_ONBOARDING",
+      case_stage: {display_name: "Not Started", stage_type: "INITIAL"},
+      customer: {identifier: "cust-1", external_identifier: "ext-1"}
+    })
+    c.stage  // "Not Started"
+    ```
+    """
+}
+fn (case-obj: Any): Map {
+  c if(is-map(case-obj), untype(case-obj), {})
+  stage-obj if(is-map(get(c, "case_stage")), get(c, "case_stage"), {})
+  stage-name cond {
+    is-str(get(c, "stage")) => { get(c, "stage") }
+    is-str(get(c, "case_stage")) => { get(c, "case_stage") }
+    => { or(get(stage-obj, "display_name"), get(stage-obj, "identifier")) }
+  }
+
+  customer if(is-map(get(c, "customer")), get(c, "customer"), {})
+  {
+    identifier: or(get(c, "identifier"), get(c, "id")),
+    case-type: or(get(c, "case_type"), get(c, "type")),
+    stage: stage-name,
+    stage-type: get(stage-obj, "stage_type"),
+    decision-type: get(stage-obj, "decision_type"),
+    assignee: get(c, "assignee"),
+    customer-identifier: or(get(customer, "identifier"), get(c, "customer_identifier")),
+    external-identifier: or(get(customer, "external_identifier"), get(c, "external_identifier")),
+    created-at: get(c, "created_at"),
+    updated-at: get(c, "updated_at"),
+    raw: c
+  }
+}

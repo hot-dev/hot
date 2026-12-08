@@ -1,0 +1,132 @@
+::jira::test::jira ns
+meta ["test"]
+
+::jira ::jira
+::api ::atlassian::api
+::auth ::atlassian::auth
+::adf ::atlassian::adf
+HttpResponse ::hot::http/HttpResponse
+
+JIRA_404 {
+  errorMessages: ["Issue does not exist or you do not have permission to see it."],
+  errors: {}
+}
+
+JIRA_400 {
+  errorMessages: ["Validation failed"],
+  errors: {
+    summary: "You must specify a summary.",
+    issuetype: "Specify an issue type."
+  }
+}
+
+JSM_403 {
+  errorMessage: "You do not have permission to view this request.",
+  i18nErrorMessage: {
+    i18nKey: "sd.request.view.error.forbidden",
+    parameters: []
+  }
+}
+
+test-constants-and-top-level-reexports
+meta ["test"] fn () {
+  assert-eq("jira", ::jira/PRODUCT)
+  assert-eq("/rest/api/3", ::jira/API_PREFIX)
+  assert-eq("/rest/servicedeskapi", ::jira/SERVICEDESK_PREFIX)
+
+  compacted ::jira/compact({
+    fields: {summary: "Ship", assignee: null, active: false, count: 0, note: ""},
+    empty: {}
+  })
+  assert-eq({fields: {summary: "Ship", active: false, count: 0, note: ""}, empty: {}}, compacted)
+
+  issue {fields: {description: ::adf/from-text("Top level extract")}}
+  assert-eq("Top level extract", ::jira/extract-description(issue))
+}
+
+test-auth-resolution-and-guardrails
+meta ["test"] fn () {
+  ctx {email: "ada@example.com", api-token: "ctx-secret", site: "acme.atlassian.net"}
+
+  // Context fallback works when opts omits credential keys
+  from-ctx ::auth/resolve-from({}, ctx)
+  assert-eq("basic", from-ctx.kind)
+  assert-eq("acme.atlassian.net", from-ctx.site)
+  assert-eq("https://acme.atlassian.net", ::auth/product-base-url(from-ctx, ::jira/PRODUCT))
+
+  // Per-call OAuth overrides context cleanly
+  from-oauth ::auth/resolve-from({token: "eyJ.tok", cloud-id: "cid-42"}, ctx)
+  assert-eq("token", from-oauth.kind)
+  assert-eq("https://api.atlassian.com/ex/jira/cid-42", ::auth/product-base-url(from-oauth, ::jira/PRODUCT))
+
+  // Blank/null explicit credentials NEVER fall back to context
+  blank-tok ::auth/resolve-from({token: ""}, ctx)
+  assert(is-err(blank-tok))
+  assert(contains(err-message(blank-tok), "token"))
+
+  null-tok ::auth/resolve-from({token: null}, ctx)
+  assert(is-err(null-tok))
+  assert(contains(err-message(null-tok), "token"))
+
+  // Per-call base-url or site requires per-call credentials
+  bad-base ::auth/resolve-from({base-url: "https://evil.example"}, ctx)
+  assert(is-err(bad-base))
+  assert(contains(err-message(bad-base), "base-url"))
+
+  bad-site ::auth/resolve-from({site: "other.atlassian.net"}, ctx)
+  assert(is-err(bad-site))
+  assert(contains(err-message(bad-site), "site"))
+
+  // Escape hatch & high-level calls fail locally on blank creds or untrusted full URL (no network)
+  call-blank ::jira/call("GET", "/rest/api/3/myself", {token: ""})
+  assert(is-err(call-blank))
+  assert(contains(err-message(call-blank), "token"))
+
+  myself-bad-host ::jira/myself({base-url: "https://evil.example"})
+  assert(is-err(myself-bad-host))
+  assert(contains(err-message(myself-bad-host), "base-url"))
+
+  refused-url ::jira/call("GET", "https://evil.example/rest/api/3/myself", {}, null, {token: "eyJ.tok", cloud-id: "cid-1"})
+  assert(is-err(refused-url))
+  assert(contains(err-message(refused-url), "refusing to send credentials"))
+}
+
+test-error-parsing-retryability-and-redaction
+meta ["test"] fn () {
+  e404 ::jira/HttpError(HttpResponse({status: 404, headers: {}, body: JIRA_404}))
+  assert-eq(404, e404.status)
+  assert-eq(["Issue does not exist or you do not have permission to see it."], get(e404, "error-messages"))
+  assert(is-null(get(e404, "field-errors")))
+  assert(contains(e404.message, "Issue does not exist"))
+
+  e400 ::jira/HttpError(HttpResponse({status: 400, headers: {}, body: JIRA_400}))
+  assert-eq(400, e400.status)
+  assert-eq({summary: "You must specify a summary.", issuetype: "Specify an issue type."}, get(e400, "field-errors"))
+  assert(contains(e400.message, "summary: You must specify a summary."))
+
+  e403-jsm ::jira/HttpError(HttpResponse({status: 403, headers: {}, body: JSM_403}))
+  assert-eq(403, e403-jsm.status)
+  assert(contains(e403-jsm.message, "You do not have permission to view this request."))
+
+  e429 ::jira/HttpError(HttpResponse({status: 429, headers: {"Retry-After": "15"}, body: {message: "Too many requests"}}))
+  assert-eq(15, get(e429, "retry-after"))
+  assert(::jira/is-retryable(err(e429)))
+
+  map([408, 429, 500, 502, 503, 504], (status) {
+    assert(::jira/is-retryable(err(::jira/HttpError(HttpResponse({status: status, headers: {}, body: ""})))))
+  })
+
+  map([400, 401, 403, 404, 409, 422], (status) {
+    assert(not(::jira/is-retryable(err(::jira/HttpError(HttpResponse({status: status, headers: {}, body: ""}))))))
+  })
+
+  assert(not(::jira/is-retryable({key: "ENG-1"})))
+
+  // Secret redaction in echoed error bodies
+  echoed ::jira/HttpError(HttpResponse({status: 401, headers: {}, body: {message: "Invalid Bearer tok.secret.123 and Basic YWRhOnNlY3JldA=="}}))
+  assert(not(contains(echoed.message, "tok.secret.123")))
+  assert(not(contains(echoed.message, "YWRhOnNlY3JldA==")))
+  assert(contains(echoed.message, "Bearer [REDACTED]"))
+  assert(contains(echoed.message, "Basic [REDACTED]"))
+  assert-eq("?maxResults=25", ::api/query-string({maxResults: 25, cursor: null}))
+}

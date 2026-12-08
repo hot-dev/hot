@@ -1,0 +1,76 @@
+::vanta::vulnerabilities ns
+meta {
+    doc: """
+    Vanta security vulnerabilities (`/v1/vulnerabilities`): query findings
+    tracked across connected scanners by severity, fix availability,
+    integration source, and remediation SLA window.
+
+    Every function takes an optional trailing `opts` Map for per-call
+    credentials (see `::vanta::api/resolve`).
+    """
+}
+
+::api ::vanta::api
+
+list-vulnerabilities
+meta {
+    doc: """
+    GET /v1/vulnerabilities - Retrieve one page of tracked vulnerabilities.
+    Returns Vanta's `{results: {data, pageInfo}}` envelope.
+
+    `params` (all optional):
+    - `severity`: `"CRITICAL"`, `"HIGH"`, `"MEDIUM"`, `"LOW"`
+    - `isFixAvailable`: Bool
+    - `integrationId`: filter by scanner integration ID
+    - `slaDeadlineAfterDate`: ISO 8601 timestamp
+    - `slaDeadlineBeforeDate`: ISO 8601 timestamp
+    - `includeVulnerabilitiesWithoutSlas`: Bool
+    - `pageSize`: items per page (1 to 100)
+    - `pageCursor`: pagination cursor
+
+    **Example**
+
+    ```hot
+    page ::vanta::vulnerabilities/list-vulnerabilities({severity: "CRITICAL", isFixAvailable: true, pageSize: 50})
+    ::vanta::api/page-data(page)
+    ```
+    """
+}
+fn
+(): Map {
+  list-vulnerabilities({}, {})
+},
+(params: Map): Map {
+  list-vulnerabilities(params, {})
+},
+(params: Map, opts: Map): Map {
+  ::api/list-page("/vulnerabilities", params, opts)
+}
+
+list-all-vulnerabilities
+meta {
+    doc: """
+    Collect vulnerabilities across all cursor pages of `GET /v1/vulnerabilities`
+    up to `limit` (pass `null` for all pages up to `MAX_PAGES`).
+
+    **Example**
+
+    ```hot
+    critical ::vanta::vulnerabilities/list-all-vulnerabilities({severity: "CRITICAL"}, 200)
+    length(critical)
+    ```
+    """
+}
+fn
+(): Vec {
+  list-all-vulnerabilities({}, null, {})
+},
+(params: Map): Vec {
+  list-all-vulnerabilities(params, null, {})
+},
+(params: Map, limit: Int?): Vec {
+  list-all-vulnerabilities(params, limit, {})
+},
+(params: Map, limit: Int?, opts: Map): Vec {
+  ::api/collect("/vulnerabilities", params, limit, opts)
+}

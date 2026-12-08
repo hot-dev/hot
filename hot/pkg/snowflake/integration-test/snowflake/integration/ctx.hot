@@ -1,0 +1,59 @@
+::snowflake::integration::ctx ns
+
+::auth ::snowflake::auth
+::env ::hot::env
+
+// Load Snowflake credentials from environment variables for live smoke tests.
+// Unset variables are skipped so absent credentials behave as unconfigured.
+::hot::ctx/set(filter-vals({
+  "snowflake.account": ::env/get("SNOWFLAKE_ACCOUNT", ""),
+  "snowflake.base.url": ::env/get("SNOWFLAKE_BASE_URL", ""),
+  "snowflake.auth.flow": ::env/get("SNOWFLAKE_AUTH_FLOW", ""),
+  "snowflake.pat": ::env/get("SNOWFLAKE_PAT", ""),
+  "snowflake.oauth.token": ::env/get("SNOWFLAKE_OAUTH_TOKEN", ""),
+  "snowflake.oauth.refresh.token": ::env/get("SNOWFLAKE_OAUTH_REFRESH_TOKEN", ""),
+  "snowflake.oauth.client.id": ::env/get("SNOWFLAKE_OAUTH_CLIENT_ID", ""),
+  "snowflake.oauth.client.secret": ::env/get("SNOWFLAKE_OAUTH_CLIENT_SECRET", ""),
+  "snowflake.oauth.token.url": ::env/get("SNOWFLAKE_OAUTH_TOKEN_URL", ""),
+  "snowflake.user": ::env/get("SNOWFLAKE_USER", ""),
+  "snowflake.private.key": ::env/get("SNOWFLAKE_PRIVATE_KEY", ""),
+  "snowflake.public.key": ::env/get("SNOWFLAKE_PUBLIC_KEY", ""),
+  "snowflake.public.key.fp": ::env/get("SNOWFLAKE_PUBLIC_KEY_FP", ""),
+  "snowflake.database": ::env/get("SNOWFLAKE_DATABASE", ""),
+  "snowflake.schema": ::env/get("SNOWFLAKE_SCHEMA", ""),
+  "snowflake.warehouse": ::env/get("SNOWFLAKE_WAREHOUSE", ""),
+  "snowflake.role": ::env/get("SNOWFLAKE_ROLE", "")
+}, (v) { not(is-empty(v)) }))
+
+configured
+meta {
+    doc: """
+    True when a complete Snowflake credential set is present in context.
+
+    **Example**
+
+    ```hot
+    ::snowflake::integration::ctx/configured()
+    ```
+    """
+}
+fn (): Bool {
+  ::auth/is-configured()
+}
+
+skip
+meta {
+    doc: """
+    Record a clean skip when live Snowflake credentials are not configured.
+
+    **Example**
+
+    ```hot
+    ::snowflake::integration::ctx/skip("Snowflake credentials are not set")
+    ```
+    """
+}
+fn (why: Str): Bool {
+  println(`snowflake integration: ${why} - skipping`)
+  assert(true, `skipped: ${why}`)
+}

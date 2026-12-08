@@ -1,0 +1,28 @@
+::dnb::integration::ctx ns
+
+::env ::hot::env
+
+// Credentials for the dnb integration suite. Unset environment variables are
+// skipped entirely so absent credentials behave exactly as if never configured.
+::hot::ctx/set(filter-vals({
+    "dnb.access.token": ::env/get("DNB_ACCESS_TOKEN", ""),
+    "dnb.client.id": ::env/get("DNB_CLIENT_ID", ""),
+    "dnb.client.secret": ::env/get("DNB_CLIENT_SECRET", ""),
+    "dnb.base.url": ::env/get("DNB_BASE_URL", ""),
+    "dnb.token.url": ::env/get("DNB_TOKEN_URL", ""),
+}, (v) { not(is-empty(v)) }))
+
+configured
+meta {
+    doc: """True when DNB_ACCESS_TOKEN or DNB_CLIENT_ID + DNB_CLIENT_SECRET are set."""
+}
+fn (): Bool {
+    ::dnb::api/is-configured()
+}
+
+skip
+meta {doc: """Record a skip and pass."""}
+fn (why: Str): Bool {
+    println(`dnb integration: ${why} - skipping`)
+    assert(true, `skipped: ${why}`)
+}

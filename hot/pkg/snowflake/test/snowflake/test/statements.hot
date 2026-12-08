@@ -1,0 +1,241 @@
+::snowflake::test::statements ns
+meta ["test"]
+
+::api ::snowflake::api
+::sf ::snowflake
+::stmts ::snowflake::statements
+
+HttpResponse ::hot::http/HttpResponse
+
+BLANK {pat: ""}
+BARE_URL {base-url: "https://evil.example.com"}
+BARE_ACCT {account: "evil-acct"}
+
+refused-blank fn (result: Result): Bool {
+    and(is-err(result), contains(err-message(result), "pat"), contains(err-message(result), "blank or null"))
+}
+
+refused-host fn (result: Result, key: Str): Bool {
+    and(is-err(result), contains(err-message(result), key), contains(err-message(result), "without a credential"))
+}
+
+// ============================================================================
+// Pure paths, bodies, query builders & HTTP 202 / code 333334 handling
+// ============================================================================
+
+test-statement-and-cancel-paths
+meta ["test"] fn () {
+    assert-eq("/api/v2/statements/019c06a4-0000-df4f", ::stmts/statement-path("019c06a4-0000-df4f"))
+    assert-eq("/api/v2/statements/h%2F1%202", ::stmts/statement-path("h/1 2"))
+    assert-eq("/api/v2/statements/019c06a4/cancel", ::stmts/cancel-path("019c06a4"))
+
+    assert(is-err(::stmts/statement-path("")))
+    assert(is-err(::stmts/statement-path("   ")))
+    assert(is-err(::stmts/cancel-path("")))
+}
+
+test-build-statement-body-and-query
+meta ["test"] fn () {
+    body ::stmts/build-statement-body(
+        "SELECT * FROM ORDERS WHERE REGION = ? AND NOTE IS DISTINCT FROM ?",
+        {
+            timeout: 120,
+            database: "ANALYTICS",
+            schema: null,
+            warehouse: "COMPUTE_WH",
+            role: "  ",
+            parameters: {QUERY_TAG: "hot-run", EMPTY_PARAM: null},
+            bindings: ["US", null]
+        }
+    )
+
+    assert-eq("SELECT * FROM ORDERS WHERE REGION = ? AND NOTE IS DISTINCT FROM ?", body.statement)
+    assert-eq(120, body.timeout)
+    assert-eq("ANALYTICS", body.database)
+    assert-eq("COMPUTE_WH", body.warehouse)
+    assert(not(in("schema", keys(body))), "null schema omitted")
+    assert(not(in("role", keys(body))), "blank role omitted")
+    assert-eq({QUERY_TAG: "hot-run"}, body.parameters)
+    assert-eq({
+        "1": {type: "TEXT", value: "US"},
+        "2": {type: "TEXT", value: null}
+    }, body.bindings)
+
+    // Minimal body omits all optional fields
+    minimal ::stmts/build-statement-body("SELECT 1")
+    assert-eq({statement: "SELECT 1"}, minimal)
+
+    // Blank SQL and invalid bindings fail locally
+    assert(is-err(::stmts/build-statement-body("   ")))
+    assert(is-err(::stmts/build-statement-body("SELECT 1", {bindings: "bad"})))
+
+    // Query builders
+    assert-eq({async: true, nullable: false, requestId: "req-1", retry: true}, ::stmts/build-statement-query({
+        async: true,
+        nullable: false,
+        request-id: "req-1",
+        retry: true
+    }))
+    assert-eq({requestId: "req-2"}, ::stmts/build-statement-query({requestId: "req-2"}))
+    assert-eq({}, ::stmts/build-statement-query({}))
+
+    assert-eq({partition: 2, requestId: "req-3"}, ::stmts/build-get-query(2, {request-id: "req-3"}))
+    assert-eq({}, ::stmts/build-get-query(null, {}))
+}
+
+test-is-running-detects-202-and-code-333334
+meta ["test"] fn () {
+    // Raw HTTP 202 response
+    assert(::stmts/is-running(HttpResponse({status: 202, headers: {}, body: {}})))
+
+    // Decoded Snowflake 202 JSON payload
+    assert(::stmts/is-running({
+        code: "333334",
+        message: "Asynchronous execution in progress.",
+        statementHandle: "h-async-1",
+        statementStatusUrl: "/api/v2/statements/h-async-1"
+    }))
+
+    // Status envelope with statementStatusUrl and no data
+    assert(::stmts/is-running({
+        statementHandle: "h-async-2",
+        statementStatusUrl: "/api/v2/statements/h-async-2"
+    }))
+
+    // Completed HTTP 200 payload is NOT running
+    assert(not(::stmts/is-running({
+        code: "090001",
+        statementHandle: "h-done",
+        resultSetMetaData: {rowType: [{name: "X", type: "fixed", scale: 0}]},
+        data: [["1"]]
+    })))
+    assert(not(::stmts/is-running(null)))
+    assert(not(::stmts/is-running("not-a-map")))
+}
+
+// ============================================================================
+// Multi-partition collection over fake fetchers
+// ============================================================================
+
+test-collect-partitions-across-multiple-partitions
+meta ["test"] fn () {
+    initial {
+        code: "090001",
+        statementHandle: "h-multi",
+        resultSetMetaData: {
+            numRows: 5,
+            format: "jsonv2",
+            rowType: [
+                {name: "ID", type: "fixed", scale: 0},
+                {name: "PRICE", type: "fixed", scale: 2},
+                {name: "OK", type: "boolean"}
+            ],
+            partitionInfo: [
+                {rowCount: 2},
+                {rowCount: 2},
+                {rowCount: 1}
+            ]
+        },
+        data: [
+            ["1", "10.50", "true"],
+            ["2", "20.00", "false"]
+        ]
+    }
+
+    // Partition 1 returns {data: [...]}, partition 2 returns bare [[...]] — both omit resultSetMetaData
+    rows ::stmts/collect-partitions(initial, (idx) {
+        cond {
+            eq(idx, 1) => { {data: [["3", "30.25", "1"], ["4", null, "0"]]} }
+            eq(idx, 2) => { [["5", "50.00", "true"]] }
+            => { err(`unexpected partition ${idx}`) }
+        }
+    })
+
+    assert-eq([
+        {ID: 1, PRICE: 10.5, OK: true},
+        {ID: 2, PRICE: 20.0, OK: false},
+        {ID: 3, PRICE: 30.25, OK: true},
+        {ID: 4, PRICE: null, OK: false},
+        {ID: 5, PRICE: 50.0, OK: true}
+    ], rows)
+}
+
+test-collect-partitions-limit-async-202-and-errors
+meta ["test"] fn () {
+    initial {
+        code: "090001",
+        statementHandle: "h-lim",
+        resultSetMetaData: {
+            rowType: [{name: "ID", type: "fixed", scale: 0}],
+            partitionInfo: [{rowCount: 2}, {rowCount: 2}, {rowCount: 2}]
+        },
+        data: [["1"], ["2"]]
+    }
+
+    // Limit stops before fetching partition 2
+    limited ::stmts/collect-partitions(initial, (idx) {
+        cond {
+            eq(idx, 1) => { {data: [["3"], ["4"]]} }
+            => { err("should not fetch partition 2 once limit is met") }
+        }
+    }, 3)
+    assert-eq([{ID: 1}, {ID: 2}, {ID: 3}], limited)
+
+    // Zero limit fetches nothing
+    zero ::stmts/collect-partitions(initial, (idx) { err("should not fetch") }, 0)
+    assert-eq([], zero)
+
+    // Single partition makes zero extra fetches
+    single {
+        resultSetMetaData: {
+            rowType: [{name: "ID", type: "fixed", scale: 0}],
+            partitionInfo: [{rowCount: 1}]
+        },
+        data: [["9"]]
+    }
+
+    assert-eq([{ID: 9}], ::stmts/collect-partitions(single, (idx) { err("should not fetch") }))
+
+    // Still-running HTTP 202 / code 333334 returns structured Err with handle & status URL
+    running {
+        code: "333334",
+        message: "Asynchronous execution in progress.",
+        statementHandle: "h-202",
+        statementStatusUrl: "/api/v2/statements/h-202"
+    }
+
+    r-err ::stmts/collect-partitions(running, (idx) { err("should not fetch") })
+    assert(is-err(r-err))
+    payload err-value(r-err)
+    assert-eq("333334", payload.code)
+    assert-eq("h-202", payload.statement-handle)
+    assert-eq("/api/v2/statements/h-202", payload.statement-status-url)
+
+    // Partition error propagates intact (preserving retryability)
+    failed ::stmts/collect-partitions(initial, (idx) { err({status: 503, message: "service unavailable"}) })
+    assert(is-err(failed))
+    assert(::api/is-retryable(failed))
+}
+
+// ============================================================================
+// Opts forwarding across all API functions (zero network traffic)
+// ============================================================================
+
+test-every-api-function-forwards-opts-to-resolver
+meta ["test"] fn () {
+    assert(refused-blank(::api/send("GET", "/api/v2/databases", {}, null, BLANK)))
+    assert(refused-blank(::api/call("GET", "/api/v2/databases", {}, BLANK)))
+    assert(refused-blank(::stmts/execute("SELECT 1", BLANK)))
+    assert(refused-blank(::stmts/execute-async("SELECT 1", BLANK)))
+    assert(refused-blank(::stmts/get-statement("h-1", 0, BLANK)))
+    assert(refused-blank(::stmts/cancel-statement("h-1", BLANK)))
+    assert(refused-blank(::stmts/query("SELECT 1", BLANK)))
+
+    // Bare base-url and bare account without credentials fail locally via top-level re-exports too
+    assert(refused-host(::sf/query("SELECT 1", BARE_URL), "base-url"))
+    assert(refused-host(::sf/execute("SELECT 1", BARE_ACCT), "account"))
+    assert(refused-host(::sf/execute-async("SELECT 1", BARE_URL), "base-url"))
+    assert(refused-host(::sf/get-statement("h-1", null, BARE_URL), "base-url"))
+    assert(refused-host(::sf/cancel-statement("h-1", BARE_ACCT), "account"))
+    assert(refused-host(::sf/call("GET", "/api/v2/databases", {}, BARE_URL), "base-url"))
+}

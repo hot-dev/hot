@@ -1,0 +1,690 @@
+::complyadvantage::searches ns
+meta {
+    doc: """
+    ComplyAdvantage Classic Screening API (`https://api.complyadvantage.com`,
+    `Authorization: Token {api-key}`):
+
+    - `create-search` (`POST /searches`): screen an individual or organization
+      against sanctions, PEPs, warning lists, and adverse media
+    - `get-search` (`GET /searches/{id}`): retrieve a search by numeric ID or
+      string `ref`
+    - `list-searches` / `list-all-searches` (`GET /searches`): list and
+      paginate searches
+    - `update-search` (`PATCH /searches/{id}`): update `match_status`,
+      `risk_level`, assignee, or metadata
+    - `download-certificate` (`GET /searches/{id}/certificate`): download the
+      immutable PDF audit certificate as raw `Bytes`
+    - `enable-monitoring` / `disable-monitoring` / `update-monitoring`
+      (`PATCH /searches/{id}/monitors`): start or stop ongoing monitoring
+    - `parse-hits` / `parse-search` / `unwrap-search`: pure response
+      normalizers for screening hit triage workflows
+    """
+}
+
+::api ::complyadvantage::api
+
+seg ::complyadvantage::api/seg
+
+MATCH_STATUSES
+meta {
+    doc: """
+    Standard ComplyAdvantage Classic `match_status` values.
+
+    **Example**
+
+    ```hot
+    in("potential_match", ::complyadvantage::searches/MATCH_STATUSES)  // true
+    in("false_positive", ::complyadvantage::searches/MATCH_STATUSES)   // true
+    ```
+    """
+}
+[
+  "unknown",
+  "no_match",
+  "potential_match",
+  "false_positive",
+  "true_positive",
+  "true_positive_approve",
+  "true_positive_reject"
+]
+
+ENTITY_TYPES
+meta {
+    doc: """
+    Common ComplyAdvantage Classic entity types for screening filters.
+
+    **Example**
+
+    ```hot
+    in("person", ::complyadvantage::searches/ENTITY_TYPES)   // true
+    in("company", ::complyadvantage::searches/ENTITY_TYPES)  // true
+    ```
+    """
+}
+["person", "company", "organisation", "vessel", "aircraft"]
+
+RISK_LEVELS
+meta {
+    doc: """
+    Standard ComplyAdvantage Classic search `risk_level` values.
+
+    **Example**
+
+    ```hot
+    in("high", ::complyadvantage::searches/RISK_LEVELS)  // true
+    ```
+    """
+}
+["unknown", "low", "medium", "high"]
+
+valid-search-id
+meta {no-doc: true}
+fn (id: Any): Bool {
+  cond {
+    is-int(id) => { gt(id, 0) }
+    is-str(id) => { not(is-empty(trim(id))) }
+    => { false }
+  }
+}
+
+non-blank-str
+meta {no-doc: true}
+fn (v: Any): Bool {
+  and(is-str(v), not(is-empty(trim(or(v, "")))))
+}
+
+// ---------------------------------------------------------------------------
+// Pure request builders
+// ---------------------------------------------------------------------------
+
+create-search-request
+meta {
+    doc: """
+    Pure request spec for `POST /searches`. Validates that `search_term` is a
+    non-blank string and compacts null fields from `params`. Exposed for
+    testing.
+
+    **Example**
+
+    ```hot
+    spec ::complyadvantage::searches/create-search-request({search_term: "Ada Lovelace", fuzziness: 0.6, client_ref: null})
+    spec.path  // "/searches"
+    spec.body  // {search_term: "Ada Lovelace", fuzziness: 0.6}
+    ```
+    """
+}
+fn (params: Map): Map {
+  raw untype(params)
+  cond {
+    not(non-blank-str(get(raw, "search_term"))) => {
+      err("complyadvantage: search_term must be a non-blank string")
+    }
+    => {
+      {method: "POST", path: "/searches", query: {}, body: ::api/compact(raw)}
+    }
+  }
+}
+
+get-search-request
+meta {
+    doc: """
+    Pure request spec for `GET /searches/{id}` (accepts a numeric search ID or
+    string search `ref`). Exposed for testing.
+
+    **Example**
+
+    ```hot
+    ::complyadvantage::searches/get-search-request(46).path  // "/searches/46"
+    ::complyadvantage::searches/get-search-request("1495711341-Tu51KL9s").path  // "/searches/1495711341-Tu51KL9s"
+    ```
+    """
+}
+fn (search-id: Str | Int): Map {
+  cond {
+    not(valid-search-id(search-id)) => {
+      err("complyadvantage: search-id must be a positive integer or non-blank string")
+    }
+    => {
+      {method: "GET", path: `/searches/${seg(search-id)}`, query: {}, body: null}
+    }
+  }
+}
+
+list-searches-request
+meta {
+    doc: """
+    Pure request spec for `GET /searches`. Compacts null filter parameters
+    (`page`, `per_page`, `sort_by`, `sort_dir`, `search_term`, `match_status`,
+    `risk_level`, `client_ref`, `is_monitored`, etc.). Exposed for testing.
+
+    **Example**
+
+    ```hot
+    ::complyadvantage::searches/list-searches-request({page: 1, per_page: 25, match_status: null})
+    // {method: "GET", path: "/searches", query: {page: 1, per_page: 25}, body: null}
+    ```
+    """
+}
+fn
+(): Map {
+  list-searches-request({})
+},
+(params: Map): Map {
+  {method: "GET", path: "/searches", query: ::api/compact(untype(params)), body: null}
+}
+
+update-search-request
+meta {
+    doc: """
+    Pure request spec for `PATCH /searches/{id}` (e.g. updating `match_status`,
+    `risk_level`, `assignee_id`, `client_ref`, or `tags`). Compacts null fields
+    from `params`. Exposed for testing.
+
+    **Example**
+
+    ```hot
+    spec ::complyadvantage::searches/update-search-request(46, {match_status: "false_positive", risk_level: null})
+    spec.method  // "PATCH"
+    spec.body    // {match_status: "false_positive"}
+    ```
+    """
+}
+fn (search-id: Str | Int, params: Map): Map {
+  cond {
+    not(valid-search-id(search-id)) => {
+      err("complyadvantage: search-id must be a positive integer or non-blank string")
+    }
+    => {
+      {method: "PATCH", path: `/searches/${seg(search-id)}`, query: {}, body: ::api/compact(untype(params))}
+    }
+  }
+}
+
+download-certificate-request
+meta {
+    doc: """
+    Pure request spec for `GET /searches/{id}/certificate` with
+    `Accept: application/pdf`. Exposed for testing.
+
+    **Example**
+
+    ```hot
+    spec ::complyadvantage::searches/download-certificate-request(46)
+    spec.path  // "/searches/46/certificate"
+    ```
+    """
+}
+fn (search-id: Str | Int): Map {
+  cond {
+    not(valid-search-id(search-id)) => {
+      err("complyadvantage: search-id must be a positive integer or non-blank string")
+    }
+    => {
+      {
+        method: "GET",
+        path: `/searches/${seg(search-id)}/certificate`,
+        query: {},
+        body: null,
+        headers: {Accept: "application/pdf"}
+      }
+    }
+  }
+}
+
+update-monitoring-request
+meta {
+    doc: """
+    Pure request spec for `PATCH /searches/{id}/monitors` with
+    `{is_monitored: is-monitored}` to enable (`true`) or disable (`false`)
+    ongoing monitoring for an existing search. Exposed for testing.
+
+    **Example**
+
+    ```hot
+    spec ::complyadvantage::searches/update-monitoring-request(46, true)
+    spec.method  // "PATCH"
+    spec.path    // "/searches/46/monitors"
+    spec.body    // {is_monitored: true}
+    ```
+    """
+}
+fn (search-id: Str | Int, is-monitored: Bool): Map {
+  cond {
+    not(valid-search-id(search-id)) => {
+      err("complyadvantage: search-id must be a positive integer or non-blank string")
+    }
+    => {
+      {
+        method: "PATCH",
+        path: `/searches/${seg(search-id)}/monitors`,
+        query: {},
+        body: {is_monitored: is-monitored}
+      }
+    }
+  }
+}
+
+enable-monitoring-request
+meta {
+    doc: """
+    Pure request spec for enabling ongoing monitoring (`PATCH /searches/{id}/monitors`
+    with `{is_monitored: true}`). Exposed for testing.
+
+    **Example**
+
+    ```hot
+    ::complyadvantage::searches/enable-monitoring-request(46).body  // {is_monitored: true}
+    ```
+    """
+}
+fn (search-id: Str | Int): Map {
+  update-monitoring-request(search-id, true)
+}
+
+disable-monitoring-request
+meta {
+    doc: """
+    Pure request spec for disabling ongoing monitoring (`PATCH /searches/{id}/monitors`
+    with `{is_monitored: false}`). Exposed for testing.
+
+    **Example**
+
+    ```hot
+    ::complyadvantage::searches/disable-monitoring-request(46).body  // {is_monitored: false}
+    ```
+    """
+}
+fn (search-id: Str | Int): Map {
+  update-monitoring-request(search-id, false)
+}
+
+// ---------------------------------------------------------------------------
+// API functions
+// ---------------------------------------------------------------------------
+
+create-search
+meta {
+    doc: """
+    `POST /searches` - Create a new AML/sanctions/PEP/adverse-media screening
+    search. Requires `search_term`; accepts `fuzziness`, `exact_match`,
+    `filters`, `client_ref`, `share_url`, `is_monitored`, etc.
+
+    **Example**
+
+    ```hot
+    res ::complyadvantage::searches/create-search({
+      search_term: "Ada Lovelace",
+      fuzziness: 0.6,
+      filters: {types: ["sanction", "pep"], entity_type: "person"}
+    })
+    ::complyadvantage::searches/parse-hits(res)
+    ```
+    """
+}
+fn
+(params: Map): Map {
+  create-search(params, {})
+},
+(params: Map, opts: Map): Map {
+  ::api/request(create-search-request(params), opts)
+}
+
+get-search
+meta {
+    doc: """
+    `GET /searches/{id}` - Retrieve a search by numeric ID or string `ref`.
+
+    **Example**
+
+    ```hot
+    res ::complyadvantage::searches/get-search(46)
+    ::complyadvantage::searches/parse-search(res)
+    ```
+    """
+}
+fn
+(search-id: Str | Int): Map {
+  get-search(search-id, {})
+},
+(search-id: Str | Int, opts: Map): Map {
+  ::api/request(get-search-request(search-id), opts)
+}
+
+list-searches
+meta {
+    doc: """
+    `GET /searches` - List one page of screening searches (`page`, `per_page`
+    up to 100, `sort_by`, `sort_dir`, `match_status`, `client_ref`, etc.).
+
+    **Example**
+
+    ```hot
+    page ::complyadvantage::searches/list-searches({page: 1, per_page: 25})
+    ::complyadvantage::api/classic-page-items(page)
+    ```
+    """
+}
+fn
+(): Map {
+  list-searches({}, {})
+},
+(params: Map): Map {
+  list-searches(params, {})
+},
+(params: Map, opts: Map): Map {
+  ::api/request(list-searches-request(params), opts)
+}
+
+list-all-searches
+meta {
+    doc: """
+    Collect up to `limit` searches across pages of `GET /searches`.
+
+    **Example**
+
+    ```hot
+    searches ::complyadvantage::searches/list-all-searches({per_page: 50}, 200)
+    length(searches)
+    ```
+    """
+}
+fn
+(limit: Int): Vec {
+  list-all-searches({}, limit, {})
+},
+(params: Map, limit: Int): Vec {
+  list-all-searches(params, limit, {})
+},
+(params: Map, limit: Int, opts: Map): Vec {
+  ::api/collect-classic("/searches", params, limit, opts)
+}
+
+update-search
+meta {
+    doc: """
+    `PATCH /searches/{id}` - Update a search's `match_status`, `risk_level`,
+    `assignee_id`, `client_ref`, or `tags`.
+
+    **Example**
+
+    ```hot
+    ::complyadvantage::searches/update-search(46, {match_status: "false_positive", risk_level: "low"})
+    ```
+    """
+}
+fn
+(search-id: Str | Int, params: Map): Map {
+  update-search(search-id, params, {})
+},
+(search-id: Str | Int, params: Map, opts: Map): Map {
+  ::api/request(update-search-request(search-id, params), opts)
+}
+
+download-certificate
+meta {
+    doc: """
+    `GET /searches/{id}/certificate` - Download the immutable PDF compliance
+    certificate for a search as raw `Bytes` (`Accept: application/pdf`).
+
+    **Example**
+
+    ```hot
+    pdf ::complyadvantage::searches/download-certificate(46)
+    length(pdf)
+    ```
+    """
+}
+fn
+(search-id: Str | Int): Bytes {
+  download-certificate(search-id, {})
+},
+(search-id: Str | Int, opts: Map): Bytes {
+  spec download-certificate-request(search-id)
+  cond {
+    is-err(spec) => { spec }
+    => {
+      existing if(is-map(get(opts, "headers")), get(opts, "headers"), {})
+      merged-opts {...opts, headers: {Accept: "application/pdf", ...existing}}
+      ::api/get-bytes(spec.path, {}, merged-opts)
+    }
+  }
+}
+
+update-monitoring
+meta {
+    doc: """
+    `PATCH /searches/{id}/monitors` - Enable (`true`) or disable (`false`)
+    ongoing monitoring for an existing search.
+
+    **Example**
+
+    ```hot
+    ::complyadvantage::searches/update-monitoring(46, true)
+    ```
+    """
+}
+fn
+(search-id: Str | Int, is-monitored: Bool): Map {
+  update-monitoring(search-id, is-monitored, {})
+},
+(search-id: Str | Int, is-monitored: Bool, opts: Map): Map {
+  ::api/request(update-monitoring-request(search-id, is-monitored), opts)
+}
+
+enable-monitoring
+meta {
+    doc: """
+    `PATCH /searches/{id}/monitors` with `{is_monitored: true}` - Enable
+    ongoing monitoring on a search.
+
+    **Example**
+
+    ```hot
+    ::complyadvantage::searches/enable-monitoring(46)
+    ```
+    """
+}
+fn
+(search-id: Str | Int): Map {
+  enable-monitoring(search-id, {})
+},
+(search-id: Str | Int, opts: Map): Map {
+  update-monitoring(search-id, true, opts)
+}
+
+disable-monitoring
+meta {
+    doc: """
+    `PATCH /searches/{id}/monitors` with `{is_monitored: false}` - Disable
+    ongoing monitoring on a search.
+
+    **Example**
+
+    ```hot
+    ::complyadvantage::searches/disable-monitoring(46)
+    ```
+    """
+}
+fn
+(search-id: Str | Int): Map {
+  disable-monitoring(search-id, {})
+},
+(search-id: Str | Int, opts: Map): Map {
+  update-monitoring(search-id, false, opts)
+}
+
+// ---------------------------------------------------------------------------
+// Response normalizers and screening predicates
+// ---------------------------------------------------------------------------
+
+unwrap-search
+meta {
+    doc: """
+    Extract the Classic search `data` object from either a full API envelope
+    (`{code, status, content: {data: {...}}}`) or an already-unwrapped search
+    Map. Returns `{}` for non-Map inputs. Exposed for testing.
+
+    **Example**
+
+    ```hot
+    ::complyadvantage::searches/unwrap-search({status: "success", content: {data: {id: 46, match_status: "no_match"}}})
+    // {id: 46, match_status: "no_match"}
+    ```
+    """
+}
+fn (response: Any): Map {
+  cond {
+    not(is-map(response)) => { {} }
+    is-map(get-in(response, ["content", "data"])) => { get-in(response, ["content", "data"]) }
+    is-map(get(response, "data")) => { get(response, "data") }
+    => { untype(response) }
+  }
+}
+
+parse-hit
+meta {no-doc: true}
+fn (search-data: Map, hit: Any): Map {
+  h if(is-map(hit), untype(hit), {})
+  doc if(is-map(get(h, "doc")), get(h, "doc"), {})
+  {
+    search-id: get(search-data, "id"),
+    search-ref: get(search-data, "ref"),
+    client-ref: get(search-data, "client_ref"),
+    doc-id: get(doc, "id"),
+    name: get(doc, "name"),
+    entity-type: get(doc, "entity_type"),
+    score: get(h, "score"),
+    match-status: get(h, "match_status"),
+    match-types: if(is-vec(get(h, "match_types")), get(h, "match_types"), []),
+    types: if(is-vec(get(doc, "types")), get(doc, "types"), []),
+    sources: if(is-vec(get(doc, "sources")), get(doc, "sources"), []),
+    countries: if(is-vec(get(doc, "country_codes")), get(doc, "country_codes"), []),
+    is-whitelisted: eq(get(h, "is_whitelisted"), true),
+    raw: h
+  }
+}
+
+parse-hits
+meta {
+    doc: """
+    Normalize the watchlist/sanctions/PEP/adverse-media `hits` from a Classic
+    search response (full envelope or unwrapped `data` Map) into a Vec of flat
+    Maps: `{search-id, search-ref, client-ref, doc-id, name, entity-type,
+    score, match-status, match-types, types, sources, countries,
+    is-whitelisted, raw}`. Pure.
+
+    **Example**
+
+    ```hot
+    hits ::complyadvantage::searches/parse-hits({
+      content: {data: {id: 46, ref: "ref-1", hits: [{score: 95, match_status: "potential_match", doc: {id: "d1", name: "DOE, John", entity_type: "person", types: ["sanction"]}}]}}
+    })
+    first(hits).name  // "DOE, John"
+    ```
+    """
+}
+fn (response: Any): Vec {
+  data unwrap-search(response)
+  raw-hits get(data, "hits")
+  cond {
+    is-vec(raw-hits) => { map(raw-hits, (h) { parse-hit(data, h) }) }
+    => { [] }
+  }
+}
+
+parse-search
+meta {
+    doc: """
+    Normalize a Classic search response (full envelope or unwrapped `data` Map)
+    into a flat summary Map: `{id, ref, client-ref, search-term, match-status,
+    risk-level, is-monitored, total-hits, total-matches, share-url, created-at,
+    updated-at, hits}`. Pure.
+
+    **Example**
+
+    ```hot
+    s ::complyadvantage::searches/parse-search({content: {data: {id: 46, ref: "r1", search_term: "John Doe", match_status: "potential_match", total_hits: 2}}})
+    s.match-status  // "potential_match"
+    ```
+    """
+}
+fn (response: Any): Map {
+  data unwrap-search(response)
+  {
+    id: get(data, "id"),
+    ref: get(data, "ref"),
+    client-ref: get(data, "client_ref"),
+    search-term: get(data, "search_term"),
+    match-status: get(data, "match_status"),
+    risk-level: get(data, "risk_level"),
+    is-monitored: eq(get(data, "is_monitored"), true),
+    total-hits: get(data, "total_hits"),
+    total-matches: get(data, "total_matches"),
+    share-url: get(data, "share_url"),
+    created-at: get(data, "created_at"),
+    updated-at: get(data, "updated_at"),
+    hits: parse-hits(data)
+  }
+}
+
+search-match-status
+meta {no-doc: true}
+fn (search: Any): Str {
+  data unwrap-search(search)
+  ms or(get(data, "match_status"), get(data, "match-status"))
+  if(is-str(ms), lowercase(trim(ms)), "")
+}
+
+has-potential-match
+meta {
+    doc: """
+    True when a Classic search response or parsed search has `match_status`
+    equal to `"potential_match"`.
+
+    **Example**
+
+    ```hot
+    ::complyadvantage::searches/has-potential-match({match_status: "potential_match"})  // true
+    ::complyadvantage::searches/has-potential-match({match_status: "no_match"})         // false
+    ```
+    """
+}
+fn (search: Any): Bool {
+  eq(search-match-status(search), "potential_match")
+}
+
+is-true-positive
+meta {
+    doc: """
+    True when a Classic search response or parsed search has `match_status` in
+    `["true_positive", "true_positive_approve", "true_positive_reject"]`.
+
+    **Example**
+
+    ```hot
+    ::complyadvantage::searches/is-true-positive({match_status: "true_positive_reject"})  // true
+    ::complyadvantage::searches/is-true-positive({match_status: "false_positive"})        // false
+    ```
+    """
+}
+fn (search: Any): Bool {
+  in(search-match-status(search), ["true_positive", "true_positive_approve", "true_positive_reject"])
+}
+
+is-cleared
+meta {
+    doc: """
+    True when a Classic search response or parsed search has `match_status`
+    equal to `"no_match"` or `"false_positive"`.
+
+    **Example**
+
+    ```hot
+    ::complyadvantage::searches/is-cleared({match_status: "no_match"})        // true
+    ::complyadvantage::searches/is-cleared({match_status: "potential_match"}) // false
+    ```
+    """
+}
+fn (search: Any): Bool {
+  in(search-match-status(search), ["no_match", "false_positive"])
+}

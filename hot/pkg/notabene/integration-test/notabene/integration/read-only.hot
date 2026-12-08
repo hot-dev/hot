@@ -1,0 +1,47 @@
+::notabene::integration ns
+meta ["test"]
+
+// =============================================================================
+// Integration smoke tests (live Notabene API, strictly read-only)
+// =============================================================================
+// Set either NOTABENE_ACCESS_TOKEN, or NOTABENE_CLIENT_ID +
+// NOTABENE_CLIENT_SECRET (optional: NOTABENE_ENV=dev, NOTABENE_VASP_DID,
+// NOTABENE_BASE_URL, NOTABENE_TOKEN_URL, NOTABENE_AUDIENCE). Without
+// credentials each test records a skip and passes.
+// Run with: hot test -p pkg-integration-notabene
+
+::api ::notabene::api
+::ctx ::notabene::integration::ctx
+::transfers ::notabene::transfers
+::vasps ::notabene::vasps
+
+test-search-vasps-and-get-vasp
+meta ["test"] fn () {
+  cond {
+    not(::ctx/configured()) => { ::ctx/skip("NOTABENE credentials not set") }
+    => {
+      page ::vasps/search-vasps({per_page: 2, fields: ["did", "name", "verificationStatus", "country"]})
+      items ::api/page-items(page, "vasps")
+      assert(is-vec(items), "search-vasps should return vasps vector")
+
+      first-vasp first(items)
+      if(is-some(first-vasp), {
+        fetched ::vasps/get-vasp(first-vasp.did)
+        parsed ::vasps/parse-vasp(fetched)
+        assert-eq(first-vasp.did, parsed.did, "get-vasp should return matching DID")
+      })
+    }
+  }
+}
+
+test-list-transfers
+meta ["test"] fn () {
+  cond {
+    not(::ctx/configured()) => { ::ctx/skip("NOTABENE credentials not set") }
+    => {
+      page ::transfers/list-transfers({page: 0, per_page: 2})
+      items ::api/page-items(page, "transactions")
+      assert(is-vec(items), "list-transfers should return transactions vector")
+    }
+  }
+}

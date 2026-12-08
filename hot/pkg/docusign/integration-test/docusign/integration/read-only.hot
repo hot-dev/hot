@@ -1,0 +1,53 @@
+::docusign::integration ns
+meta ["test"]
+
+// =============================================================================
+// Integration smoke tests (live DocuSign demo/sandbox, read-only)
+// =============================================================================
+// Configure ONE auth flow via environment variables:
+//   - DOCUSIGN_ACCESS_TOKEN (+ optional DOCUSIGN_ACCOUNT_ID, DOCUSIGN_BASE_URI)
+//   - DOCUSIGN_INTEGRATION_KEY + DOCUSIGN_REFRESH_TOKEN (+ optional DOCUSIGN_CLIENT_SECRET)
+//   - DOCUSIGN_INTEGRATION_KEY + DOCUSIGN_USER_ID + DOCUSIGN_PRIVATE_KEY
+// Optional: DOCUSIGN_ENV ("demo" default, or "production").
+// Without credentials each test records a clean skip and passes.
+
+::ctx ::docusign::integration::ctx
+::envelopes ::docusign::envelopes
+
+test-list-templates
+meta ["test"] fn () {
+  cond {
+    not(::ctx/configured()) => { ::ctx/skip("DocuSign credentials are not set") }
+    => {
+      page ::envelopes/list-templates({count: 5})
+      assert(is-map(page), "templates response should be a Map")
+      templates or(get(page, "envelopeTemplates"), [])
+      assert(is-vec(templates), "envelopeTemplates should be a Vec")
+    }
+  }
+}
+
+test-list-envelopes-and-inspect-first
+meta ["test"] fn () {
+  cond {
+    not(::ctx/configured()) => { ::ctx/skip("DocuSign credentials are not set") }
+    => {
+      page ::envelopes/list-envelopes({from_date: "2020-01-01T00:00:00Z", count: 5})
+      assert(is-map(page), "envelopes response should be a Map")
+      items or(get(page, "envelopes"), [])
+      assert(is-vec(items), "envelopes should be a Vec")
+      cond {
+        is-empty(items) => { assert(true, "no envelopes in account yet") }
+        => {
+          env-id first(items).envelopeId
+          detail ::envelopes/get-envelope(env-id)
+          assert-eq(env-id, detail.envelopeId)
+          docs ::envelopes/list-documents(env-id)
+          assert(is-vec(or(get(docs, "envelopeDocuments"), [])), "documents list returns envelopeDocuments")
+          rec ::envelopes/list-recipients(env-id)
+          assert(is-map(rec), "recipients returns a Map")
+        }
+      }
+    }
+  }
+}

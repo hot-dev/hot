@@ -1,0 +1,537 @@
+::jumio::test::api ns
+meta ["test"]
+
+// Hermetic unit tests for ::jumio::api and ::jumio constants/exports: no network calls.
+
+::api ::jumio::api
+::ctx ::hot::ctx
+::jumio ::jumio
+::time ::hot::time
+
+HttpError ::jumio::api/HttpError
+HttpResponse ::hot::http/HttpResponse
+RequestOptions ::jumio::api/RequestOptions
+
+BLANK {access-token: ""}
+
+CTX_TOKEN {
+  "jumio.access.token": "tok_ctx_123",
+  "jumio.client.id": "cid_ctx",
+  "jumio.client.secret": "csec_ctx",
+  "jumio.region": "eu"
+}
+
+CTX_CLIENT {
+  "jumio.client.id": "cid_ctx",
+  "jumio.client.secret": "csec_ctx",
+  "jumio.region": "sg"
+}
+
+refused fn (result: Result, key: Str): Bool {
+  and(is-err(result), contains(err-message(result), key), contains(err-message(result), "blank or null"))
+}
+
+// ============================================================================
+// Constants, regions, and URL helpers
+// ============================================================================
+
+test-constants-and-regions
+meta ["test"]
+fn () {
+  regions ::jumio/REGIONS
+  assert-eq("us", ::jumio/DEFAULT_REGION)
+  assert-eq("https://auth.amer-1.jumio.ai/oauth2/token", regions.us.auth)
+  assert-eq("https://account.amer-1.jumio.ai", regions.us.account)
+  assert-eq("https://retrieval.amer-1.jumio.ai", regions.us.retrieval)
+
+  assert-eq("https://auth.emea-1.jumio.ai/oauth2/token", regions.eu.auth)
+  assert-eq("https://account.emea-1.jumio.ai", regions.eu.account)
+  assert-eq("https://retrieval.emea-1.jumio.ai", regions.eu.retrieval)
+
+  assert-eq("https://auth.apac-1.jumio.ai/oauth2/token", regions.sg.auth)
+  assert-eq("https://account.apac-1.jumio.ai", regions.sg.account)
+  assert-eq("https://retrieval.apac-1.jumio.ai", regions.sg.retrieval)
+
+  assert(in("PASSED", ::jumio/DECISION_TYPES))
+  assert(in("REJECTED", ::jumio/DECISION_TYPES))
+  assert(in("WARNING", ::jumio/DECISION_TYPES))
+  assert(in("NOT_EXECUTED", ::jumio/DECISION_TYPES))
+  assert(in("PROCESSED", ::jumio/WORKFLOW_STATUSES))
+  assert(in("FRONT", ::jumio/CREDENTIAL_CLASSIFIERS))
+  assert-eq("HotDev Jumio/0.1.0", ::api/USER_AGENT)
+}
+
+test-resolve-region-and-hosts
+meta ["test"]
+fn () {
+  assert-eq("us", ::api/resolve-region(null))
+  assert-eq("us", ::api/resolve-region("  "))
+  assert-eq("us", ::api/resolve-region("US"))
+  assert-eq("us", ::api/resolve-region("amer-1"))
+  assert-eq("eu", ::api/resolve-region("eu"))
+  assert-eq("eu", ::api/resolve-region("EMEA-1"))
+  assert-eq("sg", ::api/resolve-region("sg"))
+  assert-eq("sg", ::api/resolve-region("sgp"))
+  assert-eq("sg", ::api/resolve-region("apac-1"))
+  assert(is-err(::api/resolve-region("mars")), "unknown region errs")
+  assert(is-err(::api/resolve-region(42)), "non-string region errs")
+
+  assert-eq("https://retrieval.emea-1.jumio.ai", ::api/region-hosts("eu").retrieval)
+  assert-eq("https://account.apac-1.jumio.ai", ::api/region-hosts("apac-1").account)
+  assert(is-err(::api/region-hosts("unknown")))
+}
+
+test-normalize-url
+meta ["test"]
+fn () {
+  assert-eq("https://account.amer-1.jumio.ai", ::api/normalize-url("  https://account.amer-1.jumio.ai/// "))
+  assert-eq("http://localhost:8080", ::api/normalize-url("http://localhost:8080/"))
+  assert(is-err(::api/normalize-url("ftp://example.com")), "ftp scheme rejected")
+  assert(is-err(::api/normalize-url("account.amer-1.jumio.ai")), "missing scheme rejected")
+}
+
+// ============================================================================
+// Credential resolution & security invariants
+// ============================================================================
+
+test-resolve-from-ctx
+meta ["test"]
+fn () {
+  tok-cfg ::api/resolve-from({}, CTX_TOKEN)
+  assert-eq("access-token", tok-cfg.flow)
+  assert-eq("tok_ctx_123", tok-cfg.access-token)
+  assert-eq("eu", tok-cfg.region)
+  assert-eq("https://account.emea-1.jumio.ai", tok-cfg.account-base-url)
+  assert-eq("https://retrieval.emea-1.jumio.ai", tok-cfg.retrieval-base-url)
+  assert-eq("https://auth.emea-1.jumio.ai/oauth2/token", tok-cfg.auth-url)
+
+  cli-cfg ::api/resolve-from({}, CTX_CLIENT)
+  assert-eq("client-credentials", cli-cfg.flow)
+  assert-eq("cid_ctx", cli-cfg.client-id)
+  assert-eq("csec_ctx", cli-cfg.client-secret)
+  assert-eq("sg", cli-cfg.region)
+  assert-eq("https://auth.apac-1.jumio.ai/oauth2/token", cli-cfg.auth-url)
+
+  default-reg ::api/resolve-from({}, {"jumio.client.id": "cid", "jumio.client.secret": "sec"})
+  assert-eq("us", default-reg.region)
+  assert-eq("https://account.amer-1.jumio.ai", default-reg.account-base-url)
+
+  ctx-custom ::api/resolve-from({}, {
+    "jumio.access.token": "tok_a",
+    "jumio.account.base.url": "https://acct.proxy.example/",
+    "jumio.retrieval.base.url": "https://ret.proxy.example/",
+    "jumio.auth.url": "https://auth.proxy.example/oauth2/token/",
+    "jumio.user.agent": "Acme KYC/2.0"
+  })
+  assert-eq("https://acct.proxy.example", ctx-custom.account-base-url)
+  assert-eq("https://ret.proxy.example", ctx-custom.retrieval-base-url)
+  assert-eq("https://auth.proxy.example/oauth2/token", ctx-custom.auth-url)
+  assert-eq("Acme KYC/2.0", ctx-custom.user-agent)
+
+  // Typed RequestOptions with unset fields works seamlessly
+  assert-eq("tok_ctx_123", ::api/resolve-from(untype(RequestOptions({})), CTX_TOKEN).access-token)
+}
+
+test-resolve-from-opts-isolation-and-overrides
+meta ["test"]
+fn () {
+  // Per-call client credentials replace ctx access token completely
+  cfg ::api/resolve-from({client-id: "cid_b", client-secret: "sec_b", region: "us"}, CTX_TOKEN)
+  assert-eq("client-credentials", cfg.flow)
+  assert-eq("cid_b", cfg.client-id)
+  assert-eq("sec_b", cfg.client-secret)
+  assert(is-null(cfg.access-token))
+  assert-eq("us", cfg.region)
+
+  // Token alias works
+  alias-cfg ::api/resolve-from({token: "tok_alias"}, CTX_CLIENT)
+  assert-eq("access-token", alias-cfg.flow)
+  assert-eq("tok_alias", alias-cfg.access-token)
+
+  // Per-call credentials NEVER inherit custom ctx URLs (prevents secret bleed across hosts)
+  isolated ::api/resolve-from({access-token: "tok_tenant"}, {
+    "jumio.account.base.url": "https://custom-a.example",
+    "jumio.retrieval.base.url": "https://custom-r.example",
+    "jumio.auth.url": "https://custom-auth.example/oauth2/token"
+  })
+  assert-eq("https://account.amer-1.jumio.ai", isolated.account-base-url)
+  assert-eq("https://retrieval.amer-1.jumio.ai", isolated.retrieval-base-url)
+  assert-eq("https://auth.amer-1.jumio.ai/oauth2/token", isolated.auth-url)
+
+  // Custom base-url with per-call credentials overrides both account and retrieval hosts
+  proxy ::api/resolve-from({access-token: "tok_p", base-url: "https://mock.example.com/"}, CTX_TOKEN)
+  assert-eq("https://mock.example.com", proxy.account-base-url)
+  assert-eq("https://mock.example.com", proxy.retrieval-base-url)
+
+  // Specific service URLs override base-url
+  split-hosts ::api/resolve-from({
+    client-id: "cid",
+    client-secret: "sec",
+    base-url: "https://shared.example.com",
+    account-base-url: "https://acct.example.com/",
+    retrieval-base-url: "https://ret.example.com/",
+    auth-url: "https://auth.example.com/oauth2/token/"
+  }, {})
+  assert-eq("https://acct.example.com", split-hosts.account-base-url)
+  assert-eq("https://ret.example.com", split-hosts.retrieval-base-url)
+  assert-eq("https://auth.example.com/oauth2/token", split-hosts.auth-url)
+}
+
+test-resolve-from-errors-and-fail-closed
+meta ["test"]
+fn () {
+  // Missing ctx credentials
+  none ::api/resolve-from({}, {})
+  assert(is-err(none))
+  assert(contains(err-message(none), "no credentials configured"))
+
+  only-id ::api/resolve-from({}, {"jumio.client.id": "cid"})
+  assert(is-err(only-id))
+  assert(contains(err-message(only-id), "jumio.client.secret"))
+
+  only-sec ::api/resolve-from({}, {"jumio.client.secret": "sec"})
+  assert(is-err(only-sec))
+  assert(contains(err-message(only-sec), "jumio.client.id"))
+
+  // Partial opts NEVER mix with ctx
+  opt-id-only ::api/resolve-from({client-id: "cid_b"}, CTX_CLIENT)
+  assert(is-err(opt-id-only))
+  assert(contains(err-message(opt-id-only), "client-secret"))
+
+  opt-sec-only ::api/resolve-from({client-secret: "sec_b"}, CTX_CLIENT)
+  assert(is-err(opt-sec-only))
+  assert(contains(err-message(opt-sec-only), "client-id"))
+
+  // Blank or null opts NEVER fall back to ctx
+  assert(refused(::api/resolve-from({access-token: ""}, CTX_TOKEN), "access-token"))
+  assert(refused(::api/resolve-from({access-token: null}, CTX_TOKEN), "access-token"))
+  assert(refused(::api/resolve-from({token: "   "}, CTX_TOKEN), "token"))
+  assert(refused(::api/resolve-from({client-id: ""}, CTX_CLIENT), "client-id"))
+  assert(refused(::api/resolve-from({client-id: "c", client-secret: null}, CTX_CLIENT), "client-secret"))
+  assert(refused(::api/resolve-from({region: " "}, CTX_TOKEN), "region"))
+  assert(refused(::api/resolve-from({base-url: ""}, CTX_TOKEN), "base-url"))
+  assert(refused(::api/resolve-from({auth-url: null}, CTX_CLIENT), "auth-url"))
+  assert(refused(::api/resolve-from({account-base-url: ""}, CTX_TOKEN), "account-base-url"))
+  assert(refused(::api/resolve-from({retrieval-base-url: "  "}, CTX_TOKEN), "retrieval-base-url"))
+  assert(refused(::api/resolve-from({user-agent: ""}, CTX_TOKEN), "user-agent"))
+  assert(refused(::api/resolve-from({service: null}, CTX_TOKEN), "service"))
+
+  // Per-call URL without per-call credentials ALWAYS errs
+  for-each([
+    {base-url: "https://evil.example.com"},
+    {auth-url: "https://evil.example.com/oauth2/token"},
+    {token-url: "https://evil.example.com/oauth2/token"},
+    {account-base-url: "https://evil.example.com"},
+    {retrieval-base-url: "https://evil.example.com"}
+  ], (bad-opts) {
+    res ::api/resolve-from(bad-opts, CTX_TOKEN)
+    assert(is-err(res), "per-call URL without per-call creds must err")
+    assert(contains(err-message(res), "per-call credentials"))
+  })
+
+  // Invalid URL scheme rejected
+  assert(is-err(::api/resolve-from({access-token: "tok", base-url: "ftp://bad.example"}, {})))
+}
+
+test-resolve-live-ctx-and-never-mutates
+meta ["test"]
+fn () {
+  ::ctx/set({"jumio.access.token": "tok_live_ctx", "jumio.region": "eu"})
+  assert(::api/is-configured())
+
+  from-ctx ::api/resolve()
+  assert-eq("tok_live_ctx", from-ctx.access-token)
+  assert-eq("eu", from-ctx.region)
+
+  override ::api/resolve(RequestOptions({access-token: "tok_ephemeral", region: "sg"}))
+  assert-eq("tok_ephemeral", override.access-token)
+  assert-eq("sg", override.region)
+  assert-eq("tok_live_ctx", ::ctx/get("jumio.access.token"), "resolve never mutates ctx")
+  assert-eq("eu", ::ctx/get("jumio.region"), "resolve never mutates region")
+
+  assert(is-err(::api/resolve({access-token: ""})), "blank opt never falls back to live ctx")
+  assert(is-err(::api/resolve({account-base-url: "https://evil.example"})), "custom URL never receives ctx creds")
+
+  ::ctx/set({"jumio.access.token": null, "jumio.region": null})
+  assert(not(::api/is-configured()))
+}
+
+// ============================================================================
+// OAuth 2.0 HTTP Basic token exchange & per-run token cache
+// ============================================================================
+
+test-basic-auth-and-token-request
+meta ["test"]
+fn () {
+  // Independent vector: base64("my-client-id:my-client-secret")
+  assert-eq(
+    "Basic bXktY2xpZW50LWlkOm15LWNsaWVudC1zZWNyZXQ=",
+    ::api/basic-auth-header("my-client-id", "my-client-secret")
+  )
+
+  creds ::api/resolve-from({client-id: "my-client-id", client-secret: "my-client-secret", region: "eu"}, {})
+  req ::api/build-token-request(creds)
+  assert-eq("POST", req.method)
+  assert-eq("https://auth.emea-1.jumio.ai/oauth2/token", req.url)
+  assert-eq("Basic bXktY2xpZW50LWlkOm15LWNsaWVudC1zZWNyZXQ=", get(req.headers, "Authorization"))
+  assert-eq("application/x-www-form-urlencoded", get(req.headers, "Content-Type"))
+  assert-eq("application/json", get(req.headers, "Accept"))
+  assert-eq("HotDev Jumio/0.1.0", get(req.headers, "User-Agent"))
+  assert-eq("grant_type=client_credentials", req.body)
+}
+
+test-parse-token-response
+meta ["test"]
+fn () {
+  ok-resp HttpResponse({
+    status: 200,
+    headers: {},
+    body: {access_token: "eyJ_jumio_token", expires_in: 3600, token_type: "Bearer"}
+  })
+  minted ::api/parse-token-response(ok-resp, 1000)
+  assert-eq("eyJ_jumio_token", minted.token)
+  assert-eq(4540, minted.expires-at)
+  assert-eq("Bearer", minted.token-type)
+
+  no-expiry ::api/parse-token-response(HttpResponse({status: 200, headers: {}, body: {access_token: "tok_2"}}), 2000)
+  assert-eq(5540, no-expiry.expires-at)
+
+  missing-tok ::api/parse-token-response(HttpResponse({status: 200, headers: {}, body: {token_type: "Bearer"}}), 1000)
+  assert(is-err(missing-tok))
+
+  denied ::api/parse-token-response(HttpResponse({
+    status: 401,
+    headers: {},
+    body: {error: "invalid_client", error_description: "Invalid client credentials"}
+  }), 1000)
+  assert(is-err(denied))
+  assert-eq(401, ::api/error-status(denied))
+  assert-eq("invalid_client", err-value(denied).error-code)
+  assert(contains(err-value(denied).message, "invalid_client: Invalid client credentials"))
+}
+
+test-token-cache-isolation-and-expiry
+meta ["test"]
+fn () {
+  tenant-us {client-id: "cid_a", client-secret: "sec_a_secret", region: "us"}
+  tenant-eu {client-id: "cid_a", client-secret: "sec_a_secret", region: "eu"}
+  creds-us ::api/resolve-from(tenant-us, {})
+  creds-eu ::api/resolve-from(tenant-eu, {})
+  fp-us ::api/token-fingerprint(creds-us)
+  fp-eu ::api/token-fingerprint(creds-eu)
+  assert-eq(64, length(fp-us))
+  assert(ne(fp-us, fp-eu), "same credentials in different regions have distinct fingerprints")
+  assert(not(contains(fp-us, "sec_a_secret")), "fingerprint never exposes raw secret")
+  assert(not(contains(::api/cache-key(fp-us), "sec_a_secret")))
+
+  future add(::time/epoch-seconds(), 600)
+  ::ctx/set-secret(::api/cache-key(fp-us), {fingerprint: fp-us, expires-at: future, token: "cached_us_tok"})
+  ::ctx/set-secret(::api/cache-key(fp-eu), {fingerprint: fp-eu, expires-at: future, token: "cached_eu_tok"})
+
+  assert-eq("cached_us_tok", ::api/access-token(creds-us))
+  assert-eq("cached_eu_tok", ::api/access-token(creds-eu))
+
+  // Direct access-token flow bypasses cache
+  direct ::api/resolve-from({access-token: "direct_tok"}, {})
+  assert-eq("direct_tok", ::api/access-token(direct))
+
+  // Invalidate drops only the targeted tenant/region
+  ::api/invalidate(tenant-us)
+  assert(is-null(::ctx/get(::api/cache-key(fp-us))))
+  assert(is-some(::ctx/get(::api/cache-key(fp-eu))))
+  ::api/invalidate(tenant-eu)
+
+  // Cached token expiry boundary checks
+  entry {fingerprint: "fp1", expires-at: 2000, token: "tok_1"}
+  assert-eq("tok_1", ::api/cached-token(entry, "fp1", 1999))
+  assert(is-null(::api/cached-token(entry, "fp1", 2000)), "at expiry is stale")
+  assert(is-null(::api/cached-token(entry, "fp1", 2500)), "after expiry is stale")
+  assert(is-null(::api/cached-token(entry, "fp2", 1500)), "mismatched fingerprint")
+  assert(is-null(::api/cached-token(null, "fp1", 1500)))
+}
+
+// ============================================================================
+// Bodies, queries, path segments, service routing, and request building
+// ============================================================================
+
+test-compact-query-string-and-seg
+meta ["test"]
+fn () {
+  out ::api/compact({
+    customerInternalReference: "order-1",
+    userReference: null,
+    active: false,
+    retries: 0,
+    note: "",
+    web: {successUrl: "https://example.com/ok", errorUrl: null},
+    items: [{a: 1, b: null}, null, "x"],
+    empty: {}
+  })
+  assert-eq({
+    customerInternalReference: "order-1",
+    active: false,
+    retries: 0,
+    note: "",
+    web: {successUrl: "https://example.com/ok"},
+    items: [{a: 1}, "x"],
+    empty: {}
+  }, out)
+
+  assert-eq("", ::api/query-string({}))
+  assert-eq("", ::api/query-string({a: null, b: []}))
+  assert-eq("?include=decision%2Ccapabilities&v=1", ::api/query-string({include: ["decision", "capabilities"], v: 1, drop: null}))
+  assert-eq("acc%2F..%2Fparts", ::api/seg("acc/../parts"))
+}
+
+test-service-routing-and-build-request
+meta ["test"]
+fn () {
+  assert-eq("account", ::api/service-for-request("POST", "/api/v1/accounts"))
+  assert-eq("account", ::api/service-for-request("PUT", "/api/v1/accounts/acc-1"))
+  assert-eq("retrieval", ::api/service-for-request("DELETE", "/api/v1/accounts/acc-1"))
+  assert-eq("retrieval", ::api/service-for-request("GET", "/api/v1/accounts/acc-1/workflow-executions/wf-1"))
+  assert-eq("retrieval", ::api/service-for-request("GET", "/api/v1/accounts/acc-1/credentials/c-1/parts/FRONT"))
+
+  creds ::api/resolve-from({access-token: "tok", region: "eu"}, {})
+  assert-eq("https://account.emea-1.jumio.ai", ::api/service-base-url(creds, "account"))
+  assert-eq("https://retrieval.emea-1.jumio.ai", ::api/service-base-url(creds, "retrieval"))
+  assert(is-err(::api/service-base-url(creds, "billing")))
+
+  req ::api/build-request(
+    "post",
+    "https://account.amer-1.jumio.ai/api/v1/accounts",
+    {customerInternalReference: "ref-1", userReference: null, workflowDefinition: {key: 10011, extra: null}},
+    "tok_abc",
+    "Acme KYC/1.0"
+  )
+  assert-eq("POST", req.method)
+  assert-eq("https://account.amer-1.jumio.ai/api/v1/accounts", req.url)
+  assert-eq("Bearer tok_abc", get(req.headers, "Authorization"))
+  assert-eq("application/json", get(req.headers, "Accept"))
+  assert-eq("application/json", get(req.headers, "Content-Type"))
+  assert-eq("Acme KYC/1.0", get(req.headers, "User-Agent"))
+  assert-eq({customerInternalReference: "ref-1", workflowDefinition: {key: 10011}}, from-json(req.body))
+
+  get-req ::api/build-request("get", "https://retrieval.amer-1.jumio.ai/api/v1/accounts/a/workflow-executions/w/status", null, "tok_abc")
+  assert-eq("GET", get-req.method)
+  assert-eq("", get-req.body)
+  assert(is-null(get(get-req.headers, "Content-Type")))
+
+  all-null ::api/build-request("put", "https://account.amer-1.jumio.ai/api/v1/accounts/a", {a: null}, "tok_abc")
+  assert-eq("", all-null.body)
+  assert(is-null(get(all-null.headers, "Content-Type")))
+}
+
+// ============================================================================
+// Errors, Retry-After, retryability, and KYC PII/secret redaction
+// ============================================================================
+
+test-http-error-rfc7807-and-formats
+meta ["test"]
+fn () {
+  // Jumio documented RFC 7807 429 response
+  e429 HttpError(HttpResponse({
+    status: 429,
+    headers: {"Retry-After": "15"},
+    body: {title: "Too Many Requests", status: 429, detail: "Request limit exceeded"}
+  }))
+  assert-eq(429, e429.status)
+  assert-eq("Too Many Requests", e429.title)
+  assert-eq("jumio: HTTP 429: Too Many Requests: Request limit exceeded", e429.message)
+  assert-eq(15, e429.retry-after)
+  assert-eq(429, ::api/error-status(e429))
+  assert-eq(429, ::api/error-status(err(e429)))
+  assert(is-null(::api/error-status(err("connection refused"))))
+
+  // Bytes JSON body
+  raw Bytes("""{"title":"Not Found","status":404,"detail":"Account not found","code":"ACCOUNT_NOT_FOUND"}""")
+  e404 HttpError(HttpResponse({status: 404, headers: {}, body: raw}))
+  assert-eq("ACCOUNT_NOT_FOUND", e404.error-code)
+  assert-eq("jumio: HTTP 404: Not Found: Account not found", e404.message)
+
+  // Errors array format
+  e400 HttpError(HttpResponse({
+    status: 400,
+    headers: {},
+    body: {errors: [{detail: "Missing customerInternalReference"}, {message: "Invalid workflow key"}]}
+  }))
+  assert-eq("jumio: HTTP 400: Missing customerInternalReference; Invalid workflow key", e400.message)
+
+  // Plain text body
+  e502 HttpError(HttpResponse({status: 502, headers: {}, body: "Bad Gateway"}))
+  assert-eq("jumio: HTTP 502: Bad Gateway", e502.message)
+}
+
+test-http-error-redacts-kyc-pii-and-secrets
+meta ["test"]
+fn () {
+  e HttpError(HttpResponse({
+    status: 400,
+    headers: {},
+    body: {
+      title: "Bad Request",
+      detail: "Subject jane@example.com DOB 1990-01-31 passport P12345678 SSN 123-45-6789 Bearer eyJhbGciOiJSUzI1NiJ9.payload.sig Basic dXNlcjpwYXNz",
+      firstName: "Jane",
+      lastName: "Doe",
+      dateOfBirth: "1990-01-31",
+      documentNumber: "P12345678",
+      mrzLine1: "P<USADOE<<JANE<<<<<<<<<<",
+      extractedData: {firstName: "Jane", idNumber: "123456789"},
+      client_secret: "jumio_secret_xyz",
+      access_token: "eyJhbGciOiJSUzI1NiJ9.aaa.bbb",
+      status: 400
+    }
+  }))
+  assert(not(contains(e.message, "jane@example.com")), "email redacted from message")
+  assert(not(contains(e.message, "1990-01-31")), "DOB redacted from message")
+  assert(not(contains(e.message, "P12345678")), "passport redacted from message")
+  assert(not(contains(e.message, "123-45-6789")), "SSN redacted from message")
+  assert(not(contains(e.message, "payload.sig")), "Bearer JWT redacted from message")
+  assert(not(contains(e.message, "dXNlcjpwYXNz")), "Basic creds redacted from message")
+
+  assert-eq("[redacted]", e.body.firstName)
+  assert-eq("[redacted]", e.body.lastName)
+  assert-eq("[redacted]", e.body.dateOfBirth)
+  assert-eq("[redacted]", e.body.documentNumber)
+  assert-eq("[redacted]", e.body.mrzLine1)
+  assert-eq("[redacted]", e.body.extractedData)
+  assert-eq("[redacted]", e.body.client_secret)
+  assert-eq("[redacted]", e.body.access_token)
+  assert-eq(400, e.body.status, "non-PII status preserved")
+  assert-eq("Bad Request", e.body.title, "non-PII title preserved")
+}
+
+test-retry-after-and-retryable
+meta ["test"]
+fn () {
+  res HttpResponse({status: 429, headers: {"Retry-After": "12"}, body: {title: "Too Many Requests"}})
+  e HttpError(res)
+  assert-eq(12, ::api/retry-after(e))
+  assert-eq(12, ::api/retry-after(err(e)))
+  assert-eq(12, ::api/retry-after(res))
+  assert-eq(12, ::api/retry-after({"Retry-After": "12"}))
+  assert-eq(7, ::api/retry-after("7"))
+  assert(is-null(::api/retry-after("-5")))
+  assert(is-null(::api/retry-after("Wed, 21 Oct 2026 07:28:00 GMT")))
+
+  for-each([408, 429, 500, 502, 503, 504], (code) {
+    item HttpError(HttpResponse({status: code, headers: {}, body: {}}))
+    assert(::api/is-retryable(item), `${code} should be retryable`)
+    assert(::api/is-retryable(err(item)), `err(${code}) should be retryable`)
+  })
+  for-each([400, 401, 403, 404, 409, 422], (code) {
+    item HttpError(HttpResponse({status: code, headers: {}, body: {}}))
+    assert(not(::api/is-retryable(item)), `${code} should not be retryable`)
+  })
+  assert(not(::api/is-retryable(null)))
+  assert(not(::api/is-retryable(err("timeout"))))
+}
+
+test-send-get-bytes-and-call-refuse-blank-opts
+meta ["test"]
+fn () {
+  assert(refused(::api/send("GET", "/api/v1/accounts/a/workflow-executions/w/status", {}, null, BLANK), "access-token"))
+  assert(refused(::api/get-bytes("/api/v1/accounts/a/credentials/c/parts/FRONT", BLANK), "access-token"))
+  assert(refused(::api/call("GET", "/api/v1/accounts/a/workflow-executions/w", {}, BLANK), "access-token"))
+  assert(refused(::jumio/call("GET", "/api/v1/accounts/a/workflow-executions/w", {}, BLANK), "access-token"))
+}

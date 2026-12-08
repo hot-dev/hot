@@ -1,0 +1,436 @@
+::seon::intelligence ns
+meta {
+    doc: """
+    SEON standalone digital-footprint intelligence APIs: Email, Phone, and
+    IP enrichment.
+
+    - `check-email-v3` (`POST /SeonRestService/email-api/v3`) and
+      `check-phone-v2` (`POST /SeonRestService/phone-api/v2`): SEON's
+      current Email and Phone API versions, which keep emails and phone
+      numbers out of URL paths and access logs.
+    - `check-ip` (`GET /SeonRestService/ip-api/v1/{ip}`): the current IP
+      API version.
+    - Deprecated: `check-email` (`GET /SeonRestService/email-api/v2.2/{email}`)
+      and `check-phone` (`GET /SeonRestService/phone-api/v1.4/{phone}`) call
+      versions SEON lists as deprecated. Use `check-email-v3` and
+      `check-phone-v2` instead.
+
+    Query parameters (for example `include` and `flags_timeframe_days`;
+    each function lists the ones SEON documents for its endpoint) accept
+    Vecs (comma-joined) or scalars, and drop nulls automatically. Every function has a pure `*-request` builder and
+    an optional trailing `opts` Map (`api-key`, `region`, `base-url`).
+    """
+}
+
+::api ::seon::api
+
+EMAIL_API_V2_PREFIX
+meta {
+    doc: """
+    Path prefix for SEON Email API v2.2
+    (`"/SeonRestService/email-api/v2.2"`). Deprecated by SEON; the current
+    version is `EMAIL_API_V3_PATH`.
+
+    **Example**
+
+    ```hot
+    ::seon::intelligence/EMAIL_API_V2_PREFIX  // "/SeonRestService/email-api/v2.2"
+    ```
+    """
+}
+"/SeonRestService/email-api/v2.2"
+
+PHONE_API_V1_PREFIX
+meta {
+    doc: """
+    Path prefix for SEON Phone API v1.4
+    (`"/SeonRestService/phone-api/v1.4"`). Deprecated by SEON; the current
+    version is `PHONE_API_V2_PATH`.
+
+    **Example**
+
+    ```hot
+    ::seon::intelligence/PHONE_API_V1_PREFIX  // "/SeonRestService/phone-api/v1.4"
+    ```
+    """
+}
+"/SeonRestService/phone-api/v1.4"
+
+IP_API_V1_PREFIX
+meta {
+    doc: """
+    Path prefix for SEON IP API v1 (`"/SeonRestService/ip-api/v1"`), the
+    current version (it replaced the deprecated v1.0 and v1.1).
+
+    **Example**
+
+    ```hot
+    ::seon::intelligence/IP_API_V1_PREFIX  // "/SeonRestService/ip-api/v1"
+    ```
+    """
+}
+"/SeonRestService/ip-api/v1"
+
+EMAIL_API_V3_PATH
+meta {
+    doc: """
+    Endpoint path for SEON Email API v3 (`"/SeonRestService/email-api/v3"`).
+
+    **Example**
+
+    ```hot
+    ::seon::intelligence/EMAIL_API_V3_PATH  // "/SeonRestService/email-api/v3"
+    ```
+    """
+}
+"/SeonRestService/email-api/v3"
+
+PHONE_API_V2_PATH
+meta {
+    doc: """
+    Endpoint path for SEON Phone API v2 (`"/SeonRestService/phone-api/v2"`).
+
+    **Example**
+
+    ```hot
+    ::seon::intelligence/PHONE_API_V2_PATH  // "/SeonRestService/phone-api/v2"
+    ```
+    """
+}
+"/SeonRestService/phone-api/v2"
+
+non-blank
+meta {no-doc: true}
+fn (value: Any): Str? {
+  if(is-str(value), if(is-empty(trim(value)), null, trim(value)), null)
+}
+
+// ---------------------------------------------------------------------------
+// Email API v2.2 (GET, deprecated by SEON)
+// ---------------------------------------------------------------------------
+
+check-email-request
+meta {
+    doc: """
+    Build (without sending) a GET request spec for SEON Email API v2.2
+    (`/SeonRestService/email-api/v2.2/{email}`). Percent-encodes the email
+    path segment and drops null query params. Supported `params`: `include`
+    (e.g. `["history", "flags", "id"]`), `exclude`, `timeout` (ms),
+    `flags_timeframe_days`.
+
+    **Deprecated:** SEON lists Email API v2.2 as deprecated. Use
+    `check-email-v3-request` instead.
+
+    **Example**
+
+    ```hot
+    spec ::seon::intelligence/check-email-request("ada@example.com", {include: ["history", "flags"], timeout: 3000})
+    spec.method  // "GET"
+    spec.path    // "/SeonRestService/email-api/v2.2/ada%40example.com"
+    ```
+    """
+}
+fn
+(email: Str): Map {
+  check-email-request(email, {})
+},
+(email: Str, params: Map): Map {
+  cleaned non-blank(email)
+  cond {
+    is-null(cleaned) => { err("seon: email address must not be blank") }
+    => {
+      {
+        method: "GET",
+        path: `${EMAIL_API_V2_PREFIX}/${::api/seg(cleaned)}`,
+        query: ::api/compact(untype(params))
+      }
+    }
+  }
+}
+
+check-email
+meta {
+    doc: """
+    GET /SeonRestService/email-api/v2.2/{email} - Enrich an email address
+    for deliverability, domain age, breach/digital footprint signals, and
+    fraud score. Returns the unwrapped `data` object or `err(HttpError)`.
+
+    **Deprecated:** SEON lists Email API v2.2 as deprecated. Use
+    `check-email-v3` instead (its response shape differs).
+
+    **Example**
+
+    ```hot
+    info ::seon::intelligence/check-email("user@example.com", {include: ["history", "flags"], timeout: 3000})
+    info.score
+    ```
+    """
+}
+fn
+(email: Str): Map {
+  check-email(email, {}, {})
+},
+(email: Str, params: Map): Map {
+  check-email(email, params, {})
+},
+(email: Str, params: Map, opts: Map): Map {
+  ::api/unwrap-data(::api/send-spec(check-email-request(email, params), opts))
+}
+
+// ---------------------------------------------------------------------------
+// Phone API v1.4 (GET, deprecated by SEON)
+// ---------------------------------------------------------------------------
+
+check-phone-request
+meta {
+    doc: """
+    Build (without sending) a GET request spec for SEON Phone API v1.4
+    (`/SeonRestService/phone-api/v1.4/{phone}`). Percent-encodes the phone
+    number segment (including leading `+`) and drops null query params.
+    Supported `params`: `include` (e.g. `["cnam_lookup", "hlr_details",
+    "history", "flags", "id"]`), `exclude`, `timeout` (ms),
+    `flags_timeframe_days`.
+
+    **Deprecated:** SEON lists Phone API v1.4 as deprecated. Use
+    `check-phone-v2-request` instead.
+
+    **Example**
+
+    ```hot
+    spec ::seon::intelligence/check-phone-request("+12025550142", {include: ["hlr_details", "flags"], timeout: 3000})
+    spec.path  // "/SeonRestService/phone-api/v1.4/%2B12025550142"
+    ```
+    """
+}
+fn
+(phone: Str): Map {
+  check-phone-request(phone, {})
+},
+(phone: Str, params: Map): Map {
+  cleaned non-blank(phone)
+  cond {
+    is-null(cleaned) => { err("seon: phone number must not be blank") }
+    => {
+      {
+        method: "GET",
+        path: `${PHONE_API_V1_PREFIX}/${::api/seg(cleaned)}`,
+        query: ::api/compact(untype(params))
+      }
+    }
+  }
+}
+
+check-phone
+meta {
+    doc: """
+    GET /SeonRestService/phone-api/v1.4/{phone} - Enrich a phone number for
+    validity, carrier, line type (mobile/VoIP/landline), HLR/CNAM lookup,
+    and linked accounts. Returns the unwrapped `data` object or
+    `err(HttpError)`.
+
+    **Deprecated:** SEON lists Phone API v1.4 as deprecated. Use
+    `check-phone-v2` instead (its response shape differs).
+
+    **Example**
+
+    ```hot
+    info ::seon::intelligence/check-phone("+12025550142", {include: ["hlr_details"], timeout: 3000})
+    info.valid
+    ```
+    """
+}
+fn
+(phone: Str): Map {
+  check-phone(phone, {}, {})
+},
+(phone: Str, params: Map): Map {
+  check-phone(phone, params, {})
+},
+(phone: Str, params: Map, opts: Map): Map {
+  ::api/unwrap-data(::api/send-spec(check-phone-request(phone, params), opts))
+}
+
+// ---------------------------------------------------------------------------
+// IP API v1 (GET)
+// ---------------------------------------------------------------------------
+
+check-ip-request
+meta {
+    doc: """
+    Build (without sending) a GET request spec for SEON IP API v1
+    (`/SeonRestService/ip-api/v1/{ip}`), the current version. Percent-encodes the IP address
+    segment (supporting both IPv4 and IPv6) and drops null query params.
+    Documented `params`: `include` (e.g. `["history", "flags", "id"]`) and
+    `flags_timeframe_days`.
+
+    **Example**
+
+    ```hot
+    spec ::seon::intelligence/check-ip-request("1.1.1.1", {include: ["history", "flags"]})
+    spec.path  // "/SeonRestService/ip-api/v1/1.1.1.1"
+    ```
+    """
+}
+fn
+(ip: Str): Map {
+  check-ip-request(ip, {})
+},
+(ip: Str, params: Map): Map {
+  cleaned non-blank(ip)
+  cond {
+    is-null(cleaned) => { err("seon: IP address must not be blank") }
+    => {
+      {
+        method: "GET",
+        path: `${IP_API_V1_PREFIX}/${::api/seg(cleaned)}`,
+        query: ::api/compact(untype(params))
+      }
+    }
+  }
+}
+
+check-ip
+meta {
+    doc: """
+    GET /SeonRestService/ip-api/v1/{ip} - Enrich an IPv4 or IPv6 address
+    for geolocation, ASN/ISP, VPN/proxy/Tor detection, and fraud score.
+    Returns the unwrapped `data` object or `err(HttpError)`.
+
+    **Example**
+
+    ```hot
+    info ::seon::intelligence/check-ip("1.1.1.1", {include: ["flags"]})
+    info.country
+    ```
+    """
+}
+fn
+(ip: Str): Map {
+  check-ip(ip, {}, {})
+},
+(ip: Str, params: Map): Map {
+  check-ip(ip, params, {})
+},
+(ip: Str, params: Map, opts: Map): Map {
+  ::api/unwrap-data(::api/send-spec(check-ip-request(ip, params), opts))
+}
+
+// ---------------------------------------------------------------------------
+// Email API v3 & Phone API v2 (POST — keeps PII out of URLs)
+// ---------------------------------------------------------------------------
+
+check-email-v3-request
+meta {
+    doc: """
+    Build (without sending) a POST request spec for SEON Email API v3
+    (`/SeonRestService/email-api/v3`), keeping the email address in the
+    JSON body instead of the URL path. Optional `config` passes settings
+    such as `timeout` and `flags_timeframe_days` (nulls dropped).
+
+    **Example**
+
+    ```hot
+    spec ::seon::intelligence/check-email-v3-request("ada@example.com", {timeout: 5000})
+    spec.method  // "POST"
+    spec.path    // "/SeonRestService/email-api/v3"
+    ```
+    """
+}
+fn
+(email: Str): Map {
+  check-email-v3-request(email, {})
+},
+(email: Str, config: Map): Map {
+  cleaned non-blank(email)
+  cond {
+    is-null(cleaned) => { err("seon: email address must not be blank") }
+    => {
+      cfg ::api/compact(untype(config))
+      body if(is-empty(cfg), {email: cleaned}, {email: cleaned, config: cfg})
+      {method: "POST", path: EMAIL_API_V3_PATH, body: body}
+    }
+  }
+}
+
+check-email-v3
+meta {
+    doc: """
+    POST /SeonRestService/email-api/v3 - Enrich an email address using
+    SEON's Email API v3 (JSON POST body, keeping PII out of request URLs).
+    Returns the unwrapped `data` object or `err(HttpError)`.
+
+    **Example**
+
+    ```hot
+    info ::seon::intelligence/check-email-v3("user@example.com", {timeout: 5000})
+    ```
+    """
+}
+fn
+(email: Str): Map {
+  check-email-v3(email, {}, {})
+},
+(email: Str, config: Map): Map {
+  check-email-v3(email, config, {})
+},
+(email: Str, config: Map, opts: Map): Map {
+  ::api/unwrap-data(::api/send-spec(check-email-v3-request(email, config), opts))
+}
+
+check-phone-v2-request
+meta {
+    doc: """
+    Build (without sending) a POST request spec for SEON Phone API v2
+    (`/SeonRestService/phone-api/v2`), keeping the phone number in the JSON
+    body instead of the URL path. Optional `config` passes settings such as
+    `timeout` (nulls dropped).
+
+    **Example**
+
+    ```hot
+    spec ::seon::intelligence/check-phone-v2-request("+12025550142", {timeout: 5000})
+    spec.method  // "POST"
+    spec.path    // "/SeonRestService/phone-api/v2"
+    ```
+    """
+}
+fn
+(phone: Str): Map {
+  check-phone-v2-request(phone, {})
+},
+(phone: Str, config: Map): Map {
+  cleaned non-blank(phone)
+  cond {
+    is-null(cleaned) => { err("seon: phone number must not be blank") }
+    => {
+      cfg ::api/compact(untype(config))
+      body if(is-empty(cfg), {phone: cleaned}, {phone: cleaned, config: cfg})
+      {method: "POST", path: PHONE_API_V2_PATH, body: body}
+    }
+  }
+}
+
+check-phone-v2
+meta {
+    doc: """
+    POST /SeonRestService/phone-api/v2 - Enrich a phone number using SEON's
+    Phone API v2 (JSON POST body, keeping PII out of request URLs). Returns
+    the unwrapped `data` object or `err(HttpError)`.
+
+    **Example**
+
+    ```hot
+    info ::seon::intelligence/check-phone-v2("+12025550142", {timeout: 5000})
+    ```
+    """
+}
+fn
+(phone: Str): Map {
+  check-phone-v2(phone, {}, {})
+},
+(phone: Str, config: Map): Map {
+  check-phone-v2(phone, config, {})
+},
+(phone: Str, config: Map, opts: Map): Map {
+  ::api/unwrap-data(::api/send-spec(check-phone-v2-request(phone, config), opts))
+}

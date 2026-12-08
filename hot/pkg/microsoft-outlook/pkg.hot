@@ -1,0 +1,17 @@
+::hot::pkg ns
+
+hot.pkg.microsoft-outlook {
+  name: "hot.dev/microsoft-outlook",
+  version: "0.1.0",
+  hot-min-version: "3.0.2",
+  description: "Microsoft Outlook Mail bindings for Hot over Microsoft Graph v1.0: delegated (/me) and app-only (/users/{id}) mailbox addressing, list/get/search/delta sync for messages with normalized parsing, create/update/move/delete drafts and messages, send/reply/replyAll/forward, mail folders, binary-safe attachments, and change-notification subscriptions.",
+  author: "Hot Dev",
+  email: "support@hot.dev",
+  license: "Apache-2.0",
+  tags: ["messaging"],
+  deps: {
+    "hot.dev/microsoft-graph": "0.1.3"
+  },
+  src-paths: ["src/"],
+  test-paths: ["test/"]
+}

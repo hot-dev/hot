@@ -1,0 +1,1266 @@
+::alloy::api ns
+meta {
+    ctx: {
+        "alloy.workflow.token": {required: false},
+        "alloy.workflow.secret": {required: false},
+        "alloy.env": {required: false, secret: false},
+        "alloy.base.url": {required: false, secret: false}
+    },
+    doc: """
+    Transport for the Alloy Public REST API v1 (`sandbox.alloy.co/v1` and
+    `api.alloy.co/v1`): environment selection, HTTP Basic authentication using
+    workflow or journey token/secret pairs, recursive JSON body compacting,
+    pagination helpers, and PII/secret-redacted `HttpError` handling.
+
+    **No silent retries.** Nothing here retries or waits. A `429` (Alloy
+    `minor_code` `4033`) or `5xx` response comes back as `err(HttpError)` with
+    `retry-after` parsed when present. Check `is-retryable` and let a handler
+    or schedule `retry` policy back off.
+
+    **Per-call credentials.** Every API-calling function accepts an optional
+    trailing `opts` Map (or `RequestOptions`), resolved by `resolve`: `opts`
+    first, then context variables, then defaults. Because Alloy uses distinct
+    token/secret pairs per workflow or journey, passing `workflow-token` and
+    `workflow-secret` together in `opts` cleanly targets another workflow in
+    the same run without writing to ctx. Every credential is masked via
+    `::hot::ctx/mark-secret`. Blank or `null` explicit credentials in `opts`
+    return `Err` (never falling back to context), partial credential pairs in
+    `opts` return `Err`, and a per-call `base-url` requires both
+    `workflow-token` and `workflow-secret` in `opts` so context secrets never
+    leak to a custom URL.
+    """
+}
+
+::b64 ::hot::base64
+::ctx ::hot::ctx
+::re ::hot::regex
+::uri ::hot::uri
+
+is-ok-response ::hot::http/is-ok-response
+HttpRequest ::hot::http/HttpRequest
+HttpResponse ::hot::http/HttpResponse
+
+USER_AGENT
+meta {
+    doc: """
+    `User-Agent` header sent on every Alloy API request.
+
+    **Example**
+
+    ```hot
+    ::alloy::api/USER_AGENT  // "hot-dev-alloy/0.1.0"
+    ```
+    """
+}
+"hot-dev-alloy/0.1.0"
+
+ENVIRONMENTS
+meta {
+    doc: """
+    Alloy Public REST API v1 base URLs by environment (no trailing slash).
+
+    **Example**
+
+    ```hot
+    get(::alloy::api/ENVIRONMENTS, "sandbox")  // "https://sandbox.alloy.co/v1"
+    get(::alloy::api/ENVIRONMENTS, "production")  // "https://api.alloy.co/v1"
+    ```
+    """
+}
+{
+  sandbox: "https://sandbox.alloy.co/v1",
+  production: "https://api.alloy.co/v1"
+}
+
+DEFAULT_ENV
+meta {
+    doc: """
+    Default Alloy API environment when `alloy.env` is unset (`"sandbox"`).
+
+    **Example**
+
+    ```hot
+    ::alloy::api/DEFAULT_ENV  // "sandbox"
+    ```
+    """
+}
+"sandbox"
+
+DEFAULT_PER_PAGE
+meta {
+    doc: """
+    Default page size (`50`) used by Alloy pagination helpers.
+
+    **Example**
+
+    ```hot
+    ::alloy::api/DEFAULT_PER_PAGE  // 50
+    ```
+    """
+}
+50
+
+MAX_PAGES
+meta {
+    doc: """
+    Safety ceiling on pages followed by `collect-pages` (`1000`).
+
+    **Example**
+
+    ```hot
+    ::alloy::api/MAX_PAGES  // 1000
+    ```
+    """
+}
+1000
+
+RETRYABLE_STATUSES
+meta {
+    doc: """
+    HTTP status codes that are transient and safe for a caller or handler retry
+    policy to retry: `408`, `429`, `500`, `502`, `503`, and `504`.
+
+    **Example**
+
+    ```hot
+    in(429, ::alloy::api/RETRYABLE_STATUSES)  // true
+    ```
+    """
+}
+[408, 429, 500, 502, 503, 504]
+
+// Keys whose values are always redacted in an `HttpError`, compared after
+// lowercasing and stripping `-` and `_`. Non-secret Alloy resource identifiers
+// (`evaluation_token`, `entity_token`, `journey_token`, `document_token`,
+// `review_token`, `workflow_token`, `request_token`, `application_token`) are
+// intentionally kept readable for debugging.
+SENSITIVE_KEYS
+meta {no-doc: true}
+[
+  "documentssn", "ssn", "socialsecuritynumber", "documentssnlast4",
+  "documentein", "ein", "tin", "taxid",
+  "birthdate", "dob", "dateofbirth",
+  "emailaddress", "email",
+  "phonenumber", "phone", "mobile",
+  "address", "addresses", "addressline1", "addressline2", "streetline1", "streetline2", "addresspostalcode", "postalcode", "zip",
+  "documentlicense", "licensenumber", "documentpassport", "passportnumber", "nationalid",
+  "accountnumber", "routingnumber",
+  "workflowsecret", "clientsecret", "webhooksecret", "secret", "apikey", "accesstoken", "bearertoken", "authorization", "password", "downloadurl"
+]
+
+// ---------------------------------------------------------------------------
+// Redaction
+// ---------------------------------------------------------------------------
+
+redact-text
+meta {
+    doc: """
+    Mask PII and credentials in free text: `Basic` and `Bearer` auth values
+    become `[redacted-credential]`, emails become `[redacted-email]`, and SSNs,
+    EINs, dates of birth, phone numbers, and passport/license IDs become
+    `[redacted]`. Exposed for testing.
+
+    **Example**
+
+    ```hot
+    ::alloy::api/redact-text("SSN 123-45-6789 for jane@example.com")
+    // "SSN [redacted] for [redacted-email]"
+    ```
+    """
+}
+fn (s: Str): Str {
+  s
+    |> ::re/replace-all("(?i)Basic\\s+[A-Za-z0-9+/=_-]+", "Basic [redacted-credential]")
+    |> ::re/replace-all("(?i)Bearer\\s+[^\\s,;\"']+", "Bearer [redacted-credential]")
+    |> ::re/replace-all("[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\\.[A-Za-z]{2,}", "[redacted-email]")
+    |> ::re/replace-all("\\b[A-Za-z]{1,3}[0-9]{4,}\\b", "[redacted]")
+    |> ::re/replace-all("\\+?[0-9][0-9 ./()-]{2,}[0-9]", "[redacted]")
+}
+
+is-sensitive-key
+meta {
+    doc: """
+    True for an attribute name in Alloy's sensitive PII/secret key list in any
+    casing (`document_ssn`, `document_ein`, `birth_date`, `email_address`,
+    `phone_number`, `workflow_secret`, ...). Non-secret Alloy resource tokens
+    such as `evaluation_token` and `entity_token` return `false`. Exposed for
+    testing.
+
+    **Example**
+
+    ```hot
+    ::alloy::api/is-sensitive-key("document_ssn")  // true
+    ::alloy::api/is-sensitive-key("evaluation_token")  // false
+    ```
+    """
+}
+fn (key: Any): Bool {
+  normalized lowercase(Str(key)) |> replace("-", "") |> replace("_", "")
+  in(normalized, SENSITIVE_KEYS)
+}
+
+redact
+meta {
+    doc: """
+    Recursively remove PII and secrets from a decoded error payload: values
+    under sensitive keys (`document_ssn`, `document_ein`, `birth_date`,
+    `email_address`, `phone_number`, `workflow_secret`, ...) become
+    `"[redacted]"`, and all other strings pass through `redact-text`. Applied
+    to every `HttpError`. Exposed for testing.
+
+    **Example**
+
+    ```hot
+    ::alloy::api/redact({document_ssn: "123-45-6789", evaluation_token: "S-abc123"})
+    // {document_ssn: "[redacted]", evaluation_token: "S-abc123"}
+    ```
+    """
+}
+fn (value: Any): Any {
+  cond {
+    is-map(value) => {
+      reduce(keys(value), (acc, k) {
+        v get(value, k)
+        assoc(acc, k, if(and(is-sensitive-key(k), is-some(v)), "[redacted]", redact(v)))
+      }, {})
+    }
+
+    is-vec(value) => { map(value, (item) { redact(item) }) }
+    is-str(value) => { redact-text(value) }
+    => { value }
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Headers and integer parsing
+// ---------------------------------------------------------------------------
+
+parse-int
+meta {
+    doc: """
+    Parse an `Int` from an `Int` or decimal-digit `Str`; returns `null` for
+    anything else without erring. Exposed for testing.
+
+    **Example**
+
+    ```hot
+    ::alloy::api/parse-int("4033")  // 4033
+    ::alloy::api/parse-int("soon")  // null
+    ```
+    """
+}
+fn (value: Any): Int? {
+  cond {
+    is-int(value) => { value }
+    not(is-str(value)) => { null }
+    ::re/is-match(trim(value), "^-?[0-9]{1,15}$") => { Int(trim(value)) }
+    => { null }
+  }
+}
+
+header-raw
+meta {no-doc: true}
+fn (headers: Any, name: Str): Any {
+  hs if(is-map(headers), headers, {})
+  wanted lowercase(name)
+  direct get(hs, wanted)
+  cond {
+    is-some(direct) => { direct }
+    => {
+      matches filter(keys(hs), (k) { eq(lowercase(Str(k)), wanted) })
+      if(is-empty(matches), null, get(hs, first(matches)))
+    }
+  }
+}
+
+header
+meta {
+    doc: """
+    Look up a header value by name case-insensitively (`null` when absent).
+    Joins multi-value `Vec` headers with `", "`. Exposed for testing.
+
+    **Example**
+
+    ```hot
+    ::alloy::api/header({"Retry-After": "15"}, "retry-after")  // "15"
+    ::alloy::api/header({}, "retry-after")  // null
+    ```
+    """
+}
+fn (headers: Any, name: Str): Str? {
+  raw header-raw(headers, name)
+  cond {
+    is-null(raw) => { null }
+    is-vec(raw) => { join(map(raw, (x) { Str(x) }), ", ") }
+    => { Str(raw) }
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Errors
+// ---------------------------------------------------------------------------
+
+HttpError
+meta {
+    doc: """
+    A non-2xx Alloy API response.
+
+    Alloy errors commonly return `{status_code, error: {minor_code, type,
+    message}}` (for example `status_code: 429`, `minor_code: 4033`,
+    `type: "Rate Limit Exceeded"`).
+
+    - `status`: HTTP status code (`400`, `401`, `404`, `422`, `429`, `5xx`, ...)
+    - `error-type`: Alloy's `error.type` string, or `null`
+    - `minor-code`: Alloy's numeric `error.minor_code` (e.g. `4033`), or `null`
+    - `retry-after`: integer seconds parsed from `Retry-After`, or `null`
+    - `message`: one readable summary line with PII and credentials redacted,
+      e.g. `"alloy: HTTP 429 (Rate Limit Exceeded, code 4033): You have reached the maximum rate."`
+    - `headers`, `body`: response headers and decoded body with PII redacted
+
+    **Example**
+
+    ```hot
+    res ::hot::http/HttpResponse({
+      status: 429,
+      headers: {"Retry-After": "10"},
+      body: {status_code: 429, error: {minor_code: 4033, type: "Rate Limit Exceeded", message: "You have reached the maximum rate."}}
+    })
+    e ::alloy::api/HttpError(res)
+    e.minor-code  // 4033
+    ```
+    """
+}
+type {
+    status: Int,
+    headers: Map,
+    body: Any,
+    message: Str,
+    error-type: Str?,
+    minor-code: Int?,
+    retry-after: Int?
+}
+
+decode-body
+meta {no-doc: true}
+fn (body: Any): Any {
+  cond {
+    is-bytes(body) => {
+      s Str(body)
+      parsed from-json(s)
+      if(is-err(parsed), s, parsed)
+    }
+
+    is-str(body) => {
+      trimmed trim(body)
+      cond {
+        or(starts-with(trimmed, "{"), starts-with(trimmed, "[")) => {
+          parsed from-json(trimmed)
+          if(is-err(parsed), body, parsed)
+        }
+        => { body }
+      }
+    }
+    => { body }
+  }
+}
+
+error-object
+meta {no-doc: true}
+fn (body: Any): Map {
+  err-val if(is-map(body), get(body, "error"), null)
+  if(is-map(err-val), err-val, {})
+}
+
+non-blank
+meta {no-doc: true}
+fn (value: Any): Str? {
+  if(is-str(value), if(is-empty(trim(value)), null, trim(value)), null)
+}
+
+error-message
+meta {
+    doc: """
+    Format the readable `message` for an Alloy error:
+    `alloy: HTTP {status} ({error.type}, code {minor_code}): {error.message}`,
+    or a truncated excerpt of a plain-text body, passed through `redact-text`.
+    Exposed for testing.
+
+    **Example**
+
+    ```hot
+    ::alloy::api/error-message(429, {status_code: 429, error: {minor_code: 4033, type: "Rate Limit Exceeded", message: "You have reached the maximum rate."}})
+    // "alloy: HTTP 429 (Rate Limit Exceeded, code 4033): You have reached the maximum rate."
+    ```
+    """
+}
+fn (status: Int, body: Any): Str {
+  err-obj error-object(body)
+  err-type non-blank(get(err-obj, "type"))
+  minor parse-int(get(err-obj, "minor_code"))
+  err-msg non-blank(get(err-obj, "message"))
+  raw-err-str if(is-map(body), non-blank(get(body, "error")), null)
+  top-msg if(is-map(body), non-blank(get(body, "message")), null)
+
+  meta-parts filter([
+    err-type,
+    if(is-some(minor), `code ${minor}`, null)
+  ], is-some)
+  meta-suffix if(is-empty(meta-parts), "", ` (${join(meta-parts, ", ")})`)
+
+  detail cond {
+    is-some(err-msg) => { err-msg }
+    is-some(raw-err-str) => { raw-err-str }
+    is-some(top-msg) => { top-msg }
+    and(is-str(body), not(is-empty(trim(body)))) => {
+      t trim(body)
+      if(gt(length(t), 200), `${slice(t, 0, 200)}...`, t)
+    }
+    => { "no error details" }
+  }
+
+  `alloy: HTTP ${status}${meta-suffix}: ${redact-text(detail)}`
+}
+
+HttpResponse -> HttpError
+meta {
+    doc: """
+    Convert a non-2xx `HttpResponse` into an `HttpError`, decoding and
+    redacting PII/secrets from `body`, lifting `error.type` and
+    `error.minor_code`, and parsing `Retry-After`.
+    """
+}
+fn (response: HttpResponse): HttpError {
+  headers or(response.headers, {})
+  body redact(decode-body(response.body))
+  err-obj error-object(body)
+  HttpError({
+    status: response.status,
+    headers: headers,
+    body: body,
+    message: error-message(response.status, body),
+    error-type: non-blank(get(err-obj, "type")),
+    minor-code: parse-int(get(err-obj, "minor_code")),
+    retry-after: parse-int(header(headers, "retry-after"))
+  })
+}
+
+plain-error
+meta {no-doc: true}
+fn (value: Result): Any {
+  payload if(is-err(value), err-value(value), value)
+  cond {
+    or(is-null(payload), is-str(payload), is-int(payload)) => { payload }
+    => { untype(payload) }
+  }
+}
+
+error-status
+meta {
+    doc: """
+    The HTTP status of a failed call (an `HttpError` or a `Result.Err` holding
+    one), or `null` for non-HTTP errors.
+
+    **Example**
+
+    ```hot
+    ::alloy::api/error-status(err({status: 429}))  // 429
+    ::alloy::api/error-status(err("connection refused"))  // null
+    ```
+    """
+}
+fn (error: Result): Int? {
+  payload plain-error(error)
+  if(is-map(payload), parse-int(get(payload, "status")), null)
+}
+
+retry-after
+meta {
+    doc: """
+    Parse `Retry-After` integer seconds from an `HttpError`, a `Result.Err`
+    holding one, an `HttpResponse`, a headers `Map`, or a raw `Str`/`Int`;
+    returns `null` when absent or non-numeric.
+
+    **Example**
+
+    ```hot
+    ::alloy::api/retry-after(err({status: 429, retry-after: 15}))  // 15
+    ::alloy::api/retry-after({"Retry-After": "8"})  // 8
+    ```
+    """
+}
+fn (value: Result): Int? {
+  payload plain-error(value)
+  cond {
+    or(is-int(payload), is-str(payload)) => { parse-int(payload) }
+    not(is-map(payload)) => { null }
+    is-some(get(payload, "retry-after")) => { parse-int(get(payload, "retry-after")) }
+    is-map(get(payload, "headers")) => { parse-int(header(get(payload, "headers"), "retry-after")) }
+    => { parse-int(header(payload, "retry-after")) }
+  }
+}
+
+is-retryable
+meta {
+    doc: """
+    True when a failed call is worth retrying later: HTTP `408`, `429`, `500`,
+    `502`, `503`, or `504`.
+
+    **Example**
+
+    ```hot
+    ::alloy::api/is-retryable(err({status: 429}))  // true
+    ::alloy::api/is-retryable(err({status: 400}))  // false
+    ```
+    """
+}
+fn (error: Result): Bool {
+  status error-status(error)
+  and(is-some(status), in(status, RETRYABLE_STATUSES))
+}
+
+// ---------------------------------------------------------------------------
+// Environment, base URLs, and auth
+// ---------------------------------------------------------------------------
+
+resolve-env
+meta {
+    doc: """
+    Validate and normalize an Alloy environment name (`"sandbox"` or
+    `"production"`). Returns `DEFAULT_ENV` (`"sandbox"`) when unset or `Err`
+    for an unrecognized name. Exposed for testing.
+
+    **Example**
+
+    ```hot
+    ::alloy::api/resolve-env(null)  // "sandbox"
+    ::alloy::api/resolve-env("Production")  // "production"
+    is-err(::alloy::api/resolve-env("staging"))  // true
+    ```
+    """
+}
+fn (configured: Str?): Str {
+  name if(is-some(configured), lowercase(trim(configured)), "")
+  cond {
+    is-empty(name) => { DEFAULT_ENV }
+    in(name, keys(ENVIRONMENTS)) => { name }
+    => { err(`alloy: env must be "sandbox" or "production" (got '${configured}')`) }
+  }
+}
+
+base-url
+meta {
+    doc: """
+    The Alloy Public REST API v1 base URL for an environment name (`"sandbox"`
+    or `"production"`).
+
+    **Example**
+
+    ```hot
+    ::alloy::api/base-url("sandbox")  // "https://sandbox.alloy.co/v1"
+    ::alloy::api/base-url("production")  // "https://api.alloy.co/v1"
+    ```
+    """
+}
+fn (env: Str): Str {
+  url get(ENVIRONMENTS, lowercase(trim(env)))
+  if(is-some(url), url, err(`alloy: unknown env '${env}' (expected "sandbox" or "production")`))
+}
+
+normalize-base-url
+meta {no-doc: true}
+fn (raw: Str): Str {
+  trimmed trim(raw)
+  cleaned if(ends-with(trimmed, "/"), ::re/replace(trimmed, "/+$", ""), trimmed)
+  cond {
+    or(starts-with(cleaned, "https://"), starts-with(cleaned, "http://")) => { cleaned }
+    => { err(`alloy: base-url must start with https:// or http:// (got '${trimmed}')`) }
+  }
+}
+
+auth-header
+meta {
+    doc: """
+    Alloy HTTP Basic authentication header value:
+    `Basic base64("{workflow-token}:{workflow-secret}")`. Exposed for testing.
+
+    **Example**
+
+    ```hot
+    ::alloy::api/auth-header("wf_tok", "wf_sec")  // "Basic d2ZfdG9rOndmX3NlYw=="
+    ```
+    """
+}
+fn (workflow-token: Str, workflow-secret: Str): Str {
+  credentials `${workflow-token}:${workflow-secret}`
+  `Basic ${::b64/encode(Bytes(credentials))}`
+}
+
+RequestOptions
+meta {
+    doc: """
+    Per-request options, the optional trailing argument of every API-calling
+    function. A plain Map with the same keys works too.
+
+    - `workflow-token`: overrides `alloy.workflow.token` for this call (must be
+      paired with `workflow-secret`). Masked via `::hot::ctx/mark-secret`.
+    - `workflow-secret`: overrides `alloy.workflow.secret` for this call (must
+      be paired with `workflow-token`). Masked via `::hot::ctx/mark-secret`.
+    - `env`: overrides `alloy.env` (`"sandbox"` or `"production"`).
+    - `base-url`: overrides `alloy.base.url` and the environment host. Requires
+      both `workflow-token` and `workflow-secret` in the same `opts` so context
+      credentials never leak to a custom URL.
+    - `headers`: optional Map of additional Alloy headers (for example
+      `alloy-entity-token`, `alloy-external-entity-id`, `alloy-workflow-token`,
+      `alloy-sandbox`, or `alloy-journey-version`). An `Authorization` entry
+      inside `headers` is ignored so auth always uses resolved credentials.
+
+    **Example**
+
+    ```hot
+    opts ::alloy::api/RequestOptions({env: "production"})
+    opts.env  // "production"
+    ```
+    """
+}
+type {
+    workflow-token: Str?,
+    workflow-secret: Str?,
+    env: Str?,
+    base-url: Str?,
+    headers: Map?
+}
+
+resolve-from
+meta {
+    doc: """
+    Pure credential and endpoint resolver: `{workflow-token, workflow-secret,
+    env, base-url, headers}` from `options` first (`workflow-token`,
+    `workflow-secret`, `env`, `base-url`, `headers`), then `ctx-values`
+    (`alloy.workflow.token`, `alloy.workflow.secret`, `alloy.env`,
+    `alloy.base.url`), then defaults.
+
+    Rules:
+    - Any explicit `workflow-token`, `workflow-secret`, `env`, or `base-url`
+      present in `options` that is blank or `null` returns `Err` (never falls
+      back to context).
+    - Passing `workflow-token` in `options` without `workflow-secret` (or vice
+      versa) returns `Err` so credentials from different workflows never mix.
+    - Passing `base-url` in `options` requires both `workflow-token` and
+      `workflow-secret` in `options` so context secrets never leak to a custom
+      URL.
+    - When per-call credentials are passed in `options`, context
+      `alloy.base.url` is ignored for that call.
+    - Nothing is written to context. Exposed for testing; `resolve` feeds it
+      context values and masks secrets.
+
+    **Example**
+
+    ```hot
+    creds ::alloy::api/resolve-from({}, {
+      "alloy.workflow.token": "wf_tok",
+      "alloy.workflow.secret": "wf_sec"
+    })
+    creds.base-url  // "https://sandbox.alloy.co/v1"
+    ```
+    """
+}
+fn (options: Map, ctx-values: Map): Map {
+  opts-keys keys(options)
+  has-opt-token in("workflow-token", opts-keys)
+  has-opt-secret in("workflow-secret", opts-keys)
+  has-opt-env in("env", opts-keys)
+  has-opt-url in("base-url", opts-keys)
+  has-opt-headers in("headers", opts-keys)
+
+  opt-token non-blank(get(options, "workflow-token"))
+  opt-secret non-blank(get(options, "workflow-secret"))
+  opt-env non-blank(get(options, "env"))
+  opt-url non-blank(get(options, "base-url"))
+  opt-headers get(options, "headers")
+
+  ctx-token non-blank(get(ctx-values, "alloy.workflow.token"))
+  ctx-secret non-blank(get(ctx-values, "alloy.workflow.secret"))
+  ctx-env non-blank(get(ctx-values, "alloy.env"))
+  ctx-url non-blank(get(ctx-values, "alloy.base.url"))
+
+  cond {
+    and(has-opt-token, is-null(opt-token)) => {
+      err("alloy: workflow-token is in the call's opts but is blank or null. Pass a token, or omit workflow-token to use alloy.workflow.token.")
+    }
+
+    and(has-opt-secret, is-null(opt-secret)) => {
+      err("alloy: workflow-secret is in the call's opts but is blank or null. Pass a secret, or omit workflow-secret to use alloy.workflow.secret.")
+    }
+
+    and(has-opt-env, is-null(opt-env)) => {
+      err("alloy: env is in the call's opts but is blank or null. Pass \"sandbox\" or \"production\", or omit env.")
+    }
+
+    and(has-opt-url, is-null(opt-url)) => {
+      err("alloy: base-url is in the call's opts but is blank or null. Pass a URL with workflow-token and workflow-secret, or omit base-url.")
+    }
+
+    and(has-opt-headers, is-some(opt-headers), not(is-map(opt-headers))) => {
+      err("alloy: headers in opts must be a Map of header names to values.")
+    }
+
+    and(is-some(opt-token), is-null(opt-secret)) => {
+      err("alloy: workflow-token is in opts without workflow-secret. Pass both workflow-token and workflow-secret together when overriding credentials per call.")
+    }
+
+    and(is-some(opt-secret), is-null(opt-token)) => {
+      err("alloy: workflow-secret is in opts without workflow-token. Pass both workflow-token and workflow-secret together when overriding credentials per call.")
+    }
+
+    and(is-some(opt-url), or(is-null(opt-token), is-null(opt-secret))) => {
+      err("alloy: base-url is in the call's opts without workflow-token and workflow-secret. Context credentials are never sent to a per-call URL.")
+    }
+    => {
+      from-opts and(is-some(opt-token), is-some(opt-secret))
+      token if(from-opts, opt-token, ctx-token)
+      secret if(from-opts, opt-secret, ctx-secret)
+      cond {
+        is-null(token) => {
+          err("alloy: alloy.workflow.token is not set. Add your Alloy workflow/journey token in Context Variables, or pass {workflow-token, workflow-secret} in opts.")
+        }
+
+        is-null(secret) => {
+          err("alloy: alloy.workflow.secret is not set. Add your Alloy workflow/journey secret in Context Variables, or pass {workflow-token, workflow-secret} in opts.")
+        }
+        => {
+          env resolve-env(or(opt-env, ctx-env))
+          cond {
+            is-err(env) => { env }
+            => {
+              raw-url if(from-opts, opt-url, ctx-url)
+              resolved-url if(is-some(raw-url), normalize-base-url(raw-url), base-url(env))
+              cond {
+                is-err(resolved-url) => { resolved-url }
+                => {
+                  {
+                    workflow-token: token,
+                    workflow-secret: secret,
+                    env: env,
+                    base-url: resolved-url,
+                    headers: if(is-map(opt-headers), opt-headers, {})
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+}
+
+resolve
+meta {
+    ctx: {
+        "alloy.workflow.token": {required: false},
+        "alloy.workflow.secret": {required: false},
+        "alloy.env": {required: false, secret: false},
+        "alloy.base.url": {required: false, secret: false}
+    },
+    doc: """
+    Resolve `{workflow-token, workflow-secret, env, base-url, headers}` for one
+    call: `opts` (a Map or `RequestOptions`) over context variables (see
+    `resolve-from`). Every credential is masked via `::hot::ctx/mark-secret`,
+    and nothing is written to context so parallel flows and multi-workflow runs
+    never leak credentials.
+
+    **Example**
+
+    ```hot
+    creds ::alloy::api/resolve({
+      workflow-token: "journey_tok",
+      workflow-secret: "journey_sec",
+      env: "production"
+    })
+    creds.base-url  // "https://api.alloy.co/v1"
+    ```
+    """
+}
+fn
+(): Map {
+  resolve({})
+},
+(options: Any): Map {
+  opts if(is-null(options), {}, untype(options))
+  opt-token non-blank(get(opts, "workflow-token"))
+  opt-secret non-blank(get(opts, "workflow-secret"))
+  if(is-some(opt-token), ::ctx/mark-secret(opt-token))
+  if(is-some(opt-secret), ::ctx/mark-secret(opt-secret))
+
+  ctx-token ::ctx/get("alloy.workflow.token")
+  ctx-secret ::ctx/get("alloy.workflow.secret")
+  if(is-some(non-blank(ctx-token)), ::ctx/mark-secret(non-blank(ctx-token)))
+  if(is-some(non-blank(ctx-secret)), ::ctx/mark-secret(non-blank(ctx-secret)))
+
+  resolved resolve-from(opts, {
+    "alloy.workflow.token": ctx-token,
+    "alloy.workflow.secret": ctx-secret,
+    "alloy.env": ::ctx/get("alloy.env"),
+    "alloy.base.url": ::ctx/get("alloy.base.url")
+  })
+  cond {
+    is-err(resolved) => { resolved }
+    => {
+      ::ctx/mark-secret(resolved.workflow-token)
+      ::ctx/mark-secret(resolved.workflow-secret)
+      resolved
+    }
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Bodies, queries, and paths
+// ---------------------------------------------------------------------------
+
+compact
+meta {
+    doc: """
+    Drop `null` values recursively through Maps and Vecs so POST/PUT/PATCH
+    bodies never send JSON `null` for unset optional fields. `false`, `0`,
+    `""`, and empty maps are preserved. Exposed for testing.
+
+    **Example**
+
+    ```hot
+    ::alloy::api/compact({name_first: "Jane", birth_date: null, entities: [{name: "Acme", note: null}]})
+    // {name_first: "Jane", entities: [{name: "Acme"}]}
+    ```
+    """
+}
+fn (value: Any): Any {
+  cond {
+    is-map(value) => {
+      reduce(keys(value), (acc, k) {
+        v get(value, k)
+        if(is-null(v), acc, assoc(acc, k, compact(v)))
+      }, {})
+    }
+
+    is-vec(value) => { map(filter(value, is-some), (item) { compact(item) }) }
+    => { value }
+  }
+}
+
+query-string
+meta {
+    doc: """
+    Build a `?a=1&b=2` query suffix from non-null entries of `params`. `Vec`
+    values are comma-joined (matching Alloy's `hideFields=document_ssn,birth_date`
+    format). Returns `""` when nothing remains. Exposed for testing.
+
+    **Example**
+
+    ```hot
+    ::alloy::api/query-string({fullData: true, hideFields: ["document_ssn", "birth_date"], extra: null})
+    // "?fullData=true&hideFields=document_ssn%2Cbirth_date"
+    ```
+    """
+}
+fn (params: Map): Str {
+  kept filter-vals(untype(params), is-some)
+  pairs map(keys(kept), (k) {
+    v get(kept, k)
+    raw if(is-vec(v), join(map(v, (x) { Str(x) }), ","), Str(v))
+    `${::uri/encode(Str(k))}=${::uri/encode(raw)}`
+  })
+  if(is-empty(pairs), "", `?${join(pairs, "&")}`)
+}
+
+seg
+meta {
+    doc: """
+    Percent-encode one URL path segment (`evaluation_token`, `entity_token`,
+    `journey_token`, `journey_application_token`, `batch_token`, etc.).
+
+    **Example**
+
+    ```hot
+    ::alloy::api/seg("P-abc/..1")  // "P-abc%2F..1"
+    ```
+    """
+}
+fn (id: Any): Str {
+  ::uri/encode(Str(id))
+}
+
+// ---------------------------------------------------------------------------
+// Requests
+// ---------------------------------------------------------------------------
+
+sanitize-extra-headers
+meta {no-doc: true}
+fn (extra: Map): Map {
+  reduce(keys(extra), (acc, k) {
+    v get(extra, k)
+    cond {
+      is-null(v) => { acc }
+      eq(lowercase(Str(k)), "authorization") => { acc }
+      => { assoc(acc, Str(k), Str(v)) }
+    }
+  }, {})
+}
+
+build-request
+meta {
+    doc: """
+    Build (without sending) the `HttpRequest` for an Alloy API v1 call. A
+    non-empty Map or Vec `body` is compacted and JSON-encoded with
+    `Content-Type: application/json`; `null` or empty bodies omit
+    `Content-Type`. Optional `extra-headers` (6-arity) merges Alloy headers
+    such as `alloy-entity-token` or `alloy-external-entity-id` while never
+    overriding `Authorization`. Exposed for testing.
+
+    **Example**
+
+    ```hot
+    req ::alloy::api/build-request("post", "https://sandbox.alloy.co/v1/evaluations", {name_first: "Jane", birth_date: null}, "wf_tok", "wf_sec")
+    req.method  // "POST"
+    req.headers.Authorization  // "Basic d2ZfdG9rOndmX3NlYw=="
+    ```
+    """
+}
+fn
+(method: Str, url: Str, body: Any, workflow-token: Str, workflow-secret: Str): HttpRequest {
+  build-request(method, url, body, workflow-token, workflow-secret, {})
+},
+(method: Str, url: Str, body: Any, workflow-token: Str, workflow-secret: Str, extra-headers: Map): HttpRequest {
+  untyped if(is-null(body), null, untype(body))
+  payload cond {
+    or(is-map(untyped), is-vec(untyped)) => { compact(untyped) }
+    => { null }
+  }
+
+  has-body cond {
+    is-map(payload) => { not(is-empty(payload)) }
+    is-vec(payload) => { true }
+    => { false }
+  }
+
+  safe-extra sanitize-extra-headers(or(extra-headers, {}))
+  base {
+    ...safe-extra,
+    Authorization: auth-header(workflow-token, workflow-secret),
+    Accept: "application/json",
+    User-Agent: USER_AGENT
+  }
+
+  HttpRequest({
+    method: uppercase(method),
+    url: url,
+    headers: if(has-body, {...base, Content-Type: "application/json"}, base),
+    body: if(has-body, to-json(payload), "")
+  })
+}
+
+response-body
+meta {no-doc: true}
+fn (body: Any): Any {
+  cond {
+    and(is-str(body), is-empty(trim(body))) => { null }
+    => { body }
+  }
+}
+
+send-raw
+meta {
+    doc: """
+    Send one Alloy API v1 request (`path` relative to `/v1`, e.g.
+    `"/parameters"`) and return the raw `HttpResponse` on 2xx, or an `Err`
+    carrying `HttpError` on non-2xx or transport failure.
+
+    **Example**
+
+    ```hot
+    res ::alloy::api/send-raw("GET", "/parameters", {}, null, {})
+    if(is-err(res), ::alloy::api/error-status(res), res.status)
+    ```
+    """
+}
+fn (method: Str, path: Str, query: Map, body: Any, options: Map): HttpResponse {
+  creds resolve(options)
+  cond {
+    is-err(creds) => { creds }
+    => {
+      url `${creds.base-url}${path}${query-string(query)}`
+      req build-request(method, url, body, creds.workflow-token, creds.workflow-secret, creds.headers)
+      response ::hot::http/request(req)
+      cond {
+        is-err(response) => { response }
+        is-ok-response(response) => { response }
+        => { err(HttpError(response)) }
+      }
+    }
+  }
+}
+
+send
+meta {
+    doc: """
+    Send one Alloy API v1 request (`path` relative to `/v1`), returning the
+    decoded JSON body on 2xx (`null` for `204 No Content`), or an `Err`
+    carrying `HttpError`.
+
+    **Example**
+
+    ```hot
+    params ::alloy::api/send("GET", "/parameters", {}, null, {})
+    if(is-err(params), ::alloy::api/error-status(params), keys(params))
+    ```
+    """
+}
+fn (method: Str, path: Str, query: Map, body: Any, options: Map): Any {
+  response send-raw(method, path, query, body, options)
+  if(is-err(response), response, response-body(response.body))
+}
+
+call
+meta {
+    doc: """
+    Low-level escape hatch for any Alloy API v1 endpoint (`path` relative to
+    `/v1`, e.g. `"/parameters"` or `"/entities/P-123/documents/D-456"`).
+    `params` becomes the query string for `GET` and `DELETE`, and the compacted
+    JSON body for `POST`, `PUT`, and `PATCH`.
+
+    **Example**
+
+    ```hot
+    ::alloy::api/call("GET", "/parameters")
+    ::alloy::api/call("POST", "/evaluations", {name_first: "Jane", name_last: "Doe"})
+    ```
+    """
+}
+fn
+(method: Str, path: Str): Any {
+  call(method, path, {}, {})
+},
+(method: Str, path: Str, params: Map): Any {
+  call(method, path, params, {})
+},
+(method: Str, path: Str, params: Map, options: Map): Any {
+  m uppercase(method)
+  in-query or(eq(m, "GET"), eq(m, "DELETE"))
+  send(m, path, if(in-query, params, {}), if(in-query, null, params), options)
+}
+
+// ---------------------------------------------------------------------------
+// Pagination
+// ---------------------------------------------------------------------------
+
+extract-items
+meta {
+    doc: """
+    Extract the item vector from an Alloy list response body: returns `body`
+    when it is already a `Vec`, `body._embedded[items-key]` (the documented
+    HAL envelope, e.g. `_embedded.evaluations` for
+    `GET /batches/{batch_token}/evaluations`), or `body[items-key]` when
+    `body` is a `Map` with that key; returns `[]` when absent. Exposed for
+    testing.
+
+    **Example**
+
+    ```hot
+    ::alloy::api/extract-items({_embedded: {evaluations: [{evaluation_token: "S-1"}]}}, "evaluations")
+    // [{evaluation_token: "S-1"}]
+    ::alloy::api/extract-items([{evaluation_token: "S-1"}], null)  // [{evaluation_token: "S-1"}]
+    ```
+    """
+}
+fn (body: Any, items-key: Str?): Vec {
+  cond {
+    is-vec(body) => { body }
+    and(is-map(body), is-some(items-key)) => {
+      embedded get(body, "_embedded")
+      from-embedded if(is-map(embedded), get(embedded, items-key), null)
+      from-key get(body, items-key)
+      cond {
+        is-vec(from-embedded) => { from-embedded }
+        is-vec(from-key) => { from-key }
+        => { [] }
+      }
+    }
+    => { [] }
+  }
+}
+
+has-link
+meta {no-doc: true}
+fn (link: Any): Bool {
+  href if(is-map(link), get(link, "href"), link)
+  and(is-str(href), not(is-empty(trim(or(href, "")))))
+}
+
+next-page
+meta {
+    doc: """
+    Compute the next page number from an Alloy paginated response, or `null`
+    when there are no more pages. Alloy list responses carry HAL `_links`
+    (`self`, `next`, `prev`, each `{href}`); a `_links.next` link with a
+    non-blank `href` means another page exists, so the result is
+    `current-page + 1`. Anything else (no `_links`, no `next`, or a bare
+    `Vec`) returns `null`. Exposed for testing.
+
+    **Example**
+
+    ```hot
+    ::alloy::api/next-page({_links: {self: {href: "/v1/batches/B-1/evaluations?page=1"}, next: {href: "/v1/batches/B-1/evaluations?page=2"}}}, 1)  // 2
+    ::alloy::api/next-page({_links: {self: {href: "/v1/batches/B-1/evaluations?page=2"}}}, 2)  // null
+    ```
+    """
+}
+fn (response: Any, current-page: Int): Int? {
+  links if(is-map(response), get(response, "_links"), null)
+  cond {
+    and(is-map(links), has-link(get(links, "next"))) => { add(current-page, 1) }
+    => { null }
+  }
+}
+
+list-page
+meta {
+    doc: """
+    GET one page of a paginated Alloy list endpoint (`path` relative to `/v1`),
+    returning `{items, page, per-page, next-page, body}`. `items` comes from
+    `_embedded[items-key]` (see `extract-items`), `page` and `per-page` from
+    the response's `page` / `per_page` when present (else the request's), and
+    `next-page` from `_links.next` (see `next-page`). `params` are sent as
+    the query string unchanged (Alloy's batch evaluations default is
+    `per_page` 1000 when omitted).
+
+    **Example**
+
+    ```hot
+    res ::alloy::api/list-page("/batches/B-123/evaluations", {page: 1, per_page: 50}, "evaluations", {})
+    res.items
+    ```
+    """
+}
+fn
+(path: Str, params: Map, items-key: Str?): Map {
+  list-page(path, params, items-key, {})
+},
+(path: Str, params: Map, items-key: Str?, options: Map): Map {
+  req-page or(parse-int(get(params, "page")), 1)
+  req-per-page or(parse-int(get(params, "per_page")), DEFAULT_PER_PAGE)
+  body send("GET", path, params, null, options)
+  cond {
+    is-err(body) => { body }
+    => {
+      items extract-items(body, items-key)
+      page-num if(is-map(body), or(parse-int(get(body, "page")), req-page), req-page)
+      per-page if(is-map(body), or(parse-int(get(body, "per_page")), req-per-page), req-per-page)
+      {
+        items: items,
+        page: page-num,
+        per-page: per-page,
+        next-page: next-page(body, page-num),
+        body: body
+      }
+    }
+  }
+}
+
+collect-pages-loop
+meta {no-doc: true}
+fn (fetch: Fn, page-num: Int, pages-seen: Int, limit: Int, acc: Vec): Vec {
+  page fetch(page-num)
+  cond {
+    is-err(page) => { page }
+    => {
+      p untype(page)
+      items or(get(p, "items"), [])
+      next get(p, "next-page")
+      combined concat(acc, items)
+      cond {
+        gte(length(combined), limit) => { slice(combined, 0, limit) }
+        is-empty(items) => { combined }
+        is-null(next) => { combined }
+        lte(next, page-num) => { combined }
+        gte(pages-seen, MAX_PAGES) => { combined }
+        => { collect-pages-loop(fetch, next, add(pages-seen, 1), limit, combined) }
+      }
+    }
+  }
+}
+
+collect-pages
+meta {
+    doc: """
+    Follow page numbers, concatenating each page's `items`, until `limit` items
+    have been collected, `next-page` is `null` or does not advance, a page
+    returns no items, or `MAX_PAGES` is reached. `fetch` takes a page number
+    `Int` and returns `{items, next-page}` (or an `Err`, which stops
+    immediately and is returned). Exposed for testing.
+
+    **Example**
+
+    ```hot
+    ::alloy::api/collect-pages((n) {
+      {items: [{id: n}], next-page: if(lt(n, 3), add(n, 1), null)}
+    }, 1, 10)
+    // [{id: 1}, {id: 2}, {id: 3}]
+    ```
+    """
+}
+fn (fetch: Fn, start-page: Int, limit: Int): Vec {
+  cond {
+    lte(limit, 0) => { [] }
+    => { collect-pages-loop(fetch, start-page, 1, limit, []) }
+  }
+}
+
+collect
+meta {
+    doc: """
+    Collect up to `limit` items from a paginated Alloy list endpoint (`path`
+    relative to `/v1`) using `page` and `per_page` query parameters, reading
+    each page's items from `_embedded[items-key]` and following `_links.next`.
+    Validates credentials once up front before fetching pages.
+
+    **Example**
+
+    ```hot
+    items ::alloy::api/collect("/batches/B-123/evaluations", {per_page: 100}, "evaluations", 500, {})
+    length(items)
+    ```
+    """
+}
+fn
+(path: Str, params: Map, items-key: Str?, limit: Int): Vec {
+  collect(path, params, items-key, limit, {})
+},
+(path: Str, params: Map, items-key: Str?, limit: Int, options: Map): Vec {
+  creds resolve(options)
+  cond {
+    is-err(creds) => { creds }
+    lte(limit, 0) => { [] }
+    => {
+      start-page or(parse-int(get(params, "page")), 1)
+      per-page or(parse-int(get(params, "per_page")), DEFAULT_PER_PAGE)
+      fetch-one (page-num) {
+        page-params {...untype(params), page: page-num, per_page: per-page}
+        url `${creds.base-url}${path}${query-string(page-params)}`
+        req build-request("GET", url, null, creds.workflow-token, creds.workflow-secret, creds.headers)
+        res ::hot::http/request(req)
+        cond {
+          is-err(res) => { res }
+          not(is-ok-response(res)) => { err(HttpError(res)) }
+          => {
+            body response-body(res.body)
+            items extract-items(body, items-key)
+            {
+              items: items,
+              next-page: next-page(body, page-num)
+            }
+          }
+        }
+      }
+
+      collect-pages(fetch-one, start-page, limit)
+    }
+  }
+}

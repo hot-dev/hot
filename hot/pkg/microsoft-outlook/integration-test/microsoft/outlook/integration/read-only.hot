@@ -1,0 +1,40 @@
+::microsoft::outlook::integration ns
+meta ["test"]
+
+// =============================================================================
+// Integration smoke tests (live, read-only)
+// =============================================================================
+// Uses MS_ACCESS_TOKEN, MS_CLIENT_ID + MS_REFRESH_TOKEN, or
+// MS_CLIENT_ID + MS_CLIENT_SECRET + MS_TENANT_ID (+ MS_OUTLOOK_USER for
+// app-only). Without credentials it records a skip and passes cleanly.
+
+::ctx ::microsoft::outlook::integration::ctx
+::folders ::microsoft::outlook::folders
+::messages ::microsoft::outlook::messages
+
+test-read-folders-and-inbox
+meta ["test"] fn () {
+    cond {
+        not(::ctx/configured()) => {
+            ::ctx/skip("Microsoft credentials not set (MS_ACCESS_TOKEN, MS_CLIENT_ID + MS_REFRESH_TOKEN, or app-only)")
+        }
+
+        and(not(::ctx/is-delegated()), not(::ctx/has("microsoft.outlook.user"))) => {
+            ::ctx/skip("app-only credentials set without MS_OUTLOOK_USER")
+        }
+        => {
+            inbox ::folders/get-folder(::folders/INBOX)
+            assert(not(is-err(inbox)), `get-folder(inbox): ${if-err(inbox, (e) { err-message(e) })}`)
+            assert(is-str(inbox.id), "inbox has an id")
+
+            all-folders ::folders/list-folders({top: 10}, 10)
+            assert(not(is-err(all-folders)), `list-folders: ${if-err(all-folders, (e) { err-message(e) })}`)
+            assert(gt(length(all-folders), 0), "mailbox has at least one folder")
+
+            recent ::messages/list-messages({folder: ::folders/INBOX, top: 5}, 5)
+            assert(not(is-err(recent)), `list-messages: ${if-err(recent, (e) { err-message(e) })}`)
+            parsed ::messages/parse-messages(recent)
+            assert-eq(length(recent), length(parsed))
+        }
+    }
+}

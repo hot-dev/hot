@@ -1,6 +1,6 @@
 # plaid
 
-Plaid bindings for Hot: bank account data for fintech builders. The package covers the Link token flow, Items, accounts, real-time balance, Auth, Identity, transactions (sync with the `has_more` loop, get, refresh, recurring), institutions, investments, liabilities and sandbox helpers. It also verifies webhooks against Plaid's ES256 signature. `::plaid::api/post` calls any other endpoint.
+Plaid bindings for Hot: bank account data, KYC Identity Verification, and Monitor (Watchlist Screening) for fintech builders. The package covers the Link token flow, Items, accounts, real-time balance, Auth, Identity, Identity Verification (`/identity_verification/*`), Monitor individual and entity Watchlist Screening (`/watchlist_screening/*`), transactions (sync with the `has_more` loop, get, refresh, recurring), institutions, investments, liabilities and sandbox helpers. It also verifies webhooks against Plaid's ES256 signature. `::plaid::api/post` calls any other endpoint.
 
 Webhook verification needs Hot 3.0.2 or later, for the ES256 builtin.
 
@@ -10,7 +10,7 @@ Add it to your project's deps in `hot.hot`:
 
 ```hot
 hot.project.my-app.deps {
-  "hot.dev/plaid": "0.1.2"
+  "hot.dev/plaid": "0.1.3"
 }
 ```
 
@@ -109,12 +109,14 @@ The first sync on a new Item can come back empty with `transactions_update_statu
 | `::plaid::link` | `create-link-token`, `get-link-token`, `exchange-public-token`, `build-link-token-request` |
 | `::plaid::items` | `get-item`, `remove-item`, `update-item-webhook` |
 | `::plaid::accounts` | `get-accounts`, `get-balances`, `get-auth`, `get-identity` |
+| `::plaid::identity-verification` | `create`, `get`, `list`, `list-all`, `retry`, `collect-cursor`, `create-body`, `get-body`, `list-body`, `retry-body` |
+| `::plaid::monitor` | Individual: `create-individual`, `get-individual`, `list-individuals`, `list-all-individuals`, `update-individual`, `list-individual-hits`, `list-all-individual-hits`, `list-individual-reviews`, `list-all-individual-reviews`, `create-individual-review`, `list-individual-history`, `list-all-individual-history`. Entity: `create-entity`, `get-entity`, `list-entities`, `list-all-entities`, `update-entity`, `list-entity-hits`, `list-all-entity-hits`, `list-entity-reviews`, `list-all-entity-reviews`, `create-entity-review`, `list-entity-history`, `list-all-entity-history` (plus pure `*-body` builders) |
 | `::plaid::transactions` | `sync-transactions`, `sync-all-transactions`, `get-transactions`, `refresh-transactions`, `get-recurring-transactions` |
 | `::plaid::institutions` | `get-institutions`, `get-institution`, `search-institutions` |
 | `::plaid::investments` | `get-holdings`, `get-investment-transactions`, `get-liabilities` |
 | `::plaid::sandbox` | `create-public-token`, `fire-webhook`, `reset-login` (they err unless `plaid.env` is `"sandbox"`) |
 | `::plaid::webhooks` | `verify-webhook`, `check-webhook`, `get-verification-key`, `cached-verification-key`, `event` |
-| `::plaid::api` | `post`, `env-base-url`, `current-env`, `plaid-version`, `is-error-code` |
+| `::plaid::api` | `post`, `env-base-url`, `current-env`, `plaid-version`, `is-error-code`, `is-retryable`, `retry-after`, `compact` |
 
 Most endpoint functions take an optional last `options` argument, which becomes Plaid's `options` object (for example `{account_ids: [...]}`). Unset fields are never sent as JSON `null`. `create-link-token` options are Plaid's top-level fields: `products`, `optional_products`, `required_if_supported_products`, `country_codes`, `language`, `webhook`, `redirect_uri`, `android_package_name`, `user` (merged with `client_user_id`), `user_id`, `access_token` (update mode), `account_filters`, `transactions: {days_requested}`, `hosted_link`, and so on.
 
@@ -129,6 +131,47 @@ hits ::institutions/search-institutions("chase", ["transactions"], ["US"])
 // Re-authenticate an Item that needs it (Link update mode)
 relink ::plaid::link/create-link-token("user-42", "My App", {access_token: access-token})
 ```
+
+## Identity Verification and Monitor (Watchlist Screening)
+
+Identity Verification runs KYC workflows configured by a Plaid template (`idvtmp_...`), and Monitor screens individuals (`prg_...` / `scr_...`) and business entities (`entprg_...` / `entscr_...`) against sanctions, PEP, and adverse-media lists. All list endpoints paginate via `next_cursor`, and every list function has a `list-all*` counterpart.
+
+```hot
+::idv ::plaid::identity-verification
+::monitor ::plaid::monitor
+
+// Create a shareable Identity Verification session
+attempt ::idv/create("idvtmp_123", "user-42", {
+  gave_consent: true,
+  is_shareable: true,
+  is_idempotent: true,
+  user: {email_address: "ada@example.com"}
+})
+// Fetch authoritative status or retry specific steps
+latest ::idv/get(attempt.id)
+retried ::idv/retry("idvtmp_123", "user-42", "custom", {
+  steps: {verify_sms: false, kyc_check: false, documentary_verification: true, selfie_check: true}
+})
+
+// Screen an individual and dismiss a false-positive hit
+screening ::monitor/create-individual("prg_123", "Jane Doe", {
+  client_user_id: "user-42",
+  date_of_birth: "1990-01-01",
+  country: "US"
+})
+hits ::monitor/list-all-individual-hits(screening.id)
+::monitor/create-individual-review(screening.id, [], ["scrhit_1"], "DOB mismatch")
+::monitor/update-individual(screening.id, {status: "cleared", reset_fields: ["assignee"]})
+
+// Screen a business entity
+entity ::monitor/create-entity("entprg_123", "Acme Corp LLC", {
+  client_user_id: "org-42",
+  country: "US",
+  url: "https://acme.example.com"
+})
+```
+
+Identity Verification webhooks (`IDENTITY_VERIFICATION`: `STEP_UPDATED`, `STATUS_UPDATED`, `RETRIED`) and Monitor webhooks (`SCREENING: STATUS_UPDATED`, `ENTITY_SCREENING: STATUS_UPDATED`) are configured in the Plaid Dashboard, verified with `::plaid::webhooks/verify-webhook`, and expose `identity_verification_id`, `screening_id`, and `entity_screening_id` through `::plaid::webhooks/event`. Plaid does not guarantee webhook ordering; fetch the latest record with `get` on receipt.
 
 ## Webhooks
 
@@ -164,12 +207,12 @@ fn (request) {
 
 ## Errors and PII
 
-A non-2xx response is an Err carrying `HttpError {status, headers, body, error_type, error_code, error_message, display_message, request_id, documentation_url, suggested_action}`. `display_message` is the only field meant for end users. Quote `request_id` to Plaid support. `::plaid::api/is-error-code(e, "ITEM_LOGIN_REQUIRED")` tests for a specific code.
+A non-2xx response is an Err carrying `HttpError {status, headers, body, error_type, error_code, error_message, display_message, request_id, documentation_url, suggested_action}`. `display_message` is the only field meant for end users. Quote `request_id` to Plaid support. `::plaid::api/is-error-code(e, "ITEM_LOGIN_REQUIRED")` tests for a specific code, `::plaid::api/is-retryable(e)` checks for transient HTTP statuses (408, 429, 500, 502, 503, 504), and `::plaid::api/retry-after(e)` parses numeric `Retry-After` seconds. The package never retries silently.
 
 Treat what flows through this package as sensitive:
 
 - Never log access tokens, public tokens or the client secret. Store access tokens encrypted.
-- `/auth/get` returns account and routing numbers, and `/identity/get` returns names, emails, phones and addresses. Don't log those responses, and keep only what you need.
+- `/auth/get` returns account and routing numbers; `/identity/get`, `/identity_verification/*`, and `/watchlist_screening/*` return PII (names, emails, phones, addresses, dates of birth, government IDs, and screening results). Don't log those responses, and keep only what you need.
 - `client_user_id` should be an opaque id, not an email or phone number.
 
 ## Notes and limits

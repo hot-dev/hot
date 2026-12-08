@@ -1,0 +1,1131 @@
+::atlassian::api ns
+meta {
+    doc: """
+    Authenticated HTTP transport, Atlassian error parsing, retry
+    classification, body/query helpers, and offset/cursor pagination shared
+    by `hot.dev/jira` and `hot.dev/confluence`.
+
+    **No silent retries.** This package never sleeps or silently retries
+    HTTP requests. Transient failures (`408`, `429`, `500`, `502`, `503`,
+    `504`, and transport connection errors) return `Err(HttpError)` with
+    `retry-after` parsed from the `Retry-After` header. Inspect failures
+    with `is-retryable` and delegate backoff to Hot's run-level `retry`
+    policies.
+
+    **Bodies & null stripping.** `build-request` recursively runs `compact`
+    on Map and Vec bodies before JSON serialization so unset optional fields
+    are never sent as JSON `null`.
+
+    **Pagination.**
+    - `collect-start-at` follows Jira's `startAt` / `maxResults` / `total` / `isLast` offset paging.
+    - `collect-cursor` follows Confluence v2's `Link` header and `_links.next` cursor paging as well as Jira's `nextPageToken` / `isLast` cursor paging.
+    """
+}
+
+::auth ::atlassian::auth
+::re ::hot::regex
+::uri ::hot::uri
+
+http-request ::hot::http/request
+is-ok-response ::hot::http/is-ok-response
+HttpRequest ::hot::http/HttpRequest
+HttpResponse ::hot::http/HttpResponse
+
+RETRY_STATUSES
+meta {
+    doc: """
+    HTTP status codes considered transient and safe to reschedule with
+    backoff: 408, 429, 500, 502, 503, and 504.
+
+    **Example**
+
+    ```hot
+    in(429, ::atlassian::api/RETRY_STATUSES)  // true
+    ```
+    """
+}
+[408, 429, 500, 502, 503, 504]
+
+MAX_PAGES
+meta {
+    doc: """
+    Safety stop for pagination helpers when no explicit `limit` is provided.
+
+    **Example**
+
+    ```hot
+    ::atlassian::api/MAX_PAGES  // 10000
+    ```
+    """
+}
+10000
+
+// ---------------------------------------------------------------------------
+// Errors and retry classification
+// ---------------------------------------------------------------------------
+
+HttpError
+meta {
+    doc: """
+    A non-2xx HTTP response from an Atlassian Cloud API. Coerce from an
+    `HttpResponse` with `HttpError(response)`.
+
+    **Fields**
+    - `status` - HTTP status code
+    - `headers`, `body` - raw response headers and body
+    - `message` - human-readable summary covering Jira (`{errorMessages, errors}`), Confluence v2 (`{errors: [{status, code, title, detail}]}`), `{message}`, OAuth `{error, error_description}`, and plain-text responses
+    - `error-messages` - extracted error message strings
+    - `field-errors` - Jira per-field validation error map when present
+    - `code` - Confluence v2 error `code` or OAuth `error` code when present
+    - `retry-after` - seconds parsed from a numeric `Retry-After` header, or `null`
+
+    **Example**
+
+    ```hot
+    e ::atlassian::api/HttpError(::hot::http/HttpResponse({
+      status: 404,
+      headers: {},
+      body: {errorMessages: ["Issue does not exist"], errors: {}}
+    }))
+    e.message  // "atlassian: HTTP 404: Issue does not exist"
+    ```
+    """
+}
+type {
+    status: Int,
+    headers: Map?,
+    body: Any,
+    message: Str?,
+    error-messages: Vec?,
+    field-errors: Map?,
+    code: Str?,
+    retry-after: Int?
+}
+
+redact-secrets
+meta {no-doc: true}
+fn (text: Str): Str {
+  ::re/replace-all(text, "(?i)(Bearer|Basic)\\s+[A-Za-z0-9._~+/=-]+", "$1 [REDACTED]")
+}
+
+decode-error-body
+meta {no-doc: true}
+fn (body: Any): Any {
+  cond {
+    is-bytes(body) => {
+      parsed from-json(Str(body))
+      if(is-err(parsed), Str(body), parsed)
+    }
+
+    is-str(body) => {
+      t trim(body)
+      cond {
+        or(starts-with(t, "{"), starts-with(t, "[")) => {
+          parsed from-json(t)
+          if(is-err(parsed), body, parsed)
+        }
+        => { body }
+      }
+    }
+
+    => { body }
+  }
+}
+
+format-confluence-error
+meta {no-doc: true}
+fn (item: Any): Str? {
+  cond {
+    is-str(item) => { if(::auth/is-blank-value(item), null, trim(item)) }
+    is-map(item) => {
+      title if(::auth/is-blank-value(get(item, "title")), null, trim(Str(get(item, "title"))))
+      detail if(::auth/is-blank-value(get(item, "detail")), null, trim(Str(get(item, "detail"))))
+      code if(::auth/is-blank-value(get(item, "code")), null, trim(Str(get(item, "code"))))
+      cond {
+        and(is-some(title), is-some(detail), ne(title, detail)) => { `${title}: ${detail}` }
+        is-some(detail) => { detail }
+        is-some(title) => { title }
+        is-some(code) => { code }
+        => { null }
+      }
+    }
+    => { null }
+  }
+}
+
+error-details
+meta {
+    doc: """
+    Extract structured Atlassian error details from a response body (pure):
+    `{message, error-messages, field-errors, code}`. Handles Jira's
+    `{errorMessages, errors}` object, Confluence v2's
+    `{errors: [{status, code, title, detail}]}`, Confluence v1 / gateway
+    `{message}`, and OAuth `{error, error_description}`.
+
+    **Example**
+
+    ```hot
+    ::atlassian::api/error-details({errorMessages: ["Issue does not exist"], errors: {}}).message
+    // "Issue does not exist"
+
+    ::atlassian::api/error-details({errors: [{status: 404, code: "NOT_FOUND", title: "Not Found", detail: "Page missing"}]}).code
+    // "NOT_FOUND"
+    ```
+    """
+}
+fn (body: Any): Map {
+  decoded decode-error-body(body)
+  cond {
+    not(is-map(decoded)) => {
+      {message: null, error-messages: [], field-errors: null, code: null}
+    }
+
+    // Confluence v2: {errors: [{status, code, title, detail}]}
+    is-vec(get(decoded, "errors")) => {
+      raw-errors get(decoded, "errors")
+      msgs filter(map(raw-errors, format-confluence-error), is-some)
+      codes filter(map(raw-errors, (e) {
+        if(and(is-map(e), not(::auth/is-blank-value(get(e, "code")))), trim(Str(get(e, "code"))), null)
+      }), is-some)
+      {
+        message: if(is-empty(msgs), null, join(msgs, "; ")),
+        error-messages: msgs,
+        field-errors: null,
+        code: if(is-empty(codes), null, first(codes))
+      }
+    }
+
+    // Jira v3: {errorMessages: [...], errors: {field: msg}}
+    or(is-vec(get(decoded, "errorMessages")), is-map(get(decoded, "errors"))) => {
+      raw-msgs if(is-vec(get(decoded, "errorMessages")), get(decoded, "errorMessages"), [])
+      msgs map(filter(raw-msgs, (m) { not(::auth/is-blank-value(m)) }), (m) { trim(Str(m)) })
+      raw-fields if(is-map(get(decoded, "errors")), get(decoded, "errors"), {})
+      field-errs filter-vals(raw-fields, (v) { not(::auth/is-blank-value(v)) })
+      field-parts map(sort(keys(field-errs)), (k) { `${k}: ${trim(Str(get(field-errs, k)))}` })
+      combined concat(msgs, field-parts)
+      {
+        message: if(is-empty(combined), null, join(combined, "; ")),
+        error-messages: msgs,
+        field-errors: if(is-empty(field-errs), null, field-errs),
+        code: null
+      }
+    }
+
+    // Generic / Confluence v1 / Atlassian gateway: {message} or {errorMessage}
+    or(not(::auth/is-blank-value(get(decoded, "message"))), not(::auth/is-blank-value(get(decoded, "errorMessage")))) => {
+      msg trim(Str(if(not(::auth/is-blank-value(get(decoded, "message"))), get(decoded, "message"), get(decoded, "errorMessage"))))
+      code if(::auth/is-blank-value(get(decoded, "code")), null, trim(Str(get(decoded, "code"))))
+      {
+        message: msg,
+        error-messages: [msg],
+        field-errors: null,
+        code: code
+      }
+    }
+
+    // OAuth / gateway: {error, error_description}
+    and(is-str(get(decoded, "error")), not(::auth/is-blank-value(get(decoded, "error")))) => {
+      code trim(get(decoded, "error"))
+      desc if(::auth/is-blank-value(get(decoded, "error_description")), null, trim(Str(get(decoded, "error_description"))))
+      msg or(desc, code)
+      {
+        message: msg,
+        error-messages: [msg],
+        field-errors: null,
+        code: code
+      }
+    }
+
+    => {
+      {message: null, error-messages: [], field-errors: null, code: null}
+    }
+  }
+}
+
+body-excerpt
+meta {
+    doc: """
+    Format a response body into a concise (at most 300 characters) string
+    with any echoed `Bearer` or `Basic` credentials redacted.
+
+    **Example**
+
+    ```hot
+    ::atlassian::api/body-excerpt("Bad Gateway")  // "Bad Gateway"
+    ::atlassian::api/body-excerpt(null)  // ""
+    ```
+    """
+}
+fn (body: Any): Str {
+  text cond {
+    is-null(body) => { "" }
+    is-str(body) => { body }
+    is-bytes(body) => { Str(body) }
+    => { to-json(untype(body)) }
+  }
+
+  redacted redact-secrets(text)
+  if(gt(length(redacted), 300), `${slice(redacted, 0, 300)}...`, redacted)
+}
+
+header-value
+meta {
+    doc: """
+    Case-insensitive lookup of a response header, returning `null` when
+    absent or empty.
+
+    **Example**
+
+    ```hot
+    ::atlassian::api/header-value({"Retry-After": "30"}, "retry-after")  // "30"
+    ::atlassian::api/header-value({}, "retry-after")  // null
+    ```
+    """
+}
+fn (headers: Any, name: Str): Str? {
+  h if(is-map(headers), map-keys(headers, lowercase), {})
+  v get(h, lowercase(name))
+  if(or(is-null(v), eq(v, "")), null, Str(v))
+}
+
+retry-after
+meta {
+    doc: """
+    Parse the `Retry-After` response header as non-negative whole seconds,
+    or `null` when absent or formatted as an HTTP date.
+
+    **Example**
+
+    ```hot
+    ::atlassian::api/retry-after({"Retry-After": "45"})  // 45
+    ::atlassian::api/retry-after({"retry-after": "Wed, 21 Oct 2026 07:28:00 GMT"})  // null
+    ::atlassian::api/retry-after(null)  // null
+    ```
+    """
+}
+fn (headers: Map?): Int? {
+  seconds ::auth/parse-int(header-value(headers, "retry-after"))
+  if(is-some(seconds), max(or(seconds, 0), 0), null)
+}
+
+HttpResponse -> HttpError fn (response: HttpResponse): HttpError {
+  headers or(response.headers, {})
+  details error-details(response.body)
+  code-part if(is-some(details.code), ` ${details.code}`, "")
+  detail redact-secrets(if(is-some(details.message), details.message, body-excerpt(response.body)))
+  msg if(is-empty(detail), `atlassian: HTTP ${response.status}${code-part}`, `atlassian: HTTP ${response.status}${code-part}: ${detail}`)
+  HttpError({
+    status: response.status,
+    headers: headers,
+    body: response.body,
+    message: msg,
+    error-messages: get(details, "error-messages"),
+    field-errors: get(details, "field-errors"),
+    code: details.code,
+    retry-after: retry-after(headers)
+  })
+}
+
+plain-payload
+meta {no-doc: true}
+fn (value: Result): Any {
+  payload if(is-err(value), err-value(value), value)
+  if(or(is-null(payload), is-str(payload)), payload, untype(payload))
+}
+
+is-connection-failure
+meta {no-doc: true}
+fn (message: Str): Bool {
+  and(
+    or(contains(message, "request failed"), contains(message, "failed to read body")),
+    not(contains(message, "exceeds"))
+  )
+}
+
+is-retryable-status
+meta {
+    doc: """
+    True for transient HTTP status codes worth retrying with backoff:
+    408, 429, 500, 502, 503, and 504.
+
+    **Example**
+
+    ```hot
+    ::atlassian::api/is-retryable-status(429)  // true
+    ::atlassian::api/is-retryable-status(404)  // false
+    ```
+    """
+}
+fn (status: Int): Bool {
+  in(status, RETRY_STATUSES)
+}
+
+is-retryable
+meta {
+    doc: """
+    True when a failed call is worth retrying later: an `HttpError`,
+    `Result.Err` wrapping one, `TokenError` with a transient HTTP status
+    (408, 429, 500, 502, 503, 504), raw `HttpResponse` with one of those
+    statuses, or a transport connection failure. False for successes and
+    permanent errors (400, 401, 403, 404, 409, 422, credential errors).
+
+    **Example**
+
+    ```hot
+    rate err(::atlassian::api/HttpError(::hot::http/HttpResponse({status: 429, headers: {"retry-after": "10"}, body: ""})))
+    ::atlassian::api/is-retryable(rate)  // true
+    ::atlassian::api/is-retryable({id: "10001"})  // false
+    ```
+    """
+}
+fn (error: Result): Bool {
+  payload plain-payload(error)
+  cond {
+    is-str(payload) => { is-connection-failure(payload) }
+    not(is-map(payload)) => { false }
+    is-int(get(payload, "status")) => { is-retryable-status(payload.status) }
+    is-str(get(payload, "message")) => { is-connection-failure(payload.message) }
+    => { false }
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Bodies, path segments, and query strings
+// ---------------------------------------------------------------------------
+
+compact
+meta {
+    doc: """
+    Recursively drop `null` values from Maps and Vectors so POST/PUT/PATCH
+    bodies never send JSON `null` for unset optional fields. Preserves
+    `false`, `0`, `""`, and `{}`.
+
+    **Example**
+
+    ```hot
+    ::atlassian::api/compact({summary: "Bug", priority: null, fields: {done: false, assignee: null}})
+    // {summary: "Bug", fields: {done: false}}
+    ```
+    """
+}
+fn (value: Any): Any {
+  cond {
+    is-map(value) => {
+      raw untype(value)
+      reduce(keys(raw), (acc, k) {
+        v get(raw, k)
+        if(is-null(v), acc, assoc(acc, k, compact(v)))
+      }, {})
+    }
+
+    is-vec(value) => {
+      map(filter(value, is-some), (item) { compact(item) })
+    }
+
+    => { value }
+  }
+}
+
+seg
+meta {
+    doc: """
+    Percent-encode one URL path segment (issue key, project key, page ID,
+    space ID, etc.).
+
+    **Example**
+
+    ```hot
+    ::atlassian::api/seg("PROJ-123")  // "PROJ-123"
+    ::atlassian::api/seg("a/b c")  // "a%2Fb%20c"
+    ```
+    """
+}
+fn (value: Any): Str {
+  ::uri/encode(Str(value))
+}
+
+encode-query-value
+meta {no-doc: true}
+fn (value: Any): Str? {
+  cond {
+    is-null(value) => { null }
+    is-bool(value) => { if(value, "true", "false") }
+    is-vec(value) => {
+      items filter(value, is-some)
+      if(is-empty(items), null, join(map(items, (x) { Str(x) }), ","))
+    }
+    => { Str(value) }
+  }
+}
+
+query-string
+meta {
+    doc: """
+    Encode a Map of query parameters as `"?a=1&b=2"` (or `""` when empty),
+    dropping `null` values and empty Vectors. Keys are sorted for stable
+    output; Vector values are comma-joined (Atlassian's `expand=a,b` and
+    `fields=summary,status` style); values are percent-encoded per RFC 3986.
+
+    **Example**
+
+    ```hot
+    ::atlassian::api/query-string({maxResults: 50, fields: ["summary", "status"], cursor: null})
+    // "?fields=summary%2Cstatus&maxResults=50"
+
+    ::atlassian::api/query-string({})  // ""
+    ```
+    """
+}
+fn (params: Map): Str {
+  raw untype(params)
+  pairs filter(map(sort(keys(raw)), (k) {
+    encoded encode-query-value(get(raw, k))
+    if(is-null(encoded), null, `${::uri/encode(Str(k))}=${::uri/encode(encoded)}`)
+  }), is-some)
+  if(is-empty(pairs), "", `?${join(pairs, "&")}`)
+}
+
+with-query
+meta {
+    doc: """
+    Append query parameters to a path or URL (dropping `null` values),
+    handling URLs that already contain a query string.
+
+    **Example**
+
+    ```hot
+    ::atlassian::api/with-query("/rest/api/3/project/search", {startAt: 0, maxResults: 50})
+    // "/rest/api/3/project/search?maxResults=50&startAt=0"
+
+    ::atlassian::api/with-query("/wiki/api/v2/pages?limit=25", {cursor: "abc"})
+    // "/wiki/api/v2/pages?limit=25&cursor=abc"
+    ```
+    """
+}
+fn (url: Str, params: Map): Str {
+  qs query-string(params)
+  cond {
+    eq(qs, "") => { url }
+    contains(url, "?") => { `${url}&${slice(qs, 1, length(qs))}` }
+    => { `${url}${qs}` }
+  }
+}
+
+api-params
+meta {
+    doc: """
+    Strip `atlassian-core` credential and transport keys
+    (`::atlassian::auth/CREDENTIAL_KEYS`) from an `opts` Map, leaving only
+    API parameters.
+
+    **Example**
+
+    ```hot
+    ::atlassian::api/api-params({maxResults: 25, token: "eyJ...", cloud-id: "c1"})  // {maxResults: 25}
+    ```
+    """
+}
+fn (opts: Map): Map {
+  filter-keys(opts, (k) { not(in(k, ::auth/CREDENTIAL_KEYS)) })
+}
+
+credential-opts
+meta {
+    doc: """
+    Keep only `atlassian-core` credential and transport keys
+    (`::atlassian::auth/CREDENTIAL_KEYS`) from an `opts` Map to forward to
+    an underlying request helper.
+
+    **Example**
+
+    ```hot
+    ::atlassian::api/credential-opts({maxResults: 25, cloud-id: "c1"})  // {cloud-id: "c1"}
+    ```
+    """
+}
+fn (opts: Map): Map {
+  filter-keys(opts, (k) { in(k, ::auth/CREDENTIAL_KEYS) })
+}
+
+// ---------------------------------------------------------------------------
+// Request building and transport
+// ---------------------------------------------------------------------------
+
+is-full-url
+meta {no-doc: true}
+fn (path: Str): Bool {
+  or(starts-with(path, "https://"), starts-with(path, "http://"))
+}
+
+url-parts
+meta {no-doc: true}
+fn (url: Str): Map? {
+  m ::re/capture(lowercase(url), "^(https?)://([a-z0-9.-]+|\\[[0-9a-f:.]+\\])(?::[0-9]+)?(?:[/?#]|$)")
+  if(is-map(m), {scheme: first(m.groups), host: last(m.groups)}, null)
+}
+
+may-receive-credentials
+meta {
+    doc: """
+    True when a full URL may safely receive Atlassian credentials (pure):
+    exact host match against `base-url` over `https` (or `http` only when
+    `base-url` itself uses `http` for local testing). Rejects mismatched
+    hosts, userinfo, and backslash tricks.
+
+    **Example**
+
+    ```hot
+    ::atlassian::api/may-receive-credentials("https://acme.atlassian.net/wiki/api/v2/pages", "https://acme.atlassian.net")  // true
+    ::atlassian::api/may-receive-credentials("https://evil.example/wiki/api/v2/pages", "https://acme.atlassian.net")  // false
+    ```
+    """
+}
+fn (url: Str, base-url: Str): Bool {
+  target url-parts(url)
+  root url-parts(base-url)
+  cond {
+    or(is-null(target), is-null(root)) => { false }
+    ne(target.host, root.host) => { false }
+    => { or(eq(target.scheme, "https"), eq(root.scheme, "http")) }
+  }
+}
+
+resolve-url
+meta {no-doc: true}
+fn (base-url: Str, path: Str, query: Map): Str {
+  joined cond {
+    is-full-url(path) => { path }
+    starts-with(path, "/") => { `${base-url}${path}` }
+    => { `${base-url}/${path}` }
+  }
+
+  with-query(joined, query)
+}
+
+build-request
+meta {
+    doc: """
+    Build an outgoing `HttpRequest` without sending it (pure). Map and Vec
+    bodies are recursively compacted (dropping `null`) and JSON-encoded with
+    `Content-Type: application/json`; non-empty `Str` and `Bytes` bodies
+    are sent verbatim; `null` or `""` sends no body. Caller `headers` win
+    over defaults.
+
+    **Example**
+
+    ```hot
+    req ::atlassian::api/build-request("post", "https://acme.atlassian.net/rest/api/3/issue", {Authorization: "Bearer tok"}, {fields: {summary: "Fix", note: null}})
+    req.method  // "POST"
+    req.body  // "{\"fields\":{\"summary\":\"Fix\"}}"
+    ```
+    """
+}
+fn (method: Str, url: Str, headers: Map, body: Any): HttpRequest {
+  no-body or(is-null(body), and(is-str(body), is-empty(body)))
+  is-raw or(is-str(body), is-bytes(body))
+  encoded-body cond {
+    no-body => { "" }
+    is-raw => { body }
+    => { to-json(compact(untype(body))) }
+  }
+
+  default-headers if(or(no-body, is-raw), {Accept: "application/json"}, {Accept: "application/json", Content-Type: "application/json"})
+  HttpRequest({
+    method: uppercase(method),
+    url: url,
+    headers: {...default-headers, ...headers},
+    body: encoded-body
+  })
+}
+
+response-body
+meta {no-doc: true}
+fn (body: Any): Any {
+  cond {
+    and(is-str(body), is-empty(trim(body))) => { null }
+    => { body }
+  }
+}
+
+unwrap
+meta {
+    doc: """
+    Unwrap an `HttpResponse` (or `Result.Err`): returns the decoded body on
+    2xx (`null` for empty 204 responses), passes through transport/auth
+    errors, and converts non-2xx responses into `Err(HttpError)`.
+
+    **Example**
+
+    ```hot
+    ::atlassian::api/unwrap(::hot::http/HttpResponse({status: 200, headers: {}, body: {key: "PROJ-1"}}))  // {key: "PROJ-1"}
+    ::atlassian::api/unwrap(::hot::http/HttpResponse({status: 204, headers: {}, body: ""}))  // null
+    ```
+    """
+}
+fn (response: Result): Any {
+  cond {
+    is-err(response) => { response }
+    is-ok-response(response) => { response-body(response.body) }
+    => { err(HttpError(response)) }
+  }
+}
+
+send
+meta {
+    doc: """
+    Send one authenticated request to an Atlassian Cloud product (`"jira"`,
+    `"confluence"`, etc.) and return the raw `HttpResponse` (non-2xx
+    included), or `Err` on credential or transport failure. Never silently
+    retries; evicts a stale cached refresh token on HTTP 401 so a subsequent
+    call fetches a fresh token.
+
+    **Example**
+
+    ```hot
+    res ::atlassian::api/send("jira", "GET", "/rest/api/3/myself", {}, null, {})
+    res.status
+    ```
+    """
+}
+fn
+(product: Str, method: Str, path: Str, query: Map, body: Any): HttpResponse {
+  send(product, method, path, query, body, {})
+},
+(product: Str, method: Str, path: Str, query: Map, body: Any, opts: Map): HttpResponse {
+  creds ::auth/resolve(opts)
+  cond {
+    is-err(creds) => { creds }
+    => {
+      base ::auth/product-base-url(creds, product)
+      cond {
+        is-err(base) => { base }
+
+        and(is-full-url(path), not(may-receive-credentials(path, base))) => {
+          err(::auth/token-error(`atlassian: refusing to send credentials to ${path}; full URLs must match the resolved Atlassian base host`))
+        }
+
+        => {
+          auth-meta ::auth/auth-headers-with-meta(creds)
+          cond {
+            is-err(auth-meta) => { auth-meta }
+            => {
+              caller-headers or(get(opts, "headers"), {})
+              target resolve-url(base, path, query)
+              req build-request(method, target, {...auth-meta.headers, ...caller-headers}, body)
+              response http-request(req)
+              if(and(auth-meta.cached, not(is-err(response)), eq(response.status, 401)), ::auth/evict-token(get(auth-meta, "cache-key")))
+              response
+            }
+          }
+        }
+      }
+    }
+  }
+}
+
+request
+meta {
+    doc: """
+    Low-level escape hatch for any Atlassian Cloud REST endpoint: sends an
+    authenticated request for `product` (`"jira"` or `"confluence"`) and
+    unwraps the response (decoded JSON on 2xx, `null` on empty 204, or
+    `Err(HttpError)`).
+
+    **Example**
+
+    ```hot
+    me ::atlassian::api/request("jira", "GET", "/rest/api/3/myself")
+    spaces ::atlassian::api/request("confluence", "GET", "/wiki/api/v2/spaces", {limit: 25}, null, {})
+    ```
+    """
+}
+fn
+(product: Str, method: Str, path: Str): Any {
+  request(product, method, path, {}, null, {})
+},
+(product: Str, method: Str, path: Str, opts: Map): Any {
+  request(product, method, path, {}, null, opts)
+},
+(product: Str, method: Str, path: Str, query: Map, body: Any): Any {
+  request(product, method, path, query, body, {})
+},
+(product: Str, method: Str, path: Str, query: Map, body: Any, opts: Map): Any {
+  unwrap(send(product, method, path, query, body, opts))
+}
+
+get-json
+meta {
+    doc: """
+    Send an authenticated `GET` request for `product` and return decoded
+    JSON (or `Err(HttpError)`).
+
+    **Example**
+
+    ```hot
+    me ::atlassian::api/get-json("jira", "/rest/api/3/myself")
+    pages ::atlassian::api/get-json("confluence", "/wiki/api/v2/pages", {limit: 25}, {})
+    ```
+    """
+}
+fn
+(product: Str, path: Str): Any {
+  request(product, "GET", path, {}, null, {})
+},
+(product: Str, path: Str, query: Map): Any {
+  request(product, "GET", path, query, null, {})
+},
+(product: Str, path: Str, query: Map, opts: Map): Any {
+  request(product, "GET", path, query, null, opts)
+}
+
+post-json
+meta {
+    doc: """
+    Send an authenticated `POST` request with a compacted JSON body for
+    `product` and return decoded JSON (or `Err(HttpError)`).
+
+    **Example**
+
+    ```hot
+    issue ::atlassian::api/post-json("jira", "/rest/api/3/issue", {fields: {project: {key: "ENG"}, summary: "Ship core"}})
+    ```
+    """
+}
+fn
+(product: Str, path: Str, body: Any): Any {
+  request(product, "POST", path, {}, body, {})
+},
+(product: Str, path: Str, body: Any, opts: Map): Any {
+  request(product, "POST", path, {}, body, opts)
+},
+(product: Str, path: Str, query: Map, body: Any, opts: Map): Any {
+  request(product, "POST", path, query, body, opts)
+}
+
+put-json
+meta {
+    doc: """
+    Send an authenticated `PUT` request with a compacted JSON body for
+    `product` and return decoded JSON (`null` on 204, or `Err(HttpError)`).
+
+    **Example**
+
+    ```hot
+    ::atlassian::api/put-json("jira", "/rest/api/3/issue/ENG-1", {fields: {summary: "Updated"}})
+    ```
+    """
+}
+fn
+(product: Str, path: Str, body: Any): Any {
+  request(product, "PUT", path, {}, body, {})
+},
+(product: Str, path: Str, body: Any, opts: Map): Any {
+  request(product, "PUT", path, {}, body, opts)
+},
+(product: Str, path: Str, query: Map, body: Any, opts: Map): Any {
+  request(product, "PUT", path, query, body, opts)
+}
+
+patch-json
+meta {
+    doc: """
+    Send an authenticated `PATCH` request with a compacted JSON body for
+    `product` and return decoded JSON (`null` on 204, or `Err(HttpError)`).
+
+    **Example**
+
+    ```hot
+    ::atlassian::api/patch-json("jira", "/rest/api/3/issue/ENG-1", {fields: {summary: "Patched"}})
+    ```
+    """
+}
+fn
+(product: Str, path: Str, body: Any): Any {
+  request(product, "PATCH", path, {}, body, {})
+},
+(product: Str, path: Str, body: Any, opts: Map): Any {
+  request(product, "PATCH", path, {}, body, opts)
+},
+(product: Str, path: Str, query: Map, body: Any, opts: Map): Any {
+  request(product, "PATCH", path, query, body, opts)
+}
+
+delete-json
+meta {
+    doc: """
+    Send an authenticated `DELETE` request for `product` and return decoded
+    JSON (`null` on 204, or `Err(HttpError)`).
+
+    **Example**
+
+    ```hot
+    ::atlassian::api/delete-json("confluence", "/wiki/api/v2/pages/12345")
+    ```
+    """
+}
+fn
+(product: Str, path: Str): Any {
+  request(product, "DELETE", path, {}, null, {})
+},
+(product: Str, path: Str, query: Map): Any {
+  request(product, "DELETE", path, query, null, {})
+},
+(product: Str, path: Str, query: Map, opts: Map): Any {
+  request(product, "DELETE", path, query, null, opts)
+}
+
+get-bytes
+meta {
+    doc: """
+    Send an authenticated `GET` request for a binary endpoint (such as a
+    Jira or Confluence attachment download) and return the raw `Bytes` body
+    on 2xx, or `Err(HttpError)`.
+
+    **Example**
+
+    ```hot
+    data ::atlassian::api/get-bytes("jira", "/rest/api/3/attachment/content/10001")
+    ```
+    """
+}
+fn
+(product: Str, path: Str): Bytes {
+  get-bytes(product, path, {}, {})
+},
+(product: Str, path: Str, query: Map): Bytes {
+  get-bytes(product, path, query, {})
+},
+(product: Str, path: Str, query: Map, opts: Map): Bytes {
+  existing or(get(opts, "headers"), {})
+  headers {Accept: "*/*", ...existing}
+  response send(product, "GET", path, query, null, {...opts, headers: headers})
+  cond {
+    is-err(response) => { response }
+    is-ok-response(response) => { or(response.body-bytes, Bytes("")) }
+    => { err(HttpError(response)) }
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Pagination: Jira startAt/maxResults/total/isLast & Confluence/Jira cursors
+// ---------------------------------------------------------------------------
+
+collect-start-at-loop
+meta {no-doc: true}
+fn (fetch: Fn, items-key: Str, limit: Int?, start-at: Int, acc: Vec, pages: Int): Vec {
+  page fetch(start-at)
+  cond {
+    is-err(page) => { page }
+    => {
+      items if(is-map(page), or(get(page, items-key), []), [])
+      all concat(acc, items)
+      page-start or(::auth/parse-int(if(is-map(page), get(page, "startAt"), null)), start-at)
+      next-start add(page-start, length(items))
+      total if(is-map(page), ::auth/parse-int(get(page, "total")), null)
+      max-results if(is-map(page), ::auth/parse-int(get(page, "maxResults")), null)
+      is-last if(is-map(page), get(page, "isLast"), null)
+      cond {
+        and(is-some(limit), gte(length(all), or(limit, 0))) => { slice(all, 0, max(or(limit, 0), 0)) }
+        is-empty(items) => { all }
+        eq(is-last, true) => { all }
+        and(is-some(total), gte(next-start, or(total, 0))) => { all }
+        and(is-null(is-last), is-null(total), is-some(max-results), lt(length(items), or(max-results, 0))) => { all }
+        gte(pages, MAX_PAGES) => { all }
+        => { collect-start-at-loop(fetch, items-key, limit, next-start, all, add(pages, 1)) }
+      }
+    }
+  }
+}
+
+collect-start-at
+meta {
+    doc: """
+    Collect items across offset-paginated Jira Cloud pages (`startAt`,
+    `maxResults`, `total`, `isLast`). `fetch` is `(start-at: Int) -> Map`
+    returning one decoded page, and `items-key` names the result array
+    (`"values"`, `"issues"`, `"comments"`, `"worklogs"`, ...). Stops at
+    `limit` items when provided (`null` collects all pages), or immediately
+    propagates the first failing page's `Err`.
+
+    **Example**
+
+    ```hot
+    projects ::atlassian::api/collect-start-at((start) {
+      ::atlassian::api/get-json("jira", "/rest/api/3/project/search", {startAt: start, maxResults: 50})
+    }, "values", 200)
+    ```
+    """
+}
+fn
+(fetch: Fn, items-key: Str): Vec {
+  collect-start-at(fetch, items-key, null)
+},
+(fetch: Fn, items-key: Str, limit: Int?): Vec {
+  cond {
+    and(is-some(limit), lte(or(limit, 0), 0)) => { [] }
+    => { collect-start-at-loop(fetch, items-key, limit, 0, [], 1) }
+  }
+}
+
+parse-link-next
+meta {
+    doc: """
+    Extract the URL for `rel="next"` from an HTTP `Link` header (Confluence
+    v2 pagination), or `null` when absent.
+
+    **Example**
+
+    ```hot
+    ::atlassian::api/parse-link-next("<https://acme.atlassian.net/wiki/api/v2/pages?cursor=abc>; rel=\"next\"")
+    // "https://acme.atlassian.net/wiki/api/v2/pages?cursor=abc"
+    ```
+    """
+}
+fn (link-header: Any): Str? {
+  cond {
+    ::auth/is-blank-value(link-header) => { null }
+    => {
+      m ::re/capture(Str(link-header), "<([^>]+)>\\s*;[^,]*\\brel=\"?next\"?")
+      if(is-map(m), first(m.groups), null)
+    }
+  }
+}
+
+extract-cursor
+meta {
+    doc: """
+    Extract the decoded `cursor` query parameter from a Confluence v2
+    `Link` header URL or `_links.next` relative path, or `null` when absent.
+
+    **Example**
+
+    ```hot
+    ::atlassian::api/extract-cursor("/wiki/api/v2/pages?limit=25&cursor=eyJpZCI6MX0%3D")
+    // "eyJpZCI6MX0="
+    ```
+    """
+}
+fn (next-url: Any): Str? {
+  cond {
+    ::auth/is-blank-value(next-url) => { null }
+    => {
+      s Str(next-url)
+      cond {
+        not(contains(s, "?")) => { null }
+        => {
+          after-q last(split(s, "?"))
+          qs first(split(after-q, "#"))
+          params ::uri/decode-query(qs)
+          val if(is-map(params), get(params, "cursor"), null)
+          if(::auth/is-blank-value(val), null, Str(val))
+        }
+      }
+    }
+  }
+}
+
+cursor-from-url-or-raw
+meta {no-doc: true}
+fn (next-url: Str?): Str? {
+  cond {
+    ::auth/is-blank-value(next-url) => { null }
+    => {
+      c extract-cursor(next-url)
+      or(c, trim(Str(next-url)))
+    }
+  }
+}
+
+next-cursor
+meta {
+    doc: """
+    Extract the next pagination cursor from either:
+    - an `HttpResponse` carrying a `Link: <...>; rel="next"` header
+    - a Jira `/rest/api/3/search/jql` response (`nextPageToken`, stopping when `isLast: true`)
+    - a Confluence v2 response (`_links.next`, extracting its `cursor` parameter)
+
+    Returns `null` on the last page.
+
+    **Example**
+
+    ```hot
+    ::atlassian::api/next-cursor({results: [1], _links: {next: "/wiki/api/v2/pages?limit=1&cursor=c2"}})  // "c2"
+    ::atlassian::api/next-cursor({issues: [1], nextPageToken: "tok2", isLast: false})  // "tok2"
+    ::atlassian::api/next-cursor({issues: [1], nextPageToken: "tok2", isLast: true})  // null
+    ```
+    """
+}
+fn (page: Any): Str? {
+  cond {
+    not(is-map(page)) => { null }
+    => {
+      is-http and(is-int(get(page, "status")), is-map(get(page, "headers")))
+      from-link if(is-http, cursor-from-url-or-raw(parse-link-next(header-value(get(page, "headers"), "link"))), null)
+      body if(and(is-http, is-map(get(page, "body"))), get(page, "body"), page)
+      links if(is-map(get(body, "_links")), get(body, "_links"), null)
+      next-token get(body, "nextPageToken")
+      next-link if(is-map(links), get(links, "next"), null)
+      cond {
+        is-some(from-link) => { from-link }
+        eq(get(body, "isLast"), true) => { null }
+        not(::auth/is-blank-value(next-token)) => { trim(Str(next-token)) }
+        not(::auth/is-blank-value(next-link)) => { cursor-from-url-or-raw(Str(next-link)) }
+        => { null }
+      }
+    }
+  }
+}
+
+collect-cursor-loop
+meta {no-doc: true}
+fn (fetch: Fn, items-key: Str, limit: Int?, cursor: Str?, acc: Vec, pages: Int): Vec {
+  page fetch(cursor)
+  cond {
+    is-err(page) => { page }
+    => {
+      is-http and(is-map(page), is-int(get(page, "status")), is-map(get(page, "body")))
+      body if(is-http, get(page, "body"), page)
+      items if(is-map(body), or(get(body, items-key), []), [])
+      all concat(acc, items)
+      next next-cursor(page)
+      cond {
+        and(is-some(limit), gte(length(all), or(limit, 0))) => { slice(all, 0, max(or(limit, 0), 0)) }
+        is-null(next) => { all }
+        eq(next, cursor) => { all }
+        gte(pages, MAX_PAGES) => { all }
+        => { collect-cursor-loop(fetch, items-key, limit, next, all, add(pages, 1)) }
+      }
+    }
+  }
+}
+
+collect-cursor
+meta {
+    doc: """
+    Collect items across cursor-paginated Atlassian pages: supports
+    Confluence v2's `Link` header and `_links.next` cursors as well as
+    Jira's `nextPageToken` / `isLast` pagination. `fetch` is
+    `(cursor: Str?) -> Map | HttpResponse` (`null` on the first page), and
+    `items-key` names the result array (`"results"`, `"issues"`, ...).
+    Stops at `limit` items when provided (`null` collects all pages), or
+    immediately propagates the first failing page's `Err`.
+
+    **Example**
+
+    ```hot
+    pages ::atlassian::api/collect-cursor((cursor) {
+      ::atlassian::api/get-json("confluence", "/wiki/api/v2/pages", {limit: 50, cursor: cursor})
+    }, "results", 200)
+    ```
+    """
+}
+fn
+(fetch: Fn, items-key: Str): Vec {
+  collect-cursor(fetch, items-key, null)
+},
+(fetch: Fn, items-key: Str, limit: Int?): Vec {
+  cond {
+    and(is-some(limit), lte(or(limit, 0), 0)) => { [] }
+    => { collect-cursor-loop(fetch, items-key, limit, null, [], 1) }
+  }
+}

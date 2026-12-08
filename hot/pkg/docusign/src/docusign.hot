@@ -1,0 +1,138 @@
+::docusign ns
+meta {
+    doc: """
+    DocuSign eSignature REST API v2.1 bindings for Hot: OAuth 2.0
+    Authorization Code / Refresh Token and JWT Grant authentication with
+    `/oauth/userinfo` account discovery, envelopes, document metadata and
+    raw PDF downloads (individual, combined, and Certificate of
+    Completion), recipients, audit events, templates, and Connect
+    HMAC-SHA256 webhook verification.
+
+    - `::docusign::auth` — `resolve`, `resolve-from`, `build-jwt-assertion`,
+      `jwt-token`, `oauth-authorize-url`, `exchange-code`, `refresh-token`,
+      `userinfo`, `default-account`, `session`
+    - `::docusign::api` — `HttpError`, `is-retryable`, `retry-after`,
+      `rate-limit`, `compact`, `query-string`, `seg`, `build-request`,
+      `send`, `get-bytes`, `call`, `collect-envelopes`
+    - `::docusign::envelopes` — `list-envelopes`, `list-all-envelopes`,
+      `get-envelope`, `create-envelope`, `update-envelope`,
+      `void-envelope`, `list-documents`, `download-document`,
+      `download-combined-pdf`, `download-certificate`, `list-recipients`,
+      `list-audit-events`, `list-templates`, `get-template`
+    - `::docusign::webhooks` — `verify-request`, `verify-signature`,
+      `construct-event`, `parse-event`, `dedupe-key`
+
+    **Setup**: configure ONE auth flow in Context Variables, or pass
+    credentials per call in a trailing `opts` Map:
+
+    | Flow | Context variables |
+    |---|---|
+    | Access token | `docusign.access-token` (+ `docusign.account-id`, `docusign.base-uri` or discovered via `/oauth/userinfo`) |
+    | Refresh token | `docusign.integration-key`, `docusign.refresh-token` (+ `docusign.client-secret` for confidential apps) |
+    | JWT Grant | `docusign.integration-key`, `docusign.user-id`, `docusign.private-key` (RSA PEM) |
+
+    Set `docusign.env` to `"demo"` (default, `account-d.docusign.com`) or
+    `"production"` (`account.docusign.com`), and `docusign.webhook.secret`
+    for Connect webhooks.
+
+    **Quick start**
+
+    ```hot
+    ::env ::docusign::envelopes
+
+    created ::env/create-envelope({
+      templateId: "tpl-123",
+      emailSubject: "Please sign the NDA",
+      status: "sent",
+      templateRoles: [{roleName: "Signer", name: "Ada Lovelace", email: "ada@example.com"}]
+    })
+
+    // Download the signed combined PDF with Certificate of Completion
+    pdf ::env/download-combined-pdf(created.envelopeId, {certificate: true})
+    ```
+    """
+}
+
+// ---------------------------------------------------------------------------
+// Constants
+// ---------------------------------------------------------------------------
+
+ENVIRONMENTS
+meta {
+    doc: """
+    DocuSign auth hosts and default REST base URIs by environment (`demo`
+    or `production`).
+
+    **Example**
+
+    ```hot
+    envs ::docusign/ENVIRONMENTS
+    envs.demo.auth-host  // "account-d.docusign.com"
+    envs.production.auth-host  // "account.docusign.com"
+    ```
+    """
+}
+
+::docusign::auth/ENVIRONMENTS
+
+DEFAULT_ENV
+meta {
+    doc: """Default DocuSign environment when `docusign.env` is unset: `"demo"`."""
+}
+
+::docusign::auth/DEFAULT_ENV
+
+API_VERSION
+meta {
+    doc: """DocuSign eSignature REST API version targeted by this package: `"v2.1"`."""
+}
+
+::docusign::api/API_VERSION
+
+// ---------------------------------------------------------------------------
+// Top-level re-exports
+// ---------------------------------------------------------------------------
+
+// Auth
+resolve ::docusign::auth/resolve
+resolve-from ::docusign::auth/resolve-from
+build-jwt-assertion ::docusign::auth/build-jwt-assertion
+jwt-token ::docusign::auth/jwt-token
+oauth-authorize-url ::docusign::auth/oauth-authorize-url
+exchange-code ::docusign::auth/exchange-code
+refresh-token ::docusign::auth/refresh-token
+userinfo ::docusign::auth/userinfo
+default-account ::docusign::auth/default-account
+session ::docusign::auth/session
+
+// API & transport
+HttpError ::docusign::api/HttpError
+call ::docusign::api/call
+send ::docusign::api/send
+get-bytes ::docusign::api/get-bytes
+is-retryable ::docusign::api/is-retryable
+retry-after ::docusign::api/retry-after
+rate-limit ::docusign::api/rate-limit
+collect-envelopes ::docusign::api/collect-envelopes
+
+// Envelopes, documents, recipients, audit events & templates
+list-envelopes ::docusign::envelopes/list-envelopes
+list-all-envelopes ::docusign::envelopes/list-all-envelopes
+get-envelope ::docusign::envelopes/get-envelope
+create-envelope ::docusign::envelopes/create-envelope
+update-envelope ::docusign::envelopes/update-envelope
+void-envelope ::docusign::envelopes/void-envelope
+list-documents ::docusign::envelopes/list-documents
+download-document ::docusign::envelopes/download-document
+download-combined-pdf ::docusign::envelopes/download-combined-pdf
+download-certificate ::docusign::envelopes/download-certificate
+list-recipients ::docusign::envelopes/list-recipients
+list-audit-events ::docusign::envelopes/list-audit-events
+list-templates ::docusign::envelopes/list-templates
+get-template ::docusign::envelopes/get-template
+
+// Connect webhooks
+verify-request ::docusign::webhooks/verify-request
+construct-event ::docusign::webhooks/construct-event
+parse-event ::docusign::webhooks/parse-event
+dedupe-key ::docusign::webhooks/dedupe-key

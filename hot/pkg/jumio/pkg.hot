@@ -1,0 +1,17 @@
+::hot::pkg ns
+
+hot.pkg.jumio {
+  name: "hot.dev/jumio",
+  version: "0.1.0",
+  hot-min-version: "3.0.2",
+  description: "Jumio Identity Verification (KYX Platform & Retrieval API) bindings for Hot: regional OAuth 2.0 client credentials with HTTP Basic token exchange and per-run caching (US amer-1, EU emea-1, SG apac-1), accounts and workflow executions, status polling, binary credential part downloads as Bytes, decision normalization, callback verification and deduplication, and PII-redacted HttpError handling.",
+  author: "Hot Dev",
+  email: "support@hot.dev",
+  license: "Apache-2.0",
+  tags: ["compliance"],
+  deps: {
+    "hot.dev/oauth2": "0.2.2"
+  },
+  src-paths: ["src/"],
+  test-paths: ["test/"]
+}

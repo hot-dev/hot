@@ -1,0 +1,210 @@
+::jira::test::service-desk ns
+meta ["test"]
+
+::sd ::jira::service-desk
+
+test-jsm-pagination-collect-pages
+meta ["test"] fn () {
+  pages {
+    "0": {size: 2, start: 0, limit: 2, isLastPage: false, values: [{issueKey: "CHG-1"}, {issueKey: "CHG-2"}]},
+    "2": {size: 2, start: 2, limit: 2, isLastPage: false, values: [{issueKey: "CHG-3"}, {issueKey: "CHG-4"}]},
+    "4": {size: 1, start: 4, limit: 2, isLastPage: true, values: [{issueKey: "CHG-5"}]}
+  }
+
+  fetch (start) { get(pages, Str(start)) }
+  assert-eq(["CHG-1", "CHG-2", "CHG-3", "CHG-4", "CHG-5"], map(::sd/collect-pages(fetch), %.issueKey))
+  assert-eq(["CHG-1", "CHG-2", "CHG-3"], map(::sd/collect-pages(fetch, 3), %.issueKey))
+  assert-eq([], ::sd/collect-pages(fetch, 0))
+
+  // Fallback stop when isLastPage is omitted and returned page is shorter than limit
+  short-pages {
+    "0": {start: 0, limit: 3, values: [{id: "a"}, {id: "b"}]}
+  }
+
+  assert-eq(["a", "b"], map(::sd/collect-pages((s) { get(short-pages, Str(s)) }), %.id))
+
+  // Propagates error on failing page
+  failing (start) {
+    if(eq(start, 0), {start: 0, limit: 1, isLastPage: false, values: [{id: "1"}]}, err("atlassian: HTTP 500: boom"))
+  }
+
+  failed ::sd/collect-pages(failing)
+  assert(is-err(failed))
+  assert(contains(err-message(failed), "boom"))
+}
+
+test-service-desk-and-request-builders
+meta ["test"] fn () {
+  // Service desks
+  desks ::sd/list-service-desks-request({start: 0, limit: 25, token: "t"})
+  assert-eq("GET", desks.method)
+  assert-eq("/rest/servicedeskapi/servicedesk", desks.path)
+  assert-eq({start: 0, limit: 25}, desks.query)
+
+  // Request types
+  rts ::sd/list-request-types-request(1, {searchQuery: "Change", limit: 20})
+  assert-eq("GET", rts.method)
+  assert-eq("/rest/servicedeskapi/servicedesk/1/requesttype", rts.path)
+  assert-eq({searchQuery: "Change", limit: 20}, rts.query)
+  assert(is-err(::sd/list-request-types-request("  ")))
+
+  // List requests
+  lr ::sd/list-requests-request({
+    serviceDeskId: "1",
+    approvalStatus: "MY_PENDING_APPROVAL",
+    requestStatus: "OPEN_REQUESTS",
+    expand: ["status"],
+    unused: null
+  })
+  assert-eq("GET", lr.method)
+  assert-eq("/rest/servicedeskapi/request", lr.path)
+  assert-eq({serviceDeskId: "1", approvalStatus: "MY_PENDING_APPROVAL", requestStatus: "OPEN_REQUESTS", expand: ["status"]}, lr.query)
+
+  // Get request
+  gr ::sd/get-request-request("CHG-42", {expand: ["status", "sla"]})
+  assert-eq("GET", gr.method)
+  assert-eq("/rest/servicedeskapi/request/CHG-42", gr.path)
+  assert-eq({expand: ["status", "sla"]}, gr.query)
+  assert(is-err(::sd/get-request-request("")))
+
+  // Create request
+  cr ::sd/create-request-request({
+    serviceDeskId: 1,
+    requestTypeId: 10,
+    requestFieldValues: {summary: "Deploy billing v2.4", description: "Standard change", customfield_1: null},
+    raiseOnBehalfOf: null,
+    requestParticipants: ["acc-1", null]
+  })
+  assert-eq("POST", cr.method)
+  assert-eq("/rest/servicedeskapi/request", cr.path)
+  assert-eq("1", cr.body.serviceDeskId)
+  assert-eq("10", cr.body.requestTypeId)
+  assert-eq({summary: "Deploy billing v2.4", description: "Standard change"}, cr.body.requestFieldValues)
+  assert-eq(["acc-1"], cr.body.requestParticipants)
+  assert(not(in("raiseOnBehalfOf", keys(cr.body))))
+
+  assert(is-err(::sd/create-request-request({requestTypeId: "10", requestFieldValues: {}})))
+  assert(is-err(::sd/create-request-request({serviceDeskId: "1", requestFieldValues: {}})))
+  assert(is-err(::sd/create-request-request({serviceDeskId: "1", requestTypeId: "10"})))
+}
+
+test-approvals-and-request-comments-builders
+meta ["test"] fn () {
+  assert-eq(["approve", "decline"], ::sd/APPROVAL_DECISIONS)
+
+  la ::sd/list-approvals-request("CHG-42", {start: 0, limit: 10})
+  assert-eq("GET", la.method)
+  assert-eq("/rest/servicedeskapi/request/CHG-42/approval", la.path)
+  assert-eq({start: 0, limit: 10}, la.query)
+  assert(is-err(::sd/list-approvals-request("")))
+  assert(is-err(::sd/list-all-approvals("")))
+  assert-eq([], ::sd/list-all-approvals("CHG-42", 0))
+  assert-eq([], ::sd/list-all-approvals("CHG-42", {limit: 0, page-size: 10}))
+
+  ga ::sd/get-approval-request("CHG-42", 5)
+  assert-eq("GET", ga.method)
+  assert-eq("/rest/servicedeskapi/request/CHG-42/approval/5", ga.path)
+  assert(is-err(::sd/get-approval-request("CHG-42", "")))
+
+  // Answer approval validates decision strictly
+  aa-ok ::sd/answer-approval-request("CHG-42", "5", "approve")
+  assert-eq("POST", aa-ok.method)
+  assert-eq("/rest/servicedeskapi/request/CHG-42/approval/5", aa-ok.path)
+  assert-eq({decision: "approve"}, aa-ok.body)
+
+  aa-case ::sd/answer-approval-request("CHG-42", 5, "  DECLINE ")
+  assert-eq({decision: "decline"}, aa-case.body)
+
+  aa-bad ::sd/answer-approval-request("CHG-42", "5", "maybe")
+  assert(is-err(aa-bad))
+  assert(contains(err-message(aa-bad), "approve"))
+  assert(is-err(::sd/answer-approval-request("", "5", "approve")))
+  assert(is-err(::sd/answer-approval-request("CHG-42", "", "approve")))
+
+  // Request comments preserve boolean false (never dropped by compact!)
+  lrc ::sd/list-request-comments-request("CHG-42", {public: true, internal: false, limit: 25})
+  assert-eq("GET", lrc.method)
+  assert-eq("/rest/servicedeskapi/request/CHG-42/comment", lrc.path)
+  assert-eq({public: true, internal: false, limit: 25}, lrc.query)
+
+  arc-default ::sd/add-request-comment-request("CHG-42", "Customer update")
+  assert-eq("POST", arc-default.method)
+  assert-eq("/rest/servicedeskapi/request/CHG-42/comment", arc-default.path)
+  assert-eq({body: "Customer update", public: true}, arc-default.body)
+
+  arc-internal ::sd/add-request-comment-request("CHG-42", "Internal audit note", false)
+  assert-eq({body: "Internal audit note", public: false}, arc-internal.body)
+
+  assert(is-err(::sd/add-request-comment-request("CHG-42", "   ")))
+  assert(is-err(::sd/add-request-comment-request("", "Hi")))
+  assert(is-err(::sd/add-request-comment("CHG-42", "Hi", {public: "yes"})))
+
+  // Credential guardrail fails locally before HTTP
+  bad-creds ::sd/list-requests({token: ""})
+  assert(is-err(bad-creds))
+  assert(contains(err-message(bad-creds), "token"))
+}
+
+test-parse-approval-normalizer
+meta ["test"] fn () {
+  raw-pending {
+    id: "5",
+    name: "Change Advisory Board Approval",
+    finalDecision: "pending",
+    canAnswerApproval: true,
+    createdDate: {iso8601: "2026-06-06T12:00:00.000Z", epochMillis: 1780747200000},
+    approvers: [
+      {
+        approver: {accountId: "acc-1", displayName: "Ada Lovelace", emailAddress: "ada@example.com", active: true},
+        approverDecision: "approved"
+      },
+      {
+        approver: {accountId: "acc-2", displayName: "Grace Hopper", emailAddress: "grace@example.com", active: true},
+        approverDecision: "pending"
+      }
+    ],
+    _links: {self: "https://acme.atlassian.net/rest/servicedeskapi/request/CHG-42/approval/5"}
+  }
+
+  norm ::sd/parse-approval(raw-pending)
+  assert-eq("5", norm.id)
+  assert-eq("Change Advisory Board Approval", norm.name)
+  assert-eq("pending", norm.decision)
+  assert-eq("pending", get(norm, "final-decision"))
+  assert(get(norm, "is-pending"))
+  assert(not(get(norm, "is-approved")))
+  assert(not(get(norm, "is-declined")))
+  assert(get(norm, "can-answer"))
+  assert-eq("2026-06-06T12:00:00.000Z", get(norm, "created-at"))
+  assert-eq(1780747200000, get(norm, "created-epoch-ms"))
+  assert(is-null(get(norm, "completed-at")))
+  assert-eq(2, length(norm.approvers))
+  assert-eq(1, length(get(norm, "pending-approvers")))
+  assert-eq("acc-2", get(first(get(norm, "pending-approvers")), "account-id"))
+  assert-eq("https://acme.atlassian.net/rest/servicedeskapi/request/CHG-42/approval/5", get(norm, "self-url"))
+
+  // Completed declined approval with Server/DC approver key fallback
+  raw-declined {
+    id: "6",
+    name: "Security Sign-off",
+    finalDecision: "DECLINED",
+    canAnswerApproval: false,
+    completedDate: {iso8601: "2026-06-06T12:15:00.000Z", epochMillis: 1780748100000},
+    approvers: [{approver: {key: "JIRAUSER100", displayName: "SecOps"}, approverDecision: "DECLINED"}]
+  }
+
+  dec ::sd/parse-approval(raw-declined)
+  assert-eq("declined", dec.decision)
+  assert(get(dec, "is-declined"))
+  assert(not(get(dec, "can-answer")))
+  assert-eq("2026-06-06T12:15:00.000Z", get(dec, "completed-at"))
+  assert-eq(1780748100000, get(dec, "completed-epoch-ms"))
+  assert-eq("JIRAUSER100", get(first(dec.approvers), "account-id"))
+  assert-eq([], get(dec, "pending-approvers"))
+
+  // Null / malformed input is safe
+  empty ::sd/parse-approval(null)
+  assert(is-null(empty.id))
+  assert(not(get(empty, "is-pending")))
+  assert-eq([], empty.approvers)
+}

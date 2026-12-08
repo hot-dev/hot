@@ -1,0 +1,30 @@
+::vanta::integration::ctx ns
+
+::env ::hot::env
+
+// Credentials for the vanta integration suite. Unset environment variables
+// are skipped entirely so absent credentials behave exactly as if never
+// configured.
+::hot::ctx/set(filter-vals({
+    "vanta.access.token": ::env/get("VANTA_ACCESS_TOKEN", ""),
+    "vanta.client.id": ::env/get("VANTA_CLIENT_ID", ""),
+    "vanta.client.secret": ::env/get("VANTA_CLIENT_SECRET", ""),
+    "vanta.scope": ::env/get("VANTA_SCOPE", ""),
+    "vanta.base.url": ::env/get("VANTA_BASE_URL", ""),
+    "vanta.token.url": ::env/get("VANTA_TOKEN_URL", ""),
+}, (v) { not(is-empty(v)) }))
+
+configured
+meta {
+    doc: """True when VANTA_ACCESS_TOKEN or VANTA_CLIENT_ID + VANTA_CLIENT_SECRET are set."""
+}
+fn (): Bool {
+    ::vanta::api/is-configured()
+}
+
+skip
+meta {doc: """Record a skip and pass."""}
+fn (why: Str): Bool {
+    println(`vanta integration: ${why} - skipping`)
+    assert(true, `skipped: ${why}`)
+}

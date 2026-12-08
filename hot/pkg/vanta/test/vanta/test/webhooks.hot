@@ -1,0 +1,144 @@
+::vanta::test::webhooks ns
+meta ["test"]
+
+// Hermetic Svix / Standard Webhooks verification tests using the official
+// Standard Webhooks reference vector.
+
+::time ::hot::time
+::wh ::vanta::webhooks
+
+SECRET "whsec_MfKQ9r8GKYqrTwjUPD8ILPZIo2LaLaSw"
+MSG_ID "msg_p5jXN8AQM9LWM0D4loKWxJek"
+TIMESTAMP "1614265330"
+NOW 1614265330
+PAYLOAD "{\"test\": 2432232314}"
+SIGNATURE "v1,g0hM9SsE+OTPJTGt/tmIKtSyZlE3uFJELVlNIOLJ1OE="
+
+svix-headers fn (sig: Str): Map {
+  {
+    "svix-id": MSG_ID,
+    "svix-timestamp": TIMESTAMP,
+    "svix-signature": sig
+  }
+}
+
+test-decode-secret
+meta ["test"] fn () {
+  key ::wh/decode-secret(SECRET)
+  assert-eq(24, length(key))
+  // Optional prefix and optional padding
+  no-prefix ::wh/decode-secret("MfKQ9r8GKYqrTwjUPD8ILPZIo2LaLaSw")
+  assert-eq(key, no-prefix)
+  unpadded ::wh/decode-secret("whsec_YQ")
+  assert-eq(Bytes("a"), unpadded)
+
+  assert(is-err(::wh/decode-secret("")), "empty secret errs")
+  assert(is-err(::wh/decode-secret("whsec_")), "prefix-only secret errs")
+  assert(is-err(::wh/decode-secret("whsec_not*base64!")), "non-base64 errs")
+}
+
+test-reference-vector-sign-and-verify
+meta ["test"] fn () {
+  assert-eq(SIGNATURE, ::wh/sign(SECRET, MSG_ID, TIMESTAMP, PAYLOAD))
+  assert-eq(SIGNATURE, ::wh/sign(::wh/decode-secret(SECRET), MSG_ID, TIMESTAMP, PAYLOAD))
+
+  assert(::wh/verify-at(svix-headers(SIGNATURE), PAYLOAD, SECRET, 300, NOW), "exact timestamp verifies")
+  assert(::wh/verify-at(svix-headers(SIGNATURE), PAYLOAD, SECRET, 300, add(NOW, 300)), "within +300s verifies")
+  assert(::wh/verify-at(svix-headers(SIGNATURE), PAYLOAD, SECRET, 300, sub(NOW, 300)), "within -300s verifies")
+}
+
+test-standard-and-mixed-case-headers
+meta ["test"] fn () {
+  std {
+    "Webhook-Id": MSG_ID,
+    "Webhook-Timestamp": TIMESTAMP,
+    "Webhook-Signature": SIGNATURE
+  }
+
+  assert(::wh/verify-at(std, PAYLOAD, SECRET, 300, NOW), "standard webhook-* headers work")
+
+  mixed {
+    "Svix-Id": MSG_ID,
+    "Svix-Timestamp": TIMESTAMP,
+    "Svix-Signature": `v2,ignored v1,wrong ${SIGNATURE}`
+  }
+
+  assert(::wh/verify-at(mixed, PAYLOAD, SECRET, 300, NOW), "multiple rotated signatures match")
+}
+
+test-binary-body-verification
+meta ["test"] fn () {
+  raw Bytes(PAYLOAD)
+  assert(::wh/verify-at(svix-headers(SIGNATURE), raw, SECRET, 300, NOW), "Bytes body verifies")
+}
+
+test-tamper-and-wrong-secret-rejected
+meta ["test"] fn () {
+  assert(not(::wh/verify-at(svix-headers(SIGNATURE), "{\"test\": 2432232315}", SECRET, 300, NOW)), "tampered body")
+  assert(not(::wh/verify-at(svix-headers(SIGNATURE), PAYLOAD, "whsec_MfKQ9r8GKYqrTwjUPD8ILPZIo2LaLaSx", 300, NOW)), "wrong secret")
+  assert(not(::wh/verify-at(svix-headers("v1,invalid"), PAYLOAD, SECRET, 300, NOW)), "wrong signature")
+  assert(not(::wh/verify-at({...svix-headers(SIGNATURE), "svix-id": "msg_other"}, PAYLOAD, SECRET, 300, NOW)), "changed id")
+}
+
+test-replay-window-and-fail-closed
+meta ["test"] fn () {
+  assert(not(::wh/verify-at(svix-headers(SIGNATURE), PAYLOAD, SECRET, 300, add(NOW, 301))), "expired delivery rejected")
+  assert(not(::wh/verify-at(svix-headers(SIGNATURE), PAYLOAD, SECRET, 300, sub(NOW, 301))), "far-future delivery rejected")
+  assert(not(::wh/verify-at(svix-headers(SIGNATURE), PAYLOAD, SECRET, 0, NOW)), "zero tolerance rejects")
+  assert(not(::wh/verify-at(svix-headers(SIGNATURE), PAYLOAD, "", 300, NOW)), "empty secret fails closed")
+  assert(not(::wh/verify-at(svix-headers(SIGNATURE), PAYLOAD, Bytes(""), 300, NOW)), "empty bytes key fails closed")
+  assert(not(::wh/verify-at(svix-headers(SIGNATURE), PAYLOAD, "whsec_***", 300, NOW)), "malformed secret fails closed")
+  assert(not(::wh/verify-at({}, PAYLOAD, SECRET, 300, NOW)), "missing headers fail closed")
+  assert(not(::wh/verify-at({...svix-headers(SIGNATURE), "svix-timestamp": "not-a-number"}, PAYLOAD, SECRET, 300, NOW)), "non-numeric timestamp rejected")
+}
+
+test-verify-request-and-construct-event-over-raw-body
+meta ["test"] fn () {
+  ts Str(::time/epoch-seconds())
+  raw "{\"eventType\":\"v1.vendor.decision.created\",\"vendor\":{\"id\":\"v_123\",\"name\":\"Acme\"}}"
+  sig ::wh/sign(SECRET, "msg_live_1", ts, raw)
+  req {
+    headers: {
+      "svix-id": "msg_live_1",
+      "svix-timestamp": ts,
+      "svix-signature": sig
+    },
+    body-raw: raw,
+    body: {eventType: "v1.vendor.decision.created", vendor: {id: "v_123", name: "Acme"}}
+  }
+
+  assert(::wh/verify-request(req, SECRET))
+
+  event ::wh/construct-event(req, SECRET)
+  assert-eq("msg_live_1", event.id)
+  assert-eq(ts, event.timestamp)
+  assert-eq("v1.vendor.decision.created", event.type)
+  assert-eq("v_123", event.data.vendor.id)
+  assert-eq("vanta:msg_live_1", ::wh/dedupe-key(event))
+
+  // Tampering body-raw fails even if parsed body matches
+  bad-req {...req, body-raw: "{\"eventType\":\"tampered\"}"}
+  assert(not(::wh/verify-request(bad-req, SECRET)))
+  assert(is-err(::wh/construct-event(bad-req, SECRET)))
+}
+
+test-parse-event-and-dedupe-key
+meta ["test"] fn () {
+  ev1 ::wh/parse-event({"svix-id": "msg_abc", "svix-timestamp": "1700000000"}, {type: "v1.questionnaire.status-changed", data: {id: "q_1"}})
+  assert-eq("msg_abc", ev1.id)
+  assert-eq("1700000000", ev1.timestamp)
+  assert-eq("v1.questionnaire.status-changed", ev1.type)
+  assert-eq({id: "q_1"}, ev1.data)
+  assert-eq("vanta:msg_abc", ::wh/dedupe-key(ev1))
+
+  // Fallback to body id when header is absent
+  ev2 ::wh/parse-event({id: "evt_body_1", eventType: "v1.vendor.decision.created"})
+  assert-eq("evt_body_1", ev2.id)
+  assert-eq("vanta:evt_body_1", ::wh/dedupe-key(ev2))
+
+  // Fallback to deterministic SHA-256 when no id exists
+  ev3 ::wh/parse-event({vendor: {id: "v_99"}})
+  k3 ::wh/dedupe-key(ev3)
+  assert(starts-with(k3, "vanta:sha256:"))
+  assert-eq(k3, ::wh/dedupe-key(ev3))
+}

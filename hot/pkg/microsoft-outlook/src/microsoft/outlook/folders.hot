@@ -1,0 +1,379 @@
+::microsoft::outlook::folders ns
+meta {
+    doc: """
+    Microsoft Outlook mail folders over Microsoft Graph v1.0: list top-level
+    and child folders, inspect a folder by id or well-known name (`inbox`,
+    `sentitems`, `drafts`, `deleteditems`, `archive`, `junkemail`), and create
+    new folders.
+
+    Every function takes an optional trailing `opts` Map supporting
+    `opts.user` (mailbox override; defaults to `microsoft.outlook.user` or
+    `/me`), OData options (`select`, `filter`, `orderby`, `top`),
+    `include-hidden: true` (for hidden mail folders), and per-call
+    `microsoft-graph` credentials.
+
+    **Permissions**
+
+    - Read folders (`list-folders`, `get-folder`, `list-child-folders`):
+      `Mail.ReadBasic` / `Mail.Read` / `Mail.ReadWrite`
+    - Create folders (`create-folder`): `Mail.ReadWrite`
+    """
+}
+
+::ol ::microsoft::outlook
+::api ::microsoft::graph::api
+::auth ::microsoft::graph::auth
+
+DEFAULT_PAGE_SIZE
+meta {no-doc: true}
+100
+
+// ---------------------------------------------------------------------------
+// Well-known folder constants
+// ---------------------------------------------------------------------------
+
+INBOX
+meta {
+    doc: """
+    Well-known folder name for the Inbox (`"inbox"`).
+
+    **Example**
+
+    ```hot
+    inbox ::microsoft::outlook::folders/get-folder(::microsoft::outlook::folders/INBOX)
+    inbox.unreadItemCount
+    ```
+    """
+}
+"inbox"
+
+SENT_ITEMS
+meta {
+    doc: """
+    Well-known folder name for Sent Items (`"sentitems"`).
+
+    **Example**
+
+    ```hot
+    sent ::microsoft::outlook::folders/get-folder(::microsoft::outlook::folders/SENT_ITEMS)
+    sent.totalItemCount
+    ```
+    """
+}
+"sentitems"
+
+DRAFTS
+meta {
+    doc: """
+    Well-known folder name for Drafts (`"drafts"`).
+
+    **Example**
+
+    ```hot
+    drafts ::microsoft::outlook::folders/get-folder(::microsoft::outlook::folders/DRAFTS)
+    drafts.totalItemCount
+    ```
+    """
+}
+"drafts"
+
+DELETED_ITEMS
+meta {
+    doc: """
+    Well-known folder name for Deleted Items (`"deleteditems"`).
+
+    **Example**
+
+    ```hot
+    trash ::microsoft::outlook::folders/get-folder(::microsoft::outlook::folders/DELETED_ITEMS)
+    trash.totalItemCount
+    ```
+    """
+}
+"deleteditems"
+
+ARCHIVE
+meta {
+    doc: """
+    Well-known folder name for Archive (`"archive"`).
+
+    **Example**
+
+    ```hot
+    arch ::microsoft::outlook::folders/get-folder(::microsoft::outlook::folders/ARCHIVE)
+    arch.id
+    ```
+    """
+}
+"archive"
+
+JUNK_EMAIL
+meta {
+    doc: """
+    Well-known folder name for Junk Email (`"junkemail"`).
+
+    **Example**
+
+    ```hot
+    junk ::microsoft::outlook::folders/get-folder(::microsoft::outlook::folders/JUNK_EMAIL)
+    junk.totalItemCount
+    ```
+    """
+}
+"junkemail"
+
+OUTBOX
+meta {
+    doc: """
+    Well-known folder name for Outbox (`"outbox"`).
+
+    **Example**
+
+    ```hot
+    outbox ::microsoft::outlook::folders/get-folder(::microsoft::outlook::folders/OUTBOX)
+    outbox.totalItemCount
+    ```
+    """
+}
+"outbox"
+
+WELL_KNOWN_FOLDERS
+meta {
+    doc: """
+    Common Microsoft Graph well-known mail folder names accepted in place of
+    a folder id.
+
+    **Example**
+
+    ```hot
+    in("inbox", ::microsoft::outlook::folders/WELL_KNOWN_FOLDERS)  // true
+    ```
+    """
+}
+[INBOX, SENT_ITEMS, DRAFTS, DELETED_ITEMS, ARCHIVE, JUNK_EMAIL, OUTBOX]
+
+// ---------------------------------------------------------------------------
+// Path & body builders (pure)
+// ---------------------------------------------------------------------------
+
+folders-path
+meta {
+    doc: """
+    Graph path for top-level mail folders: `{mailbox}/mailFolders` (pure).
+
+    **Example**
+
+    ```hot
+    ::microsoft::outlook::folders/folders-path({})  // "/me/mailFolders"
+    ::microsoft::outlook::folders/folders-path({user: "alex@contoso.com"})  // "/users/alex%40contoso.com/mailFolders"
+    ```
+    """
+}
+fn
+(): Str {
+  folders-path({})
+},
+(opts: Map): Str {
+  `${::ol/mailbox-base(opts)}/mailFolders`
+}
+
+folder-path
+meta {
+    doc: """
+    Graph path for one mail folder by id or well-known name:
+    `{mailbox}/mailFolders/{encoded}` (pure).
+
+    **Example**
+
+    ```hot
+    ::microsoft::outlook::folders/folder-path("inbox", {})  // "/me/mailFolders/inbox"
+    ::microsoft::outlook::folders/folder-path("AAMk/1", {user: "alex@contoso.com"})  // "/users/alex%40contoso.com/mailFolders/AAMk%2F1"
+    ```
+    """
+}
+fn
+(folder-id: Str): Str {
+  folder-path(folder-id, {})
+},
+(folder-id: Str, opts: Map): Str {
+  `${folders-path(opts)}/${::api/encode-segment(folder-id)}`
+}
+
+child-folders-path
+meta {
+    doc: """
+    Graph path for child folders of a mail folder:
+    `{mailbox}/mailFolders/{encoded}/childFolders` (pure).
+
+    **Example**
+
+    ```hot
+    ::microsoft::outlook::folders/child-folders-path("inbox", {})  // "/me/mailFolders/inbox/childFolders"
+    ```
+    """
+}
+fn
+(folder-id: Str): Str {
+  child-folders-path(folder-id, {})
+},
+(folder-id: Str, opts: Map): Str {
+  `${folder-path(folder-id, opts)}/childFolders`
+}
+
+folder-query-opts
+meta {no-doc: true}
+fn (opts: Map): Map {
+  include-hidden ::ol/first-some(get(opts, "include-hidden"), get(opts, "includeHiddenFolders"))
+  base ::ol/query-opts({}, opts)
+  if(is-some(include-hidden), {...base, includeHiddenFolders: include-hidden}, base)
+}
+
+build-folder-body
+meta {
+    doc: """
+    Build a `POST /mailFolders` or `POST /mailFolders/{id}/childFolders` body
+    (pure): `{displayName, isHidden?}` with nulls omitted. Returns an `Err`
+    when `display-name` is blank. Note that Graph only lets `isHidden` be set
+    at creation time (it cannot be patched later).
+
+    **Example**
+
+    ```hot
+    ::microsoft::outlook::folders/build-folder-body("Receipts", {})  // {displayName: "Receipts"}
+    ::microsoft::outlook::folders/build-folder-body("Hidden Vault", {is-hidden: true})  // {displayName: "Hidden Vault", isHidden: true}
+    is-err(::microsoft::outlook::folders/build-folder-body("  ", {}))  // true
+    ```
+    """
+}
+fn (display-name: Str, opts: Map): Map {
+  hidden ::ol/first-some(get(opts, "is-hidden"), get(opts, "isHidden"))
+  cond {
+    ::auth/is-blank-value(display-name) => { err("microsoft-outlook: folder displayName cannot be blank") }
+    => { ::ol/compact({displayName: trim(display-name), isHidden: hidden}) }
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Mail folder API operations
+// ---------------------------------------------------------------------------
+
+list-folders
+meta {
+    doc: """
+    GET `{mailbox}/mailFolders` - list top-level mail folders, following
+    `@odata.nextLink`, or at most `limit` folders. `opts` takes `user`,
+    `include-hidden: true`, OData options (`select`, `filter`, `orderby`,
+    `top`, default 100), and per-call credentials.
+
+    **Example**
+
+    ```hot
+    folders ::microsoft::outlook::folders/list-folders({select: ["id", "displayName", "unreadItemCount"]}, 50)
+    map(folders, %.displayName)
+    ```
+    """
+}
+fn
+(): Vec {
+  list-folders({}, null)
+},
+(opts: Map): Vec {
+  list-folders(opts, null)
+},
+(opts: Map, limit: Int?): Vec {
+  sized ::ol/with-default-top(opts, DEFAULT_PAGE_SIZE)
+  params folder-query-opts(sized)
+  ::api/collect-pages(folders-path(opts), {...params, ...::ol/request-creds(opts)}, limit)
+}
+
+get-folder
+meta {
+    doc: """
+    GET `{mailbox}/mailFolders/{folder-id}` - get a mail folder by id or
+    well-known name (`inbox`, `sentitems`, `drafts`, `deleteditems`,
+    `archive`, `junkemail`). `opts` takes `user`, OData options (`select`,
+    `expand`), and per-call credentials.
+
+    **Example**
+
+    ```hot
+    inbox ::microsoft::outlook::folders/get-folder(::microsoft::outlook::folders/INBOX)
+    inbox.unreadItemCount
+    ```
+    """
+}
+fn
+(folder-id: Str): Map {
+  get-folder(folder-id, {})
+},
+(folder-id: Str, opts: Map): Map {
+  cond {
+    ::auth/is-blank-value(folder-id) => { err("microsoft-outlook: folder-id cannot be blank") }
+    => {
+      url ::api/with-query(folder-path(folder-id, opts), folder-query-opts(opts))
+      ::api/json("GET", url, {}, "", ::ol/request-creds(opts))
+    }
+  }
+}
+
+list-child-folders
+meta {
+    doc: """
+    GET `{mailbox}/mailFolders/{folder-id}/childFolders` - list child mail
+    folders of `folder-id`, following `@odata.nextLink`, or at most `limit`
+    folders. `opts` takes `user`, `include-hidden: true`, OData options
+    (`select`, `filter`, `orderby`, `top`, default 100), and per-call
+    credentials.
+
+    **Example**
+
+    ```hot
+    children ::microsoft::outlook::folders/list-child-folders("inbox", {include-hidden: true}, 50)
+    map(children, %.displayName)
+    ```
+    """
+}
+fn
+(folder-id: Str): Vec {
+  list-child-folders(folder-id, {}, null)
+},
+(folder-id: Str, opts: Map): Vec {
+  list-child-folders(folder-id, opts, null)
+},
+(folder-id: Str, opts: Map, limit: Int?): Vec {
+  cond {
+    ::auth/is-blank-value(folder-id) => { err("microsoft-outlook: folder-id cannot be blank") }
+    => {
+      sized ::ol/with-default-top(opts, DEFAULT_PAGE_SIZE)
+      params folder-query-opts(sized)
+      ::api/collect-pages(child-folders-path(folder-id, opts), {...params, ...::ol/request-creds(opts)}, limit)
+    }
+  }
+}
+
+create-folder
+meta {
+    doc: """
+    POST `{mailbox}/mailFolders` (or `{mailbox}/mailFolders/{parent}/childFolders`
+    when `opts.parent-folder-id` or `opts.parent` is set) - create a new mail
+    folder. `opts` takes `user`, `is-hidden` (Bool), `parent-folder-id`, and
+    per-call credentials. Returns the created `mailFolder` Map.
+
+    **Example**
+
+    ```hot
+    folder ::microsoft::outlook::folders/create-folder("Invoices", {parent-folder-id: "inbox"})
+    folder.id
+    ```
+    """
+}
+fn
+(display-name: Str): Map {
+  create-folder(display-name, {})
+},
+(display-name: Str, opts: Map): Map {
+  body build-folder-body(display-name, opts)
+  parent ::ol/first-some(get(opts, "parent-folder-id"), get(opts, "parent"))
+  path if(::auth/is-blank-value(parent), folders-path(opts), child-folders-path(Str(parent), opts))
+  if(is-err(body), body, ::api/json("POST", path, {}, body, ::ol/request-creds(opts)))
+}

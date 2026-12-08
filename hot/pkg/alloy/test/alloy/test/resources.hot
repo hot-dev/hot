@@ -1,0 +1,276 @@
+::alloy::test::resources ns
+meta ["test"]
+
+::alloy ::alloy
+::entities ::alloy::entities
+::evaluations ::alloy::evaluations
+::journeys ::alloy::journeys
+
+// ============================================================================
+// Top-level constants & re-exports
+// ============================================================================
+
+test-top-level-constants
+meta ["test"]
+fn () {
+  assert-eq("https://sandbox.alloy.co/v1", get(::alloy/ENVIRONMENTS, "sandbox"))
+  assert-eq("https://api.alloy.co/v1", get(::alloy/ENVIRONMENTS, "production"))
+  assert-eq("sandbox", ::alloy/DEFAULT_ENV)
+  assert(in("Approved", ::alloy/EVALUATION_OUTCOMES))
+  assert(in("Manual Review", ::alloy/EVALUATION_OUTCOMES))
+  assert(in("Denied", ::alloy/EVALUATION_OUTCOMES))
+  assert(in("completed", ::alloy/JOURNEY_APPLICATION_STATUSES))
+  assert(in("pending_step_up", ::alloy/JOURNEY_APPLICATION_STATUSES))
+  assert(in("update:journeyapplications:live", ::alloy/WEBHOOK_EVENT_TYPES))
+  assert(in("evaluation_outcome_change", ::alloy/WEBHOOK_EVENT_TYPES))
+}
+
+// ============================================================================
+// Evaluations validation & response normalization
+// ============================================================================
+
+test-validate-evaluation
+meta ["test"]
+fn () {
+  valid ::evaluations/validate-evaluation({
+    name_first: "Jane",
+    name_last: "Doe",
+    birth_date: null,
+    address: {line_1: "123 Main St", line_2: null}
+  })
+  assert-eq({name_first: "Jane", name_last: "Doe", address: {line_1: "123 Main St"}}, valid)
+
+  assert(is-err(::evaluations/validate-evaluation({})), "empty body errs")
+  assert(is-err(::evaluations/validate-evaluation({birth_date: null})), "all-null body errs")
+  assert(is-err(::evaluations/get-evaluation("")), "blank evaluation-token errs")
+  assert(is-err(::evaluations/get-evaluation("   ")), "whitespace evaluation-token errs")
+  assert(is-err(::evaluations/update-evaluation("", {phone_number: "+15125550199"})), "blank token in update errs")
+  assert(is-err(::evaluations/update-evaluation("S-1", {})), "empty update body errs")
+  assert(is-err(::evaluations/list-batch-evaluations("")), "blank batch-token errs")
+}
+
+test-normalize-outcome-and-parse-evaluation
+meta ["test"]
+fn () {
+  assert-eq("approved", ::evaluations/normalize-outcome("Approved"))
+  assert-eq("manual_review", ::evaluations/normalize-outcome("Manual Review"))
+  assert-eq("denied", ::evaluations/normalize-outcome("Denied"))
+  assert-eq("pending_step_up", ::evaluations/normalize-outcome("pending-step-up"))
+  assert(is-null(::evaluations/normalize-outcome(null)))
+  assert(is-null(::evaluations/normalize-outcome("  ")))
+
+  raw-eval {
+    status_code: 201,
+    timestamp: 1687555034666,
+    evaluation_token: "L-jhJl58RzXTr0c9AoRy7K",
+    entity_token: "P-pcxJQPzEJ4v54RmUS6RW",
+    external_entity_id: "cust-42",
+    application_token: "app-99",
+    workflow_token: "W-wf1",
+    supplied: {document_ssn: "123-45-6789", name_first: "Jane"},
+    formatted: {document_ssn: "123456789"},
+    summary: {
+      outcome: "Approved",
+      result: "success",
+      score: 0.12,
+      tags: ["OFAC Clear", "KYC Verified", "Age Verified"],
+      outcome_reasons: [{name: "Pass KYC", type: "Rule"}],
+      services: {Socure: "executed", ComplyAdvantage: "executed"}
+    }
+  }
+
+  parsed ::evaluations/parse-evaluation(raw-eval)
+  assert-eq("L-jhJl58RzXTr0c9AoRy7K", parsed.evaluation-token)
+  assert-eq("P-pcxJQPzEJ4v54RmUS6RW", parsed.entity-token)
+  assert-eq("cust-42", parsed.external-entity-id)
+  assert-eq("app-99", parsed.application-token)
+  assert-eq("W-wf1", parsed.workflow-token)
+  assert-eq(201, parsed.status-code)
+  assert-eq(1687555034666, parsed.timestamp)
+  assert-eq("Approved", parsed.outcome)
+  assert-eq("approved", parsed.normalized-outcome)
+  assert-eq("success", parsed.result)
+  assert-eq(0.12, parsed.score)
+  assert-eq(["Age Verified", "KYC Verified", "OFAC Clear"], parsed.tags, "tags are sorted")
+  assert-eq(["ComplyAdvantage", "Socure"], parsed.services, "services are sorted")
+  assert-eq(1, length(parsed.outcome-reasons))
+  assert(parsed.is-approved)
+  assert(not(parsed.is-denied))
+  assert(not(parsed.needs-review))
+  assert(parsed.is-terminal)
+  assert(is-null(get(parsed, "supplied")), "PII supplied block excluded from parsed summary")
+  assert(is-null(get(parsed, "formatted")), "PII formatted block excluded from parsed summary")
+
+  // Manual review + partial warnings (HTTP 206)
+  review-eval ::evaluations/parse-evaluation({
+    status_code: 206,
+    evaluation_token: "S-review1",
+    summary: {outcome: "Manual Review"},
+    warnings: ["Data source timeout"]
+  })
+  assert-eq("manual_review", review-eval.normalized-outcome)
+  assert(review-eval.needs-review)
+  assert(not(review-eval.is-approved))
+  assert(not(review-eval.is-terminal))
+  assert-eq(["Data source timeout"], review-eval.warnings)
+
+  // Denied outcome
+  denied ::evaluations/parse-evaluation({evaluation_token: "S-deny1", outcome: "Denied"})
+  assert(denied.is-denied)
+  assert(denied.is-terminal)
+  assert(not(denied.needs-review))
+
+  // Top-level alias matches
+  assert-eq(parsed, ::alloy/parse-evaluation(raw-eval))
+}
+
+// ============================================================================
+// Entities validation
+// ============================================================================
+
+test-entities-validation
+meta ["test"]
+fn () {
+  doc ::entities/validate-document({
+    name: "drivers_license_front",
+    extension: "jpg",
+    type: "license",
+    note: null
+  })
+  assert-eq({name: "drivers_license_front", extension: "jpg", type: "license"}, doc)
+
+  assert(is-err(::entities/validate-document({extension: "jpg", type: "license"})), "missing name errs")
+  assert(is-err(::entities/validate-document({name: "id", type: "license"})), "missing extension errs")
+  assert(is-err(::entities/validate-document({name: "id", extension: "jpg"})), "missing type errs")
+  assert(is-err(::entities/validate-document({name: "  ", extension: "jpg", type: "license"})), "blank name errs")
+
+  assert(is-err(::entities/get-entity("")))
+  assert(is-err(::entities/get-person-entity(" ")))
+  assert(is-err(::entities/get-business-entity("")))
+  assert(is-err(::entities/get-entity-evaluation("", "L-1")))
+  assert(is-err(::entities/get-entity-evaluation("P-1", "")))
+  assert(is-err(::entities/list-entity-documents("")))
+  assert(is-err(::entities/create-entity-document("", {name: "a", extension: "pdf", type: "utility"})))
+  assert(is-err(::entities/list-entity-reviews("")))
+}
+
+// ============================================================================
+// Journeys validation, evaluation extraction, and status helpers
+// ============================================================================
+
+test-journeys-validation
+meta ["test"]
+fn () {
+  valid ::journeys/validate-journey-application({
+    entities: [
+      {entity_type: "business", branch_name: "businesses", data: {name_business: "Acme LLC", website: null}},
+      {entity_type: "person", branch_name: "persons", data: {name_first: "Jane", name_last: "Doe"}}
+    ],
+    external_application_id: "app-42",
+    external_group_id: null
+  })
+  assert-eq(2, length(valid.entities))
+  assert-eq("app-42", valid.external_application_id)
+  assert(is-null(get(valid, "external_group_id")), "null optional fields compacted")
+  assert(is-null(get(first(valid.entities).data, "website")), "nested nulls compacted")
+
+  assert(is-err(::journeys/validate-journey-application({})), "missing entities errs")
+  assert(is-err(::journeys/validate-journey-application({entities: []})), "empty entities errs")
+  assert(is-err(::journeys/validate-journey-application({entities: "bad"})), "non-vec entities errs")
+  assert(is-err(::journeys/validate-journey-application({entities: ["not-a-map"]})), "non-map entity item errs")
+
+  assert(is-err(::journeys/create-journey-application("", {entities: [{entity_type: "person"}]})))
+  assert(is-err(::journeys/get-journey-application("", "JA-1")))
+  assert(is-err(::journeys/get-journey-application("J-1", "")))
+  assert(is-err(::journeys/update-journey-application("", "JA-1", {has_finished_sending_additional_entities: true})))
+  assert(is-err(::journeys/update-journey-application("J-1", "JA-1", {})))
+  assert(is-err(::journeys/review-journey-application("J-1", "", {outcome: "Approved"})))
+  assert(is-err(::journeys/review-journey-application("J-1", "JA-1", {note: null})))
+  assert(is-err(::journeys/list-journey-evaluations("", "JA-1")))
+  assert(is-err(::journeys/list-journey-evaluations("J-1", "")))
+}
+
+test-extract-journey-evaluations-and-is-done
+meta ["test"]
+fn () {
+  // Full Journey Application response with _embedded._events (fullData=true)
+  app-with-events {
+    journey_application_token: "JA-1",
+    journey_token: "J-1",
+    status: "completed",
+    _embedded: {
+      entity_applications: [
+        {entity_application_token: "EA-1", entity_token: "B-1", entity_type: "business", evaluation_tokens: ["E-biz1"]},
+        {entity_application_token: "EA-2", entity_token: "P-1", entity_type: "person", evaluation_tokens: ["E-per1"]}
+      ],
+      _events: [
+        {type: "started_application", timestamp: 1704067200000, data: {node_id: "start"}},
+        {
+          type: "completed_evaluation",
+          timestamp: 1704067205000,
+          data: {
+            evaluation_token: "E-biz1",
+            entity_token: "B-1",
+            href: "/v1/evaluations/E-biz1",
+            summary: {outcome: "Approved"}
+          }
+        },
+        {
+          type: "completed_evaluation",
+          timestamp: 1704067209000,
+          data: {
+            evaluation_token: "E-per1",
+            entity_token: "P-1",
+            href: "/v1/evaluations/E-per1",
+            evaluation_result: {
+              evaluation_token: "E-per1",
+              entity_token: "P-1",
+              summary: {outcome: "Manual Review"}
+            }
+          }
+        }
+      ]
+    }
+  }
+
+  evals ::journeys/extract-journey-evaluations(app-with-events)
+  assert-eq(2, length(evals))
+  assert-eq("E-biz1", evals[0].evaluation-token)
+  assert-eq("B-1", evals[0].entity-token)
+  assert-eq("Approved", evals[0].outcome)
+  assert-eq("/v1/evaluations/E-biz1", evals[0].href)
+  assert-eq("E-per1", evals[1].evaluation-token)
+  assert-eq("Manual Review", evals[1].outcome)
+
+  // Fallback to _embedded.entity_applications when no completed_evaluation events yet
+  app-running {
+    status: "running",
+    _embedded: {
+      entity_applications: [
+        {entity_application_token: "EA-1", entity_token: "P-2", entity_type: "person", entity_application_status: "running", evaluation_tokens: ["E-run1"]}
+      ],
+      _events: [{type: "started_application", timestamp: 1704067200000}]
+    }
+  }
+
+  fallback ::journeys/extract-journey-evaluations(app-running)
+  assert-eq(1, length(fallback))
+  assert-eq("E-run1", fallback[0].evaluation-token)
+  assert-eq("P-2", fallback[0].entity-token)
+  assert-eq("/v1/evaluations/E-run1", fallback[0].href)
+
+  // Direct evaluations array or bare Vec
+  assert-eq([{evaluation_token: "E-direct"}], ::journeys/extract-journey-evaluations({evaluations: [{evaluation_token: "E-direct"}]}))
+  assert-eq([{evaluation_token: "E-vec"}], ::journeys/extract-journey-evaluations([{evaluation_token: "E-vec"}]))
+  assert-eq([], ::journeys/extract-journey-evaluations(null))
+
+  // is-done terminal checks
+  assert(::journeys/is-done({status: "completed"}))
+  assert(::journeys/is-done({status: "ERROR"}))
+  assert(::journeys/is-done({status: "approved"}))
+  assert(::journeys/is-done({status: "denied"}))
+  assert(not(::journeys/is-done({status: "running"})))
+  assert(not(::journeys/is-done({status: "pending_step_up"})))
+  assert(not(::journeys/is-done({status: "pending_journey_application_review"})))
+  assert(not(::journeys/is-done({})))
+}

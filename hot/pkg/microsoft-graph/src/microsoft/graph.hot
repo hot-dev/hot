@@ -6,8 +6,9 @@ meta {
     per-run token cache, national clouds, the authenticated request
     helper, OData query building, `@odata.nextLink` paging, JSON
     batching, Graph-shaped errors with retry classification
-    (`is-retryable`; backoff is left to Hot's run retry policies), and
-    change-notification subscriptions.
+    (`is-retryable`; backoff is left to Hot's run retry policies),
+    change-notification subscriptions, user directory delta sync, groups
+    and directory roles, and directory audit logs.
 
     **Credentials** come from context by default, checked in order:
 
@@ -34,7 +35,8 @@ meta {
     - `::microsoft::graph::oauth` - `authorize-url` (PKCE), `exchange-code`, refresh, client credentials
     - `::microsoft::graph::api` - `request` / `json`, `HttpError`, `is-retryable`, OData queries, paging, `batch`
     - `::microsoft::graph::subscriptions` - change-notification subscriptions, webhook validation and parsing
-    - `::microsoft::graph::users` - `/me` and `/users/{id}` basics
+    - `::microsoft::graph::users` - `/me`, `/users/{id}`, `/users/delta` lifecycle sync, memberships, groups, and directory roles
+    - `::microsoft::graph::directory-audits` - `/auditLogs/directoryAudits` listing, time/category filtering, and event normalization
     """
 }
 

@@ -1,0 +1,28 @@
+::elliptic::integration::ctx ns
+
+::env ::hot::env
+
+// Credentials for the elliptic integration suite, from the environment.
+// Unset environment variables are skipped entirely, so absent credentials
+// behave exactly as if never configured.
+::hot::ctx/set(filter-vals({
+    "elliptic.api.key": ::env/get("ELLIPTIC_API_KEY", ""),
+    "elliptic.api.secret": ::env/get("ELLIPTIC_API_SECRET", ""),
+    "elliptic.base.url": ::env/get("ELLIPTIC_BASE_URL", "")
+}, (v) { not(is-empty(v)) }))
+
+configured
+meta {doc: """True when ELLIPTIC_API_KEY and ELLIPTIC_API_SECRET are both set."""}
+fn (): Bool {
+    and(
+        is-some(::hot::ctx/get("elliptic.api.key")),
+        is-some(::hot::ctx/get("elliptic.api.secret"))
+    )
+}
+
+skip
+meta {doc: """Record a skip and pass."""}
+fn (why: Str): Bool {
+    println(`elliptic integration: ${why} - skipping`)
+    assert(true, `skipped: ${why}`)
+}

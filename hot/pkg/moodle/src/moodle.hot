@@ -1,0 +1,169 @@
+::moodle ns
+meta {
+    doc: """
+    Moodle Web Services REST API bindings for Hot.
+
+    - `::moodle::courses` fetches site metadata, courses, course categories,
+      enrolments (read + manual enrol), and course / activity completion status
+      with `parse-completion` training-record normalization
+    - `::moodle::users` searches users (`core_user_get_users`), looks up users
+      by field (`core_user_get_users_by_field`), lists cohorts, and resolves
+      cohort membership
+    - `::moodle::api` provides `POST {base-url}/webservice/rest/server.php`
+      form transport with PHP bracket encoding (`encode-form`), per-call
+      credential resolution, HTTP 200 Moodle exception detection, PII and
+      `wstoken` redaction in `HttpError`, offset pagination (`collect-pages`),
+      and the raw `call` escape hatch
+
+    **Setup**: context variables
+    - `moodle.token`: Moodle Web Services token (`wstoken`, generated under
+      Site administration -> Server -> Web services -> Manage tokens)
+    - `moodle.base.url`: Moodle site root URL (e.g.
+      `"https://lms.example.edu"` or `"https://lms.example.edu/moodle"`)
+
+    **Quick start**
+
+    ```hot
+    ::lms ::moodle
+
+    info ::lms/site-info()
+    courses ::lms/list-courses()
+    raw ::lms/get-course-completion(2, 42)
+    record ::lms/parse-completion(raw)
+    ```
+    """
+}
+
+REST_PATH
+meta {
+    doc: """
+    Moodle Web Services REST endpoint path (`"/webservice/rest/server.php"`).
+
+    **Example**
+
+    ```hot
+    ::moodle/REST_PATH  // "/webservice/rest/server.php"
+    ```
+    """
+}
+
+::moodle::api/REST_ENDPOINT_PATH
+
+// ---------------------------------------------------------------------------
+// Completion & role constants
+// ---------------------------------------------------------------------------
+
+COMPLETION_INCOMPLETE
+meta {
+    doc: """Moodle activity completion state `0` (incomplete; alias of `::moodle::courses/COMPLETION_INCOMPLETE`)."""
+}
+
+::moodle::courses/COMPLETION_INCOMPLETE
+
+COMPLETION_COMPLETE
+meta {
+    doc: """Moodle activity completion state `1` (complete; alias of `::moodle::courses/COMPLETION_COMPLETE`)."""
+}
+
+::moodle::courses/COMPLETION_COMPLETE
+
+COMPLETION_COMPLETE_PASS
+meta {
+    doc: """Moodle activity completion state `2` (complete with passing grade; alias of `::moodle::courses/COMPLETION_COMPLETE_PASS`)."""
+}
+
+::moodle::courses/COMPLETION_COMPLETE_PASS
+
+COMPLETION_COMPLETE_FAIL
+meta {
+    doc: """Moodle activity completion state `3` (complete with failing grade; alias of `::moodle::courses/COMPLETION_COMPLETE_FAIL`)."""
+}
+
+::moodle::courses/COMPLETION_COMPLETE_FAIL
+
+COMPLETION_AGGREGATION_ALL
+meta {
+    doc: """Moodle completion aggregation mode `1` (all criteria required; alias of `::moodle::courses/COMPLETION_AGGREGATION_ALL`)."""
+}
+
+::moodle::courses/COMPLETION_AGGREGATION_ALL
+
+COMPLETION_AGGREGATION_ANY
+meta {
+    doc: """Moodle completion aggregation mode `2` (any criterion satisfies; alias of `::moodle::courses/COMPLETION_AGGREGATION_ANY`)."""
+}
+
+::moodle::courses/COMPLETION_AGGREGATION_ANY
+
+ROLE_MANAGER
+meta {
+    doc: """Default Moodle manager role ID (`1`; alias of `::moodle::courses/ROLE_MANAGER`)."""
+}
+
+::moodle::courses/ROLE_MANAGER
+
+ROLE_COURSE_CREATOR
+meta {
+    doc: """Default Moodle course creator role ID (`2`; alias of `::moodle::courses/ROLE_COURSE_CREATOR`)."""
+}
+
+::moodle::courses/ROLE_COURSE_CREATOR
+
+ROLE_EDITING_TEACHER
+meta {
+    doc: """Default Moodle editing teacher role ID (`3`; alias of `::moodle::courses/ROLE_EDITING_TEACHER`)."""
+}
+
+::moodle::courses/ROLE_EDITING_TEACHER
+
+ROLE_TEACHER
+meta {
+    doc: """Default Moodle non-editing teacher role ID (`4`; alias of `::moodle::courses/ROLE_TEACHER`)."""
+}
+
+::moodle::courses/ROLE_TEACHER
+
+ROLE_STUDENT
+meta {
+    doc: """Default Moodle student role ID (`5`; alias of `::moodle::courses/ROLE_STUDENT`)."""
+}
+
+::moodle::courses/ROLE_STUDENT
+
+ROLE_GUEST
+meta {
+    doc: """Default Moodle guest role ID (`6`; alias of `::moodle::courses/ROLE_GUEST`)."""
+}
+
+::moodle::courses/ROLE_GUEST
+
+// ---------------------------------------------------------------------------
+// Top-level re-exports
+// ---------------------------------------------------------------------------
+
+HttpError ::moodle::api/HttpError
+RequestOptions ::moodle::api/RequestOptions
+call ::moodle::api/call
+encode-form ::moodle::api/encode-form
+is-moodle-exception ::moodle::api/is-moodle-exception
+is-retryable ::moodle::api/is-retryable
+retry-after ::moodle::api/retry-after
+error-status ::moodle::api/error-status
+error-code ::moodle::api/error-code
+collect-pages ::moodle::api/collect-pages
+
+site-info ::moodle::courses/site-info
+list-courses ::moodle::courses/list-courses
+get-courses-by-field ::moodle::courses/get-courses-by-field
+list-categories ::moodle::courses/list-categories
+list-enrolled-users ::moodle::courses/list-enrolled-users
+list-user-courses ::moodle::courses/list-user-courses
+enrol-users ::moodle::courses/enrol-users
+get-course-completion ::moodle::courses/get-course-completion
+get-activities-completion ::moodle::courses/get-activities-completion
+parse-completion ::moodle::courses/parse-completion
+
+get-users ::moodle::users/get-users
+get-users-by-field ::moodle::users/get-users-by-field
+list-cohorts ::moodle::users/list-cohorts
+get-cohort-members ::moodle::users/get-cohort-members

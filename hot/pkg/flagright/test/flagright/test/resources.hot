@@ -1,0 +1,379 @@
+::flagright::test::resources ns
+meta ["test"]
+
+::fr ::flagright
+::txns ::flagright::transactions
+::users ::flagright::users
+::cases ::flagright::cases
+
+// ============================================================================
+// Transactions — validation, request builders, and verification summary
+// ============================================================================
+
+test-validate-transaction
+meta ["test"] fn () {
+    valid ::txns/validate-transaction({
+        type: "DEPOSIT",
+        transactionId: "tx_1001",
+        timestamp: 1700000000000,
+        reference: null,
+        destinationAmountDetails: {transactionAmount: 500.0, transactionCurrency: "USD", country: null}
+    })
+    assert-eq({
+        type: "DEPOSIT",
+        transactionId: "tx_1001",
+        timestamp: 1700000000000,
+        destinationAmountDetails: {transactionAmount: 500.0, transactionCurrency: "USD"}
+    }, valid)
+
+    missing ::txns/validate-transaction({originPaymentDetails: {accountNumber: "999988887777"}})
+    assert(is-err(missing), "missing required fields err")
+    msg Str(err-value(missing))
+    assert(contains(msg, "type"))
+    assert(contains(msg, "transactionId"))
+    assert(contains(msg, "timestamp"))
+    assert(not(contains(msg, "999988887777")), "validation error never echoes payment details")
+}
+
+test-transaction-request-builders
+meta ["test"] fn () {
+    verify-spec ::txns/verify-transaction-request(
+        {type: "TRANSFER", transactionId: "tx_1", timestamp: 1700000000000, tag: null},
+        {validateOriginUserId: false, validateDestinationUserId: null}
+    )
+    assert-eq("POST", verify-spec.method)
+    assert-eq("/transactions", verify-spec.path)
+    assert-eq({validateOriginUserId: false}, verify-spec.query)
+    assert-eq({type: "TRANSFER", transactionId: "tx_1", timestamp: 1700000000000}, verify-spec.body)
+
+    get-spec ::txns/get-transaction-request("tx/2026 1")
+    assert-eq("GET", get-spec.method)
+    assert-eq("/transactions/tx%2F2026%201", get-spec.path)
+    assert(is-err(::txns/get-transaction-request("  ")), "blank transaction id errs")
+
+    evt-spec ::txns/create-transaction-event-request({
+        transactionId: "tx_1",
+        transactionState: "SUCCESSFUL",
+        timestamp: 1700000005000,
+        eventDescription: null
+    })
+    assert-eq("POST", evt-spec.method)
+    assert-eq("/events/transaction", evt-spec.path)
+    assert-eq({transactionId: "tx_1", transactionState: "SUCCESSFUL", timestamp: 1700000005000}, evt-spec.body)
+    assert(is-err(::txns/create-transaction-event-request({transactionId: "tx_1"})), "missing event fields err")
+
+    assert-eq("/events/transaction/evt_1", ::txns/get-transaction-event-request("evt_1").path)
+    assert(is-err(::txns/get-transaction-event-request("")))
+
+    batch-spec ::txns/list-batch-transactions-request("batch_1", {page: 2, pageSize: 50, extra: null})
+    assert-eq("GET", batch-spec.method)
+    assert-eq("/batch/transactions/batch_1", batch-spec.path)
+    assert-eq({page: 2, pageSize: 50}, batch-spec.query)
+
+    batch-evt-spec ::txns/list-batch-transaction-events-request("batch_evt_1", {page: 1, pageSize: 20})
+    assert-eq("/batch/events/transaction/batch_evt_1", batch-evt-spec.path)
+}
+
+test-summarize-verification-and-predicates
+meta ["test"] fn () {
+    resp {
+        transactionId: "tx_99",
+        status: "FLAG",
+        executedRules: [{ruleId: "R-2"}, {ruleId: "R-1"}, {ruleId: "R-3"}],
+        hitRules: [
+            {ruleId: "R-2", ruleInstanceId: "RI-2", ruleName: "Large wire", ruleAction: "FLAG", isShadow: false},
+            {ruleId: "R-1", ruleInstanceId: "RI-1", ruleName: "High velocity", ruleAction: "FLAG", ruleDescription: "Too many transfers"}
+        ],
+        riskScoreDetails: {trsScore: 78.5, trsRiskLevel: "HIGH"}
+    }
+
+    s ::txns/summarize-verification(resp)
+    assert-eq("tx_99", s.transaction-id)
+    assert-eq("FLAG", s.status)
+    assert-eq(false, s.allowed)
+    assert-eq(true, s.flagged)
+    assert-eq(false, s.blocked)
+    assert-eq(false, s.suspended)
+    assert-eq(true, s.needs-review)
+    assert-eq(2, s.hit-count)
+    assert-eq(3, s.executed-count)
+    assert-eq(["R-1", "R-2"], map(s.hit-rules, (h) { h.rule-id }), "hit rules are sorted deterministically")
+    assert-eq(78.5, s.trs-score)
+    assert-eq("HIGH", s.trs-risk-level)
+
+    assert(::txns/is-flagged(resp))
+    assert(not(::txns/is-allowed(resp)))
+    assert(not(::txns/is-blocked(resp)))
+    assert(::txns/is-allowed({status: "ALLOW"}))
+    assert(::txns/is-blocked({status: "BLOCK"}))
+    assert(::txns/is-blocked({status: "SUSPEND"}))
+    assert-eq(false, ::txns/summarize-verification({transactionId: "tx_ok", status: "ALLOW", hitRules: []}).needs-review)
+}
+
+test-transaction-wrapper-opts-validation-before-http
+meta ["test"] fn () {
+    out ::txns/get-transaction("tx_1", {api-key: ""})
+    assert(is-err(out))
+    assert(contains(Str(err-value(out)), "api-key"))
+}
+
+// ============================================================================
+// Users — consumer, business, events, and batches
+// ============================================================================
+
+test-validate-user-and-user-event
+meta ["test"] fn () {
+    u ::users/validate-user({
+        userId: "u_42",
+        createdTimestamp: 1700000000000,
+        userDetails: {name: {firstName: "Ada", middleName: null, lastName: "Lovelace"}}
+    })
+    assert-eq({userId: "u_42", createdTimestamp: 1700000000000, userDetails: {name: {firstName: "Ada", lastName: "Lovelace"}}}, u)
+
+    bad ::users/validate-user({userDetails: {ssn: "123-45-6789"}})
+    assert(is-err(bad))
+    assert(contains(Str(err-value(bad)), "userId"))
+    assert(contains(Str(err-value(bad)), "createdTimestamp"))
+    assert(not(contains(Str(err-value(bad)), "6789")), "validation error never echoes SSN")
+
+    bad-evt ::users/validate-user-event({userId: "u_42"})
+    assert(is-err(bad-evt))
+    assert(contains(Str(err-value(bad-evt)), "timestamp"))
+}
+
+test-user-request-builders
+meta ["test"] fn () {
+    c-create ::users/create-consumer-user-request(
+        {userId: "u_1", createdTimestamp: 1700000000000},
+        {lockKycRiskLevel: true, lockCraRiskLevel: false, validateUserId: null}
+    )
+    assert-eq("POST", c-create.method)
+    assert-eq("/consumer/users", c-create.path)
+    assert-eq({lockKycRiskLevel: true, lockCraRiskLevel: false}, c-create.query)
+
+    assert-eq("/consumer/users/u%201", ::users/get-consumer-user-request("u 1").path)
+    assert(is-err(::users/get-consumer-user-request("")))
+
+    c-evt ::users/create-consumer-user-event-request({userId: "u_1", timestamp: 1700000005000})
+    assert-eq("POST", c-evt.method)
+    assert-eq("/events/consumer/user", c-evt.path)
+    assert-eq("/events/consumer/user/e_1", ::users/get-consumer-user-event-request("e_1").path)
+    assert-eq("/batch/consumer/users/b_1", ::users/list-batch-consumer-users-request("b_1", {page: 1}).path)
+
+    b-create ::users/create-business-user-request(
+        {userId: "biz_1", createdTimestamp: 1700000000000, tags: null},
+        {validateUserId: true}
+    )
+    assert-eq("POST", b-create.method)
+    assert-eq("/business/users", b-create.path)
+    assert-eq({validateUserId: true}, b-create.query)
+    assert-eq({userId: "biz_1", createdTimestamp: 1700000000000}, b-create.body)
+
+    assert-eq("/business/users/biz_1", ::users/get-business-user-request("biz_1").path)
+    assert-eq("/events/business/user", ::users/create-business-user-event-request({userId: "biz_1", timestamp: 1700000005000}).path)
+    assert-eq("/events/business/user/eb_1", ::users/get-business-user-event-request("eb_1").path)
+    assert-eq("/batch/business/users/bb_1", ::users/list-batch-business-users-request("bb_1", {page: 1, pageSize: 25}).path)
+}
+
+// ============================================================================
+// Cases & Alerts — Management API request builders and normalizers
+// ============================================================================
+
+test-case-and-alert-request-builders
+meta ["test"] fn () {
+    list-spec ::cases/list-cases-request({start: "cur_2", pageSize: 20, filterCaseStatus: null})
+    assert-eq("GET", list-spec.method)
+    assert-eq("/management/cases", list-spec.path)
+    assert-eq({start: "cur_2", pageSize: 20}, list-spec.query)
+
+    create-c ::cases/create-case-request({caseId: "C-10", priority: "P1", note: null})
+    assert-eq("POST", create-c.method)
+    assert-eq("/management/cases", create-c.path)
+    assert-eq({caseId: "C-10", priority: "P1"}, create-c.body)
+
+    assert-eq("/management/cases/C-10", ::cases/get-case-request("C-10").path)
+    assert(is-err(::cases/get-case-request(" ")))
+
+    upd-c ::cases/update-case-request("C-10", {priority: "P2", tags: null})
+    assert-eq("PATCH", upd-c.method)
+    assert-eq("/management/cases/C-10", upd-c.path)
+    assert-eq({priority: "P2"}, upd-c.body)
+
+    status-c ::cases/update-case-status-request("C-10", "CLOSED", {reason: ["False positive"], otherReason: null})
+    assert-eq("POST", status-c.method)
+    assert-eq("/management/cases/C-10/statuses", status-c.path)
+    assert-eq({status: "CLOSED", reason: ["False positive"]}, status-c.body)
+    assert(is-null(get(status-c.body, "caseId")), "caseId goes in the path, not the body")
+    assert-eq("/management/cases/C%2F10/statuses", ::cases/update-case-status-request("C/10", "OPEN").path)
+    assert(is-err(::cases/update-case-status-request("C-10", "")))
+
+    create-a ::cases/create-alert-request({alertId: "A-42", createdTimestamp: 1700000000000, caseId: "C-10", priority: "P1"})
+    assert-eq("POST", create-a.method)
+    assert-eq("/management/alerts", create-a.path)
+
+    assert-eq("/management/alerts/A-42", ::cases/get-alert-request("A-42").path)
+    assert-eq("PATCH", ::cases/update-alert-request("A-42", {priority: "P2"}).method)
+
+    status-a ::cases/update-alert-status-request("A-42", "CLOSED", {reason: ["Cleared"], comment: null})
+    assert-eq("POST", status-a.method)
+    assert-eq("/management/alerts/A-42/statuses", status-a.path)
+    assert-eq({status: "CLOSED", reason: ["Cleared"]}, status-a.body)
+    assert(is-null(get(status-a.body, "alertStatus")), "request field is status, not alertStatus")
+
+    assert-eq("/management/alerts/alertIds/tx_99", ::cases/get-alert-ids-by-transaction-request("tx_99").path)
+    hits-get ::cases/get-alert-hits-request("A-42", {page: 2, pageSize: 50})
+    assert-eq("GET", hits-get.method)
+    assert-eq("/management/alerts/A-42/hits", hits-get.path)
+    assert-eq({page: 2, pageSize: 50}, hits-get.query)
+    hits-spec ::cases/update-alert-hits-status-request("A-42", {hitIds: ["h_1"], updates: {status: "CLEARED", reasons: ["FALSE_POSITIVE"]}})
+    assert-eq("POST", hits-spec.method)
+    assert-eq("/management/alerts/A-42/hits/status", hits-spec.path)
+    assert-eq({hitIds: ["h_1"], updates: {status: "CLEARED", reasons: ["FALSE_POSITIVE"]}}, hits-spec.body)
+    assert(is-err(::cases/list-case-comments(" ")), "blank case-id errs on comments")
+    assert(is-err(::cases/delete-case-comment("C-10", "")), "blank comment-id errs on case comments")
+    assert(is-err(::cases/list-alert-comments("")), "blank alert-id errs on comments")
+    assert(is-err(::cases/delete-alert-comment("A-42", " ")), "blank comment-id errs on alert comments")
+}
+
+test-parse-alert-and-parse-case
+meta ["test"] fn () {
+    // Documented Management API Alert shape (GET /management/alerts/{alertId}).
+    raw-alert {
+        alertId: "A-42",
+        caseId: "C-10",
+        alertStatus: "ESCALATED",
+        priority: "P1",
+        createdTimestamp: 1700000000000,
+        updatedAt: 1700000100000,
+        ruleDetails: {
+            id: "R-17",
+            instanceId: "RI-9",
+            name: "Velocity spike",
+            action: "FLAG",
+            description: "More than 5 withdrawals in 10 minutes",
+            nature: "FRAUD"
+        },
+        entityDetails: {type: "TRANSACTION", transactionIds: ["tx_1", "tx_2"]},
+        assignments: [{assigneeEmail: "analyst@example.com"}]
+    }
+
+    a ::cases/parse-alert(raw-alert)
+    assert-eq("A-42", a.alert-id)
+    assert-eq("C-10", a.case-id)
+    assert-eq("ESCALATED", a.status)
+    assert-eq("P1", a.priority)
+    assert-eq("R-17", a.rule-id)
+    assert-eq("RI-9", a.rule-instance-id)
+    assert-eq("Velocity spike", a.rule-name)
+    assert-eq("FLAG", a.rule-action)
+    assert-eq("More than 5 withdrawals in 10 minutes", a.rule-description)
+    assert-eq(["tx_1", "tx_2"], a.transaction-ids)
+    assert-eq(2, a.number-of-transactions-hit)
+    assert-eq(1700000100000, a.updated-timestamp)
+    assert-eq(1, length(a.assignments))
+    assert-eq([], a.reasons)
+    assert(not(in("comments-count", keys(a))), "comments are not part of the Alert schema")
+    assert-eq(true, a.open)
+    assert-eq(false, a.closed)
+    assert-eq(true, a.escalated)
+    assert(::cases/is-alert-open(raw-alert))
+    assert(not(::cases/is-alert-closed(raw-alert)))
+
+    // Documented ALERT_CLOSED webhook payload: data is AlertStatusDetails.
+    from-wh ::cases/parse-alert({
+        id: "evt_1",
+        triggeredBy: "MANUAL",
+        createdTimestamp: 1700000200000,
+        type: "ALERT_CLOSED",
+        data: {
+            alertId: "A-99",
+            status: "CLOSED",
+            caseId: "C-10",
+            ruleId: "R-3",
+            ruleInstanceId: "R-3.1",
+            ruleName: "Sanctions",
+            transactionIds: ["tx_9"],
+            reasons: ["False positive"]
+        }
+    })
+    assert-eq("A-99", from-wh.alert-id)
+    assert-eq("R-3", from-wh.rule-id)
+    assert-eq("R-3.1", from-wh.rule-instance-id)
+    assert-eq("Sanctions", from-wh.rule-name)
+    assert(is-null(from-wh.rule-action), "webhooks carry no rule action")
+    assert-eq(["tx_9"], from-wh.transaction-ids)
+    assert-eq(["False positive"], from-wh.reasons)
+    assert-eq(true, from-wh.closed)
+    assert-eq(false, from-wh.open)
+
+    // Documented Management API Case shape (GET /management/cases/{caseId}).
+    raw-case {
+        caseId: "C-10",
+        caseStatus: "OPEN",
+        priority: "P1",
+        createdTimestamp: 1700000000000,
+        updatedAt: 1700000100000,
+        alertIds: ["A-42", "A-50"],
+        entityDetails: {type: "USER", userId: "user_123"},
+        assignments: [{assigneeEmail: "analyst@example.com"}]
+    }
+
+    c ::cases/parse-case(raw-case)
+    assert-eq("C-10", c.case-id)
+    assert-eq("OPEN", c.status)
+    assert-eq("USER", c.subject-type)
+    assert-eq("user_123", c.user-id)
+    assert-eq(1700000100000, c.updated-timestamp)
+    assert-eq(["A-42", "A-50"], c.alert-ids)
+    assert-eq(2, c.alert-count)
+    assert-eq([], c.transaction-ids)
+    assert(not(in("alerts", keys(c))), "the Case schema has alertIds, not alert objects")
+    assert(not(in("open-alert-count", keys(c))), "open alerts cannot be counted from alertIds")
+    assert-eq(true, c.open)
+    assert-eq(false, c.closed)
+    assert-eq(true, c.needs-review)
+    assert(::cases/is-case-open(raw-case))
+    assert(::cases/is-case-closed({caseId: "C-11", caseStatus: "CLOSED"}))
+
+    // Transaction-scoped Management API Case puts transactionIds inside entityDetails.
+    tx-case ::cases/parse-case({
+        caseId: "C-13",
+        caseStatus: "OPEN",
+        priority: "P2",
+        alertIds: ["A-70"],
+        entityDetails: {type: "TRANSACTION", transactionIds: ["tx_10", "tx_11"]}
+    })
+    assert-eq("TRANSACTION", tx-case.subject-type)
+    assert(is-null(tx-case.user-id))
+    assert-eq(["tx_10", "tx_11"], tx-case.transaction-ids)
+
+    // Documented CASE_CLOSED webhook payload: data is CaseStatusDetails.
+    case-wh ::cases/parse-case({
+        id: "evt_2",
+        triggeredBy: "SYSTEM",
+        createdTimestamp: 1700000200000,
+        type: "CASE_CLOSED",
+        data: {caseId: "C-12", caseType: "SYSTEM", status: "CLOSED", userId: "user_9", transactionIds: ["tx_1"], reasons: ["Resolved"]}
+    })
+    assert-eq("C-12", case-wh.case-id)
+    assert-eq("SYSTEM", case-wh.case-type)
+    assert-eq("user_9", case-wh.user-id)
+    assert-eq(["tx_1"], case-wh.transaction-ids)
+    assert-eq(["Resolved"], case-wh.reasons)
+    assert-eq(true, case-wh.closed)
+    assert-eq(false, case-wh.needs-review)
+}
+
+// ============================================================================
+// Root namespace re-exports
+// ============================================================================
+
+test-root-reexports
+meta ["test"] fn () {
+    assert-eq("sandbox", ::fr/DEFAULT_REGION)
+    assert-eq("https://sandbox.api.flagright.com", get(::fr/REGIONS, "sandbox"))
+    assert-eq("https://sandbox-asia-1.api.flagright.com", get(::fr/REGIONS, "sandbox-asia-1"))
+    assert-eq(::fr/REGIONS, ::fr/ENVIRONMENTS)
+    ev ::fr/parse-event({id: "evt_1", type: "ALERT_OPEN", data: {alertId: "A-1"}})
+    assert-eq("ALERT_OPEN|evt_1", ::fr/dedupe-key(ev))
+}

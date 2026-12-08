@@ -1,0 +1,1713 @@
+::jumio::api ns
+meta {
+    ctx: {
+        "jumio.access.token": {required: false},
+        "jumio.client.id": {required: false},
+        "jumio.client.secret": {required: false},
+        "jumio.region": {required: false, secret: false},
+        "jumio.auth.url": {required: false, secret: false},
+        "jumio.account.base.url": {required: false, secret: false},
+        "jumio.retrieval.base.url": {required: false, secret: false},
+        "jumio.user.agent": {required: false, secret: false}
+    },
+    doc: """
+    Transport for the Jumio Identity Verification (KYX) Platform and Retrieval
+    REST APIs across all three regional data centers (`us` / `amer-1`, `eu` /
+    `emea-1`, `sg` / `apac-1`): OAuth 2.0 client-credentials token exchange
+    using HTTP Basic authentication (`POST /oauth2/token` with
+    `grant_type=client_credentials`) and per-run token caching, direct Bearer
+    token auth, recursive JSON body compacting, binary credential downloads as
+    `Bytes`, and PII-redacted `HttpError` handling.
+
+    **No silent retries.** Nothing here retries or sleeps. Jumio enforces
+    per-tenant rate limits (typically ~15 req/s on Retrieval API endpoints) and
+    returns HTTP `429 Too Many Requests` as `err(HttpError)` with `retry-after`
+    parsed when present. Check `is-retryable` and let a handler or schedule
+    `retry` policy back off.
+
+    **Per-call credentials.** Every API-calling function accepts an optional
+    trailing `opts` Map (or `RequestOptions`), resolved by `resolve`: `opts`
+    first, then the `jumio.*` context variables, then regional defaults. A
+    credential in `opts` replaces the context identity and custom context hosts
+    completely so credentials never mix across tenants; any explicit credential,
+    region, URL, or user-agent key in `opts` that is blank or null returns an
+    `Err` and never falls back to context; any per-call URL override requires
+    per-call credentials so context secrets never leak to a custom host. All
+    credentials and tokens are masked via `::hot::ctx/mark-secret`.
+    """
+}
+
+::b64 ::hot::base64
+::ctx ::hot::ctx
+::hash ::hot::hash
+::oauth2 ::oauth2
+::re ::hot::regex
+::time ::hot::time
+::uri ::hot::uri
+
+is-ok-response ::hot::http/is-ok-response
+HttpRequest ::hot::http/HttpRequest
+HttpResponse ::hot::http/HttpResponse
+
+// ---------------------------------------------------------------------------
+// Regions, defaults, and constants
+// ---------------------------------------------------------------------------
+
+REGIONS
+meta {
+    doc: """
+    Jumio regional endpoints for the US (`amer-1`), EU (`emea-1`), and SG
+    (`apac-1`) data centers. Each entry provides `auth` (OAuth 2.0 token URL),
+    `account` (Account API host), and `retrieval` (Retrieval API host).
+
+    **Example**
+
+    ```hot
+    get(::jumio::api/REGIONS, "us").auth
+    // "https://auth.amer-1.jumio.ai/oauth2/token"
+
+    get(::jumio::api/REGIONS, "eu").retrieval
+    // "https://retrieval.emea-1.jumio.ai"
+    ```
+    """
+}
+{
+  us: {
+    auth: "https://auth.amer-1.jumio.ai/oauth2/token",
+    account: "https://account.amer-1.jumio.ai",
+    retrieval: "https://retrieval.amer-1.jumio.ai"
+  },
+  eu: {
+    auth: "https://auth.emea-1.jumio.ai/oauth2/token",
+    account: "https://account.emea-1.jumio.ai",
+    retrieval: "https://retrieval.emea-1.jumio.ai"
+  },
+  sg: {
+    auth: "https://auth.apac-1.jumio.ai/oauth2/token",
+    account: "https://account.apac-1.jumio.ai",
+    retrieval: "https://retrieval.apac-1.jumio.ai"
+  }
+}
+
+DEFAULT_REGION
+meta {
+    doc: """
+    Default Jumio data center region (`"us"`, corresponding to `amer-1`).
+
+    **Example**
+
+    ```hot
+    ::jumio::api/DEFAULT_REGION  // "us"
+    ```
+    """
+}
+"us"
+
+USER_AGENT
+meta {
+    doc: """
+    Default `User-Agent` header sent on every Jumio request (`"HotDev Jumio/0.1.0"`).
+    Jumio requires a `User-Agent` header formatted as `Company App/Version`.
+    Override via `jumio.user.agent` in context or `user-agent` in `opts`.
+
+    **Example**
+
+    ```hot
+    ::jumio::api/USER_AGENT  // "HotDev Jumio/0.1.0"
+    ```
+    """
+}
+"HotDev Jumio/0.1.0"
+
+RETRYABLE_STATUSES
+meta {
+    doc: """
+    HTTP status codes that are transient and safe for a caller or handler retry
+    policy to retry: `408`, `429`, `500`, `502`, `503`, and `504`.
+
+    **Example**
+
+    ```hot
+    in(429, ::jumio::api/RETRYABLE_STATUSES)  // true
+    ```
+    """
+}
+[408, 429, 500, 502, 503, 504]
+
+// Default access token lifetime in seconds (Jumio issues 60-minute tokens).
+DEFAULT_TOKEN_TTL
+meta {no-doc: true}
+3600
+
+// Refresh cached tokens this many seconds before expiry.
+TOKEN_EXPIRY_SLACK_SECONDS
+meta {no-doc: true}
+60
+
+CACHE_KEY
+meta {no-doc: true}
+"jumio.token.cache"
+
+// Opts keys that establish a per-call credential identity.
+IDENTITY_OPTS
+meta {no-doc: true}
+["access-token", "token", "client-id", "client-secret"]
+
+// Opts keys that route requests to a custom host.
+URL_OPTS
+meta {no-doc: true}
+["base-url", "auth-url", "token-url", "account-base-url", "retrieval-base-url"]
+
+// Keys whose values are always masked in `HttpError` bodies, compared after
+// lowercasing and stripping `-` and `_`.
+SENSITIVE_KEYS
+meta {no-doc: true}
+[
+  "accesstoken",
+  "refreshtoken",
+  "idtoken",
+  "clientsecret",
+  "clientid",
+  "secret",
+  "apikey",
+  "apitoken",
+  "sdktoken",
+  "callbacktoken",
+  "webhooksecret",
+  "authorization",
+  "token",
+  "password",
+  "firstname",
+  "lastname",
+  "middlename",
+  "fullname",
+  "dob",
+  "dateofbirth",
+  "birthdate",
+  "email",
+  "emailaddress",
+  "phone",
+  "phonenumber",
+  "telephone",
+  "mobile",
+  "address",
+  "street",
+  "city",
+  "subdivision",
+  "postalcode",
+  "postcode",
+  "line1",
+  "line2",
+  "idnumber",
+  "documentnumber",
+  "passportnumber",
+  "personalnumber",
+  "nationalid",
+  "ssn",
+  "socialsecuritynumber",
+  "taxid",
+  "tin",
+  "drivinglicense",
+  "driverslicense",
+  "mrz",
+  "mrzline1",
+  "mrzline2",
+  "mrzline3",
+  "extracteddata",
+  "biometric",
+  "facemap",
+  "selfie",
+  "image",
+  "downloadurl",
+  "signedurl"
+]
+
+// ---------------------------------------------------------------------------
+// Redaction
+// ---------------------------------------------------------------------------
+
+redact-text
+meta {
+    doc: """
+    Mask PII and credentials in free text: Bearer and Basic authorization
+    values become `Bearer [redacted]` / `Basic [redacted]`, JWTs become
+    `[redacted-token]`, emails become `[redacted-email]`, and dates of birth,
+    phone numbers, SSNs, and document numbers become `[redacted]`. Exposed for
+    testing.
+
+    **Example**
+
+    ```hot
+    ::jumio::api/redact-text("User jane@example.com DOB 1990-01-31 Bearer eyJhbGciOiJSUzI1NiJ9.abc.def")
+    // "User [redacted-email] DOB [redacted] Bearer [redacted]"
+    ```
+    """
+}
+fn (text: Str): Str {
+  text
+    |> ::re/replace-all("(?i)Bearer\\s+[A-Za-z0-9._~+/=-]+", "Bearer [redacted]")
+    |> ::re/replace-all("(?i)Basic\\s+[A-Za-z0-9+/=]+", "Basic [redacted]")
+    |> ::re/replace-all("eyJ[A-Za-z0-9_-]+\\.[A-Za-z0-9_-]+\\.[A-Za-z0-9_-]*", "[redacted-token]")
+    |> ::re/replace-all("[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\\.[A-Za-z]{2,}", "[redacted-email]")
+    |> ::re/replace-all("\\b[A-Za-z]{1,3}[0-9]{4,}\\b", "[redacted]")
+    |> ::re/replace-all("\\+?[0-9][0-9 ./()-]{2,}[0-9]", "[redacted]")
+}
+
+is-sensitive-key
+meta {
+    doc: """
+    True for an attribute name in Jumio's sensitive PII/secret key list in any
+    casing or separator style (`client_secret`, `dateOfBirth`, `documentNumber`,
+    `emailAddress`, `Authorization`, ...). Exposed for testing.
+
+    **Example**
+
+    ```hot
+    ::jumio::api/is-sensitive-key("dateOfBirth")  // true
+    ::jumio::api/is-sensitive-key("client_secret")  // true
+    ::jumio::api/is-sensitive-key("status")  // false
+    ```
+    """
+}
+fn (key: Any): Bool {
+  normalized lowercase(Str(key)) |> replace("-", "") |> replace("_", "")
+  in(normalized, SENSITIVE_KEYS)
+}
+
+redact
+meta {
+    doc: """
+    Recursively remove secrets and KYC PII from a decoded error payload: values
+    under sensitive keys (`dateOfBirth`, `firstName`, `documentNumber`, `mrz`,
+    `extractedData`, `client_secret`, `access_token`, ...) become
+    `"[redacted]"`, and remaining strings pass through `redact-text`. Applied
+    to every `HttpError`. Exposed for testing.
+
+    **Example**
+
+    ```hot
+    ::jumio::api/redact({dateOfBirth: "1990-01-31", client_secret: "s", detail: "bad request"})
+    // {dateOfBirth: "[redacted]", client_secret: "[redacted]", detail: "bad request"}
+    ```
+    """
+}
+fn (value: Any): Any {
+  cond {
+    is-map(value) => {
+      reduce(keys(value), (acc, k) {
+        v get(value, k)
+        assoc(acc, k, if(and(is-sensitive-key(k), is-some(v)), "[redacted]", redact(v)))
+      }, {})
+    }
+
+    is-vec(value) => { map(value, (item) { redact(item) }) }
+    is-str(value) => { redact-text(value) }
+    => { value }
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Headers and integer parsing
+// ---------------------------------------------------------------------------
+
+parse-int
+meta {
+    doc: """
+    Parse an `Int` from an `Int` or decimal-digit `Str`; returns `null` for
+    anything else without erring. Exposed for testing.
+
+    **Example**
+
+    ```hot
+    ::jumio::api/parse-int("30")  // 30
+    ::jumio::api/parse-int("Wed, 21 Oct 2026 07:28:00 GMT")  // null
+    ```
+    """
+}
+fn (value: Any): Int? {
+  cond {
+    is-int(value) => { value }
+    not(is-str(value)) => { null }
+    ::re/is-match(trim(value), "^-?[0-9]{1,15}$") => { Int(trim(value)) }
+    => { null }
+  }
+}
+
+header-raw
+meta {no-doc: true}
+fn (headers: Any, name: Str): Any {
+  hs if(is-map(headers), headers, {})
+  wanted lowercase(name)
+  direct get(hs, wanted)
+  cond {
+    is-some(direct) => { direct }
+    => {
+      found find-first(keys(hs), (k) { eq(lowercase(Str(k)), wanted) })
+      if(is-null(found), null, get(hs, found))
+    }
+  }
+}
+
+header
+meta {
+    doc: """
+    Look up a header value by name case-insensitively (`null` when absent).
+    Joins multi-value `Vec` headers with `", "`. Exposed for testing.
+
+    **Example**
+
+    ```hot
+    ::jumio::api/header({"Retry-After": "12"}, "retry-after")  // "12"
+    ::jumio::api/header({}, "retry-after")  // null
+    ```
+    """
+}
+fn (headers: Any, name: Str): Str? {
+  raw header-raw(headers, name)
+  cond {
+    is-null(raw) => { null }
+    is-vec(raw) => { join(map(raw, (x) { Str(x) }), ", ") }
+    => { Str(raw) }
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Errors
+// ---------------------------------------------------------------------------
+
+HttpError
+meta {
+    doc: """
+    A non-2xx Jumio API or OAuth 2.0 token response.
+
+    - `status`: HTTP status code (`400`, `401`, `403`, `404`, `429`, `5xx`, ...)
+    - `headers`: response headers Map
+    - `body`: decoded and PII/secret-redacted response body
+    - `message`: one readable summary line with PII and secrets redacted, e.g.
+      `"jumio: HTTP 429: Too Many Requests: Request limit exceeded"`
+    - `error-code`: machine code when present (`error`, `code`, `errorCode`, or
+      `type`), else `null`
+    - `title`: RFC 7807 `title` when present (e.g. `"Too Many Requests"`), else
+      `null`
+    - `retry-after`: non-negative integer seconds parsed from `Retry-After`, or
+      `null`
+
+    Sensitive KYC PII and credentials are redacted from `body`, `title`, and
+    `message`, so an `HttpError` is safe to log.
+
+    **Example**
+
+    ```hot
+    resp ::hot::http/HttpResponse({status: 429, headers: {"Retry-After": "10"}, body: {title: "Too Many Requests", status: 429, detail: "Request limit exceeded"}})
+    e ::jumio::api/HttpError(resp)
+    e.status  // 429
+    e.retry-after  // 10
+    ```
+    """
+}
+type {
+    status: Int,
+    headers: Map,
+    body: Any,
+    message: Str,
+    error-code: Str?,
+    title: Str?,
+    retry-after: Int?
+}
+
+decode-body
+meta {no-doc: true}
+fn (body: Any): Any {
+  cond {
+    is-bytes(body) => {
+      text Str(body)
+      parsed from-json(text)
+      if(is-err(parsed), text, parsed)
+    }
+
+    is-str(body) => {
+      trimmed trim(body)
+      cond {
+        or(starts-with(trimmed, "{"), starts-with(trimmed, "[")) => {
+          parsed from-json(trimmed)
+          if(is-err(parsed), body, parsed)
+        }
+        => { body }
+      }
+    }
+    => { body }
+  }
+}
+
+non-blank
+meta {no-doc: true}
+fn (value: Any): Str? {
+  if(is-str(value), if(is-blank(value), null, trim(value)), null)
+}
+
+error-code
+meta {
+    doc: """
+    Extract a machine error code from a decoded Jumio or OAuth error body
+    (`error`, `code`, `errorCode`, or `type`), or `null` when absent. Exposed
+    for testing.
+
+    **Example**
+
+    ```hot
+    ::jumio::api/error-code({error: "invalid_client", error_description: "Bad credentials"})  // "invalid_client"
+    ::jumio::api/error-code({title: "Too Many Requests", status: 429})  // null
+    ```
+    """
+}
+fn (body: Any): Str? {
+  cond {
+    not(is-map(body)) => { null }
+    => {
+      or(
+        non-blank(get(body, "error")),
+        non-blank(get(body, "code")),
+        non-blank(get(body, "errorCode")),
+        non-blank(get(body, "type"))
+      )
+    }
+  }
+}
+
+error-title
+meta {
+    doc: """
+    Extract the RFC 7807 `title` from a decoded Jumio error body (redacted), or
+    `null` when absent. Exposed for testing.
+
+    **Example**
+
+    ```hot
+    ::jumio::api/error-title({title: "Too Many Requests", status: 429, detail: "Request limit exceeded"})
+    // "Too Many Requests"
+    ```
+    """
+}
+fn (body: Any): Str? {
+  cond {
+    not(is-map(body)) => { null }
+    => {
+      raw non-blank(get(body, "title"))
+      if(is-some(raw), redact-text(raw), null)
+    }
+  }
+}
+
+error-message
+meta {
+    doc: """
+    Format a Jumio or OAuth error response as one redacted line:
+    `jumio: HTTP {status}: {detail}`. Handles Jumio RFC 7807
+    `{title, detail}`, REST `{message}` / `{errors}`, OAuth
+    `{error, error_description}`, and plain-text bodies. Exposed for testing.
+
+    **Example**
+
+    ```hot
+    ::jumio::api/error-message(429, {title: "Too Many Requests", status: 429, detail: "Request limit exceeded"})
+    // "jumio: HTTP 429: Too Many Requests: Request limit exceeded"
+
+    ::jumio::api/error-message(401, {error: "invalid_client", error_description: "Invalid client credentials"})
+    // "jumio: HTTP 401: invalid_client: Invalid client credentials"
+    ```
+    """
+}
+fn (status: Int, body: Any): Str {
+  detail cond {
+    is-null(body) => { "no error details" }
+    is-map(body) => {
+      oauth-err non-blank(get(body, "error"))
+      oauth-desc non-blank(get(body, "error_description"))
+      title non-blank(get(body, "title"))
+      rfc-detail non-blank(get(body, "detail"))
+      msg or(non-blank(get(body, "message")), non-blank(get(body, "errorMessage")))
+      errs get(body, "errors")
+      cond {
+        is-some(oauth-err) => {
+          if(is-some(oauth-desc), `${oauth-err}: ${oauth-desc}`, oauth-err)
+        }
+
+        and(is-some(title), is-some(rfc-detail)) => { `${title}: ${rfc-detail}` }
+        is-some(rfc-detail) => { rfc-detail }
+        is-some(msg) => { msg }
+        is-some(title) => { title }
+        and(is-vec(errs), not(is-empty(errs))) => {
+          parts filter(map(errs, (e) {
+            cond {
+              is-map(e) => { or(non-blank(get(e, "detail")), non-blank(get(e, "message")), non-blank(get(e, "title")), "") }
+              is-str(e) => { trim(e) }
+              => { "" }
+            }
+          }), (s) { not(is-blank(s)) })
+          if(is-empty(parts), "no error details", join(parts, "; "))
+        }
+        => { "no error details" }
+      }
+    }
+
+    is-some(non-blank(body)) => {
+      t trim(body)
+      if(gt(length(t), 200), `${slice(t, 0, 200)}...`, t)
+    }
+    => { "no error details" }
+  }
+
+  `jumio: HTTP ${status}: ${redact-text(detail)}`
+}
+
+plain-error
+meta {no-doc: true}
+fn (value: Result): Any {
+  payload if(is-err(value), err-value(value), value)
+  cond {
+    or(is-null(payload), is-str(payload), is-int(payload)) => { payload }
+    => { untype(payload) }
+  }
+}
+
+non-negative-int
+meta {no-doc: true}
+fn (value: Any): Int? {
+  n parse-int(value)
+  if(and(is-some(n), gte(n, 0)), n, null)
+}
+
+retry-after
+meta {
+    doc: """
+    Parse the `Retry-After` delay in non-negative integer seconds from an
+    `HttpError`, a `Result.Err` carrying one, an `HttpResponse`, a headers
+    `Map`, or a raw `Str`/`Int`. Returns `null` when absent, negative, or
+    non-numeric.
+
+    **Example**
+
+    ```hot
+    ::jumio::api/retry-after({"Retry-After": "12"})  // 12
+    ::jumio::api/retry-after({})  // null
+    ```
+    """
+}
+fn (source: Result): Int? {
+  payload plain-error(source)
+  cond {
+    or(is-int(payload), is-str(payload)) => { non-negative-int(payload) }
+    not(is-map(payload)) => { null }
+    is-some(get(payload, "retry-after")) => { non-negative-int(get(payload, "retry-after")) }
+    is-map(get(payload, "headers")) => { non-negative-int(header(get(payload, "headers"), "retry-after")) }
+    => { non-negative-int(header(payload, "retry-after")) }
+  }
+}
+
+HttpResponse -> HttpError
+meta {
+    doc: """
+    Coerce a non-2xx `HttpResponse` into a PII/secret-redacted `HttpError`.
+
+    **Example**
+
+    ```hot
+    resp ::hot::http/HttpResponse({status: 404, headers: {}, body: {title: "Not Found", detail: "Account not found"}})
+    ::jumio::api/HttpError(resp).status  // 404
+    ```
+    """
+}
+fn (response: HttpResponse): HttpError {
+  headers or(response.headers, {})
+  body redact(decode-body(response.body))
+  HttpError({
+    status: response.status,
+    headers: headers,
+    body: body,
+    message: error-message(response.status, body),
+    error-code: error-code(body),
+    title: error-title(body),
+    retry-after: retry-after(headers)
+  })
+}
+
+error-status
+meta {
+    doc: """
+    The HTTP status of a failed call (an `HttpError` or `Result.Err` carrying
+    one), or `null` for transport or validation errors.
+
+    **Example**
+
+    ```hot
+    ::jumio::api/error-status(err({status: 429}))  // 429
+    ::jumio::api/error-status(err("connection refused"))  // null
+    ```
+    """
+}
+fn (error: Result): Int? {
+  payload plain-error(error)
+  if(is-map(payload), parse-int(get(payload, "status")), null)
+}
+
+is-retryable
+meta {
+    doc: """
+    True when a failed call is worth retrying later: HTTP `408`, `429`, `500`,
+    `502`, `503`, or `504`.
+
+    **Example**
+
+    ```hot
+    ::jumio::api/is-retryable(err({status: 429}))  // true
+    ::jumio::api/is-retryable(err({status: 403}))  // false
+    ```
+    """
+}
+fn (error: Result): Bool {
+  status error-status(error)
+  and(is-some(status), in(status, RETRYABLE_STATUSES))
+}
+
+// ---------------------------------------------------------------------------
+// Regions, URLs, and credential resolution
+// ---------------------------------------------------------------------------
+
+resolve-region
+meta {
+    doc: """
+    Normalize a Jumio data center region name to `"us"`, `"eu"`, or `"sg"`.
+    Accepts canonical codes (`"us"`, `"eu"`, `"sg"`) as well as datacenter
+    aliases (`"amer"`, `"amer-1"`, `"emea"`, `"emea-1"`, `"sgp"`, `"apac"`,
+    `"apac-1"`). `null` defaults to `"us"`; any unknown region returns `Err`.
+    Exposed for testing.
+
+    **Example**
+
+    ```hot
+    ::jumio::api/resolve-region("EU")  // "eu"
+    ::jumio::api/resolve-region("apac-1")  // "sg"
+    ::jumio::api/resolve-region(null)  // "us"
+    ```
+    """
+}
+fn (region: Any): Str {
+  cond {
+    is-null(region) => { DEFAULT_REGION }
+    not(is-str(region)) => { err(`jumio: region must be "us", "eu", or "sg" (got '${region}')`) }
+    => {
+      name lowercase(trim(region))
+      cond {
+        is-empty(name) => { DEFAULT_REGION }
+        in(name, ["us", "amer", "amer-1"]) => { "us" }
+        in(name, ["eu", "emea", "emea-1"]) => { "eu" }
+        in(name, ["sg", "sgp", "apac", "apac-1"]) => { "sg" }
+        => { err(`jumio: unknown region '${region}' (expected "us", "eu", or "sg")`) }
+      }
+    }
+  }
+}
+
+region-hosts
+meta {
+    doc: """
+    Return the `{auth, account, retrieval}` URLs for a Jumio region (`"us"`,
+    `"eu"`, or `"sg"`, plus datacenter aliases). Returns `Err` for unknown
+    regions.
+
+    **Example**
+
+    ```hot
+    ::jumio::api/region-hosts("sg").account
+    // "https://account.apac-1.jumio.ai"
+    ```
+    """
+}
+fn (region: Str): Map {
+  canonical resolve-region(region)
+  if(is-err(canonical), canonical, get(REGIONS, canonical))
+}
+
+strip-trailing-slashes
+meta {no-doc: true}
+fn (url: Str): Str {
+  cond {
+    ends-with(url, "/") => { strip-trailing-slashes(slice(url, 0, sub(length(url), 1))) }
+    => { url }
+  }
+}
+
+normalize-url
+meta {
+    doc: """
+    Trim a URL, require an `https://` or `http://` scheme, and strip trailing
+    slashes. Rejects blank strings or unsupported schemes with `Err`. Exposed
+    for testing.
+
+    **Example**
+
+    ```hot
+    ::jumio::api/normalize-url("https://account.emea-1.jumio.ai/")
+    // "https://account.emea-1.jumio.ai"
+    ```
+    """
+}
+fn (raw: Str): Str {
+  trimmed trim(raw)
+  cleaned strip-trailing-slashes(trimmed)
+  cond {
+    or(starts-with(cleaned, "https://"), starts-with(cleaned, "http://")) => { cleaned }
+    => { err(`jumio: URL must start with https:// or http:// (got '${trimmed}')`) }
+  }
+}
+
+RequestOptions
+meta {
+    doc: """
+    Per-call options accepted as the optional trailing Map of every API-calling
+    function. A plain Map with the same keys works too.
+
+    - `access-token` (or `token`): pre-minted Jumio Bearer access token
+    - `client-id` + `client-secret`: OAuth 2.0 client credentials (exchanged
+      using HTTP Basic auth against `/oauth2/token` and cached per run)
+    - `region`: `"us"` (default, `amer-1`), `"eu"` (`emea-1`), or `"sg"`
+      (`apac-1`)
+    - `base-url`: convenience custom host applied to both Account and Retrieval
+      APIs (requires per-call credentials)
+    - `auth-url` (or `token-url`): custom OAuth 2.0 token URL (requires
+      per-call credentials)
+    - `account-base-url`: custom Account API host (requires per-call
+      credentials)
+    - `retrieval-base-url`: custom Retrieval API host (requires per-call
+      credentials)
+    - `user-agent`: custom `User-Agent` header (`Company App/Version`)
+    - `service`: explicit service host selector (`"account"` or `"retrieval"`)
+      for `send` and `call`
+
+    **Example**
+
+    ```hot
+    opts ::jumio::api/RequestOptions({region: "eu", access-token: ::hot::ctx/get("tenant.jumio.token")})
+    opts.region  // "eu"
+    ```
+    """
+}
+type {
+    access-token: Str?,
+    token: Str?,
+    client-id: Str?,
+    client-secret: Str?,
+    region: Str?,
+    base-url: Str?,
+    auth-url: Str?,
+    token-url: Str?,
+    account-base-url: Str?,
+    retrieval-base-url: Str?,
+    user-agent: Str?,
+    service: Str?
+}
+
+blank-option
+meta {no-doc: true}
+fn (opts: Map, names: Vec): Str? {
+  find-first(names, (name) { and(in(name, keys(opts)), is-null(non-blank(get(opts, name)))) })
+}
+
+has-identity
+meta {no-doc: true}
+fn (opts: Map): Bool {
+  some(IDENTITY_OPTS, (name) { is-some(non-blank(get(opts, name))) })
+}
+
+mark-credentials
+meta {
+    doc: """
+    Mask any credential values present in `opts` (`access-token`, `token`,
+    `client-id`, `client-secret`) in the run's call records. Returns `null`.
+
+    **Example**
+
+    ```hot
+    ::jumio::api/mark-credentials({access-token: ::hot::ctx/get("tenant.jumio.token")})
+    ```
+    """
+}
+fn (opts: Map): Any {
+  secrets filter([
+    non-blank(get(opts, "access-token")),
+    non-blank(get(opts, "token")),
+    non-blank(get(opts, "client-id")),
+    non-blank(get(opts, "client-secret"))
+  ], is-some)
+  if(not(is-empty(secrets)), ::ctx/mark-secret(secrets))
+  null
+}
+
+resolve-urls
+meta {no-doc: true}
+fn (hosts: Map, raw-base: Str?, raw-auth: Str?, raw-account: Str?, raw-retrieval: Str?): Map {
+  auth-url if(is-some(raw-auth), normalize-url(raw-auth), hosts.auth)
+  acct-src or(raw-account, raw-base)
+  ret-src or(raw-retrieval, raw-base)
+  account-url if(is-some(acct-src), normalize-url(acct-src), hosts.account)
+  retrieval-url if(is-some(ret-src), normalize-url(ret-src), hosts.retrieval)
+  cond {
+    is-err(auth-url) => { auth-url }
+    is-err(account-url) => { account-url }
+    is-err(retrieval-url) => { retrieval-url }
+    => {
+      {
+        auth-url: auth-url,
+        account-base-url: account-url,
+        retrieval-base-url: retrieval-url
+      }
+    }
+  }
+}
+
+resolve-from
+meta {
+    doc: """
+    Pure credential and regional endpoint resolver: merges `opts` over
+    `ctx-values` (`jumio.access.token`, `jumio.client.id`,
+    `jumio.client.secret`, `jumio.region`, `jumio.auth.url`,
+    `jumio.account.base.url`, `jumio.retrieval.base.url`, `jumio.user.agent`)
+    and regional defaults.
+
+    Security rules:
+    - Any credential, region, URL, `user-agent`, or `service` key present in
+      `opts` with a blank or `null` value returns `Err`, never falling back to
+      context.
+    - Any per-call URL override (`base-url`, `auth-url`, `token-url`,
+      `account-base-url`, `retrieval-base-url`) without per-call credentials
+      returns `Err` so context secrets never leak to a custom host.
+    - Per-call credentials replace the context identity and context custom URLs
+      completely (no mixing `opts.client-id` with `jumio.client.secret` or
+      sending tenant credentials to a context custom URL).
+
+    Exposed for testing; `resolve` feeds it the context and masks secrets.
+
+    **Example**
+
+    ```hot
+    cfg ::jumio::api/resolve-from({}, {"jumio.client.id": "cid", "jumio.client.secret": "sec", "jumio.region": "eu"})
+    cfg.flow  // "client-credentials"
+    cfg.account-base-url  // "https://account.emea-1.jumio.ai"
+    ```
+    """
+}
+fn (opts: Map, ctx-values: Map): Map {
+  checked-keys [...IDENTITY_OPTS, ...URL_OPTS, "region", "user-agent", "service"]
+  blank blank-option(opts, checked-keys)
+  url-opt find-first(URL_OPTS, (name) { in(name, keys(opts)) })
+  has-id has-identity(opts)
+
+  cond {
+    is-some(blank) => {
+      err(`jumio: ${blank} is in the call's opts but is blank or null. Pass a non-blank value, or omit ${blank}.`)
+    }
+
+    and(is-some(url-opt), not(has-id)) => {
+      err(`jumio: ${url-opt} is in the call's opts without per-call credentials. Pass access-token or client-id + client-secret with it; context secrets are never sent to a per-call URL.`)
+    }
+
+    => {
+      raw-region or(non-blank(get(opts, "region")), non-blank(get(ctx-values, "jumio.region")))
+      region resolve-region(raw-region)
+      cond {
+        is-err(region) => { region }
+        => {
+          hosts get(REGIONS, region)
+          ua or(non-blank(get(opts, "user-agent")), non-blank(get(ctx-values, "jumio.user.agent")), USER_AGENT)
+          cond {
+            has-id => {
+              urls resolve-urls(
+                hosts,
+                non-blank(get(opts, "base-url")),
+                or(non-blank(get(opts, "auth-url")), non-blank(get(opts, "token-url"))),
+                non-blank(get(opts, "account-base-url")),
+                non-blank(get(opts, "retrieval-base-url"))
+              )
+              tok or(non-blank(get(opts, "access-token")), non-blank(get(opts, "token")))
+              cid non-blank(get(opts, "client-id"))
+              csec non-blank(get(opts, "client-secret"))
+              cond {
+                is-err(urls) => { urls }
+                is-some(tok) => {
+                  {
+                    flow: "access-token",
+                    access-token: tok,
+                    client-id: null,
+                    client-secret: null,
+                    region: region,
+                    auth-url: urls.auth-url,
+                    account-base-url: urls.account-base-url,
+                    retrieval-base-url: urls.retrieval-base-url,
+                    user-agent: ua
+                  }
+                }
+
+                is-null(cid) => { err("jumio: client-secret was provided in opts without client-id.") }
+                is-null(csec) => { err("jumio: client-id was provided in opts without client-secret.") }
+                => {
+                  {
+                    flow: "client-credentials",
+                    access-token: null,
+                    client-id: cid,
+                    client-secret: csec,
+                    region: region,
+                    auth-url: urls.auth-url,
+                    account-base-url: urls.account-base-url,
+                    retrieval-base-url: urls.retrieval-base-url,
+                    user-agent: ua
+                  }
+                }
+              }
+            }
+
+            => {
+              urls resolve-urls(
+                hosts,
+                null,
+                non-blank(get(ctx-values, "jumio.auth.url")),
+                non-blank(get(ctx-values, "jumio.account.base.url")),
+                non-blank(get(ctx-values, "jumio.retrieval.base.url"))
+              )
+              tok non-blank(get(ctx-values, "jumio.access.token"))
+              cid non-blank(get(ctx-values, "jumio.client.id"))
+              csec non-blank(get(ctx-values, "jumio.client.secret"))
+              cond {
+                is-err(urls) => { urls }
+                is-some(tok) => {
+                  {
+                    flow: "access-token",
+                    access-token: tok,
+                    client-id: null,
+                    client-secret: null,
+                    region: region,
+                    auth-url: urls.auth-url,
+                    account-base-url: urls.account-base-url,
+                    retrieval-base-url: urls.retrieval-base-url,
+                    user-agent: ua
+                  }
+                }
+
+                and(is-some(cid), is-some(csec)) => {
+                  {
+                    flow: "client-credentials",
+                    access-token: null,
+                    client-id: cid,
+                    client-secret: csec,
+                    region: region,
+                    auth-url: urls.auth-url,
+                    account-base-url: urls.account-base-url,
+                    retrieval-base-url: urls.retrieval-base-url,
+                    user-agent: ua
+                  }
+                }
+
+                is-some(cid) => { err("jumio: jumio.client.id is set but jumio.client.secret is missing.") }
+                is-some(csec) => { err("jumio: jumio.client.secret is set but jumio.client.id is missing.") }
+                => {
+                  err("jumio: no credentials configured. Set jumio.access.token, or jumio.client.id and jumio.client.secret in Context Variables, or pass them in opts.")
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+}
+
+ctx-values
+meta {no-doc: true}
+fn (): Map {
+  tok ::ctx/get("jumio.access.token")
+  cid ::ctx/get("jumio.client.id")
+  csec ::ctx/get("jumio.client.secret")
+  secrets filter([non-blank(tok), non-blank(cid), non-blank(csec)], is-some)
+  if(not(is-empty(secrets)), ::ctx/mark-secret(secrets))
+  {
+    "jumio.access.token": tok,
+    "jumio.client.id": cid,
+    "jumio.client.secret": csec,
+    "jumio.region": ::ctx/get("jumio.region"),
+    "jumio.auth.url": ::ctx/get("jumio.auth.url"),
+    "jumio.account.base.url": ::ctx/get("jumio.account.base.url"),
+    "jumio.retrieval.base.url": ::ctx/get("jumio.retrieval.base.url"),
+    "jumio.user.agent": ::ctx/get("jumio.user.agent")
+  }
+}
+
+resolve
+meta {
+    ctx: {
+        "jumio.access.token": {required: false},
+        "jumio.client.id": {required: false},
+        "jumio.client.secret": {required: false},
+        "jumio.region": {required: false, secret: false},
+        "jumio.auth.url": {required: false, secret: false},
+        "jumio.account.base.url": {required: false, secret: false},
+        "jumio.retrieval.base.url": {required: false, secret: false},
+        "jumio.user.agent": {required: false, secret: false}
+    },
+    doc: """
+    Resolve credentials and regional hosts for one Jumio call from `opts` over
+    the `jumio.*` context variables (see `resolve-from`). Marks every
+    credential with `::hot::ctx/mark-secret` and never writes `opts` into
+    context.
+
+    **Example**
+
+    ```hot
+    creds ::jumio::api/resolve({access-token: ::hot::ctx/get("tenant.jumio.token"), region: "eu"})
+    creds.account-base-url  // "https://account.emea-1.jumio.ai"
+    ```
+    """
+}
+fn
+(): Map {
+  resolve({})
+},
+(options: Any): Map {
+  opts if(is-null(options), {}, untype(options))
+  mark-credentials(opts)
+  resolve-from(opts, ctx-values())
+}
+
+is-configured
+meta {
+    doc: """
+    True when context holds a complete Jumio credential set (`jumio.access.token`
+    or `jumio.client.id` + `jumio.client.secret`). Useful for gating live smoke
+    tests.
+
+    **Example**
+
+    ```hot
+    if(::jumio::api/is-configured(), ::jumio::api/resolve().region, null)
+    ```
+    """
+}
+fn (): Bool {
+  is-ok(resolve-from({}, ctx-values()))
+}
+
+// ---------------------------------------------------------------------------
+// OAuth 2.0 client credentials (HTTP Basic) & per-run token cache
+// ---------------------------------------------------------------------------
+
+basic-auth-header
+meta {
+    doc: """
+    Build the HTTP Basic `Authorization` header required by Jumio's OAuth 2.0
+    token endpoint (`Basic base64(client-id:client-secret)`). Marks both
+    credentials and the encoded header with `::hot::ctx/mark-secret`. Exposed
+    for testing.
+
+    **Example**
+
+    ```hot
+    ::jumio::api/basic-auth-header("my-id", "my-secret")
+    // "Basic bXktaWQ6bXktc2VjcmV0"
+    ```
+    """
+}
+fn (client-id: Str, client-secret: Str): Str {
+  ::ctx/mark-secret([client-id, client-secret])
+  ::ctx/mark-secret(`Basic ${::b64/encode(`${client-id}:${client-secret}`)}`)
+}
+
+token-fingerprint
+meta {
+    doc: """
+    SHA-256 hash of a client-credentials configuration (`auth-url`, `client-id`,
+    `client-secret`) so cached tokens are scoped per tenant and region and raw
+    secrets never appear in cache keys. Exposed for testing.
+
+    **Example**
+
+    ```hot
+    creds {auth-url: "https://auth.amer-1.jumio.ai/oauth2/token", client-id: "cid", client-secret: "sec"}
+    length(::jumio::api/token-fingerprint(creds))  // 64
+    ```
+    """
+}
+fn (creds: Map): Str {
+  parts [
+    Str(or(get(creds, "auth-url"), "")),
+    Str(or(get(creds, "client-id"), "")),
+    Str(or(get(creds, "client-secret"), ""))
+  ]
+  ::hash/sha256(join(parts, "\n"))
+}
+
+cache-key
+meta {
+    doc: """
+    The per-run secret context key storing the cached access token for a
+    credentials fingerprint. Exposed for testing.
+
+    **Example**
+
+    ```hot
+    ::jumio::api/cache-key("abc")  // "jumio.token.cache.abc"
+    ```
+    """
+}
+fn (fingerprint: Str): Str {
+  `${CACHE_KEY}.${fingerprint}`
+}
+
+token-expiry
+meta {
+    doc: """
+    Compute the Unix epoch-second deadline when a minted token should be
+    refreshed: `now + expires_in - 60` (defaulting `expires_in` to 3600).
+    Exposed for testing.
+
+    **Example**
+
+    ```hot
+    ::jumio::api/token-expiry({expires_in: 3600}, 1000)  // 4540
+    ```
+    """
+}
+fn (tokens: Map, now: Int): Int {
+  lifetime or(non-negative-int(get(tokens, "expires_in")), DEFAULT_TOKEN_TTL)
+  sub(add(now, lifetime), TOKEN_EXPIRY_SLACK_SECONDS)
+}
+
+cached-token
+meta {
+    doc: """
+    Return the cached access token for `fingerprint` at `now` (Unix epoch
+    seconds), or `null` when missing, mismatched, or expired. Exposed for
+    testing.
+
+    **Example**
+
+    ```hot
+    entry {fingerprint: "fp1", expires-at: 2000, token: "tok_abc"}
+    ::jumio::api/cached-token(entry, "fp1", 1500)  // "tok_abc"
+    ::jumio::api/cached-token(entry, "fp1", 2000)  // null
+    ```
+    """
+}
+fn (entry: Any, fingerprint: Str, now: Int): Str? {
+  cond {
+    not(is-map(entry)) => { null }
+    ne(get(entry, "fingerprint"), fingerprint) => { null }
+    not(is-str(get(entry, "token"))) => { null }
+    and(is-int(get(entry, "expires-at")), gte(now, get(entry, "expires-at"))) => { null }
+    => { get(entry, "token") }
+  }
+}
+
+build-token-request
+meta {
+    doc: """
+    Build (without sending) Jumio's `POST /oauth2/token` client-credentials
+    request: sends HTTP Basic authentication (`client-id:client-secret`) and
+    `Content-Type: application/x-www-form-urlencoded` with body
+    `grant_type=client_credentials`. Exposed for testing.
+
+    **Example**
+
+    ```hot
+    creds ::jumio::api/resolve-from({client-id: "cid", client-secret: "sec", region: "us"}, {})
+    req ::jumio::api/build-token-request(creds)
+    req.url  // "https://auth.amer-1.jumio.ai/oauth2/token"
+    req.body  // "grant_type=client_credentials"
+    ```
+    """
+}
+fn (creds: Map): HttpRequest {
+  ua or(non-blank(get(creds, "user-agent")), USER_AGENT)
+  HttpRequest({
+    method: "POST",
+    url: creds.auth-url,
+    headers: {
+      Authorization: basic-auth-header(creds.client-id, creds.client-secret),
+      Accept: "application/json",
+      "Content-Type": "application/x-www-form-urlencoded",
+      "User-Agent": ua
+    },
+    body: ::uri/encode-query({grant_type: "client_credentials"})
+  })
+}
+
+parse-token-response
+meta {
+    doc: """
+    Parse a `POST /oauth2/token` `HttpResponse` into `{token, expires-at,
+    token-type, scope}` with tokens masked via `::oauth2/mark-tokens`, or an
+    `Err` carrying `HttpError` on non-2xx. Exposed for testing.
+
+    **Example**
+
+    ```hot
+    resp ::hot::http/HttpResponse({status: 200, headers: {}, body: {access_token: "tok_1", expires_in: 3600, token_type: "Bearer"}})
+    minted ::jumio::api/parse-token-response(resp, 1000)
+    minted.expires-at  // 4540
+    ```
+    """
+}
+fn (response: Result, now: Int): Map {
+  cond {
+    is-err(response) => { response }
+    not(is-ok-response(response)) => { err(HttpError(response)) }
+    => {
+      body ::oauth2/mark-tokens(decode-body(response.body))
+      tok if(is-map(body), non-blank(get(body, "access_token")), null)
+      cond {
+        is-null(tok) => { err("jumio: token endpoint returned 2xx without an access_token") }
+        => {
+          {
+            token: ::ctx/mark-secret(tok),
+            expires-at: token-expiry(body, now),
+            token-type: or(get(body, "token_type"), "Bearer"),
+            scope: get(body, "scope")
+          }
+        }
+      }
+    }
+  }
+}
+
+exchange-token
+meta {
+    doc: """
+    Mint a fresh OAuth 2.0 Bearer access token via `POST /oauth2/token` using
+    HTTP Basic client credentials, bypassing the per-run cache.
+
+    **Example**
+
+    ```hot
+    creds ::jumio::api/resolve({client-id: ::hot::ctx/get("jumio.client.id"), client-secret: ::hot::ctx/get("jumio.client.secret")})
+    minted ::jumio::api/exchange-token(creds)
+    minted.expires-at
+    ```
+    """
+}
+fn (creds: Map): Map {
+  response ::hot::http/request(build-token-request(creds))
+  parse-token-response(response, ::time/epoch-seconds())
+}
+
+access-token
+meta {
+    doc: """
+    Obtain a Bearer access token for resolved credentials: returns
+    `creds.access-token` directly for access-token auth, or returns the
+    per-run cached client-credentials token (exchanging a new one on cache miss
+    or expiry).
+
+    **Example**
+
+    ```hot
+    creds ::jumio::api/resolve({access-token: "tok_123"})
+    ::jumio::api/access-token(creds)  // "tok_123"
+    ```
+    """
+}
+fn (creds: Map): Str {
+  cond {
+    eq(get(creds, "flow"), "access-token") => { ::ctx/mark-secret(creds.access-token) }
+    => {
+      fp token-fingerprint(creds)
+      key cache-key(fp)
+      hit cached-token(::ctx/get(key), fp, ::time/epoch-seconds())
+      cond {
+        is-some(hit) => { ::ctx/mark-secret(hit) }
+        => {
+          minted exchange-token(creds)
+          cond {
+            is-err(minted) => { minted }
+            => {
+              ::ctx/set-secret(key, {fingerprint: fp, expires-at: minted.expires-at, token: minted.token})
+              minted.token
+            }
+          }
+        }
+      }
+    }
+  }
+}
+
+invalidate
+meta {
+    doc: """
+    Drop the per-run cached OAuth token for the resolved credentials (from
+    context or `opts`) so the next call mints a fresh token. Returns `null`.
+
+    **Example**
+
+    ```hot
+    ::jumio::api/invalidate()
+    ::jumio::api/invalidate({client-id: "cid_1", client-secret: ::hot::ctx/get("tenant.jumio.secret")})
+    ```
+    """
+}
+fn
+(): Any {
+  invalidate({})
+},
+(opts: Map): Any {
+  creds resolve(opts)
+  cond {
+    is-err(creds) => { null }
+    ne(get(creds, "flow"), "client-credentials") => { null }
+    => {
+      ::ctx/set-secret(cache-key(token-fingerprint(creds)), null)
+      null
+    }
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Bodies, query strings, path segments, and service routing
+// ---------------------------------------------------------------------------
+
+compact
+meta {
+    doc: """
+    Recursively drop `null` values from Maps and Vectors so POST/PUT/PATCH
+    payloads never emit JSON `null` for unset optional fields. `false`, `0`,
+    `""`, and empty maps are preserved. Exposed for testing.
+
+    **Example**
+
+    ```hot
+    ::jumio::api/compact({customerInternalReference: "ref-1", userReference: null, web: {successUrl: "https://example.com/ok", errorUrl: null}})
+    // {customerInternalReference: "ref-1", web: {successUrl: "https://example.com/ok"}}
+    ```
+    """
+}
+fn (value: Any): Any {
+  cond {
+    is-map(value) => {
+      reduce(keys(value), (acc, k) {
+        v get(value, k)
+        if(is-null(v), acc, assoc(acc, k, compact(v)))
+      }, {})
+    }
+
+    is-vec(value) => { map(filter(value, is-some), (item) { compact(item) }) }
+    => { value }
+  }
+}
+
+query-string
+meta {
+    doc: """
+    Build a `?a=1&b=2` query string from non-null entries of `params`, dropping
+    empty vectors. Non-empty `Vec` values are comma-joined. Returns `""` when
+    nothing remains. Exposed for testing.
+
+    **Example**
+
+    ```hot
+    ::jumio::api/query-string({include: ["decision", "capabilities"], unused: null})
+    // "?include=decision%2Ccapabilities"
+    ```
+    """
+}
+fn (params: Map): Str {
+  kept filter-vals(untype(params), (v) {
+    cond {
+      is-null(v) => { false }
+      is-vec(v) => { not(is-empty(filter(v, is-some))) }
+      => { true }
+    }
+  })
+  pairs map(keys(kept), (k) {
+    v get(kept, k)
+    text if(is-vec(v), join(map(filter(v, is-some), (x) { Str(x) }), ","), Str(v))
+    `${::uri/encode(Str(k))}=${::uri/encode(text)}`
+  })
+  if(is-empty(pairs), "", `?${join(pairs, "&")}`)
+}
+
+seg
+meta {
+    doc: """
+    Percent-encode one URL path segment (`accountId`, `workflowExecutionId`,
+    `credentialId`, or `classifier`).
+
+    **Example**
+
+    ```hot
+    ::jumio::api/seg("acc/..1")  // "acc%2F..1"
+    ```
+    """
+}
+fn (id: Any): Str {
+  ::uri/encode(Str(id))
+}
+
+normalize-path
+meta {no-doc: true}
+fn (path: Str): Str {
+  trimmed trim(path)
+  cond {
+    is-empty(trimmed) => { "" }
+    starts-with(trimmed, "/") => { trimmed }
+    => { `/${trimmed}` }
+  }
+}
+
+service-for-request
+meta {
+    doc: """
+    Infer which Jumio host (`"account"` or `"retrieval"`) owns a `(method, path)`
+    pair when callers use the low-level `send` or `call` escape hatch without an
+    explicit `service` argument: `GET` and `DELETE` requests (and any path under
+    `/workflow-executions/` or `/credentials/`) target `"retrieval"`, while
+    `POST`/`PUT` on `/api/v1/accounts` target `"account"`. Exposed for testing.
+
+    **Example**
+
+    ```hot
+    ::jumio::api/service-for-request("POST", "/api/v1/accounts")  // "account"
+    ::jumio::api/service-for-request("GET", "/api/v1/accounts/acc-1/workflow-executions/wf-1")  // "retrieval"
+    ::jumio::api/service-for-request("DELETE", "/api/v1/accounts/acc-1")  // "retrieval"
+    ```
+    """
+}
+fn (method: Str, path: Str): Str {
+  m uppercase(trim(method))
+  p normalize-path(path)
+  cond {
+    or(eq(m, "GET"), eq(m, "DELETE")) => { "retrieval" }
+    or(contains(p, "/workflow-executions"), contains(p, "/credentials")) => { "retrieval" }
+    => { "account" }
+  }
+}
+
+service-base-url
+meta {
+    doc: """
+    Select the resolved base URL for a Jumio service (`"account"` or
+    `"retrieval"`). Returns `Err` for any other service name. Exposed for
+    testing.
+
+    **Example**
+
+    ```hot
+    creds ::jumio::api/resolve-from({access-token: "tok", region: "eu"}, {})
+    ::jumio::api/service-base-url(creds, "retrieval")
+    // "https://retrieval.emea-1.jumio.ai"
+    ```
+    """
+}
+fn (creds: Map, service: Str): Str {
+  name lowercase(trim(service))
+  cond {
+    eq(name, "account") => { creds.account-base-url }
+    eq(name, "retrieval") => { creds.retrieval-base-url }
+    => { err(`jumio: unknown service '${service}' (expected "account" or "retrieval")`) }
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Requests
+// ---------------------------------------------------------------------------
+
+build-request
+meta {
+    doc: """
+    Build (without sending) an authenticated Jumio `HttpRequest`. A non-empty
+    Map or Vec `body` is compacted with `compact` and JSON-encoded with
+    `Content-Type: application/json`; `null` or empty bodies omit
+    `Content-Type`. Always includes `Authorization: Bearer ...` and Jumio's
+    required `User-Agent` header. Exposed for testing.
+
+    **Example**
+
+    ```hot
+    req ::jumio::api/build-request("post", "https://account.amer-1.jumio.ai/api/v1/accounts", {customerInternalReference: "ref-1", userReference: null}, "tok_123")
+    req.method  // "POST"
+    req.headers.Authorization  // "Bearer tok_123"
+    ```
+    """
+}
+fn
+(method: Str, url: Str, body: Any, token: Str): HttpRequest {
+  build-request(method, url, body, token, USER_AGENT)
+},
+(method: Str, url: Str, body: Any, token: Str, user-agent: Str): HttpRequest {
+  ::ctx/mark-secret(token)
+  untyped if(is-null(body), null, untype(body))
+  payload cond {
+    or(is-map(untyped), is-vec(untyped)) => { compact(untyped) }
+    => { null }
+  }
+
+  has-body cond {
+    is-map(payload) => { not(is-empty(payload)) }
+    is-vec(payload) => { true }
+    => { false }
+  }
+
+  base {
+    Authorization: `Bearer ${token}`,
+    Accept: "application/json",
+    "User-Agent": user-agent
+  }
+
+  HttpRequest({
+    method: uppercase(method),
+    url: url,
+    headers: if(has-body, {...base, "Content-Type": "application/json"}, base),
+    body: if(has-body, to-json(payload), "")
+  })
+}
+
+response-body
+meta {no-doc: true}
+fn (status: Int, body: Any): Any {
+  cond {
+    eq(status, 204) => { null }
+    and(is-str(body), is-blank(body)) => { null }
+    => { decode-body(body) }
+  }
+}
+
+send
+meta {
+    doc: """
+    Send one authenticated Jumio API request. When `service` (`"account"` or
+    `"retrieval"`) is omitted, it is selected from `opts.service` or inferred
+    with `service-for-request`. `query` becomes the query string, and a Map or
+    Vec `body` is compacted and JSON-encoded (`null` sends none). Returns the
+    decoded body on 2xx (`null` for `204 No Content` / empty), or an `Err`
+    carrying `HttpError` on non-2xx, or the transport `Err`. Never retries.
+
+    **Example**
+
+    ```hot
+    res ::jumio::api/send("retrieval", "GET", "/api/v1/accounts/acc-1/workflow-executions/wf-1/status", {}, null, {})
+    if(is-err(res), ::jumio::api/error-status(res), res.workflow.status)
+    ```
+    """
+}
+fn
+(method: Str, path: Str, query: Map, body: Any, opts: Map): Any {
+  explicit non-blank(get(opts, "service"))
+  service if(is-some(explicit), explicit, service-for-request(method, path))
+  send(service, method, path, query, body, opts)
+},
+(service: Str, method: Str, path: Str, query: Map, body: Any, opts: Map): Any {
+  creds resolve(opts)
+  cond {
+    is-err(creds) => { creds }
+    => {
+      base service-base-url(creds, service)
+      cond {
+        is-err(base) => { base }
+        => {
+          tok access-token(creds)
+          cond {
+            is-err(tok) => { tok }
+            => {
+              url `${base}${normalize-path(path)}${query-string(query)}`
+              response ::hot::http/request(build-request(method, url, body, tok, creds.user-agent))
+              cond {
+                is-err(response) => { response }
+                is-ok-response(response) => { response-body(response.status, response.body) }
+                => { err(HttpError(response)) }
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+}
+
+get-bytes
+meta {
+    doc: """
+    GET a binary Jumio Retrieval endpoint (such as a credential image part) and
+    return the payload as `Bytes`, or an `Err` carrying a PII-redacted
+    `HttpError`. Binary payloads are never embedded in error messages.
+
+    **Example**
+
+    ```hot
+    img ::jumio::api/get-bytes("/api/v1/accounts/acc-1/credentials/cred-1/parts/FRONT", {})
+    if(is-err(img), ::jumio::api/error-status(img), length(img))
+    ```
+    """
+}
+fn
+(path: Str, opts: Map): Bytes {
+  get-bytes("retrieval", path, "image/*, application/octet-stream, */*", opts)
+},
+(path: Str, accept: Str, opts: Map): Bytes {
+  get-bytes("retrieval", path, accept, opts)
+},
+(service: Str, path: Str, accept: Str, opts: Map): Bytes {
+  creds resolve(opts)
+  cond {
+    is-err(creds) => { creds }
+    => {
+      base service-base-url(creds, service)
+      cond {
+        is-err(base) => { base }
+        => {
+          tok access-token(creds)
+          cond {
+            is-err(tok) => { tok }
+            => {
+              req build-request("GET", `${base}${normalize-path(path)}`, null, tok, creds.user-agent)
+              response ::hot::http/request(HttpRequest({...untype(req), headers: {...req.headers, Accept: accept}}))
+              cond {
+                is-err(response) => { response }
+                is-ok-response(response) => { or(response.body-bytes, Bytes("")) }
+                => { err(HttpError(response)) }
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+}
+
+call
+meta {
+    doc: """
+    Low-level escape hatch for any Jumio Account or Retrieval API endpoint.
+    `params` become the query string for `GET` and `DELETE` and the compacted
+    JSON body for `POST`, `PUT`, and `PATCH`. Pass an explicit `service`
+    (`"account"` or `"retrieval"`) as the first argument or in `opts.service`;
+    otherwise the host is inferred with `service-for-request`.
+
+    **Example**
+
+    ```hot
+    ::jumio::api/call("GET", "/api/v1/accounts/acc-1/workflow-executions/wf-1/status")
+    ::jumio::api/call("account", "POST", "/api/v1/accounts", {customerInternalReference: "ref-1", workflowDefinition: {key: 10011}}, {})
+    ```
+    """
+}
+fn
+(method: Str, path: Str): Any {
+  call(method, path, {}, {})
+},
+(method: Str, path: Str, params: Map): Any {
+  call(method, path, params, {})
+},
+(method: Str, path: Str, params: Map, opts: Map): Any {
+  explicit non-blank(get(opts, "service"))
+  service if(is-some(explicit), explicit, service-for-request(method, path))
+  call(service, method, path, params, opts)
+},
+(service: Str, method: Str, path: Str, params: Map, opts: Map): Any {
+  m uppercase(method)
+  in-query or(eq(m, "GET"), eq(m, "DELETE"))
+  send(service, m, path, if(in-query, params, {}), if(in-query, null, params), opts)
+}

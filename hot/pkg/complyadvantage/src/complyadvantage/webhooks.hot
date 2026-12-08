@@ -1,0 +1,796 @@
+::complyadvantage::webhooks ns
+meta {
+    ctx: {"complyadvantage.webhook.secret": {required: false}},
+    doc: """
+    ComplyAdvantage webhook signature verification, event parsing,
+    deduplication keys, and event predicates for both **Mesh** and **Classic**
+    webhooks.
+
+    - **ComplyAdvantage Mesh** uses the Standard Webhooks specification
+      (`webhook-id`, `webhook-timestamp` in Unix seconds, and
+      `webhook-signature` containing space-separated `v1,<base64>` HMAC-SHA256
+      entries). The signed content is `{webhook-id}.{webhook-timestamp}.{raw-body}`
+      using the base64-decoded 32-byte secret key. Verification enforces a
+      ±5 minute (`300` seconds) replay window by default and checks every
+      rotation candidate in constant time.
+    - **ComplyAdvantage Classic**: the verifier checks an HMAC-SHA256 hex
+      digest of the raw body in `X-ComplyAdvantage-Signature` (optional
+      `sha256=` prefix, comma-separated rotation signatures, constant-time
+      compare). ComplyAdvantage's Classic docs do not document a webhook
+      signature header: they describe only source IP allowlisting, HTTPS and
+      a unique URL path. Classic deliveries can be verified this way only if
+      your account has such a signature configured; otherwise protect the
+      endpoint with those documented measures.
+
+    All verifiers read exact received bytes from `::hot::http/raw-body(request)`,
+    mark secrets via `::hot::ctx/mark-secret`, and fail closed on empty
+    secrets, missing headers, invalid base64 keys, or stale/future timestamps.
+    """
+}
+
+::b64 ::hot::base64
+::ctx ::hot::ctx
+::hmac ::hot::hmac
+::re ::hot::regex
+::time ::hot::time
+
+header ::complyadvantage::api/header
+
+DEFAULT_TOLERANCE_SECONDS
+meta {
+    doc: """
+    Default replay tolerance in seconds (`300`, i.e. ±5 minutes) for Mesh
+    Standard Webhooks `webhook-timestamp` verification.
+
+    **Example**
+
+    ```hot
+    ::complyadvantage::webhooks/DEFAULT_TOLERANCE_SECONDS  // 300
+    ```
+    """
+}
+300
+
+SECRET_PREFIX
+meta {
+    doc: """
+    Optional Standard Webhooks secret prefix (`"whsec_"`) stripped before
+    base64 decoding when present.
+
+    **Example**
+
+    ```hot
+    ::complyadvantage::webhooks/SECRET_PREFIX  // "whsec_"
+    ```
+    """
+}
+"whsec_"
+
+CLASSIC_EVENTS
+meta {
+    doc: """
+    ComplyAdvantage Classic webhook event names.
+
+    **Example**
+
+    ```hot
+    in("monitored_search_updated", ::complyadvantage::webhooks/CLASSIC_EVENTS)  // true
+    ```
+    """
+}
+["search_status_updated", "monitored_search_updated"]
+
+MESH_EVENTS
+meta {
+    doc: """
+    ComplyAdvantage Mesh webhook `webhook_type` event names.
+
+    **Example**
+
+    ```hot
+    in("CASE_CREATED", ::complyadvantage::webhooks/MESH_EVENTS)  // true
+    ```
+    """
+}
+[
+  "CASE_CREATED",
+  "CASE_TRANSITIONED",
+  "CASE_STATE_UPDATED",
+  "CASE_ALERT_LIST_UPDATED",
+  "WORKFLOW_COMPLETED",
+  "CUSTOMER_RISK_SCORE_CHANGED",
+  "CUSTOMER_RISK_LEVEL_INCREASED",
+  "CUSTOMER_RISK_LEVEL_DECREASED",
+  "CUSTOMER_LABELS_CHANGED",
+  "TRANSACTION_REVIEWED",
+  "TRANSACTION_MONITORING_ASYNC_COMPLETED"
+]
+
+BASE64_ALPHABET
+meta {no-doc: true}
+"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+
+// ---------------------------------------------------------------------------
+// Mesh Standard Webhooks verification
+// ---------------------------------------------------------------------------
+
+pad-base64
+meta {no-doc: true}
+fn (text: Str): Str {
+  bare ::re/replace-all(text, "=+$", "")
+  remainder mod(length(bare), 4)
+  unused-bits cond {
+    eq(remainder, 2) => { 16 }
+    eq(remainder, 3) => { 4 }
+    => { 1 }
+  }
+
+  last-index sub(length(bare), 1)
+  last-char if(lt(last-index, 0), "", slice(bare, last-index, length(bare)))
+  position if(is-empty(last-char), null, ::hot::bytes/index-of(Bytes(BASE64_ALPHABET), Bytes(last-char)))
+  canonical cond {
+    or(eq(unused-bits, 1), is-null(position)) => { bare }
+    => {
+      cleared sub(position, mod(position, unused-bits))
+      `${slice(bare, 0, last-index)}${slice(BASE64_ALPHABET, cleared, add(cleared, 1))}`
+    }
+  }
+
+  cond {
+    eq(remainder, 2) => { `${canonical}==` }
+    eq(remainder, 3) => { `${canonical}=` }
+    => { canonical }
+  }
+}
+
+decode-mesh-secret
+meta {
+    doc: """
+    Decode a ComplyAdvantage Mesh webhook signing secret (base64 string, with
+    optional `whsec_` prefix and optional `=` padding) into raw HMAC key
+    `Bytes`. Marks both input and decoded bytes as secret. Returns `Err` if
+    empty or not valid base64. Exposed for testing.
+
+    **Example**
+
+    ```hot
+    key ::complyadvantage::webhooks/decode-mesh-secret("MfKQ9r8GKYqrTwjUPD8ILPZIo2LaLaSw")
+    length(key)  // 24
+    ```
+    """
+}
+fn (secret: Str): Bytes {
+  raw trim(::ctx/mark-secret(secret))
+  body if(starts-with(raw, SECRET_PREFIX), slice(raw, length(SECRET_PREFIX), length(raw)), raw)
+  cond {
+    is-empty(body) => { err("complyadvantage: Mesh webhook secret is empty") }
+    not(::re/is-match(body, "^[A-Za-z0-9+/]+={0,2}$")) => { err("complyadvantage: Mesh webhook secret is not valid base64") }
+    => {
+      padded pad-base64(body)
+      if(::b64/is-valid(padded), ::ctx/mark-secret(::b64/decode(padded)), err("complyadvantage: Mesh webhook secret is not valid base64"))
+    }
+  }
+}
+
+signed-content
+meta {
+    doc: """
+    Build the Standard Webhooks canonical signed payload
+    `{webhook-id}.{webhook-timestamp}.{raw-body}`. Preserves `Bytes` bodies
+    byte-for-byte. Exposed for testing.
+
+    **Example**
+
+    ```hot
+    ::complyadvantage::webhooks/signed-content("msg_1", "1700000000", "{}")
+    // "msg_1.1700000000.{}"
+    ```
+    """
+}
+fn (webhook-id: Str, timestamp: Str, body: Str | Bytes): Str | Bytes {
+  if(is-bytes(body), concat(Bytes(`${webhook-id}.${timestamp}.`), body), `${webhook-id}.${timestamp}.${body}`)
+}
+
+resolve-mesh-key
+meta {no-doc: true}
+fn (secret: Str | Bytes): Bytes {
+  cond {
+    is-bytes(secret) => {
+      if(eq(length(secret), 0), err("complyadvantage: Mesh webhook secret is empty"), ::ctx/mark-secret(secret))
+    }
+    => { decode-mesh-secret(secret) }
+  }
+}
+
+sign-mesh
+meta {
+    doc: """
+    Compute the Standard Webhooks `v1,<base64>` signature for a Mesh delivery
+    using `secret` (base64 string, optional `whsec_` prefix, or decoded key
+    `Bytes`). Useful for generating deterministic test vectors.
+
+    **Example**
+
+    ```hot
+    ::complyadvantage::webhooks/sign-mesh("MfKQ9r8GKYqrTwjUPD8ILPZIo2LaLaSw", "msg_p5jXN8AQM9LWM0D4loKWxJek", "1614265330", "{\"test\": 2432232314}")
+    // "v1,g0hM9SsE+OTPJTGt/tmIKtSyZlE3uFJELVlNIOLJ1OE="
+    ```
+    """
+}
+fn (secret: Str | Bytes, webhook-id: Str, timestamp: Str, body: Str | Bytes): Str {
+  key resolve-mesh-key(secret)
+  cond {
+    is-err(key) => { key }
+    => { `v1,${::b64/encode(::hmac/hmac-sha256-bytes(key, signed-content(webhook-id, timestamp, body)))}` }
+  }
+}
+
+split-mesh-signatures
+meta {no-doc: true}
+fn (value: Str): Vec<Str> {
+  filter(split(trim(value), " "), (s) { not(is-empty(s)) })
+}
+
+timestamp-within
+meta {no-doc: true}
+fn (timestamp: Int, now-seconds: Int, tolerance-seconds: Int): Bool {
+  and(lte(sub(now-seconds, timestamp), tolerance-seconds), lte(sub(timestamp, now-seconds), tolerance-seconds))
+}
+
+verify-mesh-at
+meta {
+    doc: """
+    Verify a Mesh Standard Webhooks delivery against `secret` (base64 string,
+    optional `whsec_` prefix, or decoded `Bytes`) as of `now-seconds` (Unix
+    seconds) with `tolerance-seconds` replay window. Evaluates every
+    space-separated candidate signature in constant time and fails closed on
+    missing headers, empty/invalid secret, non-numeric/stale/future timestamps,
+    or non-positive tolerance. Exposed for testing.
+
+    **Example**
+
+    ```hot
+    headers {
+      "webhook-id": "msg_p5jXN8AQM9LWM0D4loKWxJek",
+      "webhook-timestamp": "1614265330",
+      "webhook-signature": "v1,g0hM9SsE+OTPJTGt/tmIKtSyZlE3uFJELVlNIOLJ1OE="
+    }
+    ::complyadvantage::webhooks/verify-mesh-at(headers, "{\"test\": 2432232314}", "MfKQ9r8GKYqrTwjUPD8ILPZIo2LaLaSw", 300, 1614265330)  // true
+    ```
+    """
+}
+fn (headers: Map, raw-body: Str | Bytes, secret: Str | Bytes, tolerance-seconds: Int, now-seconds: Int): Bool {
+  key resolve-mesh-key(secret)
+  msg-id trim(or(header(headers, "webhook-id"), ""))
+  timestamp trim(or(header(headers, "webhook-timestamp"), ""))
+  sig-header trim(or(header(headers, "webhook-signature"), ""))
+  candidates split-mesh-signatures(sig-header)
+  cond {
+    is-err(key) => { false }
+    is-empty(msg-id) => { false }
+    is-empty(candidates) => { false }
+    lte(tolerance-seconds, 0) => { false }
+    not(::re/is-match(timestamp, "^[0-9]{1,15}$")) => { false }
+    => {
+      expected `v1,${::b64/encode(::hmac/hmac-sha256-bytes(key, signed-content(msg-id, timestamp, raw-body)))}`
+      // Compare every candidate (no short-circuit), each in constant time.
+      matches map(candidates, (candidate) { secure-compare(expected, candidate) })
+      and(in(true, matches), timestamp-within(Int(timestamp), now-seconds, tolerance-seconds))
+    }
+  }
+}
+
+verify-mesh-request
+meta {
+    ctx: {"complyadvantage.webhook.secret": {required: false}},
+    doc: """
+    Verify an inbound ComplyAdvantage Mesh webhook request over
+    `::hot::http/raw-body(request)` using Standard Webhooks (`webhook-id`,
+    `webhook-timestamp`, `webhook-signature`). Uses
+    `complyadvantage.webhook.secret` by default (halting if unset), or an
+    explicit `secret`. `options` accepts `tolerance-seconds` (default `300`)
+    and `now-seconds` (for deterministic tests).
+
+    **Example**
+
+    ```hot
+    ::complyadvantage::webhooks/verify-mesh-request(request, "MfKQ9r8GKYqrTwjUPD8ILPZIo2LaLaSw")
+    ```
+    """
+}
+fn
+(request: Map): Bool {
+  secret or(::ctx/get("complyadvantage.webhook.secret"), "")
+  if(is-empty(secret),
+    fail("complyadvantage.webhook.secret is not set. Add your ComplyAdvantage webhook signing secret in Context Variables.")
+  )
+  verify-mesh-request(request, secret, {})
+},
+(request: Map, secret: Str | Bytes): Bool {
+  verify-mesh-request(request, secret, {})
+},
+(request: Map, secret: Str | Bytes, options: Map): Bool {
+  headers or(get(request, "headers"), {})
+  raw ::hot::http/raw-body(request)
+  tol-opt get(options, "tolerance-seconds")
+  tolerance if(is-null(tol-opt), DEFAULT_TOLERANCE_SECONDS, if(is-int(tol-opt), tol-opt, -1))
+  now-opt get(options, "now-seconds")
+  now-seconds if(is-int(now-opt), now-opt, ::time/epoch-seconds())
+  verify-mesh-at(headers, raw, secret, tolerance, now-seconds)
+}
+
+// ---------------------------------------------------------------------------
+// Classic HMAC-SHA256 verification (X-ComplyAdvantage-Signature)
+// ---------------------------------------------------------------------------
+
+split-classic-signatures
+meta {no-doc: true}
+fn (signature-header: Str): Vec<Str> {
+  raw-parts filter(map(split(signature-header, ","), (part) { trim(part) }), (s) { not(is-empty(s)) })
+  map(raw-parts, (part) {
+    if(starts-with(lowercase(part), "sha256="), slice(part, 7, length(part)), part)
+  })
+}
+
+verify-classic-signature
+meta {
+    doc: """
+    Verify a Classic `X-ComplyAdvantage-Signature` hex HMAC-SHA256 digest
+    against `raw-body` and `secret` in constant time. Tolerates an optional
+    `sha256=` prefix and comma-separated rotation signatures (checks every
+    candidate). Fails closed on an empty secret or signature. Exposed for
+    testing.
+
+    ComplyAdvantage's Classic docs do not document a webhook signature
+    header, so Classic deliveries can be verified this way only if your
+    account has such a signature configured.
+
+    **Example**
+
+    ```hot
+    body "{\"event\":\"monitored_search_updated\",\"data\":{\"search_id\":46}}"
+    sig ::hot::hmac/hmac-sha256("ca_whsec_test", body)
+    ::complyadvantage::webhooks/verify-classic-signature(sig, body, "ca_whsec_test")  // true
+    ```
+    """
+}
+fn (signature: Str, raw-body: Str | Bytes, secret: Str): Bool {
+  candidates split-classic-signatures(signature)
+  cond {
+    is-empty(secret) => { false }
+    is-empty(candidates) => { false }
+    => {
+      ::ctx/mark-secret(secret)
+      reduce(candidates, (matched, candidate) {
+        ok-candidate ::hmac/hmac-verify-hex(secret, raw-body, candidate, "sha256")
+        or(matched, ok-candidate)
+      }, false)
+    }
+  }
+}
+
+verify-classic-request
+meta {
+    ctx: {"complyadvantage.webhook.secret": {required: false}},
+    doc: """
+    Verify an inbound ComplyAdvantage Classic webhook request over
+    `::hot::http/raw-body(request)` using `X-ComplyAdvantage-Signature`
+    (case-insensitive) and HMAC-SHA256 in constant time. Uses
+    `complyadvantage.webhook.secret` by default (halting if unset), or an
+    explicit `secret`.
+
+    ComplyAdvantage's Classic docs do not document a webhook signature
+    header (only source IP allowlisting, HTTPS and a unique URL path), so a
+    delivery without `X-ComplyAdvantage-Signature` returns `false`. Use this
+    only if your account has such a signature configured.
+
+    **Example**
+
+    ```hot
+    ::complyadvantage::webhooks/verify-classic-request(request, "ca_whsec_test")
+    ```
+    """
+}
+fn
+(request: Map): Bool {
+  secret or(::ctx/get("complyadvantage.webhook.secret"), "")
+  if(is-empty(secret),
+    fail("complyadvantage.webhook.secret is not set. Add your ComplyAdvantage webhook signing secret in Context Variables.")
+  )
+  verify-classic-request(request, secret)
+},
+(request: Map, secret: Str): Bool {
+  headers or(get(request, "headers"), {})
+  sig or(header(headers, "x-complyadvantage-signature"), "")
+  verify-classic-signature(sig, ::hot::http/raw-body(request), secret)
+}
+
+// ---------------------------------------------------------------------------
+// Unified verification & event construction
+// ---------------------------------------------------------------------------
+
+verify-request
+meta {
+    ctx: {"complyadvantage.webhook.secret": {required: false}},
+    doc: """
+    Verify an inbound ComplyAdvantage webhook request (Mesh Standard Webhooks
+    or Classic `X-ComplyAdvantage-Signature`) over `::hot::http/raw-body`.
+    Dispatches by header presence: `webhook-signature` uses Mesh Standard
+    Webhooks (with ±300s timestamp tolerance by default);
+    `x-complyadvantage-signature` uses Classic HMAC-SHA256. Fails closed if
+    neither header is present or if `secret` is empty. ComplyAdvantage's
+    Classic docs do not document a signature header, so unsigned Classic
+    deliveries fail verification unless your account has one configured.
+
+    **Example**
+
+    ```hot
+    complyadvantage-webhook
+    meta {webhook: {service: "complyadvantage", path: "/complyadvantage/webhook"}, secret-headers: ["webhook-signature", "x-complyadvantage-signature"]}
+    fn (request) {
+      if(not(::complyadvantage::webhooks/verify-request(request)),
+        ::hot::http/HttpResponse({status: 401, body: "invalid signature"}),
+        ::hot::http/HttpResponse({status: 200, body: {received: true}}))
+    }
+    ```
+    """
+}
+fn
+(request: Map): Bool {
+  secret or(::ctx/get("complyadvantage.webhook.secret"), "")
+  if(is-empty(secret),
+    fail("complyadvantage.webhook.secret is not set. Add your ComplyAdvantage webhook signing secret in Context Variables.")
+  )
+  verify-request(request, secret, {})
+},
+(request: Map, secret: Str | Bytes): Bool {
+  verify-request(request, secret, {})
+},
+(request: Map, secret: Str | Bytes, options: Map): Bool {
+  headers or(get(request, "headers"), {})
+  has-mesh is-some(header(headers, "webhook-signature"))
+  has-classic is-some(header(headers, "x-complyadvantage-signature"))
+  cond {
+    has-mesh => { verify-mesh-request(request, secret, options) }
+    and(has-classic, is-str(secret)) => { verify-classic-request(request, secret) }
+    => { false }
+  }
+}
+
+parse-raw-json
+meta {no-doc: true}
+fn (raw: Str | Bytes): Any {
+  text if(is-bytes(raw), Str(raw), raw)
+  from-json(text)
+}
+
+// ---------------------------------------------------------------------------
+// Event parsing, deduplication, and predicates
+// ---------------------------------------------------------------------------
+
+payload-of
+meta {
+    doc: """
+    Extract the decoded JSON object payload from a webhook request Map, a
+    payload Map, or a JSON string/Bytes. Returns `{}` for non-JSON / non-object
+    inputs. Exposed for testing.
+
+    **Example**
+
+    ```hot
+    ::complyadvantage::webhooks/payload-of("{\"webhook_type\":\"CASE_CREATED\",\"case_identifier\":\"c-1\"}")
+    // {webhook_type: "CASE_CREATED", case_identifier: "c-1"}
+    ```
+    """
+}
+fn (source: Any): Map {
+  cond {
+    is-map(source) => {
+      body get(source, "body")
+      cond {
+        or(is-some(get(source, "webhook_type")), is-some(get(source, "event"))) => { untype(source) }
+        is-map(body) => { untype(body) }
+        is-str(body) => { payload-of(body) }
+        is-some(get(source, "body-raw")) => { payload-of(get(source, "body-raw")) }
+        is-bytes(get(source, "body-bytes")) => { payload-of(Str(get(source, "body-bytes"))) }
+        => { untype(source) }
+      }
+    }
+
+    is-str(source) => {
+      parsed from-json(source)
+      match parsed {
+        Result.Err => { {} }
+        Map => { parsed }
+        _ => { {} }
+      }
+    }
+
+    is-bytes(source) => { payload-of(Str(source)) }
+    => { {} }
+  }
+}
+
+parse-event
+meta {
+    doc: """
+    Normalize a ComplyAdvantage Mesh or Classic webhook payload (from a full
+    HTTP request Map, decoded payload Map, or raw JSON string) into a flat Map:
+    `{source, event-type, webhook-id, webhook-timestamp, api-version, case-id,
+    case-type, case-stage, alert-id, customer-id, external-id, transaction-id,
+    search-id, search-ref, match-status, data, payload}`. Always verify the
+    request first.
+
+    **Example**
+
+    ```hot
+    event ::complyadvantage::webhooks/parse-event({
+      webhook_type: "CASE_CREATED",
+      case_identifier: "c-10",
+      customer: {identifier: "cust-1", external_identifier: "ext-1"}
+    })
+    event.source      // "mesh"
+    event.event-type  // "CASE_CREATED"
+    event.case-id     // "c-10"
+    ```
+    """
+}
+fn (source: Any): Map {
+  headers if(and(is-map(source), is-map(get(source, "headers"))), get(source, "headers"), {})
+  p payload-of(source)
+  data if(is-map(get(p, "data")), get(p, "data"), {})
+  customer if(is-map(get(p, "customer")), get(p, "customer"), {})
+  mesh-type get(p, "webhook_type")
+  classic-type get(p, "event")
+  kind cond {
+    is-some(mesh-type) => { "mesh" }
+    is-some(classic-type) => { "classic" }
+    is-some(header(headers, "webhook-id")) => { "mesh" }
+    is-some(header(headers, "x-complyadvantage-signature")) => { "classic" }
+    => { "unknown" }
+  }
+  {
+    source: kind,
+    event-type: or(mesh-type, classic-type),
+    webhook-id: header(headers, "webhook-id"),
+    webhook-timestamp: header(headers, "webhook-timestamp"),
+    api-version: get(p, "api_version"),
+    case-id: or(get(p, "case_identifier"), get(data, "case_identifier")),
+    case-type: get(p, "case_type"),
+    case-stage: get(p, "case_stage"),
+    alert-id: or(get(p, "alert_identifier"), get(data, "alert_identifier")),
+    customer-id: or(get(customer, "identifier"), or(get(p, "customer_identifier"), get(data, "customer_identifier"))),
+    external-id: or(get(customer, "external_identifier"), or(get(data, "client_ref"), get(p, "client_ref"))),
+    transaction-id: or(get(p, "transaction_identifier"), get(data, "transaction_identifier")),
+    search-id: or(get(data, "search_id"), get(p, "search_id")),
+    search-ref: or(get(data, "ref"), get(p, "ref")),
+    match-status: or(get(data, "match_status"), get(p, "match_status")),
+    data: data,
+    payload: p
+  }
+}
+
+construct-event
+meta {
+    ctx: {"complyadvantage.webhook.secret": {required: false}},
+    doc: """
+    Verify a ComplyAdvantage Mesh or Classic webhook request (see
+    `verify-request`) and return the normalized event (see `parse-event`), or
+    an `Err` if verification or JSON parsing fails.
+
+    **Example**
+
+    ```hot
+    complyadvantage-webhook
+    meta {webhook: {service: "complyadvantage", path: "/complyadvantage/webhook"}, secret-headers: ["webhook-signature", "x-complyadvantage-signature"]}
+    fn (request) {
+      event ::complyadvantage::webhooks/construct-event(request)
+      cond {
+        is-err(event) => { ::hot::http/HttpResponse({status: 401, body: "invalid signature"}) }
+        => { ::hot::http/HttpResponse({status: 200, body: {key: ::complyadvantage::webhooks/dedupe-key(event)}}) }
+      }
+    }
+    ```
+    """
+}
+fn
+(request: Map): Map {
+  secret or(::ctx/get("complyadvantage.webhook.secret"), "")
+  if(is-empty(secret),
+    fail("complyadvantage.webhook.secret is not set. Add your ComplyAdvantage webhook signing secret in Context Variables.")
+  )
+  construct-event(request, secret, {})
+},
+(request: Map, secret: Str | Bytes): Map {
+  construct-event(request, secret, {})
+},
+(request: Map, secret: Str | Bytes, options: Map): Map {
+  cond {
+    not(verify-request(request, secret, options)) => { err("complyadvantage: webhook verification failed") }
+    => {
+      raw ::hot::http/raw-body(request)
+      parsed parse-raw-json(raw)
+      cond {
+        or(is-err(parsed), not(is-map(parsed))) => { err("complyadvantage: webhook body is not a JSON object") }
+        => {
+          parse-event({headers: or(get(request, "headers"), {}), body: parsed})
+        }
+      }
+    }
+  }
+}
+
+dedupe-key
+meta {
+    doc: """
+    Deterministic deduplication key for idempotent handling of ComplyAdvantage
+    at-least-once webhook deliveries.
+
+    - For Mesh deliveries with a `webhook-id` header (which stays identical
+      across retries), returns `{event-type}|{webhook-id}` (or `{webhook-id}`).
+    - Otherwise falls back to `{event-type}|{resource-id}|{qualifier}` using
+      `case-id`, `alert-id`, `transaction-id`, `customer-id`, `search-id`, or
+      `search-ref` and `match-status` / `webhook-timestamp`. Pure.
+
+    **Example**
+
+    ```hot
+    ::complyadvantage::webhooks/dedupe-key({event-type: "CASE_CREATED", webhook-id: "msg_abc123"})
+    // "CASE_CREATED|msg_abc123"
+    ```
+    """
+}
+fn (event: Map): Str {
+  ev-type or(get(event, "event-type"), or(get(event, "webhook_type"), get(event, "event")))
+  wh-id get(event, "webhook-id")
+  cond {
+    is-some(wh-id) => {
+      parts filter([ev-type, wh-id], is-some)
+      join(map(parts, (v) { Str(v) }), "|")
+    }
+    => {
+      resource-id or(
+        get(event, "case-id"),
+        or(
+          get(event, "alert-id"),
+          or(
+            get(event, "transaction-id"),
+            or(
+              get(event, "customer-id"),
+              or(get(event, "search-id"), get(event, "search-ref"))
+            )
+          )
+        )
+      )
+      qualifier or(get(event, "match-status"), get(event, "webhook-timestamp"))
+      parts filter([ev-type, resource-id, qualifier], is-some)
+      join(map(parts, (v) { Str(v) }), "|")
+    }
+  }
+}
+
+event-type-str
+meta {no-doc: true}
+fn (event: Any): Str {
+  t cond {
+    not(is-map(event)) => { null }
+    => { or(get(event, "event-type"), or(get(event, "webhook_type"), get(event, "event"))) }
+  }
+
+  if(is-str(t), trim(t), "")
+}
+
+is-mesh-event
+meta {
+    doc: """
+    True when `event` originates from ComplyAdvantage Mesh.
+
+    **Example**
+
+    ```hot
+    ::complyadvantage::webhooks/is-mesh-event({source: "mesh", event-type: "CASE_CREATED"})  // true
+    ```
+    """
+}
+fn (event: Any): Bool {
+  t uppercase(event-type-str(event))
+  or(
+    and(is-map(event), eq(get(event, "source"), "mesh")),
+    in(t, MESH_EVENTS)
+  )
+}
+
+is-classic-event
+meta {
+    doc: """
+    True when `event` originates from ComplyAdvantage Classic (`search_status_updated`
+    or `monitored_search_updated`).
+
+    **Example**
+
+    ```hot
+    ::complyadvantage::webhooks/is-classic-event({event-type: "monitored_search_updated"})  // true
+    ```
+    """
+}
+fn (event: Any): Bool {
+  t lowercase(event-type-str(event))
+  or(
+    and(is-map(event), eq(get(event, "source"), "classic")),
+    in(t, CLASSIC_EVENTS)
+  )
+}
+
+is-case-event
+meta {
+    doc: """
+    True when `event` is a Mesh case lifecycle webhook (`CASE_CREATED`,
+    `CASE_TRANSITIONED`, `CASE_STATE_UPDATED`, `CASE_ALERT_LIST_UPDATED`).
+
+    **Example**
+
+    ```hot
+    ::complyadvantage::webhooks/is-case-event({event-type: "CASE_TRANSITIONED"})  // true
+    ```
+    """
+}
+fn (event: Any): Bool {
+  starts-with(uppercase(event-type-str(event)), "CASE_")
+}
+
+is-monitoring-event
+meta {
+    doc: """
+    True when `event` is an ongoing monitoring or search update webhook
+    (`monitored_search_updated`, `search_status_updated`,
+    `CASE_ALERT_LIST_UPDATED`).
+
+    **Example**
+
+    ```hot
+    ::complyadvantage::webhooks/is-monitoring-event({event-type: "monitored_search_updated"})  // true
+    ```
+    """
+}
+fn (event: Any): Bool {
+  t event-type-str(event)
+  or(
+    in(lowercase(t), CLASSIC_EVENTS),
+    eq(uppercase(t), "CASE_ALERT_LIST_UPDATED")
+  )
+}
+
+is-transaction-event
+meta {
+    doc: """
+    True when `event` is a Mesh transaction monitoring or payment screening
+    webhook (`TRANSACTION_REVIEWED`, `TRANSACTION_MONITORING_ASYNC_COMPLETED`).
+
+    **Example**
+
+    ```hot
+    ::complyadvantage::webhooks/is-transaction-event({event-type: "TRANSACTION_REVIEWED"})  // true
+    ```
+    """
+}
+fn (event: Any): Bool {
+  starts-with(uppercase(event-type-str(event)), "TRANSACTION_")
+}
+
+is-customer-event
+meta {
+    doc: """
+    True when `event` is a Mesh customer risk or label update webhook
+    (`CUSTOMER_RISK_SCORE_CHANGED`, `CUSTOMER_RISK_LEVEL_INCREASED`,
+    `CUSTOMER_RISK_LEVEL_DECREASED`, `CUSTOMER_LABELS_CHANGED`).
+
+    **Example**
+
+    ```hot
+    ::complyadvantage::webhooks/is-customer-event({event-type: "CUSTOMER_RISK_LEVEL_INCREASED"})  // true
+    ```
+    """
+}
+fn (event: Any): Bool {
+  starts-with(uppercase(event-type-str(event)), "CUSTOMER_")
+}

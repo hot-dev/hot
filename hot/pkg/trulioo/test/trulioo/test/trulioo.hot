@@ -1,0 +1,833 @@
+::trulioo::test ns
+meta ["test"]
+
+// Hermetic unit tests: no network calls.
+
+::api ::trulioo::api
+::biz ::trulioo::business
+::ctx ::hot::ctx
+::time ::hot::time
+::trulioo ::trulioo
+::verif ::trulioo::verifications
+
+HttpError ::trulioo::api/HttpError
+HttpResponse ::hot::http/HttpResponse
+RequestOptions ::trulioo::api/RequestOptions
+
+BLANK {access-token: ""}
+
+CTX_TOKEN {
+  "trulioo.access.token": "tok_ctx_123",
+  "trulioo.client.id": "cid_ctx",
+  "trulioo.client.secret": "csec_ctx",
+  "trulioo.api.key": "key_ctx_123",
+  "trulioo.scope": "workflow.studio.api"
+}
+
+CTX_CLIENT {
+  "trulioo.client.id": "cid_ctx",
+  "trulioo.client.secret": "csec_ctx",
+  "trulioo.scope": "workflow.studio.api"
+}
+
+CTX_API_KEY {
+  "trulioo.api.key": "key_ctx_123"
+}
+
+refused fn (result: Result, key: Str): Bool {
+  and(is-err(result), contains(err-message(result), key), contains(err-message(result), "blank or null"))
+}
+
+// ============================================================================
+// Constants & top-level exports
+// ============================================================================
+
+test-constants-and-reexports
+meta ["test"] fn () {
+  assert-eq("https://api.trulioo.com/v3", ::trulioo/BASE_URL)
+  assert-eq("https://auth-api.trulioo.com/connect/token", ::trulioo/TOKEN_URL)
+  assert-eq("global", ::trulioo/DEFAULT_ENV)
+  assert-eq("https://api.trulioo.com/v3", ::trulioo/ENVIRONMENTS.global)
+  assert-eq("https://api-us.trulioo.com/v3", ::trulioo/ENVIRONMENTS.us)
+  assert-eq("https://api-eu.trulioo.com/v3", ::trulioo/ENVIRONMENTS.eu)
+  assert-eq("https://api-ca.trulioo.com/v3", ::trulioo/ENVIRONMENTS.ca)
+  assert-eq("https://api-apac.trulioo.com/v3", ::trulioo/ENVIRONMENTS.apac)
+
+  assert(refused(::trulioo/test-auth(BLANK), "access-token"))
+  assert(refused(::trulioo/list-country-codes("pkg_1", BLANK), "access-token"))
+  assert(refused(::trulioo/get-fields("pkg_1", "US", BLANK), "access-token"))
+  assert(refused(::trulioo/verify-identity({PackageId: "pkg_1"}, BLANK), "access-token"))
+  assert(refused(::trulioo/search-business({PackageId: "pkg_1"}, BLANK), "access-token"))
+  assert(refused(::trulioo/verify-business({PackageId: "pkg_1"}, BLANK), "access-token"))
+  assert(refused(::trulioo/call("GET", "/connection/testauthentication", {}, BLANK), "access-token"))
+}
+
+// ============================================================================
+// Auth resolution, environments & security invariants
+// ============================================================================
+
+test-resolve-from-ctx-flows
+meta ["test"] fn () {
+  tok-cfg ::api/resolve-from({}, CTX_TOKEN)
+  assert-eq("access-token", tok-cfg.flow)
+  assert-eq("tok_ctx_123", tok-cfg.access-token)
+  assert-eq(::trulioo/BASE_URL, tok-cfg.base-url)
+  assert-eq(::trulioo/TOKEN_URL, tok-cfg.token-url)
+  assert-eq("global", tok-cfg.env)
+
+  oauth-cfg ::api/resolve-from({}, CTX_CLIENT)
+  assert-eq("client-credentials", oauth-cfg.flow)
+  assert-eq("cid_ctx", oauth-cfg.client-id)
+  assert-eq("csec_ctx", oauth-cfg.client-secret)
+  assert-eq("workflow.studio.api", oauth-cfg.scope)
+
+  no-scope ::api/resolve-from({}, {"trulioo.client.id": "cid", "trulioo.client.secret": "sec"})
+  assert-eq("client-credentials", no-scope.flow)
+  assert(is-null(no-scope.scope), "scope is null when unset")
+
+  key-cfg ::api/resolve-from({}, CTX_API_KEY)
+  assert-eq("api-key", key-cfg.flow)
+  assert-eq("key_ctx_123", key-cfg.api-key)
+}
+
+test-resolve-from-regional-environments
+meta ["test"] fn () {
+  eu-ctx ::api/resolve-from({}, {...CTX_CLIENT, "trulioo.env": "EU"})
+  assert-eq("eu", eu-ctx.env)
+  assert-eq("https://api-eu.trulioo.com/v3", eu-ctx.base-url)
+
+  ca-opt ::api/resolve-from({env: "ca"}, {...CTX_CLIENT, "trulioo.base.url": "https://custom.example/v3"})
+  assert-eq("ca", ca-opt.env)
+  assert-eq("https://api-ca.trulioo.com/v3", ca-opt.base-url, "per-call env routes to official regional host")
+
+  bad-env ::api/resolve-from({env: "mars"}, CTX_CLIENT)
+  assert(is-err(bad-env))
+  assert(contains(err-message(bad-env), "mars"))
+
+  assert-eq("https://api-apac.trulioo.com/v3", ::api/base-url("APAC"))
+  assert(is-err(::api/base-url("unknown")))
+}
+
+test-resolve-from-opts-replaces-ctx-identity
+meta ["test"] fn () {
+  cfg ::api/resolve-from({client-id: "cid_tenant", client-secret: "sec_tenant", env: "us"}, CTX_TOKEN)
+  assert-eq("client-credentials", cfg.flow)
+  assert-eq("cid_tenant", cfg.client-id)
+  assert-eq("sec_tenant", cfg.client-secret)
+  assert(is-null(cfg.access-token), "ctx access token is not mixed in")
+  assert(is-null(cfg.api-key), "ctx api key is not mixed in")
+  assert-eq("https://api-us.trulioo.com/v3", cfg.base-url)
+  assert-eq("workflow.studio.api", cfg.scope, "scope falls back to ctx when omitted")
+
+  tok-alias ::api/resolve-from({token: "tok_alias"}, CTX_CLIENT)
+  assert-eq("access-token", tok-alias.flow)
+  assert-eq("tok_alias", tok-alias.access-token)
+
+  key-opt ::api/resolve-from({api-key: "key_tenant"}, CTX_TOKEN)
+  assert-eq("api-key", key-opt.flow)
+  assert-eq("key_tenant", key-opt.api-key)
+
+  // Per-call credentials never inherit custom ctx base-url or token-url
+  isolated ::api/resolve-from(
+    {client-id: "cid_t", client-secret: "sec_t"},
+    {"trulioo.base.url": "https://custom.internal/v3", "trulioo.token.url": "https://auth.internal/token"}
+  )
+  assert-eq(::trulioo/BASE_URL, isolated.base-url)
+  assert-eq(::trulioo/TOKEN_URL, isolated.token-url)
+}
+
+test-resolve-from-no-mixing-partial-opts-with-ctx
+meta ["test"] fn () {
+  id-only ::api/resolve-from({client-id: "cid_tenant"}, CTX_CLIENT)
+  assert(is-err(id-only))
+  assert(contains(err-message(id-only), "client-secret"))
+
+  secret-only ::api/resolve-from({client-secret: "sec_tenant"}, CTX_CLIENT)
+  assert(is-err(secret-only))
+  assert(contains(err-message(secret-only), "client-id"))
+}
+
+test-resolve-from-blank-or-null-opts-never-fall-back
+meta ["test"] fn () {
+  assert(refused(::api/resolve-from({access-token: ""}, CTX_TOKEN), "access-token"))
+  assert(refused(::api/resolve-from({access-token: null}, CTX_TOKEN), "access-token"))
+  assert(refused(::api/resolve-from({token: "   "}, CTX_TOKEN), "token"))
+  assert(refused(::api/resolve-from({api-key: ""}, CTX_API_KEY), "api-key"))
+  assert(refused(::api/resolve-from({api-key: null}, CTX_API_KEY), "api-key"))
+  assert(refused(::api/resolve-from({client-id: ""}, CTX_CLIENT), "client-id"))
+  assert(refused(::api/resolve-from({client-id: "c", client-secret: null}, CTX_CLIENT), "client-secret"))
+  assert(refused(::api/resolve-from({scope: "  "}, CTX_CLIENT), "scope"))
+  assert(refused(::api/resolve-from({env: ""}, CTX_CLIENT), "env"))
+  assert(refused(::api/resolve-from({base-url: ""}, CTX_TOKEN), "base-url"))
+  assert(refused(::api/resolve-from({token-url: null}, CTX_CLIENT), "token-url"))
+}
+
+test-resolve-from-per-call-url-requires-per-call-credentials
+meta ["test"] fn () {
+  base-only ::api/resolve-from({base-url: "https://proxy.example/v3"}, CTX_TOKEN)
+  assert(is-err(base-only))
+  assert(contains(err-message(base-only), "base-url"))
+  assert(contains(err-message(base-only), "per-call credentials"))
+
+  tok-url-only ::api/resolve-from({token-url: "https://auth.example/connect/token"}, CTX_CLIENT)
+  assert(is-err(tok-url-only))
+  assert(contains(err-message(tok-url-only), "token-url"))
+
+  // With per-call credentials, custom URLs succeed and normalize trailing slashes
+  custom ::api/resolve-from(
+    {client-id: "cid", client-secret: "sec", base-url: "https://proxy.example/v3///", token-url: "https://auth.example/connect/token/"},
+    CTX_TOKEN
+  )
+  assert-eq("https://proxy.example/v3", custom.base-url)
+  assert-eq("https://auth.example/connect/token", custom.token-url)
+}
+
+test-resolve-from-missing-ctx-credentials
+meta ["test"] fn () {
+  none ::api/resolve-from({}, {})
+  assert(is-err(none))
+  assert(contains(err-message(none), "no credentials configured"))
+
+  only-id ::api/resolve-from({}, {"trulioo.client.id": "cid"})
+  assert(is-err(only-id))
+  assert(contains(err-message(only-id), "trulioo.client.secret"))
+
+  only-sec ::api/resolve-from({}, {"trulioo.client.secret": "sec"})
+  assert(is-err(only-sec))
+  assert(contains(err-message(only-sec), "trulioo.client.id"))
+}
+
+test-resolve-never-writes-opts-to-ctx
+meta ["test"] fn () {
+  cfg ::api/resolve(RequestOptions({access-token: "tok_ephemeral_1", base-url: "https://proxy.example/v3"}))
+  assert-eq("tok_ephemeral_1", cfg.access-token)
+  assert-eq("https://proxy.example/v3", cfg.base-url)
+  assert(ne("tok_ephemeral_1", ::ctx/get("trulioo.access.token")))
+  assert(ne("https://proxy.example/v3", ::ctx/get("trulioo.base.url")))
+}
+
+test-normalize-url
+meta ["test"] fn () {
+  assert-eq("https://api.trulioo.com/v3", ::api/normalize-url("  https://api.trulioo.com/v3/// "))
+  assert-eq("https://api-eu.trulioo.com/v3", ::api/normalize-url("api-eu.trulioo.com/v3/"))
+  assert-eq("http://localhost:8080/v3", ::api/normalize-url("http://localhost:8080/v3/"))
+}
+
+// ============================================================================
+// OAuth 2.0 client credentials & per-run token cache
+// ============================================================================
+
+test-build-token-request-form-urlencoded
+meta ["test"] fn () {
+  with-scope ::api/resolve-from({client-id: "cid_1", client-secret: "sec_1", scope: "workflow.studio.api"}, {})
+  req ::api/build-token-request(with-scope)
+  assert-eq("POST", req.method)
+  assert-eq("https://auth-api.trulioo.com/connect/token", req.url)
+  assert-eq("application/x-www-form-urlencoded", get(req.headers, "Content-Type"))
+  assert-eq("application/json", get(req.headers, "Accept"))
+  assert(contains(req.body, "grant_type=client_credentials"))
+  assert(contains(req.body, "client_id=cid_1"))
+  assert(contains(req.body, "client_secret=sec_1"))
+  assert(contains(req.body, "scope=workflow.studio.api"))
+
+  no-scope ::api/resolve-from({client-id: "cid_2", client-secret: "sec_2"}, {})
+  req2 ::api/build-token-request(no-scope)
+  assert(not(contains(req2.body, "scope=")), "unset scope is omitted from form body")
+}
+
+test-parse-token-response-standard-and-pascalcase
+meta ["test"] fn () {
+  std-resp HttpResponse({
+    status: 200,
+    headers: {},
+    body: {access_token: "std_tok_1", expires_in: 1800, token_type: "Bearer", scope: "docv.api.us"}
+  })
+  m1 ::api/parse-token-response(std-resp, 1000)
+  assert-eq("std_tok_1", m1.token)
+  assert-eq(2740, m1.expires-at)
+  assert-eq("Bearer", m1.token-type)
+  assert-eq("docv.api.us", m1.scope)
+
+  pascal-resp HttpResponse({
+    status: 200,
+    headers: {},
+    body: {Token: "trulioo_tok_2", ExpiresIn: 3599, TokenType: "bearer", scope: "workflow.studio.api"}
+  })
+  m2 ::api/parse-token-response(pascal-resp, 1000)
+  assert-eq("trulioo_tok_2", m2.token)
+  assert-eq(4539, m2.expires-at)
+  assert-eq("bearer", m2.token-type)
+
+  no-expiry ::api/parse-token-response(HttpResponse({status: 200, headers: {}, body: {access_token: "tok_3"}}), 2000)
+  assert-eq(5540, no-expiry.expires-at)
+
+  missing-tok ::api/parse-token-response(HttpResponse({status: 200, headers: {}, body: {TokenType: "bearer"}}), 1000)
+  assert(is-err(missing-tok))
+
+  denied ::api/parse-token-response(HttpResponse({
+    status: 400,
+    headers: {},
+    body: {error: "invalid_client", error_description: "Client authentication failed"}
+  }), 1000)
+  assert(is-err(denied))
+  assert-eq(400, ::api/error-status(denied))
+  assert-eq("invalid_client", err-value(denied).error-code)
+  assert(contains(err-value(denied).message, "invalid_client: Client authentication failed"))
+}
+
+test-token-cache-isolated-per-tenant
+meta ["test"] fn () {
+  tenant-a {client-id: "cid_a", client-secret: "sec_secret_a", scope: "workflow.studio.api"}
+  tenant-b {client-id: "cid_b", client-secret: "sec_secret_b", scope: "workflow.studio.api"}
+  creds-a ::api/resolve-from(tenant-a, {})
+  creds-b ::api/resolve-from(tenant-b, {})
+  fp-a ::api/token-fingerprint(creds-a)
+  fp-b ::api/token-fingerprint(creds-b)
+  assert-eq(64, length(fp-a))
+  assert(ne(fp-a, fp-b))
+  assert(not(contains(fp-a, "sec_secret_a")), "fingerprint never holds raw secret")
+  assert(not(contains(::api/cache-key(fp-a), "sec_secret_a")))
+
+  future add(::time/epoch-seconds(), 600)
+  ::ctx/set-secret(::api/cache-key(fp-a), {fingerprint: fp-a, expires-at: future, token: "cached_tok_a"})
+  ::ctx/set-secret(::api/cache-key(fp-b), {fingerprint: fp-b, expires-at: future, token: "cached_tok_b"})
+
+  assert-eq("cached_tok_a", ::api/access-token(creds-a))
+  assert-eq("cached_tok_b", ::api/access-token(creds-b))
+
+  ::api/invalidate(tenant-a)
+  assert(is-null(::ctx/get(::api/cache-key(fp-a))))
+  assert(is-some(::ctx/get(::api/cache-key(fp-b))), "invalidate only drops tenant-a")
+  ::api/invalidate(tenant-b)
+
+  api-key-creds ::api/resolve-from({api-key: "k_1"}, {})
+  assert(is-err(::api/access-token(api-key-creds)), "access-token rejects api-key flow")
+}
+
+test-cached-token-expiry-and-mismatch
+meta ["test"] fn () {
+  entry {fingerprint: "fp1", expires-at: 2000, token: "tok_1"}
+  assert-eq("tok_1", ::api/cached-token(entry, "fp1", 1999))
+  assert(is-null(::api/cached-token(entry, "fp1", 2000)), "at expiry is stale")
+  assert(is-null(::api/cached-token(entry, "fp1", 2500)), "after expiry is stale")
+  assert(is-null(::api/cached-token(entry, "fp2", 1500)), "wrong fingerprint")
+  assert(is-null(::api/cached-token(null, "fp1", 1500)))
+}
+
+// ============================================================================
+// Bodies, queries, path segments, and request building
+// ============================================================================
+
+test-compact-drops-nulls-recursively
+meta ["test"] fn () {
+  input {
+    PackageId: "pkg_1",
+    CallBackUrl: null,
+    VerboseMode: false,
+    Timeout: 0,
+    Empty: "",
+    DataFields: {
+      PersonInfo: {FirstGivenName: "Jane", MiddleName: null},
+      NationalIds: [{Type: "SocialService", Number: "123", Extra: null}, null]
+    }
+  }
+
+  assert-eq({
+    PackageId: "pkg_1",
+    VerboseMode: false,
+    Timeout: 0,
+    Empty: "",
+    DataFields: {
+      PersonInfo: {FirstGivenName: "Jane"},
+      NationalIds: [{Type: "SocialService", Number: "123"}]
+    }
+  }, ::api/compact(input))
+}
+
+test-query-string-and-seg
+meta ["test"] fn () {
+  assert-eq("", ::api/query-string({}))
+  assert-eq("", ::api/query-string({cursor: null, tags: []}))
+  assert-eq("?page=0&limit=20&types=kyc%2Ckyb", ::api/query-string({page: 0, limit: 20, types: ["kyc", "kyb"], after: null}))
+  assert-eq("pkg%2F..%2Fsecret", ::api/seg("pkg/../secret"))
+  assert-eq("doc%201", ::api/seg("doc 1"))
+}
+
+test-build-request-bearer-and-api-key
+meta ["test"] fn () {
+  post-req ::api/build-request(
+    "post",
+    "https://api.trulioo.com/v3/verifications/verify",
+    {PackageId: "pkg_1", CountryCode: "US", CallBackUrl: null},
+    "tok_abc"
+  )
+  assert-eq("POST", post-req.method)
+  assert-eq("https://api.trulioo.com/v3/verifications/verify", post-req.url)
+  assert-eq("Bearer tok_abc", post-req.headers.Authorization)
+  assert-eq("application/json", get(post-req.headers, "Accept"))
+  assert-eq("application/json", get(post-req.headers, "Content-Type"))
+  assert-eq({PackageId: "pkg_1", CountryCode: "US"}, from-json(post-req.body))
+
+  key-req ::api/build-request("get", "https://api.trulioo.com/v3/connection/testauthentication", null, "api-key", "gg_key_1")
+  assert-eq("GET", key-req.method)
+  assert-eq("gg_key_1", get(key-req.headers, "x-trulioo-api-key"))
+  assert(is-null(get(key-req.headers, "Authorization")))
+  assert(is-null(get(key-req.headers, "Content-Type")), "no body omits Content-Type")
+  assert-eq("", key-req.body)
+
+  all-null ::api/build-request("post", "https://api.trulioo.com/v3/verifications/verify", {CallBackUrl: null}, "tok_abc")
+  assert-eq("", all-null.body)
+  assert(is-null(get(all-null.headers, "Content-Type")), "empty compacted body omits Content-Type")
+}
+
+test-payload-builders
+meta ["test"] fn () {
+  kyc ::verif/build-verify-payload(
+    "pkg_1",
+    "us",
+    {PersonInfo: {FirstGivenName: "John", MiddleName: null, FirstSurName: "Public"}},
+    {VerificationType: "Demo", CallBackUrl: null, VerboseMode: false}
+  )
+  assert-eq({
+    VerificationType: "Demo",
+    VerboseMode: false,
+    PackageId: "pkg_1",
+    CountryCode: "US",
+    DataFields: {PersonInfo: {FirstGivenName: "John", FirstSurName: "Public"}}
+  }, kyc)
+
+  assert(is-err(::verif/build-verify-payload("", "US", {PersonInfo: {FirstGivenName: "A"}})))
+  assert(is-err(::verif/build-verify-payload("pkg_1", "USA", {PersonInfo: {FirstGivenName: "A"}})))
+  assert(is-err(::verif/build-verify-payload("pkg_1", "US", {})))
+
+  biz-search ::biz/build-search-payload(
+    "pkg_2",
+    "ca",
+    {BusinessName: "Acme Inc.", BusinessRegistrationNumber: null},
+    {SearchType: "Demo"}
+  )
+  assert-eq({
+    SearchType: "Demo",
+    PackageId: "pkg_2",
+    CountryCode: "CA",
+    Business: {BusinessName: "Acme Inc."}
+  }, biz-search)
+  assert(is-err(::biz/build-search-payload("pkg_2", "12", {BusinessName: "Acme"})))
+
+  biz-verify ::biz/build-verify-payload(
+    "pkg_2",
+    "ca",
+    {BusinessName: "Acme Inc.", EnhancedProfile: true, Notes: null},
+    {VerificationType: "Live"}
+  )
+  assert-eq({
+    VerificationType: "Live",
+    PackageId: "pkg_2",
+    CountryCode: "CA",
+    BusinessDataFields: {BusinessName: "Acme Inc.", EnhancedProfile: true}
+  }, biz-verify)
+  assert(is-err(::biz/build-verify-payload("pkg_2", "CA", {Notes: null})))
+}
+
+// ============================================================================
+// Errors, retry-after, retryability, and KYC/KYB PII redaction
+// ============================================================================
+
+test-http-error-parsing
+meta ["test"] fn () {
+  e HttpError(HttpResponse({
+    status: 400,
+    headers: {},
+    body: {Errors: [{Code: "4006", Message: "Missing data for required element"}]}
+  }))
+  assert-eq(400, e.status)
+  assert-eq("4006", e.error-code)
+  assert-eq([{code: "4006", message: "Missing data for required element"}], e.errors)
+  assert-eq("trulioo: HTTP 400: 4006: Missing data for required element", e.message)
+  assert(is-null(e.retry-after))
+
+  e-json-str HttpError(HttpResponse({
+    status: 401,
+    headers: {},
+    body: "{\"Message\":\"Authorization has been denied for this request.\"}"
+  }))
+  assert-eq("trulioo: HTTP 401: Authorization has been denied for this request.", e-json-str.message)
+
+  e-multi HttpError(HttpResponse({
+    status: 400,
+    headers: {},
+    body: {Errors: [{Code: "4006", Message: "Missing FirstGivenName"}, {Code: "4050", Message: "Invalid CountryCode"}]}
+  }))
+  assert-eq("trulioo: HTTP 400: 4006: Missing FirstGivenName; 4050: Invalid CountryCode", e-multi.message)
+
+  e-bytes HttpError(HttpResponse({
+    status: 503,
+    headers: {},
+    body: Bytes("Service temporarily unavailable")
+  }))
+  assert-eq("trulioo: HTTP 503: Service temporarily unavailable", e-bytes.message)
+}
+
+test-http-error-redacts-pii-and-secrets-while-keeping-error-codes
+meta ["test"] fn () {
+  e HttpError(HttpResponse({
+    status: 400,
+    headers: {},
+    body: {
+      Errors: [{
+        Code: "4006",
+        Message: "Invalid record for jane@acme.com SSN 123-45-6789 EIN 12-3456789 DOB 1990-01-31 alt 01/31/1990 phone 512-555-0199 Bearer eyJsecret.jwt.token"
+      }],
+      EmailAddress: "jane@acme.com",
+      client_secret: "trulioo_secret_xyz",
+      "x-trulioo-api-key": "gg_secret_key",
+      PersonInfo: {
+        FirstGivenName: "Jane",
+        DayOfBirth: 31,
+        MonthOfBirth: 1,
+        YearOfBirth: 1990
+      },
+      NationalIds: [{Type: "SocialService", Number: "123-45-6789"}],
+      DocumentFrontImage: "base64_image_bytes"
+    }
+  }))
+
+  assert-eq("4006", e.error-code, "4-digit Trulioo error code preserved")
+  assert(contains(e.message, "4006"), "4-digit Trulioo error code preserved in message")
+  assert(not(contains(e.message, "jane@acme.com")), "email redacted from message")
+  assert(not(contains(e.message, "123-45-6789")), "SSN redacted from message")
+  assert(not(contains(e.message, "12-3456789")), "EIN redacted from message")
+  assert(not(contains(e.message, "1990-01-31")), "ISO DOB redacted from message")
+  assert(not(contains(e.message, "01/31/1990")), "US DOB redacted from message")
+  assert(not(contains(e.message, "512-555-0199")), "phone redacted from message")
+  assert(not(contains(e.message, "eyJsecret")), "Bearer token redacted from message")
+
+  assert-eq("[redacted]", e.body.EmailAddress)
+  assert-eq("[redacted]", e.body.client_secret)
+  assert-eq("[redacted]", get(e.body, "x-trulioo-api-key"))
+  assert-eq("[redacted]", e.body.PersonInfo.DayOfBirth)
+  assert-eq("[redacted]", e.body.PersonInfo.MonthOfBirth)
+  assert-eq("[redacted]", e.body.PersonInfo.YearOfBirth)
+  assert-eq("[redacted]", e.body.NationalIds)
+  assert-eq("[redacted]", e.body.DocumentFrontImage)
+  assert-eq("Jane", e.body.PersonInfo.FirstGivenName)
+}
+
+test-retry-after-and-retryability
+meta ["test"] fn () {
+  e429 HttpError(HttpResponse({status: 429, headers: {"Retry-After": "15"}, body: {Message: "Rate limit exceeded"}}))
+  assert-eq(15, e429.retry-after)
+  assert-eq(15, ::api/retry-after(e429))
+  assert-eq(15, ::api/retry-after(err(e429)))
+  assert-eq(15, ::api/retry-after({"retry-after": "15"}))
+  assert(is-null(::api/retry-after({"Retry-After": "later"})))
+  assert(is-null(::api/retry-after({"Retry-After": "-2"})))
+
+  assert(::api/is-retryable(err(e429)), "429 is retryable")
+  assert(::api/is-retryable(err({status: 408})), "408 is retryable")
+  assert(::api/is-retryable(err({status: 500})), "500 is retryable")
+  assert(::api/is-retryable(err({status: 502})), "502 is retryable")
+  assert(::api/is-retryable(err({status: 503})), "503 is retryable")
+  assert(::api/is-retryable(err({status: 504})), "504 is retryable")
+
+  assert(not(::api/is-retryable(err({status: 400}))), "400 is not retryable")
+  assert(not(::api/is-retryable(err({status: 401}))), "401 is not retryable")
+  assert(not(::api/is-retryable(err({status: 403}))), "403 is not retryable")
+  assert(not(::api/is-retryable(err({status: 404}))), "404 is not retryable")
+  assert(not(::api/is-retryable(err({status: 422}))), "422 is not retryable")
+  assert(not(::api/is-retryable(err("connection refused"))), "transport error is not HTTP retryable")
+}
+
+// ============================================================================
+// Pagination over fake fetchers
+// ============================================================================
+
+fake-paged-fetch fn (page: Int): Map {
+  cond {
+    eq(page, 0) => { {items: [{id: "a"}, {id: "b"}], hasMore: true} }
+    eq(page, 1) => { {items: [{id: "c"}, {id: "d"}], hasMore: true} }
+    => { {items: [{id: "e"}], hasMore: false} }
+  }
+}
+
+test-page-items-and-collect-pages
+meta ["test"] fn () {
+  assert-eq([{id: "1"}], ::api/page-items({items: [{id: "1"}]}))
+  assert-eq([{id: "2"}], ::api/page-items({data: [{id: "2"}]}))
+  assert-eq([{id: "3"}], ::api/page-items({Results: [{id: "3"}]}))
+  assert-eq([{id: "4"}], ::api/page-items([{id: "4"}]))
+  assert-eq([], ::api/page-items({}))
+
+  all ::api/collect-pages(fake-paged-fetch, 2, null)
+  assert-eq(["a", "b", "c", "d", "e"], map(all, (x) { x.id }))
+
+  limited ::api/collect-pages(fake-paged-fetch, 2, 3)
+  assert-eq(["a", "b", "c"], map(limited, (x) { x.id }))
+
+  // Implicit short-page termination when hasMore is absent
+  short-stop ::api/collect-pages((p) {
+    cond {
+      eq(p, 0) => { [{id: "x"}, {id: "y"}] }
+      eq(p, 1) => { [{id: "z"}] }
+      => { err("should not fetch past short page") }
+    }
+  }, 2, 10)
+  assert-eq(["x", "y", "z"], map(short-stop, (x) { x.id }))
+
+  zero ::api/collect-pages((p) { err("should not run") }, 2, 0)
+  assert-eq([], zero)
+
+  bad-size ::api/collect-pages(fake-paged-fetch, 0, 10)
+  assert(is-err(bad-size))
+
+  failed ::api/collect-pages((p) {
+    if(eq(p, 0), {items: [{id: "a"}], hasMore: true}, err("page 1 failed"))
+  }, 1, 10)
+  assert(is-err(failed))
+}
+
+// ============================================================================
+// Response parsing: KYC verifications & KYB business search / verification
+// ============================================================================
+
+test-parse-verification-match-and-nomatch
+meta ["test"] fn () {
+  ok-res ::verif/parse-verification({
+    TransactionID: "tx_1",
+    UploadedDt: "2026-06-07T14:22:14Z",
+    CompletedDt: "2026-06-07T14:22:16Z",
+    CountryCode: "US",
+    ProductName: "Identity Verification",
+    Record: {
+      TransactionRecordID: "tr_1",
+      RecordStatus: "match",
+      DatasourceResults: [
+        {
+          DatasourceName: "US Credit Agency",
+          DatasourceFields: [
+            {FieldName: "PostalCode", Status: "match"},
+            {FieldName: "FirstGivenName", Status: "match"},
+            {FieldName: "MiddleName", Status: "missing"}
+          ],
+          AppendedFields: [],
+          Errors: []
+        },
+        {
+          DatasourceName: "US Consumer File",
+          DatasourceFields: [
+            {FieldName: "FirstSurName", Status: "match"},
+            {FieldName: "StreetName", Status: "partial"}
+          ],
+          AppendedFields: [],
+          Errors: []
+        }
+      ],
+      Errors: []
+    },
+    Errors: []
+  })
+
+  assert-eq("tx_1", ok-res.transaction-id)
+  assert-eq("tr_1", ok-res.transaction-record-id)
+  assert-eq("US", ok-res.country-code)
+  assert-eq("match", ok-res.record-status)
+  assert(ok-res.matched)
+  assert-eq("verified", ok-res.decision)
+  assert(not(ok-res.needs-review))
+  assert-eq(0, ok-res.watchlist-hits)
+  assert-eq([], ok-res.errors)
+  assert-eq(["US Consumer File", "US Credit Agency"], map(ok-res.datasources, (d) { d.name }), "datasources sorted deterministically")
+  assert-eq(["FirstGivenName", "PostalCode"], ok-res.datasources[1].matched-fields)
+  assert-eq(["MiddleName"], ok-res.datasources[1].missing-fields)
+  assert-eq(["StreetName"], ok-res.datasources[0].partial-fields)
+
+  nomatch ::verif/parse-verification({
+    TransactionID: "tx_2",
+    CountryCode: "US",
+    Record: {
+      TransactionRecordID: "tr_2",
+      RecordStatus: "nomatch",
+      DatasourceResults: [
+        {DatasourceName: "US Consumer File", DatasourceFields: [{FieldName: "FirstGivenName", Status: "nomatch"}], Errors: []}
+      ]
+    }
+  })
+  assert(not(nomatch.matched))
+  assert-eq("unverified", nomatch.decision)
+  assert(nomatch.needs-review)
+  assert-eq(["FirstGivenName"], first(nomatch.datasources).unmatched-fields)
+}
+
+test-parse-verification-watchlist-hits-and-redacted-errors
+meta ["test"] fn () {
+  hit ::verif/parse-verification({
+    TransactionID: "tx_wl",
+    CountryCode: "GB",
+    Record: {
+      TransactionRecordID: "tr_wl",
+      RecordStatus: "match",
+      DatasourceResults: [
+        {
+          DatasourceName: "Global Watchlist",
+          DatasourceFields: [],
+          AppendedFields: [
+            {FieldName: "WatchlistState", Data: "Hit"},
+            {FieldName: "WatchlistHits", Data: [{List: "OFAC"}, {List: "EU"}]}
+          ],
+          Errors: [{Code: "3005", Message: "Extra info for john@example.com SSN 123-45-6789"}]
+        }
+      ]
+    }
+  })
+
+  assert-eq(3, hit.watchlist-hits)
+  assert-eq("needs-review", hit.decision)
+  assert(hit.needs-review)
+  assert-eq(1, length(hit.errors))
+  assert-eq("Global Watchlist", first(hit.errors).source)
+  assert-eq("3005", first(hit.errors).code)
+  assert(not(contains(first(hit.errors).message, "john@example.com")), "PII email redacted in datasource error")
+  assert(not(contains(first(hit.errors).message, "123-45-6789")), "PII SSN redacted in datasource error")
+
+  pending ::verif/parse-verification({transactionId: "tx_p", record: {transactionRecordId: "tr_p", recordStatus: "InProgress"}})
+  assert-eq("pending", pending.decision)
+  assert(pending.needs-review)
+}
+
+test-parse-business-search-and-verify
+meta ["test"] fn () {
+  search-res ::biz/parse-business-result({
+    TransactionID: "tx_bs1",
+    CountryCode: "CA",
+    ProductName: "Business Search",
+    Record: {
+      TransactionRecordID: "tr_bs1",
+      DatasourceResults: [
+        {
+          DatasourceName: "CA Corporate Registry",
+          Results: [
+            {
+              BusinessName: "Acme Holdings Ltd.",
+              BusinessRegistrationNumber: "BRN999",
+              JurisdictionOfIncorporation: "ON",
+              BusinessStatus: "Inactive",
+              MatchingScore: 82,
+              FullAddress: "456 King St, Toronto, ON"
+            },
+            {
+              BusinessName: "Acme Inc.",
+              BusinessRegistrationNumber: "BRN123",
+              JurisdictionOfIncorporation: "BC",
+              BusinessStatus: "Active",
+              MatchingScore: 100,
+              Location: {FullAddress: "123 Main St, Vancouver, BC"}
+            }
+          ],
+          Errors: []
+        }
+      ]
+    }
+  })
+
+  assert-eq("tx_bs1", search-res.transaction-id)
+  assert-eq("tr_bs1", search-res.transaction-record-id)
+  assert(search-res.matched)
+  assert-eq("matched", search-res.decision)
+  assert(not(search-res.needs-review))
+  assert-eq(2, length(search-res.matches))
+  assert-eq("Acme Inc.", first(search-res.matches).business-name, "highest matching score sorted first")
+  assert-eq("123 Main St, Vancouver, BC", first(search-res.matches).full-address)
+  assert-eq("Acme Holdings Ltd.", search-res.matches[1].business-name)
+
+  verify-res ::biz/parse-business-result({
+    TransactionID: "tx_bv1",
+    CountryCode: "CA",
+    ProductName: "Business Verification",
+    Record: {
+      TransactionRecordID: "tr_bv1",
+      RecordStatus: "match",
+      DatasourceResults: [
+        {
+          DatasourceName: "CA Corporate Registry",
+          DatasourceFields: [
+            {FieldName: "BusinessName", Status: "match"},
+            {FieldName: "BusinessRegistrationNumber", Status: "match"}
+          ],
+          Errors: []
+        }
+      ]
+    }
+  })
+  assert(verify-res.matched)
+  assert-eq("verified", verify-res.decision)
+  assert(not(verify-res.needs-review))
+  assert-eq(["BusinessName", "BusinessRegistrationNumber"], first(verify-res.datasources).matched-fields)
+
+  err-res ::biz/parse-business-result({
+    TransactionID: "tx_be1",
+    CountryCode: "US",
+    Record: {
+      TransactionRecordID: "tr_be1",
+      RecordStatus: "nomatch",
+      DatasourceResults: [],
+      Errors: [{Code: "4006", Message: "Invalid EIN 12-3456789"}]
+    }
+  })
+  assert-eq("error", err-res.decision)
+  assert(err-res.needs-review)
+  assert(not(contains(first(err-res.errors).message, "12-3456789")), "EIN redacted in business error")
+}
+
+// ============================================================================
+// Every endpoint module passes opts through & guards invalid inputs
+// ============================================================================
+
+test-opts-reach-every-module
+meta ["test"] fn () {
+  assert(refused(::api/send("GET", "/connection/testauthentication", {}, null, BLANK), "access-token"))
+  assert(refused(::api/send-bytes("/verifications/documentdownload/tr_1/Front", {}, BLANK), "access-token"))
+  assert(refused(::api/call("GET", "/connection/testauthentication", {}, BLANK), "access-token"))
+
+  assert(refused(::verif/test-auth(BLANK), "access-token"))
+  assert(refused(::verif/say-hello("world", BLANK), "access-token"))
+  assert(refused(::verif/list-country-codes("pkg_1", BLANK), "access-token"))
+  assert(refused(::verif/get-fields("pkg_1", "US", BLANK), "access-token"))
+  assert(refused(::verif/get-recommended-fields("pkg_1", "US", BLANK), "access-token"))
+  assert(refused(::verif/get-consents("pkg_1", "US", BLANK), "access-token"))
+  assert(refused(::verif/get-detailed-consents("pkg_1", "US", BLANK), "access-token"))
+  assert(refused(::verif/list-datasources("pkg_1", "US", BLANK), "access-token"))
+  assert(refused(::verif/list-test-entities("pkg_1", "US", BLANK), "access-token"))
+  assert(refused(::verif/verify-identity({PackageId: "pkg_1", CountryCode: "US"}, BLANK), "access-token"))
+  assert(refused(::verif/get-transaction-record("tr_1", BLANK), "access-token"))
+  assert(refused(::verif/get-transaction-status("tx_1", BLANK), "access-token"))
+  assert(refused(::verif/download-document("tr_1", "DocumentFrontImage", BLANK), "access-token"))
+
+  assert(refused(::biz/search-business({PackageId: "pkg_1", CountryCode: "US"}, BLANK), "access-token"))
+  assert(refused(::biz/verify-business({PackageId: "pkg_1", CountryCode: "US"}, BLANK), "access-token"))
+  assert(refused(::biz/get-business-record("tr_b1", BLANK), "access-token"))
+  assert(refused(::biz/get-business-report("tr_b1", BLANK), "access-token"))
+}
+
+test-invalid-inputs-err-before-sending
+meta ["test"] fn () {
+  assert(is-err(::verif/say-hello("")))
+  assert(is-err(::verif/list-country-codes("  ")))
+  assert(is-err(::verif/get-fields("", "US")))
+  assert(is-err(::verif/get-fields("pkg_1", "USA")))
+  assert(is-err(::verif/get-recommended-fields("pkg_1", "")))
+  assert(is-err(::verif/get-consents("pkg_1", "1A")))
+  assert(is-err(::verif/get-detailed-consents("", "US")))
+  assert(is-err(::verif/list-datasources("pkg_1", "U")))
+  assert(is-err(::verif/list-test-entities(" ", "US")))
+  assert(is-err(::verif/verify-identity({})))
+  assert(is-err(::verif/verify-identity({CallBackUrl: null})))
+  assert(is-err(::verif/get-transaction-record("")))
+  assert(is-err(::verif/get-transaction-status("  ")))
+  assert(is-err(::verif/download-document("", "DocumentFrontImage")))
+  assert(is-err(::verif/download-document("tr_1", "")))
+
+  assert(is-err(::biz/search-business({})))
+  assert(is-err(::biz/verify-business({CallBackUrl: null})))
+  assert(is-err(::biz/get-business-record("")))
+  assert(is-err(::biz/get-business-report(" ")))
+}

@@ -1,0 +1,15 @@
+::hot::pkg ns
+
+hot.pkg.moodle {
+  name: "hot.dev/moodle",
+  version: "0.1.0",
+  hot-min-version: "3.0.2",
+  description: "Moodle Web Services REST API bindings for Hot. Site info, courses and categories, enrolments, course and activity completion tracking with normalized training record parsing, users and cohorts, PHP bracket-encoded POST transport, HTTP 200 Moodle exception detection with PII and token redaction, and a raw wsfunction escape hatch.",
+  author: "Hot Dev",
+  email: "support@hot.dev",
+  license: "Apache-2.0",
+  tags: ["apps"],
+  deps: {},
+  src-paths: ["src/"],
+  test-paths: ["test/"]
+}

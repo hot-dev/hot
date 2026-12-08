@@ -1,0 +1,184 @@
+::drata::vendors ns
+meta {
+    doc: """
+    Drata Public API v2 Third-Party Risk Management (TPRM) vendor endpoints:
+    list and inspect third-party vendors, list compliance documents attached to
+    a vendor, list vendor security reviews, and list vendor questionnaires.
+
+    Vendor endpoints require appropriate TPRM subscription tiers and API key
+    permissions (`read:vendor`, `read:vendor-document`,
+    `read:vendor-security-review`).
+
+    Every function takes an optional trailing `opts` Map (`api-key`, `region`,
+    `base-url`).
+    """
+}
+
+::api ::drata::api
+
+seg ::drata::api/seg
+
+DEFAULT_MAX_ITEMS
+meta {no-doc: true}
+500
+
+list-vendors
+meta {
+    doc: """
+    GET /vendors - List one page of third-party vendors tracked in Drata.
+
+    `params` supports `cursor` (omit it for the first page, then pass the
+    previous response's `pagination.cursor`), `size` (1..500, default 50),
+    `sort` (`createdAt` or `updatedAt`), `sortDir` (`ASC` or `DESC`),
+    `includeTotalCount`, and filters such as `category`, `risk` (`NONE`,
+    `LOW`, `MODERATE`, `HIGH`), `status` (e.g. `ACTIVE`, `UNDER_REVIEW`,
+    `PROSPECTIVE`) and `impactLevel`. The endpoint takes no `page`, `limit`
+    or `q`; free-text search is a separate endpoint (`GET /vendors-search`)
+    that this package does not wrap.
+
+    **Example**
+
+    ```hot
+    page ::drata::vendors/list-vendors({size: 50, risk: "HIGH"})
+    page.data
+    page.pagination.cursor
+    ```
+    """
+}
+fn
+(): Map {
+  list-vendors({}, {})
+},
+(params: Map): Map {
+  list-vendors(params, {})
+},
+(params: Map, opts: Map): Map {
+  ::api/send("GET", "/vendors", params, null, opts)
+}
+
+list-all-vendors
+meta {
+    doc: """
+    Collect up to `max-items` third-party vendors (default 500) from
+    `GET /vendors`, following `pagination.cursor`. Pass `size` (1..500)
+    in `params` to set the page size.
+
+    **Example**
+
+    ```hot
+    vendors ::drata::vendors/list-all-vendors({status: "ACTIVE"}, 200)
+    map(vendors, (v) { v.name })
+    ```
+    """
+}
+fn
+(): Vec {
+  list-all-vendors({}, DEFAULT_MAX_ITEMS, {})
+},
+(params: Map): Vec {
+  list-all-vendors(params, DEFAULT_MAX_ITEMS, {})
+},
+(params: Map, max-items: Int): Vec {
+  list-all-vendors(params, max-items, {})
+},
+(params: Map, max-items: Int, opts: Map): Vec {
+  ::api/collect("/vendors", params, max-items, opts)
+}
+
+get-vendor
+meta {
+    doc: """
+    GET /vendors/{vendorId} - Retrieve one third-party vendor profile by ID.
+
+    **Example**
+
+    ```hot
+    vendor ::drata::vendors/get-vendor(17)
+    vendor.name
+    ```
+    """
+}
+fn
+(vendor-id: Any): Map {
+  get-vendor(vendor-id, {})
+},
+(vendor-id: Any, opts: Map): Map {
+  ::api/send("GET", `/vendors/${seg(vendor-id)}`, {}, null, opts)
+}
+
+list-vendor-documents
+meta {
+    doc: """
+    GET /vendors/{vendorId}/documents - List compliance documents (such as SOC
+    reports, bridge letters, and attachments) for a vendor. Requires the
+    `read:vendor-document` permission and TPRM tier.
+
+    **Example**
+
+    ```hot
+    docs ::drata::vendors/list-vendor-documents(17, {size: 50})
+    docs.data
+    ```
+    """
+}
+fn
+(vendor-id: Any): Map {
+  list-vendor-documents(vendor-id, {}, {})
+},
+(vendor-id: Any, params: Map): Map {
+  list-vendor-documents(vendor-id, params, {})
+},
+(vendor-id: Any, params: Map, opts: Map): Map {
+  ::api/send("GET", `/vendors/${seg(vendor-id)}/documents`, params, null, opts)
+}
+
+list-vendor-reviews
+meta {
+    doc: """
+    GET /vendors/{vendorId}/security-reviews - List security reviews performed
+    for a vendor (Drata v2 `VendorSecurityReviewsPublicV2Controller`). Requires
+    the `read:vendor-security-review` permission.
+
+    **Example**
+
+    ```hot
+    reviews ::drata::vendors/list-vendor-reviews(17, {size: 50})
+    reviews.data
+    ```
+    """
+}
+fn
+(vendor-id: Any): Map {
+  list-vendor-reviews(vendor-id, {}, {})
+},
+(vendor-id: Any, params: Map): Map {
+  list-vendor-reviews(vendor-id, params, {})
+},
+(vendor-id: Any, params: Map, opts: Map): Map {
+  ::api/send("GET", `/vendors/${seg(vendor-id)}/security-reviews`, params, null, opts)
+}
+
+list-vendor-questionnaires
+meta {
+    doc: """
+    GET /vendors/{vendorId}/questionnaires - List security questionnaires
+    associated with a vendor.
+
+    **Example**
+
+    ```hot
+    qs ::drata::vendors/list-vendor-questionnaires(17)
+    qs.data
+    ```
+    """
+}
+fn
+(vendor-id: Any): Map {
+  list-vendor-questionnaires(vendor-id, {}, {})
+},
+(vendor-id: Any, params: Map): Map {
+  list-vendor-questionnaires(vendor-id, params, {})
+},
+(vendor-id: Any, params: Map, opts: Map): Map {
+  ::api/send("GET", `/vendors/${seg(vendor-id)}/questionnaires`, params, null, opts)
+}

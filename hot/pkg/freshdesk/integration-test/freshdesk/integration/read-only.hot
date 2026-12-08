@@ -1,0 +1,51 @@
+::freshdesk::integration ns
+meta ["test"]
+
+// =============================================================================
+// Integration smoke tests (live Freshdesk REST API v2, read-only)
+// =============================================================================
+// Requires env: FRESHDESK_API_KEY plus FRESHDESK_DOMAIN (or FRESHDESK_BASE_URL).
+// Every test only reads. Without credentials each test records a skip and passes.
+
+::ctx ::freshdesk::integration::ctx
+::tickets ::freshdesk::tickets
+::contacts ::freshdesk::contacts
+
+test-list-tickets
+meta ["test"]
+fn () {
+  cond {
+    not(::ctx/configured()) => { ::ctx/skip("FRESHDESK_API_KEY / FRESHDESK_DOMAIN not set") }
+    => {
+      page ::tickets/list-tickets({per_page: 2})
+      assert(is-vec(page.items), "should return a tickets array")
+      assert(lte(length(page.items), 2), "per_page caps the page")
+    }
+  }
+}
+
+test-list-ticket-fields
+meta ["test"]
+fn () {
+  cond {
+    not(::ctx/configured()) => { ::ctx/skip("FRESHDESK_API_KEY / FRESHDESK_DOMAIN not set") }
+    => {
+      fields ::tickets/list-ticket-fields()
+      assert(is-vec(fields), "should return a ticket fields array")
+      assert(gt(length(fields), 0), "accounts have default system ticket fields")
+    }
+  }
+}
+
+test-list-directory
+meta ["test"]
+fn () {
+  cond {
+    not(::ctx/configured()) => { ::ctx/skip("FRESHDESK_API_KEY / FRESHDESK_DOMAIN not set") }
+    => {
+      assert(is-vec(::contacts/list-contacts({per_page: 2}).items), "contacts list")
+      assert(is-vec(::contacts/list-companies({per_page: 2}).items), "companies list")
+      assert(is-vec(::contacts/list-agents({per_page: 2}).items), "agents list")
+    }
+  }
+}

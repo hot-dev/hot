@@ -1,0 +1,486 @@
+::docusign::webhooks ns
+meta {
+    ctx: {
+        "docusign.webhook.secret": {required: false},
+        "docusign.webhook.secrets": {required: false}
+    },
+    doc: """
+    DocuSign Connect HMAC-SHA256 webhook verification, JSON SIM event
+    normalization, and retry deduplication.
+
+    When HMAC security is enabled in DocuSign Connect, DocuSign computes a
+    base64-encoded HMAC-SHA256 digest of the exact raw request body for
+    each configured secret key (up to 100 keys for zero-downtime key
+    rotation) and sends them in numbered headers:
+    `X-DocuSign-Signature-1`, `X-DocuSign-Signature-2`, ...,
+    `X-DocuSign-Signature-N`.
+
+    **Verification**: `verify-request` checks every `X-DocuSign-Signature-N`
+    header against one or more configured secrets over
+    `::hot::http/raw-body(request)` using constant-time HMAC verification
+    (`::hot::hmac/hmac-verify-base64`) and fails closed on empty or missing
+    secrets.
+
+    **Replay protection & deduplication**: DocuSign Connect does not sign a
+    separate HTTP timestamp header, though the signed JSON SIM body carries
+    `generatedDateTime`. Pass `{max-age-seconds: 300}` to `verify-request`
+    or `construct-event` to reject stale or future-dated deliveries, and
+    always dedupe handlers on `dedupe-key(event)` since Connect retries
+    failed deliveries with an incrementing `retryCount`.
+    """
+}
+
+::ctx ::hot::ctx
+::hmac ::hot::hmac
+::re ::hot::regex
+::time ::hot::time
+
+DEFAULT_FUTURE_SKEW_SECONDS
+meta {
+    doc: """Maximum allowed future clock skew in seconds when `max-age-seconds` is enabled on `verify-request`."""
+}
+60
+
+CONNECT_EVENTS
+meta {
+    doc: """Standard DocuSign Connect 2.0 (JSON SIM) envelope and recipient event names."""
+}
+[
+  "envelope-created",
+  "envelope-sent",
+  "envelope-resent",
+  "envelope-delivered",
+  "envelope-completed",
+  "envelope-declined",
+  "envelope-voided",
+  "envelope-corrected",
+  "envelope-purge",
+  "envelope-deleted",
+  "envelope-discard",
+  "recipient-sent",
+  "recipient-autoresponded",
+  "recipient-delivered",
+  "recipient-completed",
+  "recipient-declined",
+  "recipient-authenticationfailed",
+  "recipient-resent",
+  "recipient-delegate",
+  "recipient-reassign",
+  "recipient-finish-later"
+]
+
+// ---------------------------------------------------------------------------
+// Header & secret helpers
+// ---------------------------------------------------------------------------
+
+extract-signatures
+meta {
+    doc: """
+    Extract all non-blank `X-DocuSign-Signature-1`..`N` header values from
+    a headers Map (case-insensitive, positive integer suffix only).
+
+    **Example**
+
+    ```hot
+    ::docusign::webhooks/extract-signatures({
+      "X-DocuSign-Signature-1": "abc=",
+      "x-docusign-signature-2": "def=",
+      "X-Other": "ignored"
+    })
+    // ["abc=", "def="]
+    ```
+    """
+}
+fn (headers: Any): Vec {
+  cond {
+    not(is-map(headers)) => { [] }
+    => {
+      matched filter(keys(headers), (k) {
+        ::re/is-match(lowercase(Str(k)), "^x-docusign-signature-[1-9][0-9]*$")
+      })
+      raw-vals map(matched, (k) { get(headers, k) })
+      trimmed map(filter(raw-vals, is-str), (v) { trim(v) })
+      filter(trimmed, (s) { not(is-empty(s)) })
+    }
+  }
+}
+
+normalize-secrets
+meta {no-doc: true}
+fn (secrets: Any): Vec {
+  raw cond {
+    is-str(secrets) => { [secrets] }
+    is-vec(secrets) => { secrets }
+    => { [] }
+  }
+
+  valid filter(raw, (s) { and(is-str(s), not(is-empty(s))) })
+  if(not(is-empty(valid)), ::ctx/mark-secret(valid))
+  valid
+}
+
+context-secrets
+meta {no-doc: true}
+fn (): Vec {
+  single ::ctx/get("docusign.webhook.secret")
+  multi ::ctx/get("docusign.webhook.secrets")
+  from-multi cond {
+    is-vec(multi) => { multi }
+    is-str(multi) => { filter(map(split(multi, ","), (s) { trim(s) }), (s) { not(is-empty(s)) }) }
+    => { [] }
+  }
+
+  from-single if(and(is-str(single), not(is-empty(single))), [single], [])
+  normalize-secrets(concat(from-single, from-multi))
+}
+
+// ---------------------------------------------------------------------------
+// Timestamp parsing (for optional replay-window enforcement)
+// ---------------------------------------------------------------------------
+
+parse-timestamp
+meta {
+    doc: """
+    Parse an RFC 3339 / ISO-8601 `generatedDateTime` string (including
+    DocuSign's 7-digit fractional seconds such as
+    `"2026-06-07T23:15:56.3570000Z"`) into Unix epoch seconds, or `null`
+    when unparseable.
+
+    **Example**
+
+    ```hot
+    ::docusign::webhooks/parse-timestamp("2026-06-07T23:15:56.3570000Z")
+    // 1780874156
+    ```
+    """
+}
+fn (value: Any): Int? {
+  cond {
+    not(is-str(value)) => { null }
+    is-blank(value) => { null }
+    => {
+      inst ::time/Instant(trim(value))
+      match inst {
+        Result.Err => { null }
+        _ => { Int(div(::time/epoch-millis(inst), 1000)) }
+      }
+    }
+  }
+}
+
+timestamp-within-window
+meta {no-doc: true}
+fn (ts-seconds: Int?, max-age: Int, max-future: Int, now: Int): Bool {
+  cond {
+    is-null(ts-seconds) => { false }
+    => {
+      age sub(now, ts-seconds)
+      and(lte(age, max-age), gte(age, sub(0, max-future)))
+    }
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Signature verification
+// ---------------------------------------------------------------------------
+
+verify-signature
+meta {
+    doc: """
+    Verify a single base64-encoded HMAC-SHA256 signature against `raw-body`
+    and `secret` in constant time via `::hot::hmac/hmac-verify-base64`.
+    Fails closed on an empty secret or blank signature, and marks `secret`
+    as a secret in call records.
+
+    **Example**
+
+    ```hot
+    body "{\"event\":\"envelope-completed\"}"
+    sig ::hot::base64/encode(::hot::hmac/hmac-sha256-bytes("whsec", body))
+    ::docusign::webhooks/verify-signature(sig, body, "whsec")  // true
+    ```
+    """
+}
+fn (signature: Str, raw-body: Str | Bytes, secret: Str): Bool {
+  sig if(is-str(signature), trim(signature), "")
+  cond {
+    // An empty secret would make signatures forgeable: fail closed.
+    is-empty(secret) => { false }
+    is-empty(sig) => { false }
+    => {
+      ::ctx/mark-secret(secret)
+      ::hmac/hmac-verify-base64(secret, raw-body, sig, "sha256")
+    }
+  }
+}
+
+verify-request
+meta {
+    ctx: {
+        "docusign.webhook.secret": {required: false},
+        "docusign.webhook.secrets": {required: false}
+    },
+    doc: """
+    Verify an inbound DocuSign Connect webhook request over
+    `::hot::http/raw-body(request)`.
+
+    Checks every `X-DocuSign-Signature-1`..`N` header against one secret
+    (`Str`) or multiple secrets (`Vec<Str>`, for key rotation) in constant
+    time. The 1-arity form reads `docusign.webhook.secret` and/or
+    `docusign.webhook.secrets` from Context Variables and halts via `fail`
+    when none is set; an empty explicit secret never verifies.
+
+    Optional 3-arity `options`:
+    - `max-age-seconds`: enforce a replay window against the signed JSON
+      body's `generatedDateTime` (checked only after HMAC succeeds)
+    - `max-future-skew-seconds`: allowed future clock skew (default 60)
+    - `now`: override current epoch seconds (for deterministic tests)
+
+    **Example**
+
+    ```hot
+    docusign-webhook
+    meta {webhook: {service: "docusign", path: "/docusign/webhook"}, secret-headers: ["x-docusign-signature-1"]}
+    fn (request) {
+      cond {
+        not(::docusign::webhooks/verify-request(request)) => {
+          ::hot::http/HttpResponse({status: 401, body: "invalid signature"})
+        }
+        => {
+          event ::docusign::webhooks/parse-event(request)
+          ::hot::http/HttpResponse({status: 200, body: {received: event.event}})
+        }
+      }
+    }
+    ```
+    """
+}
+fn
+(request: Map): Bool {
+  secrets context-secrets()
+  if(is-empty(secrets),
+    fail("docusign.webhook.secret is not set. Add your DocuSign Connect HMAC key in Context Variables to verify webhook requests.")
+  )
+  verify-request(request, secrets, {})
+},
+(request: Map, secrets: Any): Bool {
+  verify-request(request, secrets, {})
+},
+(request: Map, secrets: Any, options: Map): Bool {
+  o untype(options)
+  valid-secrets normalize-secrets(secrets)
+  headers or(get(request, "headers"), {})
+  sigs extract-signatures(headers)
+  cond {
+    is-empty(valid-secrets) => { false }
+    is-empty(sigs) => { false }
+    => {
+      raw ::hot::http/raw-body(request)
+      sig-ok some(valid-secrets, (sec) {
+        some(sigs, (sig) { verify-signature(sig, raw, sec) })
+      })
+      max-age get(o, "max-age-seconds")
+      cond {
+        not(sig-ok) => { false }
+        or(is-null(max-age), lte(max-age, 0)) => { true }
+        => {
+          parsed payload-of(raw)
+          ts parse-timestamp(get(parsed, "generatedDateTime"))
+          now or(get(o, "now"), ::time/epoch-seconds())
+          skew or(get(o, "max-future-skew-seconds"), DEFAULT_FUTURE_SKEW_SECONDS)
+          timestamp-within-window(ts, max-age, skew, now)
+        }
+      }
+    }
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Event parsing & deduplication
+// ---------------------------------------------------------------------------
+
+payload-of
+meta {
+    doc: """
+    Extract the decoded JSON object from a webhook request Map, a parsed
+    body Map, raw `Bytes`, or a JSON string. Returns `{}` for non-JSON or
+    non-object inputs.
+
+    **Example**
+
+    ```hot
+    ::docusign::webhooks/payload-of("{\"event\":\"envelope-sent\"}")  // {event: "envelope-sent"}
+    ::docusign::webhooks/payload-of("not-json")  // {}
+    ```
+    """
+}
+fn (source: Any): Map {
+  cond {
+    is-bytes(source) => { payload-of(Str(source)) }
+    is-str(source) => {
+      parsed from-json(source)
+      match parsed {
+        Result.Err => { {} }
+        Map => { parsed }
+        _ => { {} }
+      }
+    }
+
+    is-map(source) => {
+      body get(source, "body")
+      cond {
+        is-some(get(source, "event")) => { source }
+        is-map(body) => { body }
+        is-str(body) => { payload-of(body) }
+        is-bytes(body) => { payload-of(body) }
+        is-some(get(source, "body-bytes")) => { payload-of(get(source, "body-bytes")) }
+        is-some(get(source, "body-raw")) => { payload-of(get(source, "body-raw")) }
+        => { source }
+      }
+    }
+    => { {} }
+  }
+}
+
+parse-event
+meta {
+    doc: """
+    Normalize a DocuSign Connect 2.0 (JSON SIM) webhook delivery into a
+    flat Map: `{event, api-version, uri, retry-count, configuration-id,
+    generated-at, account-id, user-id, envelope-id, recipient-id, status,
+    envelope-summary, data, payload}`. Accepts a request Map, decoded body
+    Map, or raw JSON string/Bytes. Always verify the request first.
+
+    **Example**
+
+    ```hot
+    ev ::docusign::webhooks/parse-event({
+      event: "envelope-completed",
+      apiVersion: "v2.1",
+      retryCount: 0,
+      generatedDateTime: "2026-06-07T23:15:56.3570000Z",
+      data: {
+        accountId: "acct-1",
+        envelopeId: "env-1",
+        envelopeSummary: {status: "completed"}
+      }
+    })
+    ev.event  // "envelope-completed"
+    ev.envelope-id  // "env-1"
+    ev.status  // "completed"
+    ```
+    """
+}
+fn (source: Any): Map {
+  p payload-of(source)
+  raw-data get(p, "data")
+  data if(is-map(raw-data), raw-data, {})
+  raw-summary get(data, "envelopeSummary")
+  summary if(is-map(raw-summary), raw-summary, null)
+  {
+    event: get(p, "event"),
+    api-version: get(p, "apiVersion"),
+    uri: get(p, "uri"),
+    retry-count: get(p, "retryCount"),
+    configuration-id: get(p, "configurationId"),
+    generated-at: get(p, "generatedDateTime"),
+    account-id: get(data, "accountId"),
+    user-id: get(data, "userId"),
+    envelope-id: get(data, "envelopeId"),
+    recipient-id: get(data, "recipientId"),
+    status: if(is-map(summary), get(summary, "status"), null),
+    envelope-summary: summary,
+    data: data,
+    payload: p
+  }
+}
+
+construct-event
+meta {
+    ctx: {
+        "docusign.webhook.secret": {required: false},
+        "docusign.webhook.secrets": {required: false}
+    },
+    doc: """
+    Verify an inbound DocuSign Connect webhook request (see
+    `verify-request`) and return the normalized event from `parse-event`,
+    or an `Err` if verification fails or the body is not valid JSON.
+
+    **Example**
+
+    ```hot
+    ev ::docusign::webhooks/construct-event(request, ::hot::ctx/get("docusign.webhook.secret"))
+    if(is-err(ev), ::hot::http/HttpResponse({status: 401, body: "invalid signature"}), ev)
+    ```
+    """
+}
+fn
+(request: Map): Map {
+  secrets context-secrets()
+  if(is-empty(secrets),
+    fail("docusign.webhook.secret is not set. Add your DocuSign Connect HMAC key in Context Variables to verify webhook requests.")
+  )
+  construct-event(request, secrets, {})
+},
+(request: Map, secrets: Any): Map {
+  construct-event(request, secrets, {})
+},
+(request: Map, secrets: Any, options: Map): Map {
+  cond {
+    not(verify-request(request, secrets, options)) => {
+      err("docusign: webhook signature verification failed")
+    }
+    => {
+      parsed cond {
+        is-map(get(request, "body")) => { get(request, "body") }
+        => {
+          raw ::hot::http/raw-body(request)
+          decoded from-json(if(is-bytes(raw), Str(raw), Str(raw)))
+          cond {
+            is-err(decoded) => { err("docusign: webhook body is not valid JSON") }
+            not(is-map(decoded)) => { err("docusign: webhook body is not a JSON object") }
+            => { decoded }
+          }
+        }
+      }
+
+      if(is-err(parsed), parsed, parse-event(parsed))
+    }
+  }
+}
+
+dedupe-key
+meta {
+    doc: """
+    Build a deterministic idempotency key for a DocuSign Connect event
+    across retries (`retryCount` is excluded so retries produce the same
+    key): joins non-null `[event, account-id, envelope-id, recipient-id,
+    generated-at]` with `"|"`. Accepts either a normalized Map from
+    `parse-event` or a raw JSON SIM Map.
+
+    **Example**
+
+    ```hot
+    ::docusign::webhooks/dedupe-key({
+      event: "recipient-completed",
+      account-id: "acct-1",
+      envelope-id: "env-1",
+      recipient-id: "1",
+      generated-at: "2026-06-07T12:30:00Z"
+    })
+    // "recipient-completed|acct-1|env-1|1|2026-06-07T12:30:00Z"
+    ```
+    """
+}
+fn (event: Map): Str {
+  e if(is-map(event), event, {})
+  data if(is-map(get(e, "data")), get(e, "data"), {})
+  parts [
+    get(e, "event"),
+    or(get(e, "account-id"), get(data, "accountId")),
+    or(get(e, "envelope-id"), get(data, "envelopeId")),
+    or(get(e, "recipient-id"), get(data, "recipientId")),
+    or(get(e, "generated-at"), get(e, "generatedDateTime"))
+  ]
+  join(map(filter(parts, (v) { and(is-some(v), not(is-blank(Str(v)))) }), (v) { Str(v) }), "|")
+}

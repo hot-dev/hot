@@ -1,0 +1,221 @@
+::bamboohr::test::webhooks ns
+meta ["test"]
+
+::webhooks ::bamboohr::webhooks
+
+// Independent test vectors generated with Python:
+//   hmac.new(b"bhr_whsec_test", (BODY + TS).encode("utf-8"), hashlib.sha256).hexdigest()
+SECRET "bhr_whsec_test"
+BODY """{"employees":[{"id":"123","action":"Updated","timestamp":"2026-06-01T15:02:00+0000","changedFields":["Job Title","First Name"],"fields":{"First Name":"Bryony","Job Title":"Software Engineer"}}]}"""
+TS_EPOCH "1780326120"
+TS_EPOCH_INT 1780326120
+TS_ISO "2026-06-01T15:02:00Z"
+SIG_EPOCH "e7e823b34cbe3b194d00ad97817095bc5f9238ab23725284c3cdd7236040623f"
+SIG_ISO "4e1d89424afa03940b54c90875654debde39654f58d4715059c78c82942b0203"
+
+BODY_UTF8 """{"employees":[{"id":"42","action":"Created","timestamp":"2026-06-01T15:02:00+0000","changedFields":["First Name"],"fields":{"First Name":"José 日本"}}]}"""
+SIG_UTF8 "b0a0343f36dd562d1ea61c8d101ca468c3993f831d5b94d1f0f3111787ef5949"
+
+req-with fn (sig: Str, ts: Str, body: Str): Map {
+  {
+    headers: {
+      "X-BambooHR-Signature": sig,
+      "X-BambooHR-Timestamp": ts
+    },
+    body-raw: body
+  }
+}
+
+// ============================================================================
+// Timestamp parsing
+// ============================================================================
+
+test-parse-timestamp
+meta ["test"] fn () {
+    assert-eq(TS_EPOCH_INT, ::webhooks/parse-timestamp(TS_EPOCH))
+    assert-eq(TS_EPOCH_INT, ::webhooks/parse-timestamp("2026-06-01T15:02:00Z"))
+    assert-eq(TS_EPOCH_INT, ::webhooks/parse-timestamp("2026-06-01T15:02:00+00:00"))
+    assert-eq(TS_EPOCH_INT, ::webhooks/parse-timestamp("2026-06-01T15:02:00+0000"))
+    assert-eq(TS_EPOCH_INT, ::webhooks/parse-timestamp("2026-06-01T08:02:00-07:00"))
+    assert-eq(TS_EPOCH_INT, ::webhooks/parse-timestamp("2026-06-01T15:02:00.250Z"))
+    assert-eq(TS_EPOCH_INT, ::webhooks/parse-timestamp("2026-06-01 15:02:00"))
+    assert(is-null(::webhooks/parse-timestamp("not-a-timestamp")))
+    assert(is-null(::webhooks/parse-timestamp("2026-99-99T00:00:00Z")))
+    assert(is-null(::webhooks/parse-timestamp("")))
+}
+
+// ============================================================================
+// Signature verification & replay window
+// ============================================================================
+
+test-python-vectors-verify
+meta ["test"] fn () {
+    assert(::webhooks/verify-signature(SIG_EPOCH, TS_EPOCH, BODY, SECRET), "epoch vector verifies")
+    assert(::webhooks/verify-signature(SIG_ISO, TS_ISO, BODY, SECRET), "ISO vector verifies")
+    assert(::webhooks/verify-request(req-with(SIG_EPOCH, TS_EPOCH, BODY), SECRET, 300, TS_EPOCH_INT), "epoch request verifies at t=0")
+    assert(::webhooks/verify-request(req-with(SIG_ISO, TS_ISO, BODY), SECRET, 300, add(TS_EPOCH_INT, 299)), "ISO request verifies within window")
+}
+
+test-case-insensitive-headers-and-uppercase-hex
+meta ["test"] fn () {
+    req {
+      headers: {
+        "x-bamboohr-signature": uppercase(SIG_EPOCH),
+        "x-bamboohr-timestamp": TS_EPOCH
+      },
+      body-raw: BODY
+    }
+
+    assert(::webhooks/verify-request(req, SECRET, 300, TS_EPOCH_INT))
+}
+
+test-bytes-body-and-utf8-vector
+meta ["test"] fn () {
+    assert(::webhooks/verify-signature(SIG_UTF8, TS_EPOCH, BODY_UTF8, SECRET), "Str UTF-8 body")
+    assert(::webhooks/verify-signature(SIG_UTF8, TS_EPOCH, Bytes(BODY_UTF8), SECRET), "Bytes UTF-8 body")
+
+    req {
+      headers: {
+        "X-BambooHR-Signature": SIG_UTF8,
+        "X-BambooHR-Timestamp": TS_EPOCH
+      },
+      body-raw: "lossy",
+      body-bytes: Bytes(BODY_UTF8)
+    }
+
+    assert(::webhooks/verify-request(req, SECRET, 300, TS_EPOCH_INT), "body-bytes preferred over body-raw")
+}
+
+test-tamper-wrong-secret-and-missing-fields-rejected
+meta ["test"] fn () {
+    // Tampered body
+    assert-eq("bad-signature", ::webhooks/verification-failure(req-with(SIG_EPOCH, TS_EPOCH, replace(BODY, "Bryony", "Mallory")), SECRET, 300, TS_EPOCH_INT))
+    // Tampered timestamp
+    assert-eq("bad-signature", ::webhooks/verification-failure(req-with(SIG_EPOCH, "1780326121", BODY), SECRET, 300, TS_EPOCH_INT))
+    // Wrong secret
+    assert-eq("bad-signature", ::webhooks/verification-failure(req-with(SIG_EPOCH, TS_EPOCH, BODY), "wrong-secret", 300, TS_EPOCH_INT))
+    // Empty/blank/null secret fails closed
+    assert-eq("no-secret", ::webhooks/verification-failure(req-with(SIG_EPOCH, TS_EPOCH, BODY), "", 300, TS_EPOCH_INT))
+    assert-eq("no-secret", ::webhooks/verification-failure(req-with(SIG_EPOCH, TS_EPOCH, BODY), "  ", 300, TS_EPOCH_INT))
+    assert-eq("no-secret", ::webhooks/verification-failure(req-with(SIG_EPOCH, TS_EPOCH, BODY), null, 300, TS_EPOCH_INT))
+    assert(not(::webhooks/verify-request(req-with(SIG_EPOCH, TS_EPOCH, BODY), "", 0, TS_EPOCH_INT)), "empty secret never verifies even with tolerance 0")
+    // Missing headers
+    assert-eq("missing-timestamp", ::webhooks/verification-failure({headers: {"X-BambooHR-Signature": SIG_EPOCH}, body-raw: BODY}, SECRET, 300, TS_EPOCH_INT))
+    assert-eq("missing-signature", ::webhooks/verification-failure({headers: {"X-BambooHR-Timestamp": TS_EPOCH}, body-raw: BODY}, SECRET, 300, TS_EPOCH_INT))
+}
+
+test-replay-window-enforcement
+meta ["test"] fn () {
+    req req-with(SIG_EPOCH, TS_EPOCH, BODY)
+    // Stale (301s old vs 300s tolerance)
+    assert-eq("stale", ::webhooks/verification-failure(req, SECRET, 300, add(TS_EPOCH_INT, 301)))
+    assert(not(::webhooks/verify-request(req, SECRET, 300, add(TS_EPOCH_INT, 301))))
+    // Too far in the future (301s ahead)
+    assert-eq("stale", ::webhooks/verification-failure(req, SECRET, 300, sub(TS_EPOCH_INT, 301)))
+    // Exact boundary passes
+    assert(is-null(::webhooks/verification-failure(req, SECRET, 300, add(TS_EPOCH_INT, 300))))
+    // Tolerance <= 0 disables age check for stored test fixtures
+    assert(::webhooks/verify-request(req, SECRET, 0, add(TS_EPOCH_INT, 999999)))
+    // Even with a valid HMAC signature, a malformed timestamp fails closed when tolerance > 0
+    bad-ts "not-a-timestamp"
+    bad-ts-sig ::hot::hmac/hmac-sha256(SECRET, ::webhooks/signed-payload(BODY, bad-ts))
+    assert-eq("bad-timestamp", ::webhooks/verification-failure(req-with(bad-ts-sig, bad-ts, BODY), SECRET, 300, TS_EPOCH_INT))
+    assert(not(::webhooks/verify-request(req-with(bad-ts-sig, bad-ts, BODY), SECRET, 300, TS_EPOCH_INT)))
+}
+
+// ============================================================================
+// Event normalization, construct-event & deduplication
+// ============================================================================
+
+test-construct-and-parse-event
+meta ["test"] fn () {
+    event ::webhooks/construct-event(req-with(SIG_EPOCH, TS_EPOCH, BODY), SECRET, 300, TS_EPOCH_INT)
+    assert-eq("employees.changed", event.type)
+    assert-eq("2026-06-01T15:02:00+0000", event.timestamp)
+    assert-eq(["123"], event.employee-ids)
+    assert-eq(["First Name", "Job Title"], event.changed-fields)
+    assert-eq("Updated", event.employees[0].action)
+    assert-eq("Bryony", get(event.employees[0].fields, "First Name"))
+
+    // Rejected when signature fails or stale
+    assert(is-err(::webhooks/construct-event(req-with("00", TS_EPOCH, BODY), SECRET, 300, TS_EPOCH_INT)))
+    assert(is-err(::webhooks/construct-event(req-with(SIG_EPOCH, TS_EPOCH, BODY), SECRET, 300, add(TS_EPOCH_INT, 600))))
+
+    // Malformed body parses safely to nulls and empty vectors
+    empty ::webhooks/parse-event("not a map")
+    assert(is-null(empty.type))
+    assert-eq([], empty.employees)
+    assert-eq([], empty.employee-ids)
+}
+
+test-dedupe-key-deterministic-order-independent-and-pii-free
+meta ["test"] fn () {
+    e1 ::webhooks/parse-event({
+      companyDomain: "acme",
+      employees: [
+        {id: "123", action: "Updated", timestamp: "2026-06-01T15:02:00+0000", changedFields: ["Job Title", "First Name"], fields: {"First Name": "Bryony", SSN: "123-45-6789"}},
+        {id: "456", action: "Created", timestamp: "2026-06-01T15:02:00+0000", changedFields: ["Department"]}
+      ]
+    })
+    e2 ::webhooks/parse-event({
+      companyDomain: "acme",
+      employees: [
+        {id: "456", action: "created", timestamp: "2026-06-01T15:02:00+0000", changedFields: ["Department"]},
+        {id: "123", action: "UPDATED", timestamp: "2026-06-01T15:02:00+0000", changedFields: ["First Name", "Job Title"], fields: {"First Name": "DifferentValue"}}
+      ]
+    })
+    e3 ::webhooks/parse-event({
+      companyDomain: "acme",
+      employees: [
+        {id: "123", action: "Updated", timestamp: "2026-06-01T16:00:00+0000", changedFields: ["Job Title", "First Name"]}
+      ]
+    })
+
+    k1 ::webhooks/dedupe-key(e1)
+    k2 ::webhooks/dedupe-key(e2)
+    k3 ::webhooks/dedupe-key(e3)
+
+    assert(starts-with(k1, "bamboohr:"), "prefixed hash")
+    assert-eq(k1, k2, "same batch in different order yields identical key")
+    assert(ne(k1, k3), "different event produces different key")
+    assert(not(contains(k1, "123-45-6789")), "no PII in dedupe key")
+    assert(not(contains(k1, "Bryony")), "no employee values in dedupe key")
+}
+
+// ============================================================================
+// Webhook CRUD request builders
+// ============================================================================
+
+test-webhook-crud-requests
+meta ["test"] fn () {
+    assert-eq({method: "GET", path: "/webhooks", query: {}, body: null}, ::webhooks/list-webhooks-request())
+    assert-eq({method: "GET", path: "/webhooks/7", query: {}, body: null}, ::webhooks/get-webhook-request("7"))
+    assert-eq({method: "DELETE", path: "/webhooks/7", query: {}, body: null}, ::webhooks/delete-webhook-request("7"))
+    assert(is-err(::webhooks/get-webhook-request("")))
+    assert(is-err(::webhooks/delete-webhook-request(" ")))
+
+    created ::webhooks/create-webhook-request({
+      name: "HR Sync",
+      url: "https://myapp.hot.dev/bamboohr/webhook",
+      monitorFields: ["jobTitle", "department"],
+      postFields: {firstName: "First Name", jobTitle: "Job Title"},
+      limit: null
+    })
+    assert-eq("POST", created.method)
+    assert-eq("/webhooks", created.path)
+    assert-eq("json", created.body.format)
+    assert(is-null(get(created.body, "limit")), "null fields dropped")
+
+    // Validation guards
+    assert(is-err(::webhooks/create-webhook-request({name: "", url: "https://x.com", monitorFields: ["a"]})), "blank name rejected")
+    assert(is-err(::webhooks/create-webhook-request({name: "Hook", url: "http://insecure.example.com", monitorFields: ["a"]})), "plain http rejected")
+    assert(is-err(::webhooks/create-webhook-request({name: "Hook", url: "https://x.com", monitorFields: []})), "empty monitorFields rejected")
+    assert(is-err(::webhooks/create-webhook-request({name: "Hook", url: "https://x.com", monitorFields: ["a"], format: "xml"})), "unsupported format rejected")
+
+    updated ::webhooks/update-webhook-request("7", {name: "Renamed", limit: null})
+    assert-eq("PUT", updated.method)
+    assert-eq("/webhooks/7", updated.path)
+    assert-eq({name: "Renamed"}, updated.body)
+    assert(is-err(::webhooks/update-webhook-request("7", {url: "http://insecure.example.com"})), "update enforces https")
+    assert(is-err(::webhooks/update-webhook-request("7", {a: null})), "empty update rejected")
+}

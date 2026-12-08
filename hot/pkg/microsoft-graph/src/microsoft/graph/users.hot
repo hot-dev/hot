@@ -1,18 +1,103 @@
 ::microsoft::graph::users ns
 meta {
     doc: """
-    `/me` and `/users/{id}` basics: who the token belongs to, and the
-    user ids the drive functions take. App-only tokens have no `/me`;
-    address users by id or user principal name instead.
+    Entra ID user profiles, directory delta sync, group memberships,
+    groups, and directory roles. App-only tokens have no `/me`; address
+    users by id or user principal name instead.
 
-    **Permissions.** `User.Read` (delegated, `/me`); `User.Read.All`
-    (application, any user; `User.ReadBasic.All` for basic fields).
+    **Permissions**
+
+    - `/me`: `User.Read` (delegated)
+    - `/users`, `/users/{id}`, `/users/delta`: `User.Read.All` (application or
+      delegated; `User.ReadBasic.All` for basic profile fields; add
+      `User-LifeCycleInfo.Read.All` when selecting `employeeLeaveDateTime`)
+    - `/users/{id}/memberOf`: application `Directory.Read.All` (the only
+      application permission Graph lists; `Group.Read.All` and
+      `GroupMember.Read.All` are not enough app-only); delegated
+      `User.Read.All`, or `GroupMember.Read.All` / `Directory.Read.All`
+    - `/groups`: `Group.ReadBasic.All`, `GroupMember.Read.All`,
+      `Group.Read.All`, or `Directory.Read.All` (application or delegated)
+    - `/groups/{id}/members`: `GroupMember.ReadBasic.All` (least
+      privilege), or `GroupMember.Read.All`, `Group.Read.All`,
+      `Directory.Read.All` (application or delegated)
+    - `/directoryRoles`, `/directoryRoles/{id}/members`:
+      `RoleManagement.Read.Directory` or `Directory.Read.All`
     """
 }
 
 ::api ::microsoft::graph::api
+::auth ::microsoft::graph::auth
 
 USER_SELECT "id,displayName,userPrincipalName,mail,givenName,surname,jobTitle,preferredLanguage"
+
+USER_LIFECYCLE_SELECT
+meta {
+    doc: """
+    Default `$select` projection for user lifecycle and `/users/delta`
+    queries: the base profile fields (`USER_SELECT`) plus
+    `accountEnabled`, `employeeId`, `employeeType`, `employeeHireDate`,
+    `employeeLeaveDateTime`, `department`, `companyName`,
+    `officeLocation`, `createdDateTime`, and `deletedDateTime`. Reading
+    `employeeLeaveDateTime` requires `User-LifeCycleInfo.Read.All` in
+    addition to `User.Read.All`; override `select` in `opts` to narrow
+    the fields.
+
+    **Example**
+
+    ```hot
+    users ::microsoft::graph::users/list-users({select: ::microsoft::graph::users/USER_LIFECYCLE_SELECT}, 500)
+    ```
+    """
+}
+"id,displayName,userPrincipalName,mail,givenName,surname,jobTitle,preferredLanguage,accountEnabled,employeeId,employeeType,employeeHireDate,employeeLeaveDateTime,department,companyName,officeLocation,createdDateTime,deletedDateTime"
+
+DELTA_LOCAL_KEYS
+meta {no-doc: true}
+["max-pages", "delta-token"]
+
+DELTA_UNSUPPORTED_OPTS
+meta {no-doc: true}
+["top", "$top", "orderby", "$orderby", "expand", "$expand"]
+
+with-default-top
+meta {no-doc: true}
+fn (opts: Map, default-top: Int): Map {
+  if(or(in("top", keys(opts)), in("$top", keys(opts))), opts, {top: default-top, ...opts})
+}
+
+has-opt
+meta {no-doc: true}
+fn (opts: Map, name: Str): Bool {
+  or(is-some(get(opts, name)), is-some(get(opts, `$${name}`)))
+}
+
+with-advanced-query
+meta {
+    doc: """
+    Add `count: true` to `opts` when `needed` and the caller set no
+    `count` / `$count` (pure). `$count` makes the request send
+    `ConsistencyLevel: eventual` (see
+    `::microsoft::graph::api/query-headers`), the pair Graph calls the
+    advanced query parameters.
+
+    **Example**
+
+    ```hot
+    ::microsoft::graph::users/with-advanced-query({filter: "startswith(displayName,'Sales')"}, true)
+    // {count: true, filter: "startswith(displayName,'Sales')"}
+    ::microsoft::graph::users/with-advanced-query({top: 10}, false)  // {top: 10}
+    ```
+    """
+}
+fn (opts: Map, needed: Bool): Map {
+  if(and(needed, not(has-opt(opts, "count"))), {count: true, ...opts}, opts)
+}
+
+delta-unsupported-opt
+meta {no-doc: true}
+fn (opts: Map): Str? {
+  find-first(DELTA_UNSUPPORTED_OPTS, (k) { is-some(get(opts, k)) })
+}
 
 me
 meta {
@@ -95,4 +180,481 @@ fn
 },
 (opts: Map, limit: Int?): Vec {
   ::api/collect-pages("/users", {select: USER_SELECT, top: 999, ...opts}, limit)
+}
+
+// ---------------------------------------------------------------------------
+// Directory delta sync (/users/delta)
+// ---------------------------------------------------------------------------
+
+is-removed
+meta {
+    doc: """
+    True when a `/users/delta` entry is a removal tombstone carrying
+    `@removed` (for example `{"@removed": {reason: "deleted"}}` or
+    `{"@removed": {reason: "changed"}}`). Pure.
+
+    **Example**
+
+    ```hot
+    ::microsoft::graph::users/is-removed({id: "u-1", "@removed": {reason: "deleted"}})  // true
+    ::microsoft::graph::users/is-removed({id: "u-2", displayName: "Alex"})  // false
+    ```
+    """
+}
+fn (item: Map): Bool {
+  r or(get(item, "@removed"), get(item, "@odata.removed"))
+  or(is-map(r), eq(r, true))
+}
+
+parse-delta-page
+meta {
+    doc: """
+    Parse one `/users/delta` response (or `::microsoft::graph::api/Page`)
+    into `{users, removed, next-link, delta-link}` (pure). Entries carrying
+    `@removed` go into `removed`; all other entries go into `users`.
+
+    **Example**
+
+    ```hot
+    parsed ::microsoft::graph::users/parse-delta-page({
+      value: [
+        {id: "u-1", displayName: "Alex", accountEnabled: true},
+        {id: "u-2", "@removed": {reason: "deleted"}}
+      ],
+      "@odata.deltaLink": "https://graph.microsoft.com/v1.0/users/delta?$deltatoken=d1"
+    })
+    length(parsed.users)  // 1
+    length(parsed.removed)  // 1
+    parsed.delta-link  // "https://graph.microsoft.com/v1.0/users/delta?$deltatoken=d1"
+    ```
+    """
+}
+fn (response: Map): Map {
+  page if(is-type(response, ::api/Page), response, ::api/to-page(response))
+  entries filter(page.items, is-map)
+  {
+    users: filter(entries, (u) { not(is-removed(u)) }),
+    removed: filter(entries, is-removed),
+    next-link: page.next-link,
+    delta-link: page.delta-link
+  }
+}
+
+delta-users-path
+meta {
+    doc: """
+    Build the initial request URL for `delta-users` (pure).
+
+    - When `cursor` is a full URL (`https://...`) or starts with `/`, it is
+      returned verbatim so opaque `@odata.deltaLink` / `@odata.nextLink`
+      URLs are never modified.
+    - When `cursor` is a bare token such as `"latest"`, it is passed as
+      `$deltatoken` on `/users/delta` with `select` defaulting to
+      `USER_LIFECYCLE_SELECT`.
+    - When `cursor` is null or blank, `/users/delta` is built with
+      `USER_LIFECYCLE_SELECT` (unless `opts` provides `select` or
+      `$select`) and optional `opts.delta-token`.
+    - Graph's users delta does not support `$top`, `$orderby` or
+      `$expand`: `top`, `orderby` or `expand` (or their `$` forms) in
+      `opts` return an Err naming the option. The only `filter` Graph
+      accepts is by object id (`id eq '...'`, joined with `or`, at most 50
+      ids).
+
+    **Example**
+
+    ```hot
+    ::microsoft::graph::users/delta-users-path("https://graph.microsoft.com/v1.0/users/delta?$deltatoken=d1", {})
+    // "https://graph.microsoft.com/v1.0/users/delta?$deltatoken=d1"
+    ::microsoft::graph::users/delta-users-path("latest", {select: "id,accountEnabled"})
+    // "/users/delta?$deltatoken=latest&$select=id%2CaccountEnabled"
+    ```
+    """
+}
+fn
+(cursor: Str?): Str {
+  delta-users-path(cursor, {})
+},
+(cursor: Str?, opts: Map): Str {
+  unsupported delta-unsupported-opt(opts)
+  trimmed if(::auth/is-blank-value(cursor), null, trim(Str(cursor)))
+  is-opaque and(
+    is-some(trimmed),
+    or(
+      starts-with(or(trimmed, ""), "https://"),
+      starts-with(or(trimmed, ""), "http://"),
+      starts-with(or(trimmed, ""), "/")
+    )
+  )
+  cond {
+    is-some(unsupported) => {
+      err(`microsoft-graph: /users/delta does not support the ${unsupported} query option (Graph accepts only select and an id filter)`)
+    }
+
+    is-opaque => { trimmed }
+    => {
+      query-opts filter-keys(opts, (k) { not(in(k, DELTA_LOCAL_KEYS)) })
+      has-select or(in("select", keys(query-opts)), in("$select", keys(query-opts)))
+      with-select if(has-select, query-opts, {select: USER_LIFECYCLE_SELECT, ...query-opts})
+      opt-token get(opts, "delta-token")
+      token or(trimmed, if(::auth/is-blank-value(opt-token), null, trim(Str(opt-token))))
+      params if(is-some(token), {...with-select, "$deltatoken": token}, with-select)
+      ::api/with-query("/users/delta", params)
+    }
+  }
+}
+
+delta-loop
+meta {no-doc: true}
+fn (fetch: Fn, next-link: Str?, acc-users: Vec, acc-removed: Vec, pages: Int, max-pages: Int): Map {
+  raw fetch(next-link)
+  cond {
+    is-err(raw) => { raw }
+    => {
+      page parse-delta-page(if(is-map(raw), raw, {}))
+      users concat(acc-users, page.users)
+      removed concat(acc-removed, page.removed)
+      cond {
+        is-null(page.next-link) => { {users: users, delta-link: page.delta-link, removed: removed} }
+        gte(pages, max-pages) => {
+          err(`microsoft-graph: users delta did not finish within ${max-pages} pages; raise opts.max-pages`)
+        }
+        => { delta-loop(fetch, page.next-link, users, removed, add(pages, 1), max-pages) }
+      }
+    }
+  }
+}
+
+collect-delta-users
+meta {
+    doc: """
+    Follow `@odata.nextLink` across `/users/delta` pages using a custom
+    `fetch` function `(next-link: Str?) -> Map` (null for the first page;
+    returns a raw Graph collection response or `Page`). Returns
+    `{users, delta-link, removed}` with `@removed` tombstones separated
+    into `removed`, or an Err when a page fails or `max-pages` is exceeded.
+
+    **Example**
+
+    ```hot
+    pages {
+      start: {value: [{id: "u-1", displayName: "Alex"}], "@odata.nextLink": "p2"},
+      p2: {value: [{id: "u-2", "@removed": {reason: "deleted"}}], "@odata.deltaLink": "https://graph.microsoft.com/v1.0/users/delta?$deltatoken=d1"}
+    }
+    res ::microsoft::graph::users/collect-delta-users((link) { get(pages, or(link, "start")) })
+    length(res.users)  // 1
+    length(res.removed)  // 1
+    ```
+    """
+}
+fn
+(fetch: Fn): Map {
+  collect-delta-users(fetch, ::api/MAX_PAGES)
+},
+(fetch: Fn, max-pages: Int): Map {
+  delta-loop(fetch, null, [], [], 1, max(max-pages, 1))
+}
+
+delta-users
+meta {
+    doc: """
+    GET /users/delta - track Entra ID user creations, updates, and
+    deletions, following `@odata.nextLink` until `@odata.deltaLink`.
+    Returns `{users, delta-link, removed}` where `users` holds active or
+    updated user records, `removed` holds entries with `@removed`
+    tombstones, and `delta-link` is the opaque `@odata.deltaLink` URL to
+    persist for the next sync.
+
+    Pass `cursor: null` for an initial full sync (defaults `$select` to
+    `USER_LIFECYCLE_SELECT`), `"latest"` to obtain a checkpoint
+    `delta-link` without enumerating existing users, or the previous
+    `delta-link` URL for incremental changes. Directory delta tokens
+    expire after 7 days (`410 Gone` / `syncStateNotFound`: restart with
+    `cursor: null`). `opts` takes OData options (`select`, `filter`,
+    `delta-token`), `max-pages` (default 10000), and per-call credentials.
+    Graph supports only an id filter here (`id eq '...'`, joined with
+    `or`, at most 50 ids) and no `$top`, `$orderby` or `$expand`; passing
+    `top`, `orderby` or `expand` returns an Err. Query options belong on
+    the first request only: the delta and next links already carry them.
+
+    **Example**
+
+    ```hot
+    initial ::microsoft::graph::users/delta-users(null, {select: ::microsoft::graph::users/USER_LIFECYCLE_SELECT})
+    incremental ::microsoft::graph::users/delta-users(initial.delta-link, {})
+    length(incremental.users)
+    length(incremental.removed)
+    ```
+    """
+}
+fn
+(): Map {
+  delta-users(null, {})
+},
+(cursor: Str?): Map {
+  delta-users(cursor, {})
+},
+(cursor: Str?, opts: Map): Map {
+  first-url delta-users-path(cursor, opts)
+  cond {
+    is-err(first-url) => { first-url }
+    => {
+      headers ::api/query-headers(opts)
+      creds ::api/credential-opts(opts)
+      opt-max get(opts, "max-pages")
+      max-pages if(is-int(opt-max), max(opt-max, 1), ::api/MAX_PAGES)
+      fetch (link) {
+        target if(is-null(link), first-url, link)
+        ::api/json("GET", target, headers, "", creds)
+      }
+
+      collect-delta-users(fetch, max-pages)
+    }
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Memberships, groups, and directory roles
+// ---------------------------------------------------------------------------
+
+member-of-path
+meta {
+    doc: """
+    The Graph path for a user's direct group and directory role
+    memberships: `/users/{encoded}/memberOf` (pure).
+
+    **Example**
+
+    ```hot
+    ::microsoft::graph::users/member-of-path("alex@contoso.com")  // "/users/alex%40contoso.com/memberOf"
+    ```
+    """
+}
+fn (id-or-upn: Str): Str {
+  `${user-path(id-or-upn)}/memberOf`
+}
+
+list-member-of
+meta {
+    doc: """
+    GET /users/{id | userPrincipalName}/memberOf - groups, directory roles,
+    and administrative units the user is a direct member of, following
+    `@odata.nextLink`, or at most `limit` items. `opts` takes OData
+    options (`select`, `filter`, `top`, `count`, `search`) and per-call
+    credentials. Graph accepts `$filter` and `$orderby` here only
+    as advanced queries, so a `filter` or `orderby` also sends
+    `$count=true` and `ConsistencyLevel: eventual` (`expand` cannot be
+    combined with them).
+
+    **Example**
+
+    ```hot
+    memberships ::microsoft::graph::users/list-member-of("alex@contoso.com", {select: ["id", "displayName"]}, 100)
+    map(memberships, %.displayName)
+    ```
+    """
+}
+fn
+(id-or-upn: Str): Vec {
+  list-member-of(id-or-upn, {}, null)
+},
+(id-or-upn: Str, opts: Map): Vec {
+  list-member-of(id-or-upn, opts, null)
+},
+(id-or-upn: Str, opts: Map, limit: Int?): Vec {
+  advanced or(has-opt(opts, "filter"), has-opt(opts, "orderby"))
+  ::api/collect-pages(member-of-path(id-or-upn), with-default-top(with-advanced-query(opts, advanced), 999), limit)
+}
+
+group-path
+meta {
+    doc: """
+    The Graph path for a group: `/groups/{encoded}` (pure).
+
+    **Example**
+
+    ```hot
+    ::microsoft::graph::users/group-path("grp-123")  // "/groups/grp-123"
+    ```
+    """
+}
+fn (group-id: Str): Str {
+  `/groups/${::api/encode-segment(group-id)}`
+}
+
+group-members-path
+meta {
+    doc: """
+    The Graph path for a group's direct members:
+    `/groups/{encoded}/members` (pure).
+
+    **Example**
+
+    ```hot
+    ::microsoft::graph::users/group-members-path("grp-123")  // "/groups/grp-123/members"
+    ```
+    """
+}
+fn (group-id: Str): Str {
+  `${group-path(group-id)}/members`
+}
+
+list-groups
+meta {
+    doc: """
+    GET /groups - every directory group (following `@odata.nextLink`), or
+    at most `limit` items. `opts` takes OData options (`select`, `filter`,
+    `orderby`, `top`, `search`, `count`) and per-call credentials. Graph
+    accepts `$filter` and `$orderby` together only as an advanced query,
+    so passing both also sends `$count=true` and
+    `ConsistencyLevel: eventual`. Some other filters (such as `ne`,
+    `not` or `endswith`) also need it: pass `count: true` for those.
+
+    **Example**
+
+    ```hot
+    groups ::microsoft::graph::users/list-groups({select: ["id", "displayName", "securityEnabled"]}, 500)
+    length(groups)
+    ```
+    """
+}
+fn
+(): Vec {
+  list-groups({}, null)
+},
+(opts: Map): Vec {
+  list-groups(opts, null)
+},
+(opts: Map, limit: Int?): Vec {
+  advanced and(has-opt(opts, "filter"), has-opt(opts, "orderby"))
+  ::api/collect-pages("/groups", with-default-top(with-advanced-query(opts, advanced), 999), limit)
+}
+
+group-members-query
+meta {no-doc: true}
+fn (opts: Map): Map {
+  cond {
+    has-opt(opts, "expand") => { opts }
+    => { with-advanced-query(with-default-top(opts, 999), true) }
+  }
+}
+
+list-group-members
+meta {
+    doc: """
+    GET /groups/{group-id}/members - direct members of a group (users,
+    nested groups, devices, organizational contacts), following
+    `@odata.nextLink`, or at most `limit` items. Graph v1.0 has a known
+    issue where service principals are not listed as group members (use
+    the beta endpoint or `/groups/{id}?$expand=members` for them).
+    `opts` takes OData options (`select`, `filter`, `top`, `search`,
+    `count`, `expand`) and per-call credentials. Graph supports every
+    query parameter here except `$expand` only as an advanced query, so
+    each request (including the default `top` of 999, Graph's maximum
+    page size) also sends `$count=true` and `ConsistencyLevel: eventual`.
+    `$expand` is not supported with advanced queries: with `expand` the
+    default `top`, `$count` and the header are left off.
+
+    **Example**
+
+    ```hot
+    members ::microsoft::graph::users/list-group-members("grp-123", {select: ["id", "displayName", "userPrincipalName"]}, 200)
+    length(members)
+    ```
+    """
+}
+fn
+(group-id: Str): Vec {
+  list-group-members(group-id, {}, null)
+},
+(group-id: Str, opts: Map): Vec {
+  list-group-members(group-id, opts, null)
+},
+(group-id: Str, opts: Map, limit: Int?): Vec {
+  ::api/collect-pages(group-members-path(group-id), group-members-query(opts), limit)
+}
+
+directory-role-path
+meta {
+    doc: """
+    The Graph path for an activated directory role:
+    `/directoryRoles/{encoded}` (pure).
+
+    **Example**
+
+    ```hot
+    ::microsoft::graph::users/directory-role-path("role-123")  // "/directoryRoles/role-123"
+    ```
+    """
+}
+fn (role-id: Str): Str {
+  `/directoryRoles/${::api/encode-segment(role-id)}`
+}
+
+role-members-path
+meta {
+    doc: """
+    The Graph path for a directory role's members:
+    `/directoryRoles/{encoded}/members` (pure).
+
+    **Example**
+
+    ```hot
+    ::microsoft::graph::users/role-members-path("role-123")  // "/directoryRoles/role-123/members"
+    ```
+    """
+}
+fn (role-id: Str): Str {
+  `${directory-role-path(role-id)}/members`
+}
+
+list-directory-roles
+meta {
+    doc: """
+    GET /directoryRoles - list directory roles currently activated in the
+    tenant. Graph does not support `$top` on `/directoryRoles`, so no
+    default `top` is sent. `opts` takes OData options (`select`, `filter`,
+    `expand`) and per-call credentials.
+
+    **Example**
+
+    ```hot
+    roles ::microsoft::graph::users/list-directory-roles({select: ["id", "displayName", "roleTemplateId"]})
+    map(roles, %.displayName)
+    ```
+    """
+}
+fn
+(): Vec {
+  list-directory-roles({})
+},
+(opts: Map): Vec {
+  ::api/collect-pages("/directoryRoles", opts, null)
+}
+
+list-role-members
+meta {
+    doc: """
+    GET /directoryRoles/{role-id}/members - principals (users, service
+    principals, ...) assigned to an activated directory role, or at most
+    `limit` items. Graph does not support `$top` on this endpoint, so no
+    default `top` is sent. `opts` takes OData options (`select`) and
+    per-call credentials.
+
+    **Example**
+
+    ```hot
+    admins ::microsoft::graph::users/list-role-members("role-123", {select: ["id", "displayName", "userPrincipalName"]}, 100)
+    length(admins)
+    ```
+    """
+}
+fn
+(role-id: Str): Vec {
+  list-role-members(role-id, {}, null)
+},
+(role-id: Str, opts: Map): Vec {
+  list-role-members(role-id, opts, null)
+},
+(role-id: Str, opts: Map, limit: Int?): Vec {
+  ::api/collect-pages(role-members-path(role-id), opts, limit)
 }

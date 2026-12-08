@@ -1,0 +1,574 @@
+::microsoft::outlook ns
+meta {
+    doc: """
+    Microsoft Outlook Mail bindings over the Microsoft Graph v1.0 Mail API:
+    delegated (`/me`) and app-only (`/users/{id-or-upn}`) mailbox addressing,
+    message listing, retrieval, KQL search, folder-scoped delta sync with
+    `@removed` tombstones, draft management, sending, replying, forwarding,
+    moving, deleting, mail folders, binary-safe attachments, and change-
+    notification subscriptions. Credentials, national clouds, retry
+    classification, and Graph error parsing come from `microsoft-graph`.
+
+    **Namespaces**
+
+    - `::microsoft::outlook::messages` - list, get, search, delta sync,
+      drafts, update, move, delete, send, reply, reply-all, forward, and
+      `parse-message`
+    - `::microsoft::outlook::folders` - list, get, list child folders,
+      create folders, and well-known folder constants
+    - `::microsoft::outlook::attachments` - list, get, raw `Bytes` download
+      (`/$value`), and `#microsoft.graph.fileAttachment` builder
+    - `::microsoft::outlook::subscriptions` - mailbox/folder resource
+      helpers, `subscribe-messages`, renewal, and webhook verification /
+      normalization
+
+    **Choosing the mailbox.** Every API function accepts an optional trailing
+    `opts` Map. `opts.user` picks the mailbox: `"me"` (default for delegated
+    tokens), a user id or user principal name (`"alex@contoso.com"`), or a
+    base path (`"/users/..."`). Set the `microsoft.outlook.user` context
+    variable for a default mailbox (required for app-only tokens, which have
+    no `/me`).
+
+    **Per-call credentials.** Any `microsoft-graph` credential key in `opts`
+    (`token`, `refresh-token`, `client-id`, `client-secret`, `private-key`,
+    `certificate`, `tenant-id`, `cloud`, `graph-url`, `login-url`, `scopes`,
+    `headers`, `retry`) overrides context for that call and is masked in call
+    records.
+
+    **Quick start**
+
+    ```hot
+    ::messages ::microsoft::outlook::messages
+    ::folders ::microsoft::outlook::folders
+
+    inbox ::messages/list-messages({folder: ::folders/INBOX, filter: "isRead eq false"}, 20)
+    parsed map(inbox, ::messages/parse-message)
+    first(parsed).subject
+
+    ::messages/send-mail({
+      to: "alex@contoso.com",
+      subject: "Weekly update",
+      html: "<p>All systems green.</p>"
+    })
+    ```
+    """
+}
+
+::api ::microsoft::graph::api
+::auth ::microsoft::graph::auth
+::ctx ::hot::ctx
+::http ::hot::http
+
+HttpRequest ::hot::http/HttpRequest
+HttpResponse ::hot::http/HttpResponse
+
+PROVIDER
+meta {
+    doc: """
+    Provider identifier for this package (`"microsoft-outlook"`).
+
+    **Example**
+
+    ```hot
+    ::microsoft::outlook/PROVIDER  // "microsoft-outlook"
+    ```
+    """
+}
+"microsoft-outlook"
+
+MESSAGE_SELECT
+meta {
+    doc: """
+    Default `$select` projection for Outlook messages: every property read by
+    `::microsoft::outlook::messages/parse-message` plus `isDraft`. Override
+    with `opts.select` (or pass `{select: null}` to let Graph return its
+    default property set).
+
+    **Example**
+
+    ```hot
+    msgs ::microsoft::outlook::messages/list-messages({select: ::microsoft::outlook/MESSAGE_SELECT}, 25)
+    ```
+    """
+}
+"id,conversationId,internetMessageId,subject,from,toRecipients,ccRecipients,receivedDateTime,sentDateTime,isRead,isDraft,hasAttachments,body,bodyPreview,parentFolderId"
+
+MESSAGE_SUMMARY_SELECT
+meta {
+    doc: """
+    Lighter `$select` projection for message listings that omit the full
+    `body` payload and keep `bodyPreview` instead.
+
+    **Example**
+
+    ```hot
+    msgs ::microsoft::outlook::messages/list-messages({select: ::microsoft::outlook/MESSAGE_SUMMARY_SELECT}, 100)
+    ```
+    """
+}
+"id,conversationId,internetMessageId,subject,from,toRecipients,ccRecipients,receivedDateTime,sentDateTime,isRead,isDraft,hasAttachments,bodyPreview,parentFolderId"
+
+LOCAL_KEYS
+meta {no-doc: true}
+["user", "folder", "folder-id", "prefer", "immutable-id", "max-page-size", "body-content-type", "max-pages", "delta-token", "change-type", "save-to-sent-items", "include-hidden", "is-hidden", "parent", "parent-folder-id"]
+
+first-some
+meta {no-doc: true}
+fn
+(a: Any, b: Any): Any {
+  if(is-some(a), a, b)
+},
+(a: Any, b: Any, c: Any): Any {
+  if(is-some(a), a, if(is-some(b), b, c))
+}
+
+trim-trailing-slash
+meta {no-doc: true}
+fn (path: Str): Str {
+  p trim(path)
+  if(and(gt(length(p), 1), ends-with(p, "/")), trim-trailing-slash(slice(p, 0, sub(length(p), 1))), p)
+}
+
+// ---------------------------------------------------------------------------
+// Mailbox addressing (pure + context default)
+// ---------------------------------------------------------------------------
+
+me-mailbox
+meta {
+    doc: """
+    The signed-in user's mailbox base path: `"/me"` (delegated tokens only).
+
+    **Example**
+
+    ```hot
+    ::microsoft::outlook/me-mailbox()  // "/me"
+    ```
+    """
+}
+fn (): Str {
+  "/me"
+}
+
+user-mailbox
+meta {
+    doc: """
+    A user's mailbox base path by id or user principal name:
+    `"/users/{encoded}"` (works for app-only and shared/delegated mailboxes).
+
+    **Example**
+
+    ```hot
+    ::microsoft::outlook/user-mailbox("alex@contoso.com")  // "/users/alex%40contoso.com"
+    ```
+    """
+}
+fn (user: Str): Str {
+  `/users/${::api/encode-segment(trim(user))}`
+}
+
+mailbox-base-from
+meta {
+    doc: """
+    Resolve the mailbox base path from an explicit `user-ref` and a fallback
+    `default-user` (pure).
+
+    - Blank/null `user-ref` falls back to `default-user`, else `"/me"`.
+    - `"me"` (case-insensitive) becomes `"/me"`.
+    - A Str starting with `"/"` is kept as an explicit Graph base path (with
+      any trailing slash trimmed).
+    - A Map may carry `{user: "alex@contoso.com"}`.
+    - Any other non-blank Str is encoded as `"/users/{id-or-upn}"`.
+
+    **Example**
+
+    ```hot
+    ::microsoft::outlook/mailbox-base-from(null, null)  // "/me"
+    ::microsoft::outlook/mailbox-base-from("alex@contoso.com", null)  // "/users/alex%40contoso.com"
+    ::microsoft::outlook/mailbox-base-from(null, "ops@contoso.com")  // "/users/ops%40contoso.com"
+    ::microsoft::outlook/mailbox-base-from("/users/u1", null)  // "/users/u1"
+    ```
+    """
+}
+fn (user-ref: Any, default-user: Any): Str {
+  chosen cond {
+    not(::auth/is-blank-value(user-ref)) => { user-ref }
+    not(::auth/is-blank-value(default-user)) => { default-user }
+    => { null }
+  }
+
+  cond {
+    is-null(chosen) => { me-mailbox() }
+    is-map(chosen) => {
+      u get(chosen, "user")
+      if(::auth/is-blank-value(u), me-mailbox(), mailbox-base-from(u, null))
+    }
+    => {
+      s trim(Str(chosen))
+      cond {
+        eq(lowercase(s), "me") => { me-mailbox() }
+        starts-with(s, "/") => { trim-trailing-slash(s) }
+        => { user-mailbox(s) }
+      }
+    }
+  }
+}
+
+mailbox-base
+meta {
+    ctx: {"microsoft.outlook.user": {required: false, secret: false}},
+    doc: """
+    The mailbox base path targeted by a call: `opts.user`, else the
+    `microsoft.outlook.user` context variable, else `"/me"`.
+
+    **Example**
+
+    ```hot
+    ::microsoft::outlook/mailbox-base({})  // "/me"
+    ::microsoft::outlook/mailbox-base({user: "alex@contoso.com"})  // "/users/alex%40contoso.com"
+    ```
+    """
+}
+fn
+(): Str {
+  mailbox-base({})
+},
+(opts: Map): Str {
+  mailbox-base-from(get(opts, "user"), ::ctx/get("microsoft.outlook.user"))
+}
+
+// ---------------------------------------------------------------------------
+// Recursive body compacting and request option helpers (pure)
+// ---------------------------------------------------------------------------
+
+compact
+meta {
+    doc: """
+    Recursively drop `null` values from Maps and Vecs while preserving
+    `false`, `0`, and `""` (pure). Used before sending POST/PATCH bodies so
+    unset optional fields are never serialized as JSON `null`.
+
+    **Example**
+
+    ```hot
+    ::microsoft::outlook/compact({subject: "Hi", cc: null, isRead: false, body: {contentType: "Text", content: "Hello", extra: null}})
+    // {subject: "Hi", isRead: false, body: {contentType: "Text", content: "Hello"}}
+    ```
+    """
+}
+fn (value: Any): Any {
+  cond {
+    is-map(value) => {
+      m untype(value)
+      reduce(keys(m), (acc, k) {
+        v get(m, k)
+        if(is-null(v), acc, assoc(acc, k, compact(v)))
+      }, {})
+    }
+
+    is-vec(value) => { map(filter(value, is-some), compact) }
+    => { value }
+  }
+}
+
+query-opts
+meta {
+    doc: """
+    Extract OData and Outlook query parameters from `opts` (pure): starts
+    from `defaults`, overrides with `opts` minus `microsoft-graph` credential
+    keys, Outlook's local keys (`user`, `folder`, `prefer`, ...), and
+    `extra-local`, then drops `null` values. Pass `{select: null}` to clear a
+    default `$select`.
+
+    **Example**
+
+    ```hot
+    ::microsoft::outlook/query-opts({top: 50}, {top: 10, user: "alex@contoso.com", token: "secret"})  // {top: 10}
+    ::microsoft::outlook/query-opts({select: "id,subject"}, {select: null})  // {}
+    ```
+    """
+}
+fn
+(defaults: Map, opts: Map): Map {
+  query-opts(defaults, opts, [])
+},
+(defaults: Map, opts: Map, extra-local: Vec): Map {
+  params filter-keys(::api/api-params(opts), (k) { and(not(in(k, LOCAL_KEYS)), not(in(k, extra-local))) })
+  filter-vals({...defaults, ...params}, is-some)
+}
+
+with-default-select
+meta {no-doc: true}
+fn (opts: Map, default-select: Str): Map {
+  ks keys(opts)
+  if(or(in("select", ks), in("$select", ks)), opts, {select: default-select, ...opts})
+}
+
+with-default-top
+meta {no-doc: true}
+fn (opts: Map, default-top: Int): Map {
+  ks keys(opts)
+  if(or(in("top", ks), in("$top", ks)), opts, {top: default-top, ...opts})
+}
+
+prefer-headers
+meta {
+    doc: """
+    Build an Outlook `Prefer` header Map from `opts` (pure):
+
+    - `opts.immutable-id: true` adds `IdType="ImmutableId"` (keeps message ids
+      stable across folder moves)
+    - `opts.max-page-size: Int` adds `odata.maxpagesize={n}` (useful for delta
+      sync)
+    - `opts.body-content-type: "text" | "html"` adds
+      `outlook.body-content-type="..."`
+    - `opts.prefer`: additional directive Str or Vec of Strs
+
+    Returns `{}` when no directives are set.
+
+    **Example**
+
+    ```hot
+    ::microsoft::outlook/prefer-headers({immutable-id: true, max-page-size: 50})
+    // {Prefer: "IdType=\"ImmutableId\", odata.maxpagesize=50"}
+    ::microsoft::outlook/prefer-headers({})  // {}
+    ```
+    """
+}
+fn (opts: Map): Map {
+  immutable if(eq(get(opts, "immutable-id"), true), "IdType=\"ImmutableId\"", null)
+  page-size get(opts, "max-page-size")
+  max-size if(and(is-int(page-size), gt(page-size, 0)), `odata.maxpagesize=${page-size}`, null)
+  body-type get(opts, "body-content-type")
+  body-pref cond {
+    ::auth/is-blank-value(body-type) => { null }
+    => {
+      bt lowercase(trim(Str(body-type)))
+      if(in(bt, ["text", "html"]), `outlook.body-content-type="${bt}"`, null)
+    }
+  }
+
+  raw-prefer get(opts, "prefer")
+  extra cond {
+    ::auth/is-blank-value(raw-prefer) => { [] }
+    is-vec(raw-prefer) => { map(filter(raw-prefer, (v) { not(::auth/is-blank-value(v)) }), (v) { trim(Str(v)) }) }
+    => { [trim(Str(raw-prefer))] }
+  }
+
+  directives distinct(concat(filter([immutable, max-size, body-pref], is-some), extra))
+  if(is-empty(directives), {}, {Prefer: join(directives, ", ")})
+}
+
+creds
+meta {
+    doc: """
+    Extract the `microsoft-graph` credential and transport keys from `opts`
+    (pure), ready to pass to `::microsoft::graph::api`.
+
+    **Example**
+
+    ```hot
+    ::microsoft::outlook/creds({user: "alex@contoso.com", top: 25, tenant-id: "contoso.onmicrosoft.com"})
+    // {tenant-id: "contoso.onmicrosoft.com"}
+    ```
+    """
+}
+fn (opts: Map): Map {
+  ::api/credential-opts(opts)
+}
+
+request-creds
+meta {no-doc: true}
+fn (opts: Map): Map {
+  base creds(opts)
+  pref prefer-headers(opts)
+  existing or(get(base, "headers"), {})
+  cond {
+    is-empty(pref) => { base }
+    => { {...base, headers: {...pref, ...existing}} }
+  }
+}
+
+done
+meta {
+    doc: """
+    Return `true` for a successful call whose Graph response has no body
+    (such as `202 Accepted` from `sendMail` / `reply` / `forward` or
+    `204 No Content` from `DELETE`), or propagate the `Err`.
+
+    **Example**
+
+    ```hot
+    ::microsoft::outlook/done({})  // true
+    is-err(::microsoft::outlook/done(err("denied")))  // true
+    ```
+    """
+}
+fn (result: Result): Bool {
+  if(is-err(result), result, true)
+}
+
+response-bytes
+meta {
+    doc: """
+    Extract the exact raw body of an `HttpResponse` as `Bytes`, preferring
+    `body-bytes` over auto-decoded `body` (pure).
+
+    **Example**
+
+    ```hot
+    Str(::microsoft::outlook/response-bytes({body: [1, 2], body-bytes: Bytes("[1, 2]")}))  // "[1, 2]"
+    ```
+    """
+}
+fn (response: Map): Bytes {
+  raw get(response, "body-bytes")
+  cond {
+    is-bytes(raw) => { raw }
+    is-str(get(response, "body")) => { Bytes(get(response, "body")) }
+    => { Bytes([]) }
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Credential resolution & low-level escape hatches
+// ---------------------------------------------------------------------------
+
+resolve-from
+meta {
+    doc: """
+    Pure credential resolver delegating to `::microsoft::graph::auth/resolve-from`:
+    merges per-call `opts` over `ctx-source` without reading runtime context.
+    Blank/null credential keys in `opts` and per-call URLs without per-call
+    credentials return `Err`.
+
+    **Example**
+
+    ```hot
+    resolved ::microsoft::outlook/resolve-from({token: "tok-1"}, {})
+    resolved.kind  // "token"
+    ```
+    """
+}
+fn (opts: Map, ctx-source: Map): Map {
+  ::auth/resolve-from(opts, ctx-source)
+}
+
+resolve
+meta {
+    doc: """
+    Resolve credentials from per-call `opts` first, then context, delegating
+    to `::microsoft::graph::api/resolve`. Marks credentials as secrets.
+
+    **Example**
+
+    ```hot
+    resolved ::microsoft::outlook/resolve({token: "eyJ..."})
+    resolved.cloud.graph  // "https://graph.microsoft.com"
+    ```
+    """
+}
+fn
+(): Map {
+  ::api/resolve({})
+},
+(opts: Map): Map {
+  ::api/resolve(opts)
+}
+
+prepare-body
+meta {no-doc: true}
+fn (body: Any): Any {
+  cond {
+    or(is-null(body), is-str(body), is-bytes(body)) => { body }
+    => { compact(body) }
+  }
+}
+
+request
+meta {
+    doc: """
+    Low-level authenticated Graph request returning the raw `HttpResponse`
+    (non-2xx included). Supports relative Graph paths (e.g. `"/me/messages"`
+    or `${mailbox-base(opts)}/mailFolders/inbox/messageRules`) or full Graph
+    URLs. Map/Vec bodies are recursively compacted to omit JSON `null`;
+    `opts` takes `prefer`, `immutable-id`, and `microsoft-graph` credentials.
+
+    **Example**
+
+    ```hot
+    resp ::microsoft::outlook/request("GET", "/me/mailboxSettings", {user: "me"})
+    resp.status
+    ```
+    """
+}
+fn
+(method: Str, path: Str): HttpResponse {
+  request(method, path, {}, "", {})
+},
+(method: Str, path: Str, opts: Map): HttpResponse {
+  request(method, path, {}, "", opts)
+},
+(method: Str, path: Str, headers: Map, body: Any, opts: Map): HttpResponse {
+  ::api/request(method, path, headers, prepare-body(body), request-creds(opts))
+}
+
+call
+meta {
+    doc: """
+    Escape hatch for unwrapped Microsoft Graph Mail endpoints (such as
+    `/mailboxSettings`, `/mailFolders/{id}/messageRules`, or
+    `/messages/{id}/createReply`). Sends an authenticated request via
+    `request` and unwraps the JSON body on 2xx (`{}` on 202/204), or returns
+    `Err(HttpError)`.
+
+    **Example**
+
+    ```hot
+    settings ::microsoft::outlook/call("GET", `${::microsoft::outlook/mailbox-base({})}/mailboxSettings`)
+    settings.timeZone
+    ```
+    """
+}
+fn
+(method: Str, path: Str): Any {
+  call(method, path, "", {})
+},
+(method: Str, path: Str, opts: Map): Any {
+  call(method, path, "", opts)
+},
+(method: Str, path: Str, body: Any, opts: Map): Any {
+  ::api/unwrap(request(method, path, {}, body, opts))
+}
+
+// ---------------------------------------------------------------------------
+// Error helpers re-exported from microsoft-graph
+// ---------------------------------------------------------------------------
+
+HttpError ::microsoft::graph::api/HttpError
+is-retryable ::microsoft::graph::api/is-retryable
+has-code ::microsoft::graph::api/has-code
+
+// ---------------------------------------------------------------------------
+// Top-level convenience re-exports
+// ---------------------------------------------------------------------------
+
+list-messages ::microsoft::outlook::messages/list-messages
+get-message ::microsoft::outlook::messages/get-message
+search-messages ::microsoft::outlook::messages/search-messages
+delta-messages ::microsoft::outlook::messages/delta-messages
+create-draft ::microsoft::outlook::messages/create-draft
+update-message ::microsoft::outlook::messages/update-message
+delete-message ::microsoft::outlook::messages/delete-message
+move-message ::microsoft::outlook::messages/move-message
+send-mail ::microsoft::outlook::messages/send-mail
+send-draft ::microsoft::outlook::messages/send-draft
+reply ::microsoft::outlook::messages/reply
+reply-all ::microsoft::outlook::messages/reply-all
+forward ::microsoft::outlook::messages/forward
+parse-message ::microsoft::outlook::messages/parse-message
+list-folders ::microsoft::outlook::folders/list-folders
+get-folder ::microsoft::outlook::folders/get-folder
+create-folder ::microsoft::outlook::folders/create-folder
+list-attachments ::microsoft::outlook::attachments/list-attachments
+download-attachment ::microsoft::outlook::attachments/download-attachment
+subscribe-messages ::microsoft::outlook::subscriptions/subscribe-messages

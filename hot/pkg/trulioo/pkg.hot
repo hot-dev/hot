@@ -1,0 +1,17 @@
+::hot::pkg ns
+
+hot.pkg.trulioo {
+  name: "hot.dev/trulioo",
+  version: "0.1.0",
+  hot-min-version: "3.0.2",
+  description: "Trulioo Normalized API v3 bindings for Hot: OAuth 2.0 client credentials with per-run token caching (plus Bearer token and API key auth), regional data-residency routing, identity verification (KYC), business search and verification (KYB), country/field/consent configuration, document downloads, PII-redacted HttpError, and x-trulioo-signature HMAC-SHA256 webhook verification.",
+  author: "Hot Dev",
+  email: "support@hot.dev",
+  license: "Apache-2.0",
+  tags: ["compliance"],
+  deps: {
+    "hot.dev/oauth2": "0.2.2"
+  },
+  src-paths: ["src/"],
+  test-paths: ["test/"]
+}

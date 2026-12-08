@@ -1,0 +1,174 @@
+::complyadvantage::test::webhooks ns
+meta ["test"]
+
+::wh ::complyadvantage::webhooks
+
+// Official Standard Webhooks specification test vector
+SPEC_SECRET_RAW "MfKQ9r8GKYqrTwjUPD8ILPZIo2LaLaSw"
+SPEC_SECRET_PREFIXED "whsec_MfKQ9r8GKYqrTwjUPD8ILPZIo2LaLaSw"
+SPEC_MSG_ID "msg_p5jXN8AQM9LWM0D4loKWxJek"
+SPEC_TIMESTAMP "1614265330"
+SPEC_TS_INT 1614265330
+SPEC_BODY "{\"test\": 2432232314}"
+SPEC_SIGNATURE "v1,g0hM9SsE+OTPJTGt/tmIKtSyZlE3uFJELVlNIOLJ1OE="
+
+// ============================================================================
+// Mesh Standard Webhooks — secret decoding, signing, verification, replay
+// ============================================================================
+
+test-mesh-secret-decoding-and-signing-vector
+meta ["test"] fn () {
+  k1 ::wh/decode-mesh-secret(SPEC_SECRET_RAW)
+  k2 ::wh/decode-mesh-secret(SPEC_SECRET_PREFIXED)
+  assert-eq(k1, k2, "whsec_ prefix is stripped equivalently")
+  assert-eq(24, length(k1))
+
+  // Unpadded base64 is handled cleanly
+  assert-eq(Bytes("a"), ::wh/decode-mesh-secret("YQ"))
+
+  // Fail closed on empty or non-base64 secret
+  assert(is-err(::wh/decode-mesh-secret("")))
+  assert(is-err(::wh/decode-mesh-secret("whsec_")))
+  assert(is-err(::wh/decode-mesh-secret("not valid base64!!!")))
+
+  // Official Standard Webhooks signature test vector
+  assert-eq(SPEC_SIGNATURE, ::wh/sign-mesh(SPEC_SECRET_RAW, SPEC_MSG_ID, SPEC_TIMESTAMP, SPEC_BODY))
+  assert-eq(SPEC_SIGNATURE, ::wh/sign-mesh(SPEC_SECRET_PREFIXED, SPEC_MSG_ID, SPEC_TIMESTAMP, SPEC_BODY))
+  assert-eq(SPEC_SIGNATURE, ::wh/sign-mesh(k1, SPEC_MSG_ID, SPEC_TIMESTAMP, Bytes(SPEC_BODY)))
+}
+
+test-mesh-verify-valid-rotation-and-rejections
+meta ["test"] fn () {
+  headers {
+    "Webhook-Id": SPEC_MSG_ID,
+    "Webhook-Timestamp": SPEC_TIMESTAMP,
+    "Webhook-Signature": SPEC_SIGNATURE
+  }
+
+  assert(::wh/verify-mesh-at(headers, SPEC_BODY, SPEC_SECRET_RAW, 300, SPEC_TS_INT), "valid Mesh signature passes")
+  assert(::wh/verify-mesh-at(headers, Bytes(SPEC_BODY), SPEC_SECRET_PREFIXED, 300, add(SPEC_TS_INT, 299)), "within +299s passes")
+  assert(::wh/verify-mesh-at(headers, SPEC_BODY, SPEC_SECRET_RAW, 300, sub(SPEC_TS_INT, 300)), "within -300s passes")
+
+  // Key rotation: multiple space-separated signatures
+  rotated {...headers, "Webhook-Signature": `v1,invalidSigHere== ${SPEC_SIGNATURE} v1,otherSig==`}
+  assert(::wh/verify-mesh-at(rotated, SPEC_BODY, SPEC_SECRET_RAW, 300, SPEC_TS_INT), "rotation accepts matching candidate")
+
+  // Tamper rejections
+  assert(not(::wh/verify-mesh-at(headers, "{\"test\": 2432232315}", SPEC_SECRET_RAW, 300, SPEC_TS_INT)), "tampered body rejected")
+  assert(not(::wh/verify-mesh-at({...headers, "Webhook-Id": "msg_other"}, SPEC_BODY, SPEC_SECRET_RAW, 300, SPEC_TS_INT)), "tampered webhook-id rejected")
+  assert(not(::wh/verify-mesh-at({...headers, "Webhook-Timestamp": "1614265331"}, SPEC_BODY, SPEC_SECRET_RAW, 300, SPEC_TS_INT)), "tampered timestamp rejected")
+  assert(not(::wh/verify-mesh-at(headers, SPEC_BODY, "YWJjZGVmZ2hpamtsbW5vcHFyc3R1dnd4eXo=", 300, SPEC_TS_INT)), "wrong secret rejected")
+
+  // Replay & clock skew rejections
+  assert(not(::wh/verify-mesh-at(headers, SPEC_BODY, SPEC_SECRET_RAW, 300, add(SPEC_TS_INT, 301))), "stale replay rejected")
+  assert(not(::wh/verify-mesh-at(headers, SPEC_BODY, SPEC_SECRET_RAW, 300, sub(SPEC_TS_INT, 301))), "far-future timestamp rejected")
+  assert(not(::wh/verify-mesh-at(headers, SPEC_BODY, SPEC_SECRET_RAW, 0, SPEC_TS_INT)), "zero tolerance fails closed")
+  assert(not(::wh/verify-mesh-at(headers, SPEC_BODY, SPEC_SECRET_RAW, -10, SPEC_TS_INT)), "negative tolerance fails closed")
+
+  // Fail closed on empty/bad secrets or missing/malformed headers
+  assert(not(::wh/verify-mesh-at(headers, SPEC_BODY, "", 300, SPEC_TS_INT)), "empty secret fails closed")
+  assert(not(::wh/verify-mesh-at(headers, SPEC_BODY, Bytes(""), 300, SPEC_TS_INT)), "empty Bytes secret fails closed")
+  assert(not(::wh/verify-mesh-at(headers, SPEC_BODY, "!!!", 300, SPEC_TS_INT)), "bad base64 secret fails closed")
+  assert(not(::wh/verify-mesh-at({"webhook-timestamp": SPEC_TIMESTAMP, "webhook-signature": SPEC_SIGNATURE}, SPEC_BODY, SPEC_SECRET_RAW, 300, SPEC_TS_INT)), "missing webhook-id rejected")
+  assert(not(::wh/verify-mesh-at({"webhook-id": SPEC_MSG_ID, "webhook-signature": SPEC_SIGNATURE}, SPEC_BODY, SPEC_SECRET_RAW, 300, SPEC_TS_INT)), "missing webhook-timestamp rejected")
+  assert(not(::wh/verify-mesh-at({"webhook-id": SPEC_MSG_ID, "webhook-timestamp": "not-a-num", "webhook-signature": SPEC_SIGNATURE}, SPEC_BODY, SPEC_SECRET_RAW, 300, SPEC_TS_INT)), "non-numeric timestamp rejected")
+}
+
+// ============================================================================
+// Classic HMAC-SHA256 verification
+// ============================================================================
+
+test-classic-hmac-verification
+meta ["test"] fn () {
+  body "{\"event\":\"monitored_search_updated\",\"data\":{\"search_id\":10117833,\"ref\":\"1470903392-yS1UuFFF\",\"client_ref\":\"cust_42\"}}"
+  secret "ca_classic_webhook_secret"
+  sig ::hot::hmac/hmac-sha256(secret, body)
+
+  assert(::wh/verify-classic-signature(sig, body, secret), "valid Classic hex HMAC passes")
+  assert(::wh/verify-classic-signature(`sha256=${sig}`, body, secret), "sha256= prefix supported")
+  assert(::wh/verify-classic-signature(`deadbeef, ${sig}`, Bytes(body), secret), "comma-separated rotation supported")
+
+  assert(not(::wh/verify-classic-signature(sig, `${body} `, secret)), "tampered raw body rejected")
+  assert(not(::wh/verify-classic-signature(sig, body, "wrong_secret")), "wrong secret rejected")
+  assert(not(::wh/verify-classic-signature(sig, body, "")), "empty secret fails closed")
+  assert(not(::wh/verify-classic-signature("", body, secret)), "empty signature fails closed")
+
+  req {
+    headers: {"X-ComplyAdvantage-Signature": sig},
+    body-raw: body
+  }
+
+  assert(::wh/verify-classic-request(req, secret))
+  assert(::wh/verify-request(req, secret), "unified verify-request dispatches Classic header")
+  assert(not(::wh/verify-request({headers: {}, body-raw: body}, secret)), "missing signature header fails closed")
+}
+
+// ============================================================================
+// construct-event, parse-event, dedupe-key, and predicates
+// ============================================================================
+
+test-construct-event-parse-and-dedupe
+meta ["test"] fn () {
+  // Mesh CASE_CREATED delivery
+  mesh-body "{\"api_version\":\"v2\",\"webhook_type\":\"CASE_CREATED\",\"case_identifier\":\"case-uuid-1\",\"case_type\":\"CUSTOMER_ONBOARDING\",\"customer\":{\"identifier\":\"cust-uuid-1\",\"external_identifier\":\"ext-101\"},\"case_stage\":{\"display_name\":\"Not Started\"}}"
+  mesh-sig ::wh/sign-mesh(SPEC_SECRET_RAW, "msg_mesh_1", "1700000000", mesh-body)
+  mesh-req {
+    headers: {
+      "webhook-id": "msg_mesh_1",
+      "webhook-timestamp": "1700000000",
+      "webhook-signature": mesh-sig
+    },
+    body-raw: mesh-body
+  }
+
+  mesh-ev ::wh/construct-event(mesh-req, SPEC_SECRET_RAW, {tolerance-seconds: 300, now-seconds: 1700000050})
+  assert-eq("mesh", mesh-ev.source)
+  assert-eq("CASE_CREATED", mesh-ev.event-type)
+  assert-eq("msg_mesh_1", mesh-ev.webhook-id)
+  assert-eq("1700000000", mesh-ev.webhook-timestamp)
+  assert-eq("case-uuid-1", mesh-ev.case-id)
+  assert-eq("cust-uuid-1", mesh-ev.customer-id)
+  assert-eq("ext-101", mesh-ev.external-id)
+  assert-eq("CASE_CREATED|msg_mesh_1", ::wh/dedupe-key(mesh-ev))
+  assert(::wh/is-mesh-event(mesh-ev))
+  assert(not(::wh/is-classic-event(mesh-ev)))
+  assert(::wh/is-case-event(mesh-ev))
+
+  // Stale Mesh request fails construct-event
+  stale ::wh/construct-event(mesh-req, SPEC_SECRET_RAW, {tolerance-seconds: 300, now-seconds: 1700000500})
+  assert(is-err(stale), "stale Mesh webhook rejected by construct-event")
+
+  // Valid signature over non-JSON body fails construct-event
+  bad-json-sig ::wh/sign-mesh(SPEC_SECRET_RAW, "msg_bad", "1700000000", "not json")
+  bad-json-req {
+    headers: {"webhook-id": "msg_bad", "webhook-timestamp": "1700000000", "webhook-signature": bad-json-sig},
+    body-raw: "not json"
+  }
+
+  assert(is-err(::wh/construct-event(bad-json-req, SPEC_SECRET_RAW, {now-seconds: 1700000000})))
+
+  // Classic monitored_search_updated delivery
+  classic-body "{\"event\":\"monitored_search_updated\",\"data\":{\"search_id\":10117833,\"ref\":\"1470903392-yS1UuFFF\",\"client_ref\":\"cust_42\",\"match_status\":\"potential_match\"}}"
+  classic-secret "ca_secret_123"
+  classic-req {
+    headers: {"x-complyadvantage-signature": ::hot::hmac/hmac-sha256(classic-secret, classic-body)},
+    body-raw: classic-body
+  }
+
+  classic-ev ::wh/construct-event(classic-req, classic-secret)
+  assert-eq("classic", classic-ev.source)
+  assert-eq("monitored_search_updated", classic-ev.event-type)
+  assert-eq(10117833, classic-ev.search-id)
+  assert-eq("1470903392-yS1UuFFF", classic-ev.search-ref)
+  assert-eq("cust_42", classic-ev.external-id)
+  assert-eq("potential_match", classic-ev.match-status)
+  assert-eq("monitored_search_updated|10117833|potential_match", ::wh/dedupe-key(classic-ev))
+  assert(::wh/is-classic-event(classic-ev))
+  assert(::wh/is-monitoring-event(classic-ev))
+
+  // Transaction & customer predicates
+  assert(::wh/is-transaction-event({event-type: "TRANSACTION_REVIEWED"}))
+  assert(::wh/is-transaction-event({event-type: "TRANSACTION_MONITORING_ASYNC_COMPLETED"}))
+  assert(::wh/is-customer-event({event-type: "CUSTOMER_RISK_LEVEL_INCREASED"}))
+  assert(::wh/is-monitoring-event({event-type: "CASE_ALERT_LIST_UPDATED"}))
+}

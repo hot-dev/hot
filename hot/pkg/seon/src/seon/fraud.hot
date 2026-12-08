@@ -1,0 +1,733 @@
+::seon::fraud ns
+meta {
+    doc: """
+    SEON Fraud API v2, Label API v2, Lists (State Field) API v1, and AML
+    API v1 bindings.
+
+    - `score` (`POST /SeonRestService/fraud-api/v2/`) evaluates a
+      transaction or user event and returns SEON's `data` object (with
+      `id`, `state`, `fraud_score`, `applied_rules`, `email_details`,
+      `phone_details`, `ip_details`, `device_details`, etc.).
+    - `parse-result`, `is-approved`, `is-declined`, and `needs-review`
+      normalize a Fraud API v2 response into decision-ready fields.
+    - `label-transactions` (`PUT /SeonRestService/fraud-api/transaction-label/v2`)
+      sends positive or negative outcome feedback (up to 50 transactions
+      per request) to train SEON's models; `label-all-transactions` and
+      `label-in-batches` handle larger batches.
+    - `set-state-field` (`PUT /SeonRestService/fraud-api/state-field/v1/`)
+      updates blacklist, whitelist, or custom-list states for a data point.
+    - `screen-aml` (`POST /SeonRestService/aml-api/v1`) and
+      `screen-aml-entity` (`POST /SeonRestService/aml-api/entity/v1`) run
+      standalone AML sanctions, PEP, watchlist, and adverse-media checks.
+
+    Every API-calling function has a pure `*-request` builder and an
+    optional trailing `opts` Map (`api-key`, `region`, `base-url`).
+    """
+}
+
+::api ::seon::api
+
+STATE_APPROVE
+meta {
+    doc: """
+    Fraud API v2 decision state indicating the transaction passed risk
+    rules and can be approved (`"APPROVE"`).
+
+    **Example**
+
+    ```hot
+    eq("APPROVE", ::seon::fraud/STATE_APPROVE)  // true
+    ```
+    """
+}
+"APPROVE"
+
+STATE_REVIEW
+meta {
+    doc: """
+    Fraud API v2 decision state indicating the transaction should be queued
+    for manual analyst review (`"REVIEW"`).
+
+    **Example**
+
+    ```hot
+    eq("REVIEW", ::seon::fraud/STATE_REVIEW)  // true
+    ```
+    """
+}
+"REVIEW"
+
+STATE_DECLINE
+meta {
+    doc: """
+    Fraud API v2 decision state indicating the transaction breached decline
+    rules and should be rejected (`"DECLINE"`).
+
+    **Example**
+
+    ```hot
+    eq("DECLINE", ::seon::fraud/STATE_DECLINE)  // true
+    ```
+    """
+}
+"DECLINE"
+
+STATES
+meta {
+    doc: """
+    Standard SEON Fraud API v2 decision states: `"APPROVE"`, `"REVIEW"`,
+    and `"DECLINE"`.
+
+    **Example**
+
+    ```hot
+    in("REVIEW", ::seon::fraud/STATES)  // true
+    ```
+    """
+}
+["APPROVE", "REVIEW", "DECLINE"]
+
+MAX_LABEL_BATCH
+meta {
+    doc: """
+    Maximum number of transactions accepted in a single Label API v2 `PUT`
+    request (50).
+
+    **Example**
+
+    ```hot
+    ::seon::fraud/MAX_LABEL_BATCH  // 50
+    ```
+    """
+}
+50
+
+FRAUD_API_PATH
+meta {
+    doc: """
+    SEON Fraud API v2 path (`"/SeonRestService/fraud-api/v2/"`).
+
+    **Example**
+
+    ```hot
+    ::seon::fraud/FRAUD_API_PATH  // "/SeonRestService/fraud-api/v2/"
+    ```
+    """
+}
+"/SeonRestService/fraud-api/v2/"
+
+LABEL_API_PATH
+meta {
+    doc: """
+    SEON Label API v2 path
+    (`"/SeonRestService/fraud-api/transaction-label/v2"`).
+
+    **Example**
+
+    ```hot
+    ::seon::fraud/LABEL_API_PATH  // "/SeonRestService/fraud-api/transaction-label/v2"
+    ```
+    """
+}
+"/SeonRestService/fraud-api/transaction-label/v2"
+
+STATE_FIELD_PATH
+meta {
+    doc: """
+    SEON Lists (State Field) API v1 path
+    (`"/SeonRestService/fraud-api/state-field/v1/"`).
+
+    **Example**
+
+    ```hot
+    ::seon::fraud/STATE_FIELD_PATH  // "/SeonRestService/fraud-api/state-field/v1/"
+    ```
+    """
+}
+"/SeonRestService/fraud-api/state-field/v1/"
+
+AML_PERSON_PATH
+meta {
+    doc: """
+    SEON Standalone AML Individual API v1 path
+    (`"/SeonRestService/aml-api/v1"`).
+
+    **Example**
+
+    ```hot
+    ::seon::fraud/AML_PERSON_PATH  // "/SeonRestService/aml-api/v1"
+    ```
+    """
+}
+"/SeonRestService/aml-api/v1"
+
+AML_ENTITY_PATH
+meta {
+    doc: """
+    SEON Standalone AML Entity API v1 path
+    (`"/SeonRestService/aml-api/entity/v1"`).
+
+    **Example**
+
+    ```hot
+    ::seon::fraud/AML_ENTITY_PATH  // "/SeonRestService/aml-api/entity/v1"
+    ```
+    """
+}
+"/SeonRestService/aml-api/entity/v1"
+
+non-blank
+meta {no-doc: true}
+fn (value: Any): Str? {
+  if(is-str(value), if(is-empty(trim(value)), null, trim(value)), null)
+}
+
+// ---------------------------------------------------------------------------
+// Fraud API v2
+// ---------------------------------------------------------------------------
+
+score-request
+meta {
+    doc: """
+    Build (without sending) the Fraud API v2 scoring request spec
+    `{method, path, body}`. Compacts null fields recursively and returns an
+    `Err` if `payload` is empty.
+
+    **Example**
+
+    ```hot
+    spec ::seon::fraud/score-request({
+      action_type: "payment",
+      transaction_id: "txn_123",
+      email: "user@example.com",
+      phone_number: null,
+      ip: "203.0.113.10"
+    })
+    spec.method  // "POST"
+    spec.path    // "/SeonRestService/fraud-api/v2/"
+    ```
+    """
+}
+fn (payload: Map): Map {
+  body ::api/compact(untype(payload))
+  cond {
+    is-empty(body) => { err("seon: fraud score payload must not be empty") }
+    => { {method: "POST", path: FRAUD_API_PATH, body: body} }
+  }
+}
+
+score
+meta {
+    doc: """
+    POST /SeonRestService/fraud-api/v2/ - Score a transaction or user event
+    with SEON's Fraud API v2. Returns the unwrapped `data` object (carrying
+    `id`, `state`, `fraud_score`, `applied_rules`, `email_details`,
+    `phone_details`, `ip_details`, `device_details`, etc.), or
+    `err(HttpError)` on non-2xx or `{success: false}` responses. Pass
+    optional trailing `opts` (`api-key`, `region`, `base-url`) for per-call
+    overrides.
+
+    **Example**
+
+    ```hot
+    result ::seon::fraud/score({
+      action_type: "purchase",
+      transaction_id: "ord_9001",
+      email: "buyer@example.com",
+      ip: "203.0.113.10",
+      config: {ip_api: true, email_api: true}
+    })
+    summary ::seon::fraud/parse-result(result)
+    summary.state
+    ```
+    """
+}
+fn
+(payload: Map): Map {
+  score(payload, {})
+},
+(payload: Map, opts: Map): Map {
+  ::api/unwrap-data(::api/send-spec(score-request(payload), opts))
+}
+
+unwrap-fraud-data
+meta {no-doc: true}
+fn (raw: Any): Map {
+  cond {
+    not(is-map(raw)) => { {} }
+    is-map(get(raw, "data")) => { get(raw, "data") }
+    => { raw }
+  }
+}
+
+parse-result
+meta {
+    doc: """
+    Extract the core decision fields from a Fraud API v2 response into
+    `{id, seon-id, state, fraud-score, version, applied-rules,
+    calculation-time}`. Accepts either the unwrapped `data` object returned
+    by `score` or a full `{success: true, data: {...}}` envelope. Pure.
+
+    **Example**
+
+    ```hot
+    parsed ::seon::fraud/parse-result({
+      id: "txn_1",
+      seon_id: 99,
+      state: "APPROVE",
+      fraud_score: 1.5,
+      version: "v2.0",
+      applied_rules: [{id: "E101", name: "Aged email", score: -5.0}],
+      calculation_time: 42
+    })
+    parsed.state        // "APPROVE"
+    parsed.fraud-score  // 1.5
+    ```
+    """
+}
+fn (data: Any): Map {
+  d unwrap-fraud-data(data)
+  rules get(d, "applied_rules")
+  {
+    id: get(d, "id"),
+    seon-id: get(d, "seon_id"),
+    state: get(d, "state"),
+    fraud-score: get(d, "fraud_score"),
+    version: get(d, "version"),
+    applied-rules: if(is-vec(rules), rules, []),
+    calculation-time: get(d, "calculation_time")
+  }
+}
+
+state-of
+meta {no-doc: true}
+fn (result: Any): Str? {
+  d unwrap-fraud-data(result)
+  s get(d, "state")
+  if(is-str(s), uppercase(trim(s)), null)
+}
+
+is-approved
+meta {
+    doc: """
+    True when a Fraud API v2 result (raw envelope, `data` object, or
+    `parse-result` output) has `state` equal to `"APPROVE"`.
+
+    **Example**
+
+    ```hot
+    ::seon::fraud/is-approved({state: "APPROVE"})  // true
+    ::seon::fraud/is-approved({state: "REVIEW"})   // false
+    ```
+    """
+}
+fn (result: Any): Bool {
+  eq(state-of(result), STATE_APPROVE)
+}
+
+is-declined
+meta {
+    doc: """
+    True when a Fraud API v2 result has `state` equal to `"DECLINE"`.
+
+    **Example**
+
+    ```hot
+    ::seon::fraud/is-declined({state: "DECLINE"})  // true
+    ::seon::fraud/is-declined({state: "APPROVE"})  // false
+    ```
+    """
+}
+fn (result: Any): Bool {
+  eq(state-of(result), STATE_DECLINE)
+}
+
+needs-review
+meta {
+    doc: """
+    True when a Fraud API v2 result has `state` equal to `"REVIEW"`.
+
+    **Example**
+
+    ```hot
+    ::seon::fraud/needs-review({state: "REVIEW"})   // true
+    ::seon::fraud/needs-review({state: "APPROVE"})  // false
+    ```
+    """
+}
+fn (result: Any): Bool {
+  eq(state-of(result), STATE_REVIEW)
+}
+
+// ---------------------------------------------------------------------------
+// Label API v2
+// ---------------------------------------------------------------------------
+
+normalize-label-item
+meta {no-doc: true}
+fn (item: Any): Map {
+  cond {
+    not(is-map(item)) => { err("seon: each label item must be a Map with transaction_id and label") }
+    => {
+      m untype(item)
+      tid non-blank(or(get(m, "transaction_id"), get(m, "transaction-id")))
+      lbl non-blank(get(m, "label"))
+      cond {
+        is-null(tid) => { err("seon: each label item requires a non-blank transaction_id") }
+        is-null(lbl) => { err("seon: each label item requires a non-blank label") }
+        => {
+          cleaned delete(delete(m, "transaction-id"), "transaction_id")
+          ::api/compact({...cleaned, transaction_id: tid, label: lbl})
+        }
+      }
+    }
+  }
+}
+
+label-transactions-request
+meta {
+    doc: """
+    Build (without sending) the Label API v2 request spec
+    `{method, path, body}` for up to 50 transaction label items. Each item
+    must carry a non-blank `transaction_id` (or `transaction-id`) and
+    `label`. Returns an `Err` when `items` is empty, exceeds
+    `MAX_LABEL_BATCH` (50), or contains an invalid item.
+
+    **Example**
+
+    ```hot
+    spec ::seon::fraud/label-transactions-request([
+      {transaction_id: "txn_1", label: "fraud_detection_fraud"},
+      {transaction_id: "txn_2", label: "aml_marked_as_approved"}
+    ])
+    spec.method  // "PUT"
+    spec.path    // "/SeonRestService/fraud-api/transaction-label/v2"
+    ```
+    """
+}
+fn (items: Vec): Map {
+  cond {
+    is-empty(items) => { err("seon: label-transactions requires at least one item") }
+    gt(length(items), MAX_LABEL_BATCH) => {
+      err(`seon: label-transactions accepts at most ${MAX_LABEL_BATCH} items per request (got ${length(items)}); use label-all-transactions for larger batches`)
+    }
+    => {
+      normalized map(items, normalize-label-item, OnErr.Preserve)
+      first-err find-first(normalized, is-err)
+      cond {
+        is-err(first-err) => { first-err }
+        => { {method: "PUT", path: LABEL_API_PATH, body: {transactions: normalized}} }
+      }
+    }
+  }
+}
+
+label-transactions
+meta {
+    doc: """
+    PUT /SeonRestService/fraud-api/transaction-label/v2 - Attach outcome
+    feedback labels to up to 50 previously scored transactions to train
+    SEON's models. Returns the decoded SEON response envelope or
+    `err(HttpError)`.
+
+    **Example**
+
+    ```hot
+    ::seon::fraud/label-transactions([
+      {transaction_id: "txn_123", label: "fraud_detection_chargeback_fraud"},
+      {transaction_id: "txn_456", label: "aml_false_alert"}
+    ])
+    ```
+    """
+}
+fn
+(items: Vec): Map {
+  label-transactions(items, {})
+},
+(items: Vec, opts: Map): Map {
+  ::api/send-spec(label-transactions-request(items), opts)
+}
+
+chunk-labels-loop
+meta {no-doc: true}
+fn (items: Vec, size: Int, offset: Int, acc: Vec): Vec {
+  cond {
+    gte(offset, length(items)) => { acc }
+    => {
+      end min(length(items), add(offset, size))
+      chunk-labels-loop(items, size, end, concat(acc, [slice(items, offset, end)]))
+    }
+  }
+}
+
+chunk-labels
+meta {
+    doc: """
+    Split a vector of transaction label items into consecutive batches of at
+    most `batch-size` (default `MAX_LABEL_BATCH`, 50). Returns an `Err` if
+    `batch-size` is less than 1 or greater than `MAX_LABEL_BATCH`.
+
+    **Example**
+
+    ```hot
+    ::seon::fraud/chunk-labels([{transaction_id: "1", label: "a"}, {transaction_id: "2", label: "b"}, {transaction_id: "3", label: "c"}], 2)
+    // [[{transaction_id: "1", label: "a"}, {transaction_id: "2", label: "b"}], [{transaction_id: "3", label: "c"}]]
+    ```
+    """
+}
+fn
+(items: Vec): Vec {
+  chunk-labels(items, MAX_LABEL_BATCH)
+},
+(items: Vec, batch-size: Int): Vec {
+  cond {
+    or(lt(batch-size, 1), gt(batch-size, MAX_LABEL_BATCH)) => {
+      err(`seon: batch-size must be between 1 and ${MAX_LABEL_BATCH}`)
+    }
+    => { chunk-labels-loop(items, batch-size, 0, []) }
+  }
+}
+
+run-label-batches
+meta {no-doc: true}
+fn (send-batch: Fn, batches: Vec, index: Int, acc: Vec): Vec {
+  cond {
+    gte(index, length(batches)) => { acc }
+    => {
+      res send-batch(batches[index])
+      cond {
+        is-err(res) => { res }
+        => { run-label-batches(send-batch, batches, add(index, 1), concat(acc, [res])) }
+      }
+    }
+  }
+}
+
+label-in-batches
+meta {
+    doc: """
+    Validate and send label items in chunks of at most `batch-size`
+    (default 50) using `send-batch(chunk)`. Stops immediately and returns
+    the first `Err` if any chunk fails; otherwise returns the Vec of batch
+    responses. Exposed for testing over fake senders; `label-all-transactions`
+    uses it.
+
+    **Example**
+
+    ```hot
+    items [{transaction_id: "t1", label: "aml_false_alert"}, {transaction_id: "t2", label: "aml_false_alert"}]
+    ::seon::fraud/label-in-batches((chunk) { {labeled: length(chunk)} }, items, 1)
+    // [{labeled: 1}, {labeled: 1}]
+    ```
+    """
+}
+fn
+(send-batch: Fn, items: Vec): Vec {
+  label-in-batches(send-batch, items, MAX_LABEL_BATCH)
+},
+(send-batch: Fn, items: Vec, batch-size: Int): Vec {
+  cond {
+    is-empty(items) => { [] }
+    => {
+      batches chunk-labels(items, batch-size)
+      cond {
+        is-err(batches) => { batches }
+        => { run-label-batches(send-batch, batches, 0, []) }
+      }
+    }
+  }
+}
+
+label-all-transactions
+meta {
+    doc: """
+    Label arbitrarily many transactions by splitting `items` into batches of
+    at most 50 and calling `label-transactions` sequentially. Returns the
+    Vec of batch responses or stops at the first `Err`.
+
+    **Example**
+
+    ```hot
+    ::seon::fraud/label-all-transactions(
+      [{transaction_id: "txn_1", label: "fraud_detection_fraud"}],
+      {region: "us"}
+    )
+    ```
+    """
+}
+fn
+(items: Vec): Vec {
+  label-all-transactions(items, {})
+},
+(items: Vec, opts: Map): Vec {
+  label-in-batches((chunk) { label-transactions(chunk, opts) }, items, MAX_LABEL_BATCH)
+}
+
+// ---------------------------------------------------------------------------
+// Lists API (State Field)
+// ---------------------------------------------------------------------------
+
+set-state-field-request
+meta {
+    doc: """
+    Build (without sending) a Lists API `PUT /SeonRestService/fraud-api/state-field/v1/`
+    request spec to add or update a data point (`email`, `ip`, `phone`,
+    `user_id`, etc.) in a blacklist, whitelist, or custom list.
+
+    **Example**
+
+    ```hot
+    spec ::seon::fraud/set-state-field-request("ip", "203.0.113.5", "blacklist", {comment: "Confirmed abuse", expire_day: 30})
+    spec.method  // "PUT"
+    spec.path    // "/SeonRestService/fraud-api/state-field/v1/"
+    ```
+    """
+}
+fn
+(data-field: Str, value: Str, state: Str): Map {
+  set-state-field-request(data-field, value, state, {})
+},
+(data-field: Str, value: Str, state: Str, extra: Map): Map {
+  field non-blank(data-field)
+  val non-blank(value)
+  st non-blank(state)
+  cond {
+    is-null(field) => { err("seon: state-field requires a non-blank data_field") }
+    is-null(val) => { err("seon: state-field requires a non-blank value") }
+    is-null(st) => { err("seon: state-field requires a non-blank state") }
+    => {
+      body ::api/compact({...untype(extra), data_field: field, value: val, state: st})
+      {method: "PUT", path: STATE_FIELD_PATH, body: body}
+    }
+  }
+}
+
+set-state-field
+meta {
+    doc: """
+    PUT /SeonRestService/fraud-api/state-field/v1/ - Add or update a data
+    point on a SEON list (`"blacklist"`, `"whitelist"`, or a custom list
+    state). Optional `extra` accepts `comment` and `expire_day`.
+
+    **Example**
+
+    ```hot
+    ::seon::fraud/set-state-field("email", "bad@example.com", "blacklist", {comment: "Chargeback", expire_day: 90})
+    ```
+    """
+}
+fn
+(data-field: Str, value: Str, state: Str): Map {
+  set-state-field(data-field, value, state, {}, {})
+},
+(data-field: Str, value: Str, state: Str, extra: Map): Map {
+  set-state-field(data-field, value, state, extra, {})
+},
+(data-field: Str, value: Str, state: Str, extra: Map, opts: Map): Map {
+  ::api/send-spec(set-state-field-request(data-field, value, state, extra), opts)
+}
+
+// ---------------------------------------------------------------------------
+// AML API v1
+// ---------------------------------------------------------------------------
+
+screen-aml-request
+meta {
+    doc: """
+    Build (without sending) a Standalone AML Individual screening request
+    spec for `POST /SeonRestService/aml-api/v1`. Requires a non-blank
+    `user_fullname` in `payload`. Null fields are compacted recursively.
+
+    **Example**
+
+    ```hot
+    spec ::seon::fraud/screen-aml-request({
+      user_fullname: "Jane Doe",
+      user_dob: "1985-04-12",
+      user_country: "US",
+      user_id: null
+    })
+    spec.path  // "/SeonRestService/aml-api/v1"
+    ```
+    """
+}
+fn (payload: Map): Map {
+  body ::api/compact(untype(payload))
+  name non-blank(get(body, "user_fullname"))
+  cond {
+    is-null(name) => { err("seon: AML individual screening requires a non-blank user_fullname") }
+    => { {method: "POST", path: AML_PERSON_PATH, body: body} }
+  }
+}
+
+screen-aml
+meta {
+    doc: """
+    POST /SeonRestService/aml-api/v1 - Screen an individual against
+    sanctions, PEPs, watchlists, crime lists, and adverse media using
+    SEON's Standalone AML API. Returns the unwrapped `data` object or
+    `err(HttpError)`.
+
+    **Example**
+
+    ```hot
+    aml ::seon::fraud/screen-aml({
+      user_fullname: "Jane Doe",
+      user_dob: "1985-04-12",
+      user_country: "US"
+    })
+    ```
+    """
+}
+fn
+(payload: Map): Map {
+  screen-aml(payload, {})
+},
+(payload: Map, opts: Map): Map {
+  ::api/unwrap-data(::api/send-spec(screen-aml-request(payload), opts))
+}
+
+screen-aml-entity-request
+meta {
+    doc: """
+    Build (without sending) a Standalone AML Entity screening request spec
+    for `POST /SeonRestService/aml-api/entity/v1`. Returns an `Err` when
+    `payload` is empty after compacting nulls.
+
+    **Example**
+
+    ```hot
+    spec ::seon::fraud/screen-aml-entity-request({entity_name: "Acme Holdings Ltd", country: "GB"})
+    spec.path  // "/SeonRestService/aml-api/entity/v1"
+    ```
+    """
+}
+fn (payload: Map): Map {
+  body ::api/compact(untype(payload))
+  cond {
+    is-empty(body) => { err("seon: AML entity screening payload must not be empty") }
+    => { {method: "POST", path: AML_ENTITY_PATH, body: body} }
+  }
+}
+
+screen-aml-entity
+meta {
+    doc: """
+    POST /SeonRestService/aml-api/entity/v1 - Screen a company or legal
+    entity against AML sanctions, watchlists, and adverse media. Returns
+    the unwrapped `data` object or `err(HttpError)`.
+
+    **Example**
+
+    ```hot
+    aml ::seon::fraud/screen-aml-entity({entity_name: "Acme Holdings Ltd", country: "GB"})
+    ```
+    """
+}
+fn
+(payload: Map): Map {
+  screen-aml-entity(payload, {})
+},
+(payload: Map, opts: Map): Map {
+  ::api/unwrap-data(::api/send-spec(screen-aml-entity-request(payload), opts))
+}

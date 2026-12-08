@@ -1,0 +1,633 @@
+::oig-leie::http ns
+meta {
+    ctx: {"oig-leie.base-url": {required: false, secret: false}},
+    doc: """
+    HTTP transport for HHS OIG LEIE downloads: settings resolution (per-call
+    `opts` first, then `oig-leie.base-url` context variable, then the default
+    HHS OIG URL), a typed `HttpError` with `HttpResponse -> HttpError` coercion,
+    `Retry-After` parsing, retryability classification, HEAD change detection,
+    and text downloads with Range-chunked fallback for files over
+    `http.max-response-bytes` (16 MiB by default).
+
+    | opts key | Context variable | Default |
+    |---|---|---|
+    | `base-url` | `oig-leie.base-url` | `https://oig.hhs.gov/exclusions/downloadables` |
+
+    The LEIE downloads are public government publications and require no
+    credentials or API keys. Nothing is retried inside a run.
+    """
+}
+
+::ctx ::hot::ctx
+::re ::hot::regex
+
+is-ok-response ::hot::http/is-ok-response
+HttpRequest ::hot::http/HttpRequest
+HttpResponse ::hot::http/HttpResponse
+
+SOURCE
+meta {
+    doc: """
+    Package source identifier (`"oig-leie"`).
+
+    **Example**
+
+    ```hot
+    ::oig-leie::http/SOURCE  // "oig-leie"
+    ```
+    """
+}
+"oig-leie"
+
+BASE_URL
+meta {
+    doc: """
+    Default HHS OIG LEIE download directory URL.
+
+    **Example**
+
+    ```hot
+    ::oig-leie::http/BASE_URL  // "https://oig.hhs.gov/exclusions/downloadables"
+    ```
+    """
+}
+"https://oig.hhs.gov/exclusions/downloadables"
+
+USER_AGENT
+meta {
+    doc: """
+    Default `User-Agent` header sent on OIG LEIE requests.
+
+    **Example**
+
+    ```hot
+    ::oig-leie::http/USER_AGENT  // "hot-dev-oig-leie-pkg/0.1 (+https://hot.dev)"
+    ```
+    """
+}
+"hot-dev-oig-leie-pkg/0.1 (+https://hot.dev)"
+
+RETRY_STATUSES
+meta {
+    doc: """
+    HTTP status codes considered transient and safe for the caller to retry
+    later: 408, 429, 500, 502, 503, 504.
+
+    **Example**
+
+    ```hot
+    in(429, ::oig-leie::http/RETRY_STATUSES)  // true
+    ```
+    """
+}
+[408, 429, 500, 502, 503, 504]
+
+DEFAULT_CHUNK_BYTES
+meta {
+    doc: """
+    Default Range chunk size in bytes (8 MiB) when falling back to chunked
+    downloads for files larger than `http.max-response-bytes`.
+
+    **Example**
+
+    ```hot
+    ::oig-leie::http/DEFAULT_CHUNK_BYTES  // 8388608
+    ```
+    """
+}
+8388608
+
+// ---------------------------------------------------------------------------
+// Settings
+// ---------------------------------------------------------------------------
+
+non-blank
+meta {no-doc: true}
+fn (value: Any): Str? {
+  if(is-str(value), if(is-empty(trim(value)), null, trim(value)), null)
+}
+
+strip-slash
+meta {no-doc: true}
+fn (url: Str): Str {
+  ::re/replace-all(url, "/+$", "")
+}
+
+resolve-from
+meta {
+    doc: """
+    Resolve transport settings for one call from `opts` first, then `ctx-values`,
+    then defaults (pure). Returns `{base-url}` with trailing slashes stripped.
+    Exposed for testing; `resolve` supplies the live context.
+
+    **Example**
+
+    ```hot
+    ::oig-leie::http/resolve-from({base-url: "https://mirror.example/oig/"}, {})
+    // {base-url: "https://mirror.example/oig"}
+    ::oig-leie::http/resolve-from({}, {"oig-leie.base-url": "https://ctx.example/leie/"})
+    // {base-url: "https://ctx.example/leie"}
+    ::oig-leie::http/resolve-from({}, {})
+    // {base-url: "https://oig.hhs.gov/exclusions/downloadables"}
+    ```
+    """
+}
+fn (opts: Map, ctx-values: Map): Map {
+  from-opts non-blank(get(opts, "base-url"))
+  from-ctx non-blank(get(ctx-values, "oig-leie.base-url"))
+  base or(from-opts, or(from-ctx, BASE_URL))
+  {base-url: strip-slash(base)}
+}
+
+resolve
+meta {
+    ctx: {"oig-leie.base-url": {required: false, secret: false}},
+    doc: """
+    Resolve transport settings for one call: `{base-url}`. A non-blank `base-url`
+    in `opts` wins over the `oig-leie.base-url` context variable, which wins over
+    `BASE_URL`.
+
+    **Example**
+
+    ```hot
+    ::oig-leie::http/resolve()
+    ::oig-leie::http/resolve({base-url: "https://mirror.example/oig/"})
+    ```
+    """
+}
+fn
+(): Map {
+  resolve({})
+},
+(opts: Map): Map {
+  resolve-from(opts, {"oig-leie.base-url": ::ctx/get("oig-leie.base-url")})
+}
+
+// ---------------------------------------------------------------------------
+// Errors & headers
+// ---------------------------------------------------------------------------
+
+HttpError
+meta {
+    doc: """
+    A non-2xx response from the HHS OIG server. `url` is the requested URL with
+    any userinfo, query string, or fragment stripped; `retry-after` is the parsed
+    `Retry-After` delay in whole seconds when present; `message` is a one-line
+    summary.
+    """
+}
+type {
+    status: Int,
+    url: Str?,
+    headers: Map,
+    body: Any,
+    retry-after: Int?,
+    message: Str
+}
+
+redact-url
+meta {
+    doc: """
+    Remove any embedded userinfo, query string, or fragment from `url` before
+    recording it in an `HttpError` (pure). Leaves standard public download URLs
+    unchanged while preventing custom proxy URLs from leaking credentials.
+
+    **Example**
+
+    ```hot
+    ::oig-leie::http/redact-url("https://user:secret@proxy.example/UPDATED.csv?token=abc")
+    // "https://proxy.example/UPDATED.csv"
+    ```
+    """
+}
+fn (url: Str): Str {
+  no-qf ::re/replace(url, "[?#].*$", "")
+  m ::re/capture(no-qf, "^([a-zA-Z][a-zA-Z0-9+.-]*://)[^/@]+@(.*)$")
+  if(is-some(m), `${m.groups[0]}${m.groups[1]}`, no-qf)
+}
+
+body-snippet
+meta {no-doc: true}
+fn (body: Any): Str {
+  text match body {
+    Null => { "" }
+    Str => { trim(body) }
+    Bytes => { "" }
+    _ => { to-json(body) }
+  }
+
+  if(gt(length(text), 200), `${slice(text, 0, 200)}…`, text)
+}
+
+header-value
+meta {no-doc: true}
+fn (headers: Map?, name: Str): Str? {
+  hs or(headers, {})
+  direct get(hs, name)
+  cond {
+    is-some(direct) => { Str(direct) }
+    => {
+      target lowercase(name)
+      found find-first(keys(hs), (k) { eq(lowercase(Str(k)), target) })
+      if(is-some(found), Str(get(hs, found)), null)
+    }
+  }
+}
+
+header
+meta {
+    doc: """
+    Look up a response header by name (case-insensitive), or null when absent
+    (pure).
+
+    **Example**
+
+    ```hot
+    ::oig-leie::http/header({headers: {ETag: "\"abc\""}}, "etag")  // "\"abc\""
+    ::oig-leie::http/header({headers: {}}, "etag")  // null
+    ```
+    """
+}
+fn (response: Any, name: Str): Str? {
+  headers or(get(or(response, {}), "headers"), {})
+  header-value(headers, name)
+}
+
+parse-int
+meta {no-doc: true}
+fn (value: Any): Int? {
+  cond {
+    is-int(value) => { value }
+    not(is-str(value)) => { null }
+    => {
+      s trim(value)
+      if(::re/is-match(s, "^-?[0-9]{1,15}$"), Int(s), null)
+    }
+  }
+}
+
+retry-after
+meta {
+    doc: """
+    Parse the `Retry-After` header from a headers Map as whole non-negative
+    seconds, or null when absent or given as an HTTP date (pure).
+
+    **Example**
+
+    ```hot
+    ::oig-leie::http/retry-after({retry-after: "30"})  // 30
+    ::oig-leie::http/retry-after({"Retry-After": "Wed, 21 Oct 2026 07:28:00 GMT"})  // null
+    ::oig-leie::http/retry-after({})  // null
+    ```
+    """
+}
+fn (headers: Map?): Int? {
+  seconds parse-int(header-value(headers, "retry-after"))
+  if(is-some(seconds), max(or(seconds, 0), 0), null)
+}
+
+// `HttpError(response)` builds a typed `HttpError` from any non-2xx `HttpResponse`.
+HttpResponse -> HttpError fn (response: HttpResponse): HttpError {
+  headers or(response.headers, {})
+  snippet body-snippet(response.body)
+  HttpError({
+    status: response.status,
+    url: null,
+    headers: headers,
+    body: response.body,
+    retry-after: retry-after(headers),
+    message: if(is-empty(snippet), `${SOURCE}: HTTP ${response.status}`, `${SOURCE}: HTTP ${response.status}: ${snippet}`)
+  })
+}
+
+http-error
+meta {
+    doc: """
+    Build an `HttpError` from a non-2xx `HttpResponse` and the requested URL
+    (pure). Exposed for testing; every request uses it.
+
+    **Example**
+
+    ```hot
+    response ::hot::http/HttpResponse({status: 429, headers: {retry-after: "60"}, body: "slow down"})
+    e ::oig-leie::http/http-error(response, "https://oig.hhs.gov/exclusions/downloadables/UPDATED.csv")
+    e.status  // 429
+    e.retry-after  // 60
+    ```
+    """
+}
+fn (response: HttpResponse, url: Str): HttpError {
+  headers or(response.headers, {})
+  clean-url redact-url(url)
+  snippet body-snippet(response.body)
+  HttpError({
+    status: response.status,
+    url: clean-url,
+    headers: headers,
+    body: response.body,
+    retry-after: retry-after(headers),
+    message: if(is-empty(snippet), `${SOURCE}: HTTP ${response.status} from ${clean-url}`, `${SOURCE}: HTTP ${response.status} from ${clean-url}: ${snippet}`)
+  })
+}
+
+is-retryable-status
+meta {
+    doc: """
+    True for transient HTTP status codes safe to retry later: 408, 429, 500,
+    502, 503, and 504 (pure).
+
+    **Example**
+
+    ```hot
+    ::oig-leie::http/is-retryable-status(503)  // true
+    ::oig-leie::http/is-retryable-status(404)  // false
+    ```
+    """
+}
+fn (status: Int): Bool {
+  in(status, RETRY_STATUSES)
+}
+
+is-connection-failure
+meta {no-doc: true}
+fn (message: Str): Bool {
+  m lowercase(message)
+  and(
+    or(
+      contains(m, "request failed"),
+      contains(m, "failed to read body"),
+      contains(m, "timed out"),
+      contains(m, "timeout"),
+      contains(m, "connection reset")
+    ),
+    not(contains(m, "exceeds"))
+  )
+}
+
+is-retryable
+meta {
+    doc: """
+    True when `result` is an Err carrying a retryable `HttpError` status (408,
+    429, 500, 502, 503, 504) or a transient transport failure (pure). Size-limit
+    errors, 4xx client errors (other than 408/429), validation errors, and
+    successful values return false.
+
+    **Example**
+
+    ```hot
+    e ::oig-leie::http/http-error(::hot::http/HttpResponse({status: 503, headers: {}, body: "busy"}), "https://example.test/x")
+    ::oig-leie::http/is-retryable(err(e))  // true
+    ::oig-leie::http/is-retryable({ok: true})  // false
+    ```
+    """
+}
+fn (result: Result): Bool {
+  cond {
+    not(is-err(result)) => { false }
+    => {
+      payload err-value(result)
+      plain if(or(is-null(payload), is-str(payload)), payload, untype(payload))
+      cond {
+        and(is-map(plain), is-int(get(plain, "status"))) => { is-retryable-status(get(plain, "status")) }
+        is-str(plain) => { is-connection-failure(plain) }
+        => { false }
+      }
+    }
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Response bodies & Range fallback
+// ---------------------------------------------------------------------------
+
+body-text
+meta {
+    doc: """
+    Decode a response body as UTF-8 text: prefers `body-bytes` when present
+    (handling CSVs served as `application/octet-stream`), then a `Str` or `Bytes`
+    `body`, `""` for null, and JSON encoding as a fallback (pure).
+
+    **Example**
+
+    ```hot
+    ::oig-leie::http/body-text({body: "a,b"})  // "a,b"
+    ::oig-leie::http/body-text({body: [1, 2], body-bytes: Bytes("a,b")})  // "a,b"
+    ```
+    """
+}
+fn (response: Any): Str {
+  body get(response, "body")
+  bytes get(response, "body-bytes")
+  cond {
+    is-bytes(bytes) => { Str(bytes) }
+    is-str(body) => { body }
+    is-bytes(body) => { Str(body) }
+    is-null(body) => { "" }
+    => { to-json(body) }
+  }
+}
+
+is-size-limit-error
+meta {
+    doc: """
+    True when a request failed because the response exceeded
+    `http.max-response-bytes` (pure).
+
+    **Example**
+
+    ```hot
+    ::oig-leie::http/is-size-limit-error(err("response exceeds http.max-response-bytes"))  // true
+    ::oig-leie::http/is-size-limit-error(err("connection refused"))  // false
+    ```
+    """
+}
+fn (result: Result): Bool {
+  and(is-err(result), contains(err-message(result), "exceeds"))
+}
+
+byte-ranges
+meta {
+    doc: """
+    Split `size` bytes into inclusive `[start, end]` byte ranges of at most
+    `chunk` bytes each (pure).
+
+    **Example**
+
+    ```hot
+    ::oig-leie::http/byte-ranges(10, 4)  // [[0, 3], [4, 7], [8, 9]]
+    ```
+    """
+}
+fn (size: Int, chunk: Int): Vec {
+  c max(chunk, 1)
+  count floor(div(add(size, sub(c, 1)), c))
+  map(range(0, count), (i) {
+    start mul(i, c)
+    [start, sub(min(size, add(start, c)), 1)]
+  })
+}
+
+too-large-message
+meta {
+    doc: """
+    The error message returned when a file exceeds `http.max-response-bytes` and
+    its server does not support Range requests (pure). Exposed for testing.
+
+    **Example**
+
+    ```hot
+    msg ::oig-leie::http/too-large-message("https://oig.hhs.gov/exclusions/downloadables/UPDATED.csv")
+    contains(msg, "http.max-response-bytes")  // true
+    ```
+    """
+}
+fn (url: Str): Str {
+  `${SOURCE}: ${redact-url(url)} is larger than http.max-response-bytes (16 MiB by default) and its server does not support Range requests; raise http.max-response-bytes above the file's size`
+}
+
+// ---------------------------------------------------------------------------
+// Requests
+// ---------------------------------------------------------------------------
+
+request
+meta {
+    doc: """
+    Send one HTTP request with the package `User-Agent`. Returns `HttpResponse`
+    on 2xx, or an Err carrying `HttpError` on non-2xx (transport failures pass
+    through as their own Err). Low-level escape hatch for unwrapped OIG URLs.
+
+    **Example**
+
+    ```hot
+    url "https://oig.hhs.gov/exclusions/downloadables/UPDATED.csv"
+    response ::oig-leie::http/request("HEAD", url)
+    ::oig-leie::http/header(response, "last-modified")
+    ```
+    """
+}
+fn
+(method: Str, url: Str): HttpResponse {
+  request(method, url, {}, "")
+},
+(method: Str, url: Str, headers: Map): HttpResponse {
+  request(method, url, headers, "")
+},
+(method: Str, url: Str, headers: Map, body: Any): HttpResponse {
+  response ::hot::http/request(HttpRequest({
+    method,
+    url,
+    headers: {User-Agent: USER_AGENT, ...headers},
+    body
+  }))
+  cond {
+    is-err(response) => { response }
+    is-ok-response(response) => { response }
+    => { err(http-error(response, url)) }
+  }
+}
+
+head
+meta {
+    doc: """
+    HEAD a download URL and return `{etag, last-modified, content-length,
+    accept-ranges}` (each null when not sent by the server). Used for cheap
+    version checks without downloading the CSV file.
+
+    **Example**
+
+    ```hot
+    info ::oig-leie::http/head("https://oig.hhs.gov/exclusions/downloadables/UPDATED.csv")
+    info.etag
+    info.last-modified
+    ```
+    """
+}
+fn
+(url: Str): Map {
+  head(url, {})
+},
+(url: Str, headers: Map): Map {
+  response request("HEAD", url, headers, "")
+  cond {
+    is-err(response) => { response }
+    => {
+      len header(response, "content-length")
+      {
+        etag: header(response, "etag"),
+        last-modified: header(response, "last-modified"),
+        content-length: if(and(is-some(len), ::re/is-match(trim(len), "^\\d+$")), Int(trim(len)), null),
+        accept-ranges: header(response, "accept-ranges")
+      }
+    }
+  }
+}
+
+fetch-ranges
+meta {no-doc: true}
+fn (url: Str, ranges: Vec, index: Int, acc: Bytes): Bytes {
+  cond {
+    gte(index, length(ranges)) => { acc }
+    => {
+      r get(ranges, index)
+      response request("GET", url, {Range: `bytes=${first(r)}-${last(r)}`}, "")
+      cond {
+        is-err(response) => { response }
+        eq(response.status, 200) => { response.body-bytes }
+        eq(response.status, 206) => { fetch-ranges(url, ranges, add(index, 1), concat(acc, response.body-bytes)) }
+        => { err(`${SOURCE}: unexpected HTTP ${response.status} for a Range request to ${redact-url(url)}`) }
+      }
+    }
+  }
+}
+
+get-text
+meta {
+    doc: """
+    GET a CSV file as UTF-8 text and return `{text, etag, last-modified}`, or an
+    Err. If a single GET exceeds `http.max-response-bytes`, falls back to Range
+    chunks of `chunk-bytes` (8 MiB by default) when the server advertises
+    `Accept-Ranges: bytes`; otherwise returns an Err advising to raise
+    `http.max-response-bytes`.
+
+    **Example**
+
+    ```hot
+    out ::oig-leie::http/get-text("https://oig.hhs.gov/exclusions/downloadables/UPDATED.csv")
+    out.etag
+    length(out.text)
+    ```
+    """
+}
+fn
+(url: Str): Map {
+  get-text(url, DEFAULT_CHUNK_BYTES)
+},
+(url: Str, chunk-bytes: Int): Map {
+  response request("GET", url, {}, "")
+  cond {
+    is-size-limit-error(response) => {
+      info head(url)
+      size if(is-err(info), null, info.content-length)
+      cond {
+        is-null(size) => { err(too-large-message(url)) }
+        ne(lowercase(or(info.accept-ranges, "")), "bytes") => { err(too-large-message(url)) }
+        => {
+          bytes fetch-ranges(url, byte-ranges(size, chunk-bytes), 0, Bytes([]))
+          cond {
+            is-err(bytes) => { bytes }
+            => { {text: Str(bytes), etag: info.etag, last-modified: info.last-modified} }
+          }
+        }
+      }
+    }
+
+    is-err(response) => { response }
+    => {
+      {
+        text: body-text(response),
+        etag: header(response, "etag"),
+        last-modified: header(response, "last-modified")
+      }
+    }
+  }
+}

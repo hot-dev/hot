@@ -1,0 +1,44 @@
+::sift::integration ns
+meta ["test"]
+
+// =============================================================================
+// Integration smoke tests (live Sift API, read-only)
+// =============================================================================
+// Optional env vars:
+//   SIFT_API_KEY      - Sift REST API key (Sandbox or Production)
+//   SIFT_ACCOUNT_ID   - Sift Account ID (for Decisions API v3)
+//   SIFT_TEST_USER_ID - Existing user ID to query with Score API v205
+//   SIFT_BASE_URL     - Optional base URL override
+// Every test only reads. Without credentials each test records a skip and passes.
+// Run with: hot test -p pkg-integration-sift
+
+::ictx ::sift::integration::ctx
+::decisions ::sift::decisions
+::scores ::sift::scores
+::env ::hot::env
+
+test-list-decisions
+meta ["test"] fn () {
+  cond {
+    not(::ictx/configured-v3()) => { ::ictx/skip("SIFT_API_KEY or SIFT_ACCOUNT_ID is not set") }
+    => {
+      page ::decisions/list-decisions({limit: 5})
+      assert(is-vec(page.data), "list-decisions should return a data array")
+      assert(is-bool(page.has_more), "list-decisions should return has_more boolean")
+    }
+  }
+}
+
+test-get-user-score
+meta ["test"] fn () {
+  cond {
+    not(::ictx/configured-score()) => { ::ictx/skip("SIFT_API_KEY or SIFT_TEST_USER_ID is not set") }
+    => {
+      uid ::env/get("SIFT_TEST_USER_ID", "")
+      raw ::scores/get-latest-score(uid, ["payment_abuse"])
+      parsed ::scores/parse-scores(raw)
+      assert-eq(uid, parsed.user-id)
+      assert(is-map(parsed.scores), "parse-scores should return a scores map")
+    }
+  }
+}

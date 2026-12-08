@@ -1,0 +1,372 @@
+::plaid::test::monitor ns
+meta ["test"]
+
+::api ::plaid::api
+::idv ::plaid::identity-verification
+::monitor ::plaid::monitor
+::webhooks ::plaid::webhooks
+
+// ============================================================================
+// Individual Watchlist Screening body builders
+// ============================================================================
+
+test-create-individual-body
+meta ["test"] fn () {
+    minimal ::monitor/create-individual-body("prg_123", "Jane Doe")
+    assert-eq({
+        search_terms: {
+            watchlist_program_id: "prg_123",
+            legal_name: "Jane Doe"
+        }
+    }, minimal)
+
+    flat ::monitor/create-individual-body("prg_123", "Jane Doe", {
+        client_user_id: "user-42",
+        date_of_birth: "1990-01-01",
+        document_number: "C31195855",
+        country: "US"
+    })
+    assert-eq({
+        search_terms: {
+            watchlist_program_id: "prg_123",
+            legal_name: "Jane Doe",
+            date_of_birth: "1990-01-01",
+            document_number: "C31195855",
+            country: "US"
+        },
+        client_user_id: "user-42"
+    }, flat, "flat search term options map cleanly under search_terms")
+
+    nested ::monitor/create-individual-body("prg_123", "Jane Doe", {
+        client_user_id: "user-42",
+        search_terms: {
+            watchlist_program_id: "ignored",
+            legal_name: "ignored",
+            date_of_birth: "1990-01-01",
+            country: null
+        }
+    })
+    assert-eq({
+        search_terms: {
+            watchlist_program_id: "prg_123",
+            legal_name: "Jane Doe",
+            date_of_birth: "1990-01-01"
+        },
+        client_user_id: "user-42"
+    }, nested, "explicit program-id and legal-name override search_terms and nulls are dropped")
+
+    wire ::api/with-credentials(flat, "cid", "sec")
+    assert(not(contains(to-json(wire), "null")), "no JSON nulls on the wire")
+
+    resolved ::api/resolve-from({client-id: "cid", secret: "sec"}, {})
+    req ::api/build-request("/watchlist_screening/individual/create", flat, resolved)
+    assert-eq("https://sandbox.plaid.com/watchlist_screening/individual/create", req.url)
+    assert-eq("2020-09-14", req.headers.Plaid-Version)
+    decoded from-json(req.body)
+    assert-eq("cid", decoded.client_id)
+    assert-eq("prg_123", decoded.search_terms.watchlist_program_id)
+}
+
+test-get-and-list-individuals-body
+meta ["test"] fn () {
+    assert-eq({watchlist_screening_id: "scr_123"}, ::monitor/get-individual-body("scr_123"))
+
+    assert-eq({watchlist_program_id: "prg_123"}, ::monitor/list-individuals-body("prg_123"))
+    filtered ::monitor/list-individuals-body("prg_123", {
+        client_user_id: "user-42",
+        status: "pending_review",
+        assignee: "usr_reviewer",
+        cursor: "cur_1",
+        max-pages: 5
+    })
+    assert-eq({
+        watchlist_program_id: "prg_123",
+        client_user_id: "user-42",
+        status: "pending_review",
+        assignee: "usr_reviewer",
+        cursor: "cur_1"
+    }, filtered, "all filters kept and client-only max-pages excluded")
+
+    assert-eq(
+        {watchlist_program_id: "prg_123"},
+        ::monitor/list-individuals-body("prg_123", {status: null, cursor: ""}),
+        "null filters and empty cursor omitted"
+    )
+}
+
+test-update-individual-body
+meta ["test"] fn () {
+    updated ::monitor/update-individual-body("scr_123", {
+        status: "cleared",
+        assignee: "usr_1",
+        client_user_id: "user-42",
+        search_terms: {legal_name: "Jane M. Doe", date_of_birth: null},
+        reset_fields: ["assignee"]
+    })
+    assert-eq({
+        watchlist_screening_id: "scr_123",
+        status: "cleared",
+        assignee: "usr_1",
+        client_user_id: "user-42",
+        search_terms: {legal_name: "Jane M. Doe"},
+        reset_fields: ["assignee"]
+    }, updated)
+
+    empty-terms ::monitor/update-individual-body("scr_123", {
+        status: "pending_review",
+        search_terms: {date_of_birth: null}
+    })
+    assert(not(in("search_terms", keys(empty-terms))), "all-null search_terms omitted")
+}
+
+test-individual-hits-reviews-history-bodies
+meta ["test"] fn () {
+    assert-eq({watchlist_screening_id: "scr_123"}, ::monitor/list-individual-hits-body("scr_123"))
+    assert-eq(
+        {watchlist_screening_id: "scr_123", cursor: "h2"},
+        ::monitor/list-individual-hits-body("scr_123", {cursor: "h2"})
+    )
+    assert-eq(
+        {watchlist_screening_id: "scr_123"},
+        ::monitor/list-individual-hits-body("scr_123", {cursor: ""})
+    )
+
+    assert-eq({watchlist_screening_id: "scr_123"}, ::monitor/list-individual-reviews-body("scr_123"))
+    assert-eq(
+        {watchlist_screening_id: "scr_123", cursor: "r2"},
+        ::monitor/list-individual-reviews-body("scr_123", {cursor: "r2"})
+    )
+
+    no-comment ::monitor/create-individual-review-body("scr_123", [], ["scrhit_1"])
+    assert-eq({
+        watchlist_screening_id: "scr_123",
+        confirmed_hits: [],
+        dismissed_hits: ["scrhit_1"]
+    }, no-comment, "empty confirmed_hits array preserved and null comment omitted")
+    assert(not(in("comment", keys(no-comment))))
+
+    with-comment ::monitor/create-individual-review-body("scr_123", ["scrhit_2"], [], "Confirmed OFAC match")
+    assert-eq({
+        watchlist_screening_id: "scr_123",
+        confirmed_hits: ["scrhit_2"],
+        dismissed_hits: [],
+        comment: "Confirmed OFAC match"
+    }, with-comment)
+
+    assert-eq({watchlist_screening_id: "scr_123"}, ::monitor/list-individual-history-body("scr_123"))
+    assert-eq(
+        {watchlist_screening_id: "scr_123", cursor: "hist2"},
+        ::monitor/list-individual-history-body("scr_123", {cursor: "hist2"})
+    )
+}
+
+// ============================================================================
+// Entity Watchlist Screening body builders
+// ============================================================================
+
+test-create-entity-body
+meta ["test"] fn () {
+    minimal ::monitor/create-entity-body("entprg_123", "Acme Corp LLC")
+    assert-eq({
+        search_terms: {
+            entity_watchlist_program_id: "entprg_123",
+            legal_name: "Acme Corp LLC"
+        }
+    }, minimal, "uses entity_watchlist_program_id")
+
+    flat ::monitor/create-entity-body("entprg_123", "Acme Corp LLC", {
+        client_user_id: "org-42",
+        document_number: "123456789",
+        email_address: "compliance@acme.example.com",
+        country: "US",
+        phone_number: "+14155550150",
+        url: "https://acme.example.com"
+    })
+    assert-eq({
+        search_terms: {
+            entity_watchlist_program_id: "entprg_123",
+            legal_name: "Acme Corp LLC",
+            document_number: "123456789",
+            email_address: "compliance@acme.example.com",
+            country: "US",
+            phone_number: "+14155550150",
+            url: "https://acme.example.com"
+        },
+        client_user_id: "org-42"
+    }, flat, "client_user_id stays top-level and entity search terms nest under search_terms")
+
+    nested ::monitor/create-entity-body("entprg_123", "Acme Corp LLC", {
+        client_user_id: "org-42",
+        search_terms: {country: "GB", url: null}
+    })
+    assert-eq({
+        search_terms: {
+            entity_watchlist_program_id: "entprg_123",
+            legal_name: "Acme Corp LLC",
+            country: "GB"
+        },
+        client_user_id: "org-42"
+    }, nested)
+
+    wire ::api/with-credentials(flat, "cid", "sec")
+    assert(not(contains(to-json(wire), "null")), "no JSON nulls on the wire")
+
+    resolved ::api/resolve-from({client-id: "cid", secret: "sec", environment: "production"}, {})
+    req ::api/build-request("/watchlist_screening/entity/create", flat, resolved)
+    assert-eq("https://production.plaid.com/watchlist_screening/entity/create", req.url)
+    assert-eq("2020-09-14", req.headers.Plaid-Version)
+    decoded from-json(req.body)
+    assert-eq("cid", decoded.client_id)
+    assert-eq("entprg_123", decoded.search_terms.entity_watchlist_program_id)
+    assert(not(in("watchlist_program_id", keys(decoded.search_terms))), "entity create never uses individual program key")
+}
+
+test-get-and-list-entities-body
+meta ["test"] fn () {
+    assert-eq({entity_watchlist_screening_id: "entscr_123"}, ::monitor/get-entity-body("entscr_123"))
+    assert(not(in("watchlist_screening_id", keys(::monitor/get-entity-body("entscr_123")))), "entity get never uses individual key")
+
+    assert-eq({entity_watchlist_program_id: "entprg_123"}, ::monitor/list-entities-body("entprg_123"))
+    assert(not(in("watchlist_program_id", keys(::monitor/list-entities-body("entprg_123")))), "entity list never uses individual key")
+    filtered ::monitor/list-entities-body("entprg_123", {
+        client_user_id: "org-42",
+        user_id: "usr_99",
+        status: "rejected",
+        assignee: "usr_reviewer",
+        cursor: "ec1",
+        max-pages: 3
+    })
+    assert-eq({
+        entity_watchlist_program_id: "entprg_123",
+        client_user_id: "org-42",
+        user_id: "usr_99",
+        status: "rejected",
+        assignee: "usr_reviewer",
+        cursor: "ec1"
+    }, filtered)
+}
+
+test-update-entity-body
+meta ["test"] fn () {
+    updated ::monitor/update-entity-body("entscr_123", {
+        status: "cleared",
+        assignee: "usr_1",
+        search_terms: {legal_name: "Acme Holdings LLC", url: null},
+        reset_fields: ["assignee"]
+    })
+    assert-eq({
+        entity_watchlist_screening_id: "entscr_123",
+        status: "cleared",
+        assignee: "usr_1",
+        search_terms: {legal_name: "Acme Holdings LLC"},
+        reset_fields: ["assignee"]
+    }, updated)
+
+    empty-terms ::monitor/update-entity-body("entscr_123", {
+        status: "cleared",
+        search_terms: {url: null}
+    })
+    assert(not(in("search_terms", keys(empty-terms))), "all-null entity search_terms omitted")
+}
+
+test-entity-hits-reviews-history-bodies
+meta ["test"] fn () {
+    assert-eq({entity_watchlist_screening_id: "entscr_123"}, ::monitor/list-entity-hits-body("entscr_123"))
+    assert-eq(
+        {entity_watchlist_screening_id: "entscr_123", cursor: "eh2"},
+        ::monitor/list-entity-hits-body("entscr_123", {cursor: "eh2"})
+    )
+
+    assert-eq({entity_watchlist_screening_id: "entscr_123"}, ::monitor/list-entity-reviews-body("entscr_123"))
+    assert-eq(
+        {entity_watchlist_screening_id: "entscr_123", cursor: "er2"},
+        ::monitor/list-entity-reviews-body("entscr_123", {cursor: "er2"})
+    )
+
+    review ::monitor/create-entity-review-body("entscr_123", [], ["enthit_1"], "Different jurisdiction")
+    assert-eq({
+        entity_watchlist_screening_id: "entscr_123",
+        confirmed_hits: [],
+        dismissed_hits: ["enthit_1"],
+        comment: "Different jurisdiction"
+    }, review)
+
+    no-comment ::monitor/create-entity-review-body("entscr_123", ["enthit_2"], [])
+    assert(not(in("comment", keys(no-comment))))
+
+    assert-eq({entity_watchlist_screening_id: "entscr_123"}, ::monitor/list-entity-history-body("entscr_123"))
+    assert-eq(
+        {entity_watchlist_screening_id: "entscr_123", cursor: "ehist2"},
+        ::monitor/list-entity-history-body("entscr_123", {cursor: "ehist2"})
+    )
+}
+
+// ============================================================================
+// Pagination across Monitor list response keys
+// ============================================================================
+
+test-monitor-cursor-pagination-shapes
+meta ["test"] fn () {
+    ind-hits-fetch (c) {
+        if(is-null(c),
+            {watchlist_screening_hits: [{id: "scrhit_1"}], next_cursor: "p2"},
+            {watchlist_screening_hits: [{id: "scrhit_2"}], next_cursor: null})
+    }
+
+    hits ::idv/collect-cursor(ind-hits-fetch, "watchlist_screening_hits")
+    assert-eq(["scrhit_1", "scrhit_2"], map(hits.items, %.id))
+    assert-eq(2, hits.pages)
+    assert-eq(false, hits.has_more)
+
+    ent-fetch (c) {
+        if(is-null(c),
+            {entity_watchlist_screenings: [{id: "entscr_1"}], next_cursor: "e2"},
+            {entity_watchlist_screenings: [{id: "entscr_2"}], next_cursor: null})
+    }
+
+    entities ::idv/collect-cursor(ent-fetch, "entity_watchlist_screenings")
+    assert-eq(["entscr_1", "entscr_2"], map(entities.items, %.id))
+    assert-eq(2, entities.pages)
+
+    ent-reviews-fetch (c) {
+        {entity_watchlist_screening_reviews: [{id: "entrev_1"}], next_cursor: null}
+    }
+
+    reviews ::idv/collect-cursor(ent-reviews-fetch, "entity_watchlist_screening_reviews")
+    assert-eq(["entrev_1"], map(reviews.items, %.id))
+    assert-eq(1, reviews.pages)
+}
+
+// ============================================================================
+// Monitor webhooks
+// ============================================================================
+
+test-monitor-webhook-events
+meta ["test"] fn () {
+    ind ::webhooks/event({
+        body: {
+            webhook_type: "SCREENING",
+            webhook_code: "STATUS_UPDATED",
+            screening_id: "scr_52xR9LKo77r1Np",
+            environment: "production"
+        }
+    })
+    assert-eq("SCREENING", ind.webhook_type)
+    assert-eq("STATUS_UPDATED", ind.webhook_code)
+    assert-eq("scr_52xR9LKo77r1Np", ind.screening_id)
+    assert-eq("production", ind.environment)
+    assert(is-null(ind.entity_screening_id))
+
+    ent ::webhooks/event({
+        body: {
+            webhook_type: "ENTITY_SCREENING",
+            webhook_code: "STATUS_UPDATED",
+            entity_screening_id: "entscr_98yT2Klp44e3Qz",
+            environment: "sandbox"
+        }
+    })
+    assert-eq("ENTITY_SCREENING", ent.webhook_type)
+    assert-eq("STATUS_UPDATED", ent.webhook_code)
+    assert-eq("entscr_98yT2Klp44e3Qz", ent.entity_screening_id)
+    assert(is-null(ent.screening_id))
+}

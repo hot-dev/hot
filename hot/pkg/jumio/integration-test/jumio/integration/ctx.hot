@@ -1,0 +1,44 @@
+::jumio::integration::ctx ns
+
+::env ::hot::env
+
+// Settings for the jumio integration suite. Unset environment variables are
+// omitted completely so absent credentials behave as if never configured.
+::hot::ctx/set(filter-vals({
+  "jumio.access.token": ::env/get("JUMIO_ACCESS_TOKEN", ""),
+  "jumio.client.id": ::env/get("JUMIO_CLIENT_ID", ""),
+  "jumio.client.secret": ::env/get("JUMIO_CLIENT_SECRET", ""),
+  "jumio.region": ::env/get("JUMIO_REGION", ""),
+  "jumio.auth.url": ::env/get("JUMIO_AUTH_URL", ""),
+  "jumio.account.base.url": ::env/get("JUMIO_ACCOUNT_BASE_URL", ""),
+  "jumio.retrieval.base.url": ::env/get("JUMIO_RETRIEVAL_BASE_URL", ""),
+  "jumio.test.account.id": ::env/get("JUMIO_TEST_ACCOUNT_ID", ""),
+  "jumio.test.workflow.execution.id": ::env/get("JUMIO_TEST_WORKFLOW_EXECUTION_ID", "")
+}, (v) { not(is-empty(v)) }))
+
+configured
+meta {
+    doc: """True when JUMIO_ACCESS_TOKEN or JUMIO_CLIENT_ID + JUMIO_CLIENT_SECRET are set."""
+}
+fn (): Bool {
+  ::jumio::api/is-configured()
+}
+
+has-sample-execution
+meta {
+    doc: """True when credentials plus JUMIO_TEST_ACCOUNT_ID and JUMIO_TEST_WORKFLOW_EXECUTION_ID are set."""
+}
+fn (): Bool {
+  and(
+    configured(),
+    is-some(::hot::ctx/get("jumio.test.account.id")),
+    is-some(::hot::ctx/get("jumio.test.workflow.execution.id"))
+  )
+}
+
+skip
+meta {doc: """Record a skip and pass."""}
+fn (why: Str): Bool {
+  println(`jumio integration: ${why} - skipping`)
+  assert(true, `skipped: ${why}`)
+}

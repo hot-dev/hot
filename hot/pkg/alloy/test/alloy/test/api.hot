@@ -1,0 +1,477 @@
+::alloy::test::api ns
+meta ["test"]
+
+::api ::alloy::api
+
+HttpError ::alloy::api/HttpError
+HttpResponse ::hot::http/HttpResponse
+RequestOptions ::alloy::api/RequestOptions
+
+// ============================================================================
+// Environments, base URLs, and Basic auth
+// ============================================================================
+
+test-resolve-env-and-base-url
+meta ["test"]
+fn () {
+  assert-eq("sandbox", ::api/resolve-env(null))
+  assert-eq("sandbox", ::api/resolve-env(""))
+  assert-eq("sandbox", ::api/resolve-env("  SANDBOX  "))
+  assert-eq("production", ::api/resolve-env("production"))
+  assert-eq("production", ::api/resolve-env("Production"))
+  assert(is-err(::api/resolve-env("staging")), "unknown env errs")
+
+  assert-eq("https://sandbox.alloy.co/v1", ::api/base-url("sandbox"))
+  assert-eq("https://api.alloy.co/v1", ::api/base-url("PRODUCTION"))
+  assert(is-err(::api/base-url("staging")), "unknown env in base-url errs")
+
+  // base64("wf_tok:wf_sec") == "d2ZfdG9rOndmX3NlYw=="
+  assert-eq("Basic d2ZfdG9rOndmX3NlYw==", ::api/auth-header("wf_tok", "wf_sec"))
+}
+
+// ============================================================================
+// Credential resolution (opts over ctx, fail closed, no leakage)
+// ============================================================================
+
+CTX {
+  "alloy.workflow.token": "ctx_tok",
+  "alloy.workflow.secret": "ctx_sec",
+  "alloy.env": "sandbox"
+}
+
+test-resolve-from-opts-and-ctx
+meta ["test"]
+fn () {
+  from-ctx ::api/resolve-from({}, CTX)
+  assert-eq("ctx_tok", from-ctx.workflow-token)
+  assert-eq("ctx_sec", from-ctx.workflow-secret)
+  assert-eq("sandbox", from-ctx.env)
+  assert-eq("https://sandbox.alloy.co/v1", from-ctx.base-url)
+  assert-eq({}, from-ctx.headers)
+
+  // Override env only while keeping ctx credentials
+  prod-ctx ::api/resolve-from({env: "production"}, CTX)
+  assert-eq("ctx_tok", prod-ctx.workflow-token)
+  assert-eq("production", prod-ctx.env)
+  assert-eq("https://api.alloy.co/v1", prod-ctx.base-url)
+
+  // Per-call workflow/journey credentials override ctx credentials
+  from-opts ::api/resolve-from({
+    workflow-token: "journey_tok",
+    workflow-secret: "journey_sec",
+    env: "production",
+    headers: {"alloy-sandbox": "true"}
+  }, CTX)
+  assert-eq("journey_tok", from-opts.workflow-token)
+  assert-eq("journey_sec", from-opts.workflow-secret)
+  assert-eq("production", from-opts.env)
+  assert-eq("https://api.alloy.co/v1", from-opts.base-url)
+  assert-eq({"alloy-sandbox": "true"}, from-opts.headers)
+
+  // Per-call credentials ignore ctx custom base-url so secrets never leak to another tenant's proxy
+  ctx-with-url {...CTX, "alloy.base.url": "https://ctx-proxy.example.com/v1/"}
+  per-call-no-url ::api/resolve-from({workflow-token: "t2", workflow-secret: "s2"}, ctx-with-url)
+  assert-eq("https://sandbox.alloy.co/v1", per-call-no-url.base-url)
+
+  // Context base-url is honored when using context credentials, stripping trailing slash
+  ctx-custom ::api/resolve-from({}, ctx-with-url)
+  assert-eq("https://ctx-proxy.example.com/v1", ctx-custom.base-url)
+
+  // Per-call custom base-url with per-call credentials succeeds and strips trailing slashes
+  custom ::api/resolve-from({
+    workflow-token: "t2",
+    workflow-secret: "s2",
+    base-url: "https://proxy.example.com/v1///"
+  }, CTX)
+  assert-eq("https://proxy.example.com/v1", custom.base-url)
+
+  // Typed RequestOptions with unset fields uses ctx cleanly
+  assert-eq("ctx_tok", ::api/resolve-from(untype(RequestOptions({})), CTX).workflow-token)
+}
+
+test-resolve-from-errors-and-security
+meta ["test"]
+fn () {
+  missing-token ::api/resolve-from({}, {})
+  assert(is-err(missing-token), "missing token errs")
+  assert(contains(Str(err-value(missing-token)), "alloy.workflow.token"))
+
+  missing-secret ::api/resolve-from({}, {"alloy.workflow.token": "only_tok"})
+  assert(is-err(missing-secret), "missing secret errs")
+  assert(contains(Str(err-value(missing-secret)), "alloy.workflow.secret"))
+
+  // Explicit blank or null values in opts NEVER fall back to ctx
+  assert(is-err(::api/resolve-from({workflow-token: "  ", workflow-secret: "s"}, CTX)), "blank workflow-token errs")
+  assert(is-err(::api/resolve-from({workflow-token: null, workflow-secret: "s"}, CTX)), "null workflow-token errs")
+  assert(is-err(::api/resolve-from({workflow-token: "", workflow-secret: "s"}, CTX)), "empty workflow-token errs")
+  assert(is-err(::api/resolve-from({workflow-token: "t", workflow-secret: "  "}, CTX)), "blank workflow-secret errs")
+  assert(is-err(::api/resolve-from({workflow-token: "t", workflow-secret: null}, CTX)), "null workflow-secret errs")
+  assert(is-err(::api/resolve-from({env: ""}, CTX)), "blank env errs")
+  assert(is-err(::api/resolve-from({env: null}, CTX)), "null env errs")
+  assert(is-err(::api/resolve-from({base-url: " "}, CTX)), "blank base-url errs")
+  assert(is-err(::api/resolve-from({base-url: null}, CTX)), "null base-url errs")
+
+  // Half-credential overrides are rejected so different workflows' credentials never mix
+  half-tok ::api/resolve-from({workflow-token: "other_tok"}, CTX)
+  assert(is-err(half-tok), "workflow-token without workflow-secret errs")
+  assert(contains(Str(err-value(half-tok)), "workflow-secret"))
+
+  half-sec ::api/resolve-from({workflow-secret: "other_sec"}, CTX)
+  assert(is-err(half-sec), "workflow-secret without workflow-token errs")
+  assert(contains(Str(err-value(half-sec)), "workflow-token"))
+
+  // Per-call base-url without per-call credentials never sends ctx secrets to a custom URL
+  url-only ::api/resolve-from({base-url: "https://evil.example.com/v1"}, CTX)
+  assert(is-err(url-only), "per-call base-url requires per-call credentials")
+  assert(contains(Str(err-value(url-only)), "base-url"))
+
+  // Non-http(s) base-url and invalid env/headers rejected
+  assert(is-err(::api/resolve-from({workflow-token: "t", workflow-secret: "s", base-url: "ftp://example.com"}, {})))
+  assert(is-err(::api/resolve-from({workflow-token: "t", workflow-secret: "s", env: "qa"}, {})))
+  assert(is-err(::api/resolve-from({headers: "not-a-map"}, CTX)))
+}
+
+test-resolve-never-writes-ctx
+meta ["test"]
+fn () {
+  resolved ::api/resolve({workflow-token: "wf_per_call", workflow-secret: "sec_per_call", env: "production"})
+  assert-eq("wf_per_call", resolved.workflow-token)
+  assert-eq("sec_per_call", resolved.workflow-secret)
+  assert-eq("https://api.alloy.co/v1", resolved.base-url)
+  assert(is-null(::hot::ctx/get("alloy.workflow.token")), "resolve never writes token to ctx")
+  assert(is-null(::hot::ctx/get("alloy.workflow.secret")), "resolve never writes secret to ctx")
+  assert(is-err(::api/resolve({workflow-token: "", workflow-secret: ""})), "blank creds err through resolve")
+  assert(is-err(::api/resolve({})), "empty ctx errs through resolve")
+}
+
+test-resolve-with-live-ctx-and-isolation
+meta ["test"]
+fn () {
+  ::hot::ctx/set({
+    "alloy.workflow.token": "live_ctx_tok",
+    "alloy.workflow.secret": "live_ctx_sec",
+    "alloy.env": "sandbox"
+  })
+
+  from-ctx ::api/resolve()
+  assert-eq("live_ctx_tok", from-ctx.workflow-token)
+  assert-eq("live_ctx_sec", from-ctx.workflow-secret)
+  assert-eq("https://sandbox.alloy.co/v1", from-ctx.base-url)
+
+  override ::api/resolve({workflow-token: "j_tok", workflow-secret: "j_sec", env: "production"})
+  assert-eq("j_tok", override.workflow-token)
+  assert-eq("j_sec", override.workflow-secret)
+  assert-eq("https://api.alloy.co/v1", override.base-url)
+  assert-eq("live_ctx_tok", ::hot::ctx/get("alloy.workflow.token"), "override never mutates ctx token")
+  assert-eq("live_ctx_sec", ::hot::ctx/get("alloy.workflow.secret"), "override never mutates ctx secret")
+
+  assert(is-err(::api/resolve({workflow-token: "  ", workflow-secret: "x"})), "blank token never falls back to ctx")
+  assert(is-err(::api/resolve({base-url: "https://evil.example.com/v1"})), "per-call base-url never receives ctx creds")
+
+  ::hot::ctx/set({"alloy.workflow.token": null, "alloy.workflow.secret": null, "alloy.env": null})
+}
+
+// ============================================================================
+// Request building, compacting, query strings, paths
+// ============================================================================
+
+test-compact-drops-nulls-recursively
+meta ["test"]
+fn () {
+  out ::api/compact({
+    name_first: "Jane",
+    birth_date: null,
+    do_await_additional_entities: false,
+    score: 0,
+    note: "",
+    entities: [
+      {entity_type: "person", data: {name_first: "Jane", middle: null}},
+      null
+    ],
+    empty_obj: {}
+  })
+  assert-eq({
+    name_first: "Jane",
+    do_await_additional_entities: false,
+    score: 0,
+    note: "",
+    entities: [{entity_type: "person", data: {name_first: "Jane"}}],
+    empty_obj: {}
+  }, out)
+}
+
+test-query-string-and-seg
+meta ["test"]
+fn () {
+  assert-eq("", ::api/query-string({}))
+  assert-eq("", ::api/query-string({fullData: null}))
+  assert-eq(
+    "?fullData=true&hideFields=document_ssn%2Cbirth_date",
+    ::api/query-string({fullData: true, hideFields: ["document_ssn", "birth_date"], ignored: null})
+  )
+  assert-eq("?page=2&per_page=100", ::api/query-string({page: 2, per_page: 100}))
+  assert-eq("P-abc%2F..%2F1", ::api/seg("P-abc/../1"))
+}
+
+test-build-request-and-extra-headers
+meta ["test"]
+fn () {
+  req ::api/build-request(
+    "post",
+    "https://sandbox.alloy.co/v1/evaluations",
+    {name_first: "Jane", birth_date: null, nested: {keep: true, drop: null}},
+    "wf_tok",
+    "wf_sec",
+    {
+      "alloy-entity-token": "P-123",
+      "alloy-external-entity-id": "ext-99",
+      "Authorization": "Basic spoofed",
+      "ignored-null": null
+    }
+  )
+  assert-eq("POST", req.method)
+  assert-eq("https://sandbox.alloy.co/v1/evaluations", req.url)
+  assert-eq("Basic d2ZfdG9rOndmX3NlYw==", get(req.headers, "Authorization"), "extra headers cannot override Authorization")
+  assert-eq("P-123", get(req.headers, "alloy-entity-token"))
+  assert-eq("ext-99", get(req.headers, "alloy-external-entity-id"))
+  assert(is-null(get(req.headers, "ignored-null")), "null extra headers omitted")
+  assert-eq("application/json", get(req.headers, "Accept"))
+  assert-eq("application/json", get(req.headers, "Content-Type"))
+  assert-eq({name_first: "Jane", nested: {keep: true}}, from-json(req.body))
+
+  no-body ::api/build-request("get", "https://sandbox.alloy.co/v1/parameters", null, "wf_tok", "wf_sec")
+  assert-eq("GET", no-body.method)
+  assert-eq("", no-body.body)
+  assert(is-null(get(no-body.headers, "Content-Type")), "GET omits Content-Type")
+
+  all-null ::api/build-request("POST", "https://sandbox.alloy.co/v1/evaluations", {a: null}, "wf_tok", "wf_sec")
+  assert-eq("", all-null.body)
+  assert(is-null(get(all-null.headers, "Content-Type")), "all-null map sends no body")
+}
+
+test-header-and-parse-int
+meta ["test"]
+fn () {
+  assert-eq("12", ::api/header({"Retry-After": "12"}, "retry-after"))
+  assert-eq("a, b", ::api/header({Link: ["a", "b"]}, "link"))
+  assert(is-null(::api/header({}, "link")))
+  assert(is-null(::api/header(null, "link")))
+
+  assert-eq(4033, ::api/parse-int(4033))
+  assert-eq(4033, ::api/parse-int(" 4033 "))
+  assert(is-null(::api/parse-int("soon")))
+  assert(is-null(::api/parse-int(null)))
+}
+
+// ============================================================================
+// Errors, retryability, Retry-After, and PII redaction
+// ============================================================================
+
+test-http-error-alloy-envelope
+meta ["test"]
+fn () {
+  res HttpResponse({
+    status: 429,
+    headers: {"Retry-After": "15"},
+    body: {
+      status_code: 429,
+      error: {
+        minor_code: 4033,
+        type: "Rate Limit Exceeded",
+        message: "You have reached the maximum rate."
+      }
+    }
+  })
+  e HttpError(res)
+  assert-eq(429, e.status)
+  assert-eq("Rate Limit Exceeded", e.error-type)
+  assert-eq(4033, e.minor-code)
+  assert-eq(15, e.retry-after)
+  assert-eq("alloy: HTTP 429 (Rate Limit Exceeded, code 4033): You have reached the maximum rate.", e.message)
+  assert-eq(429, ::api/error-status(e))
+  assert-eq(429, ::api/error-status(err(e)))
+  assert(is-null(::api/error-status(err("connection refused"))))
+}
+
+test-http-error-redacts-pii-and-secrets
+meta ["test"]
+fn () {
+  res HttpResponse({
+    status: 400,
+    headers: {},
+    body: {
+      status_code: 400,
+      evaluation_token: "S-abc123",
+      entity_token: "P-xyz789",
+      error: {
+        minor_code: 1002,
+        type: "Validation Error",
+        message: "Invalid document_ssn 123-45-6789, EIN 12-3456789, birth_date 1990-01-31, email jane@example.com, phone +1 (512) 555-0199, passport P98765432, header Basic d2Y6c2Vj"
+      },
+      document_ssn: "123-45-6789",
+      document_ein: "12-3456789",
+      birth_date: "1990-01-31",
+      email_address: "jane@example.com",
+      phone_number: "+15125550199",
+      address_line_1: "123 Main St",
+      workflow_secret: "super_secret_value"
+    }
+  })
+  e HttpError(res)
+  assert-eq(1002, e.minor-code, "minor_code stays intact")
+  assert(contains(e.message, "code 1002"), "minor_code stays readable in message")
+  assert(not(contains(e.message, "123-45-6789")), "no SSN in message")
+  assert(not(contains(e.message, "12-3456789")), "no EIN in message")
+  assert(not(contains(e.message, "1990-01-31")), "no DOB in message")
+  assert(not(contains(e.message, "jane@example.com")), "no email in message")
+  assert(not(contains(e.message, "555-0199")), "no phone in message")
+  assert(not(contains(e.message, "P98765432")), "no passport in message")
+  assert(not(contains(e.message, "d2Y6c2Vj")), "no Basic credential in message")
+
+  assert-eq("[redacted]", e.body.document_ssn)
+  assert-eq("[redacted]", e.body.document_ein)
+  assert-eq("[redacted]", e.body.birth_date)
+  assert-eq("[redacted]", e.body.email_address)
+  assert-eq("[redacted]", e.body.phone_number)
+  assert-eq("[redacted]", e.body.address_line_1)
+  assert-eq("[redacted]", e.body.workflow_secret)
+  assert-eq("S-abc123", e.body.evaluation_token, "non-secret resource token preserved")
+  assert-eq("P-xyz789", e.body.entity_token, "non-secret entity token preserved")
+
+  assert-eq("Header Bearer [redacted-credential] failed", ::api/redact-text("Header Bearer eyJhbGciOi.secret.sig failed"))
+}
+
+test-retry-after-and-retryable
+meta ["test"]
+fn () {
+  res HttpResponse({status: 429, headers: {"Retry-After": "12"}, body: "Too Many Requests"})
+  e HttpError(res)
+  assert-eq("alloy: HTTP 429: Too Many Requests", e.message)
+  assert-eq(12, e.retry-after)
+  assert-eq(12, ::api/retry-after(e))
+  assert-eq(12, ::api/retry-after(err(e)))
+  assert-eq(12, ::api/retry-after(res))
+  assert-eq(12, ::api/retry-after({"Retry-After": "12"}))
+  assert-eq(9, ::api/retry-after("9"))
+  assert(is-null(::api/retry-after("soon")))
+
+  for-each([408, 429, 500, 502, 503, 504], (code) {
+    err-item HttpError(HttpResponse({status: code, headers: {}, body: {}}))
+    assert(::api/is-retryable(err-item), `${code} should be retryable`)
+    assert(::api/is-retryable(err(err-item)), `err(${code}) should be retryable`)
+  })
+  for-each([400, 401, 403, 404, 409, 422], (code) {
+    err-item HttpError(HttpResponse({status: code, headers: {}, body: {}}))
+    assert(not(::api/is-retryable(err-item)), `${code} should not be retryable`)
+  })
+  assert(not(::api/is-retryable(null)))
+  assert(not(::api/is-retryable(err("timeout"))))
+}
+
+test-http-error-bytes-body
+meta ["test"]
+fn () {
+  raw Bytes("""{"status_code":401,"error":{"minor_code":4001,"type":"Unauthorized","message":"Invalid workflow credentials"}}""")
+  e HttpError(HttpResponse({status: 401, headers: {}, body: raw}))
+  assert-eq("Unauthorized", e.error-type)
+  assert-eq(4001, e.minor-code)
+  assert-eq("alloy: HTTP 401 (Unauthorized, code 4001): Invalid workflow credentials", e.message)
+}
+
+// ============================================================================
+// Pagination over fake fetchers
+// ============================================================================
+
+test-extract-items-and-next-page
+meta ["test"]
+fn () {
+  // Documented GET /batches/{batch_token}/evaluations body: _embedded.evaluations + _links
+  batch-body {
+    status_code: 200,
+    error: null,
+    _links: {
+      self: {href: "/v1/batches/B-1/evaluations?page=1&per_page=2"},
+      next: {href: "/v1/batches/B-1/evaluations?page=2&per_page=2"},
+      batch: {href: "/v1/batches/B-1"}
+    },
+    _embedded: {evaluations: [{evaluation_token: "S-1"}, {evaluation_token: "S-2"}]},
+    page: 1,
+    per_page: 2
+  }
+
+  assert-eq([{evaluation_token: "S-1"}, {evaluation_token: "S-2"}], ::api/extract-items(batch-body, "evaluations"))
+  assert-eq([], ::api/extract-items(batch-body, "data"), "no undocumented data fallback")
+  assert-eq([{id: "1"}], ::api/extract-items([{id: "1"}], null))
+  assert-eq([{id: "2"}], ::api/extract-items({evaluations: [{id: "2"}]}, "evaluations"))
+  assert-eq([], ::api/extract-items({}, "evaluations"))
+  assert-eq([], ::api/extract-items({_embedded: {}}, "evaluations"))
+
+  assert-eq(2, ::api/next-page(batch-body, 1), "_links.next advances")
+  last-body {
+    _links: {self: {href: "/v1/batches/B-1/evaluations?page=2"}, prev: {href: "/v1/batches/B-1/evaluations?page=1"}},
+    _embedded: {evaluations: [{evaluation_token: "S-3"}]},
+    page: 2,
+    per_page: 2
+  }
+
+  assert(is-null(::api/next-page(last-body, 2)), "no _links.next stops")
+  assert(is-null(::api/next-page({_links: {next: null}}, 1)), "null next stops")
+  assert(is-null(::api/next-page({_links: {next: {href: ""}}}, 1)), "blank href stops")
+  assert(is-null(::api/next-page({has_more: true}, 1)), "undocumented has_more is ignored")
+  assert(is-null(::api/next-page([{id: "1"}], 1)), "bare Vec stops")
+}
+
+batch-body-page fn (page-num: Int): Map {
+  cond {
+    eq(page-num, 1) => {
+      {_links: {self: {href: "p1"}, next: {href: "p2"}}, _embedded: {evaluations: [{id: "e1"}, {id: "e2"}]}, page: 1, per_page: 2}
+    }
+    => { {_links: {self: {href: "p2"}, prev: {href: "p1"}}, _embedded: {evaluations: [{id: "e3"}]}, page: 2, per_page: 2} }
+  }
+}
+
+test-collect-pages-documented-batch-shape
+meta ["test"]
+fn () {
+  fetch (n) {
+    body batch-body-page(n)
+    {items: ::api/extract-items(body, "evaluations"), next-page: ::api/next-page(body, n)}
+  }
+
+  all-items ::api/collect-pages(fetch, 1, 100)
+  assert-eq(["e1", "e2", "e3"], map(all-items, (x) { x.id }))
+}
+
+fake-batch-page fn (page-num: Int): Map {
+  cond {
+    eq(page-num, 1) => { {items: [{id: "e1"}, {id: "e2"}], next-page: 2} }
+    eq(page-num, 2) => { {items: [{id: "e3"}, {id: "e4"}], next-page: 3} }
+    => { {items: [{id: "e5"}], next-page: null} }
+  }
+}
+
+test-collect-pages
+meta ["test"]
+fn () {
+  all-items ::api/collect-pages(fake-batch-page, 1, 100)
+  assert-eq(["e1", "e2", "e3", "e4", "e5"], map(all-items, (x) { x.id }))
+
+  capped ::api/collect-pages(fake-batch-page, 1, 3)
+  assert-eq(["e1", "e2", "e3"], map(capped, (x) { x.id }))
+
+  assert-eq([], ::api/collect-pages(fake-batch-page, 1, 0), "limit 0 stops immediately")
+
+  // Empty page stops even if next-page is set
+  empty-page ::api/collect-pages((n) { {items: [], next-page: add(n, 1)} }, 1, 10)
+  assert-eq([], empty-page)
+
+  // Non-advancing next-page stops instead of looping
+  cycle ::api/collect-pages((n) { {items: [{id: "x"}], next-page: n} }, 1, 10)
+  assert-eq([{id: "x"}], cycle)
+
+  // First Err propagates immediately
+  failed ::api/collect-pages((n) {
+    if(eq(n, 2), err("rate limited"), {items: [{id: "e1"}], next-page: 2})
+  }, 1, 10)
+  assert(is-err(failed), "error on page 2 propagates")
+}

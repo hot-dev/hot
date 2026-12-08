@@ -1,0 +1,219 @@
+::seon::test::fraud ns
+meta ["test"]
+
+::seon ::seon
+::fraud ::seon::fraud
+
+// ============================================================================
+// Constants and top-level re-exports
+// ============================================================================
+
+test-top-level-constants
+meta ["test"] fn () {
+  assert-eq("https://api.seon.io", ::seon/REGIONS.eu)
+  assert-eq("https://api.us-east-1-main.seon.io", ::seon/REGIONS.us)
+  assert-eq("https://api.me-central-1-main.seon.io", ::seon/REGIONS.me)
+  assert-eq("https://api.ap-southeast-1-main.seon.io", ::seon/REGIONS.apac)
+  assert-eq("eu", ::seon/DEFAULT_REGION)
+  assert-eq("APPROVE", ::seon/STATE_APPROVE)
+  assert-eq("REVIEW", ::seon/STATE_REVIEW)
+  assert-eq("DECLINE", ::seon/STATE_DECLINE)
+  assert-eq(["APPROVE", "REVIEW", "DECLINE"], ::seon/STATES)
+}
+
+// ============================================================================
+// Fraud API v2
+// ============================================================================
+
+test-score-request
+meta ["test"] fn () {
+  spec ::fraud/score-request({
+    action_type: "purchase",
+    transaction_id: "ord_1001",
+    email: "buyer@example.com",
+    phone_number: null,
+    ip: "203.0.113.10",
+    config: {ip_api: true, email_api: true, phone_api: null}
+  })
+  assert-eq("POST", spec.method)
+  assert-eq("/SeonRestService/fraud-api/v2/", spec.path)
+  assert-eq({
+    action_type: "purchase",
+    transaction_id: "ord_1001",
+    email: "buyer@example.com",
+    ip: "203.0.113.10",
+    config: {ip_api: true, email_api: true}
+  }, spec.body, "null fields omitted recursively")
+
+  assert(is-err(::fraud/score-request({})), "empty payload errs")
+  assert(is-err(::fraud/score-request({email: null})), "all-null payload errs")
+}
+
+FRAUD_DATA {
+  id: "tx_9f8d7c6b5a4321",
+  seon_id: 123456789,
+  version: "v2.0",
+  state: "REVIEW",
+  fraud_score: 42.5,
+  calculation_time: 54,
+  applied_rules: [
+    {id: "E101", name: "Disposable email domain", score: 25.0, operation: "+"},
+    {id: "I204", name: "VPN detected", score: 17.5, operation: "+"}
+  ],
+  ip_details: {ip: "203.0.113.10", country: "US", vpn: true}
+}
+
+test-parse-result-and-decision-helpers
+meta ["test"] fn () {
+  from-data ::fraud/parse-result(FRAUD_DATA)
+  assert-eq("tx_9f8d7c6b5a4321", from-data.id)
+  assert-eq(123456789, from-data.seon-id)
+  assert-eq("REVIEW", from-data.state)
+  assert-eq(42.5, from-data.fraud-score)
+  assert-eq("v2.0", from-data.version)
+  assert-eq(2, length(from-data.applied-rules))
+  assert-eq(54, from-data.calculation-time)
+
+  // Full envelope parses identically.
+  from-envelope ::fraud/parse-result({success: true, error: {}, data: FRAUD_DATA})
+  assert-eq(from-data, from-envelope)
+
+  // Top-level re-export works identically.
+  assert-eq(from-data, ::seon/parse-result(FRAUD_DATA))
+
+  assert(::fraud/needs-review(FRAUD_DATA))
+  assert(::fraud/needs-review(from-data))
+  assert(not(::fraud/is-approved(FRAUD_DATA)))
+  assert(not(::fraud/is-declined(FRAUD_DATA)))
+
+  assert(::fraud/is-approved({success: true, data: {state: "APPROVE"}}))
+  assert(::fraud/is-declined({state: "DECLINE"}))
+
+  // Garbage input degrades cleanly.
+  empty ::fraud/parse-result("not-a-map")
+  assert(is-null(empty.id))
+  assert(is-null(empty.state))
+  assert-eq([], empty.applied-rules)
+  assert(not(::fraud/is-approved(empty)))
+}
+
+// ============================================================================
+// Label API v2 and batching over fake sender
+// ============================================================================
+
+test-label-transactions-request
+meta ["test"] fn () {
+  spec ::fraud/label-transactions-request([
+    {transaction_id: "txn_1", label: "fraud_detection_fraud"},
+    {transaction-id: "txn_2", label: "aml_marked_as_approved", extra: null}
+  ])
+  assert-eq("PUT", spec.method)
+  assert-eq("/SeonRestService/fraud-api/transaction-label/v2", spec.path)
+  assert-eq({
+    transactions: [
+      {transaction_id: "txn_1", label: "fraud_detection_fraud"},
+      {transaction_id: "txn_2", label: "aml_marked_as_approved"}
+    ]
+  }, spec.body)
+
+  assert(is-err(::fraud/label-transactions-request([])), "empty list errs")
+  assert(is-err(::fraud/label-transactions-request([{label: "fraud_detection_fraud"}])), "missing transaction_id errs")
+  assert(is-err(::fraud/label-transactions-request([{transaction_id: "t1", label: " "}])), "blank label errs")
+  assert(is-err(::fraud/label-transactions-request(["not-a-map"])), "non-map item errs")
+
+  too-many map(range(0, 51), (i) { {transaction_id: `t_${i}`, label: "aml_false_alert"} })
+  over ::fraud/label-transactions-request(too-many)
+  assert(is-err(over), "more than 50 items errs")
+  assert(contains(err-value(over), "50"))
+}
+
+test-chunk-labels-and-label-in-batches
+meta ["test"] fn () {
+  items map(range(0, 5), (i) { {transaction_id: `t_${i}`, label: "aml_false_alert"} })
+  chunks ::fraud/chunk-labels(items, 2)
+  assert-eq([2, 2, 1], map(chunks, length))
+
+  big map(range(0, 120), (i) { {transaction_id: `t_${i}`, label: "aml_false_alert"} })
+  assert-eq([50, 50, 20], map(::fraud/chunk-labels(big), length))
+
+  assert(is-err(::fraud/chunk-labels(items, 0)), "0 batch size errs")
+  assert(is-err(::fraud/chunk-labels(items, 51)), ">50 batch size errs")
+
+  // Fake sender succeeds for all batches.
+  responses ::fraud/label-in-batches((chunk) {
+    spec ::fraud/label-transactions-request(chunk)
+    {count: length(spec.body.transactions), first-id: first(spec.body.transactions).transaction_id}
+  }, items, 2)
+  assert-eq([
+    {count: 2, first-id: "t_0"},
+    {count: 2, first-id: "t_2"},
+    {count: 1, first-id: "t_4"}
+  ], responses)
+
+  // Fake sender fails on second batch -> stops and returns that Err.
+  failed ::fraud/label-in-batches((chunk) {
+    cond {
+      eq(first(chunk).transaction_id, "t_2") => { err("batch 2 failed") }
+      => { {ok: true} }
+    }
+  }, items, 2)
+  assert(is-err(failed))
+  assert-eq("batch 2 failed", err-value(failed))
+
+  assert-eq([], ::fraud/label-in-batches((chunk) { err("should not run") }, [], 2), "empty items returns []")
+}
+
+// ============================================================================
+// Lists API (state-field) and AML API v1
+// ============================================================================
+
+test-set-state-field-request
+meta ["test"] fn () {
+  spec ::fraud/set-state-field-request("ip", "203.0.113.5", "blacklist", {comment: "Confirmed fraud", expire_day: 30, unused: null})
+  assert-eq("PUT", spec.method)
+  assert-eq("/SeonRestService/fraud-api/state-field/v1/", spec.path)
+  assert-eq({
+    data_field: "ip",
+    value: "203.0.113.5",
+    state: "blacklist",
+    comment: "Confirmed fraud",
+    expire_day: 30
+  }, spec.body)
+
+  assert(is-err(::fraud/set-state-field-request("", "1.1.1.1", "blacklist")))
+  assert(is-err(::fraud/set-state-field-request("ip", " ", "blacklist")))
+  assert(is-err(::fraud/set-state-field-request("ip", "1.1.1.1", "")))
+}
+
+test-aml-requests
+meta ["test"] fn () {
+  person ::fraud/screen-aml-request({
+    user_fullname: "Jane Doe",
+    user_dob: "1985-04-12",
+    user_country: "US",
+    user_id: null,
+    config: {aml: {version: "v1", type: "PERSON", fuzzy_enabled: true}}
+  })
+  assert-eq("POST", person.method)
+  assert-eq("/SeonRestService/aml-api/v1", person.path)
+  assert-eq("Jane Doe", person.body.user_fullname)
+  assert(is-null(get(person.body, "user_id")), "null user_id dropped")
+
+  assert(is-err(::fraud/screen-aml-request({user_country: "US"})), "user_fullname required")
+  assert(is-err(::fraud/screen-aml-request({user_fullname: "  "})), "blank user_fullname errs")
+
+  entity ::fraud/screen-aml-entity-request({entity_name: "Acme Holdings Ltd", country: "GB", reg_no: null})
+  assert-eq("POST", entity.method)
+  assert-eq("/SeonRestService/aml-api/entity/v1", entity.path)
+  assert-eq({entity_name: "Acme Holdings Ltd", country: "GB"}, entity.body)
+  assert(is-err(::fraud/screen-aml-entity-request({})), "empty entity payload errs")
+}
+
+test-wrappers-validate-before-network
+meta ["test"] fn () {
+  assert(is-err(::fraud/score({}, {api-key: "unused"})), "empty score payload errs before network")
+  assert(is-err(::fraud/score({ip: "1.1.1.1"}, {api-key: ""})), "blank api-key errs")
+  assert(is-err(::fraud/label-transactions([], {api-key: "unused"})), "empty labels errs before network")
+  assert(is-err(::fraud/screen-aml({}, {api-key: "unused"})), "missing user_fullname errs before network")
+  assert(is-err(::fraud/set-state-field("", "1.1.1.1", "blacklist", {}, {api-key: "unused"})), "blank field errs before network")
+}

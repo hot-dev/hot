@@ -1,0 +1,165 @@
+::snowflake::test::rows ns
+meta ["test"]
+
+::hex ::hot::hex
+::rows ::snowflake::rows
+
+// ============================================================================
+// Parameter binding builders
+// ============================================================================
+
+test-bind-value-inferred-and-explicit
+meta ["test"] fn () {
+    assert-eq({type: "TEXT", value: null}, ::rows/bind-value(null))
+    assert-eq({type: "BOOLEAN", value: "true"}, ::rows/bind-value(true))
+    assert-eq({type: "BOOLEAN", value: "false"}, ::rows/bind-value(false))
+    assert-eq({type: "FIXED", value: "42"}, ::rows/bind-value(42))
+    assert-eq({type: "FIXED", value: "-7"}, ::rows/bind-value(-7))
+    assert-eq({type: "REAL", value: "3.14"}, ::rows/bind-value(3.14))
+    assert-eq({type: "TEXT", value: "hello"}, ::rows/bind-value("hello"))
+    assert-eq({type: "BINARY", value: "deadbeef"}, ::rows/bind-value(::hex/decode("deadbeef")))
+
+    // Map / Vec serialize to JSON text by default
+    m-bind ::rows/bind-value({env: "prod"})
+    assert-eq("TEXT", m-bind.type)
+    assert-eq({env: "prod"}, from-json(m-bind.value))
+
+    // Already-typed binding map passes through normalized
+    assert-eq({type: "DATE", value: "1704067200000"}, ::rows/bind-value({type: "date", value: 1704067200000}))
+
+    // Explicit 2-arity bind-value supports all Snowflake binding types
+    assert-eq({type: "TIMESTAMP_NTZ", value: "1704067200000000000"}, ::rows/bind-value("timestamp_ntz", "1704067200000000000"))
+    assert-eq({type: "VARIANT", value: "{\"k\":1}"}, ::rows/bind-value("VARIANT", {k: 1}))
+    assert-eq({type: "FIXED", value: null}, ::rows/bind-value("FIXED", null))
+    assert(is-err(::rows/bind-value("BOGUS_TYPE", "x")))
+}
+
+test-bindings-positional-and-map
+meta ["test"] fn () {
+    assert-eq({}, ::rows/bindings(null))
+    assert-eq({}, ::rows/bindings([]))
+    assert-eq({}, ::rows/bindings({}))
+
+    pos ::rows/bindings([
+        "alice",
+        100,
+        19.95,
+        true,
+        null,
+        ::rows/bind-value("DATE", "1704067200000")
+    ])
+    assert-eq({
+        "1": {type: "TEXT", value: "alice"},
+        "2": {type: "FIXED", value: "100"},
+        "3": {type: "REAL", value: "19.95"},
+        "4": {type: "BOOLEAN", value: "true"},
+        "5": {type: "TEXT", value: null},
+        "6": {type: "DATE", value: "1704067200000"}
+    }, pos)
+
+    mapped ::rows/bindings({
+        "1": "US",
+        "2": {type: "FIXED", value: "99"}
+    })
+    assert-eq({
+        "1": {type: "TEXT", value: "US"},
+        "2": {type: "FIXED", value: "99"}
+    }, mapped)
+
+    assert(is-err(::rows/bindings("not-a-vec-or-map")))
+}
+
+// ============================================================================
+// Cell & row type decoding
+// ============================================================================
+
+test-decode-cell-all-snowflake-types
+meta ["test"] fn () {
+    // fixed scale 0 -> Int
+    assert-eq(42, ::rows/decode-cell("42", {name: "ID", type: "fixed", scale: 0}))
+    assert-eq(-100, ::rows/decode-cell("-100", {name: "DELTA", type: "FIXED", scale: 0}))
+    assert-eq(0, ::rows/decode-cell("0", {name: "ZERO", type: "fixed", scale: 0}))
+
+    // 38-digit NUMBER(38,0) exceeding 64-bit Int falls back safely to Str without erroring
+    huge "99999999999999999999999999999999999999"
+    assert-eq(huge, ::rows/decode-cell(huge, {name: "BIG_NUM", type: "fixed", scale: 0}))
+
+    // fixed scale > 0 -> Dec
+    assert-eq(19.95, ::rows/decode-cell("19.95", {name: "PRICE", type: "fixed", scale: 2}))
+    assert-eq(-0.25, ::rows/decode-cell("-0.25", {name: "ADJ", type: "FIXED", scale: "2"}))
+
+    // real -> Dec (and safe fallback for NaN)
+    assert-eq(3.14159, ::rows/decode-cell("3.14159", {name: "PI", type: "real"}))
+    assert-eq("NaN", ::rows/decode-cell("NaN", {name: "PI", type: "real"}))
+
+    // boolean -> Bool
+    assert-eq(true, ::rows/decode-cell("true", {name: "OK", type: "boolean"}))
+    assert-eq(true, ::rows/decode-cell("TRUE", {name: "OK", type: "BOOLEAN"}))
+    assert-eq(true, ::rows/decode-cell("1", {name: "OK", type: "boolean"}))
+    assert-eq(false, ::rows/decode-cell("false", {name: "OK", type: "boolean"}))
+    assert-eq(false, ::rows/decode-cell("0", {name: "OK", type: "boolean"}))
+    assert-eq(true, ::rows/decode-cell(true, {name: "OK", type: "boolean"}))
+
+    // variant / object / array -> JSON parsed
+    assert-eq({tier: "enterprise", seats: 25}, ::rows/decode-cell("{\"tier\":\"enterprise\",\"seats\":25}", {name: "OBJ", type: "object"}))
+    assert-eq([1, 2, 3], ::rows/decode-cell("[1, 2, 3]", {name: "TAGS", type: "array"}))
+    assert-eq({nested: [true, null]}, ::rows/decode-cell("{\"nested\":[true,null]}", {name: "VAR", type: "variant"}))
+    assert-eq("not-json", ::rows/decode-cell("not-json", {name: "VAR", type: "variant"}))
+
+    // text, temporal & binary preserved losslessly
+    assert-eq("hello", ::rows/decode-cell("hello", {name: "S", type: "text"}))
+    assert-eq("19723", ::rows/decode-cell("19723", {name: "D", type: "date"}))
+    assert-eq("1704067200.000000000", ::rows/decode-cell("1704067200.000000000", {name: "TS", type: "timestamp_ntz"}))
+    assert-eq("deadbeef", ::rows/decode-cell("deadbeef", {name: "BIN", type: "binary"}))
+
+    // null stays null regardless of column type
+    assert(is-null(::rows/decode-cell(null, {name: "ID", type: "fixed", scale: 0})))
+    assert(is-null(::rows/decode-cell(null, {name: "PRICE", type: "fixed", scale: 2})))
+    assert(is-null(::rows/decode-cell(null, {name: "OK", type: "boolean"})))
+    assert(is-null(::rows/decode-cell(null, {name: "META", type: "variant"})))
+}
+
+test-decode-rows-and-partition-count
+meta ["test"] fn () {
+    response {
+        resultSetMetaData: {
+            numRows: 2,
+            format: "jsonv2",
+            rowType: [
+                {name: "ID", type: "fixed", scale: 0, nullable: false},
+                {name: "AMOUNT", type: "fixed", scale: 2, nullable: true},
+                {name: "RATIO", type: "real", nullable: true},
+                {name: "ACTIVE", type: "boolean", nullable: false},
+                {name: "NAME", type: "text", nullable: true},
+                {name: "META", type: "variant", nullable: true}
+            ],
+            partitionInfo: [{rowCount: 2, uncompressedSize: 120}]
+        },
+        data: [
+            ["101", "49.99", "0.75", "true", "Ada", "{\"role\":\"admin\"}"],
+            ["102", null, null, "0", null, null]
+        ]
+    }
+
+    assert-eq(1, ::rows/partition-count(response))
+    assert-eq(6, length(::rows/row-type(response)))
+
+    rows ::rows/decode-rows(response)
+    assert-eq([
+        {ID: 101, AMOUNT: 49.99, RATIO: 0.75, ACTIVE: true, NAME: "Ada", META: {role: "admin"}},
+        {ID: 102, AMOUNT: null, RATIO: null, ACTIVE: false, NAME: null, META: null}
+    ], rows)
+
+    // 2-arity accepts resultSetMetaData or raw rowType Vec
+    assert-eq(rows, ::rows/decode-rows(response.resultSetMetaData, response.data))
+    assert-eq(rows, ::rows/decode-rows(response.resultSetMetaData.rowType, response.data))
+    assert-eq([], ::rows/decode-rows(response.resultSetMetaData, []))
+    assert-eq([], ::rows/decode-rows(response.resultSetMetaData, null))
+
+    // Short rows fill trailing missing columns with null
+    short ::rows/decode-row(
+        [{name: "A", type: "fixed", scale: 0}, {name: "B", type: "text"}],
+        ["7"]
+    )
+    assert-eq({A: 7, B: null}, short)
+}

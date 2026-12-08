@@ -404,8 +404,8 @@ event
 meta {
     doc: """
     The routing fields of a webhook body: `{webhook_type, webhook_code,
-    item_id, environment, error}` (null for absent ones). Call after
-    verifying.
+    item_id, identity_verification_id, screening_id, entity_screening_id,
+    environment, error}` (null for absent ones). Call after verifying.
 
     **Example**
 
@@ -423,6 +423,9 @@ fn (request: Map): Map {
     webhook_type: pick("webhook_type"),
     webhook_code: pick("webhook_code"),
     item_id: pick("item_id"),
+    identity_verification_id: pick("identity_verification_id"),
+    screening_id: pick("screening_id"),
+    entity_screening_id: pick("entity_screening_id"),
     environment: pick("environment"),
     error: pick("error")
   }

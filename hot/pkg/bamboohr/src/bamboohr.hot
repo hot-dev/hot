@@ -1,0 +1,305 @@
+::bamboohr ns
+meta {
+    doc: """
+    BambooHR REST API v1 bindings for Hot.
+
+    - `::bamboohr::employees` reads the employee directory, fetches individual
+      employee profiles, tracks incremental changes (`GET /employees/changed`),
+      reads historical tables (`jobInfo`, `employmentStatus`, `compensation`,
+      and custom tables), and creates or updates employees
+    - `::bamboohr::reports` executes saved company reports (`GET /reports/{id}`)
+      and ad-hoc custom JSON reports (`POST /reports/custom`)
+    - `::bamboohr::webhooks` verifies `X-BambooHR-Signature` and
+      `X-BambooHR-Timestamp` with replay-window enforcement, normalizes webhook
+      events, computes PII-free deduplication keys, and manages `/webhooks`
+    - `::bamboohr::api` provides Basic auth (`{api-key}:x`), per-call
+      credential resolution, PII-redacted `HttpError` coercion, pagination
+      helpers, and the `call` escape hatch
+
+    **Setup**: context variables
+    - `bamboohr.api.key`: BambooHR API key (from your BambooHR user menu ->
+      API Keys)
+    - `bamboohr.subdomain`: your BambooHR company subdomain (e.g. `"acme"` for
+      `acme.bamboohr.com`)
+    - `bamboohr.base.url`: optional custom gateway URL override
+    - `bamboohr.webhook.secret`: webhook `privateKey` returned once on creation
+
+    **Quick start**
+
+    ```hot
+    ::bhr ::bamboohr
+
+    dir ::bhr/directory()
+    emp ::bhr/get-employee("123", ::bhr/FIELDS_BASIC)
+    jobs ::bhr/get-table("123", ::bhr/TABLE_JOB_INFO)
+    report ::bhr/run-custom-report(::bhr/FIELDS_EMPLOYMENT, {onlyCurrent: true})
+    ```
+    """
+}
+
+BASE_URL_TEMPLATE
+meta {
+    doc: """
+    BambooHR REST API v1 gateway URL template.
+
+    **Example**
+
+    ```hot
+    ::bamboohr/BASE_URL_TEMPLATE  // "https://api.bamboohr.com/api/gateway.php/{subdomain}/v1"
+    ```
+    """
+}
+"https://api.bamboohr.com/api/gateway.php/{subdomain}/v1"
+
+// ---------------------------------------------------------------------------
+// Employee field presets
+// ---------------------------------------------------------------------------
+
+FIELDS_BASIC
+meta {
+    doc: """
+    Common core directory and profile field aliases for `get-employee` and
+    `run-custom-report`.
+
+    **Example**
+
+    ```hot
+    ::bamboohr/get-employee("123", ::bamboohr/FIELDS_BASIC)
+    ```
+    """
+}
+[
+  "firstName",
+  "lastName",
+  "displayName",
+  "workEmail",
+  "jobTitle",
+  "department",
+  "division",
+  "location",
+  "status"
+]
+
+FIELDS_EMPLOYMENT
+meta {
+    doc: """
+    Employment lifecycle, reporting hierarchy, and tenure field aliases for
+    `get-employee` and `run-custom-report`.
+
+    **Example**
+
+    ```hot
+    ::bamboohr/run-custom-report(::bamboohr/FIELDS_EMPLOYMENT, {onlyCurrent: true})
+    ```
+    """
+}
+[
+  "firstName",
+  "lastName",
+  "workEmail",
+  "jobTitle",
+  "department",
+  "division",
+  "location",
+  "supervisor",
+  "supervisorId",
+  "supervisorEmail",
+  "hireDate",
+  "terminationDate",
+  "employmentHistoryStatus",
+  "status",
+  "employeeNumber"
+]
+
+FIELDS_CONTACT
+meta {
+    doc: """
+    Employee contact and mailing address field aliases. Contains PII (email,
+    phone, home address); do not log raw records.
+
+    **Example**
+
+    ```hot
+    ::bamboohr/get-employee("123", ::bamboohr/FIELDS_CONTACT)
+    ```
+    """
+}
+[
+  "firstName",
+  "lastName",
+  "workEmail",
+  "homeEmail",
+  "workPhone",
+  "mobilePhone",
+  "homePhone",
+  "address1",
+  "address2",
+  "city",
+  "state",
+  "zipcode",
+  "country"
+]
+
+FIELDS_COMPENSATION
+meta {
+    doc: """
+    Compensation field aliases (sensitive payroll data; requires API user
+    compensation permissions).
+
+    **Example**
+
+    ```hot
+    ::bamboohr/get-employee("123", ::bamboohr/FIELDS_COMPENSATION)
+    ```
+    """
+}
+[
+  "firstName",
+  "lastName",
+  "payRate",
+  "payType",
+  "payPer",
+  "payGroup",
+  "payChangeReason",
+  "flsaCode"
+]
+
+// ---------------------------------------------------------------------------
+// Standard tabular data table names
+// ---------------------------------------------------------------------------
+
+TABLE_JOB_INFO
+meta {
+    doc: """
+    BambooHR Job Information history table name (`"jobInfo"`).
+
+    **Example**
+
+    ```hot
+    ::bamboohr/get-table("123", ::bamboohr/TABLE_JOB_INFO)
+    ```
+    """
+}
+"jobInfo"
+
+TABLE_EMPLOYMENT_STATUS
+meta {
+    doc: """
+    BambooHR Employment Status history table name (`"employmentStatus"`).
+
+    **Example**
+
+    ```hot
+    ::bamboohr/get-table("123", ::bamboohr/TABLE_EMPLOYMENT_STATUS)
+    ```
+    """
+}
+"employmentStatus"
+
+TABLE_COMPENSATION
+meta {
+    doc: """
+    BambooHR Compensation history table name (`"compensation"`).
+
+    **Example**
+
+    ```hot
+    ::bamboohr/get-table("123", ::bamboohr/TABLE_COMPENSATION)
+    ```
+    """
+}
+"compensation"
+
+TABLE_DEPENDENTS
+meta {
+    doc: """
+    BambooHR Dependents table name (`"dependents"`).
+
+    **Example**
+
+    ```hot
+    ::bamboohr/get-table("123", ::bamboohr/TABLE_DEPENDENTS)
+    ```
+    """
+}
+"dependents"
+
+TABLE_EMERGENCY_CONTACTS
+meta {
+    doc: """
+    BambooHR Emergency Contacts table name (`"emergencyContacts"`).
+
+    **Example**
+
+    ```hot
+    ::bamboohr/get-table("123", ::bamboohr/TABLE_EMERGENCY_CONTACTS)
+    ```
+    """
+}
+"emergencyContacts"
+
+TABLE_EDUCATION
+meta {
+    doc: """
+    BambooHR Education table name (`"education"`).
+
+    **Example**
+
+    ```hot
+    ::bamboohr/get-table("123", ::bamboohr/TABLE_EDUCATION)
+    ```
+    """
+}
+"education"
+
+TABLES
+meta {
+    doc: """
+    Map of standard BambooHR historical table names keyed by kebab-case symbol.
+
+    **Example**
+
+    ```hot
+    ::bamboohr/TABLES.job-info  // "jobInfo"
+    ```
+    """
+}
+{
+  job-info: TABLE_JOB_INFO,
+  employment-status: TABLE_EMPLOYMENT_STATUS,
+  compensation: TABLE_COMPENSATION,
+  dependents: TABLE_DEPENDENTS,
+  emergency-contacts: TABLE_EMERGENCY_CONTACTS,
+  education: TABLE_EDUCATION
+}
+
+// ---------------------------------------------------------------------------
+// Top-level re-exports
+// ---------------------------------------------------------------------------
+
+HttpError ::bamboohr::api/HttpError
+RequestOptions ::bamboohr::api/RequestOptions
+call ::bamboohr::api/call
+is-retryable ::bamboohr::api/is-retryable
+retry-after ::bamboohr::api/retry-after
+
+directory ::bamboohr::employees/directory
+get-employee ::bamboohr::employees/get-employee
+changed-employees ::bamboohr::employees/changed-employees
+get-table ::bamboohr::employees/get-table
+changed-table ::bamboohr::employees/changed-table
+create-employee ::bamboohr::employees/create-employee
+update-employee ::bamboohr::employees/update-employee
+
+get-report ::bamboohr::reports/get-report
+run-custom-report ::bamboohr::reports/run-custom-report
+
+verify-request ::bamboohr::webhooks/verify-request
+construct-event ::bamboohr::webhooks/construct-event
+parse-event ::bamboohr::webhooks/parse-event
+dedupe-key ::bamboohr::webhooks/dedupe-key
+list-webhooks ::bamboohr::webhooks/list-webhooks
+get-webhook ::bamboohr::webhooks/get-webhook
+create-webhook ::bamboohr::webhooks/create-webhook
+update-webhook ::bamboohr::webhooks/update-webhook
+delete-webhook ::bamboohr::webhooks/delete-webhook

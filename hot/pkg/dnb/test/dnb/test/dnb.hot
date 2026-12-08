@@ -1,0 +1,837 @@
+::dnb::test ns
+meta ["test"]
+
+// Hermetic unit tests: no network calls.
+
+::api ::dnb::api
+::ctx ::hot::ctx
+::dnb ::dnb
+::entities ::dnb::entities
+::time ::hot::time
+
+HttpError ::dnb::api/HttpError
+HttpResponse ::hot::http/HttpResponse
+RequestOptions ::dnb::api/RequestOptions
+
+BLANK {access-token: ""}
+
+CTX_TOKEN {
+  "dnb.access.token": "tok_ctx_123",
+  "dnb.client.id": "cid_ctx",
+  "dnb.client.secret": "csec_ctx"
+}
+
+CTX_CLIENT {
+  "dnb.client.id": "cid_ctx",
+  "dnb.client.secret": "csec_ctx"
+}
+
+refused fn (result: Result, key: Str): Bool {
+  and(is-err(result), contains(err-message(result), key), contains(err-message(result), "blank or null"))
+}
+
+// ============================================================================
+// Constants & top-level exports
+// ============================================================================
+
+test-constants-and-top-level-exports
+meta ["test"] fn () {
+  assert-eq("https://plus.dnb.com", ::dnb/BASE_URL)
+  assert-eq("https://plus.dnb.com/v3/token", ::dnb/TOKEN_URL)
+  assert-eq(50, ::dnb/DEFAULT_PAGE_SIZE)
+  assert-eq("companyinfo_L1_v1", ::dnb/DATA_BLOCKS.company-info-l1)
+  assert-eq("companyinfo_L2_v1", ::dnb/DATA_BLOCKS.company-info)
+  assert-eq("hierarchyconnections_L1_v1", ::dnb/DATA_BLOCKS.hierarchy)
+  assert-eq("principalscontacts_L1_v2", ::dnb/DATA_BLOCKS.principals)
+  assert-eq("companyfinancials_L2_v1", ::dnb/DATA_BLOCKS.financials)
+  assert-eq("ownershipinsight_L1_v1", ::dnb/DATA_BLOCKS.ownership-insight)
+
+  assert-eq("804735132", ::dnb/normalize-duns("80-473-5132"))
+  assert(refused(::dnb/call("GET", "/v1/monitoring/registrations", {}, BLANK), "access-token"))
+  assert(refused(::dnb/cleanse-match({name: "Acme"}, BLANK), "access-token"))
+  assert(refused(::dnb/get-data-blocks("804735132", {blockIDs: ["companyinfo_L2_v1"]}, BLANK), "access-token"))
+  assert(refused(::dnb/get-beneficial-ownership("804735132", {}, BLANK), "access-token"))
+  assert(refused(::dnb/search-criteria({searchTerm: "Acme"}, BLANK), "access-token"))
+  assert(refused(::dnb/search-all-criteria({searchTerm: "Acme"}, 5, BLANK), "access-token"))
+  assert(refused(::dnb/list-monitoring-registrations({}, BLANK), "access-token"))
+  assert(refused(::dnb/get-monitoring-notifications("ref-1", {}, BLANK), "access-token"))
+}
+
+// ============================================================================
+// Auth resolution & security invariants
+// ============================================================================
+
+test-resolve-from-ctx-access-token
+meta ["test"] fn () {
+  cfg ::api/resolve-from({}, CTX_TOKEN)
+  assert-eq("access-token", cfg.flow)
+  assert-eq("tok_ctx_123", cfg.access-token)
+  assert-eq(::dnb/BASE_URL, cfg.base-url)
+  assert-eq(::dnb/TOKEN_URL, cfg.token-url)
+}
+
+test-resolve-from-ctx-client-credentials
+meta ["test"] fn () {
+  cfg ::api/resolve-from({}, CTX_CLIENT)
+  assert-eq("client-credentials", cfg.flow)
+  assert-eq("cid_ctx", cfg.client-id)
+  assert-eq("csec_ctx", cfg.client-secret)
+  assert-eq("https://plus.dnb.com", cfg.base-url)
+  assert-eq("https://plus.dnb.com/v3/token", cfg.token-url)
+
+  custom-ctx {
+    "dnb.client.id": "cid_ctx",
+    "dnb.client.secret": "csec_ctx",
+    "dnb.base.url": "https://dnb-proxy.example.com/",
+    "dnb.token.url": "https://plus.dnb.com/v2/token/"
+  }
+
+  custom ::api/resolve-from({}, custom-ctx)
+  assert-eq("https://dnb-proxy.example.com", custom.base-url)
+  assert-eq("https://plus.dnb.com/v2/token", custom.token-url)
+}
+
+test-resolve-from-opts-replaces-ctx-identity
+meta ["test"] fn () {
+  cfg ::api/resolve-from({client-id: "cid_tenant", client-secret: "sec_tenant"}, CTX_TOKEN)
+  assert-eq("client-credentials", cfg.flow)
+  assert-eq("cid_tenant", cfg.client-id)
+  assert-eq("sec_tenant", cfg.client-secret)
+  assert(is-null(cfg.access-token), "ctx access token is not mixed in")
+
+  tok-alias ::api/resolve-from({token: "tok_alias"}, CTX_CLIENT)
+  assert-eq("access-token", tok-alias.flow)
+  assert-eq("tok_alias", tok-alias.access-token)
+
+  // Per-call credentials never inherit a custom ctx base-url (prevents secret bleed across hosts)
+  isolated ::api/resolve-from(
+    {access-token: "tok_tenant"},
+    {"dnb.base.url": "https://other.example.com", "dnb.token.url": "https://other.example.com/v2/token"}
+  )
+  assert-eq(::dnb/BASE_URL, isolated.base-url)
+  assert-eq(::dnb/TOKEN_URL, isolated.token-url)
+}
+
+test-resolve-from-no-mixing-partial-opts-with-ctx
+meta ["test"] fn () {
+  id-only ::api/resolve-from({client-id: "cid_tenant"}, CTX_CLIENT)
+  assert(is-err(id-only))
+  assert(contains(err-message(id-only), "client-secret"))
+
+  secret-only ::api/resolve-from({client-secret: "sec_tenant"}, CTX_CLIENT)
+  assert(is-err(secret-only))
+  assert(contains(err-message(secret-only), "client-id"))
+}
+
+test-resolve-from-blank-or-null-opts-never-fall-back
+meta ["test"] fn () {
+  assert(refused(::api/resolve-from({access-token: ""}, CTX_TOKEN), "access-token"))
+  assert(refused(::api/resolve-from({access-token: null}, CTX_TOKEN), "access-token"))
+  assert(refused(::api/resolve-from({token: "   "}, CTX_TOKEN), "token"))
+  assert(refused(::api/resolve-from({client-id: ""}, CTX_CLIENT), "client-id"))
+  assert(refused(::api/resolve-from({client-id: "c", client-secret: null}, CTX_CLIENT), "client-secret"))
+  assert(refused(::api/resolve-from({base-url: ""}, CTX_TOKEN), "base-url"))
+  assert(refused(::api/resolve-from({token-url: null}, CTX_CLIENT), "token-url"))
+}
+
+test-resolve-from-per-call-url-requires-per-call-credentials
+meta ["test"] fn () {
+  base-only ::api/resolve-from({base-url: "https://proxy.example.com"}, CTX_TOKEN)
+  assert(is-err(base-only))
+  assert(contains(err-message(base-only), "base-url"))
+  assert(contains(err-message(base-only), "per-call credentials"))
+
+  tok-url-only ::api/resolve-from({token-url: "https://plus.dnb.com/v2/token"}, CTX_CLIENT)
+  assert(is-err(tok-url-only))
+  assert(contains(err-message(tok-url-only), "token-url"))
+
+  // With per-call credentials, custom base-url succeeds and derives /v3/token
+  proxy ::api/resolve-from({client-id: "id", client-secret: "sec", base-url: "https://proxy.example.com/"}, CTX_TOKEN)
+  assert-eq("https://proxy.example.com", proxy.base-url)
+  assert-eq("https://proxy.example.com/v3/token", proxy.token-url)
+
+  explicit ::api/resolve-from(
+    {client-id: "cid", client-secret: "sec", base-url: "https://proxy.example", token-url: "https://auth.example/v2/token/"},
+    {}
+  )
+  assert-eq("https://proxy.example", explicit.base-url)
+  assert-eq("https://auth.example/v2/token", explicit.token-url)
+}
+
+test-resolve-from-missing-ctx-credentials
+meta ["test"] fn () {
+  none ::api/resolve-from({}, {})
+  assert(is-err(none))
+  assert(contains(err-message(none), "no credentials configured"))
+
+  only-id ::api/resolve-from({}, {"dnb.client.id": "cid"})
+  assert(is-err(only-id))
+  assert(contains(err-message(only-id), "dnb.client.secret"))
+
+  only-sec ::api/resolve-from({}, {"dnb.client.secret": "sec"})
+  assert(is-err(only-sec))
+  assert(contains(err-message(only-sec), "dnb.client.id"))
+}
+
+test-resolve-never-writes-opts-to-ctx
+meta ["test"] fn () {
+  cfg ::api/resolve(RequestOptions({access-token: "tok_ephemeral_1", base-url: "https://proxy.example.com"}))
+  assert-eq("tok_ephemeral_1", cfg.access-token)
+  assert-eq("https://proxy.example.com", cfg.base-url)
+  assert(ne("tok_ephemeral_1", ::ctx/get("dnb.access.token")))
+  assert(ne("https://proxy.example.com", ::ctx/get("dnb.base.url")))
+}
+
+test-url-and-basic-auth-helpers
+meta ["test"] fn () {
+  assert-eq("https://plus.dnb.com", ::api/normalize-url("  https://plus.dnb.com/// "))
+  assert-eq("https://plus.dnb.com", ::api/normalize-url("plus.dnb.com/"))
+  assert-eq("http://localhost:8080", ::api/normalize-url("http://localhost:8080/"))
+  assert-eq("https://plus.dnb.com/v3/token", ::api/derive-token-url("https://plus.dnb.com"))
+  assert-eq("https://custom.example.com/v3/token", ::api/derive-token-url("https://custom.example.com/"))
+  assert-eq("Basic a2V5OnNlY3JldA==", ::api/basic-auth-header("key", "secret"))
+}
+
+// ============================================================================
+// OAuth 2.0 /v3/token exchange & per-run token cache
+// ============================================================================
+
+test-build-token-request-uses-basic-auth-and-json
+meta ["test"] fn () {
+  creds ::api/resolve-from({client-id: "key", client-secret: "secret"}, {})
+  req ::api/build-token-request(creds)
+  assert-eq("POST", req.method)
+  assert-eq("https://plus.dnb.com/v3/token", req.url)
+  assert-eq("Basic a2V5OnNlY3JldA==", get(req.headers, "Authorization"))
+  assert-eq("application/json", get(req.headers, "Content-Type"))
+  assert-eq("application/json", get(req.headers, "Accept"))
+  assert-eq({grant_type: "client_credentials"}, from-json(req.body))
+}
+
+test-parse-token-response-and-expiry-variants
+meta ["test"] fn () {
+  // Standard D&B Direct+ response with integer expiresIn
+  ok-int ::api/parse-token-response(
+    HttpResponse({status: 200, headers: {}, body: {access_token: "dnb_tok_1", expiresIn: 86400}}),
+    1000
+  )
+  assert-eq("dnb_tok_1", ok-int.token)
+  assert-eq(87340, ok-int.expires-at)
+  assert-eq("Bearer", ok-int.token-type)
+
+  // D&B Direct+ response with string expiresIn
+  ok-str ::api/parse-token-response(
+    HttpResponse({status: 200, headers: {}, body: {access_token: "dnb_tok_2", expiresIn: "3600"}}),
+    1000
+  )
+  assert-eq(4540, ok-str.expires-at)
+
+  // Standard OAuth expires_in
+  ok-oauth ::api/parse-token-response(
+    HttpResponse({status: 200, headers: {}, body: {access_token: "dnb_tok_3", expires_in: 1800, token_type: "Bearer"}}),
+    1000
+  )
+  assert-eq(2740, ok-oauth.expires-at)
+
+  // RFC 3339 expirationDateTime
+  ok-iso ::api/parse-token-response(
+    HttpResponse({status: 200, headers: {}, body: {access_token: "dnb_tok_4", expirationDateTime: "2026-11-01T10:00:00Z"}}),
+    1000
+  )
+  assert-eq(1793527140, ok-iso.expires-at)
+
+  // Fallback default TTL (86400 - 60)
+  no-expiry ::api/parse-token-response(
+    HttpResponse({status: 200, headers: {}, body: {access_token: "dnb_tok_5"}}),
+    2000
+  )
+  assert-eq(88340, no-expiry.expires-at)
+
+  // JSON string body
+  ok-json-str ::api/parse-token-response(
+    HttpResponse({status: 200, headers: {}, body: "{\"access_token\":\"dnb_tok_str\",\"expiresIn\":7200}"}),
+    1000
+  )
+  assert-eq("dnb_tok_str", ok-json-str.token)
+  assert-eq(8140, ok-json-str.expires-at)
+
+  // Missing access_token
+  missing ::api/parse-token-response(HttpResponse({status: 200, headers: {}, body: {expiresIn: 86400}}), 1000)
+  assert(is-err(missing))
+
+  // 401 D&B error envelope
+  denied ::api/parse-token-response(HttpResponse({
+    status: 401,
+    headers: {},
+    body: {error: {errorCode: "00040", errorMessage: "Invalid consumer credentials"}}
+  }), 1000)
+  assert(is-err(denied))
+  assert-eq(401, ::api/error-status(denied))
+  assert-eq("00040", err-value(denied).error-code)
+  assert(contains(err-value(denied).message, "[00040] Invalid consumer credentials"))
+}
+
+test-token-cache-isolated-per-tenant
+meta ["test"] fn () {
+  tenant-a {client-id: "dnb_key_a", client-secret: "dnb_secret_a"}
+  tenant-b {client-id: "dnb_key_b", client-secret: "dnb_secret_b"}
+  creds-a ::api/resolve-from(tenant-a, {})
+  creds-b ::api/resolve-from(tenant-b, {})
+  fp-a ::api/token-fingerprint(creds-a)
+  fp-b ::api/token-fingerprint(creds-b)
+  assert-eq(64, length(fp-a))
+  assert(ne(fp-a, fp-b))
+  assert(not(contains(fp-a, "dnb_secret_a")), "fingerprint never holds raw secret")
+  assert(not(contains(::api/cache-key(fp-a), "dnb_secret_a")))
+
+  future add(::time/epoch-seconds(), 600)
+  ::ctx/set-secret(::api/cache-key(fp-a), {fingerprint: fp-a, expires-at: future, token: "cached_tok_a"})
+  ::ctx/set-secret(::api/cache-key(fp-b), {fingerprint: fp-b, expires-at: future, token: "cached_tok_b"})
+
+  assert-eq("cached_tok_a", ::api/access-token(creds-a))
+  assert-eq("cached_tok_b", ::api/access-token(creds-b))
+
+  ::api/invalidate(tenant-a)
+  assert(is-null(::ctx/get(::api/cache-key(fp-a))))
+  assert(is-some(::ctx/get(::api/cache-key(fp-b))), "invalidate only drops tenant-a")
+  ::api/invalidate(tenant-b)
+}
+
+test-cached-token-expiry-and-mismatch
+meta ["test"] fn () {
+  entry {fingerprint: "fp1", expires-at: 2000, token: "tok_1"}
+  assert-eq("tok_1", ::api/cached-token(entry, "fp1", 1999))
+  assert(is-null(::api/cached-token(entry, "fp1", 2000)), "at expiry is stale")
+  assert(is-null(::api/cached-token(entry, "fp1", 2500)), "after expiry is stale")
+  assert(is-null(::api/cached-token(entry, "fp2", 1500)), "wrong fingerprint")
+  assert(is-null(::api/cached-token(null, "fp1", 1500)))
+}
+
+// ============================================================================
+// Bodies, queries, path segments, and request building
+// ============================================================================
+
+test-compact-drops-nulls-recursively
+meta ["test"] fn () {
+  input {
+    searchTerm: "Acme",
+    postalCode: null,
+    isOutOfBusiness: false,
+    pageNumber: 0,
+    customerReference: "",
+    nested: {keep: 1, drop: null},
+    items: [{a: 1, b: null}, null, {c: ""}]
+  }
+
+  assert-eq({
+    searchTerm: "Acme",
+    isOutOfBusiness: false,
+    pageNumber: 0,
+    customerReference: "",
+    nested: {keep: 1},
+    items: [{a: 1}, {c: ""}]
+  }, ::api/compact(input))
+}
+
+test-query-string
+meta ["test"] fn () {
+  assert-eq("", ::api/query-string({}))
+  assert-eq("", ::api/query-string({tradeUp: null, blockIDs: []}))
+  assert-eq(
+    "?blockIDs=companyinfo_L2_v1%2Chierarchyconnections_L1_v1&orderReason=6332",
+    ::api/query-string({blockIDs: ["companyinfo_L2_v1", "hierarchyconnections_L1_v1"], orderReason: "6332", tradeUp: null})
+  )
+  assert-eq(
+    "?name=Acme%20Corp&countryISOAlpha2Code=US",
+    ::api/query-string({name: "Acme Corp", countryISOAlpha2Code: "US"})
+  )
+}
+
+test-seg
+meta ["test"] fn () {
+  assert-eq("reg%2F..%2Fadmin", ::api/seg("reg/../admin"))
+  assert-eq("portfolio%201", ::api/seg("portfolio 1"))
+}
+
+test-build-request
+meta ["test"] fn () {
+  req ::api/build-request(
+    "post",
+    "https://plus.dnb.com/v1/search/criteria",
+    {searchTerm: "Acme", countryISOAlpha2Code: "US", postalCode: null},
+    "tok_abc"
+  )
+  assert-eq("POST", req.method)
+  assert-eq("https://plus.dnb.com/v1/search/criteria", req.url)
+  assert-eq("Bearer tok_abc", req.headers.Authorization)
+  assert-eq("application/json", get(req.headers, "Accept"))
+  assert-eq("application/json", get(req.headers, "Content-Type"))
+  assert-eq({searchTerm: "Acme", countryISOAlpha2Code: "US"}, from-json(req.body))
+
+  get-req ::api/build-request("get", "https://plus.dnb.com/v1/data/duns/804735132", null, "tok_abc")
+  assert-eq("GET", get-req.method)
+  assert-eq("", get-req.body)
+  assert(is-null(get(get-req.headers, "Content-Type")), "no body omits Content-Type")
+
+  all-null ::api/build-request("post", "https://plus.dnb.com/v1/search/criteria", {postalCode: null}, "tok_abc")
+  assert-eq("", all-null.body)
+  assert(is-null(get(all-null.headers, "Content-Type")), "empty compacted body omits Content-Type")
+}
+
+// ============================================================================
+// Errors, retry-after, retryability, and PII/secret redaction
+// ============================================================================
+
+test-http-error-parsing-dnb-envelope
+meta ["test"] fn () {
+  e HttpError(HttpResponse({
+    status: 400,
+    headers: {},
+    body: {
+      transactionDetail: {
+        transactionID: "rrt-0123456789abcdef-c-iad-12345-1",
+        transactionTimestamp: "2026-05-23T19:12:00Z"
+      },
+      error: {
+        errorCode: "10001",
+        errorMessage: "Invalid input parameter",
+        errorDetails: [
+          {parameter: "duns", description: "Must be 9 digits"},
+          {parameter: "blockIDs", description: "Required"}
+        ]
+      }
+    }
+  }))
+  assert-eq(400, e.status)
+  assert-eq("10001", e.error-code)
+  assert-eq("rrt-0123456789abcdef-c-iad-12345-1", e.transaction-id)
+  assert-eq(2, length(e.error-details))
+  assert-eq(
+    "dnb: HTTP 400: [10001] Invalid input parameter (duns: Must be 9 digits; blockIDs: Required)",
+    e.message
+  )
+  assert(is-null(e.retry-after))
+
+  // JSON string body
+  e-str HttpError(HttpResponse({
+    status: 403,
+    headers: {},
+    body: "{\"error\":{\"errorCode\":\"00041\",\"errorMessage\":\"You are not currently authorised to access this product\"}}"
+  }))
+  assert-eq("00041", e-str.error-code)
+  assert-eq("dnb: HTTP 403: [00041] You are not currently authorised to access this product", e-str.message)
+
+  // OAuth error format
+  e-oauth HttpError(HttpResponse({
+    status: 400,
+    headers: {},
+    body: {error: "invalid_grant", error_description: "Unsupported grant_type"}
+  }))
+  assert-eq("invalid_grant", e-oauth.error-code)
+  assert-eq("dnb: HTTP 400: invalid_grant: Unsupported grant_type", e-oauth.message)
+
+  // Bytes body
+  e-bytes HttpError(HttpResponse({
+    status: 403,
+    headers: {},
+    body: Bytes("{\"error\":{\"errorCode\":\"00041\",\"errorMessage\":\"Denied\"}}")
+  }))
+  assert-eq("00041", e-bytes.error-code)
+  assert-eq("dnb: HTTP 403: [00041] Denied", e-bytes.message)
+
+  // Plain text body
+  e-text HttpError(HttpResponse({status: 502, headers: {}, body: "Bad Gateway"}))
+  assert-eq("dnb: HTTP 502: Bad Gateway", e-text.message)
+}
+
+test-http-error-redacts-pii-and-secrets
+meta ["test"] fn () {
+  e HttpError(HttpResponse({
+    status: 400,
+    headers: {},
+    body: {
+      transactionDetail: {transactionID: "rrt-trace-99"},
+      error: {
+        errorCode: "20505",
+        errorMessage: "Owner ada@acme.com SSN 123-45-6789 TIN 12-3456789 DOB 1990-01-31 phone 512-555-0199 with Bearer tok_secret_xyz and Basic a2V5OnNlY3JldA==",
+        errorDetails: [
+          {parameter: "registrationNumber", description: "Rejected tax ID 12-3456789 for ops@acme.com"}
+        ]
+      },
+      client_secret: "dnb_super_secret",
+      access_token: "jwt_secret_val",
+      owner: {
+        name: "Ada Lovelace",
+        ssn: "123-45-6789",
+        tin: "12-3456789",
+        registrationNumber: "REG-99887766",
+        dob: "1990-01-31",
+        emailAddress: "ada@acme.com",
+        telephoneNumber: "512-555-0199"
+      }
+    }
+  }))
+  assert-eq("20505", e.error-code, "short D&B error code preserved")
+  assert-eq("rrt-trace-99", e.transaction-id)
+  assert(contains(e.message, "[20505]"), "error code preserved in message")
+  assert(not(contains(e.message, "ada@acme.com")), "email redacted from message")
+  assert(not(contains(e.message, "ops@acme.com")), "detail email redacted from message")
+  assert(not(contains(e.message, "123-45-6789")), "SSN redacted from message")
+  assert(not(contains(e.message, "12-3456789")), "TIN redacted from message")
+  assert(not(contains(e.message, "1990-01-31")), "DOB redacted from message")
+  assert(not(contains(e.message, "512-555-0199")), "phone redacted from message")
+  assert(not(contains(e.message, "tok_secret_xyz")), "Bearer token redacted from message")
+  assert(not(contains(e.message, "a2V5OnNlY3JldA==")), "Basic auth redacted from message")
+
+  assert-eq("[redacted]", e.body.client_secret)
+  assert-eq("[redacted]", e.body.access_token)
+  assert-eq("[redacted]", e.body.owner.ssn)
+  assert-eq("[redacted]", e.body.owner.tin)
+  assert-eq("[redacted]", e.body.owner.registrationNumber)
+  assert-eq("[redacted]", e.body.owner.dob)
+  assert-eq("[redacted]", e.body.owner.emailAddress)
+  assert-eq("[redacted]", e.body.owner.telephoneNumber)
+  assert-eq("Ada Lovelace", e.body.owner.name)
+}
+
+test-retry-after-and-retryability
+meta ["test"] fn () {
+  e429 HttpError(HttpResponse({
+    status: 429,
+    headers: {"Retry-After": "15"},
+    body: {error: {errorCode: "00050", errorMessage: "Rate limit exceeded"}}
+  }))
+  assert-eq(15, e429.retry-after)
+  assert-eq(15, ::api/retry-after(e429))
+  assert-eq(15, ::api/retry-after(err(e429)))
+  assert-eq(15, ::api/retry-after({"Retry-After": "15"}))
+  assert-eq(0, ::api/retry-after({"retry-after": "0"}))
+  assert(is-null(::api/retry-after({"Retry-After": "soon"})))
+  assert(is-null(::api/retry-after({"Retry-After": "-5"})))
+
+  assert(::api/is-retryable(err(e429)), "429 is retryable")
+  assert(::api/is-retryable(err({status: 408})), "408 is retryable")
+  assert(::api/is-retryable(err({status: 500})), "500 is retryable")
+  assert(::api/is-retryable(err({status: 502})), "502 is retryable")
+  assert(::api/is-retryable(err({status: 503})), "503 is retryable")
+  assert(::api/is-retryable(err({status: 504})), "504 is retryable")
+
+  assert(not(::api/is-retryable(err({status: 400}))), "400 is not retryable")
+  assert(not(::api/is-retryable(err({status: 401}))), "401 is not retryable")
+  assert(not(::api/is-retryable(err({status: 403}))), "403 is not retryable")
+  assert(not(::api/is-retryable(err({status: 404}))), "404 is not retryable")
+  assert(not(::api/is-retryable(err({status: 422}))), "422 is not retryable")
+  assert(not(::api/is-retryable(err("connection refused"))), "transport error is not HTTP retryable")
+}
+
+// ============================================================================
+// Search pagination (`searchCandidates` + `pageNumber` / `pageSize`)
+// ============================================================================
+
+fake-search-fetch fn (page-num: Int): Map {
+  cond {
+    eq(page-num, 1) => {
+      {
+        candidatesReturnedQuantity: 2,
+        candidatesMatchedQuantity: 5,
+        searchCandidates: [
+          {displaySequence: 1, organization: {duns: "111111111", primaryName: "Acme One"}},
+          {displaySequence: 2, organization: {duns: "222222222", primaryName: "Acme Two"}}
+        ]
+      }
+    }
+
+    eq(page-num, 2) => {
+      {
+        candidatesReturnedQuantity: 2,
+        candidatesMatchedQuantity: 5,
+        searchCandidates: [
+          {displaySequence: 3, organization: {duns: "333333333", primaryName: "Acme Three"}},
+          {displaySequence: 4, organization: {duns: "444444444", primaryName: "Acme Four"}}
+        ]
+      }
+    }
+
+    => {
+      {
+        candidatesReturnedQuantity: 1,
+        candidatesMatchedQuantity: 5,
+        searchCandidates: [
+          {displaySequence: 5, organization: {duns: "555555555", primaryName: "Acme Five"}}
+        ]
+      }
+    }
+  }
+}
+
+test-search-pagination
+meta ["test"] fn () {
+  p1 fake-search-fetch(1)
+  assert-eq(2, length(::api/search-candidates(p1)))
+  assert-eq(2, ::api/next-search-page(p1, 1, 2))
+  assert-eq(3, ::api/next-search-page(fake-search-fetch(2), 2, 2))
+  assert(is-null(::api/next-search-page(fake-search-fetch(3), 3, 2)), "short last page ends")
+  assert(is-null(::api/next-search-page({candidatesReturnedQuantity: 2, candidatesMatchedQuantity: 4, searchCandidates: [{a: 1}, {a: 2}]}, 2, 2)), "exact matched boundary ends")
+  assert(is-null(::api/next-search-page({searchCandidates: []}, 1, 10)), "empty page ends")
+
+  all ::api/collect-search-pages(fake-search-fetch, 2)
+  assert-eq(["111111111", "222222222", "333333333", "444444444", "555555555"], map(all, (c) { c.organization.duns }))
+
+  limited ::api/collect-search-pages(fake-search-fetch, 2, 3)
+  assert-eq(["111111111", "222222222", "333333333"], map(limited, (c) { c.organization.duns }))
+
+  from-page-2 ::api/collect-search-pages(fake-search-fetch, 2, 2, 10)
+  assert-eq(["333333333", "444444444", "555555555"], map(from-page-2, (c) { c.organization.duns }))
+
+  zero ::api/collect-search-pages((p) { err("should not run") }, 10, 0)
+  assert-eq([], zero)
+
+  failed ::api/collect-search-pages((p) {
+    if(eq(p, 1), fake-search-fetch(1), err("page 2 failed"))
+  }, 2, 10)
+  assert(is-err(failed))
+
+  assert(is-err(::api/collect-search-pages(fake-search-fetch, 0, 10)))
+  assert(is-err(::api/collect-search-pages(fake-search-fetch, 10, 0, 10)))
+}
+
+// ============================================================================
+// Entity helpers, validators, and response parsing
+// ============================================================================
+
+test-normalize-duns
+meta ["test"] fn () {
+  assert-eq("804735132", ::entities/normalize-duns("804735132"))
+  assert-eq("804735132", ::entities/normalize-duns("80-473-5132"))
+  assert-eq("804735132", ::entities/normalize-duns(" 80 473-5132 "))
+  assert-eq("001234567", ::entities/normalize-duns("00-123-4567"), "leading zeros preserved")
+
+  bad-short ::entities/normalize-duns("12345")
+  assert(is-err(bad-short))
+  assert(not(contains(err-message(bad-short), "12345")), "invalid input is not echoed")
+
+  assert(is-err(::entities/normalize-duns("")))
+  assert(is-err(::entities/normalize-duns("1234567890")))
+  assert(is-err(::entities/normalize-duns("80-473-513X")))
+}
+
+test-build-cleanse-match-params
+meta ["test"] fn () {
+  built ::entities/build-cleanse-match-params({
+    name: "Dun & Bradstreet",
+    countryISOAlpha2Code: "US",
+    duns: "80-473-5132",
+    postalCode: null,
+    candidateMaximumQuantity: 5
+  })
+  assert-eq({
+    name: "Dun & Bradstreet",
+    countryISOAlpha2Code: "US",
+    duns: "804735132",
+    candidateMaximumQuantity: 5
+  }, built)
+
+  assert(is-err(::entities/build-cleanse-match-params({})))
+  assert(is-err(::entities/build-cleanse-match-params({name: null})))
+  assert(is-err(::entities/build-cleanse-match-params({duns: "bad"})))
+}
+
+test-parse-match-candidates
+meta ["test"] fn () {
+  response {
+    matchCandidates: [
+      {
+        displaySequence: 1,
+        organization: {
+          duns: "804735132",
+          primaryName: "The Dun & Bradstreet Corporation",
+          dunsControlStatus: {
+            operatingStatus: {description: "Active"},
+            isOutOfBusiness: false
+          },
+          primaryAddress: {
+            streetAddress: {line1: "5335 Gate Pkwy", line2: "Suite 100"},
+            addressLocality: {name: "Jacksonville"},
+            addressRegion: {name: "Florida", abbreviatedName: "FL"},
+            postalCode: "32256",
+            addressCountry: {isoAlpha2Code: "US", name: "United States"}
+          }
+        },
+        matchQualityInformation: {
+          confidenceCode: 10,
+          matchGrade: "AAAAAAAAA",
+          nameMatchScore: 100
+        }
+      },
+      {
+        duns: "079814712",
+        organizationName: "Example Corp",
+        matchQualityInformation: {confidenceCode: 8, matchGrade: "AABABA"}
+      }
+    ]
+  }
+
+  parsed ::entities/parse-match-candidates(response)
+  assert-eq(2, length(parsed))
+
+  first-cand parsed[0]
+  assert-eq("804735132", first-cand.duns)
+  assert-eq("The Dun & Bradstreet Corporation", first-cand.primary-name)
+  assert-eq(10, first-cand.confidence-code)
+  assert-eq("AAAAAAAAA", first-cand.match-grade)
+  assert-eq(100, first-cand.name-match-score)
+  assert-eq(1, first-cand.display-sequence)
+  assert-eq("Active", first-cand.operating-status)
+  assert-eq(false, first-cand.is-out-of-business)
+  assert-eq("5335 Gate Pkwy", first-cand.address.line1)
+  assert-eq("Suite 100", first-cand.address.line2)
+  assert-eq("Jacksonville", first-cand.address.locality)
+  assert-eq("FL", first-cand.address.region)
+  assert-eq("32256", first-cand.address.postal-code)
+  assert-eq("US", first-cand.address.country)
+
+  second-cand parsed[1]
+  assert-eq("079814712", second-cand.duns)
+  assert-eq("Example Corp", second-cand.primary-name)
+  assert-eq(8, second-cand.confidence-code)
+  assert-eq("AABABA", second-cand.match-grade)
+
+  assert-eq([], ::entities/parse-match-candidates({}))
+  assert(is-null(::entities/parse-match-candidate("not-a-map").duns))
+}
+
+test-parse-search-candidate
+meta ["test"] fn () {
+  parsed ::entities/parse-search-candidate({
+    displaySequence: 2,
+    organization: {
+      duns: "804735132",
+      primaryName: "Acme Corporation",
+      dunsControlStatus: {operatingStatus: {description: "Active"}, isOutOfBusiness: false},
+      primaryAddress: {
+        streetAddress: {line1: "123 Main St"},
+        addressLocality: {name: "Austin"},
+        addressRegion: {abbreviatedName: "TX"},
+        postalCode: "78701",
+        addressCountry: {isoAlpha2Code: "US"}
+      }
+    }
+  })
+  assert-eq("804735132", parsed.duns)
+  assert-eq("Acme Corporation", parsed.primary-name)
+  assert-eq(2, parsed.display-sequence)
+  assert-eq("Active", parsed.operating-status)
+  assert-eq(false, parsed.is-out-of-business)
+  assert-eq("Austin", parsed.address.locality)
+  assert-eq("TX", parsed.address.region)
+  assert-eq("US", parsed.address.country)
+}
+
+test-build-data-blocks-params
+meta ["test"] fn () {
+  vec-params ::entities/build-data-blocks-params({
+    blockIDs: [" companyinfo_L2_v1 ", null, "hierarchyconnections_L1_v1"],
+    orderReason: "6332",
+    tradeUp: null
+  })
+  assert-eq({
+    blockIDs: ["companyinfo_L2_v1", "hierarchyconnections_L1_v1"],
+    orderReason: "6332"
+  }, vec-params)
+
+  str-params ::entities/build-data-blocks-params({blockIDs: "companyinfo_L2_v1"})
+  assert-eq({blockIDs: "companyinfo_L2_v1"}, str-params)
+
+  prod-params ::entities/build-data-blocks-params({productId: "cmpelk", versionId: "v2"})
+  assert-eq({productId: "cmpelk", versionId: "v2"}, prod-params)
+
+  assert(is-err(::entities/build-data-blocks-params({})))
+  assert(is-err(::entities/build-data-blocks-params({blockIDs: ""})))
+  assert(is-err(::entities/build-data-blocks-params({blockIDs: []})))
+  assert(is-err(::entities/build-data-blocks-params({blockIDs: ["  ", null]})))
+}
+
+test-build-beneficial-ownership-params
+meta ["test"] fn () {
+  defaults ::entities/build-beneficial-ownership-params("80-473-5132", {})
+  assert-eq({duns: "804735132", productId: "cmpbol", versionId: "v1"}, defaults)
+
+  custom ::entities/build-beneficial-ownership-params("804735132", {
+    productId: "cmpbos",
+    versionId: "v2",
+    ownershipPercentage: 25,
+    tradeUp: "hq",
+    customerReference: null
+  })
+  assert-eq({
+    duns: "804735132",
+    productId: "cmpbos",
+    versionId: "v2",
+    ownershipPercentage: 25,
+    tradeUp: "hq"
+  }, custom)
+
+  assert(is-err(::entities/build-beneficial-ownership-params("bad", {})))
+  assert(is-err(::entities/build-beneficial-ownership-params("804735132", {ownershipPercentage: -1})))
+  assert(is-err(::entities/build-beneficial-ownership-params("804735132", {ownershipPercentage: 101})))
+  assert(is-err(::entities/build-beneficial-ownership-params("804735132", {ownershipPercentage: "25"})))
+}
+
+test-build-search-criteria-body
+meta ["test"] fn () {
+  body ::entities/build-search-criteria-body({
+    searchTerm: "Acme",
+    countryISOAlpha2Code: "US",
+    pageSize: 25,
+    pageNumber: 1,
+    postalCode: null
+  })
+  assert-eq({
+    searchTerm: "Acme",
+    countryISOAlpha2Code: "US",
+    pageSize: 25,
+    pageNumber: 1
+  }, body)
+
+  assert(is-err(::entities/build-search-criteria-body({})))
+  assert(is-err(::entities/build-search-criteria-body({searchTerm: "Acme", pageSize: 0})))
+  assert(is-err(::entities/build-search-criteria-body({searchTerm: "Acme", pageSize: 51})))
+  assert(is-err(::entities/build-search-criteria-body({searchTerm: "Acme", pageNumber: 0})))
+}
+
+// ============================================================================
+// Opts pass-through & validation before sending
+// ============================================================================
+
+test-opts-reach-every-endpoint
+meta ["test"] fn () {
+  assert(refused(::api/send("GET", "/v1/monitoring/registrations", {}, null, BLANK), "access-token"))
+  assert(refused(::api/call("GET", "/v1/monitoring/registrations", {}, BLANK), "access-token"))
+  assert(refused(::api/call("POST", "/v1/search/criteria", {searchTerm: "Acme"}, BLANK), "access-token"))
+  assert(refused(::api/call("DELETE", "/v1/monitoring/registrations/ref-1", {}, BLANK), "access-token"))
+  assert(refused(::entities/cleanse-match({name: "Acme", countryISOAlpha2Code: "US"}, BLANK), "access-token"))
+  assert(refused(::entities/get-data-blocks("80-473-5132", {blockIDs: ["companyinfo_L2_v1"]}, BLANK), "access-token"))
+  assert(refused(::entities/get-beneficial-ownership("80-473-5132", {ownershipPercentage: 25}, BLANK), "access-token"))
+  assert(refused(::entities/search-criteria({searchTerm: "Acme", countryISOAlpha2Code: "US"}, BLANK), "access-token"))
+  assert(refused(::entities/search-all-criteria({searchTerm: "Acme", countryISOAlpha2Code: "US"}, 10, BLANK), "access-token"))
+  assert(refused(::entities/list-monitoring-registrations({}, BLANK), "access-token"))
+  assert(refused(::entities/get-monitoring-notifications("portfolio-1", {maximumQuantity: 10}, BLANK), "access-token"))
+}
+
+test-invalid-inputs-err-before-sending
+meta ["test"] fn () {
+  assert(is-err(::entities/cleanse-match({})))
+  assert(is-err(::entities/cleanse-match({duns: "123"})))
+  assert(is-err(::entities/get-data-blocks("bad-duns", ["companyinfo_L2_v1"])))
+  assert(is-err(::entities/get-data-blocks("bad-duns", "companyinfo_L2_v1")))
+  assert(is-err(::entities/get-data-blocks("804735132", {})))
+  assert(is-bool(::api/is-configured()))
+  assert(is-err(::entities/get-beneficial-ownership("bad-duns")))
+  assert(is-err(::entities/get-beneficial-ownership("804735132", {ownershipPercentage: 150})))
+  assert(is-err(::entities/search-criteria({})))
+  assert(is-err(::entities/search-criteria({searchTerm: "Acme", pageSize: 100})))
+  assert(is-err(::entities/search-all-criteria({}, 5)))
+  assert-eq([], ::entities/search-all-criteria({searchTerm: "Acme"}, 0, BLANK), "limit 0 short-circuits without sending")
+  assert(is-err(::entities/get-monitoring-notifications("")))
+  assert(is-err(::entities/get-monitoring-notifications("   ")))
+}

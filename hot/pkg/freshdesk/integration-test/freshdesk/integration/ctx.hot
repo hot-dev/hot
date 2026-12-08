@@ -1,0 +1,31 @@
+::freshdesk::integration::ctx ns
+
+::env ::hot::env
+
+// Placeholder credentials for the freshdesk integration suite. Unset
+// environment variables are skipped entirely, so absent credentials behave
+// exactly as if never configured.
+::hot::ctx/set(filter-vals({
+  "freshdesk.api.key": ::env/get("FRESHDESK_API_KEY", ""),
+  "freshdesk.domain": ::env/get("FRESHDESK_DOMAIN", ""),
+  "freshdesk.base.url": ::env/get("FRESHDESK_BASE_URL", "")
+}, (v) { not(is-empty(v)) }))
+
+configured
+meta {
+    doc: """True when FRESHDESK_API_KEY and either FRESHDESK_DOMAIN or FRESHDESK_BASE_URL are set."""
+}
+fn (): Bool {
+  has-key is-some(::hot::ctx/get("freshdesk.api.key"))
+  has-host or(is-some(::hot::ctx/get("freshdesk.domain")), is-some(::hot::ctx/get("freshdesk.base.url")))
+  and(has-key, has-host)
+}
+
+skip
+meta {
+    doc: """Record a skip and pass."""
+}
+fn (why: Str): Bool {
+  println(`freshdesk integration: ${why} - skipping`)
+  assert(true, `skipped: ${why}`)
+}

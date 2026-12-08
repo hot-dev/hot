@@ -1,0 +1,375 @@
+::docusign::test::api ns
+meta ["test"]
+
+::api ::docusign::api
+::envelopes ::docusign::envelopes
+::docusign ::docusign
+
+HttpResponse ::hot::http/HttpResponse
+
+BLANK {access-token: ""}
+BARE_URL {base-url: "https://evil.example.com"}
+
+refused-blank fn (result: Result): Bool {
+    and(is-err(result), contains(err-message(result), "access-token"), contains(err-message(result), "blank or null"))
+}
+
+refused-url fn (result: Result): Bool {
+    and(is-err(result), contains(err-message(result), "base-url"), contains(err-message(result), "without a credential"))
+}
+
+// ============================================================================
+// Body compacting, query strings, URLs & requests
+// ============================================================================
+
+test-compact-drops-nulls-recursively
+meta ["test"] fn () {
+    raw {
+        emailSubject: "NDA",
+        emailBlurb: null,
+        status: "sent",
+        allowMarkup: false,
+        count: 0,
+        note: "",
+        documents: [
+            {documentId: "1", name: "nda.pdf", fileExtension: null},
+            null
+        ],
+        recipients: {
+            signers: [{name: "Ada", email: "ada@example.com", accessCode: null}],
+            carbonCopies: null
+        }
+    }
+
+    compacted ::api/compact(raw)
+    assert-eq({
+        emailSubject: "NDA",
+        status: "sent",
+        allowMarkup: false,
+        count: 0,
+        note: "",
+        documents: [{documentId: "1", name: "nda.pdf"}],
+        recipients: {signers: [{name: "Ada", email: "ada@example.com"}]}
+    }, compacted)
+}
+
+test-query-string-and-seg
+meta ["test"] fn () {
+    assert-eq("", ::api/query-string({}))
+    assert-eq("", ::api/query-string({from_date: null, status: null}))
+    assert-eq("?status=sent%2Cdelivered&count=25", ::api/query-string({status: ["sent", "delivered"], count: 25, to_date: null}))
+    assert-eq("env%2F1%202", ::api/seg("env/1 2"))
+}
+
+test-build-url-all-path-shapes
+meta ["test"] fn () {
+    assert-eq(
+        "https://demo.docusign.net/restapi/v2.1/accounts/acct-1/envelopes?from_date=2026-01-01",
+        ::api/build-url("https://demo.docusign.net", "acct-1", "/envelopes", {from_date: "2026-01-01"})
+    )
+    assert-eq(
+        "https://na2.docusign.net/restapi/v2.1/accounts/acct-1/envelopes?start_position=2&count=2",
+        ::api/build-url("https://na2.docusign.net", "acct-1", "/v2.1/accounts/acct-1/envelopes?start_position=2&count=2")
+    )
+    assert-eq(
+        "https://na2.docusign.net/restapi/v2.1/accounts/acct-1/envelopes?start_position=2&include=recipients",
+        ::api/build-url("https://na2.docusign.net", "acct-1", "/restapi/v2.1/accounts/acct-1/envelopes?start_position=2", {include: "recipients"})
+    )
+}
+
+test-build-request-compacts-body-and-sets-headers
+meta ["test"] fn () {
+    get-req ::api/build-request("get", "https://demo.docusign.net/restapi/v2.1/accounts/acct-1/templates", null, "tok-1")
+    assert-eq("GET", get-req.method)
+    assert-eq("Bearer tok-1", get-req.headers.Authorization)
+    assert-eq("application/json", get-req.headers.Accept)
+    assert(is-null(get(get-req.headers, "Content-Type")), "GET without body omits Content-Type")
+    assert-eq("", get-req.body)
+
+    post-req ::api/build-request(
+        "post",
+        "https://demo.docusign.net/restapi/v2.1/accounts/acct-1/envelopes",
+        {emailSubject: "Sign", status: "sent", emailBlurb: null},
+        "tok-1"
+    )
+    assert-eq("POST", post-req.method)
+    assert-eq("application/json", post-req.headers.Content-Type)
+    assert-eq({emailSubject: "Sign", status: "sent"}, from-json(post-req.body))
+
+    pdf-req ::api/build-request(
+        "GET",
+        "https://demo.docusign.net/restapi/v2.1/accounts/acct-1/envelopes/env-1/documents/combined",
+        null,
+        "tok-1",
+        {accept: "application/pdf"}
+    )
+    assert-eq("application/pdf", pdf-req.headers.Accept)
+
+    all-null-req ::api/build-request(
+        "POST",
+        "https://demo.docusign.net/restapi/v2.1/accounts/acct-1/envelopes",
+        {emailBlurb: null},
+        "tok-1"
+    )
+    assert-eq("", all-null-req.body)
+    assert(is-null(get(all-null-req.headers, "Content-Type")), "empty compacted body omits Content-Type")
+}
+
+test-http-error-decodes-string-and-bytes-bodies
+meta ["test"] fn () {
+    str-resp HttpResponse({
+        status: 404,
+        headers: {},
+        body: """{"errorCode":"ENVELOPE_DOES_NOT_EXIST","message":"Envelope not found"}"""
+    })
+    e1 ::api/HttpError(str-resp)
+    assert-eq("ENVELOPE_DOES_NOT_EXIST", e1.error-code)
+    assert(contains(e1.message, "ENVELOPE_DOES_NOT_EXIST"))
+
+    bytes-resp HttpResponse({
+        status: 404,
+        headers: {},
+        body: null,
+        body-bytes: Bytes("""{"errorCode":"DOCUMENT_NOT_FOUND","message":"Document 9 missing"}""")
+    })
+    e2 ::api/HttpError(bytes-resp)
+    assert-eq("DOCUMENT_NOT_FOUND", e2.error-code)
+    assert(contains(e2.message, "DOCUMENT_NOT_FOUND"))
+}
+
+// ============================================================================
+// Errors, retryability, rate limits & redaction
+// ============================================================================
+
+test-http-error-coercion-and-rate-limit-headers
+meta ["test"] fn () {
+    resp HttpResponse({
+        status: 429,
+        headers: {
+            "Retry-After": "45",
+            "X-RateLimit-Limit": "3000",
+            "X-RateLimit-Remaining": "0",
+            "X-RateLimit-Reset": "1780876800",
+            "X-BurstLimit-Limit": "200",
+            "X-BurstLimit-Remaining": "0"
+        },
+        body: {
+            errorCode: "HOURLY_APIINVOCATION_LIMIT_EXCEEDED",
+            message: "The maximum number of hourly API invocations has been exceeded. The hourly limit is 3000."
+        }
+    })
+    e ::api/HttpError(resp)
+    assert-eq(429, e.status)
+    assert-eq("HOURLY_APIINVOCATION_LIMIT_EXCEEDED", e.error-code)
+    assert-eq(45, e.retry-after)
+    assert-eq(3000, e.rate-limit.limit)
+    assert-eq(0, e.rate-limit.remaining)
+    assert-eq(1780876800, e.rate-limit.reset)
+    assert-eq(200, e.rate-limit.burst-limit)
+    assert-eq(0, e.rate-limit.burst-remaining)
+    assert(contains(e.message, "HOURLY_APIINVOCATION_LIMIT_EXCEEDED"))
+    assert(contains(e.message, "3000"))
+
+    assert-eq(45, ::api/retry-after(err(e)))
+    assert-eq(45, ::api/retry-after(resp))
+    assert-eq(45, ::api/retry-after({"retry-after": "45"}))
+    assert(is-null(::api/retry-after({"retry-after": "not-a-number"})))
+    assert-eq(3000, ::api/rate-limit(err(e)).limit)
+    assert-eq(200, ::api/rate-limit(resp).burst-limit)
+}
+
+test-oauth-error-coercion
+meta ["test"] fn () {
+    resp HttpResponse({
+        status: 400,
+        headers: {},
+        body: {error: "consent_required", error_description: "User consent is required for impersonation"}
+    })
+    e ::api/HttpError(resp)
+    assert-eq("consent_required", e.error-code)
+    assert-eq("docusign: HTTP 400: consent_required: User consent is required for impersonation", e.message)
+}
+
+test-is-retryable
+meta ["test"] fn () {
+    assert(::api/is-retryable(err({status: 408})))
+    assert(::api/is-retryable(err({status: 429})))
+    assert(::api/is-retryable(err({status: 500})))
+    assert(::api/is-retryable(err({status: 502})))
+    assert(::api/is-retryable(err({status: 503})))
+    assert(::api/is-retryable(err({status: 504})))
+
+    assert(not(::api/is-retryable(err({status: 400}))))
+    assert(not(::api/is-retryable(err({status: 401}))))
+    assert(not(::api/is-retryable(err({status: 403}))))
+    assert(not(::api/is-retryable(err({status: 404}))))
+    assert(not(::api/is-retryable(err({status: 422}))))
+    assert(not(::api/is-retryable(err("dns failure"))))
+}
+
+test-error-redaction-removes-secrets-and-pii
+meta ["test"] fn () {
+    resp HttpResponse({
+        status: 400,
+        headers: {},
+        body: {
+            errorCode: "INVALID_REQUEST_BODY",
+            message: "Signer alice@example.com failed auth Bearer secretToken123 SSN 123-45-6789 token eyJhbGciOiJSUzI1NiJ9.eyJzdWIiOiIxIn0.sig123",
+            access_token: "super-secret-token",
+            accessCode: "998877",
+            documentBase64: "JVBERi0xLjQ..."
+        }
+    })
+    e ::api/HttpError(resp)
+    assert-eq("[redacted]", e.body.access_token)
+    assert-eq("[redacted]", e.body.accessCode)
+    assert-eq("[redacted]", e.body.documentBase64)
+    assert(not(contains(e.message, "alice@example.com")))
+    assert(not(contains(e.message, "secretToken123")))
+    assert(not(contains(e.message, "123-45-6789")))
+    assert(not(contains(e.message, "eyJhbGciOiJSUzI1NiJ9")))
+    assert(contains(e.message, "[redacted-email]"))
+    assert(contains(e.message, "[redacted-jwt]"))
+    assert-eq("INVALID_REQUEST_BODY", e.error-code)
+}
+
+// ============================================================================
+// Pagination (nextUri & resultSetSize / endPosition / totalSetSize)
+// ============================================================================
+
+test-pagination-follows-next-uri
+meta ["test"] fn () {
+    pages {
+        first: {
+            envelopes: [{envelopeId: "e1"}, {envelopeId: "e2"}],
+            resultSetSize: "2",
+            startPosition: "0",
+            endPosition: "1",
+            totalSetSize: "5",
+            nextUri: "/v2.1/accounts/acct-1/envelopes?start_position=2&count=2"
+        },
+        second: {
+            envelopes: [{envelopeId: "e3"}, {envelopeId: "e4"}],
+            resultSetSize: "2",
+            startPosition: "2",
+            endPosition: "3",
+            totalSetSize: "5",
+            nextUri: "/v2.1/accounts/acct-1/envelopes?start_position=4&count=2"
+        },
+        third: {
+            envelopes: [{envelopeId: "e5"}],
+            resultSetSize: "1",
+            startPosition: "4",
+            endPosition: "4",
+            totalSetSize: "5",
+            nextUri: ""
+        }
+    }
+
+    fetched ::api/collect-pages((target) {
+        cond {
+            is-null(target) => { pages.first }
+            contains(target.uri, "start_position=2") => { pages.second }
+            => { pages.third }
+        }
+    }, "envelopes", 10)
+
+    assert-eq(["e1", "e2", "e3", "e4", "e5"], map(fetched, (e) { e.envelopeId }))
+}
+
+test-pagination-falls-back-to-position-metadata
+meta ["test"] fn () {
+    fetched ::api/collect-pages((target) {
+        cond {
+            is-null(target) => {
+                {envelopes: [{envelopeId: "p1"}, {envelopeId: "p2"}], resultSetSize: "2", endPosition: "1", totalSetSize: "4"}
+            }
+
+            eq(target.start-position, 2) => {
+                {envelopes: [{envelopeId: "p3"}, {envelopeId: "p4"}], resultSetSize: "2", endPosition: "3", totalSetSize: "4"}
+            }
+            => { err("unexpected extra page") }
+        }
+    }, "envelopes", null)
+
+    assert-eq(["p1", "p2", "p3", "p4"], map(fetched, (e) { e.envelopeId }))
+    assert-eq({path: "/envelopes", query: {from_date: "2026-01-01", start_position: "2"}},
+        ::api/page-request("/envelopes", {from_date: "2026-01-01"}, {kind: "start-position", start-position: 2}))
+    assert-eq({path: "/v2.1/accounts/a/envelopes?start_position=2", query: {}},
+        ::api/page-request("/envelopes", {from_date: "2026-01-01"}, {kind: "next-uri", uri: "/v2.1/accounts/a/envelopes?start_position=2"}))
+}
+
+test-pagination-limit-errors-and-loop-guard
+meta ["test"] fn () {
+    // Limit truncates cleanly
+    limited ::api/collect-pages((target) {
+        if(is-null(target),
+            {envelopes: [{envelopeId: "1"}, {envelopeId: "2"}, {envelopeId: "3"}], resultSetSize: "3", endPosition: "2", totalSetSize: "9"},
+            err("should not fetch page 2 once limit is met"))
+    }, "envelopes", 2)
+    assert-eq(["1", "2"], map(limited, (e) { e.envelopeId }))
+
+    // Zero limit fetches nothing
+    zero ::api/collect-pages((target) { err("should not be called") }, "envelopes", 0)
+    assert-eq([], zero)
+
+    // Repeated nextUri stops instead of looping infinitely
+    looped ::api/collect-pages((target) {
+        {envelopes: [{envelopeId: "same"}], resultSetSize: "1", endPosition: "0", totalSetSize: "10", nextUri: "/v2.1/accounts/a/envelopes?start_position=1"}
+    }, "envelopes", 50)
+    assert-eq(2, length(looped))
+
+    // Error on page 2 propagates
+    failed ::api/collect-pages((target) {
+        if(is-null(target),
+            {envelopes: [{envelopeId: "1"}], resultSetSize: "1", endPosition: "0", totalSetSize: "2"},
+            err({status: 503}))
+    }, "envelopes", 10)
+    assert(is-err(failed))
+    assert(::api/is-retryable(failed))
+}
+
+// ============================================================================
+// Envelope helpers & opts forwarding across all API functions
+// ============================================================================
+
+test-envelope-pure-helpers
+meta ["test"] fn () {
+    assert-eq("/envelopes/env-1", ::envelopes/envelope-path("env-1"))
+    assert-eq("/envelopes/env%201/audit_events", ::envelopes/envelope-path("env 1", "audit_events"))
+    assert-eq("/envelopes/env-1/documents/combined", ::envelopes/document-path("env-1", "combined"))
+    assert-eq("/envelopes/env-1/documents/certificate", ::envelopes/document-path("env-1", "certificate"))
+    assert-eq("/templates/tpl-1", ::envelopes/template-path("tpl-1"))
+
+    assert-eq({status: "voided", voidedReason: "Duplicate"}, ::envelopes/void-body("  Duplicate  "))
+    assert(is-err(::envelopes/void-body("   ")), "blank void reason fails locally")
+}
+
+test-every-api-function-forwards-opts-to-resolver
+meta ["test"] fn () {
+    // Blank credential halts in resolver with zero network traffic
+    assert(refused-blank(::api/send("GET", "/templates", {}, null, BLANK)))
+    assert(refused-blank(::api/get-bytes("/envelopes/e1/documents/1", {}, BLANK)))
+    assert(refused-blank(::api/call("GET", "/folders", {}, BLANK)))
+    assert(refused-blank(::api/collect-envelopes({from_date: "2026-01-01"}, 5, BLANK)))
+
+    assert(refused-blank(::envelopes/list-envelopes({from_date: "2026-01-01"}, BLANK)))
+    assert(refused-blank(::envelopes/list-all-envelopes({from_date: "2026-01-01"}, 5, BLANK)))
+    assert(refused-blank(::envelopes/get-envelope("e1", {}, BLANK)))
+    assert(refused-blank(::envelopes/create-envelope({status: "created"}, BLANK)))
+    assert(refused-blank(::envelopes/update-envelope("e1", {emailSubject: "New"}, BLANK)))
+    assert(refused-blank(::envelopes/void-envelope("e1", "Canceled", BLANK)))
+    assert(refused-blank(::envelopes/list-documents("e1", {}, BLANK)))
+    assert(refused-blank(::envelopes/download-document("e1", "1", {}, BLANK)))
+    assert(refused-blank(::envelopes/download-combined-pdf("e1", {certificate: true}, BLANK)))
+    assert(refused-blank(::envelopes/download-certificate("e1", BLANK)))
+    assert(refused-blank(::envelopes/list-recipients("e1", {}, BLANK)))
+    assert(refused-blank(::envelopes/list-audit-events("e1", BLANK)))
+    assert(refused-blank(::envelopes/list-templates({}, BLANK)))
+    assert(refused-blank(::envelopes/get-template("t1", {}, BLANK)))
+
+    // Bare base-url without credentials is rejected across top-level re-exports too
+    assert(refused-url(::docusign/list-templates({}, BARE_URL)))
+    assert(refused-url(::docusign/download-combined-pdf("e1", {}, BARE_URL)))
+    assert(refused-url(::docusign/call("GET", "/folders", {}, BARE_URL)))
+}

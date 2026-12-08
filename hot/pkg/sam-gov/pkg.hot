@@ -1,0 +1,15 @@
+::hot::pkg ns
+
+hot.pkg.sam-gov {
+  name: "hot.dev/sam-gov",
+  version: "0.1.0",
+  hot-min-version: "3.0.2",
+  description: "The GSA SAM.gov Public APIs for Hot: Exclusions v4 and Entity Information v4, with normalized records, pagination, per-call credentials, and API-key/PII redaction.",
+  author: "Hot Dev",
+  email: "support@hot.dev",
+  license: "Apache-2.0",
+  tags: ["public-data"],
+  deps: {},
+  src-paths: ["src/"],
+  test-paths: ["test/"]
+}

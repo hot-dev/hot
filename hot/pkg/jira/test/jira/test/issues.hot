@@ -1,0 +1,207 @@
+::jira::test::issues ns
+meta ["test"]
+
+::issues ::jira::issues
+::adf ::atlassian::adf
+
+test-search-jql-request
+meta ["test"] fn () {
+  spec ::issues/search-jql-request("project = ENG ORDER BY updated DESC", {
+    fields: ["summary", "status", null],
+    expand: ["names", "renderedFields"],
+    maxResults: 50,
+    nextPageToken: "",
+    properties: null,
+    token: "secret-tok",
+    cloud-id: "cid-1"
+  })
+  assert-eq("POST", spec.method)
+  assert-eq("/rest/api/3/search/jql", spec.path)
+  assert-eq({}, spec.query)
+  assert-eq("project = ENG ORDER BY updated DESC", spec.body.jql)
+  assert-eq(["summary", "status"], spec.body.fields)
+  assert-eq("names,renderedFields", spec.body.expand)
+  assert-eq(50, spec.body.maxResults)
+  assert(not(in("nextPageToken", keys(spec.body))), "blank nextPageToken dropped")
+  assert(not(in("properties", keys(spec.body))), "null properties dropped")
+  assert(not(in("token", keys(spec.body))), "credential keys stripped from body")
+  assert(not(in("cloud-id", keys(spec.body))), "cloud-id stripped from body")
+
+  // Comma-separated string fields normalized to Vec
+  str-fields ::issues/search-jql-request("project = ENG", {fields: "summary, status, ", nextPageToken: "tok-2"})
+  assert-eq(["summary", "status"], str-fields.body.fields)
+  assert-eq("tok-2", str-fields.body.nextPageToken)
+
+  // Blank JQL fails cleanly
+  assert(is-err(::issues/search-jql-request("   ")))
+  assert(is-err(::issues/search-all("")))
+}
+
+test-collect-search-pages
+meta ["test"] fn () {
+  pages {
+    "": {issues: [{key: "ENG-1"}, {key: "ENG-2"}], nextPageToken: "tok2", isLast: false},
+    "tok2": {issues: [{key: "ENG-3"}, {key: "ENG-4"}], nextPageToken: "tok3", isLast: false},
+    "tok3": {issues: [{key: "ENG-5"}], nextPageToken: "tok4", isLast: true}
+  }
+
+  fetch (tok) { get(pages, or(tok, "")) }
+  all ::issues/collect-search-pages(fetch)
+  assert-eq(["ENG-1", "ENG-2", "ENG-3", "ENG-4", "ENG-5"], map(all, %.key))
+
+  capped ::issues/collect-search-pages(fetch, 3)
+  assert-eq(["ENG-1", "ENG-2", "ENG-3"], map(capped, %.key))
+  assert-eq([], ::issues/collect-search-pages(fetch, 0))
+
+  // Propagates error on failing subsequent page
+  failing (tok) {
+    if(is-null(tok), {issues: [{key: "ENG-1"}], nextPageToken: "bad", isLast: false}, err("atlassian: HTTP 429: slow down"))
+  }
+
+  res ::issues/collect-search-pages(failing)
+  assert(is-err(res))
+  assert(contains(err-message(res), "slow down"))
+}
+
+test-issue-crud-requests
+meta ["test"] fn () {
+  // GET issue
+  g ::issues/get-issue-request("ENG-42", {fields: ["summary", "status"], expand: "changelog", extra: null, token: "t"})
+  assert-eq("GET", g.method)
+  assert-eq("/rest/api/3/issue/ENG-42", g.path)
+  assert-eq({fields: ["summary", "status"], expand: "changelog"}, g.query)
+  assert(is-null(g.body))
+  assert(is-err(::issues/get-issue-request("  ")))
+
+  // Segment encoding for unusual keys
+  encoded ::issues/get-issue-request("a/b c")
+  assert-eq("/rest/api/3/issue/a%2Fb%20c", encoded.path)
+
+  // POST create-issue converts plain string description to ADF and strips nulls
+  created ::issues/create-issue-request({
+    fields: {
+      project: {key: "ENG"},
+      issuetype: {name: "Task"},
+      summary: "Build Jira package",
+      description: "First para\n\nSecond para",
+      priority: null
+    },
+    properties: null
+  }, {updateHistory: true, token: "t"})
+  assert-eq("POST", created.method)
+  assert-eq("/rest/api/3/issue", created.path)
+  assert-eq({updateHistory: true}, created.query)
+  assert-eq("doc", created.body.fields.description.type)
+  assert-eq("First para\n\nSecond para", ::adf/to-text(created.body.fields.description))
+  assert(not(in("priority", keys(created.body.fields))))
+  assert(not(in("properties", keys(created.body))))
+
+  // Pre-built ADF description is preserved
+  custom-adf ::adf/doc([::adf/heading(2, "Spec"), ::adf/paragraph("Details")])
+  created-adf ::issues/create-issue-request({fields: {summary: "Rich", description: custom-adf}})
+  assert-eq(custom-adf, created-adf.body.fields.description)
+
+  // Missing or empty fields fails
+  assert(is-err(::issues/create-issue-request({})))
+  assert(is-err(::issues/create-issue-request({fields: {summary: null}})))
+
+  // PUT update-issue
+  upd ::issues/update-issue-request("ENG-42", {
+    fields: {summary: "Updated", description: "New body", assignee: null}
+  }, {notifyUsers: false, returnIssue: true})
+  assert-eq("PUT", upd.method)
+  assert-eq("/rest/api/3/issue/ENG-42", upd.path)
+  assert-eq({notifyUsers: false, returnIssue: true}, upd.query)
+  assert-eq("doc", upd.body.fields.description.type)
+  assert(not(in("assignee", keys(upd.body.fields))))
+  assert(is-err(::issues/update-issue-request("", {fields: {summary: "x"}})))
+  assert(is-err(::issues/update-issue-request("ENG-42", {fields: null})))
+
+  // DELETE issue
+  del ::issues/delete-issue-request("ENG-42", {deleteSubtasks: true, unused: null})
+  assert-eq("DELETE", del.method)
+  assert-eq("/rest/api/3/issue/ENG-42", del.path)
+  assert-eq({deleteSubtasks: true}, del.query)
+  assert(is-err(::issues/delete-issue-request("")))
+}
+
+test-transitions-comments-and-attachments-requests
+meta ["test"] fn () {
+  // Transitions
+  lt ::issues/list-transitions-request("ENG-42", {expand: "transitions.fields"})
+  assert-eq("GET", lt.method)
+  assert-eq("/rest/api/3/issue/ENG-42/transitions", lt.path)
+  assert-eq({expand: "transitions.fields"}, lt.query)
+  assert(is-err(::issues/list-transitions-request("")))
+
+  tr ::issues/transition-issue-request("ENG-42", 31, {fields: {resolution: {name: "Done"}, note: null}, token: "t"})
+  assert-eq("POST", tr.method)
+  assert-eq("/rest/api/3/issue/ENG-42/transitions", tr.path)
+  assert-eq({transition: {id: "31"}, fields: {resolution: {name: "Done"}}}, tr.body)
+  assert(is-err(::issues/transition-issue-request("ENG-42", "  ")))
+  assert(is-err(::issues/transition-issue-request("", "31")))
+
+  // Comments
+  lc ::issues/list-comments-request("ENG-42", {maxResults: 20, orderBy: "-created"})
+  assert-eq("GET", lc.method)
+  assert-eq("/rest/api/3/issue/ENG-42/comment", lc.path)
+  assert-eq({maxResults: 20, orderBy: "-created"}, lc.query)
+
+  ac-str ::issues/add-comment-request("ENG-42", "Looks good!", {expand: "renderedBody", jsdPublic: false, unused: null})
+  assert-eq("POST", ac-str.method)
+  assert-eq("/rest/api/3/issue/ENG-42/comment", ac-str.path)
+  assert-eq({expand: "renderedBody"}, ac-str.query)
+  assert-eq(false, ac-str.body.jsdPublic)
+  assert-eq("doc", ac-str.body.body.type)
+  assert-eq("Looks good!", ::adf/to-text(ac-str.body.body))
+
+  ac-vec ::issues/add-comment-request("ENG-42", [::adf/heading(3, "Status"), ::adf/paragraph("Shipped")])
+  assert-eq("Status\n\nShipped", ::adf/to-text(ac-vec.body.body))
+
+  ac-map ::issues/add-comment-request("ENG-42", ::adf/from-text("Already ADF"))
+  assert-eq("Already ADF", ::adf/to-text(ac-map.body.body))
+
+  assert(is-err(::issues/add-comment-request("ENG-42", "   ")))
+  assert(is-err(::issues/add-comment-request("ENG-42", [])))
+  assert(is-err(::issues/add-comment-request("ENG-42", {})))
+  assert(is-err(::issues/add-comment-request("", "Hi")))
+
+  // Attachments
+  ga ::issues/get-attachment-request(10001)
+  assert-eq("GET", ga.method)
+  assert-eq("/rest/api/3/attachment/10001", ga.path)
+  assert(is-err(::issues/get-attachment-request("")))
+
+  da ::issues/download-attachment-request("10001", {redirect: false})
+  assert-eq("GET", da.method)
+  assert-eq("/rest/api/3/attachment/content/10001", da.path)
+  assert-eq({redirect: false}, da.query)
+  assert(is-err(::issues/download-attachment-request("  ")))
+
+  // Credential guardrail on live function (fails locally before HTTP)
+  bad ::issues/get-issue("ENG-42", {token: ""})
+  assert(is-err(bad))
+  assert(contains(err-message(bad), "token"))
+}
+
+test-extract-description-and-comment-text
+meta ["test"] fn () {
+  rich-doc ::adf/doc([
+    ::adf/heading(2, "Overview"),
+    ::adf/paragraph("Line one\nLine two"),
+    ::adf/bullet-list(["Alpha", "Beta"])
+  ])
+  issue {id: "10001", key: "ENG-42", fields: {summary: "Spec", description: rich-doc}}
+  assert-eq("Overview\n\nLine one\nLine two\n\n- Alpha\n- Beta", ::issues/extract-description(issue))
+
+  assert-eq("Plain text", ::issues/extract-description({fields: {description: "Plain text"}}))
+  assert-eq("Direct ADF", ::issues/extract-description(::adf/from-text("Direct ADF")))
+  assert-eq("", ::issues/extract-description({fields: {description: null}}))
+  assert-eq("", ::issues/extract-description({}))
+  assert-eq("", ::issues/extract-description(null))
+
+  comment {id: "500", body: ::adf/from-text("Approved for release")}
+  assert-eq("Approved for release", ::issues/extract-comment-text(comment))
+  assert-eq("Legacy string", ::issues/extract-comment-text({id: "501", body: "Legacy string"}))
+  assert-eq("", ::issues/extract-comment-text(null))
+}

@@ -1,0 +1,206 @@
+::drata::personnel ns
+meta {
+    doc: """
+    Drata Public API v2 Personnel and Workspaces endpoints: list, search, and
+    inspect workforce compliance records (employment status, background checks,
+    training, devices, and `expand[]=complianceChecks`), and list account
+    workspaces.
+
+    Personnel records contain PII (names, emails, employment dates). Do not log
+    raw personnel payloads; `::drata::api/HttpError` automatically redacts
+    emails, tokens, and sensitive fields from error responses.
+
+    Every function takes an optional trailing `opts` Map (`api-key`, `region`,
+    `base-url`, and `workspace-id` for workspace-scoped personnel search).
+    """
+}
+
+::api ::drata::api
+
+seg ::drata::api/seg
+
+DEFAULT_MAX_ITEMS
+meta {no-doc: true}
+500
+
+list-personnel
+meta {
+    doc: """
+    GET /personnel - List one page of personnel records across the account.
+
+    `params` supports `cursor`, `size`, `page`, `limit` (1..50), `q` (search
+    by name or email), `employmentStatus`, and `expand[]` (e.g.
+    `["complianceChecks"]`).
+
+    **Example**
+
+    ```hot
+    page ::drata::personnel/list-personnel({size: 50, "expand[]": ["complianceChecks"]})
+    page.data
+    ```
+    """
+}
+fn
+(): Map {
+  list-personnel({}, {})
+},
+(params: Map): Map {
+  list-personnel(params, {})
+},
+(params: Map, opts: Map): Map {
+  ::api/send("GET", "/personnel", params, null, opts)
+}
+
+list-all-personnel
+meta {
+    doc: """
+    Collect up to `max-items` personnel records (default 500) from
+    `GET /personnel`, following `pagination.cursor` (or `page`/`limit`/`total`
+    when returned).
+
+    **Example**
+
+    ```hot
+    people ::drata::personnel/list-all-personnel({}, 200)
+    length(people)
+    ```
+    """
+}
+fn
+(): Vec {
+  list-all-personnel({}, DEFAULT_MAX_ITEMS, {})
+},
+(params: Map): Vec {
+  list-all-personnel(params, DEFAULT_MAX_ITEMS, {})
+},
+(params: Map, max-items: Int): Vec {
+  list-all-personnel(params, max-items, {})
+},
+(params: Map, max-items: Int, opts: Map): Vec {
+  ::api/collect-all("/personnel", params, max-items, opts)
+}
+
+get-personnel
+meta {
+    doc: """
+    GET /personnel/{personnelId} - Retrieve one personnel record and its
+    compliance status by ID.
+
+    **Example**
+
+    ```hot
+    person ::drata::personnel/get-personnel(105)
+    person.employmentStatus
+    ```
+    """
+}
+fn
+(personnel-id: Any): Map {
+  get-personnel(personnel-id, {})
+},
+(personnel-id: Any, opts: Map): Map {
+  ::api/send("GET", `/personnel/${seg(personnel-id)}`, {}, null, opts)
+}
+
+search-personnel
+meta {
+    doc: """
+    GET /personnel-search - Search and filter personnel across all workspaces.
+
+    **Example**
+
+    ```hot
+    results ::drata::personnel/search-personnel({q: "engineering", size: 50})
+    results.data
+    ```
+    """
+}
+fn
+(): Map {
+  search-personnel({}, {})
+},
+(params: Map): Map {
+  search-personnel(params, {})
+},
+(params: Map, opts: Map): Map {
+  ::api/send("GET", "/personnel-search", params, null, opts)
+}
+
+search-workspace-personnel
+meta {
+    doc: """
+    GET /workspaces/{workspaceId}/personnel-search - Search and filter
+    personnel scoped to a specific workspace (default workspace `1`, or set
+    via `drata.workspace.id` / `{workspace-id: ...}` in `opts`).
+
+    **Example**
+
+    ```hot
+    results ::drata::personnel/search-workspace-personnel({size: 50}, {workspace-id: 2})
+    results.data
+    ```
+    """
+}
+fn
+(): Map {
+  search-workspace-personnel({}, {})
+},
+(params: Map): Map {
+  search-workspace-personnel(params, {})
+},
+(params: Map, opts: Map): Map {
+  ::api/workspace-send("GET", "/personnel-search", params, null, opts)
+}
+
+list-workspaces
+meta {
+    doc: """
+    GET /workspaces - List available workspaces in the Drata account. Requires
+    the `read:workspace` permission. Accounts without Multiple Product Support
+    use default workspace ID `1`.
+
+    **Example**
+
+    ```hot
+    ws ::drata::personnel/list-workspaces()
+    ws
+    ```
+    """
+}
+fn
+(): Map {
+  list-workspaces({}, {})
+},
+(params: Map): Map {
+  list-workspaces(params, {})
+},
+(params: Map, opts: Map): Map {
+  ::api/send("GET", "/workspaces", params, null, opts)
+}
+
+list-all-workspaces
+meta {
+    doc: """
+    Collect up to `max-items` workspaces (default 500) from `GET /workspaces`.
+
+    **Example**
+
+    ```hot
+    workspaces ::drata::personnel/list-all-workspaces()
+    map(workspaces, (w) { w.id })
+    ```
+    """
+}
+fn
+(): Vec {
+  list-all-workspaces({}, DEFAULT_MAX_ITEMS, {})
+},
+(params: Map): Vec {
+  list-all-workspaces(params, DEFAULT_MAX_ITEMS, {})
+},
+(params: Map, max-items: Int): Vec {
+  list-all-workspaces(params, max-items, {})
+},
+(params: Map, max-items: Int, opts: Map): Vec {
+  ::api/collect-all("/workspaces", params, max-items, opts)
+}
