@@ -1,0 +1,179 @@
+::baselayer::test::webhooks ns
+meta ["test"]
+
+// Hermetic Svix / Standard Webhooks verification, replay rejection, event
+// normalization, and webhook endpoint validation tests for Baselayer.
+
+::time ::hot::time
+::wh ::baselayer::webhooks
+
+// Official Standard Webhooks / Svix reference test vector
+SECRET "whsec_MfKQ9r8GKYqrTwjUPD8ILPZIo2LaLaSw"
+MSG_ID "msg_p5jXN8AQM9LWM0D4loKWxJek"
+TIMESTAMP "1614265330"
+NOW 1614265330
+PAYLOAD "{\"test\": 2432232314}"
+SIGNATURE "v1,g0hM9SsE+OTPJTGt/tmIKtSyZlE3uFJELVlNIOLJ1OE="
+
+svix-headers fn (sig: Str): Map {
+  {
+    "svix-id": MSG_ID,
+    "svix-timestamp": TIMESTAMP,
+    "svix-signature": sig
+  }
+}
+
+test-decode-secret
+meta ["test"] fn () {
+  key ::wh/decode-secret(SECRET)
+  assert-eq(24, length(key))
+
+  no-prefix ::wh/decode-secret("MfKQ9r8GKYqrTwjUPD8ILPZIo2LaLaSw")
+  assert-eq(key, no-prefix)
+
+  unpadded ::wh/decode-secret("whsec_YQ")
+  assert-eq(Bytes("a"), unpadded)
+
+  assert(is-err(::wh/decode-secret("")), "empty secret errs")
+  assert(is-err(::wh/decode-secret("whsec_")), "prefix-only secret errs")
+  assert(is-err(::wh/decode-secret("whsec_not*base64!")), "invalid base64 errs")
+}
+
+test-reference-vector-sign-and-verify
+meta ["test"] fn () {
+  assert-eq(SIGNATURE, ::wh/sign(SECRET, MSG_ID, TIMESTAMP, PAYLOAD))
+  assert-eq(SIGNATURE, ::wh/sign(::wh/decode-secret(SECRET), MSG_ID, TIMESTAMP, PAYLOAD))
+
+  assert(::wh/verify-at(svix-headers(SIGNATURE), PAYLOAD, SECRET, 300, NOW), "exact timestamp verifies")
+  assert(::wh/verify-at(svix-headers(SIGNATURE), PAYLOAD, SECRET, 300, add(NOW, 300)), "+300s boundary verifies")
+  assert(::wh/verify-at(svix-headers(SIGNATURE), PAYLOAD, SECRET, 300, sub(NOW, 300)), "-300s boundary verifies")
+}
+
+test-standard-and-mixed-case-headers-and-rotation
+meta ["test"] fn () {
+  std {
+    "Webhook-Id": MSG_ID,
+    "Webhook-Timestamp": TIMESTAMP,
+    "Webhook-Signature": SIGNATURE
+  }
+
+  assert(::wh/verify-at(std, PAYLOAD, SECRET, 300, NOW), "webhook-* headers verify")
+
+  rotated {
+    "Svix-Id": MSG_ID,
+    "Svix-Timestamp": TIMESTAMP,
+    "Svix-Signature": `v2,ignored v1,wrong ${SIGNATURE}`
+  }
+
+  assert(::wh/verify-at(rotated, PAYLOAD, SECRET, 300, NOW), "rotated multi-signature verifies")
+}
+
+test-bytes-and-utf8-body-verification
+meta ["test"] fn () {
+  assert(::wh/verify-at(svix-headers(SIGNATURE), Bytes(PAYLOAD), SECRET, 300, NOW), "Bytes body verifies")
+
+  utf8-body """{"name":"José 日本"}"""
+  utf8-sig ::wh/sign(SECRET, MSG_ID, TIMESTAMP, utf8-body)
+  assert(::wh/verify-at(svix-headers(utf8-sig), utf8-body, SECRET, 300, NOW), "UTF-8 Str body verifies")
+  assert(::wh/verify-at(svix-headers(utf8-sig), Bytes(utf8-body), SECRET, 300, NOW), "UTF-8 Bytes body verifies")
+}
+
+test-tamper-and-wrong-secret-rejected
+meta ["test"] fn () {
+  assert(not(::wh/verify-at(svix-headers(SIGNATURE), "{\"test\": 2432232315}", SECRET, 300, NOW)), "tampered body fails")
+  assert(not(::wh/verify-at(svix-headers(SIGNATURE), PAYLOAD, "whsec_MfKQ9r8GKYqrTwjUPD8ILPZIo2LaLaSx", 300, NOW)), "wrong secret fails")
+  assert(not(::wh/verify-at(svix-headers("v1,invalid"), PAYLOAD, SECRET, 300, NOW)), "wrong signature fails")
+  assert(not(::wh/verify-at({...svix-headers(SIGNATURE), "svix-id": "msg_other"}, PAYLOAD, SECRET, 300, NOW)), "changed id fails")
+}
+
+test-replay-window-and-fail-closed
+meta ["test"] fn () {
+  assert(not(::wh/verify-at(svix-headers(SIGNATURE), PAYLOAD, SECRET, 300, add(NOW, 301))), "expired delivery rejected")
+  assert(not(::wh/verify-at(svix-headers(SIGNATURE), PAYLOAD, SECRET, 300, sub(NOW, 301))), "far-future delivery rejected")
+  assert(not(::wh/verify-at(svix-headers(SIGNATURE), PAYLOAD, SECRET, 0, NOW)), "zero tolerance rejects")
+  assert(not(::wh/verify-at(svix-headers(SIGNATURE), PAYLOAD, SECRET, -5, NOW)), "negative tolerance rejects")
+  assert(not(::wh/verify-at(svix-headers(SIGNATURE), PAYLOAD, "", 300, NOW)), "empty secret fails closed")
+  assert(not(::wh/verify-at(svix-headers(SIGNATURE), PAYLOAD, Bytes(""), 300, NOW)), "empty Bytes secret fails closed")
+  assert(not(::wh/verify-at(svix-headers(SIGNATURE), PAYLOAD, "whsec_***", 300, NOW)), "malformed secret fails closed")
+  assert(not(::wh/verify-at({}, PAYLOAD, SECRET, 300, NOW)), "missing headers fail closed")
+  assert(not(::wh/verify-at({...svix-headers(SIGNATURE), "svix-timestamp": "abc"}, PAYLOAD, SECRET, 300, NOW)), "non-numeric timestamp rejected")
+}
+
+test-verify-request-and-construct-event-over-raw-body
+meta ["test"] fn () {
+  ts Str(::time/epoch-seconds())
+  raw """{"__event__":{"type":"BusinessSearch.completed","origin":"api"},"id":"a1b2c3d4-5678-90ab-cdef-1234567890ab","state":"COMPLETED","idempotency_key":"onboarding-42","business":{"id":"b9c8d7e6-1234-5678-90ab-fedcba098765"}}"""
+  sig ::wh/sign(SECRET, "msg_bl_1", ts, raw)
+  req {
+    headers: {
+      "svix-id": "msg_bl_1",
+      "svix-timestamp": ts,
+      "svix-signature": sig
+    },
+    body-raw: raw,
+    body: from-json(raw)
+  }
+
+  assert(::wh/verify-request(req, SECRET))
+
+  ev ::wh/construct-event(req, SECRET)
+  assert-eq("msg_bl_1", ev.id)
+  assert-eq(ts, ev.timestamp)
+  assert-eq("BusinessSearch.completed", ev.type)
+  assert-eq("api", ev.origin)
+  assert-eq("a1b2c3d4-5678-90ab-cdef-1234567890ab", ev.search-id)
+  assert-eq("b9c8d7e6-1234-5678-90ab-fedcba098765", ev.business-id)
+  assert-eq("COMPLETED", ev.state)
+  assert-eq("onboarding-42", ev.idempotency-key)
+  assert-eq("baselayer:msg_bl_1", ::wh/dedupe-key(ev))
+
+  // Tampered raw body fails even if parsed body is untouched
+  tampered {...req, body-raw: replace(raw, "COMPLETED", "FAILED")}
+  assert(not(::wh/verify-request(tampered, SECRET)))
+  assert(is-err(::wh/construct-event(tampered, SECRET)))
+
+  // Empty explicit secret fails closed
+  assert(not(::wh/verify-request(req, "")))
+  assert(is-err(::wh/construct-event(req, "")))
+
+  // Validly signed non-JSON body returns Err from construct-event
+  bad-json "not valid json"
+  bad-sig ::wh/sign(SECRET, "msg_bl_2", ts, bad-json)
+  bad-req {
+    headers: {
+      "svix-id": "msg_bl_2",
+      "svix-timestamp": ts,
+      "svix-signature": bad-sig
+    },
+    body-raw: bad-json,
+    body: bad-json
+  }
+
+  assert(::wh/verify-request(bad-req, SECRET))
+  assert(is-err(::wh/construct-event(bad-req, SECRET)))
+}
+
+test-parse-event-fallbacks-and-dedupe-key
+meta ["test"] fn () {
+  ev1 ::wh/parse-event({"__event__": {type: "BusinessSearch.failed"}, id: "srch_9", status: "failed"})
+  assert-eq("srch_9", ev1.id)
+  assert-eq("BusinessSearch.failed", ev1.type)
+  assert-eq("FAILED", ev1.state)
+  assert-eq("baselayer:srch_9", ::wh/dedupe-key(ev1))
+
+  // Deterministic SHA-256 fallback when no id exists
+  ev2 ::wh/parse-event({"__event__": {type: "PortfolioItem.created"}, business_id: "biz_7"})
+  k2 ::wh/dedupe-key(ev2)
+  assert(starts-with(k2, "baselayer:sha256:"))
+  assert-eq(k2, ::wh/dedupe-key(ev2))
+  assert-eq("biz_7", ev2.business-id)
+
+  // Non-map body parses cleanly to nulls
+  assert(is-null(::wh/parse-event("not a map").id))
+}
+
+test-create-webhook-guards
+meta ["test"] fn () {
+  assert(is-err(::wh/create-webhook("http://insecure.example.com/hook", ["BusinessSearch.completed"])), "plain http rejected")
+  assert(is-err(::wh/create-webhook("https://secure.example.com/hook", [])), "empty event_types rejected")
+}

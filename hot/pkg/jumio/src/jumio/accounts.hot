@@ -1,0 +1,489 @@
+::jumio::accounts ns
+meta {
+    doc: """
+    Jumio Account and Retrieval API operations: create and update accounts
+    (initiating identity verification workflow executions), delete all account
+    PII (`DELETE /api/v1/accounts/{accountId}`), retrieve workflow execution
+    results and lightweight statuses, download credential part media as
+    `Bytes`, and normalize Jumio capability and overall decisions with
+    `parse-decision`.
+
+    Every API-calling function accepts an optional trailing `opts` Map for
+    per-call credentials and regional routing (`client-id`, `client-secret`,
+    `access-token`, `region`, custom URLs); see `::jumio::api/resolve`.
+    """
+}
+
+::api ::jumio::api
+
+seg ::jumio::api/seg
+
+TERMINAL_STATUSES
+meta {no-doc: true}
+["PROCESSED", "SESSION_EXPIRED", "TOKEN_EXPIRED", "DONE"]
+
+is-non-blank
+meta {no-doc: true}
+fn (value: Any): Bool {
+  and(is-str(value), not(is-blank(value)))
+}
+
+require-id
+meta {no-doc: true}
+fn (label: Str, value: Str): Str {
+  trimmed trim(value)
+  if(is-empty(trimmed), err(`jumio: ${label} must be a non-blank string`), trimmed)
+}
+
+// ---------------------------------------------------------------------------
+// Validation & path builders (pure, exposed for testing)
+// ---------------------------------------------------------------------------
+
+validate-account-request
+meta {
+    doc: """
+    Compact a Jumio `POST /api/v1/accounts` or `PUT /api/v1/accounts/{accountId}`
+    request body and verify required fields: `customerInternalReference` (non-blank
+    `Str`) and `workflowDefinition.key` (an `Int` or non-blank `Str`). Exposed
+    for testing.
+
+    **Example**
+
+    ```hot
+    ::jumio::accounts/validate-account-request({
+      customerInternalReference: "tx-123",
+      userReference: null,
+      workflowDefinition: {key: 10011}
+    })
+    // {customerInternalReference: "tx-123", workflowDefinition: {key: 10011}}
+    ```
+    """
+}
+fn (params: Map): Map {
+  body ::api/compact(untype(params))
+  wf-def get(body, "workflowDefinition")
+  wf-key if(is-map(wf-def), get(wf-def, "key"), null)
+  valid-key or(is-int(wf-key), is-non-blank(wf-key))
+  cond {
+    not(is-non-blank(get(body, "customerInternalReference"))) => {
+      err("jumio: customerInternalReference is required and must be a non-blank string")
+    }
+
+    not(is-map(wf-def)) => {
+      err("jumio: workflowDefinition is required and must be a Map containing key")
+    }
+
+    not(valid-key) => {
+      err("jumio: workflowDefinition.key is required and must be an integer or non-blank string")
+    }
+    => { body }
+  }
+}
+
+workflow-execution-path
+meta {
+    doc: """
+    Build the percent-encoded Retrieval API path for a workflow execution:
+    `/api/v1/accounts/{accountId}/workflow-executions/{workflowExecutionId}`.
+    Returns `Err` when either ID is blank. Exposed for testing.
+
+    **Example**
+
+    ```hot
+    ::jumio::accounts/workflow-execution-path("acc-1", "wf-2")
+    // "/api/v1/accounts/acc-1/workflow-executions/wf-2"
+    ```
+    """
+}
+fn (account-id: Str, workflow-execution-id: Str): Str {
+  aid require-id("account-id", account-id)
+  wfid require-id("workflow-execution-id", workflow-execution-id)
+  cond {
+    is-err(aid) => { aid }
+    is-err(wfid) => { wfid }
+    => { `/api/v1/accounts/${seg(aid)}/workflow-executions/${seg(wfid)}` }
+  }
+}
+
+credential-part-path
+meta {
+    doc: """
+    Build the percent-encoded Retrieval API path for a credential part:
+    `/api/v1/accounts/{accountId}/credentials/{credentialId}/parts/{classifier}`.
+    Returns `Err` when any segment is blank. Exposed for testing.
+
+    **Example**
+
+    ```hot
+    ::jumio::accounts/credential-part-path("acc-1", "cred-1", "FRONT")
+    // "/api/v1/accounts/acc-1/credentials/cred-1/parts/FRONT"
+    ```
+    """
+}
+fn (account-id: Str, credential-id: Str, classifier: Str): Str {
+  aid require-id("account-id", account-id)
+  cid require-id("credential-id", credential-id)
+  cls require-id("classifier", classifier)
+  cond {
+    is-err(aid) => { aid }
+    is-err(cid) => { cid }
+    is-err(cls) => { cls }
+    => { `/api/v1/accounts/${seg(aid)}/credentials/${seg(cid)}/parts/${seg(cls)}` }
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Account API (POST / PUT) and PII Deletion (DELETE)
+// ---------------------------------------------------------------------------
+
+create-account
+meta {
+    doc: """
+    `POST /api/v1/accounts` (Account API) — Create a new Jumio account and
+    initiate a workflow execution. Requires `customerInternalReference` (no PII)
+    and `workflowDefinition: {key: ...}`; optional fields include
+    `userReference`, `callbackUrl`, `reportingCriteria`, `tokenLifetime`, `web`
+    (`{successUrl, errorUrl}`), `userConsent`, and `overrideSettings`. Returns
+    the response containing `account.id`, `workflowExecution.id`, `web.href`,
+    and `sdk.token`.
+
+    **Example**
+
+    ```hot
+    created ::jumio::accounts/create-account({
+      customerInternalReference: "order-1001",
+      userReference: "user-42",
+      callbackUrl: "https://myapp.hot.dev/jumio/callback",
+      workflowDefinition: {key: 10011}
+    })
+    created.account.id
+    ```
+    """
+}
+fn
+(params: Map): Map {
+  create-account(params, {})
+},
+(params: Map, opts: Map): Map {
+  body validate-account-request(params)
+  if(is-err(body), body, ::api/send("account", "POST", "/api/v1/accounts", {}, body, opts))
+}
+
+update-account
+meta {
+    doc: """
+    `PUT /api/v1/accounts/{accountId}` (Account API) — Update an existing Jumio
+    account and initiate a new workflow execution (such as re-verification or
+    biometric authentication for a returning user). Requires
+    `customerInternalReference` and `workflowDefinition: {key: ...}`.
+
+    **Example**
+
+    ```hot
+    updated ::jumio::accounts/update-account("acc-123", {
+      customerInternalReference: "reverify-1002",
+      workflowDefinition: {key: 10015}
+    })
+    updated.workflowExecution.id
+    ```
+    """
+}
+fn
+(account-id: Str, params: Map): Map {
+  update-account(account-id, params, {})
+},
+(account-id: Str, params: Map, opts: Map): Map {
+  aid require-id("account-id", account-id)
+  body validate-account-request(params)
+  cond {
+    is-err(aid) => { aid }
+    is-err(body) => { body }
+    => { ::api/send("account", "PUT", `/api/v1/accounts/${seg(aid)}`, {}, body, opts) }
+  }
+}
+
+delete-account
+meta {
+    doc: """
+    `DELETE /api/v1/accounts/{accountId}` (Retrieval API) — Permanently delete
+    all PII data for every workflow execution associated with `account-id`
+    (for GDPR/CCPA data erasure). Jumio returns `202 Accepted` (asynchronous
+    deletion started) or `204 No Content` (already wiped).
+
+    **Example**
+
+    ```hot
+    ::jumio::accounts/delete-account("acc-123")
+    ```
+    """
+}
+fn
+(account-id: Str): Any {
+  delete-account(account-id, {})
+},
+(account-id: Str, opts: Map): Any {
+  aid require-id("account-id", account-id)
+  if(is-err(aid), aid, ::api/send("retrieval", "DELETE", `/api/v1/accounts/${seg(aid)}`, {}, null, opts))
+}
+
+// ---------------------------------------------------------------------------
+// Retrieval API (workflow executions, status, and binary credential parts)
+// ---------------------------------------------------------------------------
+
+get-workflow-execution
+meta {
+    doc: """
+    `GET /api/v1/accounts/{accountId}/workflow-executions/{workflowExecutionId}`
+    (Retrieval API) — Fetch the full workflow execution record including
+    `workflow`, `decision`, `risk`, `capabilities`, `credentials`, and
+    extracted data.
+
+    **Example**
+
+    ```hot
+    exec ::jumio::accounts/get-workflow-execution("acc-123", "wf-456")
+    ::jumio::accounts/parse-decision(exec)
+    ```
+    """
+}
+fn
+(account-id: Str, workflow-execution-id: Str): Map {
+  get-workflow-execution(account-id, workflow-execution-id, {})
+},
+(account-id: Str, workflow-execution-id: Str, opts: Map): Map {
+  path workflow-execution-path(account-id, workflow-execution-id)
+  if(is-err(path), path, ::api/send("retrieval", "GET", path, {}, null, opts))
+}
+
+get-workflow-status
+meta {
+    doc: """
+    `GET /api/v1/accounts/{accountId}/workflow-executions/{workflowExecutionId}/status`
+    (Retrieval API) — Poll the lightweight execution status (`INITIATED`,
+    `ACQUISITION_STARTED`, `ACQUIRED`, `PROCESSED`, `SESSION_EXPIRED`, or
+    `TOKEN_EXPIRED`) without transferring full capability payloads.
+
+    **Example**
+
+    ```hot
+    st ::jumio::accounts/get-workflow-status("acc-123", "wf-456")
+    ::jumio::accounts/is-done(st)
+    ```
+    """
+}
+fn
+(account-id: Str, workflow-execution-id: Str): Map {
+  get-workflow-status(account-id, workflow-execution-id, {})
+},
+(account-id: Str, workflow-execution-id: Str, opts: Map): Map {
+  path workflow-execution-path(account-id, workflow-execution-id)
+  if(is-err(path), path, ::api/send("retrieval", "GET", `${path}/status`, {}, null, opts))
+}
+
+download-credential-part
+meta {
+    doc: """
+    `GET /api/v1/accounts/{accountId}/credentials/{credentialId}/parts/{classifier}`
+    (Retrieval API) — Download the binary image or biometric part of a
+    credential (such as `"FRONT"`, `"BACK"`, `"FACE"`, `"FACE_CROPPED"`,
+    `"FACEMAP"`, or `"LIVENESS_1"`..`"LIVENESS_6"`) as `Bytes`.
+
+    **Example**
+
+    ```hot
+    front ::jumio::accounts/download-credential-part("acc-123", "cred-789", "FRONT")
+    length(front)
+    ```
+    """
+}
+fn
+(account-id: Str, credential-id: Str, classifier: Str): Bytes {
+  download-credential-part(account-id, credential-id, classifier, {})
+},
+(account-id: Str, credential-id: Str, classifier: Str, opts: Map): Bytes {
+  path credential-part-path(account-id, credential-id, classifier)
+  if(is-err(path), path, ::api/get-bytes("retrieval", path, "image/*, application/octet-stream, */*", opts))
+}
+
+// ---------------------------------------------------------------------------
+// Status & decision normalization (pure)
+// ---------------------------------------------------------------------------
+
+extract-status
+meta {no-doc: true}
+fn (record: Map): Str? {
+  wf get(record, "workflow")
+  wfe get(record, "workflowExecution")
+  raw or(
+    if(is-map(wf), get(wf, "status"), null),
+    if(is-map(wfe), get(wfe, "status"), null),
+    get(record, "status")
+  )
+  if(is-non-blank(raw), uppercase(trim(raw)), null)
+}
+
+is-done
+meta {
+    doc: """
+    True when a workflow execution or status response has reached a terminal
+    status (`"PROCESSED"`, `"SESSION_EXPIRED"`, `"TOKEN_EXPIRED"`, or
+    `"DONE"`). Accepts responses from `get-workflow-status`,
+    `get-workflow-execution`, or `::jumio::webhooks/parse-event`.
+
+    **Example**
+
+    ```hot
+    ::jumio::accounts/is-done({workflow: {status: "PROCESSED"}})  // true
+    ::jumio::accounts/is-done({workflow: {status: "INITIATED"}})  // false
+    ```
+    """
+}
+fn (record: Map): Bool {
+  status extract-status(record)
+  and(is-some(status), in(status, TERMINAL_STATUSES))
+}
+
+decision-details
+meta {no-doc: true}
+fn (dec: Map): Map {
+  raw or(get(dec, "details"), get(dec, "Details"))
+  if(is-map(raw), raw, {})
+}
+
+decision-type
+meta {no-doc: true}
+fn (dec: Map): Str? {
+  raw get(dec, "type")
+  if(is-non-blank(raw), uppercase(trim(raw)), null)
+}
+
+decision-label
+meta {no-doc: true}
+fn (dec: Map): Str? {
+  details decision-details(dec)
+  raw or(get(details, "label"), get(details, "subDecision"), get(dec, "label"))
+  if(is-non-blank(raw), trim(raw), null)
+}
+
+normalize-capability-entry
+meta {no-doc: true}
+fn (entry: Any): Map {
+  e if(is-map(entry), entry, {})
+  dec if(is-map(get(e, "decision")), get(e, "decision"), {})
+  creds if(is-vec(get(e, "credentials")), get(e, "credentials"), [])
+  cred-summaries map(filter(creds, is-map), (c) {
+    ::api/compact({
+      id: get(c, "id"),
+      category: get(c, "category"),
+      href: get(c, "href")
+    })
+  })
+  {
+    id: get(e, "id"),
+    type: decision-type(dec),
+    label: decision-label(dec),
+    credentials: cred-summaries
+  }
+}
+
+parse-decision
+meta {
+    doc: """
+    Normalize a Jumio Retrieval API workflow execution response into a flat
+    decision summary safe for routing and logging (excludes raw extracted PII):
+
+    - `account-id`, `workflow-execution-id`, `status`: execution metadata
+    - `type`: overall decision type (`"PASSED"`, `"REJECTED"`, `"WARNING"`,
+      `"NOT_EXECUTED"`, or `null`)
+    - `label`: overall decision detail label (e.g. `"OK"`, `"APPROVED"`,
+      `"REJECTED"`)
+    - `risk-score`: aggregate risk score when present, else `null`
+    - `passed`, `rejected`, `warning`, `not-executed`: booleans derived from
+      `type`
+    - `capabilities`: Map of capability name to `Vec` of `{id, type, label,
+      credentials}` entries
+    - `reasons`: `Vec` of `{capability, id, type, label}` entries for every
+      capability whose decision is not `"PASSED"`
+
+    Handles both top-level (`{workflow, decision, capabilities}`) and nested
+    (`{workflowExecution: {decision, capabilities}}`) Retrieval API layouts.
+
+    **Example**
+
+    ```hot
+    summary ::jumio::accounts/parse-decision({
+      account: {id: "acc-1"},
+      workflow: {id: "wf-1", status: "PROCESSED"},
+      decision: {type: "PASSED", details: {label: "OK"}, risk: {score: 12}},
+      capabilities: {
+        usability: [{id: "u-1", decision: {type: "PASSED", details: {label: "OK"}}}]
+      }
+    })
+    summary.passed  // true
+    summary.reasons  // []
+    ```
+    """
+}
+fn (execution: Map): Map {
+  acct if(is-map(get(execution, "account")), get(execution, "account"), {})
+  wf if(is-map(get(execution, "workflow")), get(execution, "workflow"), {})
+  wfe if(is-map(get(execution, "workflowExecution")), get(execution, "workflowExecution"), {})
+  raw-dec or(
+    if(is-map(get(execution, "decision")), get(execution, "decision"), null),
+    if(is-map(get(wfe, "decision")), get(wfe, "decision"), null),
+    {}
+  )
+  dec-risk if(is-map(get(raw-dec, "risk")), get(raw-dec, "risk"), null)
+  top-risk if(is-map(get(execution, "risk")), get(execution, "risk"), null)
+  wfe-risk if(is-map(get(wfe, "risk")), get(wfe, "risk"), null)
+  risk-obj or(dec-risk, top-risk, wfe-risk, {})
+
+  raw-caps or(
+    if(is-map(get(execution, "capabilities")), get(execution, "capabilities"), null),
+    if(is-map(get(wfe, "capabilities")), get(wfe, "capabilities"), null),
+    {}
+  )
+
+  normalized-caps reduce(keys(raw-caps), (acc, cap-name) {
+    val get(raw-caps, cap-name)
+    entries cond {
+      is-vec(val) => { map(val, (item) { normalize-capability-entry(item) }) }
+      is-map(val) => { [normalize-capability-entry(val)] }
+      => { [] }
+    }
+
+    assoc(acc, cap-name, entries)
+  }, {})
+
+  reasons reduce(keys(normalized-caps), (acc, cap-name) {
+    items get(normalized-caps, cap-name)
+    flagged filter(items, (item) {
+      and(is-some(item.type), ne(item.type, "PASSED"))
+    })
+    mapped map(flagged, (item) {
+      {
+        capability: Str(cap-name),
+        id: item.id,
+        type: item.type,
+        label: item.label
+      }
+    })
+    concat(acc, mapped)
+  }, [])
+
+  overall-type decision-type(raw-dec)
+  {
+    account-id: get(acct, "id"),
+    workflow-execution-id: or(get(wfe, "id"), get(wf, "id")),
+    status: extract-status(execution),
+    type: overall-type,
+    label: decision-label(raw-dec),
+    risk-score: get(risk-obj, "score"),
+    passed: eq(overall-type, "PASSED"),
+    rejected: eq(overall-type, "REJECTED"),
+    warning: eq(overall-type, "WARNING"),
+    not-executed: eq(overall-type, "NOT_EXECUTED"),
+    capabilities: normalized-caps,
+    reasons: reasons
+  }
+}

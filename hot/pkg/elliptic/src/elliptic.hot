@@ -1,0 +1,415 @@
+::elliptic ns
+meta {
+    doc: """
+    Elliptic AML API v2 blockchain risk screening bindings for Hot.
+
+    - `::elliptic::screening`: synchronous and async/batch wallet exposure
+      screening (`POST /v2/wallet/synchronous`, `POST /v2/wallet`,
+      `GET /v2/wallet/{id}`, `GET /v2/wallet`), transaction screening
+      (`POST /v2/analyses/synchronous`, `POST /v2/analyses`,
+      `GET /v2/analyses/{id}`, `GET /v2/analyses`), customer lookups
+      (`GET /v2/customers`, `GET /v2/customers/{id}`), holistic multi-asset
+      screening, and `parse-analysis` / `is-high-risk`
+    - `::elliptic::api`: Base64 HMAC-SHA256 request signing (`x-access-key`,
+      `x-access-timestamp`, `x-access-sign`), per-call credential isolation,
+      page-based pagination (`collect-pages` / `collect`), PII/secret-redacted
+      `HttpError`, and the `call` escape hatch
+
+    **Setup**: context variables
+    - `elliptic.api.key`: Elliptic API key (`x-access-key`)
+    - `elliptic.api.secret`: Elliptic Base64-encoded API secret (decoded to
+      sign `x-access-sign`)
+    - `elliptic.base.url`: optional base URL override (defaults to
+      `"https://aml-api.elliptic.co"`)
+
+    **Quick start**
+
+    ```hot
+    ::el ::elliptic
+
+    // 1. Run a synchronous holistic wallet screening
+    res ::el/screen-wallet(
+      "0x9b322e68bee8f7d6c1c4d32083e9fe159a36aab1",
+      ::el/ASSETS.HOLISTIC,
+      {customer_reference: "cust_42"}
+    )
+    analysis ::el/parse-analysis(res)
+    analysis.risk-score
+
+    // 2. Screen a Bitcoin deposit transaction synchronously
+    tx ::el/screen-transaction(
+      "9f13c7a05e8b426d1a7fd3902c645be81730af59dc26e04b8f7215ca3d9e6b08",
+      ::el/ASSETS.BTC,
+      ::el/ANALYSIS_TYPES.SOURCE_OF_FUNDS,
+      {
+        blockchain: ::el/BLOCKCHAINS.BITCOIN,
+        output_address: "bc1q7k2m4xv9pd83raeyu5twgh06zqsncl1fj4dm82",
+        customer_reference: "cust_42"
+      }
+    )
+    ::el/is-high-risk(tx)
+    ```
+    """
+}
+
+BASE_URL
+meta {
+    doc: """
+    Default Elliptic AML REST API base URL (no trailing slash). Re-exported
+    from `::elliptic::api/DEFAULT_BASE_URL`.
+
+    **Example**
+
+    ```hot
+    ::elliptic/BASE_URL  // "https://aml-api.elliptic.co"
+    ```
+    """
+}
+
+::elliptic::api/DEFAULT_BASE_URL
+
+SUBJECT_TYPES
+meta {
+    doc: """
+    Elliptic `subject.type` constants (`ADDRESS`, `TRANSACTION`). Re-exported
+    from `::elliptic::screening/SUBJECT_TYPES`.
+
+    **Example**
+
+    ```hot
+    ::elliptic/SUBJECT_TYPES.ADDRESS  // "address"
+    ```
+    """
+}
+
+::elliptic::screening/SUBJECT_TYPES
+
+ANALYSIS_TYPES
+meta {
+    doc: """
+    Elliptic analysis `type` constants (`WALLET_EXPOSURE`, `SOURCE_OF_FUNDS`,
+    `DESTINATION_OF_FUNDS`). Re-exported from
+    `::elliptic::screening/ANALYSIS_TYPES`.
+
+    **Example**
+
+    ```hot
+    ::elliptic/ANALYSIS_TYPES.WALLET_EXPOSURE  // "wallet_exposure"
+    ```
+    """
+}
+
+::elliptic::screening/ANALYSIS_TYPES
+
+OUTPUT_TYPES
+meta {
+    doc: """
+    Elliptic transaction `subject.output_type` constants (`ADDRESS`,
+    `OUTPUT_INDEX`). Re-exported from `::elliptic::screening/OUTPUT_TYPES`.
+
+    **Example**
+
+    ```hot
+    ::elliptic/OUTPUT_TYPES.ADDRESS  // "address"
+    ```
+    """
+}
+
+::elliptic::screening/OUTPUT_TYPES
+
+ASSETS
+meta {
+    doc: """
+    Common Elliptic `subject.asset` constants (including `HOLISTIC`).
+    Re-exported from `::elliptic::screening/ASSETS`.
+
+    **Example**
+
+    ```hot
+    ::elliptic/ASSETS.HOLISTIC  // "holistic"
+    ```
+    """
+}
+
+::elliptic::screening/ASSETS
+
+BLOCKCHAINS
+meta {
+    doc: """
+    Common Elliptic `subject.blockchain` constants (including `HOLISTIC`).
+    Re-exported from `::elliptic::screening/BLOCKCHAINS`.
+
+    **Example**
+
+    ```hot
+    ::elliptic/BLOCKCHAINS.BITCOIN  // "bitcoin"
+    ```
+    """
+}
+
+::elliptic::screening/BLOCKCHAINS
+
+PROCESS_STATUSES
+meta {
+    doc: """
+    Elliptic analysis `process_status` constants (`RUNNING`, `COMPLETE`,
+    `ERROR`). Re-exported from `::elliptic::screening/PROCESS_STATUSES`.
+
+    **Example**
+
+    ```hot
+    ::elliptic/PROCESS_STATUSES.COMPLETE  // "complete"
+    ```
+    """
+}
+
+::elliptic::screening/PROCESS_STATUSES
+
+call
+meta {
+    doc: """
+    Re-export of `::elliptic::api/call` — low-level escape hatch for any
+    Elliptic AML REST API endpoint.
+
+    **Example**
+
+    ```hot
+    ::elliptic/call("GET", "/v2/wallet/count", {process_status: ["complete"]})
+    ```
+    """
+}
+
+::elliptic::api/call
+
+screen-wallet
+meta {
+    doc: """
+    Re-export of `::elliptic::screening/screen-wallet`
+    (`POST /v2/wallet/synchronous`).
+
+    **Example**
+
+    ```hot
+    ::elliptic/screen-wallet("0x9b322e68bee8f7d6c1c4d32083e9fe159a36aab1")
+    ```
+    """
+}
+
+::elliptic::screening/screen-wallet
+
+screen-wallet-async
+meta {
+    doc: """
+    Re-export of `::elliptic::screening/screen-wallet-async`
+    (`POST /v2/wallet`).
+
+    **Example**
+
+    ```hot
+    ::elliptic/screen-wallet-async("0x9b322e68bee8f7d6c1c4d32083e9fe159a36aab1")
+    ```
+    """
+}
+
+::elliptic::screening/screen-wallet-async
+
+get-wallet-analysis
+meta {
+    doc: """
+    Re-export of `::elliptic::screening/get-wallet-analysis`
+    (`GET /v2/wallet/{id}`).
+
+    **Example**
+
+    ```hot
+    ::elliptic/get-wallet-analysis("wal_123")
+    ```
+    """
+}
+
+::elliptic::screening/get-wallet-analysis
+
+list-wallet-analyses
+meta {
+    doc: """
+    Re-export of `::elliptic::screening/list-wallet-analyses`
+    (`GET /v2/wallet`).
+
+    **Example**
+
+    ```hot
+    ::elliptic/list-wallet-analyses({page: 1, per_page: 20})
+    ```
+    """
+}
+
+::elliptic::screening/list-wallet-analyses
+
+list-all-wallet-analyses
+meta {
+    doc: """
+    Re-export of `::elliptic::screening/list-all-wallet-analyses`.
+
+    **Example**
+
+    ```hot
+    ::elliptic/list-all-wallet-analyses({per_page: 50}, 200)
+    ```
+    """
+}
+
+::elliptic::screening/list-all-wallet-analyses
+
+screen-transaction
+meta {
+    doc: """
+    Re-export of `::elliptic::screening/screen-transaction`
+    (`POST /v2/analyses/synchronous`).
+
+    **Example**
+
+    ```hot
+    ::elliptic/screen-transaction("0xabc123", "holistic", "source_of_funds", {customer_reference: "cust_1"})
+    ```
+    """
+}
+
+::elliptic::screening/screen-transaction
+
+screen-transaction-async
+meta {
+    doc: """
+    Re-export of `::elliptic::screening/screen-transaction-async`
+    (`POST /v2/analyses`).
+
+    **Example**
+
+    ```hot
+    ::elliptic/screen-transaction-async("0xabc123", "holistic", "source_of_funds", {customer_reference: "cust_1"})
+    ```
+    """
+}
+
+::elliptic::screening/screen-transaction-async
+
+get-analysis
+meta {
+    doc: """
+    Re-export of `::elliptic::screening/get-analysis`
+    (`GET /v2/analyses/{id}`).
+
+    **Example**
+
+    ```hot
+    ::elliptic/get-analysis("an_123")
+    ```
+    """
+}
+
+::elliptic::screening/get-analysis
+
+list-analyses
+meta {
+    doc: """
+    Re-export of `::elliptic::screening/list-analyses` (`GET /v2/analyses`).
+
+    **Example**
+
+    ```hot
+    ::elliptic/list-analyses({page: 1, per_page: 20})
+    ```
+    """
+}
+
+::elliptic::screening/list-analyses
+
+list-all-analyses
+meta {
+    doc: """
+    Re-export of `::elliptic::screening/list-all-analyses`.
+
+    **Example**
+
+    ```hot
+    ::elliptic/list-all-analyses({per_page: 50}, 200)
+    ```
+    """
+}
+
+::elliptic::screening/list-all-analyses
+
+list-customers
+meta {
+    doc: """
+    Re-export of `::elliptic::screening/list-customers` (`GET /v2/customers`).
+
+    **Example**
+
+    ```hot
+    ::elliptic/list-customers({page: 1, per_page: 20})
+    ```
+    """
+}
+
+::elliptic::screening/list-customers
+
+list-all-customers
+meta {
+    doc: """
+    Re-export of `::elliptic::screening/list-all-customers`.
+
+    **Example**
+
+    ```hot
+    ::elliptic/list-all-customers({per_page: 50}, 200)
+    ```
+    """
+}
+
+::elliptic::screening/list-all-customers
+
+get-customer
+meta {
+    doc: """
+    Re-export of `::elliptic::screening/get-customer`
+    (`GET /v2/customers/{id}`).
+
+    **Example**
+
+    ```hot
+    ::elliptic/get-customer("cust-uuid-1")
+    ```
+    """
+}
+
+::elliptic::screening/get-customer
+
+parse-analysis
+meta {
+    doc: """
+    Re-export of `::elliptic::screening/parse-analysis`.
+
+    **Example**
+
+    ```hot
+    ::elliptic/parse-analysis({id: "an_1", risk_score: 8.5, cluster_entities: []})
+    ```
+    """
+}
+
+::elliptic::screening/parse-analysis
+
+is-high-risk
+meta {
+    doc: """
+    Re-export of `::elliptic::screening/is-high-risk`.
+
+    **Example**
+
+    ```hot
+    ::elliptic/is-high-risk({risk_score: 8.5})  // true
+    ```
+    """
+}
+
+::elliptic::screening/is-high-risk

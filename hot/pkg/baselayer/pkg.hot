@@ -1,0 +1,15 @@
+::hot::pkg ns
+
+hot.pkg.baselayer {
+  name: "hot.dev/baselayer",
+  version: "0.1.0",
+  hot-min-version: "3.0.2",
+  description: "Baselayer business verification (KYB) bindings for Hot: business searches, PDF exports, entity profiles, standalone IRS TIN verification, OFAC and PEP watchlist screening, portfolio monitoring, cursor pagination via X-Next-Cursor, PII-redacted errors, and Svix webhook verification.",
+  author: "Hot Dev",
+  email: "support@hot.dev",
+  license: "Apache-2.0",
+  tags: ["compliance"],
+  deps: {},
+  src-paths: ["src/"],
+  test-paths: ["test/"]
+}

@@ -1,0 +1,395 @@
+::alloy::journeys ns
+meta {
+    doc: """
+    Alloy Journeys (API v1) for multi-entity KYC and KYB orchestration:
+    create journey applications (`POST /journeys/{journeyToken}/applications`),
+    inspect application status and embedded events
+    (`GET /journeys/{journeyToken}/applications/{applicationToken}`), submit
+    additional data or entities
+    (`PUT /journeys/{journeyToken}/applications/{applicationToken}`), submit
+    manual review decisions
+    (`POST /journeys/{journeyToken}/applications/{applicationToken}/review`),
+    and extract embedded evaluations with `list-journey-evaluations` and
+    `extract-journey-evaluations`.
+
+    Note: Journeys typically have their own workflow/journey token and secret.
+    Pass `{workflow-token, workflow-secret}` in trailing `opts` when calling a
+    Journey from a run whose context holds another workflow's credentials.
+    """
+}
+
+::api ::alloy::api
+
+seg ::alloy::api/seg
+
+TERMINAL_STATUSES
+meta {no-doc: true}
+["completed", "error", "approved", "denied"]
+
+is-non-blank
+meta {no-doc: true}
+fn (value: Any): Bool {
+  and(is-str(value), not(is-empty(trim(or(value, "")))))
+}
+
+non-blank
+meta {no-doc: true}
+fn (value: Any): Str? {
+  if(is-str(value), if(is-empty(trim(value)), null, trim(value)), null)
+}
+
+validate-journey-application
+meta {
+    doc: """
+    Compact a `POST /journeys/{journeyToken}/applications` payload and verify
+    that `entities` is a non-empty `Vec` of entity Maps (each typically holding
+    `entity_type`, `branch_name`, and `data`). Errors never echo submitted PII.
+    Exposed for testing.
+
+    **Example**
+
+    ```hot
+    ::alloy::journeys/validate-journey-application({
+      entities: [{entity_type: "person", branch_name: "persons", data: {name_first: "Jane", birth_date: null}}],
+      external_group_id: null
+    })
+    // {entities: [{entity_type: "person", branch_name: "persons", data: {name_first: "Jane"}}]}
+    ```
+    """
+}
+fn (params: Map): Map {
+  body ::api/compact(untype(params))
+  entities get(body, "entities")
+  cond {
+    not(is-vec(entities)) => {
+      err("alloy: entities is required and must be a non-empty Vec of entity objects")
+    }
+
+    is-empty(entities) => {
+      err("alloy: entities must contain at least one entity object")
+    }
+
+    not(is-empty(filter(entities, (e) { not(is-map(e)) }))) => {
+      err("alloy: every item in entities must be a Map")
+    }
+    => { body }
+  }
+}
+
+create-journey-application
+meta {
+    doc: """
+    `POST /journeys/{journeyToken}/applications` — Submit one or more entities
+    (persons and/or businesses) to an Alloy Journey for multi-step KYC/KYB
+    orchestration.
+
+    Required body field: `entities` (non-empty `Vec` of `{entity_type,
+    branch_name, data}` maps). Optional fields include
+    `external_application_id`, `external_group_id`, and
+    `do_await_additional_entities`. Pass optional Alloy headers such as
+    `alloy-journey-version` or `alloy-sandbox` via `opts.headers`.
+
+    **Example**
+
+    ```hot
+    app ::alloy::journeys/create-journey-application("J-xyz789", {
+      entities: [
+        {entity_type: "business", branch_name: "businesses", data: {name_business: "Acme Robotics LLC"}},
+        {entity_type: "person", branch_name: "persons", data: {name_first: "Jane", name_last: "Doe"}}
+      ],
+      external_application_id: "app-42"
+    })
+    app.journey_application_token
+    ```
+    """
+}
+fn
+(journey-token: Str, body: Map): Map {
+  create-journey-application(journey-token, body, {})
+},
+(journey-token: Str, body: Map, opts: Map): Map {
+  cleaned validate-journey-application(body)
+  cond {
+    not(is-non-blank(journey-token)) => { err("alloy: journey-token must be a non-blank string") }
+    is-err(cleaned) => { cleaned }
+    => { ::api/send("POST", `/journeys/${seg(trim(journey-token))}/applications`, {}, cleaned, opts) }
+  }
+}
+
+get-journey-application
+meta {
+    doc: """
+    `GET /journeys/{journeyToken}/applications/{applicationToken}` — Retrieve
+    a journey application's status, `_embedded.entity_applications`,
+    `_embedded._events`, and `summary`.
+
+    Supported query `params`:
+    - `fullData`: `true` or `false` (when `true`, embeds full evaluation
+      responses inside `completed_evaluation` events)
+    - `hideFields`: string or `Vec` of sensitive fields to mask when
+      `fullData` is `true` (e.g. `["document_ssn", "birth_date"]`,
+      comma-joined automatically)
+
+    Options always come last; pass `{}` for `params` when passing only `opts`.
+
+    **Example**
+
+    ```hot
+    app ::alloy::journeys/get-journey-application("J-xyz789", "JA-abc123", {
+      fullData: true,
+      hideFields: ["document_ssn"]
+    })
+    app.status
+    ```
+    """
+}
+fn
+(journey-token: Str, application-token: Str): Map {
+  get-journey-application(journey-token, application-token, {}, {})
+},
+(journey-token: Str, application-token: Str, params: Map): Map {
+  get-journey-application(journey-token, application-token, params, {})
+},
+(journey-token: Str, application-token: Str, params: Map, opts: Map): Map {
+  cond {
+    not(is-non-blank(journey-token)) => { err("alloy: journey-token must be a non-blank string") }
+    not(is-non-blank(application-token)) => { err("alloy: application-token must be a non-blank string") }
+    => {
+      ::api/send(
+        "GET",
+        `/journeys/${seg(trim(journey-token))}/applications/${seg(trim(application-token))}`,
+        params,
+        null,
+        opts
+      )
+    }
+  }
+}
+
+update-journey-application
+meta {
+    doc: """
+    `PUT /journeys/{journeyToken}/applications/{applicationToken}` — Submit
+    additional or updated data/entities to advance a journey application in a
+    state such as `pending_documents`, `pending_step_up`, or `data_request`,
+    or set `has_finished_sending_additional_entities: true`.
+
+    **Example**
+
+    ```hot
+    updated ::alloy::journeys/update-journey-application("J-xyz789", "JA-abc123", {
+      has_finished_sending_additional_entities: true
+    })
+    updated.status
+    ```
+    """
+}
+fn
+(journey-token: Str, application-token: Str, body: Map): Map {
+  update-journey-application(journey-token, application-token, body, {})
+},
+(journey-token: Str, application-token: Str, body: Map, opts: Map): Map {
+  cleaned ::api/compact(untype(body))
+  cond {
+    not(is-non-blank(journey-token)) => { err("alloy: journey-token must be a non-blank string") }
+    not(is-non-blank(application-token)) => { err("alloy: application-token must be a non-blank string") }
+    is-empty(cleaned) => { err("alloy: update body must contain at least one non-null field") }
+    => {
+      ::api/send(
+        "PUT",
+        `/journeys/${seg(trim(journey-token))}/applications/${seg(trim(application-token))}`,
+        {},
+        cleaned,
+        opts
+      )
+    }
+  }
+}
+
+review-journey-application
+meta {
+    doc: """
+    `POST /journeys/{journeyToken}/applications/{applicationToken}/review` —
+    Submit a manual review decision and notes for a journey application in
+    `pending_journey_application_review`.
+
+    **Example**
+
+    ```hot
+    res ::alloy::journeys/review-journey-application("J-xyz789", "JA-abc123", {
+      outcome: "Approved",
+      note: "Verified incorporation documents"
+    })
+    res.status
+    ```
+    """
+}
+fn
+(journey-token: Str, application-token: Str, body: Map): Map {
+  review-journey-application(journey-token, application-token, body, {})
+},
+(journey-token: Str, application-token: Str, body: Map, opts: Map): Map {
+  cleaned ::api/compact(untype(body))
+  cond {
+    not(is-non-blank(journey-token)) => { err("alloy: journey-token must be a non-blank string") }
+    not(is-non-blank(application-token)) => { err("alloy: application-token must be a non-blank string") }
+    is-empty(cleaned) => { err("alloy: review body must contain at least one non-null field") }
+    => {
+      ::api/send(
+        "POST",
+        `/journeys/${seg(trim(journey-token))}/applications/${seg(trim(application-token))}/review`,
+        {},
+        cleaned,
+        opts
+      )
+    }
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Journey evaluations extraction & status helpers
+// ---------------------------------------------------------------------------
+
+extract-event-evaluation
+meta {no-doc: true}
+fn (event: Map): Map {
+  data or(get(event, "data"), {})
+  data-map if(is-map(data), data, {})
+  embedded-eval or(get(data-map, "evaluation_result"), get(event, "evaluation_result"))
+  eval-map if(is-map(embedded-eval), embedded-eval, data-map)
+  raw-summary get(eval-map, "summary")
+  summary if(is-map(raw-summary), raw-summary, {})
+  {
+    event-type: get(event, "type"),
+    timestamp: get(event, "timestamp"),
+    evaluation-token: or(non-blank(get(eval-map, "evaluation_token")), non-blank(get(data-map, "evaluation_token"))),
+    entity-token: or(non-blank(get(eval-map, "entity_token")), non-blank(get(data-map, "entity_token"))),
+    outcome: or(non-blank(get(summary, "outcome")), non-blank(get(eval-map, "outcome"))),
+    href: or(non-blank(get(data-map, "href")), non-blank(get(event, "href"))),
+    evaluation: eval-map
+  }
+}
+
+extract-journey-evaluations
+meta {
+    doc: """
+    Extract evaluation records from a Journey Application response (fetched
+    with `fullData: true`). Reads `completed_evaluation` events from
+    `_embedded._events` when present, falling back to `evaluation_tokens`
+    under `_embedded.entity_applications`, or a direct `evaluations` list.
+    Pure. Exposed for testing.
+
+    **Example**
+
+    ```hot
+    ::alloy::journeys/extract-journey-evaluations({
+      _embedded: {
+        _events: [
+          {type: "started_application", timestamp: 1704067200000},
+          {type: "completed_evaluation", timestamp: 1704067205000, data: {evaluation_token: "E-1", entity_token: "P-1", summary: {outcome: "Approved"}}}
+        ]
+      }
+    })
+    ```
+    """
+}
+fn (application: Any): Vec {
+  cond {
+    is-vec(application) => { application }
+    not(is-map(application)) => { [] }
+    => {
+      app untype(application)
+      direct get(app, "evaluations")
+      embedded or(get(app, "_embedded"), {})
+      emb-map if(is-map(embedded), embedded, {})
+      raw-events get(emb-map, "_events")
+      events if(is-vec(raw-events), filter(raw-events, is-map), [])
+      completed-events filter(events, (ev) { eq(get(ev, "type"), "completed_evaluation") })
+
+      cond {
+        is-vec(direct) => { direct }
+        not(is-empty(completed-events)) => { map(completed-events, extract-event-evaluation) }
+        => {
+          raw-entity-apps get(emb-map, "entity_applications")
+          entity-apps if(is-vec(raw-entity-apps), filter(raw-entity-apps, is-map), [])
+          reduce(entity-apps, (acc, ea) {
+            raw-tokens get(ea, "evaluation_tokens")
+            tokens if(is-vec(raw-tokens), filter(raw-tokens, is-non-blank), [])
+            entries map(tokens, (tok) {
+              {
+                event-type: "entity_application",
+                timestamp: null,
+                evaluation-token: tok,
+                entity-token: non-blank(get(ea, "entity_token")),
+                outcome: null,
+                href: `/v1/evaluations/${tok}`,
+                evaluation: {
+                  evaluation_token: tok,
+                  entity_token: non-blank(get(ea, "entity_token")),
+                  entity_application_token: non-blank(get(ea, "entity_application_token")),
+                  entity_type: non-blank(get(ea, "entity_type")),
+                  entity_application_status: non-blank(get(ea, "entity_application_status"))
+                }
+              }
+            })
+            concat(acc, entries)
+          }, [])
+        }
+      }
+    }
+  }
+}
+
+list-journey-evaluations
+meta {
+    doc: """
+    Retrieve the evaluations executed for a Journey Application.
+
+    Alloy embeds journey evaluation payloads inside
+    `GET /journeys/{journeyToken}/applications/{applicationToken}?fullData=true`
+    rather than a separate `/evaluations` sub-route. This function calls
+    `get-journey-application` with `fullData: true` (preserving any `hideFields`
+    or other query keys in `params`) and returns the normalized `Vec` from
+    `extract-journey-evaluations`.
+
+    **Example**
+
+    ```hot
+    evals ::alloy::journeys/list-journey-evaluations("J-xyz789", "JA-abc123", {
+      hideFields: ["document_ssn"]
+    })
+    map(evals, (e) { e.evaluation-token })
+    ```
+    """
+}
+fn
+(journey-token: Str, application-token: Str): Vec {
+  list-journey-evaluations(journey-token, application-token, {}, {})
+},
+(journey-token: Str, application-token: Str, params: Map): Vec {
+  list-journey-evaluations(journey-token, application-token, params, {})
+},
+(journey-token: Str, application-token: Str, params: Map, opts: Map): Vec {
+  query {...untype(params), fullData: true}
+  app get-journey-application(journey-token, application-token, query, opts)
+  if(is-err(app), app, extract-journey-evaluations(app))
+}
+
+is-done
+meta {
+    doc: """
+    True when a Journey Application has reached a terminal status
+    (`"completed"`, `"error"`, `"approved"`, or `"denied"`).
+
+    **Example**
+
+    ```hot
+    ::alloy::journeys/is-done({status: "completed"})  // true
+    ::alloy::journeys/is-done({status: "pending_step_up"})  // false
+    ```
+    """
+}
+fn (application: Map): Bool {
+  raw get(application, "status")
+  and(is-str(raw), in(lowercase(trim(raw)), TERMINAL_STATUSES))
+}

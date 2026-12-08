@@ -1,0 +1,41 @@
+::elliptic::integration ns
+meta ["test"]
+
+// =============================================================================
+// Integration smoke tests (live Elliptic AML API v2, read-only)
+// =============================================================================
+// Requires ELLIPTIC_API_KEY and ELLIPTIC_API_SECRET; ELLIPTIC_BASE_URL is
+// optional (defaults to https://aml-api.elliptic.co).
+// Every test only reads; nothing is created or modified. Without credentials
+// each test records a skip and passes.
+// Run with: hot test -p pkg-integration-elliptic
+
+::ctx ::elliptic::integration::ctx
+
+test-list-analyses-read-only
+meta ["test"] fn () {
+    cond {
+        not(::ctx/configured()) => { ::ctx/skip("ELLIPTIC_API_KEY and ELLIPTIC_API_SECRET are not set") }
+        => {
+            out ::elliptic::screening/list-analyses({page: 1, per_page: 5})
+            assert(not(is-err(out)), "list-analyses succeeds with valid credentials")
+            items ::elliptic::api/page-items(out)
+            assert(or(is-map(out), is-vec(out)), "list-analyses returns a page map or list")
+            assert(gte(length(items), 0), "page-items extracts a vector")
+        }
+    }
+}
+
+test-list-customers-read-only
+meta ["test"] fn () {
+    cond {
+        not(::ctx/configured()) => { ::ctx/skip("ELLIPTIC_API_KEY and ELLIPTIC_API_SECRET are not set") }
+        => {
+            out ::elliptic::screening/list-customers({page: 1, per_page: 5})
+            assert(not(is-err(out)), "list-customers succeeds with valid credentials")
+            items ::elliptic::api/page-items(out)
+            assert(or(is-map(out), is-vec(out)), "list-customers returns a page map or list")
+            assert(gte(length(items), 0), "page-items extracts a vector")
+        }
+    }
+}

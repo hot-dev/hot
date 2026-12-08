@@ -1,0 +1,409 @@
+::complyadvantage::test::api ns
+meta ["test"]
+
+::api ::complyadvantage::api
+
+HttpError ::complyadvantage::api/HttpError
+HttpResponse ::hot::http/HttpResponse
+MeshRequestOptions ::complyadvantage::api/MeshRequestOptions
+RequestOptions ::complyadvantage::api/RequestOptions
+
+// ============================================================================
+// Regions and base URLs
+// ============================================================================
+
+test-classic-regions-and-base-urls
+meta ["test"] fn () {
+  assert-eq("https://api.complyadvantage.com", ::api/CLASSIC_BASE_URL)
+  assert-eq("https://api.mesh.complyadvantage.com", ::api/MESH_BASE_URL)
+  assert-eq("https://api.complyadvantage.com", ::api/classic-region-url("eu"))
+  assert-eq("https://api.us.complyadvantage.com", ::api/classic-region-url(" US "))
+  assert-eq("https://api.ap.complyadvantage.com", ::api/classic-region-url("ap"))
+  assert(is-err(::api/classic-region-url("mars")), "unknown Classic region errs")
+}
+
+// ============================================================================
+// Classic credential and endpoint resolution
+// ============================================================================
+
+CLASSIC_CTX {"complyadvantage.api.key": "ca_ctx_key", "complyadvantage.region": "us"}
+
+test-resolve-from-classic-ctx-and-defaults
+meta ["test"] fn () {
+  r ::api/resolve-from({}, CLASSIC_CTX)
+  assert-eq("ca_ctx_key", r.api-key)
+  assert-eq("us", r.region)
+  assert-eq("https://api.us.complyadvantage.com", r.base-url)
+
+  defaulted ::api/resolve-from({}, {"complyadvantage.api.key": "ca_only"})
+  assert-eq("eu", defaulted.region)
+  assert-eq("https://api.complyadvantage.com", defaulted.base-url)
+
+  via-ctx-base ::api/resolve-from({}, {"complyadvantage.api.key": "ca_key", "complyadvantage.base.url": "https://proxy.ca.internal///"})
+  assert-eq("https://proxy.ca.internal", via-ctx-base.base-url, "trailing slashes stripped")
+  assert-eq("custom", via-ctx-base.region)
+}
+
+test-resolve-from-classic-opts-override-ctx
+meta ["test"] fn () {
+  r ::api/resolve-from({api-key: "ca_tenant_b", region: "ap"}, CLASSIC_CTX)
+  assert-eq("ca_tenant_b", r.api-key)
+  assert-eq("ap", r.region)
+  assert-eq("https://api.ap.complyadvantage.com", r.base-url)
+
+  over-ctx-url ::api/resolve-from({region: "eu"}, {"complyadvantage.api.key": "ca_key", "complyadvantage.base.url": "https://proxy.example"})
+  assert-eq("https://api.complyadvantage.com", over-ctx-url.base-url)
+
+  custom ::api/resolve-from({api-key: "ca_custom", base-url: "https://sandbox.example/"}, CLASSIC_CTX)
+  assert-eq("ca_custom", custom.api-key)
+  assert-eq("https://sandbox.example", custom.base-url)
+}
+
+test-resolve-from-classic-errors-and-security-guards
+meta ["test"] fn () {
+  missing ::api/resolve-from({}, {})
+  assert(is-err(missing), "missing api-key errs")
+  assert(contains(Str(err-value(missing)), "complyadvantage.api.key"))
+
+  blank ::api/resolve-from({api-key: "   "}, CLASSIC_CTX)
+  assert(is-err(blank), "blank opts api-key never falls back to ctx")
+
+  empty ::api/resolve-from({api-key: ""}, CLASSIC_CTX)
+  assert(is-err(empty), "empty opts api-key errs")
+
+  null-key ::api/resolve-from({api-key: null}, CLASSIC_CTX)
+  assert(is-err(null-key), "null opts api-key never falls back to ctx")
+
+  leak-guard ::api/resolve-from({base-url: "https://evil.example"}, CLASSIC_CTX)
+  assert(is-err(leak-guard), "per-call base-url without per-call api-key never sends ctx secret")
+  assert(contains(Str(err-value(leak-guard)), "base-url"))
+  assert(contains(Str(err-value(leak-guard)), "api-key"))
+
+  blank-url ::api/resolve-from({api-key: "ca_k", base-url: "  "}, CLASSIC_CTX)
+  assert(is-err(blank-url), "blank per-call base-url errs")
+
+  blank-region ::api/resolve-from({api-key: "ca_k", region: "  "}, CLASSIC_CTX)
+  assert(is-err(blank-region), "blank per-call region errs")
+
+  unknown-region ::api/resolve-from({region: "invalid"}, CLASSIC_CTX)
+  assert(is-err(unknown-region), "unknown region errs")
+}
+
+test-resolve-classic-marks-secret-and-never-writes-ctx
+meta ["test"] fn () {
+  r1 ::api/resolve({api-key: "ca_marked_key", region: "us"})
+  assert-eq("ca_marked_key", r1.api-key)
+  assert-eq("https://api.us.complyadvantage.com", r1.base-url)
+
+  r2 ::api/resolve(RequestOptions({api-key: "ca_typed_key", region: "ap"}))
+  assert-eq("ca_typed_key", r2.api-key)
+  assert-eq("https://api.ap.complyadvantage.com", r2.base-url)
+
+  assert(is-null(::hot::ctx/get("complyadvantage.api.key")), "resolve never writes to ctx")
+}
+
+// ============================================================================
+// Mesh credential and endpoint resolution
+// ============================================================================
+
+MESH_CTX_TOKEN {"complyadvantage.mesh.token": "eyJ_ctx_token"}
+MESH_CTX_V3 {"complyadvantage.mesh.access-key": "ak_ctx", "complyadvantage.mesh.secret": "sec_ctx"}
+MESH_CTX_V2 {
+  "complyadvantage.mesh.username": "api@acme.com",
+  "complyadvantage.mesh.password": "pw_ctx",
+  "complyadvantage.mesh.realm": "acme"
+}
+
+test-resolve-mesh-from-modes-and-precedence
+meta ["test"] fn () {
+  from-tok ::api/resolve-mesh-from({}, MESH_CTX_TOKEN)
+  assert-eq("bearer", from-tok.auth-mode)
+  assert-eq("eyJ_ctx_token", from-tok.token)
+  assert-eq("https://api.mesh.complyadvantage.com", from-tok.base-url)
+
+  from-v3 ::api/resolve-mesh-from({}, MESH_CTX_V3)
+  assert-eq("v3", from-v3.auth-mode)
+  assert-eq("ak_ctx", from-v3.access-key)
+  assert-eq("sec_ctx", from-v3.secret)
+
+  from-v2 ::api/resolve-mesh-from({}, MESH_CTX_V2)
+  assert-eq("v2", from-v2.auth-mode)
+  assert-eq("api@acme.com", from-v2.username)
+  assert-eq("pw_ctx", from-v2.password)
+  assert-eq("acme", from-v2.realm)
+
+  // Precedence: token > v3 > v2
+  all-ctx {...MESH_CTX_V2, ...MESH_CTX_V3, ...MESH_CTX_TOKEN}
+  assert-eq("bearer", ::api/resolve-mesh-from({}, all-ctx).auth-mode)
+  assert-eq("v3", ::api/resolve-mesh-from({}, {...MESH_CTX_V2, ...MESH_CTX_V3}).auth-mode)
+
+  // Per-call opts override ctx completely
+  opts-v2 ::api/resolve-mesh-from({username: "u@b.com", password: "p2", realm: "beta"}, MESH_CTX_TOKEN)
+  assert-eq("v2", opts-v2.auth-mode)
+  assert-eq("beta", opts-v2.realm)
+
+  opts-v3 ::api/resolve-mesh-from({access-key: "ak2", secret: "s2", base-url: "https://mesh.custom.internal/"}, MESH_CTX_V2)
+  assert-eq("v3", opts-v3.auth-mode)
+  assert-eq("https://mesh.custom.internal", opts-v3.base-url)
+}
+
+test-resolve-mesh-from-errors-and-security-guards
+meta ["test"] fn () {
+  assert(is-err(::api/resolve-mesh-from({}, {})), "missing Mesh creds errs")
+
+  // Blank or null opts credential never falls back to context
+  assert(is-err(::api/resolve-mesh-from({token: ""}, MESH_CTX_TOKEN)), "empty opts token errs")
+  assert(is-err(::api/resolve-mesh-from({token: null}, MESH_CTX_TOKEN)), "null opts token errs")
+  assert(is-err(::api/resolve-mesh-from({access-key: "  ", secret: "s"}, MESH_CTX_V3)), "blank access-key errs")
+  assert(is-err(::api/resolve-mesh-from({password: null}, MESH_CTX_V2)), "null password errs")
+
+  // Partial opts credential sets never mix with context
+  assert(is-err(::api/resolve-mesh-from({access-key: "ak_only"}, MESH_CTX_V3)), "partial v3 opts errs")
+  assert(is-err(::api/resolve-mesh-from({secret: "sec_only"}, MESH_CTX_V3)), "secret without access-key errs")
+  assert(is-err(::api/resolve-mesh-from({username: "u", password: "p"}, MESH_CTX_V2)), "v2 without realm errs")
+  assert(is-err(::api/resolve-mesh-from({realm: "acme"}, MESH_CTX_V2)), "realm alone errs")
+
+  // Per-call base-url requires per-call credentials
+  leak ::api/resolve-mesh-from({base-url: "https://evil.example"}, MESH_CTX_TOKEN)
+  assert(is-err(leak), "per-call base-url without per-call Mesh creds errs")
+  assert(contains(Str(err-value(leak)), "base-url"))
+
+  assert(is-err(::api/resolve-mesh-from({token: "t", base-url: "   "}, {})), "blank base-url errs")
+}
+
+test-resolve-mesh-and-token-request-spec
+meta ["test"] fn () {
+  r ::api/resolve-mesh(MeshRequestOptions({token: "eyJ_opt"}))
+  assert-eq("bearer", r.auth-mode)
+  assert-eq("eyJ_opt", r.token)
+  assert(is-null(::hot::ctx/get("complyadvantage.mesh.token")), "resolve-mesh never writes to ctx")
+
+  v3-spec ::api/token-request-spec({auth-mode: "v3", access-key: "ak_1", secret: "sec_1"})
+  assert-eq("POST", v3-spec.method)
+  assert-eq("/v3/token", v3-spec.path)
+  assert-eq({access_key: "ak_1", secret: "sec_1"}, v3-spec.body)
+
+  v2-spec ::api/token-request-spec({auth-mode: "v2", realm: "acme", username: "api@acme.com", password: "pw"})
+  assert-eq("POST", v2-spec.method)
+  assert-eq("/v2/token", v2-spec.path)
+  assert-eq({realm: "acme", username: "api@acme.com", password: "pw"}, v2-spec.body)
+
+  assert(is-err(::api/token-request-spec({auth-mode: "bearer", token: "t"})), "bearer mode errs for token exchange")
+}
+
+// ============================================================================
+// Compact, query strings, paths, and request building
+// ============================================================================
+
+test-compact-query-and-seg
+meta ["test"] fn () {
+  compacted ::api/compact({
+    search_term: "Ada",
+    birth_year: null,
+    exact_match: false,
+    fuzziness: 0,
+    tag: "",
+    filters: {types: ["sanction", null, "pep"], empty: {}, dropped: null}
+  })
+  assert-eq({
+    search_term: "Ada",
+    exact_match: false,
+    fuzziness: 0,
+    tag: "",
+    filters: {types: ["sanction", "pep"], empty: {}}
+  }, compacted)
+
+  assert-eq("", ::api/query-string({}))
+  assert-eq("", ::api/query-string({a: null}))
+  qs ::api/query-string({page: 1, types: ["sanction", "pep"], omitted: null})
+  assert(contains(qs, "page=1"))
+  assert(contains(qs, "types=sanction%2Cpep"))
+  assert(not(contains(qs, "omitted")))
+
+  assert-eq("1495711341%2Fref%201", ::api/seg("1495711341/ref 1"))
+}
+
+test-build-classic-and-mesh-requests
+meta ["test"] fn () {
+  classic-post ::api/build-request("post", "https://api.complyadvantage.com/searches", {search_term: "Ada", birth_year: null}, "ca_key")
+  assert-eq("POST", classic-post.method)
+  assert-eq("Token ca_key", get(classic-post.headers, "Authorization"))
+  assert-eq("application/json", get(classic-post.headers, "Content-Type"))
+  assert-eq("application/json", get(classic-post.headers, "Accept"))
+  assert-eq(::api/USER_AGENT, get(classic-post.headers, "User-Agent"))
+  assert-eq("{\"search_term\":\"Ada\"}", classic-post.body)
+
+  classic-pdf ::api/build-request("get", "https://api.complyadvantage.com/searches/46/certificate", null, "ca_key", {Accept: "application/pdf"})
+  assert-eq("GET", classic-pdf.method)
+  assert-eq("application/pdf", get(classic-pdf.headers, "Accept"))
+  assert-eq("Token ca_key", get(classic-pdf.headers, "Authorization"))
+  assert(is-null(get(classic-pdf.headers, "Content-Type")), "GET with no body omits Content-Type")
+  assert-eq("", classic-pdf.body)
+
+  mesh-get ::api/build-mesh-request("get", "https://api.mesh.complyadvantage.com/v2/cases", null, "eyJ_jwt")
+  assert-eq("Bearer eyJ_jwt", get(mesh-get.headers, "Authorization"))
+  assert(is-null(get(mesh-get.headers, "Content-Type")))
+
+  mesh-tok ::api/build-mesh-request("post", "https://api.mesh.complyadvantage.com/v3/token", {access_key: "ak", secret: "sec"}, null)
+  assert(is-null(get(mesh-tok.headers, "Authorization")), "token exchange omits Authorization")
+  assert-eq("application/json", get(mesh-tok.headers, "Content-Type"))
+}
+
+// ============================================================================
+// Unwrap, errors, retryability, and PII redaction
+// ============================================================================
+
+test-unwrap-and-unwrap-bytes
+meta ["test"] fn () {
+  assert-eq({ok: true}, ::api/unwrap(HttpResponse({status: 200, headers: {}, body: {ok: true}})))
+  assert(is-null(::api/unwrap(HttpResponse({status: 204, headers: {}, body: "   "}))))
+  assert(is-err(::api/unwrap(err("timeout"))))
+  assert(is-err(::api/unwrap(HttpResponse({status: 404, headers: {}, body: {detail: "Not found"}}))))
+
+  pdf-resp HttpResponse({status: 200, headers: {"content-type": "application/pdf"}, body-bytes: Bytes("%PDF-1.7")})
+  assert-eq(Bytes("%PDF-1.7"), ::api/unwrap-bytes(pdf-resp))
+
+  str-resp HttpResponse({status: 200, headers: {}, body: "%PDF-str"})
+  assert-eq(Bytes("%PDF-str"), ::api/unwrap-bytes(str-resp))
+
+  assert(is-err(::api/unwrap-bytes(HttpResponse({status: 404, headers: {}, body: {message: "missing"}}))))
+}
+
+test-errors-retryability-and-pii-redaction
+meta ["test"] fn () {
+  assert-eq("Invalid SSN [redacted] for [redacted-email]", ::api/redact-text("Invalid SSN 123-45-6789 for ada@example.com"))
+  assert(::api/is-sensitive-key("x-complyadvantage-signature"))
+  assert(::api/is-sensitive-key("date_of_birth"))
+  assert(::api/is-sensitive-key("access_token"))
+  assert(::api/is-sensitive-key("password"))
+  assert(not(::api/is-sensitive-key("match_status")))
+
+  // Mesh RFC 7807 Problem Details with PII inside detail + sensitive keys
+  mesh-err HttpError(HttpResponse({
+    status: 400,
+    headers: {"X-Request-Id": "req_abc"},
+    body: {
+      type: "about:blank",
+      title: "Invalid JSON Request",
+      status: 400,
+      detail: "Invalid SSN 123-45-6789 for user ada@example.com",
+      identifier: "018e1971-1c6f-761f-a510-43540727ff48",
+      password: "super-secret-password",
+      dob: "1985-04-12"
+    }
+  }))
+  assert-eq(400, mesh-err.status)
+  assert-eq("Invalid JSON Request", mesh-err.title)
+  assert-eq("req_abc", mesh-err.request-id)
+  assert-eq("[redacted]", get(mesh-err.body, "password"))
+  assert-eq("[redacted]", get(mesh-err.body, "dob"))
+  assert(not(contains(mesh-err.message, "123-45-6789")), "SSN redacted from message")
+  assert(not(contains(mesh-err.message, "ada@example.com")), "email redacted from message")
+  assert(contains(mesh-err.message, "[redacted]"))
+  assert(contains(mesh-err.message, "[redacted-email]"))
+
+  // Mesh identifier fallback when no X-Request-Id header
+  mesh-id-err HttpError(HttpResponse({
+    status: 422,
+    headers: {},
+    body: {title: "Validation Error", identifier: "018e1971-1c6f-761f-a510-43540727ff48"}
+  }))
+  assert-eq("018e1971-1c6f-761f-a510-43540727ff48", mesh-id-err.request-id, "Mesh identifier preserved intact")
+
+  // Classic error shape + Retry-After
+  classic-err HttpError(HttpResponse({
+    status: 429,
+    headers: {"Retry-After": "15"},
+    body: {error: {code: "rate_limit_exceeded", message: "Too many requests"}}
+  }))
+  assert-eq(429, classic-err.status)
+  assert-eq("rate_limit_exceeded", classic-err.error-code)
+  assert-eq(15, classic-err.retry-after)
+  assert-eq(15, ::api/retry-after(err(classic-err)))
+  assert-eq(429, ::api/error-status(err(classic-err)))
+  assert(contains(classic-err.message, "rate limited"))
+
+  // Retryability matrix
+  assert(::api/is-retryable(err({status: 408})))
+  assert(::api/is-retryable(err({status: 429})))
+  assert(::api/is-retryable(err({status: 500})))
+  assert(::api/is-retryable(err({status: 502})))
+  assert(::api/is-retryable(err({status: 503})))
+  assert(::api/is-retryable(err({status: 504})))
+  assert(not(::api/is-retryable(err({status: 400}))))
+  assert(not(::api/is-retryable(err({status: 401}))))
+  assert(not(::api/is-retryable(err({status: 403}))))
+  assert(not(::api/is-retryable(err({status: 404}))))
+  assert(not(::api/is-retryable(err({status: 422}))))
+  assert(not(::api/is-retryable(err("socket closed"))))
+}
+
+// ============================================================================
+// Pagination over fake fetchers (Classic + Mesh)
+// ============================================================================
+
+test-classic-pagination
+meta ["test"] fn () {
+  assert-eq([{id: 1}], ::api/classic-page-items({content: {data: [{id: 1}]}}))
+  assert-eq([{id: 2}], ::api/classic-page-items({content: [{id: 2}]}))
+  assert-eq(42, ::api/classic-page-total({total_hits: 42, content: {data: []}}))
+  assert-eq(10, ::api/classic-page-total({pagination: {total_hits: 10}}))
+
+  assert-eq(2, ::api/classic-next-page({total_hits: 5, content: {data: [1, 2]}}, 1, 2))
+  assert(is-null(::api/classic-next-page({total_hits: 5, content: {data: [5]}}, 3, 2)))
+  assert(is-null(::api/classic-next-page({content: {data: [1]}}, 1, 2)), "short page without total stops")
+  assert(is-null(::api/classic-next-page({total_hits: 5, content: {data: []}}, 1, 2)), "empty page stops")
+
+  all-items [1, 2, 3, 4, 5]
+  fetcher (p, size) {
+    start mul(sub(p, 1), size)
+    end min(length(all-items), add(start, size))
+    {total_hits: 5, content: {data: slice(all-items, start, end)}}
+  }
+
+  assert-eq([1, 2, 3, 4, 5], ::api/collect-classic-pages(fetcher, 1, 2, 10, []))
+  assert-eq([1, 2, 3], ::api/collect-classic-pages(fetcher, 1, 2, 3, []))
+  assert-eq([], ::api/collect-classic-pages(fetcher, 1, 2, 0, []))
+
+  failing (p, size) {
+    if(eq(p, 2), err({status: 500}), {total_hits: 10, content: {data: [p]}})
+  }
+
+  failed ::api/collect-classic-pages(failing, 1, 1, 10, [])
+  assert(is-err(failed), "pagination error propagates immediately")
+  assert-eq(500, ::api/error-status(failed))
+}
+
+test-mesh-pagination
+meta ["test"] fn () {
+  assert-eq([{identifier: "c1"}], ::api/mesh-page-items({cases: [{identifier: "c1"}], total_count: 1}, "cases"))
+  assert-eq(18, ::api/mesh-page-total({cases: [], total_count: 18}))
+
+  assert-eq(2, ::api/mesh-next-page({cases: [1, 2], total_count: 5, next: "/v2/cases?page_number=2"}, 1, 2, "cases"))
+  assert(is-null(::api/mesh-next-page({cases: [1, 2], total_count: 5, next: null}, 1, 2, "cases")), "explicit next: null stops")
+  assert(is-null(::api/mesh-next-page({cases: [5], total_count: 5}, 3, 2, "cases")))
+
+  all-cases ["c1", "c2", "c3", "c4", "c5"]
+  fetcher (p, size) {
+    start mul(sub(p, 1), size)
+    end min(length(all-cases), add(start, size))
+    has-more lt(end, length(all-cases))
+    {
+      cases: slice(all-cases, start, end),
+      total_count: 5,
+      next: if(has-more, `/v2/cases?page_number=${add(p, 1)}&page_size=${size}`, null)
+    }
+  }
+
+  assert-eq(["c1", "c2", "c3", "c4", "c5"], ::api/collect-mesh-pages(fetcher, 1, 2, 10, "cases", []))
+  assert-eq(["c1", "c2", "c3"], ::api/collect-mesh-pages(fetcher, 1, 2, 3, "cases", []))
+  assert-eq([], ::api/collect-mesh-pages(fetcher, 1, 2, 0, "cases", []))
+
+  failing (p, size) {
+    if(eq(p, 2), err({status: 429}), {cases: [p], total_count: 10, next: "/v2/cases?page_number=2"})
+  }
+
+  failed ::api/collect-mesh-pages(failing, 1, 1, 10, "cases", [])
+  assert(is-err(failed), "Mesh pagination error propagates immediately")
+  assert-eq(429, ::api/error-status(failed))
+}

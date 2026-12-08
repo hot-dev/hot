@@ -1,0 +1,372 @@
+::trulioo::webhooks ns
+meta {
+    ctx: {
+        "trulioo.webhook.secret": {required: false}
+    },
+    doc: """
+    Trulioo webhook signature verification and event normalization.
+
+    Trulioo signs webhook deliveries with HMAC-SHA256 over the exact raw
+    request body using your shared HMAC secret, sending the hex-encoded digest
+    in the `x-trulioo-signature` header.
+
+    - `verify-request` verifies `x-trulioo-signature` against
+      `::hot::http/raw-body(request)` in constant time and fails closed on an
+      empty secret or missing signature.
+    - When `tolerance-seconds` is supplied (default `300` in `verify-at` and
+      3-arg `verify-request` / `construct-event`), the signed payload's Unix
+      epoch timestamp (`event.ts` or `serviceData.timestamp`) is also checked
+      against the current clock to reject replayed deliveries.
+    - Deduplicate deliveries with `dedupe-key` (Trulioo retries webhooks that
+      do not return `2xx` within 10 seconds).
+    """
+}
+
+::ctx ::hot::ctx
+::hash ::hot::hash
+::hmac ::hot::hmac
+::re ::hot::regex
+::time ::hot::time
+
+DEFAULT_TOLERANCE_SECONDS
+meta {
+    doc: """Default replay-protection window for signed webhook timestamps (300 seconds in either direction)."""
+}
+300
+
+SIGNATURE_HEADER
+meta {
+    doc: """HTTP header carrying Trulioo's hex-encoded HMAC-SHA256 signature (`"x-trulioo-signature"`)."""
+}
+"x-trulioo-signature"
+
+header-ci
+meta {no-doc: true}
+fn (headers: Any, name: Str): Str {
+  cond {
+    not(is-map(headers)) => { "" }
+    => {
+      wanted lowercase(name)
+      found find-first(keys(headers), (k) { eq(lowercase(Str(k)), wanted) })
+      value if(is-null(found), null, get(headers, found))
+      if(is-str(value), trim(value), "")
+    }
+  }
+}
+
+parse-epoch
+meta {no-doc: true}
+fn (value: Any): Int? {
+  cond {
+    is-int(value) => { value }
+    not(is-str(value)) => { null }
+    ::re/is-match(trim(value), "^[0-9]{1,15}$") => { Int(trim(value)) }
+    => { null }
+  }
+}
+
+timestamp-within
+meta {no-doc: true}
+fn (timestamp: Int, now: Int, tolerance-seconds: Int): Bool {
+  and(
+    gt(tolerance-seconds, 0),
+    lte(sub(now, timestamp), tolerance-seconds),
+    lte(sub(timestamp, now), tolerance-seconds)
+  )
+}
+
+decode-raw-json
+meta {no-doc: true}
+fn (raw-body: Str | Bytes): Any {
+  text if(is-bytes(raw-body), Str(raw-body), raw-body)
+  from-json(text)
+}
+
+extract-timestamp
+meta {no-doc: true}
+fn (body: Any): Int? {
+  cond {
+    not(is-map(body)) => { null }
+    => {
+      ev get(body, "event")
+      sd get(body, "serviceData")
+      ev-ts if(is-map(ev), parse-epoch(get(ev, "ts")), null)
+      sd-ts if(is-map(sd), parse-epoch(get(sd, "timestamp")), null)
+      top-ts parse-epoch(or(get(body, "timestamp"), get(body, "ts")))
+      or(ev-ts, sd-ts, top-ts)
+    }
+  }
+}
+
+sign
+meta {
+    doc: """
+    Compute the lowercase hex HMAC-SHA256 `x-trulioo-signature` value for a
+    raw payload (`Str` or `Bytes`) and shared secret. Returns an `Err` if
+    `secret` is empty. Useful for generating deterministic test vectors.
+
+    **Example**
+
+    ```hot
+    ::trulioo::webhooks/sign("whsec_test", "{\"id\":\"evt_1\"}")
+    ```
+    """
+}
+fn (secret: Str | Bytes, raw-body: Str | Bytes): Str {
+  ::ctx/mark-secret(secret)
+  empty if(is-bytes(secret), eq(length(secret), 0), is-empty(secret))
+  cond {
+    empty => { err("trulioo: webhook signing secret is empty") }
+    => { lowercase(::hmac/hmac-sha256(secret, raw-body)) }
+  }
+}
+
+verify-signature
+meta {
+    doc: """
+    Verify an `x-trulioo-signature` hex digest against an exact raw payload
+    (`Str` or `Bytes`) using HMAC-SHA256 and constant-time comparison. Fails
+    closed on an empty secret or signature. Exposed for testing; handlers
+    should call `verify-request` or `construct-event`.
+
+    **Example**
+
+    ```hot
+    raw "{\"id\":\"evt_1\"}"
+    sig ::trulioo::webhooks/sign("secret_key", raw)
+    ::trulioo::webhooks/verify-signature(sig, raw, "secret_key")  // true
+    ```
+    """
+}
+fn (signature: Str, raw-body: Str | Bytes, secret: Str | Bytes): Bool {
+  ::ctx/mark-secret(secret)
+  sig lowercase(trim(signature))
+  empty-secret if(is-bytes(secret), eq(length(secret), 0), is-empty(secret))
+  cond {
+    empty-secret => { false }
+    is-empty(sig) => { false }
+    => { secure-compare(lowercase(::hmac/hmac-sha256(secret, raw-body)), sig) }
+  }
+}
+
+verify-at
+meta {
+    doc: """
+    Verify `x-trulioo-signature` in `headers` against `raw-body` and `secret`
+    at an explicit Unix-second clock `now`. When `tolerance-seconds` is an
+    `Int`, also parses the signed payload's Unix timestamp (`event.ts` or
+    `serviceData.timestamp`) and rejects missing, expired, or far-future
+    deliveries (and `tolerance-seconds <= 0`). Pass `null` for
+    `tolerance-seconds` to verify the HMAC signature only. Exposed for
+    deterministic testing.
+
+    **Example**
+
+    ```hot
+    raw "{\"id\":\"evt_1\",\"event\":{\"type\":\"SERVICE_SUBMIT\",\"ts\":1718011363}}"
+    headers {"x-trulioo-signature": ::trulioo::webhooks/sign("secret_key", raw)}
+    ::trulioo::webhooks/verify-at(headers, raw, "secret_key", 300, 1718011400)  // true
+    ```
+    """
+}
+fn (headers: Map, raw-body: Str | Bytes, secret: Str | Bytes, tolerance-seconds: Int?, now: Int): Bool {
+  sig header-ci(headers, SIGNATURE_HEADER)
+  valid-sig verify-signature(sig, raw-body, secret)
+  cond {
+    not(valid-sig) => { false }
+    is-null(tolerance-seconds) => { true }
+    lte(tolerance-seconds, 0) => { false }
+    => {
+      parsed decode-raw-json(raw-body)
+      ts if(is-err(parsed), null, extract-timestamp(parsed))
+      and(is-some(ts), timestamp-within(ts, now, tolerance-seconds))
+    }
+  }
+}
+
+verify-request
+meta {
+    ctx: {"trulioo.webhook.secret": {required: false}},
+    doc: """
+    Verify an inbound Trulioo webhook request over
+    `::hot::http/raw-body(request)` using the `x-trulioo-signature` header.
+    Reads `trulioo.webhook.secret` from context when `secret` is omitted and
+    fails closed if unset or empty. Pass `tolerance-seconds` (e.g. `300`) to
+    also enforce replay protection against the signed payload's timestamp.
+
+    **Example**
+
+    ```hot
+    trulioo-webhook
+    meta {webhook: {service: "trulioo", path: "/trulioo/webhook"}, secret-headers: ["x-trulioo-signature"]}
+    fn (request) {
+      if(not(::trulioo::webhooks/verify-request(request)),
+        ::hot::http/HttpResponse({status: 401, body: "invalid signature"}),
+        ::hot::http/HttpResponse({status: 200, body: {received: true}}))
+    }
+    ```
+    """
+}
+fn
+(request: Map): Bool {
+  secret or(::ctx/get("trulioo.webhook.secret"), "")
+  if(is-empty(trim(Str(secret))),
+    fail("trulioo.webhook.secret is not set. Add your Trulioo webhook HMAC secret in Context Variables to verify webhook requests.")
+  )
+  verify-request(request, secret, null)
+},
+(request: Map, secret: Str | Bytes): Bool {
+  verify-request(request, secret, null)
+},
+(request: Map, secret: Str | Bytes, tolerance-seconds: Int?): Bool {
+  verify-at(or(get(request, "headers"), {}), ::hot::http/raw-body(request), secret, tolerance-seconds, ::time/epoch-seconds())
+}
+
+parse-event
+meta {
+    doc: """
+    Normalize a Trulioo webhook or async verification callback payload into a
+    flat Map: `{id, type, event-type, timestamp, flow-id, user-id,
+    service-type, service-status, matched, country-code, transaction-id,
+    transaction-record-id, test, retry, data, raw}`.
+
+    Supports both Workflow Studio Event Dispatcher payloads (`event`,
+    `serviceData.transactionInfo`) and NAPI async verification callbacks
+    (`TransactionID`, `Record.TransactionRecordID`, `Record.RecordStatus`).
+
+    **Example**
+
+    ```hot
+    ev ::trulioo::webhooks/parse-event({
+      id: "evt_1",
+      type: "EVENT_CALLBACK",
+      event: {type: "SERVICE_SUBMIT", ts: 1718011363},
+      serviceType: "TRULIOO_EIDV",
+      serviceData: {
+        serviceStatus: "COMPLETED",
+        match: true,
+        transactionInfo: {countryCode: "US", transactionId: "tx_1", transactionRecordId: "tr_1"}
+      }
+    })
+    ev.event-type  // "SERVICE_SUBMIT"
+    ev.transaction-record-id  // "tr_1"
+    ```
+    """
+}
+fn (body: Any): Map {
+  b if(is-map(body), body, {})
+  ev if(is-map(get(b, "event")), get(b, "event"), {})
+  sd if(is-map(get(b, "serviceData")), get(b, "serviceData"), {})
+  tx-info if(is-map(get(sd, "transactionInfo")), get(sd, "transactionInfo"), {})
+  rec if(is-map(get(b, "Record")), get(b, "Record"), {})
+  rec-status get(rec, "RecordStatus")
+  sd-match get(sd, "match")
+  matched cond {
+    is-bool(sd-match) => { sd-match }
+    is-str(rec-status) => { eq(lowercase(trim(rec-status)), "match") }
+    => { null }
+  }
+
+  {
+    id: get(b, "id"),
+    type: or(get(b, "type"), get(b, "ProductName")),
+    event-type: or(get(ev, "type"), get(b, "eventType"), get(b, "type")),
+    timestamp: extract-timestamp(b),
+    flow-id: get(b, "flowId"),
+    user-id: or(get(b, "userId"), get(ev, "user")),
+    service-type: get(b, "serviceType"),
+    service-status: or(get(sd, "serviceStatus"), rec-status),
+    matched: matched,
+    country-code: or(get(tx-info, "countryCode"), get(b, "CountryCode")),
+    transaction-id: or(get(tx-info, "transactionId"), get(b, "TransactionID")),
+    transaction-record-id: or(get(tx-info, "transactionRecordId"), get(rec, "TransactionRecordID")),
+    test: get(b, "test"),
+    retry: get(b, "retry"),
+    data: if(not(is-empty(sd)), sd, b),
+    raw: body
+  }
+}
+
+dedupe-key
+meta {
+    doc: """
+    Deterministic deduplication key for a normalized Trulioo webhook event
+    (see `parse-event`). Uses `trulioo:evt:{id}` when `event.id` is present,
+    falling back to `trulioo:tr:{transaction-record-id}:{event-type}`,
+    `trulioo:tx:{transaction-id}`, or `trulioo:sha256:{digest}`.
+
+    **Example**
+
+    ```hot
+    ::trulioo::webhooks/dedupe-key({id: "evt_123"})  // "trulioo:evt:evt_123"
+    ```
+    """
+}
+fn (event: Any): Str {
+  id if(is-map(event), get(event, "id"), null)
+  tr-id if(is-map(event), get(event, "transaction-record-id"), null)
+  tx-id if(is-map(event), get(event, "transaction-id"), null)
+  ev-type if(is-map(event), get(event, "event-type"), null)
+  cond {
+    and(is-str(id), not(is-blank(id))) => { `trulioo:evt:${trim(id)}` }
+    and(is-str(tr-id), not(is-blank(tr-id))) => {
+      suffix if(and(is-str(ev-type), not(is-blank(ev-type))), `:${trim(ev-type)}`, "")
+      `trulioo:tr:${trim(tr-id)}${suffix}`
+    }
+
+    and(is-str(tx-id), not(is-blank(tx-id))) => { `trulioo:tx:${trim(tx-id)}` }
+    => { `trulioo:sha256:${::hash/sha256(to-json(event))}` }
+  }
+}
+
+construct-event
+meta {
+    ctx: {"trulioo.webhook.secret": {required: false}},
+    doc: """
+    Verify an inbound Trulioo webhook request (see `verify-request`) and
+    return the normalized event (see `parse-event`), or an `Err` when
+    verification fails or the body is not valid JSON. Pass `tolerance-seconds`
+    (e.g. `300`) to also reject replayed timestamps.
+
+    **Example**
+
+    ```hot
+    trulioo-webhook
+    meta {webhook: {service: "trulioo", path: "/trulioo/webhook"}, secret-headers: ["x-trulioo-signature"]}
+    fn (request) {
+      event ::trulioo::webhooks/construct-event(request)
+      cond {
+        is-err(event) => { ::hot::http/HttpResponse({status: 401, body: "invalid signature"}) }
+        => {
+          key ::trulioo::webhooks/dedupe-key(event)
+          ::hot::http/HttpResponse({status: 200, body: {received: true, key: key}})
+        }
+      }
+    }
+    ```
+    """
+}
+fn
+(request: Map): Map {
+  secret or(::ctx/get("trulioo.webhook.secret"), "")
+  if(is-empty(trim(Str(secret))),
+    fail("trulioo.webhook.secret is not set. Add your Trulioo webhook HMAC secret in Context Variables to verify webhook requests.")
+  )
+  construct-event(request, secret, null)
+},
+(request: Map, secret: Str | Bytes): Map {
+  construct-event(request, secret, null)
+},
+(request: Map, secret: Str | Bytes, tolerance-seconds: Int?): Map {
+  cond {
+    not(verify-request(request, secret, tolerance-seconds)) => {
+      err("trulioo: webhook signature verification failed")
+    }
+
+    is-map(get(request, "body")) => { parse-event(request.body) }
+    => {
+      parsed decode-raw-json(::hot::http/raw-body(request))
+      if(is-err(parsed), err("trulioo: webhook body is not valid JSON"), parse-event(parsed))
+    }
+  }
+}

@@ -1,0 +1,1666 @@
+::freshservice::api ns
+meta {
+    ctx: {
+        "freshservice.api.key": {required: false},
+        "freshservice.domain": {required: false, secret: false},
+        "freshservice.base.url": {required: false, secret: false}
+    },
+    doc: """
+    Transport for the Freshservice REST API v2 (`https://{domain}.freshservice.com/api/v2/...`).
+
+    - **Authentication**: HTTP Basic `base64("{api-key}:X")` using your
+      Freshservice API key as the username and `"X"` as the password.
+    - **Per-call credentials**: every API-calling function accepts an optional
+      trailing `opts` Map (`api-key`, `domain`, `base-url`), resolved by
+      `resolve-from` / `resolve`. Explicit blank or null keys in `opts` return
+      an `Err` and never fall back to context. Passing `domain` or `base-url`
+      in `opts` requires `api-key` in the same `opts` so context secrets never
+      leak to a custom host. Every credential is masked with
+      `::hot::ctx/mark-secret`.
+    - **No silent retries**: non-2xx responses return `err(HttpError)` with
+      `retry-after`, `X-Ratelimit-*` / `X-RateLimit-Account-*` metadata, and
+      PII/secret redaction. Check `is-retryable` and let a handler or schedule
+      `retry` policy back off.
+    - **Pagination**: RFC 5988 `Link: <...>; rel="next"` header parsing with
+      same-origin validation and Freshservice envelope extraction
+      (`parse-next-link`, `list-page`, `collect-links`, `collect`).
+    - **Escape hatch**: `call` and `send` cover any Freshservice REST API v2
+      endpoint not explicitly wrapped.
+    """
+}
+
+::b64 ::hot::base64
+::ctx ::hot::ctx
+::re ::hot::regex
+::uri ::hot::uri
+
+is-ok-response ::hot::http/is-ok-response
+HttpRequest ::hot::http/HttpRequest
+HttpResponse ::hot::http/HttpResponse
+
+USER_AGENT
+meta {
+    doc: """User-Agent header sent on all Freshservice API requests."""
+}
+"hot-dev-freshservice/0.1.0"
+
+API_PREFIX
+meta {
+    doc: """Freshservice REST API v2 path prefix."""
+}
+"/api/v2"
+
+DEFAULT_PER_PAGE
+meta {
+    doc: """Freshservice default page size for list endpoints (`30`)."""
+}
+30
+
+MAX_PER_PAGE
+meta {
+    doc: """Freshservice maximum page size for list endpoints (`100`)."""
+}
+100
+
+DEFAULT_MAX_ITEMS
+meta {
+    doc: """Default maximum items collected by `list-all-*` helpers (`1000`)."""
+}
+1000
+
+MAX_PAGES
+meta {
+    doc: """Hard safety cap on pages followed by `collect-links`."""
+}
+1000
+
+RETRYABLE_STATUSES
+meta {
+    doc: """HTTP status codes treated as retryable by `is-retryable`."""
+}
+[408, 429, 500, 502, 503, 504]
+
+OPT_KEYS
+meta {no-doc: true}
+["api-key", "domain", "base-url"]
+
+URL_OPT_KEYS
+meta {no-doc: true}
+["domain", "base-url"]
+
+SENSITIVE_KEYS
+meta {no-doc: true}
+[
+  "apikey",
+  "apitoken",
+  "secret",
+  "password",
+  "token",
+  "authorization",
+  "accesstoken",
+  "refreshtoken",
+  "cookie",
+  "setcookie",
+  "email",
+  "primaryemail",
+  "secondaryemails",
+  "fromemail",
+  "toemails",
+  "ccemails",
+  "bccemails",
+  "fwdemails",
+  "replyccemails",
+  "notifyemails",
+  "otheremails",
+  "phone",
+  "workphonenumber",
+  "mobilephonenumber",
+  "mobile",
+  "address",
+  "ssn",
+  "socialsecuritynumber",
+  "dob",
+  "dateofbirth",
+  "birthdate",
+  "creditcard",
+  "cardnumber"
+]
+
+PRESERVED_ERROR_KEYS
+meta {no-doc: true}
+["field", "code"]
+
+// ---------------------------------------------------------------------------
+// Internal helpers
+// ---------------------------------------------------------------------------
+
+non-blank
+meta {no-doc: true}
+fn (value: Any): Str? {
+  cond {
+    is-str(value) => {
+      trimmed trim(value)
+      if(is-empty(trimmed), null, trimmed)
+    }
+    => { null }
+  }
+}
+
+strip-trailing-slashes
+meta {no-doc: true}
+fn (url: Str): Str {
+  cond {
+    ends-with(url, "/") => { strip-trailing-slashes(slice(url, 0, sub(length(url), 1))) }
+    => { url }
+  }
+}
+
+mark-if-present
+meta {no-doc: true}
+fn (value: Any): Any {
+  s non-blank(value)
+  if(is-some(s), ::ctx/mark-secret(s), value)
+}
+
+header-get
+meta {no-doc: true}
+fn (headers: Any, name: Str): Any {
+  cond {
+    not(is-map(headers)) => { null }
+    => {
+      target lowercase(name)
+      matched find-first(keys(headers), (k) { eq(lowercase(Str(k)), target) })
+      if(is-some(matched), get(headers, matched), null)
+    }
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Redaction
+// ---------------------------------------------------------------------------
+
+redact-text
+meta {
+    doc: """
+    Mask PII and credentials in free text: `Basic`/`Bearer` authorization
+    values become `[redacted-token]`, email addresses become `[redacted-email]`,
+    and phone numbers, SSNs, dates of birth, or long numeric identifiers become
+    `[redacted]`. Freshservice error codes and field names are preserved.
+    Exposed for testing.
+
+    **Example**
+
+    ```hot
+    ::freshservice::api/redact-text("Duplicate email alice@acme.com, phone 512-555-0100")
+    // "Duplicate email [redacted-email], phone [redacted]"
+    ```
+    """
+}
+fn (text: Str): Str {
+  text
+    |> ::re/replace-all("(?i)\\b(?:Basic|Bearer)\\s+[A-Za-z0-9._~+/=-]+", "[redacted-token]")
+    |> ::re/replace-all("[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\\.[A-Za-z]{2,}", "[redacted-email]")
+    |> ::re/replace-all("\\([0-9]{3}\\)[ .-]?[0-9]{3}[ .-]?[0-9]{4}", "[redacted]")
+    |> ::re/replace-all("\\+[0-9][0-9()./ -]{6,}[0-9]\\b", "[redacted]")
+    |> ::re/replace-all("\\b[0-9][0-9()./ -]{6,}[0-9]\\b", "[redacted]")
+}
+
+is-sensitive-key
+meta {
+    doc: """
+    True for a map key in the sensitive PII/credential key list in any casing
+    (`email`, `primary_email`, `phone`, `work_phone_number`, `api_key`,
+    `Authorization`, ...). Exposed for testing.
+
+    **Example**
+
+    ```hot
+    ::freshservice::api/is-sensitive-key("primary_email")  // true
+    ::freshservice::api/is-sensitive-key("field")          // false
+    ```
+    """
+}
+fn (key: Any): Bool {
+  normalized lowercase(Str(key)) |> replace("-", "") |> replace("_", "")
+  in(normalized, SENSITIVE_KEYS)
+}
+
+redact
+meta {
+    doc: """
+    Recursively redact PII and secrets from a decoded error body: values under
+    sensitive keys become `"[redacted]"`, Freshservice error metadata keys
+    (`field`, `code`) remain intact, and other strings are passed through
+    `redact-text`. Applied to every `HttpError`. Exposed for testing.
+
+    **Example**
+
+    ```hot
+    ::freshservice::api/redact({primary_email: "ada@acme.com", errors: [{field: "email", message: "ada@acme.com is invalid", code: "invalid_value"}]})
+    // {primary_email: "[redacted]", errors: [{field: "email", message: "[redacted-email] is invalid", code: "invalid_value"}]}
+    ```
+    """
+}
+fn (value: Any): Any {
+  cond {
+    is-map(value) => {
+      reduce(keys(value), (acc, k) {
+        v get(value, k)
+        redacted cond {
+          and(is-sensitive-key(k), is-some(v)) => { "[redacted]" }
+          and(in(Str(k), PRESERVED_ERROR_KEYS), is-str(v)) => { v }
+          => { redact(v) }
+        }
+
+        assoc(acc, k, redacted)
+      }, {})
+    }
+
+    is-vec(value) => { map(value, (item) { redact(item) }) }
+    is-str(value) => { redact-text(value) }
+    => { value }
+  }
+}
+
+redact-headers
+meta {no-doc: true}
+fn (headers: Map): Map {
+  reduce(keys(headers), (acc, k) {
+    v get(headers, k)
+    assoc(acc, k, if(and(is-sensitive-key(k), is-some(v)), "[redacted]", v))
+  }, {})
+}
+
+// ---------------------------------------------------------------------------
+// Errors and rate-limit headers
+// ---------------------------------------------------------------------------
+
+HttpError
+meta {
+    doc: """
+    A non-2xx Freshservice response.
+
+    - `status`: HTTP status code (400, 401, 403, 404, 422, 429, 5xx, ...)
+    - `headers`: response headers Map (sensitive headers redacted)
+    - `body`: decoded and PII/secret-redacted response body
+    - `message`: one readable, redacted line, e.g.
+      `"freshservice: HTTP 400: Validation failed - subject: Mandatory attribute missing [missing_field]"`
+    - `description`: redacted Freshservice top-level `description`, else null
+    - `code`: Freshservice top-level `code` or first error entry `code`, else null
+    - `errors`: Vec of redacted `{field, message, code}` entries (`[]` when absent)
+    - `retry-after`: seconds parsed from `Retry-After` (set on 429), else null
+    - `rate-limit-total`: parsed `X-Ratelimit-Total` or `X-RateLimit-Account-Total`, else null
+    - `rate-limit-remaining`: parsed `X-Ratelimit-Remaining` (or computed `total - used`), else null
+    - `rate-limit-used`: parsed `X-Ratelimit-Used-Currentrequest` or `X-RateLimit-Account-Used`, else null
+
+    PII and credentials are redacted from `body`, `description`, `errors`, and
+    `message`, so an `HttpError` is safe to log.
+    """
+}
+type {
+    status: Int,
+    headers: Map,
+    body: Any,
+    message: Str,
+    description: Str?,
+    code: Str?,
+    errors: Vec,
+    retry-after: Int?,
+    rate-limit-total: Int?,
+    rate-limit-remaining: Int?,
+    rate-limit-used: Int?
+}
+
+parse-int
+meta {
+    doc: """
+    Parse an integer from an `Int` or decimal-digit `Str`; returns null for
+    anything else. Never errs on bad input. Exposed for testing.
+
+    **Example**
+
+    ```hot
+    ::freshservice::api/parse-int("42")    // 42
+    ::freshservice::api/parse-int("soon")  // null
+    ```
+    """
+}
+fn (value: Any): Int? {
+  cond {
+    is-int(value) => { value }
+    not(is-str(value)) => { null }
+    ::re/is-match(trim(value), "^-?[0-9]{1,15}$") => { Int(trim(value)) }
+    => { null }
+  }
+}
+
+parse-retry-after
+meta {
+    doc: """
+    Parse the `Retry-After` header (case-insensitive) as a non-negative integer
+    number of seconds, or null when absent or non-numeric. Exposed for testing.
+
+    **Example**
+
+    ```hot
+    ::freshservice::api/parse-retry-after({"Retry-After": "30"})  // 30
+    ::freshservice::api/parse-retry-after({})                     // null
+    ```
+    """
+}
+fn (headers: Any): Int? {
+  secs parse-int(header-get(headers, "retry-after"))
+  if(and(is-some(secs), gte(secs, 0)), secs, null)
+}
+
+rate-limit-total
+meta {
+    doc: """
+    Parse Freshservice's `X-Ratelimit-Total` or `X-RateLimit-Account-Total`
+    response header (calls allowed per minute for your plan), or null when
+    absent.
+
+    **Example**
+
+    ```hot
+    ::freshservice::api/rate-limit-total({"X-RateLimit-Account-Total": "400"})  // 400
+    ```
+    """
+}
+fn (headers: Any): Int? {
+  or(
+    parse-int(header-get(headers, "x-ratelimit-total")),
+    parse-int(header-get(headers, "x-ratelimit-account-total"))
+  )
+}
+
+rate-limit-used
+meta {
+    doc: """
+    Parse Freshservice's `X-Ratelimit-Used-Currentrequest` or
+    `X-RateLimit-Account-Used` response header, or null when absent.
+
+    **Example**
+
+    ```hot
+    ::freshservice::api/rate-limit-used({"X-RateLimit-Account-Used": "12"})  // 12
+    ```
+    """
+}
+fn (headers: Any): Int? {
+  or(
+    parse-int(header-get(headers, "x-ratelimit-used-currentrequest")),
+    parse-int(header-get(headers, "x-ratelimit-account-used"))
+  )
+}
+
+rate-limit-remaining
+meta {
+    doc: """
+    Parse Freshservice's `X-Ratelimit-Remaining` response header (remaining
+    calls in the current minute window). Falls back to
+    `max(0, total - used)` when `X-RateLimit-Account-Total` and
+    `X-RateLimit-Account-Used` are present; null when absent.
+
+    **Example**
+
+    ```hot
+    ::freshservice::api/rate-limit-remaining({"x-ratelimit-remaining": "385"})  // 385
+    ```
+    """
+}
+fn (headers: Any): Int? {
+  direct parse-int(header-get(headers, "x-ratelimit-remaining"))
+  cond {
+    is-some(direct) => { direct }
+    => {
+      acct-total parse-int(header-get(headers, "x-ratelimit-account-total"))
+      acct-used parse-int(header-get(headers, "x-ratelimit-account-used"))
+      if(and(is-some(acct-total), is-some(acct-used)), max(0, sub(acct-total, acct-used)), null)
+    }
+  }
+}
+
+rate-limit-info
+meta {
+    doc: """
+    Extract Freshservice's rate-limit headers (`X-Ratelimit-*` /
+    `X-RateLimit-Account-*` and `Retry-After`) into
+    `{total, remaining, used, retry-after}`.
+
+    **Example**
+
+    ```hot
+    ::freshservice::api/rate-limit-info({"X-RateLimit-Account-Total": "400", "X-RateLimit-Account-Used": "12"})
+    // {total: 400, remaining: 388, used: 12, retry-after: null}
+    ```
+    """
+}
+fn (headers: Any): Map {
+  {
+    total: rate-limit-total(headers),
+    remaining: rate-limit-remaining(headers),
+    used: rate-limit-used(headers),
+    retry-after: parse-retry-after(headers)
+  }
+}
+
+decode-body
+meta {no-doc: true}
+fn (body: Any): Any {
+  cond {
+    is-bytes(body) => {
+      text Str(body)
+      parsed from-json(text)
+      if(is-err(parsed), text, parsed)
+    }
+
+    is-str(body) => {
+      trimmed trim(body)
+      cond {
+        or(starts-with(trimmed, "{"), starts-with(trimmed, "[")) => {
+          parsed from-json(trimmed)
+          if(is-err(parsed), body, parsed)
+        }
+        => { body }
+      }
+    }
+    => { body }
+  }
+}
+
+error-entries
+meta {
+    doc: """
+    Extract Freshservice's `errors` array from a decoded error body as
+    `{field, message, code}` entries (absent parts null). Exposed for testing.
+
+    **Example**
+
+    ```hot
+    ::freshservice::api/error-entries({
+      description: "Validation failed",
+      errors: [{field: "subject", message: "Mandatory attribute missing", code: "missing_field"}]
+    })
+    // [{field: "subject", message: "Mandatory attribute missing", code: "missing_field"}]
+    ```
+    """
+}
+fn (body: Any): Vec {
+  raw if(is-map(body), get(body, "errors"), null)
+  cond {
+    not(is-vec(raw)) => { [] }
+    => {
+      map(filter(raw, is-map), (e) {
+        {
+          field: non-blank(get(e, "field")),
+          message: non-blank(get(e, "message")),
+          code: non-blank(get(e, "code"))
+        }
+      })
+    }
+  }
+}
+
+format-error-entry
+meta {no-doc: true}
+fn (entry: Map): Str? {
+  field get(entry, "field")
+  msg get(entry, "message")
+  code get(entry, "code")
+  base cond {
+    and(is-some(field), is-some(msg)) => { `${field}: ${msg}` }
+    is-some(msg) => { msg }
+    is-some(field) => { field }
+    => { null }
+  }
+
+  cond {
+    and(is-some(base), is-some(code)) => { `${base} [${code}]` }
+    is-some(base) => { base }
+    is-some(code) => { `[${code}]` }
+    => { null }
+  }
+}
+
+error-message
+meta {
+    doc: """
+    Format a one-line, redacted summary message from an HTTP status and decoded
+    Freshservice error body (`{description, errors: [{field, message, code}]}`,
+    `{code, message}`, or plain text). Exposed for testing.
+
+    **Example**
+
+    ```hot
+    ::freshservice::api/error-message(400, {
+      description: "Validation failed",
+      errors: [{field: "subject", message: "Mandatory attribute missing", code: "missing_field"}]
+    })
+    // "freshservice: HTTP 400: Validation failed - subject: Mandatory attribute missing [missing_field]"
+    ```
+    """
+}
+fn (status: Int, body: Any): Str {
+  desc if(is-map(body), non-blank(get(body, "description")), null)
+  top-code if(is-map(body), non-blank(get(body, "code")), null)
+  top-msg if(is-map(body), non-blank(get(body, "message")), null)
+  entries error-entries(body)
+  entry-texts filter(map(entries, format-error-entry), is-some)
+
+  prefix if(is-some(top-code), `freshservice: HTTP ${status} [${top-code}]`, `freshservice: HTTP ${status}`)
+  summary or(desc, top-msg)
+  detail cond {
+    and(is-some(summary), not(is-empty(entry-texts))) => { `${summary} - ${join(entry-texts, "; ")}` }
+    is-some(summary) => { summary }
+    not(is-empty(entry-texts)) => { join(entry-texts, "; ") }
+    and(is-str(body), is-some(non-blank(body))) => {
+      t trim(body)
+      if(gt(length(t), 200), `${slice(t, 0, 200)}...`, t)
+    }
+    => { "no error details" }
+  }
+
+  `${prefix}: ${redact-text(detail)}`
+}
+
+HttpResponse -> HttpError
+meta {
+    doc: """Coerce a non-2xx `HttpResponse` into a PII-redacted `HttpError`, lifting Freshservice's `description`, `errors`, `code`, `Retry-After`, and rate-limit headers."""
+}
+fn (response: HttpResponse): HttpError {
+  headers redact-headers(or(response.headers, {}))
+  body redact(decode-body(response.body))
+  entries error-entries(body)
+  desc if(is-map(body), non-blank(get(body, "description")), null)
+  top-code if(is-map(body), non-blank(get(body, "code")), null)
+  first-entry-code if(is-empty(entries), null, first(entries).code)
+  HttpError({
+    status: response.status,
+    headers: headers,
+    body: body,
+    message: error-message(response.status, body),
+    description: desc,
+    code: or(top-code, first-entry-code),
+    errors: entries,
+    retry-after: parse-retry-after(headers),
+    rate-limit-total: rate-limit-total(headers),
+    rate-limit-remaining: rate-limit-remaining(headers),
+    rate-limit-used: rate-limit-used(headers)
+  })
+}
+
+plain-error
+meta {no-doc: true}
+fn (error: Result): Any {
+  payload if(is-err(error), err-value(error), error)
+  if(or(is-null(payload), is-str(payload)), payload, untype(payload))
+}
+
+error-status
+meta {
+    doc: """
+    The HTTP status of a failed call (an `HttpError` or a `Result.Err` holding
+    one), or null for transport or configuration errors.
+
+    **Example**
+
+    ```hot
+    ::freshservice::api/error-status(err({status: 429}))           // 429
+    ::freshservice::api/error-status(err("connection refused"))    // null
+    ```
+    """
+}
+fn (error: Result): Int? {
+  payload plain-error(error)
+  if(is-map(payload), get(payload, "status"), null)
+}
+
+retry-after
+meta {
+    doc: """
+    The `retry-after` seconds from an `HttpError`, a `Result.Err` holding one,
+    an `HttpResponse`, or a headers Map; null when absent.
+
+    **Example**
+
+    ```hot
+    ::freshservice::api/retry-after(err({status: 429, retry-after: 15}))  // 15
+    ::freshservice::api/retry-after({"Retry-After": "8"})                 // 8
+    ```
+    """
+}
+fn (value: Result): Int? {
+  payload plain-error(value)
+  cond {
+    not(is-map(payload)) => { null }
+    is-some(get(payload, "retry-after")) => { parse-int(get(payload, "retry-after")) }
+    is-map(get(payload, "headers")) => { parse-retry-after(get(payload, "headers")) }
+    => { parse-retry-after(payload) }
+  }
+}
+
+is-retryable
+meta {
+    doc: """
+    True when a failed call is worth retrying later: HTTP 408, 429, 500, 502,
+    503, or 504.
+
+    **Example**
+
+    ```hot
+    ::freshservice::api/is-retryable(err({status: 429}))  // true
+    ::freshservice::api/is-retryable(err({status: 400}))  // false
+    ```
+    """
+}
+fn (error: Result): Bool {
+  status error-status(error)
+  and(is-some(status), in(status, RETRYABLE_STATUSES))
+}
+
+// ---------------------------------------------------------------------------
+// Domain, base URL, and auth
+// ---------------------------------------------------------------------------
+
+RequestOptions
+meta {
+    doc: """
+    Per-request options accepted as the optional last argument of every
+    API-calling function. A plain Map with the same keys works too.
+
+    - `api-key`: Freshservice API key for this call (masked in call records)
+    - `domain`: Freshservice subdomain (e.g. `"acme"` or
+      `"acme.freshservice.com"`)
+    - `base-url`: explicit API base URL (overrides `domain`, e.g. for custom
+      domains, regional hosts, or local test servers)
+
+    Passing `domain` or `base-url` requires `api-key` in the same `opts` so
+    context credentials are never sent to a custom host. Blank or null explicit
+    values return an `Err` and never fall back to context.
+    """
+}
+type {
+    api-key: Str?,
+    domain: Str?,
+    base-url: Str?
+}
+
+normalize-domain
+meta {
+    doc: """
+    Reduce `"acme"`, `"acme.freshservice.com"`,
+    `"https://acme.freshservice.com/"`, or
+    `"https://ACME.freshservice.com/api/v2"` to the bare lowercase handle
+    `"acme"`. Anything that is not a plain Freshservice subdomain afterwards
+    (other hosts, userinfo, slashes, empty) returns an `Err` so a bad value
+    cannot route credentials to another host. Exposed for testing.
+
+    **Example**
+
+    ```hot
+    ::freshservice::api/normalize-domain("https://Acme.freshservice.com/api/v2")  // "acme"
+    ```
+    """
+}
+fn (domain: Str): Str {
+  stripped lowercase(trim(domain))
+    |> ::re/replace-all("^https?://", "")
+    |> ::re/replace-all("/.*$", "")
+    |> ::re/replace-all("\\.freshservice\\.com$", "")
+  cond {
+    ::re/is-match(stripped, "^[a-z0-9][a-z0-9-]*$") => { stripped }
+    => { err(`freshservice: domain must be a Freshservice subdomain like "acme" or "acme.freshservice.com" (got '${domain}')`) }
+  }
+}
+
+domain-base-url
+meta {
+    doc: """
+    Build `https://{domain}.freshservice.com/api/v2` from a Freshservice
+    subdomain handle or full `*.freshservice.com` host (see
+    `normalize-domain`).
+
+    **Example**
+
+    ```hot
+    ::freshservice::api/domain-base-url("acme.freshservice.com")
+    // "https://acme.freshservice.com/api/v2"
+    ```
+    """
+}
+fn (domain: Str): Str {
+  handle normalize-domain(domain)
+  if(is-err(handle), handle, `https://${handle}.freshservice.com${API_PREFIX}`)
+}
+
+normalize-base-url
+meta {
+    doc: """
+    Validate and normalize an explicit Freshservice `base-url`: requires an
+    `https://` or `http://` scheme with no userinfo, query, or fragment, strips
+    trailing slashes, and appends `/api/v2` if not already present. Exposed for
+    testing.
+
+    **Example**
+
+    ```hot
+    ::freshservice::api/normalize-base-url("https://itsm.acme.com/")
+    // "https://itsm.acme.com/api/v2"
+
+    ::freshservice::api/normalize-base-url("https://acme.freshservice.com/api/v2/")
+    // "https://acme.freshservice.com/api/v2"
+    ```
+    """
+}
+fn (url: Str): Str {
+  trimmed strip-trailing-slashes(trim(url))
+  cond {
+    not(::re/is-match(trimmed, "(?i)^https?://[^\\s/?#@]+(?:/[^\\s?#]*)?$")) => {
+      err(`freshservice: base-url must be a valid http(s) URL without userinfo, query, or fragment (got '${url}')`)
+    }
+    => {
+      normalized cond {
+        starts-with(lowercase(trimmed), "https://") => { `https://${slice(trimmed, 8)}` }
+        => { `http://${slice(trimmed, 7)}` }
+      }
+
+      if(ends-with(normalized, API_PREFIX), normalized, `${normalized}${API_PREFIX}`)
+    }
+  }
+}
+
+origin-of
+meta {
+    doc: """
+    Extract the `scheme://host[:port]` origin from an `http(s)` URL. Exposed
+    for testing.
+
+    **Example**
+
+    ```hot
+    ::freshservice::api/origin-of("https://acme.freshservice.com/api/v2/changes")
+    // "https://acme.freshservice.com"
+    ```
+    """
+}
+fn (url: Str): Str {
+  found ::re/find(url, "(?i)^https?://[^/?#]+")
+  if(is-map(found), get(found, "match", url), url)
+}
+
+auth-header
+meta {
+    doc: """
+    Freshservice HTTP Basic authorization header: `Basic base64("{api-key}:X")`.
+    Exposed for testing.
+
+    **Example**
+
+    ```hot
+    ::freshservice::api/auth-header("fs_key_123")
+    // "Basic ZnNfa2V5XzEyMzpY"
+    ```
+    """
+}
+fn (api-key: Str): Str {
+  credentials `${api-key}:X`
+  `Basic ${::b64/encode(Bytes(credentials))}`
+}
+
+blank-option
+meta {no-doc: true}
+fn (opts: Map, names: Vec): Str? {
+  find-first(names, (name) { and(in(name, keys(opts)), is-null(non-blank(get(opts, name)))) })
+}
+
+split-opts
+meta {
+    doc: """
+    Split a Map into `{params, opts}` by separating per-call credential/routing
+    keys (`api-key`, `domain`, `base-url`) from endpoint query or body
+    parameters. Blank or null credential keys are preserved in `opts` so
+    `resolve` rejects them instead of falling back to context. Exposed for
+    testing.
+
+    **Example**
+
+    ```hot
+    ::freshservice::api/split-opts({workspace_id: 2, api-key: "k", domain: "acme"})
+    // {params: {workspace_id: 2}, opts: {api-key: "k", domain: "acme"}}
+    ```
+    """
+}
+fn (arg: Any): Map {
+  raw if(is-null(arg), {}, untype(arg))
+  opts filter-keys(raw, (k) { in(Str(k), OPT_KEYS) })
+  params filter-keys(raw, (k) { not(in(Str(k), OPT_KEYS)) })
+  {params: params, opts: opts}
+}
+
+resolve-from
+meta {
+    doc: """
+    Pure credential resolver: resolves `{base-url, origin, api-key,
+    authorization}` from per-call `options` over `ctx-values` (a Map of
+    `freshservice.*` context variables).
+
+    Security guarantees:
+    - Any of `api-key`, `domain`, or `base-url` present in `options` with a
+      blank or null value returns an `Err` naming the key (never falls back to
+      context).
+    - Passing `domain` or `base-url` in `options` without `api-key` returns an
+      `Err` so context secrets are never sent to a custom host.
+
+    Exposed for testing; `resolve` feeds it the context variables and masks
+    secrets.
+
+    **Example**
+
+    ```hot
+    creds ::freshservice::api/resolve-from({}, {"freshservice.domain": "acme", "freshservice.api.key": "fs_key_123"})
+    creds.base-url       // "https://acme.freshservice.com/api/v2"
+    creds.authorization  // "Basic ZnNfa2V5XzEyMzpY"
+    ```
+    """
+}
+fn (options: Any, ctx-values: Map): Map {
+  opts if(is-null(options), {}, untype(options))
+  blank blank-option(opts, OPT_KEYS)
+  url-key find-first(URL_OPT_KEYS, (name) { in(name, keys(opts)) })
+  has-opt-key in("api-key", keys(opts))
+
+  cond {
+    is-some(blank) => {
+      err(`freshservice: ${blank} is in the call's opts but is blank or null. Pass a value, or leave ${blank} out.`)
+    }
+
+    and(is-some(url-key), not(has-opt-key)) => {
+      err(`freshservice: ${url-key} is in the call's opts without api-key. Pass api-key with it. Context credentials are never sent to a per-call domain or base-url.`)
+    }
+    => {
+      api-key if(has-opt-key, non-blank(get(opts, "api-key")), non-blank(get(ctx-values, "freshservice.api.key")))
+      opt-base non-blank(get(opts, "base-url"))
+      opt-domain non-blank(get(opts, "domain"))
+      ctx-base non-blank(get(ctx-values, "freshservice.base.url"))
+      ctx-domain non-blank(get(ctx-values, "freshservice.domain"))
+
+      base cond {
+        is-some(opt-base) => { normalize-base-url(opt-base) }
+        is-some(opt-domain) => { domain-base-url(opt-domain) }
+        is-some(ctx-base) => { normalize-base-url(ctx-base) }
+        is-some(ctx-domain) => { domain-base-url(ctx-domain) }
+        => { null }
+      }
+
+      cond {
+        is-null(api-key) => {
+          err("freshservice: freshservice.api.key is not set. Add your Freshservice API key in Context Variables, or pass {api-key: ...} in the call's opts.")
+        }
+
+        is-err(base) => { base }
+        is-null(base) => {
+          err("freshservice: freshservice.domain is not set. Add your Freshservice subdomain (e.g. \"acme\" or \"acme.freshservice.com\") or freshservice.base.url in Context Variables, or pass {domain: ..., api-key: ...} in the call's opts.")
+        }
+        => {
+          {
+            base-url: base,
+            origin: origin-of(base),
+            api-key: api-key,
+            authorization: auth-header(api-key)
+          }
+        }
+      }
+    }
+  }
+}
+
+resolve
+meta {
+    ctx: {
+        "freshservice.api.key": {required: false},
+        "freshservice.domain": {required: false, secret: false},
+        "freshservice.base.url": {required: false, secret: false}
+    },
+    doc: """
+    Resolve `{base-url, origin, api-key, authorization}` for one call from
+    per-call `options` over context variables (see `resolve-from`). Marks both
+    the API key and encoded `Authorization` value as secrets via
+    `::hot::ctx/mark-secret`, and never writes `options` to context.
+
+    **Example**
+
+    ```hot
+    creds ::freshservice::api/resolve({domain: "tenant-b", api-key: "tenant-b-key"})
+    creds.base-url  // "https://tenant-b.freshservice.com/api/v2"
+    ```
+    """
+}
+fn (options: Any): Map {
+  opts if(is-null(options), {}, untype(options))
+  mark-if-present(get(opts, "api-key"))
+  ctx-key ::ctx/get("freshservice.api.key")
+  mark-if-present(ctx-key)
+  resolved resolve-from(opts, {
+    "freshservice.api.key": ctx-key,
+    "freshservice.domain": ::ctx/get("freshservice.domain"),
+    "freshservice.base.url": ::ctx/get("freshservice.base.url")
+  })
+  cond {
+    is-err(resolved) => { resolved }
+    => {
+      mark-if-present(resolved.authorization)
+      resolved
+    }
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Bodies, query strings, paths, envelopes, and URLs
+// ---------------------------------------------------------------------------
+
+compact
+meta {
+    doc: """
+    Drop null values recursively through Maps and Vecs so unset optional fields
+    are omitted rather than sent as JSON `null`. `false`, `0`, and `""` are
+    preserved. Exposed for testing.
+
+    **Example**
+
+    ```hot
+    ::freshservice::api/compact({subject: "Upgrade DB", risk: null, tags: ["prod", null], planning_fields: {backout_plan: "Rollback", note: null}})
+    // {subject: "Upgrade DB", tags: ["prod"], planning_fields: {backout_plan: "Rollback"}}
+    ```
+    """
+}
+fn (value: Any): Any {
+  cond {
+    is-map(value) => {
+      reduce(keys(value), (acc, k) {
+        v get(value, k)
+        if(is-null(v), acc, assoc(acc, k, compact(v)))
+      }, {})
+    }
+
+    is-vec(value) => { map(filter(value, is-some), (item) { compact(item) }) }
+    => { value }
+  }
+}
+
+query-string
+meta {
+    doc: """
+    Build a `?a=1&b=2` query string from `params`, dropping null values. Vec
+    values are comma-joined (Freshservice's `include=requester,stats` form).
+    Returns `""` when nothing remains. Exposed for testing.
+
+    **Example**
+
+    ```hot
+    ::freshservice::api/query-string({include: ["requester", "stats"], per_page: 50, filter: null})
+    // "?include=requester%2Cstats&per_page=50"
+
+    ::freshservice::api/query-string({})  // ""
+    ```
+    """
+}
+fn (params: Map): Str {
+  kept filter-vals(untype(or(params, {})), is-some)
+  pairs map(keys(kept), (k) {
+    v get(kept, k)
+    text if(is-vec(v), join(map(v, (x) { Str(x) }), ","), Str(v))
+    `${::uri/encode(Str(k))}=${::uri/encode(text)}`
+  })
+  if(is-empty(pairs), "", `?${join(pairs, "&")}`)
+}
+
+seg
+meta {
+    doc: """
+    Percent-encode one path segment (an ID). Integers pass through as text.
+
+    **Example**
+
+    ```hot
+    ::freshservice::api/seg(42)         // "42"
+    ::freshservice::api/seg("12/../3")  // "12%2F..%2F3"
+    ```
+    """
+}
+fn (id: Any): Str {
+  ::uri/encode(Str(id))
+}
+
+require-id
+meta {
+    doc: """
+    Validate a required resource identifier (`Int` or non-blank `Str`) and
+    return its string form, or an `Err` naming `label` without echoing input.
+    Exposed for testing.
+
+    **Example**
+
+    ```hot
+    ::freshservice::api/require-id(42, "change id")        // "42"
+    is-err(::freshservice::api/require-id("", "change id")) // true
+    ```
+    """
+}
+fn (id: Any, label: Str): Str {
+  cond {
+    is-int(id) => {
+      if(gt(id, 0), Str(id), err(`freshservice: ${label} must be a positive integer; nothing was sent`))
+    }
+
+    is-str(id) => {
+      trimmed trim(id)
+      if(is-empty(trimmed), err(`freshservice: ${label} is required; nothing was sent`), trimmed)
+    }
+    => { err(`freshservice: ${label} is required; nothing was sent`) }
+  }
+}
+
+validate-list-params
+meta {
+    doc: """
+    Compact pagination and filter params for Freshservice list endpoints,
+    checking that `per_page` (when set) is between `1` and `100` and `page`
+    (when set) is at least `1`. Exposed for testing.
+
+    **Example**
+
+    ```hot
+    ::freshservice::api/validate-list-params({per_page: 50, page: 2, workspace_id: 2, filter: null})
+    // {per_page: 50, page: 2, workspace_id: 2}
+    ```
+    """
+}
+fn (params: Map): Map {
+  cleaned compact(untype(or(params, {})))
+  raw-per-page get(cleaned, "per_page")
+  raw-page get(cleaned, "page")
+  per-page if(is-null(raw-per-page), null, parse-int(raw-per-page))
+  page if(is-null(raw-page), null, parse-int(raw-page))
+  cond {
+    and(is-some(raw-per-page), or(is-null(per-page), lt(per-page, 1), gt(per-page, MAX_PER_PAGE))) => {
+      err(`freshservice: per_page must be an integer between 1 and ${MAX_PER_PAGE}; nothing was sent`)
+    }
+
+    and(is-some(raw-page), or(is-null(page), lt(page, 1))) => {
+      err("freshservice: page must be an integer >= 1; nothing was sent")
+    }
+    => {
+      with-per if(is-some(per-page), assoc(cleaned, "per_page", per-page), cleaned)
+      if(is-some(page), assoc(with-per, "page", page), with-per)
+    }
+  }
+}
+
+build-url
+meta {
+    doc: """
+    Resolve a relative Freshservice API path (e.g. `"/changes"`) against
+    `base-url` plus `query`, or validate a full URL against `base-url`'s origin
+    so credentials are never sent to another host. Exposed for testing.
+
+    **Example**
+
+    ```hot
+    ::freshservice::api/build-url("https://acme.freshservice.com/api/v2", "/changes", {per_page: 50})
+    // "https://acme.freshservice.com/api/v2/changes?per_page=50"
+    ```
+    """
+}
+fn (base-url: Str, path-or-url: Str, query: Map): Str {
+  base strip-trailing-slashes(trim(base-url))
+  origin origin-of(base)
+  origin-lower lowercase(origin)
+  target trim(path-or-url)
+  target-lower lowercase(target)
+  qs query-string(query)
+  cond {
+    is-empty(target) => { err("freshservice: request path cannot be empty") }
+    ::re/is-match(target, "(?i)^https?://") => {
+      cond {
+        or(starts-with(target-lower, `${origin-lower}/`), starts-with(target-lower, `${origin-lower}?`), eq(target-lower, origin-lower)) => {
+          if(is-empty(qs), target, `${target}${if(contains(target, "?"), `&${slice(qs, 1)}`, qs)}`)
+        }
+        => { err(`freshservice: URL is outside configured origin ${origin}`) }
+      }
+    }
+    => {
+      rel if(starts-with(target, "/"), target, `/${target}`)
+      `${base}${rel}${qs}`
+    }
+  }
+}
+
+unwrap-resource
+meta {
+    doc: """
+    Unwrap a Freshservice single-resource JSON envelope (e.g. `{change: {...}}`,
+    `{ticket: {...}}`, `{approval: {...}}`) when `body` is a Map containing
+    `key` mapped to a Map; passes through `body` otherwise. Exposed for testing.
+
+    **Example**
+
+    ```hot
+    ::freshservice::api/unwrap-resource({change: {id: 42, subject: "Patch DB"}}, "change")
+    // {id: 42, subject: "Patch DB"}
+    ```
+    """
+}
+fn (body: Any, key: Str): Any {
+  cond {
+    is-map(body) => {
+      inner get(body, key)
+      if(is-map(inner), inner, body)
+    }
+    => { body }
+  }
+}
+
+extract-items
+meta {
+    doc: """
+    Extract the Vec of records from a Freshservice list response body: handles
+    Freshservice's resource envelope `{<items-key>: [...]}`, a bare JSON array
+    `[...]`, or an empty `null` body (`[]`). Returns an `Err` when the body is
+    a Map missing `items-key` (or holding a non-Vec value). Exposed for testing.
+
+    **Example**
+
+    ```hot
+    ::freshservice::api/extract-items({changes: [{id: 1}, {id: 2}]}, "changes")
+    // [{id: 1}, {id: 2}]
+    ```
+    """
+}
+fn
+(body: Any): Vec {
+  extract-items(body, null)
+},
+(body: Any, items-key: Str?): Vec {
+  cond {
+    is-null(body) => { [] }
+    is-vec(body) => { body }
+    is-map(body) => {
+      cond {
+        is-some(items-key) => {
+          found get(body, items-key)
+          cond {
+            is-vec(found) => { found }
+            is-null(found) => {
+              if(in(items-key, keys(body)), [], err(`freshservice: expected "${items-key}" array in list response`))
+            }
+            => { err(`freshservice: expected "${items-key}" array in list response`) }
+          }
+        }
+        => {
+          vec-key find-first(keys(body), (k) { is-vec(get(body, k)) })
+          if(is-some(vec-key), get(body, vec-key), err("freshservice: expected a JSON array or resource-wrapped list response"))
+        }
+      }
+    }
+    => { err("freshservice: expected a JSON array or resource-wrapped list response") }
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Requests and escape hatch
+// ---------------------------------------------------------------------------
+
+build-request
+meta {
+    doc: """
+    Build (without sending) the `HttpRequest` for a Freshservice API call. A
+    non-empty Map or Vec `body` is recursively compacted and JSON-encoded;
+    otherwise no body or `Content-Type` header is sent. Exposed for testing.
+
+    **Example**
+
+    ```hot
+    req ::freshservice::api/build-request("post", "https://acme.freshservice.com/api/v2/changes", {subject: "Patch", risk: null}, "fs_key_123")
+    req.method                 // "POST"
+    req.headers.Authorization  // "Basic ZnNfa2V5XzEyMzpY"
+    ```
+    """
+}
+fn (method: Str, url: Str, body: Any, api-key: Str): HttpRequest {
+  payload cond {
+    is-map(body) => { compact(untype(body)) }
+    is-vec(body) => { compact(body) }
+    => { null }
+  }
+
+  has-body cond {
+    is-map(payload) => { not(is-empty(payload)) }
+    is-vec(payload) => { not(is-empty(payload)) }
+    => { false }
+  }
+
+  base-headers {
+    Authorization: auth-header(api-key),
+    Accept: "application/json",
+    User-Agent: USER_AGENT
+  }
+
+  HttpRequest({
+    method: uppercase(method),
+    url: url,
+    headers: if(has-body, {...base-headers, Content-Type: "application/json"}, base-headers),
+    body: if(has-body, to-json(payload), "")
+  })
+}
+
+response-body
+meta {
+    doc: """
+    Normalize a decoded 2xx response body: empty or whitespace-only text (such
+    as `204 No Content` from `DELETE /changes/{id}`) becomes `null`; everything
+    else passes through unchanged. Exposed for testing.
+
+    **Example**
+
+    ```hot
+    ::freshservice::api/response-body("")         // null
+    ::freshservice::api/response-body({id: 42})   // {id: 42}
+    ```
+    """
+}
+fn (body: Any): Any {
+  cond {
+    and(is-str(body), is-empty(trim(or(body, "")))) => { null }
+    => { body }
+  }
+}
+
+send
+meta {
+    doc: """
+    Send one Freshservice REST API v2 request: `path` is relative to `/api/v2`,
+    `query` becomes the URL query string, and a Map `body` becomes the compacted
+    JSON body (`null` sends none). Returns the decoded body on 2xx (`null` for
+    empty 204 responses), or `err(HttpError)` on non-2xx.
+
+    **Example**
+
+    ```hot
+    res ::freshservice::api/send("GET", "/changes/42", {}, null, {})
+    if(is-err(res), ::freshservice::api/error-status(res), res)
+    ```
+    """
+}
+fn
+(method: Str, path: Str, query: Map, body: Any): Any {
+  send(method, path, query, body, {})
+},
+(method: Str, path: Str, query: Map, body: Any, opts: Map): Any {
+  creds resolve(opts)
+  cond {
+    is-err(creds) => { creds }
+    => {
+      url build-url(creds.base-url, path, query)
+      cond {
+        is-err(url) => { url }
+        => {
+          response ::hot::http/request(build-request(method, url, body, creds.api-key))
+          cond {
+            is-err(response) => { response }
+            is-ok-response(response) => { response-body(response.body) }
+            => { err(HttpError(response)) }
+          }
+        }
+      }
+    }
+  }
+}
+
+call
+meta {
+    doc: """
+    Escape hatch for any Freshservice REST API v2 endpoint by `path` (relative
+    to `/api/v2`). `params` becomes the query string for `GET` and `DELETE` and
+    the compacted JSON body otherwise. Returns the decoded response on 2xx or
+    `err(HttpError)`.
+
+    **Example**
+
+    ```hot
+    ::freshservice::api/call("GET", "/departments")
+    ::freshservice::api/call("GET", "/change_form_fields")
+    ::freshservice::api/call("POST", "/changes/42/notes", {body: "CAB approved.", private: true})
+    ```
+    """
+}
+fn
+(method: Str, path: Str): Any {
+  call(method, path, {}, {})
+},
+(method: Str, path: Str, params: Map): Any {
+  call(method, path, params, {})
+},
+(method: Str, path: Str, params: Map, opts: Map): Any {
+  m uppercase(method)
+  in-query or(eq(m, "GET"), eq(m, "DELETE"))
+  send(m, path, if(in-query, params, {}), if(in-query, null, params), opts)
+}
+
+// ---------------------------------------------------------------------------
+// RFC 5988 Link pagination
+// ---------------------------------------------------------------------------
+
+Page
+meta {
+    doc: """
+    One page returned by a Freshservice list endpoint.
+
+    - `items`: the unwrapped Vec of resource objects returned on this page
+    - `next-link`: the validated `rel="next"` URL from the RFC 5988 `Link`
+      response header, or null on the last page
+    - `next-page`: the `page` integer parsed from `next-link`, or null
+    - `rate-limit`: `{total, remaining, used, retry-after}` parsed from
+      Freshservice's rate-limit response headers
+    """
+}
+type {
+    items: Vec,
+    next-link: Str?,
+    next-page: Int?,
+    rate-limit: Map
+}
+
+extract-page
+meta {
+    doc: """
+    Extract the integer `page` query parameter from a Freshservice pagination
+    URL, or null when absent. Exposed for testing.
+
+    **Example**
+
+    ```hot
+    ::freshservice::api/extract-page("https://acme.freshservice.com/api/v2/changes?page=2&per_page=100")
+    // 2
+    ```
+    """
+}
+fn (url: Str?): Int? {
+  cond {
+    is-null(url) => { null }
+    => {
+      found ::re/find(url, "(?:[?&])page=([0-9]+)")
+      cond {
+        not(is-map(found)) => { null }
+        => {
+          matched get(found, "match", "")
+          parts split(matched, "=")
+          if(gt(length(parts), 1), parse-int(parts[1]), null)
+        }
+      }
+    }
+  }
+}
+
+parse-next-link
+meta {
+    doc: """
+    Extract the `rel="next"` URL from an RFC 5988 `Link` response header
+    (handles case-insensitive header names, comma-separated links, multi-value
+    Vec headers, quoted or unquoted `rel=next`, and commas inside `<...>` URLs).
+    Returns null when no `rel="next"` link is present.
+
+    The 2-arity form validates that the next URL stays on the same origin as
+    `base-url` and returns an `Err` if a server returns a link pointing to
+    another host. Exposed for testing.
+
+    **Example**
+
+    ```hot
+    headers {Link: "<https://acme.freshservice.com/api/v2/changes?page=2>; rel=\"next\""}
+    ::freshservice::api/parse-next-link(headers)
+    // "https://acme.freshservice.com/api/v2/changes?page=2"
+    ```
+    """
+}
+fn
+(headers: Map): Str? {
+  raw header-get(headers, "link")
+  header-str cond {
+    is-null(raw) => { "" }
+    is-vec(raw) => { join(map(raw, (x) { Str(x) }), ", ") }
+    => { Str(raw) }
+  }
+
+  cond {
+    is-empty(trim(header-str)) => { null }
+    => {
+      entries ::re/find-all(header-str, "<[^>]+>(?:\\s*;\\s*[^,<]+)*")
+      next-entry find-first(entries, (entry) {
+        text get(entry, "match", "")
+        parts split(text, ">")
+        params if(gt(length(parts), 1), join(rest(parts), ">"), "")
+        ::re/is-match(params, "(?i);\\s*rel\\s*=\\s*(?:\"([^\"]*\\s)?next(\\s[^\"]*)?\"|next(?:\\s*;|\\s*$))")
+      })
+
+      cond {
+        is-null(next-entry) => { null }
+        => {
+          text get(next-entry, "match", "")
+          url trim(slice(first(split(text, ">")), 1))
+          non-blank(url)
+        }
+      }
+    }
+  }
+},
+(headers: Map, base-url: Str): Str? {
+  url parse-next-link(headers)
+  cond {
+    is-null(url) => { null }
+    => {
+      origin origin-of(strip-trailing-slashes(trim(base-url)))
+      origin-lower lowercase(origin)
+      url-lower lowercase(url)
+      cond {
+        or(starts-with(url-lower, `${origin-lower}/`), starts-with(url-lower, `${origin-lower}?`)) => { url }
+        => { err(`freshservice: pagination link is outside configured origin ${origin}`) }
+      }
+    }
+  }
+}
+
+page-from-response
+meta {
+    doc: """
+    Convert an `HttpResponse` from a Freshservice list endpoint into a `Page`,
+    extracting items from `{<items-key>: [...]}` (or a bare array) and
+    validating `rel="next"` against `base-url`. Returns `err(HttpError)` for
+    non-2xx responses. Exposed for testing.
+
+    **Example**
+
+    ```hot
+    res ::hot::http/HttpResponse({status: 200, headers: {}, body: {changes: [{id: 1}]}})
+    ::freshservice::api/page-from-response(res, "https://acme.freshservice.com/api/v2", "changes").items
+    // [{id: 1}]
+    ```
+    """
+}
+fn
+(response: HttpResponse, base-url: Str): Page {
+  page-from-response(response, base-url, null)
+},
+(response: HttpResponse, base-url: Str, items-key: Str?): Page {
+  cond {
+    not(is-ok-response(response)) => { err(HttpError(response)) }
+    => {
+      headers or(response.headers, {})
+      next parse-next-link(headers, base-url)
+      cond {
+        is-err(next) => { next }
+        => {
+          body response-body(response.body)
+          items extract-items(body, items-key)
+          cond {
+            is-err(items) => { items }
+            => {
+              Page({
+                items: items,
+                next-link: next,
+                next-page: extract-page(next),
+                rate-limit: rate-limit-info(headers)
+              })
+            }
+          }
+        }
+      }
+    }
+  }
+}
+
+list-page
+meta {
+    doc: """
+    GET one page of a Freshservice list endpoint (`path` relative to `/api/v2`),
+    extracting records from `items-key` (e.g. `"changes"`, `"tickets"`), and
+    return a `Page` carrying `items`, `next-link`, `next-page`, and
+    `rate-limit`.
+
+    **Example**
+
+    ```hot
+    page ::freshservice::api/list-page("/changes", "changes", {per_page: 50})
+    page.items
+    page.next-page
+    ```
+    """
+}
+fn
+(path: Str, items-key: Str?, params: Map): Page {
+  list-page(path, items-key, params, {})
+},
+(path: Str, items-key: Str?, params: Map, opts: Map): Page {
+  creds resolve(opts)
+  cond {
+    is-err(creds) => { creds }
+    => {
+      url build-url(creds.base-url, path, params)
+      cond {
+        is-err(url) => { url }
+        => {
+          response ::hot::http/request(build-request("GET", url, null, creds.api-key))
+          if(is-err(response), response, page-from-response(response, creds.base-url, items-key))
+        }
+      }
+    }
+  }
+}
+
+collect-links-loop
+meta {no-doc: true}
+fn (fetch: Fn, url: Str, limit: Int, page-num: Int, acc: Vec): Vec {
+  page fetch(url)
+  cond {
+    is-err(page) => { page }
+    => {
+      p untype(page)
+      items or(get(p, "items"), [])
+      next get(p, "next-link")
+      combined concat(acc, items)
+      cond {
+        gte(length(combined), limit) => { slice(combined, 0, limit) }
+        is-empty(items) => { combined }
+        is-null(next) => { combined }
+        eq(next, url) => { combined }
+        gte(page-num, MAX_PAGES) => { combined }
+        => { collect-links-loop(fetch, next, limit, add(page-num, 1), combined) }
+      }
+    }
+  }
+}
+
+collect-links
+meta {
+    doc: """
+    Follow RFC 5988 `rel="next"` links, concatenating each page's `items`, until
+    `limit` items have been collected, `next-link` is null, a page returns an
+    empty `items` vector, a link repeats the current URL, or `MAX_PAGES` is
+    reached.
+
+    `fetch` takes a URL `Str` and returns a `Page` (or a Map with `items` and
+    `next-link`). The first `Err` stops immediately and is returned. Exposed for
+    testing.
+
+    **Example**
+
+    ```hot
+    ::freshservice::api/collect-links((u) {
+      if(contains(u, "page=2"),
+        {items: [{id: 3}], next-link: null},
+        {items: [{id: 1}, {id: 2}], next-link: "https://acme.freshservice.com/api/v2/changes?page=2"})
+    }, "https://acme.freshservice.com/api/v2/changes", 10)
+    // [{id: 1}, {id: 2}, {id: 3}]
+    ```
+    """
+}
+fn (fetch: Fn, initial-url: Str, limit: Int): Vec {
+  cond {
+    lte(limit, 0) => { [] }
+    => { collect-links-loop(fetch, initial-url, limit, 1, []) }
+  }
+}
+
+collect
+meta {
+    doc: """
+    Collect up to `limit` items from a Freshservice list endpoint by following
+    RFC 5988 `Link: rel="next"` headers and extracting `items-key` from each
+    response envelope. Defaults `per_page` to `min(100, limit)` unless set in
+    `params`, validates credentials once, and ensures every followed link stays
+    on the configured origin.
+
+    **Example**
+
+    ```hot
+    changes ::freshservice::api/collect("/changes", "changes", {updated_since: "2026-01-01T00:00:00Z"}, 250)
+    length(changes)
+    ```
+    """
+}
+fn
+(path: Str, items-key: Str?, params: Map, limit: Int): Vec {
+  collect(path, items-key, params, limit, {})
+},
+(path: Str, items-key: Str?, params: Map, limit: Int, opts: Map): Vec {
+  creds resolve(opts)
+  cond {
+    is-err(creds) => { creds }
+    lte(limit, 0) => { [] }
+    => {
+      cleaned validate-list-params(params)
+      cond {
+        is-err(cleaned) => { cleaned }
+        => {
+          with-size if(in("per_page", keys(cleaned)), cleaned, assoc(cleaned, "per_page", min(MAX_PER_PAGE, max(1, limit))))
+          initial-url build-url(creds.base-url, path, with-size)
+          cond {
+            is-err(initial-url) => { initial-url }
+            => {
+              collect-links((u) {
+                checked build-url(creds.base-url, u, {})
+                cond {
+                  is-err(checked) => { checked }
+                  => {
+                    res ::hot::http/request(build-request("GET", checked, null, creds.api-key))
+                    if(is-err(res), res, page-from-response(res, creds.base-url, items-key))
+                  }
+                }
+              }, initial-url, limit)
+            }
+          }
+        }
+      }
+    }
+  }
+}

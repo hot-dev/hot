@@ -71,6 +71,7 @@ linear
 # CRM
 attio
 freshdesk
+freshservice
 hubspot
 intercom
 salesforce
@@ -151,7 +152,14 @@ box
 persona
 middesk
 sumsub
+alloy
+baselayer
+complyadvantage
+dnb
+elliptic
+jumio
 onfido
+trulioo
 veriff
 cipherowl
 merkle-science

@@ -1,0 +1,597 @@
+::baselayer::webhooks ns
+meta {
+    ctx: {
+        "baselayer.webhook.secret": {required: false}
+    },
+    doc: """
+    Baselayer webhook verification, event normalization, deduplication, and
+    endpoint management.
+
+    Baselayer delivers webhooks via Svix (Standard Webhooks) using HMAC-SHA256
+    signatures. Each delivery includes three headers (accepted under either the
+    `svix-*` or `webhook-*` prefix, case-insensitively):
+    - `svix-id` (or `webhook-id`): unique message ID (stable across retries;
+      use for idempotency)
+    - `svix-timestamp` (or `webhook-timestamp`): Unix epoch seconds when sent
+    - `svix-signature` (or `webhook-signature`): space-separated `v1,<base64>`
+      HMAC-SHA256 signatures over `{id}.{timestamp}.{raw-body}`
+
+    The endpoint signing secret from the Baselayer Console (`Webhooks & Logs`)
+    starts with `whsec_` followed by base64 key bytes. `verify-request` checks
+    every candidate signature against `::hot::http/raw-body(request)` in
+    constant time, fails closed on an empty or malformed secret, and enforces a
+    300-second replay window by default.
+    """
+}
+
+::api ::baselayer::api
+
+::b64 ::hot::base64
+::ctx ::hot::ctx
+::hash ::hot::hash
+::hmac ::hot::hmac
+::re ::hot::regex
+::time ::hot::time
+
+seg ::baselayer::api/seg
+
+// ---------------------------------------------------------------------------
+// Public constants
+// ---------------------------------------------------------------------------
+
+DEFAULT_TOLERANCE_SECONDS
+meta {
+    doc: """
+    Default replay-protection window for `svix-timestamp` / `webhook-timestamp`
+    (`300` seconds in either direction).
+
+    **Example**
+
+    ```hot
+    ::baselayer::webhooks/DEFAULT_TOLERANCE_SECONDS  // 300
+    ```
+    """
+}
+300
+
+WEBHOOK_EVENTS
+meta {
+    doc: """
+    Common Baselayer webhook event types delivered in `__event__.type`.
+
+    **Example**
+
+    ```hot
+    in("BusinessSearch.completed", ::baselayer::webhooks/WEBHOOK_EVENTS)  // true
+    ```
+    """
+}
+[
+  "BusinessSearch.submitted",
+  "BusinessSearch.completed",
+  "BusinessSearch.failed",
+  "BusinessSearch.cancelled",
+  "BusinessSearch.updated",
+  "PortfolioItem.created",
+  "PortfolioItem.deleted"
+]
+
+// ---------------------------------------------------------------------------
+// Internal constants & helpers
+// ---------------------------------------------------------------------------
+
+SECRET_PREFIX
+meta {no-doc: true}
+"whsec_"
+
+BASE64_ALPHABET
+meta {no-doc: true}
+"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+
+pad-base64
+meta {no-doc: true}
+fn (text: Str): Str {
+  bare ::re/replace-all(text, "=+$", "")
+  remainder mod(length(bare), 4)
+  unused-bits cond {
+    eq(remainder, 2) => { 16 }
+    eq(remainder, 3) => { 4 }
+    => { 1 }
+  }
+
+  last-index sub(length(bare), 1)
+  last-char if(lt(last-index, 0), "", slice(bare, last-index, length(bare)))
+  position if(is-empty(last-char), null, ::hot::bytes/index-of(Bytes(BASE64_ALPHABET), Bytes(last-char)))
+  canonical cond {
+    or(eq(unused-bits, 1), is-null(position)) => { bare }
+    => {
+      cleared sub(position, mod(position, unused-bits))
+      `${slice(bare, 0, last-index)}${slice(BASE64_ALPHABET, cleared, add(cleared, 1))}`
+    }
+  }
+
+  cond {
+    eq(remainder, 2) => { `${canonical}==` }
+    eq(remainder, 3) => { `${canonical}=` }
+    => { canonical }
+  }
+}
+
+header-ci
+meta {no-doc: true}
+fn (headers: Map, name: Str): Str {
+  wanted lowercase(name)
+  found find-first(keys(or(headers, {})), (k) { eq(lowercase(Str(k)), wanted) })
+  value if(is-null(found), null, get(headers, found))
+  if(is-str(value), trim(value), "")
+}
+
+webhook-header
+meta {no-doc: true}
+fn (headers: Map, svix-name: Str, std-name: Str): Str {
+  primary header-ci(headers, svix-name)
+  if(not(is-empty(primary)), primary, header-ci(headers, std-name))
+}
+
+parse-signatures
+meta {no-doc: true}
+fn (value: Str): Vec<Str> {
+  filter(split(trim(value), " "), (s) { not(is-empty(s)) })
+}
+
+timestamp-within
+meta {no-doc: true}
+fn (timestamp: Int, now: Int, tolerance-seconds: Int): Bool {
+  and(lte(sub(now, timestamp), tolerance-seconds), lte(sub(timestamp, now), tolerance-seconds))
+}
+
+non-blank-str
+meta {no-doc: true}
+fn (value: Any): Str? {
+  if(is-str(value), if(is-empty(trim(value)), null, trim(value)), null)
+}
+
+// ---------------------------------------------------------------------------
+// Signing & signature verification (Svix / Standard Webhooks)
+// ---------------------------------------------------------------------------
+
+decode-secret
+meta {
+    doc: """
+    Decode a Baselayer / Svix webhook signing secret (`whsec_<base64>`) into
+    raw HMAC key `Bytes`. Strips an optional `whsec_` prefix, tolerates missing
+    base64 padding, and marks both input and decoded bytes with
+    `::hot::ctx/mark-secret`. Returns an `Err` when empty or invalid base64.
+
+    **Example**
+
+    ```hot
+    key ::baselayer::webhooks/decode-secret("whsec_MfKQ9r8GKYqrTwjUPD8ILPZIo2LaLaSw")
+    length(key)  // 24
+    ```
+    """
+}
+fn (secret: Str): Bytes {
+  raw trim(::ctx/mark-secret(secret))
+  body if(starts-with(raw, SECRET_PREFIX), slice(raw, length(SECRET_PREFIX), length(raw)), raw)
+  cond {
+    is-empty(body) => { err("baselayer: webhook signing secret is empty") }
+    not(::re/is-match(body, "^[A-Za-z0-9+/]+={0,2}$")) => { err("baselayer: webhook signing secret is not valid base64") }
+    => {
+      padded pad-base64(body)
+      if(
+        ::b64/is-valid(padded),
+        ::ctx/mark-secret(::b64/decode(padded)),
+        err("baselayer: webhook signing secret is not valid base64")
+      )
+    }
+  }
+}
+
+signed-content
+meta {
+    doc: """
+    Construct the exact Svix / Standard Webhooks signed payload
+    `{msg-id}.{timestamp}.{body}`. Preserves `Bytes` bodies intact so raw
+    payload bytes verify accurately. Exposed for testing.
+
+    **Example**
+
+    ```hot
+    ::baselayer::webhooks/signed-content("msg_1", "1700000000", "{}")
+    // "msg_1.1700000000.{}"
+    ```
+    """
+}
+fn (msg-id: Str, timestamp: Str, body: Str | Bytes): Str | Bytes {
+  if(is-bytes(body), concat(Bytes(`${msg-id}.${timestamp}.`), body), `${msg-id}.${timestamp}.${body}`)
+}
+
+sign
+meta {
+    doc: """
+    Compute the Svix / Standard Webhooks `v1,<base64>` HMAC-SHA256 signature
+    for a webhook delivery using a `whsec_...` secret string or decoded `Bytes`
+    key. Useful for generating test vectors.
+
+    **Example**
+
+    ```hot
+    ::baselayer::webhooks/sign("whsec_MfKQ9r8GKYqrTwjUPD8ILPZIo2LaLaSw", "msg_p5jXN8AQM9LWM0D4loKWxJek", "1614265330", "{\"test\": 2432232314}")
+    // "v1,g0hM9SsE+OTPJTGt/tmIKtSyZlE3uFJELVlNIOLJ1OE="
+    ```
+    """
+}
+fn (secret: Str | Bytes, msg-id: Str, timestamp: Str, body: Str | Bytes): Str {
+  key if(is-bytes(secret), ::ctx/mark-secret(secret), decode-secret(secret))
+  cond {
+    is-err(key) => { key }
+    => { `v1,${::b64/encode(::hmac/hmac-sha256-bytes(key, signed-content(msg-id, timestamp, body)))}` }
+  }
+}
+
+verify-at
+meta {
+    doc: """
+    Verify a Baselayer webhook delivery against `secret` (`whsec_...` or
+    decoded `Bytes`) at an explicit Unix-second clock `now`. Reads `svix-id`,
+    `svix-timestamp`, and `svix-signature` (or `webhook-*` equivalents),
+    compares every space-delimited signature candidate in constant time, fails
+    closed on an empty/invalid secret or missing header, and enforces
+    `tolerance-seconds` (values `<= 0` reject everything). Exposed for
+    deterministic testing.
+
+    **Example**
+
+    ```hot
+    headers {
+      "svix-id": "msg_p5jXN8AQM9LWM0D4loKWxJek",
+      "svix-timestamp": "1614265330",
+      "svix-signature": "v1,g0hM9SsE+OTPJTGt/tmIKtSyZlE3uFJELVlNIOLJ1OE="
+    }
+    ::baselayer::webhooks/verify-at(headers, "{\"test\": 2432232314}", "whsec_MfKQ9r8GKYqrTwjUPD8ILPZIo2LaLaSw", 300, 1614265330)
+    // true
+    ```
+    """
+}
+fn (headers: Map, raw-body: Str | Bytes, secret: Str | Bytes, tolerance-seconds: Int, now: Int): Bool {
+  key if(is-bytes(secret), ::ctx/mark-secret(secret), decode-secret(secret))
+  msg-id webhook-header(headers, "svix-id", "webhook-id")
+  timestamp webhook-header(headers, "svix-timestamp", "webhook-timestamp")
+  signature webhook-header(headers, "svix-signature", "webhook-signature")
+  cond {
+    is-err(key) => { false }
+    eq(length(key), 0) => { false }
+    is-empty(msg-id) => { false }
+    is-empty(signature) => { false }
+    lte(tolerance-seconds, 0) => { false }
+    not(::re/is-match(timestamp, "^[0-9]{1,15}$")) => { false }
+    => {
+      expected `v1,${::b64/encode(::hmac/hmac-sha256-bytes(key, signed-content(msg-id, timestamp, raw-body)))}`
+      matches map(parse-signatures(signature), (candidate) { secure-compare(expected, candidate) })
+      and(in(true, matches), timestamp-within(Int(timestamp), now, tolerance-seconds))
+    }
+  }
+}
+
+verify-signature
+meta {
+    doc: """
+    Verify Baselayer webhook headers and raw body against `secret` at the
+    current time with a 300-second replay window by default. Always pass the
+    raw body from `::hot::http/raw-body(request)`.
+
+    **Example**
+
+    ```hot
+    ::baselayer::webhooks/verify-signature(
+      request.headers,
+      ::hot::http/raw-body(request),
+      ::hot::ctx/get("baselayer.webhook.secret")
+    )
+    ```
+    """
+}
+fn
+(headers: Map, raw-body: Str | Bytes, secret: Str | Bytes): Bool {
+  verify-at(headers, raw-body, secret, DEFAULT_TOLERANCE_SECONDS, ::time/epoch-seconds())
+},
+(headers: Map, raw-body: Str | Bytes, secret: Str | Bytes, tolerance-seconds: Int): Bool {
+  verify-at(headers, raw-body, secret, tolerance-seconds, ::time/epoch-seconds())
+}
+
+verify-request
+meta {
+    ctx: {"baselayer.webhook.secret": {required: false}},
+    doc: """
+    Verify an inbound Baselayer webhook request over
+    `::hot::http/raw-body(request)`. Reads `baselayer.webhook.secret` from
+    context when `secret` is omitted and fails closed if unset or empty.
+
+    **Example**
+
+    ```hot
+    on-baselayer-webhook
+    meta {webhook: {service: "baselayer", path: "/baselayer/webhook"}, secret-headers: ["svix-signature", "webhook-signature"]}
+    fn (request) {
+      if(not(::baselayer::webhooks/verify-request(request)),
+        ::hot::http/HttpResponse({status: 401, body: "invalid signature"}),
+        ::hot::http/HttpResponse({status: 200, body: {received: true}}))
+    }
+    ```
+    """
+}
+fn
+(request: Map): Bool {
+  secret or(::ctx/get("baselayer.webhook.secret"), "")
+  if(is-empty(trim(Str(secret))),
+    fail("baselayer.webhook.secret is not set. Add your Baselayer webhook signing secret (whsec_...) in Context Variables to verify webhook requests.")
+  )
+  verify-request(request, secret, DEFAULT_TOLERANCE_SECONDS)
+},
+(request: Map, secret: Str | Bytes): Bool {
+  verify-request(request, secret, DEFAULT_TOLERANCE_SECONDS)
+},
+(request: Map, secret: Str | Bytes, tolerance-seconds: Int): Bool {
+  verify-signature(or(get(request, "headers"), {}), ::hot::http/raw-body(request), secret, tolerance-seconds)
+}
+
+// ---------------------------------------------------------------------------
+// Event normalization & deduplication
+// ---------------------------------------------------------------------------
+
+parse-event
+meta {
+    doc: """
+    Normalize a Baselayer webhook body (and optional request headers) into
+    `{id, timestamp, type, origin, search-id, business-id, state,
+    idempotency-key, payload}`.
+
+    Reads `svix-id` / `webhook-id` as `id` (falling back to body `id`),
+    `svix-timestamp` / `webhook-timestamp` as `timestamp`, and extracts
+    `__event__.type` (e.g. `"BusinessSearch.completed"`), `__event__.origin`,
+    `state`, `business.id`, and `idempotency_key`. Pure.
+
+    **Example**
+
+    ```hot
+    event ::baselayer::webhooks/parse-event(
+      {"svix-id": "msg_1", "svix-timestamp": "1700000000"},
+      {
+        "__event__": {type: "BusinessSearch.completed"},
+        id: "srch_1",
+        state: "COMPLETED",
+        business: {id: "biz_1"}
+      }
+    )
+    event.type         // "BusinessSearch.completed"
+    event.search-id    // "srch_1"
+    event.business-id  // "biz_1"
+    ```
+    """
+}
+fn
+(body: Any): Map {
+  parse-event({}, body)
+},
+(headers: Map, body: Any): Map {
+  b if(is-map(body), body, {})
+  header-id webhook-header(headers, "svix-id", "webhook-id")
+  header-ts webhook-header(headers, "svix-timestamp", "webhook-timestamp")
+  ev-meta if(is-map(get(b, "__event__")), get(b, "__event__"), {})
+  biz if(is-map(get(b, "business")), get(b, "business"), {})
+  raw-state or(non-blank-str(get(b, "state")), non-blank-str(get(b, "status")))
+
+  id cond {
+    not(is-empty(header-id)) => { header-id }
+    => { non-blank-str(get(b, "id")) }
+  }
+
+  timestamp cond {
+    not(is-empty(header-ts)) => { header-ts }
+    => { non-blank-str(get(b, "timestamp")) }
+  }
+
+  ev-type or(
+    non-blank-str(get(ev-meta, "type")),
+    non-blank-str(get(b, "event_type")),
+    non-blank-str(get(b, "type"))
+  )
+
+  {
+    id: id,
+    timestamp: timestamp,
+    type: ev-type,
+    origin: non-blank-str(get(ev-meta, "origin")),
+    search-id: or(non-blank-str(get(b, "id")), non-blank-str(get(b, "search_id"))),
+    business-id: or(non-blank-str(get(biz, "id")), non-blank-str(get(biz, "business_id")), non-blank-str(get(b, "business_id"))),
+    state: if(is-some(raw-state), uppercase(raw-state), null),
+    idempotency-key: non-blank-str(get(b, "idempotency_key")),
+    payload: body
+  }
+}
+
+dedupe-key
+meta {
+    doc: """
+    Deterministic deduplication key for a normalized Baselayer webhook event
+    (see `parse-event`). Uses `baselayer:{id}` when `event.id` (`svix-id`) is
+    present, falling back to `baselayer:sha256:{digest}` over the serialized
+    event. Pure.
+
+    **Example**
+
+    ```hot
+    ::baselayer::webhooks/dedupe-key({id: "msg_123"})  // "baselayer:msg_123"
+    ```
+    """
+}
+fn (event: Any): Str {
+  id if(is-map(event), get(event, "id"), null)
+  cond {
+    and(is-str(id), not(is-blank(id))) => { `baselayer:${trim(id)}` }
+    => { `baselayer:sha256:${::hash/sha256(to-json(event))}` }
+  }
+}
+
+construct-event
+meta {
+    ctx: {"baselayer.webhook.secret": {required: false}},
+    doc: """
+    Verify an inbound Baselayer webhook request (see `verify-request`) and
+    return the normalized event (see `parse-event`), or an `Err` when
+    verification fails or the body is not valid JSON.
+
+    **Example**
+
+    ```hot
+    on-baselayer-webhook
+    meta {webhook: {service: "baselayer", path: "/baselayer/webhook"}, secret-headers: ["svix-signature", "webhook-signature"]}
+    fn (request) {
+      event ::baselayer::webhooks/construct-event(request)
+      cond {
+        is-err(event) => { ::hot::http/HttpResponse({status: 401, body: "invalid signature"}) }
+        => {
+          key ::baselayer::webhooks/dedupe-key(event)
+          ::hot::http/HttpResponse({status: 200, body: {received: true, key: key}})
+        }
+      }
+    }
+    ```
+    """
+}
+fn
+(request: Map): Map {
+  secret or(::ctx/get("baselayer.webhook.secret"), "")
+  if(is-empty(trim(Str(secret))),
+    fail("baselayer.webhook.secret is not set. Add your Baselayer webhook signing secret (whsec_...) in Context Variables to verify webhook requests.")
+  )
+  construct-event(request, secret, DEFAULT_TOLERANCE_SECONDS)
+},
+(request: Map, secret: Str | Bytes): Map {
+  construct-event(request, secret, DEFAULT_TOLERANCE_SECONDS)
+},
+(request: Map, secret: Str | Bytes, tolerance-seconds: Int): Map {
+  headers or(get(request, "headers"), {})
+  cond {
+    not(verify-request(request, secret, tolerance-seconds)) => {
+      err("baselayer: webhook signature verification failed")
+    }
+
+    is-map(get(request, "body")) => { parse-event(headers, request.body) }
+    => {
+      raw ::hot::http/raw-body(request)
+      parsed from-json(if(is-bytes(raw), Str(raw), raw))
+      if(is-err(parsed), err("baselayer: webhook body is not valid JSON"), parse-event(headers, parsed))
+    }
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Webhook endpoint management (/webhooks)
+// ---------------------------------------------------------------------------
+
+list-webhooks
+meta {
+    doc: """
+    GET /webhooks - List configured Baselayer webhook endpoints. Returns
+    `{items, next-cursor, has-more, body}`.
+
+    **Example**
+
+    ```hot
+    hooks ::baselayer::webhooks/list-webhooks({limit: 25})
+    hooks.items
+    ```
+    """
+}
+fn
+(): Map {
+  list-webhooks({}, {})
+},
+(params: Map): Map {
+  list-webhooks(params, {})
+},
+(params: Map, opts: Map): Map {
+  ::api/list-page("/webhooks", params, opts)
+}
+
+create-webhook
+meta {
+    doc: """
+    POST /webhooks - Register a new HTTPS webhook endpoint for the given
+    `event-types` (e.g. `["BusinessSearch.completed"]`). Rejects plain `http://`
+    URLs before sending because Baselayer requires HTTPS endpoints.
+
+    **Example**
+
+    ```hot
+    hook ::baselayer::webhooks/create-webhook(
+      "https://myapp.hot.dev/baselayer/webhook",
+      ["BusinessSearch.completed", "BusinessSearch.failed"]
+    )
+    hook.id
+    ```
+    """
+}
+fn
+(url: Str, event-types: Vec<Str>): Map {
+  create-webhook(url, event-types, {})
+},
+(url: Str, event-types: Vec<Str>, opts: Map): Map {
+  cleaned trim(url)
+  cond {
+    not(starts-with(lowercase(cleaned), "https://")) => {
+      err("baselayer: create-webhook requires an https:// URL; nothing was sent")
+    }
+
+    is-empty(event-types) => {
+      err("baselayer: create-webhook requires at least one event type; nothing was sent")
+    }
+
+    => {
+      ::api/send("POST", "/webhooks", {}, ::api/compact({url: cleaned, event_types: event-types}), opts)
+    }
+  }
+}
+
+get-webhook
+meta {
+    doc: """
+    GET /webhooks/{endpoint_id} - Retrieve a configured webhook endpoint by ID.
+
+    **Example**
+
+    ```hot
+    hook ::baselayer::webhooks/get-webhook("ep_123")
+    hook.url
+    ```
+    """
+}
+fn
+(endpoint-id: Str): Map {
+  get-webhook(endpoint-id, {})
+},
+(endpoint-id: Str, opts: Map): Map {
+  ::api/send("GET", `/webhooks/${seg(endpoint-id)}`, {}, null, opts)
+}
+
+delete-webhook
+meta {
+    doc: """
+    DELETE /webhooks/{endpoint_id} - Delete a configured webhook endpoint.
+
+    **Example**
+
+    ```hot
+    ::baselayer::webhooks/delete-webhook("ep_123")
+    ```
+    """
+}
+fn
+(endpoint-id: Str): Any {
+  delete-webhook(endpoint-id, {})
+},
+(endpoint-id: Str, opts: Map): Any {
+  ::api/send("DELETE", `/webhooks/${seg(endpoint-id)}`, {}, null, opts)
+}

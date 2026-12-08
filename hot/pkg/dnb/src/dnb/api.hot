@@ -1,0 +1,1555 @@
+::dnb::api ns
+meta {
+    ctx: {
+        "dnb.access.token": {required: false},
+        "dnb.client.id": {required: false},
+        "dnb.client.secret": {required: false},
+        "dnb.base.url": {required: false, secret: false},
+        "dnb.token.url": {required: false, secret: false}
+    },
+    doc: """
+    Transport for the Dun & Bradstreet Direct+ REST API (`https://plus.dnb.com`):
+    OAuth 2.0 client-credentials token exchange via `POST /v3/token` with HTTP
+    Basic auth and JSON body `{"grant_type":"client_credentials"}`, per-run
+    token caching, direct Bearer token auth, JSON body compacting, query string
+    building, search pagination over `searchCandidates`, and typed `HttpError`
+    responses with PII and secret redaction.
+
+    **No retries.** Nothing here retries or waits. A 429 or 5xx comes back as
+    `err(HttpError)` with `retry-after` parsed when present. Check
+    `is-retryable` and let a handler or schedule `retry` policy back off.
+
+    **Per-call credentials.** Every API-calling function takes an optional
+    trailing `opts` Map, resolved by `resolve`: `opts` first, then the `dnb.*`
+    context variables, then defaults. A credential in `opts` replaces the
+    context identity entirely so credentials never mix across accounts; a blank
+    or null explicit credential in `opts` is an error, never a fallback to
+    context; a per-call `base-url` or `token-url` requires per-call credentials
+    so context secrets never leak to a custom host. All credentials are masked
+    with `::hot::ctx/mark-secret`.
+    """
+}
+
+::b64 ::hot::base64
+::ctx ::hot::ctx
+::hash ::hot::hash
+::oauth2 ::oauth2
+::re ::hot::regex
+::time ::hot::time
+::uri ::hot::uri
+
+is-ok-response ::hot::http/is-ok-response
+HttpRequest ::hot::http/HttpRequest
+HttpResponse ::hot::http/HttpResponse
+
+BASE_URL
+meta {
+    doc: """Default base URL for the Dun & Bradstreet Direct+ REST API (`https://plus.dnb.com`, no trailing slash)."""
+}
+"https://plus.dnb.com"
+
+TOKEN_URL
+meta {
+    doc: """Default OAuth 2.0 token endpoint for Dun & Bradstreet Direct+ (`https://plus.dnb.com/v3/token`)."""
+}
+"https://plus.dnb.com/v3/token"
+
+DEFAULT_PAGE_SIZE
+meta {
+    doc: """Default `pageSize` used by `search-all-criteria` and `collect-search-pages` (D&B `/v1/search/criteria` maximum is 50)."""
+}
+50
+
+USER_AGENT
+meta {no-doc: true}
+"hot-dev-dnb/0.1.0"
+
+MAX_PAGES
+meta {no-doc: true}
+1000
+
+// Default token lifetime (seconds) if a token response omits `expiresIn` / `expires_in` / `expirationDateTime`.
+// D&B Direct+ tokens are typically valid for 24 hours (86400 seconds).
+DEFAULT_TOKEN_TTL
+meta {no-doc: true}
+86400
+
+// Refresh cached tokens this many seconds before expiry.
+TOKEN_EXPIRY_SLACK_SECONDS
+meta {no-doc: true}
+60
+
+CACHE_KEY
+meta {no-doc: true}
+"dnb.token.cache"
+
+RETRYABLE_STATUSES
+meta {no-doc: true}
+[408, 429, 500, 502, 503, 504]
+
+// Opts keys that establish a per-call credential identity.
+IDENTITY_OPTS
+meta {no-doc: true}
+["access-token", "token", "client-id", "client-secret"]
+
+// Opts keys that route requests to a custom host.
+URL_OPTS
+meta {no-doc: true}
+["base-url", "token-url"]
+
+// Keys whose values are always masked in `HttpError` bodies, compared after
+// lowercasing and removing `-` and `_`.
+SENSITIVE_KEYS
+meta {no-doc: true}
+[
+  "accesstoken",
+  "refreshtoken",
+  "idtoken",
+  "clientsecret",
+  "secret",
+  "apikey",
+  "authorization",
+  "token",
+  "password",
+  "consumerkey",
+  "consumersecret",
+  "ssn",
+  "socialsecuritynumber",
+  "tin",
+  "ein",
+  "taxid",
+  "taxidentificationnumber",
+  "registrationnumber",
+  "nationalid",
+  "passportnumber",
+  "dob",
+  "dateofbirth",
+  "birthdate",
+  "email",
+  "emailaddress",
+  "personalemail",
+  "phone",
+  "phonenumber",
+  "telephonenumber",
+  "mobile",
+  "downloadurl",
+  "signedurl"
+]
+
+// ---------------------------------------------------------------------------
+// Redaction
+// ---------------------------------------------------------------------------
+
+redact-text
+meta {
+    doc: """
+    Mask PII and auth credentials in free text: email addresses become
+    `[redacted-email]`, Bearer/Basic credentials become `Bearer [redacted]` /
+    `Basic [redacted]`, and SSNs, TINs, DOBs, phone numbers, and 9+ digit runs
+    become `[redacted]`. Short status and D&B error codes (e.g. `00041`) are
+    preserved. Exposed for testing.
+
+    **Example**
+
+    ```hot
+    ::dnb::api/redact-text("Owner jane@acme.com TIN 12-3456789 Bearer tok_secret_1")
+    // "Owner [redacted-email] TIN [redacted] Bearer [redacted]"
+    ```
+    """
+}
+fn (text: Str): Str {
+  text
+    |> ::re/replace-all("[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\\.[A-Za-z]{2,}", "[redacted-email]")
+    |> ::re/replace-all("(?i)Bearer\\s+[A-Za-z0-9._~+/=-]+", "Bearer [redacted]")
+    |> ::re/replace-all("(?i)Basic\\s+[A-Za-z0-9+/=]+", "Basic [redacted]")
+    |> ::re/replace-all("[0-9]{3}-[0-9]{2}-[0-9]{4}", "[redacted]")
+    |> ::re/replace-all("[0-9][0-9 ./-]{7,}[0-9]", "[redacted]")
+}
+
+is-sensitive-key
+meta {
+    doc: """
+    True for an attribute name in `SENSITIVE_KEYS` in any casing or separator
+    style (`client_secret`, `registrationNumber`, `emailAddress`, `TIN`, ...).
+    Exposed for testing.
+
+    **Example**
+
+    ```hot
+    ::dnb::api/is-sensitive-key("client_secret")  // true
+    ::dnb::api/is-sensitive-key("registrationNumber")  // true
+    ::dnb::api/is-sensitive-key("errorCode")  // false
+    ```
+    """
+}
+fn (key: Any): Bool {
+  normalized lowercase(Str(key)) |> replace("-", "") |> replace("_", "")
+  in(normalized, SENSITIVE_KEYS)
+}
+
+redact
+meta {
+    doc: """
+    Remove secrets and PII from a decoded error body: values under sensitive
+    keys become `"[redacted]"`, and remaining strings are masked by
+    `redact-text`. Applied to every `HttpError`. Exposed for testing.
+
+    **Example**
+
+    ```hot
+    ::dnb::api/redact({email: "ada@acme.com", client_secret: "s", note: "call 512-555-0100"})
+    // {email: "[redacted]", client_secret: "[redacted]", note: "call [redacted]"}
+    ```
+    """
+}
+fn (value: Any): Any {
+  cond {
+    is-map(value) => {
+      reduce(keys(value), (acc, k) {
+        v get(value, k)
+        assoc(acc, k, if(and(is-sensitive-key(k), is-some(v)), "[redacted]", redact(v)))
+      }, {})
+    }
+
+    is-vec(value) => { map(value, (item) { redact(item) }) }
+    is-str(value) => { redact-text(value) }
+    => { value }
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Errors
+// ---------------------------------------------------------------------------
+
+HttpError
+meta {
+    doc: """
+    A non-2xx Dun & Bradstreet Direct+ API or token endpoint response.
+
+    - `status`: HTTP status code (400, 401, 403, 404, 429, 5xx)
+    - `headers`: response headers Map
+    - `body`: decoded and PII/secret-redacted response body
+    - `message`: one readable redacted line, e.g.
+      `"dnb: HTTP 403: [00041] You are not currently authorised to access this product"`
+    - `error-code`: D&B `error.errorCode` (or OAuth `error`) when present, else null
+    - `error-details`: redacted `error.errorDetails` vector (empty when absent)
+    - `transaction-id`: `transactionDetail.transactionID` when present, else null
+    - `retry-after`: parsed `Retry-After` seconds when present, else null
+
+    Sensitive fields (emails, tokens, secrets, SSNs, TINs, registration numbers,
+    birth dates, phone numbers) are redacted from `body`, `error-details`, and
+    `message`, so an `HttpError` is safe to log.
+
+    **Example**
+
+    ```hot
+    resp ::hot::http/HttpResponse({
+      status: 403,
+      headers: {},
+      body: {error: {errorCode: "00041", errorMessage: "Not authorised"}}
+    })
+    e ::dnb::api/HttpError(resp)
+    e.status  // 403
+    e.error-code  // "00041"
+    e.message  // "dnb: HTTP 403: [00041] Not authorised"
+    ```
+    """
+}
+type {
+    status: Int,
+    headers: Map,
+    body: Any,
+    message: Str,
+    error-code: Str?,
+    error-details: Vec,
+    transaction-id: Str?,
+    retry-after: Int?
+}
+
+parse-int
+meta {
+    doc: """
+    Parse an `Int` from an `Int` or a decimal-digit `Str`; null for anything
+    else. Never errs on invalid input. Exposed for testing.
+
+    **Example**
+
+    ```hot
+    ::dnb::api/parse-int("86400")  // 86400
+    ::dnb::api/parse-int("soon")  // null
+    ```
+    """
+}
+fn (value: Any): Int? {
+  cond {
+    is-int(value) => { value }
+    not(is-str(value)) => { null }
+    ::re/is-match(trim(value), "^-?[0-9]{1,15}$") => { Int(trim(value)) }
+    => { null }
+  }
+}
+
+header-ci
+meta {no-doc: true}
+fn (headers: Any, name: Str): Any {
+  cond {
+    not(is-map(headers)) => { null }
+    => {
+      wanted lowercase(name)
+      found find-first(keys(headers), (k) { eq(lowercase(Str(k)), wanted) })
+      if(is-null(found), null, get(headers, found))
+    }
+  }
+}
+
+decode-body
+meta {no-doc: true}
+fn (body: Any): Any {
+  cond {
+    is-bytes(body) => {
+      text Str(body)
+      parsed from-json(text)
+      if(is-err(parsed), text, parsed)
+    }
+
+    is-str(body) => {
+      trimmed trim(body)
+      cond {
+        or(starts-with(trimmed, "{"), starts-with(trimmed, "[")) => {
+          parsed from-json(trimmed)
+          if(is-err(parsed), body, parsed)
+        }
+        => { body }
+      }
+    }
+    => { body }
+  }
+}
+
+error-object
+meta {no-doc: true}
+fn (body: Any): Map? {
+  err-field if(is-map(body), get(body, "error"), null)
+  if(is-map(err-field), err-field, null)
+}
+
+error-code
+meta {
+    doc: """
+    Extract the D&B error code from a decoded error body (`error.errorCode`,
+    top-level `errorCode` / `code`, or OAuth string `error`), or null when
+    absent. Exposed for testing.
+
+    **Example**
+
+    ```hot
+    ::dnb::api/error-code({error: {errorCode: "00041", errorMessage: "Not authorised"}})  // "00041"
+    ::dnb::api/error-code({error: "invalid_client"})  // "invalid_client"
+    ```
+    """
+}
+fn (body: Any): Str? {
+  cond {
+    not(is-map(body)) => { null }
+    => {
+      nested error-object(body)
+      raw cond {
+        is-some(nested) => { or(get(nested, "errorCode"), get(nested, "code")) }
+        => {
+          oauth-err get(body, "error")
+          or(get(body, "errorCode"), get(body, "code"), if(is-str(oauth-err), oauth-err, null))
+        }
+      }
+
+      if(and(is-str(raw), not(is-blank(raw))), trim(raw), null)
+    }
+  }
+}
+
+error-details
+meta {
+    doc: """
+    Extract the `error.errorDetails` (or top-level `errorDetails`) vector from
+    a decoded D&B error body, or `[]` when absent. Exposed for testing.
+
+    **Example**
+
+    ```hot
+    ::dnb::api/error-details({error: {errorCode: "10001", errorDetails: [{parameter: "duns", description: "Invalid"}]}})
+    // [{parameter: "duns", description: "Invalid"}]
+    ```
+    """
+}
+fn (body: Any): Vec {
+  cond {
+    not(is-map(body)) => { [] }
+    => {
+      nested error-object(body)
+      raw if(is-some(nested), get(nested, "errorDetails"), get(body, "errorDetails"))
+      if(is-vec(raw), raw, [])
+    }
+  }
+}
+
+transaction-id
+meta {
+    doc: """
+    Extract `transactionDetail.transactionID` from a decoded D&B response or
+    error body, or null when absent. Exposed for testing.
+
+    **Example**
+
+    ```hot
+    ::dnb::api/transaction-id({transactionDetail: {transactionID: "rrt-abc-1"}})  // "rrt-abc-1"
+    ::dnb::api/transaction-id({})  // null
+    ```
+    """
+}
+fn (body: Any): Str? {
+  detail if(is-map(body), get(body, "transactionDetail"), null)
+  tx if(is-map(detail), get(detail, "transactionID"), null)
+  if(and(is-str(tx), not(is-blank(tx))), trim(tx), null)
+}
+
+format-error-detail
+meta {no-doc: true}
+fn (entry: Any): Str {
+  cond {
+    is-str(entry) => { trim(entry) }
+    is-map(entry) => {
+      param non-blank(get(entry, "parameter"))
+      desc or(
+        non-blank(get(entry, "description")),
+        non-blank(get(entry, "message")),
+        non-blank(get(entry, "object"))
+      )
+      cond {
+        and(is-some(param), is-some(desc)) => { `${param}: ${desc}` }
+        is-some(desc) => { desc }
+        is-some(param) => { param }
+        => { "" }
+      }
+    }
+    => { "" }
+  }
+}
+
+error-message
+meta {
+    doc: """
+    Format a D&B Direct+ error response as one redacted line:
+    `dnb: HTTP {status}: {detail}`. Handles Direct+
+    `{error: {errorCode, errorMessage, errorDetails}}`, OAuth
+    `{error, error_description}`, generic `{message}`, and plain text bodies.
+    Exposed for testing.
+
+    **Example**
+
+    ```hot
+    ::dnb::api/error-message(400, {
+      error: {
+        errorCode: "10001",
+        errorMessage: "Invalid input",
+        errorDetails: [{parameter: "duns", description: "Must be 9 digits"}]
+      }
+    })
+    // "dnb: HTTP 400: [10001] Invalid input (duns: Must be 9 digits)"
+    ```
+    """
+}
+fn (status: Int, body: Any): Str {
+  detail cond {
+    is-null(body) => { "no error details" }
+    is-map(body) => {
+      nested error-object(body)
+      details-parts filter(map(error-details(body), (e) { format-error-detail(e) }), (s) { not(is-blank(s)) })
+      details-str if(is-empty(details-parts), null, join(details-parts, "; "))
+
+      cond {
+        is-some(nested) => {
+          code non-blank(or(get(nested, "errorCode"), get(nested, "code")))
+          msg non-blank(or(get(nested, "errorMessage"), get(nested, "message")))
+          base cond {
+            and(is-some(code), is-some(msg)) => { `[${code}] ${msg}` }
+            is-some(msg) => { msg }
+            is-some(code) => { `[${code}]` }
+            => { null }
+          }
+
+          cond {
+            and(is-some(base), is-some(details-str)) => { `${base} (${details-str})` }
+            is-some(base) => { base }
+            is-some(details-str) => { details-str }
+            => { "no error details" }
+          }
+        }
+
+        => {
+          oauth-err non-blank(if(is-str(get(body, "error")), get(body, "error"), null))
+          oauth-desc non-blank(get(body, "error_description"))
+          top-code non-blank(get(body, "errorCode"))
+          top-msg non-blank(or(get(body, "errorMessage"), get(body, "message")))
+          cond {
+            is-some(oauth-err) => {
+              if(is-some(oauth-desc), `${oauth-err}: ${oauth-desc}`, oauth-err)
+            }
+
+            and(is-some(top-code), is-some(top-msg)) => {
+              base `[${top-code}] ${top-msg}`
+              if(is-some(details-str), `${base} (${details-str})`, base)
+            }
+
+            is-some(top-msg) => {
+              if(is-some(details-str), `${top-msg} (${details-str})`, top-msg)
+            }
+
+            is-some(details-str) => { details-str }
+            => { "no error details" }
+          }
+        }
+      }
+    }
+
+    and(is-str(body), not(is-blank(body))) => {
+      t trim(body)
+      if(gt(length(t), 200), `${slice(t, 0, 200)}...`, t)
+    }
+    => { "no error details" }
+  }
+
+  `dnb: HTTP ${status}: ${redact-text(detail)}`
+}
+
+plain-error
+meta {no-doc: true}
+fn (value: Result): Any {
+  payload if(is-err(value), err-value(value), value)
+  if(or(is-null(payload), is-str(payload)), payload, untype(payload))
+}
+
+retry-after
+meta {
+    doc: """
+    Parse the `Retry-After` delay in seconds from a headers Map, an
+    `HttpResponse`, an `HttpError`, or a `Result.Err` carrying one. Returns
+    null when absent, negative, or non-numeric.
+
+    **Example**
+
+    ```hot
+    ::dnb::api/retry-after({"Retry-After": "12"})  // 12
+    ::dnb::api/retry-after({})  // null
+    ```
+    """
+}
+fn (source: Result): Int? {
+  payload plain-error(source)
+  cond {
+    not(is-map(payload)) => { null }
+    is-int(get(payload, "retry-after")) => {
+      n get(payload, "retry-after")
+      if(gte(n, 0), n, null)
+    }
+
+    is-map(get(payload, "headers")) => {
+      n parse-int(header-ci(get(payload, "headers"), "retry-after"))
+      if(and(is-some(n), gte(n, 0)), n, null)
+    }
+    => {
+      n parse-int(header-ci(payload, "retry-after"))
+      if(and(is-some(n), gte(n, 0)), n, null)
+    }
+  }
+}
+
+HttpResponse -> HttpError
+meta {
+    doc: """Coerce a non-2xx `HttpResponse` into a PII/secret-redacted `HttpError`."""
+}
+fn (response: HttpResponse): HttpError {
+  headers or(response.headers, {})
+  decoded decode-body(response.body)
+  tx-id transaction-id(decoded)
+  body redact(decoded)
+  HttpError({
+    status: response.status,
+    headers: headers,
+    body: body,
+    message: error-message(response.status, body),
+    error-code: error-code(body),
+    error-details: error-details(body),
+    transaction-id: tx-id,
+    retry-after: retry-after(headers)
+  })
+}
+
+error-status
+meta {
+    doc: """
+    The HTTP status of a failed call (an `HttpError` or `Result.Err` carrying
+    one), or null for transport or validation errors.
+
+    **Example**
+
+    ```hot
+    ::dnb::api/error-status(err({status: 429}))  // 429
+    ::dnb::api/error-status(err("connection refused"))  // null
+    ```
+    """
+}
+fn (error: Result): Int? {
+  payload plain-error(error)
+  if(is-map(payload), get(payload, "status"), null)
+}
+
+is-retryable
+meta {
+    doc: """
+    True when a failed call is worth retrying later: HTTP 408, 429, 500, 502,
+    503, or 504.
+
+    **Example**
+
+    ```hot
+    ::dnb::api/is-retryable(err({status: 429}))  // true
+    ::dnb::api/is-retryable(err({status: 403}))  // false
+    ```
+    """
+}
+fn (error: Result): Bool {
+  status error-status(error)
+  and(is-some(status), in(status, RETRYABLE_STATUSES))
+}
+
+// ---------------------------------------------------------------------------
+// Credentials and OAuth 2.0 client-credentials token cache
+// ---------------------------------------------------------------------------
+
+RequestOptions
+meta {
+    doc: """
+    Per-call options, accepted as the optional trailing Map of every
+    API-calling function. A plain Map with the same keys works too.
+
+    - `access-token` (or `token`): pre-minted D&B Direct+ Bearer access token
+    - `client-id` + `client-secret`: Direct+ Consumer Key and Consumer Secret
+      exchanged at `POST /v3/token` using HTTP Basic auth
+    - `base-url`: custom API base URL (requires per-call credentials)
+    - `token-url`: custom OAuth token URL (requires per-call credentials, e.g.
+      for `/v2/token` or a proxy)
+
+    **Example**
+
+    ```hot
+    opts ::dnb::api/RequestOptions({access-token: ::hot::ctx/get("tenant.dnb.token")})
+    ::dnb::entities/cleanse-match({name: "Acme Corp", countryISOAlpha2Code: "US"}, opts)
+    ```
+    """
+}
+type {
+    access-token: Str?,
+    token: Str?,
+    client-id: Str?,
+    client-secret: Str?,
+    base-url: Str?,
+    token-url: Str?
+}
+
+non-blank
+meta {no-doc: true}
+fn (value: Any): Str? {
+  if(is-str(value), if(is-blank(value), null, trim(value)), null)
+}
+
+strip-trailing-slashes
+meta {no-doc: true}
+fn (url: Str): Str {
+  cond {
+    ends-with(url, "/") => { strip-trailing-slashes(slice(url, 0, sub(length(url), 1))) }
+    => { url }
+  }
+}
+
+normalize-url
+meta {
+    doc: """
+    Trim a URL, default the scheme to `https://` when missing, and drop
+    trailing slashes. Exposed for testing.
+
+    **Example**
+
+    ```hot
+    ::dnb::api/normalize-url("https://plus.dnb.com/")  // "https://plus.dnb.com"
+    ```
+    """
+}
+fn (url: Str): Str {
+  trimmed trim(url)
+  with-scheme cond {
+    or(starts-with(trimmed, "https://"), starts-with(trimmed, "http://")) => { trimmed }
+    => { `https://${trimmed}` }
+  }
+
+  strip-trailing-slashes(with-scheme)
+}
+
+derive-token-url
+meta {
+    doc: """
+    Derive the D&B Direct+ OAuth token URL for a base URL when no explicit
+    `token-url` is configured: appends `/v3/token`. Exposed for testing.
+
+    **Example**
+
+    ```hot
+    ::dnb::api/derive-token-url("https://plus.dnb.com")  // "https://plus.dnb.com/v3/token"
+    ::dnb::api/derive-token-url("https://proxy.example.com/")  // "https://proxy.example.com/v3/token"
+    ```
+    """
+}
+fn (base-url: Str): Str {
+  clean normalize-url(base-url)
+  cond {
+    eq(clean, BASE_URL) => { TOKEN_URL }
+    => { `${clean}/v3/token` }
+  }
+}
+
+basic-auth-header
+meta {
+    doc: """
+    Build the D&B Direct+ HTTP Basic authorization header for `/v3/token`:
+    `Basic base64("{client-id}:{client-secret}")`. Marks the credentials and
+    encoded header as secrets in the run's call records. Exposed for testing.
+
+    **Example**
+
+    ```hot
+    ::dnb::api/basic-auth-header("key", "secret")  // "Basic a2V5OnNlY3JldA=="
+    ```
+    """
+}
+fn (client-id: Str, client-secret: Str): Str {
+  ::ctx/mark-secret([client-id, client-secret])
+  pair ::ctx/mark-secret(`${client-id}:${client-secret}`)
+  encoded ::ctx/mark-secret(::b64/encode(Bytes(pair)))
+  ::ctx/mark-secret(`Basic ${encoded}`)
+}
+
+blank-option
+meta {no-doc: true}
+fn (opts: Map, names: Vec): Str? {
+  find-first(names, (name) { and(in(name, keys(opts)), is-null(non-blank(get(opts, name)))) })
+}
+
+has-identity
+meta {no-doc: true}
+fn (opts: Map): Bool {
+  some(IDENTITY_OPTS, (name) { is-some(non-blank(get(opts, name))) })
+}
+
+mark-credentials
+meta {
+    doc: """
+    Mask any credential values present in `opts` (`access-token`, `token`,
+    `client-id`, `client-secret`) in the run's call records. Returns null.
+
+    **Example**
+
+    ```hot
+    ::dnb::api/mark-credentials({access-token: ::hot::ctx/get("tenant.dnb.token")})
+    ```
+    """
+}
+fn (opts: Map): Any {
+  secrets filter([
+    get(opts, "access-token"),
+    get(opts, "token"),
+    get(opts, "client-id"),
+    get(opts, "client-secret")
+  ], is-some)
+  if(not(is-empty(secrets)), ::ctx/mark-secret(secrets))
+  null
+}
+
+resolve-from
+meta {
+    doc: """
+    Pure credential and endpoint resolver: merges `opts` over `ctx-values`
+    (`dnb.access.token`, `dnb.client.id`, `dnb.client.secret`, `dnb.base.url`,
+    `dnb.token.url`) and defaults.
+
+    - Any credential, `base-url`, or `token-url` key present in `opts` with a
+      blank or null value returns an `Err` (never falls back to context).
+    - A per-call `base-url` or `token-url` without per-call credentials
+      returns an `Err` so context secrets never leak to a custom host.
+    - Per-call credentials replace the context identity completely (no mixing
+      of `opts.client-id` with `dnb.client.secret`, and per-call credentials
+      never inherit a custom `dnb.base.url` from context).
+
+    Exposed for testing; `resolve` feeds it the context.
+
+    **Example**
+
+    ```hot
+    cfg ::dnb::api/resolve-from({}, {"dnb.access.token": "tok_123"})
+    cfg.flow  // "access-token"
+    cfg.base-url  // "https://plus.dnb.com"
+    ```
+    """
+}
+fn (opts: Map, ctx-values: Map): Map {
+  checked-keys [...IDENTITY_OPTS, ...URL_OPTS]
+  blank blank-option(opts, checked-keys)
+  url-opt find-first(URL_OPTS, (name) { in(name, keys(opts)) })
+  has-id has-identity(opts)
+
+  cond {
+    is-some(blank) => {
+      err(`dnb: ${blank} is in the call's opts but is blank or null. Pass a non-blank value, or omit ${blank}.`)
+    }
+
+    and(is-some(url-opt), not(has-id)) => {
+      err(`dnb: ${url-opt} is in the call's opts without per-call credentials. Pass access-token or client-id + client-secret with it; context secrets are never sent to a per-call URL.`)
+    }
+
+    has-id => {
+      raw-base or(non-blank(get(opts, "base-url")), BASE_URL)
+      resolved-base normalize-url(raw-base)
+      raw-token-url non-blank(get(opts, "token-url"))
+      resolved-token-url if(is-some(raw-token-url), normalize-url(raw-token-url), derive-token-url(resolved-base))
+      tok or(non-blank(get(opts, "access-token")), non-blank(get(opts, "token")))
+      cid non-blank(get(opts, "client-id"))
+      csec non-blank(get(opts, "client-secret"))
+      cond {
+        is-some(tok) => {
+          {
+            flow: "access-token",
+            access-token: tok,
+            client-id: null,
+            client-secret: null,
+            base-url: resolved-base,
+            token-url: resolved-token-url
+          }
+        }
+
+        is-null(cid) => { err("dnb: client-secret was provided in opts without client-id.") }
+        is-null(csec) => { err("dnb: client-id was provided in opts without client-secret.") }
+        => {
+          {
+            flow: "client-credentials",
+            access-token: null,
+            client-id: cid,
+            client-secret: csec,
+            base-url: resolved-base,
+            token-url: resolved-token-url
+          }
+        }
+      }
+    }
+
+    => {
+      raw-base or(non-blank(get(ctx-values, "dnb.base.url")), BASE_URL)
+      resolved-base normalize-url(raw-base)
+      raw-token-url non-blank(get(ctx-values, "dnb.token.url"))
+      resolved-token-url if(is-some(raw-token-url), normalize-url(raw-token-url), derive-token-url(resolved-base))
+      tok non-blank(get(ctx-values, "dnb.access.token"))
+      cid non-blank(get(ctx-values, "dnb.client.id"))
+      csec non-blank(get(ctx-values, "dnb.client.secret"))
+      cond {
+        is-some(tok) => {
+          {
+            flow: "access-token",
+            access-token: tok,
+            client-id: null,
+            client-secret: null,
+            base-url: resolved-base,
+            token-url: resolved-token-url
+          }
+        }
+
+        and(is-some(cid), is-some(csec)) => {
+          {
+            flow: "client-credentials",
+            access-token: null,
+            client-id: cid,
+            client-secret: csec,
+            base-url: resolved-base,
+            token-url: resolved-token-url
+          }
+        }
+
+        is-some(cid) => { err("dnb: dnb.client.id is set but dnb.client.secret is missing.") }
+        is-some(csec) => { err("dnb: dnb.client.secret is set but dnb.client.id is missing.") }
+        => {
+          err("dnb: no credentials configured. Set dnb.access.token, or dnb.client.id and dnb.client.secret in Context Variables, or pass them in opts.")
+        }
+      }
+    }
+  }
+}
+
+ctx-values
+meta {no-doc: true}
+fn (): Map {
+  tok ::ctx/get("dnb.access.token")
+  cid ::ctx/get("dnb.client.id")
+  csec ::ctx/get("dnb.client.secret")
+  secrets filter([tok, cid, csec], is-some)
+  if(not(is-empty(secrets)), ::ctx/mark-secret(secrets))
+  {
+    "dnb.access.token": tok,
+    "dnb.client.id": cid,
+    "dnb.client.secret": csec,
+    "dnb.base.url": ::ctx/get("dnb.base.url"),
+    "dnb.token.url": ::ctx/get("dnb.token.url")
+  }
+}
+
+resolve
+meta {
+    ctx: {
+        "dnb.access.token": {required: false},
+        "dnb.client.id": {required: false},
+        "dnb.client.secret": {required: false},
+        "dnb.base.url": {required: false, secret: false},
+        "dnb.token.url": {required: false, secret: false}
+    },
+    doc: """
+    Resolve credentials and endpoints for one D&B Direct+ call from `opts` over
+    the `dnb.*` context variables (see `resolve-from`). Marks all credentials
+    with `::hot::ctx/mark-secret` and never writes `opts` into context.
+
+    **Example**
+
+    ```hot
+    creds ::dnb::api/resolve({access-token: ::hot::ctx/get("tenant.dnb.token")})
+    creds.base-url  // "https://plus.dnb.com"
+    ```
+    """
+}
+fn
+(): Map {
+  resolve({})
+},
+(options: Any): Map {
+  opts if(is-null(options), {}, untype(options))
+  mark-credentials(opts)
+  resolve-from(opts, ctx-values())
+}
+
+is-configured
+meta {
+    doc: """
+    True when context holds a complete D&B credential set (`dnb.access.token`
+    or `dnb.client.id` + `dnb.client.secret`). Useful for gating live smoke
+    tests.
+
+    **Example**
+
+    ```hot
+    if(::dnb::api/is-configured(), ::dnb::entities/cleanse-match({name: "Dun & Bradstreet", countryISOAlpha2Code: "US"}), null)
+    ```
+    """
+}
+fn (): Bool {
+  is-ok(resolve-from({}, ctx-values()))
+}
+
+token-fingerprint
+meta {
+    doc: """
+    SHA-256 hash of a client-credentials configuration (`token-url`,
+    `client-id`, `client-secret`) so cached tokens are scoped per identity and
+    raw secrets never appear in cache keys. Exposed for testing.
+
+    **Example**
+
+    ```hot
+    creds {token-url: "https://plus.dnb.com/v3/token", client-id: "cid", client-secret: "sec"}
+    length(::dnb::api/token-fingerprint(creds))  // 64
+    ```
+    """
+}
+fn (creds: Map): Str {
+  parts [
+    Str(or(get(creds, "token-url"), "")),
+    Str(or(get(creds, "client-id"), "")),
+    Str(or(get(creds, "client-secret"), ""))
+  ]
+  ::hash/sha256(join(parts, "\n"))
+}
+
+cache-key
+meta {
+    doc: """
+    The per-run context key storing the cached access token for a credentials
+    fingerprint. Exposed for testing.
+
+    **Example**
+
+    ```hot
+    ::dnb::api/cache-key("abc")  // "dnb.token.cache.abc"
+    ```
+    """
+}
+fn (fingerprint: Str): Str {
+  `${CACHE_KEY}.${fingerprint}`
+}
+
+parse-iso-epoch-seconds
+meta {no-doc: true}
+fn (value: Any): Int? {
+  cond {
+    not(is-str(value)) => { null }
+    is-blank(value) => { null }
+    => {
+      inst ::time/Instant(trim(value))
+      if(is-err(inst), null, Int(div(::time/epoch-millis(inst), 1000)))
+    }
+  }
+}
+
+token-expiry
+meta {
+    doc: """
+    Compute the epoch-second deadline when a minted D&B token should be
+    refreshed. Supports D&B's `expiresIn` (Int or numeric Str), standard OAuth
+    `expires_in`, and RFC 3339 `expirationDateTime`, defaulting to 86400
+    seconds (24 hours), minus `TOKEN_EXPIRY_SLACK_SECONDS` (60s). Exposed for
+    testing.
+
+    **Example**
+
+    ```hot
+    ::dnb::api/token-expiry({expiresIn: 86400}, 1000)  // 87340
+    ::dnb::api/token-expiry({expiresIn: "3600"}, 1000)  // 4540
+    ```
+    """
+}
+fn (tokens: Map, now: Int): Int {
+  relative or(parse-int(get(tokens, "expiresIn")), parse-int(get(tokens, "expires_in")))
+  absolute parse-iso-epoch-seconds(get(tokens, "expirationDateTime"))
+  cond {
+    and(is-some(relative), gt(relative, 0)) => { sub(add(now, relative), TOKEN_EXPIRY_SLACK_SECONDS) }
+    is-some(absolute) => { sub(absolute, TOKEN_EXPIRY_SLACK_SECONDS) }
+    => { sub(add(now, DEFAULT_TOKEN_TTL), TOKEN_EXPIRY_SLACK_SECONDS) }
+  }
+}
+
+cached-token
+meta {
+    doc: """
+    Return the cached access token for `fingerprint` at `now` (epoch seconds),
+    or null when missing, mismatched, or expired. Exposed for testing.
+
+    **Example**
+
+    ```hot
+    entry {fingerprint: "fp1", expires-at: 2000, token: "tok_abc"}
+    ::dnb::api/cached-token(entry, "fp1", 1500)  // "tok_abc"
+    ::dnb::api/cached-token(entry, "fp1", 2000)  // null
+    ```
+    """
+}
+fn (entry: Any, fingerprint: Str, now: Int): Str? {
+  cond {
+    not(is-map(entry)) => { null }
+    ne(get(entry, "fingerprint"), fingerprint) => { null }
+    not(is-str(get(entry, "token"))) => { null }
+    and(is-int(get(entry, "expires-at")), gte(now, get(entry, "expires-at"))) => { null }
+    => { get(entry, "token") }
+  }
+}
+
+build-token-request
+meta {
+    doc: """
+    Build (without sending) D&B Direct+'s `POST /v3/token` client-credentials
+    request: `Authorization: Basic base64("{client-id}:{client-secret}")`,
+    `Content-Type: application/json`, and JSON body
+    `{"grant_type":"client_credentials"}`. Exposed for testing.
+
+    **Example**
+
+    ```hot
+    creds {token-url: "https://plus.dnb.com/v3/token", client-id: "key", client-secret: "secret"}
+    req ::dnb::api/build-token-request(creds)
+    req.method  // "POST"
+    req.url  // "https://plus.dnb.com/v3/token"
+    ```
+    """
+}
+fn (creds: Map): HttpRequest {
+  auth basic-auth-header(creds.client-id, creds.client-secret)
+  HttpRequest({
+    method: "POST",
+    url: creds.token-url,
+    headers: {
+      Authorization: auth,
+      "Content-Type": "application/json",
+      Accept: "application/json",
+      "User-Agent": USER_AGENT
+    },
+    body: to-json({grant_type: "client_credentials"})
+  })
+}
+
+parse-token-response
+meta {
+    doc: """
+    Parse a `POST /v3/token` `HttpResponse` into `{token, expires-at,
+    token-type}` with tokens masked via `::oauth2/mark-tokens` and
+    `::hot::ctx/mark-secret`, or an `Err` carrying `HttpError` on non-2xx.
+    Exposed for testing.
+
+    **Example**
+
+    ```hot
+    resp ::hot::http/HttpResponse({status: 200, headers: {}, body: {access_token: "tok_1", expiresIn: 86400}})
+    minted ::dnb::api/parse-token-response(resp, 1000)
+    minted.expires-at  // 87340
+    ```
+    """
+}
+fn (response: Result, now: Int): Map {
+  cond {
+    is-err(response) => { response }
+    not(is-ok-response(response)) => { err(HttpError(response)) }
+    => {
+      body ::oauth2/mark-tokens(decode-body(response.body))
+      tok if(is-map(body), non-blank(get(body, "access_token")), null)
+      cond {
+        is-null(tok) => { err("dnb: token endpoint returned 2xx without an access_token") }
+        => {
+          {
+            token: ::ctx/mark-secret(tok),
+            expires-at: token-expiry(body, now),
+            token-type: or(non-blank(get(body, "token_type")), "Bearer")
+          }
+        }
+      }
+    }
+  }
+}
+
+exchange-token
+meta {
+    doc: """
+    Mint a fresh D&B Direct+ Bearer access token via `POST /v3/token` using
+    client credentials, bypassing the cache.
+
+    **Example**
+
+    ```hot
+    creds ::dnb::api/resolve({client-id: "key", client-secret: ::hot::ctx/get("dnb.client.secret")})
+    minted ::dnb::api/exchange-token(creds)
+    minted.expires-at
+    ```
+    """
+}
+fn (creds: Map): Map {
+  response ::hot::http/request(build-token-request(creds))
+  parse-token-response(response, ::time/epoch-seconds())
+}
+
+access-token
+meta {
+    doc: """
+    Obtain a Bearer access token for resolved credentials: returns
+    `creds.access-token` directly for access-token auth, or returns the per-run
+    cached client-credentials token (exchanging a new one on cache miss or
+    expiry).
+
+    **Example**
+
+    ```hot
+    creds ::dnb::api/resolve({access-token: "tok_123"})
+    ::dnb::api/access-token(creds)  // "tok_123"
+    ```
+    """
+}
+fn (creds: Map): Str {
+  cond {
+    eq(get(creds, "flow"), "access-token") => { ::ctx/mark-secret(creds.access-token) }
+    => {
+      fp token-fingerprint(creds)
+      key cache-key(fp)
+      hit cached-token(::ctx/get(key), fp, ::time/epoch-seconds())
+      cond {
+        is-some(hit) => { ::ctx/mark-secret(hit) }
+        => {
+          minted exchange-token(creds)
+          cond {
+            is-err(minted) => { minted }
+            => {
+              ::ctx/set-secret(key, {fingerprint: fp, expires-at: minted.expires-at, token: minted.token})
+              minted.token
+            }
+          }
+        }
+      }
+    }
+  }
+}
+
+invalidate
+meta {
+    doc: """
+    Drop the per-run cached OAuth token for the resolved credentials (from
+    context or `opts`) so the next call mints a fresh token. Returns null.
+
+    **Example**
+
+    ```hot
+    ::dnb::api/invalidate()
+    ::dnb::api/invalidate({client-id: "key", client-secret: ::hot::ctx/get("tenant.dnb.secret")})
+    ```
+    """
+}
+fn
+(): Any {
+  invalidate({})
+},
+(opts: Map): Any {
+  creds resolve(opts)
+  cond {
+    is-err(creds) => { null }
+    ne(get(creds, "flow"), "client-credentials") => { null }
+    => {
+      ::ctx/set-secret(cache-key(token-fingerprint(creds)), null)
+      null
+    }
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Bodies, query strings, and path segments
+// ---------------------------------------------------------------------------
+
+compact
+meta {
+    doc: """
+    Recursively drop null values from Maps and Vectors so POST/PATCH payloads
+    never emit JSON `null` for unset optional fields. `false`, `0`, and `""`
+    are preserved. Exposed for testing.
+
+    **Example**
+
+    ```hot
+    ::dnb::api/compact({searchTerm: "Acme", postalCode: null, isOutOfBusiness: false})
+    // {searchTerm: "Acme", isOutOfBusiness: false}
+    ```
+    """
+}
+fn (value: Any): Any {
+  cond {
+    is-map(value) => {
+      reduce(keys(value), (acc, k) {
+        v get(value, k)
+        if(is-null(v), acc, assoc(acc, k, compact(v)))
+      }, {})
+    }
+
+    is-vec(value) => { map(filter(value, is-some), (item) { compact(item) }) }
+    => { value }
+  }
+}
+
+query-string
+meta {
+    doc: """
+    Build `?a=1&b=2` from `params`, dropping null values and empty vectors.
+    Non-empty `Vec` values are comma-joined (D&B's `blockIDs=a,b` format).
+    Returns `""` when nothing remains. Exposed for testing.
+
+    **Example**
+
+    ```hot
+    ::dnb::api/query-string({blockIDs: ["companyinfo_L2_v1", "hierarchyconnections_L1_v1"], tradeUp: null})
+    // "?blockIDs=companyinfo_L2_v1%2Chierarchyconnections_L1_v1"
+    ```
+    """
+}
+fn (params: Map): Str {
+  kept filter-vals(untype(params), (v) {
+    cond {
+      is-null(v) => { false }
+      is-vec(v) => { not(is-empty(filter(v, is-some))) }
+      => { true }
+    }
+  })
+  pairs map(keys(kept), (k) {
+    v get(kept, k)
+    text if(is-vec(v), join(map(filter(v, is-some), (x) { Str(x) }), ","), Str(v))
+    `${::uri/encode(Str(k))}=${::uri/encode(text)}`
+  })
+  if(is-empty(pairs), "", `?${join(pairs, "&")}`)
+}
+
+seg
+meta {
+    doc: """
+    Percent-encode one URL path segment (e.g. a D-U-N-S number or monitoring
+    registration reference).
+
+    **Example**
+
+    ```hot
+    ::dnb::api/seg("reg/1 2")  // "reg%2F1%202"
+    ```
+    """
+}
+fn (id: Any): Str {
+  ::uri/encode(Str(id))
+}
+
+require-id
+meta {no-doc: true}
+fn (label: Str, id: Str): Str {
+  trimmed trim(id)
+  if(is-empty(trimmed), err(`dnb: ${label} must be a non-blank string`), trimmed)
+}
+
+// ---------------------------------------------------------------------------
+// Requests
+// ---------------------------------------------------------------------------
+
+normalize-path
+meta {no-doc: true}
+fn (path: Str): Str {
+  trimmed trim(path)
+  cond {
+    is-empty(trimmed) => { "" }
+    starts-with(trimmed, "/") => { trimmed }
+    => { `/${trimmed}` }
+  }
+}
+
+build-request
+meta {
+    doc: """
+    Build (without sending) an authenticated D&B Direct+ `HttpRequest`. A
+    non-empty Map `body` is compacted with `compact` and JSON-encoded; null or
+    empty bodies send no `Content-Type` header. Exposed for testing.
+
+    **Example**
+
+    ```hot
+    req ::dnb::api/build-request("get", "https://plus.dnb.com/v1/data/duns/804735132", null, "tok_123")
+    req.method  // "GET"
+    req.headers.Authorization  // "Bearer tok_123"
+    ```
+    """
+}
+fn (method: Str, url: Str, body: Any, token: Str): HttpRequest {
+  ::ctx/mark-secret(token)
+  payload if(is-map(body), compact(untype(body)), null)
+  has-body and(is-map(payload), not(is-empty(payload)))
+  base {
+    Authorization: `Bearer ${token}`,
+    Accept: "application/json",
+    "User-Agent": USER_AGENT
+  }
+
+  HttpRequest({
+    method: uppercase(method),
+    url: url,
+    headers: if(has-body, {...base, "Content-Type": "application/json"}, base),
+    body: if(has-body, to-json(payload), "")
+  })
+}
+
+response-body
+meta {no-doc: true}
+fn (status: Int, body: Any): Any {
+  cond {
+    eq(status, 204) => { null }
+    and(is-str(body), is-blank(body)) => { null }
+    => { decode-body(body) }
+  }
+}
+
+send
+meta {
+    doc: """
+    Send one authenticated D&B Direct+ API request: `path` is relative to
+    `base-url` (e.g. `"/v1/match/cleanseMatch"`), `query` becomes the query
+    string, and a Map `body` becomes the compacted JSON body (`null` sends
+    none). Returns the decoded body on 2xx (null for 204/empty), or an `Err`
+    carrying `HttpError` on non-2xx, or the transport `Err`. Does not retry.
+
+    **Example**
+
+    ```hot
+    resp ::dnb::api/send("GET", "/v1/data/duns/804735132", {blockIDs: ["companyinfo_L2_v1"]}, null, {})
+    if(is-err(resp), ::dnb::api/error-status(resp), resp.organization)
+    ```
+    """
+}
+fn (method: Str, path: Str, query: Map, body: Any, opts: Map): Any {
+  creds resolve(opts)
+  cond {
+    is-err(creds) => { creds }
+    => {
+      tok access-token(creds)
+      cond {
+        is-err(tok) => { tok }
+        => {
+          url `${creds.base-url}${normalize-path(path)}${query-string(query)}`
+          response ::hot::http/request(build-request(method, url, body, tok))
+          cond {
+            is-err(response) => { response }
+            is-ok-response(response) => { response-body(response.status, response.body) }
+            => { err(HttpError(response)) }
+          }
+        }
+      }
+    }
+  }
+}
+
+call
+meta {
+    doc: """
+    Escape hatch for any D&B Direct+ REST endpoint relative to `base-url`
+    (e.g. `"/v1/data/duns/804735132"` or `"/v1/monitoring/registrations"`).
+    `params` become the query string for `GET` and `DELETE` and the compacted
+    JSON body for `POST`, `PUT`, and `PATCH`.
+
+    **Example**
+
+    ```hot
+    ::dnb::api/call("GET", "/v1/data/duns/804735132", {blockIDs: "companyinfo_L2_v1"})
+    ::dnb::api/call("POST", "/v1/search/criteria", {searchTerm: "Acme", countryISOAlpha2Code: "US", pageSize: 10})
+    ```
+    """
+}
+fn
+(method: Str, path: Str): Any {
+  call(method, path, {}, {})
+},
+(method: Str, path: Str, params: Map): Any {
+  call(method, path, params, {})
+},
+(method: Str, path: Str, params: Map, opts: Map): Any {
+  m uppercase(method)
+  in-query or(eq(m, "GET"), eq(m, "DELETE"))
+  send(m, path, if(in-query, params, {}), if(in-query, null, params), opts)
+}
+
+// ---------------------------------------------------------------------------
+// Search criteria pagination (`searchCandidates` + `pageNumber` / `pageSize`)
+// ---------------------------------------------------------------------------
+
+search-candidates
+meta {
+    doc: """
+    Extract the `searchCandidates` vector from a D&B `/v1/search/criteria`
+    response, or `[]` when absent. Exposed for testing.
+
+    **Example**
+
+    ```hot
+    ::dnb::api/search-candidates({searchCandidates: [{organization: {duns: "804735132"}}]})
+    // [{organization: {duns: "804735132"}}]
+    ```
+    """
+}
+fn (response: Any): Vec {
+  candidates if(is-map(response), get(response, "searchCandidates"), null)
+  if(is-vec(candidates), candidates, [])
+}
+
+next-search-page
+meta {
+    doc: """
+    Compute the next 1-based `pageNumber` for a D&B `/v1/search/criteria`
+    response given `current-page` and `page-size`, or null when no further
+    pages exist. Uses `candidatesMatchedQuantity` and
+    `candidatesReturnedQuantity` when present. Exposed for testing.
+
+    **Example**
+
+    ```hot
+    ::dnb::api/next-search-page({candidatesReturnedQuantity: 10, candidatesMatchedQuantity: 25, searchCandidates: [{a: 1}]}, 1, 10)  // 2
+    ::dnb::api/next-search-page({candidatesReturnedQuantity: 5, candidatesMatchedQuantity: 25, searchCandidates: [{a: 1}]}, 3, 10)  // null
+    ```
+    """
+}
+fn (response: Any, current-page: Int, page-size: Int): Int? {
+  candidates search-candidates(response)
+  cond {
+    or(not(is-map(response)), is-empty(candidates), lte(page-size, 0)) => { null }
+    => {
+      returned parse-int(get(response, "candidatesReturnedQuantity"))
+      matched parse-int(get(response, "candidatesMatchedQuantity"))
+      seen mul(current-page, page-size)
+      cond {
+        and(is-some(matched), gte(seen, matched)) => { null }
+        and(is-some(returned), lt(returned, page-size)) => { null }
+        and(is-null(returned), lt(length(candidates), page-size)) => { null }
+        => { add(current-page, 1) }
+      }
+    }
+  }
+}
+
+walk-search-pages
+meta {no-doc: true}
+fn (fetch: Fn, page-number: Int, page-size: Int, limit: Int?, page-count: Int, acc: Vec): Vec {
+  page fetch(page-number)
+  cond {
+    is-err(page) => { page }
+    => {
+      items search-candidates(page)
+      combined concat(acc, items)
+      next next-search-page(page, page-number, page-size)
+      cond {
+        and(is-some(limit), gte(length(combined), limit)) => { slice(combined, 0, limit) }
+        is-null(next) => { combined }
+        gte(page-count, MAX_PAGES) => { combined }
+        => { walk-search-pages(fetch, next, page-size, limit, add(page-count, 1), combined) }
+      }
+    }
+  }
+}
+
+collect-search-pages
+meta {
+    doc: """
+    Follow 1-based page numbers for D&B `/v1/search/criteria`, concatenating
+    each page's `searchCandidates` until `limit` items are collected (pass
+    `null` for all matched pages), `next-search-page` returns null, an empty
+    page arrives, or `MAX_PAGES` is reached. `fetch` takes the page number
+    (`Int`) and returns one response Map; the first `Err` is returned
+    immediately. Exposed for testing; `::dnb::entities/search-all-criteria`
+    uses it.
+
+    **Example**
+
+    ```hot
+    fetch (p) {
+      if(eq(p, 1),
+        {candidatesReturnedQuantity: 2, candidatesMatchedQuantity: 3, searchCandidates: [{organization: {duns: "111111111"}}, {organization: {duns: "222222222"}}]},
+        {candidatesReturnedQuantity: 1, candidatesMatchedQuantity: 3, searchCandidates: [{organization: {duns: "333333333"}}]})
+    }
+    length(::dnb::api/collect-search-pages(fetch, 2, 10))  // 3
+    ```
+    """
+}
+fn
+(fetch: Fn, page-size: Int): Vec {
+  collect-search-pages(fetch, page-size, 1, null)
+},
+(fetch: Fn, page-size: Int, limit: Int?): Vec {
+  collect-search-pages(fetch, page-size, 1, limit)
+},
+(fetch: Fn, page-size: Int, start-page: Int, limit: Int?): Vec {
+  cond {
+    and(is-some(limit), lte(limit, 0)) => { [] }
+    lte(page-size, 0) => { err("dnb: pageSize must be a positive integer") }
+    lt(start-page, 1) => { err("dnb: pageNumber must be >= 1") }
+    => { walk-search-pages(fetch, start-page, page-size, limit, 1, []) }
+  }
+}

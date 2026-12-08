@@ -1,0 +1,31 @@
+::freshservice::integration::ctx ns
+
+::env ::hot::env
+
+// Placeholder credentials for the freshservice integration suite. Unset
+// environment variables are skipped entirely, so absent credentials behave
+// exactly as if never configured.
+::hot::ctx/set(filter-vals({
+  "freshservice.api.key": ::env/get("FRESHSERVICE_API_KEY", ""),
+  "freshservice.domain": ::env/get("FRESHSERVICE_DOMAIN", ""),
+  "freshservice.base.url": ::env/get("FRESHSERVICE_BASE_URL", "")
+}, (v) { not(is-empty(v)) }))
+
+configured
+meta {
+    doc: """True when FRESHSERVICE_API_KEY and either FRESHSERVICE_DOMAIN or FRESHSERVICE_BASE_URL are set."""
+}
+fn (): Bool {
+  has-key is-some(::hot::ctx/get("freshservice.api.key"))
+  has-host or(is-some(::hot::ctx/get("freshservice.domain")), is-some(::hot::ctx/get("freshservice.base.url")))
+  and(has-key, has-host)
+}
+
+skip
+meta {
+    doc: """Record a skip and pass."""
+}
+fn (why: Str): Bool {
+  println(`freshservice integration: ${why} - skipping`)
+  assert(true, `skipped: ${why}`)
+}

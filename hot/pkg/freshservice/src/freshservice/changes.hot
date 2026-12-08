@@ -1,0 +1,983 @@
+::freshservice::changes ns
+meta {
+    doc: """
+    Freshservice Change Management (`/api/v2/changes`, approvals, tasks, and
+    notes).
+
+    - List, read, create, update, and delete changes (`list-changes`,
+      `list-all-changes`, `get-change`, `create-change`, `update-change`,
+      `delete-change`)
+    - Manage CAB / stakeholder approvals (`list-approvals`, `list-all-approvals`,
+      `request-approval`, `get-approval`, `parse-approval`)
+    - Inspect change tasks and collaboration notes (`list-tasks`, `list-notes`)
+    - Pure `*-request` builders for hermetic testing and inspection
+
+    Single-resource calls unwrap Freshservice's `{"change": ...}` and
+    `{"approval": ...}` envelopes; list calls return a `Page` with unwrapped
+    `items` and RFC 5988 `Link` pagination metadata. Every API-calling function
+    accepts an optional trailing `opts` Map for per-call credentials (see
+    `::freshservice::api/resolve`).
+    """
+}
+
+::api ::freshservice::api
+
+Page ::freshservice::api/Page
+seg ::freshservice::api/seg
+
+ORDER_TYPES
+meta {no-doc: true}
+["asc", "desc"]
+
+APPROVAL_TYPE_CODES
+meta {no-doc: true}
+[1, 2, 3, 4]
+
+non-blank
+meta {no-doc: true}
+fn (value: Any): Str? {
+  cond {
+    is-str(value) => {
+      trimmed trim(value)
+      if(is-empty(trimmed), null, trimmed)
+    }
+    => { null }
+  }
+}
+
+has-approver
+meta {no-doc: true}
+fn (body: Map): Bool {
+  single get(body, "approver_id")
+  multi get(body, "approver_ids")
+  single-ok cond {
+    is-int(single) => { gt(single, 0) }
+    is-str(single) => { not(is-empty(trim(single))) }
+    => { false }
+  }
+
+  multi-ok and(is-vec(multi), not(is-empty(multi)))
+  or(single-ok, multi-ok)
+}
+
+// ---------------------------------------------------------------------------
+// Approval normalization
+// ---------------------------------------------------------------------------
+
+Approval
+meta {
+    doc: """
+    Normalized Freshservice approval record returned by `parse-approval`.
+
+    - `id`: approval record ID
+    - `approver-id`: approver agent/requester ID (`approver_id` or `user_id`), else null
+    - `approver-name`: approver display name (`approver_name` or `user_name`), else null
+    - `status`: normalized lowercase status (`"requested"`, `"approved"`,
+      `"rejected"`, `"cancelled"`, `"not_requested"`, `"delegated"`, or `"unknown"`)
+    - `status-id`: Freshservice numeric approval status (`0`..`5`), else null
+    - `approval-type`: normalized voting rule (`"everyone"`, `"anyone"`,
+      `"majority"`, `"first_responder"`), else null
+    - `approval-type-id`: Freshservice numeric `approval_type` (`1`..`4`), else null
+    - `level`: approval level integer when set, else null
+    - `remark`: latest approval remark text, else null
+    - `delegatee`: delegatee info when delegated, else null
+    - `is-approved`: true when `status` is `"approved"`
+    - `is-pending`: true when `status` is `"requested"`
+    - `is-rejected`: true when `status` is `"rejected"`
+    - `created-at`: ISO 8601 creation timestamp, else null
+    - `updated-at`: ISO 8601 update timestamp, else null
+    - `raw`: unwrapped source Map from Freshservice
+    """
+}
+type {
+    id: Any,
+    approver-id: Any,
+    approver-name: Str?,
+    status: Str,
+    status-id: Int?,
+    approval-type: Str?,
+    approval-type-id: Int?,
+    level: Int?,
+    remark: Str?,
+    delegatee: Any,
+    is-approved: Bool,
+    is-pending: Bool,
+    is-rejected: Bool,
+    created-at: Str?,
+    updated-at: Str?,
+    raw: Map
+}
+
+approval-status-name
+meta {
+    doc: """
+    Map a Freshservice approval status code (`0` requested, `1` approved,
+    `2` rejected, `3` cancelled, `4` not_requested, `5` delegated) or label
+    string (such as `"Pending"` or `"Approved"`) to a normalized lowercase
+    status name. Returns `"unknown"` when unrecognized.
+
+    **Example**
+
+    ```hot
+    ::freshservice::changes/approval-status-name(1)           // "approved"
+    ::freshservice::changes/approval-status-name("Pending")   // "requested"
+    ::freshservice::changes/approval-status-name(2)           // "rejected"
+    ```
+    """
+}
+fn (value: Any): Str {
+  num ::api/parse-int(value)
+  cond {
+    eq(num, 0) => { "requested" }
+    eq(num, 1) => { "approved" }
+    eq(num, 2) => { "rejected" }
+    eq(num, 3) => { "cancelled" }
+    eq(num, 4) => { "not_requested" }
+    eq(num, 5) => { "delegated" }
+    is-str(value) => {
+      norm lowercase(trim(value)) |> replace(" ", "_") |> replace("-", "_")
+      cond {
+        is-empty(norm) => { "unknown" }
+        or(eq(norm, "pending"), eq(norm, "requested")) => { "requested" }
+        eq(norm, "approved") => { "approved" }
+        eq(norm, "rejected") => { "rejected" }
+        or(eq(norm, "cancelled"), eq(norm, "canceled")) => { "cancelled" }
+        eq(norm, "not_requested") => { "not_requested" }
+        eq(norm, "delegated") => { "delegated" }
+        => { norm }
+      }
+    }
+    => { "unknown" }
+  }
+}
+
+status-name-to-id
+meta {no-doc: true}
+fn (name: Str): Int? {
+  cond {
+    eq(name, "requested") => { 0 }
+    eq(name, "approved") => { 1 }
+    eq(name, "rejected") => { 2 }
+    eq(name, "cancelled") => { 3 }
+    eq(name, "not_requested") => { 4 }
+    eq(name, "delegated") => { 5 }
+    => { null }
+  }
+}
+
+approval-type-name
+meta {
+    doc: """
+    Map a Freshservice `approval_type` voting rule code (`1` everyone,
+    `2` anyone, `3` majority, `4` first_responder) to its normalized string
+    name, or null when unrecognized.
+
+    **Example**
+
+    ```hot
+    ::freshservice::changes/approval-type-name(1)  // "everyone"
+    ::freshservice::changes/approval-type-name(2)  // "anyone"
+    ```
+    """
+}
+fn (code: Any): Str? {
+  num ::api/parse-int(code)
+  cond {
+    eq(num, 1) => { "everyone" }
+    eq(num, 2) => { "anyone" }
+    eq(num, 3) => { "majority" }
+    eq(num, 4) => { "first_responder" }
+    => { null }
+  }
+}
+
+parse-approval
+meta {
+    doc: """
+    Normalize a Freshservice change or ticket approval record into an
+    `Approval` struct suitable for `change_request_record` audit workflows.
+    Accepts either a wrapped `{"approval": {...}}` response or a bare approval
+    Map, and handles all Freshservice `approval_status` shapes (`{id, name}`,
+    numeric code, or status string).
+
+    **Example**
+
+    ```hot
+    a ::freshservice::changes/parse-approval({
+      approval: {
+        id: 7163764235,
+        approver_id: 45000123456,
+        approver_name: "Jane Doe",
+        approval_type: 1,
+        level: 1,
+        approval_status: {id: 1, name: "approved"},
+        latest_remark: "CAB signed off.",
+        created_at: "2026-06-01T10:00:00Z",
+        updated_at: "2026-06-02T14:30:00Z"
+      }
+    })
+    a.status       // "approved"
+    a.is-approved  // true
+    ```
+    """
+}
+fn (raw: Any): Approval {
+  unwrapped if(is-map(raw), ::api/unwrap-resource(untype(raw), "approval"), null)
+  cond {
+    not(is-map(unwrapped)) => {
+      err("freshservice: parse-approval expects a Map or {approval: Map}")
+    }
+    => {
+      raw-status get(unwrapped, "approval_status")
+      fallback-status get(unwrapped, "status")
+      parsed-status cond {
+        is-map(raw-status) => {
+          sid ::api/parse-int(get(raw-status, "id"))
+          raw-name non-blank(get(raw-status, "name"))
+          sname if(is-some(raw-name), approval-status-name(raw-name), approval-status-name(sid))
+          {status: sname, status-id: or(sid, status-name-to-id(sname))}
+        }
+
+        is-some(raw-status) => {
+          sid or(::api/parse-int(raw-status), ::api/parse-int(fallback-status))
+          sname if(is-str(raw-status), approval-status-name(raw-status), approval-status-name(sid))
+          {status: sname, status-id: or(sid, status-name-to-id(sname))}
+        }
+
+        is-some(fallback-status) => {
+          sid ::api/parse-int(fallback-status)
+          sname approval-status-name(fallback-status)
+          {status: sname, status-id: or(sid, status-name-to-id(sname))}
+        }
+        => { {status: "unknown", status-id: null} }
+      }
+
+      type-id ::api/parse-int(get(unwrapped, "approval_type"))
+      status parsed-status.status
+      Approval({
+        id: get(unwrapped, "id"),
+        approver-id: or(get(unwrapped, "approver_id"), get(unwrapped, "user_id")),
+        approver-name: or(non-blank(get(unwrapped, "approver_name")), non-blank(get(unwrapped, "user_name"))),
+        status: status,
+        status-id: parsed-status.status-id,
+        approval-type: approval-type-name(type-id),
+        approval-type-id: type-id,
+        level: ::api/parse-int(get(unwrapped, "level")),
+        remark: or(non-blank(get(unwrapped, "latest_remark")), non-blank(get(unwrapped, "remark"))),
+        delegatee: get(unwrapped, "delegatee"),
+        is-approved: eq(status, "approved"),
+        is-pending: eq(status, "requested"),
+        is-rejected: eq(status, "rejected"),
+        created-at: non-blank(get(unwrapped, "created_at")),
+        updated-at: non-blank(get(unwrapped, "updated_at")),
+        raw: unwrapped
+      })
+    }
+  }
+}
+
+// ---------------------------------------------------------------------------
+// List changes
+// ---------------------------------------------------------------------------
+
+list-changes-request
+meta {
+    doc: """
+    Pure request descriptor `{method, path, query, body}` for `GET /changes`.
+    `params` supports `updated_since` (ISO 8601), `workspace_id`, `filter`
+    (`all`, `my_open`, `unassigned`, `planned`, `open`), `include` (Str or Vec),
+    `requester_id`, `email`, `query`, `order_by`, `order_type` (`asc` or
+    `desc`), `per_page` (`1`..`100`), and `page` (`>= 1`). Exposed for testing.
+
+    **Example**
+
+    ```hot
+    req ::freshservice::changes/list-changes-request({
+      updated_since: "2026-01-01T00:00:00Z",
+      workspace_id: 2,
+      per_page: 50
+    })
+    req.path   // "/changes"
+    req.query  // {updated_since: "2026-01-01T00:00:00Z", workspace_id: 2, per_page: 50}
+    ```
+    """
+}
+fn
+(): Map {
+  list-changes-request({})
+},
+(params: Map): Map {
+  validated ::api/validate-list-params(params)
+  cond {
+    is-err(validated) => { validated }
+    => {
+      raw-order get(validated, "order_type")
+      order-type if(is-null(raw-order), null, lowercase(trim(Str(raw-order))))
+      cond {
+        and(is-some(order-type), not(in(order-type, ORDER_TYPES))) => {
+          err(`freshservice: order_type must be "asc" or "desc" (got '${raw-order}'); nothing was sent`)
+        }
+        => {
+          query if(is-some(order-type), assoc(validated, "order_type", order-type), validated)
+          {method: "GET", path: "/changes", query: query, body: null}
+        }
+      }
+    }
+  }
+}
+
+list-changes
+meta {
+    doc: """
+    `GET /changes` - Fetch one page of Freshservice change requests as a `Page`
+    (`{items, next-link, next-page, rate-limit}`). `params` supports
+    `updated_since`, `workspace_id`, `filter`, `include`, `requester_id`,
+    `email`, `query`, `order_by`, `order_type`, `per_page` (max 100), and
+    `page`.
+
+    **Example**
+
+    ```hot
+    page ::freshservice::changes/list-changes({per_page: 50, updated_since: "2026-01-01T00:00:00Z"})
+    map(page.items, %.subject)
+    ```
+    """
+}
+fn
+(): Page {
+  list-changes({}, {})
+},
+(params-or-opts: Map): Page {
+  parts ::api/split-opts(params-or-opts)
+  list-changes(parts.params, parts.opts)
+},
+(params: Map, opts: Map): Page {
+  spec list-changes-request(params)
+  if(is-err(spec), spec, ::api/list-page(spec.path, "changes", spec.query, opts))
+}
+
+list-all-changes
+meta {
+    doc: """
+    Collect up to `limit` change requests across RFC 5988 `Link: rel="next"`
+    pages. Returns a Vec of change objects.
+
+    **Example**
+
+    ```hot
+    changes ::freshservice::changes/list-all-changes(250, {updated_since: "2026-01-01T00:00:00Z"})
+    length(changes)
+    ```
+    """
+}
+fn
+(limit: Int): Vec {
+  list-all-changes(limit, {}, {})
+},
+(limit: Int, params-or-opts: Map): Vec {
+  parts ::api/split-opts(params-or-opts)
+  list-all-changes(limit, parts.params, parts.opts)
+},
+(limit: Int, params: Map, opts: Map): Vec {
+  spec list-changes-request(params)
+  if(is-err(spec), spec, ::api/collect(spec.path, "changes", spec.query, limit, opts))
+}
+
+// ---------------------------------------------------------------------------
+// Single change CRUD
+// ---------------------------------------------------------------------------
+
+get-change-request
+meta {
+    doc: """
+    Pure request descriptor `{method, path, query, body}` for
+    `GET /changes/{id}`. `params` supports optional `include` (Str or Vec).
+    Exposed for testing.
+
+    **Example**
+
+    ```hot
+    req ::freshservice::changes/get-change-request(42, {include: "planning_fields"})
+    req.path   // "/changes/42"
+    req.query  // {include: "planning_fields"}
+    ```
+    """
+}
+fn
+(id: Any): Map {
+  get-change-request(id, {})
+},
+(id: Any, params: Map): Map {
+  cid ::api/require-id(id, "change id")
+  if(is-err(cid), cid, {
+    method: "GET",
+    path: `/changes/${seg(cid)}`,
+    query: ::api/compact(untype(or(params, {}))),
+    body: null
+  })
+}
+
+get-change
+meta {
+    doc: """
+    `GET /changes/{id}` - Fetch a single change request by ID (unwrapping the
+    `{"change": ...}` envelope).
+
+    **Example**
+
+    ```hot
+    change ::freshservice::changes/get-change(42)
+    change.subject
+    ```
+    """
+}
+fn
+(id: Any): Map {
+  get-change(id, {}, {})
+},
+(id: Any, params-or-opts: Map): Map {
+  parts ::api/split-opts(params-or-opts)
+  get-change(id, parts.params, parts.opts)
+},
+(id: Any, params: Map, opts: Map): Map {
+  spec get-change-request(id, params)
+  cond {
+    is-err(spec) => { spec }
+    => {
+      res ::api/send(spec.method, spec.path, spec.query, spec.body, opts)
+      if(is-err(res), res, ::api/unwrap-resource(res, "change"))
+    }
+  }
+}
+
+create-change-request
+meta {
+    doc: """
+    Pure request descriptor `{method, path, query, body}` for `POST /changes`.
+    Compacts `fields` recursively to omit null optionals and validates that
+    `subject` and `description` (or `description_html`) are present without
+    echoing PII. Exposed for testing.
+
+    **Example**
+
+    ```hot
+    req ::freshservice::changes/create-change-request({
+      subject: "Upgrade PostgreSQL cluster",
+      description: "<p>Minor security patch 16.4 -> 16.5</p>",
+      status: 1,
+      priority: 2,
+      impact: 2,
+      risk: 2,
+      change_type: 2,
+      planned_start_date: "2026-06-10T18:00:00Z",
+      planned_end_date: "2026-06-10T20:00:00Z",
+      agent_id: null
+    })
+    req.method  // "POST"
+    req.path    // "/changes"
+    ```
+    """
+}
+fn (fields: Map): Map {
+  body ::api/compact(untype(or(fields, {})))
+  has-subject is-some(non-blank(get(body, "subject")))
+  has-description or(
+    is-some(non-blank(get(body, "description"))),
+    is-some(non-blank(get(body, "description_html")))
+  )
+  missing filter([
+    if(has-subject, null, "subject"),
+    if(has-description, null, "description (or description_html)")
+  ], is-some)
+
+  cond {
+    not(is-empty(missing)) => {
+      err(`freshservice: create-change requires ${join(missing, " and ")}; nothing was sent`)
+    }
+    => { {method: "POST", path: "/changes", query: {}, body: body} }
+  }
+}
+
+create-change
+meta {
+    doc: """
+    `POST /changes` - Create a new Freshservice change request (unwrapping the
+    `{"change": ...}` envelope). `fields` requires `subject` and `description`
+    (or `description_html`). Common optional fields: `requester_id`, `email`,
+    `agent_id`, `group_id`, `workspace_id`, `status` (`1`..`6`), `priority`
+    (`1`..`4`), `impact` (`1`..`3`), `risk` (`1`..`4`), `change_type`
+    (`1`..`4`), `planned_start_date`, `planned_end_date`, `planning_fields`
+    (`{change_reason, change_impact, change_plan, backout_plan}`), and
+    `custom_fields`. Null fields are omitted.
+
+    **Example**
+
+    ```hot
+    change ::freshservice::changes/create-change({
+      subject: "Upgrade PostgreSQL cluster",
+      description: "<p>Apply 16.5 security patches during maintenance window.</p>",
+      status: ::freshservice/CHANGE_STATUS_PLANNING,
+      priority: ::freshservice/PRIORITY_MEDIUM,
+      impact: ::freshservice/IMPACT_MEDIUM,
+      risk: ::freshservice/RISK_LOW,
+      change_type: ::freshservice/CHANGE_TYPE_STANDARD,
+      planned_start_date: "2026-06-10T18:00:00Z",
+      planned_end_date: "2026-06-10T20:00:00Z"
+    })
+    change.id
+    ```
+    """
+}
+fn
+(fields: Map): Map {
+  create-change(fields, {})
+},
+(fields: Map, opts: Map): Map {
+  spec create-change-request(fields)
+  cond {
+    is-err(spec) => { spec }
+    => {
+      res ::api/send(spec.method, spec.path, spec.query, spec.body, opts)
+      if(is-err(res), res, ::api/unwrap-resource(res, "change"))
+    }
+  }
+}
+
+update-change-request
+meta {
+    doc: """
+    Pure request descriptor `{method, path, query, body}` for
+    `PUT /changes/{id}`. Recursively compacts `changes` to drop null values and
+    rejects empty payloads. Exposed for testing.
+
+    **Example**
+
+    ```hot
+    req ::freshservice::changes/update-change-request(42, {status: 3, risk: 2, agent_id: null})
+    req.method  // "PUT"
+    req.path    // "/changes/42"
+    req.body    // {status: 3, risk: 2}
+    ```
+    """
+}
+fn (id: Any, changes: Map): Map {
+  cid ::api/require-id(id, "change id")
+  body ::api/compact(untype(or(changes, {})))
+  cond {
+    is-err(cid) => { cid }
+    is-empty(body) => { err("freshservice: update-change requires at least one non-null field; nothing was sent") }
+    => { {method: "PUT", path: `/changes/${seg(cid)}`, query: {}, body: body} }
+  }
+}
+
+update-change
+meta {
+    doc: """
+    `PUT /changes/{id}` - Update a change request (`status`, `priority`,
+    `impact`, `risk`, `change_type`, `agent_id`, `group_id`,
+    `planned_start_date`, `planned_end_date`, `planning_fields`,
+    `custom_fields`, ...). Returns the unwrapped change Map. Null fields are
+    omitted.
+
+    **Example**
+
+    ```hot
+    updated ::freshservice::changes/update-change(42, {status: ::freshservice/CHANGE_STATUS_AWAITING_APPROVAL})
+    updated.status
+    ```
+    """
+}
+fn
+(id: Any, changes: Map): Map {
+  update-change(id, changes, {})
+},
+(id: Any, changes: Map, opts: Map): Map {
+  spec update-change-request(id, changes)
+  cond {
+    is-err(spec) => { spec }
+    => {
+      res ::api/send(spec.method, spec.path, spec.query, spec.body, opts)
+      if(is-err(res), res, ::api/unwrap-resource(res, "change"))
+    }
+  }
+}
+
+delete-change-request
+meta {
+    doc: """
+    Pure request descriptor `{method, path, query, body}` for
+    `DELETE /changes/{id}`. Exposed for testing.
+
+    **Example**
+
+    ```hot
+    req ::freshservice::changes/delete-change-request(42)
+    req.method  // "DELETE"
+    req.path    // "/changes/42"
+    ```
+    """
+}
+fn (id: Any): Map {
+  cid ::api/require-id(id, "change id")
+  if(is-err(cid), cid, {method: "DELETE", path: `/changes/${seg(cid)}`, query: {}, body: null})
+}
+
+delete-change
+meta {
+    doc: """
+    `DELETE /changes/{id}` - Delete a change request by ID. Returns `null` on
+    `204 No Content`.
+
+    **Example**
+
+    ```hot
+    ::freshservice::changes/delete-change(42)
+    ```
+    """
+}
+fn
+(id: Any): Any {
+  delete-change(id, {})
+},
+(id: Any, opts: Map): Any {
+  spec delete-change-request(id)
+  if(is-err(spec), spec, ::api/send(spec.method, spec.path, spec.query, spec.body, opts))
+}
+
+// ---------------------------------------------------------------------------
+// Change approvals
+// ---------------------------------------------------------------------------
+
+list-approvals-request
+meta {
+    doc: """
+    Pure request descriptor `{method, path, query, body}` for
+    `GET /changes/{id}/approvals`. `params` supports `page` (`>= 1`) and
+    `per_page` (`1`..`100`). Exposed for testing.
+
+    **Example**
+
+    ```hot
+    req ::freshservice::changes/list-approvals-request(42, {per_page: 50})
+    req.path   // "/changes/42/approvals"
+    req.query  // {per_page: 50}
+    ```
+    """
+}
+fn
+(change-id: Any): Map {
+  list-approvals-request(change-id, {})
+},
+(change-id: Any, params: Map): Map {
+  cid ::api/require-id(change-id, "change id")
+  validated ::api/validate-list-params(params)
+  cond {
+    is-err(cid) => { cid }
+    is-err(validated) => { validated }
+    => { {method: "GET", path: `/changes/${seg(cid)}/approvals`, query: validated, body: null} }
+  }
+}
+
+list-approvals
+meta {
+    doc: """
+    `GET /changes/{id}/approvals` - Fetch one page of approval records for
+    change `change-id` as a `Page` (`{items, next-link, next-page, rate-limit}`).
+    Pass each item to `parse-approval` for normalized approval status fields.
+
+    **Example**
+
+    ```hot
+    page ::freshservice::changes/list-approvals(42)
+    map(page.items, ::freshservice::changes/parse-approval)
+    ```
+    """
+}
+fn
+(change-id: Any): Page {
+  list-approvals(change-id, {}, {})
+},
+(change-id: Any, params-or-opts: Map): Page {
+  parts ::api/split-opts(params-or-opts)
+  list-approvals(change-id, parts.params, parts.opts)
+},
+(change-id: Any, params: Map, opts: Map): Page {
+  spec list-approvals-request(change-id, params)
+  if(is-err(spec), spec, ::api/list-page(spec.path, "approvals", spec.query, opts))
+}
+
+list-all-approvals
+meta {
+    doc: """
+    Collect up to `limit` approval records for change `change-id` across
+    RFC 5988 `Link: rel="next"` pages. Returns a Vec.
+
+    **Example**
+
+    ```hot
+    approvals ::freshservice::changes/list-all-approvals(42, 100)
+    map(approvals, ::freshservice::changes/parse-approval)
+    ```
+    """
+}
+fn
+(change-id: Any, limit: Int): Vec {
+  list-all-approvals(change-id, limit, {}, {})
+},
+(change-id: Any, limit: Int, params-or-opts: Map): Vec {
+  parts ::api/split-opts(params-or-opts)
+  list-all-approvals(change-id, limit, parts.params, parts.opts)
+},
+(change-id: Any, limit: Int, params: Map, opts: Map): Vec {
+  spec list-approvals-request(change-id, params)
+  if(is-err(spec), spec, ::api/collect(spec.path, "approvals", spec.query, limit, opts))
+}
+
+request-approval-request
+meta {
+    doc: """
+    Pure request descriptor `{method, path, query, body}` for
+    `POST /changes/{id}/approvals`. `payload` requires `approver_id` (or a
+    non-empty `approver_ids` Vec) and supports `approval_type` (`1` everyone,
+    `2` anyone, `3` majority, `4` first_responder) and `email_content`. Null
+    fields are omitted. Exposed for testing.
+
+    **Example**
+
+    ```hot
+    req ::freshservice::changes/request-approval-request(42, {
+      approver_id: 45000123456,
+      approval_type: 1,
+      email_content: "<p>Please review and approve CHG-42.</p>"
+    })
+    req.method  // "POST"
+    req.path    // "/changes/42/approvals"
+    ```
+    """
+}
+fn (change-id: Any, payload: Map): Map {
+  cid ::api/require-id(change-id, "change id")
+  body ::api/compact(untype(or(payload, {})))
+  raw-type get(body, "approval_type")
+  atype if(is-null(raw-type), null, ::api/parse-int(raw-type))
+  cond {
+    is-err(cid) => { cid }
+    not(has-approver(body)) => {
+      err("freshservice: request-approval requires approver_id (or approver_ids); nothing was sent")
+    }
+
+    and(is-some(raw-type), or(is-null(atype), not(in(atype, APPROVAL_TYPE_CODES)))) => {
+      err("freshservice: approval_type must be 1 (everyone), 2 (anyone), 3 (majority), or 4 (first_responder); nothing was sent")
+    }
+    => {
+      final-body if(is-some(atype), assoc(body, "approval_type", atype), body)
+      {method: "POST", path: `/changes/${seg(cid)}/approvals`, query: {}, body: final-body}
+    }
+  }
+}
+
+request-approval
+meta {
+    doc: """
+    `POST /changes/{id}/approvals` - Request CAB or stakeholder approval on a
+    change (unwrapping the `{"approval": ...}` envelope). `payload` requires
+    `approver_id` (or `approver_ids`) and accepts optional `approval_type`
+    (`1`..`4`) and `email_content`.
+
+    **Example**
+
+    ```hot
+    approval ::freshservice::changes/request-approval(42, {
+      approver_id: 45000123456,
+      approval_type: ::freshservice/APPROVAL_TYPE_EVERYONE,
+      email_content: "<p>Please approve CHG-42 before the 18:00 UTC window.</p>"
+    })
+    ::freshservice::changes/parse-approval(approval).status
+    ```
+    """
+}
+fn
+(change-id: Any, payload: Map): Map {
+  request-approval(change-id, payload, {})
+},
+(change-id: Any, payload: Map, opts: Map): Map {
+  spec request-approval-request(change-id, payload)
+  cond {
+    is-err(spec) => { spec }
+    => {
+      res ::api/send(spec.method, spec.path, spec.query, spec.body, opts)
+      if(is-err(res), res, ::api/unwrap-resource(res, "approval"))
+    }
+  }
+}
+
+get-approval-request
+meta {
+    doc: """
+    Pure request descriptor `{method, path, query, body}` for
+    `GET /changes/{id}/approvals/{approval_id}`. Exposed for testing.
+
+    **Example**
+
+    ```hot
+    req ::freshservice::changes/get-approval-request(42, 7163764235)
+    req.path  // "/changes/42/approvals/7163764235"
+    ```
+    """
+}
+fn (change-id: Any, approval-id: Any): Map {
+  cid ::api/require-id(change-id, "change id")
+  aid ::api/require-id(approval-id, "approval id")
+  cond {
+    is-err(cid) => { cid }
+    is-err(aid) => { aid }
+    => { {method: "GET", path: `/changes/${seg(cid)}/approvals/${seg(aid)}`, query: {}, body: null} }
+  }
+}
+
+get-approval
+meta {
+    doc: """
+    `GET /changes/{id}/approvals/{approval_id}` - Fetch a single change
+    approval record by ID (unwrapping the `{"approval": ...}` envelope).
+
+    **Example**
+
+    ```hot
+    raw ::freshservice::changes/get-approval(42, 7163764235)
+    ::freshservice::changes/parse-approval(raw).is-approved
+    ```
+    """
+}
+fn
+(change-id: Any, approval-id: Any): Map {
+  get-approval(change-id, approval-id, {})
+},
+(change-id: Any, approval-id: Any, opts: Map): Map {
+  spec get-approval-request(change-id, approval-id)
+  cond {
+    is-err(spec) => { spec }
+    => {
+      res ::api/send(spec.method, spec.path, spec.query, spec.body, opts)
+      if(is-err(res), res, ::api/unwrap-resource(res, "approval"))
+    }
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Change tasks and notes
+// ---------------------------------------------------------------------------
+
+list-tasks-request
+meta {
+    doc: """
+    Pure request descriptor `{method, path, query, body}` for
+    `GET /changes/{id}/tasks`. `params` supports `page` (`>= 1`) and `per_page`
+    (`1`..`100`). Exposed for testing.
+
+    **Example**
+
+    ```hot
+    req ::freshservice::changes/list-tasks-request(42, {per_page: 50})
+    req.path   // "/changes/42/tasks"
+    req.query  // {per_page: 50}
+    ```
+    """
+}
+fn
+(change-id: Any): Map {
+  list-tasks-request(change-id, {})
+},
+(change-id: Any, params: Map): Map {
+  cid ::api/require-id(change-id, "change id")
+  validated ::api/validate-list-params(params)
+  cond {
+    is-err(cid) => { cid }
+    is-err(validated) => { validated }
+    => { {method: "GET", path: `/changes/${seg(cid)}/tasks`, query: validated, body: null} }
+  }
+}
+
+list-tasks
+meta {
+    doc: """
+    `GET /changes/{id}/tasks` - Fetch one page of implementation tasks on
+    change `change-id` as a `Page` (`{items, next-link, next-page, rate-limit}`).
+
+    **Example**
+
+    ```hot
+    page ::freshservice::changes/list-tasks(42)
+    map(page.items, %.title)
+    ```
+    """
+}
+fn
+(change-id: Any): Page {
+  list-tasks(change-id, {}, {})
+},
+(change-id: Any, params-or-opts: Map): Page {
+  parts ::api/split-opts(params-or-opts)
+  list-tasks(change-id, parts.params, parts.opts)
+},
+(change-id: Any, params: Map, opts: Map): Page {
+  spec list-tasks-request(change-id, params)
+  if(is-err(spec), spec, ::api/list-page(spec.path, "tasks", spec.query, opts))
+}
+
+list-notes-request
+meta {
+    doc: """
+    Pure request descriptor `{method, path, query, body}` for
+    `GET /changes/{id}/notes`. `params` supports `page` (`>= 1`) and `per_page`
+    (`1`..`100`). Exposed for testing.
+
+    **Example**
+
+    ```hot
+    req ::freshservice::changes/list-notes-request(42, {per_page: 50})
+    req.path   // "/changes/42/notes"
+    req.query  // {per_page: 50}
+    ```
+    """
+}
+fn
+(change-id: Any): Map {
+  list-notes-request(change-id, {})
+},
+(change-id: Any, params: Map): Map {
+  cid ::api/require-id(change-id, "change id")
+  validated ::api/validate-list-params(params)
+  cond {
+    is-err(cid) => { cid }
+    is-err(validated) => { validated }
+    => { {method: "GET", path: `/changes/${seg(cid)}/notes`, query: validated, body: null} }
+  }
+}
+
+list-notes
+meta {
+    doc: """
+    `GET /changes/{id}/notes` - Fetch one page of private and public notes on
+    change `change-id` as a `Page` (`{items, next-link, next-page, rate-limit}`).
+
+    **Example**
+
+    ```hot
+    page ::freshservice::changes/list-notes(42)
+    map(page.items, %.body_text)
+    ```
+    """
+}
+fn
+(change-id: Any): Page {
+  list-notes(change-id, {}, {})
+},
+(change-id: Any, params-or-opts: Map): Page {
+  parts ::api/split-opts(params-or-opts)
+  list-notes(change-id, parts.params, parts.opts)
+},
+(change-id: Any, params: Map, opts: Map): Page {
+  spec list-notes-request(change-id, params)
+  if(is-err(spec), spec, ::api/list-page(spec.path, "notes", spec.query, opts))
+}

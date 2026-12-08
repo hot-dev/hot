@@ -1,0 +1,972 @@
+::freshservice::test ns
+meta ["test"]
+
+::fs ::freshservice
+::api ::freshservice::api
+::changes ::freshservice::changes
+::tickets ::freshservice::tickets
+
+Approval ::freshservice::changes/Approval
+HttpError ::freshservice::api/HttpError
+HttpResponse ::hot::http/HttpResponse
+Page ::freshservice::api/Page
+RequestOptions ::freshservice::api/RequestOptions
+
+err-text
+meta {no-doc: true}
+fn (out: Result): Str {
+  if-err(out, (e) { Str(e) })
+}
+
+// ============================================================================
+// Top-level constants
+// ============================================================================
+
+test-constants
+meta ["test"]
+fn () {
+  assert-eq(1, ::fs/CHANGE_STATUS_OPEN)
+  assert-eq(2, ::fs/CHANGE_STATUS_PLANNING)
+  assert-eq(3, ::fs/CHANGE_STATUS_AWAITING_APPROVAL)
+  assert-eq(4, ::fs/CHANGE_STATUS_PENDING_RELEASE)
+  assert-eq(5, ::fs/CHANGE_STATUS_PENDING_REVIEW)
+  assert-eq(6, ::fs/CHANGE_STATUS_CLOSED)
+  assert-eq(
+    {open: 1, planning: 2, awaiting_approval: 3, pending_release: 4, pending_review: 5, closed: 6},
+    ::fs/CHANGE_STATUSES
+  )
+
+  assert-eq(1, ::fs/PRIORITY_LOW)
+  assert-eq(2, ::fs/PRIORITY_MEDIUM)
+  assert-eq(3, ::fs/PRIORITY_HIGH)
+  assert-eq(4, ::fs/PRIORITY_URGENT)
+  assert-eq({low: 1, medium: 2, high: 3, urgent: 4}, ::fs/PRIORITIES)
+
+  assert-eq(1, ::fs/IMPACT_LOW)
+  assert-eq(2, ::fs/IMPACT_MEDIUM)
+  assert-eq(3, ::fs/IMPACT_HIGH)
+  assert-eq({low: 1, medium: 2, high: 3}, ::fs/IMPACTS)
+
+  assert-eq(1, ::fs/RISK_LOW)
+  assert-eq(2, ::fs/RISK_MEDIUM)
+  assert-eq(3, ::fs/RISK_HIGH)
+  assert-eq(4, ::fs/RISK_VERY_HIGH)
+  assert-eq({low: 1, medium: 2, high: 3, very_high: 4}, ::fs/RISKS)
+
+  assert-eq(1, ::fs/CHANGE_TYPE_MINOR)
+  assert-eq(2, ::fs/CHANGE_TYPE_STANDARD)
+  assert-eq(3, ::fs/CHANGE_TYPE_MAJOR)
+  assert-eq(4, ::fs/CHANGE_TYPE_EMERGENCY)
+  assert-eq({minor: 1, standard: 2, major: 3, emergency: 4}, ::fs/CHANGE_TYPES)
+
+  assert-eq(0, ::fs/APPROVAL_REQUESTED)
+  assert-eq(1, ::fs/APPROVAL_APPROVED)
+  assert-eq(2, ::fs/APPROVAL_REJECTED)
+  assert-eq(3, ::fs/APPROVAL_CANCELLED)
+  assert-eq(4, ::fs/APPROVAL_NOT_REQUESTED)
+  assert-eq({requested: 0, approved: 1, rejected: 2, cancelled: 3, not_requested: 4}, ::fs/APPROVAL_STATUSES)
+
+  assert-eq(1, ::fs/APPROVAL_TYPE_EVERYONE)
+  assert-eq(2, ::fs/APPROVAL_TYPE_ANYONE)
+  assert-eq(3, ::fs/APPROVAL_TYPE_MAJORITY)
+  assert-eq(4, ::fs/APPROVAL_TYPE_FIRST_RESPONDER)
+  assert-eq({everyone: 1, anyone: 2, majority: 3, first_responder: 4}, ::fs/APPROVAL_TYPES)
+
+  assert-eq(2, ::fs/TICKET_STATUS_OPEN)
+  assert-eq(3, ::fs/TICKET_STATUS_PENDING)
+  assert-eq(4, ::fs/TICKET_STATUS_RESOLVED)
+  assert-eq(5, ::fs/TICKET_STATUS_CLOSED)
+  assert-eq({open: 2, pending: 3, resolved: 4, closed: 5}, ::fs/TICKET_STATUSES)
+
+  assert-eq(1, ::fs/URGENCY_LOW)
+  assert-eq(2, ::fs/URGENCY_MEDIUM)
+  assert-eq(3, ::fs/URGENCY_HIGH)
+  assert-eq({low: 1, medium: 2, high: 3}, ::fs/URGENCIES)
+
+  assert-eq("/api/v2", ::fs/API_PREFIX)
+  assert-eq(30, ::fs/DEFAULT_PER_PAGE)
+  assert-eq(100, ::fs/MAX_PER_PAGE)
+  assert-eq(1000, ::fs/DEFAULT_MAX_ITEMS)
+}
+
+// ============================================================================
+// Auth, domain, base-url, and credential resolution
+// ============================================================================
+
+test-auth-header-vectors
+meta ["test"]
+fn () {
+  // base64("fs_key_123:X") and base64("my-api-key:X")
+  assert-eq("Basic ZnNfa2V5XzEyMzpY", ::api/auth-header("fs_key_123"))
+  assert-eq("Basic bXktYXBpLWtleTpY", ::api/auth-header("my-api-key"))
+}
+
+test-normalize-domain
+meta ["test"]
+fn () {
+  assert-eq("acme", ::api/normalize-domain("acme"))
+  assert-eq("acme", ::api/normalize-domain("acme.freshservice.com"))
+  assert-eq("acme", ::api/normalize-domain("https://acme.freshservice.com/"))
+  assert-eq("acme", ::api/normalize-domain("https://ACME.freshservice.com/api/v2"))
+  assert-eq("acme-it", ::api/normalize-domain("  acme-it "))
+  assert-eq("https://acme.freshservice.com/api/v2", ::api/domain-base-url("acme.freshservice.com"))
+}
+
+test-normalize-domain-rejects-invalid
+meta ["test"]
+fn () {
+  assert(is-err(::api/normalize-domain("evil.com")), "non-Freshservice host rejected")
+  assert(is-err(::api/normalize-domain("acme.freshservice.com.evil.com")), "suffix trick rejected")
+  assert(is-err(::api/normalize-domain("user@acme.freshservice.com")), "userinfo rejected")
+  assert(is-err(::api/normalize-domain("-leading-dash")), "leading dash rejected")
+  assert(is-err(::api/normalize-domain("")), "empty rejected")
+  assert(is-err(::api/domain-base-url("evil.com")), "domain-base-url propagates error")
+}
+
+test-normalize-base-url
+meta ["test"]
+fn () {
+  assert-eq("https://acme.freshservice.com/api/v2", ::api/normalize-base-url("https://acme.freshservice.com"))
+  assert-eq("https://acme.freshservice.com/api/v2", ::api/normalize-base-url("https://acme.freshservice.com/"))
+  assert-eq("https://acme.freshservice.com/api/v2", ::api/normalize-base-url("https://acme.freshservice.com/api/v2/"))
+  assert-eq("https://itsm.acme.com/api/v2", ::api/normalize-base-url("HTTPS://itsm.acme.com"))
+  assert-eq("http://localhost:8080/api/v2", ::api/normalize-base-url("http://localhost:8080"))
+  assert-eq("http://localhost:8080/proxy/api/v2", ::api/normalize-base-url("http://localhost:8080/proxy/api/v2"))
+
+  assert(is-err(::api/normalize-base-url("ftp://acme.freshservice.com")), "non-http scheme rejected")
+  assert(is-err(::api/normalize-base-url("https://user:pass@acme.freshservice.com")), "userinfo rejected")
+  assert(is-err(::api/normalize-base-url("https://acme.freshservice.com?a=1")), "query string rejected")
+  assert(is-err(::api/normalize-base-url("https://acme.freshservice.com#frag")), "fragment rejected")
+  assert(is-err(::api/normalize-base-url("https://")), "empty host rejected")
+  assert(is-err(::api/normalize-base-url("")), "blank url rejected")
+}
+
+test-origin-of
+meta ["test"]
+fn () {
+  assert-eq("https://acme.freshservice.com", ::api/origin-of("https://acme.freshservice.com/api/v2/changes"))
+  assert-eq("http://localhost:8080", ::api/origin-of("http://localhost:8080/api/v2"))
+}
+
+CTX_VALUES {
+  "freshservice.domain": "ctx-acct",
+  "freshservice.api.key": "fs_key_123"
+}
+
+test-resolve-from-ctx-and-overrides
+meta ["test"]
+fn () {
+  from-ctx ::api/resolve-from({}, CTX_VALUES)
+  assert-eq("https://ctx-acct.freshservice.com/api/v2", from-ctx.base-url)
+  assert-eq("https://ctx-acct.freshservice.com", from-ctx.origin)
+  assert-eq("fs_key_123", from-ctx.api-key)
+  assert-eq("Basic ZnNfa2V5XzEyMzpY", from-ctx.authorization)
+
+  ctx-base ::api/resolve-from({}, {
+    "freshservice.domain": "ignored",
+    "freshservice.base.url": "https://itsm.acme.com",
+    "freshservice.api.key": "fs_key_123"
+  })
+  assert-eq("https://itsm.acme.com/api/v2", ctx-base.base-url, "ctx base.url wins over ctx domain")
+
+  key-only ::api/resolve-from({api-key: " my-api-key "}, CTX_VALUES)
+  assert-eq("https://ctx-acct.freshservice.com/api/v2", key-only.base-url)
+  assert-eq("Basic bXktYXBpLWtleTpY", key-only.authorization)
+
+  tenant ::api/resolve-from({domain: "tenant-b.freshservice.com", api-key: "my-api-key"}, CTX_VALUES)
+  assert-eq("https://tenant-b.freshservice.com/api/v2", tenant.base-url)
+  assert-eq("https://tenant-b.freshservice.com", tenant.origin)
+  assert-eq("Basic bXktYXBpLWtleTpY", tenant.authorization)
+
+  custom ::api/resolve-from({base-url: "http://localhost:9000", domain: "ignored", api-key: "my-api-key"}, CTX_VALUES)
+  assert-eq("http://localhost:9000/api/v2", custom.base-url, "per-call base-url wins over per-call domain")
+  assert-eq("http://localhost:9000", custom.origin)
+
+  struct-opts ::api/resolve-from(RequestOptions({domain: "tenant-c", api-key: "fs_key_123"}), {})
+  assert-eq("https://tenant-c.freshservice.com/api/v2", struct-opts.base-url)
+}
+
+test-resolve-from-security-guards
+meta ["test"]
+fn () {
+  // Explicit blank/null credential or routing key NEVER falls back to context
+  for-each(["api-key", "domain", "base-url"], (key) {
+    for-each(["", "   ", null], (blank) {
+      out ::api/resolve-from(assoc({}, key, blank), CTX_VALUES)
+      assert(is-err(out), "blank or null explicit opt must err")
+      assert(contains(err-text(out), key), "error names the offending key")
+    })
+  })
+
+  // Per-call domain or base-url without per-call api-key NEVER leaks ctx credentials
+  dom-only ::api/resolve-from({domain: "evil"}, CTX_VALUES)
+  assert(is-err(dom-only), "per-call domain requires api-key")
+  assert(contains(err-text(dom-only), "domain"))
+  assert(contains(err-text(dom-only), "api-key"))
+
+  url-only ::api/resolve-from({base-url: "https://evil.example.com"}, CTX_VALUES)
+  assert(is-err(url-only), "per-call base-url requires api-key")
+  assert(contains(err-text(url-only), "base-url"))
+  assert(contains(err-text(url-only), "api-key"))
+
+  // Missing required context
+  no-key ::api/resolve-from({}, {"freshservice.domain": "acme"})
+  assert(is-err(no-key))
+  assert(contains(err-text(no-key), "freshservice.api.key"))
+
+  no-domain ::api/resolve-from({}, {"freshservice.api.key": "fs_key_123"})
+  assert(is-err(no-domain))
+  assert(contains(err-text(no-domain), "freshservice.domain"))
+
+  // Invalid domain/base-url with api-key
+  assert(is-err(::api/resolve-from({domain: "evil.com", api-key: "k"}, {})))
+  assert(is-err(::api/resolve-from({base-url: "ftp://evil.com", api-key: "k"}, {})))
+}
+
+test-resolve-and-split-opts
+meta ["test"]
+fn () {
+  creds ::api/resolve({domain: "tenant-b", api-key: "fs_key_123"})
+  assert-eq("https://tenant-b.freshservice.com/api/v2", creds.base-url)
+  assert-eq("Basic ZnNfa2V5XzEyMzpY", creds.authorization)
+  assert(is-err(::api/resolve({api-key: ""})), "blank api-key errs")
+
+  parts ::api/split-opts({workspace_id: 2, api-key: "k", domain: "acme"})
+  assert-eq({workspace_id: 2}, parts.params)
+  assert-eq({api-key: "k", domain: "acme"}, parts.opts)
+
+  blank-parts ::api/split-opts({per_page: 10, api-key: null})
+  assert-eq({per_page: 10}, blank-parts.params)
+  assert(in("api-key", keys(blank-parts.opts)), "null credential key preserved in opts")
+}
+
+test-api-functions-fail-fast-on-bad-opts
+meta ["test"]
+fn () {
+  assert(is-err(::fs/call("GET", "/departments", {}, {api-key: ""})))
+  assert(is-err(::fs/list-changes({api-key: null})))
+  assert(is-err(::fs/list-all-changes(5, {}, {domain: "evil"})))
+  assert(is-err(::fs/get-change(42, {api-key: " "})))
+  assert(is-err(::fs/create-change({subject: "Patch", description: "Body"}, {api-key: ""})))
+  assert(is-err(::fs/update-change(42, {status: 3}, {domain: "evil"})))
+  assert(is-err(::fs/delete-change(42, {api-key: null})))
+  assert(is-err(::fs/list-approvals(42, {api-key: ""})))
+  assert(is-err(::fs/list-all-approvals(42, 5, {}, {base-url: "https://evil.example.com"})))
+  assert(is-err(::fs/request-approval(42, {approver_id: 100}, {api-key: ""})))
+  assert(is-err(::fs/get-approval(42, 900, {api-key: ""})))
+  assert(is-err(::fs/list-tasks(42, {api-key: ""})))
+  assert(is-err(::fs/list-notes(42, {api-key: ""})))
+  assert(is-err(::fs/list-tickets({api-key: ""})))
+  assert(is-err(::fs/list-all-tickets(5, {}, {domain: "evil"})))
+  assert(is-err(::fs/get-ticket(1234, {api-key: ""})))
+  assert(is-err(::fs/create-ticket({email: "a@b.com", subject: "s", description: "d"}, {api-key: ""})))
+  assert(is-err(::fs/update-ticket(1234, {status: 4}, {api-key: ""})))
+  assert(is-err(::fs/list-conversations(1234, {api-key: ""})))
+  assert(is-err(::fs/list-all-conversations(1234, 5, {}, {domain: "evil"})))
+  assert(is-err(::fs/list-ticket-approvals(1234, {api-key: ""})))
+  assert(is-err(::fs/list-assets({api-key: ""})))
+  assert(is-err(::fs/list-all-assets(5, {}, {domain: "evil"})))
+  assert(is-err(::fs/list-problems({api-key: ""})))
+  assert(is-err(::fs/list-releases({api-key: ""})))
+  assert(is-err(::fs/list-agents({api-key: ""})))
+  assert(is-err(::fs/list-requesters({api-key: ""})))
+}
+
+// ============================================================================
+// Bodies, query strings, paths, envelopes, URLs, and HttpRequest building
+// ============================================================================
+
+test-compact-query-seg-envelopes-and-urls
+meta ["test"]
+fn () {
+  assert-eq(
+    {a: false, b: 0, c: "", d: [{e: 1}]},
+    ::api/compact({a: false, b: 0, c: "", d: [{e: 1, f: null}, null], g: null})
+  )
+
+  assert-eq("", ::api/query-string({}))
+  assert-eq("", ::api/query-string({filter: null}))
+  assert-eq("?include=requester%2Cstats&per_page=50", ::api/query-string({include: ["requester", "stats"], per_page: 50, filter: null}))
+  assert-eq("42", ::api/seg(42))
+  assert-eq("12%2F..%2Fchanges", ::api/seg("12/../changes"))
+
+  assert-eq("42", ::api/require-id(42, "change id"))
+  assert-eq("abc", ::api/require-id(" abc ", "change id"))
+  assert(is-err(::api/require-id(0, "change id")))
+  assert(is-err(::api/require-id(-5, "change id")))
+  assert(is-err(::api/require-id("", "change id")))
+  assert(is-err(::api/require-id("   ", "change id")))
+  assert(is-err(::api/require-id(null, "change id")))
+
+  assert-eq({id: 42, subject: "Patch"}, ::api/unwrap-resource({change: {id: 42, subject: "Patch"}}, "change"))
+  assert-eq({id: 42, subject: "Patch"}, ::api/unwrap-resource({id: 42, subject: "Patch"}, "change"))
+  assert-eq("raw", ::api/unwrap-resource("raw", "change"))
+
+  assert-eq([{id: 1}, {id: 2}], ::api/extract-items({changes: [{id: 1}, {id: 2}]}, "changes"))
+  assert-eq([{id: 1}], ::api/extract-items([{id: 1}], "changes"))
+  assert-eq([], ::api/extract-items(null, "changes"))
+  assert-eq([], ::api/extract-items({changes: null}, "changes"))
+  assert-eq([{id: 9}], ::api/extract-items({tickets: [{id: 9}]}))
+  assert(is-err(::api/extract-items({other: [{id: 1}]}, "changes")), "missing expected envelope key errs")
+  assert(is-err(::api/extract-items({changes: "not-a-vec"}, "changes")), "non-vec envelope value errs")
+  assert(is-err(::api/extract-items({unexpected: true})), "map without vec errs")
+
+  assert-eq("https://acme.freshservice.com/api/v2/changes?per_page=50", ::api/build-url("https://acme.freshservice.com/api/v2", "/changes", {per_page: 50}))
+  assert-eq("https://acme.freshservice.com/api/v2/changes", ::api/build-url("https://acme.freshservice.com/api/v2/", "changes", {}))
+  assert-eq("https://acme.freshservice.com/api/v2/changes?page=2", ::api/build-url("https://acme.freshservice.com/api/v2", "https://acme.freshservice.com/api/v2/changes?page=2", {}))
+  assert-eq("https://acme.freshservice.com/api/v2/changes?page=2&per_page=50", ::api/build-url("https://acme.freshservice.com/api/v2", "https://acme.freshservice.com/api/v2/changes?page=2", {per_page: 50}))
+  assert(is-err(::api/build-url("https://acme.freshservice.com/api/v2", "https://evil.example.com/api/v2/changes", {})), "cross-origin URL rejected")
+  assert(is-err(::api/build-url("https://acme.freshservice.com/api/v2", "   ", {})), "empty path rejected")
+}
+
+test-build-request-and-response-body
+meta ["test"]
+fn () {
+  req ::api/build-request(
+    "post",
+    "https://acme.freshservice.com/api/v2/changes",
+    {subject: "DB patch", priority: 2, agent_id: null, planning_fields: {backout_plan: "Revert", notes: null}},
+    "fs_key_123"
+  )
+  assert-eq("POST", req.method)
+  assert-eq("https://acme.freshservice.com/api/v2/changes", req.url)
+  assert-eq("Basic ZnNfa2V5XzEyMzpY", req.headers.Authorization)
+  assert-eq("application/json", get(req.headers, "Accept"))
+  assert-eq("application/json", get(req.headers, "Content-Type"))
+  assert-eq(::api/USER_AGENT, get(req.headers, "User-Agent"))
+  assert-eq({subject: "DB patch", priority: 2, planning_fields: {backout_plan: "Revert"}}, from-json(req.body))
+
+  get-req ::api/build-request("GET", "https://acme.freshservice.com/api/v2/changes", null, "fs_key_123")
+  assert-eq("", get-req.body)
+  assert(is-null(get(get-req.headers, "Content-Type")), "no Content-Type without body")
+
+  all-null ::api/build-request("PUT", "https://acme.freshservice.com/api/v2/changes/1", {group_id: null}, "fs_key_123")
+  assert-eq("", all-null.body)
+  assert(is-null(get(all-null.headers, "Content-Type")), "empty compacted body omits Content-Type")
+
+  assert(is-null(::api/response-body("")), "204 empty text becomes null")
+  assert(is-null(::api/response-body("   ")), "whitespace body becomes null")
+  assert-eq({change: {id: 42}}, ::api/response-body({change: {id: 42}}))
+}
+
+// ============================================================================
+// Error parsing, rate-limit headers, retryability, and PII redaction
+// ============================================================================
+
+test-redaction
+meta ["test"]
+fn () {
+  assert-eq(
+    "Duplicate [redacted-email] phone [redacted] ssn [redacted] auth [redacted-token]",
+    ::api/redact-text("Duplicate ada@acme.com phone (512) 555-0100 ssn 123-45-6789 auth Basic ZnNfa2V5XzEyMzpY")
+  )
+  assert-eq("Status 400 code missing_field", ::api/redact-text("Status 400 code missing_field"))
+
+  assert(::api/is-sensitive-key("email"))
+  assert(::api/is-sensitive-key("primary_email"))
+  assert(::api/is-sensitive-key("work_phone_number"))
+  assert(::api/is-sensitive-key("mobile_phone_number"))
+  assert(::api/is-sensitive-key("api_key"))
+  assert(::api/is-sensitive-key("Authorization"))
+  assert(::api/is-sensitive-key("cc_emails"))
+  assert(not(::api/is-sensitive-key("field")))
+  assert(not(::api/is-sensitive-key("code")))
+
+  cleaned ::api/redact({
+    description: "Validation failed for ada@acme.com",
+    primary_email: "ada@acme.com",
+    work_phone_number: "+1-512-555-0100",
+    errors: [
+      {field: "email", message: "Value ada@acme.com already exists (call 512-555-0199)", code: "duplicate_value"}
+    ]
+  })
+  assert-eq("Validation failed for [redacted-email]", cleaned.description)
+  assert-eq("[redacted]", cleaned.primary_email)
+  assert-eq("[redacted]", cleaned.work_phone_number)
+  assert-eq("email", cleaned.errors[0].field)
+  assert-eq("duplicate_value", cleaned.errors[0].code)
+  assert-eq("Value [redacted-email] already exists (call [redacted])", cleaned.errors[0].message)
+}
+
+test-http-error-validation-and-redaction
+meta ["test"]
+fn () {
+  e HttpError(HttpResponse({
+    status: 400,
+    headers: {
+      "X-RateLimit-Account-Total": "400",
+      "X-RateLimit-Account-Used": "12",
+      "Authorization": "Basic ZnNfa2V5XzEyMzpY"
+    },
+    body: {
+      description: "Validation failed",
+      primary_email: "ada@acme.com",
+      errors: [
+        {field: "subject", message: "Mandatory attribute missing", code: "missing_field"},
+        {field: "email", message: "Duplicate email ada@acme.com", code: "duplicate_value"}
+      ]
+    }
+  }))
+  assert-eq(400, e.status)
+  assert-eq("Validation failed", e.description)
+  assert-eq("missing_field", e.code)
+  assert-eq(2, length(e.errors))
+  assert-eq(400, e.rate-limit-total)
+  assert-eq(388, e.rate-limit-remaining, "computed from Account-Total minus Account-Used")
+  assert-eq(12, e.rate-limit-used)
+  assert(is-null(e.retry-after))
+  assert-eq("[redacted]", e.body.primary_email)
+  assert-eq("[redacted]", get(e.headers, "Authorization"))
+  assert(not(contains(e.message, "ada@acme.com")), "no PII email in message")
+  assert(contains(e.message, "freshservice: HTTP 400: Validation failed"))
+  assert(contains(e.message, "subject: Mandatory attribute missing [missing_field]"))
+  assert(contains(e.message, "[redacted-email]"))
+}
+
+test-http-error-auth-429-and-retryability
+meta ["test"]
+fn () {
+  e401 HttpError(HttpResponse({
+    status: 401,
+    headers: {},
+    body: to-json({code: "invalid_credentials", message: "You have to be logged in to perform this action."})
+  }))
+  assert-eq(401, e401.status)
+  assert-eq("invalid_credentials", e401.code)
+  assert-eq("freshservice: HTTP 401 [invalid_credentials]: You have to be logged in to perform this action.", e401.message)
+  assert(not(::api/is-retryable(e401)))
+
+  e429 HttpError(HttpResponse({
+    status: 429,
+    headers: {
+      "Retry-After": "18",
+      "x-ratelimit-total": "100",
+      "x-ratelimit-remaining": "0",
+      "x-ratelimit-used-currentrequest": "1"
+    },
+    body: "Too Many Requests"
+  }))
+  assert-eq(429, e429.status)
+  assert-eq(18, e429.retry-after)
+  assert-eq(100, e429.rate-limit-total)
+  assert-eq(0, e429.rate-limit-remaining)
+  assert-eq(1, e429.rate-limit-used)
+  assert-eq("freshservice: HTTP 429: Too Many Requests", e429.message)
+
+  assert-eq(18, ::api/retry-after(e429))
+  assert-eq(18, ::api/retry-after(err(e429)))
+  assert-eq(12, ::api/retry-after({"retry-after": "12"}))
+  assert(is-null(::api/retry-after({"retry-after": "Wed, 21 Oct 2026 07:28:00 GMT"})))
+  assert(is-null(::api/retry-after(err("connection refused"))))
+
+  assert-eq({total: 100, remaining: 0, used: 1, retry-after: 18}, ::api/rate-limit-info(e429.headers))
+
+  for-each([408, 429, 500, 502, 503, 504], (code) {
+    assert(::api/is-retryable(err({status: code})), `HTTP ${code} should be retryable`)
+  })
+  for-each([400, 401, 403, 404, 409, 422], (code) {
+    assert(not(::api/is-retryable(err({status: code}))), `HTTP ${code} should not be retryable`)
+  })
+  assert(not(::api/is-retryable(err("timeout"))), "string error is not retryable")
+  assert-eq(429, ::api/error-status(err(e429)))
+  assert(is-null(::api/error-status(err("boom"))))
+}
+
+// ============================================================================
+// RFC 5988 Link pagination and collect-links
+// ============================================================================
+
+test-parse-next-link-and-origin-validation
+meta ["test"]
+fn () {
+  headers {Link: `<https://acme.freshservice.com/api/v2/changes?page=2&per_page=100>; rel="next"`}
+  assert-eq("https://acme.freshservice.com/api/v2/changes?page=2&per_page=100", ::api/parse-next-link(headers))
+  assert-eq(
+    "https://acme.freshservice.com/api/v2/changes?page=2&per_page=100",
+    ::api/parse-next-link(headers, "https://acme.freshservice.com/api/v2")
+  )
+  assert-eq(2, ::api/extract-page("https://acme.freshservice.com/api/v2/changes?page=2&per_page=100"))
+  assert(is-null(::api/extract-page("https://acme.freshservice.com/api/v2/changes?per_page=100")))
+  assert(is-null(::api/extract-page(null)))
+
+  // Multi-link + commas inside URL + unquoted rel=next + Vec header
+  multi {
+    link: `<https://acme.freshservice.com/api/v2/tickets?include=requester,stats&page=1>; rel="prev", <https://acme.freshservice.com/api/v2/tickets?include=requester,stats&page=3>; rel="next"`
+  }
+
+  assert-eq(
+    "https://acme.freshservice.com/api/v2/tickets?include=requester,stats&page=3",
+    ::api/parse-next-link(multi, "https://acme.freshservice.com/api/v2")
+  )
+  assert-eq(
+    "https://acme.freshservice.com/api/v2/changes?page=4",
+    ::api/parse-next-link({link: "<https://acme.freshservice.com/api/v2/changes?page=4>; rel=next"})
+  )
+  vec-headers {
+    Link: [
+      `<https://acme.freshservice.com/api/v2/changes?page=1>; rel="prev"`,
+      `<https://acme.freshservice.com/api/v2/changes?page=2>; rel="next"`
+    ]
+  }
+
+  assert-eq("https://acme.freshservice.com/api/v2/changes?page=2", ::api/parse-next-link(vec-headers, "https://acme.freshservice.com/api/v2"))
+
+  // Final page has no next link
+  assert(is-null(::api/parse-next-link({})))
+  assert(is-null(::api/parse-next-link({Link: `<https://acme.freshservice.com/api/v2/changes?page=1>; rel="prev"`})))
+
+  // Foreign origins rejected
+  assert(is-err(::api/parse-next-link({link: `<https://evil.example.com/api/v2/changes?page=2>; rel="next"`}, "https://acme.freshservice.com/api/v2")))
+  assert(is-err(::api/parse-next-link({link: `<https://acme.freshservice.com.evil.com/api/v2/changes?page=2>; rel="next"`}, "https://acme.freshservice.com/api/v2")))
+  assert(is-err(::api/parse-next-link({link: `<https://acme.freshservice.com@evil.com/api/v2/changes?page=2>; rel="next"`}, "https://acme.freshservice.com/api/v2")))
+}
+
+test-page-from-response
+meta ["test"]
+fn () {
+  res HttpResponse({
+    status: 200,
+    headers: {
+      Link: `<https://acme.freshservice.com/api/v2/changes?page=2&per_page=2>; rel="next"`,
+      "X-RateLimit-Account-Total": "400",
+      "X-RateLimit-Account-Used": "5"
+    },
+    body: {changes: [{id: 1}, {id: 2}]}
+  })
+  page ::api/page-from-response(res, "https://acme.freshservice.com/api/v2", "changes")
+  assert-eq([{id: 1}, {id: 2}], page.items)
+  assert-eq("https://acme.freshservice.com/api/v2/changes?page=2&per_page=2", page.next-link)
+  assert-eq(2, page.next-page)
+  assert-eq({total: 400, remaining: 395, used: 5, retry-after: null}, page.rate-limit)
+
+  // Bare array and 2-arity auto-extraction
+  bare ::api/page-from-response(HttpResponse({status: 200, headers: {}, body: [{id: 9}]}), "https://acme.freshservice.com/api/v2")
+  assert-eq([{id: 9}], bare.items)
+
+  auto-wrap ::api/page-from-response(HttpResponse({status: 200, headers: {}, body: {tickets: [{id: 7}]}}), "https://acme.freshservice.com/api/v2")
+  assert-eq([{id: 7}], auto-wrap.items)
+
+  empty-page ::api/page-from-response(HttpResponse({status: 200, headers: {}, body: ""}), "https://acme.freshservice.com/api/v2", "changes")
+  assert-eq([], empty-page.items)
+  assert(is-null(empty-page.next-link))
+
+  assert(is-err(::api/page-from-response(HttpResponse({status: 200, headers: {}, body: {unexpected: true}}), "https://acme.freshservice.com/api/v2", "changes")))
+  assert(is-err(::api/page-from-response(HttpResponse({status: 429, headers: {"Retry-After": "5"}, body: "Too Many Requests"}), "https://acme.freshservice.com/api/v2", "changes")))
+  assert(is-err(::api/page-from-response(HttpResponse({status: 200, headers: {Link: `<https://evil.example.com/api/v2/changes?page=2>; rel="next"`}, body: {changes: []}}), "https://acme.freshservice.com/api/v2", "changes")))
+}
+
+fake-change-pages
+meta {no-doc: true}
+fn (url: Str): Page {
+  cond {
+    contains(url, "page=3") => {
+      Page({items: [{id: 5}], next-link: null, next-page: null, rate-limit: {}})
+    }
+
+    contains(url, "page=2") => {
+      Page({
+        items: [{id: 3}, {id: 4}],
+        next-link: "https://acme.freshservice.com/api/v2/changes?page=3",
+        next-page: 3,
+        rate-limit: {}
+      })
+    }
+    => {
+      Page({
+        items: [{id: 1}, {id: 2}],
+        next-link: "https://acme.freshservice.com/api/v2/changes?page=2",
+        next-page: 2,
+        rate-limit: {}
+      })
+    }
+  }
+}
+
+test-collect-links
+meta ["test"]
+fn () {
+  all ::api/collect-links(fake-change-pages, "https://acme.freshservice.com/api/v2/changes", 100)
+  assert-eq([1, 2, 3, 4, 5], map(all, (c) { c.id }))
+
+  capped ::api/collect-links(fake-change-pages, "https://acme.freshservice.com/api/v2/changes", 3)
+  assert-eq([1, 2, 3], map(capped, (c) { c.id }))
+
+  assert-eq([], ::api/collect-links(fake-change-pages, "https://acme.freshservice.com/api/v2/changes", 0))
+
+  // Empty page stops even if next-link is present
+  empty-stop ::api/collect-links((u) {
+    if(contains(u, "page=2"),
+      {items: [], next-link: "https://acme.freshservice.com/api/v2/changes?page=3"},
+      {items: [{id: 1}], next-link: "https://acme.freshservice.com/api/v2/changes?page=2"})
+  }, "https://acme.freshservice.com/api/v2/changes", 50)
+  assert-eq([1], map(empty-stop, (c) { c.id }))
+
+  // Repeated link guard
+  repeated ::api/collect-links((u) { {items: [{id: 1}], next-link: u} }, "https://acme.freshservice.com/api/v2/changes", 50)
+  assert-eq([1], map(repeated, (c) { c.id }))
+
+  // First error stops and propagates
+  assert(is-err(::api/collect-links((u) { err("boom") }, "https://acme.freshservice.com/api/v2/changes", 10)))
+}
+
+// ============================================================================
+// Changes, CAB approvals, tasks, and notes
+// ============================================================================
+
+test-changes-requests
+meta ["test"]
+fn () {
+  default-req ::changes/list-changes-request()
+  assert-eq("GET", default-req.method)
+  assert-eq("/changes", default-req.path)
+  assert-eq({}, default-req.query)
+  assert(is-null(default-req.body))
+
+  full ::changes/list-changes-request({
+    updated_since: "2026-01-01T00:00:00Z",
+    workspace_id: 2,
+    order_by: "updated_at",
+    order_type: "DESC",
+    per_page: 50,
+    page: 2,
+    filter: null
+  })
+  assert-eq({
+    updated_since: "2026-01-01T00:00:00Z",
+    workspace_id: 2,
+    order_by: "updated_at",
+    order_type: "desc",
+    per_page: 50,
+    page: 2
+  }, full.query)
+  assert(is-err(::changes/list-changes-request({per_page: 0})))
+  assert(is-err(::changes/list-changes-request({per_page: 101})))
+  assert(is-err(::changes/list-changes-request({page: 0})))
+  assert(is-err(::changes/list-changes-request({order_type: "sideways"})))
+
+  gc ::changes/get-change-request(42, {include: "planning_fields", extra: null})
+  assert-eq("GET", gc.method)
+  assert-eq("/changes/42", gc.path)
+  assert-eq({include: "planning_fields"}, gc.query)
+  assert(is-err(::changes/get-change-request("")))
+
+  cc ::changes/create-change-request({
+    subject: "Upgrade PostgreSQL cluster",
+    description: "<p>Patch 16.5</p>",
+    status: ::fs/CHANGE_STATUS_PLANNING,
+    priority: ::fs/PRIORITY_MEDIUM,
+    impact: ::fs/IMPACT_MEDIUM,
+    risk: ::fs/RISK_LOW,
+    change_type: ::fs/CHANGE_TYPE_STANDARD,
+    agent_id: null,
+    planning_fields: {change_reason: "CVE fix", backout_plan: "Snapshot restore", note: null}
+  })
+  assert-eq("POST", cc.method)
+  assert-eq("/changes", cc.path)
+  assert-eq({
+    subject: "Upgrade PostgreSQL cluster",
+    description: "<p>Patch 16.5</p>",
+    status: 2,
+    priority: 2,
+    impact: 2,
+    risk: 1,
+    change_type: 2,
+    planning_fields: {change_reason: "CVE fix", backout_plan: "Snapshot restore"}
+  }, cc.body)
+
+  // Accepts description_html
+  html-cc ::changes/create-change-request({subject: "Rotate TLS", description_html: "<p>Rotate certs</p>"})
+  assert-eq("<p>Rotate certs</p>", html-cc.body.description_html)
+
+  // Missing required fields fails without echoing PII
+  missing ::changes/create-change-request({email: "secret-admin@acme.com"})
+  assert(is-err(missing))
+  assert(not(contains(err-text(missing), "secret-admin@acme.com")), "validation error never echoes PII")
+  assert(is-err(::changes/create-change-request({subject: "Only subject"})))
+  assert(is-err(::changes/create-change-request({description: "Only description"})))
+
+  uc ::changes/update-change-request(42, {status: ::fs/CHANGE_STATUS_PENDING_RELEASE, agent_id: null})
+  assert-eq("PUT", uc.method)
+  assert-eq("/changes/42", uc.path)
+  assert-eq({status: 4}, uc.body)
+  assert(is-err(::changes/update-change-request(42, {agent_id: null})), "empty compacted update rejected")
+  assert(is-err(::changes/update-change-request(0, {status: 4})), "invalid id rejected")
+
+  dc ::changes/delete-change-request(42)
+  assert-eq("DELETE", dc.method)
+  assert-eq("/changes/42", dc.path)
+  assert(is-null(dc.body))
+  assert(is-err(::changes/delete-change-request(null)))
+}
+
+test-change-approvals-tasks-notes-requests
+meta ["test"]
+fn () {
+  la ::changes/list-approvals-request(42, {page: 1, per_page: 50})
+  assert-eq("GET", la.method)
+  assert-eq("/changes/42/approvals", la.path)
+  assert-eq({page: 1, per_page: 50}, la.query)
+  assert(is-err(::changes/list-approvals-request(42, {per_page: 101})))
+  assert(is-err(::changes/list-approvals-request("", {})))
+
+  ra ::changes/request-approval-request(42, {
+    approver_id: 45000123456,
+    approval_type: ::fs/APPROVAL_TYPE_EVERYONE,
+    email_content: "<p>Please approve.</p>",
+    extra: null
+  })
+  assert-eq("POST", ra.method)
+  assert-eq("/changes/42/approvals", ra.path)
+  assert-eq({approver_id: 45000123456, approval_type: 1, email_content: "<p>Please approve.</p>"}, ra.body)
+
+  ra-multi ::changes/request-approval-request(42, {approver_ids: [101, 102], approval_type: 3})
+  assert-eq([101, 102], ra-multi.body.approver_ids)
+  assert-eq(3, ra-multi.body.approval_type)
+
+  assert(is-err(::changes/request-approval-request(42, {email_content: "no approver"})))
+  assert(is-err(::changes/request-approval-request(42, {approver_id: 0})))
+  assert(is-err(::changes/request-approval-request(42, {approver_ids: []})))
+  assert(is-err(::changes/request-approval-request(42, {approver_id: 101, approval_type: 9})))
+  assert(is-err(::changes/request-approval-request(0, {approver_id: 101})))
+
+  ga ::changes/get-approval-request(42, 7163764235)
+  assert-eq("GET", ga.method)
+  assert-eq("/changes/42/approvals/7163764235", ga.path)
+  assert(is-err(::changes/get-approval-request(42, "")))
+  assert(is-err(::changes/get-approval-request(0, 7163764235)))
+
+  lt ::changes/list-tasks-request(42, {per_page: 25})
+  assert-eq("GET", lt.method)
+  assert-eq("/changes/42/tasks", lt.path)
+  assert-eq({per_page: 25}, lt.query)
+  assert(is-err(::changes/list-tasks-request(42, {page: 0})))
+
+  ln ::changes/list-notes-request(42, {page: 2, per_page: 30})
+  assert-eq("GET", ln.method)
+  assert-eq("/changes/42/notes", ln.path)
+  assert-eq({page: 2, per_page: 30}, ln.query)
+  assert(is-err(::changes/list-notes-request(null, {})))
+}
+
+test-parse-approval-normalizer
+meta ["test"]
+fn () {
+  assert-eq("requested", ::changes/approval-status-name(0))
+  assert-eq("approved", ::changes/approval-status-name(1))
+  assert-eq("rejected", ::changes/approval-status-name(2))
+  assert-eq("cancelled", ::changes/approval-status-name(3))
+  assert-eq("not_requested", ::changes/approval-status-name(4))
+  assert-eq("delegated", ::changes/approval-status-name(5))
+  assert-eq("requested", ::changes/approval-status-name("Pending"))
+  assert-eq("cancelled", ::changes/approval-status-name("Canceled"))
+  assert-eq("unknown", ::changes/approval-status-name(null))
+
+  assert-eq("everyone", ::changes/approval-type-name(1))
+  assert-eq("anyone", ::changes/approval-type-name(2))
+  assert-eq("majority", ::changes/approval-type-name(3))
+  assert-eq("first_responder", ::changes/approval-type-name(4))
+  assert(is-null(::changes/approval-type-name(99)))
+
+  // Shape A: wrapped {approval: {...}} with nested approval_status {id, name}
+  approved ::fs/parse-approval({
+    approval: {
+      id: 7163764235,
+      created_at: "2026-06-01T10:00:00Z",
+      updated_at: "2026-06-02T14:30:00Z",
+      approver_id: 45000123456,
+      approver_name: "Jane Doe",
+      approval_type: 1,
+      level: 1,
+      approval_status: {id: 1, name: "approved"},
+      delegatee: null,
+      latest_remark: "Looks good to proceed."
+    }
+  })
+  is-approval match approved {
+    Approval => { true }
+    _ => { false }
+  }
+
+  assert(is-approval, "parse-approval returns an Approval type")
+  assert-eq(7163764235, approved.id)
+  assert-eq(45000123456, approved.approver-id)
+  assert-eq("Jane Doe", approved.approver-name)
+  assert-eq("approved", approved.status)
+  assert-eq(1, approved.status-id)
+  assert-eq("everyone", approved.approval-type)
+  assert-eq(1, approved.approval-type-id)
+  assert-eq(1, approved.level)
+  assert-eq("Looks good to proceed.", approved.remark)
+  assert(approved.is-approved)
+  assert(not(approved.is-pending))
+  assert(not(approved.is-rejected))
+  assert-eq("2026-06-01T10:00:00Z", approved.created-at)
+  assert-eq("2026-06-02T14:30:00Z", approved.updated-at)
+
+  // Shape B: bare approval with numeric approval_status
+  pending ::changes/parse-approval({
+    id: 12345,
+    approval_status: 0,
+    approval_type: 2,
+    user_id: 9876,
+    user_name: "John Doe",
+    remark: "Waiting on CAB"
+  })
+  assert-eq(12345, pending.id)
+  assert-eq(9876, pending.approver-id)
+  assert-eq("John Doe", pending.approver-name)
+  assert-eq("requested", pending.status)
+  assert-eq(0, pending.status-id)
+  assert-eq("anyone", pending.approval-type)
+  assert-eq("Waiting on CAB", pending.remark)
+  assert(pending.is-pending)
+  assert(not(pending.is-approved))
+
+  // Shape C: status integer + string approval_status ("Pending" / "Rejected")
+  rejected ::changes/parse-approval({
+    id: 105,
+    status: 2,
+    approval_status: "Rejected"
+  })
+  assert-eq("rejected", rejected.status)
+  assert-eq(2, rejected.status-id)
+  assert(rejected.is-rejected)
+  assert(not(rejected.is-approved))
+
+  // Fallback status-only and unknown
+  cancelled ::changes/parse-approval({id: 106, status: 3})
+  assert-eq("cancelled", cancelled.status)
+  assert-eq(3, cancelled.status-id)
+
+  empty-a ::changes/parse-approval({id: 107})
+  assert-eq("unknown", empty-a.status)
+  assert(is-null(empty-a.status-id))
+
+  // Non-map input rejected
+  assert(is-err(::changes/parse-approval("not-a-map")))
+  assert(is-err(::changes/parse-approval(null)))
+}
+
+// ============================================================================
+// Tickets, conversations, ticket approvals, assets, problems, releases,
+// agents, and requesters
+// ============================================================================
+
+test-tickets-and-subresources-requests
+meta ["test"]
+fn () {
+  lt ::tickets/list-tickets-request({
+    workspace_id: 2,
+    updated_since: "2026-01-01T00:00:00Z",
+    include: ["requester", "stats"],
+    order_by: "updated_at",
+    order_type: "ASC",
+    per_page: 50,
+    page: 1,
+    filter: null
+  })
+  assert-eq("GET", lt.method)
+  assert-eq("/tickets", lt.path)
+  assert-eq({
+    workspace_id: 2,
+    updated_since: "2026-01-01T00:00:00Z",
+    include: ["requester", "stats"],
+    order_by: "updated_at",
+    order_type: "asc",
+    per_page: 50,
+    page: 1
+  }, lt.query)
+  assert(is-err(::tickets/list-tickets-request({per_page: 101})))
+  assert(is-err(::tickets/list-tickets-request({order_type: "invalid"})))
+
+  gt-req ::tickets/get-ticket-request(1234, {include: ["conversations", "requester"], unused: null})
+  assert-eq("GET", gt-req.method)
+  assert-eq("/tickets/1234", gt-req.path)
+  assert-eq({include: ["conversations", "requester"]}, gt-req.query)
+  assert(is-err(::tickets/get-ticket-request(0)))
+
+  ct ::tickets/create-ticket-request({
+    email: "ada@acme.com",
+    subject: "VPN outage",
+    description: "<p>Cannot connect.</p>",
+    status: ::fs/TICKET_STATUS_OPEN,
+    priority: ::fs/PRIORITY_HIGH,
+    impact: ::fs/IMPACT_MEDIUM,
+    urgency: ::fs/URGENCY_HIGH,
+    responder_id: null,
+    custom_fields: {region: "us-east", notes: null}
+  })
+  assert-eq("POST", ct.method)
+  assert-eq("/tickets", ct.path)
+  assert-eq({
+    email: "ada@acme.com",
+    subject: "VPN outage",
+    description: "<p>Cannot connect.</p>",
+    status: 2,
+    priority: 3,
+    impact: 2,
+    urgency: 3,
+    custom_fields: {region: "us-east"}
+  }, ct.body)
+
+  by-id ::tickets/create-ticket-request({requester_id: 9876, subject: "Laptop", description_html: "<p>Request</p>"})
+  assert-eq(9876, by-id.body.requester_id)
+
+  missing ::tickets/create-ticket-request({email: "hidden@acme.com"})
+  assert(is-err(missing))
+  assert(not(contains(err-text(missing), "hidden@acme.com")), "create-ticket validation never echoes PII")
+  assert(is-err(::tickets/create-ticket-request({subject: "No requester", description: "Body"})))
+
+  ut ::tickets/update-ticket-request(1234, {status: ::fs/TICKET_STATUS_RESOLVED, group_id: null})
+  assert-eq("PUT", ut.method)
+  assert-eq("/tickets/1234", ut.path)
+  assert-eq({status: 4}, ut.body)
+  assert(is-err(::tickets/update-ticket-request(1234, {group_id: null})))
+  assert(is-err(::tickets/update-ticket-request("", {status: 4})))
+
+  conv ::tickets/list-conversations-request(1234, {per_page: 50})
+  assert-eq("GET", conv.method)
+  assert-eq("/tickets/1234/conversations", conv.path)
+  assert-eq({per_page: 50}, conv.query)
+  assert(is-err(::tickets/list-conversations-request(1234, {per_page: 200})))
+
+  tapp ::tickets/list-ticket-approvals-request(1234, {page: 1, per_page: 30})
+  assert-eq("GET", tapp.method)
+  assert-eq("/tickets/1234/approvals", tapp.path)
+  assert-eq({page: 1, per_page: 30}, tapp.query)
+  assert(is-err(::tickets/list-ticket-approvals-request(0, {})))
+}
+
+test-assets-problems-releases-agents-requesters-requests
+meta ["test"]
+fn () {
+  la ::tickets/list-assets-request({include: "type_fields", workspace_id: 2, per_page: 50, trashed: null})
+  assert-eq("GET", la.method)
+  assert-eq("/assets", la.path)
+  assert-eq({include: "type_fields", workspace_id: 2, per_page: 50}, la.query)
+  assert(is-err(::tickets/list-assets-request({per_page: 101})))
+
+  lp ::tickets/list-problems-request({updated_since: "2026-01-01T00:00:00Z", per_page: 25})
+  assert-eq("GET", lp.method)
+  assert-eq("/problems", lp.path)
+  assert-eq({updated_since: "2026-01-01T00:00:00Z", per_page: 25}, lp.query)
+  assert(is-err(::tickets/list-problems-request({page: 0})))
+
+  lr ::tickets/list-releases-request({workspace_id: 2, per_page: 25})
+  assert-eq("GET", lr.method)
+  assert-eq("/releases", lr.path)
+  assert-eq({workspace_id: 2, per_page: 25}, lr.query)
+  assert(is-err(::tickets/list-releases-request({per_page: 0})))
+
+  lag ::tickets/list-agents-request({active: true, state: "fulltime", per_page: 100})
+  assert-eq("GET", lag.method)
+  assert-eq("/agents", lag.path)
+  assert-eq({active: true, state: "fulltime", per_page: 100}, lag.query)
+  assert(is-err(::tickets/list-agents-request({per_page: 101})))
+
+  lreq ::tickets/list-requesters-request({email: "ada@acme.com", per_page: 25})
+  assert-eq("GET", lreq.method)
+  assert-eq("/requesters", lreq.path)
+  assert-eq({email: "ada@acme.com", per_page: 25}, lreq.query)
+  assert(is-err(::tickets/list-requesters-request({page: 0})))
+}

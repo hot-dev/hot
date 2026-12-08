@@ -1,0 +1,15 @@
+::hot::pkg ns
+
+hot.pkg.complyadvantage {
+  name: "hot.dev/complyadvantage",
+  version: "0.1.0",
+  hot-min-version: "3.0.2",
+  description: "ComplyAdvantage AML screening, ongoing monitoring, case management, and transaction monitoring bindings for Hot. Covers the Classic Searches API (Token auth, screening searches, search updates, ongoing monitoring toggles, PDF audit certificates, and hit parsing) and the Mesh API (v2/v3 OAuth2 Bearer token exchange, create-and-screen customer workflows, cases, case alerts and risks, transaction monitoring and payment screening, Standard Webhooks and Classic HMAC-SHA256 webhook verification, and PII-redacted errors).",
+  author: "Hot Dev",
+  email: "support@hot.dev",
+  license: "Apache-2.0",
+  tags: ["compliance"],
+  deps: {},
+  src-paths: ["src/"],
+  test-paths: ["test/"]
+}

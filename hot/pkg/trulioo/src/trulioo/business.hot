@@ -1,0 +1,469 @@
+::trulioo::business ns
+meta {
+    doc: """
+    Trulioo Normalized API v3 Business Verification (KYB): business registry
+    search, full KYB entity verification, transaction record retrieval,
+    business summary reports, and deterministic result parsing.
+
+    **Endpoints**
+    - `POST /v3/business/search` — `search-business`
+    - `POST /v3/business/verify` — `verify-business`
+    - `GET /v3/business/search/transactionrecord/{id}` — `get-business-record`
+    - `GET /v3/business/report/{transactionRecordId}` — `get-business-report`
+
+    Every API-calling function accepts an optional trailing `opts` Map for
+    per-call credentials and region routing (see `::trulioo::api/resolve`).
+    """
+}
+
+::api ::trulioo::api
+
+seg ::trulioo::api/seg
+require-id ::trulioo::api/require-id
+require-country-code ::trulioo::api/require-country-code
+
+// ---------------------------------------------------------------------------
+// Pure payload builders
+// ---------------------------------------------------------------------------
+
+build-search-payload
+meta {
+    doc: """
+    Build a compacted `POST /v3/business/search` payload from `package-id`,
+    ISO-2 `country-code`, `business` search criteria (`BusinessName`,
+    `BusinessRegistrationNumber`, `JurisdictionOfIncorporation`, `Location`,
+    etc.), and optional `extra` fields (`SearchType`, `ConsentForDataSources`,
+    `CallBackUrl`, `Timeout`). Drops all `null` values recursively. Exposed
+    for testing.
+
+    **Example**
+
+    ```hot
+    payload ::trulioo::business/build-search-payload(
+      "pkg_123",
+      "ca",
+      {BusinessName: "Acme Inc.", BusinessRegistrationNumber: null},
+      {SearchType: "Demo"}
+    )
+    payload.CountryCode  // "CA"
+    ```
+    """
+}
+fn
+(package-id: Str, country-code: Str, business: Map): Map {
+  build-search-payload(package-id, country-code, business, {})
+},
+(package-id: Str, country-code: Str, business: Map, extra: Map): Map {
+  pkg require-id("package-id", package-id)
+  cc require-country-code(country-code)
+  cleaned-business ::api/compact(untype(business))
+  cond {
+    is-err(pkg) => { pkg }
+    is-err(cc) => { cc }
+    or(not(is-map(cleaned-business)), is-empty(cleaned-business)) => {
+      err("trulioo: business search criteria must be a non-empty Map")
+    }
+    => {
+      ::api/compact({
+        ...untype(extra),
+        PackageId: pkg,
+        CountryCode: cc,
+        Business: cleaned-business
+      })
+    }
+  }
+}
+
+build-verify-payload
+meta {
+    doc: """
+    Build a compacted `POST /v3/business/verify` payload from `package-id`,
+    ISO-2 `country-code`, `business-data-fields` (`BusinessName`,
+    `BusinessRegistrationNumber`, `JurisdictionOfIncorporation`,
+    `EnhancedProfile`, `Entities`, `Location`, etc.), and optional `extra`
+    fields (`VerificationType`, `ConsentForDataSources`, `CallBackUrl`,
+    `CustomerReferenceID`, `VerboseMode`). Drops all `null` values
+    recursively. Exposed for testing.
+
+    **Example**
+
+    ```hot
+    payload ::trulioo::business/build-verify-payload(
+      "pkg_123",
+      "ca",
+      {BusinessName: "Acme Inc.", BusinessRegistrationNumber: "BRN123ABC", JurisdictionOfIncorporation: "BC"},
+      {VerificationType: "Live", VerboseMode: false}
+    )
+    payload.CountryCode  // "CA"
+    ```
+    """
+}
+fn
+(package-id: Str, country-code: Str, business-data-fields: Map): Map {
+  build-verify-payload(package-id, country-code, business-data-fields, {})
+},
+(package-id: Str, country-code: Str, business-data-fields: Map, extra: Map): Map {
+  pkg require-id("package-id", package-id)
+  cc require-country-code(country-code)
+  cleaned-fields ::api/compact(untype(business-data-fields))
+  cond {
+    is-err(pkg) => { pkg }
+    is-err(cc) => { cc }
+    or(not(is-map(cleaned-fields)), is-empty(cleaned-fields)) => {
+      err("trulioo: business-data-fields must be a non-empty Map")
+    }
+    => {
+      ::api/compact({
+        ...untype(extra),
+        PackageId: pkg,
+        CountryCode: cc,
+        BusinessDataFields: cleaned-fields
+      })
+    }
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Business Search & KYB Verification endpoints
+// ---------------------------------------------------------------------------
+
+search-business
+meta {
+    doc: """
+    POST /v3/business/search - Query corporate registries to locate matching
+    businesses, registration numbers, and jurisdictions before running a full
+    KYB verification.
+
+    `request` accepts Trulioo's business search fields (typically built with
+    `build-search-payload`): `PackageId`, `CountryCode`, `Business`, and
+    optional `SearchType` (`"Demo"` or `"Live"`), `ConsentForDataSources`,
+    `CallBackUrl`, `Timeout`. Null fields are recursively dropped.
+
+    **Example**
+
+    ```hot
+    payload ::trulioo::business/build-search-payload("pkg_123", "US", {BusinessName: "Acme Robotics LLC"}, {SearchType: "Demo"})
+    res ::trulioo::business/search-business(payload)
+    ::trulioo::business/parse-business-result(res)
+    ```
+    """
+}
+fn
+(request: Map): Map {
+  search-business(request, {})
+},
+(request: Map, opts: Map): Map {
+  body ::api/compact(untype(request))
+  cond {
+    or(not(is-map(body)), is-empty(body)) => { err("trulioo: search-business request must be a non-empty Map") }
+    => { ::api/send("POST", "/business/search", {}, body, opts) }
+  }
+}
+
+verify-business
+meta {
+    doc: """
+    POST /v3/business/verify - Execute a Know Your Business (KYB) verification
+    against corporate registries for a legal entity.
+
+    `request` accepts Trulioo's business verification fields (typically built
+    with `build-verify-payload`): `PackageId`, `CountryCode`,
+    `BusinessDataFields`, and optional `VerificationType` (`"Live"` or
+    `"Demo"`), `ConsentForDataSources`, `CallBackUrl`, `CustomerReferenceID`,
+    `VerboseMode`. Null fields are recursively dropped.
+
+    **Example**
+
+    ```hot
+    payload ::trulioo::business/build-verify-payload("pkg_123", "CA", {
+      BusinessName: "Acme Inc.",
+      BusinessRegistrationNumber: "BRN123ABC",
+      JurisdictionOfIncorporation: "BC"
+    }, {VerificationType: "Demo"})
+    res ::trulioo::business/verify-business(payload)
+    ::trulioo::business/parse-business-result(res)
+    ```
+    """
+}
+fn
+(request: Map): Map {
+  verify-business(request, {})
+},
+(request: Map, opts: Map): Map {
+  body ::api/compact(untype(request))
+  cond {
+    or(not(is-map(body)), is-empty(body)) => { err("trulioo: verify-business request must be a non-empty Map") }
+    => { ::api/send("POST", "/business/verify", {}, body, opts) }
+  }
+}
+
+get-business-record
+meta {
+    doc: """
+    GET /v3/business/search/transactionrecord/{id} - Retrieve a previously
+    executed or asynchronous business search result by its 36-char
+    `TransactionRecordID`.
+
+    **Example**
+
+    ```hot
+    rec ::trulioo::business/get-business-record("28f19114-f293-4a39-b123-e79a12345678")
+    ::trulioo::business/parse-business-result(rec)
+    ```
+    """
+}
+fn
+(transaction-record-id: Str): Map {
+  get-business-record(transaction-record-id, {})
+},
+(transaction-record-id: Str, opts: Map): Map {
+  id require-id("transaction-record-id", transaction-record-id)
+  if(is-err(id), id, ::api/send("GET", `/business/search/transactionrecord/${seg(id)}`, {}, null, opts))
+}
+
+get-business-report
+meta {
+    doc: """
+    GET /v3/business/report/{transactionRecordId} - Retrieve the Trulioo
+    Business Summary Report for a verified business transaction record.
+
+    **Example**
+
+    ```hot
+    report ::trulioo::business/get-business-report("28f19114-f293-4a39-b123-e79a12345678")
+    ```
+    """
+}
+fn
+(transaction-record-id: Str): Any {
+  get-business-report(transaction-record-id, {})
+},
+(transaction-record-id: Str, opts: Map): Any {
+  id require-id("transaction-record-id", transaction-record-id)
+  if(is-err(id), id, ::api/send("GET", `/business/report/${seg(id)}`, {}, null, opts))
+}
+
+// ---------------------------------------------------------------------------
+// Pure business search & KYB result parsing (deterministic, redacted)
+// ---------------------------------------------------------------------------
+
+field-get
+meta {no-doc: true}
+fn (m: Any, pascal: Str, camel: Str): Any {
+  if(is-map(m), or(get(m, pascal), get(m, camel)), null)
+}
+
+normalize-errors
+meta {no-doc: true}
+fn (source: Str, raw-errors: Any): Vec {
+  cond {
+    not(is-vec(raw-errors)) => { [] }
+    => {
+      filter(map(raw-errors, (e) {
+        cond {
+          is-map(e) => {
+            raw-code field-get(e, "Code", "code")
+            code cond {
+              is-str(raw-code) => { if(is-blank(raw-code), null, trim(raw-code)) }
+              is-int(raw-code) => { Str(raw-code) }
+              => { null }
+            }
+
+            raw-msg field-get(e, "Message", "message")
+            msg if(and(is-str(raw-msg), not(is-blank(raw-msg))), ::api/redact-text(trim(raw-msg)), null)
+            if(and(is-null(code), is-null(msg)), null, {source: source, code: code, message: msg})
+          }
+
+          and(is-str(e), not(is-blank(e))) => {
+            {source: source, code: null, message: ::api/redact-text(trim(e))}
+          }
+          => { null }
+        }
+      }), is-some)
+    }
+  }
+}
+
+parse-score
+meta {no-doc: true}
+fn (value: Any): Dec? {
+  cond {
+    is-dec(value) => { value }
+    is-int(value) => { Dec(value) }
+    is-str(value) => {
+      n ::api/parse-int(value)
+      if(is-some(n), Dec(n), null)
+    }
+    => { null }
+  }
+}
+
+parse-business-candidate
+meta {no-doc: true}
+fn (datasource: Str, item: Map): Map {
+  addr field-get(item, "FullAddress", "fullAddress")
+  loc field-get(item, "Location", "location")
+  full-address cond {
+    and(is-str(addr), not(is-blank(addr))) => { trim(addr) }
+    is-map(loc) => { field-get(loc, "FullAddress", "fullAddress") }
+    => { null }
+  }
+
+  {
+    datasource: datasource,
+    business-name: field-get(item, "BusinessName", "businessName"),
+    registration-number: field-get(item, "BusinessRegistrationNumber", "businessRegistrationNumber"),
+    jurisdiction: field-get(item, "JurisdictionOfIncorporation", "jurisdictionOfIncorporation"),
+    status: field-get(item, "BusinessStatus", "businessStatus"),
+    matching-score: parse-score(field-get(item, "MatchingScore", "matchingScore")),
+    full-address: full-address,
+    duns-number: field-get(item, "DUNSNumber", "dunsNumber")
+  }
+}
+
+field-names-by-status
+meta {no-doc: true}
+fn (fields: Vec, wanted-statuses: Vec): Vec {
+  names filter(map(fields, (f) {
+    status lowercase(trim(Str(or(field-get(f, "Status", "status"), ""))))
+    name field-get(f, "FieldName", "fieldName")
+    if(and(is-str(name), in(status, wanted-statuses)), name, null)
+  }), is-some)
+  sort(distinct(names))
+}
+
+parse-datasource
+meta {no-doc: true}
+fn (ds: Map): Map {
+  name Str(or(field-get(ds, "DatasourceName", "datasourceName"), "unknown"))
+  fields filter(or(field-get(ds, "DatasourceFields", "datasourceFields"), []), is-map)
+  raw-results filter(or(field-get(ds, "Results", "results"), []), is-map)
+  ds-errors normalize-errors(name, field-get(ds, "Errors", "errors"))
+  {
+    name: name,
+    matched-fields: field-names-by-status(fields, ["match"]),
+    unmatched-fields: field-names-by-status(fields, ["nomatch"]),
+    partial-fields: field-names-by-status(fields, ["partial", "partialmatch"]),
+    missing-fields: field-names-by-status(fields, ["missing", "notprovided", "unavailable"]),
+    result-count: length(raw-results),
+    results: map(raw-results, (r) { parse-business-candidate(name, r) }),
+    errors: ds-errors
+  }
+}
+
+sort-matches
+meta {no-doc: true}
+fn (matches: Vec): Vec {
+  // Deterministic ordering: highest matching-score first (null scores last), then business-name.
+  sort-by(matches, (m) {
+    score get(m, "matching-score")
+    inverted if(is-some(score), sub(1000000.0, score), 9999999.0)
+    padded Str(round(mul(inverted, 100.0)))
+    prefix cond {
+      lt(length(padded), 10) => { `${slice("0000000000", 0, sub(10, length(padded)))}${padded}` }
+      => { padded }
+    }
+    `${prefix}|${lowercase(Str(or(get(m, "business-name"), "")))}|${Str(or(get(m, "registration-number"), ""))}`
+  })
+}
+
+business-decision
+meta {no-doc: true}
+fn (record-status: Str?, match-count: Int, has-errors: Bool): Str {
+  s lowercase(trim(or(record-status, "")))
+  cond {
+    eq(s, "match") => { if(has-errors, "needs-review", "verified") }
+    eq(s, "nomatch") => { if(has-errors, "error", "unverified") }
+    in(s, ["pending", "inprogress", "in_progress", "processing", "queued"]) => { "pending" }
+    in(s, ["error", "failed", "timeout"]) => { "error" }
+    gt(match-count, 0) => { if(has-errors, "needs-review", "matched") }
+    and(is-empty(s), has-errors) => { "error" }
+    => { "needs-review" }
+  }
+}
+
+parse-business-result
+meta {
+    doc: """
+    Normalize a Trulioo `POST /v3/business/search`, `POST /v3/business/verify`,
+    or `GET /v3/business/search/transactionrecord/{id}` response into a compact,
+    deterministic summary Map:
+
+    - `transaction-id`, `transaction-record-id`, `country-code`, `product-name`
+    - `uploaded-at`, `completed-at`
+    - `record-status`: raw `Record.RecordStatus` when present (`"match"`, `"nomatch"`, ...)
+    - `matched`: `true` when `record-status` is `"match"` or search returned candidate matches
+    - `decision`: `"verified"`, `"matched"` (search hits found), `"unverified"`, `"pending"`, `"error"`, or `"needs-review"`
+    - `needs-review`: `true` unless cleanly `"verified"` or `"matched"` with no errors
+    - `matches`: deterministic Vec of business candidates sorted by `matching-score` descending then `business-name`
+    - `datasources`: sorted Vec of datasource field-match summaries (without nested `results` duplication)
+    - `errors`: redacted Vec of `{source, code, message}` across response, record, and datasources
+
+    **Example**
+
+    ```hot
+    parsed ::trulioo::business/parse-business-result({
+      TransactionID: "tx_b1",
+      CountryCode: "CA",
+      ProductName: "Business Search",
+      Record: {
+        TransactionRecordID: "tr_b1",
+        DatasourceResults: [
+          {
+            DatasourceName: "CA Corporate Registry",
+            Results: [
+              {BusinessName: "Acme Inc.", BusinessRegistrationNumber: "BRN123", JurisdictionOfIncorporation: "BC", MatchingScore: 100}
+            ],
+            Errors: []
+          }
+        ]
+      }
+    })
+    parsed.decision  // "matched"
+    first(parsed.matches).business-name  // "Acme Inc."
+    ```
+    """
+}
+fn (response: Map): Map {
+  raw untype(response)
+  record if(is-map(field-get(raw, "Record", "record")), field-get(raw, "Record", "record"), {})
+  raw-ds filter(or(field-get(record, "DatasourceResults", "datasourceResults"), []), is-map)
+  parsed-ds sort-by(map(raw-ds, parse-datasource), (d) { d.name })
+  all-matches sort-matches(reduce(parsed-ds, (acc, d) { concat(acc, d.results) }, []))
+  datasources map(parsed-ds, (d) {
+    {
+      name: d.name,
+      matched-fields: d.matched-fields,
+      unmatched-fields: d.unmatched-fields,
+      partial-fields: d.partial-fields,
+      missing-fields: d.missing-fields,
+      result-count: d.result-count,
+      errors: d.errors
+    }
+  })
+  top-errors normalize-errors("response", field-get(raw, "Errors", "errors"))
+  rec-errors normalize-errors("record", field-get(record, "Errors", "errors"))
+  ds-errors reduce(parsed-ds, (acc, d) { concat(acc, d.errors) }, [])
+  all-errors concat(concat(top-errors, rec-errors), ds-errors)
+  raw-status field-get(record, "RecordStatus", "recordStatus")
+  record-status if(and(is-str(raw-status), not(is-blank(raw-status))), trim(raw-status), null)
+  has-errors not(is-empty(all-errors))
+  decision business-decision(record-status, length(all-matches), has-errors)
+  matched or(eq(lowercase(or(record-status, "")), "match"), gt(length(all-matches), 0))
+  needs-review or(not(in(decision, ["verified", "matched"])), has-errors)
+  {
+    transaction-id: field-get(raw, "TransactionID", "transactionId"),
+    transaction-record-id: field-get(record, "TransactionRecordID", "transactionRecordId"),
+    country-code: field-get(raw, "CountryCode", "countryCode"),
+    product-name: field-get(raw, "ProductName", "productName"),
+    uploaded-at: field-get(raw, "UploadedDt", "uploadedDt"),
+    completed-at: field-get(raw, "CompletedDt", "completedDt"),
+    record-status: record-status,
+    matched: matched,
+    decision: decision,
+    needs-review: needs-review,
+    matches: all-matches,
+    datasources: datasources,
+    errors: all-errors
+  }
+}

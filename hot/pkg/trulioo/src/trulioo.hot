@@ -1,0 +1,94 @@
+::trulioo ns
+meta {
+    doc: """
+    Trulioo Normalized API v3 bindings for Hot: electronic identity
+    verification (KYC), business search and verification (KYB), country/field/
+    consent configuration, document downloads, multi-region routing, OAuth 2.0
+    client credentials with per-run token caching, PII-redacted errors, and
+    `x-trulioo-signature` webhook verification.
+
+    **Namespaces**
+    - `::trulioo::verifications` — connection checks, country/field/consent configuration, KYC identity verification, transaction records/status, document downloads, and `parse-verification`
+    - `::trulioo::business` — KYB business registry search, business verification, business transaction records, summary reports, and `parse-business-result`
+    - `::trulioo::webhooks` — `x-trulioo-signature` HMAC-SHA256 verification, replay-window checks, event normalization, and `dedupe-key`
+    - `::trulioo::api` — OAuth 2.0 client-credentials token exchange & per-run cache, Bearer token & `x-trulioo-api-key` auth, regional routing, PII-redacted `HttpError`, 0-based page collection, and the `call` escape hatch
+
+    **Setup**: set ONE auth option in Context Variables, or pass credentials
+    per call via a trailing `opts` Map:
+    - OAuth 2.0 client credentials (recommended for v3): `trulioo.client.id` + `trulioo.client.secret` (optional `trulioo.scope`, `trulioo.env`)
+    - Direct Bearer token: `trulioo.access.token`
+    - API key (GlobalGateway / key-enabled endpoints): `trulioo.api.key`
+    - Webhooks (optional): `trulioo.webhook.secret`
+
+    **Quick start**
+
+    ```hot
+    ::verif ::trulioo::verifications
+    ::biz ::trulioo::business
+
+    ::verif/test-auth()
+    countries ::verif/list-country-codes("your-package-id")
+
+    payload ::verif/build-verify-payload("your-package-id", "US", {
+      PersonInfo: {FirstGivenName: "John", FirstSurName: "Public", YearOfBirth: 1980, MonthOfBirth: 1, DayOfBirth: 1}
+    }, {VerificationType: "Demo"})
+    summary ::verif/parse-verification(::verif/verify-identity(payload))
+    summary.decision
+    ```
+    """
+}
+
+ENVIRONMENTS
+meta {
+    doc: """Trulioo API v3 base URLs by region (`global`, `us`, `eu`, `ca`, `apac`)."""
+}
+
+::trulioo::api/ENVIRONMENTS
+
+DEFAULT_ENV
+meta {
+    doc: """Default Trulioo region key (`"global"`)."""
+}
+
+::trulioo::api/DEFAULT_ENV
+
+BASE_URL
+meta {
+    doc: """Default base URL for the Trulioo Normalized API v3 (`https://api.trulioo.com/v3`)."""
+}
+
+::trulioo::api/BASE_URL
+
+TOKEN_URL
+meta {
+    doc: """Default OAuth 2.0 token URL for Trulioo (`https://auth-api.trulioo.com/connect/token`)."""
+}
+
+::trulioo::api/TOKEN_URL
+
+// Top-level convenience re-exports
+call ::trulioo::api/call
+
+test-auth ::trulioo::verifications/test-auth
+say-hello ::trulioo::verifications/say-hello
+list-country-codes ::trulioo::verifications/list-country-codes
+get-fields ::trulioo::verifications/get-fields
+get-recommended-fields ::trulioo::verifications/get-recommended-fields
+get-consents ::trulioo::verifications/get-consents
+get-detailed-consents ::trulioo::verifications/get-detailed-consents
+list-datasources ::trulioo::verifications/list-datasources
+list-test-entities ::trulioo::verifications/list-test-entities
+verify-identity ::trulioo::verifications/verify-identity
+get-transaction-record ::trulioo::verifications/get-transaction-record
+get-transaction-status ::trulioo::verifications/get-transaction-status
+download-document ::trulioo::verifications/download-document
+parse-verification ::trulioo::verifications/parse-verification
+
+search-business ::trulioo::business/search-business
+verify-business ::trulioo::business/verify-business
+get-business-record ::trulioo::business/get-business-record
+get-business-report ::trulioo::business/get-business-report
+parse-business-result ::trulioo::business/parse-business-result
+
+verify-webhook ::trulioo::webhooks/verify-request
+construct-webhook-event ::trulioo::webhooks/construct-event

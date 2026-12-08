@@ -1,0 +1,1850 @@
+::complyadvantage::api ns
+meta {
+    ctx: {
+        "complyadvantage.api.key": {required: false},
+        "complyadvantage.region": {required: false, secret: false},
+        "complyadvantage.base.url": {required: false, secret: false},
+        "complyadvantage.mesh.token": {required: false},
+        "complyadvantage.mesh.access-key": {required: false},
+        "complyadvantage.mesh.secret": {required: false},
+        "complyadvantage.mesh.username": {required: false, secret: false},
+        "complyadvantage.mesh.password": {required: false},
+        "complyadvantage.mesh.realm": {required: false, secret: false},
+        "complyadvantage.mesh.base.url": {required: false, secret: false}
+    },
+    doc: """
+    Shared transport for both ComplyAdvantage REST APIs:
+
+    - **Classic Screening API** (`https://api.complyadvantage.com`, regional EU /
+      US / AP hosts, `Authorization: Token {api-key}`): searches, search updates,
+      ongoing monitoring, and PDF audit certificates (`get-bytes`).
+    - **Mesh API** (`https://api.mesh.complyadvantage.com`,
+      `Authorization: Bearer {jwt}`): v2 (`POST /v2/token` with `realm`,
+      `username`, `password`) and v3 (`POST /v3/token` with `access_key`,
+      `secret`) token exchange, customer create-and-screen workflows, cases,
+      case alerts and risks, and transaction monitoring / payment screening.
+
+    **No retries.** Nothing in this package retries or sleeps. Non-2xx responses
+    return `err(HttpError)` with PII and secrets redacted. Check `is-retryable`
+    (408, 429, 500, 502, 503, 504) and `retry-after`, and let a Hot handler or
+    schedule `retry` policy back off.
+
+    **Per-call credentials.** Every API-calling function accepts an optional
+    trailing `opts` Map resolved by `resolve` (Classic) or `resolve-mesh`
+    (Mesh): `opts` wins over context, nothing is ever written to context, every
+    secret is masked via `::hot::ctx/mark-secret`, an explicit blank or null
+    credential in `opts` returns `Err` (never falls back to context), and a
+    per-call `base-url` requires per-call credentials in the same `opts` so
+    context secrets never leak to a custom URL.
+    """
+}
+
+::ctx ::hot::ctx
+::http ::hot::http
+::re ::hot::regex
+::uri ::hot::uri
+
+is-ok-response ::hot::http/is-ok-response
+HttpRequest ::hot::http/HttpRequest
+HttpResponse ::hot::http/HttpResponse
+
+USER_AGENT
+meta {
+    doc: """
+    `User-Agent` header sent on every ComplyAdvantage API request.
+
+    **Example**
+
+    ```hot
+    ::complyadvantage::api/USER_AGENT  // "hot-dev-complyadvantage/0.1.0"
+    ```
+    """
+}
+"hot-dev-complyadvantage/0.1.0"
+
+CLASSIC_BASE_URL
+meta {
+    doc: """
+    Default ComplyAdvantage Classic Screening API base URL (EU region, no
+    trailing slash).
+
+    **Example**
+
+    ```hot
+    ::complyadvantage::api/CLASSIC_BASE_URL  // "https://api.complyadvantage.com"
+    ```
+    """
+}
+"https://api.complyadvantage.com"
+
+CLASSIC_REGIONS
+meta {
+    doc: """
+    ComplyAdvantage Classic Screening API base URLs by region (`eu`, `us`,
+    `ap`, no trailing slash).
+
+    **Example**
+
+    ```hot
+    get(::complyadvantage::api/CLASSIC_REGIONS, "eu")  // "https://api.complyadvantage.com"
+    get(::complyadvantage::api/CLASSIC_REGIONS, "us")  // "https://api.us.complyadvantage.com"
+    ```
+    """
+}
+{
+  eu: "https://api.complyadvantage.com",
+  us: "https://api.us.complyadvantage.com",
+  ap: "https://api.ap.complyadvantage.com"
+}
+
+DEFAULT_CLASSIC_REGION
+meta {
+    doc: """
+    Default Classic API region when neither `opts` nor context sets one (`"eu"`).
+
+    **Example**
+
+    ```hot
+    ::complyadvantage::api/DEFAULT_CLASSIC_REGION  // "eu"
+    ```
+    """
+}
+"eu"
+
+MESH_BASE_URL
+meta {
+    doc: """
+    Default ComplyAdvantage Mesh API base URL (no trailing slash).
+
+    **Example**
+
+    ```hot
+    ::complyadvantage::api/MESH_BASE_URL  // "https://api.mesh.complyadvantage.com"
+    ```
+    """
+}
+"https://api.mesh.complyadvantage.com"
+
+DEFAULT_PAGE_SIZE
+meta {
+    doc: """
+    Default page size used by paginated list helpers (`25`).
+
+    **Example**
+
+    ```hot
+    ::complyadvantage::api/DEFAULT_PAGE_SIZE  // 25
+    ```
+    """
+}
+25
+
+MAX_CLASSIC_PAGE_SIZE
+meta {
+    doc: """
+    Maximum `per_page` value accepted by ComplyAdvantage Classic `GET /searches` (`100`).
+
+    **Example**
+
+    ```hot
+    ::complyadvantage::api/MAX_CLASSIC_PAGE_SIZE  // 100
+    ```
+    """
+}
+100
+
+MAX_PAGES
+meta {
+    doc: """
+    Safety ceiling on pages fetched in a single paginated collection (`1000`).
+
+    **Example**
+
+    ```hot
+    ::complyadvantage::api/MAX_PAGES  // 1000
+    ```
+    """
+}
+1000
+
+RETRYABLE_STATUSES
+meta {
+    doc: """
+    HTTP status codes that are transient and safe for a caller or handler
+    retry policy to retry: 408, 429, 500, 502, 503, and 504.
+
+    **Example**
+
+    ```hot
+    in(429, ::complyadvantage::api/RETRYABLE_STATUSES)  // true
+    ```
+    """
+}
+[408, 429, 500, 502, 503, 504]
+
+SENSITIVE_KEYS
+meta {
+    doc: """
+    Normalized attribute names (lowercase, `-` and `_` removed) whose values
+    are replaced with `"[redacted]"` inside `HttpError` bodies so KYC/KYB PII,
+    payment identifiers, and credentials never leak into logs or traces.
+
+    **Example**
+
+    ```hot
+    in("ssn", ::complyadvantage::api/SENSITIVE_KEYS)       // true
+    in("password", ::complyadvantage::api/SENSITIVE_KEYS)  // true
+    ```
+    """
+}
+[
+  "tin", "ssn", "dob", "dateofbirth", "birthdate", "taxid", "taxidentifier",
+  "passport", "passportnumber", "documentnumber", "idnumber", "nationalid",
+  "iban", "accountnumber", "routingnumber", "bic", "swiftcode",
+  "cardnumber", "pan", "cvv", "walletaddress",
+  "phonenumber", "contactnumber", "email", "emailaddress",
+  "apikey", "accesskey", "secret", "password", "token", "accesstoken",
+  "authorization", "signature", "webhooksignature", "xcomplyadvantagesignature"
+]
+
+// ---------------------------------------------------------------------------
+// Redaction
+// ---------------------------------------------------------------------------
+
+redact-text
+meta {
+    doc: """
+    Mask potential PII in free text: email addresses become `[redacted-email]`
+    and runs of four or more digits (allowing spaces, dots, slashes, and dashes
+    inside, covering SSNs, TINs, dates of birth, phone numbers, card numbers,
+    and account numbers) become `[redacted]`. Exposed for testing.
+
+    **Example**
+
+    ```hot
+    ::complyadvantage::api/redact-text("DOB 1985-04-12 email ada@example.com")
+    // "DOB [redacted] email [redacted-email]"
+    ```
+    """
+}
+fn (text: Str): Str {
+  text
+    |> ::re/replace-all("[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\\.[A-Za-z]{2,}", "[redacted-email]")
+    |> ::re/replace-all("[0-9][0-9 ./-]{2,}[0-9]", "[redacted]")
+}
+
+is-sensitive-key
+meta {
+    doc: """
+    True when `key` matches an entry in `SENSITIVE_KEYS` after lowercasing and
+    removing all `-` and `_` characters. Exposed for testing.
+
+    **Example**
+
+    ```hot
+    ::complyadvantage::api/is-sensitive-key("access_token")  // true
+    ::complyadvantage::api/is-sensitive-key("date_of_birth") // true
+    ::complyadvantage::api/is-sensitive-key("match_status")  // false
+    ```
+    """
+}
+fn (key: Any): Bool {
+  normalized ::re/replace-all(lowercase(Str(key)), "[-_]", "")
+  in(normalized, SENSITIVE_KEYS)
+}
+
+redact
+meta {
+    doc: """
+    Recursively remove PII and secrets from a decoded error payload: values
+    under sensitive keys become `"[redacted]"`, and all other strings are masked
+    with `redact-text`. Applied to every `HttpError`. Exposed for testing.
+
+    **Example**
+
+    ```hot
+    ::complyadvantage::api/redact({field: "dob", ssn: "123-45-6789", detail: "contact ada@example.com"})
+    // {field: "dob", ssn: "[redacted]", detail: "contact [redacted-email]"}
+    ```
+    """
+}
+fn (value: Any): Any {
+  cond {
+    is-map(value) => {
+      reduce(keys(value), (acc, k) {
+        v get(value, k)
+        assoc(acc, k, if(and(is-sensitive-key(k), is-some(v)), "[redacted]", redact(v)))
+      }, {})
+    }
+
+    is-vec(value) => { map(value, (item) { redact(item) }) }
+    is-str(value) => { redact-text(value) }
+    => { value }
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Errors
+// ---------------------------------------------------------------------------
+
+HttpError
+meta {
+    doc: """
+    A non-2xx ComplyAdvantage Classic or Mesh API response.
+
+    - `status`: HTTP status code (`400`, `401`, `403`, `404`, `422`, `429`, `5xx`, ...)
+    - `headers`: response headers Map
+    - `body`: decoded response body with PII and secrets redacted
+    - `message`: concise redacted summary line safe to log
+    - `error-code`: Classic `error.code` / `code` or Mesh `type` string when present
+    - `title`: Mesh RFC 7807 `title` when present
+    - `detail`: redacted Mesh `detail` or Classic `message` / `error.message` when present
+    - `request-id`: `x-request-id`, `x-correlation-id`, or Mesh `identifier` when present
+    - `retry-after`: parsed integer seconds from `Retry-After`, else `null`
+
+    **Example**
+
+    ```hot
+    e ::complyadvantage::api/HttpError(::hot::http/HttpResponse({
+      status: 429,
+      headers: {"Retry-After": "15"},
+      body: {title: "Too Many Requests", detail: "Rate limit exceeded."}
+    }))
+    e.status       // 429
+    e.retry-after  // 15
+    ```
+    """
+}
+type {
+    status: Int,
+    headers: Map,
+    body: Any,
+    message: Str,
+    error-code: Str?,
+    title: Str?,
+    detail: Str?,
+    request-id: Str?,
+    retry-after: Int?
+}
+
+parse-int
+meta {
+    doc: """
+    Parse an `Int` from an `Int` or decimal-digit `Str`; returns `null` for
+    anything else without throwing. Exposed for testing.
+
+    **Example**
+
+    ```hot
+    ::complyadvantage::api/parse-int("42")   // 42
+    ::complyadvantage::api/parse-int("abc")  // null
+    ```
+    """
+}
+fn (value: Any): Int? {
+  cond {
+    is-int(value) => { value }
+    not(is-str(value)) => { null }
+    ::re/is-match(trim(value), "^-?[0-9]{1,15}$") => { Int(trim(value)) }
+    => { null }
+  }
+}
+
+header
+meta {
+    doc: """
+    Case-insensitive header lookup on a headers Map. Returns `null` when absent.
+    Exposed for testing.
+
+    **Example**
+
+    ```hot
+    ::complyadvantage::api/header({"Retry-After": "10"}, "retry-after")  // "10"
+    ::complyadvantage::api/header({}, "retry-after")                     // null
+    ```
+    """
+}
+fn (headers: Any, name: Str): Str? {
+  hs if(is-map(headers), headers, {})
+  wanted lowercase(name)
+  direct get(hs, wanted)
+  cond {
+    is-some(direct) => { Str(direct) }
+    => {
+      matches filter(keys(hs), (k) { eq(lowercase(Str(k)), wanted) })
+      if(is-empty(matches), null, Str(get(hs, first(matches))))
+    }
+  }
+}
+
+decode-body
+meta {no-doc: true}
+fn (body: Any): Any {
+  cond {
+    is-bytes(body) => {
+      text Str(body)
+      parsed from-json(text)
+      if(is-err(parsed), text, parsed)
+    }
+
+    is-str(body) => {
+      trimmed trim(body)
+      cond {
+        or(starts-with(trimmed, "{"), starts-with(trimmed, "[")) => {
+          parsed from-json(trimmed)
+          if(is-err(parsed), body, parsed)
+        }
+        => { body }
+      }
+    }
+    => { body }
+  }
+}
+
+body-str
+meta {no-doc: true}
+fn (body: Any, key: Str): Str? {
+  v if(is-map(body), get(body, key), null)
+  cond {
+    is-str(v) => { if(is-empty(trim(v)), null, trim(v)) }
+    is-int(v) => { Str(v) }
+    => { null }
+  }
+}
+
+extract-error-code
+meta {no-doc: true}
+fn (body: Any): Str? {
+  nested if(and(is-map(body), is-map(get(body, "error"))), get(body, "error"), null)
+  mesh-type body-str(body, "type")
+  clean-type if(and(is-some(mesh-type), ne(mesh-type, "about:blank")), mesh-type, null)
+  or(
+    body-str(nested, "code"),
+    or(body-str(body, "error_code"), or(body-str(body, "code"), clean-type))
+  )
+}
+
+extract-error-detail
+meta {no-doc: true}
+fn (body: Any): Str? {
+  nested if(and(is-map(body), is-map(get(body, "error"))), get(body, "error"), null)
+  or(
+    body-str(body, "detail"),
+    or(
+      body-str(nested, "message"),
+      or(body-str(body, "message"), body-str(body, "error_description"))
+    )
+  )
+}
+
+error-message
+meta {
+    doc: """
+    Build a concise, redacted one-line error message from an HTTP status and
+    decoded (redacted) body, with actionable hints for 401 and 429 responses.
+    Exposed for testing.
+
+    **Example**
+
+    ```hot
+    ::complyadvantage::api/error-message(400, {title: "Invalid JSON Request", detail: "Customer object is missing"})
+    // "complyadvantage: HTTP 400: Invalid JSON Request: Customer object is missing"
+    ```
+    """
+}
+fn (status: Int, body: Any): Str {
+  code extract-error-code(body)
+  code-part if(and(is-some(code), ne(code, Str(status))), ` (${code})`, "")
+  title body-str(body, "title")
+  detail extract-error-detail(body)
+  text-detail cond {
+    and(is-some(title), is-some(detail), ne(title, detail)) => { `${title}: ${detail}` }
+    is-some(detail) => { detail }
+    is-some(title) => { title }
+    and(is-str(body), not(is-empty(trim(or(body, ""))))) => {
+      t trim(body)
+      if(gt(length(t), 200), `${slice(t, 0, 200)}...`, t)
+    }
+    => { null }
+  }
+
+  hint cond {
+    eq(status, 401) => { "check ComplyAdvantage API key or Mesh Bearer token/credentials" }
+    eq(status, 429) => { "rate limited" }
+    => { null }
+  }
+
+  summary cond {
+    and(is-some(text-detail), is-some(hint)) => { `${text-detail} (${hint})` }
+    is-some(text-detail) => { text-detail }
+    is-some(hint) => { hint }
+    => { "no error details" }
+  }
+
+  `complyadvantage: HTTP ${status}${code-part}: ${redact-text(summary)}`
+}
+
+HttpResponse -> HttpError
+meta {
+    doc: """
+    Build an `HttpError` from a non-2xx `HttpResponse`: decodes the body,
+    preserves `request-id` / `identifier` and `Retry-After`, redacts PII and
+    secrets from `body` and `message`, and lifts Classic and Mesh RFC 7807
+    error fields.
+
+    **Example**
+
+    ```hot
+    resp ::hot::http/HttpResponse({status: 404, headers: {}, body: {title: "Not Found", detail: "Case not found"}})
+    ::complyadvantage::api/HttpError(resp).status  // 404
+    ```
+    """
+}
+fn (response: HttpResponse): HttpError {
+  headers or(response.headers, {})
+  raw-body decode-body(response.body)
+  req-id or(
+    header(headers, "x-request-id"),
+    or(
+      header(headers, "x-correlation-id"),
+      or(body-str(raw-body, "identifier"), body-str(raw-body, "request_id"))
+    )
+  )
+  redacted redact(raw-body)
+  HttpError({
+    status: response.status,
+    headers: headers,
+    body: redacted,
+    message: error-message(response.status, redacted),
+    error-code: extract-error-code(redacted),
+    title: body-str(redacted, "title"),
+    detail: extract-error-detail(redacted),
+    request-id: req-id,
+    retry-after: parse-int(header(headers, "retry-after"))
+  })
+}
+
+plain-error
+meta {no-doc: true}
+fn (error: Result): Any {
+  payload if(is-err(error), err-value(error), error)
+  if(or(is-null(payload), is-str(payload)), payload, untype(payload))
+}
+
+error-status
+meta {
+    doc: """
+    The HTTP status of a failed call (an `HttpError`, a `Result.Err` holding
+    one, or a Map with `status`), or `null` for transport errors.
+
+    **Example**
+
+    ```hot
+    ::complyadvantage::api/error-status(err({status: 429}))        // 429
+    ::complyadvantage::api/error-status(err("connection refused")) // null
+    ```
+    """
+}
+fn (error: Result): Int? {
+  payload plain-error(error)
+  if(is-map(payload), parse-int(get(payload, "status")), null)
+}
+
+retry-after
+meta {
+    doc: """
+    The `retry-after` seconds from a failed call (`HttpError`, `Result.Err`,
+    or Map with `headers`), or `null` when absent.
+
+    **Example**
+
+    ```hot
+    ::complyadvantage::api/retry-after(err({status: 429, retry-after: 12}))  // 12
+    ::complyadvantage::api/retry-after(err({status: 500}))                   // null
+    ```
+    """
+}
+fn (error: Result): Int? {
+  payload plain-error(error)
+  cond {
+    not(is-map(payload)) => { null }
+    is-some(get(payload, "retry-after")) => { parse-int(get(payload, "retry-after")) }
+    is-map(get(payload, "headers")) => { parse-int(header(get(payload, "headers"), "retry-after")) }
+    => { null }
+  }
+}
+
+is-retryable
+meta {
+    doc: """
+    True when a failed call has a transient HTTP status worth retrying via a
+    caller or handler retry policy: 408, 429, 500, 502, 503, or 504.
+
+    **Example**
+
+    ```hot
+    ::complyadvantage::api/is-retryable(err({status: 503}))  // true
+    ::complyadvantage::api/is-retryable(err({status: 400}))  // false
+    ```
+    """
+}
+fn (error: Result): Bool {
+  status error-status(error)
+  and(is-some(status), in(status, RETRYABLE_STATUSES))
+}
+
+// ---------------------------------------------------------------------------
+// Credential & endpoint resolution (Classic + Mesh)
+// ---------------------------------------------------------------------------
+
+RequestOptions
+meta {
+    doc: """
+    Per-request options for ComplyAdvantage Classic API calls. A plain Map with
+    the same keys works too.
+
+    - `api-key`: overrides `complyadvantage.api.key` (masked in call records;
+      blank or null is an Err, never a fallback to context)
+    - `region`: overrides `complyadvantage.region` (`"eu"`, `"us"`, or `"ap"`)
+    - `base-url`: custom Classic base URL for this call; requires `api-key` in
+      the same `opts` so context secrets are never sent to a custom URL
+    - `headers`: optional extra request headers Map
+
+    **Example**
+
+    ```hot
+    ::complyadvantage::api/RequestOptions({api-key: "ca_key", region: "us"})
+    ```
+    """
+}
+type {
+    api-key: Str?,
+    region: Str?,
+    base-url: Str?,
+    headers: Map?
+}
+
+MeshRequestOptions
+meta {
+    doc: """
+    Per-request options for ComplyAdvantage Mesh API calls. A plain Map with
+    the same keys works too.
+
+    - `token`: Bearer JWT overriding `complyadvantage.mesh.token`
+    - `access-key` / `secret`: v3 API Credentials for `POST /v3/token`
+    - `username` / `password` / `realm`: v2 credentials for `POST /v2/token`
+    - `base-url`: custom Mesh base URL; requires per-call credentials in the
+      same `opts` so context secrets are never sent to a custom URL
+    - `headers`: optional extra request headers Map
+
+    **Example**
+
+    ```hot
+    ::complyadvantage::api/MeshRequestOptions({token: "eyJ..."})
+    ```
+    """
+}
+type {
+    token: Str?,
+    access-key: Str?,
+    secret: Str?,
+    username: Str?,
+    password: Str?,
+    realm: Str?,
+    base-url: Str?,
+    headers: Map?
+}
+
+non-blank
+meta {no-doc: true}
+fn (value: Any): Str? {
+  if(is-str(value), if(is-empty(trim(value)), null, trim(value)), null)
+}
+
+strip-trailing-slash
+meta {no-doc: true}
+fn (url: Str): Str {
+  trimmed trim(url)
+  cond {
+    and(gt(length(trimmed), 1), ends-with(trimmed, "/")) => {
+      strip-trailing-slash(slice(trimmed, 0, sub(length(trimmed), 1)))
+    }
+    => { trimmed }
+  }
+}
+
+classic-region-url
+meta {
+    doc: """
+    Look up the ComplyAdvantage Classic API base URL for a region name
+    (`"eu"`, `"us"`, `"ap"`, case-insensitive). Returns an Err for unknown
+    regions. Exposed for testing.
+
+    **Example**
+
+    ```hot
+    ::complyadvantage::api/classic-region-url("eu")  // "https://api.complyadvantage.com"
+    ::complyadvantage::api/classic-region-url("US")  // "https://api.us.complyadvantage.com"
+    ```
+    """
+}
+fn (region: Str): Str {
+  name lowercase(trim(region))
+  url get(CLASSIC_REGIONS, name)
+  if(is-some(url), url, err(`complyadvantage: unknown Classic region '${region}'. Expected one of: ${join(keys(CLASSIC_REGIONS), ", ")}`))
+}
+
+resolve-from
+meta {
+    doc: """
+    Pure Classic API credential and endpoint resolver: merges `opts` over
+    `ctx-values` (`complyadvantage.api.key`, `complyadvantage.region`,
+    `complyadvantage.base.url`) and defaults (`eu` ->
+    `https://api.complyadvantage.com`).
+
+    Rules:
+    - `opts.api-key` wins over context; if `"api-key"` is present in `opts`
+      but blank or null, returns `Err` (never falls back to context).
+    - `opts.base-url` requires `opts.api-key` in the same `opts` so context
+      secrets are never sent to a custom URL.
+    - URL precedence: `opts.base-url` > `opts.region` >
+      `ctx["complyadvantage.base.url"]` > `ctx["complyadvantage.region"]` >
+      `eu`.
+
+    **Example**
+
+    ```hot
+    creds ::complyadvantage::api/resolve-from({region: "us"}, {"complyadvantage.api.key": "ca_test"})
+    creds.base-url  // "https://api.us.complyadvantage.com"
+    ```
+    """
+}
+fn (options: Map, ctx-values: Map): Map {
+  opts-has-key in("api-key", keys(options))
+  opts-key non-blank(get(options, "api-key"))
+  ctx-key non-blank(get(ctx-values, "complyadvantage.api.key"))
+  key or(opts-key, ctx-key)
+
+  opts-has-base-url in("base-url", keys(options))
+  opts-base-url non-blank(get(options, "base-url"))
+  ctx-base-url non-blank(get(ctx-values, "complyadvantage.base.url"))
+
+  opts-has-region in("region", keys(options))
+  opts-region non-blank(get(options, "region"))
+  ctx-region non-blank(get(ctx-values, "complyadvantage.region"))
+
+  cond {
+    and(opts-has-key, is-null(opts-key)) => {
+      err("complyadvantage: api-key is in the call's opts but is blank or null. Pass a value, or leave api-key out to use complyadvantage.api.key.")
+    }
+
+    and(opts-has-base-url, is-null(opts-base-url)) => {
+      err("complyadvantage: base-url is in the call's opts but is blank or null. Pass a valid URL, or leave base-url out.")
+    }
+
+    and(opts-has-region, is-null(opts-region)) => {
+      err("complyadvantage: region is in the call's opts but is blank or null. Pass eu, us, or ap, or leave region out.")
+    }
+
+    and(is-some(opts-base-url), is-null(opts-key)) => {
+      err("complyadvantage: base-url is in the call's opts without api-key. Pass api-key with it; context credentials are never sent to a per-call URL.")
+    }
+
+    is-null(key) => {
+      err("complyadvantage: complyadvantage.api.key is not set. Add your Classic API key in Context Variables, or pass {api-key: ...} in opts.")
+    }
+    => {
+      chosen-region lowercase(or(opts-region, or(ctx-region, DEFAULT_CLASSIC_REGION)))
+      cond {
+        is-some(opts-base-url) => {
+          {api-key: key, region: if(is-some(opts-region), lowercase(opts-region), "custom"), base-url: strip-trailing-slash(opts-base-url)}
+        }
+
+        is-some(opts-region) => {
+          url classic-region-url(opts-region)
+          if(is-err(url), url, {api-key: key, region: lowercase(opts-region), base-url: url})
+        }
+
+        is-some(ctx-base-url) => {
+          {api-key: key, region: if(is-some(ctx-region), lowercase(ctx-region), "custom"), base-url: strip-trailing-slash(ctx-base-url)}
+        }
+        => {
+          url classic-region-url(chosen-region)
+          if(is-err(url), url, {api-key: key, region: chosen-region, base-url: url})
+        }
+      }
+    }
+  }
+}
+
+resolve
+meta {
+    ctx: {
+        "complyadvantage.api.key": {required: false},
+        "complyadvantage.region": {required: false, secret: false},
+        "complyadvantage.base.url": {required: false, secret: false}
+    },
+    doc: """
+    Resolve Classic API credentials and base URL for one call from `opts` over
+    context variables (see `resolve-from`). Marks every resolved API key as
+    secret via `::hot::ctx/mark-secret` and never writes to context.
+
+    **Example**
+
+    ```hot
+    creds ::complyadvantage::api/resolve({api-key: "ca_tenant_b", region: "us"})
+    creds.base-url  // "https://api.us.complyadvantage.com"
+    ```
+    """
+}
+fn
+(): Map {
+  resolve({})
+},
+(options: Any): Map {
+  opts if(is-null(options), {}, untype(options))
+  opts-key non-blank(get(opts, "api-key"))
+  if(is-some(opts-key), ::ctx/mark-secret(opts-key))
+  ctx-key ::ctx/get("complyadvantage.api.key")
+  ctx-key-clean non-blank(ctx-key)
+  if(is-some(ctx-key-clean), ::ctx/mark-secret(ctx-key-clean))
+  resolve-from(opts, {
+    "complyadvantage.api.key": ctx-key,
+    "complyadvantage.region": ::ctx/get("complyadvantage.region"),
+    "complyadvantage.base.url": ::ctx/get("complyadvantage.base.url")
+  })
+}
+
+MESH_CREDENTIAL_KEYS
+meta {no-doc: true}
+["token", "access-key", "secret", "username", "password", "realm"]
+
+resolve-mesh-from
+meta {
+    doc: """
+    Pure ComplyAdvantage Mesh credential and endpoint resolver: merges `opts`
+    over `ctx-values` (`complyadvantage.mesh.token`,
+    `complyadvantage.mesh.access-key` + `complyadvantage.mesh.secret`,
+    `complyadvantage.mesh.username` + `complyadvantage.mesh.password` +
+    `complyadvantage.mesh.realm`, and `complyadvantage.mesh.base.url`).
+
+    Returns a Map with `auth-mode` (`"bearer"`, `"v3"`, or `"v2"`), the
+    resolved credentials, and `base-url`, or `Err`:
+    - Any credential key present in `opts` but blank or null returns `Err`
+      (never falls back to context).
+    - Passing any credential key in `opts` ignores context credentials for that
+      call (partial credential sets in `opts` return `Err`).
+    - A per-call `base-url` requires complete per-call credentials in the same
+      `opts` so context secrets never leak to a custom URL.
+
+    **Example**
+
+    ```hot
+    creds ::complyadvantage::api/resolve-mesh-from({token: "eyJ_test"}, {})
+    creds.auth-mode  // "bearer"
+    creds.base-url   // "https://api.mesh.complyadvantage.com"
+    ```
+    """
+}
+fn (options: Map, ctx-values: Map): Map {
+  opt-keys keys(options)
+  blank-opt find-first(MESH_CREDENTIAL_KEYS, (k) { and(in(k, opt-keys), is-null(non-blank(get(options, k)))) })
+
+  opts-has-base-url in("base-url", opt-keys)
+  opts-base-url non-blank(get(options, "base-url"))
+  ctx-base-url non-blank(get(ctx-values, "complyadvantage.mesh.base.url"))
+
+  o-token non-blank(get(options, "token"))
+  o-ak non-blank(get(options, "access-key"))
+  o-sec non-blank(get(options, "secret"))
+  o-user non-blank(get(options, "username"))
+  o-pass non-blank(get(options, "password"))
+  o-realm non-blank(get(options, "realm"))
+
+  any-opts-cred some(MESH_CREDENTIAL_KEYS, (k) { in(k, opt-keys) })
+  has-opts-v3 and(is-some(o-ak), is-some(o-sec))
+  partial-opts-v3 and(or(is-some(o-ak), is-some(o-sec)), not(has-opts-v3))
+  has-opts-v2 and(is-some(o-user), is-some(o-pass), is-some(o-realm))
+  partial-opts-v2 and(or(is-some(o-user), or(is-some(o-pass), is-some(o-realm))), not(has-opts-v2))
+  has-complete-opts or(is-some(o-token), or(has-opts-v3, has-opts-v2))
+
+  c-token non-blank(get(ctx-values, "complyadvantage.mesh.token"))
+  c-ak non-blank(get(ctx-values, "complyadvantage.mesh.access-key"))
+  c-sec non-blank(get(ctx-values, "complyadvantage.mesh.secret"))
+  c-user non-blank(get(ctx-values, "complyadvantage.mesh.username"))
+  c-pass non-blank(get(ctx-values, "complyadvantage.mesh.password"))
+  c-realm non-blank(get(ctx-values, "complyadvantage.mesh.realm"))
+
+  has-ctx-v3 and(is-some(c-ak), is-some(c-sec))
+  has-ctx-v2 and(is-some(c-user), is-some(c-pass), is-some(c-realm))
+
+  base-url strip-trailing-slash(or(opts-base-url, or(ctx-base-url, MESH_BASE_URL)))
+
+  cond {
+    is-some(blank-opt) => {
+      err(`complyadvantage: ${blank-opt} is in the call's opts but is blank or null. Pass a value, or leave ${blank-opt} out to use context credentials.`)
+    }
+
+    and(opts-has-base-url, is-null(opts-base-url)) => {
+      err("complyadvantage: base-url is in the call's opts but is blank or null. Pass a valid URL, or leave base-url out.")
+    }
+
+    partial-opts-v3 => {
+      err("complyadvantage: Mesh v3 opts credentials are incomplete. Pass both access-key and secret.")
+    }
+
+    partial-opts-v2 => {
+      err("complyadvantage: Mesh v2 opts credentials are incomplete. Pass username, password, and realm together.")
+    }
+
+    and(is-some(opts-base-url), not(has-complete-opts)) => {
+      err("complyadvantage: base-url is in the call's opts without Mesh credentials. Pass token, access-key + secret, or username + password + realm with it; context credentials are never sent to a per-call URL.")
+    }
+
+    any-opts-cred => {
+      cond {
+        is-some(o-token) => { {auth-mode: "bearer", token: o-token, base-url: base-url} }
+        has-opts-v3 => { {auth-mode: "v3", access-key: o-ak, secret: o-sec, base-url: base-url} }
+        => { {auth-mode: "v2", username: o-user, password: o-pass, realm: o-realm, base-url: base-url} }
+      }
+    }
+
+    is-some(c-token) => { {auth-mode: "bearer", token: c-token, base-url: base-url} }
+    has-ctx-v3 => { {auth-mode: "v3", access-key: c-ak, secret: c-sec, base-url: base-url} }
+    has-ctx-v2 => { {auth-mode: "v2", username: c-user, password: c-pass, realm: c-realm, base-url: base-url} }
+    => {
+      err("complyadvantage: Mesh credentials are not configured. Set complyadvantage.mesh.token, complyadvantage.mesh.access-key + complyadvantage.mesh.secret (v3), or complyadvantage.mesh.username + complyadvantage.mesh.password + complyadvantage.mesh.realm (v2), or pass them in opts.")
+    }
+  }
+}
+
+mark-if-present
+meta {no-doc: true}
+fn (val: Any): Any {
+  clean non-blank(val)
+  if(is-some(clean), ::ctx/mark-secret(clean), null)
+}
+
+resolve-mesh
+meta {
+    ctx: {
+        "complyadvantage.mesh.token": {required: false},
+        "complyadvantage.mesh.access-key": {required: false},
+        "complyadvantage.mesh.secret": {required: false},
+        "complyadvantage.mesh.username": {required: false, secret: false},
+        "complyadvantage.mesh.password": {required: false},
+        "complyadvantage.mesh.realm": {required: false, secret: false},
+        "complyadvantage.mesh.base.url": {required: false, secret: false}
+    },
+    doc: """
+    Resolve ComplyAdvantage Mesh credentials and base URL for one call from
+    `opts` over context variables (see `resolve-mesh-from`). Marks every
+    resolved secret (`token`, `access-key`, `secret`, `password`) via
+    `::hot::ctx/mark-secret` and never writes to context.
+
+    **Example**
+
+    ```hot
+    creds ::complyadvantage::api/resolve-mesh({token: "eyJ_test"})
+    creds.base-url  // "https://api.mesh.complyadvantage.com"
+    ```
+    """
+}
+fn
+(): Map {
+  resolve-mesh({})
+},
+(options: Any): Map {
+  opts if(is-null(options), {}, untype(options))
+  mark-if-present(get(opts, "token"))
+  mark-if-present(get(opts, "access-key"))
+  mark-if-present(get(opts, "secret"))
+  mark-if-present(get(opts, "password"))
+
+  ctx-token ::ctx/get("complyadvantage.mesh.token")
+  ctx-ak ::ctx/get("complyadvantage.mesh.access-key")
+  ctx-sec ::ctx/get("complyadvantage.mesh.secret")
+  ctx-pass ::ctx/get("complyadvantage.mesh.password")
+  mark-if-present(ctx-token)
+  mark-if-present(ctx-ak)
+  mark-if-present(ctx-sec)
+  mark-if-present(ctx-pass)
+
+  resolve-mesh-from(opts, {
+    "complyadvantage.mesh.token": ctx-token,
+    "complyadvantage.mesh.access-key": ctx-ak,
+    "complyadvantage.mesh.secret": ctx-sec,
+    "complyadvantage.mesh.username": ::ctx/get("complyadvantage.mesh.username"),
+    "complyadvantage.mesh.password": ctx-pass,
+    "complyadvantage.mesh.realm": ::ctx/get("complyadvantage.mesh.realm"),
+    "complyadvantage.mesh.base.url": ::ctx/get("complyadvantage.mesh.base.url")
+  })
+}
+
+// ---------------------------------------------------------------------------
+// Bodies, queries, and paths
+// ---------------------------------------------------------------------------
+
+compact
+meta {
+    doc: """
+    Recursively drop null-valued keys from maps and null elements from vectors
+    so POST/PATCH bodies never send JSON `null` for unset optional fields.
+    `false`, `0`, `""`, and `{}` are preserved. Exposed for testing.
+
+    **Example**
+
+    ```hot
+    ::complyadvantage::api/compact({search_term: "Ada Lovelace", birth_year: null, filters: {exact_match: false, tags: null}})
+    // {search_term: "Ada Lovelace", filters: {exact_match: false}}
+    ```
+    """
+}
+fn (value: Any): Any {
+  cond {
+    is-map(value) => {
+      reduce(keys(value), (acc, k) {
+        v get(value, k)
+        if(is-null(v), acc, assoc(acc, k, compact(v)))
+      }, {})
+    }
+
+    is-vec(value) => { map(filter(value, is-some), (item) { compact(item) }) }
+    => { value }
+  }
+}
+
+query-string
+meta {
+    doc: """
+    Encode non-null `params` entries as `?k=v&...` (URL-encoded, Vec values
+    comma-joined). Returns `""` when nothing remains. Exposed for testing.
+
+    **Example**
+
+    ```hot
+    ::complyadvantage::api/query-string({page: 1, per_page: 25, match_status: null})
+    // "?page=1&per_page=25"
+    ```
+    """
+}
+fn (params: Any): Str {
+  m if(is-null(params), {}, untype(params))
+  kept filter-vals(m, is-some)
+  pairs map(keys(kept), (k) {
+    v get(kept, k)
+    text if(is-vec(v), join(map(v, (x) { Str(x) }), ","), Str(v))
+    `${::uri/encode(Str(k))}=${::uri/encode(text)}`
+  })
+  if(is-empty(pairs), "", `?${join(pairs, "&")}`)
+}
+
+seg
+meta {
+    doc: """
+    Percent-encode one URL path segment (a Classic search id/ref, Mesh
+    customer/case/alert/transaction identifier).
+
+    **Example**
+
+    ```hot
+    ::complyadvantage::api/seg("1495711341/ref")  // "1495711341%2Fref"
+    ```
+    """
+}
+fn (id: Any): Str {
+  ::uri/encode(Str(id))
+}
+
+// ---------------------------------------------------------------------------
+// Requests & responses (Classic + Mesh)
+// ---------------------------------------------------------------------------
+
+encode-body
+meta {no-doc: true}
+fn (body: Any): Str {
+  cond {
+    is-null(body) => { "" }
+    is-str(body) => { body }
+    is-map(body) => { to-json(compact(untype(body))) }
+    is-vec(body) => { to-json(compact(body)) }
+    => { "" }
+  }
+}
+
+build-request
+meta {
+    doc: """
+    Build (without sending) the `HttpRequest` for a ComplyAdvantage Classic API
+    call with `Authorization: Token {api-key}`. A Map or Vec `body` is compacted
+    and JSON-encoded; `null` or `""` sends no body. Exposed for testing.
+
+    **Example**
+
+    ```hot
+    req ::complyadvantage::api/build-request("post", "https://api.complyadvantage.com/searches", {search_term: "Ada", fuzziness: null}, "ca_key")
+    req.method  // "POST"
+    get(req.headers, "Authorization")  // "Token ca_key"
+    ```
+    """
+}
+fn
+(method: Str, url: Str, body: Any, api-key: Str): HttpRequest {
+  build-request(method, url, body, api-key, {})
+},
+(method: Str, url: Str, body: Any, api-key: Str, extra-headers: Map): HttpRequest {
+  encoded encode-body(body)
+  has-body not(is-empty(encoded))
+  base {
+    Accept: "application/json",
+    "User-Agent": USER_AGENT,
+    ...or(extra-headers, {}),
+    Authorization: `Token ${api-key}`
+  }
+
+  HttpRequest({
+    method: uppercase(method),
+    url: url,
+    headers: if(has-body, {"Content-Type": "application/json", ...base}, base),
+    body: encoded
+  })
+}
+
+build-mesh-request
+meta {
+    doc: """
+    Build (without sending) the `HttpRequest` for a ComplyAdvantage Mesh API
+    call. When `token` is non-null, sets `Authorization: Bearer {token}`; when
+    `null` (used for `/v2/token` and `/v3/token`), omits `Authorization`.
+    Compacts Map/Vec bodies to JSON. Exposed for testing.
+
+    **Example**
+
+    ```hot
+    req ::complyadvantage::api/build-mesh-request("get", "https://api.mesh.complyadvantage.com/v2/cases", null, "eyJ_tok")
+    get(req.headers, "Authorization")  // "Bearer eyJ_tok"
+    ```
+    """
+}
+fn
+(method: Str, url: Str, body: Any, token: Str?): HttpRequest {
+  build-mesh-request(method, url, body, token, {})
+},
+(method: Str, url: Str, body: Any, token: Str?, extra-headers: Map): HttpRequest {
+  encoded encode-body(body)
+  has-body not(is-empty(encoded))
+  base {
+    Accept: "application/json",
+    "User-Agent": USER_AGENT,
+    ...or(extra-headers, {})
+  }
+
+  with-auth if(is-some(token), {...base, Authorization: `Bearer ${token}`}, base)
+
+  HttpRequest({
+    method: uppercase(method),
+    url: url,
+    headers: if(has-body, {"Content-Type": "application/json", ...with-auth}, with-auth),
+    body: encoded
+  })
+}
+
+response-body
+meta {no-doc: true}
+fn (body: Any): Any {
+  cond {
+    and(is-str(body), is-empty(trim(or(body, "")))) => { null }
+    => { body }
+  }
+}
+
+unwrap
+meta {
+    doc: """
+    Unwrap an `HttpResponse` (or transport `Err`): returns the decoded body on
+    2xx (`null` when empty), passes transport `Err` through, and wraps non-2xx
+    responses in `err(HttpError)`. Exposed for testing.
+
+    **Example**
+
+    ```hot
+    ::complyadvantage::api/unwrap(::hot::http/HttpResponse({status: 200, headers: {}, body: {status: "success"}}))
+    // {status: "success"}
+    ```
+    """
+}
+fn (response: Result): Any {
+  cond {
+    is-err(response) => { response }
+    is-ok-response(response) => { response-body(response.body) }
+    => { err(HttpError(response)) }
+  }
+}
+
+unwrap-bytes
+meta {
+    doc: """
+    Unwrap a binary `HttpResponse` (such as a PDF search certificate): returns
+    raw `Bytes` on 2xx, passes transport `Err` through, and wraps non-2xx
+    responses in `err(HttpError)`. Exposed for testing.
+
+    **Example**
+
+    ```hot
+    resp ::hot::http/HttpResponse({status: 200, headers: {"content-type": "application/pdf"}, body-bytes: Bytes("%PDF-1.4")})
+    ::complyadvantage::api/unwrap-bytes(resp)
+    ```
+    """
+}
+fn (response: Result): Bytes {
+  cond {
+    is-err(response) => { response }
+    is-ok-response(response) => {
+      cond {
+        is-bytes(response.body-bytes) => { response.body-bytes }
+        is-bytes(response.body) => { response.body }
+        is-str(response.body) => { Bytes(response.body) }
+        => { Bytes("") }
+      }
+    }
+    => { err(HttpError(response)) }
+  }
+}
+
+send
+meta {
+    doc: """
+    Send one ComplyAdvantage Classic API request (`path` starts with `/`, e.g.
+    `"/searches"`). Encodes `query`, compacts `body` to JSON (`null` sends
+    none), resolves Classic credentials via `opts`, and returns the decoded body
+    on 2xx or `err(HttpError)` on non-2xx.
+
+    **Example**
+
+    ```hot
+    res ::complyadvantage::api/send("GET", "/searches", {page: 1, per_page: 10}, null, {})
+    if(is-err(res), ::complyadvantage::api/error-status(res), res)
+    ```
+    """
+}
+fn
+(method: Str, path: Str, query: Map, body: Any): Any {
+  send(method, path, query, body, {})
+},
+(method: Str, path: Str, query: Map, body: Any, opts: Map): Any {
+  creds resolve(opts)
+  cond {
+    is-err(creds) => { creds }
+    => {
+      extra if(is-map(get(opts, "headers")), get(opts, "headers"), {})
+      url `${creds.base-url}${path}${query-string(query)}`
+      unwrap(::http/request(build-request(method, url, body, creds.api-key, extra)))
+    }
+  }
+}
+
+request
+meta {
+    doc: """
+    Execute a pure Classic API request spec `{method, path, query?, body?,
+    headers?}`. If `spec` is an `Err` (such as a validation failure), returns it
+    as-is without making an HTTP call.
+
+    **Example**
+
+    ```hot
+    spec ::complyadvantage::searches/get-search-request(12345)
+    ::complyadvantage::api/request(spec)
+    ```
+    """
+}
+fn
+(spec: Result): Any {
+  request(spec, {})
+},
+(spec: Result, opts: Map): Any {
+  cond {
+    is-err(spec) => { spec }
+    => {
+      spec-headers if(is-map(get(spec, "headers")), get(spec, "headers"), {})
+      opts-headers if(is-map(get(opts, "headers")), get(opts, "headers"), {})
+      merged-opts if(is-empty(spec-headers), opts, {...opts, headers: {...spec-headers, ...opts-headers}})
+      send(
+        spec.method,
+        spec.path,
+        or(get(spec, "query"), {}),
+        get(spec, "body"),
+        merged-opts
+      )
+    }
+  }
+}
+
+get-bytes
+meta {
+    doc: """
+    Send an authenticated Classic API `GET` request for a binary endpoint (such
+    as `GET /searches/{id}/certificate` PDF downloads) and return raw `Bytes`
+    on 2xx, or `err(HttpError)`.
+
+    **Example**
+
+    ```hot
+    pdf ::complyadvantage::api/get-bytes("/searches/12345/certificate", {}, {headers: {Accept: "application/pdf"}})
+    ```
+    """
+}
+fn
+(path: Str): Bytes {
+  get-bytes(path, {}, {})
+},
+(path: Str, query: Map): Bytes {
+  get-bytes(path, query, {})
+},
+(path: Str, query: Map, opts: Map): Bytes {
+  creds resolve(opts)
+  cond {
+    is-err(creds) => { creds }
+    => {
+      existing if(is-map(get(opts, "headers")), get(opts, "headers"), {})
+      headers {Accept: "*/*", ...existing}
+      url `${creds.base-url}${path}${query-string(query)}`
+      unwrap-bytes(::http/request(build-request("GET", url, null, creds.api-key, headers)))
+    }
+  }
+}
+
+call
+meta {
+    doc: """
+    Low-level escape hatch for any ComplyAdvantage Classic API endpoint. `path`
+    starts with `/` (e.g. `"/searches"`). `params` become query parameters for
+    `GET` and `DELETE` and the compacted JSON body for other methods.
+
+    **Example**
+
+    ```hot
+    ::complyadvantage::api/call("GET", "/searches", {page: 1, per_page: 25})
+    ```
+    """
+}
+fn
+(method: Str, path: Str): Any {
+  call(method, path, {}, {})
+},
+(method: Str, path: Str, params: Map): Any {
+  call(method, path, params, {})
+},
+(method: Str, path: Str, params: Map, opts: Map): Any {
+  m uppercase(method)
+  in-query or(eq(m, "GET"), eq(m, "DELETE"))
+  send(m, path, if(in-query, params, {}), if(in-query, null, params), opts)
+}
+
+token-request-spec
+meta {
+    doc: """
+    Pure request spec for exchanging resolved Mesh credentials (`auth-mode`
+    `"v3"` or `"v2"`) for a Bearer JWT via `POST /v3/token` or `POST /v2/token`.
+    Exposed for testing.
+
+    **Example**
+
+    ```hot
+    spec ::complyadvantage::api/token-request-spec({auth-mode: "v2", realm: "acme", username: "api@acme.com", password: "pw", base-url: "https://api.mesh.complyadvantage.com"})
+    spec.path  // "/v2/token"
+    ```
+    """
+}
+fn (creds: Map): Map {
+  mode get(creds, "auth-mode")
+  cond {
+    eq(mode, "v3") => {
+      {
+        method: "POST",
+        path: "/v3/token",
+        body: {access_key: creds.access-key, secret: creds.secret}
+      }
+    }
+
+    eq(mode, "v2") => {
+      {
+        method: "POST",
+        path: "/v2/token",
+        body: {realm: creds.realm, username: creds.username, password: creds.password}
+      }
+    }
+    => {
+      err("complyadvantage: token exchange requires Mesh v3 (access-key + secret) or v2 (username + password + realm) credentials")
+    }
+  }
+}
+
+exchange-mesh-token
+meta {
+    doc: """
+    Exchange Mesh v2 (`realm` + `username` + `password` -> `POST /v2/token`) or
+    v3 (`access-key` + `secret` -> `POST /v3/token`) credentials for a Bearer
+    JWT response (`{access_token, ...}`). Marks the returned `access_token` as
+    secret via `::hot::ctx/mark-secret`.
+
+    **Example**
+
+    ```hot
+    tok ::complyadvantage::api/exchange-mesh-token({realm: "acme", username: "api@acme.com", password: "secret"})
+    tok.access_token
+    ```
+    """
+}
+fn
+(): Map {
+  exchange-mesh-token({})
+},
+(opts: Map): Map {
+  creds resolve-mesh(opts)
+  cond {
+    is-err(creds) => { creds }
+    eq(creds.auth-mode, "bearer") => { {access_token: creds.token} }
+    => {
+      spec token-request-spec(creds)
+      url `${creds.base-url}${spec.path}`
+      res unwrap(::http/request(build-mesh-request(spec.method, url, spec.body, null)))
+      cond {
+        is-err(res) => { res }
+        => {
+          tok if(is-map(res), non-blank(get(res, "access_token")), null)
+          if(is-some(tok), ::ctx/mark-secret(tok))
+          res
+        }
+      }
+    }
+  }
+}
+
+resolve-bearer-token
+meta {no-doc: true}
+fn (creds: Map): Str {
+  cond {
+    eq(creds.auth-mode, "bearer") => { creds.token }
+    => {
+      spec token-request-spec(creds)
+      url `${creds.base-url}${spec.path}`
+      res unwrap(::http/request(build-mesh-request(spec.method, url, spec.body, null)))
+      cond {
+        is-err(res) => { res }
+        => {
+          tok if(is-map(res), non-blank(get(res, "access_token")), null)
+          cond {
+            is-null(tok) => { err("complyadvantage: Mesh token response did not include access_token") }
+            => {
+              ::ctx/mark-secret(tok)
+              tok
+            }
+          }
+        }
+      }
+    }
+  }
+}
+
+send-mesh
+meta {
+    doc: """
+    Send one authenticated ComplyAdvantage Mesh API request (`path` starts with
+    `/`, e.g. `"/v2/cases"` or `"/v3/transactions/process"`). Resolves Mesh
+    credentials from `opts` over context (exchanging v2/v3 credentials for a
+    Bearer JWT if `token` is not supplied directly) and returns the decoded
+    body on 2xx or `err(HttpError)`.
+
+    **Example**
+
+    ```hot
+    cases ::complyadvantage::api/send-mesh("GET", "/v2/cases", {page_number: 1, page_size: 25}, null, {})
+    if(is-err(cases), ::complyadvantage::api/error-status(cases), cases)
+    ```
+    """
+}
+fn
+(method: Str, path: Str, query: Map, body: Any): Any {
+  send-mesh(method, path, query, body, {})
+},
+(method: Str, path: Str, query: Map, body: Any, opts: Map): Any {
+  creds resolve-mesh(opts)
+  cond {
+    is-err(creds) => { creds }
+    => {
+      token resolve-bearer-token(creds)
+      cond {
+        is-err(token) => { token }
+        => {
+          extra if(is-map(get(opts, "headers")), get(opts, "headers"), {})
+          url `${creds.base-url}${path}${query-string(query)}`
+          unwrap(::http/request(build-mesh-request(method, url, body, token, extra)))
+        }
+      }
+    }
+  }
+}
+
+request-mesh
+meta {
+    doc: """
+    Execute a pure Mesh API request spec `{method, path, query?, body?,
+    headers?}`. If `spec` is an `Err`, returns it as-is without making an HTTP
+    call.
+
+    **Example**
+
+    ```hot
+    spec ::complyadvantage::mesh/list-cases-request({page_number: 1, page_size: 25})
+    ::complyadvantage::api/request-mesh(spec)
+    ```
+    """
+}
+fn
+(spec: Result): Any {
+  request-mesh(spec, {})
+},
+(spec: Result, opts: Map): Any {
+  cond {
+    is-err(spec) => { spec }
+    => {
+      spec-headers if(is-map(get(spec, "headers")), get(spec, "headers"), {})
+      opts-headers if(is-map(get(opts, "headers")), get(opts, "headers"), {})
+      merged-opts if(is-empty(spec-headers), opts, {...opts, headers: {...spec-headers, ...opts-headers}})
+      send-mesh(
+        spec.method,
+        spec.path,
+        or(get(spec, "query"), {}),
+        get(spec, "body"),
+        merged-opts
+      )
+    }
+  }
+}
+
+call-mesh
+meta {
+    doc: """
+    Low-level escape hatch for any ComplyAdvantage Mesh v2 or v3 endpoint.
+    `path` starts with `/` (e.g. `"/v2/cases"` or `"/v3/transactions"`).
+    `params` become query parameters for `GET` and `DELETE` and the compacted
+    JSON body for other methods.
+
+    **Example**
+
+    ```hot
+    ::complyadvantage::api/call-mesh("GET", "/v2/cases", {page_number: 1, page_size: 25})
+    ```
+    """
+}
+fn
+(method: Str, path: Str): Any {
+  call-mesh(method, path, {}, {})
+},
+(method: Str, path: Str, params: Map): Any {
+  call-mesh(method, path, params, {})
+},
+(method: Str, path: Str, params: Map, opts: Map): Any {
+  m uppercase(method)
+  in-query or(eq(m, "GET"), eq(m, "DELETE"))
+  send-mesh(m, path, if(in-query, params, {}), if(in-query, null, params), opts)
+}
+
+// ---------------------------------------------------------------------------
+// Pagination — Classic (page / per_page / total_hits)
+// ---------------------------------------------------------------------------
+
+classic-page-items
+meta {
+    doc: """
+    Extract the item vector from a Classic `GET /searches` response envelope
+    (`content.data`, `content` when a Vec, or `data`), or `[]` when absent.
+    Exposed for testing.
+
+    **Example**
+
+    ```hot
+    ::complyadvantage::api/classic-page-items({content: {data: [{id: 1}]}})
+    // [{id: 1}]
+    ```
+    """
+}
+fn (response: Any): Vec {
+  cond {
+    not(is-map(response)) => { [] }
+    is-vec(get-in(response, ["content", "data"])) => { get-in(response, ["content", "data"]) }
+    is-vec(get(response, "content")) => { get(response, "content") }
+    is-vec(get(response, "data")) => { get(response, "data") }
+    => { [] }
+  }
+}
+
+classic-page-total
+meta {
+    doc: """
+    Read the total record count from a Classic paginated response
+    (`total_hits`, `pagination.total_hits`, `content.total_hits`, or `total`),
+    or `null` when absent. Exposed for testing.
+
+    **Example**
+
+    ```hot
+    ::complyadvantage::api/classic-page-total({total_hits: 42, content: {data: []}})  // 42
+    ```
+    """
+}
+fn (response: Any): Int? {
+  cond {
+    not(is-map(response)) => { null }
+    is-some(get(response, "total_hits")) => { parse-int(get(response, "total_hits")) }
+    is-some(get-in(response, ["pagination", "total_hits"])) => { parse-int(get-in(response, ["pagination", "total_hits"])) }
+    is-some(get-in(response, ["content", "total_hits"])) => { parse-int(get-in(response, ["content", "total_hits"])) }
+    is-some(get(response, "total")) => { parse-int(get(response, "total")) }
+    => { null }
+  }
+}
+
+classic-next-page
+meta {
+    doc: """
+    Compute the next 1-based page number for a Classic `GET /searches` response
+    fetched at `current` / `per-page`, or `null` when the last page is reached.
+    Exposed for testing.
+
+    **Example**
+
+    ```hot
+    ::complyadvantage::api/classic-next-page({total_hits: 5, content: {data: [1, 2]}}, 1, 2)  // 2
+    ::complyadvantage::api/classic-next-page({total_hits: 5, content: {data: [5]}}, 3, 2)     // null
+    ```
+    """
+}
+fn (response: Any, current: Int, per-page: Int): Int? {
+  items classic-page-items(response)
+  count length(items)
+  total classic-page-total(response)
+  fetched add(mul(sub(current, 1), per-page), count)
+  cond {
+    eq(count, 0) => { null }
+    and(is-some(total), gte(fetched, total)) => { null }
+    and(is-null(total), lt(count, per-page)) => { null }
+    => { add(current, 1) }
+  }
+}
+
+collect-classic-pages
+meta {
+    doc: """
+    Traverse Classic 1-based pages using `fetch(page, per-page)`, concatenating
+    items until `limit` items are collected, the last page is reached,
+    `MAX_PAGES` is hit, or `fetch` returns an `Err` (propagated immediately).
+    Exposed for testing.
+
+    **Example**
+
+    ```hot
+    ::complyadvantage::api/collect-classic-pages((p, s) { {total_hits: 2, content: {data: [p]}} }, 1, 1, 10, [])
+    // [1, 2]
+    ```
+    """
+}
+fn (fetch: Fn, page: Int, per-page: Int, limit: Int, acc: Vec): Vec {
+  cond {
+    lte(limit, 0) => { [] }
+    gte(length(acc), limit) => { slice(acc, 0, limit) }
+    gt(page, MAX_PAGES) => { acc }
+    => {
+      resp fetch(page, per-page)
+      cond {
+        is-err(resp) => { resp }
+        => {
+          items classic-page-items(resp)
+          combined concat(acc, items)
+          nxt classic-next-page(resp, page, per-page)
+          cond {
+            gte(length(combined), limit) => { slice(combined, 0, limit) }
+            is-null(nxt) => { combined }
+            => { collect-classic-pages(fetch, nxt, per-page, limit, combined) }
+          }
+        }
+      }
+    }
+  }
+}
+
+collect-classic
+meta {
+    doc: """
+    Collect up to `limit` items across pages of a Classic API list endpoint
+    (`GET path`) using `page` and `per_page`.
+
+    **Example**
+
+    ```hot
+    searches ::complyadvantage::api/collect-classic("/searches", {per_page: 50}, 150)
+    length(searches)
+    ```
+    """
+}
+fn
+(path: Str, params: Map, limit: Int): Vec {
+  collect-classic(path, params, limit, {})
+},
+(path: Str, params: Map, limit: Int, opts: Map): Vec {
+  raw-size parse-int(get(params, "per_page"))
+  per-page if(and(is-some(raw-size), gt(raw-size, 0)), min(raw-size, MAX_CLASSIC_PAGE_SIZE), DEFAULT_PAGE_SIZE)
+  start-page or(parse-int(get(params, "page")), 1)
+  fetch (p, size) { send("GET", path, {...untype(params), page: p, per_page: size}, null, opts) }
+  collect-classic-pages(fetch, start-page, per-page, limit, [])
+}
+
+// ---------------------------------------------------------------------------
+// Pagination — Mesh (page_number / page_size / total_count / next)
+// ---------------------------------------------------------------------------
+
+mesh-page-items
+meta {
+    doc: """
+    Extract the item vector from a Mesh paginated response under `items-key`
+    (e.g. `"cases"`, `"alerts"`, `"customers"`, `"transactions"`), falling back
+    to `"items"` or `"data"`, or `[]` when absent. Exposed for testing.
+
+    **Example**
+
+    ```hot
+    ::complyadvantage::api/mesh-page-items({cases: [{identifier: "c1"}], total_count: 1}, "cases")
+    // [{identifier: "c1"}]
+    ```
+    """
+}
+fn (response: Any, items-key: Str): Vec {
+  cond {
+    not(is-map(response)) => { [] }
+    is-vec(get(response, items-key)) => { get(response, items-key) }
+    is-vec(get(response, "items")) => { get(response, "items") }
+    is-vec(get(response, "data")) => { get(response, "data") }
+    => { [] }
+  }
+}
+
+mesh-page-total
+meta {
+    doc: """
+    Read the total record count from a Mesh paginated response (`total_count`
+    or `total`), or `null` when absent. Exposed for testing.
+
+    **Example**
+
+    ```hot
+    ::complyadvantage::api/mesh-page-total({cases: [], total_count: 18})  // 18
+    ```
+    """
+}
+fn (response: Any): Int? {
+  cond {
+    not(is-map(response)) => { null }
+    is-some(get(response, "total_count")) => { parse-int(get(response, "total_count")) }
+    is-some(get(response, "total")) => { parse-int(get(response, "total")) }
+    => { null }
+  }
+}
+
+mesh-next-page
+meta {
+    doc: """
+    Compute the next 1-based `page_number` for a Mesh list response fetched at
+    `current` / `page-size`, or `null` when done. Respects Mesh's HATEOAS
+    `next` link when present alongside `total_count` and item counts. Exposed
+    for testing.
+
+    **Example**
+
+    ```hot
+    ::complyadvantage::api/mesh-next-page({cases: [1, 2], total_count: 5, next: "/v2/cases?page_number=2"}, 1, 2, "cases")  // 2
+    ::complyadvantage::api/mesh-next-page({cases: [5], total_count: 5, next: null}, 3, 2, "cases")                         // null
+    ```
+    """
+}
+fn (response: Any, current: Int, page-size: Int, items-key: Str): Int? {
+  items mesh-page-items(response, items-key)
+  count length(items)
+  total mesh-page-total(response)
+  has-next-key and(is-map(response), in("next", keys(response)))
+  next-link if(has-next-key, non-blank(get(response, "next")), null)
+  fetched add(mul(sub(current, 1), page-size), count)
+  cond {
+    eq(count, 0) => { null }
+    and(has-next-key, is-null(next-link)) => { null }
+    and(is-some(total), gte(fetched, total)) => { null }
+    and(is-null(total), not(has-next-key), lt(count, page-size)) => { null }
+    => { add(current, 1) }
+  }
+}
+
+collect-mesh-pages
+meta {
+    doc: """
+    Traverse Mesh 1-based pages using `fetch(page_number, page_size)`,
+    concatenating items from `items-key` until `limit` items are collected, the
+    last page is reached, `MAX_PAGES` is hit, or `fetch` returns an `Err`
+    (propagated immediately). Exposed for testing.
+
+    **Example**
+
+    ```hot
+    ::complyadvantage::api/collect-mesh-pages((p, s) { {cases: [p], total_count: 3} }, 1, 1, 10, "cases", [])
+    // [1, 2, 3]
+    ```
+    """
+}
+fn (fetch: Fn, page: Int, page-size: Int, limit: Int, items-key: Str, acc: Vec): Vec {
+  cond {
+    lte(limit, 0) => { [] }
+    gte(length(acc), limit) => { slice(acc, 0, limit) }
+    gt(page, MAX_PAGES) => { acc }
+    => {
+      resp fetch(page, page-size)
+      cond {
+        is-err(resp) => { resp }
+        => {
+          items mesh-page-items(resp, items-key)
+          combined concat(acc, items)
+          nxt mesh-next-page(resp, page, page-size, items-key)
+          cond {
+            gte(length(combined), limit) => { slice(combined, 0, limit) }
+            is-null(nxt) => { combined }
+            => { collect-mesh-pages(fetch, nxt, page-size, limit, items-key, combined) }
+          }
+        }
+      }
+    }
+  }
+}
+
+collect-mesh
+meta {
+    doc: """
+    Collect up to `limit` items across pages of a Mesh API list endpoint
+    (`GET path`), reading items from `items-key` (`"cases"`, `"alerts"`,
+    `"customers"`, `"transactions"`, etc.) using `page_number` and `page_size`.
+
+    **Example**
+
+    ```hot
+    cases ::complyadvantage::api/collect-mesh("/v2/cases", {page_size: 25}, 100, "cases")
+    length(cases)
+    ```
+    """
+}
+fn
+(path: Str, params: Map, limit: Int, items-key: Str): Vec {
+  collect-mesh(path, params, limit, items-key, {})
+},
+(path: Str, params: Map, limit: Int, items-key: Str, opts: Map): Vec {
+  raw-size parse-int(get(params, "page_size"))
+  page-size if(and(is-some(raw-size), gt(raw-size, 0)), raw-size, DEFAULT_PAGE_SIZE)
+  start-page or(parse-int(get(params, "page_number")), 1)
+  fetch (p, size) { send-mesh("GET", path, {...untype(params), page_number: p, page_size: size}, null, opts) }
+  collect-mesh-pages(fetch, start-page, page-size, limit, items-key, [])
+}

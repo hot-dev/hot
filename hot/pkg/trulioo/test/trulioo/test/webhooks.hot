@@ -1,0 +1,136 @@
+::trulioo::test::webhooks ns
+meta ["test"]
+
+// Hermetic x-trulioo-signature HMAC-SHA256 webhook verification tests.
+
+::time ::hot::time
+::wh ::trulioo::webhooks
+
+SECRET "trulioo_webhook_test_secret_32b!"
+NOW 1718011400
+EVENT_RAW "{\"id\":\"evt_123\",\"type\":\"EVENT_CALLBACK\",\"event\":{\"type\":\"SERVICE_SUBMIT\",\"ts\":1718011363,\"user\":\"usr_1\"},\"flowId\":\"flow_1\",\"userId\":\"usr_1\",\"serviceType\":\"TRULIOO_EIDV\",\"test\":true,\"retry\":0,\"serviceData\":{\"timestamp\":1718011363,\"serviceStatus\":\"COMPLETED\",\"match\":true,\"transactionInfo\":{\"countryCode\":\"US\",\"transactionId\":\"tx_123\",\"transactionRecordId\":\"tr_123\"}}}"
+
+test-sign-and-verify-signature
+meta ["test"] fn () {
+  sig ::wh/sign(SECRET, EVENT_RAW)
+  assert-eq(64, length(sig))
+  assert(::wh/verify-signature(sig, EVENT_RAW, SECRET), "exact hex signature verifies")
+  assert(::wh/verify-signature(uppercase(sig), EVENT_RAW, SECRET), "uppercase hex signature verifies")
+  assert(::wh/verify-signature(sig, Bytes(EVENT_RAW), SECRET), "Bytes raw body verifies")
+  assert(::wh/verify-signature(sig, Bytes(EVENT_RAW), Bytes(SECRET)), "Bytes secret verifies")
+
+  assert(is-err(::wh/sign("", EVENT_RAW)), "empty Str secret errs in sign")
+  assert(is-err(::wh/sign(Bytes(""), EVENT_RAW)), "empty Bytes secret errs in sign")
+}
+
+test-tamper-wrong-secret-and-fail-closed
+meta ["test"] fn () {
+  sig ::wh/sign(SECRET, EVENT_RAW)
+
+  assert(not(::wh/verify-signature(sig, `${EVENT_RAW} `, SECRET)), "whitespace tamper rejected")
+  assert(not(::wh/verify-signature(sig, "{\"id\":\"evt_999\"}", SECRET)), "body tamper rejected")
+  assert(not(::wh/verify-signature(sig, EVENT_RAW, "wrong_secret")), "wrong secret rejected")
+  assert(not(::wh/verify-signature("0000000000000000000000000000000000000000000000000000000000000000", EVENT_RAW, SECRET)), "forged sig rejected")
+  assert(not(::wh/verify-signature(sig, EVENT_RAW, "")), "empty secret fails closed")
+  assert(not(::wh/verify-signature(sig, EVENT_RAW, Bytes(""))), "empty bytes secret fails closed")
+  assert(not(::wh/verify-signature("", EVENT_RAW, SECRET)), "empty signature fails closed")
+}
+
+test-verify-at-header-casing-and-replay-window
+meta ["test"] fn () {
+  sig ::wh/sign(SECRET, EVENT_RAW)
+  headers {"X-Trulioo-Signature": sig}
+
+  // Event timestamp is 1718011363
+  assert(::wh/verify-at(headers, EVENT_RAW, SECRET, 300, NOW), "within tolerance verifies")
+  assert(::wh/verify-at(headers, EVENT_RAW, SECRET, 300, add(1718011363, 300)), "at +300s boundary verifies")
+  assert(::wh/verify-at(headers, EVENT_RAW, SECRET, 300, sub(1718011363, 300)), "at -300s boundary verifies")
+  assert(not(::wh/verify-at(headers, EVENT_RAW, SECRET, 300, add(1718011363, 301))), "expired delivery rejected")
+  assert(not(::wh/verify-at(headers, EVENT_RAW, SECRET, 300, sub(1718011363, 301))), "far-future delivery rejected")
+  assert(not(::wh/verify-at(headers, EVENT_RAW, SECRET, 0, NOW)), "zero tolerance rejects")
+  assert(not(::wh/verify-at(headers, EVENT_RAW, SECRET, -10, NOW)), "negative tolerance rejects")
+  assert(not(::wh/verify-at({}, EVENT_RAW, SECRET, 300, NOW)), "missing header fails closed")
+
+  // Without timestamp tolerance (null), signature-only verification succeeds for payloads lacking ts
+  no-ts-raw "{\"TransactionID\":\"tx_1\",\"Record\":{\"TransactionRecordID\":\"tr_1\",\"RecordStatus\":\"match\"}}"
+  no-ts-headers {"x-trulioo-signature": ::wh/sign(SECRET, no-ts-raw)}
+  assert(::wh/verify-at(no-ts-headers, no-ts-raw, SECRET, null, NOW), "signature-only verifies when tolerance is null")
+  assert(not(::wh/verify-at(no-ts-headers, no-ts-raw, SECRET, 300, NOW)), "missing timestamp rejected when tolerance enforced")
+}
+
+test-verify-request-and-construct-event-over-raw-body
+meta ["test"] fn () {
+  now ::time/epoch-seconds()
+  raw `{"id":"evt_live_1","type":"EVENT_CALLBACK","event":{"type":"SERVICE_SUBMIT","ts":${now},"user":"usr_9"},"flowId":"flow_9","userId":"usr_9","serviceType":"TRULIOO_EIDV","test":false,"retry":0,"serviceData":{"timestamp":${now},"serviceStatus":"COMPLETED","match":true,"transactionInfo":{"countryCode":"CA","transactionId":"tx_9","transactionRecordId":"tr_9"}}}`
+  sig ::wh/sign(SECRET, raw)
+
+  req {
+    headers: {"x-trulioo-signature": sig},
+    body-raw: raw,
+    body: from-json(raw)
+  }
+
+  assert(::wh/verify-request(req, SECRET))
+  assert(::wh/verify-request(req, SECRET, 300))
+
+  ev ::wh/construct-event(req, SECRET, 300)
+  assert-eq("evt_live_1", ev.id)
+  assert-eq("EVENT_CALLBACK", ev.type)
+  assert-eq("SERVICE_SUBMIT", ev.event-type)
+  assert-eq(now, ev.timestamp)
+  assert-eq("flow_9", ev.flow-id)
+  assert-eq("usr_9", ev.user-id)
+  assert-eq("TRULIOO_EIDV", ev.service-type)
+  assert-eq("COMPLETED", ev.service-status)
+  assert-eq(true, ev.matched)
+  assert-eq("CA", ev.country-code)
+  assert-eq("tx_9", ev.transaction-id)
+  assert-eq("tr_9", ev.transaction-record-id)
+  assert-eq("trulioo:evt:evt_live_1", ::wh/dedupe-key(ev))
+
+  // Tampering body-raw fails even when parsed body still matches original
+  tampered {...req, body-raw: "{\"id\":\"tampered\"}"}
+  assert(not(::wh/verify-request(tampered, SECRET)))
+  assert(is-err(::wh/construct-event(tampered, SECRET)))
+
+  // Non-JSON raw body with valid signature fails cleanly in construct-event
+  not-json "not valid json"
+  not-json-req {headers: {"x-trulioo-signature": ::wh/sign(SECRET, not-json)}, body-raw: not-json}
+  assert(::wh/verify-request(not-json-req, SECRET))
+  assert(is-err(::wh/construct-event(not-json-req, SECRET)))
+}
+
+test-parse-event-and-dedupe-key-fallbacks
+meta ["test"] fn () {
+  // NAPI async callback shape
+  napi-ev ::wh/parse-event({
+    TransactionID: "tx_napi_1",
+    CountryCode: "US",
+    ProductName: "Identity Verification",
+    Record: {TransactionRecordID: "tr_napi_1", RecordStatus: "match"}
+  })
+  assert(is-null(napi-ev.id))
+  assert-eq("Identity Verification", napi-ev.type)
+  assert-eq(true, napi-ev.matched)
+  assert-eq("US", napi-ev.country-code)
+  assert-eq("tx_napi_1", napi-ev.transaction-id)
+  assert-eq("tr_napi_1", napi-ev.transaction-record-id)
+  assert-eq("trulioo:tr:tr_napi_1", ::wh/dedupe-key(napi-ev))
+
+  // Transaction record + event-type dedupe key
+  tr-ev ::wh/parse-event({
+    event: {type: "SERVICE_SUBMIT", ts: 1718011363},
+    serviceData: {transactionInfo: {transactionRecordId: "tr_77"}}
+  })
+  assert-eq("trulioo:tr:tr_77:SERVICE_SUBMIT", ::wh/dedupe-key(tr-ev))
+
+  // Transaction ID fallback
+  tx-ev ::wh/parse-event({TransactionID: "tx_88"})
+  assert-eq("trulioo:tx:tx_88", ::wh/dedupe-key(tx-ev))
+
+  // Deterministic SHA-256 fallback when no IDs exist
+  anon ::wh/parse-event({status: "unknown"})
+  k1 ::wh/dedupe-key(anon)
+  assert(starts-with(k1, "trulioo:sha256:"))
+  assert-eq(k1, ::wh/dedupe-key(anon))
+}

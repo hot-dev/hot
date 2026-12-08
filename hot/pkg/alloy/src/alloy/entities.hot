@@ -1,0 +1,301 @@
+::alloy::entities ns
+meta {
+    doc: """
+    Alloy Entities, Documents, and Reviews (API v1): retrieve person and
+    business entities (`GET /entities/{entityToken}`,
+    `GET /entities/persons/{entityToken}`,
+    `GET /entities/businesses/{entityToken}`), inspect entity evaluations,
+    list and describe entity documents (`GET /entities/{entityToken}/documents`,
+    `POST /entities/{entityToken}/documents`), and list entity reviews
+    (`GET /entities/{entityToken}/reviews`).
+
+    Entity tokens are prefixed with `P-` for persons or `B-` for businesses;
+    some entity lookup routes also accept your `external_entity_id`.
+
+    Every API-calling function accepts an optional trailing `opts` Map for
+    per-call credentials (`workflow-token`, `workflow-secret`, `env`,
+    `base-url`, `headers`); see `::alloy::api/resolve`.
+    """
+}
+
+::api ::alloy::api
+
+seg ::alloy::api/seg
+
+is-non-blank
+meta {no-doc: true}
+fn (value: Any): Bool {
+  and(is-str(value), not(is-empty(trim(or(value, "")))))
+}
+
+// ---------------------------------------------------------------------------
+// Entities
+// ---------------------------------------------------------------------------
+
+get-entity
+meta {
+    doc: """
+    `GET /entities/{entityToken}` — Retrieve an entity record by its Alloy
+    `entity_token` (`P-...` for persons, `B-...` for businesses).
+
+    **Example**
+
+    ```hot
+    entity ::alloy::entities/get-entity("P-pcxJQPzEJ4v54RmUS6RW")
+    entity.entity_token
+    ```
+    """
+}
+fn
+(entity-token: Str): Map {
+  get-entity(entity-token, {})
+},
+(entity-token: Str, opts: Map): Map {
+  cond {
+    not(is-non-blank(entity-token)) => { err("alloy: entity-token must be a non-blank string") }
+    => { ::api/send("GET", `/entities/${seg(trim(entity-token))}`, {}, null, opts) }
+  }
+}
+
+get-person-entity
+meta {
+    doc: """
+    `GET /entities/persons/{entityToken}` — Retrieve a person entity using its
+    Alloy person token (`P-...`) or your `external_entity_id`.
+
+    **Example**
+
+    ```hot
+    person ::alloy::entities/get-person-entity("P-pcxJQPzEJ4v54RmUS6RW")
+    person.entity_token
+    ```
+    """
+}
+fn
+(entity-token: Str): Map {
+  get-person-entity(entity-token, {})
+},
+(entity-token: Str, opts: Map): Map {
+  cond {
+    not(is-non-blank(entity-token)) => { err("alloy: entity-token must be a non-blank string") }
+    => { ::api/send("GET", `/entities/persons/${seg(trim(entity-token))}`, {}, null, opts) }
+  }
+}
+
+get-business-entity
+meta {
+    doc: """
+    `GET /entities/businesses/{entityToken}` — Retrieve a business entity using
+    its Alloy business token (`B-...`) or your `external_entity_id`.
+
+    **Example**
+
+    ```hot
+    biz ::alloy::entities/get-business-entity("B-abc123def456")
+    biz.entity_token
+    ```
+    """
+}
+fn
+(entity-token: Str): Map {
+  get-business-entity(entity-token, {})
+},
+(entity-token: Str, opts: Map): Map {
+  cond {
+    not(is-non-blank(entity-token)) => { err("alloy: entity-token must be a non-blank string") }
+    => { ::api/send("GET", `/entities/businesses/${seg(trim(entity-token))}`, {}, null, opts) }
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Entity evaluations
+// ---------------------------------------------------------------------------
+
+list-entity-evaluations
+meta {
+    doc: """
+    `GET /entities/{entityToken}/evaluations` — List evaluations associated
+    with an entity. Accepts optional query `params`.
+
+    For looking up a single evaluation tied to an entity, see
+    `get-entity-evaluation` (`GET /entities/{entityToken}/evaluations/{evaluationToken}`).
+
+    **Example**
+
+    ```hot
+    evals ::alloy::entities/list-entity-evaluations("P-pcxJQPzEJ4v54RmUS6RW")
+    ```
+    """
+}
+fn
+(entity-token: Str): Any {
+  list-entity-evaluations(entity-token, {}, {})
+},
+(entity-token: Str, params: Map): Any {
+  list-entity-evaluations(entity-token, params, {})
+},
+(entity-token: Str, params: Map, opts: Map): Any {
+  cond {
+    not(is-non-blank(entity-token)) => { err("alloy: entity-token must be a non-blank string") }
+    => { ::api/send("GET", `/entities/${seg(trim(entity-token))}/evaluations`, params, null, opts) }
+  }
+}
+
+get-entity-evaluation
+meta {
+    doc: """
+    `GET /entities/{entityToken}/evaluations/{evaluationToken}` — Retrieve a
+    specific evaluation associated with an entity.
+
+    **Example**
+
+    ```hot
+    ev ::alloy::entities/get-entity-evaluation("P-pcxJQPzEJ4v54RmUS6RW", "L-jhJl58RzXTr0c9AoRy7K")
+    ev.summary.outcome
+    ```
+    """
+}
+fn
+(entity-token: Str, evaluation-token: Str): Map {
+  get-entity-evaluation(entity-token, evaluation-token, {})
+},
+(entity-token: Str, evaluation-token: Str, opts: Map): Map {
+  cond {
+    not(is-non-blank(entity-token)) => { err("alloy: entity-token must be a non-blank string") }
+    not(is-non-blank(evaluation-token)) => { err("alloy: evaluation-token must be a non-blank string") }
+    => { ::api/send("GET", `/entities/${seg(trim(entity-token))}/evaluations/${seg(trim(evaluation-token))}`, {}, null, opts) }
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Entity documents
+// ---------------------------------------------------------------------------
+
+validate-document
+meta {
+    doc: """
+    Compact a `POST /entities/{entityToken}/documents` payload and verify the
+    required Alloy document metadata fields: `name`, `extension` (e.g.
+    `"pdf"`, `"jpg"`, `"png"`), and `type` (e.g. `"license"`, `"passport"`,
+    `"utility"`, `"incorporation_certificate"`). Exposed for testing.
+
+    **Example**
+
+    ```hot
+    ::alloy::entities/validate-document({name: "front_id", extension: "jpg", type: "license", note: null})
+    // {name: "front_id", extension: "jpg", type: "license"}
+    ```
+    """
+}
+fn (params: Map): Map {
+  body ::api/compact(untype(params))
+  cond {
+    not(is-non-blank(get(body, "name"))) => {
+      err("alloy: document name is required and must be a non-blank string")
+    }
+
+    not(is-non-blank(get(body, "extension"))) => {
+      err("alloy: document extension is required and must be a non-blank string (e.g. \"pdf\", \"jpg\", \"png\")")
+    }
+
+    not(is-non-blank(get(body, "type"))) => {
+      err("alloy: document type is required and must be a non-blank string (e.g. \"license\", \"passport\", \"utility\")")
+    }
+    => { body }
+  }
+}
+
+list-entity-documents
+meta {
+    doc: """
+    `GET /entities/{entityToken}/documents` — List all document metadata
+    records associated with an entity. Accepts optional query `params`.
+
+    **Example**
+
+    ```hot
+    docs ::alloy::entities/list-entity-documents("P-pcxJQPzEJ4v54RmUS6RW")
+    ```
+    """
+}
+fn
+(entity-token: Str): Any {
+  list-entity-documents(entity-token, {}, {})
+},
+(entity-token: Str, params: Map): Any {
+  list-entity-documents(entity-token, params, {})
+},
+(entity-token: Str, params: Map, opts: Map): Any {
+  cond {
+    not(is-non-blank(entity-token)) => { err("alloy: entity-token must be a non-blank string") }
+    => { ::api/send("GET", `/entities/${seg(trim(entity-token))}/documents`, params, null, opts) }
+  }
+}
+
+create-entity-document
+meta {
+    doc: """
+    `POST /entities/{entityToken}/documents` — Step 1 of Alloy's two-step
+    document upload: describe document metadata (`name`, `extension`, `type`,
+    and optional `note` / `note_author_agent_email`) to obtain a
+    `document_token` for uploading the binary file via
+    `PUT /entities/{entityToken}/documents/{documentToken}`.
+
+    **Example**
+
+    ```hot
+    doc ::alloy::entities/create-entity-document("P-pcxJQPzEJ4v54RmUS6RW", {
+      name: "drivers_license_front",
+      extension: "jpg",
+      type: "license"
+    })
+    doc.document_token
+    ```
+    """
+}
+fn
+(entity-token: Str, body: Map): Map {
+  create-entity-document(entity-token, body, {})
+},
+(entity-token: Str, body: Map, opts: Map): Map {
+  cleaned validate-document(body)
+  cond {
+    not(is-non-blank(entity-token)) => { err("alloy: entity-token must be a non-blank string") }
+    is-err(cleaned) => { cleaned }
+    => { ::api/send("POST", `/entities/${seg(trim(entity-token))}/documents`, {}, cleaned, opts) }
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Entity reviews
+// ---------------------------------------------------------------------------
+
+list-entity-reviews
+meta {
+    doc: """
+    `GET /entities/{entityToken}/reviews` — Retrieve reviews associated with an
+    entity. Accepts optional query `params`.
+
+    Note: Alloy has deprecated some legacy entity-level review sub-endpoints in
+    favor of Journeys (`::alloy::journeys/review-journey-application`).
+
+    **Example**
+
+    ```hot
+    reviews ::alloy::entities/list-entity-reviews("P-pcxJQPzEJ4v54RmUS6RW")
+    ```
+    """
+}
+fn
+(entity-token: Str): Any {
+  list-entity-reviews(entity-token, {}, {})
+},
+(entity-token: Str, params: Map): Any {
+  list-entity-reviews(entity-token, params, {})
+},
+(entity-token: Str, params: Map, opts: Map): Any {
+  cond {
+    not(is-non-blank(entity-token)) => { err("alloy: entity-token must be a non-blank string") }
+    => { ::api/send("GET", `/entities/${seg(trim(entity-token))}/reviews`, params, null, opts) }
+  }
+}

@@ -1,0 +1,540 @@
+::alloy::webhooks ns
+meta {
+    ctx: {"alloy.webhook.secret": {required: false}},
+    doc: """
+    Alloy webhook signature verification, replay protection, event
+    normalization, and deterministic deduplication.
+
+    Alloy signs HMAC webhooks by computing HMAC-SHA256 over the raw request
+    body with your shared webhook secret (`alloy.webhook.secret`), encoding
+    the digest in **Base64**, and sending it in the `Authorization` header
+    (some custom/forwarding setups send `Alloy-Signature` or
+    `X-Alloy-Signature`, or a 64-character hex SHA-256 digest).
+
+    `verify-signature` and `verify-request` verify against
+    `::hot::http/raw-body(request)` in constant time using `::hot::hmac`,
+    failing closed on an empty/blank secret or missing signature. Because
+    Alloy's signed JSON payload includes `"timestamp"` (Unix epoch
+    milliseconds), `verify-request` and `construct-event` also enforce a
+    replay tolerance window (default `300` seconds) whenever a signed
+    timestamp is present in the verified body. Always deduplicate retries with
+    `dedupe-key(event)` and return HTTP `200` within Alloy's 10-second webhook
+    timeout.
+    """
+}
+
+::api ::alloy::api
+::b64 ::hot::base64
+::ctx ::hot::ctx
+::hmac ::hot::hmac
+::re ::hot::regex
+::time ::hot::time
+
+header ::alloy::api/header
+
+DEFAULT_TOLERANCE_SECONDS
+meta {
+    doc: """
+    Default replay window for Alloy webhook timestamp verification: `300`
+    seconds (5 minutes). Pass `0` to `verify-request` / `construct-event` only
+    when replaying archived fixtures.
+
+    **Example**
+
+    ```hot
+    ::alloy::webhooks/DEFAULT_TOLERANCE_SECONDS  // 300
+    ```
+    """
+}
+300
+
+non-blank
+meta {no-doc: true}
+fn (value: Any): Str? {
+  if(is-str(value), if(is-empty(trim(value)), null, trim(value)), null)
+}
+
+// ---------------------------------------------------------------------------
+// Signature extraction, timestamp parsing, and constant-time verification
+// ---------------------------------------------------------------------------
+
+extract-signature
+meta {
+    doc: """
+    Extract the HMAC signature value from Alloy webhook request headers
+    (case-insensitive). Checks `Alloy-Signature`, `X-Alloy-Signature`, and
+    Alloy's documented HMAC `Authorization` header (ignoring `Basic ...` and
+    `Bearer ...` schemes so non-HMAC auth headers are never treated as an
+    HMAC digest). Returns `null` when absent. Exposed for testing.
+
+    **Example**
+
+    ```hot
+    ::alloy::webhooks/extract-signature({Authorization: "Nyftzq+13l9qookC19OKkHdeo/9CWbctcazu4ywWjm4="})
+    // "Nyftzq+13l9qookC19OKkHdeo/9CWbctcazu4ywWjm4="
+
+    ::alloy::webhooks/extract-signature({Authorization: "Basic d2Y6c2Vj"})  // null
+    ```
+    """
+}
+fn (headers: Any): Str? {
+  from-alloy non-blank(header(headers, "alloy-signature"))
+  from-x non-blank(header(headers, "x-alloy-signature"))
+  from-auth non-blank(header(headers, "authorization"))
+  auth-is-scheme and(
+    is-some(from-auth),
+    or(
+      starts-with(lowercase(or(from-auth, "")), "basic "),
+      starts-with(lowercase(or(from-auth, "")), "bearer ")
+    )
+  )
+  cond {
+    is-some(from-alloy) => { from-alloy }
+    is-some(from-x) => { from-x }
+    and(is-some(from-auth), not(auth-is-scheme)) => { from-auth }
+    => { null }
+  }
+}
+
+parse-timestamp-ms
+meta {
+    doc: """
+    Parse an Alloy webhook timestamp into Unix epoch milliseconds (`Int`), or
+    `null` when malformed. Supports Alloy's 13-digit epoch milliseconds (`Int`
+    or numeric `Str`), 10-digit epoch seconds (scaled to milliseconds), and
+    ISO 8601 / RFC 3339 strings. Exposed for testing.
+
+    **Example**
+
+    ```hot
+    ::alloy::webhooks/parse-timestamp-ms(1749218054258)  // 1749218054258
+    ::alloy::webhooks/parse-timestamp-ms("1749218054")  // 1749218054000
+    ::alloy::webhooks/parse-timestamp-ms("bad")  // null
+    ```
+    """
+}
+fn (value: Any): Int? {
+  cond {
+    is-int(value) => {
+      cond {
+        lte(value, 0) => { null }
+        lt(value, 100000000000) => { mul(value, 1000) }
+        => { value }
+      }
+    }
+
+    is-str(value) => {
+      ts trim(value)
+      cond {
+        ::re/is-match(ts, "^[0-9]{10,16}$") => {
+          n Int(ts)
+          cond {
+            lte(n, 0) => { null }
+            lt(n, 100000000000) => { mul(n, 1000) }
+            => { n }
+          }
+        }
+
+        => {
+          m ::re/capture(ts, "^([0-9]{4}-[0-9]{2}-[0-9]{2})[T ]([0-9]{2}:[0-9]{2}:[0-9]{2})(?:\\.[0-9]+)?(Z|[+-][0-9]{2}:?[0-9]{2})?$")
+          cond {
+            not(is-map(m)) => { null }
+            => {
+              groups m.groups
+              iso `${groups[0]}T${groups[1]}`
+              parsed ::time/parse(iso)
+              match parsed {
+                Result.Err => { null }
+                _ => {
+                  local-ms ::time/epoch-millis(::time/Instant(parsed))
+                  zone if(gt(length(groups), 2), groups[2], "Z")
+                  cond {
+                    or(is-null(zone), eq(zone, ""), eq(zone, "Z")) => { local-ms }
+                    => {
+                      sign if(starts-with(zone, "-"), -1, 1)
+                      digits ::re/replace-all(slice(zone, 1), ":", "")
+                      hours ::api/parse-int(slice(digits, 0, 2))
+                      minutes ::api/parse-int(slice(digits, 2, 4))
+                      offset-ms mul(sign, mul(add(mul(or(hours, 0), 3600), mul(or(minutes, 0), 60)), 1000))
+                      sub(local-ms, offset-ms)
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+    => { null }
+  }
+}
+
+verify-signature
+meta {
+    doc: """
+    Verify an Alloy HMAC-SHA256 webhook signature against `raw-body` in
+    constant time using `::hot::hmac`. Accepts Alloy's documented Base64
+    HMAC-SHA256 digest as well as a 64-character hex SHA-256 digest. Fails
+    closed on an empty/blank secret or signature and masks `secret` via
+    `::hot::ctx/mark-secret`. Exposed for testing; `verify-request` reads the
+    header and `::hot::http/raw-body(request)`.
+
+    **Example**
+
+    ```hot
+    secret "alloy_whsec_test"
+    body "{\"type\":\"update:journeyapplications:live\",\"timestamp\":1749218054258}"
+    sig ::hot::base64/encode(::hot::hmac/hmac-sha256-bytes(secret, body))
+    ::alloy::webhooks/verify-signature(sig, body, secret)  // true
+    ```
+    """
+}
+fn (signature: Str, raw-body: Str | Bytes, secret: Str): Bool {
+  sig trim(signature)
+  cond {
+    // An empty key would make every signature forgeable: fail closed.
+    is-empty(trim(secret)) => { false }
+    is-empty(sig) => { false }
+    => {
+      ::ctx/mark-secret(secret)
+      cond {
+        ::re/is-match(sig, "^[0-9a-fA-F]{64}$") => {
+          ::hmac/hmac-verify-hex(secret, raw-body, lowercase(sig), "sha256")
+        }
+
+        ::b64/is-valid(sig) => {
+          ::hmac/hmac-verify-base64(secret, raw-body, sig, "sha256")
+        }
+        => { false }
+      }
+    }
+  }
+}
+
+decode-raw-json
+meta {no-doc: true}
+fn (raw: Str | Bytes): Any {
+  text if(is-bytes(raw), Str(raw), raw)
+  parsed from-json(text)
+  match parsed {
+    Result.Err => { null }
+    _ => { parsed }
+  }
+}
+
+verification-failure
+meta {
+    doc: """
+    Diagnose why an Alloy webhook request failed verification, or return `null`
+    when valid. Possible failure reasons: `"no-secret"`, `"missing-signature"`,
+    `"bad-signature"`, `"bad-timestamp"`, `"stale"`.
+
+    The HMAC signature over `::hot::http/raw-body(request)` is always checked
+    before inspecting the JSON payload's `timestamp`. When
+    `tolerance-seconds > 0` and the verified payload contains a `timestamp`
+    field, timestamps outside `tolerance-seconds` of `now-ms` return `"stale"`.
+    Pass `tolerance-seconds <= 0` only when replaying stored fixtures. Exposed
+    for testing.
+
+    **Example**
+
+    ```hot
+    ::alloy::webhooks/verification-failure({headers: {}, body-raw: "{}"}, "sec", 300, 1749218054258)
+    // "missing-signature"
+    ```
+    """
+}
+fn
+(request: Map, secret: Str?, tolerance-seconds: Int): Str? {
+  verification-failure(request, secret, tolerance-seconds, ::time/epoch-millis(::time/now()))
+},
+(request: Map, secret: Str?, tolerance-seconds: Int, now-ms: Int): Str? {
+  headers or(get(request, "headers"), {})
+  sig extract-signature(headers)
+  raw ::hot::http/raw-body(request)
+  cond {
+    or(is-null(secret), is-empty(trim(or(secret, "")))) => { "no-secret" }
+    is-null(sig) => { "missing-signature" }
+    not(verify-signature(sig, raw, secret)) => { "bad-signature" }
+    lte(tolerance-seconds, 0) => { null }
+    => {
+      parsed decode-raw-json(raw)
+      cond {
+        not(is-map(parsed)) => { null }
+        not(in("timestamp", keys(parsed))) => { null }
+        => {
+          ts-val get(parsed, "timestamp")
+          ts-ms parse-timestamp-ms(ts-val)
+          window-ms mul(tolerance-seconds, 1000)
+          cond {
+            is-null(ts-ms) => { "bad-timestamp" }
+            gt(abs(sub(now-ms, ts-ms)), window-ms) => { "stale" }
+            => { null }
+          }
+        }
+      }
+    }
+  }
+}
+
+verify-request
+meta {
+    ctx: {"alloy.webhook.secret": {required: false}},
+    doc: """
+    Verify an inbound Alloy webhook request over
+    `::hot::http/raw-body(request)` in constant time. Uses
+    `alloy.webhook.secret` by default (halting with `fail` when unset); an
+    empty explicit secret always returns `false` (fails closed).
+
+    Enforces a `300`-second replay window when the verified JSON payload
+    includes a signed `timestamp` field. Use the 3-arity form to customize
+    `tolerance-seconds` (`0` disables age checking) and the 4-arity form to
+    inject `now-ms` in deterministic tests.
+
+    **Example**
+
+    ```hot
+    alloy-webhook
+    meta {webhook: {service: "alloy", path: "/alloy/webhook"}, secret-headers: ["authorization", "alloy-signature", "x-alloy-signature"]}
+    fn (request) {
+      cond {
+        not(::alloy::webhooks/verify-request(request)) => {
+          ::hot::http/HttpResponse({status: 401, body: "invalid signature"})
+        }
+        => {
+          event ::alloy::webhooks/parse-event(request)
+          ::hot::http/HttpResponse({status: 200, body: {type: event.type}})
+        }
+      }
+    }
+    ```
+    """
+}
+fn
+(request: Map): Bool {
+  secret or(::ctx/get("alloy.webhook.secret"), "")
+  if(is-empty(trim(secret)),
+    fail("alloy.webhook.secret is not set. Add your Alloy webhook client secret in Context Variables to verify webhook requests.")
+  )
+  verify-request(request, secret, DEFAULT_TOLERANCE_SECONDS)
+},
+(request: Map, secret: Str): Bool {
+  verify-request(request, secret, DEFAULT_TOLERANCE_SECONDS)
+},
+(request: Map, secret: Str, tolerance-seconds: Int): Bool {
+  is-null(verification-failure(request, secret, tolerance-seconds))
+},
+(request: Map, secret: Str, tolerance-seconds: Int, now-ms: Int): Bool {
+  is-null(verification-failure(request, secret, tolerance-seconds, now-ms))
+}
+
+// ---------------------------------------------------------------------------
+// Event parsing and deduplication
+// ---------------------------------------------------------------------------
+
+decode-source
+meta {no-doc: true}
+fn (source: Any): Map {
+  cond {
+    is-map(source) => {
+      cond {
+        or(is-some(get(source, "type")), is-some(get(source, "request_token")), is-map(get(source, "data"))) => { source }
+        is-map(get(source, "body")) => { decode-source(get(source, "body")) }
+        is-str(get(source, "body")) => { decode-source(get(source, "body")) }
+        is-some(get(source, "body-bytes")) => { decode-source(Str(get(source, "body-bytes"))) }
+        is-some(get(source, "body-raw")) => { decode-source(get(source, "body-raw")) }
+        => { source }
+      }
+    }
+
+    is-bytes(source) => { decode-source(Str(source)) }
+
+    is-str(source) => {
+      parsed from-json(source)
+      match parsed {
+        Result.Err => { {} }
+        Map => { decode-source(parsed) }
+        _ => { {} }
+      }
+    }
+    => { {} }
+  }
+}
+
+parse-event
+meta {
+    doc: """
+    Normalize an Alloy webhook payload (for example
+    `create:evaluations:run_create`, `update:evaluations:async_update`,
+    `update:journeyapplications:live`, `update:journeyapplications:sandbox`,
+    `evaluation_outcome_change`, `journey_application_status_change`, or
+    `entity_review_created`) into a flat, deterministic Map:
+    `{request-token, type, description, timestamp, evaluation-token,
+    entity-token, external-entity-id, journey-token,
+    journey-application-token, application-token, review-token, status,
+    outcome, complete-outcome, outcome-reasons, data}`.
+
+    Accepts a webhook request Map, decoded JSON Map, or raw JSON `Str`/`Bytes`.
+    Always verify the request first with `verify-request` or use
+    `construct-event`. Pure.
+
+    **Example**
+
+    ```hot
+    event ::alloy::webhooks/parse-event({
+      request_token: "480aae3a-a850-4276-b3a2-e8698988e016",
+      timestamp: 1749218054258,
+      type: "create:evaluations:run_create",
+      data: {
+        evaluation_token: "L-XFB1N2mw5aSzkQ89W39d",
+        entity_token: "P-Vc8WGJJ9Dgqu3Kk73OlX",
+        evaluation_status: "complete",
+        outcome: "approved"
+      }
+    })
+    event.evaluation-token  // "L-XFB1N2mw5aSzkQ89W39d"
+    event.outcome  // "approved"
+    ```
+    """
+}
+fn (source: Any): Map {
+  env decode-source(source)
+  raw-data get(env, "data")
+  data if(is-map(raw-data), raw-data, {})
+  raw-summary get(data, "summary")
+  summary if(is-map(raw-summary), raw-summary, {})
+
+  raw-reasons or(get(data, "outcome_reasons"), or(get(summary, "outcome_reasons"), get(env, "outcome_reasons")))
+  reasons if(is-vec(raw-reasons), raw-reasons, [])
+
+  {
+    request-token: non-blank(get(env, "request_token")),
+    type: non-blank(get(env, "type")),
+    description: non-blank(get(env, "description")),
+    timestamp: parse-timestamp-ms(get(env, "timestamp")),
+    evaluation-token: or(non-blank(get(data, "evaluation_token")), non-blank(get(env, "evaluation_token"))),
+    entity-token: or(non-blank(get(data, "entity_token")), non-blank(get(env, "entity_token"))),
+    external-entity-id: or(non-blank(get(data, "external_entity_id")), non-blank(get(env, "external_entity_id"))),
+    journey-token: or(non-blank(get(data, "journey_token")), non-blank(get(env, "journey_token"))),
+    journey-application-token: or(non-blank(get(data, "journey_application_token")), non-blank(get(env, "journey_application_token"))),
+    application-token: or(non-blank(get(data, "application_token")), non-blank(get(env, "application_token"))),
+    review-token: or(non-blank(get(data, "review_token")), non-blank(get(env, "review_token"))),
+    status: or(
+      non-blank(get(data, "evaluation_status")),
+      or(non-blank(get(data, "status")), non-blank(get(env, "status")))
+    ),
+    outcome: or(
+      non-blank(get(data, "outcome")),
+      or(non-blank(get(summary, "outcome")), non-blank(get(env, "outcome")))
+    ),
+    complete-outcome: or(non-blank(get(data, "complete_outcome")), non-blank(get(env, "complete_outcome"))),
+    outcome-reasons: reasons,
+    data: data
+  }
+}
+
+construct-event
+meta {
+    ctx: {"alloy.webhook.secret": {required: false}},
+    doc: """
+    Verify an Alloy webhook request (HMAC-SHA256 signature + timestamp replay
+    window, see `verify-request`) and return the normalized event (see
+    `parse-event`), or an `Err` when verification fails or the body is not a
+    valid JSON object.
+
+    **Example**
+
+    ```hot
+    alloy-webhook
+    meta {webhook: {service: "alloy", path: "/alloy/webhook"}, secret-headers: ["authorization", "alloy-signature", "x-alloy-signature"]}
+    fn (request) {
+      event ::alloy::webhooks/construct-event(request)
+      cond {
+        is-err(event) => { ::hot::http/HttpResponse({status: 401, body: "invalid webhook"}) }
+        => { ::hot::http/HttpResponse({status: 200, body: {key: ::alloy::webhooks/dedupe-key(event)}}) }
+      }
+    }
+    ```
+    """
+}
+fn
+(request: Map): Map {
+  secret or(::ctx/get("alloy.webhook.secret"), "")
+  if(is-empty(trim(secret)),
+    fail("alloy.webhook.secret is not set. Add your Alloy webhook client secret in Context Variables to verify webhook requests.")
+  )
+  construct-event(request, secret, DEFAULT_TOLERANCE_SECONDS)
+},
+(request: Map, secret: Str): Map {
+  construct-event(request, secret, DEFAULT_TOLERANCE_SECONDS)
+},
+(request: Map, secret: Str, tolerance-seconds: Int): Map {
+  construct-event(request, secret, tolerance-seconds, ::time/epoch-millis(::time/now()))
+},
+(request: Map, secret: Str, tolerance-seconds: Int, now-ms: Int): Map {
+  failure verification-failure(request, secret, tolerance-seconds, now-ms)
+  cond {
+    is-some(failure) => { err(`alloy: webhook verification failed (${failure})`) }
+    => {
+      raw ::hot::http/raw-body(request)
+      parsed from-json(if(is-bytes(raw), Str(raw), raw))
+      cond {
+        is-err(parsed) => { err("alloy: webhook body is not valid JSON") }
+        not(is-map(parsed)) => { err("alloy: webhook body must be a JSON object") }
+        => { parse-event(parsed) }
+      }
+    }
+  }
+}
+
+dedupe-key
+meta {
+    doc: """
+    Compute a stable, deterministic deduplication key for idempotent handling
+    of Alloy webhook retries. Uses `type|request-token` when Alloy's unique
+    `request_token` is present, otherwise joins non-null `[type,
+    evaluation-token, journey-application-token, review-token, entity-token,
+    status, outcome, complete-outcome, timestamp]` with `|`. Accepts either a
+    normalized event from `parse-event` or a raw Alloy webhook payload. Pure.
+
+    **Example**
+
+    ```hot
+    ::alloy::webhooks/dedupe-key({
+      request-token: "480aae3a-a850-4276-b3a2-e8698988e016",
+      type: "create:evaluations:run_create"
+    })
+    // "create:evaluations:run_create|480aae3a-a850-4276-b3a2-e8698988e016"
+    ```
+    """
+}
+fn (event: Map): Str {
+  is-normalized or(
+    in("request-token", keys(event)),
+    in("evaluation-token", keys(event)),
+    in("journey-application-token", keys(event))
+  )
+  normalized if(is-normalized, event, parse-event(event))
+  req-tok get(normalized, "request-token")
+  ev-type get(normalized, "type")
+  cond {
+    is-some(req-tok) => {
+      join(map(filter([ev-type, req-tok], is-some), (v) { Str(v) }), "|")
+    }
+    => {
+      parts [
+        ev-type,
+        get(normalized, "evaluation-token"),
+        get(normalized, "journey-application-token"),
+        get(normalized, "review-token"),
+        get(normalized, "entity-token"),
+        get(normalized, "status"),
+        get(normalized, "outcome"),
+        get(normalized, "complete-outcome"),
+        get(normalized, "timestamp")
+      ]
+      join(map(filter(parts, is-some), (v) { Str(v) }), "|")
+    }
+  }
+}

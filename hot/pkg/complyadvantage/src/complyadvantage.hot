@@ -1,0 +1,489 @@
+::complyadvantage ns
+meta {
+    doc: """
+    ComplyAdvantage AML screening, ongoing monitoring, case management, and
+    transaction monitoring bindings for Hot. Covers both ComplyAdvantage REST
+    surfaces:
+
+    - `::complyadvantage::searches`: **Classic Screening API**
+      (`https://api.complyadvantage.com`, `Authorization: Token {api-key}`):
+      create/get/list/update searches, toggle ongoing monitoring, download PDF
+      audit certificates (`Bytes`), and normalize watchlist hits (`parse-hits`)
+    - `::complyadvantage::mesh`: **Mesh API**
+      (`https://api.mesh.complyadvantage.com`, `Authorization: Bearer {jwt}`):
+      v2/v3 token exchange (`mesh-token`), create-and-screen customer
+      workflows, cases, case alerts and risks, transaction monitoring and
+      payment screening (`POST /v3/transactions/process`), and `parse-alert` /
+      `parse-case` normalizers
+    - `::complyadvantage::webhooks`: Mesh Standard Webhooks (`webhook-id`,
+      `webhook-timestamp`, `webhook-signature` `v1,<base64>` with ±5 min replay
+      window) and Classic `X-ComplyAdvantage-Signature` HMAC-SHA256 verification
+      over `::hot::http/raw-body`, `parse-event`, and `dedupe-key`
+    - `::complyadvantage::api`: shared transport, per-call credential
+      resolution, PII-redacted `HttpError`, pagination, `get-bytes`, and
+      `call` / `call-mesh` escape hatches
+
+    **Setup**: context variables
+    - Classic API: `complyadvantage.api.key`, optional `complyadvantage.region`
+      (`"eu"`, `"us"`, `"ap"`), optional `complyadvantage.base.url`
+    - Mesh API: `complyadvantage.mesh.token`, OR v3
+      `complyadvantage.mesh.access-key` + `complyadvantage.mesh.secret`, OR v2
+      `complyadvantage.mesh.username` + `complyadvantage.mesh.password` +
+      `complyadvantage.mesh.realm`, optional `complyadvantage.mesh.base.url`
+    - Webhooks: `complyadvantage.webhook.secret`
+
+    **Quick start**
+
+    ```hot
+    ::searches ::complyadvantage::searches
+    ::mesh ::complyadvantage::mesh
+
+    // Classic AML screening search + hit normalization
+    res ::searches/create-search({
+      search_term: "Ada Lovelace",
+      fuzziness: 0.6,
+      filters: {types: ["sanction", "pep"], entity_type: "person"}
+    })
+    hits ::searches/parse-hits(res)
+
+    // Mesh case & alert triage
+    cases ::mesh/list-cases({page_number: 1, page_size: 25})
+    ```
+    """
+}
+
+CLASSIC_BASE_URL
+meta {
+    doc: """
+    Default ComplyAdvantage Classic Screening API base URL (`"https://api.complyadvantage.com"`).
+    Re-exported from `::complyadvantage::api/CLASSIC_BASE_URL`.
+
+    **Example**
+
+    ```hot
+    ::complyadvantage/CLASSIC_BASE_URL  // "https://api.complyadvantage.com"
+    ```
+    """
+}
+
+::complyadvantage::api/CLASSIC_BASE_URL
+
+CLASSIC_REGIONS
+meta {
+    doc: """
+    ComplyAdvantage Classic API base URLs by region (`eu`, `us`, `ap`).
+    Re-exported from `::complyadvantage::api/CLASSIC_REGIONS`.
+
+    **Example**
+
+    ```hot
+    get(::complyadvantage/CLASSIC_REGIONS, "us")  // "https://api.us.complyadvantage.com"
+    ```
+    """
+}
+
+::complyadvantage::api/CLASSIC_REGIONS
+
+MESH_BASE_URL
+meta {
+    doc: """
+    Default ComplyAdvantage Mesh API base URL (`"https://api.mesh.complyadvantage.com"`).
+    Re-exported from `::complyadvantage::api/MESH_BASE_URL`.
+
+    **Example**
+
+    ```hot
+    ::complyadvantage/MESH_BASE_URL  // "https://api.mesh.complyadvantage.com"
+    ```
+    """
+}
+
+::complyadvantage::api/MESH_BASE_URL
+
+MATCH_STATUSES
+meta {
+    doc: """
+    Standard ComplyAdvantage Classic `match_status` values. Re-exported from
+    `::complyadvantage::searches/MATCH_STATUSES`.
+
+    **Example**
+
+    ```hot
+    in("potential_match", ::complyadvantage/MATCH_STATUSES)  // true
+    ```
+    """
+}
+
+::complyadvantage::searches/MATCH_STATUSES
+
+ALERT_STATES
+meta {
+    doc: """
+    Standard ComplyAdvantage Mesh alert workflow states. Re-exported from
+    `::complyadvantage::mesh/ALERT_STATES`.
+
+    **Example**
+
+    ```hot
+    in("NOT_STARTED", ::complyadvantage/ALERT_STATES)  // true
+    ```
+    """
+}
+
+::complyadvantage::mesh/ALERT_STATES
+
+call
+meta {
+    doc: """
+    Re-export of `::complyadvantage::api/call` — low-level escape hatch for
+    any ComplyAdvantage Classic API endpoint.
+
+    **Example**
+
+    ```hot
+    ::complyadvantage/call("GET", "/searches", {page: 1, per_page: 25})
+    ```
+    """
+}
+
+::complyadvantage::api/call
+
+call-mesh
+meta {
+    doc: """
+    Re-export of `::complyadvantage::api/call-mesh` — low-level escape hatch
+    for any ComplyAdvantage Mesh v2 or v3 endpoint.
+
+    **Example**
+
+    ```hot
+    ::complyadvantage/call-mesh("GET", "/v2/cases", {page_number: 1, page_size: 25})
+    ```
+    """
+}
+
+::complyadvantage::api/call-mesh
+
+create-search
+meta {
+    doc: """
+    Re-export of `::complyadvantage::searches/create-search` (`POST /searches`).
+
+    **Example**
+
+    ```hot
+    ::complyadvantage/create-search({search_term: "Ada Lovelace", fuzziness: 0.6})
+    ```
+    """
+}
+
+::complyadvantage::searches/create-search
+
+get-search
+meta {
+    doc: """
+    Re-export of `::complyadvantage::searches/get-search` (`GET /searches/{id}`).
+
+    **Example**
+
+    ```hot
+    ::complyadvantage/get-search(46)
+    ```
+    """
+}
+
+::complyadvantage::searches/get-search
+
+list-searches
+meta {
+    doc: """
+    Re-export of `::complyadvantage::searches/list-searches` (`GET /searches`).
+
+    **Example**
+
+    ```hot
+    ::complyadvantage/list-searches({page: 1, per_page: 25})
+    ```
+    """
+}
+
+::complyadvantage::searches/list-searches
+
+update-search
+meta {
+    doc: """
+    Re-export of `::complyadvantage::searches/update-search` (`PATCH /searches/{id}`).
+
+    **Example**
+
+    ```hot
+    ::complyadvantage/update-search(46, {match_status: "false_positive"})
+    ```
+    """
+}
+
+::complyadvantage::searches/update-search
+
+download-certificate
+meta {
+    doc: """
+    Re-export of `::complyadvantage::searches/download-certificate`
+    (`GET /searches/{id}/certificate` returning PDF `Bytes`).
+
+    **Example**
+
+    ```hot
+    ::complyadvantage/download-certificate(46)
+    ```
+    """
+}
+
+::complyadvantage::searches/download-certificate
+
+enable-monitoring
+meta {
+    doc: """
+    Re-export of `::complyadvantage::searches/enable-monitoring`
+    (`PATCH /searches/{id}/monitors` `{is_monitored: true}`).
+
+    **Example**
+
+    ```hot
+    ::complyadvantage/enable-monitoring(46)
+    ```
+    """
+}
+
+::complyadvantage::searches/enable-monitoring
+
+disable-monitoring
+meta {
+    doc: """
+    Re-export of `::complyadvantage::searches/disable-monitoring`
+    (`PATCH /searches/{id}/monitors` `{is_monitored: false}`).
+
+    **Example**
+
+    ```hot
+    ::complyadvantage/disable-monitoring(46)
+    ```
+    """
+}
+
+::complyadvantage::searches/disable-monitoring
+
+parse-hits
+meta {
+    doc: """
+    Re-export of `::complyadvantage::searches/parse-hits`.
+
+    **Example**
+
+    ```hot
+    ::complyadvantage/parse-hits({content: {data: {id: 46, hits: []}}})
+    ```
+    """
+}
+
+::complyadvantage::searches/parse-hits
+
+mesh-token
+meta {
+    doc: """
+    Re-export of `::complyadvantage::mesh/mesh-token` (`POST /v3/token` or
+    `POST /v2/token`).
+
+    **Example**
+
+    ```hot
+    ::complyadvantage/mesh-token({realm: "acme", username: "api@acme.com", password: "secret"})
+    ```
+    """
+}
+
+::complyadvantage::mesh/mesh-token
+
+create-customer
+meta {
+    doc: """
+    Re-export of `::complyadvantage::mesh/create-customer`
+    (`POST /v2/workflows/sync/create-and-screen`).
+
+    **Example**
+
+    ```hot
+    ::complyadvantage/create-customer({customer: {external_identifier: "cust_1", person: {first_name: "Ada", last_name: "Lovelace"}}})
+    ```
+    """
+}
+
+::complyadvantage::mesh/create-customer
+
+get-customer
+meta {
+    doc: """
+    Re-export of `::complyadvantage::mesh/get-customer`
+    (`GET /v2/customers/{customer_identifier}`).
+
+    **Example**
+
+    ```hot
+    ::complyadvantage/get-customer("87654321-dcba-4321-dcba-987654321fed")
+    ```
+    """
+}
+
+::complyadvantage::mesh/get-customer
+
+list-cases
+meta {
+    doc: """
+    Re-export of `::complyadvantage::mesh/list-cases` (`GET /v2/cases`).
+
+    **Example**
+
+    ```hot
+    ::complyadvantage/list-cases({page_number: 1, page_size: 25})
+    ```
+    """
+}
+
+::complyadvantage::mesh/list-cases
+
+get-case
+meta {
+    doc: """
+    Re-export of `::complyadvantage::mesh/get-case` (`GET /v2/cases/{case_identifier}`).
+
+    **Example**
+
+    ```hot
+    ::complyadvantage/get-case("12345678-abcd-1234-abcd-123456789abc")
+    ```
+    """
+}
+
+::complyadvantage::mesh/get-case
+
+update-case
+meta {
+    doc: """
+    Re-export of `::complyadvantage::mesh/update-case`
+    (`POST /v2/cases/{case_identifier}/transition`).
+
+    **Example**
+
+    ```hot
+    ::complyadvantage/update-case("12345678-abcd-1234-abcd-123456789abc", {case_stage: "CLOSED"})
+    ```
+    """
+}
+
+::complyadvantage::mesh/update-case
+
+list-alerts
+meta {
+    doc: """
+    Re-export of `::complyadvantage::mesh/list-alerts`
+    (`GET /v2/cases/{case_identifier}/alerts`).
+
+    **Example**
+
+    ```hot
+    ::complyadvantage/list-alerts("12345678-abcd-1234-abcd-123456789abc")
+    ```
+    """
+}
+
+::complyadvantage::mesh/list-alerts
+
+get-alert
+meta {
+    doc: """
+    Re-export of `::complyadvantage::mesh/get-alert`.
+
+    **Example**
+
+    ```hot
+    ::complyadvantage/get-alert("12345678-abcd-1234-abcd-123456789abc", "3fa85f64-5717-4562-b3fc-2c963f66afa6")
+    ```
+    """
+}
+
+::complyadvantage::mesh/get-alert
+
+create-transaction
+meta {
+    doc: """
+    Re-export of `::complyadvantage::mesh/create-transaction`
+    (`POST /v3/transactions/process`).
+
+    **Example**
+
+    ```hot
+    ::complyadvantage/create-transaction({external_identifier: "tx_1001", type: "WIRE"})
+    ```
+    """
+}
+
+::complyadvantage::mesh/create-transaction
+
+parse-alert
+meta {
+    doc: """
+    Re-export of `::complyadvantage::mesh/parse-alert`.
+
+    **Example**
+
+    ```hot
+    ::complyadvantage/parse-alert({identifier: "a-1", state: "NOT_STARTED"})
+    ```
+    """
+}
+
+::complyadvantage::mesh/parse-alert
+
+verify-webhook
+meta {
+    doc: """
+    Re-export of `::complyadvantage::webhooks/verify-request`.
+
+    **Example**
+
+    ```hot
+    ::complyadvantage/verify-webhook(request, "MfKQ9r8GKYqrTwjUPD8ILPZIo2LaLaSw")
+    ```
+    """
+}
+
+::complyadvantage::webhooks/verify-request
+
+parse-event
+meta {
+    doc: """
+    Re-export of `::complyadvantage::webhooks/parse-event`.
+
+    **Example**
+
+    ```hot
+    ::complyadvantage/parse-event({webhook_type: "CASE_CREATED", case_identifier: "c-1"})
+    ```
+    """
+}
+
+::complyadvantage::webhooks/parse-event
+
+dedupe-key
+meta {
+    doc: """
+    Re-export of `::complyadvantage::webhooks/dedupe-key`.
+
+    **Example**
+
+    ```hot
+    ::complyadvantage/dedupe-key({event-type: "CASE_CREATED", webhook-id: "msg_1"})
+    ```
+    """
+}
+
+::complyadvantage::webhooks/dedupe-key

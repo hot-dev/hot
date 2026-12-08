@@ -1,0 +1,112 @@
+::dnb ns
+meta {
+    doc: """
+    Dun & Bradstreet Direct+ REST API bindings for Hot: Identity Resolution
+    (Cleanse & Match), Data Blocks company enrichment (firmographics, corporate
+    hierarchy, principals, financials, ownership insights), Beneficial Ownership
+    (UBO), criteria search with pagination, monitoring registrations and
+    notifications, OAuth 2.0 client credentials with Basic auth token exchange and
+    per-run caching, and PII/secret-redacted errors.
+
+    **Namespaces**
+    - `::dnb::entities` — `cleanse-match`, `get-data-blocks`, `get-beneficial-ownership`,
+      `search-criteria`, `search-all-criteria`, `list-monitoring-registrations`,
+      `get-monitoring-notifications`, `normalize-duns`, and candidate parsers
+    - `::dnb::api` — OAuth 2.0 `POST /v3/token` exchange & per-run cache,
+      per-call credential resolution, search pagination helpers, PII-redacted
+      `HttpError`, and the `call` escape hatch
+
+    **Setup**: set ONE auth option in Context Variables, or pass credentials
+    per call via a trailing `opts` Map:
+    - OAuth 2.0 client credentials: `dnb.client.id` + `dnb.client.secret`
+      (exchanged at `POST /v3/token` using HTTP Basic auth and cached for the run)
+    - Direct Bearer token: `dnb.access.token`
+
+    **Quick start**
+
+    ```hot
+    ::dnb ::dnb
+
+    // 1. Resolve a company to its 9-digit D-U-N-S number
+    matched ::dnb/cleanse-match({
+      name: "Dun & Bradstreet",
+      countryISOAlpha2Code: "US",
+      candidateMaximumQuantity: 5,
+      confidenceLowerLevelThresholdValue: 7
+    })
+    best first(::dnb/parse-match-candidates(matched))
+
+    // 2. Pull KYB Data Blocks for that D-U-N-S
+    profile ::dnb/get-data-blocks(best.duns, {
+      blockIDs: [::dnb/DATA_BLOCKS.company-info, ::dnb/DATA_BLOCKS.hierarchy],
+      orderReason: "6332"
+    })
+    profile.organization
+    ```
+    """
+}
+
+BASE_URL
+meta {
+    doc: """Default base URL for the Dun & Bradstreet Direct+ REST API (`https://plus.dnb.com`)."""
+}
+
+::dnb::api/BASE_URL
+
+TOKEN_URL
+meta {
+    doc: """Default OAuth 2.0 token URL for Dun & Bradstreet Direct+ (`https://plus.dnb.com/v3/token`)."""
+}
+
+::dnb::api/TOKEN_URL
+
+DEFAULT_PAGE_SIZE
+meta {
+    doc: """Default page size for `search-all-criteria` (50, the D&B `/v1/search/criteria` maximum)."""
+}
+
+::dnb::api/DEFAULT_PAGE_SIZE
+
+DATA_BLOCKS
+meta {
+    doc: """
+    Common Dun & Bradstreet Direct+ Data Block IDs for `get-data-blocks`
+    (`GET /v1/data/duns/{duns}?blockIDs=...`):
+
+    - `company-info-l1`: `"companyinfo_L1_v1"` — Level 1 core firmographics
+    - `company-info`: `"companyinfo_L2_v1"` — Level 2 company profile, addresses, registration numbers, industry codes
+    - `hierarchy`: `"hierarchyconnections_L1_v1"` — corporate linkage, headquarters, domestic/global ultimate parents
+    - `principals`: `"principalscontacts_L1_v2"` — executives, officers, and key principals
+    - `financials`: `"companyfinancials_L2_v1"` — financial statement summaries and revenue
+    - `ownership-insight`: `"ownershipinsight_L1_v1"` — beneficial ownership and shareholder insights
+
+    **Example**
+
+    ```hot
+    ::dnb/get-data-blocks("804735132", [::dnb/DATA_BLOCKS.company-info, ::dnb/DATA_BLOCKS.hierarchy])
+    ```
+    """
+}
+{
+  company-info-l1: "companyinfo_L1_v1",
+  company-info: "companyinfo_L2_v1",
+  hierarchy: "hierarchyconnections_L1_v1",
+  principals: "principalscontacts_L1_v2",
+  financials: "companyfinancials_L2_v1",
+  ownership-insight: "ownershipinsight_L1_v1"
+}
+
+// Top-level convenience re-exports
+call ::dnb::api/call
+
+normalize-duns ::dnb::entities/normalize-duns
+cleanse-match ::dnb::entities/cleanse-match
+parse-match-candidate ::dnb::entities/parse-match-candidate
+parse-match-candidates ::dnb::entities/parse-match-candidates
+get-data-blocks ::dnb::entities/get-data-blocks
+get-beneficial-ownership ::dnb::entities/get-beneficial-ownership
+search-criteria ::dnb::entities/search-criteria
+search-all-criteria ::dnb::entities/search-all-criteria
+parse-search-candidate ::dnb::entities/parse-search-candidate
+list-monitoring-registrations ::dnb::entities/list-monitoring-registrations
+get-monitoring-notifications ::dnb::entities/get-monitoring-notifications

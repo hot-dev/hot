@@ -1,0 +1,1200 @@
+::baselayer::api ns
+meta {
+    ctx: {
+        "baselayer.api.key": {required: false},
+        "baselayer.base.url": {required: false, secret: false}
+    },
+    doc: """
+    Transport for the Baselayer Public KYB REST API (`https://api.baselayer.com`):
+    `X-API-Key` authentication, RFC 7240 `Prefer` and `Idempotency-Key` headers,
+    JSON body compacting (dropping `null` values), cursor pagination via
+    `X-Next-Cursor`, and typed `HttpError` responses with TIN, EIN, SSN, DOB,
+    email, and secret redaction.
+
+    **Single base URL for Sandbox and Production.** Baselayer serves both
+    environments from `https://api.baselayer.com`; the environment is determined
+    by which API key you pass in `X-API-Key` (generated under Sandbox or
+    Production in the Baselayer Console).
+
+    **No retries.** Nothing here retries or waits. A 429 or 5xx comes back as
+    `err(HttpError)` with any `Retry-After` header parsed into `retry-after`.
+    Check `is-retryable` and let a Hot handler or schedule `retry` policy back
+    off.
+
+    **Per-call credentials.** Every API-calling function accepts an optional
+    trailing `opts` Map (or `RequestOptions`), resolved by `resolve`: `opts`
+    first, then the `baselayer.*` context variables, then defaults. Nothing from
+    `opts` is written to ctx, so one run can serve multiple accounts safely. An
+    `api-key` present in `opts` but blank or null is always an `Err` (never a
+    fallback to context), and a per-call `base-url` requires a per-call
+    `api-key` so context credentials never leak to a custom host. Every
+    credential is masked with `::hot::ctx/mark-secret`.
+    """
+}
+
+::ctx ::hot::ctx
+::re ::hot::regex
+::uri ::hot::uri
+
+is-ok-response ::hot::http/is-ok-response
+HttpRequest ::hot::http/HttpRequest
+HttpResponse ::hot::http/HttpResponse
+
+// ---------------------------------------------------------------------------
+// Public constants
+// ---------------------------------------------------------------------------
+
+BASE_URL
+meta {
+    doc: """
+    Default Baselayer API base URL (`https://api.baselayer.com`), shared by
+    both Sandbox and Production.
+
+    **Example**
+
+    ```hot
+    ::baselayer::api/BASE_URL  // "https://api.baselayer.com"
+    ```
+    """
+}
+"https://api.baselayer.com"
+
+ENVIRONMENTS
+meta {
+    doc: """
+    Baselayer API base URLs by environment name. Baselayer uses the same host
+    (`https://api.baselayer.com`) for both Sandbox and Production and selects
+    the environment by which API key is sent in `X-API-Key`.
+
+    **Example**
+
+    ```hot
+    envs ::baselayer::api/ENVIRONMENTS
+    envs.production  // "https://api.baselayer.com"
+    envs.sandbox     // "https://api.baselayer.com"
+    ```
+    """
+}
+{
+  production: "https://api.baselayer.com",
+  sandbox: "https://api.baselayer.com"
+}
+
+DEFAULT_ENV
+meta {
+    doc: """
+    Default Baselayer environment label (`"production"`).
+
+    **Example**
+
+    ```hot
+    ::baselayer::api/DEFAULT_ENV  // "production"
+    ```
+    """
+}
+"production"
+
+DEFAULT_LIMIT
+meta {
+    doc: """
+    Default page size (`limit`) used by `collect` and `list-all-*` helpers
+    (`50`).
+
+    **Example**
+
+    ```hot
+    ::baselayer::api/DEFAULT_LIMIT  // 50
+    ```
+    """
+}
+50
+
+MAX_PAGES
+meta {
+    doc: """
+    Safety ceiling on pages followed by `collect-pages` (`1000`).
+
+    **Example**
+
+    ```hot
+    ::baselayer::api/MAX_PAGES  // 1000
+    ```
+    """
+}
+1000
+
+RETRYABLE_STATUSES
+meta {
+    doc: """
+    HTTP status codes considered transient and safe to retry (`408`, `429`,
+    `500`, `502`, `503`, `504`).
+
+    **Example**
+
+    ```hot
+    in(429, ::baselayer::api/RETRYABLE_STATUSES)  // true
+    ```
+    """
+}
+[408, 429, 500, 502, 503, 504]
+
+// ---------------------------------------------------------------------------
+// Internal constants & helpers
+// ---------------------------------------------------------------------------
+
+USER_AGENT
+meta {no-doc: true}
+"hot-dev-baselayer/0.1.0"
+
+SENSITIVE_KEYS
+meta {no-doc: true}
+[
+  "tin",
+  "ein",
+  "ssn",
+  "dob",
+  "taxid",
+  "taxidentificationnumber",
+  "socialsecuritynumber",
+  "dateofbirth",
+  "birthdate",
+  "email",
+  "emailaddress",
+  "secret",
+  "signingsecret",
+  "apikey",
+  "xapikey",
+  "authorization",
+  "token",
+  "downloadurl"
+]
+
+non-blank
+meta {no-doc: true}
+fn (value: Any): Str? {
+  if(is-str(value), if(is-empty(trim(value)), null, trim(value)), null)
+}
+
+header-ci
+meta {no-doc: true}
+fn (headers: Any, name: Str): Str? {
+  h if(is-map(headers), headers, {})
+  wanted lowercase(name)
+  found find-first(keys(h), (k) { eq(lowercase(Str(k)), wanted) })
+  value if(is-null(found), null, get(h, found))
+  cond {
+    is-str(value) => { non-blank(value) }
+    is-int(value) => { Str(value) }
+    => { null }
+  }
+}
+
+strip-trailing-slashes
+meta {no-doc: true}
+fn (url: Str): Str {
+  ::re/replace-all(trim(url), "/+$", "")
+}
+
+is-http-url
+meta {no-doc: true}
+fn (url: Str): Bool {
+  lower lowercase(url)
+  or(starts-with(lower, "https://"), starts-with(lower, "http://"))
+}
+
+// ---------------------------------------------------------------------------
+// Redaction
+// ---------------------------------------------------------------------------
+
+redact-text
+meta {
+    doc: """
+    Mask likely PII in free text: email addresses become `[redacted-email]` and
+    runs of four or more digits (allowing spaces, dots, slashes, and dashes
+    inside, covering TINs, EINs, SSNs, birth dates, and phone numbers) become
+    `[redacted]`. Exposed for testing.
+
+    **Example**
+
+    ```hot
+    ::baselayer::api/redact-text("TIN 12-3456789, ops@acme.com")
+    // "TIN [redacted], [redacted-email]"
+    ```
+    """
+}
+fn (text: Str): Str {
+  text
+    |> ::re/replace-all("[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\\.[A-Za-z]{2,}", "[redacted-email]")
+    |> ::re/replace-all("[0-9][0-9 ./-]{2,}[0-9]", "[redacted]")
+}
+
+is-sensitive-key
+meta {
+    doc: """
+    True for an attribute name matching `SENSITIVE_KEYS` in any casing or
+    separator style (`tin`, `ein`, `ssn`, `dob`, `date_of_birth`, `email`,
+    `x-api-key`, `download_url`, etc.). Exposed for testing.
+
+    **Example**
+
+    ```hot
+    ::baselayer::api/is-sensitive-key("date_of_birth")  // true
+    ::baselayer::api/is-sensitive-key("X-API-Key")      // true
+    ::baselayer::api/is-sensitive-key("name")           // false
+    ```
+    """
+}
+fn (key: Any): Bool {
+  normalized lowercase(Str(key)) |> ::re/replace-all("[-_]", "")
+  in(normalized, SENSITIVE_KEYS)
+}
+
+redact
+meta {
+    doc: """
+    Recursively redact PII and secrets from a decoded error payload: values
+    under sensitive keys become `"[redacted]"` and other string values pass
+    through `redact-text`. Applied to every `HttpError`. Exposed for testing.
+
+    **Example**
+
+    ```hot
+    ::baselayer::api/redact({name: "Acme", tin: "12-3456789", email: "a@b.com"})
+    // {name: "Acme", tin: "[redacted]", email: "[redacted]"}
+    ```
+    """
+}
+fn (value: Any): Any {
+  cond {
+    is-map(value) => {
+      reduce(keys(value), (acc, k) {
+        v get(value, k)
+        assoc(acc, k, if(and(is-sensitive-key(k), is-some(v)), "[redacted]", redact(v)))
+      }, {})
+    }
+
+    is-vec(value) => { map(value, (item) { redact(item) }) }
+    is-str(value) => { redact-text(value) }
+    => { value }
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Errors
+// ---------------------------------------------------------------------------
+
+HttpError
+meta {
+    doc: """
+    A non-2xx Baselayer API response with PII and secrets redacted so it is
+    safe to log.
+
+    - `status`: HTTP status code (e.g. `401`, `404`, `409`, `422`, `429`)
+    - `code`: Baselayer error code when present (e.g. `1`, `6700`, `6701`,
+      `7112`, or string code)
+    - `error-type`: Baselayer `type` field (e.g. `"validation_failed"`,
+      `"resource_not_found"`)
+    - `request-id`: `request_id` from the body or `X-Request-Id` header
+    - `retry-after`: parsed integer seconds from `Retry-After`, else `null`
+    - `message`: one readable, redacted line
+    - `headers`, `body`: response headers and redacted decoded body
+
+    **Example**
+
+    ```hot
+    err-val ::baselayer::api/HttpError(::hot::http/HttpResponse({
+      status: 422,
+      headers: {},
+      body: {type: "validation_failed", code: 7112, message: "The request is invalid."}
+    }))
+    err-val.status  // 422
+    err-val.code    // 7112
+    ```
+    """
+}
+type {
+    status: Int,
+    headers: Map,
+    body: Any,
+    message: Str,
+    code: Any,
+    error-type: Str?,
+    request-id: Str?,
+    retry-after: Int?
+}
+
+parse-int
+meta {
+    doc: """
+    Parse an `Int` from an `Int` or decimal-digit `Str`; returns `null` for
+    anything else without throwing. Exposed for testing.
+
+    **Example**
+
+    ```hot
+    ::baselayer::api/parse-int("30")    // 30
+    ::baselayer::api/parse-int("later") // null
+    ```
+    """
+}
+fn (value: Any): Int? {
+  cond {
+    is-int(value) => { value }
+    not(is-str(value)) => { null }
+    ::re/is-match(trim(value), "^-?[0-9]{1,15}$") => { Int(trim(value)) }
+    => { null }
+  }
+}
+
+decode-body
+meta {no-doc: true}
+fn (body: Any): Any {
+  cond {
+    is-bytes(body) => {
+      text Str(body)
+      parsed from-json(text)
+      if(is-err(parsed), text, parsed)
+    }
+
+    is-str(body) => {
+      trimmed trim(body)
+      cond {
+        or(starts-with(trimmed, "{"), starts-with(trimmed, "[")) => {
+          parsed from-json(trimmed)
+          if(is-err(parsed), body, parsed)
+        }
+        => { body }
+      }
+    }
+    => { body }
+  }
+}
+
+describe-detail
+meta {no-doc: true}
+fn (detail: Any): Str? {
+  cond {
+    is-str(detail) => { non-blank(detail) }
+    is-vec(detail) => {
+      parts filter(map(detail, (item) {
+        cond {
+          is-str(item) => { non-blank(item) }
+          is-map(item) => {
+            msg or(non-blank(get(item, "msg")), non-blank(get(item, "message")))
+            loc get(item, "loc")
+            field if(and(is-vec(loc), not(is-empty(loc))), Str(last(loc)), non-blank(get(item, "param")))
+            cond {
+              and(is-some(msg), is-some(field)) => { `${msg} (${field})` }
+              is-some(msg) => { msg }
+              => { null }
+            }
+          }
+          => { null }
+        }
+      }), is-some)
+      if(is-empty(parts), null, join(parts, "; "))
+    }
+    => { null }
+  }
+}
+
+error-message
+meta {
+    doc: """
+    Build a concise, PII-redacted single-line message for a non-2xx Baselayer
+    response. Supports Baselayer's `{type, code, message}` envelope, nested
+    `{error: {message, param}}`, `{errors: [...]}`, `{detail: ...}`, and plain
+    text bodies. Exposed for testing.
+
+    **Example**
+
+    ```hot
+    ::baselayer::api/error-message(404, {type: "resource_not_found", code: 1, message: "Could not locate the resource."})
+    // "baselayer: HTTP 404: Could not locate the resource."
+    ```
+    """
+}
+fn (status: Int, body: Any): Str {
+  nested if(and(is-map(body), is-map(get(body, "error"))), get(body, "error"), null)
+  top-msg if(is-map(body), non-blank(get(body, "message")), null)
+  nested-msg if(is-map(nested), non-blank(get(nested, "message")), null)
+  nested-param if(is-map(nested), non-blank(get(nested, "param")), null)
+  errors-desc if(is-map(body), describe-detail(get(body, "errors")), null)
+  detail-desc if(is-map(body), describe-detail(get(body, "detail")), null)
+  err-str if(and(is-map(body), is-str(get(body, "error"))), non-blank(get(body, "error")), null)
+
+  text cond {
+    is-some(top-msg) => { top-msg }
+    and(is-some(nested-msg), is-some(nested-param)) => { `${nested-msg} (${nested-param})` }
+    is-some(nested-msg) => { nested-msg }
+    is-some(errors-desc) => { errors-desc }
+    is-some(detail-desc) => { detail-desc }
+    is-some(err-str) => { err-str }
+    and(is-str(body), not(is-empty(trim(or(body, ""))))) => {
+      t trim(body)
+      if(gt(length(t), 200), `${slice(t, 0, 200)}...`, t)
+    }
+    => { "no error details" }
+  }
+
+  `baselayer: HTTP ${status}: ${redact-text(text)}`
+}
+
+HttpResponse -> HttpError
+meta {
+    doc: """
+    Coerce a non-2xx `HttpResponse` into a PII-redacted `HttpError`, decoding
+    any JSON error envelope, extracting `code`, `type`, `request_id`, and
+    parsing `Retry-After`.
+
+    **Example**
+
+    ```hot
+    e ::baselayer::api/HttpError(::hot::http/HttpResponse({status: 429, headers: {"Retry-After": "12"}, body: "Rate limit exceeded"}))
+    e.retry-after  // 12
+    ```
+    """
+}
+fn (response: HttpResponse): HttpError {
+  headers or(response.headers, {})
+  raw-body decode-body(response.body)
+  raw-code cond {
+    not(is-map(raw-body)) => { null }
+    is-some(get(raw-body, "code")) => { get(raw-body, "code") }
+    is-map(get(raw-body, "error")) => { get(get(raw-body, "error"), "code") }
+    => { null }
+  }
+
+  raw-type cond {
+    not(is-map(raw-body)) => { null }
+    is-str(get(raw-body, "type")) => { non-blank(get(raw-body, "type")) }
+    is-map(get(raw-body, "error")) => { non-blank(get(get(raw-body, "error"), "type")) }
+    => { null }
+  }
+
+  raw-req-id or(
+    if(is-map(raw-body), non-blank(get(raw-body, "request_id")), null),
+    header-ci(headers, "x-request-id")
+  )
+
+  body redact(raw-body)
+  HttpError({
+    status: response.status,
+    headers: headers,
+    body: body,
+    message: error-message(response.status, body),
+    code: if(is-str(raw-code), redact-text(raw-code), raw-code),
+    error-type: raw-type,
+    request-id: raw-req-id,
+    retry-after: parse-int(header-ci(headers, "retry-after"))
+  })
+}
+
+plain-error
+meta {no-doc: true}
+fn (error: Result): Any {
+  payload if(is-err(error), err-value(error), error)
+  if(or(is-null(payload), is-str(payload)), payload, untype(payload))
+}
+
+error-status
+meta {
+    doc: """
+    Extract the HTTP status from an `HttpError` (or `Result.Err` wrapping one),
+    or `null` for non-HTTP transport errors.
+
+    **Example**
+
+    ```hot
+    ::baselayer::api/error-status(err({status: 422}))          // 422
+    ::baselayer::api/error-status(err("connection refused"))   // null
+    ```
+    """
+}
+fn (error: Result): Int? {
+  payload plain-error(error)
+  if(is-map(payload), get(payload, "status"), null)
+}
+
+retry-after
+meta {
+    doc: """
+    Extract the `Retry-After` delay in seconds (as `Int?`) from an `HttpError`,
+    a `Result.Err` holding one, an `HttpResponse`, or a headers `Map`. Returns
+    `null` when absent or non-numeric.
+
+    **Example**
+
+    ```hot
+    ::baselayer::api/retry-after({"Retry-After": "15"})       // 15
+    ::baselayer::api/retry-after(err({retry-after: 5}))       // 5
+    ::baselayer::api/retry-after({})                          // null
+    ```
+    """
+}
+fn (source: Result): Int? {
+  payload plain-error(source)
+  cond {
+    not(is-map(payload)) => { null }
+    is-some(get(payload, "retry-after")) => { parse-int(get(payload, "retry-after")) }
+    is-map(get(payload, "headers")) => { parse-int(header-ci(get(payload, "headers"), "retry-after")) }
+    => { parse-int(header-ci(payload, "retry-after")) }
+  }
+}
+
+is-retryable
+meta {
+    doc: """
+    True when a failed call carries a transient HTTP status (`408`, `429`,
+    `500`, `502`, `503`, or `504`).
+
+    **Example**
+
+    ```hot
+    ::baselayer::api/is-retryable(err({status: 429}))  // true
+    ::baselayer::api/is-retryable(err({status: 422}))  // false
+    ```
+    """
+}
+fn (error: Result): Bool {
+  status error-status(error)
+  and(is-some(status), in(status, RETRYABLE_STATUSES))
+}
+
+// ---------------------------------------------------------------------------
+// Auth & credential resolution
+// ---------------------------------------------------------------------------
+
+RequestOptions
+meta {
+    doc: """
+    Per-request options, the optional trailing argument of every API-calling
+    function. A plain Map with the same keys works identically.
+
+    - `api-key`: overrides `baselayer.api.key` for this call (sent in
+      `X-API-Key`). Blank or null is an `Err`, never a fallback to context.
+    - `base-url`: overrides the API root (e.g. a proxy or mock server).
+      Requires `api-key` in the same `opts` so context credentials never leak to
+      a per-call URL.
+    - `env`: optional environment label (`"production"` or `"sandbox"`).
+      Baselayer uses `https://api.baselayer.com` for both; unknown values err.
+    - `prefer`: optional RFC 7240 `Prefer` header (e.g. `"respond-async"`,
+      `"wait=30"`)
+    - `idempotency-key`: optional `Idempotency-Key` header (up to 255 printable
+      characters) for safe retries on `POST` search/verification requests
+    - `accept`: optional `Accept` header override (defaults to
+      `"application/json"`)
+
+    **Example**
+
+    ```hot
+    opts ::baselayer::api/RequestOptions({prefer: "respond-async", idempotency-key: "acct-42"})
+    opts.prefer  // "respond-async"
+    ```
+    """
+}
+type {
+    api-key: Str?,
+    base-url: Str?,
+    env: Str?,
+    prefer: Str?,
+    idempotency-key: Str?,
+    accept: Str?
+}
+
+normalize-base-url
+meta {
+    doc: """
+    Normalize a Baselayer API base URL by trimming whitespace and stripping
+    trailing slashes, defaulting to `BASE_URL` when blank or null. Exposed for
+    testing.
+
+    **Example**
+
+    ```hot
+    ::baselayer::api/normalize-base-url("https://api.baselayer.com/")  // "https://api.baselayer.com"
+    ::baselayer::api/normalize-base-url(null)                          // "https://api.baselayer.com"
+    ```
+    """
+}
+fn (url: Any): Str {
+  cleaned non-blank(url)
+  if(is-null(cleaned), BASE_URL, strip-trailing-slashes(cleaned))
+}
+
+auth-headers
+meta {
+    doc: """
+    Build the Baselayer authentication header map (`{"X-API-Key": api-key}`).
+    Exposed for testing.
+
+    **Example**
+
+    ```hot
+    ::baselayer::api/auth-headers("bl_test_123")  // {"X-API-Key": "bl_test_123"}
+    ```
+    """
+}
+fn (api-key: Str): Map {
+  {"X-API-Key": api-key}
+}
+
+resolve-from
+meta {
+    doc: """
+    Pure credential and request-option resolver: merges `opts` over
+    `ctx-values` (`baselayer.api.key`, `baselayer.base.url`) and defaults,
+    returning `{api-key, base-url, env, prefer, idempotency-key, accept}`.
+
+    Returns an `Err` when:
+    - `api-key` is present in `opts` but blank or null (never falls back to
+      context)
+    - `base-url` is set in `opts` without an `api-key` in `opts` (prevents
+      leaking context credentials to a custom URL)
+    - `base-url` does not start with `http://` or `https://`
+    - `env` is set to an unknown value (only `"production"` and `"sandbox"`)
+    - no API key is available in `opts` or `ctx-values`
+
+    When `opts` provides an `api-key` without `base-url`, `BASE_URL` is used
+    rather than `ctx-values["baselayer.base.url"]` so tenant credentials never
+    mix with context host overrides. Exposed for testing; `resolve` feeds it
+    from context.
+
+    **Example**
+
+    ```hot
+    ::baselayer::api/resolve-from({}, {"baselayer.api.key": "key-ctx"}).base-url
+    // "https://api.baselayer.com"
+
+    is-err(::baselayer::api/resolve-from({base-url: "https://evil.example"}, {"baselayer.api.key": "key-ctx"}))
+    // true
+    ```
+    """
+}
+fn (options: Any, ctx-values: Map): Map {
+  opts if(is-null(options), {}, untype(options))
+  opt-key-present in("api-key", keys(opts))
+  opt-key non-blank(get(opts, "api-key"))
+  ctx-key non-blank(get(ctx-values, "baselayer.api.key"))
+  opt-url non-blank(get(opts, "base-url"))
+  ctx-url non-blank(get(ctx-values, "baselayer.base.url"))
+  opt-env non-blank(get(opts, "env"))
+  env-name if(is-some(opt-env), lowercase(opt-env), DEFAULT_ENV)
+  api-key or(opt-key, ctx-key)
+
+  resolved-url cond {
+    is-some(opt-url) => { strip-trailing-slashes(opt-url) }
+    is-some(opt-key) => { get(ENVIRONMENTS, env-name) }
+    is-some(ctx-url) => { strip-trailing-slashes(ctx-url) }
+    => { get(ENVIRONMENTS, env-name) }
+  }
+
+  cond {
+    and(opt-key-present, is-null(opt-key)) => {
+      err("baselayer: api-key is in the call's opts but is blank or null. Pass a value, or leave api-key out to use baselayer.api.key.")
+    }
+
+    and(is-some(opt-url), is-null(opt-key)) => {
+      err("baselayer: base-url is in the call's opts without api-key. Pass api-key with it. Context credentials are never sent to a per-call URL.")
+    }
+
+    not(in(env-name, keys(ENVIRONMENTS))) => {
+      err(`baselayer: env must be "production" or "sandbox" (got '${opt-env}')`)
+    }
+
+    is-null(api-key) => {
+      err("baselayer: baselayer.api.key is not set. Add your Baselayer API key in Context Variables, or pass {api-key: ...} in the call's opts.")
+    }
+
+    not(is-http-url(resolved-url)) => {
+      err(`baselayer: base-url must start with http:// or https:// (got '${resolved-url}')`)
+    }
+
+    => {
+      {
+        api-key: api-key,
+        base-url: resolved-url,
+        env: env-name,
+        prefer: non-blank(get(opts, "prefer")),
+        idempotency-key: non-blank(get(opts, "idempotency-key")),
+        accept: non-blank(get(opts, "accept"))
+      }
+    }
+  }
+}
+
+resolve
+meta {
+    ctx: {
+        "baselayer.api.key": {required: false},
+        "baselayer.base.url": {required: false, secret: false}
+    },
+    doc: """
+    Resolve credentials and per-call options from `opts` over the `baselayer.*`
+    context variables (see `resolve-from`). Marks every credential secret with
+    `::hot::ctx/mark-secret` and never writes to ctx.
+
+    **Example**
+
+    ```hot
+    creds ::baselayer::api/resolve({api-key: "tenant-key"})
+    creds.base-url  // "https://api.baselayer.com"
+    ```
+    """
+}
+fn (options: Any): Map {
+  opts if(is-null(options), {}, untype(options))
+  opt-key non-blank(get(opts, "api-key"))
+  if(is-some(opt-key), ::ctx/mark-secret(opt-key))
+  ctx-key ::ctx/get("baselayer.api.key")
+  if(is-some(non-blank(ctx-key)), ::ctx/mark-secret(ctx-key))
+  resolve-from(opts, {
+    "baselayer.api.key": ctx-key,
+    "baselayer.base.url": ::ctx/get("baselayer.base.url")
+  })
+}
+
+// ---------------------------------------------------------------------------
+// Bodies, queries & path segments
+// ---------------------------------------------------------------------------
+
+compact
+meta {
+    doc: """
+    Drop `null` values recursively from maps and vectors while preserving
+    `false`, `0`, and `""`. Applied to every JSON request body so unset optional
+    fields are never serialized as `null`. Exposed for testing.
+
+    **Example**
+
+    ```hot
+    ::baselayer::api/compact({name: "Acme", tin: null, nested: [{a: false, b: null}]})
+    // {name: "Acme", nested: [{a: false}]}
+    ```
+    """
+}
+fn (value: Any): Any {
+  cond {
+    is-map(value) => {
+      reduce(keys(value), (acc, k) {
+        v get(value, k)
+        if(is-null(v), acc, assoc(acc, k, compact(v)))
+      }, {})
+    }
+
+    is-vec(value) => { map(filter(value, is-some), (item) { compact(item) }) }
+    => { value }
+  }
+}
+
+query-string
+meta {
+    doc: """
+    Build a URL-encoded query string (`?a=1&b=2`) from `params`, dropping
+    `null` values and comma-joining `Vec` values. Returns `""` when no pairs
+    remain. Exposed for testing.
+
+    **Example**
+
+    ```hot
+    ::baselayer::api/query-string({limit: 25, cursor: "abc 123", state: null})
+    // "?limit=25&cursor=abc%20123"
+    ```
+    """
+}
+fn (params: Map): Str {
+  kept filter-vals(untype(params), is-some)
+  pairs map(keys(kept), (k) {
+    v get(kept, k)
+    text if(is-vec(v), join(map(v, (x) { Str(x) }), ","), Str(v))
+    `${::uri/encode(Str(k))}=${::uri/encode(text)}`
+  })
+  if(is-empty(pairs), "", `?${join(pairs, "&")}`)
+}
+
+seg
+meta {
+    doc: """
+    Percent-encode a single URL path segment (such as a search or business ID).
+
+    **Example**
+
+    ```hot
+    ::baselayer::api/seg("srch/1 2")  // "srch%2F1%202"
+    ```
+    """
+}
+fn (id: Any): Str {
+  ::uri/encode(Str(id))
+}
+
+// ---------------------------------------------------------------------------
+// Requests
+// ---------------------------------------------------------------------------
+
+build-request
+meta {
+    doc: """
+    Build (without sending) an `HttpRequest` for a Baselayer API call. `creds`
+    may be either a raw API key `Str` or a resolved options `Map` from
+    `resolve` / `resolve-from` (`{api-key, prefer?, idempotency-key?, accept?}`).
+    Non-empty `Map` bodies are compacted and JSON-encoded; `null` or empty
+    bodies send `""` without `Content-Type`. Exposed for testing.
+
+    **Example**
+
+    ```hot
+    req ::baselayer::api/build-request(
+      "post",
+      "https://api.baselayer.com/searches",
+      {name: "Acme Inc", address: "Austin, TX", tin: null},
+      {api-key: "bl_key", prefer: "respond-async", idempotency-key: "idem-1"}
+    )
+    req.method                   // "POST"
+    get(req.headers, "X-API-Key") // "bl_key"
+    get(req.headers, "Prefer")    // "respond-async"
+    ```
+    """
+}
+fn (method: Str, url: Str, body: Any, creds: Str | Map): HttpRequest {
+  c if(is-map(creds), creds, {api-key: creds})
+  api-key get(c, "api-key")
+  accept or(non-blank(get(c, "accept")), "application/json")
+  prefer non-blank(get(c, "prefer"))
+  idem non-blank(get(c, "idempotency-key"))
+  payload if(is-map(body), compact(untype(body)), null)
+  has-body and(is-map(payload), not(is-empty(payload)))
+
+  base {
+    ...auth-headers(api-key),
+    Accept: accept,
+    User-Agent: USER_AGENT
+  }
+
+  with-prefer if(is-some(prefer), assoc(base, "Prefer", prefer), base)
+  with-idem if(is-some(idem), assoc(with-prefer, "Idempotency-Key", idem), with-prefer)
+  headers if(has-body, assoc(with-idem, "Content-Type", "application/json"), with-idem)
+
+  HttpRequest({
+    method: uppercase(method),
+    url: url,
+    headers: headers,
+    body: if(has-body, to-json(payload), "")
+  })
+}
+
+response-body
+meta {no-doc: true}
+fn (body: Any): Any {
+  cond {
+    and(is-str(body), is-empty(trim(or(body, "")))) => { null }
+    => { body }
+  }
+}
+
+send-raw
+meta {
+    doc: """
+    Send one Baselayer API request and return the full `HttpResponse` on 2xx,
+    or an `Err` holding `HttpError` (or the transport error). Used internally by
+    `send`, `list-page` (to inspect `X-Next-Cursor`), and binary PDF exports.
+
+    **Example**
+
+    ```hot
+    resp ::baselayer::api/send-raw("GET", "/searches", {limit: 10}, null, {})
+    if(is-err(resp), ::baselayer::api/error-status(resp), resp.status)
+    ```
+    """
+}
+fn (method: Str, path: Str, query: Map, body: Any, opts: Map): HttpResponse {
+  creds resolve(opts)
+  cond {
+    is-err(creds) => { creds }
+    => {
+      url `${creds.base-url}${path}${query-string(query)}`
+      response ::hot::http/request(build-request(method, url, body, creds))
+      cond {
+        is-err(response) => { response }
+        is-ok-response(response) => { response }
+        => { err(HttpError(response)) }
+      }
+    }
+  }
+}
+
+send
+meta {
+    doc: """
+    Send one Baselayer API request: `path` is relative to `base-url`, `query`
+    becomes the query string, and a `Map` `body` is compacted and JSON-encoded
+    (`null` sends no body). Returns the decoded response body on 2xx, or an
+    `Err` carrying a PII-redacted `HttpError` (or transport error).
+
+    **Example**
+
+    ```hot
+    search ::baselayer::api/send("GET", "/searches/srch_123", {}, null, {})
+    if(is-err(search), ::baselayer::api/error-status(search), search.state)
+    ```
+    """
+}
+fn (method: Str, path: Str, query: Map, body: Any, opts: Map): Any {
+  response send-raw(method, path, query, body, opts)
+  if(is-err(response), response, response-body(response.body))
+}
+
+call
+meta {
+    doc: """
+    Low-level escape hatch for any Baselayer endpoint not wrapped by a typed
+    helper. `path` is relative to `base-url` (e.g. `"/person_searches"` or
+    `"/lien_searches"`). `params` become the query string for `GET` and `DELETE`
+    and the compacted JSON body for `POST`, `PUT`, and `PATCH`.
+
+    **Example**
+
+    ```hot
+    ::baselayer::api/call("POST", "/person_searches", {first_name: "Jane", last_name: "Doe"})
+    ::baselayer::api/call("GET", "/prefill/businesses", {officer_name: "Jane Doe"}, {api-key: "bl_key"})
+    ```
+    """
+}
+fn
+(method: Str, path: Str): Any {
+  call(method, path, {}, {})
+},
+(method: Str, path: Str, params: Map): Any {
+  call(method, path, params, {})
+},
+(method: Str, path: Str, params: Map, opts: Map): Any {
+  m uppercase(method)
+  in-query or(eq(m, "GET"), eq(m, "DELETE"))
+  send(m, path, if(in-query, params, {}), if(in-query, null, params), opts)
+}
+
+// ---------------------------------------------------------------------------
+// Cursor pagination (X-Next-Cursor / next_cursor)
+// ---------------------------------------------------------------------------
+
+page-items
+meta {
+    doc: """
+    Extract the item vector from a Baselayer list response body: accepts a bare
+    `Vec`, or a `Map` carrying `items`, `data`, `searches`, or `results`.
+    Exposed for testing.
+
+    **Example**
+
+    ```hot
+    ::baselayer::api/page-items([{id: "s1"}])           // [{id: "s1"}]
+    ::baselayer::api/page-items({items: [{id: "s1"}]})  // [{id: "s1"}]
+    ```
+    """
+}
+fn (body: Any): Vec {
+  cond {
+    is-vec(body) => { body }
+    not(is-map(body)) => { [] }
+    is-vec(get(body, "items")) => { get(body, "items") }
+    is-vec(get(body, "data")) => { get(body, "data") }
+    is-vec(get(body, "searches")) => { get(body, "searches") }
+    is-vec(get(body, "results")) => { get(body, "results") }
+    => { [] }
+  }
+}
+
+next-cursor
+meta {
+    doc: """
+    Extract the pagination cursor for the next page from response headers
+    (`X-Next-Cursor`, case-insensitive) or a decoded response body
+    (`next_cursor`, `nextCursor`, or `pagination.next_cursor`). Returns `null`
+    when absent or blank. Exposed for testing.
+
+    **Example**
+
+    ```hot
+    ::baselayer::api/next-cursor({"X-Next-Cursor": "cur_2"}, [])   // "cur_2"
+    ::baselayer::api/next-cursor({}, {next_cursor: "cur_3"})       // "cur_3"
+    ::baselayer::api/next-cursor({}, {items: []})                  // null
+    ```
+    """
+}
+fn (headers: Map, body: Any): Str? {
+  from-header header-ci(headers, "x-next-cursor")
+  pagination if(and(is-map(body), is-map(get(body, "pagination"))), get(body, "pagination"), null)
+  from-body cond {
+    not(is-map(body)) => { null }
+    => {
+      or(
+        non-blank(get(body, "next_cursor")),
+        non-blank(get(body, "nextCursor")),
+        if(is-map(pagination), non-blank(get(pagination, "next_cursor")), null)
+      )
+    }
+  }
+
+  or(from-header, from-body)
+}
+
+validate-list-params
+meta {no-doc: true}
+fn (params: Map): Map {
+  p untype(params)
+  has-cursor is-some(non-blank(get(p, "cursor")))
+  has-offset is-some(get(p, "offset"))
+  cond {
+    and(has-cursor, has-offset) => {
+      err("baselayer: cursor and offset cannot be used simultaneously")
+    }
+    => { p }
+  }
+}
+
+list-page
+meta {
+    doc: """
+    GET one page of a cursor-paginated Baselayer list endpoint. `params` takes
+    `limit` and either `cursor` or `offset` (mutually exclusive) plus any
+    endpoint filters. Returns `{items, next-cursor, has-more, body}` where
+    `next-cursor` is extracted from the `X-Next-Cursor` header or response body.
+
+    **Example**
+
+    ```hot
+    page ::baselayer::api/list-page("/searches", {limit: 20})
+    page.items
+    page.next-cursor
+    ```
+    """
+}
+fn
+(path: Str, params: Map): Map {
+  list-page(path, params, {})
+},
+(path: Str, params: Map, opts: Map): Map {
+  checked validate-list-params(params)
+  cond {
+    is-err(checked) => { checked }
+    => {
+      response send-raw("GET", path, checked, null, opts)
+      cond {
+        is-err(response) => { response }
+        => {
+          body response-body(response.body)
+          cursor next-cursor(or(response.headers, {}), body)
+          {
+            items: page-items(body),
+            next-cursor: cursor,
+            has-more: is-some(cursor),
+            body: body
+          }
+        }
+      }
+    }
+  }
+}
+
+collect-pages-loop
+meta {no-doc: true}
+fn (fetch: Fn, cursor: Str?, limit: Int, pages: Int, acc: Vec): Vec {
+  page fetch(cursor)
+  cond {
+    is-err(page) => { page }
+    => {
+      items if(is-map(page), if(is-vec(get(page, "items")), get(page, "items"), page-items(page)), page-items(page))
+      next if(
+        is-map(page),
+        or(non-blank(get(page, "next-cursor")), next-cursor({}, page)),
+        null
+      )
+
+      combined concat(acc, items)
+      next-count add(pages, 1)
+      cond {
+        gte(length(combined), limit) => { slice(combined, 0, limit) }
+        is-empty(items) => { combined }
+        is-null(next) => { combined }
+        eq(next, cursor) => { combined }
+        gte(next-count, MAX_PAGES) => { combined }
+        => { collect-pages-loop(fetch, next, limit, next-count, combined) }
+      }
+    }
+  }
+}
+
+collect-pages
+meta {
+    doc: """
+    Follow cursor pagination by repeatedly invoking `fetch(cursor)` until
+    `limit` items are collected, `next-cursor` is null, an empty page is
+    returned, a duplicate cursor is encountered, or `MAX_PAGES` is reached.
+    Returns the first `Err` immediately. Pure over a fake fetcher; exposed for
+    testing.
+
+    **Example**
+
+    ```hot
+    ::baselayer::api/collect-pages(
+      (c) { if(is-null(c), {items: [1, 2], next-cursor: "p2"}, {items: [3], next-cursor: null}) },
+      null,
+      10,
+      []
+    )
+    // [1, 2, 3]
+    ```
+    """
+}
+fn (fetch: Fn, cursor: Str?, limit: Int, acc: Vec): Vec {
+  cond {
+    lte(limit, 0) => { [] }
+    gte(length(acc), limit) => { slice(acc, 0, limit) }
+    => { collect-pages-loop(fetch, cursor, limit, 0, acc) }
+  }
+}
+
+collect
+meta {
+    doc: """
+    Collect up to `limit` items from a cursor-paginated Baselayer list endpoint,
+    following `X-Next-Cursor` (or body `next_cursor`) across pages.
+
+    **Example**
+
+    ```hot
+    searches ::baselayer::api/collect("/searches", {limit: 50}, 200)
+    ```
+    """
+}
+fn
+(path: Str, params: Map, limit: Int): Vec {
+  collect(path, params, limit, {})
+},
+(path: Str, params: Map, limit: Int, opts: Map): Vec {
+  checked validate-list-params(params)
+  cond {
+    is-err(checked) => { checked }
+    lte(limit, 0) => { [] }
+    => {
+      page-size or(get(checked, "limit"), min(limit, DEFAULT_LIMIT))
+      start-cursor non-blank(get(checked, "cursor"))
+      base-params delete(delete(checked, "cursor"), "offset")
+      initial-offset get(checked, "offset")
+      collect-pages(
+        (cur) {
+          q cond {
+            is-some(cur) => { {...base-params, limit: page-size, cursor: cur} }
+            is-some(initial-offset) => { {...base-params, limit: page-size, offset: initial-offset} }
+            => { {...base-params, limit: page-size} }
+          }
+
+          list-page(path, q, opts)
+        },
+        start-cursor,
+        limit,
+        []
+      )
+    }
+  }
+}

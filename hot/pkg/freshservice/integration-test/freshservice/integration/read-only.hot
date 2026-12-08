@@ -1,0 +1,53 @@
+::freshservice::integration ns
+meta ["test"]
+
+// =============================================================================
+// Integration smoke tests (live Freshservice REST API v2, read-only)
+// =============================================================================
+// Requires env: FRESHSERVICE_API_KEY plus FRESHSERVICE_DOMAIN (or FRESHSERVICE_BASE_URL).
+// Every test only reads. Without credentials each test records a skip and passes.
+
+::ctx ::freshservice::integration::ctx
+::changes ::freshservice::changes
+::tickets ::freshservice::tickets
+
+test-list-changes
+meta ["test"]
+fn () {
+  cond {
+    not(::ctx/configured()) => { ::ctx/skip("FRESHSERVICE_API_KEY / FRESHSERVICE_DOMAIN not set") }
+    => {
+      page ::changes/list-changes({per_page: 2})
+      assert(is-vec(page.items), "should return a changes array")
+      assert(lte(length(page.items), 2), "per_page caps the page")
+    }
+  }
+}
+
+test-list-tickets
+meta ["test"]
+fn () {
+  cond {
+    not(::ctx/configured()) => { ::ctx/skip("FRESHSERVICE_API_KEY / FRESHSERVICE_DOMAIN not set") }
+    => {
+      page ::tickets/list-tickets({per_page: 2})
+      assert(is-vec(page.items), "should return a tickets array")
+      assert(lte(length(page.items), 2), "per_page caps the page")
+    }
+  }
+}
+
+test-list-itsm-and-directory
+meta ["test"]
+fn () {
+  cond {
+    not(::ctx/configured()) => { ::ctx/skip("FRESHSERVICE_API_KEY / FRESHSERVICE_DOMAIN not set") }
+    => {
+      assert(is-vec(::tickets/list-assets({per_page: 2}).items), "assets list")
+      assert(is-vec(::tickets/list-problems({per_page: 2}).items), "problems list")
+      assert(is-vec(::tickets/list-releases({per_page: 2}).items), "releases list")
+      assert(is-vec(::tickets/list-agents({per_page: 2}).items), "agents list")
+      assert(is-vec(::tickets/list-requesters({per_page: 2}).items), "requesters list")
+    }
+  }
+}

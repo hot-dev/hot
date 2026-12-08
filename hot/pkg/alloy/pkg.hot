@@ -1,0 +1,15 @@
+::hot::pkg ns
+
+hot.pkg.alloy {
+  name: "hot.dev/alloy",
+  version: "0.1.0",
+  hot-min-version: "3.0.2",
+  description: "Alloy Public REST API v1 bindings for Hot. KYC/KYB workflow evaluations, workflow parameter discovery, entities, documents and reviews, multi-entity Journeys orchestration, HMAC-SHA256 webhook verification with replay-window protection and deduplication, and PII-redacted HttpError handling.",
+  author: "Hot Dev",
+  email: "support@hot.dev",
+  license: "Apache-2.0",
+  tags: ["compliance"],
+  deps: {},
+  src-paths: ["src/"],
+  test-paths: ["test/"]
+}

@@ -1,0 +1,59 @@
+::alloy::integration ns
+meta ["test"]
+
+// =============================================================================
+// Integration smoke tests (live Alloy sandbox, read-only)
+// =============================================================================
+// Requires ALLOY_WORKFLOW_TOKEN and ALLOY_WORKFLOW_SECRET (sandbox workflow
+// credentials). Optional: ALLOY_ENV (defaults to "sandbox"), ALLOY_BASE_URL,
+// ALLOY_TEST_EVALUATION_TOKEN, ALLOY_TEST_ENTITY_TOKEN.
+// Every test only reads. Without credentials, each test records a skip and
+// passes.
+
+::ctx ::alloy::integration::ctx
+::entities ::alloy::entities
+::env ::hot::env
+::evaluations ::alloy::evaluations
+
+test-get-parameters
+meta ["test"]
+fn () {
+  cond {
+    not(::ctx/configured()) => { ::ctx/skip("ALLOY_WORKFLOW_TOKEN / ALLOY_WORKFLOW_SECRET not set") }
+    => {
+      params ::evaluations/get-parameters()
+      assert(is-map(params), "get-parameters returns a workflow parameter schema Map")
+    }
+  }
+}
+
+test-optional-evaluation-and-entity-reads
+meta ["test"]
+fn () {
+  cond {
+    not(::ctx/configured()) => { ::ctx/skip("ALLOY_WORKFLOW_TOKEN / ALLOY_WORKFLOW_SECRET not set") }
+    => {
+      eval-tok ::env/get("ALLOY_TEST_EVALUATION_TOKEN", "")
+      entity-tok ::env/get("ALLOY_TEST_ENTITY_TOKEN", "")
+      cond {
+        and(is-empty(eval-tok), is-empty(entity-tok)) => {
+          ::ctx/skip("ALLOY_TEST_EVALUATION_TOKEN / ALLOY_TEST_ENTITY_TOKEN not set")
+        }
+        => {
+          if(not(is-empty(eval-tok)), {
+            ev ::evaluations/get-evaluation(eval-tok)
+            parsed ::evaluations/parse-evaluation(ev)
+            assert-eq(eval-tok, parsed.evaluation-token)
+          })
+
+          if(not(is-empty(entity-tok)), {
+            docs ::entities/list-entity-documents(entity-tok)
+            assert(or(is-vec(docs), is-map(docs)), "list-entity-documents returns JSON")
+          })
+
+          assert(true, "read-only lookups succeeded")
+        }
+      }
+    }
+  }
+}

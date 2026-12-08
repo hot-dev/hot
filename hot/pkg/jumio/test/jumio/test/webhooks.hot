@@ -1,0 +1,262 @@
+::jumio::test::webhooks ns
+meta ["test"]
+
+// Hermetic unit tests for ::jumio::webhooks with independent Python-verified
+// HMAC-SHA256 vectors, regional IP allowlists, shared callback tokens,
+// callbackSentAt replay windows, retrieval host origin checks, and dedupe keys.
+
+::ctx ::hot::ctx
+::jumio ::jumio
+::wh ::jumio::webhooks
+
+SECRET "jumio_relay_secret_key"
+TOKEN "cb_tok_super_secret_42"
+NOW 1780920000
+
+// Independent vectors computed with Python's hmac + hashlib.sha256:
+BODY """{"callbackSentAt":"2026-06-08T12:00:00.776Z","userReference":"user-42","account":{"id":"11111111-1111-1111-1111-111111111111","href":"https://account.amer-1.jumio.ai/api/v1/accounts/11111111-1111-1111-1111-111111111111"},"workflowExecution":{"id":"22222222-2222-2222-2222-222222222222","href":"https://retrieval.amer-1.jumio.ai/api/v1/accounts/11111111-1111-1111-1111-111111111111/workflow-executions/22222222-2222-2222-2222-222222222222","definitionKey":"10011","status":"PROCESSED"}}"""
+SIG "bf3497b5109b7b04229f63dfe4a3891d82a4a77f5a5d31203a8d114e7d087e2d"
+
+UTF8_BODY """{"callbackSentAt":"2026-06-08T12:00:00.000Z","userReference":"josé-日本","account":{"id":"acc-eu-1"},"workflowExecution":{"id":"wf-eu-1","href":"https://retrieval.emea-1.jumio.ai/api/v1/accounts/acc-eu-1/workflow-executions/wf-eu-1","definitionKey":"10013","status":"PROCESSED"}}"""
+UTF8_SIG "fed47e514f6cc5812c19a963b367701a6d739f3d12b4155f5fc934c156167d5f"
+
+// ============================================================================
+// Regional IP allowlists & client IP extraction
+// ============================================================================
+
+test-callback-hosts-and-ip-allowlist
+meta ["test"]
+fn () {
+  assert-eq("callback.amer-1.jumio.ai", ::jumio/CALLBACK_HOSTS.us)
+  assert-eq("callback.emea-1.jumio.ai", ::jumio/CALLBACK_HOSTS.eu)
+  assert-eq("callback.apac-1.jumio.ai", ::jumio/CALLBACK_HOSTS.sg)
+
+  assert(::wh/is-allowed-ip("34.202.241.227", "us"))
+  assert(::wh/is-allowed-ip("34.253.41.236", "eu"))
+  assert(::wh/is-allowed-ip("3.0.109.121", "sg"))
+  assert(::wh/is-allowed-ip("52.209.180.134"), "any region when region is omitted")
+
+  assert(not(::wh/is-allowed-ip("34.202.241.227", "eu")), "US IP rejected for EU region")
+  assert(not(::wh/is-allowed-ip("203.0.113.10", "us")), "unlisted IP rejected")
+  assert(not(::wh/is-allowed-ip("", "us")), "blank IP fails closed")
+  assert(not(::wh/is-allowed-ip("34.202.241.227", "unknown")), "unknown region fails closed")
+
+  assert-eq("34.202.241.227", ::wh/client-ip({remote-ip: "34.202.241.227"}))
+  assert-eq("34.253.41.236", ::wh/client-ip({headers: {"CF-Connecting-IP": "34.253.41.236"}}))
+  assert-eq("3.0.109.121", ::wh/client-ip({headers: {"X-Real-IP": "3.0.109.121"}}))
+  assert-eq("52.8.136.236", ::wh/client-ip({headers: {"X-Forwarded-For": "52.8.136.236, 10.0.0.1"}}))
+  assert(is-null(::wh/client-ip({headers: {}})))
+}
+
+// ============================================================================
+// Constant-time token, HMAC, timestamp freshness, and retrieval URL checks
+// ============================================================================
+
+test-token-and-hmac-verification
+meta ["test"]
+fn () {
+  assert(::wh/verify-callback-token(TOKEN, TOKEN))
+  assert(not(::wh/verify-callback-token("wrong_token", TOKEN)))
+  assert(not(::wh/verify-callback-token(null, TOKEN)))
+  assert(not(::wh/verify-callback-token("", TOKEN)))
+  assert(not(::wh/verify-callback-token(TOKEN, "")), "empty secret fails closed")
+  assert(not(::wh/verify-callback-token(TOKEN, "   ")), "blank secret fails closed")
+
+  assert(::wh/verify-hmac(SIG, BODY, SECRET), "independent Python HMAC vector verifies")
+  assert(::wh/verify-hmac(`sha256=${SIG}`, BODY, SECRET), "sha256= prefix accepted")
+  assert(::wh/verify-hmac(uppercase(SIG), BODY, SECRET), "uppercase hex accepted")
+  assert(::wh/verify-hmac(UTF8_SIG, UTF8_BODY, SECRET), "UTF-8 Str body verifies")
+  assert(::wh/verify-hmac(UTF8_SIG, Bytes(UTF8_BODY), SECRET), "UTF-8 Bytes body verifies")
+
+  tampered replace(BODY, "PROCESSED", "INITIATED")
+  assert(not(::wh/verify-hmac(SIG, tampered, SECRET)), "tampered body fails")
+  assert(not(::wh/verify-hmac(SIG, BODY, "wrong_secret")), "wrong secret fails")
+  assert(not(::wh/verify-hmac("", BODY, SECRET)), "empty signature fails")
+  assert(not(::wh/verify-hmac(SIG, BODY, "")), "empty secret fails closed")
+  assert(not(::wh/verify-hmac(SIG, BODY, "  ")), "blank secret fails closed")
+}
+
+test-timestamp-freshness-and-retrieval-origin
+meta ["test"]
+fn () {
+  assert-eq(NOW, ::wh/parse-callback-timestamp("2026-06-08T12:00:00.776Z"))
+  assert-eq(NOW, ::wh/parse-callback-timestamp("2026-06-08T12:00:00Z"))
+  assert(is-null(::wh/parse-callback-timestamp("not-a-timestamp")))
+  assert(is-null(::wh/parse-callback-timestamp("")))
+  assert(is-null(::wh/parse-callback-timestamp(null)))
+
+  assert(::wh/is-fresh("2026-06-08T12:00:00.776Z", 300, NOW))
+  assert(::wh/is-fresh("2026-06-08T12:00:00.000Z", 300, add(NOW, 300)), "+300s boundary passes")
+  assert(::wh/is-fresh("2026-06-08T12:00:00.000Z", 300, sub(NOW, 300)), "-300s boundary passes")
+  assert(not(::wh/is-fresh("2026-06-08T12:00:00.000Z", 300, add(NOW, 301))), "+301s expired replay rejected")
+  assert(not(::wh/is-fresh("2026-06-08T12:00:00.000Z", 300, sub(NOW, 301))), "-301s far future rejected")
+  assert(not(::wh/is-fresh("2026-06-08T12:00:00.000Z", 0, NOW)), "zero tolerance fails closed")
+  assert(not(::wh/is-fresh(null, 300, NOW)), "missing timestamp fails closed")
+
+  us-href "https://retrieval.amer-1.jumio.ai/api/v1/accounts/acc-1/workflow-executions/wf-1"
+  eu-href "https://retrieval.emea-1.jumio.ai/api/v1/accounts/acc-1/workflow-executions/wf-1"
+  assert(::wh/is-jumio-retrieval-url(us-href, "us"))
+  assert(::wh/is-jumio-retrieval-url(eu-href))
+  assert(not(::wh/is-jumio-retrieval-url(us-href, "eu")), "cross-region href rejected")
+  assert(not(::wh/is-jumio-retrieval-url("https://evil.example.com/api/v1/accounts/acc-1", "us")), "foreign host rejected")
+  assert(not(::wh/is-jumio-retrieval-url("http://retrieval.amer-1.jumio.ai/api/v1/accounts/acc-1", "us")), "http downgrade rejected")
+}
+
+// ============================================================================
+// Request verification (token, IP, HMAC, combined, replay, tamper, fail-closed)
+// ============================================================================
+
+test-verify-request-all-controls
+meta ["test"]
+fn () {
+  // 1. Shared callback token via header, Bearer Authorization, query map, and URL query
+  header-req {headers: {"X-Jumio-Callback-Token": TOKEN}, body-raw: BODY}
+  assert(::wh/verify-request(header-req, {token: TOKEN, region: "us", now: NOW}))
+
+  bearer-req {headers: {Authorization: `Bearer ${TOKEN}`}, body-raw: BODY}
+  assert(::wh/verify-request(bearer-req, {token: TOKEN, region: "us", now: NOW}))
+
+  query-req {headers: {}, query: {token: TOKEN}, body-raw: BODY}
+  assert(::wh/verify-request(query-req, {token: TOKEN, region: "us", now: NOW}))
+
+  url-req {headers: {}, url: `https://myapp.hot.dev/jumio/callback?token=${TOKEN}`, body-raw: BODY}
+  assert(::wh/verify-request(url-req, {token: TOKEN, region: "us", now: NOW}))
+
+  // 2. Official regional IP allowlist and custom allowed-ips
+  ip-req {headers: {"X-Forwarded-For": "34.202.241.227, 10.0.0.1"}, body-raw: BODY}
+  assert(::wh/verify-request(ip-req, {check-ip: true, region: "us", now: NOW}))
+  assert(not(::wh/verify-request(ip-req, {check-ip: true, region: "eu", now: NOW})), "US IP rejected for EU")
+
+  custom-ip-req {remote-ip: "198.51.100.5", headers: {}, body-raw: BODY}
+  assert(::wh/verify-request(custom-ip-req, {allowed-ips: ["198.51.100.5"], now: NOW}))
+
+  // 3. Gateway HMAC over raw body (and body-bytes precedence)
+  hmac-req {headers: {"X-Jumio-Signature": SIG}, body-raw: BODY}
+  assert(::wh/verify-request(hmac-req, {secret: SECRET, region: "us", now: NOW}))
+
+  bytes-req {headers: {"x-jumio-signature": SIG}, body-raw: "ignored", body-bytes: Bytes(BODY)}
+  assert(::wh/verify-request(bytes-req, {secret: SECRET, region: "us", now: NOW}))
+
+  // 4. Combined defense-in-depth (token + IP + HMAC)
+  full-req {
+    remote-ip: "34.202.241.227",
+    headers: {"X-Jumio-Callback-Token": TOKEN, "X-Jumio-Signature": SIG},
+    body-raw: BODY
+  }
+
+  assert(::wh/verify-request(full-req, {token: TOKEN, secret: SECRET, check-ip: true, region: "us", now: NOW}))
+  // Failing any single control rejects the request
+  assert(not(::wh/verify-request({...full-req, remote-ip: "203.0.113.9"}, {token: TOKEN, secret: SECRET, check-ip: true, region: "us", now: NOW})))
+}
+
+test-verify-request-tamper-replay-and-fail-closed
+meta ["test"]
+fn () {
+  base-req {
+    remote-ip: "34.202.241.227",
+    headers: {"X-Jumio-Callback-Token": TOKEN, "X-Jumio-Signature": SIG},
+    body-raw: BODY,
+    body: from-json(BODY)
+  }
+
+  // Fails closed when no verification control is configured
+  assert(not(::wh/verify-request(base-req, {now: NOW})), "unconfigured verifier must fail closed")
+
+  // Blank/null explicit secrets or empty IP list fail closed
+  assert(not(::wh/verify-request(base-req, {token: "", now: NOW})))
+  assert(not(::wh/verify-request(base-req, {token: null, now: NOW})))
+  assert(not(::wh/verify-request(base-req, {secret: "  ", now: NOW})))
+  assert(not(::wh/verify-request(base-req, {allowed-ips: [], now: NOW})))
+
+  // Tampering raw body breaks HMAC even when parsed `body` matches
+  tampered-raw {...base-req, body-raw: replace(BODY, "PROCESSED", "ACQUIRED")}
+  assert(not(::wh/verify-request(tampered-raw, {secret: SECRET, now: NOW})), "tampered raw body fails HMAC")
+
+  // Replay window rejects stale callbackSentAt
+  assert(not(::wh/verify-request(base-req, {token: TOKEN, now: add(NOW, 301)})), "expired callback rejected")
+  assert(not(::wh/verify-request(base-req, {token: TOKEN, tolerance-seconds: 0, now: NOW})), "zero tolerance rejects")
+
+  // Foreign workflowExecution.href rejected (SSRF guard)
+  evil-body replace(BODY, "https://retrieval.amer-1.jumio.ai", "https://evil.example.com")
+  evil-req {headers: {"X-Jumio-Callback-Token": TOKEN}, body-raw: evil-body}
+  assert(not(::wh/verify-request(evil-req, {token: TOKEN, region: "us", now: NOW})), "foreign retrieval href rejected")
+
+  // Missing required account.id or workflowExecution.id rejected
+  missing-ids """{"callbackSentAt":"2026-06-08T12:00:00.000Z","workflowExecution":{"status":"PROCESSED"}}"""
+  assert(not(::wh/verify-request({headers: {"X-Jumio-Callback-Token": TOKEN}, body-raw: missing-ids}, {token: TOKEN, now: NOW})))
+}
+
+// ============================================================================
+// Event normalization, construct-event, ctx integration, and dedupe-key
+// ============================================================================
+
+test-parse-event-construct-event-and-dedupe-key
+meta ["test"]
+fn () {
+  req {headers: {"X-Jumio-Signature": SIG}, body-raw: BODY}
+  ev ::wh/construct-event(req, {secret: SECRET, region: "us", now: NOW})
+  assert-eq("11111111-1111-1111-1111-111111111111", ev.account-id)
+  assert-eq("22222222-2222-2222-2222-222222222222", ev.workflow-execution-id)
+  assert-eq("10011", ev.definition-key)
+  assert-eq("PROCESSED", ev.status)
+  assert-eq("user-42", ev.user-reference)
+  assert-eq("2026-06-08T12:00:00.776Z", ev.callback-sent-at)
+
+  // UTF-8 event parses cleanly via Bytes body
+  eu-ev ::jumio/construct-event({headers: {"X-Jumio-Signature": UTF8_SIG}, body-bytes: Bytes(UTF8_BODY)}, {secret: SECRET, region: "eu", now: NOW})
+  assert-eq("josé-日本", eu-ev.user-reference)
+  assert-eq("acc-eu-1", eu-ev.account-id)
+
+  // Failed verification returns Err
+  assert(is-err(::wh/construct-event({headers: {"X-Jumio-Signature": "0000"}, body-raw: BODY}, {secret: SECRET, now: NOW})))
+
+  // Garbage into parse-event returns safe nulls
+  garbage ::wh/parse-event("not-json")
+  assert(is-null(garbage.account-id))
+  assert(is-null(garbage.workflow-execution-id))
+
+  // Dedupe keys are deterministic, work on both normalized and raw payloads,
+  // and distinguish lifecycle transitions while deduplicating retries
+  key ::wh/dedupe-key(ev)
+  assert-eq("jumio:11111111-1111-1111-1111-111111111111:22222222-2222-2222-2222-222222222222:PROCESSED", key)
+  assert-eq(key, ::jumio/dedupe-key(from-json(BODY)), "raw and normalized share dedupe-key")
+
+  retry-ev {...ev, callback-sent-at: "2026-06-08T12:02:00.000Z"}
+  assert-eq(key, ::wh/dedupe-key(retry-ev), "retry of same status deduplicates")
+
+  acquired-ev {...ev, status: "ACQUIRED"}
+  assert(ne(key, ::wh/dedupe-key(acquired-ev)), "distinct statuses get distinct keys")
+
+  // Fallback hash when IDs are missing
+  fallback ::wh/dedupe-key({userReference: "u1"})
+  assert(starts-with(fallback, "jumio:sha256:"))
+  assert-eq(fallback, ::wh/dedupe-key({userReference: "u1"}))
+}
+
+test-verify-request-uses-ctx-config
+meta ["test"]
+fn () {
+  // Fresh payload at current clock so 1-arity verify-request uses live epoch-seconds
+  now-iso ::hot::time/format(::hot::time/now(), "YYYY-MM-DDTHH:mm:ss[Z]")
+  live-body to-json({
+    callbackSentAt: now-iso,
+    userReference: "live-user",
+    account: {id: "acc-live-1"},
+    workflowExecution: {
+      id: "wf-live-1",
+      href: "https://retrieval.emea-1.jumio.ai/api/v1/accounts/acc-live-1/workflow-executions/wf-live-1",
+      definitionKey: "10011",
+      status: "PROCESSED"
+    }
+  })
+  live-req {headers: {"X-Jumio-Callback-Token": TOKEN}, body-raw: live-body}
+
+  ::ctx/set({"jumio.callback.token": TOKEN, "jumio.region": "eu"})
+  assert(::jumio/verify-request(live-req), "1-arity verify-request reads jumio.callback.token and jumio.region")
+  ev ::jumio/construct-event(live-req)
+  assert-eq("wf-live-1", ev.workflow-execution-id)
+  assert-eq("acc-live-1", ev.account-id)
+
+  ::ctx/set({"jumio.callback.token": null, "jumio.region": null})
+  assert(not(::jumio/verify-request(live-req)), "unconfigured ctx fails closed")
+}

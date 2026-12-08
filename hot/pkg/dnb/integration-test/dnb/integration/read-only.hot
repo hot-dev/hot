@@ -1,0 +1,52 @@
+::dnb::integration ns
+meta ["test"]
+
+// =============================================================================
+// Integration smoke tests (live Dun & Bradstreet Direct+ API, read-only)
+// =============================================================================
+// Set either DNB_ACCESS_TOKEN, or DNB_CLIENT_ID + DNB_CLIENT_SECRET
+// (optional: DNB_BASE_URL, DNB_TOKEN_URL). Without credentials each test
+// records a skip and passes.
+// Run with: hot test -p pkg-integration-dnb
+
+::api ::dnb::api
+::ctx ::dnb::integration::ctx
+::dnb ::dnb
+::entities ::dnb::entities
+
+test-cleanse-match-and-search
+meta ["test"] fn () {
+    cond {
+        not(::ctx/configured()) => { ::ctx/skip("DNB credentials not set") }
+        => {
+            matched ::entities/cleanse-match({
+                name: "Dun & Bradstreet",
+                countryISOAlpha2Code: "US",
+                candidateMaximumQuantity: 3
+            })
+            candidates ::entities/parse-match-candidates(matched)
+            assert(is-vec(candidates), "cleanse-match should return parseable candidates")
+
+            page ::entities/search-criteria({
+                searchTerm: "Dun & Bradstreet",
+                countryISOAlpha2Code: "US",
+                pageSize: 2,
+                pageNumber: 1
+            })
+            assert(is-vec(::api/search-candidates(page)), "search-criteria should return searchCandidates")
+        }
+    }
+}
+
+test-data-blocks-read
+meta ["test"] fn () {
+    cond {
+        not(::ctx/configured()) => { ::ctx/skip("DNB credentials not set") }
+        => {
+            // Dun & Bradstreet's own well-known public D-U-N-S number
+            profile ::entities/get-data-blocks("804735132", [::dnb/DATA_BLOCKS.company-info-l1])
+            assert(is-map(profile), "get-data-blocks should return a response map")
+            assert(is-map(get(profile, "organization")), "get-data-blocks should include organization")
+        }
+    }
+}

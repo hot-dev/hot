@@ -1,0 +1,31 @@
+::alloy::integration::ctx ns
+
+::env ::hot::env
+
+// Settings for the alloy integration suite. Unset environment variables are
+// omitted completely so absent credentials behave as if never configured.
+// Use sandbox workflow credentials (`ALLOY_ENV=sandbox`, the default).
+::hot::ctx/set(filter-vals({
+    "alloy.workflow.token": ::env/get("ALLOY_WORKFLOW_TOKEN", ""),
+    "alloy.workflow.secret": ::env/get("ALLOY_WORKFLOW_SECRET", ""),
+    "alloy.env": ::env/get("ALLOY_ENV", ""),
+    "alloy.base.url": ::env/get("ALLOY_BASE_URL", "")
+}, (v) { not(is-empty(v)) }))
+
+configured
+meta {
+    doc: """True when both `ALLOY_WORKFLOW_TOKEN` and `ALLOY_WORKFLOW_SECRET` are set."""
+}
+fn (): Bool {
+  and(
+    is-some(::hot::ctx/get("alloy.workflow.token")),
+    is-some(::hot::ctx/get("alloy.workflow.secret"))
+  )
+}
+
+skip
+meta {doc: """Record a skip and pass."""}
+fn (why: Str): Bool {
+  println(`alloy integration: ${why} - skipping`)
+  assert(true, `skipped: ${why}`)
+}

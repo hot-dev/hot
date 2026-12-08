@@ -60,6 +60,7 @@ hot.project.hot-dev.deps {
 hot.project.hot-pkg-all.src.paths ["./hot/pkg/hot-std/src"]
 hot.project.hot-pkg-all.test.paths [
     "./hot/pkg/airtable/test",
+    "./hot/pkg/alloy/test",
     "./hot/pkg/anthropic/test",
     "./hot/pkg/atlassian-core/test",
     "./hot/pkg/attio/test",
@@ -74,6 +75,7 @@ hot.project.hot-pkg-all.test.paths [
     "./hot/pkg/aws-sns/test",
     "./hot/pkg/aws-sqs/test",
     "./hot/pkg/bamboohr/test",
+    "./hot/pkg/baselayer/test",
     "./hot/pkg/box/test",
     "./hot/pkg/brave-search/test",
     "./hot/pkg/cal-com/test",
@@ -81,16 +83,19 @@ hot.project.hot-pkg-all.test.paths [
     "./hot/pkg/cipherowl/test",
     "./hot/pkg/cloudflare/test",
     "./hot/pkg/companies-house/test",
+    "./hot/pkg/complyadvantage/test",
     "./hot/pkg/confluence/test",
     "./hot/pkg/congress-gov/test",
     "./hot/pkg/courtlistener/test",
     "./hot/pkg/deepgram/test",
     "./hot/pkg/discord/test",
+    "./hot/pkg/dnb/test",
     "./hot/pkg/docusign/test",
     "./hot/pkg/drata/test",
     "./hot/pkg/dropbox/test",
     "./hot/pkg/ecfr/test",
     "./hot/pkg/elevenlabs/test",
+    "./hot/pkg/elliptic/test",
     "./hot/pkg/eu-sanctions/test",
     "./hot/pkg/exa/test",
     "./hot/pkg/fdic-bankfind/test",
@@ -101,6 +106,7 @@ hot.project.hot-pkg-all.test.paths [
     "./hot/pkg/firecrawl/test",
     "./hot/pkg/flagright/test",
     "./hot/pkg/freshdesk/test",
+    "./hot/pkg/freshservice/test",
     "./hot/pkg/gdelt/test",
     "./hot/pkg/gemini/test",
     "./hot/pkg/github/test",
@@ -122,6 +128,7 @@ hot.project.hot-pkg-all.test.paths [
     "./hot/pkg/intercom/test",
     "./hot/pkg/jira/test",
     "./hot/pkg/json-rpc/test",
+    "./hot/pkg/jumio/test",
     "./hot/pkg/jwt/test",
     "./hot/pkg/legiscan/test",
     "./hot/pkg/libreoffice/test",
@@ -188,6 +195,7 @@ hot.project.hot-pkg-all.test.paths [
     "./hot/pkg/tavily/test",
     "./hot/pkg/telegram/test",
     "./hot/pkg/tesseract/test",
+    "./hot/pkg/trulioo/test",
     "./hot/pkg/twilio/test",
     "./hot/pkg/uk-sanctions/test",
     "./hot/pkg/un-sanctions/test",
@@ -209,6 +217,7 @@ hot.project.hot-pkg-all.resources.paths [
 hot.project.hot-pkg-all.skills.codegen.enabled false
 hot.project.hot-pkg-all.deps {
     "hot.dev/airtable": { "local": "./hot/pkg/airtable" },
+    "hot.dev/alloy": { "local": "./hot/pkg/alloy" },
     "hot.dev/anthropic": { "local": "./hot/pkg/anthropic" },
     "hot.dev/atlassian-core": { "local": "./hot/pkg/atlassian-core" },
     "hot.dev/attio": { "local": "./hot/pkg/attio" },
@@ -223,6 +232,7 @@ hot.project.hot-pkg-all.deps {
     "hot.dev/aws-sns": { "local": "./hot/pkg/aws-sns" },
     "hot.dev/aws-sqs": { "local": "./hot/pkg/aws-sqs" },
     "hot.dev/bamboohr": { "local": "./hot/pkg/bamboohr" },
+    "hot.dev/baselayer": { "local": "./hot/pkg/baselayer" },
     "hot.dev/box": { "local": "./hot/pkg/box" },
     "hot.dev/brave-search": { "local": "./hot/pkg/brave-search" },
     "hot.dev/cal-com": { "local": "./hot/pkg/cal-com" },
@@ -230,16 +240,19 @@ hot.project.hot-pkg-all.deps {
     "hot.dev/cipherowl": { "local": "./hot/pkg/cipherowl" },
     "hot.dev/cloudflare": { "local": "./hot/pkg/cloudflare" },
     "hot.dev/companies-house": { "local": "./hot/pkg/companies-house" },
+    "hot.dev/complyadvantage": { "local": "./hot/pkg/complyadvantage" },
     "hot.dev/confluence": { "local": "./hot/pkg/confluence" },
     "hot.dev/congress-gov": { "local": "./hot/pkg/congress-gov" },
     "hot.dev/courtlistener": { "local": "./hot/pkg/courtlistener" },
     "hot.dev/deepgram": { "local": "./hot/pkg/deepgram" },
     "hot.dev/discord": { "local": "./hot/pkg/discord" },
+    "hot.dev/dnb": { "local": "./hot/pkg/dnb" },
     "hot.dev/docusign": { "local": "./hot/pkg/docusign" },
     "hot.dev/drata": { "local": "./hot/pkg/drata" },
     "hot.dev/dropbox": { "local": "./hot/pkg/dropbox" },
     "hot.dev/ecfr": { "local": "./hot/pkg/ecfr" },
     "hot.dev/elevenlabs": { "local": "./hot/pkg/elevenlabs" },
+    "hot.dev/elliptic": { "local": "./hot/pkg/elliptic" },
     "hot.dev/eu-sanctions": { "local": "./hot/pkg/eu-sanctions" },
     "hot.dev/exa": { "local": "./hot/pkg/exa" },
     "hot.dev/fdic-bankfind": { "local": "./hot/pkg/fdic-bankfind" },
@@ -250,6 +263,7 @@ hot.project.hot-pkg-all.deps {
     "hot.dev/firecrawl": { "local": "./hot/pkg/firecrawl" },
     "hot.dev/flagright": { "local": "./hot/pkg/flagright" },
     "hot.dev/freshdesk": { "local": "./hot/pkg/freshdesk" },
+    "hot.dev/freshservice": { "local": "./hot/pkg/freshservice" },
     "hot.dev/gdelt": { "local": "./hot/pkg/gdelt" },
     "hot.dev/gemini": { "local": "./hot/pkg/gemini" },
     "hot.dev/github": { "local": "./hot/pkg/github" },
@@ -270,6 +284,7 @@ hot.project.hot-pkg-all.deps {
     "hot.dev/intercom": { "local": "./hot/pkg/intercom" },
     "hot.dev/jira": { "local": "./hot/pkg/jira" },
     "hot.dev/json-rpc": { "local": "./hot/pkg/json-rpc" },
+    "hot.dev/jumio": { "local": "./hot/pkg/jumio" },
     "hot.dev/jwt": { "local": "./hot/pkg/jwt" },
     "hot.dev/legiscan": { "local": "./hot/pkg/legiscan" },
     "hot.dev/libreoffice": { "local": "./hot/pkg/libreoffice" },
@@ -337,6 +352,7 @@ hot.project.hot-pkg-all.deps {
     "hot.dev/tavily": { "local": "./hot/pkg/tavily" },
     "hot.dev/telegram": { "local": "./hot/pkg/telegram" },
     "hot.dev/tesseract": { "local": "./hot/pkg/tesseract" },
+    "hot.dev/trulioo": { "local": "./hot/pkg/trulioo" },
     "hot.dev/twilio": { "local": "./hot/pkg/twilio" },
     "hot.dev/uk-sanctions": { "local": "./hot/pkg/uk-sanctions" },
     "hot.dev/un-sanctions": { "local": "./hot/pkg/un-sanctions" },
@@ -2228,3 +2244,111 @@ hot.project.pkg-integration-snowflake.deps {
     "hot.dev/jwt": { "local": "./hot/pkg/jwt" },
     "hot.dev/oauth2": { "local": "./hot/pkg/oauth2" }
 }
+
+// Freshservice unit tests (hermetic)
+hot.project.pkg-test-freshservice.src.paths ["./hot/pkg/freshservice/src"]
+hot.project.pkg-test-freshservice.test.paths ["./hot/pkg/freshservice/test"]
+hot.project.pkg-test-freshservice.test.capture true
+hot.project.pkg-test-freshservice.deps {}
+
+// Freshservice integration tests (live; read-only)
+hot.project.pkg-integration-freshservice.src.paths ["./hot/pkg/freshservice/src"]
+hot.project.pkg-integration-freshservice.test.paths ["./hot/pkg/freshservice/integration-test"]
+hot.project.pkg-integration-freshservice.test.capture true
+hot.project.pkg-integration-freshservice.deps {}
+
+// Alloy unit tests (hermetic)
+hot.project.pkg-test-alloy.src.paths ["./hot/pkg/alloy/src"]
+hot.project.pkg-test-alloy.test.paths ["./hot/pkg/alloy/test"]
+hot.project.pkg-test-alloy.test.capture true
+hot.project.pkg-test-alloy.deps {}
+
+// Alloy integration tests (live; read-only)
+hot.project.pkg-integration-alloy.src.paths ["./hot/pkg/alloy/src"]
+hot.project.pkg-integration-alloy.test.paths ["./hot/pkg/alloy/integration-test"]
+hot.project.pkg-integration-alloy.test.capture true
+hot.project.pkg-integration-alloy.deps {}
+
+// Trulioo unit tests (hermetic)
+hot.project.pkg-test-trulioo.src.paths ["./hot/pkg/trulioo/src"]
+hot.project.pkg-test-trulioo.test.paths ["./hot/pkg/trulioo/test"]
+hot.project.pkg-test-trulioo.test.capture true
+hot.project.pkg-test-trulioo.deps {
+    "hot.dev/oauth2": { "local": "./hot/pkg/oauth2" }
+}
+
+// Trulioo integration tests (live; read-only)
+hot.project.pkg-integration-trulioo.src.paths ["./hot/pkg/trulioo/src"]
+hot.project.pkg-integration-trulioo.test.paths ["./hot/pkg/trulioo/integration-test"]
+hot.project.pkg-integration-trulioo.test.capture true
+hot.project.pkg-integration-trulioo.deps {
+    "hot.dev/oauth2": { "local": "./hot/pkg/oauth2" }
+}
+
+// Jumio unit tests (hermetic)
+hot.project.pkg-test-jumio.src.paths ["./hot/pkg/jumio/src"]
+hot.project.pkg-test-jumio.test.paths ["./hot/pkg/jumio/test"]
+hot.project.pkg-test-jumio.test.capture true
+hot.project.pkg-test-jumio.deps {
+    "hot.dev/oauth2": { "local": "./hot/pkg/oauth2" }
+}
+
+// Jumio integration tests (live; read-only)
+hot.project.pkg-integration-jumio.src.paths ["./hot/pkg/jumio/src"]
+hot.project.pkg-integration-jumio.test.paths ["./hot/pkg/jumio/integration-test"]
+hot.project.pkg-integration-jumio.test.capture true
+hot.project.pkg-integration-jumio.deps {
+    "hot.dev/oauth2": { "local": "./hot/pkg/oauth2" }
+}
+
+// Baselayer unit tests (hermetic)
+hot.project.pkg-test-baselayer.src.paths ["./hot/pkg/baselayer/src"]
+hot.project.pkg-test-baselayer.test.paths ["./hot/pkg/baselayer/test"]
+hot.project.pkg-test-baselayer.test.capture true
+hot.project.pkg-test-baselayer.deps {}
+
+// Baselayer integration tests (live; read-only)
+hot.project.pkg-integration-baselayer.src.paths ["./hot/pkg/baselayer/src"]
+hot.project.pkg-integration-baselayer.test.paths ["./hot/pkg/baselayer/integration-test"]
+hot.project.pkg-integration-baselayer.test.capture true
+hot.project.pkg-integration-baselayer.deps {}
+
+// D&B Direct+ unit tests (hermetic)
+hot.project.pkg-test-dnb.src.paths ["./hot/pkg/dnb/src"]
+hot.project.pkg-test-dnb.test.paths ["./hot/pkg/dnb/test"]
+hot.project.pkg-test-dnb.test.capture true
+hot.project.pkg-test-dnb.deps {
+    "hot.dev/oauth2": { "local": "./hot/pkg/oauth2" }
+}
+
+// D&B Direct+ integration tests (live; read-only)
+hot.project.pkg-integration-dnb.src.paths ["./hot/pkg/dnb/src"]
+hot.project.pkg-integration-dnb.test.paths ["./hot/pkg/dnb/integration-test"]
+hot.project.pkg-integration-dnb.test.capture true
+hot.project.pkg-integration-dnb.deps {
+    "hot.dev/oauth2": { "local": "./hot/pkg/oauth2" }
+}
+
+// ComplyAdvantage unit tests (hermetic)
+hot.project.pkg-test-complyadvantage.src.paths ["./hot/pkg/complyadvantage/src"]
+hot.project.pkg-test-complyadvantage.test.paths ["./hot/pkg/complyadvantage/test"]
+hot.project.pkg-test-complyadvantage.test.capture true
+hot.project.pkg-test-complyadvantage.deps {}
+
+// ComplyAdvantage integration tests (live; read-only)
+hot.project.pkg-integration-complyadvantage.src.paths ["./hot/pkg/complyadvantage/src"]
+hot.project.pkg-integration-complyadvantage.test.paths ["./hot/pkg/complyadvantage/integration-test"]
+hot.project.pkg-integration-complyadvantage.test.capture true
+hot.project.pkg-integration-complyadvantage.deps {}
+
+// Elliptic unit tests (hermetic)
+hot.project.pkg-test-elliptic.src.paths ["./hot/pkg/elliptic/src"]
+hot.project.pkg-test-elliptic.test.paths ["./hot/pkg/elliptic/test"]
+hot.project.pkg-test-elliptic.test.capture true
+hot.project.pkg-test-elliptic.deps {}
+
+// Elliptic integration tests (live; read-only)
+hot.project.pkg-integration-elliptic.src.paths ["./hot/pkg/elliptic/src"]
+hot.project.pkg-integration-elliptic.test.paths ["./hot/pkg/elliptic/integration-test"]
+hot.project.pkg-integration-elliptic.test.capture true
+hot.project.pkg-integration-elliptic.deps {}

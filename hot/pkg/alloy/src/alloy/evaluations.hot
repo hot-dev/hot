@@ -1,0 +1,342 @@
+::alloy::evaluations ns
+meta {
+    doc: """
+    Alloy Evaluations and Workflow Parameters (API v1): run workflow
+    evaluations (`POST /evaluations`), inspect or resume an evaluation
+    (`GET /evaluations/{evaluationToken}`, `PATCH /evaluations/{evaluationToken}`),
+    fetch required/optional workflow parameters (`GET /parameters`), list batch
+    evaluations (`GET /batches/{batchToken}/evaluations`), and normalize
+    evaluation responses into a deterministic, PII-free summary with
+    `parse-evaluation`.
+
+    Every API-calling function accepts an optional trailing `opts` Map for
+    per-call credentials (`workflow-token`, `workflow-secret`, `env`,
+    `base-url`, `headers`); see `::alloy::api/resolve`.
+    """
+}
+
+::api ::alloy::api
+
+seg ::alloy::api/seg
+
+is-non-blank
+meta {no-doc: true}
+fn (value: Any): Bool {
+  and(is-str(value), not(is-empty(trim(or(value, "")))))
+}
+
+non-blank
+meta {no-doc: true}
+fn (value: Any): Str? {
+  if(is-str(value), if(is-empty(trim(value)), null, trim(value)), null)
+}
+
+validate-evaluation
+meta {
+    doc: """
+    Compact a `POST /evaluations` payload (dropping `null` fields recursively)
+    and verify that at least one input field is provided. Alloy evaluation
+    schemas are dynamic per workflow; inspect required fields with
+    `get-parameters`. Errors never echo submitted PII. Exposed for testing.
+
+    **Example**
+
+    ```hot
+    ::alloy::evaluations/validate-evaluation({name_first: "Jane", name_last: "Doe", birth_date: null})
+    // {name_first: "Jane", name_last: "Doe"}
+    ```
+    """
+}
+fn (params: Map): Map {
+  body ::api/compact(untype(params))
+  cond {
+    is-empty(body) => {
+      err("alloy: evaluation body must contain at least one non-null attribute")
+    }
+    => { body }
+  }
+}
+
+create-evaluation
+meta {
+    doc: """
+    `POST /evaluations` — Run a workflow evaluation for a person or business
+    entity. Input attributes depend on the authenticated workflow's configured
+    data services (call `get-parameters` to inspect required and optional
+    fields). Pass optional Alloy headers such as `alloy-entity-token`,
+    `alloy-external-entity-id`, `alloy-workflow-token`, or `alloy-sandbox` via
+    `opts.headers`.
+
+    **Example**
+
+    ```hot
+    eval ::alloy::evaluations/create-evaluation({
+      name_first: "Jane",
+      name_last: "Doe",
+      email_address: "jane@example.com",
+      address_line_1: "123 Main St",
+      address_city: "New York",
+      address_state: "NY",
+      address_postal_code: "10001",
+      address_country_code: "US"
+    })
+    ::alloy::evaluations/parse-evaluation(eval).normalized-outcome
+    ```
+    """
+}
+fn
+(body: Map): Map {
+  create-evaluation(body, {})
+},
+(body: Map, opts: Map): Map {
+  cleaned validate-evaluation(body)
+  if(is-err(cleaned), cleaned, ::api/send("POST", "/evaluations", {}, cleaned, opts))
+}
+
+get-evaluation
+meta {
+    doc: """
+    `GET /evaluations/{evaluationToken}` — Retrieve a single evaluation by its
+    `evaluation_token` (e.g. `S-...` in sandbox or `L-...` / `E-...` in
+    production).
+
+    **Example**
+
+    ```hot
+    eval ::alloy::evaluations/get-evaluation("S-jhJl58RzXTr0c9AoRy7K")
+    ::alloy::evaluations/parse-evaluation(eval)
+    ```
+    """
+}
+fn
+(evaluation-token: Str): Map {
+  get-evaluation(evaluation-token, {})
+},
+(evaluation-token: Str, opts: Map): Map {
+  cond {
+    not(is-non-blank(evaluation-token)) => { err("alloy: evaluation-token must be a non-blank string") }
+    => { ::api/send("GET", `/evaluations/${seg(trim(evaluation-token))}`, {}, null, opts) }
+  }
+}
+
+update-evaluation
+meta {
+    doc: """
+    `PATCH /evaluations/{evaluationToken}` — Resume or update an evaluation
+    awaiting additional parameters. Unset (`null`) fields are dropped before
+    sending.
+
+    **Example**
+
+    ```hot
+    res ::alloy::evaluations/update-evaluation("S-jhJl58RzXTr0c9AoRy7K", {
+      phone_number: "+15125550199"
+    })
+    res.evaluation_token
+    ```
+    """
+}
+fn
+(evaluation-token: Str, body: Map): Map {
+  update-evaluation(evaluation-token, body, {})
+},
+(evaluation-token: Str, body: Map, opts: Map): Map {
+  cleaned validate-evaluation(body)
+  cond {
+    not(is-non-blank(evaluation-token)) => { err("alloy: evaluation-token must be a non-blank string") }
+    is-err(cleaned) => { cleaned }
+    => { ::api/send("PATCH", `/evaluations/${seg(trim(evaluation-token))}`, {}, cleaned, opts) }
+  }
+}
+
+list-evaluations
+meta {
+    doc: """
+    `GET /evaluations` — Send a `GET /evaluations` query with optional `params`
+    (such as `page`, `per_page`, or custom filter keys).
+
+    Note: standard Alloy v1 workflow accounts primarily retrieve evaluations by
+    token (`get-evaluation`), by entity (`::alloy::entities/get-entity-evaluation`
+    or `::alloy::entities/list-entity-evaluations`), by batch
+    (`list-batch-evaluations`), or via Journey Applications
+    (`::alloy::journeys/list-journey-evaluations`), and may return `404`/`405`
+    on bare `GET /evaluations`.
+
+    **Example**
+
+    ```hot
+    res ::alloy::evaluations/list-evaluations({page: 1, per_page: 25})
+    ```
+    """
+}
+fn
+(): Any {
+  list-evaluations({}, {})
+},
+(params: Map): Any {
+  list-evaluations(params, {})
+},
+(params: Map, opts: Map): Any {
+  ::api/send("GET", "/evaluations", params, null, opts)
+}
+
+list-batch-evaluations
+meta {
+    doc: """
+    `GET /batches/{batchToken}/evaluations` — Retrieve one paginated page of
+    evaluations belonging to an Alloy batch (`params`: `page`, `per_page`).
+
+    **Example**
+
+    ```hot
+    page ::alloy::evaluations/list-batch-evaluations("B-batch123", {page: 1, per_page: 100})
+    page.items
+    ```
+    """
+}
+fn
+(batch-token: Str): Map {
+  list-batch-evaluations(batch-token, {}, {})
+},
+(batch-token: Str, params: Map): Map {
+  list-batch-evaluations(batch-token, params, {})
+},
+(batch-token: Str, params: Map, opts: Map): Map {
+  cond {
+    not(is-non-blank(batch-token)) => { err("alloy: batch-token must be a non-blank string") }
+    => { ::api/list-page(`/batches/${seg(trim(batch-token))}/evaluations`, params, "data", opts) }
+  }
+}
+
+get-parameters
+meta {
+    doc: """
+    `GET /parameters` — Retrieve the required and optional input parameters
+    configured for the authenticated Alloy workflow. Read-only and safe for
+    connectivity checks.
+
+    **Example**
+
+    ```hot
+    schema ::alloy::evaluations/get-parameters()
+    schema.required
+    ```
+    """
+}
+fn
+(): Map {
+  get-parameters({})
+},
+(opts: Map): Map {
+  ::api/send("GET", "/parameters", {}, null, opts)
+}
+
+// ---------------------------------------------------------------------------
+// Evaluation normalization
+// ---------------------------------------------------------------------------
+
+normalize-outcome
+meta {
+    doc: """
+    Normalize an Alloy outcome string (e.g. `"Approved"`, `"Manual Review"`,
+    `"Denied"`) into a lowercase snake_case slug (`"approved"`,
+    `"manual_review"`, `"denied"`), or `null` when absent. Exposed for testing.
+
+    **Example**
+
+    ```hot
+    ::alloy::evaluations/normalize-outcome("Manual Review")  // "manual_review"
+    ::alloy::evaluations/normalize-outcome("Approved")  // "approved"
+    ```
+    """
+}
+fn (outcome: Any): Str? {
+  raw non-blank(outcome)
+  cond {
+    is-null(raw) => { null }
+    => {
+      lowercase(raw)
+        |> replace("-", "_")
+        |> replace(" ", "_")
+    }
+  }
+}
+
+parse-evaluation
+meta {
+    doc: """
+    Normalize an Alloy evaluation response into a deterministic, PII-free
+    summary Map: `{evaluation-token, entity-token, parent-entity-token,
+    external-entity-id, application-token, workflow-token, status-code,
+    timestamp, outcome, normalized-outcome, result, score, tags,
+    outcome-reasons, services, warnings, is-approved, is-denied, needs-review,
+    is-terminal}`.
+
+    Tags and service names are sorted for deterministic output, and raw PII
+    containers (`supplied`, `formatted`, `raw_responses`) are excluded. Pure.
+
+    **Example**
+
+    ```hot
+    summary ::alloy::evaluations/parse-evaluation({
+      status_code: 201,
+      evaluation_token: "S-abc123",
+      entity_token: "P-xyz789",
+      summary: {outcome: "Approved", result: "success", score: 0.12, tags: ["KYC Verified", "Low Risk"]}
+    })
+    summary.normalized-outcome  // "approved"
+    summary.is-approved  // true
+    ```
+    """
+}
+fn (evaluation: Any): Map {
+  ev if(is-map(evaluation), untype(evaluation), {})
+  raw-summary get(ev, "summary")
+  summary if(is-map(raw-summary), raw-summary, {})
+
+  outcome or(non-blank(get(summary, "outcome")), non-blank(get(ev, "outcome")))
+  norm normalize-outcome(outcome)
+
+  raw-tags or(get(summary, "tags"), get(ev, "tags"))
+  tags if(is-vec(raw-tags), sort(map(filter(raw-tags, is-some), (t) { Str(t) })), [])
+
+  raw-reasons or(get(summary, "outcome_reasons"), get(ev, "outcome_reasons"))
+  reasons if(is-vec(raw-reasons), raw-reasons, [])
+
+  raw-services get(summary, "services")
+  services cond {
+    is-map(raw-services) => { sort(map(keys(raw-services), (k) { Str(k) })) }
+    is-vec(raw-services) => { sort(map(filter(raw-services, is-some), (s) { Str(s) })) }
+    => { [] }
+  }
+
+  raw-warnings get(ev, "warnings")
+  warnings if(is-vec(raw-warnings), raw-warnings, [])
+
+  is-approved eq(norm, "approved")
+  is-denied or(eq(norm, "denied"), eq(norm, "declined"))
+  needs-review or(eq(norm, "manual_review"), eq(norm, "review"), eq(norm, "pending_review"))
+
+  {
+    evaluation-token: non-blank(get(ev, "evaluation_token")),
+    entity-token: non-blank(get(ev, "entity_token")),
+    parent-entity-token: non-blank(get(ev, "parent_entity_token")),
+    external-entity-id: non-blank(get(ev, "external_entity_id")),
+    application-token: non-blank(get(ev, "application_token")),
+    workflow-token: non-blank(get(ev, "workflow_token")),
+    status-code: ::api/parse-int(get(ev, "status_code")),
+    timestamp: get(ev, "timestamp"),
+    outcome: outcome,
+    normalized-outcome: norm,
+    result: get(summary, "result"),
+    score: get(summary, "score"),
+    tags: tags,
+    outcome-reasons: reasons,
+    services: services,
+    warnings: warnings,
+    is-approved: is-approved,
+    is-denied: is-denied,
+    needs-review: needs-review,
+    is-terminal: or(is-approved, is-denied)
+  }
+}

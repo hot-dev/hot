@@ -1,0 +1,800 @@
+::baselayer::searches ns
+meta {
+    doc: """
+    Baselayer KYB verification searches, entity profiles, standalone IRS TIN
+    validation, OFAC/PEP watchlist screening, and portfolio monitoring.
+
+    **Core waterfall workflow**
+    1. Start a verification with `create-search` (`POST /searches`), passing
+       `{prefer: "respond-async"}` or an `idempotency-key` in trailing `opts`
+       as needed.
+    2. Wait for the `BusinessSearch.completed` webhook (verified with
+       `::baselayer::webhooks/construct-event`) or poll `get-search`
+       (`GET /searches/{id}`) until `is-done` returns `true`.
+    3. Normalize the result into a deterministic, PII-free summary with
+       `parse-search`, optionally fetch the full corporate profile with
+       `get-business`, export a report via `export-search-pdf`, or enroll the
+       search in continuous monitoring with `add-portfolio-item`.
+    """
+}
+
+::api ::baselayer::api
+
+seg ::baselayer::api/seg
+
+// ---------------------------------------------------------------------------
+// Public constants
+// ---------------------------------------------------------------------------
+
+SEARCH_STATES
+meta {
+    doc: """
+    Documented Baselayer business search lifecycle states (`PENDING`,
+    `EXECUTING`, `COMPLETED`, `FAILED`, `CANCELLED`).
+
+    **Example**
+
+    ```hot
+    in("COMPLETED", ::baselayer::searches/SEARCH_STATES)  // true
+    ```
+    """
+}
+["PENDING", "EXECUTING", "COMPLETED", "FAILED", "CANCELLED"]
+
+OPEN_STATES
+meta {
+    doc: """
+    In-flight Baselayer search states (`PENDING`, `EXECUTING`).
+
+    **Example**
+
+    ```hot
+    in("PENDING", ::baselayer::searches/OPEN_STATES)  // true
+    ```
+    """
+}
+["PENDING", "EXECUTING"]
+
+TERMINAL_STATES
+meta {
+    doc: """
+    Terminal Baselayer search states after which a search will no longer
+    transition (`COMPLETED`, `FAILED`, `CANCELLED`).
+
+    **Example**
+
+    ```hot
+    in("COMPLETED", ::baselayer::searches/TERMINAL_STATES)  // true
+    ```
+    """
+}
+["COMPLETED", "FAILED", "CANCELLED"]
+
+// ---------------------------------------------------------------------------
+// Internal helpers
+// ---------------------------------------------------------------------------
+
+non-blank-str
+meta {no-doc: true}
+fn (value: Any): Str? {
+  if(is-str(value), if(is-empty(trim(value)), null, trim(value)), null)
+}
+
+header-ci
+meta {no-doc: true}
+fn (headers: Any, name: Str): Str? {
+  h if(is-map(headers), headers, {})
+  wanted lowercase(name)
+  found find-first(keys(h), (k) { eq(lowercase(Str(k)), wanted) })
+  value if(is-null(found), null, get(h, found))
+  if(is-str(value), non-blank-str(value), null)
+}
+
+normalize-state
+meta {no-doc: true}
+fn (search: Any): Str? {
+  raw if(is-map(search), or(non-blank-str(get(search, "state")), non-blank-str(get(search, "status"))), null)
+  if(is-some(raw), uppercase(raw), null)
+}
+
+// ---------------------------------------------------------------------------
+// Business Searches (/searches)
+// ---------------------------------------------------------------------------
+
+validate-create
+meta {
+    doc: """
+    Validate and compact parameters for `POST /searches`. Accepts either a
+    non-blank `business_token` (from Baselayer autocomplete) or both a non-blank
+    `name` and `address`. Returns an `Err` naming missing fields without echoing
+    any field values or PII. Exposed for testing.
+
+    **Example**
+
+    ```hot
+    ::baselayer::searches/validate-create({
+      name: "Howard Concrete Pumping Co Inc",
+      address: "2327 Hill Church Houston Rd, Canonsburg PA 15317",
+      tin: null
+    })
+    // {name: "Howard Concrete Pumping Co Inc", address: "2327 Hill Church Houston Rd, Canonsburg PA 15317"}
+    ```
+    """
+}
+fn (params: Map): Map {
+  body ::api/compact(untype(params))
+  has-token is-some(non-blank-str(get(body, "business_token")))
+  name non-blank-str(get(body, "name"))
+  address non-blank-str(get(body, "address"))
+  missing cond {
+    has-token => { [] }
+    => {
+      filter([
+        if(is-null(name), "name", null),
+        if(is-null(address), "address", null)
+      ], is-some)
+    }
+  }
+
+  if(
+    is-empty(missing),
+    body,
+    err(`baselayer: create-search requires ${join(missing, " and ")} (or business_token); nothing was sent`)
+  )
+}
+
+create-search
+meta {
+    doc: """
+    POST /searches - Initiate a Baselayer business verification (KYB) search.
+
+    `params` accepts:
+    - `name` (required unless `business_token` is set): legal business name
+    - `address` (required unless `business_token` is set): business address
+      (minimum city and state)
+    - `business_token`: autocomplete business token alternative to name/address
+    - `officer_names`: optional `Vec<Str>` of officer or principal names
+    - `website`: optional business website URL
+    - `tin`: optional Tax Identification Number / EIN (sent in body only; never
+      echoed in errors)
+    - `phone_number`, `email`, `options`: optional matching signals and add-ons
+
+    Pass `{prefer: "respond-async"}` or `{idempotency-key: "..."}` in trailing
+    `opts` to control async execution and safe retries.
+
+    **Example**
+
+    ```hot
+    search ::baselayer::searches/create-search({
+      name: "Howard Concrete Pumping Co Inc",
+      address: "2327 Hill Church Houston Rd, Canonsburg PA 15317",
+      officer_names: ["Frank Howard Jr"]
+    }, {prefer: "respond-async", idempotency-key: "app-42"})
+    search.id
+    ```
+    """
+}
+fn
+(params: Map): Map {
+  create-search(params, {})
+},
+(params: Map, opts: Map): Map {
+  body validate-create(params)
+  if(is-err(body), body, ::api/send("POST", "/searches", {}, body, opts))
+}
+
+get-search
+meta {
+    doc: """
+    GET /searches/{id} - Retrieve the current state and verification payload for
+    a business search by `search_id`.
+
+    **Example**
+
+    ```hot
+    search ::baselayer::searches/get-search("febe48f6-1f57-11ef-8bbf-1edb1b067314")
+    ::baselayer::searches/parse-search(search)
+    ```
+    """
+}
+fn
+(search-id: Str): Map {
+  get-search(search-id, {})
+},
+(search-id: Str, opts: Map): Map {
+  ::api/send("GET", `/searches/${seg(search-id)}`, {}, null, opts)
+}
+
+list-searches
+meta {
+    doc: """
+    GET /searches - List business searches with cursor pagination. `params`
+    supports `limit` and `cursor` (or `offset`, mutually exclusive with
+    `cursor`) plus any endpoint filters. Returns `{items, next-cursor, has-more,
+    body}`.
+
+    **Example**
+
+    ```hot
+    page ::baselayer::searches/list-searches({limit: 20})
+    map(page.items, (s) { s.id })
+    ```
+    """
+}
+fn
+(): Map {
+  list-searches({}, {})
+},
+(params: Map): Map {
+  list-searches(params, {})
+},
+(params: Map, opts: Map): Map {
+  ::api/list-page("/searches", params, opts)
+}
+
+list-all-searches
+meta {
+    doc: """
+    Collect up to `limit` business searches from `GET /searches`, following
+    `X-Next-Cursor` across pages.
+
+    **Example**
+
+    ```hot
+    searches ::baselayer::searches/list-all-searches({}, 100)
+    map(searches, (s) { ::baselayer::searches/parse-search(s) })
+    ```
+    """
+}
+fn
+(params: Map, limit: Int): Vec {
+  ::api/collect("/searches", params, limit, {})
+},
+(params: Map, limit: Int, opts: Map): Vec {
+  ::api/collect("/searches", params, limit, opts)
+}
+
+export-search-pdf
+meta {
+    doc: """
+    POST /searches/{id}/pdf - Export a business search report as PDF. Returns
+    `Bytes` when the response `Content-Type` is `application/pdf` or
+    `application/octet-stream`, or the decoded JSON object when Baselayer
+    returns export metadata / a download URL. Store exported PDFs safely and
+    never log raw binary contents.
+
+    **Example**
+
+    ```hot
+    pdf ::baselayer::searches/export-search-pdf("febe48f6-1f57-11ef-8bbf-1edb1b067314")
+    if(is-bytes(pdf), length(pdf), pdf)
+    ```
+    """
+}
+fn
+(search-id: Str): Any {
+  export-search-pdf(search-id, null, {})
+},
+(search-id: Str, opts: Map): Any {
+  export-search-pdf(search-id, null, opts)
+},
+(search-id: Str, params: Any, opts: Map): Any {
+  merged-opts untype(opts)
+  effective-opts if(
+    is-some(non-blank-str(get(merged-opts, "accept"))),
+    merged-opts,
+    assoc(merged-opts, "accept", "application/pdf, application/json")
+  )
+
+  response ::api/send-raw("POST", `/searches/${seg(search-id)}/pdf`, {}, params, effective-opts)
+  cond {
+    is-err(response) => { response }
+    => {
+      ct lowercase(or(header-ci(response.headers, "content-type"), ""))
+      cond {
+        or(contains(ct, "application/pdf"), contains(ct, "application/octet-stream")) => {
+          or(response.body-bytes, Bytes(""))
+        }
+        => { response.body }
+      }
+    }
+  }
+}
+
+is-done
+meta {
+    doc: """
+    True when a search has reached a terminal state (`COMPLETED`, `FAILED`, or
+    `CANCELLED`). Case-insensitive and accepts either `state` or `status`.
+
+    **Example**
+
+    ```hot
+    ::baselayer::searches/is-done({state: "COMPLETED"})  // true
+    ::baselayer::searches/is-done({state: "PENDING"})    // false
+    ```
+    """
+}
+fn (search: Any): Bool {
+  state normalize-state(search)
+  and(is-some(state), in(state, TERMINAL_STATES))
+}
+
+parse-search
+meta {
+    doc: """
+    Normalize a Baselayer business search payload into a deterministic,
+    PII-free summary record suitable for agent workflows and audit logging:
+
+    - `id`, `state` (uppercase), `done` (`Bool`), `verified` (`Bool?`)
+    - `needs-review` (`Bool`): true when `FAILED`/`CANCELLED`, `verified` is
+      `false`, `tin_matched` is `false`, or `reason_codes` is non-empty
+    - `business-id`, `business-name`, `jurisdiction`, `structure`,
+      `months-in-business`
+    - `name-match`, `address-match`, `tin-matched` (boolean only, never the TIN)
+    - `scores` (sorted by `type`), `reason-codes` (sorted), `warnings`
+    - `registrations-count`, `officers-count`, `addresses-count`
+    - `console-url`, `idempotency-key`
+
+    Never copies raw TINs, SSNs, DOBs, officer personal details, or emails.
+    Pure.
+
+    **Example**
+
+    ```hot
+    summary ::baselayer::searches/parse-search({
+      id: "srch_1",
+      state: "COMPLETED",
+      verified: true,
+      tin_matched: true,
+      reason_codes: [],
+      scores: [{type: "kyb", score: 92.0, rating: "A"}],
+      business: {id: "biz_1", name: "Acme Inc", jurisdiction: "DE"}
+    })
+    summary.business-id   // "biz_1"
+    summary.needs-review  // false
+    ```
+    """
+}
+fn (search: Any): Map {
+  s if(is-map(search), search, {})
+  state normalize-state(s)
+  done and(is-some(state), in(state, TERMINAL_STATES))
+  biz if(is-map(get(s, "business")), get(s, "business"), {})
+  raw-scores if(is-vec(get(s, "scores")), filter(get(s, "scores"), is-map), [])
+  scores sort-by(map(raw-scores, (sc) {
+    {
+      type: get(sc, "type"),
+      score: get(sc, "score"),
+      rating: get(sc, "rating")
+    }
+  }), (sc) { or(get(sc, "type"), "") })
+
+  raw-reasons if(is-vec(get(s, "reason_codes")), filter(get(s, "reason_codes"), is-str), [])
+  reason-codes sort(raw-reasons)
+  raw-warnings if(is-vec(get(s, "warnings")), get(s, "warnings"), [])
+  warnings map(raw-warnings, (w) { if(is-str(w), ::api/redact-text(w), ::api/redact(w)) })
+  registrations if(is-vec(get(biz, "registrations")), get(biz, "registrations"), [])
+  officers if(is-vec(get(biz, "business_officers")), get(biz, "business_officers"), [])
+  addresses if(is-vec(get(biz, "addresses")), get(biz, "addresses"), [])
+  verified get(s, "verified")
+  tin-matched get(s, "tin_matched")
+
+  needs-review or(
+    eq(state, "FAILED"),
+    eq(state, "CANCELLED"),
+    eq(verified, false),
+    eq(tin-matched, false),
+    not(is-empty(reason-codes))
+  )
+
+  {
+    id: or(get(s, "id"), get(s, "search_id")),
+    state: state,
+    done: done,
+    verified: verified,
+    needs-review: needs-review,
+    business-id: or(get(biz, "id"), get(biz, "business_id"), get(s, "business_id")),
+    business-name: get(biz, "name"),
+    jurisdiction: get(biz, "jurisdiction"),
+    structure: get(biz, "structure"),
+    months-in-business: get(biz, "months_in_business"),
+    name-match: get(s, "business_name_match"),
+    address-match: get(s, "business_address_match"),
+    tin-matched: tin-matched,
+    scores: scores,
+    reason-codes: reason-codes,
+    warnings: warnings,
+    registrations-count: length(registrations),
+    officers-count: length(officers),
+    addresses-count: length(addresses),
+    console-url: get(s, "console_url"),
+    idempotency-key: get(s, "idempotency_key")
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Business Entity Profiles (/businesses)
+// ---------------------------------------------------------------------------
+
+get-business
+meta {
+    doc: """
+    GET /businesses/{business_id} - Retrieve the full corporate entity profile
+    using the `business_id` returned by a completed search.
+
+    **Example**
+
+    ```hot
+    biz ::baselayer::searches/get-business("b9c8d7e6-1234-5678-90ab-fedcba098765")
+    biz.name
+    ```
+    """
+}
+fn
+(business-id: Str): Map {
+  get-business(business-id, {})
+},
+(business-id: Str, opts: Map): Map {
+  ::api/send("GET", `/businesses/${seg(business-id)}`, {}, null, opts)
+}
+
+// ---------------------------------------------------------------------------
+// Standalone IRS TIN Verification (/tin_verifications)
+// ---------------------------------------------------------------------------
+
+validate-tin-params
+meta {
+    doc: """
+    Validate and normalize parameters for standalone TIN verification
+    (`POST /tin_verifications`): trims `name`, strips whitespace and dashes from
+    `tin`, and returns an `Err` naming missing fields without ever echoing the
+    TIN value. Exposed for testing.
+
+    **Example**
+
+    ```hot
+    ::baselayer::searches/validate-tin-params("Acme LLC", "12-3456789")
+    // {name: "Acme LLC", tin: "123456789"}
+    ```
+    """
+}
+fn (name: Str, tin: Str): Map {
+  clean-name non-blank-str(name)
+  clean-tin non-blank-str(replace(replace(trim(tin), "-", ""), " ", ""))
+  missing filter([
+    if(is-null(clean-name), "name", null),
+    if(is-null(clean-tin), "tin", null)
+  ], is-some)
+
+  if(
+    is-empty(missing),
+    {name: clean-name, tin: clean-tin},
+    err(`baselayer: verify-tin requires ${join(missing, " and ")}; nothing was sent`)
+  )
+}
+
+verify-tin
+meta {
+    doc: """
+    POST /tin_verifications - Run a standalone real-time IRS TIN/EIN or SSN
+    name-match check without initiating a full KYB business search. Dashes are
+    stripped from `tin` automatically. Supports `idempotency-key` in trailing
+    `opts`.
+
+    **Example**
+
+    ```hot
+    check ::baselayer::searches/verify-tin("Example Business Name", "12-3456789")
+    check.id
+    ```
+    """
+}
+fn
+(name: Str, tin: Str): Map {
+  verify-tin(name, tin, {})
+},
+(name: Str, tin: Str, opts: Map): Map {
+  body validate-tin-params(name, tin)
+  if(is-err(body), body, ::api/send("POST", "/tin_verifications", {}, body, opts))
+}
+
+get-tin-verification
+meta {
+    doc: """
+    GET /tin_verifications/{id} - Retrieve a standalone TIN verification result
+    by ID.
+
+    **Example**
+
+    ```hot
+    check ::baselayer::searches/get-tin-verification("tin_123")
+    check
+    ```
+    """
+}
+fn
+(verification-id: Str): Map {
+  get-tin-verification(verification-id, {})
+},
+(verification-id: Str, opts: Map): Map {
+  ::api/send("GET", `/tin_verifications/${seg(verification-id)}`, {}, null, opts)
+}
+
+// ---------------------------------------------------------------------------
+// Standalone Watchlist Screening (/ofac/searches, /pep/searches)
+// ---------------------------------------------------------------------------
+
+validate-watchlist-params
+meta {no-doc: true}
+fn (op: Str, params: Map): Map {
+  body ::api/compact(untype(params))
+  name non-blank-str(get(body, "name"))
+  if(is-null(name), err(`baselayer: ${op} requires name; nothing was sent`), body)
+}
+
+search-ofac
+meta {
+    doc: """
+    POST /ofac/searches - Run a standalone U.S. Treasury OFAC sanctions check.
+    `params` requires `name` and accepts optional fields such as
+    `similarity_threshold` (e.g. `0.9`).
+
+    **Example**
+
+    ```hot
+    hit ::baselayer::searches/search-ofac({name: "John Smith", similarity_threshold: 0.9})
+    hit
+    ```
+    """
+}
+fn
+(params: Map): Map {
+  search-ofac(params, {})
+},
+(params: Map, opts: Map): Map {
+  body validate-watchlist-params("search-ofac", params)
+  if(is-err(body), body, ::api/send("POST", "/ofac/searches", {}, body, opts))
+}
+
+get-ofac-search
+meta {
+    doc: """
+    GET /ofac/searches/{id} - Retrieve a standalone OFAC sanctions search result
+    by ID.
+
+    **Example**
+
+    ```hot
+    hit ::baselayer::searches/get-ofac-search("ofac_123")
+    hit
+    ```
+    """
+}
+fn
+(search-id: Str): Map {
+  get-ofac-search(search-id, {})
+},
+(search-id: Str, opts: Map): Map {
+  ::api/send("GET", `/ofac/searches/${seg(search-id)}`, {}, null, opts)
+}
+
+search-pep
+meta {
+    doc: """
+    POST /pep/searches - Run a standalone Politically Exposed Persons (PEP)
+    screening check. `params` requires `name`.
+
+    **Example**
+
+    ```hot
+    hit ::baselayer::searches/search-pep({name: "Jane Doe"})
+    hit
+    ```
+    """
+}
+fn
+(params: Map): Map {
+  search-pep(params, {})
+},
+(params: Map, opts: Map): Map {
+  body validate-watchlist-params("search-pep", params)
+  if(is-err(body), body, ::api/send("POST", "/pep/searches", {}, body, opts))
+}
+
+// ---------------------------------------------------------------------------
+// Portfolio Monitoring (/portfolio/items, /portfolio/groups)
+// ---------------------------------------------------------------------------
+
+validate-portfolio-item
+meta {
+    doc: """
+    Validate and compact parameters for `POST /portfolio/items`. Requires
+    `business_search_id` (or `search_id`). Exposed for testing.
+
+    **Example**
+
+    ```hot
+    ::baselayer::searches/validate-portfolio-item({business_search_id: "srch_1", group_id: null})
+    // {business_search_id: "srch_1"}
+    ```
+    """
+}
+fn (params: Map): Map {
+  body ::api/compact(untype(params))
+  id or(non-blank-str(get(body, "business_search_id")), non-blank-str(get(body, "search_id")))
+  if(
+    is-null(id),
+    err("baselayer: add-portfolio-item requires business_search_id; nothing was sent"),
+    body
+  )
+}
+
+add-portfolio-item
+meta {
+    doc: """
+    POST /portfolio/items - Enroll a completed search in Baselayer Portfolio
+    Monitoring for ongoing Secretary of State, lien, bankruptcy, and watchlist
+    change alerts. Pass `business_search_id` (from `create-search`).
+
+    **Example**
+
+    ```hot
+    item ::baselayer::searches/add-portfolio-item({
+      business_search_id: "febe48f6-1f57-11ef-8bbf-1edb1b067314"
+    })
+    item.id
+    ```
+    """
+}
+fn
+(params: Map): Map {
+  add-portfolio-item(params, {})
+},
+(params: Map, opts: Map): Map {
+  body validate-portfolio-item(params)
+  if(is-err(body), body, ::api/send("POST", "/portfolio/items", {}, body, opts))
+}
+
+get-portfolio-item
+meta {
+    doc: """
+    GET /portfolio/items/{item_id} - Retrieve a single portfolio monitoring
+    item by ID.
+
+    **Example**
+
+    ```hot
+    item ::baselayer::searches/get-portfolio-item("item_123")
+    item
+    ```
+    """
+}
+fn
+(item-id: Str): Map {
+  get-portfolio-item(item-id, {})
+},
+(item-id: Str, opts: Map): Map {
+  ::api/send("GET", `/portfolio/items/${seg(item-id)}`, {}, null, opts)
+}
+
+list-portfolio-items
+meta {
+    doc: """
+    GET /portfolio/items - List one page of portfolio monitoring items.
+    Returns `{items, next-cursor, has-more, body}`.
+
+    **Example**
+
+    ```hot
+    page ::baselayer::searches/list-portfolio-items({limit: 25})
+    page.items
+    ```
+    """
+}
+fn
+(): Map {
+  list-portfolio-items({}, {})
+},
+(params: Map): Map {
+  list-portfolio-items(params, {})
+},
+(params: Map, opts: Map): Map {
+  ::api/list-page("/portfolio/items", params, opts)
+}
+
+list-all-portfolio-items
+meta {
+    doc: """
+    Collect up to `limit` portfolio monitoring items from `GET /portfolio/items`
+    following `X-Next-Cursor` across pages.
+
+    **Example**
+
+    ```hot
+    items ::baselayer::searches/list-all-portfolio-items({}, 200)
+    length(items)
+    ```
+    """
+}
+fn
+(params: Map, limit: Int): Vec {
+  ::api/collect("/portfolio/items", params, limit, {})
+},
+(params: Map, limit: Int, opts: Map): Vec {
+  ::api/collect("/portfolio/items", params, limit, opts)
+}
+
+delete-portfolio-item
+meta {
+    doc: """
+    DELETE /portfolio/items/{item_id} - Remove an entity from portfolio
+    monitoring.
+
+    **Example**
+
+    ```hot
+    ::baselayer::searches/delete-portfolio-item("item_123")
+    ```
+    """
+}
+fn
+(item-id: Str): Any {
+  delete-portfolio-item(item-id, {})
+},
+(item-id: Str, opts: Map): Any {
+  ::api/send("DELETE", `/portfolio/items/${seg(item-id)}`, {}, null, opts)
+}
+
+list-portfolio-groups
+meta {
+    doc: """
+    GET /portfolio/groups - List portfolio monitoring groups. Returns `{items,
+    next-cursor, has-more, body}`.
+
+    **Example**
+
+    ```hot
+    groups ::baselayer::searches/list-portfolio-groups({limit: 50})
+    groups.items
+    ```
+    """
+}
+fn
+(): Map {
+  list-portfolio-groups({}, {})
+},
+(params: Map): Map {
+  list-portfolio-groups(params, {})
+},
+(params: Map, opts: Map): Map {
+  ::api/list-page("/portfolio/groups", params, opts)
+}
+
+create-portfolio-group
+meta {
+    doc: """
+    POST /portfolio/groups - Create a portfolio monitoring group (e.g. by risk
+    tier or customer segment). `params` requires `name`.
+
+    **Example**
+
+    ```hot
+    group ::baselayer::searches/create-portfolio-group({name: "High-Volume Merchants"})
+    group.id
+    ```
+    """
+}
+fn
+(params: Map): Map {
+  create-portfolio-group(params, {})
+},
+(params: Map, opts: Map): Map {
+  body ::api/compact(untype(params))
+  cond {
+    is-null(non-blank-str(get(body, "name"))) => {
+      err("baselayer: create-portfolio-group requires name; nothing was sent")
+    }
+    => { ::api/send("POST", "/portfolio/groups", {}, body, opts) }
+  }
+}

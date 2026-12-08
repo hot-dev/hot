@@ -1,0 +1,476 @@
+::baselayer::test ns
+meta ["test"]
+
+::baselayer ::baselayer
+::api ::baselayer::api
+::searches ::baselayer::searches
+
+RequestOptions ::baselayer::api/RequestOptions
+HttpError ::baselayer::api/HttpError
+HttpResponse ::hot::http/HttpResponse
+
+// ============================================================================
+// Auth, environment & credential resolution
+// ============================================================================
+
+CTX {
+  "baselayer.api.key": "bl_ctx_secret_key",
+  "baselayer.base.url": "https://proxy.example.com/"
+}
+
+test-constants-and-reexports
+meta ["test"] fn () {
+  assert-eq("https://api.baselayer.com", ::baselayer/BASE_URL)
+  assert-eq("https://api.baselayer.com", ::baselayer/ENVIRONMENTS.production)
+  assert-eq("https://api.baselayer.com", ::baselayer/ENVIRONMENTS.sandbox)
+  assert-eq("production", ::baselayer/DEFAULT_ENV)
+  assert-eq(50, ::baselayer/DEFAULT_LIMIT)
+  assert(in("PENDING", ::baselayer/OPEN_STATES))
+  assert(in("EXECUTING", ::baselayer/OPEN_STATES))
+  assert(in("COMPLETED", ::baselayer/TERMINAL_STATES))
+  assert(in("FAILED", ::baselayer/TERMINAL_STATES))
+  assert(in("CANCELLED", ::baselayer/TERMINAL_STATES))
+  assert-eq(5, length(::baselayer/SEARCH_STATES))
+  assert(in("BusinessSearch.completed", ::baselayer/WEBHOOK_EVENTS))
+}
+
+test-auth-headers
+meta ["test"] fn () {
+  assert-eq({"X-API-Key": "bl_test_123"}, ::api/auth-headers("bl_test_123"))
+}
+
+test-normalize-base-url
+meta ["test"] fn () {
+  assert-eq("https://api.baselayer.com", ::api/normalize-base-url(null))
+  assert-eq("https://api.baselayer.com", ::api/normalize-base-url("   "))
+  assert-eq("https://api.baselayer.com", ::api/normalize-base-url("https://api.baselayer.com///"))
+  assert-eq("https://proxy.example.com", ::api/normalize-base-url(" https://proxy.example.com/ "))
+}
+
+test-resolve-from-opts-and-ctx
+meta ["test"] fn () {
+  from-ctx ::api/resolve-from({}, CTX)
+  assert-eq("bl_ctx_secret_key", from-ctx.api-key)
+  assert-eq("https://proxy.example.com", from-ctx.base-url, "trailing slash stripped from ctx base URL")
+  assert-eq("production", from-ctx.env)
+
+  default-url ::api/resolve-from({}, {"baselayer.api.key": "bl_ctx"})
+  assert-eq("https://api.baselayer.com", default-url.base-url)
+
+  // Per-call api-key overrides ctx AND resets base-url to default so tenant keys never hit ctx's custom host
+  tenant ::api/resolve-from({api-key: " bl_tenant_b ", env: "Sandbox", prefer: "respond-async", idempotency-key: "idem-1"}, CTX)
+  assert-eq("bl_tenant_b", tenant.api-key)
+  assert-eq("https://api.baselayer.com", tenant.base-url)
+  assert-eq("sandbox", tenant.env)
+  assert-eq("respond-async", tenant.prefer)
+  assert-eq("idem-1", tenant.idempotency-key)
+
+  // Per-call base-url with per-call api-key works and strips trailing slash
+  custom ::api/resolve-from({api-key: "bl_tenant_c", base-url: "https://mock.example.com/api/"}, CTX)
+  assert-eq("bl_tenant_c", custom.api-key)
+  assert-eq("https://mock.example.com/api", custom.base-url)
+}
+
+test-resolve-blank-api-key-never-falls-back-to-ctx
+meta ["test"] fn () {
+  blank ::api/resolve-from({api-key: "  "}, CTX)
+  assert(is-err(blank), "blank api-key must err")
+  assert(contains(Str(err-value(blank)), "api-key"), "error names api-key")
+  assert(is-err(::api/resolve-from({api-key: ""}, CTX)), "empty string errs")
+  assert(is-err(::api/resolve-from({api-key: null}, CTX)), "null api-key errs")
+  assert(is-err(::api/resolve({api-key: ""})), "through resolve")
+
+  // Unset optional fields on RequestOptions are not explicit blank credentials
+  typed ::api/resolve-from(RequestOptions({}), CTX)
+  assert-eq("bl_ctx_secret_key", typed.api-key)
+}
+
+test-resolve-base-url-requires-per-call-credential
+meta ["test"] fn () {
+  leak ::api/resolve-from({base-url: "https://attacker.example.com"}, CTX)
+  assert(is-err(leak), "base-url without per-call api-key must err")
+  assert(contains(Str(err-value(leak)), "base-url"), "error names base-url")
+
+  bad-scheme ::api/resolve-from({api-key: "bl_k", base-url: "ftp://example.com"}, {})
+  assert(is-err(bad-scheme), "non-http(s) base-url errs")
+
+  bad-env ::api/resolve-from({api-key: "bl_k", env: "staging"}, {})
+  assert(is-err(bad-env), "unknown env errs")
+
+  missing ::api/resolve-from({}, {})
+  assert(is-err(missing), "missing api-key errs")
+  assert(contains(Str(err-value(missing)), "baselayer.api.key"), "error names context var")
+}
+
+test-resolve-marks-secret-and-never-writes-ctx
+meta ["test"] fn () {
+  r1 ::api/resolve({api-key: "bl_per_call_1"})
+  assert-eq("bl_per_call_1", r1.api-key)
+  r2 ::api/resolve(RequestOptions({api-key: "bl_per_call_2"}))
+  assert-eq("bl_per_call_2", r2.api-key)
+  assert(is-null(::hot::ctx/get("baselayer.api.key")), "resolve never writes to ctx")
+}
+
+test-wrappers-enforce-opts-before-sending
+meta ["test"] fn () {
+  e1 ::searches/get-search("srch_1", {api-key: ""})
+  assert(is-err(e1), "blank key errs before HTTP")
+  assert(contains(Str(err-value(e1)), "api-key"))
+
+  e2 ::searches/get-business("biz_1", {base-url: "http://127.0.0.1:1"})
+  assert(is-err(e2), "base-url without api-key errs before HTTP")
+  assert(contains(Str(err-value(e2)), "base-url"))
+
+  e3 ::api/send("GET", "/searches", {}, null, RequestOptions({}))
+  assert(is-err(e3), "unset key errs without sending")
+}
+
+// ============================================================================
+// Request, body, query & path building
+// ============================================================================
+
+test-build-request
+meta ["test"] fn () {
+  req ::api/build-request(
+    "post",
+    "https://api.baselayer.com/searches",
+    {name: "Howard Concrete Pumping Co Inc", address: "Canonsburg, PA", tin: null, officer_names: ["Frank Howard Jr", null]},
+    {api-key: "bl_test_abc", prefer: "respond-async", idempotency-key: "idem-42"}
+  )
+  assert-eq("POST", req.method)
+  assert-eq("https://api.baselayer.com/searches", req.url)
+  assert-eq("bl_test_abc", get(req.headers, "X-API-Key"))
+  assert-eq("application/json", get(req.headers, "Accept"))
+  assert-eq("application/json", get(req.headers, "Content-Type"))
+  assert-eq("respond-async", get(req.headers, "Prefer"))
+  assert-eq("idem-42", get(req.headers, "Idempotency-Key"))
+  assert-eq(
+    {name: "Howard Concrete Pumping Co Inc", address: "Canonsburg, PA", officer_names: ["Frank Howard Jr"]},
+    from-json(req.body)
+  )
+
+  // GET with null body omits Content-Type and optional headers
+  get-req ::api/build-request("get", "https://api.baselayer.com/searches/s1", null, "bl_raw_key")
+  assert-eq("GET", get-req.method)
+  assert-eq("bl_raw_key", get(get-req.headers, "X-API-Key"))
+  assert-eq("", get-req.body)
+  assert(is-null(get(get-req.headers, "Content-Type")), "no body means no Content-Type")
+  assert(is-null(get(get-req.headers, "Prefer")))
+  assert(is-null(get(get-req.headers, "Idempotency-Key")))
+
+  // All-null map compacts to empty -> no body sent
+  empty-body-req ::api/build-request("POST", "https://api.baselayer.com/searches/s1/pdf", {template: null}, {api-key: "bl_k", accept: "application/pdf"})
+  assert-eq("", empty-body-req.body)
+  assert-eq("application/pdf", get(empty-body-req.headers, "Accept"))
+  assert(is-null(get(empty-body-req.headers, "Content-Type")))
+}
+
+test-compact
+meta ["test"] fn () {
+  out ::api/compact({
+    keep-false: false,
+    keep-zero: 0,
+    keep-empty: "",
+    drop-null: null,
+    nested: {a: 1, b: null, list: [{x: 2, y: null}, null]}
+  })
+  assert-eq({keep-false: false, keep-zero: 0, keep-empty: "", nested: {a: 1, list: [{x: 2}]}}, out)
+}
+
+test-query-string-and-seg
+meta ["test"] fn () {
+  assert-eq("", ::api/query-string({}))
+  assert-eq("", ::api/query-string({cursor: null, state: null}))
+  assert-eq("?limit=25&cursor=tok%201&states=PENDING%2CCOMPLETED", ::api/query-string({limit: 25, cursor: "tok 1", states: ["PENDING", "COMPLETED"], offset: null}))
+  assert-eq("srch%2F..%2Fwebhooks%201", ::api/seg("srch/../webhooks 1"))
+}
+
+// ============================================================================
+// Errors, retry-after, retryability & PII redaction
+// ============================================================================
+
+test-http-error-standard-and-nested-envelopes
+meta ["test"] fn () {
+  // Standard Baselayer {type, code, message, request_id}
+  e1 HttpError(HttpResponse({
+    status: 422,
+    headers: {},
+    body: {type: "validation_failed", code: 7112, message: "The request is invalid.", request_id: "req_abc"}
+  }))
+  assert-eq(422, e1.status)
+  assert-eq(7112, e1.code)
+  assert-eq("validation_failed", e1.error-type)
+  assert-eq("req_abc", e1.request-id)
+  assert-eq("baselayer: HTTP 422: The request is invalid.", e1.message)
+  assert(not(::api/is-retryable(e1)))
+
+  // Nested {error: {type, code, message, param}}
+  e2 HttpError(HttpResponse({
+    status: 400,
+    headers: {"X-Request-Id": "req_hdr_1"},
+    body: {error: {type: "validation_error", code: "invalid_request_error", message: "Must include city and state.", param: "address"}}
+  }))
+  assert-eq("invalid_request_error", e2.code)
+  assert-eq("validation_error", e2.error-type)
+  assert-eq("req_hdr_1", e2.request-id)
+  assert-eq("baselayer: HTTP 400: Must include city and state. (address)", e2.message)
+
+  // FastAPI/Pydantic {detail: [...]}
+  e3 HttpError(HttpResponse({
+    status: 422,
+    headers: {},
+    body: {detail: [{loc: ["body", "name"], msg: "field required"}]}
+  }))
+  assert-eq("baselayer: HTTP 422: field required (name)", e3.message)
+
+  // Bytes JSON body
+  e4 HttpError(HttpResponse({
+    status: 404,
+    headers: {},
+    body: Bytes("""{"type":"resource_not_found","code":1,"message":"Could not locate the resource."}""")
+  }))
+  assert-eq(1, e4.code)
+  assert-eq("baselayer: HTTP 404: Could not locate the resource.", e4.message)
+}
+
+test-http-error-redacts-pii-and-secrets
+meta ["test"] fn () {
+  e HttpError(HttpResponse({
+    status: 422,
+    headers: {},
+    body: {
+      type: "validation_failed",
+      code: 7112,
+      message: "TIN 12-3456789 and SSN 123-45-6789 for jane.doe@acme.com born 1990-01-31 failed validation",
+      tin: "12-3456789",
+      ein: "987654321",
+      email: "jane.doe@acme.com",
+      officer: {name: "Jane Doe", ssn: "123-45-6789", date_of_birth: "1990-01-31"},
+      download_url: "https://s3.example.com/report.pdf?sig=secret"
+    }
+  }))
+  assert(not(contains(e.message, "3456789")), "no TIN in message")
+  assert(not(contains(e.message, "123-45-6789")), "no SSN in message")
+  assert(not(contains(e.message, "jane.doe@acme.com")), "no email in message")
+  assert(not(contains(e.message, "1990-01-31")), "no DOB in message")
+  assert-eq(7112, e.code, "numeric error code preserved")
+  assert-eq("[redacted]", e.body.tin)
+  assert-eq("[redacted]", e.body.ein)
+  assert-eq("[redacted]", e.body.email)
+  assert-eq("[redacted]", e.body.officer.ssn)
+  assert-eq("[redacted]", e.body.officer.date_of_birth)
+  assert-eq("[redacted]", e.body.download_url)
+  assert-eq("Jane Doe", e.body.officer.name)
+
+  assert(::api/is-sensitive-key("X-API-Key"))
+  assert(::api/is-sensitive-key("date_of_birth"))
+  assert(::api/is-sensitive-key("EIN"))
+  assert(not(::api/is-sensitive-key("jurisdiction")))
+}
+
+test-retry-after-and-retryable-statuses
+meta ["test"] fn () {
+  e429 HttpError(HttpResponse({status: 429, headers: {"Retry-After": "14"}, body: "Too Many Requests"}))
+  assert-eq(14, e429.retry-after)
+  assert-eq(14, ::api/retry-after(e429))
+  assert-eq(14, ::api/retry-after(err(e429)))
+  assert-eq(14, ::api/retry-after({"retry-after": "14"}))
+  assert(is-null(::api/retry-after({"Retry-After": "Wed, 21 Oct 2026 07:28:00 GMT"})))
+  assert(is-null(::api/retry-after(err("connection reset"))))
+
+  // Retryable set: 408, 429, 500, 502, 503, 504
+  assert(::api/is-retryable(err({status: 408})))
+  assert(::api/is-retryable(err(e429)))
+  assert(::api/is-retryable(err({status: 500})))
+  assert(::api/is-retryable(err({status: 502})))
+  assert(::api/is-retryable(err({status: 503})))
+  assert(::api/is-retryable(err({status: 504})))
+
+  // Non-retryable
+  assert(not(::api/is-retryable(err({status: 400}))))
+  assert(not(::api/is-retryable(err({status: 401}))))
+  assert(not(::api/is-retryable(err({status: 404}))))
+  assert(not(::api/is-retryable(err({status: 409}))))
+  assert(not(::api/is-retryable(err({status: 422}))))
+  assert(not(::api/is-retryable(err("timeout"))))
+
+  assert-eq(429, ::api/error-status(err(e429)))
+  assert(is-null(::api/error-status(err("dns failed"))))
+}
+
+// ============================================================================
+// Cursor pagination over fake fetchers
+// ============================================================================
+
+test-page-items-and-next-cursor
+meta ["test"] fn () {
+  assert-eq([{id: "1"}], ::api/page-items([{id: "1"}]))
+  assert-eq([{id: "2"}], ::api/page-items({items: [{id: "2"}]}))
+  assert-eq([{id: "3"}], ::api/page-items({data: [{id: "3"}]}))
+  assert-eq([{id: "4"}], ::api/page-items({searches: [{id: "4"}]}))
+  assert-eq([{id: "5"}], ::api/page-items({results: [{id: "5"}]}))
+  assert-eq([], ::api/page-items({}))
+
+  assert-eq("cur_hdr", ::api/next-cursor({"X-Next-Cursor": "cur_hdr"}, {next_cursor: "cur_body"}))
+  assert-eq("cur_hdr_lc", ::api/next-cursor({"x-next-cursor": "cur_hdr_lc"}, []))
+  assert-eq("cur_body", ::api/next-cursor({}, {next_cursor: "cur_body"}))
+  assert-eq("cur_nested", ::api/next-cursor({}, {pagination: {next_cursor: "cur_nested"}}))
+  assert(is-null(::api/next-cursor({"X-Next-Cursor": "  "}, {items: []})))
+}
+
+cursor-page-for fn (cur: Str?): Map {
+  cond {
+    is-null(cur) => { {items: [{id: "s1"}, {id: "s2"}], next-cursor: "c2"} }
+    eq(cur, "c2") => { {items: [{id: "s3"}, {id: "s4"}], next-cursor: "c3"} }
+    => { {items: [{id: "s5"}], next-cursor: null} }
+  }
+}
+
+test-collect-pages
+meta ["test"] fn () {
+  all ::api/collect-pages(cursor-page-for, null, 100, [])
+  assert-eq(["s1", "s2", "s3", "s4", "s5"], map(all, (x) { x.id }))
+
+  capped ::api/collect-pages(cursor-page-for, null, 3, [])
+  assert-eq(["s1", "s2", "s3"], map(capped, (x) { x.id }))
+
+  assert-eq([], ::api/collect-pages(cursor-page-for, null, 0, []), "zero limit returns empty")
+
+  // Cycle guard stops if server repeats the same cursor
+  cycled ::api/collect-pages((c) { {items: [{id: or(c, "root")}], next-cursor: "stuck"} }, null, 100, [])
+  assert-eq(["root", "stuck"], map(cycled, (x) { x.id }))
+
+  // Empty page stops even if next-cursor is set
+  empty-stop ::api/collect-pages((c) { {items: [], next-cursor: "c_next"} }, null, 100, [])
+  assert-eq([], empty-stop)
+
+  // First Err propagates immediately
+  assert(is-err(::api/collect-pages((c) { err("upstream failed") }, null, 10, [])))
+
+  // Mutual exclusion of cursor and offset checked before sending
+  both ::api/list-page("/searches", {cursor: "c1", offset: 10}, {api-key: "bl_k"})
+  assert(is-err(both))
+  assert(contains(Str(err-value(both)), "cursor"))
+}
+
+// ============================================================================
+// Search validation, parsing & compliance helpers
+// ============================================================================
+
+test-validate-create
+meta ["test"] fn () {
+  ok1 ::searches/validate-create({
+    name: "Howard Concrete Pumping Co Inc",
+    address: "2327 Hill Church Houston Rd, Canonsburg PA 15317",
+    tin: null
+  })
+  assert-eq({name: "Howard Concrete Pumping Co Inc", address: "2327 Hill Church Houston Rd, Canonsburg PA 15317"}, ok1)
+
+  ok2 ::searches/validate-create({business_token: "tok_abc123", website: null})
+  assert-eq({business_token: "tok_abc123"}, ok2)
+
+  missing ::searches/validate-create({tin: "987654321"})
+  assert(is-err(missing), "missing name and address errs")
+  assert(not(contains(Str(err-value(missing)), "987654321")), "error never echoes TIN")
+
+  assert(is-err(::searches/create-search({name: "Acme Only"})), "create-search validates before sending")
+}
+
+test-validate-tin-watchlist-and-portfolio
+meta ["test"] fn () {
+  assert-eq({name: "Acme LLC", tin: "123456789"}, ::searches/validate-tin-params(" Acme LLC ", "12-3456789"))
+
+  bad-tin ::searches/validate-tin-params("  ", "98-7654321")
+  assert(is-err(bad-tin))
+  assert(not(contains(Str(err-value(bad-tin)), "98")), "error never echoes TIN")
+
+  assert(is-err(::searches/verify-tin("Acme", "  ")))
+  assert(is-err(::searches/search-ofac({similarity_threshold: 0.9})))
+  assert(is-err(::searches/search-pep({})))
+  assert(is-err(::searches/add-portfolio-item({group_id: "g1"})))
+  assert-eq({business_search_id: "srch_1"}, ::searches/validate-portfolio-item({business_search_id: "srch_1", group_id: null}))
+  assert(is-err(::searches/create-portfolio-group({description: "no name"})))
+}
+
+SEARCH_FIXTURE {
+  id: "febe48f6-1f57-11ef-8bbf-1edb1b067314",
+  state: "COMPLETED",
+  verified: true,
+  business_name_match: "EXACT",
+  business_address_match: "EXACT",
+  tin_matched: false,
+  tin: "12-3456789",
+  reason_codes: ["SEARCH_ADDRESS_RESIDENTIAL", "ENTITY_AGE_UNDER_90D"],
+  warnings: ["IRS Validation failed for 12-3456789; contact ops@acme.com"],
+  scores: [
+    {type: "risk", score: 93.0, rating: "A"},
+    {type: "kyb", score: 83.0, rating: "B"}
+  ],
+  business: {
+    id: "b9c8d7e6-1234-5678-90ab-fedcba098765",
+    name: "Baselayer Technologies Inc",
+    jurisdiction: "DE",
+    structure: "C_CORPORATION",
+    months_in_business: 48,
+    registrations: [{state: "DE", status: "ACTIVE"}],
+    business_officers: [{name: "Jane Doe", ssn: "123-45-6789", dob: "1990-01-31"}],
+    addresses: [{street: "123 Main St"}]
+  },
+  console_url: "https://console.baselayer.com/business/febe48f6-1f57-11ef-8bbf-1edb1b067314",
+  idempotency_key: "onboarding-42"
+}
+
+test-is-done-and-parse-search
+meta ["test"] fn () {
+  assert(::searches/is-done({state: "COMPLETED"}))
+  assert(::searches/is-done({status: "completed"}))
+  assert(::searches/is-done({state: "FAILED"}))
+  assert(::searches/is-done({state: "CANCELLED"}))
+  assert(not(::searches/is-done({state: "PENDING"})))
+  assert(not(::searches/is-done({state: "EXECUTING"})))
+  assert(not(::searches/is-done({})))
+
+  parsed ::searches/parse-search(SEARCH_FIXTURE)
+  assert-eq("febe48f6-1f57-11ef-8bbf-1edb1b067314", parsed.id)
+  assert-eq("COMPLETED", parsed.state)
+  assert-eq(true, parsed.done)
+  assert-eq(true, parsed.verified)
+  assert-eq(true, parsed.needs-review)
+  assert-eq("b9c8d7e6-1234-5678-90ab-fedcba098765", parsed.business-id)
+  assert-eq("Baselayer Technologies Inc", parsed.business-name)
+  assert-eq("DE", parsed.jurisdiction)
+  assert-eq("C_CORPORATION", parsed.structure)
+  assert-eq(48, parsed.months-in-business)
+  assert-eq("EXACT", parsed.name-match)
+  assert-eq("EXACT", parsed.address-match)
+  assert-eq(false, parsed.tin-matched)
+  assert-eq(["kyb", "risk"], map(parsed.scores, (s) { s.type }), "scores sorted by type")
+  assert-eq(["ENTITY_AGE_UNDER_90D", "SEARCH_ADDRESS_RESIDENTIAL"], parsed.reason-codes, "reason codes sorted")
+  assert-eq(1, parsed.registrations-count)
+  assert-eq(1, parsed.officers-count)
+  assert-eq(1, parsed.addresses-count)
+  assert-eq("onboarding-42", parsed.idempotency-key)
+
+  // Deterministic ordering & zero PII leakage
+  shuffled {...SEARCH_FIXTURE, scores: reverse(SEARCH_FIXTURE.scores), reason_codes: reverse(SEARCH_FIXTURE.reason_codes)}
+  assert-eq(parsed, ::searches/parse-search(shuffled))
+
+  serialized to-json(parsed)
+  assert(not(contains(serialized, "12-3456789")), "no TIN in parsed summary")
+  assert(not(contains(serialized, "123-45-6789")), "no SSN in parsed summary")
+  assert(not(contains(serialized, "1990-01-31")), "no DOB in parsed summary")
+  assert(not(contains(serialized, "ops@acme.com")), "no email in parsed summary")
+
+  // Clean passing search does not need review
+  clean ::searches/parse-search({
+    id: "srch_clean",
+    status: "completed",
+    verified: true,
+    tin_matched: true,
+    reason_codes: [],
+    business: {business_id: "biz_99", name: "Clean Corp"}
+  })
+  assert-eq("COMPLETED", clean.state)
+  assert-eq("biz_99", clean.business-id)
+  assert-eq(false, clean.needs-review)
+}

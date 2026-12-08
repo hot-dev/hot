@@ -1,0 +1,630 @@
+::trulioo::verifications ns
+meta {
+    doc: """
+    Trulioo Normalized API v3 connection, configuration, identity verification
+    (KYC), transaction record retrieval, document downloads, and deterministic
+    result parsing.
+
+    **Endpoints**
+    - `GET /v3/connection/testauthentication` — `test-auth`
+    - `GET /v3/connection/sayhello/{name}` — `say-hello`
+    - `GET /v3/configuration/countrycodes/{packageID}` — `list-country-codes`
+    - `GET /v3/configuration/fields/{packageID}/{countryCode}` — `get-fields`
+    - `GET /v3/configuration/recommendedfields/{packageID}/{countryCode}` — `get-recommended-fields`
+    - `GET /v3/configuration/consents/{packageID}/{countryCode}` — `get-consents`
+    - `GET /v3/configuration/consents/{packageID}/{countryCode}/detail` — `get-detailed-consents`
+    - `GET /v3/configuration/datasources/{packageID}/{countryCode}` — `list-datasources`
+    - `GET /v3/configuration/testentities/{packageID}/{countryCode}` — `list-test-entities`
+    - `POST /v3/verifications/verify` — `verify-identity`
+    - `GET /v3/verifications/transactionrecord/{transactionRecordID}` — `get-transaction-record`
+    - `GET /v3/verifications/transaction/{transactionID}/status` — `get-transaction-status`
+    - `GET /v3/verifications/documentdownload/{transactionRecordID}/{fieldName}` — `download-document`
+
+    Every API-calling function accepts an optional trailing `opts` Map for
+    per-call credentials and region routing (see `::trulioo::api/resolve`).
+    """
+}
+
+::api ::trulioo::api
+
+seg ::trulioo::api/seg
+require-id ::trulioo::api/require-id
+require-country-code ::trulioo::api/require-country-code
+
+// ---------------------------------------------------------------------------
+// Connection
+// ---------------------------------------------------------------------------
+
+test-auth
+meta {
+    doc: """
+    GET /v3/connection/testauthentication - Verify that your Trulioo OAuth 2.0
+    token or credentials are valid before executing verification calls.
+    Returns the authenticated account response on 200 or `Err(HttpError)` on
+    401.
+
+    **Example**
+
+    ```hot
+    auth ::trulioo::verifications/test-auth()
+    is-ok(auth)
+    ```
+    """
+}
+fn
+(): Any {
+  test-auth({})
+},
+(opts: Map): Any {
+  ::api/send("GET", "/connection/testauthentication", {}, null, opts)
+}
+
+say-hello
+meta {
+    doc: """
+    GET /v3/connection/sayhello/{name} - Lightweight connectivity check that
+    echoes a greeting from the Trulioo v3 API.
+
+    **Example**
+
+    ```hot
+    ::trulioo::verifications/say-hello("world")
+    ```
+    """
+}
+fn
+(name: Str): Any {
+  say-hello(name, {})
+},
+(name: Str, opts: Map): Any {
+  clean require-id("name", name)
+  if(is-err(clean), clean, ::api/send("GET", `/connection/sayhello/${seg(clean)}`, {}, null, opts))
+}
+
+// ---------------------------------------------------------------------------
+// Configuration
+// ---------------------------------------------------------------------------
+
+list-country-codes
+meta {
+    doc: """
+    GET /v3/configuration/countrycodes/{packageID} - Retrieve the list of ISO
+    alpha-2 country codes enabled for `package-id`.
+
+    **Example**
+
+    ```hot
+    countries ::trulioo::verifications/list-country-codes("pkg_uuid_here")
+    in("US", countries)
+    ```
+    """
+}
+fn
+(package-id: Str): Any {
+  list-country-codes(package-id, {})
+},
+(package-id: Str, opts: Map): Any {
+  pkg require-id("package-id", package-id)
+  if(is-err(pkg), pkg, ::api/send("GET", `/configuration/countrycodes/${seg(pkg)}`, {}, null, opts))
+}
+
+get-fields
+meta {
+    doc: """
+    GET /v3/configuration/fields/{packageID}/{countryCode} - Retrieve the JSON
+    schema of required and optional identity data fields configured for
+    `package-id` and `country-code` (ISO alpha-2, e.g. `"US"`, `"CA"`, `"GB"`).
+
+    **Example**
+
+    ```hot
+    schema ::trulioo::verifications/get-fields("pkg_uuid_here", "US")
+    schema.properties
+    ```
+    """
+}
+fn
+(package-id: Str, country-code: Str): Map {
+  get-fields(package-id, country-code, {})
+},
+(package-id: Str, country-code: Str, opts: Map): Map {
+  pkg require-id("package-id", package-id)
+  cc require-country-code(country-code)
+  cond {
+    is-err(pkg) => { pkg }
+    is-err(cc) => { cc }
+    => { ::api/send("GET", `/configuration/fields/${seg(pkg)}/${seg(cc)}`, {}, null, opts) }
+  }
+}
+
+get-recommended-fields
+meta {
+    doc: """
+    GET /v3/configuration/recommendedfields/{packageID}/{countryCode} -
+    Retrieve the recommended data fields that maximize match rates for
+    `package-id` and `country-code`.
+
+    **Example**
+
+    ```hot
+    fields ::trulioo::verifications/get-recommended-fields("pkg_uuid_here", "US")
+    fields.properties
+    ```
+    """
+}
+fn
+(package-id: Str, country-code: Str): Map {
+  get-recommended-fields(package-id, country-code, {})
+},
+(package-id: Str, country-code: Str, opts: Map): Map {
+  pkg require-id("package-id", package-id)
+  cc require-country-code(country-code)
+  cond {
+    is-err(pkg) => { pkg }
+    is-err(cc) => { cc }
+    => { ::api/send("GET", `/configuration/recommendedfields/${seg(pkg)}/${seg(cc)}`, {}, null, opts) }
+  }
+}
+
+get-consents
+meta {
+    doc: """
+    GET /v3/configuration/consents/{packageID}/{countryCode} - Retrieve the
+    names of datasources requiring explicit end-user consent in `country-code`
+    (passed in `ConsentForDataSources` when calling `verify-identity`).
+
+    **Example**
+
+    ```hot
+    consents ::trulioo::verifications/get-consents("pkg_uuid_here", "AU")
+    ```
+    """
+}
+fn
+(package-id: Str, country-code: Str): Any {
+  get-consents(package-id, country-code, {})
+},
+(package-id: Str, country-code: Str, opts: Map): Any {
+  pkg require-id("package-id", package-id)
+  cc require-country-code(country-code)
+  cond {
+    is-err(pkg) => { pkg }
+    is-err(cc) => { cc }
+    => { ::api/send("GET", `/configuration/consents/${seg(pkg)}/${seg(cc)}`, {}, null, opts) }
+  }
+}
+
+get-detailed-consents
+meta {
+    doc: """
+    GET /v3/configuration/consents/{packageID}/{countryCode}/detail - Retrieve
+    detailed consent text and legal disclosure requirements for datasources in
+    `country-code`.
+
+    **Example**
+
+    ```hot
+    details ::trulioo::verifications/get-detailed-consents("pkg_uuid_here", "AU")
+    ```
+    """
+}
+fn
+(package-id: Str, country-code: Str): Any {
+  get-detailed-consents(package-id, country-code, {})
+},
+(package-id: Str, country-code: Str, opts: Map): Any {
+  pkg require-id("package-id", package-id)
+  cc require-country-code(country-code)
+  cond {
+    is-err(pkg) => { pkg }
+    is-err(cc) => { cc }
+    => { ::api/send("GET", `/configuration/consents/${seg(pkg)}/${seg(cc)}/detail`, {}, null, opts) }
+  }
+}
+
+list-datasources
+meta {
+    doc: """
+    GET /v3/configuration/datasources/{packageID}/{countryCode} - List active
+    datasources configured for `package-id` and `country-code`.
+
+    **Example**
+
+    ```hot
+    sources ::trulioo::verifications/list-datasources("pkg_uuid_here", "US")
+    ```
+    """
+}
+fn
+(package-id: Str, country-code: Str): Any {
+  list-datasources(package-id, country-code, {})
+},
+(package-id: Str, country-code: Str, opts: Map): Any {
+  pkg require-id("package-id", package-id)
+  cc require-country-code(country-code)
+  cond {
+    is-err(pkg) => { pkg }
+    is-err(cc) => { cc }
+    => { ::api/send("GET", `/configuration/datasources/${seg(pkg)}/${seg(cc)}`, {}, null, opts) }
+  }
+}
+
+list-test-entities
+meta {
+    doc: """
+    GET /v3/configuration/testentities/{packageID}/{countryCode} - Retrieve
+    Trulioo's sandbox/demo test entities for `package-id` and `country-code`.
+
+    **Example**
+
+    ```hot
+    entities ::trulioo::verifications/list-test-entities("pkg_uuid_here", "US")
+    ```
+    """
+}
+fn
+(package-id: Str, country-code: Str): Any {
+  list-test-entities(package-id, country-code, {})
+},
+(package-id: Str, country-code: Str, opts: Map): Any {
+  pkg require-id("package-id", package-id)
+  cc require-country-code(country-code)
+  cond {
+    is-err(pkg) => { pkg }
+    is-err(cc) => { cc }
+    => { ::api/send("GET", `/configuration/testentities/${seg(pkg)}/${seg(cc)}`, {}, null, opts) }
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Identity Verification (KYC)
+// ---------------------------------------------------------------------------
+
+build-verify-payload
+meta {
+    doc: """
+    Build a compacted `POST /v3/verifications/verify` payload from
+    `package-id`, ISO-2 `country-code`, `data-fields` (`PersonInfo`,
+    `Location`, `Communication`, `NationalIds`, etc.), and optional `extra`
+    fields (`VerificationType`, `ConsentForDataSources`, `CallBackUrl`,
+    `CustomerReferenceID`, `VerboseMode`, `CleansedAddress`). Drops all `null`
+    values recursively. Exposed for testing.
+
+    **Example**
+
+    ```hot
+    payload ::trulioo::verifications/build-verify-payload(
+      "pkg_123",
+      "us",
+      {PersonInfo: {FirstGivenName: "John", MiddleName: null, FirstSurName: "Public"}},
+      {VerificationType: "Demo", VerboseMode: false}
+    )
+    payload.CountryCode  // "US"
+    ```
+    """
+}
+fn
+(package-id: Str, country-code: Str, data-fields: Map): Map {
+  build-verify-payload(package-id, country-code, data-fields, {})
+},
+(package-id: Str, country-code: Str, data-fields: Map, extra: Map): Map {
+  pkg require-id("package-id", package-id)
+  cc require-country-code(country-code)
+  cleaned-fields ::api/compact(untype(data-fields))
+  cond {
+    is-err(pkg) => { pkg }
+    is-err(cc) => { cc }
+    or(not(is-map(cleaned-fields)), is-empty(cleaned-fields)) => {
+      err("trulioo: data-fields must be a non-empty Map")
+    }
+    => {
+      ::api/compact({
+        ...untype(extra),
+        PackageId: pkg,
+        CountryCode: cc,
+        DataFields: cleaned-fields
+      })
+    }
+  }
+}
+
+verify-identity
+meta {
+    doc: """
+    POST /v3/verifications/verify - Perform an electronic identity verification
+    (KYC) against Trulioo's normalized data sources.
+
+    `request` accepts Trulioo's verify payload fields (typically built with
+    `build-verify-payload`):
+    - `PackageId`: account package ID (required)
+    - `CountryCode`: ISO alpha-2 country code, e.g. `"US"` (required)
+    - `DataFields`: `{PersonInfo, Location, Communication, NationalIds, Document, ...}` (required)
+    - `VerificationType`: `"Live"` or `"Demo"` (optional)
+    - `ConsentForDataSources`: `Vec<Str>` of consented datasource names (optional)
+    - `CallBackUrl`, `CustomerReferenceID`, `VerboseMode`, `CleansedAddress` (optional)
+
+    Unset `null` fields are recursively compacted before sending. Pass the
+    response to `parse-verification` for a deterministic, PII-free summary.
+
+    **Example**
+
+    ```hot
+    payload ::trulioo::verifications/build-verify-payload("pkg_123", "US", {
+      PersonInfo: {FirstGivenName: "John", FirstSurName: "Public", YearOfBirth: 1980, MonthOfBirth: 1, DayOfBirth: 1},
+      Location: {BuildingNumber: "123", StreetName: "Main", City: "Anytown", StateProvinceCode: "NY", PostalCode: "10001"}
+    }, {VerificationType: "Demo"})
+    res ::trulioo::verifications/verify-identity(payload)
+    ::trulioo::verifications/parse-verification(res)
+    ```
+    """
+}
+fn
+(request: Map): Map {
+  verify-identity(request, {})
+},
+(request: Map, opts: Map): Map {
+  body ::api/compact(untype(request))
+  cond {
+    or(not(is-map(body)), is-empty(body)) => { err("trulioo: verify-identity request must be a non-empty Map") }
+    => { ::api/send("POST", "/verifications/verify", {}, body, opts) }
+  }
+}
+
+get-transaction-record
+meta {
+    doc: """
+    GET /v3/verifications/transactionrecord/{transactionRecordID} - Retrieve a
+    completed or asynchronous verification transaction record by its 36-char
+    GUID (`TransactionRecordID`).
+
+    **Example**
+
+    ```hot
+    record ::trulioo::verifications/get-transaction-record("5f5b4d3a-6c2e-4d8e-9a1f-91d3a0c7b8c2")
+    ::trulioo::verifications/parse-verification(record)
+    ```
+    """
+}
+fn
+(transaction-record-id: Str): Map {
+  get-transaction-record(transaction-record-id, {})
+},
+(transaction-record-id: Str, opts: Map): Map {
+  id require-id("transaction-record-id", transaction-record-id)
+  if(is-err(id), id, ::api/send("GET", `/verifications/transactionrecord/${seg(id)}`, {}, null, opts))
+}
+
+get-transaction-status
+meta {
+    doc: """
+    GET /v3/verifications/transaction/{transactionID}/status - Retrieve the
+    processing status of an asynchronous verification transaction by
+    `TransactionID`.
+
+    **Example**
+
+    ```hot
+    status ::trulioo::verifications/get-transaction-status("5f5b4d3a-6c2e-4d8e-9a1f-91d3a0c7b8c2")
+    status.Status
+    ```
+    """
+}
+fn
+(transaction-id: Str): Map {
+  get-transaction-status(transaction-id, {})
+},
+(transaction-id: Str, opts: Map): Map {
+  id require-id("transaction-id", transaction-id)
+  if(is-err(id), id, ::api/send("GET", `/verifications/transaction/${seg(id)}/status`, {}, null, opts))
+}
+
+download-document
+meta {
+    doc: """
+    GET /v3/verifications/documentdownload/{transactionRecordID}/{fieldName} -
+    Download a document artifact (e.g. `"DocumentFrontImage"`) for a
+    verification transaction as `Bytes`.
+
+    **Example**
+
+    ```hot
+    img ::trulioo::verifications/download-document("5f5b4d3a-6c2e-4d8e-9a1f-91d3a0c7b8c2", "DocumentFrontImage")
+    length(img)
+    ```
+    """
+}
+fn
+(transaction-record-id: Str, field-name: Str): Bytes {
+  download-document(transaction-record-id, field-name, {})
+},
+(transaction-record-id: Str, field-name: Str, opts: Map): Bytes {
+  id require-id("transaction-record-id", transaction-record-id)
+  field require-id("field-name", field-name)
+  cond {
+    is-err(id) => { id }
+    is-err(field) => { field }
+    => { ::api/send-bytes(`/verifications/documentdownload/${seg(id)}/${seg(field)}`, {}, opts) }
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Pure verification response parsing (PII-free, deterministic)
+// ---------------------------------------------------------------------------
+
+field-get
+meta {no-doc: true}
+fn (m: Any, pascal: Str, camel: Str): Any {
+  if(is-map(m), or(get(m, pascal), get(m, camel)), null)
+}
+
+normalize-errors
+meta {no-doc: true}
+fn (source: Str, raw-errors: Any): Vec {
+  cond {
+    not(is-vec(raw-errors)) => { [] }
+    => {
+      filter(map(raw-errors, (e) {
+        cond {
+          is-map(e) => {
+            raw-code field-get(e, "Code", "code")
+            code cond {
+              is-str(raw-code) => { if(is-blank(raw-code), null, trim(raw-code)) }
+              is-int(raw-code) => { Str(raw-code) }
+              => { null }
+            }
+
+            raw-msg field-get(e, "Message", "message")
+            msg if(and(is-str(raw-msg), not(is-blank(raw-msg))), ::api/redact-text(trim(raw-msg)), null)
+            if(and(is-null(code), is-null(msg)), null, {source: source, code: code, message: msg})
+          }
+
+          and(is-str(e), not(is-blank(e))) => {
+            {source: source, code: null, message: ::api/redact-text(trim(e))}
+          }
+          => { null }
+        }
+      }), is-some)
+    }
+  }
+}
+
+field-names-by-status
+meta {no-doc: true}
+fn (fields: Vec, wanted-statuses: Vec): Vec {
+  names filter(map(fields, (f) {
+    status lowercase(trim(Str(or(field-get(f, "Status", "status"), ""))))
+    name field-get(f, "FieldName", "fieldName")
+    if(and(is-str(name), in(status, wanted-statuses)), name, null)
+  }), is-some)
+  sort(distinct(names))
+}
+
+count-watchlist-hits-in-appended
+meta {no-doc: true}
+fn (appended: Any): Int {
+  cond {
+    not(is-vec(appended)) => { 0 }
+    => {
+      reduce(filter(appended, is-map), (acc, item) {
+        fname lowercase(trim(Str(or(field-get(item, "FieldName", "fieldName"), ""))))
+        data field-get(item, "Data", "data")
+        delta cond {
+          and(in(fname, ["watchliststate", "watchliststatus"]), is-str(data)) => {
+            if(in(lowercase(trim(data)), ["hit", "found", "match", "potentialmatch"]), 1, 0)
+          }
+
+          in(fname, ["watchlisthits", "hitcount", "matchcount", "watchlisthitcount"]) => {
+            cond {
+              is-vec(data) => { length(data) }
+              => { max(0, or(::api/parse-int(data), 0)) }
+            }
+          }
+          => { 0 }
+        }
+
+        add(acc, delta)
+      }, 0)
+    }
+  }
+}
+
+parse-datasource
+meta {no-doc: true}
+fn (ds: Map): Map {
+  name Str(or(field-get(ds, "DatasourceName", "datasourceName"), "unknown"))
+  fields filter(or(field-get(ds, "DatasourceFields", "datasourceFields"), []), is-map)
+  appended field-get(ds, "AppendedFields", "appendedFields")
+  ds-errors normalize-errors(name, field-get(ds, "Errors", "errors"))
+  {
+    name: name,
+    matched-fields: field-names-by-status(fields, ["match"]),
+    unmatched-fields: field-names-by-status(fields, ["nomatch"]),
+    partial-fields: field-names-by-status(fields, ["partial", "partialmatch"]),
+    missing-fields: field-names-by-status(fields, ["missing", "notprovided", "unavailable"]),
+    watchlist-hits: count-watchlist-hits-in-appended(appended),
+    errors: ds-errors
+  }
+}
+
+normalize-decision
+meta {no-doc: true}
+fn (status: Str?, has-errors: Bool, watchlist-hits: Int): Str {
+  s lowercase(trim(or(status, "")))
+  cond {
+    gt(watchlist-hits, 0) => { "needs-review" }
+    eq(s, "match") => { if(has-errors, "needs-review", "verified") }
+    eq(s, "nomatch") => { if(has-errors, "error", "unverified") }
+    in(s, ["pending", "inprogress", "in_progress", "processing", "queued"]) => { "pending" }
+    in(s, ["error", "failed", "timeout"]) => { "error" }
+    and(is-empty(s), has-errors) => { "error" }
+    => { "needs-review" }
+  }
+}
+
+parse-verification
+meta {
+    doc: """
+    Normalize a Trulioo `VerifyResult` or transaction record response into a
+    compact, deterministic, PII-free summary Map:
+
+    - `transaction-id`, `transaction-record-id`, `country-code`, `product-name`
+    - `uploaded-at`, `completed-at`
+    - `record-status`: raw `Record.RecordStatus` (e.g. `"match"`, `"nomatch"`)
+    - `matched`: `true` when `record-status` is `"match"` (case-insensitive)
+    - `decision`: `"verified"`, `"unverified"`, `"pending"`, `"error"`, or `"needs-review"`
+    - `needs-review`: `true` when not cleanly verified, or when errors or watchlist hits exist
+    - `datasources`: sorted Vec of `{name, matched-fields, unmatched-fields, partial-fields, missing-fields, watchlist-hits, errors}` (field names only, no PII)
+    - `watchlist-hits`: total watchlist/PEP/sanctions hits detected in `AppendedFields`
+    - `errors`: redacted Vec of `{source, code, message}` across response, record, and datasources
+
+    **Example**
+
+    ```hot
+    summary ::trulioo::verifications/parse-verification({
+      TransactionID: "tx_1",
+      CountryCode: "US",
+      Record: {
+        TransactionRecordID: "tr_1",
+        RecordStatus: "match",
+        DatasourceResults: [
+          {DatasourceName: "US Consumer File", DatasourceFields: [{FieldName: "FirstGivenName", Status: "match"}], Errors: []}
+        ]
+      }
+    })
+    summary.decision  // "verified"
+    summary.matched  // true
+    ```
+    """
+}
+fn (response: Map): Map {
+  raw untype(response)
+  record if(is-map(field-get(raw, "Record", "record")), field-get(raw, "Record", "record"), {})
+  raw-ds filter(or(field-get(record, "DatasourceResults", "datasourceResults"), []), is-map)
+  datasources sort-by(map(raw-ds, parse-datasource), (d) { d.name })
+  top-errors normalize-errors("response", field-get(raw, "Errors", "errors"))
+  rec-errors normalize-errors("record", field-get(record, "Errors", "errors"))
+  ds-errors reduce(datasources, (acc, d) { concat(acc, d.errors) }, [])
+  all-errors concat(concat(top-errors, rec-errors), ds-errors)
+  hits reduce(datasources, (acc, d) { add(acc, d.watchlist-hits) }, 0)
+  raw-status field-get(record, "RecordStatus", "recordStatus")
+  record-status if(and(is-str(raw-status), not(is-blank(raw-status))), trim(raw-status), null)
+  matched eq(lowercase(or(record-status, "")), "match")
+  has-errors not(is-empty(all-errors))
+  decision normalize-decision(record-status, has-errors, hits)
+  needs-review or(ne(decision, "verified"), has-errors, gt(hits, 0))
+  {
+    transaction-id: field-get(raw, "TransactionID", "transactionId"),
+    transaction-record-id: field-get(record, "TransactionRecordID", "transactionRecordId"),
+    country-code: field-get(raw, "CountryCode", "countryCode"),
+    product-name: field-get(raw, "ProductName", "productName"),
+    uploaded-at: field-get(raw, "UploadedDt", "uploadedDt"),
+    completed-at: field-get(raw, "CompletedDt", "completedDt"),
+    record-status: record-status,
+    matched: matched,
+    decision: decision,
+    needs-review: needs-review,
+    datasources: datasources,
+    watchlist-hits: hits,
+    errors: all-errors
+  }
+}

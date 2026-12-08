@@ -1,0 +1,239 @@
+::complyadvantage::test::resources ns
+meta ["test"]
+
+::ca ::complyadvantage
+::mesh ::complyadvantage::mesh
+::searches ::complyadvantage::searches
+
+// ============================================================================
+// Classic Searches — request builders & normalizers
+// ============================================================================
+
+test-classic-search-request-builders
+meta ["test"] fn () {
+  created ::searches/create-search-request({
+    search_term: "Ada Lovelace",
+    fuzziness: 0.6,
+    exact_match: false,
+    client_ref: null,
+    filters: {types: ["sanction", "pep"], birth_year: null}
+  })
+  assert-eq("POST", created.method)
+  assert-eq("/searches", created.path)
+  assert-eq({
+    search_term: "Ada Lovelace",
+    fuzziness: 0.6,
+    exact_match: false,
+    filters: {types: ["sanction", "pep"]}
+  }, created.body)
+
+  assert(is-err(::searches/create-search-request({})), "missing search_term errs")
+  assert(is-err(::searches/create-search-request({search_term: "  "})), "blank search_term errs")
+
+  assert-eq("/searches/46", ::searches/get-search-request(46).path)
+  assert-eq("/searches/1495711341-Tu51KL9s", ::searches/get-search-request("1495711341-Tu51KL9s").path)
+  assert-eq("/searches/ref%2F1", ::searches/get-search-request("ref/1").path)
+  assert(is-err(::searches/get-search-request(0)), "non-positive search-id errs")
+  assert(is-err(::searches/get-search-request("   ")), "blank search-id errs")
+
+  listed ::searches/list-searches-request({page: 2, per_page: 25, match_status: null})
+  assert-eq("GET", listed.method)
+  assert-eq("/searches", listed.path)
+  assert-eq({page: 2, per_page: 25}, listed.query)
+
+  updated ::searches/update-search-request(46, {match_status: "false_positive", risk_level: null})
+  assert-eq("PATCH", updated.method)
+  assert-eq("/searches/46", updated.path)
+  assert-eq({match_status: "false_positive"}, updated.body)
+  assert(is-err(::searches/update-search-request("", {match_status: "no_match"})))
+
+  cert ::searches/download-certificate-request(46)
+  assert-eq("GET", cert.method)
+  assert-eq("/searches/46/certificate", cert.path)
+  assert-eq("application/pdf", get(cert.headers, "Accept"))
+  assert(is-err(::searches/download-certificate-request(0)))
+
+  en ::searches/enable-monitoring-request(46)
+  assert-eq("PATCH", en.method)
+  assert-eq("/searches/46/monitors", en.path)
+  assert-eq({is_monitored: true}, en.body)
+
+  dis ::searches/disable-monitoring-request("1495711341-Tu51KL9s")
+  assert-eq("PATCH", dis.method)
+  assert-eq("/searches/1495711341-Tu51KL9s/monitors", dis.path)
+  assert-eq({is_monitored: false}, dis.body)
+  assert(is-err(::searches/enable-monitoring-request(" ")))
+}
+
+test-classic-search-parsers-and-predicates
+meta ["test"] fn () {
+  envelope {
+    status: "success",
+    content: {
+      data: {
+        id: 46,
+        ref: "1495711341-Tu51KL9s",
+        client_ref: "cust_42",
+        search_term: "JOHN DOE",
+        match_status: "potential_match",
+        risk_level: "high",
+        is_monitored: true,
+        total_hits: 1,
+        total_matches: 1,
+        share_url: "https://app.complyadvantage.com/searches/46",
+        created_at: "2026-01-15 10:30:00",
+        updated_at: "2026-01-15 10:30:00",
+        hits: [
+          {
+            score: 95,
+            match_status: "potential_match",
+            match_types: ["name_exact"],
+            is_whitelisted: false,
+            doc: {
+              id: "doc_12345",
+              name: "DOE, John",
+              entity_type: "person",
+              types: ["sanction", "pep"],
+              sources: ["ofac-sdn"],
+              country_codes: ["US"]
+            }
+          }
+        ]
+      }
+    }
+  }
+
+  hits ::searches/parse-hits(envelope)
+  assert-eq(1, length(hits))
+  h first(hits)
+  assert-eq(46, h.search-id)
+  assert-eq("1495711341-Tu51KL9s", h.search-ref)
+  assert-eq("cust_42", h.client-ref)
+  assert-eq("doc_12345", h.doc-id)
+  assert-eq("DOE, John", h.name)
+  assert-eq("person", h.entity-type)
+  assert-eq(95, h.score)
+  assert-eq("potential_match", h.match-status)
+  assert-eq(["sanction", "pep"], h.types)
+  assert-eq(["ofac-sdn"], h.sources)
+  assert-eq(["US"], h.countries)
+  assert(not(h.is-whitelisted))
+
+  parsed ::searches/parse-search(envelope)
+  assert-eq(46, parsed.id)
+  assert-eq("potential_match", parsed.match-status)
+  assert-eq("high", parsed.risk-level)
+  assert(parsed.is-monitored)
+  assert-eq(1, length(parsed.hits))
+
+  assert(::searches/has-potential-match(envelope))
+  assert(not(::searches/is-true-positive(envelope)))
+  assert(not(::searches/is-cleared(envelope)))
+
+  assert(::searches/is-true-positive({match_status: "true_positive"}))
+  assert(::searches/is-true-positive({match_status: "true_positive_reject"}))
+  assert(::searches/is-true-positive({match_status: "true_positive_approve"}))
+  assert(::searches/is-cleared({match_status: "no_match"}))
+  assert(::searches/is-cleared({match_status: "false_positive"}))
+  assert-eq([], ::searches/parse-hits({content: {data: {id: 1}}}))
+}
+
+// ============================================================================
+// Mesh v2 / v3 — request builders & normalizers
+// ============================================================================
+
+test-mesh-request-builders
+meta ["test"] fn () {
+  cust ::mesh/create-customer-request({
+    customer: {external_identifier: "cust_1", person: {first_name: "Ada", middle_name: null}},
+    note: null
+  })
+  assert-eq("POST", cust.method)
+  assert-eq("/v2/workflows/sync/create-and-screen", cust.path)
+  assert-eq({customer: {external_identifier: "cust_1", person: {first_name: "Ada"}}}, cust.body)
+
+  cust-async ::mesh/create-customer-async-request({customer: {external_identifier: "cust_1"}})
+  assert-eq("/v2/workflows/create-and-screen", cust-async.path)
+
+  assert-eq("/v2/customers/cust-1", ::mesh/get-customer-request("cust-1").path)
+  assert(is-err(::mesh/get-customer-request("  ")))
+
+  assert-eq({page_number: 1, page_size: 25}, ::mesh/list-customers-request({page_number: 1, page_size: 25, filter: null}).query)
+
+  mon ::mesh/update-customer-monitoring-request("cust-1", {is_monitored: true})
+  assert-eq("PATCH", mon.method)
+  assert-eq("/v2/customers/cust-1/monitor", mon.path)
+
+  assert-eq("/v2/cases", ::mesh/list-cases-request({page_number: 2, page_size: 10}).path)
+  assert-eq("/v2/cases/case-1", ::mesh/get-case-request("case-1").path)
+  assert(is-err(::mesh/get-case-request("")))
+
+  upd ::mesh/update-case-request("case-1", {case_stage: "CLOSED", note: null})
+  assert-eq("POST", upd.method)
+  assert-eq("/v2/cases/case-1/transition", upd.path)
+  assert-eq({case_stage: "CLOSED"}, upd.body)
+
+  assert-eq("/v2/cases/case-1/assign", ::mesh/assign-case-request("case-1", {assignee: "u1"}).path)
+  assert-eq("/v2/cases/case-1/notes", ::mesh/create-case-note-request("case-1", {contents: "ok"}).path)
+
+  assert-eq("/v2/cases/case-1/alerts", ::mesh/list-alerts-request("case-1", {page_number: 1}).path)
+  assert(is-err(::mesh/list-alerts-request(" ")))
+  assert-eq("/v2/alerts/alert-1/risks", ::mesh/get-alert-risks-request("alert-1").path)
+  assert-eq("/v2/alerts/alert-1/transition", ::mesh/transition-alert-request("alert-1", {state: "NEGATIVE_END_STATE"}).path)
+  assert-eq("/v2/transaction-monitoring/alerts/alert-1/related-transactions", ::mesh/list-alert-transactions-request("alert-1").path)
+
+  tx ::mesh/create-transaction-request({external_identifier: "tx_1", type: "WIRE", metadata: null})
+  assert-eq("POST", tx.method)
+  assert-eq("/v3/transactions/process", tx.path)
+  assert-eq({external_identifier: "tx_1", type: "WIRE"}, tx.body)
+
+  assert-eq("/v3/transactions/tx-1", ::mesh/get-transaction-request("tx-1").path)
+  assert-eq("/v3/transactions", ::mesh/list-transactions-request({page_number: 1}).path)
+  assert-eq("/v3/transactions/tx-1/review", ::mesh/review-transaction-request("tx-1", {decision: "RELEASE"}).path)
+  assert(is-err(::mesh/get-transaction-request("")))
+}
+
+test-mesh-normalizers-and-top-level-exports
+meta ["test"] fn () {
+  alerts [
+    {identifier: "a-1", title: "OFAC Sanctions Match", type: "SANCTIONS", state: "NOT_STARTED", case_identifier: "c-1", risks: [{id: "r1"}, {id: "r2"}]},
+    {identifier: "a-2", title: "Wire Velocity Spike", type: "TRANSACTION_MONITORING", state: "POSITIVE_END_STATE", case_identifier: "c-1", customer: {identifier: "cust-9"}}
+  ]
+  found ::mesh/find-alert(alerts, "a-2")
+  assert-eq("Wire Velocity Spike", found.title)
+  assert(is-null(::mesh/find-alert(alerts, "missing")))
+
+  parsed-open ::mesh/parse-alert(alerts[0])
+  assert-eq("a-1", parsed-open.identifier)
+  assert-eq("NOT_STARTED", parsed-open.state)
+  assert-eq(2, parsed-open.risk-count)
+  assert(parsed-open.is-open)
+  assert(not(parsed-open.is-positive))
+  assert(::mesh/is-alert-open(parsed-open))
+  assert(not(::mesh/is-alert-closed(parsed-open)))
+
+  parsed-closed ::mesh/parse-alert(alerts[1])
+  assert-eq("cust-9", parsed-closed.customer-identifier)
+  assert(parsed-closed.is-positive)
+  assert(::mesh/is-alert-closed(parsed-closed))
+  assert(not(::mesh/is-alert-open(parsed-closed)))
+
+  parsed-case ::mesh/parse-case({
+    identifier: "c-1",
+    case_type: "CUSTOMER_ONBOARDING",
+    case_stage: {identifier: "st-1", display_name: "Not Started", stage_type: "INITIAL", decision_type: null},
+    customer: {identifier: "cust-9", external_identifier: "ext-9"}
+  })
+  assert-eq("c-1", parsed-case.identifier)
+  assert-eq("CUSTOMER_ONBOARDING", parsed-case.case-type)
+  assert-eq("Not Started", parsed-case.stage)
+  assert-eq("INITIAL", parsed-case.stage-type)
+  assert-eq("cust-9", parsed-case.customer-identifier)
+  assert-eq("ext-9", parsed-case.external-identifier)
+
+  // Top-level constants and re-exports
+  assert-eq("https://api.complyadvantage.com", ::ca/CLASSIC_BASE_URL)
+  assert-eq("https://api.mesh.complyadvantage.com", ::ca/MESH_BASE_URL)
+  assert(in("potential_match", ::ca/MATCH_STATUSES))
+  assert(in("NOT_STARTED", ::ca/ALERT_STATES))
+}

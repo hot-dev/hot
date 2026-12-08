@@ -1,0 +1,472 @@
+::alloy ns
+meta {
+    doc: """
+    Alloy Public REST API v1 bindings for Hot: KYC/KYB workflow evaluations,
+    workflow parameter discovery, entities, documents and reviews, multi-entity
+    Journeys orchestration, HMAC-SHA256 webhook verification with timestamp
+    replay protection and deduplication, and PII-redacted `HttpError` handling.
+
+    - `::alloy::evaluations` — run, fetch, and resume workflow evaluations,
+      discover required/optional workflow parameters (`GET /parameters`), list
+      batch evaluations, and normalize results with `parse-evaluation`
+    - `::alloy::entities` — fetch person and business entities, inspect entity
+      evaluations, list and describe documents (`POST /entities/{id}/documents`),
+      and list entity reviews
+    - `::alloy::journeys` — orchestrate multi-entity KYC and KYB Journeys
+      (`create-journey-application`, `get-journey-application`,
+      `update-journey-application`, `review-journey-application`, and
+      `list-journey-evaluations`)
+    - `::alloy::webhooks` — verify Alloy HMAC-SHA256 webhook deliveries in
+      constant time over raw bodies with replay-window enforcement, normalize
+      event envelopes (`parse-event`), and compute `dedupe-key`
+    - `::alloy::api` — credential resolution for workflow/journey token and
+      secret pairs, HTTP Basic auth, PII-redacted `HttpError`, `is-retryable`,
+      `retry-after`, pagination helpers, and the `call` escape hatch
+
+    **Setup**: context variables (or pass per-call `opts` on any call):
+    - `alloy.workflow.token`: workflow or journey token (HTTP Basic username)
+    - `alloy.workflow.secret`: workflow or journey secret (HTTP Basic password)
+    - `alloy.env`: optional `"sandbox"` (default, `https://sandbox.alloy.co/v1`)
+      or `"production"` (`https://api.alloy.co/v1`)
+    - `alloy.base.url`: optional custom base URL override (no trailing slash)
+    - `alloy.webhook.secret`: shared client secret for verifying HMAC webhooks
+
+    **Quick start**
+
+    ```hot
+    ::evaluations ::alloy::evaluations
+    ::journeys ::alloy::journeys
+
+    // 1. Run a KYC workflow evaluation and normalize the outcome
+    ev ::evaluations/create-evaluation({
+      name_first: "Jane",
+      name_last: "Doe",
+      email_address: "jane@example.com"
+    })
+    summary ::evaluations/parse-evaluation(ev)
+    summary.normalized-outcome
+
+    // 2. Orchestrate a multi-entity KYB Journey using its own token/secret
+    kyb-creds {
+      workflow-token: ::hot::ctx/get("alloy.kyb.journey.token"),
+      workflow-secret: ::hot::ctx/get("alloy.kyb.journey.secret")
+    }
+    app ::journeys/create-journey-application("J-kyb123", {
+      entities: [
+        {entity_type: "business", branch_name: "businesses", data: {name_business: "Acme LLC"}},
+        {entity_type: "person", branch_name: "persons", data: {name_first: "Jane", name_last: "Doe"}}
+      ]
+    }, kyb-creds)
+    app.journey_application_token
+    ```
+    """
+}
+
+::api ::alloy::api
+::entities ::alloy::entities
+::evaluations ::alloy::evaluations
+::journeys ::alloy::journeys
+::webhooks ::alloy::webhooks
+
+// ---------------------------------------------------------------------------
+// Environments and status/outcome constants
+// ---------------------------------------------------------------------------
+
+ENVIRONMENTS
+meta {
+    doc: """
+    Alloy Public REST API v1 base URLs by environment (`sandbox` and
+    `production`). Alias of `::alloy::api/ENVIRONMENTS`.
+
+    **Example**
+
+    ```hot
+    get(::alloy/ENVIRONMENTS, "sandbox")  // "https://sandbox.alloy.co/v1"
+    get(::alloy/ENVIRONMENTS, "production")  // "https://api.alloy.co/v1"
+    ```
+    """
+}
+
+::api/ENVIRONMENTS
+
+DEFAULT_ENV
+meta {
+    doc: """
+    Default Alloy API environment (`"sandbox"`). Alias of
+    `::alloy::api/DEFAULT_ENV`.
+
+    **Example**
+
+    ```hot
+    ::alloy/DEFAULT_ENV  // "sandbox"
+    ```
+    """
+}
+
+::api/DEFAULT_ENV
+
+EVALUATION_OUTCOMES
+meta {
+    doc: """
+    Standard Alloy evaluation and journey decision outcomes (`"Approved"`,
+    `"Manual Review"`, and `"Denied"`). Workflows can also define custom
+    outcomes.
+
+    **Example**
+
+    ```hot
+    in("Approved", ::alloy/EVALUATION_OUTCOMES)  // true
+    ```
+    """
+}
+["Approved", "Manual Review", "Denied"]
+
+JOURNEY_APPLICATION_STATUSES
+meta {
+    doc: """
+    Documented Alloy Journey Application lifecycle statuses, including
+    in-progress states (`"running"`, `"pending_documents"`,
+    `"pending_step_up"`, `"pending_action"`, `"pending_review"`,
+    `"pending_journey_application_review"`, `"waiting_review"`) and terminal
+    states (`"completed"`, `"error"`).
+
+    **Example**
+
+    ```hot
+    in("completed", ::alloy/JOURNEY_APPLICATION_STATUSES)  // true
+    ```
+    """
+}
+[
+  "running",
+  "pending_documents",
+  "pending_step_up",
+  "pending_action",
+  "pending_review",
+  "pending_journey_application_review",
+  "waiting_review",
+  "completed",
+  "error"
+]
+
+WEBHOOK_EVENT_TYPES
+meta {
+    doc: """
+    Common Alloy webhook event `type` identifiers for evaluations, journey
+    applications, and entity reviews.
+
+    **Example**
+
+    ```hot
+    in("update:journeyapplications:live", ::alloy/WEBHOOK_EVENT_TYPES)  // true
+    ```
+    """
+}
+[
+  "create:evaluations:run_create",
+  "update:evaluations:async_update",
+  "update:journeyapplications:live",
+  "update:journeyapplications:sandbox",
+  "evaluation_outcome_change",
+  "journey_application_status_change",
+  "entity_review_created"
+]
+
+// ---------------------------------------------------------------------------
+// Convenience top-level re-exports
+// ---------------------------------------------------------------------------
+
+call
+meta {
+    doc: """
+    Escape hatch for any Alloy API v1 endpoint (alias of `::alloy::api/call`).
+
+    **Example**
+
+    ```hot
+    ::alloy/call("GET", "/parameters")
+    ```
+    """
+}
+
+::api/call
+
+create-evaluation
+meta {
+    doc: """
+    Run a workflow evaluation via `POST /evaluations` (alias of
+    `::alloy::evaluations/create-evaluation`).
+
+    **Example**
+
+    ```hot
+    ::alloy/create-evaluation({name_first: "Jane", name_last: "Doe"})
+    ```
+    """
+}
+
+::evaluations/create-evaluation
+
+get-evaluation
+meta {
+    doc: """
+    Fetch an evaluation via `GET /evaluations/{evaluationToken}` (alias of
+    `::alloy::evaluations/get-evaluation`).
+
+    **Example**
+
+    ```hot
+    ::alloy/get-evaluation("S-jhJl58RzXTr0c9AoRy7K")
+    ```
+    """
+}
+
+::evaluations/get-evaluation
+
+list-evaluations
+meta {
+    doc: """
+    Query `GET /evaluations` (alias of `::alloy::evaluations/list-evaluations`).
+
+    **Example**
+
+    ```hot
+    ::alloy/list-evaluations({page: 1, per_page: 25})
+    ```
+    """
+}
+
+::evaluations/list-evaluations
+
+get-parameters
+meta {
+    doc: """
+    Fetch required and optional workflow parameters via `GET /parameters`
+    (alias of `::alloy::evaluations/get-parameters`).
+
+    **Example**
+
+    ```hot
+    ::alloy/get-parameters()
+    ```
+    """
+}
+
+::evaluations/get-parameters
+
+parse-evaluation
+meta {
+    doc: """
+    Normalize an Alloy evaluation response into a deterministic, PII-free
+    summary Map (alias of `::alloy::evaluations/parse-evaluation`).
+
+    **Example**
+
+    ```hot
+    ::alloy/parse-evaluation({evaluation_token: "S-1", summary: {outcome: "Approved"}})
+    ```
+    """
+}
+
+::evaluations/parse-evaluation
+
+get-entity
+meta {
+    doc: """
+    Fetch an entity via `GET /entities/{entityToken}` (alias of
+    `::alloy::entities/get-entity`).
+
+    **Example**
+
+    ```hot
+    ::alloy/get-entity("P-pcxJQPzEJ4v54RmUS6RW")
+    ```
+    """
+}
+
+::entities/get-entity
+
+list-entity-evaluations
+meta {
+    doc: """
+    List evaluations for an entity via `GET /entities/{entityToken}/evaluations`
+    (alias of `::alloy::entities/list-entity-evaluations`).
+
+    **Example**
+
+    ```hot
+    ::alloy/list-entity-evaluations("P-pcxJQPzEJ4v54RmUS6RW")
+    ```
+    """
+}
+
+::entities/list-entity-evaluations
+
+list-entity-documents
+meta {
+    doc: """
+    List documents for an entity via `GET /entities/{entityToken}/documents`
+    (alias of `::alloy::entities/list-entity-documents`).
+
+    **Example**
+
+    ```hot
+    ::alloy/list-entity-documents("P-pcxJQPzEJ4v54RmUS6RW")
+    ```
+    """
+}
+
+::entities/list-entity-documents
+
+create-entity-document
+meta {
+    doc: """
+    Describe a document before uploading via
+    `POST /entities/{entityToken}/documents` (alias of
+    `::alloy::entities/create-entity-document`).
+
+    **Example**
+
+    ```hot
+    ::alloy/create-entity-document("P-pcxJQPzEJ4v54RmUS6RW", {
+      name: "front_id",
+      extension: "jpg",
+      type: "license"
+    })
+    ```
+    """
+}
+
+::entities/create-entity-document
+
+list-entity-reviews
+meta {
+    doc: """
+    List reviews for an entity via `GET /entities/{entityToken}/reviews` (alias
+    of `::alloy::entities/list-entity-reviews`).
+
+    **Example**
+
+    ```hot
+    ::alloy/list-entity-reviews("P-pcxJQPzEJ4v54RmUS6RW")
+    ```
+    """
+}
+
+::entities/list-entity-reviews
+
+create-journey-application
+meta {
+    doc: """
+    Create a multi-entity Journey Application via
+    `POST /journeys/{journeyToken}/applications` (alias of
+    `::alloy::journeys/create-journey-application`).
+
+    **Example**
+
+    ```hot
+    ::alloy/create-journey-application("J-xyz789", {
+      entities: [{entity_type: "person", branch_name: "persons", data: {name_first: "Jane"}}]
+    })
+    ```
+    """
+}
+
+::journeys/create-journey-application
+
+get-journey-application
+meta {
+    doc: """
+    Fetch a Journey Application via
+    `GET /journeys/{journeyToken}/applications/{applicationToken}` (alias of
+    `::alloy::journeys/get-journey-application`).
+
+    **Example**
+
+    ```hot
+    ::alloy/get-journey-application("J-xyz789", "JA-abc123", {fullData: true})
+    ```
+    """
+}
+
+::journeys/get-journey-application
+
+list-journey-evaluations
+meta {
+    doc: """
+    Fetch and extract embedded evaluations for a Journey Application (alias of
+    `::alloy::journeys/list-journey-evaluations`).
+
+    **Example**
+
+    ```hot
+    ::alloy/list-journey-evaluations("J-xyz789", "JA-abc123")
+    ```
+    """
+}
+
+::journeys/list-journey-evaluations
+
+verify-request
+meta {
+    doc: """
+    Verify an inbound Alloy HMAC-SHA256 webhook request in constant time (alias
+    of `::alloy::webhooks/verify-request`).
+
+    **Example**
+
+    ```hot
+    ::alloy/verify-request(request)
+    ```
+    """
+}
+
+::webhooks/verify-request
+
+construct-event
+meta {
+    doc: """
+    Verify an inbound Alloy webhook request and return the normalized event Map
+    (alias of `::alloy::webhooks/construct-event`).
+
+    **Example**
+
+    ```hot
+    ::alloy/construct-event(request)
+    ```
+    """
+}
+
+::webhooks/construct-event
+
+parse-event
+meta {
+    doc: """
+    Normalize an Alloy webhook payload into a flat event Map (alias of
+    `::alloy::webhooks/parse-event`).
+
+    **Example**
+
+    ```hot
+    ::alloy/parse-event({type: "create:evaluations:run_create", data: {evaluation_token: "L-1"}})
+    ```
+    """
+}
+
+::webhooks/parse-event
+
+dedupe-key
+meta {
+    doc: """
+    Compute a deterministic deduplication key for an Alloy webhook event (alias
+    of `::alloy::webhooks/dedupe-key`).
+
+    **Example**
+
+    ```hot
+    ::alloy/dedupe-key({type: "create:evaluations:run_create", request-token: "req-1"})
+    ```
+    """
+}
+
+::webhooks/dedupe-key

@@ -1,0 +1,318 @@
+::elliptic::test::screening ns
+meta ["test"]
+
+::screening ::elliptic::screening
+::el ::elliptic
+
+ETH_ADDR "0x9b322e68bee8f7d6c1c4d32083e9fe159a36aab1"
+BTC_ADDR "bc1q7k2m4xv9pd83raeyu5twgh06zqsncl1fj4dm82"
+TX_HASH "9f13c7a05e8b426d1a7fd3902c645be81730af59dc26e04b8f7215ca3d9e6b08"
+
+// ============================================================================
+// Constants and re-exports
+// ============================================================================
+
+test-constants
+meta ["test"] fn () {
+    assert-eq("https://aml-api.elliptic.co", ::el/BASE_URL)
+    assert-eq("address", ::el/SUBJECT_TYPES.ADDRESS)
+    assert-eq("transaction", ::el/SUBJECT_TYPES.TRANSACTION)
+    assert-eq("wallet_exposure", ::el/ANALYSIS_TYPES.WALLET_EXPOSURE)
+    assert-eq("source_of_funds", ::el/ANALYSIS_TYPES.SOURCE_OF_FUNDS)
+    assert-eq("destination_of_funds", ::el/ANALYSIS_TYPES.DESTINATION_OF_FUNDS)
+    assert-eq("address", ::el/OUTPUT_TYPES.ADDRESS)
+    assert-eq("holistic", ::el/ASSETS.HOLISTIC)
+    assert-eq("BTC", ::el/ASSETS.BTC)
+    assert-eq("holistic", ::el/BLOCKCHAINS.HOLISTIC)
+    assert-eq("bitcoin", ::el/BLOCKCHAINS.BITCOIN)
+    assert-eq("complete", ::el/PROCESS_STATUSES.COMPLETE)
+    assert-eq(100, ::screening/MAX_BATCH_SIZE)
+}
+
+// ============================================================================
+// Wallet screening request builders
+// ============================================================================
+
+test-wallet-sync-request-builders
+meta ["test"] fn () {
+    // Default holistic wallet screening
+    hol ::screening/screen-wallet-request(`  ${ETH_ADDR}  `)
+    assert-eq("POST", hol.method)
+    assert-eq("/v2/wallet/synchronous", hol.path)
+    assert-eq({}, hol.query)
+    assert-eq({
+        subject: {
+            asset: "holistic",
+            blockchain: "holistic",
+            type: "address",
+            hash: ETH_ADDR
+        },
+        type: "wallet_exposure"
+    }, hol.body)
+
+    // Single-asset BTC wallet screening with customer_reference and omitted null
+    btc ::screening/screen-wallet-request(BTC_ADDR, "BTC", {
+        blockchain: "bitcoin",
+        customer_reference: "cust_42",
+        ignored: null
+    })
+    assert-eq({
+        customer_reference: "cust_42",
+        subject: {
+            asset: "BTC",
+            blockchain: "bitcoin",
+            type: "address",
+            hash: BTC_ADDR
+        },
+        type: "wallet_exposure"
+    }, btc.body)
+
+    // Validation errors never echo submitted address
+    bad-ws ::screening/screen-wallet-request("0xbad address", "holistic")
+    assert(is-err(bad-ws))
+    assert(not(contains(Str(err-value(bad-ws)), "0xbad")), "validation err never echoes address")
+    assert(is-err(::screening/screen-wallet-request("   ", "holistic")))
+    assert(is-err(::screening/screen-wallet-request(ETH_ADDR, "  ")))
+}
+
+test-wallet-async-and-read-request-builders
+meta ["test"] fn () {
+    // Single async wallet call wraps in 1-item batch array for POST /v2/wallet
+    single ::screening/screen-wallet-async-request(ETH_ADDR, "holistic", {customer_reference: "cust_1"})
+    assert-eq("POST", single.method)
+    assert-eq("/v2/wallet", single.path)
+    assert-eq([{
+        customer_reference: "cust_1",
+        subject: {
+            asset: "holistic",
+            blockchain: "holistic",
+            type: "address",
+            hash: ETH_ADDR
+        },
+        type: "wallet_exposure"
+    }], single.body)
+
+    // Multi-item batch supports both shorthand and full subject form
+    batch ::screening/screen-wallet-async-request([
+        {hash: ETH_ADDR, customer_reference: "cust_1", extra: null},
+        {subject: {hash: BTC_ADDR, asset: "BTC", blockchain: "bitcoin"}, customer_reference: "cust_2"}
+    ])
+    assert-eq("POST", batch.method)
+    assert-eq("/v2/wallet", batch.path)
+    assert-eq(2, length(batch.body))
+    assert-eq("holistic", batch.body[0].subject.asset)
+    assert-eq("BTC", batch.body[1].subject.asset)
+    assert-eq("bitcoin", batch.body[1].subject.blockchain)
+
+    // Batch validation
+    assert(is-err(::screening/screen-wallet-async-request([])), "empty batch errs")
+    assert(is-err(::screening/screen-wallet-async-request(["not-a-map"])), "non-map entry errs")
+    assert(is-err(::screening/screen-wallet-async-request([{hash: "  "}])), "blank hash errs")
+    assert(is-err(::screening/screen-wallet-async-request([{}])), "missing hash errs cleanly")
+    assert(is-err(::screening/screen-wallet-async-request([{hash: null}])), "null hash errs cleanly")
+
+    // Max batch size (>100) rejected
+    oversized map(range(0, 101), (i) { {hash: ETH_ADDR, customer_reference: `c_${i}`} })
+    assert(is-err(::screening/screen-wallet-async-request(oversized)), ">100 items rejected")
+
+    // Get and list wallet analyses
+    get-spec ::screening/get-wallet-analysis-request("wal/42", {expand: ["contributions"], unset: null})
+    assert-eq("GET", get-spec.method)
+    assert-eq("/v2/wallet/wal%2F42", get-spec.path)
+    assert-eq({expand: ["contributions"]}, get-spec.query)
+    assert(is-null(get-spec.body))
+    assert(is-err(::screening/get-wallet-analysis-request("   ")))
+
+    list-spec ::screening/list-wallet-analyses-request({page: 2, per_page: 50, process_status: ["complete"], customer_id: null})
+    assert-eq("GET", list-spec.method)
+    assert-eq("/v2/wallet", list-spec.path)
+    assert-eq({page: 2, per_page: 50, process_status: ["complete"]}, list-spec.query)
+}
+
+// ============================================================================
+// Transaction screening & customer request builders
+// ============================================================================
+
+test-transaction-request-builders
+meta ["test"] fn () {
+    // Synchronous BTC deposit with output_address auto-setting output_type: "address"
+    btc ::screening/screen-transaction-request(TX_HASH, "BTC", "source_of_funds", {
+        blockchain: "bitcoin",
+        output_address: BTC_ADDR,
+        customer_reference: "cust_42",
+        unused: null
+    })
+    assert-eq("POST", btc.method)
+    assert-eq("/v2/analyses/synchronous", btc.path)
+    assert-eq({
+        customer_reference: "cust_42",
+        subject: {
+            asset: "BTC",
+            blockchain: "bitcoin",
+            type: "transaction",
+            hash: TX_HASH,
+            output_type: "address",
+            output_address: BTC_ADDR
+        },
+        type: "source_of_funds"
+    }, btc.body)
+
+    // Synchronous holistic transaction withdrawal
+    hol ::screening/screen-transaction-request(TX_HASH, "holistic", "destination_of_funds", {
+        customer_reference: "cust_99"
+    })
+    assert-eq("holistic", hol.body.subject.asset)
+    assert-eq("holistic", hol.body.subject.blockchain)
+    assert-eq("destination_of_funds", hol.body.type)
+    assert(is-null(get(hol.body.subject, "output_address")))
+
+    // Async transaction screening (single and batch)
+    async-single ::screening/screen-transaction-async-request(TX_HASH, "holistic", "source_of_funds")
+    assert-eq("POST", async-single.method)
+    assert-eq("/v2/analyses", async-single.path)
+    assert-eq(1, length(async-single.body))
+
+    async-batch ::screening/screen-transaction-async-request([
+        {hash: TX_HASH, asset: "holistic", type: "source_of_funds", customer_reference: "c1"},
+        {subject: {hash: TX_HASH, asset: "ETH", blockchain: "ethereum", log_index: 2}, type: "destination_of_funds"}
+    ])
+    assert-eq("POST", async-batch.method)
+    assert-eq("/v2/analyses", async-batch.path)
+    assert-eq(2, length(async-batch.body))
+    assert-eq(2, async-batch.body[1].subject.log_index)
+
+    // Validation
+    bad-tx ::screening/screen-transaction-request("bad tx hash", "BTC", "source_of_funds")
+    assert(is-err(bad-tx))
+    assert(not(contains(Str(err-value(bad-tx)), "bad tx")), "validation err never echoes tx hash")
+    assert(is-err(::screening/screen-transaction-request(TX_HASH, "BTC", "invalid_type")))
+    assert(is-err(::screening/screen-transaction-async-request([])))
+    assert(is-err(::screening/screen-transaction-async-request([{hash: TX_HASH, asset: "BTC", type: "wrong"}])))
+    assert(is-err(::screening/screen-transaction-async-request([{hash: TX_HASH, asset: "BTC"}])), "missing type errs cleanly")
+    assert(is-err(::screening/screen-transaction-async-request([{}])), "missing hash errs cleanly")
+
+    // Get and list analyses
+    get-an ::screening/get-analysis-request("an_123", {expand: ["contributions"]})
+    assert-eq("GET", get-an.method)
+    assert-eq("/v2/analyses/an_123", get-an.path)
+    assert-eq({expand: ["contributions"]}, get-an.query)
+    assert(is-err(::screening/get-analysis-request("")))
+
+    list-an ::screening/list-analyses-request({page: 1, per_page: 20, sort: "-created_at", subject_type: "transaction", asset: null})
+    assert-eq("GET", list-an.method)
+    assert-eq("/v2/analyses", list-an.path)
+    assert-eq({page: 1, per_page: 20, sort: "-created_at", subject_type: "transaction"}, list-an.query)
+}
+
+test-customer-request-builders
+meta ["test"] fn () {
+    list-c ::screening/list-customers-request({page: 1, per_page: 25, unset: null})
+    assert-eq("GET", list-c.method)
+    assert-eq("/v2/customers", list-c.path)
+    assert-eq({page: 1, per_page: 25}, list-c.query)
+    assert(is-null(list-c.body))
+
+    get-c ::screening/get-customer-request("cust/uuid-1", {isMc: true, drop: null})
+    assert-eq("GET", get-c.method)
+    assert-eq("/v2/customers/cust%2Fuuid-1", get-c.path)
+    assert-eq({isMc: true}, get-c.query)
+    assert(is-err(::screening/get-customer-request("   ")))
+}
+
+// ============================================================================
+// parse-analysis normalizer & risk predicates
+// ============================================================================
+
+test-parse-analysis-wallet-and-transaction-shapes
+meta ["test"] fn () {
+    // Wallet analysis with nested evaluation_detail {source, destination}
+    wallet-raw {
+        id: "wal_001",
+        type: "wallet_exposure",
+        subject: {asset: "holistic", blockchain: "holistic", type: "address", hash: ETH_ADDR},
+        customer: {id: "cust_uuid", reference: "cust_42"},
+        risk_score: 8.7,
+        risk_score_detail: {source: 8.7, destination: 1.2},
+        evaluation_detail: {
+            source: [{rule_id: "r_sanctions", rule_name: "Sanctions Direct Exposure", risk_score: 8.7}],
+            destination: [{rule_id: "r_mixer", rule_name: "Mixer Indirect", risk_score: 1.2}]
+        },
+        cluster_entities: [{name: "Sanctioned Entity", category: "Sanctions"}],
+        contributions: {
+            source: [{entities: [{name: "Sanctioned Entity"}], contribution_percentage: 42.5}],
+            destination: []
+        },
+        blockchain_info: {address: {has_sent: true, has_received: true}},
+        process_status: "complete",
+        workflow_status: "active",
+        analysed_at: "2026-12-07T10:00:00Z",
+        created_at: "2026-12-07T09:59:59Z"
+    }
+
+    w ::screening/parse-analysis(wallet-raw)
+    assert-eq("wal_001", w.id)
+    assert-eq("wallet_exposure", w.type)
+    assert-eq(8.7, w.risk-score)
+    assert-eq({source: 8.7, destination: 1.2}, w.risk-score-detail)
+    assert-eq(2, length(w.evaluated-rules), "flattens source and destination evaluation_detail rules")
+    assert-eq("r_sanctions", w.evaluated-rules[0].rule_id)
+    assert-eq("r_mixer", w.evaluated-rules[1].rule_id)
+    assert-eq(1, length(w.cluster-entities))
+    assert-eq("Sanctioned Entity", w.cluster-entities[0].name)
+    assert-eq(42.5, w.contributions.source[0].contribution_percentage)
+    assert-eq(true, w.blockchain-info.address.has_sent)
+    assert-eq("complete", w.process-status)
+    assert-eq("active", w.workflow-status)
+    assert(w.is-high-risk)
+    assert(::screening/is-high-risk(wallet-raw))
+    assert(::el/is-high-risk(w))
+    assert-eq(w, ::el/parse-analysis(wallet-raw))
+
+    // Transaction analysis with evaluated_rules Vec and string numeric score
+    tx-raw {
+        id: "an_002",
+        type: "source_of_funds",
+        risk_score: "5.5",
+        evaluated_rules: [{rule_id: "r_exchange", rule_name: "High Risk Exchange", risk_score: 5.5}],
+        cluster_entities: [],
+        contributions: [{entity: "Offshore Exchange", percentage: 100}],
+        blockchain_info: {transaction: {time: "2026-12-07T09:00:00Z"}}
+    }
+
+    t ::screening/parse-analysis(tx-raw)
+    assert-eq("an_002", t.id)
+    assert-eq(5.5, t.risk-score)
+    assert-eq(1, length(t.evaluated-rules))
+    assert(not(t.is-high-risk), "5.5 is below default threshold 7")
+    assert(::screening/is-high-risk(tx-raw, 5), "custom threshold 5 flags 5.5")
+
+    // Null risk_score (no rules triggered) and non-map input
+    clean ::screening/parse-analysis({id: "an_003", risk_score: null})
+    assert(is-null(clean.risk-score))
+    assert-eq([], clean.evaluated-rules)
+    assert-eq([], clean.cluster-entities)
+    assert-eq({}, clean.blockchain-info)
+    assert(not(clean.is-high-risk))
+    assert(not(::screening/is-high-risk(clean)))
+
+    empty ::screening/parse-analysis(null)
+    assert(is-null(empty.id))
+    assert(is-null(empty.risk-score))
+    assert-eq([], empty.evaluated-rules)
+    assert(not(empty.is-high-risk))
+}
+
+test-api-wrappers-err-without-http-when-unconfigured
+meta ["test"] fn () {
+    assert(is-err(::screening/screen-wallet(ETH_ADDR)))
+    assert(is-err(::screening/screen-wallet-async(ETH_ADDR)))
+    assert(is-err(::screening/screen-wallet-async([{hash: ETH_ADDR}])))
+    assert(is-err(::screening/get-wallet-analysis("wal_1")))
+    assert(is-err(::screening/list-wallet-analyses()))
+    assert(is-err(::screening/screen-transaction(TX_HASH, "BTC", "source_of_funds")))
+    assert(is-err(::screening/screen-transaction-async(TX_HASH, "BTC", "source_of_funds")))
+    assert(is-err(::screening/get-analysis("an_1")))
+    assert(is-err(::screening/list-analyses()))
+    assert(is-err(::screening/list-customers()))
+    assert(is-err(::screening/get-customer("cust_1")))
+}

@@ -1,0 +1,52 @@
+::jumio::integration ns
+meta ["test"]
+
+// =============================================================================
+// Integration smoke tests (live Jumio API, strictly read-only)
+// =============================================================================
+// Set either JUMIO_ACCESS_TOKEN, or JUMIO_CLIENT_ID + JUMIO_CLIENT_SECRET
+// (optional: JUMIO_REGION, JUMIO_AUTH_URL, JUMIO_ACCOUNT_BASE_URL,
+// JUMIO_RETRIEVAL_BASE_URL). For Retrieval API smoke checks, also set
+// JUMIO_TEST_ACCOUNT_ID and JUMIO_TEST_WORKFLOW_EXECUTION_ID.
+// Without credentials each test records a skip and passes.
+// Run with: hot test -p pkg-integration-jumio
+
+::accounts ::jumio::accounts
+::api ::jumio::api
+::ctx ::jumio::integration::ctx
+
+test-oauth-auth-and-token-exchange
+meta ["test"]
+fn () {
+  cond {
+    not(::ctx/configured()) => { ::ctx/skip("JUMIO credentials not set") }
+    => {
+      creds ::api/resolve()
+      token ::api/access-token(creds)
+      assert(and(is-str(token), not(is-blank(token))), "access-token returns a non-blank Bearer token")
+    }
+  }
+}
+
+test-get-workflow-status-and-execution
+meta ["test"]
+fn () {
+  cond {
+    not(::ctx/has-sample-execution()) => {
+      ::ctx/skip("JUMIO credentials + JUMIO_TEST_ACCOUNT_ID + JUMIO_TEST_WORKFLOW_EXECUTION_ID not set")
+    }
+    => {
+      account-id ::hot::ctx/get("jumio.test.account.id")
+      workflow-id ::hot::ctx/get("jumio.test.workflow.execution.id")
+
+      status-res ::accounts/get-workflow-status(account-id, workflow-id)
+      assert(is-map(status-res), "get-workflow-status returns a Map")
+
+      exec ::accounts/get-workflow-execution(account-id, workflow-id)
+      assert(is-map(exec), "get-workflow-execution returns a Map")
+
+      summary ::accounts/parse-decision(exec)
+      assert-eq(account-id, summary.account-id)
+    }
+  }
+}

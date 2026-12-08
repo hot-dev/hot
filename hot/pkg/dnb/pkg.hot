@@ -1,0 +1,17 @@
+::hot::pkg ns
+
+hot.pkg.dnb {
+  name: "hot.dev/dnb",
+  version: "0.1.0",
+  hot-min-version: "3.0.2",
+  description: "Dun & Bradstreet Direct+ REST API bindings for Hot: Identity Resolution (Cleanse & Match), Data Blocks company enrichment, Beneficial Ownership (UBO), criteria search with pagination, monitoring registrations and notifications, OAuth 2.0 client credentials with Basic auth token exchange and per-run caching, and PII/secret-redacted errors.",
+  author: "Hot Dev",
+  email: "support@hot.dev",
+  license: "Apache-2.0",
+  tags: ["compliance"],
+  deps: {
+    "hot.dev/oauth2": "0.2.2"
+  },
+  src-paths: ["src/"],
+  test-paths: ["test/"]
+}

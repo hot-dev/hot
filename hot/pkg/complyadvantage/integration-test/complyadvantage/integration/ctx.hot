@@ -1,0 +1,47 @@
+::complyadvantage::integration::ctx ns
+
+::env ::hot::env
+
+// Credentials for the complyadvantage integration suite, from the environment.
+// Unset environment variables are skipped entirely, so absent credentials
+// behave exactly as if never configured.
+::hot::ctx/set(filter-vals({
+  "complyadvantage.api.key": ::env/get("COMPLYADVANTAGE_API_KEY", ""),
+  "complyadvantage.region": ::env/get("COMPLYADVANTAGE_REGION", ""),
+  "complyadvantage.base.url": ::env/get("COMPLYADVANTAGE_BASE_URL", ""),
+  "complyadvantage.mesh.token": ::env/get("COMPLYADVANTAGE_MESH_TOKEN", ""),
+  "complyadvantage.mesh.access-key": ::env/get("COMPLYADVANTAGE_MESH_ACCESS_KEY", ""),
+  "complyadvantage.mesh.secret": ::env/get("COMPLYADVANTAGE_MESH_SECRET", ""),
+  "complyadvantage.mesh.username": ::env/get("COMPLYADVANTAGE_MESH_USERNAME", ""),
+  "complyadvantage.mesh.password": ::env/get("COMPLYADVANTAGE_MESH_PASSWORD", ""),
+  "complyadvantage.mesh.realm": ::env/get("COMPLYADVANTAGE_MESH_REALM", ""),
+  "complyadvantage.mesh.base.url": ::env/get("COMPLYADVANTAGE_MESH_BASE_URL", "")
+}, (v) { not(is-empty(v)) }))
+
+classic-configured
+meta {doc: """True when COMPLYADVANTAGE_API_KEY is set."""}
+fn (): Bool {
+  is-some(::hot::ctx/get("complyadvantage.api.key"))
+}
+
+mesh-configured
+meta {
+    doc: """True when Mesh token, v3 access-key + secret, or v2 username + password + realm are set."""
+}
+fn (): Bool {
+  has-token is-some(::hot::ctx/get("complyadvantage.mesh.token"))
+  has-v3 and(is-some(::hot::ctx/get("complyadvantage.mesh.access-key")), is-some(::hot::ctx/get("complyadvantage.mesh.secret")))
+  has-v2 and(
+    is-some(::hot::ctx/get("complyadvantage.mesh.username")),
+    is-some(::hot::ctx/get("complyadvantage.mesh.password")),
+    is-some(::hot::ctx/get("complyadvantage.mesh.realm"))
+  )
+  or(has-token, or(has-v3, has-v2))
+}
+
+skip
+meta {doc: """Record a skip and pass."""}
+fn (why: Str): Bool {
+  println(`complyadvantage integration: ${why} - skipping`)
+  assert(true, `skipped: ${why}`)
+}

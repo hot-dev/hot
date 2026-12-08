@@ -1,0 +1,205 @@
+::baselayer ns
+meta {
+    doc: """
+    Baselayer Public KYB REST API bindings for Hot: business verification
+    searches, PDF report exports, verified corporate entity profiles, standalone
+    IRS TIN verification, OFAC/PEP watchlist screening, continuous portfolio
+    monitoring, PII-redacted errors, and Svix webhook verification.
+
+    **Namespaces**
+    - `::baselayer::searches` — business searches (`/searches`, `/searches/{id}`,
+      `/searches/{id}/pdf`), `parse-search`, corporate profiles
+      (`/businesses/{id}`), standalone TIN checks (`/tin_verifications`),
+      OFAC/PEP watchlists (`/ofac/searches`, `/pep/searches`), and portfolio
+      monitoring (`/portfolio/items`, `/portfolio/groups`)
+    - `::baselayer::webhooks` — Svix / Standard Webhooks HMAC-SHA256
+      verification over raw request bodies, replay protection, event
+      normalization (`parse-event`, `dedupe-key`), and `/webhooks` endpoint
+      management
+    - `::baselayer::api` — `X-API-Key` transport, per-call credential
+      resolution, `Prefer` / `Idempotency-Key` headers, JSON body compacting,
+      `X-Next-Cursor` pagination, PII-redacted `HttpError`, and the `call`
+      escape hatch
+
+    **Setup**: set Context Variables (or pass per-call credentials via trailing
+    `opts`):
+    - `baselayer.api.key`: Sandbox or Production API key from Baselayer Console
+      (sent in `X-API-Key`; the key itself selects Sandbox vs Production on
+      `https://api.baselayer.com`)
+    - `baselayer.base.url`: optional base URL override (defaults to
+      `https://api.baselayer.com`)
+    - `baselayer.webhook.secret`: Svix signing secret (`whsec_...`) from
+      Baselayer Console > Webhooks & Logs
+
+    **Quick start**
+
+    ```hot
+    ::searches ::baselayer::searches
+
+    search ::searches/create-search({
+      name: "Howard Concrete Pumping Co Inc",
+      address: "2327 Hill Church Houston Rd, Canonsburg PA 15317",
+      officer_names: ["Frank Howard Jr"]
+    }, {prefer: "respond-async", idempotency-key: "onboarding-42"})
+
+    // ...after BusinessSearch.completed webhook arrives...
+    report ::searches/get-search(search.id)
+    ::searches/parse-search(report)
+    ```
+    """
+}
+
+ENVIRONMENTS
+meta {
+    doc: """
+    Baselayer API base URLs by environment (`production` and `sandbox` both
+    point to `https://api.baselayer.com`; the API key chooses the environment).
+
+    **Example**
+
+    ```hot
+    ::baselayer/ENVIRONMENTS.production  // "https://api.baselayer.com"
+    ::baselayer/ENVIRONMENTS.sandbox     // "https://api.baselayer.com"
+    ```
+    """
+}
+
+::baselayer::api/ENVIRONMENTS
+
+DEFAULT_ENV
+meta {
+    doc: """
+    Default Baselayer environment label (`"production"`).
+
+    **Example**
+
+    ```hot
+    ::baselayer/DEFAULT_ENV  // "production"
+    ```
+    """
+}
+
+::baselayer::api/DEFAULT_ENV
+
+BASE_URL
+meta {
+    doc: """
+    Default Baselayer API base URL (`https://api.baselayer.com`).
+
+    **Example**
+
+    ```hot
+    ::baselayer/BASE_URL  // "https://api.baselayer.com"
+    ```
+    """
+}
+
+::baselayer::api/BASE_URL
+
+DEFAULT_LIMIT
+meta {
+    doc: """
+    Default page size used by `list-all-*` helpers (`50`).
+
+    **Example**
+
+    ```hot
+    ::baselayer/DEFAULT_LIMIT  // 50
+    ```
+    """
+}
+
+::baselayer::api/DEFAULT_LIMIT
+
+SEARCH_STATES
+meta {
+    doc: """
+    Documented Baselayer business search lifecycle states (`PENDING`,
+    `EXECUTING`, `COMPLETED`, `FAILED`, `CANCELLED`).
+
+    **Example**
+
+    ```hot
+    in("COMPLETED", ::baselayer/SEARCH_STATES)  // true
+    ```
+    """
+}
+
+::baselayer::searches/SEARCH_STATES
+
+OPEN_STATES
+meta {
+    doc: """
+    In-flight Baselayer business search states (`PENDING`, `EXECUTING`).
+
+    **Example**
+
+    ```hot
+    in("PENDING", ::baselayer/OPEN_STATES)  // true
+    ```
+    """
+}
+
+::baselayer::searches/OPEN_STATES
+
+TERMINAL_STATES
+meta {
+    doc: """
+    Terminal Baselayer business search states (`COMPLETED`, `FAILED`,
+    `CANCELLED`).
+
+    **Example**
+
+    ```hot
+    in("COMPLETED", ::baselayer/TERMINAL_STATES)  // true
+    ```
+    """
+}
+
+::baselayer::searches/TERMINAL_STATES
+
+WEBHOOK_EVENTS
+meta {
+    doc: """
+    Common Baselayer webhook event types delivered in `__event__.type`.
+
+    **Example**
+
+    ```hot
+    in("BusinessSearch.completed", ::baselayer/WEBHOOK_EVENTS)  // true
+    ```
+    """
+}
+
+::baselayer::webhooks/WEBHOOK_EVENTS
+
+// Top-level convenience re-exports
+call ::baselayer::api/call
+
+create-search ::baselayer::searches/create-search
+get-search ::baselayer::searches/get-search
+list-searches ::baselayer::searches/list-searches
+list-all-searches ::baselayer::searches/list-all-searches
+export-search-pdf ::baselayer::searches/export-search-pdf
+is-done ::baselayer::searches/is-done
+parse-search ::baselayer::searches/parse-search
+
+get-business ::baselayer::searches/get-business
+verify-tin ::baselayer::searches/verify-tin
+get-tin-verification ::baselayer::searches/get-tin-verification
+search-ofac ::baselayer::searches/search-ofac
+get-ofac-search ::baselayer::searches/get-ofac-search
+search-pep ::baselayer::searches/search-pep
+
+add-portfolio-item ::baselayer::searches/add-portfolio-item
+get-portfolio-item ::baselayer::searches/get-portfolio-item
+list-portfolio-items ::baselayer::searches/list-portfolio-items
+list-all-portfolio-items ::baselayer::searches/list-all-portfolio-items
+delete-portfolio-item ::baselayer::searches/delete-portfolio-item
+list-portfolio-groups ::baselayer::searches/list-portfolio-groups
+create-portfolio-group ::baselayer::searches/create-portfolio-group
+
+verify-request ::baselayer::webhooks/verify-request
+construct-event ::baselayer::webhooks/construct-event
+parse-event ::baselayer::webhooks/parse-event
+dedupe-key ::baselayer::webhooks/dedupe-key
