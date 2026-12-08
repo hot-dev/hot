@@ -46,8 +46,8 @@ meta {
 ALERT_EVENTS
 meta {
     doc: """
-    Flagright webhook event types related to compliance alerts (including both
-    current Console event names and legacy/alternate aliases).
+    Flagright webhook event types for compliance alerts, exactly as the
+    Flagright webhook reference lists them.
 
     **Example**
 
@@ -57,35 +57,24 @@ meta {
     ```
     """
 }
-[
-  "ALERT_OPEN", "ALERT_OPENED",
-  "ALERT_CLOSED", "ALERT_CLOSE",
-  "ALERT_ESCALATED",
-  "ALERT_STATUS_CHANGES",
-  "ALERT_IN_INTERIM_STATUS", "ALERT_INTERIM_STATUS_UPDATE"
-]
+["ALERT_OPEN", "ALERT_CLOSED", "ALERT_ESCALATED", "ALERT_INTERIM_STATUS_UPDATE"]
 
 CASE_EVENTS
 meta {
     doc: """
-    Flagright webhook event types related to compliance investigation cases
-    (including both current Console event names and legacy/alternate aliases).
+    Flagright webhook event types for compliance investigation cases, exactly
+    as the Flagright webhook reference lists them. A new case arrives as
+    `CASE_OPENED` (a new alert is `ALERT_OPEN`).
 
     **Example**
 
     ```hot
-    in("CASE_OPEN", ::flagright::webhooks/CASE_EVENTS)    // true
+    in("CASE_OPENED", ::flagright::webhooks/CASE_EVENTS)  // true
     in("CASE_CLOSED", ::flagright::webhooks/CASE_EVENTS)  // true
     ```
     """
 }
-[
-  "CASE_OPEN", "CASE_OPENED",
-  "CASE_CLOSED", "CASE_CLOSE",
-  "CASE_ESCALATED",
-  "CASE_STATUS_CHANGES",
-  "CASE_IN_INTERIM_STATUS", "CASE_INTERIM_STATUS_UPDATE"
-]
+["CASE_OPENED", "CASE_CLOSED", "CASE_ESCALATED", "CASE_INTERIM_STATUS_UPDATE"]
 
 USER_EVENTS
 meta {
@@ -101,9 +90,7 @@ meta {
     """
 }
 [
-  "USER_STATE_UPDATED",
-  "KYC_STATUS_UPDATED", "KYC_STATUS_UPDATE",
-  "CRA_RISK_LEVEL_UPDATED", "CRA_RISK_LEVEL_UPDATE",
+  "USER_STATE_UPDATED", "KYC_STATUS_UPDATED", "CRA_RISK_LEVEL_UPDATED",
   "USER_TAGS_UPDATED", "USER_TAGS_DELETED"
 ]
 
@@ -452,28 +439,28 @@ fn (event: Any): Str {
 is-alert-event
 meta {
     doc: """
-    True when `event` is an alert lifecycle webhook (e.g. `ALERT_OPEN`,
-    `ALERT_OPENED`, `ALERT_CLOSED`, `ALERT_ESCALATED`, `ALERT_STATUS_CHANGES`,
+    True when `event` is one of the documented alert webhooks
+    (`ALERT_EVENTS`: `ALERT_OPEN`, `ALERT_CLOSED`, `ALERT_ESCALATED`,
     `ALERT_INTERIM_STATUS_UPDATE`).
 
     **Example**
 
     ```hot
     ::flagright::webhooks/is-alert-event({type: "ALERT_OPEN"})  // true
-    ::flagright::webhooks/is-alert-event({type: "CASE_OPEN"})   // false
+    ::flagright::webhooks/is-alert-event({type: "CASE_OPENED"})  // false
     ```
     """
 }
 fn (event: Any): Bool {
   t event-type-upper(event)
-  or(in(t, ALERT_EVENTS), starts-with(t, "ALERT_"))
+  in(t, ALERT_EVENTS)
 }
 
 is-case-event
 meta {
     doc: """
-    True when `event` is a case lifecycle webhook (e.g. `CASE_OPEN`,
-    `CASE_OPENED`, `CASE_CLOSED`, `CASE_ESCALATED`, `CASE_STATUS_CHANGES`,
+    True when `event` is one of the documented case webhooks
+    (`CASE_EVENTS`: `CASE_OPENED`, `CASE_CLOSED`, `CASE_ESCALATED`,
     `CASE_INTERIM_STATUS_UPDATE`).
 
     **Example**
@@ -486,34 +473,34 @@ meta {
 }
 fn (event: Any): Bool {
   t event-type-upper(event)
-  or(in(t, CASE_EVENTS), starts-with(t, "CASE_"))
+  in(t, CASE_EVENTS)
 }
 
 is-user-event
 meta {
     doc: """
-    True when `event` is a user state, KYC status, CRA risk level, or user tags
-    webhook (`USER_STATE_UPDATED`, `KYC_STATUS_UPDATED`,
-    `CRA_RISK_LEVEL_UPDATED`, etc.).
+    True when `event` is one of the documented user webhooks (`USER_EVENTS`:
+    `USER_STATE_UPDATED`, `KYC_STATUS_UPDATED`, `CRA_RISK_LEVEL_UPDATED`,
+    `USER_TAGS_UPDATED`, `USER_TAGS_DELETED`).
 
     **Example**
 
     ```hot
     ::flagright::webhooks/is-user-event({type: "USER_STATE_UPDATED"})  // true
-    ::flagright::webhooks/is-user-event({type: "CASE_OPEN"})           // false
+    ::flagright::webhooks/is-user-event({type: "CASE_OPENED"})         // false
     ```
     """
 }
 fn (event: Any): Bool {
   t event-type-upper(event)
-  or(in(t, USER_EVENTS), or(starts-with(t, "USER_"), or(starts-with(t, "KYC_"), starts-with(t, "CRA_"))))
+  in(t, USER_EVENTS)
 }
 
 is-opened-event
 meta {
     doc: """
     True when `event` is an alert-opened or case-opened webhook (`ALERT_OPEN`,
-    `ALERT_OPENED`, `CASE_OPEN`, `CASE_OPENED`).
+    `CASE_OPENED`).
 
     **Example**
 
@@ -524,14 +511,14 @@ meta {
     """
 }
 fn (event: Any): Bool {
-  in(event-type-upper(event), ["ALERT_OPEN", "ALERT_OPENED", "CASE_OPEN", "CASE_OPENED"])
+  in(event-type-upper(event), ["ALERT_OPEN", "CASE_OPENED"])
 }
 
 is-closed-event
 meta {
     doc: """
     True when `event` is an alert-closed or case-closed webhook (`ALERT_CLOSED`,
-    `ALERT_CLOSE`, `CASE_CLOSED`, `CASE_CLOSE`).
+    `CASE_CLOSED`).
 
     **Example**
 
@@ -542,7 +529,7 @@ meta {
     """
 }
 fn (event: Any): Bool {
-  in(event-type-upper(event), ["ALERT_CLOSED", "ALERT_CLOSE", "CASE_CLOSED", "CASE_CLOSE"])
+  in(event-type-upper(event), ["ALERT_CLOSED", "CASE_CLOSED"])
 }
 
 is-escalated-event

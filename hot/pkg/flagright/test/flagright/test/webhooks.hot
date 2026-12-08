@@ -147,24 +147,32 @@ meta ["test"] fn () {
 
 test-event-predicates
 meta ["test"] fn () {
-    assert(::webhooks/is-alert-event({type: "ALERT_OPEN"}))
-    assert(::webhooks/is-alert-event({type: "ALERT_OPENED"}))
-    assert(::webhooks/is-alert-event({type: "ALERT_CLOSED"}))
-    assert(::webhooks/is-alert-event({type: "ALERT_STATUS_CHANGES"}))
-    assert(::webhooks/is-alert-event({type: "ALERT_INTERIM_STATUS_UPDATE"}))
-    assert(not(::webhooks/is-alert-event({type: "CASE_OPEN"})))
+    // Only the event types Flagright's webhook reference lists are recognised.
+    assert-eq(["ALERT_OPEN", "ALERT_CLOSED", "ALERT_ESCALATED", "ALERT_INTERIM_STATUS_UPDATE"], ::webhooks/ALERT_EVENTS)
+    assert-eq(["CASE_OPENED", "CASE_CLOSED", "CASE_ESCALATED", "CASE_INTERIM_STATUS_UPDATE"], ::webhooks/CASE_EVENTS)
 
-    assert(::webhooks/is-case-event({type: "CASE_OPEN"}))
+    assert(::webhooks/is-alert-event({type: "ALERT_OPEN"}))
+    assert(::webhooks/is-alert-event({type: "ALERT_CLOSED"}))
+    assert(::webhooks/is-alert-event({type: "ALERT_ESCALATED"}))
+    assert(::webhooks/is-alert-event({type: "ALERT_INTERIM_STATUS_UPDATE"}))
+    assert(not(::webhooks/is-alert-event({type: "ALERT_OPENED"})), "undocumented name")
+    assert(not(::webhooks/is-alert-event({type: "ALERT_STATUS_CHANGES"})), "undocumented name")
+    assert(not(::webhooks/is-alert-event({type: "CASE_OPENED"})))
+
     assert(::webhooks/is-case-event({type: "CASE_OPENED"}))
     assert(::webhooks/is-case-event({type: "CASE_CLOSED"}))
-    assert(::webhooks/is-case-event({type: "CASE_STATUS_CHANGES"}))
     assert(::webhooks/is-case-event({type: "CASE_ESCALATED"}))
+    assert(::webhooks/is-case-event({type: "CASE_INTERIM_STATUS_UPDATE"}))
+    assert(not(::webhooks/is-case-event({type: "CASE_OPEN"})), "undocumented name")
+    assert(not(::webhooks/is-case-event({type: "CASE_STATUS_CHANGES"})), "undocumented name")
     assert(not(::webhooks/is-case-event({type: "USER_STATE_UPDATED"})))
 
     assert(::webhooks/is-user-event({type: "USER_STATE_UPDATED"}))
     assert(::webhooks/is-user-event({type: "KYC_STATUS_UPDATED"}))
     assert(::webhooks/is-user-event({type: "CRA_RISK_LEVEL_UPDATED"}))
     assert(::webhooks/is-user-event({type: "USER_TAGS_UPDATED"}))
+    assert(::webhooks/is-user-event({type: "USER_TAGS_DELETED"}))
+    assert(not(::webhooks/is-user-event({type: "KYC_STATUS_UPDATE"})), "undocumented name")
     assert(not(::webhooks/is-user-event({type: "ALERT_OPEN"})))
 
     assert(::webhooks/is-opened-event({type: "ALERT_OPEN"}))
@@ -172,8 +180,11 @@ meta ["test"] fn () {
     assert(not(::webhooks/is-opened-event({type: "ALERT_CLOSED"})))
 
     assert(::webhooks/is-closed-event({type: "ALERT_CLOSED"}))
-    assert(::webhooks/is-closed-event({type: "CASE_CLOSE"}))
-    assert(not(::webhooks/is-closed-event({type: "CASE_OPEN"})))
+    assert(::webhooks/is-closed-event({type: "CASE_CLOSED"}))
+    assert(not(::webhooks/is-closed-event({type: "CASE_CLOSE"})), "undocumented name")
+    assert(not(::webhooks/is-closed-event({type: "CASE_OPENED"})))
+    assert(not(::webhooks/is-opened-event({type: "CASE_OPEN"})), "undocumented name")
+    assert(not(::webhooks/is-opened-event({type: "ALERT_OPENED"})), "undocumented name")
 
     assert(::webhooks/is-escalated-event({type: "ALERT_ESCALATED"}))
     assert(::webhooks/is-escalated-event({type: "CASE_ESCALATED"}))
