@@ -36,6 +36,12 @@ $env:HOT_VERSION = "2.3.0"; irm https://get.hot.dev/install.ps1 | iex
 
 Pinned installs are useful when you need to finish database migrations with an older release line before moving to a newer major version.
 
+## Upgrading from Hot 3.0.22 to 3.0.23 {#upgrading-from-3-0-22-to-3-0-23}
+
+**No database migrations.** 3.0.23 runs on a 3.0.22 database as is. Replace the binaries and restart.
+
+This release adds 31 new public packages and extends `microsoft-graph`, `sumsub`, and `plaid`. If you are upgrading from 3.0.19 or earlier, check the 3.0.22 notes below on redeploying builds that bundle older packages.
+
 ## Upgrading from Hot 3.0.21 to 3.0.22 {#upgrading-from-3-0-21-to-3-0-22}
 
 **No database migrations.** 3.0.22 runs on a 3.0.21 database as is. Replace the binaries and restart.
