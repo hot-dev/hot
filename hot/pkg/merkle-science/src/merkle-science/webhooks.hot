@@ -6,21 +6,25 @@ meta {
     event normalization, and idempotency deduplication keys.
 
     **Two verification modes (fail closed, constant time):**
-    1. **HMAC-SHA256 signature (default)**: verifies `X-Signature` (configurable
-       via `options.signature-header`) against `::hot::http/raw-body(request)`
-       using `::hot::hmac/hmac-verify-hex` in constant time. Supports optional
-       `sha256=` prefixes and comma-separated rotation signatures.
-    2. **Shared webhook key (`X-WEBHOOK-KEY`)**: for Compass portals configured
-       with the static `X-WEBHOOK-KEY` header, use `verify-webhook-key` (or
-       pass `{mode: "webhook-key"}` to `verify-request` / `construct-event`).
-       Never silently downgrades from HMAC mode. Comparison runs in constant
-       time via domain-separated HMAC-SHA256.
+    1. **Shared webhook key (`X-WEBHOOK-KEY`, default)**: Compass sends the
+       webhook key you configured in its `X-WEBHOOK-KEY` header. This is the
+       only verification the Merkle Science docs describe. Comparison runs in
+       constant time via domain-separated HMAC-SHA256.
+    2. **HMAC-SHA256 signature (opt-in, `{mode: "hmac"}`)**: verifies
+       `X-Signature` (configurable via `options.signature-header`) against
+       `::hot::http/raw-body(request)` using `::hot::hmac/hmac-verify-hex`.
+       The Merkle Science docs do not describe a signature header or HMAC;
+       use this mode only if your Compass deployment is known to send one.
+       The modes never fall back to each other.
 
-    **Replay protection.** Pass `{max-age-seconds: 300}` to `verify-request` or
-    `construct-event` to enforce a freshness window against `X-Timestamp` /
-    `X-Signature-Timestamp` headers or the signed payload's `timestamp` /
-    `created_at` / `updated_at` (Unix seconds, Unix milliseconds, or RFC 3339).
-    Always deduplicate deliveries with `dedupe-key`.
+    **Replay protection (opt-in).** No timestamp is checked unless you pass
+    `{max-age-seconds: 300}` to `verify-request` or `construct-event`. In the
+    default mode the window applies only to the documented payload
+    `timestamp`. Only the opt-in HMAC mode reads `X-Timestamp` /
+    `X-Signature-Timestamp` headers and `created_at` / `updated_at`, which the
+    vendor docs do not describe. Compass replays `timestamp` verbatim across
+    retries, so a short window can reject genuine retried deliveries. Always
+    deduplicate deliveries with `dedupe-key`.
     """
 }
 
@@ -35,7 +39,8 @@ parse-int ::merkle-science::api/parse-int
 DEFAULT_SIGNATURE_HEADER
 meta {
     doc: """
-    Default HMAC-SHA256 webhook signature header (`"x-signature"`).
+    Default header for the opt-in HMAC-SHA256 mode (`"x-signature"`). The
+    Merkle Science docs do not describe a signature header.
 
     **Example**
 
@@ -49,8 +54,8 @@ meta {
 WEBHOOK_KEY_HEADER
 meta {
     doc: """
-    Header name used by Merkle Science Compass shared-secret webhook
-    authentication (`"x-webhook-key"`).
+    Header that carries your configured Merkle Science Compass webhook key
+    (`"x-webhook-key"`); checked by the default verification mode.
 
     **Example**
 
@@ -101,7 +106,9 @@ verify-signature
 meta {
     doc: """
     Verify an HMAC-SHA256 signature header against a raw webhook body in
-    constant time using `::hot::hmac/hmac-verify-hex`. Supports optional
+    constant time using `::hot::hmac/hmac-verify-hex`, for the opt-in
+    `{mode: "hmac"}` of `verify-request`. The Merkle Science docs do not
+    describe webhook signatures; the default mode checks `X-WEBHOOK-KEY`. Supports optional
     `sha256=` prefixes and comma-separated signatures during secret rotation
     (evaluating every candidate so timing never leaks which slot matched).
     Fails closed on an empty secret or empty signature, and masks `secret` via
@@ -110,7 +117,7 @@ meta {
     **Example**
 
     ```hot
-    body "{\"alert_id\":\"alt_1\",\"risk_level\":3}"
+    body "{\"event_type\":\"report:address.generated\"}"
     sig ::hot::hmac/hmac-sha256("ms_whsec_test", body)
     ::merkle-science::webhooks/verify-signature(sig, body, "ms_whsec_test")  // true
     ```
@@ -149,8 +156,9 @@ verify-webhook-key
 meta {
     ctx: {"merkle-science.webhook.secret": {required: false}},
     doc: """
-    Verify a Merkle Science Compass webhook configured with the `X-WEBHOOK-KEY`
-    shared-secret header (case-insensitive) in constant time. Uses
+    Verify that a Merkle Science Compass webhook carries your configured
+    webhook key in the `X-WEBHOOK-KEY` header (case-insensitive), in constant
+    time. This is the default mode of `verify-request`. Uses
     `merkle-science.webhook.secret` by default (halting if unset), or an
     explicit `secret`; an empty secret or missing header fails closed (`false`).
 
@@ -263,13 +271,22 @@ fn (raw: Str | Bytes): Any {
 
 extract-request-timestamp
 meta {no-doc: true}
-fn (headers: Map, parsed: Any): Any {
-  from-header or(header(headers, "x-timestamp"), header(headers, "x-signature-timestamp"))
+fn (headers: Map, parsed: Any, mode: Str): Any {
   cond {
-    is-some(from-header) => { from-header }
-    is-map(parsed) => {
-      or(get(parsed, "timestamp"), or(get(parsed, "created_at"), get(parsed, "updated_at")))
+    eq(mode, "hmac") => {
+      // Not in the vendor docs: header timestamps and created_at/updated_at
+      // are read only in the opt-in HMAC mode.
+      from-header or(header(headers, "x-timestamp"), header(headers, "x-signature-timestamp"))
+      cond {
+        is-some(from-header) => { from-header }
+        is-map(parsed) => {
+          or(get(parsed, "timestamp"), or(get(parsed, "created_at"), get(parsed, "updated_at")))
+        }
+        => { null }
+      }
     }
+
+    is-map(parsed) => { get(parsed, "timestamp") }
     => { null }
   }
 }
@@ -278,19 +295,26 @@ verify-request
 meta {
     ctx: {"merkle-science.webhook.secret": {required: false}},
     doc: """
-    Verify an inbound Merkle Science Compass webhook request over
-    `::hot::http/raw-body` using HMAC-SHA256 against `X-Signature`
-    (case-insensitive) in constant time. Uses `merkle-science.webhook.secret`
-    by default (halting if unset), or an explicit `secret`; an empty explicit
-    secret fails closed (`false`).
+    Verify an inbound Merkle Science Compass webhook request. By default it
+    checks the `X-WEBHOOK-KEY` header (case-insensitive) against the webhook
+    key in constant time, as the Merkle Science docs describe. Uses
+    `merkle-science.webhook.secret` by default (halting if unset), or an
+    explicit `secret`; an empty explicit secret fails closed (`false`).
 
     Optional `options`:
-    - `signature-header`: custom HMAC header name (default `"x-signature"`)
-    - `mode`: `"hmac"` (default) or `"webhook-key"` (checks `X-WEBHOOK-KEY` in
-      constant time; never silently downgrades from `"hmac"`)
-    - `max-age-seconds`: enforce replay window against `X-Timestamp` /
-      `X-Signature-Timestamp` or payload `timestamp` / `created_at` /
-      `updated_at`; fails closed if missing or stale
+    - `mode`: `"webhook-key"` (default) or `"hmac"`. `"hmac"` checks an
+      HMAC-SHA256 of `::hot::http/raw-body` in `X-Signature`; the Merkle
+      Science docs do not describe it. Modes never fall back to each other.
+    - `signature-header`: custom header name for `"hmac"` mode (default
+      `"x-signature"`)
+    - `max-age-seconds`: opt-in replay window; without it no timestamp is
+      checked. In the default mode it reads only the documented payload
+      `timestamp` and fails closed if that is missing or stale. Compass
+      replays `timestamp` verbatim across retries, so keep the window wider
+      than your retry policy. In `"hmac"` mode it prefers `X-Timestamp` /
+      `X-Signature-Timestamp` headers, then payload `timestamp` /
+      `created_at` / `updated_at`; the vendor docs do not describe these
+      headers.
     - `now-ms`: override current epoch milliseconds (for deterministic tests)
     - `future-skew-seconds`: allowed forward clock skew (default `60`)
 
@@ -298,10 +322,10 @@ meta {
 
     ```hot
     merkle-webhook
-    meta {webhook: {service: "merkle-science", path: "/merkle-science/webhook"}, secret-headers: ["x-signature", "x-webhook-key"]}
+    meta {webhook: {service: "merkle-science", path: "/merkle-science/webhook"}, secret-headers: ["x-webhook-key"]}
     fn (request) {
       if(not(::merkle-science::webhooks/verify-request(request)),
-        ::hot::http/HttpResponse({status: 401, body: "invalid signature"}),
+        ::hot::http/HttpResponse({status: 401, body: "invalid webhook key"}),
         ::hot::http/HttpResponse({status: 200, body: {received: true}}))
     }
     ```
@@ -320,7 +344,7 @@ fn
 },
 (request: Map, secret: Str, options: Map): Bool {
   headers or(get(request, "headers"), {})
-  mode lowercase(trim(Str(or(get(options, "mode"), "hmac"))))
+  mode lowercase(trim(Str(or(get(options, "mode"), "webhook-key"))))
   raw ::hot::http/raw-body(request)
   auth-ok cond {
     eq(mode, "hmac") => {
@@ -340,7 +364,7 @@ fn
     not(is-int(max-age)) => { false }
     => {
       parsed parse-raw-json(raw)
-      ts extract-request-timestamp(headers, if(is-err(parsed), null, parsed))
+      ts extract-request-timestamp(headers, if(is-err(parsed), null, parsed), mode)
       now-ms or(parse-int(get(options, "now-ms")), ::time/epoch-millis(::time/now()))
       skew or(parse-int(get(options, "future-skew-seconds")), DEFAULT_FUTURE_SKEW_SECONDS)
       is-fresh-timestamp(ts, max-age, now-ms, skew)
@@ -362,8 +386,8 @@ meta {
     **Example**
 
     ```hot
-    ::merkle-science::webhooks/payload-of("{\"alert_id\":\"alt_1\",\"risk_level\":3}")
-    // {alert_id: "alt_1", risk_level: 3}
+    ::merkle-science::webhooks/payload-of("{\"event_type\":\"report:address.generated\",\"version\":\"2\"}")
+    // {event_type: "report:address.generated", version: "2"}
     ```
     """
 }
@@ -402,23 +426,33 @@ parse-event
 meta {
     doc: """
     Normalize a Merkle Science Compass webhook payload (from a request Map,
-    decoded Map, JSON Str, or Bytes) into a flat Map: `{id, event-type,
-    timestamp, alert-id, entity-type, identifier, currency, risk-level,
-    risk-level-verbose, status, caller-reference, triggered-rules, data,
-    payload}`. Always verify the request first. Pure.
+    decoded Map, JSON Str, or Bytes) into a flat Map.
+
+    **Documented fields** (report-download completion events,
+    `report:{address|transaction|customer}.generated`): `event-type`
+    (`event_type`), `version`, `timestamp`, `request-id`
+    (`data.request_id`), `status` (`data.status`: `"completed"` or
+    `"failed"`), `download-url` (`data.download_url`, a signed URL valid for
+    7 days, masked with `::hot::ctx/mark-secret`), `message`
+    (`data.message`).
+
+    **Best-effort fields** (Merkle Science does not document alert event
+    payloads): `id`, `alert-id`, `entity-type`, `identifier`, `blockchain`,
+    `risk-level`, `risk-level-verbose`, `customer-id`, `triggered-rules`.
+    Also returned: `data` and the whole `payload`. Always verify the request
+    first.
 
     **Example**
 
     ```hot
     ev ::merkle-science::webhooks/parse-event({
-      id: "evt_1",
-      event_type: "alert.created",
-      alert_id: "alt_42",
-      timestamp: "2026-06-07T23:15:56Z",
-      data: {identifier: "0x0000000000000000000000000000000000000001", currency: 1, risk_level: 3, risk_level_verbose: "High Risk"}
+      event_type: "report:address.generated",
+      version: "2",
+      timestamp: "2026-06-23T10:16:42+00:00",
+      data: {request_id: "11111111-1111-1111-1111-111111111111", status: "completed"}
     })
-    ev.event-type  // "alert.created"
-    ev.risk-level  // "high"
+    ev.event-type  // "report:address.generated"
+    ev.status      // "completed"
     ```
     """
 }
@@ -428,26 +462,35 @@ fn (source: Any): Map {
     if(is-map(get(p, "alert")), untype(get(p, "alert")), {}))
   raw-level or(
     get(data, "risk_level"),
-    or(get(p, "risk_level"), or(get(data, "alert_level"), get(p, "alert_level")))
+    or(get(p, "risk_level"), or(get(data, "level"), get(p, "level")))
   )
-  verbose or(get(data, "risk_level_verbose"), get(p, "risk_level_verbose"))
+  verbose or(
+    get(data, "risk_level_verbose"),
+    or(get(p, "risk_level_verbose"), or(get(data, "level_verbose"), get(p, "level_verbose")))
+  )
+  download-url get(data, "download_url")
+  if(and(is-str(download-url), not(is-empty(download-url))), ::ctx/mark-secret(download-url))
   rules-raw or(get(data, "triggered_rules"), get(p, "triggered_rules"))
   rules if(is-vec(rules-raw), rules-raw, [])
   {
     id: or(get(p, "id"), get(p, "event_id")),
     event-type: or(get(p, "event_type"), or(get(p, "event"), get(p, "type"))),
+    version: get(p, "version"),
     timestamp: or(get(p, "timestamp"), or(get(p, "created_at"), or(get(data, "timestamp"), get(data, "created_at")))),
     alert-id: or(get(p, "alert_id"), or(get(data, "alert_id"), get(data, "id"))),
+    request-id: get(data, "request_id"),
+    download-url: download-url,
+    message: get(data, "message"),
     entity-type: or(get(data, "entity_type"), get(p, "entity_type")),
     identifier: or(
       get(data, "identifier"),
       or(get(data, "address"), or(get(data, "tx_hash"), or(get(p, "identifier"), or(get(p, "address"), get(p, "tx_hash")))))
     ),
-    currency: or(get(data, "currency"), get(p, "currency")),
+    blockchain: or(get(data, "blockchain"), get(p, "blockchain")),
     risk-level: ::screening/normalize-risk-level(raw-level, verbose),
     risk-level-verbose: verbose,
     status: or(get(data, "status"), get(p, "status")),
-    caller-reference: or(get(data, "caller_reference"), get(p, "caller_reference")),
+    customer-id: or(get(data, "customer_id"), get(p, "customer_id")),
     triggered-rules: rules,
     data: data,
     payload: p
@@ -466,11 +509,11 @@ meta {
 
     ```hot
     merkle-webhook
-    meta {webhook: {service: "merkle-science", path: "/merkle-science/webhook"}, secret-headers: ["x-signature", "x-webhook-key"]}
+    meta {webhook: {service: "merkle-science", path: "/merkle-science/webhook"}, secret-headers: ["x-webhook-key"]}
     fn (request) {
       event ::merkle-science::webhooks/construct-event(request)
       cond {
-        is-err(event) => { ::hot::http/HttpResponse({status: 401, body: "invalid signature"}) }
+        is-err(event) => { ::hot::http/HttpResponse({status: 401, body: "invalid webhook key"}) }
         => { ::hot::http/HttpResponse({status: 200, body: {key: ::merkle-science::webhooks/dedupe-key(event)}}) }
       }
     }
@@ -509,7 +552,8 @@ meta {
     Deterministic deduplication key for idempotent handling of Merkle Science
     webhook deliveries. Uses `{event-type}|{id}` when the event `id` is
     present, `{event-type}|{alert-id}|{timestamp}` when `alert-id` is present,
-    or falls back to `{event-type}|{identifier}|{currency}|{timestamp}`. Pure.
+    `{event-type}|{request-id}` for report-download events, or falls back to
+    `{event-type}|{identifier}|{blockchain}|{timestamp}`. Pure.
 
     **Example**
 
@@ -523,6 +567,7 @@ fn (event: Map): Str {
   ev-type or(get(event, "event-type"), or(get(event, "event_type"), get(event, "type")))
   ev-id or(get(event, "id"), get(event, "event_id"))
   alert-id or(get(event, "alert-id"), get(event, "alert_id"))
+  request-id or(get(event, "request-id"), get-in(event, ["data", "request_id"]))
   ts or(get(event, "timestamp"), get(event, "created_at"))
   cond {
     is-some(ev-id) => {
@@ -534,8 +579,13 @@ fn (event: Map): Str {
       parts filter([ev-type, alert-id, ts], is-some)
       join(map(parts, (v) { Str(v) }), "|")
     }
+
+    is-some(request-id) => {
+      parts filter([ev-type, request-id], is-some)
+      join(map(parts, (v) { Str(v) }), "|")
+    }
     => {
-      parts filter([ev-type, get(event, "identifier"), get(event, "currency"), ts], is-some)
+      parts filter([ev-type, get(event, "identifier"), get(event, "blockchain"), ts], is-some)
       join(map(parts, (v) { Str(v) }), "|")
     }
   }
@@ -566,7 +616,7 @@ is-high-risk-event
 meta {
     doc: """
     True when a normalized or raw webhook event carries a `"high"` or
-    `"very_high"` normalized risk level. Pure.
+    `"critical"` normalized risk level. Pure.
 
     **Example**
 
@@ -578,5 +628,5 @@ meta {
 }
 fn (event: Any): Bool {
   ev if(and(is-map(event), is-some(get(event, "risk-level"))), event, parse-event(event))
-  in(get(ev, "risk-level"), ["high", "very_high"])
+  in(get(ev, "risk-level"), ["high", "critical"])
 }

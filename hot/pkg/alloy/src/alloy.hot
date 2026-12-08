@@ -223,21 +223,6 @@ meta {
 
 ::evaluations/get-evaluation
 
-list-evaluations
-meta {
-    doc: """
-    Query `GET /evaluations` (alias of `::alloy::evaluations/list-evaluations`).
-
-    **Example**
-
-    ```hot
-    ::alloy/list-evaluations({page: 1, per_page: 25})
-    ```
-    """
-}
-
-::evaluations/list-evaluations
-
 get-parameters
 meta {
     doc: """
@@ -285,22 +270,6 @@ meta {
 }
 
 ::entities/get-entity
-
-list-entity-evaluations
-meta {
-    doc: """
-    List evaluations for an entity via `GET /entities/{entityToken}/evaluations`
-    (alias of `::alloy::entities/list-entity-evaluations`).
-
-    **Example**
-
-    ```hot
-    ::alloy/list-entity-evaluations("P-pcxJQPzEJ4v54RmUS6RW")
-    ```
-    """
-}
-
-::entities/list-entity-evaluations
 
 list-entity-documents
 meta {

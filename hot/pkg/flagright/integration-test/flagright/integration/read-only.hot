@@ -43,7 +43,7 @@ meta ["test"] fn () {
     cond {
         not(::ctx/configured()) => { ::ctx/skip("FLAGRIGHT_API_KEY is not set") }
         => {
-            out ::flagright::cases/list-cases({page: 1, pageSize: 5})
+            out ::flagright::cases/list-cases({pageSize: 5})
             cond {
                 is-err(out) => {
                     // Keys scoped strictly to FRAML API without Management API access return 403.

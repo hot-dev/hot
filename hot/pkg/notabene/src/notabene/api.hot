@@ -58,14 +58,17 @@ meta {
     audience}`.
 
     - `production`: API `https://api.notabene.id`, auth `https://auth.notabene.id/oauth/token`, audience `https://api.notabene.id`
-    - `dev` / `sandbox`: API `https://api.notabene.dev`, auth `https://auth.notabene.dev/oauth/token`, audience `https://api.notabene.dev`
+    - `dev` / `sandbox`: API `https://api.notabene.dev`, auth `https://auth.notabene.id/oauth/token`, audience `https://api.notabene.dev`
+
+    Notabene's token endpoint is the same for production and test; the
+    `audience` decides which environment the token is for.
 
     **Example**
 
     ```hot
     envs ::notabene::api/ENVIRONMENTS
     envs.production.base-url  // "https://api.notabene.id"
-    envs.dev.token-url        // "https://auth.notabene.dev/oauth/token"
+    envs.dev.token-url        // "https://auth.notabene.id/oauth/token"
     ```
     """
 }
@@ -77,12 +80,12 @@ meta {
   },
   dev: {
     base-url: "https://api.notabene.dev",
-    token-url: "https://auth.notabene.dev/oauth/token",
+    token-url: "https://auth.notabene.id/oauth/token",
     audience: "https://api.notabene.dev"
   },
   sandbox: {
     base-url: "https://api.notabene.dev",
-    token-url: "https://auth.notabene.dev/oauth/token",
+    token-url: "https://auth.notabene.id/oauth/token",
     audience: "https://api.notabene.dev"
   }
 }
@@ -810,14 +813,15 @@ derive-token-url
 meta {
     doc: """
     Derive the OAuth token URL for a base URL when no explicit `token-url`
-    is configured: maps `*.notabene.dev` to `https://auth.notabene.dev/oauth/token`,
-    `*.notabene.id` to `https://auth.notabene.id/oauth/token`, and any other
-    host to `{base-url}/oauth/token`. Exposed for testing.
+    is configured: maps `*.notabene.id` and `*.notabene.dev` to
+    `https://auth.notabene.id/oauth/token` (Notabene uses one token endpoint
+    for production and test; the `audience` selects the environment), and
+    any other host to `{base-url}/oauth/token`. Exposed for testing.
 
     **Example**
 
     ```hot
-    ::notabene::api/derive-token-url("https://api.notabene.dev")      // "https://auth.notabene.dev/oauth/token"
+    ::notabene::api/derive-token-url("https://api.notabene.dev")      // "https://auth.notabene.id/oauth/token"
     ::notabene::api/derive-token-url("https://api.eu1.notabene.id")   // "https://auth.notabene.id/oauth/token"
     ```
     """
@@ -825,8 +829,7 @@ meta {
 fn (base-url: Str): Str {
   clean normalize-url(base-url)
   cond {
-    ends-with(clean, ".notabene.dev") => { "https://auth.notabene.dev/oauth/token" }
-    ends-with(clean, ".notabene.id") => { "https://auth.notabene.id/oauth/token" }
+    or(ends-with(clean, ".notabene.id"), ends-with(clean, ".notabene.dev")) => { "https://auth.notabene.id/oauth/token" }
     => { `${clean}/oauth/token` }
   }
 }

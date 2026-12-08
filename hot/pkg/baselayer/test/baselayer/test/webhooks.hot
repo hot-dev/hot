@@ -175,5 +175,43 @@ meta ["test"] fn () {
 test-create-webhook-guards
 meta ["test"] fn () {
   assert(is-err(::wh/create-webhook("http://insecure.example.com/hook", ["BusinessSearch.completed"])), "plain http rejected")
-  assert(is-err(::wh/create-webhook("https://secure.example.com/hook", [])), "empty event_types rejected")
+  assert(is-err(::wh/create-webhook("https://secure.example.com/hook", [])), "empty filter_types rejected")
+}
+
+test-webhook-body-uses-filter-types
+meta ["test"] fn () {
+  body ::wh/webhook-body(" https://secure.example.com/hook ", ["BusinessSearch.completed", "BusinessSearch.failed"])
+  assert-eq({url: "https://secure.example.com/hook", filter_types: ["BusinessSearch.completed", "BusinessSearch.failed"]}, body)
+  assert(is-null(get(body, "event_types")), "event_types is not sent")
+}
+
+test-parse-webhook-list-reads-documented-shape
+meta ["test"] fn () {
+  page ::wh/parse-webhook-list({
+    data: [{
+      id: "ep_1srOrx2ZWZBpBUvZwXKQmoEYga2",
+      url: "https://example.com/webhook/",
+      description: "",
+      metadata: {},
+      version: 1,
+      filter_types: ["BusinessSearch.completed"],
+      created_at: "2026-01-01T00:00:00Z",
+      updated_at: "2026-01-01T00:00:00Z"
+    }],
+    done: false,
+    iterator: "iterator",
+    prev_iterator: "-iterator"
+  })
+  assert-eq(1, length(page.items))
+  assert-eq("ep_1srOrx2ZWZBpBUvZwXKQmoEYga2", page.items[0].id)
+  assert-eq(false, page.done)
+  assert-eq("iterator", page.iterator)
+  assert-eq("-iterator", page.prev-iterator)
+
+  last ::wh/parse-webhook-list({data: [], done: true, iterator: null, prev_iterator: null})
+  assert-eq([], last.items)
+  assert(last.done)
+  assert(is-null(last.iterator))
+
+  assert-eq([], ::wh/parse-webhook-list("not a map").items)
 }

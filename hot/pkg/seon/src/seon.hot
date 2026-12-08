@@ -9,9 +9,10 @@ meta {
       feedback (`label-transactions`, `label-all-transactions`), Lists API
       (`set-state-field`), and Standalone AML API v1 (`screen-aml`,
       `screen-aml-entity`)
-    - `::seon::intelligence`: standalone Email (`check-email`,
-      `check-email-v3`), Phone (`check-phone`, `check-phone-v2`), and IP
-      (`check-ip`) enrichment
+    - `::seon::intelligence`: standalone Email (`check-email-v3`), Phone
+      (`check-phone-v2`), and IP (`check-ip`) enrichment; `check-email`
+      (Email API v2.2) and `check-phone` (Phone API v1.4) call versions SEON
+      lists as deprecated
     - `::seon::webhooks`: `SEON-Signature` HMAC-SHA256 verification with
       timestamp replay protection, `construct-event`, `parse-event`, and
       `dedupe-key`
@@ -227,6 +228,9 @@ meta {
     Re-export of `::seon::intelligence/check-email`: enrich an email
     address via Email API v2.2.
 
+    **Deprecated:** SEON lists Email API v2.2 as deprecated. Use
+    `::seon::intelligence/check-email-v3` instead.
+
     **Example**
 
     ```hot
@@ -243,6 +247,9 @@ meta {
     Re-export of `::seon::intelligence/check-phone`: enrich a phone number
     via Phone API v1.4.
 
+    **Deprecated:** SEON lists Phone API v1.4 as deprecated. Use
+    `::seon::intelligence/check-phone-v2` instead.
+
     **Example**
 
     ```hot
@@ -257,7 +264,7 @@ check-ip
 meta {
     doc: """
     Re-export of `::seon::intelligence/check-ip`: enrich an IP address via
-    IP API v1.1.
+    IP API v1.
 
     **Example**
 
@@ -326,7 +333,7 @@ meta {
     **Example**
 
     ```hot
-    ::seon/call("GET", "/SeonRestService/ip-api/v1.1/1.1.1.1", {include: ["flags"]})
+    ::seon/call("GET", "/SeonRestService/ip-api/v1/1.1.1.1", {include: ["flags"]})
     ```
     """
 }

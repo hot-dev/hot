@@ -6,9 +6,12 @@ meta {
     changes, provisioning), fetch a single audit event by id, and
     normalize raw `directoryAudit` records with `summarize-audit`.
 
-    **Permissions.** `AuditLog.Read.All` (least privilege) or
-    `Directory.Read.All` (application or delegated; delegated users also
-    need a supported Entra role such as Reports Reader or Security Reader).
+    **Permissions** (application or delegated; delegated users also need a
+    supported Entra role such as Reports Reader or Security Reader):
+
+    - `list-audits`, `list-audits-since`: `AuditLog.Read.All` (least
+      privilege) or `Directory.Read.All`
+    - `get-audit`: `AuditLog.Read.All` and `Directory.Read.All`, both
     """
 }
 
@@ -186,9 +189,10 @@ get-audit
 meta {
     doc: """
     GET /auditLogs/directoryAudits/{id} - fetch a single directory audit
-    event by id. Note that Graph does not support OData query parameters
-    on this endpoint; `opts` carries per-call credentials and transport
-    settings.
+    event by id. Requires both `AuditLog.Read.All` and
+    `Directory.Read.All` (one alone is not enough, unlike the list calls).
+    Note that Graph does not support OData query parameters on this
+    endpoint; `opts` carries per-call credentials and transport settings.
 
     **Example**
 

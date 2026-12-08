@@ -5,7 +5,7 @@ meta ["test"]
 ::intel ::seon::intelligence
 
 // ============================================================================
-// GET Email v2.2, Phone v1.4, IP v1.1 request builders
+// GET Email v2.2, Phone v1.4 (deprecated by SEON), IP v1 request builders
 // ============================================================================
 
 test-check-email-request
@@ -57,11 +57,11 @@ test-check-ip-request
 meta ["test"] fn () {
   ipv4 ::intel/check-ip-request("1.1.1.1", {include: ["history", "flags"], flags_timeframe_days: 30})
   assert-eq("GET", ipv4.method)
-  assert-eq("/SeonRestService/ip-api/v1.1/1.1.1.1", ipv4.path)
+  assert-eq("/SeonRestService/ip-api/v1/1.1.1.1", ipv4.path)
   assert-eq({include: ["history", "flags"], flags_timeframe_days: 30}, ipv4.query)
 
   ipv6 ::intel/check-ip-request("2001:db8::1")
-  assert-eq("/SeonRestService/ip-api/v1.1/2001%3Adb8%3A%3A1", ipv6.path)
+  assert-eq("/SeonRestService/ip-api/v1/2001%3Adb8%3A%3A1", ipv6.path)
   assert-eq({}, ipv6.query)
 
   assert(is-err(::intel/check-ip-request("  ")), "blank IP errs")

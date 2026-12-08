@@ -31,8 +31,8 @@ Configure Microsoft Graph credentials once in Context Variables (any [`microsoft
 |---|---|---|
 | `Mail.ReadBasic` | Delegated or application | Listing folders and message metadata (no body or attachments) |
 | `Mail.Read` | Delegated or application | Reading messages, bodies, attachments, delta sync, and mail subscriptions |
-| `Mail.ReadWrite` | Delegated or application | Drafts, `update-message`, `move-message`, `delete-message`, `create-folder`, `send-draft` |
-| `Mail.Send` | Delegated or application | `send-mail`, `reply`, `reply-all`, `forward` |
+| `Mail.ReadWrite` | Delegated or application | Drafts, `update-message`, `move-message`, `delete-message`, `create-folder` |
+| `Mail.Send` | Delegated or application | `send-mail`, `send-draft`, `reply`, `reply-all`, `forward` |
 
 Application permissions require tenant admin consent and should target specific mailboxes via `opts.user` or `microsoft.outlook.user`.
 

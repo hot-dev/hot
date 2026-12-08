@@ -60,28 +60,32 @@ meta {
 Exclusion
 meta {
     doc: """
-    A normalized SAM.gov Exclusions API v4 record.
+    A normalized SAM.gov Exclusions API v4 record (one item of the
+    response's `excludedEntity` list).
 
-    - `sam-number`: SAM exclusion identifier (`samNumber`, `exclusionNumber`, or `exclusionCode`)
-    - `name`: excluded firm/vessel name or joined individual name
+    - `name`: excluded entity name (`entityName`, or `name` in older
+      responses), else the joined individual name parts
     - `first-name`, `middle-name`, `last-name`: individual name parts when present
     - `classification`: `"Firm"`, `"Individual"`, `"Vessel"`, or `"Special Entity Designation"`
-    - `exclusion-type`: legal effect (e.g. `"Ineligible (Proceedings Complete)"`)
+    - `exclusion-type`: legal effect (e.g. `"Ineligible (Proceedings Completed)"`)
     - `exclusion-program`: program scope (e.g. `"Procurement"`, `"NonProcurement"`, `"Reciprocal"`)
     - `excluding-agency-code`, `excluding-agency-name`: issuing federal agency
     - `uei`, `cage-code`, `npi`: entity and provider identifiers
-    - `active`, `record-status`: active status indicator
+    - `active`, `record-status`: from `exclusionActions.listOfActions[0].recordStatus`
     - `active-date`, `termination-date`, `create-date`, `update-date`: key dates
-    - `fascsa-order`: whether the record is a v4 FASCSA order
-    - `address`, `city`, `state-province`, `postal-code`, `country`: location fields
-    - `comments`: agency remarks
+      (`activateDate`, `terminationDate`, `createDate`, `updateDate`)
+    - `fascsa-order`: `exclusionOtherInformation.isFASCSAOrder` (`"Yes"` -> `true`, `"No"` -> `false`)
+    - `address`, `city`, `state-province`, `postal-code`, `country`: from
+      `exclusionPrimaryAddress`
+    - `secondary-addresses`: formatted `exclusionSecondaryAddress` entries
+    - `comments`: `exclusionOtherInformation.additionalComments`
     - `raw`: original unparsed API record
 
     **Example**
 
     ```hot
     rec ::sam-gov/parse-exclusion({
-      exclusionIdentification: {samNumber: "S4MR3R123", name: "ACME CORP", ueiSAM: "ZQGGHJH74DW7"},
+      exclusionIdentification: {entityName: "ACME CORP", ueiSAM: "ZQGGHJH74DW7"},
       exclusionDetails: {classificationType: "Firm", excludingAgencyCode: "DOD"}
     })
     rec.name  // "ACME CORP"
@@ -89,7 +93,6 @@ meta {
     """
 }
 type {
-    sam-number: Str?,
     name: Str?,
     first-name: Str?,
     middle-name: Str?,
@@ -114,6 +117,7 @@ type {
     state-province: Str?,
     postal-code: Str?,
     country: Str?,
+    secondary-addresses: Vec<Str>,
     comments: Str?,
     raw: Map
 }
@@ -244,17 +248,8 @@ fn (addr: Map): Str? {
 primary-action
 meta {no-doc: true}
 fn (actions-field: Any): Map {
-  cond {
-    is-vec(actions-field) => { if(is-empty(actions-field), {}, map-or-empty(first(actions-field))) }
-    is-map(actions-field) => {
-      listed get(actions-field, "listOfActions")
-      cond {
-        and(is-vec(listed), not(is-empty(listed))) => { map-or-empty(first(listed)) }
-        => { actions-field }
-      }
-    }
-    => { {} }
-  }
+  listed if(is-map(actions-field), get(actions-field, "listOfActions"), null)
+  if(and(is-vec(listed), not(is-empty(listed))), map-or-empty(first(listed)), {})
 }
 
 redact-links
@@ -287,21 +282,24 @@ fn (page: Map): Map {
 parse-exclusion
 meta {
     doc: """
-    Normalize one raw SAM.gov Exclusions API v4 JSON record into an
-    `Exclusion` struct (pure). Handles nested v4 sections
-    (`exclusionIdentification`, `exclusionDetails`, `exclusionActions`,
-    `exclusionAddress`, `exclusionOtherInformation`) as well as flat fallback
-    fields.
+    Normalize one raw SAM.gov Exclusions API v4 record (an item of the
+    response's `excludedEntity` list) into an `Exclusion` struct (pure).
+    Reads the documented v4 sections `exclusionIdentification`,
+    `exclusionDetails`, `exclusionActions.listOfActions`,
+    `exclusionPrimaryAddress` (`exclusionAddress` in older responses),
+    `exclusionSecondaryAddress`, and `exclusionOtherInformation`.
 
     **Example**
 
     ```hot
     ex ::sam-gov/parse-exclusion({
-      exclusionIdentification: {samNumber: "S4MR3R123", firstName: "JANE", lastName: "DOE", ueiSAM: null},
-      exclusionDetails: {classificationType: "Individual", excludingAgencyCode: "HHS", exclusionType: "Ineligible (Proceedings Complete)"}
+      exclusionIdentification: {firstName: "JANE", lastName: "DOE", ueiSAM: null},
+      exclusionDetails: {classificationType: "Individual", excludingAgencyCode: "HHS", exclusionType: "Ineligible (Proceedings Completed)"},
+      exclusionOtherInformation: {isFASCSAOrder: "No"}
     })
     ex.name            // "JANE DOE"
     ex.classification  // "Individual"
+    ex.fascsa-order    // false
     ```
     """
 }
@@ -309,102 +307,52 @@ fn (record: Map): Exclusion {
   ident map-or-empty(get(record, "exclusionIdentification"))
   details map-or-empty(get(record, "exclusionDetails"))
   action primary-action(get(record, "exclusionActions"))
-  addr map-or-empty(get(record, "exclusionAddress"))
+  addr map-or-empty(or(get(record, "exclusionPrimaryAddress"), get(record, "exclusionAddress")))
+  raw-secondary get(record, "exclusionSecondaryAddress")
   other map-or-empty(get(record, "exclusionOtherInformation"))
 
-  prefix str-val(or(get(ident, "prefix"), get(record, "prefix")))
-  first-name str-val(or(get(ident, "firstName"), get(record, "firstName")))
-  middle-name str-val(or(get(ident, "middleName"), get(record, "middleName")))
-  last-name str-val(or(get(ident, "lastName"), get(record, "lastName")))
-  suffix str-val(or(get(ident, "suffix"), get(record, "suffix")))
-  explicit-name str-val(or(
-    get(ident, "name"),
-    get(ident, "exclusionName"),
-    get(ident, "entityName"),
-    get(details, "exclusionName"),
-    get(record, "exclusionName"),
-    get(record, "name")
-  ))
+  prefix str-val(get(ident, "prefix"))
+  first-name str-val(get(ident, "firstName"))
+  middle-name str-val(get(ident, "middleName"))
+  last-name str-val(get(ident, "lastName"))
+  suffix str-val(get(ident, "suffix"))
+  explicit-name str-val(or(get(ident, "entityName"), get(ident, "name")))
   joined-person join(filter([prefix, first-name, middle-name, last-name, suffix], is-some), " ")
   display-name or(explicit-name, if(is-empty(joined-person), null, joined-person))
 
-  record-status str-val(or(
-    get(ident, "recordStatus"),
-    get(action, "recordStatus"),
-    get(details, "recordStatus"),
-    get(record, "recordStatus"),
-    get(record, "status")
-  ))
-  active first-some([
-    bool-flag(get(ident, "isActive")),
-    bool-flag(get(details, "isActive")),
-    bool-flag(get(record, "isActive")),
-    bool-flag(record-status)
-  ])
-  fascsa first-some([
-    bool-flag(get(details, "is_fascsa_order")),
-    bool-flag(get(details, "isFascsaOrder")),
-    bool-flag(get(details, "fascsaOrder")),
-    bool-flag(get(record, "is_fascsa_order")),
-    bool-flag(get(record, "fascsaOrder"))
-  ])
+  record-status str-val(get(action, "recordStatus"))
+  secondary-addresses cond {
+    is-vec(raw-secondary) => { filter(map(filter(raw-secondary, is-map), format-address), is-some) }
+    => { [] }
+  }
 
   Exclusion({
-    sam-number: str-val(or(
-      get(ident, "samNumber"),
-      get(ident, "exclusionNumber"),
-      get(ident, "exclusionCode"),
-      get(record, "samNumber")
-    )),
     name: display-name,
     first-name: first-name,
     middle-name: middle-name,
     last-name: last-name,
-    classification: str-val(or(
-      get(details, "classificationType"),
-      get(ident, "classificationType"),
-      get(record, "classificationType"),
-      get(record, "classification")
-    )),
-    exclusion-type: str-val(or(get(details, "exclusionType"), get(record, "exclusionType"))),
-    exclusion-program: str-val(or(get(details, "exclusionProgram"), get(record, "exclusionProgram"))),
-    excluding-agency-code: str-val(or(
-      get(details, "excludingAgencyCode"),
-      get(details, "agencyCode"),
-      get(record, "excludingAgencyCode")
-    )),
-    excluding-agency-name: str-val(or(
-      get(details, "excludingAgencyName"),
-      get(details, "agencyName"),
-      get(record, "excludingAgencyName")
-    )),
-    uei: str-val(or(get(ident, "ueiSAM"), get(record, "ueiSAM"))),
-    cage-code: str-val(or(get(ident, "cageCode"), get(record, "cageCode"))),
-    npi: str-val(or(get(ident, "npi"), get(record, "npi"))),
-    active: active,
+    classification: str-val(get(details, "classificationType")),
+    exclusion-type: str-val(get(details, "exclusionType")),
+    exclusion-program: str-val(get(details, "exclusionProgram")),
+    excluding-agency-code: str-val(get(details, "excludingAgencyCode")),
+    excluding-agency-name: str-val(get(details, "excludingAgencyName")),
+    uei: str-val(get(ident, "ueiSAM")),
+    cage-code: str-val(get(ident, "cageCode")),
+    npi: str-val(get(ident, "npi")),
+    active: bool-flag(record-status),
     record-status: record-status,
-    active-date: str-val(or(
-      get(action, "activateDate"),
-      get(action, "activationDate"),
-      get(action, "activeDate"),
-      get(record, "activeDate")
-    )),
-    termination-date: str-val(or(get(action, "terminationDate"), get(record, "terminationDate"))),
-    create-date: str-val(or(get(action, "creationDate"), get(action, "createDate"), get(record, "createDate"))),
-    update-date: str-val(or(get(action, "updateDate"), get(record, "updateDate"))),
-    fascsa-order: fascsa,
+    active-date: str-val(get(action, "activateDate")),
+    termination-date: str-val(get(action, "terminationDate")),
+    create-date: str-val(get(action, "createDate")),
+    update-date: str-val(get(action, "updateDate")),
+    fascsa-order: bool-flag(get(other, "isFASCSAOrder")),
     address: format-address(addr),
     city: str-val(get(addr, "city")),
-    state-province: str-val(or(get(addr, "stateOrProvinceCode"), get(addr, "stateProvince"))),
+    state-province: str-val(get(addr, "stateOrProvinceCode")),
     postal-code: format-postal(addr),
-    country: str-val(or(get(addr, "countryCode"), get(addr, "country"))),
-    comments: str-val(or(
-      get(details, "comments"),
-      get(action, "comments"),
-      get(other, "additionalComments"),
-      get(other, "comments"),
-      get(record, "comments")
-    )),
+    country: str-val(get(addr, "countryCode")),
+    secondary-addresses: secondary-addresses,
+    comments: str-val(get(other, "additionalComments")),
     raw: record
   })
 }
@@ -511,10 +459,12 @@ meta {no-doc: true}
   "uei": "ueiSAM",
   "uei-sam": "ueiSAM",
   "cage-code": "cageCode",
-  "first-name": "firstName",
-  "last-name": "lastName",
+  "exclusion-program": "exclusionProgram",
+  "excluding-agency-name": "excludingAgencyName",
   "state-province": "stateProvince",
-  "is-active": "isActive",
+  "zip-code": "zipCode",
+  "record-status": "recordStatus",
+  "fascsa-order": "fascsaOrder",
   "update-date": "updateDate",
   "include-sections": "includeSections",
   "page-size": "size"
@@ -531,8 +481,8 @@ meta {no-doc: true}
   "registration-status": "registrationStatus",
   "sam-registered": "samRegistered",
   "primary-naics": "primaryNaics",
-  "state-code": "stateCode",
-  "country-code": "countryCode",
+  "state-code": "physicalAddressProvinceOrStateCode",
+  "country-code": "physicalAddressCountryCode",
   "include-sections": "includeSections",
   "page-size": "size"
 }
@@ -565,18 +515,21 @@ exclusions-params
 meta {
     doc: """
     Normalize query parameters for the SAM.gov Exclusions API v4 (pure).
-    Supports exact SAM.gov parameters (`q`, `classification`,
-    `excludingAgencyCode`, `exclusionType`, `ueiSAM`, `cageCode`, `npi`,
-    `firstName`, `lastName`, `name`, `stateProvince`, `country`, `isActive`,
-    `updateDate`, `includeSections`, `page`, `size`) plus kebab-case aliases
-    such as `uei`, `cage-code`, `is-active`, and `page-size`. Clamps `size`
-    to `1..10`, drops null/blank values, and strips any `api_key`.
+    Passes SAM.gov parameters through unchanged (for example `q`,
+    `classification`, `exclusionName`, `exclusionType`, `exclusionProgram`,
+    `excludingAgencyCode`, `ueiSAM`, `cageCode`, `npi`, `stateProvince`,
+    `country`, `zipCode`, `recordStatus`, `fascsaOrder`, `updateDate`,
+    `includeSections`, `page`, `size`) and maps kebab-case aliases such as
+    `uei`, `cage-code`, `exclusion-name`, `record-status`, `fascsa-order`,
+    and `page-size`. Clamps `size` to `1..10`, drops null/blank values, and
+    strips any `api_key`. SAM.gov returns only active exclusion records, and
+    `recordStatus` accepts only `"Active"`.
 
     **Example**
 
     ```hot
-    ::sam-gov/exclusions-params({q: "Acme", is-active: true, page-size: 50, page: 0})
-    // {q: "Acme", isActive: true, size: 10, page: 0}
+    ::sam-gov/exclusions-params({q: "Acme", fascsa-order: "Yes", page-size: 50, page: 0})
+    // {q: "Acme", fascsaOrder: "Yes", size: 10, page: 0}
     ```
     """
 }
@@ -590,9 +543,10 @@ meta {
     Normalize query parameters for the SAM.gov Entity Information API v4
     (pure). Supports exact SAM.gov parameters (`ueiSAM`, `cageCode`,
     `legalBusinessName`, `registrationStatus`, `samRegistered`,
-    `primaryNaics`, `stateCode`, `includeSections`, `q`, `page`, `size`) plus
-    kebab-case aliases such as `uei`, `cage-code`, `legal-business-name`, and
-    `page-size`. Clamps `size` to `1..10`, drops null/blank values, and
+    `primaryNaics`, `physicalAddressProvinceOrStateCode`,
+    `physicalAddressCountryCode`, `includeSections`, `q`, `page`, `size`) plus
+    kebab-case aliases such as `uei`, `cage-code`, `legal-business-name`,
+    `state-code`, `country-code`, and `page-size`. Clamps `size` to `1..10`, drops null/blank values, and
     strips any `api_key`.
 
     **Example**
@@ -611,6 +565,25 @@ fn (params: Map): Map {
 // Exclusions API v4
 // ---------------------------------------------------------------------------
 
+EXCLUSIONS_ITEMS_KEY
+meta {no-doc: true}
+"excludedEntity"
+
+exclusions-page
+meta {no-doc: true}
+fn (res: Any): Map {
+  clean scrub-page(if(is-map(res), res, {}))
+  raw-items get(clean, EXCLUSIONS_ITEMS_KEY)
+  items if(is-vec(raw-items), map(filter(raw-items, is-map), parse-exclusion), [])
+  raw-total get(clean, "totalRecords")
+  {
+    total-records: if(is-int(raw-total), raw-total, length(items)),
+    results: items,
+    links: get(clean, "links"),
+    raw: clean
+  }
+}
+
 search-exclusions
 meta {
     doc: """
@@ -618,10 +591,13 @@ meta {
     Returns `{total-records, results, links, raw}` where `results` is a
     `Vec<Exclusion>` and any `api_key` in `links` is redacted.
 
-    Common `params`: `q`, `classification`, `excludingAgencyCode`,
-    `exclusionType`, `ueiSAM`, `cageCode`, `npi`, `firstName`, `lastName`,
-    `name`, `stateProvince`, `country`, `isActive`, `updateDate`,
-    `includeSections`, `page` (0-indexed), `size` (1 to 10).
+    Reads the documented v4 response `{totalRecords, excludedEntity, links}`.
+
+    Common `params`: `q`, `classification`, `exclusionName`,
+    `excludingAgencyCode`, `exclusionType`, `exclusionProgram`, `ueiSAM`,
+    `cageCode`, `npi`, `stateProvince`, `country`, `fascsaOrder`,
+    `updateDate`, `includeSections`, `page` (0-indexed, 0 to 999), `size`
+    (1 to 10).
 
     **Example**
 
@@ -644,16 +620,7 @@ fn
   cond {
     is-err(res) => { res }
     => {
-      clean scrub-page(if(is-map(res), res, {}))
-      raw-items get(clean, "results")
-      items if(is-vec(raw-items), map(filter(raw-items, is-map), parse-exclusion), [])
-      raw-total get(clean, "totalRecords")
-      {
-        total-records: if(is-int(raw-total), raw-total, length(items)),
-        results: items,
-        links: get(clean, "links"),
-        raw: clean
-      }
+      exclusions-page(res)
     }
   }
 }
@@ -669,7 +636,7 @@ meta {
     **Example**
 
     ```hot
-    rows ::sam-gov/all-exclusions({classification: "Firm", isActive: true}, 25)
+    rows ::sam-gov/all-exclusions({classification: "Firm", fascsaOrder: "Yes"}, 25)
     length(rows)
     ```
     """
@@ -687,7 +654,7 @@ fn
       page-size or(get(base, "size"), ::api/DEFAULT_PAGE_SIZE)
       rows ::api/collect-pages(
         (page, size) { ::api/call("GET", EXCLUSIONS_PATH, {...base, page: page, size: size}, opts) },
-        "results",
+        EXCLUSIONS_ITEMS_KEY,
         limit,
         page-size
       )
@@ -709,7 +676,8 @@ meta {
     `Vec<Entity>` and any `api_key` in `links` is redacted.
 
     Common `params`: `ueiSAM`, `cageCode`, `legalBusinessName`,
-    `registrationStatus`, `samRegistered`, `primaryNaics`, `stateCode`,
+    `registrationStatus`, `samRegistered`, `primaryNaics`,
+    `physicalAddressProvinceOrStateCode`, `physicalAddressCountryCode`,
     `includeSections`, `q`, `page` (0-indexed), `size` (1 to 10).
 
     **Example**

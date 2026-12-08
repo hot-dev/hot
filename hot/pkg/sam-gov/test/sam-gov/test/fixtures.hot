@@ -3,35 +3,38 @@
 // Representative SAM.gov Exclusions API v4 & Entity Information API v4 fixtures.
 
 FIRM_EXCLUSION {
+  exclusionDetails: {
+    classificationType: "Firm",
+    exclusionType: "Ineligible (Proceedings Completed)",
+    exclusionProgram: "Procurement",
+    excludingAgencyCode: "DOD",
+    excludingAgencyName: "DEPT OF DEFENSE"
+  },
   exclusionIdentification: {
-    samNumber: "S4MR3R901",
-    name: "ACME FEDERAL CONTRACTORS LLC",
     ueiSAM: "ZQGGHJH74DW7",
     cageCode: "0XLE0",
     npi: null,
-    recordStatus: "Active"
-  },
-  exclusionDetails: {
-    classificationType: "Firm",
-    exclusionType: "Ineligible (Proceedings Complete)",
-    exclusionProgram: "Procurement",
-    excludingAgencyCode: "9700",
-    excludingAgencyName: "Department of Defense",
-    is_fascsa_order: false,
-    comments: "Debarment following administrative proceedings."
+    prefix: null,
+    firstName: null,
+    middleName: null,
+    lastName: null,
+    suffix: null,
+    entityName: "ACME FEDERAL CONTRACTORS LLC",
+    dnbOpenData: null
   },
   exclusionActions: {
     listOfActions: [
       {
-        activateDate: "2024-05-16",
-        terminationDate: "2029-05-16",
-        creationDate: "2024-05-16",
-        updateDate: "2024-06-01",
+        createDate: "05-16-2024",
+        updateDate: "06-01-2024",
+        activateDate: "05-15-2024",
+        terminationDate: "05-16-2029",
+        terminationType: "Definite",
         recordStatus: "Active"
       }
     ]
   },
-  exclusionAddress: {
+  exclusionPrimaryAddress: {
     addressLine1: "123 Federal Way",
     addressLine2: "Suite 400",
     city: "Arlington",
@@ -40,53 +43,86 @@ FIRM_EXCLUSION {
     zipCodePlus4: "1234",
     countryCode: "USA"
   },
+  exclusionSecondaryAddress: [
+    {
+      addressLine1: "9 Harbor Rd",
+      addressLine2: null,
+      city: "Norfolk",
+      stateOrProvinceCode: "VA",
+      zipCode: "23510",
+      zipCodePlus4: null,
+      countryCode: "USA"
+    },
+    {
+      addressLine1: null,
+      addressLine2: null,
+      city: null,
+      stateOrProvinceCode: null,
+      zipCode: null,
+      zipCodePlus4: null,
+      countryCode: null
+    }
+  ],
   exclusionOtherInformation: {
-    additionalComments: "Additional note."
-  }
+    isFASCSAOrder: "No",
+    additionalComments: "Debarment following administrative proceedings.",
+    ctCode: null,
+    evsInvestigationStatus: null
+  },
+  vesselDetails: {callSign: null, type: null, tonnage: null, grt: null, flag: null, owner: null}
 }
 
 INDIVIDUAL_EXCLUSION {
+  exclusionDetails: {
+    classificationType: "Individual",
+    exclusionType: "Prohibition/Restriction",
+    exclusionProgram: "NonProcurement",
+    excludingAgencyCode: "HHS",
+    excludingAgencyName: "HEALTH AND HUMAN SERVICES, DEPARTMENT OF"
+  },
   exclusionIdentification: {
-    exclusionNumber: "EXC-2025-77",
+    ueiSAM: null,
+    cageCode: null,
+    npi: "1234567890",
     prefix: "Dr.",
     firstName: "JANE",
     middleName: "M",
     lastName: "DOE",
     suffix: "Jr.",
-    ueiSAM: null,
-    cageCode: null,
-    npi: "1234567890",
-    isActive: false,
-    recordStatus: "Inactive"
+    entityName: null,
+    dnbOpenData: null
   },
-  exclusionDetails: {
-    classificationType: "Individual",
-    exclusionType: "Prohibition/Restriction",
-    exclusionProgram: "NonProcurement",
-    agencyCode: "HHS",
-    agencyName: "HEALTH AND HUMAN SERVICES, DEPARTMENT OF",
-    fascsaOrder: "Yes"
+  exclusionActions: {
+    listOfActions: [
+      {
+        createDate: "01-10-2021",
+        updateDate: "01-11-2025",
+        activateDate: "01-10-2021",
+        terminationDate: null,
+        terminationType: "Indefinite",
+        recordStatus: "Active"
+      }
+    ]
   },
-  exclusionActions: [
-    {
-      activationDate: "2021-01-10",
-      terminationDate: "2025-01-10",
-      createDate: "2021-01-10",
-      updateDate: "2025-01-11",
-      comments: "Term completed."
-    }
-  ],
-  exclusionAddress: {
+  exclusionPrimaryAddress: {
+    addressLine1: null,
+    addressLine2: null,
     city: "Baltimore",
-    stateProvince: "MD",
+    stateOrProvinceCode: "MD",
     zipCode: "21201",
-    country: "USA"
+    zipCodePlus4: null,
+    countryCode: "USA"
+  },
+  exclusionSecondaryAddress: [],
+  exclusionOtherInformation: {
+    isFASCSAOrder: "Yes",
+    additionalComments: null
   }
 }
 
 EXCLUSIONS_PAGE {
   totalRecords: 2,
-  results: [FIRM_EXCLUSION, INDIVIDUAL_EXCLUSION],
+  excludedEntity: [FIRM_EXCLUSION, INDIVIDUAL_EXCLUSION],
   links: {
     selfLink: "https://api.sam.gov/entity-information/v4/exclusions?api_key=SECRET_KEY_VALUE&page=0&size=10"
   }

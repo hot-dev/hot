@@ -21,7 +21,8 @@ meta {
 
     **Setup**: context variables
     - `flagright.api.key`: API key from Flagright Console > Settings > Developers
-    - `flagright.region` (or `flagright.env`): optional, defaults to `"sandbox"`;
+    - `flagright.region` (or `flagright.env`): optional, defaults to `"sandbox"`
+      (eu-1 sandbox; `"sandbox-asia-1"` for the asia-1 sandbox);
       production regions include `"us-1"`, `"eu-1"`, `"eu-2"`, `"asia-1"`,
       `"asia-2"`, `"asia-3"`, `"au-1"`, `"me-1"`
     - `flagright.base.url`: optional custom base URL override (no trailing slash)
@@ -245,7 +246,7 @@ meta {
     **Example**
 
     ```hot
-    ::flagright/list-cases({page: 1, pageSize: 20})
+    ::flagright/list-cases({pageSize: 20})
     ```
     """
 }

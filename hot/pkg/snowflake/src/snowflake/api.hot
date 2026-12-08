@@ -48,9 +48,9 @@ meta {
 
 RETRYABLE_STATUSES
 meta {
-    doc: """HTTP status codes treated as transient by `is-retryable`: `[408, 429, 500, 502, 503, 504]`."""
+    doc: """HTTP status codes treated as transient by `is-retryable`: `[429, 500, 502, 503, 504]`. `408` is not in the list: Snowflake returns it when a statement exceeded its timeout and was cancelled, so repeating the request would only run the statement again."""
 }
-[408, 429, 500, 502, 503, 504]
+[429, 500, 502, 503, 504]
 
 USER_AGENT
 meta {no-doc: true}
@@ -491,8 +491,9 @@ is-retryable
 meta {
     doc: """
     True when a failed Snowflake call is transient and worth retrying:
-    HTTP 408, 429, 500, 502, 503, or 504. False for permanent errors (such
-    as 400, 401, 403, 404, 422 SQL errors) and non-HTTP errors.
+    HTTP 429, 500, 502, 503, or 504. False for permanent errors (such
+    as 400, 401, 403, 404, 422 SQL errors), for 408 (Snowflake cancelled
+    the statement because it exceeded its timeout), and non-HTTP errors.
 
     **Example**
 

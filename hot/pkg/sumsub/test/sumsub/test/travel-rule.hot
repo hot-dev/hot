@@ -322,7 +322,7 @@ meta ["test"] fn () {
 
 test-mark-sdk-secrets-passes-through
 meta ["test"] fn () {
-  resp {token: "_act-secret-tok", url: "https://rum.sumsub.com/idensic/l/secret"}
+  resp {token: "_act-secret-tok", link: "https://in.sumsub.com/websdk/p/secret", ttlInSecs: 1800}
   assert-eq(resp, ::tr/mark-sdk-secrets(resp))
   assert-eq("boom", err-value(::tr/mark-sdk-secrets(err("boom"))), "Err passes through")
 }
@@ -508,6 +508,8 @@ meta ["test"] fn () {
   assert(::tr/is-failed(parsed))
 
   assert(not(::tr/is-terminal({travelRuleInfo: {status: "onHold"}})))
+  assert(::tr/is-terminal({travelRuleInfo: {status: "notApplicable"}}), "a skipped exchange is final")
+  assert(not(::tr/is-failed({travelRuleInfo: {status: "notApplicable"}})), "a skipped exchange is not a failure")
   assert(not(::tr/is-failed({travelRuleInfo: {status: "finished"}})))
   assert(not(::tr/is-failed(null)))
 }

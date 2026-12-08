@@ -13,9 +13,14 @@ meta {
       using the base64-decoded 32-byte secret key. Verification enforces a
       ±5 minute (`300` seconds) replay window by default and checks every
       rotation candidate in constant time.
-    - **ComplyAdvantage Classic** signs the raw body with HMAC-SHA256 hex in
-      `X-ComplyAdvantage-Signature` (supporting optional `sha256=` prefix and
-      comma-separated rotation signatures, compared in constant time).
+    - **ComplyAdvantage Classic**: the verifier checks an HMAC-SHA256 hex
+      digest of the raw body in `X-ComplyAdvantage-Signature` (optional
+      `sha256=` prefix, comma-separated rotation signatures, constant-time
+      compare). ComplyAdvantage's Classic docs do not document a webhook
+      signature header: they describe only source IP allowlisting, HTTPS and
+      a unique URL path. Classic deliveries can be verified this way only if
+      your account has such a signature configured; otherwise protect the
+      endpoint with those documented measures.
 
     All verifiers read exact received bytes from `::hot::http/raw-body(request)`,
     mark secrets via `::hot::ctx/mark-secret`, and fail closed on empty
@@ -336,6 +341,10 @@ meta {
     candidate). Fails closed on an empty secret or signature. Exposed for
     testing.
 
+    ComplyAdvantage's Classic docs do not document a webhook signature
+    header, so Classic deliveries can be verified this way only if your
+    account has such a signature configured.
+
     **Example**
 
     ```hot
@@ -369,6 +378,11 @@ meta {
     (case-insensitive) and HMAC-SHA256 in constant time. Uses
     `complyadvantage.webhook.secret` by default (halting if unset), or an
     explicit `secret`.
+
+    ComplyAdvantage's Classic docs do not document a webhook signature
+    header (only source IP allowlisting, HTTPS and a unique URL path), so a
+    delivery without `X-ComplyAdvantage-Signature` returns `false`. Use this
+    only if your account has such a signature configured.
 
     **Example**
 
@@ -404,7 +418,9 @@ meta {
     Dispatches by header presence: `webhook-signature` uses Mesh Standard
     Webhooks (with ±300s timestamp tolerance by default);
     `x-complyadvantage-signature` uses Classic HMAC-SHA256. Fails closed if
-    neither header is present or if `secret` is empty.
+    neither header is present or if `secret` is empty. ComplyAdvantage's
+    Classic docs do not document a signature header, so unsigned Classic
+    deliveries fail verification unless your account has one configured.
 
     **Example**
 

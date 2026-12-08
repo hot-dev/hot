@@ -254,14 +254,63 @@ fn
   ::api/collect("/searches", params, limit, opts)
 }
 
+export-path
+meta {
+    doc: """
+    Path of Baselayer's PDF export endpoint for a business search:
+    `/searches/{id}/export`. Exposed for testing.
+
+    **Example**
+
+    ```hot
+    ::baselayer::searches/export-path("febe48f6-1f57-11ef-8bbf-1edb1b067314")
+    // "/searches/febe48f6-1f57-11ef-8bbf-1edb1b067314/export"
+    ```
+    """
+}
+fn (search-id: Str): Str {
+  `/searches/${seg(search-id)}/export`
+}
+
+export-result
+meta {
+    doc: """
+    Read a successful `POST /searches/{id}/export` response: the raw `Bytes`
+    when `Content-Type` is `application/pdf` or `application/octet-stream`,
+    otherwise the decoded body. Exposed for testing.
+
+    **Example**
+
+    ```hot
+    ::baselayer::searches/export-result({
+      status: 200,
+      headers: {"Content-Type": "application/pdf"},
+      body: "",
+      body-bytes: Bytes("%PDF-1.7")
+    })
+    // Bytes("%PDF-1.7")
+    ```
+    """
+}
+fn (response: Map): Any {
+  ct lowercase(or(header-ci(get(response, "headers"), "content-type"), ""))
+  cond {
+    or(contains(ct, "application/pdf"), contains(ct, "application/octet-stream")) => {
+      or(get(response, "body-bytes"), Bytes(""))
+    }
+    => { get(response, "body") }
+  }
+}
+
 export-search-pdf
 meta {
     doc: """
-    POST /searches/{id}/pdf - Export a business search report as PDF. Returns
-    `Bytes` when the response `Content-Type` is `application/pdf` or
-    `application/octet-stream`, or the decoded JSON object when Baselayer
-    returns export metadata / a download URL. Store exported PDFs safely and
-    never log raw binary contents.
+    POST /searches/{id}/export - Export a completed business search as a PDF
+    report. The request has no body. Baselayer returns the PDF directly
+    (`Content-Type: application/pdf`), which comes back as `Bytes`; any other
+    content type returns the decoded body. A search that has not completed,
+    failed, or matched no business returns a 422 `Err`. Store exported PDFs
+    safely and never log raw binary contents.
 
     **Example**
 
@@ -273,12 +322,9 @@ meta {
 }
 fn
 (search-id: Str): Any {
-  export-search-pdf(search-id, null, {})
+  export-search-pdf(search-id, {})
 },
 (search-id: Str, opts: Map): Any {
-  export-search-pdf(search-id, null, opts)
-},
-(search-id: Str, params: Any, opts: Map): Any {
   merged-opts untype(opts)
   effective-opts if(
     is-some(non-blank-str(get(merged-opts, "accept"))),
@@ -286,19 +332,8 @@ fn
     assoc(merged-opts, "accept", "application/pdf, application/json")
   )
 
-  response ::api/send-raw("POST", `/searches/${seg(search-id)}/pdf`, {}, params, effective-opts)
-  cond {
-    is-err(response) => { response }
-    => {
-      ct lowercase(or(header-ci(response.headers, "content-type"), ""))
-      cond {
-        or(contains(ct, "application/pdf"), contains(ct, "application/octet-stream")) => {
-          or(response.body-bytes, Bytes(""))
-        }
-        => { response.body }
-      }
-    }
-  }
+  response ::api/send-raw("POST", export-path(search-id), {}, null, effective-opts)
+  if(is-err(response), response, export-result(response))
 }
 
 is-done
@@ -557,28 +592,6 @@ fn
   if(is-err(body), body, ::api/send("POST", "/ofac/searches", {}, body, opts))
 }
 
-get-ofac-search
-meta {
-    doc: """
-    GET /ofac/searches/{id} - Retrieve a standalone OFAC sanctions search result
-    by ID.
-
-    **Example**
-
-    ```hot
-    hit ::baselayer::searches/get-ofac-search("ofac_123")
-    hit
-    ```
-    """
-}
-fn
-(search-id: Str): Map {
-  get-ofac-search(search-id, {})
-},
-(search-id: Str, opts: Map): Map {
-  ::api/send("GET", `/ofac/searches/${seg(search-id)}`, {}, null, opts)
-}
-
 search-pep
 meta {
     doc: """
@@ -610,22 +623,25 @@ validate-portfolio-item
 meta {
     doc: """
     Validate and compact parameters for `POST /portfolio/items`. Requires
-    `business_search_id` (or `search_id`). Exposed for testing.
+    `business_search_id` or, for an individual, `person_search_id`; `group_id`
+    is optional. Exposed for testing.
 
     **Example**
 
     ```hot
     ::baselayer::searches/validate-portfolio-item({business_search_id: "srch_1", group_id: null})
     // {business_search_id: "srch_1"}
+    ::baselayer::searches/validate-portfolio-item({person_search_id: "psrch_1"})
+    // {person_search_id: "psrch_1"}
     ```
     """
 }
 fn (params: Map): Map {
   body ::api/compact(untype(params))
-  id or(non-blank-str(get(body, "business_search_id")), non-blank-str(get(body, "search_id")))
+  id or(non-blank-str(get(body, "business_search_id")), non-blank-str(get(body, "person_search_id")))
   if(
     is-null(id),
-    err("baselayer: add-portfolio-item requires business_search_id; nothing was sent"),
+    err("baselayer: add-portfolio-item requires business_search_id or person_search_id; nothing was sent"),
     body
   )
 }
@@ -635,7 +651,8 @@ meta {
     doc: """
     POST /portfolio/items - Enroll a completed search in Baselayer Portfolio
     Monitoring for ongoing Secretary of State, lien, bankruptcy, and watchlist
-    change alerts. Pass `business_search_id` (from `create-search`).
+    change alerts. Pass `business_search_id` (from `create-search`), or
+    `person_search_id` to monitor an individual, plus an optional `group_id`.
 
     **Example**
 

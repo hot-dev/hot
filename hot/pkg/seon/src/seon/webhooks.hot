@@ -6,15 +6,24 @@ meta {
     generation.
 
     SEON signs webhook deliveries with HMAC-SHA256 using your webhook
-    signing secret and sends the signature in the `SEON-Signature` header:
-    `t=<unix_seconds>,kid=<key_id>,v1=<hex_hmac_sha256>`. The signed bytes
-    are `${t}.${raw_body}` over `::hot::http/raw-body(request)`. Multiple
-    `v1=` entries may appear during key rotation; any matching signature
-    verifies in constant time.
+    signing secret and sends it in the `SEON-Signature` header, a
+    comma-separated list of `key=value` entries that includes the timestamp
+    (`t=<unix_seconds>`), a key ID, and one or more `sig=<hex_hmac_sha256>`
+    signatures. The signed string is `${t}.${raw_body}` over
+    `::hot::http/raw-body(request)`, and the signature is lowercase hex.
+    Several `sig=` entries may appear during key rotation; any matching
+    signature verifies, and each is compared in constant time.
 
     Because the timestamp is signed, `verify-request` also enforces a
     replay window (300 seconds by default; pass `0` to disable timestamp
-    checking). Deliveries also include a unique `Request-Id` header for
+    checking). Unlike SEON's sample verifier, which only rejects old
+    timestamps, the window applies in both directions: a timestamp more
+    than the tolerance in the future is rejected too, as a replay guard.
+
+    Unsigned deliveries are rejected by design. SEON sends deliveries
+    unsigned when no signing key is set up for the webhook; set up a
+    signing key in SEON and store it in `seon.webhook.secret`, or these
+    functions accept nothing. Deliveries also include a unique `Request-Id` header for
     idempotency — pass the parsed event to `dedupe-key` to ignore retries.
     When registering a webhook URL, SEON sends a signed `{"event": "ping"}`
     validation request that must receive HTTP 200.
@@ -94,15 +103,20 @@ meta {
 parse-signature-header
 meta {
     doc: """
-    Parse a `SEON-Signature` header into `{t: Str, kid: Str?, v1: Vec<Str>}`.
-    Supports comma-separated `key=value` entries and multiple `v1=` values
-    during key rotation; unknown keys are ignored.
+    Parse a `SEON-Signature` header into `{t: Str, sigs: Vec<Str>, parts: Map}`,
+    following SEON's reference verifier: the header is split on `,`, every
+    `sig` entry is collected as a candidate signature (several appear during
+    key rotation), and every other `key=value` entry, such as `t` and the
+    key ID, is kept in `parts` (keys lowercased). `t` is the timestamp entry,
+    or `""` when absent.
 
     **Example**
 
     ```hot
-    ::seon::webhooks/parse-signature-header("t=1735689600,kid=k1,v1=aa,v1=bb")
-    // {t: "1735689600", kid: "k1", v1: ["aa", "bb"]}
+    p ::seon::webhooks/parse-signature-header("t=1735689600,sig=aa,sig=bb")
+    p.t      // "1735689600"
+    p.sigs   // ["aa", "bb"]
+    p.parts  // {t: "1735689600"}
     ```
     """
 }
@@ -114,12 +128,12 @@ fn (header-value: Str): Map {
     v if(gte(length(kv), 2), trim(join(rest(kv), "=")), "")
     cond {
       or(is-empty(k), is-empty(v)) => { acc }
-      eq(k, "t") => { {...acc, t: v} }
-      eq(k, "kid") => { {...acc, kid: v} }
-      eq(k, "v1") => { {...acc, v1: concat(acc.v1, [v])} }
-      => { acc }
+      // `sig` is SEON's documented signature entry; `v1` is also accepted.
+      or(eq(k, "sig"), eq(k, "v1")) => { {...acc, sigs: concat(acc.sigs, [v])} }
+      eq(k, "t") => { {...acc, t: v, parts: assoc(acc.parts, k, v)} }
+      => { {...acc, parts: assoc(acc.parts, k, v)} }
     }
-  }, {t: "", kid: null, v1: []})
+  }, {t: "", sigs: [], parts: {}})
 }
 
 signed-payload
@@ -131,7 +145,7 @@ fn (timestamp: Str, raw-body: Str | Bytes): Str | Bytes {
 sign-payload
 meta {
     doc: """
-    Compute the lowercase hex HMAC-SHA256 `v1` signature for `${t}.${raw_body}`
+    Compute the lowercase hex HMAC-SHA256 `sig` signature for `${t}.${raw_body}`
     keyed with `secret`. The secret is marked via `::hot::ctx/mark-secret`.
     Useful for generating test vectors.
 
@@ -159,9 +173,11 @@ meta {
     Verify a `SEON-Signature` header value against a raw body and secret at
     an explicit Unix timestamp `now` (seconds), enforcing a replay window of
     `tolerance-seconds` (`0` disables the timestamp check; negative values
-    always fail). Fails closed on an empty secret, missing or non-numeric
-    timestamp, or missing `v1` signature. Every `v1` candidate is compared
-    in constant time. Exposed for deterministic testing; use
+    always fail). The window is two-sided: unlike SEON's sample verifier,
+    which only rejects old timestamps, a timestamp more than
+    `tolerance-seconds` ahead of `now` is also rejected. Fails closed on
+    an empty secret, missing or non-numeric timestamp, or missing `sig`
+    signature. Every `sig` candidate is compared in constant time. Exposed for deterministic testing; use
     `verify-request` in webhook handlers.
 
     **Example**
@@ -169,7 +185,7 @@ meta {
     ```hot
     body "{\"event\":\"ping\"}"
     sig ::seon::webhooks/sign-payload("whsec_test", 1735689600, body)
-    header `t=1735689600,kid=k1,v1=${sig}`
+    header `t=1735689600,sig=${sig}`
     ::seon::webhooks/verify-signature-at(header, body, "whsec_test", 300, 1735689700)  // true
     ::seon::webhooks/verify-signature-at(header, body, "whsec_test", 300, 1735699999)  // false
     ```
@@ -185,12 +201,12 @@ fn (header-value: Str, raw-body: Str | Bytes, secret: Str, tolerance-seconds: In
       ::ctx/mark-secret(secret)
       parsed parse-signature-header(header-value)
       cond {
-        is-empty(parsed.v1) => { false }
+        is-empty(parsed.sigs) => { false }
         not(::re/is-match(parsed.t, "^[0-9]{1,15}$")) => { false }
         => {
           expected ::hmac/hmac-sha256(secret, signed-payload(parsed.t, raw-body))
           // Compare every candidate (no short-circuit), each in constant time.
-          matches map(parsed.v1, (candidate) { secure-compare(expected, lowercase(candidate)) })
+          matches map(parsed.sigs, (candidate) { secure-compare(expected, lowercase(candidate)) })
           valid in(true, matches)
           cond {
             not(valid) => { false }
@@ -235,8 +251,16 @@ meta {
 
     Uses `seon.webhook.secret` by default and halts with `fail` when it is
     unset; or accepts an explicit secret (an empty explicit secret fails
-    closed and returns `false`). Default timestamp replay window is 300
-    seconds (`0` disables replay checking).
+    closed and returns `false`). A request with no `SEON-Signature` header
+    returns `false`: SEON sends deliveries unsigned when no signing key is
+    set up for the webhook, and this package rejects them by design, so a
+    signing key must be configured in SEON for this handler to accept
+    anything.
+
+    Default timestamp replay window is 300 seconds (`0` disables replay
+    checking). Unlike SEON's sample verifier, which only rejects old
+    timestamps, a timestamp more than the tolerance in the future is also
+    rejected.
 
     **Example**
 

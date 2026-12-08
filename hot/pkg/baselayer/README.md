@@ -1,6 +1,6 @@
 # baselayer
 
-[Baselayer](https://www.baselayer.com) Public KYB REST API bindings for Hot: business verification searches (`POST /searches`, `GET /searches`, `GET /searches/{id}`, PDF report export `POST /searches/{id}/pdf`), corporate entity profiles (`GET /businesses/{id}`), standalone IRS TIN verification (`POST /tin_verifications`), standalone OFAC and PEP watchlist screening (`POST /ofac/searches`, `POST /pep/searches`), continuous portfolio monitoring (`/portfolio/items`, `/portfolio/groups`), `X-Next-Cursor` pagination, PII-redacted `HttpError` responses, and Svix / Standard Webhooks signature verification. Anything not wrapped is one `::baselayer::api/call` away.
+[Baselayer](https://www.baselayer.com) Public KYB REST API bindings for Hot: business verification searches (`POST /searches`, `GET /searches`, `GET /searches/{id}`, PDF report export `POST /searches/{id}/export`), corporate entity profiles (`GET /businesses/{id}`), standalone IRS TIN verification (`POST /tin_verifications`), standalone OFAC and PEP watchlist screening (`POST /ofac/searches`, `POST /pep/searches`), continuous portfolio monitoring (`/portfolio/items`, `/portfolio/groups`), `X-Next-Cursor` pagination, PII-redacted `HttpError` responses, and Svix / Standard Webhooks signature verification. Anything not wrapped is one `::baselayer::api/call` away.
 
 ## Install
 
@@ -74,14 +74,14 @@ fn (request) {
 
 - **`::baselayer`**: Top-level constants (`BASE_URL`, `ENVIRONMENTS`, `DEFAULT_ENV`, `DEFAULT_LIMIT`, `SEARCH_STATES`, `OPEN_STATES`, `TERMINAL_STATES`, `WEBHOOK_EVENTS`) and convenience re-exports for core search, compliance, portfolio, and webhook functions.
 - **`::baselayer::searches`**:
-  - Business searches: `create-search`, `get-search`, `list-searches`, `list-all-searches`, `export-search-pdf`, `is-done`, `parse-search`, `validate-create`
+  - Business searches: `create-search`, `get-search`, `list-searches`, `list-all-searches`, `export-search-pdf`, `export-path`, `export-result`, `is-done`, `parse-search`, `validate-create`
   - Corporate profiles: `get-business`
   - Standalone IRS TIN verification: `verify-tin`, `get-tin-verification`, `validate-tin-params`
-  - Standalone watchlists: `search-ofac`, `get-ofac-search`, `search-pep`
+  - Standalone watchlists: `search-ofac`, `search-pep`
   - Portfolio monitoring: `add-portfolio-item`, `get-portfolio-item`, `list-portfolio-items`, `list-all-portfolio-items`, `delete-portfolio-item`, `list-portfolio-groups`, `create-portfolio-group`, `validate-portfolio-item`
 - **`::baselayer::webhooks`**:
   - Signature verification & normalization: `verify-request`, `verify-signature`, `verify-at`, `construct-event`, `parse-event`, `dedupe-key`, `decode-secret`, `signed-content`, `sign`
-  - Endpoint management: `list-webhooks`, `create-webhook`, `get-webhook`, `delete-webhook`
+  - Endpoint management: `list-webhooks`, `parse-webhook-list`, `create-webhook`, `webhook-body`, `get-webhook`, `delete-webhook`
 - **`::baselayer::api`**:
   - Transport & escape hatch: `call`, `send`, `send-raw`, `build-request`, `auth-headers`, `resolve`, `resolve-from`, `normalize-base-url`
   - Serialization & URLs: `compact`, `query-string`, `seg`
@@ -92,7 +92,9 @@ fn (request) {
 
 - **Sandbox data**: Sandbox and Production share `https://api.baselayer.com`, selected by API key. Sandbox searches are free and match pre-configured test cases from the Baselayer documentation (whitespace-sensitive); arbitrary real businesses typically do not match in Sandbox.
 - **No silent retries**: Transient failures (`408`, `429`, `500`, `502`, `503`, `504`) return `err(HttpError)` with any `Retry-After` seconds parsed into `retry-after`. Check `::baselayer::api/is-retryable(e)` and let a Hot handler or schedule `retry` policy back off. For `POST` searches, pass `idempotency-key` in `opts` so retries return the original resource instead of creating duplicates.
-- **Pagination**: List endpoints accept `limit` and either `cursor` (from `X-Next-Cursor` / `next_cursor`) or `offset`, which Baselayer does not allow simultaneously.
+- **Pagination**: `list-searches`, `list-portfolio-items`, and `list-portfolio-groups` accept `limit` and either `cursor` (from `X-Next-Cursor` / `next_cursor`) or `offset`, which Baselayer does not allow simultaneously. `list-webhooks` takes no parameters: `GET /webhooks` returns `{data, done, iterator, prev_iterator}` and Baselayer documents no way to request a further page.
+- **PDF export**: `export-search-pdf` calls `POST /searches/{id}/export` with no body and returns the PDF as `Bytes`. Only completed searches with a matched business can be exported; others return a 422 `Err`.
+- **Watchlist batches**: OFAC batch screening (`/ofac/searches/batches`) is not wrapped; use `::baselayer::api/call`.
 - **PII & secret redaction**: `HttpError` redacts sensitive keys (`tin`, `ein`, `ssn`, `dob`, `date_of_birth`, `email`, `x-api-key`, `secret`, `download_url`, etc.) and masks email addresses and 4+ digit runs in error messages. `parse-search` never copies raw TINs, SSNs, DOBs, or emails.
 - **Webhooks**: Baselayer delivers webhooks through Svix (`svix-id`, `svix-timestamp`, `svix-signature`, or `webhook-*` aliases) with `whsec_...` signing secrets. `verify-request` verifies against `::hot::http/raw-body(request)` in constant time, rejects empty/malformed secrets, and enforces a 300-second replay window by default. Always deduplicate deliveries using `::baselayer::webhooks/dedupe-key`.
 - **Unwrapped endpoints**: Use `::baselayer::api/call` for additional Baselayer routes such as `/person_searches`, `/lien_searches`, `/docket_searches`, `/autocomplete/sessions`, `/prefill/businesses`, and portfolio monitoring/notification policies.

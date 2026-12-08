@@ -27,15 +27,21 @@ meta {
     doc: """
     GET /vendors - List one page of third-party vendors tracked in Drata.
 
-    `params` supports `page` (1-indexed, default 1), `limit` (1..50, default
-    20), `q` (search term), `category`, `risk`, `status` (e.g. `ACTIVE`,
-    `UNDER_REVIEW`, `PROSPECTIVE`), and `securityReviewStatus`.
+    `params` supports `cursor` (omit it for the first page, then pass the
+    previous response's `pagination.cursor`), `size` (1..500, default 50),
+    `sort` (`createdAt` or `updatedAt`), `sortDir` (`ASC` or `DESC`),
+    `includeTotalCount`, and filters such as `category`, `risk` (`NONE`,
+    `LOW`, `MODERATE`, `HIGH`), `status` (e.g. `ACTIVE`, `UNDER_REVIEW`,
+    `PROSPECTIVE`) and `impactLevel`. The endpoint takes no `page`, `limit`
+    or `q`; free-text search is a separate endpoint (`GET /vendors-search`)
+    that this package does not wrap.
 
     **Example**
 
     ```hot
-    page ::drata::vendors/list-vendors({page: 1, limit: 50, risk: "HIGH"})
+    page ::drata::vendors/list-vendors({size: 50, risk: "HIGH"})
     page.data
+    page.pagination.cursor
     ```
     """
 }
@@ -54,8 +60,8 @@ list-all-vendors
 meta {
     doc: """
     Collect up to `max-items` third-party vendors (default 500) from
-    `GET /vendors`, following `page`/`limit`/`total` pagination (or
-    `pagination.cursor` if returned).
+    `GET /vendors`, following `pagination.cursor`. Pass `size` (1..500)
+    in `params` to set the page size.
 
     **Example**
 

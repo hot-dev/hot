@@ -222,7 +222,7 @@ test-decode-body-and-not-json-error
 meta ["test"]
 fn () {
   url "https://api.sam.gov/entity-information/v4/exclusions?api_key=SECRET_XYZ&size=1"
-  assert-eq({totalRecords: 0, results: []}, ::api/decode-body(HttpResponse({status: 200, headers: {}, body: "{\"totalRecords\": 0, \"results\": []}"}), url))
+  assert-eq({totalRecords: 0, excludedEntity: []}, ::api/decode-body(HttpResponse({status: 200, headers: {}, body: "{\"totalRecords\": 0, \"excludedEntity\": []}"}), url))
   assert-eq({totalRecords: 1}, ::api/decode-body(HttpResponse({status: 200, headers: {}, body: {totalRecords: 1}}), url))
   assert-eq([1, 2], ::api/decode-body(HttpResponse({status: 200, headers: {}, body: Bytes("[1, 2]")}), url))
 
@@ -285,10 +285,10 @@ fn () {
     exclusion-type: "Voluntary Exclusion",
     uei: "ZQGGHJH74DW7",
     cage-code: "0XLE0",
-    first-name: "Jane",
-    last-name: "Doe",
+    exclusion-name: "Jane Doe",
     state-province: "VA",
-    is-active: false,
+    record-status: "Active",
+    fascsa-order: "Yes",
     update-date: "01/01/2025",
     include-sections: ["exclusionIdentification", "exclusionDetails"],
     page: 0,
@@ -301,10 +301,12 @@ fn () {
   assert-eq("Voluntary Exclusion", ep.exclusionType)
   assert-eq("ZQGGHJH74DW7", ep.ueiSAM)
   assert-eq("0XLE0", ep.cageCode)
-  assert-eq("Jane", ep.firstName)
-  assert-eq("Doe", ep.lastName)
+  assert-eq("Jane Doe", ep.exclusionName)
   assert-eq("VA", ep.stateProvince)
-  assert-eq(false, ep.isActive)
+  assert-eq("Active", ep.recordStatus, "record-status maps to documented recordStatus")
+  assert-eq("Yes", ep.fascsaOrder)
+  assert-eq(null, get(ep, "isActive"), "undocumented isActive is never sent")
+  assert-eq(null, get(ep, "firstName"), "first-name alias removed")
   assert-eq("01/01/2025", ep.updateDate)
   assert-eq(["exclusionIdentification", "exclusionDetails"], ep.includeSections)
   assert-eq(0, ep.page)
@@ -318,6 +320,8 @@ fn () {
     legal-business-name: "ACME",
     registration-status: "A",
     primary-naics: "541512",
+    state-code: "VA",
+    country-code: "USA",
     include-sections: ["entityRegistration", "coreData"],
     page: -3,
     page-size: 0,
@@ -328,6 +332,10 @@ fn () {
   assert-eq("ACME", entp.legalBusinessName)
   assert-eq("A", entp.registrationStatus)
   assert-eq("541512", entp.primaryNaics)
+  assert-eq("VA", entp.physicalAddressProvinceOrStateCode, "state-code maps to documented parameter")
+  assert-eq("USA", entp.physicalAddressCountryCode, "country-code maps to documented parameter")
+  assert-eq(null, get(entp, "stateCode"))
+  assert-eq(null, get(entp, "countryCode"))
   assert-eq(0, entp.page, "negative page clamped to 0")
   assert-eq(1, entp.size, "non-positive size clamped to 1")
   assert-eq(null, get(entp, "api-key"))
@@ -340,11 +348,11 @@ fn () {
 test-next-page
 meta ["test"]
 fn () {
-  assert-eq(1, ::api/next-page({totalRecords: 25, results: []}, 0, 10))
-  assert-eq(2, ::api/next-page({totalRecords: 25, results: []}, 1, 10))
-  assert-eq(null, ::api/next-page({totalRecords: 25, results: []}, 2, 10))
-  assert-eq(null, ::api/next-page({totalRecords: 20, results: []}, 1, 10))
-  assert-eq(null, ::api/next-page({totalRecords: 50000, results: []}, 999, 10), "stops at 10,000-record sync cap")
+  assert-eq(1, ::api/next-page({totalRecords: 25, excludedEntity: []}, 0, 10))
+  assert-eq(2, ::api/next-page({totalRecords: 25, excludedEntity: []}, 1, 10))
+  assert-eq(null, ::api/next-page({totalRecords: 25, excludedEntity: []}, 2, 10))
+  assert-eq(null, ::api/next-page({totalRecords: 20, excludedEntity: []}, 1, 10))
+  assert-eq(null, ::api/next-page({totalRecords: 50000, excludedEntity: []}, 999, 10), "stops at 10,000-record sync cap")
   assert-eq(1, ::api/next-page({links: {nextLink: "https://api.sam.gov/..."}}, 0, 10), "falls back to nextLink when totalRecords absent")
   assert-eq(1, ::api/next-page({links: [{rel: "self", href: "https://api.sam.gov/a"}, {rel: "next", href: "https://api.sam.gov/b"}]}, 0, 10), "supports Vec links with rel=next")
   assert-eq(null, ::api/next-page({links: [{rel: "self", href: "https://api.sam.gov/a"}]}, 0, 10))
@@ -363,23 +371,23 @@ fn () {
     start mul(page, size)
     end min(add(start, size), 25)
     rows if(gte(start, 25), [], map(range(start, end), (i) { {id: i, page: page} }))
-    {totalRecords: 25, results: rows}
+    {totalRecords: 25, excludedEntity: rows}
   }
 
-  all-rows ::api/collect-pages(fetch, "results", 100, 10)
+  all-rows ::api/collect-pages(fetch, "excludedEntity", 100, 10)
   assert-eq(25, length(all-rows))
   assert-eq(0, first(all-rows).id)
   assert-eq(24, last(all-rows).id)
   assert-eq(2, last(all-rows).page)
 
-  capped ::api/collect-pages(fetch, "results", 12, 10)
+  capped ::api/collect-pages(fetch, "excludedEntity", 12, 10)
   assert-eq(12, length(capped))
   assert-eq(11, last(capped).id)
 
-  small ::api/collect-pages(fetch, "results", 3, 10)
+  small ::api/collect-pages(fetch, "excludedEntity", 3, 10)
   assert-eq(3, length(small))
 
-  none ::api/collect-pages(fetch, "results", 0, 10)
+  none ::api/collect-pages(fetch, "excludedEntity", 0, 10)
   assert-eq([], none)
 }
 
@@ -397,13 +405,13 @@ fn () {
   assert-eq("AB12CD34EF56", parsed[1].uei)
 
   // Stops cleanly on empty page even if totalRecords claims more
-  empty-stop ::api/collect-pages((p, s) { {totalRecords: 100, results: []} }, "results", 50, 10)
+  empty-stop ::api/collect-pages((p, s) { {totalRecords: 100, excludedEntity: []} }, "excludedEntity", 50, 10)
   assert-eq([], empty-stop)
 
   // Propagates error on page 1
   err-out ::api/collect-pages((p, s) {
-    if(eq(p, 0), {totalRecords: 20, results: [{id: 0}]}, err(::api/HttpError(HttpResponse({status: 429, headers: {"retry-after": "30"}, body: ::fx/OVER_RATE_LIMIT_BODY}))))
-  }, "results", 20, 10)
+    if(eq(p, 0), {totalRecords: 20, excludedEntity: [{id: 0}]}, err(::api/HttpError(HttpResponse({status: 429, headers: {"retry-after": "30"}, body: ::fx/OVER_RATE_LIMIT_BODY}))))
+  }, "excludedEntity", 20, 10)
   assert(is-err(err-out), "error from later page is returned")
   assert(::api/is-retryable(err-out), "429 is retryable")
   assert-eq(30, err-value(err-out).retry-after)
@@ -411,7 +419,7 @@ fn () {
   // Treats HTML 200 maintenance response as Err
   html-out ::api/collect-pages((p, s) {
     ::api/decode-body(HttpResponse({status: 200, headers: {}, body: "<html>Maintenance</html>"}), "https://api.sam.gov/entity-information/v4/exclusions")
-  }, "results", 10, 10)
+  }, "excludedEntity", 10, 10)
   assert(is-err(html-out), "maintenance page fails pagination")
   assert-eq("NOT_JSON", err-value(html-out).code)
 }
@@ -424,29 +432,29 @@ test-parse-exclusion-firm
 meta ["test"]
 fn () {
   ex ::sam/parse-exclusion(::fx/FIRM_EXCLUSION)
-  assert-eq("S4MR3R901", ex.sam-number)
   assert-eq("ACME FEDERAL CONTRACTORS LLC", ex.name)
   assert-eq(null, ex.first-name)
   assert-eq("Firm", ex.classification)
-  assert-eq("Ineligible (Proceedings Complete)", ex.exclusion-type)
+  assert-eq("Ineligible (Proceedings Completed)", ex.exclusion-type)
   assert-eq("Procurement", ex.exclusion-program)
-  assert-eq("9700", ex.excluding-agency-code)
-  assert-eq("Department of Defense", ex.excluding-agency-name)
+  assert-eq("DOD", ex.excluding-agency-code)
+  assert-eq("DEPT OF DEFENSE", ex.excluding-agency-name)
   assert-eq("ZQGGHJH74DW7", ex.uei)
   assert-eq("0XLE0", ex.cage-code)
   assert-eq(null, ex.npi)
   assert-eq(true, ex.active)
   assert-eq("Active", ex.record-status)
-  assert-eq("2024-05-16", ex.active-date)
-  assert-eq("2029-05-16", ex.termination-date)
-  assert-eq("2024-05-16", ex.create-date)
-  assert-eq("2024-06-01", ex.update-date)
-  assert-eq(false, ex.fascsa-order, "explicit boolean false must stay false, not null")
+  assert-eq("05-15-2024", ex.active-date)
+  assert-eq("05-16-2029", ex.termination-date)
+  assert-eq("05-16-2024", ex.create-date)
+  assert-eq("06-01-2024", ex.update-date)
+  assert-eq(false, ex.fascsa-order, "isFASCSAOrder \"No\" is false, not null")
   assert-eq("123 Federal Way, Suite 400, Arlington, VA 22202-1234, USA", ex.address)
   assert-eq("Arlington", ex.city)
   assert-eq("VA", ex.state-province)
   assert-eq("22202-1234", ex.postal-code)
   assert-eq("USA", ex.country)
+  assert-eq(["9 Harbor Rd, Norfolk, VA 23510, USA"], ex.secondary-addresses, "blank secondary entries dropped")
   assert-eq("Debarment following administrative proceedings.", ex.comments)
   assert-eq(::fx/FIRM_EXCLUSION, ex.raw)
 }
@@ -455,8 +463,7 @@ test-parse-exclusion-individual-and-empty
 meta ["test"]
 fn () {
   ex ::sam/parse-exclusion(::fx/INDIVIDUAL_EXCLUSION)
-  assert-eq("EXC-2025-77", ex.sam-number)
-  assert-eq("Dr. JANE M DOE Jr.", ex.name)
+  assert-eq("Dr. JANE M DOE Jr.", ex.name, "null entityName falls back to name parts")
   assert-eq("JANE", ex.first-name)
   assert-eq("M", ex.middle-name)
   assert-eq("DOE", ex.last-name)
@@ -466,18 +473,50 @@ fn () {
   assert-eq("HHS", ex.excluding-agency-code)
   assert-eq("HEALTH AND HUMAN SERVICES, DEPARTMENT OF", ex.excluding-agency-name)
   assert-eq("1234567890", ex.npi)
-  assert-eq(false, ex.active, "explicit isActive false must stay false")
-  assert-eq("Inactive", ex.record-status)
-  assert-eq("2021-01-10", ex.active-date)
-  assert-eq("2025-01-10", ex.termination-date)
-  assert-eq(true, ex.fascsa-order)
+  assert-eq(true, ex.active)
+  assert-eq("Active", ex.record-status)
+  assert-eq("01-10-2021", ex.active-date)
+  assert-eq(null, ex.termination-date)
+  assert-eq(true, ex.fascsa-order, "isFASCSAOrder \"Yes\" is true")
   assert-eq("Baltimore, MD 21201, USA", ex.address)
-  assert-eq("Term completed.", ex.comments)
+  assert-eq([], ex.secondary-addresses)
+  assert-eq(null, ex.comments)
 
   empty ::sam/parse-exclusion({})
   assert-eq(null, empty.name)
   assert-eq(null, empty.active)
   assert-eq(null, empty.fascsa-order)
+  assert-eq([], empty.secondary-addresses)
+}
+
+test-parse-exclusion-v1-section-names
+meta ["test"]
+fn () {
+  // The docs name the v1 spellings `exclusionAddress` and `name`.
+  ex ::sam/parse-exclusion({
+    exclusionIdentification: {name: "OLD STYLE CORP"},
+    exclusionAddress: {city: "Reston", stateOrProvinceCode: "VA", countryCode: "USA"}
+  })
+  assert-eq("OLD STYLE CORP", ex.name)
+  assert-eq("Reston", ex.city)
+  assert-eq("Reston, VA, USA", ex.address)
+}
+
+test-exclusions-page-reads-excluded-entity
+meta ["test"]
+fn () {
+  page ::sam/exclusions-page(::fx/EXCLUSIONS_PAGE)
+  assert-eq(2, page.total-records)
+  assert-eq(2, length(page.results), "results come from excludedEntity")
+  assert-eq("ACME FEDERAL CONTRACTORS LLC", first(page.results).name)
+  assert-eq("Dr. JANE M DOE Jr.", page.results[1].name)
+  assert(not(::hot::str/contains(page.links.selfLink, "SECRET_KEY_VALUE")), "links redacted")
+
+  rows ::api/collect-pages((p, s) { if(eq(p, 0), ::fx/EXCLUSIONS_PAGE, {totalRecords: 2, excludedEntity: []}) }, ::sam/EXCLUSIONS_ITEMS_KEY, 10, 10)
+  assert-eq(2, length(rows), "all-exclusions pages over excludedEntity")
+
+  legacy ::sam/exclusions-page({totalRecords: 1, results: [::fx/FIRM_EXCLUSION]})
+  assert-eq([], legacy.results, "undocumented results key is not read")
 }
 
 test-parse-entity

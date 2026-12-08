@@ -5,15 +5,15 @@ meta {
     and alert management bindings for Hot.
 
     - `::merkle-science::screening`: address screening (`POST /addresses/`,
-      `GET /addresses/`, `GET /addresses/{id}/`, `POST /addresses/bulk/`),
-      transaction screening (`POST /transactions/`, `GET /transactions/`,
-      `GET /transactions/{id}/`), supported currencies (`GET /currencies/`),
+      `GET /addresses/`), transaction screening (`POST /transactions/`,
+      `GET /transactions/`), supported blockchains (`GET /blockchains/`),
       and `parse-risk` / `normalize-risk-level`
-    - `::merkle-science::alerts`: compliance alerts (`GET /alerts/`,
-      `GET /alerts/{id}/`, `PATCH /alerts/{id}/`), paginated `list-all-alerts`,
-      and `parse-alert` / `is-alert-open` / `is-alert-closed`
-    - `::merkle-science::webhooks`: constant-time HMAC-SHA256 (`X-Signature`)
-      and `X-WEBHOOK-KEY` webhook verification, replay-window checks,
+    - `::merkle-science::alerts`: address alerts (`GET /addresses/alerts/`,
+      `POST /addresses/alerts/resolve/`, `GET /alert-statuses/`), paginated
+      `list-all-alerts`, and `parse-alert` / `is-alert-open` /
+      `is-alert-closed`
+    - `::merkle-science::webhooks`: constant-time `X-WEBHOOK-KEY` webhook
+      verification (opt-in HMAC-SHA256 mode), replay-window checks,
       `parse-event`, `construct-event`, and `dedupe-key`
     - `::merkle-science::api`: transport, `X-API-KEY` auth, per-call
       credentials, DRF pagination (`collect-pages` / `collect`),
@@ -33,14 +33,15 @@ meta {
     ::ms ::merkle-science
 
     // 1. Screen an Ethereum address
-    screened ::ms/screen-address("0x0000000000000000000000000000000000000001", ::ms/COMMON_CURRENCIES.ETH, {
-      caller_reference: "user_42"
+    screened ::ms/screen-address("0x0000000000000000000000000000000000000001", ::ms/COMMON_BLOCKCHAINS.ETH, {
+      customer_id: "user_42",
+      type: 1
     })
     risk ::ms/parse-risk(screened)
     risk.is-high-risk
 
-    // 2. List open alerts
-    page ::ms/list-alerts({status: "open", limit: 20})
+    // 2. List High and Critical alerts
+    page ::ms/list-alerts({level: [4, 5]})
     map(::merkle-science::api/page-results(page), ::ms/parse-alert)
     ```
     """
@@ -66,13 +67,13 @@ RISK_LEVELS
 meta {
     doc: """
     Ordinal Merkle Science risk level map (`"0"` -> `"no_risk"` through
-    `"4"` -> `"very_high"`). Re-exported from
+    `"5"` -> `"critical"`). Re-exported from
     `::merkle-science::screening/RISK_LEVELS`.
 
     **Example**
 
     ```hot
-    get(::merkle-science/RISK_LEVELS, "3")  // "high"
+    get(::merkle-science/RISK_LEVELS, "4")  // "high"
     ```
     """
 }
@@ -88,41 +89,41 @@ meta {
     **Example**
 
     ```hot
-    ::merkle-science/RISK_LEVEL_NAMES  // ["no_risk", "low", "medium", "high", "very_high"]
+    ::merkle-science/RISK_LEVEL_NAMES  // ["no_risk", "info", "caution", "medium", "high", "critical"]
     ```
     """
 }
 
 ::merkle-science::screening/RISK_LEVEL_NAMES
 
-COMMON_CURRENCIES
+COMMON_BLOCKCHAINS
 meta {
     doc: """
-    Common verified Merkle Science numeric currency codes (`BTC: 0`, `ETH: 1`,
-    `LTC: 2`, `USDT: 10`). Re-exported from
-    `::merkle-science::screening/COMMON_CURRENCIES`. Call `list-currencies()`
-    for the full catalog on your Compass tenant.
+    Common Merkle Science blockchain codes (`BTC: 0`, `ETH: 1`, `LTC: 2`,
+    `TRX: 10`, ...). Re-exported from
+    `::merkle-science::screening/COMMON_BLOCKCHAINS`. Call
+    `list-blockchains()` for the chains your Compass account covers.
 
     **Example**
 
     ```hot
-    ::merkle-science/COMMON_CURRENCIES.BTC  // 0
+    ::merkle-science/COMMON_BLOCKCHAINS.BTC  // 0
     ```
     """
 }
 
-::merkle-science::screening/COMMON_CURRENCIES
+::merkle-science::screening/COMMON_BLOCKCHAINS
 
 call
 meta {
     doc: """
     Re-export of `::merkle-science::api/call` — low-level escape hatch for any
-    Merkle Science Compass or Tracker REST endpoint.
+    Merkle Science Compass REST endpoint.
 
     **Example**
 
     ```hot
-    ::merkle-science/call("GET", "/watchlists/", {limit: 20})
+    ::merkle-science/call("GET", "/alert-statuses/", {})
     ```
     """
 }
@@ -159,36 +160,7 @@ meta {
 
 ::merkle-science::screening/list-addresses
 
-get-address
-meta {
-    doc: """
-    Re-export of `::merkle-science::screening/get-address` (`GET /addresses/{id}/`).
 
-    **Example**
-
-    ```hot
-    ::merkle-science/get-address("addr_123")
-    ```
-    """
-}
-
-::merkle-science::screening/get-address
-
-screen-addresses-bulk
-meta {
-    doc: """
-    Re-export of `::merkle-science::screening/screen-addresses-bulk`
-    (`POST /addresses/bulk/`).
-
-    **Example**
-
-    ```hot
-    ::merkle-science/screen-addresses-bulk([{identifier: "0x0000000000000000000000000000000000000001", currency: 1}])
-    ```
-    """
-}
-
-::merkle-science::screening/screen-addresses-bulk
 
 screen-transaction
 meta {
@@ -199,7 +171,7 @@ meta {
     **Example**
 
     ```hot
-    ::merkle-science/screen-transaction("0xabc123", 1, {direction: "incoming"})
+    ::merkle-science/screen-transaction("0xabc123", 1)
     ```
     """
 }
@@ -222,37 +194,22 @@ meta {
 
 ::merkle-science::screening/list-transactions
 
-get-transaction
+
+list-blockchains
 meta {
     doc: """
-    Re-export of `::merkle-science::screening/get-transaction`
-    (`GET /transactions/{id}/`).
+    Re-export of `::merkle-science::screening/list-blockchains`
+    (`GET /blockchains/`).
 
     **Example**
 
     ```hot
-    ::merkle-science/get-transaction("tx_123")
+    ::merkle-science/list-blockchains()
     ```
     """
 }
 
-::merkle-science::screening/get-transaction
-
-list-currencies
-meta {
-    doc: """
-    Re-export of `::merkle-science::screening/list-currencies`
-    (`GET /currencies/`).
-
-    **Example**
-
-    ```hot
-    ::merkle-science/list-currencies()
-    ```
-    """
-}
-
-::merkle-science::screening/list-currencies
+::merkle-science::screening/list-blockchains
 
 parse-risk
 meta {
@@ -262,7 +219,7 @@ meta {
     **Example**
 
     ```hot
-    ::merkle-science/parse-risk({identifier: "0xabc", currency: 1, risk_level: 3, risk_level_verbose: "High Risk"})
+    ::merkle-science/parse-risk({identifier: "0xabc", blockchain: 1, risk_level: 4, risk_level_verbose: "High"})
     ```
     """
 }
@@ -272,12 +229,13 @@ meta {
 list-alerts
 meta {
     doc: """
-    Re-export of `::merkle-science::alerts/list-alerts` (`GET /alerts/`).
+    Re-export of `::merkle-science::alerts/list-alerts`
+    (`GET /addresses/alerts/`).
 
     **Example**
 
     ```hot
-    ::merkle-science/list-alerts({status: "open", limit: 20})
+    ::merkle-science/list-alerts({level: [4, 5]})
     ```
     """
 }
@@ -292,43 +250,29 @@ meta {
     **Example**
 
     ```hot
-    ::merkle-science/list-all-alerts({status: "open", limit: 50}, 200)
+    ::merkle-science/list-all-alerts({level: [4, 5]}, 200)
     ```
     """
 }
 
 ::merkle-science::alerts/list-all-alerts
 
-get-alert
+
+resolve-alerts
 meta {
     doc: """
-    Re-export of `::merkle-science::alerts/get-alert` (`GET /alerts/{id}/`).
+    Re-export of `::merkle-science::alerts/resolve-alerts`
+    (`POST /addresses/alerts/resolve/`).
 
     **Example**
 
     ```hot
-    ::merkle-science/get-alert("alt_100")
+    ::merkle-science/resolve-alerts({id: "43e1cde3-5a75-46b1-b0fd-cce3f1439de7"})
     ```
     """
 }
 
-::merkle-science::alerts/get-alert
-
-update-alert
-meta {
-    doc: """
-    Re-export of `::merkle-science::alerts/update-alert`
-    (`PATCH /alerts/{id}/`).
-
-    **Example**
-
-    ```hot
-    ::merkle-science/update-alert("alt_100", {status: "resolved", assignee: "analyst_1"})
-    ```
-    """
-}
-
-::merkle-science::alerts/update-alert
+::merkle-science::alerts/resolve-alerts
 
 parse-alert
 meta {
@@ -338,7 +282,7 @@ meta {
     **Example**
 
     ```hot
-    ::merkle-science/parse-alert({id: "alt_100", status: "open", risk_level: 3})
+    ::merkle-science/parse-alert({id: "alt_100", status: 2772, status_verbose: "Open", level: 4})
     ```
     """
 }
@@ -368,7 +312,7 @@ meta {
     **Example**
 
     ```hot
-    ::merkle-science/parse-event({id: "evt_1", event_type: "alert.created", alert_id: "alt_1"})
+    ::merkle-science/parse-event({event_type: "report:address.generated", version: "2", data: {status: "completed"}})
     ```
     """
 }

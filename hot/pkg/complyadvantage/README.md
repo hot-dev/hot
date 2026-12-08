@@ -4,7 +4,7 @@
 
 - **Classic Screening API** (`https://api.complyadvantage.com`, `Authorization: Token {api-key}`): create, retrieve, list/paginate, and update watchlist searches, toggle ongoing monitoring (`PATCH /searches/{id}/monitors`), download immutable PDF audit certificates (`Bytes`), and normalize hits (`parse-hits`).
 - **Mesh API** (`https://api.mesh.complyadvantage.com`, `Authorization: Bearer {jwt}`): v2 (`POST /v2/token`) and v3 (`POST /v3/token`) OAuth2 token exchange, synchronous and asynchronous customer create-and-screen workflows, cases, case alerts and risks, transaction monitoring and payment screening (`POST /v3/transactions/process`), and `parse-alert` / `parse-case` normalizers.
-- **Webhooks**: Mesh Standard Webhooks (`webhook-id`, `webhook-timestamp`, `webhook-signature` `v1,<base64>` with ±5 minute replay protection) and Classic `X-ComplyAdvantage-Signature` HMAC-SHA256 verification over `::hot::http/raw-body`, `parse-event`, and `dedupe-key`.
+- **Webhooks**: Mesh Standard Webhooks (`webhook-id`, `webhook-timestamp`, `webhook-signature` `v1,<base64>` with ±5 minute replay protection) and Classic `X-ComplyAdvantage-Signature` HMAC-SHA256 verification over `::hot::http/raw-body` (see the Classic note under Webhooks), `parse-event`, and `dedupe-key`.
 - **Escape hatches**: anything not wrapped is one `::complyadvantage::api/call` (Classic) or `::complyadvantage::api/call-mesh` (Mesh) away.
 
 ## Install
@@ -31,7 +31,7 @@ hot.project.my-app.deps {
 | `complyadvantage.mesh.password` | for Mesh API (option 3, legacy v2) | Mesh API user password (`POST /v2/token`) |
 | `complyadvantage.mesh.realm` | for Mesh API (option 3, legacy v2) | Mesh organization realm identifier (`POST /v2/token`) |
 | `complyadvantage.mesh.base.url` | no | Custom Mesh API base URL override (default `https://api.mesh.complyadvantage.com`) |
-| `complyadvantage.webhook.secret` | for webhooks | Signing secret for `::complyadvantage::webhooks/verify-request` (base64 key for Mesh Standard Webhooks, or shared secret for Classic) |
+| `complyadvantage.webhook.secret` | for webhooks | Signing secret for `::complyadvantage::webhooks/verify-request` (base64 key for Mesh Standard Webhooks, or shared secret for Classic, which ComplyAdvantage does not document) |
 
 ## Per-call credentials
 
@@ -104,7 +104,9 @@ cases map(or(get(cases-page, "cases"), []), ::mesh/parse-case)
 
 ## Webhooks
 
-Mesh uses the Standard Webhooks specification (`webhook-id`, `webhook-timestamp`, `webhook-signature` `v1,<base64>` signed over `{webhook-id}.{webhook-timestamp}.{raw-body}` with the base64-decoded secret). Classic uses HMAC-SHA256 hex in `X-ComplyAdvantage-Signature`. `verify-request` and `construct-event` auto-dispatch by header presence, read raw bytes from `::hot::http/raw-body(request)`, verify every rotation signature in constant time, enforce a ±300s timestamp replay window on Mesh deliveries, and fail closed on empty secrets or missing headers.
+Mesh uses the Standard Webhooks specification (`webhook-id`, `webhook-timestamp`, `webhook-signature` `v1,<base64>` signed over `{webhook-id}.{webhook-timestamp}.{raw-body}` with the base64-decoded secret). For Classic, the verifier checks HMAC-SHA256 hex in `X-ComplyAdvantage-Signature`. `verify-request` and `construct-event` auto-dispatch by header presence, read raw bytes from `::hot::http/raw-body(request)`, verify every rotation signature in constant time, enforce a ±300s timestamp replay window on Mesh deliveries, and fail closed on empty secrets or missing headers.
+
+**Classic signatures are not documented.** ComplyAdvantage's Classic API docs do not describe a webhook signature header. They recommend only HTTPS endpoints, firewalling to the published source IP addresses for your region, and a unique, hard-to-guess URL path. Classic deliveries can be verified with `verify-classic-request` / `verify-request` only if your account has an `X-ComplyAdvantage-Signature` configured; without that header every Classic delivery fails verification (fail closed), so protect Classic endpoints with the documented measures instead.
 
 ```hot
 ::store ::hot::store
@@ -140,7 +142,7 @@ fn (request) {
 - **No silent retries**: non-2xx responses return `err(HttpError)` with `status`, `error-code`, `title`, `detail`, `request-id`, `retry-after`, and a PII-redacted `body` and `message`. Use `::complyadvantage::api/is-retryable` (408, 429, 500, 502, 503, 504) with a Hot handler or schedule `retry` policy.
 - **PII & secret protection**: sensitive fields (`ssn`, `tin`, `dob`, `date_of_birth`, `passport_number`, `iban`, `account_number`, `card_number`, `email`, `phone_number`, `password`, `secret`, `access_token`, `api_key`, etc.) and digit/email patterns are redacted from `HttpError` bodies and messages, while support correlation identifiers (`x-request-id`, `x-correlation-id`, Mesh `identifier`) remain accessible in `HttpError.request-id`.
 - **Mesh token reuse**: passing `access-key` + `secret` or `username` + `password` + `realm` without a pre-fetched `token` exchanges a fresh Bearer JWT per call. For high-throughput runs, call `::complyadvantage::mesh/mesh-token()` once (tokens are valid for 24 hours) and pass `{token: tok.access_token}` in `opts`.
-- **Mesh endpoint conventions**: Mesh onboards customers through `POST /v2/workflows/sync/create-and-screen`, transitions cases via `POST /v2/cases/{case_identifier}/transition`, scopes alerts under `GET /v2/cases/{case_identifier}/alerts` (with risk hits at `GET /v2/alerts/{alert_identifier}/risks`), and processes transactions via `POST /v3/transactions/process`.
+- **Mesh endpoint conventions**: Mesh onboards customers through `POST /v2/workflows/sync/create-and-screen`, transitions cases via `POST /v2/cases/{case_identifier}/transition`, scopes alerts under `GET /v2/cases/{case_identifier}/alerts` (with risk hits at `GET /v2/alerts/{alert_identifier}/risks`), processes transactions via `POST /v3/transactions/process`, and reviews held transactions via `POST /v3/transactions/review?transaction_identifier={id}` with `{review_decision: "RELEASE" | "REJECT"}` (the per-id `POST /v3/transactions/{id}/review` is deprecated). `update-customer-monitoring` sends `{entity_screening: {enabled, configuration_identifier?}}` to `PATCH /v2/customers/{id}/monitor`. The v2 create-and-screen endpoints are used because the v3 ones additionally require the "Access to next-generation data pipeline" account feature; reach v3 through `::complyadvantage::api/call-mesh` if your account has it.
 
 ## License
 

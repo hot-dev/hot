@@ -385,19 +385,61 @@ fn () {
 test-extract-items-and-next-page
 meta ["test"]
 fn () {
-  assert-eq([{id: "1"}], ::api/extract-items([{id: "1"}], null))
-  assert-eq([{id: "1"}], ::api/extract-items({data: [{id: "1"}]}, "data"))
-  assert-eq([{id: "2"}], ::api/extract-items({evaluations: [{id: "2"}]}, "evaluations"))
-  assert-eq([], ::api/extract-items({}, "data"))
+  // Documented GET /batches/{batch_token}/evaluations body: _embedded.evaluations + _links
+  batch-body {
+    status_code: 200,
+    error: null,
+    _links: {
+      self: {href: "/v1/batches/B-1/evaluations?page=1&per_page=2"},
+      next: {href: "/v1/batches/B-1/evaluations?page=2&per_page=2"},
+      batch: {href: "/v1/batches/B-1"}
+    },
+    _embedded: {evaluations: [{evaluation_token: "S-1"}, {evaluation_token: "S-2"}]},
+    page: 1,
+    per_page: 2
+  }
 
-  assert-eq(2, ::api/next-page({has_more: true}, 1, 50, 50))
-  assert(is-null(::api/next-page({has_more: false}, 1, 50, 50)))
-  assert-eq(3, ::api/next-page({next_page: 3}, 2, 50, 50))
-  assert(is-null(::api/next-page({next_page: 2}, 2, 50, 50)), "non-advancing next_page stops")
-  assert-eq(2, ::api/next-page({total_pages: 3}, 1, 50, 50))
-  assert(is-null(::api/next-page({total_pages: 3}, 3, 50, 50)))
-  assert-eq(2, ::api/next-page([{id: "1"}, {id: "2"}], 1, 2, 2), "full bare Vec advances")
-  assert(is-null(::api/next-page([{id: "1"}], 1, 2, 1)), "partial bare Vec stops")
+  assert-eq([{evaluation_token: "S-1"}, {evaluation_token: "S-2"}], ::api/extract-items(batch-body, "evaluations"))
+  assert-eq([], ::api/extract-items(batch-body, "data"), "no undocumented data fallback")
+  assert-eq([{id: "1"}], ::api/extract-items([{id: "1"}], null))
+  assert-eq([{id: "2"}], ::api/extract-items({evaluations: [{id: "2"}]}, "evaluations"))
+  assert-eq([], ::api/extract-items({}, "evaluations"))
+  assert-eq([], ::api/extract-items({_embedded: {}}, "evaluations"))
+
+  assert-eq(2, ::api/next-page(batch-body, 1), "_links.next advances")
+  last-body {
+    _links: {self: {href: "/v1/batches/B-1/evaluations?page=2"}, prev: {href: "/v1/batches/B-1/evaluations?page=1"}},
+    _embedded: {evaluations: [{evaluation_token: "S-3"}]},
+    page: 2,
+    per_page: 2
+  }
+
+  assert(is-null(::api/next-page(last-body, 2)), "no _links.next stops")
+  assert(is-null(::api/next-page({_links: {next: null}}, 1)), "null next stops")
+  assert(is-null(::api/next-page({_links: {next: {href: ""}}}, 1)), "blank href stops")
+  assert(is-null(::api/next-page({has_more: true}, 1)), "undocumented has_more is ignored")
+  assert(is-null(::api/next-page([{id: "1"}], 1)), "bare Vec stops")
+}
+
+batch-body-page fn (page-num: Int): Map {
+  cond {
+    eq(page-num, 1) => {
+      {_links: {self: {href: "p1"}, next: {href: "p2"}}, _embedded: {evaluations: [{id: "e1"}, {id: "e2"}]}, page: 1, per_page: 2}
+    }
+    => { {_links: {self: {href: "p2"}, prev: {href: "p1"}}, _embedded: {evaluations: [{id: "e3"}]}, page: 2, per_page: 2} }
+  }
+}
+
+test-collect-pages-documented-batch-shape
+meta ["test"]
+fn () {
+  fetch (n) {
+    body batch-body-page(n)
+    {items: ::api/extract-items(body, "evaluations"), next-page: ::api/next-page(body, n)}
+  }
+
+  all-items ::api/collect-pages(fetch, 1, 100)
+  assert-eq(["e1", "e2", "e3"], map(all-items, (x) { x.id }))
 }
 
 fake-batch-page fn (page-num: Int): Map {

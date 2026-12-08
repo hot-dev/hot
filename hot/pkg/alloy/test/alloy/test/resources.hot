@@ -147,7 +147,6 @@ fn () {
   assert(is-err(::entities/get-entity("")))
   assert(is-err(::entities/get-person-entity(" ")))
   assert(is-err(::entities/get-business-entity("")))
-  assert(is-err(::entities/list-entity-evaluations("")))
   assert(is-err(::entities/get-entity-evaluation("", "L-1")))
   assert(is-err(::entities/get-entity-evaluation("P-1", "")))
   assert(is-err(::entities/list-entity-documents("")))

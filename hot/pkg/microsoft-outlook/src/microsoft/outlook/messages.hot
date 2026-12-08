@@ -27,8 +27,8 @@ meta {
     - Write / organize (`create-draft`, `update-message`, `move-message`,
       `delete-message`): `Mail.ReadWrite`
     - Send (`send-mail`, `send-draft`, `reply`, `reply-all`, `forward`):
-      `Mail.Send` (plus `Mail.ReadWrite` for `send-draft` / `reply` /
-      `forward` on drafts/messages)
+      `Mail.Send` (Graph lists no higher-privileged alternative;
+      `Mail.ReadWrite` alone cannot send)
     """
 }
 

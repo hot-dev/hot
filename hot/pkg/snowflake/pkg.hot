@@ -3,7 +3,7 @@
 hot.pkg.snowflake {
   name: "hot.dev/snowflake",
   version: "0.1.0",
-  hot-min-version: "3.0.2",
+  hot-min-version: "3.0.3",
   description: "Snowflake SQL REST API v2 bindings for Hot: key-pair RS256 JWT (with DER SPKI SHA-256 public key fingerprinting), OAuth 2.0 (Bearer and refresh token), and Programmatic Access Token (PAT) authentication, parameterized statement execution (sync and async), gzip-aware result partition collection, and Snowflake data-type decoding.",
   author: "Hot Dev",
   email: "support@hot.dev",

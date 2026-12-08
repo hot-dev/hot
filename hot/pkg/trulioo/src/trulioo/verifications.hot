@@ -10,7 +10,7 @@ meta {
     - `GET /v3/connection/sayhello/{name}` — `say-hello`
     - `GET /v3/configuration/countrycodes/{packageID}` — `list-country-codes`
     - `GET /v3/configuration/fields/{packageID}/{countryCode}` — `get-fields`
-    - `GET /v3/configuration/recommendedfields/{packageID}/{countryCode}` — `get-recommended-fields`
+    - `GET /v3/configuration/fields/{packageID}/{countryCode}/recommended` — `get-recommended-fields`
     - `GET /v3/configuration/consents/{packageID}/{countryCode}` — `get-consents`
     - `GET /v3/configuration/consents/{packageID}/{countryCode}/detail` — `get-detailed-consents`
     - `GET /v3/configuration/datasources/{packageID}/{countryCode}` — `list-datasources`
@@ -140,7 +140,7 @@ fn
 get-recommended-fields
 meta {
     doc: """
-    GET /v3/configuration/recommendedfields/{packageID}/{countryCode} -
+    GET /v3/configuration/fields/{packageID}/{countryCode}/recommended -
     Retrieve the recommended data fields that maximize match rates for
     `package-id` and `country-code`.
 
@@ -162,7 +162,7 @@ fn
   cond {
     is-err(pkg) => { pkg }
     is-err(cc) => { cc }
-    => { ::api/send("GET", `/configuration/recommendedfields/${seg(pkg)}/${seg(cc)}`, {}, null, opts) }
+    => { ::api/send("GET", `/configuration/fields/${seg(pkg)}/${seg(cc)}/recommended`, {}, null, opts) }
   }
 }
 

@@ -961,11 +961,50 @@ fn
 // API functions — Customers
 // ---------------------------------------------------------------------------
 
+CUSTOMERS_MAX_PER_PAGE
+meta {
+    doc: """
+    Largest `per_page` that `GET /v2/customers` accepts (`100`). The wallet
+    and analysis lists allow more.
+
+    **Example**
+
+    ```hot
+    ::elliptic::screening/CUSTOMERS_MAX_PER_PAGE  // 100
+    ```
+    """
+}
+100
+
+cap-customers-per-page
+meta {
+    doc: """
+    Lower `params.per_page` to `CUSTOMERS_MAX_PER_PAGE` when it is larger,
+    and leave every other parameter as it is. Exposed for testing;
+    `list-all-customers` applies it.
+
+    **Example**
+
+    ```hot
+    ::elliptic::screening/cap-customers-per-page({per_page: 200})  // {per_page: 100}
+    ```
+    """
+}
+fn (params: Map): Map {
+  clean untype(params)
+  requested ::api/parse-int(get(clean, "per_page"))
+  cond {
+    is-null(requested) => { clean }
+    gt(requested, CUSTOMERS_MAX_PER_PAGE) => { {...clean, per_page: CUSTOMERS_MAX_PER_PAGE} }
+    => { clean }
+  }
+}
+
 list-customers
 meta {
     doc: """
     `GET /v2/customers` - Fetch one paginated page of Elliptic customer
-    records.
+    records. `per_page` is 1..100 (default 20) on this endpoint.
 
     **Example**
 
@@ -990,6 +1029,7 @@ list-all-customers
 meta {
     doc: """
     Collect up to `limit` customer records across pages of `GET /v2/customers`.
+    A `per_page` above 100 is lowered to 100, the most this endpoint accepts.
 
     **Example**
 
@@ -1007,7 +1047,7 @@ fn
   list-all-customers(params, limit, {})
 },
 (params: Map, limit: Int, opts: Map): Vec {
-  ::api/collect("/v2/customers", params, limit, opts)
+  ::api/collect("/v2/customers", cap-customers-per-page(params), limit, opts)
 }
 
 get-customer

@@ -98,7 +98,9 @@ TERMINAL_STATUSES
 meta {
     doc: """
     Final `travelRuleInfo.status` values that have reached an end state and
-    cannot transition further (`finished` plus `FAILED_STATUSES`).
+    cannot transition further: `finished`, `FAILED_STATUSES`, and
+    `notApplicable` (the exchange was skipped under your Travel Rule
+    configuration, which is neither a success nor a failure).
 
     **Example**
 
@@ -111,7 +113,7 @@ meta {
   "finished", "cancelled", "expired", "counterpartyMismatchedData",
   "counterpartyVaspNotFound", "counterpartyVaspNotReachable",
   "unconfirmedOwnership", "counterpartyVaspGeneralDecline",
-  "notEnoughCounterpartyData"
+  "notEnoughCounterpartyData", "notApplicable"
 ]
 
 TRANSFER_STATUSES
@@ -216,7 +218,7 @@ fn (response: Result): Any {
     is-err(response) => { response }
     => {
       tok if(is-map(response), get(response, "token"), null)
-      link if(is-map(response), get(response, "url"), null)
+      link if(is-map(response), get(response, "link"), null)
       if(is-str(tok), ::ctx/mark-secret(tok))
       if(is-str(link), ::ctx/mark-secret(link))
       response
@@ -1171,8 +1173,8 @@ meta {
     doc: """
     Initiate a Travel Rule WebSDK flow for a user to submit counterparty
     and wallet details (`POST /resources/tr/sdk/init`). Returns
-    `{token, url}`; both are bearer credentials for that user's session
-    and are masked in call records. Returns an Err if Travel Rule does not
+    `{token, link, ttlInSecs}`; `token` and `link` are bearer credentials
+    for that user's session and are masked in call records. Returns an Err if Travel Rule does not
     apply under your rules.
 
     **Example**
@@ -1187,7 +1189,7 @@ meta {
       cryptoChain: "ETH",
       direction: "out"
     }, {ttlInSecs: 1800})
-    session.url
+    session.link
     ```
     """
 }
@@ -1323,7 +1325,7 @@ get-wallet-address
 meta {
     doc: """
     Fetch a wallet address record (`walletAddress`, `walletAddressHash`,
-    `cryptoChain`, `createdAt`, `source`) from Sumsub's Wallet Address Book
+    `chain`, `createdAt`, `source`) from Sumsub's Wallet Address Book
     by plain address or hash.
 
     **Example**

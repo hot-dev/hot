@@ -207,7 +207,7 @@ meta ["test"] fn () {
 
 test-is-retryable
 meta ["test"] fn () {
-    assert(::api/is-retryable(err({status: 408})))
+    assert(not(::api/is-retryable(err({status: 408}))), "408 means the statement timed out and was cancelled")
     assert(::api/is-retryable(err({status: 429})))
     assert(::api/is-retryable(err({status: 500})))
     assert(::api/is-retryable(err({status: 502})))

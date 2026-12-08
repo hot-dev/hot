@@ -91,7 +91,7 @@ fetch-front-id fn (account-id: Str, credential-id: Str): Bytes {
 
 ### Handling callbacks
 
-Jumio does not attach a native HMAC signature header to inbound callbacks; instead, Jumio documents regional **IP allowlisting** (`::jumio::webhooks/CALLBACK_IPS`) paired with asynchronous re-fetching from the authenticated Retrieval API. Combine IP allowlisting with a per-deployment callback token in your `callbackUrl` (or reverse-proxy HMAC verification), enforce the `callbackSentAt` replay window, and deduplicate retries with `dedupe-key`:
+Jumio does not attach a native HMAC signature header to inbound callbacks; instead, Jumio documents regional **IP allowlisting** (`::jumio::webhooks/CALLBACK_IPS`) paired with asynchronous re-fetching from the authenticated Retrieval API. Combine IP allowlisting with a per-deployment callback token in your `callbackUrl` (or reverse-proxy HMAC verification), enforce the `callbackSentAt` replay window, and deduplicate retries with `dedupe-key`. The IP check reads the caller IP Hot resolved for the request (`request.ip`), never `X-Forwarded-For`, `X-Real-IP` or `CF-Connecting-IP` from the request itself, so behind a load balancer or CDN set `network.client-ip.trusted-proxy` and `trusted-proxies`:
 
 ```hot
 ::accounts ::jumio::accounts

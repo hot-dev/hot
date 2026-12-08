@@ -51,8 +51,9 @@ meta ["test"] fn () {
     cond {
         not(::ctx/configured()) => { ::ctx/skip("BASELAYER_API_KEY is not set") }
         => {
-            hooks ::webhooks/list-webhooks({limit: 5})
+            hooks ::webhooks/list-webhooks()
             assert(is-vec(hooks.items), "list-webhooks returns an items vector")
+            assert(is-bool(hooks.done), "list-webhooks returns the done flag")
         }
     }
 }

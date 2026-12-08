@@ -28,11 +28,10 @@ Each setting comes from per-call `opts` first, then the Context Variable, then t
 ```hot
 ::sam ::sam-gov
 
-// Search active federal exclusions by firm name
+// Search federal exclusions by firm name (SAM.gov returns only active records)
 exclusions ::sam/search-exclusions({
   q: "Acme",
   classification: "Firm",
-  isActive: true,
   size: 10
 })
 exclusions.total-records
@@ -46,6 +45,7 @@ entity.registration-status
 // Search entities by state and NAICS code, then paginate up to 50 rows
 entities ::sam/all-entities({
   registrationStatus: "A",
+  physicalAddressProvinceOrStateCode: "VA",
   primaryNaics: "541512"
 }, 50)
 length(entities)
@@ -78,7 +78,8 @@ legacy ::sam-gov::api/call("GET", "/entity-information/v3/entities", {
 
 SAM.gov synchronous Exclusions and Entity Information endpoints use 0-indexed `page` (`0, 1, 2, ...`) and `size` (`1` to `10`, default `10`).
 
-- `search-exclusions` and `search-entities` fetch one page and return `{total-records, results, links, raw}` / `{total-records, entities, links, raw}`.
+- `search-exclusions` and `search-entities` fetch one page and return `{total-records, results, links, raw}` / `{total-records, entities, links, raw}`. The records come from the API's `excludedEntity` and `entityData` lists.
+- For Exclusions, GSA documents `page` as `0` to `999`.
 - `all-exclusions(params, limit, opts)` and `all-entities(params, limit, opts)` follow pages via `::sam-gov::api/collect-pages` until `limit`, `totalRecords`, an empty page, or the 10,000-record synchronous cap is reached.
 
 ## Errors and redaction

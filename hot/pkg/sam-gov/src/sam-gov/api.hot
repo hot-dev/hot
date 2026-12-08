@@ -881,8 +881,8 @@ meta {
 
     ```hot
     url "https://api.sam.gov/entity-information/v4/exclusions"
-    ok-resp ::hot::http/HttpResponse({status: 200, headers: {}, body: "{\"totalRecords\": 0, \"results\": []}"})
-    ::sam-gov::api/decode-body(ok-resp, url)  // {totalRecords: 0, results: []}
+    ok-resp ::hot::http/HttpResponse({status: 200, headers: {}, body: "{\"totalRecords\": 0, \"excludedEntity\": []}"})
+    ::sam-gov::api/decode-body(ok-resp, url)  // {totalRecords: 0, excludedEntity: []}
     ```
     """
 }
@@ -1060,8 +1060,8 @@ meta {
     **Example**
 
     ```hot
-    ::sam-gov::api/next-page({totalRecords: 25, results: []}, 0, 10)  // 1
-    ::sam-gov::api/next-page({totalRecords: 20, results: []}, 1, 10)  // null
+    ::sam-gov::api/next-page({totalRecords: 25, excludedEntity: []}, 0, 10)  // 1
+    ::sam-gov::api/next-page({totalRecords: 20, excludedEntity: []}, 1, 10)  // null
     ```
     """
 }
@@ -1112,7 +1112,7 @@ meta {
     Follow 0-indexed SAM.gov pages (`page`, `size`) until `limit` records,
     `totalRecords`, an empty page, or the 10,000-record synchronous cap is
     reached. `fetch` takes `(page, size)` and returns one decoded response
-    Map (or `Err`); `items-key` is `"results"` for Exclusions or
+    Map (or `Err`); `items-key` is `"excludedEntity"` for Exclusions or
     `"entityData"` for Entity Information. The first `Err` stops paging and
     is returned.
 
@@ -1120,10 +1120,10 @@ meta {
 
     ```hot
     pages [
-      {totalRecords: 3, results: [{id: 1}, {id: 2}]},
-      {totalRecords: 3, results: [{id: 3}]}
+      {totalRecords: 3, excludedEntity: [{id: 1}, {id: 2}]},
+      {totalRecords: 3, excludedEntity: [{id: 3}]}
     ]
-    rows ::sam-gov::api/collect-pages((p, s) { get(pages, p, {totalRecords: 3, results: []}) }, "results", 10, 2)
+    rows ::sam-gov::api/collect-pages((p, s) { get(pages, p, {totalRecords: 3, excludedEntity: []}) }, "excludedEntity", 10, 2)
     length(rows)  // 3
     ```
     """

@@ -10,7 +10,8 @@ meta {
     Transport for the Flagright Public REST API (FRAML and Management APIs):
     regional host selection, `x-api-key` authentication, compacted JSON bodies
     that omit unset optional fields, page-number pagination (`page`,
-    `pageSize`), and PII-redacted `HttpError` responses.
+    `pageSize`) for batch endpoints, cursor pagination (`start`, `next`) for
+    the case list, and PII-redacted `HttpError` responses.
 
     **No retries.** Nothing in this package retries or waits. A 429 or 5xx
     response comes back as `err(HttpError)`. Check `is-retryable` (408, 429,
@@ -56,20 +57,23 @@ REGIONS
 meta {
     doc: """
     Flagright API base URLs by region / environment (no trailing slash).
-    Use `"sandbox"` for sandbox testing, or your tenant's production region
+    Use `"sandbox"` (the eu-1 sandbox) or `"sandbox-asia-1"` (the asia-1
+    sandbox) for sandbox testing, or your tenant's production region
     (`"us-1"`, `"eu-1"`, `"eu-2"`, `"asia-1"`, `"asia-2"`, `"asia-3"`,
     `"au-1"`, `"me-1"`).
 
     **Example**
 
     ```hot
-    get(::flagright::api/REGIONS, "sandbox")  // "https://sandbox.api.flagright.com"
+    get(::flagright::api/REGIONS, "sandbox")         // "https://sandbox.api.flagright.com"
+    get(::flagright::api/REGIONS, "sandbox-asia-1")  // "https://sandbox-asia-1.api.flagright.com"
     get(::flagright::api/REGIONS, "eu-1")     // "https://eu-1.api.flagright.com"
     ```
     """
 }
 {
   sandbox: "https://sandbox.api.flagright.com",
+  "sandbox-asia-1": "https://sandbox-asia-1.api.flagright.com",
   "us-1": "https://us-1.api.flagright.com",
   "eu-1": "https://eu-1.api.flagright.com",
   "eu-2": "https://eu-2.api.flagright.com",
@@ -1001,7 +1005,7 @@ meta {
     **Example**
 
     ```hot
-    ::flagright::api/call("GET", "/management/cases", {page: 1, pageSize: 20})
+    ::flagright::api/call("GET", "/management/cases", {pageSize: 20})
     ::flagright::api/call("POST", "/events/transaction", {transactionId: "tx_1", transactionState: "SUCCESSFUL", timestamp: 1700000000000})
     ```
     """
@@ -1020,15 +1024,21 @@ fn
 }
 
 // ---------------------------------------------------------------------------
-// Pagination (page / pageSize / totalCount or total)
+// Pagination
+//
+// FRAML batch retrieval endpoints (`GET /batch/.../{batchId}`) are numbered:
+// `page` + `pageSize` in, `{<items-key>: [...], totalCount}` out. The
+// Management API case list (`GET /management/cases`) is cursor based: `start`
+// + `pageSize` in, `{items, next, hasNext, prev, hasPrev, count, last}` out.
 // ---------------------------------------------------------------------------
 
 page-items
 meta {
     doc: """
-    Extract the item vector from a paginated Flagright response under `items-key`
-    (e.g. `"transactions"`, `"consumerUsers"`, `"businessUsers"`, `"data"`),
-    falling back to `"data"` or `"items"`, or `[]` when absent. Exposed for testing.
+    Extract the item vector from a paginated Flagright response under
+    `items-key` (e.g. `"transactions"`, `"consumerUsers"`, `"businessUsers"`,
+    `"transactionEvents"`, or `"items"` on Management API lists), or `[]` when
+    absent. Exposed for testing.
 
     **Example**
 
@@ -1042,8 +1052,6 @@ fn (response: Any, items-key: Str): Vec {
   cond {
     not(is-map(response)) => { [] }
     is-vec(get(response, items-key)) => { get(response, items-key) }
-    is-vec(get(response, "data")) => { get(response, "data") }
-    is-vec(get(response, "items")) => { get(response, "items") }
     => { [] }
   }
 }
@@ -1051,15 +1059,13 @@ fn (response: Any, items-key: Str): Vec {
 page-total
 meta {
     doc: """
-    Read the total record count from a Flagright paginated response (`totalCount`
-    on FRAML batch endpoints or `total` on Management API list endpoints), or
-    `null` when absent. Exposed for testing.
+    Read `totalCount` from a FRAML batch retrieval response, or `null` when
+    absent. Exposed for testing.
 
     **Example**
 
     ```hot
     ::flagright::api/page-total({transactions: [], totalCount: 42})  // 42
-    ::flagright::api/page-total({data: [], total: 15})               // 15
     ```
     """
 }
@@ -1067,7 +1073,6 @@ fn (response: Any): Int? {
   cond {
     not(is-map(response)) => { null }
     is-some(get(response, "totalCount")) => { parse-int(get(response, "totalCount")) }
-    is-some(get(response, "total")) => { parse-int(get(response, "total")) }
     => { null }
   }
 }
@@ -1075,9 +1080,10 @@ fn (response: Any): Int? {
 next-page
 meta {
     doc: """
-    Compute the next 1-based page number after fetching `current` at `page-size`,
-    or `null` when the last page was reached (empty page, `totalCount`/`total`
-    satisfied, or a short page when no total is present). Exposed for testing.
+    Compute the next 1-based page number of a FRAML batch retrieval endpoint
+    after fetching `current` at `page-size`, or `null` when the last page was
+    reached (empty page, `totalCount` satisfied, or a short page when no total
+    is present). Exposed for testing.
 
     **Example**
 
@@ -1100,16 +1106,43 @@ fn (response: Any, current: Int, page-size: Int, items-key: Str): Int? {
   }
 }
 
-list-page
+next-cursor
 meta {
     doc: """
-    GET one page of a Flagright list or batch retrieval endpoint. `params` takes
-    `page` (1-based) and `pageSize`, plus any endpoint filters.
+    Read the cursor for the next page of a cursor-paginated Management API list
+    (`GET /management/cases`): the `next` string, or `null` when `hasNext` is
+    `false` or `next` is missing or blank. Pass it back as the `start` query
+    parameter. Exposed for testing.
 
     **Example**
 
     ```hot
-    ::flagright::api/list-page("/management/cases", {page: 1, pageSize: 20})
+    ::flagright::api/next-cursor({items: [], next: "c2", hasNext: true})   // "c2"
+    ::flagright::api/next-cursor({items: [], next: "c2", hasNext: false})  // null
+    ```
+    """
+}
+fn (response: Any): Str? {
+  cond {
+    not(is-map(response)) => { null }
+    eq(get(response, "hasNext"), false) => { null }
+    => { non-blank(get(response, "next")) }
+  }
+}
+
+list-page
+meta {
+    doc: """
+    GET one page of a Flagright list or batch retrieval endpoint. Batch
+    endpoints take `page` (1-based) and `pageSize`; the Management API case
+    list takes a `start` cursor and `pageSize`. Other `params` are passed as
+    endpoint filters.
+
+    **Example**
+
+    ```hot
+    ::flagright::api/list-page("/batch/transactions/batch_1", {page: 1, pageSize: 20})
+    ::flagright::api/list-page("/management/cases", {pageSize: 20})
     ```
     """
 }
@@ -1124,15 +1157,16 @@ fn
 collect-pages
 meta {
     doc: """
-    Traverse 1-based pages using `fetch(page, page-size)`, concatenating items
-    from `items-key` until `limit` items are collected, the last page is reached,
-    `MAX_PAGES` is hit, or `fetch` returns an `Err` (propagated immediately).
-    Exposed for testing; `collect` wraps it.
+    Traverse 1-based pages of a FRAML batch retrieval endpoint using
+    `fetch(page, page-size)`, concatenating items from `items-key` until
+    `limit` items are collected, the last page is reached, `MAX_PAGES` is hit,
+    or `fetch` returns an `Err` (propagated immediately). Exposed for testing;
+    `collect` wraps it.
 
     **Example**
 
     ```hot
-    ::flagright::api/collect-pages((p, s) { {data: [p], total: 3} }, 1, 1, 10, "data", [])
+    ::flagright::api/collect-pages((p, s) { {transactions: [p], totalCount: 3} }, 1, 1, 10, "transactions", [])
     // [1, 2, 3]
     ```
     """
@@ -1164,15 +1198,17 @@ fn (fetch: Fn, page: Int, page-size: Int, limit: Int, items-key: Str, acc: Vec):
 collect
 meta {
     doc: """
-    Collect up to `limit` items across pages of a Flagright list or batch
-    endpoint (`GET path`), reading items from `items-key` (`"data"`,
-    `"transactions"`, `"consumerUsers"`, `"businessUsers"`, etc.).
+    Collect up to `limit` items across numbered pages (`page` + `pageSize`) of
+    a FRAML batch retrieval endpoint (`GET path`), reading items from
+    `items-key` (`"transactions"`, `"transactionEvents"`, `"consumerUsers"`,
+    `"businessUsers"`). For the cursor-paginated case list use
+    `collect-cursor`.
 
     **Example**
 
     ```hot
-    cases ::flagright::api/collect("/management/cases", {pageSize: 50}, 200, "data")
-    length(cases)
+    txns ::flagright::api/collect("/batch/transactions/batch_1", {pageSize: 50}, 200, "transactions")
+    length(txns)
     ```
     """
 }
@@ -1186,4 +1222,80 @@ fn
   start-page or(parse-int(get(params, "page")), 1)
   fetch (p, size) { list-page(path, {...untype(params), page: p, pageSize: size}, opts) }
   collect-pages(fetch, start-page, page-size, limit, items-key, [])
+}
+
+collect-cursor-pages
+meta {
+    doc: """
+    Follow `next` cursors of a cursor-paginated Management API list using
+    `fetch(start, page-size)` (`start` is `null` for the first page),
+    concatenating items from `items-key` until `limit` items are collected,
+    `next-cursor` returns `null`, a page comes back empty, the cursor repeats,
+    `pages` reaches `MAX_PAGES`, or `fetch` returns an `Err` (propagated
+    immediately). Exposed for testing; `collect-cursor` wraps it.
+
+    **Example**
+
+    ```hot
+    fetch (start, size) {
+      if(is-null(start), {items: [1, 2], next: "c2", hasNext: true}, {items: [3], hasNext: false})
+    }
+    ::flagright::api/collect-cursor-pages(fetch, null, 2, 10, "items", [], 0)
+    // [1, 2, 3]
+    ```
+    """
+}
+fn (fetch: Fn, start: Str?, page-size: Int, limit: Int, items-key: Str, acc: Vec, pages: Int): Vec {
+  cond {
+    lte(limit, 0) => { [] }
+    gte(length(acc), limit) => { slice(acc, 0, limit) }
+    gte(pages, MAX_PAGES) => { acc }
+    => {
+      resp fetch(start, page-size)
+      cond {
+        is-err(resp) => { resp }
+        => {
+          items page-items(resp, items-key)
+          combined concat(acc, items)
+          nxt next-cursor(resp)
+          cond {
+            gte(length(combined), limit) => { slice(combined, 0, limit) }
+            is-empty(items) => { combined }
+            is-null(nxt) => { combined }
+            eq(nxt, start) => { combined }
+            => { collect-cursor-pages(fetch, nxt, page-size, limit, items-key, combined, add(pages, 1)) }
+          }
+        }
+      }
+    }
+  }
+}
+
+collect-cursor
+meta {
+    doc: """
+    Collect up to `limit` items across a cursor-paginated Management API list
+    (`GET path`, e.g. `/management/cases`): sends `pageSize` and, after the
+    first page, `start` set to the previous response's `next`, reading items
+    from `items-key` (`"items"`). A `start` in `params` resumes from that
+    cursor.
+
+    **Example**
+
+    ```hot
+    cases ::flagright::api/collect-cursor("/management/cases", {pageSize: 50}, 200, "items")
+    length(cases)
+    ```
+    """
+}
+fn
+(path: Str, params: Map, limit: Int, items-key: Str): Vec {
+  collect-cursor(path, params, limit, items-key, {})
+},
+(path: Str, params: Map, limit: Int, items-key: Str, opts: Map): Vec {
+  raw-size parse-int(get(params, "pageSize"))
+  page-size if(and(is-some(raw-size), gt(raw-size, 0)), raw-size, DEFAULT_PAGE_SIZE)
+  first-start non-blank(get(params, "start"))
+  fetch (cursor, size) { list-page(path, compact({...untype(params), start: cursor, pageSize: size}), opts) }
+  collect-cursor-pages(fetch, first-start, page-size, limit, items-key, [], 0)
 }

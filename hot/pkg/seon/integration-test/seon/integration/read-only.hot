@@ -17,7 +17,7 @@ meta ["test"] fn () {
   cond {
     not(::ctx/configured()) => { ::ctx/skip("SEON_API_KEY is not set") }
     => {
-      res ::intel/check-ip("1.1.1.1", {timeout: 3000})
+      res ::intel/check-ip("1.1.1.1", {include: ["flags"]})
       assert-eq("1.1.1.1", get(res, "ip"), "SEON IP API returned enrichment data for 1.1.1.1")
       assert(is-some(get(res, "score")), "IP enrichment includes a fraud score")
     }

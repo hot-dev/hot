@@ -943,7 +943,7 @@ meta {
     **Example**
 
     ```hot
-    res ::seon::api/send("GET", "/SeonRestService/ip-api/v1.1/1.1.1.1", {include: ["flags"]}, null, {})
+    res ::seon::api/send("GET", "/SeonRestService/ip-api/v1/1.1.1.1", {include: ["flags"]}, null, {})
     if(is-err(res), ::seon::api/error-code(res), res.data.country)
     ```
     """
@@ -974,7 +974,7 @@ meta {
     **Example**
 
     ```hot
-    spec {method: "GET", path: "/SeonRestService/ip-api/v1.1/1.1.1.1", query: {timeout: 3000}}
+    spec {method: "GET", path: "/SeonRestService/ip-api/v1/1.1.1.1", query: {timeout: 3000}}
     ::seon::api/send-spec(spec, {api-key: "seon_key"})
     ```
     """
@@ -1011,7 +1011,7 @@ meta {
     **Example**
 
     ```hot
-    ::seon::api/call("GET", "/SeonRestService/ip-api/v1.1/1.1.1.1", {include: ["flags"]})
+    ::seon::api/call("GET", "/SeonRestService/ip-api/v1/1.1.1.1", {include: ["flags"]})
     ::seon::api/call("POST", "/SeonRestService/fraud-api/v2/", {ip: "1.1.1.1", action_type: "login"})
     ```
     """

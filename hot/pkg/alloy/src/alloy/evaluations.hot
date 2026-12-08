@@ -149,42 +149,16 @@ fn
   }
 }
 
-list-evaluations
-meta {
-    doc: """
-    `GET /evaluations` — Send a `GET /evaluations` query with optional `params`
-    (such as `page`, `per_page`, or custom filter keys).
-
-    Note: standard Alloy v1 workflow accounts primarily retrieve evaluations by
-    token (`get-evaluation`), by entity (`::alloy::entities/get-entity-evaluation`
-    or `::alloy::entities/list-entity-evaluations`), by batch
-    (`list-batch-evaluations`), or via Journey Applications
-    (`::alloy::journeys/list-journey-evaluations`), and may return `404`/`405`
-    on bare `GET /evaluations`.
-
-    **Example**
-
-    ```hot
-    res ::alloy::evaluations/list-evaluations({page: 1, per_page: 25})
-    ```
-    """
-}
-fn
-(): Any {
-  list-evaluations({}, {})
-},
-(params: Map): Any {
-  list-evaluations(params, {})
-},
-(params: Map, opts: Map): Any {
-  ::api/send("GET", "/evaluations", params, null, opts)
-}
-
 list-batch-evaluations
 meta {
     doc: """
     `GET /batches/{batchToken}/evaluations` — Retrieve one paginated page of
-    evaluations belonging to an Alloy batch (`params`: `page`, `per_page`).
+    evaluations belonging to an Alloy batch (`params`: `page`, `per_page`
+    (Alloy default and maximum 1000), and the optional filters
+    `evaluation_status`, `evaluation_result`, `row_status`, `outcome`).
+    Returns `{items, page, per-page, next-page, body}`: `items` is the
+    response's `_embedded.evaluations` and `next-page` is set when the
+    response has a `_links.next` link.
 
     **Example**
 
@@ -204,7 +178,7 @@ fn
 (batch-token: Str, params: Map, opts: Map): Map {
   cond {
     not(is-non-blank(batch-token)) => { err("alloy: batch-token must be a non-blank string") }
-    => { ::api/list-page(`/batches/${seg(trim(batch-token))}/evaluations`, params, "data", opts) }
+    => { ::api/list-page(`/batches/${seg(trim(batch-token))}/evaluations`, params, "evaluations", opts) }
   }
 }
 

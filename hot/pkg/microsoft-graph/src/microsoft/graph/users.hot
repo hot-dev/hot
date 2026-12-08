@@ -11,8 +11,15 @@ meta {
     - `/users`, `/users/{id}`, `/users/delta`: `User.Read.All` (application or
       delegated; `User.ReadBasic.All` for basic profile fields; add
       `User-LifeCycleInfo.Read.All` when selecting `employeeLeaveDateTime`)
-    - `/users/{id}/memberOf`, `/groups`, `/groups/{id}/members`:
-      `GroupMember.Read.All`, `Group.Read.All`, or `Directory.Read.All`
+    - `/users/{id}/memberOf`: application `Directory.Read.All` (the only
+      application permission Graph lists; `Group.Read.All` and
+      `GroupMember.Read.All` are not enough app-only); delegated
+      `User.Read.All`, or `GroupMember.Read.All` / `Directory.Read.All`
+    - `/groups`: `Group.ReadBasic.All`, `GroupMember.Read.All`,
+      `Group.Read.All`, or `Directory.Read.All` (application or delegated)
+    - `/groups/{id}/members`: `GroupMember.ReadBasic.All` (least
+      privilege), or `GroupMember.Read.All`, `Group.Read.All`,
+      `Directory.Read.All` (application or delegated)
     - `/directoryRoles`, `/directoryRoles/{id}/members`:
       `RoleManagement.Read.Directory` or `Directory.Read.All`
     """
@@ -48,10 +55,48 @@ DELTA_LOCAL_KEYS
 meta {no-doc: true}
 ["max-pages", "delta-token"]
 
+DELTA_UNSUPPORTED_OPTS
+meta {no-doc: true}
+["top", "$top", "orderby", "$orderby", "expand", "$expand"]
+
 with-default-top
 meta {no-doc: true}
 fn (opts: Map, default-top: Int): Map {
   if(or(in("top", keys(opts)), in("$top", keys(opts))), opts, {top: default-top, ...opts})
+}
+
+has-opt
+meta {no-doc: true}
+fn (opts: Map, name: Str): Bool {
+  or(is-some(get(opts, name)), is-some(get(opts, `$${name}`)))
+}
+
+with-advanced-query
+meta {
+    doc: """
+    Add `count: true` to `opts` when `needed` and the caller set no
+    `count` / `$count` (pure). `$count` makes the request send
+    `ConsistencyLevel: eventual` (see
+    `::microsoft::graph::api/query-headers`), the pair Graph calls the
+    advanced query parameters.
+
+    **Example**
+
+    ```hot
+    ::microsoft::graph::users/with-advanced-query({filter: "startswith(displayName,'Sales')"}, true)
+    // {count: true, filter: "startswith(displayName,'Sales')"}
+    ::microsoft::graph::users/with-advanced-query({top: 10}, false)  // {top: 10}
+    ```
+    """
+}
+fn (opts: Map, needed: Bool): Map {
+  if(and(needed, not(has-opt(opts, "count"))), {count: true, ...opts}, opts)
+}
+
+delta-unsupported-opt
+meta {no-doc: true}
+fn (opts: Map): Str? {
+  find-first(DELTA_UNSUPPORTED_OPTS, (k) { is-some(get(opts, k)) })
 }
 
 me
@@ -209,6 +254,11 @@ meta {
     - When `cursor` is null or blank, `/users/delta` is built with
       `USER_LIFECYCLE_SELECT` (unless `opts` provides `select` or
       `$select`) and optional `opts.delta-token`.
+    - Graph's users delta does not support `$top`, `$orderby` or
+      `$expand`: `top`, `orderby` or `expand` (or their `$` forms) in
+      `opts` return an Err naming the option. The only `filter` Graph
+      accepts is by object id (`id eq '...'`, joined with `or`, at most 50
+      ids).
 
     **Example**
 
@@ -225,6 +275,7 @@ fn
   delta-users-path(cursor, {})
 },
 (cursor: Str?, opts: Map): Str {
+  unsupported delta-unsupported-opt(opts)
   trimmed if(::auth/is-blank-value(cursor), null, trim(Str(cursor)))
   is-opaque and(
     is-some(trimmed),
@@ -235,6 +286,10 @@ fn
     )
   )
   cond {
+    is-some(unsupported) => {
+      err(`microsoft-graph: /users/delta does not support the ${unsupported} query option (Graph accepts only select and an id filter)`)
+    }
+
     is-opaque => { trimmed }
     => {
       query-opts filter-keys(opts, (k) { not(in(k, DELTA_LOCAL_KEYS)) })
@@ -316,6 +371,10 @@ meta {
     expire after 7 days (`410 Gone` / `syncStateNotFound`: restart with
     `cursor: null`). `opts` takes OData options (`select`, `filter`,
     `delta-token`), `max-pages` (default 10000), and per-call credentials.
+    Graph supports only an id filter here (`id eq '...'`, joined with
+    `or`, at most 50 ids) and no `$top`, `$orderby` or `$expand`; passing
+    `top`, `orderby` or `expand` returns an Err. Query options belong on
+    the first request only: the delta and next links already carry them.
 
     **Example**
 
@@ -336,16 +395,21 @@ fn
 },
 (cursor: Str?, opts: Map): Map {
   first-url delta-users-path(cursor, opts)
-  headers ::api/query-headers(opts)
-  creds ::api/credential-opts(opts)
-  opt-max get(opts, "max-pages")
-  max-pages if(is-int(opt-max), max(opt-max, 1), ::api/MAX_PAGES)
-  fetch (link) {
-    target if(is-null(link), first-url, link)
-    ::api/json("GET", target, headers, "", creds)
-  }
+  cond {
+    is-err(first-url) => { first-url }
+    => {
+      headers ::api/query-headers(opts)
+      creds ::api/credential-opts(opts)
+      opt-max get(opts, "max-pages")
+      max-pages if(is-int(opt-max), max(opt-max, 1), ::api/MAX_PAGES)
+      fetch (link) {
+        target if(is-null(link), first-url, link)
+        ::api/json("GET", target, headers, "", creds)
+      }
 
-  collect-delta-users(fetch, max-pages)
+      collect-delta-users(fetch, max-pages)
+    }
+  }
 }
 
 // ---------------------------------------------------------------------------
@@ -376,7 +440,10 @@ meta {
     and administrative units the user is a direct member of, following
     `@odata.nextLink`, or at most `limit` items. `opts` takes OData
     options (`select`, `filter`, `top`, `count`, `search`) and per-call
-    credentials.
+    credentials. Graph accepts `$filter` and `$orderby` here only
+    as advanced queries, so a `filter` or `orderby` also sends
+    `$count=true` and `ConsistencyLevel: eventual` (`expand` cannot be
+    combined with them).
 
     **Example**
 
@@ -394,7 +461,8 @@ fn
   list-member-of(id-or-upn, opts, null)
 },
 (id-or-upn: Str, opts: Map, limit: Int?): Vec {
-  ::api/collect-pages(member-of-path(id-or-upn), with-default-top(opts, 999), limit)
+  advanced or(has-opt(opts, "filter"), has-opt(opts, "orderby"))
+  ::api/collect-pages(member-of-path(id-or-upn), with-default-top(with-advanced-query(opts, advanced), 999), limit)
 }
 
 group-path
@@ -435,7 +503,11 @@ meta {
     doc: """
     GET /groups - every directory group (following `@odata.nextLink`), or
     at most `limit` items. `opts` takes OData options (`select`, `filter`,
-    `orderby`, `top`, `search`, `count`) and per-call credentials.
+    `orderby`, `top`, `search`, `count`) and per-call credentials. Graph
+    accepts `$filter` and `$orderby` together only as an advanced query,
+    so passing both also sends `$count=true` and
+    `ConsistencyLevel: eventual`. Some other filters (such as `ne`,
+    `not` or `endswith`) also need it: pass `count: true` for those.
 
     **Example**
 
@@ -453,17 +525,34 @@ fn
   list-groups(opts, null)
 },
 (opts: Map, limit: Int?): Vec {
-  ::api/collect-pages("/groups", with-default-top(opts, 999), limit)
+  advanced and(has-opt(opts, "filter"), has-opt(opts, "orderby"))
+  ::api/collect-pages("/groups", with-default-top(with-advanced-query(opts, advanced), 999), limit)
+}
+
+group-members-query
+meta {no-doc: true}
+fn (opts: Map): Map {
+  cond {
+    has-opt(opts, "expand") => { opts }
+    => { with-advanced-query(with-default-top(opts, 999), true) }
+  }
 }
 
 list-group-members
 meta {
     doc: """
     GET /groups/{group-id}/members - direct members of a group (users,
-    nested groups, service principals, devices), following
-    `@odata.nextLink`, or at most `limit` items. `opts` takes OData
-    options (`select`, `filter`, `top`, `search`, `count`) and per-call
-    credentials.
+    nested groups, devices, organizational contacts), following
+    `@odata.nextLink`, or at most `limit` items. Graph v1.0 has a known
+    issue where service principals are not listed as group members (use
+    the beta endpoint or `/groups/{id}?$expand=members` for them).
+    `opts` takes OData options (`select`, `filter`, `top`, `search`,
+    `count`, `expand`) and per-call credentials. Graph supports every
+    query parameter here except `$expand` only as an advanced query, so
+    each request (including the default `top` of 999, Graph's maximum
+    page size) also sends `$count=true` and `ConsistencyLevel: eventual`.
+    `$expand` is not supported with advanced queries: with `expand` the
+    default `top`, `$count` and the header are left off.
 
     **Example**
 
@@ -481,7 +570,7 @@ fn
   list-group-members(group-id, opts, null)
 },
 (group-id: Str, opts: Map, limit: Int?): Vec {
-  ::api/collect-pages(group-members-path(group-id), with-default-top(opts, 999), limit)
+  ::api/collect-pages(group-members-path(group-id), group-members-query(opts), limit)
 }
 
 directory-role-path

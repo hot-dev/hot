@@ -204,6 +204,15 @@ meta ["test"] fn () {
     assert-eq({page: 1, per_page: 20, sort: "-created_at", subject_type: "transaction"}, list-an.query)
 }
 
+test-cap-customers-per-page
+meta ["test"] fn () {
+    assert-eq(100, ::screening/CUSTOMERS_MAX_PER_PAGE)
+    assert-eq({per_page: 100}, ::screening/cap-customers-per-page({per_page: 200}), "above the endpoint maximum is lowered")
+    assert-eq({per_page: 100, sort: "-created_at"}, ::screening/cap-customers-per-page({per_page: "500", sort: "-created_at"}), "string values are parsed")
+    assert-eq({page: 2, per_page: 50}, ::screening/cap-customers-per-page({page: 2, per_page: 50}), "within range is unchanged")
+    assert-eq({}, ::screening/cap-customers-per-page({}), "no per_page is unchanged")
+}
+
 test-customer-request-builders
 meta ["test"] fn () {
     list-c ::screening/list-customers-request({page: 1, per_page: 25, unset: null})

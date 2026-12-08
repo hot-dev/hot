@@ -1,57 +1,56 @@
 ::merkle-science::screening ns
 meta {
     doc: """
-    Merkle Science Compass address and transaction risk screening, bulk address
-    screening, supported currency lookup, and risk-level normalization.
+    Merkle Science Compass address and transaction risk screening, supported
+    blockchain lookup, and risk-level normalization.
 
-    - Addresses: `POST /addresses/`, `GET /addresses/`, `GET /addresses/{id}/`,
-      `POST /addresses/bulk/`
-    - Transactions: `POST /transactions/`, `GET /transactions/`,
-      `GET /transactions/{id}/`
-    - Currencies: `GET /currencies/`
+    - Addresses: `POST /addresses/`, `GET /addresses/`
+    - Transactions: `POST /transactions/`, `GET /transactions/`
+    - Blockchains: `GET /blockchains/`
     - Risk normalizers: `normalize-risk-level`, `parse-risk`, `is-high-risk`,
       `needs-review`
 
-    **Currency codes.** Merkle Science Compass identifies currencies by numeric
-    code (for example `0` for Bitcoin, `1` for Ethereum, `2` for Litecoin, `10`
-    for Tether USD) or by string code depending on your API version and tenant.
-    Use `list-currencies()` to fetch the authoritative list of supported
-    currencies for your Compass account; screening functions accept any
-    non-negative `Int` or non-blank `Str` currency value.
+    **Blockchain codes.** Compass identifies each chain by a fixed numeric
+    blockchain code (for example `0` Bitcoin, `1` Ethereum, `2` Litecoin, `10`
+    Tron). Tokens such as USDT are digital assets on a chain, not blockchains:
+    screen them with the code of the chain they live on. Use
+    `list-blockchains()` to fetch the chains your Compass account covers;
+    screening functions accept a non-negative `Int` code or a `Str` of digits.
     """
 }
 
 ::api ::merkle-science::api
 ::re ::hot::regex
 
-seg ::merkle-science::api/seg
-
 RISK_LEVELS
 meta {
     doc: """
-    Merkle Science Compass ordinal `risk_level` codes (`"0"` through `"4"`)
-    mapped to normalized lowercase risk level names.
+    Merkle Science Compass ordinal `risk_level` codes (`"0"` through `"5"`)
+    mapped to normalized lowercase risk level names, as documented for
+    `GET /addresses/` and `GET /transactions/`: No Risk 0, Info 1, Caution 2,
+    Medium 3, High 4, Critical 5.
 
     **Example**
 
     ```hot
-    get(::merkle-science::screening/RISK_LEVELS, "3")  // "high"
+    get(::merkle-science::screening/RISK_LEVELS, "4")  // "high"
     ```
     """
 }
 {
   "0": "no_risk",
-  "1": "low",
-  "2": "medium",
-  "3": "high",
-  "4": "very_high"
+  "1": "info",
+  "2": "caution",
+  "3": "medium",
+  "4": "high",
+  "5": "critical"
 }
 
 RISK_LEVEL_NAMES
 meta {
     doc: """
     Normalized Merkle Science risk levels ordered from lowest to highest
-    severity: `no_risk`, `low`, `medium`, `high`, `very_high`.
+    severity: `no_risk`, `info`, `caution`, `medium`, `high`, `critical`.
 
     **Example**
 
@@ -60,19 +59,21 @@ meta {
     ```
     """
 }
-["no_risk", "low", "medium", "high", "very_high"]
+["no_risk", "info", "caution", "medium", "high", "critical"]
 
-COMMON_CURRENCIES
+COMMON_BLOCKCHAINS
 meta {
     doc: """
-    Common verified Merkle Science numeric currency codes (`BTC: 0`, `ETH: 1`,
-    `LTC: 2`, `USDT: 10`). Call `list-currencies()` (`GET /currencies/`) for
-    the complete, authoritative currency catalog on your Compass tenant.
+    Common Merkle Science blockchain codes, keyed by the `blockchain_short`
+    value that `GET /blockchains/` returns: `BTC: 0`, `ETH: 1`, `LTC: 2`,
+    `BCH: 3`, `XRP: 4`, `DOGE: 6`, `BNB: 8` (BNB Smart Chain), `MATIC: 9`
+    (Polygon), `TRX: 10` (Tron). Call `list-blockchains()` for the chains your
+    Compass account covers.
 
     **Example**
 
     ```hot
-    ::merkle-science::screening/COMMON_CURRENCIES.ETH  // 1
+    ::merkle-science::screening/COMMON_BLOCKCHAINS.ETH  // 1
     ```
     """
 }
@@ -80,7 +81,12 @@ meta {
   BTC: 0,
   ETH: 1,
   LTC: 2,
-  USDT: 10
+  BCH: 3,
+  XRP: 4,
+  DOGE: 6,
+  BNB: 8,
+  MATIC: 9,
+  TRX: 10
 }
 
 // ---------------------------------------------------------------------------
@@ -103,66 +109,43 @@ fn (identifier: Any, label: Str): Str {
   }
 }
 
-validate-currency
+validate-blockchain
 meta {
     doc: """
-    Validate a Merkle Science currency code: accepts a non-negative `Int` (e.g.
-    `0` for Bitcoin, `1` for Ethereum) or a non-blank `Str` currency code or
-    symbol. Returns the normalized value or an `Err`. Exposed for testing.
+    Validate a Merkle Science blockchain code: accepts a non-negative `Int`
+    (e.g. `0` for Bitcoin, `1` for Ethereum) or a `Str` of digits. Returns the
+    normalized value (strings are trimmed) or an `Err`. Exposed for testing.
 
     **Example**
 
     ```hot
-    ::merkle-science::screening/validate-currency(1)       // 1
-    ::merkle-science::screening/validate-currency(" ETH ") // "ETH"
-    is-err(::merkle-science::screening/validate-currency(-1))  // true
+    ::merkle-science::screening/validate-blockchain(1)       // 1
+    ::merkle-science::screening/validate-blockchain(" 10 ")  // "10"
+    is-err(::merkle-science::screening/validate-blockchain("ETH"))  // true
     ```
     """
 }
-fn (currency: Any): Int | Str {
+fn (blockchain: Any): Int | Str {
   cond {
-    is-int(currency) => {
-      if(gte(currency, 0), currency, err("merkle-science: currency code must be a non-negative integer or non-blank string"))
+    is-int(blockchain) => {
+      if(gte(blockchain, 0), blockchain, err("merkle-science: blockchain must be a non-negative integer code"))
     }
 
-    is-str(currency) => {
-      trimmed trim(currency)
-      if(is-empty(trimmed), err("merkle-science: currency must be a non-negative integer or non-blank string"), trimmed)
+    is-str(blockchain) => {
+      trimmed trim(blockchain)
+      if(::re/is-match(trimmed, "^[0-9]+$"), trimmed, err("merkle-science: blockchain must be a non-negative integer code"))
     }
-    => { err("merkle-science: currency must be a non-negative integer or non-blank string") }
+    => { err("merkle-science: blockchain must be a non-negative integer code") }
   }
 }
 
-validate-resource-id
+validate-customer-link
 meta {no-doc: true}
-fn (id: Any, label: Str): Str {
+fn (body: Map): Map {
+  present filter(["customer_id", "address", "type"], (k) { is-some(get(body, k)) })
   cond {
-    is-int(id) => {
-      if(gte(id, 0), Str(id), err(`merkle-science: ${label} must be a non-blank string or non-negative integer`))
-    }
-
-    is-str(id) => {
-      trimmed trim(id)
-      if(is-empty(trimmed), err(`merkle-science: ${label} must be a non-blank string or non-negative integer`), trimmed)
-    }
-    => { err(`merkle-science: ${label} must be a non-blank string or non-negative integer`) }
-  }
-}
-
-validate-bulk-entry
-meta {no-doc: true}
-fn (entry: Any): Map {
-  cond {
-    not(is-map(entry)) => { err("merkle-science: each bulk screening entry must be a Map with identifier and currency") }
-    => {
-      m untype(entry)
-      id validate-identifier(get(m, "identifier"), "address identifier")
-      cur if(is-err(id), id, validate-currency(get(m, "currency")))
-      cond {
-        is-err(cur) => { cur }
-        => { ::api/compact({...m, identifier: id, currency: cur}) }
-      }
-    }
+    or(is-empty(present), eq(length(present), 3)) => { body }
+    => { err("merkle-science: customer_id, address and type must be given together or not at all") }
   }
 }
 
@@ -173,29 +156,31 @@ fn (entry: Any): Map {
 screen-address-request
 meta {
     doc: """
-    Pure request spec for `POST /addresses/` with `identifier`, `currency`,
-    and optional extra fields (`caller_reference`, etc.). Null optionals are
-    omitted. Exposed for testing.
+    Pure request spec for `POST /addresses/` with `identifier`, `blockchain`,
+    and optional documented fields (`customer_id`, `type` (`1` deposit, `2`
+    withdrawal), `show_alerts`, `rule_tags`). Null optionals are omitted.
+    Exposed for testing.
 
     **Example**
 
     ```hot
-    spec ::merkle-science::screening/screen-address-request("0x0000000000000000000000000000000000000001", 1, {caller_reference: "user_42"})
+    spec ::merkle-science::screening/screen-address-request("0x0000000000000000000000000000000000000001", 1, {customer_id: "user_42", type: 1})
     spec.path  // "/addresses/"
+    spec.body  // {identifier: "0x0000000000000000000000000000000000000001", blockchain: 1, customer_id: "user_42", type: 1}
     ```
     """
 }
 fn
-(identifier: Str, currency: Int | Str): Map {
-  screen-address-request(identifier, currency, {})
+(identifier: Str, blockchain: Int | Str): Map {
+  screen-address-request(identifier, blockchain, {})
 },
-(identifier: Str, currency: Int | Str, params: Map): Map {
+(identifier: Str, blockchain: Int | Str, params: Map): Map {
   id validate-identifier(identifier, "address identifier")
-  cur if(is-err(id), id, validate-currency(currency))
+  chain if(is-err(id), id, validate-blockchain(blockchain))
   cond {
-    is-err(cur) => { cur }
+    is-err(chain) => { chain }
     => {
-      body ::api/compact({...untype(params), identifier: id, currency: cur})
+      body ::api/compact({...untype(params), identifier: id, blockchain: chain})
       {method: "POST", path: "/addresses/", query: {}, body: body}
     }
   }
@@ -204,14 +189,14 @@ fn
 list-addresses-request
 meta {
     doc: """
-    Pure request spec for `GET /addresses/`. `params` accepts pagination
-    (`limit`, `offset`, `page`) and Compass filter parameters. Exposed for
-    testing.
+    Pure request spec for `GET /addresses/`. `params` accepts the documented
+    `risk_level` filter (CSV of risk level codes, or a Vec that is
+    comma-joined) and DRF pagination (`limit`, `offset`). Exposed for testing.
 
     **Example**
 
     ```hot
-    ::merkle-science::screening/list-addresses-request({limit: 20}).path  // "/addresses/"
+    ::merkle-science::screening/list-addresses-request({risk_level: [4, 5], limit: 20}).path  // "/addresses/"
     ```
     """
 }
@@ -223,85 +208,44 @@ fn
   {method: "GET", path: "/addresses/", query: ::api/compact(untype(params)), body: null}
 }
 
-get-address-request
-meta {
-    doc: """
-    Pure request spec for `GET /addresses/{id}/`. Exposed for testing.
-
-    **Example**
-
-    ```hot
-    ::merkle-science::screening/get-address-request("addr_123").path  // "/addresses/addr_123/"
-    ```
-    """
-}
-fn (id: Str | Int): Map {
-  rid validate-resource-id(id, "address id")
-  cond {
-    is-err(rid) => { rid }
-    => { {method: "GET", path: `/addresses/${seg(rid)}/`, query: {}, body: null} }
-  }
-}
-
-screen-addresses-bulk-request
-meta {
-    doc: """
-    Pure request spec for `POST /addresses/bulk/`. Validates every entry in
-    `entries` (`{identifier, currency, caller_reference?}`) and rejects empty
-    lists. Exposed for testing.
-
-    **Example**
-
-    ```hot
-    spec ::merkle-science::screening/screen-addresses-bulk-request([{identifier: "0x0000000000000000000000000000000000000001", currency: 1}])
-    spec.path  // "/addresses/bulk/"
-    ```
-    """
-}
-fn (entries: Vec): Map {
-  cond {
-    is-empty(entries) => { err("merkle-science: bulk address screening requires at least one entry") }
-    => {
-      bad filter(entries, (e) { is-err(validate-bulk-entry(e)) })
-      cond {
-        not(is-empty(bad)) => { validate-bulk-entry(first(bad)) }
-        => { {method: "POST", path: "/addresses/bulk/", query: {}, body: map(entries, validate-bulk-entry)} }
-      }
-    }
-  }
-}
-
 // ---------------------------------------------------------------------------
-// Pure request builders — Transactions & Currencies
+// Pure request builders — Transactions & Blockchains
 // ---------------------------------------------------------------------------
 
 screen-transaction-request
 meta {
     doc: """
     Pure request spec for `POST /transactions/` with transaction hash
-    `identifier`, `currency`, and optional extra fields (`direction`,
-    `caller_reference`, etc.). Null optionals are omitted. Exposed for testing.
+    `identifier`, `blockchain`, and optional documented fields (`customer_id`,
+    `address`, `type` (`1` deposit, `2` withdrawal), `show_alerts`,
+    `related_addresses`). `customer_id`, `address` and `type` must be given
+    together or not at all, as Compass requires. Null optionals are omitted.
+    Exposed for testing.
 
     **Example**
 
     ```hot
-    spec ::merkle-science::screening/screen-transaction-request("0xabc123", 1, {direction: "incoming"})
+    spec ::merkle-science::screening/screen-transaction-request("0xabc123", 1, {customer_id: "user_42", address: "0x0000000000000000000000000000000000000001", type: 1})
     spec.path  // "/transactions/"
     ```
     """
 }
 fn
-(identifier: Str, currency: Int | Str): Map {
-  screen-transaction-request(identifier, currency, {})
+(identifier: Str, blockchain: Int | Str): Map {
+  screen-transaction-request(identifier, blockchain, {})
 },
-(identifier: Str, currency: Int | Str, params: Map): Map {
+(identifier: Str, blockchain: Int | Str, params: Map): Map {
   id validate-identifier(identifier, "transaction hash")
-  cur if(is-err(id), id, validate-currency(currency))
+  chain if(is-err(id), id, validate-blockchain(blockchain))
   cond {
-    is-err(cur) => { cur }
+    is-err(chain) => { chain }
     => {
-      body ::api/compact({...untype(params), identifier: id, currency: cur})
-      {method: "POST", path: "/transactions/", query: {}, body: body}
+      body ::api/compact({...untype(params), identifier: id, blockchain: chain})
+      linked validate-customer-link(body)
+      cond {
+        is-err(linked) => { linked }
+        => { {method: "POST", path: "/transactions/", query: {}, body: body} }
+      }
     }
   }
 }
@@ -309,14 +253,14 @@ fn
 list-transactions-request
 meta {
     doc: """
-    Pure request spec for `GET /transactions/`. `params` accepts pagination
-    (`limit`, `offset`, `page`) and Compass filter parameters. Exposed for
-    testing.
+    Pure request spec for `GET /transactions/`. `params` accepts the documented
+    `risk_level` filter (CSV of risk level codes, or a Vec that is
+    comma-joined) and DRF pagination (`limit`, `offset`). Exposed for testing.
 
     **Example**
 
     ```hot
-    ::merkle-science::screening/list-transactions-request({limit: 20}).path  // "/transactions/"
+    ::merkle-science::screening/list-transactions-request({risk_level: "4,5", limit: 20}).path  // "/transactions/"
     ```
     """
 }
@@ -328,44 +272,20 @@ fn
   {method: "GET", path: "/transactions/", query: ::api/compact(untype(params)), body: null}
 }
 
-get-transaction-request
+list-blockchains-request
 meta {
     doc: """
-    Pure request spec for `GET /transactions/{id}/`. Exposed for testing.
+    Pure request spec for `GET /blockchains/`. Exposed for testing.
 
     **Example**
 
     ```hot
-    ::merkle-science::screening/get-transaction-request("tx_123").path  // "/transactions/tx_123/"
+    ::merkle-science::screening/list-blockchains-request().path  // "/blockchains/"
     ```
     """
 }
-fn (id: Str | Int): Map {
-  rid validate-resource-id(id, "transaction id")
-  cond {
-    is-err(rid) => { rid }
-    => { {method: "GET", path: `/transactions/${seg(rid)}/`, query: {}, body: null} }
-  }
-}
-
-list-currencies-request
-meta {
-    doc: """
-    Pure request spec for `GET /currencies/`. Exposed for testing.
-
-    **Example**
-
-    ```hot
-    ::merkle-science::screening/list-currencies-request().path  // "/currencies/"
-    ```
-    """
-}
-fn
-(): Map {
-  list-currencies-request({})
-},
-(params: Map): Map {
-  {method: "GET", path: "/currencies/", query: ::api/compact(untype(params)), body: null}
+fn (): Map {
+  {method: "GET", path: "/blockchains/", query: {}, body: null}
 }
 
 // ---------------------------------------------------------------------------
@@ -375,39 +295,40 @@ fn
 screen-address
 meta {
     doc: """
-    `POST /addresses/` - Screen a cryptocurrency address for risk score,
-    behavioral rule hits, and entity attribution. Pass `identifier`, `currency`
-    (numeric code from `list-currencies()` / `COMMON_CURRENCIES`, or string
-    code), and optional `params` (e.g. `{caller_reference: "user_42"}`).
+    `POST /addresses/` - Create or retrieve the risk assessment for a
+    cryptocurrency address. Pass `identifier`, `blockchain` (numeric code from
+    `list-blockchains()` / `COMMON_BLOCKCHAINS`), and optional `params`
+    (`customer_id`, `type`, `show_alerts`, `rule_tags`).
 
     **Example**
 
     ```hot
-    res ::merkle-science::screening/screen-address("0x0000000000000000000000000000000000000001", 1, {caller_reference: "user_42"})
+    res ::merkle-science::screening/screen-address("0x0000000000000000000000000000000000000001", 1, {show_alerts: true})
     ::merkle-science::screening/parse-risk(res)
     ```
     """
 }
 fn
-(identifier: Str, currency: Int | Str): Map {
-  screen-address(identifier, currency, {}, {})
+(identifier: Str, blockchain: Int | Str): Map {
+  screen-address(identifier, blockchain, {}, {})
 },
-(identifier: Str, currency: Int | Str, params: Map): Map {
-  screen-address(identifier, currency, params, {})
+(identifier: Str, blockchain: Int | Str, params: Map): Map {
+  screen-address(identifier, blockchain, params, {})
 },
-(identifier: Str, currency: Int | Str, params: Map, opts: Map): Map {
-  ::api/request(screen-address-request(identifier, currency, params), opts)
+(identifier: Str, blockchain: Int | Str, params: Map, opts: Map): Map {
+  ::api/request(screen-address-request(identifier, blockchain, params), opts)
 }
 
 list-addresses
 meta {
     doc: """
-    `GET /addresses/` - List one DRF-paginated page of screened addresses.
+    `GET /addresses/` - List one DRF-paginated page of screened addresses,
+    optionally filtered by `risk_level`.
 
     **Example**
 
     ```hot
-    page ::merkle-science::screening/list-addresses({limit: 20})
+    page ::merkle-science::screening/list-addresses({risk_level: [4, 5]})
     ::merkle-science::api/page-results(page)
     ```
     """
@@ -432,7 +353,7 @@ meta {
     **Example**
 
     ```hot
-    addrs ::merkle-science::screening/list-all-addresses({limit: 50}, 200)
+    addrs ::merkle-science::screening/list-all-addresses({risk_level: "4,5"}, 200)
     length(addrs)
     ```
     """
@@ -448,94 +369,47 @@ fn
   ::api/collect("/addresses/", params, limit, opts)
 }
 
-get-address
-meta {
-    doc: """
-    `GET /addresses/{id}/` - Retrieve a previously screened address record by
-    its Merkle Science `id`.
-
-    **Example**
-
-    ```hot
-    addr ::merkle-science::screening/get-address("addr_123")
-    ::merkle-science::screening/parse-risk(addr)
-    ```
-    """
-}
-fn
-(id: Str | Int): Map {
-  get-address(id, {})
-},
-(id: Str | Int, opts: Map): Map {
-  ::api/request(get-address-request(id), opts)
-}
-
-screen-addresses-bulk
-meta {
-    doc: """
-    `POST /addresses/bulk/` - Screen multiple addresses in a single batch
-    request. Each element of `entries` must be a Map with `identifier` and
-    `currency` (and optional fields such as `caller_reference`).
-
-    **Example**
-
-    ```hot
-    ::merkle-science::screening/screen-addresses-bulk([
-      {identifier: "0x0000000000000000000000000000000000000001", currency: 1},
-      {identifier: "bc1qw508d6qejxtdg4y5r3zarvary0c5xw7kv8f3t4", currency: 0}
-    ])
-    ```
-    """
-}
-fn
-(entries: Vec): Any {
-  screen-addresses-bulk(entries, {})
-},
-(entries: Vec, opts: Map): Any {
-  ::api/request(screen-addresses-bulk-request(entries), opts)
-}
-
 // ---------------------------------------------------------------------------
-// API functions — Transactions & Currencies
+// API functions — Transactions & Blockchains
 // ---------------------------------------------------------------------------
 
 screen-transaction
 meta {
     doc: """
-    `POST /transactions/` - Screen a cryptocurrency transaction hash for risk
-    level, behavioral rule hits, and exposure analysis. Pass `identifier` (tx
-    hash), `currency`, and optional `params` (e.g. `direction`,
-    `caller_reference`).
+    `POST /transactions/` - Create or retrieve the risk assessment for a
+    transaction. Pass `identifier` (tx hash), `blockchain`, and optional
+    `params` (`customer_id` + `address` + `type` together, `show_alerts`,
+    `related_addresses`).
 
     **Example**
 
     ```hot
-    tx ::merkle-science::screening/screen-transaction("0xabc123", 1, {direction: "incoming"})
+    tx ::merkle-science::screening/screen-transaction("0xabc123", 1, {customer_id: "user_42", address: "0x0000000000000000000000000000000000000001", type: 1})
     ::merkle-science::screening/parse-risk(tx)
     ```
     """
 }
 fn
-(identifier: Str, currency: Int | Str): Map {
-  screen-transaction(identifier, currency, {}, {})
+(identifier: Str, blockchain: Int | Str): Map {
+  screen-transaction(identifier, blockchain, {}, {})
 },
-(identifier: Str, currency: Int | Str, params: Map): Map {
-  screen-transaction(identifier, currency, params, {})
+(identifier: Str, blockchain: Int | Str, params: Map): Map {
+  screen-transaction(identifier, blockchain, params, {})
 },
-(identifier: Str, currency: Int | Str, params: Map, opts: Map): Map {
-  ::api/request(screen-transaction-request(identifier, currency, params), opts)
+(identifier: Str, blockchain: Int | Str, params: Map, opts: Map): Map {
+  ::api/request(screen-transaction-request(identifier, blockchain, params), opts)
 }
 
 list-transactions
 meta {
     doc: """
     `GET /transactions/` - List one DRF-paginated page of screened
-    transactions.
+    transactions, optionally filtered by `risk_level`.
 
     **Example**
 
     ```hot
-    page ::merkle-science::screening/list-transactions({limit: 20})
+    page ::merkle-science::screening/list-transactions({risk_level: [4, 5]})
     ::merkle-science::api/page-results(page)
     ```
     """
@@ -560,7 +434,7 @@ meta {
     **Example**
 
     ```hot
-    txs ::merkle-science::screening/list-all-transactions({limit: 50}, 200)
+    txs ::merkle-science::screening/list-all-transactions({risk_level: "4,5"}, 200)
     length(txs)
     ```
     """
@@ -576,50 +450,27 @@ fn
   ::api/collect("/transactions/", params, limit, opts)
 }
 
-get-transaction
+list-blockchains
 meta {
     doc: """
-    `GET /transactions/{id}/` - Retrieve a previously screened transaction
-    record by its Merkle Science `id`.
+    `GET /blockchains/` - List the blockchains Compass covers. Returns
+    `{results: [{blockchain, blockchain_short, blockchain_verbose,
+    included_in_billing_plan}]}`.
 
     **Example**
 
     ```hot
-    tx ::merkle-science::screening/get-transaction("tx_123")
-    ::merkle-science::screening/parse-risk(tx)
+    chains ::merkle-science::screening/list-blockchains()
+    map(::merkle-science::api/page-results(chains), %.blockchain_short)
     ```
     """
 }
 fn
-(id: Str | Int): Map {
-  get-transaction(id, {})
+(): Map {
+  list-blockchains({})
 },
-(id: Str | Int, opts: Map): Map {
-  ::api/request(get-transaction-request(id), opts)
-}
-
-list-currencies
-meta {
-    doc: """
-    `GET /currencies/` - Retrieve the supported blockchain currencies and
-    numeric currency codes configured for your Merkle Science Compass account.
-
-    **Example**
-
-    ```hot
-    ::merkle-science::screening/list-currencies()
-    ```
-    """
-}
-fn
-(): Any {
-  list-currencies({}, {})
-},
-(params: Map): Any {
-  list-currencies(params, {})
-},
-(params: Map, opts: Map): Any {
-  ::api/request(list-currencies-request(params), opts)
+(opts: Map): Map {
+  ::api/request(list-blockchains-request(), opts)
 }
 
 // ---------------------------------------------------------------------------
@@ -637,11 +488,12 @@ fn (raw: Any): Str? {
         |> trim()
         |> ::re/replace-all("[\\s-]+", "_")
       cond {
-        in(cleaned, ["0", "no", "no_risk", "none", "clean"]) => { "no_risk" }
-        in(cleaned, ["1", "low"]) => { "low" }
-        in(cleaned, ["2", "medium", "moderate"]) => { "medium" }
-        in(cleaned, ["3", "high"]) => { "high" }
-        in(cleaned, ["4", "very_high", "severe", "critical"]) => { "very_high" }
+        in(cleaned, ["0", "no", "no_risk", "none"]) => { "no_risk" }
+        in(cleaned, ["1", "info"]) => { "info" }
+        in(cleaned, ["2", "caution"]) => { "caution" }
+        in(cleaned, ["3", "medium"]) => { "medium" }
+        in(cleaned, ["4", "high"]) => { "high" }
+        in(cleaned, ["5", "critical"]) => { "critical" }
         => { null }
       }
     }
@@ -653,20 +505,11 @@ meta {no-doc: true}
 fn (name: Str): Int? {
   cond {
     eq(name, "no_risk") => { 0 }
-    eq(name, "low") => { 1 }
-    eq(name, "medium") => { 2 }
-    eq(name, "high") => { 3 }
-    eq(name, "very_high") => { 4 }
-    => { null }
-  }
-}
-
-number-or-null
-meta {no-doc: true}
-fn (v: Any): Any {
-  cond {
-    or(is-int(v), is-dec(v)) => { v }
-    and(is-str(v), ::re/is-match(trim(Str(v)), "^-?[0-9]{1,18}(\\.[0-9]+)?$")) => { from-json(trim(Str(v))) }
+    eq(name, "info") => { 1 }
+    eq(name, "caution") => { 2 }
+    eq(name, "medium") => { 3 }
+    eq(name, "high") => { 4 }
+    eq(name, "critical") => { 5 }
     => { null }
   }
 }
@@ -674,17 +517,17 @@ fn (v: Any): Any {
 normalize-risk-level
 meta {
     doc: """
-    Normalize Merkle Science's ordinal `risk_level` (`0`..`4`) and/or
-    `risk_level_verbose` descriptor (`"No Risk"`, `"Low Risk"`, `"Medium Risk"`,
-    `"High Risk"`, `"Very High Risk"`, `"Severe"`, etc.) into one of
-    `"no_risk"`, `"low"`, `"medium"`, `"high"`, `"very_high"`, or `"unknown"`.
-    Pure.
+    Normalize Merkle Science's ordinal `risk_level` (`0`..`5`) and/or
+    `risk_level_verbose` descriptor (`"No Risk"`, `"Info"`, `"Caution"`,
+    `"Medium"`, `"High"`, `"Critical"`) into one of `"no_risk"`, `"info"`,
+    `"caution"`, `"medium"`, `"high"`, `"critical"`, or `"unknown"`. Also
+    reads alert `level` / `level_verbose`, which use the same scale. Pure.
 
     **Example**
 
     ```hot
-    ::merkle-science::screening/normalize-risk-level(3, "High Risk")  // "high"
-    ::merkle-science::screening/normalize-risk-level(null, "Very High")  // "very_high"
+    ::merkle-science::screening/normalize-risk-level(4, "High")          // "high"
+    ::merkle-science::screening/normalize-risk-level(null, "Critical")  // "critical"
     ```
     """
 }
@@ -705,21 +548,22 @@ parse-risk
 meta {
     doc: """
     Normalize a Merkle Science address or transaction screening response into a
-    flat, deterministic Map: `{id, identifier, currency, currency-verbose,
-    caller-reference, risk-level-code, risk-level, risk-level-verbose,
-    risk-score, is-high-risk, needs-review, triggered-rules, tags,
-    alerts-count, updated-at, raw}`. Pure.
+    flat, deterministic Map: `{identifier, blockchain, blockchain-verbose,
+    customer-id, type, address, risk-level-code, risk-level,
+    risk-level-verbose, is-high-risk, needs-review, alerts, alerts-count,
+    tags, created-at, updated-at, raw}`. `alerts` is present when the
+    screening asked for `show_alerts`. Pure.
 
     **Example**
 
     ```hot
     r ::merkle-science::screening/parse-risk({
-      id: "addr_1",
       identifier: "0x0000000000000000000000000000000000000001",
-      currency: 1,
-      risk_level: 3,
-      risk_level_verbose: "High Risk",
-      caller_reference: "user_42"
+      blockchain: 1,
+      blockchain_verbose: "Ethereum",
+      risk_level: 4,
+      risk_level_verbose: "High",
+      customer_id: "user_42"
     })
     r.risk-level    // "high"
     r.is-high-risk  // true
@@ -728,35 +572,33 @@ meta {
 }
 fn (response: Any): Map {
   r if(is-map(response), untype(response), {})
-  raw-level or(get(r, "risk_level"), get(r, "risk-level"))
-  verbose or(get(r, "risk_level_verbose"), get(r, "risk-level-verbose"))
+  raw-level get(r, "risk_level")
+  verbose get(r, "risk_level_verbose")
   level normalize-risk-level(raw-level, verbose)
   code cond {
-    and(is-int(raw-level), gte(raw-level, 0), lte(raw-level, 4)) => { raw-level }
+    and(is-int(raw-level), gte(raw-level, 0), lte(raw-level, 5)) => { raw-level }
     => { risk-code-for-name(level) }
   }
 
-  rules-raw or(get(r, "triggered_rules"), or(get(r, "alerts"), get(r, "triggered-rules")))
-  rules if(is-vec(rules-raw), rules-raw, [])
   alerts-raw get(r, "alerts")
-  alerts if(is-vec(alerts-raw), alerts-raw, rules)
-  score number-or-null(or(get(r, "risk_score"), get(r, "score")))
+  alerts if(is-vec(alerts-raw), alerts-raw, [])
   {
-    id: get(r, "id"),
-    identifier: or(get(r, "identifier"), or(get(r, "address"), get(r, "tx_hash"))),
-    currency: get(r, "currency"),
-    currency-verbose: or(get(r, "currency_verbose"), get(r, "currency_name")),
-    caller-reference: or(get(r, "caller_reference"), get(r, "caller-reference")),
+    identifier: get(r, "identifier"),
+    blockchain: get(r, "blockchain"),
+    blockchain-verbose: get(r, "blockchain_verbose"),
+    customer-id: get(r, "customer_id"),
+    type: get(r, "type"),
+    address: get(r, "address"),
     risk-level-code: code,
     risk-level: level,
     risk-level-verbose: verbose,
-    risk-score: score,
-    is-high-risk: in(level, ["high", "very_high"]),
-    needs-review: in(level, ["medium", "high", "very_high"]),
-    triggered-rules: rules,
-    tags: get(r, "tags"),
+    is-high-risk: in(level, ["high", "critical"]),
+    needs-review: in(level, ["caution", "medium", "high", "critical"]),
+    alerts: alerts,
     alerts-count: length(alerts),
-    updated-at: or(get(r, "updated_at"), get(r, "modified_at")),
+    tags: get(r, "tags"),
+    created-at: get(r, "created_at"),
+    updated-at: get(r, "updated_at"),
     raw: r
   }
 }
@@ -765,25 +607,29 @@ is-high-risk
 meta {
     doc: """
     True when a screening result (raw or parsed) has normalized risk level
-    `"high"` or `"very_high"`. Pure.
+    `"high"` or `"critical"`. Pure.
 
     **Example**
 
     ```hot
-    ::merkle-science::screening/is-high-risk({risk_level: 4, risk_level_verbose: "Very High Risk"})  // true
-    ::merkle-science::screening/is-high-risk({risk_level: 1, risk_level_verbose: "Low Risk"})        // false
+    ::merkle-science::screening/is-high-risk({risk_level: 5, risk_level_verbose: "Critical"})  // true
+    ::merkle-science::screening/is-high-risk({risk_level: 1, risk_level_verbose: "Info"})      // false
     ```
     """
 }
 fn (result: Any): Bool {
-  parse-risk(result).is-high-risk
+  r if(is-map(result), result, {})
+  cond {
+    is-some(get(r, "is-high-risk")) => { Bool(get(r, "is-high-risk")) }
+    => { parse-risk(result).is-high-risk }
+  }
 }
 
 needs-review
 meta {
     doc: """
     True when a screening result (raw or parsed) has normalized risk level
-    `"medium"`, `"high"`, or `"very_high"`. Pure.
+    `"caution"`, `"medium"`, `"high"`, or `"critical"`. Pure.
 
     **Example**
 
@@ -794,5 +640,9 @@ meta {
     """
 }
 fn (result: Any): Bool {
-  parse-risk(result).needs-review
+  r if(is-map(result), result, {})
+  cond {
+    is-some(get(r, "needs-review")) => { Bool(get(r, "needs-review")) }
+    => { parse-risk(result).needs-review }
+  }
 }

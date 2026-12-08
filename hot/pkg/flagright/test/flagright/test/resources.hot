@@ -181,10 +181,10 @@ meta ["test"] fn () {
 
 test-case-and-alert-request-builders
 meta ["test"] fn () {
-    list-spec ::cases/list-cases-request({page: 1, pageSize: 20, filterCaseStatus: null})
+    list-spec ::cases/list-cases-request({start: "cur_2", pageSize: 20, filterCaseStatus: null})
     assert-eq("GET", list-spec.method)
     assert-eq("/management/cases", list-spec.path)
-    assert-eq({page: 1, pageSize: 20}, list-spec.query)
+    assert-eq({start: "cur_2", pageSize: 20}, list-spec.query)
 
     create-c ::cases/create-case-request({caseId: "C-10", priority: "P1", note: null})
     assert-eq("POST", create-c.method)
@@ -201,11 +201,13 @@ meta ["test"] fn () {
 
     status-c ::cases/update-case-status-request("C-10", "CLOSED", {reason: ["False positive"], otherReason: null})
     assert-eq("POST", status-c.method)
-    assert-eq("/management/cases/status", status-c.path)
-    assert-eq({caseId: "C-10", status: "CLOSED", reason: ["False positive"]}, status-c.body)
+    assert-eq("/management/cases/C-10/statuses", status-c.path)
+    assert-eq({status: "CLOSED", reason: ["False positive"]}, status-c.body)
+    assert(is-null(get(status-c.body, "caseId")), "caseId goes in the path, not the body")
+    assert-eq("/management/cases/C%2F10/statuses", ::cases/update-case-status-request("C/10", "OPEN").path)
     assert(is-err(::cases/update-case-status-request("C-10", "")))
 
-    create-a ::cases/create-alert-request({priority: "P1", alertStatus: "NEW"})
+    create-a ::cases/create-alert-request({alertId: "A-42", createdTimestamp: 1700000000000, caseId: "C-10", priority: "P1"})
     assert-eq("POST", create-a.method)
     assert-eq("/management/alerts", create-a.path)
 
@@ -215,11 +217,18 @@ meta ["test"] fn () {
     status-a ::cases/update-alert-status-request("A-42", "CLOSED", {reason: ["Cleared"], comment: null})
     assert-eq("POST", status-a.method)
     assert-eq("/management/alerts/A-42/statuses", status-a.path)
-    assert-eq({alertStatus: "CLOSED", reason: ["Cleared"]}, status-a.body)
+    assert-eq({status: "CLOSED", reason: ["Cleared"]}, status-a.body)
+    assert(is-null(get(status-a.body, "alertStatus")), "request field is status, not alertStatus")
 
     assert-eq("/management/alerts/alertIds/tx_99", ::cases/get-alert-ids-by-transaction-request("tx_99").path)
-    assert-eq("/management/alerts/A-42/hits", ::cases/get-alert-hits-request("A-42", {page: 1}).path)
-    assert-eq("/management/alerts/A-42/hits/status", ::cases/update-alert-hits-status-request("A-42", {status: "CLEARED"}).path)
+    hits-get ::cases/get-alert-hits-request("A-42", {page: 2, pageSize: 50})
+    assert-eq("GET", hits-get.method)
+    assert-eq("/management/alerts/A-42/hits", hits-get.path)
+    assert-eq({page: 2, pageSize: 50}, hits-get.query)
+    hits-spec ::cases/update-alert-hits-status-request("A-42", {hitIds: ["h_1"], updates: {status: "CLEARED", reasons: ["FALSE_POSITIVE"]}})
+    assert-eq("POST", hits-spec.method)
+    assert-eq("/management/alerts/A-42/hits/status", hits-spec.path)
+    assert-eq({hitIds: ["h_1"], updates: {status: "CLEARED", reasons: ["FALSE_POSITIVE"]}}, hits-spec.body)
     assert(is-err(::cases/list-case-comments(" ")), "blank case-id errs on comments")
     assert(is-err(::cases/delete-case-comment("C-10", "")), "blank comment-id errs on case comments")
     assert(is-err(::cases/list-alert-comments("")), "blank alert-id errs on comments")
@@ -228,67 +237,119 @@ meta ["test"] fn () {
 
 test-parse-alert-and-parse-case
 meta ["test"] fn () {
+    // Documented Management API Alert shape (GET /management/alerts/{alertId}).
     raw-alert {
         alertId: "A-42",
         caseId: "C-10",
         alertStatus: "ESCALATED",
         priority: "P1",
-        ruleId: "R-17",
-        ruleInstanceId: "RI-9",
-        ruleName: "Velocity spike",
-        ruleAction: "FLAG",
-        ruleDescription: "More than 5 withdrawals in 10 minutes",
-        transactionIds: ["tx_1", "tx_2"],
         createdTimestamp: 1700000000000,
-        lastStatusChange: {reason: ["Suspicious pattern"]},
-        comments: [{id: "c1", body: "Checking"}]
+        updatedAt: 1700000100000,
+        ruleDetails: {
+            id: "R-17",
+            instanceId: "RI-9",
+            name: "Velocity spike",
+            action: "FLAG",
+            description: "More than 5 withdrawals in 10 minutes",
+            nature: "FRAUD"
+        },
+        entityDetails: {type: "TRANSACTION", transactionIds: ["tx_1", "tx_2"]},
+        assignments: [{assigneeEmail: "analyst@example.com"}]
     }
 
     a ::cases/parse-alert(raw-alert)
     assert-eq("A-42", a.alert-id)
     assert-eq("C-10", a.case-id)
     assert-eq("ESCALATED", a.status)
+    assert-eq("P1", a.priority)
     assert-eq("R-17", a.rule-id)
+    assert-eq("RI-9", a.rule-instance-id)
+    assert-eq("Velocity spike", a.rule-name)
+    assert-eq("FLAG", a.rule-action)
+    assert-eq("More than 5 withdrawals in 10 minutes", a.rule-description)
+    assert-eq(["tx_1", "tx_2"], a.transaction-ids)
     assert-eq(2, a.number-of-transactions-hit)
-    assert-eq(["Suspicious pattern"], a.reasons)
-    assert-eq(1, a.comments-count)
+    assert-eq(1700000100000, a.updated-timestamp)
+    assert-eq(1, length(a.assignments))
+    assert-eq([], a.reasons)
+    assert(not(in("comments-count", keys(a))), "comments are not part of the Alert schema")
     assert-eq(true, a.open)
     assert-eq(false, a.closed)
     assert-eq(true, a.escalated)
     assert(::cases/is-alert-open(raw-alert))
     assert(not(::cases/is-alert-closed(raw-alert)))
 
-    // Unwraps webhook envelope {type, data}
-    from-wh ::cases/parse-alert({id: "evt_1", type: "ALERT_CLOSED", data: {alertId: "A-99", alertStatus: "CLOSED"}})
+    // Documented ALERT_CLOSED webhook payload: data is AlertStatusDetails.
+    from-wh ::cases/parse-alert({
+        id: "evt_1",
+        triggeredBy: "MANUAL",
+        createdTimestamp: 1700000200000,
+        type: "ALERT_CLOSED",
+        data: {
+            alertId: "A-99",
+            status: "CLOSED",
+            caseId: "C-10",
+            ruleId: "R-3",
+            ruleInstanceId: "R-3.1",
+            ruleName: "Sanctions",
+            transactionIds: ["tx_9"],
+            reasons: ["False positive"]
+        }
+    })
     assert-eq("A-99", from-wh.alert-id)
+    assert-eq("R-3", from-wh.rule-id)
+    assert-eq("R-3.1", from-wh.rule-instance-id)
+    assert-eq("Sanctions", from-wh.rule-name)
+    assert(is-null(from-wh.rule-action), "webhooks carry no rule action")
+    assert-eq(["tx_9"], from-wh.transaction-ids)
+    assert-eq(["False positive"], from-wh.reasons)
     assert-eq(true, from-wh.closed)
     assert-eq(false, from-wh.open)
 
+    // Documented Management API Case shape (GET /management/cases/{caseId}).
     raw-case {
         caseId: "C-10",
-        caseType: "SYSTEM",
         caseStatus: "OPEN",
         priority: "P1",
-        subjectType: "USER",
-        caseUsers: {origin: {userId: "user_123"}},
-        caseTransactionsIds: ["tx_1", "tx_2"],
-        alerts: [
-            {alertId: "A-50", alertStatus: "CLOSED", ruleId: "R-2"},
-            {alertId: "A-42", alertStatus: "OPEN", ruleId: "R-1"}
-        ]
+        createdTimestamp: 1700000000000,
+        updatedAt: 1700000100000,
+        alertIds: ["A-42", "A-50"],
+        entityDetails: {type: "USER", userId: "user_123"},
+        assignments: [{assigneeEmail: "analyst@example.com"}]
     }
 
     c ::cases/parse-case(raw-case)
     assert-eq("C-10", c.case-id)
+    assert-eq("OPEN", c.status)
+    assert-eq("USER", c.subject-type)
     assert-eq("user_123", c.user-id)
+    assert-eq(1700000100000, c.updated-timestamp)
+    assert-eq(["A-42", "A-50"], c.alert-ids)
     assert-eq(2, c.alert-count)
-    assert-eq(1, c.open-alert-count)
-    assert-eq(["A-42", "A-50"], map(c.alerts, (al) { al.alert-id }), "nested alerts are sorted deterministically")
+    assert-eq([], c.transaction-ids)
+    assert(not(in("alerts", keys(c))), "the Case schema has alertIds, not alert objects")
+    assert(not(in("open-alert-count", keys(c))), "open alerts cannot be counted from alertIds")
     assert-eq(true, c.open)
     assert-eq(false, c.closed)
     assert-eq(true, c.needs-review)
     assert(::cases/is-case-open(raw-case))
     assert(::cases/is-case-closed({caseId: "C-11", caseStatus: "CLOSED"}))
+
+    // Documented CASE_CLOSED webhook payload: data is CaseStatusDetails.
+    case-wh ::cases/parse-case({
+        id: "evt_2",
+        triggeredBy: "SYSTEM",
+        createdTimestamp: 1700000200000,
+        type: "CASE_CLOSED",
+        data: {caseId: "C-12", caseType: "SYSTEM", status: "CLOSED", userId: "user_9", transactionIds: ["tx_1"], reasons: ["Resolved"]}
+    })
+    assert-eq("C-12", case-wh.case-id)
+    assert-eq("SYSTEM", case-wh.case-type)
+    assert-eq("user_9", case-wh.user-id)
+    assert-eq(["tx_1"], case-wh.transaction-ids)
+    assert-eq(["Resolved"], case-wh.reasons)
+    assert-eq(true, case-wh.closed)
+    assert-eq(false, case-wh.needs-review)
 }
 
 // ============================================================================
@@ -299,6 +360,7 @@ test-root-reexports
 meta ["test"] fn () {
     assert-eq("sandbox", ::fr/DEFAULT_REGION)
     assert-eq("https://sandbox.api.flagright.com", get(::fr/REGIONS, "sandbox"))
+    assert-eq("https://sandbox-asia-1.api.flagright.com", get(::fr/REGIONS, "sandbox-asia-1"))
     assert-eq(::fr/REGIONS, ::fr/ENVIRONMENTS)
     ev ::fr/parse-event({id: "evt_1", type: "ALERT_OPEN", data: {alertId: "A-1"}})
     assert-eq("ALERT_OPEN|evt_1", ::fr/dedupe-key(ev))

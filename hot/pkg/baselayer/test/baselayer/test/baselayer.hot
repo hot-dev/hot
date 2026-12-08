@@ -159,7 +159,7 @@ meta ["test"] fn () {
   assert(is-null(get(get-req.headers, "Idempotency-Key")))
 
   // All-null map compacts to empty -> no body sent
-  empty-body-req ::api/build-request("POST", "https://api.baselayer.com/searches/s1/pdf", {template: null}, {api-key: "bl_k", accept: "application/pdf"})
+  empty-body-req ::api/build-request("POST", "https://api.baselayer.com/searches/s1/export", {template: null}, {api-key: "bl_k", accept: "application/pdf"})
   assert-eq("", empty-body-req.body)
   assert-eq("application/pdf", get(empty-body-req.headers, "Accept"))
   assert(is-null(get(empty-body-req.headers, "Content-Type")))
@@ -389,6 +389,8 @@ meta ["test"] fn () {
   assert(is-err(::searches/search-pep({})))
   assert(is-err(::searches/add-portfolio-item({group_id: "g1"})))
   assert-eq({business_search_id: "srch_1"}, ::searches/validate-portfolio-item({business_search_id: "srch_1", group_id: null}))
+  assert-eq({person_search_id: "psrch_1", group_id: "g1"}, ::searches/validate-portfolio-item({person_search_id: "psrch_1", group_id: "g1"}))
+  assert(is-err(::searches/validate-portfolio-item({search_id: "srch_1"})), "undocumented search_id is not accepted")
   assert(is-err(::searches/create-portfolio-group({description: "no name"})))
 }
 
@@ -473,4 +475,20 @@ meta ["test"] fn () {
   assert-eq("COMPLETED", clean.state)
   assert-eq("biz_99", clean.business-id)
   assert-eq(false, clean.needs-review)
+}
+
+test-export-search-pdf-path-and-result
+meta ["test"] fn () {
+  assert-eq("/searches/febe48f6-1f57-11ef-8bbf-1edb1b067314/export", ::searches/export-path("febe48f6-1f57-11ef-8bbf-1edb1b067314"))
+
+  pdf ::searches/export-result({
+    status: 200,
+    headers: {"Content-Type": "application/pdf"},
+    body: "",
+    body-bytes: Bytes("%PDF-1.7")
+  })
+  assert-eq(Bytes("%PDF-1.7"), pdf)
+
+  json ::searches/export-result({status: 200, headers: {"content-type": "application/json"}, body: {url: "https://example.com/r.pdf"}})
+  assert-eq({url: "https://example.com/r.pdf"}, json)
 }

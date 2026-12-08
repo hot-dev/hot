@@ -18,7 +18,9 @@ meta {
     - `::complyadvantage::webhooks`: Mesh Standard Webhooks (`webhook-id`,
       `webhook-timestamp`, `webhook-signature` `v1,<base64>` with ±5 min replay
       window) and Classic `X-ComplyAdvantage-Signature` HMAC-SHA256 verification
-      over `::hot::http/raw-body`, `parse-event`, and `dedupe-key`
+      over `::hot::http/raw-body` (Classic docs do not document a signature
+      header; see `::complyadvantage::webhooks`), `parse-event`, and
+      `dedupe-key`
     - `::complyadvantage::api`: shared transport, per-call credential
       resolution, PII-redacted `HttpError`, pagination, `get-bytes`, and
       `call` / `call-mesh` escape hatches

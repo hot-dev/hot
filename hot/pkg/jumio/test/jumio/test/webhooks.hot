@@ -42,10 +42,14 @@ fn () {
   assert(not(::wh/is-allowed-ip("34.202.241.227", "unknown")), "unknown region fails closed")
 
   assert-eq("34.202.241.227", ::wh/client-ip({remote-ip: "34.202.241.227"}))
-  assert-eq("34.253.41.236", ::wh/client-ip({headers: {"CF-Connecting-IP": "34.253.41.236"}}))
-  assert-eq("3.0.109.121", ::wh/client-ip({headers: {"X-Real-IP": "3.0.109.121"}}))
-  assert-eq("52.8.136.236", ::wh/client-ip({headers: {"X-Forwarded-For": "52.8.136.236, 10.0.0.1"}}))
+  assert-eq("34.253.41.236", ::wh/client-ip({ip: "34.253.41.236"}))
+  assert-eq("34.202.241.227", ::wh/client-ip({remote-ip: "34.202.241.227", ip: "203.0.113.9"}), "remote-ip wins over ip")
   assert(is-null(::wh/client-ip({headers: {}})))
+  // Sender-controlled headers are never a source of the caller IP
+  assert(is-null(::wh/client-ip({headers: {"CF-Connecting-IP": "34.253.41.236"}})))
+  assert(is-null(::wh/client-ip({headers: {"X-Real-IP": "3.0.109.121"}})))
+  assert(is-null(::wh/client-ip({headers: {"X-Forwarded-For": "52.8.136.236, 10.0.0.1"}})))
+  assert-eq("203.0.113.9", ::wh/client-ip({ip: "203.0.113.9", headers: {"X-Forwarded-For": "52.8.136.236"}}))
 }
 
 // ============================================================================
@@ -123,9 +127,15 @@ fn () {
   assert(::wh/verify-request(url-req, {token: TOKEN, region: "us", now: NOW}))
 
   // 2. Official regional IP allowlist and custom allowed-ips
-  ip-req {headers: {"X-Forwarded-For": "34.202.241.227, 10.0.0.1"}, body-raw: BODY}
+  ip-req {ip: "34.202.241.227", headers: {}, body-raw: BODY}
   assert(::wh/verify-request(ip-req, {check-ip: true, region: "us", now: NOW}))
   assert(not(::wh/verify-request(ip-req, {check-ip: true, region: "eu", now: NOW})), "US IP rejected for EU")
+
+  // A Jumio IP in a sender-supplied header never satisfies the allowlist
+  forged-headers {"X-Forwarded-For": "34.202.241.227", "X-Real-IP": "34.202.241.227", "CF-Connecting-IP": "34.202.241.227"}
+  assert(not(::wh/verify-request({headers: forged-headers, body-raw: BODY}, {check-ip: true, now: NOW})), "forged headers, no resolved IP")
+  assert(not(::wh/verify-request({ip: "203.0.113.9", headers: forged-headers, body-raw: BODY}, {check-ip: true, now: NOW})), "forged headers, other resolved IP")
+  assert(not(::wh/verify-request({headers: forged-headers, body-raw: BODY}, {allowed-ips: ["34.202.241.227"], now: NOW})), "forged headers, custom allowlist")
 
   custom-ip-req {remote-ip: "198.51.100.5", headers: {}, body-raw: BODY}
   assert(::wh/verify-request(custom-ip-req, {allowed-ips: ["198.51.100.5"], now: NOW}))

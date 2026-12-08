@@ -21,7 +21,7 @@ Configure **either** OAuth 2.0 client credentials (recommended — minted JWTs a
 | `notabene.client.id` | yes (OAuth flow) | OAuth 2.0 Client ID from the Notabene dashboard |
 | `notabene.client.secret` | yes (OAuth flow) | OAuth 2.0 Client Secret from the Notabene dashboard |
 | `notabene.access.token` | yes (direct token flow) | Pre-minted Bearer JWT (`Authorization: Bearer <token>`). Takes precedence over client credentials when set |
-| `notabene.env` | no | Environment selector: `"production"` (default — `https://api.notabene.id` / `https://auth.notabene.id/oauth/token`) or `"dev"` / `"sandbox"` (`https://api.notabene.dev` / `https://auth.notabene.dev/oauth/token`) |
+| `notabene.env` | no | Environment selector: `"production"` (default — `https://api.notabene.id` / `https://auth.notabene.id/oauth/token`) or `"dev"` / `"sandbox"` (`https://api.notabene.dev`, with the same token URL: Notabene uses one token endpoint and the audience `https://api.notabene.dev` selects the test environment) |
 | `notabene.vasp.did` | no | Default VASP DID (`did:ethr:...` / `did:web:...`) auto-filled for `vaspDID` in `list-transfers` and `originatorVASPdid` in `validate-transfer` / `create-transfer` when omitted |
 | `notabene.base.url` | no | Override API base URL (e.g. regional `https://api.eu1.notabene.id`) |
 | `notabene.token.url` | no | Override OAuth token URL (defaults from `notabene.env` or derived from `notabene.base.url`) |

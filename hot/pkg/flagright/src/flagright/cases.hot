@@ -63,14 +63,14 @@ fn (v: Any): Bool {
 list-cases-request
 meta {
     doc: """
-    Pure request spec for `GET /management/cases`. `params` accepts `page`,
-    `pageSize`, and Flagright Management API filter parameters. Exposed for
-    testing.
+    Pure request spec for `GET /management/cases`. `params` accepts `start`
+    (the `next` cursor from a previous page), `pageSize`, `sortBy`,
+    `sortOrder`, and the `filter*` parameters. Exposed for testing.
 
     **Example**
 
     ```hot
-    ::flagright::cases/list-cases-request({page: 1, pageSize: 20}).path
+    ::flagright::cases/list-cases-request({pageSize: 20}).path
     // "/management/cases"
     ```
     """
@@ -144,15 +144,17 @@ fn (case-id: Str, params: Map): Map {
 update-case-status-request
 meta {
     doc: """
-    Pure request spec for `POST /management/cases/status` with `caseId`,
-    `status`, and optional `details` (`reason`, `comment`, `otherReason`, etc.).
-    Exposed for testing.
+    Pure request spec for `POST /management/cases/{caseId}/statuses` with body
+    `status` and optional `details` (`reason` list, `otherReason`, `comment`,
+    `files`). Flagright requires `reason` when closing a case. Exposed for
+    testing.
 
     **Example**
 
     ```hot
     spec ::flagright::cases/update-case-status-request("C-100", "CLOSED", {reason: ["False positive"]})
-    spec.path  // "/management/cases/status"
+    spec.path  // "/management/cases/C-100/statuses"
+    spec.body  // {reason: ["False positive"], status: "CLOSED"}
     ```
     """
 }
@@ -165,8 +167,8 @@ fn
     not(non-blank-str(case-id)) => { err("flagright: case-id must be a non-blank string") }
     not(non-blank-str(status)) => { err("flagright: status must be a non-blank string") }
     => {
-      body ::api/compact({...untype(details), caseId: case-id, status: status})
-      {method: "POST", path: "/management/cases/status", query: {}, body: body}
+      body ::api/compact({...untype(details), status: status})
+      {method: "POST", path: `/management/cases/${seg(case-id)}/statuses`, query: {}, body: body}
     }
   }
 }
@@ -184,7 +186,13 @@ meta {
     **Example**
 
     ```hot
-    ::flagright::cases/create-alert-request({priority: "P1", alertStatus: "OPEN"}).path
+    ::flagright::cases/create-alert-request({
+      alertId: "A-100",
+      createdTimestamp: 1700000000000,
+      caseId: "C-100",
+      priority: "P1",
+      ruleDetails: {id: "R-1", instanceId: "R-1.1", name: "Velocity spike", action: "FLAG", description: "Too many transactions"}
+    }).path
     // "/management/alerts"
     ```
     """
@@ -238,14 +246,16 @@ update-alert-status-request
 meta {
     doc: """
     Pure request spec for `POST /management/alerts/{alertId}/statuses` with
-    `alertStatus` and optional `details` (`reason`, `comment`, etc.). Exposed
-    for testing.
+    body `status` and optional `details` (`reason` list, `otherReason`,
+    `comment`, `files`). Flagright requires `reason` when closing an alert.
+    Exposed for testing.
 
     **Example**
 
     ```hot
     spec ::flagright::cases/update-alert-status-request("A-100", "CLOSED", {reason: ["False positive"]})
     spec.path  // "/management/alerts/A-100/statuses"
+    spec.body  // {reason: ["False positive"], status: "CLOSED"}
     ```
     """
 }
@@ -258,7 +268,7 @@ fn
     not(non-blank-str(alert-id)) => { err("flagright: alert-id must be a non-blank string") }
     not(non-blank-str(alert-status)) => { err("flagright: alert-status must be a non-blank string") }
     => {
-      body ::api/compact({...untype(details), alertStatus: alert-status})
+      body ::api/compact({...untype(details), status: alert-status})
       {method: "POST", path: `/management/alerts/${seg(alert-id)}/statuses`, query: {}, body: body}
     }
   }
@@ -288,7 +298,8 @@ fn (transaction-id: Str): Map {
 get-alert-hits-request
 meta {
     doc: """
-    Pure request spec for `GET /management/alerts/{alertId}/hits`. Exposed for
+    Pure request spec for `GET /management/alerts/{alertId}/hits`. `params`
+    takes the documented query parameters `page` and `pageSize`. Exposed for
     testing.
 
     **Example**
@@ -314,12 +325,17 @@ update-alert-hits-status-request
 meta {
     doc: """
     Pure request spec for `POST /management/alerts/{alertId}/hits/status`.
-    Exposed for testing.
+    `params` is the request body: `hitIds` and `updates` (`reasons`,
+    `status`, `otherReason`, `whitelistHits`, `removeHitsFromWhitelist`,
+    `comment`). Exposed for testing.
 
     **Example**
 
     ```hot
-    ::flagright::cases/update-alert-hits-status-request("A-100", {status: "CLEARED", hitIds: ["h_1"]}).path
+    ::flagright::cases/update-alert-hits-status-request("A-100", {
+      hitIds: ["h_1"],
+      updates: {status: "CLEARED", reasons: ["FALSE_POSITIVE"]}
+    }).path
     // "/management/alerts/A-100/hits/status"
     ```
     """
@@ -339,13 +355,17 @@ list-cases
 meta {
     doc: """
     `GET /management/cases` - List one page of compliance cases (`params`:
-    `page`, `pageSize`, and any Flagright filter parameters).
+    `start` cursor, `pageSize`, `sortBy`, `sortOrder`, and `filter*`
+    parameters). The response has `items`, `next`, `hasNext`, `prev`,
+    `hasPrev`, `count`, `pageSize`, and `last`; pass `next` as `start` to get
+    the following page.
 
     **Example**
 
     ```hot
-    page ::flagright::cases/list-cases({page: 1, pageSize: 20})
-    page.data
+    page ::flagright::cases/list-cases({pageSize: 20})
+    page.items
+    following ::flagright::cases/list-cases({pageSize: 20, start: page.next})
     ```
     """
 }
@@ -364,7 +384,8 @@ collect-cases
 meta {
     doc: """
     Collect up to `limit` compliance cases across pages of
-    `GET /management/cases`.
+    `GET /management/cases`, following the `next` cursor (sent back as
+    `start`) while `hasNext` is true.
 
     **Example**
 
@@ -382,7 +403,7 @@ fn
   collect-cases(params, limit, {})
 },
 (params: Map, limit: Int, opts: Map): Vec {
-  ::api/collect("/management/cases", params, limit, "data", opts)
+  ::api/collect-cursor("/management/cases", params, limit, "items", opts)
 }
 
 create-case
@@ -451,8 +472,10 @@ fn
 update-case-status
 meta {
     doc: """
-    `POST /management/cases/status` - Transition a case's workflow status
-    (e.g. `"OPEN"`, `"ESCALATED"`, `"CLOSED"`, or custom interim statuses).
+    `POST /management/cases/{caseId}/statuses` - Transition a case's workflow
+    status (`"OPEN"`, `"CLOSED"`, `"REOPENED"`, `"IN_PROGRESS"`, `"ON_HOLD"`,
+    or a custom status ID such as `"CS-1"`). `reason` is required when
+    closing.
 
     **Example**
 
@@ -581,7 +604,13 @@ meta {
     **Example**
 
     ```hot
-    ::flagright::cases/create-alert({priority: "P1", alertStatus: "OPEN"})
+    ::flagright::cases/create-alert({
+      alertId: "A-1001",
+      createdTimestamp: 1700000000000,
+      caseId: "C-1001",
+      priority: "P1",
+      ruleDetails: {id: "R-1", instanceId: "R-1.1", name: "Velocity spike", action: "FLAG", description: "Too many transactions"}
+    })
     ```
     """
 }
@@ -640,7 +669,9 @@ update-alert-status
 meta {
     doc: """
     `POST /management/alerts/{alertId}/statuses` - Transition an alert's
-    workflow status (e.g. `"OPEN"`, `"ESCALATED"`, `"CLOSED"`, `"REOPENED"`).
+    workflow status (`"OPEN"`, `"CLOSED"`, `"REOPENED"`, `"OPEN_IN_PROGRESS"`,
+    `"OPEN_ON_HOLD"`, or a custom status ID such as `"AS-1"`), sent as body
+    field `status`. `reason` is required when closing.
 
     **Example**
 
@@ -684,13 +715,20 @@ fn
 get-alert-hits
 meta {
     doc: """
-    `GET /management/alerts/{alertId}/hits` - Retrieve rule or screening hits
-    associated with an alert.
+    `GET /management/alerts/{alertId}/hits` - Retrieve one page of screening
+    hits on an alert. Flagright documents query parameters `page` and
+    `pageSize`, and a response of `items` (each with `hitId`, `status`,
+    `hitMetaData`, `hitDetails`, `reasons`, `comment`, `whitelistStatus`) plus
+    `hasNext`, `hasPrev`, `next`, `prev`, `count`, `pageSize`, and `last`.
+    The reference does not say what `next` is for, since no cursor parameter
+    is listed: ask for the following page with `page` plus one while
+    `hasNext` is true.
 
     **Example**
 
     ```hot
-    ::flagright::cases/get-alert-hits("A-1001", {page: 1, pageSize: 20})
+    hits ::flagright::cases/get-alert-hits("A-1001", {page: 1, pageSize: 20})
+    map(hits.items, (h) { h.hitId })
     ```
     """
 }
@@ -714,7 +752,10 @@ meta {
     **Example**
 
     ```hot
-    ::flagright::cases/update-alert-hits-status("A-1001", {status: "CLEARED", hitIds: ["hit_1"]})
+    ::flagright::cases/update-alert-hits-status("A-1001", {
+      hitIds: ["hit_1"],
+      updates: {status: "CLEARED", reasons: ["FALSE_POSITIVE"]}
+    })
     ```
     """
 }
@@ -860,30 +901,37 @@ fn (source: Any): Map {
   }
 }
 
-extract-reasons
+map-or-empty
 meta {no-doc: true}
-fn (entity: Map): Vec {
-  last-change get(entity, "lastStatusChange")
-  from-change if(is-map(last-change), get(last-change, "reason"), null)
-  from-entity or(get(entity, "reasons"), get(entity, "reason"))
-  raw or(from-change, from-entity)
-  cond {
-    is-vec(raw) => { raw }
-    is-str(raw) => { [raw] }
-    => { [] }
-  }
+fn (v: Any): Map {
+  if(is-map(v), v, {})
+}
+
+vec-or-empty
+meta {no-doc: true}
+fn (v: Any): Vec {
+  if(is-vec(v), v, [])
 }
 
 parse-alert
 meta {
     doc: """
-    Normalize a Flagright alert (from `get-alert`, a case's `alerts` array, or
-    an `ALERT_*` webhook payload) into a flat, deterministic record for rule-hit
+    Normalize a Flagright alert into a flat, deterministic record for rule-hit
     triage workflows: `{alert-id, case-id, status, priority, rule-id,
     rule-instance-id, rule-name, rule-action, rule-description,
     transaction-ids, number-of-transactions-hit, created-timestamp,
-    updated-timestamp, assignments, reasons, comments-count, open, closed,
-    escalated, raw}`.
+    updated-timestamp, assignments, reasons, open, closed, escalated, raw}`.
+
+    Accepts the Management API Alert (from `get-alert`, `create-alert`,
+    `update-alert`): `alertStatus`, rule fields under `ruleDetails`
+    (`id`, `instanceId`, `name`, `action`, `description`), transaction IDs
+    under `entityDetails.transactionIds`, and `updatedAt`. Also accepts an
+    `ALERT_*` webhook payload (or its `data`): `status`, top-level `ruleId`,
+    `ruleInstanceId`, `ruleName`, `ruleDescription`, `transactionIds`, and
+    `reasons`. Fields a shape does not carry come back `null` (or `[]`):
+    `rule-action` is only on the Alert, `reasons` only on webhooks,
+    `priority`, timestamps and `assignments` only on the Alert.
+    `number-of-transactions-hit` is the length of `transaction-ids`.
 
     **Example**
 
@@ -893,40 +941,38 @@ meta {
       caseId: "C-10",
       alertStatus: "OPEN",
       priority: "P1",
-      ruleId: "R-17",
-      ruleName: "Velocity spike",
-      ruleAction: "FLAG",
-      transactionIds: ["tx_1", "tx_2"]
+      ruleDetails: {id: "R-17", instanceId: "R-17.1", name: "Velocity spike", action: "FLAG", description: "Too many transactions"},
+      entityDetails: {type: "TRANSACTION", transactionIds: ["tx_1", "tx_2"]}
     })
     a.alert-id  // "A-42"
+    a.rule-id   // "R-17"
     a.open      // true
     ```
     """
 }
 fn (source: Any): Map {
   a unwrap-entity(source)
+  rule map-or-empty(get(a, "ruleDetails"))
+  entity map-or-empty(get(a, "entityDetails"))
   st-raw or(get(a, "alertStatus"), get(a, "status"))
   st status-upper(st-raw)
-  tx-ids if(is-vec(get(a, "transactionIds")), get(a, "transactionIds"), [])
-  comments if(is-vec(get(a, "comments")), get(a, "comments"), [])
-  assignments if(is-vec(get(a, "assignments")), get(a, "assignments"), [])
+  tx-ids if(is-vec(get(entity, "transactionIds")), get(entity, "transactionIds"), vec-or-empty(get(a, "transactionIds")))
   {
     alert-id: get(a, "alertId"),
     case-id: get(a, "caseId"),
     status: st-raw,
     priority: get(a, "priority"),
-    rule-id: get(a, "ruleId"),
-    rule-instance-id: get(a, "ruleInstanceId"),
-    rule-name: get(a, "ruleName"),
-    rule-action: get(a, "ruleAction"),
-    rule-description: get(a, "ruleDescription"),
+    rule-id: or(get(rule, "id"), get(a, "ruleId")),
+    rule-instance-id: or(get(rule, "instanceId"), get(a, "ruleInstanceId")),
+    rule-name: or(get(rule, "name"), get(a, "ruleName")),
+    rule-action: get(rule, "action"),
+    rule-description: or(get(rule, "description"), get(a, "ruleDescription")),
     transaction-ids: tx-ids,
-    number-of-transactions-hit: or(get(a, "numberOfTransactionsHit"), length(tx-ids)),
+    number-of-transactions-hit: length(tx-ids),
     created-timestamp: get(a, "createdTimestamp"),
-    updated-timestamp: get(a, "updatedTimestamp"),
-    assignments: assignments,
-    reasons: extract-reasons(a),
-    comments-count: length(comments),
+    updated-timestamp: get(a, "updatedAt"),
+    assignments: vec-or-empty(get(a, "assignments")),
+    reasons: vec-or-empty(get(a, "reasons")),
     open: is-status-open(st),
     closed: is-status-closed(st),
     escalated: is-status-escalated(st),
@@ -937,65 +983,63 @@ fn (source: Any): Map {
 parse-case
 meta {
     doc: """
-    Normalize a Flagright case (from `get-case`, `list-cases`, or a `CASE_*`
-    webhook payload) into a flat, deterministic record: `{case-id, case-type,
-    status, priority, subject-type, user-id, created-timestamp,
-    updated-timestamp, transaction-ids, alerts, alert-count, open-alert-count,
-    assignments, reasons, open, closed, escalated, needs-review, raw}`.
+    Normalize a Flagright case into a flat, deterministic record: `{case-id,
+    case-type, status, priority, subject-type, user-id, created-timestamp,
+    updated-timestamp, transaction-ids, alert-ids, alert-count, assignments,
+    reasons, open, closed, escalated, needs-review, raw}`.
+
+    Accepts the Management API Case (from `get-case`, `list-cases` items,
+    `create-case`, `update-case`): `caseStatus`, `alertIds`, `updatedAt`,
+    and `entityDetails` (`type` becomes `subject-type`; `userId` when the
+    type is `USER`). Also accepts a `CASE_*` webhook payload (or its `data`):
+    `status`, `caseType`, `userId`, `transactionIds`, and `reasons`. Fields a
+    shape does not carry come back `null` (or `[]`). `alert-count` is the
+    length of `alert-ids`; `needs-review` is true while the case is open.
 
     **Example**
 
     ```hot
     c ::flagright::cases/parse-case({
       caseId: "C-10",
-      caseType: "SYSTEM",
       caseStatus: "OPEN",
       priority: "P1",
-      caseUsers: {origin: {userId: "u_1"}},
-      alerts: [{alertId: "A-42", alertStatus: "OPEN", ruleId: "R-17"}]
+      alertIds: ["A-42", "A-50"],
+      entityDetails: {type: "USER", userId: "u_1"},
+      createdTimestamp: 1700000000000,
+      updatedAt: 1700000100000
     })
-    c.case-id           // "C-10"
-    c.open-alert-count  // 1
-    c.needs-review      // true
+    c.case-id       // "C-10"
+    c.user-id       // "u_1"
+    c.alert-count   // 2
+    c.needs-review  // true
     ```
     """
 }
 fn (source: Any): Map {
   c unwrap-entity(source)
+  entity map-or-empty(get(c, "entityDetails"))
   st-raw or(get(c, "caseStatus"), get(c, "status"))
   st status-upper(st-raw)
-  raw-alerts if(is-vec(get(c, "alerts")), filter(get(c, "alerts"), is-map), [])
-  alerts sort-by(map(raw-alerts, parse-alert), (al) { `${or(al.alert-id, "")}|${or(al.rule-id, "")}` })
-  open-alerts filter(alerts, (al) { al.open })
-  case-users if(is-map(get(c, "caseUsers")), get(c, "caseUsers"), {})
-  origin-user if(is-map(get(case-users, "origin")), get(case-users, "origin"), {})
-  dest-user if(is-map(get(case-users, "destination")), get(case-users, "destination"), {})
-  uid or(get(c, "userId"), or(get(origin-user, "userId"), get(dest-user, "userId")))
-  tx-ids if(is-vec(get(c, "caseTransactionsIds")), get(c, "caseTransactionsIds"),
-    if(is-vec(get(c, "transactionIds")), get(c, "transactionIds"), []))
-  assignments if(is-vec(get(c, "assignments")), get(c, "assignments"), [])
+  alert-ids vec-or-empty(get(c, "alertIds"))
   open-flag is-status-open(st)
-  closed-flag is-status-closed(st)
-  esc-flag is-status-escalated(st)
   {
     case-id: get(c, "caseId"),
     case-type: get(c, "caseType"),
     status: st-raw,
     priority: get(c, "priority"),
-    subject-type: get(c, "subjectType"),
-    user-id: uid,
+    subject-type: get(entity, "type"),
+    user-id: or(get(entity, "userId"), get(c, "userId")),
     created-timestamp: get(c, "createdTimestamp"),
-    updated-timestamp: get(c, "updatedTimestamp"),
-    transaction-ids: tx-ids,
-    alerts: alerts,
-    alert-count: length(alerts),
-    open-alert-count: length(open-alerts),
-    assignments: assignments,
-    reasons: extract-reasons(c),
+    updated-timestamp: get(c, "updatedAt"),
+    transaction-ids: vec-or-empty(get(c, "transactionIds")),
+    alert-ids: alert-ids,
+    alert-count: length(alert-ids),
+    assignments: vec-or-empty(get(c, "assignments")),
+    reasons: vec-or-empty(get(c, "reasons")),
     open: open-flag,
-    closed: closed-flag,
-    escalated: esc-flag,
-    needs-review: or(open-flag, gt(length(open-alerts), 0)),
+    closed: is-status-closed(st),
+    escalated: is-status-escalated(st),
+    needs-review: open-flag,
     raw: c
   }
 }

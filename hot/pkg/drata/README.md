@@ -30,7 +30,7 @@ Every API-calling function accepts an optional trailing `opts` Map (or `::drata:
 ```hot
 eu-tenant {api-key: ::hot::ctx/get("eu.drata.api.key"), region: "eu", workspace-id: 2}
 controls ::drata::controls/list-controls({size: 50}, eu-tenant)
-vendors ::drata::vendors/list-vendors({page: 1, limit: 50}, eu-tenant)
+vendors ::drata::vendors/list-vendors({size: 50}, eu-tenant)
 ```
 
 Safety rules enforced by `::drata::api/resolve`:
@@ -100,8 +100,8 @@ All `HttpError` bodies, messages, and summary lines are scrubbed by `::drata::ap
 
 Drata Public API v2 uses two pagination styles across its endpoints, and this package supports both:
 
-- **Cursor pagination** (`cursor`, `size`, response `{data, pagination: {cursor, totalCount}}`): used by v2 workspace-scoped endpoints (`controls`, `evidence`, `monitoring-tests`), `personnel`, `workspaces`, and `vendor security-reviews`. Followed by `::drata::api/next-cursor`, `collect-cursor`, and `collect-all`.
-- **Page-number pagination** (`page` 1-indexed, `limit` 1..50, response `{data, page, limit, total}`): used by endpoints such as `GET /vendors`. Followed by `::drata::api/next-page`, `collect-pages`, and `collect`.
+- **Cursor pagination** (`cursor`, `size`, response `{data, pagination: {cursor, totalCount}}`): used by v2 workspace-scoped endpoints (`controls`, `evidence`, `monitoring-tests`), `personnel`, `workspaces`, `vendors` (`size` 1..500), and `vendor security-reviews`. Followed by `::drata::api/next-cursor`, `collect-cursor`, and `collect-all`.
+- **Page-number pagination** (`page` 1-indexed, `limit` 1..50, response `{data, page, limit, total}`): kept for endpoints that answer with that envelope; `GET /vendors` is not one of them. Followed by `::drata::api/next-page`, `collect-pages`, and `collect`.
 
 Both `collect` and `collect-all` inspect the first page response and transparently continue with whichever pagination envelope the server returns.
 

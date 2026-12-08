@@ -8,14 +8,16 @@ meta ["test"]
 SECRET_1 "ms_whsec_primary_test"
 SECRET_2 "ms_whsec_rotated_test"
 
-BODY """{"id":"evt_alert_1","event_type":"alert.created","alert_id":"alt_42","timestamp":"2026-06-07T23:15:56Z","data":{"identifier":"0x0000000000000000000000000000000000000001","currency":1,"risk_level":3,"risk_level_verbose":"High Risk","status":"open"}}"""
-SIG_1 "bb3123cc65de1eacd22802e96e79319af3ff0241255bc1ad215836fd499bbf48"
-SIG_2 "a5d23f7a19c6b1b5ae50665de4ad26b3c61e2576f76b26f2ac5c65ca1482ec3e"
+BODY """{"id":"evt_alert_1","event_type":"alert.created","alert_id":"alt_42","timestamp":"2026-06-07T23:15:56Z","data":{"identifier":"0x0000000000000000000000000000000000000001","blockchain":1,"risk_level":4,"risk_level_verbose":"High","status":"open"}}"""
+SIG_1 "3e9bf443ca7959d2cd5d00d9692c6d0ab0851a6da0b8cb666b5c7a03a82df71d"
+SIG_2 "f9cdc56f8f486a442802851a9ed47afaa7804a011835fc2aa411790043c17846"
 
 UTF8_BODY """{"id":"evt_utf8","event_type":"alert.updated","alert_id":"alt_99","timestamp":1700000000,"data":{"note":"José 日本","risk_level":4}}"""
 UTF8_SIG "e7b75b33dc72fb672ed83aa3ba5c63dff6a41f97e9f730083ab44e5292f37e81"
 
 RAW_SIG "94804e25fb20f603ca75cf607e04f97dcf919e4bd182fc80b82babe6c5e56336"
+
+HMAC {mode: "hmac"}
 
 request-with fn (sig: Str?, body: Str): Map {
     headers if(is-some(sig), {"x-signature": sig}, {})
@@ -23,30 +25,30 @@ request-with fn (sig: Str?, body: Str): Map {
 }
 
 // ============================================================================
-// HMAC-SHA256 signature verification
+// HMAC-SHA256 signature verification (opt-in mode; not in the vendor docs)
 // ============================================================================
 
 test-python-vectors-prefix-and-case-insensitivity
 meta ["test"] fn () {
     assert(::webhooks/verify-signature(SIG_1, BODY, SECRET_1), "independent HMAC-SHA256 vector verifies")
     assert(::webhooks/verify-signature(`sha256=${SIG_1}`, BODY, SECRET_1), "sha256= prefix accepted")
-    assert(::webhooks/verify-request(request-with(SIG_1, BODY), SECRET_1), "verify-request passes")
-    assert(::ms/verify-webhook(request-with(SIG_1, BODY), SECRET_1), "root re-export passes")
-    assert(::webhooks/verify-request(request-with(uppercase(SIG_1), BODY), SECRET_1), "uppercase hex accepted")
+    assert(::webhooks/verify-request(request-with(SIG_1, BODY), SECRET_1, HMAC), "verify-request passes in hmac mode")
+    assert(::ms/verify-webhook(request-with(SIG_1, BODY), SECRET_1, HMAC), "root re-export passes")
+    assert(::webhooks/verify-request(request-with(uppercase(SIG_1), BODY), SECRET_1, HMAC), "uppercase hex accepted")
 
     mixed-case {headers: {"X-Signature": SIG_1}, body-raw: BODY}
-    assert(::webhooks/verify-request(mixed-case, SECRET_1), "header lookup is case-insensitive")
+    assert(::webhooks/verify-request(mixed-case, SECRET_1, HMAC), "header lookup is case-insensitive")
 
     custom-hdr {headers: {"X-Merkle-Signature": SIG_1}, body-raw: BODY}
-    assert(::webhooks/verify-request(custom-hdr, SECRET_1, {signature-header: "X-Merkle-Signature"}), "custom header option works")
+    assert(::webhooks/verify-request(custom-hdr, SECRET_1, {mode: "hmac", signature-header: "X-Merkle-Signature"}), "custom header option works")
 }
 
 test-secret-rotation-comma-separated-signatures
 meta ["test"] fn () {
     rotated `sha256=${SIG_2}, sha256=${SIG_1}`
-    assert(::webhooks/verify-request(request-with(rotated, BODY), SECRET_1), "matches second signature during rotation")
-    assert(::webhooks/verify-request(request-with(rotated, BODY), SECRET_2), "matches first signature during rotation")
-    assert(not(::webhooks/verify-request(request-with("deadbeef, cafebabe", BODY), SECRET_1)), "neither candidate matches")
+    assert(::webhooks/verify-request(request-with(rotated, BODY), SECRET_1, HMAC), "matches second signature during rotation")
+    assert(::webhooks/verify-request(request-with(rotated, BODY), SECRET_2, HMAC), "matches first signature during rotation")
+    assert(not(::webhooks/verify-request(request-with("deadbeef, cafebabe", BODY), SECRET_1, HMAC)), "neither candidate matches")
 }
 
 test-utf8-and-raw-bytes-body
@@ -56,39 +58,44 @@ meta ["test"] fn () {
 
     raw ::hot::hex/decode("7b2274797065223a22a0ff227d")
     req {headers: {"x-signature": RAW_SIG}, body-raw: "lossy", body-bytes: raw}
-    assert(::webhooks/verify-request(req, SECRET_1), "body-bytes preferred over body-raw")
+    assert(::webhooks/verify-request(req, SECRET_1, HMAC), "body-bytes preferred over body-raw")
 }
 
 test-tampered-wrong-secret-and-missing-signature-rejected
 meta ["test"] fn () {
-    tampered replace(BODY, "High Risk", "Low Risk")
-    assert(not(::webhooks/verify-request(request-with(SIG_1, tampered), SECRET_1)), "tampered body fails")
-    assert(not(::webhooks/verify-request(request-with(replace(SIG_1, "bb31", "bb32"), BODY), SECRET_1)), "tampered digest fails")
-    assert(not(::webhooks/verify-request(request-with(SIG_1, BODY), "wrong_secret")), "wrong secret fails")
-    assert(not(::webhooks/verify-request(request-with("not-valid-hex", BODY), SECRET_1)), "non-hex signature fails")
-    assert(not(::webhooks/verify-request(request-with(null, BODY), SECRET_1)), "missing header fails")
-    assert(not(::webhooks/verify-request(request-with("", BODY), SECRET_1)), "empty header fails")
-    assert(not(::webhooks/verify-request(request-with(" , , ", BODY), SECRET_1)), "blank comma list fails")
-    assert(not(::webhooks/verify-request({headers: {}, body-raw: BODY}, SECRET_1)), "no headers fails")
+    tampered replace(BODY, "\"High\"", "\"Info\"")
+    assert(not(::webhooks/verify-request(request-with(SIG_1, tampered), SECRET_1, HMAC)), "tampered body fails")
+    assert(not(::webhooks/verify-request(request-with(replace(SIG_1, "3e9b", "3e9c"), BODY), SECRET_1, HMAC)), "tampered digest fails")
+    assert(not(::webhooks/verify-request(request-with(SIG_1, BODY), "wrong_secret", HMAC)), "wrong secret fails")
+    assert(not(::webhooks/verify-request(request-with("not-valid-hex", BODY), SECRET_1, HMAC)), "non-hex signature fails")
+    assert(not(::webhooks/verify-request(request-with(null, BODY), SECRET_1, HMAC)), "missing header fails")
+    assert(not(::webhooks/verify-request(request-with("", BODY), SECRET_1, HMAC)), "empty header fails")
+    assert(not(::webhooks/verify-request(request-with(" , , ", BODY), SECRET_1, HMAC)), "blank comma list fails")
+    assert(not(::webhooks/verify-request({headers: {}, body-raw: BODY}, SECRET_1, HMAC)), "no headers fails")
 }
 
 test-empty-secret-fails-closed
 meta ["test"] fn () {
     forged ::hot::hmac/hmac-sha256("", BODY)
     assert(not(::webhooks/verify-signature(forged, BODY, "")), "empty secret fails closed")
-    assert(not(::webhooks/verify-request(request-with(forged, BODY), "")), "empty secret fails closed via verify-request")
+    assert(not(::webhooks/verify-request(request-with(forged, BODY), "", HMAC)), "empty secret fails closed via verify-request")
 }
 
 // ============================================================================
-// X-WEBHOOK-KEY shared-secret mode (opt-in, constant-time, no silent downgrade)
+// X-WEBHOOK-KEY mode (documented, default, constant-time, no fallback)
 // ============================================================================
 
 test-webhook-key-mode
 meta ["test"] fn () {
-    key-req {headers: {"X-WEBHOOK-KEY": SECRET_1}, body-raw: BODY}
+    key-req {headers: {"X-WEBHOOK-KEY": SECRET_1, "X-WEBHOOK-VERSION": "2"}, body-raw: BODY}
     assert(::webhooks/verify-webhook-key(key-req, SECRET_1), "matching X-WEBHOOK-KEY passes")
+    assert(::webhooks/verify-request(key-req, SECRET_1), "default mode checks X-WEBHOOK-KEY")
+    assert(::ms/verify-webhook(key-req, SECRET_1), "root re-export defaults to X-WEBHOOK-KEY")
+    assert(::webhooks/verify-request({headers: {"x-webhook-key": SECRET_1}, body-raw: BODY}, SECRET_1), "header lookup is case-insensitive")
     assert(::webhooks/verify-request(key-req, SECRET_1, {mode: "webhook-key"}), "explicit webhook-key mode passes")
-    assert(not(::webhooks/verify-request(key-req, SECRET_1)), "default HMAC mode never silently downgrades to X-WEBHOOK-KEY")
+    assert(not(::webhooks/verify-request(key-req, "wrong_secret")), "default mode rejects a wrong key")
+    assert(not(::webhooks/verify-request(request-with(SIG_1, BODY), SECRET_1)), "default mode ignores X-Signature")
+    assert(not(::webhooks/verify-request(key-req, SECRET_1, HMAC)), "hmac mode never falls back to X-WEBHOOK-KEY")
     assert(not(::webhooks/verify-webhook-key(key-req, "wrong_secret")), "mismatched X-WEBHOOK-KEY fails")
     assert(not(::webhooks/verify-webhook-key({headers: {}, body-raw: BODY}, SECRET_1)), "missing X-WEBHOOK-KEY fails")
     assert(not(::webhooks/verify-webhook-key({headers: {"X-WEBHOOK-KEY": ""}, body-raw: BODY}, "")), "empty secret fails closed")
@@ -111,9 +118,9 @@ meta ["test"] fn () {
 
     // ISO-8601 timestamp in BODY is 2026-06-07T23:15:56Z -> 1780874156000 ms
     req request-with(SIG_1, BODY)
-    fresh-opts {max-age-seconds: 300, now-ms: 1780874256000}
-    stale-opts {max-age-seconds: 300, now-ms: 1780874600000}
-    future-skew-bad {max-age-seconds: 300, now-ms: 1780874000000}
+    fresh-opts {mode: "hmac", max-age-seconds: 300, now-ms: 1780874256000}
+    stale-opts {mode: "hmac", max-age-seconds: 300, now-ms: 1780874600000}
+    future-skew-bad {mode: "hmac", max-age-seconds: 300, now-ms: 1780874000000}
 
     assert(::webhooks/verify-request(req, SECRET_1, fresh-opts), "fresh RFC 3339 delivery accepted")
     assert(not(::webhooks/verify-request(req, SECRET_1, stale-opts)), "stale replay rejected")
@@ -122,8 +129,8 @@ meta ["test"] fn () {
 
     // X-Timestamp header takes precedence when present
     with-hdr {headers: {"x-signature": SIG_1, "x-timestamp": "1700000000"}, body-raw: BODY}
-    assert(::webhooks/verify-request(with-hdr, SECRET_1, {max-age-seconds: 300, now-ms: 1700000100000}))
-    assert(not(::webhooks/verify-request(with-hdr, SECRET_1, {max-age-seconds: 300, now-ms: 1700000500000})))
+    assert(::webhooks/verify-request(with-hdr, SECRET_1, {mode: "hmac", max-age-seconds: 300, now-ms: 1700000100000}))
+    assert(not(::webhooks/verify-request(with-hdr, SECRET_1, {mode: "hmac", max-age-seconds: 300, now-ms: 1700000500000})))
 
     // Missing timestamp fails closed when max-age-seconds is requested
     no-ts """{"id":"evt_no_ts","event_type":"alert.created"}"""
@@ -138,35 +145,35 @@ meta ["test"] fn () {
 test-construct-event-parse-event-and-dedupe-key
 meta ["test"] fn () {
     req request-with(SIG_1, BODY)
-    ev ::webhooks/construct-event(req, SECRET_1, {max-age-seconds: 300, now-ms: 1780874200000})
+    ev ::webhooks/construct-event(req, SECRET_1, {mode: "hmac", max-age-seconds: 300, now-ms: 1780874200000})
     assert-eq("evt_alert_1", ev.id)
     assert-eq("alert.created", ev.event-type)
     assert-eq("alt_42", ev.alert-id)
     assert-eq("0x0000000000000000000000000000000000000001", ev.identifier)
-    assert-eq(1, ev.currency)
+    assert-eq(1, ev.blockchain)
     assert-eq("high", ev.risk-level)
-    assert-eq("High Risk", ev.risk-level-verbose)
+    assert-eq("High", ev.risk-level-verbose)
     assert-eq("open", ev.status)
     assert-eq("alert.created|evt_alert_1", ::webhooks/dedupe-key(ev))
     assert-eq("alert.created|evt_alert_1", ::ms/dedupe-key(ev))
     assert(::webhooks/is-alert-event(ev))
     assert(::webhooks/is-high-risk-event(ev))
 
-    assert(is-err(::webhooks/construct-event(req, SECRET_1, {max-age-seconds: 300, now-ms: 1780879999000})), "stale construct-event errs")
-    assert(is-err(::webhooks/construct-event(request-with("00", BODY), SECRET_1)), "bad sig construct-event errs")
+    assert(is-err(::webhooks/construct-event(req, SECRET_1, {mode: "hmac", max-age-seconds: 300, now-ms: 1780879999000})), "stale construct-event errs")
+    assert(is-err(::webhooks/construct-event(request-with("00", BODY), SECRET_1, HMAC)), "bad sig construct-event errs")
 
     // Validly signed non-JSON or non-object bodies return Err without halting
     bad-json-sig ::hot::hmac/hmac-sha256(SECRET_1, "{not json")
-    assert(is-err(::webhooks/construct-event(request-with(bad-json-sig, "{not json"), SECRET_1)), "invalid JSON errs")
+    assert(is-err(::webhooks/construct-event(request-with(bad-json-sig, "{not json"), SECRET_1, HMAC)), "invalid JSON errs")
     arr-sig ::hot::hmac/hmac-sha256(SECRET_1, "[1,2]")
-    assert(is-err(::webhooks/construct-event(request-with(arr-sig, "[1,2]"), SECRET_1)), "JSON array errs")
+    assert(is-err(::webhooks/construct-event(request-with(arr-sig, "[1,2]"), SECRET_1, HMAC)), "JSON array errs")
 
     // Fallback dedupe keys when event id is absent
     by-alert ::webhooks/parse-event({event_type: "alert.updated", alert_id: "alt_7", timestamp: "2026-06-07T00:00:00Z", risk_level: 1})
     assert-eq("alert.updated|alt_7|2026-06-07T00:00:00Z", ::webhooks/dedupe-key(by-alert))
     assert(not(::webhooks/is-high-risk-event(by-alert)))
 
-    by-entity ::webhooks/parse-event({event_type: "risk.changed", identifier: "0xabc", currency: 1, timestamp: 1700000000})
+    by-entity ::webhooks/parse-event({event_type: "risk.changed", identifier: "0xabc", blockchain: 1, timestamp: 1700000000})
     assert-eq("risk.changed|0xabc|1|1700000000", ::webhooks/dedupe-key(by-entity))
     assert(not(::webhooks/is-alert-event(by-entity)))
 
@@ -175,4 +182,51 @@ meta ["test"] fn () {
     assert(is-null(garbage.id))
     assert-eq("unknown", garbage.risk-level)
     assert-eq({}, garbage.payload)
+}
+
+test-documented-report-download-event
+meta ["test"] fn () {
+    body """{"event_type":"report:address.generated","version":"2","timestamp":"2026-06-23T10:16:42+00:00","data":{"request_id":"11111111-1111-1111-1111-111111111111","status":"completed","download_url":"https://example.com/r.pdf","message":"m"}}"""
+    req {headers: {"X-WEBHOOK-KEY": SECRET_1, "X-WEBHOOK-VERSION": "2"}, body-raw: body}
+    ev ::webhooks/construct-event(req, SECRET_1)
+    assert-eq("report:address.generated", ev.event-type)
+    assert-eq("2", ev.version)
+    assert-eq("2026-06-23T10:16:42+00:00", ev.timestamp)
+    assert-eq("11111111-1111-1111-1111-111111111111", ev.request-id)
+    assert-eq("completed", ev.status)
+    assert-eq("https://example.com/r.pdf", ev.download-url)
+    assert-eq("m", ev.message)
+    assert-eq("report:address.generated|11111111-1111-1111-1111-111111111111", ::webhooks/dedupe-key(ev))
+    assert(not(::webhooks/is-alert-event(ev)))
+    assert(is-err(::webhooks/construct-event({headers: {}, body-raw: body}, SECRET_1)), "missing X-WEBHOOK-KEY errs")
+
+    critical ::webhooks/parse-event({event_type: "alert", data: {level: 5, level_verbose: "Critical"}})
+    assert-eq("critical", critical.risk-level)
+    assert(::webhooks/is-high-risk-event(critical))
+}
+
+test-default-mode-replay-uses-payload-timestamp-only
+meta ["test"] fn () {
+    body """{"event_type":"report:transaction.generated","version":"2","timestamp":"2026-06-23T10:16:42+00:00","data":{"request_id":"r1","status":"failed","download_url":null,"message":""}}"""
+    // 2026-06-23T10:16:42Z = 1782209802000 ms
+    key-only {headers: {"X-WEBHOOK-KEY": SECRET_1, "X-WEBHOOK-VERSION": "2"}, body-raw: body}
+    assert(::webhooks/verify-request(key-only, SECRET_1), "no tolerance option: no timestamp check")
+    assert(::webhooks/verify-request(key-only, SECRET_1, {now-ms: 1900000000000}), "now-ms alone does not enable a check")
+    assert(::webhooks/verify-request(key-only, SECRET_1, {max-age-seconds: 300, now-ms: 1782209902000}), "fresh payload timestamp accepted")
+    assert(not(::webhooks/verify-request(key-only, SECRET_1, {max-age-seconds: 300, now-ms: 1782219802000})), "stale payload timestamp rejected when asked")
+
+    // Undocumented headers are ignored in the default mode
+    stale-hdr {headers: {"X-WEBHOOK-KEY": SECRET_1, "X-Timestamp": "1000000000"}, body-raw: body}
+    assert(::webhooks/verify-request(stale-hdr, SECRET_1, {max-age-seconds: 300, now-ms: 1782209902000}), "stale X-Timestamp ignored in default mode")
+    fresh-hdr {headers: {"X-WEBHOOK-KEY": SECRET_1, "X-Timestamp": "1782219800"}, body-raw: body}
+    assert(not(::webhooks/verify-request(fresh-hdr, SECRET_1, {max-age-seconds: 300, now-ms: 1782219802000})), "header cannot override stale payload timestamp")
+
+    // created_at is not a documented timestamp; default mode fails closed without `timestamp`
+    no-ts """{"event_type":"report:address.generated","created_at":"2026-06-23T10:16:42+00:00"}"""
+    assert(not(::webhooks/verify-request({headers: {"X-WEBHOOK-KEY": SECRET_1}, body-raw: no-ts}, SECRET_1, {max-age-seconds: 300, now-ms: 1782209902000})))
+
+    failed ::webhooks/construct-event(key-only, SECRET_1)
+    assert-eq("failed", failed.status)
+    assert(is-null(failed.download-url))
+    assert-eq("", failed.message)
 }

@@ -105,7 +105,10 @@ meta ["test"] fn () {
     assert-eq("MYORG-MY-ACCT", ::auth/normalize-account-for-jwt("myorg-my_acct"))
     assert-eq("MYORG-MY-BIG-ACCT", ::auth/normalize-account-for-jwt("myorg-my_big_acct"))
     assert-eq("MYORG-MY-ACCT", ::auth/normalize-account-for-jwt("https://myorg-my_acct.snowflakecomputing.com/"))
-    assert-eq("MYORG-MYACCT", ::auth/normalize-account-for-jwt("myorg-myacct.global.snowflakecomputing.com"))
+    // Replication (`.global`) identifiers keep only the account locator
+    assert-eq("XY12345", ::auth/normalize-account-for-jwt("xy12345-ab67890.global.snowflakecomputing.com"))
+    assert-eq("XY12345", ::auth/normalize-account-for-jwt("https://XY12345-ab67890.global.snowflakecomputing.com/"))
+    assert-eq("XY12345", ::auth/normalize-account-for-jwt("xy12345.global"))
     assert-eq("MYORG-MYACCT", ::auth/normalize-account-for-jwt("myorg-myacct.privatelink"))
     assert-eq("XY12345", ::auth/normalize-account-for-jwt("xy12345.us-east-2.aws"))
     assert-eq("XY12345", ::auth/normalize-account-for-jwt("xy12345.us-east-2"))

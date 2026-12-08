@@ -189,3 +189,66 @@ meta ["test"] fn () {
     assert(contains(err-message(refused), "https://evil.example"))
     assert(not(contains(err-message(refused), "per-call-tok")))
 }
+
+test-delta-users-rejects-unsupported-query-options
+meta ["test"] fn () {
+    // Graph's users delta has no $top, $orderby or $expand: Err naming the option
+    for-each(["top", "$top", "orderby", "$orderby", "expand", "$expand"], (k) {
+        res ::users/delta-users-path(null, assoc({select: "id"}, k, if(in(k, ["top", "$top"]), 50, "displayName")))
+        assert(is-err(res), `${k} should be refused`)
+        assert(contains(err-message(res), k), `Err should name ${k}`)
+    })
+
+    // Refused before any credential lookup or request
+    refused ::users/delta-users(null, {top: 100, token: "per-call-tok"})
+    assert(is-err(refused))
+    assert(contains(err-message(refused), "top"))
+    assert(not(contains(err-message(refused), "per-call-tok")))
+
+    // A null value is not a request for the option
+    assert-eq("/users/delta?$select=id", ::users/delta-users-path(null, {select: "id", top: null}))
+
+    // The documented id filter is still forwarded
+    by-id ::users/delta-users-path(null, {select: "id", filter: "id eq 'u-1'"})
+    assert-eq("/users/delta?$filter=id%20eq%20%27u-1%27&$select=id", by-id)
+}
+
+test-with-advanced-query-adds-count-and-consistency-level
+meta ["test"] fn () {
+    // Requested: adds $count=true, which makes the query send ConsistencyLevel: eventual
+    filtered ::users/with-advanced-query({filter: "startswith(displayName,'Sales')"}, true)
+    assert-eq(true, filtered.count)
+    assert-eq({ConsistencyLevel: "eventual"}, ::api/query-headers(filtered))
+    assert(contains(::api/with-query("/users/u-1/memberOf", filtered), "$count=true"))
+
+    // A caller's own count is kept
+    kept ::users/with-advanced-query({filter: "x", "$count": false}, true)
+    assert(is-null(get(kept, "count")))
+    assert-eq(false, get(kept, "$count"))
+
+    // Not requested: unchanged, default consistency
+    plain ::users/with-advanced-query({filter: "groupTypes/any(c:c eq 'Unified')"}, false)
+    assert(is-null(get(plain, "count")))
+    assert-eq({}, ::api/query-headers(plain))
+}
+
+test-group-members-query-is-always-advanced
+meta ["test"] fn () {
+    // Default request: $top=999 plus $count=true and ConsistencyLevel: eventual
+    plain ::users/group-members-query({})
+    assert-eq(999, plain.top)
+    assert-eq(true, plain.count)
+    assert-eq({ConsistencyLevel: "eventual"}, ::api/query-headers(plain))
+    assert-eq("/groups/g-1/members?$count=true&$top=999", ::api/with-query("/groups/g-1/members", plain))
+
+    // Caller's top and select are kept, still advanced
+    sel ::users/group-members-query({select: ["id"], top: 50, token: "t"})
+    assert-eq(50, sel.top)
+    assert-eq(true, sel.count)
+    assert-eq({ConsistencyLevel: "eventual"}, ::api/query-headers(sel))
+
+    // $expand is not supported with advanced queries: no default top, no $count, no header
+    exp ::users/group-members-query({expand: "manager"})
+    assert-eq({expand: "manager"}, exp)
+    assert-eq({}, ::api/query-headers(exp))
+}

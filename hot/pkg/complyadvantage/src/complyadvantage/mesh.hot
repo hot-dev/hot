@@ -29,7 +29,7 @@ meta {
       (`POST /v3/transactions/process`), `get-transaction`
       (`GET /v3/transactions/{identifier}`), `list-transactions` /
       `collect-transactions` (`GET /v3/transactions`), `review-transaction`
-      (`POST /v3/transactions/{identifier}/review`)
+      (`POST /v3/transactions/review?transaction_identifier={identifier}`)
     - **Normalizers**: `parse-alert`, `parse-case`, `is-alert-open`,
       `is-alert-closed`, plus `call` for any unwrapped Mesh v2/v3 endpoint
     """
@@ -98,7 +98,9 @@ meta {
     Pure request spec for `POST /v2/workflows/sync/create-and-screen` — creates
     a customer in Mesh, computes initial risk score, runs screening, and
     generates any alerts/cases synchronously. Compacts null fields. Exposed for
-    testing.
+    testing. Mesh also documents `POST /v3/workflows/sync/create-and-screen`
+    with the same request body; it needs the "Access to next-generation data
+    pipeline" account feature, so this package keeps v2.
 
     **Example**
 
@@ -177,13 +179,17 @@ update-customer-monitoring-request
 meta {
     doc: """
     Pure request spec for `PATCH /v2/customers/{customer_identifier}/monitor`.
-    Compacts null fields. Exposed for testing.
+    The body is passed through: Mesh requires `entity_screening` with
+    `enabled` (Bool) and an optional `configuration_identifier` (UUID of a
+    screening monitor configuration). Compacts null fields. Exposed for
+    testing.
 
     **Example**
 
     ```hot
-    ::complyadvantage::mesh/update-customer-monitoring-request("cust-1", {is_monitored: true}).path
-    // "/v2/customers/cust-1/monitor"
+    spec ::complyadvantage::mesh/update-customer-monitoring-request("cust-1", {entity_screening: {enabled: true}})
+    spec.path  // "/v2/customers/cust-1/monitor"
+    spec.body  // {entity_screening: {enabled: true}}
     ```
     """
 }
@@ -483,22 +489,26 @@ fn
 review-transaction-request
 meta {
     doc: """
-    Pure request spec for `POST /v3/transactions/{identifier}/review` to
-    release or reject a held transaction. Compacts null fields. Exposed for
-    testing.
+    Pure request spec for `POST /v3/transactions/review` to release or reject
+    a held transaction. The transaction is addressed by the
+    `transaction_identifier` query parameter; `params` is the body, whose
+    documented field is `review_decision` (`"RELEASE"` or `"REJECT"`).
+    Compacts null fields. Exposed for testing.
 
     **Example**
 
     ```hot
-    ::complyadvantage::mesh/review-transaction-request("tx-uuid-1", {decision: "RELEASE"}).path
-    // "/v3/transactions/tx-uuid-1/review"
+    spec ::complyadvantage::mesh/review-transaction-request("tx-uuid-1", {review_decision: "RELEASE"})
+    spec.path   // "/v3/transactions/review"
+    spec.query  // {transaction_identifier: "tx-uuid-1"}
+    spec.body   // {review_decision: "RELEASE"}
     ```
     """
 }
 fn (transaction-id: Str, params: Map): Map {
   cond {
     not(non-blank-str(transaction-id)) => { err("complyadvantage: transaction-id must be a non-blank string") }
-    => { {method: "POST", path: `/v3/transactions/${seg(transaction-id)}/review`, query: {}, body: ::api/compact(untype(params))} }
+    => { {method: "POST", path: "/v3/transactions/review", query: {transaction_identifier: transaction-id}, body: ::api/compact(untype(params))} }
   }
 }
 
@@ -653,12 +663,16 @@ update-customer-monitoring
 meta {
     doc: """
     `PATCH /v2/customers/{customer_identifier}/monitor` - Update ongoing
-    monitoring configuration for an existing Mesh customer.
+    monitoring configuration for an existing Mesh customer. `params` is the
+    request body: `entity_screening` (required) with `enabled` (Bool) and an
+    optional `configuration_identifier`.
 
     **Example**
 
     ```hot
-    ::complyadvantage::mesh/update-customer-monitoring("87654321-dcba-4321-dcba-987654321fed", {is_monitored: true})
+    ::complyadvantage::mesh/update-customer-monitoring("87654321-dcba-4321-dcba-987654321fed", {
+      entity_screening: {enabled: true}
+    })
     ```
     """
 }
@@ -1081,13 +1095,15 @@ fn
 review-transaction
 meta {
     doc: """
-    `POST /v3/transactions/{identifier}/review` - Record a review decision
-    (release or reject) on a held Mesh transaction.
+    `POST /v3/transactions/review?transaction_identifier={identifier}` -
+    Record a review decision on a held Mesh transaction. `params` is the body:
+    `review_decision` (`"RELEASE"` or `"REJECT"`). Only transactions with
+    `evaluation_outcome` `HOLD` can be reviewed.
 
     **Example**
 
     ```hot
-    ::complyadvantage::mesh/review-transaction("tx-uuid-1", {decision: "RELEASE", note: "Approved by compliance"})
+    ::complyadvantage::mesh/review-transaction("tx-uuid-1", {review_decision: "RELEASE"})
     ```
     """
 }

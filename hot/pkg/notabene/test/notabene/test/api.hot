@@ -50,7 +50,7 @@ meta ["test"] fn () {
   assert-eq("https://auth.notabene.id/oauth/token", envs.production.token-url)
   assert-eq("https://api.notabene.id", envs.production.audience)
   assert-eq("https://api.notabene.dev", envs.dev.base-url)
-  assert-eq("https://auth.notabene.dev/oauth/token", envs.dev.token-url)
+  assert-eq("https://auth.notabene.id/oauth/token", envs.dev.token-url)
   assert-eq("https://api.notabene.dev", envs.dev.audience)
   assert-eq(envs.dev, envs.sandbox)
 
@@ -80,7 +80,7 @@ meta ["test"] fn () {
   dev ::api/resolve-env("dev")
   assert-eq("dev", dev.env)
   assert-eq("https://api.notabene.dev", dev.base-url)
-  assert-eq("https://auth.notabene.dev/oauth/token", dev.token-url)
+  assert-eq("https://auth.notabene.id/oauth/token", dev.token-url)
   assert-eq("https://api.notabene.dev", dev.audience)
 
   dev-alias ::api/resolve-env("Development")
@@ -101,7 +101,7 @@ meta ["test"] fn () {
   assert-eq("https://api.notabene.dev", ::api/normalize-url("api.notabene.dev/"))
   assert-eq("http://localhost:8080", ::api/normalize-url("http://localhost:8080/"))
 
-  assert-eq("https://auth.notabene.dev/oauth/token", ::api/derive-token-url("https://api.notabene.dev"))
+  assert-eq("https://auth.notabene.id/oauth/token", ::api/derive-token-url("https://api.notabene.dev"))
   assert-eq("https://auth.notabene.id/oauth/token", ::api/derive-token-url("https://api.notabene.id"))
   assert-eq("https://auth.notabene.id/oauth/token", ::api/derive-token-url("https://api.eu1.notabene.id"))
   assert-eq("https://proxy.example.com/oauth/token", ::api/derive-token-url("https://proxy.example.com/"))
@@ -118,7 +118,7 @@ meta ["test"] fn () {
   assert-eq("tok_ctx_123", cfg.access-token)
   assert-eq("dev", cfg.env)
   assert-eq("https://api.notabene.dev", cfg.base-url)
-  assert-eq("https://auth.notabene.dev/oauth/token", cfg.token-url)
+  assert-eq("https://auth.notabene.id/oauth/token", cfg.token-url)
   assert-eq("https://api.notabene.dev", cfg.audience)
   assert-eq("did:ethr:0xctx", cfg.vasp-did)
 }
@@ -150,7 +150,7 @@ meta ["test"] fn () {
   dev-tenant ::api/resolve-from({client-id: "cid_t", client-secret: "sec_t", env: "dev", vasp-did: "did:ethr:0xt"}, CTX_CLIENT)
   assert-eq("dev", dev-tenant.env)
   assert-eq("https://api.notabene.dev", dev-tenant.base-url)
-  assert-eq("https://auth.notabene.dev/oauth/token", dev-tenant.token-url)
+  assert-eq("https://auth.notabene.id/oauth/token", dev-tenant.token-url)
   assert-eq("https://api.notabene.dev", dev-tenant.audience)
   assert-eq("did:ethr:0xt", dev-tenant.vasp-did)
 
@@ -266,7 +266,7 @@ meta ["test"] fn () {
 
   dev-creds ::api/resolve-from({client-id: "dev_id", client-secret: "dev_sec", env: "dev"}, {})
   dev-req ::api/build-token-request(dev-creds)
-  assert-eq("https://auth.notabene.dev/oauth/token", dev-req.url)
+  assert-eq("https://auth.notabene.id/oauth/token", dev-req.url)
   assert-eq("https://api.notabene.dev", from-json(dev-req.body).audience)
 }
 

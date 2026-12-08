@@ -178,27 +178,25 @@ fn
 client-ip
 meta {
     doc: """
-    Extract the caller IP from an inbound request Map: checks `remote-ip`,
-    `ip`, `CF-Connecting-IP`, `X-Real-IP`, and the first entry of
-    `X-Forwarded-For` (returns `null` when absent). Note: forwarded headers are
-    only trustworthy behind a trusted proxy that strips and sets them.
+    The caller IP of an inbound request Map: `remote-ip` when the caller
+    set it, else `ip`, which Hot resolves for every webhook request (returns
+    `null` when neither is present). Request headers such as
+    `X-Forwarded-For`, `X-Real-IP` and `CF-Connecting-IP` are never read
+    here: any sender can set them. Behind a load balancer or CDN, configure
+    `network.client-ip.trusted-proxy` and `trusted-proxies` so `ip` is taken
+    from a validated forwarding chain; without that, an IP check is only as
+    strong as the forwarding header the server accepts.
 
     **Example**
 
     ```hot
-    ::jumio::webhooks/client-ip({headers: {"X-Forwarded-For": "34.202.241.227, 10.0.0.1"}})
+    ::jumio::webhooks/client-ip({ip: "34.202.241.227", headers: {"X-Forwarded-For": "203.0.113.9"}})
     // "34.202.241.227"
     ```
     """
 }
 fn (request: Map): Str? {
-  hs or(get(request, "headers"), {})
-  direct or(non-blank(get(request, "remote-ip")), non-blank(get(request, "ip")))
-  cf non-blank(header(hs, "cf-connecting-ip"))
-  real-ip non-blank(header(hs, "x-real-ip"))
-  xff non-blank(header(hs, "x-forwarded-for"))
-  first-xff if(is-some(xff), non-blank(first(split(xff, ","))), null)
-  or(direct, cf, real-ip, first-xff)
+  or(non-blank(get(request, "remote-ip")), non-blank(get(request, "ip")))
 }
 
 extract-request-token
@@ -521,7 +519,9 @@ meta {
          `X-Jumio-Signature`)
        - `check-ip: true` (or explicit `allowed-ips` Vec): caller IP matches
          Jumio's `CALLBACK_IPS` (for `region`, or any region when unset) or
-         `allowed-ips`
+         `allowed-ips`. The caller IP is `opts.remote-ip`, else the request's
+         `remote-ip` or `ip` (see `client-ip`); forwarding headers on the
+         request are never trusted, and a request with no resolved IP fails
     2. The raw JSON payload contains non-blank `account.id` and
        `workflowExecution.id`.
     3. `callbackSentAt` is within `tolerance-seconds` (default `300`; `<= 0`

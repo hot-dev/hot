@@ -70,7 +70,7 @@ evaluate-order fn (order: Map): Map {
 
 // 2. Standalone IP check
 check-visitor fn (ip: Str): Map {
-  ::intel/check-ip(ip, {include: ["history", "flags"], timeout: 3000})
+  ::intel/check-ip(ip, {include: ["history", "flags"], flags_timeframe_days: 30})
 }
 
 // 3. Send outcome feedback to train SEON's models
@@ -90,8 +90,9 @@ report-chargeback fn (txn-id: Str): Map {
 - Standalone AML API v1: `screen-aml`, `screen-aml-request`, `screen-aml-entity`, `screen-aml-entity-request`.
 
 **`::seon::intelligence`**:
-- GET v2.2 / v1.4 / v1.1: `check-email`, `check-email-request`, `check-phone`, `check-phone-request`, `check-ip`, `check-ip-request`.
-- POST v3 / v2 (keeps emails and phone numbers out of URLs): `check-email-v3`, `check-email-v3-request`, `check-phone-v2`, `check-phone-v2-request`.
+- GET IP API v1: `check-ip`, `check-ip-request`.
+- Deprecated GET Email API v2.2 / Phone API v1.4: `check-email`, `check-email-request`, `check-phone`, `check-phone-request`. SEON lists these versions as deprecated; use `check-email-v3` and `check-phone-v2` instead.
+- POST Email API v3 / Phone API v2 (current versions; keep emails and phone numbers out of URLs): `check-email-v3`, `check-email-v3-request`, `check-phone-v2`, `check-phone-v2-request`.
 
 **`::seon::webhooks`**: `verify-request`, `verify-signature`, `verify-signature-at`, `construct-event`, `parse-event`, `dedupe-key`, `parse-signature-header`, `sign-payload`.
 
@@ -99,7 +100,12 @@ report-chargeback fn (txn-id: Str): Map {
 
 ## Webhooks
 
-SEON signs deliveries with HMAC-SHA256 over `${t}.${raw_body}` and sends `SEON-Signature: t=<unix>,kid=<key_id>,v1=<hex>` alongside `Request-Id` for idempotency. `verify-request` checks `::hot::http/raw-body(request)` in constant time, fails closed on an empty or missing secret, and enforces a 300-second replay window by default.
+SEON signs deliveries with HMAC-SHA256 over `${t}.${raw_body}` and sends a `SEON-Signature` header holding the timestamp (`t=<unix>`), a key ID, and one or more `sig=<hex>` signatures (several during key rotation), alongside `Request-Id` for idempotency. `verify-request` checks `::hot::http/raw-body(request)` in constant time, fails closed on an empty or missing secret, and enforces a 300-second replay window by default.
+
+Two deliberate differences from SEON's sample verifier:
+
+- **Future timestamps are rejected too.** SEON's sample only rejects a `t` more than 300 seconds old; this package also rejects a `t` more than the tolerance ahead of the current time, as a replay guard. Pass `0` as the tolerance to turn off both checks.
+- **Unsigned deliveries are rejected.** SEON sends deliveries (including the registration ping) unsigned when no signing key is set up for the webhook. This package never accepts them: a request without a valid `SEON-Signature` returns `false`, and `verify-request(request)` / `construct-event(request)` halt with `fail` when `seon.webhook.secret` is unset. Set up a signing key for the webhook in SEON (Settings > System > Webhooks) and store it in `seon.webhook.secret`, or this handler will accept nothing.
 
 ```hot
 ::store ::hot::store
@@ -139,7 +145,7 @@ fn (request) {
 - **Regional hosts:** Your SEON license key is provisioned for a specific processing region (`eu`, `us`, `me`, or `apac`). Set `seon.region` (or `opts.region`) to match your SEON Admin Panel environment.
 - **Rate limits:** Trial accounts are typically limited to 2 requests/second; production plans default to higher limits (e.g. 20 requests/second). Exceeding the limit yields HTTP 429 / SEON error code `"3001"`.
 - **Label API v2 batch limit:** `PUT /SeonRestService/fraud-api/transaction-label/v2` accepts at most 50 transactions per request. Use `::seon::fraud/label-all-transactions` to automatically send larger sets in chunks of 50.
-- **Standalone Email/Phone API versions:** `check-email` (`GET .../email-api/v2.2/{email}`), `check-phone` (`GET .../phone-api/v1.4/{phone}`), and `check-ip` (`GET .../ip-api/v1.1/{ip}`) support SEON's classic GET intelligence endpoints with query params (`include`, `exclude`, `timeout`, `flags_timeframe_days`). For new integrations that should avoid placing emails or phone numbers in URL paths, prefer `check-email-v3` (`POST .../email-api/v3`), `check-phone-v2` (`POST .../phone-api/v2`), or the unified Fraud API v2 (`score`).
+- **Standalone Email/Phone/IP API versions:** `check-email` (`GET .../email-api/v2.2/{email}`) and `check-phone` (`GET .../phone-api/v1.4/{phone}`) call versions that SEON lists as [deprecated](https://docs.seon.io/api-reference/deprecated-versions). They are kept so existing response handling does not change, but use `check-email-v3` (`POST .../email-api/v3`) and `check-phone-v2` (`POST .../phone-api/v2`) instead; those take the email or phone number in the JSON body and return the current response shape. `check-ip` calls the current IP API v1 (`GET .../ip-api/v1/{ip}`), which replaced the deprecated v1.1 and returns the same fields plus `provider_name`, `data_center_proxy`, `residential_proxy`, `consumer_privacy_network`, `enterprise_private_network`, and `search_engine_spider`.
 - **Transaction search/list:** SEON does not expose a public REST endpoint for listing or paginating historical transactions; transaction search is performed in the SEON Admin Panel. Use `::seon::api/call` for any additional SEON endpoints enabled on your contract.
 
 ## License

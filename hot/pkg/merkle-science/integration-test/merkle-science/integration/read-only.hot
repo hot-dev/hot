@@ -12,15 +12,15 @@ meta ["test"]
 
 ::ctx ::merkle-science::integration::ctx
 
-test-list-currencies
+test-list-blockchains
 meta ["test"] fn () {
     cond {
         not(::ctx/configured()) => { ::ctx/skip("MERKLE_SCIENCE_API_KEY is not set") }
         => {
-            out ::merkle-science::screening/list-currencies()
-            assert(not(is-err(out)), "list-currencies succeeds with a valid API key")
+            out ::merkle-science::screening/list-blockchains()
+            assert(not(is-err(out)), "list-blockchains succeeds with a valid API key")
             items ::merkle-science::api/page-results(out)
-            assert(or(is-map(out), is-vec(out)), "list-currencies returns a map or list")
+            assert(or(is-map(out), is-vec(out)), "list-blockchains returns a map or list")
             assert(gte(length(items), 0), "page-results extracts a list")
         }
     }

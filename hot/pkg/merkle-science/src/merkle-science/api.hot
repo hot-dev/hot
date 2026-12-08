@@ -161,7 +161,7 @@ meta {
     ```hot
     ::merkle-science::api/is-sensitive-key("X-API-KEY")         // true
     ::merkle-science::api/is-sensitive-key("caller_reference")  // true
-    ::merkle-science::api/is-sensitive-key("currency")          // false
+    ::merkle-science::api/is-sensitive-key("blockchain")        // false
     ```
     """
 }
@@ -181,8 +181,8 @@ meta {
     **Example**
 
     ```hot
-    ::merkle-science::api/redact({currency: ["Invalid"], "X-API-KEY": "ms_secret", caller_reference: "user_9"})
-    // {currency: ["Invalid"], "X-API-KEY": "[redacted]", caller_reference: "[redacted]"}
+    ::merkle-science::api/redact({blockchain: ["Invalid"], "X-API-KEY": "ms_secret", caller_reference: "user_9"})
+    // {blockchain: ["Invalid"], "X-API-KEY": "[redacted]", caller_reference: "[redacted]"}
     ```
     """
 }
@@ -397,8 +397,8 @@ meta {
     **Example**
 
     ```hot
-    ::merkle-science::api/error-message(400, {currency: ["A valid integer is required."]})
-    // "merkle-science: HTTP 400: currency: A valid integer is required."
+    ::merkle-science::api/error-message(400, {blockchain: ["A valid integer is required."]})
+    // "merkle-science: HTTP 400: blockchain: A valid integer is required."
     ```
     """
 }
@@ -676,8 +676,8 @@ meta {
     **Example**
 
     ```hot
-    ::merkle-science::api/compact({identifier: "0x1", currency: 0, caller_reference: null})
-    // {identifier: "0x1", currency: 0}
+    ::merkle-science::api/compact({identifier: "0x1", blockchain: 0, customer_id: null})
+    // {identifier: "0x1", blockchain: 0}
     ```
     """
 }
@@ -751,7 +751,7 @@ meta {
     **Example**
 
     ```hot
-    req ::merkle-science::api/build-request("post", "https://api.merklescience.com/api/v4.2/addresses/", {identifier: "0xabc", currency: 1, caller_reference: null}, "ms_test")
+    req ::merkle-science::api/build-request("post", "https://api.merklescience.com/api/v4.2/addresses/", {identifier: "0xabc", blockchain: 1, customer_id: null}, "ms_test")
     req.method  // "POST"
     get(req.headers, "X-API-KEY")  // "ms_test"
     ```
@@ -830,7 +830,7 @@ send
 meta {
     doc: """
     Send one Merkle Science Compass API request: `path` starts with `/` (e.g.
-    `"/addresses/"` or `"/alerts/"`), `query` becomes the query string, `body`
+    `"/addresses/"` or `"/addresses/alerts/"`), `query` becomes the query string, `body`
     becomes compacted JSON (`null` sends none), and `opts` resolves credentials
     and base URL (see `resolve`). Returns decoded JSON on 2xx, or
     `err(HttpError)` on non-2xx.
@@ -838,7 +838,7 @@ meta {
     **Example**
 
     ```hot
-    res ::merkle-science::api/send("GET", "/currencies/", {}, null, {})
+    res ::merkle-science::api/send("GET", "/blockchains/", {}, null, {})
     if(is-err(res), ::merkle-science::api/error-status(res), res)
     ```
     """
@@ -861,7 +861,7 @@ meta {
     **Example**
 
     ```hot
-    spec ::merkle-science::screening/list-currencies-request()
+    spec ::merkle-science::screening/list-blockchains-request()
     ::merkle-science::api/request(spec)
     ```
     """
@@ -888,17 +888,17 @@ fn
 call
 meta {
     doc: """
-    Low-level escape hatch for any Merkle Science Compass or Tracker REST API
-    endpoint. `path` starts with `/` (e.g. `"/watchlists/"` or
-    `"/addresses/123/"`). `params` become query parameters for `GET` and
+    Low-level escape hatch for any Merkle Science Compass REST API endpoint.
+    `path` starts with `/` (e.g. `"/alert-statuses/"` or
+    `"/addresses/archive/"`). `params` become query parameters for `GET` and
     `DELETE` and the compacted JSON body for other methods (`POST`, `PUT`,
     `PATCH`).
 
     **Example**
 
     ```hot
-    ::merkle-science::api/call("GET", "/watchlists/", {limit: 20})
-    ::merkle-science::api/call("POST", "/watchlists/", {name: "High-risk deposits"})
+    ::merkle-science::api/call("GET", "/alert-statuses/", {})
+    ::merkle-science::api/call("POST", "/addresses/archive/", {identifier: "0x0000000000000000000000000000000000000001", blockchain: 1})
     ```
     """
 }
@@ -969,8 +969,8 @@ meta {
     **Example**
 
     ```hot
-    ::merkle-science::api/next-page-url({next: "https://api.merklescience.com/api/v4.2/alerts/?limit=20&offset=20", results: []})
-    // "https://api.merklescience.com/api/v4.2/alerts/?limit=20&offset=20"
+    ::merkle-science::api/next-page-url({next: "https://api.merklescience.com/api/v4.2/addresses/alerts/?limit=20&offset=20", results: []})
+    // "https://api.merklescience.com/api/v4.2/addresses/alerts/?limit=20&offset=20"
     ::merkle-science::api/next-page-url({next: null, results: []})  // null
     ```
     """
@@ -990,7 +990,7 @@ meta {
     **Example**
 
     ```hot
-    ::merkle-science::api/next-query-string("https://api.merklescience.com/api/v4.2/alerts/?limit=20&offset=20")
+    ::merkle-science::api/next-query-string("https://api.merklescience.com/api/v4.2/addresses/alerts/?limit=20&offset=20")
     // "?limit=20&offset=20"
     ```
     """
@@ -1067,7 +1067,7 @@ meta {
     **Example**
 
     ```hot
-    alerts ::merkle-science::api/collect("/alerts/", {limit: 50}, 200)
+    alerts ::merkle-science::api/collect("/addresses/alerts/", {limit: 50}, 200)
     length(alerts)
     ```
     """

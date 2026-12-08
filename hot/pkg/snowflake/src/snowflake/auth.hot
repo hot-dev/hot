@@ -311,17 +311,20 @@ meta {
     doc: """
     Normalize a Snowflake account identifier for key-pair JWT `iss` and
     `sub` claims: strips any URL scheme, path, `.snowflakecomputing.com`,
-    `.privatelink`, `.global`, and legacy region/cloud dot suffixes (e.g.
+    `.privatelink`, and legacy region/cloud dot suffixes (e.g.
     `xy12345.us-east-2.aws` -> `XY12345`), replaces underscores (`_`) with
     hyphens (`-`) to match the normalized hostname, and uppercases the
-    result (`myorg-my_acct` -> `MYORG-MY-ACCT`). Returns an `Err` when
-    blank.
+    result (`myorg-my_acct` -> `MYORG-MY-ACCT`). A replication identifier
+    (`<locator>-<external-id>.global`) keeps only the account locator, as
+    Snowflake's JWT sample does (`xy12345-ab67890.global` -> `XY12345`).
+    Returns an `Err` when blank.
 
     **Example**
 
     ```hot
     ::snowflake::auth/normalize-account-for-jwt("myorg-my_acct")  // "MYORG-MY-ACCT"
     ::snowflake::auth/normalize-account-for-jwt("xy12345.us-east-2.aws.snowflakecomputing.com")  // "XY12345"
+    ::snowflake::auth/normalize-account-for-jwt("xy12345-ab67890.global")  // "XY12345"
     ```
     """
 }
@@ -331,12 +334,19 @@ fn (account: Str): Str {
     => {
       stem extract-account-stem(account)
         |> strip-suffix-ci(".privatelink")
-        |> strip-suffix-ci(".global")
+      is-global contains(lowercase(stem), ".global")
       cond {
         is-blank(stem) => { err("snowflake: account identifier cannot be blank") }
         => {
-          base if(contains(stem, "."), first(split(stem, ".")), stem)
-          uppercase(join(split(base, "_"), "-"))
+          no-dots if(contains(stem, "."), first(split(stem, ".")), stem)
+          // Replication identifiers are `<locator>-<external-id>.global`; like
+          // Snowflake's sql-api-generate-jwt.py sample, keep only the locator.
+          locator first(split(no-dots, "-"))
+          base if(and(is-global, not(is-blank(locator))), locator, no-dots)
+          cond {
+            is-blank(base) => { err("snowflake: account identifier cannot be blank") }
+            => { uppercase(join(split(base, "_"), "-")) }
+          }
         }
       }
     }

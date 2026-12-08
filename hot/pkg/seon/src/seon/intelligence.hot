@@ -4,17 +4,20 @@ meta {
     SEON standalone digital-footprint intelligence APIs: Email, Phone, and
     IP enrichment.
 
-    - `check-email` (`GET /SeonRestService/email-api/v2.2/{email}`)
-    - `check-phone` (`GET /SeonRestService/phone-api/v1.4/{phone}`)
-    - `check-ip` (`GET /SeonRestService/ip-api/v1.1/{ip}`)
     - `check-email-v3` (`POST /SeonRestService/email-api/v3`) and
-      `check-phone-v2` (`POST /SeonRestService/phone-api/v2`) — SEON's
-      newer POST endpoints that keep emails and phone numbers out of URL
-      paths and access logs.
+      `check-phone-v2` (`POST /SeonRestService/phone-api/v2`): SEON's
+      current Email and Phone API versions, which keep emails and phone
+      numbers out of URL paths and access logs.
+    - `check-ip` (`GET /SeonRestService/ip-api/v1/{ip}`): the current IP
+      API version.
+    - Deprecated: `check-email` (`GET /SeonRestService/email-api/v2.2/{email}`)
+      and `check-phone` (`GET /SeonRestService/phone-api/v1.4/{phone}`) call
+      versions SEON lists as deprecated. Use `check-email-v3` and
+      `check-phone-v2` instead.
 
-    Query parameters (`include`, `exclude`, `timeout`,
-    `flags_timeframe_days`) accept Vecs (comma-joined) or scalars, and drop
-    nulls automatically. Every function has a pure `*-request` builder and
+    Query parameters (for example `include` and `flags_timeframe_days`;
+    each function lists the ones SEON documents for its endpoint) accept
+    Vecs (comma-joined) or scalars, and drop nulls automatically. Every function has a pure `*-request` builder and
     an optional trailing `opts` Map (`api-key`, `region`, `base-url`).
     """
 }
@@ -25,7 +28,8 @@ EMAIL_API_V2_PREFIX
 meta {
     doc: """
     Path prefix for SEON Email API v2.2
-    (`"/SeonRestService/email-api/v2.2"`).
+    (`"/SeonRestService/email-api/v2.2"`). Deprecated by SEON; the current
+    version is `EMAIL_API_V3_PATH`.
 
     **Example**
 
@@ -40,7 +44,8 @@ PHONE_API_V1_PREFIX
 meta {
     doc: """
     Path prefix for SEON Phone API v1.4
-    (`"/SeonRestService/phone-api/v1.4"`).
+    (`"/SeonRestService/phone-api/v1.4"`). Deprecated by SEON; the current
+    version is `PHONE_API_V2_PATH`.
 
     **Example**
 
@@ -54,16 +59,17 @@ meta {
 IP_API_V1_PREFIX
 meta {
     doc: """
-    Path prefix for SEON IP API v1.1 (`"/SeonRestService/ip-api/v1.1"`).
+    Path prefix for SEON IP API v1 (`"/SeonRestService/ip-api/v1"`), the
+    current version (it replaced the deprecated v1.0 and v1.1).
 
     **Example**
 
     ```hot
-    ::seon::intelligence/IP_API_V1_PREFIX  // "/SeonRestService/ip-api/v1.1"
+    ::seon::intelligence/IP_API_V1_PREFIX  // "/SeonRestService/ip-api/v1"
     ```
     """
 }
-"/SeonRestService/ip-api/v1.1"
+"/SeonRestService/ip-api/v1"
 
 EMAIL_API_V3_PATH
 meta {
@@ -100,7 +106,7 @@ fn (value: Any): Str? {
 }
 
 // ---------------------------------------------------------------------------
-// Email API v2.2 (GET)
+// Email API v2.2 (GET, deprecated by SEON)
 // ---------------------------------------------------------------------------
 
 check-email-request
@@ -111,6 +117,9 @@ meta {
     path segment and drops null query params. Supported `params`: `include`
     (e.g. `["history", "flags", "id"]`), `exclude`, `timeout` (ms),
     `flags_timeframe_days`.
+
+    **Deprecated:** SEON lists Email API v2.2 as deprecated. Use
+    `check-email-v3-request` instead.
 
     **Example**
 
@@ -146,6 +155,9 @@ meta {
     for deliverability, domain age, breach/digital footprint signals, and
     fraud score. Returns the unwrapped `data` object or `err(HttpError)`.
 
+    **Deprecated:** SEON lists Email API v2.2 as deprecated. Use
+    `check-email-v3` instead (its response shape differs).
+
     **Example**
 
     ```hot
@@ -166,7 +178,7 @@ fn
 }
 
 // ---------------------------------------------------------------------------
-// Phone API v1.4 (GET)
+// Phone API v1.4 (GET, deprecated by SEON)
 // ---------------------------------------------------------------------------
 
 check-phone-request
@@ -178,6 +190,9 @@ meta {
     Supported `params`: `include` (e.g. `["cnam_lookup", "hlr_details",
     "history", "flags", "id"]`), `exclude`, `timeout` (ms),
     `flags_timeframe_days`.
+
+    **Deprecated:** SEON lists Phone API v1.4 as deprecated. Use
+    `check-phone-v2-request` instead.
 
     **Example**
 
@@ -213,6 +228,9 @@ meta {
     and linked accounts. Returns the unwrapped `data` object or
     `err(HttpError)`.
 
+    **Deprecated:** SEON lists Phone API v1.4 as deprecated. Use
+    `check-phone-v2` instead (its response shape differs).
+
     **Example**
 
     ```hot
@@ -233,23 +251,23 @@ fn
 }
 
 // ---------------------------------------------------------------------------
-// IP API v1.1 (GET)
+// IP API v1 (GET)
 // ---------------------------------------------------------------------------
 
 check-ip-request
 meta {
     doc: """
-    Build (without sending) a GET request spec for SEON IP API v1.1
-    (`/SeonRestService/ip-api/v1.1/{ip}`). Percent-encodes the IP address
+    Build (without sending) a GET request spec for SEON IP API v1
+    (`/SeonRestService/ip-api/v1/{ip}`), the current version. Percent-encodes the IP address
     segment (supporting both IPv4 and IPv6) and drops null query params.
-    Supported `params`: `include` (e.g. `["history", "flags", "id"]`),
-    `exclude`, `timeout` (ms), `flags_timeframe_days`.
+    Documented `params`: `include` (e.g. `["history", "flags", "id"]`) and
+    `flags_timeframe_days`.
 
     **Example**
 
     ```hot
     spec ::seon::intelligence/check-ip-request("1.1.1.1", {include: ["history", "flags"]})
-    spec.path  // "/SeonRestService/ip-api/v1.1/1.1.1.1"
+    spec.path  // "/SeonRestService/ip-api/v1/1.1.1.1"
     ```
     """
 }
@@ -274,7 +292,7 @@ fn
 check-ip
 meta {
     doc: """
-    GET /SeonRestService/ip-api/v1.1/{ip} - Enrich an IPv4 or IPv6 address
+    GET /SeonRestService/ip-api/v1/{ip} - Enrich an IPv4 or IPv6 address
     for geolocation, ASN/ISP, VPN/proxy/Tor detection, and fraud score.
     Returns the unwrapped `data` object or `err(HttpError)`.
 

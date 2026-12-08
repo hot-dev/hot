@@ -491,37 +491,89 @@ fn
 // Webhook endpoint management (/webhooks)
 // ---------------------------------------------------------------------------
 
-list-webhooks
+parse-webhook-list
 meta {
     doc: """
-    GET /webhooks - List configured Baselayer webhook endpoints. Returns
-    `{items, next-cursor, has-more, body}`.
+    Read a `GET /webhooks` response body (`{data, done, iterator,
+    prev_iterator}`) into `{items, done, iterator, prev-iterator, body}`.
+    Exposed for testing.
 
     **Example**
 
     ```hot
-    hooks ::baselayer::webhooks/list-webhooks({limit: 25})
-    hooks.items
+    page ::baselayer::webhooks/parse-webhook-list({
+      data: [{id: "ep_1", url: "https://example.com/hook"}],
+      done: true,
+      iterator: "iter_1",
+      prev_iterator: null
+    })
+    page.items  // [{id: "ep_1", url: "https://example.com/hook"}]
+    page.done   // true
+    ```
+    """
+}
+fn (body: Any): Map {
+  b if(is-map(body), body, {})
+  {
+    items: if(is-vec(get(b, "data")), get(b, "data"), []),
+    done: eq(get(b, "done"), true),
+    iterator: non-blank-str(get(b, "iterator")),
+    prev-iterator: non-blank-str(get(b, "prev_iterator")),
+    body: body
+  }
+}
+
+list-webhooks
+meta {
+    doc: """
+    GET /webhooks - List configured Baselayer webhook endpoints. The endpoint
+    takes no query parameters. Returns `{items, done, iterator, prev-iterator,
+    body}` from the response's `data`, `done`, `iterator`, and `prev_iterator`
+    (see `parse-webhook-list`). Baselayer documents no parameter for passing
+    `iterator` back, so only the page Baselayer returns is available.
+
+    **Example**
+
+    ```hot
+    hooks ::baselayer::webhooks/list-webhooks()
+    map(hooks.items, (h) { h.url })
     ```
     """
 }
 fn
 (): Map {
-  list-webhooks({}, {})
+  list-webhooks({})
 },
-(params: Map): Map {
-  list-webhooks(params, {})
-},
-(params: Map, opts: Map): Map {
-  ::api/list-page("/webhooks", params, opts)
+(opts: Map): Map {
+  body ::api/send("GET", "/webhooks", {}, null, opts)
+  if(is-err(body), body, parse-webhook-list(body))
+}
+
+webhook-body
+meta {
+    doc: """
+    Build the `POST /webhooks` request body (`EndpointIn`): the trimmed `url`
+    and the subscribed event types as `filter_types`. Exposed for testing.
+
+    **Example**
+
+    ```hot
+    ::baselayer::webhooks/webhook-body(" https://example.com/hook ", ["BusinessSearch.completed"])
+    // {url: "https://example.com/hook", filter_types: ["BusinessSearch.completed"]}
+    ```
+    """
+}
+fn (url: Str, event-types: Vec<Str>): Map {
+  ::api/compact({url: trim(url), filter_types: event-types})
 }
 
 create-webhook
 meta {
     doc: """
-    POST /webhooks - Register a new HTTPS webhook endpoint for the given
-    `event-types` (e.g. `["BusinessSearch.completed"]`). Rejects plain `http://`
-    URLs before sending because Baselayer requires HTTPS endpoints.
+    POST /webhooks - Register a new HTTPS webhook endpoint subscribed to the
+    given `event-types` (e.g. `["BusinessSearch.completed"]`), sent as
+    `filter_types`. Rejects plain `http://` URLs before sending because
+    Baselayer requires HTTPS endpoints.
 
     **Example**
 
@@ -550,7 +602,7 @@ fn
     }
 
     => {
-      ::api/send("POST", "/webhooks", {}, ::api/compact({url: cleaned, event_types: event-types}), opts)
+      ::api/send("POST", "/webhooks", {}, webhook-body(cleaned, event-types), opts)
     }
   }
 }

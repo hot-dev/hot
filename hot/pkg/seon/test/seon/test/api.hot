@@ -184,7 +184,7 @@ meta ["test"] fn () {
   assert-eq("application/json", get(post-req.headers, "Content-Type"))
   assert-eq({action_type: "payment", email: "a@b.com"}, from-json(post-req.body))
 
-  get-req ::api/build-request("get", "https://api.seon.io/SeonRestService/ip-api/v1.1/1.1.1.1", null, "k_test")
+  get-req ::api/build-request("get", "https://api.seon.io/SeonRestService/ip-api/v1/1.1.1.1", null, "k_test")
   assert-eq("GET", get-req.method)
   assert-eq("", get-req.body)
   assert(is-null(get(get-req.headers, "Content-Type")), "bodiless GET omits Content-Type")
@@ -356,7 +356,7 @@ meta ["test"] fn () {
 
 test-call-and-send-fail-closed-without-credentials
 meta ["test"] fn () {
-  assert(is-err(::api/call("GET", "/SeonRestService/ip-api/v1.1/1.1.1.1")), "call errs without key")
-  assert(is-err(::api/send("GET", "/SeonRestService/ip-api/v1.1/1.1.1.1", {}, null, {api-key: ""})), "blank key errs before sending")
+  assert(is-err(::api/call("GET", "/SeonRestService/ip-api/v1/1.1.1.1")), "call errs without key")
+  assert(is-err(::api/send("GET", "/SeonRestService/ip-api/v1/1.1.1.1", {}, null, {api-key: ""})), "blank key errs before sending")
   assert(is-err(::api/send-spec(err("bad input"), {api-key: "k"})), "validation Err short-circuits without sending")
 }

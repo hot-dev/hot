@@ -94,7 +94,7 @@ test-compact-recursive
 meta ["test"] fn () {
     out ::api/compact({
         identifier: "0xabc",
-        currency: 0,
+        blockchain: 0,
         flag: false,
         empty: "",
         caller_reference: null,
@@ -103,7 +103,7 @@ meta ["test"] fn () {
     })
     assert-eq({
         identifier: "0xabc",
-        currency: 0,
+        blockchain: 0,
         flag: false,
         empty: "",
         nested: {keep: "yes"},
@@ -127,7 +127,7 @@ meta ["test"] fn () {
     post-req ::api/build-request(
         "post",
         "https://api.merklescience.com/api/v4.2/addresses/",
-        {identifier: "0x0000000000000000000000000000000000000001", currency: 1, caller_reference: null},
+        {identifier: "0x0000000000000000000000000000000000000001", blockchain: 1, caller_reference: null},
         "ms_secret_key"
     )
     assert-eq("POST", post-req.method)
@@ -136,9 +136,9 @@ meta ["test"] fn () {
     assert-eq("application/json", get(post-req.headers, "Accept"))
     assert-eq("application/json", get(post-req.headers, "Content-Type"))
     assert-eq(::api/USER_AGENT, get(post-req.headers, "User-Agent"))
-    assert-eq({identifier: "0x0000000000000000000000000000000000000001", currency: 1}, from-json(post-req.body))
+    assert-eq({identifier: "0x0000000000000000000000000000000000000001", blockchain: 1}, from-json(post-req.body))
 
-    get-req ::api/build-request("get", "https://api.merklescience.com/api/v4.2/currencies/", null, "ms_secret_key")
+    get-req ::api/build-request("get", "https://api.merklescience.com/api/v4.2/blockchains/", null, "ms_secret_key")
     assert-eq("GET", get-req.method)
     assert-eq("", get-req.body)
     assert(is-null(get(get-req.headers, "Content-Type")), "no Content-Type when body is empty")
@@ -146,9 +146,9 @@ meta ["test"] fn () {
 
 test-send-and-request-without-key-err-without-http
 meta ["test"] fn () {
-    assert(is-err(::api/send("GET", "/currencies/", {}, null, {})), "unset key errs")
-    assert(is-err(::api/call("GET", "/watchlists/")), "call propagates missing credentials")
-    assert(is-err(::ms/call("GET", "/watchlists/")), "root call re-export propagates missing credentials")
+    assert(is-err(::api/send("GET", "/blockchains/", {}, null, {})), "unset key errs")
+    assert(is-err(::api/call("GET", "/alert-statuses/")), "call propagates missing credentials")
+    assert(is-err(::ms/call("GET", "/alert-statuses/")), "root call re-export propagates missing credentials")
     assert(is-err(::api/request(err("validation failed"))), "request returns validation err without HTTP")
 }
 
@@ -170,15 +170,15 @@ meta ["test"] fn () {
     assert(::api/is-sensitive-key("x-webhook-key"))
     assert(::api/is-sensitive-key("caller_reference"))
     assert(::api/is-sensitive-key("email_address"))
-    assert(not(::api/is-sensitive-key("currency")))
+    assert(not(::api/is-sensitive-key("blockchain")))
 
     redacted ::api/redact({
-        currency: ["A valid integer is required."],
+        blockchain: ["A valid integer is required."],
         "X-API-KEY": "ms_live_secret",
         caller_reference: "cust_12345",
         details: [{email: "jane@acme.com", note: "tx 0x1111111111111111111111111111111111111111111111111111111111111111"}]
     })
-    assert-eq(["A valid integer is required."], redacted.currency)
+    assert-eq(["A valid integer is required."], redacted.blockchain)
     assert-eq("[redacted]", get(redacted, "X-API-KEY"))
     assert-eq("[redacted]", redacted.caller_reference)
     assert-eq("[redacted]", redacted.details[0].email)
@@ -191,7 +191,7 @@ meta ["test"] fn () {
         status: 400,
         headers: {"X-Request-Id": "req-drf-1"},
         body: {
-            currency: ["A valid integer is required."],
+            blockchain: ["A valid integer is required."],
             identifier: ["Invalid address 0x0000000000000000000000000000000000000001 for ada@example.com"],
             caller_reference: "user_secret_ref"
         }
@@ -201,7 +201,7 @@ meta ["test"] fn () {
     assert-eq("req-drf-1", e.request-id)
     assert(is-null(e.retry-after))
     assert(contains(e.message, "HTTP 400"))
-    assert(contains(e.message, "currency: A valid integer is required."))
+    assert(contains(e.message, "blockchain: A valid integer is required."))
     assert(not(contains(e.message, "0000000000000000000000000000000000000001")), "address scrubbed from message")
     assert(not(contains(e.message, "ada@example.com")), "email scrubbed from message")
     assert-eq("[redacted]", e.body.caller_reference)
@@ -299,7 +299,7 @@ fake-drf-fetch fn (nxt: Str?): Map {
         is-null(nxt) => {
             {
                 count: 5,
-                next: "https://api.merklescience.com/api/v4.2/alerts/?limit=2&offset=2",
+                next: "https://api.merklescience.com/api/v4.2/addresses/alerts/?limit=2&offset=2",
                 previous: null,
                 results: [{id: "a1"}, {id: "a2"}]
             }
@@ -308,8 +308,8 @@ fake-drf-fetch fn (nxt: Str?): Map {
         contains(nxt, "offset=2") => {
             {
                 count: 5,
-                next: "https://api.merklescience.com/api/v4.2/alerts/?limit=2&offset=4",
-                previous: "https://api.merklescience.com/api/v4.2/alerts/?limit=2&offset=0",
+                next: "https://api.merklescience.com/api/v4.2/addresses/alerts/?limit=2&offset=4",
+                previous: "https://api.merklescience.com/api/v4.2/addresses/alerts/?limit=2&offset=0",
                 results: [{id: "a3"}, {id: "a4"}]
             }
         }
@@ -317,7 +317,7 @@ fake-drf-fetch fn (nxt: Str?): Map {
             {
                 count: 5,
                 next: null,
-                previous: "https://api.merklescience.com/api/v4.2/alerts/?limit=2&offset=2",
+                previous: "https://api.merklescience.com/api/v4.2/addresses/alerts/?limit=2&offset=2",
                 results: [{id: "a5"}]
             }
         }
@@ -331,13 +331,13 @@ meta ["test"] fn () {
     assert-eq([], ::api/page-results(null))
     assert-eq(42, ::api/page-count({count: 42, results: []}))
     assert(is-null(::api/page-count({})))
-    assert-eq("https://api.merklescience.com/api/v4.2/alerts/?page=2", ::api/next-page-url({next: "https://api.merklescience.com/api/v4.2/alerts/?page=2"}))
+    assert-eq("https://api.merklescience.com/api/v4.2/addresses/alerts/?page=2", ::api/next-page-url({next: "https://api.merklescience.com/api/v4.2/addresses/alerts/?page=2"}))
     assert(is-null(::api/next-page-url({next: null})))
     assert(is-null(::api/next-page-url({next: "   "})))
 
-    assert-eq("?limit=20&offset=20", ::api/next-query-string("https://api.merklescience.com/api/v4.2/alerts/?limit=20&offset=20"))
+    assert-eq("?limit=20&offset=20", ::api/next-query-string("https://api.merklescience.com/api/v4.2/addresses/alerts/?limit=20&offset=20"))
     assert-eq("?page=2&status=open", ::api/next-query-string("http://evil.example/steal?page=2&status=open#top"))
-    assert-eq("", ::api/next-query-string("https://api.merklescience.com/api/v4.2/alerts/"))
+    assert-eq("", ::api/next-query-string("https://api.merklescience.com/api/v4.2/addresses/alerts/"))
     assert-eq("", ::api/next-query-string(null))
 }
 

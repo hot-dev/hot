@@ -4,7 +4,8 @@ meta {
     Alloy Entities, Documents, and Reviews (API v1): retrieve person and
     business entities (`GET /entities/{entityToken}`,
     `GET /entities/persons/{entityToken}`,
-    `GET /entities/businesses/{entityToken}`), inspect entity evaluations,
+    `GET /entities/businesses/{entityToken}`), fetch one entity evaluation
+    (`GET /entities/{entityToken}/evaluations/{evaluationToken}`),
     list and describe entity documents (`GET /entities/{entityToken}/documents`,
     `POST /entities/{entityToken}/documents`), and list entity reviews
     (`GET /entities/{entityToken}/reviews`).
@@ -110,36 +111,6 @@ fn
 // ---------------------------------------------------------------------------
 // Entity evaluations
 // ---------------------------------------------------------------------------
-
-list-entity-evaluations
-meta {
-    doc: """
-    `GET /entities/{entityToken}/evaluations` — List evaluations associated
-    with an entity. Accepts optional query `params`.
-
-    For looking up a single evaluation tied to an entity, see
-    `get-entity-evaluation` (`GET /entities/{entityToken}/evaluations/{evaluationToken}`).
-
-    **Example**
-
-    ```hot
-    evals ::alloy::entities/list-entity-evaluations("P-pcxJQPzEJ4v54RmUS6RW")
-    ```
-    """
-}
-fn
-(entity-token: Str): Any {
-  list-entity-evaluations(entity-token, {}, {})
-},
-(entity-token: Str, params: Map): Any {
-  list-entity-evaluations(entity-token, params, {})
-},
-(entity-token: Str, params: Map, opts: Map): Any {
-  cond {
-    not(is-non-blank(entity-token)) => { err("alloy: entity-token must be a non-blank string") }
-    => { ::api/send("GET", `/entities/${seg(trim(entity-token))}/evaluations`, params, null, opts) }
-  }
-}
 
 get-entity-evaluation
 meta {

@@ -22,8 +22,9 @@ UTF8_SIG "3a1cd579a30b8b24d1c3c0dfef7bfbce4a7a0542acfab07e3f3bc43555edeb5b"
 RAW_BYTES_HEX "7b226576656e74223a22a0ff227d"
 RAW_BYTES_SIG "dc07d1452babd8b09cddb97328ec4af8dbb54f6d1bdb97e2d2d5b29ea4903dab"
 
+// The documented SEON-Signature form: `t` timestamp plus `sig` entries.
 sig-header fn (ts: Int | Str, sig: Str): Str {
-  `t=${ts},kid=key_1,v1=${sig}`
+  `t=${ts},sig=${sig}`
 }
 
 // ============================================================================
@@ -32,15 +33,20 @@ sig-header fn (ts: Int | Str, sig: Str): Str {
 
 test-parse-signature-header
 meta ["test"] fn () {
-  p ::webhooks/parse-signature-header(`kid=key_1, t=${TS}, v1=${TXN_SIG}, v1=${TXN_SIG_KEY2}, ignored=foo`)
+  p ::webhooks/parse-signature-header(`kid=key_1, t=${TS}, sig=${TXN_SIG}, sig=${TXN_SIG_KEY2}, other=foo`)
   assert-eq("1735689600", p.t)
-  assert-eq("key_1", p.kid)
-  assert-eq([TXN_SIG, TXN_SIG_KEY2], p.v1)
+  assert-eq([TXN_SIG, TXN_SIG_KEY2], p.sigs)
+  assert-eq({kid: "key_1", t: "1735689600", other: "foo"}, p.parts, "non-sig entries kept as parts")
+
+  // `v1` entries are accepted as signatures alongside `sig`.
+  mixed ::webhooks/parse-signature-header(`t=${TS},sig=${TXN_SIG},v1=${TXN_SIG_KEY2}`)
+  assert-eq([TXN_SIG, TXN_SIG_KEY2], mixed.sigs)
+  assert-eq({t: "1735689600"}, mixed.parts)
 
   empty ::webhooks/parse-signature-header("malformed")
   assert-eq("", empty.t)
-  assert(is-null(empty.kid))
-  assert-eq([], empty.v1)
+  assert-eq([], empty.sigs)
+  assert-eq({}, empty.parts)
 }
 
 test-sign-payload-matches-python-vectors
@@ -75,9 +81,18 @@ meta ["test"] fn () {
   assert(not(::webhooks/verify-signature-at(hdr, TXN_BODY, SECRET, -1, TS)), "negative tolerance fails closed")
 }
 
+test-verify-signature-at-documented-sig-form
+meta ["test"] fn () {
+  // Header shaped as SEON's reference verifier parses it: t, key ID, sig.
+  assert(::webhooks/verify-signature-at(`t=${TS},kid=key_1,sig=${TXN_SIG}`, TXN_BODY, SECRET, 300, TS), "t,kid,sig verifies")
+  assert(::webhooks/verify-signature-at(`sig=${PING_SIG},t=${TS}`, PING_BODY, SECRET, 300, TS), "entry order does not matter")
+  assert(::webhooks/verify-signature-at(`t=${TS},v1=${TXN_SIG}`, TXN_BODY, SECRET, 300, TS), "v1 entry still accepted")
+  assert(not(::webhooks/verify-signature-at(`t=${TS},kid=${TXN_SIG}`, TXN_BODY, SECRET, 300, TS)), "signature under a non-signature key rejected")
+}
+
 test-verify-signature-at-key-rotation
 meta ["test"] fn () {
-  rotated `t=${TS},kid=key_2,v1=${TXN_SIG},v1=${TXN_SIG_KEY2}`
+  rotated `t=${TS},kid=key_2,sig=${TXN_SIG},sig=${TXN_SIG_KEY2}`
   assert(::webhooks/verify-signature-at(rotated, TXN_BODY, SECRET, 300, TS), "old key verifies")
   assert(::webhooks/verify-signature-at(rotated, TXN_BODY, SECRET_2, 300, TS), "new key verifies")
   assert(not(::webhooks/verify-signature-at(rotated, TXN_BODY, "wrong_secret", 300, TS)), "unrelated key rejected")
@@ -92,9 +107,9 @@ meta ["test"] fn () {
   assert(not(::webhooks/verify-signature-at(sig-header(TS, replace(TXN_SIG, "778d", "778e")), TXN_BODY, SECRET, 300, TS)), "tampered signature rejected")
   assert(not(::webhooks/verify-signature-at(hdr, TXN_BODY, "other_secret", 300, TS)), "wrong secret rejected")
   assert(not(::webhooks/verify-signature-at("", TXN_BODY, SECRET, 300, TS)), "empty header rejected")
-  assert(not(::webhooks/verify-signature-at(`kid=k1,v1=${TXN_SIG}`, TXN_BODY, SECRET, 300, TS)), "missing timestamp rejected")
-  assert(not(::webhooks/verify-signature-at(`t=abc,v1=${TXN_SIG}`, TXN_BODY, SECRET, 300, TS)), "non-numeric timestamp rejected")
-  assert(not(::webhooks/verify-signature-at(`t=${TS},kid=k1`, TXN_BODY, SECRET, 300, TS)), "missing v1 rejected")
+  assert(not(::webhooks/verify-signature-at(`kid=k1,sig=${TXN_SIG}`, TXN_BODY, SECRET, 300, TS)), "missing timestamp rejected")
+  assert(not(::webhooks/verify-signature-at(`t=abc,sig=${TXN_SIG}`, TXN_BODY, SECRET, 300, TS)), "non-numeric timestamp rejected")
+  assert(not(::webhooks/verify-signature-at(`t=${TS},kid=k1`, TXN_BODY, SECRET, 300, TS)), "missing sig rejected")
 
   // Empty secret MUST fail closed even if caller passes HMAC computed with "".
   forged ::hot::hmac/hmac-sha256("", `${TS}.${TXN_BODY}`)
@@ -139,6 +154,11 @@ meta ["test"] fn () {
   assert(not(::webhooks/verify-request(stale-req, SECRET, 300)), "old vector rejected against current wall clock")
   assert(::webhooks/verify-request(stale-req, SECRET, 0), "tolerance 0 accepts old vector")
   assert(not(::webhooks/verify-request(req, "")), "empty explicit secret fails closed")
+
+  // SEON sends unsigned deliveries when no signing key is set up; they are rejected.
+  unsigned-ping {headers: {"Request-Id": "req_ping_2"}, body-raw: PING_BODY}
+  assert(not(::webhooks/verify-request(unsigned-ping, SECRET)), "unsigned delivery rejected")
+  assert(is-err(::webhooks/construct-event(unsigned-ping, SECRET)), "unsigned delivery errs in construct-event")
 }
 
 // ============================================================================

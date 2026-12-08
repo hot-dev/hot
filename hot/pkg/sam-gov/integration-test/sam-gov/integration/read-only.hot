@@ -19,6 +19,8 @@ fn () {
             exclusions ::sam/search-exclusions({classification: "Firm", size: 2})
             assert(gte(exclusions.total-records, 0), "exclusions returns total-records")
             assert(lte(length(exclusions.results), 2), "exclusions honors size")
+            assert(gt(length(exclusions.results), 0), "firm exclusions returns at least one record")
+            assert(is-some(first(exclusions.results).name), "exclusion has a name")
 
             entities ::sam/search-entities({registrationStatus: "A", size: 2})
             assert(gt(length(entities.entities), 0), "active entities returns at least one record")

@@ -1055,27 +1055,31 @@ extract-items
 meta {
     doc: """
     Extract the item vector from an Alloy list response body: returns `body`
-    when it is already a `Vec`, `body[items-key]` when `body` is a `Map` with
-    that key, falls back to `body.data`, or returns `[]` when absent. Exposed
-    for testing.
+    when it is already a `Vec`, `body._embedded[items-key]` (the documented
+    HAL envelope, e.g. `_embedded.evaluations` for
+    `GET /batches/{batch_token}/evaluations`), or `body[items-key]` when
+    `body` is a `Map` with that key; returns `[]` when absent. Exposed for
+    testing.
 
     **Example**
 
     ```hot
+    ::alloy::api/extract-items({_embedded: {evaluations: [{evaluation_token: "S-1"}]}}, "evaluations")
+    // [{evaluation_token: "S-1"}]
     ::alloy::api/extract-items([{evaluation_token: "S-1"}], null)  // [{evaluation_token: "S-1"}]
-    ::alloy::api/extract-items({data: [{id: "1"}]}, "data")  // [{id: "1"}]
     ```
     """
 }
 fn (body: Any, items-key: Str?): Vec {
   cond {
     is-vec(body) => { body }
-    is-map(body) => {
-      from-key if(is-some(items-key), get(body, items-key), null)
-      from-data get(body, "data")
+    and(is-map(body), is-some(items-key)) => {
+      embedded get(body, "_embedded")
+      from-embedded if(is-map(embedded), get(embedded, items-key), null)
+      from-key get(body, items-key)
       cond {
+        is-vec(from-embedded) => { from-embedded }
         is-vec(from-key) => { from-key }
-        is-vec(from-data) => { from-data }
         => { [] }
       }
     }
@@ -1083,40 +1087,35 @@ fn (body: Any, items-key: Str?): Vec {
   }
 }
 
+has-link
+meta {no-doc: true}
+fn (link: Any): Bool {
+  href if(is-map(link), get(link, "href"), link)
+  and(is-str(href), not(is-empty(trim(or(href, "")))))
+}
+
 next-page
 meta {
     doc: """
     Compute the next page number from an Alloy paginated response, or `null`
-    when there are no more pages. Checks `has_more`, `next_page`, and
-    `total_pages` when `response` is a `Map`, or advances when a bare `Vec`
-    page is full (`items-count >= per-page`). Exposed for testing.
+    when there are no more pages. Alloy list responses carry HAL `_links`
+    (`self`, `next`, `prev`, each `{href}`); a `_links.next` link with a
+    non-blank `href` means another page exists, so the result is
+    `current-page + 1`. Anything else (no `_links`, no `next`, or a bare
+    `Vec`) returns `null`. Exposed for testing.
 
     **Example**
 
     ```hot
-    ::alloy::api/next-page({has_more: true}, 1, 50, 50)  // 2
-    ::alloy::api/next-page({has_more: false}, 2, 50, 10)  // null
+    ::alloy::api/next-page({_links: {self: {href: "/v1/batches/B-1/evaluations?page=1"}, next: {href: "/v1/batches/B-1/evaluations?page=2"}}}, 1)  // 2
+    ::alloy::api/next-page({_links: {self: {href: "/v1/batches/B-1/evaluations?page=2"}}}, 2)  // null
     ```
     """
 }
-fn (response: Any, current-page: Int, per-page: Int, items-count: Int): Int? {
+fn (response: Any, current-page: Int): Int? {
+  links if(is-map(response), get(response, "_links"), null)
   cond {
-    is-map(response) => {
-      has-more get(response, "has_more")
-      explicit-next parse-int(get(response, "next_page"))
-      total-pages parse-int(get(response, "total_pages"))
-      cond {
-        eq(has-more, false) => { null }
-        eq(has-more, true) => { add(current-page, 1) }
-        and(is-some(explicit-next), gt(explicit-next, current-page)) => { explicit-next }
-        is-some(total-pages) => { if(lt(current-page, total-pages), add(current-page, 1), null) }
-        => { null }
-      }
-    }
-
-    and(is-vec(response), gt(per-page, 0), gte(items-count, per-page)) => {
-      add(current-page, 1)
-    }
+    and(is-map(links), has-link(get(links, "next"))) => { add(current-page, 1) }
     => { null }
   }
 }
@@ -1125,12 +1124,17 @@ list-page
 meta {
     doc: """
     GET one page of a paginated Alloy list endpoint (`path` relative to `/v1`),
-    returning `{items, page, per-page, next-page, total-count, body}`.
+    returning `{items, page, per-page, next-page, body}`. `items` comes from
+    `_embedded[items-key]` (see `extract-items`), `page` and `per-page` from
+    the response's `page` / `per_page` when present (else the request's), and
+    `next-page` from `_links.next` (see `next-page`). `params` are sent as
+    the query string unchanged (Alloy's batch evaluations default is
+    `per_page` 1000 when omitted).
 
     **Example**
 
     ```hot
-    res ::alloy::api/list-page("/batches/B-123/evaluations", {page: 1, per_page: 50}, "data", {})
+    res ::alloy::api/list-page("/batches/B-123/evaluations", {page: 1, per_page: 50}, "evaluations", {})
     res.items
     ```
     """
@@ -1140,20 +1144,20 @@ fn
   list-page(path, params, items-key, {})
 },
 (path: Str, params: Map, items-key: Str?, options: Map): Map {
-  page-num or(parse-int(get(params, "page")), 1)
-  per-page or(parse-int(get(params, "per_page")), DEFAULT_PER_PAGE)
+  req-page or(parse-int(get(params, "page")), 1)
+  req-per-page or(parse-int(get(params, "per_page")), DEFAULT_PER_PAGE)
   body send("GET", path, params, null, options)
   cond {
     is-err(body) => { body }
     => {
       items extract-items(body, items-key)
-      total if(is-map(body), or(parse-int(get(body, "total_count")), parse-int(get(body, "total"))), null)
+      page-num if(is-map(body), or(parse-int(get(body, "page")), req-page), req-page)
+      per-page if(is-map(body), or(parse-int(get(body, "per_page")), req-per-page), req-per-page)
       {
         items: items,
         page: page-num,
         per-page: per-page,
-        next-page: next-page(body, page-num, per-page, length(items)),
-        total-count: total,
+        next-page: next-page(body, page-num),
         body: body
       }
     }
@@ -1213,13 +1217,14 @@ collect
 meta {
     doc: """
     Collect up to `limit` items from a paginated Alloy list endpoint (`path`
-    relative to `/v1`) using `page` and `per_page` query parameters. Validates
-    credentials once up front before fetching pages.
+    relative to `/v1`) using `page` and `per_page` query parameters, reading
+    each page's items from `_embedded[items-key]` and following `_links.next`.
+    Validates credentials once up front before fetching pages.
 
     **Example**
 
     ```hot
-    items ::alloy::api/collect("/batches/B-123/evaluations", {per_page: 100}, "data", 500, {})
+    items ::alloy::api/collect("/batches/B-123/evaluations", {per_page: 100}, "evaluations", 500, {})
     length(items)
     ```
     """
@@ -1249,7 +1254,7 @@ fn
             items extract-items(body, items-key)
             {
               items: items,
-              next-page: next-page(body, page-num, per-page, length(items))
+              next-page: next-page(body, page-num)
             }
           }
         }

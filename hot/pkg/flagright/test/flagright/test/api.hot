@@ -14,6 +14,7 @@ HttpResponse ::hot::http/HttpResponse
 test-regions-and-region-url
 meta ["test"] fn () {
     assert-eq("https://sandbox.api.flagright.com", ::api/region-url("sandbox"))
+    assert-eq("https://sandbox-asia-1.api.flagright.com", ::api/region-url("sandbox-asia-1"))
     assert-eq("https://us-1.api.flagright.com", ::api/region-url("us-1"))
     assert-eq("https://eu-1.api.flagright.com", ::api/region-url(" EU-1 "))
     assert-eq("https://eu-2.api.flagright.com", ::api/region-url("eu-2"))
@@ -322,36 +323,44 @@ fake-batch-fetch fn (p: Int, size: Int): Map {
     }
 }
 
-fake-cases-fetch fn (p: Int, size: Int): Map {
+// Models the documented `GET /management/cases` response: cursor `start` in,
+// `{items, next, hasNext, prev, hasPrev, count, pageSize, last}` out.
+fake-cases-fetch fn (start: Str?, size: Int): Map {
     cond {
-        eq(p, 1) => { {data: [{caseId: "C-1"}, {caseId: "C-2"}], total: 3, page: 1, pageSize: size} }
-        eq(p, 2) => { {data: [{caseId: "C-3"}], total: 3, page: 2, pageSize: size} }
-        => { {data: [], total: 3, page: p, pageSize: size} }
+        is-null(start) => { {items: [{caseId: "C-1"}, {caseId: "C-2"}], next: "cur_2", hasNext: true, hasPrev: false, count: 3, pageSize: size, last: "cur_2"} }
+        eq(start, "cur_2") => { {items: [{caseId: "C-3"}], prev: "cur_1", hasNext: false, hasPrev: true, count: 3, pageSize: size, last: "cur_2"} }
+        => { {items: [], hasNext: false, count: 3, pageSize: size} }
     }
 }
 
 fake-no-total-fetch fn (p: Int, size: Int): Map {
     cond {
-        eq(p, 1) => { {data: [{id: "a"}, {id: "b"}]} }
-        eq(p, 2) => { {data: [{id: "c"}]} }
-        => { {data: []} }
+        eq(p, 1) => { {transactions: [{id: "a"}, {id: "b"}]} }
+        eq(p, 2) => { {transactions: [{id: "c"}]} }
+        => { {transactions: []} }
     }
 }
 
 test-pagination-helpers
 meta ["test"] fn () {
     assert-eq([{transactionId: "t1"}], ::api/page-items({transactions: [{transactionId: "t1"}], totalCount: 1}, "transactions"))
-    assert-eq([{caseId: "C-1"}], ::api/page-items({data: [{caseId: "C-1"}], total: 1}, "cases"))
-    assert-eq([], ::api/page-items(null, "data"))
+    assert-eq([{caseId: "C-1"}], ::api/page-items({items: [{caseId: "C-1"}], hasNext: false}, "items"))
+    assert-eq([], ::api/page-items({data: [{caseId: "C-1"}]}, "items"))
+    assert-eq([], ::api/page-items(null, "items"))
     assert-eq(42, ::api/page-total({totalCount: 42}))
-    assert-eq(15, ::api/page-total({total: 15}))
     assert(is-null(::api/page-total({})))
+
+    assert-eq("cur_2", ::api/next-cursor({items: [1], next: "cur_2", hasNext: true}))
+    assert-eq("cur_2", ::api/next-cursor({items: [1], next: "cur_2"}))
+    assert(is-null(::api/next-cursor({items: [1], next: "cur_2", hasNext: false})), "hasNext false stops")
+    assert(is-null(::api/next-cursor({items: [1], hasNext: true})), "missing next stops")
+    assert(is-null(::api/next-cursor({items: [1], next: " ", hasNext: true})), "blank next stops")
 
     assert-eq(2, ::api/next-page({transactions: [1, 2], totalCount: 5}, 1, 2, "transactions"))
     assert-eq(3, ::api/next-page({transactions: [3, 4], totalCount: 5}, 2, 2, "transactions"))
     assert(is-null(::api/next-page({transactions: [5], totalCount: 5}, 3, 2, "transactions")), "last page stops")
     assert(is-null(::api/next-page({transactions: [], totalCount: 5}, 4, 2, "transactions")), "empty page stops")
-    assert(is-null(::api/next-page({data: [1]}, 1, 2, "data")), "short page without total stops")
+    assert(is-null(::api/next-page({transactions: [1]}, 1, 2, "transactions")), "short page without total stops")
 }
 
 test-collect-pages-batch-cases-and-errors
@@ -364,12 +373,30 @@ meta ["test"] fn () {
 
     assert-eq([], ::api/collect-pages(fake-batch-fetch, 1, 2, 0, "transactions", []))
 
-    all-cases ::api/collect-pages(fake-cases-fetch, 1, 2, 50, "data", [])
-    assert-eq(["C-1", "C-2", "C-3"], map(all-cases, (c) { c.caseId }))
-
-    no-total ::api/collect-pages(fake-no-total-fetch, 1, 2, 50, "data", [])
+    no-total ::api/collect-pages(fake-no-total-fetch, 1, 2, 50, "transactions", [])
     assert-eq(["a", "b", "c"], map(no-total, (x) { x.id }))
 
-    failed ::api/collect-pages((p, s) { if(eq(p, 2), err("rate limited"), {data: [{id: "a"}], total: 5}) }, 1, 1, 10, "data", [])
+    failed ::api/collect-pages((p, s) { if(eq(p, 2), err("rate limited"), {transactions: [{id: "a"}], totalCount: 5}) }, 1, 1, 10, "transactions", [])
     assert(is-err(failed), "first error stops pagination and propagates")
+}
+
+test-collect-cursor-pages-follows-next
+meta ["test"] fn () {
+    all-cases ::api/collect-cursor-pages(fake-cases-fetch, null, 2, 50, "items", [], 0)
+    assert-eq(["C-1", "C-2", "C-3"], map(all-cases, (c) { c.caseId }))
+
+    capped ::api/collect-cursor-pages(fake-cases-fetch, null, 2, 1, "items", [], 0)
+    assert-eq(["C-1"], map(capped, (c) { c.caseId }))
+
+    resumed ::api/collect-cursor-pages(fake-cases-fetch, "cur_2", 2, 50, "items", [], 0)
+    assert-eq(["C-3"], map(resumed, (c) { c.caseId }))
+
+    assert-eq([], ::api/collect-cursor-pages(fake-cases-fetch, null, 2, 0, "items", [], 0))
+
+    // A cursor that never changes must not loop.
+    stuck ::api/collect-cursor-pages((start, size) { {items: [{id: "x"}], next: "same", hasNext: true} }, "same", 1, 50, "items", [], 0)
+    assert-eq(1, length(stuck))
+
+    failed ::api/collect-cursor-pages((start, size) { if(is-null(start), {items: [{id: "a"}], next: "c2", hasNext: true}, err("rate limited")) }, null, 1, 10, "items", [], 0)
+    assert(is-err(failed), "first error stops cursor pagination and propagates")
 }

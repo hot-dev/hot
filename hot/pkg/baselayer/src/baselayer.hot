@@ -8,7 +8,7 @@ meta {
 
     **Namespaces**
     - `::baselayer::searches` — business searches (`/searches`, `/searches/{id}`,
-      `/searches/{id}/pdf`), `parse-search`, corporate profiles
+      `/searches/{id}/export`), `parse-search`, corporate profiles
       (`/businesses/{id}`), standalone TIN checks (`/tin_verifications`),
       OFAC/PEP watchlists (`/ofac/searches`, `/pep/searches`), and portfolio
       monitoring (`/portfolio/items`, `/portfolio/groups`)
@@ -188,7 +188,6 @@ get-business ::baselayer::searches/get-business
 verify-tin ::baselayer::searches/verify-tin
 get-tin-verification ::baselayer::searches/get-tin-verification
 search-ofac ::baselayer::searches/search-ofac
-get-ofac-search ::baselayer::searches/get-ofac-search
 search-pep ::baselayer::searches/search-pep
 
 add-portfolio-item ::baselayer::searches/add-portfolio-item

@@ -160,9 +160,16 @@ meta ["test"] fn () {
 
   assert-eq({page_number: 1, page_size: 25}, ::mesh/list-customers-request({page_number: 1, page_size: 25, filter: null}).query)
 
-  mon ::mesh/update-customer-monitoring-request("cust-1", {is_monitored: true})
+  mon ::mesh/update-customer-monitoring-request("cust-1", {
+    entity_screening: {enabled: true, configuration_identifier: null}
+  })
   assert-eq("PATCH", mon.method)
   assert-eq("/v2/customers/cust-1/monitor", mon.path)
+  assert-eq({entity_screening: {enabled: true}}, mon.body)
+  mon-cfg ::mesh/update-customer-monitoring-request("cust-1", {
+    entity_screening: {enabled: false, configuration_identifier: "0f17930c-a4e6-4fef-b913-6a12ad5afd12"}
+  })
+  assert-eq({entity_screening: {enabled: false, configuration_identifier: "0f17930c-a4e6-4fef-b913-6a12ad5afd12"}}, mon-cfg.body)
 
   assert-eq("/v2/cases", ::mesh/list-cases-request({page_number: 2, page_size: 10}).path)
   assert-eq("/v2/cases/case-1", ::mesh/get-case-request("case-1").path)
@@ -189,7 +196,13 @@ meta ["test"] fn () {
 
   assert-eq("/v3/transactions/tx-1", ::mesh/get-transaction-request("tx-1").path)
   assert-eq("/v3/transactions", ::mesh/list-transactions-request({page_number: 1}).path)
-  assert-eq("/v3/transactions/tx-1/review", ::mesh/review-transaction-request("tx-1", {decision: "RELEASE"}).path)
+  rev ::mesh/review-transaction-request("tx-1", {review_decision: "RELEASE"})
+  assert-eq("POST", rev.method)
+  assert-eq("/v3/transactions/review", rev.path)
+  assert-eq({transaction_identifier: "tx-1"}, rev.query)
+  assert-eq({review_decision: "RELEASE"}, rev.body)
+  assert-eq("?transaction_identifier=tx%2F1", ::complyadvantage::api/query-string(::mesh/review-transaction-request("tx/1", {review_decision: "REJECT"}).query))
+  assert(is-err(::mesh/review-transaction-request(" ", {review_decision: "REJECT"})))
   assert(is-err(::mesh/get-transaction-request("")))
 }
 

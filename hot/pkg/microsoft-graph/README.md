@@ -130,7 +130,7 @@ Minted tokens are cached in the run's execution context with `::hot::ctx/set-sec
 
 ## Permissions and admin consent
 
-Graph permissions are either **delegated** (the app acts as the signed-in user, limited to what they can see) or **application** (app-only, tenant-wide). `User.Read`, `Files.Read`, `Files.ReadWrite` and, in most tenants, `Files.Read.All` and `Sites.Read.All` delegated permissions can be consented by users. **Every application permission needs a tenant admin's consent**, as do `Sites.Selected`, `Sites.FullControl.All` and the other `*.Selected` scopes. For directory lifecycle and audit queries, grant `User.Read.All` (plus `User-LifeCycleInfo.Read.All` when selecting `employeeLeaveDateTime`), `GroupMember.Read.All` or `Group.Read.All`, `RoleManagement.Read.Directory`, and `AuditLog.Read.All` (or `Directory.Read.All`). For least-privilege app-only access to SharePoint, see [`Sites.Selected`](../microsoft-sharepoint/README.md#least-privilege-app-only-access).
+Graph permissions are either **delegated** (the app acts as the signed-in user, limited to what they can see) or **application** (app-only, tenant-wide). `User.Read`, `Files.Read`, `Files.ReadWrite` and, in most tenants, `Files.Read.All` and `Sites.Read.All` delegated permissions can be consented by users. **Every application permission needs a tenant admin's consent**, as do `Sites.Selected`, `Sites.FullControl.All` and the other `*.Selected` scopes. For directory lifecycle and audit queries, grant `User.Read.All` (plus `User-LifeCycleInfo.Read.All` when selecting `employeeLeaveDateTime`); `GroupMember.ReadBasic.All` (or `GroupMember.Read.All`, `Group.Read.All`) for group members; `Directory.Read.All` for `list-member-of` app-only (the only application permission Graph lists for another user's `memberOf`; delegated, `User.Read.All` is enough); `RoleManagement.Read.Directory`; and `AuditLog.Read.All` for `list-audits` (or `Directory.Read.All`), but **both** `AuditLog.Read.All` and `Directory.Read.All` for `get-audit`. For least-privilege app-only access to SharePoint, see [`Sites.Selected`](../microsoft-sharepoint/README.md#least-privilege-app-only-access).
 
 ## Test tenants
 
@@ -176,13 +176,13 @@ response ::api/request("GET", ::api/with-query("/me/drive", {select: "id,quota"}
 
 **`::microsoft::graph::subscriptions`**: `create-subscription`, `get-subscription`, `list-subscriptions`, `renew-subscription`, `reauthorize-subscription`, `delete-subscription`, `max-expiration-minutes`, `expiration-for`, `build-subscription`, `validation-response`, `validation-token`, `accepted`, `parse-notifications`, `verify-notifications`, `change-notifications`, `lifecycle-notifications`, `needs-reauthorization`, `needs-resync`.
 
-**`::microsoft::graph::users`**: `USER_SELECT`, `USER_LIFECYCLE_SELECT`, `me`, `get-user`, `list-users`, `user-path`, `delta-users`, `delta-users-path`, `parse-delta-page`, `is-removed`, `collect-delta-users`, `list-member-of`, `member-of-path`, `list-groups`, `group-path`, `list-group-members`, `group-members-path`, `list-directory-roles`, `directory-role-path`, `list-role-members`, `role-members-path`.
+**`::microsoft::graph::users`**: `USER_SELECT`, `USER_LIFECYCLE_SELECT`, `me`, `get-user`, `list-users`, `user-path`, `delta-users`, `delta-users-path`, `parse-delta-page`, `is-removed`, `collect-delta-users`, `list-member-of`, `member-of-path`, `with-advanced-query`, `list-groups`, `group-path`, `list-group-members`, `group-members-path`, `list-directory-roles`, `directory-role-path`, `list-role-members`, `role-members-path`.
 
 **`::microsoft::graph::directory-audits`**: `list-audits`, `list-audits-since`, `get-audit`, `audit-path`, `audits-filter`, `build-audits-query`, `summarize-audit`.
 
 ## OData queries and paging
 
-Pass OData options by their short names: `select`, `expand`, `filter`, `orderby`, `top`, `skip`, `search`, `count` (or the `$` forms). Vec values are comma-joined, `$search` values are double-quoted, and values are percent-encoded per RFC 3986 (`%20`, never `+`). `search` and `count` add `ConsistencyLevel: eventual`, on every page, as Graph's advanced directory queries require.
+Pass OData options by their short names: `select`, `expand`, `filter`, `orderby`, `top`, `skip`, `search`, `count` (or the `$` forms). Vec values are comma-joined, `$search` values are double-quoted, and values are percent-encoded per RFC 3986 (`%20`, never `+`). `search` and `count` add `ConsistencyLevel: eventual`, on every page, as Graph's advanced directory queries require. A plain `filter` keeps default consistency, except where Graph accepts a filter only as an advanced query: `list-member-of` adds `$count=true` (and so the header) for a `filter` or `orderby`, `list-groups` does so when `filter` and `orderby` are combined, and `list-group-members` always does (Graph supports its query parameters, the default `$top=999` included, only as advanced queries), unless you pass `expand`, which advanced queries do not support; for other advanced filters (`ne`, `not`, `endswith`, ...) pass `count: true` yourself.
 
 `fetch-page(path, opts, next-link)` returns a `Page` (`items`, `next-link`, `delta-link`, `count`, `response`); `collect-pages(path, opts, limit)` follows `@odata.nextLink` to the end or to `limit`.
 
@@ -282,9 +282,10 @@ Tokens, secrets, private keys and `clientState` are never logged or put in error
 
 - National clouds need their own app registration, and tokens are not interchangeable between clouds; personal Microsoft accounts only exist in the global cloud.
 - App-only tokens have no `/me`: address users by id or user principal name.
-- Directory delta tokens (`/users/delta`) expire after 7 days of inactivity (`410 Gone` / `syncStateNotFound`): restart with `cursor: null` to re-establish a baseline. Treat `@odata.deltaLink` as an opaque URL.
+- Directory delta tokens (`/users/delta`) expire after 7 days of inactivity (`410 Gone` / `syncStateNotFound`): restart with `cursor: null` to re-establish a baseline. Treat `@odata.deltaLink` as an opaque URL. Users delta supports `$select` and only an id filter (`id eq '...'`, up to 50 ids joined with `or`); it has no `$top`, `$orderby` or `$expand`, and `delta-users` returns an Err if you pass `top`, `orderby` or `expand`.
 - `GET /directoryRoles` and `GET /directoryRoles/{id}/members` do not support `$top` in Microsoft Graph v1.0, and `GET /auditLogs/directoryAudits/{id}` does not accept OData query parameters.
-- `$search` and `$count` on directory objects need `ConsistencyLevel: eventual` (added automatically); `$filter` support varies by resource.
+- `$search` and `$count` on directory objects need `ConsistencyLevel: eventual` (added automatically); `$filter` support varies by resource (see [OData queries and paging](#odata-queries-and-paging) for the calls that add `$count=true` for you).
+- `GET /groups/{id}/members` in v1.0 does not list service principals (a known Graph issue); use the beta endpoint or `/groups/{id}?$expand=members` if you need them.
 - Hot's HTTP client caps each response at `http.max-response-bytes` (16 MiB by default); the OneDrive package handles large downloads with Range requests.
 - No Microsoft sales contract is needed: Graph is included with Microsoft 365 / Entra ID. Some APIs (Teams export, some security APIs) are metered or licensed separately and are not wrapped here.
 
