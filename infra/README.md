@@ -101,7 +101,7 @@ Implemented:
     `settings`, or in the operator secret if it carries a credential;
   - what the bundle sets: isolation, private networking, queue and log options,
     hosts, URLs, and ports, the database and its schema, row-level security, the
-    store type, task and box sizing, worker threads, storage, client-address
+    store type, task and box sizing, storage, client-address
     handling, and the models path. That includes `HOT_API_KNOWN_HOSTS`, `HOT_APP`,
     `HOT_APP_PORT`, `HOT_API`, `HOT_API_PORT`, `HOT_DB`, `HOT_DB_SCHEMA`,
     `HOT_DB_RLS_ENFORCE`, `HOT_RLS_ENFORCE`, `HOT_STORE_TYPE`,
@@ -110,6 +110,10 @@ Implemented:
     `HOT_WORKER_DB_MAX_CONNECTIONS` on a scalable installation; and
     `HOT_REDIS_AUTH` and `HOT_REDIS_CA_CERT` on managed Valkey on GCP. `HOT_APP`,
     `HOT_API`, and `HOT_DB` each take JSON that replaces a whole section.
+    `HOT_WORKER_THREADS` (1–256), `HOT_WORKER_VM_CONCURRENCY` (`auto` or
+    1–256), and `HOT_ENGINE_THREADS` (1–64) may be tuned in `settings` for
+    I/O-bound workloads; Hot's container memory limit still caps concurrent runs
+    on each worker host.
 
   `HOT_NETWORK_ALLOW_CIDRS` and `HOT_NETWORK_DENY_CIDRS` take addresses and
   prefix-form networks, not netmasks or IPv6 zones. The operator's deny entries

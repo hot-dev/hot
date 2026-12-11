@@ -47,6 +47,7 @@ pub struct DerivedContainerConcurrency {
 pub fn derive_worker_vm_concurrency(conf: &Val, requested: usize) -> DerivedConcurrency {
     let requested = requested.max(1);
     let shared_process = conf.get_bool_or_default("worker.shared-process", false);
+    let cpu_limit = effective_cpu_parallelism(shared_process).max(1);
     let memory_limit_mb = detected_memory_limit_mb();
     let vm_memory_mb = conf.get_int_or_default("worker.vm-memory-mb", 256).max(1) as u64;
     let reserved_memory_mb = conf
@@ -61,23 +62,21 @@ pub fn derive_worker_vm_concurrency(conf: &Val, requested: usize) -> DerivedConc
     });
 
     if let Some(explicit) = configured_usize(conf, "worker.vm-concurrency") {
-        let mut resolved = explicit.min(requested);
+        let mut resolved = explicit;
         if let Some(memory_limit) = memory_limit {
             resolved = resolved.min(memory_limit);
         }
 
         return DerivedConcurrency {
-            requested,
+            requested: explicit,
             resolved: resolved.max(1),
-            cpu_limit: requested,
+            cpu_limit,
             memory_limit,
             memory_limit_mb,
             explicit: true,
             shared_process,
         };
     }
-
-    let cpu_limit = effective_cpu_parallelism(shared_process).max(1);
 
     let mut resolved = requested.min(cpu_limit);
     if let Some(memory_limit) = memory_limit {
@@ -218,6 +217,7 @@ pub fn derive_postgres_pool_connections(conf: &Val) -> u32 {
     }
 
     let worker_budget = configured_usize(conf, "worker.threads")
+        .or_else(|| configured_usize(conf, "worker.vm-concurrency"))
         .map(|requested| derive_worker_vm_concurrency(conf, requested).resolved)
         .unwrap_or(0);
     let task_code_budget = if conf.get("task").is_some() {
@@ -262,6 +262,7 @@ pub fn derive_postgres_pool_min_connections(conf: &Val, max_connections: u32) ->
 /// pool, and a floor of 10 preserves prior behavior for default deployments.
 pub fn derive_sqlite_pool_connections(conf: &Val) -> u32 {
     let read_capacity = configured_usize(conf, "worker.threads")
+        .or_else(|| configured_usize(conf, "worker.vm-concurrency"))
         .map(|requested| derive_worker_vm_concurrency(conf, requested).resolved)
         .unwrap_or(0);
     let write_headroom = conf
@@ -418,18 +419,54 @@ mod tests {
     use crate::val;
 
     #[test]
-    fn explicit_worker_vm_concurrency_never_raises_requested_threads() {
+    fn explicit_worker_vm_concurrency_sets_target_within_memory_budget() {
+        let target = effective_cpu_parallelism(false).max(1) + 8;
         let conf = val!({
             "worker": {
-                "vm-concurrency": 8i64,
+                "vm-concurrency": target as i64,
                 "shared-process": false,
             },
         });
 
-        let budget = derive_worker_vm_concurrency(&conf, 4);
+        let budget = derive_worker_vm_concurrency(&conf, 2);
 
-        assert_eq!(budget.resolved, 4);
+        let expected = budget
+            .memory_limit
+            .map(|limit| target.min(limit))
+            .unwrap_or(target)
+            .max(1);
+        assert_eq!(budget.requested, target);
+        assert_eq!(budget.resolved, expected);
+        assert_eq!(budget.cpu_limit, effective_cpu_parallelism(false).max(1));
         assert!(budget.explicit);
+
+        let lowered = val!({
+            "worker": {
+                "vm-concurrency": 3i64,
+                "shared-process": false,
+            },
+        });
+        let lower_budget = derive_worker_vm_concurrency(&lowered, 8);
+        assert_eq!(lower_budget.resolved, 3);
+        assert!(lower_budget.explicit);
+    }
+
+    #[test]
+    fn postgres_pool_scales_with_explicit_worker_vm_concurrency() {
+        let conf = val!({
+            "worker": {
+                "threads": 2i64,
+                "vm-concurrency": 16i64,
+                "shared-process": false,
+            },
+            "db": {
+                "reserved-connections": 4i64,
+            },
+        });
+
+        let budget = derive_worker_vm_concurrency(&conf, 2);
+        let expected = (budget.resolved + 4).clamp(10, DEFAULT_DB_MAX_CONNECTIONS) as u32;
+        assert_eq!(derive_postgres_pool_connections(&conf), expected);
     }
 
     #[test]

@@ -509,6 +509,24 @@ def validate(document):
     if not re.fullmatch(r"[1-9][0-9]*", settings.get("HOT_MOVE_STORAGE_SKIP_FAILED", "1")):
         raise ValueError("settings entry HOT_MOVE_STORAGE_SKIP_FAILED must be a whole number of 1 or more, the count of "
                          "failed objects the last storage move reported; to clear it, remove its entry")
+    # Worker and engine concurrency overrides: let operators tune I/O-bound
+    # workers and in-VM parallel/pmap fan-out above the host's vCPU count while
+    # Hot's container memory budget still caps runs.
+    worker_threads_setting = settings.get("HOT_WORKER_THREADS")
+    if worker_threads_setting is not None and not (
+        re.fullmatch(r"[1-9][0-9]{0,2}", worker_threads_setting) and int(worker_threads_setting) <= 256
+    ):
+        raise ValueError("settings entry HOT_WORKER_THREADS must be a whole number from 1 to 256")
+    vm_concurrency_setting = settings.get("HOT_WORKER_VM_CONCURRENCY")
+    if vm_concurrency_setting is not None and vm_concurrency_setting.strip().lower() != "auto" and not (
+        re.fullmatch(r"[1-9][0-9]{0,2}", vm_concurrency_setting) and int(vm_concurrency_setting) <= 256
+    ):
+        raise ValueError("settings entry HOT_WORKER_VM_CONCURRENCY must be auto or a whole number from 1 to 256")
+    engine_threads_setting = settings.get("HOT_ENGINE_THREADS")
+    if engine_threads_setting is not None and not (
+        re.fullmatch(r"[1-9][0-9]?", engine_threads_setting) and int(engine_threads_setting) <= 64
+    ):
+        raise ValueError("settings entry HOT_ENGINE_THREADS must be a whole number from 1 to 64")
     if config["app_hostname"] == config["api_hostname"]:
         raise ValueError("App and API must have distinct hostnames")
     if set(config.get("storage", {})) != {"build", "file"}:
@@ -597,14 +615,27 @@ def allocations(config):
     return allocated, task_limits
 
 
+def default_worker_threads(config):
+    """Default worker loops per host: 1 on a shared single machine, or one per
+    vCPU on a scalable worker host. Operators may override HOT_WORKER_THREADS
+    in `settings` for I/O-bound workloads."""
+    size_name = config.get("size", "small")
+    return VM_VCPUS[size_name] if scalable(config) else 1
+
+
+def default_engine_threads(config):
+    """Default in-VM parallel/pmap threads per host: size's engine_threads on a
+    single machine, or one per vCPU on a scalable host. Operators may override
+    HOT_ENGINE_THREADS in `settings` for I/O-bound fan-out."""
+    size_name = config.get("size", "small")
+    return VM_VCPUS[size_name] if scalable(config) else SIZES[size_name]["engine_threads"]
+
+
 def common_environment(config):
     """What every Hot service is told, which `settings` may not change."""
     size_name = config.get("size", "small")
     size = SIZES[size_name]
     allocated, task_limits = allocations(config)
-    worker_threads, engine_threads = 1, size["engine_threads"]
-    if scalable(config):
-        worker_threads = engine_threads = VM_VCPUS[size_name]
     env = {
         "HOT_ENV": "production", "HOT_PRODUCT_EXPERIENCE": "self-host",
         "HOT_ENGINE_ISOLATION": "true", "HOT_NETWORK_ALLOW_PRIVATE": "false",
@@ -627,7 +658,6 @@ def common_environment(config):
         "HOT_TASK_CONTAINER_RESERVED_MEMORY_MB": str(task_limits.get("reserved_memory_mb", 512)),
         "HOT_TASK_CODE_MEMORY_PERCENT": str(task_limits.get("code_memory_percent", 50)),
         "HOT_TASK_WORKER_DISK_MB": str(task_limits["disk_mb"]), "HOT_BOX_ENABLED": "true",
-        "HOT_WORKER_THREADS": str(worker_threads), "HOT_ENGINE_THREADS": str(engine_threads),
         "HOT_BOX_BACKEND": "kata", "HOT_BOX_CONTAINERD_SOCKET": "/run/kata-containerd/containerd.sock",
         "HOT_BOX_VMM": "qemu",
     }
@@ -836,10 +866,20 @@ def render(document, manifest, data_root, secrets_root, s3_auth="identity", s3_s
     data_ready = {name: {"condition": "service_healthy"}
                   for name, local in (("postgres", pg_local), ("valkey", valkey_local)) if local}
     # Defaults operators may change in `settings`: accounts are by invitation
-    # (after the first administrator is bootstrapped) until they open sign-up.
-    defaults = {"HOT_APP_SIGNUP": "invite"}
+    # (after the first administrator is bootstrapped) until they open sign-up,
+    # and worker threads default to the size's count unless tuned for I/O-bound
+    # workloads (which also sets HOT_WORKER_VM_CONCURRENCY unless overridden, so
+    # `auto` does not silently clamp an explicit thread count back to vCPUs).
+    operator_settings = config.get("settings", {})
+    defaults = {
+        "HOT_APP_SIGNUP": "invite",
+        "HOT_WORKER_THREADS": str(default_worker_threads(config)),
+        "HOT_ENGINE_THREADS": str(default_engine_threads(config)),
+    }
+    if "HOT_WORKER_THREADS" in operator_settings and "HOT_WORKER_VM_CONCURRENCY" not in operator_settings:
+        defaults["HOT_WORKER_VM_CONCURRENCY"] = operator_settings["HOT_WORKER_THREADS"]
     for role in roles(config):
-        env, mounts = {**common_env, **defaults, **config.get("settings", {})}, []
+        env, mounts = {**common_env, **defaults, **operator_settings}, []
         if role in {"worker", "task-worker"}:
             # The operator's own deny entries stay, with the bundle's added.
             env["HOT_NETWORK_DENY_CIDRS"] = ",".join(deny)

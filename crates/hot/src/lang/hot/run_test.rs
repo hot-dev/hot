@@ -9022,6 +9022,28 @@ f(0)"#;
     }
 
     #[test]
+    fn pmap_runs_small_collections_in_parallel() {
+        // A 2-element collection with engine.threads=4 must still spawn
+        // parallel worker VMs (hitting parallel depth limit on recursion)
+        // rather than falling back to sequential `map`.
+        let conf = crate::val!({"engine": {"threads": 4i64}});
+        let doubled = compile_and_run_with_std_conf(
+            "::t ns\npmap([1, 2, 3], (x: Int): Int { mul(x, 2) })",
+            Some(conf.clone()),
+        )
+        .expect("small pmap succeeds");
+        assert_eq!(doubled, Val::vec(vec![Val::Int(2), Val::Int(4), Val::Int(6)]));
+
+        let rec = r#"::t ns
+f fn (n: Int): Int {
+    first(pmap([0, 1], (x) { if(eq(x, 0), f(add(n, 1)), x) }))
+}
+f(0)"#;
+        let text = run_text(rec, Some(conf));
+        assert!(text.contains("nested too deeply"), "{text}");
+    }
+
+    #[test]
     fn a_piped_call_resolves_as_a_direct_call_does() {
         // A pipe looked the function up its own way: it missed a namespace
         // function that shares a core name, and a local that shadows one.

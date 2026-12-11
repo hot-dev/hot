@@ -1974,8 +1974,10 @@ fn pmap_vec(
         return HotResult::Ok(Val::vec(vec![]));
     }
 
-    // For small collections, just use sequential map (halt-propagating).
-    if items.len() < thread_count * 2 {
+    // Only skip worker threads when there is nothing to parallelize.
+    // Callers using `pmap` for small I/O-bound batches (e.g. 2-3 HTTP/LLM calls)
+    // still expect concurrent execution up to `thread_count`.
+    if items.len() <= 1 || thread_count <= 1 {
         let onerr = match disposition {
             OnErrDisposition::Force => onerr_variant_val("Force"),
             OnErrDisposition::Preserve => onerr_variant_val("Preserve"),

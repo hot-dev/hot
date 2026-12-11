@@ -242,10 +242,62 @@ class RuntimeContract(unittest.TestCase):
         config = renderer.validate(example())
         for key, value in (("HOT_NETWORK_ALLOW_HOSTS", "leak:hunter2"), ("HOT_NETWORK_EGRESS_PROXY", "leak:hunter2"),
                            ("HOT_APP_SIGNUP", "leak:hunter2"), ("HOT_REDIS_AUTH", "leak:hunter2"),
-                           ("HOT_REDIS_CA_CERT", "leak:hunter2")):
+                           ("HOT_REDIS_CA_CERT", "leak:hunter2"), ("HOT_WORKER_THREADS", "leak:hunter2"),
+                           ("HOT_WORKER_VM_CONCURRENCY", "leak:hunter2"),
+                           ("HOT_ENGINE_THREADS", "leak:hunter2")):
             with self.assertRaisesRegex(ValueError, key) as refused:
                 renderer.validate(dict(config, settings={key: value}))
             self.assertNotIn("hunter2", str(refused.exception))
+
+    def test_worker_concurrency_settings_can_override_vcpu_defaults(self):
+        single = renderer.validate(example())
+        scalable, _ = self.scalable(["worker"])
+        for config, expected_default in ((single, "1"), (scalable, "2")):
+            default_env = renderer.render(config, manifest(), "/data", "/run/hot/secrets")["services"]["worker"]["environment"]
+            self.assertEqual(default_env["HOT_WORKER_THREADS"], expected_default)
+            self.assertNotIn("HOT_WORKER_VM_CONCURRENCY", default_env)
+
+            # Raising HOT_WORKER_THREADS also sets HOT_WORKER_VM_CONCURRENCY so
+            # auto does not silently clamp an explicit thread count back to vCPUs.
+            tuned = renderer.render(dict(config, settings={"HOT_WORKER_THREADS": "16"}),
+                                    manifest(), "/data", "/run/hot/secrets")["services"]["worker"]["environment"]
+            self.assertEqual(tuned["HOT_WORKER_THREADS"], "16")
+            self.assertEqual(tuned["HOT_WORKER_VM_CONCURRENCY"], "16")
+
+            # An explicit HOT_WORKER_VM_CONCURRENCY stays untouched beside HOT_WORKER_THREADS.
+            explicit_vm = renderer.render(dict(config, settings={"HOT_WORKER_THREADS": "16", "HOT_WORKER_VM_CONCURRENCY": "auto"}),
+                                          manifest(), "/data", "/run/hot/secrets")["services"]["worker"]["environment"]
+            self.assertEqual(explicit_vm["HOT_WORKER_THREADS"], "16")
+            self.assertEqual(explicit_vm["HOT_WORKER_VM_CONCURRENCY"], "auto")
+
+            # Setting HOT_WORKER_VM_CONCURRENCY alone leaves HOT_WORKER_THREADS at its default.
+            vm_only = renderer.render(dict(config, settings={"HOT_WORKER_VM_CONCURRENCY": "16"}),
+                                      manifest(), "/data", "/run/hot/secrets")["services"]["worker"]["environment"]
+            self.assertEqual(vm_only["HOT_WORKER_THREADS"], expected_default)
+            self.assertEqual(vm_only["HOT_WORKER_VM_CONCURRENCY"], "16")
+
+            # HOT_ENGINE_THREADS can also be raised for I/O-bound parallel/pmap fan-out.
+            engine_tuned = renderer.render(dict(config, settings={"HOT_ENGINE_THREADS": "8"}),
+                                           manifest(), "/data", "/run/hot/secrets")["services"]["worker"]["environment"]
+            self.assertEqual(engine_tuned["HOT_ENGINE_THREADS"], "8")
+
+        for good in ("1", "16", "256"):
+            renderer.validate(dict(single, settings={"HOT_WORKER_THREADS": good}))
+            renderer.validate(dict(single, settings={"HOT_WORKER_VM_CONCURRENCY": good}))
+        for good in ("1", "8", "64"):
+            renderer.validate(dict(single, settings={"HOT_ENGINE_THREADS": good}))
+        for good in ("auto", "AUTO", " auto "):
+            renderer.validate(dict(single, settings={"HOT_WORKER_VM_CONCURRENCY": good}))
+        for bad in ("", "0", "-1", "257", "016", "16 ", " 16", "16\n", "1.5", "abc"):
+            with self.subTest(key="HOT_WORKER_THREADS", value=bad), self.assertRaisesRegex(ValueError, "HOT_WORKER_THREADS"):
+                renderer.validate(dict(single, settings={"HOT_WORKER_THREADS": bad}))
+            with self.subTest(key="HOT_WORKER_VM_CONCURRENCY", value=bad), self.assertRaisesRegex(ValueError, "HOT_WORKER_VM_CONCURRENCY"):
+                renderer.validate(dict(single, settings={"HOT_WORKER_VM_CONCURRENCY": bad}))
+        for bad in ("", "0", "-1", "65", "08", "8 ", " 8", "8\n", "auto", "abc"):
+            with self.subTest(key="HOT_ENGINE_THREADS", value=bad), self.assertRaisesRegex(ValueError, "HOT_ENGINE_THREADS"):
+                renderer.validate(dict(single, settings={"HOT_ENGINE_THREADS": bad}))
+        with self.assertRaisesRegex(ValueError, "HOT_WORKER_THREADS"):
+            renderer.validate(dict(single, settings={"HOT_WORKER_THREADS": "auto"}))
 
     def test_the_egress_proxy_check_takes_a_bundled_address(self):
         # The operator secret bundle's copy may carry credentials, as Hot reads them.
