@@ -527,6 +527,17 @@ def validate(document):
         re.fullmatch(r"[1-9][0-9]?", engine_threads_setting) and int(engine_threads_setting) <= 64
     ):
         raise ValueError("settings entry HOT_ENGINE_THREADS must be a whole number from 1 to 64")
+    # A scalable instance's PostgreSQL pool is fixed, so the database's
+    # connection budget holds at the scaling maximums. Each worker loop's
+    # connection and Hot's reserved ones must fit it. The contract refuses the
+    # same values.
+    if scalable(config):
+        most = scalable_worker_concurrency_limit(config)
+        for key, value in (("HOT_WORKER_THREADS", worker_threads_setting),
+                           ("HOT_WORKER_VM_CONCURRENCY", vm_concurrency_setting)):
+            if value is not None and value.isdigit() and int(value) > most:
+                raise ValueError(f"settings entry {key} must be at most {most} on a scalable installation, "
+                                 "so each worker loop's connection fits the instance's PostgreSQL pool")
     if config["app_hostname"] == config["api_hostname"]:
         raise ValueError("App and API must have distinct hostnames")
     if set(config.get("storage", {})) != {"build", "file"}:
@@ -615,6 +626,17 @@ def allocations(config):
     return allocated, task_limits
 
 
+# PostgreSQL connections Hot keeps beside one for each worker loop
+# (hot.db.reserved-connections).
+DB_RESERVED_CONNECTIONS = 4
+
+
+def scalable_worker_concurrency_limit(config):
+    """The most worker loops a scalable instance's PostgreSQL pool has a
+    connection for, beside Hot's reserved ones."""
+    return int(config.get("db_pool", 20)) - DB_RESERVED_CONNECTIONS
+
+
 def default_worker_threads(config):
     """Default worker loops per host: 1 on a shared single machine, or one per
     vCPU on a scalable worker host. Operators may override HOT_WORKER_THREADS
@@ -663,8 +685,9 @@ def common_environment(config):
     }
     if scalable(config):
         # Each instance's PostgreSQL pool, so every role's maximum fits the
-        # database's connection budget.
-        env["HOT_WORKER_DB_MAX_CONNECTIONS"] = str(config.get("db_pool", 20))
+        # database's connection budget. Hot reads the pool's size from this
+        # name alone since 3.0.17.
+        env["HOT_DB_MAX_CONNECTIONS"] = str(config.get("db_pool", 20))
     return env
 
 

@@ -483,7 +483,7 @@ variable "installation" {
       "HOT_DB_RLS_ENFORCE", "HOT_RLS_ENFORCE", "HOT_STORE_TYPE",
       ], key) && !endswith(key, "_STORAGE_TYPE") && !endswith(key, "_STORAGE_PATH") && !endswith(key, "_FILE")
       && !strcontains(key, "_AWS_S3_") && !strcontains(key, "_GCS_") && !startswith(key, "HOT_NETWORK_CLIENT_IP_")
-      && (var.installation.preset != "scalable" || key != "HOT_WORKER_DB_MAX_CONNECTIONS")
+      && (var.installation.preset != "scalable" || key != "HOT_DB_MAX_CONNECTIONS")
     ])
     error_message = "settings cannot change what the runtime bundle sets: isolation, private networking, queue and log options, hosts, URLs, and ports, the database and its schema, row-level security, the store type, task and box sizing, storage, file names (NAME_FILE), and client-address handling."
   }
@@ -648,6 +648,18 @@ variable "installation" {
       can(regex("^[1-9][0-9]?$", value)) && try(tonumber(value) <= 64, false)
     ])
     error_message = "settings HOT_ENGINE_THREADS must be a whole number from 1 to 64."
+  }
+  validation {
+    # A scalable instance's PostgreSQL pool is 20 connections, so the
+    # database's connection budget holds at the scaling maximums. Each worker
+    # loop's connection and Hot's 4 reserved must fit it. The renderer refuses
+    # the same values (infra/runtime/render.py). try passes `auto`, and a value
+    # the rules above refuse.
+    condition = var.installation.preset != "scalable" || alltrue([
+      for key in ["HOT_WORKER_THREADS", "HOT_WORKER_VM_CONCURRENCY"] :
+      try(tonumber(lookup(var.installation.settings, key, "1")) <= 16, true)
+    ])
+    error_message = "settings HOT_WORKER_THREADS and HOT_WORKER_VM_CONCURRENCY must be at most 16 on a scalable installation, so each worker loop's connection fits the instance's PostgreSQL pool of 20."
   }
   validation {
     # Hot keeps calls forever on anything else, so the renderer refuses it.

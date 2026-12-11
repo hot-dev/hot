@@ -1949,6 +1949,14 @@ pub fn pmap(vm: &mut crate::lang::runtime::vm::VirtualMachine, args: &[Val]) -> 
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    /// Worker threads `pmap` has started from this thread, so a test can
+    /// tell a parallel run from a sequential one.
+    pub(crate) static PMAP_WORKERS_STARTED: std::cell::Cell<usize> =
+        const { std::cell::Cell::new(0) };
+}
+
 #[derive(Clone)]
 enum PmapHaltKind {
     Fail,
@@ -1974,10 +1982,15 @@ fn pmap_vec(
         return HotResult::Ok(Val::vec(vec![]));
     }
 
-    // Only skip worker threads when there is nothing to parallelize.
     // Callers using `pmap` for small I/O-bound batches (e.g. 2-3 HTTP/LLM calls)
-    // still expect concurrent execution up to `thread_count`.
-    if items.len() <= 1 || thread_count <= 1 {
+    // expect concurrent execution up to `thread_count`, so a run's own VM
+    // gives even two items their workers. Inside a `parallel` branch or
+    // another `pmap`'s worker, a collection under two chunks' worth stays
+    // sequential, as it was at every level before: a function that reaches
+    // itself through a small `pmap` would otherwise multiply threads, and
+    // their VMs, at each level of its recursion.
+    let nested_small = vm.parallel_depth() > 0 && items.len() < thread_count.saturating_mul(2);
+    if items.len() <= 1 || thread_count <= 1 || nested_small {
         let onerr = match disposition {
             OnErrDisposition::Force => onerr_variant_val("Force"),
             OnErrDisposition::Preserve => onerr_variant_val("Preserve"),
@@ -2051,8 +2064,14 @@ fn pmap_vec(
     let test_harness = crate::lang::hot::test::current_harness();
 
     // Store results with chunk index to preserve order. Each entry is
-    // (chunk_idx, values_produced_before_halt, optional halt).
-    type ChunkResult = (usize, Vec<Val>, Option<PmapHalt>);
+    // (chunk_idx, values_produced_before_halt, optional halt, what the
+    // worker changed in the run's context).
+    type ChunkResult = (
+        usize,
+        Vec<Val>,
+        Option<PmapHalt>,
+        crate::lang::runtime::vm::VmContextChanges,
+    );
     let results_mutex: StdArc<Mutex<Vec<ChunkResult>>> =
         StdArc::new(Mutex::new(Vec::with_capacity(thread_count)));
     let error_mutex: StdArc<Mutex<Option<String>>> = StdArc::new(Mutex::new(None));
@@ -2163,8 +2182,11 @@ fn pmap_vec(
                 }
             }
 
+            // The worker set context values, and marked secrets, on its own
+            // copy of the context. The parent takes them after the join.
+            let context_changes = task_vm.context_changes_since(&host_context_clone);
             let mut results = results_clone.lock();
-            results.push((chunk_idx, chunk_results, chunk_halt));
+            results.push((chunk_idx, chunk_results, chunk_halt, context_changes));
         };
 
         let handle = match thread::Builder::new()
@@ -2181,6 +2203,8 @@ fn pmap_vec(
             }
         };
 
+        #[cfg(test)]
+        PMAP_WORKERS_STARTED.with(|started| started.set(started.get() + 1));
         join_handles.push(handle);
     }
 
@@ -2197,9 +2221,13 @@ fn pmap_vec(
     // Sort chunks by input order, then walk in order to find the
     // lowest-index halt (if any). Propagate that halt on the parent VM.
     let mut all_results = std::mem::take(&mut *results_mutex.lock());
-    all_results.sort_by_key(|(idx, _, _)| *idx);
+    all_results.sort_by_key(|(idx, _, _, _)| *idx);
 
-    for (_, _values, halt) in &all_results {
+    // What a callback set with `::hot::ctx/set` or `set-secret` reaches the
+    // caller as it does from `map`: in input order, a later item's value over
+    // an earlier one's, and nothing from past the first halt.
+    for (_, _values, halt, context_changes) in &mut all_results {
+        vm.apply_context_changes(std::mem::take(context_changes));
         if let Some(h) = halt {
             match h.kind {
                 PmapHaltKind::Fail => {
@@ -2218,7 +2246,7 @@ fn pmap_vec(
 
     let flattened: Vec<Val> = all_results
         .into_iter()
-        .flat_map(|(_, chunk, _)| chunk)
+        .flat_map(|(_, chunk, _, _)| chunk)
         .collect();
     HotResult::Ok(Val::vec(flattened))
 }

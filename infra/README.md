@@ -107,13 +107,15 @@ Implemented:
     `HOT_DB_RLS_ENFORCE`, `HOT_RLS_ENFORCE`, `HOT_STORE_TYPE`,
     `HOT_STORE_MODELS_PATH`, `HOT_TASK_DATA_VOLUME_DIR`,
     `HOT_TASK_CONTAINER_RESERVED_MEMORY_MB`, and `HOT_TASK_CODE_MEMORY_PERCENT`;
-    `HOT_WORKER_DB_MAX_CONNECTIONS` on a scalable installation; and
+    `HOT_DB_MAX_CONNECTIONS` on a scalable installation; and
     `HOT_REDIS_AUTH` and `HOT_REDIS_CA_CERT` on managed Valkey on GCP. `HOT_APP`,
     `HOT_API`, and `HOT_DB` each take JSON that replaces a whole section.
     `HOT_WORKER_THREADS` (1–256), `HOT_WORKER_VM_CONCURRENCY` (`auto` or
     1–256), and `HOT_ENGINE_THREADS` (1–64) may be tuned in `settings` for
     I/O-bound workloads; Hot's container memory limit still caps concurrent runs
-    on each worker host.
+    on each worker host. On a scalable installation the two worker settings go
+    up to 16, so each worker loop's connection and Hot's 4 reserved fit the
+    instance's PostgreSQL pool of 20.
 
   `HOT_NETWORK_ALLOW_CIDRS` and `HOT_NETWORK_DENY_CIDRS` take addresses and
   prefix-form networks, not netmasks or IPv6 zones. The operator's deny entries

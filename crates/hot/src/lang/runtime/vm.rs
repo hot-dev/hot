@@ -294,6 +294,16 @@ pub struct CancellationState {
     pub data: Val,
 }
 
+/// What a worker VM changed in the run's context (`::hot::ctx`) after it was
+/// forked: the values it set, the keys it marked secret, and the defaults it
+/// filled in. See [`VirtualMachine::context_changes_since`].
+#[derive(Default)]
+pub(crate) struct VmContextChanges {
+    values: Vec<(String, Val)>,
+    secret_keys: Vec<String>,
+    default_hashes: Vec<u64>,
+}
+
 #[derive(Clone)]
 pub(crate) struct VmHostContext {
     emitter: Option<Arc<dyn crate::lang::emitter::EngineEventEmitter>>,
@@ -1916,6 +1926,39 @@ impl VirtualMachine {
         {
             self.sorted_key_indices = Some(Arc::clone(indices));
         }
+    }
+
+    /// What this worker VM changed in the run's context since it inherited
+    /// `base`. A worker holds its own copy of the context, so the VM that
+    /// forked it sees none of this until it applies the changes
+    /// ([`Self::apply_context_changes`]).
+    pub(crate) fn context_changes_since(&self, base: &VmHostContext) -> VmContextChanges {
+        VmContextChanges {
+            values: self
+                .context_storage
+                .iter()
+                .filter(|(key, value)| base.context_storage.get(*key) != Some(*value))
+                .map(|(key, value)| (key.clone(), value.clone()))
+                .collect(),
+            secret_keys: self
+                .secret_keys
+                .difference(&base.secret_keys)
+                .cloned()
+                .collect(),
+            default_hashes: self
+                .ctx_default_hashes
+                .difference(&base.ctx_default_hashes)
+                .copied()
+                .collect(),
+        }
+    }
+
+    /// Take a worker VM's context changes as this VM's own, as if the
+    /// worker's code had run here.
+    pub(crate) fn apply_context_changes(&mut self, changes: VmContextChanges) {
+        self.context_storage.extend(changes.values);
+        self.secret_keys.extend(changes.secret_keys);
+        self.ctx_default_hashes.extend(changes.default_hashes);
     }
 
     /// Attach immutable dispatch tables precomputed on [`crate::lang::cache::CachedBytecode`]
@@ -14896,6 +14939,12 @@ impl VirtualMachine {
     /// Check if the VM has failed
     pub fn has_failed(&self) -> bool {
         self.failure_state.failed.load(Ordering::SeqCst)
+    }
+
+    /// How many levels of parallel work this VM is inside: 0 for a run's own
+    /// VM, and one more for each `parallel` branch or `pmap` worker above it.
+    pub(crate) fn parallel_depth(&self) -> usize {
+        self.parallel_depth
     }
 
     /// How many user-function calls are running, the current one included

@@ -36,6 +36,25 @@ $env:HOT_VERSION = "2.3.0"; irm https://get.hot.dev/install.ps1 | iex
 
 Pinned installs are useful when you need to finish database migrations with an older release line before moving to a newer major version.
 
+## Upgrading from Hot 3.0.23 to 3.0.24 {#upgrading-from-3-0-23-to-3-0-24}
+
+**No database migrations.** 3.0.24 runs on a 3.0.23 database as is. Replace the binaries and restart.
+
+**What to check in your configuration:**
+
+- A number in `hot.worker.vm-concurrency` (`HOT_WORKER_VM_CONCURRENCY`) is now how many runs a worker executes at once, within its container memory limit. Until now `hot.worker.threads` and the CPU count capped it, so it could only lower the count. If yours is above `hot.worker.threads`, the worker starts that many executors after the upgrade: lower it, or set it to `auto`, to keep what you had. `auto` is unchanged.
+- With `hot.db.max-connections` at `auto`, a worker's PostgreSQL pool follows the runs it executes, up to 50 connections. For more than 46 runs at once, set `hot.db.max-connections` yourself, and check that the database accepts every process's pool.
+
+**What to check in your code:**
+
+- `pmap` over two or more items now runs them on up to `hot.engine.threads` threads. Until now a collection smaller than twice that count ran one item at a time, as `map` does. Such a collection still does inside a `parallel` flow or another `pmap`.
+- What a `pmap` callback sets with `::hot::ctx/set` or `::hot::ctx/set-secret` now reaches the caller whatever the collection's size, in input order, as it does from `map`. Until now only a collection that ran one item at a time kept it. Callbacks that run at once don't see each other's values.
+
+**What to check in a self-hosted installation:**
+
+- `settings` can set `HOT_WORKER_THREADS`, `HOT_WORKER_VM_CONCURRENCY`, and `HOT_ENGINE_THREADS`. Build and deploy a host image from the `v3.0.24` tag first: an older host image refuses `HOT_WORKER_THREADS` and `HOT_ENGINE_THREADS`. On a scalable installation the two worker settings go up to 16, which is what each instance's PostgreSQL pool of 20 holds beside Hot's 4 reserved connections.
+- On a scalable installation, a host image from this release sets each instance's pool with `HOT_DB_MAX_CONNECTIONS`. Older host images set the name Hot stopped reading in 3.0.17, so each process sized its own pool, 10 to 12 connections at the default settings. The pool is now the 20 the database's connection budget plans for. If your `settings` has `HOT_DB_MAX_CONNECTIONS`, remove it: the bundle sets it, and the plan refuses it.
+
 ## Upgrading from Hot 3.0.22 to 3.0.23 {#upgrading-from-3-0-22-to-3-0-23}
 
 **No database migrations.** 3.0.23 runs on a 3.0.22 database as is. Replace the binaries and restart.
