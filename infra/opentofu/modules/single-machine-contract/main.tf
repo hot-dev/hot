@@ -477,13 +477,13 @@ variable "installation" {
       "HOT_APP_HOST", "HOT_API_HOST", "HOT_APP_URL", "HOT_API_URL", "HOT_OAUTH_REDIRECT_BASE_URL", "HOT_COOKIE_DOMAIN",
       "HOT_TASK_MAX_CONCURRENT", "HOT_TASK_CODE_MAX_CONCURRENT", "HOT_TASK_CONTAINER_MAX_CONCURRENT",
       "HOT_TASK_WORKER_MEMORY_MB", "HOT_TASK_CONTAINER_RESERVED_MEMORY_MB", "HOT_TASK_CODE_MEMORY_PERCENT",
-      "HOT_TASK_WORKER_DISK_MB", "HOT_TASK_DATA_VOLUME_DIR", "HOT_BOX_ENABLED", "HOT_WORKER_THREADS",
-      "HOT_ENGINE_THREADS", "HOT_BOX_BACKEND", "HOT_BOX_CONTAINERD_SOCKET", "HOT_BOX_VMM", "HOT_STORE_MODELS_PATH",
+      "HOT_TASK_WORKER_DISK_MB", "HOT_TASK_DATA_VOLUME_DIR", "HOT_BOX_ENABLED",
+      "HOT_BOX_BACKEND", "HOT_BOX_CONTAINERD_SOCKET", "HOT_BOX_VMM", "HOT_STORE_MODELS_PATH",
       "HOT_API_KNOWN_HOSTS", "HOT_APP", "HOT_APP_PORT", "HOT_API", "HOT_API_PORT", "HOT_DB", "HOT_DB_SCHEMA",
       "HOT_DB_RLS_ENFORCE", "HOT_RLS_ENFORCE", "HOT_STORE_TYPE",
       ], key) && !endswith(key, "_STORAGE_TYPE") && !endswith(key, "_STORAGE_PATH") && !endswith(key, "_FILE")
       && !strcontains(key, "_AWS_S3_") && !strcontains(key, "_GCS_") && !startswith(key, "HOT_NETWORK_CLIENT_IP_")
-      && (var.installation.preset != "scalable" || key != "HOT_WORKER_DB_MAX_CONNECTIONS")
+      && (var.installation.preset != "scalable" || key != "HOT_DB_MAX_CONNECTIONS")
     ])
     error_message = "settings cannot change what the runtime bundle sets: isolation, private networking, queue and log options, hosts, URLs, and ports, the database and its schema, row-level security, the store type, task and box sizing, storage, file names (NAME_FILE), and client-address handling."
   }
@@ -623,6 +623,43 @@ variable "installation" {
     # reported. The agent refuses anything else, but only once a storage move starts.
     condition     = can(regex("^[1-9][0-9]*$", lookup(var.installation.settings, "HOT_MOVE_STORAGE_SKIP_FAILED", "1")))
     error_message = "settings HOT_MOVE_STORAGE_SKIP_FAILED must be a whole number of 1 or more, the count of failed objects the last storage move reported; to clear it, remove its entry."
+  }
+  validation {
+    # Explicit worker thread override for I/O-bound workloads; Hot's memory
+    # budget still caps concurrent isolated VMs on the host.
+    # try is there because && still evaluates tonumber when the regex fails.
+    condition = alltrue([for value in [lookup(var.installation.settings, "HOT_WORKER_THREADS", "1")] :
+      can(regex("^[1-9][0-9]{0,2}$", value)) && try(tonumber(value) <= 256, false)
+    ])
+    error_message = "settings HOT_WORKER_THREADS must be a whole number from 1 to 256."
+  }
+  validation {
+    # Explicit concurrent-worker target (or `auto`); Hot's container memory
+    # budget still caps concurrency on the host.
+    condition = alltrue([for value in [lookup(var.installation.settings, "HOT_WORKER_VM_CONCURRENCY", "auto")] :
+      lower(trimspace(value)) == "auto"
+      || (can(regex("^[1-9][0-9]{0,2}$", value)) && try(tonumber(value) <= 256, false))
+    ])
+    error_message = "settings HOT_WORKER_VM_CONCURRENCY must be auto or a whole number from 1 to 256."
+  }
+  validation {
+    # Explicit in-VM parallel/pmap thread override for I/O-bound fan-out.
+    condition = alltrue([for value in [lookup(var.installation.settings, "HOT_ENGINE_THREADS", "1")] :
+      can(regex("^[1-9][0-9]?$", value)) && try(tonumber(value) <= 64, false)
+    ])
+    error_message = "settings HOT_ENGINE_THREADS must be a whole number from 1 to 64."
+  }
+  validation {
+    # A scalable instance's PostgreSQL pool is 20 connections, so the
+    # database's connection budget holds at the scaling maximums. Each worker
+    # loop's connection and Hot's 4 reserved must fit it. The renderer refuses
+    # the same values (infra/runtime/render.py). try passes `auto`, and a value
+    # the rules above refuse.
+    condition = var.installation.preset != "scalable" || alltrue([
+      for key in ["HOT_WORKER_THREADS", "HOT_WORKER_VM_CONCURRENCY"] :
+      try(tonumber(lookup(var.installation.settings, key, "1")) <= 16, true)
+    ])
+    error_message = "settings HOT_WORKER_THREADS and HOT_WORKER_VM_CONCURRENCY must be at most 16 on a scalable installation, so each worker loop's connection fits the instance's PostgreSQL pool of 20."
   }
   validation {
     # Hot keeps calls forever on anything else, so the renderer refuses it.

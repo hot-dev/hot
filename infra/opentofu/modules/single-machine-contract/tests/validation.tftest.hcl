@@ -901,7 +901,7 @@ run "settings_the_bundle_leaves_open_are_accepted" {
       "host_image" : "ami-0123456789abcdef0",
       "app_hostname" : "app.hot.internal",
       "api_hostname" : "api.hot.internal",
-      "settings" : { "HOT_APP_SIGNUP" : "open", "HOT_EMAIL_PROVIDER" : "smtp", "HOT_WORKER_DB_MAX_CONNECTIONS" : "10" },
+      "settings" : { "HOT_APP_SIGNUP" : "open", "HOT_EMAIL_PROVIDER" : "smtp", "HOT_DB_MAX_CONNECTIONS" : "10" },
       "storage" : { "build" : { "backend" : "local" }, "file" : { "backend" : "local" } }
     }
   }
@@ -4240,4 +4240,289 @@ run "aws_labels_accept_what_iam_accepts" {
     condition     = output.configuration.labels["cost-center"] == "eu/42: ops+billing@example.com" && output.configuration.labels["empty"] == ""
     error_message = "AWS labels take mixed case, spaces, and the punctuation IAM allows, and an empty value."
   }
+}
+
+run "worker_concurrency_settings_are_accepted" {
+  command = plan
+  variables {
+    installation = {
+      "name" : "hot-example",
+      "cloud" : "aws",
+      "region" : "us-east-1",
+      "zone" : "us-east-1a",
+      "host_image" : "ami-0123456789abcdef0",
+      "app_hostname" : "app.hot.internal",
+      "api_hostname" : "api.hot.internal",
+      "settings" : {
+        "HOT_WORKER_THREADS" : "16",
+        "HOT_WORKER_VM_CONCURRENCY" : "16",
+        "HOT_ENGINE_THREADS" : "8"
+      },
+      "storage" : { "build" : { "backend" : "local" }, "file" : { "backend" : "local" } }
+    }
+  }
+  assert {
+    condition     = output.configuration.settings["HOT_WORKER_THREADS"] == "16" && output.configuration.settings["HOT_WORKER_VM_CONCURRENCY"] == "16" && output.configuration.settings["HOT_ENGINE_THREADS"] == "8"
+    error_message = "Operators can tune worker and engine concurrency settings for I/O-bound workloads."
+  }
+}
+
+run "engine_threads_refuses_over_64" {
+  command = plan
+  variables {
+    installation = {
+      "name" : "hot-example",
+      "cloud" : "aws",
+      "region" : "us-east-1",
+      "zone" : "us-east-1a",
+      "host_image" : "ami-0123456789abcdef0",
+      "app_hostname" : "app.hot.internal",
+      "api_hostname" : "api.hot.internal",
+      "settings" : { "HOT_ENGINE_THREADS" : "65" },
+      "storage" : { "build" : { "backend" : "local" }, "file" : { "backend" : "local" } }
+    }
+  }
+  expect_failures = [var.installation]
+}
+
+run "engine_threads_refuses_zero" {
+  command = plan
+  variables {
+    installation = {
+      "name" : "hot-example",
+      "cloud" : "aws",
+      "region" : "us-east-1",
+      "zone" : "us-east-1a",
+      "host_image" : "ami-0123456789abcdef0",
+      "app_hostname" : "app.hot.internal",
+      "api_hostname" : "api.hot.internal",
+      "settings" : { "HOT_ENGINE_THREADS" : "0" },
+      "storage" : { "build" : { "backend" : "local" }, "file" : { "backend" : "local" } }
+    }
+  }
+  expect_failures = [var.installation]
+}
+
+run "worker_vm_concurrency_accepts_auto" {
+  command = plan
+  variables {
+    installation = {
+      "name" : "hot-example",
+      "cloud" : "aws",
+      "region" : "us-east-1",
+      "zone" : "us-east-1a",
+      "host_image" : "ami-0123456789abcdef0",
+      "app_hostname" : "app.hot.internal",
+      "api_hostname" : "api.hot.internal",
+      "settings" : { "HOT_WORKER_VM_CONCURRENCY" : "auto" },
+      "storage" : { "build" : { "backend" : "local" }, "file" : { "backend" : "local" } }
+    }
+  }
+  assert {
+    condition     = output.configuration.settings["HOT_WORKER_VM_CONCURRENCY"] == "auto"
+    error_message = "HOT_WORKER_VM_CONCURRENCY accepts auto."
+  }
+}
+
+run "worker_threads_refuses_zero" {
+  command = plan
+  variables {
+    installation = {
+      "name" : "hot-example",
+      "cloud" : "aws",
+      "region" : "us-east-1",
+      "zone" : "us-east-1a",
+      "host_image" : "ami-0123456789abcdef0",
+      "app_hostname" : "app.hot.internal",
+      "api_hostname" : "api.hot.internal",
+      "settings" : { "HOT_WORKER_THREADS" : "0" },
+      "storage" : { "build" : { "backend" : "local" }, "file" : { "backend" : "local" } }
+    }
+  }
+  expect_failures = [var.installation]
+}
+
+run "worker_threads_refuses_non_number" {
+  command = plan
+  variables {
+    installation = {
+      "name" : "hot-example",
+      "cloud" : "aws",
+      "region" : "us-east-1",
+      "zone" : "us-east-1a",
+      "host_image" : "ami-0123456789abcdef0",
+      "app_hostname" : "app.hot.internal",
+      "api_hostname" : "api.hot.internal",
+      "settings" : { "HOT_WORKER_THREADS" : "auto" },
+      "storage" : { "build" : { "backend" : "local" }, "file" : { "backend" : "local" } }
+    }
+  }
+  expect_failures = [var.installation]
+}
+
+run "worker_threads_refuses_over_256" {
+  command = plan
+  variables {
+    installation = {
+      "name" : "hot-example",
+      "cloud" : "aws",
+      "region" : "us-east-1",
+      "zone" : "us-east-1a",
+      "host_image" : "ami-0123456789abcdef0",
+      "app_hostname" : "app.hot.internal",
+      "api_hostname" : "api.hot.internal",
+      "settings" : { "HOT_WORKER_THREADS" : "257" },
+      "storage" : { "build" : { "backend" : "local" }, "file" : { "backend" : "local" } }
+    }
+  }
+  expect_failures = [var.installation]
+}
+
+run "worker_vm_concurrency_refuses_invalid_value" {
+  command = plan
+  variables {
+    installation = {
+      "name" : "hot-example",
+      "cloud" : "aws",
+      "region" : "us-east-1",
+      "zone" : "us-east-1a",
+      "host_image" : "ami-0123456789abcdef0",
+      "app_hostname" : "app.hot.internal",
+      "api_hostname" : "api.hot.internal",
+      "settings" : { "HOT_WORKER_VM_CONCURRENCY" : "nope" },
+      "storage" : { "build" : { "backend" : "local" }, "file" : { "backend" : "local" } }
+    }
+  }
+  expect_failures = [var.installation]
+}
+
+run "worker_vm_concurrency_refuses_over_256" {
+  command = plan
+  variables {
+    installation = {
+      "name" : "hot-example",
+      "cloud" : "aws",
+      "region" : "us-east-1",
+      "zone" : "us-east-1a",
+      "host_image" : "ami-0123456789abcdef0",
+      "app_hostname" : "app.hot.internal",
+      "api_hostname" : "api.hot.internal",
+      "settings" : { "HOT_WORKER_VM_CONCURRENCY" : "257" },
+      "storage" : { "build" : { "backend" : "local" }, "file" : { "backend" : "local" } }
+    }
+  }
+  expect_failures = [var.installation]
+}
+
+# A scalable instance's PostgreSQL pool is 20 connections: one for each worker
+# loop, and Hot's 4 reserved.
+run "scalable_worker_concurrency_that_fits_the_pool_is_accepted" {
+  command = plan
+  variables {
+    installation = {
+      "preset" : "scalable",
+      "name" : "hot-example",
+      "cloud" : "gcp",
+      "region" : "us-central1",
+      "zone" : "us-central1-a",
+      "host_image" : "projects/example/global/images/hot",
+      "project" : "example-project",
+      "app_hostname" : "app.hot.internal",
+      "api_hostname" : "api.hot.internal",
+      "settings" : { "HOT_WORKER_THREADS" : "16", "HOT_WORKER_VM_CONCURRENCY" : "16" },
+      "data" : { "postgres" : { "mode" : "managed" }, "valkey" : { "mode" : "managed" } },
+      "storage" : { "build" : { "backend" : "gcs", "bucket" : "acme-hot", "prefix" : "builds" }, "file" : { "backend" : "gcs", "bucket" : "acme-hot", "prefix" : "files" } }
+    }
+  }
+  assert {
+    condition     = output.configuration.settings["HOT_WORKER_THREADS"] == "16" && output.roles.db_pool == 20
+    error_message = "16 worker loops and Hot's 4 reserved connections fit a scalable instance's pool of 20."
+  }
+}
+
+run "scalable_worker_vm_concurrency_accepts_auto" {
+  command = plan
+  variables {
+    installation = {
+      "preset" : "scalable",
+      "name" : "hot-example",
+      "cloud" : "gcp",
+      "region" : "us-central1",
+      "zone" : "us-central1-a",
+      "host_image" : "projects/example/global/images/hot",
+      "project" : "example-project",
+      "app_hostname" : "app.hot.internal",
+      "api_hostname" : "api.hot.internal",
+      "settings" : { "HOT_WORKER_VM_CONCURRENCY" : "auto" },
+      "data" : { "postgres" : { "mode" : "managed" }, "valkey" : { "mode" : "managed" } },
+      "storage" : { "build" : { "backend" : "gcs", "bucket" : "acme-hot", "prefix" : "builds" }, "file" : { "backend" : "gcs", "bucket" : "acme-hot", "prefix" : "files" } }
+    }
+  }
+  assert {
+    condition     = output.configuration.settings["HOT_WORKER_VM_CONCURRENCY"] == "auto"
+    error_message = "HOT_WORKER_VM_CONCURRENCY accepts auto on a scalable installation."
+  }
+}
+
+run "scalable_worker_threads_refuses_more_than_the_pool_holds" {
+  command = plan
+  variables {
+    installation = {
+      "preset" : "scalable",
+      "name" : "hot-example",
+      "cloud" : "gcp",
+      "region" : "us-central1",
+      "zone" : "us-central1-a",
+      "host_image" : "projects/example/global/images/hot",
+      "project" : "example-project",
+      "app_hostname" : "app.hot.internal",
+      "api_hostname" : "api.hot.internal",
+      "settings" : { "HOT_WORKER_THREADS" : "17" },
+      "data" : { "postgres" : { "mode" : "managed" }, "valkey" : { "mode" : "managed" } },
+      "storage" : { "build" : { "backend" : "gcs", "bucket" : "acme-hot", "prefix" : "builds" }, "file" : { "backend" : "gcs", "bucket" : "acme-hot", "prefix" : "files" } }
+    }
+  }
+  expect_failures = [var.installation]
+}
+
+run "scalable_worker_vm_concurrency_refuses_more_than_the_pool_holds" {
+  command = plan
+  variables {
+    installation = {
+      "preset" : "scalable",
+      "name" : "hot-example",
+      "cloud" : "gcp",
+      "region" : "us-central1",
+      "zone" : "us-central1-a",
+      "host_image" : "projects/example/global/images/hot",
+      "project" : "example-project",
+      "app_hostname" : "app.hot.internal",
+      "api_hostname" : "api.hot.internal",
+      "settings" : { "HOT_WORKER_VM_CONCURRENCY" : "17" },
+      "data" : { "postgres" : { "mode" : "managed" }, "valkey" : { "mode" : "managed" } },
+      "storage" : { "build" : { "backend" : "gcs", "bucket" : "acme-hot", "prefix" : "builds" }, "file" : { "backend" : "gcs", "bucket" : "acme-hot", "prefix" : "files" } }
+    }
+  }
+  expect_failures = [var.installation]
+}
+
+run "scalable_refuses_the_pool_size_the_bundle_sets" {
+  command = plan
+  variables {
+    installation = {
+      "preset" : "scalable",
+      "name" : "hot-example",
+      "cloud" : "gcp",
+      "region" : "us-central1",
+      "zone" : "us-central1-a",
+      "host_image" : "projects/example/global/images/hot",
+      "project" : "example-project",
+      "app_hostname" : "app.hot.internal",
+      "api_hostname" : "api.hot.internal",
+      "settings" : { "HOT_DB_MAX_CONNECTIONS" : "30" },
+      "data" : { "postgres" : { "mode" : "managed" }, "valkey" : { "mode" : "managed" } },
+      "storage" : { "build" : { "backend" : "gcs", "bucket" : "acme-hot", "prefix" : "builds" }, "file" : { "backend" : "gcs", "bucket" : "acme-hot", "prefix" : "files" } }
+    }
+  }
+  expect_failures = [var.installation]
 }

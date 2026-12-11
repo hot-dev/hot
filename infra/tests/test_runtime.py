@@ -163,11 +163,11 @@ class RuntimeContract(unittest.TestCase):
                 renderer.validate(dict(example()["installation"], settings={key: section}))
         # A scalable installation sizes each instance's pool for the database;
         # a single machine leaves it to the operator.
-        pool = {"HOT_WORKER_DB_MAX_CONNECTIONS": "30"}
+        pool = {"HOT_DB_MAX_CONNECTIONS": "30"}
         env = renderer.render(dict(renderer.validate(example()), settings=pool), manifest(), "/data", "/run/hot/secrets")[
             "services"]["worker"]["environment"]
-        self.assertEqual(env["HOT_WORKER_DB_MAX_CONNECTIONS"], "30")
-        with self.assertRaisesRegex(ValueError, "HOT_WORKER_DB_MAX_CONNECTIONS is set by the runtime bundle"):
+        self.assertEqual(env["HOT_DB_MAX_CONNECTIONS"], "30")
+        with self.assertRaisesRegex(ValueError, "HOT_DB_MAX_CONNECTIONS is set by the runtime bundle"):
             renderer.validate(dict(self.scalable(["worker"])[0], settings=pool))
 
     def test_settings_cannot_name_a_file(self):
@@ -242,10 +242,80 @@ class RuntimeContract(unittest.TestCase):
         config = renderer.validate(example())
         for key, value in (("HOT_NETWORK_ALLOW_HOSTS", "leak:hunter2"), ("HOT_NETWORK_EGRESS_PROXY", "leak:hunter2"),
                            ("HOT_APP_SIGNUP", "leak:hunter2"), ("HOT_REDIS_AUTH", "leak:hunter2"),
-                           ("HOT_REDIS_CA_CERT", "leak:hunter2")):
+                           ("HOT_REDIS_CA_CERT", "leak:hunter2"), ("HOT_WORKER_THREADS", "leak:hunter2"),
+                           ("HOT_WORKER_VM_CONCURRENCY", "leak:hunter2"),
+                           ("HOT_ENGINE_THREADS", "leak:hunter2")):
             with self.assertRaisesRegex(ValueError, key) as refused:
                 renderer.validate(dict(config, settings={key: value}))
             self.assertNotIn("hunter2", str(refused.exception))
+
+    def test_worker_concurrency_settings_can_override_vcpu_defaults(self):
+        single = renderer.validate(example())
+        scalable, _ = self.scalable(["worker"])
+        for config, expected_default in ((single, "1"), (scalable, "2")):
+            default_env = renderer.render(config, manifest(), "/data", "/run/hot/secrets")["services"]["worker"]["environment"]
+            self.assertEqual(default_env["HOT_WORKER_THREADS"], expected_default)
+            self.assertNotIn("HOT_WORKER_VM_CONCURRENCY", default_env)
+
+            # Raising HOT_WORKER_THREADS also sets HOT_WORKER_VM_CONCURRENCY so
+            # auto does not silently clamp an explicit thread count back to vCPUs.
+            tuned = renderer.render(dict(config, settings={"HOT_WORKER_THREADS": "16"}),
+                                    manifest(), "/data", "/run/hot/secrets")["services"]["worker"]["environment"]
+            self.assertEqual(tuned["HOT_WORKER_THREADS"], "16")
+            self.assertEqual(tuned["HOT_WORKER_VM_CONCURRENCY"], "16")
+
+            # An explicit HOT_WORKER_VM_CONCURRENCY stays untouched beside HOT_WORKER_THREADS.
+            explicit_vm = renderer.render(dict(config, settings={"HOT_WORKER_THREADS": "16", "HOT_WORKER_VM_CONCURRENCY": "auto"}),
+                                          manifest(), "/data", "/run/hot/secrets")["services"]["worker"]["environment"]
+            self.assertEqual(explicit_vm["HOT_WORKER_THREADS"], "16")
+            self.assertEqual(explicit_vm["HOT_WORKER_VM_CONCURRENCY"], "auto")
+
+            # Setting HOT_WORKER_VM_CONCURRENCY alone leaves HOT_WORKER_THREADS at its default.
+            vm_only = renderer.render(dict(config, settings={"HOT_WORKER_VM_CONCURRENCY": "16"}),
+                                      manifest(), "/data", "/run/hot/secrets")["services"]["worker"]["environment"]
+            self.assertEqual(vm_only["HOT_WORKER_THREADS"], expected_default)
+            self.assertEqual(vm_only["HOT_WORKER_VM_CONCURRENCY"], "16")
+
+            # HOT_ENGINE_THREADS can also be raised for I/O-bound parallel/pmap fan-out.
+            engine_tuned = renderer.render(dict(config, settings={"HOT_ENGINE_THREADS": "8"}),
+                                           manifest(), "/data", "/run/hot/secrets")["services"]["worker"]["environment"]
+            self.assertEqual(engine_tuned["HOT_ENGINE_THREADS"], "8")
+
+        for good in ("1", "16", "256"):
+            renderer.validate(dict(single, settings={"HOT_WORKER_THREADS": good}))
+            renderer.validate(dict(single, settings={"HOT_WORKER_VM_CONCURRENCY": good}))
+        for good in ("1", "8", "64"):
+            renderer.validate(dict(single, settings={"HOT_ENGINE_THREADS": good}))
+        for good in ("auto", "AUTO", " auto "):
+            renderer.validate(dict(single, settings={"HOT_WORKER_VM_CONCURRENCY": good}))
+        for bad in ("", "0", "-1", "257", "016", "16 ", " 16", "16\n", "1.5", "abc"):
+            with self.subTest(key="HOT_WORKER_THREADS", value=bad), self.assertRaisesRegex(ValueError, "HOT_WORKER_THREADS"):
+                renderer.validate(dict(single, settings={"HOT_WORKER_THREADS": bad}))
+            with self.subTest(key="HOT_WORKER_VM_CONCURRENCY", value=bad), self.assertRaisesRegex(ValueError, "HOT_WORKER_VM_CONCURRENCY"):
+                renderer.validate(dict(single, settings={"HOT_WORKER_VM_CONCURRENCY": bad}))
+        for bad in ("", "0", "-1", "65", "08", "8 ", " 8", "8\n", "auto", "abc"):
+            with self.subTest(key="HOT_ENGINE_THREADS", value=bad), self.assertRaisesRegex(ValueError, "HOT_ENGINE_THREADS"):
+                renderer.validate(dict(single, settings={"HOT_ENGINE_THREADS": bad}))
+        with self.assertRaisesRegex(ValueError, "HOT_WORKER_THREADS"):
+            renderer.validate(dict(single, settings={"HOT_WORKER_THREADS": "auto"}))
+
+    def test_scalable_worker_concurrency_fits_the_instance_pool(self):
+        # A scalable instance's pool is fixed, so the database's connection
+        # budget holds: each loop's connection, and Hot's 4 reserved, fit it.
+        scalable, bundle = self.scalable(["worker"])
+        pool = int(bundle["services"]["worker"]["environment"]["HOT_DB_MAX_CONNECTIONS"])
+        self.assertEqual(renderer.scalable_worker_concurrency_limit(scalable), pool - 4)
+        for key in ("HOT_WORKER_THREADS", "HOT_WORKER_VM_CONCURRENCY"):
+            renderer.validate(dict(scalable, settings={key: str(pool - 4)}))
+            with self.assertRaisesRegex(ValueError, f"{key} must be at most {pool - 4} on a scalable"):
+                renderer.validate(dict(scalable, settings={key: str(pool - 3)}))
+        renderer.validate(dict(scalable, settings={"HOT_WORKER_VM_CONCURRENCY": "auto"}))
+        # A larger pool from the stack holds more loops.
+        renderer.validate(dict(scalable, db_pool=40, settings={"HOT_WORKER_THREADS": "36"}))
+        with self.assertRaisesRegex(ValueError, "HOT_WORKER_THREADS must be at most 36"):
+            renderer.validate(dict(scalable, db_pool=40, settings={"HOT_WORKER_THREADS": "37"}))
+        # A single machine's pool is the operator's, and its memory caps the runs.
+        renderer.validate(dict(renderer.validate(example()), settings={"HOT_WORKER_THREADS": "256"}))
 
     def test_the_egress_proxy_check_takes_a_bundled_address(self):
         # The operator secret bundle's copy may carry credentials, as Hot reads them.
@@ -280,8 +350,8 @@ class RuntimeContract(unittest.TestCase):
                                    ("startswith", renderer.RESERVED_PREFIXES)):
             self.assertEqual(set(re.findall(function + r'\(key, "([A-Z0-9_]+)"\)', rules)), set(expected), function)
         # Reserved only where the bundle sets it.
-        self.assertEqual(scalable - single, {"HOT_WORKER_DB_MAX_CONNECTIONS"})
-        self.assertIn('(var.installation.preset != "scalable" || key != "HOT_WORKER_DB_MAX_CONNECTIONS")', rules)
+        self.assertEqual(scalable - single, {"HOT_DB_MAX_CONNECTIONS"})
+        self.assertIn('(var.installation.preset != "scalable" || key != "HOT_DB_MAX_CONNECTIONS")', rules)
         self.assertEqual(set(re.findall(r'key != "(HOT_[A-Z0-9_]+)"', rules)), scalable - single)
 
     def test_installation_names_are_usable_in_cloud_resource_names(self):
@@ -1081,7 +1151,7 @@ class RuntimeContract(unittest.TestCase):
         config, bundle = self.scalable(["app"])
         self.assertEqual(set(bundle["services"]), {"app", "ingress"})
         self.assertEqual(bundle["services"]["ingress"]["ports"], [f"443:{renderer.LOAD_BALANCER_PORT}"])
-        self.assertEqual(bundle["services"]["app"]["environment"]["HOT_WORKER_DB_MAX_CONNECTIONS"], "20")
+        self.assertEqual(bundle["services"]["app"]["environment"]["HOT_DB_MAX_CONNECTIONS"], "20")
         self.assertEqual(bundle["services"]["ingress"]["depends_on"], ["app"])
         self.assertTrue(all(name.startswith(("app-", "ingress-")) for name in bundle["secrets"]), bundle["secrets"])
         nginx = renderer.nginx_config(config)
@@ -1125,7 +1195,7 @@ class RuntimeContract(unittest.TestCase):
                     self.assertEqual(env["HOT_WORKER_THREADS"], vcpus)
                     self.assertEqual(env["HOT_ENGINE_THREADS"], vcpus)
                     # Each loop's connection, and Hot's 4 reserved, fit the pool.
-                    self.assertLessEqual(int(vcpus) + 4, int(env["HOT_WORKER_DB_MAX_CONNECTIONS"]))
+                    self.assertLessEqual(int(vcpus) + 4, int(env["HOT_DB_MAX_CONNECTIONS"]))
                     caps = sum(int(s["mem_limit"].rstrip("m")) for s in bundle["services"].values() if "mem_limit" in s)
                     available = renderer.VM_MEMORY_MB[size] - renderer.HOST_RESERVE_MB
                     if role == "task-worker":

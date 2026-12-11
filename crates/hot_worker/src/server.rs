@@ -10426,8 +10426,9 @@ pub async fn run_with_components_shared_context_and_db(
         });
     }
 
-    // Number of worker threads to spawn. This first second-batch step only
-    // caps concurrency; it does not raise fan-out beyond worker.threads.
+    // Number of concurrent workers to spawn: `worker.threads` capped by CPU and
+    // memory when `worker.vm-concurrency` is `auto`, or an explicit
+    // `worker.vm-concurrency` capped by memory for I/O-bound workloads.
     let requested_worker_count = threads.unwrap_or(DEFAULT_WORKER_THREADS);
     let vm_budget =
         hot::runtime_budget::derive_worker_vm_concurrency(&worker_conf, requested_worker_count);

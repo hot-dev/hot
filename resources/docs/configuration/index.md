@@ -251,12 +251,12 @@ is named from its key: `HOT_WORKER_RUN_TIMEOUT` sets `hot.worker.run-timeout`.
 
 | Setting | Description | Default |
 |---------|-------------|---------|
-| `hot.worker.threads` | Worker threads, and the most runs at once | `2` |
+| `hot.worker.threads` | Default worker thread count when `vm-concurrency` is `auto` | `2` |
 | `hot.worker.run-timeout` | Seconds a run may take when its function sets no `timeout` | `300` |
 | `hot.worker.max-run-timeout` | Cap, in seconds, on a function's own `timeout`. At most 86400 | `3600` |
 | `hot.worker.cancel-on-timeout` | Ask a run to stop when it times out | `true` |
 | `hot.worker.shutdown-timeout` | Seconds to wait for runs at shutdown. `hot dev` uses 1 unless you set it | `60` |
-| `hot.worker.vm-concurrency` | Runs executing at once. It is capped by `worker.threads` and, under a container memory limit, by the memory figures below. `auto` also caps it at the CPU count | `auto` |
+| `hot.worker.vm-concurrency` | Runs executing at once. `auto` caps `worker.threads` at the CPU count and memory budget; an explicit number overrides the CPU cap (for I/O-bound workloads) while still respecting the container memory limit below. For more than 46, also set `hot.db.max-connections` | `auto` |
 | `hot.worker.vm-memory-mb` | Memory counted for each run in that calculation | `256` |
 | `hot.worker.reserved-memory-mb` | Memory held back from that calculation | `512` |
 | `hot.worker.shared-process` | Count half the CPUs for `auto`, for a worker that shares them with other services | `false` |

@@ -9013,12 +9013,88 @@ f fn (n: Int): Int {
 }
 f(0)"#;
         // A limit either way: the depth of parallel work, or the native
-        // stack where a build's frames are large.
-        let text = run_text(src, None);
+        // stack where a build's frames are large. Four items are two chunks'
+        // worth on two threads, so every level gets workers (a smaller
+        // collection gets them only from the run's own VM).
+        let text = run_text(src, Some(crate::val!({"engine": {"threads": 2i64}})));
         assert!(
             text.contains("nested too deeply") || text.contains("stack budget exhausted"),
             "{text}"
         );
+    }
+
+    /// Runs `src`, and counts the worker threads `pmap` started from this
+    /// thread: none when it ran as `map` does.
+    fn run_counting_pmap_workers(src: &str, conf: Val) -> (String, usize) {
+        use crate::lang::hot::coll::PMAP_WORKERS_STARTED;
+        let before = PMAP_WORKERS_STARTED.with(|started| started.get());
+        let text = run_text(src, Some(conf));
+        (text, PMAP_WORKERS_STARTED.with(|started| started.get()) - before)
+    }
+
+    #[test]
+    fn pmap_runs_small_collections_in_parallel() {
+        // Three items with engine.threads=4 get a worker VM each. Fewer than
+        // two chunks' worth (8) used to run as sequential `map`.
+        let src = "::t ns\npmap([1, 2, 3], (x: Int): Int { mul(x, 2) })";
+        let (text, workers) =
+            run_counting_pmap_workers(src, crate::val!({"engine": {"threads": 4i64}}));
+        assert_eq!(text, "OK:Vec([Int(2), Int(4), Int(6)])");
+        assert_eq!(workers, 3);
+
+        // One thread, or one item, has nothing to run beside it.
+        let (text, workers) =
+            run_counting_pmap_workers(src, crate::val!({"engine": {"threads": 1i64}}));
+        assert_eq!(text, "OK:Vec([Int(2), Int(4), Int(6)])");
+        assert_eq!(workers, 0);
+        let (text, workers) = run_counting_pmap_workers(
+            "::t ns\npmap([1], (x: Int): Int { mul(x, 2) })",
+            crate::val!({"engine": {"threads": 4i64}}),
+        );
+        assert_eq!(text, "OK:Vec([Int(2)])");
+        assert_eq!(workers, 0);
+    }
+
+    #[test]
+    fn a_small_pmap_inside_parallel_work_stays_sequential() {
+        // Workers for every small `pmap` would multiply threads, and their
+        // VMs, at each level of a function that reaches itself through one.
+        // Inside a worker a small collection runs as `map` does, so this
+        // recursion uses one parallel level however deep it goes. With a
+        // level each it ended at the limit of 64.
+        let src = r#"::t ns
+f fn (n: Int): Int {
+    if(gte(n, 70), n, first(pmap([add(n, 1), 0], (x) { if(eq(x, 0), 0, f(x)) })))
+}
+f(0)"#;
+        let (text, workers) =
+            run_counting_pmap_workers(src, crate::val!({"engine": {"threads": 4i64}}));
+        assert_eq!(text, "OK:Int(70)");
+        // The run's own VM started its two; the count is this thread's.
+        assert_eq!(workers, 2);
+    }
+
+    #[test]
+    fn pmap_callbacks_set_context_for_the_caller() {
+        // A worker VM holds a copy of the run's context, so what a callback
+        // set, or marked secret, stayed in the worker. `map` runs callbacks
+        // on the caller's VM, and a small `pmap` did until it got workers.
+        let conf = crate::val!({"engine": {"threads": 4i64}});
+        let src = r#"::t ns
+::ctx ::hot::ctx
+::ctx/set("shared", "before")
+pmap([1, 2, 3], (i) {
+    ::ctx/set(`item-${i}`, mul(i, 10))
+    ::ctx/set("shared", i)
+    ::ctx/set-secret(`secret-${i}`, `value-${i}`)
+})
+[::ctx/get("item-1"), ::ctx/get("item-2"), ::ctx/get("item-3"), ::ctx/get("shared"), ::ctx/get("secret-2")]"#;
+        let text = run_text(src, Some(conf.clone()));
+        // Input order decides between workers, as it does in `map`.
+        assert!(text.starts_with("OK:"), "{text}");
+        assert!(text.contains("10") && text.contains("20") && text.contains("30"), "{text}");
+        let by_map = run_text(&src.replace("pmap(", "map("), Some(conf));
+        assert_eq!(text, by_map);
     }
 
     #[test]
