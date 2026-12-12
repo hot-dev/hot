@@ -44,9 +44,20 @@ runs:
             expected="$SHA256_WINDOWS_X64"
             curl -fsSL --retry 3 -o "$temp_dir/$asset" "$base_url/$asset"
             echo "${expected}  $temp_dir/$asset" | sha256sum -c -
-            unzip -q -o "$temp_dir/$asset" -d "$temp_dir"
+            win_temp_dir="$(cygpath -w "$temp_dir")"
+            # Windows runners no longer guarantee unzip on Git Bash's PATH;
+            # PowerShell's Expand-Archive is built in.
+            if command -v pwsh >/dev/null 2>&1; then
+              ps_bin="pwsh"
+            else
+              ps_bin="powershell"
+            fi
+            ZIP_PATH="${win_temp_dir}\\${asset}" \
+            DEST_DIR="$win_temp_dir" \
+              "$ps_bin" -NoProfile -NonInteractive -Command 'Expand-Archive -LiteralPath $env:ZIP_PATH -DestinationPath $env:DEST_DIR -Force -ErrorAction Stop'
+            test -f "$temp_dir/cargo-nextest.exe"
             rm -f "$temp_dir/$asset"
-            cygpath -w "$temp_dir" >> "$GITHUB_PATH"
+            echo "$win_temp_dir" >> "$GITHUB_PATH"
             ;;
           *)
             echo "::error::Unsupported RUNNER_OS for cargo-nextest: $RUNNER_OS"
