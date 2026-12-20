@@ -306,12 +306,14 @@ async fn publish_event_to_queue_returning_stored(
             }
         }
         Err(error) => {
-            if let Err(release_err) =
-                Event::release_enqueue(db, &event_id, chrono::Utc::now()).await
-            {
+            // The caller is told the publish failed and may publish again,
+            // under a new id, so this event must not be delivered later as
+            // well: withdraw its outbox packet. The outbox still covers a
+            // process that dies between the commit and the enqueue.
+            if let Err(settle_err) = Event::finish_enqueue(db, &event_id).await {
                 tracing::warn!(
                     %event_id,
-                    "Could not release unnamed event's outbox lease after enqueue failure: {release_err}"
+                    "Could not withdraw unnamed event's outbox packet after enqueue failure; outbox recovery may still enqueue it: {settle_err}"
                 );
             }
             return Err(error);
@@ -1439,7 +1441,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn retried_enqueue_stamps_may_repeat_and_failed_unnamed_publish_keeps_outbox() {
+    async fn retried_enqueue_stamps_may_repeat_and_failed_unnamed_publish_withdraws_outbox() {
         let db = hot::db::test_db().await;
         let data = hot::db::insert_test_data(&db).await.unwrap();
         let api_key = test_api_key(&data);
@@ -1465,31 +1467,27 @@ mod tests {
                 .is_none()
         );
 
-        // Exhaust all retries on an unnamed publish: the row must retain a due
-        // outbox payload (`may_repeat = true`) so the sweeper delivers it.
+        // Exhaust all retries on an unnamed publish: the caller is told it
+        // failed and may publish again under a new id, so the outbox packet
+        // is withdrawn and the sweeper has nothing to deliver a second time.
         let down = FlakyQueue::failing(1 + hot::queue::PUBLISH_RETRY_DELAYS.len());
         let (status, _) = publish_as(&api_key, &down, &db, &req)
             .await
             .expect_err("queue is down");
         assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
+        assert!(queued_ids(&down).is_empty());
         let due = Event::due_enqueues(
             &db,
-            chrono::Utc::now() + chrono::Duration::seconds(1),
+            chrono::Utc::now() + chrono::Duration::minutes(5),
             10,
             None,
         )
         .await
         .unwrap();
-        assert_eq!(due.len(), 1);
-        let failed_id = due[0].0;
-        let payload = Event::enqueue_payload(&db, &failed_id)
-            .await
-            .unwrap()
-            .expect("unnamed publish must keep durable outbox payload on enqueue failure");
-        let outbox_msg: Message = serde_json::from_value(payload).unwrap();
-        let outbox_event = hot::lang::event::EventMessage::try_from(outbox_msg).unwrap();
-        assert!(outbox_event.may_repeat());
-        assert_eq!(outbox_event.body.event.event_id, failed_id);
+        assert!(
+            due.is_empty(),
+            "a failed unnamed publish is not delivered later"
+        );
     }
 
     /// The caller reused an id for something else. Answering as the first

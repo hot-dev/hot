@@ -4232,6 +4232,12 @@ where
             )
             .await;
         self.queue.in_flight.lock().await.remove(&msg_id);
+        if result.is_err() {
+            // A failed delivery may still be in our PEL. Mark it only now: a
+            // refill that ran while the id was in flight would have skipped
+            // the entry and cleared the flag `process_one` set.
+            self.queue.mark_own_pending_dirty();
+        }
         self.msg_id.take();
         self.completed = true;
         result
@@ -4250,19 +4256,24 @@ where
             return;
         };
         // Leaving a claimed entry un-ACKed means our PEL now holds an entry
-        // ready for redelivery; wake the next refill's pending check.
-        self.queue.mark_own_pending_dirty();
+        // ready for redelivery; wake the next refill's pending check. The
+        // flag is set once the in-flight marker is gone: a refill in between
+        // would skip the entry as live and clear the flag.
         match self.queue.in_flight.try_lock() {
             Ok(mut in_flight) => {
                 in_flight.remove(&msg_id);
+                drop(in_flight);
+                self.queue.mark_own_pending_dirty();
             }
             Err(_) => {
                 let in_flight = Arc::clone(&self.queue.in_flight);
+                let own_pending_dirty = Arc::clone(&self.queue.own_pending_dirty);
                 let queue = self.queue.stream_name.clone();
                 let message_id = msg_id.clone();
                 if let Ok(handle) = tokio::runtime::Handle::try_current() {
                     handle.spawn(async move {
                         in_flight.lock().await.remove(&message_id);
+                        own_pending_dirty.store(true, Ordering::Release);
                         tracing::warn!(
                             queue = queue,
                             message_id = message_id,

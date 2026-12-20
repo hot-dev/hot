@@ -93,12 +93,23 @@ struct TaskExecutionServices {
     blob_config: hot::blob::BlobConfig,
     /// Process-wide sharded database emitter shared across all code tasks so
     /// each task does not spawn and tear down its own emitter + 8 DB writer shards.
-    shared_emitter: Arc<hot::lang::emitter::DatabaseEngineEventEmitter>,
+    shared_emitter: std::sync::Mutex<SharedEmitter>,
     /// Optional concurrency gate when `code_max` is configured independently of
     /// CPU `RunSlots` (keeps `slot_status` accurate and enforces `code_max`).
     code_max_slots: Option<Arc<Semaphore>>,
     stores: Mutex<HashMap<TenantStoreKey, CachedTenantStore>>,
     cache_max_entries: usize,
+}
+
+/// The emitter code tasks share. One built while file storage was down has
+/// no blob store, so it is replaced once storage is back.
+struct SharedEmitter {
+    current: Arc<hot::lang::emitter::DatabaseEngineEventEmitter>,
+    /// False while blobs are enabled and `current` was built without storage.
+    blob_store_settled: bool,
+    /// Replaced emitters. Tasks that started on one still write to it, so
+    /// they are shut down with the worker, not when they are replaced.
+    retired: Vec<Arc<hot::lang::emitter::DatabaseEngineEventEmitter>>,
 }
 
 impl TaskExecutionServices {
@@ -138,12 +149,16 @@ impl TaskExecutionServices {
         } else {
             None
         };
-        let shared_emitter = Arc::new(
-            hot::lang::emitter::DatabaseEngineEventEmitter::new_with_pool_and_blob_store(
-                (*db).clone(),
-                emitter_blob_store,
+        let shared_emitter = std::sync::Mutex::new(SharedEmitter {
+            blob_store_settled: !blob_config.enabled() || emitter_blob_store.is_some(),
+            current: Arc::new(
+                hot::lang::emitter::DatabaseEngineEventEmitter::new_with_pool_and_blob_store(
+                    (*db).clone(),
+                    emitter_blob_store,
+                ),
             ),
-        );
+            retired: Vec::new(),
+        });
 
         Self {
             db,
@@ -158,8 +173,39 @@ impl TaskExecutionServices {
         }
     }
 
-    fn shared_emitter(&self) -> Arc<dyn EngineEventEmitter> {
-        Arc::clone(&self.shared_emitter) as Arc<dyn EngineEventEmitter>
+    /// The shared emitter. `storage` is the caller's file storage, which is
+    /// retried on demand after a failed startup: the first call that has it
+    /// gives an emitter built without a blob store its replacement.
+    fn shared_emitter(
+        &self,
+        storage: Option<&Arc<dyn hot::file_storage::FileStorage>>,
+    ) -> Arc<dyn EngineEventEmitter> {
+        let mut shared = self
+            .shared_emitter
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if !shared.blob_store_settled
+            && let Some(storage) = storage
+        {
+            let blob_store = Arc::new(hot::blob::BlobStore::new(
+                Arc::clone(&self.db),
+                Arc::clone(storage),
+                self.blob_config.clone(),
+            ));
+            let emitter = Arc::new(
+                hot::lang::emitter::DatabaseEngineEventEmitter::new_with_pool_and_blob_store(
+                    (*self.db).clone(),
+                    Some(blob_store),
+                ),
+            );
+            let previous = std::mem::replace(&mut shared.current, emitter);
+            shared.retired.push(previous);
+            shared.blob_store_settled = true;
+            tracing::info!(
+                "Task worker call tracing uses blob storage after its lazy initialization"
+            );
+        }
+        Arc::clone(&shared.current) as Arc<dyn EngineEventEmitter>
     }
 
     fn code_max_slots(&self) -> Option<&Arc<Semaphore>> {
@@ -167,8 +213,22 @@ impl TaskExecutionServices {
     }
 
     async fn shutdown(&self) {
-        if let Err(e) = self.shared_emitter.shutdown().await {
-            tracing::warn!("Task worker shared emitter shutdown warning: {}", e);
+        let emitters: Vec<_> = {
+            let shared = self
+                .shared_emitter
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            shared
+                .retired
+                .iter()
+                .chain(std::iter::once(&shared.current))
+                .cloned()
+                .collect()
+        };
+        for emitter in emitters {
+            if let Err(e) = emitter.shutdown().await {
+                tracing::warn!("Task worker shared emitter shutdown warning: {}", e);
+            }
         }
     }
 
@@ -2390,6 +2450,27 @@ pub async fn run_with_stream_pubsub(
                         }
                     }
                 }
+            }
+
+            // The claimer reads ahead of its free slots. Hand the deliveries no
+            // task started back to the group now, so another worker gets them
+            // at once instead of after this consumer's orphan idle. Deliveries
+            // the running tasks hold stay where they are.
+            match tokio::time::timeout(std::time::Duration::from_secs(5), tq.release_unstarted())
+                .await
+            {
+                Ok(Ok(0)) => {}
+                Ok(Ok(released)) => tracing::info!(
+                    released,
+                    "Task queue claimer handed unstarted deliveries back to the queue"
+                ),
+                Ok(Err(e)) => tracing::warn!(
+                    "Task queue claimer could not hand unstarted deliveries back; they stay pending until reclaimed: {}",
+                    e
+                ),
+                Err(_) => tracing::warn!(
+                    "Task queue claimer timed out handing unstarted deliveries back; the rest stay pending until reclaimed"
+                ),
             }
 
             // Wait for all spawned in-flight task executions to settle before
@@ -7129,7 +7210,8 @@ async fn process_code_task(
 
     let origin_run_id = execution_context.origin_run_id;
 
-    let emitter: Option<Arc<dyn EngineEventEmitter>> = Some(execution_services.shared_emitter());
+    let emitter: Option<Arc<dyn EngineEventEmitter>> =
+        Some(execution_services.shared_emitter(file_storage.as_ref()));
 
     let db_exec = Arc::clone(&db);
     let sp_exec = Arc::clone(&stream_publisher);
@@ -7201,7 +7283,8 @@ async fn process_code_task(
                 stream_id,
                 &function_name,
                 &task_type,
-                TaskStatus::Failed,
+                // The same status as a timeout during setup or execution.
+                TaskStatus::TimedOut,
                 Some(&timeout_err),
                 None,
                 Some(&worker_id),
@@ -8028,17 +8111,20 @@ async fn persist_terminal_task_with_retry_and_finalize(
                 // our completion for a write somebody else made.
                 match tokio::time::timeout(DB_CALL_TIMEOUT, Task::get(db, task_id)).await {
                     Ok(Ok(task)) => {
-                        if task.task_status_id == TaskStatus::Cancelled.as_id()
+                        if task.task_status_id != TaskStatus::Queued.as_id()
+                            && task.task_status_id != TaskStatus::Running.as_id()
                             && task.run_id.is_none()
                             && let (Some(worker), Some(run_id)) = (fence_worker, link_run_id)
                             && task.worker_id.as_deref() == Some(worker)
                         {
-                            // Cancellation already won (including when this worker
-                            // is reporting success or failure). Fill the missing
-                            // run link for our claim without overwriting its state.
+                            // Another actor's terminal write already won: a
+                            // cancellation, or the reaper failing the row
+                            // (including when this worker is reporting success
+                            // or failure). Fill the missing run link for our
+                            // claim without overwriting its state.
                             match tokio::time::timeout(
                                 attempt_timeout,
-                                Task::link_cancelled_run(db, task_id, worker, run_id),
+                                Task::link_terminal_run(db, task_id, worker, run_id),
                             )
                             .await
                             {
@@ -8048,7 +8134,7 @@ async fn persist_terminal_task_with_retry_and_finalize(
                                         task_id = %task_id,
                                         attempt,
                                         max_attempts,
-                                        "Failed to link run_id on cancelled task: {}",
+                                        "Failed to link run_id on terminal task: {}",
                                         e
                                     );
                                     if attempt < max_attempts {
@@ -8064,7 +8150,7 @@ async fn persist_terminal_task_with_retry_and_finalize(
                                         task_id = %task_id,
                                         attempt,
                                         max_attempts,
-                                        "Timed out linking run_id on cancelled task"
+                                        "Timed out linking run_id on terminal task"
                                     );
                                     if attempt < max_attempts {
                                         tokio::time::sleep(std::time::Duration::from_millis(
@@ -13296,6 +13382,70 @@ mod tests {
             .await,
             "a replay differing only in JSON number variant must count as ours"
         );
+    }
+
+    /// The reaper (or any other actor) can fail the row while the VM still
+    /// runs. The owner's late terminal write loses, but its run stays linked.
+    #[tokio::test]
+    async fn a_terminal_write_that_loses_still_links_the_owners_run() {
+        let db = hot::db::test_db().await;
+        let data = hot::db::insert_test_data(&db).await.unwrap();
+        let task_id = data.run_id;
+        Task::insert(
+            &db,
+            &task_id,
+            &data.env_id,
+            &data.stream_id,
+            &data.build_id,
+            None,
+            "::app/work",
+            None,
+            None,
+            "code",
+            60_000,
+            Some(&data.user_id),
+        )
+        .await
+        .unwrap();
+        assert!(
+            Task::claim_for_worker(&db, &task_id, "owner")
+                .await
+                .unwrap()
+        );
+        let reaped = task_failure_json("interrupted by worker crash", None);
+        assert!(
+            Task::complete(
+                &db,
+                &task_id,
+                &TaskStatus::Failed,
+                Some(&reaped),
+                None,
+                None
+            )
+            .await
+            .unwrap()
+        );
+        let ours = serde_json::json!({"ok": true});
+        for (worker, linked) in [("stale", false), ("owner", true)] {
+            let (persisted, _) = persist_terminal_task_with_retry_and_finalize(
+                &db,
+                &task_id,
+                &TaskStatus::Completed,
+                Some(&ours),
+                None,
+                Some(worker),
+                None,
+                Some(&data.run_id),
+                std::time::Duration::from_secs(1),
+                2,
+            )
+            .await;
+            assert!(!persisted, "the reaper's write stands");
+            let row = Task::get(&db, &task_id).await.unwrap();
+            assert_eq!(row.run_id, linked.then_some(data.run_id));
+            assert_eq!(row.status(), Some(TaskStatus::Failed));
+            assert_eq!(row.result.as_ref(), Some(&reaped));
+        }
     }
 
     #[tokio::test]

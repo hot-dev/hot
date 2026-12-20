@@ -1679,15 +1679,16 @@ impl Task {
         Ok(())
     }
 
-    /// A cooperative cancellation can win before the worker's terminal write.
-    /// Preserve its state and only fill a missing run link for the same owner.
-    pub async fn link_cancelled_run(
+    /// Another actor (a cooperative cancellation, the zombie reaper) can make
+    /// the row terminal before the worker's own terminal write. Preserve that
+    /// state and only fill a missing run link for the same owner.
+    pub async fn link_terminal_run(
         db: &crate::db::DatabasePool,
         task_id: &Uuid,
         worker_id: &str,
         run_id: &Uuid,
     ) -> Result<(), TaskError> {
-        const SQL: &str = "UPDATE task SET run_id = $1 WHERE task_id = $2 AND worker_id = $3 AND task_status_id = 5 AND run_id IS NULL";
+        const SQL: &str = "UPDATE task SET run_id = $1 WHERE task_id = $2 AND worker_id = $3 AND task_status_id NOT IN (1, 2) AND run_id IS NULL";
         match db {
             crate::db::DatabasePool::Postgres(pool) => {
                 sqlx::query(SQL)

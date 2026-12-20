@@ -191,11 +191,18 @@ impl DestinationPolicy {
         let host = url
             .host()
             .ok_or_else(|| "outbound URL must include a host".to_string())?;
-        match host {
-            url::Host::Ipv4(ip) => self.check(None, ip.into()),
-            url::Host::Ipv6(ip) => self.check(None, ip.into()),
-            url::Host::Domain(_) => Ok(()),
+        let ip: IpAddr = match host {
+            url::Host::Ipv4(ip) => ip.into(),
+            url::Host::Ipv6(ip) => ip.into(),
+            url::Host::Domain(_) => return Ok(()),
+        };
+        if self.egress_proxy().is_some() {
+            // As in `route`: behind the proxy only the address is checked.
+            return self.check(None, ip);
         }
+        // An operator may list the address itself in `network.allow-hosts`.
+        // It is named as `resolve_url` names it: no brackets around IPv6.
+        self.check(Some(&ip.to_string()), ip)
     }
 
     /// Return a pooled `reqwest::Client` configured for this policy and
@@ -218,8 +225,14 @@ impl DestinationPolicy {
             return Ok(client);
         }
 
+        // Idle connections are kept only briefly. A server that closes its
+        // keep-alive connections sooner than the client (many do within a few
+        // seconds) would otherwise fail a request written as it closes, and a
+        // request that is not idempotent is not sent again.
+        const POOL_IDLE_TIMEOUT: Duration = Duration::from_secs(2);
         let mut builder = client_builder()
             .connect_timeout(Duration::from_secs(30))
+            .pool_idle_timeout(POOL_IDLE_TIMEOUT)
             .redirect(reqwest::redirect::Policy::none());
         if let Some(read_timeout) = idle_read_timeout {
             builder = builder.read_timeout(read_timeout);
@@ -634,6 +647,18 @@ mod tests {
 
     fn reaches(policy: &DestinationPolicy, host: Option<&str>, ip: &str) -> bool {
         policy.check(host, ip.parse().unwrap()).is_ok()
+    }
+
+    #[test]
+    fn an_address_written_in_a_url_matches_allow_hosts() {
+        let policy = rules(crate::val!({ "allow-hosts": ["10.0.0.5"] }));
+        let literal = |url: &str| policy.check_url_literal(&Url::parse(url).unwrap());
+        assert!(literal("http://10.0.0.5/health").is_ok());
+        assert!(literal("http://10.0.0.6/health").is_err());
+        assert!(
+            literal("http://name.example/").is_ok(),
+            "names are checked on connect"
+        );
     }
 
     #[test]
