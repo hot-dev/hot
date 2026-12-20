@@ -7117,7 +7117,7 @@ async fn execute_single_event_handler(
         build,
         None,
         false,
-        false,
+        None,
         env_id,
         worker_conf,
         event_handler,
@@ -7149,7 +7149,7 @@ async fn execute_single_event_handler_with_opts(
     build: &Build,
     preloaded_project: Option<Project>,
     pre_admitted: bool,
-    origin_verified: bool,
+    verified_origin: Option<Uuid>,
     env_id: &Uuid,
     worker_conf: &Val,
     event_handler: &EventHandler,
@@ -7176,7 +7176,7 @@ async fn execute_single_event_handler_with_opts(
         build,
         preloaded_project,
         pre_admitted,
-        origin_verified,
+        verified_origin,
         env_id,
         worker_conf,
         event_handler,
@@ -7220,8 +7220,11 @@ async fn validate_event_origin_scope(
     db: &DatabasePool,
     env_id: Uuid,
     origin_run_id: Option<Uuid>,
+    verified_origin: Option<Uuid>,
 ) -> Result<(), String> {
-    if let Some(origin_run_id) = origin_run_id {
+    if let Some(origin_run_id) = origin_run_id
+        && Some(origin_run_id) != verified_origin
+    {
         let origin = hot::db::Run::get_run(db, &origin_run_id)
             .await
             .map_err(|error| format!("Cannot resolve event origin run: {error}"))?;
@@ -7238,7 +7241,7 @@ async fn execute_single_event_handler_inner(
     build: &Build,
     preloaded_project: Option<Project>,
     pre_admitted: bool,
-    origin_verified: bool,
+    verified_origin: Option<Uuid>,
     _env_id: &Uuid,
     worker_conf: &Val,
     event_handler: &EventHandler,
@@ -7364,9 +7367,7 @@ async fn execute_single_event_handler_inner(
     // Payload retry metadata can override the queue context checked during
     // hydration. Validate the final origin before any execution/trace writes,
     // including on SQLite where a scoped handle does not filter reads.
-    if !origin_verified {
-        validate_event_origin_scope(db, project.env_id, origin_run_id).await?;
-    }
+    validate_event_origin_scope(db, project.env_id, origin_run_id, verified_origin).await?;
 
     // For stream_id: use the stream_id from the event
     // The event was already created with a stream_id by the scheduler/publisher
@@ -12070,7 +12071,7 @@ pub async fn run_with_components_shared_context_and_db(
                                                                 {
                                                                     timing.handler_dispatched_at = Some(chrono::Utc::now());
                                                                 }
-                                                                let execution_future = execute_single_event_handler_with_opts(db, &handler_build, handler_project, true, true, &env_id, &worker_conf_ref, &event_handler, &handler_event_message, _emitter_ref.clone(), _event_publisher_ref.clone(), encryption_ref.clone(), cache_ref.clone(), shutdown_coord_ref.clone(), run_id, build_path_cache_ref.clone(), dev_context_storage_ref.clone(), stream_publisher_ref.clone(), task_queue_ref.clone(), execution_services_ref.clone(), blocking_execution_slots_ref.clone(), claim_ref.clone());
+                                                                let execution_future = execute_single_event_handler_with_opts(db, &handler_build, handler_project, true, event_message.body.execution_context.origin_run_id, &env_id, &worker_conf_ref, &event_handler, &handler_event_message, _emitter_ref.clone(), _event_publisher_ref.clone(), encryption_ref.clone(), cache_ref.clone(), shutdown_coord_ref.clone(), run_id, build_path_cache_ref.clone(), dev_context_storage_ref.clone(), stream_publisher_ref.clone(), task_queue_ref.clone(), execution_services_ref.clone(), blocking_execution_slots_ref.clone(), claim_ref.clone());
 
                                                                                             match execution_future.await {
                                                                                                 Ok(()) => {
@@ -17799,7 +17800,7 @@ fn (): Map { retries() }
             &val!({}),
         )
         .unwrap();
-        validate_event_origin_scope(&db, fixture.env_id, retry.origin_run_id)
+        validate_event_origin_scope(&db, fixture.env_id, retry.origin_run_id, None)
             .await
             .unwrap();
         let other_env = Uuid::now_v7();
@@ -17807,17 +17808,17 @@ fn (): Map { retries() }
             .await
             .unwrap();
         assert!(
-            validate_event_origin_scope(&db, other_env, retry.origin_run_id)
+            validate_event_origin_scope(&db, other_env, retry.origin_run_id, Some(Uuid::now_v7()))
                 .await
                 .unwrap_err()
                 .contains("another environment")
         );
         assert!(
-            validate_event_origin_scope(&db, fixture.env_id, Some(Uuid::now_v7()))
+            validate_event_origin_scope(&db, fixture.env_id, Some(Uuid::now_v7()), None)
                 .await
                 .is_err()
         );
-        validate_event_origin_scope(&db, other_env, None)
+        validate_event_origin_scope(&db, other_env, None, None)
             .await
             .unwrap();
     }
@@ -19845,6 +19846,50 @@ fn (event) {{ "{name}" }}
         assert!(!is_permanent_setup_failure(
             "Parse errors near [context-unreadable]"
         ));
+    }
+
+    #[tokio::test]
+    async fn project_context_overrides_environment_defaults() {
+        let db = hot::db::test_db().await;
+        let data = hot::db::insert_test_data(&db).await.unwrap();
+        let services = WorkerExecutionServices::new(Arc::new(db.clone()), &val!({})).await;
+        let key = TenantContextKey {
+            org_id: data.org_id,
+            env_id: data.env_id,
+            project_id: data.project_id,
+        };
+        let cipher = ContextEncryption::from_master_key([7u8; 32]);
+        let default = cipher.encrypt(r#""default""#, &data.org_id).unwrap();
+        Context::insert_env(
+            &db,
+            &Uuid::now_v7(),
+            &data.env_id,
+            "API_KEY",
+            &default,
+            None,
+            &data.user_id,
+        )
+        .await
+        .unwrap();
+        let secret = cipher.encrypt(r#""override""#, &data.org_id).unwrap();
+        Context::insert_project(
+            &db,
+            &Uuid::now_v7(),
+            &data.project_id,
+            "API_KEY",
+            &secret,
+            None,
+            &data.user_id,
+        )
+        .await
+        .unwrap();
+        let loaded = services.context_for(&cipher, key).await.unwrap();
+        assert_eq!(loaded.get("API_KEY"), Some(&Val::from("override")));
+        let (_, unrelated) =
+            Context::get_by_env_and_project(&db, &Uuid::now_v7(), &data.project_id)
+                .await
+                .unwrap();
+        assert!(unrelated.is_empty());
     }
 
     #[tokio::test]

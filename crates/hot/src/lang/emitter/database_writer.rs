@@ -1914,12 +1914,10 @@ WHERE hot.call.run_id = EXCLUDED.run_id
                                 .await?;
                             }
                             if let Some(evt_id) = ctx.event_id {
-                                sqlx::query(
-                                    "UPDATE event SET handled = true WHERE event_id = $1 AND handled = false",
-                                )
-                                .bind(evt_id)
-                                .execute(&mut *tx)
-                                .await?;
+                                sqlx::query(crate::db::event::MARK_HANDLED_PG)
+                                    .bind(evt_id)
+                                    .execute(&mut *tx)
+                                    .await?;
                             }
                             tx.commit().await?;
                             Ok(rows_affected)
@@ -1972,12 +1970,10 @@ WHERE hot.call.run_id = EXCLUDED.run_id
                                 .await?;
                             }
                             if let Some(evt_id) = ctx.event_id {
-                                sqlx::query(
-                                    "UPDATE event SET handled = 1 WHERE event_id = ? AND handled = 0",
-                                )
-                                .bind(evt_id)
-                                .execute(&mut *tx)
-                                .await?;
+                                sqlx::query(crate::db::event::MARK_HANDLED_SQLITE)
+                                    .bind(evt_id)
+                                    .execute(&mut *tx)
+                                    .await?;
                             }
                             tx.commit().await?;
                             Ok(rows_affected)
@@ -2287,12 +2283,10 @@ WHERE hot.call.run_id = EXCLUDED.run_id
                     .await?;
                 }
                 if let Some(evt_id) = ctx.event_id {
-                    sqlx::query(
-                        "UPDATE event SET handled = true WHERE event_id = $1 AND handled = false",
-                    )
-                    .bind(evt_id)
-                    .execute(&mut *tx)
-                    .await?;
+                    sqlx::query(crate::db::event::MARK_HANDLED_PG)
+                        .bind(evt_id)
+                        .execute(&mut *tx)
+                        .await?;
                 }
                 tx.commit().await?;
                 rows_affected
@@ -2340,7 +2334,7 @@ WHERE hot.call.run_id = EXCLUDED.run_id
                     .await?;
                 }
                 if let Some(evt_id) = ctx.event_id {
-                    sqlx::query("UPDATE event SET handled = 1 WHERE event_id = ? AND handled = 0")
+                    sqlx::query(crate::db::event::MARK_HANDLED_SQLITE)
                         .bind(evt_id)
                         .execute(&mut *tx)
                         .await?;
@@ -3709,7 +3703,7 @@ mod tests {
         crate::db::stream::Stream::create_or_get_stream(&db, stream_id, data.env_id)
             .await
             .unwrap();
-        crate::db::Event::insert_event(
+        crate::db::Event::insert_event_with_outbox(
             &db,
             &event_id,
             &data.env_id,
@@ -3719,6 +3713,7 @@ mod tests {
             chrono::Utc::now(),
             &data.user_id,
             None,
+            &serde_json::json!({"pending":true}),
         )
         .await
         .unwrap();
@@ -3782,6 +3777,16 @@ mod tests {
             result: Val::from("ok"),
         });
         writer.flush_run(run_id).await.unwrap();
+
+        // Run creation also settles the outbox if the publisher exited early.
+        let settled: bool = sqlx::query_scalar(
+            "SELECT handled AND enqueue_payload IS NULL AND enqueue_leased_until IS NULL FROM event WHERE event_id = ?",
+        )
+        .bind(event_id)
+        .fetch_one(pool)
+        .await
+        .unwrap();
+        assert!(settled);
 
         assert_eq!(total_runs(stream_id).await, 1);
         let run = crate::db::run::Run::get_run(&db, &run_id).await.unwrap();

@@ -7335,11 +7335,6 @@ async fn process_code_task(
                     false
                 }
             };
-            if run_ensured && !matches!(db.as_ref(), DatabasePool::Postgres(_))
-                && let Err(e) = hot::db::Task::set_run_id(&db, &task_id, &run_id).await
-            {
-                tracing::warn!(task_id = %task_id, run_id = %run_id, "Failed to set task run_id: {}", e);
-            }
             let link_run_id = run_ensured.then_some(&run_id);
             if finish_task_with_event(&db, &stream_publisher, &task_id, env_id, stream_id, &function_name, &task_type, TaskStatus::Cancelled, Some(&cancellation), None, Some(&worker_id), false, link_run_id).await {
                 terminal_persisted.store(true, Ordering::Release);
@@ -7377,15 +7372,6 @@ async fn process_code_task(
         }
     };
 
-    // On Postgres, `run_id` is linked inside the terminal `UPDATE task` below
-    // (saving a separate `UPDATE task` transaction and trigger pass). Keep the
-    // explicit link on SQLite.
-    if run_ensured
-        && !matches!(db.as_ref(), DatabasePool::Postgres(_))
-        && let Err(e) = hot::db::Task::set_run_id(&db, &task_id, &run_id).await
-    {
-        tracing::warn!(task_id = %task_id, run_id = %run_id, "Failed to set task run_id: {}", e);
-    }
     let link_run_id = run_ensured.then_some(&run_id);
 
     match execution_result {
@@ -7988,7 +7974,7 @@ async fn persist_terminal_task_with_retry_and_finalize(
     let mut finalized_duration: Option<Option<i64>> = None;
     for attempt in 1..=max_attempts {
         let write = async {
-            match retry_task_id {
+            let outcome = match retry_task_id {
                 Some(retry_task_id) => Task::complete_with_retry_and_finalize(
                     db,
                     task_id,
@@ -8026,7 +8012,15 @@ async fn persist_terminal_task_with_retry_and_finalize(
                     Some(duration) => (true, duration),
                     None => (false, None),
                 }),
+            }?;
+            if !outcome.0
+                && let (Some(worker), Some(run_id)) = (fence_worker, link_run_id)
+            {
+                // Cancellation may already have won, including when this worker
+                // is reporting success or failure. Do not overwrite its status.
+                Task::link_cancelled_run(db, task_id, worker, run_id).await?;
             }
+            Ok::<_, hot::db::task::TaskError>(outcome)
         };
         match tokio::time::timeout(attempt_timeout, write).await {
             Ok(Ok((true, duration))) => {
@@ -13262,6 +13256,56 @@ mod tests {
             .await,
             "a replay differing only in JSON number variant must count as ours"
         );
+    }
+
+    #[tokio::test]
+    async fn cancelled_run_link_is_fenced_and_preserves_cancellation() {
+        let db = hot::db::test_db().await;
+        let data = hot::db::insert_test_data(&db).await.unwrap();
+        let task_id = data.run_id;
+        Task::insert(
+            &db,
+            &task_id,
+            &data.env_id,
+            &data.stream_id,
+            &data.build_id,
+            None,
+            "::app/work",
+            None,
+            None,
+            "code",
+            60_000,
+            Some(&data.user_id),
+        )
+        .await
+        .unwrap();
+        assert!(
+            Task::claim_for_worker(&db, &task_id, "owner")
+                .await
+                .unwrap()
+        );
+        assert!(Task::cancel(&db, &task_id, &data.env_id).await.unwrap());
+        let cancellation = task_cancellation_json("cancelled", None);
+        for (worker, expected) in [("stale", false), ("owner", true)] {
+            let (persisted, _) = persist_terminal_task_with_retry_and_finalize(
+                &db,
+                &task_id,
+                &TaskStatus::Cancelled,
+                Some(&cancellation),
+                None,
+                Some(worker),
+                None,
+                Some(&data.run_id),
+                std::time::Duration::from_secs(1),
+                2,
+            )
+            .await;
+            assert_eq!(persisted, expected);
+            let row = Task::get(&db, &task_id).await.unwrap();
+            assert_eq!(row.run_id, expected.then_some(data.run_id));
+            assert_eq!(row.status(), Some(TaskStatus::Cancelled));
+            assert!(row.result.is_none());
+        }
     }
 
     #[tokio::test]

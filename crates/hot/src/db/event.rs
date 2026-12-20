@@ -51,6 +51,10 @@ pub struct Event {
     pub access_id: Option<Uuid>,
 }
 
+pub(crate) const MARK_HANDLED_PG: &str = "UPDATE event SET handled = true, enqueue_leased_until = NULL, enqueue_payload = NULL WHERE event_id = $1 AND (handled = false OR enqueue_leased_until IS NOT NULL OR enqueue_payload IS NOT NULL)";
+
+pub(crate) const MARK_HANDLED_SQLITE: &str = "UPDATE event SET handled = 1, enqueue_leased_until = NULL, enqueue_payload = NULL WHERE event_id = ? AND (handled = 0 OR enqueue_leased_until IS NOT NULL OR enqueue_payload IS NOT NULL)";
+
 impl Event {
     /// Get event by ID
     /// Load an event together with its owning environment/organization
@@ -298,21 +302,17 @@ impl Event {
     ) -> Result<(), EventError> {
         match db {
             crate::db::DatabasePool::Postgres(pg_pool) => {
-                sqlx::query(
-                    "UPDATE event SET handled = true, enqueue_leased_until = NULL, enqueue_payload = NULL WHERE event_id = $1 AND (handled = false OR enqueue_leased_until IS NOT NULL OR enqueue_payload IS NOT NULL)",
-                )
-                .bind(event_id)
-                .execute(pg_pool)
-                .await?;
+                sqlx::query(MARK_HANDLED_PG)
+                    .bind(event_id)
+                    .execute(pg_pool)
+                    .await?;
                 Ok(())
             }
             crate::db::DatabasePool::Sqlite(sqlite_pool) => {
-                sqlx::query(
-                    "UPDATE event SET handled = 1, enqueue_leased_until = NULL, enqueue_payload = NULL WHERE event_id = ? AND (handled = 0 OR enqueue_leased_until IS NOT NULL OR enqueue_payload IS NOT NULL)",
-                )
-                .bind(event_id)
-                .execute(sqlite_pool)
-                .await?;
+                sqlx::query(MARK_HANDLED_SQLITE)
+                    .bind(event_id)
+                    .execute(sqlite_pool)
+                    .await?;
                 Ok(())
             }
         }

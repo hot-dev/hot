@@ -84,9 +84,8 @@ impl Context {
         Ok(row)
     }
 
-    /// Get all context variables for an environment (env-level only)
-    /// Load both environment-level (`project_id IS NULL`) and project-level
-    /// (`project_id = project_id`) active context variables in a single query.
+    /// Context rows have exactly one owner. Check the project's environment
+    /// explicitly as SQLite does not have PostgreSQL's row-level policies.
     /// Returns `(env_vars, project_vars)`, each ordered by key.
     pub async fn get_by_env_and_project(
         db: &crate::db::DatabasePool,
@@ -100,7 +99,12 @@ impl Context {
                     SELECT context_id, env_id, project_id, key, value, description, active,
                            created_at, created_by_user_id, updated_at, updated_by_user_id
                     FROM context
-                    WHERE env_id = ? AND (project_id IS NULL OR project_id = ?) AND active = 1
+                    WHERE active = 1 AND (
+                        (env_id = ?1 AND project_id IS NULL)
+                        OR (env_id IS NULL AND project_id = ?2 AND EXISTS (
+                            SELECT 1 FROM project p WHERE p.project_id = ?2 AND p.env_id = ?1
+                        ))
+                    )
                     ORDER BY key
                     "#,
                 )
@@ -115,7 +119,12 @@ impl Context {
                     SELECT context_id, env_id, project_id, key, value, description, active,
                            created_at, created_by_user_id, updated_at, updated_by_user_id
                     FROM context
-                    WHERE env_id = $1 AND (project_id IS NULL OR project_id = $2) AND active = true
+                    WHERE active = true AND (
+                        (env_id = $1 AND project_id IS NULL)
+                        OR (env_id IS NULL AND project_id = $2 AND EXISTS (
+                            SELECT 1 FROM project p WHERE p.project_id = $2 AND p.env_id = $1
+                        ))
+                    )
                     ORDER BY key
                     "#,
                 )
@@ -137,6 +146,7 @@ impl Context {
         Ok((env_vars, project_vars))
     }
 
+    /// Get all context variables for an environment (env-level only)
     pub async fn get_by_env(
         db: &crate::db::DatabasePool,
         env_id: &Uuid,

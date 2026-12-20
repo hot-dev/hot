@@ -389,6 +389,7 @@ impl TerminalWrite<'_> {
                         stop_time = ?2,
                         duration_ms = COALESCE(?8, CAST((julianday(?2) - julianday(start_time)) * 86400000 AS INTEGER)),
                         result = ?3,
+                        run_id = COALESCE(?10, run_id),
                         reserved_compute_units = CASE WHEN ?9 THEN 0 ELSE reserved_compute_units END,
                         reserved_duration_ms = CASE WHEN ?9 THEN 0 ELSE reserved_duration_ms END
                     WHERE task_id = ?4
@@ -404,6 +405,7 @@ impl TerminalWrite<'_> {
         .bind(self.fence_worker)
         .bind(self.duration_ms_override)
         .bind(self.settles_cancelled())
+        .bind(self.run_id)
         .execute(executor)
         .await?
         .rows_affected())
@@ -1671,6 +1673,36 @@ impl Task {
                     .bind(run_id)
                     .bind(task_id)
                     .execute(sqlite_pool)
+                    .await?;
+            }
+        }
+        Ok(())
+    }
+
+    /// A cooperative cancellation can win before the worker's terminal write.
+    /// Preserve its state and only fill a missing run link for the same owner.
+    pub async fn link_cancelled_run(
+        db: &crate::db::DatabasePool,
+        task_id: &Uuid,
+        worker_id: &str,
+        run_id: &Uuid,
+    ) -> Result<(), TaskError> {
+        const SQL: &str = "UPDATE task SET run_id = $1 WHERE task_id = $2 AND worker_id = $3 AND task_status_id = 5 AND run_id IS NULL";
+        match db {
+            crate::db::DatabasePool::Postgres(pool) => {
+                sqlx::query(SQL)
+                    .bind(run_id)
+                    .bind(task_id)
+                    .bind(worker_id)
+                    .execute(pool)
+                    .await?;
+            }
+            crate::db::DatabasePool::Sqlite(pool) => {
+                sqlx::query(SQL)
+                    .bind(run_id)
+                    .bind(task_id)
+                    .bind(worker_id)
+                    .execute(pool)
                     .await?;
             }
         }

@@ -203,6 +203,12 @@ async fn publish_event_to_queue(
     Ok(published)
 }
 
+// Tokio tasks do not inherit the request's task-local database scope.
+// Capture the authorized scope before committing an event that needs settlement.
+fn outbox_settlement_db(pool: &hot::db::ScopedPgPool) -> Result<DatabasePool, sqlx::Error> {
+    Ok(DatabasePool::Postgres(pool.with_scope(pool.scope()?)))
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn publish_event_to_queue_returning_stored(
     queue: &dyn Queue<Message>,
@@ -248,6 +254,10 @@ async fn publish_event_to_queue_returning_stored(
     let outbox_payload = serde_json::to_value(&outbox_message)
         .map_err(|e| internal_error(format!("Failed to serialize event outbox payload: {e}")))?;
 
+    let settle_db = match db {
+        DatabasePool::Postgres(pool) => Some(outbox_settlement_db(pool).map_err(internal_error)?),
+        DatabasePool::Sqlite(_) => None,
+    };
     let (stored_event_time, created_at, stored_event_data) =
         Event::insert_event_with_outbox_returning_stored(
             db,
@@ -274,9 +284,8 @@ async fn publish_event_to_queue_returning_stored(
             // HTTP response path (the lease is 120s and worker `handled`
             // updates also clear it). On SQLite we settle synchronously for
             // deterministic single-process tests and lock avoidance.
-            match db {
-                DatabasePool::Postgres(_) => {
-                    let settle_db = db.clone();
+            match settle_db {
+                Some(settle_db) => {
                     tokio::spawn(async move {
                         if let Err(error) = Event::finish_enqueue(&settle_db, &event_id).await {
                             tracing::warn!(
@@ -286,7 +295,7 @@ async fn publish_event_to_queue_returning_stored(
                         }
                     });
                 }
-                DatabasePool::Sqlite(_) => {
+                None => {
                     if let Err(error) = Event::finish_enqueue(db, &event_id).await {
                         tracing::warn!(
                             %event_id,
@@ -1052,6 +1061,32 @@ mod tests {
     use hot::val;
     use std::sync::Mutex;
     use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[tokio::test]
+    async fn outbox_scope_survives_background_settlement() {
+        let pool = hot::db::ScopedPgPool::from(
+            sqlx::postgres::PgPoolOptions::new()
+                .connect_lazy("postgres://localhost/hot")
+                .unwrap(),
+        );
+        let scope = hot::db::DatabaseScope::Environment {
+            org_id: Uuid::new_v4(),
+            env_id: Uuid::new_v4(),
+        };
+        let db = hot::db::with_database_scope(scope.clone(), async {
+            outbox_settlement_db(&pool).unwrap()
+        })
+        .await;
+        let actual = tokio::spawn(async move {
+            let DatabasePool::Postgres(pool) = db else {
+                unreachable!()
+            };
+            pool.scope().unwrap()
+        })
+        .await
+        .unwrap();
+        assert_eq!(actual, scope);
+    }
 
     #[test]
     fn api_event_queue_is_cached() {

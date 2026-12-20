@@ -1,7 +1,9 @@
 //! Billing-account request limits and connection admission.
 //!
-//! Request RPS uses an atomic database counter with fixed one-second windows,
-//! shared by sibling organizations and API replicas. Immutable env ownership
+//! Request RPS uses one atomic counter per account in fixed one-second windows,
+//! shared by sibling organizations and API replicas. All enforced routes use
+//! Redis when configured and the database otherwise. Redis failures return 503
+//! so a second counter cannot grant an additional budget. Immutable env ownership
 //! and root entitlement caches avoid repeated feature reads. In-flight and SSE
 //! connection counters are additionally enforced per process and credential.
 //! Those limits protect each replica's own sockets and memory, so they stay
@@ -530,7 +532,7 @@ async fn org_rate_limit_rps(
 
 async fn acquire_account_request_with_backend(
     db: &hot::db::DatabasePool,
-    conf: Option<&Val>,
+    conf: &Val,
     root_id: &Uuid,
     rate_limit_rps: i64,
 ) -> Result<bool, RateLimitExceeded> {
@@ -540,32 +542,22 @@ async fn acquire_account_request_with_backend(
     if rate_limit_rps == 0 {
         return Ok(false);
     }
-    // Use Redis fixed-window Lua rate limiting when Redis is configured so API
-    // requests do not contend on Postgres `account_request_window` row locks.
-    // Fall back transparently to Postgres if Redis is absent or transiently
-    // unreachable.
-    if let Some(conf) = conf {
-        let redis_uri = conf.get_str_or_default("redis.uri", "");
-        if !redis_uri.is_empty() && redis_uri != "null" {
-            let redis_cluster = conf.get_bool_or_default("redis.cluster", false);
-            match hot::redis::try_acquire_account_request_redis(
-                &redis_uri,
-                redis_cluster,
-                *root_id,
-                rate_limit_rps,
+    let redis_uri = conf.get_str_or_default("redis.uri", "");
+    if !redis_uri.is_empty() && redis_uri != "null" {
+        return hot::redis::try_acquire_account_request_redis(
+            &redis_uri,
+            conf.get_bool_or_default("redis.cluster", false),
+            *root_id,
+            rate_limit_rps,
+        )
+        .await
+        .map_err(|_| {
+            tracing::warn!(%root_id, "Redis account request counter unavailable");
+            RateLimitExceeded::unavailable(
+                1,
+                "Account request accounting is temporarily unavailable",
             )
-            .await
-            {
-                Ok(admitted) => return Ok(admitted),
-                Err(error) => {
-                    tracing::debug!(
-                        %root_id,
-                        %error,
-                        "Redis rate limit check failed; falling back to database counter"
-                    );
-                }
-            }
-        }
+        });
     }
     hot::db::Org::try_acquire_account_request(db, root_id, rate_limit_rps)
         .await
@@ -579,7 +571,7 @@ async fn acquire_account_request_with_backend(
 
 async fn check_root_rate_limit_enforced(
     db: &hot::db::DatabasePool,
-    conf: Option<&Val>,
+    conf: &Val,
     root_id: &Uuid,
     context: &'static str,
 ) -> Result<(), RateLimitExceeded> {
@@ -599,6 +591,7 @@ async fn check_root_rate_limit_enforced(
 
 pub async fn check_org_rate_limit(
     db: &hot::db::DatabasePool,
+    conf: &Val,
     org_id: &Uuid,
     mode: PublicRateLimitMode,
     context: &'static str,
@@ -623,7 +616,7 @@ pub async fn check_org_rate_limit(
         .map_err(|_| {
             RateLimitExceeded::unavailable(1, "Unable to resolve account request budget")
         })?;
-    check_root_rate_limit_enforced(db, None, &root_id, context).await
+    check_root_rate_limit_enforced(db, conf, &root_id, context).await
 }
 
 pub async fn check_public_org_inflight(
@@ -751,8 +744,7 @@ pub async fn rate_limit_middleware(
     // Fast path: reuse `BillingRootOrg` already resolved during authentication
     // (saves both `Env::get_env` and `Org::billing_owner_id_for` PG queries).
     if let Some(BillingRootOrg(root_id)) = request.extensions().get::<BillingRootOrg>().copied() {
-        if let Err(exceeded) =
-            check_root_rate_limit_enforced(&db, Some(&conf), &root_id, "api-v1").await
+        if let Err(exceeded) = check_root_rate_limit_enforced(&db, &conf, &root_id, "api-v1").await
         {
             return rate_limit_response(exceeded);
         }
@@ -788,9 +780,7 @@ pub async fn rate_limit_middleware(
             ));
         }
     };
-    if let Err(exceeded) =
-        check_root_rate_limit_enforced(&db, Some(&conf), &root_id, "api-v1").await
-    {
+    if let Err(exceeded) = check_root_rate_limit_enforced(&db, &conf, &root_id, "api-v1").await {
         return rate_limit_response(exceeded);
     }
 
@@ -1058,14 +1048,26 @@ mod tests {
         STATE.features.insert(org_id, 1);
 
         assert!(
-            check_org_rate_limit(&db, &org_id, PublicRateLimitMode::Observe, "test")
-                .await
-                .is_ok()
+            check_org_rate_limit(
+                &db,
+                &Val::Null,
+                &org_id,
+                PublicRateLimitMode::Observe,
+                "test"
+            )
+            .await
+            .is_ok()
         );
         assert!(
-            check_org_rate_limit(&db, &org_id, PublicRateLimitMode::Observe, "test")
-                .await
-                .is_ok(),
+            check_org_rate_limit(
+                &db,
+                &Val::Null,
+                &org_id,
+                PublicRateLimitMode::Observe,
+                "test"
+            )
+            .await
+            .is_ok(),
             "observe mode should log but allow over-limit requests"
         );
     }
@@ -1078,14 +1080,26 @@ mod tests {
         STATE.features.insert(org_id, 1);
 
         for _ in 0..5 {
-            check_org_rate_limit(&db, &org_id, PublicRateLimitMode::Observe, "test")
-                .await
-                .expect("observe mode never rejects");
+            check_org_rate_limit(
+                &db,
+                &Val::Null,
+                &org_id,
+                PublicRateLimitMode::Observe,
+                "test",
+            )
+            .await
+            .expect("observe mode never rejects");
         }
         assert!(
-            check_org_rate_limit(&db, &org_id, PublicRateLimitMode::Enforce, "test")
-                .await
-                .is_ok(),
+            check_org_rate_limit(
+                &db,
+                &Val::Null,
+                &org_id,
+                PublicRateLimitMode::Enforce,
+                "test"
+            )
+            .await
+            .is_ok(),
             "anonymous observed traffic must leave the account budget intact"
         );
     }
@@ -1094,10 +1108,40 @@ mod tests {
     async fn public_org_rps_observe_allows_unresolvable_account() {
         let db = memory_db().await;
         assert!(
-            check_org_rate_limit(&db, &Uuid::new_v4(), PublicRateLimitMode::Observe, "test")
-                .await
-                .is_ok()
+            check_org_rate_limit(
+                &db,
+                &Val::Null,
+                &Uuid::new_v4(),
+                PublicRateLimitMode::Observe,
+                "test"
+            )
+            .await
+            .is_ok()
         );
+    }
+
+    #[tokio::test]
+    async fn enforced_routes_share_redis_failure_without_spending_database_budget() {
+        let db = memory_db().await;
+        let root = Uuid::new_v4();
+        seed_org(&db, root).await;
+        STATE.features.insert(root, 1);
+        let conf = hot::val!({"redis": {"uri": "invalid://unavailable"}});
+
+        let api = check_root_rate_limit_enforced(&db, &conf, &root, "api-v1")
+            .await
+            .unwrap_err();
+        let org = check_org_rate_limit(&db, &conf, &root, PublicRateLimitMode::Enforce, "org-api")
+            .await
+            .unwrap_err();
+        assert_eq!(api.status_code(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(org.status_code(), StatusCode::SERVICE_UNAVAILABLE);
+        check_org_rate_limit(&db, &conf, &root, PublicRateLimitMode::Observe, "webhook")
+            .await
+            .expect("observe mode must remain available");
+        check_root_rate_limit_enforced(&db, &Val::Null, &root, "api-v1")
+            .await
+            .expect("the database budget must remain untouched");
     }
 
     #[tokio::test]
@@ -1108,13 +1152,25 @@ mod tests {
         STATE.features.insert(org_id, 1);
 
         assert!(
-            check_org_rate_limit(&db, &org_id, PublicRateLimitMode::Enforce, "test")
-                .await
-                .is_ok()
-        );
-        let err = check_org_rate_limit(&db, &org_id, PublicRateLimitMode::Enforce, "test")
+            check_org_rate_limit(
+                &db,
+                &Val::Null,
+                &org_id,
+                PublicRateLimitMode::Enforce,
+                "test"
+            )
             .await
-            .expect_err("enforce mode should block over-limit requests");
+            .is_ok()
+        );
+        let err = check_org_rate_limit(
+            &db,
+            &Val::Null,
+            &org_id,
+            PublicRateLimitMode::Enforce,
+            "test",
+        )
+        .await
+        .expect_err("enforce mode should block over-limit requests");
         assert_eq!(err.message, "Account rate limit exceeded");
         assert!(err.retry_after_secs >= 1);
     }
@@ -1189,9 +1245,15 @@ mod tests {
         );
         STATE.features.insert(root, 0);
         assert!(
-            check_org_rate_limit(&db, &child.org.org_id, PublicRateLimitMode::Enforce, "test")
-                .await
-                .is_err()
+            check_org_rate_limit(
+                &db,
+                &Val::Null,
+                &child.org.org_id,
+                PublicRateLimitMode::Enforce,
+                "test"
+            )
+            .await
+            .is_err()
         );
     }
 }

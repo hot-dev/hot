@@ -1229,19 +1229,22 @@ pub type NamespaceVars = indexmap::IndexMap<String, Arc<indexmap::IndexMap<Strin
 std::thread_local! {
     /// Proof set by a worker right before invoking the VM that `(org_id, env_id, run_id)`
     /// was just durably admitted via `Run::admit_executions` or
-    /// `Task::claim_for_worker_with_quota`, avoiding a duplicate synchronous DB
-    /// round-trip in `VirtualMachine::admit_execution` before op 0.
+    /// `Task::claim_for_worker_with_quota`. This covers quota only. Each new
+    /// VM still checks current environment and account lifecycle.
     static PRE_ADMITTED_EXECUTION: std::cell::Cell<Option<(uuid::Uuid, uuid::Uuid, uuid::Uuid)>> =
         const { std::cell::Cell::new(None) };
 }
 
 /// Thread-local guard scoping a pre-admitted `(org_id, env_id, run_id)` proof
 /// for a single VM invocation. Restores the prior value on drop.
-pub struct PreAdmittedExecutionGuard(Option<(uuid::Uuid, uuid::Uuid, uuid::Uuid)>);
+pub struct PreAdmittedExecutionGuard {
+    previous: Option<(uuid::Uuid, uuid::Uuid, uuid::Uuid)>,
+    _not_send: std::marker::PhantomData<*const ()>,
+}
 
 impl Drop for PreAdmittedExecutionGuard {
     fn drop(&mut self) {
-        PRE_ADMITTED_EXECUTION.with(|cell| cell.set(self.0));
+        PRE_ADMITTED_EXECUTION.with(|cell| cell.set(self.previous));
     }
 }
 
@@ -1253,7 +1256,10 @@ pub fn enter_pre_admitted_execution(
     run_id: uuid::Uuid,
 ) -> PreAdmittedExecutionGuard {
     let previous = PRE_ADMITTED_EXECUTION.with(|cell| cell.replace(Some((org_id, env_id, run_id))));
-    PreAdmittedExecutionGuard(previous)
+    PreAdmittedExecutionGuard {
+        previous,
+        _not_send: std::marker::PhantomData,
+    }
 }
 
 fn current_pre_admitted_execution() -> Option<(uuid::Uuid, uuid::Uuid, uuid::Uuid)> {
@@ -2608,16 +2614,31 @@ impl VirtualMachine {
             };
         };
         let run_id = context.run_id;
-        if self.admitted_execution == Some((org_id, env_id, run_id))
-            || current_pre_admitted_execution() == Some((org_id, env_id, run_id))
-        {
-            self.admitted_execution = Some((org_id, env_id, run_id));
+        if self.admitted_execution == Some((org_id, env_id, run_id)) {
             return Ok(());
         }
         let db = pool.with_scope(crate::db::DatabaseScope::Environment { org_id, env_id });
         let _handle = tokio::runtime::Handle::try_current().map_err(|_| {
             VmError::runtime("[run-admission] Database execution requires a runtime".into())
         })?;
+        if current_pre_admitted_execution() == Some((org_id, env_id, run_id)) {
+            // A preceding handler or task setup may have taken long enough
+            // for the environment, its org or its billing root to be suspended.
+            let owner =
+                crate::lang::hot::native_io::block_on_parked(crate::db::Org::resolve_admitted_env(
+                    &db,
+                    &env_id,
+                    crate::db::BootstrapOperation::Membership,
+                ))
+                .map_err(|error| VmError::runtime(format!("[run-admission] {error}")))?;
+            if !owner.is_some_and(|info| info.org_id == org_id && info.admitted) {
+                return Err(VmError::runtime(
+                    "[run-admission] Environment or account is not admitting runs".into(),
+                ));
+            }
+            self.admitted_execution = Some((org_id, env_id, run_id));
+            return Ok(());
+        }
         crate::lang::hot::native_io::block_on_parked(crate::db::Run::admit_execution(
             &db, &org_id, &env_id, &run_id,
         ))
@@ -16476,6 +16497,54 @@ mod tests {
                 "::second/shout".to_string()
             ))
         );
+    }
+
+    #[tokio::test]
+    async fn pre_admitted_vm_rechecks_lifecycle_before_execution() {
+        let db = Arc::new(crate::db::test_db().await);
+        let data = crate::db::insert_test_data(&db).await.unwrap();
+        let (org, env, stream) = (data.org_id, data.env_id, data.stream_id);
+        let runs = [uuid::Uuid::now_v7(), uuid::Uuid::now_v7()];
+        crate::db::Run::admit_executions(&db, &org, &env, &runs)
+            .await
+            .unwrap();
+        let start = |run_id| {
+            let db = Arc::clone(&db);
+            tokio::task::spawn_blocking(move || {
+                let _guard = enter_pre_admitted_execution(org, env, run_id);
+                let mut vm = VirtualMachine::new(
+                    Arc::new(BytecodeProgram::new()),
+                    None,
+                    Arc::default(),
+                    Arc::default(),
+                    Arc::default(),
+                    Arc::new(CoreVariableRegistry::new()),
+                    None,
+                );
+                vm.set_database_pool(db);
+                vm.set_execution_context(ExecutionContext::new(
+                    run_id,
+                    stream,
+                    4,
+                    Some(env),
+                    None,
+                    Some(org),
+                    None,
+                ));
+                vm.admit_execution().map_err(admission_failure)
+            })
+        };
+        start(runs[0]).await.unwrap().unwrap();
+        let crate::db::DatabasePool::Sqlite(pool) = db.as_ref() else {
+            unreachable!()
+        };
+        sqlx::query("UPDATE org SET lifecycle_state='suspended' WHERE org_id=?")
+            .bind(org)
+            .execute(pool)
+            .await
+            .unwrap();
+        let error = start(runs[1]).await.unwrap().unwrap_err();
+        assert!(error.starts_with(RUN_ADMISSION_DEFERRED), "{error}");
     }
 
     #[test]

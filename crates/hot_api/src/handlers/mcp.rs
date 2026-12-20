@@ -1929,6 +1929,7 @@ async fn mcp_handler_inner(
             let db = &scoped_db;
             if let Err(exceeded) = rate_limit::check_org_rate_limit(
                 db,
+                conf,
                 &ctx.org.org_id,
                 PublicRateLimitMode::from_conf(conf),
                 "mcp-server-discover",
@@ -1949,6 +1950,7 @@ async fn mcp_handler_inner(
             let db = &scoped_db;
             if let Err(exceeded) = rate_limit::check_org_rate_limit(
                 db,
+                conf,
                 &ctx.org.org_id,
                 PublicRateLimitMode::from_conf(conf),
                 "mcp-tools-list",
@@ -1971,6 +1973,7 @@ async fn mcp_handler_inner(
             let db = &scoped_db;
             if let Err(exceeded) = rate_limit::check_org_rate_limit(
                 db,
+                conf,
                 &ctx.org.org_id,
                 PublicRateLimitMode::from_conf(conf),
                 "mcp-tools-call",
@@ -3236,6 +3239,7 @@ async fn mcp_sse_handler_core(
     }));
     if let Err(exceeded) = rate_limit::check_org_rate_limit(
         &scoped_db,
+        &conf,
         &ctx.org.org_id,
         PublicRateLimitMode::from_conf(&conf),
         "mcp-http-sse",
@@ -3599,6 +3603,7 @@ async fn mcp_http_sse_messages_inner(
     }));
     if let Err(exceeded) = rate_limit::check_org_rate_limit(
         &scoped_db,
+        conf,
         &ctx.org.org_id,
         PublicRateLimitMode::from_conf(conf),
         "mcp-http-sse-messages",

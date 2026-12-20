@@ -259,7 +259,7 @@ pub(crate) async fn management_api_gone() -> Response {
 /// Authenticate an org key, apply the account rate limit, and audit the
 /// request and its outcome on the key's organization.
 pub async fn org_key_auth_middleware(
-    State((db, _, _, _)): State<ApiStateData>,
+    State((db, _, conf, _)): State<ApiStateData>,
     mut request: Request,
     next: Next,
 ) -> Response {
@@ -301,6 +301,7 @@ pub async fn org_key_auth_middleware(
     };
     if let Err(exceeded) = crate::rate_limit::check_org_rate_limit(
         &db,
+        &conf,
         &key.org_id,
         crate::rate_limit::PublicRateLimitMode::Enforce,
         "org-api",
