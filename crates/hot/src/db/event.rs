@@ -1263,7 +1263,7 @@ impl Event {
         db: &crate::db::DatabasePool,
         event_id: &Uuid,
     ) -> Result<(), EventError> {
-        let sql = "UPDATE event SET enqueue_leased_until = NULL, enqueue_payload = NULL WHERE event_id = $1";
+        let sql = "UPDATE event SET enqueue_leased_until = NULL, enqueue_payload = NULL WHERE event_id = $1 AND (enqueue_leased_until IS NOT NULL OR enqueue_payload IS NOT NULL)";
         match db {
             crate::db::DatabasePool::Postgres(pool) => {
                 sqlx::query(sql).bind(event_id).execute(pool).await?;

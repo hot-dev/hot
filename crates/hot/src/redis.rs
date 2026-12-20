@@ -340,8 +340,9 @@ pub async fn try_acquire_account_request_redis(
     }
 
     type CacheKey = (String, bool);
+    static NEXT_GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
     static CONNS: std::sync::LazyLock<
-        tokio::sync::Mutex<std::collections::HashMap<CacheKey, RateLimitConn>>,
+        tokio::sync::Mutex<std::collections::HashMap<CacheKey, (u64, RateLimitConn)>>,
     > = std::sync::LazyLock::new(|| tokio::sync::Mutex::new(std::collections::HashMap::new()));
     static RATE_LIMIT_SCRIPT: std::sync::LazyLock<::redis::Script> =
         std::sync::LazyLock::new(|| {
@@ -359,43 +360,60 @@ pub async fn try_acquire_account_request_redis(
             )
         });
 
+    const RATE_LIMIT_CMD_TIMEOUT: Duration = Duration::from_millis(500);
+
     let use_cluster = cluster || is_cluster_uri(uri);
     let cache_key = (uri.to_string(), use_cluster);
-    let mut conn = {
+    let cached = {
         let guard = CONNS.lock().await;
         guard.get(&cache_key).cloned()
     };
-    if conn.is_none() {
-        let fresh = if use_cluster {
-            let nodes: Vec<String> = uri
-                .split(',')
-                .map(|s| s.trim().to_string())
-                .filter(|s| !s.is_empty())
-                .collect();
-            let client = ::redis::cluster::ClusterClient::new(nodes)
-                .map_err(|e| format!("Failed to create Redis cluster client: {e}"))?;
-            let c = tokio::time::timeout(Duration::from_secs(2), client.get_async_connection())
+    let (conn_gen, conn) = match cached {
+        Some(entry) => entry,
+        None => {
+            let fresh = if use_cluster {
+                let nodes: Vec<String> = uri
+                    .split(',')
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty())
+                    .collect();
+                let client = ::redis::cluster::ClusterClient::new(nodes)
+                    .map_err(|e| format!("Failed to create Redis cluster client: {e}"))?;
+                let c = tokio::time::timeout(Duration::from_secs(2), client.get_async_connection())
+                    .await
+                    .map_err(|_| {
+                        "Timed out connecting to Redis cluster for rate limiting".to_string()
+                    })?
+                    .map_err(|e| format!("Failed to connect to Redis cluster: {e}"))?;
+                RateLimitConn::Cluster(c)
+            } else {
+                let client =
+                    client(uri).map_err(|e| format!("Failed to create Redis client: {e}"))?;
+                // Rate-limit connections never execute blocking XREAD/XREADGROUP
+                // commands, so bound per-command responses tightly in the driver
+                // as well as at the Tokio call site.
+                let config =
+                    standalone_async_config().set_response_timeout(Some(RATE_LIMIT_CMD_TIMEOUT));
+                let c = tokio::time::timeout(
+                    Duration::from_secs(2),
+                    client.get_multiplexed_async_connection_with_config(&config),
+                )
                 .await
-                .map_err(|_| "Timed out connecting to Redis cluster for rate limiting".to_string())?
-                .map_err(|e| format!("Failed to connect to Redis cluster: {e}"))?;
-            RateLimitConn::Cluster(c)
-        } else {
-            let client = client(uri).map_err(|e| format!("Failed to create Redis client: {e}"))?;
-            let c = tokio::time::timeout(
-                Duration::from_secs(2),
-                client.get_multiplexed_async_connection_with_config(&standalone_async_config()),
-            )
-            .await
-            .map_err(|_| "Timed out connecting to Redis for rate limiting".to_string())?
-            .map_err(|e| format!("Failed to connect to Redis: {e}"))?;
-            RateLimitConn::Standalone(c)
-        };
-        let mut guard = CONNS.lock().await;
-        if guard.len() >= 8 && !guard.contains_key(&cache_key) {
-            guard.clear();
+                .map_err(|_| "Timed out connecting to Redis for rate limiting".to_string())?
+                .map_err(|e| format!("Failed to connect to Redis: {e}"))?;
+                RateLimitConn::Standalone(c)
+            };
+            let new_gen = NEXT_GEN.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let mut guard = CONNS.lock().await;
+            if guard.len() >= 8 && !guard.contains_key(&cache_key) {
+                guard.clear();
+            }
+            guard
+                .entry(cache_key.clone())
+                .or_insert((new_gen, fresh))
+                .clone()
         }
-        conn = Some(guard.entry(cache_key.clone()).or_insert(fresh).clone());
-    }
+    };
 
     let window_sec = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -405,26 +423,38 @@ pub async fn try_acquire_account_request_redis(
     let mut inv = RATE_LIMIT_SCRIPT.prepare_invoke();
     inv.key(&key).arg(2_000i64).arg(max_rps);
 
-    let result: ::redis::RedisResult<i64> = match conn.unwrap() {
-        RateLimitConn::Standalone(mut c) => {
-            tokio::time::timeout(Duration::from_millis(500), inv.invoke_async(&mut c))
-                .await
-                .map_err(|_| "Timed out running Redis rate limit script".to_string())?
-        }
-        RateLimitConn::Cluster(mut c) => {
-            tokio::time::timeout(Duration::from_millis(500), inv.invoke_async(&mut c))
-                .await
-                .map_err(|_| "Timed out running Redis cluster rate limit script".to_string())?
+    let evict_if_same_gen = |key: CacheKey, expected_gen: u64| async move {
+        let mut guard = CONNS.lock().await;
+        if guard
+            .get(&key)
+            .is_some_and(|(entry_gen, _)| *entry_gen == expected_gen)
+        {
+            guard.remove(&key);
         }
     };
 
-    match result {
-        Ok(allowed) => Ok(allowed == 1),
-        Err(err) => {
-            if error_indicates_broken_connection(&err) {
-                CONNS.lock().await.remove(&cache_key);
+    let timed: Result<::redis::RedisResult<i64>, _> = match conn {
+        RateLimitConn::Standalone(mut c) => {
+            tokio::time::timeout(RATE_LIMIT_CMD_TIMEOUT, inv.invoke_async::<i64>(&mut c)).await
+        }
+        RateLimitConn::Cluster(mut c) => {
+            tokio::time::timeout(RATE_LIMIT_CMD_TIMEOUT, inv.invoke_async::<i64>(&mut c)).await
+        }
+    };
+
+    match timed {
+        Ok(Ok(allowed)) => Ok(allowed == 1),
+        Ok(Err(err)) => {
+            if error_indicates_broken_connection(&err) || err.is_timeout() {
+                evict_if_same_gen(cache_key, conn_gen).await;
             }
             Err(err.to_string())
+        }
+        Err(_) => {
+            // Evict a blackholed/half-open connection so the next request dials
+            // fresh instead of stalling on a dead socket and returning 503.
+            evict_if_same_gen(cache_key, conn_gen).await;
+            Err("Timed out running Redis rate limit script".to_string())
         }
     }
 }
@@ -626,5 +656,108 @@ mod tests {
             "WRONGTYPE Operation against a key holding the wrong kind of value",
         ));
         assert!(!error_indicates_broken_connection(&server_err));
+    }
+
+    #[tokio::test]
+    async fn rate_limit_evicts_wedged_connection_after_timeout_and_recovers() {
+        use tokio::io::{AsyncBufReadExt, BufReader};
+
+        async fn read_resp_cmd<R: tokio::io::AsyncRead + Unpin>(
+            reader: &mut BufReader<R>,
+        ) -> Option<Vec<String>> {
+            let mut line = String::new();
+            let n = reader.read_line(&mut line).await.ok()?;
+            if n == 0 {
+                return None;
+            }
+            let count: usize = line.trim().strip_prefix('*')?.parse().ok()?;
+            let mut args = Vec::with_capacity(count);
+            for _ in 0..count {
+                line.clear();
+                reader.read_line(&mut line).await.ok()?;
+                let len: usize = line.trim().strip_prefix('$')?.parse().ok()?;
+                let mut buf = vec![0u8; len + 2];
+                reader.read_exact(&mut buf).await.ok()?;
+                buf.truncate(len);
+                args.push(String::from_utf8_lossy(&buf).into_owned());
+            }
+            Some(args)
+        }
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let accepts = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let accepts_server = Arc::clone(&accepts);
+
+        let server = tokio::spawn(async move {
+            // Connection #1: finish redis-rs handshake so the connection enters
+            // `CONNS`, then go silent on EVALSHA (simulating a blackholed socket).
+            let (sock1, _) = listener.accept().await.unwrap();
+            accepts_server.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let (r1, mut w1) = sock1.into_split();
+            let mut r1 = BufReader::new(r1);
+            while let Some(cmd) = read_resp_cmd(&mut r1).await {
+                if cmd
+                    .first()
+                    .is_some_and(|name| name.eq_ignore_ascii_case("CLIENT"))
+                {
+                    w1.write_all(b"+OK\r\n").await.unwrap();
+                    w1.flush().await.unwrap();
+                } else {
+                    // Hold the socket open without replying so the command times out.
+                    break;
+                }
+            }
+
+            // Connection #2: only dialed if Connection #1 was evicted on timeout.
+            // Serve two EVALSHA calls to confirm recovery and healthy reuse.
+            let (sock2, _) = listener.accept().await.unwrap();
+            accepts_server.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let (r2, mut w2) = sock2.into_split();
+            let mut r2 = BufReader::new(r2);
+            let mut evals = 0usize;
+            while let Some(cmd) = read_resp_cmd(&mut r2).await {
+                let name = cmd.first().map(String::as_str).unwrap_or("");
+                if name.eq_ignore_ascii_case("CLIENT") {
+                    w2.write_all(b"+OK\r\n").await.unwrap();
+                } else {
+                    w2.write_all(b":1\r\n").await.unwrap();
+                    evals += 1;
+                }
+                w2.flush().await.unwrap();
+                if evals >= 2 {
+                    break;
+                }
+            }
+            drop((r1, w1));
+        });
+
+        let uri = format!("redis://{addr}");
+        let root_id = uuid::Uuid::now_v7();
+
+        let first = try_acquire_account_request_redis(&uri, false, root_id, 10).await;
+        assert!(
+            first.is_err(),
+            "blackholed socket must time out and return Err"
+        );
+        assert_eq!(accepts.load(std::sync::atomic::Ordering::SeqCst), 1);
+
+        let second = try_acquire_account_request_redis(&uri, false, root_id, 10).await;
+        assert_eq!(
+            second,
+            Ok(true),
+            "next call must dial a fresh connection after timeout eviction"
+        );
+        assert_eq!(accepts.load(std::sync::atomic::Ordering::SeqCst), 2);
+
+        let third = try_acquire_account_request_redis(&uri, false, root_id, 10).await;
+        assert_eq!(third, Ok(true));
+        assert_eq!(
+            accepts.load(std::sync::atomic::Ordering::SeqCst),
+            2,
+            "recovered connection should stay cached for subsequent calls"
+        );
+
+        server.await.unwrap();
     }
 }

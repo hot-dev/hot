@@ -2631,13 +2631,22 @@ impl VirtualMachine {
                     crate::db::BootstrapOperation::Membership,
                 ))
                 .map_err(|error| VmError::runtime(format!("[run-admission] {error}")))?;
-            if !owner.is_some_and(|info| info.org_id == org_id && info.admitted) {
-                return Err(VmError::runtime(
-                    "[run-admission] Environment or account is not admitting runs".into(),
-                ));
+            match owner {
+                Some(info) if info.org_id == org_id && info.admitted => {
+                    self.admitted_execution = Some((org_id, env_id, run_id));
+                    return Ok(());
+                }
+                Some(info) if info.org_id == org_id => {
+                    return Err(VmError::runtime(
+                        "[run-admission] Environment or account is not admitting runs".into(),
+                    ));
+                }
+                _ => {
+                    return Err(VmError::runtime(
+                        "[run-quota] Environment scope mismatch or environment not found".into(),
+                    ));
+                }
             }
-            self.admitted_execution = Some((org_id, env_id, run_id));
-            return Ok(());
         }
         crate::lang::hot::native_io::block_on_parked(crate::db::Run::admit_execution(
             &db, &org_id, &env_id, &run_id,
@@ -16545,6 +16554,43 @@ mod tests {
             .unwrap();
         let error = start(runs[1]).await.unwrap().unwrap_err();
         assert!(error.starts_with(RUN_ADMISSION_DEFERRED), "{error}");
+
+        // A missing or mismatched org/env scope is a permanent refusal
+        // (`[run-quota]`), not a deferred admission retry.
+        let wrong_org = uuid::Uuid::now_v7();
+        let db_wrong = Arc::clone(&db);
+        let wrong_run = uuid::Uuid::now_v7();
+        let wrong_error = tokio::task::spawn_blocking(move || {
+            let _guard = enter_pre_admitted_execution(wrong_org, env, wrong_run);
+            let mut vm = VirtualMachine::new(
+                Arc::new(BytecodeProgram::new()),
+                None,
+                Arc::default(),
+                Arc::default(),
+                Arc::default(),
+                Arc::new(CoreVariableRegistry::new()),
+                None,
+            );
+            vm.set_database_pool(db_wrong);
+            vm.set_execution_context(ExecutionContext::new(
+                wrong_run,
+                stream,
+                4,
+                Some(env),
+                None,
+                Some(wrong_org),
+                None,
+            ));
+            vm.admit_execution().map_err(admission_failure)
+        })
+        .await
+        .unwrap()
+        .unwrap_err();
+        assert!(
+            !wrong_error.starts_with(RUN_ADMISSION_DEFERRED),
+            "scope mismatch should not defer as admission retry: {wrong_error}"
+        );
+        assert!(wrong_error.contains("[run-quota]"), "{wrong_error}");
     }
 
     #[test]

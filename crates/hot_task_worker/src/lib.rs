@@ -7974,7 +7974,7 @@ async fn persist_terminal_task_with_retry_and_finalize(
     let mut finalized_duration: Option<Option<i64>> = None;
     for attempt in 1..=max_attempts {
         let write = async {
-            let outcome = match retry_task_id {
+            match retry_task_id {
                 Some(retry_task_id) => Task::complete_with_retry_and_finalize(
                     db,
                     task_id,
@@ -8012,15 +8012,7 @@ async fn persist_terminal_task_with_retry_and_finalize(
                     Some(duration) => (true, duration),
                     None => (false, None),
                 }),
-            }?;
-            if !outcome.0
-                && let (Some(worker), Some(run_id)) = (fence_worker, link_run_id)
-            {
-                // Cancellation may already have won, including when this worker
-                // is reporting success or failure. Do not overwrite its status.
-                Task::link_cancelled_run(db, task_id, worker, run_id).await?;
             }
-            Ok::<_, hot::db::task::TaskError>(outcome)
         };
         match tokio::time::timeout(attempt_timeout, write).await {
             Ok(Ok((true, duration))) => {
@@ -8035,92 +8027,140 @@ async fn persist_terminal_task_with_retry_and_finalize(
                 // own earlier write as idempotent success, but never publish
                 // our completion for a write somebody else made.
                 match tokio::time::timeout(DB_CALL_TIMEOUT, Task::get(db, task_id)).await {
-                    Ok(Ok(task)) if task.task_status_id == status.as_id() => {
-                        // A pre-existing Cancelled row is never a competing
-                        // completion when it is still owned by our worker (or
-                        // unfenced) and has not yet been settled by another
-                        // actor's cancellation payload. The only writers of
-                        // `cancelled` are (1) `::hot::task/cancel` (`Task::cancel`),
-                        // which flips the row with a NULL result before
-                        // publishing `$cancel`, and (2) worker settlement paths.
-                        // Checking `fence_worker` and settlement payload keeps
-                        // cooperative cancellation working while preventing
-                        // duplicate completion events/alerts when two actors
-                        // race on cancellation settlement.
-                        if *status == TaskStatus::Cancelled {
-                            if let Some(fence) = fence_worker
-                                && task.worker_id.as_deref() != Some(fence)
+                    Ok(Ok(task)) => {
+                        if task.task_status_id == TaskStatus::Cancelled.as_id()
+                            && task.run_id.is_none()
+                            && let (Some(worker), Some(run_id)) = (fence_worker, link_run_id)
+                            && task.worker_id.as_deref() == Some(worker)
+                        {
+                            // Cancellation already won (including when this worker
+                            // is reporting success or failure). Fill the missing
+                            // run link for our claim without overwriting its state.
+                            match tokio::time::timeout(
+                                attempt_timeout,
+                                Task::link_cancelled_run(db, task_id, worker, run_id),
+                            )
+                            .await
                             {
-                                tracing::warn!(
+                                Ok(Ok(())) => {}
+                                Ok(Err(e)) => {
+                                    tracing::warn!(
+                                        task_id = %task_id,
+                                        attempt,
+                                        max_attempts,
+                                        "Failed to link run_id on cancelled task: {}",
+                                        e
+                                    );
+                                    if attempt < max_attempts {
+                                        tokio::time::sleep(std::time::Duration::from_millis(
+                                            50 * attempt as u64,
+                                        ))
+                                        .await;
+                                        continue;
+                                    }
+                                }
+                                Err(_) => {
+                                    tracing::warn!(
+                                        task_id = %task_id,
+                                        attempt,
+                                        max_attempts,
+                                        "Timed out linking run_id on cancelled task"
+                                    );
+                                    if attempt < max_attempts {
+                                        tokio::time::sleep(std::time::Duration::from_millis(
+                                            50 * attempt as u64,
+                                        ))
+                                        .await;
+                                        continue;
+                                    }
+                                }
+                            }
+                        }
+                        if task.task_status_id == status.as_id() {
+                            // A pre-existing Cancelled row is never a competing
+                            // completion when it is still owned by our worker (or
+                            // unfenced) and has not yet been settled by another
+                            // actor's cancellation payload. The only writers of
+                            // `cancelled` are (1) `::hot::task/cancel` (`Task::cancel`),
+                            // which flips the row with a NULL result before
+                            // publishing `$cancel`, and (2) worker settlement paths.
+                            // Checking `fence_worker` and settlement payload keeps
+                            // cooperative cancellation working while preventing
+                            // duplicate completion events/alerts when two actors
+                            // race on cancellation settlement.
+                            if *status == TaskStatus::Cancelled {
+                                if let Some(fence) = fence_worker
+                                    && task.worker_id.as_deref() != Some(fence)
+                                {
+                                    tracing::warn!(
+                                        task_id = %task_id,
+                                        owner = ?task.worker_id,
+                                        fence_worker = fence,
+                                        "Cancelled task transition fenced out; task ownership changed"
+                                    );
+                                    return (false, None);
+                                }
+                                let unsettled_or_ours = match (task.result.as_ref(), result) {
+                                    (None, _) => true,
+                                    (Some(stored), Some(ours)) => {
+                                        json_numeric_tolerant_eq(stored, ours)
+                                    }
+                                    (Some(_), None) => false,
+                                };
+                                if unsettled_or_ours {
+                                    persisted = true;
+                                    break;
+                                }
+                                tracing::info!(
                                     task_id = %task_id,
-                                    owner = ?task.worker_id,
-                                    fence_worker = fence,
-                                    "Cancelled task transition fenced out; task ownership changed"
+                                    "Cancelled task already settled by another actor; suppressing duplicate completion"
                                 );
                                 return (false, None);
                             }
-                            let unsettled_or_ours = match (task.result.as_ref(), result) {
-                                (None, _) => true,
+                            // A matching terminal status is NOT proof our write
+                            // landed: the zombie reaper also writes `failed`, and
+                            // neither `Task::complete` nor the reaper touches
+                            // `worker_id`, so ownership cannot tell the writers
+                            // apart. The stored result payload can: each writer
+                            // persists its own payload (the reaper its
+                            // "interrupted by worker crash" failure), so only a
+                            // payload equal to ours is evidence that an earlier
+                            // attempt of OURS committed. Equality must be
+                            // numeric-tolerant: Postgres jsonb normalizes number
+                            // text, so the stored tree can differ from ours in
+                            // serde_json Number variant while denoting the same
+                            // payload.
+                            let payload_is_ours = match (task.result.as_ref(), result) {
                                 (Some(stored), Some(ours)) => {
                                     json_numeric_tolerant_eq(stored, ours)
                                 }
-                                (Some(_), None) => false,
+                                (None, None) => true,
+                                _ => false,
                             };
-                            if unsettled_or_ours {
+                            if payload_is_ours {
                                 persisted = true;
                                 break;
                             }
                             tracing::info!(
                                 task_id = %task_id,
-                                "Cancelled task already settled by another actor; suppressing duplicate completion"
+                                requested_status = status.as_id(),
+                                "Terminal task transition lost a race to a same-status write by another actor; suppressing duplicate completion"
                             );
                             return (false, None);
                         }
-                        // A matching terminal status is NOT proof our write
-                        // landed: the zombie reaper also writes `failed`, and
-                        // neither `Task::complete` nor the reaper touches
-                        // `worker_id`, so ownership cannot tell the writers
-                        // apart. The stored result payload can: each writer
-                        // persists its own payload (the reaper its
-                        // "interrupted by worker crash" failure), so only a
-                        // payload equal to ours is evidence that an earlier
-                        // attempt of OURS committed. Equality must be
-                        // numeric-tolerant: Postgres jsonb normalizes number
-                        // text, so the stored tree can differ from ours in
-                        // serde_json Number variant while denoting the same
-                        // payload.
-                        let payload_is_ours = match (task.result.as_ref(), result) {
-                            (Some(stored), Some(ours)) => json_numeric_tolerant_eq(stored, ours),
-                            (None, None) => true,
-                            _ => false,
-                        };
-                        if payload_is_ours {
-                            persisted = true;
-                            break;
-                        }
-                        tracing::info!(
-                            task_id = %task_id,
-                            requested_status = status.as_id(),
-                            "Terminal task transition lost a race to a same-status write by another actor; suppressing duplicate completion"
-                        );
-                        return (false, None);
-                    }
-                    Ok(Ok(task))
                         if !matches!(
                             task.task_status_id,
                             id if id == TaskStatus::Queued.as_id()
                                 || id == TaskStatus::Running.as_id()
-                        ) =>
-                    {
-                        tracing::info!(
-                            task_id = %task_id,
-                            requested_status = status.as_id(),
-                            actual_status = task.task_status_id,
-                            "Terminal task transition lost a race; suppressing stale completion"
-                        );
-                        return (false, None);
-                    }
-                    Ok(Ok(task)) => {
+                        ) {
+                            tracing::info!(
+                                task_id = %task_id,
+                                requested_status = status.as_id(),
+                                actual_status = task.task_status_id,
+                                "Terminal task transition lost a race; suppressing stale completion"
+                            );
+                            return (false, None);
+                        }
                         // Row still active. When fenced, a changed owner means
                         // the update can never apply — release/steal took the
                         // row from us — so retrying is futile and the write
