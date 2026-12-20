@@ -104,7 +104,7 @@ pub fn data(vm: &mut VirtualMachine, args: &[Val]) -> HotResult<Val> {
         // stream subscribers always receive `run:start` before the first chunk.
         let publisher_clone = publisher.clone();
         let emitter = vm.get_emitter();
-        tokio::runtime::Handle::current().block_on(async {
+        super::native_io::block_on_parked(async {
             if let Some(emitter) = emitter {
                 emitter.wait_run_start_published().await;
             }

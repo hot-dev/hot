@@ -142,6 +142,14 @@ pub(crate) fn park_current() -> Result<Option<crate::run_slots::ParkedRun>, Val>
     Ok(crate::run_slots::current_run_slot().map(|slot| slot.park(current().cancel)))
 }
 
+/// Park the current CPU `RunSlot` (if any) while driving `future` on the
+/// current Tokio runtime so blocking native I/O (DB/S3/Redis/storage) frees its
+/// CPU slot for another ready VM.
+pub(crate) fn block_on_parked<F: Future>(future: F) -> F::Output {
+    let _parked = park_current().ok().flatten();
+    tokio::runtime::Handle::current().block_on(future)
+}
+
 async fn bounded<F: Future>(operation: &str, future: F) -> Result<F::Output, Val> {
     let context = current();
     tokio::pin!(future);

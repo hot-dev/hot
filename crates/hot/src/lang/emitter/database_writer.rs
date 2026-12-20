@@ -857,7 +857,11 @@ impl DatabaseWriter {
         enabled.then(|| Arc::new(DatabaseWriterPressureStats::new()))
     }
 
-    fn shard_for_run(&self, run_id: Uuid) -> &DatabaseWriterShard {
+    pub(crate) fn shard_count(&self) -> usize {
+        self.shards.len().max(1)
+    }
+
+    pub(crate) fn shard_index_for_run(&self, run_id: Uuid) -> usize {
         let bytes = run_id.as_bytes();
         let hash = u64::from_be_bytes([
             bytes[0] ^ bytes[8],
@@ -869,8 +873,11 @@ impl DatabaseWriter {
             bytes[6] ^ bytes[14],
             bytes[7] ^ bytes[15],
         ]);
-        let idx = (hash as usize) % self.shards.len().max(1);
-        &self.shards[idx]
+        (hash as usize) % self.shards.len().max(1)
+    }
+
+    fn shard_for_run(&self, run_id: Uuid) -> &DatabaseWriterShard {
+        &self.shards[self.shard_index_for_run(run_id)]
     }
 
     /// Process a batch of writes optimally based on database type
@@ -2372,17 +2379,43 @@ WHERE hot.call.run_id = EXCLUDED.run_id
 
         let rows_affected = match pool {
             DatabasePool::Postgres(pg_pool) => {
-                sqlx::query(
-                    "UPDATE hot.run SET stop_time = $1, status_id = $2, result = $3::jsonb WHERE run_id = $4 AND status_id = $5"
+                // Fuse the `hot.run` stop update and `hot.stream` duration/activity
+                // update into one scoped PostgreSQL CTE statement, debouncing
+                // `last_activity_at` to preserve HOT updates on `hot.stream`.
+                let count: i64 = sqlx::query_scalar(
+                    r#"
+                    WITH updated AS (
+                        UPDATE hot.run
+                        SET stop_time = $1, status_id = $2, result = $3::jsonb
+                        WHERE run_id = $4 AND status_id = $5
+                        RETURNING stream_id,
+                                  COALESCE(EXTRACT(EPOCH FROM (stop_time - start_time)) * 1000, 0)::bigint AS duration_ms
+                    ),
+                    stream_upd AS (
+                        UPDATE hot.stream s
+                        SET total_duration_ms = s.total_duration_ms + u.duration_ms,
+                            last_activity_at = CASE
+                                WHEN s.last_activity_at IS NULL OR s.last_activity_at < now() - interval '1 second'
+                                THEN now()
+                                ELSE s.last_activity_at
+                            END
+                        FROM updated u
+                        WHERE s.stream_id = u.stream_id
+                    )
+                    SELECT COUNT(*)::bigint FROM updated
+                    "#,
                 )
                 .bind(event_time)
                 .bind(2i16) // succeeded
                 .bind(&result_json)
                 .bind(run_id)
                 .bind(1i16) // running
-                .execute(pg_pool)
-                .await?
-                .rows_affected()
+                .fetch_one(pg_pool)
+                .await?;
+                if count == 0 {
+                    Self::require_visible_terminal_run(pool, run_id).await?;
+                }
+                return Ok(());
             }
             DatabasePool::Sqlite(sqlite_pool) => {
                 sqlx::query(
@@ -2603,8 +2636,6 @@ WHERE hot.call.run_id = EXCLUDED.run_id
                     run_id = %run_id,
                     "Skipped run:fail update for run that is no longer running"
                 );
-            } else {
-                Self::record_run_finished(pool, run_id).await?;
             }
         }
 
@@ -2628,21 +2659,41 @@ WHERE hot.call.run_id = EXCLUDED.run_id
         env_id: Option<Uuid>,
         run_type_id: Option<i16>,
     ) -> Result<bool, sqlx::Error> {
-        let rows_affected = match pool {
+        let (rows_affected, stream_already_updated) = match pool {
             DatabasePool::Postgres(pg_pool) => {
-                sqlx::query(
-                    "UPDATE hot.run SET stop_time = $1, status_id = $2, result = $3::jsonb WHERE run_id = $4 AND status_id = $5"
+                let count: i64 = sqlx::query_scalar(
+                    r#"
+                    WITH updated AS (
+                        UPDATE hot.run
+                        SET stop_time = $1, status_id = $2, result = $3::jsonb
+                        WHERE run_id = $4 AND status_id = $5
+                        RETURNING stream_id,
+                                  COALESCE(EXTRACT(EPOCH FROM (stop_time - start_time)) * 1000, 0)::bigint AS duration_ms
+                    ),
+                    stream_upd AS (
+                        UPDATE hot.stream s
+                        SET total_duration_ms = s.total_duration_ms + u.duration_ms,
+                            last_activity_at = CASE
+                                WHEN s.last_activity_at IS NULL OR s.last_activity_at < now() - interval '1 second'
+                                THEN now()
+                                ELSE s.last_activity_at
+                            END
+                        FROM updated u
+                        WHERE s.stream_id = u.stream_id
+                    )
+                    SELECT COUNT(*)::bigint FROM updated
+                    "#,
                 )
                 .bind(event_time)
                 .bind(3i16) // failed
                 .bind(result_json)
                 .bind(run_id)
                 .bind(1i16) // running
-                .execute(pg_pool)
-                .await?
-                .rows_affected()
+                .fetch_one(pg_pool)
+                .await?;
+                (count.max(0) as u64, true)
             }
-            DatabasePool::Sqlite(sqlite_pool) => {
+            DatabasePool::Sqlite(sqlite_pool) => (
                 sqlx::query(
                     "UPDATE run SET stop_time = ?, status_id = ?, result = ? WHERE run_id = ? AND status_id = ?",
                 )
@@ -2653,12 +2704,17 @@ WHERE hot.call.run_id = EXCLUDED.run_id
                 .bind(1i16) // running
                 .execute(sqlite_pool)
                 .await?
-                .rows_affected()
-            }
+                .rows_affected(),
+                false,
+            ),
         };
 
         if rows_affected == 0 {
             return Ok(false);
+        }
+
+        if !stream_already_updated {
+            Self::record_run_finished(pool, run_id).await?;
         }
 
         // Publish run:failed alert if we have env_id

@@ -280,6 +280,8 @@ struct TerminalWrite<'a> {
     result: Option<&'a serde_json::Value>,
     duration_ms_override: Option<i64>,
     fence_worker: Option<&'a str>,
+    run_id: Option<&'a Uuid>,
+    finalize_timing: bool,
 }
 
 impl TerminalWrite<'_> {
@@ -302,20 +304,63 @@ impl TerminalWrite<'_> {
     where
         E: sqlx::Executor<'e, Database = sqlx::Postgres>,
     {
-        Ok(sqlx::query(
+        Ok(if self.execute_pg_returning(executor).await?.is_some() {
+            1
+        } else {
+            0
+        })
+    }
+
+    /// Execute the terminal transition on PostgreSQL, optionally linking
+    /// `run_id` and finalizing `timing` in the same `UPDATE task` statement,
+    /// returning `Some(duration_ms)` when applied or `None` when 0 rows matched.
+    async fn execute_pg_returning<'e, E>(
+        &self,
+        executor: E,
+    ) -> Result<Option<Option<i64>>, sqlx::Error>
+    where
+        E: sqlx::Executor<'e, Database = sqlx::Postgres>,
+    {
+        let now = Utc::now();
+        let now_rfc3339 = now.to_rfc3339();
+        let row: Option<(Option<i64>,)> = sqlx::query_as(
             r#"UPDATE task SET
                         task_status_id = $1,
                         stop_time = $2,
                         duration_ms = COALESCE($8::bigint, EXTRACT(EPOCH FROM ($2 - start_time)) * 1000),
                         result = $3,
+                        run_id = COALESCE($10, run_id),
+                        timing = CASE WHEN $11 THEN
+                            COALESCE(timing, '{}'::jsonb) || jsonb_strip_nulls(jsonb_build_object(
+                                'completed_at', $12::text,
+                                'waiting_ms', CASE
+                                    WHEN timing ? 'workload_started_at' THEN
+                                        GREATEST(0, (EXTRACT(EPOCH FROM ((timing->>'workload_started_at')::timestamptz - created_at)) * 1000))::bigint
+                                    ELSE
+                                        GREATEST(0, (EXTRACT(EPOCH FROM ($2 - created_at)) * 1000))::bigint
+                                END,
+                                'execution_ms', CASE
+                                    WHEN timing ? 'workload_started_at' THEN
+                                        GREATEST(0, (EXTRACT(EPOCH FROM ($2 - (timing->>'workload_started_at')::timestamptz)) * 1000))::bigint
+                                    ELSE 0::bigint
+                                END,
+                                'total_ms', GREATEST(0, (EXTRACT(EPOCH FROM ($2 - created_at)) * 1000))::bigint,
+                                'workload_execution_ms', CASE
+                                    WHEN timing ? 'workload_started_at' AND NOT (timing ? 'workload_execution_ms') THEN
+                                        GREATEST(0, (EXTRACT(EPOCH FROM ($2 - (timing->>'workload_started_at')::timestamptz)) * 1000))::bigint
+                                    ELSE NULL
+                                END
+                            ))
+                        ELSE timing END,
                         reserved_compute_units = CASE WHEN $9 THEN 0 ELSE reserved_compute_units END,
                         reserved_duration_ms = CASE WHEN $9 THEN 0 ELSE reserved_duration_ms END
                     WHERE task_id = $4
                       AND (task_status_id IN ($5, $6) OR ($9 AND task_status_id=5 AND reserved_duration_ms>0))
-                      AND ($7::text IS NULL OR worker_id = $7)"#,
+                      AND ($7::text IS NULL OR worker_id = $7)
+                    RETURNING duration_ms"#,
         )
         .bind(self.status.as_id())
-        .bind(Utc::now())
+        .bind(now)
         .bind(self.result)
         .bind(self.task_id)
         .bind(TaskStatus::Queued.as_id())
@@ -323,9 +368,12 @@ impl TerminalWrite<'_> {
         .bind(self.fence_worker)
         .bind(self.duration_ms_override)
         .bind(self.settles_cancelled())
-        .execute(executor)
-        .await?
-        .rows_affected())
+        .bind(self.run_id)
+        .bind(self.finalize_timing)
+        .bind(&now_rfc3339)
+        .fetch_optional(executor)
+        .await?;
+        Ok(row.map(|(duration_ms,)| duration_ms))
     }
 
     async fn execute_sqlite<'e, E>(&self, executor: E) -> Result<u64, sqlx::Error>
@@ -1303,6 +1351,8 @@ impl Task {
             result,
             duration_ms_override,
             fence_worker,
+            run_id: None,
+            finalize_timing: false,
         };
         let rows_affected = match db {
             crate::db::DatabasePool::Postgres(pg_pool) => write.execute_pg(pg_pool).await?,
@@ -1311,6 +1361,44 @@ impl Task {
             }
         };
         Ok(rows_affected == 1)
+    }
+
+    /// Like [`Self::complete`], folding optional `run_id` linking and timing
+    /// finalization into the single PostgreSQL `UPDATE task ... RETURNING duration_ms`
+    /// statement. Returns `Ok(None)` if not applied; `Ok(Some(Some(ms)))` if
+    /// applied and finalized inline on Postgres; `Ok(Some(None))` if applied on
+    /// SQLite (caller should still finalize timing if desired).
+    #[allow(clippy::too_many_arguments)]
+    pub async fn complete_and_finalize(
+        db: &crate::db::DatabasePool,
+        task_id: &Uuid,
+        status: &TaskStatus,
+        result: Option<&serde_json::Value>,
+        duration_ms_override: Option<i64>,
+        fence_worker: Option<&str>,
+        run_id: Option<&Uuid>,
+    ) -> Result<Option<Option<Option<i64>>>, TaskError> {
+        let write = TerminalWrite {
+            task_id,
+            status,
+            result,
+            duration_ms_override,
+            fence_worker,
+            run_id,
+            finalize_timing: true,
+        };
+        match db {
+            crate::db::DatabasePool::Postgres(pg_pool) => {
+                Ok(write.execute_pg_returning(pg_pool).await?.map(Some))
+            }
+            crate::db::DatabasePool::Sqlite(sqlite_pool) => {
+                if write.execute_sqlite(sqlite_pool).await? == 1 {
+                    Ok(Some(None))
+                } else {
+                    Ok(None)
+                }
+            }
+        }
     }
 
     /// [`Task::complete`] for a failure whose `retry` policy may owe another
@@ -1334,6 +1422,33 @@ impl Task {
         fence_worker: Option<&str>,
         retry_task_id: &Uuid,
     ) -> Result<FailureWrite, TaskError> {
+        Self::complete_with_retry_and_finalize(
+            db,
+            task_id,
+            status,
+            result,
+            duration_ms_override,
+            fence_worker,
+            retry_task_id,
+            None,
+            false,
+        )
+        .await
+        .map(|(write, _)| write)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn complete_with_retry_and_finalize(
+        db: &crate::db::DatabasePool,
+        task_id: &Uuid,
+        status: &TaskStatus,
+        result: Option<&serde_json::Value>,
+        duration_ms_override: Option<i64>,
+        fence_worker: Option<&str>,
+        retry_task_id: &Uuid,
+        run_id: Option<&Uuid>,
+        finalize_timing: bool,
+    ) -> Result<(FailureWrite, Option<Option<i64>>), TaskError> {
         let retryable = matches!(status, TaskStatus::Failed | TaskStatus::TimedOut);
         let write = TerminalWrite {
             task_id,
@@ -1341,18 +1456,20 @@ impl Task {
             result,
             duration_ms_override,
             fence_worker,
+            run_id,
+            finalize_timing,
         };
         match db {
             crate::db::DatabasePool::Postgres(pool) => {
                 let mut tx = pool.begin().await?;
                 let Some(due) = Self::lock_for_policy_retry_pg(&mut tx, task_id).await? else {
                     tx.rollback().await?;
-                    return Ok(FailureWrite::NOT_APPLIED);
+                    return Ok((FailureWrite::NOT_APPLIED, None));
                 };
-                if write.execute_pg(&mut *tx).await? != 1 {
+                let Some(duration_ms) = write.execute_pg_returning(&mut *tx).await? else {
                     tx.rollback().await?;
-                    return Ok(FailureWrite::NOT_APPLIED);
-                }
+                    return Ok((FailureWrite::NOT_APPLIED, None));
+                };
                 let retry = match due.filter(|_| retryable) {
                     Some(due) => {
                         Self::insert_policy_retry_pg(&mut tx, task_id, retry_task_id, due).await?
@@ -1360,21 +1477,24 @@ impl Task {
                     None => None,
                 };
                 tx.commit().await?;
-                Ok(FailureWrite {
-                    applied: true,
-                    retry,
-                })
+                Ok((
+                    FailureWrite {
+                        applied: true,
+                        retry,
+                    },
+                    finalize_timing.then_some(duration_ms),
+                ))
             }
             crate::db::DatabasePool::Sqlite(pool) => {
                 // Reads before writing, so take the writer lock up front.
                 let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
                 let Some(due) = Self::read_for_policy_retry_sqlite(&mut tx, task_id).await? else {
                     tx.rollback().await?;
-                    return Ok(FailureWrite::NOT_APPLIED);
+                    return Ok((FailureWrite::NOT_APPLIED, None));
                 };
                 if write.execute_sqlite(&mut *tx).await? != 1 {
                     tx.rollback().await?;
-                    return Ok(FailureWrite::NOT_APPLIED);
+                    return Ok((FailureWrite::NOT_APPLIED, None));
                 }
                 let retry = match due.filter(|_| retryable) {
                     Some(due) => {
@@ -1384,10 +1504,13 @@ impl Task {
                     None => None,
                 };
                 tx.commit().await?;
-                Ok(FailureWrite {
-                    applied: true,
-                    retry,
-                })
+                Ok((
+                    FailureWrite {
+                        applied: true,
+                        retry,
+                    },
+                    None,
+                ))
             }
         }
     }
@@ -1631,6 +1754,95 @@ impl Task {
     /// surfaces as `TaskError::Database`, so callers can tell "the row is
     /// gone" apart from "the database could not be reached" and must not
     /// treat a transport error as proof the task does not exist.
+    /// Lightweight cancellation poll avoiding `Task::get`'s multi-table joins
+    /// and TOAST payload columns (`args`, `result`, `timing`, `options`).
+    pub async fn is_cancelled(
+        db: &crate::db::DatabasePool,
+        task_id: &Uuid,
+    ) -> Result<bool, TaskError> {
+        let cancelled = match db {
+            crate::db::DatabasePool::Postgres(pg_pool) => sqlx::query_scalar::<_, bool>(
+                "SELECT task_status_id = 5 FROM task WHERE task_id = $1",
+            )
+            .bind(task_id)
+            .fetch_optional(pg_pool)
+            .await?
+            .unwrap_or(false),
+            crate::db::DatabasePool::Sqlite(sqlite_pool) => sqlx::query_scalar::<_, bool>(
+                "SELECT task_status_id = 5 FROM task WHERE task_id = ?",
+            )
+            .bind(task_id)
+            .fetch_optional(sqlite_pool)
+            .await?
+            .unwrap_or(false),
+        };
+        Ok(cancelled)
+    }
+
+    /// Load a task together with its owning environment/organization admission
+    /// state in ONE scoped PostgreSQL transaction under `Maintenance(Queue)`
+    /// (eliminating the separate `Org::resolve_admitted_env` transaction).
+    pub async fn get_with_admitted_env(
+        db: &crate::db::DatabasePool,
+        task_id: &Uuid,
+    ) -> Result<(Task, Option<crate::db::org::AdmittedEnvInfo>), TaskError> {
+        match db {
+            crate::db::DatabasePool::Postgres(pg_pool) => {
+                let mut tx = pg_pool.begin().await?;
+                let q = format!(
+                    "SELECT t.*, ts.name as status, {TASK_ORIGIN_FN_PG} \
+                     FROM task t JOIN task_status ts ON t.task_status_id = ts.task_status_id \
+                     {TASK_ORIGIN_JOIN} WHERE t.task_id = $1"
+                );
+                let task = sqlx::query_as::<_, Task>(sqlx::AssertSqlSafe(q.as_str()))
+                    .bind(task_id)
+                    .fetch_optional(&mut *tx)
+                    .await?;
+                let Some(task) = task else {
+                    let _ = tx.rollback().await;
+                    return Err(TaskError::NotFound);
+                };
+                let env_row: Option<(Uuid, Uuid, String, String, bool)> = sqlx::query_as(
+                    "SELECT e.env_id, e.org_id, e.name, o.slug, \
+                            (e.active AND o.active AND r.active \
+                             AND o.lifecycle_state = 'active' \
+                             AND r.lifecycle_state = 'active' \
+                             AND r.parent_org_id IS NULL) \
+                     FROM env e \
+                     JOIN org o ON o.org_id = e.org_id \
+                     JOIN org r ON r.org_id = CASE WHEN o.parent_org_id IS NULL THEN o.org_id ELSE o.parent_org_id END \
+                     WHERE e.env_id = $1",
+                )
+                .bind(task.env_id)
+                .fetch_optional(&mut *tx)
+                .await?;
+                tx.commit().await?;
+                let env_info = env_row.map(|(env_id, org_id, env_name, org_slug, admitted)| {
+                    crate::db::org::AdmittedEnvInfo {
+                        env_id,
+                        org_id,
+                        env_name,
+                        org_slug,
+                        admitted,
+                    }
+                });
+                Ok((task, env_info))
+            }
+            crate::db::DatabasePool::Sqlite(_) => {
+                let task = Self::get(db, task_id).await?;
+                let env_info = crate::db::Org::resolve_admitted_env(
+                    db,
+                    &task.env_id,
+                    crate::db::BootstrapOperation::Membership,
+                )
+                .await
+                .ok()
+                .flatten();
+                Ok((task, env_info))
+            }
+        }
+    }
+
     pub async fn get(db: &crate::db::DatabasePool, task_id: &Uuid) -> Result<Task, TaskError> {
         match db {
             crate::db::DatabasePool::Postgres(pg_pool) => {

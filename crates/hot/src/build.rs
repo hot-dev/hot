@@ -2318,22 +2318,22 @@ pub struct CtxRequirementEntry {
 /// Extract the rich form of ctx requirements from a build, with the
 /// declaring package function and source file when available. Accepts both
 /// the new `Vec<Map>` shape and the legacy `Vec<Str>` shape.
-pub fn extract_ctx_requirements_detailed_from_build(
-    build_data: &[u8],
-) -> Result<Vec<CtxRequirementEntry>, String> {
+fn read_manifest_from_build(build_data: &[u8]) -> Result<crate::val::Val, String> {
     use std::io::Cursor;
     use zip::ZipArchive;
 
     let cursor = Cursor::new(build_data);
     let mut archive =
         ZipArchive::new(cursor).map_err(|e| format!("Failed to read build zip: {}", e))?;
-
     let manifest_file = archive
         .by_name("manifest.hot")
         .map_err(|_| "Build does not contain manifest.hot".to_string())?;
+    crate::bundle::read_manifest_data(manifest_file)
+}
 
-    let manifest_result = crate::bundle::read_manifest_data(manifest_file)?;
-
+fn extract_ctx_requirements_detailed_from_manifest(
+    manifest_result: &crate::val::Val,
+) -> Vec<CtxRequirementEntry> {
     let mut entries: Vec<CtxRequirementEntry> = Vec::new();
     let mut seen_keys: AHashSet<String> = AHashSet::new();
 
@@ -2395,27 +2395,21 @@ pub fn extract_ctx_requirements_detailed_from_build(
         }
     }
 
-    Ok(entries)
+    entries
 }
 
-/// Extract box_requirements from a build's manifest data
-/// Returns effective min_size and network requirement, or None if not present
-pub fn extract_box_requirements_from_build(
+pub fn extract_ctx_requirements_detailed_from_build(
     build_data: &[u8],
-) -> Result<Option<(Option<String>, bool)>, String> {
-    use std::io::Cursor;
-    use zip::ZipArchive;
+) -> Result<Vec<CtxRequirementEntry>, String> {
+    let manifest_result = read_manifest_from_build(build_data)?;
+    Ok(extract_ctx_requirements_detailed_from_manifest(
+        &manifest_result,
+    ))
+}
 
-    let cursor = Cursor::new(build_data);
-    let mut archive =
-        ZipArchive::new(cursor).map_err(|e| format!("Failed to read build zip: {}", e))?;
-
-    let manifest_file = archive
-        .by_name("manifest.hot")
-        .map_err(|_| "Build does not contain manifest.hot".to_string())?;
-
-    let manifest_result = crate::bundle::read_manifest_data(manifest_file)?;
-
+fn extract_box_requirements_from_manifest(
+    manifest_result: &crate::val::Val,
+) -> Option<(Option<String>, bool)> {
     // Structure: { "hot.bundle.{name}": { "box_requirements": { min_size: "...", network: true } } }
     if let crate::val::Val::Map(map) = manifest_result {
         for (key, bundle_val) in map.iter() {
@@ -2427,7 +2421,7 @@ pub fn extract_box_requirements_from_build(
                 && let crate::val::Val::Map(box_map) = box_reqs_val
             {
                 if box_map.is_empty() {
-                    return Ok(None);
+                    return None;
                 }
 
                 let min_size = box_map
@@ -2451,29 +2445,26 @@ pub fn extract_box_requirements_from_build(
                     })
                     .unwrap_or(false);
 
-                return Ok(Some((min_size, network)));
+                return Some((min_size, network));
             }
         }
     }
 
-    Ok(None)
+    None
 }
 
-fn extract_scheduled_functions_from_build(
+/// Extract box_requirements from a build's manifest data
+/// Returns effective min_size and network requirement, or None if not present
+pub fn extract_box_requirements_from_build(
     build_data: &[u8],
-) -> Result<crate::lang::compiler::ScheduledFunctions, String> {
-    use std::io::Cursor;
-    use zip::ZipArchive;
+) -> Result<Option<(Option<String>, bool)>, String> {
+    let manifest_result = read_manifest_from_build(build_data)?;
+    Ok(extract_box_requirements_from_manifest(&manifest_result))
+}
 
-    let cursor = Cursor::new(build_data);
-    let mut archive =
-        ZipArchive::new(cursor).map_err(|e| format!("Failed to read build zip: {}", e))?;
-    let manifest_file = archive
-        .by_name("manifest.hot")
-        .map_err(|_| "Build does not contain manifest.hot".to_string())?;
-
-    let manifest_result = crate::bundle::read_manifest_data(manifest_file)?;
-
+fn extract_scheduled_functions_from_manifest(
+    manifest_result: &crate::val::Val,
+) -> crate::lang::compiler::ScheduledFunctions {
     let mut scheduled_functions = crate::lang::compiler::ScheduledFunctions::new();
     if let crate::val::Val::Map(map) = manifest_result {
         for (key, bundle_val) in map.iter() {
@@ -2503,7 +2494,14 @@ fn extract_scheduled_functions_from_build(
         }
     }
 
-    Ok(scheduled_functions)
+    scheduled_functions
+}
+
+fn extract_scheduled_functions_from_build(
+    build_data: &[u8],
+) -> Result<crate::lang::compiler::ScheduledFunctions, String> {
+    let manifest_result = read_manifest_from_build(build_data)?;
+    Ok(extract_scheduled_functions_from_manifest(&manifest_result))
 }
 
 pub async fn validate_schedule_requirements_for_deploy(
@@ -2540,6 +2538,16 @@ pub async fn check_schedule_requirements(
     conf: &crate::val::Val,
 ) -> Result<(), String> {
     let scheduled_functions = extract_scheduled_functions_from_build(build_data)?;
+    check_schedule_requirements_parsed(db, &scheduled_functions, org_id, project_id, conf).await
+}
+
+async fn check_schedule_requirements_parsed(
+    db: &DatabasePool,
+    scheduled_functions: &crate::lang::compiler::ScheduledFunctions,
+    org_id: &uuid::Uuid,
+    project_id: &uuid::Uuid,
+    conf: &crate::val::Val,
+) -> Result<(), String> {
     let features = crate::db::Features::resolve_for_org_with_conf(db, conf, org_id).await;
     let policy = crate::db::SchedulePolicy::from_conf(conf).with_features(&features);
 
@@ -2601,7 +2609,14 @@ pub async fn check_box_requirements(
     org_id: &uuid::Uuid,
 ) -> Result<(), String> {
     let box_reqs = extract_box_requirements_from_build(build_data)?;
+    check_box_requirements_parsed(db, box_reqs, org_id).await
+}
 
+async fn check_box_requirements_parsed(
+    db: &DatabasePool,
+    box_reqs: Option<(Option<String>, bool)>,
+    org_id: &uuid::Uuid,
+) -> Result<(), String> {
     let Some((min_size, requires_network)) = box_reqs else {
         tracing::debug!("No box_requirements in manifest, skipping validation");
         return Ok(());
@@ -2744,6 +2759,16 @@ pub async fn check_ctx_requirements(
 ) -> Result<(), String> {
     // Extract ctx_requirements (with declaring-namespace info when available)
     let ctx_requirements = extract_ctx_requirements_detailed_from_build(build_data)?;
+    check_ctx_requirements_parsed(db, &ctx_requirements, project_id, org_id, strict).await
+}
+
+async fn check_ctx_requirements_parsed(
+    db: &DatabasePool,
+    ctx_requirements: &[CtxRequirementEntry],
+    project_id: &uuid::Uuid,
+    org_id: &uuid::Uuid,
+    strict: bool,
+) -> Result<(), String> {
     tracing::info!("Build has {} ctx_requirements", ctx_requirements.len());
 
     if ctx_requirements.is_empty() {
@@ -2801,6 +2826,8 @@ pub async fn check_ctx_requirements(
 
 /// The checks a bundle passes before it deploys, in the order `hot deploy`
 /// runs them: context variables, Box requirements, then schedules.
+/// Opens the ZIP archive and parses `manifest.hot` once on the blocking pool
+/// instead of decompressing the bundle three times on Tokio async workers.
 pub async fn check_deploy_requirements(
     db: &DatabasePool,
     build_data: &[u8],
@@ -2809,9 +2836,20 @@ pub async fn check_deploy_requirements(
     conf: &crate::val::Val,
     strict: bool,
 ) -> Result<(), String> {
-    check_ctx_requirements(db, build_data, project_id, org_id, strict).await?;
-    check_box_requirements(db, build_data, org_id).await?;
-    check_schedule_requirements(db, build_data, org_id, project_id, conf).await
+    let bytes = build_data.to_vec();
+    let (ctx_reqs, box_reqs, scheduled_fns) = tokio::task::spawn_blocking(move || {
+        let manifest = read_manifest_from_build(&bytes)?;
+        let ctx = extract_ctx_requirements_detailed_from_manifest(&manifest);
+        let box_req = extract_box_requirements_from_manifest(&manifest);
+        let sched = extract_scheduled_functions_from_manifest(&manifest);
+        Ok::<_, String>((ctx, box_req, sched))
+    })
+    .await
+    .map_err(|e| format!("Failed to validate build manifest: {e}"))??;
+
+    check_ctx_requirements_parsed(db, &ctx_reqs, project_id, org_id, strict).await?;
+    check_box_requirements_parsed(db, box_reqs, org_id).await?;
+    check_schedule_requirements_parsed(db, &scheduled_fns, org_id, project_id, conf).await
 }
 
 /// Load the set of available ctx variable keys for a project, drawing from

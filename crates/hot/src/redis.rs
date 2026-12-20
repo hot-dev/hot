@@ -316,6 +316,119 @@ pub fn is_cluster_uri(uri: &str) -> bool {
     false
 }
 
+/// Atomic fixed-window 1-second account RPS limiter backed by Redis/Valkey.
+/// Uses `EVALSHA` via `LazyLock<redis::Script>` over a lock-free cloned
+/// multiplexed connection (standalone or cluster) so API bursts avoid hitting
+/// Postgres `account_request_window` row locks.
+pub async fn try_acquire_account_request_redis(
+    uri: &str,
+    cluster: bool,
+    root_org_id: uuid::Uuid,
+    max_rps: i64,
+) -> Result<bool, String> {
+    if max_rps < 0 {
+        return Ok(true);
+    }
+    if max_rps == 0 {
+        return Ok(false);
+    }
+
+    #[derive(Clone)]
+    enum RateLimitConn {
+        Standalone(::redis::aio::MultiplexedConnection),
+        Cluster(::redis::cluster_async::ClusterConnection),
+    }
+
+    type CacheKey = (String, bool);
+    static CONNS: std::sync::LazyLock<
+        tokio::sync::Mutex<std::collections::HashMap<CacheKey, RateLimitConn>>,
+    > = std::sync::LazyLock::new(|| tokio::sync::Mutex::new(std::collections::HashMap::new()));
+    static RATE_LIMIT_SCRIPT: std::sync::LazyLock<::redis::Script> =
+        std::sync::LazyLock::new(|| {
+            ::redis::Script::new(
+                r#"
+            local current = redis.call('INCR', KEYS[1])
+            if current == 1 then
+                redis.call('PEXPIRE', KEYS[1], ARGV[1])
+            end
+            if current <= tonumber(ARGV[2]) then
+                return 1
+            end
+            return 0
+            "#,
+            )
+        });
+
+    let use_cluster = cluster || is_cluster_uri(uri);
+    let cache_key = (uri.to_string(), use_cluster);
+    let mut conn = {
+        let guard = CONNS.lock().await;
+        guard.get(&cache_key).cloned()
+    };
+    if conn.is_none() {
+        let fresh = if use_cluster {
+            let nodes: Vec<String> = uri
+                .split(',')
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .collect();
+            let client = ::redis::cluster::ClusterClient::new(nodes)
+                .map_err(|e| format!("Failed to create Redis cluster client: {e}"))?;
+            let c = tokio::time::timeout(Duration::from_secs(2), client.get_async_connection())
+                .await
+                .map_err(|_| "Timed out connecting to Redis cluster for rate limiting".to_string())?
+                .map_err(|e| format!("Failed to connect to Redis cluster: {e}"))?;
+            RateLimitConn::Cluster(c)
+        } else {
+            let client = client(uri).map_err(|e| format!("Failed to create Redis client: {e}"))?;
+            let c = tokio::time::timeout(
+                Duration::from_secs(2),
+                client.get_multiplexed_async_connection_with_config(&standalone_async_config()),
+            )
+            .await
+            .map_err(|_| "Timed out connecting to Redis for rate limiting".to_string())?
+            .map_err(|e| format!("Failed to connect to Redis: {e}"))?;
+            RateLimitConn::Standalone(c)
+        };
+        let mut guard = CONNS.lock().await;
+        if guard.len() >= 8 && !guard.contains_key(&cache_key) {
+            guard.clear();
+        }
+        conn = Some(guard.entry(cache_key.clone()).or_insert(fresh).clone());
+    }
+
+    let window_sec = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs();
+    let key = format!("hot:rl:{{{root_org_id}}}:{window_sec}");
+    let mut inv = RATE_LIMIT_SCRIPT.prepare_invoke();
+    inv.key(&key).arg(2_000i64).arg(max_rps);
+
+    let result: ::redis::RedisResult<i64> = match conn.unwrap() {
+        RateLimitConn::Standalone(mut c) => {
+            tokio::time::timeout(Duration::from_millis(500), inv.invoke_async(&mut c))
+                .await
+                .map_err(|_| "Timed out running Redis rate limit script".to_string())?
+        }
+        RateLimitConn::Cluster(mut c) => {
+            tokio::time::timeout(Duration::from_millis(500), inv.invoke_async(&mut c))
+                .await
+                .map_err(|_| "Timed out running Redis cluster rate limit script".to_string())?
+        }
+    };
+
+    match result {
+        Ok(allowed) => Ok(allowed == 1),
+        Err(err) => {
+            if error_indicates_broken_connection(&err) {
+                CONNS.lock().await.remove(&cache_key);
+            }
+            Err(err.to_string())
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -213,9 +213,26 @@ pub(crate) async fn build_app(
     // Note: Log level is configured in the full config, not API section
     // TraceLayer is configured with tracing::Level::INFO directly below
 
-    // Initialize database pool
+    // Initialize database pool. When `db.max-connections` is unset or "auto",
+    // give the API server headroom above the 10-connection default so concurrent
+    // HTTP requests do not serialize waiting on the Postgres pool.
     tracing::debug!("hot.dev: API verifying database connectivity");
-    let db_conf = hot::db::get_resolved_conf(conf.clone());
+    let mut db_conf = hot::db::get_resolved_conf(conf.clone());
+    let has_explicit_max = match db_conf.get("max-connections") {
+        Some(Val::Int(n)) if n > 0 => true,
+        Some(Val::Str(s)) => s.trim().parse::<usize>().is_ok_and(|n| n > 0),
+        _ => false,
+    };
+    if !has_explicit_max {
+        let api_default_max = (hot::runtime_budget::effective_cpu_parallelism(false)
+            .max(1)
+            .saturating_mul(4))
+        .clamp(20, 50) as i64;
+        if let Val::Map(ref mut map) = db_conf {
+            std::sync::Arc::make_mut(map)
+                .insert(Val::from("max-connections"), Val::Int(api_default_max));
+        }
+    }
     let db = match hot::db::create_db_pool(&db_conf).await {
         Ok(pool) => {
             // Test the database connection

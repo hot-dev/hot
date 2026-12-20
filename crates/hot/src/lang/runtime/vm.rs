@@ -1226,6 +1226,40 @@ pub(crate) fn split_top_level(s: &str, sep: char) -> Vec<&str> {
 /// parallel worker branches via `Arc`.
 pub type NamespaceVars = indexmap::IndexMap<String, Arc<indexmap::IndexMap<String, Val>>>;
 
+std::thread_local! {
+    /// Proof set by a worker right before invoking the VM that `(org_id, env_id, run_id)`
+    /// was just durably admitted via `Run::admit_executions` or
+    /// `Task::claim_for_worker_with_quota`, avoiding a duplicate synchronous DB
+    /// round-trip in `VirtualMachine::admit_execution` before op 0.
+    static PRE_ADMITTED_EXECUTION: std::cell::Cell<Option<(uuid::Uuid, uuid::Uuid, uuid::Uuid)>> =
+        const { std::cell::Cell::new(None) };
+}
+
+/// Thread-local guard scoping a pre-admitted `(org_id, env_id, run_id)` proof
+/// for a single VM invocation. Restores the prior value on drop.
+pub struct PreAdmittedExecutionGuard(Option<(uuid::Uuid, uuid::Uuid, uuid::Uuid)>);
+
+impl Drop for PreAdmittedExecutionGuard {
+    fn drop(&mut self) {
+        PRE_ADMITTED_EXECUTION.with(|cell| cell.set(self.0));
+    }
+}
+
+/// Record that the worker already durably admitted `(org_id, env_id, run_id)`
+/// for the VM execution running inside this guard.
+pub fn enter_pre_admitted_execution(
+    org_id: uuid::Uuid,
+    env_id: uuid::Uuid,
+    run_id: uuid::Uuid,
+) -> PreAdmittedExecutionGuard {
+    let previous = PRE_ADMITTED_EXECUTION.with(|cell| cell.replace(Some((org_id, env_id, run_id))));
+    PreAdmittedExecutionGuard(previous)
+}
+
+fn current_pre_admitted_execution() -> Option<(uuid::Uuid, uuid::Uuid, uuid::Uuid)> {
+    PRE_ADMITTED_EXECUTION.with(|cell| cell.get())
+}
+
 /// High-performance virtual machine for Hot bytecode
 pub struct VirtualMachine {
     pub program: Arc<BytecodeProgram>,
@@ -2531,7 +2565,7 @@ impl VirtualMachine {
                 Ok(())
             };
         };
-        match tokio::runtime::Handle::current().block_on(async {
+        match crate::lang::hot::native_io::block_on_parked(async {
             tokio::time::timeout(
                 std::time::Duration::from_secs(5),
                 crate::db::Org::is_environment_admitted(&pool, &env_id),
@@ -2574,25 +2608,27 @@ impl VirtualMachine {
             };
         };
         let run_id = context.run_id;
-        if self.admitted_execution == Some((org_id, env_id, run_id)) {
+        if self.admitted_execution == Some((org_id, env_id, run_id))
+            || current_pre_admitted_execution() == Some((org_id, env_id, run_id))
+        {
+            self.admitted_execution = Some((org_id, env_id, run_id));
             return Ok(());
         }
         let db = pool.with_scope(crate::db::DatabaseScope::Environment { org_id, env_id });
-        let handle = tokio::runtime::Handle::try_current().map_err(|_| {
+        let _handle = tokio::runtime::Handle::try_current().map_err(|_| {
             VmError::runtime("[run-admission] Database execution requires a runtime".into())
         })?;
-        handle
-            .block_on(crate::db::Run::admit_execution(
-                &db, &org_id, &env_id, &run_id,
-            ))
-            .map_err(|error| match error {
-                // Deferred admission keeps the work pending; any other refusal
-                // (an exhausted account limit) fails like a handler error.
-                crate::db::run::RunError::Suspended(_) | crate::db::run::RunError::Database(_) => {
-                    VmError::runtime(format!("[run-admission] {error}"))
-                }
-                _ => VmError::runtime(format!("[run-quota] {error}")),
-            })?;
+        crate::lang::hot::native_io::block_on_parked(crate::db::Run::admit_execution(
+            &db, &org_id, &env_id, &run_id,
+        ))
+        .map_err(|error| match error {
+            // Deferred admission keeps the work pending; any other refusal
+            // (an exhausted account limit) fails like a handler error.
+            crate::db::run::RunError::Suspended(_) | crate::db::run::RunError::Database(_) => {
+                VmError::runtime(format!("[run-admission] {error}"))
+            }
+            _ => VmError::runtime(format!("[run-quota] {error}")),
+        })?;
         self.admitted_execution = Some((org_id, env_id, run_id));
         Ok(())
     }

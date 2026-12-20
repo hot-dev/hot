@@ -487,9 +487,14 @@ pub async fn signup_post_handler(
         ));
     }
 
-    // Hash the password
-    let password_hash = hot::auth::hash_password_with_random_salt(&form.password)
-        .map_err(|_| render_error("Failed to process your request. Please try again."))?;
+    // Hash the password off the Tokio async worker thread (PBKDF2 is CPU-heavy).
+    let password_for_hash = form.password.clone();
+    let password_hash = tokio::task::spawn_blocking(move || {
+        hot::auth::hash_password_with_random_salt(&password_for_hash)
+    })
+    .await
+    .map_err(|_| render_error("Failed to process your request. Please try again."))?
+    .map_err(|_| render_error("Failed to process your request. Please try again."))?;
 
     // Invite fast path: when the signup email exactly matches the invite
     // email, the invite delivery already proved the user controls this

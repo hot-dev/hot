@@ -115,7 +115,9 @@ impl Project {
             }
         }?;
 
-        PROJECT_CACHE.insert(*project_id, project.clone());
+        if matches!(db, crate::db::DatabasePool::Sqlite(_)) {
+            PROJECT_CACHE.insert(*project_id, project.clone());
+        }
         Ok(project)
     }
 

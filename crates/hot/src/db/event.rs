@@ -53,6 +53,119 @@ pub struct Event {
 
 impl Event {
     /// Get event by ID
+    /// Load an event together with its owning environment/organization
+    /// admission state in a single query (saves an extra `resolve_admitted_env`
+    /// round-trip during event hydration under `Maintenance(Queue)`).
+    pub async fn get_event_with_admitted_env(
+        db: &crate::db::DatabasePool,
+        event_id: &Uuid,
+    ) -> Result<(Event, Option<crate::db::org::AdmittedEnvInfo>), EventError> {
+        type EventWithEnvRow = (
+            Uuid,
+            Uuid,
+            Uuid,
+            String,
+            serde_json::Value,
+            chrono::DateTime<chrono::Utc>,
+            chrono::DateTime<chrono::Utc>,
+            Uuid,
+            bool,
+            Option<Uuid>,
+            Option<Uuid>,
+            Option<Uuid>,
+            Option<String>,
+            Option<String>,
+            Option<bool>,
+        );
+        let row: Option<EventWithEnvRow> = match db {
+            crate::db::DatabasePool::Postgres(pg_pool) => {
+                sqlx::query_as(
+                    "SELECT ev.event_id, ev.env_id, ev.stream_id, ev.event_type, ev.event_data, \
+                            ev.event_time, ev.created_at, ev.created_by_user_id, ev.handled, ev.access_id, \
+                            e.env_id, e.org_id, e.name, o.slug, \
+                            (e.active AND o.active AND r.active \
+                             AND o.lifecycle_state = 'active' \
+                             AND r.lifecycle_state = 'active' \
+                             AND r.parent_org_id IS NULL) \
+                     FROM event ev \
+                     LEFT JOIN env e ON e.env_id = ev.env_id \
+                     LEFT JOIN org o ON o.org_id = e.org_id \
+                     LEFT JOIN org r ON r.org_id = CASE WHEN o.parent_org_id IS NULL THEN o.org_id ELSE o.parent_org_id END \
+                     WHERE ev.event_id = $1",
+                )
+                .bind(event_id)
+                .fetch_optional(pg_pool)
+                .await
+                .inspect_err(|e| tracing::error!("db error in Event::get_event_with_admitted_env: {}", e))?
+            }
+            crate::db::DatabasePool::Sqlite(sqlite_pool) => {
+                sqlx::query_as(
+                    "SELECT ev.event_id, ev.env_id, ev.stream_id, ev.event_type, ev.event_data, \
+                            ev.event_time, ev.created_at, ev.created_by_user_id, ev.handled, ev.access_id, \
+                            e.env_id, e.org_id, e.name, o.slug, \
+                            (e.active AND o.active AND r.active \
+                             AND o.lifecycle_state = 'active' \
+                             AND r.lifecycle_state = 'active' \
+                             AND r.parent_org_id IS NULL) \
+                     FROM event ev \
+                     LEFT JOIN env e ON e.env_id = ev.env_id \
+                     LEFT JOIN org o ON o.org_id = e.org_id \
+                     LEFT JOIN org r ON r.org_id = CASE WHEN o.parent_org_id IS NULL THEN o.org_id ELSE o.parent_org_id END \
+                     WHERE ev.event_id = ?",
+                )
+                .bind(event_id)
+                .fetch_optional(sqlite_pool)
+                .await
+                .inspect_err(|e| tracing::error!("db error in Event::get_event_with_admitted_env: {}", e))?
+            }
+        };
+        let Some((
+            event_id,
+            env_id,
+            stream_id,
+            event_type,
+            event_data,
+            event_time,
+            created_at,
+            created_by_user_id,
+            handled,
+            access_id,
+            admitted_env_id,
+            org_id,
+            env_name,
+            org_slug,
+            admitted,
+        )) = row
+        else {
+            return Err(EventError::NotFound);
+        };
+        let event = Event {
+            event_id,
+            env_id,
+            stream_id,
+            event_type,
+            event_data,
+            event_time,
+            created_at,
+            created_by_user_id,
+            handled,
+            access_id,
+        };
+        let env_info = match (admitted_env_id, org_id, env_name, org_slug, admitted) {
+            (Some(env_id), Some(org_id), Some(env_name), Some(org_slug), Some(admitted)) => {
+                Some(crate::db::org::AdmittedEnvInfo {
+                    env_id,
+                    org_id,
+                    env_name,
+                    org_slug,
+                    admitted,
+                })
+            }
+            _ => None,
+        };
+        Ok((event, env_info))
+    }
+
     pub async fn get_event(
         db: &crate::db::DatabasePool,
         event_id: &Uuid,
@@ -186,7 +299,7 @@ impl Event {
         match db {
             crate::db::DatabasePool::Postgres(pg_pool) => {
                 sqlx::query(
-                    "UPDATE event SET handled = true WHERE event_id = $1 AND handled = false",
+                    "UPDATE event SET handled = true, enqueue_leased_until = NULL, enqueue_payload = NULL WHERE event_id = $1 AND (handled = false OR enqueue_leased_until IS NOT NULL OR enqueue_payload IS NOT NULL)",
                 )
                 .bind(event_id)
                 .execute(pg_pool)
@@ -194,10 +307,12 @@ impl Event {
                 Ok(())
             }
             crate::db::DatabasePool::Sqlite(sqlite_pool) => {
-                sqlx::query("UPDATE event SET handled = 1 WHERE event_id = ? AND handled = 0")
-                    .bind(event_id)
-                    .execute(sqlite_pool)
-                    .await?;
+                sqlx::query(
+                    "UPDATE event SET handled = 1, enqueue_leased_until = NULL, enqueue_payload = NULL WHERE event_id = ? AND (handled = 0 OR enqueue_leased_until IS NOT NULL OR enqueue_payload IS NOT NULL)",
+                )
+                .bind(event_id)
+                .execute(sqlite_pool)
+                .await?;
                 Ok(())
             }
         }
@@ -852,6 +967,42 @@ impl Event {
         .await
     }
 
+    /// Like [`Event::insert_event_with_outbox`], returning
+    /// `Some((event_time, created_at, event_data))` as stored by the database
+    /// so API event publishers get full crash-safe outbox durability without a
+    /// follow-up read.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn insert_event_with_outbox_returning_stored(
+        db: &crate::db::DatabasePool,
+        event_id: &Uuid,
+        env_id: &Uuid,
+        stream_id: &Uuid,
+        event_type: &str,
+        event_data: &JsonValue,
+        event_time: DateTime<Utc>,
+        created_by_user_id: &Uuid,
+        access_id: Option<&Uuid>,
+        enqueue_leased_until: DateTime<Utc>,
+        payload: &JsonValue,
+    ) -> Result<Option<(DateTime<Utc>, DateTime<Utc>, JsonValue)>, EventError> {
+        crate::val::check_json_shape(payload, "event outbox")
+            .map_err(|error| EventError::Database(sqlx::Error::Protocol(error)))?;
+        Self::insert_row(
+            db,
+            event_id,
+            env_id,
+            stream_id,
+            event_type,
+            event_data,
+            event_time,
+            created_by_user_id,
+            access_id,
+            Some(enqueue_leased_until),
+            Some(payload),
+        )
+        .await
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub async fn insert_event_with_outbox(
         db: &crate::db::DatabasePool,
@@ -912,11 +1063,28 @@ impl Event {
                 .bind(env_id)
                 .execute(&mut *tx)
                 .await?;
-                // Keep PostgreSQL's database-clock DEFAULT now() as the
-                // authoritative durable-creation timestamp and return stored
-                // microsecond event_time + normalized jsonb event_data.
+                // Combine `INSERT INTO event` + debounced `UPDATE stream` into
+                // one CTE statement (saving a round-trip inside the transaction
+                // and preserving PostgreSQL HOT updates on `stream`).
                 let stored: Option<(DateTime<Utc>, DateTime<Utc>, JsonValue)> = sqlx::query_as(
-                    "INSERT INTO event (event_id, env_id, stream_id, event_type, event_data, event_time, created_by_user_id, access_id, enqueue_leased_until, enqueue_payload) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10) ON CONFLICT (event_id) DO NOTHING RETURNING event_time, created_at, event_data",
+                    "WITH inserted AS ( \
+                         INSERT INTO event (event_id, env_id, stream_id, event_type, event_data, event_time, created_by_user_id, access_id, enqueue_leased_until, enqueue_payload) \
+                         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10) \
+                         ON CONFLICT (event_id) DO NOTHING \
+                         RETURNING event_time, created_at, event_data, stream_id \
+                     ), \
+                     stream_upd AS ( \
+                         UPDATE stream s \
+                         SET total_events = s.total_events + 1, \
+                             last_activity_at = CASE \
+                                 WHEN s.last_activity_at IS NULL OR s.last_activity_at < now() - interval '1 second' \
+                                 THEN now() \
+                                 ELSE s.last_activity_at \
+                             END \
+                         FROM inserted i \
+                         WHERE s.stream_id = i.stream_id \
+                     ) \
+                     SELECT event_time, created_at, event_data FROM inserted",
                 )
                 .bind(event_id)
                 .bind(env_id)
@@ -930,13 +1098,6 @@ impl Event {
                 .bind(enqueue_payload)
                 .fetch_optional(&mut *tx)
                 .await?;
-                if stored.is_some() {
-                    // A successful insert only changes the event count and activity time.
-                    sqlx::query("UPDATE stream SET total_events = total_events + 1, last_activity_at = now() WHERE stream_id = $1")
-                        .bind(stream_id)
-                        .execute(&mut *tx)
-                        .await?;
-                }
                 tx.commit().await?;
                 Ok(stored)
             }

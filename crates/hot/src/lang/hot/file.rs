@@ -46,7 +46,7 @@ fn block_on_file_op<F, T>(future: F) -> T
 where
     F: std::future::Future<Output = T>,
 {
-    tokio::runtime::Handle::current().block_on(future)
+    super::native_io::block_on_parked(future)
 }
 
 /// Helper to get file storage context from VM (for service mode)
@@ -490,6 +490,7 @@ impl HotIterator for FileChunks {
             }
             ChunkSource::Service { reader, runtime } => {
                 let reader = reader.get_mut().map_err(|e| e.to_string())?;
+                let _parked = super::native_io::park_current().ok().flatten();
                 runtime
                     .block_on(reader.read(&mut chunk))
                     .map_err(|e| e.to_string())

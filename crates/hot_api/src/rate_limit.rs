@@ -29,7 +29,7 @@ use std::time::{Duration, Instant};
 use uuid::Uuid;
 
 use crate::ApiStateData;
-use crate::auth::AuthContext;
+use crate::auth::{AuthContext, BillingRootOrg};
 use crate::models::ApiErrorResponse;
 
 // ============================================================================
@@ -528,6 +528,75 @@ async fn org_rate_limit_rps(
     Ok(rps)
 }
 
+async fn acquire_account_request_with_backend(
+    db: &hot::db::DatabasePool,
+    conf: Option<&Val>,
+    root_id: &Uuid,
+    rate_limit_rps: i64,
+) -> Result<bool, RateLimitExceeded> {
+    if rate_limit_rps < 0 {
+        return Ok(true);
+    }
+    if rate_limit_rps == 0 {
+        return Ok(false);
+    }
+    // Use Redis fixed-window Lua rate limiting when Redis is configured so API
+    // requests do not contend on Postgres `account_request_window` row locks.
+    // Fall back transparently to Postgres if Redis is absent or transiently
+    // unreachable.
+    if let Some(conf) = conf {
+        let redis_uri = conf.get_str_or_default("redis.uri", "");
+        if !redis_uri.is_empty() && redis_uri != "null" {
+            let redis_cluster = conf.get_bool_or_default("redis.cluster", false);
+            match hot::redis::try_acquire_account_request_redis(
+                &redis_uri,
+                redis_cluster,
+                *root_id,
+                rate_limit_rps,
+            )
+            .await
+            {
+                Ok(admitted) => return Ok(admitted),
+                Err(error) => {
+                    tracing::debug!(
+                        %root_id,
+                        %error,
+                        "Redis rate limit check failed; falling back to database counter"
+                    );
+                }
+            }
+        }
+    }
+    hot::db::Org::try_acquire_account_request(db, root_id, rate_limit_rps)
+        .await
+        .map_err(|_| {
+            RateLimitExceeded::unavailable(
+                1,
+                "Account request accounting is temporarily unavailable",
+            )
+        })
+}
+
+async fn check_root_rate_limit_enforced(
+    db: &hot::db::DatabasePool,
+    conf: Option<&Val>,
+    root_id: &Uuid,
+    context: &'static str,
+) -> Result<(), RateLimitExceeded> {
+    let rate_limit_rps = org_rate_limit_rps(db, root_id)
+        .await
+        .map_err(|_| RateLimitExceeded::unavailable(1, "Unable to load account rate limit"))?;
+    let admitted = acquire_account_request_with_backend(db, conf, root_id, rate_limit_rps).await?;
+    if admitted {
+        return Ok(());
+    }
+    tracing::debug!(context, %root_id, "Account RPS limit reached");
+    Err(RateLimitExceeded::rate_limited(
+        1,
+        "Account rate limit exceeded",
+    ))
+}
+
 pub async fn check_org_rate_limit(
     db: &hot::db::DatabasePool,
     org_id: &Uuid,
@@ -554,25 +623,7 @@ pub async fn check_org_rate_limit(
         .map_err(|_| {
             RateLimitExceeded::unavailable(1, "Unable to resolve account request budget")
         })?;
-    let rate_limit_rps = org_rate_limit_rps(db, &root_id)
-        .await
-        .map_err(|_| RateLimitExceeded::unavailable(1, "Unable to load account rate limit"))?;
-    let admitted = hot::db::Org::try_acquire_account_request(db, &root_id, rate_limit_rps)
-        .await
-        .map_err(|_| {
-            RateLimitExceeded::unavailable(
-                1,
-                "Account request accounting is temporarily unavailable",
-            )
-        })?;
-    if admitted {
-        return Ok(());
-    }
-    tracing::debug!(context, %org_id, %root_id, "Account RPS limit reached");
-    Err(RateLimitExceeded::rate_limited(
-        1,
-        "Account rate limit exceeded",
-    ))
+    check_root_rate_limit_enforced(db, None, &root_id, context).await
 }
 
 pub async fn check_public_org_inflight(
@@ -687,7 +738,7 @@ pub async fn acquire_sse_connection(
 /// Enforces per-org RPS limits from the subscription plan's `rate_limit_rps` feature.
 /// Returns 429 Too Many Requests with `Retry-After` header when the limit is exceeded.
 pub async fn rate_limit_middleware(
-    State((db, _storage, _conf, _stream_pubsub)): State<ApiStateData>,
+    State((db, _storage, conf, _stream_pubsub)): State<ApiStateData>,
     request: Request,
     next: Next,
 ) -> Response {
@@ -696,6 +747,17 @@ pub async fn rate_limit_middleware(
         Some(ctx) => ctx,
         None => return next.run(request).await,
     };
+
+    // Fast path: reuse `BillingRootOrg` already resolved during authentication
+    // (saves both `Env::get_env` and `Org::billing_owner_id_for` PG queries).
+    if let Some(BillingRootOrg(root_id)) = request.extensions().get::<BillingRootOrg>().copied() {
+        if let Err(exceeded) =
+            check_root_rate_limit_enforced(&db, Some(&conf), &root_id, "api-v1").await
+        {
+            return rate_limit_response(exceeded);
+        }
+        return next.run(request).await;
+    }
 
     let env_id = auth_ctx.env_id();
 
@@ -717,8 +779,17 @@ pub async fn rate_limit_middleware(
         }
     };
 
+    let root_id = match hot::db::Org::billing_owner_id_for(&db, &org_id).await {
+        Ok(root_id) => root_id,
+        Err(_) => {
+            return rate_limit_response(RateLimitExceeded::unavailable(
+                1,
+                "Unable to resolve account request budget",
+            ));
+        }
+    };
     if let Err(exceeded) =
-        check_org_rate_limit(&db, &org_id, PublicRateLimitMode::Enforce, "api-v1").await
+        check_root_rate_limit_enforced(&db, Some(&conf), &root_id, "api-v1").await
     {
         return rate_limit_response(exceeded);
     }

@@ -106,6 +106,19 @@ impl Task {
         worker_id: &str,
         reserve: TaskQuotaReservation,
     ) -> Result<bool, TaskError> {
+        Self::claim_for_worker_with_quota_and_timing(db, task_id, worker_id, reserve, None).await
+    }
+
+    /// Like [`Self::claim_for_worker_with_quota`], optionally merging
+    /// `initial_timing` into `task.timing` in the same `UPDATE task` statement
+    /// so workers do not pay a separate synchronous `Task::set_timing` tx.
+    pub async fn claim_for_worker_with_quota_and_timing(
+        db: &DatabasePool,
+        task_id: &Uuid,
+        worker_id: &str,
+        reserve: TaskQuotaReservation,
+        initial_timing: Option<&serde_json::Value>,
+    ) -> Result<bool, TaskError> {
         if reserve.compute_units < 0 || reserve.duration_ms <= 0 {
             return Err(TaskError::QuotaExhausted(
                 "Invalid task quota reservation".into(),
@@ -253,13 +266,16 @@ impl Task {
                     let changed = sqlx::query(
                         "UPDATE task SET task_status_id=2,start_time=$2,worker_id=$3,\
                          last_heartbeat_at=clock_timestamp(),reserved_compute_units=$4,\
-                         reserved_duration_ms=$5 WHERE task_id=$1 AND task_status_id=1",
+                         reserved_duration_ms=$5,\
+                         timing=CASE WHEN $6::jsonb IS NOT NULL THEN COALESCE(timing,'{}'::jsonb)||$6::jsonb ELSE timing END \
+                         WHERE task_id=$1 AND task_status_id=1",
                     )
                     .bind(task_id)
                     .bind(now)
                     .bind(worker_id)
                     .bind(reserve.compute_units)
                     .bind(reserve.duration_ms)
+                    .bind(initial_timing)
                     .execute(&mut *tx)
                     .await?
                     .rows_affected();
@@ -272,18 +288,22 @@ impl Task {
                 }
 
                 // Metered / limited account: initialize any new period's usage
-                // counters outside the account lock so a rejected claim cannot
-                // discard the rollover work.
+                // counters outside the account lock ONLY when a counter is
+                // actually missing or on an older period (the steady-state
+                // path stays inside the already-open transaction).
                 if needs_usage {
                     let period =
                         crate::db::subscription::monthly_usage_start(now, period_start, period_end);
-                    tx.rollback().await?;
-                    if !crate::db::usage::prepare_task_period(&billing, root_id, period).await? {
-                        return Err(TaskError::QuotaExceeded(
-                            "Usage counters are still moving to the new billing period".into(),
-                        ));
+                    if crate::db::usage::has_stale_task_period_pg(&mut tx, root_id, period).await? {
+                        tx.rollback().await?;
+                        if !crate::db::usage::prepare_task_period(&billing, root_id, period).await?
+                        {
+                            return Err(TaskError::QuotaExceeded(
+                                "Usage counters are still moving to the new billing period".into(),
+                            ));
+                        }
+                        tx = billing_pool.begin().await?;
                     }
-                    tx = billing_pool.begin().await?;
                 }
                 // Preserve strict org -> task lock order to prevent deadlocks.
                 sqlx::query("SELECT org_id FROM org WHERE org_id=$1 FOR NO KEY UPDATE")
@@ -371,13 +391,16 @@ impl Task {
                 let changed = sqlx::query(
                     "UPDATE task SET task_status_id=2,start_time=$2,worker_id=$3,\
                      last_heartbeat_at=clock_timestamp(),reserved_compute_units=$4,\
-                     reserved_duration_ms=$5 WHERE task_id=$1 AND task_status_id=1",
+                     reserved_duration_ms=$5,\
+                     timing=CASE WHEN $6::jsonb IS NOT NULL THEN COALESCE(timing,'{}'::jsonb)||$6::jsonb ELSE timing END \
+                     WHERE task_id=$1 AND task_status_id=1",
                 )
                 .bind(task_id)
                 .bind(now)
                 .bind(worker_id)
                 .bind(reserve.compute_units)
                 .bind(reserve.duration_ms)
+                .bind(initial_timing)
                 .execute(&mut *tx)
                 .await?
                 .rows_affected();

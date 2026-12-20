@@ -265,22 +265,25 @@ async fn send_with_redirect_validation(
     };
     let original_origin = current_url.origin();
 
+    let idle_read_timeout = match time_limit {
+        TimeLimit::Total(_) => None,
+        TimeLimit::Idle(limit) => Some(limit),
+    };
+    let client = policy
+        .pooled_http_client(idle_read_timeout)
+        .map_err(|e| err_val(format!("::hot::http/request: {e}")))?;
+    let user_agent = build_user_agent(headers);
+
     for redirect_count in 0..=MAX_REDIRECTS {
-        let builder = crate::outbound::client_builder()
-            .user_agent(build_user_agent(headers))
-            .connect_timeout(Duration::from_secs(30))
-            .redirect(reqwest::redirect::Policy::none());
-        let builder = match time_limit {
-            TimeLimit::Total(limit) => builder.timeout(limit),
-            TimeLimit::Idle(limit) => builder.read_timeout(limit),
-        };
-        let client = policy
-            .route(&current_url, builder)
-            .await
-            .map_err(|e| err_val(format!("::hot::http/request: {e}")))?
-            .build()
-            .map_err(|e| err_val(format!("::hot::http/request: client setup failed: {e}")))?;
-        let mut request = client.request(method.clone(), current_url.clone());
+        policy
+            .check_url_literal(&current_url)
+            .map_err(|e| err_val(format!("::hot::http/request: {e}")))?;
+        let mut request = client
+            .request(method.clone(), current_url.clone())
+            .header(reqwest::header::USER_AGENT, &user_agent);
+        if let TimeLimit::Total(limit) = time_limit {
+            request = request.timeout(limit);
+        }
         let same_origin = current_url.origin() == original_origin;
         for (key, value) in headers {
             if let (Val::Str(key), Val::Str(value)) = (key, value)

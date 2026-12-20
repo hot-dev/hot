@@ -85,6 +85,58 @@ impl Context {
     }
 
     /// Get all context variables for an environment (env-level only)
+    /// Load both environment-level (`project_id IS NULL`) and project-level
+    /// (`project_id = project_id`) active context variables in a single query.
+    /// Returns `(env_vars, project_vars)`, each ordered by key.
+    pub async fn get_by_env_and_project(
+        db: &crate::db::DatabasePool,
+        env_id: &Uuid,
+        project_id: &Uuid,
+    ) -> Result<(Vec<Context>, Vec<Context>), ContextError> {
+        let rows = match db {
+            crate::db::DatabasePool::Sqlite(pool) => {
+                sqlx::query_as::<_, Context>(
+                    r#"
+                    SELECT context_id, env_id, project_id, key, value, description, active,
+                           created_at, created_by_user_id, updated_at, updated_by_user_id
+                    FROM context
+                    WHERE env_id = ? AND (project_id IS NULL OR project_id = ?) AND active = 1
+                    ORDER BY key
+                    "#,
+                )
+                .bind(env_id)
+                .bind(project_id)
+                .fetch_all(pool)
+                .await?
+            }
+            crate::db::DatabasePool::Postgres(pool) => {
+                sqlx::query_as::<_, Context>(
+                    r#"
+                    SELECT context_id, env_id, project_id, key, value, description, active,
+                           created_at, created_by_user_id, updated_at, updated_by_user_id
+                    FROM context
+                    WHERE env_id = $1 AND (project_id IS NULL OR project_id = $2) AND active = true
+                    ORDER BY key
+                    "#,
+                )
+                .bind(env_id)
+                .bind(project_id)
+                .fetch_all(pool)
+                .await?
+            }
+        };
+        let mut env_vars = Vec::new();
+        let mut project_vars = Vec::new();
+        for row in rows {
+            if row.project_id.is_none() {
+                env_vars.push(row);
+            } else {
+                project_vars.push(row);
+            }
+        }
+        Ok((env_vars, project_vars))
+    }
+
     pub async fn get_by_env(
         db: &crate::db::DatabasePool,
         env_id: &Uuid,

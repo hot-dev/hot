@@ -91,12 +91,16 @@ impl Run {
 
     /// Reserve all handlers of one event atomically so exhaustion cannot execute
     /// an initial subset and force the event queue to replay those side effects.
-    pub async fn admit_executions(
+    /// Admit a batch of executions (typically all handlers of one event) and
+    /// return whether ANY `run_id` was already present in `run_admission`
+    /// before this call. Callers that skipped `earlier_deliveries` on a fresh
+    /// delivery use `true` as a race-safe trigger to check prior runs.
+    pub async fn admit_executions_with_replay_flag(
         db: &DatabasePool,
         org_id: &Uuid,
         env_id: &Uuid,
         run_ids: &[Uuid],
-    ) -> Result<(), RunError> {
+    ) -> Result<bool, RunError> {
         match db {
             DatabasePool::Postgres(pool) => {
                 if !matches!(
@@ -108,12 +112,10 @@ impl Run {
                 ) {
                     return Err(RunError::ScopeDenied);
                 }
-                // Verify environment/org ownership through the caller's exact
-                // Environment RLS scope in one query (instead of separate env +
-                // org lookups). For single-run admissions (such as VM entry
-                // after worker pre-admission), also probe `run_admission` under
-                // the same Environment RLS policy so already-admitted runs only
-                // pay for a fresh lifecycle check.
+                // Run the Environment-scoped ownership check AND (when needed)
+                // the Billing-scoped admission ledger insert inside ONE single
+                // PostgreSQL transaction by switching transaction-local scope.
+                let mut tx = pool.begin().await?;
                 let root_id = if let [run_id] = run_ids {
                     type EnvReplayProbe = (Option<Uuid>, bool, Option<Uuid>, Option<Uuid>);
                     let row: Option<EnvReplayProbe> = sqlx::query_as(
@@ -128,12 +130,14 @@ impl Run {
                     .bind(env_id)
                     .bind(org_id)
                     .bind(run_id)
-                    .fetch_optional(pool)
+                    .fetch_optional(&mut *tx)
                     .await?;
                     let Some((parent_org_id, local_admitted, prior_org, prior_env)) = row else {
+                        let _ = tx.rollback().await;
                         return Err(RunError::ScopeDenied);
                     };
                     if !local_admitted {
+                        let _ = tx.rollback().await;
                         return Err(RunError::Suspended(
                             "Run environment or account is suspended".into(),
                         ));
@@ -141,30 +145,43 @@ impl Run {
                     let root_id = parent_org_id.unwrap_or(*org_id);
                     if let (Some(prior_org), Some(prior_env)) = (prior_org, prior_env) {
                         if prior_org != *org_id || prior_env != *env_id {
+                            let _ = tx.rollback().await;
                             return Err(RunError::ScopeDenied);
                         }
                         if parent_org_id.is_none() {
-                            return Ok(());
+                            tx.commit().await?;
+                            return Ok(true);
                         }
                         // Child org: verify the billing root is still admitting
-                        // without paying for full plan/lineage/ledger re-admission.
-                        let billing_pool = pool.with_scope(DatabaseScope::Maintenance {
+                        // without opening a second transaction.
+                        DatabaseScope::Maintenance {
                             operation: MaintenanceOperation::Billing,
                             org_id: Some(root_id),
-                        });
+                        }
+                        .apply_to_connection(&mut tx)
+                        .await?;
                         let root_admitted: Option<bool> = sqlx::query_scalar(
                             "SELECT r.active AND r.lifecycle_state='active' AND r.parent_org_id IS NULL \
                              FROM org r WHERE r.org_id=$1",
                         )
                         .bind(root_id)
-                        .fetch_optional(&billing_pool)
+                        .fetch_optional(&mut *tx)
                         .await?;
                         return match root_admitted {
-                            Some(true) => Ok(()),
-                            Some(false) => Err(RunError::Suspended(
-                                "Run environment or account is suspended".into(),
-                            )),
-                            None => Err(RunError::ScopeDenied),
+                            Some(true) => {
+                                tx.commit().await?;
+                                Ok(true)
+                            }
+                            Some(false) => {
+                                let _ = tx.rollback().await;
+                                Err(RunError::Suspended(
+                                    "Run environment or account is suspended".into(),
+                                ))
+                            }
+                            None => {
+                                let _ = tx.rollback().await;
+                                Err(RunError::ScopeDenied)
+                            }
                         };
                     }
                     root_id
@@ -178,28 +195,42 @@ impl Run {
                     )
                     .bind(env_id)
                     .bind(org_id)
-                    .fetch_optional(pool)
+                    .fetch_optional(&mut *tx)
                     .await?;
                     let Some((parent_org_id, local_admitted)) = row else {
+                        let _ = tx.rollback().await;
                         return Err(RunError::ScopeDenied);
                     };
                     if run_ids.is_empty() {
-                        return Ok(());
+                        tx.commit().await?;
+                        return Ok(false);
                     }
                     if !local_admitted {
+                        let _ = tx.rollback().await;
                         return Err(RunError::Suspended(
                             "Run environment or account is suspended".into(),
                         ));
                     }
                     parent_org_id.unwrap_or(*org_id)
                 };
-                let billing_pool = pool.with_scope(DatabaseScope::Maintenance {
+                DatabaseScope::Maintenance {
                     operation: MaintenanceOperation::Billing,
                     org_id: Some(root_id),
-                });
-                let mut tx = billing_pool.begin().await?;
-                admit_executions_postgres(&mut tx, root_id, *org_id, *env_id, run_ids).await?;
+                }
+                .apply_to_connection(&mut tx)
+                .await?;
+                let already_existed =
+                    match admit_executions_postgres(&mut tx, root_id, *org_id, *env_id, run_ids)
+                        .await
+                    {
+                        Ok(existed) => existed,
+                        Err(err) => {
+                            let _ = tx.rollback().await;
+                            return Err(err);
+                        }
+                    };
                 tx.commit().await?;
+                Ok(already_existed)
             }
             DatabasePool::Sqlite(_) => {
                 let env = crate::db::env::Env::get_env_uncached(db, env_id)
@@ -224,13 +255,27 @@ impl Run {
                     .bind(root_id)
                     .execute(&mut *tx)
                     .await?;
+                let mut already_existed = false;
                 for run_id in run_ids {
-                    admit_sqlite(&mut tx, *org_id, *env_id, *run_id).await?;
+                    if admit_sqlite(&mut tx, *org_id, *env_id, *run_id).await? {
+                        already_existed = true;
+                    }
                 }
                 tx.commit().await?;
+                Ok(already_existed)
             }
         }
-        Ok(())
+    }
+
+    pub async fn admit_executions(
+        db: &DatabasePool,
+        org_id: &Uuid,
+        env_id: &Uuid,
+        run_ids: &[Uuid],
+    ) -> Result<(), RunError> {
+        Self::admit_executions_with_replay_flag(db, org_id, env_id, run_ids)
+            .await
+            .map(|_| ())
     }
 }
 
@@ -281,7 +326,7 @@ async fn admit_executions_postgres(
     org_id: Uuid,
     env_id: Uuid,
     run_ids: &[Uuid],
-) -> Result<(), RunError> {
+) -> Result<bool, RunError> {
     let now = Utc::now();
     let row: Option<PgAccountAdmissionRow> = sqlx::query_as(PG_ACCOUNT_ADMISSION_STATE)
         .bind(env_id)
@@ -324,11 +369,17 @@ async fn admit_executions_postgres(
             "Run environment or account is suspended".into(),
         ));
     }
+    let mut any_existing = false;
     for run_id in run_ids {
-        admit_run_with_account_postgres(conn, root_id, org_id, env_id, *run_id, limit, period, now)
-            .await?;
+        if admit_run_with_account_postgres_flag(
+            conn, root_id, org_id, env_id, *run_id, limit, period, now,
+        )
+        .await?
+        {
+            any_existing = true;
+        }
     }
-    Ok(())
+    Ok(any_existing)
 }
 
 /// Unlimited-account PostgreSQL admission query: resolve infra-retry lineage
@@ -356,7 +407,7 @@ pub const PG_ADMIT_RUN_UNLIMITED_UPSERT_SQL: &str = "\
         ON CONFLICT (run_id) DO NOTHING \
         RETURNING org_id,env_id\
     ) \
-    SELECT r.logical_id, COALESCE(i.org_id,ra.org_id), COALESCE(i.env_id,ra.env_id) \
+    SELECT r.logical_id, COALESCE(i.org_id,ra.org_id), COALESCE(i.env_id,ra.env_id), (i.org_id IS NULL) \
     FROM resolved r \
     LEFT JOIN inserted i ON true \
     LEFT JOIN run_admission ra ON ra.run_id=r.logical_id";
@@ -399,21 +450,41 @@ pub(crate) async fn admit_run_with_account_postgres(
     period: DateTime<Utc>,
     now: DateTime<Utc>,
 ) -> Result<(), RunError> {
+    admit_run_with_account_postgres_flag(conn, root_id, org_id, env_id, run_id, limit, period, now)
+        .await
+        .map(|_| ())
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn admit_run_with_account_postgres_flag(
+    conn: &mut sqlx::PgConnection,
+    root_id: Uuid,
+    org_id: Uuid,
+    env_id: Uuid,
+    run_id: Uuid,
+    limit: i64,
+    period: DateTime<Utc>,
+    now: DateTime<Utc>,
+) -> Result<bool, RunError> {
     if limit < 0 {
         // Unlimited account: resolve infra-retry lineage and upsert the
         // admission ledger row in a single statement.
-        let (logical_id, owner_org, owner_env): (Uuid, Option<Uuid>, Option<Uuid>) =
-            sqlx::query_as(PG_ADMIT_RUN_UNLIMITED_UPSERT_SQL)
-                .bind(run_id)
-                .bind(env_id)
-                .bind(root_id)
-                .bind(org_id)
-                .bind(now)
-                .fetch_one(&mut *conn)
-                .await?;
+        let (logical_id, owner_org, owner_env, already_existed): (
+            Uuid,
+            Option<Uuid>,
+            Option<Uuid>,
+            bool,
+        ) = sqlx::query_as(PG_ADMIT_RUN_UNLIMITED_UPSERT_SQL)
+            .bind(run_id)
+            .bind(env_id)
+            .bind(root_id)
+            .bind(org_id)
+            .bind(now)
+            .fetch_one(&mut *conn)
+            .await?;
         if let (Some(owner_org), Some(owner_env)) = (owner_org, owner_env) {
             return if owner_org == org_id && owner_env == env_id {
-                Ok(())
+                Ok(already_existed)
             } else {
                 Err(RunError::ScopeDenied)
             };
@@ -427,7 +498,7 @@ pub(crate) async fn admit_run_with_account_postgres(
                 .fetch_optional(&mut *conn)
                 .await?;
         return match prior {
-            Some((prior_org, prior_env)) if prior_org == org_id && prior_env == env_id => Ok(()),
+            Some((prior_org, prior_env)) if prior_org == org_id && prior_env == env_id => Ok(true),
             _ => Err(RunError::ScopeDenied),
         };
     }
@@ -441,7 +512,7 @@ pub(crate) async fn admit_run_with_account_postgres(
             .await?;
     if let (Some(prior_org), Some(prior_env)) = (prior_org, prior_env) {
         return if prior_org == org_id && prior_env == env_id {
-            Ok(())
+            Ok(true)
         } else {
             Err(RunError::ScopeDenied)
         };
@@ -470,11 +541,11 @@ pub(crate) async fn admit_run_with_account_postgres(
                 .fetch_optional(&mut *conn)
                 .await?;
         return match prior {
-            Some((prior_org, prior_env)) if prior_org == org_id && prior_env == env_id => Ok(()),
+            Some((prior_org, prior_env)) if prior_org == org_id && prior_env == env_id => Ok(true),
             _ => Err(RunError::ScopeDenied),
         };
     }
-    Ok(())
+    Ok(false)
 }
 
 pub(crate) async fn admit_sqlite(
@@ -482,7 +553,7 @@ pub(crate) async fn admit_sqlite(
     org_id: Uuid,
     env_id: Uuid,
     run_id: Uuid,
-) -> Result<(), RunError> {
+) -> Result<bool, RunError> {
     let root_id: Option<Uuid> = sqlx::query_scalar(
         "SELECT COALESCE(o.parent_org_id,o.org_id) FROM env e JOIN org o ON o.org_id=e.org_id WHERE e.env_id=$1 AND e.org_id=$2",
     )
@@ -543,7 +614,7 @@ pub(crate) async fn admit_sqlite(
             .await?;
     if let Some((prior_org, prior_env)) = prior {
         return if prior_org == org_id && prior_env == env_id {
-            Ok(())
+            Ok(true)
         } else {
             Err(RunError::ScopeDenied)
         };
@@ -575,11 +646,11 @@ pub(crate) async fn admit_sqlite(
                 .fetch_optional(&mut *conn)
                 .await?;
         return match prior {
-            Some((prior_org, prior_env)) if prior_org == org_id && prior_env == env_id => Ok(()),
+            Some((prior_org, prior_env)) if prior_org == org_id && prior_env == env_id => Ok(true),
             _ => Err(RunError::ScopeDenied),
         };
     }
-    Ok(())
+    Ok(false)
 }
 
 /// A missing or out-of-scope owner (RLS hides it as RowNotFound) is a scope

@@ -104,6 +104,7 @@ struct WorkerExecutionServices {
     db: Arc<DatabasePool>,
     file_storage: Option<Arc<dyn hot::file_storage::FileStorage>>,
     embedding_provider: Option<Arc<dyn hot::store::embedding::EmbeddingProvider>>,
+    run_slots: Option<hot::run_slots::RunSlots>,
     stores: Mutex<AHashMap<TenantStoreKey, CachedTenantStore>>,
     contexts: Mutex<AHashMap<TenantContextKey, CachedTenantContext>>,
     context_ttl: std::time::Duration,
@@ -132,11 +133,17 @@ impl WorkerExecutionServices {
             db,
             file_storage,
             embedding_provider,
+            run_slots: None,
             stores: Mutex::new(AHashMap::new()),
             contexts: Mutex::new(AHashMap::new()),
             context_ttl: std::time::Duration::from_millis(context_ttl_ms),
             cache_max_entries,
         }
+    }
+
+    fn with_run_slots(mut self, run_slots: hot::run_slots::RunSlots) -> Self {
+        self.run_slots = Some(run_slots);
+        self
     }
 
     async fn store_for(
@@ -227,27 +234,19 @@ impl WorkerExecutionServices {
             env_id: key.env_id,
         });
 
-        let env_vars = Context::get_by_env(&db, &key.env_id).await.map_err(|e| {
-            tracing::warn!(
-                org_id = %key.org_id,
-                env_id = %key.env_id,
-                "Failed to load environment context variables: {}",
-                e
-            );
-            ContextLoadError::from_read("environment", &e)
-        })?;
-        let project_vars = Context::get_by_project(&db, &key.project_id)
-            .await
-            .map_err(|e| {
-                tracing::warn!(
-                    org_id = %key.org_id,
-                    env_id = %key.env_id,
-                    project_id = %key.project_id,
-                    "Failed to load project context variables: {}",
-                    e
-                );
-                ContextLoadError::from_read("project", &e)
-            })?;
+        let (env_vars, project_vars) =
+            Context::get_by_env_and_project(&db, &key.env_id, &key.project_id)
+                .await
+                .map_err(|e| {
+                    tracing::warn!(
+                        org_id = %key.org_id,
+                        env_id = %key.env_id,
+                        project_id = %key.project_id,
+                        "Failed to load environment/project context variables: {}",
+                        e
+                    );
+                    ContextLoadError::from_read("environment/project", &e)
+                })?;
         let decrypt = |context_vars: Vec<Context>| {
             context_vars
                 .into_iter()
@@ -1194,6 +1193,18 @@ async fn settle_claim_dead_letter(
     }
 }
 
+/// RAII guard that returns one executor capacity permit to a queue claimer's
+/// `free_executors` semaphore on every exit path (completion, error, panic,
+/// or shutdown hand-back).
+struct ExecutorSlotGuard(Arc<Semaphore>);
+
+impl Drop for ExecutorSlotGuard {
+    fn drop(&mut self) {
+        self.0.add_permits(1);
+    }
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
 fn spawn_worker_queue_claimer(
     queue_name: &'static str,
     queue: ProcessingQueue<Message>,
@@ -1203,10 +1214,32 @@ fn spawn_worker_queue_claimer(
     queue_metrics_enabled: bool,
     on_dead_letter: Option<ClaimDeadLetterSettler>,
 ) -> JoinHandle<Result<(), WorkerError>> {
+    spawn_worker_queue_claimer_with_slots(
+        queue_name,
+        Arc::new(queue),
+        claimed_tx,
+        shutdown_rx,
+        wrap,
+        queue_metrics_enabled,
+        on_dead_letter,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn spawn_worker_queue_claimer_with_slots(
+    queue_name: &'static str,
+    queue: Arc<ProcessingQueue<Message>>,
+    claimed_tx: mpsc::Sender<ClaimedWorkerQueue>,
+    shutdown_rx: watch::Receiver<bool>,
+    wrap: fn(ProcessingQueueLease<Message>) -> ClaimedWorkerQueue,
+    queue_metrics_enabled: bool,
+    on_dead_letter: Option<ClaimDeadLetterSettler>,
+    available_slots: Option<Arc<Semaphore>>,
+) -> JoinHandle<Result<(), WorkerError>> {
     // A claimer that panicked claims nothing more for its queue while the
     // process stays up, so it runs supervised. Every restart claims through
     // the same queue handle: a clone of a Redis queue is another consumer.
-    let queue = Arc::new(queue);
     let name = format!("{queue_name} claimer");
     let claimer_name = name.clone();
     spawn_supervised_worker_task(name, Arc::clone(worker_task_gave_up()), move || {
@@ -1215,6 +1248,7 @@ fn spawn_worker_queue_claimer(
         let claimed_tx = claimed_tx.clone();
         let mut shutdown_rx = shutdown_rx.clone();
         let on_dead_letter = on_dead_letter.clone();
+        let available_slots = available_slots.clone();
         async move {
             let queue: &ProcessingQueue<Message> = &queue;
             debug!("hot.dev: WORKER {} claimer started", queue_name);
@@ -1224,6 +1258,36 @@ fn spawn_worker_queue_claimer(
                 if *shutdown_rx.borrow() {
                     break;
                 }
+
+                // Wait for a free executor before claiming from Redis/SQLite so
+                // a saturated worker never hoards unstarted PEL entries while
+                // idle sibling workers could process them immediately.
+                let slot_permit = if let Some(slots) = available_slots.as_ref() {
+                    tokio::select! {
+                        biased;
+                        changed = shutdown_rx.changed() => {
+                            if changed.is_err() || *shutdown_rx.borrow() {
+                                break;
+                            }
+                            continue;
+                        }
+                        permit = Arc::clone(slots).acquire_owned() => {
+                            match permit {
+                                Ok(permit) => Some(permit),
+                                Err(_) => break,
+                            }
+                        }
+                    }
+                } else {
+                    None
+                };
+                // Size any Redis XREADGROUP refill to the number of currently
+                // free executors (1 for `slot_permit` plus any additional idle
+                // permits), preserving burst batching without unstarted hoarding.
+                let max_batch = match available_slots.as_ref() {
+                    Some(slots) => 1usize.saturating_add(slots.available_permits()),
+                    None => 1,
+                };
 
                 let lease = match &queue {
                     ProcessingQueue::Memory(_) | ProcessingQueue::Sqlite(_) => {
@@ -1276,7 +1340,7 @@ fn spawn_worker_queue_claimer(
                                 }
                                 continue;
                             }
-                            result = queue.claim_blocking() => {
+                            result = queue.claim_blocking_with_limit(max_batch) => {
                                 match result {
                                     Ok(Some(lease)) => lease,
                                     Ok(None) => {
@@ -1314,6 +1378,7 @@ fn spawn_worker_queue_claimer(
                 // hand it back instead of leaving it pending for this consumer.
                 let handoff_started = std::time::Instant::now();
                 let mut lease = Some(lease);
+                let mut slot_permit = slot_permit;
                 let mut stop_claimer = false;
                 while let Some(pending_lease) = lease.take() {
                     tokio::select! {
@@ -1332,6 +1397,11 @@ fn spawn_worker_queue_claimer(
                             let send_result = match permit {
                                 Ok(permit) => {
                                     permit.send(wrap(pending_lease));
+                                    if let Some(slot) = slot_permit.take() {
+                                        // Transferred to the receiving executor's
+                                        // `ExecutorSlotGuard`, which returns it on drop.
+                                        slot.forget();
+                                    }
                                     Ok(())
                                 }
                                 Err(_) => Err(pending_lease),
@@ -3176,6 +3246,16 @@ fn spawn_event_lease_keepalive(
     };
     let interval =
         std::time::Duration::from_millis(event_keepalive_interval_ms(effective_orphan_idle_ms));
+    let elapsed = keepalive.delivered_at().elapsed();
+    // A fresh delivery picked up well inside the orphan-idle floor cannot have
+    // been XAUTOCLAIMed by a sibling janitor yet (reclaim requires idle >=
+    // effective_orphan_idle_ms). Skip the synchronous 0ms pickup Lua RTT in
+    // that case and schedule the first keepalive at `interval - elapsed`,
+    // matching `hot_task_worker`. Recovered, redelivered, or delayed-handoff
+    // deliveries still run the immediate pickup touch before any handler runs.
+    let safe_fresh_window = std::time::Duration::from_millis(effective_orphan_idle_ms / 4);
+    let needs_pickup_touch =
+        lease.recovered() || lease.timing().redelivered || elapsed >= safe_fresh_window;
     // The delivery's PEL idle clock has run since Redis handed it over, not
     // since this executor picked it up.
     let (mut fence, claim) = ClaimFence::new(
@@ -3184,18 +3264,22 @@ fn spawn_event_lease_keepalive(
         keepalive.delivered_at(),
     );
     let delivery_id = keepalive.msg_id().to_string();
-    let (pickup_tx, pickup) = tokio::sync::oneshot::channel();
-    let mut pickup_tx = Some(pickup_tx);
+    let (mut pickup_tx, pickup) = if needs_pickup_touch {
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        (Some(tx), Some(rx))
+    } else {
+        (None, None)
+    };
     let settling = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let handlers_done = Arc::clone(&settling);
+    let initial_delay = if needs_pickup_touch {
+        std::time::Duration::ZERO
+    } else {
+        interval.saturating_sub(elapsed)
+    };
     let touch_loop = tokio::spawn(async move {
         use hot::queue::streams::PendingTouch;
-        // First touch immediately: the delivery may have accrued idle in the
-        // prefetch buffer or the claimer->executor handoff before this
-        // executor picked it up, so the reclaim window is reset at execution
-        // start rather than assumed fresh. (Time spent buffered BEFORE
-        // pickup is covered only by the orphan-idle floor; see the fn doc.)
-        let mut delay = std::time::Duration::ZERO;
+        let mut delay = initial_delay;
         loop {
             tokio::time::sleep(delay).await;
             // The handlers are done and this worker is settling the delivery:
@@ -3294,7 +3378,7 @@ fn spawn_event_lease_keepalive(
     Some(EventKeepaliveGuard {
         touch_loop,
         claim,
-        pickup: Some(pickup),
+        pickup,
         delivery_id,
         settling,
     })
@@ -3935,60 +4019,46 @@ async fn hydrate_event_message_from_db(
     let event_id = event_message.body.event.event_id;
 
     // The queue carries a thin event envelope. Load the authoritative event
-    // from DB, ensure its env_id matches the queue message, then route using
-    // hydrated event_data.
-    let stored_event = match hot::db::event::Event::get_event(db, &event_id).await {
-        Ok(stored_event) => {
-            if stored_event.env_id != env_id {
+    // together with its environment/organization admission state in ONE query
+    // under `Maintenance(Queue)`, then verify env_id and hydrate event_data.
+    let (stored_event, joined_env_info) =
+        match hot::db::event::Event::get_event_with_admitted_env(db, &event_id).await {
+            Ok((stored_event, env_info)) => {
+                if stored_event.env_id != env_id {
+                    let err_msg = format!(
+                        "Event env_id mismatch - message claims {} but event {} belongs to {}",
+                        env_id, event_id, stored_event.env_id
+                    );
+                    error!("hot.dev: WORKER {} {}", worker_id, err_msg);
+                    return Err(worker_error(err_msg));
+                }
+                debug!(
+                    "hot.dev: WORKER {} verified event {} belongs to env {}",
+                    worker_id, event_id, env_id
+                );
+                (stored_event, env_info)
+            }
+            Err(hot::db::event::EventError::NotFound) => {
                 let err_msg = format!(
-                    "Event env_id mismatch - message claims {} but event {} belongs to {}",
-                    env_id, event_id, stored_event.env_id
+                    "Event {} not found in database - cannot verify env_id",
+                    event_id
                 );
                 error!("hot.dev: WORKER {} {}", worker_id, err_msg);
                 return Err(worker_error(err_msg));
             }
-            debug!(
-                "hot.dev: WORKER {} verified event {} belongs to env {}",
-                worker_id, event_id, env_id
-            );
-            stored_event
-        }
-        Err(hot::db::event::EventError::NotFound) => {
-            let err_msg = format!(
-                "Event {} not found in database - cannot verify env_id",
-                event_id
-            );
-            error!("hot.dev: WORKER {} {}", worker_id, err_msg);
-            return Err(worker_error(err_msg));
-        }
-        Err(e) => {
-            let err_msg = format!(
-                "Failed to verify event {} env_id - database error: {}",
-                event_id, e
-            );
-            error!("hot.dev: WORKER {} {}", worker_id, err_msg);
-            return Err(worker_infrastructure_retry_error(
-                err_msg,
-                infra_retry_backoff_ms,
-            ));
-        }
-    };
-    let env_info = hot::db::Org::resolve_admitted_env(
-        db,
-        &stored_event.env_id,
-        hot::db::BootstrapOperation::Membership,
-    )
-    .await
-    .map_err(|e| {
-        worker_infrastructure_retry_error(
-            format!(
-                "Failed to load authoritative environment {} for event {}: {}",
-                stored_event.env_id, event_id, e
-            ),
-            infra_retry_backoff_ms,
-        )
-    })?
-    .ok_or_else(|| {
+            Err(e) => {
+                let err_msg = format!(
+                    "Failed to verify event {} env_id - database error: {}",
+                    event_id, e
+                );
+                error!("hot.dev: WORKER {} {}", worker_id, err_msg);
+                return Err(worker_infrastructure_retry_error(
+                    err_msg,
+                    infra_retry_backoff_ms,
+                ));
+            }
+        };
+    let env_info = joined_env_info.ok_or_else(|| {
         worker_infrastructure_retry_error(
             format!(
                 "Failed to load authoritative environment {} for event {}: Environment not found",
@@ -4093,44 +4163,33 @@ async fn hydrate_event_message_from_db(
     }
     let target_build_id = persisted_target_build_id.or(claimed_context.build_id);
     let authoritative_build = if let Some(build_id) = target_build_id {
-        // As for the target project above: a database that cannot answer
-        // says nothing about the build, so the delivery is retried.
-        let build = match Build::get_build(db, &build_id).await {
-            Ok(build) => build,
-            Err(hot::db::build::BuildError::Database(e)) => {
-                return Err(worker_infrastructure_retry_error(
-                    format!(
-                        "Failed to load target build {} for event {}: {}",
+        // Load target build and its owning project (including inactive) in one
+        // scoped PostgreSQL transaction.
+        let (build, project) =
+            match Build::get_build_with_project_including_inactive(db, &build_id).await {
+                Ok((build, Some(project))) => (build, project),
+                Ok((build, None)) => {
+                    return Err(worker_error(format!(
+                        "Project {} for target build {} is invalid: Project not found",
+                        build.project_id, build_id
+                    )));
+                }
+                Err(hot::db::build::BuildError::Database(e)) => {
+                    return Err(worker_infrastructure_retry_error(
+                        format!(
+                            "Failed to load target build {} for event {}: {}",
+                            build_id, event_id, e
+                        ),
+                        infra_retry_backoff_ms,
+                    ));
+                }
+                Err(e) => {
+                    return Err(worker_error(format!(
+                        "Target build {} for event {} is invalid: {}",
                         build_id, event_id, e
-                    ),
-                    infra_retry_backoff_ms,
-                ));
-            }
-            Err(e) => {
-                return Err(worker_error(format!(
-                    "Target build {} for event {} is invalid: {}",
-                    build_id, event_id, e
-                )));
-            }
-        };
-        let project = match Project::get_project_including_inactive(db, &build.project_id).await {
-            Ok(project) => project,
-            Err(hot::db::project::ProjectError::Database(e)) => {
-                return Err(worker_infrastructure_retry_error(
-                    format!(
-                        "Failed to load project {} for target build {}: {}",
-                        build.project_id, build_id, e
-                    ),
-                    infra_retry_backoff_ms,
-                ));
-            }
-            Err(e) => {
-                return Err(worker_error(format!(
-                    "Project {} for target build {} is invalid: {}",
-                    build.project_id, build_id, e
-                )));
-            }
-        };
+                    )));
+                }
+            };
         if project.env_id != stored_event.env_id {
             return Err(worker_error(format!(
                 "Target build {} does not belong to event environment {}",
@@ -7029,11 +7088,68 @@ async fn handler_for_missing_function(
     Ok(first_runnable)
 }
 
-/// Execute a single event handler with isolated build context
+/// Execute a single event handler with isolated build context (test helper).
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 async fn execute_single_event_handler(
     db: &DatabasePool,
     build: &Build,
+    env_id: &Uuid,
+    worker_conf: &Val,
+    event_handler: &EventHandler,
+    event_message: &EventMessage,
+    emitter: Option<std::sync::Arc<dyn EngineEventEmitter>>,
+    event_publisher: Option<std::sync::Arc<dyn EventPublisher>>,
+    encryption: Option<Arc<ContextEncryption>>,
+    cache: Arc<hot::lang::cache::bytecode_cache::BytecodeCache>,
+    shutdown_coordinator: Arc<ShutdownCoordinator>,
+    run_id: Uuid,
+    build_path_cache: Arc<BuildPathCache>,
+    dev_context_storage: Option<DevContextStorage>,
+    stream_publisher: Option<Arc<StreamPubSub>>,
+    task_queue: Arc<ProcessingQueue<TaskRequest>>,
+    execution_services: Arc<WorkerExecutionServices>,
+    blocking_execution_slots: Arc<Semaphore>,
+    claim: Option<watch::Receiver<Option<ClaimLoss>>>,
+) -> Result<(), String> {
+    execute_single_event_handler_with_opts(
+        db,
+        build,
+        None,
+        false,
+        false,
+        env_id,
+        worker_conf,
+        event_handler,
+        event_message,
+        emitter,
+        event_publisher,
+        encryption,
+        cache,
+        shutdown_coordinator,
+        run_id,
+        build_path_cache,
+        dev_context_storage,
+        stream_publisher,
+        task_queue,
+        execution_services,
+        blocking_execution_slots,
+        claim,
+    )
+    .await
+}
+
+/// Execute a single event handler with isolated build context, accepting an
+/// already-loaded active `Project` plus proofs that the caller already durably
+/// admitted this run and verified `origin_run_id` scope so setup skips
+/// redundant Postgres round-trips.
+#[allow(clippy::too_many_arguments)]
+async fn execute_single_event_handler_with_opts(
+    db: &DatabasePool,
+    build: &Build,
+    preloaded_project: Option<Project>,
+    pre_admitted: bool,
+    origin_verified: bool,
     env_id: &Uuid,
     worker_conf: &Val,
     event_handler: &EventHandler,
@@ -7058,6 +7174,9 @@ async fn execute_single_event_handler(
     let execution = execute_single_event_handler_inner(
         db,
         build,
+        preloaded_project,
+        pre_admitted,
+        origin_verified,
         env_id,
         worker_conf,
         event_handler,
@@ -7117,6 +7236,9 @@ async fn validate_event_origin_scope(
 async fn execute_single_event_handler_inner(
     db: &DatabasePool,
     build: &Build,
+    preloaded_project: Option<Project>,
+    pre_admitted: bool,
+    origin_verified: bool,
     _env_id: &Uuid,
     worker_conf: &Val,
     event_handler: &EventHandler,
@@ -7167,10 +7289,14 @@ async fn execute_single_event_handler_inner(
     // Get project information for execution
     debug!("Executing event handler for build: {}", build.build_id);
 
-    // Get project from build
-    let project = Project::get_project(db, &build.project_id)
-        .await
-        .map_err(|e| format!("Failed to get project for build: {}", e))?;
+    // Reuse preloaded active project when provided by handler resolution;
+    // fall back to DB lookup for direct/test callers.
+    let project = match preloaded_project {
+        Some(project) if project.active && project.project_id == build.project_id => project,
+        _ => Project::get_project(db, &build.project_id)
+            .await
+            .map_err(|e| format!("Failed to get project for build: {}", e))?,
+    };
     if project.env_id != event_message.body.event.env_id {
         return Err(format!(
             "Build {} belongs to environment {}, not event environment {}",
@@ -7238,7 +7364,9 @@ async fn execute_single_event_handler_inner(
     // Payload retry metadata can override the queue context checked during
     // hydration. Validate the final origin before any execution/trace writes,
     // including on SQLite where a scoped handle does not filter reads.
-    validate_event_origin_scope(db, project.env_id, origin_run_id).await?;
+    if !origin_verified {
+        validate_event_origin_scope(db, project.env_id, origin_run_id).await?;
+    }
 
     // For stream_id: use the stream_id from the event
     // The event was already created with a stream_id by the scheduler/publisher
@@ -7632,47 +7760,76 @@ async fn execute_single_event_handler_inner(
         );
         (key, hashes)
     } else if !is_bundle_build {
-        // Live build: discover and hash dependencies + project source files
-        // using the same content-hash helper as `hot_task_worker`. Retry once
-        // for transient atomic editor saves before falling back to uncached.
-        match hot::project::calculate_live_build_cache_key(worker_conf, &project.name, &src_paths)
+        // Live build: discover and hash dependencies + project source files on
+        // the blocking pool so directory scans and file hashing never stall
+        // Tokio async workers. Retry once for transient atomic editor saves.
+        let conf_for_hash = worker_conf.clone();
+        let project_name_for_hash = project.name.clone();
+        let src_paths_for_hash = src_paths.clone();
+        match tokio::task::spawn_blocking(move || {
+            hot::project::calculate_live_build_cache_key(
+                &conf_for_hash,
+                &project_name_for_hash,
+                &src_paths_for_hash,
+            )
             .or_else(|_| {
-                hot::project::calculate_live_build_cache_key(worker_conf, &project.name, &src_paths)
-            }) {
-            Ok(live_key) => (live_key.cache_key, live_key.file_hashes),
-            Err(e) => {
+                hot::project::calculate_live_build_cache_key(
+                    &conf_for_hash,
+                    &project_name_for_hash,
+                    &src_paths_for_hash,
+                )
+            })
+        })
+        .await
+        {
+            Ok(Ok(live_key)) => (live_key.cache_key, live_key.file_hashes),
+            Ok(Err(e)) => {
                 tracing::warn!("Failed to calculate live build cache key: {}", e);
+                (String::new(), Vec::new())
+            }
+            Err(e) => {
+                tracing::warn!("Live build cache key task failed: {}", e);
                 (String::new(), Vec::new())
             }
         }
     } else {
         // Bundle build without manifest (fallback): hash only bundled src_paths
-        // without resolving host dependencies.
-        let mut all_source_files = Vec::new();
-        for src_path in &src_paths {
-            if let Ok(files) = hot::lang::engine::Engine::discover_hot_files(src_path) {
-                all_source_files.extend(files);
+        // off the async worker thread.
+        let src_paths_for_hash = src_paths.clone();
+        let project_name_for_hash = project.name.clone();
+        tokio::task::spawn_blocking(move || {
+            let mut all_source_files = Vec::new();
+            for src_path in &src_paths_for_hash {
+                if let Ok(files) = hot::lang::engine::Engine::discover_hot_files(src_path) {
+                    all_source_files.extend(files);
+                }
             }
-        }
-        let hashes =
-            match hot::lang::cache::bytecode_cache::BytecodeCache::hash_files(&all_source_files) {
+            let hashes = match hot::lang::cache::bytecode_cache::BytecodeCache::hash_files(
+                &all_source_files,
+            ) {
                 Ok(h) => h,
                 Err(e) => {
                     tracing::warn!("Failed to calculate file hashes for cache: {}", e);
                     Vec::new()
                 }
             };
-        let key = match hot::lang::cache::bytecode_cache::BytecodeCache::calculate_cache_key(
-            &project.name,
-            &hashes,
-        ) {
-            Ok(k) => k,
-            Err(e) => {
-                tracing::warn!("Failed to calculate cache key: {}", e);
-                String::new()
-            }
-        };
-        (key, hashes)
+            let key = match hot::lang::cache::bytecode_cache::BytecodeCache::calculate_cache_key(
+                &project_name_for_hash,
+                &hashes,
+            ) {
+                Ok(k) => k,
+                Err(e) => {
+                    tracing::warn!("Failed to calculate cache key: {}", e);
+                    String::new()
+                }
+            };
+            (key, hashes)
+        })
+        .await
+        .unwrap_or_else(|e| {
+            tracing::warn!("Fallback bundle cache key task failed: {}", e);
+            (String::new(), Vec::new())
+        })
     };
 
     let timing_after_cache_key = timing_start.elapsed();
@@ -7721,7 +7878,7 @@ async fn execute_single_event_handler_inner(
         );
         Some(cached)
     } else if !cache_key.is_empty() {
-        match effective_cache.try_load(&cache_key) {
+        match effective_cache.try_load_async(&cache_key).await {
             Ok(Some(cached)) => {
                 // Both bundle manifests and live builds already address the
                 // cache by a fresh content hash of all compiled inputs (sources
@@ -7917,6 +8074,15 @@ async fn execute_single_event_handler_inner(
         BLOCKING_SLOT_ACQUIRE_TIMEOUT,
     )
     .await?;
+    // Acquire a CPU RunSlot right before entering the VM (never held during
+    // async setup or post-run flushes). I/O-waiting VMs park and release this
+    // slot via `native_io::park_current()` so other runs use the CPU while
+    // network/task awaits are pending.
+    let run_slot = match execution_services.run_slots.as_ref() {
+        Some(slots) => Some(slots.acquire().await),
+        None => None,
+    };
+    let run_slot_handle = run_slot.as_ref().map(|slot| slot.handle());
     let blocking_slot_wait = blocking_slot_wait_started.elapsed();
     if blocking_slot_wait >= std::time::Duration::from_millis(100) {
         warn!(
@@ -7993,8 +8159,20 @@ async fn execute_single_event_handler_inner(
 
         let panic_label = format!("worker:{}", function_name);
         let spawn_scheduled = std::time::Instant::now();
+        let pre_admitted_env_id = *_env_id;
         tokio::task::spawn_blocking(move || {
             let _execution_complete = execution_complete;
+            let _pre_admitted = pre_admitted.then(|| {
+                hot::lang::runtime::vm::enter_pre_admitted_execution(
+                    org_id,
+                    pre_admitted_env_id,
+                    run_id_for_timing,
+                )
+            });
+            let _run_slot_scope = hot::run_slots::enter_run_slot(run_slot_handle);
+            let _blocking_pool_scope = hot::lang::hot::native_io::BlockingPoolScope::enter(
+                Arc::clone(blocking_execution_permit.semaphore()),
+            );
             let _blocking_execution_permit = blocking_execution_permit;
             // A timed-out VM keeps running detached and can still read resources.
             let _bundle_lease = bundle_lease;
@@ -8512,6 +8690,10 @@ async fn execute_single_event_handler_inner(
             return Err(stop_error);
         }
     };
+    // Release the CPU RunSlot immediately once the VM handle has settled (or
+    // timed out) so post-run DB flushes and stream publishes never occupy CPU
+    // execution capacity.
+    drop(run_slot);
 
     // Handle result (rest of function continues as before)
     let mut result = match result {
@@ -9801,6 +9983,15 @@ pub async fn run_with_components_shared_context_and_db(
         }
     };
 
+    // Number of concurrent workers to spawn: `worker.threads` capped by CPU and
+    // memory when `worker.vm-concurrency` is `auto`, or an explicit
+    // `worker.vm-concurrency` capped by memory for I/O-bound workloads.
+    let requested_worker_count = threads.unwrap_or(DEFAULT_WORKER_THREADS);
+    let vm_budget =
+        hot::runtime_budget::derive_worker_vm_concurrency(&worker_conf, requested_worker_count);
+    let worker_count = vm_budget.resolved;
+    let run_slots = hot::run_slots::RunSlots::new(vm_budget.cpu_limit);
+
     let execution_services = Arc::new(
         WorkerExecutionServices::new(
             db.as_ref()
@@ -9808,7 +9999,8 @@ pub async fn run_with_components_shared_context_and_db(
                 .ok_or_else(|| worker_error("Worker database pool is unavailable"))?,
             &worker_conf,
         )
-        .await,
+        .await
+        .with_run_slots(run_slots),
     );
 
     if let Some(ref ctx_storage) = dev_context_storage
@@ -10426,13 +10618,6 @@ pub async fn run_with_components_shared_context_and_db(
         });
     }
 
-    // Number of concurrent workers to spawn: `worker.threads` capped by CPU and
-    // memory when `worker.vm-concurrency` is `auto`, or an explicit
-    // `worker.vm-concurrency` capped by memory for I/O-bound workloads.
-    let requested_worker_count = threads.unwrap_or(DEFAULT_WORKER_THREADS);
-    let vm_budget =
-        hot::runtime_budget::derive_worker_vm_concurrency(&worker_conf, requested_worker_count);
-    let worker_count = vm_budget.resolved;
     let configured_max_blocking_executions =
         worker_conf.get_int_or_default("worker.max-blocking-executions", -1);
     let max_blocking_executions =
@@ -10568,16 +10753,32 @@ pub async fn run_with_components_shared_context_and_db(
     // possibly have crossed the idle threshold in less than ORPHAN_IDLE_MS).
     // Worst-case orphan recovery latency = ORPHAN_IDLE_MS + interval = 120s,
     // which is well under any user-visible threshold.
+    let claimer_request_queue = Arc::new(
+        request_queue
+            .clone()
+            .with_consumer_name(admin_request_name.clone()),
+    );
+    let claimer_event_queue = Arc::new(
+        event_queue
+            .clone()
+            .with_consumer_name(admin_event_name.clone()),
+    );
+    let claimer_alert_queue = Arc::new(
+        alert_queue
+            .clone()
+            .with_read_batch_size(1)
+            .with_consumer_name(admin_alert_name.clone()),
+    );
+    let claimer_email_queue = Arc::new(
+        email_queue
+            .clone()
+            .with_read_batch_size(1)
+            .with_consumer_name(admin_email_name.clone()),
+    );
+
     let mut janitor_handle: Option<tokio::task::JoinHandle<()>> = None;
     if matches!(queue_type, QueueType::Redis) {
         use hot::queue::StreamCleanup;
-        // Janitor uses w0's stable consumer name as the XAUTOCLAIM destination
-        // so reclaimed PEL entries land in a real worker's PEL (drained by w0
-        // via `XREADGROUP ... 0` on its next dequeue tick). Without this the
-        // janitor's UUID consumer would collect entries that nobody dequeues.
-        // We deliberately omit hot:task
-        // here: that queue is owned by hot_task_worker, which runs its own
-        // janitor under the proper consumer identity.
         let event_q = event_queue
             .clone()
             .with_consumer_name(admin_event_name.clone());
@@ -10593,15 +10794,13 @@ pub async fn run_with_components_shared_context_and_db(
         let email_q = email_queue
             .clone()
             .with_consumer_name(admin_email_name.clone());
+        let live_event_q = Arc::clone(&claimer_event_queue);
+        let live_request_q = Arc::clone(&claimer_request_queue);
+        let live_alert_q = Arc::clone(&claimer_alert_queue);
+        let live_email_q = Arc::clone(&claimer_email_queue);
         let mut janitor_shutdown_rx = shutdown_rx.clone();
         janitor_handle = Some(tokio::spawn(async move {
             const TICK: std::time::Duration = std::time::Duration::from_secs(60);
-            // Run cleanup_streams every 5 ticks (= every 5 minutes). Slower
-            // than reclaim_orphans because it does XINFO CONSUMERS + per-
-            // consumer XGROUP DELCONSUMER + XTRIM, which is more work and
-            // doesn't need 60s freshness — IDLE_CONSUMER_NO_PENDING_MS is
-            // 1h, so 5min cleanup latency adds at most ~8% to a stale
-            // consumer's dwell time.
             const CLEANUP_EVERY_N_TICKS: u64 = 5;
             let mut tick: u64 = 0;
             loop {
@@ -10619,23 +10818,24 @@ pub async fn run_with_components_shared_context_and_db(
                             break;
                         }
                         tick = tick.wrapping_add(1);
-                        let queues: [(&str, &dyn StreamCleanup); 5] = [
-                            ("hot:event", &event_q),
-                            ("hot:request", &request_q),
-                            ("hot:response", &response_q),
-                            ("hot:alert", &alert_q),
-                            ("hot:email", &email_q),
+                        let queues: [(&str, &dyn StreamCleanup, Option<&ProcessingQueue<Message>>); 5] = [
+                            ("hot:event", &event_q, Some(live_event_q.as_ref())),
+                            ("hot:request", &request_q, Some(live_request_q.as_ref())),
+                            ("hot:response", &response_q, None),
+                            ("hot:alert", &alert_q, Some(live_alert_q.as_ref())),
+                            ("hot:email", &email_q, Some(live_email_q.as_ref())),
                         ];
 
-                        // Phase 1: reclaim orphaned PEL entries from dead
-                        // consumers (every tick).
-                        for (name, q) in &queues {
-                            if *janitor_shutdown_rx.borrow() {
-                                break;
-                            }
+                        // Phase 1: reclaim orphaned PEL entries across all 5
+                        // queues concurrently, waking the live claimer's own-PEL
+                        // check immediately whenever orphans are reclaimed.
+                        join_all(queues.iter().map(|(name, q, live)| async move {
                             match q.reclaim_orphans().await {
                                 Ok(0) => {}
                                 Ok(n) => {
+                                    if let Some(live_q) = live {
+                                        live_q.mark_own_pending_dirty();
+                                    }
                                     info!(
                                         "hot.dev: WORKER janitor reclaimed {} orphaned messages on {}",
                                         n, name
@@ -10648,17 +10848,15 @@ pub async fn run_with_components_shared_context_and_db(
                                     );
                                 }
                             }
-                        }
+                        }))
+                        .await;
 
                         // Phase 2: reap stale consumers + trim streams
                         // (every CLEANUP_EVERY_N_TICKS).
                         if !*janitor_shutdown_rx.borrow()
                             && tick.is_multiple_of(CLEANUP_EVERY_N_TICKS)
                         {
-                            for (name, q) in &queues {
-                                if *janitor_shutdown_rx.borrow() {
-                                    break;
-                                }
+                            join_all(queues.iter().map(|(name, q, _)| async move {
                                 match q.cleanup_streams().await {
                                     Ok((0, 0)) => {}
                                     Ok((consumers, trimmed)) => {
@@ -10674,7 +10872,8 @@ pub async fn run_with_components_shared_context_and_db(
                                         );
                                     }
                                 }
-                            }
+                            }))
+                            .await;
                         }
                     }
                 }
@@ -10798,22 +10997,22 @@ pub async fn run_with_components_shared_context_and_db(
     let email_watch = DeliveryWatch::new("hot:email", queue_orphan_idle_ms, EMAIL_KEEPALIVE_CAP);
     let running_event_deliveries = RunningDeliveries::default();
 
-    worker_handles.push(spawn_worker_queue_claimer(
+    let request_free_slots = Arc::new(Semaphore::new(1));
+    let event_free_slots = Arc::new(Semaphore::new(worker_count.max(1)));
+
+    worker_handles.push(spawn_worker_queue_claimer_with_slots(
         "hot:request",
-        request_queue
-            .clone()
-            .with_consumer_name(admin_request_name.clone()),
+        Arc::clone(&claimer_request_queue),
         request_claimed_tx.clone(),
         shutdown_rx.clone(),
         ClaimedWorkerQueue::Request,
         queue_metrics_enabled,
         None,
+        Some(Arc::clone(&request_free_slots)),
     ));
-    worker_handles.push(spawn_worker_queue_claimer(
+    worker_handles.push(spawn_worker_queue_claimer_with_slots(
         "hot:event",
-        event_queue
-            .clone()
-            .with_consumer_name(admin_event_name.clone()),
+        Arc::clone(&claimer_event_queue),
         event_claimed_tx.clone(),
         shutdown_rx.clone(),
         ClaimedWorkerQueue::Event,
@@ -10828,24 +11027,22 @@ pub async fn run_with_components_shared_context_and_db(
                 )
             })
         }),
+        Some(Arc::clone(&event_free_slots)),
     ));
     if db.is_some() {
-        worker_handles.push(spawn_worker_queue_claimer(
+        worker_handles.push(spawn_worker_queue_claimer_with_slots(
             "hot:alert",
-            alert_queue
-                .clone()
-                .with_consumer_name(admin_alert_name.clone()),
+            Arc::clone(&claimer_alert_queue),
             notification_claimed_tx.clone(),
             shutdown_rx.clone(),
             ClaimedWorkerQueue::Alert,
             queue_metrics_enabled,
             None,
+            None,
         ));
-        worker_handles.push(spawn_worker_queue_claimer(
+        worker_handles.push(spawn_worker_queue_claimer_with_slots(
             "hot:email",
-            email_queue
-                .clone()
-                .with_consumer_name(admin_email_name.clone()),
+            Arc::clone(&claimer_email_queue),
             notification_claimed_tx.clone(),
             shutdown_rx.clone(),
             ClaimedWorkerQueue::Email,
@@ -10866,6 +11063,7 @@ pub async fn run_with_components_shared_context_and_db(
                     })
                 })
             }),
+            None,
         ));
     }
     drop(request_claimed_tx);
@@ -10957,6 +11155,7 @@ pub async fn run_with_components_shared_context_and_db(
     {
         let request_rx = request_claimed_rx.clone();
         let request_shutdown_rx = shutdown_rx.clone();
+        let request_free_slots = Arc::clone(&request_free_slots);
         let response_queue_for_requests = response_queue
             .clone()
             .with_consumer_name(admin_response_name.clone());
@@ -10976,6 +11175,7 @@ pub async fn run_with_components_shared_context_and_db(
                         debug!("hot.dev: WORKER request executor stopping");
                         break;
                     };
+                    let _executor_slot = ExecutorSlotGuard(Arc::clone(&request_free_slots));
 
                     if *request_shutdown_rx.borrow() {
                         // As the event executors do: hand it back, and keep
@@ -11084,6 +11284,7 @@ pub async fn run_with_components_shared_context_and_db(
             .clone()
             .with_consumer_name(admin_email_name.clone());
         let claimed_rx_clone = event_claimed_rx.clone();
+        let event_free_slots_clone = Arc::clone(&event_free_slots);
         let db_clone = db.clone();
         let blob_store_clone = blob_store.clone();
         let worker_conf_clone = worker_conf.clone();
@@ -11128,6 +11329,7 @@ pub async fn run_with_components_shared_context_and_db(
                         debug!("hot.dev: WORKER {} executor stopping", worker_id);
                         break;
                     };
+                    let _executor_slot = ExecutorSlotGuard(Arc::clone(&event_free_slots_clone));
 
                     if *shutdown_rx_clone.borrow() {
                         // Claimed but not started: another worker gets it
@@ -11593,7 +11795,7 @@ pub async fn run_with_components_shared_context_and_db(
                                                         // Handlers of a deployment this runtime can't run.
                                                         let mut awaiting_redeploy = Vec::new();
                                                         for mut event_handler in handlers_to_execute {
-                                                            let mut handler_build = Build::get_build(db, &event_handler.build_id).await
+                                                            let (mut handler_build, mut handler_project) = Build::get_build_with_project_including_inactive(db, &event_handler.build_id).await
                                                                 .map_err(|e| worker_infrastructure_retry_error(format!("Cannot resolve handler build: {e}"), infra_retry_backoff_ms.max(5_000)))?;
                                                             if !handler_build.deployed || !handler_build.active || handler_build.runtime_status != Build::RUNTIME_STATUS_READY {
                                                                 // If a deploy superseded a schedule-mutation sender build
@@ -11619,6 +11821,7 @@ pub async fn run_with_components_shared_context_and_db(
                                                                         if let Some(replacement) = replacement_handlers.into_iter().next() {
                                                                             event_handler = replacement;
                                                                             handler_build = deployed;
+                                                                            // Replacement belongs to the same project_id; keep `handler_project`.
                                                                         } else {
                                                                             continue;
                                                                         }
@@ -11628,6 +11831,10 @@ pub async fn run_with_components_shared_context_and_db(
                                                                 } else {
                                                                     continue;
                                                                 }
+                                                            }
+                                                            // Preserve `Project::get_project` active-project filter cleanly.
+                                                            if handler_project.as_ref().is_some_and(|p| !p.active) {
+                                                                handler_project = None;
                                                             }
                                                             // Another project's handler can share the retried handler's name.
                                                             if event_message.retried_handler().is_some()
@@ -11678,7 +11885,7 @@ pub async fn run_with_components_shared_context_and_db(
                                                                 Some(hot::db::run::EarlierDelivery::Held) => held_runs.push(run_id),
                                                                 Some(hot::db::run::EarlierDelivery::Running) | None => {}
                                                             }
-                                                            admitted_handlers.push((event_handler, handler_build, run_id));
+                                                            admitted_handlers.push((event_handler, handler_build, handler_project, run_id));
                                                         }
                                                         if let Some((build_id, reason, _)) = awaiting_redeploy.first() {
                                                             // An event only such deployments handle waits for
@@ -11716,7 +11923,7 @@ pub async fn run_with_components_shared_context_and_db(
                                                             .iter()
                                                             .filter(|(run_id, state)| {
                                                                 **state != hot::db::run::EarlierDelivery::Finished
-                                                                    && !admitted_handlers.iter().any(|(_, _, admitted)| admitted == *run_id)
+                                                                    && !admitted_handlers.iter().any(|(_, _, _, admitted)| admitted == *run_id)
                                                             })
                                                             .map(|(run_id, _)| *run_id)
                                                             .collect();
@@ -11728,9 +11935,9 @@ pub async fn run_with_components_shared_context_and_db(
                                                             fail_unrun_earlier_deliveries(db, &unrun_earlier).await;
                                                             return Ok(());
                                                         }
-                                                        let run_ids: Vec<Uuid> = admitted_handlers.iter().map(|(_, _, id)| *id).collect();
+                                                        let run_ids: Vec<Uuid> = admitted_handlers.iter().map(|(_, _, _, id)| *id).collect();
                                                         let org_id = event_message.body.execution_context.org_id.ok_or_else(|| worker_error("Hydrated event has no organization"))?;
-                                                        let mut admitted = hot::db::run::Run::admit_executions(db, &org_id, &env_id, &run_ids).await;
+                                                        let mut admitted = hot::db::run::Run::admit_executions_with_replay_flag(db, &org_id, &env_id, &run_ids).await;
                                                         // The epoch read after a quota refusal may already belong to
                                                         // a new period or plan. Retry admission once under it: a
                                                         // refusal then was made no later than the epoch, so a change
@@ -11738,18 +11945,45 @@ pub async fn run_with_components_shared_context_and_db(
                                                         let mut epoch = None;
                                                         if matches!(admitted, Err(hot::db::run::RunError::QuotaExceeded(_))) {
                                                             epoch = Some(hot::db::Run::admission_epoch(db, org_id).await?);
-                                                            admitted = hot::db::run::Run::admit_executions(db, &org_id, &env_id, &run_ids).await;
+                                                            admitted = hot::db::run::Run::admit_executions_with_replay_flag(db, &org_id, &env_id, &run_ids).await;
                                                         }
-                                                        if let Err(error) = admitted {
-                                                            match error {
-                                                                hot::db::run::RunError::Suspended(_) | hot::db::run::RunError::QuotaExceeded(_) => {
-                                                                    if wait_log_due(org_id) { warn!(%org_id, %error, "Events parked until account admission changes"); }
-                                                                    let epoch = if matches!(error, hot::db::run::RunError::QuotaExceeded(_)) { epoch } else { None };
-                                                                    park_event_with_epoch(db, &event_message, epoch.as_deref()).await?;
-                                                                    return Ok(());
+                                                        let already_admitted_in_ledger = match admitted {
+                                                            Ok(already_existed) => already_existed,
+                                                            Err(error) => {
+                                                                match error {
+                                                                    hot::db::run::RunError::Suspended(_) | hot::db::run::RunError::QuotaExceeded(_) => {
+                                                                        if wait_log_due(org_id) { warn!(%org_id, %error, "Events parked until account admission changes"); }
+                                                                        let epoch = if matches!(error, hot::db::run::RunError::QuotaExceeded(_)) { epoch } else { None };
+                                                                        park_event_with_epoch(db, &event_message, epoch.as_deref()).await?;
+                                                                        return Ok(());
+                                                                    }
+                                                                    hot::db::run::RunError::Database(_) => return Err(worker_infrastructure_retry_error(error.to_string(), infra_retry_backoff_ms.max(5_000))),
+                                                                    _ => return Err(worker_error(error.to_string())),
                                                                 }
-                                                                hot::db::run::RunError::Database(_) => return Err(worker_infrastructure_retry_error(error.to_string(), infra_retry_backoff_ms.max(5_000))),
-                                                                _ => return Err(worker_error(error.to_string())),
+                                                            }
+                                                        };
+                                                        // Race-safe backstop for fresh deliveries that skipped
+                                                        // `earlier_deliveries` before admission: if any `run_id`
+                                                        // was already in `run_admission` (e.g., an out-of-order
+                                                        // concurrent retry finished first), inspect earlier
+                                                        // deliveries now and skip already-finished handlers.
+                                                        if already_admitted_in_ledger && !queue_lease_timing.redelivered && !event_message.may_repeat() {
+                                                            let late_earlier = hot::db::run::Run::earlier_deliveries(db, &event_message.body.event.event_id)
+                                                                .await
+                                                                .map_err(|e| worker_infrastructure_retry_error(format!("Cannot read the event's earlier runs: {e}"), infra_retry_backoff_ms.max(5_000)))?;
+                                                            admitted_handlers.retain(|(_, _, _, rid)| match late_earlier.get(rid) {
+                                                                Some(hot::db::run::EarlierDelivery::Finished) => {
+                                                                    finished_earlier += 1;
+                                                                    false
+                                                                }
+                                                                Some(hot::db::run::EarlierDelivery::Held) => {
+                                                                    held_runs.push(*rid);
+                                                                    true
+                                                                }
+                                                                Some(hot::db::run::EarlierDelivery::Running) | None => true,
+                                                            });
+                                                            if admitted_handlers.is_empty() && finished_earlier > 0 {
+                                                                return Ok(());
                                                             }
                                                         }
                                                         // No handler has started yet, so a failure here can still
@@ -11764,7 +11998,7 @@ pub async fn run_with_components_shared_context_and_db(
                                                         // runs record themselves: write their rows first, so
                                                         // dead-letter settlement can fail them.
                                                         if recovered_delivery {
-                                                            for (event_handler, handler_build, run_id) in &admitted_handlers {
+                                                            for (event_handler, handler_build, _, run_id) in &admitted_handlers {
                                                                 let row = event_handler_run_row(&event_message, handler_build, event_handler, *run_id);
                                                                 if let Err(error) = hot::db::run::Run::open_event_run(db, &row).await {
                                                                     warn!("hot.dev: WORKER {} could not write run {} before running its recovered event: {}", worker_id, run_id, error);
@@ -11784,7 +12018,7 @@ pub async fn run_with_components_shared_context_and_db(
                                                             let mut all_success = true;
                                                             let mut started_any_handler = false;
                                                             let mut is_first_handler = true;
-                                                            for (event_handler, handler_build, run_id) in admitted_handlers {
+                                                            for (event_handler, handler_build, handler_project, run_id) in admitted_handlers {
                                                                 // A delivery whose claim is gone starts no more
                                                                 // runs, and is not ACKed: the worker that has the
                                                                 // event, or this one's next delivery of it, runs
@@ -11836,7 +12070,7 @@ pub async fn run_with_components_shared_context_and_db(
                                                                 {
                                                                     timing.handler_dispatched_at = Some(chrono::Utc::now());
                                                                 }
-                                                                let execution_future = execute_single_event_handler(db, &handler_build, &env_id, &worker_conf_ref, &event_handler, &handler_event_message, _emitter_ref.clone(), _event_publisher_ref.clone(), encryption_ref.clone(), cache_ref.clone(), shutdown_coord_ref.clone(), run_id, build_path_cache_ref.clone(), dev_context_storage_ref.clone(), stream_publisher_ref.clone(), task_queue_ref.clone(), execution_services_ref.clone(), blocking_execution_slots_ref.clone(), claim_ref.clone());
+                                                                let execution_future = execute_single_event_handler_with_opts(db, &handler_build, handler_project, true, true, &env_id, &worker_conf_ref, &event_handler, &handler_event_message, _emitter_ref.clone(), _event_publisher_ref.clone(), encryption_ref.clone(), cache_ref.clone(), shutdown_coord_ref.clone(), run_id, build_path_cache_ref.clone(), dev_context_storage_ref.clone(), stream_publisher_ref.clone(), task_queue_ref.clone(), execution_services_ref.clone(), blocking_execution_slots_ref.clone(), claim_ref.clone());
 
                                                                                             match execution_future.await {
                                                                                                 Ok(()) => {

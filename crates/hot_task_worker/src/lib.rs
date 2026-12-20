@@ -91,12 +91,27 @@ struct TaskExecutionServices {
     file_storage: tokio::sync::RwLock<Option<Arc<dyn hot::file_storage::FileStorage>>>,
     embedding_provider: Option<Arc<dyn hot::store::embedding::EmbeddingProvider>>,
     blob_config: hot::blob::BlobConfig,
+    /// Process-wide sharded database emitter shared across all code tasks so
+    /// each task does not spawn and tear down its own emitter + 8 DB writer shards.
+    shared_emitter: Arc<hot::lang::emitter::DatabaseEngineEventEmitter>,
+    /// Optional concurrency gate when `code_max` is configured independently of
+    /// CPU `RunSlots` (keeps `slot_status` accurate and enforces `code_max`).
+    code_max_slots: Option<Arc<Semaphore>>,
     stores: Mutex<HashMap<TenantStoreKey, CachedTenantStore>>,
     cache_max_entries: usize,
 }
 
 impl TaskExecutionServices {
+    #[cfg(test)]
     async fn new(db: Arc<DatabasePool>, conf: &Val) -> Self {
+        Self::new_with_code_slots(db, conf, None).await
+    }
+
+    async fn new_with_code_slots(
+        db: Arc<DatabasePool>,
+        conf: &Val,
+        code_max_slots: Option<Arc<Semaphore>>,
+    ) -> Self {
         let file_storage = match hot::file_storage::file_storage_from_config(conf).await {
             Ok(storage) => Some(Arc::from(storage)),
             Err(error) => {
@@ -112,6 +127,23 @@ impl TaskExecutionServices {
         let cache_max_entries = conf
             .get_int_or_default("worker.tenant-service-cache-max-entries", 1_024)
             .max(0) as usize;
+        let emitter_blob_store = if blob_config.enabled() {
+            file_storage.as_ref().map(|storage| {
+                Arc::new(hot::blob::BlobStore::new(
+                    Arc::clone(&db),
+                    Arc::clone(storage),
+                    blob_config.clone(),
+                ))
+            })
+        } else {
+            None
+        };
+        let shared_emitter = Arc::new(
+            hot::lang::emitter::DatabaseEngineEventEmitter::new_with_pool_and_blob_store(
+                (*db).clone(),
+                emitter_blob_store,
+            ),
+        );
 
         Self {
             db,
@@ -119,8 +151,24 @@ impl TaskExecutionServices {
             file_storage: tokio::sync::RwLock::new(file_storage),
             embedding_provider,
             blob_config,
+            shared_emitter,
+            code_max_slots,
             stores: Mutex::new(HashMap::new()),
             cache_max_entries,
+        }
+    }
+
+    fn shared_emitter(&self) -> Arc<dyn EngineEventEmitter> {
+        Arc::clone(&self.shared_emitter) as Arc<dyn EngineEventEmitter>
+    }
+
+    fn code_max_slots(&self) -> Option<&Arc<Semaphore>> {
+        self.code_max_slots.as_ref()
+    }
+
+    async fn shutdown(&self) {
+        if let Err(e) = self.shared_emitter.shutdown().await {
+            tracing::warn!("Task worker shared emitter shutdown warning: {}", e);
         }
     }
 
@@ -1580,13 +1628,16 @@ pub async fn run_with_stream_pubsub(
         .worker_conf
         .get_int_or_default("worker.max-blocking-executions", -1);
     let max_blocking_executions = blocking_execution_capacity(code_max, configured_max_blocking);
-    let code_semaphore = Arc::new(hot::run_slots::RunSlots::new(code_max));
+    let code_cpu_slots = code_budget.cpu_limit.min(code_max).max(1);
+    let code_semaphore = Arc::new(hot::run_slots::RunSlots::new(code_cpu_slots));
+    let code_max_slots = Arc::new(Semaphore::new(code_max));
     let blocking_execution_slots = Arc::new(Semaphore::new(max_blocking_executions));
     hot::execution_watchdog::tasks().configure(max_blocking_executions);
     tracing::info!(
         max_blocking_executions,
         configured_max = configured_max_blocking,
         code_max,
+        code_cpu_slots,
         "Task worker blocking-execution ceiling configured"
     );
     let container_semaphore = Arc::new(Semaphore::new(container_max));
@@ -1647,8 +1698,14 @@ pub async fn run_with_stream_pubsub(
         .unwrap_or_else(|| "/tmp/hot-data-volumes".to_string());
     let data_vol_base = Arc::new(std::path::PathBuf::from(data_vol_base));
 
-    let execution_services =
-        Arc::new(TaskExecutionServices::new(Arc::clone(&db), &config.worker_conf).await);
+    let execution_services = Arc::new(
+        TaskExecutionServices::new_with_code_slots(
+            Arc::clone(&db),
+            &config.worker_conf,
+            Some(Arc::clone(&code_max_slots)),
+        )
+        .await,
+    );
 
     let event_publisher: Option<Arc<dyn EventPublisher>> =
         create_event_publisher(&config, &db, execution_services.blob_store_for(&db).await)?;
@@ -1963,7 +2020,7 @@ pub async fn run_with_stream_pubsub(
         .get_str_or_default("task.status-path", "");
     if !status_file.is_empty() {
         let path = std::path::PathBuf::from(status_file);
-        let code = Arc::clone(&code_semaphore);
+        let code = Arc::clone(&code_max_slots);
         let containers = Arc::clone(&container_semaphore);
         let memory = Arc::clone(&container_budget);
         let status_coordinator = Arc::clone(&coordinator);
@@ -1976,7 +2033,7 @@ pub async fn run_with_stream_pubsub(
                 }
                 let status = slot_status::SlotStatus {
                     code_slots: code_max,
-                    code_busy: code_max.saturating_sub(code.available()),
+                    code_busy: code_max.saturating_sub(code.available_permits()),
                     container_slots: container_max,
                     container_busy: container_max.saturating_sub(containers.available_permits()),
                     memory_mb: memory.total_memory_mb(),
@@ -2022,6 +2079,7 @@ pub async fn run_with_stream_pubsub(
                 match janitor_queue.reclaim_orphans().await {
                     Ok(0) => {}
                     Ok(n) => {
+                        janitor_queue.mark_own_pending_dirty();
                         tracing::info!(
                             "Task worker janitor reclaimed {} orphaned message(s) on hot:task",
                             n
@@ -2100,21 +2158,19 @@ pub async fn run_with_stream_pubsub(
     tokio::pin!(shutdown);
     let (task_loop_shutdown_tx, task_loop_shutdown_rx) = tokio::sync::watch::channel(false);
 
-    // Fixed processor pool. Each processor owns a cloned Redis queue handle,
-    // which gives it a distinct connection, consumer name, prefetch buffer, and
-    // refill lock. This lets Redis distribute task entries across consumers
-    // instead of funneling every claim through one mutexed connection. The task
-    // lease below remains the cross-pod / cross-consumer duplicate guard.
+    // Slot-gated single claimer dispatching concurrent task executions onto
+    // `task_processors`. Because Redis Streams `cached_conn` is lock-free and
+    // multiplexed while `blocking_read_conn` handles `XREADGROUP BLOCK`, a
+    // single claimer under `{prefix}-0` avoids opening `queue_claim_max`
+    // separate blocking Redis connections and consumers, eliminates PEL
+    // hoarding (requesting at most `1 + available_permits()` entries), and lets
+    // janitor `XAUTOCLAIM` directly wake the live consumer via
+    // `mark_own_pending_dirty()`.
     let mut task_processors = JoinSet::new();
-
-    for processor_idx in 0..queue_claim_max {
-        let tq = Arc::new(
-            task_queue_arc
-                .as_ref()
-                .clone()
-                .with_consumer_name(format!("{}-{}", processor_consumer_prefix, processor_idx))
-                .with_read_batch_size(1),
-        );
+    let inflight_claim_slots = Arc::new(Semaphore::new(queue_claim_max.max(1)));
+    {
+        let tq = Arc::clone(&task_queue_arc);
+        let inflight_slots = Arc::clone(&inflight_claim_slots);
         let db_c = Arc::clone(&db);
         let stream_pub_c = Arc::clone(&stream_publisher);
         let cache_c = Arc::clone(&bytecode_cache);
@@ -2136,55 +2192,106 @@ pub async fn run_with_stream_pubsub(
 
         task_processors.spawn(async move {
             tracing::debug!(
-                processor_idx,
-                "Task processor started with dedicated queue consumer"
+                queue_claim_max,
+                "Task queue claimer started with slot-gated shared consumer"
             );
+            let mut active_tasks = JoinSet::new();
             let mut claim_backoff = ClaimErrorBackoff::default();
             loop {
+                // Reap completed task handles without blocking so the JoinSet
+                // stays bounded under continuous load.
+                while let Some(join_result) = active_tasks.try_join_next() {
+                    if let Err(e) = join_result {
+                        tracing::error!("Spawned task execution panicked or was cancelled: {}", e);
+                    }
+                }
                 if coord_c.is_shutting_down() {
                     break;
                 }
 
-                let mut claim_failed = false;
-                let result = tokio::select! {
+                // Wait for a free in-flight claim slot BEFORE calling Redis so
+                // we never hoard PEL entries beyond process capacity.
+                let slot_permit = tokio::select! {
                     biased;
                     _ = task_loop_shutdown_rx.changed() => break,
-                    claim = tq.claim_blocking() => {
-                        match claim {
-                            Ok(Some(lease_handle)) => {
-                                let queue_timing = lease_handle.timing();
-                                // Dropped, which stops it, once the delivery
-                                // is settled, on every way out of this arm.
-                                let _keepalive = spawn_task_delivery_keepalive(
-                                    &lease_handle,
-                                    task_orphan_idle_ms,
-                                );
-                                // Kept for a last attempt only: the queue
-                                // does not hand the request back if it fails.
-                                let last_attempt = delivery_last_attempt(&lease_handle);
-                                let mut last_request = None;
-                                let processed = lease_handle.process(|request: TaskRequest| {
+                    permit = Arc::clone(&inflight_slots).acquire_owned() => match permit {
+                        Ok(permit) => permit,
+                        Err(_) => break,
+                    },
+                };
+                if coord_c.is_shutting_down() {
+                    drop(slot_permit);
+                    break;
+                }
+
+                let max_batch = 1usize.saturating_add(inflight_slots.available_permits());
+                let claim_result = tokio::select! {
+                    biased;
+                    _ = task_loop_shutdown_rx.changed() => {
+                        drop(slot_permit);
+                        break;
+                    }
+                    claim = tq.claim_blocking_with_limit(max_batch) => claim,
+                };
+
+                match claim_result {
+                    Ok(Some(lease_handle)) => {
+                        claim_backoff.reset();
+                        let tq_task = Arc::clone(&tq);
+                        let db_task = Arc::clone(&db_c);
+                        let stream_pub_task = Arc::clone(&stream_pub_c);
+                        let cache_task = Arc::clone(&cache_c);
+                        let code_sem_task = Arc::clone(&code_sem_c);
+                        let blocking_slots_task = Arc::clone(&blocking_slots_c);
+                        let container_sem_task = Arc::clone(&container_sem_c);
+                        let ctr_budget_task = Arc::clone(&ctr_budget_c);
+                        let conf_task = conf_c.clone();
+                        let ep_task = ep_c.clone();
+                        let boxes_task = Arc::clone(&boxes_c);
+                        let vol_base_task = Arc::clone(&vol_base_c);
+                        let defaults_task = Arc::clone(&defaults_c);
+                        let usage_cache_task = Arc::clone(&usage_cache_c);
+                        let exec_services_task = Arc::clone(&exec_services_c);
+                        let coord_task = Arc::clone(&coord_c);
+                        let lease_task = Arc::clone(&lease_c);
+                        let wid_task = wid_c.clone();
+
+                        active_tasks.spawn(async move {
+                            let _slot_permit = slot_permit;
+                            let queue_timing = lease_handle.timing();
+                            // Dropped, which stops it, once the delivery
+                            // is settled, on every way out of this task.
+                            let _keepalive = spawn_task_delivery_keepalive(
+                                &lease_handle,
+                                task_orphan_idle_ms,
+                            );
+                            // Kept for a last attempt only: the queue
+                            // does not hand the request back if it fails.
+                            let last_attempt = delivery_last_attempt(&lease_handle);
+                            let mut last_request = None;
+                            let processed = lease_handle
+                                .process(|request: TaskRequest| {
                                     if last_attempt {
                                         last_request = Some(request.clone());
                                     }
-                                    let db = Arc::clone(&db_c);
-                                    let tq2 = Arc::clone(&tq);
-                                    let stream_pub = Arc::clone(&stream_pub_c);
-                                    let cache = Arc::clone(&cache_c);
-                                    let code_sem = Arc::clone(&code_sem_c);
-                                    let blocking_slots = Arc::clone(&blocking_slots_c);
-                                    let container_sem = Arc::clone(&container_sem_c);
-                                    let ctr_budget = Arc::clone(&ctr_budget_c);
-                                    let conf = conf_c.clone();
-                                    let ep = ep_c.clone();
-                                    let boxes = Arc::clone(&boxes_c);
-                                    let vol_base = Arc::clone(&vol_base_c);
-                                    let defaults = Arc::clone(&defaults_c);
-                                    let usage_cache = Arc::clone(&usage_cache_c);
-                                    let exec_services = Arc::clone(&exec_services_c);
-                                    let coord = Arc::clone(&coord_c);
-                                    let lease = Arc::clone(&lease_c);
-                                    let wid = wid_c.clone();
+                                    let db = Arc::clone(&db_task);
+                                    let tq2 = Arc::clone(&tq_task);
+                                    let stream_pub = Arc::clone(&stream_pub_task);
+                                    let cache = Arc::clone(&cache_task);
+                                    let code_sem = Arc::clone(&code_sem_task);
+                                    let blocking_slots = Arc::clone(&blocking_slots_task);
+                                    let container_sem = Arc::clone(&container_sem_task);
+                                    let ctr_budget = Arc::clone(&ctr_budget_task);
+                                    let conf = conf_task.clone();
+                                    let ep = ep_task.clone();
+                                    let boxes = Arc::clone(&boxes_task);
+                                    let vol_base = Arc::clone(&vol_base_task);
+                                    let defaults = Arc::clone(&defaults_task);
+                                    let usage_cache = Arc::clone(&usage_cache_task);
+                                    let exec_services = Arc::clone(&exec_services_task);
+                                    let coord = Arc::clone(&coord_task);
+                                    let lease = Arc::clone(&lease_task);
+                                    let wid = wid_task.clone();
                                     async move {
                                         process_task(
                                             request,
@@ -2212,79 +2319,87 @@ pub async fn run_with_stream_pubsub(
                                     }
                                 })
                                 .await;
-                                // The SQLite and in-memory queues dead-letter
-                                // a message on its last failed attempt without
-                                // reporting `DeadLettered`, so its task is
-                                // failed here.
-                                if let (Err(error), Some(request)) = (&processed, &last_request)
-                                    && last_attempt_dead_lettered(last_attempt, error.as_ref())
-                                {
-                                    fail_dead_lettered_queued_request(
-                                        &db_c,
-                                        &stream_pub_c,
-                                        request,
-                                    )
-                                    .await;
+                            // The SQLite and in-memory queues dead-letter
+                            // a message on its last failed attempt without
+                            // reporting `DeadLettered`, so its task is
+                            // failed here.
+                            if let (Err(error), Some(request)) = (&processed, &last_request)
+                                && last_attempt_dead_lettered(last_attempt, error.as_ref())
+                            {
+                                fail_dead_lettered_queued_request(
+                                    &db_task,
+                                    &stream_pub_task,
+                                    request,
+                                )
+                                .await;
+                            }
+                            match processed {
+                                Ok(Some(())) | Ok(None) => {}
+                                Err(e) if is_box_task_deferral(e.as_ref(), &boxes_task) => {
+                                    tracing::debug!("Box task deferred: {}", e);
                                 }
-                                processed
+                                Err(e) => {
+                                    if let Some(hot::queue::QueueProcessingError::DeadLettered(
+                                        message,
+                                    )) = e.downcast_ref::<hot::queue::QueueProcessingError>()
+                                    {
+                                        fail_dead_lettered_queued_task(
+                                            &db_task,
+                                            &stream_pub_task,
+                                            message,
+                                        )
+                                        .await;
+                                    }
+                                    tracing::error!("Task processing error: {}", e);
+                                }
                             }
-                            Ok(None) => Ok(None),
-                            Err(e) => {
-                                // The in-memory queue dead-letters a spent
-                                // message as it is claimed. That is the
-                                // message's end, settled below, not a queue
-                                // that refused the claim.
-                                claim_failed = !matches!(
-                                    e.downcast_ref::<hot::queue::QueueProcessingError>(),
-                                    Some(hot::queue::QueueProcessingError::DeadLettered(_))
-                                );
-                                Err(e)
-                            }
-                        }
+                        });
                     }
-                };
-                if !claim_failed {
-                    claim_backoff.reset();
-                }
-
-                match result {
-                    Ok(Some(())) | Ok(None) => {}
-                    // The queue refused the claim (Redis down, or read-only
-                    // during a failover): wait before asking again.
-                    Err(e) if claim_failed => {
-                        let (delay, log) = claim_backoff.failed(std::time::Instant::now());
-                        if log {
-                            tracing::error!(
-                                processor_idx,
-                                consecutive_failures = claim_backoff.failures,
-                                "Task queue claim failed, retrying with backoff: {}",
-                                e
-                            );
-                        }
-                        tokio::select! {
-                            biased;
-                            _ = task_loop_shutdown_rx.changed() => break,
-                            _ = tokio::time::sleep(delay) => {}
-                        }
-                    }
-                    // Expected while the backend is down, and explained in
-                    // the backend's own warnings.
-                    Err(e) if is_box_task_deferral(e.as_ref(), &boxes_c) => {
-                        tracing::debug!("Box task deferred: {}", e);
+                    Ok(None) => {
+                        drop(slot_permit);
+                        claim_backoff.reset();
                     }
                     Err(e) => {
-                        // No delivery of a dead-lettered message is left to
-                        // run its task, so fail it here. The Redis queue
-                        // reports one this way as the message is processed
-                        // and the in-memory queue as it is claimed; see
-                        // `last_attempt_dead_lettered` for the rest.
-                        if let Some(hot::queue::QueueProcessingError::DeadLettered(message)) =
-                            e.downcast_ref::<hot::queue::QueueProcessingError>()
-                        {
-                            fail_dead_lettered_queued_task(&db_c, &stream_pub_c, message).await;
+                        drop(slot_permit);
+                        let claim_failed = !matches!(
+                            e.downcast_ref::<hot::queue::QueueProcessingError>(),
+                            Some(hot::queue::QueueProcessingError::DeadLettered(_))
+                        );
+                        if !claim_failed {
+                            claim_backoff.reset();
+                            if let Some(hot::queue::QueueProcessingError::DeadLettered(message)) =
+                                e.downcast_ref::<hot::queue::QueueProcessingError>()
+                            {
+                                fail_dead_lettered_queued_task(&db_c, &stream_pub_c, message).await;
+                            }
+                            tracing::error!("Task processing error: {}", e);
+                        } else {
+                            let (delay, log) = claim_backoff.failed(std::time::Instant::now());
+                            if log {
+                                tracing::error!(
+                                    consecutive_failures = claim_backoff.failures,
+                                    "Task queue claim failed, retrying with backoff: {}",
+                                    e
+                                );
+                            }
+                            tokio::select! {
+                                biased;
+                                _ = task_loop_shutdown_rx.changed() => break,
+                                _ = tokio::time::sleep(delay) => {}
+                            }
                         }
-                        tracing::error!("Task processing error: {}", e);
                     }
+                }
+            }
+
+            // Wait for all spawned in-flight task executions to settle before
+            // checking consumer pending state and unregistering.
+            while let Some(join_result) = active_tasks.join_next().await {
+                if let Err(e) = join_result {
+                    tracing::error!(
+                        "Task execution panicked or was cancelled during claimer drain: {}",
+                        e
+                    );
                 }
             }
 
@@ -2292,7 +2407,6 @@ pub async fn run_with_stream_pubsub(
                 Ok(false) => {
                     if let Err(e) = tq.unregister_consumer().await {
                         tracing::warn!(
-                            processor_idx,
                             "Task processor failed to unregister idle consumer: {}",
                             e
                         );
@@ -2300,20 +2414,18 @@ pub async fn run_with_stream_pubsub(
                 }
                 Ok(true) => {
                     tracing::warn!(
-                        processor_idx,
                         "Task processor leaving consumer registered because it still has pending messages"
                     );
                 }
                 Err(e) => {
                     tracing::warn!(
-                        processor_idx,
                         "Task processor could not inspect consumer pending state before unregister: {}",
                         e
                     );
                 }
             }
 
-            tracing::debug!(processor_idx, "Task processor stopped");
+            tracing::debug!("Task queue claimer stopped");
         });
     }
 
@@ -2381,6 +2493,7 @@ pub async fn run_with_stream_pubsub(
     }
 
     heartbeat_handle.abort();
+    execution_services.shutdown().await;
     tracing::info!("Task worker stopped");
     if restarting {
         std::process::exit(75);
@@ -2861,6 +2974,36 @@ fn queue_backend_label(queue: &ProcessingQueue<TaskRequest>) -> &'static str {
 /// that cannot be read at all (it does not decode) is never ACKed either, but
 /// spends the delivery's retry budget like any other pre-claim failure
 /// ([`pre_claim_lookup_error`]) instead of being redelivered forever.
+async fn load_task_with_env_for_execution(
+    db: &DatabasePool,
+    task_id: &Uuid,
+    infra_retry_backoff_ms: u64,
+) -> Result<
+    Option<(Task, Option<hot::db::org::AdmittedEnvInfo>)>,
+    Box<dyn std::error::Error + Send + Sync>,
+> {
+    let backoff = std::time::Duration::from_millis(infra_retry_backoff_ms);
+    match tokio::time::timeout(DB_CALL_TIMEOUT, Task::get_with_admitted_env(db, task_id)).await {
+        Ok(Ok(pair)) => Ok(Some(pair)),
+        Ok(Err(hot::db::TaskError::NotFound)) => Ok(None),
+        Ok(Err(e)) => {
+            let transient =
+                matches!(&e, hot::db::TaskError::Database(e) if db::is_unavailable_error(e));
+            Err(pre_claim_lookup_error(
+                &format!("failed to load task {task_id} before execution"),
+                e,
+                transient,
+                backoff,
+            ))
+        }
+        Err(_) => Err(Box::new(QueueInfrastructureError::new(
+            format!("timed out loading task {} before execution", task_id),
+            backoff,
+        ))),
+    }
+}
+
+#[allow(dead_code)]
 async fn load_task_for_execution(
     db: &DatabasePool,
     task_id: &Uuid,
@@ -2939,9 +3082,26 @@ async fn claim_task_for_execution(
     backoff: std::time::Duration,
     reservation: hot::db::task::TaskQuotaReservation,
 ) -> Result<TaskClaim, QueueInfrastructureError> {
+    claim_task_for_execution_with_timing(db, task_id, worker_id, backoff, reservation, None).await
+}
+
+async fn claim_task_for_execution_with_timing(
+    db: &DatabasePool,
+    task_id: &Uuid,
+    worker_id: &str,
+    backoff: std::time::Duration,
+    reservation: hot::db::task::TaskQuotaReservation,
+    initial_timing: Option<&serde_json::Value>,
+) -> Result<TaskClaim, QueueInfrastructureError> {
     match tokio::time::timeout(
         DB_CALL_TIMEOUT,
-        Task::claim_for_worker_with_quota(db, task_id, worker_id, reservation),
+        Task::claim_for_worker_with_quota_and_timing(
+            db,
+            task_id,
+            worker_id,
+            reservation,
+            initial_timing,
+        ),
     )
     .await
     {
@@ -3090,6 +3250,9 @@ struct TaskOwnership {
     /// The delivery also holds the task's lease: no other delivery, on any
     /// worker, is processing it.
     leased: Arc<AtomicBool>,
+    /// Set once this delivery's own terminal write committed durably to the DB,
+    /// allowing the postcondition check to skip a redundant `Task::is_terminal`.
+    terminal_persisted: Arc<AtomicBool>,
     /// The lease itself. It lives here rather than in `process_task_inner`
     /// so a panic unwinding out of processing doesn't release it: recovery
     /// runs while the delivery still owns the task, and dropping the guard
@@ -3324,8 +3487,14 @@ async fn process_task_inner(
         .get_int_or_default("queue.infra-retry-backoff-ms", 1_000)
         .max(0) as u64;
 
-    let task = match load_task_for_execution(&db, &task_id, infra_retry_backoff_ms).await {
-        Ok(Some(task)) => task,
+    let (task, joined_env_info) = match load_task_with_env_for_execution(
+        &db,
+        &task_id,
+        infra_retry_backoff_ms,
+    )
+    .await
+    {
+        Ok(Some(pair)) => pair,
         Ok(None) => {
             tracing::error!(
                 task_id = %task_id,
@@ -3401,23 +3570,7 @@ async fn process_task_inner(
     // Queue fields are claims, never runtime authority. Rebuild the complete
     // request from durable task/build/project ownership before side effects.
     let pre_claim_backoff = std::time::Duration::from_millis(infra_retry_backoff_ms);
-    let env_info = hot::db::Org::resolve_admitted_env(
-        &db,
-        &task.env_id,
-        hot::db::BootstrapOperation::Membership,
-    )
-    .await
-    .map_err(|error| {
-        let transient =
-            matches!(&error, hot::db::OrgError::Database(e) if db::is_unavailable_error(e));
-        pre_claim_lookup_error(
-            "Cannot resolve task environment",
-            error,
-            transient,
-            pre_claim_backoff,
-        )
-    })?
-    .ok_or_else(|| {
+    let env_info = joined_env_info.ok_or_else(|| {
         // An environment that is not found defers as it always has.
         pre_claim_lookup_error(
             "Cannot resolve task environment",
@@ -3516,18 +3669,23 @@ async fn process_task_inner(
         "retry_queue_age_ms": if queue_timing.redelivered { Some(queue_wait_ms) } else { None },
         "redelivered": queue_timing.redelivered,
     });
-    match tokio::time::timeout(
-        TASK_TIMING_DB_TIMEOUT,
-        Task::set_timing(&db, &task_id, &initial_timing),
-    )
-    .await
-    {
-        Ok(Ok(())) => {}
-        Ok(Err(e)) => {
-            tracing::warn!(task_id = %task_id, "Failed to persist task queue timing: {}", e);
-        }
-        Err(_) => {
-            tracing::warn!(task_id = %task_id, "Task queue timing write timed out; continuing");
+    // For Postgres code tasks, `initial_timing` is folded directly into the
+    // atomic claim `UPDATE task` below (saving a full PG tx + triggers); keep
+    // the pre-claim write for container tasks and SQLite.
+    if request.task_type == "container" || !matches!(db.as_ref(), DatabasePool::Postgres(_)) {
+        match tokio::time::timeout(
+            TASK_TIMING_DB_TIMEOUT,
+            Task::set_timing(&db, &task_id, &initial_timing),
+        )
+        .await
+        {
+            Ok(Ok(())) => {}
+            Ok(Err(e)) => {
+                tracing::warn!(task_id = %task_id, "Failed to persist task queue timing: {}", e);
+            }
+            Err(_) => {
+                tracing::warn!(task_id = %task_id, "Task queue timing write timed out; continuing");
+            }
         }
     }
 
@@ -3685,43 +3843,12 @@ async fn process_task_inner(
             finish_container_task_run(&run_db, env_id, task_id).await;
             result
         } else {
-            // Code tasks use high-limit semaphore. Bound the wait so a claimed
-            // code task does not hold its queue lease + shared inflight slot
-            // indefinitely while parked behind `code_max` peers (which would also
-            // head-of-line block container claims sharing the inflight cap). If no
-            // permit frees up within the grace window, defer the message back to
-            // the queue as fresh work so the slot is released promptly.
-            let capacity_wait_started = std::time::Instant::now();
-            let _permit = match tokio::time::timeout(
-                CODE_SLOT_ACQUIRE_GRACE,
-                code_semaphore.acquire(),
-            )
-            .await
-            {
-                Ok(permit) => permit,
-                Err(_) => {
-                    tracing::warn!(
-                        task_id = %task_id,
-                        backoff_ms = infra_retry_backoff_ms,
-                        "Code task slot unavailable within grace window; deferring queue message to free claim slot"
-                    );
-                    return Err(Box::new(QueueInfrastructureError::new(
-                        "code task slot unavailable; deferring to free claim slot",
-                        std::time::Duration::from_millis(infra_retry_backoff_ms),
-                    ))
-                        as Box<dyn std::error::Error + Send + Sync>);
-                }
-            };
-            // Second admission gate: total live VM executions, including
-            // detached threads from previously timed-out tasks. The code
-            // permit above frees as soon as this task's future completes
-            // (even when its VM thread is still wedged), so it alone cannot
-            // stop admission while detached threads accumulate toward the
-            // tokio blocking-pool cap. This owned permit is moved into the
-            // spawn_blocking closure and only released when the thread
-            // itself exits. Acquired before the row is claimed so saturation
-            // defers a still-queued message instead of stranding a running
+            // Acquire the blocking-execution slot FIRST so waiting on detached
+            // timed-out VM threads never holds a code concurrency permit or CPU
+            // `RunSlot`, and still runs before `claim_task_for_execution` so
+            // saturation defers a queued message instead of stranding a running
             // row.
+            let capacity_wait_started = std::time::Instant::now();
             let blocking_execution_permit = match acquire_blocking_execution_slot(
                 Arc::clone(&blocking_execution_slots),
                 BLOCKING_SLOT_ACQUIRE_GRACE,
@@ -3740,12 +3867,38 @@ async fn process_task_inner(
                     return Err(Box::new(e) as Box<dyn std::error::Error + Send + Sync>);
                 }
             };
+            // Concurrency gate enforcing `code_max` (kept separate from CPU
+            // `RunSlots` so I/O-bound tasks can exceed `cpu_limit` without
+            // holding CPU slots during async DB/Redis/blob setup).
+            let _code_max_permit = if let Some(code_max_slots) =
+                execution_services.code_max_slots().cloned()
+            {
+                match tokio::time::timeout(CODE_SLOT_ACQUIRE_GRACE, code_max_slots.acquire_owned())
+                    .await
+                {
+                    Ok(Ok(permit)) => Some(permit),
+                    Ok(Err(_)) | Err(_) => {
+                        tracing::warn!(
+                            task_id = %task_id,
+                            backoff_ms = infra_retry_backoff_ms,
+                            "Code task slot unavailable within grace window; deferring queue message to free claim slot"
+                        );
+                        return Err(Box::new(QueueInfrastructureError::new(
+                            "code task slot unavailable; deferring to free claim slot",
+                            std::time::Duration::from_millis(infra_retry_backoff_ms),
+                        ))
+                            as Box<dyn std::error::Error + Send + Sync>);
+                    }
+                }
+            } else {
+                None
+            };
             let capacity_wait_ms = capacity_wait_started
                 .elapsed()
                 .as_millis()
                 .min(i64::MAX as u128) as i64;
 
-            match claim_task_for_execution(
+            match claim_task_for_execution_with_timing(
                 &db,
                 &task_id,
                 &worker_id,
@@ -3754,6 +3907,7 @@ async fn process_task_inner(
                     compute_units: 0,
                     duration_ms: timeout_ms.min(i64::MAX as u64) as i64,
                 },
+                matches!(db.as_ref(), DatabasePool::Postgres(_)).then_some(&initial_timing),
             )
             .await
             {
@@ -3807,7 +3961,8 @@ async fn process_task_inner(
                 worker_id.clone(),
                 blocking_execution_permit,
                 task_deadline,
-                _permit.handle(),
+                code_semaphore,
+                Arc::clone(&ownership.terminal_persisted),
             )
             .await
         }
@@ -3893,14 +4048,15 @@ async fn process_task_inner(
     // claim a redelivered copy, and the late release would then clear the
     // owner of that fresh claim, whose fenced terminal write is rejected.
     if result.is_ok() {
-        let terminal_is_durable = matches!(
-            tokio::time::timeout(
-                DB_CALL_TIMEOUT,
-                Task::is_terminal(&terminal_state_db, &task_id)
-            )
-            .await,
-            Ok(Ok(true))
-        );
+        let terminal_is_durable = ownership.terminal_persisted.load(Ordering::Acquire)
+            || matches!(
+                tokio::time::timeout(
+                    DB_CALL_TIMEOUT,
+                    Task::is_terminal(&terminal_state_db, &task_id)
+                )
+                .await,
+                Ok(Ok(true))
+            );
         if !terminal_is_durable {
             tracing::error!(
                 task_id = %task_id,
@@ -6605,7 +6761,8 @@ async fn process_code_task(
     worker_id: String,
     blocking_execution_permit: tokio::sync::OwnedSemaphorePermit,
     task_deadline: tokio::time::Instant,
-    run_slot_handle: hot::run_slots::RunSlotHandle,
+    code_run_slots: Arc<hot::run_slots::RunSlots>,
+    terminal_persisted: Arc<AtomicBool>,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let code_setup_started_at = chrono::Utc::now();
     let function_name = request.function_name.clone();
@@ -6809,6 +6966,13 @@ async fn process_code_task(
             }
         };
     let db_for_cancel = Arc::clone(&db);
+    let cancel_poll_interval = if matches!(stream_publisher.as_ref(), StreamPubSub::Redis(_)) {
+        // Redis pub/sub pushes `$cancel` immediately; keep a 5s DB fallback for
+        // lost pub/sub messages without hammering Postgres on short/medium tasks.
+        std::time::Duration::from_secs(5)
+    } else {
+        std::time::Duration::from_secs(2)
+    };
     let inbox_forwarder = tokio::spawn(async move {
         // Catch cancellations that landed before the pub/sub subscription was
         // registered, or in setups where pub/sub is in-process (e.g. `hot dev`).
@@ -6817,7 +6981,7 @@ async fn process_code_task(
             let _ = inbox_tx_clone.try_send(hot::val!({"$cancel": true}));
             return;
         }
-        let mut db_poll = tokio::time::interval(std::time::Duration::from_secs(2));
+        let mut db_poll = tokio::time::interval(cancel_poll_interval);
         db_poll.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         db_poll.tick().await;
         loop {
@@ -6965,7 +7129,7 @@ async fn process_code_task(
 
     let origin_run_id = execution_context.origin_run_id;
 
-    let emitter: Option<Arc<dyn EngineEventEmitter>> = create_emitter(&db, blob_store.clone());
+    let emitter: Option<Arc<dyn EngineEventEmitter>> = Some(execution_services.shared_emitter());
 
     let db_exec = Arc::clone(&db);
     let sp_exec = Arc::clone(&stream_publisher);
@@ -6977,6 +7141,84 @@ async fn process_code_task(
     // Register the cancel token so the shutdown coordinator can signal this VM
     coordinator.set_cancel_token(&task_id, Arc::clone(&vm_cancel_token));
 
+    // Acquire a CPU `RunSlot` right before entering `spawn_blocking` so async
+    // DB/Redis/blob setup never starves active VMs.
+    let run_slot_permit = match tokio::select! {
+        biased;
+        _ = cancel_notify.notified() => Err(true),
+        permit = tokio::time::timeout_at(task_deadline, code_run_slots.acquire()) => {
+            match permit {
+                Ok(permit) => Ok(permit),
+                Err(_) => Err(false),
+            }
+        }
+    } {
+        Ok(permit) => permit,
+        Err(true) => {
+            let cancellation = task_cancellation_json("Task cancelled via $cancel message", None);
+            if complete_task_with_event(
+                &db,
+                &stream_publisher,
+                &task_id,
+                env_id,
+                stream_id,
+                &function_name,
+                &task_type,
+                TaskStatus::Cancelled,
+                Some(&cancellation),
+                None,
+                Some(&worker_id),
+            )
+            .await
+            {
+                publish_task_alert(
+                    &db,
+                    org_id,
+                    env_id,
+                    &task_id,
+                    "task:cancelled",
+                    &cancellation,
+                )
+                .await;
+            }
+            drop(inbox_tx);
+            inbox_forwarder.abort();
+            return Ok(());
+        }
+        Err(false) => {
+            let timeout_err = task_failure_json(
+                &format!(
+                    "Task timed out after {}ms waiting for CPU execution slot",
+                    timeout_ms
+                ),
+                Some(serde_json::json!({"timeout": true, "timeout_ms": timeout_ms})),
+            );
+            if complete_task_with_retry_and_event(
+                &db,
+                &stream_publisher,
+                &task_id,
+                env_id,
+                stream_id,
+                &function_name,
+                &task_type,
+                TaskStatus::Failed,
+                Some(&timeout_err),
+                None,
+                Some(&worker_id),
+            )
+            .await
+            {
+                publish_task_alert(&db, org_id, env_id, &task_id, "task:failed", &timeout_err)
+                    .await;
+                enqueue_committed_retry(&db, &task_queue, &task_id, &request).await;
+            }
+            drop(inbox_tx);
+            inbox_forwarder.abort();
+            return Ok(());
+        }
+    };
+    let run_slot_handle = run_slot_permit.handle();
+
     let panic_label = format!("task_worker:{}:{}", fn_name_exec, task_id);
     let resource_registry_for_task = hot::lang::hot::resource::get_build_registry(&build_id)
         .unwrap_or_else(|| Arc::new(hot::lang::hot::resource::ResourceRegistry::default()));
@@ -6985,6 +7227,8 @@ async fn process_code_task(
         hot::execution_watchdog::tasks().execution(org_id, task_id);
     let task_handle = tokio::task::spawn_blocking(move || {
         let _execution_complete = execution_complete;
+        let _pre_admitted =
+            hot::lang::runtime::vm::enter_pre_admitted_execution(durable_org_id, env_id, run_id);
         let _run_slot_scope = hot::run_slots::enter_run_slot(Some(run_slot_handle));
         // Hold the blocking-execution slot for the lifetime of the THREAD,
         // not the JoinHandle: when the timeout arm drops the handle, this
@@ -7076,20 +7320,29 @@ async fn process_code_task(
     let execution_result = tokio::select! {
         result = await_claimed_task_deadline(task_deadline, task_handle) => result,
         _ = cancel_notify.notified() => {
+            drop(run_slot_permit);
             tracing::info!(task_id = %task_id, "Task cancelled via $cancel message — signalling VM");
             vm_cancel_token.store(true, std::sync::atomic::Ordering::Relaxed);
             let cancellation = task_cancellation_json("Task cancelled via $cancel message", None);
-            if let Err(e) = hot::db::run::Run::ensure_run_exists(
+            let run_ensured = match hot::db::run::Run::ensure_run_exists(
                 &db, &run_id, &env_id, &stream_id, Some(&build_id),
                 hot::db::run::RunType::Task.as_id(), origin_run_id.as_ref(),
                 &user_id.unwrap_or(Uuid::nil()), None,
             ).await {
-                tracing::warn!(task_id = %task_id, run_id = %run_id, "Failed to ensure task run exists: {}", e);
-            }
-            if let Err(e) = hot::db::Task::set_run_id(&db, &task_id, &run_id).await {
+                Ok(()) => true,
+                Err(e) => {
+                    tracing::warn!(task_id = %task_id, run_id = %run_id, "Failed to ensure task run exists: {}", e);
+                    false
+                }
+            };
+            if run_ensured && !matches!(db.as_ref(), DatabasePool::Postgres(_))
+                && let Err(e) = hot::db::Task::set_run_id(&db, &task_id, &run_id).await
+            {
                 tracing::warn!(task_id = %task_id, run_id = %run_id, "Failed to set task run_id: {}", e);
             }
-            if complete_task_with_event(&db, &stream_publisher, &task_id, env_id, stream_id, &function_name, &task_type, TaskStatus::Cancelled, Some(&cancellation), None, Some(&worker_id)).await {
+            let link_run_id = run_ensured.then_some(&run_id);
+            if finish_task_with_event(&db, &stream_publisher, &task_id, env_id, stream_id, &function_name, &task_type, TaskStatus::Cancelled, Some(&cancellation), None, Some(&worker_id), false, link_run_id).await {
+                terminal_persisted.store(true, Ordering::Release);
                 publish_task_alert(&db, org_id, env_id, &task_id, "task:cancelled", &cancellation).await;
             }
             drop(inbox_tx);
@@ -7097,13 +7350,14 @@ async fn process_code_task(
             return Ok(());
         }
     };
+    drop(run_slot_permit);
 
     drop(inbox_tx);
     inbox_forwarder.abort();
 
     // Ensure the task's execution run row exists before linking.
     // The DatabaseWriter is async, so run:start may not be committed yet.
-    if let Err(e) = hot::db::run::Run::ensure_run_exists(
+    let run_ensured = match hot::db::run::Run::ensure_run_exists(
         &db,
         &run_id,
         &env_id,
@@ -7116,18 +7370,28 @@ async fn process_code_task(
     )
     .await
     {
-        tracing::warn!(task_id = %task_id, run_id = %run_id, "Failed to ensure task run exists: {}", e);
-    }
+        Ok(()) => true,
+        Err(e) => {
+            tracing::warn!(task_id = %task_id, run_id = %run_id, "Failed to ensure task run exists: {}", e);
+            false
+        }
+    };
 
-    // Link the task record to its execution run
-    if let Err(e) = hot::db::Task::set_run_id(&db, &task_id, &run_id).await {
+    // On Postgres, `run_id` is linked inside the terminal `UPDATE task` below
+    // (saving a separate `UPDATE task` transaction and trigger pass). Keep the
+    // explicit link on SQLite.
+    if run_ensured
+        && !matches!(db.as_ref(), DatabasePool::Postgres(_))
+        && let Err(e) = hot::db::Task::set_run_id(&db, &task_id, &run_id).await
+    {
         tracing::warn!(task_id = %task_id, run_id = %run_id, "Failed to set task run_id: {}", e);
     }
+    let link_run_id = run_ensured.then_some(&run_id);
 
     match execution_result {
         Ok(Ok(Ok((terminal, result_json)))) => {
             if let Some((status, alert_name)) = terminal {
-                if complete_task_with_retry_and_event(
+                if finish_task_with_event(
                     &db,
                     &stream_publisher,
                     &task_id,
@@ -7139,9 +7403,12 @@ async fn process_code_task(
                     Some(&result_json),
                     None,
                     Some(&worker_id),
+                    true,
+                    link_run_id,
                 )
                 .await
                 {
+                    terminal_persisted.store(true, Ordering::Release);
                     publish_task_alert(&db, org_id, env_id, &task_id, alert_name, &result_json)
                         .await;
                     if status == TaskStatus::Failed {
@@ -7165,7 +7432,7 @@ async fn process_code_task(
                 .await
                 {
                     Ok(result_json) => {
-                        let persisted = complete_task_with_event(
+                        let persisted = finish_task_with_event(
                             &db,
                             &stream_publisher,
                             &task_id,
@@ -7177,9 +7444,13 @@ async fn process_code_task(
                             Some(&result_json),
                             None,
                             Some(&worker_id),
+                            false,
+                            link_run_id,
                         )
                         .await;
-                        if !persisted {
+                        if persisted {
+                            terminal_persisted.store(true, Ordering::Release);
+                        } else {
                             release_unstored_task_result(
                                 &db,
                                 blob_store.as_ref(),
@@ -7197,7 +7468,7 @@ async fn process_code_task(
                             &format!("Task finished, but its result could not be stored: {e}"),
                             None,
                         );
-                        if complete_task_with_retry_and_event(
+                        if finish_task_with_event(
                             &db,
                             &stream_publisher,
                             &task_id,
@@ -7209,9 +7480,12 @@ async fn process_code_task(
                             Some(&error),
                             None,
                             Some(&worker_id),
+                            true,
+                            link_run_id,
                         )
                         .await
                         {
+                            terminal_persisted.store(true, Ordering::Release);
                             publish_task_alert(
                                 &db,
                                 org_id,
@@ -7230,7 +7504,7 @@ async fn process_code_task(
         }
         Ok(Ok(Err(e))) => {
             let error = task_failure_json(&e, None);
-            if complete_task_with_retry_and_event(
+            if finish_task_with_event(
                 &db,
                 &stream_publisher,
                 &task_id,
@@ -7242,9 +7516,12 @@ async fn process_code_task(
                 Some(&error),
                 None,
                 Some(&worker_id),
+                true,
+                link_run_id,
             )
             .await
             {
+                terminal_persisted.store(true, Ordering::Release);
                 publish_task_alert(&db, org_id, env_id, &task_id, "task:failed", &error).await;
                 enqueue_committed_retry(&db, &task_queue, &task_id, &request).await;
             }
@@ -7252,7 +7529,7 @@ async fn process_code_task(
         }
         Ok(Err(e)) => {
             let error = task_failure_json(&format!("Task panicked: {}", e), None);
-            if complete_task_with_retry_and_event(
+            if finish_task_with_event(
                 &db,
                 &stream_publisher,
                 &task_id,
@@ -7264,9 +7541,12 @@ async fn process_code_task(
                 Some(&error),
                 None,
                 Some(&worker_id),
+                true,
+                link_run_id,
             )
             .await
             {
+                terminal_persisted.store(true, Ordering::Release);
                 publish_task_alert(&db, org_id, env_id, &task_id, "task:failed", &error).await;
                 enqueue_committed_retry(&db, &task_queue, &task_id, &request).await;
             }
@@ -7289,7 +7569,7 @@ async fn process_code_task(
             // rows, `complete_task_with_event` reports not-persisted, and the
             // alert + retry below are suppressed — the winning writer already
             // published its own event and retry.
-            if complete_task_with_retry_and_event(
+            if finish_task_with_event(
                 &db,
                 &stream_publisher,
                 &task_id,
@@ -7301,9 +7581,12 @@ async fn process_code_task(
                 Some(&error),
                 None,
                 Some(&worker_id),
+                true,
+                link_run_id,
             )
             .await
             {
+                terminal_persisted.store(true, Ordering::Release);
                 publish_task_alert(&db, org_id, env_id, &task_id, "task:failed", &error).await;
                 enqueue_committed_retry(&db, &task_queue, &task_id, &request).await;
             }
@@ -7656,6 +7939,7 @@ async fn persist_terminal_task(
 /// `retry_task_id` is `Some` where a failure may be retried under the task's
 /// `retry` policy: the write then goes through [`Task::complete_with_retry`],
 /// which commits the retry row (under this id) with the terminal state.
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 async fn persist_terminal_task_with_retry(
     db: &DatabasePool,
@@ -7668,11 +7952,44 @@ async fn persist_terminal_task_with_retry(
     attempt_timeout: std::time::Duration,
     max_attempts: usize,
 ) -> bool {
+    persist_terminal_task_with_retry_and_finalize(
+        db,
+        task_id,
+        status,
+        result,
+        duration_ms_override,
+        fence_worker,
+        retry_task_id,
+        None,
+        attempt_timeout,
+        max_attempts,
+    )
+    .await
+    .0
+}
+
+/// Returns `(persisted, finalized_duration)` where `finalized_duration` is
+/// `Some(duration_ms)` when Postgres folded timing finalization into the
+/// terminal `UPDATE task` itself (so the caller can skip `finalize_task_timing`).
+#[allow(clippy::too_many_arguments)]
+async fn persist_terminal_task_with_retry_and_finalize(
+    db: &DatabasePool,
+    task_id: &Uuid,
+    status: &TaskStatus,
+    result: Option<&serde_json::Value>,
+    duration_ms_override: Option<i64>,
+    fence_worker: Option<&str>,
+    retry_task_id: Option<&Uuid>,
+    link_run_id: Option<&Uuid>,
+    attempt_timeout: std::time::Duration,
+    max_attempts: usize,
+) -> (bool, Option<Option<i64>>) {
     let mut persisted = false;
+    let mut finalized_duration: Option<Option<i64>> = None;
     for attempt in 1..=max_attempts {
         let write = async {
             match retry_task_id {
-                Some(retry_task_id) => Task::complete_with_retry(
+                Some(retry_task_id) => Task::complete_with_retry_and_finalize(
                     db,
                     task_id,
                     status,
@@ -7680,9 +7997,11 @@ async fn persist_terminal_task_with_retry(
                     duration_ms_override,
                     fence_worker,
                     retry_task_id,
+                    link_run_id,
+                    true,
                 )
                 .await
-                .map(|write| {
+                .map(|(write, duration)| {
                     if let Some(retry) = &write.retry {
                         tracing::info!(
                             task_id = %task_id,
@@ -7691,27 +8010,31 @@ async fn persist_terminal_task_with_retry(
                             "Committed the task's retry with its terminal failure"
                         );
                     }
-                    write.applied
+                    (write.applied, duration)
                 }),
-                None => {
-                    Task::complete(
-                        db,
-                        task_id,
-                        status,
-                        result,
-                        duration_ms_override,
-                        fence_worker,
-                    )
-                    .await
-                }
+                None => Task::complete_and_finalize(
+                    db,
+                    task_id,
+                    status,
+                    result,
+                    duration_ms_override,
+                    fence_worker,
+                    link_run_id,
+                )
+                .await
+                .map(|res| match res {
+                    Some(duration) => (true, duration),
+                    None => (false, None),
+                }),
             }
         };
         match tokio::time::timeout(attempt_timeout, write).await {
-            Ok(Ok(true)) => {
+            Ok(Ok((true, duration))) => {
                 persisted = true;
+                finalized_duration = duration;
                 break;
             }
-            Ok(Ok(false)) => {
+            Ok(Ok((false, _))) => {
                 // A zero-row update means another actor won the terminal-state
                 // race (most commonly cancellation), or — when fenced — that
                 // this worker no longer owns the row. Treat a replay of our
@@ -7740,7 +8063,7 @@ async fn persist_terminal_task_with_retry(
                                     fence_worker = fence,
                                     "Cancelled task transition fenced out; task ownership changed"
                                 );
-                                return false;
+                                return (false, None);
                             }
                             let unsettled_or_ours = match (task.result.as_ref(), result) {
                                 (None, _) => true,
@@ -7757,7 +8080,7 @@ async fn persist_terminal_task_with_retry(
                                 task_id = %task_id,
                                 "Cancelled task already settled by another actor; suppressing duplicate completion"
                             );
-                            return false;
+                            return (false, None);
                         }
                         // A matching terminal status is NOT proof our write
                         // landed: the zombie reaper also writes `failed`, and
@@ -7786,7 +8109,7 @@ async fn persist_terminal_task_with_retry(
                             requested_status = status.as_id(),
                             "Terminal task transition lost a race to a same-status write by another actor; suppressing duplicate completion"
                         );
-                        return false;
+                        return (false, None);
                     }
                     Ok(Ok(task))
                         if !matches!(
@@ -7801,7 +8124,7 @@ async fn persist_terminal_task_with_retry(
                             actual_status = task.task_status_id,
                             "Terminal task transition lost a race; suppressing stale completion"
                         );
-                        return false;
+                        return (false, None);
                     }
                     Ok(Ok(task)) => {
                         // Row still active. When fenced, a changed owner means
@@ -7817,7 +8140,7 @@ async fn persist_terminal_task_with_retry(
                                 fence_worker = fence,
                                 "Terminal task transition fenced out; task ownership changed while completing"
                             );
-                            return false;
+                            return (false, None);
                         }
                         tracing::warn!(
                             task_id = %task_id,
@@ -7868,7 +8191,7 @@ async fn persist_terminal_task_with_retry(
             tokio::time::sleep(std::time::Duration::from_millis(100 * attempt as u64)).await;
         }
     }
-    persisted
+    (persisted, finalized_duration)
 }
 
 /// Complete a task in the DB and emit a `task:complete` env event.
@@ -7918,6 +8241,7 @@ async fn complete_task_with_event(
         duration_ms_override,
         fence_worker,
         false,
+        None,
     )
     .await
 }
@@ -7957,6 +8281,7 @@ async fn complete_task_with_retry_and_event(
         duration_ms_override,
         fence_worker,
         true,
+        None,
     )
     .await
 }
@@ -7975,6 +8300,7 @@ async fn finish_task_with_event(
     duration_ms_override: Option<i64>,
     fence_worker: Option<&str>,
     commit_retry: bool,
+    link_run_id: Option<&Uuid>,
 ) -> bool {
     // Only the caller's own failure is retried: a success that has to be
     // stored as the oversized-result failure below is not. One id serves
@@ -7986,7 +8312,7 @@ async fn finish_task_with_event(
     // postcondition will withhold the queue ACK and release heartbeat ownership
     // so the zombie reaper can reconcile it.
     let result_size = result.map_or(0, serialized_json_len);
-    let persisted = persist_terminal_task_with_retry(
+    let (persisted, finalized_duration) = persist_terminal_task_with_retry_and_finalize(
         db,
         task_id,
         &status,
@@ -7994,6 +8320,7 @@ async fn finish_task_with_event(
         duration_ms_override,
         fence_worker,
         retry_task_id.as_ref(),
+        link_run_id,
         hot::blob::timeout_for_size(TASK_COMPLETION_DB_TIMEOUT, result_size),
         TASK_COMPLETION_ATTEMPTS,
     )
@@ -8010,11 +8337,9 @@ async fn finish_task_with_event(
                 None,
             )
         });
-    let (status, result, persisted) = match &oversized_failure {
-        Some(failure) => (
-            TaskStatus::Failed,
-            Some(failure),
-            persist_terminal_task_with_retry(
+    let (status, result, persisted, finalized_duration) = match &oversized_failure {
+        Some(failure) => {
+            let (persisted, duration) = persist_terminal_task_with_retry_and_finalize(
                 db,
                 task_id,
                 &TaskStatus::Failed,
@@ -8022,12 +8347,14 @@ async fn finish_task_with_event(
                 duration_ms_override,
                 fence_worker,
                 retry_task_id.as_ref(),
+                link_run_id,
                 TASK_COMPLETION_DB_TIMEOUT,
                 TASK_COMPLETION_ATTEMPTS,
             )
-            .await,
-        ),
-        None => (status, result, persisted),
+            .await;
+            (TaskStatus::Failed, Some(failure), persisted, duration)
+        }
+        None => (status, result, persisted, finalized_duration),
     };
     if !persisted {
         if let Some(retry_task_id) = &retry_task_id {
@@ -8040,13 +8367,13 @@ async fn finish_task_with_event(
         return false;
     }
 
-    // Finalize timing and read the row's duration_ms in a single scoped
-    // transaction (best-effort; null on timeout/error). For container tasks the
-    // row carries the billable execution-window snapshot persisted via
-    // `duration_ms_override` above, so the event reports the same window the
-    // user was billed for; for all other tasks it is the stop-start computation
-    // from `Task::complete`.
-    let duration_ms = finalize_task_timing(db, task_id).await;
+    // On PostgreSQL, `complete*_and_finalize` already merged timing and
+    // returned `duration_ms` in the single terminal `UPDATE task` above.
+    // Fall back to `finalize_task_timing` on SQLite or idempotent replays.
+    let duration_ms = match finalized_duration {
+        Some(duration_ms) => duration_ms,
+        None => finalize_task_timing(db, task_id).await,
+    };
 
     // Build error payload for the SSE event (only for non-success statuses)
     let error = match status {
@@ -8208,6 +8535,7 @@ async fn finish_container_setup(
         Some(0),
         fence_worker,
         commit_retry,
+        None,
     )
     .await;
     if !completed
@@ -10858,17 +11186,6 @@ fn ensure_docker_accessible(path: std::path::PathBuf) -> std::path::PathBuf {
 
     let _ = &path; // suppress unused warning on non-macOS
     path
-}
-
-fn create_emitter(
-    db: &DatabasePool,
-    blob_store: Option<Arc<hot::blob::BlobStore>>,
-) -> Option<Arc<dyn EngineEventEmitter>> {
-    let emitter = hot::lang::emitter::DatabaseEngineEventEmitter::new_with_pool_and_blob_store(
-        db.clone(),
-        blob_store,
-    );
-    Some(Arc::new(emitter))
 }
 
 fn create_event_publisher(

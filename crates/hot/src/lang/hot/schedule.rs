@@ -167,7 +167,7 @@ pub fn create_schedule(
     // and its features in a single block_on so the VM thread bridges to async
     // once instead of twice.
     let policy = crate::db::SchedulePolicy::from_conf(vm.get_conf());
-    let policy = match tokio::runtime::Handle::current().block_on(async {
+    let policy = match super::native_io::block_on_parked(async {
         let build = crate::db::Build::get_build(&db, &build_id)
             .await
             .map_err(|e| e.to_string())?;
@@ -202,7 +202,7 @@ pub fn create_schedule(
     };
 
     // Insert the schedule synchronously (use Handle::block_on since VM runs in spawn_blocking)
-    let result = tokio::runtime::Handle::current().block_on(async {
+    let result = super::native_io::block_on_parked(async {
         Schedule::insert_dynamic_schedule(
             &db,
             &schedule_id,
@@ -294,8 +294,9 @@ pub fn cancel_schedule(
             ));
         };
 
-        let result = tokio::runtime::Handle::current()
-            .block_on(async { Schedule::cancel_schedule_in_env(&db, &schedule_id, &env_id).await });
+        let result = super::native_io::block_on_parked(async {
+            Schedule::cancel_schedule_in_env(&db, &schedule_id, &env_id).await
+        });
 
         return match result {
             Ok(cancelled) => {
@@ -366,7 +367,7 @@ pub fn cancel_schedule(
             }
         };
 
-        let result = tokio::runtime::Handle::current().block_on(async {
+        let result = super::native_io::block_on_parked(async {
             Schedule::cancel_schedules_by_function(&db, &build_id, &ns, &var).await
         });
 
@@ -432,7 +433,7 @@ pub fn retire_schedule(
             "No database connection available - cannot cancel schedule",
         ));
     };
-    match tokio::runtime::Handle::current().block_on(Schedule::retire_dynamic_schedule(
+    match super::native_io::block_on_parked(Schedule::retire_dynamic_schedule(
         &db,
         &schedule_id,
         &build_id,

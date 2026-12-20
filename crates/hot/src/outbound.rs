@@ -32,7 +32,7 @@ fn bundled_root_certificates() -> &'static [reqwest::Certificate] {
     &ROOTS
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum DestinationPolicy {
     /// No restriction: trusted callers and development without isolation.
     AllowPrivate,
@@ -185,6 +185,66 @@ impl DestinationPolicy {
         }
     }
 
+    /// Validate an IP literal directly written in a URL. Domain names are
+    /// validated inside [`PolicyDnsResolver`] when opening a new TCP socket.
+    pub fn check_url_literal(&self, url: &Url) -> Result<(), String> {
+        let host = url
+            .host()
+            .ok_or_else(|| "outbound URL must include a host".to_string())?;
+        match host {
+            url::Host::Ipv4(ip) => self.check(None, ip.into()),
+            url::Host::Ipv6(ip) => self.check(None, ip.into()),
+            url::Host::Domain(_) => Ok(()),
+        }
+    }
+
+    /// Return a pooled `reqwest::Client` configured for this policy and
+    /// optional idle `read_timeout`. Keepalive connections reuse TLS sessions
+    /// and HTTP/2 streams across `::hot::http/request` calls while still
+    /// enforcing destination rules via [`PolicyDnsResolver`] on every new DNS
+    /// lookup (and [`Self::check_url_literal`] for IP literals).
+    pub fn pooled_http_client(
+        &self,
+        idle_read_timeout: Option<Duration>,
+    ) -> Result<reqwest::Client, String> {
+        const MAX_CACHED_CLIENTS: usize = 64;
+        type ClientKey = (DestinationPolicy, Option<Duration>);
+        static CLIENTS: LazyLock<
+            parking_lot::Mutex<std::collections::HashMap<ClientKey, reqwest::Client>>,
+        > = LazyLock::new(|| parking_lot::Mutex::new(std::collections::HashMap::new()));
+
+        let key = (self.clone(), idle_read_timeout);
+        if let Some(client) = CLIENTS.lock().get(&key).cloned() {
+            return Ok(client);
+        }
+
+        let mut builder = client_builder()
+            .connect_timeout(Duration::from_secs(30))
+            .redirect(reqwest::redirect::Policy::none());
+        if let Some(read_timeout) = idle_read_timeout {
+            builder = builder.read_timeout(read_timeout);
+        }
+        if let Some(proxy) = self.egress_proxy() {
+            let proxy = reqwest::Proxy::all(proxy.as_str())
+                .map_err(|e| format!("invalid egress proxy: {e}"))?;
+            builder = builder.proxy(proxy);
+        } else {
+            if self.restricts_destinations() {
+                builder = builder.no_proxy();
+            }
+            builder = builder.dns_resolver(Arc::new(PolicyDnsResolver(self.clone())));
+        }
+        let client = builder
+            .build()
+            .map_err(|e| format!("client setup failed: {e}"))?;
+
+        let mut cache = CLIENTS.lock();
+        if cache.len() >= MAX_CACHED_CLIENTS && !cache.contains_key(&key) {
+            cache.clear();
+        }
+        Ok(cache.entry(key).or_insert(client).clone())
+    }
+
     /// Point a client at `url` safely: through the egress proxy when one is
     /// configured, otherwise pinned to addresses validated just now, which
     /// closes DNS-rebinding gaps.
@@ -224,12 +284,29 @@ impl DestinationPolicy {
     }
 }
 
+struct PolicyDnsResolver(DestinationPolicy);
+
+impl reqwest::dns::Resolve for PolicyDnsResolver {
+    fn resolve(&self, name: reqwest::dns::Name) -> reqwest::dns::Resolving {
+        let policy = self.0.clone();
+        let host = name.as_str().to_string();
+        Box::pin(async move {
+            let addrs = policy
+                .resolve_host(&host, 0)
+                .await
+                .map_err(|e| -> Box<dyn std::error::Error + Send + Sync> { e.into() })?;
+            let iter: reqwest::dns::Addrs = Box::new(addrs.into_iter());
+            Ok(iter)
+        })
+    }
+}
+
 /// Operator rules for user code that may reach private destinations:
 /// `network.allow-cidrs`, `network.allow-hosts`, and `network.deny-cidrs`.
 /// Each takes a list or a comma-separated string. The legacy
 /// `network.allow-private = true` allows every private address. None of them
 /// can reach the [fixed deny set](is_always_denied).
-#[derive(Debug, Default, PartialEq, Eq)]
+#[derive(Debug, Default, PartialEq, Eq, Hash)]
 pub struct OutboundRules {
     allow_cidrs: Vec<IpNet>,
     /// Exact names, or `*.example.internal` for any subdomain.

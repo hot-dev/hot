@@ -110,9 +110,9 @@ pub fn alert(vm: &mut crate::lang::runtime::vm::VirtualMachine, args: &[Val]) ->
         }
     };
 
-    // Publish the alert using the database function. Hot VM host functions run
-    // in a blocking context, so use `Handle::block_on` directly.
-    let result = tokio::runtime::Handle::current().block_on(async {
+    // Publish the alert using the database function. Park the CPU RunSlot
+    // while waiting on Postgres so other ready VMs can run.
+    let result = super::native_io::block_on_parked(async {
         crate::db::alert::publish_alert(&db, &org_id, &env_id, &channel, &data).await
     });
 

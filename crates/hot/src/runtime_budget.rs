@@ -109,6 +109,25 @@ pub fn derive_task_code_concurrency(conf: &Val, requested: usize) -> DerivedConc
     let memory_limit_mb = Some(ceiling_mb);
     let memory_limit = Some(code_share_mb.checked_div(vm_memory_mb).unwrap_or(1).max(1) as usize);
 
+    // Match `derive_worker_vm_concurrency`: an explicit `task.code-max-concurrent`
+    // allows I/O-bound workloads to exceed `cpu_limit` (bounded by memory), while
+    // `RunSlots` continues to cap active CPU execution at `cpu_limit`.
+    if let Some(explicit) = configured_usize(conf, "task.code-max-concurrent") {
+        let mut resolved = explicit;
+        if let Some(memory_limit) = memory_limit {
+            resolved = resolved.min(memory_limit);
+        }
+        return DerivedConcurrency {
+            requested: explicit,
+            resolved: resolved.max(1),
+            cpu_limit,
+            memory_limit,
+            memory_limit_mb,
+            explicit: true,
+            shared_process,
+        };
+    }
+
     let mut resolved = requested.min(cpu_limit);
     if let Some(memory_limit) = memory_limit {
         resolved = resolved.min(memory_limit);
@@ -343,7 +362,7 @@ fn configured_nonneg_u32(conf: &Val, path: &str) -> Option<u32> {
     }
 }
 
-fn effective_cpu_parallelism(shared_process: bool) -> usize {
+pub fn effective_cpu_parallelism(shared_process: bool) -> usize {
     let cpus = cgroup_cpu_quota()
         .unwrap_or_else(|| {
             std::thread::available_parallelism()

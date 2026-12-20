@@ -142,7 +142,9 @@ impl Org {
             }
         };
 
-        ORG_CACHE.insert(*org_id, org.clone());
+        if matches!(db, crate::db::DatabasePool::Sqlite(_)) {
+            ORG_CACHE.insert(*org_id, org.clone());
+        }
         Ok(org)
     }
 
