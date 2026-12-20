@@ -215,12 +215,22 @@ impl DestinationPolicy {
         idle_read_timeout: Option<Duration>,
     ) -> Result<reqwest::Client, String> {
         const MAX_CACHED_CLIENTS: usize = 64;
-        type ClientKey = (DestinationPolicy, Option<Duration>);
+        // Key by Tokio runtime ID as well so sequential runtimes in the same
+        // process (e.g., tests or embedded invocations) never reuse a hyper
+        // pool whose background tasks were bound to a shut-down runtime.
+        type ClientKey = (
+            Option<tokio::runtime::Id>,
+            DestinationPolicy,
+            Option<Duration>,
+        );
         static CLIENTS: LazyLock<
             parking_lot::Mutex<std::collections::HashMap<ClientKey, reqwest::Client>>,
         > = LazyLock::new(|| parking_lot::Mutex::new(std::collections::HashMap::new()));
 
-        let key = (self.clone(), idle_read_timeout);
+        let runtime_id = tokio::runtime::Handle::try_current()
+            .ok()
+            .map(|handle| handle.id());
+        let key = (runtime_id, self.clone(), idle_read_timeout);
         if let Some(client) = CLIENTS.lock().get(&key).cloned() {
             return Ok(client);
         }
@@ -880,5 +890,75 @@ mod tests {
             })),
             DestinationPolicy::PublicOnly
         );
+    }
+
+    #[test]
+    fn pooled_http_client_isolates_pools_across_tokio_runtimes() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let make_rt = || {
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap()
+        };
+
+        // Run a request on runtime 1, then drop runtime 1 completely so any
+        // pool task tied to runtime 1 is terminated.
+        let rt1 = make_rt();
+        rt1.block_on(async {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let server = tokio::spawn(async move {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let mut buf = [0u8; 512];
+                let _ = socket.read(&mut buf).await;
+                let _ = socket
+                    .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok")
+                    .await;
+            });
+            let client = DestinationPolicy::AllowPrivate
+                .pooled_http_client(None)
+                .unwrap();
+            let body = client
+                .get(format!("http://{addr}/"))
+                .send()
+                .await
+                .unwrap()
+                .text()
+                .await
+                .unwrap();
+            assert_eq!(body, "ok");
+            server.await.unwrap();
+        });
+        drop(rt1);
+
+        // Runtime 2 must receive a fresh pooled client bound to runtime 2.
+        let rt2 = make_rt();
+        rt2.block_on(async {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let server = tokio::spawn(async move {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let mut buf = [0u8; 512];
+                let _ = socket.read(&mut buf).await;
+                let _ = socket
+                    .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok")
+                    .await;
+            });
+            let client = DestinationPolicy::AllowPrivate
+                .pooled_http_client(None)
+                .unwrap();
+            let body = client
+                .get(format!("http://{addr}/"))
+                .send()
+                .await
+                .unwrap()
+                .text()
+                .await
+                .unwrap();
+            assert_eq!(body, "ok");
+            server.await.unwrap();
+        });
     }
 }

@@ -339,7 +339,9 @@ pub async fn try_acquire_account_request_redis(
         Cluster(::redis::cluster_async::ClusterConnection),
     }
 
-    type CacheKey = (String, bool);
+    // Key by Tokio runtime ID so sequential runtimes in the same process never
+    // reuse a multiplexed connection whose I/O driver died with an earlier runtime.
+    type CacheKey = (Option<tokio::runtime::Id>, String, bool);
     static NEXT_GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
     static CONNS: std::sync::LazyLock<
         tokio::sync::Mutex<std::collections::HashMap<CacheKey, (u64, RateLimitConn)>>,
@@ -363,7 +365,10 @@ pub async fn try_acquire_account_request_redis(
     const RATE_LIMIT_CMD_TIMEOUT: Duration = Duration::from_millis(500);
 
     let use_cluster = cluster || is_cluster_uri(uri);
-    let cache_key = (uri.to_string(), use_cluster);
+    let runtime_id = tokio::runtime::Handle::try_current()
+        .ok()
+        .map(|handle| handle.id());
+    let cache_key = (runtime_id, uri.to_string(), use_cluster);
     let cached = {
         let guard = CONNS.lock().await;
         guard.get(&cache_key).cloned()
