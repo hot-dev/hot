@@ -307,6 +307,11 @@ async fn publish_event_to_queue_returning_stored(
             }
         }
         Err((status, Json(mut body))) => {
+            tracing::error!(
+                %event_id,
+                error = %body.error.message,
+                "Failed to confirm enqueue for unnamed event; withdrawing outbox packet"
+            );
             // Stop automatic replay but allow an explicit retry. A lost broker
             // acknowledgment can mean the original is already running, so give
             // the caller the same ID for the worker's deduplication check.
