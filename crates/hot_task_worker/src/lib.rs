@@ -7253,6 +7253,7 @@ async fn process_code_task(
             )
             .await
             {
+                terminal_persisted.store(true, Ordering::Release);
                 publish_task_alert(
                     &db,
                     org_id,
@@ -7291,6 +7292,7 @@ async fn process_code_task(
             )
             .await
             {
+                terminal_persisted.store(true, Ordering::Release);
                 publish_task_alert(&db, org_id, env_id, &task_id, "task:failed", &timeout_err)
                     .await;
                 enqueue_committed_retry(&db, &task_queue, &task_id, &request).await;
