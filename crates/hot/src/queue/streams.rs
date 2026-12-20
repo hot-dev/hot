@@ -1726,55 +1726,25 @@ impl<T> RedisStreamQueue<T> {
         self
     }
 
-    /// Unregister this consumer from the group on graceful shutdown.
-    ///
-    /// XGROUP DELCONSUMER does not release the consumer's pending messages to
-    /// the group: it discards its PEL entries, so those messages are never
-    /// redelivered or reclaimed (XAUTOCLAIM only sees pending entries). Call
-    /// this only once `consumer_has_pending()` is false.
+    /// Only unregister an empty consumer. A cancelled blocking read or an
+    /// in-progress reclaim can add a delivery after the last pending check.
+    /// Check and delete in one Redis script so DELCONSUMER cannot discard it.
     pub async fn unregister_consumer(&self) -> Result<(), StreamsQueueError> {
         let mut conn = self.get_connection().await?;
-
-        let result: Result<i64, _> = redis::from_redis_value_ref(
-            &conn
-                .cmd(
-                    &redis::cmd("XGROUP")
-                        .arg("DELCONSUMER")
-                        .arg(&self.stream_name)
-                        .arg(&self.consumer_group)
-                        .arg(&self.consumer_name)
-                        .clone(),
-                )
-                .await?,
+        let mut invocation = DELETE_STALE_CONSUMER_SCRIPT.prepare_invoke();
+        invocation
+            .key(&self.stream_name)
+            .arg(&self.consumer_group)
+            .arg(&self.consumer_name)
+            .arg(-1) // On shutdown any idle time qualifies, including zero.
+            .arg(-1);
+        let deleted: i64 = redis::from_redis_value_ref(&conn.invoke_script(&invocation).await?)?;
+        tracing::debug!(
+            consumer = %self.consumer_name,
+            stream = %self.stream_name,
+            deleted = deleted == 1,
+            "Finished Redis consumer shutdown"
         );
-
-        match result {
-            Ok(discarded) => {
-                if discarded > 0 {
-                    tracing::warn!(
-                        "Unregistered consumer {} from {} (discarded {} pending messages)",
-                        self.consumer_name,
-                        self.stream_name,
-                        discarded,
-                    );
-                } else {
-                    tracing::debug!(
-                        "Unregistered consumer {} from {}",
-                        self.consumer_name,
-                        self.stream_name,
-                    );
-                }
-            }
-            Err(e) => {
-                tracing::warn!(
-                    "Failed to unregister consumer {} from {}: {}",
-                    self.consumer_name,
-                    self.stream_name,
-                    e,
-                );
-            }
-        }
-
         Ok(())
     }
 
@@ -7061,6 +7031,45 @@ mod tests {
             Some(delivered)
         );
 
+        cleanup(&client, &queue_name).await;
+    }
+
+    #[tokio::test]
+    async fn unregister_consumer_preserves_a_delivery_after_the_last_pending_check() {
+        let Some(client) = try_client().await else {
+            eprintln!("skipping: Redis not available");
+            return;
+        };
+        let queue_name = format!("test_stream_unregister_{}", Uuid::new_v4());
+        let stream = format!("{{{}}}", queue_name);
+        let queue = RedisStreamQueue::<i64>::new(client.clone(), queue_name.clone());
+        queue.ensure_consumer_group().await.unwrap();
+        assert!(!queue.consumer_has_pending().await.unwrap());
+
+        // A previously issued read completes before the shutdown command.
+        queue.enqueue(7).await.unwrap();
+        let lease = queue.claim_now().await.unwrap().unwrap();
+        queue.unregister_consumer().await.unwrap();
+        assert!(queue.consumer_has_pending().await.unwrap());
+        assert_eq!(
+            lease.process(|n| async move { Ok(n) }).await.unwrap(),
+            Some(7)
+        );
+
+        queue.unregister_consumer().await.unwrap();
+        let consumers = admin_cmd(
+            &client,
+            redis::cmd("XINFO")
+                .arg("CONSUMERS")
+                .arg(&stream)
+                .arg(DEFAULT_CONSUMER_GROUP),
+        )
+        .await;
+        assert!(
+            redis::from_redis_value_ref::<Vec<redis::Value>>(&consumers)
+                .unwrap()
+                .is_empty()
+        );
         cleanup(&client, &queue_name).await;
     }
 

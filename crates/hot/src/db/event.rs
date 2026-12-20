@@ -1275,6 +1275,39 @@ impl Event {
         Ok(())
     }
 
+    /// Stop automatic recovery after reporting a failed API publish. An
+    /// expired, non-null lease with no payload is the same state as a failed
+    /// named publish: a caller can still claim it by ID. Never undo a worker's
+    /// settlement or withdraw a packet already claimed by another publisher.
+    pub async fn withdraw_enqueue(
+        db: &crate::db::DatabasePool,
+        event_id: &Uuid,
+        original_lease: DateTime<Utc>,
+    ) -> Result<(), EventError> {
+        const SQL: &str = "UPDATE event SET enqueue_payload = NULL, enqueue_leased_until = $1
+            WHERE event_id = $2 AND enqueue_leased_until = $3 AND enqueue_payload IS NOT NULL";
+        let now = Utc::now();
+        match db {
+            crate::db::DatabasePool::Postgres(pool) => {
+                sqlx::query(SQL)
+                    .bind(now)
+                    .bind(event_id)
+                    .bind(original_lease)
+                    .execute(pool)
+                    .await?;
+            }
+            crate::db::DatabasePool::Sqlite(pool) => {
+                sqlx::query(SQL)
+                    .bind(now)
+                    .bind(event_id)
+                    .bind(original_lease)
+                    .execute(pool)
+                    .await?;
+            }
+        }
+        Ok(())
+    }
+
     /// End a lease whose enqueue failed, so a resend need not wait it out.
     pub async fn release_enqueue(
         db: &crate::db::DatabasePool,
@@ -1590,6 +1623,57 @@ mod tests {
         // A settled event stays settled.
         Event::release_enqueue(&db, &event_id, now).await.unwrap();
         assert_eq!(claim(now).await.unwrap(), EnqueueClaim::Settled);
+    }
+
+    #[tokio::test]
+    async fn late_withdrawal_cannot_revoke_another_claim_or_reopen_a_settled_event() {
+        let db = crate::db::test_db().await;
+        let data = crate::db::insert_test_data(&db).await.unwrap();
+        let id = Uuid::now_v7();
+        let now = Utc::now();
+        let original = now + Duration::minutes(2);
+        let next = original + Duration::minutes(2);
+        let payload = serde_json::json!({"pending": true});
+        Event::insert_event_with_outbox_returning_stored(
+            &db,
+            &id,
+            &data.env_id,
+            &data.stream_id,
+            "order:created",
+            &serde_json::json!({}),
+            now,
+            &data.user_id,
+            None,
+            original,
+            &payload,
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(
+            Event::claim_enqueue(&db, &id, original, next)
+                .await
+                .unwrap(),
+            EnqueueClaim::Claimed
+        );
+        Event::withdraw_enqueue(&db, &id, original).await.unwrap();
+        assert_eq!(
+            Event::enqueue_payload(&db, &id).await.unwrap(),
+            Some(payload)
+        );
+        assert_eq!(
+            Event::claim_enqueue(&db, &id, original, next)
+                .await
+                .unwrap(),
+            EnqueueClaim::Held
+        );
+
+        Event::finish_enqueue(&db, &id).await.unwrap();
+        Event::withdraw_enqueue(&db, &id, next).await.unwrap();
+        assert_eq!(
+            Event::claim_enqueue(&db, &id, next, next).await.unwrap(),
+            EnqueueClaim::Settled
+        );
     }
 
     #[tokio::test]

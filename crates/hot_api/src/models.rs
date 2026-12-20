@@ -48,6 +48,10 @@ pub struct ApiError {
     pub request_id: Uuid,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub retry_after: Option<u64>,
+    /// If publication could not be confirmed, retry POST /v1/events with
+    /// this event_id and the original event type, data and stream.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub event_id: Option<Uuid>,
 }
 
 // ============================================================================
@@ -380,6 +384,7 @@ impl ApiErrorResponse {
                 message: message.into(),
                 request_id: Uuid::new_v4(),
                 retry_after: None,
+                event_id: None,
             },
         }
     }

@@ -258,6 +258,7 @@ async fn publish_event_to_queue_returning_stored(
         DatabasePool::Postgres(pool) => Some(outbox_settlement_db(pool).map_err(internal_error)?),
         DatabasePool::Sqlite(_) => None,
     };
+    let lease = enqueue_lease_end(event_time);
     let (stored_event_time, created_at, stored_event_data) =
         Event::insert_event_with_outbox_returning_stored(
             db,
@@ -269,7 +270,7 @@ async fn publish_event_to_queue_returning_stored(
             event_time,
             &actor_user_id,
             access_id.as_ref(),
-            enqueue_lease_end(event_time),
+            lease,
             &outbox_payload,
         )
         .await
@@ -305,18 +306,19 @@ async fn publish_event_to_queue_returning_stored(
                 }
             }
         }
-        Err(error) => {
-            // The caller is told the publish failed and may publish again,
-            // under a new id, so this event must not be delivered later as
-            // well: withdraw its outbox packet. The outbox still covers a
-            // process that dies between the commit and the enqueue.
-            if let Err(settle_err) = Event::finish_enqueue(db, &event_id).await {
+        Err((status, Json(mut body))) => {
+            // Stop automatic replay but allow an explicit retry. A lost broker
+            // acknowledgment can mean the original is already running, so give
+            // the caller the same ID for the worker's deduplication check.
+            if let Err(settle_err) = Event::withdraw_enqueue(db, &event_id, lease).await {
                 tracing::warn!(
                     %event_id,
                     "Could not withdraw unnamed event's outbox packet after enqueue failure; outbox recovery may still enqueue it: {settle_err}"
                 );
             }
-            return Err(error);
+            body.error.event_id = Some(event_id);
+            body.error.message = "Event delivery could not be confirmed. Retry POST /v1/events with the same payload and the returned event_id.".into();
+            return Err((status, Json(body)));
         }
     }
 
@@ -1471,7 +1473,7 @@ mod tests {
         // failed and may publish again under a new id, so the outbox packet
         // is withdrawn and the sweeper has nothing to deliver a second time.
         let down = FlakyQueue::failing(1 + hot::queue::PUBLISH_RETRY_DELAYS.len());
-        let (status, _) = publish_as(&api_key, &down, &db, &req)
+        let (status, Json(body)) = publish_as(&api_key, &down, &db, &req)
             .await
             .expect_err("queue is down");
         assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
@@ -1488,6 +1490,27 @@ mod tests {
             due.is_empty(),
             "a failed unnamed publish is not delivered later"
         );
+
+        let id = body
+            .error
+            .event_id
+            .expect("return the generated ID for retry");
+        assert_eq!(
+            serde_json::to_value(&body).unwrap()["error"]["event_id"],
+            id.to_string()
+        );
+        let resend = named_publish(id);
+        assert_eq!(publish_as(&api_key, &down, &db, &resend).await.unwrap(), id);
+        assert_eq!(queued_ids(&down), vec![id]);
+        let message = down.messages.lock().unwrap()[0].clone();
+        assert!(
+            hot::lang::event::EventMessage::try_from(message)
+                .unwrap()
+                .may_repeat()
+        );
+        assert_eq!(enqueue_lease(&db, id).await, None);
+        publish_as(&api_key, &down, &db, &resend).await.unwrap();
+        assert_eq!(queued_ids(&down), vec![id], "a settled retry is idempotent");
     }
 
     /// The caller reused an id for something else. Answering as the first

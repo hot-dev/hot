@@ -708,6 +708,18 @@ where
     tokio::time::timeout_at(deadline, setup).await
 }
 
+/// Tokio polls the acquisition before the timer. Both can be ready by the
+/// time the worker is scheduled again, so check the clock with the slot held.
+async fn acquire_code_cpu_slot(
+    slots: &hot::run_slots::RunSlots,
+    deadline: tokio::time::Instant,
+) -> Option<hot::run_slots::RunSlot> {
+    tokio::time::timeout_at(deadline, slots.acquire())
+        .await
+        .ok()
+        .filter(|_| tokio::time::Instant::now() < deadline)
+}
+
 async fn await_data_volume_create<F>(
     timeout: std::time::Duration,
     create: F,
@@ -6898,15 +6910,18 @@ async fn process_code_task(
         let embedding_provider = execution_services.embedding_provider();
         let file_storage = execution_services.file_storage().await;
 
+        let trace_calls =
+            hot::db::features::Features::call_tracing_for_org_cached(&db, &durable_org_id).await;
         Ok::<_, String>((
             cached,
             blocking_execution_permit,
             store,
             embedding_provider,
             file_storage,
+            trace_calls,
         ))
     };
-    let (cached, blocking_execution_permit, store, embedding_provider, file_storage) =
+    let (cached, blocking_execution_permit, store, embedding_provider, file_storage, trace_calls) =
         match await_claimed_task_deadline(task_deadline, setup).await {
             Ok(Ok(setup)) => setup,
             Ok(Err(error_message)) => {
@@ -7197,16 +7212,9 @@ async fn process_code_task(
         )
         .ok()
         .map(|duration| chrono::Utc::now() + duration),
-        // Set below from the org's `call_tracing` feature.
-        trace_calls: true,
+        trace_calls,
     }
     .with_retry_config(&retry_config);
-    let execution_context = match org_id {
-        Some(org_id) => execution_context.with_trace_calls(
-            hot::db::features::Features::call_tracing_for_org_cached(&db, &org_id).await,
-        ),
-        None => execution_context,
-    };
 
     let origin_run_id = execution_context.origin_run_id;
 
@@ -7228,12 +7236,7 @@ async fn process_code_task(
     let run_slot_permit = match tokio::select! {
         biased;
         _ = cancel_notify.notified() => Err(true),
-        permit = tokio::time::timeout_at(task_deadline, code_run_slots.acquire()) => {
-            match permit {
-                Ok(permit) => Ok(permit),
-                Err(_) => Err(false),
-            }
-        }
+        permit = acquire_code_cpu_slot(&code_run_slots, task_deadline) => permit.ok_or(false),
     } {
         Ok(permit) => permit,
         Err(true) => {
@@ -7310,8 +7313,17 @@ async fn process_code_task(
     let workload_started_at = chrono::Utc::now();
     let (execution_complete, _execution_watch) =
         hot::execution_watchdog::tasks().execution(org_id, task_id);
+    // The blocking thread and the async timeout/cancellation path must agree
+    // on whether a run started, even if the JoinHandle is dropped first.
+    let vm_started = Arc::new(std::sync::OnceLock::new());
+    let start = Arc::clone(&vm_started);
     let task_handle = tokio::task::spawn_blocking(move || {
         let _execution_complete = execution_complete;
+        // The blocking pool can queue the closure past the deadline even
+        // after a timely slot acquisition. Never enter the VM in that case.
+        if !*start.get_or_init(|| tokio::time::Instant::now() < task_deadline) {
+            return None;
+        }
         let _pre_admitted =
             hot::lang::runtime::vm::enter_pre_admitted_execution(durable_org_id, env_id, run_id);
         let _run_slot_scope = hot::run_slots::enter_run_slot(Some(run_slot_handle));
@@ -7375,7 +7387,7 @@ async fn process_code_task(
                 Ok(panic.to_failure_val())
             }
         };
-        result.and_then(|value| {
+        Some(result.and_then(|value| {
             value.check_shape("task result")?;
             match classify_task_terminal_result(&value) {
                 Some((status, json, alert)) => Ok((Some((status, alert)), json)),
@@ -7383,7 +7395,7 @@ async fn process_code_task(
                     .to_checked_json("task result")
                     .map(|json| (None, json)),
             }
-        })
+        }))
     });
     // Timing is diagnostic; do not delay arming the claim-anchored execution
     // timeout behind its DB write. The write has its own short ceiling.
@@ -7402,25 +7414,44 @@ async fn process_code_task(
         .await;
     });
 
+    let ensure_run = async {
+        // A timeout or cancellation before the blocking thread starts closes
+        // the gate without creating a placeholder for a nonexistent run.
+        if !*vm_started.get_or_init(|| false) {
+            return false;
+        }
+        // The database writer may still be committing run:start.
+        match hot::db::run::Run::ensure_run_exists(
+            &db,
+            &run_id,
+            &env_id,
+            &stream_id,
+            Some(&build_id),
+            hot::db::run::RunType::Task.as_id(),
+            origin_run_id.as_ref(),
+            &user_id.unwrap_or(Uuid::nil()),
+            None,
+        )
+        .await
+        {
+            Ok(()) => true,
+            Err(e) => {
+                tracing::warn!(task_id = %task_id, run_id = %run_id, "Failed to ensure task run exists: {}", e);
+                false
+            }
+        }
+    };
+
     let execution_result = tokio::select! {
-        result = await_claimed_task_deadline(task_deadline, task_handle) => result,
+        // An expired wait and a blocking thread that never entered the VM
+        // both use the normal timeout and retry path.
+        result = await_claimed_task_deadline(task_deadline, task_handle) => result.ok().and_then(Result::transpose),
         _ = cancel_notify.notified() => {
             drop(run_slot_permit);
             tracing::info!(task_id = %task_id, "Task cancelled via $cancel message — signalling VM");
             vm_cancel_token.store(true, std::sync::atomic::Ordering::Relaxed);
             let cancellation = task_cancellation_json("Task cancelled via $cancel message", None);
-            let run_ensured = match hot::db::run::Run::ensure_run_exists(
-                &db, &run_id, &env_id, &stream_id, Some(&build_id),
-                hot::db::run::RunType::Task.as_id(), origin_run_id.as_ref(),
-                &user_id.unwrap_or(Uuid::nil()), None,
-            ).await {
-                Ok(()) => true,
-                Err(e) => {
-                    tracing::warn!(task_id = %task_id, run_id = %run_id, "Failed to ensure task run exists: {}", e);
-                    false
-                }
-            };
-            let link_run_id = run_ensured.then_some(&run_id);
+            let link_run_id = ensure_run.await.then_some(&run_id);
             if finish_task_with_event(&db, &stream_publisher, &task_id, env_id, stream_id, &function_name, &task_type, TaskStatus::Cancelled, Some(&cancellation), None, Some(&worker_id), false, link_run_id).await {
                 terminal_persisted.store(true, Ordering::Release);
                 publish_task_alert(&db, org_id, env_id, &task_id, "task:cancelled", &cancellation).await;
@@ -7435,32 +7466,15 @@ async fn process_code_task(
     drop(inbox_tx);
     inbox_forwarder.abort();
 
-    // Ensure the task's execution run row exists before linking.
-    // The DatabaseWriter is async, so run:start may not be committed yet.
-    let run_ensured = match hot::db::run::Run::ensure_run_exists(
-        &db,
-        &run_id,
-        &env_id,
-        &stream_id,
-        Some(&build_id),
-        hot::db::run::RunType::Task.as_id(),
-        origin_run_id.as_ref(),
-        &user_id.unwrap_or(Uuid::nil()),
-        None,
-    )
-    .await
-    {
-        Ok(()) => true,
-        Err(e) => {
-            tracing::warn!(task_id = %task_id, run_id = %run_id, "Failed to ensure task run exists: {}", e);
-            false
-        }
-    };
-
-    let link_run_id = run_ensured.then_some(&run_id);
+    if execution_result.is_none() {
+        // Signal the VM before waiting on database I/O. Dropping its handle
+        // alone does not stop a running blocking thread.
+        vm_cancel_token.store(true, Ordering::Relaxed);
+    }
+    let link_run_id = ensure_run.await.then_some(&run_id);
 
     match execution_result {
-        Ok(Ok(Ok((terminal, result_json)))) => {
+        Some(Ok(Ok((terminal, result_json)))) => {
             if let Some((status, alert_name)) = terminal {
                 if finish_task_with_event(
                     &db,
@@ -7573,7 +7587,7 @@ async fn process_code_task(
                 }
             }
         }
-        Ok(Ok(Err(e))) => {
+        Some(Ok(Err(e))) => {
             let error = task_failure_json(&e, None);
             if finish_task_with_event(
                 &db,
@@ -7598,7 +7612,7 @@ async fn process_code_task(
             }
             tracing::error!(task_id = %task_id, "Task execution error: {}", e);
         }
-        Ok(Err(e)) => {
+        Some(Err(e)) => {
             let error = task_failure_json(&format!("Task panicked: {}", e), None);
             if finish_task_with_event(
                 &db,
@@ -7623,17 +7637,7 @@ async fn process_code_task(
             }
             tracing::error!(task_id = %task_id, "Task panicked: {}", e);
         }
-        Err(_) => {
-            // Signal the VM to exit at its next cooperative cancellation point.
-            // `tokio::time::timeout` only drops the JoinHandle future; the
-            // underlying `spawn_blocking` thread keeps running until the
-            // closure returns. The VM polls this token between bytecode ops,
-            // so for any cooperative task this is enough to free the blocking
-            // thread shortly after the timeout fires. A non-cooperative task
-            // (native blocking IO, infinite tight loop) will still leak the
-            // thread — see `kill_orphan_thread_after_timeout` follow-up.
-            vm_cancel_token.store(true, std::sync::atomic::Ordering::Relaxed);
-
+        None => {
             let error = task_failure_json("Task timed out", None);
             // Fenced with this worker's id: if the zombie reaper (or any other
             // actor) already made the row terminal, this write affects zero
@@ -15331,6 +15335,32 @@ flaky fn (args: Any): Map {
         assert!(
             !bounded_cleanup(std::time::Duration::from_millis(20), cleanup).await,
             "a wedged runtime cleanup must return control at its own deadline"
+        );
+    }
+
+    #[tokio::test]
+    async fn expired_cpu_slot_wait_cannot_start_a_vm_or_keep_a_permit() {
+        use tokio::time::{Duration, Instant};
+        let slots = hot::run_slots::RunSlots::new(1);
+        let held = slots.acquire().await;
+        let deadline = Instant::now() + Duration::from_millis(10);
+        let waiter = acquire_code_cpu_slot(&slots, deadline);
+        tokio::pin!(waiter);
+        tokio::select! {
+            biased;
+            _ = &mut waiter => panic!("the only CPU slot is held"),
+            _ = std::future::ready(()) => {}
+        }
+        // Do not poll the waiter until both the timer and permit are ready.
+        tokio::time::sleep_until(deadline).await;
+        drop(held);
+        assert!(waiter.await.is_none());
+        assert_eq!(slots.available(), 1);
+        assert!(acquire_code_cpu_slot(&slots, deadline).await.is_none());
+        assert!(
+            acquire_code_cpu_slot(&slots, Instant::now() + Duration::from_secs(1))
+                .await
+                .is_some()
         );
     }
 
