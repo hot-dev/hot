@@ -8,7 +8,7 @@
 //! subscription is not missed, and again every two seconds, so a message lost
 //! with a pub/sub connection still stops the container.
 
-use hot::db::{DatabasePool, Task, TaskStatus};
+use hot::db::{DatabasePool, Task};
 use hot::stream::{StreamEvent, StreamNext, StreamPubSub, StreamSubscriberFactory};
 use std::sync::Arc;
 use tokio::sync::watch;
@@ -112,8 +112,8 @@ fn is_cancel_message(payload: &serde_json::Value) -> bool {
 /// Whether the task's row says it was cancelled. A read that fails says no.
 pub(crate) async fn row_is_cancelled(db: &DatabasePool, task_id: &Uuid) -> bool {
     matches!(
-        tokio::time::timeout(super::DB_CALL_TIMEOUT, Task::get(db, task_id)).await,
-        Ok(Ok(task)) if task.task_status_id == TaskStatus::Cancelled.as_id()
+        tokio::time::timeout(super::DB_CALL_TIMEOUT, Task::is_cancelled(db, task_id)).await,
+        Ok(Ok(true))
     )
 }
 

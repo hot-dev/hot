@@ -592,8 +592,17 @@ pub async fn authenticate_user(
         "Authentication error".to_string()
     })?;
 
-    // Verify password
-    let password_valid = hot::auth::verify_password(password, &auth_data_str).map_err(|e| {
+    // Verify password off the Tokio async worker thread (PBKDF2 is CPU-heavy).
+    let password_owned = password.to_string();
+    let password_valid = tokio::task::spawn_blocking(move || {
+        hot::auth::verify_password(&password_owned, &auth_data_str)
+    })
+    .await
+    .map_err(|e| {
+        tracing::error!("Password verification task failed for {}: {}", email, e);
+        "Authentication error".to_string()
+    })?
+    .map_err(|e| {
         tracing::error!("Password verification error for {}: {}", email, e);
         "Authentication error".to_string()
     })?;

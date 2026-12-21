@@ -32,7 +32,7 @@ fn bundled_root_certificates() -> &'static [reqwest::Certificate] {
     &ROOTS
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum DestinationPolicy {
     /// No restriction: trusted callers and development without isolation.
     AllowPrivate,
@@ -185,6 +185,89 @@ impl DestinationPolicy {
         }
     }
 
+    /// Validate an IP literal directly written in a URL. Domain names are
+    /// validated inside [`PolicyDnsResolver`] when opening a new TCP socket.
+    pub fn check_url_literal(&self, url: &Url) -> Result<(), String> {
+        let host = url
+            .host()
+            .ok_or_else(|| "outbound URL must include a host".to_string())?;
+        let ip: IpAddr = match host {
+            url::Host::Ipv4(ip) => ip.into(),
+            url::Host::Ipv6(ip) => ip.into(),
+            url::Host::Domain(_) => return Ok(()),
+        };
+        if self.egress_proxy().is_some() {
+            // As in `route`: behind the proxy only the address is checked.
+            return self.check(None, ip);
+        }
+        // An operator may list the address itself in `network.allow-hosts`.
+        // It is named as `resolve_url` names it: no brackets around IPv6.
+        self.check(Some(&ip.to_string()), ip)
+    }
+
+    /// Return a pooled `reqwest::Client` configured for this policy and
+    /// optional idle `read_timeout`. Keepalive connections reuse TLS sessions
+    /// and HTTP/2 streams across `::hot::http/request` calls while still
+    /// enforcing destination rules via [`PolicyDnsResolver`] on every new DNS
+    /// lookup (and [`Self::check_url_literal`] for IP literals).
+    pub fn pooled_http_client(
+        &self,
+        idle_read_timeout: Option<Duration>,
+    ) -> Result<reqwest::Client, String> {
+        const MAX_CACHED_CLIENTS: usize = 64;
+        // Key by Tokio runtime ID as well so sequential runtimes in the same
+        // process (e.g., tests or embedded invocations) never reuse a hyper
+        // pool whose background tasks were bound to a shut-down runtime.
+        type ClientKey = (
+            Option<tokio::runtime::Id>,
+            DestinationPolicy,
+            Option<Duration>,
+        );
+        static CLIENTS: LazyLock<
+            parking_lot::Mutex<std::collections::HashMap<ClientKey, reqwest::Client>>,
+        > = LazyLock::new(|| parking_lot::Mutex::new(std::collections::HashMap::new()));
+
+        let runtime_id = tokio::runtime::Handle::try_current()
+            .ok()
+            .map(|handle| handle.id());
+        let key = (runtime_id, self.clone(), idle_read_timeout);
+        if let Some(client) = CLIENTS.lock().get(&key).cloned() {
+            return Ok(client);
+        }
+
+        // Idle connections are kept only briefly. A server that closes its
+        // keep-alive connections sooner than the client (many do within a few
+        // seconds) would otherwise fail a request written as it closes, and a
+        // request that is not idempotent is not sent again.
+        const POOL_IDLE_TIMEOUT: Duration = Duration::from_secs(2);
+        let mut builder = client_builder()
+            .connect_timeout(Duration::from_secs(30))
+            .pool_idle_timeout(POOL_IDLE_TIMEOUT)
+            .redirect(reqwest::redirect::Policy::none());
+        if let Some(read_timeout) = idle_read_timeout {
+            builder = builder.read_timeout(read_timeout);
+        }
+        if let Some(proxy) = self.egress_proxy() {
+            let proxy = reqwest::Proxy::all(proxy.as_str())
+                .map_err(|e| format!("invalid egress proxy: {e}"))?;
+            builder = builder.proxy(proxy);
+        } else {
+            if self.restricts_destinations() {
+                builder = builder.no_proxy();
+            }
+            builder = builder.dns_resolver(Arc::new(PolicyDnsResolver(self.clone())));
+        }
+        let client = builder
+            .build()
+            .map_err(|e| format!("client setup failed: {e}"))?;
+
+        let mut cache = CLIENTS.lock();
+        if cache.len() >= MAX_CACHED_CLIENTS && !cache.contains_key(&key) {
+            cache.clear();
+        }
+        Ok(cache.entry(key).or_insert(client).clone())
+    }
+
     /// Point a client at `url` safely: through the egress proxy when one is
     /// configured, otherwise pinned to addresses validated just now, which
     /// closes DNS-rebinding gaps.
@@ -224,12 +307,29 @@ impl DestinationPolicy {
     }
 }
 
+struct PolicyDnsResolver(DestinationPolicy);
+
+impl reqwest::dns::Resolve for PolicyDnsResolver {
+    fn resolve(&self, name: reqwest::dns::Name) -> reqwest::dns::Resolving {
+        let policy = self.0.clone();
+        let host = name.as_str().to_string();
+        Box::pin(async move {
+            let addrs = policy
+                .resolve_host(&host, 0)
+                .await
+                .map_err(|e| -> Box<dyn std::error::Error + Send + Sync> { e.into() })?;
+            let iter: reqwest::dns::Addrs = Box::new(addrs.into_iter());
+            Ok(iter)
+        })
+    }
+}
+
 /// Operator rules for user code that may reach private destinations:
 /// `network.allow-cidrs`, `network.allow-hosts`, and `network.deny-cidrs`.
 /// Each takes a list or a comma-separated string. The legacy
 /// `network.allow-private = true` allows every private address. None of them
 /// can reach the [fixed deny set](is_always_denied).
-#[derive(Debug, Default, PartialEq, Eq)]
+#[derive(Debug, Default, PartialEq, Eq, Hash)]
 pub struct OutboundRules {
     allow_cidrs: Vec<IpNet>,
     /// Exact names, or `*.example.internal` for any subdomain.
@@ -560,6 +660,18 @@ mod tests {
     }
 
     #[test]
+    fn an_address_written_in_a_url_matches_allow_hosts() {
+        let policy = rules(crate::val!({ "allow-hosts": ["10.0.0.5"] }));
+        let literal = |url: &str| policy.check_url_literal(&Url::parse(url).unwrap());
+        assert!(literal("http://10.0.0.5/health").is_ok());
+        assert!(literal("http://10.0.0.6/health").is_err());
+        assert!(
+            literal("http://name.example/").is_ok(),
+            "names are checked on connect"
+        );
+    }
+
+    #[test]
     fn allowlisted_private_destinations_never_include_the_deny_set() {
         let policy = rules(crate::val!({
             "allow-cidrs": ["10.20.0.0/16", "0.0.0.0/0", "::/0"],
@@ -778,5 +890,75 @@ mod tests {
             })),
             DestinationPolicy::PublicOnly
         );
+    }
+
+    #[test]
+    fn pooled_http_client_isolates_pools_across_tokio_runtimes() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let make_rt = || {
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap()
+        };
+
+        // Run a request on runtime 1, then drop runtime 1 completely so any
+        // pool task tied to runtime 1 is terminated.
+        let rt1 = make_rt();
+        rt1.block_on(async {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let server = tokio::spawn(async move {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let mut buf = [0u8; 512];
+                let _ = socket.read(&mut buf).await;
+                let _ = socket
+                    .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok")
+                    .await;
+            });
+            let client = DestinationPolicy::AllowPrivate
+                .pooled_http_client(None)
+                .unwrap();
+            let body = client
+                .get(format!("http://{addr}/"))
+                .send()
+                .await
+                .unwrap()
+                .text()
+                .await
+                .unwrap();
+            assert_eq!(body, "ok");
+            server.await.unwrap();
+        });
+        drop(rt1);
+
+        // Runtime 2 must receive a fresh pooled client bound to runtime 2.
+        let rt2 = make_rt();
+        rt2.block_on(async {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let server = tokio::spawn(async move {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let mut buf = [0u8; 512];
+                let _ = socket.read(&mut buf).await;
+                let _ = socket
+                    .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok")
+                    .await;
+            });
+            let client = DestinationPolicy::AllowPrivate
+                .pooled_http_client(None)
+                .unwrap();
+            let body = client
+                .get(format!("http://{addr}/"))
+                .send()
+                .await
+                .unwrap()
+                .text()
+                .await
+                .unwrap();
+            assert_eq!(body, "ok");
+            server.await.unwrap();
+        });
     }
 }

@@ -434,49 +434,24 @@ pub async fn deploy_build(
         let strict = std::env::var("HOT_DEPLOY_STRICT_CTX")
             .map(|v| matches!(v.as_str(), "1" | "true" | "yes" | "on"))
             .unwrap_or(false);
-        if let Err(e) = hot::build::check_ctx_requirements(
+        if let Err(e) = hot::build::check_deploy_requirements(
             &db,
             &build_data,
             &project.project_id,
             &org_id,
+            &_conf,
             strict,
         )
         .await
         {
-            tracing::warn!("Deploy blocked due to missing ctx vars: {}", e);
-            return Err((
-                StatusCode::BAD_REQUEST,
-                Json(ApiErrorResponse::bad_request(&e)),
-            ));
-        }
-        tracing::debug!("Ctx requirements validation passed for build {}", build_id);
-
-        if let Err(e) = hot::build::check_box_requirements(&db, &build_data, &org_id).await {
-            tracing::warn!("Deploy blocked due to box resource requirements: {}", e);
-            return Err((
-                StatusCode::BAD_REQUEST,
-                Json(ApiErrorResponse::bad_request(&e)),
-            ));
-        }
-        tracing::debug!("Box requirements validation passed for build {}", build_id);
-
-        if let Err(e) = hot::build::check_schedule_requirements(
-            &db,
-            &build_data,
-            &org_id,
-            &project.project_id,
-            &_conf,
-        )
-        .await
-        {
-            tracing::warn!("Deploy blocked due to schedule limits: {}", e);
+            tracing::warn!("Deploy blocked by build requirements: {}", e);
             return Err((
                 StatusCode::BAD_REQUEST,
                 Json(ApiErrorResponse::bad_request(&e)),
             ));
         }
         tracing::debug!(
-            "Schedule requirements validation passed for build {}",
+            "Deploy requirements validation passed for build {}",
             build_id
         );
     }

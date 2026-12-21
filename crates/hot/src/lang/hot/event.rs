@@ -98,7 +98,7 @@ pub fn send_event(
                         std::time::Duration::from_secs(5);
                     if let Some(emitter) = vm.get_emitter() {
                         let run_id = ctx.run_id;
-                        let flush_result = tokio::runtime::Handle::current().block_on(async {
+                        let flush_result = super::native_io::block_on_parked(async {
                             tokio::time::timeout(EMITTER_FLUSH_TIMEOUT, emitter.flush_run(run_id))
                                 .await
                         });

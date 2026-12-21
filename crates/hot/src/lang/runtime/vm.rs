@@ -1226,6 +1226,46 @@ pub(crate) fn split_top_level(s: &str, sep: char) -> Vec<&str> {
 /// parallel worker branches via `Arc`.
 pub type NamespaceVars = indexmap::IndexMap<String, Arc<indexmap::IndexMap<String, Val>>>;
 
+std::thread_local! {
+    /// Proof set by a worker right before invoking the VM that `(org_id, env_id, run_id)`
+    /// was just durably admitted via `Run::admit_executions` or
+    /// `Task::claim_for_worker_with_quota`. This covers quota only. Each new
+    /// VM still checks current environment and account lifecycle.
+    static PRE_ADMITTED_EXECUTION: std::cell::Cell<Option<(uuid::Uuid, uuid::Uuid, uuid::Uuid)>> =
+        const { std::cell::Cell::new(None) };
+}
+
+/// Thread-local guard scoping a pre-admitted `(org_id, env_id, run_id)` proof
+/// for a single VM invocation. Restores the prior value on drop.
+pub struct PreAdmittedExecutionGuard {
+    previous: Option<(uuid::Uuid, uuid::Uuid, uuid::Uuid)>,
+    _not_send: std::marker::PhantomData<*const ()>,
+}
+
+impl Drop for PreAdmittedExecutionGuard {
+    fn drop(&mut self) {
+        PRE_ADMITTED_EXECUTION.with(|cell| cell.set(self.previous));
+    }
+}
+
+/// Record that the worker already durably admitted `(org_id, env_id, run_id)`
+/// for the VM execution running inside this guard.
+pub fn enter_pre_admitted_execution(
+    org_id: uuid::Uuid,
+    env_id: uuid::Uuid,
+    run_id: uuid::Uuid,
+) -> PreAdmittedExecutionGuard {
+    let previous = PRE_ADMITTED_EXECUTION.with(|cell| cell.replace(Some((org_id, env_id, run_id))));
+    PreAdmittedExecutionGuard {
+        previous,
+        _not_send: std::marker::PhantomData,
+    }
+}
+
+fn current_pre_admitted_execution() -> Option<(uuid::Uuid, uuid::Uuid, uuid::Uuid)> {
+    PRE_ADMITTED_EXECUTION.with(|cell| cell.get())
+}
+
 /// High-performance virtual machine for Hot bytecode
 pub struct VirtualMachine {
     pub program: Arc<BytecodeProgram>,
@@ -2531,7 +2571,7 @@ impl VirtualMachine {
                 Ok(())
             };
         };
-        match tokio::runtime::Handle::current().block_on(async {
+        match crate::lang::hot::native_io::block_on_parked(async {
             tokio::time::timeout(
                 std::time::Duration::from_secs(5),
                 crate::db::Org::is_environment_admitted(&pool, &env_id),
@@ -2578,21 +2618,47 @@ impl VirtualMachine {
             return Ok(());
         }
         let db = pool.with_scope(crate::db::DatabaseScope::Environment { org_id, env_id });
-        let handle = tokio::runtime::Handle::try_current().map_err(|_| {
+        let _handle = tokio::runtime::Handle::try_current().map_err(|_| {
             VmError::runtime("[run-admission] Database execution requires a runtime".into())
         })?;
-        handle
-            .block_on(crate::db::Run::admit_execution(
-                &db, &org_id, &env_id, &run_id,
-            ))
-            .map_err(|error| match error {
-                // Deferred admission keeps the work pending; any other refusal
-                // (an exhausted account limit) fails like a handler error.
-                crate::db::run::RunError::Suspended(_) | crate::db::run::RunError::Database(_) => {
-                    VmError::runtime(format!("[run-admission] {error}"))
+        if current_pre_admitted_execution() == Some((org_id, env_id, run_id)) {
+            // A preceding handler or task setup may have taken long enough
+            // for the environment, its org or its billing root to be suspended.
+            let owner =
+                crate::lang::hot::native_io::block_on_parked(crate::db::Org::resolve_admitted_env(
+                    &db,
+                    &env_id,
+                    crate::db::BootstrapOperation::Membership,
+                ))
+                .map_err(|error| VmError::runtime(format!("[run-admission] {error}")))?;
+            match owner {
+                Some(info) if info.org_id == org_id && info.admitted => {
+                    self.admitted_execution = Some((org_id, env_id, run_id));
+                    return Ok(());
                 }
-                _ => VmError::runtime(format!("[run-quota] {error}")),
-            })?;
+                Some(info) if info.org_id == org_id => {
+                    return Err(VmError::runtime(
+                        "[run-admission] Environment or account is not admitting runs".into(),
+                    ));
+                }
+                _ => {
+                    return Err(VmError::runtime(
+                        "[run-quota] Environment scope mismatch or environment not found".into(),
+                    ));
+                }
+            }
+        }
+        crate::lang::hot::native_io::block_on_parked(crate::db::Run::admit_execution(
+            &db, &org_id, &env_id, &run_id,
+        ))
+        .map_err(|error| match error {
+            // Deferred admission keeps the work pending; any other refusal
+            // (an exhausted account limit) fails like a handler error.
+            crate::db::run::RunError::Suspended(_) | crate::db::run::RunError::Database(_) => {
+                VmError::runtime(format!("[run-admission] {error}"))
+            }
+            _ => VmError::runtime(format!("[run-quota] {error}")),
+        })?;
         self.admitted_execution = Some((org_id, env_id, run_id));
         Ok(())
     }
@@ -16440,6 +16506,91 @@ mod tests {
                 "::second/shout".to_string()
             ))
         );
+    }
+
+    #[tokio::test]
+    async fn pre_admitted_vm_rechecks_lifecycle_before_execution() {
+        let db = Arc::new(crate::db::test_db().await);
+        let data = crate::db::insert_test_data(&db).await.unwrap();
+        let (org, env, stream) = (data.org_id, data.env_id, data.stream_id);
+        let runs = [uuid::Uuid::now_v7(), uuid::Uuid::now_v7()];
+        crate::db::Run::admit_executions(&db, &org, &env, &runs)
+            .await
+            .unwrap();
+        let start = |run_id| {
+            let db = Arc::clone(&db);
+            tokio::task::spawn_blocking(move || {
+                let _guard = enter_pre_admitted_execution(org, env, run_id);
+                let mut vm = VirtualMachine::new(
+                    Arc::new(BytecodeProgram::new()),
+                    None,
+                    Arc::default(),
+                    Arc::default(),
+                    Arc::default(),
+                    Arc::new(CoreVariableRegistry::new()),
+                    None,
+                );
+                vm.set_database_pool(db);
+                vm.set_execution_context(ExecutionContext::new(
+                    run_id,
+                    stream,
+                    4,
+                    Some(env),
+                    None,
+                    Some(org),
+                    None,
+                ));
+                vm.admit_execution().map_err(admission_failure)
+            })
+        };
+        start(runs[0]).await.unwrap().unwrap();
+        let crate::db::DatabasePool::Sqlite(pool) = db.as_ref() else {
+            unreachable!()
+        };
+        sqlx::query("UPDATE org SET lifecycle_state='suspended' WHERE org_id=?")
+            .bind(org)
+            .execute(pool)
+            .await
+            .unwrap();
+        let error = start(runs[1]).await.unwrap().unwrap_err();
+        assert!(error.starts_with(RUN_ADMISSION_DEFERRED), "{error}");
+
+        // A missing or mismatched org/env scope is a permanent refusal
+        // (`[run-quota]`), not a deferred admission retry.
+        let wrong_org = uuid::Uuid::now_v7();
+        let db_wrong = Arc::clone(&db);
+        let wrong_run = uuid::Uuid::now_v7();
+        let wrong_error = tokio::task::spawn_blocking(move || {
+            let _guard = enter_pre_admitted_execution(wrong_org, env, wrong_run);
+            let mut vm = VirtualMachine::new(
+                Arc::new(BytecodeProgram::new()),
+                None,
+                Arc::default(),
+                Arc::default(),
+                Arc::default(),
+                Arc::new(CoreVariableRegistry::new()),
+                None,
+            );
+            vm.set_database_pool(db_wrong);
+            vm.set_execution_context(ExecutionContext::new(
+                wrong_run,
+                stream,
+                4,
+                Some(env),
+                None,
+                Some(wrong_org),
+                None,
+            ));
+            vm.admit_execution().map_err(admission_failure)
+        })
+        .await
+        .unwrap()
+        .unwrap_err();
+        assert!(
+            !wrong_error.starts_with(RUN_ADMISSION_DEFERRED),
+            "scope mismatch should not defer as admission retry: {wrong_error}"
+        );
+        assert!(wrong_error.contains("[run-quota]"), "{wrong_error}");
     }
 
     #[test]

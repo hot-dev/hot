@@ -6,7 +6,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use tokio::sync::{RwLock, mpsc, oneshot};
 
-type EventWriteAck = oneshot::Sender<Result<(), String>>;
+type EventWriteAck = oneshot::Sender<Result<Option<crate::data::msg::Message>, String>>;
 type EventWrite = (ExecutionContext, Event, Option<EventWriteAck>);
 
 pub struct DatabaseEventPublisher {
@@ -321,21 +321,33 @@ impl DatabaseEventProcessor {
     }
 
     /// Process an event with its execution context
-    async fn process_event(&mut self, ctx: ExecutionContext, event: Event) -> Result<(), String> {
-        if let Err(e) = self.insert_event(&ctx, &event).await {
-            tracing::error!(
-                "DatabaseEventPublisher: Failed to insert event {} (type: {}): {}",
-                event.event_id,
-                event.event_type,
-                e
-            );
-            return Err(e);
+    async fn process_event(
+        &mut self,
+        ctx: ExecutionContext,
+        event: Event,
+    ) -> Result<Option<crate::data::msg::Message>, String> {
+        match self.insert_event(&ctx, &event).await {
+            Ok(message) => Ok(message),
+            Err(e) => {
+                tracing::error!(
+                    "DatabaseEventPublisher: Failed to insert event {} (type: {}): {}",
+                    event.event_id,
+                    event.event_type,
+                    e
+                );
+                Err(e)
+            }
         }
-        Ok(())
     }
 
-    /// Insert an event into the database
-    async fn insert_event(&self, ctx: &ExecutionContext, event: &Event) -> Result<(), String> {
+    /// Insert an event into the database, returning the in-memory queue message
+    /// when the durable outbox is enabled so callers do not need a second DB
+    /// round-trip to read back `enqueue_payload`.
+    async fn insert_event(
+        &self,
+        ctx: &ExecutionContext,
+        event: &Event,
+    ) -> Result<Option<crate::data::msg::Message>, String> {
         let db_guard = self.db.read().await;
         if let Some(db) = db_guard.as_ref() {
             // Require both env_id and user_id to be present - no fallbacks
@@ -371,14 +383,29 @@ impl DatabaseEventProcessor {
 
             let outbox_queue = self.outbox_queue.read().unwrap().clone();
             let has_outbox = outbox_queue.is_some();
+            let mut outbox_message: Option<crate::data::msg::Message> = None;
+            let mut first_attempt_message: Option<crate::data::msg::Message> = None;
             let inserted = if let Some(queue) = outbox_queue {
                 let stored_event = Event {
                     event_data: event_data_val,
                     ..event.clone()
                 };
-                let message = super::queue::durable_event_message(&queue, ctx, stored_event);
-                let payload = serde_json::to_value(&message)
+                // First-attempt enqueue does not need `may_repeat` (retries
+                // stamp it on attempt >= 2), while the durable outbox payload
+                // stored in the database always carries `may_repeat = true` so
+                // crash recovery checks earlier deliveries.
+                let fresh = super::queue::durable_event_message_with_repeat(
+                    &queue,
+                    ctx,
+                    stored_event,
+                    false,
+                );
+                let mut durable = fresh.clone();
+                super::queue::mark_message_may_repeat(&mut durable);
+                let payload = serde_json::to_value(&durable)
                     .map_err(|error| format!("Cannot serialize event outbox: {error}"))?;
+                outbox_message = Some(durable);
+                first_attempt_message = Some(fresh);
                 crate::db::event::Event::insert_event_with_outbox(
                     db,
                     &event.event_id,
@@ -429,13 +456,13 @@ impl DatabaseEventProcessor {
                         "Event insert reported an error after it committed; the outbox owns its delivery: {}",
                         e
                     );
-                    return Ok(());
+                    return Ok(outbox_message);
                 }
                 self.release_unstored_event(db, ctx, event).await;
                 return Err(format!("Database error: {}", e));
             }
 
-            Ok(())
+            Ok(first_attempt_message)
         } else {
             Err("Database not initialized".to_string())
         }
@@ -538,6 +565,18 @@ impl DatabaseEventPublisher {
     /// by [`PUBLISH_ACK_TIMEOUT`].
     pub fn publish_and_wait(&self, ctx: &ExecutionContext, event: Event) -> Result<(), String> {
         self.publish_and_wait_with_timeout(ctx, event, PUBLISH_ACK_TIMEOUT)
+            .map(|_| ())
+    }
+
+    /// Like [`Self::publish_and_wait`], returning the outbox message constructed
+    /// for this event when outbox mode is enabled so `QueueAndDatabaseEventPublisher`
+    /// can enqueue it directly without a second DB round-trip.
+    pub(crate) fn publish_and_wait_returning_message(
+        &self,
+        ctx: &ExecutionContext,
+        event: Event,
+    ) -> Result<Option<crate::data::msg::Message>, String> {
+        self.publish_and_wait_with_timeout(ctx, event, PUBLISH_ACK_TIMEOUT)
     }
 
     fn publish_and_wait_with_timeout(
@@ -545,7 +584,7 @@ impl DatabaseEventPublisher {
         ctx: &ExecutionContext,
         event: Event,
         timeout: std::time::Duration,
-    ) -> Result<(), String> {
+    ) -> Result<Option<crate::data::msg::Message>, String> {
         // Validate that ExecutionContext has required fields
         if ctx.env_id.is_none() {
             return Err("Cannot publish event - missing env_id in ExecutionContext".to_string());
@@ -573,12 +612,34 @@ impl DatabaseEventPublisher {
         // Create oneshot channel for acknowledgment
         let (ack_sender, ack_receiver) = oneshot::channel();
 
-        // Send event to the sequential processor with acknowledgment channel
-        self.event_sender
-            .send((ctx.clone(), event, Some(ack_sender)))
-            .map_err(|_| {
-                "Failed to send event to database processor - channel closed".to_string()
-            })?;
+        // Postgres handles concurrent inserts natively across its connection
+        // pool: spawn directly instead of funneling every VM `send()` through
+        // the single serial processor actor. SQLite (single writer) and
+        // uninitialized pools keep the serial actor.
+        let run_concurrent_postgres = self
+            .db
+            .try_read()
+            .ok()
+            .is_some_and(|guard| matches!(guard.as_ref(), Some(DatabasePool::Postgres(_))));
+
+        if run_concurrent_postgres {
+            let mut processor = DatabaseEventProcessor {
+                outbox_queue: Arc::clone(&self.outbox_queue),
+                db: Arc::clone(&self.db),
+                blob_store: self.blob_store.clone(),
+            };
+            let ctx = ctx.clone();
+            tokio::spawn(async move {
+                processor.write_acked(ctx, event, Some(ack_sender)).await;
+            });
+        } else {
+            // Send event to the sequential processor with acknowledgment channel
+            self.event_sender
+                .send((ctx.clone(), event, Some(ack_sender)))
+                .map_err(|_| {
+                    "Failed to send event to database processor - channel closed".to_string()
+                })?;
+        }
 
         // VM code runs in a blocking context, where `Handle::block_on` is the
         // correct sync-to-async bridge. Do not use `block_in_place` here:

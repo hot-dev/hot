@@ -1992,7 +1992,7 @@ async fn scoped_pool_enforces_isolation_under_a_restricted_login()
     );
     // A NOT NULL violation would also be an error; only a policy denial (42501)
     // shows that the counter itself is protected.
-    let denied = sqlx::query("INSERT INTO usage_run(root_org_id,period_start,admitted) VALUES($1,now(),1) ON CONFLICT(root_org_id,period_start) DO UPDATE SET admitted=usage_run.admitted+1")
+    let denied = sqlx::query("INSERT INTO usage_run(root_org_id,period_start,slot,admitted) VALUES($1,now(),0,1) ON CONFLICT(root_org_id,period_start,slot) DO UPDATE SET admitted=usage_run.admitted+1")
         .bind(root)
         .execute(&b)
         .await

@@ -235,6 +235,23 @@ where
     T: Clone,
     Q: Queue<T> + ?Sized,
 {
+    enqueue_with_retries_mut(queue, item, delays, |_| {}).await
+}
+
+/// Like [`enqueue_with_retries`], invoking `on_retry` before each retry attempt
+/// (attempt >= 2) so callers can annotate retried messages (for example stamping
+/// `may_repeat` only when an earlier attempt may already have landed).
+pub async fn enqueue_with_retries_mut<T, Q, F>(
+    queue: &Q,
+    mut item: T,
+    delays: &[Duration],
+    mut on_retry: F,
+) -> Result<(), Box<dyn Error + Send + Sync>>
+where
+    T: Clone,
+    Q: Queue<T> + ?Sized,
+    F: FnMut(&mut T),
+{
     let mut delays = delays.iter();
     loop {
         match queue.enqueue(item.clone()).await {
@@ -243,6 +260,7 @@ where
                 let Some(delay) = delays.next() else {
                     return Err(error);
                 };
+                on_retry(&mut item);
                 tracing::warn!(
                     "Enqueue failed, retrying in {} ms: {}",
                     delay.as_millis(),
@@ -901,8 +919,31 @@ impl<T> ProcessingQueue<T> {
     /// queues try to re-enqueue, SQLite releases the row after a short delay,
     /// and Redis queues leave the stream entry pending for redelivery to the
     /// same consumer.
+    /// Mark the Redis consumer's own PEL dirty so the next refill immediately
+    /// checks `read_own_pending` (e.g. after a sibling janitor handle runs
+    /// `recover_orphaned_items` into this consumer's identity). No-op for
+    /// Memory and SQLite backends.
+    pub fn mark_own_pending_dirty(&self) {
+        if let ProcessingQueue::Redis(q) = self {
+            q.mark_own_pending_dirty();
+        }
+    }
+
     pub async fn claim_blocking(
         &self,
+    ) -> Result<Option<ProcessingQueueLease<T>>, Box<dyn Error + Send + Sync>>
+    where
+        T: Send + Sync + Clone + serde::Serialize + serde::de::DeserializeOwned + 'static,
+    {
+        self.claim_blocking_with_limit(usize::MAX).await
+    }
+
+    /// Claim one item, capping any Redis stream refill batch to at most
+    /// `max_batch` entries so workers never prefetch more unstarted messages
+    /// than they have immediately free execution slots.
+    pub async fn claim_blocking_with_limit(
+        &self,
+        max_batch: usize,
     ) -> Result<Option<ProcessingQueueLease<T>>, Box<dyn Error + Send + Sync>>
     where
         T: Send + Sync + Clone + serde::Serialize + serde::de::DeserializeOwned + 'static,
@@ -917,7 +958,7 @@ impl<T> ProcessingQueue<T> {
                 .map_err(|e| Box::new(e) as Box<dyn Error + Send + Sync>)?
                 .map(ProcessingQueueLease::Sqlite)),
             ProcessingQueue::Redis(q) => Ok(q
-                .claim_blocking()
+                .claim_blocking_with_limit(max_batch)
                 .await
                 .map_err(|e| Box::new(e) as Box<dyn Error + Send + Sync>)?
                 .map(|lease| ProcessingQueueLease::Redis(Box::new(lease)))),

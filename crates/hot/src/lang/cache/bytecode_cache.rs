@@ -734,14 +734,23 @@ impl BytecodeCache {
         None
     }
 
-    /// Load cached bytecode if present (checks global memory first, then disk).
-    ///
-    /// Returns:
-    /// - `Ok(Some(bytecode))` on a valid memory or disk cache hit
-    /// - `Ok(None)` when the cache entry is absent (without running a disk
-    ///   `stat()` on warm memory hits)
-    /// - `Err(msg)` when an on-disk entry exists but cannot be read, decoded,
-    ///   or validated
+    /// Load cached bytecode without blocking a Tokio async worker on disk I/O
+    /// or zstd decompression. Fast-paths in-memory hits synchronously and
+    /// offloads disk reads/decompression to `spawn_blocking`.
+    pub async fn try_load_async(
+        self: &Arc<Self>,
+        cache_key: &str,
+    ) -> Result<Option<Arc<CachedBytecode>>, String> {
+        if let Some(cached) = self.load_from_memory(cache_key) {
+            return Ok(Some(cached));
+        }
+        let cache = Arc::clone(self);
+        let key = cache_key.to_string();
+        tokio::task::spawn_blocking(move || cache.try_load(&key))
+            .await
+            .map_err(|e| format!("Bytecode cache load task failed: {e}"))?
+    }
+
     pub fn try_load(&self, cache_key: &str) -> Result<Option<Arc<CachedBytecode>>, String> {
         // Check global in-memory cache first
         if let Some(cached) = self.load_from_memory(cache_key) {

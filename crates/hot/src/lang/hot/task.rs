@@ -225,7 +225,7 @@ pub fn start(vm: &mut VirtualMachine, args: &[Val]) -> HotResult<Val> {
     let vm_conf = vm.get_conf();
 
     let run_row_memo = std::sync::Arc::clone(vm.run_row_memo());
-    let start_result = tokio::runtime::Handle::current().block_on(async {
+    let start_result = super::native_io::block_on_parked(async {
         let db =
             db.ok_or_else(|| err_val("::hot::task/start: no database configured".to_string()))?;
         let queue = task_queue
@@ -546,7 +546,7 @@ fn read_blob_result(vm: &VirtualMachine, result: Val, env_id: Uuid) -> Result<Va
         .and_then(|ctx| ctx.org_id)
         .ok_or_else(|| "no org_id in execution context".to_string())?;
     let conf = vm.get_conf();
-    tokio::runtime::Handle::current().block_on(async {
+    super::native_io::block_on_parked(async {
         let store = crate::blob::blob_store_from_conf(db, conf).await;
         let scope = crate::blob::BlobScope {
             org_id,
@@ -618,7 +618,7 @@ pub fn send(vm: &mut VirtualMachine, args: &[Val]) -> HotResult<Val> {
         ));
     };
 
-    let sent = tokio::runtime::Handle::current().block_on(async {
+    let sent = super::native_io::block_on_parked(async {
         // Only a task in the caller's own environment may receive the message.
         let task_id = match tokio::time::timeout(
             TASK_NATIVE_IO_TIMEOUT,
@@ -782,7 +782,7 @@ pub fn cancel(vm: &mut VirtualMachine, args: &[Val]) -> HotResult<Val> {
     let db = vm.get_database_pool();
     let publisher = vm.get_stream_publisher();
 
-    let cancelled = tokio::runtime::Handle::current().block_on(async {
+    let cancelled = super::native_io::block_on_parked(async {
         // A retried task runs under a new id: cancel the newest attempt.
         let (task_id, was_cancelled) = if let Some(db) = &db {
             cancel_newest_attempt(db, task_id, env_id).await?
@@ -792,9 +792,7 @@ pub fn cancel(vm: &mut VirtualMachine, args: &[Val]) -> HotResult<Val> {
             ));
         };
 
-        if was_cancelled
-            && let Some(pub_sub) = &publisher
-        {
+        if was_cancelled && let Some(pub_sub) = &publisher {
             let event = crate::stream::StreamEvent::TaskMessage {
                 task_id: task_id.to_string(),
                 env_id: Some(env_id),
@@ -1767,7 +1765,7 @@ pub fn checkpoint(vm: &mut VirtualMachine, args: &[Val]) -> HotResult<Val> {
         Err(error) => return HotResult::Err(err_val(error)),
     };
 
-    let result = tokio::runtime::Handle::current().block_on(async {
+    let result = super::native_io::block_on_parked(async {
         tokio::time::timeout(
             TASK_NATIVE_IO_TIMEOUT,
             crate::db::Task::set_checkpoint(&db, &task_id, &data_json),
@@ -1850,7 +1848,7 @@ pub fn restore(vm: &mut VirtualMachine, args: &[Val]) -> HotResult<Val> {
         Err(e) => return HotResult::Err(e),
     };
 
-    let result = tokio::runtime::Handle::current().block_on(async {
+    let result = super::native_io::block_on_parked(async {
         tokio::time::timeout(
             TASK_NATIVE_IO_TIMEOUT,
             crate::db::Task::get_checkpoint(&db, &task_id, &env_id),

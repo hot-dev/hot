@@ -24,6 +24,7 @@ use std::error::Error;
 use std::future::Future;
 use std::io::{Read, Write};
 use std::sync::Arc;
+use std::sync::LazyLock;
 use std::sync::Mutex as StdMutex;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
@@ -402,6 +403,328 @@ const REDIS_COMMAND_TIMEOUT: Duration = Duration::from_secs(10);
 /// lease's PEL entry or a newly scheduled delayed retry waits before
 /// `refill_prefetch` re-checks `read_own_pending` and `promote_due_delayed`.
 const IN_FLIGHT_BLOCK_MS: u64 = 250;
+/// Periodic fallback interval (ms) for checking `read_own_pending` when no
+/// local retry, dropped lease, or orphan reclaim has marked our PEL dirty.
+/// Bounds how long an out-of-band XAUTOCLAIM into our consumer name can wait,
+/// while avoiding an O(in_flight) Lua script on every steady-state refill.
+const OWN_PENDING_RECHECK_MS: u64 = 5_000;
+/// Fast Zstd compression level for Redis stream payloads (produces standard
+/// zstd frames identical to level 6 for all readers, at ~5x lower CPU).
+const ZSTD_COMPRESSION_LEVEL: i32 = 1;
+
+static ENQUEUE_SCRIPT: LazyLock<redis::Script> = LazyLock::new(|| redis::Script::new(ENQUEUE_LUA));
+static PROMOTE_DELAYED_SCRIPT: LazyLock<redis::Script> =
+    LazyLock::new(|| redis::Script::new(PROMOTE_DELAYED_LUA));
+static DELETE_STALE_CONSUMER_SCRIPT: LazyLock<redis::Script> =
+    LazyLock::new(|| redis::Script::new(DELETE_STALE_CONSUMER_LUA));
+static FAST_FORWARD_SCRIPT: LazyLock<redis::Script> =
+    LazyLock::new(|| redis::Script::new(FAST_FORWARD_LUA));
+static TOUCH_PENDING_ENTRY_SCRIPT: LazyLock<redis::Script> = LazyLock::new(|| {
+    redis::Script::new(
+        r#"
+            local function entry_exists()
+                return #redis.call('XRANGE', KEYS[1], ARGV[3], ARGV[3]) > 0
+            end
+            local owned = redis.call(
+                'XPENDING', KEYS[1], ARGV[1], ARGV[3], ARGV[3], 1, ARGV[2]
+            )
+            if #owned > 0 then
+                if not entry_exists() then
+                    return 2
+                end
+                redis.call('XCLAIM', KEYS[1], ARGV[1], ARGV[2], 0, ARGV[3], 'JUSTID')
+                return 1
+            end
+            if #redis.call('XPENDING', KEYS[1], ARGV[1], ARGV[3], ARGV[3], 1) > 0 then
+                return 3
+            end
+            if not entry_exists() then
+                return 2
+            end
+            return 0
+        "#,
+    )
+});
+static CLAIM_CONSUMER_PENDING_SCRIPT: LazyLock<redis::Script> = LazyLock::new(|| {
+    redis::Script::new(
+        r#"
+            local entries = redis.call('XPENDING', KEYS[1], ARGV[1], '-', '+', 100, ARGV[2])
+            if #entries == 0 then
+                return 0
+            end
+            local args = {KEYS[1], ARGV[1], ARGV[3], 0}
+            for _, entry in ipairs(entries) do
+                args[#args + 1] = entry[1]
+            end
+            args[#args + 1] = 'JUSTID'
+            redis.call('XCLAIM', unpack(args))
+            return #entries
+        "#,
+    )
+});
+static RECORD_ATTEMPT_SCRIPT: LazyLock<redis::Script> = LazyLock::new(|| {
+    redis::Script::new(
+        r#"
+            local starts = redis.call('INCR', KEYS[1])
+            redis.call('PEXPIRE', KEYS[1], ARGV[1])
+            return starts
+        "#,
+    )
+});
+static READ_OWN_PENDING_SCRIPT: LazyLock<redis::Script> = LazyLock::new(|| {
+    redis::Script::new(
+        r#"
+            local want = tonumber(ARGV[3])
+            local busy = {}
+            for i = 4, #ARGV do
+                busy[ARGV[i]] = true
+            end
+            local pending = redis.call(
+                'XPENDING', KEYS[1], ARGV[1], '-', '+', want + #ARGV - 3, ARGV[2]
+            )
+            local live = {KEYS[1], ARGV[1], ARGV[2], 0}
+            local redeliver = {KEYS[1], ARGV[1], ARGV[2], 0}
+            local live_count, redeliver_count = 0, 0
+            for _, entry in ipairs(pending) do
+                if busy[entry[1]] then
+                    live[#live + 1] = entry[1]
+                    live_count = live_count + 1
+                elseif redeliver_count < want then
+                    redeliver[#redeliver + 1] = entry[1]
+                    redeliver_count = redeliver_count + 1
+                end
+            end
+            if live_count > 0 then
+                live[#live + 1] = 'JUSTID'
+                redis.call('XCLAIM', unpack(live))
+            end
+            local claimed = {}
+            if redeliver_count > 0 then
+                claimed = redis.call('XCLAIM', unpack(redeliver))
+            end
+            return {live_count, claimed}
+        "#,
+    )
+});
+static ACK_PROCESSED_SCRIPT: LazyLock<redis::Script> = LazyLock::new(|| {
+    redis::Script::new(
+        r#"
+            local acked = redis.call('XACK', KEYS[1], ARGV[1], ARGV[2])
+            redis.call('DEL', KEYS[2])
+            return acked
+        "#,
+    )
+});
+static DEFER_INFRA_RETRY_SCRIPT: LazyLock<redis::Script> = LazyLock::new(|| {
+    redis::Script::new(
+        r#"
+            local acked = redis.call('XACK', KEYS[1], ARGV[1], ARGV[2])
+            if acked ~= 1 then
+                return redis.error_reply('infra retry XACK failed for ' .. ARGV[2])
+            end
+            local id = ARGV[2]
+            redis.call(
+                'HSET', KEYS[3],
+                id .. ':payload', ARGV[4],
+                id .. ':reason', ARGV[5],
+                id .. ':timestamp', ARGV[6],
+                id .. ':prior_deliveries', ARGV[7]
+            )
+            redis.call('ZADD', KEYS[2], ARGV[3], id)
+            redis.call('DEL', KEYS[4])
+            return 1
+        "#,
+    )
+});
+static REQUEUE_INFRA_RETRY_SCRIPT: LazyLock<redis::Script> = LazyLock::new(|| {
+    redis::Script::new(concat!(
+        trim_stream_lua!(),
+        r#"
+            local fields = {
+                'payload',
+                ARGV[4],
+                'retry_reason',
+                ARGV[5],
+                'original_id',
+                ARGV[2],
+                'timestamp',
+                ARGV[6]
+            }
+            if ARGV[7] ~= '' then
+                fields[#fields + 1] = 'prior_deliveries'
+                fields[#fields + 1] = ARGV[7]
+            end
+            local new_id = redis.call('XADD', KEYS[1], '*', unpack(fields))
+            local acked = redis.call('XACK', KEYS[1], ARGV[1], ARGV[2])
+            if acked ~= 1 then
+                redis.call('XDEL', KEYS[1], new_id)
+                return redis.error_reply('infra retry XACK failed for ' .. ARGV[2])
+            end
+            redis.call('DEL', KEYS[2])
+            trim_stream(KEYS[1], tonumber(ARGV[3]), tonumber(ARGV[8]))
+            return new_id
+        "#
+    ))
+});
+static HAND_BACK_UNSTARTED_SCRIPT: LazyLock<redis::Script> = LazyLock::new(|| {
+    redis::Script::new(concat!(
+        trim_stream_lua!(),
+        r#"
+            local owned = redis.call(
+                'XPENDING', KEYS[1], ARGV[1], ARGV[3], ARGV[3], 1, ARGV[2]
+            )
+            if #owned == 0 or tonumber(owned[1][4]) ~= 1 then
+                return 0
+            end
+            if redis.call('EXISTS', KEYS[2]) == 1 then
+                return 0
+            end
+            local entry = redis.call('XRANGE', KEYS[1], ARGV[3], ARGV[3])
+            if #entry == 0 then
+                return 0
+            end
+            local payload, prior = nil, ''
+            local values = entry[1][2]
+            for i = 1, #values, 2 do
+                if values[i] == 'payload' then
+                    payload = values[i + 1]
+                elseif values[i] == 'prior_deliveries' then
+                    prior = values[i + 1]
+                end
+            end
+            if not payload then
+                return 0
+            end
+            local fields = {
+                'payload',
+                payload,
+                'retry_reason',
+                ARGV[5],
+                'original_id',
+                ARGV[3],
+                'timestamp',
+                ARGV[6]
+            }
+            if prior ~= '' then
+                fields[#fields + 1] = 'prior_deliveries'
+                fields[#fields + 1] = prior
+            end
+            redis.call('XADD', KEYS[1], '*', unpack(fields))
+            redis.call('XACK', KEYS[1], ARGV[1], ARGV[3])
+            trim_stream(KEYS[1], tonumber(ARGV[4]), tonumber(ARGV[7]))
+            return 1
+        "#
+    ))
+});
+static HAND_BACK_RETRY_SCRIPT: LazyLock<redis::Script> = LazyLock::new(|| {
+    redis::Script::new(concat!(
+        trim_stream_lua!(),
+        r#"
+            local owned = redis.call(
+                'XPENDING', KEYS[1], ARGV[1], ARGV[3], ARGV[3], 1, ARGV[2]
+            )
+            if #owned == 0 then
+                return 0
+            end
+            local counted = redis.call('GET', KEYS[2])
+            local starts = counted and tonumber(counted)
+            if not starts or starts < 1 then
+                return 0
+            end
+            local entry = redis.call('XRANGE', KEYS[1], ARGV[3], ARGV[3])
+            if #entry == 0 then
+                return 0
+            end
+            local payload, prior = nil, 0
+            local values = entry[1][2]
+            for i = 1, #values, 2 do
+                if values[i] == 'payload' then
+                    payload = values[i + 1]
+                elseif values[i] == 'prior_deliveries' then
+                    prior = tonumber(values[i + 1]) or 0
+                end
+            end
+            if not payload then
+                return 0
+            end
+            redis.call(
+                'XADD', KEYS[1], '*',
+                'payload', payload,
+                'retry_reason', ARGV[5],
+                'original_id', ARGV[3],
+                'timestamp', ARGV[6],
+                'prior_deliveries', string.format('%d', starts + prior)
+            )
+            redis.call('XACK', KEYS[1], ARGV[1], ARGV[3])
+            redis.call('DEL', KEYS[2])
+            trim_stream(KEYS[1], tonumber(ARGV[4]), tonumber(ARGV[7]))
+            return 1
+        "#
+    ))
+});
+static HAND_BACK_INTERRUPTED_SCRIPT: LazyLock<redis::Script> = LazyLock::new(|| {
+    redis::Script::new(
+        r#"
+            local owned = redis.call(
+                'XPENDING', KEYS[1], ARGV[1], ARGV[3], ARGV[3], 1, ARGV[2]
+            )
+            if #owned == 0 then
+                return 0
+            end
+            local counted = redis.call('GET', KEYS[4])
+            local starts = counted and tonumber(counted)
+            if not starts or starts < 1 then
+                return 0
+            end
+            if #redis.call('XRANGE', KEYS[1], ARGV[3], ARGV[3]) == 0 then
+                return 0
+            end
+            local t = redis.call('TIME')
+            local due = string.format(
+                '%d',
+                tonumber(t[1]) * 1000 + math.floor(tonumber(t[2]) / 1000) + tonumber(ARGV[4])
+            )
+            local id = ARGV[3]
+            redis.call(
+                'HSET', KEYS[3],
+                id .. ':group', ARGV[1],
+                id .. ':consumer', ARGV[2],
+                id .. ':deliveries', tostring(owned[1][4])
+            )
+            redis.call('ZADD', KEYS[2], due, id)
+            return 1
+        "#,
+    )
+});
+static MOVE_MSG_TO_DLQ_SCRIPT: LazyLock<redis::Script> = LazyLock::new(|| {
+    redis::Script::new(
+        r#"
+            local new_id = redis.call(
+                'XADD',
+                KEYS[2],
+                'MAXLEN',
+                '~',
+                ARGV[3],
+                '*',
+                'payload',
+                ARGV[4],
+                'reason',
+                ARGV[5],
+                'original_id',
+                ARGV[2],
+                'timestamp',
+                ARGV[6]
+            )
+            local acked = redis.call('XACK', KEYS[1], ARGV[1], ARGV[2])
+            if acked ~= 1 then
+                redis.call('XDEL', KEYS[2], new_id)
+                return redis.error_reply('DLQ move XACK failed for ' .. ARGV[2])
+            end
+            redis.call('DEL', KEYS[3])
+            return new_id
+        "#,
+    )
+});
 /// Most PEL reads one `release_unstarted` call makes, and the fewest entries
 /// each of them lists.
 const RELEASE_UNSTARTED_MAX_PASSES: usize = 64;
@@ -514,7 +837,7 @@ fn serialize<T: Serialize>(item: &T, format: Serialization) -> Result<Vec<u8>, S
 
             let mut compressed = Vec::new();
             {
-                let mut encoder = Encoder::new(&mut compressed, 6)
+                let mut encoder = Encoder::new(&mut compressed, ZSTD_COMPRESSION_LEVEL)
                     .map_err(|e| StreamsQueueError::SerializationError(e.to_string()))?;
                 encoder
                     .write_all(&serialized)
@@ -590,7 +913,6 @@ impl RedisClient {
                     Ok(RedisConnectionOwned {
                         conn: RedisConnectionKind::Standalone(conn),
                         broken: false,
-                        dropped: false,
                     })
                 }
                 RedisClient::Cluster(client) => {
@@ -598,7 +920,6 @@ impl RedisClient {
                     Ok(RedisConnectionOwned {
                         conn: RedisConnectionKind::Cluster(conn),
                         broken: false,
-                        dropped: false,
                     })
                 }
             }
@@ -613,22 +934,146 @@ struct RedisConnectionOwned {
     conn: RedisConnectionKind,
     /// Set when a command failed in a way that indicates the connection
     /// itself is dead (client-side timeout on a half-open socket, IO error,
-    /// ...). `get_connection` drops broken connections so the next call
-    /// reconnects — redis 1.x `MultiplexedConnection` never reconnects on
-    /// its own, so without eviction every later command would time out
-    /// forever and stall the queue.
+    /// ...). Evicted on next `get_blocking_connection` — redis 1.x
+    /// `MultiplexedConnection` never reconnects on its own.
     broken: bool,
-    /// Set with `broken` when the connection failed outright (IO error,
-    /// dropped connection) rather than timing out. Such a command was most
-    /// likely never executed, typically the first one on a connection that
-    /// went stale while the server restarted, so it is safe to send again on
-    /// a fresh connection. After a timeout the server may still have run it.
-    dropped: bool,
 }
 
+#[derive(Clone)]
 enum RedisConnectionKind {
     Standalone(MultiplexedConnection),
     Cluster(AsyncClusterConnection),
+}
+
+/// Cloneable handle to the shared multiplexed connection (`cached_conn`).
+///
+/// Both `MultiplexedConnection` and `ClusterConnection` pipeline concurrent
+/// commands safely over a shared socket when cloned. Callers clone this handle
+/// under a brief mutex and drop the lock before awaiting network I/O, so
+/// concurrent `enqueue`, `record_attempt`, `XACK`, and `touch_pending_entry`
+/// calls never serialize on a per-RTT lock.
+///
+/// Each established connection carries its own `broken` flag (`Arc<AtomicBool>`):
+/// a failing command marks that generation broken without racing against a
+/// sibling that already replaced it with a fresh connection.
+#[derive(Clone)]
+struct SharedRedisConn {
+    conn: RedisConnectionKind,
+    broken: Arc<AtomicBool>,
+}
+
+impl SharedRedisConn {
+    fn from_owned(owned: RedisConnectionOwned) -> Self {
+        Self {
+            conn: owned.conn,
+            broken: Arc::new(AtomicBool::new(owned.broken)),
+        }
+    }
+
+    fn is_broken(&self) -> bool {
+        self.broken.load(Ordering::Acquire)
+    }
+
+    fn mark_broken(&self) {
+        self.broken.store(true, Ordering::Release);
+    }
+
+    async fn cmd_checked(
+        &mut self,
+        cmd: &redis::Cmd,
+    ) -> (Result<redis::Value, StreamsQueueError>, bool) {
+        let result = tokio::time::timeout(REDIS_COMMAND_TIMEOUT, async {
+            match &mut self.conn {
+                RedisConnectionKind::Standalone(conn) => cmd.query_async(conn).await,
+                RedisConnectionKind::Cluster(conn) => cmd.query_async(conn).await,
+            }
+        })
+        .await;
+
+        match result {
+            Ok(Ok(value)) => (Ok(value), false),
+            Ok(Err(e)) => {
+                let dropped = crate::redis::error_indicates_broken_connection(&e);
+                if dropped {
+                    self.mark_broken();
+                }
+                (Err(e.into()), dropped)
+            }
+            Err(_elapsed) => {
+                self.mark_broken();
+                (
+                    Err(StreamsQueueError::RedisError(
+                        "command timed out after 10s".to_string(),
+                    )),
+                    false,
+                )
+            }
+        }
+    }
+
+    async fn cmd(&mut self, cmd: &redis::Cmd) -> Result<redis::Value, StreamsQueueError> {
+        self.cmd_checked(cmd).await.0
+    }
+
+    async fn invoke_script_checked(
+        &mut self,
+        invocation: &redis::ScriptInvocation<'_>,
+    ) -> (Result<redis::Value, StreamsQueueError>, bool) {
+        let result = tokio::time::timeout(REDIS_COMMAND_TIMEOUT, async {
+            match &mut self.conn {
+                RedisConnectionKind::Standalone(conn) => invocation.invoke_async(conn).await,
+                RedisConnectionKind::Cluster(conn) => invocation.invoke_async(conn).await,
+            }
+        })
+        .await;
+
+        match result {
+            Ok(Ok(value)) => (Ok(value), false),
+            Ok(Err(e)) => {
+                let dropped = crate::redis::error_indicates_broken_connection(&e);
+                if dropped {
+                    self.mark_broken();
+                }
+                (Err(e.into()), dropped)
+            }
+            Err(_elapsed) => {
+                self.mark_broken();
+                (
+                    Err(StreamsQueueError::RedisError(
+                        "command timed out after 10s".to_string(),
+                    )),
+                    false,
+                )
+            }
+        }
+    }
+
+    async fn invoke_script(
+        &mut self,
+        invocation: &redis::ScriptInvocation<'_>,
+    ) -> Result<redis::Value, StreamsQueueError> {
+        self.invoke_script_checked(invocation).await.0
+    }
+
+    fn arm_cancel_eviction(&self, armed: bool) -> SharedMarkBrokenOnDrop {
+        SharedMarkBrokenOnDrop {
+            broken: Arc::clone(&self.broken),
+            armed,
+        }
+    }
+}
+
+struct SharedMarkBrokenOnDrop {
+    broken: Arc<AtomicBool>,
+    armed: bool,
+}
+
+impl Drop for SharedMarkBrokenOnDrop {
+    fn drop(&mut self) {
+        if self.armed {
+            self.broken.store(true, Ordering::Release);
+        }
+    }
 }
 
 impl RedisConnectionOwned {
@@ -646,7 +1091,6 @@ impl RedisConnectionOwned {
             Ok(Err(e)) => {
                 if crate::redis::error_indicates_broken_connection(&e) {
                     self.broken = true;
-                    self.dropped = true;
                 }
                 Err(e.into())
             }
@@ -879,10 +1323,10 @@ pub struct RedisStreamQueue<T> {
     /// Redis client (cheap to clone, used to create per-worker connections)
     client: RedisClient,
     /// Per-worker cached control/fast-path connection (created lazily on first
-    /// use). Serves `enqueue`, `read_own_pending`, `record_attempt`, `XACK`,
-    /// `touch_pending_entry`, requeues, DLQ moves, janitor maintenance, and
-    /// non-blocking or single-lease reads.
-    cached_conn: Arc<Mutex<Option<RedisConnectionOwned>>>,
+    /// use). Callers clone the underlying `SharedRedisConn` and drop the mutex
+    /// before awaiting network I/O, so concurrent `enqueue`, `record_attempt`,
+    /// `XACK`, `touch_pending_entry`, requeues, and DLQ moves pipeline cleanly.
+    cached_conn: Arc<Mutex<Option<SharedRedisConn>>>,
     /// Dedicated connection for blocking `XREADGROUP ... BLOCK ... >` fresh
     /// reads on handles that process leases concurrently (such as `hot_worker`).
     /// Created lazily once a blocking read runs while leases are in flight, so
@@ -895,6 +1339,15 @@ pub struct RedisStreamQueue<T> {
     /// read while leases are in flight, routing subsequent blocking fresh reads
     /// through `blocking_read_conn`.
     use_blocking_read_conn: Arc<AtomicBool>,
+    /// Set when this consumer may have unstarted/retried entries in its own
+    /// PEL (startup, worker error retry, unsettled lease drop, orphan reclaim,
+    /// interrupted takeover). When `false` and before `next_pending_check_ms`,
+    /// `refill_prefetch` skips `read_own_pending` to avoid an O(in_flight) Lua
+    /// round-trip on every steady-state batch.
+    own_pending_dirty: Arc<AtomicBool>,
+    /// Unix time (ms) of the next periodic fallback `read_own_pending` check
+    /// when `own_pending_dirty` is `false`.
+    next_pending_check_ms: Arc<AtomicU64>,
     stream_name: String,
     consumer_group: String,
     consumer_name: String,
@@ -956,6 +1409,8 @@ impl<T> Clone for RedisStreamQueue<T> {
             cached_conn: Arc::new(Mutex::new(None)), // Fresh cache for this worker
             blocking_read_conn: Arc::new(Mutex::new(None)),
             use_blocking_read_conn: Arc::new(AtomicBool::new(false)),
+            own_pending_dirty: Arc::new(AtomicBool::new(true)),
+            next_pending_check_ms: Arc::new(AtomicU64::new(0)),
             stream_name: self.stream_name.clone(),
             consumer_group: self.consumer_group.clone(),
             consumer_name: format!("consumer-{}", Uuid::new_v4()), // NEW unique name!
@@ -995,6 +1450,8 @@ impl<T> RedisStreamQueue<T> {
             cached_conn: Arc::new(Mutex::new(None)),
             blocking_read_conn: Arc::new(Mutex::new(None)),
             use_blocking_read_conn: Arc::new(AtomicBool::new(false)),
+            own_pending_dirty: Arc::new(AtomicBool::new(true)),
+            next_pending_check_ms: Arc::new(AtomicU64::new(0)),
             stream_name,
             consumer_group: DEFAULT_CONSUMER_GROUP.to_string(),
             consumer_name,
@@ -1032,6 +1489,8 @@ impl<T> RedisStreamQueue<T> {
             cached_conn: Arc::new(Mutex::new(None)),
             blocking_read_conn: Arc::new(Mutex::new(None)),
             use_blocking_read_conn: Arc::new(AtomicBool::new(false)),
+            own_pending_dirty: Arc::new(AtomicBool::new(true)),
+            next_pending_check_ms: Arc::new(AtomicU64::new(0)),
             stream_name,
             consumer_group: DEFAULT_CONSUMER_GROUP.to_string(),
             consumer_name,
@@ -1050,15 +1509,31 @@ impl<T> RedisStreamQueue<T> {
         }
     }
 
-    /// Get a connection from `slot`, creating one if necessary. Connections
-    /// marked broken by a previous command failure or cancelled blocking read
-    /// are evicted here, so the caller always gets a connection that is at
-    /// least freshly established.
-    async fn get_connection_from<'a>(
-        &'a self,
-        slot: &'a Mutex<Option<RedisConnectionOwned>>,
-    ) -> Result<tokio::sync::MutexGuard<'a, Option<RedisConnectionOwned>>, StreamsQueueError> {
-        let mut guard = slot.lock().await;
+    /// Get a cloneable handle to the shared multiplexed connection, creating
+    /// or replacing it if none is cached or the cached generation was marked
+    /// broken. The mutex is dropped immediately before returning so callers
+    /// never serialize across network I/O.
+    async fn get_connection(&self) -> Result<SharedRedisConn, StreamsQueueError> {
+        let mut guard = self.cached_conn.lock().await;
+        if guard.as_ref().is_some_and(SharedRedisConn::is_broken) {
+            *guard = None;
+        }
+        if let Some(conn) = guard.as_ref() {
+            return Ok(conn.clone());
+        }
+        let owned = self.client.connect().await?;
+        let shared = SharedRedisConn::from_owned(owned);
+        *guard = Some(shared.clone());
+        Ok(shared)
+    }
+
+    /// Get exclusive access to the dedicated blocking-read connection, creating
+    /// or replacing it if none is cached or the previous read was broken or
+    /// cancelled.
+    async fn get_blocking_connection(
+        &self,
+    ) -> Result<tokio::sync::MutexGuard<'_, Option<RedisConnectionOwned>>, StreamsQueueError> {
+        let mut guard = self.blocking_read_conn.lock().await;
         if guard.as_ref().is_some_and(|conn| conn.broken) {
             *guard = None;
         }
@@ -1069,10 +1544,10 @@ impl<T> RedisStreamQueue<T> {
         Ok(guard)
     }
 
-    async fn get_connection(
-        &self,
-    ) -> Result<tokio::sync::MutexGuard<'_, Option<RedisConnectionOwned>>, StreamsQueueError> {
-        self.get_connection_from(&self.cached_conn).await
+    /// Signal that this consumer's own PEL may hold entries ready for
+    /// redelivery (e.g. after a janitor XAUTOCLAIM into this consumer name).
+    pub fn mark_own_pending_dirty(&self) {
+        self.own_pending_dirty.store(true, Ordering::Release);
     }
 
     pub fn with_serialization(mut self, format: Serialization) -> Self {
@@ -1096,6 +1571,8 @@ impl<T> RedisStreamQueue<T> {
             cached_conn: Arc::clone(&self.cached_conn),
             blocking_read_conn: Arc::clone(&self.blocking_read_conn),
             use_blocking_read_conn: Arc::clone(&self.use_blocking_read_conn),
+            own_pending_dirty: Arc::clone(&self.own_pending_dirty),
+            next_pending_check_ms: Arc::clone(&self.next_pending_check_ms),
             stream_name: self.stream_name.clone(),
             consumer_group: self.consumer_group.clone(),
             consumer_name: self.consumer_name.clone(),
@@ -1118,8 +1595,7 @@ impl<T> RedisStreamQueue<T> {
     /// (i.e. delivered to *some* consumer but not yet ACKed). Useful for
     /// monitoring backpressure independently of total queue depth.
     pub async fn pending_len(&self) -> Result<usize, StreamsQueueError> {
-        let mut guard = self.get_connection().await?;
-        let conn = guard.as_mut().unwrap();
+        let mut conn = self.get_connection().await?;
 
         let result = conn
             .cmd(
@@ -1144,8 +1620,7 @@ impl<T> RedisStreamQueue<T> {
     }
 
     pub async fn consumer_has_pending(&self) -> Result<bool, StreamsQueueError> {
-        let mut guard = self.get_connection().await?;
-        let conn = guard.as_mut().unwrap();
+        let mut conn = self.get_connection().await?;
 
         let result = conn
             .cmd(
@@ -1192,50 +1667,14 @@ impl<T> RedisStreamQueue<T> {
         &self,
         msg_id: &str,
     ) -> Result<PendingTouch, StreamsQueueError> {
-        let mut guard = self.get_connection().await?;
-        let conn = guard.as_mut().unwrap();
-
-        // KEYS[1] stream; ARGV[1] group, ARGV[2] consumer, ARGV[3] entry id.
-        // XPENDING's consumer filter makes the guard a single call: it only
-        // returns the entry when it is both still pending AND still owned
-        // by ARGV[2]. Guard and XCLAIM are atomic inside the script, so a
-        // concurrent XAUTOCLAIM cannot slip between them.
-        // Returns 1 touched, 2 trimmed, 3 reclaimed, 0 acknowledged.
-        let script = r#"
-            local function entry_exists()
-                return #redis.call('XRANGE', KEYS[1], ARGV[3], ARGV[3]) > 0
-            end
-            local owned = redis.call(
-                'XPENDING', KEYS[1], ARGV[1], ARGV[3], ARGV[3], 1, ARGV[2]
-            )
-            if #owned > 0 then
-                if not entry_exists() then
-                    return 2
-                end
-                redis.call('XCLAIM', KEYS[1], ARGV[1], ARGV[2], 0, ARGV[3], 'JUSTID')
-                return 1
-            end
-            if #redis.call('XPENDING', KEYS[1], ARGV[1], ARGV[3], ARGV[3], 1) > 0 then
-                return 3
-            end
-            if not entry_exists() then
-                return 2
-            end
-            return 0
-        "#;
-
-        let value = conn
-            .cmd(
-                &redis::cmd("EVAL")
-                    .arg(script)
-                    .arg(1)
-                    .arg(&self.stream_name)
-                    .arg(&self.consumer_group)
-                    .arg(&self.consumer_name)
-                    .arg(msg_id)
-                    .clone(),
-            )
-            .await?;
+        let mut conn = self.get_connection().await?;
+        let mut invocation = TOUCH_PENDING_ENTRY_SCRIPT.prepare_invoke();
+        invocation
+            .key(&self.stream_name)
+            .arg(&self.consumer_group)
+            .arg(&self.consumer_name)
+            .arg(msg_id);
+        let value = conn.invoke_script(&invocation).await?;
         let outcome: i64 = redis::from_redis_value_ref(&value)?;
         Ok(match outcome {
             1 => PendingTouch::Touched,
@@ -1287,56 +1726,25 @@ impl<T> RedisStreamQueue<T> {
         self
     }
 
-    /// Unregister this consumer from the group on graceful shutdown.
-    ///
-    /// XGROUP DELCONSUMER does not release the consumer's pending messages to
-    /// the group: it discards its PEL entries, so those messages are never
-    /// redelivered or reclaimed (XAUTOCLAIM only sees pending entries). Call
-    /// this only once `consumer_has_pending()` is false.
+    /// Only unregister an empty consumer. A cancelled blocking read or an
+    /// in-progress reclaim can add a delivery after the last pending check.
+    /// Check and delete in one Redis script so DELCONSUMER cannot discard it.
     pub async fn unregister_consumer(&self) -> Result<(), StreamsQueueError> {
-        let mut guard = self.get_connection().await?;
-        let conn = guard.as_mut().unwrap();
-
-        let result: Result<i64, _> = redis::from_redis_value_ref(
-            &conn
-                .cmd(
-                    &redis::cmd("XGROUP")
-                        .arg("DELCONSUMER")
-                        .arg(&self.stream_name)
-                        .arg(&self.consumer_group)
-                        .arg(&self.consumer_name)
-                        .clone(),
-                )
-                .await?,
+        let mut conn = self.get_connection().await?;
+        let mut invocation = DELETE_STALE_CONSUMER_SCRIPT.prepare_invoke();
+        invocation
+            .key(&self.stream_name)
+            .arg(&self.consumer_group)
+            .arg(&self.consumer_name)
+            .arg(-1) // On shutdown any idle time qualifies, including zero.
+            .arg(-1);
+        let deleted: i64 = redis::from_redis_value_ref(&conn.invoke_script(&invocation).await?)?;
+        tracing::debug!(
+            consumer = %self.consumer_name,
+            stream = %self.stream_name,
+            deleted = deleted == 1,
+            "Finished Redis consumer shutdown"
         );
-
-        match result {
-            Ok(discarded) => {
-                if discarded > 0 {
-                    tracing::warn!(
-                        "Unregistered consumer {} from {} (discarded {} pending messages)",
-                        self.consumer_name,
-                        self.stream_name,
-                        discarded,
-                    );
-                } else {
-                    tracing::debug!(
-                        "Unregistered consumer {} from {}",
-                        self.consumer_name,
-                        self.stream_name,
-                    );
-                }
-            }
-            Err(e) => {
-                tracing::warn!(
-                    "Failed to unregister consumer {} from {}: {}",
-                    self.consumer_name,
-                    self.stream_name,
-                    e,
-                );
-            }
-        }
-
         Ok(())
     }
 
@@ -1353,14 +1761,7 @@ impl<T> RedisStreamQueue<T> {
             return Ok(());
         }
 
-        let mut guard = self.get_connection().await?;
-        // Concurrent first-use callers all pass the optimistic check above,
-        // then serialize on the cached connection mutex. Re-check while
-        // holding that mutex so only the first caller issues XGROUP CREATE.
-        if self.consumer_group_ensured.load(Ordering::Acquire) {
-            return Ok(());
-        }
-        let conn = guard.as_mut().unwrap();
+        let mut conn = self.get_connection().await?;
 
         // Choose the starting position for a NEW consumer group:
         //   - With `startup_window_ms` set: `<now - window>-0`. A brand-new
@@ -1452,8 +1853,7 @@ impl<T> RedisStreamQueue<T> {
             return Ok(0);
         }
 
-        let mut guard = self.get_connection().await?;
-        let conn = guard.as_mut().unwrap();
+        let mut conn = self.get_connection().await?;
 
         let mut total_claimed = 0;
         let mut cursor = "0-0".to_string();
@@ -1512,6 +1912,7 @@ impl<T> RedisStreamQueue<T> {
         }
 
         if total_claimed > 0 {
+            self.mark_own_pending_dirty();
             tracing::warn!(
                 "Total {} orphaned messages recovered from {}",
                 total_claimed,
@@ -1573,8 +1974,7 @@ impl<T> RedisStreamQueue<T> {
         // Make sure the group exists first (also handles MKSTREAM for empty streams).
         self.ensure_consumer_group().await?;
 
-        let mut guard = self.get_connection().await?;
-        let conn = guard.as_mut().unwrap();
+        let mut conn = self.get_connection().await?;
 
         let now_ms = chrono::Utc::now().timestamp_millis() as u64;
         let cutoff_ms = now_ms.saturating_sub(window_ms);
@@ -1599,19 +1999,14 @@ impl<T> RedisStreamQueue<T> {
         // Anything older than `cutoff_ms` is then never delivered to this
         // group via XREADGROUP > . The entries skipped are counted for the
         // log, on the server and up to a limit, so no payload leaves Redis.
-        let advanced = conn
-            .cmd(
-                &redis::cmd("EVAL")
-                    .arg(FAST_FORWARD_LUA)
-                    .arg(1)
-                    .arg(&self.stream_name)
-                    .arg(&self.consumer_group)
-                    .arg(format!("{}-0", cutoff_ms))
-                    .arg(stale_floor)
-                    .arg(FAST_FORWARD_COUNT_LIMIT)
-                    .clone(),
-            )
-            .await?;
+        let mut invocation = FAST_FORWARD_SCRIPT.prepare_invoke();
+        invocation
+            .key(&self.stream_name)
+            .arg(&self.consumer_group)
+            .arg(format!("{}-0", cutoff_ms))
+            .arg(stale_floor)
+            .arg(FAST_FORWARD_COUNT_LIMIT);
+        let advanced = conn.invoke_script(&invocation).await?;
 
         // Nil: the stream or group is gone, or already within the window.
         let Ok((last_delivered_id, skipped)) =
@@ -1667,8 +2062,7 @@ impl<T> RedisStreamQueue<T> {
     pub async fn purge_old_pending(&self, max_age_ms: u64) -> Result<usize, StreamsQueueError> {
         self.ensure_consumer_group().await?;
 
-        let mut guard = self.get_connection().await?;
-        let conn = guard.as_mut().unwrap();
+        let mut conn = self.get_connection().await?;
 
         let cutoff_ms = chrono::Utc::now().timestamp_millis() as u64 - max_age_ms;
         let mut total_purged: usize = 0;
@@ -1890,8 +2284,7 @@ impl<T> RedisStreamQueue<T> {
             );
         }
 
-        let mut guard = self.get_connection().await?;
-        let conn = guard.as_mut().unwrap();
+        let mut conn = self.get_connection().await?;
 
         // XINFO CONSUMERS <stream> <group>
         let result = conn
@@ -1990,7 +2383,8 @@ impl<T> RedisStreamQueue<T> {
                     self.stream_name,
                     idle,
                 );
-                self.claim_consumer_pending(conn, &consumer_name).await?;
+                self.claim_consumer_pending(&mut conn, &consumer_name)
+                    .await?;
             }
 
             // XGROUP DELCONSUMER <stream> <group> <consumer>, only if the
@@ -2004,21 +2398,15 @@ impl<T> RedisStreamQueue<T> {
                     INACTIVE_CONSUMER_THRESHOLD_MS as i64,
                 )
             };
-            let del_result: Result<i64, _> = redis::from_redis_value_ref(
-                &conn
-                    .cmd(
-                        &redis::cmd("EVAL")
-                            .arg(DELETE_STALE_CONSUMER_LUA)
-                            .arg(1)
-                            .arg(&self.stream_name)
-                            .arg(&self.consumer_group)
-                            .arg(&consumer_name)
-                            .arg(min_idle_ms)
-                            .arg(min_inactive_ms)
-                            .clone(),
-                    )
-                    .await?,
-            );
+            let mut del_invocation = DELETE_STALE_CONSUMER_SCRIPT.prepare_invoke();
+            del_invocation
+                .key(&self.stream_name)
+                .arg(&self.consumer_group)
+                .arg(&consumer_name)
+                .arg(min_idle_ms)
+                .arg(min_inactive_ms);
+            let del_result: Result<i64, _> =
+                redis::from_redis_value_ref(&conn.invoke_script(&del_invocation).await?);
 
             match del_result {
                 Ok(1) => {
@@ -2071,40 +2459,23 @@ impl<T> RedisStreamQueue<T> {
     /// delivery (see `recover_orphaned_items`).
     async fn claim_consumer_pending(
         &self,
-        conn: &mut RedisConnectionOwned,
+        conn: &mut SharedRedisConn,
         consumer: &str,
     ) -> Result<(), StreamsQueueError> {
-        let script = r#"
-            local entries = redis.call('XPENDING', KEYS[1], ARGV[1], '-', '+', 100, ARGV[2])
-            if #entries == 0 then
-                return 0
-            end
-            local args = {KEYS[1], ARGV[1], ARGV[3], 0}
-            for _, entry in ipairs(entries) do
-                args[#args + 1] = entry[1]
-            end
-            args[#args + 1] = 'JUSTID'
-            redis.call('XCLAIM', unpack(args))
-            return #entries
-        "#;
+        let mut invocation = CLAIM_CONSUMER_PENDING_SCRIPT.prepare_invoke();
+        invocation
+            .key(&self.stream_name)
+            .arg(&self.consumer_group)
+            .arg(consumer)
+            .arg(&self.consumer_name);
         // XCLAIM drops deleted entries from the PEL instead of moving them,
         // so every pass shrinks the consumer's list.
         loop {
-            let moved: i64 = redis::from_redis_value_ref(
-                &conn
-                    .cmd(
-                        &redis::cmd("EVAL")
-                            .arg(script)
-                            .arg(1)
-                            .arg(&self.stream_name)
-                            .arg(&self.consumer_group)
-                            .arg(consumer)
-                            .arg(&self.consumer_name)
-                            .clone(),
-                    )
-                    .await?,
-            )
-            .unwrap_or(0);
+            let moved: i64 =
+                redis::from_redis_value_ref(&conn.invoke_script(&invocation).await?).unwrap_or(0);
+            if moved > 0 {
+                self.mark_own_pending_dirty();
+            }
             if moved < 100 {
                 return Ok(());
             }
@@ -2119,8 +2490,7 @@ impl<T> RedisStreamQueue<T> {
     pub async fn trim_stream(&self) -> Result<usize, StreamsQueueError> {
         self.ensure_consumer_group().await?;
 
-        let mut guard = self.get_connection().await?;
-        let conn = guard.as_mut().unwrap();
+        let mut conn = self.get_connection().await?;
 
         // XPENDING <stream> <group> — summary form returns:
         //   [pending-count, smallest-id, largest-id, [[consumer, count], ...]]
@@ -2210,26 +2580,23 @@ impl<T> RedisStreamQueue<T> {
     /// writes to a stale socket), reconnect and send it once more instead of
     /// failing: for an enqueue the failed attempt was the only copy of the
     /// work. Timeouts are not resent; the server may have run the command.
-    async fn cmd_resending_once(
+    async fn script_resending_once(
         &self,
-        cmd: &redis::Cmd,
+        invocation: &redis::ScriptInvocation<'_>,
     ) -> Result<redis::Value, StreamsQueueError> {
-        let error = {
-            let mut guard = self.get_connection().await?;
-            let conn = guard.as_mut().unwrap();
-            match conn.cmd(cmd).await {
-                Ok(value) => return Ok(value),
-                Err(error) if conn.dropped => error,
-                Err(error) => return Err(error),
-            }
+        let mut conn = self.get_connection().await?;
+        let error = match conn.invoke_script_checked(invocation).await {
+            (Ok(value), _) => return Ok(value),
+            (Err(error), true) => error,
+            (Err(error), false) => return Err(error),
         };
         tracing::debug!(
             "Redis connection for {} was dropped ({}); resending on a fresh connection",
             self.stream_name,
             error
         );
-        let mut guard = self.get_connection().await?;
-        guard.as_mut().unwrap().cmd(cmd).await
+        let mut conn = self.get_connection().await?;
+        conn.invoke_script(invocation).await
     }
 
     fn delayed_key(&self) -> String {
@@ -2252,25 +2619,12 @@ impl<T> RedisStreamQueue<T> {
     /// slot), goes when the entry is ACKed, dead-lettered or requeued, and
     /// otherwise expires once a pending entry would be purged anyway.
     async fn record_attempt(&self, msg_id: &str) -> Result<usize, StreamsQueueError> {
-        let mut guard = self.get_connection().await?;
-        let value = guard
-            .as_mut()
-            .unwrap()
-            .cmd(
-                &redis::cmd("EVAL")
-                    .arg(
-                        r#"
-                        local starts = redis.call('INCR', KEYS[1])
-                        redis.call('PEXPIRE', KEYS[1], ARGV[1])
-                        return starts
-                    "#,
-                    )
-                    .arg(1)
-                    .arg(self.attempts_key(msg_id))
-                    .arg(IDLE_CONSUMER_WITH_PENDING_MS)
-                    .clone(),
-            )
-            .await?;
+        let mut conn = self.get_connection().await?;
+        let mut invocation = RECORD_ATTEMPT_SCRIPT.prepare_invoke();
+        invocation
+            .key(self.attempts_key(msg_id))
+            .arg(IDLE_CONSUMER_WITH_PENDING_MS);
+        let value = conn.invoke_script(&invocation).await?;
         Ok(redis::from_redis_value_ref::<i64>(&value)?.max(1) as usize)
     }
 
@@ -2315,8 +2669,8 @@ impl<T> RedisStreamQueue<T> {
             return (next_check_ms, 0);
         }
         let result = {
-            let mut guard = match self.get_connection().await {
-                Ok(guard) => guard,
+            let mut conn = match self.get_connection().await {
+                Ok(conn) => conn,
                 Err(error) => {
                     tracing::debug!(
                         "Could not promote delayed retries on {}: {}",
@@ -2326,27 +2680,20 @@ impl<T> RedisStreamQueue<T> {
                     return (self.next_delayed_check_ms.load(Ordering::Acquire), 0);
                 }
             };
-            guard
-                .as_mut()
-                .unwrap()
-                .cmd(
-                    &redis::cmd("EVAL")
-                        .arg(PROMOTE_DELAYED_LUA)
-                        .arg(5)
-                        .arg(&self.stream_name)
-                        .arg(self.delayed_key())
-                        .arg(self.delayed_entries_key())
-                        .arg(self.interrupted_key())
-                        .arg(self.interrupted_entries_key())
-                        .arg(now_ms)
-                        .arg(DELAYED_PROMOTE_BATCH)
-                        .arg(STREAM_MAXLEN)
-                        .arg(STREAM_HARD_MAXLEN)
-                        .arg(&self.consumer_group)
-                        .arg(&self.consumer_name)
-                        .clone(),
-                )
-                .await
+            let mut invocation = PROMOTE_DELAYED_SCRIPT.prepare_invoke();
+            invocation
+                .key(&self.stream_name)
+                .key(self.delayed_key())
+                .key(self.delayed_entries_key())
+                .key(self.interrupted_key())
+                .key(self.interrupted_entries_key())
+                .arg(now_ms)
+                .arg(DELAYED_PROMOTE_BATCH)
+                .arg(STREAM_MAXLEN)
+                .arg(STREAM_HARD_MAXLEN)
+                .arg(&self.consumer_group)
+                .arg(&self.consumer_name);
+            conn.invoke_script(&invocation).await
         };
         let mut next_check_ms = period_ms;
         let mut taken_over = 0;
@@ -2407,28 +2754,22 @@ impl<T: Send + Sync + Serialize + DeserializeOwned> Queue<T> for RedisStreamQueu
         // deliveries (see `trim_stream_lua!`); with `trim_stream` in the
         // janitor this bounds memory growth, so we no longer need a
         // per-message XDEL after successful processing.
-        self.cmd_resending_once(
-            &redis::cmd("EVAL")
-                .arg(ENQUEUE_LUA)
-                .arg(1)
-                .arg(&self.stream_name)
-                .arg(&data)
-                .arg(STREAM_MAXLEN)
-                .arg(STREAM_HARD_MAXLEN)
-                .clone(),
-        )
-        .await?;
+        let mut invocation = ENQUEUE_SCRIPT.prepare_invoke();
+        invocation
+            .key(&self.stream_name)
+            .arg(&data)
+            .arg(STREAM_MAXLEN)
+            .arg(STREAM_HARD_MAXLEN);
+        self.script_resending_once(&invocation).await?;
 
         Ok(())
     }
 
     async fn dequeue(&self) -> Result<Option<T>, Box<dyn Error + Send + Sync>> {
-        // Ensure consumer group exists first (acquires and releases its own connection)
-        // Must be called before get_connection() to avoid deadlock (Mutex is not reentrant)
+        // Ensure consumer group exists first
         self.ensure_consumer_group().await?;
 
-        let mut guard = self.get_connection().await?;
-        let conn = guard.as_mut().unwrap();
+        let mut conn = self.get_connection().await?;
 
         // First, try to get any pending messages (previously read but not acked)
         // XREADGROUP GROUP group consumer COUNT 1 STREAMS stream 0
@@ -2514,8 +2855,7 @@ impl<T: Send + Sync + Serialize + DeserializeOwned> Queue<T> for RedisStreamQueu
     /// group. The previous behavior of returning the XPENDING count was
     /// misleading: it reported only in-flight work, not backlog.
     async fn len(&self) -> Result<usize, Box<dyn Error + Send + Sync>> {
-        let mut guard = self.get_connection().await?;
-        let conn = guard.as_mut().unwrap();
+        let mut conn = self.get_connection().await?;
 
         let result = conn
             .cmd(&redis::cmd("XLEN").arg(&self.stream_name).clone())
@@ -2534,8 +2874,7 @@ impl<T: Send + Sync + Serialize + DeserializeOwned> Queue<T> for RedisStreamQueu
         item: T,
         reason: String,
     ) -> Result<(), Box<dyn Error + Send + Sync>> {
-        let mut guard = self.get_connection().await?;
-        let conn = guard.as_mut().unwrap();
+        let mut conn = self.get_connection().await?;
 
         // Serialize the item
         let data = serialize(&item, self.serialization)
@@ -2584,25 +2923,48 @@ impl<T: Send + Sync + Serialize + DeserializeOwned + Clone + 'static> RedisStrea
         Fut: Future<Output = Result<R, Box<dyn Error + Send + Sync>>> + Send,
         R: Send + Sync,
     {
-        match self.claim_with(PROCESS_BLOCKING_MS).await? {
+        match self
+            .claim_with(PROCESS_BLOCKING_MS, self.read_batch_size)
+            .await?
+        {
             Some(lease) => lease.process(worker).await,
             None => Ok(None),
         }
     }
 
     pub async fn claim_blocking(&self) -> Result<Option<RedisQueueLease<T>>, StreamsQueueError> {
-        self.claim_with(PROCESS_BLOCKING_MS).await
+        self.claim_with(PROCESS_BLOCKING_MS, self.read_batch_size)
+            .await
+    }
+
+    /// Blocking claim capped to at most `max_batch` stream entries if a refill
+    /// is needed. Workers use this to avoid prefetching more unstarted entries
+    /// into their PEL than they have immediately available execution slots.
+    pub async fn claim_blocking_with_limit(
+        &self,
+        max_batch: usize,
+    ) -> Result<Option<RedisQueueLease<T>>, StreamsQueueError> {
+        self.claim_with(
+            PROCESS_BLOCKING_MS,
+            self.read_batch_size.min(max_batch.max(1)),
+        )
+        .await
     }
 
     pub async fn claim_now(&self) -> Result<Option<RedisQueueLease<T>>, StreamsQueueError> {
-        self.claim_with(0).await
+        self.claim_with(0, self.read_batch_size).await
     }
 
     /// Try to refill the prefetch buffer. Returns true if the buffer is
     /// non-empty after this call. `block_ms` controls how long the *new*
     /// (`>`) read blocks inside Redis; pending (`0`) reads are always
     /// non-blocking. The pending read happens first to keep retries snappy.
-    async fn refill_prefetch(&self, block_ms: u64) -> Result<bool, StreamsQueueError> {
+    async fn refill_prefetch(
+        &self,
+        block_ms: u64,
+        batch_size: usize,
+    ) -> Result<bool, StreamsQueueError> {
+        let batch_size = batch_size.max(1);
         self.drain_stats
             .refill_calls
             .fetch_add(1, Ordering::Relaxed);
@@ -2641,57 +3003,71 @@ impl<T: Send + Sync + Serialize + DeserializeOwned + Clone + 'static> RedisStrea
             }
         }
 
-        // Try pending (PEL) first, non-blocking. We must filter out
-        // msg_ids that are *currently in flight* (handed off to a worker
-        // but not yet ACKed): those entries are still in our PEL on Redis
-        // until the XACK lands. Without this filter, a refill that fires
-        // *between* batches — while an earlier batch is still being
-        // processed — would re-buffer the same un-ACKed entries and the next
-        // worker would execute them a second time. `read_own_pending` does
-        // the filtering inside Redis, so in-flight entries are never
-        // re-delivered (or re-counted) at all.
-        self.drain_stats
-            .pending_reads
-            .fetch_add(1, Ordering::Relaxed);
-        let pending_read_started = Instant::now();
-        let in_flight: Vec<String> = self.in_flight.lock().await.iter().cloned().collect();
-        self.drain_stats.observe_in_flight_depth(in_flight.len());
-        let (live, pending) = self
-            .read_own_pending(self.read_batch_size, &in_flight)
-            .await?;
-        self.drain_stats.pending_read_ms.fetch_add(
-            duration_ms(pending_read_started.elapsed()),
-            Ordering::Relaxed,
-        );
-        self.drain_stats
-            .pending_messages
-            .fetch_add((live + pending.len()) as u64, Ordering::Relaxed);
-        self.drain_stats
-            .pending_filtered_inflight
-            .fetch_add(live as u64, Ordering::Relaxed);
-        if !pending.is_empty() {
+        // Try pending (PEL) first, non-blocking, whenever our PEL may have
+        // unstarted/retried entries (startup, worker retry, dropped lease,
+        // orphan reclaim) or the periodic fallback interval has elapsed.
+        // Skipping `read_own_pending` on clean steady-state refills eliminates
+        // an O(in_flight) Lua script + `XCLAIM JUSTID` pass on every batch.
+        let now_ms = chrono::Utc::now().timestamp_millis().max(0) as u64;
+        let check_pending = self.own_pending_dirty.swap(false, Ordering::AcqRel)
+            || now_ms >= self.next_pending_check_ms.load(Ordering::Acquire);
+        let (pending_all_inflight, in_flight_non_empty) = if check_pending {
             self.drain_stats
-                .pending_buffered
-                .fetch_add(pending.len() as u64, Ordering::Relaxed);
-            let mut buf = self.prefetched.lock().await;
-            buf.extend(pending);
-            self.drain_stats.observe_prefetch_depth(buf.len());
-            self.drain_stats.maybe_log(
-                &self.stream_name,
-                &self.consumer_name,
-                self.read_batch_size,
-            );
-            return Ok(true);
-        }
-        // Every entry in our PEL is currently being processed by a sibling
-        // worker. Keep going to the fresh read below so a full in-flight PEL
-        // does not starve new backlog or spin on repeated pending reads.
-        let pending_all_inflight = live > 0;
-        if pending_all_inflight {
-            self.drain_stats
-                .pending_all_inflight
+                .pending_reads
                 .fetch_add(1, Ordering::Relaxed);
-        }
+            let pending_read_started = Instant::now();
+            let in_flight: Vec<String> = self.in_flight.lock().await.iter().cloned().collect();
+            let has_local_in_flight = !in_flight.is_empty();
+            self.drain_stats.observe_in_flight_depth(in_flight.len());
+            let (live, pending) = match self.read_own_pending(batch_size, &in_flight).await {
+                Ok(pair) => pair,
+                Err(e) => {
+                    self.own_pending_dirty.store(true, Ordering::Release);
+                    return Err(e);
+                }
+            };
+            self.drain_stats.pending_read_ms.fetch_add(
+                duration_ms(pending_read_started.elapsed()),
+                Ordering::Relaxed,
+            );
+            self.drain_stats
+                .pending_messages
+                .fetch_add((live + pending.len()) as u64, Ordering::Relaxed);
+            self.drain_stats
+                .pending_filtered_inflight
+                .fetch_add(live as u64, Ordering::Relaxed);
+            if !pending.is_empty() {
+                if pending.len() >= batch_size {
+                    // More pending entries may remain beyond this batch.
+                    self.own_pending_dirty.store(true, Ordering::Release);
+                }
+                self.drain_stats
+                    .pending_buffered
+                    .fetch_add(pending.len() as u64, Ordering::Relaxed);
+                let mut buf = self.prefetched.lock().await;
+                buf.extend(pending);
+                self.drain_stats.observe_prefetch_depth(buf.len());
+                self.drain_stats.maybe_log(
+                    &self.stream_name,
+                    &self.consumer_name,
+                    self.read_batch_size,
+                );
+                return Ok(true);
+            }
+            let recheck_ms = OWN_PENDING_RECHECK_MS.min((self.orphan_idle_ms / 3).max(50));
+            self.next_pending_check_ms
+                .store(now_ms.saturating_add(recheck_ms), Ordering::Release);
+            if live > 0 {
+                self.drain_stats
+                    .pending_all_inflight
+                    .fetch_add(1, Ordering::Relaxed);
+            }
+            (live > 0, has_local_in_flight)
+        } else {
+            let in_flight_len = self.in_flight.lock().await.len();
+            self.drain_stats.observe_in_flight_depth(in_flight_len);
+            (false, in_flight_len > 0)
+        };
 
         // Delayed infrastructure retries that are due go back into the
         // stream first, where the fresh read below picks them up. A blocking
@@ -2703,10 +3079,11 @@ impl<T: Send + Sync + Serialize + DeserializeOwned + Clone + 'static> RedisStrea
             // list: hand them out from there at once, as the reclaims they
             // are, instead of after the blocking read below.
             let in_flight: Vec<String> = self.in_flight.lock().await.iter().cloned().collect();
-            let (_, pending) = self
-                .read_own_pending(self.read_batch_size, &in_flight)
-                .await?;
+            let (_, pending) = self.read_own_pending(batch_size, &in_flight).await?;
             if !pending.is_empty() {
+                if pending.len() >= batch_size {
+                    self.own_pending_dirty.store(true, Ordering::Release);
+                }
                 self.drain_stats
                     .pending_buffered
                     .fetch_add(pending.len() as u64, Ordering::Relaxed);
@@ -2737,7 +3114,7 @@ impl<T: Send + Sync + Serialize + DeserializeOwned + Clone + 'static> RedisStrea
         // the block at `IN_FLIGHT_BLOCK_MS` bounds how long a failed/dropped
         // lease's PEL retry or a newly scheduled delayed retry waits before
         // the next `read_own_pending` / `promote_due_delayed` pass.
-        let has_in_flight = pending_all_inflight || !in_flight.is_empty();
+        let has_in_flight = pending_all_inflight || in_flight_non_empty;
         let fresh_block_ms = if has_in_flight {
             block_ms.min(IN_FLIGHT_BLOCK_MS)
         } else {
@@ -2748,9 +3125,7 @@ impl<T: Send + Sync + Serialize + DeserializeOwned + Clone + 'static> RedisStrea
         }
         self.drain_stats.fresh_reads.fetch_add(1, Ordering::Relaxed);
         let fresh_read_started = Instant::now();
-        let fresh = self
-            .read_fresh(self.read_batch_size, fresh_block_ms)
-            .await?;
+        let fresh = self.read_fresh(batch_size, fresh_block_ms).await?;
         self.drain_stats
             .fresh_read_ms
             .fetch_add(duration_ms(fresh_read_started.elapsed()), Ordering::Relaxed);
@@ -2790,52 +3165,17 @@ impl<T: Send + Sync + Serialize + DeserializeOwned + Clone + 'static> RedisStrea
         count: usize,
         in_flight: &[String],
     ) -> Result<(usize, Vec<PrefetchedMessage>), StreamsQueueError> {
-        // KEYS[1] stream; ARGV[1] group, ARGV[2] consumer, ARGV[3] count,
-        // ARGV[4..] in-flight ids. Returns {in-flight count, XCLAIM reply}.
-        let script = r#"
-            local want = tonumber(ARGV[3])
-            local busy = {}
-            for i = 4, #ARGV do
-                busy[ARGV[i]] = true
-            end
-            local pending = redis.call(
-                'XPENDING', KEYS[1], ARGV[1], '-', '+', want + #ARGV - 3, ARGV[2]
-            )
-            local live = {KEYS[1], ARGV[1], ARGV[2], 0}
-            local redeliver = {KEYS[1], ARGV[1], ARGV[2], 0}
-            local live_count, redeliver_count = 0, 0
-            for _, entry in ipairs(pending) do
-                if busy[entry[1]] then
-                    live[#live + 1] = entry[1]
-                    live_count = live_count + 1
-                elseif redeliver_count < want then
-                    redeliver[#redeliver + 1] = entry[1]
-                    redeliver_count = redeliver_count + 1
-                end
-            end
-            if live_count > 0 then
-                live[#live + 1] = 'JUSTID'
-                redis.call('XCLAIM', unpack(live))
-            end
-            local claimed = {}
-            if redeliver_count > 0 then
-                claimed = redis.call('XCLAIM', unpack(redeliver))
-            end
-            return {live_count, claimed}
-        "#;
-
-        let mut cmd = redis::cmd("EVAL");
-        cmd.arg(script)
-            .arg(1)
-            .arg(&self.stream_name)
+        let mut invocation = READ_OWN_PENDING_SCRIPT.prepare_invoke();
+        invocation
+            .key(&self.stream_name)
             .arg(&self.consumer_group)
             .arg(&self.consumer_name)
             .arg(count);
         for id in in_flight {
-            cmd.arg(id);
+            invocation.arg(id);
         }
 
-        let result = match self.cmd_on_group(&cmd).await {
+        let result = match self.script_on_group(&invocation).await {
             Ok(result) => result,
             // A consumer group that does not exist yet has no PEL.
             Err(StreamsQueueError::RedisError(e)) if e.contains("NOGROUP") => {
@@ -2888,12 +3228,11 @@ impl<T: Send + Sync + Serialize + DeserializeOwned + Clone + 'static> RedisStrea
         }
         cmd.arg("STREAMS").arg(&self.stream_name).arg(">");
 
-        let slot = if block_ms > 0 && self.use_blocking_read_conn.load(Ordering::Acquire) {
-            &self.blocking_read_conn
+        let result = if block_ms > 0 && self.use_blocking_read_conn.load(Ordering::Acquire) {
+            self.cmd_on_group_blocking(&cmd).await?
         } else {
-            &self.cached_conn
+            self.cmd_on_group_shared(&cmd, block_ms > 0).await?
         };
-        let result = self.cmd_on_group_using(slot, &cmd, block_ms > 0).await?;
         let delivered_at = tokio::time::Instant::now();
         Ok(parse_stream_messages(&result)
             .into_iter()
@@ -2910,31 +3249,84 @@ impl<T: Send + Sync + Serialize + DeserializeOwned + Clone + 'static> RedisStrea
             .collect())
     }
 
-    /// Run a consumer-group command on the control connection, recreating the
-    /// group once when it has gone missing.
-    async fn cmd_on_group(&self, cmd: &redis::Cmd) -> Result<redis::Value, StreamsQueueError> {
-        self.cmd_on_group_using(&self.cached_conn, cmd, false).await
+    /// Run a consumer-group Lua script on the shared multiplexed connection,
+    /// recreating the group once when it has gone missing.
+    async fn script_on_group(
+        &self,
+        invocation: &redis::ScriptInvocation<'_>,
+    ) -> Result<redis::Value, StreamsQueueError> {
+        let first_attempt = {
+            let mut conn = self.get_connection().await?;
+            conn.invoke_script(invocation).await
+        };
+
+        match first_attempt {
+            Ok(result) => Ok(result),
+            Err(StreamsQueueError::RedisError(e)) if e.contains("NOGROUP") => {
+                self.consumer_group_ensured
+                    .store(false, std::sync::atomic::Ordering::Release);
+                self.drain_stats
+                    .nogroup_recoveries
+                    .fetch_add(1, Ordering::Relaxed);
+                self.ensure_consumer_group().await?;
+                let mut conn = self.get_connection().await?;
+                conn.invoke_script(invocation).await
+            }
+            Err(e) => Err(e),
+        }
     }
 
-    /// Run a consumer-group command on `slot`, recreating the group once when
-    /// it has gone missing. When `evict_on_cancel` is true (blocking
-    /// `XREADGROUP BLOCK`), dropping the future mid-await marks the connection
-    /// broken so the next caller opens a fresh socket instead of queuing behind
-    /// the still-blocked command on Redis.
-    async fn cmd_on_group_using(
+    /// Run a consumer-group command on the shared multiplexed connection,
+    /// recreating the group once when it has gone missing. When
+    /// `evict_on_cancel` is true (pre-latch blocking `XREADGROUP BLOCK`),
+    /// dropping the future mid-await marks the connection broken so the next
+    /// caller opens a fresh socket instead of queuing behind the still-blocked
+    /// command on Redis.
+    async fn cmd_on_group_shared(
         &self,
-        slot: &Mutex<Option<RedisConnectionOwned>>,
         cmd: &redis::Cmd,
         evict_on_cancel: bool,
     ) -> Result<redis::Value, StreamsQueueError> {
-        // Hold the connection lock only for the command itself: the NOGROUP
-        // recovery below re-enters `ensure_consumer_group()` (which locks
-        // `cached_conn`) and re-acquires `slot`, so recovering while this guard
-        // was still alive would permanently deadlock the worker future.
         let first_attempt = {
-            let mut guard = self.get_connection_from(slot).await?;
-            let conn = guard.as_mut().unwrap();
+            let mut conn = self.get_connection().await?;
             let mut cancel_guard = conn.arm_cancel_eviction(evict_on_cancel);
+            let result = conn.cmd(cmd).await;
+            cancel_guard.armed = false;
+            result
+        };
+
+        match first_attempt {
+            Ok(result) => Ok(result),
+            Err(StreamsQueueError::RedisError(e)) if e.contains("NOGROUP") => {
+                self.consumer_group_ensured
+                    .store(false, std::sync::atomic::Ordering::Release);
+                self.drain_stats
+                    .nogroup_recoveries
+                    .fetch_add(1, Ordering::Relaxed);
+                self.ensure_consumer_group().await?;
+                let mut conn = self.get_connection().await?;
+                let mut cancel_guard = conn.arm_cancel_eviction(evict_on_cancel);
+                let result = conn.cmd(cmd).await;
+                cancel_guard.armed = false;
+                result
+            }
+            Err(e) => Err(e),
+        }
+    }
+
+    /// Run a blocking consumer-group command on the dedicated
+    /// `blocking_read_conn`, recreating the group once when it has gone
+    /// missing.
+    async fn cmd_on_group_blocking(
+        &self,
+        cmd: &redis::Cmd,
+    ) -> Result<redis::Value, StreamsQueueError> {
+        // Release the blocking connection lock before `ensure_consumer_group()`
+        // on NOGROUP so recovery never nests connection locks.
+        let first_attempt = {
+            let mut guard = self.get_blocking_connection().await?;
+            let conn = guard.as_mut().unwrap();
+            let mut cancel_guard = conn.arm_cancel_eviction(true);
             let result = cancel_guard.conn.cmd(cmd).await;
             cancel_guard.armed = false;
             result
@@ -2943,19 +3335,15 @@ impl<T: Send + Sync + Serialize + DeserializeOwned + Clone + 'static> RedisStrea
         match first_attempt {
             Ok(result) => Ok(result),
             Err(StreamsQueueError::RedisError(e)) if e.contains("NOGROUP") => {
-                // `hot queue clear` deletes Redis stream keys, which also
-                // deletes consumer groups. Long-lived workers keep queue
-                // handles, so recover by recreating the group and retrying
-                // the command once.
                 self.consumer_group_ensured
                     .store(false, std::sync::atomic::Ordering::Release);
                 self.drain_stats
                     .nogroup_recoveries
                     .fetch_add(1, Ordering::Relaxed);
                 self.ensure_consumer_group().await?;
-                let mut guard = self.get_connection_from(slot).await?;
+                let mut guard = self.get_blocking_connection().await?;
                 let conn = guard.as_mut().unwrap();
-                let mut cancel_guard = conn.arm_cancel_eviction(evict_on_cancel);
+                let mut cancel_guard = conn.arm_cancel_eviction(true);
                 let result = cancel_guard.conn.cmd(cmd).await;
                 cancel_guard.armed = false;
                 result
@@ -2977,7 +3365,7 @@ impl<T: Send + Sync + Serialize + DeserializeOwned + Clone + 'static> RedisStrea
         Fut: Future<Output = Result<R, Box<dyn Error + Send + Sync>>> + Send,
         R: Send + Sync,
     {
-        match self.claim_with(block_ms).await? {
+        match self.claim_with(block_ms, self.read_batch_size).await? {
             Some(lease) => lease.process(worker).await,
             None => Ok(None),
         }
@@ -2986,6 +3374,7 @@ impl<T: Send + Sync + Serialize + DeserializeOwned + Clone + 'static> RedisStrea
     async fn claim_with(
         &self,
         block_ms: u64,
+        batch_size: usize,
     ) -> Result<Option<RedisQueueLease<T>>, StreamsQueueError> {
         // Cached after the first call — no Redis round-trip on the hot path.
         // The dedicated janitor task in `hot_worker::server` runs XAUTOCLAIM
@@ -2996,7 +3385,7 @@ impl<T: Send + Sync + Serialize + DeserializeOwned + Clone + 'static> RedisStrea
         let prefetched = match self.pop_prefetched().await {
             Some(m) => m,
             None => {
-                if !self.refill_prefetch(block_ms).await? {
+                if !self.refill_prefetch(block_ms, batch_size).await? {
                     self.drain_stats.claim_none.fetch_add(1, Ordering::Relaxed);
                     self.drain_stats.maybe_log(
                         &self.stream_name,
@@ -3269,6 +3658,7 @@ impl<T: Send + Sync + Serialize + DeserializeOwned + Clone + 'static> RedisStrea
                 // surfaces as the "exceeded max retries, moving to DLQ" WARN
                 // below. Promoting every retry to WARN spams the log with
                 // 3 lines per genuinely-failed message.
+                self.mark_own_pending_dirty();
                 tracing::debug!(
                     "Worker failed for message {} (attempt {}/{}): {}. Will retry.",
                     msg_id,
@@ -3286,26 +3676,14 @@ impl<T: Send + Sync + Serialize + DeserializeOwned + Clone + 'static> RedisStrea
     /// the stream: a delivery trimmed while it ran loses its PEL record once
     /// any XCLAIM touches it, and there is nothing left to retry.
     async fn ack_processed(&self, msg_id: &str) -> Result<(), StreamsQueueError> {
-        let mut guard = self.get_connection().await?;
-        let conn = guard.as_mut().unwrap();
-        let ack_value = conn
-            .cmd(
-                &redis::cmd("EVAL")
-                    .arg(
-                        r#"
-                        local acked = redis.call('XACK', KEYS[1], ARGV[1], ARGV[2])
-                        redis.call('DEL', KEYS[2])
-                        return acked
-                    "#,
-                    )
-                    .arg(2)
-                    .arg(&self.stream_name)
-                    .arg(self.attempts_key(msg_id))
-                    .arg(&self.consumer_group)
-                    .arg(msg_id)
-                    .clone(),
-            )
-            .await?;
+        let mut conn = self.get_connection().await?;
+        let mut invocation = ACK_PROCESSED_SCRIPT.prepare_invoke();
+        invocation
+            .key(&self.stream_name)
+            .key(self.attempts_key(msg_id))
+            .arg(&self.consumer_group)
+            .arg(msg_id);
+        let ack_value = conn.invoke_script(&invocation).await?;
         let Err(error) = require_single_stream_ack(&ack_value, msg_id) else {
             return Ok(());
         };
@@ -3373,49 +3751,21 @@ impl<T: Send + Sync + Serialize + DeserializeOwned + Clone + 'static> RedisStrea
         if !backoff.is_zero() {
             let due_ms = (chrono::Utc::now().timestamp_millis().max(0) as u64)
                 .saturating_add(duration_ms(backoff));
-            // KEYS[1] stream, KEYS[2] delayed ZSET, KEYS[3] delayed entries,
-            // KEYS[4] attempts; ARGV[1] group, ARGV[2] entry id, ARGV[3] due
-            // ms, ARGV[4] payload, ARGV[5] reason, ARGV[6] timestamp, ARGV[7]
-            // carry. The ACK comes first, so a failed one writes nothing.
-            let script = r#"
-                local acked = redis.call('XACK', KEYS[1], ARGV[1], ARGV[2])
-                if acked ~= 1 then
-                    return redis.error_reply('infra retry XACK failed for ' .. ARGV[2])
-                end
-                local id = ARGV[2]
-                redis.call(
-                    'HSET', KEYS[3],
-                    id .. ':payload', ARGV[4],
-                    id .. ':reason', ARGV[5],
-                    id .. ':timestamp', ARGV[6],
-                    id .. ':prior_deliveries', ARGV[7]
-                )
-                redis.call('ZADD', KEYS[2], ARGV[3], id)
-                redis.call('DEL', KEYS[4])
-                return 1
-            "#;
-            let mut guard = self.get_connection().await?;
-            guard
-                .as_mut()
-                .unwrap()
-                .cmd(
-                    &redis::cmd("EVAL")
-                        .arg(script)
-                        .arg(4)
-                        .arg(&self.stream_name)
-                        .arg(self.delayed_key())
-                        .arg(self.delayed_entries_key())
-                        .arg(self.attempts_key(msg_id))
-                        .arg(&self.consumer_group)
-                        .arg(msg_id)
-                        .arg(due_ms)
-                        .arg(payload)
-                        .arg(&reason)
-                        .arg(timestamp)
-                        .arg(&carry_arg)
-                        .clone(),
-                )
-                .await?;
+            let mut conn = self.get_connection().await?;
+            let mut invocation = DEFER_INFRA_RETRY_SCRIPT.prepare_invoke();
+            invocation
+                .key(&self.stream_name)
+                .key(self.delayed_key())
+                .key(self.delayed_entries_key())
+                .key(self.attempts_key(msg_id))
+                .arg(&self.consumer_group)
+                .arg(msg_id)
+                .arg(due_ms)
+                .arg(payload)
+                .arg(&reason)
+                .arg(timestamp)
+                .arg(&carry_arg);
+            conn.invoke_script(&invocation).await?;
             // The claimer sharing this handle caps its next blocking read at
             // the due time, so the retry is not left waiting for other work.
             self.next_delayed_check_ms
@@ -3423,54 +3773,21 @@ impl<T: Send + Sync + Serialize + DeserializeOwned + Clone + 'static> RedisStrea
             return Ok(());
         }
 
-        let script = concat!(
-            trim_stream_lua!(),
-            r#"
-            local fields = {
-                'payload',
-                ARGV[4],
-                'retry_reason',
-                ARGV[5],
-                'original_id',
-                ARGV[2],
-                'timestamp',
-                ARGV[6]
-            }
-            if ARGV[7] ~= '' then
-                fields[#fields + 1] = 'prior_deliveries'
-                fields[#fields + 1] = ARGV[7]
-            end
-            local new_id = redis.call('XADD', KEYS[1], '*', unpack(fields))
-            local acked = redis.call('XACK', KEYS[1], ARGV[1], ARGV[2])
-            if acked ~= 1 then
-                redis.call('XDEL', KEYS[1], new_id)
-                return redis.error_reply('infra retry XACK failed for ' .. ARGV[2])
-            end
-            redis.call('DEL', KEYS[2])
-            trim_stream(KEYS[1], tonumber(ARGV[3]), tonumber(ARGV[8]))
-            return new_id
-        "#
-        );
-
-        let mut guard = self.get_connection().await?;
-        let conn = guard.as_mut().unwrap();
+        let mut conn = self.get_connection().await?;
+        let mut invocation = REQUEUE_INFRA_RETRY_SCRIPT.prepare_invoke();
+        invocation
+            .key(&self.stream_name)
+            .key(self.attempts_key(msg_id))
+            .arg(&self.consumer_group)
+            .arg(msg_id)
+            .arg(STREAM_MAXLEN)
+            .arg(payload)
+            .arg(&reason)
+            .arg(timestamp)
+            .arg(&carry_arg)
+            .arg(STREAM_HARD_MAXLEN);
         let _: String = conn
-            .cmd(
-                &redis::cmd("EVAL")
-                    .arg(script)
-                    .arg(2)
-                    .arg(&self.stream_name)
-                    .arg(self.attempts_key(msg_id))
-                    .arg(&self.consumer_group)
-                    .arg(msg_id)
-                    .arg(STREAM_MAXLEN)
-                    .arg(payload)
-                    .arg(&reason)
-                    .arg(timestamp)
-                    .arg(&carry_arg)
-                    .arg(STREAM_HARD_MAXLEN)
-                    .clone(),
-            )
+            .invoke_script(&invocation)
             .await
             .map(|v| redis::from_redis_value_ref(&v).unwrap_or_default())?;
 
@@ -3531,8 +3848,8 @@ impl<T: Send + Sync + Serialize + DeserializeOwned + Clone + 'static> RedisStrea
             .arg(count)
             .arg(&self.consumer_name);
         let result = {
-            let mut guard = self.get_connection().await?;
-            guard.as_mut().unwrap().cmd(&cmd).await
+            let mut conn = self.get_connection().await?;
+            conn.cmd(&cmd).await
         };
         let result = match result {
             Ok(result) => result,
@@ -3567,79 +3884,19 @@ impl<T: Send + Sync + Serialize + DeserializeOwned + Clone + 'static> RedisStrea
     /// The copy keeps the entry's carried `prior_deliveries`, so the
     /// handover neither spends an attempt nor returns one.
     async fn hand_back_unstarted_entry(&self, msg_id: &str) -> Result<bool, StreamsQueueError> {
-        // KEYS[1] stream, KEYS[2] the entry's attempts counter; ARGV[1]
-        // group, ARGV[2] consumer, ARGV[3] entry id, ARGV[4] soft maxlen,
-        // ARGV[5] reason, ARGV[6] timestamp, ARGV[7] hard maxlen. XPENDING's
-        // consumer filter is the ownership guard (see `touch_pending_entry`).
-        let script = concat!(
-            trim_stream_lua!(),
-            r#"
-            local owned = redis.call(
-                'XPENDING', KEYS[1], ARGV[1], ARGV[3], ARGV[3], 1, ARGV[2]
-            )
-            if #owned == 0 or tonumber(owned[1][4]) ~= 1 then
-                return 0
-            end
-            if redis.call('EXISTS', KEYS[2]) == 1 then
-                return 0
-            end
-            local entry = redis.call('XRANGE', KEYS[1], ARGV[3], ARGV[3])
-            if #entry == 0 then
-                return 0
-            end
-            local payload, prior = nil, ''
-            local values = entry[1][2]
-            for i = 1, #values, 2 do
-                if values[i] == 'payload' then
-                    payload = values[i + 1]
-                elseif values[i] == 'prior_deliveries' then
-                    prior = values[i + 1]
-                end
-            end
-            if not payload then
-                return 0
-            end
-            local fields = {
-                'payload',
-                payload,
-                'retry_reason',
-                ARGV[5],
-                'original_id',
-                ARGV[3],
-                'timestamp',
-                ARGV[6]
-            }
-            if prior ~= '' then
-                fields[#fields + 1] = 'prior_deliveries'
-                fields[#fields + 1] = prior
-            end
-            redis.call('XADD', KEYS[1], '*', unpack(fields))
-            redis.call('XACK', KEYS[1], ARGV[1], ARGV[3])
-            trim_stream(KEYS[1], tonumber(ARGV[4]), tonumber(ARGV[7]))
-            return 1
-        "#
-        );
-
-        let mut guard = self.get_connection().await?;
-        let value = guard
-            .as_mut()
-            .unwrap()
-            .cmd(
-                &redis::cmd("EVAL")
-                    .arg(script)
-                    .arg(2)
-                    .arg(&self.stream_name)
-                    .arg(self.attempts_key(msg_id))
-                    .arg(&self.consumer_group)
-                    .arg(&self.consumer_name)
-                    .arg(msg_id)
-                    .arg(STREAM_MAXLEN)
-                    .arg("worker shut down before starting the delivery")
-                    .arg(chrono::Utc::now().timestamp())
-                    .arg(STREAM_HARD_MAXLEN)
-                    .clone(),
-            )
-            .await?;
+        let mut conn = self.get_connection().await?;
+        let mut invocation = HAND_BACK_UNSTARTED_SCRIPT.prepare_invoke();
+        invocation
+            .key(&self.stream_name)
+            .key(self.attempts_key(msg_id))
+            .arg(&self.consumer_group)
+            .arg(&self.consumer_name)
+            .arg(msg_id)
+            .arg(STREAM_MAXLEN)
+            .arg("worker shut down before starting the delivery")
+            .arg(chrono::Utc::now().timestamp())
+            .arg(STREAM_HARD_MAXLEN);
+        let value = conn.invoke_script(&invocation).await?;
         Ok(redis::from_redis_value_ref::<i64>(&value)? == 1)
     }
 
@@ -3692,75 +3949,19 @@ impl<T: Send + Sync + Serialize + DeserializeOwned + Clone + 'static> RedisStrea
     /// neither spends an attempt nor returns one. It arrives as a fresh read
     /// marked redelivered (`original_id`), not as a pending-list reclaim.
     async fn hand_back_retry_entry(&self, msg_id: &str) -> Result<bool, StreamsQueueError> {
-        // KEYS[1] stream, KEYS[2] the entry's attempts counter; ARGV[1]
-        // group, ARGV[2] consumer, ARGV[3] entry id, ARGV[4] soft maxlen,
-        // ARGV[5] reason, ARGV[6] timestamp, ARGV[7] hard maxlen. XPENDING's
-        // consumer filter is the ownership guard (see `touch_pending_entry`).
-        let script = concat!(
-            trim_stream_lua!(),
-            r#"
-            local owned = redis.call(
-                'XPENDING', KEYS[1], ARGV[1], ARGV[3], ARGV[3], 1, ARGV[2]
-            )
-            if #owned == 0 then
-                return 0
-            end
-            local counted = redis.call('GET', KEYS[2])
-            local starts = counted and tonumber(counted)
-            if not starts or starts < 1 then
-                return 0
-            end
-            local entry = redis.call('XRANGE', KEYS[1], ARGV[3], ARGV[3])
-            if #entry == 0 then
-                return 0
-            end
-            local payload, prior = nil, 0
-            local values = entry[1][2]
-            for i = 1, #values, 2 do
-                if values[i] == 'payload' then
-                    payload = values[i + 1]
-                elseif values[i] == 'prior_deliveries' then
-                    prior = tonumber(values[i + 1]) or 0
-                end
-            end
-            if not payload then
-                return 0
-            end
-            redis.call(
-                'XADD', KEYS[1], '*',
-                'payload', payload,
-                'retry_reason', ARGV[5],
-                'original_id', ARGV[3],
-                'timestamp', ARGV[6],
-                'prior_deliveries', string.format('%d', starts + prior)
-            )
-            redis.call('XACK', KEYS[1], ARGV[1], ARGV[3])
-            redis.call('DEL', KEYS[2])
-            trim_stream(KEYS[1], tonumber(ARGV[4]), tonumber(ARGV[7]))
-            return 1
-        "#
-        );
-
-        let mut guard = self.get_connection().await?;
-        let value = guard
-            .as_mut()
-            .unwrap()
-            .cmd(
-                &redis::cmd("EVAL")
-                    .arg(script)
-                    .arg(2)
-                    .arg(&self.stream_name)
-                    .arg(self.attempts_key(msg_id))
-                    .arg(&self.consumer_group)
-                    .arg(&self.consumer_name)
-                    .arg(msg_id)
-                    .arg(STREAM_MAXLEN)
-                    .arg("worker shut down before retrying the delivery")
-                    .arg(chrono::Utc::now().timestamp())
-                    .arg(STREAM_HARD_MAXLEN)
-                    .clone(),
-            )
-            .await?;
+        let mut conn = self.get_connection().await?;
+        let mut invocation = HAND_BACK_RETRY_SCRIPT.prepare_invoke();
+        invocation
+            .key(&self.stream_name)
+            .key(self.attempts_key(msg_id))
+            .arg(&self.consumer_group)
+            .arg(&self.consumer_name)
+            .arg(msg_id)
+            .arg(STREAM_MAXLEN)
+            .arg("worker shut down before retrying the delivery")
+            .arg(chrono::Utc::now().timestamp())
+            .arg(STREAM_HARD_MAXLEN);
+        let value = conn.invoke_script(&invocation).await?;
         Ok(redis::from_redis_value_ref::<i64>(&value)? == 1)
     }
 
@@ -3829,60 +4030,18 @@ impl<T: Send + Sync + Serialize + DeserializeOwned + Clone + 'static> RedisStrea
         msg_id: &str,
         not_before: Duration,
     ) -> Result<bool, StreamsQueueError> {
-        // KEYS[1] stream, KEYS[2] interrupted ZSET, KEYS[3] interrupted
-        // entries, KEYS[4] the entry's attempts counter; ARGV[1] group,
-        // ARGV[2] consumer, ARGV[3] entry id, ARGV[4] delay ms. XPENDING's
-        // consumer filter is the ownership guard (see `touch_pending_entry`).
-        let script = r#"
-            local owned = redis.call(
-                'XPENDING', KEYS[1], ARGV[1], ARGV[3], ARGV[3], 1, ARGV[2]
-            )
-            if #owned == 0 then
-                return 0
-            end
-            local counted = redis.call('GET', KEYS[4])
-            local starts = counted and tonumber(counted)
-            if not starts or starts < 1 then
-                return 0
-            end
-            if #redis.call('XRANGE', KEYS[1], ARGV[3], ARGV[3]) == 0 then
-                return 0
-            end
-            local t = redis.call('TIME')
-            local due = string.format(
-                '%d',
-                tonumber(t[1]) * 1000 + math.floor(tonumber(t[2]) / 1000) + tonumber(ARGV[4])
-            )
-            local id = ARGV[3]
-            redis.call(
-                'HSET', KEYS[3],
-                id .. ':group', ARGV[1],
-                id .. ':consumer', ARGV[2],
-                id .. ':deliveries', tostring(owned[1][4])
-            )
-            redis.call('ZADD', KEYS[2], due, id)
-            return 1
-        "#;
-
-        let mut guard = self.get_connection().await?;
-        let value = guard
-            .as_mut()
-            .unwrap()
-            .cmd(
-                &redis::cmd("EVAL")
-                    .arg(script)
-                    .arg(4)
-                    .arg(&self.stream_name)
-                    .arg(self.interrupted_key())
-                    .arg(self.interrupted_entries_key())
-                    .arg(self.attempts_key(msg_id))
-                    .arg(&self.consumer_group)
-                    .arg(&self.consumer_name)
-                    .arg(msg_id)
-                    .arg(duration_ms(not_before))
-                    .clone(),
-            )
-            .await?;
+        let mut conn = self.get_connection().await?;
+        let mut invocation = HAND_BACK_INTERRUPTED_SCRIPT.prepare_invoke();
+        invocation
+            .key(&self.stream_name)
+            .key(self.interrupted_key())
+            .key(self.interrupted_entries_key())
+            .key(self.attempts_key(msg_id))
+            .arg(&self.consumer_group)
+            .arg(&self.consumer_name)
+            .arg(msg_id)
+            .arg(duration_ms(not_before));
+        let value = conn.invoke_script(&invocation).await?;
         Ok(redis::from_redis_value_ref::<i64>(&value)? == 1)
     }
 
@@ -3904,51 +4063,20 @@ impl<T: Send + Sync + Serialize + DeserializeOwned + Clone + 'static> RedisStrea
         payload: &[u8],
         reason: String,
     ) -> Result<(), StreamsQueueError> {
-        let mut guard = self.get_connection().await?;
-        let conn = guard.as_mut().unwrap();
-
-        let script = r#"
-            local new_id = redis.call(
-                'XADD',
-                KEYS[2],
-                'MAXLEN',
-                '~',
-                ARGV[3],
-                '*',
-                'payload',
-                ARGV[4],
-                'reason',
-                ARGV[5],
-                'original_id',
-                ARGV[2],
-                'timestamp',
-                ARGV[6]
-            )
-            local acked = redis.call('XACK', KEYS[1], ARGV[1], ARGV[2])
-            if acked ~= 1 then
-                redis.call('XDEL', KEYS[2], new_id)
-                return redis.error_reply('DLQ move XACK failed for ' .. ARGV[2])
-            end
-            redis.call('DEL', KEYS[3])
-            return new_id
-        "#;
-
+        let mut conn = self.get_connection().await?;
+        let mut invocation = MOVE_MSG_TO_DLQ_SCRIPT.prepare_invoke();
+        invocation
+            .key(&self.stream_name)
+            .key(&self.dlq_stream)
+            .key(self.attempts_key(msg_id))
+            .arg(&self.consumer_group)
+            .arg(msg_id)
+            .arg(DLQ_MAXLEN)
+            .arg(payload)
+            .arg(&reason)
+            .arg(chrono::Utc::now().timestamp());
         let _: String = conn
-            .cmd(
-                &redis::cmd("EVAL")
-                    .arg(script)
-                    .arg(3)
-                    .arg(&self.stream_name)
-                    .arg(&self.dlq_stream)
-                    .arg(self.attempts_key(msg_id))
-                    .arg(&self.consumer_group)
-                    .arg(msg_id)
-                    .arg(DLQ_MAXLEN)
-                    .arg(payload)
-                    .arg(&reason)
-                    .arg(chrono::Utc::now().timestamp())
-                    .clone(),
-            )
+            .invoke_script(&invocation)
             .await
             .map(|v| redis::from_redis_value_ref(&v).unwrap_or_default())?;
 
@@ -4074,6 +4202,12 @@ where
             )
             .await;
         self.queue.in_flight.lock().await.remove(&msg_id);
+        if result.is_err() {
+            // A failed delivery may still be in our PEL. Mark it only now: a
+            // refill that ran while the id was in flight would have skipped
+            // the entry and cleared the flag `process_one` set.
+            self.queue.mark_own_pending_dirty();
+        }
         self.msg_id.take();
         self.completed = true;
         result
@@ -4091,17 +4225,25 @@ where
         let Some(msg_id) = self.msg_id.take() else {
             return;
         };
+        // Leaving a claimed entry un-ACKed means our PEL now holds an entry
+        // ready for redelivery; wake the next refill's pending check. The
+        // flag is set once the in-flight marker is gone: a refill in between
+        // would skip the entry as live and clear the flag.
         match self.queue.in_flight.try_lock() {
             Ok(mut in_flight) => {
                 in_flight.remove(&msg_id);
+                drop(in_flight);
+                self.queue.mark_own_pending_dirty();
             }
             Err(_) => {
                 let in_flight = Arc::clone(&self.queue.in_flight);
+                let own_pending_dirty = Arc::clone(&self.queue.own_pending_dirty);
                 let queue = self.queue.stream_name.clone();
                 let message_id = msg_id.clone();
                 if let Ok(handle) = tokio::runtime::Handle::try_current() {
                     handle.spawn(async move {
                         in_flight.lock().await.remove(&message_id);
+                        own_pending_dirty.store(true, Ordering::Release);
                         tracing::warn!(
                             queue = queue,
                             message_id = message_id,
@@ -4530,13 +4672,15 @@ mod tests {
         let queue = RedisStreamQueue::<String>::new(client.clone(), queue_name.clone());
 
         {
-            let mut guard = queue.get_connection().await.unwrap();
-            guard.as_mut().unwrap().broken = true;
+            let conn = queue.get_connection().await.unwrap();
+            conn.mark_broken();
         }
 
-        let mut guard = queue.get_connection().await.unwrap();
-        let conn = guard.as_mut().unwrap();
-        assert!(!conn.broken, "evicted connection must be replaced fresh");
+        let mut conn = queue.get_connection().await.unwrap();
+        assert!(
+            !conn.is_broken(),
+            "evicted connection must be replaced fresh"
+        );
         let pong = conn.cmd(&redis::cmd("PING")).await.unwrap();
         assert_eq!(pong, redis::Value::SimpleString("PONG".to_string()));
     }
@@ -4553,8 +4697,7 @@ mod tests {
         let queue_name = format!("test_stream_srverr_{}", Uuid::new_v4());
         let queue = RedisStreamQueue::<String>::new(client.clone(), queue_name.clone());
 
-        let mut guard = queue.get_connection().await.unwrap();
-        let conn = guard.as_mut().unwrap();
+        let mut conn = queue.get_connection().await.unwrap();
         conn.cmd(
             &redis::cmd("EVAL")
                 .arg("return redis.error_reply('boom')")
@@ -4564,7 +4707,7 @@ mod tests {
         .await
         .expect_err("script error reply must surface as Err");
         assert!(
-            !conn.broken,
+            !conn.is_broken(),
             "a server error reply must not evict the connection"
         );
     }
@@ -4581,8 +4724,7 @@ mod tests {
         let queue_name = format!("test_stream_killed_{}", Uuid::new_v4());
         let queue = RedisStreamQueue::<String>::new(client.clone(), queue_name.clone());
 
-        let mut guard = queue.get_connection().await.unwrap();
-        let conn = guard.as_mut().unwrap();
+        let mut conn = queue.get_connection().await.unwrap();
         let client_id: i64 =
             redis::from_redis_value_ref(&conn.cmd(redis::cmd("CLIENT").arg("ID")).await.unwrap())
                 .unwrap();
@@ -4601,15 +4743,14 @@ mod tests {
             .await
             .expect_err("command on a killed connection must fail");
         assert!(
-            conn.broken,
+            conn.is_broken(),
             "a connection-level failure must mark the cached connection broken"
         );
-        drop(guard);
+        drop(conn);
 
         // The next get_connection call replaces it with a working one.
-        let mut guard = queue.get_connection().await.unwrap();
-        let conn = guard.as_mut().unwrap();
-        assert!(!conn.broken);
+        let mut conn = queue.get_connection().await.unwrap();
+        assert!(!conn.is_broken());
         conn.cmd(&redis::cmd("PING")).await.unwrap();
     }
 
@@ -6761,16 +6902,9 @@ mod tests {
         queue.enqueue(1).await.unwrap();
 
         let client_id: i64 = {
-            let mut guard = queue.get_connection().await.unwrap();
-            redis::from_redis_value_ref(
-                &guard
-                    .as_mut()
-                    .unwrap()
-                    .cmd(redis::cmd("CLIENT").arg("ID"))
-                    .await
-                    .unwrap(),
-            )
-            .unwrap()
+            let mut conn = queue.get_connection().await.unwrap();
+            redis::from_redis_value_ref(&conn.cmd(redis::cmd("CLIENT").arg("ID")).await.unwrap())
+                .unwrap()
         };
         let killed: i64 = redis::from_redis_value_ref(
             &admin_cmd(
@@ -6816,9 +6950,9 @@ mod tests {
         );
 
         {
-            let mut guard = janitor.get_connection().await.unwrap();
+            let mut conn = janitor.get_connection().await.unwrap();
             janitor
-                .claim_consumer_pending(guard.as_mut().unwrap(), "stale")
+                .claim_consumer_pending(&mut conn, "stale")
                 .await
                 .unwrap();
         }
@@ -6897,6 +7031,45 @@ mod tests {
             Some(delivered)
         );
 
+        cleanup(&client, &queue_name).await;
+    }
+
+    #[tokio::test]
+    async fn unregister_consumer_preserves_a_delivery_after_the_last_pending_check() {
+        let Some(client) = try_client().await else {
+            eprintln!("skipping: Redis not available");
+            return;
+        };
+        let queue_name = format!("test_stream_unregister_{}", Uuid::new_v4());
+        let stream = format!("{{{}}}", queue_name);
+        let queue = RedisStreamQueue::<i64>::new(client.clone(), queue_name.clone());
+        queue.ensure_consumer_group().await.unwrap();
+        assert!(!queue.consumer_has_pending().await.unwrap());
+
+        // A previously issued read completes before the shutdown command.
+        queue.enqueue(7).await.unwrap();
+        let lease = queue.claim_now().await.unwrap().unwrap();
+        queue.unregister_consumer().await.unwrap();
+        assert!(queue.consumer_has_pending().await.unwrap());
+        assert_eq!(
+            lease.process(|n| async move { Ok(n) }).await.unwrap(),
+            Some(7)
+        );
+
+        queue.unregister_consumer().await.unwrap();
+        let consumers = admin_cmd(
+            &client,
+            redis::cmd("XINFO")
+                .arg("CONSUMERS")
+                .arg(&stream)
+                .arg(DEFAULT_CONSUMER_GROUP),
+        )
+        .await;
+        assert!(
+            redis::from_redis_value_ref::<Vec<redis::Value>>(&consumers)
+                .unwrap()
+                .is_empty()
+        );
         cleanup(&client, &queue_name).await;
     }
 
@@ -7697,7 +7870,7 @@ mod tests {
                 .lock()
                 .await
                 .as_ref()
-                .is_some_and(|conn| conn.broken),
+                .is_some_and(SharedRedisConn::is_broken),
             "cancelled blocking read must mark its connection broken"
         );
 

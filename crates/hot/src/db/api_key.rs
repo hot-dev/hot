@@ -62,6 +62,205 @@ pub struct ApiKey {
     pub permissions: serde_json::Value,
 }
 
+/// Result of single-query API key verification together with its issuer link,
+/// owning environment/org admission status, and billing root organization ID.
+#[derive(Debug, Clone)]
+pub struct VerifiedApiKeyWithEnv {
+    pub key: ApiKey,
+    pub issuer_org_api_key_id: Option<Uuid>,
+    pub env_info: Option<crate::db::org::AdmittedEnvInfo>,
+    pub root_org_id: Option<Uuid>,
+}
+
+impl ApiKey {
+    /// Verify a `hot_<uuid>_<secret>` API key and fetch its credential state,
+    /// optional org-key issuer, environment/org admission state, and billing
+    /// root org ID in ONE single query (replacing 4 separate DB transactions on
+    /// every authenticated API request).
+    pub async fn verify_api_key_with_env(
+        db: &crate::db::DatabasePool,
+        api_key: &str,
+    ) -> Result<Option<VerifiedApiKeyWithEnv>, ApiKeyError> {
+        let (api_key_id, random_hex) = match Self::parse_api_key(api_key) {
+            Ok(result) => result,
+            Err(ApiKeyError::InvalidKey) => return Ok(None),
+            Err(e) => return Err(e),
+        };
+
+        #[derive(FromRow)]
+        struct JoinedRow {
+            api_key_id: Uuid,
+            env_id: Uuid,
+            description: String,
+            key_data: serde_json::Value,
+            active: bool,
+            created_by_user_id: Uuid,
+            created_at: DateTime<Utc>,
+            updated_at: DateTime<Utc>,
+            updated_by_user_id: Option<Uuid>,
+            active_toggle_at: Option<DateTime<Utc>>,
+            active_toggle_by_user_id: Option<Uuid>,
+            permissions: serde_json::Value,
+            expires_at: Option<DateTime<Utc>>,
+            previous_key_data_raw: Option<String>,
+            previous_key_expires_at: Option<DateTime<Utc>>,
+            revoked_at: Option<DateTime<Utc>>,
+            issuer_org_api_key_id: Option<Uuid>,
+            admitted_env_id: Option<Uuid>,
+            org_id: Option<Uuid>,
+            env_name: Option<String>,
+            org_slug: Option<String>,
+            admitted: Option<bool>,
+            root_org_id: Option<Uuid>,
+        }
+
+        let pg_sql = "SELECT ak.api_key_id, ak.env_id, ak.description, ak.key_data, ak.active, \
+                             ak.created_by_user_id, ak.created_at, ak.updated_at, ak.updated_by_user_id, \
+                             ak.active_toggle_at, ak.active_toggle_by_user_id, ak.permissions, \
+                             ak.expires_at, CAST(ak.previous_key_data AS TEXT) AS previous_key_data_raw, \
+                             ak.previous_key_expires_at, ak.revoked_at, aki.issuer_org_api_key_id, \
+                             e.env_id AS admitted_env_id, e.org_id, e.name AS env_name, o.slug AS org_slug, \
+                             (e.active AND o.active AND r.active \
+                              AND o.lifecycle_state = 'active' \
+                              AND r.lifecycle_state = 'active' \
+                              AND r.parent_org_id IS NULL) AS admitted, \
+                             r.org_id AS root_org_id \
+                      FROM api_key ak \
+                      LEFT JOIN api_key_issuer aki ON aki.api_key_id = ak.api_key_id \
+                      LEFT JOIN env e ON e.env_id = ak.env_id \
+                      LEFT JOIN org o ON o.org_id = e.org_id \
+                      LEFT JOIN org r ON r.org_id = CASE WHEN o.parent_org_id IS NULL THEN o.org_id ELSE o.parent_org_id END \
+                      WHERE ak.api_key_id = $1";
+        let row: Option<JoinedRow> = match db {
+            crate::db::DatabasePool::Postgres(pg_pool) => {
+                sqlx::query_as(pg_sql)
+                    .bind(api_key_id)
+                    .fetch_optional(pg_pool)
+                    .await?
+            }
+            crate::db::DatabasePool::Sqlite(_) => {
+                // On SQLite keep the existing verified path + resolve_admitted_env_with_root.
+                let Some(key) = Self::verify_api_key(db, api_key).await? else {
+                    return Ok(None);
+                };
+                let issuer_org_api_key_id =
+                    crate::db::org_api_key::OrgApiKey::issuer_of_env_key(db, key.api_key_id)
+                        .await
+                        .map_err(|_| ApiKeyError::InvalidKey)?;
+                let resolved = crate::db::Org::resolve_admitted_env_with_root(
+                    db,
+                    &key.env_id,
+                    crate::db::BootstrapOperation::Authentication,
+                )
+                .await
+                .map_err(|e| match e {
+                    crate::db::OrgError::Database(e) => ApiKeyError::Database(e),
+                    _ => ApiKeyError::NotFound,
+                })?;
+                let (env_info, root_org_id) = match resolved {
+                    Some((info, root)) => (Some(info), Some(root)),
+                    None => (None, None),
+                };
+                return Ok(Some(VerifiedApiKeyWithEnv {
+                    key,
+                    issuer_org_api_key_id,
+                    env_info,
+                    root_org_id,
+                }));
+            }
+        };
+
+        let Some(JoinedRow {
+            api_key_id,
+            env_id,
+            description,
+            key_data,
+            active,
+            created_by_user_id,
+            created_at,
+            updated_at,
+            updated_by_user_id,
+            active_toggle_at,
+            active_toggle_by_user_id,
+            permissions,
+            expires_at,
+            previous_key_data_raw,
+            previous_key_expires_at,
+            revoked_at,
+            issuer_org_api_key_id,
+            admitted_env_id,
+            org_id,
+            env_name,
+            org_slug,
+            admitted,
+            root_org_id,
+        }) = row
+        else {
+            return Ok(None);
+        };
+
+        if !active {
+            return Ok(None);
+        }
+        let state = ApiKeyCredentialState {
+            expires_at,
+            previous_key_data: previous_key_data_raw
+                .map(|value| serde_json::from_str(&value))
+                .transpose()
+                .map_err(|_| ApiKeyError::SerializationError)?,
+            previous_key_expires_at,
+            revoked_at,
+        };
+        if state.is_expired() || state.revoked_at.is_some() {
+            return Ok(None);
+        }
+        let key_record = ApiKey {
+            api_key_id,
+            env_id,
+            description,
+            key_data,
+            active,
+            created_by_user_id,
+            created_at,
+            updated_at,
+            updated_by_user_id,
+            active_toggle_at,
+            active_toggle_by_user_id,
+            permissions,
+        };
+        let verified = if Self::secret_matches(&random_hex, &key_record.key_data)? {
+            true
+        } else {
+            matches!(
+                (&state.previous_key_data, state.previous_key_expires_at),
+                (Some(previous), Some(until))
+                    if until > Utc::now() && Self::secret_matches(&random_hex, previous)?
+            )
+        };
+        if !verified {
+            return Ok(None);
+        }
+        let env_info = match (admitted_env_id, org_id, env_name, org_slug, admitted) {
+            (Some(env_id), Some(org_id), Some(env_name), Some(org_slug), Some(admitted)) => {
+                Some(crate::db::org::AdmittedEnvInfo {
+                    env_id,
+                    org_id,
+                    env_name,
+                    org_slug,
+                    admitted,
+                })
+            }
+            _ => None,
+        };
+        Ok(Some(VerifiedApiKeyWithEnv {
+            key: key_record,
+            issuer_org_api_key_id,
+            env_info,
+            root_org_id,
+        }))
+    }
+}
+
 impl ApiKey {
     // ========================================================================
     // Permission checking
@@ -813,7 +1012,7 @@ impl ApiKey {
             return Ok(None);
         }
         let state = Self::get_credential_state(db, &api_key_id).await?;
-        if state.is_expired() {
+        if state.is_expired() || state.revoked_at.is_some() {
             return Ok(None);
         }
 

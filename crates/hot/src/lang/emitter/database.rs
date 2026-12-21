@@ -24,12 +24,17 @@ use uuid::Uuid;
 /// - Ordered writes for data consistency
 /// - Optimal batching for both SQLite and PostgreSQL
 /// - Graceful shutdown with full data persistence
+#[derive(Clone)]
+struct EmitterShard {
+    event_sender: mpsc::UnboundedSender<EngineEvent>,
+    flush_sender: mpsc::UnboundedSender<ProcessorFlushRequest>,
+    shutdown_sender: mpsc::UnboundedSender<oneshot::Sender<()>>,
+}
+
 pub struct DatabaseEngineEventEmitter {
     db: Arc<RwLock<Option<DatabasePool>>>,
     writer: DatabaseWriter,
-    event_sender: mpsc::UnboundedSender<EngineEvent>,
-    flush_sender: mpsc::UnboundedSender<ProcessorFlushRequest>,
-    shutdown_sender: mpsc::UnboundedSender<oneshot::Sender<Result<(), String>>>,
+    shards: Vec<EmitterShard>,
     /// Flag to suppress errors during shutdown (when channel is expected to be closed)
     shutdown_initiated: Arc<AtomicBool>,
     /// How many calls a run records (see `with_max_calls_per_run`).
@@ -99,7 +104,11 @@ struct DatabaseEngineEventEmitterProcessor {
 
 struct ProcessorFlushRequest {
     run_id: Option<Uuid>,
-    completion: oneshot::Sender<Result<(), String>>,
+    /// Signaled once the processor shard has drained its event queue and
+    /// forwarded the target run's writes into `DatabaseWriter`'s FIFO shard
+    /// channel. The caller then awaits `DatabaseWriter::flush_run` directly so
+    /// the emitter shard never stalls on Postgres round-trips.
+    drained: oneshot::Sender<()>,
 }
 
 /// A run's call rows hold nothing of what it registered after `generation`,
@@ -175,97 +184,93 @@ impl DatabaseEngineEventEmitter {
     ) -> Self {
         let db = Arc::new(RwLock::new(Some(db_pool)));
 
-        // Create the dedicated database writer
+        // Create the dedicated database writer (N shards on Postgres, 1 on SQLite)
         let writer = DatabaseWriter::new(Arc::clone(&db));
-
-        // Create event processing channel
-        let (event_sender, mut event_receiver) = mpsc::unbounded_channel::<EngineEvent>();
-        let (flush_sender, mut flush_receiver) = mpsc::unbounded_channel::<ProcessorFlushRequest>();
-
-        // Create shutdown channel
-        let (shutdown_sender, mut shutdown_receiver) =
-            mpsc::unbounded_channel::<oneshot::Sender<Result<(), String>>>();
-
-        let writer_for_processor = writer.clone();
+        let shard_count = writer.shard_count();
         let max_calls_per_run = Arc::new(AtomicUsize::new(DEFAULT_MAX_CALLS_PER_RUN));
-        let max_calls_for_processor = Arc::clone(&max_calls_per_run);
         let call_budgets = CallBudgets::default();
-        let budgets_for_processor = Arc::clone(&call_budgets);
+        let mut shards = Vec::with_capacity(shard_count);
 
-        // Start event processing task
-        tokio::spawn(async move {
-            let mut processor = DatabaseEngineEventEmitterProcessor::new(
-                writer_for_processor,
-                blob_store,
-                max_calls_for_processor,
-                budgets_for_processor,
-            );
+        // Spawn one emitter processor shard per DatabaseWriter shard, routed by
+        // run_id, so masking, blob spills, and per-run flushes run in parallel
+        // without blocking sibling runs or flushing unrelated runs' call batches.
+        for _ in 0..shard_count {
+            let (event_sender, mut event_receiver) = mpsc::unbounded_channel::<EngineEvent>();
+            let (flush_sender, mut flush_receiver) =
+                mpsc::unbounded_channel::<ProcessorFlushRequest>();
+            let (shutdown_sender, mut shutdown_receiver) =
+                mpsc::unbounded_channel::<oneshot::Sender<()>>();
 
-            let mut flush_timer = interval(BATCH_INTERVAL);
-            flush_timer.tick().await; // Skip first immediate tick
+            let writer_for_processor = writer.clone();
+            let blob_store_for_processor = blob_store.clone();
+            let max_calls_for_processor = Arc::clone(&max_calls_per_run);
+            let budgets_for_processor = Arc::clone(&call_budgets);
 
-            loop {
-                tokio::select! {
-                    // Process incoming events
-                    event = event_receiver.recv() => {
-                        match event {
-                            Some(evt) => processor.process_event(evt).await,
-                            None => {
-                                processor.flush_all().await;
-                                if let Err(e) = processor.writer.shutdown().await {
-                                    tracing::debug!("DatabaseEngineEventEmitter: Writer shutdown on channel close: {}", e);
+            tokio::spawn(async move {
+                let mut processor = DatabaseEngineEventEmitterProcessor::new(
+                    writer_for_processor,
+                    blob_store_for_processor,
+                    max_calls_for_processor,
+                    budgets_for_processor,
+                );
+
+                let mut flush_timer = interval(BATCH_INTERVAL);
+                flush_timer.tick().await; // Skip first immediate tick
+
+                loop {
+                    tokio::select! {
+                        // Process incoming events
+                        event = event_receiver.recv() => {
+                            match event {
+                                Some(evt) => processor.process_event(evt).await,
+                                None => {
+                                    processor.flush_all().await;
+                                    break;
                                 }
+                            }
+                        }
+                        // Flush batched events every 500ms
+                        _ = flush_timer.tick() => {
+                            processor.flush_all().await;
+                        }
+                        // Drain queued events and forward only the target run's
+                        // writes to DatabaseWriter without blocking this shard
+                        // on Postgres I/O.
+                        flush_request = flush_receiver.recv() => {
+                            if let Some(request) = flush_request {
+                                while let Ok(evt) = event_receiver.try_recv() {
+                                    processor.process_event(evt).await;
+                                }
+                                processor.flush_for_run(request.run_id).await;
+                                let _ = request.drained.send(());
+                            }
+                        }
+                        // Handle shutdown signal
+                        completion_sender = shutdown_receiver.recv() => {
+                            if let Some(sender) = completion_sender {
+                                while let Ok(evt) = event_receiver.try_recv() {
+                                    processor.process_event(evt).await;
+                                }
+                                processor.flush_all().await;
+                                let _ = sender.send(());
                                 break;
                             }
                         }
                     }
-                    // Flush batched events every 500ms
-                    _ = flush_timer.tick() => {
-                        processor.flush_all().await;
-                    }
-                    // Handle explicit flush requests by draining queued events
-                    // before waiting on the writer.
-                    flush_request = flush_receiver.recv() => {
-                        if let Some(request) = flush_request {
-                            while let Ok(evt) = event_receiver.try_recv() {
-                                processor.process_event(evt).await;
-                            }
-                            processor.flush_all().await;
-                            let result = match request.run_id {
-                                Some(run_id) => processor.writer.flush_run(run_id).await,
-                                None => processor.writer.flush_async().await,
-                            };
-                            let _ = request.completion.send(result);
-                        }
-                    }
-                    // Handle shutdown signal
-                    completion_sender = shutdown_receiver.recv() => {
-                        if let Some(sender) = completion_sender {
-                            // Process any remaining events
-                            while let Ok(evt) = event_receiver.try_recv() {
-                                processor.process_event(evt).await;
-                            }
-
-                            // Final flush
-                            processor.flush_all().await;
-
-                            // Delivery failures remain observable at the public emitter
-                            // boundary; a completed shutdown is not proof of persistence.
-                            let result = processor.writer.shutdown().await;
-                            let _ = sender.send(result);
-                            break;
-                        }
-                    }
                 }
-            }
-        });
+            });
+
+            shards.push(EmitterShard {
+                event_sender,
+                flush_sender,
+                shutdown_sender,
+            });
+        }
 
         Self {
             db,
             writer,
-            event_sender,
-            flush_sender,
-            shutdown_sender,
+            shards,
             shutdown_initiated: Arc::new(AtomicBool::new(false)),
             max_calls_per_run,
             call_budgets,
@@ -286,7 +291,7 @@ impl DatabaseEngineEventEmitter {
 
         // Create shutdown channel
         let (shutdown_sender, mut shutdown_receiver) =
-            mpsc::unbounded_channel::<oneshot::Sender<Result<(), String>>>();
+            mpsc::unbounded_channel::<oneshot::Sender<()>>();
 
         let db_for_processor = Arc::clone(&db);
         let writer_for_processor = writer.clone();
@@ -331,9 +336,6 @@ impl DatabaseEngineEventEmitter {
                             Some(evt) => processor.process_event(evt).await,
                             None => {
                                 processor.flush_all().await;
-                                if let Err(e) = processor.writer.shutdown().await {
-                                    tracing::debug!("DatabaseEngineEventEmitter: Writer shutdown on channel close: {}", e);
-                                }
                                 break;
                             }
                         }
@@ -343,35 +345,24 @@ impl DatabaseEngineEventEmitter {
                         processor.flush_all().await;
                     }
                     // Handle explicit flush requests by draining queued events
-                    // before waiting on the writer.
+                    // before the caller waits on the writer.
                     flush_request = flush_receiver.recv() => {
                         if let Some(request) = flush_request {
                             while let Ok(evt) = event_receiver.try_recv() {
                                 processor.process_event(evt).await;
                             }
-                            processor.flush_all().await;
-                            let result = match request.run_id {
-                                Some(run_id) => processor.writer.flush_run(run_id).await,
-                                None => processor.writer.flush_async().await,
-                            };
-                            let _ = request.completion.send(result);
+                            processor.flush_for_run(request.run_id).await;
+                            let _ = request.drained.send(());
                         }
                     }
                     // Handle shutdown signal
                     completion_sender = shutdown_receiver.recv() => {
                         if let Some(sender) = completion_sender {
-                            // Process any remaining events
                             while let Ok(evt) = event_receiver.try_recv() {
                                 processor.process_event(evt).await;
                             }
-
-                            // Final flush
                             processor.flush_all().await;
-
-                            // Delivery failures remain observable at the public emitter
-                            // boundary; a completed shutdown is not proof of persistence.
-                            let result = processor.writer.shutdown().await;
-                            let _ = sender.send(result);
+                            let _ = sender.send(());
                             break;
                         }
                     }
@@ -384,9 +375,11 @@ impl DatabaseEngineEventEmitter {
         Self {
             db,
             writer,
-            event_sender,
-            flush_sender,
-            shutdown_sender,
+            shards: vec![EmitterShard {
+                event_sender,
+                flush_sender,
+                shutdown_sender,
+            }],
             shutdown_initiated: Arc::new(AtomicBool::new(false)),
             max_calls_per_run,
             call_budgets,
@@ -403,17 +396,52 @@ impl DatabaseEngineEventEmitter {
         self
     }
 
+    fn shard_for_run(&self, run_id: Uuid) -> &EmitterShard {
+        let idx = self.writer.shard_index_for_run(run_id) % self.shards.len().max(1);
+        &self.shards[idx]
+    }
+
     async fn flush_processor(&self, run_id: Option<Uuid>) -> Result<(), String> {
-        let (completion, receiver) = oneshot::channel();
-        let request = ProcessorFlushRequest { run_id, completion };
-
-        self.flush_sender
-            .send(request)
-            .map_err(|_| "Failed to send flush request - processor has shut down".to_string())?;
-
-        receiver
-            .await
-            .map_err(|_| "Flush acknowledgment was dropped".to_string())?
+        match run_id {
+            Some(run_id) => {
+                let (drained, receiver) = oneshot::channel();
+                self.shard_for_run(run_id)
+                    .flush_sender
+                    .send(ProcessorFlushRequest {
+                        run_id: Some(run_id),
+                        drained,
+                    })
+                    .map_err(|_| {
+                        "Failed to send flush request - processor has shut down".to_string()
+                    })?;
+                receiver
+                    .await
+                    .map_err(|_| "Flush acknowledgment was dropped".to_string())?;
+                self.writer.flush_run(run_id).await
+            }
+            None => {
+                let mut receivers = Vec::with_capacity(self.shards.len());
+                for shard in &self.shards {
+                    let (drained, receiver) = oneshot::channel();
+                    shard
+                        .flush_sender
+                        .send(ProcessorFlushRequest {
+                            run_id: None,
+                            drained,
+                        })
+                        .map_err(|_| {
+                            "Failed to send flush request - processor has shut down".to_string()
+                        })?;
+                    receivers.push(receiver);
+                }
+                for receiver in receivers {
+                    receiver
+                        .await
+                        .map_err(|_| "Flush acknowledgment was dropped".to_string())?;
+                }
+                self.writer.flush_async().await
+            }
+        }
     }
 
     /// Gracefully shutdown the database emitter and wait for all events to be processed
@@ -421,17 +449,26 @@ impl DatabaseEngineEventEmitter {
         // Set shutdown flag FIRST to suppress "channel closed" errors from stragglers
         self.shutdown_initiated.store(true, Ordering::SeqCst);
 
-        let (completion_sender, completion_receiver) = oneshot::channel();
-
-        if self.shutdown_sender.send(completion_sender).is_err() {
-            return Err(
-                "Failed to send shutdown signal - processor may have already finished".to_string(),
-            );
+        let mut receivers = Vec::with_capacity(self.shards.len());
+        for shard in &self.shards {
+            let (completion_sender, completion_receiver) = oneshot::channel();
+            if shard.shutdown_sender.send(completion_sender).is_err() {
+                return Err(
+                    "Failed to send shutdown signal - processor may have already finished"
+                        .to_string(),
+                );
+            }
+            receivers.push(completion_receiver);
         }
 
-        completion_receiver
-            .await
-            .map_err(|_| "Shutdown completion signal was dropped".to_string())?
+        for completion_receiver in receivers {
+            completion_receiver
+                .await
+                .map_err(|_| "Shutdown completion signal was dropped".to_string())?;
+        }
+
+        // Delivery failures remain observable at the public emitter boundary.
+        self.writer.shutdown().await
     }
 }
 
@@ -808,16 +845,31 @@ impl DatabaseEngineEventEmitterProcessor {
 
     /// Flush all pending batched events
     async fn flush_all(&mut self) {
-        self.flush_pending_calls().await;
+        self.flush_pending_calls(None).await;
         self.prune_call_budgets();
+    }
+
+    /// Flush only `target_run`'s pending calls (or all runs when `None`),
+    /// leaving other concurrent runs' calls batched until their own flush or
+    /// the 500ms timer.
+    async fn flush_for_run(&mut self, target_run: Option<Uuid>) {
+        self.flush_pending_calls(target_run).await;
+        if target_run.is_none() {
+            self.prune_call_budgets();
+        }
     }
 
     /// Put back the calls whose rows were masked before their run registered
     /// a secret, as their args were passed, to be masked and written again.
     /// Writing `args` and `flow` again replaces them: see the writer's UPSERT.
-    fn reopen_stale_calls(&mut self) {
+    fn reopen_stale_calls(&mut self, target_run: Option<Uuid>) {
         let mut done = Vec::new();
         for (key, open) in &self.open_calls {
+            if let Some(target) = target_run
+                && key.0 != target
+            {
+                continue;
+            }
             let pending = self.pending_calls.get_mut(key);
             let stopped = pending.as_ref().is_some_and(|b| b.stop_time.is_some());
             let stale = open.batch.execution_context.secret_values.generation() != open.generation;
@@ -841,7 +893,8 @@ impl DatabaseEngineEventEmitterProcessor {
         }
     }
 
-    /// Flush all pending call events
+    /// Flush pending call events (all runs when `target_run` is `None`, or only
+    /// `target_run`'s calls when `Some`).
     /// Uses UPSERT to handle INSERT (on start) and UPDATE (on stop) seamlessly
     /// Sorts by call_depth to ensure parent calls are written before children
     ///
@@ -852,13 +905,29 @@ impl DatabaseEngineEventEmitterProcessor {
     ///
     /// Masking reads the run's registry now, not a snapshot from the event, so
     /// every record in this flush sees every secret registered so far.
-    async fn flush_pending_calls(&mut self) {
-        self.reopen_stale_calls();
-        let pending = std::mem::take(&mut self.pending_calls);
+    async fn flush_pending_calls(&mut self, target_run: Option<Uuid>) {
+        self.reopen_stale_calls(target_run);
+        let mut sorted_batches: Vec<CallEngineEventBatch> = match target_run {
+            None => std::mem::take(&mut self.pending_calls)
+                .into_iter()
+                .map(|(_, batch)| batch)
+                .collect(),
+            Some(target) => {
+                let mut extracted = Vec::new();
+                let all = std::mem::take(&mut self.pending_calls);
+                for (key, batch) in all {
+                    if key.0 == target {
+                        extracted.push(batch);
+                    } else {
+                        self.pending_calls.insert(key, batch);
+                    }
+                }
+                extracted
+            }
+        };
 
         // CRITICAL: Sort calls by call_depth to ensure parent calls are written before children
         // This prevents foreign key violations on parent_call_id
-        let mut sorted_batches: Vec<_> = pending.into_iter().map(|(_, batch)| batch).collect();
         sorted_batches.sort_by_key(|batch| batch.call_depth);
 
         for batch in sorted_batches {
@@ -947,8 +1016,22 @@ impl DatabaseEngineEventEmitterProcessor {
             });
         }
 
-        let ended = std::mem::take(&mut self.ended_runs);
-        self.remask_written_runs(&ended);
+        let ended = match target_run {
+            None => std::mem::take(&mut self.ended_runs),
+            Some(target) => {
+                let mut matched = Vec::new();
+                self.ended_runs.retain(|id| {
+                    if *id == target {
+                        matched.push(*id);
+                        false
+                    } else {
+                        true
+                    }
+                });
+                matched
+            }
+        };
+        self.remask_written_runs(&ended, target_run);
 
         // After the writes above, for calls of a run that ended without their
         // stop: they had this last chance, and hold what the run did.
@@ -961,9 +1044,14 @@ impl DatabaseEngineEventEmitterProcessor {
     /// Have the rows of runs that registered a secret since they were written
     /// masked again, after the writes already queued. A run that ended doesn't
     /// wait its turn, as this is its last chance.
-    fn remask_written_runs(&mut self, ended: &[Uuid]) {
+    fn remask_written_runs(&mut self, ended: &[Uuid], target_run: Option<Uuid>) {
         let now = Instant::now();
         for (run_id, run) in &mut self.written_runs {
+            if let Some(target) = target_run
+                && *run_id != target
+            {
+                continue;
+            }
             let generation = run.execution_context.secret_values.generation();
             if generation != run.generation && (run.remask_after <= now || ended.contains(run_id)) {
                 run.generation = generation;
@@ -1363,8 +1451,8 @@ impl EngineEventEmitter for DatabaseEngineEventEmitter {
         };
 
         let event = prepare_record_event(event);
-        // Send bounded data through the processor for batching and masking.
-        if self.event_sender.send(event).is_err() {
+        // Send bounded data through the run's processor shard for batching and masking.
+        if self.shard_for_run(run_id).event_sender.send(event).is_err() {
             // Only log error if shutdown hasn't been initiated (expected during shutdown)
             if !self.shutdown_initiated.load(Ordering::SeqCst) {
                 tracing::error!(
@@ -1400,9 +1488,7 @@ impl Clone for DatabaseEngineEventEmitter {
         Self {
             db: Arc::clone(&self.db),
             writer: self.writer.clone(),
-            event_sender: self.event_sender.clone(),
-            flush_sender: self.flush_sender.clone(),
-            shutdown_sender: self.shutdown_sender.clone(),
+            shards: self.shards.clone(),
             shutdown_initiated: Arc::clone(&self.shutdown_initiated),
             max_calls_per_run: Arc::clone(&self.max_calls_per_run),
             call_budgets: Arc::clone(&self.call_budgets),

@@ -470,6 +470,7 @@ async fn webhook_handler_inner(
     // invalid tokens cannot turn the webhook table into an unbounded oracle.
     if let Err(exceeded) = rate_limit::check_org_rate_limit(
         db,
+        conf,
         &ctx.org.org_id,
         PublicRateLimitMode::from_conf(conf),
         "webhook",

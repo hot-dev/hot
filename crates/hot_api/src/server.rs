@@ -213,7 +213,9 @@ pub(crate) async fn build_app(
     // Note: Log level is configured in the full config, not API section
     // TraceLayer is configured with tracing::Level::INFO directly below
 
-    // Initialize database pool
+    // Initialize database pool. `db.max-connections` "auto" sizes it as the
+    // PostgreSQL configuration docs describe; an API that needs more headroom
+    // sets an explicit value, sized against the server's `max_connections`.
     tracing::debug!("hot.dev: API verifying database connectivity");
     let db_conf = hot::db::get_resolved_conf(conf.clone());
     let db = match hot::db::create_db_pool(&db_conf).await {

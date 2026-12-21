@@ -377,6 +377,12 @@ impl AuthContext {
 // Shared Token Authentication
 // ============================================================================
 
+/// Billing root organization ID resolved during authentication. Inserted into
+/// request extensions so downstream middleware (like account rate limiting)
+/// doesn't have to re-query `org` on every request.
+#[derive(Debug, Clone, Copy)]
+pub struct BillingRootOrg(pub Uuid);
+
 /// Result of successfully authenticating a token.
 /// Contains the `AuthContext` and the resolved parent `ApiKey`
 /// (for backward compatibility with handlers that extract `Extension<ApiKey>`).
@@ -387,6 +393,8 @@ pub struct AuthenticatedToken {
     /// For sessions and service keys, this is the parent API key.
     pub api_key: ApiKey,
     pub scope: DatabaseScope,
+    /// Billing root organization ID for this request's environment.
+    pub root_org_id: Uuid,
 }
 
 /// Resolve current ownership and admission without using entity caches.
@@ -394,23 +402,38 @@ pub async fn runtime_database_scope(
     db: &DatabasePool,
     env_id: Uuid,
 ) -> Result<DatabaseScope, StatusCode> {
+    let (scope, _) = runtime_database_scope_with_root(db, env_id).await?;
+    Ok(scope)
+}
+
+/// Resolve current ownership, admission, and billing root org in one query.
+pub async fn runtime_database_scope_with_root(
+    db: &DatabasePool,
+    env_id: Uuid,
+) -> Result<(DatabaseScope, Uuid), StatusCode> {
     with_database_scope(
         DatabaseScope::Bootstrap(BootstrapOperation::Authentication),
         async {
-            let Some(env_info) =
-                hot::db::Org::resolve_admitted_env(db, &env_id, BootstrapOperation::Authentication)
-                    .await
-                    .map_err(org_scope_status)?
+            let Some((env_info, root_org_id)) = hot::db::Org::resolve_admitted_env_with_root(
+                db,
+                &env_id,
+                BootstrapOperation::Authentication,
+            )
+            .await
+            .map_err(org_scope_status)?
             else {
                 return Err(StatusCode::FORBIDDEN);
             };
             if !env_info.admitted {
                 return Err(StatusCode::FORBIDDEN);
             }
-            Ok(DatabaseScope::Environment {
-                org_id: env_info.org_id,
-                env_id: env_info.env_id,
-            })
+            Ok((
+                DatabaseScope::Environment {
+                    org_id: env_info.org_id,
+                    env_id: env_info.env_id,
+                },
+                root_org_id,
+            ))
         },
     )
     .await
@@ -521,8 +544,61 @@ pub async fn authenticate_token(
     with_database_scope(
         DatabaseScope::Bootstrap(BootstrapOperation::Authentication),
         async {
+            // Fast path for environment API keys (`hot_*`): verify secret, read
+            // credential state, optional issuer link, env admission, and billing
+            // root org in ONE single database query.
+            if token.starts_with("hot_") {
+                let verified = match ApiKey::verify_api_key_with_env(db, token).await {
+                    Ok(Some(verified)) => verified,
+                    Ok(None) => {
+                        debug!("API key not found or invalid");
+                        return Err(StatusCode::UNAUTHORIZED);
+                    }
+                    Err(e) => {
+                        error!("Error validating API key: {:?}", e);
+                        return Err(api_key_status(e));
+                    }
+                };
+                let mut key = verified.key;
+                if verified.issuer_org_api_key_id.is_some() {
+                    key.permissions =
+                        hot::db::org_api_key::OrgApiKey::effective_env_permissions_of_verified(
+                            db, &key,
+                        )
+                        .await
+                        .map_err(org_api_key_status)?
+                        .to_json();
+                } else {
+                    // Validate own permissions JSON without hitting the database again.
+                    key.permissions = key
+                        .get_permissions()
+                        .map_err(|_| StatusCode::UNAUTHORIZED)?
+                        .to_json();
+                }
+                let (Some(env_info), Some(root_org_id)) = (verified.env_info, verified.root_org_id)
+                else {
+                    return Err(StatusCode::FORBIDDEN);
+                };
+                if !env_info.admitted {
+                    return Err(StatusCode::FORBIDDEN);
+                }
+                let scope = DatabaseScope::Environment {
+                    org_id: env_info.org_id,
+                    env_id: env_info.env_id,
+                };
+                debug!("API key validated successfully for env: {}", key.env_id);
+                let auth_ctx = AuthContext::ApiKey(key.clone());
+                return Ok(AuthenticatedToken {
+                    auth_ctx,
+                    api_key: key,
+                    scope,
+                    root_org_id,
+                });
+            }
+
             let (auth_ctx, mut api_key) = authenticate_token_inner(db, token).await?;
-            let scope = runtime_database_scope(db, auth_ctx.env_id()).await?;
+            let (scope, root_org_id) =
+                runtime_database_scope_with_root(db, auth_ctx.env_id()).await?;
             // Compatibility extraction must never expose broader issuer permissions.
             api_key.env_id = auth_ctx.env_id();
             api_key.permissions = auth_ctx
@@ -553,6 +629,7 @@ pub async fn authenticate_token(
                 auth_ctx,
                 api_key,
                 scope,
+                root_org_id,
             })
         },
     )
@@ -734,6 +811,9 @@ async fn auth_middleware_inner(
 
     let scope = authenticated.scope;
     request.extensions_mut().insert(scope.clone());
+    request
+        .extensions_mut()
+        .insert(BillingRootOrg(authenticated.root_org_id));
     // Insert AuthContext for new handlers
     request.extensions_mut().insert(authenticated.auth_ctx);
 

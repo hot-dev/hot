@@ -203,6 +203,12 @@ async fn publish_event_to_queue(
     Ok(published)
 }
 
+// Tokio tasks do not inherit the request's task-local database scope.
+// Capture the authorized scope before committing an event that needs settlement.
+fn outbox_settlement_db(pool: &hot::db::ScopedPgPool) -> Result<DatabasePool, sqlx::Error> {
+    Ok(DatabasePool::Postgres(pool.with_scope(pool.scope()?)))
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn publish_event_to_queue_returning_stored(
     queue: &dyn Queue<Message>,
@@ -224,22 +230,11 @@ async fn publish_event_to_queue_returning_stored(
     let event_id = Uuid::now_v7();
     let event_time = chrono::Utc::now();
 
-    let (stored_event_time, created_at, stored_event_data) = Event::insert_event_returning_stored(
-        db,
-        &event_id,
-        &auth.env_id(),
-        &stream_id,
-        event_type,
-        event_data,
-        event_time,
-        &actor_user_id,
-        access_id.as_ref(),
-    )
-    .await
-    .map_err(internal_error)?;
-
-    enqueue_event(
-        queue,
+    // Build the event message up front so the outbox payload is stored atomically
+    // with the event row. If this process crashes after committing the event row
+    // and before Redis accepts the message, the outbox sweeper replays it after
+    // the enqueue lease expires (with `may_repeat = true`).
+    let first_attempt_message = build_event_message(
         db,
         auth,
         actor_user_id,
@@ -247,12 +242,90 @@ async fn publish_event_to_queue_returning_stored(
             event_id,
             stream_id,
             event_type,
-            event_data: &stored_event_data,
-            event_time: stored_event_time,
+            event_data,
+            event_time,
             access_id,
         },
+        false,
     )
     .await?;
+    let mut outbox_message = first_attempt_message.clone();
+    hot::lang::event::mark_message_may_repeat(&mut outbox_message);
+    let outbox_payload = serde_json::to_value(&outbox_message)
+        .map_err(|e| internal_error(format!("Failed to serialize event outbox payload: {e}")))?;
+
+    let settle_db = match db {
+        DatabasePool::Postgres(pool) => Some(outbox_settlement_db(pool).map_err(internal_error)?),
+        DatabasePool::Sqlite(_) => None,
+    };
+    let lease = enqueue_lease_end(event_time);
+    let (stored_event_time, created_at, stored_event_data) =
+        Event::insert_event_with_outbox_returning_stored(
+            db,
+            &event_id,
+            &auth.env_id(),
+            &stream_id,
+            event_type,
+            event_data,
+            event_time,
+            &actor_user_id,
+            access_id.as_ref(),
+            lease,
+            &outbox_payload,
+        )
+        .await
+        .map_err(internal_error)?
+        .ok_or_else(|| internal_error("Failed to insert new event row"))?;
+
+    let enqueued = enqueue_built_event(queue, event_id, event_type, first_attempt_message).await;
+    match enqueued {
+        Ok(()) => {
+            // Settle the outbox lease so the sweeper never replays a healthy
+            // publish. On Postgres we settle asynchronously off the critical
+            // HTTP response path (the lease is 120s and worker `handled`
+            // updates also clear it). On SQLite we settle synchronously for
+            // deterministic single-process tests and lock avoidance.
+            match settle_db {
+                Some(settle_db) => {
+                    tokio::spawn(async move {
+                        if let Err(error) = Event::finish_enqueue(&settle_db, &event_id).await {
+                            tracing::warn!(
+                                %event_id,
+                                "Could not settle unnamed event's outbox lease: {error}"
+                            );
+                        }
+                    });
+                }
+                None => {
+                    if let Err(error) = Event::finish_enqueue(db, &event_id).await {
+                        tracing::warn!(
+                            %event_id,
+                            "Could not settle unnamed event's outbox lease: {error}"
+                        );
+                    }
+                }
+            }
+        }
+        Err((status, Json(mut body))) => {
+            tracing::error!(
+                %event_id,
+                error = %body.error.message,
+                "Failed to confirm enqueue for unnamed event; withdrawing outbox packet"
+            );
+            // Stop automatic replay but allow an explicit retry. A lost broker
+            // acknowledgment can mean the original is already running, so give
+            // the caller the same ID for the worker's deduplication check.
+            if let Err(settle_err) = Event::withdraw_enqueue(db, &event_id, lease).await {
+                tracing::warn!(
+                    %event_id,
+                    "Could not withdraw unnamed event's outbox packet after enqueue failure; outbox recovery may still enqueue it: {settle_err}"
+                );
+            }
+            body.error.event_id = Some(event_id);
+            body.error.message = "Event delivery could not be confirmed. Retry POST /v1/events with the same payload and the returned event_id.".into();
+            return Err((status, Json(body)));
+        }
+    }
 
     Ok((
         PublishedEvent {
@@ -276,17 +349,20 @@ struct StoredEvent<'a> {
     access_id: Option<Uuid>,
 }
 
-/// Enqueue a stored event to the hot:event queue for worker processing. The
-/// message says it may repeat: the enqueue below retries, and an attempt that
-/// reached the queue can still report a timeout, so a second message of the
-/// event may reach a worker. So can a resend of a publish that names its event.
-async fn enqueue_event(
-    queue: &dyn Queue<Message>,
+/// Build the unified queue `Message` for a stored event.
+///
+/// `may_repeat_initial` is `false` on a clean first-attempt publish (so workers
+/// can skip redundant `earlier_deliveries` queries when the message lands on
+/// attempt 1 without redelivery) and `true` on resumed/replayed publishes.
+/// Retries inside `enqueue_built_event` automatically stamp `MAY_REPEAT_HEAD`
+/// before attempt 2.
+async fn build_event_message(
     db: &DatabasePool,
     auth: &AuthContext,
     actor_user_id: Uuid,
     event: &StoredEvent<'_>,
-) -> Result<(), PublishError> {
+    may_repeat_initial: bool,
+) -> Result<Message, PublishError> {
     let StoredEvent {
         event_id,
         stream_id,
@@ -365,14 +441,16 @@ async fn enqueue_event(
         target_project_name: None,
     };
 
-    let head = AHashMap::from_iter([
+    let mut head = AHashMap::from_iter([
         ("env_id".to_string(), auth.env_id().to_string()),
         ("event_type".to_string(), event_type.to_string()),
-        (
+    ]);
+    if may_repeat_initial {
+        head.insert(
             hot::lang::event::MAY_REPEAT_HEAD.to_string(),
             "true".to_string(),
-        ),
-    ]);
+        );
+    }
     let event_message = hot::lang::event::EventMessage {
         id: event_id,
         head,
@@ -382,14 +460,27 @@ async fn enqueue_event(
         },
     };
 
-    // Convert to unified Message format and enqueue
-    let message: Message = event_message.into();
+    Ok(event_message.into())
+}
 
+async fn enqueue_built_event(
+    queue: &dyn Queue<Message>,
+    event_id: Uuid,
+    event_type: &str,
+    message: Message,
+) -> Result<(), PublishError> {
     // The event row is already written, so a failed enqueue would lose the
-    // event: try a few times, as a handler's `send()` does.
-    hot::queue::enqueue_with_retries(queue, message, &hot::queue::PUBLISH_RETRY_DELAYS)
-        .await
-        .map_err(|e| internal_error(format!("Failed to enqueue event: {e}")))?;
+    // event: try a few times, as a handler's `send()` does. Stamp
+    // `MAY_REPEAT_HEAD` before any retry attempt because attempt 1 may have
+    // reached the broker before timing out.
+    hot::queue::enqueue_with_retries_mut(
+        queue,
+        message,
+        &hot::queue::PUBLISH_RETRY_DELAYS,
+        hot::lang::event::mark_message_may_repeat,
+    )
+    .await
+    .map_err(|e| internal_error(format!("Failed to enqueue event: {e}")))?;
 
     tracing::info!(
         "Event {} ({}) published and queued for processing",
@@ -400,6 +491,19 @@ async fn enqueue_event(
     Ok(())
 }
 
+/// Enqueue a stored event to the hot:event queue for worker processing.
+async fn enqueue_event(
+    queue: &dyn Queue<Message>,
+    db: &DatabasePool,
+    auth: &AuthContext,
+    actor_user_id: Uuid,
+    event: &StoredEvent<'_>,
+    may_repeat_initial: bool,
+) -> Result<(), PublishError> {
+    let message = build_event_message(db, auth, actor_user_id, event, may_repeat_initial).await?;
+    enqueue_built_event(queue, event.event_id, event.event_type, message).await
+}
+
 /// Enqueue an event whose lease this publish holds, and settle the lease. A
 /// lease left behind only makes a later resend look again.
 async fn enqueue_leased_event(
@@ -408,9 +512,10 @@ async fn enqueue_leased_event(
     auth: &AuthContext,
     actor_user_id: Uuid,
     event: &StoredEvent<'_>,
+    may_repeat_initial: bool,
 ) -> Result<(), PublishError> {
     let event_id = event.event_id;
-    let enqueued = enqueue_event(queue, db, auth, actor_user_id, event).await;
+    let enqueued = enqueue_event(queue, db, auth, actor_user_id, event, may_repeat_initial).await;
     let settled = match enqueued {
         Ok(()) => Event::finish_enqueue(db, &event_id).await,
         Err(_) => Event::release_enqueue(db, &event_id, chrono::Utc::now()).await,
@@ -499,6 +604,7 @@ async fn resume_publish(
                     event_time: event.event_time,
                     access_id: event.access_id,
                 },
+                true,
             )
             .await?;
         }
@@ -673,6 +779,7 @@ async fn publish_request(
             event_time: stored_event_time,
             access_id,
         },
+        false,
     )
     .await?;
     Ok(EventResponse {
@@ -963,6 +1070,32 @@ mod tests {
     use hot::val;
     use std::sync::Mutex;
     use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[tokio::test]
+    async fn outbox_scope_survives_background_settlement() {
+        let pool = hot::db::ScopedPgPool::from(
+            sqlx::postgres::PgPoolOptions::new()
+                .connect_lazy("postgres://localhost/hot")
+                .unwrap(),
+        );
+        let scope = hot::db::DatabaseScope::Environment {
+            org_id: Uuid::new_v4(),
+            env_id: Uuid::new_v4(),
+        };
+        let db = hot::db::with_database_scope(scope.clone(), async {
+            outbox_settlement_db(&pool).unwrap()
+        })
+        .await;
+        let actual = tokio::spawn(async move {
+            let DatabasePool::Postgres(pool) = db else {
+                unreachable!()
+            };
+            pool.scope().unwrap()
+        })
+        .await
+        .unwrap();
+        assert_eq!(actual, scope);
+    }
 
     #[test]
     fn api_event_queue_is_cached() {
@@ -1277,7 +1410,10 @@ mod tests {
         assert_eq!(queued_ids(&queue), vec![event_id]);
         let message = queue.messages.lock().unwrap()[0].clone();
         let message = hot::lang::event::EventMessage::try_from(message).unwrap();
-        assert!(message.may_repeat(), "a retried enqueue may repeat it");
+        assert!(
+            !message.may_repeat(),
+            "a clean first-attempt enqueue does not set may_repeat"
+        );
         let resent = Event::get_event(&db, &event_id).await.unwrap();
         assert_eq!(resent.event_time, first.event_time);
         assert_eq!(resent.stream_id, first.stream_id);
@@ -1304,9 +1440,82 @@ mod tests {
         let message = queue.messages.lock().unwrap()[0].clone();
         let message = hot::lang::event::EventMessage::try_from(message).unwrap();
         assert!(
-            message.may_repeat(),
-            "its enqueue retries, and a retry can add a second message"
+            !message.may_repeat(),
+            "a clean first-attempt enqueue does not set may_repeat"
         );
+        assert_eq!(enqueue_lease(&db, first).await, None);
+        assert!(Event::enqueue_payload(&db, &first).await.unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn retried_enqueue_stamps_may_repeat_and_failed_unnamed_publish_withdraws_outbox() {
+        let db = hot::db::test_db().await;
+        let data = hot::db::insert_test_data(&db).await.unwrap();
+        let api_key = test_api_key(&data);
+        let req = PublishEventRequest {
+            event_id: None,
+            ..named_publish(Uuid::nil())
+        };
+
+        // Fail attempt 1 so attempt 2 runs: attempt 2 must carry `may_repeat = true`.
+        let flaky = FlakyQueue::failing(1);
+        let retried_id = publish_as(&api_key, &flaky, &db, &req).await.unwrap();
+        let message = flaky.messages.lock().unwrap()[0].clone();
+        let event_msg = hot::lang::event::EventMessage::try_from(message).unwrap();
+        assert!(
+            event_msg.may_repeat(),
+            "retry attempt >= 2 must mark may_repeat so workers deduplicate"
+        );
+        assert_eq!(enqueue_lease(&db, retried_id).await, None);
+        assert!(
+            Event::enqueue_payload(&db, &retried_id)
+                .await
+                .unwrap()
+                .is_none()
+        );
+
+        // Exhaust all retries on an unnamed publish: the caller is told it
+        // failed and may publish again under a new id, so the outbox packet
+        // is withdrawn and the sweeper has nothing to deliver a second time.
+        let down = FlakyQueue::failing(1 + hot::queue::PUBLISH_RETRY_DELAYS.len());
+        let (status, Json(body)) = publish_as(&api_key, &down, &db, &req)
+            .await
+            .expect_err("queue is down");
+        assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
+        assert!(queued_ids(&down).is_empty());
+        let due = Event::due_enqueues(
+            &db,
+            chrono::Utc::now() + chrono::Duration::minutes(5),
+            10,
+            None,
+        )
+        .await
+        .unwrap();
+        assert!(
+            due.is_empty(),
+            "a failed unnamed publish is not delivered later"
+        );
+
+        let id = body
+            .error
+            .event_id
+            .expect("return the generated ID for retry");
+        assert_eq!(
+            serde_json::to_value(&body).unwrap()["error"]["event_id"],
+            id.to_string()
+        );
+        let resend = named_publish(id);
+        assert_eq!(publish_as(&api_key, &down, &db, &resend).await.unwrap(), id);
+        assert_eq!(queued_ids(&down), vec![id]);
+        let message = down.messages.lock().unwrap()[0].clone();
+        assert!(
+            hot::lang::event::EventMessage::try_from(message)
+                .unwrap()
+                .may_repeat()
+        );
+        assert_eq!(enqueue_lease(&db, id).await, None);
+        publish_as(&api_key, &down, &db, &resend).await.unwrap();
+        assert_eq!(queued_ids(&down), vec![id], "a settled retry is idempotent");
     }
 
     /// The caller reused an id for something else. Answering as the first

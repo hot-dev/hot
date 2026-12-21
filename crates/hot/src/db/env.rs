@@ -61,7 +61,9 @@ impl Env {
             return Ok(env);
         }
         let env = Self::get_env_uncached(db, env_id).await?;
-        ENV_CACHE.insert(*env_id, env.clone());
+        if matches!(db, crate::db::DatabasePool::Sqlite(_)) {
+            ENV_CACHE.insert(*env_id, env.clone());
+        }
         Ok(env)
     }
 

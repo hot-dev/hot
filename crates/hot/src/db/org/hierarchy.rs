@@ -255,20 +255,24 @@ impl Org {
     /// state (env, org, and billing root all active with `lifecycle_state = 'active'`
     /// and no nested 3-level org hierarchy) in a single uncached query under
     /// `Bootstrap(operation)`.
-    pub async fn resolve_admitted_env(
+    /// Resolve an environment, its owning org metadata, fresh admission state,
+    /// AND its billing root organization ID in a single uncached query under
+    /// `Bootstrap(operation)`.
+    pub async fn resolve_admitted_env_with_root(
         db: &DatabasePool,
         env_id: &Uuid,
         operation: BootstrapOperation,
-    ) -> Result<Option<AdmittedEnvInfo>, OrgError> {
+    ) -> Result<Option<(AdmittedEnvInfo, Uuid)>, OrgError> {
         let db = db.with_scope(DatabaseScope::Bootstrap(operation));
-        let row: Option<(Uuid, Uuid, String, String, bool)> = match &db {
+        let row: Option<(Uuid, Uuid, String, String, bool, Uuid)> = match &db {
             DatabasePool::Postgres(pool) => {
                 sqlx::query_as(
                     "SELECT e.env_id, e.org_id, e.name, o.slug, \
                             (e.active AND o.active AND r.active \
                              AND o.lifecycle_state = 'active' \
                              AND r.lifecycle_state = 'active' \
-                             AND r.parent_org_id IS NULL) \
+                             AND r.parent_org_id IS NULL), \
+                            r.org_id \
                      FROM env e \
                      JOIN org o ON o.org_id = e.org_id \
                      JOIN org r ON r.org_id = CASE WHEN o.parent_org_id IS NULL THEN o.org_id ELSE o.parent_org_id END \
@@ -284,7 +288,8 @@ impl Org {
                             (e.active AND o.active AND r.active \
                              AND o.lifecycle_state = 'active' \
                              AND r.lifecycle_state = 'active' \
-                             AND r.parent_org_id IS NULL) \
+                             AND r.parent_org_id IS NULL), \
+                            r.org_id \
                      FROM env e \
                      JOIN org o ON o.org_id = e.org_id \
                      JOIN org r ON r.org_id = CASE WHEN o.parent_org_id IS NULL THEN o.org_id ELSE o.parent_org_id END \
@@ -296,14 +301,29 @@ impl Org {
             }
         };
         Ok(row.map(
-            |(env_id, org_id, env_name, org_slug, admitted)| AdmittedEnvInfo {
-                env_id,
-                org_id,
-                env_name,
-                org_slug,
-                admitted,
+            |(env_id, org_id, env_name, org_slug, admitted, root_org_id)| {
+                (
+                    AdmittedEnvInfo {
+                        env_id,
+                        org_id,
+                        env_name,
+                        org_slug,
+                        admitted,
+                    },
+                    root_org_id,
+                )
             },
         ))
+    }
+
+    pub async fn resolve_admitted_env(
+        db: &DatabasePool,
+        env_id: &Uuid,
+        operation: BootstrapOperation,
+    ) -> Result<Option<AdmittedEnvInfo>, OrgError> {
+        Ok(Self::resolve_admitted_env_with_root(db, env_id, operation)
+            .await?
+            .map(|(info, _)| info))
     }
 
     /// Caller must authorize root discovery before returning these records.

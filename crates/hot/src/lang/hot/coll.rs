@@ -2053,8 +2053,11 @@ fn pmap_vec(
         Err(error) => return HotResult::Err(Val::from(error.to_string())),
     };
 
-    // Capture Tokio runtime handle so spawned threads can use async functions
+    // Capture Tokio runtime handle and CPU/blocking scopes so spawned threads
+    // park the parent's RunSlot during native I/O and honor task-wait capacity.
     let tokio_handle = tokio::runtime::Handle::try_current().ok();
+    let run_slot = crate::run_slots::current_run_slot();
+    let blocking_pool = super::native_io::blocking_pool();
     let host_context = vm.host_context_snapshot();
     // Preserve the caller's bundle resources across OS threads. In particular,
     // an empty scoped registry must not turn into the process-global registry.
@@ -2092,6 +2095,8 @@ fn pmap_vec(
         let results_clone = results_mutex.clone();
         let error_clone = error_mutex.clone();
         let tokio_handle_clone = tokio_handle.clone();
+        let run_slot_clone = run_slot.clone();
+        let blocking_pool_clone = blocking_pool.clone();
         let host_context_clone = host_context.clone();
         let resource_registry_clone = resource_registry.clone();
         let tool_registry_clone = tool_registry.clone();
@@ -2105,8 +2110,12 @@ fn pmap_vec(
         // overrun the real stack and segfault. Spawn with an explicit large
         // stack so the guard is effective.
         let worker_body = move || {
-            // Enter Tokio runtime context so async functions work on spawned threads
+            // Enter Tokio runtime context and inherit CPU/blocking slot scopes
+            // so async natives park cleanly on spawned threads.
             let _tokio_guard = tokio_handle_clone.as_ref().map(|h| h.enter());
+            let _run_slot_guard = crate::run_slots::enter_run_slot(run_slot_clone);
+            let _blocking_pool_guard =
+                blocking_pool_clone.map(super::native_io::BlockingPoolScope::enter);
             let _resource_guard =
                 crate::lang::hot::resource::ThreadRegistryGuard::install(resource_registry_clone);
             let _tool_scope =
@@ -2208,9 +2217,20 @@ fn pmap_vec(
         join_handles.push(handle);
     }
 
-    // Wait for all threads to complete (batch completion).
+    // Wait for all threads to complete (batch completion). Surface worker
+    // panics instead of silently dropping chunk results.
     for handle in join_handles {
-        handle.join().ok();
+        if let Err(payload) = handle.join() {
+            let panic_msg = payload
+                .downcast_ref::<&str>()
+                .copied()
+                .or_else(|| payload.downcast_ref::<String>().map(String::as_str))
+                .unwrap_or("unknown panic");
+            let mut error = error_mutex.lock();
+            if error.is_none() {
+                *error = Some(format!("pmap worker thread panicked: {panic_msg}"));
+            }
+        }
     }
 
     // Non-halt errors take precedence over halts and over results.

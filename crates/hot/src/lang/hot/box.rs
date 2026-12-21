@@ -100,7 +100,7 @@ pub fn start(vm: &mut crate::lang::runtime::vm::VirtualMachine, args: &[Val]) ->
     };
 
     let policy = crate::outbound::DestinationPolicy::from_vm(vm);
-    let registry_check = tokio::runtime::Handle::current().block_on(async {
+    let registry_check = super::native_io::block_on_parked(async {
         tokio::time::timeout(
             BOX_START_IO_TIMEOUT,
             check_image_registry(&policy, &input.image),
@@ -184,7 +184,7 @@ pub fn start(vm: &mut crate::lang::runtime::vm::VirtualMachine, args: &[Val]) ->
 
     // CUS quota enforcement
     if let Some(org_id) = ctx.org_id {
-        let enforcement_result = tokio::runtime::Handle::current().block_on(async {
+        let enforcement_result = super::native_io::block_on_parked(async {
             tokio::time::timeout(BOX_QUOTA_TIMEOUT, enforce_cus_quota(&db, &org_id)).await
         });
         match enforcement_result {
@@ -259,7 +259,7 @@ pub fn start(vm: &mut crate::lang::runtime::vm::VirtualMachine, args: &[Val]) ->
     };
 
     let run_row_memo = std::sync::Arc::clone(vm.run_row_memo());
-    let start_result = tokio::runtime::Handle::current().block_on(async {
+    let start_result = super::native_io::block_on_parked(async {
         if !crate::db::Org::is_environment_admitted(&db, &env_id)
             .await
             .unwrap_or(false)
@@ -1188,7 +1188,7 @@ pub fn quota(vm: &mut crate::lang::runtime::vm::VirtualMachine, args: &[Val]) ->
         None => return HotResult::Err(Val::from("::hot::box/quota: database not available")),
     };
 
-    let result = tokio::runtime::Handle::current().block_on(async {
+    let result = super::native_io::block_on_parked(async {
         tokio::time::timeout(BOX_QUOTA_TIMEOUT, async {
             let features = crate::db::features::Features::try_resolve_for_org(&db, &org_id)
                 .await
@@ -1346,7 +1346,7 @@ pub fn limits(vm: &mut crate::lang::runtime::vm::VirtualMachine, args: &[Val]) -
         None => return HotResult::Err(Val::from("::hot::box/limits: database not available")),
     };
 
-    let result = tokio::runtime::Handle::current().block_on(async {
+    let result = super::native_io::block_on_parked(async {
         tokio::time::timeout(BOX_START_IO_TIMEOUT, async {
             let features = crate::db::features::Features::try_resolve_for_org(&db, &org_id)
                 .await

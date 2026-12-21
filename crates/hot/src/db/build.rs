@@ -542,7 +542,9 @@ impl Build {
             }
         }?;
 
-        BUILD_CACHE.insert(*build_id, build.clone());
+        if matches!(db, crate::db::DatabasePool::Sqlite(_)) {
+            BUILD_CACHE.insert(*build_id, build.clone());
+        }
         Ok(build)
     }
 

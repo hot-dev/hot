@@ -789,15 +789,39 @@ impl QueueEventPublisher {
     }
 }
 
+/// Stamp `MAY_REPEAT_HEAD` on a serialized `EventMessage` envelope (`Message`)
+/// when a delivery may repeat an earlier enqueue (retry attempt >= 2, outbox
+/// replay, parked replay, or named idempotent resend).
+pub fn mark_message_may_repeat(message: &mut Message) {
+    if let Val::Map(outer) = &mut message.head {
+        let outer = Arc::make_mut(outer);
+        let head_key = Val::from("head");
+        if let Some(Val::Map(inner)) = outer.get_mut(&head_key) {
+            Arc::make_mut(inner).insert(Val::from(MAY_REPEAT_HEAD), Val::from("true"));
+        }
+    }
+}
+
 pub(crate) fn durable_event_message(
     queue_name: &str,
     ctx: &ExecutionContext,
     event: Event,
 ) -> Message {
+    durable_event_message_with_repeat(queue_name, ctx, event, true)
+}
+
+pub(crate) fn durable_event_message_with_repeat(
+    queue_name: &str,
+    ctx: &ExecutionContext,
+    event: Event,
+    may_repeat: bool,
+) -> Message {
     let mut head = AHashMap::new();
     head.insert("queue".to_string(), queue_name.to_string());
     head.insert("event_type".to_string(), event.event_type.clone());
-    head.insert(MAY_REPEAT_HEAD.to_string(), "true".to_string());
+    if may_repeat {
+        head.insert(MAY_REPEAT_HEAD.to_string(), "true".to_string());
+    }
     for (key, value) in [
         ("env_id", ctx.env_id),
         ("org_id", ctx.org_id),
@@ -948,10 +972,11 @@ pub async fn recover_pending_emails(
 
 impl QueueEventPublisher {
     async fn enqueue_message(&self, message: Message) -> Result<(), String> {
-        crate::queue::enqueue_with_retries(
+        crate::queue::enqueue_with_retries_mut(
             &*self.queue,
             message,
             &crate::queue::PUBLISH_RETRY_DELAYS,
+            mark_message_may_repeat,
         )
         .await
         .map_err(|error| error.to_string())
@@ -961,9 +986,14 @@ impl QueueEventPublisher {
 impl EventPublisher for QueueEventPublisher {
     fn publish_checked(&self, ctx: &ExecutionContext, event: Event) -> Result<(), String> {
         crate::lang::hot::native_io::block_on_result("send enqueue", async {
-            self.enqueue_message(durable_event_message(&self.queue_name, ctx, event))
-                .await
-                .map_err(Val::from)
+            self.enqueue_message(durable_event_message_with_repeat(
+                &self.queue_name,
+                ctx,
+                event,
+                false,
+            ))
+            .await
+            .map_err(Val::from)
         })
         .map_err(|error| error.to_string())
     }
@@ -1002,10 +1032,11 @@ impl EventPublisher for QueueEventPublisher {
         // so a failed enqueue would lose the event: retry a few times.
         let queue = self.queue.clone();
         let handle = tokio::spawn(async move {
-            crate::queue::enqueue_with_retries(
+            crate::queue::enqueue_with_retries_mut(
                 &*queue,
                 message,
                 &crate::queue::PUBLISH_RETRY_DELAYS,
+                mark_message_may_repeat,
             )
             .await
             .map_err(|error| {
@@ -1112,8 +1143,9 @@ impl EventPublisher for QueueAndDatabaseEventPublisher {
 
         // Step 1: Write to database and WAIT for completion
         // Don't enqueue if database write failed - this prevents orphaned queue messages
-        self.database_publisher
-            .publish_and_wait(ctx, event.clone())?;
+        let packet_from_insert = self
+            .database_publisher
+            .publish_and_wait_returning_message(ctx, event.clone())?;
 
         // Step 2: Now that database write is complete, enqueue to queue
         // Worker can now safely process this event knowing the event record exists
@@ -1124,18 +1156,21 @@ impl EventPublisher for QueueAndDatabaseEventPublisher {
             // `send` the event was lost while recovery still delivers it, and
             // a retried send would deliver it twice. Only a packet nothing can
             // deliver is an error.
-            let packet = match self.database_publisher.pending_message(ctx, event.event_id).await {
-                Ok(packet) => packet,
-                Err(super::database::PendingMessageError::Unread(error)) => {
-                    tracing::warn!(event_id = %event.event_id, %error, "Event enqueue packet could not be read; outbox recovery will enqueue it");
-                    if let Err(error) = self.database_publisher.release_enqueue(ctx, event.event_id).await {
-                        tracing::warn!(event_id = %event.event_id, %error, "Event outbox lease not released; recovery waits for it to expire");
+            let packet = match packet_from_insert {
+                Some(packet) => packet,
+                None => match self.database_publisher.pending_message(ctx, event.event_id).await {
+                    Ok(packet) => packet,
+                    Err(super::database::PendingMessageError::Unread(error)) => {
+                        tracing::warn!(event_id = %event.event_id, %error, "Event enqueue packet could not be read; outbox recovery will enqueue it");
+                        if let Err(error) = self.database_publisher.release_enqueue(ctx, event.event_id).await {
+                            tracing::warn!(event_id = %event.event_id, %error, "Event outbox lease not released; recovery waits for it to expire");
+                        }
+                        return Ok(());
                     }
-                    return Ok(());
-                }
-                Err(super::database::PendingMessageError::Unusable(error)) => {
-                    return Err(Val::from(error));
-                }
+                    Err(super::database::PendingMessageError::Unusable(error)) => {
+                        return Err(Val::from(error));
+                    }
+                },
             };
             if let Err(error) = self.queue_publisher.enqueue_message(packet).await {
                 tracing::warn!(event_id = %event.event_id, %error, "Event enqueue failed; outbox recovery will enqueue it");

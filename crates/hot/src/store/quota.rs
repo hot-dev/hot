@@ -221,7 +221,7 @@ begin!(
     crate::db::ScopedPgTransaction,
     Postgres,
     begin_postgres_tx,
-    "SELECT org_id FROM org WHERE org_id=$1 FOR UPDATE",
+    "SELECT org_id FROM org WHERE org_id=$1 FOR NO KEY UPDATE",
     narrow_postgres
 );
 begin!(

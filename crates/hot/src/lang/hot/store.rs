@@ -10,7 +10,7 @@ fn block_on<F, T>(future: F) -> T
 where
     F: std::future::Future<Output = T>,
 {
-    tokio::runtime::Handle::current().block_on(future)
+    super::native_io::block_on_parked(future)
 }
 
 fn call_fn_with_vm(

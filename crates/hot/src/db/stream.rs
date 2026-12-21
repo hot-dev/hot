@@ -205,7 +205,7 @@ impl Stream {
                             FROM run
                             WHERE stream_id = $1 AND stop_time IS NOT NULL
                         ),
-                        last_activity_at = now()
+                        last_activity_at = CASE WHEN last_activity_at IS NULL OR last_activity_at < now() - interval '1 second' THEN now() ELSE last_activity_at END
                     WHERE stream_id = $1
                     "#,
                 )
@@ -251,7 +251,7 @@ impl Stream {
                     r#"
                     UPDATE stream SET
                         total_events = total_events + 1,
-                        last_activity_at = now()
+                        last_activity_at = CASE WHEN last_activity_at IS NULL OR last_activity_at < now() - interval '1 second' THEN now() ELSE last_activity_at END
                     WHERE stream_id = $1
                     "#,
                 )
@@ -288,7 +288,7 @@ impl Stream {
                     r#"
                     UPDATE stream SET
                         total_runs = total_runs + 1,
-                        last_activity_at = now()
+                        last_activity_at = CASE WHEN last_activity_at IS NULL OR last_activity_at < now() - interval '1 second' THEN now() ELSE last_activity_at END
                     WHERE stream_id = $1
                     "#,
                 )
@@ -327,7 +327,7 @@ impl Stream {
                     UPDATE stream SET
                         total_runs = total_runs + 1,
                         total_duration_ms = total_duration_ms + $2,
-                        last_activity_at = now()
+                        last_activity_at = CASE WHEN last_activity_at IS NULL OR last_activity_at < now() - interval '1 second' THEN now() ELSE last_activity_at END
                     WHERE stream_id = $1
                     "#,
                 )
@@ -370,7 +370,7 @@ impl Stream {
                             EXTRACT(EPOCH FROM (r.stop_time - r.start_time)) * 1000,
                             0
                         )::bigint,
-                        last_activity_at = now()
+                        last_activity_at = CASE WHEN s.last_activity_at IS NULL OR s.last_activity_at < now() - interval '1 second' THEN now() ELSE s.last_activity_at END
                     FROM run r
                     WHERE r.run_id = $1
                       AND s.stream_id = r.stream_id

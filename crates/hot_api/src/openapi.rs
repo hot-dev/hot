@@ -601,6 +601,7 @@ fn subscribe_to_task_doc() {}
     responses(
         (status = 201, description = "Published event. A publish sent again with the same `event_id` gets the same answer and starts nothing new", body = ApiResponse<EventResponse>),
         (status = 409, description = "`event_id_conflict`: the `event_id` is in use by a different event, or in another environment. Sending it again won't help", body = ApiErrorResponse),
+        (status = 500, description = "If error.event_id is present, delivery is uncertain. Retry the same publish with that event_id to avoid starting a second event.", body = ApiErrorResponse),
         (status = 503, description = "`event_publish_in_progress`: an earlier publish with this `event_id` hasn't finished. Send it again after `retry_after` seconds", body = ApiErrorResponse),
         (status = "default", description = "Error", body = ApiErrorResponse)
     )
@@ -895,7 +896,11 @@ fn subscribe_to_stream_post_doc() {}
     params(("project" = Option<String>, Query, description = "Optional project filter")),
     request_body = SubscribeWithEventRequest,
     security(("bearer_auth" = [])),
-    responses((status = 200, description = "Event publication and stream SSE events", body = EventPublishedEvent, content_type = "text/event-stream"), (status = "default", description = "Error", body = ApiErrorResponse))
+    responses(
+        (status = 200, description = "Event publication and stream SSE events", body = EventPublishedEvent, content_type = "text/event-stream"),
+        (status = 500, description = "If error.event_id is present, delivery is uncertain. Retry POST /v1/events with that event_id and the same payload to avoid starting a second event, then subscribe to the returned stream_id.", body = ApiErrorResponse),
+        (status = "default", description = "Error", body = ApiErrorResponse)
+    )
 )]
 fn subscribe_with_event_doc() {}
 

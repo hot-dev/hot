@@ -211,6 +211,20 @@ pub(crate) async fn prepare_task_period(
     }
 }
 
+/// Fast check inside an already-open Billing transaction for whether any
+/// environment in `root`'s account needs `prepare_task_period` rollover.
+pub(crate) async fn has_stale_task_period_pg(
+    conn: &mut PgConnection,
+    root: Uuid,
+    period: DateTime<Utc>,
+) -> Result<bool, sqlx::Error> {
+    sqlx::query_scalar(concat!("SELECT EXISTS(", "SELECT x.env_id,x.org_id FROM (SELECT e.env_id,e.org_id FROM env e JOIN org o ON o.org_id=e.org_id WHERE o.org_id=$1 OR o.parent_org_id=$1 UNION SELECT u.env_id,u.org_id FROM usage_task u JOIN org o ON o.org_id=u.org_id WHERE o.org_id=$1 OR o.parent_org_id=$1) x LEFT JOIN usage_task u ON u.env_id=x.env_id WHERE u.period_start IS DISTINCT FROM $2", ")"))
+        .bind(root)
+        .bind(period)
+        .fetch_one(conn)
+        .await
+}
+
 /// Called under the root lock, after `prepare_task_period`. A counter that is
 /// not on the period now, because the plan's period moved or a new environment
 /// appeared in between, defers this claim to the next delivery's preparation:
@@ -221,14 +235,35 @@ pub(crate) async fn task_usage_postgres(
     root: Uuid,
     period: DateTime<Utc>,
 ) -> Result<TaskTotals, sqlx::Error> {
-    let moved: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM usage_task u JOIN org o ON o.org_id=u.org_id WHERE (o.org_id=$1 OR o.parent_org_id=$1) AND u.period_start IS DISTINCT FROM $2)")
-        .bind(root).bind(period).fetch_one(&mut *conn).await?;
+    let (moved, active_containers, reserved_cu, cu, reserved_ms, duration_ms): (
+        bool,
+        i64,
+        i64,
+        i64,
+        i64,
+        i64,
+    ) = sqlx::query_as(
+        "SELECT \
+            COALESCE(BOOL_OR(u.period_start IS DISTINCT FROM $2), false), \
+            CAST(COALESCE(SUM(u.active_containers), 0) AS BIGINT), \
+            CAST(COALESCE(SUM(u.reserved_compute_units), 0) AS BIGINT), \
+            CAST(COALESCE(SUM(u.compute_units), 0) AS BIGINT), \
+            CAST(COALESCE(SUM(u.reserved_duration_ms), 0) AS BIGINT), \
+            CAST(COALESCE(SUM(u.duration_ms), 0) AS BIGINT) \
+         FROM usage_task u \
+         JOIN org o ON o.org_id = u.org_id \
+         WHERE o.org_id = $1 OR o.parent_org_id = $1",
+    )
+    .bind(root)
+    .bind(period)
+    .fetch_one(conn)
+    .await?;
     if moved {
         return Err(sqlx::Error::Protocol(
             "Usage counters moved to another billing period; retry the claim".into(),
         ));
     }
-    sqlx::query_as(TASK_TOTALS).bind(root).fetch_one(conn).await
+    Ok((active_containers, reserved_cu, cu, reserved_ms, duration_ms))
 }
 
 /// An account's task usage in one billing period, from the counters admission
@@ -294,13 +329,13 @@ pub(crate) async fn task_usage_sqlite(
 macro_rules! run_usage {
     ($name:ident,$connection:ty,$since:literal) => {
         pub(crate) async fn $name(conn: &mut $connection, root: Uuid, period: DateTime<Utc>) -> Result<i64,sqlx::Error> {
-            let prior: Option<i64> = sqlx::query_scalar("SELECT admitted FROM usage_run WHERE root_org_id=$1 AND period_start=$2")
-                .bind(root).bind(period).fetch_optional(&mut *conn).await?;
+            let prior: Option<i64> = sqlx::query_scalar("SELECT CAST(SUM(admitted) AS BIGINT) FROM usage_run WHERE root_org_id=$1 AND period_start=$2")
+                .bind(root).bind(period).fetch_one(&mut *conn).await?;
             if let Some(used)=prior { return Ok(used); }
             sqlx::query("DELETE FROM usage_run WHERE root_org_id=$1").bind(root).execute(&mut *conn).await?;
-            sqlx::query(concat!("INSERT INTO usage_run(root_org_id,period_start,admitted) SELECT $1,$2,COUNT(*) FROM run_admission WHERE root_org_id=$1 AND ",$since))
+            sqlx::query(concat!("INSERT INTO usage_run(root_org_id,period_start,slot,admitted) SELECT $1,$2,0,COUNT(*) FROM run_admission WHERE root_org_id=$1 AND ",$since))
                 .bind(root).bind(period).execute(&mut *conn).await?;
-            sqlx::query_scalar("SELECT admitted FROM usage_run WHERE root_org_id=$1 AND period_start=$2")
+            sqlx::query_scalar("SELECT CAST(COALESCE(SUM(admitted),0) AS BIGINT) FROM usage_run WHERE root_org_id=$1 AND period_start=$2")
                 .bind(root).bind(period).fetch_one(conn).await
         }
     };
@@ -334,7 +369,7 @@ const ACCOUNT_ENVS: &str = "SELECT x.env_id,x.org_id,EXISTS(SELECT 1 FROM env e 
 const STORAGE_CHECK: &str = "SELECT (SELECT CAST(COALESCE(SUM(CASE WHEN size<0 THEN 0 ELSE size END),0) AS BIGINT) FROM store_map_entry WHERE org_id=$2 AND env_id=$1),(SELECT CAST(COALESCE(SUM(CASE WHEN size<0 THEN 0 ELSE size END),0) AS BIGINT) FROM call WHERE env_id=$1),(SELECT CAST(COALESCE(SUM(store_bytes),0) AS BIGINT) FROM usage_storage WHERE env_id=$1),(SELECT CAST(COALESCE(SUM(call_bytes),0) AS BIGINT) FROM usage_storage WHERE env_id=$1)";
 const STORAGE_REPAIR: &str = "INSERT INTO usage_storage(env_id,org_id,slot,store_bytes,call_bytes) VALUES($1,$2,0,$3,$4) ON CONFLICT(env_id,slot) DO UPDATE SET store_bytes=usage_storage.store_bytes+excluded.store_bytes,call_bytes=usage_storage.call_bytes+excluded.call_bytes";
 const RUN_REPAIR: &str =
-    "UPDATE usage_run SET admitted=admitted+$3 WHERE root_org_id=$1 AND period_start=$2";
+    "UPDATE usage_run SET admitted=admitted+$3 WHERE root_org_id=$1 AND period_start=$2 AND slot=0";
 
 type TaskCheck = (
     Option<DateTime<Utc>>,
@@ -399,7 +434,7 @@ macro_rules! reconcile_units {
         /// Add the difference between the admission ledger and one run counter
         /// period. A period pruned in between is never recreated.
         async fn $run(conn: &mut $connection, root: Uuid, period: DateTime<Utc>) -> Result<bool, sqlx::Error> {
-            let row: Option<(i64, i64)> = sqlx::query_as(concat!("SELECT u.admitted,(SELECT COUNT(*) FROM run_admission WHERE root_org_id=$1 AND ",$run_since,") FROM usage_run u WHERE u.root_org_id=$1 AND u.period_start=$2"))
+            let row: Option<(i64, i64)> = sqlx::query_as(concat!("SELECT CAST(SUM(u.admitted) AS BIGINT),(SELECT COUNT(*) FROM run_admission WHERE root_org_id=$1 AND ",$run_since,") FROM usage_run u WHERE u.root_org_id=$1 AND u.period_start=$2 HAVING COUNT(*) > 0"))
                 .bind(root).bind(period).fetch_optional(&mut *conn).await?;
             let Some((counted, admitted)) = row else {
                 return Ok(false);
@@ -608,7 +643,7 @@ pub async fn reconcile_account(db: &DatabasePool, root: Uuid) -> Result<UsageDri
                 }
             }
             let periods: Vec<DateTime<Utc>> = sqlx::query_scalar(
-                "SELECT period_start FROM usage_run WHERE root_org_id=$1 ORDER BY period_start",
+                "SELECT DISTINCT period_start FROM usage_run WHERE root_org_id=$1 ORDER BY period_start",
             )
             .bind(root)
             .fetch_all(pool)
@@ -689,7 +724,7 @@ pub async fn reconcile_account(db: &DatabasePool, root: Uuid) -> Result<UsageDri
                 }
             }
             let periods: Vec<DateTime<Utc>> = sqlx::query_scalar(
-                "SELECT period_start FROM usage_run WHERE root_org_id=$1 ORDER BY period_start",
+                "SELECT DISTINCT period_start FROM usage_run WHERE root_org_id=$1 ORDER BY period_start",
             )
             .bind(root)
             .fetch_all(pool)

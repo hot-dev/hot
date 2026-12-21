@@ -287,11 +287,14 @@ pub fn main_with_providers(providers: CliProviders) {
     // does under sslmode=verify-ca with an sslrootcert (managed Cloud SQL).
     hot::redis::init_crypto_provider();
 
-    // Build a custom Tokio runtime with 64 MB thread stacks. The Hot VM is
-    // deeply recursive and overflows the default ~8 MB stack on complex
-    // workloads. This applies to both async worker threads and the blocking
-    // thread pool used by spawn_blocking (where VM execution runs).
+    // Build a custom Tokio runtime with 64 MB thread stacks and cgroup-aware
+    // worker thread count so containers don't oversubscribe async workers.
+    // The Hot VM is deeply recursive and overflows the default ~8 MB stack on
+    // complex workloads. This applies to both async worker threads and the
+    // blocking thread pool used by spawn_blocking (where VM execution runs).
+    let worker_threads = hot::runtime_budget::effective_cpu_parallelism(false).max(1);
     let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(worker_threads)
         .enable_all()
         .thread_stack_size(64 * 1024 * 1024)
         .build()

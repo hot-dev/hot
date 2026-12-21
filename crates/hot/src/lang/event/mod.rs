@@ -472,7 +472,7 @@ pub use queue::{
     DeploymentMessage, DeploymentMessageBody, EventMessage, EventMessageBody, MAY_REPEAT_HEAD,
     MaintenanceMessage, MaintenanceMessageBody, QueueAndDatabaseEventPublisher,
     QueueEventPublisher, RETRIED_HANDLER_HEAD, enqueue_deployment_message,
-    enqueue_redeploy_for_project_reactivation,
+    enqueue_redeploy_for_project_reactivation, mark_message_may_repeat,
 };
 
 #[cfg(test)]
