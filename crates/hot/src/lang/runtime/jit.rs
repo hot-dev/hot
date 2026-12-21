@@ -2823,6 +2823,13 @@ fn compile_with_return_kind(
     flag_builder
         .set("enable_verifier", "false")
         .map_err(|e| e.to_string())?;
+    // The optimizer pays for itself: it leaves less code to allocate registers
+    // for. It may drop repeated loads, so generated code must not wait on
+    // memory another thread writes; cancellation is polled through a helper
+    // call, which is never dropped.
+    flag_builder
+        .set("opt_level", "speed")
+        .map_err(|e| e.to_string())?;
     let isa_builder = cranelift_native::builder().map_err(|e| e.to_string())?;
     let isa = isa_builder
         .finish(settings::Flags::new(flag_builder))
