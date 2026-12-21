@@ -82,6 +82,103 @@ pub struct EventHandlerWithProject {
     pub project_name: String,
 }
 
+/// One `event_handler` row, built from a compiled handler and not yet stored.
+struct NewHandlerRow {
+    event_handler_id: Uuid,
+    event_type: String,
+    ns: String,
+    var: String,
+    meta: Option<JsonValue>,
+    file: Option<String>,
+    line: Option<i32>,
+    column: Option<i32>,
+    position: Option<i32>,
+}
+
+impl NewHandlerRow {
+    /// Read a handler's Val map, resolve its meta and merge the send targets
+    /// found for its function into `meta.sends`.
+    fn from_val(
+        event_type: &str,
+        handler_val: &crate::val::Val,
+        send_targets: &crate::lang::compiler::SendTargets,
+    ) -> Result<Self, EventHandlerError> {
+        use crate::val::Val;
+
+        let handler_map = match handler_val {
+            Val::Map(map) => map,
+            _ => {
+                return Err(EventHandlerError::SerializationError(
+                    "Event handler is not a map".to_string(),
+                ));
+            }
+        };
+
+        let fn_name = handler_map
+            .get(&Val::from("fn"))
+            .and_then(|v| match v {
+                Val::Str(s) => Some((**s).to_owned()),
+                _ => None,
+            })
+            .unwrap_or_default();
+
+        let (ns, var) = fn_name
+            .rsplit_once('/')
+            .map(|(ns, var)| (ns.to_string(), var.to_string()))
+            .unwrap_or_default();
+
+        let meta = handler_map
+            .get(&Val::from("meta"))
+            .map(crate::db::resolve_meta_val)
+            .and_then(|v| serde_json::to_value(&v).ok());
+
+        let file = handler_map.get(&Val::from("file")).and_then(|v| match v {
+            Val::Str(s) => Some((**s).to_owned()),
+            Val::Null => None,
+            _ => None,
+        });
+
+        let line = handler_map.get(&Val::from("line")).and_then(|v| match v {
+            Val::Int(i) => Some(*i as i32),
+            Val::Null => None,
+            _ => None,
+        });
+
+        let column = handler_map.get(&Val::from("column")).and_then(|v| match v {
+            Val::Int(i) => Some(*i as i32),
+            Val::Null => None,
+            _ => None,
+        });
+
+        let position = handler_map
+            .get(&Val::from("position"))
+            .and_then(|v| match v {
+                Val::Int(i) => Some(*i as i32),
+                Val::Null => None,
+                _ => None,
+            });
+
+        let fn_key = format!("{}/{}", ns, var);
+        let static_sends: Vec<String> = send_targets
+            .get(&fn_key)
+            .map(|targets| targets.iter().map(|t| t.event_name.clone()).collect())
+            .unwrap_or_default();
+        let merged_meta = crate::db::merge_sends_into_meta(meta, &static_sends);
+
+        Ok(Self {
+            event_handler_id: Uuid::now_v7(),
+            event_type: event_type.to_string(),
+            ns,
+            var,
+            meta: merged_meta,
+            file,
+            line,
+            column,
+            position,
+        })
+    }
+}
+
 impl EventHandler {
     /// The handler's function, `ns/var`: what a run records of its handler,
     /// which unlike `event_handler_id` outlives a redeploy.
@@ -798,8 +895,8 @@ impl EventHandler {
     }
 
     #[allow(clippy::too_many_arguments)]
-    async fn insert_event_handler_sqlite(
-        db: &Pool<Sqlite>,
+    async fn insert_event_handler_sqlite<'e, E>(
+        db: E,
         event_handler_id: &Uuid,
         build_id: &Uuid,
         event_type: &str,
@@ -811,7 +908,10 @@ impl EventHandler {
         line: Option<i32>,
         column: Option<i32>,
         position: Option<i32>,
-    ) -> Result<(), EventHandlerError> {
+    ) -> Result<(), EventHandlerError>
+    where
+        E: sqlx::Executor<'e, Database = Sqlite>,
+    {
         let meta_json = meta
             .map(serde_json::to_string)
             .transpose()
@@ -851,8 +951,8 @@ impl EventHandler {
     }
 
     #[allow(clippy::too_many_arguments)]
-    async fn insert_event_handler_postgres(
-        db: &crate::db::ScopedPgPool,
+    async fn insert_event_handler_postgres<'e, E>(
+        db: E,
         event_handler_id: &Uuid,
         build_id: &Uuid,
         event_type: &str,
@@ -864,7 +964,10 @@ impl EventHandler {
         line: Option<i32>,
         column: Option<i32>,
         position: Option<i32>,
-    ) -> Result<(), EventHandlerError> {
+    ) -> Result<(), EventHandlerError>
+    where
+        E: sqlx::Executor<'e, Database = sqlx::Postgres>,
+    {
         // Use ON CONFLICT to handle race conditions where multiple workers
         // might try to insert the same handler simultaneously
         sqlx::query(
@@ -903,82 +1006,20 @@ impl EventHandler {
         handler_val: &crate::val::Val,
         send_targets: &crate::lang::compiler::SendTargets,
     ) -> Result<(), EventHandlerError> {
-        use crate::val::Val;
-
-        let handler_map = match handler_val {
-            Val::Map(map) => map,
-            _ => {
-                return Err(EventHandlerError::SerializationError(
-                    "Event handler is not a map".to_string(),
-                ));
-            }
-        };
-
-        let fn_name = handler_map
-            .get(&Val::from("fn"))
-            .and_then(|v| match v {
-                Val::Str(s) => Some((**s).to_owned()),
-                _ => None,
-            })
-            .unwrap_or_default();
-
-        let (ns, var) = fn_name
-            .rsplit_once('/')
-            .map(|(ns, var)| (ns.to_string(), var.to_string()))
-            .unwrap_or_default();
-
-        let meta = handler_map
-            .get(&Val::from("meta"))
-            .map(crate::db::resolve_meta_val)
-            .and_then(|v| serde_json::to_value(&v).ok());
-
-        let file = handler_map.get(&Val::from("file")).and_then(|v| match v {
-            Val::Str(s) => Some((**s).to_owned()),
-            Val::Null => None,
-            _ => None,
-        });
-
-        let line = handler_map.get(&Val::from("line")).and_then(|v| match v {
-            Val::Int(i) => Some(*i as i32),
-            Val::Null => None,
-            _ => None,
-        });
-
-        let column = handler_map.get(&Val::from("column")).and_then(|v| match v {
-            Val::Int(i) => Some(*i as i32),
-            Val::Null => None,
-            _ => None,
-        });
-
-        let position = handler_map
-            .get(&Val::from("position"))
-            .and_then(|v| match v {
-                Val::Int(i) => Some(*i as i32),
-                Val::Null => None,
-                _ => None,
-            });
-
-        let fn_key = format!("{}/{}", ns, var);
-        let static_sends: Vec<String> = send_targets
-            .get(&fn_key)
-            .map(|targets| targets.iter().map(|t| t.event_name.clone()).collect())
-            .unwrap_or_default();
-        let merged_meta = crate::db::merge_sends_into_meta(meta, &static_sends);
-
-        let event_handler_id = Uuid::now_v7();
+        let row = NewHandlerRow::from_val(event_type, handler_val, send_targets)?;
         Self::insert_event_handler(
             db,
-            &event_handler_id,
+            &row.event_handler_id,
             build_id,
-            event_type,
-            &ns,
-            &var,
-            merged_meta.as_ref(),
+            &row.event_type,
+            &row.ns,
+            &row.var,
+            row.meta.as_ref(),
             None, // value field unused
-            file.as_deref(),
-            line,
-            column,
-            position,
+            row.file.as_deref(),
+            row.line,
+            row.column,
+            row.position,
         )
         .await
     }
@@ -1046,6 +1087,102 @@ impl EventHandler {
         // repopulate the cache with rows that are about to be deleted.
         Self::invalidate_all_event_handler_cache();
         Ok(rows_affected)
+    }
+
+    /// Replace a build's event handlers with `event_handlers` in one transaction.
+    ///
+    /// A live build keeps its build id across reloads, so its handlers are
+    /// swapped while events are still being delivered. A lookup sees the old
+    /// set or the new one. It never sees the build with no handlers, where an
+    /// event would be acknowledged as unhandled and lost.
+    ///
+    /// Returns the number of handlers removed.
+    pub async fn replace_event_handlers_for_build(
+        db: &crate::db::DatabasePool,
+        build_id: &Uuid,
+        event_handlers: &crate::lang::compiler::EventHandlers,
+        send_targets: &crate::lang::compiler::SendTargets,
+    ) -> Result<u64, EventHandlerError> {
+        // Build every row first, so a handler that cannot be stored fails
+        // before the old set is touched.
+        let mut rows = Vec::new();
+        for (event_type, handlers) in event_handlers {
+            for handler in handlers {
+                rows.push(NewHandlerRow::from_val(
+                    event_type,
+                    &handler.event_handler,
+                    send_targets,
+                )?);
+            }
+        }
+
+        let removed = match db {
+            crate::db::DatabasePool::Postgres(pg_pool) => {
+                let build_id = *build_id;
+                pg_pool
+                    .transaction(move |conn| {
+                        Box::pin(async move {
+                            let removed =
+                                sqlx::query("DELETE FROM event_handler WHERE build_id = $1")
+                                    .bind(build_id)
+                                    .execute(&mut *conn)
+                                    .await?
+                                    .rows_affected();
+                            for row in &rows {
+                                Self::insert_event_handler_postgres(
+                                    &mut *conn,
+                                    &row.event_handler_id,
+                                    &build_id,
+                                    &row.event_type,
+                                    &row.ns,
+                                    &row.var,
+                                    row.meta.as_ref(),
+                                    None,
+                                    row.file.as_deref(),
+                                    row.line,
+                                    row.column,
+                                    row.position,
+                                )
+                                .await?;
+                            }
+                            Ok::<_, EventHandlerError>(removed)
+                        })
+                    })
+                    .await?
+            }
+            crate::db::DatabasePool::Sqlite(sqlite_pool) => {
+                let mut tx = sqlite_pool.begin().await?;
+                let removed = sqlx::query("DELETE FROM event_handler WHERE build_id = ?")
+                    .bind(build_id)
+                    .execute(&mut *tx)
+                    .await?
+                    .rows_affected();
+                for row in &rows {
+                    Self::insert_event_handler_sqlite(
+                        &mut *tx,
+                        &row.event_handler_id,
+                        build_id,
+                        &row.event_type,
+                        &row.ns,
+                        &row.var,
+                        row.meta.as_ref(),
+                        None,
+                        row.file.as_deref(),
+                        row.line,
+                        row.column,
+                        row.position,
+                    )
+                    .await?;
+                }
+                tx.commit().await?;
+                removed
+            }
+        };
+
+        // Invalidate after the commit, as the delete does, so a concurrent
+        // lookup cannot repopulate the cache with the rows just replaced.
+        Self::invalidate_all_event_handler_cache();
+        Ok(removed)
     }
 
     /// Delete a specific event handler
@@ -1275,6 +1412,119 @@ mod tests {
             .len(),
             1
         );
+        EventHandler::invalidate_all_event_handler_cache();
+    }
+
+    fn compiled_handlers(event_type: &str, fns: &[&str]) -> crate::lang::compiler::EventHandlers {
+        let handlers = fns
+            .iter()
+            .map(|name| crate::lang::compiler::EventHandler {
+                event_type: event_type.to_string(),
+                event_handler: crate::val!({ "fn": format!("::test::swap/{name}") }),
+            })
+            .collect();
+        crate::lang::compiler::EventHandlers::from([(event_type.to_string(), handlers)])
+    }
+
+    async fn handler_vars(db: &crate::db::DatabasePool, build_id: &Uuid) -> Vec<String> {
+        EventHandler::get_event_handlers_by_build(db, build_id, Some(100), None)
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|handler| handler.var)
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn replace_swaps_one_builds_handlers_and_leaves_other_builds_alone() {
+        let _cache_guard = EVENT_HANDLER_CACHE_TEST_LOCK.lock().await;
+        let db = crate::db::test_db().await;
+        let (build_id, other_build_id) = (Uuid::now_v7(), Uuid::now_v7());
+        let send_targets = crate::lang::compiler::SendTargets::new();
+        let event_type = "test:swap";
+
+        let first = compiled_handlers(event_type, &["a", "b"]);
+        for build in [&build_id, &other_build_id] {
+            let removed =
+                EventHandler::replace_event_handlers_for_build(&db, build, &first, &send_targets)
+                    .await
+                    .unwrap();
+            assert_eq!(removed, 0);
+        }
+
+        let second = compiled_handlers(event_type, &["c"]);
+        let removed =
+            EventHandler::replace_event_handlers_for_build(&db, &build_id, &second, &send_targets)
+                .await
+                .unwrap();
+        assert_eq!(removed, 2);
+        assert_eq!(handler_vars(&db, &build_id).await, ["c"]);
+        assert_eq!(handler_vars(&db, &other_build_id).await, ["a", "b"]);
+
+        // A handler that cannot be stored fails before the old set is touched.
+        let mut broken = compiled_handlers(event_type, &["d"]);
+        broken[event_type].push(crate::lang::compiler::EventHandler {
+            event_type: event_type.to_string(),
+            event_handler: crate::val::Val::Null,
+        });
+        assert!(
+            EventHandler::replace_event_handlers_for_build(&db, &build_id, &broken, &send_targets)
+                .await
+                .is_err()
+        );
+        assert_eq!(handler_vars(&db, &build_id).await, ["c"]);
+
+        let removed = EventHandler::replace_event_handlers_for_build(
+            &db,
+            &build_id,
+            &crate::lang::compiler::EventHandlers::new(),
+            &send_targets,
+        )
+        .await
+        .unwrap();
+        assert_eq!(removed, 1);
+        assert!(handler_vars(&db, &build_id).await.is_empty());
+        EventHandler::invalidate_all_event_handler_cache();
+    }
+
+    #[tokio::test]
+    async fn a_lookup_during_a_replace_sees_a_whole_handler_set() {
+        let _cache_guard = EVENT_HANDLER_CACHE_TEST_LOCK.lock().await;
+        let db = crate::db::test_db().await;
+        let build_id = Uuid::now_v7();
+        let send_targets = crate::lang::compiler::SendTargets::new();
+        let handlers = compiled_handlers("test:swap-live", &["a", "b", "c"]);
+        EventHandler::replace_event_handlers_for_build(&db, &build_id, &handlers, &send_targets)
+            .await
+            .unwrap();
+
+        // A live-build reload replaces the same handlers while events arrive.
+        let done = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let reader = tokio::spawn({
+            let (db, done) = (db.clone(), done.clone());
+            async move {
+                let mut lookups = 0;
+                while !done.load(std::sync::atomic::Ordering::Relaxed) {
+                    assert_eq!(handler_vars(&db, &build_id).await, ["a", "b", "c"]);
+                    lookups += 1;
+                    tokio::task::yield_now().await;
+                }
+                lookups
+            }
+        });
+        for _ in 0..50 {
+            EventHandler::replace_event_handlers_for_build(
+                &db,
+                &build_id,
+                &handlers,
+                &send_targets,
+            )
+            .await
+            .unwrap();
+            tokio::task::yield_now().await;
+        }
+        done.store(true, std::sync::atomic::Ordering::Relaxed);
+        assert!(reader.await.unwrap() > 0);
         EventHandler::invalidate_all_event_handler_cache();
     }
 

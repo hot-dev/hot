@@ -1319,27 +1319,22 @@ pub async fn setup_live_build_and_compiler(
         send_targets,
     ) = create_live_build(db, build_context.clone(), color).await?;
 
-    // Clear existing event handlers for this build (if any)
-    let deleted_count =
-        crate::db::EventHandler::delete_event_handlers_by_build(db, &build.build_id)
-            .await
-            .map_err(|e| format!("Failed to delete existing event handlers: {}", e))?;
+    // Swap this build's event handlers in one transaction. A live build keeps
+    // its build id across reloads, so events can arrive during the swap, and
+    // one that found no handler would be acknowledged as unhandled.
+    let deleted_count = crate::db::EventHandler::replace_event_handlers_for_build(
+        db,
+        &build.build_id,
+        &event_handlers,
+        &send_targets,
+    )
+    .await
+    .map_err(|e| format!("Failed to replace event handlers: {}", e))?;
 
     if deleted_count > 0 {
         tracing::debug!("  Cleared {} existing event handlers", deleted_count);
     }
-
-    // Insert new event handlers for this build
     if !event_handlers.is_empty() {
-        crate::db::EventHandler::insert_event_handlers_for_build(
-            db,
-            &build.build_id,
-            &event_handlers,
-            &send_targets,
-        )
-        .await
-        .map_err(|e| format!("Failed to insert event handlers: {}", e))?;
-
         let total_handlers: usize = event_handlers.values().map(|v| v.len()).sum();
         tracing::debug!("  Inserted {} event handlers", total_handlers);
     }
