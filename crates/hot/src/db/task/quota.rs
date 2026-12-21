@@ -567,7 +567,7 @@ fn check_capacity(
         ));
     }
     if container && concurrent >= 0 && usage.0 >= concurrent {
-        return Err(TaskError::QuotaExceeded(
+        return Err(TaskError::AccountLimit(
             "Account concurrent container limit reached".into(),
         ));
     }
@@ -591,7 +591,7 @@ fn check_capacity(
         return Err(if usage.1 == 0 {
             TaskError::QuotaExhausted(message)
         } else {
-            TaskError::QuotaExceeded(message)
+            TaskError::AccountLimit(message)
         });
     }
     let minutes = i64::from(features.task_minutes_per_month());
@@ -608,7 +608,7 @@ fn check_capacity(
         return Err(if usage.3 == 0 {
             TaskError::QuotaExhausted(message)
         } else {
-            TaskError::QuotaExceeded(message)
+            TaskError::AccountLimit(message)
         });
     }
     Ok(())
@@ -770,7 +770,7 @@ mod tests {
                 }
             )
             .await,
-            Err(TaskError::QuotaExceeded(_))
+            Err(TaskError::AccountLimit(_))
         ));
         sqlx::query("UPDATE task SET task_status_id=3,stop_time=?,duration_ms=1000,result=? WHERE task_id=?")
             .bind(Utc::now())
@@ -814,6 +814,11 @@ mod tests {
             usize::from(matches!(ar, Ok(true))) + usize::from(matches!(br, Ok(true))),
             1
         );
+        // The loser waits for the winner: a deferral, not a failure.
+        assert!(matches!(
+            if ar.is_ok() { &br } else { &ar },
+            Err(TaskError::AccountLimit(_))
+        ));
         let (running, pending) = if ar.is_ok() { (a, b) } else { (b, a) };
         assert_eq!(Task::get(&db, &pending).await.unwrap().task_status_id, 1);
         let DatabasePool::Sqlite(pool) = &db else {
@@ -874,7 +879,7 @@ mod tests {
         );
         assert!(matches!(
             Task::claim_for_worker_with_quota(&db, &b, "b", reserve).await,
-            Err(TaskError::QuotaExceeded(_))
+            Err(TaskError::AccountLimit(_))
         ));
         Task::complete(
             &db,

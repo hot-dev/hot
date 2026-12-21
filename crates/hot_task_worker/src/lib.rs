@@ -2410,6 +2410,11 @@ pub async fn run_with_stream_pubsub(
                                 Err(e) if is_box_task_deferral(e.as_ref(), &boxes_task) => {
                                     tracing::debug!("Box task deferred: {}", e);
                                 }
+                                Err(e) if is_account_limit_deferral(e.as_ref()) => {
+                                    if let Some(reason) = infrastructure_retry(e.as_ref()) {
+                                        tracing::info!("Task deferred: {reason}");
+                                    }
+                                }
                                 Err(e) => {
                                     if let Some(hot::queue::QueueProcessingError::DeadLettered(
                                         message,
@@ -3168,6 +3173,14 @@ async fn fail_refused_task(
     }
 }
 
+/// The least a claim the account's quota turned away waits before it is
+/// tried again: capacity frees when a running task finishes, not sooner.
+const QUOTA_RETRY_MIN_BACKOFF: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// How the reason of a deferral for an account at its own limit begins (see
+/// [`is_account_limit_deferral`]).
+const ACCOUNT_LIMIT_DEFERRAL: &str = "account limit reached";
+
 async fn claim_task_for_execution(
     db: &DatabasePool,
     task_id: &Uuid,
@@ -3202,9 +3215,15 @@ async fn claim_task_for_execution_with_timing(
         Ok(Ok(false)) => Ok(TaskClaim::NotClaimable),
         Ok(Err(hot::db::TaskError::Suspended)) => Ok(TaskClaim::NotClaimable),
         Ok(Err(hot::db::TaskError::QuotaExhausted(reason))) => Ok(TaskClaim::Refused(reason)),
+        Ok(Err(hot::db::TaskError::AccountLimit(reason))) => Err(QueueInfrastructureError::new(
+            format!(
+                "{ACCOUNT_LIMIT_DEFERRAL}: task {task_id} waits for a running task to finish ({reason})"
+            ),
+            backoff.max(QUOTA_RETRY_MIN_BACKOFF),
+        )),
         Ok(Err(e)) => {
             let backoff = if matches!(e, hot::db::TaskError::QuotaExceeded(_)) {
-                backoff.max(std::time::Duration::from_secs(5))
+                backoff.max(QUOTA_RETRY_MIN_BACKOFF)
             } else {
                 backoff
             };
@@ -4416,19 +4435,33 @@ async fn defer_box_task(
     Box::new(QueueInfrastructureError::new(reason, backoff))
 }
 
-/// Whether a delivery's error is a box task [`defer_box_task`] left queued.
-fn is_box_task_deferral(
+/// The infrastructure retry behind a delivery's error, if it is one.
+fn infrastructure_retry(
     error: &(dyn std::error::Error + Send + Sync + 'static),
-    boxes: &BoxRuntime,
-) -> bool {
-    let infra = match error.downcast_ref::<hot::queue::QueueProcessingError>() {
+) -> Option<&QueueInfrastructureError> {
+    match error.downcast_ref::<hot::queue::QueueProcessingError>() {
         Some(hot::queue::QueueProcessingError::QueueError(inner)) => {
             inner.downcast_ref::<QueueInfrastructureError>()
         }
         Some(_) => None,
         None => error.downcast_ref::<QueueInfrastructureError>(),
-    };
-    infra.is_some_and(|infra| infra.to_string() == boxes.unavailable())
+    }
+}
+
+/// Whether a delivery's error is a box task [`defer_box_task`] left queued.
+fn is_box_task_deferral(
+    error: &(dyn std::error::Error + Send + Sync + 'static),
+    boxes: &BoxRuntime,
+) -> bool {
+    infrastructure_retry(error).is_some_and(|infra| infra.to_string() == boxes.unavailable())
+}
+
+/// Whether a delivery's error is a task left queued because its account is
+/// at a limit its own running tasks free (`TaskError::AccountLimit`). The
+/// plan working as intended, so the processor loop does not log an error.
+fn is_account_limit_deferral(error: &(dyn std::error::Error + Send + Sync + 'static)) -> bool {
+    infrastructure_retry(error)
+        .is_some_and(|infra| infra.to_string().starts_with(ACCOUNT_LIMIT_DEFERRAL))
 }
 
 /// This worker's box executor, which it starts without when the backend does
@@ -12021,6 +12054,69 @@ mod tests {
             Task::get(&db, &task.task_id).await.unwrap().task_status_id,
             TaskStatus::Queued.as_id()
         );
+    }
+
+    /// A box task whose account is at its concurrent limit goes back to the
+    /// queue to wait for a running one, which the processor loop tells from a
+    /// claim that failed.
+    #[tokio::test]
+    async fn account_at_its_box_limit_defers_the_claim_without_an_error() {
+        let db = hot::db::test_db().await;
+        let data = hot::db::insert_test_data(&db).await.unwrap();
+        let DatabasePool::Sqlite(pool) = &db else {
+            unreachable!()
+        };
+        sqlx::query("UPDATE org SET features = ? WHERE org_id = ?")
+            .bind(r#"{"runs_per_month":-1,"box_concurrent_tasks":1,"compute_units_per_month":-1}"#)
+            .bind(data.org_id)
+            .execute(pool)
+            .await
+            .unwrap();
+        let reservation = hot::db::task::TaskQuotaReservation {
+            compute_units: 60,
+            duration_ms: 60_000,
+        };
+        let mut box_tasks = Vec::new();
+        for _ in 0..2 {
+            let (_, mut task, _, _, _) = make_task_request_and_row();
+            task.env_id = data.env_id;
+            task.build_id = data.build_id;
+            task.task_type = "container".to_string();
+            insert_test_task(&db, &task).await;
+            box_tasks.push(task.task_id);
+        }
+        let backoff = std::time::Duration::from_secs(1);
+
+        assert!(matches!(
+            claim_task_for_execution(&db, &box_tasks[0], "worker-test", backoff, reservation)
+                .await
+                .unwrap(),
+            TaskClaim::Claimed
+        ));
+        let deferral =
+            claim_task_for_execution(&db, &box_tasks[1], "worker-test", backoff, reservation)
+                .await
+                .unwrap_err();
+        assert_eq!(deferral.backoff(), QUOTA_RETRY_MIN_BACKOFF);
+        let delivered: Box<dyn std::error::Error + Send + Sync> = Box::new(
+            hot::queue::QueueProcessingError::QueueError(Box::new(deferral)),
+        );
+        assert!(is_account_limit_deferral(delivered.as_ref()), "{delivered}");
+        assert_eq!(
+            Task::get(&db, &box_tasks[1]).await.unwrap().task_status_id,
+            TaskStatus::Queued.as_id()
+        );
+
+        // A claim that failed for any other reason is still an error.
+        let failed: Box<dyn std::error::Error + Send + Sync> =
+            Box::new(QueueInfrastructureError::new(
+                format!(
+                    "failed to atomically claim task {}: database is down",
+                    box_tasks[1]
+                ),
+                std::time::Duration::ZERO,
+            ));
+        assert!(!is_account_limit_deferral(failed.as_ref()));
     }
 
     #[tokio::test]

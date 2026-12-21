@@ -18,6 +18,12 @@ pub enum TaskError {
     Database(#[from] sqlx::Error),
     #[error("Task quota exceeded: {0}")]
     QuotaExceeded(String),
+    /// The account is at a limit that its own running tasks free as they
+    /// finish (concurrent boxes, compute or task-minute reservations). An
+    /// expected wait, not a fault: the claimant defers the task and tries
+    /// again.
+    #[error("Task quota exceeded: {0}")]
+    AccountLimit(String),
     /// Retrying cannot admit this task within the current billing period
     /// (or ever, for an invalid request); the claimant should fail it.
     #[error("Task quota exhausted: {0}")]
