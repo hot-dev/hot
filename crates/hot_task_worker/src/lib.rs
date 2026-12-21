@@ -4436,9 +4436,9 @@ async fn defer_box_task(
 }
 
 /// The infrastructure retry behind a delivery's error, if it is one.
-fn infrastructure_retry(
-    error: &(dyn std::error::Error + Send + Sync + 'static),
-) -> Option<&QueueInfrastructureError> {
+fn infrastructure_retry<'a>(
+    error: &'a (dyn std::error::Error + Send + Sync + 'static),
+) -> Option<&'a QueueInfrastructureError> {
     match error.downcast_ref::<hot::queue::QueueProcessingError>() {
         Some(hot::queue::QueueProcessingError::QueueError(inner)) => {
             inner.downcast_ref::<QueueInfrastructureError>()
