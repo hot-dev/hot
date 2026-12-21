@@ -2902,10 +2902,27 @@ fn nested_calls(levels: usize) -> String {
     format!("x {}1{}", "add(1, ".repeat(levels), ")".repeat(levels))
 }
 
+/// Runs `body` on a thread with the stack the `hot` CLI gives the threads it
+/// parses on (`main_with_providers`). A test thread's default 2 MB is less
+/// than the parser needs at `MAX_NESTING_DEPTH`, by a margin that depends on
+/// the platform and the build.
+fn on_a_parsing_stack(body: impl FnOnce() + Send + 'static) {
+    std::thread::Builder::new()
+        .stack_size(16 * 1024 * 1024)
+        .spawn(body)
+        .expect("spawn")
+        .join()
+        .expect("the parsing thread panicked");
+}
+
 /// Nesting past `MAX_NESTING_DEPTH` fails with an error at the expression
 /// that goes too deep, rather than overflowing the stack.
 #[test]
 fn nesting_past_the_limit_is_a_located_parse_error() {
+    on_a_parsing_stack(nesting_past_the_limit_fails);
+}
+
+fn nesting_past_the_limit_fails() {
     // The innermost `1` is one level below the last call.
     assert!(parse_hot(&nested_calls(MAX_NESTING_DEPTH - 1)).is_ok());
 
@@ -2941,6 +2958,10 @@ fn nesting_past_the_limit_is_a_located_parse_error() {
 /// toward the limit too.
 #[test]
 fn nesting_continues_into_template_expressions() {
+    on_a_parsing_stack(nesting_continues_into_templates);
+}
+
+fn nesting_continues_into_templates() {
     let half = MAX_NESTING_DEPTH / 2;
     let source = format!(
         "x {}`${{{}1{}}}`{}",
