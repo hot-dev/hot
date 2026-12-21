@@ -96,6 +96,49 @@ fn internal_error(error: impl ToString) -> PublishError {
     )
 }
 
+/// The most event data, by `json_weight`, that becomes a Hot value.
+const MAX_EVENT_DATA_WEIGHT: usize = crate::server::DEFAULT_JSON_BODY_LIMIT;
+
+/// The event data, when it is within `MAX_EVENT_DATA_WEIGHT`.
+///
+/// The weight is one for each value plus the bytes of every string and object
+/// key. JSON text is never shorter than the weight of what it holds, so data
+/// read from a request body the router accepted always passes.
+///
+/// CodeQL's `rust/unsafe-deserialization` rule is told that what this returns
+/// has been validated: see `.github/codeql/extensions/hot-rust-models`. Keep
+/// the two in step when renaming or moving this function.
+fn bounded_event_data(data: &serde_json::Value) -> Option<&serde_json::Value> {
+    let mut budget = MAX_EVENT_DATA_WEIGHT;
+    spend_json_weight(data, &mut budget).then_some(data)
+}
+
+/// Takes `value`'s weight from `budget`. False as soon as the budget runs out.
+fn spend_json_weight(value: &serde_json::Value, budget: &mut usize) -> bool {
+    fn spend(budget: &mut usize, weight: usize) -> bool {
+        match budget.checked_sub(weight) {
+            Some(left) => {
+                *budget = left;
+                true
+            }
+            None => false,
+        }
+    }
+    match value {
+        serde_json::Value::String(text) => spend(budget, 1 + text.len()),
+        serde_json::Value::Array(items) => {
+            spend(budget, 1) && items.iter().all(|item| spend_json_weight(item, budget))
+        }
+        serde_json::Value::Object(entries) => {
+            spend(budget, 1)
+                && entries
+                    .iter()
+                    .all(|(key, item)| spend(budget, key.len()) && spend_json_weight(item, budget))
+        }
+        _ => spend(budget, 1),
+    }
+}
+
 pub(super) fn require_external_event_type(
     event_type: &str,
 ) -> Result<(), (StatusCode, Json<ApiErrorResponse>)> {
@@ -428,6 +471,15 @@ async fn build_event_message(
     };
 
     // Create the event message
+    let event_data = bounded_event_data(event_data).ok_or_else(|| {
+        (
+            StatusCode::PAYLOAD_TOO_LARGE,
+            Json(ApiErrorResponse::new(
+                "payload_too_large",
+                "Event data is too large",
+            )),
+        )
+    })?;
     let event_data_val: Val = serde_json::from_value(event_data.clone()).unwrap_or(Val::Null);
     let hot_event = hot::lang::event::Event {
         event_id,
@@ -1070,6 +1122,27 @@ mod tests {
     use hot::val;
     use std::sync::Mutex;
     use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[test]
+    fn event_data_within_the_limit_is_returned() {
+        let data = serde_json::json!({"answer": 42, "items": [1, "two", null, {"deep": true}]});
+        assert_eq!(bounded_event_data(&data), Some(&data));
+        // A string's weight is its bytes plus one for the value.
+        let largest = serde_json::Value::String("a".repeat(MAX_EVENT_DATA_WEIGHT - 1));
+        assert!(bounded_event_data(&largest).is_some());
+    }
+
+    #[test]
+    fn event_data_over_the_limit_is_refused() {
+        let text = serde_json::Value::String("a".repeat(MAX_EVENT_DATA_WEIGHT));
+        assert!(bounded_event_data(&text).is_none());
+        // The array is one, and each item one more.
+        let items = serde_json::Value::Array(vec![serde_json::Value::Null; MAX_EVENT_DATA_WEIGHT]);
+        assert!(bounded_event_data(&items).is_none());
+        let mut entries = serde_json::Map::new();
+        entries.insert("k".repeat(MAX_EVENT_DATA_WEIGHT), serde_json::Value::Null);
+        assert!(bounded_event_data(&serde_json::Value::Object(entries)).is_none());
+    }
 
     #[tokio::test]
     async fn outbox_scope_survives_background_settlement() {

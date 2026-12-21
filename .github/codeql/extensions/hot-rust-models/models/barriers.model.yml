@@ -16,3 +16,5 @@ extensions:
       - ["hot_app::handlers::alerts::bounded_webhook_headers", "ReturnValue", "unsafe-deserialization", "manual"]
       # Org API key rotation: optional JSON body, at most CONTROL_BODY_LIMIT.
       - ["hot_api::handlers::orgs::bounded_rotate_body", "ReturnValue", "unsafe-deserialization", "manual"]
+      # Event publish: event data JSON, at most MAX_EVENT_DATA_WEIGHT.
+      - ["hot_api::handlers::events::bounded_event_data", "ReturnValue", "unsafe-deserialization", "manual"]
