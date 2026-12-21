@@ -36,6 +36,24 @@ $env:HOT_VERSION = "2.3.0"; irm https://get.hot.dev/install.ps1 | iex
 
 Pinned installs are useful when you need to finish database migrations with an older release line before moving to a newer major version.
 
+## Upgrading from Hot 3.0.24 to 3.0.25 {#upgrading-from-3-0-24-to-3-0-25}
+
+**Migrations 042 to 047.** Run `hot db migrate` with the 3.0.25 CLI before you start the 3.0.25 binaries. They write the new `usage_run` layout and fail on a database without it.
+
+- **042** runs in one transaction. It replaces the ownership and storage-counter triggers on the queue tables with cheaper ones, spreads `usage_run` over 16 rows per account and period (a new `slot` column in the primary key), and sets `fillfactor = 80` on the tables that are updated most. It takes short locks on those tables and rewrites none of them, apart from `usage_run`, which is small. The fill factor applies to pages written from then on.
+- **043** adds the partial index `idx_task_queued_created_at` on queued tasks. **044 to 047** drop `idx_event_env_id`, `idx_stream_env_id`, `idx_task_env_id` and `idx_run_env_id`, each of which a longer index on the same table already covers. On Postgres all five run outside a transaction with `CONCURRENTLY`, so writes don't wait. If 043 is interrupted, Postgres leaves an invalid index behind: drop it and run `hot db migrate` again.
+
+On SQLite, `hot db migrate` makes the same schema changes.
+
+**What to check in your deployment:**
+
+- If Redis backs your rate limiter, rate-limited routes now answer `503` with `retry_after` while Redis can't be reached. Until now they fell back to PostgreSQL counters, which gave a caller a second budget during a Redis outage. Alert on Redis availability if you don't already.
+- If you read `usage_run` yourself, sum `admitted` over `slot`: an account can now have up to 16 rows per period.
+
+**What to check in your clients:**
+
+- A `500` from `POST /v1/events` or `POST /v1/streams/subscribe-with-event` can now carry `error.event_id`. It means Hot could not confirm that the event reached the queue. Send `POST /v1/events` again with that `event_id`: the event starts at most once. The SDKs expose the id on their API error from 1.4.1.
+
 ## Upgrading from Hot 3.0.23 to 3.0.24 {#upgrading-from-3-0-23-to-3-0-24}
 
 **No database migrations.** 3.0.24 runs on a 3.0.23 database as is. Replace the binaries and restart.
