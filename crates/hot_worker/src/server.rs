@@ -6986,19 +6986,22 @@ fn exact_target_build(event_type: &str, build_id: Option<Uuid>) -> Option<Uuid> 
 
 /// Resolve the effective target build for an exact-target event.
 ///
-/// For `hot:schedule:new` and `hot:schedule:cancel`, if the sender's build is
-/// no longer deployed/active/ready (superseded by a newer deployment of the
-/// same project while the event was queued), fall back to the project's
-/// currently deployed active build instead of dropping the event into the DLQ.
+/// If the target build is no longer deployed/active/ready (superseded by a
+/// newer deployment of the same project while the event was queued), an event
+/// about the project's schedules moves to the project's currently deployed
+/// active build instead of dropping into the DLQ: `hot:schedule:new` and
+/// `hot:schedule:cancel` always, and a `hot:schedule` fire where that build
+/// still runs the schedule. A `hot:call` stays with the build that sent it.
 async fn resolve_exact_target_build(
     db: &DatabasePool,
     event_type: &str,
+    event_data: &Val,
     exact_target_build: Option<Uuid>,
 ) -> Result<Option<Uuid>, hot::db::EventHandlerError> {
     let Some(build_id) = exact_target_build else {
         return Ok(None);
     };
-    if !is_schedule_mutation_event(event_type) {
+    if !is_schedule_mutation_event(event_type) && event_type != "hot:schedule" {
         return Ok(Some(build_id));
     }
     let sender_build = match Build::get_build(db, &build_id).await {
@@ -7028,9 +7031,11 @@ async fn resolve_exact_target_build(
     };
     if let Some(deployed) = deployed
         && deployed.active
+        && (is_schedule_mutation_event(event_type)
+            || fired_schedule_runs_on_build(db, event_data, &deployed.build_id).await?)
     {
         debug!(
-            "hot.dev: schedule mutation '{}' sender build {} superseded by deployed build {} for project {}",
+            "hot.dev: '{}' target build {} superseded by deployed build {} for project {}",
             event_type, build_id, deployed.build_id, sender_build.project_id
         );
         return Ok(Some(deployed.build_id));
@@ -7038,25 +7043,62 @@ async fn resolve_exact_target_build(
     Ok(Some(build_id))
 }
 
-/// The handlers an event may run: an exact target build's own, or else every
-/// deployed build's in the environment.
+/// Whether a fire of the schedule `event_data` names runs on `build_id`, the
+/// build a deployment replaced the schedule's own with. A dynamic schedule
+/// belongs to its project and runs on any of its builds, one-time ones that
+/// are spent as they fire included. A metadata schedule belongs to the code:
+/// it runs where the build schedules the same function at the same times.
+async fn fired_schedule_runs_on_build(
+    db: &DatabasePool,
+    event_data: &Val,
+    build_id: &Uuid,
+) -> Result<bool, hot::db::EventHandlerError> {
+    use hot::db::ScheduleError;
+    let lookup_error = |err: ScheduleError| match err {
+        ScheduleError::Database(err) => hot::db::EventHandlerError::Database(err),
+        err => hot::db::EventHandlerError::RuntimeRevision(err.to_string()),
+    };
+    // An event sent with `send("hot:schedule", ...)` names no schedule.
+    let Some(schedule_id) = extract_schedule_id_from_event_data(event_data) else {
+        return Ok(false);
+    };
+    let schedule = match Schedule::get_schedule(db, &schedule_id).await {
+        Ok(schedule) => schedule,
+        Err(ScheduleError::Database(sqlx::Error::RowNotFound)) => return Ok(false),
+        Err(err) => return Err(lookup_error(err)),
+    };
+    if schedule.value.is_some() {
+        return Ok(true);
+    }
+    Ok(Schedule::get_counterpart_on_build(db, &schedule, build_id)
+        .await
+        .map_err(lookup_error)?
+        .is_some())
+}
+
+/// The handlers an event may run, and the build they are bound to when the
+/// event has an exact target: that build's own, or else every deployed
+/// build's in the environment.
 async fn event_handlers_for(
     db: &DatabasePool,
     env_id: &Uuid,
     event_type: &str,
+    event_data: &Val,
     exact_target_build: Option<Uuid>,
-) -> Result<Vec<EventHandler>, hot::db::EventHandlerError> {
-    match resolve_exact_target_build(db, event_type, exact_target_build).await? {
+) -> Result<(Option<Uuid>, Vec<EventHandler>), hot::db::EventHandlerError> {
+    let target = resolve_exact_target_build(db, event_type, event_data, exact_target_build).await?;
+    let handlers = match target {
         Some(build_id) => {
             EventHandler::get_event_handlers_by_build_and_event_type_cached(
                 db, &build_id, event_type,
             )
-            .await
+            .await?
         }
         None => {
-            EventHandler::get_event_handlers_by_env_and_event_type(db, env_id, event_type).await
+            EventHandler::get_event_handlers_by_env_and_event_type(db, env_id, event_type).await?
         }
-    }
+    };
+    Ok((target, handlers))
 }
 
 /// A runnable `once` handler for a hot:call whose function no deployed
@@ -11559,12 +11601,13 @@ pub async fn run_with_components_shared_context_and_db(
                                                     db,
                                                     &env_id,
                                                     &event_message.body.event.event_type,
+                                                    &event_message.body.event.event_data,
                                                     exact_target_build,
                                                 )
                                                 .await;
 
                                                 match handlers_result {
-                                                    Ok(mut all_handlers) => {
+                                                    Ok((target_build_id, mut all_handlers)) => {
                                                         // A retry belongs to the handler whose run failed, not to
                                                         // the whole event. If a redeploy removed that handler,
                                                         // nothing is left to retry. When `target_project_id` is
@@ -11644,7 +11687,6 @@ pub async fn run_with_components_shared_context_and_db(
                                                                         worker_id, event_message.body.event.event_type, target_fn);
 
                                                                     // Get target_project_id from event for tie-breaking
-                                                                    let target_build_id = event_message.body.execution_context.build_id;
                                                                     let target_project_id = event_message.body.event.target_project_id;
 
                                                                     // Exact build targets were already verified during DB hydration to
@@ -12226,7 +12268,8 @@ pub async fn run_with_components_shared_context_and_db(
                                                                                                 // handler here: its deployment is changing, or the
                                                                                                 // build was superseded. Back off between deliveries
                                                                                                 // so a deployment can settle before the event is
-                                                                                                // dead-lettered; it is never rerouted to another build.
+                                                                                                // dead-lettered. The next delivery resolves its
+                                                                                                // target again; a call keeps its own build.
                                                                                                 return Err(exact_target_retry_error(err_msg, infra_retry_backoff_ms, prior_delivery_attempts, last_delivery_attempt));
                                                                                             }
                                                                                             return Err(Box::new(std::io::Error::other(err_msg)) as Box<dyn std::error::Error + Send + Sync>);
@@ -16761,7 +16804,10 @@ mod tests {
                 "hot:schedule",
                 val!({
                     "fn": format!("{}/{}", schedule.ns, schedule.var),
-                    "args": serde_json::from_value::<Val>(schedule.value.unwrap()).unwrap(),
+                    "args": match schedule.value {
+                        Some(args) => serde_json::from_value::<Val>(args).unwrap(),
+                        None => val!([{"schedule_id": schedule.schedule_id.to_string()}]),
+                    },
                     "schedule_id": schedule.schedule_id.to_string(),
                 }),
                 Some(schedule.build_id),
@@ -16776,9 +16822,19 @@ mod tests {
             let event_type = &event_message.body.event.event_type;
             let target =
                 exact_target_build(event_type, event_message.body.execution_context.build_id);
-            let handlers = event_handlers_for(&self.db, &self.test_data.env_id, event_type, target)
-                .await
-                .unwrap();
+            let (target, handlers) = event_handlers_for(
+                &self.db,
+                &self.test_data.env_id,
+                event_type,
+                &event_message.body.event.event_data,
+                target,
+            )
+            .await
+            .unwrap();
+            assert!(
+                target.is_none_or(|target| handlers.iter().all(|h| h.build_id == target)),
+                "an exact target's handlers are its own"
+            );
             partition_handlers_by_once_flag(handlers).0
         }
 
@@ -20465,6 +20521,79 @@ fn (event) {{ "{name}" }}
                 .unwrap()
                 .active,
             "schedule on current build must be cancelled"
+        );
+
+        projects.close().await;
+    }
+
+    /// A scheduled run queued as its build was replaced runs in the new build,
+    /// where the new build still schedules it.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_queued_schedule_fire_follows_its_projects_redeploy() {
+        let projects = ScheduledProjects::new().await;
+        let program = projects.test_data.project_id;
+        const SOURCE: &str = "::program::jobs ns\n\n\
+             report fn (event: Map): Str { \"sent\" }\n\n\
+             due fn (who: Str): Str { `due ${who}` }\n";
+        let schedule = async |build_id: &Uuid, cron: &str, var: &str| {
+            Schedule::upsert_schedule(
+                &projects.db,
+                build_id,
+                cron,
+                "::program::jobs",
+                var,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+            Schedule::get_active_schedule_by_build_fn(
+                &projects.db,
+                build_id,
+                "::program::jobs",
+                var,
+            )
+            .await
+            .unwrap()
+            .schedule_id
+        };
+
+        let first = projects.deploy(program, "program", SOURCE).await;
+        let kept = schedule(&first, "0 0 9 * * *", "report").await;
+        let moved = schedule(&first, "0 0 9 * * *", "moved").await;
+        let one_time = projects
+            .arm(first, "::program::jobs/due", val!(["a"]), "in 1 hour")
+            .await;
+        let kept = projects.fired(&kept).await;
+        let moved = projects.fired(&moved).await;
+        let one_time_fired = projects.fired(&one_time).await;
+        // The scheduler spends a one-time schedule as it fires.
+        Schedule::cancel_schedule(&projects.db, &one_time)
+            .await
+            .unwrap();
+        let call = projects.event(
+            "hot:call",
+            val!({"fn": "::program::jobs/due", "args": ["a"]}),
+            Some(first),
+        );
+
+        let second = projects.deploy(program, "program", SOURCE).await;
+        schedule(&second, "0 0 9 * * *", "report").await;
+        schedule(&second, "0 0 17 * * *", "moved").await;
+
+        assert_eq!(projects.execute(kept).await.unwrap(), second);
+        assert_eq!(projects.execute(one_time_fired).await.unwrap(), second);
+        assert!(
+            projects.routed(&moved).await.is_empty(),
+            "the new build schedules it at another time"
+        );
+        assert!(
+            projects.routed(&call).await.is_empty(),
+            "a call stays with its own build"
         );
 
         projects.close().await;

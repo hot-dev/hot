@@ -1455,9 +1455,7 @@ async fn create_scheduled_job(
         let db = Arc::clone(&db_clone);
         let schedule = schedule_clone.clone();
         Box::pin(async move {
-            if let Err(error) =
-                queue_schedule_execution(&db, &queue, &schedule, scheduled_at, false).await
-            {
+            if let Err(error) = fire_due_schedule(&db, &queue, &schedule, scheduled_at).await {
                 warn!(schedule_id = %schedule.schedule_id, %error, "Scheduled execution deferred");
             }
         })
@@ -1483,6 +1481,59 @@ async fn create_scheduled_job(
         var,
         build_id,
     })
+}
+
+/// Fire a cron job's schedule at a time it came due.
+///
+/// A job keeps the schedule it was created with until the next database sync,
+/// so one can come due after a deployment replaced its build. No worker runs
+/// that build any more: the deployed build's own schedule fires in its place.
+/// Both jobs exist for a moment as a sync swaps them, and firing the same
+/// schedule for the same time queues it once.
+async fn fire_due_schedule(
+    db: &Arc<DatabasePool>,
+    event_queue: &Arc<dyn Queue<Message>>,
+    schedule: &Schedule,
+    scheduled_time: chrono::DateTime<Utc>,
+) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    let deployed = match schedule_on_deployed_build(db, schedule).await {
+        Ok(Some(deployed)) => deployed,
+        Ok(None) => {
+            info!(
+                "hot.dev: SCHEDULER skips schedule {} ({}/{}) at {}: a deployment replaced build {}, and the new build doesn't schedule it then",
+                schedule.schedule_id, schedule.ns, schedule.var, scheduled_time, schedule.build_id
+            );
+            return Ok(());
+        }
+        Err(e) => {
+            // The worker looks again before it runs the event.
+            warn!(
+                "hot.dev: SCHEDULER could not check the deployment of schedule {} ({}/{}), firing it on build {}: {}",
+                schedule.schedule_id, schedule.ns, schedule.var, schedule.build_id, e
+            );
+            schedule.clone()
+        }
+    };
+    queue_schedule_execution(db, event_queue, &deployed, scheduled_time, false).await
+}
+
+/// `schedule` as its project's deployed build has it, or `None` when another
+/// build is deployed that doesn't. With no build deployed, as while the same
+/// build is deployed again, the schedule stays as it is: its event waits in
+/// the queue for the build.
+async fn schedule_on_deployed_build(
+    db: &DatabasePool,
+    schedule: &Schedule,
+) -> Result<Option<Schedule>, Box<dyn std::error::Error + Send + Sync>> {
+    let project_id = hot::db::Build::get_build(db, &schedule.build_id)
+        .await?
+        .project_id;
+    match hot::db::Build::get_deployed_build_by_project(db, &project_id).await? {
+        Some(deployed) if deployed.active && deployed.build_id != schedule.build_id => {
+            Ok(Schedule::get_counterpart_on_build(db, schedule, &deployed.build_id).await?)
+        }
+        _ => Ok(Some(schedule.clone())),
+    }
 }
 
 /// Check for missed executions and backfill them
@@ -2984,6 +3035,280 @@ mod tests {
         }
         fired.sort_by_key(|args| args.to_string());
         assert_eq!(fired, [val!(["step-1"]), val!(["step-2"])]);
+    }
+
+    /// A project with one build, and the queue its schedules fire into.
+    struct Redeployed {
+        /// As the scheduler holds it.
+        db: Arc<DatabasePool>,
+        /// As a deployment of the project holds it.
+        env_db: DatabasePool,
+        project_id: Uuid,
+        user_id: Uuid,
+        first: Uuid,
+        queue: Arc<dyn Queue<Message>>,
+    }
+
+    impl Redeployed {
+        fn new(
+            db: DatabasePool,
+            env_db: DatabasePool,
+            [project_id, user_id, first]: [Uuid; 3],
+        ) -> Self {
+            let queue: Arc<dyn Queue<Message>> = Arc::new(
+                MemQueue::new(format!("test:schedule-redeploy:{}", Uuid::now_v7()))
+                    .expect("memory queue"),
+            );
+            Self {
+                db: Arc::new(db),
+                env_db,
+                project_id,
+                user_id,
+                first,
+                queue,
+            }
+        }
+
+        async fn on_sqlite() -> Self {
+            let db = hot::db::test_db().await;
+            let data = hot::db::insert_test_data(&db).await.unwrap();
+            Self::new(
+                db.clone(),
+                db,
+                [data.project_id, data.user_id, data.build_id],
+            )
+        }
+
+        async fn on_postgres(uri: &str) -> Self {
+            let conf = val!({"uri": uri, "schema": "hot", "rls": {"enforce": false}});
+            hot::db::run_migrations(&conf).await.unwrap();
+            let pool = hot::db::create_db_pool(&conf).await.unwrap();
+            let onboarding = pool.with_scope(DatabaseScope::Bootstrap(
+                hot::db::BootstrapOperation::Onboarding,
+            ));
+            let (user_id, org_id, env_id) = (Uuid::now_v7(), Uuid::now_v7(), Uuid::now_v7());
+            hot::db::User::insert_user(
+                &onboarding,
+                &user_id,
+                &format!("redeploy-{user_id}@example.test"),
+                None,
+                Some(&user_id),
+            )
+            .await
+            .unwrap();
+            hot::db::Org::insert_org(
+                &onboarding,
+                &org_id,
+                "Redeploy fixture",
+                &format!("redeploy-{org_id}"),
+                "individual",
+                &user_id,
+            )
+            .await
+            .unwrap();
+            hot::db::Env::insert_env(&onboarding, &env_id, &org_id, "development", &user_id)
+                .await
+                .unwrap();
+            let env_db = pool.with_scope(DatabaseScope::Environment { org_id, env_id });
+            let project_id = Uuid::now_v7();
+            hot::db::Project::insert_project(&env_db, &project_id, &env_id, "app", &user_id)
+                .await
+                .unwrap();
+            let scheduler_db = pool.with_scope(DatabaseScope::Maintenance {
+                operation: MaintenanceOperation::Scheduler,
+                org_id: None,
+            });
+            let mut app = Self::new(scheduler_db, env_db, [project_id, user_id, Uuid::nil()]);
+            app.first = app.build().await;
+            app
+        }
+
+        /// A build of the project, not deployed yet.
+        async fn build(&self) -> Uuid {
+            let build_id = Uuid::now_v7();
+            hot::db::Build::insert_build(
+                &self.env_db,
+                &build_id,
+                &self.project_id,
+                &build_id.to_string(),
+                0,
+                hot::db::Build::BUILD_TYPE_BUNDLE,
+                &self.user_id,
+            )
+            .await
+            .unwrap();
+            build_id
+        }
+
+        async fn activate(&self, build_id: &Uuid) {
+            hot::db::Build::activate_build_directly(&self.env_db, build_id, &self.user_id)
+                .await
+                .unwrap();
+        }
+
+        /// A metadata schedule, as loading `build_id`'s manifest stores it.
+        async fn scheduled(&self, build_id: &Uuid, cron: &str, var: &str) -> Schedule {
+            Schedule::upsert_schedule(
+                &self.env_db,
+                build_id,
+                cron,
+                "::app::jobs",
+                var,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+            Schedule::get_active_schedule_by_build_fn(&self.env_db, build_id, "::app::jobs", var)
+                .await
+                .unwrap()
+        }
+
+        /// The build and schedule of each event queued since the last call.
+        async fn fired(&self) -> Vec<(Uuid, Uuid)> {
+            let mut fired = Vec::new();
+            while let Some(message) = self.queue.dequeue().await.unwrap() {
+                let event = EventMessage::try_from(message).unwrap();
+                let stored = hot::db::Event::get_event(&self.env_db, &event.body.event.event_id)
+                    .await
+                    .unwrap();
+                fired.push((
+                    event.body.execution_context.build_id.unwrap(),
+                    stored.event_data["schedule_id"]
+                        .as_str()
+                        .unwrap()
+                        .parse()
+                        .unwrap(),
+                ));
+            }
+            fired
+        }
+    }
+
+    const DAILY: &str = "0 0 9 * * *";
+
+    async fn a_time_due_before_the_sync_fires_once_on_the_new_build(app: Redeployed) {
+        let first = app.first;
+        let old = app.scheduled(&first, DAILY, "report").await;
+        app.activate(&first).await;
+
+        let second = app.build().await;
+        let new = app.scheduled(&second, DAILY, "report").await;
+        app.activate(&second).await;
+
+        // The old build's job is still the only one until the next sync.
+        let due = Utc::now();
+        fire_due_schedule(&app.db, &app.queue, &old, due)
+            .await
+            .unwrap();
+        assert_eq!(app.fired().await, [(second, new.schedule_id)]);
+
+        // A sync adds the new job before it removes the old one, so both can
+        // come due at one time.
+        for job in [&new, &old] {
+            fire_due_schedule(&app.db, &app.queue, job, due)
+                .await
+                .unwrap();
+        }
+        assert_eq!(app.fired().await, [], "one time fires once");
+    }
+
+    #[tokio::test]
+    async fn a_redeploy_keeps_a_time_due_before_the_next_sync() {
+        a_time_due_before_the_sync_fires_once_on_the_new_build(Redeployed::on_sqlite().await).await;
+    }
+
+    #[tokio::test]
+    async fn a_redeploy_keeps_a_time_due_before_the_next_sync_on_postgres() {
+        let Ok(uri) = std::env::var("HOT_TEST_POSTGRES_URI") else {
+            eprintln!("skipping: HOT_TEST_POSTGRES_URI not set");
+            return;
+        };
+        a_time_due_before_the_sync_fires_once_on_the_new_build(Redeployed::on_postgres(&uri).await)
+            .await;
+    }
+
+    #[tokio::test]
+    async fn a_time_the_new_build_does_not_schedule_does_not_fire() {
+        let app = Redeployed::on_sqlite().await;
+        let first = app.first;
+        let removed = app.scheduled(&first, DAILY, "removed").await;
+        let moved = app.scheduled(&first, DAILY, "moved").await;
+        app.activate(&first).await;
+
+        let second = app.build().await;
+        app.scheduled(&second, "0 0 17 * * *", "moved").await;
+        app.activate(&second).await;
+
+        for job in [&removed, &moved] {
+            fire_due_schedule(&app.db, &app.queue, job, Utc::now())
+                .await
+                .unwrap();
+        }
+        assert_eq!(app.fired().await, []);
+    }
+
+    /// Deploying the deployed build again takes it down until a worker has
+    /// loaded it. The event waits for it in the queue.
+    #[tokio::test]
+    async fn a_time_due_while_no_build_is_deployed_fires_on_its_own_build() {
+        let app = Redeployed::on_sqlite().await;
+        let first = app.first;
+        let schedule = app.scheduled(&first, DAILY, "report").await;
+        app.activate(&first).await;
+        hot::db::Build::request_bundle_deployment(&app.env_db, &first, &app.user_id)
+            .await
+            .unwrap();
+
+        fire_due_schedule(&app.db, &app.queue, &schedule, Utc::now())
+            .await
+            .unwrap();
+        assert_eq!(app.fired().await, [(first, schedule.schedule_id)]);
+    }
+
+    /// A deployment carries a dynamic schedule to the new build, or merges it
+    /// into the identical one the new build already holds.
+    #[tokio::test]
+    async fn a_carried_dynamic_schedule_fires_on_the_new_build_before_the_next_sync() {
+        let app = Redeployed::on_sqlite().await;
+        let arm = async |build_id: &Uuid, who: &str| {
+            let schedule_id = Schedule::insert_dynamic_schedule(
+                &app.env_db,
+                &Uuid::now_v7(),
+                build_id,
+                &hot::db::ScheduleType::Cron(DAILY.into()),
+                SchedulePolicy::self_hosted_default(),
+                "::app::jobs",
+                "remind",
+                None,
+                Some(&serde_json::json!([who])),
+            )
+            .await
+            .unwrap();
+            Schedule::get_schedule(&app.env_db, &schedule_id)
+                .await
+                .unwrap()
+        };
+        let first = app.first;
+        app.activate(&first).await;
+        let carried = arm(&first, "ana").await;
+        let merged = arm(&first, "ben").await;
+
+        let second = app.build().await;
+        let twin = arm(&second, "ben").await;
+        assert_ne!(twin.schedule_id, merged.schedule_id);
+        app.activate(&second).await;
+
+        for (job, fires) in [(&carried, &carried), (&merged, &twin)] {
+            fire_due_schedule(&app.db, &app.queue, job, Utc::now())
+                .await
+                .unwrap();
+            assert_eq!(app.fired().await, [(second, fires.schedule_id)]);
+        }
     }
 
     #[tokio::test]

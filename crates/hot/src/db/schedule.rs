@@ -691,6 +691,53 @@ impl Schedule {
         Ok(schedule)
     }
 
+    /// The active schedule that stands for `schedule` on `build_id`, the build
+    /// a deployment replaced its own with: itself where the deployment carried
+    /// it, or else the same call at the same times. `None` when the new build
+    /// doesn't schedule it, or schedules it at other times.
+    pub async fn get_counterpart_on_build(
+        db: &crate::db::DatabasePool,
+        schedule: &Schedule,
+        build_id: &Uuid,
+    ) -> Result<Option<Schedule>, ScheduleError> {
+        let candidates = match db {
+            crate::db::DatabasePool::Postgres(pg_pool) => {
+                sqlx::query_as::<_, Schedule>(
+                    "SELECT schedule_id, build_id, cron, ns, var, meta, value, file, line, \"column\", position, active, created_at, deactivated_at FROM schedule WHERE build_id = $1 AND active = true AND (schedule_id = $2 OR (ns = $3 AND var = $4 AND cron = $5))"
+                )
+                .bind(build_id)
+                .bind(schedule.schedule_id)
+                .bind(&schedule.ns)
+                .bind(&schedule.var)
+                .bind(&schedule.cron)
+                .fetch_all(pg_pool)
+                .await?
+            }
+            crate::db::DatabasePool::Sqlite(sqlite_pool) => {
+                sqlx::query_as::<_, Schedule>(
+                    "SELECT schedule_id, build_id, cron, ns, var, meta, value, file, line, \"column\", position, active, created_at, deactivated_at FROM schedule WHERE build_id = ? AND active = 1 AND (schedule_id = ? OR (ns = ? AND var = ? AND cron = ?))"
+                )
+                .bind(build_id)
+                .bind(schedule.schedule_id)
+                .bind(&schedule.ns)
+                .bind(&schedule.var)
+                .bind(&schedule.cron)
+                .fetch_all(sqlite_pool)
+                .await?
+            }
+        };
+        let mut same_call = None;
+        for candidate in candidates {
+            if candidate.schedule_id == schedule.schedule_id {
+                return Ok(Some(candidate));
+            }
+            if candidate.value == schedule.value {
+                same_call = Some(candidate);
+            }
+        }
+        Ok(same_call)
+    }
+
     /// The retry policy of a scheduled function (`ns/var`), from its schedule's
     /// meta. Inactive schedules count: a redeploy deactivates a schedule while
     /// retries of its failed runs are still to come.
