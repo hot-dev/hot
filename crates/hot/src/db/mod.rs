@@ -1917,46 +1917,60 @@ pub fn merge_sends_into_meta(
 ///
 /// Foreign keys are disabled so tests can insert rows with arbitrary
 /// UUIDs without needing to populate every referenced parent table.
+///
+/// The pool may replace its connection: one released on a runtime that is
+/// shutting down is closed. So every connection opens with foreign keys off,
+/// and the one that migrated stays open as long as the pool, since an
+/// in-memory database ends with its last connection.
 #[cfg(any(test, feature = "test-utils"))]
 pub async fn test_db() -> DatabasePool {
-    use sqlx::sqlite::SqlitePoolOptions;
+    use sqlx::ConnectOptions;
+    use sqlx::sqlite::{SqliteConnectOptions, SqlitePoolOptions};
 
     let migration_path = crate::resources::get_migration_path("sqlite")
         .expect("SQLite migration path should resolve");
 
-    let pool = SqlitePoolOptions::new()
-        .max_connections(1)
-        .connect("sqlite::memory:")
+    // The parsed options name one in-memory database, so clones share it.
+    let options: SqliteConnectOptions = "sqlite::memory:"
+        .parse()
+        .expect("The in-memory SQLite URI should parse");
+    let mut keeper = options
+        .connect()
         .await
         .expect("Failed to create in-memory SQLite database");
 
-    let migrator = sqlx::migrate::Migrator::new(migration_path)
+    sqlx::migrate::Migrator::new(migration_path)
         .await
-        .expect("Failed to load migrations");
-
-    migrator
-        .run(&pool)
+        .expect("Failed to load migrations")
+        .run(&mut keeper)
         .await
         .expect("All SQLite migrations should apply cleanly");
 
-    // Disable FK enforcement so tests can use arbitrary UUIDs
-    // without populating every parent table.
-    pool.execute("PRAGMA foreign_keys = OFF;")
-        .await
-        .expect("Failed to disable foreign keys");
     // The ownership-integrity triggers are foreign-key checks the pragma cannot
     // reach; drop them for the same reason. schema_parity covers them.
     let integrity: Vec<String> = sqlx::query_scalar(
         "SELECT name FROM sqlite_master WHERE type='trigger' AND name LIKE '%resource_scope_integrity%'",
     )
-    .fetch_all(&pool)
+    .fetch_all(&mut keeper)
     .await
     .expect("Failed to list integrity triggers");
     for trigger in integrity {
-        pool.execute(sqlx::AssertSqlSafe(format!("DROP TRIGGER {trigger}")))
+        keeper
+            .execute(sqlx::AssertSqlSafe(format!("DROP TRIGGER {trigger}")))
             .await
             .expect("Failed to drop integrity trigger");
     }
+
+    let keeper = std::sync::Mutex::new(keeper);
+    let pool = SqlitePoolOptions::new()
+        .max_connections(1)
+        .after_connect(move |_, _| {
+            let _open = &keeper;
+            Box::pin(async { Ok(()) })
+        })
+        .connect_with(options.foreign_keys(false))
+        .await
+        .expect("Failed to connect to the in-memory SQLite database");
 
     DatabasePool::Sqlite(pool)
 }
@@ -1964,6 +1978,25 @@ pub async fn test_db() -> DatabasePool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A pool that replaces its connection keeps the rows, and foreign keys
+    /// stay off.
+    #[tokio::test]
+    async fn test_db_outlives_its_connection() {
+        let db = test_db().await;
+        let user_id = insert_test_data(&db).await.unwrap().user_id;
+        let DatabasePool::Sqlite(pool) = &db else {
+            panic!("test_db should use SQLite");
+        };
+        pool.acquire().await.unwrap().close().await.unwrap();
+
+        let foreign_keys: i64 = sqlx::query_scalar("PRAGMA foreign_keys")
+            .fetch_one(pool)
+            .await
+            .unwrap();
+        assert_eq!(foreign_keys, 0);
+        assert!(User::get_user(&db, &user_id).await.is_ok());
+    }
 
     #[test]
     fn migrations_need_postgres_18() {
