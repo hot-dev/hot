@@ -27,7 +27,7 @@ use super::core_registry::CoreVariableRegistry;
 use super::local_names;
 use super::refinements::error_location;
 use crate::lang::ast::{
-    AstNode, BuiltinType, DeepPath, Flow, FlowType, FnCall, FnDef, LiteralType, MatchArm,
+    AstNode, BuiltinType, DeepPath, Flow, FlowType, FnArgs, FnCall, FnDef, LiteralType, MatchArm,
     NamespaceAliases, NsRef, Program, Ref, Refinement, Source, TemplatePart, TypeDef, TypeExpr,
     Value, Var, VarRef, WHERE_TYPE_PREFIX, is_inline_refinement_type, is_where_predicate,
 };
@@ -183,6 +183,227 @@ fn walk_val<'v>(val: &'v Val, visit: &mut dyn FnMut(&'v Value)) {
             }
         }
         _ => {}
+    }
+}
+
+/// What is around a value `LocalsWalk` visits.
+struct Around<'w, 'v> {
+    /// The variables of the bodies and blocks around it, innermost last.
+    locals: &'w [&'v str],
+    /// For a pipe stage, the value piped into it: the pipe's head, or
+    /// `None` for what an earlier stage gave.
+    piped: Option<Option<&'v Value>>,
+}
+
+impl Around<'_, '_> {
+    /// Whether a variable in scope takes the name `function` calls, so the
+    /// call is to that and not to what the namespace declares.
+    fn shadows(&self, function: &Value) -> bool {
+        matches!(function, Value::Ref(Ref::Var(called))
+            if self.locals.contains(&called.var.sym.name()))
+    }
+}
+
+/// Visit what `walk` does, with what is around each value. `value` is the
+/// body of a function with the parameters `args`, or a value of its own.
+fn walk_with_locals<'v>(
+    args: Option<&'v FnArgs>,
+    value: &'v Value,
+    visit: &mut dyn FnMut(&'v Value, &Around<'_, 'v>),
+) {
+    let args = args.into_iter().flat_map(|args| &args.args);
+    LocalsWalk {
+        locals: args.map(|arg| arg.var.sym.name()).collect(),
+        visit,
+    }
+    .value(value, None);
+}
+
+/// The state of `walk_with_locals`.
+struct LocalsWalk<'v, 'f> {
+    locals: Vec<&'v str>,
+    visit: &'f mut dyn FnMut(&'v Value, &Around<'_, 'v>),
+}
+
+impl<'v> LocalsWalk<'v, '_> {
+    fn visit(&mut self, value: &'v Value, piped: Option<Option<&'v Value>>) {
+        (self.visit)(
+            value,
+            &Around {
+                locals: &self.locals,
+                piped,
+            },
+        );
+    }
+
+    /// Walk what `walk` leaves in a scope of its own.
+    fn scoped(&mut self, walk: impl FnOnce(&mut Self)) {
+        let mark = self.locals.len();
+        walk(self);
+        self.locals.truncate(mark);
+    }
+
+    fn def(&mut self, def: &'v FnDef) {
+        self.scoped(|this| {
+            this.locals
+                .extend(def.args.args.iter().map(|arg| arg.var.sym.name()));
+            this.value(&def.body, None);
+        });
+    }
+
+    fn value(&mut self, value: &'v Value, piped: Option<Option<&'v Value>>) {
+        self.visit(value, piped);
+        match value {
+            Value::FnCall(call) => self.call(call),
+            Value::Flow(flow) => self.flow(flow),
+            // A branch's variables end with it.
+            Value::CondDefault(flow) => self.scoped(|this| this.flow(flow)),
+            Value::Cond(_, condition, flow) => {
+                self.value(condition, None);
+                self.scoped(|this| this.flow(flow));
+            }
+            Value::Lambda(lambda) => self.scoped(|this| {
+                this.locals
+                    .extend(lambda.args.args.iter().map(|arg| arg.var.sym.name()));
+                this.value(&lambda.body, None);
+            }),
+            Value::Fn(defs) => defs.iter().for_each(|def| self.def(def)),
+            Value::TypeDef(def) => {
+                for ctor in def.constructor_functions.iter().flatten() {
+                    self.def(ctor);
+                }
+                for arrow in def.implementations.iter().flatten() {
+                    self.value(&arrow.implementation, None);
+                }
+            }
+            Value::TypeImplementation(arrow) => self.value(&arrow.implementation, None),
+            Value::MultipleValues(values) => match local_binding(values) {
+                Some((target, bound)) => {
+                    self.visit(&values[0], None);
+                    self.binding(target, bound);
+                }
+                None => values.iter().for_each(|value| self.value(value, None)),
+            },
+            Value::TemplateLiteral(template) => {
+                for part in &template.parts {
+                    if let TemplatePart::Expression(expr) = part {
+                        self.value(expr, None);
+                    }
+                }
+            }
+            Value::Raw(inner) | Value::Do(inner) | Value::Spread(inner) => self.value(inner, None),
+            Value::Match(m) => {
+                self.value(&m.value, None);
+                m.arms.iter().for_each(|arm| self.arm(arm));
+            }
+            Value::MatchArm(arm) => self.arm(arm),
+            Value::MapWithSpread {
+                base_entries,
+                spread_entries,
+            } => {
+                base_entries.values().for_each(|value| self.val(value));
+                for (_, value) in spread_entries {
+                    self.value(value, None);
+                }
+            }
+            Value::Val(val, _) => self.val(val),
+            _ => {}
+        }
+    }
+
+    fn call(&mut self, call: &'v FnCall) {
+        self.value(&call.function, None);
+        for arg in &call.args {
+            self.scoped(|this| this.value(&arg.value, None));
+        }
+    }
+
+    /// A block. What it binds stays in scope after it, as the caller ends
+    /// the branch or body the block is in.
+    fn flow(&mut self, flow: &'v Flow) {
+        if flow.flow_type == FlowType::Pipe {
+            for (i, stage) in flow.expressions.iter().enumerate() {
+                let head = flow.expressions.first().filter(|_| i == 1);
+                self.value(stage, (i > 0).then_some(head));
+            }
+            return;
+        }
+        let is_parallel = is_parallel(flow);
+        let mut i = 0;
+        while is_parallel && i < flow.expressions.len() {
+            // The bindings of a `parallel` block read each other in any
+            // order.
+            let (statement, next) = statement_at(&flow.expressions, i);
+            if let Statement::Binding(target, bound) = statement {
+                self.bind(target, bound);
+            }
+            i = next;
+        }
+        let mut i = 0;
+        while i < flow.expressions.len() {
+            let (statement, next) = statement_at(&flow.expressions, i);
+            match statement {
+                Statement::Binding(target, bound) => {
+                    // The reference alone, or the pair with its reference.
+                    self.visit(&flow.expressions[i], None);
+                    if let Value::MultipleValues(values) = &flow.expressions[i] {
+                        self.visit(&values[0], None);
+                    }
+                    self.binding(target, bound);
+                }
+                Statement::Other(expr) => self.value(expr, None),
+            }
+            i = next;
+        }
+    }
+
+    fn binding(&mut self, target: &'v VarRef, bound: &'v Value) {
+        // A lambda may call itself by the name being bound. Any other value
+        // is read before the name is the block's.
+        if matches!(bound, Value::Lambda(_)) {
+            self.bind(target, bound);
+            self.value(bound, None);
+        } else {
+            self.value(bound, None);
+            self.bind(target, bound);
+        }
+    }
+
+    /// Put a binding's name in scope. A function or type a block declares is
+    /// a declaration, found by its name, and a deep set binds nothing.
+    fn bind(&mut self, target: &'v VarRef, bound: &'v Value) {
+        if !matches!(bound, Value::Fn(_) | Value::TypeDef(_)) && target.var.deep_set.is_none() {
+            self.locals.push(target.var.sym.name());
+        }
+    }
+
+    fn arm(&mut self, arm: &'v MatchArm) {
+        let alternatives = arm.alternatives.iter().map(|alt| &alt.value_literal);
+        for literal in std::iter::once(&arm.value_literal)
+            .chain(alternatives)
+            .flatten()
+        {
+            self.value(literal, None);
+        }
+        self.scoped(|this| {
+            this.locals.extend(arm.binding.as_deref());
+            this.value(&arm.body, None);
+        });
+    }
+
+    fn val(&mut self, val: &'v Val) {
+        match val {
+            Val::Box(boxed) => {
+                if let Some(node) = boxed.as_any().downcast_ref::<AstNode>() {
+                    self.value(&node.0, None);
+                } else if let Some(call) = boxed.as_any().downcast_ref::<FnCall>() {
+                    self.call(call);
+                }
+            }
+            Val::Vec(items) => items.iter().for_each(|item| self.val(item)),
+            Val::Map(entries) => entries.values().for_each(|value| self.val(value)),
+            _ => {}
+        }
     }
 }
 
@@ -435,14 +656,6 @@ fn flatten_union<'t>(members: &'t [TypeExpr], out: &mut Vec<&'t TypeExpr>) {
             TypeExpr::Union(inner) => flatten_union(inner, out),
             other => out.push(other),
         }
-    }
-}
-
-/// Whether two number literals are equal across Int and Dec (`1`, `1.0`).
-fn numbers_equal(a: &Val, b: &Val) -> bool {
-    match (a, b) {
-        (Val::Int(n), Val::Dec(d)) | (Val::Dec(d), Val::Int(n)) => fastnum::D256::from(*n) == *d,
-        _ => false,
     }
 }
 
@@ -1065,17 +1278,19 @@ impl<'a> Index<'a> {
         Some((ns, self.function_defs(ns, name)?))
     }
 
-    /// The first impure native `value` reaches, and the functions on the way.
+    /// The first impure native a call of `def` reaches, and the functions on the way.
     fn find_impure(
         &self,
         ns: &str,
-        value: &Value,
+        def: &FnDef,
         visited: &mut AHashSet<(String, String)>,
         chain: &mut Vec<String>,
     ) -> Option<String> {
         let mut calls = Vec::new();
-        walk(value, &mut |v| {
-            if let Value::FnCall(call) = v {
+        walk_with_locals(Some(&def.args), &def.body, &mut |v, around| {
+            if let Value::FnCall(call) = v
+                && !around.shadows(&call.function)
+            {
                 calls.push(call);
             }
         });
@@ -1095,7 +1310,7 @@ impl<'a> Index<'a> {
                 }
                 chain.push(format!("{callee_ns}/{callee}"));
                 for def in defs {
-                    if let Some(native) = self.find_impure(&callee_ns, &def.body, visited, chain) {
+                    if let Some(native) = self.find_impure(&callee_ns, def, visited, chain) {
                         return Some(native);
                     }
                 }
@@ -1110,7 +1325,7 @@ impl<'a> Index<'a> {
                     if !form.runs(ctor) {
                         continue;
                     }
-                    if let Some(native) = self.find_impure(&callee_ns, &ctor.body, visited, chain) {
+                    if let Some(native) = self.find_impure(&callee_ns, ctor, visited, chain) {
                         return Some(native);
                     }
                 }
@@ -1266,7 +1481,7 @@ impl<'a> Index<'a> {
             let mut visited = AHashSet::new();
             let mut chain = Vec::new();
             for def in defs {
-                if let Some(native) = self.find_impure(ns, &def.body, &mut visited, &mut chain) {
+                if let Some(native) = self.find_impure(ns, def, &mut visited, &mut chain) {
                     let through = if chain.is_empty() {
                         String::new()
                     } else {
@@ -1873,10 +2088,13 @@ impl<'a> Index<'a> {
                     let location = var.src.as_ref().map(error_location);
                     self.check_literal_against(&ns, annotation, literal, location, out);
                 }
-                walk(value, &mut |v| match v {
+                walk_with_locals(None, value, &mut |v, around| match v {
                     Value::MultipleValues(values) => self.check_local_binding(&ns, values, out),
                     Value::FnCall(call) => {
-                        self.check_call(&ns, call, block_functions, out);
+                        if around.shadows(&call.function) {
+                            return;
+                        }
+                        self.check_call(&ns, call, around.piped, block_functions, out);
                         self.check_representation_call(&ns, call, &mut representation_warned, out);
                     }
                     Value::Ref(Ref::Var(var_ref)) => {
@@ -1922,11 +2140,14 @@ impl<'a> Index<'a> {
     /// Literal arguments of a call: to a constructor or to refined or
     /// open-union parameters. `block_functions` are the functions declared
     /// by the block at the top of the namespace that the call is in, which
-    /// a call there reaches before any other of the name.
+    /// a call there reaches before any other of the name. `piped` is the
+    /// value a pipe passes first to its stage, `None` inside when it isn't
+    /// written there.
     fn check_call(
         &self,
         ns: &str,
         call: &FnCall,
+        piped: Option<Option<&Value>>,
         block_functions: Option<&BlockFunctions<'a>>,
         out: &mut ConstraintDiagnostics,
     ) {
@@ -1939,12 +2160,26 @@ impl<'a> Index<'a> {
                 .copied(),
             _ => None,
         };
-        let location = call.src.as_ref().map(error_location);
-        if let [arg] = call.args.as_slice()
-            && let Some(registry_auth) = registry_auth_arg(&callee_ns, &callee, &arg.value)
+        let call_location = call.src.as_ref().map(error_location);
+        // The arguments as the callee takes them, up to a spread, whose
+        // length isn't known.
+        let spread = call.args.iter().any(|arg| arg.spread);
+        let args: Vec<(Option<&Value>, Option<ErrorLocation>)> = piped
+            .into_iter()
+            .map(|value| (value, call_location.clone()))
+            .chain(call.args.iter().take_while(|arg| !arg.spread).map(|arg| {
+                let location = arg.src.as_ref().map(error_location);
+                (Some(&arg.value), location.or_else(|| call_location.clone()))
+            }))
+            .collect();
+        let only_arg = match args.as_slice() {
+            [(Some(value), location)] if !spread => Some((*value, location.clone())),
+            _ => None,
+        };
+        if let Some((value, location)) = &only_arg
+            && let Some(registry_auth) = registry_auth_arg(&callee_ns, &callee, value)
         {
-            let location = arg.src.as_ref().map(error_location).or(location.clone());
-            check_registry_auth(registry_auth, location, out);
+            check_registry_auth(registry_auth, location.clone(), out);
         }
         let declared = match own_function {
             Some(defs) => Some(Declared::Function(defs)),
@@ -1956,22 +2191,25 @@ impl<'a> Index<'a> {
         };
         match declared {
             Some(Declared::Type) => {
-                let [arg] = call.args.as_slice() else {
+                let Some((value, location)) = only_arg else {
                     return;
                 };
-                let Some(type_def) = self.types.get(&format!("{callee_ns}/{callee}")).copied()
-                else {
+                let qualified = format!("{callee_ns}/{callee}");
+                let Some(type_def) = self.types.get(&qualified).copied() else {
                     return;
                 };
-                let location = arg.src.as_ref().map(error_location).or(location);
-                if let Some(literal) = literal(&arg.value) {
+                if let Some(literal) = literal(value) {
                     // A variant call (`Due.Hours(0)`) checks its payload type.
                     let target = match variant_payload(&call.function, type_def) {
                         Some(payload) => payload.to_string(),
-                        None => format!("{callee_ns}/{callee}"),
+                        // A constructor of its own that takes the literal
+                        // decides what it makes of it: `Pct(-5)` for
+                        // `Pct type fn (n: Int): Pct { ... }`.
+                        None if self.own_constructor_takes(&qualified, literal) => return,
+                        None => qualified,
                     };
                     self.check_literal_against(&callee_ns, &target, literal, location, out);
-                } else if let Value::Val(val, _) = &arg.value
+                } else if let Value::Val(val, _) = value
                     && let Some(entries) = map_literal(val)
                     && let Some((record_ns, record, shown)) =
                         self.constructed_record(&callee_ns, &callee, &call.function, type_def)
@@ -1992,10 +2230,11 @@ impl<'a> Index<'a> {
                 let fitting: Vec<&FnDef> = defs
                     .iter()
                     .filter(|d| {
+                        let declared = d.args.args.len();
                         if d.args.variadic {
-                            call.args.len() + 1 >= d.args.args.len()
+                            spread || args.len() + 1 >= declared
                         } else {
-                            d.args.args.len() == call.args.len()
+                            declared == args.len() || (spread && declared > args.len())
                         }
                     })
                     .collect();
@@ -2007,18 +2246,16 @@ impl<'a> Index<'a> {
                     }
                     let mut problems = Vec::new();
                     let mut refused = false;
-                    for (arg, param) in call.args.iter().zip(&def.args.args) {
+                    for ((value, location), param) in args.iter().zip(&def.args.args) {
                         let (Some(literal), Some(annotation)) =
-                            (literal(&arg.value), param.type_annotation.as_deref())
+                            (value.and_then(literal), param.type_annotation.as_deref())
                         else {
                             continue;
                         };
                         if let Some(problem) = self.literal_problem(&callee_ns, annotation, literal)
                         {
                             refused |= !problem.warning;
-                            let location =
-                                arg.src.as_ref().map(error_location).or(location.clone());
-                            problems.push((problem, location));
+                            problems.push((problem, location.clone()));
                         } else if parse_type_annotation(annotation)
                             .is_some_and(|ty| literal_kind_rules_out(&ty, literal))
                         {
@@ -2042,6 +2279,21 @@ impl<'a> Index<'a> {
             }
             None => {}
         }
+    }
+
+    /// Whether a type has a constructor of its own (`T type fn (n: Int): T`)
+    /// that may take `literal` as its one argument.
+    fn own_constructor_takes(&self, qualified: &str, literal: &Val) -> bool {
+        self.constructors.get(qualified).is_some_and(|ctors| {
+            ctors.iter().any(|ctor| match ctor.args.args.as_slice() {
+                [param] => param
+                    .type_annotation
+                    .as_deref()
+                    .and_then(parse_type_annotation)
+                    .is_none_or(|ty| !literal_kind_rules_out(&ty, literal)),
+                _ => false,
+            })
+        })
     }
 
     /// Check a literal against the type an annotation names, in `ns`.
@@ -2203,8 +2455,9 @@ impl<'a> Index<'a> {
             TypeExpr::Any => Some(true),
             TypeExpr::Literal(lit) => {
                 *judged_by_value = true;
-                let value = literal_type_val(lit);
-                Some(value == *literal || numbers_equal(&value, literal))
+                // `1` isn't a value of `1.0 | 2.0`: only the types Int and
+                // Dec convert a number.
+                Some(literal_type_val(lit) == *literal)
             }
             TypeExpr::Builtin(builtin) => built_in(&builtin.to_string()),
             TypeExpr::Optional(inner) => {
@@ -2342,12 +2595,16 @@ impl<'a> Index<'a> {
         if failed || record.refinement.is_none() {
             return;
         }
+        // The invariant reads the fields as the record holds them: `5` in a
+        // `Dec` field is `5.0`. One whose value isn't known there leaves
+        // the invariant to the runtime, like one that isn't a literal.
         let known: ValIndexMap = fields
             .iter()
             .filter_map(|field| {
                 let key = Val::from(field.name.name());
                 let literal = scalar_literal(entries.get(&key)?)?;
-                Some((key, literal.clone()))
+                let ty = parse_type_annotation(&field.type_annotation)?;
+                Some((key, self.held_value(ns, &ty, literal, 0)?))
             })
             .collect();
         let candidate = Val::map(known.clone());
@@ -2414,6 +2671,34 @@ impl<'a> Index<'a> {
         match evaluator.eval(&def.body) {
             Some(Val::Bool(false)) => Some(refinement.source.clone()),
             _ => None,
+        }
+    }
+
+    /// `literal` as a field declared `ty` holds it, a number converted to
+    /// the field's type. `None` when that can't be told, as for a union
+    /// that takes it more than one way, or the field doesn't take it.
+    fn held_value(&self, ns: &str, ty: &TypeExpr, literal: &Val, depth: usize) -> Option<Val> {
+        if !matches!(literal, Val::Int(_) | Val::Dec(_)) || depth > 4 {
+            return Some(literal.clone());
+        }
+        match ty {
+            TypeExpr::Optional(inner) => self.held_value(ns, inner, literal, depth + 1),
+            TypeExpr::Union(members) => {
+                let mut held = members
+                    .iter()
+                    .map(|member| self.held_value(ns, member, literal, depth + 1));
+                let first = held.next()??;
+                held.all(|value| value.as_ref() == Some(&first))
+                    .then_some(first)
+            }
+            TypeExpr::Named(name) | TypeExpr::Simple(name)
+                if let Some(alias) =
+                    self.type_def(ns, name).and_then(|t| t.type_alias.as_ref())
+                    && !matches!(name.as_str(), "Int" | "Dec") =>
+            {
+                self.held_value(ns, alias, literal, depth + 1)
+            }
+            _ => self.exact_base_value(ns, ty, literal, depth),
         }
     }
 

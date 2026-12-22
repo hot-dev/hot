@@ -207,7 +207,9 @@ default arm) returns null for one, and `hot check` warns with
 An arm naming a type the subject's values never have, such as `Circle =>` on a
 `Shape` whose `Shape.Circle` variant holds a `Circle`, never matches: the
 value is a `Shape.Circle`. `hot check` warns with `arm-never-matches`. Match the
-variant, and bind its payload: `Shape.Circle (c) =>`.
+variant, and bind its payload: `Shape.Circle (c) =>`. The same warning marks an
+arm of a literal that a closed literal union doesn't have, such as a misspelled
+`"hgih" =>` on a `Severity`.
 
 A `match` on an `open enum` MUST include a `_` / bare `=>` default arm,
 because additional variants can be enrolled later via

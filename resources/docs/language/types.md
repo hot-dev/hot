@@ -116,7 +116,8 @@ Literal unions let you restrict values to a specific set of allowed values. A
 literal outside a closed union, as in `pick-fruit("grape")`, is a compile-time
 `constraint-violation` error from `hot check`. A closed union is checked at
 runtime too: a computed value from outside the set, such as one parsed from
-JSON, fails where it enters the type with `Err(ConstraintError.Violation)`. An
+JSON, fails where it enters the type with `Err(ConstraintError.Violation)`. A
+number isn't converted for a literal union: `1` isn't a value of `1.0 | 2.0`. An
 `open` union also accepts unknown values of the same type. Literal union values
 stay plain values, with no type tag. A union can name other literal unions, as
 in `Day type Weekday | Weekend` or `Workday type Weekday | "holiday"`: its
@@ -397,6 +398,14 @@ Due.Days(n)    // Err(ConstraintError.Violation) when n is 0
 ```
 
 An enum's own `where` (`Shape enum { ... } where ...`) is checked when a variant is built, and updates of a variant's payload check the payload's type and the enum's `where` again.
+
+Only a variant makes a value of an enum. The enum's name isn't a constructor, so `Due(4)` is an `enum-not-callable` error from `hot check`. Name the variant, as in `Due.Hours(4)`, or give the enum a constructor of its own:
+
+```hot
+Due type fn (hours: Int): Due { Due.Hours(hours) }
+
+Due(4)   // Due.Hours(4)
+```
 
 ### Built-in Variant Types
 
@@ -704,8 +713,12 @@ halts: ``No overload of `pair` with 2 parameter(s) accepts (Paid, Ship)``.
 a call that no overload takes. It reads a refinement or literal union as the
 type it refines, so where only a refinement separates two overloads, it
 accepts the call and leaves the choice to run time: `pos-or-int(-5)` passes
-the check and runs `(x: Int)`. A literal is reported only when no overload of
-the arity takes it. When an argument's type is unknown, such as a field of
+the check and runs `(x: Int)`. The same goes for overloads on two types
+declared over one built-in type, such as `Usd type Int` and `Eur type Int`, and
+for a record passed to overloads on a record and on `Map`, since a plain Map
+may stand for it. The call's result is then what any of those overloads
+returns. A literal is reported only when no overload of the arity takes it.
+When an argument's type is unknown, such as a field of
 parsed JSON, the call's result is `Any` unless every overload that could take
 it returns the same type. When the overload it chooses declares a record,
 enum or variant type, the call's result is that type, so a later call or pipe
@@ -852,13 +865,19 @@ Among what it reports:
   arguments, each field's type in a Map or named arguments, a variant's
   payload, and a custom constructor's own parameters. `Ship({to: 1})` is a
   `type-mismatch` and `Ship("x", "y")` an `arity-mismatch`.
-- A pipe stage checks the piped value against the first parameter, so
+- A pipe stage is checked as the call it makes, constructors included, so
   `"abc" |> Meters()` is an error, as `Meters("abc")` is.
+- A `Dec` passes at an `Int`, since a whole one converts when the call runs.
+  A literal that isn't whole, as in `Meters(5.5)`, is an error.
 - A top-level binding read before the line that binds it is a
   `use-before-definition` error, since top-level bindings run in order. Read
   it in a function, or bind it first.
 - A call is checked against the overload the VM would run; see
   [Choosing an Overload](#choosing-an-overload).
+- A test of a variable decides its type in what the test guards. After
+  `is-null(user)`, `is-some(user)`, `is-type(user, User)` or a check such as
+  `is-str(x)`, the branches of an `if` or `cond`, and the later arguments of an
+  `and` or `or`, read the variable as what the test found.
 - A `match` must cover its subject, a union of declared types and a nullable
   enum included (see [Exhaustive Matching](#exhaustive-matching)), and
   `arm-never-matches` and `unhandled-err` warn about arms that never run or an
