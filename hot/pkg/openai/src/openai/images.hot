@@ -218,6 +218,8 @@ meta {
             result.revised_prompt   // => "A detailed futuristic city..."
             result.provider         // => "openai"
         }
+        Result.Err => { fail("Image generation failed", result) }
+        _ => { fail("No image came back") }
     }
     ```
 

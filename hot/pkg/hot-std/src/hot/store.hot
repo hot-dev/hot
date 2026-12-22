@@ -609,7 +609,9 @@ fn (store: Map, reducer: Fn, initial: Any): Any {
 slice
 meta {
     doc: """
-    Return a range of entries by insertion position. Mirrors `::hot::coll/slice`.
+    Return the entries from `start` (inclusive) to optional `end` (exclusive), by
+    insertion position. Reads positions as `::hot::coll/slice` does: one before
+    the start is the start. Without `end`, returns at most 1000 entries.
 
     **Example**
 

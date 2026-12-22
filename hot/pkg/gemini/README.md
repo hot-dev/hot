@@ -7,7 +7,7 @@ Google Gemini API bindings for Hot.
 Add this to the `deps` in your `hot.hot` file:
 
 ```hot
-"hot.dev/gemini": "1.3.0"
+"hot.dev/gemini": "1.3.1"
 ```
 
 ## Configuration
@@ -96,15 +96,18 @@ response ::gemini::images/generate({
     aspectRatio: "16:9"
 })
 
-// Generate and save to file (returns Media.Image)
+// Generate and save to file (returns AIMedia.Image)
+AIMedia ::ai::media/AIMedia
+
 result ::gemini::images/generate-to-file("output/sunset.png", "A serene lake at sunset")
 
 match result {
-    Media.Image => {
-        println(result.file.path)   // "output/sunset.png"
-        println(result.prompt)      // "A serene lake at sunset"
+    AIMedia.Image => {
+        println(result.media.file.path)  // "output/sunset.png"
+        println(result.prompt)           // "A serene lake at sunset"
     }
-    HttpError => { println("Error!") }
+    Result.Err => { println(`Error: ${result}`) }
+    _ => { println("No image came back") }
 }
 ```
 
@@ -113,12 +116,15 @@ match result {
 Gemini 2.0 Flash supports native image generation within chat responses:
 
 ```hot
+AIMedia ::ai::media/AIMedia
+
 // Generate image inline (unique to Gemini!)
 result ::gemini::images/generate-inline-to-file("output/robot.png", "Draw a cute robot watering plants")
 
 match result {
-    Media.Image => { println(result.file.path) }
-    HttpError => { println("Error!") }
+    AIMedia.Image => { println(result.media.file.path) }
+    Result.Err => { println(`Error: ${result}`) }
+    _ => { println("No image came back") }
 }
 ```
 

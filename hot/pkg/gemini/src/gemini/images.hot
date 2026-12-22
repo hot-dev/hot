@@ -132,8 +132,8 @@ meta {
             println(result.media.file.path)  // "uploads/sunset.png"
             println(result.prompt)           // "A serene lake at sunset"
         }
-
-        ::gemini::api/HttpError => { println("Error!") }
+        Result.Err => { println(`Error: ${result}`) }
+        _ => { println("No image came back") }
     }
     ```
 
@@ -206,8 +206,9 @@ fn
                                 quality: null
                             }))
                         }
-                        => {
-                            HttpError({status: 500, headers: {}, body: `Failed to write file: ${file-result}`})
+
+                        Result.Err => {
+                            HttpError({status: 500, headers: {}, body: Str(file-result)})
                         }
                     }
                 }
@@ -286,7 +287,8 @@ fn
                                 }))
                                 {success: true, media: media}
                             }
-                            => {
+
+                            Result.Err => {
                                 {success: false, error: AIMediaError({index: i, message: Str(file-result)})}
                             }
                         }
@@ -366,7 +368,8 @@ meta {
 
     match result {
         ::ai::media/AIMedia.Image => { println(result.media.file.path) }
-        ::gemini::api/HttpError => { println("Error!") }
+        Result.Err => { println(`Error: ${result}`) }
+        _ => { println("No image came back") }
     }
     ```
     """
@@ -435,8 +438,9 @@ fn
                                         quality: null
                                     }))
                                 }
-                                => {
-                                    HttpError({status: 500, headers: {}, body: `Failed to write file: ${file-result}`})
+
+                                Result.Err => {
+                                    HttpError({status: 500, headers: {}, body: Str(file-result)})
                                 }
                             }
                         }

@@ -135,8 +135,8 @@ meta {
             result.prompt // => "A futuristic city at sunset"
             result.revised_prompt // => "A detailed futuristic city..."
         }
-
-        ::xai::api/HttpError => { fail("Image generation failed") }
+        Result.Err => { fail("Image generation failed", result) }
+        _ => { fail("No image came back") }
     }
     ```
 
