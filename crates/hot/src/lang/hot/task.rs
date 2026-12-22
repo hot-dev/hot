@@ -1355,6 +1355,12 @@ where
         }
 
         let remaining_to_deadline = deadline.saturating_duration_since(tokio::time::Instant::now());
+        if remaining_to_deadline.is_zero() {
+            // The wait used up the await budget. A read with no time left
+            // can only time out, which would log a missed poll and name a
+            // poll error that never happened in the deadline error below.
+            continue;
+        }
         let read_timeout = TASK_NATIVE_IO_TIMEOUT.min(remaining_to_deadline);
         match poll(read_timeout).await {
             Ok(t) => {
@@ -2234,6 +2240,39 @@ mod tests {
         assert!(
             msg.contains("last poll error"),
             "deadline error must mention the last poll failure: {msg}"
+        );
+    }
+
+    /// A wait that ends at the deadline is a plain timeout: no read is tried
+    /// with no time left, so the error names no poll failure.
+    #[tokio::test(start_paused = true)]
+    async fn test_poll_loop_healthy_polls_time_out_without_a_poll_error() {
+        let start = tokio::time::Instant::now();
+        let deadline = start + std::time::Duration::from_secs(30);
+        let err = await_task_poll_loop(
+            poll_loop_task("running"),
+            deadline,
+            &|| false,
+            None,
+            |read_timeout: std::time::Duration| async move {
+                // As the database read does: no budget, no answer.
+                if read_timeout.is_zero() {
+                    return Err(PollFailure::TimedOut(read_timeout));
+                }
+                Ok(poll_loop_task("running"))
+            },
+        )
+        .await
+        .expect_err("a task still running at the deadline must time out");
+        assert_eq!(tokio::time::Instant::now(), deadline);
+        let msg = format!("{:?}", err);
+        assert!(
+            msg.contains("timeout waiting for task to complete"),
+            "unexpected error: {msg}"
+        );
+        assert!(
+            !msg.contains("last poll error"),
+            "every poll answered, so the timeout must not blame one: {msg}"
         );
     }
 
