@@ -1146,6 +1146,30 @@ fn check_migration_target(runtime_uri: &str, migration_uri: &str) -> Result<(), 
     Ok(())
 }
 
+/// The lock file that processes migrating one SQLite database take turns on.
+/// sqlx takes no lock on SQLite, so migrators started together would apply the
+/// same migration twice, and replace the copy made before migrating with a
+/// half-migrated one. None when the database has no file, or its directory
+/// can't hold a lock file: migrating alone still works.
+fn open_sqlite_migrator_lock(path: &str) -> Option<fd_lock::RwLock<std::fs::File>> {
+    if path.contains(":memory:") {
+        return None;
+    }
+    let lock_path = format!("{path}.migrate.lock");
+    match std::fs::OpenOptions::new()
+        .create(true)
+        .write(true)
+        .truncate(false)
+        .open(&lock_path)
+    {
+        Ok(file) => Some(fd_lock::RwLock::new(file)),
+        Err(e) => {
+            tracing::debug!("Migrating without {lock_path}: {e}");
+            None
+        }
+    }
+}
+
 /// Copy a local database that already holds data before migrations change
 /// it, so a failed or unwanted upgrade can be undone by restoring the copy.
 /// Only the latest copy is kept. A copy that fails doesn't stop the upgrade.
@@ -1364,6 +1388,29 @@ pub async fn run_migrations(conf: &Val) -> Result<(), DatabaseError> {
                 tracing::debug!("Creating SQLite migration directory: {:?}", parent);
                 std::fs::create_dir_all(parent)?;
             }
+
+            // Held until this function returns. The system releases it if the
+            // process dies first.
+            let mut migrator_lock = open_sqlite_migrator_lock(path_part);
+            let mut waiting = false;
+            let _migrator_guard = loop {
+                let Some(lock) = migrator_lock.as_mut() else {
+                    break None;
+                };
+                match lock.try_write() {
+                    Ok(guard) => break Some(guard),
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {}
+                    Err(e) => {
+                        tracing::debug!("Migrating without a lock: {e}");
+                        break None;
+                    }
+                }
+                if !waiting {
+                    tracing::info!("Waiting for another process to migrate the database");
+                    waiting = true;
+                }
+                tokio::time::sleep(MIGRATOR_LOCK_POLL).await;
+            };
 
             // Add connection options to enable database creation
             let uri_with_options = format!("{}?mode=rwc", uri);
@@ -2291,6 +2338,57 @@ RAIgVLtiEAJqJUn5jcrbBp64dybn2lSZLjwWiOuRu/15XO8CIHYES7qOpXLcobdc
         assert_eq!(
             sqlite_migration_state(&backup).await.unwrap().pending,
             vec![latest]
+        );
+        assert!(
+            sqlite_migration_state(&uri)
+                .await
+                .unwrap()
+                .pending
+                .is_empty()
+        );
+    }
+
+    /// Several `hot` processes started at once in a project whose database is
+    /// behind all migrate it. Each must succeed, and the copy kept must be the
+    /// database from before the first of them.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+    async fn sqlite_migrators_started_together_take_turns() {
+        const SHIPPED: i64 = 7;
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("hot.db");
+        let uri = format!("sqlite:{}", path.display());
+        let mut migrator =
+            sqlx::migrate::Migrator::new(DatabaseType::Sqlite.migration_dir().unwrap())
+                .await
+                .unwrap();
+        let newer = migrator
+            .iter()
+            .map(|m| m.version)
+            .filter(|version| *version > SHIPPED)
+            .collect::<Vec<_>>();
+        migrator
+            .migrations
+            .to_mut()
+            .retain(|m| m.version <= SHIPPED);
+        let pool = sqlx::SqlitePool::connect(&format!("{uri}?mode=rwc"))
+            .await
+            .unwrap();
+        migrator.run(&pool).await.unwrap();
+        pool.close().await;
+
+        let started = (0..8)
+            .map(|_| {
+                let conf = crate::val!({"uri": uri.clone()});
+                tokio::spawn(async move { run_migrations(&conf).await })
+            })
+            .collect::<Vec<_>>();
+        for migrating in started {
+            migrating.await.unwrap().unwrap();
+        }
+        let backup = format!("sqlite:{}.pre-migrate.bak", path.display());
+        assert_eq!(
+            sqlite_migration_state(&backup).await.unwrap().pending,
+            newer
         );
         assert!(
             sqlite_migration_state(&uri)
