@@ -351,7 +351,6 @@ process fn (result: Result): Str {
     message match result {
         Result.Ok => { `Success: ${result}` }
         Result.Err => { `Error: ${result}` }
-        _ => { `Unknown: ${result}` }
     }
     message
 }
@@ -546,7 +545,6 @@ process fn (request: Request): Response {
     response match validated {
         Result.Ok => { Response.success(validated) }
         Result.Err => { Response.error(validated) }
-        _ => { Response.error(validated) }
     }
 
     response

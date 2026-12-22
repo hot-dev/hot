@@ -118,6 +118,7 @@ A `match` with no arm that names `Result` consumes its subject. An `Ok` is
 matched by the value it holds, and an `Err` halts, so `_` doesn't hide a
 failure:
 
+<!-- hot-check: skip -->
 ```hot
 match ok(3) { 3 => "three"  _ => "other" }           // "three"
 match err("offline") { 3 => "three"  _ => "other" }  // halts: offline

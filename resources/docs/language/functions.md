@@ -357,10 +357,15 @@ A `{ .. }` block given to a lazy parameter runs when the parameter is forced.
 A function given to one is a value like any other. `do` gives the function and
 doesn't call it:
 
+<!-- hot-check: skip -->
 ```hot
 if(ready, { start() })        // runs start()
 if(ready, () { start() })     // a function, which nothing calls
+```
 
+A function chosen this way can be called later:
+
+```hot
 greet if(formal, () { "Good day" }, () { "Hi" })
 greet()                       // calls the one chosen
 ```

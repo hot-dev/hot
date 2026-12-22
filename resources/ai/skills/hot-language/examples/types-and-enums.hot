@@ -375,7 +375,6 @@ map-result fn (r: Result, f: Fn): Any {
     match r {
         Result.Ok => { ok(f(r)) }
         Result.Err => { err(r) }
-        _ => { err("unexpected result shape") }
     }
 }
 
