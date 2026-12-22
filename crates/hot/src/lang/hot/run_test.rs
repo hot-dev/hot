@@ -1025,6 +1025,47 @@ run fn (n: Int): Vec {{ step(0, n, []) }}"#
         }
     }
 
+    /// Compiled, binding the collection a function was given to another name
+    /// hands it on, so the write after it is in place as well.
+    #[test]
+    fn a_compiled_binding_hands_its_value_on() {
+        let builders = [
+            (
+                "a tail-call loop",
+                r#"step fn (n: Int, acc: Vec): Vec {
+    if(eq(n, 0), acc, serial {
+        v acc
+        step(sub(n, 1), [...v, n])
+    })
+}
+run fn (n: Int): Vec { step(n, []) }"#,
+            ),
+            (
+                "reduce into a map",
+                r#"run fn (n: Int): Map {
+    reduce(range(n), (acc, x) {
+        m acc
+        assoc(m, x, x)
+    }, {})
+}"#,
+            ),
+        ];
+        for (name, body) in builders {
+            let program = |n: usize| format!("::t ns\n{body}\nlength(run({n}))");
+            let jit = || Some(val!({"jit": {"threshold": 1}}));
+            let small = writes_under(&program(512), jit());
+            let large = writes_under(&program(4096), jit());
+            assert!(
+                large.0 >= small.0 + 3584 - 8,
+                "{name}: the further writes were not in place, from {small:?} to {large:?}"
+            );
+            assert!(
+                large.1 <= small.1 + 1000,
+                "{name}: the items copied grew with the build, from {small:?} to {large:?}"
+            );
+        }
+    }
+
     /// Building a collection one element at a time writes it in place: the
     /// last read of a variable moves its value out, a call gives its
     /// arguments up, `reduce` gives its accumulator up, and a function

@@ -10,19 +10,21 @@ use crate::lang::runtime::vm::{
 use crate::val::Val;
 use crate::val::ValIndexMap;
 use ahash::{AHashMap, AHashSet};
+use cranelift_codegen::cursor::{Cursor, FuncCursor};
 use cranelift_codegen::ir::{
-    AbiParam, FuncRef, InstBuilder, MemFlagsData, StackSlotData, StackSlotKind, Type, UserFuncName,
-    types,
+    AbiParam, FuncRef, InstBuilder, MemFlagsData, StackSlot, StackSlotData, StackSlotKind, Type,
+    UserFuncName, types,
 };
 use cranelift_codegen::settings::{self, Configurable};
 use cranelift_frontend::{FunctionBuilder, FunctionBuilderContext, Variable};
 use cranelift_jit::{JITBuilder, JITModule};
 use cranelift_module::{Linkage, Module};
 use fastnum::D256;
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
 use std::mem;
+use std::rc::Rc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
@@ -522,9 +524,9 @@ pub struct JitFunctionProfile {
     pub deopts: u32,
     pub cumulative_compile_time_ms: u64,
     pub do_not_jit: bool,
-    /// Signatures whose compilation failed with a retryable
-    /// (`unsupported.*`) reason. Compiling one again would fail again, so
-    /// each is tried once rather than on every call.
+    /// Signatures whose compilation failed for a reason another signature may
+    /// not have. Compiling one again would fail again, so each is tried once
+    /// rather than on every call.
     pub failed_signatures: AHashSet<TypeSig>,
     /// Calls with `stable_signature` not yet added to its count in
     /// `observed_signatures` (see [`Self::record_call`]).
@@ -681,6 +683,11 @@ struct JitHelperRefs {
     /// `call_vm` for a local function, whose lookups go on into the frame of
     /// the call that defined it: see `needs_vm_scope`.
     call_vm_local: FuncRef,
+    /// `call_vm` for a self tail call the compiled loop can't take, and for
+    /// one of a local function (see `TailExit`).
+    tail_call_vm: FuncRef,
+    tail_call_vm_local: FuncRef,
+    call_halted: FuncRef,
     binop_general: FuncRef,
     cmp_general: FuncRef,
     order_general: FuncRef,
@@ -745,10 +752,12 @@ impl JitHelperRefs {
     /// The helpers that never look up a name in the calling frame or run
     /// Hot code that could. A call to a top-level function runs in its own
     /// frame.
-    fn scope_free(&self) -> [FuncRef; 49] {
+    fn scope_free(&self) -> [FuncRef; 51] {
         [
             self.poll_cancel,
             self.call_vm,
+            self.tail_call_vm,
+            self.call_halted,
             self.template_interpolate,
             self.dot_access,
             self.dot_access_or_default,
@@ -844,7 +853,7 @@ struct ActiveFlowState {
     result_reg: Option<u32>,
     merged_result_kind: Option<RawKind>,
     pre_flow_owned: Vec<usize>,
-    accumulator_var: Option<Variable>,
+    accumulator_var: Option<Place>,
     /// Registers defined between BeginFlow and the first branch whose kinds
     /// must NOT be cleared after branch cleanup (e.g., GetTypePath subject).
     flow_header_regs: Vec<usize>,
@@ -866,6 +875,8 @@ struct ActiveFlowState {
     /// loaded with. `EndFlow` gives that path a real Null once the result is
     /// an owned value.
     unmatched_is_null: bool,
+    /// The open arm ended in a tail call.
+    tail_called: bool,
 }
 
 /// A compiled function's module, which frees the function's code memory when
@@ -1326,6 +1337,10 @@ pub struct JitRuntimeState {
 
 /// Cap on compiled signature specializations per function.
 const MAX_COMPILED_SIGS_PER_FUNCTION: usize = 4;
+
+/// How many signatures of one function may fail to compile before no other is
+/// tried.
+const MAX_FAILED_SIGS_PER_FUNCTION: usize = 8;
 /// Cap on distinct signatures profiled per function; signature-churning
 /// functions stop being profiled (and therefore compiled) past this.
 const MAX_OBSERVED_SIGNATURES: usize = 8;
@@ -1577,7 +1592,7 @@ impl JitRuntimeState {
             return None;
         }
         let entries = self.compiled_functions.get(&function_id)?;
-        if entries.is_empty() {
+        if entries.is_empty() || TailExit::interprets(function_id) {
             return None;
         }
         if let Some(entry) = entries
@@ -1608,7 +1623,7 @@ impl JitRuntimeState {
         let Some(profile) = self.function_profiles.get(&function_id) else {
             return false;
         };
-        if profile.do_not_jit {
+        if profile.do_not_jit || profile.failed_signatures.len() >= MAX_FAILED_SIGS_PER_FUNCTION {
             return false;
         }
         let entries = self
@@ -1945,6 +1960,39 @@ pub fn increment_lambda_interpreter_call_count() {
 /// compile. The interpreter runs larger functions.
 const MAX_JIT_FUNCTION_INSTRUCTIONS: usize = 4096;
 
+/// The most Cranelift instructions a compile may hand to code generation, which
+/// takes the time and memory. A function gets a few of them per bytecode
+/// instruction, so this stops only a body whose code grows out of proportion.
+const MAX_JIT_IR_INSTRUCTIONS: usize = 200_000;
+
+/// How many values a body's exits may release in code of their own, all exits
+/// together, before the body is compiled again with exits that share it (see
+/// [`Frame`]). That keeps every value in the stack frame, which makes
+/// arithmetic a little slower, so a body with cheap exits doesn't.
+const MAX_INLINE_RELEASES: usize = 512;
+
+/// The bailout reason of a compile that stopped at [`MAX_INLINE_RELEASES`].
+const SHARE_EXITS_BAILOUT: &str = "share_exits";
+
+/// The bailout reason of a compile that panicked.
+const PANIC_BAILOUT: &str = "panic";
+
+#[cfg(test)]
+thread_local! {
+    /// Overrides [`MAX_INLINE_RELEASES`] on this thread, so a test can compile
+    /// one body both ways.
+    static MAX_INLINE_RELEASES_FOR_TEST: Cell<usize> = const { Cell::new(MAX_INLINE_RELEASES) };
+    /// The IR instructions of the last function compiled on this thread.
+    static EMITTED_IR_FOR_TEST: Cell<usize> = const { Cell::new(0) };
+}
+
+fn max_inline_releases() -> usize {
+    #[cfg(test)]
+    return MAX_INLINE_RELEASES_FOR_TEST.with(Cell::get);
+    #[cfg(not(test))]
+    MAX_INLINE_RELEASES
+}
+
 /// The bailout reason of a function over [`MAX_JIT_FUNCTION_INSTRUCTIONS`].
 const FUNCTION_SIZE_BAILOUT: &str = "function_size";
 
@@ -1966,8 +2014,15 @@ pub fn jit_bailout_reason(error: &str) -> &str {
         .unwrap_or("compile-error")
 }
 
+/// Whether a function that failed to compile for one signature may compile for
+/// another. It can but for two reasons that have nothing to do with the
+/// arguments' types: most of what the emitter refuses is an operation on the
+/// kinds one signature gives, such as `add` on the Null a leaf call passes.
 pub fn is_retryable_jit_bailout(error: &str) -> bool {
-    jit_bailout_reason(error).starts_with("unsupported.")
+    !matches!(
+        jit_bailout_reason(error),
+        FUNCTION_SIZE_BAILOUT | FINALIZE_BAILOUT
+    )
 }
 
 /// Whether a thunk, or one nested in it, calls `function_id`.
@@ -2032,6 +2087,107 @@ fn body_calls_function(
         }
     }
     false
+}
+
+/// The lambdas and lazy arguments `instructions` make.
+fn made_lambdas<'a>(
+    program: &'a BytecodeProgram,
+    instructions: &'a [Instruction],
+) -> impl Iterator<Item = &'a LambdaInfo> + 'a {
+    instructions.iter().filter_map(|inst| match inst {
+        Instruction::LoadConst { constant, .. } => {
+            match program.constants.get(*constant as usize) {
+                Some(Constant::Val(Val::Box(boxed))) => boxed.as_any().downcast_ref(),
+                _ => None,
+            }
+        }
+        _ => None,
+    })
+}
+
+/// Whether running `function` does nothing but compute: arithmetic, tests,
+/// branches and calls to itself. Nothing in it can be observed but its result,
+/// and it halts only on an Err of its own arithmetic or checks.
+fn only_computes(
+    program: &BytecodeProgram,
+    function_id: FunctionId,
+    function_info: &FunctionInfo,
+    scope: CallScope<'_>,
+) -> bool {
+    let mut names: AHashSet<&str> = function_info
+        .param_names
+        .iter()
+        .map(String::as_str)
+        .collect();
+    let mut bodies: Vec<&[Instruction]> = vec![&function_info.instructions];
+    let mut next = 0;
+    while let Some(&body) = bodies.get(next) {
+        next += 1;
+        names.extend(body.iter().filter_map(|inst| match inst {
+            Instruction::StoreVar { var_name, .. } => constant_string(program, *var_name).ok(),
+            _ => None,
+        }));
+        bodies.extend(made_lambdas(program, body).map(|lambda| lambda.instructions.as_slice()));
+        if bodies.len() > 256 {
+            return false;
+        }
+    }
+    let quiet_callee = |id: usize| {
+        id == function_id as usize
+            || program
+                .functions
+                .get(id)
+                .is_some_and(is_known_lazy_branch_selector)
+    };
+    bodies.iter().all(|body| {
+        body.iter().enumerate().all(|(ip, inst)| match inst {
+            Instruction::LoadConst { .. }
+            | Instruction::Move { .. }
+            | Instruction::StoreVar { .. }
+            | Instruction::Add { .. }
+            | Instruction::Sub { .. }
+            | Instruction::Mul { .. }
+            | Instruction::Eq { .. }
+            | Instruction::Lt { .. }
+            | Instruction::Gt { .. }
+            | Instruction::BeginFlow { .. }
+            | Instruction::EndFlow { .. }
+            | Instruction::CondBranchStart { .. }
+            | Instruction::CondBranchEnd { .. }
+            | Instruction::EnterScope { .. }
+            | Instruction::ExitScope
+            | Instruction::Pipe { .. }
+            | Instruction::ProvenArgs { .. }
+            | Instruction::ReturnIfErr { .. }
+            | Instruction::Return { .. }
+            // A `where` predicate is pure.
+            | Instruction::CheckParam { .. }
+            | Instruction::CheckConstraint { .. } => true,
+            // Any other name is looked up when it runs, which can run code.
+            Instruction::LoadVar { var_name, .. } => {
+                constant_string(program, *var_name).is_ok_and(|name| names.contains(name))
+            }
+            Instruction::CallUserFunction { function_id, .. }
+            | Instruction::TailCall { function_id, .. } => quiet_callee(*function_id as usize),
+            Instruction::Call {
+                function,
+                args_count,
+                ..
+            } => resolve_const_function_name(body, program, ip, *function).is_some_and(|name| {
+                // A call through a binding runs what it holds.
+                if names.contains(name.as_str()) {
+                    return false;
+                }
+                match known_core_call(&name) {
+                    Some(core) => !matches!(core, KnownCoreCall::Call | KnownCoreCall::Apply),
+                    None => scope
+                        .resolve(program, &name, *args_count)
+                        .is_some_and(quiet_callee),
+                }
+            }),
+            _ => false,
+        })
+    })
 }
 
 /// Whether this function, or a lambda it creates, calls a function that reads
@@ -2416,6 +2572,47 @@ fn unsupported_jit_bailout(reason: &'static str, message: impl Into<String>) -> 
     format!("unsupported.{}: {}", reason, message.into())
 }
 
+/// The bailout reason of a compile that would have to read a register as two
+/// kinds of value.
+const KIND_BAILOUT: &str = "unsupported.value_kinds";
+
+/// A register would hold one kind of value on one path and another on
+/// another, or a raw one where only an owned value can say what happened. The
+/// compile starts over with owned values in such places (see
+/// [`ReturnPrediction`]); what still doesn't fit stays interpreted, for these
+/// argument types only.
+fn kind_bailout(message: impl std::fmt::Display) -> String {
+    format!("{KIND_BAILOUT}: JIT {message}")
+}
+
+/// What a compile attempt assumes about the body's results.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct ReturnPrediction {
+    /// The kind self-calls read their result as.
+    kind: Option<JitValueKind>,
+    /// Return every result boxed, whatever kind it has.
+    box_returns: bool,
+    /// Box the arms' results of every flow.
+    box_flows: bool,
+}
+
+impl ReturnPrediction {
+    fn raw(kind: Option<JitValueKind>) -> Self {
+        Self {
+            kind,
+            box_returns: false,
+            box_flows: false,
+        }
+    }
+
+    /// Every result an owned value: slower code, in which no two kinds meet.
+    const BOXED: Self = Self {
+        kind: Some(JitValueKind::OwnedVal),
+        box_returns: true,
+        box_flows: true,
+    };
+}
+
 pub struct JitStats {
     pub compilations: usize,
     /// Compiled code taken from another VM running the same program.
@@ -2741,7 +2938,7 @@ fn compile_supported_function(
             "JIT does not yet compile this lazy thunk bytecode shape safely",
         ));
     }
-    if function_has_jit_bailout_hotlib_dependency(program, function_id, function_info, names) {
+    if function_calls_interpreter_only_hotlib(program, function_id, function_info, names) {
         return Err(unsupported_jit_bailout(
             "hotlib_policy",
             "JIT policy marks a hotlib dependency as interpreter-only",
@@ -2787,34 +2984,61 @@ fn compile_supported_function(
         &function_info.param_names,
         scope,
     );
+    let compile = |prediction, share_exits| {
+        // Building the code can panic on a body the emitter gets wrong. The
+        // interpreter runs the function then, instead of the run ending.
+        crate::lang::user_code::run_user_code("jit:compile", || {
+            compile_with_prediction(
+                program,
+                function_id,
+                function_info,
+                signature,
+                prediction,
+                scope,
+                share_exits,
+            )
+        })
+        .unwrap_or_else(|panic| Err(format!("{PANIC_BAILOUT}: {panic}")))
+    };
     let mut failure = String::new();
-    for expected_return_kind in predictions {
-        match compile_with_return_kind(
-            program,
-            function_id,
-            function_info,
-            signature,
-            expected_return_kind,
-            scope,
-        ) {
+    let mut share_exits = false;
+    for prediction in predictions {
+        let mut compiled = compile(prediction, share_exits);
+        if matches!(&compiled, Err(error) if jit_bailout_reason(error) == SHARE_EXITS_BAILOUT) {
+            share_exits = true;
+            compiled = compile(prediction, share_exits);
+        }
+        match compiled {
             Ok(compiled) => return Ok(compiled),
-            // No other prediction would finalize either.
-            Err(error) if jit_bailout_reason(&error) == FINALIZE_BAILOUT => return Err(error),
-            Err(error) => failure = error,
+            // What a register holds depends on the prediction, and so may
+            // what the emitter makes of it.
+            Err(error) => {
+                let reason = jit_bailout_reason(&error);
+                let may_depend = reason == KIND_BAILOUT
+                    || !(reason.starts_with("unsupported.")
+                        || matches!(
+                            reason,
+                            FUNCTION_SIZE_BAILOUT | FINALIZE_BAILOUT | PANIC_BAILOUT
+                        ));
+                failure = error;
+                if !may_depend {
+                    break;
+                }
+            }
         }
     }
     Err(failure)
 }
 
-/// Compile a body whose self-calls read their results as
-/// `expected_return_kind`.
-fn compile_with_return_kind(
+/// Compile a body as `prediction` says.
+fn compile_with_prediction(
     program: &BytecodeProgram,
     function_id: FunctionId,
     function_info: &FunctionInfo,
     signature: &TypeSig,
-    expected_return_kind: Option<JitValueKind>,
+    prediction: ReturnPrediction,
     scope: CallScope<'_>,
+    share_exits: bool,
 ) -> Result<JitCompiledFunction, String> {
     let mut flag_builder = settings::builder();
     flag_builder
@@ -2858,6 +3082,12 @@ fn compile_with_return_kind(
     builder.symbol("hot_jit_poll_cancel", hot_jit_poll_cancel as *const u8);
     builder.symbol("hot_jit_call_vm", hot_jit_call_vm as *const u8);
     builder.symbol("hot_jit_call_vm_local", hot_jit_call_vm as *const u8);
+    builder.symbol("hot_jit_tail_call_vm", hot_jit_tail_call_vm as *const u8);
+    builder.symbol(
+        "hot_jit_tail_call_vm_local",
+        hot_jit_tail_call_vm as *const u8,
+    );
+    builder.symbol("hot_jit_call_halted", hot_jit_call_halted as *const u8);
     builder.symbol("hot_jit_binop_general", hot_jit_binop_general as *const u8);
     builder.symbol("hot_jit_cmp_general", hot_jit_cmp_general as *const u8);
     builder.symbol("hot_jit_order_general", hot_jit_order_general as *const u8);
@@ -3021,8 +3251,9 @@ fn compile_with_return_kind(
             ptr_ty,
             self_func_ref,
             helper_refs,
-            expected_return_kind,
+            prediction,
             scope,
+            share_exits,
         )?;
         fbx.finalize(module.target_config());
         result_kind
@@ -3031,6 +3262,15 @@ fn compile_with_return_kind(
 
     tracing::trace!("[JIT-IR] {} ->\n{}", function_info.name, ctx.func.display());
 
+    let emitted = ctx.func.dfg.num_insts();
+    #[cfg(test)]
+    EMITTED_IR_FOR_TEST.with(|count| count.set(emitted));
+    if emitted > MAX_JIT_IR_INSTRUCTIONS {
+        return Err(format!(
+            "{FUNCTION_SIZE_BAILOUT}: the JIT compiles functions of up to \
+             {MAX_JIT_IR_INSTRUCTIONS} IR instructions; this one has {emitted}"
+        ));
+    }
     module
         .define_function(func_id, &mut ctx)
         .map_err(|e| e.to_string())?;
@@ -3205,87 +3445,38 @@ fn lazy_call_args_match_params(
     })
 }
 
-fn function_has_jit_bailout_hotlib_dependency(
+/// Whether this function itself calls a hotlib function only the interpreter
+/// may call. Calling a function that does, such as `println`, is no reason not
+/// to compile: the call goes through the VM, which interprets that function,
+/// as a call from a lambda or by reference always has.
+fn function_calls_interpreter_only_hotlib(
     program: &BytecodeProgram,
     function_id: FunctionId,
     function_info: &FunctionInfo,
     names: CallNames<'_>,
 ) -> bool {
-    let mut visited = std::collections::HashSet::new();
-    function_has_jit_bailout_hotlib_dependency_inner(
-        program,
-        function_id as usize,
-        function_info,
-        names,
-        &mut visited,
-    )
-}
-
-fn function_has_jit_bailout_hotlib_dependency_inner(
-    program: &BytecodeProgram,
-    function_id: usize,
-    function_info: &FunctionInfo,
-    names: CallNames<'_>,
-    visited: &mut std::collections::HashSet<usize>,
-) -> bool {
-    if !visited.insert(function_id) {
-        return false;
-    }
-    let scope = names.scope_of(program, function_id as FunctionId, function_info);
-
-    for (ip, instruction) in function_info.instructions.iter().enumerate() {
-        match instruction {
-            Instruction::CallLibBuiltin { function, .. }
-                if resolve_const_function_name(
-                    &function_info.instructions,
-                    program,
-                    ip,
-                    *function,
-                )
-                .is_some_and(|name| hotlib_jit_policy_bails_out(&name)) =>
-            {
-                return true;
-            }
-            Instruction::CallUserFunction {
-                function_id: callee_id,
-                ..
-            } => {
-                let callee_id = *callee_id as usize;
-                if let Some(callee) = program.functions.get(callee_id)
-                    && function_has_jit_bailout_hotlib_dependency_inner(
-                        program, callee_id, callee, names, visited,
-                    )
-                {
-                    return true;
-                }
+    let scope = names.scope_of(program, function_id, function_info);
+    let instructions = &function_info.instructions;
+    instructions
+        .iter()
+        .enumerate()
+        .any(|(ip, instruction)| match instruction {
+            Instruction::CallLibBuiltin { function, .. } => {
+                resolve_const_function_name(instructions, program, ip, *function)
+                    .is_some_and(|name| hotlib_jit_policy_bails_out(&name))
             }
             Instruction::Call {
-                function: fn_reg,
+                function,
                 args_count,
                 ..
-            } => {
-                let Some(fn_name) =
-                    resolve_const_function_name(&function_info.instructions, program, ip, *fn_reg)
-                else {
-                    continue;
-                };
-                if hotlib_jit_policy_bails_out(&fn_name) {
-                    return true;
-                }
-                if let Some(callee_id) = scope.resolve(program, &fn_name, *args_count)
-                    && let Some(callee) = program.functions.get(callee_id)
-                    && function_has_jit_bailout_hotlib_dependency_inner(
-                        program, callee_id, callee, names, visited,
-                    )
-                {
-                    return true;
-                }
-            }
-            _ => {}
-        }
-    }
-
-    false
+            } => resolve_const_function_name(instructions, program, ip, *function).is_some_and(
+                |name| {
+                    hotlib_jit_policy_bails_out(&name)
+                        && scope.resolve(program, &name, *args_count).is_none()
+                },
+            ),
+            _ => false,
+        })
 }
 
 fn hotlib_jit_policy_bails_out(name: &str) -> bool {
@@ -3416,11 +3607,14 @@ contained_helpers! {
     ) -> HALT_SENTINEL;
 
     // Calls into the VM and hotlib.
-    hot_jit_call_vm = hot_jit_call_vm_body(
-        function_id: i64, args_ptr: *const i64, args_count: i64
+    hot_jit_call_vm = hot_jit_call_vm_at_depth(
+        function_id: i64, args_ptr: *const i64, args_count: i64, depth: i64
     ) -> HALT_SENTINEL;
-    hot_jit_call_vm_by_name = hot_jit_call_vm_by_name_body(
-        name_ptr: i64, args_ptr: *const i64, args_count: i64
+    hot_jit_tail_call_vm = hot_jit_tail_call_vm_body(
+        function_id: i64, args_ptr: *const i64, args_count: i64, depth: i64
+    ) -> HALT_SENTINEL;
+    hot_jit_call_vm_by_name = hot_jit_call_vm_by_name_at_depth(
+        name_ptr: i64, args_ptr: *const i64, args_count: i64, depth: i64
     ) -> HALT_SENTINEL;
     hot_jit_call_lib = hot_jit_call_lib_body(
         fn_name_ptr: i64, args_ptr: i64
@@ -3572,6 +3766,7 @@ const HALT_SENTINEL: i64 = 2;
 const CONSUMER_OP: i64 = 0;
 const CONSUMER_CORE: i64 = 1;
 const CONSUMER_FUNCTION: i64 = 2;
+const CONSUMER_NAMED: i64 = 3;
 
 const NUMERIC_KIND_INT: i64 = 1;
 const NUMERIC_KIND_DEC: i64 = 2;
@@ -3896,6 +4091,10 @@ unsafe extern "C" fn hot_jit_consume_err(raw: i64, consumer: i64, payload: i64, 
         return raw;
     }
     let vm = unsafe { &mut *vm_ptr };
+    // The call halted already, for a reason of its own.
+    if vm.has_failed() || vm.has_cancelled() {
+        return raw;
+    }
     let value = unsafe { &*(raw as *const Val) }.clone();
     if !value.is_err() {
         return raw;
@@ -3911,6 +4110,10 @@ unsafe extern "C" fn hot_jit_consume_err(raw: i64, consumer: i64, payload: i64, 
         }
         CONSUMER_FUNCTION => {
             vm.consume_err_for_function(payload as FunctionId, index, &value);
+        }
+        CONSUMER_NAMED => {
+            let name = called_name(vm, payload as FunctionId);
+            vm.consume_err_for_core(&name, index, &value);
         }
         _ => {
             let _ = vm.unwrap_result_if_ok(&value);
@@ -4290,7 +4493,12 @@ unsafe fn hot_jit_order_general_body(
 /// `args_ptr` - pointer to array of (kind: i64, raw: i64) pairs
 /// `args_count` - number of arguments
 /// Returns an OwnedVal handle to the result.
+///
+/// `function_id` has [`CALLED_BY_NAME`] set for a call the interpreter makes by
+/// name.
 unsafe fn hot_jit_call_vm_body(function_id: i64, args_ptr: *const i64, args_count: i64) -> i64 {
+    let by_name = function_id & CALLED_BY_NAME != 0;
+    let function_id = function_id & !CALLED_BY_NAME;
     let vm_ptr = get_jit_vm_ptr();
     if vm_ptr.is_null() {
         return new_owned_val(Val::err(Val::Str("JIT call_vm: no VM available".into())));
@@ -4337,6 +4545,10 @@ unsafe fn hot_jit_call_vm_body(function_id: i64, args_ptr: *const i64, args_coun
             return vm_error_to_owned_val(err, error_capture);
         }
     };
+    if by_name && let Some(err) = named_call_halt(vm, function_id, &args) {
+        vm.pending_proven = None;
+        return vm_error_to_owned_val(err, error_capture);
+    }
     let target = crate::lang::runtime::vm::CallTarget::Function(function_id);
     let prepared = vm
         .prepare_call_args(target, args)
@@ -4356,6 +4568,171 @@ unsafe fn hot_jit_call_vm_body(function_id: i64, args_ptr: *const i64, args_coun
         Ok(result) => new_owned_val(result),
         Err(err) => vm_error_to_owned_val(err, error_capture),
     }
+}
+
+/// Set in the function id of a VM callback for a call by name (see
+/// [`hot_jit_call_vm_body`]).
+const CALLED_BY_NAME: i64 = 1 << 32;
+
+/// The full name of `function_id`, as a call by name finds it.
+fn called_name(vm: &VirtualMachine, function_id: FunctionId) -> String {
+    match vm.program.functions.get(function_id as usize) {
+        Some(function) if function.name.starts_with("::") => function.name.clone(),
+        Some(function) => format!("{}/{}", function.namespace, function.name),
+        None => String::new(),
+    }
+}
+
+/// The halt of a call by name on an Err argument, with the message the
+/// interpreter's call gives: it names a hot-std function by its native, and
+/// not by its parameters.
+fn named_call_halt(
+    vm: &mut VirtualMachine,
+    function_id: FunctionId,
+    args: &[Val],
+) -> Option<VmError> {
+    let index = args
+        .iter()
+        .enumerate()
+        .position(|(index, arg)| arg.is_err() && !vm.program.keeps_param(function_id, index))?;
+    let name = called_name(vm, function_id);
+    Some(vm.consume_err_for_core(&name, index, &args[index]))
+}
+
+thread_local! {
+    /// The self tail calls that left compiled code by the VM and haven't
+    /// returned, with how many of them each function has open.
+    static TAIL_EXITS: RefCell<Vec<(FunctionId, u32)>> = const { RefCell::new(Vec::new()) };
+}
+
+/// How many calls the compiled tail calls of one function may nest. A loop
+/// leaves its compiled code when an argument no longer has the type the code
+/// was compiled for, and usually settles on another compiled signature after
+/// one such exit. One whose argument keeps changing type (`div(n, 2)` is an
+/// Int, then a Dec) would nest a call per iteration and run into the recursion
+/// limit, so past this many the interpreter runs the rest of the loop, in one
+/// frame.
+const MAX_NESTED_TAIL_EXITS: u32 = 4;
+
+/// An open tail exit of `function_id` (see [`TAIL_EXITS`]).
+struct TailExit {
+    function_id: FunctionId,
+}
+
+impl TailExit {
+    fn open(function_id: FunctionId) -> Self {
+        TAIL_EXITS.with_borrow_mut(|exits| {
+            match exits.iter_mut().find(|(id, _)| *id == function_id) {
+                Some((_, open)) => *open += 1,
+                None => exits.push((function_id, 1)),
+            }
+        });
+        Self { function_id }
+    }
+
+    /// Whether the interpreter has to run the calls of `function_id` now.
+    fn interprets(function_id: FunctionId) -> bool {
+        TAIL_EXITS.with_borrow(|exits| {
+            exits
+                .iter()
+                .any(|&(id, open)| id == function_id && open > MAX_NESTED_TAIL_EXITS)
+        })
+    }
+}
+
+impl Drop for TailExit {
+    fn drop(&mut self) {
+        TAIL_EXITS.with_borrow_mut(|exits| {
+            if let Some(at) = exits.iter().position(|(id, _)| *id == self.function_id) {
+                exits[at].1 -= 1;
+                if exits[at].1 == 0 {
+                    exits.swap_remove(at);
+                }
+            }
+        });
+    }
+}
+
+/// `hot_jit_call_vm` for a self tail call.
+unsafe fn hot_jit_tail_call_vm_body(
+    function_id: i64,
+    args_ptr: *const i64,
+    args_count: i64,
+    depth: i64,
+) -> i64 {
+    let _exit = TailExit::open(function_id as FunctionId);
+    unsafe { hot_jit_call_vm_at_depth(function_id, args_ptr, args_count, depth) }
+}
+
+/// The VM's call depth while compiled code `depth` calls deep calls it. The VM
+/// counted that code as the one call it entered, and none of the calls to
+/// itself it has made since, so what it calls would go past the recursion
+/// limit by as many.
+struct CallDepth {
+    vm: *mut VirtualMachine,
+    entered: usize,
+}
+
+impl CallDepth {
+    /// # Safety
+    /// The JIT's VM pointer is null or valid until the guard is dropped.
+    unsafe fn at(depth: i64) -> Self {
+        let vm = get_jit_vm_ptr();
+        let mut entered = 0;
+        if !vm.is_null() {
+            let vm = unsafe { &mut *vm };
+            entered = vm.user_function_depth();
+            // Its first call has the depth `jit_entry_call_depth` gave it.
+            let own_calls = usize::try_from(depth)
+                .unwrap_or(0)
+                .saturating_sub(entered.max(1));
+            vm.inherit_parallel_depths(vm.parallel_depth(), entered + own_calls);
+        }
+        Self { vm, entered }
+    }
+}
+
+impl Drop for CallDepth {
+    fn drop(&mut self) {
+        if !self.vm.is_null() {
+            let vm = unsafe { &mut *self.vm };
+            vm.inherit_parallel_depths(vm.parallel_depth(), self.entered);
+        }
+    }
+}
+
+unsafe fn hot_jit_call_vm_at_depth(
+    function_id: i64,
+    args_ptr: *const i64,
+    args_count: i64,
+    depth: i64,
+) -> i64 {
+    let _depth = unsafe { CallDepth::at(depth) };
+    unsafe { hot_jit_call_vm_body(function_id, args_ptr, args_count) }
+}
+
+unsafe fn hot_jit_call_vm_by_name_at_depth(
+    name_ptr: i64,
+    args_ptr: *const i64,
+    args_count: i64,
+    depth: i64,
+) -> i64 {
+    let _depth = unsafe { CallDepth::at(depth) };
+    unsafe { hot_jit_call_vm_by_name_body(name_ptr, args_ptr, args_count) }
+}
+
+/// Whether a self call that left `status`, which isn't 0, halted. It returned
+/// an Err otherwise, which `status` owns: a result like any other.
+unsafe extern "C" fn hot_jit_call_halted(status: i64) -> i64 {
+    let vm_ptr = get_jit_vm_ptr();
+    let halted = matches!(
+        status,
+        HALT_SENTINEL | JIT_STACK_EXHAUSTED | JIT_RECURSION_LIMIT
+    ) || (!vm_ptr.is_null() && {
+        let vm = unsafe { &*vm_ptr };
+        vm.has_failed() || vm.has_cancelled()
+    });
+    i64::from(halted)
 }
 
 /// JIT helper: promote a typed value to an OwnedVal.
@@ -5642,7 +6019,7 @@ fn declare_jit_helpers(
             func,
             ptr_ty,
             "hot_jit_call_vm",
-            &[types::I64, ptr_ty, types::I64],
+            &[types::I64, ptr_ty, types::I64, types::I64],
             &[types::I64],
         )?,
         call_vm_local: declare_helper_func(
@@ -5650,7 +6027,31 @@ fn declare_jit_helpers(
             func,
             ptr_ty,
             "hot_jit_call_vm_local",
-            &[types::I64, ptr_ty, types::I64],
+            &[types::I64, ptr_ty, types::I64, types::I64],
+            &[types::I64],
+        )?,
+        tail_call_vm: declare_helper_func(
+            module,
+            func,
+            ptr_ty,
+            "hot_jit_tail_call_vm",
+            &[types::I64, ptr_ty, types::I64, types::I64],
+            &[types::I64],
+        )?,
+        tail_call_vm_local: declare_helper_func(
+            module,
+            func,
+            ptr_ty,
+            "hot_jit_tail_call_vm_local",
+            &[types::I64, ptr_ty, types::I64, types::I64],
+            &[types::I64],
+        )?,
+        call_halted: declare_helper_func(
+            module,
+            func,
+            ptr_ty,
+            "hot_jit_call_halted",
+            &[types::I64],
             &[types::I64],
         )?,
         binop_general: declare_helper_func(
@@ -5730,7 +6131,7 @@ fn declare_jit_helpers(
             func,
             ptr_ty,
             "hot_jit_call_vm_by_name",
-            &[types::I64, types::I64, types::I64],
+            &[types::I64, types::I64, types::I64, types::I64],
             &[types::I64],
         )?,
         promote_to_owned: declare_helper_func(
@@ -6500,8 +6901,8 @@ fn clone_owned_raw(
     builder.inst_results(call)[0]
 }
 
-fn drop_owned_var(builder: &mut FunctionBuilder<'_>, helper_refs: &JitHelperRefs, var: Variable) {
-    let raw = builder.use_var(var);
+fn drop_owned_var(builder: &mut FunctionBuilder<'_>, helper_refs: &JitHelperRefs, var: Place) {
+    let raw = var.get(builder);
     builder.ins().call(helper_refs.drop_owned_val, &[raw]);
 }
 
@@ -6542,12 +6943,12 @@ fn emit_empty_accumulator(
 fn emit_accumulate(
     builder: &mut FunctionBuilder<'_>,
     helper_refs: &JitHelperRefs,
-    acc_var: Variable,
+    acc_var: Place,
     modifier: FlowResultModifier,
     key: impl FnOnce() -> Result<String, String>,
     item: cranelift_codegen::ir::Value,
 ) -> Result<(), String> {
-    let acc = builder.use_var(acc_var);
+    let acc = acc_var.get(builder);
     let call = match modifier {
         FlowResultModifier::Map => {
             let key = baked_owned_val(Val::Str(key()?.into()));
@@ -6564,7 +6965,7 @@ fn emit_accumulate(
     let new_acc = builder.inst_results(call)[0];
     drop_owned_raw(builder, helper_refs, acc);
     drop_owned_raw(builder, helper_refs, item);
-    builder.def_var(acc_var, new_acc);
+    acc_var.set(builder, new_acc);
     Ok(())
 }
 
@@ -6871,14 +7272,12 @@ fn collect_used_registers(instructions: &[Instruction]) -> std::collections::BTr
     regs
 }
 
-/// Pre-scan instructions to determine the function's return kind without generating IR.
-/// Tracks register kinds through the instruction stream and returns the kind of
-/// Return instruction values. Returns None if the return kind cannot be determined.
-/// The return kinds to compile a body against, best first. The forward
+/// The predictions to compile a body against, best first. The forward
 /// prescan can't type a branch that ends in a self-call, so a self-recursive
 /// body that comes back owned tries each raw kind: one the prescan
 /// reproduces, with self-calls assumed to return it, is a consistent guess.
-/// The conservative prediction always follows.
+/// The conservative prediction follows, and last the one in which every
+/// result is boxed.
 fn predict_return_kinds(
     instructions: &[Instruction],
     program: &BytecodeProgram,
@@ -6886,7 +7285,7 @@ fn predict_return_kinds(
     signature: &TypeSig,
     param_names: &[String],
     scope: CallScope<'_>,
-) -> Vec<Option<JitValueKind>> {
+) -> Vec<ReturnPrediction> {
     let conservative = prescan_return_kind(
         instructions,
         program,
@@ -6895,10 +7294,9 @@ fn predict_return_kinds(
         param_names,
         None,
     );
-    let mut predictions = Vec::with_capacity(2);
-    if matches!(conservative, None | Some(JitValueKind::OwnedVal))
-        && body_calls_function(program, function_id, instructions, scope)
-    {
+    let calls_itself = body_calls_function(program, function_id, instructions, scope);
+    let mut predictions = Vec::with_capacity(3);
+    if calls_itself && matches!(conservative, None | Some(JitValueKind::OwnedVal)) {
         let raw = [
             (RawKind::Int, JitValueKind::Int),
             (RawKind::Dec, JitValueKind::Dec),
@@ -6914,13 +7312,24 @@ fn predict_return_kinds(
                 Some(assumed),
             ) == Some(kind)
         }) {
-            predictions.push(Some(kind));
+            predictions.push(ReturnPrediction::raw(Some(kind)));
         }
+        // Self-calls read an owned result, so the body gives one.
+        predictions.push(ReturnPrediction {
+            kind: Some(JitValueKind::OwnedVal),
+            box_returns: true,
+            box_flows: false,
+        });
+    } else {
+        predictions.push(ReturnPrediction::raw(conservative));
     }
-    predictions.push(conservative);
+    predictions.push(ReturnPrediction::BOXED);
     predictions
 }
 
+/// Work out the kind of the values a body returns, without generating code,
+/// by tracking register kinds through its instructions. `None` when it can't
+/// be told.
 /// `assumed_self_kind` is what a self-call returns before any `Return` has
 /// typed the body.
 fn prescan_return_kind(
@@ -6961,19 +7370,17 @@ fn prescan_return_kind(
         _ => None,
     };
     // Each open flow: whether it accumulates (Map/Vec), the kinds its
-    // branches produce, and whether it can end with no branch taken (a
-    // `cond` or `match` with no default arm), which makes its result Null.
+    // branches produce, and whether it can end with no branch taken (it has
+    // no default arm), which makes its result Null.
     let mut flows: Vec<(bool, Vec<Option<RawKind>>, bool)> = Vec::new();
 
     for (inst_ip, inst) in instructions.iter().enumerate() {
         match inst {
             Instruction::BeginFlow {
-                flow_type,
-                result_modifier,
-                ..
+                result_modifier, ..
             } => {
-                let can_end_unmatched = matches!(flow_type, FlowType::Cond | FlowType::Match)
-                    && find_matching_end_flow(instructions, inst_ip).is_ok_and(|end_ip| {
+                let can_end_unmatched =
+                    find_matching_end_flow(instructions, inst_ip).is_ok_and(|end_ip| {
                         flow_can_end_unmatched(instructions, program, inst_ip, end_ip)
                     });
                 flows.push((
@@ -7276,7 +7683,7 @@ fn prescan_return_kind(
                         Some(match kinds[0] {
                             // The unmatched path's Null is a kind of its own
                             // beside the branches' (see
-                            // `flow_branches_have_mixed_kinds`).
+                            // `ScannedFlow::needs_owned`).
                             Some(first) if can_end_unmatched && first != RawKind::Null => {
                                 RawKind::OwnedVal
                             }
@@ -7487,6 +7894,233 @@ struct CallFrame {
     stack_limit: cranelift_codegen::ir::Value,
 }
 
+/// Where a register, a binding or an accumulator of compiled code lives.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Place {
+    /// A Cranelift variable, which the code reads wherever it is.
+    Var(Variable),
+    /// A word of the compiled call's stack frame.
+    Stack(StackSlot),
+}
+
+// `Variable` has no `Hash` of its own.
+impl Hash for Place {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        match self {
+            Place::Var(var) => (false, var.as_u32()).hash(state),
+            Place::Stack(slot) => (true, slot.as_u32()).hash(state),
+        }
+    }
+}
+
+impl Place {
+    fn get(self, builder: &mut FunctionBuilder<'_>) -> cranelift_codegen::ir::Value {
+        match self {
+            Place::Var(var) => builder.use_var(var),
+            Place::Stack(slot) => builder.ins().stack_load(types::I64, types::I64, slot, 0),
+        }
+    }
+
+    fn set(self, builder: &mut FunctionBuilder<'_>, value: cranelift_codegen::ir::Value) {
+        match self {
+            Place::Var(var) => builder.def_var(var, value),
+            Place::Stack(slot) => {
+                builder.ins().stack_store(types::I64, value, slot, 0);
+            }
+        }
+    }
+}
+
+/// How a compiled body keeps its values and leaves, shared with the lazy
+/// arguments inlined in it.
+struct Frame {
+    /// `None` for most bodies: each exit releases what the code holds there
+    /// itself. In one with many exits that hold a lot, that makes the code,
+    /// and the time to compile it, grow with the square of the body's size
+    /// (nearly every call can halt, and holds what the calls before it made),
+    /// so its exits share the code that releases it.
+    exits: Option<RefCell<SharedExits>>,
+    /// How many values the exits release in code of their own so far.
+    inline_releases: Cell<usize>,
+}
+
+/// The way out of a body whose places are all in its stack frame. Releasing a
+/// place is one block that every exit holding it goes through, so an exit
+/// costs only the places that no exit before it released.
+struct SharedExits {
+    /// Where an exit leaves the status word to return.
+    status: StackSlot,
+    /// Returns the status word.
+    leave: ReleaseChain,
+    /// Jumps back to run the body again, for a self tail call.
+    repeat: ReleaseChain,
+    /// The block that releases a place and goes on to another block.
+    blocks: AHashMap<(cranelift_codegen::ir::Block, Place), cranelift_codegen::ir::Block>,
+    /// The places that ever own a value, null when the body starts.
+    owning: AHashSet<Place>,
+}
+
+/// Blocks that each release a place, leading to `end`.
+struct ReleaseChain {
+    end: cranelift_codegen::ir::Block,
+    /// What the last exit released, in reverse. The next one keeps the order,
+    /// so the two share the blocks of the places both hold.
+    order: Vec<Place>,
+}
+
+impl Frame {
+    /// A place for a new register or binding.
+    fn place(&self, builder: &mut FunctionBuilder<'_>) -> Place {
+        if self.exits.is_some() {
+            Place::Stack(builder.create_sized_stack_slot(StackSlotData::new(
+                StackSlotKind::ExplicitSlot,
+                mem::size_of::<i64>() as u32,
+                3,
+            )))
+        } else {
+            Place::Var(builder.declare_var(types::I64))
+        }
+    }
+
+    /// An exit releases `count` values in code of its own.
+    fn releases_inline(&self, count: usize) {
+        self.inline_releases.set(self.inline_releases.get() + count);
+    }
+
+    /// Fails once the exits release too much in code of their own.
+    fn check_inline_releases(&self) -> Result<(), String> {
+        if self.exits.is_none() && self.inline_releases.get() > max_inline_releases() {
+            return Err(format!("{SHARE_EXITS_BAILOUT}: the exits hold too much"));
+        }
+        Ok(())
+    }
+
+    /// `place` is about to own a value. Code on a path that didn't come
+    /// through here may release it all the same, so it starts as null. (A
+    /// variable does already.)
+    fn owns(&self, place: Place) {
+        if let Some(exits) = &self.exits {
+            exits.borrow_mut().owning.insert(place);
+        }
+    }
+}
+
+impl SharedExits {
+    fn new(builder: &mut FunctionBuilder<'_>) -> Self {
+        let chain = |end| ReleaseChain {
+            end,
+            order: Vec::new(),
+        };
+        Self {
+            status: builder.create_sized_stack_slot(StackSlotData::new(
+                StackSlotKind::ExplicitSlot,
+                mem::size_of::<i64>() as u32,
+                3,
+            )),
+            leave: chain(builder.create_block()),
+            repeat: chain(builder.create_block()),
+            blocks: AHashMap::new(),
+            owning: AHashSet::new(),
+        }
+    }
+
+    /// Release `held` and return `status` from the compiled function.
+    fn leave(
+        &mut self,
+        builder: &mut FunctionBuilder<'_>,
+        helper_refs: &JitHelperRefs,
+        held: &[Place],
+        status: cranelift_codegen::ir::Value,
+    ) {
+        builder
+            .ins()
+            .stack_store(types::I64, status, self.status, 0);
+        self.leave
+            .enter(&mut self.blocks, builder, helper_refs, held);
+    }
+
+    /// Release `held` and run the body again.
+    fn repeat(
+        &mut self,
+        builder: &mut FunctionBuilder<'_>,
+        helper_refs: &JitHelperRefs,
+        held: &[Place],
+    ) {
+        self.repeat
+            .enter(&mut self.blocks, builder, helper_refs, held);
+    }
+}
+
+impl SharedExits {
+    /// Fill the blocks the exits lead to, and make the places that own a
+    /// value start as null, now that all of them are known.
+    fn finish(
+        &self,
+        builder: &mut FunctionBuilder<'_>,
+        helper_refs: &JitHelperRefs,
+        start_block: cranelift_codegen::ir::Block,
+        params: &[(Place, RawKind)],
+        next_params: &[Place],
+    ) {
+        builder.switch_to_block(self.leave.end);
+        let status = builder
+            .ins()
+            .stack_load(types::I64, types::I64, self.status, 0);
+        builder.ins().return_(&[status]);
+
+        builder.switch_to_block(self.repeat.end);
+        for (&(param, kind), &next) in params.iter().zip(next_params) {
+            if kind == RawKind::OwnedVal {
+                drop_owned_var(builder, helper_refs, param);
+            }
+            let value = next.get(builder);
+            param.set(builder, value);
+        }
+        builder.ins().jump(start_block, &[]);
+
+        let mut cursor = FuncCursor::new(builder.func).at_first_insertion_point(start_block);
+        let null = cursor.ins().iconst(types::I64, 0);
+        for place in &self.owning {
+            if let Place::Stack(slot) = *place {
+                cursor.ins().stack_store(types::I64, null, slot, 0);
+            }
+        }
+    }
+}
+
+impl ReleaseChain {
+    /// End the current block by going through the blocks that release `held`.
+    fn enter(
+        &mut self,
+        blocks: &mut AHashMap<(cranelift_codegen::ir::Block, Place), cranelift_codegen::ir::Block>,
+        builder: &mut FunctionBuilder<'_>,
+        helper_refs: &JitHelperRefs,
+        held: &[Place],
+    ) {
+        let held_set: AHashSet<Place> = held.iter().copied().collect();
+        self.order.retain(|place| held_set.contains(place));
+        let known: AHashSet<Place> = self.order.iter().copied().collect();
+        self.order
+            .extend(held.iter().copied().filter(|place| !known.contains(place)));
+        let mut new_blocks = Vec::new();
+        let mut next = self.end;
+        for &place in &self.order {
+            let after = next;
+            next = *blocks.entry((after, place)).or_insert_with(|| {
+                let block = builder.create_block();
+                new_blocks.push((block, place, after));
+                block
+            });
+        }
+        builder.ins().jump(next, &[]);
+        for (block, place, after) in new_blocks {
+            builder.switch_to_block(block);
+            drop_owned_var(builder, helper_refs, place);
+            builder.ins().jump(after, &[]);
+        }
+    }
+}
+
 /// Shared emission context for JIT instruction compilation.
 /// Holds register state, locals, and program metadata so that both
 /// `build_supported_body` and `compile_thunk_inline` can share instruction
@@ -7502,18 +8136,25 @@ struct EmitCtx<'a> {
     expected_return_kind: Option<JitValueKind>,
     blocks: Vec<cranelift_codegen::ir::Block>,
     remap: AHashMap<u32, usize>,
-    registers: Vec<Variable>,
+    registers: Vec<Place>,
     register_kinds: Vec<Option<RawKind>>,
     compile_time_owned: std::collections::HashSet<usize>,
-    locals: AHashMap<String, (Variable, RawKind)>,
+    locals: AHashMap<String, (Place, RawKind)>,
     thunk_registry: AHashMap<u32, crate::lang::bytecode::LambdaInfo>,
     /// The bindings of each enclosing scope, saved at its `EnterScope`. A
     /// binding in `locals` whose variable is also in the innermost snapshot
     /// belongs to an enclosing scope.
-    scope_snapshots: Vec<AHashMap<String, (Variable, RawKind)>>,
+    scope_snapshots: Vec<AHashMap<String, (Place, RawKind)>>,
     /// The accumulators of the collecting flows open here. Each owns its
     /// collection until `EndFlow` hands it to the flow's result.
-    open_accumulators: Vec<Variable>,
+    open_accumulators: Vec<Place>,
+    /// In an inlined lazy argument, what the body around it holds: a halt in
+    /// the argument leaves both.
+    outer_held: Vec<Place>,
+    /// Where registers and bindings live, and how the code leaves.
+    frame: Rc<Frame>,
+    /// The body only computes (see [`only_computes`]).
+    only_computes: bool,
     error_capture_active: bool,
     /// Code was emitted that reads a self-call's result as
     /// `expected_return_kind`, so the body must return that kind.
@@ -7563,7 +8204,7 @@ impl<'a> EmitCtx<'a> {
     /// release, and nothing reads it again.
     fn clear_register(&self, builder: &mut FunctionBuilder<'_>, reg: u32) -> Result<(), String> {
         let zero = builder.ins().iconst(types::I64, 0);
-        builder.def_var(self.registers[self.remap_reg(reg)?], zero);
+        self.registers[self.remap_reg(reg)?].set(builder, zero);
         Ok(())
     }
 
@@ -7578,6 +8219,9 @@ impl<'a> EmitCtx<'a> {
         kind: RawKind,
         value: cranelift_codegen::ir::Value,
     ) -> Result<(), String> {
+        if kind == RawKind::OwnedVal {
+            self.frame.owns(self.registers[self.remap_reg(dest)?]);
+        }
         define_register(
             builder,
             &self.helper_refs,
@@ -7589,6 +8233,29 @@ impl<'a> EmitCtx<'a> {
             kind,
             value,
         )
+    }
+
+    /// Define `dest` as `value`, a constant baked into the code: the code
+    /// reads it and never releases it.
+    fn define_baked(
+        &mut self,
+        builder: &mut FunctionBuilder<'_>,
+        dest: u32,
+        value: cranelift_codegen::ir::Value,
+    ) -> Result<(), String> {
+        define_register(
+            builder,
+            &self.helper_refs,
+            &self.remap,
+            &self.registers,
+            &mut self.register_kinds,
+            &mut self.compile_time_owned,
+            dest,
+            RawKind::OwnedVal,
+            value,
+        )?;
+        self.compile_time_owned.insert(self.remap_reg(dest)?);
+        Ok(())
     }
 
     fn jump_to_next(&self, builder: &mut FunctionBuilder<'_>, ip: usize) -> Result<(), String> {
@@ -7606,7 +8273,7 @@ impl<'a> EmitCtx<'a> {
         builder: &mut FunctionBuilder<'_>,
         reg: u32,
     ) -> Result<cranelift_codegen::ir::Value, String> {
-        Ok(builder.use_var(self.registers[self.remap_reg(reg)?]))
+        Ok(self.registers[self.remap_reg(reg)?].get(builder))
     }
 
     /// Resolve a register as an `OwnedVal` pointer suitable for passing to a
@@ -7620,7 +8287,7 @@ impl<'a> EmitCtx<'a> {
     /// the caller must release it with [`drop_owned_raw`] after the helper
     /// call, otherwise one `Arc` leaks per execution.
     fn owned_operand(
-        &mut self,
+        &self,
         builder: &mut FunctionBuilder<'_>,
         reg: u32,
     ) -> Result<
@@ -7714,7 +8381,7 @@ impl<'a> EmitCtx<'a> {
         let count_val = builder.ins().iconst(types::I64, count as i64);
         let call = builder.ins().call(
             self.helper_refs.call_vm_by_name,
-            &[name_ptr, args_buf_ptr, count_val],
+            &[name_ptr, args_buf_ptr, count_val, self.call_frame.depth],
         );
         let result_handle = builder.inst_results(call)[0];
         for reg in taken {
@@ -7783,7 +8450,7 @@ impl<'a> EmitCtx<'a> {
         let count_val = builder.ins().iconst(types::I64, count as i64);
         let call = builder.ins().call(
             self.helper_refs.call_vm_by_name,
-            &[fn_name_ptr, args_buf_ptr, count_val],
+            &[fn_name_ptr, args_buf_ptr, count_val, self.call_frame.depth],
         );
         let result_handle = builder.inst_results(call)[0];
         for reg in taken {
@@ -7801,6 +8468,36 @@ impl<'a> EmitCtx<'a> {
     fn emit_vm_callback(
         &mut self,
         builder: &mut FunctionBuilder<'_>,
+        ip: Option<usize>,
+        dest: u32,
+        called_function_id: u32,
+        args_start: u32,
+        args_count: u8,
+        instructions: &[Instruction],
+    ) -> Result<Option<cranelift_codegen::ir::Block>, String> {
+        let helper = if self.program.local_functions.contains(&called_function_id) {
+            self.helper_refs.call_vm_local
+        } else {
+            self.helper_refs.call_vm
+        };
+        self.emit_vm_callback_with(
+            builder,
+            helper,
+            ip,
+            dest,
+            called_function_id,
+            args_start,
+            args_count,
+            instructions,
+        )
+    }
+
+    /// [`Self::emit_vm_callback`] by way of `helper`.
+    #[allow(clippy::too_many_arguments)]
+    fn emit_vm_callback_with(
+        &mut self,
+        builder: &mut FunctionBuilder<'_>,
+        helper: FuncRef,
         ip: Option<usize>,
         dest: u32,
         called_function_id: u32,
@@ -7854,16 +8551,16 @@ impl<'a> EmitCtx<'a> {
                 .stack_store(types::I64, eff_raw, pairs_slot, (i * 2 * 8 + 8) as i32);
         }
         let args_buf_ptr = builder.ins().stack_addr(self.ptr_ty, pairs_slot, 0);
-        let fn_id_val = builder.ins().iconst(types::I64, called_function_id as i64);
+        let by_name = ip
+            .and_then(|ip| instructions.get(ip))
+            .is_some_and(|call| matches!(call, Instruction::Call { .. }));
+        let callee = i64::from(called_function_id) | if by_name { CALLED_BY_NAME } else { 0 };
+        let fn_id_val = builder.ins().iconst(types::I64, callee);
         let count_val = builder.ins().iconst(types::I64, count as i64);
-        let helper = if self.program.local_functions.contains(&called_function_id) {
-            self.helper_refs.call_vm_local
-        } else {
-            self.helper_refs.call_vm
-        };
-        let call = builder
-            .ins()
-            .call(helper, &[fn_id_val, args_buf_ptr, count_val]);
+        let call = builder.ins().call(
+            helper,
+            &[fn_id_val, args_buf_ptr, count_val, self.call_frame.depth],
+        );
         let result_handle = builder.inst_results(call)[0];
         for reg in taken {
             self.clear_register(builder, reg)?;
@@ -7965,7 +8662,7 @@ impl<'a> EmitCtx<'a> {
                 drop_owned_var(builder, &self.helper_refs, self.registers[idx]);
             }
             if !owned_before && owned_after {
-                builder.def_var(self.registers[idx], empty);
+                self.registers[idx].set(builder, empty);
             }
         }
         let owned_result = !self.compile_time_owned.contains(&result_idx);
@@ -7985,7 +8682,7 @@ impl<'a> EmitCtx<'a> {
                 ));
             }
         };
-        builder.def_var(self.registers[result_idx], value);
+        self.registers[result_idx].set(builder, value);
         let resume = self.blocks[run.resume_ip];
         builder.ins().jump(resume, &[]);
         Ok(())
@@ -8034,7 +8731,7 @@ impl<'a> EmitCtx<'a> {
             if kind != RawKind::OwnedVal {
                 return Err(format!("JIT call through non-function local '{}'", fn_name));
             }
-            let function = builder.use_var(var);
+            let function = var.get(builder);
             let halt_block = self.emit_vm_callback_by_name_raw(
                 builder,
                 Some(ip),
@@ -8099,25 +8796,11 @@ impl<'a> EmitCtx<'a> {
         if let Some(called_fid) = resolved_fid
             && let Some((result_kind, result_val)) = try_inline_lazy_branch_call(
                 builder,
-                self.program,
-                self.function_id,
-                self.signature,
-                self.ptr_ty,
-                self.self_func_ref,
-                &self.helper_refs,
-                &self.arg_layout,
-                self.expected_return_kind,
+                self,
                 called_fid as u32,
                 args_start,
                 args_count,
-                &self.locals,
-                &self.remap,
-                &self.registers,
-                &self.register_kinds,
-                &self.thunk_registry,
                 self.numeric_err_use(instructions, ip, dest),
-                self.call_scope,
-                self.call_frame,
             )?
         {
             // An inlined branch that calls this function back reads that
@@ -8137,33 +8820,8 @@ impl<'a> EmitCtx<'a> {
         if let Some(called_fid) = resolved_fid
             && called_fid as u32 == self.function_id
             && self.call_scope.native_self_calls()
-            && let Some(ret_kind) = self.expected_return_kind
         {
-            self.relies_on_expected_return = true;
-            self.emit_self_call_cancel_poll(builder);
-            let prepared = self.prepare_self_call_owned_args(builder, args_start, args_count)?;
-            let (result_kind, raw, error_info) = emit_self_recursive_call(
-                builder,
-                self.ptr_ty,
-                &self.helper_refs,
-                self.self_func_ref,
-                self.signature,
-                &self.arg_layout,
-                ret_kind,
-                &self.remap,
-                &self.registers,
-                &self.register_kinds,
-                args_start,
-                args_count,
-                &prepared,
-                self.call_frame,
-            )?;
-            let err_use = self.numeric_err_use(instructions, ip, dest);
-            self.define_register(builder, dest, result_kind, raw)?;
-            self.jump_to_next(builder, ip)?;
-            if let Some((error_block, error_val)) = error_info {
-                self.handle_recursive_call_error(builder, error_block, error_val, err_use);
-            }
+            self.emit_self_call(builder, ip, dest, args_start, args_count, instructions)?;
             return Ok(true);
         }
         // 4. VM callback — deterministic resolution by the VM's unified_function_lookup
@@ -8215,25 +8873,11 @@ impl<'a> EmitCtx<'a> {
         // Try lazy branch inlining
         if let Some((result_kind, result_val)) = try_inline_lazy_branch_call(
             builder,
-            self.program,
-            self.function_id,
-            self.signature,
-            self.ptr_ty,
-            self.self_func_ref,
-            &self.helper_refs,
-            &self.arg_layout,
-            self.expected_return_kind,
+            self,
             called_function_id,
             args_start,
             args_count,
-            &self.locals,
-            &self.remap,
-            &self.registers,
-            &self.register_kinds,
-            &self.thunk_registry,
             self.numeric_err_use(instructions, ip, dest),
-            self.call_scope,
-            self.call_frame,
         )? {
             // An inlined branch that calls this function back reads that
             // call's result as the predicted return kind.
@@ -8328,70 +8972,176 @@ impl<'a> EmitCtx<'a> {
         builder.seal_block(resume);
     }
 
-    /// The owned arguments of a native self call, each prepared as the
-    /// interpreter's call prepares it (see `hot_jit_self_call_owned_arg`):
-    /// an owned handle per owned parameter, which the call takes, and `None`
-    /// for a raw one. As in the interpreter, every argument is prepared, left
-    /// to right, before any arrow runs. A halt releases the handles made
-    /// before it and returns the failure from the frame.
-    fn prepare_self_call_owned_args(
+    /// How each argument of a self call meets its parameter, or `None` when one
+    /// can't without the VM's call.
+    fn fit_self_call_args(&self, args_start: u32) -> Result<Option<Vec<ArgFit>>, String> {
+        let mut fits = Vec::with_capacity(self.signature.args.len());
+        for (idx, tag) in self.signature.args.iter().enumerate() {
+            let param = tag
+                .raw_kind()
+                .ok_or_else(|| "Unsupported recursive JIT arg kind".to_string())?;
+            let actual = self.register_kind(args_start + idx as u32)?;
+            fits.push(match (param, actual) {
+                (RawKind::OwnedVal, RawKind::OwnedVal) => ArgFit::Owned,
+                (RawKind::OwnedVal, _) => ArgFit::Boxed,
+                _ if param == actual => ArgFit::Raw,
+                // A `Result` parameter takes its argument as it is, an Err
+                // included: unboxing it here would consume the Result and
+                // halt on an Err the function means to inspect.
+                (
+                    RawKind::Int | RawKind::Bool | RawKind::Dec | RawKind::Null,
+                    RawKind::OwnedVal,
+                ) if !self.error_capture_active
+                    && !self
+                        .program
+                        .result_params
+                        .get(&self.function_id)
+                        .is_some_and(|flags| flags.get(idx).copied().unwrap_or(false)) =>
+                {
+                    ArgFit::Unboxed
+                }
+                _ => return Ok(None),
+            });
+        }
+        Ok(Some(fits))
+    }
+
+    /// Prepare the arguments of a self call as the interpreter's call prepares
+    /// them (Ok unwraps, Err halts), left to right, before any arrow runs, then
+    /// run the arrows: the first Err halts whatever the arguments after it
+    /// hold. A halt releases what earlier arguments made and leaves.
+    ///
+    /// Gives a value per argument, `None` for a raw one passed as it is: an
+    /// owned handle the call takes, or the raw value an [`ArgFit::Unboxed`]
+    /// one held. Such an argument goes to the block returned here when it
+    /// holds another type, for the caller to call through the VM.
+    fn prepare_self_call_args(
         &self,
         builder: &mut FunctionBuilder<'_>,
         args_start: u32,
-        args_count: u8,
-    ) -> Result<Vec<Option<cranelift_codegen::ir::Value>>, String> {
+        fits: &[ArgFit],
+    ) -> Result<PreparedArgs, String> {
+        let mut values = vec![None; fits.len()];
+        // The owned handles made so far, by argument.
         let mut made: Vec<(usize, cranelift_codegen::ir::Value)> = Vec::new();
         let mut halts = Vec::new();
-        let mut owned_args = Vec::new();
-        for idx in 0..usize::from(args_count) {
+        let mut through_vm = None;
+        let owned: Vec<usize> = (0..fits.len())
+            .filter(|&idx| matches!(fits[idx], ArgFit::Owned | ArgFit::Boxed))
+            .collect();
+        let last = fits.iter().rposition(|&fit| fit != ArgFit::Raw);
+        let fused = self.fused_self_call_arrow(&owned, last);
+        for (idx, &fit) in fits.iter().enumerate() {
             let reg = args_start + idx as u32;
-            let owned = self.signature.args.get(idx).and_then(|arg| arg.raw_kind())
-                == Some(RawKind::OwnedVal);
-            if owned && self.register_kind(reg)? == RawKind::OwnedVal {
-                owned_args.push(idx);
+            let earlier: Vec<_> = made.iter().map(|&(_, value)| value).collect();
+            let callee = i64::from(self.function_id);
+            match fit {
+                ArgFit::Raw => {}
+                ArgFit::Owned | ArgFit::Boxed => {
+                    let (raw, temp) = self.owned_operand(builder, reg)?;
+                    let arrows = self.self_call_prepare_arrows(idx, fused);
+                    if temp.is_some() && arrows == param_arrows_code(ParamArrows::None) {
+                        // A number, Bool or null just boxed has nothing to
+                        // prepare.
+                        made.push((idx, raw));
+                        continue;
+                    }
+                    let callee = builder.ins().iconst(types::I64, callee);
+                    let index = builder.ins().iconst(types::I64, idx as i64);
+                    let arrows = builder.ins().iconst(types::I64, arrows);
+                    let call = builder.ins().call(
+                        self.helper_refs.self_call_owned_arg,
+                        &[callee, index, arrows, raw],
+                    );
+                    let value = builder.inst_results(call)[0];
+                    self.drop_owned_temps(builder, &[temp]);
+                    halts.push((emit_halt_check(builder, value), earlier));
+                    made.push((idx, value));
+                }
+                ArgFit::Unboxed => {
+                    let param = self.signature.args[idx]
+                        .raw_kind()
+                        .ok_or_else(|| "Unsupported recursive JIT arg kind".to_string())?;
+                    let raw = self.reg_value(builder, reg)?;
+                    let out = if param == RawKind::Dec {
+                        self.dec_slot(builder)
+                    } else {
+                        let slot = builder.create_sized_stack_slot(StackSlotData::new(
+                            StackSlotKind::ExplicitSlot,
+                            mem::size_of::<i64>() as u32,
+                            3,
+                        ));
+                        builder.ins().stack_addr(self.ptr_ty, slot, 0)
+                    };
+                    let kind = builder.ins().iconst(types::I64, helper_value_kind(param));
+                    let callee = builder.ins().iconst(types::I64, callee);
+                    let index = builder.ins().iconst(types::I64, idx as i64);
+                    let call = builder.ins().call(
+                        self.helper_refs.owned_raw_arg,
+                        &[callee, index, raw, kind, out],
+                    );
+                    let status = builder.inst_results(call)[0];
+                    halts.push((emit_halt_check(builder, status), earlier.clone()));
+                    let other_block = *through_vm.get_or_insert_with(|| builder.create_block());
+                    // The way through the VM releases what earlier arguments
+                    // made first.
+                    let exit_block = if earlier.is_empty() {
+                        other_block
+                    } else {
+                        builder.create_block()
+                    };
+                    let raw_block = builder.create_block();
+                    builder.ins().brif(status, exit_block, &[], raw_block, &[]);
+                    if exit_block != other_block {
+                        builder.switch_to_block(exit_block);
+                        builder.seal_block(exit_block);
+                        for value in earlier {
+                            drop_owned_raw(builder, &self.helper_refs, value);
+                        }
+                        builder.ins().jump(other_block, &[]);
+                    }
+                    builder.switch_to_block(raw_block);
+                    builder.seal_block(raw_block);
+                    values[idx] = Some(match param {
+                        RawKind::Dec => out,
+                        RawKind::Null => builder.ins().iconst(types::I64, 0),
+                        _ => builder.ins().load(types::I64, MemFlagsData::new(), out, 0),
+                    });
+                }
             }
-        }
-        let fused = self.fused_self_call_arrow(&owned_args, owned_args.last().copied());
-        for &idx in &owned_args {
-            let reg = args_start + idx as u32;
-            let raw = self.reg_value(builder, reg)?;
-            let callee = builder
-                .ins()
-                .iconst(types::I64, i64::from(self.function_id));
-            let index = builder.ins().iconst(types::I64, idx as i64);
-            let arrows = builder
-                .ins()
-                .iconst(types::I64, self.self_call_prepare_arrows(idx, fused));
-            let call = builder.ins().call(
-                self.helper_refs.self_call_owned_arg,
-                &[callee, index, arrows, raw],
-            );
-            let value = builder.inst_results(call)[0];
-            let earlier = made.iter().map(|&(_, value)| value).collect();
-            halts.push((emit_halt_check(builder, value), earlier));
-            made.push((idx, value));
         }
         self.emit_self_call_arg_arrows(builder, self.function_id, &mut made, &mut halts, fused);
         // The halt exits, emitted out of line, then back to the call.
-        let resume = builder.create_block();
-        builder.ins().jump(resume, &[]);
-        for (halt_block, earlier) in halts {
-            builder.switch_to_block(halt_block);
-            builder.seal_block(halt_block);
-            for value in earlier {
-                drop_owned_raw(builder, &self.helper_refs, value);
+        if !halts.is_empty() {
+            let resume = builder.create_block();
+            builder.ins().jump(resume, &[]);
+            for (halt_block, earlier) in halts {
+                builder.switch_to_block(halt_block);
+                builder.seal_block(halt_block);
+                for value in earlier {
+                    drop_owned_raw(builder, &self.helper_refs, value);
+                }
+                let return_block = builder.create_block();
+                builder.ins().jump(return_block, &[]);
+                self.emit_halt_return(builder, return_block);
             }
-            let return_block = builder.create_block();
-            builder.ins().jump(return_block, &[]);
-            self.emit_halt_return(builder, return_block);
+            builder.switch_to_block(resume);
+            builder.seal_block(resume);
         }
-        builder.switch_to_block(resume);
-        builder.seal_block(resume);
-        let mut prepared = vec![None; usize::from(args_count)];
         for (idx, value) in made {
-            prepared[idx] = Some(value);
+            values[idx] = Some(value);
         }
-        Ok(prepared)
+        Ok((values, through_vm))
+    }
+
+    /// The address of a new stack slot for a Dec.
+    fn dec_slot(&self, builder: &mut FunctionBuilder<'_>) -> cranelift_codegen::ir::Value {
+        let slot = builder.create_sized_stack_slot(StackSlotData::new(
+            StackSlotKind::ExplicitSlot,
+            mem::size_of::<D256>() as u32,
+            3,
+        ));
+        builder.ins().stack_addr(self.ptr_ty, slot, 0)
     }
 
     /// The implicit arrows that can reach parameter `idx` of a self call.
@@ -8463,7 +9213,13 @@ impl<'a> EmitCtx<'a> {
         }
     }
 
-    /// Handle a self-recursive CallUserFunction (used by both body and thunk).
+    /// Emit a call of the function being compiled to itself, whose result is
+    /// read as the predicted return kind.
+    ///
+    /// A raw result can't hold the Err the call may return instead. Where the
+    /// Err is consumed or returned before anything else can be observed, that
+    /// happens here; any other use needs it as a value, and the body has to
+    /// be compiled with an owned result.
     fn emit_self_call(
         &mut self,
         builder: &mut FunctionBuilder<'_>,
@@ -8473,60 +9229,193 @@ impl<'a> EmitCtx<'a> {
         args_count: u8,
         instructions: &[Instruction],
     ) -> Result<(), String> {
-        let ret_kind = self.expected_return_kind.ok_or_else(|| {
-            "JIT cannot determine return kind for self-recursive call".to_string()
-        })?;
+        if usize::from(args_count) != self.signature.args.len() {
+            return Err("JIT self-recursive call arity mismatch".to_string());
+        }
+        let ret_kind = self
+            .expected_return_kind
+            .ok_or_else(|| kind_bailout("cannot tell what a self-call returns"))?;
+        let owned_result = ret_kind == JitValueKind::OwnedVal;
         self.relies_on_expected_return = true;
+        let fits = self.fit_self_call_args(args_start)?;
+        let err_use = if owned_result {
+            NumericErrUse::Kept
+        } else {
+            self.self_call_err_use(instructions, ip, dest)
+        };
+        if !owned_result
+            && (matches!(err_use, NumericErrUse::Kept | NumericErrUse::Unread)
+                || fits
+                    .as_ref()
+                    .is_none_or(|fits| fits.contains(&ArgFit::Unboxed)))
+        {
+            return Err(kind_bailout(format!(
+                "a self-call's {ret_kind:?} result has to be an owned value here"
+            )));
+        }
+        let Some(fits) = fits else {
+            let halt_block = self.emit_vm_callback(
+                builder,
+                Some(ip),
+                dest,
+                self.function_id,
+                args_start,
+                args_count,
+                instructions,
+            )?;
+            self.jump_to_next(builder, ip)?;
+            if let Some(halt_block) = halt_block {
+                self.emit_halt_return(builder, halt_block);
+            }
+            return Ok(());
+        };
         self.emit_self_call_cancel_poll(builder);
-        let prepared = self.prepare_self_call_owned_args(builder, args_start, args_count)?;
-        let (result_kind, raw, error_info) = emit_self_recursive_call(
-            builder,
-            self.ptr_ty,
-            &self.helper_refs,
-            self.self_func_ref,
-            self.signature,
-            &self.arg_layout,
-            ret_kind,
-            &self.remap,
-            &self.registers,
-            &self.register_kinds,
-            args_start,
-            args_count,
-            &prepared,
-            self.call_frame,
-        )?;
-        let err_use = self.numeric_err_use(instructions, ip, dest);
-        self.define_register(builder, dest, result_kind, raw)?;
-        self.jump_to_next(builder, ip)?;
-        if let Some((error_block, error_val)) = error_info {
-            self.handle_recursive_call_error(builder, error_block, error_val, err_use);
+        let (prepared, through_vm) = self.prepare_self_call_args(builder, args_start, &fits)?;
+        let (raw, error_block, error_val) =
+            self.emit_native_self_call(builder, args_start, &prepared, ret_kind)?;
+        let done = if owned_result {
+            let done = builder.create_block();
+            builder.append_block_param(done, types::I64);
+            builder.ins().jump(done, &[raw.into()]);
+            Some(done)
+        } else {
+            self.define_register(builder, dest, ret_kind.raw_kind(), raw)?;
+            self.jump_to_next(builder, ip)?;
+            None
+        };
+
+        builder.switch_to_block(error_block);
+        builder.seal_block(error_block);
+        if let Some(done) = done {
+            // The call halted, or returned an Err, which is its result.
+            let call = builder
+                .ins()
+                .call(self.helper_refs.call_halted, &[error_val]);
+            let halted = builder.inst_results(call)[0];
+            let halt_block = builder.create_block();
+            builder
+                .ins()
+                .brif(halted, halt_block, &[], done, &[error_val.into()]);
+            builder.switch_to_block(halt_block);
+            builder.seal_block(halt_block);
+            self.emit_exit(builder, error_val);
+        } else {
+            let result = match err_use {
+                NumericErrUse::Consumed(consumer) => {
+                    emit_consume_err(builder, &self.helper_refs, error_val, consumer)
+                }
+                _ => error_val,
+            };
+            self.emit_exit(builder, result);
+        }
+
+        // An argument of another type than the parameter: this call goes
+        // through the VM. Both ways define `dest`, from the same state.
+        if let Some(other_block) = through_vm {
+            let kinds = self.register_kinds.clone();
+            let baked = self.compile_time_owned.clone();
+            builder.switch_to_block(other_block);
+            builder.seal_block(other_block);
+            let halt_block = self.emit_vm_callback(
+                builder,
+                Some(ip),
+                dest,
+                self.function_id,
+                args_start,
+                args_count,
+                instructions,
+            )?;
+            self.jump_to_next(builder, ip)?;
+            if let Some(halt_block) = halt_block {
+                self.emit_halt_return(builder, halt_block);
+            }
+            self.register_kinds = kinds;
+            self.compile_time_owned = baked;
+        }
+
+        if let Some(done) = done {
+            builder.switch_to_block(done);
+            builder.seal_block(done);
+            let result = builder.block_params(done)[0];
+            self.define_register(builder, dest, RawKind::OwnedVal, result)?;
+            self.jump_to_next(builder, ip)?;
         }
         Ok(())
     }
 
-    /// Handle the error block from a self-recursive call, whose raw result
-    /// can't hold the Err it returned: return the Err when the caller returns
-    /// the result anyway, else halt as the interpreter does where a result
-    /// is consumed (see `hot_jit_consume_err`). A raw self-call returns an Err
-    /// only for a numeric op's overflow or zero divisor, or a halt.
-    fn handle_recursive_call_error(
+    /// Call the compiled function itself with the arguments at `args_start`,
+    /// or the values prepared for them. Leaves the builder where the call
+    /// returned a result, and gives it with the block for a call that didn't
+    /// and the status word it left.
+    fn emit_native_self_call(
         &self,
         builder: &mut FunctionBuilder<'_>,
-        error_block: cranelift_codegen::ir::Block,
-        error_val: cranelift_codegen::ir::Value,
-        err_use: NumericErrUse,
-    ) {
-        builder.switch_to_block(error_block);
-        builder.seal_block(error_block);
-        let result = match err_use {
-            NumericErrUse::Returned => error_val,
-            NumericErrUse::Consumed(consumer) => {
-                emit_consume_err(builder, &self.helper_refs, error_val, consumer)
+        args_start: u32,
+        prepared: &[Option<cranelift_codegen::ir::Value>],
+        ret_kind: JitValueKind,
+    ) -> Result<
+        (
+            cranelift_codegen::ir::Value,
+            cranelift_codegen::ir::Block,
+            cranelift_codegen::ir::Value,
+        ),
+        String,
+    > {
+        let slot = builder.create_sized_stack_slot(StackSlotData::new(
+            StackSlotKind::ExplicitSlot,
+            self.arg_layout.size as u32,
+            3,
+        ));
+        for (idx, tag) in self.signature.args.iter().enumerate() {
+            let offset = self.arg_layout.offset(idx)? as i32;
+            let raw = match prepared[idx] {
+                Some(value) => value,
+                None => self.reg_value(builder, args_start + idx as u32)?,
+            };
+            match tag.raw_kind() {
+                Some(RawKind::Dec) => {
+                    let dst = builder.ins().stack_addr(self.ptr_ty, slot, offset);
+                    builder.ins().call(self.helper_refs.copy_dec, &[raw, dst]);
+                }
+                Some(RawKind::Null) => {
+                    let zero = builder.ins().iconst(types::I64, 0);
+                    builder.ins().stack_store(self.ptr_ty, zero, slot, offset);
+                }
+                _ => {
+                    builder.ins().stack_store(self.ptr_ty, raw, slot, offset);
+                }
             }
-            _ => emit_consume_err(builder, &self.helper_refs, error_val, Consumer::Op),
+        }
+        let arg_ptr = builder.ins().stack_addr(self.ptr_ty, slot, 0);
+        let result_slot = builder.create_sized_stack_slot(StackSlotData::new(
+            StackSlotKind::ExplicitSlot,
+            AbiLayout::for_result(ret_kind).size as u32,
+            3,
+        ));
+        let result_ptr = builder.ins().stack_addr(self.ptr_ty, result_slot, 0);
+        let next_depth = builder.ins().iadd_imm_s(self.call_frame.depth, 1);
+        let call = builder.ins().call(
+            self.self_func_ref,
+            &[arg_ptr, result_ptr, next_depth, self.call_frame.stack_limit],
+        );
+        let status = builder.inst_results(call)[0];
+        let error_block = builder.create_block();
+        let ok_block = builder.create_block();
+        builder.ins().brif(status, error_block, &[], ok_block, &[]);
+        builder.switch_to_block(ok_block);
+        builder.seal_block(ok_block);
+        let result = if ret_kind == JitValueKind::Dec {
+            let dec_ptr = self.dec_slot(builder);
+            builder
+                .ins()
+                .call(self.helper_refs.copy_dec, &[result_ptr, dec_ptr]);
+            dec_ptr
+        } else {
+            builder
+                .ins()
+                .load(types::I64, MemFlagsData::new(), result_ptr, 0)
         };
-        self.emit_cleanup_owned(builder);
-        builder.ins().return_(&[result]);
+        Ok((result, error_block, status))
     }
 
     /// Fill a comparison halt block (see `emit_halt_check`): a Result.Err
@@ -8576,8 +9465,14 @@ impl<'a> EmitCtx<'a> {
         builder.seal_block(halt_block);
         let call = builder.ins().call(self.helper_refs.failure_err, &[]);
         let err_val = builder.inst_results(call)[0];
-        self.emit_cleanup_owned_excluding(builder, excluded_registers);
-        builder.ins().return_(&[err_val]);
+        // These hold nothing on this path. Emptied rather than left out, so
+        // that the exit releases the same places as its neighbours and can
+        // share their code.
+        let empty = builder.ins().iconst(types::I64, 0);
+        for &idx in excluded_registers {
+            self.registers[idx].set(builder, empty);
+        }
+        self.emit_exit(builder, err_val);
     }
 
     /// Finish the exits a numeric op left: return the failure of a halt, or
@@ -8590,13 +9485,39 @@ impl<'a> EmitCtx<'a> {
             builder.switch_to_block(block);
             builder.seal_block(block);
             let value = builder.use_var(value);
-            self.emit_cleanup_owned(builder);
-            builder.ins().return_(&[value]);
+            self.emit_exit(builder, value);
         }
     }
 
     /// How the result of the numeric op at `ip` is used (see `numeric_err`).
     fn numeric_err_use(&self, instructions: &[Instruction], ip: usize, dest: u32) -> NumericErrUse {
+        self.err_use(instructions, ip, dest, None)
+    }
+
+    /// How the result of the self call at `ip` is used.
+    ///
+    /// In a body that only computes, a later self call on the way to where the
+    /// result is consumed doesn't count as another use, or `add(fib(sub(n, 1)),
+    /// fib(sub(n, 2)))` would need the first result boxed. Nothing else that
+    /// call does can be observed: both ways the run halts, with this Err rather
+    /// than one the later call would have halted on first.
+    fn self_call_err_use(
+        &self,
+        instructions: &[Instruction],
+        ip: usize,
+        dest: u32,
+    ) -> NumericErrUse {
+        let quiet = self.only_computes.then_some(self.function_id);
+        self.err_use(instructions, ip, dest, quiet)
+    }
+
+    fn err_use(
+        &self,
+        instructions: &[Instruction],
+        ip: usize,
+        dest: u32,
+        quiet_callee: Option<FunctionId>,
+    ) -> NumericErrUse {
         // Under an error capture, a consumed Err doesn't halt.
         if self.error_capture_active {
             return NumericErrUse::Kept;
@@ -8620,6 +9541,7 @@ impl<'a> EmitCtx<'a> {
                 plain_register: &plain_register,
                 plain_local: &plain_local,
                 resolve_call: &resolve_call,
+                quiet_callee,
             },
             ip,
             dest,
@@ -8682,54 +9604,72 @@ impl<'a> EmitCtx<'a> {
         Ok(Some((error_block, raw)))
     }
 
-    /// Drop all owned registers and locals. Used for cleanup before return/error paths.
-    fn emit_cleanup_owned(&self, builder: &mut FunctionBuilder<'_>) {
-        self.emit_cleanup_owned_excluding(builder, &[]);
+    /// Leave the compiled function with `result`, its status word, after
+    /// releasing everything the code holds here.
+    fn emit_exit(&self, builder: &mut FunctionBuilder<'_>, result: cranelift_codegen::ir::Value) {
+        let held = self.held_places();
+        if let Some(exits) = &self.frame.exits {
+            exits
+                .borrow_mut()
+                .leave(builder, &self.helper_refs, &held, result);
+            return;
+        }
+        self.frame.releases_inline(held.len());
+        for place in held {
+            drop_owned_var(builder, &self.helper_refs, place);
+        }
+        builder.ins().return_(&[result]);
     }
 
-    fn emit_cleanup_owned_excluding(
-        &self,
-        builder: &mut FunctionBuilder<'_>,
-        excluded_registers: &[usize],
-    ) {
-        for (idx, existing_kind) in self.register_kinds.iter().enumerate() {
-            if *existing_kind == Some(RawKind::OwnedVal)
-                && !self.compile_time_owned.contains(&idx)
-                && !excluded_registers.contains(&idx)
-            {
-                drop_owned_var(builder, &self.helper_refs, self.registers[idx]);
-            }
-        }
-        for var in self.owned_local_vars() {
-            drop_owned_var(builder, &self.helper_refs, var);
-        }
-        for &var in &self.open_accumulators {
-            drop_owned_var(builder, &self.helper_refs, var);
-        }
+    /// The registers that hold a value of the code's own here.
+    fn owned_registers(&self) -> impl Iterator<Item = usize> + '_ {
+        self.register_kinds
+            .iter()
+            .enumerate()
+            .filter(|&(idx, kind)| {
+                *kind == Some(RawKind::OwnedVal) && !self.compile_time_owned.contains(&idx)
+            })
+            .map(|(idx, _)| idx)
     }
 
-    /// The variables of every owned binding live here: those in scope, and
-    /// those of enclosing scopes that an inner binding of the same name
-    /// hides.
-    fn owned_local_vars(&self) -> Vec<Variable> {
-        let mut vars = Vec::new();
-        for scope in self.scope_snapshots.iter().chain([&self.locals]) {
-            for &(var, kind) in scope.values() {
-                if kind == RawKind::OwnedVal && !vars.contains(&var) {
-                    vars.push(var);
-                }
-            }
-        }
-        vars
+    /// Every place the code owns a value in here, or holds nothing: owned
+    /// registers, the bindings in scope and those of enclosing scopes that an
+    /// inner binding of the same name hides, open accumulators, and for an
+    /// inlined argument, what the body around it holds.
+    fn held_places(&self) -> Vec<Place> {
+        let mut seen = AHashSet::new();
+        self.owned_registers()
+            .map(|idx| self.registers[idx])
+            .chain(self.owned_local_places())
+            .chain(self.open_accumulators.iter().copied())
+            .chain(self.outer_held.iter().copied())
+            .filter(|&place| seen.insert(place))
+            .collect()
+    }
+
+    fn owned_local_places(&self) -> impl Iterator<Item = Place> + '_ {
+        self.scope_snapshots
+            .iter()
+            .chain([&self.locals])
+            .flat_map(|scope| scope.values())
+            .filter(|(_, kind)| *kind == RawKind::OwnedVal)
+            .map(|&(place, _)| place)
     }
 
     /// Whether `var`, the variable `name` is bound to, belongs to an
     /// enclosing scope rather than the current one.
-    fn binding_from_enclosing_scope(&self, name: &str, var: Variable) -> bool {
+    fn binding_from_enclosing_scope(&self, name: &str, var: Place) -> bool {
         self.scope_snapshots
             .last()
             .and_then(|outer| outer.get(name))
             .is_some_and(|&(outer_var, _)| outer_var == var)
+    }
+
+    /// Release the owned registers of an inlined argument, which ends here.
+    fn emit_drop_registers(&self, builder: &mut FunctionBuilder<'_>) {
+        for idx in self.owned_registers() {
+            drop_owned_var(builder, &self.helper_refs, self.registers[idx]);
+        }
     }
 
     /// Release the owned bindings made since `outer` was saved, which go out
@@ -8737,7 +9677,7 @@ impl<'a> EmitCtx<'a> {
     fn emit_drop_scope_locals(
         &self,
         builder: &mut FunctionBuilder<'_>,
-        outer: &AHashMap<String, (Variable, RawKind)>,
+        outer: &AHashMap<String, (Place, RawKind)>,
     ) {
         for (name, &(var, kind)) in &self.locals {
             if kind == RawKind::OwnedVal
@@ -8747,6 +9687,17 @@ impl<'a> EmitCtx<'a> {
             {
                 drop_owned_var(builder, &self.helper_refs, var);
             }
+        }
+    }
+
+    /// Jump back for a self tail call in a body that shares its exits, whose
+    /// arguments are staged. What this iteration owns is released on the way,
+    /// and every place that owns a value starts the next one as null.
+    fn emit_repeat(&self, builder: &mut FunctionBuilder<'_>, params: &[(Place, RawKind)]) {
+        let mut held = self.held_places();
+        held.retain(|place| !params.iter().any(|(param, _)| param == place));
+        if let Some(exits) = &self.frame.exits {
+            exits.borrow_mut().repeat(builder, &self.helper_refs, &held);
         }
     }
 
@@ -8760,7 +9711,7 @@ impl<'a> EmitCtx<'a> {
         &self,
         builder: &mut FunctionBuilder<'_>,
         active_flows: &[ActiveFlowState],
-        param_locals: &[(Variable, RawKind)],
+        param_locals: &[(Place, RawKind)],
     ) -> Result<(), String> {
         let mut open_results = Vec::new();
         for flow in active_flows {
@@ -8768,25 +9719,21 @@ impl<'a> EmitCtx<'a> {
                 open_results.push(self.remap_reg(reg)?);
             }
         }
-        let mut dropped = Vec::new();
-        for (idx, kind) in self.register_kinds.iter().enumerate() {
-            if *kind == Some(RawKind::OwnedVal)
-                && !self.compile_time_owned.contains(&idx)
-                && !open_results.contains(&idx)
-            {
-                dropped.push(self.registers[idx]);
-            }
-        }
-        for var in self.owned_local_vars() {
-            if !param_locals.iter().any(|&(param, _)| param == var) {
-                dropped.push(var);
-            }
-        }
-        dropped.extend_from_slice(&self.open_accumulators);
+        let mut seen = AHashSet::new();
+        let dropped: Vec<Place> = self
+            .owned_registers()
+            .filter(|idx| !open_results.contains(idx))
+            .map(|idx| self.registers[idx])
+            .chain(self.owned_local_places())
+            .chain(self.open_accumulators.iter().copied())
+            .filter(|&place| {
+                !param_locals.iter().any(|&(param, _)| param == place) && seen.insert(place)
+            })
+            .collect();
         let null = builder.ins().iconst(types::I64, 0);
         for var in dropped {
             drop_owned_var(builder, &self.helper_refs, var);
-            builder.def_var(var, null);
+            var.set(builder, null);
         }
         // Every other register starts the next iteration null too, as it
         // starts a call. One may still hold a pointer it no longer owns: a
@@ -8799,7 +9746,7 @@ impl<'a> EmitCtx<'a> {
                 && !self.compile_time_owned.contains(&idx)
                 && !open_results.contains(&idx);
             if !owned_here {
-                builder.def_var(var, null);
+                var.set(builder, null);
             }
         }
         Ok(())
@@ -8919,7 +9866,7 @@ impl<'a> EmitCtx<'a> {
                             let owned = if let Some(&(var, kind)) =
                                 self.locals.get(var_name.as_str())
                             {
-                                let raw = builder.use_var(var);
+                                let raw = var.get(builder);
                                 if kind == RawKind::OwnedVal {
                                     // The local keeps the value alive across
                                     // the call; the helper clones what it
@@ -9031,12 +9978,10 @@ impl<'a> EmitCtx<'a> {
                         ));
                     }
                 };
-                self.define_register(builder, *dest, kind, value)?;
-                if kind == RawKind::OwnedVal
-                    && !made_at_run_time
-                    && let Ok(idx) = self.remap_reg(*dest)
-                {
-                    self.compile_time_owned.insert(idx);
+                if kind == RawKind::OwnedVal && !made_at_run_time {
+                    self.define_baked(builder, *dest, value)?;
+                } else {
+                    self.define_register(builder, *dest, kind, value)?;
                 }
                 self.jump_to_next(builder, ip)?;
                 Ok(EmitResult::Handled)
@@ -9044,13 +9989,13 @@ impl<'a> EmitCtx<'a> {
             Instruction::LoadVar { dest, var_name } => {
                 let name = constant_string(self.program, *var_name)?;
                 if let Some(&(var, kind)) = self.locals.get(name) {
-                    let mut value = builder.use_var(var);
+                    let mut value = var.get(builder);
                     if kind == RawKind::OwnedVal {
                         if self.move_flags(ip) & crate::lang::moves::flag::VAR != 0 {
                             // The binding's last read: the register takes its
                             // handle, and the binding holds nothing after.
                             let zero = builder.ins().iconst(types::I64, 0);
-                            builder.def_var(var, zero);
+                            var.set(builder, zero);
                         } else {
                             value = clone_owned_raw(builder, &self.helper_refs, value);
                         }
@@ -9087,10 +10032,7 @@ impl<'a> EmitCtx<'a> {
                     name.to_string(),
                 ));
                 let value = builder.ins().iconst(types::I64, val);
-                self.define_register(builder, *dest, RawKind::OwnedVal, value)?;
-                if let Ok(idx) = self.remap_reg(*dest) {
-                    self.compile_time_owned.insert(idx);
-                }
+                self.define_baked(builder, *dest, value)?;
                 self.jump_to_next(builder, ip)?;
                 Ok(EmitResult::Handled)
             }
@@ -9112,7 +10054,16 @@ impl<'a> EmitCtx<'a> {
                 let kind = self.register_kind(*value)?;
                 let mut raw = self.reg_value(builder, *value)?;
                 if kind == RawKind::OwnedVal {
-                    raw = clone_owned_raw(builder, &self.helper_refs, raw);
+                    if self.move_flags(ip) & crate::lang::moves::flag::FIRST != 0
+                        && self.owns_register(*value)
+                    {
+                        // The register is dead after this: the binding takes
+                        // its handle. A second one would make the next write
+                        // to a collection it holds copy it.
+                        self.clear_register(builder, *value)?;
+                    } else {
+                        raw = clone_owned_raw(builder, &self.helper_refs, raw);
+                    }
                 }
                 match self.locals.get(&name).copied() {
                     // Rebinding a name of this scope replaces its value.
@@ -9120,20 +10071,23 @@ impl<'a> EmitCtx<'a> {
                         if !self.binding_from_enclosing_scope(&name, var) =>
                     {
                         if existing_kind != kind {
-                            return Err(format!("JIT local '{}' changes type", name));
+                            return Err(kind_bailout(format!("local '{name}' changes type")));
                         }
                         if existing_kind == RawKind::OwnedVal {
                             drop_owned_var(builder, &self.helper_refs, var);
                         }
-                        builder.def_var(var, raw);
+                        var.set(builder, raw);
                     }
                     // A new name, or one an enclosing scope binds: a binding
                     // in a branch, an arm or a block gets a variable of its
                     // own, as the interpreter binds it in the inner scope,
                     // so the outer value is back once the scope ends.
                     _ => {
-                        let var = builder.declare_var(types::I64);
-                        builder.def_var(var, raw);
+                        let var = self.frame.place(builder);
+                        var.set(builder, raw);
+                        if kind == RawKind::OwnedVal {
+                            self.frame.owns(var);
+                        }
                         self.locals.insert(name, (var, kind));
                     }
                 }
@@ -9560,7 +10514,7 @@ impl<'a> EmitCtx<'a> {
                 args,
             } => {
                 let fn_kind = register_kind(&self.remap, &self.register_kinds, *function)?;
-                let fn_raw = builder.use_var(self.registers[remap_reg(&self.remap, *function)?]);
+                let fn_raw = self.registers[remap_reg(&self.remap, *function)?].get(builder);
                 let fn_val = if fn_kind == RawKind::OwnedVal {
                     fn_raw
                 } else {
@@ -9586,7 +10540,7 @@ impl<'a> EmitCtx<'a> {
                 // A freshly built fn vec is a temporary; call_lib only borrows
                 // it, so it must be released after the call.
                 let fn_temp = (fn_kind != RawKind::OwnedVal).then_some(fn_val);
-                let args_raw = builder.use_var(self.registers[remap_reg(&self.remap, *args)?]);
+                let args_raw = self.registers[remap_reg(&self.remap, *args)?].get(builder);
                 // An argument Vec nothing reads again goes to the callee, so
                 // a writer among the natives can write its collection in place.
                 let give_args = self.move_flags(ip) & crate::lang::moves::flag::SECOND != 0
@@ -9766,7 +10720,7 @@ impl<'a> EmitCtx<'a> {
             } => {
                 let name = constant_string(self.program, *var_name)?;
                 if let Some(&(var, kind)) = self.locals.get(name) {
-                    let mut value = builder.use_var(var);
+                    let mut value = var.get(builder);
                     if kind == RawKind::OwnedVal {
                         value = clone_owned_raw(builder, &self.helper_refs, value);
                     }
@@ -9788,11 +10742,13 @@ impl<'a> EmitCtx<'a> {
                         _ => baked_owned_val(Val::Null),
                     };
                     let default_raw = builder.ins().iconst(types::I64, default_val);
-                    let result = builder.ins().select(is_found, resolved, default_raw);
+                    // The register owns what it gets: the value found, or a
+                    // reference of its own to the default.
+                    let none = builder.ins().iconst(types::I64, 0);
+                    let fallback = builder.ins().select(is_found, none, default_raw);
+                    let fallback = clone_owned_raw(builder, &self.helper_refs, fallback);
+                    let result = builder.ins().bor(resolved, fallback);
                     self.define_register(builder, *dest, RawKind::OwnedVal, result)?;
-                    if let Ok(idx) = self.remap_reg(*dest) {
-                        self.compile_time_owned.insert(idx);
-                    }
                 }
                 self.jump_to_next(builder, ip)?;
                 Ok(EmitResult::Handled)
@@ -9810,10 +10766,7 @@ impl<'a> EmitCtx<'a> {
                     _ => baked_owned_val(Val::Null),
                 };
                 let value = builder.ins().iconst(types::I64, val);
-                self.define_register(builder, *dest, RawKind::OwnedVal, value)?;
-                if let Ok(idx) = self.remap_reg(*dest) {
-                    self.compile_time_owned.insert(idx);
-                }
+                self.define_baked(builder, *dest, value)?;
                 self.jump_to_next(builder, ip)?;
                 Ok(EmitResult::Handled)
             }
@@ -10308,8 +11261,7 @@ impl<'a> EmitCtx<'a> {
 
                     builder.switch_to_block(error_block);
                     builder.seal_block(error_block);
-                    self.emit_cleanup_owned(builder);
-                    builder.ins().return_(&[result]);
+                    self.emit_exit(builder, result);
 
                     builder.switch_to_block(ok_block);
                     builder.seal_block(ok_block);
@@ -10368,7 +11320,7 @@ impl<'a> EmitCtx<'a> {
                     .iconst(types::I64, baked_owned_val(spec_val.clone()));
                 let mask_raw = builder.ins().iconst(types::I64, i64::from(*mask));
                 let each_raw = builder.ins().iconst(types::I64, i64::from(*each));
-                let value = builder.use_var(var);
+                let value = var.get(builder);
                 let call = builder.ins().call(
                     self.helper_refs.check_param,
                     &[value, spec_raw, mask_raw, each_raw],
@@ -10395,13 +11347,12 @@ impl<'a> EmitCtx<'a> {
 
                 builder.switch_to_block(error_block);
                 builder.seal_block(error_block);
-                self.emit_cleanup_owned(builder);
-                builder.ins().return_(&[result]);
+                self.emit_exit(builder, result);
 
                 builder.switch_to_block(converted_block);
                 builder.seal_block(converted_block);
                 drop_owned_var(builder, &self.helper_refs, var);
-                builder.def_var(var, result);
+                var.set(builder, result);
                 builder.ins().jump(next, &[]);
 
                 self.emit_halt_return(builder, halt_block);
@@ -10432,8 +11383,9 @@ fn build_supported_body(
     ptr_ty: Type,
     self_func_ref: FuncRef,
     helper_refs: JitHelperRefs,
-    expected_return_kind: Option<JitValueKind>,
+    prediction: ReturnPrediction,
     call_scope: CallScope<'_>,
+    share_exits: bool,
 ) -> Result<JitValueKind, String> {
     let instructions = &function_info.instructions;
     if instructions.is_empty() {
@@ -10455,14 +11407,22 @@ fn build_supported_body(
     builder.switch_to_block(entry_block);
     builder.seal_block(entry_block);
 
-    let zero = builder.ins().iconst(types::I64, 0);
+    let frame = Rc::new(Frame {
+        exits: share_exits.then(|| RefCell::new(SharedExits::new(builder))),
+        inline_releases: Cell::new(0),
+    });
     let mut registers = Vec::with_capacity(register_count);
     let register_kinds = vec![None; register_count];
-
-    for _ in 0..register_count {
-        let var = builder.declare_var(types::I64);
-        builder.def_var(var, zero);
-        registers.push(var);
+    if share_exits {
+        // The body's start gives those that own a value their null.
+        registers.extend((0..register_count).map(|_| frame.place(builder)));
+    } else {
+        let zero = builder.ins().iconst(types::I64, 0);
+        for _ in 0..register_count {
+            let place = frame.place(builder);
+            place.set(builder, zero);
+            registers.push(place);
+        }
     }
 
     let arg_ptr = builder.block_params(entry_block)[0];
@@ -10472,8 +11432,8 @@ fn build_supported_body(
         stack_limit: builder.block_params(entry_block)[3],
     };
     let arg_layout = AbiLayout::for_args(&signature.args)?;
-    let mut locals: AHashMap<String, (Variable, RawKind)> = AHashMap::new();
-    let mut param_locals: Vec<(Variable, RawKind)> =
+    let mut locals: AHashMap<String, (Place, RawKind)> = AHashMap::new();
+    let mut param_locals: Vec<(Place, RawKind)> =
         Vec::with_capacity(function_info.param_names.len());
     for (idx, param_name) in function_info.param_names.iter().enumerate() {
         let tag = signature
@@ -10483,7 +11443,7 @@ fn build_supported_body(
         let kind = tag
             .raw_kind()
             .ok_or_else(|| format!("Unsupported parameter type for JIT: {:?}", tag))?;
-        let var = builder.declare_var(types::I64);
+        let var = frame.place(builder);
         let offset = arg_layout.offset(idx)? as i64;
         let value = match kind {
             RawKind::Int | RawKind::Bool => {
@@ -10514,7 +11474,7 @@ fn build_supported_body(
                 return Err("Internal JIT token parameters are not supported".to_string());
             }
         };
-        builder.def_var(var, value);
+        var.set(builder, value);
         locals.insert(param_name.clone(), (var, kind));
         param_locals.push((var, kind));
     }
@@ -10527,7 +11487,7 @@ fn build_supported_body(
         self_func_ref,
         helper_refs,
         arg_layout,
-        expected_return_kind,
+        expected_return_kind: prediction.kind,
         blocks,
         remap,
         registers,
@@ -10537,6 +11497,9 @@ fn build_supported_body(
         thunk_registry: AHashMap::new(),
         scope_snapshots: Vec::new(),
         open_accumulators: Vec::new(),
+        outer_held: Vec::new(),
+        frame: Rc::clone(&frame),
+        only_computes: only_computes(program, function_id, function_info, call_scope),
         error_capture_active: false,
         relies_on_expected_return: false,
         function_body: true,
@@ -10613,7 +11576,24 @@ fn build_supported_body(
     // on entry: polling on every entry cost a third of a recursive call.
     let initial_budget = builder.ins().iconst(types::I32, 1023);
     builder.def_var(cancel_budget, initial_budget);
+    // Where each run of the body starts: the call's, and one per iteration of
+    // a self tail call's loop.
+    let start_block = if share_exits {
+        let start_block = builder.create_block();
+        builder.ins().jump(start_block, &[]);
+        builder.switch_to_block(start_block);
+        start_block
+    } else {
+        ctx.blocks[0]
+    };
     builder.ins().jump(ctx.blocks[0], &[]);
+    // In a body that shares its exits, where a self tail call leaves the
+    // parameters of the next iteration while the last one's are released.
+    let next_params: Vec<Place> = param_locals
+        .iter()
+        .filter(|_| share_exits)
+        .map(|_| frame.place(builder))
+        .collect();
 
     let mut active_flows: Vec<ActiveFlowState> = Vec::new();
     let mut return_kind: Option<JitValueKind> = None;
@@ -10625,6 +11605,7 @@ fn build_supported_body(
     let mut open_fused_run: Option<OpenFusedRun> = None;
 
     for (ip, instruction) in instructions.iter().enumerate() {
+        frame.check_inline_releases()?;
         if let Some(run) = open_fused_run.take_if(|run| run.resume_ip == ip) {
             ctx.finish_fused_run(builder, run)?;
         }
@@ -10755,8 +11736,9 @@ fn build_supported_body(
                     FlowResultModifier::Map | FlowResultModifier::Vec
                 ) {
                     let init = emit_empty_accumulator(builder, &ctx.helper_refs, result_modifier);
-                    let var = builder.declare_var(types::I64);
-                    builder.def_var(var, init);
+                    let var = ctx.frame.place(builder);
+                    var.set(builder, init);
+                    ctx.frame.owns(var);
                     ctx.open_accumulators.push(var);
                     Some(var)
                 } else {
@@ -10768,34 +11750,31 @@ fn build_supported_body(
                 } else {
                     None
                 };
-                // For single-result flows (`One` modifier), all branches store
-                // into one shared register. If those branches produce different
-                // JIT kinds, the register must be forced to a uniform `OwnedVal`
-                // to avoid reinterpreting a raw scalar as an `Arc<Val>` pointer.
-                // Accumulator flows (Map/Vec) already box every branch result.
+                // The arms of a flow that gives one result all store it in one
+                // register, which has to hold one kind. A collecting flow
+                // boxes every arm's result already.
                 let force_owned_result = accumulator_var.is_none()
-                    && matches!(
-                        flow_type,
-                        FlowType::Cond | FlowType::Match | FlowType::Serial
-                    )
-                    && {
-                        let mut seed: AHashMap<u32, RawKind> = AHashMap::new();
-                        for (&reg, &idx) in ctx.remap.iter() {
-                            if let Some(kind) = ctx.register_kinds[idx] {
-                                seed.insert(reg, kind);
-                            }
-                        }
-                        flow_branches_have_mixed_kinds(
-                            instructions,
-                            program,
+                    && flow_type != FlowType::Pipe
+                    && (prediction.box_flows
+                        || flow_needs_owned_result(
+                            &FlowScan {
+                                instructions,
+                                program,
+                                registers: ctx
+                                    .remap
+                                    .iter()
+                                    .filter_map(|(&reg, &idx)| {
+                                        ctx.register_kinds[idx].map(|kind| (reg, kind))
+                                    })
+                                    .collect(),
+                                locals: &ctx.locals,
+                                function_id,
+                                self_call: ctx.expected_return_kind.map(JitValueKind::raw_kind),
+                                params: &param_locals,
+                            },
                             ip,
                             end_ip,
-                            &seed,
-                            &ctx.locals,
-                            ctx.expected_return_kind
-                                .map(|kind| (ctx.function_id, kind.raw_kind())),
-                        )
-                    };
+                        ));
                 active_flows.push(ActiveFlowState {
                     flow_type,
                     result_modifier,
@@ -10809,8 +11788,8 @@ fn build_supported_body(
                     pipe_steps: 0,
                     force_owned_result,
                     unmatched_is_null: accumulator_var.is_none()
-                        && matches!(flow_type, FlowType::Cond | FlowType::Match)
                         && flow_can_end_unmatched(instructions, program, ip, end_ip),
+                    tail_called: false,
                 });
                 // A traced inline flow is a call record of its own, and the
                 // flow of the calls made in it, as in the interpreter.
@@ -10836,6 +11815,7 @@ fn build_supported_body(
                 let Some(flow) = active_flows.last_mut() else {
                     return Err("JIT CondBranchStart without active flow".to_string());
                 };
+                flow.tail_called = false;
                 if flow.flow_header_regs.is_empty() && flow.merged_result_kind.is_none() {
                     for (idx, k) in ctx.register_kinds.iter().enumerate() {
                         if k.is_some() && !flow.pre_flow_owned.contains(&idx) {
@@ -10881,12 +11861,13 @@ fn build_supported_body(
                     let none = builder.ins().iconst(types::I64, 0);
                     builder.ins().call(ctx.helper_refs.flow_branch, &[none]);
                 }
-                let kind_opt = ctx.register_kinds[ctx.remap_reg(*result)?];
-                if kind_opt.is_none() {
+                // Nothing gets here after a tail call: it jumped back, or
+                // stored its result and went to the flow's end.
+                if mem::take(&mut flow.tail_called) {
                     ctx.jump_to_next(builder, ip)?;
                     continue;
                 }
-                let mut kind = kind_opt.unwrap();
+                let mut kind = ctx.register_kind(*result)?;
                 let mut raw = ctx.reg_value(builder, *result)?;
 
                 if let Some(acc_var) = flow.accumulator_var {
@@ -10951,9 +11932,9 @@ fn build_supported_body(
                             // now. The prescan missed the mix, so decline the
                             // function rather than read that value as owned.
                             if existing != RawKind::OwnedVal {
-                                return Err(format!(
-                                    "JIT flow branches mix {existing:?} and {kind:?} results"
-                                ));
+                                return Err(kind_bailout(format!(
+                                    "flow arms mix {existing:?} and {kind:?} results"
+                                )));
                             }
                             raw = promote_to_owned(builder, &ctx.helper_refs, kind, raw)?;
                             kind = RawKind::OwnedVal;
@@ -11020,7 +12001,7 @@ fn build_supported_body(
                     // The flow's result takes over the accumulator's
                     // collection.
                     ctx.open_accumulators.retain(|&var| var != acc_var);
-                    let acc_val = builder.use_var(acc_var);
+                    let acc_val = acc_var.get(builder);
                     ctx.define_register(builder, *dest, RawKind::OwnedVal, acc_val)?;
                 } else if let Some(pipe_reg) = flow.last_pipe_reg {
                     let kind = ctx.register_kind(pipe_reg)?;
@@ -11033,15 +12014,23 @@ fn build_supported_body(
                     let result_reg = flow.result_reg.ok_or_else(|| {
                         "JIT flow result register was not initialized".to_string()
                     })?;
-                    let kind = flow
-                        .merged_result_kind
-                        .unwrap_or(ctx.register_kind(result_reg)?);
+                    let kind = match flow.merged_result_kind {
+                        Some(kind) => kind,
+                        None => ctx.register_kind(result_reg)?,
+                    };
+                    if flow.unmatched_is_null && !matches!(kind, RawKind::OwnedVal | RawKind::Null)
+                    {
+                        // The register can't say that no arm ran.
+                        return Err(kind_bailout(format!(
+                            "a flow of {kind:?} arms can end with none taken"
+                        )));
+                    }
                     if flow.unmatched_is_null && kind == RawKind::OwnedVal {
                         // No owned value is 0, so a 0 here is the register's
                         // initial Null: no arm stored a result.
                         let result_idx = ctx.remap_reg(result_reg)?;
                         let slot = ctx.registers[result_idx];
-                        let current = builder.use_var(slot);
+                        let current = slot.get(builder);
                         let unmatched_block = builder.create_block();
                         let matched_block = builder.create_block();
                         let is_unmatched = builder.ins().icmp_imm_s(
@@ -11057,7 +12046,7 @@ fn build_supported_body(
                         let null = builder.ins().iconst(types::I64, 0);
                         let boxed_null =
                             promote_to_owned(builder, &ctx.helper_refs, RawKind::Null, null)?;
-                        builder.def_var(slot, boxed_null);
+                        slot.set(builder, boxed_null);
                         builder.ins().jump(matched_block, &[]);
                         builder.switch_to_block(matched_block);
                         builder.seal_block(matched_block);
@@ -11095,235 +12084,69 @@ fn build_supported_body(
                 if *called_function_id != function_id {
                     return Err("JIT only supports self tail calls".to_string());
                 }
+                if let Some(flow) = active_flows.last_mut() {
+                    flow.tail_called = true;
+                }
                 if usize::from(*args_count) != param_locals.len() {
                     return Err("JIT tail-call arity mismatch".to_string());
                 }
 
-                // An owned argument for a parameter the loop holds raw (an
-                // Int, Bool, Dec or Null), such as a numeric op's result or a
-                // field kept as a value, is prepared here as the interpreter's
-                // call would, so the loop goes on instead of nesting a call
-                // per iteration. Any other kind mismatch calls through the VM.
-                let mut kind_mismatch = false;
-                let mut owned_raws = Vec::new();
-                for (idx, &(_, param_kind)) in param_locals
-                    .iter()
-                    .enumerate()
-                    .take(usize::from(*args_count))
-                {
-                    let reg = *args_start + idx as u32;
-                    let actual_kind = ctx.register_kind(reg)?;
-                    if actual_kind == param_kind {
-                        continue;
-                    }
-                    // A `Result` parameter takes its argument as it is, an
-                    // Err included: preparing it here would consume the
-                    // Result and halt on an Err the function means to
-                    // inspect. The call through the VM passes it intact.
-                    let takes_result = program
-                        .result_params
-                        .get(&function_id)
-                        .is_some_and(|flags| flags.get(idx).copied().unwrap_or(false));
-                    if actual_kind == RawKind::OwnedVal
-                        && matches!(
-                            param_kind,
-                            RawKind::Int | RawKind::Bool | RawKind::Dec | RawKind::Null
-                        )
-                        && !ctx.error_capture_active
-                        && !takes_result
-                    {
-                        owned_raws.push(idx);
-                        continue;
-                    }
-                    kind_mismatch = true;
-                    break;
-                }
-                if kind_mismatch {
+                // Every argument is prepared as the interpreter's call
+                // prepares it, and an owned one for a parameter the loop holds
+                // raw (an Int, Bool, Dec or Null), such as a numeric op's
+                // result or a field kept as a value, is unboxed, so the loop
+                // goes on instead of nesting a call per iteration. What the
+                // loop can't hold calls through the VM.
+                let Some(args) = ctx.fit_self_call_args(*args_start)? else {
                     emit_tail_call_through_vm(
                         &mut ctx,
                         builder,
-                        &active_flows,
+                        &mut active_flows,
                         function_id,
                         *args_start,
                         *args_count,
                         instructions,
                     )?;
                     continue;
-                }
+                };
+                let (prepared, through_vm) =
+                    ctx.prepare_self_call_args(builder, *args_start, &args)?;
                 // A Dec argument is staged in a slot of this call's own, then
                 // copied into the slot its parameter reads from once every
                 // argument is staged: an argument can read a parameter whose
                 // slot another argument would otherwise overwrite first, as
                 // in `f(b, a)`.
-                let dec_slot = |builder: &mut FunctionBuilder<'_>| {
-                    let slot = builder.create_sized_stack_slot(StackSlotData::new(
-                        StackSlotKind::ExplicitSlot,
-                        mem::size_of::<D256>() as u32,
-                        3,
-                    ));
-                    builder.ins().stack_addr(ptr_ty, slot, 0)
-                };
-                // Every argument is prepared as the interpreter's call
-                // prepares it (Ok unwraps, Err halts), left to right, before
-                // any arrow runs, then the arrows run: the first Err halts
-                // whatever the arguments after it hold. An owned argument for
-                // a parameter the loop holds raw (`owned_raws`) unboxes, or
-                // goes through the VM when it holds another type. A halt, or
-                // the way through the VM, releases what earlier arguments
-                // made. Nothing is let go of before the loop's jump.
-                let mut through_vm = None;
-                let mut halts: Vec<(
-                    cranelift_codegen::ir::Block,
-                    Vec<cranelift_codegen::ir::Value>,
-                )> = Vec::new();
-                let mut unboxed = AHashMap::new();
-                let mut coerced: Vec<(usize, cranelift_codegen::ir::Value)> = Vec::new();
-                let prepared_args: Vec<usize> = param_locals
-                    .iter()
-                    .enumerate()
-                    .take(usize::from(*args_count))
-                    .filter(|&(idx, &(_, kind))| {
-                        owned_raws.contains(&idx) || kind == RawKind::OwnedVal
-                    })
-                    .map(|(idx, _)| idx)
-                    .collect();
-                let owned_args: Vec<usize> = prepared_args
-                    .iter()
-                    .copied()
-                    .filter(|idx| !owned_raws.contains(idx))
-                    .collect();
-                let fused = ctx.fused_self_call_arrow(&owned_args, prepared_args.last().copied());
-                for (idx, &(_, param_kind)) in param_locals
-                    .iter()
-                    .enumerate()
-                    .take(usize::from(*args_count))
-                {
-                    let reg = *args_start + idx as u32;
-                    let made: Vec<_> = coerced.iter().map(|&(_, value)| value).collect();
-                    if owned_raws.contains(&idx) {
-                        let raw = ctx.reg_value(builder, reg)?;
-                        let out = if param_kind == RawKind::Dec {
-                            dec_slot(builder)
-                        } else {
-                            let slot = builder.create_sized_stack_slot(StackSlotData::new(
-                                StackSlotKind::ExplicitSlot,
-                                mem::size_of::<i64>() as u32,
-                                3,
-                            ));
-                            builder.ins().stack_addr(ptr_ty, slot, 0)
-                        };
-                        let kind = builder
-                            .ins()
-                            .iconst(types::I64, helper_value_kind(param_kind));
-                        let callee = builder.ins().iconst(types::I64, i64::from(function_id));
-                        let index = builder.ins().iconst(types::I64, idx as i64);
-                        let call = builder.ins().call(
-                            ctx.helper_refs.owned_raw_arg,
-                            &[callee, index, raw, kind, out],
-                        );
-                        let status = builder.inst_results(call)[0];
-                        halts.push((emit_halt_check(builder, status), made.clone()));
-                        let other_block = *through_vm.get_or_insert_with(|| builder.create_block());
-                        // The way through the VM releases what earlier
-                        // arguments made first.
-                        let exit_block = if made.is_empty() {
-                            other_block
-                        } else {
-                            builder.create_block()
-                        };
-                        let raw_block = builder.create_block();
-                        builder.ins().brif(status, exit_block, &[], raw_block, &[]);
-                        if exit_block != other_block {
-                            builder.switch_to_block(exit_block);
-                            builder.seal_block(exit_block);
-                            for &value in &made {
-                                drop_owned_raw(builder, &ctx.helper_refs, value);
-                            }
-                            builder.ins().jump(other_block, &[]);
-                        }
-                        builder.switch_to_block(raw_block);
-                        builder.seal_block(raw_block);
-                        let value = match param_kind {
-                            RawKind::Dec => out,
-                            RawKind::Null => builder.ins().iconst(types::I64, 0),
-                            _ => builder.ins().load(types::I64, MemFlagsData::new(), out, 0),
-                        };
-                        unboxed.insert(idx, value);
-                    } else if param_kind == RawKind::OwnedVal {
-                        let raw = ctx.reg_value(builder, reg)?;
-                        let callee = builder.ins().iconst(types::I64, i64::from(function_id));
-                        let index = builder.ins().iconst(types::I64, idx as i64);
-                        let arrows = builder
-                            .ins()
-                            .iconst(types::I64, ctx.self_call_prepare_arrows(idx, fused));
-                        let call = builder.ins().call(
-                            ctx.helper_refs.self_call_owned_arg,
-                            &[callee, index, arrows, raw],
-                        );
-                        let value = builder.inst_results(call)[0];
-                        halts.push((emit_halt_check(builder, value), made));
-                        coerced.push((idx, value));
-                    }
-                }
-                ctx.emit_self_call_arg_arrows(
-                    builder,
-                    function_id,
-                    &mut coerced,
-                    &mut halts,
-                    fused,
-                );
-                for &(idx, value) in &coerced {
-                    unboxed.insert(idx, value);
-                }
                 let mut new_values = Vec::with_capacity(param_locals.len());
-                for (idx, &(param_var, param_kind)) in param_locals
-                    .iter()
-                    .enumerate()
-                    .take(usize::from(*args_count))
-                {
-                    if let Some(&value) = unboxed.get(&idx) {
+                for (idx, &(param_var, param_kind)) in param_locals.iter().enumerate() {
+                    if let Some(value) = prepared[idx] {
                         new_values.push((param_var, param_kind, value));
                         continue;
                     }
-                    let reg = *args_start + idx as u32;
-                    let raw = ctx.reg_value(builder, reg)?;
+                    let raw = ctx.reg_value(builder, *args_start + idx as u32)?;
                     let new_val = match param_kind {
-                        RawKind::OwnedVal => clone_owned_raw(builder, &ctx.helper_refs, raw),
                         RawKind::Dec => {
-                            let staged = dec_slot(builder);
+                            let staged = ctx.dec_slot(builder);
                             builder.ins().call(ctx.helper_refs.copy_dec, &[raw, staged]);
                             staged
                         }
                         RawKind::Int | RawKind::Bool | RawKind::Null => raw,
-                        RawKind::TypeTag | RawKind::StringConst => {
-                            return Err(
-                                "JIT TailCall: internal token kinds cannot be function parameters"
-                                    .to_string(),
-                            );
+                        RawKind::OwnedVal | RawKind::TypeTag | RawKind::StringConst => {
+                            return Err(format!(
+                                "JIT TailCall: no value prepared for a {param_kind:?} parameter"
+                            ));
                         }
                     };
                     new_values.push((param_var, param_kind, new_val));
                 }
 
-                // Nothing else this call made outlives the jump back.
-                ctx.emit_drop_iteration_owned(builder, &active_flows, &param_locals)?;
-                for &(param_var, param_kind, _) in &new_values {
-                    if param_kind == RawKind::OwnedVal {
-                        drop_owned_var(builder, &ctx.helper_refs, param_var);
-                    }
-                }
-
-                for (param_var, param_kind, new_val) in new_values {
-                    let new_val = if param_kind == RawKind::Dec {
-                        let param_slot = dec_slot(builder);
+                for (_, param_kind, new_val) in &mut new_values {
+                    if *param_kind == RawKind::Dec {
+                        let param_slot = ctx.dec_slot(builder);
                         builder
                             .ins()
-                            .call(ctx.helper_refs.copy_dec, &[new_val, param_slot]);
-                        param_slot
-                    } else {
-                        new_val
-                    };
-                    builder.def_var(param_var, new_val);
+                            .call(ctx.helper_refs.copy_dec, &[*new_val, param_slot]);
+                        *new_val = param_slot;
+                    }
                 }
                 if ctx.call_scope.traces_flows() {
                     let open = active_flows
@@ -11335,16 +12158,24 @@ fn build_supported_body(
                         builder.ins().call(ctx.helper_refs.flow_unwind, &[open]);
                     }
                 }
-                builder.ins().jump(ctx.blocks[0], &[]);
-                for (halt_block, earlier) in halts {
-                    builder.switch_to_block(halt_block);
-                    builder.seal_block(halt_block);
-                    for value in earlier {
-                        drop_owned_raw(builder, &ctx.helper_refs, value);
+                if share_exits {
+                    for (&(_, _, new_val), next) in new_values.iter().zip(&next_params) {
+                        next.set(builder, new_val);
                     }
-                    let return_block = builder.create_block();
-                    builder.ins().jump(return_block, &[]);
-                    ctx.emit_halt_return(builder, return_block);
+                    ctx.emit_repeat(builder, &param_locals);
+                } else {
+                    // Nothing else this call made outlives the jump back.
+                    frame.releases_inline(ctx.held_places().len());
+                    ctx.emit_drop_iteration_owned(builder, &active_flows, &param_locals)?;
+                    for &(param_var, param_kind, _) in &new_values {
+                        if param_kind == RawKind::OwnedVal {
+                            drop_owned_var(builder, &ctx.helper_refs, param_var);
+                        }
+                    }
+                    for (param_var, _, new_val) in new_values {
+                        param_var.set(builder, new_val);
+                    }
+                    builder.ins().jump(start_block, &[]);
                 }
                 if let Some(other_block) = through_vm {
                     builder.switch_to_block(other_block);
@@ -11352,7 +12183,7 @@ fn build_supported_body(
                     emit_tail_call_through_vm(
                         &mut ctx,
                         builder,
-                        &active_flows,
+                        &mut active_flows,
                         function_id,
                         *args_start,
                         *args_count,
@@ -11370,15 +12201,22 @@ fn build_supported_body(
                             builder.switch_to_block(error_block);
                             builder.seal_block(error_block);
                             let error_val = clone_owned_raw(builder, &ctx.helper_refs, error_raw);
-                            ctx.emit_cleanup_owned(builder);
-                            builder.ins().return_(&[error_val]);
+                            ctx.emit_exit(builder, error_val);
                         }
                     }
                 }
             }
             Instruction::Return { value } => {
-                let kind = ctx.register_kind(*value)?;
-                let raw = ctx.reg_value(builder, *value)?;
+                let mut kind = ctx.register_kind(*value)?;
+                let mut raw = ctx.reg_value(builder, *value)?;
+                // A box made here is the caller's; any other owned value is
+                // cloned for it below.
+                let mut boxed = false;
+                if prediction.box_returns && kind != RawKind::OwnedVal {
+                    raw = promote_to_owned(builder, &ctx.helper_refs, kind, raw)?;
+                    kind = RawKind::OwnedVal;
+                    boxed = true;
+                }
                 let current_return_kind = match kind {
                     RawKind::Int => JitValueKind::Int,
                     RawKind::Bool => JitValueKind::Bool,
@@ -11386,12 +12224,16 @@ fn build_supported_body(
                     RawKind::Null => JitValueKind::Null,
                     RawKind::OwnedVal => JitValueKind::OwnedVal,
                     RawKind::TypeTag | RawKind::StringConst => {
-                        return Err("JIT cannot return internal type/string tokens".to_string());
+                        return Err(kind_bailout(
+                            "cannot return an internal type or string token",
+                        ));
                     }
                 };
                 if let Some(existing) = return_kind {
                     if existing != current_return_kind {
-                        return Err("JIT function has mixed return kinds".to_string());
+                        return Err(kind_bailout(format!(
+                            "returns mix {existing:?} and {current_return_kind:?}"
+                        )));
                     }
                 } else {
                     return_kind = Some(current_return_kind);
@@ -11412,7 +12254,11 @@ fn build_supported_body(
                             .store(MemFlagsData::new(), zero_val, ret_ptr, 0);
                     }
                     RawKind::OwnedVal => {
-                        let returned = clone_owned_raw(builder, &ctx.helper_refs, raw);
+                        let returned = if boxed {
+                            raw
+                        } else {
+                            clone_owned_raw(builder, &ctx.helper_refs, raw)
+                        };
                         builder
                             .ins()
                             .store(MemFlagsData::new(), returned, ret_ptr, 0);
@@ -11424,9 +12270,8 @@ fn build_supported_body(
                         );
                     }
                 }
-                ctx.emit_cleanup_owned(builder);
                 let zero_ret = builder.ins().iconst(types::I64, 0);
-                builder.ins().return_(&[zero_ret]);
+                ctx.emit_exit(builder, zero_ret);
             }
             Instruction::Pipe { dest, src } => {
                 let kind = ctx.register_kind(*src)?;
@@ -11478,6 +12323,15 @@ fn build_supported_body(
         }
     }
 
+    if let Some(exits) = &frame.exits {
+        exits.borrow().finish(
+            builder,
+            &helper_refs,
+            start_block,
+            &param_locals,
+            &next_params,
+        );
+    }
     builder.seal_all_blocks();
     let return_kind = return_kind.ok_or_else(|| "JIT function has no return".to_string())?;
     // Self-calls read their results as the prescan's kind, so the body must
@@ -11486,9 +12340,9 @@ fn build_supported_body(
         && let Some(expected) = ctx.expected_return_kind
         && expected != return_kind
     {
-        return Err(format!(
-            "JIT return kind {return_kind:?} differs from the predicted {expected:?}"
-        ));
+        return Err(kind_bailout(format!(
+            "return kind {return_kind:?} differs from the predicted {expected:?}"
+        )));
     }
     Ok(return_kind)
 }
@@ -11569,21 +12423,38 @@ fn remap_reg(remap: &AHashMap<u32, usize>, global_id: u32) -> Result<usize, Stri
 fn emit_tail_call_through_vm(
     ctx: &mut EmitCtx<'_>,
     builder: &mut FunctionBuilder<'_>,
-    active_flows: &[ActiveFlowState],
+    active_flows: &mut [ActiveFlowState],
     function_id: u32,
     args_start: u32,
     args_count: u8,
     instructions: &[Instruction],
 ) -> Result<(), String> {
     let flow = active_flows
-        .last()
+        .last_mut()
         .ok_or_else(|| "JIT TailCall outside flow".to_string())?;
+    // The call's result is owned. An earlier arm's raw result is already in
+    // the flow's register and can't be boxed now; a later arm boxes its own.
+    match flow.merged_result_kind {
+        Some(RawKind::OwnedVal) => {}
+        Some(existing) => {
+            return Err(kind_bailout(format!(
+                "flow arms mix {existing:?} and a tail call's owned result"
+            )));
+        }
+        None => flow.merged_result_kind = Some(RawKind::OwnedVal),
+    }
     let result_reg = flow
         .result_reg
         .ok_or_else(|| "JIT flow result register not set".to_string())?;
     let end_ip = flow.end_ip;
-    let halt_block = ctx.emit_vm_callback(
+    let helper = if ctx.program.local_functions.contains(&function_id) {
+        ctx.helper_refs.tail_call_vm_local
+    } else {
+        ctx.helper_refs.tail_call_vm
+    };
+    let halt_block = ctx.emit_vm_callback_with(
         builder,
+        helper,
         None,
         result_reg,
         function_id,
@@ -11604,7 +12475,7 @@ fn define_register(
     builder: &mut FunctionBuilder<'_>,
     helper_refs: &JitHelperRefs,
     remap: &AHashMap<u32, usize>,
-    registers: &[Variable],
+    registers: &[Place],
     register_kinds: &mut [Option<RawKind>],
     compile_time_owned: &mut std::collections::HashSet<usize>,
     dest: u32,
@@ -11617,7 +12488,7 @@ fn define_register(
         drop_owned_var(builder, helper_refs, slot);
     }
     compile_time_owned.remove(&idx);
-    builder.def_var(slot, value);
+    slot.set(builder, value);
     register_kinds[idx] = Some(kind);
     Ok(())
 }
@@ -11673,30 +12544,75 @@ fn find_matching_end_flow(instructions: &[Instruction], begin_ip: usize) -> Resu
     ))
 }
 
-/// Statically determine whether every top-level branch of the flow beginning at
-/// `begin_ip` produces the *same* JIT value kind. Returns `true` when the branch
-/// results are heterogeneous (or any branch result kind cannot be proven), which
-/// means the shared result register must be forced to a uniform `OwnedVal` so
-/// the merge never reinterprets a raw scalar as an `Arc<Val>` pointer.
+/// What the scan behind [`flow_needs_owned_result`] knows about the body
+/// around the flow.
+struct FlowScan<'a> {
+    instructions: &'a [Instruction],
+    program: &'a BytecodeProgram,
+    /// The kinds of the registers and bindings live where the flow begins.
+    registers: AHashMap<u32, RawKind>,
+    locals: &'a AHashMap<String, (Place, RawKind)>,
+    function_id: FunctionId,
+    /// The kind a self-call reads its result as.
+    self_call: Option<RawKind>,
+    /// The kinds of the parameters a self tail call sets again.
+    params: &'a [(Place, RawKind)],
+}
+
+/// A flow the scan is inside of.
+struct ScannedFlow {
+    flow_type: FlowType,
+    /// It collects its arms' results (`All<Map>`, `All<Vec>`).
+    collects: bool,
+    can_end_unmatched: bool,
+    /// The kind of each arm's result so far.
+    arms: Vec<RawKind>,
+    /// The kind of a pipe's last step.
+    last_step: Option<RawKind>,
+    /// The open arm ended in a tail call: `Some(true)` when the call can go
+    /// through the VM, whose result is then the arm's.
+    tail_call: Option<bool>,
+}
+
+impl ScannedFlow {
+    /// Whether the arms' results need one owned register: they differ in
+    /// kind, or none may be taken, which gives Null. (Tagging that path with
+    /// the arms' kind read the untouched register as an Int `0`, a Bool
+    /// `false`, or a pointer.)
+    fn needs_owned(&self) -> bool {
+        self.arms.first().is_some_and(|&first| {
+            self.arms.iter().any(|&kind| kind != first)
+                || (self.can_end_unmatched && first != RawKind::Null)
+        })
+    }
+
+    /// The kind the emitter gives the flow's result; `None` when no arm
+    /// reaches the flow's end.
+    fn result_kind(&self) -> Option<RawKind> {
+        if self.collects || self.needs_owned() {
+            return Some(RawKind::OwnedVal);
+        }
+        self.last_step.or_else(|| self.arms.first().copied())
+    }
+}
+
+/// Whether the result register of the flow from `begin_ip` to `end_ip` has to
+/// hold an owned value whichever arm runs, because the arms produce more than
+/// one kind. The emitter boxes every arm's result then: a register that is an
+/// `Arc<Val>` after one arm and a raw scalar after another is read as the
+/// wrong one of the two.
 ///
-/// The inference is deliberately conservative: a narrow kind (`Int`/`Bool`/
-/// `Dec`/`Null`) is only ever attributed to a branch result when it can be
-/// proven from a constant, a tracked local/param, or an operation whose result
-/// kind is statically fixed (comparisons -> `Bool`, `Int`/`Int` arithmetic ->
-/// `Int`, etc.). Anything else is treated as `OwnedVal`. Because forcing
-/// `OwnedVal` is always memory-safe (every branch is promoted uniformly), the
-/// only outcome an imprecise guess can cause is a slightly slower boxed result,
-/// never an unsafe narrow tag.
-fn flow_branches_have_mixed_kinds(
-    instructions: &[Instruction],
-    program: &BytecodeProgram,
-    begin_ip: usize,
-    end_ip: usize,
-    seed_reg_kinds: &AHashMap<u32, RawKind>,
-    locals: &AHashMap<String, (Variable, RawKind)>,
-    self_call: Option<(FunctionId, RawKind)>,
-) -> bool {
-    let mut reg_kinds: AHashMap<u32, RawKind> = seed_reg_kinds.clone();
+/// The kinds are those the emitter gives, worked out before it runs, nested
+/// flows and tail calls included. A narrow kind is only claimed when a
+/// constant, a tracked binding or an operation of a fixed result kind proves
+/// it; anything else counts as owned. A wrong guess costs a declined compile
+/// (see `kind_bailout`), never a misread register.
+fn flow_needs_owned_result(scan: &FlowScan<'_>, begin_ip: usize, end_ip: usize) -> bool {
+    let program = scan.program;
+    let mut registers = scan.registers.clone();
+    // The bindings made in the flow, innermost scope last.
+    let mut scopes: Vec<AHashMap<&str, RawKind>> = vec![AHashMap::new()];
+    let mut flows: Vec<ScannedFlow> = Vec::new();
 
     let const_kind = |constant: u32| -> RawKind {
         match program.constants.get(constant as usize) {
@@ -11708,63 +12624,133 @@ fn flow_branches_have_mixed_kinds(
         }
     };
 
-    let mut merged: Option<RawKind> = None;
-    let mut depth = 0usize;
-    let mut has_default = false;
-
-    for (ip, inst) in instructions
+    for (ip, inst) in scan
+        .instructions
         .iter()
         .enumerate()
-        .take(end_ip)
-        .skip(begin_ip + 1)
+        .take(end_ip + 1)
+        .skip(begin_ip)
     {
-        if depth == 0 && is_default_branch(instructions, program, ip) {
-            has_default = true;
-        }
-        // Track nested flows so only this flow's own branch ends are inspected.
         match inst {
-            Instruction::BeginFlow { .. } => {
-                depth += 1;
-                continue;
+            Instruction::BeginFlow {
+                flow_type,
+                result_modifier,
+                ..
+            } => {
+                let collects = matches!(
+                    result_modifier,
+                    FlowResultModifier::Map | FlowResultModifier::Vec
+                );
+                flows.push(ScannedFlow {
+                    flow_type: *flow_type,
+                    collects,
+                    can_end_unmatched: !collects
+                        && find_matching_end_flow(scan.instructions, ip).is_ok_and(|end| {
+                            flow_can_end_unmatched(scan.instructions, program, ip, end)
+                        }),
+                    arms: Vec::new(),
+                    last_step: None,
+                    tail_call: None,
+                });
+            }
+            Instruction::CondBranchStart { .. } => {
+                if let Some(flow) = flows.last_mut() {
+                    flow.tail_call = None;
+                }
+            }
+            Instruction::CondBranchEnd { result, .. } => {
+                let kind = registers.get(result).copied().unwrap_or(RawKind::OwnedVal);
+                if let Some(flow) = flows.last_mut() {
+                    match flow.tail_call.take() {
+                        // The jump back never reaches the flow's end.
+                        Some(false) => {}
+                        Some(true) => flow.arms.push(RawKind::OwnedVal),
+                        None => flow.arms.push(kind),
+                    }
+                }
+            }
+            Instruction::TailCall {
+                args_start,
+                args_count,
+                ..
+            } => {
+                let through_vm = scan
+                    .params
+                    .iter()
+                    .take(usize::from(*args_count))
+                    .enumerate()
+                    .any(|(idx, &(_, param))| {
+                        registers.get(&(*args_start + idx as u32)) != Some(&param)
+                    });
+                if let Some(flow) = flows.last_mut() {
+                    flow.tail_call = Some(through_vm);
+                }
             }
             Instruction::EndFlow { dest } => {
-                if depth == 0 {
-                    break;
+                let Some(flow) = flows.pop() else {
+                    return true;
+                };
+                if flows.is_empty() {
+                    return flow.needs_owned();
                 }
-                depth -= 1;
-                // A nested flow's result is conservatively an owned value.
-                reg_kinds.insert(*dest, RawKind::OwnedVal);
-                continue;
+                // Without an arm that gets there, the result is what the
+                // compiler loaded into the register before the flow.
+                if let Some(kind) = flow.result_kind() {
+                    registers.insert(*dest, kind);
+                }
             }
-            _ => {}
-        }
-
-        // Update kind tracking for producers regardless of depth so nested
-        // results feed outer branch computations conservatively.
-        match inst {
+            Instruction::Pipe { dest, src } => {
+                let kind = registers.get(src).copied().unwrap_or(RawKind::OwnedVal);
+                registers.insert(*dest, kind);
+                if let Some(flow) = flows.last_mut()
+                    && flow.flow_type == FlowType::Pipe
+                {
+                    flow.last_step = Some(kind);
+                }
+            }
+            Instruction::EnterScope { .. } => scopes.push(AHashMap::new()),
+            Instruction::ExitScope => {
+                if scopes.len() > 1 {
+                    scopes.pop();
+                }
+            }
+            Instruction::StoreVar { var_name, value } => {
+                let kind = registers.get(value).copied().unwrap_or(RawKind::OwnedVal);
+                if let Ok(name) = constant_string(program, *var_name)
+                    && let Some(scope) = scopes.last_mut()
+                {
+                    scope.insert(name, kind);
+                }
+            }
             Instruction::LoadConst { dest, constant } => {
-                reg_kinds.insert(*dest, const_kind(*constant));
+                registers.insert(*dest, const_kind(*constant));
             }
             Instruction::LoadVar { dest, var_name } => {
                 let kind = constant_string(program, *var_name)
                     .ok()
-                    .and_then(|name| locals.get(name).map(|(_, k)| *k))
+                    .and_then(|name| {
+                        scopes
+                            .iter()
+                            .rev()
+                            .find_map(|scope| scope.get(name).copied())
+                            .or_else(|| scan.locals.get(name).map(|(_, kind)| *kind))
+                    })
                     .unwrap_or(RawKind::OwnedVal);
-                reg_kinds.insert(*dest, kind);
+                registers.insert(*dest, kind);
             }
             Instruction::Move { dest, src } => {
-                let kind = reg_kinds.get(src).copied().unwrap_or(RawKind::OwnedVal);
-                reg_kinds.insert(*dest, kind);
+                let kind = registers.get(src).copied().unwrap_or(RawKind::OwnedVal);
+                registers.insert(*dest, kind);
             }
             Instruction::Add { dest, left, right }
             | Instruction::Sub { dest, left, right }
             | Instruction::Mul { dest, left, right } => {
                 let kind = arithmetic_result_kind(
-                    reg_kinds.get(left).copied(),
-                    reg_kinds.get(right).copied(),
+                    registers.get(left).copied(),
+                    registers.get(right).copied(),
                 )
                 .unwrap_or(RawKind::OwnedVal);
-                reg_kinds.insert(*dest, kind);
+                registers.insert(*dest, kind);
             }
             Instruction::Eq { dest, .. }
             | Instruction::Lt { dest, .. }
@@ -11772,7 +12758,7 @@ fn flow_branches_have_mixed_kinds(
             | Instruction::IsType { dest, .. }
             | Instruction::StrStartsWith { dest, .. }
             | Instruction::StrEndsWith { dest, .. } => {
-                reg_kinds.insert(*dest, RawKind::Bool);
+                registers.insert(*dest, RawKind::Bool);
             }
             // Calls the emitter lowers to a raw intrinsic. Guessing owned for
             // them hid a mix with an owned branch, and a raw `true` or length
@@ -11783,18 +12769,16 @@ fn flow_branches_have_mixed_kinds(
                 args_start,
                 args_count,
             } => {
-                let kind = match self_call {
-                    // A self-call reads its result as the predicted kind.
-                    Some((self_id, kind)) if *function_id == self_id => Some(kind),
-                    _ => {
-                        let name = program
-                            .functions
-                            .get(*function_id as usize)
-                            .map(|f| f.name.as_str());
-                        intrinsic_call_kind(name, *args_start, *args_count, &reg_kinds)
-                    }
+                let kind = if *function_id == scan.function_id && scan.self_call.is_some() {
+                    scan.self_call
+                } else {
+                    let name = program
+                        .functions
+                        .get(*function_id as usize)
+                        .map(|f| f.name.as_str());
+                    intrinsic_call_kind(name, *args_start, *args_count, &registers)
                 };
-                reg_kinds.insert(*dest, kind.unwrap_or(RawKind::OwnedVal));
+                registers.insert(*dest, kind.unwrap_or(RawKind::OwnedVal));
             }
             Instruction::Call {
                 dest,
@@ -11802,44 +12786,30 @@ fn flow_branches_have_mixed_kinds(
                 args_start,
                 args_count,
             } => {
-                let name = resolve_const_function_name(instructions, program, ip, *function);
+                let name = resolve_const_function_name(scan.instructions, program, ip, *function);
                 // A call through a local calls its value (see `emit_call`).
-                let through_local = name
-                    .as_deref()
-                    .is_some_and(|n| !n.starts_with("::") && locals.contains_key(n));
+                let through_local = name.as_deref().is_some_and(|n| {
+                    !n.starts_with("::")
+                        && (scan.locals.contains_key(n)
+                            || scopes.iter().any(|scope| scope.contains_key(n)))
+                });
                 let kind = if through_local {
                     None
                 } else {
-                    intrinsic_call_kind(name.as_deref(), *args_start, *args_count, &reg_kinds)
+                    intrinsic_call_kind(name.as_deref(), *args_start, *args_count, &registers)
                 };
-                reg_kinds.insert(*dest, kind.unwrap_or(RawKind::OwnedVal));
+                registers.insert(*dest, kind.unwrap_or(RawKind::OwnedVal));
             }
             // Everything else that defines a register yields a value whose kind
             // we do not statically prove here; treat as owned.
             other => {
                 if let Some(dest) = single_dest_register(other) {
-                    reg_kinds.insert(dest, RawKind::OwnedVal);
+                    registers.insert(dest, RawKind::OwnedVal);
                 }
             }
         }
-
-        if let Instruction::CondBranchEnd { result, .. } = inst
-            && depth == 0
-        {
-            let kind = reg_kinds.get(result).copied().unwrap_or(RawKind::OwnedVal);
-            match merged {
-                None => merged = Some(kind),
-                Some(existing) if existing == kind => {}
-                Some(_) => return true,
-            }
-        }
     }
-
-    // With no default arm the flow can end with none taken, and its result is
-    // then Null: one more kind beside the arms'. (Tagging that path with the
-    // arms' kind read the untouched result register as an Int `0`, a Bool
-    // `false`, or a pointer.)
-    !has_default && merged.is_some_and(|kind| kind != RawKind::Null)
+    true
 }
 
 /// Whether the branch `ip` starts always runs. The compiler writes a default
@@ -12054,18 +13024,7 @@ fn resolve_const_function_name(
             Instruction::Move { dest, src } if *dest == fn_reg => {
                 return resolve_const_function_name(instructions, program, i, *src);
             }
-            Instruction::LoadVar { dest, .. }
-            | Instruction::Add { dest, .. }
-            | Instruction::Sub { dest, .. }
-            | Instruction::Mul { dest, .. }
-            | Instruction::Eq { dest, .. }
-            | Instruction::Call { dest, .. }
-            | Instruction::CallUserFunction { dest, .. }
-            | Instruction::EndFlow { dest, .. }
-            | Instruction::GetTypePath { dest, .. }
-            | Instruction::IsType { dest, .. }
-                if *dest == fn_reg =>
-            {
+            written if jit_hof::writes_register(written, fn_reg) => {
                 return None;
             }
             _ => {}
@@ -12081,7 +13040,7 @@ fn try_lower_known_core_call(
     helper_refs: JitHelperRefs,
     remap: &AHashMap<u32, usize>,
     _program: &BytecodeProgram,
-    registers: &[Variable],
+    registers: &[Place],
     register_kinds: &[Option<RawKind>],
     callee_name: &str,
     args_start: u32,
@@ -12356,7 +13315,7 @@ fn try_lower_known_core_call(
             if kind != RawKind::Int {
                 return Ok(None);
             }
-            let val = builder.use_var(registers[remap_reg(remap, arg(0))?]);
+            let val = registers[remap_reg(remap, arg(0))?].get(builder);
             let cmp =
                 builder
                     .ins()
@@ -12380,7 +13339,7 @@ fn try_lower_known_core_call(
                 | RawKind::StringConst
                 | RawKind::TypeTag => zero,
                 RawKind::OwnedVal => {
-                    let raw = builder.use_var(registers[remap_reg(remap, arg(0))?]);
+                    let raw = registers[remap_reg(remap, arg(0))?].get(builder);
                     exits.halt = Some(emit_consume_check(builder, &helper_refs, raw, callee_name));
                     let call = builder.ins().call(helper_refs.is_null, &[raw]);
                     builder.inst_results(call)[0]
@@ -12403,7 +13362,7 @@ fn try_lower_known_core_call(
                 | RawKind::StringConst
                 | RawKind::TypeTag => one,
                 RawKind::OwnedVal => {
-                    let raw = builder.use_var(registers[remap_reg(remap, arg(0))?]);
+                    let raw = registers[remap_reg(remap, arg(0))?].get(builder);
                     exits.halt = Some(emit_consume_check(builder, &helper_refs, raw, callee_name));
                     let call = builder.ins().call(helper_refs.is_null, &[raw]);
                     let is_null = builder.inst_results(call)[0];
@@ -12435,8 +13394,8 @@ fn try_lower_known_core_call(
                 register_kinds,
                 arg(0),
             )?;
-            let a_raw = builder.use_var(registers[remap_reg(remap, arg(0))?]);
-            let b_raw = builder.use_var(registers[remap_reg(remap, arg(1))?]);
+            let a_raw = registers[remap_reg(remap, arg(0))?].get(builder);
+            let b_raw = registers[remap_reg(remap, arg(1))?].get(builder);
             let a_kind = register_kind(remap, register_kinds, arg(0))?;
             let b_kind = register_kind(remap, register_kinds, arg(1))?;
             if a_kind == b_kind {
@@ -12473,8 +13432,8 @@ fn try_lower_known_core_call(
                 register_kinds,
                 arg(0),
             )?;
-            let a_raw = builder.use_var(registers[remap_reg(remap, arg(0))?]);
-            let b_raw = builder.use_var(registers[remap_reg(remap, arg(1))?]);
+            let a_raw = registers[remap_reg(remap, arg(0))?].get(builder);
+            let b_raw = registers[remap_reg(remap, arg(1))?].get(builder);
             let a_kind = register_kind(remap, register_kinds, arg(0))?;
             let b_kind = register_kind(remap, register_kinds, arg(1))?;
             if a_kind == b_kind {
@@ -12500,7 +13459,7 @@ fn try_lower_known_core_call(
             if kind != RawKind::OwnedVal {
                 return Ok(None);
             }
-            let raw = builder.use_var(registers[remap_reg(remap, arg(0))?]);
+            let raw = registers[remap_reg(remap, arg(0))?].get(builder);
             exits.halt = Some(emit_consume_check(builder, &helper_refs, raw, callee_name));
             if err_use == NumericErrUse::Kept {
                 // The result is used as a value, so the Err `length` gives a
@@ -12631,6 +13590,7 @@ fn emit_consume_err(
         Consumer::Function(function_id, index) => {
             (CONSUMER_FUNCTION, i64::from(function_id), index)
         }
+        Consumer::Named(function_id, index) => (CONSUMER_NAMED, i64::from(function_id), index),
     };
     let kind = builder.ins().iconst(types::I64, kind);
     let payload = builder.ins().iconst(types::I64, payload);
@@ -12699,7 +13659,7 @@ fn owned_numeric_binop(
     helper_refs: &JitHelperRefs,
     binop_op_code: i64,
     remap: &AHashMap<u32, usize>,
-    registers: &[Variable],
+    registers: &[Place],
     register_kinds: &[Option<RawKind>],
     left: u32,
     right: u32,
@@ -12752,7 +13712,7 @@ fn dec_numeric_binop(
     helper: FuncRef,
     helper_refs: &JitHelperRefs,
     remap: &AHashMap<u32, usize>,
-    registers: &[Variable],
+    registers: &[Place],
     register_kinds: &[Option<RawKind>],
     left: u32,
     right: u32,
@@ -12803,7 +13763,7 @@ fn lower_int_call(
     builder: &mut FunctionBuilder<'_>,
     helper_refs: &JitHelperRefs,
     remap: &AHashMap<u32, usize>,
-    registers: &[Variable],
+    registers: &[Place],
     register_kinds: &[Option<RawKind>],
     core_call: KnownCoreCall,
     args_start: u32,
@@ -12830,7 +13790,7 @@ fn lower_int_call(
     if let Some(binop_op_code) = binop_op_code {
         let mut values = Vec::with_capacity(args.len());
         for arg in &args {
-            values.push(builder.use_var(registers[remap_reg(remap, *arg)?]));
+            values.push(registers[remap_reg(remap, *arg)?].get(builder));
         }
         return int_arithmetic_chain(builder, helper_refs, binop_op_code, &values, err_use)
             .map(Some);
@@ -12840,9 +13800,9 @@ fn lower_int_call(
             Min => IntCC::SignedLessThan,
             _ => IntCC::SignedGreaterThan,
         };
-        let mut result = builder.use_var(registers[remap_reg(remap, args[0])?]);
+        let mut result = registers[remap_reg(remap, args[0])?].get(builder);
         for arg in &args[1..] {
-            let next = builder.use_var(registers[remap_reg(remap, *arg)?]);
+            let next = registers[remap_reg(remap, *arg)?].get(builder);
             let keep = builder.ins().icmp(keeps_left, result, next);
             result = builder.ins().select(keep, result, next);
         }
@@ -12963,7 +13923,7 @@ fn numeric_binop(
     helper_refs: &JitHelperRefs,
     binop_op_code: i64,
     remap: &AHashMap<u32, usize>,
-    registers: &[Variable],
+    registers: &[Place],
     register_kinds: &[Option<RawKind>],
     left: u32,
     right: u32,
@@ -12978,8 +13938,8 @@ fn numeric_binop(
     }
     let ints = left_kind == RawKind::Int && right_kind == RawKind::Int;
     if ints && err_use != NumericErrUse::Kept {
-        let left_val = builder.use_var(registers[remap_reg(remap, left)?]);
-        let right_val = builder.use_var(registers[remap_reg(remap, right)?]);
+        let left_val = registers[remap_reg(remap, left)?].get(builder);
+        let right_val = registers[remap_reg(remap, right)?].get(builder);
         if err_use == NumericErrUse::Unread {
             // Nothing reads the result, so an overflow can't be seen.
             let value = match binop_op_code {
@@ -13049,7 +14009,7 @@ fn numeric_binop_int_guarded(
     helper_refs: &JitHelperRefs,
     binop_op_code: i64,
     remap: &AHashMap<u32, usize>,
-    registers: &[Variable],
+    registers: &[Place],
     register_kinds: &[Option<RawKind>],
     left: u32,
     right: u32,
@@ -13064,8 +14024,8 @@ fn numeric_binop_int_guarded(
     }
     let ints = left_kind == RawKind::Int && right_kind == RawKind::Int;
     if ints && err_use != NumericErrUse::Kept {
-        let left_val = builder.use_var(registers[remap_reg(remap, left)?]);
-        let right_val = builder.use_var(registers[remap_reg(remap, right)?]);
+        let left_val = registers[remap_reg(remap, left)?].get(builder);
+        let right_val = registers[remap_reg(remap, right)?].get(builder);
         let is_zero =
             builder
                 .ins()
@@ -13135,7 +14095,7 @@ fn numeric_binop_dec_only(
     helper_refs: &JitHelperRefs,
     binop_op_code: i64,
     remap: &AHashMap<u32, usize>,
-    registers: &[Variable],
+    registers: &[Place],
     register_kinds: &[Option<RawKind>],
     left: u32,
     right: u32,
@@ -13181,7 +14141,7 @@ fn numeric_binop_dec_only(
 fn int_compare(
     builder: &mut FunctionBuilder<'_>,
     remap: &AHashMap<u32, usize>,
-    registers: &[Variable],
+    registers: &[Place],
     register_kinds: &[Option<RawKind>],
     left: u32,
     right: u32,
@@ -13192,8 +14152,8 @@ fn int_compare(
     {
         return Err("JIT comparisons currently support Int operands only".to_string());
     }
-    let left_val = builder.use_var(registers[remap_reg(remap, left)?]);
-    let right_val = builder.use_var(registers[remap_reg(remap, right)?]);
+    let left_val = registers[remap_reg(remap, left)?].get(builder);
+    let right_val = registers[remap_reg(remap, right)?].get(builder);
     let cmp = builder.ins().icmp(cc, left_val, right_val);
     let one = builder.ins().iconst(types::I64, 1);
     let zero = builder.ins().iconst(types::I64, 0);
@@ -13207,7 +14167,7 @@ fn numeric_compare(
     helper_refs: &JitHelperRefs,
     cmp_op_code: i64,
     remap: &AHashMap<u32, usize>,
-    registers: &[Variable],
+    registers: &[Place],
     register_kinds: &[Option<RawKind>],
     left: u32,
     right: u32,
@@ -13316,7 +14276,7 @@ fn numeric_eq(
     helper: FuncRef,
     general_helper: FuncRef,
     remap: &AHashMap<u32, usize>,
-    registers: &[Variable],
+    registers: &[Place],
     register_kinds: &[Option<RawKind>],
     left: u32,
     right: u32,
@@ -13335,8 +14295,8 @@ fn numeric_eq(
             (RawKind::TypeTag, RawKind::StringConst) | (RawKind::StringConst, RawKind::TypeTag)
         )
     {
-        let left_val = builder.use_var(registers[remap_reg(remap, left)?]);
-        let right_val = builder.use_var(registers[remap_reg(remap, right)?]);
+        let left_val = registers[remap_reg(remap, left)?].get(builder);
+        let right_val = registers[remap_reg(remap, right)?].get(builder);
         let cmp = builder.ins().icmp(
             cranelift_codegen::ir::condcodes::IntCC::Equal,
             left_val,
@@ -13349,8 +14309,8 @@ fn numeric_eq(
     if !matches!(left_kind, RawKind::Int | RawKind::Dec)
         || !matches!(right_kind, RawKind::Int | RawKind::Dec)
     {
-        let left_raw_v = builder.use_var(registers[remap_reg(remap, left)?]);
-        let right_raw_v = builder.use_var(registers[remap_reg(remap, right)?]);
+        let left_raw_v = registers[remap_reg(remap, left)?].get(builder);
+        let right_raw_v = registers[remap_reg(remap, right)?].get(builder);
         let (eff_left_kind, eff_left_raw) =
             normalize_for_trampoline(builder, left_kind, left_raw_v);
         let (eff_right_kind, eff_right_raw) =
@@ -13391,7 +14351,7 @@ fn value_eq(
     builder: &mut FunctionBuilder<'_>,
     helper: FuncRef,
     remap: &AHashMap<u32, usize>,
-    registers: &[Variable],
+    registers: &[Place],
     register_kinds: &[Option<RawKind>],
     left: u32,
     right: u32,
@@ -13399,8 +14359,8 @@ fn value_eq(
     let is_token = |kind: RawKind| matches!(kind, RawKind::TypeTag | RawKind::StringConst);
     let left_kind = register_kind(remap, register_kinds, left)?;
     let right_kind = register_kind(remap, register_kinds, right)?;
-    let left_raw = builder.use_var(registers[remap_reg(remap, left)?]);
-    let right_raw = builder.use_var(registers[remap_reg(remap, right)?]);
+    let left_raw = registers[remap_reg(remap, left)?].get(builder);
+    let right_raw = registers[remap_reg(remap, right)?].get(builder);
     if (left_kind == right_kind && !matches!(left_kind, RawKind::Dec | RawKind::OwnedVal))
         || (is_token(left_kind) && is_token(right_kind))
     {
@@ -13448,12 +14408,12 @@ fn promote_to_owned(
 fn encode_helper_val_operand(
     builder: &mut FunctionBuilder<'_>,
     remap: &AHashMap<u32, usize>,
-    registers: &[Variable],
+    registers: &[Place],
     register_kinds: &[Option<RawKind>],
     reg: u32,
 ) -> Result<(cranelift_codegen::ir::Value, cranelift_codegen::ir::Value), String> {
     let kind = register_kind(remap, register_kinds, reg)?;
-    let raw = builder.use_var(registers[remap_reg(remap, reg)?]);
+    let raw = registers[remap_reg(remap, reg)?].get(builder);
     let tag = helper_value_kind(kind);
     Ok((builder.ins().iconst(types::I64, tag), raw))
 }
@@ -13461,12 +14421,12 @@ fn encode_helper_val_operand(
 fn encode_numeric_operand(
     builder: &mut FunctionBuilder<'_>,
     remap: &AHashMap<u32, usize>,
-    registers: &[Variable],
+    registers: &[Place],
     register_kinds: &[Option<RawKind>],
     reg: u32,
 ) -> Result<(cranelift_codegen::ir::Value, cranelift_codegen::ir::Value), String> {
     let kind = register_kind(remap, register_kinds, reg)?;
-    let raw = builder.use_var(registers[remap_reg(remap, reg)?]);
+    let raw = registers[remap_reg(remap, reg)?].get(builder);
     match kind {
         RawKind::Int => Ok((builder.ins().iconst(types::I64, NUMERIC_KIND_INT), raw)),
         RawKind::Dec => Ok((builder.ins().iconst(types::I64, NUMERIC_KIND_DEC), raw)),
@@ -13483,11 +14443,11 @@ fn truthy_value(
     builder: &mut FunctionBuilder<'_>,
     helper_refs: &JitHelperRefs,
     remap: &AHashMap<u32, usize>,
-    registers: &[Variable],
+    registers: &[Place],
     register_kinds: &[Option<RawKind>],
     reg: u32,
 ) -> Result<cranelift_codegen::ir::Value, String> {
-    let raw = builder.use_var(registers[remap_reg(remap, reg)?]);
+    let raw = registers[remap_reg(remap, reg)?].get(builder);
     match register_kind(remap, register_kinds, reg)? {
         RawKind::Bool => {
             Ok(builder
@@ -13527,30 +14487,23 @@ fn truthy_value(
     }
 }
 
-/// Compile a LambdaInfo thunk's instructions inline into the current function.
-/// The thunk's `Return` instruction writes to `result_var` and jumps to `merge_block`.
-/// Capture variables are resolved from the caller's `locals` map.
+/// Compile a LambdaInfo thunk's instructions inline into the body `parent` is
+/// compiling. The thunk's `Return` instruction writes to `result_var` and jumps
+/// to `merge_block`; what else the thunk made is released there. Capture
+/// variables are resolved from the parent's `locals` map. `returned_use` is
+/// what returning a value from the thunk amounts to.
 /// Returns the RawKind of the thunk's result, or Err if the thunk body can't be compiled.
-#[allow(clippy::too_many_arguments)]
 fn compile_thunk_inline(
     builder: &mut FunctionBuilder<'_>,
-    program: &BytecodeProgram,
-    function_id: FunctionId,
-    signature: &TypeSig,
-    ptr_ty: Type,
-    self_func_ref: FuncRef,
-    helper_refs: &JitHelperRefs,
-    arg_layout: &AbiLayout,
-    expected_return_kind: Option<JitValueKind>,
+    parent: &EmitCtx<'_>,
     lambda: &crate::lang::bytecode::LambdaInfo,
-    parent_locals: &AHashMap<String, (Variable, RawKind)>,
-    _parent_thunk_registry: &AHashMap<u32, crate::lang::bytecode::LambdaInfo>,
     result_var: Variable,
     merge_block: cranelift_codegen::ir::Block,
     returned_use: NumericErrUse,
-    call_scope: CallScope<'_>,
-    call_frame: CallFrame,
 ) -> Result<RawKind, String> {
+    let program = parent.program;
+    let helper_refs = &parent.helper_refs;
+    let parent_locals = &parent.locals;
     let instructions = &lambda.instructions;
     if instructions.is_empty() {
         return Err("Empty thunk body".to_string());
@@ -13573,46 +14526,60 @@ fn compile_thunk_inline(
     builder.switch_to_block(thunk_entry);
     builder.seal_block(thunk_entry);
 
-    let zero = builder.ins().iconst(types::I64, 0);
+    let frame = Rc::clone(&parent.frame);
     let mut registers = Vec::with_capacity(register_count);
     let register_kinds: Vec<Option<RawKind>> = vec![None; register_count];
+    let zero = frame
+        .exits
+        .is_none()
+        .then(|| builder.ins().iconst(types::I64, 0));
     for _ in 0..register_count {
-        let var = builder.declare_var(types::I64);
-        builder.def_var(var, zero);
-        registers.push(var);
-    }
-
-    let mut locals: AHashMap<String, (Variable, RawKind)> = AHashMap::new();
-    for (name, var_and_kind) in parent_locals.iter() {
-        locals.insert(name.clone(), *var_and_kind);
+        let place = frame.place(builder);
+        if let Some(zero) = zero {
+            place.set(builder, zero);
+        }
+        registers.push(place);
     }
 
     let mut ctx = EmitCtx {
         program,
-        function_id,
-        signature,
-        ptr_ty,
-        self_func_ref,
-        helper_refs: *helper_refs,
-        arg_layout: arg_layout.clone(),
-        expected_return_kind,
+        function_id: parent.function_id,
+        signature: parent.signature,
+        ptr_ty: parent.ptr_ty,
+        self_func_ref: parent.self_func_ref,
+        helper_refs: parent.helper_refs,
+        arg_layout: parent.arg_layout.clone(),
+        expected_return_kind: parent.expected_return_kind,
         blocks,
         remap,
         registers,
         register_kinds,
         compile_time_owned: std::collections::HashSet::new(),
-        locals,
+        locals: parent_locals.clone(),
         thunk_registry: AHashMap::new(),
         // The thunk's body is a scope of its own: a binding there of one of
         // the caller's names leaves the caller's binding as it was.
-        scope_snapshots: vec![parent_locals.clone()],
+        scope_snapshots: parent
+            .scope_snapshots
+            .iter()
+            .chain([parent_locals])
+            .cloned()
+            .collect(),
         open_accumulators: Vec::new(),
+        outer_held: parent
+            .owned_registers()
+            .map(|idx| parent.registers[idx])
+            .chain(parent.open_accumulators.iter().copied())
+            .chain(parent.outer_held.iter().copied())
+            .collect(),
+        frame,
+        only_computes: parent.only_computes,
         error_capture_active: false,
         relies_on_expected_return: false,
         function_body: false,
         returned_use,
-        call_scope,
-        call_frame,
+        call_scope: parent.call_scope,
+        call_frame: parent.call_frame,
         // An inlined thunk's instructions aren't the body's the plan is for.
         moves: &[],
     };
@@ -13685,8 +14652,9 @@ fn compile_thunk_inline(
                         error_raw
                     };
                     builder.def_var(result_var, owned_error);
-                    return_kind = Some(RawKind::OwnedVal);
+                    set_thunk_kind(&mut return_kind, RawKind::OwnedVal)?;
                     ctx.emit_drop_scope_locals(builder, parent_locals);
+                    ctx.emit_drop_registers(builder);
                     builder.ins().jump(merge_block, &[]);
                 }
             },
@@ -13705,8 +14673,9 @@ fn compile_thunk_inline(
                     _ => (kind, val),
                 };
                 builder.def_var(result_var, val);
-                return_kind = Some(kind);
+                set_thunk_kind(&mut return_kind, kind)?;
                 ctx.emit_drop_scope_locals(builder, parent_locals);
+                ctx.emit_drop_registers(builder);
                 builder.ins().jump(merge_block, &[]);
             }
             _ => {
@@ -13729,150 +14698,36 @@ fn compile_thunk_inline(
     return_kind.ok_or_else(|| "Thunk body has no Return instruction".to_string())
 }
 
-/// Result from `emit_self_recursive_call`: (result_kind, result_value, error_info).
-/// When error_info is Some, the caller must switch to the unsealed error block,
-/// seal it, clean up owned values, and return the error value from the function.
-type SelfRecursiveCallResult = Result<
-    (
-        RawKind,
-        cranelift_codegen::ir::Value,
-        Option<(cranelift_codegen::ir::Block, cranelift_codegen::ir::Value)>,
-    ),
-    String,
->;
-
-/// Emit a native self-recursive call via Cranelift.
-/// Encodes args into the ABI layout, calls self_func_ref, decodes the result.
-/// On success the builder is positioned in the ok-path block. If the callee
-/// returned an error, the error block and error pointer are returned so the
-/// caller can emit cleanup + return.
-#[allow(clippy::too_many_arguments)]
-fn emit_self_recursive_call(
-    builder: &mut FunctionBuilder<'_>,
-    ptr_ty: Type,
-    helper_refs: &JitHelperRefs,
-    self_func_ref: FuncRef,
-    signature: &TypeSig,
-    arg_layout: &AbiLayout,
-    expected_return_kind: JitValueKind,
-    remap: &AHashMap<u32, usize>,
-    registers: &[Variable],
-    register_kinds: &[Option<RawKind>],
-    args_start: u32,
-    args_count: u8,
-    prepared: &[Option<cranelift_codegen::ir::Value>],
-    call_frame: CallFrame,
-) -> SelfRecursiveCallResult {
-    if usize::from(args_count) != signature.args.len() {
-        return Err("JIT self-recursive call arity mismatch".to_string());
-    }
-
-    let slot = builder.create_sized_stack_slot(StackSlotData::new(
-        StackSlotKind::ExplicitSlot,
-        arg_layout.size as u32,
-        3,
-    ));
-
-    for (idx, arg) in signature.args.iter().enumerate() {
-        let reg = args_start + idx as u32;
-        let expected_kind = arg
-            .raw_kind()
-            .ok_or_else(|| "Unsupported recursive JIT arg kind".to_string())?;
-        let actual_kind = register_kind(remap, register_kinds, reg)?;
-        if expected_kind != actual_kind {
-            return Err(format!(
-                "JIT recursive call argument kind mismatch: expected {:?}, got {:?}",
-                expected_kind, actual_kind
-            ));
-        }
-        let raw = builder.use_var(registers[remap_reg(remap, reg)?]);
-        match expected_kind {
-            RawKind::Int | RawKind::Bool => {
-                builder
-                    .ins()
-                    .stack_store(ptr_ty, raw, slot, arg_layout.offset(idx)? as i32);
-            }
-            RawKind::Dec => {
-                let dst_ptr =
-                    builder
-                        .ins()
-                        .stack_addr(ptr_ty, slot, arg_layout.offset(idx)? as i32);
-                builder.ins().call(helper_refs.copy_dec, &[raw, dst_ptr]);
-            }
-            RawKind::Null => {
-                let zero = builder.ins().iconst(types::I64, 0);
-                builder
-                    .ins()
-                    .stack_store(ptr_ty, zero, slot, arg_layout.offset(idx)? as i32);
-            }
-            RawKind::OwnedVal => {
-                let passed = match prepared.get(idx).copied().flatten() {
-                    Some(value) => value,
-                    None => clone_owned_raw(builder, helper_refs, raw),
-                };
-                builder
-                    .ins()
-                    .stack_store(ptr_ty, passed, slot, arg_layout.offset(idx)? as i32);
-            }
-            RawKind::TypeTag | RawKind::StringConst => {
-                return Err("JIT self-recursive internal tokens not supported".to_string());
-            }
-        };
-    }
-
-    let self_ret_raw = expected_return_kind.raw_kind();
-    let result_layout = AbiLayout::for_result(expected_return_kind);
-    let arg_ptr = builder.ins().stack_addr(ptr_ty, slot, 0);
-    let result_slot = builder.create_sized_stack_slot(StackSlotData::new(
-        StackSlotKind::ExplicitSlot,
-        result_layout.size as u32,
-        3,
-    ));
-    let result_ptr = builder.ins().stack_addr(ptr_ty, result_slot, 0);
-    let next_depth = builder.ins().iadd_imm_s(call_frame.depth, 1);
-    let call_inst = builder.ins().call(
-        self_func_ref,
-        &[arg_ptr, result_ptr, next_depth, call_frame.stack_limit],
-    );
-    let ret_flag = builder.inst_results(call_inst)[0];
-
-    let zero = builder.ins().iconst(types::I64, 0);
-    let is_err = builder.ins().icmp(
-        cranelift_codegen::ir::condcodes::IntCC::NotEqual,
-        ret_flag,
-        zero,
-    );
-    let error_block = builder.create_block();
-    let ok_block = builder.create_block();
-    builder.ins().brif(is_err, error_block, &[], ok_block, &[]);
-
-    builder.switch_to_block(ok_block);
-    builder.seal_block(ok_block);
-
-    match self_ret_raw {
-        RawKind::Int | RawKind::Bool | RawKind::Null | RawKind::OwnedVal => {
-            let v = builder
-                .ins()
-                .load(types::I64, MemFlagsData::new(), result_ptr, 0);
-            Ok((self_ret_raw, v, Some((error_block, ret_flag))))
-        }
-        RawKind::Dec => {
-            let dec_slot = builder.create_sized_stack_slot(StackSlotData::new(
-                StackSlotKind::ExplicitSlot,
-                mem::size_of::<D256>() as u32,
-                3,
-            ));
-            let dec_ptr = builder.ins().stack_addr(ptr_ty, dec_slot, 0);
-            builder
-                .ins()
-                .call(helper_refs.copy_dec, &[result_ptr, dec_ptr]);
-            Ok((RawKind::Dec, dec_ptr, Some((error_block, ret_flag))))
-        }
-        RawKind::TypeTag | RawKind::StringConst => {
-            Err("JIT unsupported self-recursive return kind: internal tokens".to_string())
-        }
+/// Note the kind an inlined thunk leaves in its result: one kind, whichever
+/// way it ends.
+fn set_thunk_kind(return_kind: &mut Option<RawKind>, kind: RawKind) -> Result<(), String> {
+    match return_kind.replace(kind) {
+        Some(existing) if existing != kind => Err(kind_bailout(format!(
+            "a lazy argument gives {existing:?} and {kind:?}"
+        ))),
+        _ => Ok(()),
     }
 }
+
+/// How an argument of a self call meets the parameter compiled for it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ArgFit {
+    /// Both raw, of the same kind.
+    Raw,
+    /// Both owned values.
+    Owned,
+    /// A raw value for an owned parameter.
+    Boxed,
+    /// An owned value for a raw parameter, unboxed if it holds that type.
+    Unboxed,
+}
+
+/// A value per argument that needed preparing, and the block for a call that
+/// has to go through the VM (see `prepare_self_call_args`).
+type PreparedArgs = (
+    Vec<Option<cranelift_codegen::ir::Value>>,
+    Option<cranelift_codegen::ir::Block>,
+);
 
 /// The implicit arrows that can reach a parameter, known when the function is
 /// compiled so that a compiled loop only pays for the check it needs.
@@ -14106,31 +14961,19 @@ fn find_function_exact(program: &BytecodeProgram, name: &str, arity: Option<u8>)
 /// This is intentionally keyed to bytecode shape rather than function name:
 /// one eager selector parameter followed by one or two lazy thunk parameters.
 /// Returns Some((kind, value)) if inlining succeeded, None if not applicable.
-#[allow(clippy::too_many_arguments)]
 fn try_inline_lazy_branch_call(
     builder: &mut FunctionBuilder<'_>,
-    program: &BytecodeProgram,
-    parent_function_id: FunctionId,
-    parent_signature: &TypeSig,
-    ptr_ty: Type,
-    self_func_ref: FuncRef,
-    helper_refs: &JitHelperRefs,
-    arg_layout: &AbiLayout,
-    expected_return_kind: Option<JitValueKind>,
+    parent: &EmitCtx<'_>,
     called_function_id: u32,
     args_start: u32,
     args_count: u8,
-    locals: &AHashMap<String, (Variable, RawKind)>,
-    remap: &AHashMap<u32, usize>,
-    registers: &[Variable],
-    register_kinds: &[Option<RawKind>],
-    thunk_registry: &AHashMap<u32, crate::lang::bytecode::LambdaInfo>,
     // How the call's result is used: what returning a value from a branch
     // amounts to.
     result_use: NumericErrUse,
-    call_scope: CallScope<'_>,
-    call_frame: CallFrame,
 ) -> Result<Option<(RawKind, cranelift_codegen::ir::Value)>, String> {
+    let program = parent.program;
+    let thunk_registry = &parent.thunk_registry;
+    let helper_refs = &parent.helper_refs;
     let callee = match program.functions.get(called_function_id as usize) {
         Some(f) => f,
         None => return Ok(None),
@@ -14189,9 +15032,9 @@ fn try_inline_lazy_branch_call(
         let cond = truthy_value(
             builder,
             helper_refs,
-            remap,
-            registers,
-            register_kinds,
+            &parent.remap,
+            &parent.registers,
+            &parent.register_kinds,
             pred_reg,
         )?;
 
@@ -14211,47 +15054,13 @@ fn try_inline_lazy_branch_call(
         // Compile then-branch (writes to result_var, jumps to then_merge)
         builder.switch_to_block(then_block);
         let then_kind = compile_thunk_inline(
-            builder,
-            program,
-            parent_function_id,
-            parent_signature,
-            ptr_ty,
-            self_func_ref,
-            helper_refs,
-            arg_layout,
-            expected_return_kind,
-            then_thunk,
-            locals,
-            thunk_registry,
-            result_var,
-            then_merge,
-            result_use,
-            call_scope,
-            call_frame,
+            builder, parent, then_thunk, result_var, then_merge, result_use,
         )?;
 
         // Compile else-branch (writes to result_var, jumps to else_merge)
         builder.switch_to_block(else_block);
         let else_kind = if let Some(else_t) = else_thunk {
-            compile_thunk_inline(
-                builder,
-                program,
-                parent_function_id,
-                parent_signature,
-                ptr_ty,
-                self_func_ref,
-                helper_refs,
-                arg_layout,
-                expected_return_kind,
-                else_t,
-                locals,
-                thunk_registry,
-                result_var,
-                else_merge,
-                result_use,
-                call_scope,
-                call_frame,
-            )?
+            compile_thunk_inline(builder, parent, else_t, result_var, else_merge, result_use)?
         } else {
             builder.def_var(result_var, zero);
             builder.ins().jump(else_merge, &[]);
@@ -18328,17 +19137,19 @@ mod tests {
             register_count: 1,
             source: None,
         });
-        let err = match compile_supported_function(
+        // Its caller compiles, and calls it through the VM.
+        let compiled = compile_supported_function(
             &program,
             1,
             &program.functions[1],
             &sig,
             CallNames::default(),
-        ) {
-            Ok(_) => panic!("caller of JIT bailout hotlib wrapper should not compile"),
-            Err(err) => err,
-        };
-        assert!(err.contains("hotlib_policy"), "unexpected bailout: {err}");
+        );
+        assert!(
+            compiled.is_ok(),
+            "caller of an interpreter-only wrapper should compile: {:?}",
+            compiled.err()
+        );
     }
 
     #[test]

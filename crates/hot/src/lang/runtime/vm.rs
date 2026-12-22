@@ -14013,7 +14013,6 @@ impl VirtualMachine {
                             self.try_jit_call(function_id, &mut args).map_err(|msg| {
                                 VmError::RuntimeError(
                                     RuntimeError::new(msg)
-                                        .with_function(function_name.to_owned())
                                         .with_instruction_pointer(self.instruction_pointer),
                                 )
                             })?
@@ -17422,8 +17421,8 @@ fib fn (n: Int): Int where ::hot::cmp/lte(0, %) {{
     }
 
     /// A self-recursive body compiles on the raw kind its other branches
-    /// return. A guess the compiled body can't keep falls back to owned
-    /// values: a nested flow's result is boxed, so `nested` compiles owned.
+    /// return, a nested flow's included. A guess the compiled body can't keep
+    /// falls back to owned values: `mixed` returns an Int or a Dec.
     #[test]
     fn jit_compiles_self_recursion_on_raw_values() {
         use crate::lang::runtime::jit::JitValueKind;
@@ -17485,7 +17484,7 @@ nested fn cond (n: Int): Int {{
                 Val::Dec(fastnum::D256::from(2)),
                 JitValueKind::OwnedVal,
             ),
-            ("nested", 9, Val::Int(9), JitValueKind::OwnedVal),
+            ("nested", 9, Val::Int(9), JitValueKind::Int),
         ];
         for (name, arg, expected, kind) in cases {
             let name = format!("::test/{name}");

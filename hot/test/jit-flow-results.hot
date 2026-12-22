@@ -1,0 +1,178 @@
+::hot::test::jit-flow-results ns
+meta ["test"]
+
+// Functions whose branches end in values of different kinds, and calls to
+// themselves whose result or arguments compiled code must not assume. Each
+// gave another result, or crashed the process, once the JIT compiled it: after
+// 100 calls by default, or from the first with `--jit.threshold 1`.
+
+// The last of 150 calls, by when `f` is compiled.
+settled fn (f: Fn): Any { last(map(range(0, 150), (i) { f(i) })) }
+
+// ----------------------------------------------------------------------------
+// A self tail call beside a nested branch that gives a number or the
+// accumulator: the number was returned as if it were a value's address.
+// ----------------------------------------------------------------------------
+
+total-capped fn (items, i: Int, acc) {
+    if(gte(i, length(items)),
+        if(gt(acc, 100), 100, acc),
+        total-capped(items, add(i, 1), add(acc, items[i].v)))
+}
+
+total-cond fn (items, i: Int, acc) {
+    cond {
+        lt(i, length(items)) => { total-cond(items, add(i, 1), add(acc, items[i].v)) }
+        => { cond { gt(acc, 100) => { 100 } => { acc } } }
+    }
+}
+
+countdown fn (n, seen) {
+    if(lte(n, 0),
+        if(gt(length(seen), 3), 1, 0),
+        countdown(sub(n, 1), [...seen, n]))
+}
+
+test-tail-call-beside-a-nested-branch
+meta ["test"] fn () {
+    items map(range(5), (x) { {v: x} })
+    assert-eq(10, settled((i) { total-capped(items, 0, 0) }), "the accumulator")
+    assert-eq(100, settled((i) { total-capped(items, 0, 1000) }), "the cap")
+    assert-eq(10, settled((i) { total-cond(items, 0, 0) }), "the accumulator of a cond")
+    assert-eq(3.5, total-cond([{v: 1}, {v: 2.5}], 0, 0), "a Dec after Ints")
+    assert-eq(1, settled((i) { countdown(5, []) }), "a number beside a Vec argument")
+    assert-eq(0, settled((i) { countdown(2, []) }), "the other number")
+}
+
+// ----------------------------------------------------------------------------
+// A flow with no matching arm is null.
+// ----------------------------------------------------------------------------
+
+test-flow-with-no-matching-arm
+meta ["test"] fn () {
+    assert-eq(null, settled((i) { cond { gt(i, 1000) => { i } } }), "a cond")
+    assert-eq(null, settled((i) { match i { 1000 => { i } } }), "a match")
+}
+
+// ----------------------------------------------------------------------------
+// An Err a call to itself returns is a value the caller can read: compiled,
+// the caller returned it instead.
+// ----------------------------------------------------------------------------
+
+steps fn (n: Int, m: Int): Int {
+    if(eq(n, 0), mod(7, m), serial {
+        rest steps(sub(n, 1), m)
+        if(is-err(rest), 0, add(rest, 1))
+    })
+}
+
+Port type Int where gt(%, 2)
+
+open-ports fn (n: Int, p: Port): Int {
+    if(lte(n, 0), 5, serial {
+        r open-ports(sub(n, 1), n)
+        if(is-err(r), 0, add(r, 1))
+    })
+}
+
+matched fn (n: Int, m: Int): Int {
+    if(eq(n, 0), mod(7, m), match matched(sub(n, 1), m) {
+        Result.Err => { 100 }
+        _ => { 1 }
+    })
+}
+
+kept fn (n: Int, m: Int): Any {
+    if(eq(n, 0), mod(7, m), serial {
+        both [kept(sub(n, 1), m), n]
+        length(both)
+    })
+}
+
+test-err-from-a-self-call-is-a-value
+meta ["test"] fn () {
+    assert-eq(2, settled((i) { steps(3, 0) }), "the Err of a zero modulus")
+    assert-eq(4, settled((i) { steps(3, 2) }), "a number")
+    assert-eq(open-ports(4, 5), settled((i) { open-ports(4, 5) }), "an Err from a failed `where`")
+    assert-eq(100, settled((i) { matched(1, 0) }), "matched on")
+    assert-eq(1, settled((i) { matched(1, 2) }), "matched on, a number")
+    assert-eq(2, settled((i) { kept(3, 0) }), "kept in a Vec")
+}
+
+// ----------------------------------------------------------------------------
+// A lazy `if` in a pipe whose branches make collections.
+// ----------------------------------------------------------------------------
+
+piped-if fn (i) { gt(i, 0) |> if([i, i], [i]) }
+
+test-piped-if-result
+meta ["test"] fn () {
+    assert-eq([149, 149], settled((i) { piped-if(i) }), "the taken branch")
+    assert-eq([0], settled((i) { piped-if(sub(0, 0)) }), "the other branch")
+}
+
+// ----------------------------------------------------------------------------
+// A tail call whose argument changes type from one iteration to the next made
+// a nested call each time, and ran into the recursion limit.
+// ----------------------------------------------------------------------------
+
+halve fn (n: Int, x) { if(lte(n, 0), x, halve(sub(n, 1), if(gt(x, 1), div(x, 2), 7))) }
+
+alternate fn (n: Int, x) {
+    if(lte(n, 0), x, alternate(sub(n, 1), if(eq(mod(n, 2), 0), 1, "a")))
+}
+
+test-tail-call-argument-changes-type
+meta ["test"] fn () {
+    assert-eq(alternate(1, 0), alternate(20001, 0), "an Int, then a Str")
+    assert-eq("a", settled((i) { alternate(9, 0) }), "after it is compiled")
+    assert-eq("a", alternate(20001, 0), "a long loop once compiled")
+    short settled((i) { halve(6, 7) })
+    assert-eq(halve(6, 7), short, "an Int, then a Dec")
+    assert-eq(true, gt(halve(20000, 7), 0), "a long loop of Ints and Decs")
+}
+
+// ----------------------------------------------------------------------------
+// A call to itself with an argument of another type than its caller's: a
+// record's child, which is null at a leaf.
+// ----------------------------------------------------------------------------
+
+node fn (depth: Int) {
+    if(eq(depth, 0), null, {v: depth, l: node(sub(depth, 1)), r: node(sub(depth, 1))})
+}
+
+tree-sum fn (t) { if(is-null(t), 0, add(t.v, add(tree-sum(t.l), tree-sum(t.r)))) }
+
+nested-sum fn (x) {
+    if(is-vec(x), reduce(x, (acc, y) { add(acc, nested-sum(y)) }, 0), x)
+}
+
+test-self-call-argument-of-another-type
+meta ["test"] fn () {
+    assert-eq(26, settled((i) { tree-sum(node(4)) }), "a tree")
+    assert-eq(15, settled((i) { nested-sum([1, [2, [3, 4]], 5]) }), "nested Vecs")
+}
+
+// ----------------------------------------------------------------------------
+// A binding given a collection and then written to keeps its value.
+// ----------------------------------------------------------------------------
+
+append-binding fn (n: Int, acc: Vec): Vec {
+    if(eq(n, 0), acc, serial {
+        v acc
+        append-binding(sub(n, 1), [...v, n])
+    })
+}
+
+keep-binding fn (acc: Vec): Vec {
+    v acc
+    w [...v, 1]
+    x [...v, 2]
+    [v, w, x, acc]
+}
+
+test-binding-of-a-written-collection
+meta ["test"] fn () {
+    assert-eq([3, 2, 1], settled((i) { append-binding(3, []) }), "appended through a binding")
+    assert-eq([[0], [0, 1], [0, 2], [0]], settled((i) { keep-binding([0]) }), "still read later")
+}
