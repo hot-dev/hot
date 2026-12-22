@@ -854,8 +854,9 @@ struct ActiveFlowState {
     merged_result_kind: Option<RawKind>,
     pre_flow_owned: Vec<usize>,
     accumulator_var: Option<Place>,
-    /// Registers defined between BeginFlow and the first branch whose kinds
-    /// must NOT be cleared after branch cleanup (e.g., GetTypePath subject).
+    /// Registers that own a value made in the flow outside its arms: a match's
+    /// subject, and what each arm's test read. Later tests may read one, and a
+    /// flow that goes past the arm still holds it, so an arm's end leaves it.
     flow_header_regs: Vec<usize>,
     /// For Pipe flows: the register holding the last Pipe step result.
     last_pipe_reg: Option<u32>,
@@ -2998,7 +2999,14 @@ fn compile_supported_function(
                 share_exits,
             )
         })
-        .unwrap_or_else(|panic| Err(format!("{PANIC_BAILOUT}: {panic}")))
+        .unwrap_or_else(|panic| {
+            // The run goes on, so this line is all there is to see of it.
+            tracing::warn!(
+                "[JIT] compiling '{}' panicked, so the interpreter runs it: {panic}",
+                function_info.name
+            );
+            Err(format!("{PANIC_BAILOUT}: {panic}"))
+        })
     };
     let mut failure = String::new();
     let mut share_exits = false;
@@ -3649,13 +3657,13 @@ contained_helpers! {
         function_id: i64, index: i64, raw: i64, kind: i64, out: *mut u8
     ) -> HALT_SENTINEL;
     hot_jit_dot_set = hot_jit_dot_set_body(
-        obj_ptr: i64, key_ptr: i64, val_ptr: i64, back: i64
+        obj: i64, key_ptr: i64, val_ptr: i64, back: i64
     ) -> HALT_SENTINEL;
     hot_jit_dynamic_dot_access = hot_jit_dynamic_dot_access_body(
-        obj_ptr: i64, key_ptr: i64
+        obj_ptr: i64, key_ptr: i64, take: i64
     ) -> HALT_SENTINEL;
     hot_jit_dynamic_dot_set = hot_jit_dynamic_dot_set_body(
-        obj_ptr: i64, key_ptr: i64, val_ptr: i64, back: i64
+        obj: i64, key_ptr: i64, val_ptr: i64, back: i64
     ) -> HALT_SENTINEL;
     hot_jit_construct_typed = hot_jit_construct_typed_body(
         src_ptr: i64, type_info_ptr: i64
@@ -4956,7 +4964,13 @@ unsafe fn hot_jit_call_lib_take_body(fn_name_ptr: i64, args_ptr: i64) -> i64 {
 /// `obj_ptr` - OwnedVal pointer to the object
 /// `prop_ptr` - pointer to a constant Val::Str with the property name
 /// Returns an OwnedVal handle to the property value.
-unsafe extern "C" fn hot_jit_dot_access(obj_ptr: i64, prop_ptr: i64) -> i64 {
+///
+/// `take` is nonzero when the code owns the object and writes the part back
+/// next (see [`take_part_of_handle`]).
+unsafe extern "C" fn hot_jit_dot_access(obj_ptr: i64, prop_ptr: i64, take: i64) -> i64 {
+    if let Some(part) = unsafe { take_part_of_handle(obj_ptr, prop_ptr, take) } {
+        return part;
+    }
     let vm_ptr = get_jit_vm_ptr();
     if vm_ptr.is_null() {
         return new_owned_val(Val::err(Val::Str("JIT dot_access: no VM available".into())));
@@ -4985,7 +4999,11 @@ unsafe extern "C" fn hot_jit_dot_access_or_default(
     obj_ptr: i64,
     prop_ptr: i64,
     default_ptr: i64,
+    take: i64,
 ) -> i64 {
+    if let Some(part) = unsafe { take_part_of_handle(obj_ptr, prop_ptr, take) } {
+        return part;
+    }
     let vm_ptr = get_jit_vm_ptr();
     if vm_ptr.is_null() {
         return HALT_SENTINEL;
@@ -5257,12 +5275,14 @@ unsafe extern "C" fn hot_jit_vec_push(vec_ptr: i64, elem_ptr: i64) -> i64 {
 
 /// JIT helper: `items[] value`, as the VM's `VecAppend` does it: a Null
 /// target starts a vector.
+/// `vec` is a handle this takes, so a Vec nothing else holds is written in
+/// place.
 /// Returns an OwnedVal handle to the new Vec, or `HALT_SENTINEL` with the
 /// interpreter's halt when the target is something else.
-unsafe extern "C" fn hot_jit_vec_append(vec_ptr: i64, elem_ptr: i64) -> i64 {
-    let vec_val = unsafe { &*(vec_ptr as *const Val) };
+unsafe extern "C" fn hot_jit_vec_append(vec: i64, elem_ptr: i64) -> i64 {
     let elem_val = unsafe { &*(elem_ptr as *const Val) };
-    match crate::lang::runtime::vm::append_to_vec(vec_val.clone(), elem_val.clone()) {
+    let vec_val = unsafe { take_owned_val(vec) };
+    match crate::lang::runtime::vm::append_to_vec(vec_val, elem_val.clone()) {
         Ok(appended) => new_owned_val(appended),
         Err(err) => vm_error_to_halt(err),
     }
@@ -5457,7 +5477,10 @@ unsafe extern "C" fn hot_jit_str_starts_with(str_ptr: i64, prefix_ptr: i64) -> i
 /// `obj_ptr` - OwnedVal pointer to the object
 /// `key_ptr` - OwnedVal pointer to the key (Str for maps, Int for vecs)
 /// Returns OwnedVal handle to the result.
-unsafe fn hot_jit_dynamic_dot_access_body(obj_ptr: i64, key_ptr: i64) -> i64 {
+unsafe fn hot_jit_dynamic_dot_access_body(obj_ptr: i64, key_ptr: i64, take: i64) -> i64 {
+    if let Some(part) = unsafe { take_part_of_handle(obj_ptr, key_ptr, take) } {
+        return part;
+    }
     let vm_ptr = get_jit_vm_ptr();
     if vm_ptr.is_null() {
         return new_owned_val(Val::err(Val::Str(
@@ -5475,12 +5498,14 @@ unsafe fn hot_jit_dynamic_dot_access_body(obj_ptr: i64, key_ptr: i64) -> i64 {
 }
 
 /// JIT helper: dynamic dot set (property assignment with runtime key).
-/// `obj_ptr` - OwnedVal pointer to the object (Map or Vec)
+/// `obj` - OwnedVal handle to the object (Map or Vec), which this takes: an
+/// object nothing else holds is written in place
 /// `key_ptr` - OwnedVal pointer to the key
 /// `val_ptr` - OwnedVal pointer to the value
 /// `back` - nonzero for a deep path's write-back (see `Instruction::DotSet`)
 /// Returns OwnedVal handle to the modified object.
-unsafe fn hot_jit_dynamic_dot_set_body(obj_ptr: i64, key_ptr: i64, val_ptr: i64, back: i64) -> i64 {
+unsafe fn hot_jit_dynamic_dot_set_body(obj: i64, key_ptr: i64, val_ptr: i64, back: i64) -> i64 {
+    let mut object = unsafe { take_owned_val(obj) };
     let vm_ptr = get_jit_vm_ptr();
     if vm_ptr.is_null() {
         return new_owned_val(Val::err(Val::Str(
@@ -5488,46 +5513,40 @@ unsafe fn hot_jit_dynamic_dot_set_body(obj_ptr: i64, key_ptr: i64, val_ptr: i64,
         )));
     }
     let vm = unsafe { &mut *vm_ptr };
-    let obj_val = unsafe { &*(obj_ptr as *const Val) };
     let key_val = unsafe { &*(key_ptr as *const Val) };
     let new_value = unsafe { &*(val_ptr as *const Val) };
     if back != 0 && crate::lang::runtime::vm::is_failed_update(new_value) {
         return new_owned_val(new_value.clone());
     }
-    let mut result = obj_val.clone();
-    if let Err(err) = vm.set_dynamic_property(&mut result, key_val, new_value.clone()) {
-        return vm_runtime_error_to_halt(vm, err);
+    match vm.set_dynamic_property(&mut object, key_val, new_value.clone()) {
+        Ok(()) => new_owned_val(object),
+        Err(err) => vm_runtime_error_to_halt(vm, err),
     }
-    new_owned_val(result)
 }
 
 /// JIT helper: static dot set (property assignment with constant key).
-/// `obj_ptr` - OwnedVal pointer to the object
+/// `obj` - OwnedVal handle to the object, which this takes: an object nothing
+/// else holds is written in place
 /// `key_ptr` - OwnedVal pointer to the key (Val::Str)
 /// `val_ptr` - OwnedVal pointer to the value
 /// `back` - nonzero for a deep path's write-back (see `Instruction::DotSet`)
 /// Returns OwnedVal handle to the modified object.
-unsafe fn hot_jit_dot_set_body(obj_ptr: i64, key_ptr: i64, val_ptr: i64, back: i64) -> i64 {
+unsafe fn hot_jit_dot_set_body(obj: i64, key_ptr: i64, val_ptr: i64, back: i64) -> i64 {
     let vm_ptr = get_jit_vm_ptr();
     if vm_ptr.is_null() {
-        return unsafe { hot_jit_clone_owned_val(obj_ptr) };
+        return obj;
     }
+    let mut object = unsafe { take_owned_val(obj) };
     let vm = unsafe { &mut *vm_ptr };
-    if back != 0 {
-        let new_value = unsafe { &*(val_ptr as *const Val) };
-        if crate::lang::runtime::vm::is_failed_update(new_value) {
-            return new_owned_val(new_value.clone());
-        }
+    let new_value = unsafe { &*(val_ptr as *const Val) };
+    if back != 0 && crate::lang::runtime::vm::is_failed_update(new_value) {
+        return new_owned_val(new_value.clone());
     }
-    let mut obj_val = unsafe { &*(obj_ptr as *const Val) }.clone();
-    let key_val = unsafe { &*(key_ptr as *const Val) };
-    let new_value = unsafe { &*(val_ptr as *const Val) }.clone();
-    let prop_name = match key_val {
-        Val::Str(s) => s.as_ref().to_string(),
-        _ => return new_owned_val(obj_val),
+    let Val::Str(prop_name) = (unsafe { &*(key_ptr as *const Val) }) else {
+        return new_owned_val(object);
     };
-    match vm.set_property(&mut obj_val, &prop_name, new_value) {
-        Ok(()) => new_owned_val(obj_val),
+    match vm.set_property(&mut object, prop_name, new_value.clone()) {
+        Ok(()) => new_owned_val(object),
         Err(err) => vm_runtime_error_to_halt(vm, err),
     }
 }
@@ -5536,7 +5555,8 @@ unsafe fn hot_jit_dot_set_body(obj_ptr: i64, key_ptr: i64, val_ptr: i64, back: i
 /// `args_ptr` - pointer to array of (kind: i64, raw: i64) pairs
 /// `args_count` - number of elements
 /// `spread_mask` - bitmask of which elements should be spread
-/// Returns OwnedVal handle to the resulting Vec.
+/// Returns OwnedVal handle to the resulting Vec, or `HALT_SENTINEL` when a
+/// spread makes it larger than a collection may be.
 unsafe extern "C" fn hot_jit_make_vec_with_spread(
     args_ptr: *const i64,
     args_count: i64,
@@ -5545,6 +5565,7 @@ unsafe extern "C" fn hot_jit_make_vec_with_spread(
     let count = args_count as usize;
     let mask = spread_mask as u64;
     let mut elements = Vec::new();
+    let mut too_large = None;
     for i in 0..count {
         let kind = unsafe { *args_ptr.add(i * 2) };
         let raw = unsafe { *args_ptr.add(i * 2 + 1) };
@@ -5558,7 +5579,16 @@ unsafe extern "C" fn hot_jit_make_vec_with_spread(
                     crate::val::note_write(&inner);
                     elements = Arc::unwrap_or_clone(inner).into_inner();
                 }
-                Val::Vec(inner) => elements.extend(Arc::unwrap_or_clone(inner)),
+                Val::Vec(inner) => {
+                    match crate::lang::runtime::vm::check_spread_size(elements.len(), inner.len()) {
+                        Ok(()) => elements.extend(Arc::unwrap_or_clone(inner)),
+                        // The elements after this one may be handles to
+                        // release, so the loop goes on.
+                        Err(err) => {
+                            too_large.get_or_insert(err);
+                        }
+                    }
+                }
                 Val::Null => {}
                 other => elements.push(other),
             }
@@ -5566,7 +5596,10 @@ unsafe extern "C" fn hot_jit_make_vec_with_spread(
             elements.push(val);
         }
     }
-    new_owned_val(Val::vec(elements))
+    match too_large {
+        None => new_owned_val(Val::vec(elements)),
+        Some(err) => vm_error_to_halt(err),
+    }
 }
 
 /// JIT helper: store a value in a global namespace variable.
@@ -6195,7 +6228,7 @@ fn declare_jit_helpers(
             func,
             ptr_ty,
             "hot_jit_dot_access",
-            &[types::I64, types::I64],
+            &[types::I64, types::I64, types::I64],
             &[types::I64],
         )?,
         dot_access_or_default: declare_helper_func(
@@ -6203,7 +6236,7 @@ fn declare_jit_helpers(
             func,
             ptr_ty,
             "hot_jit_dot_access_or_default",
-            &[types::I64, types::I64, types::I64],
+            &[types::I64, types::I64, types::I64, types::I64],
             &[types::I64],
         )?,
         merge_maps: declare_helper_func(
@@ -6331,7 +6364,7 @@ fn declare_jit_helpers(
             func,
             ptr_ty,
             "hot_jit_dynamic_dot_access",
-            &[types::I64, types::I64],
+            &[types::I64, types::I64, types::I64],
             &[types::I64],
         )?,
         dynamic_dot_set: declare_helper_func(
@@ -6818,6 +6851,22 @@ fn new_owned_val(val: Val) -> i64 {
         eprintln!("NEW {r:#x} from {:#x}", owned_trace_caller());
     }
     r
+}
+
+/// Take the part at `key` out of the object behind the handle `object`, when
+/// `take` is nonzero and nothing else holds the object
+/// (`vm::take_part_of`). Gives a handle to the part.
+///
+/// # Safety
+/// Both are live handles, and the code owns `object` if `take` is nonzero.
+unsafe fn take_part_of_handle(object: i64, key: i64, take: i64) -> Option<i64> {
+    if take == 0 || object == 0 {
+        return None;
+    }
+    // Borrowed: the register keeps its handle.
+    let mut object = mem::ManuallyDrop::new(unsafe { Arc::from_raw(object as *const Val) });
+    let key = unsafe { &*(key as *const Val) };
+    crate::lang::runtime::vm::take_part_of(Arc::get_mut(&mut object)?, key).map(new_owned_val)
 }
 
 unsafe fn take_owned_val(raw: i64) -> Val {
@@ -8198,6 +8247,38 @@ impl<'a> EmitCtx<'a> {
             self.register_kinds[idx] == Some(RawKind::OwnedVal)
                 && !self.compile_time_owned.contains(&idx)
         })
+    }
+
+    /// The value of `reg` as a handle for a helper that takes it and returns
+    /// what to define the register as. The register holds nothing meanwhile.
+    fn give_operand(
+        &mut self,
+        builder: &mut FunctionBuilder<'_>,
+        reg: u32,
+    ) -> Result<cranelift_codegen::ir::Value, String> {
+        let kind = self.register_kind(reg)?;
+        let raw = self.reg_value(builder, reg)?;
+        if self.owns_register(reg) {
+            self.compile_time_owned.insert(self.remap_reg(reg)?);
+            Ok(raw)
+        } else if kind == RawKind::OwnedVal {
+            Ok(clone_owned_raw(builder, &self.helper_refs, raw))
+        } else {
+            promote_to_owned(builder, &self.helper_refs, kind, raw)
+        }
+    }
+
+    /// Whether the access at `ip` may take the part it reads out of `object`,
+    /// as a helper argument.
+    fn takes_part(
+        &self,
+        builder: &mut FunctionBuilder<'_>,
+        ip: usize,
+        object: u32,
+    ) -> cranelift_codegen::ir::Value {
+        let take =
+            self.move_flags(ip) & crate::lang::moves::flag::PART != 0 && self.owns_register(object);
+        builder.ins().iconst(types::I64, i64::from(take))
     }
 
     /// Empty `reg` once its handle has been handed on: it holds nothing to
@@ -9991,9 +10072,11 @@ impl<'a> EmitCtx<'a> {
                 if let Some(&(var, kind)) = self.locals.get(name) {
                     let mut value = var.get(builder);
                     if kind == RawKind::OwnedVal {
-                        if self.move_flags(ip) & crate::lang::moves::flag::VAR != 0 {
-                            // The binding's last read: the register takes its
-                            // handle, and the binding holds nothing after.
+                        use crate::lang::moves::flag;
+                        if self.move_flags(ip) & (flag::VAR | flag::REBOUND) != 0 {
+                            // The binding's last read, or the last before it
+                            // is stored again: the register takes its handle,
+                            // and the binding holds nothing after.
                             let zero = builder.ins().iconst(types::I64, 0);
                             var.set(builder, zero);
                         } else {
@@ -10005,9 +10088,6 @@ impl<'a> EmitCtx<'a> {
                 } else {
                     let name_val = baked_owned_val(Val::Str(name.to_string().into()));
                     let name_raw = builder.ins().iconst(types::I64, name_val);
-                    if let Ok(idx) = self.remap_reg(*dest) {
-                        self.compile_time_owned.insert(idx);
-                    }
                     // Strict lookup: the interpreter halts when LoadVar cannot
                     // resolve the name, so the compiled tier must too.
                     let call = builder
@@ -10572,12 +10652,10 @@ impl<'a> EmitCtx<'a> {
                 let prop_name = constant_string(self.program, *property)?;
                 let prop_val = baked_owned_val(Val::Str(prop_name.to_string().into()));
                 let prop_const = builder.ins().iconst(types::I64, prop_val);
-                if let Ok(idx) = self.remap_reg(*dest) {
-                    self.compile_time_owned.insert(idx);
-                }
+                let take = self.takes_part(builder, ip, *object);
                 let call = builder
                     .ins()
-                    .call(self.helper_refs.dot_access, &[obj_val, prop_const]);
+                    .call(self.helper_refs.dot_access, &[obj_val, prop_const, take]);
                 let result = builder.inst_results(call)[0];
                 let halt_block = emit_halt_check(builder, result);
                 self.drop_owned_temps(builder, &[obj_temp]);
@@ -10722,7 +10800,12 @@ impl<'a> EmitCtx<'a> {
                 if let Some(&(var, kind)) = self.locals.get(name) {
                     let mut value = var.get(builder);
                     if kind == RawKind::OwnedVal {
-                        value = clone_owned_raw(builder, &self.helper_refs, value);
+                        if self.move_flags(ip) & crate::lang::moves::flag::REBOUND != 0 {
+                            let zero = builder.ins().iconst(types::I64, 0);
+                            var.set(builder, zero);
+                        } else {
+                            value = clone_owned_raw(builder, &self.helper_refs, value);
+                        }
                     }
                     self.define_register(builder, *dest, kind, value)?;
                 } else {
@@ -10792,9 +10875,10 @@ impl<'a> EmitCtx<'a> {
                 let default_ptr = builder
                     .ins()
                     .iconst(types::I64, baked_owned_val(default_val));
+                let take = self.takes_part(builder, ip, *object);
                 let call = builder.ins().call(
                     self.helper_refs.dot_access_or_default,
-                    &[obj_ptr, prop_ptr, default_ptr],
+                    &[obj_ptr, prop_ptr, default_ptr, take],
                 );
                 let result = builder.inst_results(call)[0];
                 self.drop_owned_temps(builder, &[obj_temp]);
@@ -10805,16 +10889,18 @@ impl<'a> EmitCtx<'a> {
                 Ok(EmitResult::Handled)
             }
             Instruction::VecAppend { vec, value } => {
-                let (vec_ptr, vec_temp) = self.owned_operand(builder, *vec)?;
+                let vec_idx = self.remap_reg(*vec)?;
                 let (val_ptr, val_temp) = self.owned_operand(builder, *value)?;
+                let target = self.give_operand(builder, *vec)?;
                 let call = builder
                     .ins()
-                    .call(self.helper_refs.vec_append, &[vec_ptr, val_ptr]);
+                    .call(self.helper_refs.vec_append, &[target, val_ptr]);
                 let result = builder.inst_results(call)[0];
-                self.drop_owned_temps(builder, &[vec_temp, val_temp]);
-                self.emit_halt_exit_before_redefining(builder, result);
+                self.drop_owned_temps(builder, &[val_temp]);
+                let halt_block = emit_halt_check(builder, result);
                 self.define_register(builder, *vec, RawKind::OwnedVal, result)?;
                 self.jump_to_next(builder, ip)?;
+                self.emit_halt_return_excluding(builder, halt_block, &[vec_idx]);
                 Ok(EmitResult::Handled)
             }
             Instruction::CallLambda {
@@ -10851,9 +10937,6 @@ impl<'a> EmitCtx<'a> {
                 let key_ptr = builder.ins().iconst(types::I64, ok_key);
                 let empty_map = baked_owned_val(Val::map(ValIndexMap::default()));
                 let map_ptr = builder.ins().iconst(types::I64, empty_map);
-                if let Ok(idx) = self.remap_reg(*dest) {
-                    self.compile_time_owned.insert(idx);
-                }
                 let call = builder
                     .ins()
                     .call(self.helper_refs.set_element, &[map_ptr, key_ptr, src_ptr]);
@@ -10950,12 +11033,11 @@ impl<'a> EmitCtx<'a> {
             } => {
                 let (obj_ptr, obj_temp) = self.owned_operand(builder, *object)?;
                 let (prop_ptr, prop_temp) = self.owned_operand(builder, *property)?;
-                if let Ok(idx) = self.remap_reg(*dest) {
-                    self.compile_time_owned.insert(idx);
-                }
-                let call = builder
-                    .ins()
-                    .call(self.helper_refs.dynamic_dot_access, &[obj_ptr, prop_ptr]);
+                let take = self.takes_part(builder, ip, *object);
+                let call = builder.ins().call(
+                    self.helper_refs.dynamic_dot_access,
+                    &[obj_ptr, prop_ptr, take],
+                );
                 let result = builder.inst_results(call)[0];
                 self.drop_owned_temps(builder, &[obj_temp, prop_temp]);
                 let halt_block = emit_halt_check(builder, result);
@@ -10971,24 +11053,19 @@ impl<'a> EmitCtx<'a> {
                 back,
             } => {
                 let object_idx = self.remap_reg(*object)?;
-                let (obj_ptr, obj_temp) = self.owned_operand(builder, *object)?;
                 let (prop_ptr, prop_temp) = self.owned_operand(builder, *property)?;
                 let (val_ptr, val_temp) = self.owned_operand(builder, *value)?;
                 let back = builder.ins().iconst(types::I64, i64::from(*back));
+                // The helper takes the object and returns its replacement. A
+                // halt leaves the register empty, so the exit doesn't read the
+                // sentinel as a handle.
+                let target = self.give_operand(builder, *object)?;
                 let call = builder.ins().call(
                     self.helper_refs.dynamic_dot_set,
-                    &[obj_ptr, prop_ptr, val_ptr, back],
+                    &[target, prop_ptr, val_ptr, back],
                 );
                 let result = builder.inst_results(call)[0];
-                // The helper returns a replacement object. Release the old
-                // owned register before branching, and mark its register as
-                // already consumed so halt cleanup cannot interpret the
-                // sentinel as an OwnedVal after the continuation redefines it.
-                if obj_temp.is_none() && !self.compile_time_owned.contains(&object_idx) {
-                    drop_owned_raw(builder, &self.helper_refs, obj_ptr);
-                    self.compile_time_owned.insert(object_idx);
-                }
-                self.drop_owned_temps(builder, &[obj_temp, prop_temp, val_temp]);
+                self.drop_owned_temps(builder, &[prop_temp, val_temp]);
                 let halt_block = emit_halt_check(builder, result);
                 self.define_register(builder, *object, RawKind::OwnedVal, result)?;
                 self.jump_to_next(builder, ip)?;
@@ -11002,22 +11079,17 @@ impl<'a> EmitCtx<'a> {
                 back,
             } => {
                 let object_idx = self.remap_reg(*object)?;
-                let (obj_ptr, obj_temp) = self.owned_operand(builder, *object)?;
                 let prop_name = constant_string(self.program, *property)?;
                 let prop_val = baked_owned_val(Val::Str(prop_name.to_string().into()));
                 let prop_ptr = builder.ins().iconst(types::I64, prop_val);
                 let (val_ptr, val_temp) = self.owned_operand(builder, *value)?;
                 let back = builder.ins().iconst(types::I64, i64::from(*back));
-                let call = builder.ins().call(
-                    self.helper_refs.dot_set,
-                    &[obj_ptr, prop_ptr, val_ptr, back],
-                );
+                let target = self.give_operand(builder, *object)?;
+                let call = builder
+                    .ins()
+                    .call(self.helper_refs.dot_set, &[target, prop_ptr, val_ptr, back]);
                 let result = builder.inst_results(call)[0];
-                if obj_temp.is_none() && !self.compile_time_owned.contains(&object_idx) {
-                    drop_owned_raw(builder, &self.helper_refs, obj_ptr);
-                    self.compile_time_owned.insert(object_idx);
-                }
-                self.drop_owned_temps(builder, &[obj_temp, val_temp]);
+                self.drop_owned_temps(builder, &[val_temp]);
                 let halt_block = emit_halt_check(builder, result);
                 self.define_register(builder, *object, RawKind::OwnedVal, result)?;
                 self.jump_to_next(builder, ip)?;
@@ -11085,6 +11157,7 @@ impl<'a> EmitCtx<'a> {
                 for reg in taken {
                     self.clear_register(builder, reg)?;
                 }
+                self.emit_halt_exit_before_redefining(builder, result);
                 self.define_register(builder, *dest, RawKind::OwnedVal, result)?;
                 self.jump_to_next(builder, ip)?;
                 Ok(EmitResult::Handled)
@@ -11816,11 +11889,16 @@ fn build_supported_body(
                     return Err("JIT CondBranchStart without active flow".to_string());
                 };
                 flow.tail_called = false;
-                if flow.flow_header_regs.is_empty() && flow.merged_result_kind.is_none() {
-                    for (idx, k) in ctx.register_kinds.iter().enumerate() {
-                        if k.is_some() && !flow.pre_flow_owned.contains(&idx) {
-                            flow.flow_header_regs.push(idx);
-                        }
+                let result_idx = match flow.result_reg {
+                    Some(reg) => Some(ctx.remap_reg(reg)?),
+                    None => None,
+                };
+                for idx in ctx.owned_registers() {
+                    if Some(idx) != result_idx
+                        && !flow.pre_flow_owned.contains(&idx)
+                        && !flow.flow_header_regs.contains(&idx)
+                    {
+                        flow.flow_header_regs.push(idx);
                     }
                 }
                 let branch_end_ip = find_matching_cond_branch_end(instructions, ip)?;
@@ -11896,6 +11974,7 @@ fn build_supported_body(
                         // The first matching arm is the only one collected:
                         // drop what the arm made, as the single-value path
                         // below does, and skip the remaining arms.
+                        let empty = builder.ins().iconst(types::I64, 0);
                         for (idx, existing_kind) in ctx.register_kinds.iter_mut().enumerate() {
                             if *existing_kind == Some(RawKind::OwnedVal)
                                 && !ctx.compile_time_owned.contains(&idx)
@@ -11903,6 +11982,7 @@ fn build_supported_body(
                                 && !flow.flow_header_regs.contains(&idx)
                             {
                                 drop_owned_var(builder, &ctx.helper_refs, ctx.registers[idx]);
+                                ctx.registers[idx].set(builder, empty);
                                 *existing_kind = None;
                             }
                         }
@@ -11972,6 +12052,9 @@ fn build_supported_body(
                         }
                     }
                     ctx.define_register(builder, result_reg, kind, raw)?;
+                    // Emptied too: a later arm's test may write one of them,
+                    // and what follows the flow would release it for this arm.
+                    let empty = builder.ins().iconst(types::I64, 0);
                     for (idx, existing_kind) in ctx.register_kinds.iter_mut().enumerate() {
                         if *existing_kind == Some(RawKind::OwnedVal)
                             && !ctx.compile_time_owned.contains(&idx)
@@ -11979,6 +12062,7 @@ fn build_supported_body(
                             && !flow.flow_header_regs.contains(&idx)
                             && idx != result_reg_idx
                         {
+                            ctx.registers[idx].set(builder, empty);
                             *existing_kind = None;
                         }
                     }

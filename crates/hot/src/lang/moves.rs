@@ -1084,6 +1084,13 @@ fn plan_variables<'a>(
             return;
         }
     }
+    // Whether every read of `name` finds a binding of the body's own frame.
+    let is_own = |name: &str| {
+        parameters.iter().any(|parameter| parameter == name)
+            || bindings
+                .get(name)
+                .is_some_and(|binding| binding.covers_reads)
+    };
     for (index, instruction) in instructions.iter().enumerate() {
         let I::LoadVar { var_name, .. } = instruction else {
             continue;
@@ -1091,11 +1098,7 @@ fn plan_variables<'a>(
         let Some(name) = constant_name(constants, *var_name) else {
             continue;
         };
-        let own = parameters.iter().any(|parameter| parameter == name)
-            || bindings
-                .get(name)
-                .is_some_and(|binding| binding.covers_reads);
-        if own
+        if is_own(name)
             && !nested.names.contains(name)
             && named_at
                 .get(name)
@@ -1117,9 +1120,15 @@ fn plan_variables<'a>(
             }
             I::LoadVar { var_name, .. } | I::LoadVarOrDefault { var_name, .. } => {
                 if let Some(name) = constant_name(constants, *var_name)
-                    // The binding it reads is the one the store replaces.
-                    && stored.contains(&(regions.of[index], name))
                     && !nested.names.contains(name)
+                    // The binding it reads is the one the store replaces, or
+                    // one of an outer block that nothing reads again: the
+                    // reads after the store in this block see the new one.
+                    && (stored.contains(&(regions.of[index], name))
+                        || is_own(name)
+                            && named_at.get(name).is_some_and(|named| {
+                                nothing_follows_outside(regions, named, index)
+                            }))
                     && held_until_stored(instructions, constants, name, index)
                 {
                     flags[index] |= flag::REBOUND;
@@ -1268,6 +1277,18 @@ const LATER_MENTIONS: usize = 32;
 fn nothing_follows(regions: &Regions, named: &[usize], index: usize) -> bool {
     let later = &named[named.partition_point(|at| *at <= index)..];
     later.len() <= LATER_MENTIONS && later.iter().all(|at| !regions.may_follow(index, *at))
+}
+
+/// Whether none of the instructions `named` that are outside the block of the
+/// one at `index` can run after it.
+fn nothing_follows_outside(regions: &Regions, named: &[usize], index: usize) -> bool {
+    let block = regions.of[index];
+    let later = &named[named.partition_point(|at| *at <= index)..];
+    regions.in_order[block]
+        && later.len() <= LATER_MENTIONS
+        && later
+            .iter()
+            .all(|at| regions.encloses(block, regions.of[*at]) || !regions.may_follow(index, *at))
 }
 
 /// The parameters of a body, as a bit per position (the first 64), whose
@@ -1457,6 +1478,37 @@ mod tests {
         ];
         let plan = plan_of(&body, &["m", "x"], &constants);
         assert_eq!(plan[3], 0);
+    }
+
+    #[test]
+    fn a_write_in_a_branch_takes_a_value_nothing_else_reads() {
+        // if(x, { m[] x  f(m) }, m): the store binds a name of the branch's
+        // own, which `f(m)` reads. The other branch doesn't run then.
+        let constants = strings(&["m", "x"]);
+        let body = |after: Option<Instruction>| {
+            let mut body = vec![
+                load(1, 1),
+                cond_flow(),
+                branch(1),
+                load(2, 0),
+                Instruction::VecAppend { vec: 2, value: 1 },
+                Instruction::StoreVar {
+                    var_name: 0,
+                    value: 2,
+                },
+                load(5, 0),
+                branch_end(5),
+                constant(6, 1),
+                branch(6),
+                load(7, 0),
+                branch_end(7),
+                Instruction::EndFlow { dest: 3 },
+            ];
+            body.extend(after);
+            plan_of(&body, &["m", "x"], &constants)
+        };
+        assert_eq!(body(None)[3], flag::REBOUND);
+        assert_eq!(body(Some(load(4, 0)))[3], 0, "read after the flow");
     }
 
     #[test]

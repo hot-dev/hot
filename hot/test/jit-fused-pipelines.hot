@@ -16,6 +16,7 @@ sum-from-cond fn (xs, b) { reduce(xs, (a, x) { add(a, x) }, cond { b => { 100 } 
 sum-from-match fn (xs, b) {
     reduce(xs, (a, x) { add(a, x) }, match b { true => { 100 } _ => { 0 } })
 }
+
 sum-from-if fn (xs, b) { reduce(xs, (a, x) { add(a, x) }, if(b, 100, 0)) }
 join-from-cond fn (xs, b) {
     reduce(xs, (a, x) { `${a}${x}` }, cond { b => { "s" } => { "t" } })
@@ -29,6 +30,20 @@ meta ["test"] fn () {
     assert-eq(103, settled((i) { sum-from-match([1, 2], true) }), "a match")
     assert-eq(103, settled((i) { sum-from-if([1, 2], true) }), "an if")
     assert-eq("s12", settled((i) { join-from-cond([1, 2], true) }), "a string")
+}
+
+// ----------------------------------------------------------------------------
+// The initial value is a lambda, which keeps what it captured.
+// ----------------------------------------------------------------------------
+
+keep-initial fn (xs, b) { reduce(xs, (a, x) { a }, (y) { add(b, y) }) }
+
+test-lambda-initial-value
+meta ["test"] fn () {
+    f settled((i) { keep-initial([1, 2], 5) })
+    assert-eq(8, f(3), "over elements")
+    g settled((i) { keep-initial([], 5) })
+    assert-eq(8, g(3), "over nothing")
 }
 
 // ----------------------------------------------------------------------------

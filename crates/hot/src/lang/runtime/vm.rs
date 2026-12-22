@@ -867,6 +867,42 @@ macro_rules! static_key {
     }};
 }
 
+/// Take the Vec or Map at `key` out of `object`, to be written and put back
+/// there (`moves::flag::PART`). Null keeps its place. `None`, with nothing
+/// taken, when something else holds the object too, or when reading the part
+/// does more than look it up. Compiled code takes parts with it too.
+pub(crate) fn take_part_of(object: &mut Val, key: &Val) -> Option<Val> {
+    fn part<'a>(object: &'a mut Val, key: &Val) -> Option<&'a mut Val> {
+        match object {
+            Val::Map(map) => {
+                let wrapped = match crate::val::hot_tag(map) {
+                    None => false,
+                    Some("::hot::type/Result.Ok" | "::hot::type/Result.Err") => return None,
+                    Some(_) if crate::val::is_tagged_wrapper(map) => true,
+                    Some(_) => return None,
+                };
+                let map = Arc::get_mut(map)?;
+                if wrapped {
+                    part(map.get_mut(static_key!("$val"))?, key)
+                } else {
+                    map.get_mut(key)
+                }
+            }
+            Val::Vec(items) => {
+                let index = match key {
+                    Val::Int(index) => usize::try_from(*index).ok()?,
+                    Val::Str(index) => index.parse().ok()?,
+                    _ => return None,
+                };
+                Arc::get_mut(items)?.get_mut(index)
+            }
+            _ => None,
+        }
+    }
+    let part = part(object, key)?;
+    (is_takeable(part) && !part.is_err()).then(|| std::mem::replace(part, Val::Null))
+}
+
 /// Default number of engine threads for parallel execution
 pub const DEFAULT_ENGINE_THREADS: usize = 4;
 
@@ -5332,43 +5368,13 @@ impl VirtualMachine {
         Ok(std::mem::replace(&mut self.registers[idx], Val::Null))
     }
 
-    /// Take the Vec or Map at `key` out of the object in register `object`,
-    /// to be written and put back there (`moves::flag::PART`). Null keeps its
-    /// place. `None`, with nothing taken, when something else holds the
-    /// object too, or when reading the part does more than look it up.
+    /// Take the part at `key` out of the object in register `object` (see
+    /// [`take_part_of`]).
     fn take_part(&mut self, object: RegisterId, key: &Val) -> Option<Val> {
-        fn part<'a>(object: &'a mut Val, key: &Val) -> Option<&'a mut Val> {
-            match object {
-                Val::Map(map) => {
-                    let wrapped = match crate::val::hot_tag(map) {
-                        None => false,
-                        Some("::hot::type/Result.Ok" | "::hot::type/Result.Err") => return None,
-                        Some(_) if crate::val::is_tagged_wrapper(map) => true,
-                        Some(_) => return None,
-                    };
-                    let map = Arc::get_mut(map)?;
-                    if wrapped {
-                        part(map.get_mut(static_key!("$val"))?, key)
-                    } else {
-                        map.get_mut(key)
-                    }
-                }
-                Val::Vec(items) => {
-                    let index = match key {
-                        Val::Int(index) => usize::try_from(*index).ok()?,
-                        Val::Str(index) => index.parse().ok()?,
-                        _ => return None,
-                    };
-                    Arc::get_mut(items)?.get_mut(index)
-                }
-                _ => None,
-            }
-        }
         let slot = self
             .registers
             .get_mut(self.register_base + object as usize)?;
-        let part = part(slot, key)?;
-        (is_takeable(part) && !part.is_err()).then(|| std::mem::replace(part, Val::Null))
+        take_part_of(slot, key)
     }
 
     /// Read a register for the last time when its instruction's plan entry

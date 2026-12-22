@@ -1283,6 +1283,31 @@ bindings fn (n: Int, v: Any): Any {
         => { a }
     }
 }
+
+fields fn (n: Int, v: Any): Any {
+    d {left: [v], right: [v, n]}
+    cond {
+        ::hot::cmp/eq(d.left, d.right) => { n }
+        ::hot::cmp/eq(d.right, d.left) => { d }
+        => { d.left }
+    }
+}
+
+writes fn (n: Int, v: Any): Any {
+    d {items: [v], box: {list: [v]}}
+    e d
+    d.items[] v
+    d.box.list[] d.items
+    d.box.list[n] v
+    cond {
+        ::hot::cmp/gt(n, 1) => {
+            d.items[] e
+            d.name v
+            d
+        }
+        => { [e, d.box] }
+    }
+}
 "#;
 
 // A body whose exits hold a lot shares the code that releases it, and in any
@@ -1298,6 +1323,8 @@ fn compiled_exits_release_what_they_hold() {
         "::t/depth",
         "::t/halting",
         "::t/bindings",
+        "::t/fields",
+        "::t/writes",
     ];
     let held: Arc<str> = Arc::from("held");
     let run = |jit: Val, name: &str, n: i64| {

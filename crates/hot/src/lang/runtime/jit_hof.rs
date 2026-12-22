@@ -2169,7 +2169,11 @@ fn trace_const_val(
             }
             Instruction::LoadConst { dest, constant } if *dest == cur => {
                 match program.constants.get(*constant as usize) {
-                    Some(Constant::Val(v)) => return Some(v.clone()),
+                    // A lambda is made when its load runs, with what it
+                    // captures: the constant is only its code.
+                    Some(Constant::Val(v)) if !matches!(v, Val::Box(_)) => {
+                        return Some(v.clone());
+                    }
                     _ => return None,
                 }
             }

@@ -8948,8 +8948,15 @@ impl Compiler {
                 Ok(())
             }
             crate::lang::ast::DeepPath::Chain(left, right) => {
-                // Chained assignment: obj.key1.key2 = value
-                // We need to navigate to the parent path and then set the final property
+                // Chained assignment: obj.key1.key2 = value. Read the first
+                // part, set the rest of the path in it, and write it back.
+                // Reading the parent of the last part instead would read each
+                // part above it again to write it back, which copies it.
+                if let crate::lang::ast::DeepPath::Chain(first, second) = left.as_ref() {
+                    let rest = crate::lang::ast::DeepPath::Chain(second.clone(), right.clone());
+                    let path = crate::lang::ast::DeepPath::Chain(first.clone(), Box::new(rest));
+                    return self.compile_deep_set_recursive(base_reg, &path, value_reg);
+                }
 
                 // Create a register to hold the intermediate object
                 let intermediate_reg = self.allocate_register();
@@ -8959,8 +8966,7 @@ impl Compiler {
                 let right_requires_vec = Self::deep_path_starts_with_literal_vector_selector(right);
                 let right_requires_existing = Self::deep_path_starts_with_dynamic_index(right);
 
-                // First, navigate to the parent object using the left path
-                // This will recursively handle nested chains
+                // First, read the part to write in
                 self.compile_deep_path_access_or_create_with_default(
                     base_reg,
                     left,
@@ -8972,8 +8978,7 @@ impl Compiler {
                 // Now set the property in the intermediate object
                 self.compile_deep_set_recursive(intermediate_reg, right, value_reg)?;
 
-                // Finally, store the modified intermediate object back
-                // We need to set it back at the left path
+                // Finally, store the modified intermediate object back.
                 // A typed part whose update failed is now its
                 // `ConstraintError`; writing it back makes the whole value
                 // that error (see `Instruction::DotSet`'s `back`).
