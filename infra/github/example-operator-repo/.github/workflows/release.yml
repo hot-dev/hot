@@ -13,7 +13,7 @@ permissions:
 
 jobs:
   hot:
-    uses: hot-dev/hot/.github/workflows/selfhost-release.yml@v3.0.26
+    uses: hot-dev/hot/.github/workflows/selfhost-release.yml@v3.0.27
     with:
       release: ${{ inputs.release }}
       installation: hot-example

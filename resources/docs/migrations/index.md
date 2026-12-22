@@ -36,6 +36,21 @@ $env:HOT_VERSION = "2.3.0"; irm https://get.hot.dev/install.ps1 | iex
 
 Pinned installs are useful when you need to finish database migrations with an older release line before moving to a newer major version.
 
+## Upgrading from Hot 3.0.26 to 3.0.27 {#upgrading-from-3-0-26-to-3-0-27}
+
+**No database migrations.** 3.0.27 runs on a 3.0.26 database as is. Replace the binaries and restart.
+
+Run `hot check` on your projects before you deploy them with 3.0.27. This release corrects several language rules. The [3.0.27 release notes](https://github.com/hot-dev/hot/releases/tag/v3.0.27) list every change.
+
+**What to check in your code:**
+
+- **A function in an `if` branch.** `if(c, () { work() })` returns the function and no longer runs it. Write a block instead: `if(c, { work() })`. `hot check` warns with `function-never-called` where nothing can call the function.
+- **A `match` on something that can fail.** With no arm that names `Result`, an `Err` now halts. It used to reach `_`, or give null when there was no `_`. Add a `Result.Err` arm to handle it. `hot check` warns when the subject is declared a `Result`. It can't tell when a function declared as something else, such as `Image | HttpError`, returns an `Err`, so look at those yourself.
+- **Int keys.** `m[1] x` writes the Int key `1`. It wrote the Str key `"1"`. Read it with `m[1]`.
+- **Negative positions.** `slice(x, -2)` returns the whole value and `slice(x, 0, -1)` returns none of it. Until now it was the other way round. `::hot::store/slice` follows the same rule.
+
+If you are upgrading from 3.0.19 or earlier, check the 3.0.22 notes below on redeploying builds that bundle older packages.
+
 ## Upgrading from Hot 3.0.25 to 3.0.26 {#upgrading-from-3-0-25-to-3-0-26}
 
 **No database migrations.** 3.0.26 runs on a 3.0.25 database as is. Replace the binaries and restart.
