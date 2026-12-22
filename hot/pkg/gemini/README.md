@@ -153,10 +153,16 @@ model ::gemini::models/get(::gemini::models/ModelsGetRequest({model: "gemini-2.0
 ### File Upload
 
 ```hot
-// Upload a file
+// Upload a file. Its type comes from the extension
 uploaded ::gemini::files/upload(::gemini::files/FilesUploadRequest({
     file: "image.png",
     metadata: {displayName: "My image"}
+}))
+
+// A file whose name doesn't show its type needs mime-type
+notes ::gemini::files/upload(::gemini::files/FilesUploadRequest({
+    file: "notes",
+    mime-type: "text/plain"
 }))
 
 // List uploaded files
