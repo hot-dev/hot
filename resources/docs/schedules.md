@@ -271,6 +271,19 @@ build. A `hot:schedule:new` published through the API names no build, and runs
 in whichever deployed project's build handles it. With more than one project in
 the environment, send it from the project whose function it schedules.
 
+### Metadata Schedules and Deploys
+
+A metadata schedule belongs to the build that defines it. Activating a new build
+of the project replaces the old build's metadata schedules with its own:
+
+- A time that comes due during the deploy runs once, in the new build, when the
+  new build schedules the same function with the same timing.
+- If the new build removed the schedule or changed its timing, a time due on the
+  old timing doesn't run.
+- The scheduler picks up an added schedule or a changed timing at its next sync,
+  up to 30 seconds after the build is activated
+  (`hot.scheduler.sync-interval-seconds`). A time due before then is missed.
+
 ### Example: Scheduled Reminders
 
 Code that sends `hot:schedule:new` doesn't get the schedule's ID back, so this
