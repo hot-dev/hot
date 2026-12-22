@@ -1,0 +1,45 @@
+// Top-level values that need another namespace's values, reached every way
+// code can reach them. A namespace runs after those whose values it reads,
+// so each of these is made from initialized values although this file comes
+// before start-order-values.hot, which declares them.
+::hot::test::start-order ns
+meta ["test"]
+
+::values ::hot::test::start-order-values
+
+made ::values/Padded(3)
+
+spread-in-a-body ::values/with-base(3)
+
+converted Str(::values/Weight({grams: 1}))
+
+indexed ::values/pick()
+
+checked ::values/above(9)
+
+called-through-a-map ::values/tools.total(1)
+
+alias ::values/with-base
+
+through-an-alias alias(4)
+
+test-a-value-made-by-a-constructor
+meta ["test"] fn () { assert-eq(13, made.width) }
+
+test-a-value-made-from-a-spread
+meta ["test"] fn () {
+    assert-eq([0, 1, 3], spread-in-a-body)
+    assert-eq([0, 1, 4], through-an-alias)
+}
+
+test-a-value-made-by-an-arrow
+meta ["test"] fn () { assert-eq("11 g", converted) }
+
+test-a-value-made-with-a-dynamic-index
+meta ["test"] fn () { assert-eq(20, indexed) }
+
+test-a-value-checked-by-a-where-clause
+meta ["test"] fn () { assert-eq(9, checked) }
+
+test-a-value-made-through-a-map-of-functions
+meta ["test"] fn () { assert-eq(11, called-through-a-map) }

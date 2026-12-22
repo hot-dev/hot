@@ -1,0 +1,70 @@
+// Calling a function that a value holds: by its qualified name, through an
+// import, a path into a Map, or a type's variant, directly and in a pipe.
+::hot::test::calls-through-values ns
+meta ["test"]
+
+::here ::hot::test::calls-through-values
+::values ::hot::test::calls-through-values-support
+
+inc (x) { add(x, 1) }
+add-five %(add(%, 5))
+plus add
+tools {
+    twice: (x) { mul(x, 2) },
+    scaled: (x, by) { mul(x, by) },
+    deep: {inc: (x) { add(x, 1) }},
+}
+imported ::values/triple
+
+Circle type { radius: Int }
+Shape enum { Circle(Circle), Label(Str), Dot }
+
+test-a-value-is-called-by-its-qualified-name
+meta ["test"] fn () {
+    assert-eq(2, ::here/inc(1))
+    assert-eq(6, ::here/add-five(1))
+    assert-eq(3, ::here/plus(1, 2))
+    assert-eq(9, ::values/triple(3))
+    assert-eq(9, imported(3))
+    assert-eq(9, ::here/imported(3))
+    assert-eq(9, ::hot::test::calls-through-values-support/triple(3))
+}
+
+test-a-value-is-called-with-a-spread
+meta ["test"] fn () {
+    assert-eq(2, ::here/inc(...[1]))
+    assert-eq(3, ::here/plus(...[1, 2]))
+    assert-eq(9, ::values/triple(...[3]))
+}
+
+test-a-path-of-another-namespace-is-called
+meta ["test"] fn () {
+    assert-eq(10, ::values/tools.scaled(5, 2))
+    assert-eq(6, ::here/tools.twice(3))
+}
+
+test-a-pipe-calls-a-path
+meta ["test"] fn () {
+    assert-eq(10, 5 |> tools.scaled(2))
+    assert-eq(10, 5 |> tools.twice)
+    assert-eq(10, 5 |> tools.twice())
+    assert-eq(6, 5 |> tools.deep.inc())
+    assert-eq(11, 5 |> tools.twice |> add(1))
+    local {f: (a, b) { sub(a, b) }}
+    assert-eq(3, 5 |> local.f(2))
+    assert-eq(10, 5 |> ::values/tools.scaled(2))
+}
+
+test-a-pipe-calls-a-variant
+meta ["test"] fn () {
+    assert-eq(Shape.Label("a"), "a" |> Shape.Label)
+    assert-eq(Shape.Label("a"), "a" |> Shape.Label())
+    assert-eq(Shape.Circle({radius: 2}), {radius: 2} |> Shape.Circle())
+    assert-eq(Result.Ok(1), 1 |> Result.Ok)
+}
+
+test-a-pipe-calls-a-qualified-value
+meta ["test"] fn () {
+    assert-eq(2, 1 |> ::here/inc)
+    assert-eq(9, 3 |> ::values/triple())
+}

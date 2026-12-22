@@ -1,0 +1,23 @@
+// `if`, like `cond`, `match`, `and` and `or`, returns a branch that is a
+// function. It doesn't call it.
+::hot::test::branch-functions ns
+meta ["test"]
+
+test-if-returns-a-function-of-no-parameters
+meta ["test"] fn () {
+    f if(true, () { 1 }, () { 2 })
+    assert-eq(true, is-fn(f))
+    assert-eq(1, f())
+    g if(false, 1, () { 2 })
+    assert-eq(2, g())
+    piped true |> if(() { 3 }, 4)
+    assert-eq(3, piped())
+}
+
+test-if-runs-a-block
+meta ["test"] fn () {
+    assert-eq(2, if(true, {
+        x 1
+        add(x, 1)
+    }))
+}

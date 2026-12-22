@@ -101,9 +101,17 @@ pub(super) fn block_function_written(name: &str) -> Option<&str> {
     (!count.is_empty() && count.bytes().all(|digit| digit.is_ascii_digit())).then_some(written)
 }
 
+/// The written name and the count in a function's key, `::ns/h@2/1:Int`.
+/// `None` for a key of any other function.
+pub(super) fn block_function_count(key: &str) -> Option<(&str, usize)> {
+    let (written, rest) = key.split_once(SEPARATOR)?;
+    let count = rest.split('/').next()?;
+    Some((written, count.parse().ok()?))
+}
+
 /// The length of the double-quoted string literal `s` starts with, both
 /// quotes included: all of `s` when the literal doesn't end.
-fn quoted_literal_len(s: &str) -> usize {
+pub(super) fn quoted_literal_len(s: &str) -> usize {
     let mut chars = s.char_indices().skip(1);
     while let Some((index, c)) = chars.next() {
         if c == '\\' {
@@ -395,7 +403,7 @@ fn is_name_char(c: char) -> bool {
 
 /// The name a flow's expression `i` binds the next one to, as the compiler
 /// pairs them.
-fn bound_name(expressions: &[Value], i: usize) -> Option<&VarRef> {
+pub(super) fn bound_name(expressions: &[Value], i: usize) -> Option<&VarRef> {
     match expressions.get(i) {
         Some(Value::Ref(Ref::Var(target))) if i + 1 < expressions.len() => Some(target),
         _ => None,
@@ -409,7 +417,7 @@ fn declares(target: &VarRef, value: &Value) -> bool {
         && matches!(value, Value::Fn(_) | Value::TypeDef(_))
 }
 
-fn is_parallel(flow: &Flow) -> bool {
+pub(super) fn is_parallel(flow: &Flow) -> bool {
     matches!(flow.flow_type, FlowType::Parallel | FlowType::ParallelShort)
 }
 
@@ -507,7 +515,7 @@ pub(super) fn bindings<'a>(value: &'a Value, f: &mut dyn FnMut(&'a VarRef, &'a V
     }
 }
 
-fn block_bindings<'a>(flow: &'a Flow, f: &mut dyn FnMut(&'a VarRef, &'a Value)) {
+pub(super) fn block_bindings<'a>(flow: &'a Flow, f: &mut dyn FnMut(&'a VarRef, &'a Value)) {
     if flow.flow_type == FlowType::Pipe {
         return;
     }
@@ -521,6 +529,29 @@ fn block_bindings<'a>(flow: &'a Flow, f: &mut dyn FnMut(&'a VarRef, &'a Value)) 
             None => i += 1,
         }
     }
+}
+
+/// Whether running `value` can bind a name in the flow around it: a plain
+/// block does, and so can a pipe, which holds a lazily passed value under a
+/// name. A body or any other flow binds in itself.
+pub(super) fn binds_in_flow_around(value: &Value) -> bool {
+    let mut binds = false;
+    match value {
+        Value::Fn(_) | Value::Lambda(_) | Value::TypeDef(_) | Value::TypeImplementation(_) => {
+            return false;
+        }
+        Value::Match(expr) => return binds_in_flow_around(&expr.value),
+        Value::Flow(flow) => match flow.flow_type {
+            _ if flow.result_modifier.is_some() => return false,
+            FlowType::Serial | FlowType::SerialShort => bindings(value, &mut |_, _| binds = true),
+            FlowType::Pipe => return true,
+            _ => return false,
+        },
+        Value::MultipleValues(_) => bindings(value, &mut |_, _| binds = true),
+        _ => {}
+    }
+    children(value, &mut |child| binds |= binds_in_flow_around(child));
+    binds
 }
 
 /// Whether what `value` holds is a body of its own rather than part of the

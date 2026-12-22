@@ -3212,7 +3212,11 @@ impl VirtualMachine {
                                     "VM: Deferring capture of '{}' in parallel flow context",
                                     var_name
                                 );
-                                // Only capture function references, not variables
+                                // Only capture function references, not variables.
+                                // A local can have a core function's name.
+                                if self.lookup_in_current_call(var_name).is_some() {
+                                    continue;
+                                }
                                 if let Some(core_fn_name) = self.lookup_core_function_name(var_name)
                                 {
                                     let fn_ref =

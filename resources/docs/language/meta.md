@@ -338,7 +338,7 @@ fn (): Str {
 }
 ```
 
-`hot run` and `hot eval` refuse to start while a required key of a function they can reach is unset. `hot check` reports it as a `missing-context` warning instead, so projects can be checked without their secrets. Pass `--check.deny-warnings` to make it fail.
+`hot run` and `hot eval` refuse to start while a required key of a function they can reach is unset. A function counts as reached however your code gets to it: a call, a value such as a Map of tools, a type's constructor, an arrow or a `where` clause. `hot check` reports it as a `missing-context` warning instead, so projects can be checked without their secrets. Pass `--check.deny-warnings` to make it fail.
 
 A namespace can declare `ctx` too. There it documents the keys the namespace's functions use, and generated docs list them, but nothing checks them. Declare a key on the functions that read it to have it checked.
 
@@ -386,7 +386,7 @@ Three independent filters do this.
 
 **Registered secrets** are values the run marked as secret:
 
-- The value of a declared secret key, once `::hot::ctx/get` reads it or `::hot::ctx/set` sets it.
+- The value of a declared secret key, once `::hot::ctx/get` reads it or `::hot::ctx/set` sets it. Every loaded function's declarations count, including those of a package function your code doesn't reach.
 - Values set with `::hot::ctx/set-secret`, from that call on, including that call's own record.
 - Values passed to `::hot::ctx/mark-secret`. Use it for a credential that arrives as an ordinary argument, like a per-call `opts` Map.
 - For webhooks and MCP tools, the request's `auth` subtree, its `original-url`, and its sensitive headers, including those named in `secret-headers`.

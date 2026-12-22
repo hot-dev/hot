@@ -2527,3 +2527,158 @@ fn a_field_check_scans_what_it_can() {
     // Nothing simple describes these items, so they take the checked path.
     assert_eq!(masks("Map<Str, Vec<Int>>").0, 0);
 }
+
+/// Compile `base`, then `extension` against it, as the REPL does with each
+/// entry.
+fn extend(base: &str, extension: &str) -> CompilerResult<()> {
+    use crate::lang::engine::discover::{NsMergePolicy, merge_namespace};
+
+    let mut program = crate::lang::parser::parse_hot_file(base, "<repl:0>").unwrap();
+    let mut compiler = Compiler::new();
+    compiler.compile_program(&mut program)?;
+    let extension = crate::lang::parser::parse_hot_file(extension, "<repl:1>").unwrap();
+    for (ns_path, namespace) in extension.namespaces.clone() {
+        merge_namespace(
+            &mut program.namespaces,
+            ns_path,
+            namespace,
+            NsMergePolicy::Shadow,
+        )
+        .unwrap();
+    }
+    Compiler::from_seed(compiler.seed()).compile_extension(&mut program, &extension)
+}
+
+#[test]
+fn an_extension_binds_a_name_again_after_it_was_read() {
+    // The earlier statement that reads `x` has run.
+    extend("::t ns\nx 1\ny x\n", "::t ns\nx 2\n").expect("rebind a name something read");
+    // The new `x` is made from the old one.
+    extend("::t ns\nx 1\n", "::t ns\nx [x, 2]\n").expect("rebind a name from itself");
+    extend("::t ns\nx 1\n", "::t ns\ny {held: x}\nx 2\n").expect("read a name, then rebind it");
+}
+
+#[test]
+fn an_extension_reads_its_own_new_names_in_order() {
+    for extension in ["::t ns\nb a\na 1\n", "::t ns\nb {held: [a]}\na 1\n"] {
+        let errors = extend("::t ns\nx 1\n", extension).expect_err("reads `a` too early");
+        assert!(
+            matches!(
+                errors.errors.as_slice(),
+                [crate::lang::errors::CompilerError::Constraint {
+                    code: "use-before-definition",
+                    ..
+                }]
+            ),
+            "{errors}"
+        );
+    }
+}
+
+#[test]
+fn a_circular_parallel_flow_is_reported_where_it_is() {
+    let source = "::t ns\nf fn (): Any {\n    parallel {\n        a 1\n        b [c]\n        c {held: b}\n        d c\n    }\n}\n";
+    let mut program = crate::lang::parser::parse_hot_file(source, "cycle.hot").unwrap();
+    let errors = Compiler::new()
+        .compile_program(&mut program)
+        .expect_err("`b` and `c` wait on each other");
+    let [
+        crate::lang::errors::CompilerError::Constraint {
+            code,
+            message,
+            location: Some(location),
+            ..
+        },
+    ] = errors.errors.as_slice()
+    else {
+        panic!("no location: {errors:?}");
+    };
+    assert_eq!(*code, "circular-dependency");
+    // `d` waits on the cycle but isn't in it.
+    assert!(message.ends_with("Variables involved: b, c"), "{message}");
+    assert_eq!((location.line, location.column), (5, 9));
+}
+
+/// The dependencies between the bindings of a `parallel` flow with `body`.
+fn parallel_dependencies(body: &str) -> Vec<(String, Vec<String>)> {
+    let program = parse_hot(&format!("test parallel {{\n{body}\n}}")).unwrap();
+    let namespace = program.namespaces.values().next().unwrap();
+    let Some(Value::Flow(flow)) = namespace.scope.vars.values().next() else {
+        panic!("not a flow");
+    };
+    let (graph, _) = Compiler::new().build_dependency_graph(flow).unwrap();
+    graph
+        .into_iter()
+        .map(|(name, reads)| (name, reads.into_iter().collect()))
+        .collect()
+}
+
+#[test]
+fn a_parallel_branch_depends_on_what_it_reads_from_outside_itself() {
+    let depends = |body: &str| -> Vec<String> {
+        let mut graph = parallel_dependencies(&format!("a 1\nb 2\nc {body}"));
+        let mut reads = graph.pop().unwrap().1;
+        reads.retain(|name| ["a", "b"].contains(&name.as_str()));
+        reads
+    };
+    // Names of the branch's own.
+    assert!(depends("if(true, { a 1\n a })").is_empty());
+    assert!(depends("map([1], (a) { add(a, 1) })").is_empty());
+    assert!(depends("match 1 { Int (a) => { a } }").is_empty());
+    assert!(depends("{ a: 1, b: 2 }").is_empty());
+    assert!(depends("x.a").is_empty());
+    // A name read before the branch binds its own.
+    assert_eq!(depends("if(a, { a 1\n a })"), ["a"]);
+    assert_eq!(depends("[...a, 1]"), ["a"]);
+    assert_eq!(depends("f()[a]"), ["a"]);
+    assert_eq!(depends("{...a, x: b}"), ["b", "a"]);
+    assert_eq!(depends("{ x: [a] }"), ["a"]);
+    assert_eq!(depends("(x) { add(x, a) }"), ["a"]);
+    assert_eq!(depends("`${a} ${b}`"), ["a", "b"]);
+}
+
+#[test]
+fn block_functions_of_one_name_are_counted() {
+    let mut source = String::from("::t ns\n");
+    for i in 0..3 {
+        source.push_str(&format!(
+            "r{i} {{\n    h fn (x: Int): Int {{ {i} }}, (x: Int, y: Int): Int {{ {i} }}\n    h(1)\n}}\n"
+        ));
+    }
+    let mut program = parse_hot(&source).unwrap();
+    let mut compiler = Compiler::new();
+    compiler.compile_program(&mut program).unwrap();
+    for count in 1..=3 {
+        assert!(
+            compiler
+                .function_mapping
+                .contains_key(&format!("::t/h@{count}/1:Int")),
+            "{:?}",
+            compiler.function_mapping.keys().collect::<Vec<_>>()
+        );
+    }
+    // A compiler built from a compiled program goes on from there.
+    let mut next = Compiler::from_seed(compiler.seed());
+    assert_eq!(next.block_function_name("::t/h"), "::t/h@4");
+    assert_eq!(next.block_function_name("::t/h"), "::t/h@5");
+    assert_eq!(next.block_function_name("::t/other"), "::t/other@1");
+}
+
+#[test]
+fn a_constructor_calls_one_declared_after_it() {
+    let source = "::t ns\nPoint type { x: Int, y: Int }\nfn\n(s: Str): Point { Point(1, 2) },\n(x: Int, y: Int): Point { Point({x: x, y: y}) }\n";
+    let mut program = parse_hot(source).unwrap();
+    let mut compiler = Compiler::new();
+    compiler.compile_program_unchecked(&mut program).unwrap();
+    let later = compiler.function_mapping["::t/Point/2"];
+    let earlier = compiler.function_mapping["::t/Point/1:Str"];
+    let body = &compiler.get_program().functions[earlier as usize].instructions;
+    assert!(
+        body.iter().any(|instruction| matches!(
+            instruction,
+            Instruction::CallUserFunction { function_id, args_count: 2, .. }
+                if *function_id == later
+        )),
+        "{body:?}"
+    );
+}

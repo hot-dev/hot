@@ -685,7 +685,19 @@ trace fn (x: Int): All<Vec> { x |> add(2) |> mul(3) }
 
 A collecting flow holds only the bindings made in its own body. A function or
 lambda called inside it binds its parameters and locals in its own frame, so
-they never appear in the caller's collected result.
+they never appear in the caller's collected result. Neither do the bindings of
+a nested block:
+
+```hot
+sizes fn (): All<Map> {
+  a {
+    t 1
+    add(t, 1)
+  }
+  b 5
+}
+// sizes() => {a: 2, b: 5}
+```
 
 ## Summary
 

@@ -1,0 +1,37 @@
+// A type's constructors can call each other, whichever is declared first.
+::hot::test::constructor-siblings ns
+meta ["test"]
+
+Point type { x: Int, y: Int }
+fn
+(s: Str): Point {
+    parts split(s, ",")
+    Int(parts[0]) |> Point(Int(parts[1]))
+},
+(x: Int, y: Int): Point { Point({x: x, y: y}) }
+
+Span type { from: Int, to: Int }
+fn
+(from: Int, to: Int): Span { Span({from: from, to: to}) },
+(to: Int): Span { 0 |> Span(to) },
+(from: Int, to: Int, by: Int): Span { mul(from, by) |> Span(mul(to, by)) }
+
+test-a-constructor-calls-one-declared-after-it
+meta ["test"] fn () {
+    assert-eq(Point({x: 3, y: 4}), Point("3,4"))
+}
+
+test-a-constructor-calls-one-declared-before-it
+meta ["test"] fn () {
+    assert-eq(Span({from: 0, to: 4}), Span(4))
+    assert-eq(Span({from: 2, to: 4}), Span(1, 2, 2))
+}
+
+test-a-local-type-calls-a-constructor-declared-after
+meta ["test"] fn () {
+    Pair type { a: Int, b: Int }
+    fn
+    (both: Int): Pair { both |> Pair(both) },
+    (a: Int, b: Int): Pair { Pair({a: a, b: b}) }
+    assert-eq([2, 2], [Pair(2).a, Pair(2).b])
+}
