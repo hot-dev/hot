@@ -130,7 +130,7 @@ impl TryFrom<TaggedVal> for Val {
                 let decimal =
                     fastnum::decimal::D256::from_str(&v, fastnum::decimal::Context::default())
                         .map_err(|e| format!("Failed to parse decimal '{}': {:?}", v, e))?;
-                Ok(Val::Dec(decimal))
+                Ok(Val::dec(decimal))
             }
             TaggedVal::Str { v } => Ok(Val::from(v)),
             TaggedVal::Bool { v } => Ok(Val::Bool(v)),
@@ -1644,7 +1644,7 @@ pub struct CacheEntry {
 }
 
 /// Current cache format version
-pub const CACHE_VERSION: u32 = 10; // Bumped for expression spreads in vector literals (Value::Spread)
+pub const CACHE_VERSION: u32 = 11; // Bumped for unsigned zero literals and calls of a call's result
 
 /// Serialize namespaces to cacheable binary (postcard)
 pub fn serialize_namespaces(
@@ -1964,7 +1964,7 @@ named Greeting(text: greeting)
         let serialized = serialize_namespaces(&program.namespaces).unwrap();
         let hash = crate::hasher::HotHasher::hash_content(&serialized);
 
-        let expected = "be0baee19bb214eb2f3e501b18ec349d25dd0d0119ed8e02b2c7e2762f12cece";
+        let expected = "864e4ef6dd6e174195145d94a5233b5b144fdde0356b5bf89a3382e9f0f27ee8";
         assert_eq!(
             hash, expected,
             "postcard cache wire layout changed (got hash {hash}). If this is \

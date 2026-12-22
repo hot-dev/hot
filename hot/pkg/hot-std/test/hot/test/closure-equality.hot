@@ -1,0 +1,71 @@
+// Two functions are equal when nothing a call can see tells them apart: the
+// same code with the same captured values.
+::hot::test::closure-equality ns
+meta ["test"]
+
+adder fn (n: Any): Fn { (x) { add(x, n) } }
+
+nested fn (n: Int): Fn {
+    inner (x) { add(x, n) }
+    (x) { inner(x) }
+}
+
+test-captures-count
+meta ["test"] fn () {
+    assert-eq(false, eq(adder(1), adder(2)))
+    assert-eq(true, eq(adder(1), adder(1)))
+    assert-eq(false, eq(nested(1), nested(2)), "a capture of a capture")
+    assert-eq(true, eq(nested(1), nested(1)))
+}
+
+test-distinct-keeps-each-closure
+meta ["test"] fn () {
+    kept distinct([adder(1), adder(2), adder(3), adder(1)])
+    assert-eq(3, length(kept))
+    assert-eq([11, 12, 13], map(kept, (f) { f(10) }))
+}
+
+test-closures-as-map-keys
+meta ["test"] fn () {
+    counts frequencies([adder(1), adder(2), adder(1)])
+    assert-eq([2, 1], vals(counts))
+    labels assoc(assoc({}, adder(1), "one"), adder(2), "two")
+    assert-eq("one", get(labels, adder(1)))
+    assert-eq("two", get(labels, adder(2)))
+    assert-eq(null, get(labels, adder(3)))
+}
+
+test-captured-collections-count
+meta ["test"] fn () {
+    assert-eq(false, eq(adder([1]), adder([2])))
+    assert-eq(true, eq(adder([1, {a: 2}]), adder([1, {a: 2}])))
+}
+
+test-order-agrees-with-equality
+meta ["test"] fn () {
+    one-way sort([adder(1), adder(2), adder(3)])
+    assert-eq(one-way, sort([adder(3), adder(1), adder(2)]))
+    assert-eq(one-way, sort([adder(2), adder(3), adder(1)]))
+    assert-eq([1, 2, 3], sort(map(one-way, (f) { f(0) })))
+}
+
+// The same zero-argument lambda, once stored as a value and once given to a
+// lazy parameter: they used to share one constant, and reading the stored one
+// ran it.
+calls fn (): Int { 7 }
+
+register fn (f: Fn): Map { {f: f} }
+
+or-else fn (v: Any, lazy fallback: Any): Any { if(is-null(v), fallback, v) }
+
+lazily fn (v: Any): Any { or-else(v, () { calls() }) }
+
+stored fn (): Map { register(() { calls() }) }
+
+test-a-stored-lambda-is-not-the-lazy-one
+meta ["test"] fn () {
+    job stored()
+    assert-eq(true, is-fn(job.f), "reading the field does not call it")
+    assert-eq(7, job.f())
+    lazily(null)
+}

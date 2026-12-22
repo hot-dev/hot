@@ -329,7 +329,7 @@ listen fn (port: Port): Str { `p${port}` }
         types,
         &[
             "a fn (listen: Fn): Any { listen(0) }",
-            "b fn (): Any { 
+            "b fn (): Any {
   listen (x) { add(x, 5) }
   listen(0) }",
             "c map([(x) { mul(x, 2) }], (listen) { listen(0) })",
@@ -349,7 +349,7 @@ listen fn (port: Port): Str { `p${port}` }
                 "constraint-violation",
             ),
             (
-                "a fn (b: Bool): Any { cond { b => { 
+                "a fn (b: Bool): Any { cond { b => {
   listen 1
   listen } => { listen(0) } } }",
                 "constraint-violation",

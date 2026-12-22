@@ -80,7 +80,7 @@ fn quiet(value: D256) -> D256 {
 #[inline(always)]
 pub fn dec_or_err(result: D256) -> Val {
     if result.is_finite() {
-        Val::Dec(result)
+        Val::dec(result)
     } else {
         dec_not_finite(result)
     }

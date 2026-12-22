@@ -710,6 +710,87 @@ run fn (n: Int): Vec { step(0, n, []) }"#,
         }
     }
 
+    /// A deep assignment loads a variable, writes to it and stores it again,
+    /// so a collection built by one is written in place too, and so is the
+    /// part of a record or a Map that `m.items[] x` grows.
+    #[test]
+    fn a_collection_built_by_assignment_is_written_in_place() {
+        let builders = [
+            ("an append", "acc[] x\n acc", "[]"),
+            ("a key", "acc[x] x\n acc", "{}"),
+            ("a named key", "acc.last x\n acc[x] x\n acc", "{}"),
+            ("two appends", "acc[] x\n acc[] x\n acc", "[]"),
+            ("an append to a part", "acc.items[] x\n acc", "{n: 1, items: []}"),
+            ("a key of a part", "acc.items[x] x\n acc", "{n: 1, items: {}}"),
+            ("a part found by a variable", "k \"items\"\n acc[k][] x\n acc", "{n: 1, items: []}"),
+            ("a part of a record", "acc.items[] x\n acc", "Bag({n: 1, items: []})"),
+            ("another name for it", "v acc\n v[] x\n v", "[]"),
+        ];
+        const RUN_TO_RUN: usize = 200_000;
+        let forms = builders.into_iter().flat_map(|(name, body, initial)| {
+            [
+                (name, format!("(acc, x) {{\n {body}\n }}"), body, initial),
+                (name, "step".to_string(), body, initial),
+            ]
+        });
+        for (name, step, body, initial) in forms {
+            let program = |n: usize| {
+                format!(
+                    "::t ns\nBag type {{ n: Int, items: Vec }}\nstep fn (acc: Any, x: Any): Any {{\n {body}\n}}\nrun fn (n: Int): Any {{\n reduce(range(n), {step}, {initial})\n}}\nis-null(run({n}))"
+                )
+            };
+            let small = interpreted_writes(&program(2000));
+            let large = interpreted_writes(&program(6000));
+            assert!(
+                large.1 <= small.1 + RUN_TO_RUN,
+                "{name}: the items copied grew with the collection, from {small:?} to {large:?}"
+            );
+            assert!(
+                large.0 >= small.0 + 3900,
+                "{name}: writes in place did not grow, from {small:?} to {large:?}"
+            );
+        }
+    }
+
+    /// Taking a value out of its variable for a write leaves everything else
+    /// that holds it, or that reads the variable, as it was.
+    #[test]
+    fn a_write_by_assignment_leaves_the_other_holders() {
+        let src = r#"::t ns
+Bag type { n: Int, items: Vec }
+branch fn (m: Map, on: Bool): Vec {
+    cond {
+        on => {
+            m.items[] 9
+            length(m.items)
+        }
+    }
+    [length(m.items), m.n]
+}
+closure fn (m: Map): Vec {
+    seen () { length(m.items) }
+    m.items[] 9
+    [seen(), length(m.items)]
+}
+held fn (m: Map): Vec {
+    part m.items
+    m.items[] 9
+    m.items[] length(m.items)
+    [length(part), length(m.items), last(m.items)]
+}
+failed fn (b: Bag): Vec {
+    kept b
+    b.items 5
+    [is-err(b), length(kept.items)]
+}
+m {n: 1, items: [1]}
+[branch(m, true), branch(m, false), closure(m), held(m), failed(Bag(m)), length(m.items)]"#;
+        assert_same_with_and_without_jit(
+            src,
+            &val!([[1, 1], [1, 1], [1, 2], [1, 3, 2], [true, 1], 1]),
+        );
+    }
+
     /// Counting into a Map writes keys it already holds, so the Map stops
     /// growing while every call still writes it. Compiled code must write
     /// it in place all the same, whether the reducer reads the count first
@@ -10104,7 +10185,7 @@ show(5)"#;
             assert!(
                 out.as_ref()
                     .is_err_and(|e| e.contains("first requires a collection")
-                        || e.contains("of `::hot::coll/first` expected Str | Vec | Map")),
+                        || e.contains("of `::hot::coll/first` expected Str | Vec, got")),
                 "with {conf:?}, expected a halt, got {out:?}"
             );
         }

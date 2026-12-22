@@ -127,6 +127,17 @@ macro_rules! validate_args_range {
     };
 }
 
+/// Answer a native's Err when a `limits` check refuses what it would produce.
+/// Usage: check_limit!(limits::check_collection_size("range", count));
+#[macro_export]
+macro_rules! check_limit {
+    ($check:expr) => {
+        if let Err(refused) = $check {
+            return $crate::lang::hot::r#type::HotResult::Err(refused);
+        }
+    };
+}
+
 /// Check only arguments about to be copied into an external representation.
 #[macro_export]
 macro_rules! validate_expansion {

@@ -2,7 +2,10 @@
 ::hot::test::constructor-siblings ns
 meta ["test"]
 
-Point type { x: Int, y: Int }
+Point type {
+    x: Int,
+    y: Int
+}
 fn
 (s: Str): Point {
     parts split(s, ",")
@@ -10,7 +13,10 @@ fn
 },
 (x: Int, y: Int): Point { Point({x: x, y: y}) }
 
-Span type { from: Int, to: Int }
+Span type {
+    from: Int,
+    to: Int
+}
 fn
 (from: Int, to: Int): Span { Span({from: from, to: to}) },
 (to: Int): Span { 0 |> Span(to) },
@@ -27,9 +33,26 @@ meta ["test"] fn () {
     assert-eq(Span({from: 2, to: 4}), Span(1, 2, 2))
 }
 
+Range type {
+    from: Int,
+    to: Int
+}
+fn
+(to: Int): Range { Range(0, to) },
+(from: Int, to: Int): Range { Range({from: from, to: to}) }
+
+test-a-direct-call-reaches-a-constructor-declared-after
+meta ["test"] fn () {
+    assert-eq(Range({from: 0, to: 10}), Range(10))
+    assert-eq(Range({from: 2, to: 10}), Range(2, 10))
+}
+
 test-a-local-type-calls-a-constructor-declared-after
 meta ["test"] fn () {
-    Pair type { a: Int, b: Int }
+    Pair type {
+        a: Int,
+        b: Int
+    }
     fn
     (both: Int): Pair { both |> Pair(both) },
     (a: Int, b: Int): Pair { Pair({a: a, b: b}) }

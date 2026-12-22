@@ -1,0 +1,107 @@
+// A constructor takes an `Ok` for a field by its value, and an `Err` stops the
+// construction, as a parameter of the field's type would have it. A field that
+// can hold a Result (`Any`, `Result`) keeps it.
+::hot::test::result-in-fields ns
+meta ["test"]
+
+dynamic fn (value: Any): Any { value }
+
+given fn (n: Any): Any { ok(n) }
+
+refused fn (n: Any): Any { err(`no ${n}`) }
+
+Pos type Int where gt(%, 0)
+
+Point type {
+    x: Int,
+    y: Int
+}
+
+Line type {
+    from: Point,
+    size: Pos,
+    label: Str?
+}
+
+Kept type {
+    any: Any,
+    result: Result,
+    plain: Int
+}
+
+Tagged type {
+    tags: Vec<Str>,
+    sizes: Map<Str, Int>
+}
+
+Shape enum { Dot(Point), Size(Pos), Count(Int) }
+
+test-an-ok-is-taken-by-its-value
+meta ["test"] fn () {
+    by-map Point({x: given(5), y: 1})
+    assert-eq(5, by-map.x)
+    assert-eq(Point({x: 5, y: 1}), by-map)
+    assert-eq(Point({x: 5, y: 1}), Point(x: given(5), y: 1), "by name")
+    assert-eq(Point({x: 5, y: 1}), Point(dynamic({x: given(5), y: 1})), "from a Map value")
+}
+
+test-an-ok-in-each-kind-of-field
+meta ["test"] fn () {
+    line Line({from: given(Point({x: 1, y: 2})), size: given(3), label: given("a")})
+    assert-eq(Line({from: {x: 1, y: 2}, size: 3, label: "a"}), line)
+    nulls Line({from: given({x: 1, y: 2}), size: given(3), label: given(null)})
+    assert-eq(null, nulls.label)
+    tagged Tagged({tags: given(["a"]), sizes: given({a: 1})})
+    assert-eq(Tagged({tags: ["a"], sizes: {a: 1}}), tagged)
+}
+
+test-an-ok-in-a-payload
+meta ["test"] fn () {
+    assert-eq(Shape.Count(5), Shape.Count(given(5)))
+    assert-eq(Shape.Size(5), Shape.Size(given(5)))
+    assert-eq(Shape.Dot(Point({x: 1, y: 2})), Shape.Dot(given(Point({x: 1, y: 2}))))
+}
+
+test-the-value-is-checked
+meta ["test"] fn () {
+    assert-eq(true, is-err(Line({from: {x: 1, y: 2}, size: given(-3)})))
+    assert-eq(true, is-err(Point(dynamic({x: given("a"), y: 1}))))
+    assert-eq(true, is-err(Shape.Size(given(-3))))
+}
+
+test-a-field-that-holds-a-result-keeps-it
+meta ["test"] fn () {
+    kept Kept({any: given(1), result: given(2), plain: given(3)})
+    assert-eq(true, is-type(kept.any, Result.Ok))
+    assert-eq(true, is-type(kept.result, Result.Ok))
+    assert-eq(3, kept.plain)
+    failed Kept({any: refused(1), result: refused(2), plain: 3})
+    assert-eq("no 1", err-value(failed.any))
+    assert-eq("no 2", err-value(failed.result))
+}
+
+build fn (n: Int): Int {
+    p Point({x: given(n), y: 1})
+    p.x
+}
+
+test-a-hot-function-takes-the-value
+meta ["test"] fn () {
+    assert-eq(44850, reduce(range(300), (acc, i) { add(acc, build(i)) }, 0))
+}
+
+// Compiled code makes a Result without calling hot-std's `ok`.
+wrap fn (value: Any): Result { ok(value) }
+
+fail-with fn (value: Any): Result { err(value) }
+
+test-compiled-code-makes-the-same-results
+meta ["test"] fn () {
+    values [1, "a", null, [1], {a: 1}, Point({x: 1, y: 2})]
+    for-each(range(300), (i) {
+        value get(values, mod(i, length(values)))
+        assert-eq(Result.Ok(value), wrap(value))
+        assert-eq(value, err-value(fail-with(value)))
+    })
+    assert-eq(true, all(range(300), (i) { is-type(ok(ok(i)), Result.Ok) }))
+}

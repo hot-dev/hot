@@ -1032,7 +1032,7 @@ impl Lexer {
 
         if has_decimal {
             match D256::from_str(&number, Context::default()) {
-                Ok(d) => Ok(TokenType::Dec(d)),
+                Ok(d) => Ok(TokenType::Dec(crate::val::unsigned_zero(d))),
                 Err(_) => Err(Box::new(self.error(LexerErrorKind::InvalidNumber(number)))),
             }
         } else {

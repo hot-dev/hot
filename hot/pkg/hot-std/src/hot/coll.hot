@@ -144,7 +144,8 @@ reduce
 meta {
     core: true,
     doc: """
-    Reduce `coll` using `reducer(acc, x)` starting with `initial`.
+    Reduce `coll` using `reducer(acc, x)` starting with `initial`. For a Map,
+    `x` is the pair `[key, value]`.
     Supports early termination: return `reduced(value)` from the reducer
     to stop iteration immediately and return `value`.
 
@@ -157,6 +158,9 @@ meta {
     reduce(["a", "b", "c"], (acc, x) { concat(acc, x) }, "")
     // "abc"
 
+    reduce({a: 1, b: 2}, (acc, entry) { add(acc, last(entry)) }, 0)
+    // 3
+
     // Short-circuit: stop when sum exceeds 5
     reduce([1, 2, 3, 4, 5], (acc, x) {
         total add(acc, x)
@@ -166,7 +170,7 @@ meta {
     ```
     """
 }
-fn (coll: Str | Vec | Map | ::hot::iter/Iter, reducer: Fn, initial: Any): Any {
+fn (coll: Vec | Map | ::hot::iter/Iter, reducer: Fn, initial: Any): Any {
     call-lib(::hot::coll/reduce, [coll, reducer, initial])
 }
 
@@ -175,7 +179,9 @@ concat
 meta {
     core: true,
     doc: """
-    Concatenate values of the same type (strings, vectors, or bytes).
+    Concatenate values of the same type (strings, vectors, or bytes). With a
+    string among them, any other value joins it as `Str(value)` reads, and
+    null adds nothing.
 
     **Example**
 
@@ -355,7 +361,8 @@ meta {
     doc: """
     Walk a path of keys through nested Maps/Vecs.
 
-    Returns the value at the nested path, or null (or a default) if any key is missing.
+    Returns the value at the nested path, or null (or a default) if any key is
+    missing. A null that is there is a value: it isn't replaced by the default.
 
     **Example**
 
@@ -579,7 +586,7 @@ meta {
     ```
     """
 }
-fn (coll: Str | Vec | Map): Any {
+fn (coll: Str | Vec): Any {
     call-lib(::hot::coll/first, [coll])
 }
 
@@ -598,7 +605,7 @@ meta {
     ```
     """
 }
-fn (coll: Str | Vec | Map): Any {
+fn (coll: Str | Vec): Any {
     call-lib(::hot::coll/last, [coll])
 }
 
@@ -617,7 +624,7 @@ meta {
     ```
     """
 }
-fn (coll: Str | Vec | Map): Str | Vec | Map {
+fn (coll: Str | Vec): Str | Vec {
     call-lib(::hot::coll/rest, [coll])
 }
 
@@ -636,7 +643,7 @@ meta {
     ```
     """
 }
-fn (coll: Str | Vec | Map): Str | Vec | Map {
+fn (coll: Str | Vec): Str | Vec {
     call-lib(::hot::coll/butlast, [coll])
 }
 
@@ -709,7 +716,7 @@ meta {
     ```
     """
 }
-fn (coll: Str | Vec | Map, func: Fn): Str | Vec | Map {
+fn (coll: Vec, func: Fn): Vec {
     call-lib(::hot::coll/partition-by, [coll, func])
 }
 
@@ -728,7 +735,7 @@ meta {
     ```
     """
 }
-fn (coll: Str | Vec | Map): Str | Vec | Map {
+fn (coll: Str | Vec): Str | Vec {
     call-lib(::hot::coll/distinct, [coll])
 }
 
@@ -747,7 +754,7 @@ meta {
     ```
     """
 }
-fn (coll: Str | Vec | Map): Str | Vec | Map {
+fn (coll: Str | Vec): Str | Vec {
     call-lib(::hot::coll/reverse, [coll])
 }
 
@@ -766,7 +773,7 @@ meta {
     ```
     """
 }
-fn (coll: Str | Vec | Map): Str | Vec | Map {
+fn (coll: Str | Vec): Str | Vec {
     call-lib(::hot::coll/sort, [coll])
 }
 
@@ -786,7 +793,7 @@ meta {
     ```
     """
 }
-fn (coll: Str | Vec | Map, func: Fn): Str | Vec | Map {
+fn (coll: Vec, func: Fn): Vec {
     call-lib(::hot::coll/sort-by, [coll, func])
 }
 
@@ -805,7 +812,7 @@ meta {
     ```
     """
 }
-fn (coll: Str | Vec | Map): Str | Vec | Map {
+fn (coll: Str | Vec): Str | Vec {
     call-lib(::hot::coll/shuffle, [coll])
 }
 
@@ -824,7 +831,7 @@ meta {
     ```
     """
 }
-fn (a: Str | Vec | Map, b: Str | Vec | Map): Str | Vec | Map {
+fn (a: Str | Vec, b: Str | Vec): Vec {
     call-lib(::hot::coll/interleave, [a, b])
 }
 
@@ -840,10 +847,13 @@ meta {
     ```hot
     interpose(["a", "b", "c"], ",")
     // ["a", ",", "b", ",", "c"]
+
+    interpose("abc", "-")
+    // "a-b-c"
     ```
     """
 }
-fn (coll: Str | Vec | Map, separator: Any): Str | Vec | Map {
+fn (coll: Str | Vec, separator: Any): Str | Vec {
     call-lib(::hot::coll/interpose, [coll, separator])
 }
 
@@ -992,17 +1002,20 @@ some
 meta {
     core: true,
     doc: """
-    Return true if any element of `coll` satisfies `predicate`.
+    Return true if any element of `coll` satisfies `predicate`. For a Map,
+    a function of two parameters gets the key and the value, and a function of
+    one gets the pair `[key, value]`.
 
     **Example**
 
     ```hot
     some([1, 2, 3, 4], gt(%, 3))   // true
     some([1, 2, 3], gt(%, 5))      // false
+    some({a: 1, b: 2}, (k, v) { gt(v, 1) })  // true
     ```
     """
 }
-fn (coll: Str | Vec | Map | ::hot::iter/Iter, predicate: Fn): Bool {
+fn (coll: Vec | Map | ::hot::iter/Iter, predicate: Fn): Bool {
     call-lib(::hot::coll/some, [coll, predicate])
 }
 
@@ -1011,7 +1024,9 @@ all
 meta {
     core: true,
     doc: """
-    Return true if all elements of `coll` satisfy `predicate`.
+    Return true if all elements of `coll` satisfy `predicate`. For a Map,
+    a function of two parameters gets the key and the value, and a function of
+    one gets the pair `[key, value]`.
 
     **Example**
 
@@ -1019,10 +1034,11 @@ meta {
     all([2, 4, 6], eq(mod(%, 2), 0))  // true (all even)
     all([1, 2, 3], gt(%, 0))          // true (all positive)
     all([1, 2, 3], gt(%, 2))          // false
+    all({a: 1, b: 2}, (k, v) { gt(v, 0) })  // true
     ```
     """
 }
-fn (coll: Str | Vec | Map | ::hot::iter/Iter, predicate: Fn): Bool {
+fn (coll: Vec | Map | ::hot::iter/Iter, predicate: Fn): Bool {
     call-lib(::hot::coll/all, [coll, predicate])
 }
 
@@ -1033,6 +1049,10 @@ meta {
     doc: """
     Return the first element of `coll` that satisfies `predicate`, or null if none match.
     Short-circuits: stops iterating as soon as a match is found.
+    For a Map,
+    a function of two parameters gets the key and the value, and a function of
+    one gets the pair `[key, value]`. The entry it finds is
+    returned as the pair.
 
     **Example**
 
@@ -1048,13 +1068,16 @@ meta {
     find-first(users, eq(%.email, "b@b.com"))
     // {name: "Bob", email: "b@b.com"}
 
+    find-first({a: 1, b: 2}, (k, v) { gt(v, 1) })
+    // ["b", 2]
+
     // With or for a default
     items [{id: 1}, {id: 2, featured: true}]
     or(find-first(items, %.featured), first(items))
     ```
     """
 }
-fn (coll: Vec | ::hot::iter/Iter, predicate: Fn): Any {
+fn (coll: Vec | Map | ::hot::iter/Iter, predicate: Fn): Any {
     call-lib(::hot::coll/find_first, [coll, predicate])
 }
 
@@ -1117,6 +1140,8 @@ meta {
     core: true,
     doc: """
     Return a subrange from `coll` from `start` (inclusive) to optional `end` (exclusive).
+    Positions count from 0 at the start, never from the end: a negative
+    `start` gives an empty result, and a negative `end` is no end.
 
     **Example**
 
@@ -1180,21 +1205,26 @@ mapcat
 meta {
     core: true,
     doc: """
-    Map `f` over `coll` and concatenate the results.
+    Map `f` over `coll` and concatenate the results. For a Map,
+    a function of two parameters gets the key and the value, and a function of
+    one gets the pair `[key, value]`.
 
     **Example**
 
     ```hot
     mapcat([1, 2, 3], [%, mul(%, 10)])
     // [1, 10, 2, 20, 3, 30]
+
+    mapcat({a: 1, b: 2}, (k, v) { [k, v] })
+    // ["a", 1, "b", 2]
     ```
     """
 }
 fn
-(coll: Str | Vec | Map, f: Fn): Str | Vec | Map {
+(coll: Vec | Map, f: Fn): Vec {
     call-lib(::hot::coll/mapcat, [coll, f])
 },
-(coll: Str | Vec | Map, f: Fn, on-err: OnErr): Str | Vec | Map {
+(coll: Vec | Map, f: Fn, on-err: OnErr): Vec {
     call-lib(::hot::coll/mapcat, [coll, f, on-err])
 }
 

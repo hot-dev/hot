@@ -14,9 +14,13 @@ tools {
     scaled: (x, by) { mul(x, by) },
     deep: {inc: (x) { add(x, 1) }},
 }
+
 imported ::values/triple
 
-Circle type { radius: Int }
+Circle type {
+    radius: Int
+}
+
 Shape enum { Circle(Circle), Label(Str), Dot }
 
 test-a-value-is-called-by-its-qualified-name

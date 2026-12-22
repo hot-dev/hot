@@ -400,7 +400,7 @@ fn search_result_to_val(result: &store::SearchResult) -> Val {
     map.insert(Val::from("value"), json_to_val(result.entry.value.clone()));
     map.insert(
         Val::from("score"),
-        Val::Dec(fastnum::D256::from(result.score)),
+        Val::dec(fastnum::D256::from(result.score)),
     );
     Val::map(map)
 }

@@ -6,6 +6,8 @@ meta {
     core: true,
     doc: """
     Return true if all the values are equal. One value is equal to itself.
+    Two functions are equal when they are the same code and the values they
+    captured are equal.
 
     **Example**
 

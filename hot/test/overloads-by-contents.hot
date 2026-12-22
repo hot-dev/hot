@@ -1,0 +1,120 @@
+// Overloads that differ only in what a collection holds are told apart by what
+// the argument holds when the call runs. The last one declared used to run
+// whatever it was given.
+::hot::test::overloads-by-contents ns
+meta ["test"]
+
+dynamic fn (value: Any): Any { value }
+
+Point type {
+    x: Int,
+    y: Int
+}
+
+Label type {
+    text: Str
+}
+
+Pos type Int where gt(%, 0)
+
+of-vec fn
+(xs: Vec<Int>): Str { "ints" },
+(xs: Vec<Str>): Str { "strs" }
+
+of-vec-other-way fn
+(xs: Vec<Str>): Str { "strs" },
+(xs: Vec<Int>): Str { "ints" }
+
+of-map fn
+(m: Map<Str, Int>): Str { "ints" },
+(m: Map<Str, Str>): Str { "strs" }
+
+of-records fn
+(xs: Vec<Point>): Str { "points" },
+(xs: Vec<Label>): Str { "labels" }
+
+of-nested fn
+(xs: Vec<Vec<Int>>): Str { "ints" },
+(xs: Vec<Vec<Str>>): Str { "strs" }
+
+of-any fn
+(xs: Vec<Int>): Str { "ints" },
+(xs: Vec): Str { "vec" }
+
+of-any-other-way fn
+(xs: Vec): Str { "vec" },
+(xs: Vec<Int>): Str { "ints" }
+
+of-union fn
+(xs: Vec<Int | Str>): Str { "either" },
+(xs: Vec<Int>): Str { "ints" }
+
+of-refined fn
+(xs: Vec<Pos>): Str { "positive" },
+(xs: Vec<Int>): Str { "ints" }
+
+second fn
+(label: Str, xs: Vec<Int>): Str { "ints" },
+(label: Str, xs: Vec<Str>): Str { "strs" }
+
+test-a-vec-goes-by-its-items
+meta ["test"] fn () {
+    assert-eq("ints", of-vec(dynamic([1, 2])))
+    assert-eq("strs", of-vec(dynamic(["a"])))
+    assert-eq("ints", of-vec-other-way(dynamic([1, 2])))
+    assert-eq("strs", of-vec-other-way(dynamic(["a"])))
+    assert-eq("ints", second("x", dynamic([1])))
+    assert-eq("strs", second("x", dynamic(["a"])))
+}
+
+test-a-map-goes-by-its-values
+meta ["test"] fn () {
+    assert-eq("ints", of-map(dynamic({a: 1})))
+    assert-eq("strs", of-map(dynamic({a: "x"})))
+}
+
+test-records-and-nested-collections
+meta ["test"] fn () {
+    assert-eq("points", of-records(dynamic([Point({x: 1, y: 2})])))
+    assert-eq("labels", of-records(dynamic([Label({text: "a"})])))
+    assert-eq("ints", of-nested(dynamic([[], [1]])))
+    assert-eq("strs", of-nested(dynamic([[], ["a"]])))
+}
+
+test-the-closer-type-comes-first
+meta ["test"] fn () {
+    assert-eq("ints", of-any(dynamic([1])))
+    assert-eq("vec", of-any(dynamic(["a"])))
+    assert-eq("ints", of-any-other-way(dynamic([1])))
+    assert-eq("vec", of-any-other-way(dynamic(["a"])))
+    assert-eq("ints", of-union(dynamic([1])))
+    assert-eq("either", of-union(dynamic([1, "a"])))
+    assert-eq("positive", of-refined(dynamic([1, 2])))
+    assert-eq("ints", of-refined(dynamic([1, -2])))
+}
+
+// The choice for one call says nothing of the next.
+test-calls-in-turn
+meta ["test"] fn () {
+    kinds map([[1], ["a"], [2], ["b"]], (xs) { of-vec(xs) })
+    assert-eq(["ints", "strs", "ints", "strs"], kinds)
+    by-name map([[1], ["a"], [2], ["b"]], of-vec)
+    assert-eq(["ints", "strs", "ints", "strs"], by-name)
+}
+
+pick fn (xs: Any): Str { of-vec(xs) }
+
+test-a-hot-function-chooses-the-same
+meta ["test"] fn () {
+    picked map(range(300), (i) { pick(if(eq(mod(i, 2), 0), [i], [`${i}`])) })
+    assert-eq("ints", get(picked, 298))
+    assert-eq("strs", get(picked, 299))
+    assert-eq(2, length(distinct(picked)))
+}
+
+// An empty collection says nothing: the last one declared runs, as before.
+test-an-empty-collection
+meta ["test"] fn () {
+    assert-eq("strs", of-vec(dynamic([])))
+    assert-eq("ints", of-vec-other-way(dynamic([])))
+}

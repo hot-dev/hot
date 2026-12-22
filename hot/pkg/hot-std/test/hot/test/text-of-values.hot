@@ -1,0 +1,63 @@
+// `concat`, `interpose` and templates write a value as `Str` does. `concat`
+// and `interpose` used to write Rust's debug text (`a[Int(1), Str("x")]`).
+::hot::test::text-of-values ns
+meta ["test"]
+
+dynamic fn (value: Any): Any { value }
+
+Meters type Int
+
+Point type {
+    x: Int,
+    y: Int
+}
+
+test-concat-writes-values-as-str-does
+meta ["test"] fn () {
+    for-each([[1, "x"], {a: 1, b: [2]}, 1.5, true, Meters(5), Point({x: 1, y: 2})], (value) {
+        assert-eq(`a${Str(value)}`, concat("a", dynamic(value)))
+        assert-eq(`a${Str(value)}z`, concat("a", dynamic(value), "z"))
+    })
+    assert-eq("a5", concat("a", Byte(5)), "a byte by its number")
+}
+
+test-interpose-writes-values-as-str-does
+meta ["test"] fn () {
+    assert-eq(`a${Meters(5)}b`, interpose("ab", Meters(5)))
+    assert-eq(`a${Str([1, "x"])}b`, interpose("ab", [1, "x"]))
+    assert-eq("", interpose("", ","))
+    assert-eq([], interpose([], ","))
+    assert-eq("a", interpose("a", ","))
+}
+
+pieces fn (value: Any): Str { concat("v=", value, ";") }
+
+test-a-hot-function-writes-the-same-text
+meta ["test"] fn () {
+    texts distinct(map(range(300), (i) { pieces([1, "x"]) }))
+    assert-eq([`v=${Str([1, "x"])};`], texts)
+    reduced-text reduce(range(300), (acc, i) { concat(acc, [i]) }, "")
+    assert-eq(join(map(range(300), (i) { Str([i]) }), ""), reduced-text)
+}
+
+test-dollar-keys-are-shown
+meta ["test"] fn () {
+    schema from-json(`{"$ref": "#/defs/a", "type": "object"}`)
+    assert-eq(true, contains(Str(schema), "$ref"))
+    assert-eq(true, contains(`${schema}`, "#/defs/a"))
+    assert-eq(true, contains(Str({inner: schema}), "$ref"), "nested")
+}
+
+Shape enum { Round(Meters), Flat }
+
+test-functions-and-types-read-as-their-name
+meta ["test"] fn () {
+    assert-eq("::hot::test::text-of-values/Shape", Str(Shape))
+    assert-eq("a::hot::test::text-of-values/Shape", concat("a", dynamic(Shape)))
+}
+
+test-type-tags-are-not-shown
+meta ["test"] fn () {
+    assert-eq(false, contains(Str(Point({x: 1, y: 2})), "$type"))
+    assert-eq(false, contains(Str([Point({x: 1, y: 2})]), "$type"))
+}

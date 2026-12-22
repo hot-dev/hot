@@ -38,6 +38,10 @@
 //!   taken. Nor is a name the frame doesn't bind itself on every run of the
 //!   body (a capture, or a local bound in one branch): another run of the
 //!   same body can sit above this one and read such a name from this frame.
+//! - `v[] x` and `m.k x` load a variable, write to it and store it again.
+//!   Between the load and the store nothing runs that could look the name
+//!   up, and an error there ends the body, so the binding's value can be
+//!   taken for the write (see `held_until_stored`).
 
 use crate::lang::bytecode::{
     Constant, ConstantId, FlowType, FunctionId, FunctionInfo, Instruction, LambdaInfo, RegisterId,
@@ -60,6 +64,15 @@ pub mod flag {
     /// On a `LoadVar`: this is the last read of a binding of the frame the
     /// body runs in, so the load may take the value out of the binding.
     pub const VAR: u8 = 1 << 4;
+    /// On a property access: the next instruction to touch the object writes
+    /// the part back (`m.items[] x` reads `m.items`, appends and stores it),
+    /// so the access may take the part out of an object it alone holds.
+    pub const PART: u8 = 1 << 5;
+    /// On a `LoadVar` or `LoadVarOrDefault`: the binding it reads, one of
+    /// the frame the body runs in, is stored again before anything can read
+    /// it, so the load may take the value out of it. Unlike `VAR`, the name
+    /// is read later.
+    pub const REBOUND: u8 = 1 << 6;
 }
 
 /// The registers one instruction touches.
@@ -646,6 +659,7 @@ pub fn plan_with_functions(
     };
     let regions = Regions::of(instructions);
     plan_registers(instructions, &operands, regions.as_ref(), &mut flags);
+    plan_parts(instructions, constants, &operands, &mut flags);
     report_calls_keeping_arguments(instructions, &flags);
     if let Some(regions) = &regions {
         plan_variables(
@@ -830,6 +844,24 @@ impl Regions {
         }
     }
 
+    /// Whether no branch of the flow `flow` starts or ends from the
+    /// instruction at `from` to the one at `to`, both in the flow. What tests one
+    /// branch then runs in order, as in a block, whatever flows it holds of
+    /// its own: `if(f(a, if(b, 0, 1)), ..)`.
+    fn no_branch_between(
+        &self,
+        instructions: &[Instruction],
+        flow: usize,
+        from: usize,
+        to: usize,
+    ) -> bool {
+        (from..to).all(|at| match instructions[at] {
+            Instruction::CondBranchStart { .. } => self.of[at] != flow,
+            Instruction::CondBranchEnd { .. } => self.parent[self.of[at]] != flow,
+            _ => true,
+        })
+    }
+
     /// Whether the instruction at `later` can still run once the one at
     /// `earlier`, which comes before it in the body, has. It can't when
     /// `earlier` is in a branch of a flow that runs one branch and `later`
@@ -926,7 +958,14 @@ fn plan_registers(
                     run_of[*write] == run_of[index]
                         || regions.is_some_and(|regions| {
                             let block = regions.of[*write];
-                            regions.in_order[block] && regions.encloses(block, regions.of[index])
+                            regions.encloses(block, regions.of[index])
+                                && (regions.in_order[block]
+                                    || regions.no_branch_between(
+                                        instructions,
+                                        block,
+                                        index,
+                                        *write,
+                                    ))
                         })
                 }
             }
@@ -1065,6 +1104,158 @@ fn plan_variables<'a>(
             flags[index] |= flag::VAR;
         }
     }
+    let mut stored: AHashSet<(usize, &str)> = parameters
+        .iter()
+        .map(|parameter| (0, parameter.as_str()))
+        .collect();
+    for (index, instruction) in instructions.iter().enumerate() {
+        match instruction {
+            I::StoreVar { var_name, .. } => {
+                if let Some(name) = constant_name(constants, *var_name) {
+                    stored.insert((regions.of[index], name));
+                }
+            }
+            I::LoadVar { var_name, .. } | I::LoadVarOrDefault { var_name, .. } => {
+                if let Some(name) = constant_name(constants, *var_name)
+                    // The binding it reads is the one the store replaces.
+                    && stored.contains(&(regions.of[index], name))
+                    && !nested.names.contains(name)
+                    && held_until_stored(instructions, constants, name, index)
+                {
+                    flags[index] |= flag::REBOUND;
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+/// Whether the value of `name` that the instruction at `index` loads is
+/// stored under that name again before anything can look the name up: only
+/// the instructions of a deep assignment stand between the two.
+fn held_until_stored(
+    instructions: &[Instruction],
+    constants: &[Constant],
+    name: &str,
+    index: usize,
+) -> bool {
+    use Instruction as I;
+    for instruction in &instructions[index + 1..] {
+        match instruction {
+            I::StoreVar { var_name, .. } => {
+                return constant_name(constants, *var_name) == Some(name);
+            }
+            I::LoadVar { var_name, .. } | I::LoadVarOrDefault { var_name, .. } => {
+                if constant_name(constants, *var_name) == Some(name) {
+                    return false;
+                }
+            }
+            I::LoadConst { .. }
+            | I::Move { .. }
+            | I::DotAccess { .. }
+            | I::DotAccessOrDefault { .. }
+            | I::DynamicDotAccess { .. }
+            | I::DotSet { .. }
+            | I::DynamicDotSet { .. }
+            | I::VecAppend { .. } => {}
+            _ => return false,
+        }
+    }
+    false
+}
+
+/// Mark the property accesses whose object is next touched by the write that
+/// puts the part back (`Instruction::DotSet`'s `back`).
+fn plan_parts(
+    instructions: &[Instruction],
+    constants: &[Constant],
+    operands: &[Operands],
+    flags: &mut [u8],
+) {
+    use Instruction as I;
+    /// The property an access or a write names.
+    #[derive(PartialEq)]
+    enum Property<'a> {
+        Named(ConstantId),
+        /// The variable its register was last loaded from.
+        Variable(&'a str),
+    }
+    let loaded_from = |register: RegisterId, before: usize| {
+        let load = instructions[..before]
+            .iter()
+            .zip(operands)
+            .rev()
+            .take(2)
+            .find(|(_, ops)| ops.write == Some(register))?;
+        match load.0 {
+            I::LoadVar { var_name, .. } => constant_name(constants, *var_name),
+            _ => None,
+        }
+    };
+    for (index, instruction) in instructions.iter().enumerate() {
+        let (object, property) = match instruction {
+            I::DotAccess {
+                object, property, ..
+            }
+            | I::DotAccessOrDefault {
+                object, property, ..
+            } => (*object, Some(Property::Named(*property))),
+            I::DynamicDotAccess {
+                object, property, ..
+            } => (
+                *object,
+                loaded_from(*property, index).map(Property::Variable),
+            ),
+            _ => continue,
+        };
+        let Some(property) = property else { continue };
+        for (offset, next) in instructions[index + 1..].iter().enumerate() {
+            let at = index + 1 + offset;
+            let ops = &operands[at];
+            let same = match next {
+                I::DotSet {
+                    object: target,
+                    property: written,
+                    back: true,
+                    ..
+                } => *target == object && property == Property::Named(*written),
+                I::DynamicDotSet {
+                    object: target,
+                    property: written,
+                    back: true,
+                    ..
+                } => {
+                    *target == object
+                        && loaded_from(*written, at).map(Property::Variable).as_ref()
+                            == Some(&property)
+                }
+                _ => false,
+            };
+            if same {
+                flags[index] |= flag::PART;
+                break;
+            }
+            // A deep assignment is a straight line: nothing else reads the
+            // object, and nothing rebinds the variable it is indexed by.
+            let in_line = matches!(
+                next,
+                I::LoadConst { .. }
+                    | I::LoadVar { .. }
+                    | I::DotAccess { .. }
+                    | I::DotAccessOrDefault { .. }
+                    | I::DynamicDotAccess { .. }
+                    | I::DotSet { .. }
+                    | I::DynamicDotSet { .. }
+                    | I::VecAppend { .. }
+            );
+            if !in_line
+                || ops.write == Some(object)
+                || ops.all_reads().any(|register| register == object)
+            {
+                break;
+            }
+        }
+    }
 }
 
 /// How many later mentions of a name [`nothing_follows`] will rule out one
@@ -1174,6 +1365,98 @@ mod tests {
         assert_eq!(plan[4], flag::FIRST);
         assert_eq!(plan[8] & flag::RANGE, flag::RANGE);
         assert_eq!(plan[9], flag::FIRST);
+    }
+
+    #[test]
+    fn a_deep_assignment_takes_the_value_it_stores_back() {
+        // m.items[] x, then a read of m
+        let constants = strings(&["m", "items", "x", "empty"]);
+        let or_default = |dest, object, property| Instruction::DotAccessOrDefault {
+            dest,
+            object,
+            property,
+            default_value: 3,
+        };
+        let append = Instruction::VecAppend { vec: 3, value: 1 };
+        let write_back = |property| Instruction::DotSet {
+            object: 2,
+            property,
+            value: 3,
+            back: true,
+        };
+        let store = |var_name| Instruction::StoreVar { var_name, value: 2 };
+        let body = |middle: Vec<Instruction>| {
+            let mut body = vec![load(1, 2), load(2, 0)];
+            body.extend(middle);
+            body.extend([load(4, 0), Instruction::Return { value: 4 }]);
+            plan_of(&body, &["m", "x"], &constants)
+        };
+        let plan = body(vec![
+            or_default(3, 2, 1),
+            append.clone(),
+            write_back(1),
+            store(0),
+        ]);
+        assert_eq!(plan[1], flag::REBOUND, "m is stored before it is read");
+        assert_eq!(plan[2] & flag::PART, flag::PART, "m.items is written back");
+        // Written back under another name, or read in between.
+        let plan = body(vec![
+            or_default(3, 2, 1),
+            append.clone(),
+            write_back(2),
+            store(0),
+        ]);
+        assert_eq!(plan[2] & flag::PART, 0);
+        let plan = body(vec![
+            or_default(3, 2, 1),
+            mov(5, 2),
+            append.clone(),
+            write_back(1),
+            store(0),
+        ]);
+        assert_eq!(plan[2] & flag::PART, 0);
+        // Stored under another name, or a call that could look m up.
+        let plan = body(vec![
+            or_default(3, 2, 1),
+            append.clone(),
+            write_back(1),
+            store(2),
+        ]);
+        assert_eq!(plan[1], 0);
+        let plan = body(vec![
+            or_default(3, 2, 1),
+            call(6, 5, 7, 0),
+            append,
+            write_back(1),
+            store(0),
+        ]);
+        assert_eq!(plan[1], 0);
+    }
+
+    #[test]
+    fn a_value_bound_outside_a_branch_stays_for_what_follows() {
+        // In a branch, the store binds a name of the branch's own.
+        let constants = strings(&["m", "x"]);
+        let body = [
+            load(1, 1),
+            cond_flow(),
+            branch(1),
+            load(2, 0),
+            Instruction::VecAppend { vec: 2, value: 1 },
+            Instruction::StoreVar {
+                var_name: 0,
+                value: 2,
+            },
+            Instruction::CondBranchEnd {
+                branch_name: 0,
+                result: 2,
+            },
+            Instruction::EndFlow { dest: 3 },
+            load(4, 0),
+            Instruction::Return { value: 4 },
+        ];
+        let plan = plan_of(&body, &["m", "x"], &constants);
+        assert_eq!(plan[3], 0);
     }
 
     #[test]
@@ -1405,6 +1688,46 @@ mod tests {
         assert_eq!(plan[4] & flag::RANGE, 0);
         assert_eq!(calls_keeping_arguments(&body, &plan), vec![4]);
         assert_eq!(plan[11], flag::FIRST);
+    }
+
+    #[test]
+    fn a_test_runs_in_order_around_a_flow_it_holds() {
+        // if(f(g(1), if(8, 1, _)), ..): the inner call's argument register 1
+        // is the outer call's next slot, written after the inner `if`.
+        let body = [
+            cond_flow(),
+            constant(1, 0),
+            call(5, 9, 1, 1),
+            cond_flow(),
+            branch(8),
+            constant(6, 0),
+            branch_end(6),
+            Instruction::EndFlow { dest: 7 },
+            mov(1, 7),
+            call(2, 9, 1, 1),
+            branch(2),
+            constant(3, 0),
+            branch_end(3),
+            Instruction::EndFlow { dest: 4 },
+        ];
+        let plan = registers_only(&body);
+        assert_eq!(plan[2], flag::RANGE);
+        assert!(calls_keeping_arguments(&body, &plan).is_empty());
+        // What a branch ends with isn't replaced by the next one's test,
+        // which the flow then skips.
+        let body = [
+            cond_flow(),
+            branch(8),
+            constant(1, 0),
+            branch_end(1),
+            constant(1, 0),
+            branch(1),
+            constant(3, 0),
+            branch_end(3),
+            Instruction::EndFlow { dest: 4 },
+            mov(5, 1),
+        ];
+        assert_eq!(registers_only(&body)[3], 0);
     }
 
     #[test]

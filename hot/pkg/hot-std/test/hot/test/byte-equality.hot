@@ -1,0 +1,27 @@
+// `Byte(1)` equals `1`, so it finds the same Map entry whatever the size of
+// the Map: a small one is searched by comparing, a large one by hash.
+::hot::test::byte-equality ns
+meta ["test"]
+
+test-a-byte-finds-the-int-it-equals
+meta ["test"] fn () {
+    assert-eq(true, eq(Byte(1), 1))
+    small assoc({}, 1, "one")
+    assert-eq("one", get(small, Byte(1)), "small")
+    large reduce(range(100), (m, i) { assoc(m, i, `n${i}`) }, {})
+    assert-eq("n1", get(large, Byte(1)), "large")
+}
+
+test-distinct-does-not-depend-on-the-size
+meta ["test"] fn () {
+    assert-eq(1, length(distinct([1, Byte(1)])))
+    many concat(range(100), map(range(100), Byte(%)))
+    assert-eq(100, length(distinct(many)))
+}
+
+test-bytes-hash-as-the-vec-they-equal
+meta ["test"] fn () {
+    same eq(Bytes([1, 2]), [1, 2])
+    found length(distinct([Bytes([1, 2]), [1, 2]]))
+    assert-eq(if(same, 1, 2), found)
+}

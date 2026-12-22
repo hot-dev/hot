@@ -273,7 +273,8 @@ Server(body)  // Err: constructor of `Server` at `port` expected Int, got Str
 - A Map at an enum field builds the one variant it fits. At a closed enum, a Map that fits no variant, or more than one, fails. An open enum can have variants this program doesn't know, so there the Map stays as it is, for a `_` arm.
 - A `Vec<T>` or `Map<K, V>` of a record or enum treats each item or value as such a field: `Album type { photos: Map<Str, Photo> }` builds every value into a `Photo`, and a value that can't be one fails.
 - A failure inside a nested record, or a `Vec` or `Map` of records, is reported from the outermost record, with the whole path: `constructor of `Order` at `items[2].price` expected Dec, got Str`.
-- An `Err` given for a field, or among the items or values of a `Vec` or `Map` of records or enums, stops the construction and comes back as itself, unless the field is `Any`.
+- An `Ok` given for a field or an enum payload is taken by its value, as a parameter takes it: `Point({x: ok(5), y: 1})` is `Point({x: 5, y: 1})`. A field declared `Any` or `Result` keeps the `Ok`.
+- An `Err` given for a field, or among the items or values of a `Vec` or `Map` of records or enums, stops the construction and comes back as itself, unless the field is `Any` or `Result`.
 - A field of a type declared over a built-in one, such as `Meters type Int`, checks its value as that type and holds a `Meters`.
 - A type declared over a `Vec` or `Map` of records or enums builds what it holds the same way: `Circles type Vec<Circle>` builds every item into a `Circle`, and `Circles([{radius: "x"}])` fails at `[0].radius`. A `where` refinement of one builds them too, and its value stays a plain `Vec` or `Map`. A parameter of such a type checks what it's given and doesn't build it.
 - Fields of type `Any` or `Fn` aren't checked.
@@ -690,6 +691,12 @@ takes an argument:
    over a built-in one that takes it;
 5. as `Any`;
 6. through an arrow.
+
+Overloads that this leaves equal, such as `(xs: Vec<Int>)` and
+`(xs: Vec<Str>)`, are told apart by what the argument holds: `["a"]` goes to
+`(xs: Vec<Str>)`. Each item, and each key and value of a `Map`, is placed on
+the list above, and the overload whose worst item is best runs. A collection
+that holds nothing doesn't tell them apart, and then the last one declared runs.
 
 So `(x: Int | Str)` takes `1` before `(x: Dec)` does, and `(x: Map)` takes a
 Map literal before `(x: Point)` does, while a `Point` goes to `(x: Point)`.

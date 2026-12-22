@@ -8,7 +8,10 @@ base range(0, 2)
 with-base fn (n: Int): Vec { [...base, n] }
 
 tare add(10, 0)
-Weight type { grams: Int }
+Weight type {
+    grams: Int
+}
+
 Weight -> Str fn (w: Weight): Str { `${add(w.grams, tare)} g` }
 
 at add(0, 1)

@@ -1,0 +1,53 @@
+// No Dec is a negative zero. IEEE arithmetic gives one for `-1.5 * 0`, and it
+// orders below zero, so a balance multiplied by zero used to fail `gte(%, 0)`.
+::hot::test::dec-zero ns
+meta ["test"]
+
+dynamic fn (value: Any): Any { value }
+
+NotNegative type Dec where gte(%, 0)
+
+// Zero in every way that can be told from below zero.
+assert-zero fn (value: Any, from: Str) {
+    assert-eq(true, gte(value, 0), `${from} is at least 0`)
+    assert-eq(false, lt(value, 0), `${from} is not below 0`)
+    assert-eq(false, is-neg(value), `${from} is not negative`)
+    assert-eq(true, is-zero(value), `${from} is 0`)
+    assert-eq(false, starts-with(Str(value), "-"), `${from} is written without a sign`)
+}
+
+test-arithmetic-makes-a-plain-zero
+meta ["test"] fn () {
+    assert-zero(mul(-1.5, 0), "a product of literals")
+    assert-zero(mul(dynamic(-1.5), dynamic(0)), "a product")
+    assert-zero(mul(dynamic(0.0), dynamic(-3)), "a product with a negative Int")
+    assert-zero(div(dynamic(0.0), dynamic(-2)), "a quotient")
+    assert-zero(sub(dynamic(1.5), dynamic(1.5)), "a difference")
+    assert-zero(sub(0, dynamic(0.0)), "a negation")
+    assert-zero(round(dynamic(-0.2)), "a rounded value")
+    assert-zero(ceil(dynamic(-0.5)), "a ceiling")
+}
+
+test-reading-one-makes-a-plain-zero
+meta ["test"] fn () {
+    assert-zero(-0.0, "a literal")
+    assert-zero(Dec(dynamic("-0.0")), "a Str")
+    assert-zero(from-json("-0.0"), "JSON")
+    assert-zero(from-json(`{"balance": -0.0}`).balance, "a JSON field")
+}
+
+test-zero-takes-part-in-ranges-and-constraints
+meta ["test"] fn () {
+    assert-eq(true, between(mul(dynamic(-2.5), 0), 0, 10))
+    assert-eq(true, is-ok(NotNegative(mul(dynamic(-2.5), 0))))
+    assert-eq([0.0, 1.0], sort([1.0, mul(dynamic(-2.5), 0)]))
+    assert-eq(1, length(distinct([0.0, mul(dynamic(-2.5), 0)])))
+}
+
+// Compiled code agrees with the interpreter.
+scale fn (n: Any, by: Any): Bool { gte(mul(n, by), 0) }
+
+test-a-hot-function-makes-a-plain-zero
+meta ["test"] fn () {
+    assert-eq(true, all(range(300), (i) { scale(sub(-0.5, i), 0) }))
+}

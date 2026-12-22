@@ -316,7 +316,7 @@ impl<'a> ManifestDataParser<'a> {
         let number = &self.source[start..self.position];
         if decimal {
             D256::from_str(number, Context::default())
-                .map(Val::Dec)
+                .map(Val::dec)
                 .map_err(|e| self.error(&format!("invalid decimal: {e}")))
         } else {
             number

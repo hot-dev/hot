@@ -793,16 +793,22 @@ fn apply_op(op: PureOp, full_name: &str, vals: &[PureValue]) -> EvalOutcome {
 /// Apply an op to operands the inlined path does not handle: concatenate two
 /// strings, or call the registered hotlib.
 fn apply_other_op(op: PureOp, full_name: &str, vals: &[PureValue]) -> EvalOutcome {
+    use crate::lang::hot::coll;
     if op == PureOp::Concat
         && let [PureValue::Other(Val::Str(a)), PureValue::Other(Val::Str(b))] = vals
     {
-        let mut s = String::with_capacity(a.len() + b.len());
-        s.push_str(a);
-        s.push_str(b);
-        return EvalOutcome::Value(PureValue::Other(Val::from(s)));
+        return match coll::fast_concat_str(a, b) {
+            Some(joined) => EvalOutcome::Value(PureValue::Other(joined)),
+            None => EvalOutcome::DeoptToInterpreter,
+        };
     }
     let arg_vals: Vec<Val> = vals.iter().map(PureValue::to_val).collect();
-    match libmap::call_pure_lib(full_name, &arg_vals) {
+    let answer = match op {
+        // Its native needs the VM only for arguments it converts.
+        PureOp::Concat if !coll::concat_converts(&arg_vals) => Some(coll::concat(&arg_vals)),
+        _ => libmap::call_pure_lib(full_name, &arg_vals),
+    };
+    match answer {
         Some(HotResult::Ok(v)) => {
             if v.is_err() {
                 EvalOutcome::DeoptToInterpreter
@@ -1804,13 +1810,12 @@ fn push_concat_part(out: &mut String, value: &PureValue) -> bool {
         PureValue::Other(Val::Str(s)) => out.push_str(s),
         PureValue::Other(Val::Dec(d)) => out.push_str(&d.to_string()),
         PureValue::Other(Val::Null) => {}
-        PureValue::Other(Val::Byte(b)) => out.push_str(&b.to_string()),
-        PureValue::Other(Val::Bytes(bytes)) => out.push_str(&format!("{:?}", bytes)),
-        PureValue::Other(Val::Vec(v)) => out.push_str(&format!("{:?}", v)),
-        PureValue::Other(Val::Map(m)) => out.push_str(&format!("{:?}", m)),
-        PureValue::Other(Val::Box(b)) => out.push_str(&b.to_string()),
+        // `concat` reads these as `Str(value)` does, which may call an arrow.
+        PureValue::Other(
+            Val::Byte(_) | Val::Bytes(_) | Val::Vec(_) | Val::Map(_) | Val::Box(_),
+        ) => return false,
     }
-    true
+    out.len() <= crate::lang::runtime::limits::max_string_bytes()
 }
 
 struct RangeValueIter {

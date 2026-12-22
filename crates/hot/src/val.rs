@@ -97,15 +97,16 @@ pub(crate) fn map_entry<'a>(map: &'a ValIndexMap, key: &Val) -> Option<&'a Val> 
     }
 }
 
+/// What the hash of a `Val::Str` starts with (see `Hash for Val`).
+const HASH_KIND_STR: u8 = 4;
+
 /// A `Str` key looked up without building a `Val` for it: it hashes and
 /// compares as `Val::Str` of the same text does.
 pub(crate) struct StrKey<'a>(pub(crate) &'a str);
 
 impl std::hash::Hash for StrKey<'_> {
     fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        static STR: OnceLock<std::mem::Discriminant<Val>> = OnceLock::new();
-        STR.get_or_init(|| std::mem::discriminant(&Val::from("")))
-            .hash(state);
+        state.write_u8(HASH_KIND_STR);
         self.0.hash(state);
     }
 }
@@ -793,56 +794,90 @@ impl PartialEq for Val {
     fn eq(&self, other: &Self) -> bool {
         if !matches!(
             (self, other),
-            (Val::Vec(_), Val::Vec(_)) | (Val::Map(_), Val::Map(_))
+            (Val::Vec(_), Val::Vec(_)) | (Val::Map(_), Val::Map(_)) | (Val::Box(_), Val::Box(_))
         ) {
             return self.leaf_eq(other);
         }
-
-        let mut pending = vec![(self, other)];
-        let mut compared = std::collections::HashSet::new();
-        while let Some((a, b)) = pending.pop() {
-            match (a, b) {
-                (Val::Vec(left), Val::Vec(right)) => {
-                    if Arc::ptr_eq(left, right) {
-                        continue;
-                    }
-                    if left.len() != right.len() {
-                        return false;
-                    }
-                    if !compared.insert((
-                        Arc::as_ptr(left).cast::<()>(),
-                        Arc::as_ptr(right).cast::<()>(),
-                    )) {
-                        continue;
-                    }
-                    pending.extend(left.iter().zip(right.iter()));
-                }
-                (Val::Map(left), Val::Map(right)) => {
-                    if Arc::ptr_eq(left, right) {
-                        continue;
-                    }
-                    if left.len() != right.len() {
-                        return false;
-                    }
-                    if !compared.insert((
-                        Arc::as_ptr(left).cast::<()>(),
-                        Arc::as_ptr(right).cast::<()>(),
-                    )) {
-                        continue;
-                    }
-                    for (key, value) in left.iter() {
-                        let Some(other) = right.get(key) else {
-                            return false;
-                        };
-                        pending.push((value, other));
-                    }
-                }
-                _ if !a.leaf_eq(b) => return false,
-                _ => {}
-            }
-        }
-        true
+        all_equal(vec![(self, other)])
     }
+}
+
+/// The lambda a value holds, if it is one.
+fn as_lambda(value: &dyn ValBox) -> Option<&crate::lang::bytecode::LambdaInfo> {
+    value.as_any().downcast_ref()
+}
+
+/// Whether the values of each pair are equal. A worklist rather than
+/// recursion: collections nest, and closures capture closures, to any depth.
+pub(crate) fn all_equal(mut pending: Vec<(&Val, &Val)>) -> bool {
+    let mut compared = std::collections::HashSet::new();
+    while let Some((a, b)) = pending.pop() {
+        match (a, b) {
+            (Val::Box(left), Val::Box(right)) => {
+                match (as_lambda(left.as_ref()), as_lambda(right.as_ref())) {
+                    (Some(left), Some(right)) => {
+                        if !left.same_function(right) {
+                            return false;
+                        }
+                        if left.closure_env.shared_with(&right.closure_env)
+                            || !compared.insert((left.closure_env.id(), right.closure_env.id()))
+                        {
+                            continue;
+                        }
+                        if left.closure_env.len() != right.closure_env.len() {
+                            return false;
+                        }
+                        for (name, value) in &left.closure_env {
+                            let Some(other) = right.closure_env.get(name) else {
+                                return false;
+                            };
+                            pending.push((value, other));
+                        }
+                    }
+                    _ if !left.equals(right.as_ref()) => return false,
+                    _ => {}
+                }
+            }
+            (Val::Vec(left), Val::Vec(right)) => {
+                if Arc::ptr_eq(left, right) {
+                    continue;
+                }
+                if left.len() != right.len() {
+                    return false;
+                }
+                if !compared.insert((
+                    Arc::as_ptr(left).cast::<()>(),
+                    Arc::as_ptr(right).cast::<()>(),
+                )) {
+                    continue;
+                }
+                pending.extend(left.iter().zip(right.iter()));
+            }
+            (Val::Map(left), Val::Map(right)) => {
+                if Arc::ptr_eq(left, right) {
+                    continue;
+                }
+                if left.len() != right.len() {
+                    return false;
+                }
+                if !compared.insert((
+                    Arc::as_ptr(left).cast::<()>(),
+                    Arc::as_ptr(right).cast::<()>(),
+                )) {
+                    continue;
+                }
+                for (key, value) in left.iter() {
+                    let Some(other) = right.get(key) else {
+                        return false;
+                    };
+                    pending.push((value, other));
+                }
+            }
+            _ if !a.leaf_eq(b) => return false,
+            _ => {}
+        }
+    }
+    true
 }
 
 impl Val {
@@ -857,11 +892,11 @@ impl Val {
             (Val::Bytes(a), Val::Bytes(b)) => a == b,
             (Val::Vec(_), Val::Vec(_)) => unreachable!("containers compare iteratively"),
             (Val::Map(_), Val::Map(_)) => unreachable!("containers compare iteratively"),
+            (Val::Box(_), Val::Box(_)) => unreachable!("closures compare iteratively"),
 
-            (Val::Box(a), Val::Box(b)) => a.equals(b.as_ref()),
             (Val::Null, Val::Null) => true,
 
-            // Cross-type comparisons
+            // Cross-type comparisons. `leaf_cmp` and `Hash` follow them.
             // Byte <-> Int: Allow comparison if int is in byte range
             (Val::Byte(a), Val::Int(b)) => *b >= 0 && *b <= 255 && *a as i64 == *b,
             (Val::Int(a), Val::Byte(b)) => *a >= 0 && *a <= 255 && *a == *b as i64,
@@ -917,6 +952,25 @@ impl Val {
 }
 
 impl Eq for Val {}
+
+/// `number`, or its unsigned zero when it is a negative one. `-0.0` equals
+/// `0.0` but orders below it and prints differently, so `gte(-0.0, 0)` was
+/// false. No Dec holds one.
+pub(crate) fn unsigned_zero(number: D256) -> D256 {
+    if number.is_zero() && number.is_sign_negative() {
+        number.abs()
+    } else {
+        number
+    }
+}
+
+impl Val {
+    /// The Dec of `number`. Everything that produces a Dec from arithmetic,
+    /// text or a float goes through here, or through [`unsigned_zero`].
+    pub fn dec(number: D256) -> Self {
+        Val::Dec(unsigned_zero(number))
+    }
+}
 
 // Implement ValBox for common types that might be boxed
 impl<T> ValBox for T
@@ -985,78 +1039,112 @@ impl Ord for Val {
     fn cmp(&self, other: &Self) -> Ordering {
         if !matches!(
             (self, other),
-            (Val::Vec(_), Val::Vec(_)) | (Val::Map(_), Val::Map(_))
+            (Val::Vec(_), Val::Vec(_)) | (Val::Map(_), Val::Map(_)) | (Val::Box(_), Val::Box(_))
         ) {
             return self.leaf_cmp(other);
         }
+        first_difference(vec![Compare::Pair(self, other)])
+    }
+}
 
-        enum Compare<'a> {
-            Pair(&'a Val, &'a Val),
-            Length(Ordering),
-        }
-        let mut pending = vec![Compare::Pair(self, other)];
-        let mut compared = std::collections::HashSet::new();
-        while let Some(next) = pending.pop() {
-            let order = match next {
-                Compare::Length(order) => order,
-                Compare::Pair(a, b) => match (a, b) {
-                    (Val::Vec(left), Val::Vec(right)) => {
-                        if Arc::ptr_eq(left, right)
-                            || !compared.insert((
-                                Arc::as_ptr(left).cast::<()>(),
-                                Arc::as_ptr(right).cast::<()>(),
-                            ))
-                        {
+/// A step of ordering two values: a pair to compare, or an order already
+/// known, which counts once everything before it is equal.
+pub(crate) enum Compare<'a> {
+    Pair(&'a Val, &'a Val),
+    Known(Ordering),
+}
+
+/// The order of the first step, from the last pushed, that isn't equal. A
+/// worklist for the reason [`all_equal`] is one.
+pub(crate) fn first_difference(mut pending: Vec<Compare<'_>>) -> Ordering {
+    let mut compared = std::collections::HashSet::new();
+    while let Some(next) = pending.pop() {
+        let order = match next {
+            Compare::Known(order) => order,
+            Compare::Pair(a, b) => match (a, b) {
+                (Val::Box(left), Val::Box(right)) => {
+                    match (as_lambda(left.as_ref()), as_lambda(right.as_ref())) {
+                        (Some(left), Some(right)) => {
+                            let order = left.function_order(right);
+                            if order != Ordering::Equal {
+                                return order;
+                            }
+                            if !left.closure_env.shared_with(&right.closure_env)
+                                && compared.insert((left.closure_env.id(), right.closure_env.id()))
+                            {
+                                left.closure_env
+                                    .compare_with(&right.closure_env, &mut pending);
+                            }
                             continue;
                         }
-                        pending.push(Compare::Length(left.len().cmp(&right.len())));
-                        pending.extend(
-                            left.iter()
-                                .zip(right.iter())
-                                .rev()
-                                .map(|(a, b)| Compare::Pair(a, b)),
-                        );
-                        continue;
+                        _ => left.compare(right.as_ref()).unwrap_or(Ordering::Equal),
                     }
-                    (Val::Map(left), Val::Map(right)) => {
-                        if Arc::ptr_eq(left, right) {
-                            continue;
-                        }
-                        let length = left.len().cmp(&right.len());
-                        if length != Ordering::Equal {
-                            return length;
-                        }
-                        if !compared.insert((
+                }
+                (Val::Vec(left), Val::Vec(right)) => {
+                    if Arc::ptr_eq(left, right)
+                        || !compared.insert((
                             Arc::as_ptr(left).cast::<()>(),
                             Arc::as_ptr(right).cast::<()>(),
-                        )) {
-                            continue;
-                        }
-                        let mut l: Vec<_> = left.iter().collect();
-                        let mut r: Vec<_> = right.iter().collect();
-                        l.sort_by(|a, b| a.0.cmp(b.0));
-                        r.sort_by(|a, b| a.0.cmp(b.0));
-                        for ((ak, av), (bk, bv)) in l.into_iter().zip(r).rev() {
-                            pending.push(Compare::Pair(av, bv));
-                            pending.push(Compare::Pair(ak, bk));
-                        }
+                        ))
+                    {
                         continue;
                     }
-                    _ => a.leaf_cmp(b),
-                },
-            };
-            if order != Ordering::Equal {
-                return order;
-            }
+                    pending.push(Compare::Known(left.len().cmp(&right.len())));
+                    pending.extend(
+                        left.iter()
+                            .zip(right.iter())
+                            .rev()
+                            .map(|(a, b)| Compare::Pair(a, b)),
+                    );
+                    continue;
+                }
+                (Val::Map(left), Val::Map(right)) => {
+                    if Arc::ptr_eq(left, right) {
+                        continue;
+                    }
+                    let length = left.len().cmp(&right.len());
+                    if length != Ordering::Equal {
+                        return length;
+                    }
+                    if !compared.insert((
+                        Arc::as_ptr(left).cast::<()>(),
+                        Arc::as_ptr(right).cast::<()>(),
+                    )) {
+                        continue;
+                    }
+                    let mut l: Vec<_> = left.iter().collect();
+                    let mut r: Vec<_> = right.iter().collect();
+                    l.sort_by(|a, b| a.0.cmp(b.0));
+                    r.sort_by(|a, b| a.0.cmp(b.0));
+                    for ((ak, av), (bk, bv)) in l.into_iter().zip(r).rev() {
+                        pending.push(Compare::Pair(av, bv));
+                        pending.push(Compare::Pair(ak, bk));
+                    }
+                    continue;
+                }
+                _ => a.leaf_cmp(b),
+            },
+        };
+        if order != Ordering::Equal {
+            return order;
         }
-        Ordering::Equal
     }
+    Ordering::Equal
 }
 
 impl Val {
     fn leaf_cmp(&self, other: &Self) -> Ordering {
         // First, compare by variant
         match (self, other) {
+            // A Byte equals the Int of its value, and Bytes the Vec of theirs,
+            // so they order as those do.
+            (Val::Byte(a), Val::Byte(b)) => a.cmp(b),
+            (Val::Byte(a), _) => Val::Int(i64::from(*a)).leaf_cmp(other),
+            (_, Val::Byte(b)) => self.leaf_cmp(&Val::Int(i64::from(*b))),
+            (Val::Bytes(a), Val::Bytes(b)) => a.cmp(b),
+            (Val::Bytes(a), Val::Vec(b)) => bytes_order(a, b),
+            (Val::Vec(a), Val::Bytes(b)) => bytes_order(b, a).reverse(),
+
             (Val::Null, Val::Null) => Ordering::Equal,
             (Val::Null, _) => Ordering::Less,
             (_, Val::Null) => Ordering::Greater,
@@ -1078,28 +1166,26 @@ impl Val {
             (Val::Str(_), _) => Ordering::Less,
             (_, Val::Str(_)) => Ordering::Greater,
 
-            (Val::Byte(a), Val::Byte(b)) => a.cmp(b),
-            (Val::Byte(_), _) => Ordering::Less,
-            (_, Val::Byte(_)) => Ordering::Greater,
-
-            (Val::Bytes(a), Val::Bytes(b)) => a.cmp(b),
-            (Val::Bytes(_), _) => Ordering::Less,
-            (_, Val::Bytes(_)) => Ordering::Greater,
-
             (Val::Vec(_), Val::Vec(_)) => unreachable!("containers compare iteratively"),
-            (Val::Vec(_), _) => Ordering::Less,
-            (_, Val::Vec(_)) => Ordering::Greater,
+            (Val::Vec(_) | Val::Bytes(_), _) => Ordering::Less,
+            (_, Val::Vec(_) | Val::Bytes(_)) => Ordering::Greater,
 
             (Val::Map(_), Val::Map(_)) => unreachable!("containers compare iteratively"),
-
-            (Val::Box(a), Val::Box(b)) => {
-                // Compare boxed values
-                a.compare(b.as_ref()).unwrap_or(Ordering::Equal)
-            }
+            (Val::Box(_), Val::Box(_)) => unreachable!("closures compare iteratively"),
             (Val::Box(_), _) => Ordering::Less,
             (_, Val::Box(_)) => Ordering::Greater,
         }
     }
+}
+
+/// How Bytes order with a Vec: as the Vec of their Ints would.
+fn bytes_order(bytes: &[u8], items: &[Val]) -> Ordering {
+    bytes
+        .iter()
+        .zip(items)
+        .map(|(byte, item)| Val::Byte(*byte).leaf_cmp(item))
+        .find(|order| *order != Ordering::Equal)
+        .unwrap_or_else(|| bytes.len().cmp(&items.len()))
 }
 
 thread_local! {
@@ -1140,11 +1226,28 @@ impl Hash for Val {
         } else {
             None
         };
-        // First hash the discriminant to distinguish variants
-        core::mem::discriminant(self).hash(state);
+        // The variant first, to tell them apart. Equal values must hash alike,
+        // so a Byte hashes as its Int, and Bytes as the Vec of theirs.
+        state.write_u8(match self {
+            Val::Null => 0,
+            Val::Bool(_) => 1,
+            Val::Int(_) | Val::Byte(_) => 2,
+            Val::Dec(_) => 3,
+            Val::Str(_) => HASH_KIND_STR,
+            Val::Vec(_) | Val::Bytes(_) => 5,
+            Val::Map(_) => 6,
+            Val::Box(_) => 7,
+        });
 
         // Now hash the variant-specific content
         match self {
+            Val::Byte(byte) => Hash::hash(&i64::from(*byte), state),
+            Val::Bytes(bytes) => {
+                state.write_usize(bytes.len());
+                for byte in bytes.iter() {
+                    Hash::hash(&Val::Byte(*byte), state);
+                }
+            }
             Val::Int(i) => Hash::hash(i, state),
             Val::Dec(d) => {
                 // D256 implements Hash directly, unlike BigDecimal
@@ -1152,9 +1255,12 @@ impl Hash for Val {
             }
             Val::Str(s) => Hash::hash(s, state),
             Val::Bool(b) => Hash::hash(b, state),
-            Val::Byte(b) => Hash::hash(b, state),
-            Val::Bytes(bytes) => Hash::hash(bytes, state),
-            Val::Vec(v) => Hash::hash(v, state),
+            Val::Vec(items) => {
+                state.write_usize(items.len());
+                for item in items.iter() {
+                    Hash::hash(item, state);
+                }
+            }
             Val::Map(m) => {
                 // Check if this is a typed map (has $type field)
                 if let Some(Val::Str(type_str)) = str_entry(m, "$type") {
@@ -1180,6 +1286,8 @@ impl Hash for Val {
                     }
                 }
             }
+            // Coarser than equality, which is allowed: what a closure captured
+            // can nest to any depth, and hashing would recurse through it.
             Val::Box(b) => b.type_name().hash(state),
 
             Val::Null => {
@@ -1203,13 +1311,13 @@ impl ValType for i64 {
 impl ValType for f64 {
     fn val(&self) -> Val {
         // D256::from_f64 returns a D256 directly, not an Option like BigDecimal
-        Val::Dec(D256::from_f64(*self))
+        Val::dec(D256::from_f64(*self))
     }
 }
 
 impl ValType for D256 {
     fn val(&self) -> Val {
-        Val::Dec(*self)
+        Val::dec(*self)
     }
 }
 
@@ -1837,7 +1945,7 @@ impl From<bool> for Val {
 // Implementation of From<D256> for Val
 impl From<D256> for Val {
     fn from(d: D256) -> Self {
-        Val::Dec(d)
+        Val::dec(d)
     }
 }
 
@@ -1848,10 +1956,10 @@ impl From<f64> for Val {
         // This helps preserve values like 12.34 exactly instead of getting floating point errors
         let s = format!("{}", f);
         if let Ok(decimal) = s.parse::<D256>() {
-            Val::Dec(decimal)
+            Val::dec(decimal)
         } else {
             // Fallback to from_f64 if string parsing fails
-            Val::Dec(D256::from_f64(f))
+            Val::dec(D256::from_f64(f))
         }
     }
 }
@@ -2409,7 +2517,7 @@ pub(crate) fn json_number_key(text: &str) -> Option<Val> {
         Some(n) => Some(Val::Int(n)),
         None => D256::from_str(text, fastnum::decimal::Context::default())
             .ok()
-            .map(Val::Dec),
+            .map(Val::dec),
     }
 }
 
@@ -2420,10 +2528,10 @@ fn json_number_to_val(n: &serde_json::Number) -> Val {
         // For JSON numbers, we need to preserve precision when possible
         // Try to parse as D256 from string representation first
         if let Ok(decimal) = D256::from_str(&n.to_string(), fastnum::decimal::Context::default()) {
-            Val::Dec(decimal)
+            Val::dec(decimal)
         } else {
             // Fallback to f64 conversion if string parsing fails
-            Val::Dec(D256::from_f64(f))
+            Val::dec(D256::from_f64(f))
         }
     } else {
         Val::Null
@@ -4366,19 +4474,29 @@ impl Val {
     /// Create a Result.Ok variant from value
     /// Format: {$type: "::hot::type/Result.Ok", $val: value}
     pub fn ok(value: Val) -> Self {
-        let mut result_map = ValIndexMap::default();
-        result_map.insert(Val::from("$type"), Val::from("::hot::type/Result.Ok"));
-        result_map.insert(Val::from("$val"), value);
-        Val::map(result_map)
+        static OK: std::sync::OnceLock<Val> = std::sync::OnceLock::new();
+        Self::result_variant(OK.get_or_init(|| Val::from("::hot::type/Result.Ok")), value)
+    }
+
+    /// `value` in the Result variant `tag`. Programs make many of these, so
+    /// the keys and the tag are shared rather than made each time.
+    fn result_variant(tag: &Val, value: Val) -> Self {
+        static KEYS: std::sync::OnceLock<[Val; 2]> = std::sync::OnceLock::new();
+        let [type_key, val_key] = KEYS.get_or_init(|| [Val::from("$type"), Val::from("$val")]);
+        let mut map = ValIndexMap::with_capacity_and_hasher(2, Default::default());
+        map.insert(type_key.clone(), tag.clone());
+        map.insert(val_key.clone(), value);
+        Val::map(map)
     }
 
     /// Create a Result.Err variant from error value
     /// Format: {$type: "::hot::type/Result.Err", $val: error}
     pub fn err(value: Val) -> Self {
-        let mut result_map = ValIndexMap::default();
-        result_map.insert(Val::from("$type"), Val::from("::hot::type/Result.Err"));
-        result_map.insert(Val::from("$val"), value);
-        Val::map(result_map)
+        static ERR: std::sync::OnceLock<Val> = std::sync::OnceLock::new();
+        Self::result_variant(
+            ERR.get_or_init(|| Val::from("::hot::type/Result.Err")),
+            value,
+        )
     }
 
     /// Check if this is a Result.Ok variant

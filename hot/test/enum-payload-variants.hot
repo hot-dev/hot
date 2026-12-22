@@ -5,11 +5,21 @@ meta ["test"]
 Op enum { Set(Int), Clear }
 Cmd type Op
 Msg enum { Do(Op), Via(Cmd), Maybe(Op?), Quit }
-Branches type { l: Tree, r: Tree }
+Branches type {
+    l: Tree,
+    r: Tree
+}
+
 Tree enum { N(Int), Neg(Tree), Pair(Branches) }
 
-Circle type { r: Int }
-Square type { s: Int }
+Circle type {
+    r: Int
+}
+
+Square type {
+    s: Int
+}
+
 Figure type Circle | Square
 Drawn enum { One(Figure), Round(Circle) }
 
@@ -54,6 +64,7 @@ meta ["test"] fn () {
         Drawn.One (figure) => { match figure { Circle => { "circle" } Square => { "square" } } }
         Drawn.Round => { "round" }
     }
+
     assert-eq("square", kind)
 }
 

@@ -11,7 +11,10 @@ up fn (s: Str): Str { uppercase(s) }
 
 // -- A record is a Map of its fields --
 
-User type { id: Str, name: Str? }
+User type {
+    id: Str,
+    name: Str?
+}
 
 fields fn (m: Map<Str, Any>): Vec { keys(m) }
 user-fields fn (u: User): Vec { fields(u) }
@@ -34,8 +37,14 @@ meta ["test"] fn () {
 
 // -- An overload that the value chooses --
 
-Draft type { id: Int }
-Paid type { id: Int }
+Draft type {
+    id: Int
+}
+
+Paid type {
+    id: Int
+}
+
 Pos type Int where gt(%, 0)
 Usd type Int
 Eur type Int
@@ -68,7 +77,10 @@ meta ["test"] fn () {
 // -- A whole Dec converts at an Int --
 
 Meters type Int
-Reading type { n: Int }
+Reading type {
+    n: Int
+}
+
 Level enum { At(Int) }
 
 double-dec fn (d: Dec): Int { inc(mul(d, 2.0)) }
@@ -139,7 +151,10 @@ meta ["test"] fn () {
 
 // -- Constructors --
 
-Point type { x: Int, y: Int }
+Point type {
+    x: Int,
+    y: Int
+}
 fn
 (x: Int, y: Int): Point { Point({x: x, y: y}) },
 (s: Str): Point {
@@ -150,7 +165,9 @@ fn
 Label type Str
 fn (n: Int): Label { Label(Str(n)) }
 
-Tagged type { label: Label }
+Tagged type {
+    label: Label
+}
 
 Percent type Int where gt(%, 0)
 Percent type fn (n: Int): Percent {
@@ -175,7 +192,10 @@ triple fn
 (x: Port): Str { "one" },
 (a: Int, b: Int, c: Int): Str { `${a} ${b} ${c}` }
 
-Same type { a: Dec, b: Dec } where eq(%.a, %.b)
+Same type {
+    a: Dec,
+    b: Dec
+} where eq(%.a, %.b)
 
 test-literals-as-the-call-takes-them
 meta ["test"] fn () {
@@ -188,7 +208,10 @@ meta ["test"] fn () {
 // -- Arrows from a declared type --
 
 Cents type Int
-Price type { cents: Int }
+Price type {
+    cents: Int
+}
+
 Cents -> Price fn (c: Cents): Price { Price({cents: untype(c)}) }
 
 cents-in fn (p: Price): Int { p.cents }

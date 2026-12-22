@@ -5,6 +5,7 @@ use crate::lang::bytecode::{
     RegisterId, ScopeType,
 };
 use crate::lang::compiler::core_registry::CoreVariableRegistry;
+use crate::lang::moves::flag;
 use crate::lang::runtime::error::RuntimeError;
 use crate::lang::runtime::jit::{
     CallNames, CodeMemoryStatus, JitConfig, JitFunctionProfile, JitRuntimeState, ParamArrows,
@@ -78,12 +79,23 @@ pub(crate) fn core_function_name<'a>(
     unqualified_match
 }
 
+/// Remember what a lookup by `name` found. A program can look up names it
+/// makes, so the memo stops growing at a size no program's own names reach.
+fn memoize<T>(memo: &std::cell::RefCell<AHashMap<String, T>>, name: &str, found: T) {
+    const MAX_NAMES: usize = 1 << 14;
+    let mut memo = memo.borrow_mut();
+    if memo.len() < MAX_NAMES {
+        memo.insert(name.to_string(), found);
+    }
+}
+
 /// `dest` with the entries of the map spread `{...source}` merged in, as
 /// `MergeMaps` makes it: a constructed value contributes its fields. Compiled
 /// code merges with it too.
 pub(crate) fn merge_map_spread(dest: Val, source: &Val) -> VmResult<Val> {
     match (dest, crate::val::map_spread_entries(source)) {
         (Val::Map(mut dest_map), Some(entries)) => {
+            check_spread_size(dest_map.len(), entries.len())?;
             let dest = crate::val::make_mut(&mut dest_map);
             for (k, v) in entries.iter() {
                 dest.insert(k.clone(), v.clone());
@@ -130,11 +142,21 @@ fn spread_entries_owned(source: Val) -> Val {
     crate::val::into_fields(source)
 }
 
+/// Whether a literal holding `held` elements may take `more` by a spread. A
+/// literal's own elements are as many as were written; what a spread adds is
+/// up to the program, and `[...v, ...v]` doubles.
+pub(crate) fn check_spread_size(held: usize, more: usize) -> VmResult<()> {
+    crate::lang::runtime::limits::check_collection_size("spread", held.saturating_add(more))
+        .map_err(|error| VmError::runtime(error.to_string()))
+}
+
 /// `target` with `value` appended, as `items[] value` makes it: a Null
 /// target starts a vector. Compiled code appends with it too.
 pub(crate) fn append_to_vec(target: Val, value: Val) -> VmResult<Val> {
     match target {
         Val::Vec(mut elements) => {
+            crate::lang::runtime::limits::check_collection_size("append", elements.len() + 1)
+                .map_err(|error| VmError::runtime(error.to_string()))?;
             crate::val::make_mut(&mut elements).push(value);
             Ok(Val::Vec(elements))
         }
@@ -144,6 +166,20 @@ pub(crate) fn append_to_vec(target: Val, value: Val) -> VmResult<Val> {
             other
         ))),
     }
+}
+
+/// Whether `instruction` is a step of a deep assignment (`m.items[] x`): it
+/// takes a part out of a value to write it, or puts one in.
+fn writes_part(instruction: &Instruction) -> bool {
+    matches!(
+        instruction,
+        Instruction::DotAccess { .. }
+            | Instruction::DotAccessOrDefault { .. }
+            | Instruction::DynamicDotAccess { .. }
+            | Instruction::DotSet { .. }
+            | Instruction::DynamicDotSet { .. }
+            | Instruction::VecAppend { .. }
+    )
 }
 
 fn is_terminal_payload(val: &Val) -> bool {
@@ -844,7 +880,21 @@ struct OverloadCandidate {
     /// For each parameter, the members of its type that are tested against
     /// the argument: refinements, literal unions and aliases of them.
     tested: Vec<Vec<String>>,
+    /// Each parameter's type with what it says of a collection's contents,
+    /// when the set is told apart by those (see `OverloadSet::by_contents`).
+    contents: Vec<ContentsType>,
     lazy_params: Vec<bool>,
+}
+
+/// A declared type as the contents of a collection are ranked by it.
+#[derive(Clone, PartialEq, Eq)]
+struct ContentsType {
+    /// The type and its tested members, as `dispatch_param_type` resolves it.
+    param: String,
+    tested: Vec<String>,
+    /// Its `Vec` and `Map` members, with the types they are written with:
+    /// `[Str, Int]` for `Map<Str, Int>`, and none for a bare `Map`.
+    collections: Vec<(&'static str, Vec<ContentsType>)>,
 }
 
 /// The same-arity overloads registered under one `name/N` key prefix: those
@@ -860,6 +910,36 @@ struct OverloadSet {
     /// Some parameter's type is tested against its argument, so a choice
     /// depends on the values and not only their types.
     tested: bool,
+    /// Two overloads declare the same collection with different contents
+    /// (`Vec<Int>` and `Vec<Str>`) at one parameter, so what an argument
+    /// holds can settle a tie between them.
+    by_contents: bool,
+}
+
+/// The overload that takes a call's arguments best by their types.
+#[derive(Clone)]
+struct OverloadChoice {
+    function_id: FunctionId,
+    /// It and the others that take them as well, when the set is told apart
+    /// by contents (see `OverloadSet::by_contents`).
+    tied: Option<std::rc::Rc<[FunctionId]>>,
+}
+
+impl OverloadChoice {
+    fn only(function_id: FunctionId) -> Self {
+        Self {
+            function_id,
+            tied: None,
+        }
+    }
+}
+
+impl OverloadSet {
+    /// Whether a choice reads the argument values, so that one made for a
+    /// call says nothing of the next with the same argument types.
+    fn reads_values(&self) -> bool {
+        self.tested || self.by_contents
+    }
 }
 
 /// How specifically a declared parameter type accepts an argument; lower is
@@ -1409,7 +1489,7 @@ pub struct VirtualMachine {
     /// Overload chosen per (resolved function, runtime argument type names)
     /// hash, so repeated calls skip ranking.
     /// `None` where no overload accepts the arguments' types.
-    overload_choice_cache: AHashMap<u64, Option<FunctionId>>,
+    overload_choice_cache: AHashMap<u64, Option<OverloadChoice>>,
     /// Indices into `function_mapping` sorted by key, so the keys sharing a
     /// `name/N` prefix are found by binary search. Built on first use or
     /// shared directly from `CachedBytecode`.
@@ -1429,6 +1509,13 @@ pub struct VirtualMachine {
     /// Where bare calls to the core functions every tier runs natively reach
     /// another function. Computed on first use, and shared with worker VMs.
     native_core_shadows: std::cell::OnceCell<Arc<NativeCoreShadows>>,
+    /// What [`core_function_name`] made of a name, `None` included: it reads
+    /// every core function, and `core_functions` is never replaced.
+    core_name_memo: std::cell::RefCell<AHashMap<String, Option<String>>>,
+    /// The variadic function a call takes that no signature or arity key
+    /// names, `None` included, by `name/arity` (see
+    /// `variadic_overload`). `function_mapping` is never replaced either.
+    variadic_memo: std::cell::RefCell<AHashMap<String, Option<FunctionId>>>,
     /// Whether this run has read a meta value that still holds a call (see
     /// `note_meta_read`). Shared with worker VMs, which can hand one back.
     meta_calls_read: Arc<AtomicBool>,
@@ -1749,6 +1836,8 @@ impl VirtualMachine {
             core_fast_names: AHashMap::new(),
             hof_plan_cache: AHashMap::new(),
             native_core_shadows: std::cell::OnceCell::new(),
+            core_name_memo: Default::default(),
+            variadic_memo: Default::default(),
             meta_calls_read: Arc::new(AtomicBool::new(false)),
             run_row_memo: Arc::default(),
             moved_read: std::cell::RefCell::new(None),
@@ -3852,7 +3941,7 @@ impl VirtualMachine {
                 );
 
                 // Collect arguments, spreading Vecs where indicated by spread_mask
-                let dead = moves & crate::lang::moves::flag::RANGE != 0;
+                let dead = moves & flag::RANGE != 0;
                 let mut args = Vec::with_capacity(args_count as usize);
                 for i in 0..args_count {
                     let arg_reg = args_start + i as RegisterId;
@@ -4053,7 +4142,7 @@ impl VirtualMachine {
                     name,
                     var_name
                 );
-                let value = if moves & crate::lang::moves::flag::VAR != 0 {
+                let value = if moves & (flag::VAR | flag::REBOUND) != 0 {
                     self.take_variable(&name)?
                 } else {
                     self.load_variable(&name)?
@@ -4079,7 +4168,12 @@ impl VirtualMachine {
                 );
 
                 // Try to load the variable, but use default if it doesn't exist
-                let value = match self.lookup_variable(&name) {
+                let found = if moves & flag::REBOUND != 0 {
+                    self.take_variable(&name)
+                } else {
+                    self.lookup_variable(&name)
+                };
+                let value = match found {
                     Ok(val) => val,
                     Err(_) => {
                         // Variable doesn't exist, use default value
@@ -4313,8 +4407,16 @@ impl VirtualMachine {
                 let object = *object;
                 let property = *property;
                 // Execute dot access (property access)
-                let object_val = self.get_register(object)?.clone();
                 let property_name = self.get_constant_string(property)?;
+                if moves & flag::PART != 0
+                    && let Some(part) =
+                        self.take_part(object, &Val::from(property_name.to_string()))
+                {
+                    self.set_register(dest, part)?;
+                    self.instruction_pointer += 1;
+                    return Ok(());
+                }
+                let object_val = self.get_register(object)?.clone();
 
                 let object_val = self.unwrap_result_if_ok(&object_val)?;
                 let result = self.access_property(&object_val, &property_name)?;
@@ -4332,8 +4434,16 @@ impl VirtualMachine {
                 let object = *object;
                 let property = *property;
                 // Execute property access while constructing a deep path.
-                let object_val = self.get_register(object)?.clone();
                 let property_name = self.get_constant_string(property)?;
+                if moves & flag::PART != 0
+                    && let Some(part) =
+                        self.take_part(object, &Val::from(property_name.to_string()))
+                {
+                    self.set_register(dest, part)?;
+                    self.instruction_pointer += 1;
+                    return Ok(());
+                }
+                let object_val = self.get_register(object)?.clone();
 
                 let object_val = self.unwrap_result_if_ok(&object_val)?;
                 // Missing ordinary fields are represented by Null. Semantic
@@ -4360,8 +4470,15 @@ impl VirtualMachine {
                 let object = *object;
                 let property = *property;
                 // Execute dynamic dot access (property access with runtime key/index)
-                let object_val = self.get_register(object)?.clone();
                 let property_val = self.get_register(property)?.clone();
+                if moves & flag::PART != 0
+                    && let Some(part) = self.take_part(object, &property_val)
+                {
+                    self.set_register(dest, part)?;
+                    self.instruction_pointer += 1;
+                    return Ok(());
+                }
+                let object_val = self.get_register(object)?.clone();
 
                 let result = self.access_dynamic_property(&object_val, &property_val)?;
 
@@ -4429,8 +4546,9 @@ impl VirtualMachine {
                 let vec = *vec;
                 let value = *value;
                 // Append value to vector (items[] = value syntax)
-                let vec_val = self.get_register(vec)?.clone();
                 let new_value = self.get_register(value)?.clone();
+                // As `DotSet`, the register gives its value up for the write.
+                let vec_val = self.take_register(vec)?;
                 let vec_val = append_to_vec(vec_val, new_value)?;
                 self.set_register(vec, vec_val)?;
                 self.instruction_pointer += 1;
@@ -4516,8 +4634,7 @@ impl VirtualMachine {
                 let function_val = self.get_register(function)?.clone();
 
                 // LAZY ARGUMENT HANDLING: Check if args contain lazy thunks before evaluating
-                let args_val =
-                    self.consume_register(args, moves & crate::lang::moves::flag::SECOND != 0)?;
+                let args_val = self.consume_register(args, moves & flag::SECOND != 0)?;
 
                 let function_name = self.value_to_string(&function_val);
                 // CallLibBuiltin instruction executing
@@ -4661,7 +4778,7 @@ impl VirtualMachine {
                 let count = *count;
                 let spread_mask = *spread_mask;
                 // Create vector from consecutive registers, spreading elements marked in spread_mask
-                let dead = moves & crate::lang::moves::flag::RANGE != 0;
+                let dead = moves & flag::RANGE != 0;
                 let mut elements = Vec::new();
                 for i in 0..count {
                     let element_reg = elements_start + i as RegisterId;
@@ -4682,6 +4799,7 @@ impl VirtualMachine {
                                     // else holds it.
                                     elements = inner;
                                 } else {
+                                    check_spread_size(elements.len(), inner.len())?;
                                     elements.extend(inner);
                                 }
                             }
@@ -5214,6 +5332,45 @@ impl VirtualMachine {
         Ok(std::mem::replace(&mut self.registers[idx], Val::Null))
     }
 
+    /// Take the Vec or Map at `key` out of the object in register `object`,
+    /// to be written and put back there (`moves::flag::PART`). Null keeps its
+    /// place. `None`, with nothing taken, when something else holds the
+    /// object too, or when reading the part does more than look it up.
+    fn take_part(&mut self, object: RegisterId, key: &Val) -> Option<Val> {
+        fn part<'a>(object: &'a mut Val, key: &Val) -> Option<&'a mut Val> {
+            match object {
+                Val::Map(map) => {
+                    let wrapped = match crate::val::hot_tag(map) {
+                        None => false,
+                        Some("::hot::type/Result.Ok" | "::hot::type/Result.Err") => return None,
+                        Some(_) if crate::val::is_tagged_wrapper(map) => true,
+                        Some(_) => return None,
+                    };
+                    let map = Arc::get_mut(map)?;
+                    if wrapped {
+                        part(map.get_mut(static_key!("$val"))?, key)
+                    } else {
+                        map.get_mut(key)
+                    }
+                }
+                Val::Vec(items) => {
+                    let index = match key {
+                        Val::Int(index) => usize::try_from(*index).ok()?,
+                        Val::Str(index) => index.parse().ok()?,
+                        _ => return None,
+                    };
+                    Arc::get_mut(items)?.get_mut(index)
+                }
+                _ => None,
+            }
+        }
+        let slot = self
+            .registers
+            .get_mut(self.register_base + object as usize)?;
+        let part = part(slot, key)?;
+        (is_takeable(part) && !part.is_err()).then(|| std::mem::replace(part, Val::Null))
+    }
+
     /// Read a register for the last time when its instruction's plan entry
     /// says so (`dead`): the value is moved out. Otherwise a copy.
     fn consume_register(&mut self, reg_id: RegisterId, dead: bool) -> VmResult<Val> {
@@ -5235,7 +5392,7 @@ impl VirtualMachine {
         count: usize,
         moves: u8,
     ) -> VmResult<Vec<Val>> {
-        let dead = moves & crate::lang::moves::flag::RANGE != 0;
+        let dead = moves & flag::RANGE != 0;
         let mut values = Vec::with_capacity(count);
         for offset in 0..count {
             values.push(self.consume_register(start + offset as RegisterId, dead)?);
@@ -5248,7 +5405,6 @@ impl VirtualMachine {
     /// their operand ranges out themselves, before they run.
     #[inline]
     fn release_operands(&mut self, instruction: &Instruction, moves: u8) {
-        use crate::lang::moves::flag;
         if moves & (flag::FIRST | flag::SECOND | flag::THIRD) == 0 {
             return;
         }
@@ -5565,36 +5721,8 @@ impl VirtualMachine {
             }
 
             // No direct constructor - try enum variant inference
-            // Discover variants by finding functions matching "{type_name}.{Variant}" or "{type_name}.{Variant}/N"
             let variant_prefix = format!("{}.", type_name);
-            let mut seen_variants: AHashSet<String> = AHashSet::new();
-            let variants: Vec<String> = self
-                .function_mapping
-                .keys()
-                .filter_map(|k| {
-                    if !k.starts_with(&variant_prefix) {
-                        return None;
-                    }
-                    let after_prefix = &k[variant_prefix.len()..];
-                    // Extract variant name (before any arity suffix)
-                    let variant_name = if let Some(slash_pos) = after_prefix.find('/') {
-                        &after_prefix[..slash_pos]
-                    } else {
-                        after_prefix
-                    };
-                    // Skip if variant name is empty or contains dots (nested)
-                    if variant_name.is_empty() || variant_name.contains('.') {
-                        return None;
-                    }
-                    // Return full constructor name (without arity suffix for dedup)
-                    let full_name = format!("{}{}", variant_prefix, variant_name);
-                    if seen_variants.insert(full_name.clone()) {
-                        Some(full_name)
-                    } else {
-                        None
-                    }
-                })
-                .collect();
+            let variants = self.payload_variants(&type_name);
 
             if !variants.is_empty() {
                 tracing::trace!(
@@ -5612,21 +5740,16 @@ impl VirtualMachine {
                     // Variant constructors now use ConstructTyped internally, which validates
                     // through the associated type's constructor. So we just call the variant
                     // constructor directly and check if it returns an error.
-                    match self.execute_function_call_by_qualified_name(
-                        variant_constructor,
-                        std::slice::from_ref(data),
-                    ) {
-                        Ok(result) => {
-                            // Check if construction succeeded (not an error result)
-                            if !result.is_err() {
-                                let variant_name =
-                                    variant_constructor[variant_prefix.len()..].to_string();
-                                successful_constructions.push((variant_name, result));
-                            }
-                        }
-                        Err(_) => {
-                            // Constructor threw - not a match
-                        }
+                    // One that halts isn't a match either.
+                    let built = self.attempt(|vm| {
+                        vm.execute_function_call_by_qualified_name(
+                            variant_constructor,
+                            std::slice::from_ref(data),
+                        )
+                    })?;
+                    if let Some(result) = built.filter(|result| !result.is_err()) {
+                        let variant_name = variant_constructor[variant_prefix.len()..].to_string();
+                        successful_constructions.push((variant_name, result));
                     }
                 }
 
@@ -5856,16 +5979,24 @@ impl VirtualMachine {
                     let field_check = field_checks.and_then(|checks| checks.get(key));
                     let field_type = field_types.and_then(|types| types.get(key));
 
-                    // An Err is no field's value: it stops the construction
-                    // as itself, and isn't read as the data it carries.
-                    if value.is_err()
-                        && (field_check.is_some()
-                            || field_type.is_some_and(|field_type| {
-                                !Self::type_info_preserves_result_values(field_type)
-                            }))
-                    {
+                    // A field that doesn't hold a Result takes an Ok by its
+                    // value, as a parameter does. An Err is no such field's
+                    // value: it stops the construction as itself, and isn't
+                    // read as the data it carries.
+                    let consumes = field_check.is_some()
+                        || field_type.is_some_and(|field_type| {
+                            !Self::type_info_preserves_result_values(field_type)
+                        });
+                    if consumes && value.is_err() {
                         return Ok(value.clone());
                     }
+                    let held;
+                    let value = if consumes && value.is_ok() {
+                        held = self.unwrap_result_if_ok(value)?;
+                        &held
+                    } else {
+                        value
+                    };
                     if let Some(given) =
                         field_type.and_then(|field_type| Self::err_in_contents(value, field_type))
                     {
@@ -5953,6 +6084,48 @@ impl VirtualMachine {
         result_map.insert(static_key!("$val").clone(), processed_val);
 
         Ok(Val::map(result_map))
+    }
+
+    /// The constructors of the enum `type_name`'s variants that hold a value,
+    /// or none when it is no enum.
+    fn payload_variants(&self, type_name: &str) -> Vec<String> {
+        use crate::lang::bytecode::TypeKind;
+        let type_meta = &self.program.type_meta;
+        let Some(TypeKind::Enum { variants }) = type_meta.get(type_name).map(|meta| &meta.kind)
+        else {
+            return Vec::new();
+        };
+        variants
+            .iter()
+            .map(|variant| format!("{type_name}.{variant}"))
+            .filter(|constructor| {
+                !matches!(
+                    type_meta.get(constructor.as_str()).map(|meta| &meta.kind),
+                    Some(TypeKind::Variant { payload: None, .. })
+                )
+            })
+            .collect()
+    }
+
+    /// Run `trial`, whose halt only says that it didn't work out: `None`.
+    /// It halts in a failure state of its own. This VM's keeps what it had,
+    /// so nothing that reads it later takes the trial's halt for the run's,
+    /// and a parallel branch that shares it keeps the failure it recorded.
+    /// A cancellation is the run's, and stays one.
+    fn attempt<T>(&mut self, trial: impl FnOnce(&mut Self) -> VmResult<T>) -> VmResult<Option<T>> {
+        let own = Arc::new(VmFailureState {
+            failed: AtomicBool::new(false),
+            failure: RwLock::new(None),
+        });
+        let shared = std::mem::replace(&mut self.failure_state, own);
+        let result = trial(self);
+        let halted = self.has_failed();
+        self.failure_state = shared;
+        match result {
+            Err(error) if self.has_cancelled() => Err(error),
+            Ok(value) if !halted => Ok(Some(value)),
+            _ => Ok(None),
+        }
     }
 
     /// `U(value)` for a union `U` with a declared member: the value itself
@@ -7162,7 +7335,8 @@ impl VirtualMachine {
     }
 
     /// Read `name` for the last time: the plan (`lang::moves`) marked this
-    /// `LoadVar` as the last read of a binding of the current call's frame.
+    /// `LoadVar` as the last read of a binding of the current call's frame,
+    /// or of the value it holds until it is stored again.
     /// A Vec or Map bound in one of this call's own scopes is moved out, so
     /// the register it goes to is its only holder; anything else is read as
     /// `lookup_variable` reads it.
@@ -8540,11 +8714,14 @@ impl VirtualMachine {
     }
 
     /// Remember `chosen` as the overload a call keyed `cache_key` resolves
-    /// to, unless the choice among `resolved`'s overloads tests the argument
-    /// values (a refinement or literal union), which the key doesn't hold:
-    /// `pos-or-int(5)` and `pos-or-int(-5)` share it.
+    /// to, unless the choice among `resolved`'s overloads reads the argument
+    /// values (a refinement, a literal union, a collection's contents), which
+    /// the key doesn't hold: `pos-or-int(5)` and `pos-or-int(-5)` share it.
     fn cache_dispatch(&mut self, cache_key: u64, resolved: FunctionId, chosen: FunctionId) {
-        if self.overload_set(resolved).is_none_or(|set| !set.tested) {
+        if self
+            .overload_set(resolved)
+            .is_none_or(|set| !set.reads_values())
+        {
             self.dispatch_cache.insert(cache_key, chosen);
         }
     }
@@ -9254,7 +9431,10 @@ impl VirtualMachine {
         function_name: &str,
         args: Vec<Val>,
     ) -> Result<VmResult<Val>, Vec<Val>> {
-        if function_name == "concat" && matches!(args.as_slice(), [Val::Vec(_), Val::Vec(_)]) {
+        if function_name == "concat"
+            && matches!(args.as_slice(), [Val::Vec(a), Val::Vec(b)]
+                if crate::lang::hot::coll::concat_fits(a, b))
+        {
             return Ok(Ok(crate::lang::hot::coll::fast_concat_vec_given(args)));
         }
         match self.core_fast_path(function_name, &args, true) {
@@ -9556,10 +9736,16 @@ impl VirtualMachine {
                         _ => fast_return_once!(coll::get(args)),
                     },
                     "concat" => match (&args[0], &args[1]) {
-                        (Val::Str(a), Val::Str(b)) => fast_return!(coll::fast_concat_str(a, b)),
-                        (Val::Vec(a), Val::Vec(b)) => fast_return!(coll::fast_concat_vec(a, b)),
+                        (Val::Str(a), Val::Str(b)) => match coll::fast_concat_str(a, b) {
+                            Some(joined) => fast_return!(joined),
+                            None if has_std => return None,
+                            None => fast_return_once!(coll::concat(args)),
+                        },
+                        (Val::Vec(a), Val::Vec(b)) if coll::concat_fits(a, b) => {
+                            fast_return!(coll::fast_concat_vec(a, b))
+                        }
                         _ if has_std => return None,
-                        _ => fast_return_once!(coll::concat(args)),
+                        _ => fast_return_once!(coll::concat_in_vm(self, args)),
                     },
                     "range" => match (&args[0], &args[1]) {
                         (Val::Int(start), Val::Int(end)) => {
@@ -9637,10 +9823,10 @@ impl VirtualMachine {
     /// The short name of `function_id` when it is hot-std's core function
     /// and has a direct path (see [`Self::core_fast_path`]).
     fn core_fast_name(&mut self, function_id: FunctionId) -> Option<&'static str> {
-        const FAST: [&str; 26] = [
+        const FAST: [&str; 28] = [
             "not", "is-zero", "is-empty", "length", "first", "rest", "range", "get", "concat",
             "add", "sub", "mul", "div", "mod", "pow", "min", "max", "eq", "ne", "lt", "gt", "lte",
-            "gte", "assoc", "merge", "delete",
+            "gte", "assoc", "merge", "delete", "ok", "err",
         ];
         if let Some(known) = self.core_fast_names.get(&function_id) {
             return *known;
@@ -9674,6 +9860,12 @@ impl VirtualMachine {
         // A Result argument is unwrapped, or halts, on the way in.
         if args.iter().any(Self::is_result_shaped) {
             return None;
+        }
+        // Otherwise two calls and a Map built by one write for each key.
+        match (short, args) {
+            ("ok", [value]) => return Some(Ok(Val::ok(value.clone()))),
+            ("err", [value]) => return Some(Ok(Val::err(value.clone()))),
+            _ => {}
         }
         self.core_fast_path(short, args, false)
     }
@@ -10040,6 +10232,12 @@ impl VirtualMachine {
         )))
     }
 
+    /// Whether a compiled function named `name` takes a call with as many
+    /// arguments as `args`.
+    pub(crate) fn takes_args(&self, name: &str, args: &[Val]) -> bool {
+        self.find_best_function_overload(name, args).is_some()
+    }
+
     /// Find the best matching function overload based on arity and type compatibility
     /// This implements Hot's function overload resolution algorithm
     fn find_best_function_overload(&self, function_name: &str, args: &[Val]) -> Option<FunctionId> {
@@ -10116,7 +10314,18 @@ impl VirtualMachine {
             return Some(function_id);
         }
 
-        // 3. For variadic functions: if called with more args than registered, try lower arities
+        if let Some(&known) = self.variadic_memo.borrow().get(arity_key) {
+            return known;
+        }
+        let variadic = self.variadic_overload(function_name, arity);
+        memoize(&self.variadic_memo, arity_key, variadic);
+        variadic
+    }
+
+    /// The variadic function `function_name` a call with `arity` arguments
+    /// takes when none is registered with that arity.
+    fn variadic_overload(&self, function_name: &str, arity: usize) -> Option<FunctionId> {
+        // 1. If called with more args than registered, try lower arities
         // E.g., calling or(a, b, c) with 3 args should match or/2 if it's variadic
         if arity > 1 {
             for try_arity in (1..arity).rev() {
@@ -10138,7 +10347,7 @@ impl VirtualMachine {
             }
         }
 
-        // 4. For variadic functions: if called with fewer args, try higher arities
+        // 2. If called with fewer args, try higher arities
         // E.g., calling concat(a, b) with 2 args should match concat/3 if it's variadic
         // (the variadic parameter gets an empty vec or the remaining args)
         // Try a reasonable range of higher arities (up to 10)
@@ -10447,15 +10656,18 @@ impl VirtualMachine {
             let lazy_params = overload.lazy_params.clone();
             let mut resolved = Vec::with_capacity(param_types.len());
             let mut tested = Vec::with_capacity(param_types.len());
+            let mut contents = Vec::with_capacity(param_types.len());
             for declared in &param_types {
                 let (param, members) = self.dispatch_param_type(&namespace, declared);
                 resolved.push(param);
                 tested.push(members);
+                contents.push(self.contents_type(&namespace, declared));
             }
             candidates.push(OverloadCandidate {
                 function_id: id,
                 param_types: resolved,
                 tested,
+                contents,
                 lazy_params,
             });
         }
@@ -10465,13 +10677,153 @@ impl VirtualMachine {
         let tested = candidates
             .iter()
             .any(|c| c.tested.iter().any(|members| !members.is_empty()));
+        let by_contents = (0..arity).any(|param| {
+            let collections = || {
+                candidates
+                    .iter()
+                    .filter_map(move |c| c.contents.get(param))
+                    .flat_map(|declared| &declared.collections)
+            };
+            ["Vec", "Map"].into_iter().any(|name| {
+                let mut same = collections().filter(|(kind, _)| *kind == name);
+                same.next()
+                    .is_some_and(|first| same.any(|other| other != first))
+            })
+        });
         (candidates.len() > 1 && belongs).then_some(OverloadSet {
             prefix,
             arity,
             variadic,
             candidates,
             tested,
+            by_contents,
         })
+    }
+
+    /// The declared type `written` with what it says of a collection's
+    /// contents, resolved in `namespace` (see `ContentsType`).
+    fn contents_type(&mut self, namespace: &str, written: &str) -> ContentsType {
+        let (param, tested) = self.dispatch_param_type(namespace, written);
+        let mut collections = Vec::new();
+        for member in split_top_level(written.trim().trim_end_matches('?'), '|') {
+            let member = member.trim();
+            let (path, arguments) = match member.split_once('<') {
+                Some((path, rest)) => (path, rest.strip_suffix('>').unwrap_or(rest)),
+                None => (member, ""),
+            };
+            let name = match builtin_type_name(path.trim()) {
+                Some("Vec") => "Vec",
+                Some("Map") => "Map",
+                _ => continue,
+            };
+            let arguments = split_top_level(arguments, ',')
+                .into_iter()
+                .map(str::trim)
+                .filter(|argument| !argument.is_empty())
+                .map(|argument| self.contents_type(namespace, argument))
+                .collect();
+            collections.push((name, arguments));
+        }
+        ContentsType {
+            param,
+            tested,
+            collections,
+        }
+    }
+
+    /// How well `declared` takes what the collection `value` holds: the rank
+    /// of the item it takes worst (see `overload_param_rank`), `None` when it
+    /// refuses one, and 0 for a value that holds nothing, or is no collection
+    /// of a type `declared` names.
+    fn contents_rank(&mut self, declared: &ContentsType, value: &Val) -> VmResult<Option<u32>> {
+        let held = match value {
+            Val::Map(map) if crate::val::is_result_wrapper(map, "::hot::type/Result.Ok") => {
+                map.get(static_key!("$val")).unwrap_or(&Val::Null)
+            }
+            _ => value,
+        };
+        let (name, keys, items): (_, Vec<&Val>, Vec<&Val>) = match held {
+            Val::Vec(items) => ("Vec", Vec::new(), items.iter().collect()),
+            Val::Map(entries) if crate::val::hot_tag(entries).is_none() => {
+                ("Map", entries.keys().collect(), entries.values().collect())
+            }
+            _ => return Ok(Some(0)),
+        };
+        let mut best = None;
+        let mut names_it = false;
+        for (kind, arguments) in &declared.collections {
+            if *kind != name {
+                continue;
+            }
+            names_it = true;
+            let (key, item) = match arguments.as_slice() {
+                [key, item] => (Some(key), Some(item)),
+                [item] => (None, Some(item)),
+                _ => (None, None),
+            };
+            let mut worst = Some(0);
+            for (declared, values) in [(key, &keys), (item, &items)] {
+                worst = match (worst, self.worst_item_rank(declared, values)?) {
+                    (Some(a), Some(b)) => Some(a.max(b)),
+                    _ => None,
+                };
+            }
+            best = match (best, worst) {
+                (Some(a), Some(b)) => Some(u32::min(a, b)),
+                (a, b) => a.or(b),
+            };
+        }
+        Ok(if names_it { best } else { Some(0) })
+    }
+
+    /// The rank of the one of `values` that `declared` takes worst, `None`
+    /// when it refuses one. A collection written without a type for them
+    /// takes any.
+    fn worst_item_rank(
+        &mut self,
+        declared: Option<&ContentsType>,
+        values: &[&Val],
+    ) -> VmResult<Option<u32>> {
+        let Some(declared) = declared else {
+            return Ok(Some(if values.is_empty() {
+                0
+            } else {
+                OVERLOAD_RANK_ANY
+            }));
+        };
+        let by_type = declared.tested.is_empty() && declared.collections.is_empty();
+        let mut worst = 0;
+        let mut previous: Option<(std::borrow::Cow<'_, str>, ArgShape)> = None;
+        for value in values {
+            let kind = (Self::dispatch_type_name(value), self.dispatch_shape(value));
+            // Most collections hold values of one type, which rank alike.
+            if by_type && previous.as_ref() == Some(&kind) {
+                continue;
+            }
+            let mut tests: AHashMap<&str, bool> = AHashMap::new();
+            for member in &declared.tested {
+                let passes = self
+                    .attempt(|vm| vm.passes_constrained_type(value, member))?
+                    .unwrap_or(false);
+                tests.insert(member, passes);
+            }
+            let rank = overload_param_rank(
+                &declared.param,
+                &kind.0,
+                kind.1,
+                &RankTypes {
+                    program: &self.program,
+                    tested: &|member| tests.get(member).copied(),
+                },
+            );
+            let inner = self.contents_rank(declared, value)?;
+            let (Some(rank), Some(inner)) = (rank, inner) else {
+                return Ok(None);
+            };
+            worst = worst.max(rank).max(inner);
+            previous = Some(kind);
+        }
+        Ok(Some(worst))
     }
 
     /// A declared parameter type with each member of a union or nullable type
@@ -10760,7 +11112,9 @@ impl VirtualMachine {
                         if tests.contains_key(&(i, member.clone())) {
                             continue;
                         }
-                        let satisfied = self.passes_constrained_type(arg, member).unwrap_or(false);
+                        let satisfied = self
+                            .attempt(|vm| vm.passes_constrained_type(arg, member))?
+                            .unwrap_or(false);
                         tests.insert((i, member.clone()), satisfied);
                     }
                 }
@@ -10781,7 +11135,7 @@ impl VirtualMachine {
             hasher.finish()
         };
         let chosen = match self.overload_choice_cache.get(&cache_key) {
-            Some(&chosen) => chosen,
+            Some(chosen) => chosen.clone(),
             None => {
                 let names: Vec<std::borrow::Cow<'_, str>> =
                     args.iter().map(Self::dispatch_type_name).collect();
@@ -10789,7 +11143,7 @@ impl VirtualMachine {
                     args.iter().map(|arg| self.dispatch_shape(arg)).collect();
                 let chosen =
                     self.choose_overload(&set, function_id, &names, &shapes, &AHashMap::new());
-                self.overload_choice_cache.insert(cache_key, chosen);
+                self.overload_choice_cache.insert(cache_key, chosen.clone());
                 chosen
             }
         };
@@ -10799,14 +11153,17 @@ impl VirtualMachine {
     /// The overload to call instead of `function_id`, or the error of a call
     /// no overload accepts (`chosen` is `None`).
     fn chosen_overload(
-        &self,
+        &mut self,
         set: &OverloadSet,
         function_id: FunctionId,
         args: &[Val],
-        chosen: Option<FunctionId>,
+        chosen: Option<OverloadChoice>,
     ) -> VmResult<Option<FunctionId>> {
         match chosen {
-            Some(chosen) => Ok((chosen != function_id).then_some(chosen)),
+            Some(choice) => {
+                let chosen = self.settle_by_contents(set, choice, args)?;
+                Ok((chosen != function_id).then_some(chosen))
+            }
             None => {
                 let name = self
                     .program
@@ -10838,12 +11195,12 @@ impl VirtualMachine {
         names: &[std::borrow::Cow<'_, str>],
         shapes: &[ArgShape],
         tests: &AHashMap<(usize, String), bool>,
-    ) -> Option<FunctionId> {
+    ) -> Option<OverloadChoice> {
         // The call site evaluated its arguments for the resolved overload's
         // lazy parameters, so only a sibling that defers the same ones can
         // take them.
         let Some(resolved) = set.candidates.iter().find(|c| c.function_id == function_id) else {
-            return Some(function_id);
+            return Some(OverloadChoice::only(function_id));
         };
         let arrow_to = |name: &str, declared: &str| {
             is_tagged_dispatch_name(name)
@@ -10950,14 +11307,14 @@ impl VirtualMachine {
                     })
             };
             if checks_entry(resolved) {
-                return Some(function_id);
+                return Some(OverloadChoice::only(function_id));
             }
             return set
                 .candidates
                 .iter()
                 .filter(|c| c.lazy_params == resolved.lazy_params)
                 .find(|c| checks_entry(c))
-                .map(|c| c.function_id);
+                .map(|c| OverloadChoice::only(c.function_id));
         };
         // Reached by arrows alone, the arguments have no reason to prefer one
         // overload over another that is as good, so neither is picked.
@@ -10965,7 +11322,7 @@ impl VirtualMachine {
             && best.function_id != function_id
             && fits.iter().filter(|fit| fit.rank == best.rank).count() > 1
         {
-            return Some(function_id);
+            return Some(OverloadChoice::only(function_id));
         }
         if best.unknown {
             // A declared arrow says more than a type that may be an alias.
@@ -10979,11 +11336,66 @@ impl VirtualMachine {
                     }
                 });
                 if count == 1 {
-                    return Some(lowest.function_id);
+                    return Some(OverloadChoice::only(lowest.function_id));
                 }
             }
         }
-        Some(best.function_id)
+        let tied: Vec<FunctionId> = fits
+            .iter()
+            .filter(|fit| set.by_contents && fit.rank == best.rank)
+            .map(|fit| fit.function_id)
+            .collect();
+        Some(OverloadChoice {
+            function_id: best.function_id,
+            tied: (tied.len() > 1).then(|| tied.into()),
+        })
+    }
+
+    /// The one of the overloads `choice` leaves equal whose collections take
+    /// best what the arguments hold: `["a"]` takes `Vec<Str>` over
+    /// `Vec<Int>`. Where that says nothing either, as of `[]`, the choice
+    /// stands.
+    fn settle_by_contents(
+        &mut self,
+        set: &OverloadSet,
+        choice: OverloadChoice,
+        args: &[Val],
+    ) -> VmResult<FunctionId> {
+        let Some(tied) = choice.tied else {
+            return Ok(choice.function_id);
+        };
+        let mut ranks: Vec<(FunctionId, u32)> = Vec::with_capacity(tied.len());
+        for candidate in &set.candidates {
+            if !tied.contains(&candidate.function_id) {
+                continue;
+            }
+            let mut total = Some(0u32);
+            for (i, arg) in args.iter().enumerate() {
+                let param = if set.variadic {
+                    i.min(set.arity.saturating_sub(1))
+                } else {
+                    i
+                };
+                if candidate.lazy_params.get(param).copied().unwrap_or(false) {
+                    continue;
+                }
+                let Some(declared) = candidate.contents.get(param) else {
+                    continue;
+                };
+                let rank = self.contents_rank(declared, arg)?;
+                total = total.zip(rank).map(|(total, rank)| total + rank);
+            }
+            ranks.push((candidate.function_id, total.unwrap_or(u32::MAX)));
+        }
+        let chosen = ranks.iter().find(|(id, _)| *id == choice.function_id);
+        let mut best = chosen.copied().unwrap_or((choice.function_id, u32::MAX));
+        // Of two others that are as good, the last one declared, as elsewhere.
+        for &(id, rank) in &ranks {
+            if rank < best.1 || (rank == best.1 && best.0 != choice.function_id) {
+                best = (id, rank);
+            }
+        }
+        Ok(best.0)
     }
 
     /// Compiled code makes self calls natively, skipping the runtime overload
@@ -11470,12 +11882,23 @@ impl VirtualMachine {
     /// Why a call reached nothing: the function takes another number of
     /// arguments, as a spread or a function value can pass, or doesn't exist.
     fn no_function_message(&self, qualified_name: &str, arity: usize) -> String {
-        self.arity_mismatch_message(qualified_name, arity)
-            .unwrap_or_else(|| {
-                format!(
-                    "Qualified function '{qualified_name}' not found in compiled functions or hotlib functions"
-                )
-            })
+        if let Some(message) = self.arity_mismatch_message(qualified_name, arity) {
+            return message;
+        }
+        let kind = self.program.type_meta.get(qualified_name).map(|m| &m.kind);
+        if let Some(crate::lang::bytecode::TypeKind::Enum { variants }) = kind {
+            let name = crate::lang::compiler::local_names::strip_local_owner(qualified_name);
+            let example = variants
+                .first()
+                .map(|variant| format!(", such as '{name}.{variant}'"))
+                .unwrap_or_default();
+            return format!(
+                "'{name}' is an enum, so its name can't be called to make a value: name one of its variants{example}"
+            );
+        }
+        format!(
+            "Qualified function '{qualified_name}' not found in compiled functions or hotlib functions"
+        )
     }
 
     /// The error of a call that passes a type's constructor more arguments
@@ -11816,7 +12239,7 @@ impl VirtualMachine {
         function_name: &str,
         args: Vec<Val>,
     ) -> VmResult<Val> {
-        let Some(writer) = crate::lang::hot::coll::owning_writer(function_name) else {
+        let Some(writer) = crate::lang::hot::coll::owning_writer(function_name, &args) else {
             return self.execute_call_lib(function_name, &args);
         };
         let _native_scope = self.guard_native(function_name, &args)?;
@@ -11864,6 +12287,16 @@ impl VirtualMachine {
                         Some(patch) => self.check_merge(val, std::slice::from_ref(patch)),
                         None => self.check_merge(val, &patches),
                     },
+                    crate::lang::hot::r#type::HotResult::Err(err) => self.dispatch_hotlib_err(err),
+                }
+            }
+            // Its check follows the path, which outlives the write.
+            "::hot::coll/assoc-in" => {
+                let given = [Val::Null, args.get(1).cloned().unwrap_or(Val::Null)];
+                match writer(args) {
+                    crate::lang::hot::r#type::HotResult::Ok(val) => {
+                        self.check_update(function_name, &given, &[], val)
+                    }
                     crate::lang::hot::r#type::HotResult::Err(err) => self.dispatch_hotlib_err(err),
                 }
             }
@@ -11957,9 +12390,14 @@ impl VirtualMachine {
             self.core_functions.len()
         );
 
-        if let Some(core_name) = core_function_name(&self.core_functions, name) {
+        if let Some(known) = self.core_name_memo.borrow().get(name) {
+            return known.clone();
+        }
+        let found = core_function_name(&self.core_functions, name).map(str::to_string);
+        memoize(&self.core_name_memo, name, found.clone());
+        if let Some(core_name) = found {
             tracing::trace!("VM: Found core function '{}' -> '{}'", name, core_name);
-            return Some(core_name.to_string());
+            return Some(core_name);
         }
 
         tracing::trace!(
@@ -12275,8 +12713,10 @@ impl VirtualMachine {
                 );
                 std::borrow::Cow::Borrowed(lambda_info_ref)
             } else {
-                // Slow path: need to populate closure_env, so clone
-                let mut lambda_info_owned = lambda_info_ref.clone();
+                // A name that nothing binds yet (a type of the lambda's own
+                // namespace, called by its id) stays missing on every call, so
+                // the lambda is copied only for one that something does.
+                let mut found: Vec<(&String, Val)> = Vec::new();
 
                 // Fill the captures that creation couldn't resolve, such as a
                 // local function that calls one defined after it. Those
@@ -12284,25 +12724,23 @@ impl VirtualMachine {
                 // Once they are gone (a lambda returned from its definer, or
                 // one compiled code created), the name means what it means in
                 // the lambda's namespace: no other call's frame is searched.
-                for var_name in &lambda_info_owned.capture_vars.clone() {
-                    if lambda_info_owned.closure_env.contains_key(var_name) {
+                for var_name in &lambda_info_ref.capture_vars {
+                    if lambda_info_ref.closure_env.contains_key(var_name) {
                         continue;
                     }
-                    let definer = lambda_info_owned
+                    let definer = lambda_info_ref
                         .defining_frame
                         .map(|link| self.live_link_target(link));
                     let from_definer = definer
                         .flatten()
                         .and_then(|target| self.lookup_in_definer_call(target, var_name));
                     if let Some(var_value) = from_definer {
-                        lambda_info_owned
-                            .closure_env
-                            .insert(var_name.clone(), var_value);
                         tracing::trace!(
                             "VM: Captured variable '{}' from lexical scope = {:?}",
                             var_name,
-                            lambda_info_owned.closure_env.get(var_name)
+                            var_value
                         );
+                        found.push((var_name, var_value));
                         continue;
                     }
                     // A function or type declared in a body after the lambda
@@ -12311,10 +12749,8 @@ impl VirtualMachine {
                     // `load_variable`); only a lambda still inside its
                     // maker's call takes the stand-ins below.
                     if crate::lang::compiler::local_names::is_local_name(var_name) {
-                        if let Some(declared) = Self::declared_for(&lambda_info_owned, var_name) {
-                            lambda_info_owned
-                                .closure_env
-                                .insert(var_name.clone(), declared);
+                        if let Some(declared) = Self::declared_for(lambda_info_ref, var_name) {
+                            found.push((var_name, declared));
                             continue;
                         }
                         if definer == Some(None) {
@@ -12324,20 +12760,18 @@ impl VirtualMachine {
                     // The lambda's namespace and core. The frames on the stack
                     // now are its caller's, which it doesn't see. (Code with no
                     // namespace declaration runs in the current one.)
-                    let namespace = if lambda_info_owned.defining_namespace.is_empty() {
+                    let namespace = if lambda_info_ref.defining_namespace.is_empty() {
                         self.current_namespace.as_str()
                     } else {
-                        lambda_info_owned.defining_namespace.as_str()
+                        lambda_info_ref.defining_namespace.as_str()
                     };
                     if let Some(var_value) = self.lookup_outside_calls(namespace, var_name) {
-                        lambda_info_owned
-                            .closure_env
-                            .insert(var_name.clone(), var_value);
                         tracing::trace!(
                             "VM: Captured variable '{}' from its namespace = {:?}",
                             var_name,
-                            lambda_info_owned.closure_env.get(var_name)
+                            var_value
                         );
+                        found.push((var_name, var_value));
                         continue;
                     }
 
@@ -12346,9 +12780,7 @@ impl VirtualMachine {
                         let fn_ref = crate::lang::runtime::function_ref::FunctionRef::new(
                             core_fn_name.clone(),
                         );
-                        lambda_info_owned
-                            .closure_env
-                            .insert(var_name.clone(), Val::Box(Box::new(fn_ref)));
+                        found.push((var_name, Val::Box(Box::new(fn_ref))));
                         tracing::trace!(
                             "VM: Captured '{}' as core function reference '{}' at lambda execution",
                             var_name,
@@ -12365,9 +12797,7 @@ impl VirtualMachine {
                         let fn_ref = crate::lang::runtime::function_ref::FunctionRef::new(
                             qualified_name.clone(),
                         );
-                        lambda_info_owned
-                            .closure_env
-                            .insert(var_name.clone(), Val::Box(Box::new(fn_ref)));
+                        found.push((var_name, Val::Box(Box::new(fn_ref))));
                         tracing::trace!(
                             "VM: Captured '{}' as function reference '{}' at lambda execution",
                             var_name,
@@ -12383,7 +12813,15 @@ impl VirtualMachine {
                         var_name
                     );
                 }
-                std::borrow::Cow::Owned(lambda_info_owned)
+                if found.is_empty() {
+                    std::borrow::Cow::Borrowed(lambda_info_ref)
+                } else {
+                    let mut lambda_info_owned = lambda_info_ref.clone();
+                    for (name, value) in found {
+                        lambda_info_owned.closure_env.insert(name.clone(), value);
+                    }
+                    std::borrow::Cow::Owned(lambda_info_owned)
+                }
             };
 
         // Create a new lexical scope for lambda execution. Its lookups
@@ -12638,14 +13076,14 @@ impl VirtualMachine {
                         last_result = self.get_register(*dest)?.clone();
                     }
                     Instruction::Move { dest, src } => {
-                        let dead = moves & crate::lang::moves::flag::FIRST != 0;
+                        let dead = moves & flag::FIRST != 0;
                         let value = self.consume_register(*src, dead)?;
                         self.set_register(*dest, value)?;
                         last_result = self.get_register(*dest)?.clone();
                     }
                     Instruction::LoadVar { dest, var_name } => {
                         let name = self.get_constant_string(*var_name)?;
-                        let value = if moves & crate::lang::moves::flag::VAR != 0 {
+                        let value = if moves & (flag::VAR | flag::REBOUND) != 0 {
                             self.take_variable(&name)?
                         } else {
                             self.load_variable(&name)?
@@ -12673,7 +13111,7 @@ impl VirtualMachine {
                         last_result = self.get_register(*dest)?.clone();
                     }
                     Instruction::Return { value } => {
-                        let dead = moves & crate::lang::moves::flag::FIRST != 0;
+                        let dead = moves & flag::FIRST != 0;
                         last_result = self.consume_register(*value, dead)?;
                         break; // Exit lambda execution
                     }
@@ -12704,14 +13142,16 @@ impl VirtualMachine {
                         // it returns. Until then the previous one may hold
                         // the collection the call receives, and a writer
                         // copies a collection something else holds.
-                        if matches!(
-                            instruction,
-                            Instruction::CallLambda { .. }
-                                | Instruction::CallWithSpread { .. }
-                                | Instruction::CallNative { .. }
-                                | Instruction::CallUserFunction { .. }
-                                | Instruction::CallLibBuiltin { .. }
-                        ) {
+                        if writes_part(instruction)
+                            || matches!(
+                                instruction,
+                                Instruction::CallLambda { .. }
+                                    | Instruction::CallWithSpread { .. }
+                                    | Instruction::CallNative { .. }
+                                    | Instruction::CallUserFunction { .. }
+                                    | Instruction::CallLibBuiltin { .. }
+                            )
+                        {
                             last_result = Val::Null;
                         }
                         // For other instructions, we need to temporarily set the main IP
@@ -15280,7 +15720,7 @@ impl VirtualMachine {
         match value {
             Val::Map(map) => {
                 if self.is_tagged_wrapper(map) {
-                    let map = Arc::make_mut(map);
+                    let map = crate::val::make_mut(map);
                     if let Some(payload) = map.get_mut(&Val::from("$val")) {
                         self.set_property(payload, property, new_value)?;
                     } else {
@@ -15297,14 +15737,14 @@ impl VirtualMachine {
                 }
 
                 // Map assignment: set the property as a string key
-                Arc::make_mut(map).insert(Val::from(property.to_string()), new_value);
+                crate::val::make_mut(map).insert(Val::from(property.to_string()), new_value);
                 Ok(())
             }
             Val::Vec(vec) => {
                 // Vector assignment: try to parse property as index
                 match property.parse::<usize>() {
                     Ok(index) => {
-                        let vec = Arc::make_mut(vec);
+                        let vec = crate::val::make_mut(vec);
                         Self::set_vector_index(vec, index, new_value)
                     }
                     Err(_) => Err(VmError::runtime(format!(
@@ -15384,7 +15824,7 @@ impl VirtualMachine {
 
         match value {
             Val::Map(map) if self.is_tagged_wrapper(map) => {
-                let Some(payload) = Arc::make_mut(map).get_mut(&Val::from("$val")) else {
+                let Some(payload) = crate::val::make_mut(map).get_mut(&Val::from("$val")) else {
                     return Err(VmError::runtime(
                         "Cannot dynamically assign through a tagged unit value".to_string(),
                     ));
@@ -15397,7 +15837,7 @@ impl VirtualMachine {
                 Ok(())
             }
             Val::Map(map) => {
-                Arc::make_mut(map).insert(property.clone(), new_value);
+                crate::val::make_mut(map).insert(property.clone(), new_value);
                 Ok(())
             }
             Val::Vec(vec) => match property {
@@ -15410,7 +15850,7 @@ impl VirtualMachine {
                         VmError::runtime(format!("Vector index {} is too large to address", index))
                     })?;
                     {
-                        let vec = Arc::make_mut(vec);
+                        let vec = crate::val::make_mut(vec);
                         Self::set_vector_index(vec, index, new_value)
                     }
                 }
@@ -15932,7 +16372,7 @@ impl VirtualMachine {
                 tracing::trace!("VM: Processing Return instruction with register {}", value);
                 // The frame ends here: its register gives the value up
                 // rather than keep a second hold on what the caller gets.
-                let dead = moves & crate::lang::moves::flag::FIRST != 0;
+                let dead = moves & flag::FIRST != 0;
                 match self.consume_register(*value, dead) {
                     Ok(val) => {
                         last_result = val;
@@ -16152,7 +16592,7 @@ impl VirtualMachine {
                 // The commonest instruction: an argument on its way to its
                 // slot. Moved, when the plan marks the source dead.
                 Instruction::Move { dest, src } => {
-                    let dead = moves & crate::lang::moves::flag::FIRST != 0;
+                    let dead = moves & flag::FIRST != 0;
                     let value = self.consume_register(*src, dead)?;
                     last_result = value.clone();
                     self.set_register(*dest, value)?;
@@ -16207,13 +16647,15 @@ impl VirtualMachine {
             // Until then the previous one may hold the collection the call
             // receives, and a writer copies a collection something else
             // holds. (Only the calls whose result is tracked below.)
-            if matches!(
-                instruction,
-                Instruction::Call { .. }
-                    | Instruction::CallNative { .. }
-                    | Instruction::CallUserFunction { .. }
-                    | Instruction::CallLibBuiltin { .. }
-            ) {
+            if writes_part(instruction)
+                || matches!(
+                    instruction,
+                    Instruction::Call { .. }
+                        | Instruction::CallNative { .. }
+                        | Instruction::CallUserFunction { .. }
+                        | Instruction::CallLibBuiltin { .. }
+                )
+            {
                 last_result = Val::Null;
             }
             match self.execute_instruction(instruction, moves) {
@@ -16468,6 +16910,16 @@ mod tests {
         );
     }
 
+    /// A spread stops at the size any collection may have, so `[...v, ...v]`
+    /// in a loop can't take all memory.
+    #[test]
+    fn what_a_spread_adds_is_limited() {
+        let max = crate::lang::runtime::limits::max_collection_size();
+        assert!(check_spread_size(max - 1, 1).is_ok());
+        assert!(check_spread_size(max, 1).is_err());
+        assert!(check_spread_size(usize::MAX, 2).is_err());
+    }
+
     // A core function declared in two namespaces must resolve the same way
     // by name (`resolve`, parallel-flow captures) as through the core
     // variable registry (direct calls, `map(xs, f)`): the last declaration.
@@ -16502,6 +16954,20 @@ mod tests {
         assert_eq!(
             vm.lookup_core_function_name("shout").as_deref(),
             Some("::second/shout")
+        );
+        // Each answer is kept, no answer too: a lambda asks again on every
+        // call for a name that nothing binds.
+        assert_eq!(vm.lookup_core_function_name("whisper"), None);
+        for (name, answer) in [("shout", Some("::second/shout")), ("whisper", None)] {
+            let kept = vm.core_name_memo.borrow().get(name).cloned();
+            assert_eq!(kept, Some(answer.map(str::to_string)), "{name}");
+            assert_eq!(vm.lookup_core_function_name(name).as_deref(), answer);
+        }
+        assert_eq!(vm.find_best_function_overload("::first/hush", &[]), None);
+        assert_eq!(
+            vm.variadic_memo.borrow().get("::first/hush/0"),
+            Some(&None),
+            "a call by name of a function that isn't there"
         );
         // A function value, as `LoadFunctionRef` loads it.
         assert_eq!(

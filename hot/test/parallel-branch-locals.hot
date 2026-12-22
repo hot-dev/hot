@@ -17,6 +17,7 @@ meta ["test"] fn () {
         c map([1], (d) { add(d, 1) })
         d first(c)
     }
+
     assert-eq({a: 2, b: 12, c: [2], d: 2}, all)
 }
 
@@ -30,6 +31,7 @@ meta ["test"] fn () {
         items [1, 2]
         at 1
     }
+
     assert-eq([1, 2, 3], all.joined)
     assert-eq(20, all.picked)
 }
@@ -58,6 +60,7 @@ meta ["test"] fn () {
         picked numbers()[first]
         each map([1, 2], (x) { [x, numbers()[first]] })
     }
+
     assert-eq(20, all.picked)
     assert-eq([[1, 20], [2, 20]], all.each)
 }

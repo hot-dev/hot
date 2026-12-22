@@ -52,6 +52,7 @@ meta ["test"] fn () {
         spread [...xs, 3]
         indexed numbers()[i]
     }
+
     assert-eq({spread: [1, 2, 3], indexed: 20}, both)
 }
 
@@ -63,6 +64,7 @@ from-a-branch cond {
         (x) { add(x, last) }
     }
 }
+
 from-an-arm match 7 {
     Int => {
         max 9

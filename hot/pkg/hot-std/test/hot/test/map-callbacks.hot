@@ -1,0 +1,83 @@
+// `some`, `all`, `find-first`, `for-each` and `mapcat` give a Map's entries to
+// a function of two parameters as the key and the value, as `map` and `filter`
+// do, and to a function of one parameter as the pair.
+::hot::test::map-callbacks ns
+meta ["test"]
+
+stock {apple: 3, pear: 0, plum: 7}
+
+is-out fn (name: Str, count: Int): Bool { eq(count, 0) }
+
+entry-is-out fn (entry: Vec): Bool { eq(last(entry), 0) }
+
+either fn
+(entry: Any): Str { "pair" },
+(key: Any, value: Any): Str { "both" }
+
+listed fn (first-one: Any, ...rest: Any): Int { add(1, length(rest)) }
+
+test-two-parameters-get-the-key-and-the-value
+meta ["test"] fn () {
+    assert-eq(true, some(stock, (k, v) { gt(v, 5) }))
+    assert-eq(false, some(stock, (k, v) { gt(v, 50) }))
+    assert-eq(true, all(stock, (k, v) { gte(v, 0) }))
+    assert-eq(false, all(stock, (k, v) { gt(v, 0) }))
+    assert-eq(["pear", 0], find-first(stock, (k, v) { eq(v, 0) }))
+    assert-eq(null, find-first(stock, (k, v) { eq(k, "fig") }))
+    assert-eq(["apple", 3, "pear", 0, "plum", 7], mapcat(stock, (k, v) { [k, v] }))
+    assert-eq(null, for-each(stock, (k, v) { assert-eq(v, get(stock, k)) }))
+}
+
+test-one-parameter-gets-the-pair
+meta ["test"] fn () {
+    assert-eq(true, some(stock, (entry) { gt(last(entry), 5) }))
+    assert-eq(true, some(stock, eq(first(%), "pear")))
+    assert-eq(true, all(stock, (entry) { eq(length(entry), 2) }))
+    assert-eq(["pear", 0], find-first(stock, (entry) { eq(last(entry), 0) }))
+    assert-eq(["apple", 3, "pear", 0, "plum", 7], mapcat(stock, (entry) { entry }))
+    assert-eq(null, for-each(stock, (entry) { assert-eq(2, length(entry)) }))
+}
+
+test-named-functions-go-by-their-parameters
+meta ["test"] fn () {
+    assert-eq(true, some(stock, is-out))
+    assert-eq(true, some(stock, entry-is-out))
+    assert-eq(["pear", 0], find-first(stock, is-out))
+    assert-eq(["pear", 0], find-first(stock, entry-is-out))
+    assert-eq(["pair", "pair", "pair"], mapcat(stock, either), "a function that takes both")
+    assert-eq([1, 1, 1], mapcat(stock, listed), "a rest parameter")
+}
+
+test-local-functions-go-by-their-parameters
+meta ["test"] fn () {
+    limit 5
+    over fn (k: Str, v: Int): Bool { gt(v, limit) }
+    assert-eq(["plum", 7], find-first(stock, over))
+}
+
+test-other-collections-pass-one-value
+meta ["test"] fn () {
+    assert-eq([1, null, 2, null], mapcat([1, 2], (a, b) { [a, b] }))
+    assert-eq(true, some({}, (k, v) { true }) |> not)
+    assert-eq(true, all({}, (k, v) { false }))
+}
+
+test-an-err-from-the-callback-halts
+meta ["test"] fn () {
+    kept mapcat(stock, (k, v) { err(k) }, OnErr.Preserve)
+    assert-eq(3, length(kept))
+}
+
+test-reduce-passes-the-pair
+meta ["test"] fn () {
+    assert-eq(10, reduce(stock, (total, entry) { add(total, last(entry)) }, 0))
+}
+
+count-over fn (m: Map, n: Int): Int {
+    if(some(m, (k, v) { gt(v, n) }), 1, 0)
+}
+
+test-a-hot-function-passes-the-same
+meta ["test"] fn () {
+    assert-eq(700, reduce(range(1000), (acc, i) { add(acc, count-over(stock, mod(i, 10))) }, 0))
+}
