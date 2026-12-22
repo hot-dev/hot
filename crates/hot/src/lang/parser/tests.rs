@@ -3198,3 +3198,267 @@ after fn (): Int { 1 }
             .any(|(var, value)| var.sym.name() == "after" && matches!(value, Value::Fn(_)))
     );
 }
+
+fn parse_error(source: &str) -> ParseError {
+    match parse_hot(source) {
+        Ok(program) => panic!("`{source}` parses: {program:#?}"),
+        Err(error) => error,
+    }
+}
+
+/// The value bound to `name` at top level.
+fn top_level(source: &str, name: &str) -> Value {
+    parse_hot(source)
+        .unwrap_or_else(|error| panic!("`{source}`: {error}"))
+        .namespaces
+        .values()
+        .flat_map(|namespace| namespace.scope.vars.iter())
+        .find(|(var, _)| var.sym.name() == name)
+        .map(|(_, value)| value.clone())
+        .unwrap_or_else(|| panic!("`{source}` doesn't bind `{name}`"))
+}
+
+/// A space before `(` or `[` never calls or indexes. Where the statement
+/// can't bind the value either, that is an error at the bracket, not a call
+/// (`add (1, 2)` was one) or two values (`xs [0]`).
+#[test]
+fn a_spaced_paren_or_index_in_a_value_is_an_error() {
+    for source in [
+        "y add (1, 2)",
+        "g fn () {\n    y add (1, 2)\n}",
+        "g fn () {\n    println(add (1, 2))\n}",
+        "y [add (1, 2)]",
+        "y {a: add (1, 2)}",
+        "y 1 |> add (2)",
+        "y ::hot::str/trim (\"a\")",
+        "y m.f (3)",
+        "y f(1).run (2)",
+        "y make(1) (5)",
+        "y cond { gt (1, 0) => 1 => 2 }",
+    ] {
+        let error = parse_error(source);
+        assert!(
+            error.message.contains("A space before `(` never calls"),
+            "`{source}`: {error}"
+        );
+        let paren = source.rfind(" (").unwrap() + 1;
+        assert_eq!(error.location.position, paren, "`{source}`: {error}");
+    }
+    for source in ["y m.xs [0]", "y f(1) [0]", "g fn () {\n    f(m.xs [0])\n}"] {
+        let error = parse_error(source);
+        assert!(
+            error.message.contains("A space before `[` never indexes"),
+            "`{source}`: {error}"
+        );
+    }
+    // A Vec pattern after an arm's result is not an index.
+    top_level("y match v { [] => m.xs [a] => a }", "y");
+}
+
+/// `[10, 20][1]` bound the Vec and dropped the index.
+#[test]
+fn only_a_name_or_a_call_is_indexed_or_called() {
+    for (source, what) in [
+        ("y [10, 20][1]", "indexed"),
+        ("y (f(1))[0]", "indexed"),
+        ("y (f)(1)", "called"),
+        ("y (x) { x }[0]", "indexed"),
+    ] {
+        let error = parse_error(source);
+        assert!(error.message.contains(what), "`{source}`: {error}");
+    }
+}
+
+/// An adjacent `(` after a call calls its result.
+#[test]
+fn a_call_of_a_call_is_one_value() {
+    let Value::FnCall(outer) = top_level("y make(1)(2, 3)", "y") else {
+        panic!("a call")
+    };
+    assert_eq!(outer.args.len(), 2);
+    let Value::FnCall(inner) = *outer.function else {
+        panic!("the callee is a call, got {:?}", outer.function)
+    };
+    assert_eq!(inner.args.len(), 1);
+
+    let Value::FnCall(method) = top_level("y make(1).run(2)", "y") else {
+        panic!("a call")
+    };
+    assert!(
+        matches!(&*method.function, Value::FnCall(call)
+            if call.result_path == Some(DeepPath::Key("run".to_string()))),
+        "{:?}",
+        method.function
+    );
+}
+
+/// An adjacent `(` after a lambda calls it. The argument used to become a
+/// statement of its own.
+#[test]
+fn a_call_of_a_lambda_is_one_value() {
+    for source in ["y (x) { x }(1)", "y %(add(%, 1))(1)"] {
+        let Value::FnCall(call) = top_level(source, "y") else {
+            panic!("`{source}` is a call")
+        };
+        assert_eq!(call.args.len(), 1, "`{source}`");
+        assert!(matches!(&*call.function, Value::Lambda(_)), "`{source}`");
+    }
+}
+
+/// A `cond` body holds arms. A condition without `=>`, or a binding, was
+/// taken as a branch of its own.
+#[test]
+fn a_cond_condition_needs_its_arrow() {
+    for (source, line) in [
+        (
+            "f fn cond (x: Int): Str {\n    gt(x, 1) => \"a\"\n    gt(x, 0) \"b\"\n}",
+            3,
+        ),
+        (
+            "f fn cond (x: Int): Str {\n    y 5\n    gt(x, y) => \"a\"\n}",
+            2,
+        ),
+        (
+            "f fn cond (x: Int): Str {\n    y: Int 5\n    gt(x, y) => \"a\"\n}",
+            2,
+        ),
+        ("f fn cond-all (x: Int) {\n    gt(x, 1) => 1\n    x\n}", 3),
+        ("y cond {\n    gt(x, 1) => 1\n    true { 2 }\n}", 3),
+        ("y cond {\n    z: Int 5\n    => z\n}", 2),
+        (
+            "g fn () {\n    y cond-all {\n        true => 1\n        2\n    }\n}",
+            4,
+        ),
+    ] {
+        let error = parse_error(source);
+        assert!(error.message.contains("has no `=>`"), "`{source}`: {error}");
+        assert_eq!(error.location.line, line, "`{source}`: {error}");
+    }
+    // An arrow may start the next line, so this is one arm.
+    parse_hot("y cond {\n    gt(x, 1)\n    => 2\n}").expect("parses");
+}
+
+/// A broken definition reports its own error. The parser used to retry it
+/// as a bare expression and report that the token after the name was not
+/// expected.
+#[test]
+fn a_definition_reports_the_error_inside_it() {
+    for (source, broken) in [
+        ("x [1, 2", None),
+        ("x add(1, ])", Some("]")),
+        ("x {a: 1, b: }", Some("}")),
+        ("f fn (x: Int) { add(x, ]) }", Some("]")),
+        ("T type { a: ] }", Some("]")),
+    ] {
+        let error = parse_error(source);
+        let expected = broken.map_or(source.len(), |token| source.find(token).unwrap());
+        assert!(
+            error.location.position.abs_diff(expected) <= 2,
+            "`{source}` is broken at {expected}: {error} (at {})",
+            error.location.position
+        );
+    }
+    // A name a pipe reads is still a bare expression.
+    parse_hot("xs [1]\nxs |> length()\nxs\n  |> length()").expect("parses");
+    // So is a name that ends the file.
+    parse_hot("xs [1]\nxs\n").expect("parses");
+}
+
+/// `%(expr)` is a lambda whatever is inside.
+#[test]
+fn an_explicit_lambda_needs_no_placeholder() {
+    for (source, arity) in [
+        ("f %(7)", 0),
+        ("f %(add(1, 2))", 0),
+        ("f %(%)", 1),
+        ("f %(add(%, 1))", 1),
+        ("f %(%2)", 2),
+        ("f %(xs[%])", 1),
+        ("f %(xs(1)[%2])", 2),
+        ("f %({...base, id: %})", 1),
+        ("f %({...base, id: {n: %3}})", 3),
+    ] {
+        let value = top_level(source, "f");
+        let Value::Lambda(lambda) = &value else {
+            panic!("`{source}` is {value:?}")
+        };
+        assert_eq!(lambda.args.args.len(), arity, "`{source}`");
+        assert!(!contains_placeholder(&lambda.body), "`{source}`: {value:?}");
+    }
+}
+
+/// Layouts that read one way only.
+#[test]
+fn values_may_continue_on_the_next_line() {
+    for source in [
+        "x (\n    1\n)",
+        "x (\n    1,\n    2,\n)",
+        "x %(\n    add(%, 1)\n)",
+        "x parallel(\n    1,\n    2\n)",
+        "f fn (a: Int, ...rest: Int,) { a }",
+        "f fn (\n    a: Int,\n    ...rest: Int,\n) { a }",
+        "f fn cond (a: Int, ...rest: Int,) { => a }",
+        "x cond {\n    true =>\n        1\n    =>\n        2\n}",
+        "x match v {\n    1 =>\n        1\n    _ =>\n        2\n}",
+        "f fn match (v: Any) {\n    Int =>\n        1\n    =>\n        2\n}",
+        "x {\n    a:\n        1,\n    b: 2\n}",
+        "f fn () {\n    x /* a\n    b */ 5\n    x\n}",
+    ] {
+        parse_hot(source).unwrap_or_else(|error| panic!("`{source}`: {error}"));
+    }
+    // A rest parameter is still the last one.
+    parse_error("f fn (...rest: Int, a: Int) { a }");
+}
+
+/// Overloads mix flow keywords and plain bodies in any order. A `(` after a
+/// flow overload's comma ended the list.
+#[test]
+fn overloads_mix_flow_keywords_and_plain_bodies() {
+    for (source, count) in [
+        ("f fn (a) { 1 },\ncond (a, b) { => 2 },\n(a, b, c) { 3 }", 3),
+        ("f fn cond (a) { => 1 }, (a, b) { 2 }", 2),
+        ("f fn cond (a) { => 1 },\nz 1", 1),
+    ] {
+        let value = top_level(source, "f");
+        assert!(
+            matches!(&value, Value::Fn(defs) if defs.len() == count),
+            "`{source}`: {value:?}"
+        );
+    }
+    let Value::TypeDef(def) = top_level(
+        "T type { a: Int } fn (a: Int): T { T({a: a}) },\ncond (a: Int, b: Int): T { => T({a: a}) }",
+        "T",
+    ) else {
+        panic!("a type")
+    };
+    assert_eq!(def.constructor_functions.map(|fns| fns.len()), Some(2));
+}
+
+/// Positions count characters. At the end of the file they counted bytes.
+#[test]
+fn an_error_at_the_end_of_the_file_counts_characters() {
+    let source = "x \"é…→\"\ny [1, 2";
+    let error = parse_error(source);
+    assert!(
+        error.location.position <= source.chars().count(),
+        "{error}: {}",
+        error.location.position
+    );
+    assert!(error.format_error(source, false).is_some());
+}
+
+/// Checking each positional argument against all earlier ones for a name
+/// made a call with many arguments quadratic.
+#[test]
+fn a_call_with_many_arguments_parses_in_linear_time() {
+    let parse = |count: usize| {
+        let source = format!("x f({})", "1, ".repeat(count));
+        let start = std::time::Instant::now();
+        parse_hot(&source).expect("parses");
+        start.elapsed()
+    };
+    parse(1_000);
+    let small = parse(4_000).max(std::time::Duration::from_millis(5));
+    let large = parse(64_000);
+    assert!(large < small * 100, "{small:?} then {large:?}");
+}

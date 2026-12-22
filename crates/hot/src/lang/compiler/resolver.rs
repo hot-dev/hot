@@ -1626,17 +1626,14 @@ fn resolve_var_refs_in_value(
 
     match value {
         Value::FnCall(fn_call) => {
-            // Resolve the function reference itself
-            if let Value::Ref(Ref::Var(var_ref)) = fn_call.function.as_ref()
-                && let Some(resolved_value) = resolve_variable_to_namespace_function(
-                    &var_ref.var,
-                    containing_ns,
-                    namespace_data,
-                )
-            {
-                *fn_call.function = resolved_value;
-                *changed = true;
-            }
+            // Resolve the function reference itself, or the call that
+            // returns the function (`make-adder(1)(5)`)
+            resolve_var_refs_in_value(
+                &mut fn_call.function,
+                containing_ns,
+                namespace_data,
+                changed,
+            );
 
             // And recurse into args
             for arg in fn_call.args.iter_mut() {

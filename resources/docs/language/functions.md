@@ -46,6 +46,20 @@ instead of calling those functions. `hot check` warns with
 function body it reports every such binding. At namespace level it reports
 the block form, `if (x) { ... }`, and not a bare `assert (x)`.
 
+An index follows the same rule: `xs[0]` reads an element, and `xs [0]` binds
+`xs` to a Vec. After a path the value is a deep write, so `m.xs [1]` sets
+`m.xs` to `[1]`. In an argument or a pipe stage nothing can be bound, so
+`f (x)` there is a parse error.
+
+A `(` right after a call calls its result. After a lambda it calls the lambda:
+
+```hot
+make-adder fn (n: Int): Fn { (x) { add(x, n) } }
+
+make-adder(1)(5)       // 6
+(x) { add(x, 1) }(5)   // 6
+```
+
 A parameter or local binding shadows any function with the same name inside
 its body, so a higher-order function can name its function parameter freely:
 
@@ -234,6 +248,10 @@ length(filter(items, gt(%, 3)))  // the lambda wraps at filter's function argume
 
 If no enclosing argument takes a function, the `%` is a compile error.
 
+When a function has overloads, an argument takes a function if any overload
+with that many parameters has an `Fn` there. A rest parameter typed `Fn`
+takes a `%` lambda in every position it covers.
+
 An implicit `%` lambda can't contain another one. In `map(groups, filter(%, gt(%, 0)))` the first `%` would be each group and the second each element of a group, so Hot rejects it with a `nested-placeholder` error. Write the inner function explicitly:
 
 ```hot
@@ -248,6 +266,13 @@ map(groups, filter(%, (n) { gt(n, 0) }))
 ```hot
 square %(mul(%, %))
 map([1, 2, 3], square)  // [1, 4, 9]
+```
+
+With no `%` inside, it is a lambda with no parameters. A lambda ignores extra
+arguments, so it still works as a callback:
+
+```hot
+map([1, 2, 3], %("x"))  // ["x", "x", "x"]
 ```
 
 Use explicit `(params) { body }` when:

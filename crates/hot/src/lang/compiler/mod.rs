@@ -4638,6 +4638,7 @@ impl Compiler {
         // exposes them directly.
         let saved_tail_position_for_args = self.in_tail_position;
         self.in_tail_position = false;
+        let computed_callee = self.compile_computed_callee(fn_call)?;
         // `call-lib` compiles its own arguments (below); compiling them here
         // as well ran every side effect in them twice.
         let is_call_lib = matches!(
@@ -5187,53 +5188,25 @@ impl Compiler {
                 }
             }
             _ => {
-                // For other function types, generate a generic call
-                // Try to extract function name from the function value
-                let function_name = match fn_call.function.as_ref() {
-                    Value::Ref(Ref::Var(var_ref)) => var_ref.var.sym.name(),
-                    _ => "unknown",
-                };
+                // The result of a call, as in `make-adder(1)(5)`
+                let function_reg =
+                    computed_callee.ok_or_else(|| "This value can't be called".to_string())?;
 
-                let function_name_reg = self.allocate_register();
-                let function_name_constant = self
-                    .program
-                    .add_constant(Constant::Val(function_name.into()));
-
-                // Load function name into register
-                self.emit_instruction(Instruction::LoadConst {
-                    dest: function_name_reg,
-                    constant: function_name_constant,
-                });
-
-                // Generate call with function name register
                 if has_spread {
                     self.emit_instruction(Instruction::CallWithSpread {
                         dest: dest_reg,
-                        function: function_name_reg,
+                        function: function_reg,
                         args_start,
                         args_count: fn_call.args.len() as u8,
                         spread_mask,
                     });
-
-                    tracing::trace!(
-                        "Compiler: Generic function call '{}' generated with CallWithSpread in register {} (spread_mask: {:b})",
-                        function_name,
-                        function_name_reg,
-                        spread_mask
-                    );
                 } else {
                     self.emit_instruction(Instruction::Call {
                         dest: dest_reg,
-                        function: function_name_reg,
+                        function: function_reg,
                         args_start,
                         args_count: fn_call.args.len() as u8,
                     });
-
-                    tracing::trace!(
-                        "Compiler: Generic function call '{}' generated with function name in register {}",
-                        function_name,
-                        function_name_reg
-                    );
                 }
             }
         }
@@ -5244,6 +5217,24 @@ impl Compiler {
         }
 
         Ok(dest_reg)
+    }
+
+    /// Compile the callee of `make-adder(1)(5)`, which is a call itself.
+    /// Returns `None` for a callee that is a name: how it is called depends on
+    /// what it names. Runs before the arguments are compiled, so side effects
+    /// happen in reading order. The callee is never in tail position.
+    fn compile_computed_callee(
+        &mut self,
+        fn_call: &crate::lang::ast::FnCall,
+    ) -> Result<Option<RegisterId>, String> {
+        if matches!(fn_call.function.as_ref(), Value::Ref(_)) {
+            return Ok(None);
+        }
+        let saved_tail_position = self.in_tail_position;
+        self.in_tail_position = false;
+        let callee = self.compile_value(fn_call.function.as_ref());
+        self.in_tail_position = saved_tail_position;
+        callee.map(Some)
     }
 
     /// Compile a function call with a piped value as the first argument
@@ -5268,6 +5259,8 @@ impl Compiler {
             .first()
             .copied()
             .unwrap_or(false);
+
+        let computed_callee = self.compile_computed_callee(fn_call)?;
 
         // Compile all the original arguments first
         let args_start = self.allocate_register();
@@ -5535,8 +5528,12 @@ impl Compiler {
                 }
             }
             _ => {
-                // For other function types, compile the function expression and call it
-                let function_reg = self.compile_value(fn_call.function.as_ref())?;
+                // A qualified name, or the result of a call, as in
+                // `x |> make-adder(1)(5)`
+                let function_reg = match computed_callee {
+                    Some(callee) => callee,
+                    None => self.compile_value(fn_call.function.as_ref())?,
+                };
 
                 self.emit_instruction(Instruction::Call {
                     dest: dest_reg,

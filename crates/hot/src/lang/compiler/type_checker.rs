@@ -8101,10 +8101,14 @@ impl TypeChecker {
                 .cloned()
                 .unwrap_or(TypeExpr::Named(enum_name));
         }
-        if let Value::Ref(Ref::Var(var_ref)) = &*fn_call.function
-            && var_ref.var.deep_path.is_some()
-        {
-            let _ = self.infer_value_type(&fn_call.function);
+        // So does a call of a call's result (`make-adder(1)(5)`).
+        let calls_a_value = match &*fn_call.function {
+            Value::Ref(Ref::Var(var_ref)) => var_ref.var.deep_path.is_some(),
+            Value::Ref(_) => false,
+            _ => true,
+        };
+        if calls_a_value {
+            let _ = self.infer_argument_type(&fn_call.function);
             for arg in &fn_call.args {
                 let _ = self.infer_argument_type(&arg.value);
             }

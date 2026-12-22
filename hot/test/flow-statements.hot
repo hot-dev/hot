@@ -1,0 +1,217 @@
+::hot::test::flow-statements ns
+meta ["test"]
+
+// Statements mean the same in a function body, a block, a branch and a flow.
+
+test-lone-name-before-a-binding-in-a-flow
+meta ["test"] fn () {
+    // `total` alone on its line reads it. It used to take the next line as
+    // its value, which rebound it.
+    r serial {
+        total 5
+        total
+        other 9
+        [total, other]
+    }
+
+    assert-eq([5, 9], r)
+}
+
+test-lone-path-before-a-binding-in-a-flow
+meta ["test"] fn () {
+    r serial {
+        m {a: 1}
+        m.a
+        other 9
+        [m, other]
+    }
+
+    assert-eq([{a: 1}, 9], r)
+}
+
+test-a-comma-ends-a-statement
+meta ["test"] fn () {
+    // `(a, b)` used to bind `b` to `a`.
+    a 1
+    b 2
+    x (a, b)
+    assert-eq([1, 2, 2], [a, b, x], "in parentheses")
+
+    y serial { add(1, 1), a, b }
+    assert-eq([1, 2, 2], [a, b, y], "in a flow")
+
+    z if(true, { add(1, 1), a, b })
+    assert-eq([1, 2, 2], [a, b, z], "in a block")
+}
+
+test-block-starts-with-a-typed-binding
+meta ["test"] fn () {
+    r if(true, {
+        n: Int 5
+        add(n, 1)
+    })
+    assert-eq(6, r)
+
+    single if(true, { n: Int 5 })
+    assert-eq(5, single)
+
+    generic if(true, {
+        xs: Vec<Int> [1, 2]
+        length(xs)
+    })
+    assert-eq(2, generic)
+
+    collected if(true, {
+        xs: All<Vec> cond-all {
+            true => 1
+            false => 2
+            true => 3
+        }
+
+        xs
+    })
+    assert-eq([1, 3], collected)
+
+    entry if(true, {n: Int})
+    assert-eq({n: Int}, entry, "a map entry whose value is a type")
+}
+
+test-namespace-alias-in-a-block
+meta ["test"] fn () {
+    in-block if(true, {
+        ::c ::hot::coll
+        ::c/length([1, 2])
+    })
+    assert-eq(2, in-block)
+
+    in-branch cond {
+        true => {
+            ::c ::hot::coll
+            n ::c/length([1, 2, 3])
+            n
+        }
+    }
+
+    assert-eq(3, in-branch)
+
+    in-flow serial {
+        ::c ::hot::coll
+        ::c/map([1, 2], add(%, 1))
+    }
+
+    assert-eq([2, 3], in-flow)
+}
+
+test-branch-named-before-a-match
+meta ["test"] fn () {
+    all cond-all {
+        true => first match 1 { 1 => "one" _ => "other" }
+        true => second match 2 { 1 => "one" _ => "other" }
+    }
+
+    assert-eq({first: "one", second: "other"}, all)
+}
+
+test-result-on-the-line-after-the-arrow
+meta ["test"] fn () {
+    c cond {
+        eq(1, 1) =>
+            "yes"
+        =>
+            "no"
+    }
+
+    assert-eq("yes", c)
+
+    m match 2 {
+        1 =>
+            "one"
+        _ =>
+            "other"
+    }
+
+    assert-eq("other", m)
+}
+
+test-parentheses-span-lines
+meta ["test"] fn () {
+    x (
+        add(1, 2)
+    )
+    assert-eq(3, x)
+
+    ys map([1, 2], %(
+        add(%, 1)
+    ))
+    assert-eq([2, 3], ys)
+
+    last serial(
+        add(1, 2),
+        add(3, 4),
+    )
+    assert-eq(7, last)
+}
+
+test-comment-between-a-name-and-its-value
+meta ["test"] fn () {
+    x /* a comment
+         over two lines */ 5
+    assert-eq(5, x)
+
+    y serial {
+        z /* a comment
+             over two lines */ 6
+        z
+    }
+
+    assert-eq(6, y)
+}
+
+rest-with-a-trailing-comma fn (
+    head: Int,
+    ...tail: Int,
+): Int { add(head, length(tail)) }
+
+test-trailing-comma-after-a-rest-parameter
+meta ["test"] fn () {
+    assert-eq(3, rest-with-a-trailing-comma(1, 5, 6))
+}
+
+// --- Overloads that mix a flow keyword and a plain body -------------------------
+
+plain-then-cond fn
+(x: Int): Str { "one" },
+cond (x: Int, y: Int): Str {
+    gt(x, y) => { "more" }
+    => { "less" }
+},
+(x: Int, y: Int, z: Int): Str { "three" }
+
+cond-then-plain fn cond (x: Int): Str {
+    gt(x, 0) => { "positive" }
+    => { "other" }
+},
+(x: Int, y: Int): Str { "two" }
+
+test-overloads-mix-flow-keywords-and-plain-bodies
+meta ["test"] fn () {
+    assert-eq("one", plain-then-cond(1))
+    assert-eq("more", plain-then-cond(2, 1))
+    assert-eq("less", plain-then-cond(1, 2))
+    assert-eq("three", plain-then-cond(1, 2, 3))
+    assert-eq("positive", cond-then-plain(1))
+    assert-eq("two", cond-then-plain(1, 2))
+}
+
+// --- Block templates --------------------------------------------------------------
+
+test-block-template-keeps-an-expression-whole
+meta ["test"] fn () {
+    nested ```
+    ${join(["a", "b"], "```")}
+    ```
+    assert-eq("a```b", nested, "backticks in a string of the expression")
+
+    commented `${add(1, /* } */ 2)}`
+    assert-eq("3", commented, "a brace in a comment of the expression")
+}

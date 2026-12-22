@@ -26,7 +26,10 @@ use crate::lang::compiler::core_registry::CoreVariableRegistry;
 use crate::lang::compiler::local_names;
 use crate::lang::compiler::named_args::{RecordTypes, into_map_call};
 use crate::lang::errors::{CompilerError, CompilerErrors, CompilerResult, ErrorLocation};
-use crate::lang::parser::{contains_placeholder, count_placeholder_lambdas, wrap_placeholder_arg};
+use crate::lang::parser::{
+    contains_placeholder, count_placeholder_lambdas, placeholders_in_path, placeholders_in_ref,
+    wrap_placeholder_arg,
+};
 use crate::val::Val;
 use indexmap::IndexMap;
 use std::cell::RefCell;
@@ -121,14 +124,14 @@ pub fn lower_program(program: &mut Program, locals: bool) -> CompilerResult<()> 
 ///   and same-namespace calls.
 /// * `by_short_name` — bare `name` to handle core/auto-imported functions
 ///   (e.g. `some`, `filter`, `map`) called by short name from any namespace.
-///   Within a short-name bucket, signatures from core-tagged definitions are
-///   listed first so they win the lookup.
+///   Within a short-name bucket, each namespace's function is an entry of
+///   its own, core-tagged definitions first so they win the lookup.
 ///
 /// Built once per pass over an immutable view of the program so we can mutate
 /// function bodies while looking up callees.
 struct SignatureRegistry {
     by_qualified: IndexMap<(String, String), Vec<FnArgs>>,
-    by_short_name: IndexMap<String, Vec<FnArgs>>,
+    by_short_name: IndexMap<String, Vec<Vec<FnArgs>>>,
     /// Nested implicit lambdas found while lowering the current variable.
     /// Drained by [`lower_program`], which knows the enclosing binding.
     nested: RefCell<Vec<NestedPlaceholderSite>>,
@@ -211,8 +214,8 @@ fn callee_name(function: &Value) -> String {
 impl SignatureRegistry {
     fn build(program: &Program, locals: bool) -> Self {
         let mut by_qualified: IndexMap<(String, String), Vec<FnArgs>> = IndexMap::new();
-        let mut by_short_name: IndexMap<String, Vec<FnArgs>> = IndexMap::new();
-        let mut by_short_name_non_core: IndexMap<String, Vec<FnArgs>> = IndexMap::new();
+        let mut by_short_name: IndexMap<String, Vec<Vec<FnArgs>>> = IndexMap::new();
+        let mut by_short_name_non_core: IndexMap<String, Vec<Vec<FnArgs>>> = IndexMap::new();
 
         for (ns_path, namespace) in &program.namespaces {
             let ns_str = ns_path.to_string();
@@ -238,10 +241,10 @@ impl SignatureRegistry {
                 } else {
                     by_short_name_non_core.entry(name.clone()).or_default()
                 };
-                for fn_def in fn_defs {
-                    qualified_entry.push(fn_def.args.clone());
-                    short_bucket.push(fn_def.args.clone());
-                }
+                let overloads: Vec<FnArgs> =
+                    fn_defs.iter().map(|fn_def| fn_def.args.clone()).collect();
+                qualified_entry.extend(overloads.iter().cloned());
+                short_bucket.push(overloads);
             }
         }
 
@@ -259,30 +262,31 @@ impl SignatureRegistry {
         }
     }
 
-    /// Look up the declared signature of the function being called.
-    /// Returns `None` if the callee is dynamic (lexical Fn variable, computed
-    /// expression, etc.) — those cases simply don't introduce a wrap boundary.
+    /// The parameter each of `arity` arguments fills in the function being
+    /// called. Returns `None` if the callee is dynamic (lexical Fn variable,
+    /// computed expression, etc.) — those cases simply don't introduce a wrap
+    /// boundary.
     fn lookup(
         &self,
         function: &Value,
         arity: usize,
         current_ns: &NsPath,
         aliases: &NamespaceAliases,
-    ) -> Option<&FnArgs> {
+    ) -> Option<Vec<ParamSlot>> {
         match function {
             Value::Ref(Ref::Var(vr)) => {
                 let name = vr.var.sym.name();
                 let current_ns_str = ToString::to_string(current_ns);
                 // 1. Same namespace
                 if let Some(sigs) = self.by_qualified.get(&(current_ns_str, name.to_string()))
-                    && let Some(found) = best_match(sigs, arity)
+                    && let Some(found) = param_slots([sigs.as_slice()], arity)
                 {
                     return Some(found);
                 }
                 // 2. Auto-imported / core (or unique short name fallback)
                 self.by_short_name
                     .get(name)
-                    .and_then(|sigs| best_match(sigs, arity))
+                    .and_then(|fns| param_slots(fns.iter().map(Vec::as_slice), arity))
             }
             Value::Ref(Ref::Ns(ns_ref)) => {
                 let resolved_ns = aliases
@@ -293,40 +297,78 @@ impl SignatureRegistry {
                 let sigs = self
                     .by_qualified
                     .get(&(ToString::to_string(&resolved_ns), name.to_string()))?;
-                best_match(sigs, arity)
+                param_slots([sigs.as_slice()], arity)
             }
             _ => None,
         }
     }
 }
 
-fn best_match(candidates: &[FnArgs], arity: usize) -> Option<&FnArgs> {
-    // Prefer exact arity match (or variadic arity match), then any candidate
-    // with at least one Fn-typed parameter (so an overload that matters for
-    // placeholder lowering wins over a same-name primitive overload), then
-    // first overall.
-    candidates
-        .iter()
-        .find(|args| {
-            // Non-variadic: exact arity. Variadic: at least the fixed params,
-            // since the trailing `...rest` accepts zero or more arguments.
-            if args.variadic {
-                arity + 1 >= args.args.len()
-            } else {
-                args.args.len() == arity
-            }
-        })
-        .or_else(|| {
-            candidates.iter().find(|args| {
-                args.args.iter().any(|a| {
-                    a.type_annotation
-                        .as_deref()
-                        .map(is_fn_typed)
-                        .unwrap_or(false)
+/// The declared type and the name of the parameter an argument fills.
+type ParamSlot = (Option<String>, String);
+
+fn param_slot(arg: &FnArg) -> ParamSlot {
+    (arg.type_annotation.clone(), arg.var.sym.name().to_string())
+}
+
+/// The parameter that argument `index` fills. A rest parameter takes every
+/// argument from its own position on.
+fn param_at(args: &FnArgs, index: usize) -> Option<&FnArg> {
+    let rest = args.args.last().filter(|_| args.variadic);
+    args.args.get(index).or(rest)
+}
+
+/// The parameters `arity` arguments fill in the first of `functions` (each a
+/// list of overloads) that takes that many.
+///
+/// The argument types that pick an overload aren't known here, so a position
+/// is an `Fn` slot when any overload of the arity takes an `Fn` there.
+fn param_slots<'a>(
+    functions: impl IntoIterator<Item = &'a [FnArgs]> + Clone,
+    arity: usize,
+) -> Option<Vec<ParamSlot>> {
+    let takes_arity = |args: &&FnArgs| {
+        // Non-variadic: exact arity. Variadic: at least the fixed params,
+        // since the trailing `...rest` accepts zero or more arguments.
+        if args.variadic {
+            arity + 1 >= args.args.len()
+        } else {
+            args.args.len() == arity
+        }
+    };
+    for overloads in functions.clone() {
+        let mut matching = overloads.iter().filter(takes_arity).peekable();
+        if matching.peek().is_none() {
+            continue;
+        }
+        let matching: Vec<&FnArgs> = matching.collect();
+        return Some(
+            (0..arity)
+                .map(|index| {
+                    let params = || matching.iter().filter_map(|args| param_at(args, index));
+                    params()
+                        .find(|arg| takes_fn(arg))
+                        .or_else(|| params().next())
+                        .map(param_slot)
+                        .unwrap_or_default()
                 })
-            })
-        })
-        .or_else(|| candidates.first())
+                .collect(),
+        );
+    }
+
+    // A call with a wrong argument count is reported later. Until then take
+    // an overload with an `Fn` parameter, so its `%` isn't reported too.
+    let first = functions.clone().into_iter().flatten().next();
+    functions
+        .into_iter()
+        .flatten()
+        .find(|args| args.args.iter().any(takes_fn))
+        .or(first)
+        .map(|args| args.args.iter().map(param_slot).collect())
+}
+
+fn takes_fn(arg: &FnArg) -> bool {
+    arg.type_annotation.as_deref().is_some_and(is_fn_typed)
 }
 
 /// True when a parameter's declared type annotation contains the `Fn` token.
@@ -393,16 +435,10 @@ fn lower_value_inner(
             // Effective arity for signature lookup includes the piped LHS, if any.
             let effective_arity = call.args.len() + arg_index_offset;
             // (type annotation, parameter name) per declared parameter.
-            let signature_args: Vec<(Option<String>, String)> = match &named_fields {
+            let signature_args: Vec<ParamSlot> = match &named_fields {
                 Some(fields) => fields.clone(),
                 None => registry
                     .lookup(&call.function, effective_arity, current_ns, aliases)
-                    .map(|args| {
-                        args.args
-                            .iter()
-                            .map(|a| (a.type_annotation.clone(), a.var.sym.name().to_string()))
-                            .collect()
-                    })
                     .unwrap_or_else(|| {
                         // A `where` predicate's wrapper takes a function even when
                         // hot-std isn't loaded to declare it.
@@ -479,6 +515,18 @@ fn lower_value_inner(
 
         Value::Flow(mut flow) => {
             let is_pipe = matches!(flow.flow_type, FlowType::Pipe);
+            // Aliases the block declares name callees too.
+            let block_aliases;
+            let aliases = if flow.aliases.is_empty() {
+                aliases
+            } else {
+                let mut extended = aliases.clone();
+                for (_, alias, source) in &flow.aliases {
+                    extended.insert(alias.clone(), source.clone());
+                }
+                block_aliases = extended;
+                &block_aliases
+            };
             // Types and aliases the block declares can be named in its calls.
             let pushed = registry
                 .records
@@ -551,24 +599,26 @@ fn lower_value_inner(
             // Bodies of nested function definitions are independent units —
             // recurse into each. Aliases come from the enclosing namespace
             // (Hot doesn't currently scope aliases per nested-fn).
-            let new_defs = fn_defs
-                .into_iter()
-                .map(|mut fn_def| {
-                    // Lazy parameters hold thunks, which don't shadow.
-                    let mark = registry.records.shadow(
-                        fn_def
-                            .args
-                            .args
-                            .iter()
-                            .filter(|arg| !arg.lazy)
-                            .map(|arg| arg.var.sym.name().to_string()),
-                    );
-                    fn_def.body = lower_value(fn_def.body, current_ns, aliases, registry);
-                    registry.records.unshadow(mark);
-                    fn_def
-                })
-                .collect();
-            Value::Fn(new_defs)
+            Value::Fn(lower_fn_defs(fn_defs, current_ns, aliases, registry))
+        }
+
+        // A type's constructors and its `Source -> Target` functions have
+        // bodies like any other function's.
+        Value::TypeDef(mut type_def) => {
+            type_def.constructor_functions = type_def
+                .constructor_functions
+                .map(|fn_defs| lower_fn_defs(fn_defs, current_ns, aliases, registry));
+            if let Some(implementations) = &mut type_def.implementations {
+                for implementation in implementations {
+                    lower_implementation(implementation, current_ns, aliases, registry);
+                }
+            }
+            Value::TypeDef(type_def)
+        }
+
+        Value::TypeImplementation(mut implementation) => {
+            lower_implementation(&mut implementation, current_ns, aliases, registry);
+            Value::TypeImplementation(implementation)
         }
 
         Value::Lambda(mut lambda) => {
@@ -664,13 +714,46 @@ fn lower_value_inner(
         Value::Val(v, ty) => Value::Val(lower_val(v, current_ns, aliases, registry), ty),
 
         // Leaf nodes — no children to recurse into.
-        Value::Placeholder(_)
-        | Value::Ref(_)
-        | Value::TypeDef(_)
-        | Value::TypeImplementation(_)
-        | Value::Unbound(_)
-        | Value::VariadicExpansion(_) => value,
+        Value::Placeholder(_) | Value::Ref(_) | Value::Unbound(_) | Value::VariadicExpansion(_) => {
+            value
+        }
     }
+}
+
+/// Lower the body of each definition of a function.
+fn lower_fn_defs(
+    fn_defs: Vec<FnDef>,
+    current_ns: &NsPath,
+    aliases: &NamespaceAliases,
+    registry: &SignatureRegistry,
+) -> Vec<FnDef> {
+    fn_defs
+        .into_iter()
+        .map(|mut fn_def| {
+            // Lazy parameters hold thunks, which don't shadow.
+            let mark = registry.records.shadow(
+                fn_def
+                    .args
+                    .args
+                    .iter()
+                    .filter(|arg| !arg.lazy)
+                    .map(|arg| arg.var.sym.name().to_string()),
+            );
+            fn_def.body = lower_value(fn_def.body, current_ns, aliases, registry);
+            registry.records.unshadow(mark);
+            fn_def
+        })
+        .collect()
+}
+
+fn lower_implementation(
+    implementation: &mut TypeImplementation,
+    current_ns: &NsPath,
+    aliases: &NamespaceAliases,
+    registry: &SignatureRegistry,
+) {
+    let function = std::mem::replace(&mut implementation.implementation, Value::Placeholder(0));
+    implementation.implementation = lower_value(function, current_ns, aliases, registry);
 }
 
 /// Recurse into Map/Vec literals and `Val::Box(AstNode(Value))` so that
@@ -735,19 +818,18 @@ fn collect_placeholder_errors(
         Value::Ref(Ref::Var(vr)) => {
             // Bare `%`/`%N` parsed inside a deep_path may leave a placeholder
             // marker on the var name; treat it the same way.
-            let name = vr.var.sym.name();
-            if name.starts_with("__placeholder_") {
-                let n = name
-                    .strip_prefix("__placeholder_")
-                    .and_then(|s| s.strip_suffix("__"))
-                    .and_then(|s| s.parse::<usize>().ok())
-                    .unwrap_or(1);
-                errors.push(make_placeholder_error(n, binding, vr.src.as_ref().or(near)));
+            // So may an index: `xs[%]`.
+            let near = vr.src.as_ref().or(near);
+            for n in placeholders_in_ref(&vr.var) {
+                errors.push(make_placeholder_error(n, binding, near));
             }
         }
         Value::FnCall(call) => {
             let near = call.src.as_ref().or(near);
             collect_placeholder_errors(&call.function, binding, near, errors);
+            for n in call.result_path.iter().flat_map(placeholders_in_path) {
+                errors.push(make_placeholder_error(n, binding, near));
+            }
             for arg in &call.args {
                 collect_placeholder_errors(&arg.value, binding, arg.src.as_ref().or(near), errors);
             }
@@ -814,11 +896,19 @@ fn collect_placeholder_errors(
         Value::Val(v, _) => {
             collect_val_placeholder_errors(v, binding, near, errors);
         }
-        Value::Ref(Ref::Ns(_))
-        | Value::TypeDef(_)
-        | Value::TypeImplementation(_)
-        | Value::Unbound(_)
-        | Value::VariadicExpansion(_) => {}
+        Value::TypeDef(type_def) => {
+            for fn_def in type_def.constructor_functions.iter().flatten() {
+                collect_placeholder_errors(&fn_def.body, binding, near, errors);
+            }
+            for implementation in type_def.implementations.iter().flatten() {
+                collect_placeholder_errors(&implementation.implementation, binding, near, errors);
+            }
+        }
+        Value::TypeImplementation(implementation) => {
+            let near = implementation.src.as_ref().or(near);
+            collect_placeholder_errors(&implementation.implementation, binding, near, errors);
+        }
+        Value::Ref(Ref::Ns(_)) | Value::Unbound(_) | Value::VariadicExpansion(_) => {}
     }
 }
 
@@ -872,5 +962,97 @@ fn make_placeholder_error(
         func_name: token,
         message,
         location,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::lang::parser::parse_hot;
+
+    /// Lower `source` and return the errors' messages.
+    fn lower(source: &str) -> (Program, Vec<String>) {
+        let mut program = parse_hot(source).unwrap_or_else(|error| panic!("{source}: {error}"));
+        let errors = match lower_program(&mut program, false) {
+            Ok(()) => Vec::new(),
+            Err(errors) => errors.errors.iter().map(ToString::to_string).collect(),
+        };
+        (program, errors)
+    }
+
+    fn assert_lowers(source: &str, lambdas: usize) {
+        let (program, errors) = lower(source);
+        assert!(errors.is_empty(), "{source}: {errors:#?}");
+        let debug = format!("{program:?}");
+        assert!(!debug.contains("Placeholder"), "{source}: {debug}");
+        assert_eq!(debug.matches("Lambda(").count(), lambdas, "{source}");
+    }
+
+    const EACH: &str = "each fn (xs: Vec, f: Fn): Vec { xs }\nadd fn (a: Int, b: Int): Int { a }\n";
+
+    #[test]
+    fn a_type_s_functions_are_lowered() {
+        for source in [
+            "T type { xs: Vec }\nT type fn (xs: Vec): T { T({xs: each(xs, add(%, 1))}) }",
+            "Vec -> T fn (xs: Vec): T { T({xs: each(xs, add(%, 1))}) }",
+        ] {
+            assert_lowers(&format!("{EACH}{source}"), 1);
+        }
+        // A `%` with no lambda around it is reported there too.
+        for source in [
+            "T type { a: Int }\nT type fn (a: Int, b: Int): T { T({a: add(%, 1)}) }",
+            "Int -> T fn (a: Int): T { T({a: add(%, 1)}) }",
+        ] {
+            let (_, errors) = lower(&format!("{EACH}{source}"));
+            assert_eq!(errors.len(), 1, "{source}: {errors:#?}");
+            assert!(
+                errors[0].contains("Placeholder `%`"),
+                "{source}: {errors:#?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_map_with_a_spread_is_lowered_whole() {
+        assert_lowers(&format!("{EACH}r each([1], {{...m, a: %, b: [%]}})"), 1);
+        assert_lowers(&format!("{EACH}r each([1], {{a: %, ...m}})"), 1);
+    }
+
+    #[test]
+    fn any_overload_of_the_arity_makes_a_fn_slot() {
+        let on = "on fn (a: Int, b: Int): Int { a },\n(a: Int, f: Fn): Int { a },\n(a: Int, b: Int, c: Int): Int { a }\n";
+        assert_lowers(&format!("{EACH}{on}r on(1, add(%, 1))"), 1);
+        // No overload of three takes a function, so `%` goes to `each`.
+        assert_lowers(&format!("{EACH}{on}r each([1], on(1, 2, add(%, 1)))"), 1);
+        let (_, errors) = lower(&format!("{EACH}{on}r on(1, 2, add(%, 1))"));
+        assert_eq!(errors.len(), 1, "{errors:#?}");
+    }
+
+    #[test]
+    fn every_rest_argument_is_a_slot() {
+        let all = "all fn (a: Int, ...fs: Fn): Int { a }\n";
+        assert_lowers(
+            &format!("{EACH}{all}r all(1, add(%, 1), add(%, 2), add(%, 3))"),
+            3,
+        );
+        assert_lowers(&format!("{EACH}{all}r 1 |> all(add(%, 1), add(%, 2))"), 2);
+    }
+
+    #[test]
+    fn an_index_is_bound_or_reported() {
+        assert_lowers(&format!("{EACH}xs [1]\nr each([0], xs[%])"), 1);
+        assert_lowers(&format!("{EACH}r each([0], add(1, 2)[%])"), 1);
+        for source in ["xs [1]\nr xs[%]", "r add(1, 2)[%2]", "xs [1]\nr xs[0][%].a"] {
+            let (_, errors) = lower(&format!("{EACH}{source}"));
+            assert_eq!(errors.len(), 1, "{source}: {errors:#?}");
+        }
+    }
+
+    #[test]
+    fn a_block_s_alias_names_a_callee() {
+        assert_lowers(
+            "::m ns\neach fn (xs: Vec, f: Fn): Vec { xs }\nadd fn (a: Int, b: Int): Int { a }\n::t ns\ng fn () {\n    ::a ::m\n    ::a/each([1], ::a/add(%, 1))\n}",
+            1,
+        );
     }
 }
