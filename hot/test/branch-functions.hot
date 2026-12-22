@@ -1,17 +1,21 @@
-// `if`, like `cond`, `match`, `and` and `or`, returns a branch that is a
-// function. It doesn't call it.
+// `if` runs a function of no parameters written as its branch, as every lazy
+// parameter does. A function it is given by name is returned.
 ::hot::test::branch-functions ns
 meta ["test"]
 
-test-if-returns-a-function-of-no-parameters
+test-if-runs-a-function-of-no-parameters
 meta ["test"] fn () {
-    f if(true, () { 1 }, () { 2 })
-    assert-eq(true, is-fn(f))
-    assert-eq(1, f())
-    g if(false, 1, () { 2 })
-    assert-eq(2, g())
-    piped true |> if(() { 3 }, 4)
-    assert-eq(3, piped())
+    assert-eq(1, if(true, () { 1 }, () { 2 }))
+    assert-eq(2, if(false, 1, () { 2 }))
+    assert-eq(3, true |> if(() { 3 }, 4))
+}
+
+test-if-returns-a-function-it-is-given
+meta ["test"] fn () {
+    f () { 1 }
+    g if(true, f)
+    assert-eq(true, is-fn(g))
+    assert-eq(1, g())
 }
 
 test-if-runs-a-block

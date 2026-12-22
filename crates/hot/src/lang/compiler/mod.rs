@@ -4293,24 +4293,6 @@ impl Compiler {
         }
     }
 
-    /// `argument`, passed to a lazy parameter, when it is itself the thunk to
-    /// pass: a lambda of no parameters. Not for `if`, whose result is the
-    /// branch as written, a function here.
-    fn thunk_argument<'v>(
-        &self,
-        fn_call: &FnCall,
-        argument: &'v Value,
-    ) -> Option<&'v crate::lang::ast::Lambda> {
-        match argument {
-            Value::Lambda(lambda)
-                if lambda.args.args.is_empty() && self.core_if_called(fn_call).is_none() =>
-            {
-                Some(lambda)
-            }
-            _ => None,
-        }
-    }
-
     /// Compile `if(pred, then[, else])` calls that statically resolve to the
     /// core `::hot::bool/if` as an inline cond flow instead of a lazy-thunk
     /// call. `if` is defined in hot-std as exactly this cond, so semantics are
@@ -4383,7 +4365,7 @@ impl Compiler {
         });
         let scope = self.enter_branch_scope();
         self.in_tail_position = saved_tail_position;
-        let then_reg = self.compile_value(&fn_call.args[1].value)?;
+        let then_reg = self.compile_if_branch(&fn_call.args[1].value)?;
         self.exit_branch_scope(scope);
         self.emit_instruction(Instruction::CondBranchEnd {
             branch_name: then_name_id,
@@ -4407,7 +4389,7 @@ impl Compiler {
             });
             let scope = self.enter_branch_scope();
             self.in_tail_position = saved_tail_position;
-            let else_reg = self.compile_value(&else_arg.value)?;
+            let else_reg = self.compile_if_branch(&else_arg.value)?;
             self.exit_branch_scope(scope);
             self.emit_instruction(Instruction::CondBranchEnd {
                 branch_name: else_name_id,
@@ -4419,6 +4401,18 @@ impl Compiler {
         self.emit_instruction(Instruction::EndFlow { dest: result_reg });
 
         Ok(Some(result_reg))
+    }
+
+    /// Compile one `if` branch inline. `if` runs a function of no parameters
+    /// written as the branch, as any lazy parameter does, so its body is the
+    /// branch.
+    fn compile_if_branch(&mut self, value: &Value) -> Result<RegisterId, String> {
+        if let Value::Lambda(lambda) = value
+            && lambda.args.args.is_empty()
+        {
+            return self.compile_value(&lambda.body);
+        }
+        self.compile_value(value)
     }
 
     /// Start a branch: an `if` or `cond` branch, a `match` arm, or the rest
@@ -4730,7 +4724,9 @@ impl Compiler {
 
                     // Check if the value is already a zero-argument lambda (block).
                     // If so, don't double-wrap it - just compile it directly as a lazy param.
-                    if let Some(existing_lambda) = self.thunk_argument(fn_call, &arg.value) {
+                    if let Value::Lambda(existing_lambda) = &arg.value
+                        && existing_lambda.args.args.is_empty()
+                    {
                         tracing::trace!(
                             "Compiler: Argument {} is already a zero-arg lambda, compiling directly as lazy",
                             i
@@ -5353,7 +5349,9 @@ impl Compiler {
 
             if should_be_lazy {
                 // Wrap in lazy thunk
-                if let Some(existing_lambda) = self.thunk_argument(fn_call, &arg.value) {
+                if let Value::Lambda(existing_lambda) = &arg.value
+                    && existing_lambda.args.args.is_empty()
+                {
                     let lambda_reg = self.compile_lambda_internal(existing_lambda, true)?;
                     self.emit_instruction(Instruction::Move {
                         dest: current_arg_reg,

@@ -349,14 +349,6 @@ Use `do` to evaluate a lazy argument:
 
 This is how `if`, `and`, and `or` avoid evaluating unused branches.
 
-A function in a branch of `if` is the result, like any other value. It isn't
-called:
-
-```hot
-greet if(formal, () { "Good day" }, () { "Hi" })
-greet() // => "Good day" or "Hi"
-```
-
 Lazy arguments are not memoized. Each `do` forces the deferred computation
 again. Bind the result of `do` if it will be used more than once, especially
 when the argument performs I/O or another side effect:
