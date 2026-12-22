@@ -144,20 +144,23 @@ println(`Generated ${batch.succeeded} images`)
 
 ```hot
 // List available models
-models ::gemini::models/list()
+models ::gemini::models/list(::gemini::models/ModelsListRequest({page-size: "10", page-token: ""}))
 
 // Get specific model
-model ::gemini::models/get("gemini-2.0-flash")
+model ::gemini::models/get(::gemini::models/ModelsGetRequest({model: "gemini-2.0-flash"}))
 ```
 
 ### File Upload
 
 ```hot
 // Upload a file
-file ::gemini::files/upload("image.png", "image/png")
+uploaded ::gemini::files/upload(::gemini::files/FilesUploadRequest({
+    file: "image.png",
+    metadata: {displayName: "My image"}
+}))
 
 // List uploaded files
-files ::gemini::files/list()
+files ::gemini::files/list(::gemini::files/FilesListRequest({page-size: "10", page-token: ""}))
 ```
 
 ## API Base URL
