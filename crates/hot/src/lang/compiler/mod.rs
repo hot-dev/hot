@@ -4365,7 +4365,7 @@ impl Compiler {
         });
         let scope = self.enter_branch_scope();
         self.in_tail_position = saved_tail_position;
-        let then_reg = self.compile_if_branch(&fn_call.args[1].value)?;
+        let then_reg = self.compile_value(&fn_call.args[1].value)?;
         self.exit_branch_scope(scope);
         self.emit_instruction(Instruction::CondBranchEnd {
             branch_name: then_name_id,
@@ -4389,7 +4389,7 @@ impl Compiler {
             });
             let scope = self.enter_branch_scope();
             self.in_tail_position = saved_tail_position;
-            let else_reg = self.compile_if_branch(&else_arg.value)?;
+            let else_reg = self.compile_value(&else_arg.value)?;
             self.exit_branch_scope(scope);
             self.emit_instruction(Instruction::CondBranchEnd {
                 branch_name: else_name_id,
@@ -4401,18 +4401,6 @@ impl Compiler {
         self.emit_instruction(Instruction::EndFlow { dest: result_reg });
 
         Ok(Some(result_reg))
-    }
-
-    /// Compile one `if` branch inline. `if` runs a function of no parameters
-    /// written as the branch, as any lazy parameter does, so its body is the
-    /// branch.
-    fn compile_if_branch(&mut self, value: &Value) -> Result<RegisterId, String> {
-        if let Value::Lambda(lambda) = value
-            && lambda.args.args.is_empty()
-        {
-            return self.compile_value(&lambda.body);
-        }
-        self.compile_value(value)
     }
 
     /// Start a branch: an `if` or `cond` branch, a `match` arm, or the rest
@@ -4722,36 +4710,7 @@ impl Compiler {
                         i
                     );
 
-                    // Check if the value is already a zero-argument lambda (block).
-                    // If so, don't double-wrap it - just compile it directly as a lazy param.
-                    if let Value::Lambda(existing_lambda) = &arg.value
-                        && existing_lambda.args.args.is_empty()
-                    {
-                        tracing::trace!(
-                            "Compiler: Argument {} is already a zero-arg lambda, compiling directly as lazy",
-                            i
-                        );
-                        let lambda_reg = self.compile_lambda_internal(existing_lambda, true)?;
-                        self.emit_instruction(Instruction::Move {
-                            dest: target_reg,
-                            src: lambda_reg,
-                        });
-                        continue;
-                    }
-
-                    // Create a lambda with no parameters that returns the expression
-                    let lambda = crate::lang::ast::Lambda {
-                        args: crate::lang::ast::FnArgs {
-                            args: vec![],
-                            variadic: false,
-                        },
-                        body: Box::new(arg.value.clone()),
-                        flow_type: None, // Wrapper lambda, no specific flow type
-                        return_type: None,
-                    };
-
-                    // Compile the lambda as a lazy parameter (won't be auto-evaluated)
-                    let lambda_reg = self.compile_lambda_internal(&lambda, true)?;
+                    let lambda_reg = self.compile_lazy_argument(&arg.value)?;
 
                     // Move lambda to target register
                     self.emit_instruction(Instruction::Move {
@@ -5348,31 +5307,11 @@ impl Compiler {
             let should_be_lazy = from_target || arg.lazy;
 
             if should_be_lazy {
-                // Wrap in lazy thunk
-                if let Value::Lambda(existing_lambda) = &arg.value
-                    && existing_lambda.args.args.is_empty()
-                {
-                    let lambda_reg = self.compile_lambda_internal(existing_lambda, true)?;
-                    self.emit_instruction(Instruction::Move {
-                        dest: current_arg_reg,
-                        src: lambda_reg,
-                    });
-                } else {
-                    let lambda = crate::lang::ast::Lambda {
-                        args: crate::lang::ast::FnArgs {
-                            args: vec![],
-                            variadic: false,
-                        },
-                        body: Box::new(arg.value.clone()),
-                        flow_type: None,
-                        return_type: None,
-                    };
-                    let lambda_reg = self.compile_lambda_internal(&lambda, true)?;
-                    self.emit_instruction(Instruction::Move {
-                        dest: current_arg_reg,
-                        src: lambda_reg,
-                    });
-                }
+                let lambda_reg = self.compile_lazy_argument(&arg.value)?;
+                self.emit_instruction(Instruction::Move {
+                    dest: current_arg_reg,
+                    src: lambda_reg,
+                });
             } else {
                 let arg_reg = self.compile_value(&arg.value)?;
                 self.emit_instruction(Instruction::Move {
@@ -5582,6 +5521,22 @@ impl Compiler {
 
         tracing::trace!("Compiler: Generated piped lambda call");
         Ok(dest_reg)
+    }
+
+    /// Compile the argument of a lazy parameter: a lambda of no parameters
+    /// whose body is the argument, which `do` runs. An argument that is a
+    /// function is wrapped as any other: `do` gives that function.
+    fn compile_lazy_argument(&mut self, value: &Value) -> Result<RegisterId, String> {
+        let thunk = crate::lang::ast::Lambda {
+            args: crate::lang::ast::FnArgs {
+                args: vec![],
+                variadic: false,
+            },
+            body: Box::new(value.clone()),
+            flow_type: None,
+            return_type: None,
+        };
+        self.compile_lambda_internal(&thunk, true)
     }
 
     /// Compile a lambda function
@@ -7383,15 +7338,16 @@ impl Compiler {
             // `Ask | Bid`) checks its data as a record field of that type
             // would, and takes the data as given, tags included.
             let parsed_payload = crate::lang::parser::parse_type_annotation(type_ref);
-            let payload_expr = parsed_payload.clone().filter(|expr| {
-                !matches!(
-                    expr,
-                    TypeExpr::Named(_) | TypeExpr::Simple(_) | TypeExpr::Builtin(_) | TypeExpr::Any
-                )
-            });
             // An `Any` payload holds what it's given, an Err included, as an
             // `Any` field does.
-            let any_payload = matches!(parsed_payload, Some(TypeExpr::Any));
+            let any_payload = parsed_payload.as_ref().is_some_and(Self::holds_a_result);
+            let payload_expr = parsed_payload.clone().filter(|expr| {
+                !any_payload
+                    && !matches!(
+                        expr,
+                        TypeExpr::Named(_) | TypeExpr::Simple(_) | TypeExpr::Builtin(_)
+                    )
+            });
             // A built-in payload holds what its check gives: the value a
             // newtype holds, exactly converted numbers.
             let builtin_payload = matches!(parsed_payload, Some(TypeExpr::Builtin(_)))
@@ -7626,7 +7582,13 @@ impl Compiler {
 
         self.program.functions.push(function_info);
         // An `Any` payload receives an Err as it is (see `any_payload`).
-        if variant.type_ref.as_deref().map(str::trim) == Some("Any") {
+        if variant
+            .type_ref
+            .as_deref()
+            .and_then(crate::lang::parser::parse_type_annotation)
+            .as_ref()
+            .is_some_and(Self::holds_a_result)
+        {
             self.program.result_params.insert(function_id, vec![true]);
         }
 
@@ -7942,7 +7904,9 @@ impl Compiler {
             TypeExpr::Simple(name) | TypeExpr::Named(name) => {
                 if Self::is_builtin_type_name(name) {
                     if include_builtin {
-                        Self::simple_type_info(name)
+                        // A `Result` holds any value: an Ok, an Err, or a
+                        // plain one, which reads as an Ok.
+                        Self::simple_type_info(if name == "Result" { "Any" } else { name })
                     } else {
                         Val::map_empty()
                     }
@@ -7977,7 +7941,9 @@ impl Compiler {
                 type_info.insert(Val::from("$literal"), Val::from(lit.to_string()));
                 Val::map(type_info)
             }
-            TypeExpr::Generic(name, _) => self.build_custom_type_info(name),
+            // `Result<T, E>` holds what a `Result` does.
+            TypeExpr::Generic(name, _) => self
+                .build_field_type_info_from_expr(&TypeExpr::Named(name.clone()), include_builtin),
         }
     }
 
@@ -8059,6 +8025,21 @@ impl Compiler {
                 | "Any"
                 | "Result"
         )
+    }
+
+    /// Whether a field or payload of this type keeps a Result it's given: one
+    /// that is `Any`, `Result`, `Result<T, E>`, or may be one of them. Each of
+    /// them holds any value.
+    fn holds_a_result(type_expr: &TypeExpr) -> bool {
+        match type_expr {
+            TypeExpr::Any => true,
+            TypeExpr::Simple(name) | TypeExpr::Named(name) | TypeExpr::Generic(name, _) => {
+                matches!(name.as_str(), "Any" | "Result")
+            }
+            TypeExpr::Optional(inner) => Self::holds_a_result(inner),
+            TypeExpr::Union(members) => members.iter().any(Self::holds_a_result),
+            TypeExpr::Builtin(_) | TypeExpr::Literal(_) => false,
+        }
     }
 
     /// Check if a Val is an empty map
@@ -8768,14 +8749,9 @@ impl Compiler {
                 Ok(result_reg)
             }
             crate::lang::ast::DeepPath::Index(index) => {
-                // Vector index access: obj[index]
-                // Use DotAccess with the index as a string property for now
-                // The VM will handle the conversion for vector indexing
+                // Vector index access: obj[index], or a Map's Int key
                 let result_reg = self.allocate_register();
-                let index_str = index.to_string();
-                let index_constant = self
-                    .program
-                    .add_constant(Constant::Val(Val::from(index_str)));
+                let index_constant = self.index_constant(*index);
 
                 self.emit_instruction(Instruction::DotAccess {
                     dest: result_reg,
@@ -8899,10 +8875,7 @@ impl Compiler {
             }
             crate::lang::ast::DeepPath::Index(index) => {
                 // Vector index assignment: obj[index] = value
-                let index_str = index.to_string();
-                let index_constant = self
-                    .program
-                    .add_constant(Constant::Val(Val::from(index_str)));
+                let index_constant = self.index_constant(*index);
 
                 self.emit_instruction(Instruction::DotSet {
                     object: base_reg,
@@ -9050,10 +9023,7 @@ impl Compiler {
             }
             crate::lang::ast::DeepPath::Index(index) => {
                 // Index access with default based on what comes next
-                let index_str = index.to_string();
-                let index_constant = self
-                    .program
-                    .add_constant(Constant::Val(Val::from(index_str)));
+                let index_constant = self.index_constant(*index);
                 if next_requires_existing {
                     self.emit_instruction(Instruction::DotAccess {
                         dest: dest_reg,
@@ -9109,6 +9079,13 @@ impl Compiler {
                 Ok(())
             }
         }
+    }
+
+    /// The property of `value[1]`: an Int, so it is a position in a Vec, Str or
+    /// Bytes and the key `1` of a Map, as `value[k]` is when `k` holds 1.
+    fn index_constant(&mut self, index: usize) -> ConstantId {
+        self.program
+            .add_constant(Constant::Val(Val::Int(index as i64)))
     }
 
     fn deep_path_starts_with_literal_vector_selector(
@@ -9176,11 +9153,8 @@ impl Compiler {
                 Ok(())
             }
             crate::lang::ast::DeepPath::Index(index) => {
-                // Index assignment (treating as string key)
-                let index_str = index.to_string();
-                let index_constant = self
-                    .program
-                    .add_constant(Constant::Val(Val::from(index_str)));
+                // Index assignment, or a Map's Int key
+                let index_constant = self.index_constant(*index);
 
                 self.emit_instruction(Instruction::DotSet {
                     object: base_reg,
@@ -11370,8 +11344,20 @@ impl Compiler {
                 value: value_reg,
             });
             wrapped_reg
-        } else {
+        } else if matches!(
+            match_expr.value.as_ref(),
+            Value::Val(val, _) if !matches!(val, Val::Map(_) | Val::Box(_))
+        ) {
             value_reg
+        } else {
+            // Without them the match takes its subject as a parameter takes
+            // its argument: an Ok unwraps, and an Err halts.
+            let subject_reg = self.allocate_register();
+            self.emit_instruction(Instruction::ConsumeResult {
+                dest: subject_reg,
+                value: value_reg,
+            });
+            subject_reg
         };
 
         // Allocate result register

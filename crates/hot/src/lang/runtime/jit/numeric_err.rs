@@ -43,6 +43,8 @@ pub(super) enum NumericErrUse {
 pub(super) enum Consumer {
     /// The VM's own arithmetic or comparison, whose halt names no callee.
     Op,
+    /// The subject of a `match` with no arm that names `Result`.
+    Match,
     /// Argument `index` of a core function compiled inline.
     Core(KnownCoreCall, usize),
     /// Argument `index` of a user function.
@@ -291,6 +293,17 @@ impl ErrPath {
                         self.numeric.insert(*dest, err);
                     }
                 }
+                Step::Next
+            }
+            Instruction::ConsumeResult { dest, value } => {
+                if self.holds_result(*value) {
+                    return Step::Done(Consumed(Consumer::Match));
+                }
+                // An Err of another op would halt here first.
+                if !self.plain(*value, scope) {
+                    return Step::Done(Kept);
+                }
+                self.set_register(*dest, true);
                 Step::Next
             }
             Instruction::LoadVar { dest, var_name } => {

@@ -273,8 +273,8 @@ Server(body)  // Err: constructor of `Server` at `port` expected Int, got Str
 - A Map at an enum field builds the one variant it fits. At a closed enum, a Map that fits no variant, or more than one, fails. An open enum can have variants this program doesn't know, so there the Map stays as it is, for a `_` arm.
 - A `Vec<T>` or `Map<K, V>` of a record or enum treats each item or value as such a field: `Album type { photos: Map<Str, Photo> }` builds every value into a `Photo`, and a value that can't be one fails.
 - A failure inside a nested record, or a `Vec` or `Map` of records, is reported from the outermost record, with the whole path: `constructor of `Order` at `items[2].price` expected Dec, got Str`.
-- An `Ok` given for a field or an enum payload is taken by its value, as a parameter takes it: `Point({x: ok(5), y: 1})` is `Point({x: 5, y: 1})`. A field declared `Any` or `Result` keeps the `Ok`.
-- An `Err` given for a field, or among the items or values of a `Vec` or `Map` of records or enums, stops the construction and comes back as itself, unless the field is `Any` or `Result`.
+- An `Ok` given for a field or an enum payload is taken by its value, as a parameter takes it: `Point({x: ok(5), y: 1})` is `Point({x: 5, y: 1})`. A field or payload declared `Any`, `Result` or `Result<T, E>` keeps the `Ok`.
+- An `Err` given for a field, or among the items or values of a `Vec` or `Map` of records or enums, stops the construction and comes back as itself, unless the field is `Any`, `Result` or `Result<T, E>`.
 - A field of a type declared over a built-in one, such as `Meters type Int`, checks its value as that type and holds a `Meters`.
 - A type declared over a `Vec` or `Map` of records or enums builds what it holds the same way: `Circles type Vec<Circle>` builds every item into a `Circle`, and `Circles([{radius: "x"}])` fails at `[0].radius`. A `where` refinement of one builds them too, and its value stays a plain `Vec` or `Map`. A parameter of such a type checks what it's given and doesn't build it.
 - Fields of type `Any` or `Fn` aren't checked.
@@ -875,7 +875,8 @@ Among what it reports:
 - A pipe stage is checked as the call it makes, constructors included, so
   `"abc" |> Meters()` is an error, as `Meters("abc")` is.
 - A `Dec` passes at an `Int`, since a whole one converts when the call runs.
-  A literal that isn't whole, as in `Meters(5.5)`, is an error.
+  A literal that isn't whole, as in `Meters(5.5)`, is an error. So is
+  `[5.5]` at a `Vec<Int>`, while `[5.0]` passes.
 - A top-level binding read before the line that binds it is a
   `use-before-definition` error, since top-level bindings run in order. Read
   it in a function, or bind it first.
@@ -889,6 +890,9 @@ Among what it reports:
   enum included (see [Exhaustive Matching](#exhaustive-matching)), and
   `arm-never-matches` and `unhandled-err` warn about arms that never run or an
   `Err` no arm takes.
+- `function-never-called` warns about a function written as an argument of `if`,
+  `and` or `or` that nothing can call; see
+  [Lazy Arguments](/docs/language/functions#lazy-arguments).
 
 Structural compatibility and runtime identity answer different questions. A
 known record may satisfy a struct parameter by supplying every required field,

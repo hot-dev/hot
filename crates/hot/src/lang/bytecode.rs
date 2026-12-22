@@ -381,6 +381,11 @@ pub enum Instruction {
     /// explicitly wrapped in Result.Ok at the runtime level).
     EnsureResult { dest: RegisterId, value: RegisterId },
 
+    /// Consume the subject of a `match` with no arm that names `Result`, as
+    /// a parameter consumes its argument: an Ok gives what it holds, an Err
+    /// halts, and any other value passes as it is.
+    ConsumeResult { dest: RegisterId, value: RegisterId },
+
     // === Collection Operations ===
     /// Create vector from consecutive registers
     MakeVec {
@@ -2550,6 +2555,9 @@ impl fmt::Display for Instruction {
             } => write!(f, "IS_TYPE r{}, r{}, r{}", dest, value, type_path),
             Instruction::EnsureResult { dest, value } => {
                 write!(f, "ENSURE_RESULT r{}, r{}", dest, value)
+            }
+            Instruction::ConsumeResult { dest, value } => {
+                write!(f, "CONSUME_RESULT r{}, r{}", dest, value)
             }
             Instruction::MakeVec {
                 dest,

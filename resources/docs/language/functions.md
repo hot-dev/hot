@@ -51,6 +51,10 @@ An index follows the same rule: `xs[0]` reads an element, and `xs [0]` binds
 `m.xs` to `[1]`. In an argument or a pipe stage nothing can be bound, so
 `f (x)` there is a parse error.
 
+A name or a call can be indexed, and a name, a call or a lambda can be called.
+Bind any other value to a name first: `"abc"[1]` and `do { f }(3)` are parse
+errors.
+
 A `(` right after a call calls its result. After a lambda it calls the lambda:
 
 ```hot
@@ -348,6 +352,22 @@ Use `do` to evaluate a lazy argument:
 {{snippet:functions#lazy-arguments}}
 
 This is how `if`, `and`, and `or` avoid evaluating unused branches.
+
+A `{ .. }` block given to a lazy parameter runs when the parameter is forced.
+A function given to one is a value like any other. `do` gives the function and
+doesn't call it:
+
+```hot
+if(ready, { start() })        // runs start()
+if(ready, () { start() })     // a function, which nothing calls
+
+greet if(formal, () { "Good day" }, () { "Hi" })
+greet()                       // calls the one chosen
+```
+
+`hot check` warns with `function-never-called` when a function written as an
+argument of `if`, `and` or `or` can't be called: the result is dropped, or its
+declared type isn't a function.
 
 Lazy arguments are not memoized. Each `do` forces the deferred computation
 again. Bind the result of `do` if it will be used more than once, especially

@@ -1140,8 +1140,8 @@ meta {
     core: true,
     doc: """
     Return a subrange from `coll` from `start` (inclusive) to optional `end` (exclusive).
-    Positions count from 0 at the start, never from the end: a negative
-    `start` gives an empty result, and a negative `end` is no end.
+    Positions count from 0 at the start, never from the end. A position before
+    the start is the start, and one past the end is the end.
 
     **Example**
 

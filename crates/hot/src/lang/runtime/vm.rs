@@ -3988,6 +3988,8 @@ impl VirtualMachine {
                     if (spread_mask >> i) & 1 == 1 {
                         // The spread operand is consumed: it must be a Vec.
                         let unwrapped_arg = self.unwrap_result_if_ok(&arg_val)?;
+                        // A lazy parameter passes its args as a deferred Vec.
+                        let unwrapped_arg = self.force_lazy(&unwrapped_arg)?;
                         let resolved_arg = self.resolve_call_arg(unwrapped_arg)?;
                         match &resolved_arg {
                             Val::Vec(elements) => {
@@ -4443,10 +4445,9 @@ impl VirtualMachine {
                 let object = *object;
                 let property = *property;
                 // Execute dot access (property access)
-                let property_name = self.get_constant_string(property)?;
+                let key = self.get_constant(property)?;
                 if moves & flag::PART != 0
-                    && let Some(part) =
-                        self.take_part(object, &Val::from(property_name.to_string()))
+                    && let Some(part) = self.take_part(object, &key)
                 {
                     self.set_register(dest, part)?;
                     self.instruction_pointer += 1;
@@ -4455,7 +4456,7 @@ impl VirtualMachine {
                 let object_val = self.get_register(object)?.clone();
 
                 let object_val = self.unwrap_result_if_ok(&object_val)?;
-                let result = self.access_property(&object_val, &property_name)?;
+                let result = self.access_constant_property(&object_val, &key)?;
                 self.set_register(dest, result)?;
                 self.instruction_pointer += 1;
             }
@@ -4470,10 +4471,9 @@ impl VirtualMachine {
                 let object = *object;
                 let property = *property;
                 // Execute property access while constructing a deep path.
-                let property_name = self.get_constant_string(property)?;
+                let key = self.get_constant(property)?;
                 if moves & flag::PART != 0
-                    && let Some(part) =
-                        self.take_part(object, &Val::from(property_name.to_string()))
+                    && let Some(part) = self.take_part(object, &key)
                 {
                     self.set_register(dest, part)?;
                     self.instruction_pointer += 1;
@@ -4486,7 +4486,7 @@ impl VirtualMachine {
                 // errors (including a nested Result.Err) must still unwind;
                 // treating them as a missing field would silently consume the
                 // error during deep-path construction.
-                let result = self.access_property(&object_val, &property_name)?;
+                let result = self.access_constant_property(&object_val, &key)?;
                 let result = if matches!(&result, Val::Null) {
                     self.load_constant(*default_value)?
                 } else {
@@ -4533,7 +4533,7 @@ impl VirtualMachine {
                 let value = *value;
                 let back = *back;
                 // Execute dot assignment (property setting)
-                let property_name = self.get_constant_string(property)?;
+                let key = self.get_constant(property)?;
                 let new_value = self.get_register(value)?.clone();
                 if back && is_failed_update(&new_value) {
                     self.set_register(object, new_value)?;
@@ -4546,7 +4546,7 @@ impl VirtualMachine {
 
                 // Set the property on the object, and store it back to the
                 // register whether or not the write succeeded
-                let written = self.set_property(&mut object_val, &property_name, new_value);
+                let written = self.set_constant_property(&mut object_val, &key, new_value);
                 self.set_register(object, object_val)?;
                 written?;
                 self.instruction_pointer += 1;
@@ -4628,6 +4628,13 @@ impl VirtualMachine {
                 let is_match = self.value_is_of_type(&val, &expected_type_path)?;
 
                 self.set_register(dest, Val::Bool(is_match))?;
+                self.instruction_pointer += 1;
+            }
+
+            Instruction::ConsumeResult { dest, value } => {
+                let subject = self.get_register(*value)?.clone();
+                let subject = self.consume_match_subject(subject)?;
+                self.set_register(*dest, subject)?;
                 self.instruction_pointer += 1;
             }
 
@@ -5812,6 +5819,10 @@ impl VirtualMachine {
             return self.construct_by_name(&type_name, data);
         }
 
+        if let Some(built) = self.construct_enum_alias(data, &type_name)? {
+            return Ok(built);
+        }
+
         // `T(value)` where `value` carries another type's tag runs a
         // declared `Source -> T` arrow instead of copying fields across:
         // the arrow is the author's statement of how to build a T from it.
@@ -6180,6 +6191,25 @@ impl VirtualMachine {
             },
             _ => self.union_ambiguity(type_name, data),
         }))
+    }
+
+    /// `P(value)` for `P type Op`, an enum's other name: what a field of the
+    /// type it names would hold. `None` for any other type.
+    fn construct_enum_alias(&mut self, data: &Val, type_name: &str) -> VmResult<Option<Val>> {
+        use crate::lang::bytecode::TypeKind;
+        let Some(TypeKind::Alias { target }) =
+            self.program.type_meta.get(type_name).map(|meta| &meta.kind)
+        else {
+            return Ok(None);
+        };
+        if !matches!(
+            self.program.resolved_type_kind(target),
+            Some(TypeKind::Enum { .. })
+        ) {
+            return Ok(None);
+        }
+        let reference = self.member_type_reference(target);
+        self.construct_typed_recursive(data, &reference).map(Some)
     }
 
     /// The reference a field of the declared type `member` holds, as the
@@ -8404,6 +8434,32 @@ impl VirtualMachine {
             return self.execute_lambda(value, &[]);
         }
         Ok(value.clone())
+    }
+
+    /// The subject of a `match` with no arm that names `Result`: what an Ok
+    /// holds, or any other value as it is. An Err halts, as one passed to a
+    /// parameter does.
+    pub(crate) fn consume_match_subject(&mut self, value: Val) -> VmResult<Val> {
+        let value = match &value {
+            Val::Box(_) => self.force_lazy(&value)?,
+            _ => value,
+        };
+        if value.is_err() {
+            return Err(self.consume_err_for_match(&value));
+        }
+        self.unwrap_result_if_ok(&value)
+    }
+
+    /// Halt on an Err that a `match` with no `Result` arm consumes.
+    pub(crate) fn consume_err_for_match(&mut self, err: &Val) -> VmError {
+        let held = err.unwrap_err().cloned().unwrap_or(Val::Null);
+        let message = format!(
+            "{} (an Err is the subject of a `match` with no arm for it; add a `Result.Err` arm \
+             to handle it)",
+            Self::result_err_message(&held)
+        );
+        self.set_consumed_failure(message.clone(), held);
+        VmError::runtime(format!("Result error: {message}"))
     }
 
     /// `prepare_call_args` for a callee held in a register, read only when
@@ -12245,6 +12301,17 @@ impl VirtualMachine {
         function_name: &str,
         args: Vec<Val>,
     ) -> VmResult<Val> {
+        if function_name == "::hot::coll/update-in" {
+            let _native_scope = self.guard_native(function_name, &args)?;
+            self.check_constraint_native(function_name)?;
+            let given = [Val::Null, args.get(1).cloned().unwrap_or(Val::Null)];
+            return match crate::lang::hot::coll::update_in_owned(self, args) {
+                crate::lang::hot::r#type::HotResult::Ok(val) => {
+                    self.check_update(function_name, &given, &[], val)
+                }
+                crate::lang::hot::r#type::HotResult::Err(err) => self.dispatch_hotlib_err(err),
+            };
+        }
         let Some(writer) = crate::lang::hot::coll::owning_writer(function_name, &args) else {
             return self.execute_call_lib(function_name, &args);
         };
@@ -14550,6 +14617,12 @@ impl VirtualMachine {
                                         Val::Vec(ref v) => {
                                             value = v.get(i).cloned().unwrap_or(Val::Null);
                                         }
+                                        Val::Map(ref m) => {
+                                            value = m
+                                                .get(&Val::Int(i as i64))
+                                                .cloned()
+                                                .unwrap_or(Val::Null);
+                                        }
                                         Val::Bytes(ref b) => {
                                             value = b
                                                 .get(i)
@@ -15382,6 +15455,7 @@ impl VirtualMachine {
             | Instruction::ConstructTyped { dest, .. }
             | Instruction::IsType { dest, .. }
             | Instruction::EnsureResult { dest, .. }
+            | Instruction::ConsumeResult { dest, .. }
             | Instruction::MakeVec { dest, .. }
             | Instruction::MakeMap { dest, .. }
             | Instruction::MakeVecWithSpread { dest, .. }
@@ -16011,6 +16085,91 @@ impl VirtualMachine {
                 // Other types don't support property access
                 Ok(Val::Null)
             }
+        }
+    }
+
+    /// Access the property a constant names: a Str for `value.name` and
+    /// `value["name"]`, or an Int for `value[1]`.
+    pub(crate) fn access_constant_property(&mut self, value: &Val, key: &Val) -> VmResult<Val> {
+        match key {
+            Val::Str(name) => self.access_property(value, name),
+            Val::Int(index) => self.access_index(value, *index),
+            other => Err(VmError::runtime(format!(
+                "A property must be a Str or an Int, got {other:?}"
+            ))),
+        }
+    }
+
+    /// `value[1]`: the item at a position, or the value a Map has at the Int
+    /// key `1`. Anything else reads as [`Self::access_property`] says.
+    fn access_index(&mut self, value: &Val, index: i64) -> VmResult<Val> {
+        match value {
+            Val::Vec(items) => Ok(usize::try_from(index)
+                .ok()
+                .and_then(|index| items.get(index))
+                .cloned()
+                .unwrap_or(Val::Null)),
+            Val::Map(map) => match crate::val::hot_tag(map) {
+                None => Ok(map.get(&Val::Int(index)).cloned().unwrap_or(Val::Null)),
+                Some(_) if value.is_err() => self.unwrap_result_if_ok(value),
+                Some(_) if self.is_tagged_wrapper(map) => match map.get(&Val::from("$val")) {
+                    Some(payload) => self.access_index(payload, index),
+                    None => Ok(Val::Null),
+                },
+                Some(_) => self.access_property(value, &index.to_string()),
+            },
+            _ => self.access_property(value, &index.to_string()),
+        }
+    }
+
+    /// Set the property a constant names (see
+    /// [`Self::access_constant_property`]).
+    pub(crate) fn set_constant_property(
+        &mut self,
+        value: &mut Val,
+        key: &Val,
+        new_value: Val,
+    ) -> VmResult<()> {
+        match key {
+            Val::Str(name) => self.set_property(value, name, new_value),
+            Val::Int(index) => self.set_index(value, *index, new_value),
+            other => Err(VmError::runtime(format!(
+                "A property must be a Str or an Int, got {other:?}"
+            ))),
+        }
+    }
+
+    /// `value[1] new`: write the item at a position, or the value a Map has at
+    /// the Int key `1`.
+    fn set_index(&mut self, value: &mut Val, index: i64, new_value: Val) -> VmResult<()> {
+        if value.is_err() {
+            return self.propagate_assignment_result_err(value);
+        }
+        match value {
+            Val::Map(map) if self.is_tagged_wrapper(map) => {
+                let map = crate::val::make_mut(map);
+                if let Some(payload) = map.get_mut(&Val::from("$val")) {
+                    self.set_index(payload, index, new_value)?;
+                } else {
+                    let mut payload = Val::Null;
+                    self.set_index(&mut payload, index, new_value)?;
+                    map.insert(Val::from("$val"), payload);
+                }
+                let updated = std::mem::replace(value, Val::Null);
+                *value = self.check_updated_record(updated, &[Val::Int(index)])?;
+                Ok(())
+            }
+            Val::Map(map) => {
+                crate::val::make_mut(map).insert(Val::Int(index), new_value);
+                Ok(())
+            }
+            Val::Null => {
+                let mut map = ValIndexMap::default();
+                map.insert(Val::Int(index), new_value);
+                *value = Val::map(map);
+                Ok(())
+            }
+            _ => self.set_property(value, &index.to_string(), new_value),
         }
     }
 

@@ -3263,6 +3263,20 @@ fn only_a_name_or_a_call_is_indexed_or_called() {
         ("y (f(1))[0]", "indexed"),
         ("y (f)(1)", "called"),
         ("y (x) { x }[0]", "indexed"),
+        // An access on any other value was dropped as well.
+        ("y \"abc\"[1]", "indexed"),
+        ("y \"abc\"(1)", "called"),
+        ("y `abc`(1)", "called"),
+        ("y `abc`[1]", "indexed"),
+        ("y 5[1]", "indexed"),
+        ("y 5(1)", "called"),
+        ("y 5.5(1)", "called"),
+        ("y true(1)", "called"),
+        ("y null[1]", "indexed"),
+        ("y {a: 1}[1]", "indexed"),
+        ("y do { 5 }(3)", "called"),
+        ("y match v { _ => 1 }(3)", "called"),
+        ("f fn () { \"abc\"(1) }", "called"),
     ] {
         let error = parse_error(source);
         assert!(error.message.contains(what), "`{source}`: {error}");

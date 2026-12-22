@@ -1,0 +1,44 @@
+// A function, or a typed binding, declared with a type that is checked may
+// give an Ok of it, as one declared `Int` may.
+::hot::test::checked-returns ns
+meta ["test"]
+
+Level type "low" | "high"
+
+Pos type Int where gt(%, 0)
+
+inline-literal fn (value: Any): "low" | "high" { ok(value) }
+
+named-literal fn (value: Any): Level { ok(value) }
+
+refined fn (value: Any): Pos { ok(value) }
+
+refined-items fn (value: Any): Vec<Pos> { ok(value) }
+
+nullable fn (value: Any): Pos? { ok(value) }
+
+test-an-ok-of-the-type-passes
+meta ["test"] fn () {
+    assert-eq(ok("low"), inline-literal("low"))
+    assert-eq(ok("high"), named-literal("high"))
+    assert-eq(ok(3), refined(3))
+    assert-eq([3, 4], if-err(refined-items([3, 4]), []) |> Vec())
+    assert-eq(ok(3), nullable(3))
+    assert-eq(4, add(refined(3), 1), "consumed as its value")
+}
+
+test-an-ok-of-another-value-fails
+meta ["test"] fn () {
+    assert-eq(true, is-err(inline-literal("medium")))
+    assert-eq(true, is-err(named-literal("medium")))
+    assert-eq(true, is-err(refined(-3)))
+    assert-eq(true, contains(err-value(refined(-3)).message, "return value of"))
+}
+
+test-a-typed-binding-takes-an-ok
+meta ["test"] fn () {
+    level: Level ok("low")
+    count: Pos ok(3)
+    assert-eq(ok("low"), level)
+    assert-eq(ok(3), count)
+}

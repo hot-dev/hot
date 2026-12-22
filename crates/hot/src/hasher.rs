@@ -31,7 +31,7 @@ impl CacheType {
     /// These are separate because the formats evolve independently
     pub fn format_version(&self) -> u32 {
         match self {
-            CacheType::Bytecode => 30, // Bumped for unsigned zero constants, new move plans and followed ctx keys
+            CacheType::Bytecode => 31, // Bumped for a `match` that consumes its subject and function values in lazy arguments
             CacheType::Ast => 8, // Bumped for unsigned zero literals and calls of a call's result
         }
     }

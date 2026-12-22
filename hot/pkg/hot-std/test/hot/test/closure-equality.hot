@@ -51,12 +51,12 @@ meta ["test"] fn () {
 
 // The same zero-argument lambda, once stored as a value and once given to a
 // lazy parameter: they used to share one constant, and reading the stored one
-// ran it.
+// ran it. Both give the function.
 calls fn (): Int { 7 }
 
 register fn (f: Fn): Map { {f: f} }
 
-or-else fn (v: Any, lazy fallback: Any): Any { if(is-null(v), fallback, v) }
+or-else fn (v: Any, lazy fallback: Any): Any { if(is-null(v), do fallback, v) }
 
 lazily fn (v: Any): Any { or-else(v, () { calls() }) }
 
@@ -67,5 +67,5 @@ meta ["test"] fn () {
     job stored()
     assert-eq(true, is-fn(job.f), "reading the field does not call it")
     assert-eq(7, job.f())
-    lazily(null)
+    assert-eq(7, lazily(null)())
 }

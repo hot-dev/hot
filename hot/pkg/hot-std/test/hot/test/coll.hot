@@ -1213,6 +1213,16 @@ meta ["test"] fn () {
     assert-eq(5432, get-in(updated, ["db", "port"]), "update-in preserves siblings")
 
     // Function receives null for missing keys
+    // What it was given keeps its contents, and the key its place.
+    given {a: 1, b: [1, 2], c: 3}
+    appended update-in(given, ["b"], (items) { [...items, 3] })
+    assert-eq({a: 1, b: [1, 2, 3], c: 3}, appended)
+    assert-eq(["a", "b", "c"], keys(appended))
+    assert-eq({a: 1, b: [1, 2], c: 3}, given)
+    assert-eq([1, [5, 9]], update-in([1, [5, 6]], [1, 1], (n) { add(n, 3) }))
+    nested reduce(range(300), (m, i) { update-in(m, ["n", "items"], (v) { [...or(v, []), i] }) }, {})
+    assert-eq(range(300), nested.n.items)
+
     result2 update-in({}, ["a"], (n) { or(n, 0) |> add(1) })
     assert-eq(1, get-in(result2, ["a"]), "update-in on missing key passes null to func")
 }

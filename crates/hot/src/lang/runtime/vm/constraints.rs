@@ -538,6 +538,22 @@ impl VirtualMachine {
             return Ok(if test { Val::Bool(true) } else { value });
         }
         let mut path = Vec::new();
+        // A function or a binding declared with a type may give an Ok of it,
+        // which reads as what it holds. The type may also name `Result`, so
+        // the Ok itself is tried first.
+        if !test && value.is_ok() && matches!(boundary.kind.as_str(), "return" | "binding") {
+            if let Ok(checked) = self.check_value_as(value.clone(), &type_spec, &mut path, false)? {
+                return Ok(checked);
+            }
+            path.clear();
+            let held = value.unwrap_ok().cloned().unwrap_or(Val::Null);
+            return Ok(
+                match self.check_value_as(held, &type_spec, &mut path, false)? {
+                    Ok(checked) => with_payload(&value, checked),
+                    Err(failure) => self.constraint_error(&failure, &boundary),
+                },
+            );
+        }
         Ok(
             match self.check_value_as(value, &type_spec, &mut path, test)? {
                 Ok(checked) => {

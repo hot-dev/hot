@@ -89,7 +89,7 @@ return type checks the value the function returns.
 
 A failing argument returns its `Err` before the body runs. The return check
 runs only when the body succeeds; an `Err` from the body passes through
-unchanged. A function that calls itself in tail position keeps its return
+unchanged, and an `Ok` passes when the value it holds does. A function that calls itself in tail position keeps its return
 check and its constant stack.
 
 ## Preconditions

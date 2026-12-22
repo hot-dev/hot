@@ -176,9 +176,9 @@ pub fn operands(instruction: &Instruction) -> Option<Operands> {
         | I::WrapOk { dest, src }
         | I::CheckConstraint { dest, src, .. } => Operands::reads(*src).writes(*dest),
 
-        I::GetTypePath { dest, value } | I::EnsureResult { dest, value } => {
-            Operands::reads(*value).writes(*dest)
-        }
+        I::GetTypePath { dest, value }
+        | I::EnsureResult { dest, value }
+        | I::ConsumeResult { dest, value } => Operands::reads(*value).writes(*dest),
         I::IsType {
             dest,
             value,
@@ -608,6 +608,7 @@ fn constant_operands(instruction: &Instruction) -> [Option<ConstantId>; 3] {
         | I::ExtractInnerVal { .. }
         | I::IsType { .. }
         | I::EnsureResult { .. }
+        | I::ConsumeResult { .. }
         | I::MakeVec { .. }
         | I::MakeMap { .. }
         | I::VecPush { .. }

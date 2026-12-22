@@ -1,0 +1,41 @@
+// Another name for an enum (`Op type Action`) builds what the enum's own
+// fields hold: a variant is given back as it is.
+::hot::test::enum-aliases ns
+meta ["test"]
+
+Item type {
+    sku: Str
+}
+
+Action enum { Set(Int), Add(Item), Clear }
+
+Op type Action
+
+Again type Op
+
+Step type {
+    op: Op
+}
+
+dynamic fn (value: Any): Any { value }
+
+test-an-alias-takes-a-variant
+meta ["test"] fn () {
+    assert-eq(Action.Set(3), Op(Action.Set(3)))
+    assert-eq(Action.Clear, Op(Action.Clear))
+    assert-eq(Action.Add(Item({sku: "a"})), Op(Action.Add(Item({sku: "a"}))))
+    assert-eq(Action.Set(3), Again(Action.Set(3)))
+    assert-eq(true, is-type(Op(Action.Set(3)), Op))
+}
+
+test-a-field-of-the-alias
+meta ["test"] fn () {
+    step Step({op: Action.Set(3)})
+    assert-eq(Action.Set(3), step.op)
+}
+
+test-an-alias-refuses-another-value
+meta ["test"] fn () {
+    assert-eq(true, is-err(Op(dynamic(5))))
+    assert-eq(true, is-err(Op(dynamic({other: 1}))))
+}

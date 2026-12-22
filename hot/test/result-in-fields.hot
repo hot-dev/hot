@@ -69,6 +69,44 @@ meta ["test"] fn () {
     assert-eq(true, is-err(Shape.Size(given(-3))))
 }
 
+Detailed type {
+    result: Result<Int, Str>,
+    maybe: Result<Int, Str>?,
+    either: Result<Int, Str> | Null,
+    each: Vec<Result<Int, Str>>
+}
+
+Maybe type {
+    result: Result?
+}
+
+Payload enum { Held(Result<Int, Str>) }
+
+test-a-result-field-with-parameters-is-one-without
+meta ["test"] fn () {
+    good Detailed({result: given(1), maybe: given(2), either: given(3), each: [given(4)]})
+    assert-eq(true, is-type(good.result, Result.Ok))
+    assert-eq(true, is-type(good.maybe, Result.Ok))
+    assert-eq(true, is-type(good.either, Result.Ok))
+    failed Detailed({result: refused(1), maybe: null, either: null, each: [refused(4)]})
+    assert-eq("no 1", err-value(failed.result))
+    assert-eq("no 4", err-value(failed.each[0]))
+    assert-eq(7, Detailed({result: 7, maybe: null, either: 8, each: []}).result)
+    assert-eq(true, is-type(Maybe({result: given(1)}).result, Result.Ok))
+    assert-eq("no 1", err-value(Maybe({result: refused(1)}).result))
+    assert-eq(null, Maybe({result: null}).result)
+}
+
+test-a-payload-that-holds-a-result-keeps-it
+meta ["test"] fn () {
+    held match Payload.Held(given(5)) { Payload.Held (r) => { r } }
+    assert-eq(true, is-type(held, Result.Ok))
+    failed match Payload.Held(refused(5)) { Payload.Held (r) => { r } }
+    assert-eq("no 5", err-value(failed))
+    plain match Payload.Held(5) { Payload.Held (r) => { r } }
+    assert-eq(5, plain)
+}
+
 test-a-field-that-holds-a-result-keeps-it
 meta ["test"] fn () {
     kept Kept({any: given(1), result: given(2), plain: given(3)})

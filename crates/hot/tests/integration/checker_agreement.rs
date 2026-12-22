@@ -669,3 +669,121 @@ Own type fn (n: Int): Own { Own.A(n) }
         ],
     );
 }
+
+/// A `match` with no arm that names `Result` consumes its subject, so an arm
+/// is held against what an Ok gives, and `_` takes no Err.
+#[test]
+fn a_match_without_a_result_arm_is_checked_by_the_ok_value() {
+    let dirs = "Dir enum { Up, Down }
+find fn (n: Int): Result<Dir, Str> { ok(Dir.Up) }
+";
+    fine(
+        dirs,
+        &["a fn (): Int { match find(1) { Dir.Up => { 1 } Dir.Down => { 2 } } }"],
+    );
+    refused(
+        dirs,
+        &[
+            (
+                "a fn (): Int { match find(1) { Dir.Up => { 1 } } }",
+                "non-exhaustive-match",
+            ),
+            (
+                "a fn (): Int { match find(1) { Dir.Up => { 1 } Result.Err => { 2 } } }",
+                "non-exhaustive-match",
+            ),
+        ],
+    );
+}
+
+#[test]
+fn a_default_arm_that_seems_to_take_an_err_warns() {
+    let code = "unhandled-err";
+    for source in [
+        "a fn (): Str { match err(\"no\") { 3 => { \"three\" } _ => { \"failed\" } } }",
+        "a fn (r: Result<Int, Str>): Str { match r { 3 => { \"three\" } => { \"failed\" } } }",
+        "a fn (r: Result<Int, Str>): Str { match r { 3 => { \"three\" } Any => { \"failed\" } } }",
+    ] {
+        assert_eq!(warnings(source, code).len(), 1, "{source}");
+    }
+    for source in [
+        "a fn (): Str { match ok(3) { 3 => { \"three\" } _ => { \"other\" } } }",
+        "a fn (r: Any): Str { match r { 3 => { \"three\" } _ => { \"other\" } } }",
+        "a fn (r: Int): Str { match r { 3 => { \"three\" } _ => { \"other\" } } }",
+        "a fn (r: Result<Int, Str>): Str { match r { Result.Err => { \"no\" } _ => { \"other\" } } }",
+    ] {
+        assert_eq!(warnings(source, code), Vec::<String>::new(), "{source}");
+    }
+}
+
+#[test]
+fn an_arm_after_one_that_takes_every_value_warns() {
+    let code = "arm-never-matches";
+    for source in [
+        "a fn (n: Any): Int { match n { _ => { 1 } 3 => { 2 } } }",
+        "a fn (n: Any): Int { match n { Int => { 1 } 3 => { 2 } _ => { 3 } } }",
+        "a fn (n: Any): Int { match n { 3 => { 1 } 3 => { 2 } _ => { 3 } } }",
+        "a fn (n: Int): Int { match n { \"a\" => { 1 } _ => { 2 } } }",
+        "a fn (n: Int): Int { match n { Str => { 1 } _ => { 2 } } }",
+    ] {
+        assert_eq!(warnings(source, code).len(), 1, "{source}");
+    }
+    for source in [
+        "a fn (n: Any): Int { match n { 3 => { 1 } Int => { 2 } _ => { 3 } } }",
+        "a fn (n: Any): Any { match-all n { Int => { 1 } 3 => { 2 } } }",
+        "a fn (n: Int): Int { match n { 3.0 => { 1 } _ => { 2 } } }",
+    ] {
+        assert_eq!(warnings(source, code), Vec::<String>::new(), "{source}");
+    }
+}
+
+/// A function given to a lazy parameter is the result, so one whose result
+/// is dropped never runs.
+#[test]
+fn a_function_that_is_never_called_warns() {
+    let code = "function-never-called";
+    for source in [
+        "a fn (c: Bool): Int { if(c, () { println(1) })\n 1 }",
+        "a fn (c: Bool): Int { if(c, 1, () { 2 }) }",
+        "a fn (c: Bool): Int { n: Int if(c, () { 1 }, 2)\n n }",
+    ] {
+        let (_, found) = check(source);
+        let found = found.iter().filter(|w| w.code() == code).count();
+        assert_eq!(found, 1, "{source}");
+    }
+    for source in [
+        "a fn (c: Bool): Any { if(c, () { 1 }, () { 2 }) }",
+        "a fn (c: Bool): Fn { if(c, () { 1 }, () { 2 }) }",
+        "a fn (c: Bool): Int { f if(c, () { 1 }, () { 2 })\n f() }",
+        "a fn (c: Bool): Int { if(c, { println(1) })\n 1 }",
+    ] {
+        assert_eq!(warnings(source, code), Vec::<String>::new(), "{source}");
+    }
+}
+
+/// A whole Dec converts to the Int a parameter's `Vec` or `Map` holds.
+#[test]
+fn a_whole_dec_fits_a_container_of_ints() {
+    let takes = "Pos type Int where gt(%, 0)
+ints fn (v: Vec<Int>): Int { length(v) }
+sizes fn (v: Vec<Pos>): Int { length(v) }
+counts fn (m: Map<Str, Int>): Int { length(m) }
+";
+    fine(
+        takes,
+        &[
+            "a ints([5.0, 1])",
+            "b sizes([5.0])",
+            "c counts({a: 5.0})",
+            "d ints([])",
+        ],
+    );
+    refused(
+        takes,
+        &[
+            ("a ints([5.5])", "type-mismatch"),
+            ("b counts({a: 5.5})", "type-mismatch"),
+            ("c ints([\"a\"])", "type-mismatch"),
+        ],
+    );
+}

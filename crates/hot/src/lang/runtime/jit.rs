@@ -710,6 +710,7 @@ struct JitHelperRefs {
     template_interpolate: FuncRef,
     extract_inner_val: FuncRef,
     ensure_result: FuncRef,
+    consume_subject: FuncRef,
     set_element: FuncRef,
     construct_typed: FuncRef,
     lookup_var: FuncRef,
@@ -3142,6 +3143,10 @@ fn compile_with_prediction(
         hot_jit_extract_inner_val as *const u8,
     );
     builder.symbol("hot_jit_ensure_result", hot_jit_ensure_result as *const u8);
+    builder.symbol(
+        "hot_jit_consume_subject",
+        hot_jit_consume_subject as *const u8,
+    );
     builder.symbol("hot_jit_set_element", hot_jit_set_element as *const u8);
     builder.symbol(
         "hot_jit_construct_typed",
@@ -3653,6 +3658,9 @@ contained_helpers! {
     hot_jit_ensure_result = hot_jit_ensure_result_body(
         val_ptr: i64
     ) -> HALT_SENTINEL;
+    hot_jit_consume_subject = hot_jit_consume_subject_body(
+        val_ptr: i64
+    ) -> HALT_SENTINEL;
     hot_jit_owned_raw_arg = hot_jit_owned_raw_arg_body(
         function_id: i64, index: i64, raw: i64, kind: i64, out: *mut u8
     ) -> HALT_SENTINEL;
@@ -3775,6 +3783,7 @@ const CONSUMER_OP: i64 = 0;
 const CONSUMER_CORE: i64 = 1;
 const CONSUMER_FUNCTION: i64 = 2;
 const CONSUMER_NAMED: i64 = 3;
+const CONSUMER_MATCH: i64 = 4;
 
 const NUMERIC_KIND_INT: i64 = 1;
 const NUMERIC_KIND_DEC: i64 = 2;
@@ -4122,6 +4131,9 @@ unsafe extern "C" fn hot_jit_consume_err(raw: i64, consumer: i64, payload: i64, 
         CONSUMER_NAMED => {
             let name = called_name(vm, payload as FunctionId);
             vm.consume_err_for_core(&name, index, &value);
+        }
+        CONSUMER_MATCH => {
+            vm.consume_err_for_match(&value);
         }
         _ => {
             let _ = vm.unwrap_result_if_ok(&value);
@@ -4859,24 +4871,15 @@ unsafe fn hot_jit_call_lib_body(fn_name_ptr: i64, args_ptr: i64) -> i64 {
 
     tracing::trace!("[JIT] call_lib: fn={:?}, args={:?}", fn_val, args_val);
 
-    // Match the interpreter's CallLibBuiltin routing: when the function ref or
-    // args contain a LambdaInfo (lazy thunk), route through execute_call_lib_builtin
-    // which handles lazy evaluation, thunk preservation, and the call-lib(fn, args) pattern.
-    let fn_has_thunk = matches!(fn_val, Val::Box(b) if b.as_any().downcast_ref::<crate::lang::bytecode::LambdaInfo>().is_some());
-    let args_has_thunk = match args_val {
-        Val::Box(b) => b
-            .as_any()
-            .downcast_ref::<crate::lang::bytecode::LambdaInfo>()
-            .is_some(),
-        Val::Vec(vec) => vec.iter().any(|v| {
-            matches!(v, Val::Box(b) if b.as_any().downcast_ref::<crate::lang::bytecode::LambdaInfo>().is_some())
-        }),
-        _ => false,
-    };
+    // Match the interpreter's CallLibBuiltin routing: when the function or the
+    // whole argument Vec is a LambdaInfo (lazy thunk), route through
+    // execute_call_lib_builtin, which evaluates it. A function among the
+    // arguments is a value like the others.
+    let is_thunk = |v: &Val| matches!(v, Val::Box(b) if b.as_any().downcast_ref::<crate::lang::bytecode::LambdaInfo>().is_some());
 
     let error_capture = vm.error_capture_active;
 
-    if fn_has_thunk || args_has_thunk {
+    if is_thunk(fn_val) || is_thunk(args_val) {
         match vm.execute_call_lib_builtin(&[fn_val.clone(), args_val.clone()]) {
             Ok(result) => {
                 tracing::trace!("[JIT] call_lib_builtin result: {:?}", result);
@@ -4931,14 +4934,10 @@ unsafe fn hot_jit_call_lib_take_body(fn_name_ptr: i64, args_ptr: i64) -> i64 {
     let fn_val = unsafe { &*(fn_name_ptr as *const Val) };
     let error_capture = vm.error_capture_active;
 
-    // The same routing as `hot_jit_call_lib_body`: a lazy thunk among the
-    // function or its arguments goes through `execute_call_lib_builtin`.
+    // The same routing as `hot_jit_call_lib_body`: a function or an argument
+    // Vec still to be evaluated goes through `execute_call_lib_builtin`.
     let is_thunk = |v: &Val| matches!(v, Val::Box(b) if b.as_any().downcast_ref::<crate::lang::bytecode::LambdaInfo>().is_some());
-    let args_has_thunk = match &args_val {
-        Val::Vec(vec) => vec.iter().any(is_thunk),
-        other => is_thunk(other),
-    };
-    if is_thunk(fn_val) || args_has_thunk {
+    if is_thunk(fn_val) || is_thunk(&args_val) {
         return match vm.execute_call_lib_builtin(&[fn_val.clone(), args_val]) {
             Ok(result) => new_owned_val(result),
             Err(err) => vm_error_to_owned_val(err, error_capture),
@@ -4962,7 +4961,7 @@ unsafe fn hot_jit_call_lib_take_body(fn_name_ptr: i64, args_ptr: i64) -> i64 {
 
 /// JIT helper: access a property on a value (dot access).
 /// `obj_ptr` - OwnedVal pointer to the object
-/// `prop_ptr` - pointer to a constant Val::Str with the property name
+/// `prop_ptr` - pointer to a constant Val::Str or Val::Int, the property
 /// Returns an OwnedVal handle to the property value.
 ///
 /// `take` is nonzero when the code owns the object and writes the part back
@@ -4978,15 +4977,7 @@ unsafe extern "C" fn hot_jit_dot_access(obj_ptr: i64, prop_ptr: i64, take: i64) 
     let vm = unsafe { &mut *vm_ptr };
     let obj_val = unsafe { &*(obj_ptr as *const Val) };
     let prop_val = unsafe { &*(prop_ptr as *const Val) };
-    let prop_name = match prop_val {
-        Val::Str(s) => s.as_ref(),
-        _ => {
-            return new_owned_val(Val::err(Val::Str(
-                "JIT dot_access: expected Str for property name".into(),
-            )));
-        }
-    };
-    match vm.access_property(obj_val, prop_name) {
+    match vm.access_constant_property(obj_val, prop_val) {
         Ok(result) => new_owned_val(result),
         Err(err) => vm_runtime_error_to_halt(vm, err),
     }
@@ -5012,18 +5003,7 @@ unsafe extern "C" fn hot_jit_dot_access_or_default(
     let obj_val = unsafe { &*(obj_ptr as *const Val) };
     let prop_val = unsafe { &*(prop_ptr as *const Val) };
     let default_val = unsafe { &*(default_ptr as *const Val) };
-    let prop_name = match prop_val {
-        Val::Str(property) => property.as_ref(),
-        _ => {
-            return vm_runtime_error_to_halt(
-                vm,
-                VmError::runtime(
-                    "JIT dot_access_or_default: expected Str for property name".to_string(),
-                ),
-            );
-        }
-    };
-    match vm.access_property(obj_val, prop_name) {
+    match vm.access_constant_property(obj_val, prop_val) {
         Ok(Val::Null) => new_owned_val(default_val.clone()),
         Ok(result) => new_owned_val(result),
         Err(error) => vm_runtime_error_to_halt(vm, error),
@@ -5119,6 +5099,24 @@ unsafe fn hot_jit_ensure_result_body(val_ptr: i64) -> i64 {
     map.insert(Val::from("$type"), Val::from("::hot::type/Result.Ok"));
     map.insert(Val::from("$val"), val);
     new_owned_val(Val::map(map))
+}
+
+/// JIT helper: the subject of a `match` with no arm that names `Result`
+/// (`VirtualMachine::consume_match_subject`).
+unsafe fn hot_jit_consume_subject_body(val_ptr: i64) -> i64 {
+    if val_ptr == 0 {
+        return new_owned_val(Val::Null);
+    }
+    let value = unsafe { &*(val_ptr as *const Val) }.clone();
+    let vm_ptr = get_jit_vm_ptr();
+    if vm_ptr.is_null() {
+        return new_owned_val(value);
+    }
+    let vm = unsafe { &mut *vm_ptr };
+    match vm.consume_match_subject(value) {
+        Ok(subject) => new_owned_val(subject),
+        Err(err) => vm_runtime_error_to_halt(vm, err),
+    }
 }
 
 /// JIT helper: set an element in a collection (map or vec).
@@ -5527,7 +5525,7 @@ unsafe fn hot_jit_dynamic_dot_set_body(obj: i64, key_ptr: i64, val_ptr: i64, bac
 /// JIT helper: static dot set (property assignment with constant key).
 /// `obj` - OwnedVal handle to the object, which this takes: an object nothing
 /// else holds is written in place
-/// `key_ptr` - OwnedVal pointer to the key (Val::Str)
+/// `key_ptr` - OwnedVal pointer to the key (Val::Str or Val::Int)
 /// `val_ptr` - OwnedVal pointer to the value
 /// `back` - nonzero for a deep path's write-back (see `Instruction::DotSet`)
 /// Returns OwnedVal handle to the modified object.
@@ -5542,10 +5540,8 @@ unsafe fn hot_jit_dot_set_body(obj: i64, key_ptr: i64, val_ptr: i64, back: i64) 
     if back != 0 && crate::lang::runtime::vm::is_failed_update(new_value) {
         return new_owned_val(new_value.clone());
     }
-    let Val::Str(prop_name) = (unsafe { &*(key_ptr as *const Val) }) else {
-        return new_owned_val(object);
-    };
-    match vm.set_property(&mut object, prop_name, new_value.clone()) {
+    let key = unsafe { &*(key_ptr as *const Val) };
+    match vm.set_constant_property(&mut object, key, new_value.clone()) {
         Ok(()) => new_owned_val(object),
         Err(err) => vm_runtime_error_to_halt(vm, err),
     }
@@ -6268,6 +6264,14 @@ fn declare_jit_helpers(
             func,
             ptr_ty,
             "hot_jit_ensure_result",
+            &[types::I64],
+            &[types::I64],
+        )?,
+        consume_subject: declare_helper_func(
+            module,
+            func,
+            ptr_ty,
+            "hot_jit_consume_subject",
             &[types::I64],
             &[types::I64],
         )?,
@@ -7172,7 +7176,8 @@ fn collect_used_registers(instructions: &[Instruction]) -> std::collections::BTr
                 regs.insert(*dest);
                 regs.insert(*src);
             }
-            Instruction::EnsureResult { dest, value } => {
+            Instruction::EnsureResult { dest, value }
+            | Instruction::ConsumeResult { dest, value } => {
                 regs.insert(*dest);
                 regs.insert(*value);
             }
@@ -7490,6 +7495,11 @@ fn prescan_return_kind(
                     prescan_thunks.insert(*dest, thunk);
                 }
                 if let Some(k) = reg_kinds.get(src).copied() {
+                    reg_kinds.insert(*dest, k);
+                }
+            }
+            Instruction::ConsumeResult { dest, value } => {
+                if let Some(k) = reg_kinds.get(value).copied() {
                     reg_kinds.insert(*dest, k);
                 }
             }
@@ -7832,7 +7842,7 @@ fn prescan_thunk_return_kind(
                     reg_kinds.insert(*dest, k);
                 }
             }
-            Instruction::Move { dest, src } => {
+            Instruction::Move { dest, src } | Instruction::ConsumeResult { dest, value: src } => {
                 if let Some(k) = reg_kinds.get(src).copied() {
                     reg_kinds.insert(*dest, k);
                 }
@@ -10649,8 +10659,7 @@ impl<'a> EmitCtx<'a> {
                 property,
             } => {
                 let (obj_val, obj_temp) = self.owned_operand(builder, *object)?;
-                let prop_name = constant_string(self.program, *property)?;
-                let prop_val = baked_owned_val(Val::Str(prop_name.to_string().into()));
+                let prop_val = baked_owned_val(constant_property(self.program, *property)?);
                 let prop_const = builder.ins().iconst(types::I64, prop_val);
                 let take = self.takes_part(builder, ip, *object);
                 let call = builder
@@ -10727,6 +10736,27 @@ impl<'a> EmitCtx<'a> {
                 self.drop_owned_temps(builder, &[src_temp]);
                 self.define_register(builder, *dest, RawKind::OwnedVal, result)?;
                 self.jump_to_next(builder, ip)?;
+                Ok(EmitResult::Handled)
+            }
+            Instruction::ConsumeResult { dest, value } => {
+                let kind = self.register_kind(*value)?;
+                if kind != RawKind::OwnedVal {
+                    // A raw value is never a Result.
+                    let raw = self.reg_value(builder, *value)?;
+                    self.define_register(builder, *dest, kind, raw)?;
+                    self.jump_to_next(builder, ip)?;
+                    return Ok(EmitResult::Handled);
+                }
+                let (val_ptr, val_temp) = self.owned_operand(builder, *value)?;
+                let call = builder
+                    .ins()
+                    .call(self.helper_refs.consume_subject, &[val_ptr]);
+                let result = builder.inst_results(call)[0];
+                let halt_block = emit_halt_check(builder, result);
+                self.drop_owned_temps(builder, &[val_temp]);
+                self.define_register(builder, *dest, RawKind::OwnedVal, result)?;
+                self.jump_to_next(builder, ip)?;
+                self.emit_halt_return(builder, halt_block);
                 Ok(EmitResult::Handled)
             }
             Instruction::EnsureResult { dest, value } => {
@@ -10860,8 +10890,7 @@ impl<'a> EmitCtx<'a> {
                 default_value,
             } => {
                 let (obj_ptr, obj_temp) = self.owned_operand(builder, *object)?;
-                let prop = constant_string(self.program, *property)?;
-                let prop_val = baked_owned_val(Val::Str(prop.to_string().into()));
+                let prop_val = baked_owned_val(constant_property(self.program, *property)?);
                 let prop_ptr = builder.ins().iconst(types::I64, prop_val);
                 let default_val = match self.program.constants.get(*default_value as usize) {
                     Some(Constant::Val(value)) => value.clone(),
@@ -11079,8 +11108,7 @@ impl<'a> EmitCtx<'a> {
                 back,
             } => {
                 let object_idx = self.remap_reg(*object)?;
-                let prop_name = constant_string(self.program, *property)?;
-                let prop_val = baked_owned_val(Val::Str(prop_name.to_string().into()));
+                let prop_val = baked_owned_val(constant_property(self.program, *property)?);
                 let prop_ptr = builder.ins().iconst(types::I64, prop_val);
                 let (val_ptr, val_temp) = self.owned_operand(builder, *value)?;
                 let back = builder.ins().iconst(types::I64, i64::from(*back));
@@ -12495,6 +12523,14 @@ fn constant_string(program: &BytecodeProgram, constant: u32) -> Result<&str, Str
     }
 }
 
+/// The key a `DotAccess` or `DotSet` names: a Str, or the Int of `value[1]`.
+fn constant_property(program: &BytecodeProgram, constant: u32) -> Result<Val, String> {
+    match program.constants.get(constant as usize) {
+        Some(Constant::Val(Val::Int(index))) => Ok(Val::Int(*index)),
+        _ => constant_string(program, constant).map(Val::from),
+    }
+}
+
 fn remap_reg(remap: &AHashMap<u32, usize>, global_id: u32) -> Result<usize, String> {
     remap
         .get(&global_id)
@@ -12822,7 +12858,7 @@ fn flow_needs_owned_result(scan: &FlowScan<'_>, begin_ip: usize, end_ip: usize) 
                     .unwrap_or(RawKind::OwnedVal);
                 registers.insert(*dest, kind);
             }
-            Instruction::Move { dest, src } => {
+            Instruction::Move { dest, src } | Instruction::ConsumeResult { dest, value: src } => {
                 let kind = registers.get(src).copied().unwrap_or(RawKind::OwnedVal);
                 registers.insert(*dest, kind);
             }
@@ -13666,6 +13702,7 @@ fn emit_consume_err(
 ) -> cranelift_codegen::ir::Value {
     let (kind, payload, index) = match consumer {
         Consumer::Op => (CONSUMER_OP, 0, 0),
+        Consumer::Match => (CONSUMER_MATCH, 0, 0),
         Consumer::Core(core, index) => (
             CONSUMER_CORE,
             baked_owned_val(Val::Str(core_call_name(core).into())),
@@ -21400,11 +21437,11 @@ call-label fn (x: Int): Str { label(x) }
     }
 
     // A match arm's value test compares the subject as it is, as the
-    // interpreter's `Eq` does: an Err differs from the literal rather than
-    // halting, a Dec differs from an Int literal, and an Int subject's type
-    // differs from a variant's.
+    // interpreter's `Eq` does: a Dec differs from an Int literal, and an Int
+    // subject's type differs from a variant's. A match with no arm that names
+    // `Result` takes an Ok by its value first.
     #[test]
-    fn jit_match_value_arms_compare_without_consuming() {
+    fn jit_match_value_arms_compare_the_subject_as_it_is() {
         let source = r#"
 ::t ns
 
@@ -21436,8 +21473,12 @@ pending-or-other fn (x: Any): Str {
         let cases = [
             (
                 "::t/status",
-                vec![vec![Val::err(val!("missing"))], vec![val!("active")]],
-                vec![val!("default"), val!("on")],
+                vec![
+                    vec![Val::ok(val!("active"))],
+                    vec![val!("active")],
+                    vec![Val::ok(val!("away"))],
+                ],
+                vec![val!("on"), val!("on"), val!("default")],
             ),
             (
                 "::t/number-kind",

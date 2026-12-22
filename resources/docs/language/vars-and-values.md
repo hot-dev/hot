@@ -109,8 +109,9 @@ with `null`, subject to the runtime collection-size limit:
 
 Bracket paths can be dynamic. A bracket segment accepts an integer or string
 literal, or a bare variable whose value is used as a Map key or, for an integer
-applied to a Vec, as its index. It is not a general expression position; compute
-a more complex key first and bind it to a name. Because a dynamic key does not
+applied to a Vec, as its index. An integer literal is an `Int` key on a Map, so
+`m[1]` and `m["1"]` are different entries. It is not a general expression
+position; compute a more complex key first and bind it to a name. Because a dynamic key does not
 tell the compiler which collection to create, its parent must already exist.
 Paths can continue after the dynamic segment:
 

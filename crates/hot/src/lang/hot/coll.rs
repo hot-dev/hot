@@ -3592,16 +3592,15 @@ pub fn slice(args: &[Val]) -> HotResult<Val> {
     }
 
     let collection = crate::val::as_fields(&args[0]);
-    // Positions count from the start only. A negative one becomes a position
-    // past any end: nothing starts there, and an end there is no end.
+    // Positions count from the start only. One before the start is the start.
     let start = match &args[1] {
-        Val::Int(n) => *n as usize,
+        Val::Int(n) => (*n).max(0) as usize,
         _ => return HotResult::Err(Val::from("slice start index must be an integer")),
     };
 
     let end = if args.len() == 3 {
         match &args[2] {
-            Val::Int(n) => Some(*n as usize),
+            Val::Int(n) => Some((*n).max(0) as usize),
             _ => return HotResult::Err(Val::from("slice end index must be an integer")),
         }
     } else {
@@ -4168,21 +4167,30 @@ pub fn update_in(
     vm: &mut crate::lang::runtime::vm::VirtualMachine,
     args: &[Val],
 ) -> HotResult<Val> {
+    update_in_owned(vm, args.to_vec())
+}
+
+/// [`update_in`] on arguments it owns. `func` is given the value taken out of
+/// the collection, so that it, and each collection on the path, is written in
+/// place when nothing else holds it.
+pub(crate) fn update_in_owned(
+    vm: &mut crate::lang::runtime::vm::VirtualMachine,
+    mut args: Vec<Val>,
+) -> HotResult<Val> {
     if args.len() != 3 {
         return HotResult::Err(Val::from(
             "update-in expects 3 arguments (coll, path, func)".to_string(),
         ));
     }
-
-    let path = match &args[1] {
-        Val::Vec(v) => v.clone(),
-        _ => {
-            return HotResult::Err(Val::from("update-in: path must be a Vec".to_string()));
-        }
+    let (Some(func), Some(path), Some(coll)) = (args.pop(), args.pop(), args.pop()) else {
+        return HotResult::Err(Val::from("update-in expects 3 arguments"));
+    };
+    let Val::Vec(keys) = &path else {
+        return HotResult::Err(Val::from("update-in: path must be a Vec".to_string()));
     };
 
-    if path.is_empty() {
-        return match call_function_with_vm(vm, &args[2], &args[0])
+    if keys.is_empty() {
+        return match call_function_with_vm(vm, &func, &coll)
             .and_then(|val| apply_onerr_disposition(vm, val, OnErrDisposition::Force))
         {
             Ok(result) => HotResult::Ok(result),
@@ -4190,23 +4198,30 @@ pub fn update_in(
         };
     }
 
-    // Get the current value at the path
-    let current = path
+    // The current value at the path, taken out where there is one. A path
+    // that can't be written fails after the function has run.
+    let found = keys
         .iter()
-        .try_fold(&args[0], |current, key| get_one(current, key))
-        .cloned()
-        .unwrap_or(Val::Null);
+        .try_fold(&coll, |current, key| get_one(current, key))
+        .cloned();
+    let (current, rest) = match found {
+        Some(current) => (current, assoc_in_owned(vec![coll, path.clone(), Val::Null])),
+        None => (Val::Null, HotResult::Ok(coll)),
+    };
 
     // Apply the function to the current value
-    let new_value = match call_function_with_vm(vm, &args[2], &current)
+    let function = prepare_function(&func);
+    let new_value = match call_prepared_given(vm, &function, vec![current])
         .and_then(|val| apply_onerr_disposition(vm, val, OnErrDisposition::Force))
     {
         Ok(result) => result,
         Err(e) => return HotResult::Err(Val::from(e)),
     };
 
-    // Use assoc_in to set the new value
-    assoc_in(&[args[0].clone(), Val::Vec(path), new_value])
+    match rest {
+        HotResult::Ok(coll) => assoc_in_owned(vec![coll, path, new_value]),
+        error => error,
+    }
 }
 
 #[cfg(test)]
@@ -4690,8 +4705,8 @@ mod tests {
     fn slice_by_collecting(s: &str, start: i64, end: Option<i64>) -> String {
         let chars: Vec<char> = s.chars().collect();
         let len = chars.len();
-        let start_idx = (start as usize).min(len);
-        let end_idx = end.map_or(len, |end| (end as usize).min(len));
+        let start_idx = (start.max(0) as usize).min(len);
+        let end_idx = end.map_or(len, |end| (end.max(0) as usize).min(len));
         if start_idx <= end_idx {
             chars[start_idx..end_idx].iter().collect()
         } else {

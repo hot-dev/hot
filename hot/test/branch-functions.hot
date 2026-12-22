@@ -1,13 +1,17 @@
-// `if` runs a function of no parameters written as its branch, as every lazy
-// parameter does. A function it is given by name is returned.
+// A function given to a lazy parameter is a value like any other: `do` gives
+// the function and doesn't run it. A block `{ .. }` runs when it is forced.
 ::hot::test::branch-functions ns
 meta ["test"]
 
-test-if-runs-a-function-of-no-parameters
+test-if-returns-a-function-written-as-its-branch
 meta ["test"] fn () {
-    assert-eq(1, if(true, () { 1 }, () { 2 }))
-    assert-eq(2, if(false, 1, () { 2 }))
-    assert-eq(3, true |> if(() { 3 }, 4))
+    f if(true, () { 1 }, () { 2 })
+    assert-eq(true, is-fn(f))
+    assert-eq(1, f())
+    g if(false, 1, () { 2 })
+    assert-eq(2, g())
+    h true |> if(() { 3 }, 4)
+    assert-eq(3, h())
 }
 
 test-if-returns-a-function-it-is-given
@@ -24,4 +28,52 @@ meta ["test"] fn () {
         x 1
         add(x, 1)
     }))
+}
+
+test-and-and-or-return-a-function
+meta ["test"] fn () {
+    assert-eq(5, and(true, () { 5 })())
+    assert-eq(6, or(false, () { 6 })())
+}
+
+force fn (lazy value: Any): Any { do value }
+
+force-fn fn (lazy value: Fn): Any { do value }
+
+pass-on fn (lazy value: Any): Any { force(do value) }
+
+test-a-lazy-parameter-gives-the-function
+meta ["test"] fn () {
+    assert-eq(5, force(() { 5 })())
+    assert-eq(5, force(%(5))())
+    assert-eq(5, force-fn(() { 5 })())
+    assert-eq(5, pass-on(() { 5 })())
+    piped () { 5 } |> force()
+    assert-eq(5, piped())
+    assert-eq(6, force({
+        x 5
+        add(x, 1)
+    }))
+}
+
+test-a-spread-gives-the-function
+meta ["test"] fn () {
+    given [() { 5 }]
+    assert-eq(5, force(...given)())
+    choices [true, () { 5 }, 6]
+    assert-eq(5, if(...choices)())
+    assert-eq(5, first(map(given, force))())
+}
+
+test-do-gives-the-function-a-name-holds
+meta ["test"] fn () {
+    f () { 5 }
+    assert-eq(true, is-fn(do f))
+}
+
+pick fn (flag: Bool): Any { if(flag, () { 1 }, () { 2 }) }
+
+test-compiled-code-returns-the-function
+meta ["test"] fn () {
+    assert-eq(150, reduce(range(100), (acc, i) { add(acc, pick(eq(mod(i, 2), 0))()) }, 0))
 }

@@ -3291,25 +3291,30 @@ impl Parser {
                 TokenType::Int(i) => {
                     let value = *i;
                     self.next();
+                    self.reject_literal_access()?;
                     Ok(Value::Val(Val::Int(value), Some("Int".to_string())))
                 }
                 TokenType::Dec(d) => {
                     let value = *d;
                     self.next();
+                    self.reject_literal_access()?;
                     Ok(Value::Val(Val::Dec(value), Some("Dec".to_string())))
                 }
                 TokenType::String(s) => {
                     let value = s.clone();
                     self.next();
+                    self.reject_literal_access()?;
                     Ok(Value::Val(Val::from(value), Some("Str".to_string())))
                 }
                 TokenType::Bool(b) => {
                     let value = *b;
                     self.next();
+                    self.reject_literal_access()?;
                     Ok(Value::Val(Val::Bool(value), Some("Bool".to_string())))
                 }
                 TokenType::Null => {
                     self.next();
+                    self.reject_literal_access()?;
                     Ok(Value::Val(Val::Null, Some("Null".to_string())))
                 }
 
@@ -3320,11 +3325,16 @@ impl Parser {
                     self.next();
                     // Parse the template literal content to extract text and expression parts
                     let parts = self.parse_template_literal_parts(&content, &template)?;
+                    self.reject_literal_access()?;
                     Ok(Value::TemplateLiteral(TemplateLiteral { parts }))
                 }
 
                 // Maps: { key: value }
-                TokenType::LeftBrace => self.parse_map(),
+                TokenType::LeftBrace => {
+                    let value = self.parse_map()?;
+                    self.reject_literal_access()?;
+                    Ok(value)
+                }
 
                 // Vectors: [1, 2, 3]
                 TokenType::LeftBracket => {
@@ -3344,9 +3354,17 @@ impl Parser {
                 }
 
                 // Match expression for variant unions
-                TokenType::Keyword(KeywordKind::Match) => self.parse_match_expression(false),
+                TokenType::Keyword(KeywordKind::Match) => {
+                    let value = self.parse_match_expression(false)?;
+                    self.reject_literal_access()?;
+                    Ok(value)
+                }
                 // Match-all expression (execute all matching arms)
-                TokenType::Keyword(KeywordKind::MatchAll) => self.parse_match_expression(true),
+                TokenType::Keyword(KeywordKind::MatchAll) => {
+                    let value = self.parse_match_expression(true)?;
+                    self.reject_literal_access()?;
+                    Ok(value)
+                }
 
                 // % placeholder lambda: %, %1, %2, %.field, %1.field, %(expr), etc.
                 TokenType::Percent(n) => {
@@ -3388,7 +3406,11 @@ impl Parser {
                 TokenType::Keyword(KeywordKind::Serial)
                 | TokenType::Keyword(KeywordKind::Parallel)
                 | TokenType::Keyword(KeywordKind::Cond)
-                | TokenType::Keyword(KeywordKind::CondAll) => self.parse_flow(),
+                | TokenType::Keyword(KeywordKind::CondAll) => {
+                    let value = self.parse_flow()?;
+                    self.reject_literal_access()?;
+                    Ok(value)
+                }
 
                 // Function definitions: fn (args) { body }
                 TokenType::Keyword(KeywordKind::Fn) => {
@@ -6349,9 +6371,10 @@ impl Parser {
         Ok(value)
     }
 
-    /// `[10, 20][1]`, `(f(x))[0]` and `(f)(x)`: only a name or a call can be
-    /// indexed, and only those and a lambda can be called. Splitting these into two values bound the first
-    /// and dropped the second. The current token is the one after the value.
+    /// `[10, 20][1]`, `"abc"[1]`, `do { f }(x)` and `(f)(x)`: only a name or a
+    /// call can be indexed, and only those and a lambda can be called.
+    /// Splitting these into two values bound the first and dropped the second.
+    /// The current token is the one after the value.
     fn reject_literal_access(&mut self) -> ParseResult<()> {
         let message = if self.at_adjacent(&TokenType::LeftBracket) {
             "Only a name or a call can be indexed. Bind this value to a name first, then index the name"
