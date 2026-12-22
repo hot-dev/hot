@@ -89,7 +89,7 @@ return type checks the value the function returns.
 
 A failing argument returns its `Err` before the body runs. The return check
 runs only when the body succeeds; an `Err` from the body passes through
-unchanged. A function that calls itself in tail position keeps its return
+unchanged, and an `Ok` passes when the value it holds does. A function that calls itself in tail position keeps its return
 check and its constant stack.
 
 ## Preconditions
@@ -269,8 +269,12 @@ For `constraint-violation`, `hot check` evaluates a predicate on a literal
   enum variant's record payload and nested Map literals. The error names the
   field: `` 0 fails `Port` (between(%, 1, 65535)) at `port` of `Server` ``. The
   record's invariant is evaluated too, when every field it reads is a
-  literal.
+  literal, on the values the record would hold: `5` in a `Dec` field is `5.0`.
 - the payload of an enum variant: `Due.Hours(0)`.
+
+A refined type with a constructor of its own that takes the literal decides
+what to make of it, so `Percent(-5)` isn't reported when `Percent type fn (n:
+Int): Percent` is declared.
 
 The evaluation follows comparisons, `between`, `in`, `and`, `or`, `not`, `if`,
 `is-null`, `length`, `starts-with`, `ends-with`, `contains`, top-level literal

@@ -43,10 +43,15 @@ pub(super) enum NumericErrUse {
 pub(super) enum Consumer {
     /// The VM's own arithmetic or comparison, whose halt names no callee.
     Op,
+    /// The subject of a `match` with no arm that names `Result`.
+    Match,
     /// Argument `index` of a core function compiled inline.
     Core(KnownCoreCall, usize),
     /// Argument `index` of a user function.
     Function(FunctionId, usize),
+    /// Argument `index` of a function called by name, which the interpreter
+    /// looks up when the call runs, and names in its message by what it finds.
+    Named(FunctionId, usize),
 }
 
 /// The Err a compiled numeric op gives, by the message it halts with
@@ -101,6 +106,9 @@ pub(super) struct ErrUseScope<'a> {
     /// The function a call by name with that many arguments reaches, when
     /// it is known before the call runs (see `CallScope::resolve`).
     pub resolve_call: &'a dyn Fn(&str, u8) -> Option<usize>,
+    /// A function whose calls can't be observed: one that doesn't take the
+    /// result is passed over like an operation (see `self_call_err_use`).
+    pub quiet_callee: Option<FunctionId>,
 }
 
 const MAX_PATHS: usize = 32;
@@ -172,6 +180,8 @@ struct ErrPath {
     flows: Vec<bool>,
     /// Scope depth relative to the op's.
     depth: i32,
+    /// Whether a call of the quiet callee ran since the op.
+    passed_quiet_call: bool,
 }
 
 impl ErrPath {
@@ -187,6 +197,7 @@ impl ErrPath {
             rebound: Vec::new(),
             flows: Vec::new(),
             depth: 0,
+            passed_quiet_call: false,
         }
     }
 
@@ -282,6 +293,17 @@ impl ErrPath {
                         self.numeric.insert(*dest, err);
                     }
                 }
+                Step::Next
+            }
+            Instruction::ConsumeResult { dest, value } => {
+                if self.holds_result(*value) {
+                    return Step::Done(Consumed(Consumer::Match));
+                }
+                // An Err of another op would halt here first.
+                if !self.plain(*value, scope) {
+                    return Step::Done(Kept);
+                }
+                self.set_register(*dest, true);
                 Step::Next
             }
             Instruction::LoadVar { dest, var_name } => {
@@ -398,13 +420,13 @@ impl ErrPath {
                 Step::Next
             }
             Instruction::Return { value } => Step::Done(if self.holds_result(*value) {
-                scope.returned
+                self.returned(scope)
             } else {
                 Unread
             }),
             Instruction::ReturnIfErr { src } => {
                 if self.holds_result(*src) {
-                    return Step::Done(scope.returned);
+                    return Step::Done(self.returned(scope));
                 }
                 if self.plain(*src, scope) {
                     return Step::Next;
@@ -434,23 +456,42 @@ impl ErrPath {
                     return self.core_call(scope, core, *dest, *args_start, *args_count);
                 }
                 match (scope.resolve_call)(&name, *args_count) {
-                    Some(callee) => {
-                        self.call(scope, callee as FunctionId, *args_start, *args_count)
-                    }
+                    Some(callee) => self.call(
+                        scope,
+                        Consumer::Named,
+                        callee as FunctionId,
+                        Some(*dest),
+                        *args_start,
+                        *args_count,
+                    ),
                     None => Step::Done(Kept),
                 }
             }
             Instruction::CallUserFunction {
+                dest,
                 function_id,
                 args_start,
                 args_count,
-                ..
-            }
-            | Instruction::TailCall {
+            } => self.call(
+                scope,
+                Consumer::Function,
+                *function_id,
+                Some(*dest),
+                *args_start,
+                *args_count,
+            ),
+            Instruction::TailCall {
                 function_id,
                 args_start,
                 args_count,
-            } => self.call(scope, *function_id, *args_start, *args_count),
+            } => self.call(
+                scope,
+                Consumer::Function,
+                *function_id,
+                None,
+                *args_start,
+                *args_count,
+            ),
             // The VM's own arithmetic and comparisons halt on an Err operand.
             Instruction::Add { dest, left, right }
             | Instruction::Sub { dest, left, right }
@@ -534,18 +575,37 @@ impl ErrPath {
         }
     }
 
-    /// A call to a function: it consumes the result unless that parameter
-    /// keeps it.
+    /// The result is returned. A quiet call made since the op may have halted
+    /// instead, so the Err can't be returned before that call.
+    fn returned(&self, scope: &ErrUseScope<'_>) -> NumericErrUse {
+        if self.passed_quiet_call {
+            NumericErrUse::Kept
+        } else {
+            scope.returned
+        }
+    }
+
+    /// A call to a function, writing `dest`: it consumes the result unless
+    /// that parameter keeps it.
     fn call(
         &mut self,
         scope: &ErrUseScope<'_>,
+        consumer: fn(FunctionId, usize) -> Consumer,
         callee: FunctionId,
+        dest: Option<u32>,
         args_start: u32,
         args_count: u8,
     ) -> Step {
         let args = args_start..args_start + u32::from(args_count);
         // Any other call runs other code first.
         let Some(first) = args.clone().position(|reg| self.holds_result(reg)) else {
+            if let Some(dest) = dest
+                && scope.quiet_callee == Some(callee)
+            {
+                self.set_register(dest, false);
+                self.passed_quiet_call = true;
+                return Step::Next;
+            }
             return Step::Done(NumericErrUse::Kept);
         };
         if scope.program.functions.get(callee as usize).is_none()
@@ -560,7 +620,7 @@ impl ErrPath {
         Step::Done(if earlier_may_halt {
             NumericErrUse::Kept
         } else {
-            NumericErrUse::Consumed(Consumer::Function(callee, first))
+            NumericErrUse::Consumed(consumer(callee, first))
         })
     }
 }
@@ -691,6 +751,7 @@ mod tests {
                 plain_register: &plain_register,
                 plain_local: &plain_local,
                 resolve_call: &|name, arity| exact(program, name, arity),
+                quiet_callee: None,
             },
             0,
             0,
@@ -712,6 +773,7 @@ mod tests {
                 plain_register: &plain_register,
                 plain_local: &plain_local,
                 resolve_call: &|name, arity| exact(program, name, arity),
+                quiet_callee: None,
             },
             1,
             0,
@@ -969,6 +1031,7 @@ mod tests {
             plain_register: &plain_register,
             plain_local: &plain_local,
             resolve_call: &|name, arity| exact(&program, name, arity),
+            quiet_callee: None,
         };
         assert_eq!(numeric_err_use(&scope, op, 0), NumericErrUse::Returned);
         // In an inlined lazy argument, returning it is the call's use.
@@ -1005,6 +1068,53 @@ mod tests {
         assert_eq!(use_of(&program, rest.clone(), &[7]), NumericErrUse::Kept);
         assert_eq!(use_of(&program, rest, &[]), NumericErrUse::Returned);
     }
+
+    // `add(f(a), f(b))` in a function `f` that only computes halts on the
+    // first Err whatever the second call does. Returning the first result
+    // after the second call doesn't: that call may have halted.
+    #[test]
+    fn a_quiet_call_before_the_use() {
+        let program = program(false);
+        let use_after_quiet_call = |last: Vec<Instruction>| {
+            let mut instructions = vec![
+                Instruction::Move { dest: 0, src: 99 },
+                Instruction::CallUserFunction {
+                    dest: 1,
+                    function_id: 0,
+                    args_start: 2,
+                    args_count: 1,
+                },
+            ];
+            instructions.extend(last);
+            let plain_register = |_: u32| true;
+            let plain_local = |_: &str| None;
+            numeric_err_use(
+                &ErrUseScope {
+                    program: &program,
+                    instructions: &instructions,
+                    returned: NumericErrUse::Returned,
+                    plain_register: &plain_register,
+                    plain_local: &plain_local,
+                    resolve_call: &|name, arity| exact(&program, name, arity),
+                    quiet_callee: Some(0),
+                },
+                0,
+                0,
+            )
+        };
+        let added = vec![
+            load(4, MUL),
+            call(5, 4, 0, 2),
+            Instruction::Return { value: 5 },
+        ];
+        assert!(matches!(
+            use_after_quiet_call(added),
+            NumericErrUse::Consumed(_)
+        ));
+        let returned = vec![Instruction::Return { value: 0 }];
+        assert_eq!(use_after_quiet_call(returned), NumericErrUse::Kept);
+    }
+
     #[test]
     fn a_later_op_halting_with_the_same_err_consumes_the_result() {
         let program = program(false);

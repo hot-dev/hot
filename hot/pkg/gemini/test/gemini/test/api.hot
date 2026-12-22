@@ -163,6 +163,15 @@ meta ["test"] fn () {
     assert-eq("https://x/v1/models?pageSize=1", req.url)
 }
 
+test-bytes-body-is-sent-as-it-is
+meta ["test"] fn () {
+    resolved ::api/resolve-from({api-key: "k"}, {})
+    data Bytes([0, 255, 13, 10])
+    req ::api/build-request("POST", "https://x", {Content-Type: "image/png"}, data, resolved)
+    assert-eq(data, req.body)
+    assert-eq("image/png", get(req.headers, "Content-Type"), "the caller's Content-Type wins")
+}
+
 test-empty-body-sends-no-body
 meta ["test"] fn () {
     resolved ::api/resolve-from({api-key: "k"}, {})
@@ -221,7 +230,48 @@ meta ["test"] fn () {
     assert-reached-offline-url(() { ::files/list(::files/FilesListRequest({page-size: "1", page-token: ""}), OFFLINE) }, "list")
     assert-reached-offline-url(() { ::files/get(::files/FilesGetRequest({name: "files/1"}), OFFLINE) }, "get")
     assert-reached-offline-url(() { ::files/delete(::files/FilesDeleteRequest({name: "files/1"}), OFFLINE) }, "delete")
-    assert-reached-offline-url(() { ::files/upload(::files/FilesUploadRequest({}), OFFLINE) }, "upload")
+    write-file-bytes("gemini-test/upload.txt", Bytes("hi"))
+    assert-reached-offline-url(() { ::files/upload(::files/FilesUploadRequest({file: "gemini-test/upload.txt"}), OFFLINE) }, "upload")
+    delete-file("gemini-test/upload.txt")
+}
+
+// ============================================================================
+// Uploads
+// ============================================================================
+
+test-upload-sends-the-metadata-and-the-bytes
+meta ["test"] fn () {
+    // Not UTF-8, and it holds the line break that separates the parts.
+    content Bytes([137, 80, 78, 71, 13, 10, 0, 255])
+    req ::files/build-upload({displayName: "Café"}, content, "image/png", "b1")
+    assert-eq("multipart", get(req.headers, "X-Goog-Upload-Protocol"))
+    assert-eq("multipart/related; boundary=b1", get(req.headers, "Content-Type"))
+
+    head "--b1\r\nContent-Type: application/json; charset=UTF-8\r\n\r\n{\"file\":{\"displayName\":\"Café\"}}\r\n--b1\r\nContent-Type: image/png\r\n\r\n"
+    assert-eq(concat(Bytes(head), content, Bytes("\r\n--b1--\r\n")), req.body)
+}
+
+test-upload-without-metadata
+meta ["test"] fn () {
+    req ::files/build-upload(null, Bytes("hi"), "text/plain", "b1")
+    assert(contains(Str(req.body), "{\"file\":{}}"), "the metadata part is still there")
+}
+
+test-upload-sends-nothing-when-the-file-is-unusable
+meta ["test"] fn () {
+    missing ::hot::internal::exec/contain(() { ::files/upload(::files/FilesUploadRequest({file: "gemini-test/missing.txt"}), OFFLINE) })
+    assert(is-err(missing), "a file that isn't there is an Err")
+    assert(not(contains(Str(err-value(missing)), "127.0.0.1")), "from reading the file, before any request")
+
+    untyped ::hot::internal::exec/contain(() { ::files/upload(::files/FilesUploadRequest({file: "gemini-test/notes"}), OFFLINE) })
+    assert(contains(Str(err-value(untyped)), "Pass mime-type"), "a name with no known extension asks for the type")
+}
+
+test-upload-mime-type-stands-in-for-the-extension
+meta ["test"] fn () {
+    write-file-bytes("gemini-test/transcript", Bytes("hi"))
+    assert-reached-offline-url(() { ::files/upload(::files/FilesUploadRequest({file: "gemini-test/transcript", mime-type: "text/plain"}), OFFLINE) }, "upload with mime-type")
+    delete-file("gemini-test/transcript")
 }
 
 test-opts-reach-cached-contents

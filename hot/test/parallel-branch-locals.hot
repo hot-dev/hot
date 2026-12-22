@@ -1,0 +1,66 @@
+// The names a branch of a `parallel` flow reads: its own, those of the other
+// branches and those of the body around the flow.
+::hot::test::parallel-branch-locals ns
+meta ["test"]
+
+test-branch-locals-share-names-with-branches
+meta ["test"] fn () {
+    all parallel {
+        a if(true, {
+            b 1
+            add(b, 1)
+        })
+        b match 2 { Int => {
+            a 10
+            add(a, 2)
+        } }
+        c map([1], (d) { add(d, 1) })
+        d first(c)
+    }
+
+    assert-eq({a: 2, b: 12, c: [2], d: 2}, all)
+}
+
+numbers fn (): Vec { [10, 20, 30] }
+
+test-a-spread-of-a-branch-waits-for-it
+meta ["test"] fn () {
+    all parallel {
+        joined [...items, 3]
+        picked numbers()[at]
+        items [1, 2]
+        at 1
+    }
+
+    assert-eq([1, 2, 3], all.joined)
+    assert-eq(20, all.picked)
+}
+
+shares fn (first: Int): Map {
+    last 2
+    parallel {
+        sum add(first, last)
+        each map([1, 2], (x) { add(x, first) })
+        kept [first, last]
+    }
+}
+
+test-a-branch-reads-a-local-named-like-a-core-function
+meta ["test"] fn () {
+    shared shares(1)
+    assert-eq(3, shared.sum)
+    assert-eq([2, 3], shared.each)
+    assert-eq([1, 2], shared.kept)
+}
+
+test-a-branch-reads-another-named-like-a-core-function
+meta ["test"] fn () {
+    all parallel {
+        first 1
+        picked numbers()[first]
+        each map([1, 2], (x) { [x, numbers()[first]] })
+    }
+
+    assert-eq(20, all.picked)
+    assert-eq([[1, 20], [2, 20]], all.each)
+}

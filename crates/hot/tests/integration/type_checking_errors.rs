@@ -136,7 +136,7 @@ fn compile_files_and_get_errors(files: &[(&str, &str)]) -> Vec<CompilerError> {
 
 /// Like [`compile_files_and_get_errors`], returning the errors and the
 /// warnings.
-fn compile_files(files: &[(&str, &str)]) -> (Vec<CompilerError>, Vec<CompilerError>) {
+pub(crate) fn compile_files(files: &[(&str, &str)]) -> (Vec<CompilerError>, Vec<CompilerError>) {
     use hot::lang::engine::discover::merge_program_namespaces_strict;
 
     let hot_std_src = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../hot/pkg/hot-std/src");
@@ -1234,6 +1234,8 @@ mod type_checking_tests {
 
             Activity type { paid: Bool, role: Str }
             Other type { x: Int }
+            Pair type { a: Map, b: Map }
+            Pair type fn (a: Map, b: Map): Pair { Pair({a: a, b: b}) }
 
             activity-of fn (m: Map): Activity { Activity(m) }
             activity-of fn (m: Map, n: Int): Other { Other({x: n}) }
@@ -1243,7 +1245,7 @@ mod type_checking_tests {
             stage-misspelled fn (m: Map): Bool { m |> activity-of().payed }
             stage-overload fn (m: Map): Int { m |> activity-of(1).x }
             in-local-stage fn (m: Map, f: Fn): Any { m |> f(activity-of(m).role) }
-            in-ctor-stage fn (m: Map): Activity { m |> Activity(keep(m)) }
+            in-ctor-stage fn (m: Map): Pair { m |> Pair(keep(m)) }
         "#;
 
         let errors = compile_and_get_type_errors(source);
@@ -4757,11 +4759,17 @@ mod integration_tests {
             as-int takes-int(add(...xs))
         "#;
         let errors = compile_and_get_type_errors(source);
-        let mismatches = errors
+        let found: Vec<String> = errors
             .iter()
             .filter(|e| matches!(e, CompilerError::TypeMismatch { .. }))
-            .count();
-        assert_eq!(mismatches, 2, "Got: {:?}", errors);
+            .map(|e| format!("{e:?}"))
+            .collect();
+        // An Int parameter takes the Dec when it is whole, as `4.0` is.
+        assert_eq!(found.len(), 1, "Got: {:?}", errors);
+        assert!(
+            found[0].contains("expected Str, got Int | Dec"),
+            "{found:?}"
+        );
     }
 
     /// A rest parameter checks every argument it takes, not only its first.
@@ -6595,8 +6603,9 @@ Fruit type \"apple\" | \"pear\"
 f fn (x: Fruit): Str { x }
 r \"plum\" |> f()
 ";
+        // As the call `f("plum")` is.
         let (errors, _) = check(source);
-        assert_eq!(codes(&errors), vec!["type-mismatch"], "{errors:?}");
+        assert_eq!(codes(&errors), vec!["constraint-violation"], "{errors:?}");
     }
 
     /// H17: a top-level `Enum.Variant` annotation keeps the variant type

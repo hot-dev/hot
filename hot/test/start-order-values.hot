@@ -1,0 +1,26 @@
+// The values start-order.hot reads.
+::hot::test::start-order-values ns
+
+pad add(10, 0)
+Padded type fn (n: Int): Padded { Padded({width: add(n, pad)}) }
+
+base range(0, 2)
+with-base fn (n: Int): Vec { [...base, n] }
+
+tare add(10, 0)
+Weight type {
+    grams: Int
+}
+
+Weight -> Str fn (w: Weight): Str { `${add(w.grams, tare)} g` }
+
+at add(0, 1)
+numbers fn (): Vec { [10, 20] }
+pick fn (): Any { numbers()[at] }
+
+lowest add(0, 5)
+Above type Int where gt(%, lowest)
+above fn (n: Int): Any { Above(n) }
+
+extra add(0, 10)
+tools {total: (n) { add(n, extra) }}

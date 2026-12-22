@@ -103,6 +103,10 @@ Use `cond` for conditional branching. The first matching condition wins:
 
 The `=>` arrow separates the condition from the result. A branch without a condition is the default case.
 
+A `cond` or `cond-all` body holds only branches, so every condition needs its
+`=>`. A line without one is a parse error. Bind names before the flow, or
+inside a branch's block.
+
 Conditions are checked for **truthiness**: any value that isn't `false`, `null`, or an Err is considered true — including `0`, `""`, `[]`, and `{}`. The same rule backs `and`, `or`, `not`, and `is-truthy`; test emptiness explicitly with `is-empty`. This means you can use values directly as conditions:
 
 {{snippet:flows#cond-truthy}}
@@ -204,10 +208,18 @@ each one. An `Err` matches no `Result.Ok` arm, so a `match` with a
 default arm) returns null for one, and `hot check` warns with
 `unhandled-err`.
 
+With no arm that names `Result`, a `match` consumes its subject as a parameter
+does. An `Ok` is matched by the value it holds, so the arms need to cover only
+that value, and an `Err` halts without reaching `_`. See
+[Checking Results Explicitly](/docs/language/errors#checking-results-explicitly).
+
 An arm naming a type the subject's values never have, such as `Circle =>` on a
 `Shape` whose `Shape.Circle` variant holds a `Circle`, never matches: the
 value is a `Shape.Circle`. `hot check` warns with `arm-never-matches`. Match the
-variant, and bind its payload: `Shape.Circle (c) =>`.
+variant, and bind its payload: `Shape.Circle (c) =>`. The same warning marks an
+arm of a literal that a closed literal union doesn't have, such as a misspelled
+`"hgih" =>` on a `Severity`, and an arm after one that already takes every
+value it could match, such as `3 =>` after `Int =>`.
 
 A `match` on an `open enum` MUST include a `_` / bare `=>` default arm,
 because additional variants can be enrolled later via
@@ -685,7 +697,19 @@ trace fn (x: Int): All<Vec> { x |> add(2) |> mul(3) }
 
 A collecting flow holds only the bindings made in its own body. A function or
 lambda called inside it binds its parameters and locals in its own frame, so
-they never appear in the caller's collected result.
+they never appear in the caller's collected result. Neither do the bindings of
+a nested block:
+
+```hot
+sizes fn (): All<Map> {
+  a {
+    t 1
+    add(t, 1)
+  }
+  b 5
+}
+// sizes() => {a: 2, b: 5}
+```
 
 ## Summary
 

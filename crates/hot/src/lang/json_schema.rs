@@ -528,7 +528,7 @@ fn literals_to_schema(literals: &[LiteralType]) -> Val {
             LiteralType::Int(n) if has_dec => ("number", Val::Int(*n)),
             LiteralType::Int(n) => ("integer", Val::Int(*n)),
             LiteralType::Dec(d) => match d.parse::<D256>() {
-                Ok(dec) => ("number", Val::Dec(dec)),
+                Ok(dec) => ("number", Val::dec(dec)),
                 Err(_) => continue,
             },
             LiteralType::Bool(b) => ("boolean", Val::Bool(*b)),

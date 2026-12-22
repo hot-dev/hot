@@ -1,0 +1,129 @@
+// `All<Map>` and `All<Vec>` collect what the flow itself binds, not what a
+// block, pipe or branch inside one of its values does.
+::hot::test::flow-own-bindings ns
+meta ["test"]
+
+nested fn (): All<Map> {
+    a {
+        t 1
+        add(t, 1)
+    }
+
+    b 5
+}
+
+nested-values fn (): All<Vec> {
+    a {
+        t 10
+        add(t, 1)
+    }
+
+    b 5
+}
+
+deeper fn (): All<Map> {
+    a add({
+        t 1
+        t
+    }, 2)
+    b {
+        inner {
+            u 3
+            u
+        }
+
+        add(inner, 1)
+    }
+
+    c if(true, {
+        v 5
+        v
+    })
+    d `n${{
+        w 6
+        w
+    }}`
+}
+
+piped fn (): All<Map> {
+    a err("no") |> is-err
+    b 1 |> add(1)
+}
+
+test-a-body-collects-its-own-bindings
+meta ["test"] fn () {
+    assert-eq({a: 2, b: 5}, nested())
+    assert-eq([11, 5], nested-values())
+    assert-eq({a: 3, b: 4, c: 5, d: "n6"}, deeper())
+    assert-eq({a: true, b: 2}, piped())
+}
+
+test-a-serial-flow-collects-its-own-bindings
+meta ["test"] fn () {
+    all: All<Map> serial {
+        a {
+            t 1
+            add(t, 1)
+        }
+        {
+            loose 7
+            loose
+        }
+
+        b add(a, 1)
+    }
+
+    assert-eq({a: 2, b: 3}, all)
+}
+
+test-a-nested-block-still-binds-for-the-rest-of-the-flow
+meta ["test"] fn () {
+    all: All<Map> serial {
+        a {
+            t 1
+            add(t, 1)
+        }
+
+        b add(t, 10)
+    }
+
+    assert-eq({a: 2, b: 11}, all)
+}
+
+test-a-type-declared-in-the-flow-is-matched-by-name
+meta ["test"] fn () {
+    all: All<Map> serial {
+        Local type {
+            n: Int
+        }
+
+        made Local({n: 1})
+        found match made {
+            Local => { "local" }
+            _ => { "other" }
+        }
+    }
+
+    assert-eq("local", all.found)
+    assert-eq(1, all.made.n)
+}
+
+test-a-function-declared-in-the-flow-calls-itself
+meta ["test"] fn () {
+    all: All<Map> serial {
+        down fn (n: Int): Int { if(lte(n, 0), 0, down(sub(n, 1))) }
+        reached down(5)
+    }
+
+    assert-eq(0, all.reached)
+}
+
+documented fn (): All<Map> {
+    a meta {doc: "one"} 1
+    b add(a, 1)
+}
+
+test-the-meta-of-a-binding-is-not-collected
+meta ["test"] fn () {
+    assert-eq({a: 1, b: 2}, documented())
+}

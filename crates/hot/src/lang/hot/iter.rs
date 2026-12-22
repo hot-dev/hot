@@ -4,11 +4,12 @@
 //! and streaming of data from sources like HTTP responses.
 
 use crate::lang::hot::r#type::HotResult;
+use crate::lang::runtime::limits;
 use crate::lang::runtime::vm::VirtualMachine;
 use crate::stream::StreamPublisher;
 use crate::val::Val;
 use crate::val::ValIndexMap;
-use crate::validate_args;
+use crate::{check_limit, validate_args};
 use std::any::Any;
 use std::hash::Hasher;
 use std::sync::{Arc, Mutex};
@@ -263,6 +264,7 @@ pub fn collect(vm: &mut VirtualMachine, args: &[Val]) -> HotResult<Val> {
             }
 
             if let Some(value) = map.get(&Val::from("value")) {
+                check_limit!(limits::check_collection_size("collect", results.len() + 1));
                 results.push(value.clone());
             }
         }
@@ -522,7 +524,8 @@ impl HotIterator for RangeIterator {
             Ok((Val::Null, true))
         } else {
             let val = Val::Int(self.current);
-            self.current += self.step;
+            // Past the last Int there is no next value.
+            self.current = self.current.checked_add(self.step).unwrap_or(self.end);
             Ok((val, false))
         }
     }

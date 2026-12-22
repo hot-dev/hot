@@ -65,8 +65,9 @@ impl ParseError {
     /// Format this error using ariadne source context.
     /// When `color` is true, output includes ANSI color codes for terminal display.
     pub fn format_error(&self, source: &str, color: bool) -> Option<String> {
-        // Validate position is within source bounds
-        let source_len = source.len();
+        // Validate position is within source bounds. Positions count
+        // characters, not bytes.
+        let source_len = source.chars().count();
         if self.location.position > source_len {
             // Position is beyond end of file, create a simple error message
             return Some(format!(
@@ -710,7 +711,7 @@ impl Parser {
                     current_token.line as usize,
                     current_token.column as usize,
                     current_token.position,
-                    type_name.len(),
+                    current_token.length,
                 );
 
                 // This is an implementation declaration, parse it specially
@@ -907,33 +908,15 @@ impl Parser {
                         match &next_token.token_type {
                             TokenType::LeftParen => {
                                 // No whitespace before `(` means this is a call.
-                                // Columns count characters, so measure the name in
-                                // characters too (a name can be non-ASCII).
-                                let var_name_len = if let TokenType::Identifier(name) =
-                                    &current_token.token_type
-                                {
-                                    name.chars().count()
-                                } else {
-                                    0
-                                };
-                                let has_whitespace =
-                                    next_token.column > current_token.column + var_name_len as u32;
+                                let has_whitespace = next_token.position
+                                    > current_token.position + current_token.length;
                                 !has_whitespace // No whitespace = function call (standalone)
                             }
                             TokenType::LeftBracket => {
                                 // Check for whitespace: a[0] (access or deep assignment)
                                 // vs a [0] (ordinary variable assignment).
-                                // Columns count characters, so measure the name in
-                                // characters too (a name can be non-ASCII).
-                                let var_name_len = if let TokenType::Identifier(name) =
-                                    &current_token.token_type
-                                {
-                                    name.chars().count()
-                                } else {
-                                    0
-                                };
-                                let has_whitespace =
-                                    next_token.column > current_token.column + var_name_len as u32;
+                                let has_whitespace = next_token.position
+                                    > current_token.position + current_token.length;
                                 !has_whitespace && self.adjacent_path_is_standalone(&current_token)
                             }
                             // `a.b value` deep-assigns. `a.b(args)` calls and
@@ -980,6 +963,27 @@ impl Parser {
                     Err(e) => {
                         if let Some(error) = self.unavoidable_error.take() {
                             return Err(error);
+                        }
+                        // A statement that starts with a name is a bare
+                        // expression only when a pipe reads the name, or
+                        // when it ends the file. Any other one is a
+                        // definition with an error in it.
+                        let starts_with_name = self.peek().is_some_and(|token| {
+                            matches!(token.token_type, TokenType::Identifier(_))
+                        });
+                        let mut after = 1;
+                        while self
+                            .peek_n(after)
+                            .is_some_and(|token| matches!(token.token_type, TokenType::Newline))
+                        {
+                            after += 1;
+                        }
+                        let name_is_read = matches!(
+                            self.peek_n(after).map(|token| &token.token_type),
+                            None | Some(TokenType::Eof | TokenType::PipeOp)
+                        );
+                        if starts_with_name && !name_is_read {
+                            return Err(e);
                         }
                         tracing::trace!(
                             "Failed to parse as variable definition ({}), treating as bare expression",
@@ -1112,7 +1116,7 @@ impl Parser {
                         token.line as usize,
                         token.column as usize,
                         token.position,
-                        name.len(),
+                        token.length,
                     );
                     let end_pos = token.position + token.length;
                     (name.clone(), Some(src), end_pos)
@@ -1575,104 +1579,7 @@ impl Parser {
     }
 
     fn parse_function_at_depth(&mut self) -> ParseResult<Value> {
-        let mut definitions = Vec::new();
-
-        // Skip newlines after 'fn' keyword
-        while let Some(token) = self.peek() {
-            if matches!(token.token_type, TokenType::Newline) {
-                self.next(); // consume newline
-            } else {
-                break;
-            }
-        }
-
-        // Check if the first thing after 'fn' is a flow keyword
-        let starts_with_flow = if let Some(token) = self.peek() {
-            matches!(
-                token.token_type,
-                TokenType::Keyword(KeywordKind::Serial)
-                    | TokenType::Keyword(KeywordKind::Parallel)
-                    | TokenType::Keyword(KeywordKind::Cond)
-                    | TokenType::Keyword(KeywordKind::CondAll)
-            )
-        } else {
-            false
-        };
-
-        if starts_with_flow {
-            // Parse multiple flow-based function definitions: >flow (args) { body }, >flow (args) { body }, ...
-            loop {
-                // Skip newlines before flow keyword
-                while let Some(token) = self.peek() {
-                    if matches!(token.token_type, TokenType::Newline) {
-                        self.next(); // consume newline
-                    } else {
-                        break;
-                    }
-                }
-
-                // Check for flow keyword
-                if let Some(token) = self.peek() {
-                    let flow_type = match &token.token_type {
-                        TokenType::Keyword(KeywordKind::Serial) => {
-                            self.next(); // consume serial
-                            FlowType::Serial
-                        }
-                        TokenType::Keyword(KeywordKind::Parallel) => {
-                            self.next(); // consume parallel
-                            FlowType::Parallel
-                        }
-                        TokenType::Keyword(KeywordKind::Cond) => {
-                            self.next(); // consume cond
-                            FlowType::Cond
-                        }
-                        TokenType::Keyword(KeywordKind::CondAll) => {
-                            self.next(); // consume cond-all
-                            FlowType::CondAll
-                        }
-                        TokenType::Keyword(KeywordKind::Match) => {
-                            self.next(); // consume match
-                            FlowType::Match
-                        }
-                        TokenType::Keyword(KeywordKind::MatchAll) => {
-                            self.next(); // consume match-all
-                            FlowType::MatchAll
-                        }
-                        _ => break, // No more flow definitions
-                    };
-
-                    definitions.push(self.parse_single_function_definition_with_flow(flow_type)?);
-
-                    // Check for comma (indicating more definitions)
-                    if let Some(token) = self.peek() {
-                        if matches!(token.token_type, TokenType::Comma) {
-                            self.next(); // consume comma
-                        } else {
-                            break; // No comma, end of definitions
-                        }
-                    } else {
-                        break;
-                    }
-                } else {
-                    break;
-                }
-            }
-        } else {
-            // Parse regular function definitions: (args) { body }, (args) { body }, ...
-            definitions.push(self.parse_single_function_definition()?);
-
-            // Check for additional definitions (different arities)
-            while let Some(token) = self.peek() {
-                if matches!(token.token_type, TokenType::Comma) {
-                    self.next(); // consume comma
-                    definitions.push(self.parse_single_function_definition()?);
-                } else {
-                    break;
-                }
-            }
-        }
-
-        Ok(Value::Fn(definitions))
+        Ok(Value::Fn(self.parse_function_definitions()?))
     }
 
     fn apply_all_annotation_to_value(
@@ -1863,21 +1770,9 @@ impl Parser {
         }
     }
 
-    /// Parse single function definition with specific flow type
-    fn parse_single_function_definition_with_flow(
-        &mut self,
-        flow_type: FlowType,
-    ) -> ParseResult<FnDef> {
-        // Skip newlines before parameters
-        while let Some(token) = self.peek() {
-            if matches!(token.token_type, TokenType::Newline) {
-                self.next(); // consume newline
-            } else {
-                break;
-            }
-        }
-
-        // Parse parameters: (param1, param2, ...)
+    /// Parse a function's parameter list, from `(` through `)`: the
+    /// parameters, and whether the last one is a rest parameter.
+    fn parse_function_params(&mut self) -> ParseResult<(Vec<FnArg>, bool)> {
         self.expect_token(&TokenType::LeftParen)?;
 
         let mut args = Vec::new();
@@ -1886,96 +1781,26 @@ impl Parser {
         // A parameter list may span lines, like a call's arguments.
         self.skip_newlines();
         while !self.check(&TokenType::RightParen) {
-            // Check for lazy keyword first (can precede both regular and variadic params)
-            let lazy = if let Some(token) = self.peek() {
-                if matches!(token.token_type, TokenType::Keyword(KeywordKind::Lazy)) {
-                    self.next(); // consume "lazy"
-                    true
-                } else if let TokenType::Identifier(name) = &token.token_type {
-                    if name == "lazy" {
-                        self.next(); // consume "lazy"
-                        true
-                    } else {
-                        false
-                    }
-                } else {
-                    false
-                }
-            } else {
-                false
+            // `lazy` can precede both regular and rest parameters.
+            let lazy = match self.peek().map(|token| &token.token_type) {
+                Some(TokenType::Keyword(KeywordKind::Lazy)) => true,
+                Some(TokenType::Identifier(name)) => name == "lazy",
+                _ => false,
             };
-
-            // Check for variadic: ...
-            if let Some(token) = self.peek() {
-                if matches!(token.token_type, TokenType::DotDotDot) {
-                    self.next(); // consume "..."
-
-                    // Expect parameter name after ...
-                    let param_name = self.expect_param_name()?;
-
-                    // Parse optional type annotation for variadic parameter
-                    let type_annotation = if self.check(&TokenType::Colon) {
-                        self.next(); // consume colon
-                        let type_expr = self.parse_type_ref()?;
-                        Some(type_expr.to_string())
-                    } else {
-                        None
-                    };
-
-                    args.push(FnArg {
-                        var: Var {
-                            sym: Sym::String(param_name),
-                            deep_set: None,
-                            deep_path: None,
-                            meta: None,
-                            type_annotation: None,
-                            src: None,
-                        },
-                        lazy, // Variadic args can now be lazy
-                        type_annotation,
-                    });
-
-                    variadic = true;
-                    break;
-                } else if let TokenType::Identifier(name) = &token.token_type
-                    && name == "..."
-                {
-                    self.next(); // consume "..." (fallback for identifier version)
-
-                    // Expect parameter name after ...
-                    let param_name = self.expect_param_name()?;
-
-                    // Parse optional type annotation for variadic parameter
-                    let type_annotation = if self.check(&TokenType::Colon) {
-                        self.next(); // consume colon
-                        let type_expr = self.parse_type_ref()?;
-                        Some(type_expr.to_string())
-                    } else {
-                        None
-                    };
-
-                    args.push(FnArg {
-                        var: Var {
-                            sym: Sym::String(param_name),
-                            deep_set: None,
-                            deep_path: None,
-                            meta: None,
-                            type_annotation: None,
-                            src: None,
-                        },
-                        lazy, // Variadic args can now be lazy
-                        type_annotation,
-                    });
-
-                    variadic = true;
-                    break;
-                }
+            if lazy {
+                self.next(); // consume "lazy"
             }
 
-            // Parse parameter name (for non-variadic params, lazy was already checked above)
-            let param_name = self.expect_param_name()?;
+            variadic = match self.peek().map(|token| &token.token_type) {
+                Some(TokenType::DotDotDot) => true,
+                Some(TokenType::Identifier(name)) => name == "...",
+                _ => false,
+            };
+            if variadic {
+                self.next(); // consume "..."
+            }
 
-            // Parse optional type annotation
+            let param_name = self.expect_param_name()?;
             let type_annotation = if self.check(&TokenType::Colon) {
                 self.next(); // consume colon
                 let type_expr = self.parse_type_ref()?;
@@ -2003,10 +1828,33 @@ impl Parser {
             }
             self.next(); // consume comma
             self.skip_newlines();
+            // A rest parameter is the last one; only a trailing comma may
+            // follow it.
+            if variadic {
+                break;
+            }
         }
 
         self.skip_newlines();
         self.expect_token(&TokenType::RightParen)?;
+        Ok((args, variadic))
+    }
+
+    /// Parse single function definition with specific flow type
+    fn parse_single_function_definition_with_flow(
+        &mut self,
+        flow_type: FlowType,
+    ) -> ParseResult<FnDef> {
+        // Skip newlines before parameters
+        while let Some(token) = self.peek() {
+            if matches!(token.token_type, TokenType::Newline) {
+                self.next(); // consume newline
+            } else {
+                break;
+            }
+        }
+
+        let (args, variadic) = self.parse_function_params()?;
 
         // Argument-list precondition: `fn (a: Int, b: Int) where lte(%.a, %.b)`.
         // A long signature may continue on later lines: the precondition, the
@@ -2354,6 +2202,69 @@ impl Parser {
         Ok(Value::Ref(Ref::Ns(ns_ref)))
     }
 
+    /// Parse an arm of a `cond` or `cond-all`: `condition => result`, or the
+    /// default `=> result` (`_ => result`). A body holds nothing but arms, so
+    /// an expression with no `=>` is an error: a forgotten arrow used to make
+    /// the condition itself a result.
+    fn parse_cond_arm(&mut self, flow_type: &FlowType) -> ParseResult<Value> {
+        let keyword = match flow_type {
+            FlowType::CondAll => "cond-all",
+            _ => "cond",
+        };
+        let is_default = self.check(&TokenType::Arrow)
+            || (self.check(&TokenType::Underscore)
+                && matches!(
+                    self.peek_n(1).map(|t| &t.token_type),
+                    Some(TokenType::Arrow)
+                ));
+        let condition = if is_default {
+            if self.check(&TokenType::Underscore) {
+                self.next(); // consume "_"
+            }
+            Value::Val(Val::Bool(true), None)
+        } else {
+            let start = self.peek().cloned();
+            let is_typed_binding = start
+                .as_ref()
+                .is_some_and(|token| matches!(token.token_type, TokenType::Identifier(_)))
+                && self
+                    .peek_n(1)
+                    .is_some_and(|token| matches!(token.token_type, TokenType::Colon));
+            let condition = if is_typed_binding {
+                None
+            } else {
+                Some(self.parse_value()?)
+            };
+            match condition {
+                Some(condition) if self.check(&TokenType::Arrow) => condition,
+                _ => {
+                    let message = format!(
+                        "This `{keyword}` condition has no `=>`. Write each arm as `condition => result`, and bind names before the `{keyword}` or inside an arm's block"
+                    );
+                    let error = match &start {
+                        Some(start) => self.error_at(start, &message),
+                        None => self.error(&message),
+                    };
+                    self.unavoidable_error = Some(error.clone());
+                    return Err(error);
+                }
+            }
+        };
+        self.next(); // consume "=>"
+        let (branch_name, result) = self.parse_conditional_result()?;
+        Ok(Value::Cond(
+            branch_name,
+            Box::new(condition),
+            Flow {
+                flow_type: FlowType::Serial,
+                expressions: vec![result],
+                result_modifier: None,
+                src: None,
+                aliases: vec![],
+            },
+        ))
+    }
+
     /// Parse flow body with specific flow type
     fn parse_flow_body_with_type(&mut self, flow_type: FlowType) -> ParseResult<Value> {
         self.expect_token(&TokenType::LeftBrace)?;
@@ -2374,44 +2285,7 @@ impl Parser {
 
             // For conditional flows, handle special syntax
             if matches!(flow_type, FlowType::Cond | FlowType::CondAll) {
-                // Parse conditional branch: condition => result OR => result (default) OR _ => result (default)
-                let is_default = self.check(&TokenType::Arrow)
-                    || (self.check(&TokenType::Underscore)
-                        && matches!(
-                            self.peek_n(1).map(|t| &t.token_type),
-                            Some(TokenType::Arrow)
-                        ));
-                let (condition, has_arrow) = if is_default {
-                    if self.check(&TokenType::Underscore) {
-                        self.next(); // consume "_"
-                    }
-                    // Default branch: => { result }
-                    (Value::Val(Val::Bool(true), None), true)
-                } else {
-                    // Regular branch: condition => result
-                    let cond = self.parse_value()?;
-                    let has_arrow = self.check(&TokenType::Arrow);
-                    (cond, has_arrow)
-                };
-
-                if has_arrow {
-                    self.next(); // consume "=>"
-                    // Support optional branch label before body
-                    let (branch_name, result) = self.parse_conditional_result()?;
-                    expressions.push(Value::Cond(
-                        branch_name,
-                        Box::new(condition),
-                        Flow {
-                            flow_type: FlowType::Serial,
-                            expressions: vec![result],
-                            result_modifier: None,
-                            src: None,
-                            aliases: vec![],
-                        },
-                    ));
-                } else {
-                    expressions.push(condition);
-                }
+                expressions.push(self.parse_cond_arm(&flow_type)?);
             } else if matches!(flow_type, FlowType::Match | FlowType::MatchAll) {
                 // For match flows, parse match arms: Type.Variant => result OR => result (default)
                 // The value to match is implicitly the first parameter (handled at compile time)
@@ -2435,7 +2309,7 @@ impl Parser {
                     self.next(); // consume "=>"
 
                     // Parse body
-                    let body = self.parse_value()?;
+                    let body = self.parse_arm_result(Self::parse_value)?;
 
                     expressions.push(Value::MatchArm(Box::new(MatchArm {
                         type_name: None,
@@ -2469,32 +2343,11 @@ impl Parser {
                     self.token_index = saved_index;
                 }
 
-                // Typed binding statement: `name: Type value` (same form
-                // as function bodies; see parse_block_expression_after_brace).
+                // `name: Type value` and `name.path value`, as in a function
+                // body. A deep-path write in a parallel body gets the
+                // compiler's explicit rejection.
                 self.reject_stray_where()?;
-                if let Some(tok) = self.peek()
-                    && matches!(tok.token_type, TokenType::Identifier(_))
-                    && self
-                        .peek_n(1)
-                        .is_some_and(|t| matches!(t.token_type, TokenType::Colon))
-                {
-                    let name = self.expect_identifier()?;
-                    self.next(); // consume ':'
-                    let type_expr = self.parse_type_ref()?;
-                    while self.check(&TokenType::Newline) {
-                        self.next();
-                    }
-                    let value = self.parse_value()?;
-                    let value = self.apply_all_annotation_to_value(value, Some(&type_expr))?;
-                    let type_expr = self.parse_typed_binding_where(type_expr)?;
-                    let var = Var {
-                        sym: Sym::String(name),
-                        deep_set: None,
-                        deep_path: None,
-                        meta: None,
-                        type_annotation: Some(type_expr.to_string()),
-                        src: None,
-                    };
+                if let Some((var, value)) = self.parse_target_binding()? {
                     expressions.push(Value::Ref(Ref::Var(VarRef { var, src: None })));
                     expressions.push(value);
                     continue;
@@ -2517,52 +2370,6 @@ impl Parser {
                     let saved_var_counter = self.var_counter;
 
                     if let Ok(var_name) = self.expect_identifier() {
-                        // Deep-path statement: `name.path value` / `name[k] value`.
-                        // The pair detection below would otherwise treat the
-                        // path as a bare expression and silently split the
-                        // assignment into two auto-named slots, dropping the
-                        // write. Parse the path here so serial bodies
-                        // deep-assign exactly like braced fn bodies, and
-                        // parallel bodies get the compiler's explicit
-                        // rejection instead of silent data loss.
-                        if matches!(flow_type, FlowType::Serial | FlowType::Parallel)
-                            && (self.check(&TokenType::Dot) || self.check(&TokenType::LeftBracket))
-                        {
-                            let path_save = self.token_index;
-                            let parts = self.parse_deep_path_parts(ident_token_end.unwrap_or(0))?;
-                            // Only an assignment when a value expression
-                            // follows on the same statement; calls, pipes,
-                            // and statement ends stay bare expressions.
-                            let assignment_follows = !parts.is_empty()
-                                && self.peek().is_some_and(|t| {
-                                    !matches!(
-                                        t.token_type,
-                                        TokenType::Newline
-                                            | TokenType::RightBrace
-                                            | TokenType::LeftParen
-                                            | TokenType::Pipe
-                                            | TokenType::PipeOp
-                                            | TokenType::Arrow
-                                            | TokenType::Comma
-                                    )
-                                });
-                            if assignment_follows {
-                                let var = Var {
-                                    sym: Sym::String(var_name),
-                                    deep_set: Some(DeepPath::from_vec(parts)),
-                                    deep_path: None,
-                                    meta: None,
-                                    type_annotation: None,
-                                    src: None,
-                                };
-                                expressions.push(Value::Ref(Ref::Var(VarRef { var, src: None })));
-                                let value_expr = self.parse_value()?;
-                                expressions.push(value_expr);
-                                continue;
-                            }
-                            self.token_index = path_save;
-                        }
-
                         // Check if the next token is NOT a call/operator (i.e., this is var assignment)
                         // Look for patterns that indicate this is NOT a variable assignment
                         // `name(…)` is a call. `name (…)` binds the
@@ -2572,7 +2379,9 @@ impl Parser {
                             matches!(t.token_type, TokenType::LeftParen)
                                 && Some(t.position) == ident_token_end
                         });
-                        let is_method_access = self.check(&TokenType::Dot);
+                        // `xs[0]`, like `m.a`, reads: a write was taken above.
+                        let is_path = self.check(&TokenType::Dot)
+                            || self.at_adjacent(&TokenType::LeftBracket);
                         // `name |> f()` pipes the name's value; it binds nothing.
                         let is_pipe =
                             self.check(&TokenType::Pipe) || self.check(&TokenType::PipeOp);
@@ -2580,7 +2389,7 @@ impl Parser {
                             || self.check(&TokenType::RightBrace)
                             || self.check(&TokenType::Comma);
 
-                        if is_function_call || is_method_access || is_pipe || is_newline_or_end {
+                        if is_function_call || is_path || is_pipe || is_newline_or_end {
                             // This is a bare expression (function call, etc.), backtrack
                             self.token_index = saved_index;
                             self.var_counter = saved_var_counter;
@@ -2732,136 +2541,7 @@ impl Parser {
             }
         }
 
-        // Parse parameters: (param1, param2, ...)
-        self.expect_token(&TokenType::LeftParen)?;
-
-        let mut args = Vec::new();
-        let mut variadic = false;
-
-        // A parameter list may span lines, like a call's arguments.
-        self.skip_newlines();
-        while !self.check(&TokenType::RightParen) {
-            // Check for lazy keyword first (can precede both regular and variadic params)
-            let lazy = if let Some(token) = self.peek() {
-                if matches!(token.token_type, TokenType::Keyword(KeywordKind::Lazy)) {
-                    self.next(); // consume "lazy"
-                    true
-                } else if let TokenType::Identifier(name) = &token.token_type {
-                    if name == "lazy" {
-                        self.next(); // consume "lazy"
-                        true
-                    } else {
-                        false
-                    }
-                } else {
-                    false
-                }
-            } else {
-                false
-            };
-
-            // Check for variadic: ...
-            if let Some(token) = self.peek() {
-                if matches!(token.token_type, TokenType::DotDotDot) {
-                    self.next(); // consume "..."
-
-                    // Expect parameter name after ...
-                    let param_name = self.expect_param_name()?;
-
-                    // Parse optional type annotation for variadic parameter
-                    let type_annotation = if self.check(&TokenType::Colon) {
-                        self.next(); // consume colon
-                        let type_expr = self.parse_type_ref()?;
-                        Some(type_expr.to_string())
-                    } else {
-                        None
-                    };
-
-                    args.push(FnArg {
-                        var: Var {
-                            sym: Sym::String(param_name),
-                            deep_set: None,
-                            deep_path: None,
-                            meta: None,
-                            type_annotation: None,
-                            src: None,
-                        },
-                        lazy, // Variadic args can now be lazy
-                        type_annotation,
-                    });
-
-                    variadic = true;
-                    break;
-                } else if let TokenType::Identifier(name) = &token.token_type
-                    && name == "..."
-                {
-                    self.next(); // consume "..." (fallback for identifier version)
-
-                    // Expect parameter name after ...
-                    let param_name = self.expect_param_name()?;
-
-                    // Parse optional type annotation for variadic parameter
-                    let type_annotation = if self.check(&TokenType::Colon) {
-                        self.next(); // consume colon
-                        let type_expr = self.parse_type_ref()?;
-                        Some(type_expr.to_string())
-                    } else {
-                        None
-                    };
-
-                    args.push(FnArg {
-                        var: Var {
-                            sym: Sym::String(param_name),
-                            deep_set: None,
-                            deep_path: None,
-                            meta: None,
-                            type_annotation: None,
-                            src: None,
-                        },
-                        lazy, // Variadic args can now be lazy
-                        type_annotation,
-                    });
-
-                    variadic = true;
-                    break;
-                }
-            }
-
-            // Parse parameter name (for non-variadic params, lazy was already checked above)
-            let param_name = self.expect_param_name()?;
-
-            // Parse optional type annotation
-            let type_annotation = if self.check(&TokenType::Colon) {
-                self.next(); // consume colon
-                let type_expr = self.parse_type_ref()?;
-                Some(type_expr.to_string())
-            } else {
-                None
-            };
-
-            args.push(FnArg {
-                var: Var {
-                    sym: Sym::String(param_name),
-                    deep_set: None,
-                    deep_path: None,
-                    meta: None,
-                    type_annotation: None,
-                    src: None,
-                },
-                lazy,
-                type_annotation,
-            });
-
-            self.skip_newlines();
-            if !self.check(&TokenType::Comma) {
-                break;
-            }
-            self.next(); // consume comma
-            self.skip_newlines();
-        }
-
-        self.skip_newlines();
-        self.expect_token(&TokenType::RightParen)?;
+        let (args, variadic) = self.parse_function_params()?;
 
         // Argument-list precondition: `fn (a: Int, b: Int) where lte(%.a, %.b)`.
         // A long signature may continue on later lines: the precondition, the
@@ -2898,107 +2578,36 @@ impl Parser {
         })
     }
 
-    /// The constructor functions of a type, after its `fn`: `(args) {
-    /// body }` or flow-prefixed definitions, separated by commas.
-    fn parse_constructor_functions(&mut self) -> ParseResult<Vec<FnDef>> {
-        let mut constructors = Vec::new();
-
-        // Parse constructor functions using the same logic as regular function definitions
-        // Skip newlines after 'fn' keyword
-        while let Some(token) = self.peek() {
-            if matches!(token.token_type, TokenType::Newline) {
-                self.next(); // consume newline
-            } else {
+    /// The definitions after a function's or a constructor's `fn`,
+    /// separated by commas. Each is `(params) { body }`, or a flow keyword
+    /// and the same (`cond (params) { arms }`), in any order.
+    fn parse_function_definitions(&mut self) -> ParseResult<Vec<FnDef>> {
+        let mut definitions = vec![self.parse_single_function_definition()?];
+        while self.check(&TokenType::Comma) {
+            self.next(); // consume comma
+            // A trailing comma ends the list. The next statement is not a
+            // definition: that starts with `(` or a flow keyword.
+            let (next, _) = self.next_statement_token();
+            let another = next.is_some_and(|token| {
+                matches!(
+                    token.token_type,
+                    TokenType::LeftParen
+                        | TokenType::Keyword(
+                            KeywordKind::Serial
+                                | KeywordKind::Parallel
+                                | KeywordKind::Cond
+                                | KeywordKind::CondAll
+                                | KeywordKind::Match
+                                | KeywordKind::MatchAll
+                        )
+                )
+            });
+            if !another {
                 break;
             }
+            definitions.push(self.parse_single_function_definition()?);
         }
-
-        // Check if the first thing after 'fn' is a flow keyword
-        let starts_with_flow = if let Some(token) = self.peek() {
-            matches!(
-                token.token_type,
-                TokenType::Keyword(KeywordKind::Serial)
-                    | TokenType::Keyword(KeywordKind::Parallel)
-                    | TokenType::Keyword(KeywordKind::Cond)
-                    | TokenType::Keyword(KeywordKind::CondAll)
-            )
-        } else {
-            false
-        };
-
-        if starts_with_flow {
-            // Parse multiple flow-based constructor definitions: >flow (args) { body }, >flow (args) { body }, ...
-            loop {
-                // Skip newlines before flow keyword
-                while let Some(token) = self.peek() {
-                    if matches!(token.token_type, TokenType::Newline) {
-                        self.next(); // consume newline
-                    } else {
-                        break;
-                    }
-                }
-
-                // Check for flow keyword
-                if let Some(token) = self.peek() {
-                    let flow_type = match &token.token_type {
-                        TokenType::Keyword(KeywordKind::Serial) => {
-                            self.next(); // consume serial
-                            FlowType::Serial
-                        }
-                        TokenType::Keyword(KeywordKind::Parallel) => {
-                            self.next(); // consume parallel
-                            FlowType::Parallel
-                        }
-                        TokenType::Keyword(KeywordKind::Cond) => {
-                            self.next(); // consume cond
-                            FlowType::Cond
-                        }
-                        TokenType::Keyword(KeywordKind::CondAll) => {
-                            self.next(); // consume cond-all
-                            FlowType::CondAll
-                        }
-                        TokenType::Keyword(KeywordKind::Match) => {
-                            self.next(); // consume match
-                            FlowType::Match
-                        }
-                        TokenType::Keyword(KeywordKind::MatchAll) => {
-                            self.next(); // consume match-all
-                            FlowType::MatchAll
-                        }
-                        _ => break, // No more flow definitions
-                    };
-
-                    constructors.push(self.parse_single_function_definition_with_flow(flow_type)?);
-
-                    // Check for comma (indicating more definitions)
-                    if let Some(token) = self.peek() {
-                        if matches!(token.token_type, TokenType::Comma) {
-                            self.next(); // consume comma
-                        } else {
-                            break; // No comma, end of definitions
-                        }
-                    } else {
-                        break;
-                    }
-                } else {
-                    break;
-                }
-            }
-        } else {
-            // Parse regular constructor definitions: (args) { body }, (args) { body }, ...
-            constructors.push(self.parse_single_function_definition()?);
-
-            // Check for additional definitions (different arities)
-            while let Some(token) = self.peek() {
-                if matches!(token.token_type, TokenType::Comma) {
-                    self.next(); // consume comma
-                    constructors.push(self.parse_single_function_definition()?);
-                } else {
-                    break;
-                }
-            }
-        }
-        Ok(constructors)
+        Ok(definitions)
     }
 
     /// Constructor functions after a declaration, when the next line that
@@ -3018,7 +2627,7 @@ impl Parser {
             return Ok(None);
         }
         self.token_index += ahead + 1; // the newlines and `fn`
-        self.parse_constructor_functions().map(Some)
+        self.parse_function_definitions().map(Some)
     }
 
     /// Parse a type definition.
@@ -3245,7 +2854,7 @@ impl Parser {
                             && matches!(token.token_type, TokenType::Keyword(KeywordKind::Fn))
                         {
                             self.next(); // consume "fn"
-                            let constructors = self.parse_constructor_functions()?;
+                            let constructors = self.parse_function_definitions()?;
 
                             return Ok(TypeDef {
                                 name,
@@ -3296,7 +2905,7 @@ impl Parser {
                     TokenType::Keyword(KeywordKind::Fn) => {
                         // Type with constructor functions: type Name fn ...
                         self.next(); // consume "fn"
-                        let constructors = self.parse_constructor_functions()?;
+                        let constructors = self.parse_function_definitions()?;
 
                         Ok(TypeDef {
                             name,
@@ -3682,25 +3291,30 @@ impl Parser {
                 TokenType::Int(i) => {
                     let value = *i;
                     self.next();
+                    self.reject_literal_access()?;
                     Ok(Value::Val(Val::Int(value), Some("Int".to_string())))
                 }
                 TokenType::Dec(d) => {
                     let value = *d;
                     self.next();
+                    self.reject_literal_access()?;
                     Ok(Value::Val(Val::Dec(value), Some("Dec".to_string())))
                 }
                 TokenType::String(s) => {
                     let value = s.clone();
                     self.next();
+                    self.reject_literal_access()?;
                     Ok(Value::Val(Val::from(value), Some("Str".to_string())))
                 }
                 TokenType::Bool(b) => {
                     let value = *b;
                     self.next();
+                    self.reject_literal_access()?;
                     Ok(Value::Val(Val::Bool(value), Some("Bool".to_string())))
                 }
                 TokenType::Null => {
                     self.next();
+                    self.reject_literal_access()?;
                     Ok(Value::Val(Val::Null, Some("Null".to_string())))
                 }
 
@@ -3711,14 +3325,23 @@ impl Parser {
                     self.next();
                     // Parse the template literal content to extract text and expression parts
                     let parts = self.parse_template_literal_parts(&content, &template)?;
+                    self.reject_literal_access()?;
                     Ok(Value::TemplateLiteral(TemplateLiteral { parts }))
                 }
 
                 // Maps: { key: value }
-                TokenType::LeftBrace => self.parse_map(),
+                TokenType::LeftBrace => {
+                    let value = self.parse_map()?;
+                    self.reject_literal_access()?;
+                    Ok(value)
+                }
 
                 // Vectors: [1, 2, 3]
-                TokenType::LeftBracket => self.parse_vector(),
+                TokenType::LeftBracket => {
+                    let vector = self.parse_vector()?;
+                    self.reject_literal_access()?;
+                    Ok(vector)
+                }
 
                 // Qualified references: ::namespace/var
                 TokenType::DoubleColon => self.parse_qualified_reference(),
@@ -3731,28 +3354,34 @@ impl Parser {
                 }
 
                 // Match expression for variant unions
-                TokenType::Keyword(KeywordKind::Match) => self.parse_match_expression(false),
+                TokenType::Keyword(KeywordKind::Match) => {
+                    let value = self.parse_match_expression(false)?;
+                    self.reject_literal_access()?;
+                    Ok(value)
+                }
                 // Match-all expression (execute all matching arms)
-                TokenType::Keyword(KeywordKind::MatchAll) => self.parse_match_expression(true),
+                TokenType::Keyword(KeywordKind::MatchAll) => {
+                    let value = self.parse_match_expression(true)?;
+                    self.reject_literal_access()?;
+                    Ok(value)
+                }
 
                 // % placeholder lambda: %, %1, %2, %.field, %1.field, %(expr), etc.
                 TokenType::Percent(n) => {
                     let n = *n;
-                    let percent_token = token.clone();
                     self.next(); // consume "%" or "%N"
 
                     // %(expr) — explicit lambda boundary (only bare %, adjacent paren)
-                    if n == 0
-                        && self.check(&TokenType::LeftParen)
-                        && self.peek().is_some_and(|t| {
-                            percent_token.position + percent_token.length == t.position
-                        })
-                    {
+                    if n == 0 && self.at_adjacent(&TokenType::LeftParen) {
                         self.next(); // consume (
+                        self.skip_newlines();
                         let inner = self.parse_value()?;
+                        self.skip_newlines();
                         self.expect_token(&TokenType::RightParen)?;
-                        Ok(force_wrap_placeholder(inner))
-                    } else if self.check(&TokenType::Dot) || self.check(&TokenType::LeftBracket) {
+                        self.parse_lambda_call(force_wrap_placeholder(inner))
+                    } else if self.check(&TokenType::Dot)
+                        || self.at_adjacent(&TokenType::LeftBracket)
+                    {
                         let arg_index = if n == 0 { 1 } else { n };
                         self.parse_placeholder_access(arg_index)
                     } else {
@@ -3768,13 +3397,20 @@ impl Parser {
                 }
 
                 // Parenthesized expressions and flows: (expr) or serial(...)
-                TokenType::LeftParen => self.parse_flow_or_parenthesized(),
+                TokenType::LeftParen => {
+                    let value = self.parse_flow_or_parenthesized()?;
+                    self.parse_lambda_call(value)
+                }
 
                 // Flow keywords: serial, parallel, cond, etc.
                 TokenType::Keyword(KeywordKind::Serial)
                 | TokenType::Keyword(KeywordKind::Parallel)
                 | TokenType::Keyword(KeywordKind::Cond)
-                | TokenType::Keyword(KeywordKind::CondAll) => self.parse_flow(),
+                | TokenType::Keyword(KeywordKind::CondAll) => {
+                    let value = self.parse_flow()?;
+                    self.reject_literal_access()?;
+                    Ok(value)
+                }
 
                 // Function definitions: fn (args) { body }
                 TokenType::Keyword(KeywordKind::Fn) => {
@@ -3857,7 +3493,9 @@ impl Parser {
                 if matches!(token.token_type, TokenType::Newline) {
                     colon_lookahead += 1;
                 } else if matches!(token.token_type, TokenType::Colon) {
-                    is_map_literal = true;
+                    // `{ n: Int 5 … }` is a block that starts with a typed
+                    // binding.
+                    is_map_literal = !self.at_typed_binding();
                     break;
                 } else if matches!(token.token_type, TokenType::Comma) {
                     // Identifier followed by comma → punned map entry
@@ -3946,6 +3584,7 @@ impl Parser {
                 );
             } else {
                 self.expect_token(&TokenType::Colon)?;
+                self.skip_newlines();
                 let value = self.parse_value()?;
                 // Box AST nodes so they can be executed later; literals remain as raw Vals
                 let stored = match &value {
@@ -3987,6 +3626,60 @@ impl Parser {
                 base_entries: map,
                 spread_entries,
             })
+        }
+    }
+
+    /// Whether the block or map just opened starts with `name: Type value`.
+    /// A map entry has one value after its `:`, so a second one on the line
+    /// makes the first a type.
+    fn at_typed_binding(&mut self) -> bool {
+        let start = self.token_index;
+        self.skip_newlines();
+        let is_binding = self.next().is_some_and(|name| {
+            matches!(name.token_type, TokenType::Identifier(_)) && self.check(&TokenType::Colon)
+        }) && {
+            self.next(); // consume ':'
+            // A type that isn't a name or a literal is not worth the guess:
+            // `{ f: (x) { x } }` is a map.
+            matches!(
+                self.peek().map(|token| &token.token_type),
+                Some(TokenType::Identifier(_) | TokenType::DoubleColon | TokenType::String(_))
+            ) && self.parse_union_type().is_ok()
+                && self.at_binding_value()
+        };
+        self.token_index = start;
+        is_binding
+    }
+
+    /// Whether a value starts here, after a type on the same line.
+    /// May consume tokens: the caller puts them back.
+    fn at_binding_value(&mut self) -> bool {
+        let next_is = |n: usize, token_type: TokenType| {
+            self.peek_n(n)
+                .is_some_and(|token| token.token_type == token_type)
+        };
+        match self.peek().map(|token| &token.token_type) {
+            // `{ a: x b: y }` is a map that misses a comma.
+            Some(TokenType::Identifier(_) | TokenType::String(_) | TokenType::Keyword(_)) => {
+                !next_is(1, TokenType::Colon)
+            }
+            Some(TokenType::LeftParen) => {
+                let adjacent = self.at_adjacent(&TokenType::LeftParen);
+                self.next(); // consume "("
+                !adjacent && self.is_lambda_function()
+            }
+            Some(TokenType::LeftBracket) => !self.at_adjacent(&TokenType::LeftBracket),
+            Some(
+                TokenType::Int(_)
+                | TokenType::Dec(_)
+                | TokenType::Bool(_)
+                | TokenType::Null
+                | TokenType::TemplateString(_)
+                | TokenType::LeftBrace
+                | TokenType::DoubleColon
+                | TokenType::Percent(_),
+            ) => true,
+            _ => false,
         }
     }
 
@@ -4154,6 +3847,31 @@ impl Parser {
     /// Parse block expression - handles { value } or { statement1 statement2 }
     /// Parse conditional result with optional branch name: branchname { body } OR branchname >flow { body } OR { body } OR value
     fn parse_conditional_result(&mut self) -> ParseResult<(Option<String>, Value)> {
+        self.parse_arm_result(Self::parse_named_branch)
+    }
+
+    /// Parse what follows an arm's `=>`. It may start on the next line.
+    fn parse_arm_result<T>(
+        &mut self,
+        parse: impl FnOnce(&mut Self) -> ParseResult<T>,
+    ) -> ParseResult<T> {
+        let on_a_later_line = self.check(&TokenType::Newline);
+        self.skip_newlines();
+        let result = parse(self)?;
+        // `a =>` and then `b => 2`: with no result, the arm would take the
+        // next one's condition as its own, and leave `=> 2` as a default.
+        let (next, same_line) = self.next_statement_token();
+        if on_a_later_line
+            && same_line
+            && next.is_some_and(|token| matches!(token.token_type, TokenType::Arrow))
+        {
+            return Err(self.unavoidable("The arm before this one has no result after its `=>`"));
+        }
+        Ok(result)
+    }
+
+    /// `branchname { body }`, `branchname` and a flow, or a value.
+    fn parse_named_branch(&mut self) -> ParseResult<(Option<String>, Value)> {
         // Check for branch name pattern: identifier followed by brace or flow
         if let Some(token) = self.peek().cloned()
             && let TokenType::Identifier(name) = &token.token_type
@@ -4179,6 +3897,13 @@ impl Parser {
                     found_branch_body = true;
                     break;
                 } else {
+                    // `branchname match x { arms }`. On a later line the
+                    // `match` is the condition of the next arm.
+                    found_branch_body = lookahead_index == 1
+                        && matches!(
+                            ahead_token.token_type,
+                            TokenType::Keyword(KeywordKind::Match | KeywordKind::MatchAll)
+                        );
                     break;
                 }
             }
@@ -4317,7 +4042,7 @@ impl Parser {
             self.expect_token(&TokenType::Arrow)?;
 
             // Parse body
-            let body = self.parse_value()?;
+            let body = self.parse_arm_result(Self::parse_value)?;
 
             arms.push(MatchArm {
                 type_name: pattern.type_name,
@@ -4580,7 +4305,7 @@ impl Parser {
         self.expect_token(&TokenType::Arrow)?;
 
         // Parse body
-        let body = self.parse_value()?;
+        let body = self.parse_arm_result(Self::parse_value)?;
 
         Ok(MatchArm {
             type_name: pattern.type_name,
@@ -4599,29 +4324,25 @@ impl Parser {
         })
     }
 
-    /// Parse block expression after opening brace is already consumed
     /// The next token that isn't a newline, and whether it is on the line of
     /// the last token read. (Reading a value may already have taken the
     /// newline after it, so the next token alone doesn't say.)
     fn next_statement_token(&self) -> (Option<&Token>, bool) {
-        let mut ahead = 0;
+        let mut index = self.token_index;
         while self
-            .peek_n(ahead)
+            .tokens
+            .get(index)
             .is_some_and(|token| matches!(token.token_type, TokenType::Newline))
         {
-            ahead += 1;
+            index += 1;
         }
-        let next = self.peek_n(ahead);
-        let last_line = self.tokens[..self.token_index.min(self.tokens.len())]
-            .iter()
-            .rev()
-            .find(|token| !matches!(token.token_type, TokenType::Newline))
-            .map(|token| token.line);
-        let same_line = match (next, last_line) {
-            (Some(next), Some(last_line)) => next.line == last_line,
-            _ => false,
-        };
-        (next, same_line)
+        // A Newline token ends a line. Comparing line numbers would also
+        // split at a block comment or string that spans lines.
+        let same_line = index
+            .checked_sub(1)
+            .and_then(|last| self.tokens.get(last))
+            .is_some_and(|last| !matches!(last.token_type, TokenType::Newline));
+        (self.tokens.get(index), same_line)
     }
 
     /// Keep a reference that is a statement of its own from binding the
@@ -4631,7 +4352,8 @@ impl Parser {
     /// and the compiler binds every such pair. So a reference alone on its
     /// line (`total`, `m.xs[0]`) took the next line's value: `m.xs[0]` then
     /// `println("x")` deep-assigned the printed text into `m`. Such a
-    /// reference goes in a block of its own, where nothing follows it.
+    /// reference goes in a block of its own, where nothing follows it. A
+    /// comma ends a statement too: `(a, b)` bound `b` to `a`.
     ///
     /// Left as they are: the last statement of a body, the head of a pipe
     /// continued on the next line, and a name whose `meta` and value start
@@ -4641,12 +4363,15 @@ impl Parser {
             return expr;
         }
         let (next, same_line) = self.next_statement_token();
-        let stays_bare = same_line
-            || match next.map(|token| &token.token_type) {
-                None | Some(TokenType::RightBrace | TokenType::Eof | TokenType::PipeOp) => true,
-                Some(TokenType::Identifier(name)) => name == "meta",
-                Some(_) => false,
-            };
+        let stays_bare = match next.map(|token| &token.token_type) {
+            None
+            | Some(
+                TokenType::RightBrace | TokenType::RightParen | TokenType::Eof | TokenType::PipeOp,
+            ) => true,
+            Some(TokenType::Comma) => false,
+            Some(TokenType::Identifier(name)) if name == "meta" => true,
+            Some(_) => same_line,
+        };
         if stays_bare {
             return expr;
         }
@@ -4659,101 +4384,24 @@ impl Parser {
         })
     }
 
+    /// Parse a block expression, `{ value }` or `{ statement1 statement2 }`,
+    /// after its opening brace.
     fn parse_block_expression_after_brace(&mut self) -> ParseResult<Value> {
         let mut expressions = Vec::new();
+        let mut aliases = Vec::new();
 
-        // Skip newlines after opening brace
-        while self.check(&TokenType::Newline) {
-            self.next();
-        }
-
+        self.skip_newlines();
         while !self.check(&TokenType::RightBrace) {
-            // Skip newlines before expression
-            while self.check(&TokenType::Newline) {
-                self.next();
-            }
-
-            // Check for closing brace after skipping newlines
-            if self.check(&TokenType::RightBrace) {
-                break;
-            }
-
-            // Typed binding statement: `name: Type value`. Unambiguous
-            // here — a block whose FIRST token pair is `name:` is routed
-            // to the map-literal parser by parse_map, so any
-            // identifier-colon reaching this loop is a binding with a
-            // type annotation, the same statement form function bodies
-            // support. Flow-shape annotations (All<...>/One) apply their
-            // result modifier to the bound flow value.
-            self.reject_stray_where()?;
-            if let Some(tok) = self.peek()
-                && matches!(tok.token_type, TokenType::Identifier(_))
-                && self
-                    .peek_n(1)
-                    .is_some_and(|t| matches!(t.token_type, TokenType::Colon))
-            {
-                let name = self.expect_identifier()?;
-                self.next(); // consume ':'
-                let type_expr = self.parse_type_ref()?;
-                while self.check(&TokenType::Newline) {
-                    self.next();
-                }
-                let value = self.parse_value()?;
-                let value = self.apply_all_annotation_to_value(value, Some(&type_expr))?;
-                let type_expr = self.parse_typed_binding_where(type_expr)?;
-                let var = Var {
-                    sym: Sym::String(name),
-                    deep_set: None,
-                    deep_path: None,
-                    meta: None,
-                    type_annotation: Some(type_expr.to_string()),
-                    src: None,
-                };
-                expressions.push(Value::Ref(Ref::Var(VarRef { var, src: None })));
-                expressions.push(value);
-
-                while self.check(&TokenType::Newline) {
-                    self.next();
-                }
-                if self.check(&TokenType::Comma) {
-                    self.next();
-                    while self.check(&TokenType::Newline) {
-                        self.next();
-                    }
-                }
-                continue;
-            }
-
-            if self.at_spaced_paren_binding() {
-                self.parse_spaced_paren_binding(&mut expressions)?;
-            } else {
-                let expr = self.parse_value()?;
-                let expr = self.isolate_lone_reference(expr);
-                expressions.push(expr);
-            }
-
-            // Skip newlines after expression
-            while self.check(&TokenType::Newline) {
-                self.next();
-            }
-
-            // If there's no comma or closing brace, continue parsing expressions
-            if self.check(&TokenType::Comma) {
-                self.next(); // consume comma
-                // Skip newlines after comma
-                while self.check(&TokenType::Newline) {
-                    self.next();
-                }
-            }
+            self.parse_block_statement(&mut expressions, &mut aliases)?;
         }
-
         self.expect_token(&TokenType::RightBrace)?;
 
-        // If there's only one expression, return it directly
+        // If there's only one expression, return it directly, unless it
+        // needs the block's aliases.
         // If there are multiple expressions, wrap them in a flow
         match expressions.len() {
-            0 => Ok(Value::Val(Val::Null, None)),             // Empty block
-            1 => Ok(expressions.into_iter().next().unwrap()), // Single expression
+            0 => Ok(Value::Val(Val::Null, None)), // Empty block
+            1 if aliases.is_empty() => Ok(expressions.into_iter().next().unwrap()), // Single expression
             _ => {
                 // Multiple expressions - create a serial flow
                 Ok(Value::Flow(Flow {
@@ -4761,10 +4409,101 @@ impl Parser {
                     expressions,
                     result_modifier: None,
                     src: None,
-                    aliases: vec![],
+                    aliases,
                 }))
             }
         }
+    }
+
+    /// Parse one statement of a block, or of a braced `serial` or `parallel`
+    /// flow, and the newlines and comma after it. A binding is pushed as two
+    /// expressions, its target and its value, which the compiler pairs.
+    fn parse_block_statement(
+        &mut self,
+        expressions: &mut Vec<Value>,
+        aliases: &mut Vec<(usize, NsPath, NsPath)>,
+    ) -> ParseResult<()> {
+        // A namespace alias, as in a function body: ::alias ::source::path
+        let alias = if self.check(&TokenType::DoubleColon) {
+            let saved_index = self.token_index;
+            let alias = self.try_parse_namespace_alias().ok().flatten();
+            if alias.is_none() {
+                self.token_index = saved_index;
+            }
+            alias
+        } else {
+            None
+        };
+
+        self.reject_stray_where()?;
+        if let Some((alias_path, source_path)) = alias {
+            aliases.push((expressions.len(), alias_path, source_path));
+        } else if let Some((var, value)) = self.parse_target_binding()? {
+            expressions.push(Value::Ref(Ref::Var(VarRef { var, src: None })));
+            expressions.push(value);
+        } else if self.at_spaced_paren_binding() {
+            self.parse_spaced_paren_binding(expressions)?;
+        } else {
+            let expr = self.parse_value()?;
+            let expr = self.isolate_lone_reference(expr);
+            expressions.push(expr);
+        }
+
+        self.skip_newlines();
+        if self.check(&TokenType::Comma) {
+            self.next(); // consume comma
+            self.skip_newlines();
+        }
+        Ok(())
+    }
+
+    /// Parse a binding whose target is more than a name: `name: Type value`
+    /// (which may end in `where`), or a deep-path write `name.path value`,
+    /// `name[0] value`, `name[] value`, which may have a type too. Returns
+    /// `None`, with nothing consumed, for any other statement.
+    fn parse_target_binding(&mut self) -> ParseResult<Option<(Var, Value)>> {
+        let Some(name) = self.peek().cloned() else {
+            return Ok(None);
+        };
+        if !matches!(name.token_type, TokenType::Identifier(_)) {
+            return Ok(None);
+        }
+        let is_typed = self
+            .peek_n(1)
+            .is_some_and(|token| matches!(token.token_type, TokenType::Colon));
+        let has_path = self.peek_n(1).is_some_and(|token| {
+            matches!(token.token_type, TokenType::Dot | TokenType::LeftBracket)
+                && token.position == name.position + name.length
+        });
+        if !is_typed && !(has_path && !self.adjacent_path_is_standalone(&name)) {
+            return Ok(None);
+        }
+
+        let sym = Sym::String(self.expect_identifier()?);
+        let path = self.parse_deep_path_parts(name.position + name.length)?;
+        let declared = if self.check(&TokenType::Colon) {
+            self.next(); // consume ':'
+            let type_expr = self.parse_type_ref()?;
+            self.skip_newlines();
+            Some(type_expr)
+        } else {
+            None
+        };
+        let value = self.parse_value()?;
+        let value = self.apply_all_annotation_to_value(value, declared.as_ref())?;
+        let declared = match declared {
+            Some(type_expr) => Some(self.parse_typed_binding_where(type_expr)?),
+            None => None,
+        };
+        let var = Var {
+            sym,
+            deep_set: (!path.is_empty()).then(|| DeepPath::from_vec(path)),
+            deep_path: None,
+            meta: None,
+            type_annotation: declared.map(|type_expr| type_expr.to_string()),
+            src: None,
+        };
+        Ok(Some((var, value)))
     }
 
     /// Parse a qualified reference.
@@ -4890,6 +4629,7 @@ impl Parser {
         // Check if this is followed by a function call
         if self.check(&TokenType::LeftParen) {
             // This is a function call: ::ns::path/func(args)
+            self.reject_spaced_call()?;
             self.parse_function_call_with_function(ns_ref)
         } else {
             // This is just a reference: ::ns::path/func
@@ -5161,77 +4901,16 @@ impl Parser {
             return Err(self.error(suggestion));
         }
 
-        // Helper to check if the next token is immediately adjacent (no whitespace)
-        // This is used to distinguish a[0] (index access) from a [0] (variable assignment)
-        let is_adjacent = |ident: &Option<Token>, next: Option<&Token>| -> bool {
-            match (ident, next) {
-                (Some(id_tok), Some(next_tok)) => {
-                    id_tok.position + id_tok.length == next_tok.position
-                }
-                _ => false,
-            }
-        };
-
-        // Check for lambda function pattern: name (params) { body }
         if self.check(&TokenType::LeftParen) {
-            // Look ahead to see if this is a lambda function or regular function call
-            // Lambda: name (params) { body }
-            // Function call: name(args)
-
-            // Use lookahead to find the closing paren and check what follows
-            let mut paren_depth = 0;
-            let mut lookahead_index = 0;
-            let mut found_closing_paren = false;
-
-            while let Some(token) = self.peek_n(lookahead_index) {
-                match token.token_type {
-                    TokenType::LeftParen => paren_depth += 1,
-                    TokenType::RightParen => {
-                        paren_depth -= 1;
-                        if paren_depth == 0 {
-                            found_closing_paren = true;
-                            lookahead_index += 1;
-                            break;
-                        }
-                    }
-                    _ => {}
-                }
-                lookahead_index += 1;
-            }
-
-            // Check what comes after the closing paren (skipping newlines)
-            let mut is_lambda = false;
-            if found_closing_paren {
-                while let Some(token) = self.peek_n(lookahead_index) {
-                    if matches!(token.token_type, TokenType::Newline) {
-                        lookahead_index += 1;
-                    } else if matches!(token.token_type, TokenType::LeftBrace) {
-                        is_lambda = true;
-                        break;
-                    } else {
-                        break;
-                    }
-                }
-            }
-
-            if is_lambda {
-                // Parse as lambda function: name (params) { body }
-                // For now, treat as function call - lambda parsing can be added later
-                self.parse_function_call(name, ident_start)
-            } else {
-                // Parse as function call: name(args)
-                self.parse_function_call(name, ident_start)
-            }
-        } else if self.check(&TokenType::Dot)
-            || (self.check(&TokenType::LeftBracket) && is_adjacent(&ident_token, self.peek()))
-        {
-            // Property access: obj.prop or obj[0] or obj.prop[0].field
-            // Note: For brackets, only treat as index access if immediately adjacent (no whitespace)
-            // e.g., data[0] is index access, but data [0] is a separate vector literal
+            self.reject_spaced_call()?;
+            self.parse_function_call(name, ident_start)
+        } else if self.check(&TokenType::Dot) || self.at_adjacent(&TokenType::LeftBracket) {
+            // Property access: obj.prop, obj[0], obj.prop[0].field. A
+            // spaced bracket is a Vec of its own: data [0].
             self.parse_property_access(name, ident_start)
         } else {
             // Simple variable reference
-            let span_len = name.len();
+            let span_len = name.chars().count();
             let (line, col, pos) = ident_start;
             Ok(Value::Ref(Ref::Var(VarRef {
                 var: Var {
@@ -5260,76 +4939,7 @@ impl Parser {
         base_name: String,
         (start_line, start_column, start_position): (usize, usize, usize),
     ) -> ParseResult<Value> {
-        let mut deep_path_parts = Vec::new();
-
-        // Parse dot-separated property access chain and bracket indexing
-        loop {
-            if self.check(&TokenType::Dot) {
-                self.next(); // consume dot
-
-                // Expect identifier or keyword after dot
-                let property_name = match self.next() {
-                    Some(token) => {
-                        if let Some(name) = self.extract_property_name(&token.token_type) {
-                            name
-                        } else {
-                            return Err(self.error(&format!(
-                                "Expected identifier after dot, got {:?}",
-                                token.token_type
-                            )));
-                        }
-                    }
-                    None => return Err(self.error("Expected identifier after dot")),
-                };
-
-                deep_path_parts.push(DeepPathPart::Key(property_name));
-            } else if self.check(&TokenType::LeftBracket) {
-                self.next(); // consume [
-
-                if self.check(&TokenType::RightBracket) {
-                    self.next(); // consume ]
-                    deep_path_parts.push(DeepPathPart::Append);
-                } else {
-                    match self.next() {
-                        Some(token) => match &token.token_type {
-                            TokenType::Int(i) => {
-                                self.expect_token(&TokenType::RightBracket)?;
-                                let index = usize::try_from(*i)
-                                    .map_err(|_| self.error("Vector indices cannot be negative"))?;
-                                deep_path_parts.push(DeepPathPart::Index(index));
-                            }
-                            TokenType::Identifier(name) => {
-                                let var_name = name.clone();
-                                self.expect_token(&TokenType::RightBracket)?;
-                                deep_path_parts.push(DeepPathPart::DynamicIndex(var_name));
-                            }
-                            TokenType::String(s) => {
-                                let key = s.clone();
-                                self.expect_token(&TokenType::RightBracket)?;
-                                deep_path_parts.push(DeepPathPart::Key(key));
-                            }
-                            TokenType::Percent(n) => {
-                                let idx = if *n == 0 { 1 } else { *n };
-                                self.expect_token(&TokenType::RightBracket)?;
-                                deep_path_parts.push(DeepPathPart::DynamicIndex(format!(
-                                    "__placeholder_{}__",
-                                    idx
-                                )));
-                            }
-                            _ => {
-                                return Err(self.error(&format!(
-                                    "Expected integer, identifier, or string in brackets, got {:?}",
-                                    token.token_type
-                                )));
-                            }
-                        },
-                        None => return Err(self.error("Expected index or key in brackets")),
-                    };
-                }
-            } else {
-                break;
-            }
-        }
+        let deep_path_parts = self.parse_access_path()?;
 
         // Create a variable reference with deep path
         let deep_path = if deep_path_parts.is_empty() {
@@ -5352,85 +4962,23 @@ impl Parser {
                 start_line,
                 start_column,
                 start_position,
-                base_name.len(),
+                base_name.chars().count(),
             )),
         }));
 
         // Check if this is followed by a function call: obj.method(args)
         if self.check(&TokenType::LeftParen) {
+            self.reject_spaced_call()?;
             self.parse_function_call_with_function(var_ref)
         } else {
+            self.reject_spaced_index()?;
             Ok(var_ref)
         }
     }
 
     /// Parse access after `%` placeholder: %.field, %1.field, %[0] chains
     fn parse_placeholder_access(&mut self, arg_index: usize) -> ParseResult<Value> {
-        let mut deep_path_parts = Vec::new();
-
-        loop {
-            if self.check(&TokenType::Dot) {
-                self.next(); // consume dot
-                let property_name = match self.next() {
-                    Some(token) => {
-                        if let Some(name) = self.extract_property_name(&token.token_type) {
-                            name
-                        } else {
-                            return Err(self.error(&format!(
-                                "Expected identifier after dot in % access, got {:?}",
-                                token.token_type
-                            )));
-                        }
-                    }
-                    None => return Err(self.error("Expected identifier after dot in % access")),
-                };
-                deep_path_parts.push(DeepPathPart::Key(property_name));
-            } else if self.check(&TokenType::LeftBracket) {
-                self.next(); // consume [
-                if self.check(&TokenType::RightBracket) {
-                    self.next(); // consume ]
-                    deep_path_parts.push(DeepPathPart::Append);
-                } else {
-                    match self.next() {
-                        Some(token) => match &token.token_type {
-                            TokenType::Int(i) => {
-                                self.expect_token(&TokenType::RightBracket)?;
-                                let index = usize::try_from(*i)
-                                    .map_err(|_| self.error("Vector indices cannot be negative"))?;
-                                deep_path_parts.push(DeepPathPart::Index(index));
-                            }
-                            TokenType::Identifier(name) => {
-                                let var_name = name.clone();
-                                self.expect_token(&TokenType::RightBracket)?;
-                                deep_path_parts.push(DeepPathPart::DynamicIndex(var_name));
-                            }
-                            TokenType::String(s) => {
-                                let key = s.clone();
-                                self.expect_token(&TokenType::RightBracket)?;
-                                deep_path_parts.push(DeepPathPart::Key(key));
-                            }
-                            TokenType::Percent(n) => {
-                                let idx = if *n == 0 { 1 } else { *n };
-                                self.expect_token(&TokenType::RightBracket)?;
-                                deep_path_parts.push(DeepPathPart::DynamicIndex(format!(
-                                    "__placeholder_{}__",
-                                    idx
-                                )));
-                            }
-                            _ => {
-                                return Err(self.error(&format!(
-                                    "Expected integer, identifier, or string in %[] access, got {:?}",
-                                    token.token_type
-                                )));
-                            }
-                        },
-                        None => return Err(self.error("Expected index or key in %[] access")),
-                    }
-                }
-            } else {
-                break;
-            }
-        }
+        let deep_path_parts = self.parse_access_path()?;
 
         let deep_path = if deep_path_parts.is_empty() {
             None
@@ -5439,7 +4987,7 @@ impl Parser {
         };
 
         // Sentinel name encodes the 1-based arg index for multi-param support
-        let sentinel = format!("__placeholder_{}__", arg_index);
+        let sentinel = placeholder_marker(arg_index);
         Ok(Value::Ref(Ref::Var(VarRef {
             var: Var {
                 sym: Sym::String(sentinel),
@@ -5453,83 +5001,83 @@ impl Parser {
         })))
     }
 
-    /// Parse an optional deep path (for chained access like `[0]` or `.prop` after expressions)
-    fn parse_optional_deep_path(&mut self) -> ParseResult<Option<DeepPath>> {
-        let mut deep_path_parts = Vec::new();
-
+    /// Parse the access path at the current token, if there is one: `.field`,
+    /// `[0]`, `[name]`, `["key"]`, `[%]` and `[]`, in any number. A bracket
+    /// is part of the path only right after the token before it: `m.xs [1]`
+    /// is a path and then a Vec, in every context.
+    fn parse_access_path(&mut self) -> ParseResult<Vec<DeepPathPart>> {
+        let mut parts = Vec::new();
         loop {
             if self.check(&TokenType::Dot) {
                 self.next(); // consume dot
-
-                // Expect identifier after dot
-                let property_name = match self.next() {
-                    Some(token) => {
-                        if let Some(name) = self.extract_property_name(&token.token_type) {
-                            name
-                        } else {
-                            return Err(self.error(&format!(
-                                "Expected identifier after dot, got {:?}",
-                                token.token_type
-                            )));
-                        }
-                    }
-                    None => return Err(self.error("Expected identifier after dot")),
+                let Some(token) = self.next() else {
+                    return Err(self.error("Expected identifier after dot"));
                 };
-
-                deep_path_parts.push(DeepPathPart::Key(property_name));
-            } else if self.check(&TokenType::LeftBracket) {
+                // Keywords are field names too.
+                let Some(name) = self.extract_property_name(&token.token_type) else {
+                    return Err(self.error(&format!(
+                        "Expected identifier after dot, got {:?}",
+                        token.token_type
+                    )));
+                };
+                parts.push(DeepPathPart::Key(name));
+            } else if self.at_adjacent(&TokenType::LeftBracket) {
                 self.next(); // consume [
-
-                // Check for empty brackets (append syntax)
                 if self.check(&TokenType::RightBracket) {
                     self.next(); // consume ]
-                    deep_path_parts.push(DeepPathPart::Append);
-                } else {
-                    // Accept integer literal, identifier, or string for dynamic index access
-                    match self.next() {
-                        Some(token) => {
-                            match &token.token_type {
-                                TokenType::Int(i) => {
-                                    // Static integer index
-                                    self.expect_token(&TokenType::RightBracket)?;
-                                    let index = usize::try_from(*i).map_err(|_| {
-                                        self.error("Vector indices cannot be negative")
-                                    })?;
-                                    deep_path_parts.push(DeepPathPart::Index(index));
-                                }
-                                TokenType::Identifier(name) => {
-                                    // Dynamic index via variable reference
-                                    let var_name = name.clone();
-                                    self.expect_token(&TokenType::RightBracket)?;
-                                    deep_path_parts.push(DeepPathPart::DynamicIndex(var_name));
-                                }
-                                TokenType::String(s) => {
-                                    // String literal key (for map access like m["key"])
-                                    let key = s.clone();
-                                    self.expect_token(&TokenType::RightBracket)?;
-                                    deep_path_parts.push(DeepPathPart::Key(key));
-                                }
-                                _ => {
-                                    return Err(self.error(&format!(
-                                        "Expected integer, identifier, or string in brackets, got {:?}",
-                                        token.token_type
-                                    )));
-                                }
-                            }
-                        }
-                        None => return Err(self.error("Expected index or key in brackets")),
-                    };
+                    parts.push(DeepPathPart::Append);
+                    continue;
                 }
+                let Some(token) = self.next() else {
+                    return Err(self.error("Expected index or key in brackets"));
+                };
+                let part = match token.token_type {
+                    TokenType::Int(index) => {
+                        self.expect_token(&TokenType::RightBracket)?;
+                        let index = usize::try_from(index)
+                            .map_err(|_| self.error("Vector indices cannot be negative"))?;
+                        DeepPathPart::Index(index)
+                    }
+                    TokenType::Identifier(name) => {
+                        self.expect_token(&TokenType::RightBracket)?;
+                        DeepPathPart::DynamicIndex(name)
+                    }
+                    TokenType::String(key) => {
+                        self.expect_token(&TokenType::RightBracket)?;
+                        DeepPathPart::Key(key)
+                    }
+                    TokenType::Percent(n) => {
+                        self.expect_token(&TokenType::RightBracket)?;
+                        DeepPathPart::DynamicIndex(placeholder_marker(n.max(1)))
+                    }
+                    other => {
+                        return Err(self.error(&format!(
+                            "Expected integer, identifier, or string in brackets, got {:?}",
+                            other
+                        )));
+                    }
+                };
+                parts.push(part);
             } else {
-                break;
+                return Ok(parts);
             }
         }
+    }
 
-        if deep_path_parts.is_empty() {
-            Ok(None)
-        } else {
-            Ok(Some(DeepPath::from_vec(deep_path_parts)))
+    /// After a call's `)`: the path read from its result (`f(x)[0].name`),
+    /// and calls of what that gives (`make-adder(1)(5)`, `f(x).run(2)`).
+    fn parse_call_result(&mut self, call: FnCall) -> ParseResult<Value> {
+        let path = self.parse_access_path()?;
+        let call = Value::FnCall(FnCall {
+            result_path: (!path.is_empty()).then(|| DeepPath::from_vec(path)),
+            ..call
+        });
+        if self.check(&TokenType::LeftParen) {
+            self.reject_spaced_call()?;
+            return self.nested(|parser| parser.parse_function_call_with_function(call));
         }
+        self.reject_spaced_index()?;
+        Ok(call)
     }
 
     /// Parse a function call.
@@ -5620,15 +5168,12 @@ impl Parser {
             )
         });
 
-        // Check for result path access: fn()[0] or fn().prop
-        let result_path = self.parse_optional_deep_path()?;
-
-        Ok(Value::FnCall(FnCall {
+        self.parse_call_result(FnCall {
             function: Box::new(function_value),
             args,
-            result_path,
+            result_path: None,
             src,
-        }))
+        })
     }
 
     /// `start` is the function name's line, column and position.
@@ -5735,7 +5280,7 @@ impl Parser {
             start_line,
             start_column,
             start_position,
-            function_name.len(), // Length of the function name
+            function_name.chars().count(), // Length of the function name
         ));
 
         // The callee reference spans the name too, so an unresolved name
@@ -5752,15 +5297,12 @@ impl Parser {
             src: src.clone(),
         })));
 
-        // Check for result path access: fn()[0] or fn().prop
-        let result_path = self.parse_optional_deep_path()?;
-
-        Ok(Value::FnCall(FnCall {
+        self.parse_call_result(FnCall {
             function,
             args,
-            result_path,
+            result_path: None,
             src,
-        }))
+        })
     }
 
     /// Parse a flow or parenthesized expression.
@@ -5772,20 +5314,26 @@ impl Parser {
             return self.parse_lambda_function();
         }
 
-        // Check if this is a flow or just parenthesized expression
+        // Check if this is a flow or just parenthesized expression. Either
+        // may span lines, like a call's arguments.
+        self.skip_newlines();
         let expr = self.parse_value()?;
+        self.skip_newlines();
 
         if self.check(&TokenType::Comma) {
             // This is a flow with multiple expressions
-            let mut expressions = vec![expr];
+            let mut expressions = vec![self.isolate_lone_reference(expr)];
 
             while self.check(&TokenType::Comma) {
                 self.next(); // consume comma
+                self.skip_newlines();
                 // Trailing comma: if next token is ), stop
                 if self.check(&TokenType::RightParen) {
                     break;
                 }
-                expressions.push(self.parse_value()?);
+                let expr = self.parse_value()?;
+                expressions.push(self.isolate_lone_reference(expr));
+                self.skip_newlines();
             }
 
             self.expect_token(&TokenType::RightParen)?;
@@ -6191,11 +5739,7 @@ impl Parser {
             // Check if this looks like a variable assignment (identifier followed by a value)
             // Be more conservative - only detect clear assignment patterns
             let is_var_assignment = if let Some(token) = self.peek().cloned() {
-                if let TokenType::Identifier(var_name) = &token.token_type {
-                    // Columns count characters, as does the name's width.
-                    let var_name_len = var_name.chars().count();
-                    let var_column = token.column;
-
+                if matches!(token.token_type, TokenType::Identifier(_)) {
                     // Look ahead to see what follows the identifier, skipping newlines
                     let mut lookahead_index = 1;
                     let mut next_non_newline_token = None;
@@ -6212,9 +5756,12 @@ impl Parser {
 
                     // A name alone on its line is a statement of its own:
                     // the next line doesn't supply its value. The exception
-                    // is a definition whose `meta` starts the next line.
+                    // is a definition whose `meta` starts the next line. (A
+                    // block comment may put the value on another line of the
+                    // file without ending this one.)
+                    let on_a_later_line = lookahead_index > 1;
                     let value_is_on_a_later_line = next_non_newline_token.is_some_and(|next| {
-                        next.line != token.line
+                        on_a_later_line
                             && !matches!(&next.token_type, TokenType::Identifier(s) if s == "meta")
                     });
                     if value_is_on_a_later_line {
@@ -6229,7 +5776,7 @@ impl Parser {
                                 // read from deep assignment by what follows the
                                 // complete path.
                                 let has_whitespace =
-                                    next_token.column > var_column + var_name_len as u32;
+                                    next_token.position > token.position + token.length;
                                 has_whitespace || !self.adjacent_path_is_standalone(&token)
                             }
                             TokenType::String(_) => true, // identifier "string"
@@ -6259,7 +5806,7 @@ impl Parser {
                             // `name`. The next line is a new statement, so it
                             // can't turn this into a call or a path.
                             TokenType::Identifier(_)
-                                if next_token.line == token.line
+                                if !on_a_later_line
                                     && self.peek_n(lookahead_index + 1).is_none_or(|after| {
                                         matches!(after.token_type, TokenType::Newline)
                                     }) =>
@@ -6291,8 +5838,8 @@ impl Parser {
                                     //   e.g., b0 data [0] -> two expressions: b0 (reference), data (reference), [0] (vector)
                                     if matches!(third_token.token_type, TokenType::LeftBracket) {
                                         // Check whitespace between second identifier and bracket
-                                        let has_whitespace = third_token.column
-                                            > next_token.column + next_token.length as u32;
+                                        let has_whitespace = third_token.position
+                                            > next_token.position + next_token.length;
                                         // If NO whitespace: data[0] is index access, so this IS an assignment
                                         // If whitespace: data [0] are separate, so NOT an assignment
                                         !has_whitespace // Assignment if no whitespace (index access pattern)
@@ -6313,8 +5860,8 @@ impl Parser {
                             // the parenthesized value (a lambda `(x) { … }`, a flow,
                             // or a tuple) to `name`, as it does at top level.
                             TokenType::LeftParen => {
-                                next_token.line == token.line
-                                    && next_token.column > var_column + var_name_len as u32
+                                !on_a_later_line
+                                    && next_token.position > token.position + token.length
                             }
                             _ => false,
                         }
@@ -6435,153 +5982,43 @@ impl Parser {
         let result_modifier = None;
 
         let mut expressions = Vec::new();
+        let mut aliases = Vec::new();
 
         // Parse flow body
         if self.check(&TokenType::LeftParen) {
-            // Parenthesized flow: serial(expr1, expr2)
+            // Parenthesized flow: serial(expr1, expr2). It may span lines,
+            // like a call's arguments.
             self.next(); // consume "("
+            self.skip_newlines();
             while !self.check(&TokenType::RightParen) {
-                expressions.push(self.parse_value()?);
+                let expr = self.parse_value()?;
+                expressions.push(self.isolate_lone_reference(expr));
+                self.skip_newlines();
                 if !self.check(&TokenType::Comma) {
                     break;
                 }
                 self.next(); // consume comma
+                self.skip_newlines();
             }
             self.expect_token(&TokenType::RightParen)?;
         } else if self.check(&TokenType::LeftBrace) {
-            // Braced flow for conditionals: cond { condition => result }
+            // Braced flow: statements, or the arms of a conditional
             self.next(); // consume "{"
-
-            // Skip newlines after opening brace
-            while self.check(&TokenType::Newline) {
-                self.next();
-            }
-
+            self.skip_newlines();
             while !self.check(&TokenType::RightBrace) {
-                // Skip newlines before condition
-                while self.check(&TokenType::Newline) {
-                    self.next();
+                if matches!(flow_type, FlowType::Serial | FlowType::Parallel) {
+                    self.parse_block_statement(&mut expressions, &mut aliases)?;
+                    continue;
                 }
-
-                // Check for closing brace after skipping newlines
-                if self.check(&TokenType::RightBrace) {
-                    break;
-                }
-
-                // Typed binding statement: `name: Type value` (same form as
-                // function bodies). Unambiguous: identifier-colon is not a
-                // valid expression or condition start.
                 self.reject_stray_where()?;
-                if let Some(tok) = self.peek()
-                    && matches!(tok.token_type, TokenType::Identifier(_))
-                    && self
-                        .peek_n(1)
-                        .is_some_and(|t| matches!(t.token_type, TokenType::Colon))
-                {
-                    let name = self.expect_identifier()?;
-                    self.next(); // consume ':'
-                    let type_expr = self.parse_type_ref()?;
-                    while self.check(&TokenType::Newline) {
-                        self.next();
-                    }
-                    let value = self.parse_value()?;
-                    let value = self.apply_all_annotation_to_value(value, Some(&type_expr))?;
-                    let type_expr = self.parse_typed_binding_where(type_expr)?;
-                    let var = Var {
-                        sym: Sym::String(name),
-                        deep_set: None,
-                        deep_path: None,
-                        meta: None,
-                        type_annotation: Some(type_expr.to_string()),
-                        src: None,
-                    };
-                    expressions.push(Value::Ref(Ref::Var(VarRef { var, src: None })));
-                    expressions.push(value);
-                    while self.check(&TokenType::Newline) {
-                        self.next();
-                    }
-                    if self.check(&TokenType::Comma) {
-                        self.next();
-                    }
-                    continue;
-                }
-
-                if matches!(flow_type, FlowType::Serial | FlowType::Parallel)
-                    && self.at_spaced_paren_binding()
-                {
-                    self.parse_spaced_paren_binding(&mut expressions)?;
-                    while self.check(&TokenType::Newline) {
-                        self.next();
-                    }
-                    if self.check(&TokenType::Comma) {
-                        self.next();
-                    }
-                    continue;
-                }
-
-                // Parse conditional branch: condition => result OR => result (default) OR _ => result (default)
-                let is_default = self.check(&TokenType::Arrow)
-                    || (self.check(&TokenType::Underscore)
-                        && matches!(
-                            self.peek_n(1).map(|t| &t.token_type),
-                            Some(TokenType::Arrow)
-                        ));
-                let (condition, has_arrow) = if is_default {
-                    if self.check(&TokenType::Underscore) {
-                        self.next(); // consume "_"
-                    }
-                    // Default branch: => { result }
-                    (Value::Val(Val::Bool(true), None), true)
-                } else {
-                    // Regular branch: condition => result
-                    let cond = self.parse_value()?;
-                    let has_arrow = self.check(&TokenType::Arrow);
-                    (cond, has_arrow)
-                };
-
-                if has_arrow {
-                    self.next(); // consume "=>"
-
-                    // Parse result with optional branch name
-                    let (branch_name, result) = self.parse_conditional_result()?;
-
-                    // Create conditional value
-                    expressions.push(Value::Cond(
-                        branch_name,
-                        Box::new(condition),
-                        Flow {
-                            flow_type: FlowType::Serial,
-                            expressions: vec![result],
-                            result_modifier: None,
-                            src: None,
-                            aliases: vec![],
-                        },
-                    ));
-                } else {
-                    expressions.push(condition);
-                }
-
-                // Skip newlines after result/condition
-                while self.check(&TokenType::Newline) {
-                    self.next();
-                }
-
-                // Check if we're at the end of the flow
-                if self.check(&TokenType::RightBrace) {
-                    break;
-                }
+                expressions.push(self.parse_cond_arm(&flow_type)?);
 
                 // Handle optional comma between branches
+                self.skip_newlines();
                 if self.check(&TokenType::Comma) {
                     self.next(); // consume comma
-
-                    // Skip newlines after comma
-                    while self.check(&TokenType::Newline) {
-                        self.next();
-                    }
+                    self.skip_newlines();
                 }
-
-                // Continue to next branch (no break unless we see closing brace)
             }
             self.expect_token(&TokenType::RightBrace)?;
         } else {
@@ -6594,7 +6031,7 @@ impl Parser {
             expressions,
             result_modifier,
             src: None,
-            aliases: vec![],
+            aliases,
         }))
     }
 
@@ -6619,7 +6056,6 @@ impl Parser {
             (Some(name), Some(paren)) => {
                 matches!(name.token_type, TokenType::Identifier(_))
                     && matches!(paren.token_type, TokenType::LeftParen)
-                    && paren.line == name.line
                     && paren.position > name.position + name.length
             }
             _ => false,
@@ -6861,6 +6297,101 @@ impl Parser {
         } else {
             false
         }
+    }
+
+    /// Whether the next token is a `token_type` directly after the last one
+    /// read, with no space or comment between them.
+    fn at_adjacent(&self, token_type: &TokenType) -> bool {
+        self.check(token_type)
+            && self
+                .token_index
+                .checked_sub(1)
+                .and_then(|last| self.tokens.get(last))
+                .zip(self.peek())
+                .is_some_and(|(last, next)| {
+                    !matches!(last.token_type, TokenType::Newline)
+                        && last.position + last.length == next.position
+                })
+    }
+
+    /// `name (…)` in a value position. A space before `(` never calls, and
+    /// no value starts after a reference on its line, so this is a call
+    /// written with a space. The current token is the `(`.
+    fn reject_spaced_call(&mut self) -> ParseResult<()> {
+        if self.at_adjacent(&TokenType::LeftParen) {
+            return Ok(());
+        }
+        Err(self
+            .unavoidable("A space before `(` never calls. Remove the space to call the function"))
+    }
+
+    /// `m.xs [0]` or `f(x) [0]` in a value position: a space before `[`
+    /// never indexes. What follows is a Vec of its own, which nothing on
+    /// this line would read, unless it is the pattern of the next `match`
+    /// arm. The current token is the one after the path or call.
+    fn reject_spaced_index(&mut self) -> ParseResult<()> {
+        let index_like = self.check(&TokenType::LeftBracket)
+            && self.peek_n(1).is_some_and(|token| {
+                matches!(
+                    token.token_type,
+                    TokenType::Int(_)
+                        | TokenType::Identifier(_)
+                        | TokenType::String(_)
+                        | TokenType::Percent(_)
+                )
+            })
+            && self
+                .peek_n(2)
+                .is_some_and(|token| matches!(token.token_type, TokenType::RightBracket));
+        let mut after = 3;
+        while self
+            .peek_n(after)
+            .is_some_and(|token| matches!(token.token_type, TokenType::Newline))
+        {
+            after += 1;
+        }
+        let is_pattern = self
+            .peek_n(after)
+            .is_some_and(|token| matches!(token.token_type, TokenType::Arrow | TokenType::Pipe));
+        if !index_like || is_pattern {
+            return Ok(());
+        }
+        Err(self.unavoidable(
+            "A space before `[` never indexes. Remove the space to read an index, or start the Vec on a line of its own",
+        ))
+    }
+
+    /// After a parenthesized value: a `(` that touches a lambda calls it, as
+    /// in `(x) { add(x, 1) }(5)`. The two used to split into two statements.
+    fn parse_lambda_call(&mut self, value: Value) -> ParseResult<Value> {
+        if matches!(value, Value::Lambda(_)) && self.at_adjacent(&TokenType::LeftParen) {
+            return self.nested(|parser| parser.parse_function_call_with_function(value));
+        }
+        self.reject_literal_access()?;
+        Ok(value)
+    }
+
+    /// `[10, 20][1]`, `"abc"[1]`, `do { f }(x)` and `(f)(x)`: only a name or a
+    /// call can be indexed, and only those and a lambda can be called.
+    /// Splitting these into two values bound the first and dropped the second.
+    /// The current token is the one after the value.
+    fn reject_literal_access(&mut self) -> ParseResult<()> {
+        let message = if self.at_adjacent(&TokenType::LeftBracket) {
+            "Only a name or a call can be indexed. Bind this value to a name first, then index the name"
+        } else if self.at_adjacent(&TokenType::LeftParen) {
+            "Only a name, a call or a lambda can be called. Bind this value to a name first, then call the name"
+        } else {
+            return Ok(());
+        };
+        Err(self.unavoidable(message))
+    }
+
+    /// An error at the current token that no other reading of the source
+    /// avoids, so a fallback parse can't hide it.
+    fn unavoidable(&mut self, message: &str) -> ParseError {
+        let error = self.error(message);
+        self.unavoidable_error = Some(error.clone());
+        error
     }
 
     fn skip_newlines(&mut self) {
@@ -7297,7 +6828,9 @@ impl Parser {
                 .is_some_and(|t| matches!(t.token_type, TokenType::Colon))
         });
         let Some(name) = name else {
-            if args.iter().any(|arg| arg.name.is_some()) {
+            // Every argument after a named one is named, so the last one
+            // tells for all of them.
+            if args.last().is_some_and(|arg| arg.name.is_some()) {
                 return Err(self.error_at(
                     &token,
                     "A positional argument can't follow a named argument",
@@ -7341,7 +6874,10 @@ impl Parser {
             }
         } else {
             // If no current token, we're at EOF - use the end of source position
-            let source_len = self.source_content.as_ref().map(|s| s.len()).unwrap_or(0);
+            let source_len = self
+                .source_content
+                .as_ref()
+                .map_or(0, |source| source.chars().count());
             let (line, column) = if let Some(source) = &self.source_content {
                 // Calculate line and column at EOF
                 let mut line = 1;
@@ -7706,21 +7242,40 @@ mod tests;
 
 // Placeholder lambda helpers for `%` desugaring
 
-/// Check if a Value AST tree contains any placeholder nodes (% or %N)
-fn deep_path_has_placeholder_node(dp: &DeepPath) -> bool {
-    match dp {
-        DeepPath::DynamicIndex(s) => s.starts_with("__placeholder_"),
-        DeepPath::Chain(a, b) => {
-            deep_path_has_placeholder_node(a) || deep_path_has_placeholder_node(b)
+/// The marker name of a `%` that starts a path (`%2.name`) or is an index
+/// (`xs[%2]`), where the AST has a name and not a value.
+fn placeholder_marker(n: usize) -> String {
+    format!("__placeholder_{n}__")
+}
+
+/// The 1-based index of the `%` a marker name stands for.
+fn marker_index(name: &str) -> Option<usize> {
+    name.strip_prefix("__placeholder_")?
+        .strip_suffix("__")?
+        .parse()
+        .ok()
+}
+
+/// The 1-based index of each `%` in a path.
+pub(crate) fn placeholders_in_path(path: &DeepPath) -> Vec<usize> {
+    match path {
+        DeepPath::DynamicIndex(name) => marker_index(name).into_iter().collect(),
+        DeepPath::Chain(first, rest) => {
+            let mut found = placeholders_in_path(first);
+            found.extend(placeholders_in_path(rest));
+            found
         }
-        _ => false,
+        _ => Vec::new(),
     }
 }
 
-fn deep_path_has_placeholder(var: &Var) -> bool {
-    var.deep_path
-        .as_ref()
-        .is_some_and(deep_path_has_placeholder_node)
+/// The 1-based index of each `%` in a reference: its name and its path.
+pub(crate) fn placeholders_in_ref(var: &Var) -> Vec<usize> {
+    let mut found: Vec<usize> = marker_index(var.sym.name()).into_iter().collect();
+    for path in var.deep_path.iter().chain(&var.deep_set) {
+        found.extend(placeholders_in_path(path));
+    }
+    found
 }
 
 fn val_contains_placeholder(v: &Val) -> bool {
@@ -7735,16 +7290,19 @@ fn val_contains_placeholder(v: &Val) -> bool {
     }
 }
 
+/// Check if a Value AST tree contains any placeholder nodes (% or %N)
 pub(crate) fn contains_placeholder(value: &Value) -> bool {
     match value {
         Value::Placeholder(_) => true,
         Value::Val(v, _) => val_contains_placeholder(v),
-        Value::Ref(Ref::Var(vr)) => {
-            vr.var.sym.name().starts_with("__placeholder_") || deep_path_has_placeholder(&vr.var)
-        }
+        Value::Ref(Ref::Var(vr)) => !placeholders_in_ref(&vr.var).is_empty(),
         Value::FnCall(call) => {
             contains_placeholder(&call.function)
                 || call.args.iter().any(|arg| contains_placeholder(&arg.value))
+                || call
+                    .result_path
+                    .as_ref()
+                    .is_some_and(|path| !placeholders_in_path(path).is_empty())
         }
         Value::Flow(flow) => flow.expressions.iter().any(contains_placeholder),
         Value::Cond(_, cond, flow) => {
@@ -7762,8 +7320,12 @@ pub(crate) fn contains_placeholder(value: &Value) -> bool {
                 || m.arms.iter().any(|arm| contains_placeholder(&arm.body))
         }
         Value::MatchArm(arm) => contains_placeholder(&arm.body),
-        Value::MapWithSpread { spread_entries, .. } => {
-            spread_entries.iter().any(|(_, v)| contains_placeholder(v))
+        Value::MapWithSpread {
+            base_entries,
+            spread_entries,
+        } => {
+            base_entries.values().any(val_contains_placeholder)
+                || spread_entries.iter().any(|(_, v)| contains_placeholder(v))
         }
         _ => false,
     }
@@ -7857,26 +7419,6 @@ fn is_placeholder_param(name: &str) -> bool {
         .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
 }
 
-fn deep_path_max_placeholder_node(dp: &DeepPath) -> usize {
-    match dp {
-        DeepPath::DynamicIndex(s) => s
-            .strip_prefix("__placeholder_")
-            .and_then(|r| r.strip_suffix("__"))
-            .and_then(|n| n.parse::<usize>().ok())
-            .unwrap_or(0),
-        DeepPath::Chain(a, b) => {
-            deep_path_max_placeholder_node(a).max(deep_path_max_placeholder_node(b))
-        }
-        _ => 0,
-    }
-}
-
-fn deep_path_max_placeholder(var: &Var) -> usize {
-    var.deep_path
-        .as_ref()
-        .map_or(0, deep_path_max_placeholder_node)
-}
-
 fn val_max_placeholder_index(v: &Val) -> usize {
     match v {
         Val::Box(b) => b
@@ -7894,29 +7436,13 @@ pub(crate) fn max_placeholder_index(value: &Value) -> usize {
     match value {
         Value::Placeholder(n) => *n,
         Value::Val(v, _) => val_max_placeholder_index(v),
-        Value::Ref(Ref::Var(vr)) => {
-            let name_max = {
-                let name = vr.var.sym.name();
-                if let Some(rest) = name.strip_prefix("__placeholder_") {
-                    rest.strip_suffix("__")
-                        .and_then(|s| s.parse::<usize>().ok())
-                        .unwrap_or(0)
-                } else {
-                    0
-                }
-            };
-            name_max.max(deep_path_max_placeholder(&vr.var))
-        }
-        Value::FnCall(call) => {
-            let fn_max = max_placeholder_index(&call.function);
-            let args_max = call
-                .args
-                .iter()
-                .map(|arg| max_placeholder_index(&arg.value))
-                .max()
-                .unwrap_or(0);
-            fn_max.max(args_max)
-        }
+        Value::Ref(Ref::Var(vr)) => placeholders_in_ref(&vr.var).into_iter().max().unwrap_or(0),
+        Value::FnCall(call) => call
+            .args
+            .iter()
+            .map(|arg| max_placeholder_index(&arg.value))
+            .chain(call.result_path.iter().flat_map(placeholders_in_path))
+            .fold(max_placeholder_index(&call.function), usize::max),
         Value::Flow(flow) => flow
             .expressions
             .iter()
@@ -7961,35 +7487,35 @@ pub(crate) fn max_placeholder_index(value: &Value) -> usize {
             val_max.max(arms_max)
         }
         Value::MatchArm(arm) => max_placeholder_index(&arm.body),
-        Value::MapWithSpread { spread_entries, .. } => spread_entries
-            .iter()
-            .map(|(_, v)| max_placeholder_index(v))
+        Value::MapWithSpread {
+            base_entries,
+            spread_entries,
+        } => base_entries
+            .values()
+            .map(val_max_placeholder_index)
+            .chain(spread_entries.iter().map(|(_, v)| max_placeholder_index(v)))
             .max()
             .unwrap_or(0),
         _ => 0,
     }
 }
 
-fn replace_deep_path_node(dp: DeepPath) -> DeepPath {
-    match dp {
-        DeepPath::DynamicIndex(ref s) if s.starts_with("__placeholder_") => {
-            let n = s
-                .strip_prefix("__placeholder_")
-                .and_then(|r| r.strip_suffix("__"))
-                .and_then(|n| n.parse::<usize>().ok())
-                .unwrap_or(1);
-            DeepPath::DynamicIndex(format!("__{}", n - 1))
+/// The name of the lambda parameter that the 1-based placeholder `n` reads.
+fn placeholder_param(n: usize) -> String {
+    format!("__{}", n.max(1) - 1)
+}
+
+fn replace_path_placeholders(path: DeepPath) -> DeepPath {
+    match path {
+        DeepPath::DynamicIndex(name) => {
+            DeepPath::DynamicIndex(marker_index(&name).map_or(name, placeholder_param))
         }
         DeepPath::Chain(a, b) => DeepPath::Chain(
-            Box::new(replace_deep_path_node(*a)),
-            Box::new(replace_deep_path_node(*b)),
+            Box::new(replace_path_placeholders(*a)),
+            Box::new(replace_path_placeholders(*b)),
         ),
         other => other,
     }
-}
-
-fn replace_deep_path_placeholders(deep_path: Option<DeepPath>) -> Option<DeepPath> {
-    deep_path.map(replace_deep_path_node)
 }
 
 fn val_replace_placeholders(v: Val) -> Val {
@@ -8025,7 +7551,7 @@ pub(crate) fn replace_placeholders(value: Value) -> Value {
     match value {
         Value::Val(v, ty) => Value::Val(val_replace_placeholders(v), ty),
         Value::Placeholder(n) => {
-            let var_name = format!("__{}", n - 1);
+            let var_name = placeholder_param(n);
             Value::Ref(Ref::Var(VarRef {
                 var: Var {
                     sym: Sym::String(var_name),
@@ -8038,33 +7564,13 @@ pub(crate) fn replace_placeholders(value: Value) -> Value {
                 src: None,
             }))
         }
-        Value::Ref(Ref::Var(vr))
-            if vr.var.sym.name().starts_with("__placeholder_")
-                || deep_path_has_placeholder(&vr.var) =>
-        {
-            let (new_sym, deep_set) = if vr.var.sym.name().starts_with("__placeholder_") {
-                let name = vr.var.sym.name().to_string();
-                let n = name
-                    .strip_prefix("__placeholder_")
-                    .and_then(|s| s.strip_suffix("__"))
-                    .and_then(|s| s.parse::<usize>().ok())
-                    .unwrap_or(1);
-                (Sym::String(format!("__{}", n - 1)), vr.var.deep_set)
-            } else {
-                (vr.var.sym, vr.var.deep_set)
-            };
-            let new_deep_path = replace_deep_path_placeholders(vr.var.deep_path);
-            Value::Ref(Ref::Var(VarRef {
-                var: Var {
-                    sym: new_sym,
-                    deep_set,
-                    deep_path: new_deep_path,
-                    meta: None,
-                    type_annotation: None,
-                    src: None,
-                },
-                src: None,
-            }))
+        Value::Ref(Ref::Var(mut vr)) if !placeholders_in_ref(&vr.var).is_empty() => {
+            if let Some(n) = marker_index(vr.var.sym.name()) {
+                vr.var.sym = Sym::String(placeholder_param(n));
+            }
+            vr.var.deep_path = vr.var.deep_path.map(replace_path_placeholders);
+            vr.var.deep_set = vr.var.deep_set.map(replace_path_placeholders);
+            Value::Ref(Ref::Var(vr))
         }
         Value::FnCall(mut call) => {
             call.function = Box::new(replace_placeholders(*call.function));
@@ -8076,6 +7582,7 @@ pub(crate) fn replace_placeholders(value: Value) -> Value {
                     arg
                 })
                 .collect();
+            call.result_path = call.result_path.map(replace_path_placeholders);
             Value::FnCall(call)
         }
         Value::Flow(mut flow) => {
@@ -8140,91 +7647,64 @@ pub(crate) fn replace_placeholders(value: Value) -> Value {
         }
         Value::MapWithSpread {
             base_entries,
-            mut spread_entries,
-        } => {
-            spread_entries = spread_entries
+            spread_entries,
+        } => Value::MapWithSpread {
+            base_entries: base_entries
+                .into_iter()
+                .map(|(key, v)| (key, val_replace_placeholders(v)))
+                .collect(),
+            spread_entries: spread_entries
                 .into_iter()
                 .map(|(idx, v)| (idx, replace_placeholders(v)))
-                .collect();
-            Value::MapWithSpread {
-                base_entries,
-                spread_entries,
-            }
-        }
+                .collect(),
+        },
         other => other,
     }
 }
 
-/// Create a lambda from an expression containing placeholders.
-/// Used by `%(expr)` explicit lambda boundary syntax.
-/// Unlike `wrap_placeholder_arg`, this wraps unconditionally (even bare `%`).
+/// The lambda `%(expr)` writes. It is a lambda even when `expr` is a bare
+/// `%`, or has no `%` at all: then it takes no parameters, like `() { expr }`,
+/// and ignores what a callback is given.
 fn force_wrap_placeholder(value: Value) -> Value {
-    if contains_placeholder(&value) {
-        let max_idx = max_placeholder_index(&value);
-        let arity = max_idx.max(1);
-        let replaced = replace_placeholders(value);
-        let args: Vec<FnArg> = (0..arity)
-            .map(|i| FnArg {
-                var: Var {
-                    sym: Sym::String(format!("__{}", i)),
-                    deep_set: None,
-                    deep_path: None,
-                    meta: None,
-                    type_annotation: None,
-                    src: None,
-                },
-                lazy: false,
-                type_annotation: None,
-            })
-            .collect();
-        Value::Lambda(Lambda {
-            args: FnArgs {
-                args,
-                variadic: false,
-            },
-            body: Box::new(replaced),
-            flow_type: None,
-            return_type: None,
-        })
-    } else {
-        value
-    }
+    let arity = max_placeholder_index(&value);
+    placeholder_lambda(value, arity)
 }
+
 /// If a function call argument contains placeholder(s), wrap it in a lambda.
 /// Bare placeholders (just `%` or `%N`) are left unwrapped so they propagate
 /// to be wrapped at the enclosing call boundary.
 pub(crate) fn wrap_placeholder_arg(value: Value) -> Value {
-    if matches!(&value, Value::Placeholder(_)) {
+    if matches!(value, Value::Placeholder(_)) || !contains_placeholder(&value) {
         return value;
     }
-    if contains_placeholder(&value) {
-        let max_idx = max_placeholder_index(&value);
-        let arity = max_idx.max(1); // at least 1 param
-        let replaced = replace_placeholders(value);
-        let args: Vec<FnArg> = (0..arity)
-            .map(|i| FnArg {
-                var: Var {
-                    sym: Sym::String(format!("__{}", i)),
-                    deep_set: None,
-                    deep_path: None,
-                    meta: None,
-                    type_annotation: None,
-                    src: None,
-                },
-                lazy: false,
+    let arity = max_placeholder_index(&value).max(1);
+    placeholder_lambda(value, arity)
+}
+
+/// A lambda of `arity` parameters whose body is `value`, with each `%`
+/// reading its parameter.
+fn placeholder_lambda(value: Value, arity: usize) -> Value {
+    let args = (0..arity)
+        .map(|i| FnArg {
+            var: Var {
+                sym: Sym::String(placeholder_param(i + 1)),
+                deep_set: None,
+                deep_path: None,
+                meta: None,
                 type_annotation: None,
-            })
-            .collect();
-        Value::Lambda(Lambda {
-            args: FnArgs {
-                args,
-                variadic: false,
+                src: None,
             },
-            body: Box::new(replaced),
-            flow_type: None,
-            return_type: None,
+            lazy: false,
+            type_annotation: None,
         })
-    } else {
-        value
-    }
+        .collect();
+    Value::Lambda(Lambda {
+        args: FnArgs {
+            args,
+            variadic: false,
+        },
+        body: Box::new(replace_placeholders(value)),
+        flow_type: None,
+        return_type: None,
+    })
 }

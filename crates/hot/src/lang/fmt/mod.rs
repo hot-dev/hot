@@ -28,6 +28,7 @@ mod tests;
 
 use crate::lang::ast::Program;
 use crate::lang::lexer::{Lexer, Token};
+use ahash::AHashMap;
 use std::sync::LazyLock;
 
 /// Format Hot source code. Returns the formatted text, or an error message
@@ -211,16 +212,10 @@ static POSITIONAL_NAME: LazyLock<regex::Regex> = LazyLock::new(|| {
 /// and its line and column.
 fn normalized_tree(program: &Program) -> (String, Vec<(usize, usize, usize)>) {
     let debug = format!("{program:?}");
-    let mut names: Vec<String> = Vec::new();
+    let mut names: AHashMap<String, usize> = AHashMap::new();
     let debug = POSITIONAL_NAME.replace_all(&debug, |caps: &regex::Captures| {
-        let name = caps[0].to_string();
-        let n = names
-            .iter()
-            .position(|seen| *seen == name)
-            .unwrap_or_else(|| {
-                names.push(name);
-                names.len() - 1
-            });
+        let next = names.len();
+        let n = *names.entry(caps[0].to_string()).or_insert(next);
         let prefix = caps
             .get(1)
             .or_else(|| caps.get(2))

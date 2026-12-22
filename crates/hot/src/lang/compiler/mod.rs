@@ -28,6 +28,7 @@ pub mod local_names;
 mod named_args;
 mod namespace_order;
 pub mod placeholder_lowering;
+mod reads;
 pub mod refinements;
 pub mod resolver;
 mod type_aliases;
@@ -69,6 +70,54 @@ fn collect_dynamic_index_vars<'a>(path: &'a crate::lang::ast::DeepPath, out: &mu
         }
         _ => {}
     }
+}
+
+/// Where `extension` reads a name that the program it extends doesn't bind.
+/// `merged` holds the declarations of both.
+fn reads_of_new_names(merged: &Program, extension: &Program) -> Vec<crate::lang::ast::Source> {
+    let mut found = Vec::new();
+    for (ns_path, namespace) in &extension.namespaces {
+        let bound_before: AHashSet<&str> = merged
+            .namespaces
+            .get(ns_path)
+            .into_iter()
+            .flat_map(|merged| merged.scope.vars.keys())
+            .filter(|var| !namespace.scope.vars.contains_key(*var))
+            .map(|var| var.sym.name())
+            .collect();
+        for value in namespace.scope.vars.values() {
+            reads::free_reads(value, &mut |read| {
+                if let reads::Read::Name(name, Some(source)) = read
+                    && !bound_before.contains(name)
+                {
+                    found.push(source.clone());
+                }
+            });
+        }
+    }
+    found
+}
+
+/// How many names were bound when a branch started (see
+/// `Compiler::enter_branch_scope`).
+struct BranchScope {
+    local_names: usize,
+    enclosing_bindings: usize,
+}
+
+/// The variables that index `path`: `i` in `f(x)[i]`.
+fn path_index_vars(path: &Option<crate::lang::ast::DeepPath>) -> impl Iterator<Item = &str> {
+    let mut names = Vec::new();
+    if let Some(path) = path {
+        collect_dynamic_index_vars(path, &mut names);
+    }
+    names.into_iter()
+}
+
+/// The variables that index `var`'s path, whichever side of a binding it is
+/// on: a write target can hold it as `deep_set` or as `deep_path`.
+fn var_path_index_vars(var: &Var) -> impl Iterator<Item = &str> {
+    path_index_vars(&var.deep_path).chain(path_index_vars(&var.deep_set))
 }
 
 /// Which of `args` are declared `Result`, if any is: such a parameter
@@ -163,6 +212,9 @@ pub struct Compiler {
     namespace_to_file: AHashMap<String, std::path::PathBuf>,
     /// Current source location for instruction tracking
     current_source_location: Option<crate::lang::bytecode::SourceLocation>,
+    /// The code and place of the emission error being returned, if what
+    /// raised it knew them (see `error_at`).
+    error_location: Option<(&'static str, crate::lang::errors::ErrorLocation)>,
     /// Collected call-lib validation errors
     call_lib_errors: Vec<String>,
     /// Extracted event handlers from compiled code
@@ -303,6 +355,13 @@ pub struct Compiler {
     /// The function declared in a body whose own body is being compiled,
     /// outside any lambda in it.
     own_local_body: Option<String>,
+    /// Whether the binding about to be compiled is one its flow collects
+    /// (`All<Map>`). Taken by `compile_body_binding`.
+    in_collecting_flow: bool,
+    /// How many functions of each name blocks at the top of a namespace
+    /// declare, by the name as written (see `block_function_name`). `None`
+    /// until the first is compiled.
+    block_function_counts: Option<AHashMap<String, usize>>,
 }
 
 /// Complete append-only compiler state for compiling code against an already
@@ -466,6 +525,7 @@ impl Compiler {
             file_contents: AHashMap::new(),
             namespace_to_file: AHashMap::new(),
             current_source_location: None,
+            error_location: None,
             call_lib_errors: Vec::new(),
             event_handlers: EventHandlers::new(),
             scheduled_functions: ScheduledFunctions::new(),
@@ -514,6 +574,8 @@ impl Compiler {
             compiling_local_functions: AHashSet::new(),
             capturing_local_functions: AHashSet::new(),
             own_local_body: None,
+            in_collecting_flow: false,
+            block_function_counts: None,
         }
     }
 
@@ -850,6 +912,53 @@ impl Compiler {
         });
     }
 
+    /// Note where `message`, the emission error about to be returned, is.
+    fn error_at(
+        &mut self,
+        code: &'static str,
+        source: Option<&crate::lang::ast::Source>,
+        message: String,
+    ) -> String {
+        self.error_location = source.map(|source| {
+            let location = crate::lang::errors::ErrorLocation {
+                line: source.line,
+                column: source.column,
+                position: source.position,
+                length: source.length,
+                file: source
+                    .file
+                    .as_ref()
+                    .map(std::path::PathBuf::from)
+                    .or_else(|| self.current_file.clone()),
+            };
+            (code, location)
+        });
+        message
+    }
+
+    /// The compile error for an emission error, with its place if known.
+    fn emission_error(&mut self, stage: &str, message: String) -> CompilerErrors {
+        use crate::lang::errors::CompilerError;
+        let Some((code, location)) = self.error_location.take() else {
+            return CompilerErrors::with_error(CompilerError::CallLibError {
+                func_name: stage.to_string(),
+                message,
+                location: None,
+            });
+        };
+        let mut errors = CompilerErrors::with_error(CompilerError::Constraint {
+            code,
+            message,
+            help: None,
+            warning: false,
+            location: Some(location),
+        });
+        for (path, content) in &self.file_contents {
+            errors.add_source(path.display().to_string(), content.clone());
+        }
+        errors
+    }
+
     /// Clear the current source location
     pub fn clear_source_location(&mut self) {
         self.current_source_location = None;
@@ -975,7 +1084,9 @@ impl Compiler {
                 // The function, and those declared in bodies inside it: a
                 // call can come before the declaration it reaches.
                 let mut functions: Vec<(&str, &[FnDef], bool)> = Vec::new();
-                if let Value::Fn(fn_defs) = value {
+                if let Value::Fn(fn_defs) = value
+                    && var.deep_set.is_none()
+                {
                     functions.push((var.sym.name(), fn_defs, Self::is_core_var(var)));
                 }
                 local_names::for_each_local(value, &mut |name, bound| {
@@ -1093,6 +1204,10 @@ impl Compiler {
             let namespace_str = ns_path.to_string();
 
             for (var, value) in &namespace.scope.vars {
+                // `cfg.f fn (…)` writes into `cfg`, which stays a value.
+                if var.deep_set.is_some() {
+                    continue;
+                }
                 match value {
                     // Regular function definitions using `fn`
                     Value::Fn(fn_defs) => {
@@ -1376,13 +1491,7 @@ impl Compiler {
         tracing::debug!("Compiler: Phase 3 - Bytecode compilation");
         let _emit_phase = crate::lang::phase_timing::phase("  emit-bytecode");
         self.compile_program_two_pass_internal(program)
-            .map_err(|e| {
-                CompilerErrors::with_error(crate::lang::errors::CompilerError::CallLibError {
-                    func_name: "compilation".to_string(),
-                    message: e,
-                    location: None,
-                })
-            })?;
+            .map_err(|message| self.emission_error("compilation", message))?;
 
         // Phase 3.5: Surface var aliases (`alias ::lib/fn`,
         // optionally meta-bearing) in `function_mapping` so the
@@ -1423,6 +1532,8 @@ impl Compiler {
         extension_program: &Program,
     ) -> CompilerResult<()> {
         tracing::debug!("Compiler: Starting seeded extension compilation");
+
+        let reads_of_new_names = reads_of_new_names(validation_program, extension_program);
 
         // Shadow merges append for execution ordering, but the validation AST
         // must expose only the newest ordinary binding. Normalize before any
@@ -1468,8 +1579,27 @@ impl Compiler {
         self.diagnostics = type_checker.take_warnings();
         self.diagnostics.warnings.extend(early_warnings);
         if let Err(mut errors) = check_result {
-            errors.warnings.clear();
-            return Err(errors);
+            // The base has run, and a name it bound keeps that value until
+            // the extension binds it again: `x add(x, 1)` reads the old `x`,
+            // as does a base statement read here next to the new one.
+            errors.errors.retain(|error| match error {
+                crate::lang::errors::CompilerError::Constraint {
+                    code: "use-before-definition",
+                    location: Some(location),
+                    ..
+                } => reads_of_new_names.iter().any(|read| {
+                    read.position == location.position
+                        && read.line == location.line
+                        && (read.file.is_none()
+                            || read.file.as_deref().map(std::path::Path::new)
+                                == location.file.as_deref())
+                }),
+                _ => true,
+            });
+            if !errors.errors.is_empty() {
+                errors.warnings.clear();
+                return Err(errors);
+            }
         }
 
         // Select the resolved/lowered copies of extension declarations out of
@@ -1547,6 +1677,7 @@ impl Compiler {
                     .retain(|name, _| name != &qualified_name && !local(name));
                 self.capturing_local_functions
                     .retain(|name| name != &qualified_name && !local(name));
+                self.namespace_values.remove(&qualified_name);
                 self.core_lazy_function_names
                     .retain(|_, name| name != &qualified_name);
             }
@@ -1557,13 +1688,7 @@ impl Compiler {
         // alias retargeting cannot leave stale callable signatures behind.
         self.clear_alias_function_mappings(validation_program);
         self.compile_program_two_pass_internal(&emission_program)
-            .map_err(|message| {
-                CompilerErrors::with_error(crate::lang::errors::CompilerError::CallLibError {
-                    func_name: "extension compilation".to_string(),
-                    message,
-                    location: None,
-                })
-            })?;
+            .map_err(|message| self.emission_error("extension compilation", message))?;
         self.register_alias_function_mappings(validation_program);
 
         self.stats.function_count = self.function_mapping.len();
@@ -1956,7 +2081,7 @@ impl Compiler {
     /// aliases or refs to non-function values) are skipped silently —
     /// they don't belong in `function_mapping`.
     fn register_alias_function_mappings(&mut self, program: &crate::lang::ast::Program) {
-        use crate::lang::ast::{Ref, Value};
+        use crate::lang::ast::Value;
 
         // Collect first to avoid mutable/immutable borrow conflicts on `self`.
         let mut new_entries: Vec<(String, FunctionId)> = Vec::new();
@@ -1964,7 +2089,7 @@ impl Compiler {
         for (ns_path, namespace) in &program.namespaces {
             let ns_str = ns_path.to_string();
             for (var, value) in &namespace.scope.vars {
-                if !matches!(value, Value::Ref(Ref::Ns(_)) | Value::Ref(Ref::Var(_))) {
+                if !matches!(value, Value::Ref(_)) || var.deep_set.is_some() {
                     continue;
                 }
 
@@ -2136,10 +2261,12 @@ impl Compiler {
         // `local_names`), and forgotten after it: the block's scope ends
         // with it.
         let local_names_len = self.local_names.len();
+        let enclosing_bindings_len = self.enclosing_bindings.len();
         let saved = std::mem::replace(&mut self.compiling_top_level_value, true);
         let result = self.compile_variable_declaration_inner(var, value);
         self.compiling_top_level_value = saved;
         self.local_names.truncate(local_names_len);
+        self.enclosing_bindings.truncate(enclosing_bindings_len);
         result
     }
 
@@ -2160,14 +2287,39 @@ impl Compiler {
             return self.handle_ns_declaration(value);
         }
 
+        // `cfg.port value` writes into `cfg`, whatever kind of value it is:
+        // no name is bound, so a function or type isn't registered as `cfg`.
+        if let Some(path) = &var.deep_set {
+            let reg = self.compile_value(value)?;
+            let name = var.sym.name();
+            let bound = self
+                .program
+                .namespaces
+                .namespaces
+                .get(&self.current_namespace)
+                .is_some_and(|namespace| namespace.variables.contains_key(name));
+            if !bound {
+                // The write creates the Map when nothing else binds it.
+                let var_info = crate::lang::bytecode::VariableInfo {
+                    name: name.to_string(),
+                    var_type: crate::lang::bytecode::VariableType::Value,
+                    metadata: var.meta.as_ref().map(|m| m.val.clone()),
+                    function_id: None,
+                };
+                self.program
+                    .namespaces
+                    .add_variable(&self.current_namespace, var_info);
+            }
+            self.compile_deep_set_assignment(name, path, reg)?;
+            return Ok(reg);
+        }
+
         // A typed binding whose type carries `where` constraints: check the
         // value before binding it.
-        if var.deep_set.is_none()
-            && !matches!(
-                value,
-                Value::Fn(_) | Value::TypeDef(_) | Value::TypeImplementation(_) | Value::Lambda(_)
-            )
-            && let Some(annotation) = var.type_annotation.as_deref()
+        if !matches!(
+            value,
+            Value::Fn(_) | Value::TypeDef(_) | Value::TypeImplementation(_) | Value::Lambda(_)
+        ) && let Some(annotation) = var.type_annotation.as_deref()
             && let Some(spec) = self.constraint_spec_for_annotation(annotation)
         {
             let reg = self.compile_value(value)?;
@@ -2218,28 +2370,8 @@ impl Compiler {
                     .namespaces
                     .add_variable(&self.current_namespace, var_info);
 
-                // Check if this is a deep set operation (e.g., hot.db.uri "value")
-                if let Some(deep_set_path) = &var.deep_set {
-                    tracing::trace!(
-                        "Compiler: Deep set operation for '{}' with path {:?}",
-                        var.sym.name(),
-                        deep_set_path
-                    );
-                    // This is a deep property assignment - we need to:
-                    // 1. Load the existing variable (or create empty map if it doesn't exist)
-                    // 2. Set the deep property on it
-                    // 3. Store the modified variable back
-                    self.compile_deep_set_assignment(var.sym.name(), deep_set_path, reg)?;
-                    Ok(reg)
-                } else {
-                    // Regular variable assignment
-                    tracing::trace!(
-                        "Compiler: About to store variable '{}' (literal value)",
-                        var.sym.name()
-                    );
-                    self.store_variable(var.sym.name(), reg);
-                    Ok(reg)
-                }
+                self.store_variable(var.sym.name(), reg);
+                Ok(reg)
             }
             Value::Fn(function_defs) => {
                 // Compile function definitions
@@ -2427,24 +2559,8 @@ impl Compiler {
                 );
                 let result_reg = self.compile_function_call(fn_call)?;
 
-                // Check if this is a deep set operation
-                if let Some(deep_set_path) = &var.deep_set {
-                    tracing::trace!(
-                        "Compiler: Deep set operation for '{}' with path {:?}",
-                        var.sym.name(),
-                        deep_set_path
-                    );
-                    self.compile_deep_set_assignment(var.sym.name(), deep_set_path, result_reg)?;
-                    Ok(result_reg)
-                } else {
-                    // Regular variable assignment
-                    tracing::trace!(
-                        "Compiler: Storing function call result in variable '{}'",
-                        var.sym.name()
-                    );
-                    self.store_variable(var.sym.name(), result_reg);
-                    Ok(result_reg)
-                }
+                self.store_variable(var.sym.name(), result_reg);
+                Ok(result_reg)
             }
             Value::Lambda(lambda) => {
                 // Compile lambda and store result in variable
@@ -2713,24 +2829,8 @@ impl Compiler {
                     var_info,
                 );
 
-                // Check if this is a deep set operation
-                if let Some(deep_set_path) = &var.deep_set {
-                    tracing::trace!(
-                        "Compiler: Deep set operation for '{}' with path {:?}",
-                        var.sym.name(),
-                        deep_set_path
-                    );
-                    self.compile_deep_set_assignment(var.sym.name(), deep_set_path, ref_reg)?;
-                    Ok(ref_reg)
-                } else {
-                    // Regular variable assignment
-                    tracing::trace!(
-                        "Compiler: About to store variable '{}' (reference)",
-                        var.sym.name()
-                    );
-                    self.store_variable(var.sym.name(), ref_reg);
-                    Ok(ref_reg)
-                }
+                self.store_variable(var.sym.name(), ref_reg);
+                Ok(ref_reg)
             }
             Value::Flow(flow) => {
                 // Handle flow in variable declaration context
@@ -2843,13 +2943,8 @@ impl Compiler {
                     .namespaces
                     .add_variable(&self.current_namespace, var_info);
 
-                if let Some(deep_set_path) = &var.deep_set {
-                    self.compile_deep_set_assignment(var.sym.name(), deep_set_path, reg)?;
-                    Ok(reg)
-                } else {
-                    self.store_variable(var.sym.name(), reg);
-                    Ok(reg)
-                }
+                self.store_variable(var.sym.name(), reg);
+                Ok(reg)
             }
             Value::Placeholder(_) => {
                 Err("Placeholder `%` used outside of a function call argument".to_string())
@@ -3550,66 +3645,9 @@ impl Compiler {
                             var_ref.var.sym.name()
                         );
 
-                        // Compile the value expression
-                        tracing::trace!("Compiling value expression: {:?}", &values[1]);
-                        let value_reg = match &values[1] {
-                            Value::TypeDef(type_def) => {
-                                // Special handling for type definitions in variable assignments
-                                // Use the variable name instead of "anonymous_type"
-                                tracing::trace!(
-                                    "Compiling type definition for variable '{}'",
-                                    var_ref.var.sym.name()
-                                );
-                                self.compile_type_constructor(
-                                    var_ref.var.sym.name(),
-                                    type_def,
-                                    false,
-                                )?
-                            }
-                            Value::TypeImplementation(type_impl) => {
-                                // Special handling for type implementations in variable assignments
-                                tracing::trace!(
-                                    "Compiling type implementation in function scope: {} -> {}",
-                                    type_impl.source_type,
-                                    type_impl.target_type
-                                );
-                                self.compile_type_implementation(type_impl)?
-                            }
-                            _ => {
-                                // Regular value compilation
-                                self.compile_value(&values[1])?
-                            }
-                        };
-                        tracing::trace!("Value compiled to register: {}", value_reg);
-
-                        // Store the value in the variable
-                        let var_name = &var_ref.var.sym.name();
-                        tracing::trace!(
-                            "About to store variable '{}' in register {}",
-                            var_name,
-                            value_reg
-                        );
-
-                        // Check if this is a deep set operation (e.g., items[] "value")
-                        if let Some(deep_set_path) = var_ref
-                            .var
-                            .deep_set
-                            .as_ref()
-                            .or(var_ref.var.deep_path.as_ref())
-                        {
-                            self.compile_deep_set_assignment(var_name, deep_set_path, value_reg)?;
-                        } else {
-                            let value_reg =
-                                self.constrain_binding(&var_ref.var, &values[1], value_reg);
-                            if matches!(
-                                &values[1],
-                                Value::Fn(_) | Value::TypeDef(_) | Value::TypeImplementation(_)
-                            ) {
-                                self.store_definition(var_name, value_reg);
-                            } else {
-                                self.store_variable(var_name, value_reg);
-                            }
-                        }
+                        let var_name = var_ref.var.sym.name();
+                        let collected = self.in_collecting_flow;
+                        let value_reg = self.compile_body_binding(&var_ref.var, &values[1])?;
 
                         // If the variable has metadata in the AST, also store a hidden
                         // metadata variable so VM-aware meta() can retrieve it for locals.
@@ -3624,7 +3662,10 @@ impl Compiler {
                                 constant: meta_const,
                             });
                             // Store hidden metadata variable
-                            self.store_variable(&meta_hidden_name, meta_reg);
+                            self.compile_apart(collected, |compiler| {
+                                compiler.store_variable(&meta_hidden_name, meta_reg);
+                                Ok(meta_reg)
+                            })?;
                             tracing::trace!(
                                 "Stored hidden metadata variable '{}'",
                                 meta_hidden_name
@@ -4203,35 +4244,10 @@ impl Compiler {
         (vec![], false) // No lazy parameter info found
     }
 
-    /// Compile `if(pred, then[, else])` calls that statically resolve to the
-    /// core `::hot::bool/if` as an inline cond flow instead of a lazy-thunk
-    /// call. `if` is defined in hot-std as exactly this cond, so semantics are
-    /// preserved, but the inline form:
-    /// - avoids allocating two thunk lambdas and a full call frame per `if`,
-    /// - keeps branch bodies in the enclosing function, so `in_tail_position`
-    ///   propagates and self-recursive tail calls through `if` emit `TailCall`
-    ///   (interpreter TCO loop; native loop in the JIT). Without this, deep
-    ///   `if`-based tail recursion overflows the native stack.
-    /// - matches the JIT's existing lazy-branch inlining, which also evaluates
-    ///   the condition by truthiness in the caller's frame.
-    ///
-    /// Returns Ok(None) when the call doesn't match (shadowed `if`, spread or
-    /// explicitly-lazy args, result path, wrong arity) so the caller falls
-    /// back to the normal call path.
-    fn try_compile_inline_if(&mut self, fn_call: &FnCall) -> Result<Option<RegisterId>, String> {
-        if !(fn_call.args.len() == 2 || fn_call.args.len() == 3)
-            || fn_call.result_path.is_some()
-            || fn_call.args.iter().any(|a| a.spread || a.lazy)
-            || self.calls_a_value(fn_call)
-        {
-            return Ok(None);
-        }
-
-        // The callee must statically resolve to the core lazy `if`.
-        // On success this holds the qualified name (e.g. "::hot::bool/if"),
-        // which the emitter uses as the traced call name so call-trace search
-        // for "if" still finds these calls after inlining.
-        let core_if_name: Option<String> = match fn_call.function.as_ref() {
+    /// The qualified name of the core lazy `if` (`::hot::bool/if`) when that
+    /// is what the call statically resolves to.
+    fn core_if_called(&self, fn_call: &FnCall) -> Option<String> {
+        match fn_call.function.as_ref() {
             Value::Ref(Ref::Var(var_ref)) => {
                 let name = var_ref.var.sym.name();
                 if name == "if"
@@ -4274,7 +4290,36 @@ impl Compiler {
                 }
             }
             _ => None,
-        };
+        }
+    }
+
+    /// Compile `if(pred, then[, else])` calls that statically resolve to the
+    /// core `::hot::bool/if` as an inline cond flow instead of a lazy-thunk
+    /// call. `if` is defined in hot-std as exactly this cond, so semantics are
+    /// preserved, but the inline form:
+    /// - avoids allocating two thunk lambdas and a full call frame per `if`,
+    /// - keeps branch bodies in the enclosing function, so `in_tail_position`
+    ///   propagates and self-recursive tail calls through `if` emit `TailCall`
+    ///   (interpreter TCO loop; native loop in the JIT). Without this, deep
+    ///   `if`-based tail recursion overflows the native stack.
+    /// - matches the JIT's existing lazy-branch inlining, which also evaluates
+    ///   the condition by truthiness in the caller's frame.
+    ///
+    /// Returns Ok(None) when the call doesn't match (shadowed `if`, spread or
+    /// explicitly-lazy args, result path, wrong arity) so the caller falls
+    /// back to the normal call path.
+    fn try_compile_inline_if(&mut self, fn_call: &FnCall) -> Result<Option<RegisterId>, String> {
+        if !(fn_call.args.len() == 2 || fn_call.args.len() == 3)
+            || fn_call.result_path.is_some()
+            || fn_call.args.iter().any(|a| a.spread || a.lazy)
+            || self.calls_a_value(fn_call)
+        {
+            return Ok(None);
+        }
+
+        // The traced call name, so call-trace search for "if" still finds
+        // these calls after inlining.
+        let core_if_name = self.core_if_called(fn_call);
         let Some(core_if_name) = core_if_name else {
             return Ok(None);
         };
@@ -4318,12 +4363,10 @@ impl Compiler {
             condition: condition_reg,
             skip_target: 0,
         });
-        self.emit_instruction(Instruction::EnterScope {
-            scope_type: crate::lang::bytecode::ScopeType::Flow,
-        });
+        let scope = self.enter_branch_scope();
         self.in_tail_position = saved_tail_position;
-        let then_reg = self.compile_if_branch(&fn_call.args[1].value)?;
-        self.emit_instruction(Instruction::ExitScope);
+        let then_reg = self.compile_value(&fn_call.args[1].value)?;
+        self.exit_branch_scope(scope);
         self.emit_instruction(Instruction::CondBranchEnd {
             branch_name: then_name_id,
             result: then_reg,
@@ -4344,12 +4387,10 @@ impl Compiler {
                 condition: true_reg,
                 skip_target: 0,
             });
-            self.emit_instruction(Instruction::EnterScope {
-                scope_type: crate::lang::bytecode::ScopeType::Flow,
-            });
+            let scope = self.enter_branch_scope();
             self.in_tail_position = saved_tail_position;
-            let else_reg = self.compile_if_branch(&else_arg.value)?;
-            self.emit_instruction(Instruction::ExitScope);
+            let else_reg = self.compile_value(&else_arg.value)?;
+            self.exit_branch_scope(scope);
             self.emit_instruction(Instruction::CondBranchEnd {
                 branch_name: else_name_id,
                 result: else_reg,
@@ -4362,17 +4403,23 @@ impl Compiler {
         Ok(Some(result_reg))
     }
 
-    /// Compile one `if` branch inline. Zero-arg block literals (`{ ... }`)
-    /// would have become the lazy thunk itself in the call form and been
-    /// forced by `do`; inline, their body executes directly (mirroring how
-    /// cond arms compile their result flow).
-    fn compile_if_branch(&mut self, value: &Value) -> Result<RegisterId, String> {
-        if let Value::Lambda(lambda) = value
-            && lambda.args.args.is_empty()
-        {
-            return self.compile_value(&lambda.body);
+    /// Start a branch: an `if` or `cond` branch, a `match` arm, or the rest
+    /// of an `and`/`or`. What it binds ends with it, so a later call by one
+    /// of those names is a call of the function again.
+    fn enter_branch_scope(&mut self) -> BranchScope {
+        self.emit_instruction(Instruction::EnterScope {
+            scope_type: crate::lang::bytecode::ScopeType::Flow,
+        });
+        BranchScope {
+            local_names: self.local_names.len(),
+            enclosing_bindings: self.enclosing_bindings.len(),
         }
-        self.compile_value(value)
+    }
+
+    fn exit_branch_scope(&mut self, scope: BranchScope) {
+        self.emit_instruction(Instruction::ExitScope);
+        self.local_names.truncate(scope.local_names);
+        self.enclosing_bindings.truncate(scope.enclosing_bindings);
     }
 
     /// Inline direct `and(...)` / `or(...)` calls as short-circuiting
@@ -4503,15 +4550,13 @@ impl Compiler {
             condition: head_reg,
             skip_target: 0,
         });
-        self.emit_instruction(Instruction::EnterScope {
-            scope_type: crate::lang::bytecode::ScopeType::Flow,
-        });
+        let scope = self.enter_branch_scope();
         let then_reg = if is_and {
             self.emit_short_circuit_chain(&args[1..], is_and, origin_name, src)?
         } else {
             head_reg
         };
-        self.emit_instruction(Instruction::ExitScope);
+        self.exit_branch_scope(scope);
         self.emit_instruction(Instruction::CondBranchEnd {
             branch_name: then_name_id,
             result: then_reg,
@@ -4532,15 +4577,13 @@ impl Compiler {
             condition: true_reg,
             skip_target: 0,
         });
-        self.emit_instruction(Instruction::EnterScope {
-            scope_type: crate::lang::bytecode::ScopeType::Flow,
-        });
+        let scope = self.enter_branch_scope();
         let else_reg = if is_and {
             head_reg
         } else {
             self.emit_short_circuit_chain(&args[1..], is_and, origin_name, src)?
         };
-        self.emit_instruction(Instruction::ExitScope);
+        self.exit_branch_scope(scope);
         self.emit_instruction(Instruction::CondBranchEnd {
             branch_name: else_name_id,
             result: else_reg,
@@ -4577,6 +4620,7 @@ impl Compiler {
         // exposes them directly.
         let saved_tail_position_for_args = self.in_tail_position;
         self.in_tail_position = false;
+        let computed_callee = self.compile_computed_callee(fn_call)?;
         // `call-lib` compiles its own arguments (below); compiling them here
         // as well ran every side effect in them twice.
         let is_call_lib = matches!(
@@ -4666,36 +4710,7 @@ impl Compiler {
                         i
                     );
 
-                    // Check if the value is already a zero-argument lambda (block).
-                    // If so, don't double-wrap it - just compile it directly as a lazy param.
-                    if let Value::Lambda(existing_lambda) = &arg.value
-                        && existing_lambda.args.args.is_empty()
-                    {
-                        tracing::trace!(
-                            "Compiler: Argument {} is already a zero-arg lambda, compiling directly as lazy",
-                            i
-                        );
-                        let lambda_reg = self.compile_lambda_internal(existing_lambda, true)?;
-                        self.emit_instruction(Instruction::Move {
-                            dest: target_reg,
-                            src: lambda_reg,
-                        });
-                        continue;
-                    }
-
-                    // Create a lambda with no parameters that returns the expression
-                    let lambda = crate::lang::ast::Lambda {
-                        args: crate::lang::ast::FnArgs {
-                            args: vec![],
-                            variadic: false,
-                        },
-                        body: Box::new(arg.value.clone()),
-                        flow_type: None, // Wrapper lambda, no specific flow type
-                        return_type: None,
-                    };
-
-                    // Compile the lambda as a lazy parameter (won't be auto-evaluated)
-                    let lambda_reg = self.compile_lambda_internal(&lambda, true)?;
+                    let lambda_reg = self.compile_lazy_argument(&arg.value)?;
 
                     // Move lambda to target register
                     self.emit_instruction(Instruction::Move {
@@ -5057,34 +5072,7 @@ impl Compiler {
                     format!("::{}", namespace_str)
                 };
 
-                // For spread calls, always use function name in a register for runtime lookup
-                if has_spread {
-                    let function_name_reg = self.allocate_register();
-                    let function_name_constant = self
-                        .program
-                        .add_constant(Constant::Val(full_function_name.clone().into()));
-
-                    // Load function name into register
-                    self.emit_instruction(Instruction::LoadConst {
-                        dest: function_name_reg,
-                        constant: function_name_constant,
-                    });
-
-                    self.emit_instruction(Instruction::CallWithSpread {
-                        dest: dest_reg,
-                        function: function_name_reg,
-                        args_start,
-                        args_count: fn_call.args.len() as u8,
-                        spread_mask,
-                    });
-
-                    tracing::trace!(
-                        "Compiler: Generated CallWithSpread for namespace function '{}' with function name in register {} (spread_mask: {:b})",
-                        full_function_name,
-                        function_name_reg,
-                        spread_mask
-                    );
-                } else if let Some(function_id) = self
+                let function_id = self
                     .typed_overload(fn_call)
                     .map(|(_, function_id)| function_id)
                     // Functions are registered by `name/arity`. The bare name
@@ -5095,8 +5083,9 @@ impl Compiler {
                         let arity_key = format!("{}/{}", full_function_name, fn_call.args.len());
                         self.function_mapping.get(&arity_key).copied()
                     })
-                    .or_else(|| self.function_mapping.get(&full_function_name).copied())
-                {
+                    .or_else(|| self.function_mapping.get(&full_function_name).copied());
+
+                if !has_spread && let Some(function_id) = function_id {
                     self.emit_instruction(Instruction::CallUserFunction {
                         dest: dest_reg,
                         function_id,
@@ -5110,130 +5099,69 @@ impl Compiler {
                         function_id
                     );
                 } else {
-                    // Try to find by partial name matching
-                    let mut found_function_id = None;
-                    for (name, &id) in &self.function_mapping {
-                        // Look for exact function name match first
-                        if name.ends_with("/run-tests") && name.contains("hot::test") {
-                            found_function_id = Some(id);
-                            tracing::trace!(
-                                "Compiler: Found function by exact match: '{}' -> ID {}",
-                                name,
-                                id
-                            );
-                            break;
-                        }
-                    }
-
-                    // If no exact match, try broader matching
-                    if found_function_id.is_none() {
-                        for (name, &id) in &self.function_mapping {
-                            if name.contains(&namespace_str) && name.ends_with("run-tests") {
-                                found_function_id = Some(id);
-                                tracing::trace!(
-                                    "Compiler: Found function by partial match: '{}' -> ID {}",
-                                    name,
-                                    id
-                                );
-                                break;
-                            }
-                        }
-                    }
-
-                    if let Some(function_id) = found_function_id {
-                        self.emit_instruction(Instruction::CallUserFunction {
-                            dest: dest_reg,
-                            function_id,
-                            args_start,
-                            args_count: fn_call.args.len() as u8,
-                        });
-
-                        tracing::trace!(
-                            "Compiler: Generated CallUserFunction for matched function (ID: {})",
-                            function_id
-                        );
-                    } else {
-                        // Function not found, store function name in a register and call it
+                    // A function goes by its name, which the runtime looks up:
+                    // it may not be compiled yet, and a spread call's arity is
+                    // known only then. Any other name holds a value to call.
+                    let names_function =
+                        function_id.is_some() || self.is_known_function(&full_function_name);
+                    let function_reg = if names_function {
                         let function_name_reg = self.allocate_register();
                         let function_name_constant = self
                             .program
                             .add_constant(Constant::Val(full_function_name.clone().into()));
-
-                        // Load function name into register
                         self.emit_instruction(Instruction::LoadConst {
                             dest: function_name_reg,
                             constant: function_name_constant,
                         });
+                        function_name_reg
+                    } else {
+                        self.compile_reference_as(&Ref::Ns(ns_ref.clone()), true)?
+                    };
 
+                    if has_spread {
+                        self.emit_instruction(Instruction::CallWithSpread {
+                            dest: dest_reg,
+                            function: function_reg,
+                            args_start,
+                            args_count: fn_call.args.len() as u8,
+                            spread_mask,
+                        });
+                    } else {
                         self.emit_instruction(Instruction::Call {
                             dest: dest_reg,
-                            function: function_name_reg,
+                            function: function_reg,
                             args_start,
                             args_count: fn_call.args.len() as u8,
                         });
-
-                        tracing::trace!(
-                            "Compiler: Namespace function '{}' not found in mapping, generated Call with function name in register {}",
-                            full_function_name,
-                            function_name_reg
-                        );
-
-                        // Debug: List available functions
-                        tracing::trace!("🔍 Available functions:");
-                        for (name, id) in self.function_mapping.iter().take(10) {
-                            tracing::trace!("  [{}] {}", id, name);
-                        }
                     }
+
+                    tracing::trace!(
+                        "Compiler: Generated Call for '{}' with the function in register {}",
+                        full_function_name,
+                        function_reg
+                    );
                 }
             }
             _ => {
-                // For other function types, generate a generic call
-                // Try to extract function name from the function value
-                let function_name = match fn_call.function.as_ref() {
-                    Value::Ref(Ref::Var(var_ref)) => var_ref.var.sym.name(),
-                    _ => "unknown",
-                };
+                // The result of a call, as in `make-adder(1)(5)`
+                let function_reg =
+                    computed_callee.ok_or_else(|| "This value can't be called".to_string())?;
 
-                let function_name_reg = self.allocate_register();
-                let function_name_constant = self
-                    .program
-                    .add_constant(Constant::Val(function_name.into()));
-
-                // Load function name into register
-                self.emit_instruction(Instruction::LoadConst {
-                    dest: function_name_reg,
-                    constant: function_name_constant,
-                });
-
-                // Generate call with function name register
                 if has_spread {
                     self.emit_instruction(Instruction::CallWithSpread {
                         dest: dest_reg,
-                        function: function_name_reg,
+                        function: function_reg,
                         args_start,
                         args_count: fn_call.args.len() as u8,
                         spread_mask,
                     });
-
-                    tracing::trace!(
-                        "Compiler: Generic function call '{}' generated with CallWithSpread in register {} (spread_mask: {:b})",
-                        function_name,
-                        function_name_reg,
-                        spread_mask
-                    );
                 } else {
                     self.emit_instruction(Instruction::Call {
                         dest: dest_reg,
-                        function: function_name_reg,
+                        function: function_reg,
                         args_start,
                         args_count: fn_call.args.len() as u8,
                     });
-
-                    tracing::trace!(
-                        "Compiler: Generic function call '{}' generated with function name in register {}",
-                        function_name,
-                        function_name_reg
-                    );
                 }
             }
         }
@@ -5244,6 +5172,24 @@ impl Compiler {
         }
 
         Ok(dest_reg)
+    }
+
+    /// Compile the callee of `make-adder(1)(5)`, which is a call itself.
+    /// Returns `None` for a callee that is a name: how it is called depends on
+    /// what it names. Runs before the arguments are compiled, so side effects
+    /// happen in reading order. The callee is never in tail position.
+    fn compile_computed_callee(
+        &mut self,
+        fn_call: &crate::lang::ast::FnCall,
+    ) -> Result<Option<RegisterId>, String> {
+        if matches!(fn_call.function.as_ref(), Value::Ref(_)) {
+            return Ok(None);
+        }
+        let saved_tail_position = self.in_tail_position;
+        self.in_tail_position = false;
+        let callee = self.compile_value(fn_call.function.as_ref());
+        self.in_tail_position = saved_tail_position;
+        callee.map(Some)
     }
 
     /// Compile a function call with a piped value as the first argument
@@ -5268,6 +5214,8 @@ impl Compiler {
             .first()
             .copied()
             .unwrap_or(false);
+
+        let computed_callee = self.compile_computed_callee(fn_call)?;
 
         // Compile all the original arguments first
         let args_start = self.allocate_register();
@@ -5359,31 +5307,11 @@ impl Compiler {
             let should_be_lazy = from_target || arg.lazy;
 
             if should_be_lazy {
-                // Wrap in lazy thunk
-                if let Value::Lambda(existing_lambda) = &arg.value
-                    && existing_lambda.args.args.is_empty()
-                {
-                    let lambda_reg = self.compile_lambda_internal(existing_lambda, true)?;
-                    self.emit_instruction(Instruction::Move {
-                        dest: current_arg_reg,
-                        src: lambda_reg,
-                    });
-                } else {
-                    let lambda = crate::lang::ast::Lambda {
-                        args: crate::lang::ast::FnArgs {
-                            args: vec![],
-                            variadic: false,
-                        },
-                        body: Box::new(arg.value.clone()),
-                        flow_type: None,
-                        return_type: None,
-                    };
-                    let lambda_reg = self.compile_lambda_internal(&lambda, true)?;
-                    self.emit_instruction(Instruction::Move {
-                        dest: current_arg_reg,
-                        src: lambda_reg,
-                    });
-                }
+                let lambda_reg = self.compile_lazy_argument(&arg.value)?;
+                self.emit_instruction(Instruction::Move {
+                    dest: current_arg_reg,
+                    src: lambda_reg,
+                });
             } else {
                 let arg_reg = self.compile_value(&arg.value)?;
                 self.emit_instruction(Instruction::Move {
@@ -5407,6 +5335,17 @@ impl Compiler {
 
         // Generate function call instruction based on the function type
         match fn_call.function.as_ref() {
+            // A path (`x |> m.f(2)`, `x |> Shape.Circle`) holds the function
+            // to call, as in a direct call.
+            Value::Ref(path @ Ref::Var(var_ref)) if var_ref.var.deep_path.is_some() => {
+                let function_reg = self.compile_reference_as(path, true)?;
+                self.emit_instruction(Instruction::Call {
+                    dest: dest_reg,
+                    function: function_reg,
+                    args_start,
+                    args_count: total_args as u8,
+                });
+            }
             Value::Ref(Ref::Var(var_ref)) => {
                 // Variable function call (e.g., local variable)
                 let function_name = var_ref.var.sym.name();
@@ -5526,8 +5465,12 @@ impl Compiler {
                 }
             }
             _ => {
-                // For other function types, compile the function expression and call it
-                let function_reg = self.compile_value(fn_call.function.as_ref())?;
+                // A qualified name, or the result of a call, as in
+                // `x |> make-adder(1)(5)`
+                let function_reg = match computed_callee {
+                    Some(callee) => callee,
+                    None => self.compile_value(fn_call.function.as_ref())?,
+                };
 
                 self.emit_instruction(Instruction::Call {
                     dest: dest_reg,
@@ -5578,6 +5521,22 @@ impl Compiler {
 
         tracing::trace!("Compiler: Generated piped lambda call");
         Ok(dest_reg)
+    }
+
+    /// Compile the argument of a lazy parameter: a lambda of no parameters
+    /// whose body is the argument, which `do` runs. An argument that is a
+    /// function is wrapped as any other: `do` gives that function.
+    fn compile_lazy_argument(&mut self, value: &Value) -> Result<RegisterId, String> {
+        let thunk = crate::lang::ast::Lambda {
+            args: crate::lang::ast::FnArgs {
+                args: vec![],
+                variadic: false,
+            },
+            body: Box::new(value.clone()),
+            flow_type: None,
+            return_type: None,
+        };
+        self.compile_lambda_internal(&thunk, true)
     }
 
     /// Compile a lambda function
@@ -5814,19 +5773,12 @@ impl Compiler {
         let saved_local_names_len = self.local_names.len();
 
         let thunk_instructions: Result<Vec<Instruction>, String> = (|| {
-            let body_reg = match (expr, binding) {
-                // A function declared in a parallel flow is compiled as one
-                // declared in a serial flow is: registered under its name,
-                // so a function declared above reaches it from a branch
-                // that runs before this one has bound it.
-                (Value::Fn(function_defs), Some(var)) => {
-                    self.compile_named_function_in_flow(var.sym.name(), function_defs)?
-                }
-                // A type takes the name it is bound to, as in a serial flow.
-                (Value::TypeDef(type_def), Some(var)) => {
-                    self.compile_type_constructor(var.sym.name(), type_def, false)?
-                }
-                _ => self.compile_value(expr)?,
+            // A function or type a branch declares is compiled as in a serial
+            // flow, so one declared above reaches it from a branch that runs
+            // before this one has bound it.
+            let body_reg = match binding {
+                Some(var) => self.compile_bound_value(var.sym.name(), expr)?,
+                None => self.compile_value(expr)?,
             };
             let body_reg = match binding {
                 Some(var) => self.constrain_binding(var, expr, body_reg),
@@ -5932,31 +5884,15 @@ impl Compiler {
         match expr {
             Value::Ref(hot_ref) => {
                 if let Ref::Var(var_ref) = hot_ref {
-                    let var_name = var_ref.var.sym.name().to_string();
-                    // Skip namespace-qualified variables and known globals,
-                    // unless an enclosing body binds the name.
-                    if !var_name.contains("::")
-                        && (!self.is_known_global(&var_name)
-                            || self.is_enclosing_binding(&var_name))
-                    {
-                        free_vars.push(var_name);
-                    }
-                    // A dynamic index, as in `items[i]`, reads `i` too.
-                    if let Some(deep_path) = &var_ref.var.deep_path {
-                        let mut index_vars = Vec::new();
-                        collect_dynamic_index_vars(deep_path, &mut index_vars);
-                        free_vars.extend(index_vars.into_iter().map(str::to_string));
+                    self.push_thunk_capture(var_ref.var.sym.name(), free_vars);
+                    // A dynamic index, as in `items[i]`, reads `i` too, in a
+                    // write (`m[k] 1`) as in a read.
+                    for index_var in var_path_index_vars(&var_ref.var) {
+                        self.push_thunk_capture(index_var, free_vars);
                     }
                 }
             }
-            Value::FnCall(call) => {
-                // Check callee (function expression)
-                self.collect_free_variables_from_value(&call.function, free_vars);
-                // Check arguments
-                for arg in &call.args {
-                    self.collect_free_variables_from_value(&arg.value, free_vars);
-                }
-            }
+            Value::FnCall(call) => self.collect_free_variables_from_call(call, free_vars),
             Value::Flow(flow) => {
                 for expr in &flow.expressions {
                     self.collect_free_variables_from_value(expr, free_vars);
@@ -6035,12 +5971,37 @@ impl Compiler {
             Value::Fn(function_defs) => {
                 free_vars.extend(self.free_variables_of(function_defs));
             }
+            // `...xs` reads `xs`.
+            Value::VariadicExpansion(name) => self.push_thunk_capture(name, free_vars),
             // These don't contain free variables
             Value::TypeDef(_)
             | Value::TypeImplementation(_)
             | Value::Unbound(_)
-            | Value::VariadicExpansion(_)
             | Value::Placeholder(_) => {}
+        }
+    }
+
+    fn collect_free_variables_from_call(&self, call: &FnCall, free_vars: &mut Vec<String>) {
+        // Check callee (function expression)
+        self.collect_free_variables_from_value(&call.function, free_vars);
+        // Check arguments
+        for arg in &call.args {
+            self.collect_free_variables_from_value(&arg.value, free_vars);
+        }
+        // `f(x)[i]` reads `i`.
+        for index_var in path_index_vars(&call.result_path) {
+            self.push_thunk_capture(index_var, free_vars);
+        }
+    }
+
+    /// Add `name`, which a thunk reads, to its captures. A qualified name and
+    /// a known global resolve where they are read, unless an enclosing body
+    /// binds the name. So does another branch of the flow named like a core
+    /// function: a capture would take the function.
+    fn push_thunk_capture(&self, name: &str, free_vars: &mut Vec<String>) {
+        if !name.contains("::") && (!self.is_known_global(name) || self.is_enclosing_binding(name))
+        {
+            free_vars.push(name.to_string());
         }
     }
 
@@ -6052,6 +6013,8 @@ impl Compiler {
             Val::Box(boxed) => {
                 if let Some(ast_node) = boxed.as_any().downcast_ref::<crate::lang::ast::AstNode>() {
                     self.collect_free_variables_from_value(&ast_node.0, free_vars);
+                } else if let Some(call) = boxed.as_any().downcast_ref::<FnCall>() {
+                    self.collect_free_variables_from_call(call, free_vars);
                 }
             }
             Val::Map(map) => {
@@ -6331,22 +6294,25 @@ impl Compiler {
     /// the function as it is written (see `local_names`), and no function
     /// declared in a body has it: an owner there is a function's name.
     fn block_function_name(&mut self, written: &str) -> String {
-        let mut count = 1;
-        loop {
-            let given = local_names::block_function_name(written, count);
-            let prefix = format!("{given}/");
-            if !self
-                .function_mapping
-                .keys()
-                .any(|key| key.starts_with(&prefix))
-            {
-                if let Some(short) = given.rsplit('/').next() {
-                    self.local_declarations.push(short.to_string());
+        let function_mapping = &self.function_mapping;
+        // Counted once: a program can declare thousands of these.
+        let counts = self.block_function_counts.get_or_insert_with(|| {
+            let mut counts: AHashMap<String, usize> = AHashMap::new();
+            for key in function_mapping.keys() {
+                if let Some((written, count)) = local_names::block_function_count(key) {
+                    let highest = counts.entry(written.to_string()).or_default();
+                    *highest = count.max(*highest);
                 }
-                return given;
             }
-            count += 1;
+            counts
+        });
+        let count = counts.entry(written.to_string()).or_default();
+        *count += 1;
+        let given = local_names::block_function_name(written, *count);
+        if let Some(short) = given.rsplit('/').next() {
+            self.local_declarations.push(short.to_string());
         }
+        given
     }
 
     /// Compile the signatures of a function declared in a body that has
@@ -6876,6 +6842,52 @@ impl Compiler {
             } else {
                 None
             };
+            // Every constructor is registered before a body is compiled, so
+            // one can call another that is declared after it. A key the type
+            // has already keeps its function until that constructor's turn.
+            let ctor_keys: Vec<Vec<String>> = constructor_functions
+                .iter()
+                .map(|fn_def| {
+                    let arity = fn_def.args.args.len();
+                    let signature = self.create_function_signature(&constructor_name, fn_def);
+                    // The parameter types as the VM names an argument's type.
+                    let param_types: Vec<String> = fn_def
+                        .args
+                        .args
+                        .iter()
+                        .map(|arg| {
+                            let annotation = arg.type_annotation.as_deref().unwrap_or("Any");
+                            self.signature_param_type(&Self::normalize_type_annotation(annotation))
+                        })
+                        .collect();
+                    let typed_key =
+                        format!("{}/{}:{}", constructor_name, arity, param_types.join(","));
+                    let arity_key = format!("{}/{}", constructor_name, arity);
+                    let mut keys = Vec::new();
+                    // May override the default for non-Map types.
+                    if signature == arity_key || !untyped_arities.contains(&arity) {
+                        keys.push(arity_key);
+                    }
+                    keys.push(signature);
+                    keys.push(typed_key);
+                    keys.retain(|key| !leaves_map_key(key));
+                    keys
+                })
+                .collect();
+            let mut ctor_ids = Vec::with_capacity(constructor_functions.len());
+            for (fn_def, keys) in constructor_functions.iter().zip(&ctor_keys) {
+                // Type constructors don't have Var source, use None
+                let function_id = self.reserve_function_slot(&constructor_name, fn_def, None);
+                if is_local_type {
+                    self.program.local_functions.insert(function_id);
+                }
+                for key in keys {
+                    self.function_mapping
+                        .entry(key.clone())
+                        .or_insert(function_id);
+                }
+                ctor_ids.push(function_id);
+            }
             let compile_ctors: Result<(), String> = (|| {
                 for (index, fn_def) in constructor_functions.iter().enumerate() {
                     // The constructor that takes the Map passes it on with
@@ -6888,15 +6900,12 @@ impl Compiler {
                             .insert(arity_one_key.clone(), default_fn_id),
                         _ => None,
                     };
-                    // Type constructors don't have Var source, use None
-                    let function_id = self.compile_function_definition_and_get_id(
+                    let function_id = self.compile_function_definition_with_reserved_id(
                         &constructor_name,
                         fn_def,
                         None,
+                        ctor_ids[index],
                     )?;
-                    if is_local_type {
-                        self.program.local_functions.insert(function_id);
-                    }
                     if first_ctor_id.is_none() {
                         first_ctor_id = Some(function_id);
                     }
@@ -6908,47 +6917,9 @@ impl Compiler {
                         map_owner_id = Some(function_id);
                     }
 
-                    // Create signature and arity keys for overload resolution
-                    let signature = self.create_function_signature(&constructor_name, fn_def);
-                    if !leaves_map_key(&signature) {
-                        self.function_mapping.insert(signature.clone(), function_id);
+                    for key in &ctor_keys[index] {
+                        self.function_mapping.insert(key.clone(), function_id);
                     }
-
-                    let arity = fn_def.args.args.len();
-                    let arity_key = format!("{}/{}", constructor_name, arity);
-                    // Register at arity key (may override default for non-Map types)
-                    if signature == arity_key || !untyped_arities.contains(&arity) {
-                        self.function_mapping.insert(arity_key, function_id);
-                    }
-
-                    // Also add a type-based signature using parameter type names for better matching
-                    let param_types: Vec<String> = fn_def
-                        .args
-                        .args
-                        .iter()
-                        .map(|arg| {
-                            let type_annotation = arg
-                                .type_annotation
-                                .as_ref()
-                                .cloned()
-                                .unwrap_or_else(|| "Any".to_string());
-                            // Normalize type annotation to match VM's get_val_type_name format
-                            self.signature_param_type(&Self::normalize_type_annotation(
-                                &type_annotation,
-                            ))
-                        })
-                        .collect();
-                    let typed_key =
-                        format!("{}/{}:{}", constructor_name, arity, param_types.join(","));
-                    if !leaves_map_key(&typed_key) {
-                        self.function_mapping.insert(typed_key.clone(), function_id);
-                    }
-
-                    tracing::trace!(
-                        "Compiler: Registered typed constructor overload: '{}' -> function ID {}",
-                        typed_key,
-                        function_id
-                    );
 
                     // Also store bare name mapping as a convenience (will be disambiguated by arity later)
                     self.function_mapping
@@ -6956,10 +6927,9 @@ impl Compiler {
                         .or_insert(function_id);
 
                     tracing::trace!(
-                        "Compiler: Registered type constructor overload '{}' (arity {}), sig '{}' with function ID {}",
+                        "Compiler: Registered type constructor overload '{}' as {:?} with function ID {}",
                         constructor_name,
-                        arity,
-                        signature,
+                        ctor_keys[index],
                         function_id
                     );
                 }
@@ -7266,6 +7236,47 @@ impl Compiler {
         Ok(reg)
     }
 
+    /// The type to build a payload written as the name `payload` with, and
+    /// whether what it builds stays as it is. A record or newtype payload is
+    /// held as its contents. An enum's variant says which one it is, so a
+    /// payload of an enum keeps it (`Msg.Do(Op.Set(3))`), and so does one of
+    /// an alias of an enum or a union (`Cmd type Op`, `Fig type Circle | Square`).
+    fn variant_payload_type(&self, payload: &str) -> (String, bool) {
+        // The cap only bounds aliases that form a cycle.
+        const MAX_ALIASES: usize = 16;
+        let as_written = |keeps_tag| (payload.to_string(), keeps_tag);
+        let Some(mut qualified) = self.resolve_constraint_type(payload.trim()) else {
+            return as_written(false);
+        };
+        let mut checks_itself = false;
+        for _ in 0..MAX_ALIASES {
+            let Some(def) = self.constraint_type_defs.get(&qualified) else {
+                break;
+            };
+            if def.variants.is_some() {
+                // The alias's own check, if it has one, still has to run.
+                return if checks_itself {
+                    as_written(true)
+                } else {
+                    (qualified, true)
+                };
+            }
+            checks_itself |= def.refinement.is_some() || def.constructor_functions.is_some();
+            let namespace = constraint_specs::namespace_of(&qualified);
+            match &def.type_alias {
+                Some(TypeExpr::Union(_) | TypeExpr::Optional(_)) => return as_written(true),
+                Some(TypeExpr::Simple(name) | TypeExpr::Named(name)) => {
+                    match self.resolve_constraint_type_in(name, namespace) {
+                        Some(base) => qualified = base,
+                        None => break,
+                    }
+                }
+                _ => break,
+            }
+        }
+        as_written(false)
+    }
+
     /// Compile a constructor function for a single variant
     fn compile_variant_constructor(
         &mut self,
@@ -7327,15 +7338,16 @@ impl Compiler {
             // `Ask | Bid`) checks its data as a record field of that type
             // would, and takes the data as given, tags included.
             let parsed_payload = crate::lang::parser::parse_type_annotation(type_ref);
-            let payload_expr = parsed_payload.clone().filter(|expr| {
-                !matches!(
-                    expr,
-                    TypeExpr::Named(_) | TypeExpr::Simple(_) | TypeExpr::Builtin(_) | TypeExpr::Any
-                )
-            });
             // An `Any` payload holds what it's given, an Err included, as an
             // `Any` field does.
-            let any_payload = matches!(parsed_payload, Some(TypeExpr::Any));
+            let any_payload = parsed_payload.as_ref().is_some_and(Self::holds_a_result);
+            let payload_expr = parsed_payload.clone().filter(|expr| {
+                !any_payload
+                    && !matches!(
+                        expr,
+                        TypeExpr::Named(_) | TypeExpr::Simple(_) | TypeExpr::Builtin(_)
+                    )
+            });
             // A built-in payload holds what its check gives: the value a
             // newtype holds, exactly converted numbers.
             let builtin_payload = matches!(parsed_payload, Some(TypeExpr::Builtin(_)))
@@ -7345,12 +7357,16 @@ impl Compiler {
             // tag: a variant of another enum is no value of a newtype.
             let data_reg = 1;
 
+            let (payload_type, keeps_tag) = match &payload_expr {
+                Some(_) => (type_ref.clone(), true),
+                None => self.variant_payload_type(type_ref),
+            };
             let associated_type_info = match &payload_expr {
                 Some(expr) => self.build_checked_type_info(expr),
                 // Type_info for the associated type (for ConstructTyped
                 // instruction). It has no $all_fields, so the VM calls the
                 // type's constructor.
-                None => self.build_custom_type_info(type_ref),
+                None => self.build_custom_type_info(&payload_type),
             };
             let associated_type_info_constant = self
                 .program
@@ -7435,8 +7451,8 @@ impl Compiler {
                     // If validation failed (error), return the error immediately
                     Instruction::ReturnIfErr { src: 7 },
                 ]);
-                instructions.push(if payload_expr.is_some() {
-                    // A type expression's value is kept as it's built.
+                instructions.push(if keeps_tag {
+                    // The value is kept as it's built.
                     Instruction::Move { dest: 8, src: 7 }
                 } else {
                     // R8 = extract just the raw data from the typed result
@@ -7566,7 +7582,13 @@ impl Compiler {
 
         self.program.functions.push(function_info);
         // An `Any` payload receives an Err as it is (see `any_payload`).
-        if variant.type_ref.as_deref().map(str::trim) == Some("Any") {
+        if variant
+            .type_ref
+            .as_deref()
+            .and_then(crate::lang::parser::parse_type_annotation)
+            .as_ref()
+            .is_some_and(Self::holds_a_result)
+        {
             self.program.result_params.insert(function_id, vec![true]);
         }
 
@@ -7882,7 +7904,9 @@ impl Compiler {
             TypeExpr::Simple(name) | TypeExpr::Named(name) => {
                 if Self::is_builtin_type_name(name) {
                     if include_builtin {
-                        Self::simple_type_info(name)
+                        // A `Result` holds any value: an Ok, an Err, or a
+                        // plain one, which reads as an Ok.
+                        Self::simple_type_info(if name == "Result" { "Any" } else { name })
                     } else {
                         Val::map_empty()
                     }
@@ -7917,7 +7941,9 @@ impl Compiler {
                 type_info.insert(Val::from("$literal"), Val::from(lit.to_string()));
                 Val::map(type_info)
             }
-            TypeExpr::Generic(name, _) => self.build_custom_type_info(name),
+            // `Result<T, E>` holds what a `Result` does.
+            TypeExpr::Generic(name, _) => self
+                .build_field_type_info_from_expr(&TypeExpr::Named(name.clone()), include_builtin),
         }
     }
 
@@ -7999,6 +8025,21 @@ impl Compiler {
                 | "Any"
                 | "Result"
         )
+    }
+
+    /// Whether a field or payload of this type keeps a Result it's given: one
+    /// that is `Any`, `Result`, `Result<T, E>`, or may be one of them. Each of
+    /// them holds any value.
+    fn holds_a_result(type_expr: &TypeExpr) -> bool {
+        match type_expr {
+            TypeExpr::Any => true,
+            TypeExpr::Simple(name) | TypeExpr::Named(name) | TypeExpr::Generic(name, _) => {
+                matches!(name.as_str(), "Any" | "Result")
+            }
+            TypeExpr::Optional(inner) => Self::holds_a_result(inner),
+            TypeExpr::Union(members) => members.iter().any(Self::holds_a_result),
+            TypeExpr::Builtin(_) | TypeExpr::Literal(_) => false,
+        }
     }
 
     /// Check if a Val is an empty map
@@ -8708,14 +8749,9 @@ impl Compiler {
                 Ok(result_reg)
             }
             crate::lang::ast::DeepPath::Index(index) => {
-                // Vector index access: obj[index]
-                // Use DotAccess with the index as a string property for now
-                // The VM will handle the conversion for vector indexing
+                // Vector index access: obj[index], or a Map's Int key
                 let result_reg = self.allocate_register();
-                let index_str = index.to_string();
-                let index_constant = self
-                    .program
-                    .add_constant(Constant::Val(Val::from(index_str)));
+                let index_constant = self.index_constant(*index);
 
                 self.emit_instruction(Instruction::DotAccess {
                     dest: result_reg,
@@ -8839,10 +8875,7 @@ impl Compiler {
             }
             crate::lang::ast::DeepPath::Index(index) => {
                 // Vector index assignment: obj[index] = value
-                let index_str = index.to_string();
-                let index_constant = self
-                    .program
-                    .add_constant(Constant::Val(Val::from(index_str)));
+                let index_constant = self.index_constant(*index);
 
                 self.emit_instruction(Instruction::DotSet {
                     object: base_reg,
@@ -8886,8 +8919,15 @@ impl Compiler {
                 Ok(())
             }
             crate::lang::ast::DeepPath::Chain(left, right) => {
-                // Chained assignment: obj.key1.key2 = value
-                // We need to navigate to the parent path and then set the final property
+                // Chained assignment: obj.key1.key2 = value. Read the first
+                // part, set the rest of the path in it, and write it back.
+                // Reading the parent of the last part instead would read each
+                // part above it again to write it back, which copies it.
+                if let crate::lang::ast::DeepPath::Chain(first, second) = left.as_ref() {
+                    let rest = crate::lang::ast::DeepPath::Chain(second.clone(), right.clone());
+                    let path = crate::lang::ast::DeepPath::Chain(first.clone(), Box::new(rest));
+                    return self.compile_deep_set_recursive(base_reg, &path, value_reg);
+                }
 
                 // Create a register to hold the intermediate object
                 let intermediate_reg = self.allocate_register();
@@ -8897,8 +8937,7 @@ impl Compiler {
                 let right_requires_vec = Self::deep_path_starts_with_literal_vector_selector(right);
                 let right_requires_existing = Self::deep_path_starts_with_dynamic_index(right);
 
-                // First, navigate to the parent object using the left path
-                // This will recursively handle nested chains
+                // First, read the part to write in
                 self.compile_deep_path_access_or_create_with_default(
                     base_reg,
                     left,
@@ -8910,8 +8949,7 @@ impl Compiler {
                 // Now set the property in the intermediate object
                 self.compile_deep_set_recursive(intermediate_reg, right, value_reg)?;
 
-                // Finally, store the modified intermediate object back
-                // We need to set it back at the left path
+                // Finally, store the modified intermediate object back.
                 // A typed part whose update failed is now its
                 // `ConstraintError`; writing it back makes the whole value
                 // that error (see `Instruction::DotSet`'s `back`).
@@ -8985,10 +9023,7 @@ impl Compiler {
             }
             crate::lang::ast::DeepPath::Index(index) => {
                 // Index access with default based on what comes next
-                let index_str = index.to_string();
-                let index_constant = self
-                    .program
-                    .add_constant(Constant::Val(Val::from(index_str)));
+                let index_constant = self.index_constant(*index);
                 if next_requires_existing {
                     self.emit_instruction(Instruction::DotAccess {
                         dest: dest_reg,
@@ -9044,6 +9079,13 @@ impl Compiler {
                 Ok(())
             }
         }
+    }
+
+    /// The property of `value[1]`: an Int, so it is a position in a Vec, Str or
+    /// Bytes and the key `1` of a Map, as `value[k]` is when `k` holds 1.
+    fn index_constant(&mut self, index: usize) -> ConstantId {
+        self.program
+            .add_constant(Constant::Val(Val::Int(index as i64)))
     }
 
     fn deep_path_starts_with_literal_vector_selector(
@@ -9111,11 +9153,8 @@ impl Compiler {
                 Ok(())
             }
             crate::lang::ast::DeepPath::Index(index) => {
-                // Index assignment (treating as string key)
-                let index_str = index.to_string();
-                let index_constant = self
-                    .program
-                    .add_constant(Constant::Val(Val::from(index_str)));
+                // Index assignment, or a Map's Int key
+                let index_constant = self.index_constant(*index);
 
                 self.emit_instruction(Instruction::DotSet {
                     object: base_reg,
@@ -9195,6 +9234,84 @@ impl Compiler {
         self.program.entry_point.push(instruction);
     }
 
+    /// Compile the value a body binds to `name`. A function or type is
+    /// registered under that name, so it can call itself and a `match` can
+    /// test for it.
+    fn compile_bound_value(&mut self, name: &str, value: &Value) -> Result<RegisterId, String> {
+        match value {
+            Value::Fn(function_defs) => self.compile_named_function_in_flow(name, function_defs),
+            Value::TypeDef(type_def) => self.compile_type_constructor(name, type_def, false),
+            Value::TypeImplementation(type_impl) => self.compile_type_implementation(type_impl),
+            _ => self.compile_value(value),
+        }
+    }
+
+    /// Compile one step of a flow, whose bindings the flow collects when
+    /// `collected`. What `value` binds in a block of its own is then kept
+    /// apart by a flow around it, whose collected value nothing reads.
+    fn compile_flow_step(
+        &mut self,
+        value: &Value,
+        collected: bool,
+        compile: impl FnOnce(&mut Self) -> Result<RegisterId, String>,
+    ) -> Result<RegisterId, String> {
+        self.compile_apart(
+            collected && local_names::binds_in_flow_around(value),
+            compile,
+        )
+    }
+
+    /// Compile something whose bindings the flow around it must not collect,
+    /// when `apart`: they stay in scope there, in a flow of their own.
+    fn compile_apart(
+        &mut self,
+        apart: bool,
+        compile: impl FnOnce(&mut Self) -> Result<RegisterId, String>,
+    ) -> Result<RegisterId, String> {
+        if !apart {
+            return compile(self);
+        }
+        self.emit_instruction(Instruction::BeginFlow {
+            flow_type: crate::lang::bytecode::FlowType::Serial,
+            result_modifier: crate::lang::bytecode::FlowResultModifier::One,
+            source: None,
+            origin_name: None,
+        });
+        let value_reg = compile(self)?;
+        let unread = self.allocate_register();
+        self.emit_instruction(Instruction::EndFlow { dest: unread });
+        Ok(value_reg)
+    }
+
+    /// Compile `target value` in a body: bind the name, or write the value
+    /// at the path the target carries.
+    fn compile_body_binding(&mut self, var: &Var, value: &Value) -> Result<RegisterId, String> {
+        let name = var.sym.name();
+        // The flow around this collects `name`, not what its value binds.
+        let collected = std::mem::take(&mut self.in_collecting_flow);
+        // A reference parsed inside a flow carries its path as a read path.
+        // In assignment position that same path is the write target.
+        if let Some(path) = var.deep_set.as_ref().or(var.deep_path.as_ref()) {
+            let value_reg =
+                self.compile_flow_step(value, collected, |compiler| compiler.compile_value(value))?;
+            self.compile_deep_set_assignment(name, path, value_reg)?;
+            return Ok(value_reg);
+        }
+        let value_reg = self.compile_flow_step(value, collected, |compiler| {
+            compiler.compile_bound_value(name, value)
+        })?;
+        if matches!(
+            value,
+            Value::Fn(_) | Value::TypeDef(_) | Value::TypeImplementation(_)
+        ) {
+            self.store_definition(name, value_reg);
+        } else {
+            let checked_reg = self.constrain_binding(var, value, value_reg);
+            self.store_variable(name, checked_reg);
+        }
+        Ok(value_reg)
+    }
+
     /// Store a named function, type constructor or type implementation that
     /// a body defines. Those resolve statically under their qualified names,
     /// so the name is not recorded as a shadowing local (see `local_names`).
@@ -9207,11 +9324,8 @@ impl Compiler {
     /// Store a variable in the current scope
     fn store_variable(&mut self, name: &str, register: RegisterId) {
         tracing::trace!("Storing variable '{}' in register {}", name, register);
-        if self.emitting_function_body {
-            self.enclosing_bindings.push(name.to_string());
-        }
-
         if self.emitting_function_body || self.compiling_top_level_value {
+            self.enclosing_bindings.push(name.to_string());
             self.local_names.push(name.to_string());
         }
 
@@ -9349,29 +9463,25 @@ impl Compiler {
             Value::Ref(Ref::Var(var_ref)) => {
                 let var_name = var_ref.var.sym.name();
                 // If variable is not bound and not excluded from capture, it's free
-                if !bound_vars.contains(var_name)
-                    && !self.should_exclude_from_capture(var_name, var_ref)
-                {
+                if !bound_vars.contains(var_name) && !self.should_exclude_from_capture(var_name) {
                     free_vars.insert(var_name.to_string());
                 }
-                // A dynamic index, as in `items[i]`, reads `i` too.
-                if let Some(deep_path) = &var_ref.var.deep_path {
-                    let mut index_vars = Vec::new();
-                    collect_dynamic_index_vars(deep_path, &mut index_vars);
-                    for index_var in index_vars {
-                        if !bound_vars.contains(index_var) {
-                            free_vars.insert(index_var.to_string());
-                        }
+                // A dynamic index, as in `items[i]`, reads `i` too, in a
+                // write (`m[k] 1`) as in a read.
+                for index_var in var_path_index_vars(&var_ref.var) {
+                    if !bound_vars.contains(index_var) {
+                        free_vars.insert(index_var.to_string());
                     }
                 }
             }
-            Value::FnCall(fn_call) => {
-                // Check function name
-                self.collect_free_variables(&fn_call.function, free_vars, bound_vars);
-                // Check arguments
-                for arg in &fn_call.args {
-                    self.collect_free_variables(&arg.value, free_vars, bound_vars);
+            // `...xs` reads `xs`.
+            Value::VariadicExpansion(name) => {
+                if !bound_vars.contains(name) && !self.should_exclude_from_capture(name) {
+                    free_vars.insert(name.clone());
                 }
+            }
+            Value::FnCall(fn_call) => {
+                self.collect_free_variables_in_call(fn_call, free_vars, bound_vars);
             }
             Value::Flow(flow) if flow.flow_type == crate::lang::ast::FlowType::Pipe => {
                 // A pipe's elements are all expressions, its first the piped
@@ -9563,6 +9673,24 @@ impl Compiler {
         bound_vars.insert(name.to_string());
     }
 
+    fn collect_free_variables_in_call(
+        &self,
+        call: &FnCall,
+        free_vars: &mut AHashSet<String>,
+        bound_vars: &mut AHashSet<String>,
+    ) {
+        self.collect_free_variables(&call.function, free_vars, bound_vars);
+        for arg in &call.args {
+            self.collect_free_variables(&arg.value, free_vars, bound_vars);
+        }
+        // `f(x)[i]` reads `i`.
+        for index_var in path_index_vars(&call.result_path) {
+            if !bound_vars.contains(index_var) {
+                free_vars.insert(index_var.to_string());
+            }
+        }
+    }
+
     /// Walk a `Val` looking for embedded `AstNode` boxes (used inside Map/Vec
     /// literals for non-literal entry values) and recurse back into the AST
     /// walker. Pure literals (Int, Str, etc.) are no-ops.
@@ -9578,10 +9706,7 @@ impl Compiler {
                     self.collect_free_variables(&ast_node.0, free_vars, bound_vars);
                 } else if let Some(call) = boxed.as_any().downcast_ref::<crate::lang::ast::FnCall>()
                 {
-                    self.collect_free_variables(&call.function, free_vars, bound_vars);
-                    for arg in &call.args {
-                        self.collect_free_variables(&arg.value, free_vars, bound_vars);
-                    }
+                    self.collect_free_variables_in_call(call, free_vars, bound_vars);
                 }
             }
             Val::Map(map) => {
@@ -9642,11 +9767,7 @@ impl Compiler {
             .unwrap_or_default()
     }
 
-    fn should_exclude_from_capture(
-        &self,
-        var_name: &str,
-        _var_ref: &crate::lang::ast::VarRef,
-    ) -> bool {
+    fn should_exclude_from_capture(&self, var_name: &str) -> bool {
         // Exclude VM builtins and functions that can be resolved through normal lookup
         if var_name == "call-lib" {
             return true;
@@ -10092,35 +10213,23 @@ impl Compiler {
                         value_expr
                     );
 
-                    // Compile the value expression
-                    let value_reg = self.compile_value(value_expr)?;
-
-                    // A reference parsed inside a flow carries its path as a
-                    // read path. In assignment position that same path is the
-                    // write target.
-                    if let Some(deep_set_path) = var_ref
-                        .var
-                        .deep_set
-                        .as_ref()
-                        .or(var_ref.var.deep_path.as_ref())
-                    {
-                        self.compile_deep_set_assignment(var_name, deep_set_path, value_reg)?;
-                    } else if matches!(
-                        value_expr,
-                        Value::Fn(_) | Value::TypeDef(_) | Value::TypeImplementation(_)
-                    ) {
-                        self.store_definition(var_name, value_reg);
-                    } else {
-                        let value_reg = self.constrain_binding(&var_ref.var, value_expr, value_reg);
-                        self.store_variable(var_name, value_reg);
-                    }
-
+                    self.in_collecting_flow = true;
+                    let compiled = self.compile_body_binding(&var_ref.var, value_expr);
+                    self.in_collecting_flow = false;
+                    compiled?;
                     i += 2; // Skip both expressions
                     continue;
                 }
 
-                // Not a variable assignment, compile normally
-                self.compile_value(&flow.expressions[i])?;
+                let step = &flow.expressions[i];
+                if matches!(step, Value::MultipleValues(_)) {
+                    self.in_collecting_flow = true;
+                    let compiled = self.compile_value(step);
+                    self.in_collecting_flow = false;
+                    compiled?;
+                } else {
+                    self.compile_flow_step(step, true, |compiler| compiler.compile_value(step))?;
+                }
                 i += 1;
             }
         }
@@ -10159,10 +10268,20 @@ impl Compiler {
         };
 
         // Build dependency graph for this flow
-        let (dependency_graph, _var_sources) = self.build_dependency_graph(flow)?;
+        let (dependency_graph, var_sources) = self.build_dependency_graph(flow)?;
 
         // Perform topological sort to detect circular dependencies
-        let execution_order = self.topological_sort(&dependency_graph)?;
+        let execution_order = match self.topological_sort(&dependency_graph) {
+            Ok(order) => order,
+            Err(message) => {
+                let source = dependency_graph::names_in_cycle(&dependency_graph)
+                    .first()
+                    .and_then(|name| var_sources.get(*name))
+                    .and_then(|source| source.as_ref())
+                    .or(flow.src.as_ref());
+                return Err(self.error_at("circular-dependency", source, message));
+            }
+        };
 
         // Group variables by dependency level
         let dependency_levels =
@@ -10244,13 +10363,15 @@ impl Compiler {
                     // path was silently dropped and the root rebound to the
                     // bare value. Reject it instead of losing data.
                     if var_ref.var.deep_set.is_some() || var_ref.var.deep_path.is_some() {
-                        return Err(format!(
+                        let message = format!(
                             "Deep-path assignment ('{}...') is not supported inside a \
                              parallel flow: branches run concurrently, so writing into an \
                              existing binding has no defined order. Bind a new name in the \
                              branch and merge after the flow, or use a serial flow.",
                             var_name
-                        ));
+                        );
+                        let source = var_ref.src.as_ref().or(var_ref.var.src.as_ref());
+                        return Err(self.error_at("parallel-deep-path", source, message));
                     }
 
                     tracing::trace!(
@@ -10398,70 +10519,7 @@ impl Compiler {
                                 value_expr
                             );
 
-                            // Special handling for function definitions to enable TCO
-                            // When a function is defined with a name (e.g., sum-acc fn (n, acc) {...}),
-                            // we need to register it properly so recursive calls can be optimized
-                            if let Value::Fn(function_defs) = value_expr {
-                                let value_reg =
-                                    self.compile_named_function_in_flow(var_name, function_defs)?;
-                                self.store_definition(var_name, value_reg);
-                                last_reg = value_reg;
-                                i += 2;
-                                continue;
-                            }
-
-                            // Special handling for type definitions in flow variable assignments
-                            // Use the variable name (e.g., "Measurement") instead of "anonymous_type"
-                            if let Value::TypeDef(type_def) = value_expr {
-                                tracing::trace!(
-                                    "Compiler: Compiling type definition in flow for variable '{}'",
-                                    var_name
-                                );
-                                let value_reg =
-                                    self.compile_type_constructor(var_name, type_def, false)?;
-                                self.store_definition(var_name, value_reg);
-                                last_reg = value_reg;
-                                i += 2;
-                                continue;
-                            }
-
-                            // Special handling for type implementations in flow variable assignments
-                            if let Value::TypeImplementation(type_impl) = value_expr {
-                                tracing::trace!(
-                                    "Compiler: Compiling type implementation in flow: {} -> {}",
-                                    type_impl.source_type,
-                                    type_impl.target_type
-                                );
-                                let value_reg = self.compile_type_implementation(type_impl)?;
-                                self.store_definition(var_name, value_reg);
-                                last_reg = value_reg;
-                                i += 2;
-                                continue;
-                            }
-
-                            // Compile the value expression
-                            let value_reg = self.compile_value(value_expr)?;
-
-                            // A path-bearing reference followed by a value is
-                            // a deep assignment, not a rebinding of its root.
-                            if let Some(deep_set_path) = var_ref
-                                .var
-                                .deep_set
-                                .as_ref()
-                                .or(var_ref.var.deep_path.as_ref())
-                            {
-                                self.compile_deep_set_assignment(
-                                    var_name,
-                                    deep_set_path,
-                                    value_reg,
-                                )?;
-                            } else {
-                                let value_reg =
-                                    self.constrain_binding(&var_ref.var, value_expr, value_reg);
-                                self.store_variable(var_name, value_reg);
-                            }
-
-                            last_reg = value_reg;
+                            last_reg = self.compile_body_binding(&var_ref.var, value_expr)?;
                             i += 2; // Skip both expressions
                             continue;
                         }
@@ -11286,8 +11344,20 @@ impl Compiler {
                 value: value_reg,
             });
             wrapped_reg
-        } else {
+        } else if matches!(
+            match_expr.value.as_ref(),
+            Value::Val(val, _) if !matches!(val, Val::Map(_) | Val::Box(_))
+        ) {
             value_reg
+        } else {
+            // Without them the match takes its subject as a parameter takes
+            // its argument: an Ok unwraps, and an Err halts.
+            let subject_reg = self.allocate_register();
+            self.emit_instruction(Instruction::ConsumeResult {
+                dest: subject_reg,
+                value: value_reg,
+            });
+            subject_reg
         };
 
         // Allocate result register
@@ -11485,9 +11555,7 @@ impl Compiler {
             });
 
             // Enter a new lexical scope for this branch
-            self.emit_instruction(Instruction::EnterScope {
-                scope_type: crate::lang::bytecode::ScopeType::Flow,
-            });
+            let scope = self.enter_branch_scope();
 
             // For Result.Ok/Result.Err arms, unwrap $val so the matched variable
             // refers to the payload, not the Result wrapper. This prevents
@@ -11587,7 +11655,7 @@ impl Compiler {
             let body_result_reg = body_result?;
 
             // Exit the lexical scope
-            self.emit_instruction(Instruction::ExitScope);
+            self.exit_branch_scope(scope);
 
             // Store the branch result
             let branch_end_name_id = self.program.add_string_ref(branch_name.clone());
@@ -11698,9 +11766,7 @@ impl Compiler {
 
                     // Enter a new lexical scope for this conditional branch
                     // This is crucial because the VM always executes all branches
-                    self.emit_instruction(Instruction::EnterScope {
-                        scope_type: crate::lang::bytecode::ScopeType::Flow,
-                    });
+                    let scope = self.enter_branch_scope();
 
                     // TCO: Branch result IS in tail position if the cond is in tail position
                     self.in_tail_position = saved_tail_position;
@@ -11728,7 +11794,7 @@ impl Compiler {
                     };
 
                     // Exit the lexical scope for this conditional branch
-                    self.emit_instruction(Instruction::ExitScope);
+                    self.exit_branch_scope(scope);
 
                     // Store the branch result
                     let branch_end_name_id = self.program.add_string_ref(branch_name.clone());
@@ -11777,14 +11843,12 @@ impl Compiler {
                         });
 
                         // Enter scope for the default branch
-                        self.emit_instruction(Instruction::EnterScope {
-                            scope_type: crate::lang::bytecode::ScopeType::Flow,
-                        });
+                        let scope = self.enter_branch_scope();
 
                         let default_reg = self.compile_value(expr)?;
 
                         // Exit scope
-                        self.emit_instruction(Instruction::ExitScope);
+                        self.exit_branch_scope(scope);
 
                         // Emit CondBranchEnd to allow VM to skip when previous branch matched
                         self.emit_instruction(Instruction::CondBranchEnd {

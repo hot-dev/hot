@@ -400,7 +400,7 @@ fn search_result_to_val(result: &store::SearchResult) -> Val {
     map.insert(Val::from("value"), json_to_val(result.entry.value.clone()));
     map.insert(
         Val::from("score"),
-        Val::Dec(fastnum::D256::from(result.score)),
+        Val::dec(fastnum::D256::from(result.score)),
     );
     Val::map(map)
 }
@@ -930,14 +930,16 @@ pub fn slice(vm: &mut VirtualMachine, args: &[Val]) -> HotResult<Val> {
         Err(e) => return HotResult::Err(e),
     };
 
+    // As `::hot::coll/slice` reads positions: one before the start is the start.
+    // A negative count would reach SQL, where PostgreSQL refuses it.
     let start = match &args[1] {
-        Val::Int(i) => *i as usize,
+        Val::Int(i) => (*i).max(0) as usize,
         _ => return HotResult::Err(Val::from("::hot::store/slice expects Int for start")),
     };
 
     let end = if args.len() == 3 {
         match &args[2] {
-            Val::Int(i) => Some(*i as usize),
+            Val::Int(i) => Some((*i).max(0) as usize),
             _ => return HotResult::Err(Val::from("::hot::store/slice expects Int for end")),
         }
     } else {

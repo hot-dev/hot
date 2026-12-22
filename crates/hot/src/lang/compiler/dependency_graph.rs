@@ -10,8 +10,8 @@
 //! beyond the AST it walks.
 
 use super::Compiler;
-use crate::lang::ast::{Flow, FnArgs, FnCall, Ref, Value};
-use crate::val::Val;
+use super::reads::{Read, free_reads};
+use crate::lang::ast::{Flow, Ref, Source, Value};
 use ahash::AHashMap;
 use indexmap::{IndexMap, IndexSet};
 use std::collections::VecDeque;
@@ -27,160 +27,23 @@ use std::collections::VecDeque;
 ///   (both the bindings and each one's dependencies, so every order derived
 ///   from it is the same on every compile)
 /// - var_sources: Map from variable name to source location (for error reporting)
-type DependencyGraphResult = (IndexMap<String, IndexSet<String>>, IndexMap<String, ()>);
+type DependencyGraphResult = (
+    IndexMap<String, IndexSet<String>>,
+    IndexMap<String, Option<Source>>,
+);
 
 impl Compiler {
-    /// Extract all variable dependencies from a value expression
-    /// Returns a set of variable names that this value depends on
+    /// The bare names a value expression reads from around it, so not the
+    /// ones its own blocks and parameters bind: a branch's local can share
+    /// its name with another branch.
     fn extract_dependencies(&self, value: &Value) -> IndexSet<String> {
         let mut deps = IndexSet::new();
-        self.extract_dependencies_recursive(value, &mut deps);
+        free_reads(value, &mut |read| {
+            if let Read::Name(name, _) = read {
+                deps.insert(name.to_string());
+            }
+        });
         deps
-    }
-
-    /// Recursively extract dependencies from a value expression
-    #[allow(clippy::only_used_in_recursion)]
-    fn extract_dependencies_recursive(&self, value: &Value, deps: &mut IndexSet<String>) {
-        match value {
-            Value::Val(val, _) => self.extract_dependencies_in_val(val, deps),
-            Value::Ref(reference) => match reference {
-                Ref::Var(var_ref) => {
-                    // All Ref::Var are local variable references
-                    // (namespaced references use Ref::Ns)
-                    deps.insert(var_ref.var.sym.to_string());
-                    // A dynamic index, as in `items[i]`, reads `i` too.
-                    if let Some(deep_path) = &var_ref.var.deep_path {
-                        let mut index_vars = Vec::new();
-                        super::collect_dynamic_index_vars(deep_path, &mut index_vars);
-                        deps.extend(index_vars.into_iter().map(str::to_string));
-                    }
-                }
-                Ref::Ns(_) => {
-                    // Namespaced references are not local dependencies
-                }
-            },
-            Value::FnCall(fn_call) => {
-                // Check if function itself is a dependency (e.g., calling a variable that holds a function)
-                self.extract_dependencies_recursive(fn_call.function.as_ref(), deps);
-
-                // Extract dependencies from arguments
-                for arg in &fn_call.args {
-                    self.extract_dependencies_recursive(&arg.value, deps);
-                }
-            }
-            Value::Flow(flow) => {
-                // Extract dependencies from flow expressions
-                for expr in &flow.expressions {
-                    self.extract_dependencies_recursive(expr, deps);
-                }
-            }
-            Value::Fn(fn_defs) => {
-                for fn_def in fn_defs {
-                    self.extract_body_dependencies(&fn_def.args, &fn_def.body, deps);
-                }
-            }
-            Value::TypeDef(type_def) => {
-                // A constructor's body reads as a function's does.
-                for constructor in type_def.constructor_functions.iter().flatten() {
-                    self.extract_body_dependencies(&constructor.args, &constructor.body, deps);
-                }
-            }
-            Value::TypeImplementation(_) | Value::Unbound(_) => {}
-            Value::Cond(_, condition, result_flow) => {
-                self.extract_dependencies_recursive(condition, deps);
-                for expr in &result_flow.expressions {
-                    self.extract_dependencies_recursive(expr, deps);
-                }
-            }
-            Value::CondDefault(flow) => {
-                for expr in &flow.expressions {
-                    self.extract_dependencies_recursive(expr, deps);
-                }
-            }
-            Value::Match(match_expr) => {
-                self.extract_dependencies_recursive(&match_expr.value, deps);
-                for arm in &match_expr.arms {
-                    self.extract_dependencies_recursive(&arm.body, deps);
-                }
-            }
-            Value::TemplateLiteral(template) => {
-                for part in &template.parts {
-                    if let crate::lang::ast::TemplatePart::Expression(expr) = part {
-                        self.extract_dependencies_recursive(expr.as_ref(), deps);
-                    }
-                }
-            }
-            Value::Raw(inner) | Value::Do(inner) | Value::Spread(inner) => {
-                self.extract_dependencies_recursive(inner, deps);
-            }
-            Value::VariadicExpansion(identifier) => {
-                deps.insert(identifier.clone());
-            }
-            Value::MultipleValues(values) => {
-                for value in values {
-                    self.extract_dependencies_recursive(value, deps);
-                }
-            }
-            Value::Lambda(lambda) => {
-                self.extract_body_dependencies(&lambda.args, &lambda.body, deps);
-            }
-            Value::MatchArm(arm) => {
-                // Extract dependencies from match arm body
-                self.extract_dependencies_recursive(&arm.body, deps);
-            }
-            Value::MapWithSpread {
-                base_entries,
-                spread_entries,
-            } => {
-                for entry in base_entries.values() {
-                    self.extract_dependencies_in_val(entry, deps);
-                }
-                for (_, spread_val) in spread_entries {
-                    self.extract_dependencies_recursive(spread_val, deps);
-                }
-            }
-            Value::Placeholder(_) => {}
-        }
-    }
-
-    /// Dependencies of a function or lambda body. A parameter is the body's
-    /// own, so a block binding of the same name is not read through it.
-    fn extract_body_dependencies(&self, args: &FnArgs, body: &Value, deps: &mut IndexSet<String>) {
-        let mut read = IndexSet::new();
-        self.extract_dependencies_recursive(body, &mut read);
-        for arg in &args.args {
-            read.shift_remove(arg.var.sym.name());
-        }
-        deps.extend(read);
-    }
-
-    /// Dependencies of a literal. A Map or Vec literal holds each entry that
-    /// isn't itself a literal as a boxed expression, at any depth: `{x: a}`
-    /// and `[a, a]` read `a`. Missing them scheduled such a binding beside
-    /// the one it reads, so it failed, or read an outer binding of the name.
-    fn extract_dependencies_in_val(&self, val: &Val, deps: &mut IndexSet<String>) {
-        match val {
-            Val::Box(boxed) => {
-                if let Some(fn_call) = boxed.as_any().downcast_ref::<FnCall>() {
-                    self.extract_dependencies_recursive(&Value::FnCall(fn_call.clone()), deps);
-                } else if let Some(node) =
-                    boxed.as_any().downcast_ref::<crate::lang::ast::AstNode>()
-                {
-                    self.extract_dependencies_recursive(&node.0, deps);
-                }
-            }
-            Val::Map(map) => {
-                for entry in map.values() {
-                    self.extract_dependencies_in_val(entry, deps);
-                }
-            }
-            Val::Vec(elements) => {
-                for element in elements.iter() {
-                    self.extract_dependencies_in_val(element, deps);
-                }
-            }
-            _ => {}
-        }
     }
 
     /// Build a dependency graph for variables in a flow
@@ -189,7 +52,7 @@ impl Compiler {
     /// - var_sources maps each variable to its source location (for error reporting)
     pub fn build_dependency_graph(&self, flow: &Flow) -> Result<DependencyGraphResult, String> {
         let mut graph: IndexMap<String, IndexSet<String>> = IndexMap::new();
-        let var_sources: IndexMap<String, ()> = IndexMap::new();
+        let mut var_sources: IndexMap<String, Option<Source>> = IndexMap::new();
         // The functions and types the flow declares, and its other bindings.
         let mut declared: IndexSet<String> = IndexSet::new();
         let mut evaluated: Vec<String> = Vec::new();
@@ -204,6 +67,9 @@ impl Compiler {
             {
                 let var_name = var_ref.var.sym.to_string();
                 let value_expr = &flow.expressions[i + 1];
+                var_sources
+                    .entry(var_name.clone())
+                    .or_insert_with(|| var_ref.src.clone().or_else(|| var_ref.var.src.clone()));
 
                 // Extract dependencies from the value expression
                 let mut dependencies = self.extract_dependencies(value_expr);
@@ -330,15 +196,9 @@ impl Compiler {
 
         // Check for circular dependencies
         if result.len() != in_degree.len() {
-            let remaining: Vec<&str> = in_degree
-                .iter()
-                .filter(|(_, degree)| **degree > 0)
-                .map(|(name, _)| *name)
-                .collect();
-
             return Err(format!(
                 "Circular dependency detected in parallel flow. Variables involved: {}",
-                remaining.join(", ")
+                names_in_cycle(graph).join(", ")
             ));
         }
 
@@ -376,4 +236,29 @@ impl Compiler {
         }
         dependency_levels
     }
+}
+
+/// The bindings of `graph` that wait on themselves, directly or through
+/// others, in source order. A binding that only waits on one of those is not
+/// among them.
+pub(super) fn names_in_cycle(graph: &IndexMap<String, IndexSet<String>>) -> Vec<&str> {
+    graph
+        .keys()
+        .filter(|name| {
+            let mut seen: IndexSet<&str> = IndexSet::new();
+            let mut pending: Vec<&str> = vec![name];
+            while let Some(reader) = pending.pop() {
+                for read in graph.get(reader).into_iter().flatten() {
+                    if read == *name {
+                        return true;
+                    }
+                    if graph.contains_key(read) && seen.insert(read) {
+                        pending.push(read);
+                    }
+                }
+            }
+            false
+        })
+        .map(String::as_str)
+        .collect()
 }

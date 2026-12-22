@@ -688,6 +688,71 @@ async fn sentinels_reach_no_column_of_any_table_on_sqlite() {
     }
 }
 
+/// Ctx requirements of a package function reached through a map of functions:
+/// the run asks for the key, and records its value masked.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_ctx_key_reached_through_a_map_of_functions_is_required_and_masked() {
+    const VALUE: &str = "SENTINEL-PACKAGE-KEY-NNNNN";
+    let dir = tempfile::tempdir().unwrap();
+    let database = dir.path().join("package.db");
+    let uri = format!("sqlite:{}", database.display());
+    let write = |file: &str, text: &str| {
+        let path = dir.path().join(file);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, text).unwrap();
+    };
+    write(
+        "hot.hot",
+        &format!(
+            "::hot::conf ns\nhot.set.project \"package\"\nhot.project.package.src.paths [\"./src\", \"./pkg/lib/src\"]\nhot.db.uri \"{uri}\"\n"
+        ),
+    );
+    write(
+        "pkg/lib/src/lib.hot",
+        r#"::lib ns
+measure fn (key: Str): Int { length(key) }
+fetch meta {ctx: {"lib.key": {required: true}}}
+fn (): Str {
+    key ::hot::ctx/get("lib.key")
+    measure(key)
+    key
+}
+"#,
+    );
+    write(
+        "src/app.hot",
+        "::app ns\ntools {fetch: ::lib/fetch}\nmain fn (): Str { tools.fetch() }\n",
+    );
+    write("run.hot", "::run ns\nlength(::app/main())\n");
+    write(
+        "ctx.hot",
+        &format!("::ctxfile ns\n::hot::ctx/set(\"lib.key\", \"{VALUE}\")\n"),
+    );
+
+    let path = dir.path().to_path_buf();
+    let run = move |args: &'static [&'static str]| {
+        let path = path.clone();
+        tokio::task::spawn_blocking(move || run_hot(&path, args, &[]))
+    };
+    let refused = run(&["run", "run.hot"]).await.unwrap();
+    let message = String::from_utf8_lossy(&refused.stderr);
+    assert!(
+        !refused.status.success() && message.contains("lib.key"),
+        "a run without the key should not start: {message}"
+    );
+
+    let ran = run(&["run", "run.hot", "--emitter.type", "db", "--ctx", "ctx.hot"])
+        .await
+        .unwrap();
+    assert_ran(&ran, "package key", true);
+    let (found, calls) = scan_sqlite(&uri, &[VALUE.to_string()]).await;
+    assert_nothing_found(&found, "package key");
+    assert!(
+        calls.iter().any(|call| call.contains("<secret>")),
+        "the calls passing the key should be recorded: {calls:?}"
+    );
+}
+
 /// The same program through the same engine and emitter, under a persisted
 /// org and environment, which PostgreSQL requires of every write. `hot run`
 /// can't do this without an API server to resolve them.

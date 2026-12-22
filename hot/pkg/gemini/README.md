@@ -7,7 +7,7 @@ Google Gemini API bindings for Hot.
 Add this to the `deps` in your `hot.hot` file:
 
 ```hot
-"hot.dev/gemini": "1.3.0"
+"hot.dev/gemini": "1.3.1"
 ```
 
 ## Configuration
@@ -96,15 +96,18 @@ response ::gemini::images/generate({
     aspectRatio: "16:9"
 })
 
-// Generate and save to file (returns Media.Image)
+// Generate and save to file (returns AIMedia.Image)
+AIMedia ::ai::media/AIMedia
+
 result ::gemini::images/generate-to-file("output/sunset.png", "A serene lake at sunset")
 
 match result {
-    Media.Image => {
-        println(result.file.path)   // "output/sunset.png"
-        println(result.prompt)      // "A serene lake at sunset"
+    AIMedia.Image => {
+        println(result.media.file.path)  // "output/sunset.png"
+        println(result.prompt)           // "A serene lake at sunset"
     }
-    HttpError => { println("Error!") }
+    Result.Err => { println(`Error: ${result}`) }
+    _ => { println("No image came back") }
 }
 ```
 
@@ -113,12 +116,15 @@ match result {
 Gemini 2.0 Flash supports native image generation within chat responses:
 
 ```hot
+AIMedia ::ai::media/AIMedia
+
 // Generate image inline (unique to Gemini!)
 result ::gemini::images/generate-inline-to-file("output/robot.png", "Draw a cute robot watering plants")
 
 match result {
-    Media.Image => { println(result.file.path) }
-    HttpError => { println("Error!") }
+    AIMedia.Image => { println(result.media.file.path) }
+    Result.Err => { println(`Error: ${result}`) }
+    _ => { println("No image came back") }
 }
 ```
 
@@ -138,20 +144,29 @@ println(`Generated ${batch.succeeded} images`)
 
 ```hot
 // List available models
-models ::gemini::models/list()
+models ::gemini::models/list(::gemini::models/ModelsListRequest({page-size: "10", page-token: ""}))
 
 // Get specific model
-model ::gemini::models/get("gemini-2.0-flash")
+model ::gemini::models/get(::gemini::models/ModelsGetRequest({model: "gemini-2.0-flash"}))
 ```
 
 ### File Upload
 
 ```hot
-// Upload a file
-file ::gemini::files/upload("image.png", "image/png")
+// Upload a file. Its type comes from the extension
+uploaded ::gemini::files/upload(::gemini::files/FilesUploadRequest({
+    file: "image.png",
+    metadata: {displayName: "My image"}
+}))
+
+// A file whose name doesn't show its type needs mime-type
+notes ::gemini::files/upload(::gemini::files/FilesUploadRequest({
+    file: "notes",
+    mime-type: "text/plain"
+}))
 
 // List uploaded files
-files ::gemini::files/list()
+files ::gemini::files/list(::gemini::files/FilesListRequest({page-size: "10", page-token: ""}))
 ```
 
 ## API Base URL

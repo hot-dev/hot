@@ -200,13 +200,17 @@ meta ["test"] fn () {
 }
 
 // ----------------------------------------------------------------------------
-// A match arm's value test compares the subject as it is: an Err subject
-// differs from a literal and goes on to `_` or `Any`, and a Dec differs from
-// an Int literal.
+// A match arm's value test compares the subject as it is, so a Dec differs
+// from an Int literal. A match with no arm that names `Result` consumes its
+// subject: an Ok unwraps, and an Err halts.
 // ----------------------------------------------------------------------------
 
 find-status fn (id: Int): Any {
-    if(eq(id, 1), "active", err("missing"))
+    cond {
+        eq(id, 1) => { "active" }
+        eq(id, 2) => { ok("active") }
+        => { err("missing") }
+    }
 }
 
 status-or-default fn (id: Int): Str {
@@ -220,6 +224,14 @@ status-or-any fn (id: Int): Str {
     match find-status(id) {
         "active" => { "on" }
         Any => { "any" }
+    }
+}
+
+handled-status fn (id: Int): Str {
+    match find-status(id) {
+        Result.Err => { "handled" }
+        "active" => { "on" }
+        _ => { "default" }
     }
 }
 
@@ -240,9 +252,10 @@ pending-or-other fn (x: Any): Str {
 
 test-match-value-arm-keeps-the-subject
 meta ["test"] fn () {
-    assert-eq("default", last(map(range(0, 150), (i) { status-or-default(4) })), "an Err goes to _")
-    assert-eq("any", last(map(range(0, 150), (i) { status-or-any(4) })), "an Err goes to Any")
     assert-eq("on", last(map(range(0, 150), (i) { status-or-default(1) })), "the literal arm")
+    assert-eq("on", last(map(range(0, 150), (i) { status-or-default(2) })), "an Ok's value")
+    assert-eq("on", last(map(range(0, 150), (i) { status-or-any(2) })), "an Ok's value, with Any")
+    assert-eq("handled", last(map(range(0, 150), (i) { handled-status(4) })), "an Err with its arm")
     assert-eq("int five", last(map(range(0, 150), (i) { number-kind(5) })), "the Int literal")
     assert-eq("dec five", last(map(range(0, 150), (i) { number-kind(5.0) })), "the Dec literal")
     assert-eq("other", last(map(range(0, 150), (i) { pending-or-other(3) })), "a variant arm, an Int")

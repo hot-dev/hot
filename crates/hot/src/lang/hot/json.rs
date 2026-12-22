@@ -6,7 +6,8 @@ use crate::validate_args;
 /// Maximum nesting depth we'll traverse in either direction (build_json_value /
 /// convert_json_value_to_val). Picked well below the default Rust thread stack
 /// budget for a typical worker; deeply-nested user data above this returns a
-/// runtime error rather than blowing the stack.
+/// runtime error rather than blowing the stack. One limit for both, so
+/// `from-json` reads back whatever `to-json` writes.
 const JSON_MAX_DEPTH: usize = 256;
 
 /// Convert a value to JSON string
@@ -52,6 +53,9 @@ pub fn from_json(args: &[Val]) -> HotResult<Val> {
     // Parsed straight into values, without a `serde_json::Value` between
     // (see `JsonIn`).
     let mut deserializer = serde_json::Deserializer::from_str(json_str);
+    // `JsonIn` holds the text to `JSON_MAX_DEPTH`; serde_json's own limit is
+    // half of that.
+    deserializer.disable_recursion_limit();
     let parsed = serde::de::DeserializeSeed::deserialize(JsonIn { depth: 0 }, &mut deserializer)
         .and_then(|value| deserializer.end().map(|()| value));
     match parsed {
@@ -224,7 +228,7 @@ fn number_val(digits: &str) -> Val {
         return Val::Int(i);
     }
     match fastnum::D256::from_str(digits, fastnum::decimal::Context::default()) {
-        Ok(d) => Val::Dec(d),
+        Ok(d) => Val::dec(d),
         Err(_) => Val::from(digits),
     }
 }
@@ -468,10 +472,8 @@ mod tests {
         ))]) else {
             panic!("deep JSON parsed");
         };
-        assert!(
-            deep.starts_with("Failed to parse JSON: recursion limit"),
-            "{deep}"
-        );
+        // As deep as `to-json` writes, and no deeper.
+        assert_eq!(&*deep, "from-json: nesting depth exceeds 256 levels");
         let HotResult::Err(Val::Str(trailing)) = from_json(&[Val::from("[1] x")]) else {
             panic!("trailing characters parsed");
         };

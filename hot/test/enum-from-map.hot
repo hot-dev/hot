@@ -1,0 +1,67 @@
+// Building an enum from a Map tries each variant. A variant whose constructor
+// halts on the Map is only one that doesn't fit: the run goes on as if it had
+// not been tried.
+::hot::test::enum-from-map ns
+meta ["test"]
+
+dynamic fn (value: Any): Any { value }
+
+// Its constructor reads a field that a cash payment doesn't have, and `trim`
+// of null halts.
+Card type {
+    number: Str
+}
+fn (m: Map): Card { Card({number: concat(trim(m.number), "")}) }
+
+Cash type {
+    amount: Int
+}
+
+Payment enum { ByCard(Card), ByCash(Cash) }
+
+Order type {
+    id: Int,
+    pay: Payment
+}
+
+test-a-halt-in-a-trial-leaves-nothing-behind
+meta ["test"] fn () {
+    order Order(dynamic({id: 1, pay: {amount: 5}}))
+    assert-eq(5, order.pay.amount)
+    // An ordinary Err after it is still only a value.
+    parsed from-json("{")
+    assert-eq(true, is-err(parsed))
+    assert-eq("fallback", if-err(from-json("{"), "fallback"))
+}
+
+build fn (n: Int): Int {
+    order Order(dynamic({id: n, pay: {amount: n}}))
+    parsed from-json("{")
+    if(is-err(parsed), order.pay.amount, -1)
+}
+
+test-a-hot-function-leaves-nothing-behind
+meta ["test"] fn () {
+    assert-eq(44850, reduce(range(300), (acc, i) { add(acc, build(i)) }, 0))
+}
+
+test-branches-are-not-stopped-by-a-trial
+meta ["test"] fn () {
+    totals pmap(range(20), (i) { build(i) })
+    assert-eq(range(20), totals)
+}
+
+// Constrained types are tried when an overload is chosen.
+Short type Str where lt(length(trim(%)), 3)
+
+size fn
+(x: Short): Str { "short" },
+(x: Any): Str { "any" }
+
+test-a-halt-in-a-constraint-only-refuses-the-overload
+meta ["test"] fn () {
+    assert-eq("short", size(dynamic("ab")))
+    assert-eq("any", size(dynamic("abcd")))
+    assert-eq("any", size(dynamic(12)))
+    assert-eq(true, is-err(from-json("{")))
+}

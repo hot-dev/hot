@@ -31,8 +31,8 @@ impl CacheType {
     /// These are separate because the formats evolve independently
     pub fn format_version(&self) -> u32 {
         match self {
-            CacheType::Bytecode => 29, // Bumped for BytecodeProgram::direct_locals
-            CacheType::Ast => 7, // Bumped for expression spreads in vector literals (Value::Spread)
+            CacheType::Bytecode => 31, // Bumped for a `match` that consumes its subject and function values in lazy arguments
+            CacheType::Ast => 8, // Bumped for unsigned zero literals and calls of a call's result
         }
     }
 }

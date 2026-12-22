@@ -236,14 +236,14 @@ pub struct Lexer {
 }
 
 /// Stands in a template token's content for a `$` written with an escape
-/// (`\$`), which is text even before a `{`. A private-use character: the
-/// parser turns it back into `$`.
-pub(crate) const TEMPLATE_ESCAPED_DOLLAR: char = '\u{E000}';
+/// (`\$`), which is text even before a `{`. A noncharacter, which no text
+/// should hold: the parser turns it back into `$`.
+pub(crate) const TEMPLATE_ESCAPED_DOLLAR: char = '\u{FDD0}';
 
 /// Where the template expression that opens just before `start` ends: the
-/// index past its closing `}`. Strings and templates inside it are skipped
-/// whole, so a brace or backtick in one doesn't end it. `None` when it never
-/// closes.
+/// index past its closing `}`. Strings, templates and comments inside it are
+/// skipped whole, so a brace or backtick in one doesn't end it. `None` when it
+/// never closes.
 pub fn template_expression_end(chars: &[char], start: usize) -> Option<usize> {
     let mut depth = 1usize;
     let mut i = start;
@@ -264,7 +264,29 @@ pub fn template_expression_end(chars: &[char], start: usize) -> Option<usize> {
                 i = skip_template_literal(chars, i)?;
                 continue;
             }
+            '/' if chars.get(i + 1) == Some(&'/') => {
+                while chars.get(i).is_some_and(|c| *c != '\n') {
+                    i += 1;
+                }
+                continue;
+            }
+            '/' if chars.get(i + 1) == Some(&'*') => {
+                i = skip_block_comment(chars, i)?;
+                continue;
+            }
             _ => {}
+        }
+        i += 1;
+    }
+    None
+}
+
+/// The index past the block comment that opens at `open`.
+fn skip_block_comment(chars: &[char], open: usize) -> Option<usize> {
+    let mut i = open + 2;
+    while chars.get(i + 1).is_some() {
+        if chars[i] == '*' && chars[i + 1] == '/' {
+            return Some(i + 2);
         }
         i += 1;
     }
@@ -875,6 +897,7 @@ impl Lexer {
         self.advance(); // consume opening backtick
 
         let mut content = String::with_capacity(self.remaining_len().min(256));
+        let mut unterminated = false;
 
         while !self.is_at_end() && self.peek() != '`' {
             if self.peek() == '\\' {
@@ -894,24 +917,8 @@ impl Lexer {
                     content.truncate(decoded_from);
                     content.push(TEMPLATE_ESCAPED_DOLLAR);
                 }
-            } else if self.peek() == '$' && self.peek_next() == '{' {
-                // An expression is copied as written, through its closing
-                // brace: the parser lexes it, so decoding its escapes here
-                // would decode them twice, and a backtick or brace inside
-                // one of its strings is not the template's.
-                match template_expression_end(&self.source_chars, self.position + 2) {
-                    Some(end) => {
-                        while self.position < end {
-                            content.push(self.peek());
-                            self.advance();
-                        }
-                    }
-                    // Unterminated: the parser reports it, at the `${`.
-                    None => {
-                        content.push(self.peek());
-                        self.advance();
-                    }
-                }
+            } else if !unterminated && self.peek() == '$' && self.peek_next() == '{' {
+                unterminated = !self.copy_template_expression(&mut content);
             } else {
                 content.push(self.peek());
                 self.advance();
@@ -924,6 +931,24 @@ impl Lexer {
 
         self.advance(); // consume closing backtick
         Ok(content)
+    }
+
+    /// Copy the `${` expression at the current position as written, through
+    /// its closing brace: the parser lexes it, so decoding its escapes here
+    /// would decode them twice, and a backtick or brace inside one of its
+    /// strings is not the template's.
+    ///
+    /// Returns `false`, with only the `$` copied, when it never closes. The
+    /// parser reports that at the `${`, so the caller need not look for the
+    /// end of any later expression, which would scan the file again for each.
+    fn copy_template_expression(&mut self, content: &mut String) -> bool {
+        let end = template_expression_end(&self.source_chars, self.position + 2);
+        let copy_to = end.unwrap_or(self.position + 1);
+        while self.position < copy_to {
+            content.push(self.peek());
+            self.advance();
+        }
+        end.is_some()
     }
 
     /// Read a triple-backtick template literal (``` ... ```).
@@ -943,10 +968,14 @@ impl Lexer {
 
         let mut content = String::with_capacity(self.remaining_len().min(1024));
         let mut consecutive_backticks = 0u32;
+        let mut unterminated = false;
 
         while !self.is_at_end() {
             let ch = self.peek();
-            if ch == '`' {
+            if !unterminated && ch == '$' && self.peek_next() == '{' {
+                consecutive_backticks = 0;
+                unterminated = !self.copy_template_expression(&mut content);
+            } else if ch == '`' {
                 consecutive_backticks += 1;
                 self.advance();
                 if consecutive_backticks == 3 {
@@ -1003,7 +1032,7 @@ impl Lexer {
 
         if has_decimal {
             match D256::from_str(&number, Context::default()) {
-                Ok(d) => Ok(TokenType::Dec(d)),
+                Ok(d) => Ok(TokenType::Dec(crate::val::unsigned_zero(d))),
                 Err(_) => Err(Box::new(self.error(LexerErrorKind::InvalidNumber(number)))),
             }
         } else {
@@ -1856,5 +1885,62 @@ mod tests {
                 tokens[0].token_type
             );
         }
+    }
+
+    /// The content of the one template literal in `source`.
+    fn template(source: &str) -> String {
+        let mut lexer = Lexer::new(source);
+        let tokens = lexer.tokenize();
+        assert!(lexer.errors().is_empty(), "{source}: {:?}", lexer.errors());
+        assert_eq!(tokens.len(), 2, "{source}: {tokens:?}");
+        let TokenType::TemplateString(content) = &tokens[0].token_type else {
+            panic!("{source}: {tokens:?}");
+        };
+        content.clone()
+    }
+
+    #[test]
+    fn a_template_expression_is_skipped_whole() {
+        for expression in [
+            "\"```\"",
+            "`a`",
+            "```a```",
+            "/* } ` */ 1",
+            "1 // } `\n",
+            "{a: \"}\"}",
+        ] {
+            for source in [
+                format!("`a ${{{expression}}} b`"),
+                format!("```a ${{{expression}}} b```"),
+            ] {
+                assert_eq!(
+                    template(&source),
+                    format!("a ${{{expression}}} b"),
+                    "{source}"
+                );
+            }
+        }
+        // A slash alone is not a comment.
+        assert_eq!(template("`${::a/b(1)} c`"), "${::a/b(1)} c");
+    }
+
+    #[test]
+    fn a_private_use_character_is_template_text() {
+        assert_eq!(template("`\u{E000}`"), "\u{E000}");
+        assert_ne!(TEMPLATE_ESCAPED_DOLLAR, '\u{E000}');
+    }
+
+    #[test]
+    fn unclosed_template_expressions_scan_the_rest_once() {
+        let lex = |count: usize| {
+            let source = format!("`{}`", "${ ".repeat(count));
+            let start = std::time::Instant::now();
+            Lexer::new(&source).tokenize();
+            start.elapsed()
+        };
+        lex(1_000);
+        let small = lex(2_000).max(std::time::Duration::from_millis(5));
+        let large = lex(32_000);
+        assert!(large < small * 100, "{small:?} then {large:?}");
     }
 }

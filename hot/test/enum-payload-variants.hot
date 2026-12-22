@@ -1,0 +1,75 @@
+// A variant that holds another enum's value holds which variant it is.
+::hot::test::enum-payload-variants ns
+meta ["test"]
+
+Op enum { Set(Int), Clear }
+Cmd type Op
+Msg enum { Do(Op), Via(Cmd), Maybe(Op?), Quit }
+Branches type {
+    l: Tree,
+    r: Tree
+}
+
+Tree enum { N(Int), Neg(Tree), Pair(Branches) }
+
+Circle type {
+    r: Int
+}
+
+Square type {
+    s: Int
+}
+
+Figure type Circle | Square
+Drawn enum { One(Figure), Round(Circle) }
+
+step fn match (o: Op): Str {
+    Op.Set => { "set" }
+    Op.Clear => { "clear" }
+}
+
+handle fn match (m: Msg): Str {
+    Msg.Do (o) => { step(o) }
+    Msg.Via (o) => { step(o) }
+    Msg.Maybe (o) => { step(o) }
+    Msg.Quit => { "quit" }
+}
+
+value-of fn match (t: Tree): Int {
+    Tree.N (n) => { n }
+    Tree.Neg (inner) => { sub(0, value-of(inner)) }
+    Tree.Pair (p) => { add(value-of(p.l), value-of(p.r)) }
+}
+
+test-an-enum-payload-keeps-its-variant
+meta ["test"] fn () {
+    assert-eq(["set", "clear", "quit"], map([Msg.Do(Op.Set(3)), Msg.Do(Op.Clear), Msg.Quit], handle))
+    assert-eq(["set", "clear"], map([Msg.Via(Op.Set(3)), Msg.Via(Op.Clear)], handle))
+    assert-eq("set", handle(Msg.Maybe(Op.Set(3))))
+    held match Msg.Do(Op.Set(3)) { Msg.Do (o) => { o } _ => { null } }
+    assert-eq(Op.Set(3), held)
+    assert-eq(true, is-type(held, Op))
+}
+
+test-a-recursive-enum-keeps-its-variants
+meta ["test"] fn () {
+    assert-eq(-3, value-of(Tree.Neg(Tree.N(3))))
+    assert-eq(3, value-of(Tree.Neg(Tree.Neg(Tree.N(3)))))
+    assert-eq(1, value-of(Tree.Pair({l: Tree.N(3), r: Tree.Neg(Tree.N(2))})))
+}
+
+test-a-union-payload-keeps-its-type
+meta ["test"] fn () {
+    kind match Drawn.One(Square({s: 2})) {
+        Drawn.One (figure) => { match figure { Circle => { "circle" } Square => { "square" } } }
+        Drawn.Round => { "round" }
+    }
+
+    assert-eq("square", kind)
+}
+
+test-a-record-payload-reads-as-before
+meta ["test"] fn () {
+    drawn Drawn.Round(Circle({r: 4}))
+    assert-eq(4, drawn.r)
+}

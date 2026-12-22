@@ -9,20 +9,26 @@
 // so imported variables are already resolved from Ref::Var to Ref::Ns.
 // Namespace aliases are resolved using each namespace's `aliases` map.
 
-use crate::lang::ast::{AstNode, FnCall, Meta, NsPath, Program, Ref, TemplatePart, Value};
+use crate::lang::ast::{Meta, Namespace, NsPath, Program, Value};
 use crate::lang::compiler::box_checker::{
     BoxRequirement, FnBoxRequirement, ProgramBoxRequirements,
 };
 use crate::lang::compiler::ctx_checker::{
     CtxKeyConfig, NamespaceCtxRequirements, ProgramCtxRequirements,
 };
+use crate::lang::compiler::reads::{Read, free_reads, type_names};
 use crate::val::Val;
 use ahash::{AHashMap, AHashSet};
 use std::collections::BTreeMap;
 
-/// A call graph mapping functions to their callees and ctx/box requirements.
+/// A call graph mapping top-level bindings to their callees and ctx/box
+/// requirements.
+///
+/// Every binding is in it, not only functions: a Map of functions leads to
+/// the functions it holds, and a type to what building one of its values
+/// runs (see [`binding_reads`]).
 pub struct CallGraph {
-    /// Maps fully-qualified function name -> set of callee FQNs
+    /// Maps fully-qualified binding name -> set of the FQNs it refers to
     edges: AHashMap<String, AHashSet<String>>,
     /// Maps fully-qualified function name -> direct ctx requirements from meta
     fn_ctx_requirements: AHashMap<String, Vec<CtxKeyConfig>>,
@@ -47,7 +53,7 @@ impl CallGraph {
 
         for (ns_path, namespace) in &program.namespaces {
             let ns_str = ns_path.to_string();
-            let aliases = &namespace.aliases;
+            let own_names = own_names(namespace);
             let source_file = namespace
                 .source_file
                 .as_ref()
@@ -62,6 +68,11 @@ impl CallGraph {
                 if let Some(sf) = var
                     .src
                     .as_ref()
+                    .or(match value {
+                        // An arrow's binding has no name of its own to point at.
+                        Value::TypeImplementation(arrow) => arrow.src.as_ref(),
+                        _ => None,
+                    })
                     .and_then(|src| src.file.clone())
                     .or_else(|| source_file.clone())
                 {
@@ -86,20 +97,12 @@ impl CallGraph {
                     graph.fn_box_requirements.insert(fqn.clone(), box_req);
                 }
 
-                // Walk the value to find function calls
-                if let Value::Fn(fn_defs) = value {
-                    let mut callees = AHashSet::new();
-                    for fn_def in fn_defs {
-                        collect_callees_from_value(&fn_def.body, &ns_str, aliases, &mut callees);
-                    }
-                    graph.edges.entry(fqn).or_default().extend(callees);
-                } else if let Value::Ref(r) = value {
-                    // Var imports like `api-request ::slack::api/request` are Value::Ref,
-                    // not Value::Fn. Create an edge so the BFS can follow through the
-                    // indirection and reach the target function's ctx requirements.
-                    if let Some(target_fqn) = resolve_ref_fqn(r, &ns_str, aliases) {
-                        graph.edges.entry(fqn).or_default().insert(target_fqn);
-                    }
+                let callees = graph.edges.entry(fqn.clone()).or_default();
+                binding_reads(value, &ns_str, namespace, &own_names, &mut |read, _| {
+                    callees.insert(read);
+                });
+                for of_type in arrow_types(value, &ns_str, namespace, &own_names) {
+                    graph.edges.entry(of_type).or_default().insert(fqn.clone());
                 }
             }
         }
@@ -187,10 +190,17 @@ impl CallGraph {
 
         ProgramCtxRequirements {
             namespaces: ns_map.into_values().collect(),
+            declared_secrets: self
+                .fn_ctx_requirements
+                .values()
+                .flatten()
+                .filter(|key| key.secret)
+                .map(|key| key.key.clone())
+                .collect(),
         }
     }
 
-    /// Identify root functions: all functions defined in user source files (not packages).
+    /// Identify the roots: all bindings defined in user source files (not packages).
     ///
     /// User source files are identified by their path NOT containing common package
     /// directory patterns (e.g., `/pkg/` or `hot-std`). This is a heuristic. Each
@@ -201,28 +211,19 @@ impl CallGraph {
         let is_user_code =
             |fqn: &str| !is_package_path(self.fn_source_files.get(fqn).map_or("", String::as_str));
 
+        // Values too: they run when the program starts. An import only
+        // names something, so what it names counts where it is used, unless
+        // its meta makes it a tool or a handler of its own.
         for (ns_path, namespace) in &program.namespaces {
             let ns_str = ns_path.to_string();
 
             for (var, value) in &namespace.scope.vars {
-                // Only include functions (not types, constants, etc.)
-                if matches!(value, Value::Fn(_)) {
-                    let fqn = format!("{}/{}", ns_str, var.sym);
-                    if is_user_code(&fqn) {
-                        roots.push(fqn);
-                    }
+                if matches!(value, Value::Ref(crate::lang::ast::Ref::Ns(_))) && var.meta.is_none() {
+                    continue;
                 }
-            }
-
-            // Also add top-level non-function values as roots since they
-            // execute during initialization and may call functions
-            for (var, value) in &namespace.scope.vars {
-                if !matches!(value, Value::Fn(_)) {
-                    let fqn = format!("{}/{}", ns_str, var.sym);
-                    // Only if we recorded edges for it (it made function calls)
-                    if self.edges.contains_key(&fqn) && is_user_code(&fqn) {
-                        roots.push(fqn);
-                    }
+                let fqn = format!("{}/{}", ns_str, var.sym);
+                if is_user_code(&fqn) {
+                    roots.push(fqn);
                 }
             }
         }
@@ -280,7 +281,7 @@ impl CallGraph {
     pub fn resolve_user_ctx_requirements(&self, program: &Program) -> ProgramCtxRequirements {
         let roots = self.identify_user_roots(program);
         tracing::debug!(
-            "Call graph: {} root functions from user source, {} total functions tracked",
+            "Call graph: {} root bindings from user source, {} total bindings tracked",
             roots.len(),
             self.edges.len()
         );
@@ -385,197 +386,93 @@ fn extract_fn_box_from_meta(meta: &Option<Meta>) -> Option<BoxRequirement> {
     if req.is_empty() { None } else { Some(req) }
 }
 
-/// Recursively collect callee FQNs from a Value AST node.
-pub(super) fn collect_callees_from_value(
+/// The names `namespace` binds.
+pub(super) fn own_names(namespace: &Namespace) -> AHashSet<&str> {
+    namespace
+        .scope
+        .vars
+        .keys()
+        .map(|var| var.sym.name())
+        .collect()
+}
+
+/// Visit the qualified name of each top-level binding that `value`, bound in
+/// `namespace`, can read or run: by name, as a call's function or as a value;
+/// and, with `true`, through the type of an annotation or pattern, which
+/// may have a `where` clause to check.
+///
+/// A name that goes on into a value (`::ns/Shape.Circle`, `::ns/tools.run`)
+/// is the binding's.
+pub(super) fn binding_reads(
     value: &Value,
-    current_ns: &str,
-    aliases: &indexmap::IndexMap<NsPath, NsPath>,
-    callees: &mut AHashSet<String>,
+    ns: &str,
+    namespace: &Namespace,
+    own_names: &AHashSet<&str>,
+    visit: &mut dyn FnMut(String, bool),
 ) {
-    match value {
-        Value::FnCall(fn_call) => {
-            collect_callees_from_fn_call(fn_call, current_ns, aliases, callees)
-        }
-
-        Value::Flow(flow) => {
-            for expr in &flow.expressions {
-                collect_callees_from_value(expr, current_ns, aliases, callees);
+    free_reads(value, &mut |read| match read {
+        // After `resolve_all_variable_references` a bare name is one of the
+        // namespace's own, a core one or a local's.
+        Read::Name(name, _) => {
+            if own_names.contains(name) {
+                visit(format!("{ns}/{name}"), false);
             }
         }
-
-        Value::Fn(fn_defs) => {
-            // Nested function definitions (rare but possible)
-            for fn_def in fn_defs {
-                collect_callees_from_value(&fn_def.body, current_ns, aliases, callees);
-            }
-        }
-
-        Value::Lambda(lambda) => {
-            collect_callees_from_value(&lambda.body, current_ns, aliases, callees);
-        }
-
-        Value::Cond(_, cond_val, flow) => {
-            collect_callees_from_value(cond_val, current_ns, aliases, callees);
-            for expr in &flow.expressions {
-                collect_callees_from_value(expr, current_ns, aliases, callees);
-            }
-        }
-
-        Value::CondDefault(flow) => {
-            for expr in &flow.expressions {
-                collect_callees_from_value(expr, current_ns, aliases, callees);
-            }
-        }
-
-        Value::Match(match_expr) => {
-            collect_callees_from_value(&match_expr.value, current_ns, aliases, callees);
-            for arm in &match_expr.arms {
-                collect_callees_from_value(&arm.body, current_ns, aliases, callees);
-            }
-        }
-
-        Value::MatchArm(arm) => {
-            collect_callees_from_value(&arm.body, current_ns, aliases, callees);
-        }
-
-        Value::TemplateLiteral(tl) => {
-            for part in &tl.parts {
-                if let TemplatePart::Expression(expr) = part {
-                    collect_callees_from_value(expr, current_ns, aliases, callees);
+        Read::Qualified(path, name) => visit(qualified(path, name, namespace), false),
+        Read::Types(annotation) => {
+            for name in type_names(annotation) {
+                if let Some(name) = type_binding(name, ns, namespace, own_names) {
+                    visit(name, true);
                 }
             }
         }
-
-        Value::Raw(inner) | Value::Do(inner) | Value::Spread(inner) => {
-            collect_callees_from_value(inner, current_ns, aliases, callees);
-        }
-
-        Value::MultipleValues(values) => {
-            for v in values {
-                collect_callees_from_value(v, current_ns, aliases, callees);
-            }
-        }
-
-        // Function references in non-call positions (e.g., passed as arguments)
-        // These represent potential callees too
-        Value::Ref(r) => {
-            if let Some(fqn) = resolve_ref_fqn(r, current_ns, aliases) {
-                callees.insert(fqn);
-            }
-        }
-
-        Value::MapWithSpread {
-            base_entries,
-            spread_entries,
-        } => {
-            for entry in base_entries.values() {
-                collect_callees_from_val(entry, current_ns, aliases, callees);
-            }
-            for (_, spread_val) in spread_entries {
-                collect_callees_from_value(spread_val, current_ns, aliases, callees);
-            }
-        }
-
-        // A Map or Vec literal holds its non-literal entries as boxed
-        // expressions (`{name: ::other/get-name()}`).
-        Value::Val(val, _) => collect_callees_from_val(val, current_ns, aliases, callees),
-
-        // Leaf nodes: no function calls to extract
-        Value::TypeDef(_)
-        | Value::TypeImplementation(_)
-        | Value::Unbound(_)
-        | Value::VariadicExpansion(_)
-        | Value::Placeholder(_) => {}
-    }
+        Read::Predicate(name) => visit(name.to_string(), true),
+    });
 }
 
-fn collect_callees_from_fn_call(
-    fn_call: &FnCall,
-    current_ns: &str,
-    aliases: &indexmap::IndexMap<NsPath, NsPath>,
-    callees: &mut AHashSet<String>,
-) {
-    // Extract the callee's FQN from the function reference
-    if let Some(fqn) = resolve_callee_fqn(&fn_call.function, current_ns, aliases) {
-        callees.insert(fqn);
-    }
-    // Also walk the function expression itself (could be a complex expression)
-    collect_callees_from_value(&fn_call.function, current_ns, aliases, callees);
-    // Walk arguments (may contain function references or nested calls)
-    for arg in &fn_call.args {
-        collect_callees_from_value(&arg.value, current_ns, aliases, callees);
-    }
+/// For an arrow (`Celsius -> Str`), the qualified names of the types whose
+/// values can run it. An arrow is called through its types rather than by
+/// name. A core type isn't one of them: every program converts to `Str`.
+pub(super) fn arrow_types(
+    value: &Value,
+    ns: &str,
+    namespace: &Namespace,
+    own_names: &AHashSet<&str>,
+) -> Vec<String> {
+    let Value::TypeImplementation(arrow) = value else {
+        return Vec::new();
+    };
+    [&arrow.source_type, &arrow.target_type]
+        .into_iter()
+        .filter_map(|name| type_binding(name, ns, namespace, own_names))
+        .filter(|name| !name.starts_with("::hot::type/"))
+        .collect()
 }
 
-/// Walk the boxed expressions inside a literal Map or Vec.
-fn collect_callees_from_val(
-    val: &Val,
-    current_ns: &str,
-    aliases: &indexmap::IndexMap<NsPath, NsPath>,
-    callees: &mut AHashSet<String>,
-) {
-    match val {
-        Val::Box(boxed) => {
-            if let Some(AstNode(node)) = boxed.as_any().downcast_ref::<AstNode>() {
-                collect_callees_from_value(node, current_ns, aliases, callees);
-            } else if let Some(fn_call) = boxed.as_any().downcast_ref::<FnCall>() {
-                collect_callees_from_fn_call(fn_call, current_ns, aliases, callees);
-            }
-        }
-        Val::Map(entries) => {
-            for entry in entries.values() {
-                collect_callees_from_val(entry, current_ns, aliases, callees);
-            }
-        }
-        Val::Vec(items) => {
-            for item in items.iter() {
-                collect_callees_from_val(item, current_ns, aliases, callees);
-            }
-        }
-        _ => {}
-    }
-}
-
-/// Resolve a function call's target to a fully-qualified name.
-fn resolve_callee_fqn(
-    function: &Value,
-    current_ns: &str,
-    aliases: &indexmap::IndexMap<NsPath, NsPath>,
+/// The top-level binding a type's name in `namespace` refers to. `None` for
+/// a core type (`Int`) and for one declared in a body.
+fn type_binding(
+    name: &str,
+    ns: &str,
+    namespace: &Namespace,
+    own_names: &AHashSet<&str>,
 ) -> Option<String> {
-    match function {
-        Value::Ref(r) => resolve_ref_fqn(r, current_ns, aliases),
-        _ => None, // Dynamic/computed function references can't be resolved statically
+    if let Some((path, name)) = name.rsplit_once('/') {
+        return Some(qualified(&NsPath::from(path), name, namespace));
     }
+    let name = binding_name(name);
+    own_names.contains(name).then(|| format!("{ns}/{name}"))
 }
 
-/// Resolve a Ref to a fully-qualified function name.
-fn resolve_ref_fqn(
-    r: &Ref,
-    current_ns: &str,
-    aliases: &indexmap::IndexMap<NsPath, NsPath>,
-) -> Option<String> {
-    match r {
-        Ref::Ns(ns_ref) => {
-            // Resolve namespace through aliases
-            let resolved_ns = if let Some(source_path) = aliases.get(&ns_ref.ns) {
-                source_path.to_string()
-            } else {
-                ns_ref.ns.to_string()
-            };
+/// The qualified name of the binding `name` of `path`, which can be an alias.
+fn qualified(path: &NsPath, name: &str, namespace: &Namespace) -> String {
+    let path = namespace.aliases.get(path).unwrap_or(path);
+    format!("{path}/{}", binding_name(name))
+}
 
-            ns_ref
-                .function_name
-                .as_ref()
-                .map(|fn_name| format!("{}/{}", resolved_ns, fn_name))
-        }
-        Ref::Var(var_ref) => {
-            // Local variable reference -- could be a function in the same namespace
-            // After resolve_all_variable_references, most cross-namespace refs
-            // are already converted to Ref::Ns. Remaining Var refs are local.
-            let var_name = var_ref.var.sym.to_string();
-            Some(format!("{}/{}", current_ns, var_name))
-        }
-    }
+/// The binding a name starts at: `Shape` for `Shape.Circle`.
+fn binding_name(name: &str) -> &str {
+    name.split('.').next().unwrap_or(name)
 }
 
 #[cfg(test)]
@@ -1515,5 +1412,123 @@ entry fn (a: Int, b: Int): Str { plain() }
         // User source files
         assert!(!is_package_path("src/app.hot"));
         assert!(!is_package_path("hot/src/myapp/bot.hot"));
+    }
+
+    /// A package function that declares a ctx key and box needs, and what a
+    /// project can reach it through.
+    const PACKAGE: &str = r#"
+        ::lib ns
+        needs meta {ctx: {"lib.key": {required: true}}, box: {"min-size": "medium"}}
+        fn (): Str { ::hot::ctx/get("lib.key") }
+        other meta {ctx: {"lib.other": {required: true}, "lib.plain": {secret: false}}}
+        fn (): Str { "" }
+        Named type { name: Str }
+        fn (n: Int): Named { Named({name: needs()}) }
+        Named -> Str fn (n: Named): Str { needs() }
+        Checked type Int where eq(needs(), `${%}`)
+        Held type { value: Checked }
+        plain fn (): Str { "" }
+    "#;
+
+    /// A project of one namespace, `::app`, with `::lib` as its package.
+    fn project(code: &str) -> Program {
+        let mut program = Program {
+            namespaces: IndexMap::new(),
+            current_namespace: make_ns_path("app"),
+        };
+        let code = format!("::app ns\n{code}\n");
+        for (name, file, code) in [
+            ("app", "src/app.hot", code.as_str()),
+            ("lib", ".hot/cache/pkg/lib/src/lib.hot", PACKAGE),
+        ] {
+            let path = make_ns_path(name);
+            let parsed = crate::lang::parser::parse_hot_file(code, file).unwrap();
+            let mut namespace = parsed.namespaces[&path].clone();
+            namespace.source_file = Some(file.into());
+            program.namespaces.insert(path, namespace);
+        }
+        program
+    }
+
+    #[test]
+    fn requirements_are_reached_through_every_kind_of_value() {
+        for (reached_through, code) in [
+            ("a function body", "main fn (): Str { ::lib/needs() }"),
+            ("a map of functions", "tools {n: ::lib/needs}"),
+            ("a vec of functions", "tools [::lib/needs]"),
+            ("a nested map", "tools {group: {n: [::lib/needs]}}"),
+            ("a lambda", "run () { ::lib/needs() }"),
+            ("a direct call", "value ::lib/needs()"),
+            ("a template", "text `v: ${::lib/needs()}`"),
+            ("a pipe", "value 1 |> ::lib/needs"),
+            ("a constructor", "value ::lib/Named(1)"),
+            (
+                "a constructor in a body",
+                "main fn (): Any { ::lib/Named(1) }",
+            ),
+            ("an arrow", "main fn (n: ::lib/Named): Str { Str(n) }"),
+            ("a where clause", "value ::lib/Checked(1)"),
+            ("an annotation", "main fn (n: ::lib/Checked): Int { 1 }"),
+            (
+                "a field with a where clause",
+                "value ::lib/Held({value: 1})",
+            ),
+            ("an import that is used", "n ::lib/needs\ntools {n: n}"),
+            ("an import with meta", "n meta {mcp: {}} ::lib/needs"),
+            ("an alias in a map", "::l ::lib\ntools {n: ::l/needs}"),
+            (
+                "a type of the project's own",
+                "Mine type { v: ::lib/Checked }",
+            ),
+        ] {
+            let program = project(code);
+            let graph = CallGraph::build(&program);
+            let ctx = graph.resolve_user_ctx_requirements(&program);
+            assert_eq!(
+                ctx.all_required_keys(),
+                ["lib.key".to_string()].into_iter().collect(),
+                "ctx keys reached through {reached_through}"
+            );
+            let boxes = graph.resolve_box_requirements(&graph.identify_user_roots(&program));
+            assert_eq!(
+                boxes.effective_min_size().as_deref(),
+                Some("medium"),
+                "box needs reached through {reached_through}"
+            );
+        }
+    }
+
+    #[test]
+    fn requirements_a_project_does_not_reach_are_not_required() {
+        for code in [
+            "main fn (): Str { ::lib/plain() }",
+            "tools {p: ::lib/plain}",
+            "n ::lib/needs",
+            // A name of its own, not the package's.
+            "needs fn (): Str { \"\" }\ntools {n: needs}",
+            // A field and a parameter named like the package's function.
+            "main fn (needs: Str): Str { needs }\nm {needs: 1}",
+        ] {
+            let program = project(code);
+            let graph = CallGraph::build(&program);
+            let ctx = graph.resolve_user_ctx_requirements(&program);
+            assert!(ctx.all_required_keys().is_empty(), "{code}");
+            assert!(
+                !graph
+                    .resolve_box_requirements(&graph.identify_user_roots(&program))
+                    .has_requirements(),
+                "{code}"
+            );
+        }
+    }
+
+    #[test]
+    fn every_loaded_declaration_of_a_secret_key_counts() {
+        let program = project("main fn (): Str { ::lib/plain() }");
+        let ctx = CallGraph::build(&program).resolve_user_ctx_requirements(&program);
+        let secrets = ctx.all_secret_keys();
+        assert!(secrets.contains("lib.key") && secrets.contains("lib.other"));
+        assert!(!secrets.contains("lib.plain"));
+        assert!(!ctx.all_non_secret_keys().contains("lib.key"));
     }
 }

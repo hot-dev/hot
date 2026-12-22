@@ -94,6 +94,8 @@ pub(crate) fn str_internal(args: &[Val]) -> HotResult<Val> {
                 .downcast_ref::<crate::lang::runtime::function_ref::FunctionRef>()
             {
                 HotResult::Ok(Val::from(func_ref.name.clone()))
+            } else if let Some(declared) = crate::lang::refs::extract_type_ref(&args[0]) {
+                HotResult::Ok(Val::from(declared.name()))
             } else {
                 // Fallback to debug representation for other Box types
                 HotResult::Ok(Val::from(format!("{:?}", args[0])))
@@ -374,7 +376,7 @@ fn dec_internal(args: &[Val]) -> HotResult<Val> {
         Val::Int(i) => HotResult::Ok(Val::Dec(D256::from(*i))),
         Val::Str(s) => match s.parse::<D256>() {
             // "NaN" and "Infinity" parse, but no Dec holds them.
-            Ok(d) if d.is_finite() => HotResult::Ok(Val::Dec(d)),
+            Ok(d) if d.is_finite() => HotResult::Ok(Val::dec(d)),
             _ => HotResult::Err(Val::from(format!("Cannot convert '{}' to Dec", s))),
         },
         Val::Bool(b) => HotResult::Ok(Val::Dec(D256::from(if *b { 1 } else { 0 }))),
@@ -614,7 +616,11 @@ fn format_map_for_string(map: &ValIndexMap) -> String {
     // The fields live under `$val`; the wrapper's own keys are metadata.
     let contents = match map.get(&Val::from("$val")) {
         Some(val) => format_val_for_string(val),
-        None => format_map_contents(map),
+        None => {
+            let mut fields = map.clone();
+            fields.shift_remove(&Val::from("$type"));
+            format_map_contents(&fields)
+        }
     };
     format!("{}({})", type_name, contents)
 }
@@ -625,11 +631,11 @@ fn format_vec_for_string(items: &[Val]) -> String {
     format!("[{}]", items.join(", "))
 }
 
-/// Helper function to format map contents for string representation
+/// Helper function to format map contents for string representation. Every
+/// key shows: `$ref` or `$schema` is a key of the data as any other is.
 fn format_map_contents(map: &ValIndexMap) -> String {
     let items: Vec<String> = map
         .iter()
-        .filter(|(key, _)| !matches!(key, Val::Str(s) if s.starts_with('$'))) // Skip metadata
         .map(|(key, value)| {
             format!(
                 "{}: {}",

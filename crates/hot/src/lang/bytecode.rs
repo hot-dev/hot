@@ -381,6 +381,11 @@ pub enum Instruction {
     /// explicitly wrapped in Result.Ok at the runtime level).
     EnsureResult { dest: RegisterId, value: RegisterId },
 
+    /// Consume the subject of a `match` with no arm that names `Result`, as
+    /// a parameter consumes its argument: an Ok gives what it holds, an Err
+    /// halts, and any other value passes as it is.
+    ConsumeResult { dest: RegisterId, value: RegisterId },
+
     // === Collection Operations ===
     /// Create vector from consecutive registers
     MakeVec {
@@ -893,6 +898,34 @@ impl ClosureEnv {
     /// Whether `other` is a copy that hasn't changed since.
     pub fn shared_with(&self, other: &Self) -> bool {
         Arc::ptr_eq(&self.0, &other.0)
+    }
+
+    /// What copies that share it, and only those, have in common while both
+    /// are held.
+    pub fn id(&self) -> *const () {
+        Arc::as_ptr(&self.0).cast()
+    }
+
+    /// Adds the steps that order this with `other` to `steps`, first step
+    /// last: how many were captured, then each name and its value, by name.
+    pub(crate) fn compare_with<'a>(
+        &'a self,
+        other: &'a Self,
+        steps: &mut Vec<crate::val::Compare<'a>>,
+    ) {
+        use crate::val::Compare;
+        let by_name = |env: &'a Self| {
+            let mut captured: Vec<_> = env.iter().collect();
+            captured.sort_unstable_by_key(|(name, _)| *name);
+            captured
+        };
+        for ((name, value), (other_name, other_value)) in
+            by_name(self).into_iter().zip(by_name(other)).rev()
+        {
+            steps.push(Compare::Pair(value, other_value));
+            steps.push(Compare::Known(name.cmp(other_name)));
+        }
+        steps.push(Compare::Known(self.len().cmp(&other.len())));
     }
 
     /// Capture nothing. The copies this one shared with keep theirs.
@@ -1800,20 +1833,63 @@ impl BytecodeProgram {
     }
 }
 
+impl LambdaInfo {
+    /// Whether `other` is the same function apart from what each captured in
+    /// `closure_env`.
+    pub(crate) fn same_function(&self, other: &Self) -> bool {
+        (self.shares_code_with(other)
+            || (self.parameters == other.parameters
+                && self.instructions == other.instructions
+                && self.register_count == other.register_count
+                && self.capture_vars == other.capture_vars
+                && self.defining_namespace == other.defining_namespace
+                && self.is_lazy_param == other.is_lazy_param
+                && self.result_params == other.result_params
+                && self.overloads == other.overloads))
+            && self.family_id() == other.family_id()
+    }
+
+    /// How the two order apart from what each captured in `closure_env`.
+    pub(crate) fn function_order(&self, other: &Self) -> std::cmp::Ordering {
+        let code = if self.shares_code_with(other) {
+            std::cmp::Ordering::Equal
+        } else {
+            self.parameters
+                .cmp(&other.parameters)
+                .then_with(|| self.instructions.cmp(&other.instructions))
+                .then_with(|| self.register_count.cmp(&other.register_count))
+                .then_with(|| self.capture_vars.cmp(&other.capture_vars))
+                .then_with(|| self.defining_namespace.cmp(&other.defining_namespace))
+                .then_with(|| self.is_lazy_param.cmp(&other.is_lazy_param))
+                .then_with(|| self.result_params.cmp(&other.result_params))
+                .then_with(|| self.overloads.cmp(&other.overloads))
+        };
+        code.then_with(|| self.family_id().cmp(&other.family_id()))
+    }
+
+    /// The call whose declarations this closure reaches through its record,
+    /// if it reaches any. What they captured is in the record rather than in
+    /// `closure_env`, and they can reach each other in a circle, so closures
+    /// of two calls count as different instead of being looked through.
+    fn family_id(&self) -> Option<*const Table> {
+        self.family
+            .as_ref()
+            .filter(|family| !family.is_empty())
+            .map(|family| family.key())
+    }
+}
+
 impl PartialEq for LambdaInfo {
     fn eq(&self, other: &Self) -> bool {
-        // Copies of one lambda differ only in what equality leaves out.
-        if self.shares_code_with(other) {
-            return true;
-        }
-        self.parameters == other.parameters
-            && self.instructions == other.instructions
-            && self.register_count == other.register_count
-            && self.capture_vars == other.capture_vars
-            && self.defining_namespace == other.defining_namespace
-            && self.result_params == other.result_params
-            && self.overloads == other.overloads
-        // Skip closure_env comparison for now
+        self.same_function(other)
+            && (self.closure_env.shared_with(&other.closure_env)
+                || (self.closure_env.len() == other.closure_env.len()
+                    && self
+                        .closure_env
+                        .iter()
+                        .map(|(name, value)| Some((value, other.closure_env.get(name)?)))
+                        .collect::<Option<Vec<_>>>()
+                        .is_some_and(crate::val::all_equal)))
     }
 }
 
@@ -1825,9 +1901,14 @@ impl std::hash::Hash for LambdaInfo {
         self.instructions.hash(state);
         self.register_count.hash(state);
         self.capture_vars.hash(state);
+        self.is_lazy_param.hash(state);
         self.result_params.hash(state);
         self.overloads.hash(state);
-        // Skip closure_env for hashing
+        // By name, since the map iterates in no fixed order. A captured
+        // closure hashes as its type alone, so this doesn't recurse.
+        let mut captured: Vec<_> = self.closure_env.iter().collect();
+        captured.sort_unstable_by_key(|(name, _)| *name);
+        captured.hash(state);
     }
 }
 
@@ -1839,14 +1920,14 @@ impl PartialOrd for LambdaInfo {
 
 impl Ord for LambdaInfo {
     fn cmp(&self, other: &Self) -> std::cmp::Ordering {
-        self.parameters
-            .cmp(&other.parameters)
-            .then_with(|| self.instructions.cmp(&other.instructions))
-            .then_with(|| self.register_count.cmp(&other.register_count))
-            .then_with(|| self.capture_vars.cmp(&other.capture_vars))
-            .then_with(|| self.result_params.cmp(&other.result_params))
-            .then_with(|| self.overloads.cmp(&other.overloads))
-        // Skip closure_env for ordering
+        self.function_order(other).then_with(|| {
+            let mut steps = Vec::new();
+            if !self.closure_env.shared_with(&other.closure_env) {
+                self.closure_env
+                    .compare_with(&other.closure_env, &mut steps);
+            }
+            crate::val::first_difference(steps)
+        })
     }
 }
 
@@ -2474,6 +2555,9 @@ impl fmt::Display for Instruction {
             } => write!(f, "IS_TYPE r{}, r{}, r{}", dest, value, type_path),
             Instruction::EnsureResult { dest, value } => {
                 write!(f, "ENSURE_RESULT r{}, r{}", dest, value)
+            }
+            Instruction::ConsumeResult { dest, value } => {
+                write!(f, "CONSUME_RESULT r{}, r{}", dest, value)
             }
             Instruction::MakeVec {
                 dest,

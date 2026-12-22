@@ -59,9 +59,10 @@ index access are consumption boundaries. A parameter declared `Result`
 receives the Result without consuming it, which is how `is-ok` and `is-err`
 inspect the wrapper (see [Accepting a Result](#accepting-a-result)). `if-ok` and `if-err` pass the selected variant's
 unwrapped payload to a handler, then return a Result; the unmatched variant
-passes through unchanged. `match` also handles Result variants explicitly, as
-described in
-[Checking Results Explicitly](#checking-results-explicitly).
+passes through unchanged. A `match` handles Result variants when an arm names
+one, as described in
+[Checking Results Explicitly](#checking-results-explicitly). Without such an arm
+it consumes its subject, as a parameter does.
 
 ### Dot Access on Results
 
@@ -101,7 +102,8 @@ The `match` chooses an arm using the `Result.Ok` or `Result.Err` tag. Within the
 selected arm, `result` evaluates to that variant's payload.
 
 Other arms can sit beside the Result arms. They test the value an `Ok` holds
-and never match an `Err`. `Any` and `_` still match either variant:
+and never match an `Err`. Beside a Result arm, `Any` and `_` match either
+variant:
 
 ```hot
 label match find-status(id) {
@@ -111,6 +113,20 @@ label match find-status(id) {
   _ => "not a string"
 }
 ```
+
+A `match` with no arm that names `Result` consumes its subject. An `Ok` is
+matched by the value it holds, and an `Err` halts, so `_` doesn't hide a
+failure:
+
+<!-- hot-check: skip -->
+```hot
+match ok(3) { 3 => "three"  _ => "other" }           // "three"
+match err("offline") { 3 => "three"  _ => "other" }  // halts: offline
+```
+
+To handle the failure, add a `Result.Err` arm. `hot check` warns with
+`unhandled-err` when a default or `Any` arm looks as if it takes an `Err` and
+doesn't.
 
 ## Accepting a Result
 

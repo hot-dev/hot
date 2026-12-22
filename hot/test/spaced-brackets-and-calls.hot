@@ -1,0 +1,214 @@
+::hot::test::spaced-brackets-and-calls ns
+meta ["test"]
+
+// Regression: a space before `[` or `(` never indexes or calls. A function
+// body always read `m.xs [1]` as a write to `m.xs`; a block, a branch and a
+// `serial` flow read it as `m.xs[1]`.
+
+make-adder fn (n: Int): Fn { (x: Int): Int { add(x, n) } }
+
+make-math fn (n: Int): Map { {plus: (x: Int): Int { add(x, n) }, name: "math"} }
+
+curried fn (a: Int): Fn { (b: Int) { (c: Int) { [a, b, c] } } }
+
+tag fn (a: Int): Fn { (b: Int, c: Int) { [a, b, c] } }
+
+test-spaced-vec-after-a-path-writes-in-a-function-body
+meta ["test"] fn () {
+    m {xs: [7, 8]}
+    m.xs [1]
+    assert-eq([1], m.xs)
+}
+
+test-spaced-vec-after-a-path-writes-in-a-block
+meta ["test"] fn () {
+    direct if(true, {
+        m {xs: [7, 8]}
+        m.xs [1]
+        m
+    })
+    assert-eq({xs: [1]}, direct, "a path and a Vec")
+
+    empty if(true, {
+        m {xs: [7, 8]}
+        m.xs []
+        m
+    })
+    assert-eq({xs: []}, empty, "a path and an empty Vec")
+
+    index if(true, {
+        rows [[1], [2]]
+        rows[0] [9]
+        rows
+    })
+    assert-eq([[9], [2]], index, "an index and a Vec")
+
+    append if(true, {
+        rows [1]
+        rows[] 2
+        rows[] 3
+        rows
+    })
+    assert-eq([1, 2, 3], append, "an append")
+
+    named if(true, {
+        k 5
+        m {xs: [7, 8]}
+        m.xs [k]
+        m
+    })
+    assert-eq({xs: [5]}, named, "a Vec that looks like an index")
+}
+
+test-spaced-vec-after-a-path-writes-in-flows
+meta ["test"] fn () {
+    in-serial serial {
+        m {xs: [7, 8]}
+        m.xs [1]
+        m
+    }
+
+    assert-eq({xs: [1]}, in-serial)
+
+    in-cond cond {
+        true => {
+            m {xs: [7, 8]}
+            m.xs [1]
+            m
+        }
+    }
+
+    assert-eq({xs: [1]}, in-cond)
+
+    in-match match 1 {
+        1 => {
+            m {xs: [7, 8]}
+            m.xs [1]
+            m
+        }
+    }
+
+    assert-eq({xs: [1]}, in-match)
+
+    in-lambda [1] |> map((n) {
+        m {xs: [7, 8]}
+        m.xs [n]
+        m
+    })
+    assert-eq([{xs: [1]}], in-lambda)
+}
+
+test-spaced-paren-after-a-path-writes
+meta ["test"] fn () {
+    written if(true, {
+        m {f: 0}
+        m.f (3)
+        m
+    })
+    assert-eq({f: 3}, written)
+
+    lambda if(true, {
+        m {f: 0}
+        m.f (x) { add(x, 1) }
+        m.f(4)
+    })
+    assert-eq(5, lambda)
+}
+
+test-typed-path-write-in-a-block
+meta ["test"] fn () {
+    typed if(true, {
+        m {b: 1}
+        m.b: Int 2
+        m
+    })
+    assert-eq({b: 2}, typed)
+}
+
+test-adjacent-index-still-reads-in-a-block
+meta ["test"] fn () {
+    read if(true, {
+        xs [4, 5]
+        xs[1]
+    })
+    assert-eq(5, read)
+
+    piped if(true, {
+        xs [4, 5]
+        xs[1] |> add(1)
+    })
+    assert-eq(6, piped)
+
+    flow serial {
+        xs [4, 5]
+        ys xs[0]
+        xs[1] |> add(ys)
+    }
+
+    assert-eq(9, flow)
+}
+
+first-of fn serial (xs: Vec): Int { xs[0] }
+
+first-of-piped fn serial (xs: Vec): Int { xs[0] |> add(1) }
+
+test-index-in-a-fn-serial-body
+meta ["test"] fn () {
+    assert-eq(4, first-of([4, 5]))
+    assert-eq(5, first-of-piped([4, 5]))
+}
+
+// --- Calling the result of a call ---------------------------------------------
+
+test-call-of-a-call
+meta ["test"] fn () {
+    assert-eq(6, make-adder(1)(5), "in an argument")
+    six make-adder(1)(5)
+    assert-eq(6, six, "bound")
+    assert-eq([1, 2, 3], curried(1)(2)(3), "three calls")
+    assert-eq([6, 7], [make-adder(1)(5), make-adder(1)(6)], "in a Vec")
+    assert-eq({a: 6}, {a: make-adder(1)(5)}, "in a Map")
+    assert-eq("6", `${make-adder(1)(5)}`, "in a template")
+    assert-eq(9, make-adder(1)(make-adder(3)(5)), "nested")
+    assert-eq(12, make-adder(1)(5) |> mul(2), "starts a pipe")
+    assert-eq([1, 2, 3], 2 |> tag(1)(3), "a pipe stage takes the value first")
+    assert-eq([2, 3], map([1, 2], make-adder(1)), "the inner call alone is a value")
+    assert-eq([11, 12], map([1, 2], make-adder(10)(%)), "with a placeholder")
+}
+
+test-call-of-a-call-in-a-block
+meta ["test"] fn () {
+    r if(true, {
+        x make-adder(1)(5)
+        make-adder(x)(1)
+    })
+    assert-eq(7, r)
+}
+
+test-call-of-a-result-path
+meta ["test"] fn () {
+    assert-eq(5, make-math(2).plus(3), "a field of the result")
+    assert-eq([5, "math"], [make-math(2).plus(3), make-math(2).name])
+    fs {make: make-adder}
+    assert-eq(6, fs.make(1)(5), "a method's result")
+    assert-eq(6, ::hot::test::spaced-brackets-and-calls/make-adder(1)(5), "a qualified call")
+}
+
+test-call-of-a-lambda
+meta ["test"] fn () {
+    n 10
+    assert-eq(6, (x) { add(x, 1) }(5), "in an argument")
+    bound (x) { add(x, n) }(5)
+    assert-eq(15, bound, "reads a local")
+    assert-eq([11, 12], map([1, 2], (y) { (x) { add(x, y) }(n) }), "inside a lambda")
+    assert-eq(6, %(add(%, 1))(5), "an explicit lambda")
+    assert-eq(12, (x) { add(x, 1) }(5) |> mul(2), "starts a pipe")
+    assert-eq(3, (x) { (y) { sub(x, y) } }(5)(2), "a lambda that returns one")
+}
+
+test-a-spaced-negative-number-is-not-an-operator
+meta ["test"] fn () {
+    assert-eq(2, sub(3, 1))
+    xs [sub(3, 1), -1]
+    assert-eq([2, -1], xs)
+}

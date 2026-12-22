@@ -383,7 +383,7 @@ pub fn get_hotlib_map() -> &'static HotLibMap {
         );
         map.insert(
             "::hot::coll/concat".to_string(),
-            HotLibFn::LibFn(coll::concat),
+            HotLibFn::vm_callback(coll::concat_in_vm),
         );
         map.insert(
             "::hot::coll/merge".to_string(),
@@ -453,7 +453,7 @@ pub fn get_hotlib_map() -> &'static HotLibMap {
         );
         map.insert(
             "::hot::coll/interpose".to_string(),
-            HotLibFn::LibFn(coll::interpose),
+            HotLibFn::vm_callback(coll::interpose),
         );
         map.insert(
             "::hot::coll/flatten".to_string(),

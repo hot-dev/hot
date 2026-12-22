@@ -91,6 +91,9 @@ impl NamespaceCtxRequirements {
 pub struct ProgramCtxRequirements {
     /// All namespace requirements
     pub namespaces: Vec<NamespaceCtxRequirements>,
+    /// The secret keys that any function of the program declares, whether
+    /// or not user code reaches it.
+    pub declared_secrets: AHashSet<String>,
 }
 
 impl ProgramCtxRequirements {
@@ -110,13 +113,17 @@ impl ProgramCtxRequirements {
             .collect()
     }
 
-    /// Get all secret keys (secret: true, deduplicated)
+    /// Get all secret keys (secret: true, deduplicated). A key is secret
+    /// when any function of the program declares it so. What user code
+    /// reaches decides which keys a run needs, and that is only known as
+    /// well as calls can be followed.
     pub fn all_secret_keys(&self) -> AHashSet<String> {
-        let keys: AHashSet<String> = self
+        let mut keys: AHashSet<String> = self
             .namespaces
             .iter()
             .flat_map(|ns| ns.secret_keys().into_iter().map(|k| k.key.clone()))
             .collect();
+        keys.extend(self.declared_secrets.iter().cloned());
         tracing::debug!(
             "all_secret_keys: found {} secret keys from {} namespaces: {:?}",
             keys.len(),
@@ -131,6 +138,7 @@ impl ProgramCtxRequirements {
         self.namespaces
             .iter()
             .flat_map(|ns| ns.non_secret_keys().into_iter().map(|k| k.key.clone()))
+            .filter(|key| !self.declared_secrets.contains(key))
             .collect()
     }
 

@@ -614,7 +614,6 @@ is-err(failure)  // true
 handle fn match (r: Result): Str {
     Result.Ok => { `Got: ${r}` }
     Result.Err => { `Error: ${r}` }
-    _ => { `Unknown: ${r}` }
 }
 
 // Common pattern (return type is the success type, not Result)

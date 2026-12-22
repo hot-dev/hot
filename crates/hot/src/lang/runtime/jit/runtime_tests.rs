@@ -1222,3 +1222,258 @@ fn a_call_by_name_prefers_the_overload_of_its_exact_arity() {
         assert!(vm.program.functions[picked].is_variadic, "{source}");
     }
 }
+
+/// `::hot::bool/if` as hot-std declares it, whose branches compiled code
+/// inlines.
+const LAZY_IF_PRELUDE: &str = r#"
+::hot::bool ns
+
+if
+meta { core: true }
+fn cond (pred: Any, lazy then: Any, lazy else: Any): Any {
+    pred => { do then }
+    => { do else }
+}
+"#;
+
+/// Functions whose branches make, keep, return and drop values, and halt
+/// among them. Each takes a number and a value it holds on to.
+const HOLDING_SOURCE: &str = r#"
+::t ns
+
+piped fn (n: Int, v: Any): Any {
+    ::hot::cmp/gt(n, 0) |> if([v, v], [v])
+}
+
+nested fn (n: Int, v: Any): Any {
+    x [v, n]
+    if(::hot::cmp/gt(n, 3), [x, v], if(::hot::cmp/gt(n, 1), x, n))
+}
+
+grow fn (n: Int, v: Any, seen: Vec): Any {
+    if(::hot::cmp/lt(n, 1),
+        if(::hot::cmp/gt(::hot::coll/length(seen), 3), seen, 0),
+        grow(::hot::math/sub(n, 1), v, [...seen, v]))
+}
+
+grown fn (n: Int, v: Any): Any { grow(n, v, []) }
+
+depth fn (n: Int, v: Any): Any {
+    kept [v]
+    if(::hot::cmp/lt(n, 1), kept, serial {
+        below depth(::hot::math/sub(n, 1), kept)
+        [below, kept]
+    })
+}
+
+halting fn (n: Int, v: Any): Any {
+    a [v]
+    b [a, ::hot::math/add(n, 1)]
+    if(::hot::cmp/gt(n, 3), [b, no-such-fn(a)], if(::hot::cmp/gt(n, 1), b, a))
+}
+
+bindings fn (n: Int, v: Any): Any {
+    a [v]
+    b a
+    c [...b, n]
+    d {left: c, right: b}
+    cond {
+        ::hot::cmp/gt(n, 3) => { [d, a] }
+        ::hot::cmp/gt(n, 1) => { d.left }
+        => { a }
+    }
+}
+
+fields fn (n: Int, v: Any): Any {
+    d {left: [v], right: [v, n]}
+    cond {
+        ::hot::cmp/eq(d.left, d.right) => { n }
+        ::hot::cmp/eq(d.right, d.left) => { d }
+        => { d.left }
+    }
+}
+
+writes fn (n: Int, v: Any): Any {
+    d {items: [v], box: {list: [v]}}
+    e d
+    d.items[] v
+    d.box.list[] d.items
+    d.box.list[n] v
+    cond {
+        ::hot::cmp/gt(n, 1) => {
+            d.items[] e
+            d.name v
+            d
+        }
+        => { [e, d.box] }
+    }
+}
+"#;
+
+// A body whose exits hold a lot shares the code that releases it, and in any
+// other each exit has its own. Either way a call gives the interpreter's
+// result or failure, and releases every value it held.
+#[test]
+fn compiled_exits_release_what_they_hold() {
+    let source = format!("{LAZY_IF_PRELUDE}{HOLDING_SOURCE}");
+    let names = [
+        "::t/piped",
+        "::t/nested",
+        "::t/grown",
+        "::t/depth",
+        "::t/halting",
+        "::t/bindings",
+        "::t/fields",
+        "::t/writes",
+    ];
+    let held: Arc<str> = Arc::from("held");
+    let run = |jit: Val, name: &str, n: i64| {
+        let mut vm = source_vm(&source, jit);
+        let args = [Val::Int(n), Val::Str(Arc::clone(&held))];
+        // A halt ends the VM's run, so what comes before it doesn't.
+        for _ in 0..5 {
+            call(&mut vm, name, &[Val::Int(2), args[1].clone()]).expect("no halt at 2");
+        }
+        let result = call(&mut vm, name, &args);
+        let compiled = vm.jit_has_compiled_function(function_id(&vm, name));
+        (result.map(|value| format!("{value:?}")), compiled)
+    };
+    for inline_releases in [0, usize::MAX] {
+        MAX_INLINE_RELEASES_FOR_TEST.with(|max| max.set(inline_releases));
+        for name in names {
+            for n in [0, 2, 5] {
+                let (expected, _) = run(val!({"mode": "disabled"}), name, n);
+                let (actual, compiled) = run(val!({"mode": "enabled", "threshold": 1}), name, n);
+                assert_eq!(
+                    actual, expected,
+                    "{name}({n}), up to {inline_releases} inline releases"
+                );
+                assert!(compiled, "{name} compiles");
+                assert_eq!(
+                    Arc::strong_count(&held),
+                    1,
+                    "{name}({n}) releases what it held, up to {inline_releases} inline releases"
+                );
+            }
+        }
+    }
+    MAX_INLINE_RELEASES_FOR_TEST.with(|max| max.set(MAX_INLINE_RELEASES));
+}
+
+// Every exit of a function released everything it might hold in code of its
+// own, so the code grew with the square of the function's length: one of 400
+// calls took 16 seconds to compile.
+#[test]
+fn compiled_code_grows_with_the_function() {
+    let emitted = |calls: usize| {
+        let lines: String = (0..calls)
+            .map(|i| format!("    v{i} [make(n), {i}]\n"))
+            .collect();
+        let mut vm = compiled_vm(&format!(
+            "::t ns\n\nmake fn (n: Int): Vec {{ [n] }}\n\nlong fn (n: Int): Vec {{\n{lines}    [v0, n]\n}}\n"
+        ));
+        assert_eq!(
+            call(&mut vm, "::t/long", &[val!(1)]),
+            Ok(val!([[[1], 0], 1]))
+        );
+        assert!(vm.jit_has_compiled_function(function_id(&vm, "::t/long")));
+        EMITTED_IR_FOR_TEST.with(Cell::get)
+    };
+    let (short, long) = (emitted(75), emitted(300));
+    assert!(
+        long < short * 5,
+        "four times the calls emitted {long} IR instructions, not about four times {short}"
+    );
+}
+
+// A signature the compile refuses doesn't keep the function's others from
+// compiling: the Null a tree's leaves pass comes before its nodes' Maps.
+#[test]
+fn a_leaf_signature_does_not_stop_the_others() {
+    let source = format!(
+        r#"{LAZY_IF_PRELUDE}
+::t ns
+
+sum fn (t: Any): Any {{
+    if(::hot::type/is-null(t), 0, ::hot::math/add(t.v, ::hot::math/add(sum(t.l), sum(t.r))))
+}}
+"#
+    );
+    let mut vm = source_vm(&source, val!({"mode": "enabled", "threshold": 3}));
+    let leaf = val!({"v": 1, "l": Val::Null, "r": Val::Null});
+    let tree = val!({"v": 2, "l": leaf.clone(), "r": leaf.clone()});
+    for _ in 0..20 {
+        assert_eq!(
+            call(&mut vm, "::t/sum", std::slice::from_ref(&tree)),
+            Ok(val!(4))
+        );
+    }
+    let id = function_id(&vm, "::t/sum");
+    assert!(
+        vm.jit_state_mut().compiled_function(id, &[tree]).is_some(),
+        "the function compiles for a tree"
+    );
+}
+
+// A compiled call by name on an Err halts with the interpreter's message,
+// which names a hot-std function and the argument, not its parameter.
+#[test]
+fn a_compiled_call_by_name_halts_with_the_interpreters_message() {
+    let source = "::hot::coll ns
+
+first meta {core: true} fn (coll: Vec): Any { coll }
+
+::t ns
+
+of-first fn (e: Result): Any { first(e) }
+
+in-a-list fn (e: Result): Any { [first(e), 1] }
+";
+    let bad = Val::err(val!("bad"));
+    for name in ["::t/of-first", "::t/in-a-list"] {
+        let expected = call(
+            &mut interpreted_vm(source),
+            name,
+            std::slice::from_ref(&bad),
+        );
+        let mut vm = compiled_vm(source);
+        let first = call(&mut vm, name, std::slice::from_ref(&bad));
+        assert!(vm.jit_has_compiled_function(function_id(&vm, name)));
+        let message = expected.clone().expect_err("the call halts");
+        assert!(
+            message.contains("argument 1 of ::hot::coll/first"),
+            "{message}"
+        );
+        assert_eq!(first, expected, "{name}");
+    }
+}
+
+// Compiled code tells the VM how deep it is, so what it calls counts from
+// there toward the recursion limit, as interpreted.
+#[test]
+fn a_call_out_of_compiled_code_keeps_the_depth() {
+    let source = format!(
+        r#"{LAZY_IF_PRELUDE}
+::t ns
+
+down fn (n: Int): Any {{ if(::hot::cmp/lte(n, 0), up(3000), [down(::hot::math/sub(n, 1))]) }}
+
+up fn (n: Int): Any {{ if(::hot::cmp/lte(n, 0), 0, [up(::hot::math/sub(n, 1))]) }}
+"#
+    );
+    for (n, fits) in [(500, true), (2000, false)] {
+        let source = source.clone();
+        let (interpreted, compiled) = on_vm_thread(move || {
+            let run = |vm: &mut VirtualMachine| {
+                call(vm, "::t/down", &[Val::Int(1)]).expect("a shallow call");
+                call(vm, "::t/down", &[Val::Int(n)]).map(|_| ())
+            };
+            (
+                run(&mut interpreted_vm(&source)),
+                run(&mut compiled_vm(&source)),
+            )
+        });
+        assert_eq!(interpreted.is_ok(), fits, "{interpreted:?}");
+        assert_eq!(compiled, interpreted, "down({n})");
+    }
+}

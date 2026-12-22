@@ -1,7 +1,7 @@
 ::gemini::test::live-smoke ns
 meta {
     doc: """
-    Live network smoke tests for the Gemini chat-tools adapter.
+    Live network smoke tests for the Gemini chat-tools adapter and file uploads.
 
     Gated by the `HOT_LIVE_TESTS` env var so the normal suite stays
     hermetic and offline. They also need a real `GEMINI_API_KEY`, which goes
@@ -22,6 +22,7 @@ meta {
 ::ct      ::gemini::chat-tools
 ::ai-chat ::ai::chat
 ::ai-tool ::ai::tool
+::files   ::gemini::files
 
 is-live fn (): Bool {
     and(not(is-empty(::env/get("HOT_LIVE_TESTS", ""))), not(is-empty(::env/get("GEMINI_API_KEY", ""))))
@@ -194,6 +195,29 @@ fn () {
             streamed ::ct/chat-with-tools-stream(smoke-model(), messages, null, null, ::ai-chat/noop-on-delta, bad)
             assert(is-err(streamed), "a refused stream is an Err")
             assert(is-some(err-value(streamed).body.error), "with the decoded error body")
+        }
+    }
+}
+
+test-live-upload
+meta ["test"]
+fn () {
+    cond {
+        not(is-live()) => { assert(true) }
+        => {
+            content Bytes("The launch code word is heliotrope.")
+            write-file-bytes("gemini-test/live-upload.txt", content)
+            uploaded ::files/upload(::files/FilesUploadRequest({
+                file: "gemini-test/live-upload.txt",
+                metadata: {displayName: "Hot live upload"}
+            }), key-opts())
+            delete-file("gemini-test/live-upload.txt")
+
+            stored ::files/get(::files/FilesGetRequest({name: uploaded.file.name}), key-opts())
+            ::files/delete(::files/FilesDeleteRequest({name: uploaded.file.name}), key-opts())
+            assert-eq("Hot live upload", stored.displayName)
+            assert-eq("text/plain", stored.mimeType)
+            assert-eq(Str(length(content)), stored.sizeBytes, "every byte arrived")
         }
     }
 }

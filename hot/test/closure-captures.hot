@@ -1,0 +1,102 @@
+// What a lambda captures: every name its body reads, however it reads it.
+// Each lambda here runs after the function that made it has returned, so a
+// name it missed isn't found.
+::hot::test::closure-captures ns
+meta ["test"]
+
+spreads fn (xs: Vec): Fn { (x) { [0, ...xs, x] } }
+
+indexes-a-call fn (i: Int): Fn { () { numbers()[i] } }
+numbers fn (): Vec { [10, 20, 30] }
+
+indexes-a-literal-entry fn (i: Int): Fn { () { {picked: numbers()[i]} } }
+
+writes-at-an-index fn (key: Str): Fn {
+    (value) {
+        found {}
+        found[key] value
+        found
+    }
+}
+
+spreads-in-a-map fn (more: Map): Fn { (x) { {...more, x: x} } }
+
+test-a-spread-is-captured
+meta ["test"] fn () {
+    f spreads([1, 2])
+    assert-eq([0, 1, 2, 3], f(3))
+    g spreads-in-a-map({a: 1})
+    assert-eq({a: 1, x: 2}, g(2))
+}
+
+test-an-index-of-a-call-is-captured
+meta ["test"] fn () {
+    f indexes-a-call(1)
+    assert-eq(20, f())
+    g indexes-a-literal-entry(2)
+    assert-eq({picked: 30}, g())
+}
+
+test-an-index-of-a-write-is-captured
+meta ["test"] fn () {
+    f writes-at-an-index("k")
+    assert-eq({k: 5}, f(5))
+}
+
+test-captures-reach-parallel-work
+meta ["test"] fn () {
+    xs [1, 2]
+    i 1
+    assert-eq([[1, 2, 7], [1, 2, 8]], pmap([7, 8], (x) { [...xs, x] }))
+    both parallel {
+        spread [...xs, 3]
+        indexed numbers()[i]
+    }
+
+    assert-eq({spread: [1, 2, 3], indexed: 20}, both)
+}
+
+// A local with a core function's name, bound in a branch at the top of a
+// namespace, is captured as in a function body.
+from-a-branch cond {
+    true => {
+        last 5
+        (x) { add(x, last) }
+    }
+}
+
+from-an-arm match 7 {
+    Int => {
+        max 9
+        (x) { [x, max] }
+    }
+}
+
+test-a-local-named-like-a-core-function-is-captured-at-the-top-level
+meta ["test"] fn () {
+    assert-eq(6, from-a-branch(1))
+    assert-eq([1, 9], from-an-arm(1))
+}
+
+// What a branch binds ends with it. After one binds `or`, `or(..)` is the
+// core function again, which doesn't run what follows the deciding value.
+failing fn (): Any { fail("ran") }
+
+test-a-branch-local-does-not-shadow-a-later-call
+meta ["test"] fn () {
+    in-cond cond { true => {
+        or 1
+        or
+    } }
+    assert-eq([1, 2], [in-cond, or(2, failing())])
+    in-match match 3 { Int => {
+        and 4
+        and
+    } }
+    assert-eq([4, false], [in-match, and(false, failing())])
+    in-if if(true, {
+        or 6
+        or
+    })
+    assert-eq([6, 7], [in-if, or(7, failing())])
+}

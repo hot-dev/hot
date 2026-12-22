@@ -1,0 +1,5 @@
+// Values holding functions for calls-through-values.hot to call.
+::hot::test::calls-through-values-support ns
+
+triple (x) { mul(x, 3) }
+tools {scaled: (x, by) { mul(x, by) }}

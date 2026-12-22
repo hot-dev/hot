@@ -147,7 +147,7 @@ impl CellType {
                 .parse::<D256>()
                 .ok()
                 .filter(|number| number.is_finite())
-                .map(Val::Dec),
+                .map(Val::dec),
             CellType::Bool => {
                 if cell.eq_ignore_ascii_case("true") {
                     Some(Val::Bool(true))

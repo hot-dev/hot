@@ -7,7 +7,7 @@ xAI API bindings for Hot.
 Add this to the `deps` in your `hot.hot` file:
 
 ```hot
-"hot.dev/xai": "1.3.1"
+"hot.dev/xai": "1.3.2"
 ```
 
 ## Configuration
@@ -195,7 +195,8 @@ match result {
         println(result.media.file.path)
         println(result.revised_prompt)
     }
-    _ => { println("Error generating image") }
+    Result.Err => { println(`Error generating image: ${result}`) }
+    _ => { println("No image came back") }
 }
 
 cat ::images/generate-to-file("output/cat.png", ::images/CreateImageRequest({

@@ -1,0 +1,130 @@
+// A `match` with no arm that names `Result` takes its subject as a parameter
+// takes its argument: an Ok gives what it holds, and an Err halts.
+::hot::test::match-consumes ns
+meta ["test"]
+
+given fn (value: Any): Any { ok(value) }
+
+refused fn (reason: Str): Any { err(reason) }
+
+Dir enum { Up, Down }
+
+Shape enum { Dot(Int), Line(Int) }
+
+kind fn (value: Any): Str {
+    match value {
+        3 => { "three" }
+        Str (s) => { `a Str of ${length(s)}` }
+        Shape.Dot (n) => { `a dot of ${n}` }
+        Dir.Up => { "up" }
+        Null => { "null" }
+        _ => { "other" }
+    }
+}
+
+through fn (value: Any): Str { kind(value) }
+
+test-an-ok-gives-its-value
+meta ["test"] fn () {
+    assert-eq("three", match given(3) { 3 => { "three" } _ => { "other" } })
+    assert-eq("a Str of 2", match given("ab") { Str (s) => { `a Str of ${length(s)}` } _ => { "other" } })
+    assert-eq("dot 5", match given(Shape.Dot(5)) { Shape.Dot (n) => { `dot ${n}` } _ => { "other" } })
+    assert-eq("null", match given(null) { null => { "null" } _ => { "other" } })
+}
+
+test-other-values-are-matched-as-they-are
+meta ["test"] fn () {
+    assert-eq(
+        ["three", "a Str of 1", "a dot of 4", "up", "null", "other"],
+        map([3, "a", Shape.Dot(4), Dir.Up, null, [1]], kind)
+    )
+}
+
+// What a call halts with.
+halted-with fn (run: Fn): Any { err-value(::hot::internal::exec/contain(run, [])) }
+
+test-an-err-halts
+meta ["test"] fn () {
+    assert-eq(
+        "no such id",
+        halted-with(() { match refused("no such id") { 3 => { "three" } _ => { "other" } } })
+    )
+    assert-eq(
+        "no such id",
+        halted-with(() { match refused("no such id") { Any => { "any" } } }),
+        "`Any` takes no Err either"
+    )
+}
+
+test-a-result-arm-takes-the-result
+meta ["test"] fn () {
+    handled (value: Result) {
+        match value {
+            Result.Err (e) => { `failed: ${e}` }
+            3 => { "three" }
+            _ => { "other" }
+        }
+    }
+
+    assert-eq("failed: no", handled(refused("no")))
+    assert-eq("three", handled(given(3)))
+    kept match refused("no") { Result.Err (e) => { `failed: ${e}` } 3 => { "three" } _ => { "other" } }
+    assert-eq("failed: no", kept)
+    whole match refused("no") { Result => { "a Result" } _ => { "other" } }
+    assert-eq("a Result", whole)
+}
+
+test-match-all-consumes-too
+meta ["test"] fn () {
+    found match-all given(3) { Int => { "int" } 3 => { "three" } "a" => { "a" } }
+    assert-eq(["int", "three"], vals(found))
+}
+
+find fn (id: Int): Result<Dir, Str> { if(gt(id, 0), ok(Dir.Up), ok(Dir.Down)) }
+
+name-of fn (id: Int): Str {
+    match find(id) {
+        Dir.Up => { "up" }
+        Dir.Down => { "down" }
+    }
+}
+
+by-flow fn match (dir: Result<Dir, Str>): Str {
+    Dir.Up => { "up" }
+    Dir.Down => { "down" }
+}
+
+test-a-declared-result-is-matched-by-its-value
+meta ["test"] fn () {
+    assert-eq(["up", "down"], [name-of(1), name-of(0)])
+    assert-eq(["up", "down"], [by-flow(find(1)), by-flow(Dir.Down)])
+}
+
+halves fn (n: Int): Int {
+    match find-half(n) {
+        0 => { 0 }
+        Int (half) => { add(1, halves(half)) }
+    }
+}
+
+find-half fn (n: Int): Any { ok(::hot::math/floor(div(n, 2))) }
+
+test-compiled-code-consumes-the-subject
+meta ["test"] fn () {
+    assert-eq("three", last(map(range(150), (i) { through(3) })))
+    assert-eq(150, reduce(range(150), (acc, i) { add(acc, match given(i) { Int (n) => { 1 } _ => { 0 } }) }, 0))
+    assert-eq(7, last(map(range(150), (i) { halves(255) })))
+}
+
+overflow fn (n: Int): Int {
+    match mul(n, 9223372036854775807) {
+        0 => { 1 }
+        _ => { 2 }
+    }
+}
+
+test-compiled-arithmetic-errors-halt
+meta ["test"] fn () {
+    assert-eq(1, last(map(range(150), (i) { overflow(0) })))
+    assert-eq("Integer overflow", halted-with(() { overflow(5) }))
+}

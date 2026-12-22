@@ -151,7 +151,8 @@ meta {
     doc: """
     Apply a function to each value from an iterable, for its side
     effects. Accepts Vec, Map, Str, or Iter (iterators are pulled
-    lazily). Returns null.
+    lazily). For a Map, a function of two parameters gets the key and the
+    value, and a function of one gets the pair `[key, value]`. Returns null.
 
     A callback that returns an Err halts the run, like `map`'s default —
     handle expected failures inside the callback (`if-err`) when a side
@@ -161,6 +162,7 @@ meta {
 
     ```hot
     for-each([1, 2, 3], print(%))
+    for-each({a: 1, b: 2}, (k, v) { print(`${k}: ${v}`) })
     ```
     """
 }

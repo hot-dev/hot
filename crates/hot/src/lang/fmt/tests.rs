@@ -809,3 +809,30 @@ fn starter_template_is_formatted() {
     let starter = super::corpus_tests::render_template(&template);
     assert_eq!(format_str(&starter, 4).unwrap(), starter);
 }
+
+/// `format_str` refuses to change what a file means, so formatting these
+/// also shows that a space before a bracket survives.
+#[test]
+fn spaced_brackets_and_split_values_keep_their_meaning() {
+    for source in [
+        "f fn () {\n  m.xs [1]\n  m.xs[1]\n  m.f (3)\n  rows[0] [9]\n  if(true, { m.xs [1] m })\n}\n",
+        "x make-adder(1)(5)\ny [make(1)(2), make(1).run(2)]\n",
+        "f fn () {\n  n: Int (\n    add(1, 2)\n  )\n  if(true, { n: Int 5 n })\n  g %(\n  add(%, 1)\n  )\n}\n",
+        "x cond {\n  true =>\n  1\n  =>\n  2\n}\n",
+        "f fn\n(a: Int) { a },\ncond (a: Int, b: Int) { => a }\n",
+        "f fn (a: Int, ...rest: Int,) { a }\n",
+        "x %(7)\ny /* two\n  lines */ 5\n",
+        "msg ```\n  ${join(xs, \"```\")}\n  ```\n",
+        "f fn () {\n  serial {\n    ::c ::hot::coll\n    ::c/length(xs)\n  }\n  (a, b)\n}\n",
+    ] {
+        assert_formats_in_one_pass(source);
+    }
+}
+
+#[test]
+fn many_position_derived_names_compare_quickly() {
+    let source = "Foo -> Str fn (f: Foo): Str { \"x\" }\n".repeat(4_000);
+    let start = std::time::Instant::now();
+    guard(&source, &source).unwrap();
+    assert!(start.elapsed() < std::time::Duration::from_secs(20));
+}

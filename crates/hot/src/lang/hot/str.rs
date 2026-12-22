@@ -1,6 +1,7 @@
 use crate::lang::hot::r#type::HotResult;
+use crate::lang::runtime::limits;
 use crate::val::Val;
-use crate::{validate_args, validate_args_range};
+use crate::{check_limit, validate_args, validate_args_range};
 
 /// Split a string by a delimiter
 pub fn split(args: &[Val]) -> HotResult<Val> {
@@ -59,7 +60,17 @@ pub fn join(args: &[Val]) -> HotResult<Val> {
                 .collect();
 
             match strings {
-                Ok(strs) => HotResult::Ok(Val::from(strs.join(&**delimiter))),
+                Ok(strs) => {
+                    let text = strs
+                        .iter()
+                        .fold(0usize, |bytes, text| bytes.saturating_add(text.len()));
+                    let gaps = strs.len().saturating_sub(1);
+                    check_limit!(limits::check_string_bytes(
+                        "join",
+                        text.saturating_add(delimiter.len().saturating_mul(gaps))
+                    ));
+                    HotResult::Ok(Val::from(strs.join(&**delimiter)))
+                }
                 Err(e) => HotResult::Err(Val::from(e)),
             }
         }
@@ -245,6 +256,16 @@ pub fn replace(args: &[Val]) -> HotResult<Val> {
         _ => return HotResult::Err(Val::from("replace to must be a string")),
     };
 
+    if to.len() > from.len() {
+        let grown = text
+            .matches(&**from)
+            .count()
+            .saturating_mul(to.len() - from.len());
+        check_limit!(limits::check_string_bytes(
+            "replace",
+            text.len().saturating_add(grown)
+        ));
+    }
     HotResult::Ok(Val::from(text.replace(&**from, to)))
 }
 
@@ -267,7 +288,26 @@ pub fn replace_first(args: &[Val]) -> HotResult<Val> {
         _ => return HotResult::Err(Val::from("replace-first to must be a string")),
     };
 
+    check_limit!(limits::check_string_bytes(
+        "replace-first",
+        text.len()
+            .saturating_add(to.len())
+            .saturating_sub(from.len())
+    ));
     HotResult::Ok(Val::from(text.replacen(&**from, to, 1)))
+}
+
+/// The bytes of `count` characters taken from `pattern` over and over.
+fn padding_bytes(pattern: &str, count: usize) -> usize {
+    let chars = pattern.chars().count();
+    let rest: usize = pattern
+        .chars()
+        .take(count % chars)
+        .map(char::len_utf8)
+        .sum();
+    (count / chars)
+        .saturating_mul(pattern.len())
+        .saturating_add(rest)
 }
 
 /// Pad a string at the start to a target length
@@ -305,11 +345,13 @@ pub fn pad_start(args: &[Val]) -> HotResult<Val> {
         return HotResult::Ok(Val::from(text));
     }
 
-    let padding: String = pad_pattern
-        .chars()
-        .cycle()
-        .take(target_len - text_len)
-        .collect();
+    let missing = target_len - text_len;
+    check_limit!(limits::check_string_bytes(
+        "pad-start",
+        text.len()
+            .saturating_add(padding_bytes(&pad_pattern, missing))
+    ));
+    let padding: String = pad_pattern.chars().cycle().take(missing).collect();
 
     HotResult::Ok(Val::from(format!("{}{}", padding, text)))
 }
@@ -349,11 +391,13 @@ pub fn pad_end(args: &[Val]) -> HotResult<Val> {
         return HotResult::Ok(Val::from(text));
     }
 
-    let padding: String = pad_pattern
-        .chars()
-        .cycle()
-        .take(target_len - text_len)
-        .collect();
+    let missing = target_len - text_len;
+    check_limit!(limits::check_string_bytes(
+        "pad-end",
+        text.len()
+            .saturating_add(padding_bytes(&pad_pattern, missing))
+    ));
+    let padding: String = pad_pattern.chars().cycle().take(missing).collect();
 
     HotResult::Ok(Val::from(format!("{}{}", text, padding)))
 }
@@ -404,5 +448,35 @@ mod tests {
         // No match leaves the string unchanged
         let result = replace_first(&[Val::from("abc"), Val::from("z"), Val::from("y")]);
         assert_eq!(result, HotResult::Ok(Val::from("abc")));
+    }
+
+    /// What a call would produce is checked before it is built, so none of
+    /// these allocate it.
+    #[test]
+    fn text_past_the_limit_is_refused() {
+        let past = (limits::max_string_bytes() / (1024 * 1024)) + 1;
+        let big = Val::from("x".repeat(1024 * 1024));
+        let many = Val::from("a".repeat(past));
+        let items = Val::vec(vec![Val::from("a"); past + 1]);
+        let wide = Val::Int(limits::max_string_bytes() as i64 + 1);
+        for (name, answer) in [
+            ("join", join(&[items, big.clone()])),
+            ("replace", replace(&[many, Val::from("a"), big])),
+            ("pad-start", pad_start(&[Val::from("a"), wide.clone()])),
+            ("pad-end", pad_end(&[Val::from("a"), wide])),
+        ] {
+            match answer {
+                HotResult::Err(error) => {
+                    assert!(error.to_string().contains("HOT_MAX_STRING_BYTES"), "{name}")
+                }
+                HotResult::Ok(_) => panic!("{name} built a text past the limit"),
+            }
+        }
+    }
+
+    #[test]
+    fn padding_is_measured_in_bytes() {
+        assert_eq!(padding_bytes("ab", 5), 5);
+        assert_eq!(padding_bytes("é-", 3), 5);
     }
 }

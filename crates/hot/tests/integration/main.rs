@@ -2,6 +2,7 @@
 // separate test executables in CI and local builds.
 
 mod activation_event_postgres;
+mod checker_agreement;
 mod file_upload_postgres;
 mod json_bytes_memory;
 mod metadata_scope;

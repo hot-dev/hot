@@ -429,7 +429,7 @@ fn lower_callable_body(
     params: &[String],
     instructions: &[Instruction],
 ) -> Result<LoweredLambda, Bailout> {
-    use std::collections::HashMap;
+    use std::collections::{HashMap, HashSet};
 
     // Parameter name -> index.
     let mut param_index: HashMap<&str, usize> = HashMap::new();
@@ -440,6 +440,10 @@ fn lower_callable_body(
     let mut regs: HashMap<RegisterId, RegContent> = HashMap::new();
     let mut result: Option<(PureExpr, ExprType)> = None;
     let mut param_guards = Vec::new();
+    // Registers holding a computed value nothing has read yet. A statement
+    // whose value the body drops still halts when its op does, and the
+    // expression this lowers to would leave it out.
+    let mut unread: HashSet<RegisterId> = HashSet::new();
 
     for ins in instructions {
         match ins {
@@ -606,11 +610,34 @@ fn lower_callable_body(
             }
             Instruction::Return { value } => {
                 let (e, ty) = reg_as_expr(&regs, *value)?;
+                unread.remove(value);
+                if !unread.is_empty() {
+                    return Err(Bailout::UnsupportedInstruction("dropped-value"));
+                }
                 result = Some((e, ty));
                 break;
             }
             other => {
                 return Err(Bailout::UnsupportedInstruction(instruction_name(other)));
+            }
+        }
+        if let Some(operands) = crate::lang::moves::operands(ins) {
+            for read in operands.all_reads() {
+                unread.remove(&read);
+            }
+            if let Some(dest) = operands.write {
+                if unread.contains(&dest) {
+                    return Err(Bailout::UnsupportedInstruction("dropped-value"));
+                }
+                if matches!(
+                    regs.get(&dest),
+                    Some(RegContent::Expr(
+                        PureExpr::Op { .. } | PureExpr::Field { .. } | PureExpr::Template(_),
+                        _
+                    ))
+                ) {
+                    unread.insert(dest);
+                }
             }
         }
     }
@@ -684,10 +711,12 @@ pub fn eval_expr(expr: &PureExpr, args: &[PureValue]) -> EvalOutcome {
 
 /// Evaluate `base.key` given the already-evaluated `base` value. The base must
 /// be a record (`Val::Map`); anything else (or a missing key) de-opts so the
-/// interpreter reproduces exact access semantics.
+/// interpreter reproduces exact access semantics. So does a field holding a
+/// `Result`: the op that takes it unwraps an Ok and halts on an Err.
 fn field_of(base_val: Val, key: &str) -> EvalOutcome {
     match base_val {
         Val::Map(map) => match map.get(&Val::from(key)) {
+            Some(v) if v.is_ok() || v.is_err() => EvalOutcome::DeoptToInterpreter,
             Some(v) => EvalOutcome::Value(PureValue::from_val(v.clone())),
             None => EvalOutcome::DeoptToInterpreter,
         },
@@ -793,16 +822,22 @@ fn apply_op(op: PureOp, full_name: &str, vals: &[PureValue]) -> EvalOutcome {
 /// Apply an op to operands the inlined path does not handle: concatenate two
 /// strings, or call the registered hotlib.
 fn apply_other_op(op: PureOp, full_name: &str, vals: &[PureValue]) -> EvalOutcome {
+    use crate::lang::hot::coll;
     if op == PureOp::Concat
         && let [PureValue::Other(Val::Str(a)), PureValue::Other(Val::Str(b))] = vals
     {
-        let mut s = String::with_capacity(a.len() + b.len());
-        s.push_str(a);
-        s.push_str(b);
-        return EvalOutcome::Value(PureValue::Other(Val::from(s)));
+        return match coll::fast_concat_str(a, b) {
+            Some(joined) => EvalOutcome::Value(PureValue::Other(joined)),
+            None => EvalOutcome::DeoptToInterpreter,
+        };
     }
     let arg_vals: Vec<Val> = vals.iter().map(PureValue::to_val).collect();
-    match libmap::call_pure_lib(full_name, &arg_vals) {
+    let answer = match op {
+        // Its native needs the VM only for arguments it converts.
+        PureOp::Concat if !coll::concat_converts(&arg_vals) => Some(coll::concat(&arg_vals)),
+        _ => libmap::call_pure_lib(full_name, &arg_vals),
+    };
+    match answer {
         Some(HotResult::Ok(v)) => {
             if v.is_err() {
                 EvalOutcome::DeoptToInterpreter
@@ -1497,8 +1532,6 @@ fn range_value_escapes(
             if !setup {
                 return true;
             }
-        } else if writes_register(ins, reg) {
-            return false;
         }
         if matches!(
             ins,
@@ -1511,6 +1544,9 @@ fn range_value_escapes(
                 | Instruction::JumpIfNot { .. }
         ) {
             return true;
+        }
+        if writes_register(ins, reg) && !reads_register(ins, reg) {
+            return false;
         }
     }
     register_read_after(instrs, last_stage_ip + 1, reg)
@@ -1636,9 +1672,10 @@ where
             Val::Int(i) => regs[CUR] = PureValue::Int(i),
             other => regs[CUR] = PureValue::from_val(other),
         }
-        // Calling a stage's lambda consumes an Err element, which halts,
-        // even when the lambda never reads its parameter.
-        if value_is_err(&regs[CUR]) {
+        // Calling a stage's lambda consumes a `Result` element, which unwraps
+        // an Ok and halts on an Err, even when the lambda never reads its
+        // parameter.
+        if value_is_result(&regs[CUR]) {
             return FusedRun::Deopt;
         }
 
@@ -1662,7 +1699,7 @@ where
                 HofStage::Map => {
                     let element = std::slice::from_ref(&regs[CUR]);
                     match run_program(&t.lambda.code, element, &mut stack) {
-                        Some(v) if !value_is_err(v) => take_result(v, &mut regs[CUR]),
+                        Some(v) if !value_is_result(v) => take_result(v, &mut regs[CUR]),
                         _ => return FusedRun::Deopt,
                     }
                 }
@@ -1682,7 +1719,7 @@ where
                     }
                 } else {
                     match run_program(&terminal.lambda.code, &regs, &mut stack) {
-                        Some(v) if !value_is_err(v) => take_result(v, &mut regs[ACC]),
+                        Some(v) if !value_is_result(v) => take_result(v, &mut regs[ACC]),
                         _ => return FusedRun::Deopt,
                     }
                 }
@@ -1772,14 +1809,14 @@ fn push_string_append(
 ) -> bool {
     match append {
         StringAppendPlan::Program(code) => match run_program(code, args, stack) {
-            Some(v) if !value_is_err(v) => push_concat_part(out, v),
+            Some(v) if !value_is_result(v) => push_concat_part(out, v),
             _ => false,
         },
         StringAppendPlan::Template(parts) => {
             let max_bytes = crate::lang::runtime::limits::max_string_bytes();
             for code in parts {
                 match run_program(code, args, stack) {
-                    Some(v) if !value_is_err(v) => {
+                    Some(v) if !value_is_result(v) => {
                         if matches!(v, PureValue::Other(Val::Map(_))) {
                             return false;
                         }
@@ -1804,13 +1841,12 @@ fn push_concat_part(out: &mut String, value: &PureValue) -> bool {
         PureValue::Other(Val::Str(s)) => out.push_str(s),
         PureValue::Other(Val::Dec(d)) => out.push_str(&d.to_string()),
         PureValue::Other(Val::Null) => {}
-        PureValue::Other(Val::Byte(b)) => out.push_str(&b.to_string()),
-        PureValue::Other(Val::Bytes(bytes)) => out.push_str(&format!("{:?}", bytes)),
-        PureValue::Other(Val::Vec(v)) => out.push_str(&format!("{:?}", v)),
-        PureValue::Other(Val::Map(m)) => out.push_str(&format!("{:?}", m)),
-        PureValue::Other(Val::Box(b)) => out.push_str(&b.to_string()),
+        // `concat` reads these as `Str(value)` does, which may call an arrow.
+        PureValue::Other(
+            Val::Byte(_) | Val::Bytes(_) | Val::Vec(_) | Val::Map(_) | Val::Box(_),
+        ) => return false,
     }
-    true
+    out.len() <= crate::lang::runtime::limits::max_string_bytes()
 }
 
 struct RangeValueIter {
@@ -1856,10 +1892,10 @@ fn range_iter_from_args(args: &[Val]) -> Option<RangeValueIter> {
     })
 }
 
-/// True if a produced value is an `Result.Err` error value, which carries
-/// interpreter-specific propagation semantics and must de-opt.
-fn value_is_err(v: &PureValue) -> bool {
-    matches!(v, PureValue::Other(val) if val.is_err())
+/// True if a value is a `Result`, which whatever takes it next unwraps (Ok) or
+/// halts on (Err), so it must de-opt.
+fn value_is_result(v: &PureValue) -> bool {
+    matches!(v, PureValue::Other(val) if val.is_ok() || val.is_err())
 }
 
 /// Resolve the function name a `Call` targets by walking back through `Move` /
@@ -2133,7 +2169,11 @@ fn trace_const_val(
             }
             Instruction::LoadConst { dest, constant } if *dest == cur => {
                 match program.constants.get(*constant as usize) {
-                    Some(Constant::Val(v)) => return Some(v.clone()),
+                    // A lambda is made when its load runs, with what it
+                    // captures: the constant is only its code.
+                    Some(Constant::Val(v)) if !matches!(v, Val::Box(_)) => {
+                        return Some(v.clone());
+                    }
                     _ => return None,
                 }
             }
@@ -2176,26 +2216,18 @@ fn is_single_use_between(
     feeding_move_seen
 }
 
-/// Does this instruction write `reg` as a destination?
-fn writes_register(ins: &Instruction, reg: RegisterId) -> bool {
-    matches!(ins,
-        Instruction::LoadConst { dest, .. }
-        | Instruction::Move { dest, .. }
-        | Instruction::LoadVar { dest, .. }
-        | Instruction::LoadFunctionRef { dest, .. }
-        | Instruction::Add { dest, .. }
-        | Instruction::Sub { dest, .. }
-        | Instruction::Mul { dest, .. }
-        | Instruction::Eq { dest, .. }
-        | Instruction::Gt { dest, .. }
-        | Instruction::Lt { dest, .. }
-        | Instruction::Call { dest, .. }
-        | Instruction::CallUserFunction { dest, .. }
-        | Instruction::CallLambda { dest, .. }
-        | Instruction::CallLibBuiltin { dest, .. }
-        | Instruction::DotAccess { dest, .. }
-        | Instruction::TemplateInterpolate { dest, .. }
-        if *dest == reg)
+/// Does this instruction write `reg`, as its destination or in place? Read
+/// from the register-operand table in `moves::operands`, like
+/// [`reads_register`]: a list kept here missed `EndFlow`, and a `reduce` whose
+/// initial value a `cond` computed started from an older constant left in the
+/// register.
+pub(super) fn writes_register(ins: &Instruction, reg: RegisterId) -> bool {
+    match crate::lang::moves::operands(ins) {
+        Some(ops) => ops.write == Some(reg) || ops.update == Some(reg),
+        // A jump writes nothing itself, but the straight line before it isn't
+        // what ran.
+        None => true,
+    }
 }
 
 /// Does this instruction read `reg` as an operand? Delegates to the exhaustive

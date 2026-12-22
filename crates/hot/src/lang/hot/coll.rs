@@ -9,7 +9,7 @@ use ahash::AHashSet;
 use indexmap::IndexMap;
 use std::sync::Arc;
 // Removed placeholder sanitizer; placeholders are no longer emitted.
-use crate::validate_args;
+use crate::{check_limit, validate_args};
 
 #[inline(always)]
 pub fn fast_is_empty_vec(v: &[Val]) -> Val {
@@ -72,12 +72,22 @@ pub fn fast_get_map(m: &ValIndexMap, key: &Val) -> Val {
     m.get(key).cloned().unwrap_or(Val::Null)
 }
 
+/// `concat` of two strings short enough for it to join.
 #[inline(always)]
-pub fn fast_concat_str(a: &str, b: &str) -> Val {
+pub fn fast_concat_str(a: &str, b: &str) -> Option<Val> {
+    if a.len() + b.len() > limits::max_string_bytes() {
+        return None;
+    }
     let mut s = String::with_capacity(a.len() + b.len());
     s.push_str(a);
     s.push_str(b);
-    Val::from(s)
+    Some(Val::from(s))
+}
+
+/// Whether `concat` may join two Vecs of these lengths.
+#[inline(always)]
+pub fn concat_fits(a: &[Val], b: &[Val]) -> bool {
+    a.len() + b.len() <= limits::max_collection_size()
 }
 
 #[inline(always)]
@@ -447,6 +457,85 @@ fn call_prepared_given(
     }
 }
 
+/// How a callback gets the entries of a Map from the functions that call it
+/// with one thing at a time (`some`, `all`, `find-first`, `for-each`,
+/// `mapcat`).
+#[derive(Clone, Copy, PartialEq)]
+enum EntryArgs {
+    /// `[key, value]`, to a callback that takes one argument.
+    Pair,
+    /// The key and the value, to a callback that takes two, as `map` and
+    /// `filter` pass them.
+    KeyAndValue,
+}
+
+impl EntryArgs {
+    /// What `function` takes. A function that takes one argument as well as
+    /// two gets the pair. `entry` is any entry of the Map.
+    fn of(
+        vm: &crate::lang::runtime::vm::VirtualMachine,
+        function: &PreparedFunction<'_>,
+        entry: (&Val, &Val),
+    ) -> Self {
+        let named = |name: &str| {
+            let pair = [Val::vec_empty()];
+            let both = [entry.0.clone(), entry.1.clone()];
+            if !vm.takes_args(name, &pair) && vm.takes_args(name, &both) {
+                Self::KeyAndValue
+            } else {
+                Self::Pair
+            }
+        };
+        match function {
+            PreparedFunction::Named(name) => named(name),
+            PreparedFunction::CallableVal(value, _) => {
+                let lambda = match value {
+                    Val::Box(boxed) => boxed
+                        .as_any()
+                        .downcast_ref::<crate::lang::bytecode::LambdaInfo>(),
+                    _ => None,
+                };
+                match lambda {
+                    Some(lambda) => match &lambda.overloads {
+                        Some(name) => named(name),
+                        None if lambda.parameters.len() == 2 => Self::KeyAndValue,
+                        None => Self::Pair,
+                    },
+                    None => Self::Pair,
+                }
+            }
+            PreparedFunction::Invalid => Self::Pair,
+        }
+    }
+}
+
+/// Call `function` with each entry of `map` in turn (see [`EntryArgs`]) and
+/// its result with `disposition` applied, until `each` answers `Some`.
+fn for_each_entry<T>(
+    vm: &mut crate::lang::runtime::vm::VirtualMachine,
+    function: &PreparedFunction<'_>,
+    map: &ValIndexMap,
+    disposition: OnErrDisposition,
+    mut each: impl FnMut((&Val, &Val), Val) -> Result<Option<T>, String>,
+) -> Result<Option<T>, String> {
+    let Some(first) = map.iter().next() else {
+        return Ok(None);
+    };
+    let entry_args = EntryArgs::of(vm, function, first);
+    for (key, value) in map.iter() {
+        let both = [key.clone(), value.clone()];
+        let result = match entry_args {
+            EntryArgs::Pair => call_prepared_with_vm(vm, function, &Val::vec(both.to_vec())),
+            EntryArgs::KeyAndValue => call_prepared_with_vm_multi_args(vm, function, &both),
+        }?;
+        let result = apply_onerr_disposition(vm, result, disposition)?;
+        if let Some(found) = each((key, value), result)? {
+            return Ok(Some(found));
+        }
+    }
+    Ok(None)
+}
+
 /// Helper function to call a function with VM context
 pub fn call_function_with_vm(
     vm: &mut crate::lang::runtime::vm::VirtualMachine,
@@ -549,6 +638,25 @@ pub fn nth(args: &[Val]) -> HotResult<Val> {
     }
 }
 
+/// Add what one `mapcat` callback returned to `result`: the items of a Vec,
+/// or any other value as it is.
+fn push_flat(result: &mut Vec<Val>, value: Val) -> Result<(), String> {
+    let added = match &value {
+        Val::Vec(items) => items.len(),
+        _ => 1,
+    };
+    crate::lang::runtime::limits::check_collection_size(
+        "mapcat",
+        result.len().saturating_add(added),
+    )
+    .map_err(|error| error.to_string())?;
+    match value {
+        Val::Vec(items) => result.extend(Arc::unwrap_or_clone(items)),
+        single => result.push(single),
+    }
+    Ok(())
+}
+
 /// Map a function over a collection and concatenate the results
 pub fn mapcat(vm: &mut crate::lang::runtime::vm::VirtualMachine, args: &[Val]) -> HotResult<Val> {
     let disposition = match parse_onerr_disposition("::hot::coll/mapcat", args, 2) {
@@ -575,30 +683,15 @@ pub fn mapcat(vm: &mut crate::lang::runtime::vm::VirtualMachine, args: &[Val]) -
         Val::Vec(items) => {
             let function = prepare_function(function_val);
             let mut result = Vec::with_capacity(items.len());
-
-            // Apply function to each item and concatenate results
             for item in items.iter() {
-                // Call the function with the item using VM context
-                let function_result = match call_prepared_with_vm(vm, &function, item)
+                let mapped = call_prepared_with_vm(vm, &function, item)
                     .and_then(|val| apply_onerr_disposition(vm, val, disposition))
-                {
-                    Ok(val) => val,
-                    Err(err) => {
-                        return HotResult::Err(Val::from(format!(
-                            "Mapcat function call failed: {}",
-                            err
-                        )));
-                    }
-                };
-
-                // Concatenate the result (should be a vector)
-                match function_result {
-                    Val::Vec(sub_items) => {
-                        result.extend(Arc::unwrap_or_clone(sub_items));
-                    }
-                    single_item => {
-                        result.push(single_item);
-                    }
+                    .and_then(|val| push_flat(&mut result, val));
+                if let Err(err) = mapped {
+                    return HotResult::Err(Val::from(format!(
+                        "Mapcat function call failed: {}",
+                        err
+                    )));
                 }
             }
 
@@ -607,36 +700,15 @@ pub fn mapcat(vm: &mut crate::lang::runtime::vm::VirtualMachine, args: &[Val]) -
         Val::Map(map) => {
             let function = prepare_function(function_val);
             let mut result = Vec::with_capacity(map.len());
-
-            // Apply function to each key-value pair and concatenate results
-            for (key, value) in map.iter() {
-                let pair = Val::vec(vec![key.clone(), value.clone()]);
-
-                // Call the function with the key-value pair using VM context
-                let function_result = match call_prepared_with_vm(vm, &function, &pair)
-                    .and_then(|val| apply_onerr_disposition(vm, val, disposition))
-                {
-                    Ok(val) => val,
-                    Err(err) => {
-                        return HotResult::Err(Val::from(format!(
-                            "Mapcat function call failed: {}",
-                            err
-                        )));
-                    }
-                };
-
-                // Concatenate the result (should be a vector)
-                match function_result {
-                    Val::Vec(sub_items) => {
-                        result.extend(Arc::unwrap_or_clone(sub_items));
-                    }
-                    single_item => {
-                        result.push(single_item);
-                    }
+            let mapped = for_each_entry(vm, &function, map, disposition, |_, val| {
+                push_flat(&mut result, val).map(|()| None::<()>)
+            });
+            match mapped {
+                Ok(_) => HotResult::Ok(Val::vec(result)),
+                Err(err) => {
+                    HotResult::Err(Val::from(format!("Mapcat function call failed: {}", err)))
                 }
             }
-
-            HotResult::Ok(Val::vec(result))
         }
         _ => HotResult::Err(Val::from("mapcat requires a collection")),
     }
@@ -834,6 +906,7 @@ pub fn filter(vm: &mut crate::lang::runtime::vm::VirtualMachine, args: &[Val]) -
                     };
 
                     if predicate_result.is_truthy() {
+                        check_limit!(limits::check_collection_size("filter", result.len() + 1));
                         result.push(value);
                     }
                 }
@@ -1004,6 +1077,7 @@ pub fn map(vm: &mut crate::lang::runtime::vm::VirtualMachine, args: &[Val]) -> H
                         }
                     };
 
+                    check_limit!(limits::check_collection_size("map", result.len() + 1));
                     result.push(function_result);
                 }
 
@@ -1147,13 +1221,14 @@ pub fn get(args: &[Val]) -> HotResult<Val> {
 /// keeps its contents.
 pub type OwningFn = fn(Vec<Val>) -> HotResult<Val>;
 
-/// The by-value form of the native `name`, for a caller that owns the
-/// argument Vec. Each has a borrowing form of the same name in the hotlib
-/// map, which copies its arguments and calls this one.
-pub fn owning_writer(name: &str) -> Option<OwningFn> {
+/// The by-value form of the native `name`, for a caller that owns `args`.
+/// Each has a borrowing form of the same name in the hotlib map, which copies
+/// its arguments and calls this one.
+pub fn owning_writer(name: &str, args: &[Val]) -> Option<OwningFn> {
     match name {
         "::hot::coll/assoc" => Some(assoc_owned),
-        "::hot::coll/concat" => Some(concat_owned),
+        "::hot::coll/concat" if !concat_converts(args) => Some(concat_owned),
+        "::hot::coll/assoc-in" => Some(assoc_in_owned),
         "::hot::coll/merge" => Some(merge_owned),
         "::hot::coll/delete" => Some(delete_owned),
         _ => None,
@@ -1191,7 +1266,56 @@ pub fn assoc_owned(mut args: Vec<Val>) -> HotResult<Val> {
     }
 }
 
-/// Concatenate collections
+/// Whether `concat` has to turn an argument into text, or look at its type,
+/// to join these: a type of the program can say how its values read as a Str.
+/// Strings, numbers, bytes, bools and nulls don't, nor do Vecs or Bytes on
+/// their own.
+pub(crate) fn concat_converts(args: &[Val]) -> bool {
+    let text = args.iter().any(|arg| matches!(arg, Val::Str(_)));
+    args.iter().any(|arg| match arg {
+        Val::Str(_) | Val::Int(_) | Val::Dec(_) | Val::Bool(_) | Val::Byte(_) | Val::Null => false,
+        Val::Vec(_) | Val::Bytes(_) => text,
+        Val::Map(_) | Val::Box(_) => true,
+    })
+}
+
+/// Concatenate collections. With a string among them, the others join it as
+/// `Str(value)` reads.
+pub fn concat_in_vm(
+    vm: &mut crate::lang::runtime::vm::VirtualMachine,
+    args: &[Val],
+) -> HotResult<Val> {
+    // A value of a declared type over a Str (`UserId("a")`) is a string.
+    let text = args
+        .iter()
+        .any(|arg| matches!(crate::val::as_scalar(arg), Val::Str(_)));
+    if !text || !concat_converts(args) {
+        return concat(args);
+    }
+    let mut parts = Vec::with_capacity(args.len());
+    for arg in args {
+        parts.push(match arg {
+            Val::Str(_) | Val::Byte(_) | Val::Null => arg.clone(),
+            _ => match text_of(vm, arg) {
+                Ok(text) => text,
+                Err(error) => return HotResult::Err(error),
+            },
+        });
+    }
+    concat_owned(parts)
+}
+
+/// `Str(value)`, as a call of it in Hot answers.
+fn text_of(vm: &mut crate::lang::runtime::vm::VirtualMachine, value: &Val) -> Result<Val, Val> {
+    match crate::lang::hot::r#type::str_constructor(vm, std::slice::from_ref(value)) {
+        HotResult::Ok(text) => vm
+            .unwrap_result_if_ok(&text)
+            .map_err(|error| Val::from(error.to_string())),
+        HotResult::Err(error) => Err(error),
+    }
+}
+
+/// Concatenate collections that need no conversion (see [`concat_converts`]).
 pub fn concat(args: &[Val]) -> HotResult<Val> {
     concat_owned(args.to_vec())
 }
@@ -1206,90 +1330,76 @@ pub fn concat_owned(args: Vec<Val>) -> HotResult<Val> {
         )));
     }
 
-    tracing::debug!(
-        "VM: concat called with {} arguments: {:?}",
-        args.len(),
-        args
-    );
-
-    // Determine concat mode: any string -> string mode; all bytes -> bytes mode; all vec -> vec mode; else error
-    let any_string = args.iter().any(|a| matches!(a, Val::Str(_)));
-    let all_bytes = args
-        .iter()
-        .all(|a| matches!(a, Val::Bytes(_)) || matches!(a, Val::Null));
-    let all_vec = args
-        .iter()
-        .all(|a| matches!(a, Val::Vec(_)) || matches!(a, Val::Null));
-    let mode = if any_string {
-        "Str"
-    } else if all_bytes {
-        "Bytes"
-    } else if all_vec {
-        "Vec"
-    } else {
-        "Other"
-    };
-
-    if mode == "Other" {
-        tracing::error!("VM: concat unsupported argument mix: {:?}", args);
-        return HotResult::Err(Val::from(
-            "concat expects all arguments to be strings, vectors, or bytes".to_string(),
-        ));
-    }
-
     // Null arguments are ignored.
-    let mut valid_args = args.into_iter().filter(|arg| !matches!(arg, Val::Null));
-
-    match mode {
-        "Bytes" => {
-            let Some(Val::Bytes(mut result)) = valid_args.next() else {
-                return HotResult::Ok(Val::bytes(Vec::new()));
+    let all = |takes: fn(&Val) -> bool| args.iter().all(|arg| takes(arg) || *arg == Val::Null);
+    if args.iter().any(|arg| matches!(arg, Val::Str(_))) {
+        let mut result = String::new();
+        for arg in &args {
+            let text = match arg {
+                Val::Str(text) => text.clone(),
+                Val::Null => continue,
+                // A byte joins a string as its number.
+                Val::Byte(byte) => byte.to_string().into(),
+                other => {
+                    match crate::lang::hot::r#type::str_internal(std::slice::from_ref(other)) {
+                        HotResult::Ok(Val::Str(text)) => text,
+                        HotResult::Ok(other) => other.to_string().into(),
+                        HotResult::Err(error) => return HotResult::Err(error),
+                    }
+                }
             };
-            let bytes = crate::val::make_mut(&mut result);
-            for arg in valid_args {
-                if let Val::Bytes(more) = arg {
-                    bytes.extend(more.iter());
-                }
-            }
-            HotResult::Ok(Val::Bytes(result))
+            check_limit!(limits::check_string_bytes(
+                "concat",
+                result.len().saturating_add(text.len())
+            ));
+            result.push_str(&text);
         }
-        "Vec" => {
-            let Some(Val::Vec(mut result)) = valid_args.next() else {
-                return HotResult::Ok(Val::vec(Vec::new()));
-            };
-            let items = crate::val::make_mut(&mut result);
-            for arg in valid_args {
-                if let Val::Vec(more) = arg {
-                    items.extend(more.iter().cloned());
-                }
+        HotResult::Ok(Val::from(result))
+    } else if all(|arg| matches!(arg, Val::Bytes(_))) {
+        let bytes: usize = args
+            .iter()
+            .map(|arg| match arg {
+                Val::Bytes(bytes) => bytes.len(),
+                _ => 0,
+            })
+            .sum();
+        check_limit!(limits::check_alloc_bytes("concat", bytes));
+        let mut parts = args.into_iter().filter(|arg| !matches!(arg, Val::Null));
+        let Some(Val::Bytes(mut result)) = parts.next() else {
+            return HotResult::Ok(Val::bytes(Vec::new()));
+        };
+        let bytes = crate::val::make_mut(&mut result);
+        for part in parts {
+            if let Val::Bytes(more) = part {
+                bytes.extend(more.iter());
             }
-            HotResult::Ok(Val::Vec(result))
         }
-        "Str" => {
-            let mut result = String::new();
-            for arg in valid_args {
-                match &arg {
-                    Val::Str(s) => result.push_str(s),
-                    Val::Int(i) => result.push_str(&i.to_string()),
-                    Val::Dec(d) => result.push_str(&d.to_string()),
-                    Val::Bool(b) => result.push_str(&b.to_string()),
-                    Val::Null => {}
-                    Val::Byte(b) => result.push_str(&format!("{}", b)),
-                    Val::Bytes(bytes) => result.push_str(&format!("{:?}", bytes)),
-                    Val::Vec(v) => result.push_str(&format!("{:?}", v)),
-                    Val::Map(m) => result.push_str(&format!("{:?}", m)),
-                    Val::Box(b) => result.push_str(&b.to_string()),
-                }
+        HotResult::Ok(Val::Bytes(result))
+    } else if all(|arg| matches!(arg, Val::Vec(_))) {
+        let items: usize = args
+            .iter()
+            .map(|arg| match arg {
+                Val::Vec(items) => items.len(),
+                _ => 0,
+            })
+            .sum();
+        check_limit!(limits::check_collection_size("concat", items));
+        let mut parts = args.into_iter().filter(|arg| !matches!(arg, Val::Null));
+        let Some(Val::Vec(mut result)) = parts.next() else {
+            return HotResult::Ok(Val::vec(Vec::new()));
+        };
+        let items = crate::val::make_mut(&mut result);
+        for part in parts {
+            if let Val::Vec(more) = part {
+                items.extend(more.iter().cloned());
             }
-            HotResult::Ok(Val::from(result))
         }
-        // The branches above cover every value `mode` can hold, but we use a
-        // structured error rather than `unreachable!()` so a future refactor
-        // can't take the worker down.
-        other => HotResult::Err(Val::from(format!(
-            "concat: internal error — unsupported mode {:?}",
-            other
-        ))),
+        HotResult::Ok(Val::Vec(result))
+    } else {
+        tracing::error!("VM: concat unsupported argument mix: {:?}", args);
+        HotResult::Err(Val::from(
+            "concat expects all arguments to be strings, vectors, or bytes".to_string(),
+        ))
     }
 }
 
@@ -1562,30 +1672,15 @@ pub fn some(vm: &mut crate::lang::runtime::vm::VirtualMachine, args: &[Val]) -> 
             HotResult::Ok(Val::Bool(false))
         }
         Val::Map(map) => {
-            // Apply predicate to each key-value pair and return true if any is truthy
-            for (key, value) in map.iter() {
-                let pair = Val::vec(vec![key.clone(), value.clone()]);
-
-                // Call the predicate with the key-value pair using VM context
-                let predicate_result = match call_prepared_with_vm(vm, &predicate, &pair)
-                    .and_then(|val| apply_onerr_disposition(vm, val, OnErrDisposition::Force))
-                {
-                    Ok(val) => val,
-                    Err(err) => {
-                        return HotResult::Err(Val::from(format!(
-                            "Some predicate call failed: {}",
-                            err
-                        )));
-                    }
-                };
-
-                // Check if the result is truthy
-                if is_truthy(&predicate_result) {
-                    return HotResult::Ok(Val::Bool(true));
+            let found = for_each_entry(vm, &predicate, map, OnErrDisposition::Force, |_, val| {
+                Ok(is_truthy(&val).then_some(()))
+            });
+            match found {
+                Ok(found) => HotResult::Ok(Val::Bool(found.is_some())),
+                Err(err) => {
+                    HotResult::Err(Val::from(format!("Some predicate call failed: {}", err)))
                 }
             }
-
-            HotResult::Ok(Val::Bool(false))
         }
         Val::Box(boxed) => {
             if let Some(iter_box) = boxed
@@ -1690,10 +1785,11 @@ pub fn find_first(
         return HotResult::Ok(Val::Null);
     }
 
+    let predicate = prepare_function(predicate_val);
     match collection {
         Val::Vec(items) => {
             for item in items.iter() {
-                let predicate_result = match call_function_with_vm(vm, predicate_val, item)
+                let predicate_result = match call_prepared_with_vm(vm, &predicate, item)
                     .and_then(|val| apply_onerr_disposition(vm, val, OnErrDisposition::Force))
                 {
                     Ok(val) => val,
@@ -1713,27 +1809,22 @@ pub fn find_first(
             HotResult::Ok(Val::Null)
         }
         Val::Map(map) => {
-            for (key, value) in map.iter() {
-                let pair = Val::vec(vec![key.clone(), value.clone()]);
-
-                let predicate_result = match call_function_with_vm(vm, predicate_val, &pair)
-                    .and_then(|val| apply_onerr_disposition(vm, val, OnErrDisposition::Force))
-                {
-                    Ok(val) => val,
-                    Err(err) => {
-                        return HotResult::Err(Val::from(format!(
-                            "find-first predicate call failed: {}",
-                            err
-                        )));
-                    }
-                };
-
-                if is_truthy(&predicate_result) {
-                    return HotResult::Ok(pair);
-                }
+            let found = for_each_entry(
+                vm,
+                &predicate,
+                map,
+                OnErrDisposition::Force,
+                |(key, value), val| {
+                    Ok(is_truthy(&val).then(|| Val::vec(vec![key.clone(), value.clone()])))
+                },
+            );
+            match found {
+                Ok(found) => HotResult::Ok(found.unwrap_or(Val::Null)),
+                Err(err) => HotResult::Err(Val::from(format!(
+                    "find-first predicate call failed: {}",
+                    err
+                ))),
             }
-
-            HotResult::Ok(Val::Null)
         }
         Val::Box(boxed) => {
             if let Some(iter_box) = boxed
@@ -1766,7 +1857,7 @@ pub fn find_first(
                         break;
                     }
 
-                    let predicate_result = match call_function_with_vm(vm, predicate_val, &value)
+                    let predicate_result = match call_prepared_with_vm(vm, &predicate, &value)
                         .and_then(|val| apply_onerr_disposition(vm, val, OnErrDisposition::Force))
                     {
                         Ok(val) => val,
@@ -1816,8 +1907,9 @@ pub fn for_each(vm: &mut crate::lang::runtime::vm::VirtualMachine, args: &[Val])
         return HotResult::Ok(Val::Null);
     }
 
+    let function = prepare_function(function_val);
     let run = |vm: &mut crate::lang::runtime::vm::VirtualMachine, item: &Val| -> Result<(), Val> {
-        match call_function_with_vm(vm, function_val, item)
+        match call_prepared_with_vm(vm, &function, item)
             .and_then(|val| apply_onerr_disposition(vm, val, OnErrDisposition::Force))
         {
             Ok(_) => Ok(()),
@@ -1835,13 +1927,15 @@ pub fn for_each(vm: &mut crate::lang::runtime::vm::VirtualMachine, args: &[Val])
             HotResult::Ok(Val::Null)
         }
         Val::Map(map) => {
-            for (key, value) in map.iter() {
-                let pair = Val::vec(vec![key.clone(), value.clone()]);
-                if let Err(e) = run(vm, &pair) {
-                    return HotResult::Err(e);
+            let done = for_each_entry(vm, &function, map, OnErrDisposition::Force, |_, _| {
+                Ok(None::<()>)
+            });
+            match done {
+                Ok(_) => HotResult::Ok(Val::Null),
+                Err(err) => {
+                    HotResult::Err(Val::from(format!("for-each function call failed: {}", err)))
                 }
             }
-            HotResult::Ok(Val::Null)
         }
         Val::Str(s) => {
             for ch in s.chars() {
@@ -2549,13 +2643,14 @@ pub fn delete_owned(mut args: Vec<Val>) -> HotResult<Val> {
             }
             HotResult::Ok(Val::Vec(items))
         }
-        (Val::Map(mut map), Val::Str(_)) => {
+        // A Map's keys can be of any type.
+        (Val::Map(mut map), _) => {
             if map.contains_key(&key_or_index) {
                 crate::val::make_mut(&mut map).shift_remove(&key_or_index);
             }
             HotResult::Ok(Val::Map(map))
         }
-        (collection @ (Val::Map(_) | Val::Str(_) | Val::Vec(_)), _) => HotResult::Ok(collection),
+        (collection @ (Val::Str(_) | Val::Vec(_)), _) => HotResult::Ok(collection),
         _ => HotResult::Err(Val::from("delete requires a map or vector")),
     }
 }
@@ -2652,10 +2747,10 @@ pub fn partition(
     // Overload 1: numeric size partitioning (chunking) - coll-first only
     if let (Val::Vec(_) | Val::Map(_) | Val::Str(_), Val::Int(n)) = (a0, a1) {
         let collection = a0;
-        let chunk_size = (*n) as usize;
-        if chunk_size == 0 {
-            return HotResult::Err(Val::from("partition size must be > 0"));
-        }
+        let chunk_size = match usize::try_from(*n) {
+            Ok(size) if size > 0 => size,
+            _ => return HotResult::Err(Val::from("partition size must be > 0")),
+        };
 
         match collection {
             Val::Vec(items) => {
@@ -3227,7 +3322,11 @@ pub fn interleave(args: &[Val]) -> HotResult<Val> {
         }
     }
 
-    let mut result = Vec::new();
+    let total = collections
+        .iter()
+        .fold(0usize, |total, items| total.saturating_add(items.len()));
+    check_limit!(limits::check_collection_size("interleave", total));
+    let mut result = Vec::with_capacity(total);
     let max_len = collections.iter().map(|c| c.len()).max().unwrap_or(0);
 
     // Interleave by taking one element from each collection in turn
@@ -3243,7 +3342,10 @@ pub fn interleave(args: &[Val]) -> HotResult<Val> {
 }
 
 /// Insert a separator between elements of a collection
-pub fn interpose(args: &[Val]) -> HotResult<Val> {
+pub fn interpose(
+    vm: &mut crate::lang::runtime::vm::VirtualMachine,
+    args: &[Val],
+) -> HotResult<Val> {
     if args.len() != 2 {
         return HotResult::Err(Val::from(format!(
             "::hot::coll/interpose expects 2 arguments, got {}",
@@ -3261,7 +3363,11 @@ pub fn interpose(args: &[Val]) -> HotResult<Val> {
                 return HotResult::Ok(Val::vec(Vec::new()));
             }
 
-            let mut result = Vec::new();
+            check_limit!(limits::check_collection_size(
+                "interpose",
+                items.len().saturating_mul(2) - 1
+            ));
+            let mut result = Vec::with_capacity(items.len() * 2 - 1);
             for (i, item) in items.iter().enumerate() {
                 if i > 0 {
                     result.push(separator.clone());
@@ -3275,13 +3381,22 @@ pub fn interpose(args: &[Val]) -> HotResult<Val> {
                 return HotResult::Ok(Val::from(""));
             }
 
-            let sep_str: String = match separator {
-                Val::Str(sep) => (**sep).to_owned(),
-                _ => format!("{:?}", separator),
+            let separator = match text_of(vm, separator) {
+                Ok(Val::Str(text)) => text,
+                Ok(other) => other.to_string().into(),
+                Err(error) => return HotResult::Err(error),
             };
+            let gaps = s.chars().count() - 1;
+            let bytes = separator.len().saturating_mul(gaps).saturating_add(s.len());
+            check_limit!(limits::check_string_bytes("interpose", bytes));
 
-            let chars: Vec<String> = s.chars().map(|c| c.to_string()).collect();
-            let result = chars.join(&sep_str);
+            let mut result = String::with_capacity(bytes);
+            for (i, ch) in s.chars().enumerate() {
+                if i > 0 {
+                    result.push_str(&separator);
+                }
+                result.push(ch);
+            }
             HotResult::Ok(Val::from(result))
         }
         _ => HotResult::Err(Val::from("interpose requires a collection")),
@@ -3400,25 +3515,15 @@ pub fn all(vm: &mut crate::lang::runtime::vm::VirtualMachine, args: &[Val]) -> H
             HotResult::Ok(Val::Bool(true))
         }
         Val::Map(map) => {
-            for (key, value) in map.iter() {
-                let pair = Val::vec(vec![key.clone(), value.clone()]);
-                match call_prepared_with_vm(vm, &predicate, &pair)
-                    .and_then(|val| apply_onerr_disposition(vm, val, OnErrDisposition::Force))
-                {
-                    Ok(predicate_result) => {
-                        if !is_truthy(&predicate_result) {
-                            return HotResult::Ok(Val::Bool(false));
-                        }
-                    }
-                    Err(err) => {
-                        return HotResult::Err(Val::from(format!(
-                            "All predicate call failed: {}",
-                            err
-                        )));
-                    }
+            let failed = for_each_entry(vm, &predicate, map, OnErrDisposition::Force, |_, val| {
+                Ok((!is_truthy(&val)).then_some(()))
+            });
+            match failed {
+                Ok(failed) => HotResult::Ok(Val::Bool(failed.is_none())),
+                Err(err) => {
+                    HotResult::Err(Val::from(format!("All predicate call failed: {}", err)))
                 }
             }
-            HotResult::Ok(Val::Bool(true))
         }
         Val::Box(boxed) => {
             if let Some(iter_box) = boxed
@@ -3487,14 +3592,15 @@ pub fn slice(args: &[Val]) -> HotResult<Val> {
     }
 
     let collection = crate::val::as_fields(&args[0]);
+    // Positions count from the start only. One before the start is the start.
     let start = match &args[1] {
-        Val::Int(n) => *n as usize,
+        Val::Int(n) => (*n).max(0) as usize,
         _ => return HotResult::Err(Val::from("slice start index must be an integer")),
     };
 
     let end = if args.len() == 3 {
         match &args[2] {
-            Val::Int(n) => Some(*n as usize),
+            Val::Int(n) => Some((*n).max(0) as usize),
             _ => return HotResult::Err(Val::from("slice end index must be an integer")),
         }
     } else {
@@ -3613,147 +3719,65 @@ pub fn values(args: &[Val]) -> HotResult<Val> {
 
 /// Create a range of numbers
 pub fn range(args: &[Val]) -> HotResult<Val> {
-    use crate::lang::runtime::limits;
-    match args.len() {
-        1 => {
-            // range(end) -> [0, 1, 2, ..., end-1]
-            let end = &args[0];
-            match end {
-                Val::Int(end_int) => {
-                    // Guard: refuse to allocate gigantic vectors. range(2^31)
-                    // would otherwise OOM the worker before catch_unwind sees
-                    // anything.
-                    let n = limits::range_element_count(0, *end_int, 1).unwrap_or(0);
-                    if let Err(e) = limits::check_collection_size("range", n) {
-                        return HotResult::Err(e);
-                    }
-                    let mut result = Vec::with_capacity(n);
-                    result.extend((0..*end_int).map(Val::Int));
-                    HotResult::Ok(Val::vec(result))
-                }
-                Val::Dec(end_dec) => {
-                    let end_num = end_dec.to_string().parse::<f64>().unwrap_or(0.0);
-                    let mut result = Vec::new();
-                    let mut current = 0.0;
-                    while current < end_num {
-                        let current_str = current.to_string();
-                        if let Ok(dec_val) = fastnum::D256::from_str(
-                            &current_str,
-                            fastnum::decimal::Context::default(),
-                        ) {
-                            result.push(Val::Dec(dec_val));
-                        } else {
-                            result.push(Val::Dec(fastnum::D256::ZERO));
-                        }
-                        current += 1.0;
-                    }
-                    HotResult::Ok(Val::vec(result))
-                }
-                _ => HotResult::Err(Val::from("range end must be a number")),
-            }
+    let zero = Val::Int(0);
+    let one = Val::Int(1);
+    let (start, end, step) = match args {
+        [end] => (&zero, end, &one),
+        [start, end] => (start, end, &one),
+        [start, end, step] => (start, end, step),
+        _ => {
+            return HotResult::Err(Val::from(format!(
+                "::hot::coll/range expects 1, 2, or 3 arguments, got {}",
+                args.len()
+            )));
         }
-        2 | 3 => {
-            // Determine start, end, step
-            let start = args[0].clone();
-            let end = args[1].clone();
-            let step = if args.len() == 3 {
-                args[2].clone()
-            } else {
-                Val::Int(1)
-            };
+    };
 
-            // Fast path: all Ints
-            if let (Val::Int(start_int), Val::Int(end_int), Val::Int(step_int)) =
-                (&start, &end, &step)
-            {
-                if *step_int == 0 {
-                    return HotResult::Err(Val::from("range step cannot be zero"));
-                }
-                // Guard against memory-bombing range arguments before we start
-                // allocating. Saturated arithmetic in range_element_count avoids
-                // a panic on extreme i64 values.
-                let n = limits::range_element_count(*start_int, *end_int, *step_int).unwrap_or(0);
-                if let Err(e) = limits::check_collection_size("range", n) {
-                    return HotResult::Err(e);
-                }
-                let mut result = Vec::with_capacity(n);
-                let mut current = *start_int;
-                if *step_int > 0 {
-                    while current < *end_int {
-                        result.push(Val::Int(current));
-                        current += *step_int;
-                    }
-                } else {
-                    while current > *end_int {
-                        result.push(Val::Int(current));
-                        current += *step_int;
-                    }
-                }
-                return HotResult::Ok(Val::vec(result));
-            }
-
-            // Decimal mode using f64 stepping and D256 storage
-            let start_num = match &start {
-                Val::Int(i) => *i as f64,
-                Val::Dec(d) => d.to_string().parse::<f64>().unwrap_or(0.0),
-                _ => return HotResult::Err(Val::from("range start must be a number")),
-            };
-            let end_num = match &end {
-                Val::Int(i) => *i as f64,
-                Val::Dec(d) => d.to_string().parse::<f64>().unwrap_or(0.0),
-                _ => return HotResult::Err(Val::from("range end must be a number")),
-            };
-            let step_num = match &step {
-                Val::Int(i) => *i as f64,
-                Val::Dec(d) => d.to_string().parse::<f64>().unwrap_or(0.0),
-                _ => return HotResult::Err(Val::from("range step must be a number")),
-            };
-            if step_num == 0.0 {
-                return HotResult::Err(Val::from("range step cannot be zero"));
-            }
-
-            let mut result = Vec::new();
-            let mut count = 0usize;
-            if step_num > 0.0 {
-                loop {
-                    let current = start_num + (count as f64 * step_num);
-                    if current >= end_num {
-                        break;
-                    }
-                    let current_str = current.to_string();
-                    if let Ok(dec_val) =
-                        fastnum::D256::from_str(&current_str, fastnum::decimal::Context::default())
-                    {
-                        result.push(Val::Dec(dec_val));
-                    } else {
-                        result.push(Val::Dec(fastnum::D256::ZERO));
-                    }
-                    count += 1;
-                }
-            } else {
-                loop {
-                    let current = start_num + (count as f64 * step_num);
-                    if current <= end_num {
-                        break;
-                    }
-                    let current_str = current.to_string();
-                    if let Ok(dec_val) =
-                        fastnum::D256::from_str(&current_str, fastnum::decimal::Context::default())
-                    {
-                        result.push(Val::Dec(dec_val));
-                    } else {
-                        result.push(Val::Dec(fastnum::D256::ZERO));
-                    }
-                    count += 1;
-                }
-            }
-            HotResult::Ok(Val::vec(result))
+    if let (Val::Int(start), Val::Int(end), Val::Int(step)) = (start, end, step) {
+        if *step == 0 {
+            return HotResult::Err(Val::from("range step cannot be zero"));
         }
-        _ => HotResult::Err(Val::from(format!(
-            "::hot::coll/range expects 1, 2, or 3 arguments, got {}",
-            args.len()
-        ))),
+        // Refused before anything is allocated: range(2^31) would otherwise
+        // exhaust memory. A count past what `usize` holds is over any limit.
+        let count = limits::range_element_count(*start, *end, *step).unwrap_or(usize::MAX);
+        check_limit!(limits::check_collection_size("range", count));
+        return match build_int_range(*start, *end, *step) {
+            Some(items) => HotResult::Ok(Val::vec(items)),
+            None => HotResult::Ok(Val::vec(Vec::new())),
+        };
     }
+
+    // With a Dec among them, steps are taken in f64 and kept as Decs.
+    let number = |value: &Val, name: &str| match value {
+        Val::Int(i) => Ok(*i as f64),
+        Val::Dec(d) => Ok(d.to_string().parse::<f64>().unwrap_or(0.0)),
+        _ => Err(Val::from(format!("range {name} must be a number"))),
+    };
+    let (start, end, step) = match (
+        number(start, "start"),
+        number(end, "end"),
+        number(step, "step"),
+    ) {
+        (Ok(start), Ok(end), Ok(step)) => (start, end, step),
+        (Err(error), _, _) | (_, Err(error), _) | (_, _, Err(error)) => {
+            return HotResult::Err(error);
+        }
+    };
+    if step == 0.0 {
+        return HotResult::Err(Val::from("range step cannot be zero"));
+    }
+    // A float to `usize` cast saturates, and takes a negative one to 0.
+    let count = ((end - start) / step).ceil() as usize;
+    check_limit!(limits::check_collection_size("range", count));
+    let mut result = Vec::with_capacity(count);
+    for index in 0..count {
+        let current = start + (index as f64 * step);
+        if (step > 0.0 && current >= end) || (step < 0.0 && current <= end) {
+            break;
+        }
+        result.push(Val::from(current));
+    }
+    HotResult::Ok(Val::vec(result))
 }
 
 /// Walk one level of a data structure: apply `inner` to each child, rebuild
@@ -3990,22 +4014,13 @@ pub fn postwalk_replace(
 
 // --- Deep path operations ---
 
-/// Helper: look up a single key in a Map or Vec
-fn get_one(coll: &Val, key: &Val) -> Val {
-    match crate::val::as_fields(coll) {
-        Val::Map(m) => m.get(key).cloned().unwrap_or(Val::Null),
-        Val::Vec(v) => {
-            if let Val::Int(i) = key {
-                if *i >= 0 {
-                    v.get(*i as usize).cloned().unwrap_or(Val::Null)
-                } else {
-                    Val::Null
-                }
-            } else {
-                Val::Null
-            }
-        }
-        _ => Val::Null,
+/// What `coll`, a Map or Vec, holds at `key`: `None` when it has no such key,
+/// and `Some(null)` when it holds a null there.
+fn get_one<'a>(coll: &'a Val, key: &Val) -> Option<&'a Val> {
+    match (crate::val::as_fields(coll), key) {
+        (Val::Map(map), _) => map.get(key),
+        (Val::Vec(items), Val::Int(index)) => items.get(usize::try_from(*index).ok()?),
+        _ => None,
     }
 }
 
@@ -4026,130 +4041,124 @@ pub fn get_in(args: &[Val]) -> HotResult<Val> {
         }
     };
 
-    let not_found = if args.len() == 3 {
-        args[2].clone()
-    } else {
-        Val::Null
-    };
-
-    let mut current = args[0].clone();
-    for key in path.iter() {
-        let next = get_one(&current, key);
-        if matches!(next, Val::Null) && !matches!(current, Val::Map(_) | Val::Vec(_)) {
-            return HotResult::Ok(not_found);
-        }
-        current = next;
-    }
-
-    if matches!(current, Val::Null) && args.len() == 3 {
-        HotResult::Ok(not_found)
-    } else {
-        HotResult::Ok(current)
-    }
+    let found = path
+        .iter()
+        .try_fold(&args[0], |current, key| get_one(current, key));
+    HotResult::Ok(found.or(args.get(2)).cloned().unwrap_or(Val::Null))
 }
 
-/// assoc-in: immutably set a value at a nested path, creating intermediate maps as needed.
+/// assoc-in: set a value at a nested path, creating intermediate maps as needed.
 /// assoc-in(coll, path, value)
 pub fn assoc_in(args: &[Val]) -> HotResult<Val> {
+    assoc_in_owned(args.to_vec())
+}
+
+/// [`assoc_in`] on arguments it owns: each collection on the path is written
+/// in place when nothing else holds it.
+pub fn assoc_in_owned(mut args: Vec<Val>) -> HotResult<Val> {
     if args.len() != 3 {
         return HotResult::Err(Val::from(
             "assoc-in expects 3 arguments (coll, path, value)".to_string(),
         ));
     }
-
-    let path = match &args[1] {
-        Val::Vec(v) => v.clone(),
-        _ => {
-            return HotResult::Err(Val::from("assoc-in: path must be a Vec".to_string()));
-        }
+    let (Some(value), Some(path), Some(coll)) = (args.pop(), args.pop(), args.pop()) else {
+        return HotResult::Err(Val::from("assoc-in expects 3 arguments"));
     };
-
-    if path.is_empty() {
-        return HotResult::Ok(args[2].clone());
+    let Val::Vec(path) = path else {
+        return HotResult::Err(Val::from("assoc-in: path must be a Vec".to_string()));
+    };
+    match write_at(coll, &path, value) {
+        Ok(written) => HotResult::Ok(written),
+        Err(error) => HotResult::Err(error),
     }
+}
 
-    fn assoc_in_recursive(coll: &Val, path: &[Val], value: &Val) -> Result<Val, Val> {
-        if path.is_empty() {
-            return Ok(value.clone());
-        }
-
-        let key = &path[0];
-        let rest = &path[1..];
-
-        match crate::val::as_fields(coll) {
-            Val::Map(m) => {
-                let mut new_map = (**m).clone();
-                let child = m
-                    .get(key)
-                    .cloned()
-                    .unwrap_or(Val::map(ValIndexMap::default()));
-                let new_child = assoc_in_recursive(&child, rest, value)?;
-                new_map.insert(key.clone(), new_child);
-                // Constructed values along the path keep their types.
-                Ok(crate::val::with_type_of(
-                    coll,
-                    Val::map(new_map.into_inner()),
-                ))
-            }
-            Val::Vec(v) => {
-                if let Val::Int(i) = key {
-                    if *i < 0 {
-                        return Err(Val::from(format!(
-                            "assoc-in: vector index cannot be negative, got {}",
-                            i
-                        )));
+/// `root` with `value` at `path`. Takes each child out of the collection that
+/// holds it on the way down, which leaves it held only by whatever held it
+/// besides, and puts it back on the way up. A loop, since a path is as long
+/// as the caller makes it.
+fn write_at(root: Val, path: &[Val], value: Val) -> Result<Val, Val> {
+    if path.len() > limits::MAX_VALUE_DEPTH {
+        return Err(Val::from(format!(
+            "assoc-in: a path of {} keys exceeds the maximum nesting depth ({})",
+            path.len(),
+            limits::MAX_VALUE_DEPTH
+        )));
+    }
+    let mut parents: Vec<(Val, &Val)> = Vec::with_capacity(path.len());
+    let mut current = root;
+    let mut whole = true;
+    for key in path {
+        let child = match crate::val::as_fields(&current) {
+            Val::Map(_) => {
+                crate::val::with_fields_mut(&mut current, |fields| match fields.get_mut(key) {
+                    Some(child) => std::mem::replace(child, Val::Null),
+                    None => {
+                        fields.insert(key.clone(), Val::Null);
+                        Val::map(ValIndexMap::default())
                     }
-                    let idx = usize::try_from(*i).map_err(|_| {
-                        Val::from(format!(
-                            "assoc-in: vector index {} is too large to address",
-                            i
-                        ))
-                    })?;
-                    let mut new_vec = v.to_vec();
-                    if idx >= new_vec.len() {
-                        // Growing to `idx + 1` is a user-controlled allocation;
-                        // bound it explicitly so a hostile caller can't push the
-                        // worker into an OOM abort.
-                        let new_len = idx.checked_add(1).ok_or_else(|| {
-                            Val::from(format!(
-                                "assoc-in: vector index {} would overflow length",
-                                i
-                            ))
-                        })?;
-                        crate::lang::runtime::limits::check_collection_size("assoc-in", new_len)?;
-                        let additional = new_len - new_vec.len();
-                        crate::lang::runtime::limits::try_reserve_vec(
-                            "assoc-in",
-                            &mut new_vec,
-                            additional,
-                        )?;
-                        new_vec.resize(new_len, Val::Null);
-                    }
-                    let child = new_vec
-                        .get(idx)
-                        .cloned()
-                        .unwrap_or(Val::map(ValIndexMap::default()));
-                    new_vec[idx] = assoc_in_recursive(&child, rest, value)?;
-                    Ok(Val::vec(new_vec))
-                } else {
-                    Ok(coll.clone())
-                }
+                })
+                .unwrap_or(Val::Null)
             }
+            Val::Vec(_) => {
+                let Val::Int(index) = key else {
+                    // Only an Int finds a place in a Vec: it stays as it is.
+                    whole = false;
+                    break;
+                };
+                current = crate::val::into_fields(current);
+                let Val::Vec(items) = &mut current else {
+                    break;
+                };
+                std::mem::replace(
+                    slot(crate::val::make_mut::<crate::val::ValVec>(items), *index)?,
+                    Val::Null,
+                )
+            }
+            // Anything else gives way to a map.
             _ => {
-                // Non-collection at intermediate path: create a new map
-                let mut new_map = ValIndexMap::default();
-                let child = Val::map(ValIndexMap::default());
-                let new_child = assoc_in_recursive(&child, rest, value)?;
-                new_map.insert(key.clone(), new_child);
-                Ok(Val::map(new_map))
+                let mut fields = ValIndexMap::default();
+                fields.insert(key.clone(), Val::Null);
+                current = Val::map(fields);
+                Val::map(ValIndexMap::default())
+            }
+        };
+        parents.push((std::mem::replace(&mut current, child), key));
+    }
+    if whole {
+        current = value;
+    }
+    while let Some((mut parent, key)) = parents.pop() {
+        match (&mut parent, key) {
+            (Val::Vec(items), Val::Int(index)) => {
+                *slot(crate::val::make_mut::<crate::val::ValVec>(items), *index)? = current;
+            }
+            (parent, _) => {
+                crate::val::with_fields_mut(parent, |fields| fields.insert(key.clone(), current));
             }
         }
+        current = parent;
     }
+    Ok(current)
+}
 
-    match assoc_in_recursive(&args[0], &path, &args[2]) {
-        Ok(v) => HotResult::Ok(v),
-        Err(e) => HotResult::Err(e),
+/// The place of `index` in `items`, which grows with nulls to have one.
+fn slot(items: &mut Vec<Val>, index: i64) -> Result<&mut Val, Val> {
+    if index < 0 {
+        return Err(Val::from(format!(
+            "assoc-in: vector index cannot be negative, got {index}"
+        )));
     }
+    let index = usize::try_from(index).unwrap_or(usize::MAX);
+    if index >= items.len() {
+        // Growing to reach the index is a user-controlled allocation, so it
+        // is bounded rather than left to exhaust memory.
+        let len = index.saturating_add(1);
+        limits::check_collection_size("assoc-in", len)?;
+        limits::try_reserve_vec("assoc-in", items, len - items.len())?;
+        items.resize(len, Val::Null);
+    }
+    Ok(&mut items[index])
 }
 
 /// update-in: apply a function to the value at a nested path.
@@ -4158,21 +4167,30 @@ pub fn update_in(
     vm: &mut crate::lang::runtime::vm::VirtualMachine,
     args: &[Val],
 ) -> HotResult<Val> {
+    update_in_owned(vm, args.to_vec())
+}
+
+/// [`update_in`] on arguments it owns. `func` is given the value taken out of
+/// the collection, so that it, and each collection on the path, is written in
+/// place when nothing else holds it.
+pub(crate) fn update_in_owned(
+    vm: &mut crate::lang::runtime::vm::VirtualMachine,
+    mut args: Vec<Val>,
+) -> HotResult<Val> {
     if args.len() != 3 {
         return HotResult::Err(Val::from(
             "update-in expects 3 arguments (coll, path, func)".to_string(),
         ));
     }
-
-    let path = match &args[1] {
-        Val::Vec(v) => v.clone(),
-        _ => {
-            return HotResult::Err(Val::from("update-in: path must be a Vec".to_string()));
-        }
+    let (Some(func), Some(path), Some(coll)) = (args.pop(), args.pop(), args.pop()) else {
+        return HotResult::Err(Val::from("update-in expects 3 arguments"));
+    };
+    let Val::Vec(keys) = &path else {
+        return HotResult::Err(Val::from("update-in: path must be a Vec".to_string()));
     };
 
-    if path.is_empty() {
-        return match call_function_with_vm(vm, &args[2], &args[0])
+    if keys.is_empty() {
+        return match call_function_with_vm(vm, &func, &coll)
             .and_then(|val| apply_onerr_disposition(vm, val, OnErrDisposition::Force))
         {
             Ok(result) => HotResult::Ok(result),
@@ -4180,25 +4198,30 @@ pub fn update_in(
         };
     }
 
-    // Get the current value at the path
-    let current = {
-        let mut c = args[0].clone();
-        for key in path.iter() {
-            c = get_one(&c, key);
-        }
-        c
+    // The current value at the path, taken out where there is one. A path
+    // that can't be written fails after the function has run.
+    let found = keys
+        .iter()
+        .try_fold(&coll, |current, key| get_one(current, key))
+        .cloned();
+    let (current, rest) = match found {
+        Some(current) => (current, assoc_in_owned(vec![coll, path.clone(), Val::Null])),
+        None => (Val::Null, HotResult::Ok(coll)),
     };
 
     // Apply the function to the current value
-    let new_value = match call_function_with_vm(vm, &args[2], &current)
+    let function = prepare_function(&func);
+    let new_value = match call_prepared_given(vm, &function, vec![current])
         .and_then(|val| apply_onerr_disposition(vm, val, OnErrDisposition::Force))
     {
         Ok(result) => result,
         Err(e) => return HotResult::Err(Val::from(e)),
     };
 
-    // Use assoc_in to set the new value
-    assoc_in(&[args[0].clone(), Val::Vec(path), new_value])
+    match rest {
+        HotResult::Ok(coll) => assoc_in_owned(vec![coll, path, new_value]),
+        error => error,
+    }
 }
 
 #[cfg(test)]
@@ -4682,8 +4705,8 @@ mod tests {
     fn slice_by_collecting(s: &str, start: i64, end: Option<i64>) -> String {
         let chars: Vec<char> = s.chars().collect();
         let len = chars.len();
-        let start_idx = (start as usize).min(len);
-        let end_idx = end.map_or(len, |end| (end as usize).min(len));
+        let start_idx = (start.max(0) as usize).min(len);
+        let end_idx = end.map_or(len, |end| (end.max(0) as usize).min(len));
         if start_idx <= end_idx {
             chars[start_idx..end_idx].iter().collect()
         } else {

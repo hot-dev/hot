@@ -1,0 +1,121 @@
+// Edges of the collection functions: arguments at the limits, values that are
+// null or an Err, and paths that are very deep.
+::hot::test::coll-edges ns
+meta ["test"]
+
+dynamic fn (value: Any): Any { value }
+
+test-range-near-the-largest-int-ends
+meta ["test"] fn () {
+    assert-eq([9223372036854775800, 9223372036854775805], range(9223372036854775800, 9223372036854775807, 5))
+    assert-eq([9223372036854775800, 9223372036854775805], call(range, [9223372036854775800, 9223372036854775807, 5]))
+    assert-eq([-9223372036854775800, -9223372036854775805], range(-9223372036854775800, -9223372036854775807, -5))
+}
+
+test-a-lazy-range-near-the-largest-int-ends
+meta ["test"] fn () {
+    up ::hot::iter/range(9223372036854775800, 9223372036854775807, 5)
+    assert-eq([9223372036854775800, 9223372036854775805], collect(up))
+    down ::hot::iter/range(-9223372036854775800, -9223372036854775807, -5)
+    assert-eq([-9223372036854775800, -9223372036854775805], collect(down))
+}
+
+test-a-range-too-large-is-refused
+meta ["test"] fn () {
+    assert-eq(true, is-err(range(-9223372036854775807, 9223372036854775807)))
+    assert-eq(true, is-err(range(0.0, 1.0, 0.000000001)))
+    assert-eq([0.0, 0.5, 1.0], range(0.0, 1.5, 0.5))
+}
+
+test-delete-takes-an-int-key
+meta ["test"] fn () {
+    m assoc(assoc({}, 1, "one"), 2, "two")
+    assert-eq(["two"], vals(delete(m, 1)))
+    assert-eq(["one", "two"], vals(m), "the original stays")
+    assert-eq(["one", "two"], vals(delete(m, 3)))
+}
+
+test-a-negative-partition-size-is-refused
+meta ["test"] fn () {
+    assert-eq(true, is-err(partition([1, 2, 3], dynamic(-1))))
+    assert-eq(true, is-err(partition([1, 2, 3], dynamic(0))))
+}
+
+test-get-in-keeps-a-null-that-is-there
+meta ["test"] fn () {
+    m {a: {b: null}}
+    assert-eq(null, get-in(m, ["a", "b"], "default"))
+    assert-eq("default", get-in(m, ["a", "c"], "default"))
+    assert-eq("default", get-in(m, ["a", "b", "c"], "default"))
+    assert-eq(null, get(m.a, "b", "default"), "as get does")
+}
+
+deep-path fn (n: Int): Vec { map(range(n), (i) { "k" }) }
+
+test-assoc-in-writes-a-deep-path
+meta ["test"] fn () {
+    m assoc-in({}, deep-path(2000), 1)
+    assert-eq(1, get-in(m, deep-path(2000)))
+    m2 assoc-in(m, deep-path(2000), 2)
+    assert-eq(1, get-in(m, deep-path(2000)), "the original stays")
+    assert-eq(2, get-in(m2, deep-path(2000)))
+}
+
+test-assoc-in-refuses-a-path-too-deep
+meta ["test"] fn () {
+    assert-eq(true, is-err(assoc-in({}, deep-path(100000), 1)))
+}
+
+test-merge-holds-an-err-as-a-value
+meta ["test"] fn () {
+    merged merge({a: 1}, {b: err("x")})
+    assert-eq(true, is-map(merged))
+    assert-eq(["a", "b"], keys(merged))
+    assert-eq("x", err-value(merged.b))
+    assert-eq(true, is-map(merge({b: err("x")}, {a: 1})), "either way round")
+}
+
+test-paths-hold-an-err-as-a-value
+meta ["test"] fn () {
+    placed assoc-in({a: {b: err("x")}}, ["a", "c"], 1)
+    assert-eq("x", err-value(placed.a.b))
+    assert-eq(1, placed.a.c)
+}
+
+// What `to-json` writes, `from-json` reads.
+nest fn (n: Int): Any { reduce(range(n), (acc, i) { [acc] }, 1) }
+
+test-json-reads-the-nesting-it-writes
+meta ["test"] fn () {
+    value nest(200)
+    assert-eq(value, from-json(to-json(value)))
+}
+
+test-json-nesting-is-bounded
+meta ["test"] fn () {
+    text concat(join(map(range(100000), (i) { "[" }), ""), join(map(range(100000), (i) { "]" }), ""))
+    assert-eq(true, is-err(from-json(text)))
+}
+
+// A signature names what its function takes, so a call with anything else is
+// found by the checker, and fails at the parameter when it isn't.
+refuses fn (result: Result, name: Str, expected: Str) {
+    assert-eq(true, contains(err-message(result), `expected ${expected}, got`), name)
+}
+
+test-a-signature-names-what-the-function-takes
+meta ["test"] fn () {
+    m dynamic({a: 1})
+    refuses(first(m), "first", "Str | Vec")
+    refuses(last(m), "last", "Str | Vec")
+    refuses(rest(m), "rest", "Str | Vec")
+    refuses(butlast(m), "butlast", "Str | Vec")
+    refuses(distinct(m), "distinct", "Str | Vec")
+    refuses(reverse(m), "reverse", "Str | Vec")
+    refuses(sort(m), "sort", "Str | Vec")
+    refuses(shuffle(m), "shuffle", "Str | Vec")
+    refuses(interpose(m, 0), "interpose", "Str | Vec")
+    refuses(partition-by(m, is-int), "partition-by", "Vec")
+    refuses(sort-by(m, length), "sort-by", "Vec")
+    refuses(mapcat(dynamic("abc"), (c) { [c] }), "mapcat", "Vec | Map")
+}

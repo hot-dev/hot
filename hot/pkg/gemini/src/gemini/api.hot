@@ -239,8 +239,9 @@ build-request
 meta {
     doc: """
     The outgoing `HttpRequest` for resolved settings, pure. `additional-headers`
-    override the defaults. An empty or null `body` sends no body at all.
-    Exposed for testing.
+    override the defaults. An empty or null `body` sends no body at all, and a
+    Bytes `body` is sent as it is. Anything else is sent as JSON. Exposed for
+    testing.
 
     **Example**
 
@@ -266,7 +267,7 @@ fn (method: Str, url: Str, additional-headers: Map, body: Any, resolved: Map): H
         method,
         url,
         headers: {...build-headers(resolved, true), ...additional-headers},
-        body: to-json(untype(body))
+        body: if(is-bytes(body), body, to-json(untype(body)))
       })
     }
   }

@@ -1,0 +1,87 @@
+::hot::test::placeholder-slots ns
+meta ["test"]
+
+// Where `%` makes a lambda: constructors and coercions, map entries beside a
+// spread, overloads, rest parameters, and `%(expr)` with no `%` inside.
+
+Total type {
+    value: Int
+}
+
+Pair type {
+    a: Int,
+    b: Int
+}
+
+Pair -> Total fn (p: Pair): Total {
+    Total({value: reduce(map([p.a, p.b], add(%, 1)), add(%1, %2), 0)})
+}
+
+test-placeholder-in-a-coercion
+meta ["test"] fn () {
+    total Total(Pair({a: 1, b: 2}))
+    assert-eq(5, total.value)
+}
+
+Scores type {
+    items: Vec<Int>
+}
+
+Scores type fn (a: Int, b: Int): Scores {
+    Scores({items: map([a, b], mul(%, 10))})
+}
+
+test-placeholder-in-a-constructor
+meta ["test"] fn () {
+    scores Scores(1, 2)
+    assert-eq([10, 20], scores.items)
+}
+
+test-placeholder-in-a-map-beside-a-spread
+meta ["test"] fn () {
+    base {kind: "row"}
+    rows map([1, 2], {...base, id: %, next: add(%, 1)})
+    assert-eq([{kind: "row", id: 1, next: 2}, {kind: "row", id: 2, next: 3}], rows)
+}
+
+test-placeholder-as-an-index
+meta ["test"] fn () {
+    xs [10, 20, 30]
+    assert-eq([30, 10], map([2, 0], xs[%]), "of a name")
+    assert-eq([30, 10], map([2, 0], identity-vec(xs)[%]), "of a call's result")
+}
+
+identity-vec fn (xs: Vec): Vec { xs }
+
+// --- Overloads ------------------------------------------------------------------
+
+apply-to fn
+(x: Int, y: Int): Int { add(x, y) },
+(x: Int, f: Fn): Int { f(x) }
+
+test-any-overload-with-a-fn-takes-a-placeholder
+meta ["test"] fn () {
+    assert-eq(3, apply-to(1, 2))
+    assert-eq(6, apply-to(3, mul(%, 2)), "the second overload takes the lambda")
+}
+
+apply-all fn (x: Int, ...fs: Fn): Vec { map(fs, (f) { f(x) }) }
+
+test-every-rest-argument-takes-a-placeholder
+meta ["test"] fn () {
+    assert-eq([4, 6, 9], apply-all(3, add(%, 1), mul(%, 2), mul(%, %)))
+}
+
+// --- `%(expr)` with no `%` --------------------------------------------------------
+
+test-explicit-lambda-without-a-placeholder
+meta ["test"] fn () {
+    seven %(7)
+    assert-eq(true, is-fn(seven), "a lambda, not its body")
+    assert-eq(7, seven())
+    assert-eq(["x", "x"], map([1, 2], %("x")))
+    assert-eq([1, 2], filter([1, 2], %(true)))
+    assert-eq(9, reduce([1, 2], %(9), 0))
+    assert-eq([{a: 1}, {a: 1}], map([1, 2], %({a: 1})))
+    assert-eq([3, 3], pmap([1, 2], %(add(1, 2))))
+}

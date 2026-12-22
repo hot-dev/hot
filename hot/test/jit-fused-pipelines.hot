@@ -1,0 +1,90 @@
+::hot::test::jit-fused-pipelines ns
+meta ["test"]
+
+// `filter`, `map` and `reduce` with a small lambda run as one compiled loop
+// once the function around them is compiled. These gave another result there
+// than interpreted.
+
+settled fn (f: Fn): Any { last(map(range(0, 150), (i) { f(i) })) }
+
+// ----------------------------------------------------------------------------
+// The initial value of a `reduce`, computed by a flow: an older constant left
+// in the same register was used instead.
+// ----------------------------------------------------------------------------
+
+sum-from-cond fn (xs, b) { reduce(xs, (a, x) { add(a, x) }, cond { b => { 100 } => { 0 } }) }
+sum-from-match fn (xs, b) {
+    reduce(xs, (a, x) { add(a, x) }, match b { true => { 100 } _ => { 0 } })
+}
+
+sum-from-if fn (xs, b) { reduce(xs, (a, x) { add(a, x) }, if(b, 100, 0)) }
+join-from-cond fn (xs, b) {
+    reduce(xs, (a, x) { `${a}${x}` }, cond { b => { "s" } => { "t" } })
+}
+
+test-computed-initial-value
+meta ["test"] fn () {
+    assert-eq(100, settled((i) { sum-from-cond([], true) }), "a cond, nothing to add")
+    assert-eq(103, settled((i) { sum-from-cond([1, 2], true) }), "a cond")
+    assert-eq(3, settled((i) { sum-from-cond([1, 2], false) }), "a cond's other branch")
+    assert-eq(103, settled((i) { sum-from-match([1, 2], true) }), "a match")
+    assert-eq(103, settled((i) { sum-from-if([1, 2], true) }), "an if")
+    assert-eq("s12", settled((i) { join-from-cond([1, 2], true) }), "a string")
+}
+
+// ----------------------------------------------------------------------------
+// The initial value is a lambda, which keeps what it captured.
+// ----------------------------------------------------------------------------
+
+keep-initial fn (xs, b) { reduce(xs, (a, x) { a }, (y) { add(b, y) }) }
+
+test-lambda-initial-value
+meta ["test"] fn () {
+    f settled((i) { keep-initial([1, 2], 5) })
+    assert-eq(8, f(3), "over elements")
+    g settled((i) { keep-initial([], 5) })
+    assert-eq(8, g(3), "over nothing")
+}
+
+// ----------------------------------------------------------------------------
+// A Result in an element or a field: an Ok is unwrapped where it is used.
+// ----------------------------------------------------------------------------
+
+count-ones fn (rows) { length(filter(rows, (r) { eq(r.status, 1) })) }
+join-all fn (xs) { reduce(xs, (a, x) { concat(a, x) }, "") }
+sum-all fn (xs) { reduce(xs, (a, x) { add(a, x) }, 0) }
+
+test-results-in-elements-and-fields
+meta ["test"] fn () {
+    rows [{status: ok(1)}, {status: ok(2)}, {status: 1}]
+    assert-eq(2, settled((i) { count-ones(rows) }), "Ok in a field")
+    assert-eq("ab", settled((i) { join-all([ok("a"), ok("b")]) }), "Ok elements joined")
+    assert-eq(3, settled((i) { sum-all([ok(1), 2]) }), "Ok elements added")
+}
+
+// ----------------------------------------------------------------------------
+// A pipeline's lambda runs a statement whose value it drops.
+// ----------------------------------------------------------------------------
+
+sum-with-failing-statement fn (xs) {
+    reduce(xs, (a, x) {
+        add(div(x, 0), 1)
+        add(a, x)
+    }, 0)
+}
+
+sum-with-statement fn (xs) {
+    reduce(xs, (a, x) {
+        add(x, 1)
+        add(a, x)
+    }, 0)
+}
+
+test-dropped-statement-in-a-lambda
+meta ["test"] fn () {
+    assert-eq(6, settled((i) { sum-with-statement([1, 2, 3]) }), "a statement before the result")
+
+    assert-eq(0, settled((i) { sum-with-failing-statement([]) }), "no elements")
+    attempt ::hot::internal::exec/contain(sum-with-failing-statement, [[1, 2]])
+    assert(is-err(attempt), "a statement that fails")
+}

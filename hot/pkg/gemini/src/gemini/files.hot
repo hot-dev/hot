@@ -171,8 +171,9 @@ fn (request: FilesListRequest): FilesListResponse {
 }
 
 FilesUploadRequest type {
-    file: Str?,
-    metadata: Map?
+    file: Str,
+    metadata: Map?,
+    mime-type: Str?
 }
 
 FilesUploadResponse type {
@@ -180,10 +181,41 @@ FilesUploadResponse type {
 }
 
 
+build-upload
+meta {
+    doc: """
+    The headers and body of an upload, pure. The body is `multipart/related`:
+    `metadata` as JSON, then the file's `content`, separated by `boundary`.
+    Exposed for testing.
+
+    **Example**
+
+    ```hot
+    req ::gemini::files/build-upload({displayName: "Note"}, Bytes("hi"), "text/plain", "b1")
+    req.headers.Content-Type                  // "multipart/related; boundary=b1"
+    ends-with(Str(req.body), "hi\r\n--b1--\r\n")  // true
+    ```
+    """
+}
+fn (metadata: Map?, content: Bytes, mime-type: Str, boundary: Str): Map {
+  head `--${boundary}\r\nContent-Type: application/json; charset=UTF-8\r\n\r\n${to-json({file: or(metadata, {})})}\r\n--${boundary}\r\nContent-Type: ${mime-type}\r\n\r\n`
+  {
+    headers: {
+      X-Goog-Upload-Protocol: "multipart",
+      Content-Type: `multipart/related; boundary=${boundary}`
+    },
+    body: concat(Bytes(head), content, Bytes(`\r\n--${boundary}--\r\n`))
+  }
+}
+
 upload
 meta {
     doc: """
     Upload a file to be used with Gemini models. Uploaded files can be referenced in content generation requests.
+
+    `file` is the path of the file to send. Its type comes from the extension. Pass `mime-type` for a file with another extension or none. `metadata` takes the fields Google lets you set, such as `displayName`.
+
+    The whole file is read into memory. A file that can't be read, or whose type isn't known, is an Err and nothing is sent.
 
     **Example**
 
@@ -196,13 +228,38 @@ meta {
     result.file.name  // => "files/abc123"
     result.file.state // => "PROCESSING"
     ```
+
+    **With a MIME type**
+
+    ```hot
+    ::gemini::files/upload(::gemini::files/FilesUploadRequest({
+        file: "path/to/transcript",
+        mime-type: "text/plain"
+    }))
+    ```
     """
 }
 fn (request: FilesUploadRequest): FilesUploadResponse {
   upload(request, {})
 },
 (request: FilesUploadRequest, opts: Map): FilesUploadResponse {
-  response api-call("POST", `/upload/v1/files`, {}, request, opts)
+  mime-type or(request.mime-type, ::hot::mime/from-path(request.file))
+  cond {
+    is-null(mime-type) => {
+      err(`gemini: can't tell the type of "${request.file}" from its name. Pass mime-type.`)
+    }
+    => {
+      content read-file-bytes(request.file)
+      if(is-err(content), content, send-upload(request.metadata, content, mime-type, opts))
+    }
+  }
+}
+
+send-upload
+meta {no-doc: true}
+fn (metadata: Map?, content: Bytes, mime-type: Str, opts: Map): FilesUploadResponse {
+  req build-upload(metadata, content, mime-type, `hot-gemini-${::hot::random/random-string(32)}`)
+  response api-call("POST", "/upload/v1/files", req.headers, req.body, opts)
   cond {
     is-err(response) => { response }
     is-ok-response(response) => { FilesUploadResponse(response.body) }

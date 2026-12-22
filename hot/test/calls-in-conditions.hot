@@ -1,0 +1,21 @@
+// A call whose arguments hold an `if` can itself be the test of a branch.
+::hot::test::calls-in-conditions ns
+meta ["test"]
+
+three fn (a: Any, b: Any, c: Any): Vec { [a, b, c] }
+
+in-if fn (b: Bool): Int { if(three(lte(-1, 2), 0, if(b, 0, 1)), 7, 8) }
+in-cond fn (b: Bool): Int { cond { is-null(b) => { 3 } eq(three(lte(-1, 2), 0, if(b, 0, 1)), [true, 0, 0]) => { 7 } => { 8 } } }
+in-cond-all fn (b: Bool): Any { cond-all { three(lte(-1, 2), 0, if(b, 0, 1)) => a { 7 } b => c { 8 } } }
+in-all fn (b: Bool): All<Map> {
+    a three(lte(-1, 2), 0, if(b, 0, 1))
+    c 2
+}
+
+test-an-argument-with-a-branch-of-its-own
+meta ["test"] fn () {
+    assert-eq([7, 7], [in-if(true), in-if(false)])
+    assert-eq([7, 8], [in-cond(true), in-cond(false)])
+    assert-eq({a: 7, c: 8}, in-cond-all(true))
+    assert-eq({a: [true, 0, 1], c: 2}, in-all(false))
+}

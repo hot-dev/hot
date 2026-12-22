@@ -1,0 +1,230 @@
+::hot::test::checker-agreement ns
+meta ["test"]
+
+// Calls that `hot check` refused, though each one runs: the program didn't
+// start at all. What each says at run time is what the checker goes by. The
+// mistakes next to these that are still reported are in
+// `crates/hot/tests/integration/checker_agreement.rs`.
+
+inc fn (n: Int): Int { add(n, 1) }
+up fn (s: Str): Str { uppercase(s) }
+
+// -- A record is a Map of its fields --
+
+User type {
+    id: Str,
+    name: Str?
+}
+
+fields fn (m: Map<Str, Any>): Vec { keys(m) }
+user-fields fn (u: User): Vec { fields(u) }
+
+test-a-record-passes-as-a-typed-map
+meta ["test"] fn () {
+    assert-eq(["id"], user-fields(User({id: "a"})), "a record at Map<Str, Any>")
+}
+
+// -- A flow of named branches is a Map of them --
+
+test-named-branches-give-a-map
+meta ["test"] fn () {
+    both parallel { a 1  b "x" }
+    assert-eq("X", up(both.b), "the second branch")
+    assert-eq(2, inc(both.a), "the first branch")
+    some cond-all { true => x { 1 } true => y { "s" } }
+    assert-eq("S", up(some.y), "a cond-all branch")
+}
+
+// -- An overload that the value chooses --
+
+Draft type {
+    id: Int
+}
+
+Paid type {
+    id: Int
+}
+
+Pos type Int where gt(%, 0)
+Usd type Int
+Eur type Int
+
+by-value fn
+(n: Pos): Draft { Draft({id: n}) },
+(n: Int): Paid { Paid({id: n}) }
+
+by-tag fn
+(u: Usd): Draft { Draft({id: 1}) },
+(e: Eur): Paid { Paid({id: 2}) }
+
+by-record fn
+(m: Map): Draft { Draft({id: 1}) },
+(d: Draft): Paid { Paid({id: 2}) }
+
+draft-id fn (d: Draft): Int { d.id }
+paid-id fn (p: Paid): Int { p.id }
+of-draft fn (d: Draft): Int { draft-id(by-record(d)) }
+
+test-the-value-chooses-the-overload
+meta ["test"] fn () {
+    assert-eq(5, draft-id(by-value(5)), "a value the refinement takes")
+    assert-eq(-5, paid-id(by-value(-5)), "one it doesn't")
+    assert-eq(1, draft-id(by-tag(Usd(1))), "the tag of a declared type")
+    assert-eq(2, paid-id(by-tag(Eur(1))), "the other tag")
+    assert-eq(1, of-draft({id: 7}), "a Map given for a record is a Map")
+}
+
+// -- A whole Dec converts at an Int --
+
+Meters type Int
+Reading type {
+    n: Int
+}
+
+Level enum { At(Int) }
+
+double-dec fn (d: Dec): Int { inc(mul(d, 2.0)) }
+
+test-a-whole-dec-converts
+meta ["test"] fn () {
+    assert-eq(6, inc(5.0), "a parameter")
+    assert-eq(9, double-dec(4.0), "a Dec whose value isn't known")
+    assert-eq(5, untype(Meters(5.0)), "a declared type")
+    assert-eq(5, Reading({n: 5.0}).n, "a field")
+    assert-eq(5, Pos(5.0), "a refinement")
+    refined: Pos 5.0
+    assert-eq(5, refined, "a binding of a refinement")
+    assert-eq(3, 2.0 |> inc(), "a piped value")
+}
+
+// -- Function values --
+
+call-int fn (f: Fn<Int, Int>, n: Int): Int { f(n) }
+make-level fn (f: Fn<Int, Level>): Any { f(1) }
+make-meters fn (f: Fn<Int, Meters>): Any { f(1) }
+
+test-a-function-value-fits
+meta ["test"] fn () {
+    assert-eq(4, call-int(abs, -4), "a core function of Int or Dec")
+    assert(is-type(make-level(Level.At), Level.At), "a variant's constructor")
+    assert(is-type(make-meters(Meters), Meters), "a type's constructor")
+}
+
+// -- A condition narrows what it guards --
+
+maybe-user fn (id: Int): User? { if(eq(id, 1), User({id: "a"}), null) }
+nullable-user fn (id: Int): User | Null { if(eq(id, 1), User({id: "a"}), null) }
+user-id fn (u: User): Str { u.id }
+
+name-of fn (id: Int): Str {
+    u maybe-user(id)
+    if(is-null(u), "none", user-id(u))
+}
+
+name-by-cond fn (id: Int): Str {
+    u nullable-user(id)
+    cond { is-null(u) => { "none" } => { user-id(u) } }
+}
+
+test-a-condition-narrows
+meta ["test"] fn () {
+    assert-eq("a", name-of(1), "is-null, the other branch")
+    assert-eq("none", name-of(2), "is-null, its own branch")
+    assert-eq("a", name-by-cond(1), "a cond arm after is-null")
+    assert-eq("none", name-by-cond(2), "the is-null arm")
+    s if(false, "a")
+    assert-eq("Z", up(or(s, "z")), "or leaves no null")
+}
+
+// -- A call reaches the variable in scope --
+
+Port type Int where between(%, 1, 65535)
+listen fn (port: Port): Int { port }
+
+with-listen fn (listen: Fn): Any { listen(0) }
+
+test-a-parameter-takes-the-name-of-a-function
+meta ["test"] fn () {
+    assert-eq(1, with-listen((x) { inc(x) }), "a literal the function would refuse")
+    assert-eq([0], map([(x) { x }], (listen) { listen(0) }), "a lambda's parameter")
+}
+
+// -- Constructors --
+
+Point type {
+    x: Int,
+    y: Int
+}
+fn
+(x: Int, y: Int): Point { Point({x: x, y: y}) },
+(s: Str): Point {
+    p split(s, ",")
+    Point(Int(p[0]), Int(p[1]))
+}
+
+Label type Str
+fn (n: Int): Label { Label(Str(n)) }
+
+Tagged type {
+    label: Label
+}
+
+Percent type Int where gt(%, 0)
+Percent type fn (n: Int): Percent {
+    positive abs(n)
+    Percent(positive)
+}
+
+test-constructors-of-a-type
+meta ["test"] fn () {
+    assert-eq(4, Point("3,4").y, "one constructor calls another")
+    assert-eq("5", untype(Tagged({label: 5}).label), "a field built through one")
+    assert-eq(5, Percent(-5), "one that takes what the refinement refuses")
+}
+
+// -- Literals are checked as the call takes them --
+
+pair fn
+(x: Port): Str { "one" },
+(a: Int, b: Int): Str { `${a} ${b}` }
+
+triple fn
+(x: Port): Str { "one" },
+(a: Int, b: Int, c: Int): Str { `${a} ${b} ${c}` }
+
+Same type {
+    a: Dec,
+    b: Dec
+} where eq(%.a, %.b)
+
+test-literals-as-the-call-takes-them
+meta ["test"] fn () {
+    assert-eq("5 0", 5 |> pair(0), "the piped value is the first argument")
+    xs [1, 2]
+    assert-eq("1 2 0", triple(...xs, 0), "a spread before a literal")
+    assert-eq(5.0, Same({a: 5, b: 5.0}).b, "an invariant reads the field's own type")
+}
+
+// -- Arrows from a declared type --
+
+Cents type Int
+Price type {
+    cents: Int
+}
+
+Cents -> Price fn (c: Cents): Price { Price({cents: untype(c)}) }
+
+cents-in fn (p: Price): Int { p.cents }
+
+test-an-arrow-from-a-declared-type
+meta ["test"] fn () {
+    assert-eq(4, cents-in(Cents(4)), "the arrow runs at the call")
+}
+
+// -- Pipe stages --
+
+test-a-function-as-a-pipe-stage
+meta ["test"] fn () {
+    assert-eq(4, 1 |> (x) { add(x, 1) } |> add(2), "a lambda, then a call")
+    assert-eq(3, 1 |> inc |> inc, "functions by name")
+}

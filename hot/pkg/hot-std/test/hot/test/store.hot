@@ -167,6 +167,18 @@ meta ["test"] fn () {
     assert-eq("c", get(sliced, 1).key, "slice ends at correct position")
 }
 
+test-slice-positions-before-the-start
+meta ["test"] fn () {
+    s ::store/Map({name: "test-slice-before-start"})
+    ::store/merge(s, {"a": 1, "b": 2, "c": 3})
+    keys-of (entries) { map(entries, (e) { e.key }) }
+    assert-eq(["a", "b", "c"], keys-of(::store/slice(s, -2)), "a start before the start is the start")
+    assert-eq(["a", "b"], keys-of(::store/slice(s, -5, 2)), "and the end still counts from 0")
+    assert-eq([], keys-of(::store/slice(s, 0, -1)), "an end before the start returns nothing")
+    assert-eq([], keys-of(::store/slice(s, 2, 1)), "as does an end before `start`")
+    assert-eq(["c"], keys-of(::store/slice(s, 2, 99)), "an end past the end is the end")
+}
+
 test-filter
 meta ["test"] fn () {
     s ::store/Map({name: "test-filter"})

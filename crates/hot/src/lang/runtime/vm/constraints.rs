@@ -538,6 +538,22 @@ impl VirtualMachine {
             return Ok(if test { Val::Bool(true) } else { value });
         }
         let mut path = Vec::new();
+        // A function or a binding declared with a type may give an Ok of it,
+        // which reads as what it holds. The type may also name `Result`, so
+        // the Ok itself is tried first.
+        if !test && value.is_ok() && matches!(boundary.kind.as_str(), "return" | "binding") {
+            if let Ok(checked) = self.check_value_as(value.clone(), &type_spec, &mut path, false)? {
+                return Ok(checked);
+            }
+            path.clear();
+            let held = value.unwrap_ok().cloned().unwrap_or(Val::Null);
+            return Ok(
+                match self.check_value_as(held, &type_spec, &mut path, false)? {
+                    Ok(checked) => with_payload(&value, checked),
+                    Err(failure) => self.constraint_error(&failure, &boundary),
+                },
+            );
+        }
         Ok(
             match self.check_value_as(value, &type_spec, &mut path, test)? {
                 Ok(checked) => {
@@ -1426,6 +1442,10 @@ impl VirtualMachine {
             let Some(written) = path_step(&current, key) else {
                 continue;
             };
+            // An Err held as a value is no failed check, and has no fields.
+            if written.is_err() {
+                continue;
+            }
             let mut checked = self.check_merged_within(written.clone(), patch_value)?;
             if checked.is_err() {
                 return Ok(checked);
@@ -1470,6 +1490,7 @@ impl VirtualMachine {
         let mut current = value;
         if let Some((key, rest)) = path.split_first()
             && let Some(next) = path_step(&current, key)
+            && !next.is_err()
         {
             let checked = self.check_on_path(next.clone(), rest, boundary)?;
             if checked.is_err() {
@@ -1520,7 +1541,12 @@ impl VirtualMachine {
             }
             _ => None,
         };
-        if let Some(held) = wrapper_payload
+        // An Err held as a value is no failed check: it stays as it is.
+        let holds_values =
+            |child: &Val| matches!(child, Val::Map(_) | Val::Vec(_)) && !child.is_err();
+        if wrapper_payload.is_some_and(Val::is_err) {
+            // Nothing in it to check.
+        } else if let Some(held) = wrapper_payload
             && Self::wrapper_type_name(held).is_some()
         {
             // A tagged wrapper directly holding another typed value (such as a
@@ -1539,7 +1565,7 @@ impl VirtualMachine {
             match held {
                 Val::Map(entries) => {
                     for (key, child) in entries.iter() {
-                        if !matches!(child, Val::Map(_) | Val::Vec(_)) {
+                        if !holds_values(child) {
                             continue;
                         }
                         let checked = self.check_within(child.clone(), boundary)?;
@@ -1553,7 +1579,7 @@ impl VirtualMachine {
                 }
                 Val::Vec(items) => {
                     for (index, child) in items.iter().enumerate() {
-                        if !matches!(child, Val::Map(_) | Val::Vec(_)) {
+                        if !holds_values(child) {
                             continue;
                         }
                         let checked = self.check_within(child.clone(), boundary)?;
@@ -2161,7 +2187,13 @@ impl VirtualMachine {
                     _ => Val::Null,
                 };
                 path.push(field.clone());
-                let result = self.check_value(field_value.clone(), field_spec, path)?;
+                let mut result = self.check_value(field_value.clone(), field_spec, path)?;
+                // A field that doesn't hold a Result takes an Ok by its value,
+                // as a parameter does.
+                if result.is_err() && field_value.is_ok() {
+                    let held = self.unwrap_result_if_ok(&field_value)?;
+                    result = self.check_value(held, field_spec, path)?;
+                }
                 path.pop();
                 match result {
                     Ok(checked) => {

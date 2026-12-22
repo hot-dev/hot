@@ -202,7 +202,6 @@ result fetch-user(id)
 match result {
     Result.Ok => { render-profile(result) }
     Result.Err => { render-error-page(result) }
-    _ => { render-error-page(result) }
 }
 ```
 
