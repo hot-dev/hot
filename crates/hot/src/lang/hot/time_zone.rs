@@ -1,163 +1,25 @@
-//! Hot's time zone provider.
+//! Hot's time zone provider: the IANA data `timezone_provider` compiles in.
 //!
-//! `timezone_provider` 0.2.6 answers "which instants read as this wall
-//! time?" from a week-of-month figure that is off by one on the 7th,
-//! 14th, 21st and 28th. On those days, near a daylight-saving change,
-//! it reports the wrong offset, misses the second reading of a repeated
-//! hour, or misses a skipped one. Its answer to "what is the offset at
-//! this instant?" works from exact transition instants and is right.
-//!
-//! This provider answers the first question from the second: a wall
-//! time reads as an instant when the zone's offset at that instant
-//! gives the wall time back. Everything else goes straight to the
-//! compiled data.
-//!
-//! `temporal_rs` is built without its `compiled_data` feature so that
-//! each call has to name a provider, and this is the only one Hot has.
+//! `temporal` is built without its `compiled_data` feature so that each
+//! call has to name a provider, and this is the only one Hot has. The
+//! tests check it against zone rules written out by hand, because
+//! `timezone_provider` 0.2.6 read some wall times near a daylight-saving
+//! change wrongly.
 
-use std::borrow::Cow;
 use std::sync::LazyLock;
 
-use timezone_provider::TimeZoneProviderError;
-use timezone_provider::epoch_nanoseconds::EpochNanoseconds;
-use timezone_provider::provider::{
-    CandidateEpochNanoseconds, EpochNanosecondsAndOffset, GapEntryOffsets, IsoDateTime, TimeZoneId,
-    TimeZoneProvider, TransitionDirection, UtcOffsetSeconds,
-};
 use timezone_provider::tzif::CompiledTzdbProvider;
 
-type ProviderResult<T> = Result<T, TimeZoneProviderError>;
-
-const NS_PER_SECOND: i128 = 1_000_000_000;
-const SECONDS_PER_DAY: i128 = 86_400;
-
-/// The provider every `temporal_rs` call in Hot uses.
-pub(crate) static TZ: LazyLock<HotTimeZoneProvider> = LazyLock::new(HotTimeZoneProvider::default);
-
-#[derive(Default)]
-pub(crate) struct HotTimeZoneProvider {
-    compiled: CompiledTzdbProvider,
-}
-
-impl HotTimeZoneProvider {
-    fn offset_at(&self, id: TimeZoneId, epoch_seconds: i128) -> ProviderResult<UtcOffsetSeconds> {
-        self.compiled
-            .transition_nanoseconds_for_utc_epoch_nanoseconds(id, epoch_seconds * NS_PER_SECOND)
-    }
-
-    /// The first second at which the offset is no longer `before`,
-    /// given that it is `before` at `low` and something else at `high`.
-    fn offset_change_between(
-        &self,
-        id: TimeZoneId,
-        before: UtcOffsetSeconds,
-        mut low: i128,
-        mut high: i128,
-    ) -> ProviderResult<i128> {
-        while high - low > 1 {
-            let middle = low + (high - low) / 2;
-            if self.offset_at(id, middle)? == before {
-                low = middle;
-            } else {
-                high = middle;
-            }
-        }
-        Ok(high)
-    }
-}
-
-impl TimeZoneProvider for HotTimeZoneProvider {
-    fn get(&self, ident: &[u8]) -> ProviderResult<TimeZoneId> {
-        self.compiled.get(ident)
-    }
-
-    fn identifier(&self, id: TimeZoneId) -> ProviderResult<Cow<'_, str>> {
-        self.compiled.identifier(id)
-    }
-
-    fn canonicalized(&self, id: TimeZoneId) -> ProviderResult<TimeZoneId> {
-        self.compiled.canonicalized(id)
-    }
-
-    fn candidate_nanoseconds_for_local_epoch_nanoseconds(
-        &self,
-        id: TimeZoneId,
-        local_datetime: IsoDateTime,
-    ) -> ProviderResult<CandidateEpochNanoseconds> {
-        let compiled = self
-            .compiled
-            .candidate_nanoseconds_for_local_epoch_nanoseconds(id, local_datetime)?;
-        let local_ns = local_datetime.as_nanoseconds().0;
-        let local_seconds = local_ns.div_euclid(NS_PER_SECOND);
-
-        // The offsets a day either side bracket the wall time: no zone
-        // is more than a day from UTC. The compiled answer adds its own
-        // offsets, which covers a zone that changed twice in that span.
-        let day_before = local_seconds - SECONDS_PER_DAY;
-        let day_after = local_seconds + SECONDS_PER_DAY + 1;
-        let before = self.offset_at(id, day_before)?;
-        let after = self.offset_at(id, day_after)?;
-        let mut offsets = vec![before, after];
-        offsets.extend(compiled.as_slice().iter().map(|candidate| candidate.offset));
-
-        let mut readings: Vec<EpochNanosecondsAndOffset> = Vec::with_capacity(2);
-        for offset in offsets {
-            if readings.iter().any(|reading| reading.offset == offset) {
-                continue;
-            }
-            let ns = local_ns - i128::from(offset.0) * NS_PER_SECOND;
-            let at_instant = self
-                .compiled
-                .transition_nanoseconds_for_utc_epoch_nanoseconds(id, ns)?;
-            if at_instant == offset {
-                readings.push(EpochNanosecondsAndOffset {
-                    ns: EpochNanoseconds(ns),
-                    offset,
-                });
-            }
-        }
-        readings.sort_by_key(|reading| reading.ns.0);
-
-        Ok(match readings.as_slice() {
-            [] if before == after => compiled,
-            [] => {
-                let change = self.offset_change_between(id, before, day_before, day_after)?;
-                CandidateEpochNanoseconds::Zero(GapEntryOffsets {
-                    offset_before: before,
-                    offset_after: after,
-                    transition_epoch: EpochNanoseconds(change * NS_PER_SECOND),
-                })
-            }
-            [only] => CandidateEpochNanoseconds::One(*only),
-            [first, .., last] => CandidateEpochNanoseconds::Two([*first, *last]),
-        })
-    }
-
-    fn transition_nanoseconds_for_utc_epoch_nanoseconds(
-        &self,
-        id: TimeZoneId,
-        epoch_nanoseconds: i128,
-    ) -> ProviderResult<UtcOffsetSeconds> {
-        self.compiled
-            .transition_nanoseconds_for_utc_epoch_nanoseconds(id, epoch_nanoseconds)
-    }
-
-    fn get_time_zone_transition(
-        &self,
-        id: TimeZoneId,
-        epoch_nanoseconds: i128,
-        direction: TransitionDirection,
-    ) -> ProviderResult<Option<EpochNanoseconds>> {
-        self.compiled
-            .get_time_zone_transition(id, epoch_nanoseconds, direction)
-    }
-}
+/// The provider every `temporal` call in Hot uses.
+pub(crate) static TZ: LazyLock<CompiledTzdbProvider> = LazyLock::new(CompiledTzdbProvider::default);
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use chrono::{DateTime, Datelike, NaiveDate, Timelike, Weekday};
+    use timezone_provider::provider::{CandidateEpochNanoseconds, IsoDateTime, TimeZoneProvider};
 
+    const NS_PER_SECOND: i128 = 1_000_000_000;
     const HOUR: i64 = 3_600;
     const DAY: i64 = 86_400;
 
@@ -384,10 +246,10 @@ mod tests {
         }
     }
 
-    /// The days the compiled data got wrong: the 7th, 14th, 21st and
+    /// The days `timezone_provider` 0.2.6 got wrong: the 7th, 14th, 21st and
     /// 28th, near a change.
     #[test]
-    fn the_days_the_compiled_data_got_wrong() {
+    fn the_days_timezone_provider_0_2_got_wrong() {
         // 7 March 2028 is the Tuesday before the change on the 12th.
         assert_eq!(
             readings(&candidates("America/New_York", at_utc(2028, 3, 7, 9, 0))),
@@ -410,40 +272,17 @@ mod tests {
         );
     }
 
-    /// A canary. When this fails, `timezone_provider` has the fix
-    /// (boa-dev/temporal#761) and this provider may have had its day:
-    /// check the skipped-hour instant too before removing it.
+    /// The skipped hour's change is given as the instant it happens.
     #[test]
-    fn the_compiled_data_is_still_wrong() {
-        let id = TZ.get(b"America/New_York").unwrap();
-        let compiled = TZ
-            .compiled
-            .candidate_nanoseconds_for_local_epoch_nanoseconds(
-                id,
-                wall_time(at_utc(2028, 3, 7, 9, 0)),
-            )
-            .unwrap();
-        assert_eq!(
-            readings(&compiled),
-            vec![(at_utc(2028, 3, 7, 13, 0), -4 * HOUR)],
-            "timezone_provider reads 7 March 2028 correctly now"
-        );
-
+    fn a_skipped_hour_names_the_instant_of_the_change() {
         // 12 March 2028, 02:30: skipped. The change is at 07:00 UTC.
-        let skipped = TZ
-            .compiled
-            .candidate_nanoseconds_for_local_epoch_nanoseconds(
-                id,
-                wall_time(at_utc(2028, 3, 12, 2, 30)),
-            )
-            .unwrap();
+        let skipped = candidates("America/New_York", at_utc(2028, 3, 12, 2, 30));
         let CandidateEpochNanoseconds::Zero(gap) = skipped else {
             panic!("02:30 on 12 March 2028 was skipped: {skipped:?}");
         };
-        assert_ne!(
+        assert_eq!(
             gap.transition_epoch.0,
-            i128::from(at_utc(2028, 3, 12, 7, 0)) * NS_PER_SECOND,
-            "timezone_provider gives the instant of a skipped hour's change now"
+            i128::from(at_utc(2028, 3, 12, 7, 0)) * NS_PER_SECOND
         );
     }
 

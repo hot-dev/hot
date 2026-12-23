@@ -2761,6 +2761,42 @@ mod tests {
     }
 
     #[test]
+    fn test_parse_cron_croner_5_1_rejects_misread_syntax() {
+        use chrono::{Datelike, TimeZone};
+
+        // croner 5.0 dropped an empty list entry, text after `W`, and a name
+        // joined to a digit or another name, so these ran at times nobody
+        // wrote, or never.
+        for rejected in [
+            "0 0 5, * *",
+            "0 0 1,,15 * *",
+            "0 , * * *",
+            "0 0 15W5 * *",
+            "0 0 * * SUN6",
+            "0 0 1 JANFEB *",
+            "@reboot",
+        ] {
+            assert!(parse_cron(rejected).is_err(), "{rejected}");
+        }
+        for valid in [
+            "0 0 5,6 * *",
+            "0 0 15W * *",
+            "0 0 LW * *",
+            "0 0 * * MON-FRI/2",
+            "0 0 1 JAN,FEB *",
+            "@midnight",
+        ] {
+            assert!(parse_cron(valid).is_ok(), "{valid}");
+        }
+
+        // A step in the year field counts from year 0: even years.
+        let cron = parse_cron("0 0 0 1 1 * */2").unwrap();
+        let start = Utc.with_ymd_and_hms(2026, 6, 1, 0, 0, 0).unwrap();
+        let next = cron.find_next_occurrence(&start, false).unwrap();
+        assert_eq!(next.year(), 2028);
+    }
+
+    #[test]
     fn test_english_to_cron_conversion() {
         println!("\n=== Testing English-to-Cron Conversion ===");
 

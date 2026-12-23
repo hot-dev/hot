@@ -10,11 +10,11 @@ use crate::validate_args;
 use chrono::{Datelike, TimeZone, Timelike};
 use std::str::FromStr;
 use std::time::{SystemTime, UNIX_EPOCH};
-use temporal_rs::Calendar as TemporalCalendar;
-use temporal_rs::Duration as TemporalDuration;
-use temporal_rs::TimeZone as TemporalTimeZone;
-use temporal_rs::ZonedDateTime as TemporalZonedDateTime;
-use temporal_rs::options::{Disambiguation, OffsetDisambiguation};
+use temporal::Calendar as TemporalCalendar;
+use temporal::Duration as TemporalDuration;
+use temporal::TimeZone as TemporalTimeZone;
+use temporal::ZonedDateTime as TemporalZonedDateTime;
+use temporal::options::{Disambiguation, OffsetDisambiguation};
 
 // Helper function to create a temporal object as a Hot type map.
 fn create_temporal_map(type_name: &str, data: ValIndexMap) -> Val {
@@ -374,7 +374,7 @@ pub fn second(args: &[Val]) -> HotResult<Val> {
 }
 
 // ---------------------------------------------------------------------------
-// Conversion helpers: Hot Val maps <-> temporal_rs types
+// Conversion helpers: Hot Val maps <-> temporal types
 // ---------------------------------------------------------------------------
 
 /// Extract an integer field from a map, defaulting to 0.
@@ -386,9 +386,9 @@ fn get_int_field(m: &ValIndexMap, key: &str) -> i64 {
     }
 }
 
-/// Convert a Hot Val temporal map to a temporal_rs::PlainDateTime.
+/// Convert a Hot Val temporal map to a temporal::PlainDateTime.
 /// Works for both PlainDateTime and PlainDate maps (PlainDate gets midnight time).
-fn val_to_plain_datetime(val: &Val) -> Result<temporal_rs::PlainDateTime, String> {
+fn val_to_plain_datetime(val: &Val) -> Result<temporal::PlainDateTime, String> {
     let m = match val {
         Val::Map(m) => m,
         _ => return Err("expected a temporal value (PlainDateTime or PlainDate)".to_string()),
@@ -404,7 +404,7 @@ fn val_to_plain_datetime(val: &Val) -> Result<temporal_rs::PlainDateTime, String
     let microsecond = get_int_field(m, "microsecond") as u16;
     let nanosecond = get_int_field(m, "nanosecond") as u16;
 
-    temporal_rs::PlainDateTime::try_new_iso(
+    temporal::PlainDateTime::try_new_iso(
         year,
         month,
         day,
@@ -418,7 +418,7 @@ fn val_to_plain_datetime(val: &Val) -> Result<temporal_rs::PlainDateTime, String
     .map_err(|e| format!("invalid date/time: {}", e))
 }
 
-/// Convert a Hot Duration map to a temporal_rs::Duration.
+/// Convert a Hot Duration map to a temporal::Duration.
 pub(crate) fn val_to_duration(val: &Val) -> Result<TemporalDuration, String> {
     let m = match val {
         Val::Map(m) => m,
@@ -440,7 +440,7 @@ pub(crate) fn val_to_duration(val: &Val) -> Result<TemporalDuration, String> {
     .map_err(|e| format!("invalid duration: {}", e))
 }
 
-/// Convert a temporal_rs::Duration to a Hot Duration map.
+/// Convert a temporal::Duration to a Hot Duration map.
 fn duration_to_val(d: &TemporalDuration) -> Val {
     let mut m = ValIndexMap::default();
     m.insert(Val::from("$type"), Val::from("::hot::time/Duration"));
@@ -459,8 +459,8 @@ fn duration_to_val(d: &TemporalDuration) -> Val {
     Val::map(m)
 }
 
-/// Convert a temporal_rs::PlainDateTime back into a Hot PlainDateTime map.
-fn plain_datetime_to_val(dt: &temporal_rs::PlainDateTime) -> Val {
+/// Convert a temporal::PlainDateTime back into a Hot PlainDateTime map.
+fn plain_datetime_to_val(dt: &temporal::PlainDateTime) -> Val {
     let mut data = ValIndexMap::default();
     data.insert(Val::from("year"), Val::Int(dt.year() as i64));
     data.insert(Val::from("month"), Val::Int(dt.month() as i64));
@@ -478,8 +478,8 @@ fn plain_datetime_to_val(dt: &temporal_rs::PlainDateTime) -> Val {
     create_temporal_map("PlainDateTime", data)
 }
 
-/// Convert a temporal_rs::PlainDate into a Hot PlainDate map.
-fn plain_date_to_val(date: &temporal_rs::PlainDate) -> Val {
+/// Convert a temporal::PlainDate into a Hot PlainDate map.
+fn plain_date_to_val(date: &temporal::PlainDate) -> Val {
     let mut data = ValIndexMap::default();
     data.insert(Val::from("year"), Val::Int(date.year() as i64));
     data.insert(Val::from("month"), Val::Int(date.month() as i64));
@@ -491,8 +491,8 @@ fn plain_date_to_val(date: &temporal_rs::PlainDate) -> Val {
     create_temporal_map("PlainDate", data)
 }
 
-/// Convert a temporal_rs::PlainTime into a Hot PlainTime map.
-fn plain_time_to_val(time: &temporal_rs::PlainTime) -> Val {
+/// Convert a temporal::PlainTime into a Hot PlainTime map.
+fn plain_time_to_val(time: &temporal::PlainTime) -> Val {
     let mut data = ValIndexMap::default();
     data.insert(Val::from("hour"), Val::Int(time.hour() as i64));
     data.insert(Val::from("minute"), Val::Int(time.minute() as i64));
@@ -748,7 +748,7 @@ pub fn parse_plain_date(args: &[Val]) -> HotResult<Val> {
         ));
     }
     match &args[0] {
-        Val::Str(s) => match temporal_rs::PlainDate::from_str(s) {
+        Val::Str(s) => match temporal::PlainDate::from_str(s) {
             Ok(value) => HotResult::Ok(plain_date_to_val(&value)),
             Err(e) => HotResult::Err(Val::from(format!("Failed to parse PlainDate: {}", e))),
         },
@@ -767,7 +767,7 @@ pub fn parse_plain_time(args: &[Val]) -> HotResult<Val> {
         ));
     }
     match &args[0] {
-        Val::Str(s) => match temporal_rs::PlainTime::from_str(s) {
+        Val::Str(s) => match temporal::PlainTime::from_str(s) {
             Ok(value) => HotResult::Ok(plain_time_to_val(&value)),
             Err(e) => HotResult::Err(Val::from(format!("Failed to parse PlainTime: {}", e))),
         },
@@ -786,7 +786,7 @@ pub fn parse_plain_date_time(args: &[Val]) -> HotResult<Val> {
         ));
     }
     match &args[0] {
-        Val::Str(s) => match temporal_rs::PlainDateTime::from_str(s) {
+        Val::Str(s) => match temporal::PlainDateTime::from_str(s) {
             Ok(value) => HotResult::Ok(plain_datetime_to_val(&value)),
             Err(e) => HotResult::Err(Val::from(format!("Failed to parse PlainDateTime: {}", e))),
         },
@@ -835,7 +835,7 @@ pub fn now_plain_date_time(_args: &[Val]) -> HotResult<Val> {
 /// A Hot error unless `year`, `month` and `day` name a real ISO date.
 fn check_iso_date(year: i64, month: i64, day: i64) -> Result<(), Val> {
     let valid = match (i32::try_from(year), u8::try_from(month), u8::try_from(day)) {
-        (Ok(y), Ok(m), Ok(d)) => temporal_rs::PlainDate::try_new_iso(y, m, d).is_ok(),
+        (Ok(y), Ok(m), Ok(d)) => temporal::PlainDate::try_new_iso(y, m, d).is_ok(),
         _ => false,
     };
     if valid {
@@ -854,7 +854,7 @@ fn check_iso_time(hour: i64, minute: i64, second: i64) -> Result<(), Val> {
         u8::try_from(minute),
         u8::try_from(second),
     ) {
-        (Ok(h), Ok(m), Ok(s)) => temporal_rs::PlainTime::try_new(h, m, s, 0, 0, 0).is_ok(),
+        (Ok(h), Ok(m), Ok(s)) => temporal::PlainTime::try_new(h, m, s, 0, 0, 0).is_ok(),
         _ => false,
     };
     if valid {
@@ -1001,7 +1001,7 @@ pub fn duration_constructor(args: &[Val]) -> HotResult<Val> {
             HotResult::Ok(Val::map(m))
         }
         Val::Str(s) => {
-            // Parse ISO 8601 duration string using temporal_rs
+            // Parse ISO 8601 duration string using temporal
             match TemporalDuration::from_str(s) {
                 Ok(d) => {
                     let mut m = ValIndexMap::default();
@@ -1081,11 +1081,11 @@ pub fn parse(args: &[Val]) -> HotResult<Val> {
     // PlainTime parses a date-time string by dropping the other part, and
     // PlainDateTime parses a date alone as midnight.
     match (
-        temporal_rs::PlainDate::from_str(input),
-        temporal_rs::PlainTime::from_str(input),
+        temporal::PlainDate::from_str(input),
+        temporal::PlainTime::from_str(input),
     ) {
         (Ok(_), Ok(_)) => {
-            if let Ok(datetime) = temporal_rs::PlainDateTime::from_str(input) {
+            if let Ok(datetime) = temporal::PlainDateTime::from_str(input) {
                 return HotResult::Ok(plain_datetime_to_val(&datetime));
             }
         }
@@ -1601,7 +1601,7 @@ pub fn plain_date_time(args: &[Val]) -> HotResult<Val> {
 // ZonedDateTime
 // ---------------------------------------------------------------------------
 
-/// Convert a temporal_rs::ZonedDateTime to a Hot ZonedDateTime Val map.
+/// Convert a temporal::ZonedDateTime to a Hot ZonedDateTime Val map.
 fn zoned_datetime_to_val(zdt: &TemporalZonedDateTime) -> Val {
     let mut data = ValIndexMap::default();
     data.insert(Val::from("$type"), Val::from("::hot::time/ZonedDateTime"));
