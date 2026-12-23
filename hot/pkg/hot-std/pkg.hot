@@ -2,8 +2,8 @@
 
 hot.pkg.hot-std {
   name: "hot.dev/hot-std",
-  version: "3.0.28",
-  hot-min-version: "3.0.28",
+  version: "3.0.29",
+  hot-min-version: "3.0.29",
   description: "The Hot Standard Library",
   author: "Hot Dev",
   email: "hi@hot.dev",

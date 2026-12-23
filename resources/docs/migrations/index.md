@@ -36,6 +36,20 @@ $env:HOT_VERSION = "2.3.0"; irm https://get.hot.dev/install.ps1 | iex
 
 Pinned installs are useful when you need to finish database migrations with an older release line before moving to a newer major version.
 
+## Upgrading from Hot 3.0.28 to 3.0.29 {#upgrading-from-3-0-28-to-3-0-29}
+
+**No database migrations.** 3.0.29 runs on a 3.0.28 database as is. Replace the binaries and restart.
+
+The [3.0.29 release notes](https://github.com/hot-dev/hot/releases/tag/v3.0.29) list every change.
+
+**What to check in your code:**
+
+- **Code that catches a request error and carries on.** When the error came from the run's own time limit, the run could still be recorded as succeeded. It now fails with `Run timed out after N seconds`, and its `retry` policy applies. If such a run needs longer, raise its `timeout`.
+
+**What to check in your pipelines:**
+
+- **`hot check --check.deny-warnings`** also counts context variables set in the database in `hot.db.uri`. It only reads that database, and works without one.
+
 ## Upgrading from Hot 3.0.27 to 3.0.28 {#upgrading-from-3-0-27-to-3-0-28}
 
 **No database migrations.** 3.0.28 runs on a 3.0.27 database as is. Replace the binaries and restart.
