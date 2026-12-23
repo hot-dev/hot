@@ -26,8 +26,11 @@ pub struct Workspace {
     /// Absolute source and test paths of the project.
     pub src_paths: Vec<String>,
     pub test_paths: Vec<String>,
-    /// Context keys `hot/ctx.hot` sets, for `missing-context` warnings.
+    /// Context keys `hot/ctx.hot` sets, for `missing-context` warnings. The
+    /// project's database may set more.
     pub ctx_keys: Option<AHashSet<String>>,
+    /// The configuration that finds the project's database.
+    pub db_conf: Val,
 }
 
 impl Workspace {
@@ -42,6 +45,7 @@ impl Workspace {
             src_paths: Vec::new(),
             test_paths: Vec::new(),
             ctx_keys: Some(AHashSet::new()),
+            db_conf: Val::map_empty(),
         }
     }
 
@@ -91,6 +95,7 @@ impl Workspace {
         Self {
             root,
             has_conf,
+            db_conf: database_conf(&conf),
             conf,
             conf_error,
             project_name,
@@ -175,6 +180,18 @@ fn resolve_conf(mut conf: Val, in_project: bool) -> Val {
     let queue = conf.get("queue").unwrap_or_else(Val::map_empty);
     conf = conf.set("queue", hot::queue::get_resolved_conf(queue, in_project));
     conf
+}
+
+/// `conf` with the CLI's defaults for the database and the profile that
+/// selects an environment in it, and the `HOT_DB_URI` override.
+fn database_conf(conf: &Val) -> Val {
+    let defaults = hot::profile::get_resolved_conf(Val::map_empty())
+        .set("db", hot::db::get_resolved_conf(Val::map_empty()));
+    let conf = defaults.merge(conf);
+    match hot::environment::read_optional("HOT_DB_URI") {
+        Ok(Some(uri)) => conf.set("db.uri", Val::from(uri)),
+        _ => conf,
+    }
 }
 
 /// Run Hot code for configuration with stdout captured: stdout is the LSP

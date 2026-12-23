@@ -1296,3 +1296,128 @@ async fn semantic_tokens() {
 
     client.shutdown().await;
 }
+
+const NEEDS_KEYS: &str = r#"::app::keys ns
+
+read-keys
+meta {ctx: {
+  "file.key": {required: true},
+  "stored.key": {required: true},
+  "later.key": {required: true}
+}}
+fn (): Str { "unused" }
+"#;
+
+/// A project whose code needs three context keys, and its database's URI.
+fn project_that_needs_keys(root: &Path) -> (PathBuf, String) {
+    let db_uri = format!("sqlite:{}", root.join("keys.db").display());
+    write(
+        root,
+        "hot.hot",
+        &format!("{HOT_HOT}hot.db.uri \"{}\"\n", db_uri.replace('\\', "/")),
+    );
+    write(
+        root,
+        "hot/ctx.hot",
+        "::hot::ctx/set({\"file.key\": \"x\"})\n",
+    );
+    (write(root, "hot/src/keys.hot", NEEDS_KEYS), db_uri)
+}
+
+/// The keys `missing-context` warnings name.
+fn missing_keys(diagnostics: &[Value]) -> Vec<String> {
+    diagnostics
+        .iter()
+        .filter(|d| d["code"] == "missing-context")
+        .map(|d| {
+            let message = d["message"].as_str().unwrap();
+            message.split('\'').nth(1).unwrap().to_string()
+        })
+        .collect()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn context_keys_set_in_the_database_are_not_missing() {
+    use hot::db::{Context, DatabaseScope, Env, Project};
+    let dir = tempfile::tempdir().unwrap();
+    let root = std::fs::canonicalize(dir.path()).unwrap();
+    let (file, db_uri) = project_that_needs_keys(&root);
+    let conf = hot::val!({"db": {"uri": db_uri}});
+    hot::db::run_migrations(&conf).await.unwrap();
+    let db = hot::db::create_db_pool(&conf).await.unwrap();
+    let (org_id, user_id, _) = hot::db::insert_default_data(&db).await.unwrap();
+    let env_id = Env::get_default_env_by_org(&db, &org_id)
+        .await
+        .unwrap()
+        .env_id;
+    let db = db.with_scope(DatabaseScope::Environment { org_id, env_id });
+    let project =
+        Project::insert_or_get_project(&db, &uuid::Uuid::now_v7(), &env_id, "app", &user_id)
+            .await
+            .unwrap();
+    let set = async |key: &str| {
+        let id = uuid::Uuid::now_v7();
+        Context::insert_project(
+            &db,
+            &id,
+            &project.project_id,
+            key,
+            "encrypted",
+            None,
+            &user_id,
+        )
+        .await
+        .unwrap();
+        id
+    };
+    set("stored.key").await;
+
+    let mut client = Client::start(&root).await;
+    let since = client.mark();
+    client.open(&file, NEEDS_KEYS).await;
+    client
+        .diagnostics(&file, since, |d| missing_keys(d) == ["later.key"])
+        .await;
+    // A key that is set was never called missing, not even at first.
+    for published in client.publishes(&file, 0) {
+        let missing = missing_keys(&published);
+        assert!(
+            missing.is_empty() || missing == ["later.key"],
+            "{missing:?}"
+        );
+    }
+
+    // Setting the key clears the warning with no edit in the editor.
+    let since = client.mark();
+    let later = set("later.key").await;
+    client.diagnostics(&file, since, |d| d.is_empty()).await;
+
+    // Deleting it brings the warning back after the next edit.
+    Context::delete(&db, &later).await.unwrap();
+    let since = client.mark();
+    client
+        .change(&file, 2, &format!("{NEEDS_KEYS}\n// edited\n"))
+        .await;
+    client
+        .diagnostics(&file, since, |d| missing_keys(d) == ["later.key"])
+        .await;
+    client.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn context_keys_are_missing_without_a_database() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = std::fs::canonicalize(dir.path()).unwrap();
+    let (file, _) = project_that_needs_keys(&root);
+    let mut client = Client::start(&root).await;
+    let since = client.mark();
+    client.open(&file, NEEDS_KEYS).await;
+    let diagnostics = client
+        .diagnostics(&file, since, |d| !missing_keys(d).is_empty())
+        .await;
+    let mut missing = missing_keys(&diagnostics);
+    missing.sort();
+    assert_eq!(missing, ["later.key", "stored.key"]);
+    assert!(!root.join("keys.db").exists());
+    client.shutdown().await;
+}

@@ -2981,6 +2981,45 @@ pub async fn load_available_ctx_keys(
     Ok(available_keys)
 }
 
+/// How long a check waits for a database server before it goes on without it.
+const CTX_KEY_LOOKUP_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(3);
+
+/// The context keys the configured database holds for `project_name`, for a
+/// check that wants to know what is set. It never creates or changes the
+/// database.
+pub async fn ctx_keys_in_database(
+    conf: &crate::val::Val,
+    project_name: &str,
+) -> Result<AHashSet<String>, String> {
+    use tracing::instrument::WithSubscriber;
+    let lookup = async {
+        let db = crate::db::open_db_for_reading(conf)
+            .await
+            .map_err(|e| e.to_string())?;
+        let (_, env_id, org_id) = crate::profile::resolve_cli_identity(&db, conf).await?;
+        let db = db.with_scope(crate::db::DatabaseScope::Environment { org_id, env_id });
+        let project = crate::db::Project::get_project_by_env_and_name(&db, &env_id, project_name)
+            .await
+            .map_err(|e| e.to_string())?;
+        let encryption =
+            crate::context_encryption::ContextEncryption::from_env_or_existing_dev_key();
+        load_available_ctx_keys(
+            &db,
+            &env_id,
+            project.as_ref().map(|project| &project.project_id),
+            &org_id,
+            encryption.ok().as_ref(),
+        )
+        .await
+    };
+    // A check works without a database, so what opening one logs when it
+    // fails stays out of the check's output.
+    tokio::time::timeout(CTX_KEY_LOOKUP_TIMEOUT, lookup)
+        .with_subscriber(tracing::subscriber::NoSubscriber::default())
+        .await
+        .unwrap_or_else(|_| Err("the database did not answer in time".to_string()))
+}
+
 /// Where the reader of a missing-context message can set the variables.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CtxSetIn {

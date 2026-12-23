@@ -867,6 +867,7 @@ pub async fn create_db_pool(conf: &Val) -> Result<DatabasePool, DatabaseError> {
 /// Opens the configured database to look something up and leaves it as it is.
 /// A SQLite file that isn't there is an error, not a new database.
 pub async fn open_db_for_reading(conf: &Val) -> Result<DatabasePool, DatabaseError> {
+    use sqlx::{ConnectOptions, Connection};
     use std::str::FromStr;
     let uri = get_db_uri_from_conf(conf);
     match DatabaseType::from_uri(&uri)? {
@@ -880,7 +881,17 @@ pub async fn open_db_for_reading(conf: &Val) -> Result<DatabasePool, DatabaseErr
                 .await?;
             Ok(DatabasePool::Sqlite(db))
         }
-        DatabaseType::Postgres => create_db_pool(conf).await,
+        DatabaseType::Postgres => {
+            // A pool retries a refused connection until its timeout. One
+            // connection of our own finds a server that is down at once.
+            ensure_tls_provider();
+            sqlx::postgres::PgConnectOptions::from_str(&uri)?
+                .connect()
+                .await?
+                .close()
+                .await?;
+            create_db_pool(conf).await
+        }
     }
 }
 

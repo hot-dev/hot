@@ -23,10 +23,18 @@ pub struct Input {
     pub workspace: Arc<Workspace>,
     /// Open `.hot` documents: canonical path and text.
     pub open: Vec<(PathBuf, String)>,
+    /// Context keys the project's database sets. `None` until it was asked:
+    /// then no `missing-context` warnings are reported.
+    pub database_keys: Option<Arc<AHashSet<String>>>,
 }
 
 /// What one analysis found.
 pub struct Output {
+    /// Whether the project needs a context key that `hot/ctx.hot` doesn't
+    /// set, so the database is worth asking.
+    pub needs_database_keys: bool,
+    /// Whether `missing-context` warnings are reported.
+    pub reports_missing_context: bool,
     /// Diagnostics by canonical file path. Files without problems are absent.
     pub by_file: AHashMap<PathBuf, Vec<Diagnostic>>,
     /// Errors that belong to no file, for a window message.
@@ -194,6 +202,8 @@ pub fn run(input: Input) -> Output {
     // Nothing to check: no project, and no file open.
     if !workspace.has_conf && input.open.is_empty() {
         return Output {
+            needs_database_keys: false,
+            reports_missing_context: false,
             by_file: AHashMap::new(),
             messages: Vec::new(),
             index: None,
@@ -230,7 +240,7 @@ pub fn run(input: Input) -> Output {
     } else {
         (Vec::new(), Vec::new(), None)
     };
-    let check = hot::lang::engine::Engine::check_sources_pipeline_diagnostics_with_overlays(
+    let mut check = hot::lang::engine::Engine::check_sources_pipeline_diagnostics_with_overlays(
         &src_paths,
         &test_paths,
         Some(&workspace.conf),
@@ -238,6 +248,15 @@ pub fn run(input: Input) -> Output {
         workspace.ctx_keys.as_ref(),
         &overlays,
     );
+    let needs_database_keys = check.diagnostics.has_missing_context();
+    // A key counts as set until the database was asked about it.
+    check.diagnostics.drop_missing_context(|key| {
+        input
+            .database_keys
+            .as_ref()
+            .is_none_or(|keys| keys.contains(key))
+    });
+    let reports_missing_context = check.diagnostics.has_missing_context();
 
     let mut texts = Texts {
         open: &open,
@@ -297,6 +316,8 @@ pub fn run(input: Input) -> Output {
     }
 
     Output {
+        needs_database_keys,
+        reports_missing_context,
         by_file,
         messages,
         index: check.program.map(crate::index::Index::new),
