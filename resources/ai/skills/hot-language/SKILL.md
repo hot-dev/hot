@@ -9,7 +9,7 @@ description: >
   languages - always check these references before writing Hot code.
 metadata:
   author: hotdev
-  version: "1.5.0"
+  version: "1.6.0"
   license: Apache-2.0
 ---
 
@@ -281,9 +281,9 @@ response ::hot::http/request(HttpRequest({
 ## Event Handlers and Schedules
 
 ```hot
-// Event handler
+// Event handler: `event` is an `Event`, {type, data}
 on-user-created meta {on-event: "user:created"}
-fn (event) { send-email(event.data.email) }
+fn (event: Event) { send-email(event.data.email) }
 
 // With retry
 on-payment meta {on-event: "payment:received", retry: 3}
