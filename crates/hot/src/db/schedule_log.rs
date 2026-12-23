@@ -1,5 +1,6 @@
+use ahash::{AHashMap, AHashSet};
 use chrono::{DateTime, Utc};
-use sqlx::{FromRow, Pool, Sqlite};
+use sqlx::{FromRow, Pool, QueryBuilder, Sqlite};
 use thiserror::Error;
 use uuid::Uuid;
 
@@ -20,7 +21,123 @@ pub struct ScheduleLog {
     pub created_at: DateTime<Utc>,
 }
 
+/// How one scheduled execution ended up: its latest attempt.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ScheduledRunOutcome {
+    pub run_id: Uuid,
+    pub status: String,
+    /// 0 when the first attempt settled it.
+    pub retry_attempt: i16,
+}
+
+#[derive(FromRow)]
+struct AttemptRow {
+    run_id: Uuid,
+    event_id: Option<Uuid>,
+    status: String,
+    retry_attempt: i16,
+    info: Option<serde_json::Value>,
+}
+
+impl AttemptRow {
+    /// The run that retried this one, which a queued retry records on it.
+    fn retry_run_id(&self) -> Option<Uuid> {
+        self.info
+            .as_ref()?
+            .get("retry_run_id")?
+            .as_str()
+            .and_then(|id| Uuid::parse_str(id).ok())
+    }
+}
+
 impl ScheduleLog {
+    /// The outcome of each execution in `event_ids`, by event. An execution
+    /// whose run has not started, or was removed by retention, has none.
+    ///
+    /// A retry runs on an event of its own, so the first attempt's run says
+    /// "failed" even when a retry succeeded. Each attempt names the next.
+    pub async fn get_run_outcomes(
+        db: &crate::db::DatabasePool,
+        env_id: &Uuid,
+        event_ids: &[Uuid],
+    ) -> Result<AHashMap<Uuid, ScheduledRunOutcome>, ScheduleLogError> {
+        let mut outcomes = AHashMap::new();
+        let mut seen: AHashSet<Uuid> = AHashSet::new();
+        // Retry run -> the execution it belongs to.
+        let mut retries: AHashMap<Uuid, Uuid> = AHashMap::new();
+        let mut attempts = Self::get_attempts(db, env_id, "event_id", event_ids).await?;
+
+        while !attempts.is_empty() {
+            let mut next: AHashMap<Uuid, Uuid> = AHashMap::new();
+            for attempt in attempts {
+                let Some(event_id) = retries.get(&attempt.run_id).copied().or(attempt.event_id)
+                else {
+                    continue;
+                };
+                if !seen.insert(attempt.run_id) {
+                    continue;
+                }
+                if let Some(retry) = attempt.retry_run_id() {
+                    next.insert(retry, event_id);
+                }
+                outcomes.insert(
+                    event_id,
+                    ScheduledRunOutcome {
+                        run_id: attempt.run_id,
+                        status: attempt.status,
+                        retry_attempt: attempt.retry_attempt,
+                    },
+                );
+            }
+            let run_ids: Vec<Uuid> = next.keys().copied().collect();
+            attempts = Self::get_attempts(db, env_id, "run_id", &run_ids).await?;
+            retries = next;
+        }
+
+        Ok(outcomes)
+    }
+
+    /// Runs whose `column` is one of `ids`, oldest first.
+    async fn get_attempts(
+        db: &crate::db::DatabasePool,
+        env_id: &Uuid,
+        column: &'static str,
+        ids: &[Uuid],
+    ) -> Result<Vec<AttemptRow>, ScheduleLogError> {
+        if ids.is_empty() {
+            return Ok(Vec::new());
+        }
+
+        macro_rules! fetch {
+            ($database:ty, $pool:expr) => {{
+                let mut query = QueryBuilder::<$database>::new(
+                    "SELECT r.run_id, r.event_id, rs.status, r.retry_attempt, r.info \
+                     FROM run r JOIN run_status rs ON r.status_id = rs.status_id \
+                     WHERE r.env_id = ",
+                );
+                query
+                    .push_bind(*env_id)
+                    .push(" AND r.")
+                    .push(column)
+                    .push(" IN (");
+                let mut values = query.separated(", ");
+                for id in ids {
+                    values.push_bind(*id);
+                }
+                query.push(") ORDER BY r.start_time");
+                Ok(query
+                    .build_query_as::<AttemptRow>()
+                    .fetch_all($pool)
+                    .await?)
+            }};
+        }
+
+        match db {
+            crate::db::DatabasePool::Postgres(pool) => fetch!(sqlx::Postgres, pool),
+            crate::db::DatabasePool::Sqlite(pool) => fetch!(Sqlite, pool),
+        }
+    }
+
     pub async fn has_execution_in_second(
         db: &crate::db::DatabasePool,
         schedule_id: &Uuid,
@@ -229,6 +346,77 @@ impl ScheduleLog {
 mod tests {
     use super::*;
     use crate::val;
+
+    #[tokio::test]
+    async fn an_execution_ends_as_its_last_retry_did() {
+        let db = crate::db::test_db().await;
+        let data = crate::db::insert_test_data(&db).await.unwrap();
+        let crate::db::DatabasePool::Sqlite(pool) = &db else {
+            unreachable!()
+        };
+        let (failed, succeeded) = (3i16, 2i16);
+        // Each attempt is a run on its own event, and names the attempt after it.
+        let attempt = |status: i16, retry_attempt: i16, retry: Option<Uuid>| {
+            let data = &data;
+            async move {
+                let (run_id, event_id) = (Uuid::now_v7(), Uuid::now_v7());
+                crate::db::Event::insert_event(
+                    &crate::db::DatabasePool::Sqlite(pool.clone()),
+                    &event_id,
+                    &data.env_id,
+                    &data.stream_id,
+                    "hot:schedule",
+                    &serde_json::json!({}),
+                    Utc::now(),
+                    &data.user_id,
+                    None,
+                )
+                .await
+                .unwrap();
+                sqlx::query("INSERT INTO run(run_id,env_id,stream_id,build_id,run_type_id,event_id,start_time,status_id,by_user_id,retry_attempt,info) VALUES(?,?,?,?,1,?,?,?,?,?,?)")
+                    .bind(run_id)
+                    .bind(data.env_id)
+                    .bind(data.stream_id)
+                    .bind(data.build_id)
+                    .bind(event_id)
+                    .bind(Utc::now())
+                    .bind(status)
+                    .bind(data.user_id)
+                    .bind(retry_attempt)
+                    .bind(retry.map(|id| serde_json::json!({"retry_run_id": id})))
+                    .execute(pool)
+                    .await
+                    .unwrap();
+                (run_id, event_id)
+            }
+        };
+        let (last_run, _) = attempt(succeeded, 2, None).await;
+        let (second_run, _) = attempt(failed, 2, Some(last_run)).await;
+        let (_, retried) = attempt(failed, 1, Some(second_run)).await;
+        let (gave_up_run, gave_up) = attempt(failed, 0, None).await;
+        // The retry is queued, but its run has not started.
+        let (queued_run, queued) = attempt(failed, 1, Some(Uuid::now_v7())).await;
+        let not_started = Uuid::now_v7();
+
+        let events = [retried, gave_up, queued, not_started];
+        let outcomes = ScheduleLog::get_run_outcomes(&db, &data.env_id, &events)
+            .await
+            .unwrap();
+        let ended = |event: &Uuid| {
+            outcomes
+                .get(event)
+                .map(|outcome| (outcome.run_id, outcome.status.as_str()))
+        };
+        assert_eq!(ended(&retried), Some((last_run, "succeeded")));
+        assert_eq!(ended(&gave_up), Some((gave_up_run, "failed")));
+        assert_eq!(ended(&queued), Some((queued_run, "failed")));
+        assert_eq!(ended(&not_started), None);
+
+        let elsewhere = ScheduleLog::get_run_outcomes(&db, &Uuid::now_v7(), &events)
+            .await
+            .unwrap();
+        assert!(elsewhere.is_empty(), "another environment's runs stay out");
+    }
 
     #[tokio::test]
     async fn test_schedule_log_insert_and_query() {

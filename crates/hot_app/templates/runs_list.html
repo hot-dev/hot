@@ -88,7 +88,7 @@
                                 <path fill-rule="evenodd" d="M2.25 13.5a8.25 8.25 0 0 1 8.25-8.25.75.75 0 0 1 .75.75v6.75H18a.75.75 0 0 1 .75.75 8.25 8.25 0 0 1-16.5 0Z" clip-rule="evenodd" />
                                 <path fill-rule="evenodd" d="M12.75 3a.75.75 0 0 1 .75-.75 8.25 8.25 0 0 1 8.25 8.25.75.75 0 0 1-.75.75h-7.5V3Z" clip-rule="evenodd" />
                             </svg>
-                            <span x-text="selectedStatuses.length === 5 ? 'All Statuses' : selectedStatuses.length + ' selected'"></span>
+                            <span x-text="selectedStatuses.length === 0 || selectedStatuses.length === 5 ? 'All Statuses' : selectedStatuses.length + ' selected'"></span>
                         </div>
                         <svg class="w-2.5 h-2.5 ml-2" :class="{'rotate-180': open}" aria-hidden="true" xmlns="http://www.w3.org/2000/svg" fill="none" viewBox="0 0 10 6">
                             <path stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="m1 1 4 4 4-4"/>
@@ -154,7 +154,7 @@
                             <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="currentColor" class="size-5">
                                 <path fill-rule="evenodd" d="M3 6a3 3 0 0 1 3-3h2.25a3 3 0 0 1 3 3v2.25a3 3 0 0 1-3 3H6a3 3 0 0 1-3-3V6Zm9.75 0a3 3 0 0 1 3-3H18a3 3 0 0 1 3 3v2.25a3 3 0 0 1-3 3h-2.25a3 3 0 0 1-3-3V6ZM3 15.75a3 3 0 0 1 3-3h2.25a3 3 0 0 1 3 3V18a3 3 0 0 1-3 3H6a3 3 0 0 1-3-3v-2.25Zm9.75 0a3 3 0 0 1 3-3H18a3 3 0 0 1 3 3V18a3 3 0 0 1-3 3h-2.25a3 3 0 0 1-3-3v-2.25Z" clip-rule="evenodd"/>
                             </svg>
-                            <span x-text="selectedTypes.length === 6 ? 'All Run Types' : selectedTypes.length + ' selected'"></span>
+                            <span x-text="selectedTypes.length === 0 || selectedTypes.length === 6 ? 'All Run Types' : selectedTypes.length + ' selected'"></span>
                         </div>
                         <svg class="w-2.5 h-2.5 ml-2" :class="{'rotate-180': open}" aria-hidden="true" xmlns="http://www.w3.org/2000/svg" fill="none" viewBox="0 0 10 6">
                             <path stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="m1 1 4 4 4-4"/>
@@ -383,7 +383,7 @@
                                 {% match run.result %}
                                 {% when Some with (result) %}
                                     <div class="flex items-center gap-2">
-                                        <code class="language-hot truncate block max-w-xs result-cell" data-result-text="{{ result|truncate(length=50) }}">{{ result|truncate(length=50) }}</code>
+                                        <code class="language-hot truncate block max-w-xs">{{ result|truncate(length=50) }}</code>
                                         <button data-modal-title="Result" data-modal-hot="{{ result }}" data-modal-json="{% match run.result_json %}{% when Some with (json) %}{{ json }}{% when None %}{{ result }}{% endmatch %}" onclick="event.stopPropagation(); openContentModalFromData(this)" class="text-gray-400 hover:text-gray-600 dark:text-gray-500 dark:hover:text-gray-300 transition-colors p-0.5 flex-shrink-0" title="View full result">
                                             <svg class="w-3.5 h-3.5" fill="none" stroke="currentColor" viewBox="0 0 24 24">
                                                 <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M4 8V4m0 0h4M4 4l5 5m11-1V4m0 0h-4m4 0l-5 5M4 16v4m0 0h4m-4 0l5-5m11 5l-5-5m5 5v-4m0 4h-4"></path>
@@ -924,46 +924,7 @@ document.addEventListener('DOMContentLoaded', function() {
             showRunInInspector(row);
         }
     });
-
-    // Apply syntax highlighting to all result cells
-    highlightResultCells();
 });
-
-// Function to apply syntax highlighting to result cells in the table
-function highlightResultCells() {
-    if (typeof Prism === 'undefined') {
-        return; // Prism not loaded yet
-    }
-
-    const resultCells = document.querySelectorAll('.result-cell');
-
-    resultCells.forEach(cell => {
-        const resultText = cell.getAttribute('data-result-text');
-        if (!resultText || resultText === '-') {
-            return;
-        }
-
-        const span = cell.querySelector('span');
-        if (!span) {
-            return;
-        }
-
-        // Create a temporary element to hold the highlighted code
-        const tempDiv = document.createElement('div');
-        tempDiv.innerHTML = `<code class="language-hot">${escapeHtml(resultText)}</code>`;
-        const codeEl = tempDiv.querySelector('code');
-
-        if (codeEl) {
-            // Apply Prism highlighting
-            Prism.highlightElement(codeEl);
-
-            // Replace the span content with the highlighted version
-            // We keep the inline styles from Prism
-            span.innerHTML = codeEl.innerHTML;
-            span.classList.add('language-hot');
-        }
-    });
-}
 </script>
 
 <script>
@@ -998,8 +959,14 @@ function runsListFilters() {
             const timeRange = container.getAttribute('data-time-range');
             const project = container.getAttribute('data-selected-project');
 
-            this.selectedStatuses = statusesStr ? statusesStr.split(',').filter(s => s.length > 0) : ['running', 'succeeded', 'failed', 'cancelled', 'pending_retry'];
-            this.selectedTypes = typesStr ? typesStr.split(',').filter(s => s.length > 0) : ['call', 'event', 'schedule', 'run', 'eval', 'repl'];
+            // An empty selection means no filter, so the first click picks one
+            // value. The server sends every value when the URL has no filter.
+            const selection = (str, total) => {
+                const values = (str || '').split(',').filter(s => s.length > 0);
+                return values.length === total ? [] : values;
+            };
+            this.selectedStatuses = selection(statusesStr, 5);
+            this.selectedTypes = selection(typesStr, 6);
             this.timeRange = timeRange || 'all';
             this.selectedProject = project || '';
             this.searchQuery = {{ search_query|js|safe }};
@@ -1116,11 +1083,6 @@ function runsListFilters() {
             htmx.ajax('GET', url, {
                 target: '#runs-table-content',
                 swap: 'innerHTML'
-            }).then(() => {
-                // Additional page-specific formatting
-                if (typeof highlightResultCells === 'function') {
-                    highlightResultCells();
-                }
             });
         }
     };

@@ -111,8 +111,7 @@ pub async fn mcp_service_detail_handler(
         .as_ref()
         .map(|e| e.name.as_str())
         .unwrap_or("development");
-    let api_url = hot::env::get_api_url();
-    let endpoint_url = format!("{}/mcp/{}/{}/{}", api_url, org_slug, env_name, service);
+    let endpoint_url = format!("{}/mcp/{org_slug}/{env_name}/{service}", session.api_url);
 
     let env_id = session.current_env_id();
 

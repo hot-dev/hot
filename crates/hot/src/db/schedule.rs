@@ -289,6 +289,22 @@ pub fn parse_cron(expr: &str) -> Result<croner::Cron, croner::errors::CronError>
         .parse(expr)
 }
 
+/// When a schedule stored as `cron` next runs after `after`, on the UTC clock
+/// the scheduler uses. `None` for a one-time schedule whose time has passed and
+/// for an expression the scheduler could not run either.
+pub fn next_run_after(cron: &str, after: DateTime<Utc>) -> Option<DateTime<Utc>> {
+    match ScheduleType::from_cron_field(cron).ok()? {
+        ScheduleType::At(at) => (at > after).then_some(at),
+        ScheduleType::Cron(expr) => {
+            let expr = normalize_recurring_schedule_expression(&expr).ok()?;
+            parse_cron(&expr)
+                .ok()?
+                .find_next_occurrence(&after, false)
+                .ok()
+        }
+    }
+}
+
 pub fn normalize_recurring_schedule_expression(expr: &str) -> Result<String, String> {
     let expr = expr.trim();
 
@@ -2486,6 +2502,29 @@ impl Schedule {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_next_run_follows_the_stored_expression() {
+        let at = |time: &str| {
+            DateTime::parse_from_rfc3339(time)
+                .unwrap()
+                .with_timezone(&Utc)
+        };
+        let now = at("2026-12-22T10:15:30Z");
+        for (stored, next) in [
+            ("0 0 9 * * *", Some("2026-12-23T09:00:00Z")),
+            ("every minute", Some("2026-12-22T10:16:00Z")),
+            (
+                "@at:2026-12-24T08:00:00+00:00",
+                Some("2026-12-24T08:00:00Z"),
+            ),
+            ("@at:2026-12-21T08:00:00+00:00", None),
+            ("@at:soon", None),
+            ("mon * * * *", None),
+        ] {
+            assert_eq!(next_run_after(stored, now), next.map(at), "{stored}");
+        }
+    }
 
     #[test]
     fn test_parse_schedule_expression_iso_datetime() {

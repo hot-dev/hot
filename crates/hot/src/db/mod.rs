@@ -244,7 +244,7 @@ pub use schedule::{
     normalize_recurring_schedule_expression, parse_cron, parse_schedule_expression,
     parse_schedule_expression_at, validate_recurring_schedule_interval,
 };
-pub use schedule_log::{ScheduleLog, ScheduleLogError};
+pub use schedule_log::{ScheduleLog, ScheduleLogError, ScheduledRunOutcome};
 pub use scheduler_state::{SchedulerState, SchedulerStateError};
 pub use scope::{
     BootstrapOperation, DatabaseScope, MaintenanceOperation, current_database_scope,

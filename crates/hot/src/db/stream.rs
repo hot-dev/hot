@@ -568,7 +568,7 @@ impl StreamSummary {
                         (
                             SELECT COALESCE(
                                 e.event_data->>'fn',
-                                (SELECT c.function_name FROM call c WHERE c.run_id = latest_run.run_id AND c.parent_call_id IS NULL LIMIT 1),
+                                (SELECT c.function_name FROM call c WHERE c.run_id = latest_run.run_id AND c.parent_call_id IS NULL ORDER BY COALESCE(c.line, 0) > 0 DESC, c.start_time DESC, c.call_id DESC LIMIT 1),
                                 (SELECT t.function_name FROM task t WHERE t.run_id = latest_run.run_id LIMIT 1)
                             )
                             FROM run latest_run
@@ -634,7 +634,7 @@ impl StreamSummary {
                         (
                             SELECT COALESCE(
                                 json_extract(e.event_data, '$.fn'),
-                                (SELECT c.function_name FROM call c WHERE c.run_id = latest_run.run_id AND c.parent_call_id IS NULL LIMIT 1),
+                                (SELECT c.function_name FROM call c WHERE c.run_id = latest_run.run_id AND c.parent_call_id IS NULL ORDER BY COALESCE(c.line, 0) > 0 DESC, c.start_time DESC, c.call_id DESC LIMIT 1),
                                 (SELECT t.function_name FROM task t WHERE t.run_id = latest_run.run_id LIMIT 1)
                             )
                             FROM run latest_run
@@ -695,7 +695,7 @@ impl StreamSummary {
                         (
                             SELECT COALESCE(
                                 e.event_data->>'fn',
-                                (SELECT c.function_name FROM call c WHERE c.run_id = latest_run.run_id AND c.parent_call_id IS NULL LIMIT 1),
+                                (SELECT c.function_name FROM call c WHERE c.run_id = latest_run.run_id AND c.parent_call_id IS NULL ORDER BY COALESCE(c.line, 0) > 0 DESC, c.start_time DESC, c.call_id DESC LIMIT 1),
                                 (SELECT t.function_name FROM task t WHERE t.run_id = latest_run.run_id LIMIT 1)
                             )
                             FROM run latest_run
@@ -749,7 +749,7 @@ impl StreamSummary {
                         (
                             SELECT COALESCE(
                                 json_extract(e.event_data, '$.fn'),
-                                (SELECT c.function_name FROM call c WHERE c.run_id = latest_run.run_id AND c.parent_call_id IS NULL LIMIT 1),
+                                (SELECT c.function_name FROM call c WHERE c.run_id = latest_run.run_id AND c.parent_call_id IS NULL ORDER BY COALESCE(c.line, 0) > 0 DESC, c.start_time DESC, c.call_id DESC LIMIT 1),
                                 (SELECT t.function_name FROM task t WHERE t.run_id = latest_run.run_id LIMIT 1)
                             )
                             FROM run latest_run
@@ -903,7 +903,7 @@ impl StreamSummary {
                         (
                             SELECT COALESCE(
                                 e.event_data->>'fn',
-                                (SELECT c.function_name FROM call c WHERE c.run_id = latest_run.run_id AND c.parent_call_id IS NULL LIMIT 1),
+                                (SELECT c.function_name FROM call c WHERE c.run_id = latest_run.run_id AND c.parent_call_id IS NULL ORDER BY COALESCE(c.line, 0) > 0 DESC, c.start_time DESC, c.call_id DESC LIMIT 1),
                                 (SELECT t.function_name FROM task t WHERE t.run_id = latest_run.run_id LIMIT 1)
                             )
                             FROM run latest_run
@@ -1030,7 +1030,7 @@ impl StreamSummary {
                         (
                             SELECT COALESCE(
                                 json_extract(e.event_data, '$.fn'),
-                                (SELECT c.function_name FROM call c WHERE c.run_id = latest_run.run_id AND c.parent_call_id IS NULL LIMIT 1),
+                                (SELECT c.function_name FROM call c WHERE c.run_id = latest_run.run_id AND c.parent_call_id IS NULL ORDER BY COALESCE(c.line, 0) > 0 DESC, c.start_time DESC, c.call_id DESC LIMIT 1),
                                 (SELECT t.function_name FROM task t WHERE t.run_id = latest_run.run_id LIMIT 1)
                             )
                             FROM run latest_run

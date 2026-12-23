@@ -4,7 +4,7 @@ description: "Start with the Hot Dev docs for language basics, platform concepts
 
 # Hot Docs
 
-Welcome to the Hot documentation. Hot is a backend workflow automation platform for the AI age.
+Welcome to the Hot documentation. Hot is a high-level language and platform for AI workflows and agents.
 
 ## Overview
 

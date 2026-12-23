@@ -109,6 +109,9 @@
                                 {% else %}
                                     <code class="badge badge-neutral">{{ schedule.schedule_display }}</code>
                                 {% endif %}
+                                {% if let Some(next_run) = schedule.next_run %}
+                                    <div class="mt-1.5 text-gray-500 dark:text-gray-400">Next: {{ next_run }}</div>
+                                {% endif %}
                             </td>
                             <td class="px-6 py-4 whitespace-nowrap text-xs text-gray-700 dark:text-gray-300">
                                 {% match schedule.retry_attempts %}
@@ -122,7 +125,7 @@
                                 {% match schedule.file %}
                                 {% when Some with (file) %}
                                     <button type="button"
-                                            class="font-mono text-hot-red-700 dark:text-hot-red-400 hover:underline truncate max-w-[220px] text-left"
+                                            class="font-mono text-hot-red-700 dark:text-hot-red-400 hover:underline truncate max-w-[200px] text-left"
                                             title="{{ file }}{% if schedule.line.is_some() %}:{{ schedule.line.unwrap() }}{% endif %}"
                                             data-source-build-id="{{ schedule.build_id }}"
                                             data-source-file="{{ file }}"
@@ -165,11 +168,11 @@
         <div class="md:hidden space-y-3">
             {% for schedule in schedules %}
             <div class="mobile-card backdrop-blur-sm border border-gray-200 dark:border-gray-700 rounded-lg bg-white dark:bg-gray-800 text-gray-800 dark:text-white p-4">
-                <div class="flex justify-between items-start mb-3">
-                    <div class="text-sm font-medium text-gray-900 dark:text-white min-w-0 flex-1">
-                        <code class="language-hot text-red-600 dark:text-red-400">{{ schedule.ns }}/{{ schedule.var }}</code>
+                <div class="mb-3 space-y-2">
+                    <div class="text-sm font-medium text-gray-900 dark:text-white">
+                        <code class="language-hot wrap-anywhere! text-red-600 dark:text-red-400">{{ schedule.ns }}/{{ schedule.var }}</code>
                     </div>
-                    <div class="flex items-center gap-2 ml-2">
+                    <div class="flex items-center gap-2">
                         {% if schedule.is_one_time %}
                             <span class="inline-flex items-center px-2 py-0.5 rounded-full text-xs font-medium bg-purple-100 text-purple-800 dark:bg-purple-800 dark:text-purple-100">
                                 One-time
@@ -204,6 +207,12 @@
                             <code class="badge badge-neutral">{{ schedule.schedule_display }}</code>
                         {% endif %}
                     </div>
+                    {% if let Some(next_run) = schedule.next_run %}
+                    <div class="flex justify-between gap-3">
+                        <span class="text-gray-600 dark:text-gray-400">Next Run:</span>
+                        <span class="text-gray-700 dark:text-gray-300 text-right">{{ next_run }}</span>
+                    </div>
+                    {% endif %}
                     {% match schedule.file %}
                     {% when Some with (file) %}
                     <div class="flex justify-between gap-3">

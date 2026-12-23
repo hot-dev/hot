@@ -44,8 +44,10 @@
                 <div class="flex items-center">
                     {% if event.handled %}
                     <span class="badge badge-success">Handled</span>
-                    {% else %}
+                    {% else if event.unhandled %}
                     <span class="badge badge-failure">Unhandled</span>
+                    {% else %}
+                    <span class="badge badge-neutral" title="A platform event. It needs no handler.">No handler</span>
                     {% endif %}
                 </div>
             </div>

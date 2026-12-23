@@ -453,9 +453,7 @@ function updateHeroMetricsUI(streamData, filters = readDashboardFilters()) {
             eventsUnhandled.textContent = '— Unhandled';
             eventsUnhandled.title = 'Unhandled events cannot be attributed to a project.';
         } else {
-            const totalEvents = streamData.total_events ?? 0;
-            const handledCount = streamData.handled_events ?? 0;
-            const unhandledCount = Math.max(0, totalEvents - handledCount);
+            const unhandledCount = streamData.unhandled_events ?? 0;
             eventsUnhandled.textContent = `${formatNumber(unhandledCount)} Unhandled`;
             eventsUnhandled.removeAttribute('title');
         }
@@ -486,9 +484,7 @@ function updateHeroMetricsUI(streamData, filters = readDashboardFilters()) {
     // Update Issues Banner
     const bannerFailedRuns = streamData.failed_count ?? 0;
     const bannerFailedTasks = streamData.tasks_failed ?? 0;
-    const bannerTotalEvents = streamData.total_events ?? 0;
-    const bannerHandledEvents = streamData.handled_events ?? 0;
-    const bannerUnhandled = Math.max(0, bannerTotalEvents - bannerHandledEvents);
+    const bannerUnhandled = streamData.unhandled_events ?? 0;
     const bannerBuildVersionWarnings = streamData.build_version_warning_count ?? 0;
     const bannerTotal = bannerFailedRuns + bannerFailedTasks + bannerUnhandled + bannerBuildVersionWarnings;
 

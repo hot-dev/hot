@@ -193,7 +193,7 @@ async fn a_failed_restricted_key_form_comes_back_restricted() {
             &scoped("/keys/new", &td),
             &[
                 ("api_key_id", submitted_id.as_str()),
-                ("handoff_token", input_value(&first.body, "handoff_token")),
+                ("form_token", input_value(&first.body, "form_token")),
                 ("description", "   "),
                 ("access_level", "restricted"),
                 ("permissions", permissions),
@@ -207,10 +207,12 @@ async fn a_failed_restricted_key_form_comes_back_restricted() {
         body.contains(&format!("initial: {}", permissions.replace('"', "&#34;"))),
         "{body}"
     );
-    // The re-render shows a new key: the old secret can't be shown again.
+    // No key was made, so none is shown.
     let retry_id = input_value(body, "api_key_id").to_string();
     assert_ne!(retry_id, submitted_id);
-    assert!(body.contains(&format!("hot_{}_", retry_id.replace('-', ""))));
+    for id in [&submitted_id, &retry_id] {
+        assert!(!body.contains(&format!("hot_{}_", id.replace('-', ""))));
+    }
 
     // Resubmitting the re-rendered form creates a restricted key.
     let created = client
@@ -218,14 +220,21 @@ async fn a_failed_restricted_key_form_comes_back_restricted() {
             &scoped("/keys/new", &td),
             &[
                 ("api_key_id", retry_id.as_str()),
-                ("handoff_token", input_value(body, "handoff_token")),
+                ("form_token", input_value(body, "form_token")),
                 ("description", "ci"),
                 ("access_level", "restricted"),
                 ("permissions", permissions),
             ],
         )
         .await;
-    assert!(created.is_redirect(), "{}", created.body);
+    created.assert_status(StatusCode::OK);
+    assert!(
+        created
+            .body
+            .contains(&format!("hot_{}_", retry_id.replace('-', ""))),
+        "{}",
+        created.body
+    );
     let key = hot::db::api_key::ApiKey::get_api_key(client.db(), &retry_id.parse().unwrap())
         .await
         .unwrap();
@@ -239,7 +248,7 @@ async fn a_failed_restricted_key_form_comes_back_restricted() {
             &scoped("/keys/new", &td),
             &[
                 ("api_key_id", input_value(&page.body, "api_key_id")),
-                ("handoff_token", input_value(&page.body, "handoff_token")),
+                ("form_token", input_value(&page.body, "form_token")),
                 ("description", "ci"),
                 ("access_level", "everything"),
             ],
@@ -250,14 +259,14 @@ async fn a_failed_restricted_key_form_comes_back_restricted() {
 }
 
 #[tokio::test]
-async fn an_expired_key_form_offers_a_fresh_key() {
+async fn an_expired_key_form_comes_back_ready_to_submit() {
     let (mut client, td) = signed_in().await;
     let response = client
         .post_form(
             &scoped("/keys/new", &td),
             &[
                 ("api_key_id", &Uuid::now_v7().to_string()),
-                ("handoff_token", "from-another-app-version"),
+                ("form_token", "from-another-app-version"),
                 ("description", "ci"),
                 ("access_level", "full"),
             ],
@@ -265,11 +274,24 @@ async fn an_expired_key_form_offers_a_fresh_key() {
         .await;
     assert!(response.body.contains("This form expired"));
     assert!(response.body.contains("accessLevel: &#34;full&#34;"));
-    let retry_id = input_value(&response.body, "api_key_id");
+    assert!(!response.body.contains("data-issued-secret"));
+
+    let created = client
+        .post_form(
+            &scoped("/keys/new", &td),
+            &[
+                ("api_key_id", input_value(&response.body, "api_key_id")),
+                ("form_token", input_value(&response.body, "form_token")),
+                ("description", "ci"),
+                ("access_level", "full"),
+            ],
+        )
+        .await;
+    created.assert_status(StatusCode::OK);
     assert!(
-        response
-            .body
-            .contains(&format!("hot_{}_", retry_id.replace('-', "")))
+        created.body.contains("data-issued-secret"),
+        "{}",
+        created.body
     );
 }
 

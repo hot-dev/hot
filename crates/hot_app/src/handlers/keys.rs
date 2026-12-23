@@ -24,88 +24,73 @@ use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 use uuid::Uuid;
 
-/// How long a generated key stays redeemable after the new-key page renders.
-const API_KEY_HANDOFF_TTL_SECS: i64 = 300;
+/// How long a new-key form can be submitted after it renders.
+const KEY_FORM_TTL_SECS: i64 = 12 * 60 * 60;
 
-/// The new-key page shows a secret and the create form commits its hash. The
-/// hash travels in a signed form token rather than process memory, so any app
-/// instance can complete the handoff.
-#[derive(Serialize, Deserialize)]
-struct ApiKeyHandoff {
-    api_key_id: Uuid,
+/// Binds a new-key form to the user and workspace it was rendered for, so a
+/// tab left open across a workspace switch can't create a key somewhere else.
+/// It travels in the form, signed, rather than in process memory, so any app
+/// instance accepts it. It holds no secret: the key is generated on submit.
+#[derive(Serialize, Deserialize, PartialEq)]
+struct KeyForm {
+    key_id: Uuid,
     user_id: Uuid,
     org_id: Uuid,
-    env_id: Uuid,
-    key_hash: String,
+    /// The key's environment; an org key has none.
+    env_id: Option<Uuid>,
+}
+
+#[derive(Serialize, Deserialize)]
+struct KeyFormClaims {
+    #[serde(flatten)]
+    form: KeyForm,
     exp: usize,
 }
 
-/// Separate the handoff key from the session-token key so neither token type
+/// Separate the form key from the session-token key so neither token type
 /// validates as the other.
-fn api_key_handoff_secret() -> Result<Vec<u8>, String> {
+fn key_form_secret() -> Result<Vec<u8>, String> {
     let secret = crate::auth::get_session_secret()?;
-    Ok(format!("{secret}:api-key-handoff").into_bytes())
+    Ok(format!("{secret}:api-key-form").into_bytes())
 }
 
-fn sign_api_key_handoff(
-    api_key_id: Uuid,
-    user_id: Uuid,
-    org_id: Uuid,
-    env_id: Uuid,
-    key_hash: String,
-) -> Result<String, String> {
-    let exp = (Utc::now().timestamp() + API_KEY_HANDOFF_TTL_SECS) as usize;
-    let claims = ApiKeyHandoff {
-        api_key_id,
-        user_id,
-        org_id,
-        env_id,
-        key_hash,
-        exp,
+fn sign_key_form(form: KeyForm) -> Result<String, String> {
+    let claims = KeyFormClaims {
+        form,
+        exp: (Utc::now().timestamp() + KEY_FORM_TTL_SECS) as usize,
     };
-    let key = EncodingKey::from_secret(&api_key_handoff_secret()?)
-        .map_err(|e| format!("Failed to sign API key handoff: {e}"))?;
+    let key = EncodingKey::from_secret(&key_form_secret()?)
+        .map_err(|e| format!("Failed to sign key form: {e}"))?;
     encode(&Header::new(Algorithm::HS256), &claims, &key)
-        .map_err(|e| format!("Failed to sign API key handoff: {e}"))
+        .map_err(|e| format!("Failed to sign key form: {e}"))
 }
 
-/// Return the key hash when the token is authentic, unexpired, and was issued
-/// for this key, user, and execution scope. Reuse fails at insert because the
-/// key ID is the primary key.
-fn verify_api_key_handoff(
-    token: &str,
-    api_key_id: &Uuid,
-    user_id: Uuid,
-    org_id: Uuid,
-    env_id: Uuid,
-) -> Option<String> {
-    let secret = api_key_handoff_secret().ok()?;
+/// Whether the token is authentic, unexpired, and was issued for this form.
+/// Reuse fails at insert because the key ID is the primary key.
+fn verify_key_form(token: &str, form: &KeyForm) -> bool {
+    let Ok(secret) = key_form_secret() else {
+        return false;
+    };
+    let Ok(key) = DecodingKey::from_secret(&secret) else {
+        return false;
+    };
     let mut validation = Validation::new(Algorithm::HS256);
     validation.leeway = 0;
-    let handoff =
-        decode::<ApiKeyHandoff>(token, &DecodingKey::from_secret(&secret).ok()?, &validation)
-            .ok()?
-            .claims;
-    // A pending credential belongs to the identity and execution scope that
-    // saw its secret. A mismatched request must not redeem it.
-    if (
-        handoff.api_key_id,
-        handoff.user_id,
-        handoff.org_id,
-        handoff.env_id,
-    ) != (*api_key_id, user_id, org_id, env_id)
-    {
-        return None;
-    }
-    Some(handoff.key_hash)
+    decode::<KeyFormClaims>(token, &key, &validation).is_ok_and(|token| token.claims.form == *form)
 }
+
+const KEY_FORM_EXPIRED: &str = "This form expired before it was submitted, so no key was created. Check it and create the key again.";
+
+/// A second submit of the same form: a refresh of the page that showed the
+/// secret, or the browser's back button.
+const KEY_FORM_USED: &str = "This form already created its key, and nothing was created now. Submit it again to create another one.";
 
 // Form data structure for creating API keys
 #[derive(Deserialize, Debug)]
 pub struct ApiKeyCreateForm {
     pub api_key_id: Uuid,
     #[serde(default)]
-    pub handoff_token: String,
+    pub form_token: String,
     pub description: String,
     #[serde(default)]
     pub expires_in_days: String,
@@ -124,14 +109,23 @@ pub struct ApiKeyEditForm {
     pub permissions: String,
 }
 
-fn keys_list_redirect(session: &Session) -> Redirect {
-    // A different tab can change navigation cookies before this redirect is
-    // followed. Keep the destination bound to the workspace that handled it.
-    let target = match &session.current_env {
+/// The Environment keys tab, bound to the workspace that handled the request:
+/// a different tab can change navigation cookies before the link is followed.
+fn keys_list_url(session: &Session) -> String {
+    match &session.current_env {
         Some(env) => format!("/keys?org_id={}&env_id={}", env.org_id, env.env_id),
         None => "/keys".to_string(),
-    };
-    Redirect::to(&target)
+    }
+}
+
+fn keys_list_redirect(session: &Session) -> Redirect {
+    Redirect::to(&keys_list_url(session))
+}
+
+/// A new key's secret and the hashed form that is stored.
+fn generate_key(key_id: &Uuid) -> Option<(String, serde_json::Value)> {
+    let (token, key_hash) = ApiKey::generate_api_key(key_id).ok()?;
+    Some((token, serde_json::from_str(&key_hash).ok()?))
 }
 
 /// A key status as the key pages label it, with its badge style.
@@ -218,8 +212,9 @@ fn secret_page(status: StatusCode, html: String) -> Response {
         .into_response()
 }
 
-/// The page that shows a rotated key's new secret, once.
-fn rotated_secret_page(
+/// The page that shows a new key's secret, or a rotated key's new one, once.
+fn key_secret_page(
+    title: &str,
     page_context: templates::PrivatePageContext,
     heading: &str,
     note: &str,
@@ -228,7 +223,7 @@ fn rotated_secret_page(
     back_label: &str,
 ) -> Response {
     let template = templates::KeySecret {
-        title: "New Secret",
+        title,
         page_context,
         heading,
         note,
@@ -361,11 +356,8 @@ pub async fn keys_new_handler(
     .into_response()
 }
 
-/// Render the new-key page with a freshly generated key and handoff token.
-///
-/// Error re-renders come here too. They keep the submitted description, access level and
-/// permissions, but show a new key: the secret shown before is not recoverable from the form,
-/// and committing a key the user never saw would leave them without its secret.
+/// Render the new-key form. Error re-renders come here too: they keep the submitted
+/// description, access level and permissions, under a fresh key ID.
 async fn render_keys_new(
     db: &DatabasePool,
     session: &Session,
@@ -380,22 +372,18 @@ async fn render_keys_new(
         None => return Html("No environment selected".to_string()).into_response(),
     };
 
-    // Generate a new API key ID and the actual key
-    let api_key_id = uuid::Uuid::now_v7();
-    let (generated_key, key_hash) = match hot::db::api_key::ApiKey::generate_api_key(&api_key_id) {
-        Ok(key_data) => key_data,
-        Err(_) => return Html("Failed to generate API key".to_string()).into_response(),
-    };
-
-    let handoff_token = match sign_api_key_handoff(
-        api_key_id,
-        session.current_user_id(),
-        current_env.org_id,
-        current_env.env_id,
-        key_hash,
-    ) {
-        Ok(token) => token,
-        Err(_) => return Html("Failed to generate API key".to_string()).into_response(),
+    let api_key_id = Uuid::now_v7();
+    let Ok(form_token) = sign_key_form(KeyForm {
+        key_id: api_key_id,
+        user_id: session.current_user_id(),
+        org_id: current_env.org_id,
+        env_id: Some(current_env.env_id),
+    }) else {
+        return super::error_page(
+            session,
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "Unable to prepare the new key form",
+        );
     };
 
     let (mcp_tool_options, webhook_options) =
@@ -412,9 +400,8 @@ async fn render_keys_new(
     let template = templates::ApiKeysNew {
         title: "New API Key",
         page_context: templates::PrivatePageContext::with_breadcrumbs("keys", session, breadcrumbs),
-        generated_key,
         api_key_id,
-        handoff_token,
+        form_token,
         error_message: &error_message,
         description,
         expires_in_days,
@@ -424,12 +411,9 @@ async fn render_keys_new(
         webhook_options,
     };
 
-    // The page shows a key secret: keep it out of caches and Referer headers.
+    // Each form creates one key, so going back to it loads a new one.
     (
-        [
-            ("Cache-Control", "no-store"),
-            ("Referrer-Policy", "no-referrer"),
-        ],
+        [("Cache-Control", "no-store")],
         Html(template.render().unwrap()),
     )
         .into_response()
@@ -646,7 +630,7 @@ pub async fn keys_create_handler(
     State(db): State<Arc<DatabasePool>>,
     axum::extract::Extension(session): axum::extract::Extension<Session>,
     Form(form): Form<ApiKeyCreateForm>,
-) -> Result<Redirect, Response> {
+) -> Result<Response, Response> {
     let current_env = match &session.current_env {
         Some(env) => env,
         None => {
@@ -686,33 +670,27 @@ pub async fn keys_create_handler(
         Err(message) => return Err(retry(message.to_string()).await),
     };
 
-    let key_hash = match verify_api_key_handoff(
-        &form.handoff_token,
-        &form.api_key_id,
-        session.current_user_id(),
-        current_env.org_id,
-        current_env.env_id,
-    ) {
-        Some(hash) => hash,
-        None => {
-            // An expired form, or one rendered by another app version during a deploy.
-            return Err(retry(
-                "This form expired before it was submitted. A new key was generated below: copy it, then create the key again.".to_string(),
-            )
-            .await);
-        }
+    let submitted_form = KeyForm {
+        key_id: form.api_key_id,
+        user_id: session.current_user_id(),
+        org_id: current_env.org_id,
+        env_id: Some(current_env.env_id),
     };
-
-    // Parse the key hash JSON
-    let key_data: serde_json::Value = match serde_json::from_str(&key_hash) {
-        Ok(data) => data,
-        Err(_) => return Err(retry("Failed to process API key".to_string()).await),
-    };
+    if !verify_key_form(&form.form_token, &submitted_form) {
+        return Err(retry(KEY_FORM_EXPIRED.to_string()).await);
+    }
 
     // Build and validate permissions from form data
     let permissions_json = match permissions_from_form(access_level, &form.permissions) {
         Ok(permissions) => permissions,
         Err(message) => return Err(retry(message).await),
+    };
+
+    if ApiKey::get_api_key(&db, &form.api_key_id).await.is_ok() {
+        return Err(retry(KEY_FORM_USED.to_string()).await);
+    }
+    let Some((token, key_data)) = generate_key(&form.api_key_id) else {
+        return Err(retry("Failed to create API key".to_string()).await);
     };
 
     // Insert the API key into the database
@@ -745,8 +723,23 @@ pub async fn keys_create_handler(
                 }),
             )
             .await;
-            // Redirect to the keys list
-            Ok(keys_list_redirect(&session))
+            let mut breadcrumbs = templates::build_base_breadcrumbs_with_env(&session);
+            breadcrumbs.push(templates::BreadcrumbItem::clickable(
+                "API Keys".to_string(),
+                "/keys".to_string(),
+            ));
+            breadcrumbs.push(templates::BreadcrumbItem::current(
+                form.description.trim().to_string(),
+            ));
+            Ok(key_secret_page(
+                "New API Key",
+                templates::PrivatePageContext::with_breadcrumbs("keys", &session, breadcrumbs),
+                "Save your new API key now",
+                "The key is active. It will not be shown again.",
+                token,
+                keys_list_url(&session),
+                "Back to API Keys",
+            ))
         }
         Err(_) => Err(retry("Failed to create API key".to_string()).await),
     }
@@ -1015,7 +1008,8 @@ pub async fn keys_rotate_handler(
                 format!("/keys/{api_key_id}/edit"),
             ));
             breadcrumbs.push(templates::BreadcrumbItem::current("New secret".to_string()));
-            Ok(rotated_secret_page(
+            Ok(key_secret_page(
+                "New Secret",
                 templates::PrivatePageContext::with_breadcrumbs("keys", &session, breadcrumbs),
                 "Save this API key's new secret now",
                 &rotated_note(&session, &rotated, overlap, ""),
@@ -1068,65 +1062,6 @@ pub async fn keys_revoke_handler(
         return Err(key_action_refused(&db, &session, key, message).await);
     }
     Ok(keys_list_redirect(&session))
-}
-
-/// The new-org-key page shows a secret and the create form commits its hash,
-/// as the environment key page does. The token binds the hash to the user and
-/// the organization that saw the secret.
-#[derive(Serialize, Deserialize)]
-struct OrgKeyHandoff {
-    org_api_key_id: Uuid,
-    user_id: Uuid,
-    org_id: Uuid,
-    key_hash: String,
-    exp: usize,
-}
-
-/// A key of its own, so an environment key handoff never redeems as an org
-/// key handoff or the other way round.
-fn org_key_handoff_secret() -> Result<Vec<u8>, String> {
-    let secret = crate::auth::get_session_secret()?;
-    Ok(format!("{secret}:org-api-key-handoff").into_bytes())
-}
-
-fn sign_org_key_handoff(
-    org_api_key_id: Uuid,
-    user_id: Uuid,
-    org_id: Uuid,
-    key_hash: String,
-) -> Result<String, String> {
-    let claims = OrgKeyHandoff {
-        org_api_key_id,
-        user_id,
-        org_id,
-        key_hash,
-        exp: (Utc::now().timestamp() + API_KEY_HANDOFF_TTL_SECS) as usize,
-    };
-    let key = EncodingKey::from_secret(&org_key_handoff_secret()?)
-        .map_err(|e| format!("Failed to sign org key handoff: {e}"))?;
-    encode(&Header::new(Algorithm::HS256), &claims, &key)
-        .map_err(|e| format!("Failed to sign org key handoff: {e}"))
-}
-
-fn verify_org_key_handoff(
-    token: &str,
-    org_api_key_id: &Uuid,
-    user_id: Uuid,
-    org_id: Uuid,
-) -> Option<String> {
-    let secret = org_key_handoff_secret().ok()?;
-    let mut validation = Validation::new(Algorithm::HS256);
-    validation.leeway = 0;
-    let handoff =
-        decode::<OrgKeyHandoff>(token, &DecodingKey::from_secret(&secret).ok()?, &validation)
-            .ok()?
-            .claims;
-    if (handoff.org_api_key_id, handoff.user_id, handoff.org_id)
-        != (*org_api_key_id, user_id, org_id)
-    {
-        return None;
-    }
-    Some(handoff.key_hash)
 }
 
 /// The Org keys tab, bound to the organization that handled the request.
@@ -1301,9 +1236,8 @@ fn org_key_example_permissions() -> serde_json::Value {
     })
 }
 
-/// Render the new-org-key page with a freshly generated key and handoff
-/// token. An error re-render keeps what was submitted but shows a new key, as
-/// the environment key page does.
+/// Render the new-org-key form. An error re-render keeps what was submitted
+/// under a fresh key ID, as the environment key page does.
 fn render_org_key_new(
     session: &Session,
     root: Org,
@@ -1312,24 +1246,18 @@ fn render_org_key_new(
     expires_in_days: &str,
     permissions: serde_json::Value,
 ) -> Response {
-    let failed = || {
-        super::error_page(
+    let org_api_key_id = Uuid::now_v7();
+    let Ok(form_token) = sign_key_form(KeyForm {
+        key_id: org_api_key_id,
+        user_id: session.current_user_id(),
+        org_id: root.org_id,
+        env_id: None,
+    }) else {
+        return super::error_page(
             session,
             StatusCode::INTERNAL_SERVER_ERROR,
-            "Unable to generate an org API key",
-        )
-    };
-    let org_api_key_id = Uuid::now_v7();
-    let Ok((generated_key, key_hash)) = ApiKey::generate_api_key(&org_api_key_id) else {
-        return failed();
-    };
-    let Ok(handoff_token) = sign_org_key_handoff(
-        org_api_key_id,
-        session.current_user_id(),
-        root.org_id,
-        key_hash,
-    ) else {
-        return failed();
+            "Unable to prepare the new org key form",
+        );
     };
     let breadcrumbs =
         org_key_breadcrumbs(vec![templates::BreadcrumbItem::current("New".to_string())]);
@@ -1343,15 +1271,20 @@ fn render_org_key_new(
         page_context: templates::PrivatePageContext::for_org_page("keys", session, breadcrumbs),
         root_org_id: root.org_id.to_string(),
         root,
-        generated_key,
         org_api_key_id,
-        handoff_token,
+        form_token,
         error_message,
         description,
         expires_in_days,
         permissions,
     };
-    secret_page(status, template.render().unwrap())
+    // Each form creates one key, so going back to it loads a new one.
+    (
+        status,
+        [("Cache-Control", "no-store")],
+        Html(template.render().unwrap()),
+    )
+        .into_response()
 }
 
 pub async fn org_keys_new_handler(
@@ -1373,7 +1306,7 @@ pub async fn org_keys_new_handler(
 pub struct OrgApiKeyForm {
     org_api_key_id: Uuid,
     #[serde(default)]
-    handoff_token: String,
+    form_token: String,
     description: String,
     #[serde(default)]
     permissions: String,
@@ -1385,7 +1318,7 @@ pub async fn org_keys_create_handler(
     State(db): State<Arc<DatabasePool>>,
     axum::extract::Extension(session): axum::extract::Extension<Session>,
     Form(form): Form<OrgApiKeyForm>,
-) -> Result<Redirect, Response> {
+) -> Result<Response, Response> {
     let root = org_keys_root_or_refuse(&db, &session).await?;
     let submitted = submitted_permissions(&form.permissions);
     let retry = |message: &str| {
@@ -1413,18 +1346,17 @@ pub async fn org_keys_create_handler(
         return Err(retry("Permissions must be a JSON object."));
     }
     let user_id = session.current_user_id();
-    let Some(key_hash) = verify_org_key_handoff(
-        &form.handoff_token,
-        &form.org_api_key_id,
+    let submitted_form = KeyForm {
+        key_id: form.org_api_key_id,
         user_id,
-        root.org_id,
-    ) else {
-        return Err(retry(
-            "This form expired before it was submitted. A new key was generated below: copy it, then create the key again.",
-        ));
+        org_id: root.org_id,
+        env_id: None,
     };
-    let Ok(key_data) = serde_json::from_str(&key_hash) else {
-        return Err(retry("Failed to process the org API key"));
+    if !verify_key_form(&form.form_token, &submitted_form) {
+        return Err(retry(KEY_FORM_EXPIRED));
+    }
+    let Some((token, key_data)) = generate_key(&form.org_api_key_id) else {
+        return Err(retry("Unable to create the org API key."));
     };
     let request = CreateOrgApiKey {
         description: form.description.clone(),
@@ -1436,10 +1368,23 @@ pub async fn org_keys_create_handler(
         key_data,
     };
     match OrgApiKey::create_prepared_for_user(&db, root.org_id, user_id, &request, prepared).await {
-        Ok(_) => Ok(Redirect::to(&org_keys_list_url(&root))),
+        Ok(_) => {
+            let breadcrumbs = org_key_breadcrumbs(vec![templates::BreadcrumbItem::current(
+                form.description.trim().to_string(),
+            )]);
+            Ok(key_secret_page(
+                "New Org API Key",
+                templates::PrivatePageContext::for_org_page("keys", &session, breadcrumbs),
+                "Save your new org key now",
+                "The key is active. It will not be shown again.",
+                token,
+                org_keys_list_url(&root),
+                "Back to Org Keys",
+            ))
+        }
         Err(error) => {
-            // The same form submitted twice: the key ID is the primary key, so
-            // the first submission made the key and this one changed nothing.
+            // The key ID is the primary key, so the first submission made the
+            // key and this one changed nothing.
             let scoped = db.with_scope(DatabaseScope::Organization {
                 org_id: root.org_id,
             });
@@ -1447,7 +1392,7 @@ pub async fn org_keys_create_handler(
                 .await
                 .is_ok_and(|key| key.org_id == root.org_id)
             {
-                return Ok(Redirect::to(&org_keys_list_url(&root)));
+                return Err(retry(KEY_FORM_USED));
             }
             tracing::info!(root_org_id = %root.org_id, %error, "Org API key rejected");
             let message = match &error {
@@ -1556,7 +1501,8 @@ pub async fn org_key_rotate_handler(
                 ),
                 templates::BreadcrumbItem::current("New secret".to_string()),
             ]);
-            Ok(rotated_secret_page(
+            Ok(key_secret_page(
+                "New Secret",
                 templates::PrivatePageContext::for_org_page("keys", &session, breadcrumbs),
                 "Save this org key's new secret now",
                 &rotated_note(
@@ -1601,73 +1547,94 @@ pub async fn org_key_revoke_handler(
 mod tests {
     use super::*;
 
-    fn ids() -> (Uuid, Uuid, Uuid, Uuid) {
-        (
-            Uuid::now_v7(),
-            Uuid::now_v7(),
-            Uuid::now_v7(),
-            Uuid::now_v7(),
-        )
+    fn form() -> KeyForm {
+        KeyForm {
+            key_id: Uuid::now_v7(),
+            user_id: Uuid::now_v7(),
+            org_id: Uuid::now_v7(),
+            env_id: Some(Uuid::now_v7()),
+        }
+    }
+
+    fn copy(form: &KeyForm) -> KeyForm {
+        KeyForm { ..*form }
     }
 
     #[test]
-    fn handoff_redeems_without_process_state() {
-        let (key, user, org, env) = ids();
-        let token = sign_api_key_handoff(key, user, org, env, "hash".into()).unwrap();
+    fn a_key_form_verifies_without_process_state() {
+        let form = form();
         // Verification reads nothing but the token and the shared secret, so
         // another app instance accepts it.
-        assert_eq!(
-            verify_api_key_handoff(&token, &key, user, org, env).as_deref(),
-            Some("hash")
-        );
+        assert!(verify_key_form(&sign_key_form(copy(&form)).unwrap(), &form));
+        let org_key = KeyForm {
+            env_id: None,
+            ..copy(&form)
+        };
+        assert!(verify_key_form(
+            &sign_key_form(copy(&org_key)).unwrap(),
+            &org_key
+        ));
     }
 
     #[test]
-    fn handoff_rejects_other_key_identity_or_scope() {
-        let (key, user, org, env) = ids();
-        let token = sign_api_key_handoff(key, user, org, env, "hash".into()).unwrap();
+    fn a_key_form_rejects_another_key_identity_scope_or_kind() {
+        let form = form();
+        let token = sign_key_form(copy(&form)).unwrap();
         let other = Uuid::now_v7();
-        assert!(verify_api_key_handoff(&token, &other, user, org, env).is_none());
-        assert!(verify_api_key_handoff(&token, &key, other, org, env).is_none());
-        assert!(verify_api_key_handoff(&token, &key, user, other, env).is_none());
-        assert!(verify_api_key_handoff(&token, &key, user, org, other).is_none());
+        for changed in [
+            KeyForm {
+                key_id: other,
+                ..copy(&form)
+            },
+            KeyForm {
+                user_id: other,
+                ..copy(&form)
+            },
+            KeyForm {
+                org_id: other,
+                ..copy(&form)
+            },
+            KeyForm {
+                env_id: Some(other),
+                ..copy(&form)
+            },
+            KeyForm {
+                env_id: None,
+                ..copy(&form)
+            },
+        ] {
+            assert!(!verify_key_form(&token, &changed));
+        }
     }
 
     #[test]
-    fn handoff_rejects_expired_tampered_and_session_signed_tokens() {
-        let (key, user, org, env) = ids();
-        let expired = ApiKeyHandoff {
-            api_key_id: key,
-            user_id: user,
-            org_id: org,
-            env_id: env,
-            key_hash: "hash".into(),
-            exp: (Utc::now().timestamp() - 1) as usize,
+    fn a_key_form_rejects_expired_tampered_and_session_signed_tokens() {
+        let form = form();
+        let signed = |exp: i64, secret: &[u8]| {
+            encode(
+                &Header::new(Algorithm::HS256),
+                &KeyFormClaims {
+                    form: copy(&form),
+                    exp: (Utc::now().timestamp() + exp) as usize,
+                },
+                &EncodingKey::from_secret(secret).unwrap(),
+            )
+            .unwrap()
         };
-        let token = encode(
-            &Header::new(Algorithm::HS256),
-            &expired,
-            &EncodingKey::from_secret(&api_key_handoff_secret().unwrap()).unwrap(),
-        )
-        .unwrap();
-        assert!(verify_api_key_handoff(&token, &key, user, org, env).is_none());
-
-        let fresh = ApiKeyHandoff {
-            exp: (Utc::now().timestamp() + 60) as usize,
-            ..expired
-        };
+        assert!(verify_key_form(
+            &signed(60, &key_form_secret().unwrap()),
+            &form
+        ));
+        assert!(!verify_key_form(
+            &signed(-1, &key_form_secret().unwrap()),
+            &form
+        ));
         let session_key = crate::auth::get_session_secret().unwrap();
-        let session_signed = encode(
-            &Header::new(Algorithm::HS256),
-            &fresh,
-            &EncodingKey::from_secret(session_key.as_bytes()).unwrap(),
-        )
-        .unwrap();
-        assert!(verify_api_key_handoff(&session_signed, &key, user, org, env).is_none());
+        assert!(!verify_key_form(&signed(60, session_key.as_bytes()), &form));
 
-        let mut tampered = sign_api_key_handoff(key, user, org, env, "hash".into()).unwrap();
+        let mut tampered = sign_key_form(copy(&form)).unwrap();
         tampered.pop();
-        assert!(verify_api_key_handoff(&tampered, &key, user, org, env).is_none());
-        assert!(verify_api_key_handoff("", &key, user, org, env).is_none());
+        assert!(!verify_key_form(&tampered, &form));
+        assert!(!verify_key_form("", &form));
     }
 }

@@ -26,9 +26,9 @@
                 </button>
             </div>
         </div>
-        <div>
+        <div class="min-w-0 col-span-2">
             <h3 class="text-xs font-medium text-gray-500 dark:text-gray-400 mb-1 uppercase tracking-wider">Function</h3>
-            <code class="language-hot text-sm">{{ task.function_name }}</code>
+            <code class="language-hot text-sm wrap-anywhere!">{{ task.function_name }}</code>
         </div>
         <div>
             <h3 class="text-xs font-medium text-gray-500 dark:text-gray-400 mb-1 uppercase tracking-wider">Status</h3>
@@ -78,9 +78,9 @@
         </div>
         {% endif %}
         {% if let Some(fn_name) = task.origin_run_fn %}
-        <div>
+        <div class="min-w-0">
             <h3 class="text-xs font-medium text-gray-500 dark:text-gray-400 mb-1 uppercase tracking-wider">Origin FN</h3>
-            <code class="language-hot text-sm">{{ fn_name }}</code>
+            <code class="language-hot text-sm wrap-anywhere!">{{ fn_name }}</code>
         </div>
         {% endif %}
     </div>

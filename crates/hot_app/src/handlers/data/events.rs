@@ -3,6 +3,7 @@ use ahash::AHashMap;
 use axum::extract::{Query, State};
 use axum::response::{IntoResponse, Json};
 use chrono::{DateTime, Utc};
+use hot::db::event::EXPECTS_HANDLER_SQL;
 use hot::db::{DatabasePool, Event, Run};
 use serde::{Deserialize, Serialize};
 use sqlx;
@@ -293,11 +294,12 @@ pub async fn event_activity_timeline_handler(
                     FROM event e
                     WHERE e.env_id = $1
                         AND e.created_at >= NOW() - ($2 || ' days')::INTERVAL
+                        AND (e.handled OR e.{})
                         {}
                     GROUP BY period, e.handled
                     ORDER BY period ASC
                     "#,
-                    group_by_clause, project_clause
+                    group_by_clause, EXPECTS_HANDLER_SQL, project_clause
                 )
             } else {
                 format!(
@@ -308,11 +310,12 @@ pub async fn event_activity_timeline_handler(
                         COUNT(*) as count
                     FROM event e
                     WHERE e.env_id = $1
+                        AND (e.handled OR e.{})
                         {}
                     GROUP BY period, e.handled
                     ORDER BY period ASC
                     "#,
-                    group_by_clause, project_clause
+                    group_by_clause, EXPECTS_HANDLER_SQL, project_clause
                 )
             };
 
@@ -421,11 +424,12 @@ pub async fn event_activity_timeline_handler(
                     FROM event e
                     WHERE e.env_id = ?
                         AND e.created_at >= datetime('now', '-' || ? || ' days')
+                        AND (e.handled OR e.{})
                         {}
                     GROUP BY period, e.handled
                     ORDER BY period ASC
                     "#,
-                    group_by_clause, project_clause
+                    group_by_clause, EXPECTS_HANDLER_SQL, project_clause
                 )
             } else {
                 format!(
@@ -436,11 +440,12 @@ pub async fn event_activity_timeline_handler(
                         COUNT(*) as count
                     FROM event e
                     WHERE e.env_id = ?
+                        AND (e.handled OR e.{})
                         {}
                     GROUP BY period, e.handled
                     ORDER BY period ASC
                     "#,
-                    group_by_clause, project_clause
+                    group_by_clause, EXPECTS_HANDLER_SQL, project_clause
                 )
             };
 

@@ -34,7 +34,7 @@
                     {{ stream.last_activity_at }}
                 </td>
                 <td class="px-3 py-2 whitespace-nowrap text-sm text-gray-500 dark:text-gray-400">
-                    {{ stream.duration_ms }} ms
+                    {{ stream.duration_formatted }}
                 </td>
                 <td class="px-3 py-2 whitespace-nowrap text-sm text-gray-900 dark:text-white">
                     {{ stream.total_runs|commafy }}
@@ -85,7 +85,7 @@
             </div>
             <div class="flex justify-between">
                 <span class="text-gray-600 dark:text-gray-400">Duration:</span>
-                <span class="text-gray-700 dark:text-gray-300 text-xs">{{ stream.duration_ms }} ms</span>
+                <span class="text-gray-700 dark:text-gray-300 text-xs">{{ stream.duration_formatted }}</span>
             </div>
             <div class="flex justify-between">
                 <span class="text-gray-600 dark:text-gray-400">Runs:</span>

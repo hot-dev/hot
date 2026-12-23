@@ -219,7 +219,21 @@ function sseStatus() {
                 this.filterTask = container.dataset.sseFilterTask || null;
             }
 
-            this.connect();
+            // Browsers open at most six HTTP/1.1 connections to a server, shared
+            // by every tab, and each live page holds one. There, only visible
+            // tabs keep theirs, so a seventh tab can still load. HTTP/2 and
+            // HTTP/3 have no such limit.
+            const navigation = performance.getEntriesByType('navigation')[0];
+            const pauseWhileHidden = !/^h[23]/.test(navigation?.nextHopProtocol || '');
+
+            if (pauseWhileHidden && document.hidden) {
+                // Opened in a background tab. Catch up from when it loaded.
+                this.hasConnectedOnce = true;
+                this.wasDisconnected = true;
+                this.pendingReconnectOnVisible = true;
+            } else {
+                this.connect();
+            }
 
             // Close the stream when the page is really going away. pagehide is
             // used instead of beforeunload, which also fires for downloads and
@@ -229,9 +243,14 @@ function sseStatus() {
             this.boundPageShow = (e) => {
                 if (e.persisted) this.connect();
             };
-            // Resume paused backoff when the tab refocuses
+            // Resume a paused stream or backoff when the tab refocuses
             this.boundVisibilityChange = () => {
-                if (!document.hidden && this.pendingReconnectOnVisible) {
+                if (document.hidden) {
+                    if (pauseWhileHidden) {
+                        this.suspend();
+                        this.pendingReconnectOnVisible = true;
+                    }
+                } else if (this.pendingReconnectOnVisible) {
                     this.pendingReconnectOnVisible = false;
                     this.connect();
                 }
@@ -371,14 +390,35 @@ function sseStatus() {
             // The subscription has no replay, so events published while no
             // stream was open are lost. That includes the short gap of every
             // 5-minute server recycle. Catch up on each reopen: one refresh in
-            // auto mode; in manual mode flag new data only after a real outage
-            // so the chip does not light up on every recycle.
+            // auto mode; in manual mode check for new data, but only after a
+            // real gap rather than on every recycle.
             if (isReopen) {
                 if (this.mode === 'auto') {
                     this.runRefresh(false);
                 } else if (recoveredFromOutage) {
-                    this.hasNewData = true;
+                    this.checkForMissedData();
                 }
+            }
+        },
+
+        // Compare the listed rows with the server's, by the IDs and status
+        // badges they show, so the chip lights up only when something changed.
+        async checkForMissedData() {
+            const rows = (root) => Array.from(
+                root.querySelectorAll('main table [data-full-uuid], main table .badge'),
+                (el) => el.dataset.fullUuid || el.textContent.trim()
+            ).join('\n');
+            try {
+                const response = await fetch(window.location.href, {
+                    headers: { Accept: 'text/html' },
+                    cache: 'no-store'
+                });
+                if (!response.ok) throw new Error(`HTTP ${response.status}`);
+                const latest = new DOMParser().parseFromString(await response.text(), 'text/html');
+                if (rows(latest) !== rows(document)) this.hasNewData = true;
+            } catch (e) {
+                // Unknown, so offer the refresh.
+                this.hasNewData = true;
             }
         },
 

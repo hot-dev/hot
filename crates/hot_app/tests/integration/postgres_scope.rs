@@ -393,8 +393,8 @@ async fn lifecycle_and_browser_scope(postgres: &PrivilegedDb) -> TestResult {
     let page_a = format!("/stores?{scope_a}");
     let page_b = format!("/stores?{scope_b}");
 
-    // Generate in A, switch the browser to B, and submit the old form. The
-    // pending secret must not migrate to B or be consumed by the wrong scope.
+    // Open the form in A, switch the browser to B, and submit the old form. The
+    // key must not land in B, and A's form must still work afterwards.
     let pending = client.get(&format!("/keys/new?{scope_a}")).await;
     pending.assert_status(StatusCode::OK);
     let key_id = pending
@@ -406,9 +406,9 @@ async fn lifecycle_and_browser_scope(postgres: &PrivilegedDb) -> TestResult {
         .next()
         .unwrap()
         .to_string();
-    let handoff_token = pending
+    let form_token = pending
         .body
-        .split("name=\"handoff_token\" value=\"")
+        .split("name=\"form_token\" value=\"")
         .nth(1)
         .unwrap()
         .split('"')
@@ -417,7 +417,7 @@ async fn lifecycle_and_browser_scope(postgres: &PrivilegedDb) -> TestResult {
         .to_owned();
     let key_form = [
         ("api_key_id", key_id.as_str()),
-        ("handoff_token", handoff_token.as_str()),
+        ("form_token", form_token.as_str()),
         ("description", "lifecycle-ui-key"),
         ("access_level", "full"),
     ];
@@ -432,21 +432,28 @@ async fn lifecycle_and_browser_scope(postgres: &PrivilegedDb) -> TestResult {
     let created = client
         .post_form(&format!("/keys/new?{scope_a}"), &key_form)
         .await;
-    created.assert_status(StatusCode::SEE_OTHER);
-    let key_redirect = created.location().unwrap().to_owned();
-    assert_eq!(key_redirect, format!("/keys?{scope_a}"));
+    created.assert_status(StatusCode::OK);
+    assert!(created.body.contains("data-issued-secret"));
+    let key_list = format!("/keys?{scope_a}");
+    assert!(
+        created
+            .body
+            .contains(&format!("href=\"{}\"", key_list.replace('&', "&#38;"))),
+        "{}",
+        created.body
+    );
     let key_env: Uuid = sqlx::query_scalar("SELECT env_id FROM hot.api_key WHERE api_key_id=$1")
         .bind(Uuid::parse_str(&key_id)?)
         .fetch_one(&admin)
         .await?;
     assert_eq!(key_env, a.env);
-    // Simulate another tab switching after the mutation response but before
-    // following its redirect. The redirect itself must carry A's authority.
+    // Simulate another tab switching while the new key is on screen. The link
+    // back to the list must carry A's authority.
     client
         .post_form(&format!("/switch-org/{}", b.org), &[])
         .await
         .assert_status(StatusCode::SEE_OTHER);
-    let returned = client.get(&key_redirect).await;
+    let returned = client.get(&key_list).await;
     returned.assert_status(StatusCode::OK);
     assert!(returned.body.contains("lifecycle-ui-key"));
     assert!(!returned.body.contains(&format!("{}-api-key", b.marker)));

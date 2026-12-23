@@ -3,6 +3,7 @@ use ahash::AHashMap;
 use axum::extract::{Path, Query, State};
 use axum::response::{IntoResponse, Json};
 use chrono::{DateTime, Utc};
+use hot::db::event::EXPECTS_HANDLER_SQL;
 use hot::db::{Build, DatabasePool, Event, Run, Stream};
 use serde::{Deserialize, Serialize};
 use sqlx;
@@ -254,6 +255,7 @@ pub struct StreamMetrics {
     total_streams: i64,
     total_events: i64,
     handled_events: i64,
+    unhandled_events: i64,
     total_runs: i64,
     running_count: i64,
     succeeded_count: i64,
@@ -411,20 +413,24 @@ pub async fn stream_metrics_handler(
                     COUNT(*) FILTER (WHERE EXISTS (
                         SELECT 1 FROM run r2
                         WHERE r2.event_id = e.event_id AND r2.env_id = e.env_id
-                    )) as handled
+                    )) as handled,
+                    COUNT(*) FILTER (WHERE e.{} AND NOT EXISTS (
+                        SELECT 1 FROM run r2
+                        WHERE r2.event_id = e.event_id AND r2.env_id = e.env_id
+                    )) as unhandled
                 FROM event e
                 WHERE e.env_id = $1 {} {}"#,
-                time_clause_event, event_project_clause
+                EXPECTS_HANDLER_SQL, time_clause_event, event_project_clause
             );
             let mut event_qb =
                 sqlx::query_as(sqlx::AssertSqlSafe(event_query.as_str())).bind(env_id);
             if let Some(ref pid) = project_id {
                 event_qb = event_qb.bind(pid);
             }
-            let (total_events, handled_events): (i64, i64) =
+            let (total_events, handled_events, unhandled_events): (i64, i64, i64) =
                 event_qb.fetch_one(pg_pool).await.unwrap_or_else(|e| {
                     tracing::error!("Failed to get event metrics: {}", e);
-                    (0, 0)
+                    (0, 0, 0)
                 });
 
             let stream_project_clause = if project_id.is_some() {
@@ -495,6 +501,7 @@ pub async fn stream_metrics_handler(
                 total_streams,
                 total_events,
                 handled_events,
+                unhandled_events,
                 total_runs,
                 running_count,
                 succeeded_count,
@@ -593,20 +600,24 @@ pub async fn stream_metrics_handler(
                     SUM(CASE WHEN EXISTS (
                         SELECT 1 FROM run r2
                         WHERE r2.event_id = e.event_id AND r2.env_id = e.env_id
-                    ) THEN 1 ELSE 0 END) as handled
+                    ) THEN 1 ELSE 0 END) as handled,
+                    COUNT(CASE WHEN e.{} AND NOT EXISTS (
+                        SELECT 1 FROM run r2
+                        WHERE r2.event_id = e.event_id AND r2.env_id = e.env_id
+                    ) THEN 1 END) as unhandled
                 FROM event e
                 WHERE e.env_id = ? {} {}"#,
-                time_clause_event, event_project_clause
+                EXPECTS_HANDLER_SQL, time_clause_event, event_project_clause
             );
             let mut event_qb =
                 sqlx::query_as(sqlx::AssertSqlSafe(event_query.as_str())).bind(env_id);
             if let Some(ref pid) = project_id {
                 event_qb = event_qb.bind(pid);
             }
-            let (total_events, handled_events): (i64, i64) =
+            let (total_events, handled_events, unhandled_events): (i64, i64, i64) =
                 event_qb.fetch_one(sqlite_pool).await.unwrap_or_else(|e| {
                     tracing::error!("Failed to get event metrics (sqlite): {}", e);
-                    (0, 0)
+                    (0, 0, 0)
                 });
 
             let stream_project_clause = if project_id.is_some() {
@@ -678,6 +689,7 @@ pub async fn stream_metrics_handler(
                 total_streams,
                 total_events,
                 handled_events,
+                unhandled_events,
                 total_runs,
                 running_count,
                 succeeded_count,

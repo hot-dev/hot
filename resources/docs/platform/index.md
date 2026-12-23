@@ -4,7 +4,7 @@ description: "Understand Hot's platform model for projects, functions, runs, eve
 
 # Hot Platform
 
-The Hot Platform is a complete backend workflow automation system. It combines a purpose-built programming language with managed infrastructure for running, monitoring, and scaling your workflows.
+Hot is a high-level language and platform for AI workflows and agents. The language is where you write them. The platform runs, monitors, and scales them.
 
 Start with the [Platform Execution Model](/docs/platform/execution-model) to see
 how events, handlers, runs, tasks, retries, workers, and streams fit together.
