@@ -234,6 +234,9 @@ keys your Hot code reads:
 })
 ```
 
+`hot run`, `hot eval` and `hot repl` load it too. A variable set with
+`hot ctx set --local` or in the local Hot App overrides the same key in the file.
+
 `hot init` adds both `.env` and `hot/ctx.hot` to `.gitignore`.
 
 ### Deployed Projects
