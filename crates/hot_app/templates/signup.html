@@ -1,8 +1,8 @@
 {% extends "public_layout.html" %}
 
 {% block content %}
-<div class="accent-aura flex justify-center items-center mt-10">
-    <div class="relative z-10 glass rounded-lg backdrop-blur-md p-8 border border-gray-200 dark:border-gray-700 bg-white/70 dark:bg-gray-800/70 max-w-md w-full shadow-lg">
+<div class="flex justify-center items-center mt-10">
+    <div class="rounded-lg p-8 border border-gray-200 dark:border-gray-700 bg-white dark:bg-gray-800 max-w-md w-full">
         <div class="mb-8 text-center">
             <h1 class="text-xl font-bold flex items-center justify-center">
                 {% if plan != "" %}
@@ -14,7 +14,7 @@
             {% if plan == "hot-free" %}
             <p class="text-gray-600 dark:text-gray-400 mt-2">{{ plan_display_name }} plan</p>
             {% if page_context.is_hot_cloud %}
-            <p class="text-xs text-gray-500 dark:text-gray-500 mt-1">No charge &mdash; card verification only</p>
+            <p class="text-xs text-gray-500 dark:text-gray-500 mt-1">Your card verifies your account. No charge.</p>
             {% endif %}
             {% elif plan != "" %}
             <p class="text-gray-600 dark:text-gray-400 mt-2">{{ plan_display_name }} plan</p>
@@ -48,37 +48,37 @@
             <div class="mb-6">
                 <label for="email" class="block text-sm font-medium text-gray-700 dark:text-gray-300 mb-2">Email</label>
                 <div class="relative">
-                    <div class="absolute inset-y-0 left-0 pl-3 flex items-center pointer-events-none text-gray-500">
+                    <div class="absolute z-10 inset-y-0 left-0 pl-3 flex items-center pointer-events-none text-gray-500">
                         <svg xmlns="http://www.w3.org/2000/svg" class="h-5 w-5" viewBox="0 0 20 20" fill="currentColor">
                             <path d="M2.003 5.884L10 9.882l7.997-3.998A2 2 0 0016 4H4a2 2 0 00-1.997 1.884z" />
                             <path d="M18 8.118l-8 4-8-4V14a2 2 0 002 2h12a2 2 0 002-2V8.118z" />
                         </svg>
                     </div>
-                    <input type="email" id="email" name="email" value="{{ email }}" class="font-mono w-full pl-10 pr-4 py-2 bg-white/50 dark:bg-gray-800 border border-gray-300 dark:border-gray-700 rounded-md focus:ring-2 focus:ring-hot-red-500 focus:border-hot-red-500 backdrop-blur-sm" placeholder="you@example.com" required />
+                    <input type="email" id="email" name="email" value="{{ email }}" class="font-mono w-full pl-10 pr-4 py-2 bg-white dark:bg-gray-900 border border-gray-300 dark:border-gray-700 rounded-md focus:ring-2 focus:ring-hot-red-500 focus:border-hot-red-500" placeholder="you@example.com" required />
                 </div>
             </div>
 
             <div class="mb-6">
                 <label for="name" class="block text-sm font-medium text-gray-700 dark:text-gray-300 mb-2">Full name</label>
                 <div class="relative">
-                    <div class="absolute inset-y-0 left-0 pl-3 flex items-center pointer-events-none text-gray-500">
+                    <div class="absolute z-10 inset-y-0 left-0 pl-3 flex items-center pointer-events-none text-gray-500">
                         <svg xmlns="http://www.w3.org/2000/svg" class="h-5 w-5" viewBox="0 0 20 20" fill="currentColor">
                             <path fill-rule="evenodd" d="M10 9a3 3 0 100-6 3 3 0 000 6zm-7 9a7 7 0 1114 0H3z" clip-rule="evenodd" />
                         </svg>
                     </div>
-                    <input type="text" id="name" name="name" value="{{ name }}" class="font-mono w-full pl-10 pr-4 py-2 bg-white/50 dark:bg-gray-800 border border-gray-300 dark:border-gray-700 rounded-md focus:ring-2 focus:ring-hot-red-500 focus:border-hot-red-500 backdrop-blur-sm" placeholder="Your full name" required />
+                    <input type="text" id="name" name="name" value="{{ name }}" class="font-mono w-full pl-10 pr-4 py-2 bg-white dark:bg-gray-900 border border-gray-300 dark:border-gray-700 rounded-md focus:ring-2 focus:ring-hot-red-500 focus:border-hot-red-500" placeholder="Your full name" required />
                 </div>
             </div>
 
             <div class="mb-6">
                 <label for="password" class="block text-sm font-medium text-gray-700 dark:text-gray-300 mb-2">Password</label>
                 <div class="relative">
-                    <div class="absolute inset-y-0 left-0 pl-3 flex items-center pointer-events-none text-gray-500">
+                    <div class="absolute z-10 inset-y-0 left-0 pl-3 flex items-center pointer-events-none text-gray-500">
                         <svg xmlns="http://www.w3.org/2000/svg" class="h-5 w-5" viewBox="0 0 20 20" fill="currentColor">
                             <path fill-rule="evenodd" d="M5 9V7a5 5 0 0110 0v2a2 2 0 012 2v5a2 2 0 01-2 2H5a2 2 0 01-2-2v-5a2 2 0 012-2zm8-2v2H7V7a3 3 0 016 0z" clip-rule="evenodd" />
                         </svg>
                     </div>
-                    <input type="password" id="password" name="password" class="font-mono w-full pl-10 pr-10 py-2 bg-white/50 dark:bg-gray-800 border border-gray-300 dark:border-gray-700 rounded-md focus:ring-2 focus:ring-hot-red-500 focus:border-hot-red-500 backdrop-blur-sm" placeholder="••••••••" required minlength="8" />
+                    <input type="password" id="password" name="password" class="font-mono w-full pl-10 pr-10 py-2 bg-white dark:bg-gray-900 border border-gray-300 dark:border-gray-700 rounded-md focus:ring-2 focus:ring-hot-red-500 focus:border-hot-red-500" placeholder="••••••••" required minlength="8" />
                     <button type="button" id="toggle_password" aria-label="Show password" class="absolute inset-y-0 right-0 pr-3 flex items-center text-gray-500 hover:text-gray-700 dark:hover:text-gray-300 focus-ring">
                         <svg id="password_eye" xmlns="http://www.w3.org/2000/svg" class="h-5 w-5" viewBox="0 0 20 20" fill="currentColor">
                             <path d="M10 12a2 2 0 100-4 2 2 0 000 4z" />
