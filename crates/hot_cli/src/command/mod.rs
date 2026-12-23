@@ -32,6 +32,7 @@ pub(crate) mod repl;
 pub(crate) mod run;
 pub(crate) mod scheduler;
 pub(crate) mod test;
+pub(crate) mod webhooks;
 pub(crate) mod worker;
 
 /// Whether CLI output should include ANSI color codes: only in local

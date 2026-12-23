@@ -102,19 +102,39 @@ pub(crate) async fn run_context(
             value,
             description,
         } => {
-            let proj = Project::get_project_by_env_and_name(&db, &env.env_id, project_name)
-                .await
-                .map_err(|e| format!("Failed to get project '{}': {}", project_name, e))?
-                .ok_or_else(|| {
-                    format!(
-                        "Project '{}' not found in environment '{}'",
-                        project_name, env.name
-                    )
-                })?;
-
             // Validate that the value is valid Hot code
             let validated_val = Context::validate_hot_value(value)
                 .map_err(|e| format!("Invalid Hot code: {}", e))?;
+
+            let existing_project =
+                Project::get_project_by_env_and_name(&db, &env.env_id, project_name)
+                    .await
+                    .map_err(|e| format!("Failed to get project '{}': {}", project_name, e))?;
+            let proj = match existing_project {
+                Some(proj) => proj,
+                // A new project has no record until `hot dev` or a deploy
+                // makes one, and its variables may be set before either.
+                None if hot::project::get_project_names(conf)
+                    .iter()
+                    .any(|name| name == project_name) =>
+                {
+                    Project::insert_or_get_project(
+                        &db,
+                        &uuid::Uuid::now_v7(),
+                        &env.env_id,
+                        project_name,
+                        &user_id,
+                    )
+                    .await
+                    .map_err(|e| format!("Failed to create project '{}': {}", project_name, e))?
+                }
+                None => {
+                    return Err(format!(
+                        "Project '{}' not found in environment '{}'",
+                        project_name, env.name
+                    ));
+                }
+            };
 
             // Encrypt the value
             let encrypted_value = Context::set_value_from_val(&validated_val, &encryption, &org_id)
@@ -166,7 +186,10 @@ pub(crate) async fn run_context(
             project_name: project_arg,
         } => {
             let target_project = project_arg.as_deref().unwrap_or(project_name);
-            run_context_required(conf, &db, &org_id, &env, target_project).await?;
+            // A project named here has to be named in the hint too, or the
+            // pasted command sets the default project's variable.
+            let named = project_arg.is_some() || global.project.is_some();
+            run_context_required(conf, &db, &org_id, &env, target_project, named).await?;
         }
         ContextAction::Delete { key } => {
             let proj = Project::get_project_by_env_and_name(&db, &env.env_id, project_name)
@@ -204,13 +227,14 @@ pub(crate) async fn run_context(
 /// the set of required ctx keys reachable from user code, and cross-checks
 /// against the env-level + project-level ctx vars currently set in the
 /// local DB. Prints a single table with status per key plus the exact
-/// `hot ctx set` invocation for any unset keys.
+/// `hot ctx set --local` invocation for any unset keys.
 async fn run_context_required(
     conf: &Val,
     db: &hot::db::DatabasePool,
     org_id: &uuid::Uuid,
     env: &hot::db::Env,
     project_name: &str,
+    name_project_in_hint: bool,
 ) -> Result<(), String> {
     use hot::context_encryption::ContextEncryption;
     use hot::db::Project;
@@ -322,7 +346,8 @@ async fn run_context_required(
             width = key_col_width
         );
         if !is_set {
-            println!("         hot ctx set {} <value>", key,);
+            let project = name_project_in_hint.then_some(project_name);
+            println!("         {}", hot::build::ctx_set_command(key, project));
         }
     }
 

@@ -824,6 +824,18 @@ pub(crate) fn extract_options_from_command(command: &Command) -> ExtractedOption
             None,
             Some(show_conf.clone()),
         ),
+        Command::Webhooks {
+            global, show_conf, ..
+        } => (
+            global.clone(),
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            Some(show_conf.clone()),
+        ),
         Command::Projects {
             global, show_conf, ..
         } => (
@@ -1710,6 +1722,11 @@ pub(crate) fn show_command_config(command: &Option<Command>, conf: &Val) {
         Some(Command::Projects { .. }) => {
             // Projects command uses: db config (for --local) and remote config (for API)
             let config_keys = vec!["db.uri", "set.remote", "remote", "profile"];
+            filter_config(conf, &config_keys)
+        }
+        Some(Command::Webhooks { .. }) => {
+            // Webhooks command uses: db config, and the API's address for the URLs
+            let config_keys = vec!["db.uri", "profile", "api.host", "api.port"];
             filter_config(conf, &config_keys)
         }
         Some(Command::Project { .. }) => {

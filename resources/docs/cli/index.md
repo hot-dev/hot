@@ -444,7 +444,8 @@ hot context required --local
 ```
 
 It prints each required key with `SET` or `UNSET`, the namespace that requires
-it, and whether a deploy would succeed, warn or block.
+it, and whether a deploy would succeed, warn or block. Under each unset key is
+the `hot ctx set --local` command that sets it.
 
 ### hot cache
 
@@ -521,6 +522,26 @@ hot projects --limit 50 --offset 50  # The second page of 50
 `--limit` is the number of projects to show (default: 20) and `--offset` the
 number to skip (default: 0).
 
+### hot webhooks
+
+List the [webhook](/docs/webhooks) URLs of the code deployed in the current
+environment, each with its secret token.
+
+> **Note:** Listing Hot Cloud webhooks from the CLI is not implemented yet; copy the URL from the **Webhooks** page in Hot App. Pass `--local` to list the ones in the database in `hot.db.uri` directly (no server needs to be running).
+
+```bash
+hot webhooks --local                 # List every project's webhook URLs
+hot webhooks --local -p my-project   # List one project's
+```
+
+A webhook is listed once `hot dev` or `hot deploy --local` has deployed it. The
+URL starts with the address in `hot.api.host` and `hot.api.port`, or with
+`HOT_API_URL` when it is set. A port given only on another command's line, as in
+`hot dev --api.port 8080`, doesn't show here. Set it in `hot.hot` instead.
+
+Anyone who has the whole URL can call the webhook, so keep it out of logs and
+shared output.
+
 ### hot deps
 
 Manage dependencies:
@@ -559,8 +580,9 @@ hot context required --local                        # List the variables your co
 ```
 
 A value is a Hot expression, so a string needs its own quotes inside the
-shell's: `'"sk-xxx"'`. `-d, --description` stores a description that
-`hot context list` shows beside the key. `hot ctx` is an alias for
+shell's: `'"sk-xxx"'`. You can set variables for any project `hot.hot` defines,
+before its first `hot dev` or deploy. `-d, --description` stores a description
+that `hot context list` shows beside the key. `hot ctx` is an alias for
 `hot context`. For `hot context required`, see
 [Required context variables](#required-context-variables).
 

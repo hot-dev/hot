@@ -884,9 +884,9 @@ pub fn create_manifest(
     // Convert ctx_requirements to manifest format.
     //
     // Each entry is a Map: `{key, declared-by, source-file}` so deploy-time
-    // tooling can show actionable warnings ("required by ::slack::api/request
-    // — set with: hot ctx set slack.api.key <value>"). We keep just the
-    // `required: true` keys here; defaults/optional keys don't gate deploy.
+    // tooling can show actionable warnings ("required by
+    // ::slack::api/request"). We keep just the `required: true` keys here;
+    // defaults/optional keys don't gate deploy.
     //
     // NOTE: older bundles wrote a flat `Vec<Str>` of keys. Readers must
     // accept both shapes; see `extract_ctx_requirements_from_build`.

@@ -295,6 +295,8 @@ async fn rebuild(
         &env.env_id,
         storage,
         strict,
+        // A failure's text is emailed to the organization's admins.
+        crate::build::CtxSetIn::HotApp,
     )
     .await?;
     crate::build::validate_box_requirements_for_deploy(

@@ -96,6 +96,19 @@ impl WebhookWithProject {
     pub fn auth_mode(&self) -> &str {
         webhook_auth_mode_from_meta(self.meta.as_ref())
     }
+
+    /// The URL that calls this webhook on the API at `api_url`. It ends in
+    /// the webhook's secret token, so show it only to someone who may call
+    /// the webhook, and keep it out of logs.
+    pub fn url(&self, api_url: &str, org_slug: &str, env_name: &str) -> String {
+        format!(
+            "{}/webhook/{org_slug}/{env_name}/{}{}/{}",
+            api_url.trim_end_matches('/'),
+            self.service,
+            self.path,
+            uuid_short(&self.webhook_id)
+        )
+    }
 }
 
 impl Webhook {
