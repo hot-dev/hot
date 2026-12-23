@@ -41,6 +41,28 @@ pub fn get_api_url() -> String {
     }
 }
 
+/// The Hot API's URL for a process that has the resolved configuration. Local
+/// development takes the host and port the API was started with, so a changed
+/// `api.port` shows in the addresses the App prints.
+pub fn api_url(conf: &crate::val::Val) -> String {
+    if env::var("HOT_API_URL").is_ok() || !is_local_dev() {
+        return get_api_url();
+    }
+    local_api_url(conf)
+}
+
+fn local_api_url(conf: &crate::val::Val) -> String {
+    let host = conf.get_str_or_default("api.host", "localhost");
+    // An unspecified address is one to listen on, not one to call.
+    let host = match host.trim_matches(['[', ']']) {
+        "" | "0.0.0.0" | "::" => "localhost".to_string(),
+        host if host.contains(':') => format!("[{host}]"),
+        host => host.to_string(),
+    };
+    let port = conf.get_int_or_default("api.port", 4681);
+    format!("http://{host}:{port}")
+}
+
 /// Get the Hot Web URL based on HOT_ENV or explicit HOT_WEB_URL
 pub fn get_web_url() -> String {
     // First check for explicit HOT_WEB_URL
@@ -640,5 +662,22 @@ pub mod retry {
             assert_eq!(config.delay_for_attempt(1), 2000);
             assert_eq!(config.delay_for_attempt(2), 4000);
         }
+    }
+}
+
+#[cfg(test)]
+mod api_url_tests {
+    use super::local_api_url;
+    use crate::val;
+
+    #[test]
+    fn the_local_api_url_is_the_address_the_api_listens_on() {
+        assert_eq!(local_api_url(&val!({})), "http://localhost:4681");
+        let url = |host: &str| local_api_url(&val!({"api": {"host": host, "port": 4691}}));
+        for unspecified in ["", "0.0.0.0", "::", "[::]"] {
+            assert_eq!(url(unspecified), "http://localhost:4691", "{unspecified:?}");
+        }
+        assert_eq!(url("192.168.1.5"), "http://192.168.1.5:4691");
+        assert_eq!(url("::1"), "http://[::1]:4691");
     }
 }

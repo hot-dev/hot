@@ -23,6 +23,11 @@ pub enum EventError {
 /// because it is correct for both shapes as text and can use an index.
 const SQLITE_CREATED_SINCE: &str = " AND created_at >= ? AND julianday(created_at) >= julianday(?)";
 
+/// Leaves out events that Hot itself sends and that need no handler: a deploy
+/// says a build went live, whether or not anything listens. An app's own event
+/// without a handler is a problem to report; one of these isn't.
+pub const EXPECTS_HANDLER_SQL: &str = "event_type <> 'hot:deploy:activated'";
+
 /// Where a resend of a publish stands with its event's enqueue (see
 /// [`Event::claim_enqueue`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -268,25 +273,31 @@ impl Event {
         }
     }
 
-    /// Get count of unhandled events by environment (events with no associated runs)
+    /// Whether nothing handled this event and something should have.
+    pub fn is_unhandled(&self) -> bool {
+        !self.handled && self.event_type != crate::db::build::BUILD_ACTIVATED_EVENT
+    }
+
+    /// Get count of unhandled events by environment: events with no associated
+    /// runs, other than those that need no handler
     pub async fn get_unhandled_count_by_env(
         db: &crate::db::DatabasePool,
         env_id: &Uuid,
     ) -> Result<i64, EventError> {
         match db {
             crate::db::DatabasePool::Postgres(pg_pool) => {
-                let count: i64 = sqlx::query_scalar(
-                    "SELECT COUNT(*) FROM event WHERE env_id = $1 AND handled = false",
-                )
+                let count: i64 = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+                    "SELECT COUNT(*) FROM event WHERE env_id = $1 AND handled = false AND {EXPECTS_HANDLER_SQL}",
+                )))
                 .bind(env_id)
                 .fetch_one(pg_pool)
                 .await?;
                 Ok(count)
             }
             crate::db::DatabasePool::Sqlite(sqlite_pool) => {
-                let count: i64 = sqlx::query_scalar(
-                    "SELECT COUNT(*) FROM event WHERE env_id = ? AND handled = 0",
-                )
+                let count: i64 = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+                    "SELECT COUNT(*) FROM event WHERE env_id = ? AND handled = 0 AND {EXPECTS_HANDLER_SQL}",
+                )))
                 .bind(env_id)
                 .fetch_one(sqlite_pool)
                 .await?;
@@ -351,6 +362,10 @@ impl Event {
                 if let Some(_handled) = handled_filter {
                     param_count += 1;
                     query.push_str(&format!(" AND handled = ${}", param_count));
+                }
+                if handled_filter == Some(false) {
+                    query.push_str(" AND ");
+                    query.push_str(EXPECTS_HANDLER_SQL);
                 }
 
                 // Note: project_id filter removed - projects are now derived from runs, not streams
@@ -461,6 +476,10 @@ impl Event {
                 if handled_filter.is_some() {
                     query.push_str(" AND handled = ?");
                 }
+                if handled_filter == Some(false) {
+                    query.push_str(" AND ");
+                    query.push_str(EXPECTS_HANDLER_SQL);
+                }
 
                 // project_id filter removed
 
@@ -569,6 +588,10 @@ impl Event {
                     param_count += 1;
                     query.push_str(&format!(" AND handled = ${}", param_count));
                 }
+                if handled_filter == Some(false) {
+                    query.push_str(" AND ");
+                    query.push_str(EXPECTS_HANDLER_SQL);
+                }
 
                 // project_id filter removed
 
@@ -659,6 +682,10 @@ impl Event {
 
                 if handled_filter.is_some() {
                     query.push_str(" AND handled = ?");
+                }
+                if handled_filter == Some(false) {
+                    query.push_str(" AND ");
+                    query.push_str(EXPECTS_HANDLER_SQL);
                 }
 
                 // project_id filter removed
@@ -1571,11 +1598,46 @@ impl Event {
 
 #[cfg(test)]
 mod tests {
-    use super::{EnqueueClaim, Event, EventError};
+    use super::{EXPECTS_HANDLER_SQL, EnqueueClaim, Event, EventError};
     use crate::db::create_db_pool;
     use crate::val;
     use chrono::{Duration, Utc};
     use uuid::Uuid;
+
+    #[tokio::test]
+    async fn a_deploy_with_no_handler_is_not_an_unhandled_event() {
+        use crate::db::build::BUILD_ACTIVATED_EVENT;
+        assert!(EXPECTS_HANDLER_SQL.contains(&format!("'{BUILD_ACTIVATED_EVENT}'")));
+
+        let db = crate::db::test_db().await;
+        let data = crate::db::insert_test_data(&db).await.unwrap();
+        let count = || async {
+            Event::get_unhandled_count_by_env(&db, &data.env_id)
+                .await
+                .unwrap()
+        };
+        let before = count().await;
+        for event_type in [BUILD_ACTIVATED_EVENT, "order:created"] {
+            let event_id = Uuid::now_v7();
+            Event::insert_event(
+                &db,
+                &event_id,
+                &data.env_id,
+                &data.stream_id,
+                event_type,
+                &serde_json::json!({}),
+                Utc::now(),
+                &data.user_id,
+                None,
+            )
+            .await
+            .unwrap();
+            let event = Event::get_event(&db, &event_id).await.unwrap();
+            assert!(!event.handled);
+            assert_eq!(event.is_unhandled(), event_type == "order:created");
+        }
+        assert_eq!(count().await, before + 1);
+    }
 
     #[tokio::test]
     async fn an_enqueue_lease_goes_to_one_publisher_at_a_time() {

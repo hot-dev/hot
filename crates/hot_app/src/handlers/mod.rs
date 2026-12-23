@@ -97,6 +97,49 @@ pub(crate) fn error_page_with(
     }
 }
 
+/// A browser opening a page, rather than a script, form post or HTMX swap.
+fn is_page_navigation(request: &axum::extract::Request) -> bool {
+    request.method() == axum::http::Method::GET
+        && !is_htmx_request(request.headers())
+        && request
+            .headers()
+            .get(axum::http::header::ACCEPT)
+            .and_then(|accept| accept.to_str().ok())
+            .is_some_and(|accept| accept.contains("text/html"))
+}
+
+/// Answer an address no route matches. A signed-in visitor continues to the
+/// session layer and gets the error page in the app layout. Anyone else gets a
+/// public page, not a sign-in form for a page that doesn't exist.
+pub async fn unknown_address(
+    axum::extract::Extension(conf): axum::extract::Extension<hot::val::Val>,
+    cookies: axum_extra::extract::cookie::CookieJar,
+    request: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> axum::response::Response {
+    use askama::Template;
+    let status = axum::http::StatusCode::NOT_FOUND;
+    if !is_page_navigation(&request) {
+        return axum::response::IntoResponse::into_response(status);
+    }
+    if crate::auth::has_or_gets_session(&cookies, &conf) {
+        return next.run(request).await;
+    }
+    let template = crate::templates::PublicErrorPage {
+        title: "Not found".to_string(),
+        page_context: crate::templates::PublicPageContext::new_with_conf("error", &conf),
+        status: status.as_u16(),
+        heading: "Not found".to_string(),
+        message: "Nothing exists at this address.".to_string(),
+    };
+    match template.render() {
+        Ok(html) => {
+            axum::response::IntoResponse::into_response((status, axum::response::Html(html)))
+        }
+        Err(_) => plain_text_error(status, template.message),
+    }
+}
+
 /// Render bare and plain-text error responses to page navigations as the shared error page,
 /// so unknown ids and malformed paths get the app layout and a real status code. JSON, HTML,
 /// HTMX and non-GET responses pass through unchanged.
@@ -105,13 +148,7 @@ pub async fn render_error_pages(
     next: axum::middleware::Next,
 ) -> axum::response::Response {
     use axum::http::{StatusCode, header};
-    let navigation = request.method() == axum::http::Method::GET
-        && !is_htmx_request(request.headers())
-        && request
-            .headers()
-            .get(header::ACCEPT)
-            .and_then(|accept| accept.to_str().ok())
-            .is_some_and(|accept| accept.contains("text/html"));
+    let navigation = is_page_navigation(&request);
     let session = request.extensions().get::<crate::auth::Session>().cloned();
     let response = next.run(request).await;
     let status = response.status();

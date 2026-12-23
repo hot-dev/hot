@@ -195,13 +195,13 @@ async fn a_new_key_can_expire_and_shows_when() {
     let (mut client, td) = admin_client().await;
     let new = in_env("/keys/new", &td);
     let page = client.get(&new).await;
-    let (key_id, handoff) = (
+    let (key_id, form_token) = (
         field(&page.body, "api_key_id"),
-        field(&page.body, "handoff_token"),
+        field(&page.body, "form_token"),
     );
     let rejected = [
         ("api_key_id", key_id.as_str()),
-        ("handoff_token", handoff.as_str()),
+        ("form_token", form_token.as_str()),
         ("description", "expiring"),
         ("expires_in_days", "0"),
         ("access_level", "full"),
@@ -213,7 +213,7 @@ async fn a_new_key_can_expire_and_shows_when() {
     let huge = format!(r#"{{"run:*": ["read"{}]}}"#, r#", "read""#.repeat(40_000));
     let oversized = [
         ("api_key_id", field(&page.body, "api_key_id")),
-        ("handoff_token", field(&page.body, "handoff_token")),
+        ("form_token", field(&page.body, "form_token")),
         ("description", "oversized".to_string()),
         ("access_level", "restricted".to_string()),
         ("permissions", huge),
@@ -230,14 +230,33 @@ async fn a_new_key_can_expire_and_shows_when() {
     let page = client.get(&new).await;
     let accepted = [
         ("api_key_id", field(&page.body, "api_key_id")),
-        ("handoff_token", field(&page.body, "handoff_token")),
+        ("form_token", field(&page.body, "form_token")),
         ("description", "expiring".to_string()),
         ("expires_in_days", "30".to_string()),
         ("access_level", "full".to_string()),
     ];
     let id: Uuid = accepted[0].1.parse().unwrap();
     let accepted: Vec<_> = accepted.iter().map(|(k, v)| (*k, v.as_str())).collect();
-    client.post_form(&new, &accepted).await;
+    let secret_start = format!("hot_{}_", id.simple());
+    assert!(!page.body.contains(&secret_start), "the form shows no key");
+    let created = client.post_form(&new, &accepted).await;
+    created.assert_status(StatusCode::OK);
+    let token = issued_secret(&created.body);
+    assert!(token.starts_with(&secret_start));
+    let verified = ApiKey::verify_api_key(client.db(), &token)
+        .await
+        .unwrap()
+        .expect("the secret the page showed works");
+    assert_eq!(verified.api_key_id, id);
+
+    // Submitting again makes no second key, and says the first one exists.
+    let replay = client.post_form(&new, &accepted).await;
+    assert!(
+        replay.body.contains("This form already created its key"),
+        "{}",
+        replay.body
+    );
+    assert!(!replay.body.contains(&token), "a key is shown once");
     let state = ApiKey::get_credential_state(client.db(), &id)
         .await
         .unwrap();
@@ -330,28 +349,19 @@ async fn org_keys_have_their_own_tab_and_minted_keys_say_so() {
         .assert_status(StatusCode::NOT_FOUND);
 }
 
-/// The new-org-key page shows the secret, and the form commits its hash: the
-/// secret a person copied is the one that works, and a form posted twice makes
-/// one key.
+/// Submitting the new-org-key form makes the key and shows its secret once, and
+/// a form posted twice makes one key.
 #[tokio::test]
 async fn a_new_org_key_works_with_the_secret_its_page_showed() {
     let (mut client, td) = admin_client().await;
     let new = in_env("/keys/org/new", &td);
-    let shown = |body: &str| {
-        body.split("<code id=\"generated-key\"")
-            .nth(1)
-            .and_then(|rest| rest.split('>').nth(1))
-            .and_then(|rest| rest.split('<').next())
-            .expect("the page shows the new key")
-            .to_string()
-    };
 
-    // A rejected form comes back with what was entered, and a new key.
+    // A rejected form comes back with what was entered.
     let page = client.get(&new).await;
     page.assert_status(StatusCode::OK);
     let rejected = [
         ("org_api_key_id", field(&page.body, "org_api_key_id")),
-        ("handoff_token", field(&page.body, "handoff_token")),
+        ("form_token", field(&page.body, "form_token")),
         ("description", "bad".to_string()),
         ("permissions", "not json".to_string()),
     ];
@@ -365,7 +375,7 @@ async fn a_new_org_key_works_with_the_secret_its_page_showed() {
     // Environment-key grants aren't org-key grants.
     let unqualified = [
         ("org_api_key_id", field(&page.body, "org_api_key_id")),
-        ("handoff_token", field(&page.body, "handoff_token")),
+        ("form_token", field(&page.body, "form_token")),
         ("description", "bad".to_string()),
         ("permissions", r#"{"run:*": ["read"]}"#.to_string()),
     ];
@@ -384,7 +394,7 @@ async fn a_new_org_key_works_with_the_secret_its_page_showed() {
     assert!(huge.len() > 256 * 1024);
     let oversized = [
         ("org_api_key_id", field(&page.body, "org_api_key_id")),
-        ("handoff_token", field(&page.body, "handoff_token")),
+        ("form_token", field(&page.body, "form_token")),
         ("description", "bad".to_string()),
         ("permissions", huge),
     ];
@@ -405,25 +415,26 @@ async fn a_new_org_key_works_with_the_secret_its_page_showed() {
     );
 
     let page = client.get(&new).await;
-    let token = shown(&page.body);
+    assert!(!page.body.contains("data-issued-secret"), "{}", page.body);
     let id: Uuid = field(&page.body, "org_api_key_id").parse().unwrap();
-    assert!(
-        OrgApiKey::verify_token(client.db(), &token).await.is_err(),
-        "nothing exists until the form is submitted"
-    );
     let accepted = [
         ("org_api_key_id", id.to_string()),
-        ("handoff_token", field(&page.body, "handoff_token")),
+        ("form_token", field(&page.body, "form_token")),
         ("description", "second".to_string()),
         ("expires_in_days", "30".to_string()),
         ("permissions", r#"{"org:*": ["read"]}"#.to_string()),
     ];
     let accepted: Vec<_> = accepted.iter().map(|(k, v)| (*k, v.as_str())).collect();
-    let list = format!("/keys/org?org_id={}", td.org_id);
-    client
-        .post_form(&new, &accepted)
-        .await
-        .assert_redirect_to(&list);
+    let created = client.post_form(&new, &accepted).await;
+    created.assert_status(StatusCode::OK);
+    let token = issued_secret(&created.body);
+    assert!(
+        created
+            .body
+            .contains(&format!("href=\"/keys/org?org_id={}\"", td.org_id)),
+        "{}",
+        created.body
+    );
     let verified = OrgApiKey::verify_token(client.db(), &token)
         .await
         .expect("the secret the page showed works");
@@ -431,16 +442,19 @@ async fn a_new_org_key_works_with_the_secret_its_page_showed() {
     assert!(verified.expires_at.is_some());
 
     // The browser's back button and a second submit change nothing.
-    client
-        .post_form(&new, &accepted)
-        .await
-        .assert_redirect_to(&list);
+    let replay = client.post_form(&new, &accepted).await;
+    assert!(
+        replay.body.contains("This form already created its key"),
+        "{}",
+        replay.body
+    );
+    assert!(!replay.body.contains(&token), "a key is shown once");
     let keys = OrgApiKey::list_for_org(client.db(), td.org_id)
         .await
         .unwrap();
     assert_eq!(keys.len(), 1, "one key however often the form is posted");
 
-    // A handoff for one key doesn't create another.
+    // A form made for one key doesn't create another.
     let mut forged = accepted.clone();
     let other = Uuid::now_v7().to_string();
     forged[0] = ("org_api_key_id", other.as_str());

@@ -59,7 +59,7 @@
                         {% match run.result %}
                         {% when Some with (result) %}
                             <div class="flex items-center gap-2">
-                                <code class="language-hot truncate block max-w-xs result-cell" data-result-text="{{ result|truncate(length=50) }}">{{ result|truncate(length=50) }}</code>
+                                <code class="language-hot truncate block max-w-xs">{{ result|truncate(length=50) }}</code>
                                 <button data-modal-title="Result" data-modal-hot="{{ result }}" data-modal-json="{% match run.result_json %}{% when Some with (json) %}{{ json }}{% when None %}{{ result }}{% endmatch %}" onclick="event.stopPropagation(); openContentModalFromData(this)" class="text-gray-400 hover:text-gray-600 dark:text-gray-500 dark:hover:text-gray-300 transition-colors p-0.5 flex-shrink-0" title="View full result">
                                     <svg class="w-3.5 h-3.5" fill="none" stroke="currentColor" viewBox="0 0 24 24">
                                         <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M4 8V4m0 0h4M4 4l5 5m11-1V4m0 0h-4m4 0l-5 5M4 16v4m0 0h4m-4 0l5-5m11 5l-5-5m5 5v-4m0 4h-4"></path>

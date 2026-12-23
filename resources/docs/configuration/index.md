@@ -219,7 +219,7 @@ processes can share one deployment. Where their state lives:
   lookups. A domain lookup that misses is cached too, so a newly verified
   domain can take up to a minute to resolve on every replica.
 - **Configuration:** every `hot app` replica needs the same
-  `HOT_APP_SESSION_SECRET`. Sessions and the one-time API key handoff are
+  `HOT_APP_SESSION_SECRET`. Sessions and the forms that create API keys are
   signed with it, so a request can land on any replica.
 
 ## Redis Configuration

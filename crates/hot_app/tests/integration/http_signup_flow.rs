@@ -53,7 +53,7 @@ fn as_form_slice<'a>(form: &'a [(&'static str, String)]) -> Vec<(&'a str, &'a st
     form.iter().map(|(k, v)| (*k, v.as_str())).collect()
 }
 
-fn hot_cloud_billing_conf() -> hot::val::Val {
+pub(crate) fn hot_cloud_billing_conf() -> hot::val::Val {
     val!({
         "app": {
             "host": "localhost",
@@ -1646,6 +1646,7 @@ async fn org_billing_template_displays_annual_price_and_cancel_reactivate_states
         product_web_url: "https://hot.dev".to_string(),
         product_pricing_url: "https://hot.dev/pricing".to_string(),
         product_support_email: "support@hot.dev".to_string(),
+        api_url: "https://api.hot.dev".to_string(),
         current_org_hold: None,
     };
 

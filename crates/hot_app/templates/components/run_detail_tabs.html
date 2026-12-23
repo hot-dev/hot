@@ -615,6 +615,14 @@
     border-color: rgba(64, 64, 64, 1);
 }
 
+.timeline-bar:focus-visible,
+.timeline-hidden-indicator:focus-visible,
+.tree-node-tab:focus-visible,
+.hidden-calls-indicator:focus-visible {
+    outline: 2px solid var(--color-hot-red-500);
+    outline-offset: -2px;
+}
+
 .timeline-bar:hover {
     border-color: rgba(239, 68, 68, 1);
     box-shadow: 0 2px 8px rgba(239, 68, 68, 0.1);
@@ -1158,7 +1166,7 @@
     gap: 6px;
     padding: 2px 8px;
     font-size: 11px;
-    color: rgba(107, 114, 128, 0.8);
+    color: rgb(90, 97, 110);
     background: rgba(243, 244, 246, 0.5);
     border-left: 2px dashed rgba(156, 163, 175, 0.5);
     margin: 1px 0;
@@ -1172,7 +1180,7 @@
 }
 
 .dark .hidden-calls-indicator {
-    color: rgba(156, 163, 175, 0.8);
+    color: rgb(156, 163, 175);
     background: rgba(55, 65, 81, 0.3);
     border-left-color: rgba(107, 114, 128, 0.5);
 }
@@ -1198,7 +1206,7 @@
     gap: 6px;
     padding: 2px 12px;
     font-size: 11px;
-    color: rgba(107, 114, 128, 0.8);
+    color: rgb(90, 97, 110);
     background: rgba(243, 244, 246, 0.5);
     border-left: 2px dashed rgba(156, 163, 175, 0.5);
     margin: 1px 0;
@@ -1234,7 +1242,7 @@
 }
 
 .dark .timeline-hidden-indicator {
-    color: rgba(156, 163, 175, 0.8);
+    color: rgb(156, 163, 175);
     background: rgba(55, 65, 81, 0.3);
     border-left-color: rgba(107, 114, 128, 0.5);
 }
@@ -1679,7 +1687,7 @@
                     <div class="filter-input-wrapper">
                         <div class="namespace-filter">
                             <label class="filter-toggle">
-                                <input type="checkbox" id="timeline-exclude-toggle" checked />
+                                <input type="checkbox" id="timeline-exclude-toggle" aria-label="Hide matching calls" checked />
                                 <span class="filter-toggle-label">Hide</span>
                             </label>
                             <input type="text" id="timeline-exclude-ns" class="filter-input filter-input-ns" placeholder="Exclude..." value="::hot, @flow" />
@@ -1738,7 +1746,7 @@
                     <div class="filter-input-wrapper">
                         <div class="namespace-filter">
                             <label class="filter-toggle">
-                                <input type="checkbox" id="hierarchy-exclude-toggle" checked />
+                                <input type="checkbox" id="hierarchy-exclude-toggle" aria-label="Hide matching calls" checked />
                                 <span class="filter-toggle-label">Hide</span>
                             </label>
                             <input type="text" id="hierarchy-exclude-ns" class="filter-input filter-input-ns" placeholder="Exclude..." value="::hot, @flow" />
@@ -1837,7 +1845,7 @@
             </div>
 
             <!-- Content -->
-            <div id="inspector-content" class="inspector-content">
+            <div id="inspector-content" class="inspector-content" role="region" aria-label="Inspector" tabindex="0">
                 <div class="text-sm text-gray-500 dark:text-gray-400 text-center py-8">
                     Select an item to view details
                 </div>
@@ -3156,11 +3164,11 @@ window.ObservabilityTabs = class ObservabilityTabs {
         const items = hasTraceData ? this.flattenForTimeline(this.timelineData.tree) : [];
 
         // Calculate trace bounds only when trace rows exist.
-        const startTimes = items.map(i => new Date(i.start_time).getTime()).filter(t => !isNaN(t));
+        const startTimes = items.map(i => this.startTimeMs(i.start_time)).filter(t => !isNaN(t));
         const minTime = hasTraceData ? Math.min(...startTimes) : 0;
         const maxTime = hasTraceData ? Math.max(...items.map(i => {
             if (!i.start_time || !i.duration_us) return minTime;
-            return new Date(i.start_time).getTime() + (i.duration_us / 1000); // Convert μs to ms
+            return this.startTimeMs(i.start_time) + (i.duration_us / 1000); // Convert μs to ms
         })) : 0;
         const totalDuration = hasTraceData ? maxTime - minTime : 0;
 
@@ -3304,7 +3312,7 @@ window.ObservabilityTabs = class ObservabilityTabs {
             html += '  <div class="run-summary-metric run-summary-metric-waiting"><span class="run-summary-metric-label">Waiting</span><span class="run-summary-metric-value">' + this.formatDuration(waitingTimeUs) + ' <span class="run-summary-percent">(' + waitingPercent.toFixed(1) + '%)</span></span></div>';
             html += '  <div class="run-summary-metric run-summary-metric-execution"><span class="run-summary-metric-label">Execution</span><span class="run-summary-metric-value">' + this.formatDuration(execTimeUs) + ' <span class="run-summary-percent">(' + executionPercent.toFixed(1) + '%)</span></span></div>';
             html += '</div>';
-            html += '<div class="run-summary-hover-target" tabindex="0" aria-describedby="timeline-timing-breakdown" aria-label="Timing breakdown: ' + totalDescription + '">';
+            html += '<div class="run-summary-hover-target" role="group" tabindex="0" aria-describedby="timeline-timing-breakdown" aria-label="Timing breakdown: ' + totalDescription + '">';
             html += '<div class="run-summary-combined-bar" aria-hidden="true">';
             if (waitingTimeUs > 0) {
                 html += '<div class="run-summary-bucket run-summary-bucket-waiting" style="width:' + waitingPercent.toFixed(3) + '%">';
@@ -3619,6 +3627,14 @@ window.ObservabilityTabs = class ObservabilityTabs {
         return window.formatAsHotLiteral(value, indent);
     }
 
+    // Epoch milliseconds with the timestamp's microseconds kept as a fraction.
+    // Date stops at whole milliseconds, which would put every call of a
+    // sub-millisecond run at the same point.
+    startTimeMs(iso) {
+        const fraction = /\.\d{3}(\d+)/.exec(iso || '');
+        return new Date(iso).getTime() + (fraction ? Number('0.' + fraction[1]) : 0);
+    }
+
     formatDuration(us) {
         if (!us || us === 0) return '0μs';
 
@@ -3816,7 +3832,52 @@ window.ObservabilityTabs = class ObservabilityTabs {
         }
     }
 
+    // One Tab stop for a list of call rows. Arrow keys, Home and End move
+    // between rows; Enter and Space do what a click does. `extraKeys` handles
+    // a row's other keys and returns true when it re-rendered the list.
+    enableRowKeys(container, selector, extraKeys = null) {
+        const rows = Array.from(container.querySelectorAll(selector));
+        const current = rows.find(row => row.classList.contains('selected')) || rows[0];
+        const rowId = row => row.dataset.itemId || row.dataset.nodeId;
+
+        const focusRow = (row, list = rows) => {
+            if (!row) return;
+            list.forEach(other => { other.tabIndex = -1; });
+            row.tabIndex = 0;
+            row.focus();
+        };
+        // The click handlers rebuild the list, so find the row again: by id, or
+        // by position for a "hidden calls" row that its calls replaced.
+        const refocus = (id, index) => {
+            const rebuilt = Array.from(container.querySelectorAll(selector));
+            focusRow(rebuilt.find(row => id && rowId(row) === id) || rebuilt[Math.min(index, rebuilt.length - 1)], rebuilt);
+        };
+
+        rows.forEach((row, index) => {
+            row.setAttribute('role', 'button');
+            row.tabIndex = row === current ? 0 : -1;
+            if (rowId(row)) {
+                row.setAttribute('aria-pressed', row.classList.contains('selected') ? 'true' : 'false');
+            }
+            row.addEventListener('keydown', (e) => {
+                if (e.altKey || e.ctrlKey || e.metaKey) return;
+                if (e.key === 'ArrowDown') focusRow(rows[index + 1]);
+                else if (e.key === 'ArrowUp') focusRow(rows[index - 1]);
+                else if (e.key === 'Home') focusRow(rows[0]);
+                else if (e.key === 'End') focusRow(rows[rows.length - 1]);
+                else if (e.key === 'Enter' || e.key === ' ') {
+                    row.click();
+                    refocus(rowId(row), index);
+                } else if (extraKeys && extraKeys(e.key, row)) refocus(rowId(row), index);
+                else return;
+                e.preventDefault();
+            });
+        });
+    }
+
     attachTimelineListeners() {
+        this.enableRowKeys(this.timelineView, '.timeline-bar, .timeline-hidden-indicator[data-hidden-group]');
+
         this.timelineView.querySelectorAll('.timeline-bar').forEach(bar => {
             bar.addEventListener('click', (e) => {
                 const itemId = e.currentTarget.dataset.itemId;
@@ -4026,7 +4087,7 @@ window.ObservabilityTabs = class ObservabilityTabs {
         const resultMatchClass = matchedOnResult ? 'result-match' : '';
         const resultMatchBadge = matchedOnResult ? '<span class="result-match-badge" title="Search matched in return value">⮕</span>' : '';
 
-        const itemStartTime = new Date(item.start_time).getTime();
+        const itemStartTime = this.startTimeMs(item.start_time);
         const offset = itemStartTime - minTime;
         const leftPercent = totalDuration > 0 ? (offset / totalDuration) * 100 : 0;
         const widthPercent = totalDuration > 0 ? ((item.duration_us / 1000) / totalDuration) * 100 : 1;
@@ -4107,6 +4168,7 @@ window.ObservabilityTabs = class ObservabilityTabs {
                 <div class="tree-node-tab ${depth > 0 ? 'tree-indent-tab' : ''} ${isSelected ? 'selected' : ''} ${flowBorderClass} ${resultMatchClass}"
                      data-node-id="${node.id}"
                      data-node-type="${node.type}"
+                     ${hasChildren ? `aria-expanded="${isExpanded}"` : ''}
                      style="${extraPadding}">
                     <span class="tree-toggle" data-node-id="${node.id}" style="width: 14px; cursor: ${hasChildren ? 'pointer' : 'default'}">${toggleIcon}</span>
                     ${condPrefix.html}<span class="node-name" style="flex: 1" title="${this.escapeAttribute(name)}">${this.escapeHtml(displayName)}${flowPill}</span>
@@ -4131,6 +4193,14 @@ window.ObservabilityTabs = class ObservabilityTabs {
     }
 
     attachHierarchyListeners() {
+        // Right opens a call's children and Left closes them.
+        this.enableRowKeys(this.hierarchyTree, '.tree-node-tab, .hidden-calls-indicator[data-hidden-group]', (key, row) => {
+            const open = row.getAttribute('aria-expanded');
+            if (!(key === 'ArrowRight' && open === 'false') && !(key === 'ArrowLeft' && open === 'true')) return false;
+            this.toggleHierarchyNode(row.dataset.nodeId);
+            return true;
+        });
+
         // Toggle nodes
         this.hierarchyTree.querySelectorAll('.tree-toggle').forEach(toggle => {
             const nodeId = toggle.dataset.nodeId;

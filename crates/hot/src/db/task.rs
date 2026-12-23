@@ -249,14 +249,14 @@ const POLICY_RETRY_INSERT_SQLITE: &str = "\
 const TASK_ORIGIN_FN_PG: &str = "\
     COALESCE(\
         origin_e.event_data->>'fn', \
-        (SELECT function_name FROM call WHERE run_id = origin_r.run_id AND parent_call_id IS NULL LIMIT 1), \
+        (SELECT function_name FROM call WHERE run_id = origin_r.run_id AND parent_call_id IS NULL ORDER BY COALESCE(line, 0) > 0 DESC, start_time DESC, call_id DESC LIMIT 1), \
         (SELECT function_name FROM task t2 WHERE t2.run_id = origin_r.run_id LIMIT 1)\
     ) as origin_run_fn";
 
 const TASK_ORIGIN_FN_SQLITE: &str = "\
     COALESCE(\
         json_extract(origin_e.event_data, '$.fn'), \
-        (SELECT function_name FROM call WHERE run_id = origin_r.run_id AND parent_call_id IS NULL LIMIT 1), \
+        (SELECT function_name FROM call WHERE run_id = origin_r.run_id AND parent_call_id IS NULL ORDER BY COALESCE(line, 0) > 0 DESC, start_time DESC, call_id DESC LIMIT 1), \
         (SELECT function_name FROM task t2 WHERE t2.run_id = origin_r.run_id LIMIT 1)\
     ) as origin_run_fn";
 
@@ -267,14 +267,14 @@ const TASK_ORIGIN_JOIN: &str = "\
 const TASK_ORIGIN_FN_EXPR_PG: &str = "\
     COALESCE(\
         origin_e.event_data->>'fn', \
-        (SELECT function_name FROM call WHERE run_id = origin_r.run_id AND parent_call_id IS NULL LIMIT 1), \
+        (SELECT function_name FROM call WHERE run_id = origin_r.run_id AND parent_call_id IS NULL ORDER BY COALESCE(line, 0) > 0 DESC, start_time DESC, call_id DESC LIMIT 1), \
         (SELECT function_name FROM task t2 WHERE t2.run_id = origin_r.run_id LIMIT 1)\
     )";
 
 const TASK_ORIGIN_FN_EXPR_SQLITE: &str = "\
     COALESCE(\
         json_extract(origin_e.event_data, '$.fn'), \
-        (SELECT function_name FROM call WHERE run_id = origin_r.run_id AND parent_call_id IS NULL LIMIT 1), \
+        (SELECT function_name FROM call WHERE run_id = origin_r.run_id AND parent_call_id IS NULL ORDER BY COALESCE(line, 0) > 0 DESC, start_time DESC, call_id DESC LIMIT 1), \
         (SELECT function_name FROM task t2 WHERE t2.run_id = origin_r.run_id LIMIT 1)\
     )";
 

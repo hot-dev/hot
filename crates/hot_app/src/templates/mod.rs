@@ -1043,6 +1043,9 @@ pub struct EventDisplay {
     pub event_data_json: String, // Raw JSON for JavaScript format switching
     pub created_at: String,      // Pre-formatted with timezone
     pub handled: bool,
+    /// Nothing handled it and something should have. Events that need no
+    /// handler are neither handled nor unhandled.
+    pub unhandled: bool,
 }
 
 // Helper function to format microseconds into human-readable duration
@@ -1438,6 +1441,7 @@ impl EventDisplay {
             event_data_json,
             created_at,
             handled: event.handled,
+            unhandled: event.is_unhandled(),
         }
     }
 }
@@ -1471,6 +1475,7 @@ impl From<&hot::db::event::Event> for EventDisplay {
             event_data_json,
             created_at,
             handled: event.handled,
+            unhandled: event.is_unhandled(),
         }
     }
 }
@@ -1841,7 +1846,7 @@ impl PrivatePageContext {
             billing_enabled: session.billing_enabled,
             pricing_url: session.product_pricing_url.clone(),
             support_email: session.product_support_email.clone(),
-            api_url: hot::env::get_api_url().trim_end_matches('/').to_string(),
+            api_url: session.api_url.clone(),
             is_production: hot::env::get_env() == "production",
             needs_org_for_billing: session.has_no_orgs(),
             current_org_is_individual,
@@ -1906,7 +1911,7 @@ impl PrivatePageContext {
             billing_enabled: session.billing_enabled,
             pricing_url: session.product_pricing_url.clone(),
             support_email: session.product_support_email.clone(),
-            api_url: hot::env::get_api_url().trim_end_matches('/').to_string(),
+            api_url: session.api_url.clone(),
             is_production: hot::env::get_env() == "production",
             needs_org_for_billing: session.has_no_orgs(),
             current_org_is_individual,
@@ -1971,7 +1976,7 @@ impl PrivatePageContext {
             billing_enabled: session.billing_enabled,
             pricing_url: session.product_pricing_url.clone(),
             support_email: session.product_support_email.clone(),
-            api_url: hot::env::get_api_url().trim_end_matches('/').to_string(),
+            api_url: session.api_url.clone(),
             is_production: hot::env::get_env() == "production",
             needs_org_for_billing: session.has_no_orgs(),
             current_org_is_individual,
@@ -2106,6 +2111,17 @@ pub struct OAuthSelectEmail<'a> {
     pub title: &'a str,
     pub page_context: PublicPageContext,
     pub emails: &'a [String],
+}
+
+/// The error page for visitors without a session.
+#[derive(Template)]
+#[template(path = "public_error.html")]
+pub struct PublicErrorPage {
+    pub title: String,
+    pub page_context: PublicPageContext,
+    pub status: u16,
+    pub heading: String,
+    pub message: String,
 }
 
 #[derive(Template)]
@@ -2713,9 +2729,8 @@ pub struct OrgKeysNew<'a> {
     pub page_context: PrivatePageContext,
     pub root: hot::db::org::Org,
     pub root_org_id: String,
-    pub generated_key: String,
     pub org_api_key_id: Uuid,
-    pub handoff_token: String,
+    pub form_token: String,
     pub error_message: &'a str,
     pub description: &'a str,
     pub expires_in_days: &'a str,
@@ -2734,7 +2749,7 @@ pub struct OrgKeyDetail<'a> {
     pub error_message: &'a str,
 }
 
-/// A secret shown once, after a key is rotated.
+/// A secret shown once, after a key is created or rotated.
 #[derive(Template)]
 #[template(path = "keys_secret.html")]
 pub struct KeySecret<'a> {
@@ -2752,9 +2767,8 @@ pub struct KeySecret<'a> {
 pub struct ApiKeysNew<'a> {
     pub title: &'a str,
     pub page_context: PrivatePageContext,
-    pub generated_key: String,
     pub api_key_id: Uuid,
-    pub handoff_token: String,
+    pub form_token: String,
     pub error_message: &'a str,
     pub description: &'a str,
     pub expires_in_days: &'a str,
@@ -2870,6 +2884,7 @@ pub struct EventListItem {
     pub event_time: String, // Pre-formatted with timezone
     pub created_at: String, // Pre-formatted with timezone
     pub handled: bool,
+    pub unhandled: bool,
     pub event_data: serde_json::Value,
     pub event_data_formatted: String, // Formatted as Hot literal for display
     pub event_data_json: String,      // Raw JSON for JavaScript format switching
@@ -2919,6 +2934,7 @@ impl EventListItem {
                 tz_abbr
             ),
             handled: event.handled,
+            unhandled: event.is_unhandled(),
             event_data: event.event_data.clone(),
             event_data_formatted,
             event_data_json,
@@ -2977,7 +2993,7 @@ pub struct StreamListItem {
     pub last_activity_at: String, // Pre-formatted with timezone
     pub start_time_raw: chrono::DateTime<chrono::Utc>, // Raw for calculations
     pub last_activity_at_raw: chrono::DateTime<chrono::Utc>, // Raw for calculations
-    pub duration_ms: i64,         // Pre-calculated duration in ms
+    pub duration_formatted: String,
     pub latest_event_type: Option<String>,
     pub latest_run_fn: Option<String>,
 }
@@ -2988,8 +3004,10 @@ impl StreamListItem {
         timezone: &str,
         tz_abbr: &str,
     ) -> Self {
-        let duration_ms =
-            stream.last_activity_at.timestamp_millis() - stream.start_time.timestamp_millis();
+        let duration_us = (stream.last_activity_at - stream.start_time)
+            .num_microseconds()
+            .unwrap_or(i64::MAX)
+            .max(0);
         Self {
             stream_id: stream.stream_id,
             env_id: stream.env_id,
@@ -3017,7 +3035,12 @@ impl StreamListItem {
             ),
             start_time_raw: stream.start_time,
             last_activity_at_raw: stream.last_activity_at,
-            duration_ms,
+            // Stream activity is recorded to the second.
+            duration_formatted: if duration_us < 1_000_000 {
+                "<1s".to_string()
+            } else {
+                format_duration_us(duration_us)
+            },
             latest_event_type: stream.latest_event_type.clone(),
             latest_run_fn: stream.latest_run_fn.clone(),
         }
@@ -3420,6 +3443,8 @@ pub struct ScheduleLogDisplay {
     pub schedule_id: uuid::Uuid,
     pub event_id: Option<uuid::Uuid>,
     pub stream_id: Option<uuid::Uuid>,
+    /// The latest attempt's run, once one has started.
+    pub outcome: Option<hot::db::ScheduledRunOutcome>,
     pub scheduled_time: String,
     pub executed_at: String,
     pub is_backfill: bool,
@@ -3430,6 +3455,7 @@ impl ScheduleLogDisplay {
     pub fn from_with_timezone(
         log: &hot::db::ScheduleLog,
         stream_id: Option<uuid::Uuid>,
+        outcome: Option<hot::db::ScheduledRunOutcome>,
         timezone: &str,
         tz_abbr: &str,
     ) -> Self {
@@ -3438,6 +3464,7 @@ impl ScheduleLogDisplay {
             schedule_id: log.schedule_id,
             event_id: log.event_id,
             stream_id,
+            outcome,
             scheduled_time: format!(
                 "{} {}",
                 crate::timezone::format_in_timezone(
@@ -3505,49 +3532,22 @@ pub struct ScheduleDisplay {
     pub is_one_time: bool,
     pub scheduled_at: Option<String>,
     pub schedule_display: String,
+    /// When a recurring schedule next runs, pre-formatted. A one-time
+    /// schedule's own text says when.
+    pub next_run: Option<String>,
 }
 
-impl From<hot::db::ScheduleWithProject> for ScheduleDisplay {
-    fn from(s: hot::db::ScheduleWithProject) -> Self {
-        let (retry_attempts, retry_delay) = extract_retry_display(&s.meta);
-
-        // Check if this is a one-time @at: schedule
-        let is_one_time = s.cron.starts_with(hot::db::AT_SCHEDULE_PREFIX);
-        let (scheduled_at, schedule_display) = if is_one_time {
-            // Parse the datetime and format it nicely
-            let datetime_str = s
-                .cron
-                .strip_prefix(hot::db::AT_SCHEDULE_PREFIX)
-                .unwrap_or("");
-            if let Ok(dt) = chrono::DateTime::parse_from_rfc3339(datetime_str) {
-                let formatted = dt.format("%b %d, %Y %I:%M %p %Z").to_string();
-                (Some(datetime_str.to_string()), formatted)
-            } else {
-                (Some(datetime_str.to_string()), datetime_str.to_string())
-            }
-        } else {
-            (None, s.cron.clone())
-        };
-
-        Self {
-            schedule_id: s.schedule_id,
-            build_id: s.build_id,
-            cron: s.cron,
-            ns: s.ns,
-            var: s.var,
-            meta: s.meta,
-            file: s.file,
-            line: s.line,
-            active: s.active,
-            project_id: s.project_id,
-            project_name: s.project_name,
-            retry_attempts,
-            retry_delay,
-            is_one_time,
-            scheduled_at,
-            schedule_display,
-        }
+/// When an active schedule next runs, in the viewer's timezone.
+pub fn format_next_run(cron: &str, active: bool, timezone: &str, tz_abbr: &str) -> Option<String> {
+    if !active {
+        return None;
     }
+    let next = hot::db::schedule::next_run_after(cron, chrono::Utc::now())?;
+    Some(format!(
+        "{} {}",
+        crate::timezone::format_in_timezone(&next, timezone, "%Y-%m-%d %H:%M:%S"),
+        tz_abbr
+    ))
 }
 
 impl ScheduleDisplay {
@@ -3579,6 +3579,12 @@ impl ScheduleDisplay {
             (None, s.cron.clone())
         };
 
+        let next_run = if is_one_time {
+            None
+        } else {
+            format_next_run(&s.cron, s.active, timezone, tz_abbr)
+        };
+
         Self {
             schedule_id: s.schedule_id,
             build_id: s.build_id,
@@ -3596,6 +3602,7 @@ impl ScheduleDisplay {
             is_one_time,
             scheduled_at,
             schedule_display,
+            next_run,
         }
     }
 }
@@ -3669,6 +3676,7 @@ pub struct ScheduleDetail<'a> {
     pub has_next_page: bool,
     pub has_prev_page: bool,
     pub total_logs: i64,
+    pub next_run: Option<String>,
     // Pre-computed retry display
     pub retry_attempts: Option<i64>,
     pub retry_delay: Option<i64>,

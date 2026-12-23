@@ -15,7 +15,7 @@ use crate::handlers::projects::{
 use crate::handlers::*;
 use axum::{
     Router,
-    http::{HeaderValue, header},
+    http::{HeaderValue, StatusCode, header},
     middleware,
     routing::get,
 };
@@ -613,12 +613,26 @@ pub fn routes(
         )
         .with_state(db.clone());
 
+    // Addresses no route matches. The layers run outside in, so a visitor
+    // without a session is answered before the session layer would send them
+    // to sign in.
+    let unknown_routes = Router::new()
+        .fallback(|| async { StatusCode::NOT_FOUND })
+        .layer(middleware::from_fn(crate::handlers::render_error_pages))
+        .layer(middleware::from_fn_with_state(
+            app_state.clone(),
+            session_middleware,
+        ))
+        .layer(middleware::from_fn(crate::handlers::unknown_address))
+        .with_state(app_state);
+
     // Combine all routes and add conf as extension. Browser-facing routes
     // refuse cross-origin writes; the billing webhook is server-to-server.
     Router::new()
         .merge(protected_routes)
         .merge(guest_routes)
         .merge(public_routes)
+        .merge(unknown_routes)
         .layer(middleware::from_fn(crate::auth::reject_cross_origin_writes))
         .merge(webhook_routes)
         .layer(axum::Extension(conf))

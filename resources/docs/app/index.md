@@ -160,9 +160,9 @@ Stores are scoped to the selected organization and environment. They are created
 
 The **Scheduled Runs** view shows all functions with schedule metadata:
 
-- **Function and schedule** - The scheduled function and cron expression
+- **Function and schedule** - The scheduled function, its cron expression, and when it next runs
 - **Configuration** - Schedule type, retry policy, source location, and active status
-- **Execution log** - Recent scheduled executions with scheduled and actual execution times, event and stream links, and backfill status
+- **Execution log** - Recent scheduled executions with scheduled and actual execution times, how the run ended (after any retries), event and stream links, and backfill status
 
 See [Schedules](/docs/schedules) for more on defining scheduled functions.
 
@@ -264,14 +264,14 @@ Source locations shown on workflow, agent, schedule, event handler, and MCP serv
 
 **API Keys** authenticate your requests to the Hot API with configurable permissions and fine-grained resource/action scoping.
 
-Administrators can give a key an expiry when they create it, and rotate, disable, or revoke it later. Rotating issues a new secret and can keep the previous one working for up to 7 days. Disabling can be undone. Revoking is permanent.
+A new key is shown once, right after you create it. Administrators can give a key an expiry when they create it, and rotate, disable, or revoke it later. Rotating issues a new secret and can keep the previous one working for up to 7 days. Disabling can be undone. Revoking is permanent.
 
 Administrators of a parent organization see two tabs on this page:
 
 - **Environment keys** call the API for the selected environment. Your apps, the CLI, and the SDKs use them.
 - **Org keys** manage the organization's sub-organizations. Your own systems use one to create sub-organizations, their environments, and their environment keys through [`/v1/orgs`](/docs/api/management). An org key can't call an environment's API.
 
-To create an org key, give it a description, an optional expiry, and its permissions. The key is shown once, before you create it. Open a key to rotate or revoke it. Revoking it also stops every key it created. An org key's permissions are set when it is created.
+To create an org key, give it a description, an optional expiry, and its permissions. The key is shown once, right after you create it. Open a key to rotate or revoke it. Revoking it also stops every key it created. An org key's permissions are set when it is created.
 
 Both kinds of key use the same permission editor. Build the rules in the form, or switch to **JSON** to edit the same permissions as the JSON the API takes. Switching converts between the two.
 

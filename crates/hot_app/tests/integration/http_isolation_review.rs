@@ -162,9 +162,9 @@ async fn pending_api_keys_cannot_move_between_organizations_environments_or_user
         .next()
         .unwrap()
         .to_owned();
-    let handoff_token = page
+    let form_token = page
         .body
-        .split("name=\"handoff_token\" value=\"")
+        .split("name=\"form_token\" value=\"")
         .nth(1)
         .unwrap()
         .split('"')
@@ -173,12 +173,12 @@ async fn pending_api_keys_cannot_move_between_organizations_environments_or_user
         .to_owned();
     let form = [
         ("api_key_id", key_id.as_str()),
-        ("handoff_token", handoff_token.as_str()),
+        ("form_token", form_token.as_str()),
         ("description", "Scope-bound credential"),
         ("access_level", "full"),
     ];
     let create_path = |env| format!("/keys/new?org_id={}&env_id={env}", td.org_id);
-    // An explicit new target must not rebind a previously displayed secret.
+    // An explicit new target must not rebind a form opened for another one.
     let response = client.post_form(&create_path(other_env), &form).await;
     assert!(
         response.body.contains("This form expired"),
@@ -239,22 +239,22 @@ async fn pending_api_keys_cannot_move_between_organizations_environments_or_user
             .await
             .is_err()
     );
-    // Rejected use must not consume the original owner's pending credential.
+    // Rejected use must not consume the original owner's form.
     client.login_as(&td.user_id);
     client
         .post_form(&create_path(td.env_id), &form)
         .await
-        .assert_status(StatusCode::SEE_OTHER);
+        .assert_status(StatusCode::OK);
     let key =
         hot::db::api_key::ApiKey::get_api_key(client.db(), &Uuid::parse_str(&key_id).unwrap())
             .await
             .unwrap();
     assert_eq!(key.env_id, td.env_id);
-    // The handoff token is stateless, so the key ID's uniqueness is what makes
+    // The form token is stateless, so the key ID's uniqueness is what makes
     // it single-use.
     let replay = client.post_form(&create_path(td.env_id), &form).await;
     assert!(
-        replay.body.contains("Failed to create API key"),
+        replay.body.contains("This form already created its key"),
         "{}",
         replay.body
     );

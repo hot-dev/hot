@@ -228,6 +228,13 @@ pub async fn schedule_detail_handler(
                 }
             }
 
+            let run_outcomes = ScheduleLog::get_run_outcomes(&db, &env_id, &event_ids)
+                .await
+                .unwrap_or_else(|e| {
+                    tracing::error!("Failed to get run outcomes for {}: {}", schedule_id, e);
+                    AHashMap::new()
+                });
+
             // Convert logs to display format with timezone
             let schedule_logs_display: Vec<templates::ScheduleLogDisplay> = schedule_logs
                 .iter()
@@ -238,11 +245,20 @@ pub async fn schedule_detail_handler(
                     templates::ScheduleLogDisplay::from_with_timezone(
                         log,
                         stream_id,
+                        log.event_id
+                            .and_then(|event_id| run_outcomes.get(&event_id).cloned()),
                         &session.display_timezone,
                         &session.timezone_abbreviation,
                     )
                 })
                 .collect();
+
+            let next_run = templates::format_next_run(
+                &schedule.cron,
+                schedule.active,
+                &session.display_timezone,
+                &session.timezone_abbreviation,
+            );
 
             // Extract retry display info
             let (retry_attempts, retry_delay) = templates::extract_retry_display(&schedule.meta);
@@ -263,6 +279,7 @@ pub async fn schedule_detail_handler(
                 has_next_page,
                 has_prev_page,
                 total_logs,
+                next_run,
                 retry_attempts,
                 retry_delay,
             };

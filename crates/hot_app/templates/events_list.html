@@ -199,7 +199,7 @@
                                     data-event-fn="{% match event.event_fn %}{% when Some with (event_fn) %}{{ event_fn|escape }}{% when None %}{% endmatch %}"
                                     data-event-time="{{ event.event_time }}"
                                     data-created-at="{{ event.created_at }}"
-                                    data-handled="{{ event.handled }}"
+                                    data-status="{% if event.handled %}Handled{% else if event.unhandled %}Unhandled{% else %}No handler{% endif %}"
                                     data-event-data-hot="{{ event.event_data_formatted|escape }}"
                                     data-event-data-json="{{ event.event_data_json|escape }}">
                                     <td class="px-3 md:px-6 py-4 whitespace-nowrap text-xs font-medium text-gray-900 dark:text-white">
@@ -241,8 +241,10 @@
                                     <td class="px-3 md:px-6 py-4 whitespace-nowrap text-xs text-gray-700 dark:text-gray-300">
                                         {% if event.handled %}
                                         <span class="badge badge-success">Handled</span>
-                                        {% else %}
+                                        {% else if event.unhandled %}
                                         <span class="badge badge-failure">Unhandled</span>
+                                        {% else %}
+                                        <span class="badge badge-neutral" title="A platform event. It needs no handler.">No handler</span>
                                         {% endif %}
                                     </td>
                                     <td class="px-3 md:px-6 py-4 whitespace-nowrap text-xs text-gray-700 dark:text-gray-300">
@@ -432,8 +434,10 @@
                         <span class="text-gray-600 dark:text-gray-400">Status:</span>
                         {% if event.handled %}
                         <span class="badge badge-success">Handled</span>
-                        {% else %}
+                        {% else if event.unhandled %}
                         <span class="badge badge-failure">Unhandled</span>
+                        {% else %}
+                        <span class="badge badge-neutral" title="A platform event. It needs no handler.">No handler</span>
                         {% endif %}
                     </div>
                     <div class="flex justify-between">
@@ -679,7 +683,7 @@ function showEventInInspector(row) {
     const eventFn = row.dataset.eventFn;
     const eventTime = row.dataset.eventTime;
     const createdAt = row.dataset.createdAt;
-    const handled = row.dataset.handled === 'true';
+    const statusText = row.dataset.status;
     const eventDataHot = row.dataset.eventDataHot;
     const eventDataJson = row.dataset.eventDataJson;
 
@@ -717,9 +721,11 @@ function showEventInInspector(row) {
         `;
     }
 
-    // Status (Handled/Unhandled)
-    const statusClass = handled ? 'badge badge-success' : 'badge badge-failure';
-    const statusText = handled ? 'Handled' : 'Unhandled';
+    // Status
+    const statusClass = {
+        Handled: 'badge badge-success',
+        Unhandled: 'badge badge-failure'
+    }[statusText] || 'badge badge-neutral';
     html += `
         <div>
             <div class="text-xs font-medium text-gray-500 dark:text-gray-400 uppercase mb-1">Status</div>

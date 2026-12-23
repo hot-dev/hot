@@ -107,6 +107,8 @@ pub struct Session {
     pub product_pricing_url: String,
     /// Product support contact email.
     pub product_support_email: String,
+    /// Where the Hot API answers, without a trailing slash.
+    pub api_url: String,
     /// Why the selected workspace is held (suspended or archived itself, or its account), if it is.
     /// Pages show it as a notice; only recovery paths stay open while it is set.
     pub current_org_hold: Option<String>,
@@ -356,6 +358,7 @@ impl Session {
             product_web_url: hot::product::web_url(conf),
             product_pricing_url: hot::product::pricing_url(conf),
             product_support_email: hot::product::support_email(conf),
+            api_url: hot::env::api_url(conf).trim_end_matches('/').to_string(),
         })
     }
 
@@ -1294,8 +1297,8 @@ pub async fn session_middleware(
     }
 
     // If not authenticated and in ordinary local development mode, auto-login
-    // with the first user. Hot Cloud test configs should keep production auth behavior.
-    if local_dev_conveniences() && !hot::product::billing_enabled(&conf) {
+    // with the first user.
+    if auto_signs_in(&conf) {
         // Try to get the first user from database
         match User::get_first_user(&db).await {
             Ok(user) => {
@@ -1407,6 +1410,18 @@ pub async fn session_middleware(
     };
 
     Ok((cookies, redirect_response))
+}
+
+/// Whether [`session_middleware`] gives the request a session: it carries a
+/// valid token, or local development signs in automatically.
+pub(crate) fn has_or_gets_session(cookies: &CookieJar, conf: &Val) -> bool {
+    get_user_id_from_cookies(cookies).is_some() || auto_signs_in(conf)
+}
+
+/// Ordinary local development signs in the first user. Hot Cloud test configs
+/// keep production auth behavior.
+fn auto_signs_in(conf: &Val) -> bool {
+    local_dev_conveniences() && !hot::product::billing_enabled(conf)
 }
 
 /// Middleware to redirect authenticated users away from auth pages

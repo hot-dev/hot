@@ -45,7 +45,7 @@
     var name = node.name || '';
     if (name.length > 32) name = name.substring(0, 30) + '\u2026';
 
-    var html = '<div class="' + cls + '" data-node-id="' + esc(node.id) + '">';
+    var html = '<div class="' + cls + '" data-node-id="' + esc(node.id) + '" role="button" tabindex="0">';
     html += '<span class="ag-node-icon-wrap">' + icon + '</span>';
     html += '<span class="ag-node-text">';
     html += '<span class="ag-node-name">' + esc(name) + '</span>';
@@ -721,6 +721,11 @@
           dispatchInspector(containerId, d);
         }
       });
+      nodeEl.addEventListener('keydown', function (evt) {
+        if (evt.key !== 'Enter' && evt.key !== ' ') return;
+        evt.preventDefault();
+        nodeEl.click();
+      });
 
       // Hover tooltip
       nodeEl.addEventListener('mouseenter', function () {
@@ -728,6 +733,13 @@
         if (node) showTooltip(inst.el, nodeEl, node);
       });
       nodeEl.addEventListener('mouseleave', function () {
+        hideTooltip(inst.el);
+      });
+      nodeEl.addEventListener('focus', function () {
+        var node = findNodeById(inst.graphData, id);
+        if (node && nodeEl.matches(':focus-visible')) showTooltip(inst.el, nodeEl, node);
+      });
+      nodeEl.addEventListener('blur', function () {
         hideTooltip(inst.el);
       });
     });

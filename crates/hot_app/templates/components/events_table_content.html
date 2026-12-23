@@ -24,7 +24,7 @@
                     data-event-fn="{% match event.event_fn %}{% when Some with (event_fn) %}{{ event_fn|escape }}{% when None %}{% endmatch %}"
                     data-event-time="{{ event.event_time }}"
                     data-created-at="{{ event.created_at }}"
-                    data-handled="{{ event.handled }}"
+                    data-status="{% if event.handled %}Handled{% else if event.unhandled %}Unhandled{% else %}No handler{% endif %}"
                     data-event-data-hot="{{ event.event_data_formatted|escape }}"
                     data-event-data-json="{{ event.event_data_json|escape }}">
                     <td class="px-3 md:px-6 py-4 whitespace-nowrap text-xs font-medium text-gray-900 dark:text-white">
@@ -66,8 +66,10 @@
                     <td class="px-3 md:px-6 py-4 whitespace-nowrap text-xs text-gray-700 dark:text-gray-300">
                         {% if event.handled %}
                         <span class="badge badge-success">Handled</span>
-                        {% else %}
+                        {% else if event.unhandled %}
                         <span class="badge badge-failure">Unhandled</span>
+                        {% else %}
+                        <span class="badge badge-neutral" title="A platform event. It needs no handler.">No handler</span>
                         {% endif %}
                     </td>
                     <td class="px-3 md:px-6 py-4 whitespace-nowrap text-xs text-gray-700 dark:text-gray-300">
